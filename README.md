@@ -88,67 +88,69 @@ Rounding an exact sum to `FP32` and then to `BF16`/`FP16` causes midpoint double
 
 ## 2. Verified Benchmarks (`Vulkan 1.3+`, `PyTorch ROCm` & `AMD RDNA 4 HIP`)
 
-Measured strictly against unmodified `.safetensors` checkpoints on **AMD Radeon AI PRO R9700 (`gfx1201`, `31.86 GiB` GDDR6, `128`-token prefill)** with `0` teacher-forced evaluations, `0` ties, and `outcome_lossless_match == true`:
+### 2.1 Test Methodology & Definition of `Native`
 
-### 2.1 Pure Cross-Vendor Vulkan `1.3+` Summary (`--backend vulkan`, `RADV GFX1201`, `rocm_libraries_loaded = []`)
+- **What `Native` Means (`0` Custom Runtime, `0` Custom Kernels):** Throughout all benchmarks below, **`Native`** strictly means running unmodified `.safetensors` checkpoints in **stock HuggingFace `transformers` on PyTorch ROCm** (standard ROCm-built PyTorch using AMD `hipBLASLt`, `torch._scaled_mm`, `torch._int_mm`, and `torch.cuda.CUDAGraph` replay) with **zero BitLock runtime code and zero custom RDNA 4 HIP or Vulkan kernels**. Benchmarking compressed BitLock kernels against BitLock's own C++/Rust/Vulkan passthrough runtime (`Lsi4ModelRunner`) would test our custom kernels and runtime against themselves rather than against stock `transformers` + PyTorch ROCm.
+- **Hardware & Evaluation Protocol:** Measured on **AMD Radeon AI PRO R9700 (`gfx1201`, `31.86 GiB` GDDR6)** with a **`128`-token prompt prefill** (`TTFT` in `ms` and `Prefill tok/s`) followed by **free-running autoregressive greedy decoding** (`Decode Eager` and `Decode Graph` `tok/s`), enforcing `0` teacher-forced evaluations, `0` ties, and `bitlock verify` `outcome_lossless_match == true`.
+- **Four-Row Runtime Progression (Evaluated in Order Per Checkpoint):**
+  1. **Row 1 — `HF + PyTorch ROCm (Native, No Quantization)`:** Stock HuggingFace `transformers` + PyTorch ROCm on unmodified `.safetensors` (**the `Native` baseline** — `0` BitLock runtime, `0` custom kernels).
+  2. **Row 2 — `BitLock Engine + ROCm (Unquantized, 0 Python)`:** Unquantized `.safetensors` inside `Lsi4ModelRunner` linked to ROCm (`libamdhip64.so.7` + `libhipblaslt.so.1`), isolating what removing Python/`transformers` dispatch overhead contributes *before* weight quantization.
+  3. **Row 3 — `BitLock + PyTorch ROCm (Quantized, PyTorch)`:** Losslessly quantized BitLock `.safetensors` executed inside HuggingFace `transformers` + PyTorch ROCm via `lsi4_hf` (`dequantize=False`).
+  4. **Row 4 — `Pure BitLock Engine (Quantized, Vulkan 1.3+, 0 PyTorch / 0 ROCm)`:** Losslessly quantized BitLock `.safetensors` executed end-to-end by BitLock's standalone Rust + cross-vendor Vulkan `1.3+` engine (`RADV GFX1201`, `rocm_libraries_loaded = []`, `0` Python, `0` PyTorch, `0` ROCm).
 
-| Checkpoint (`--accuracy-mode compact`) | Dtype | Compression (`Disk`, `Saved %`) | Native -> BitLock Eager (`tok/s`) | Native -> BitLock Graph (`tok/s`) | Flips / Ties |
+### 2.2 Headline Decode Summary (`Native` `HF + PyTorch ROCm` -> `Pure BitLock Engine` `Vulkan 1.3+`)
+
+| Checkpoint (`--accuracy-mode compact`) | Dtype | Compression (`Disk`, `Saved %`) | `Native` (`HF + PyTorch ROCm`) -> `BitLock` Eager (`tok/s`) | `Native` (`HF + PyTorch ROCm`) -> `BitLock` Graph (`tok/s`) | Flips / Ties |
 | :--- | :---: | :---: | :---: | :---: | :---: |
-| **`TinyLlama-1.1B`** | `FP32` | **`1.1436x`** (`4.40 -> 3.85 GB`, `-12.56%`) | `37.89 -> 82.39` (**`2.17x`**) | `37.95 -> 83.37` (**`2.20x`**) | **`0` / `0`** |
-| **`Pythia-410M`** | `FP16` | **`1.0846x`** (`911.37 -> 840.30 MB`, `-7.80%`) | `352.70 -> 368.36` (**`1.04x`**) | `359.63 -> 373.55` (**`1.04x`**) | **`0` / `0`** |
-| **`TinyLlama-1.1B`** | `BF16` | **`1.3102x`** (`2.20 -> 1.68 GB`, `-23.67%`) | `210.34 -> 224.65` (**`1.07x`**) | `209.85 -> 224.03` (**`1.07x`**) | **`0` / `0`** |
-| **`TinyLlama-1.1B`** | `FP8 E4M3` | **`1.0985x`** (`1.23 -> 1.12 GB`, `-8.97%`) | `115.13 -> 135.88` (**`1.18x`**) | `116.04 -> 136.20` (**`1.17x`**) | **`0` / `0`** |
-| **`TinyLlama-1.1B`** | `W8A8 INT8` | **`1.0477x`** (`1.23 -> 1.18 GB`, `-4.56%`) | `99.05 -> 125.54` (**`1.27x`**) | `99.70 -> 125.29` (**`1.26x`**) | **`0` / `0`** |
-| **`TinyLlama-1.1B`** | `GPTQ INT4` | **`1.0786x`** (`768.15 -> 712.19 MB`, `-7.29%`) | `96.67 -> 154.67` (**`1.60x`**) | `97.51 -> 155.30` (**`1.59x`**) | **`0` / `0`** |
-| **`TinyLlama-1.1B`** (`--fp4=true`) | `NVFP4` | **`1.0745x`** (`807.40 -> 751.41 MB`, `-6.93%`) | `115.26 -> 179.36` (**`1.56x`**) | `116.12 -> 180.43` (**`1.55x`**) | **`0` / `0`** |
-| **`OLMoE-1B-7B-0924-Instruct`** (`64` Experts) | `BF16` | **`1.3141x`** (`13.84 -> 10.53 GB`, `-23.90%`) | `167.88 -> 171.00` (**`1.02x`**) | `167.54 -> 170.20` (**`1.02x`**) | **`0` / `0`** |
+| **`OLMoE-1B-7B-0924-Instruct`** (`64` Experts) | `BF16` | **`1.3141x`** (`13.84 -> 10.53 GB`, `-23.90%`) | `69.62 -> 171.00` (**`2.46x`**) | `N/A`<sup>1</sup> `-> 170.20` | **`0` / `0`** |
+| **`TinyLlama-1.1B`** | `BF16` | **`1.3102x`** (`2.20 -> 1.68 GB`, `-23.67%`) | `121.96 -> 224.65` (**`1.84x`**) | `134.49 -> 224.03` (**`1.67x`**) | **`0` / `0`** |
+| **`Pythia-410M`** | `FP16` | **`1.0846x`** (`911.37 -> 840.30 MB`, `-7.80%`) | `160.37 -> 368.36` (**`2.30x`**) | `258.94 -> 373.55` (**`1.44x`**) | **`0` / `0`** |
+| **`TinyLlama-1.1B`** | `FP32` | **`1.1436x`** (`4.40 -> 3.85 GB`, `-12.56%`) | `0.37 -> 82.39` (**`222.68x`**) | `8.86 -> 83.37` (**`9.41x`**) | **`0` / `0`** |
+| **`TinyLlama-1.1B`** | `FP8 E4M3` | **`1.0985x`** (`1.23 -> 1.12 GB`, `-8.97%`) | `84.30 -> 135.88` (**`1.61x`**) | `115.35 -> 136.20` (**`1.18x`**) | **`0` / `0`** |
+| **`TinyLlama-1.1B`** | `W8A8 INT8` | **`1.0477x`** (`1.23 -> 1.18 GB`, `-4.56%`) | `48.84 -> 125.54` (**`2.57x`**) | `74.20 -> 125.29` (**`1.69x`**) | **`0` / `0`** |
+| **`TinyLlama-1.1B`** | `GPTQ INT4` | **`1.0786x`** (`768.15 -> 712.19 MB`, `-7.29%`) | *Unsupported*<sup>4</sup> `->` **`154.67`** | *Unsupported*<sup>4</sup> `->` **`155.30`** | **`0` / `0`** |
+| **`TinyLlama-1.1B`** (`--fp4=true`) | `NVFP4` | **`1.0745x`** (`807.40 -> 751.41 MB`, `-6.93%`) | *Unsupported*<sup>4</sup> `->` **`179.36`** | *Unsupported*<sup>4</sup> `->` **`180.43`** | **`0` / `0`** |
 
-### 2.2 End-to-End 4-Row Runtime Comparison (`8` Checkpoints, Exact Display Order)
-
-Each checkpoint is measured across all four runtime stacks in order:
-1. **Row 1 — `HF + PyTorch ROCm (Native, No Quantization)`** (HuggingFace Transformers + ROCm `hipBLASLt` / `scaled_mm` / `int_mm`)
-2. **Row 2 — `BitLock + PyTorch ROCm (Native, 0 Python Overhead)`** (unquantized `.safetensors` in `Lsi4ModelRunner` linked to ROCm `libhipblaslt.so.1`)
-3. **Row 3 — `BitLock + PyTorch ROCm (Quantized, Using PyTorch)`** (`lsi4_hf` compressed tensors inside PyTorch ROCm)
-4. **Row 4 — `Pure BitLock Engine (Quantized, Vulkan 1.3+, 0 PyTorch / 0 ROCm)`** (standalone Rust/Vulkan runtime, `rocm_libraries_loaded = []`)
+### 2.3 End-to-End 4-Row Runtime Comparison (`8` Checkpoints, Exact Display Order)
 
 | Checkpoint (`Dtype`) | Runtime Configuration | Disk Size | Weight VRAM | Ratio (`Saved %`) | TTFT (`128 tok`, ms) | Prefill (`tok/s`) | Decode Eager (`tok/s`) | Decode Graph (`tok/s`) | Flips / Ties |
 | :--- | :--- | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :-: |
 | **`OLMoE-1B-7B`** (`BF16`, `64` Experts) | `HF + PyTorch ROCm (Native, No Quantization)` | `13.84 GB` | `13.84 GB` | `1.000x` | `49.72` | `2,574.67` | `69.62` | `N/A`<sup>1</sup> | `0` / `0` |
-| | `BitLock + PyTorch ROCm (Native, 0 Python)` | `13.84 GB` | `13.84 GB` | `1.000x` | `87.25` | `1,467.07` | `18.03`<sup>2</sup> | `18.86`<sup>2</sup> | `0` / `0` |
+| | `BitLock Engine + ROCm (Unquantized, 0 Python)` | `13.84 GB` | `13.84 GB` | `1.000x` | `87.25` | `1,467.07` | `18.03`<sup>2</sup> | `18.86`<sup>2</sup> | `0` / `0` |
 | | `BitLock + PyTorch ROCm (Quantized, PyTorch)` | `10.53 GB` | `10.53 GB` | `1.314x` (`-23.90%`) | `38.13` | `3,356.51` | `80.26` | `86.64` | `0` / `0` |
 | | **`Pure BitLock Engine (Quantized, Vulkan 1.3+)`** | **`10.53 GB`** | **`10.53 GB`** | **`1.314x` (`-23.90%`)** | `96.88` | `1,321.20` | **`171.00`** | **`170.20`** | **`0` / `0`** |
 | **`TinyLlama-1.1B`** (`BF16`) | `HF + PyTorch ROCm (Native, No Quantization)` | `2.20 GB` | `2.20 GB` | `1.000x` | `13.57` | `9,434.54` | `121.96` | `134.49` | `0` / `0` |
-| | `BitLock + PyTorch ROCm (Native, 0 Python)` | `2.20 GB` | `2.20 GB` | `1.000x` | `16.11` | `7,943.35` | `178.41` | `185.12` | `0` / `0` |
+| | `BitLock Engine + ROCm (Unquantized, 0 Python)` | `2.20 GB` | `2.20 GB` | `1.000x` | `16.11` | `7,943.35` | `178.41` | `185.12` | `0` / `0` |
 | | `BitLock + PyTorch ROCm (Quantized, PyTorch)` | `1.68 GB` | `1.68 GB` | `1.310x` (`-23.67%`) | `23.20` | `5,516.78` | `133.24` | `141.36` | `0` / `0` |
 | | **`Pure BitLock Engine (Quantized, Vulkan 1.3+)`** | **`1.68 GB`** | **`1.68 GB`** | **`1.310x` (`-23.67%`)** | `51.70` | `2,475.96` | **`224.65`** | **`224.03`** | **`0` / `0`** |
 | **`Pythia-410M`** (`FP16`) | `HF + PyTorch ROCm (Native, No Quantization)` | `911.37 MB` | `810.67 MB` | `1.000x` | `6.44` | `19,886.03` | `160.37` | `258.94` | `0` / `0` |
-| | `BitLock + PyTorch ROCm (Native, 0 Python)` | `911.37 MB` | `810.23 MB` | `1.000x` | `8.90` | `14,381.80` | `315.43` | `336.30` | `0` / `0` |
+| | `BitLock Engine + ROCm (Unquantized, 0 Python)` | `911.37 MB` | `810.23 MB` | `1.000x` | `8.90` | `14,381.80` | `315.43` | `336.30` | `0` / `0` |
 | | `BitLock + PyTorch ROCm (Quantized, PyTorch)` | `840.30 MB` | `739.45 MB` | `1.085x` (`-7.80%`) | `16.52` | `7,748.32` | `195.57` | `267.63` | `0` / `0` |
 | | **`Pure BitLock Engine (Quantized, Vulkan 1.3+)`** | **`840.30 MB`** | **`739.00 MB`** | **`1.085x` (`-7.80%`)** | `23.16` | `5,526.58` | **`368.36`** | **`373.55`** | **`0` / `0`** |
 | **`TinyLlama-1.1B`** (`FP32`) | `HF + PyTorch ROCm (Native, No Quantization)` | `4.40 GB` | `4.40 GB` | `1.000x` | `2,737.02` | `46.77` | `0.37` | `8.86` | `0` / `0` |
-| | `BitLock + PyTorch ROCm (Native, 0 Python)` | `4.40 GB` | `4.40 GB` | `1.000x` | `89.06` | `1,437.25` | **`105.57`** | **`107.17`** | `0` / `0` |
+| | `BitLock Engine + ROCm (Unquantized, 0 Python)` | `4.40 GB` | `4.40 GB` | `1.000x` | `89.06` | `1,437.25` | **`105.57`** | **`107.17`** | `0` / `0` |
 | | `BitLock + PyTorch ROCm (Quantized, PyTorch)` | `3.85 GB` | `3.85 GB` | `1.144x` (`-12.56%`) | `1,027.39` | `124.59` | `1.97` | `31.12` | `0` / `0` |
 | | **`Pure BitLock Engine (Quantized, Vulkan 1.3+)`** | **`3.85 GB`** | **`3.85 GB`** | **`1.144x` (`-12.56%`)** | `3,866.87` | `33.10` | `82.39` | `83.37` | **`0` / `0`** |
 | **`TinyLlama-1.1B`** (`FP8 E4M3`) | `HF + PyTorch ROCm (Native, No Quantization)` | `1.23 GB` | `1.23 GB` | `1.000x` | `11.95` | `10,712.84` | `84.30` | `115.35` | `0` / `0` |
-| | `BitLock + PyTorch ROCm (Native, 0 Python)` | `1.23 GB` | `1.23 GB` | `1.000x` | `697.08` | `183.62` | `109.15` | `110.77` | `0` / `0` |
+| | `BitLock Engine + ROCm (Unquantized, 0 Python)` | `1.23 GB` | `1.23 GB` | `1.000x` | `697.08` | `183.62` | `109.15` | `110.77` | `0` / `0` |
 | | `BitLock + PyTorch ROCm (Quantized, PyTorch)`<sup>3</sup> | `1.12 GB` | `1.12 GB` | `1.099x` (`-8.97%`) | `887.02` | `144.30` | `60.04` | `61.58` | `0` / `0` |
 | | **`Pure BitLock Engine (Quantized, Vulkan 1.3+)`** | **`1.12 GB`** | **`1.12 GB`** | **`1.099x` (`-8.97%`)** | `520.29` | `246.02` | **`135.88`** | **`136.20`** | **`0` / `0`** |
 | **`TinyLlama-1.1B`** (`W8A8 INT8`) | `HF + PyTorch ROCm (Native, No Quantization)` | `1.23 GB` | `1.23 GB` | `1.000x` | `27.48` | `4,657.89` | `48.84` | `74.20` | `0` / `0` |
-| | `BitLock + PyTorch ROCm (Native, 0 Python)` | `1.23 GB` | `1.23 GB` | `1.000x` | `359.77` | `355.79` | **`173.07`** | **`181.84`** | `0` / `0` |
+| | `BitLock Engine + ROCm (Unquantized, 0 Python)` | `1.23 GB` | `1.23 GB` | `1.000x` | `359.77` | `355.79` | **`173.07`** | **`181.84`** | `0` / `0` |
 | | `BitLock + PyTorch ROCm (Quantized, PyTorch)` | `1.18 GB` | `1.18 GB` | `1.048x` (`-4.56%`) | `359.38` | `356.17` | `109.99` | `115.68` | `0` / `0` |
 | | **`Pure BitLock Engine (Quantized, Vulkan 1.3+)`** | **`1.18 GB`** | **`1.17 GB`** | **`1.048x` (`-4.56%`)** | `351.08` | `364.59` | `125.54` | `125.29` | **`0` / `0`** |
 | **`TinyLlama-1.1B`** (`GPTQ INT4`) | `HF + PyTorch ROCm (Native, No Quantization)` | `768.15 MB` | `768.15 MB` | `1.000x` | — | — | *Unsupported*<sup>4</sup> | *Unsupported*<sup>4</sup> | `—` |
-| | `BitLock + PyTorch ROCm (Native, 0 Python)` | `768.15 MB` | `746.77 MB` | `1.000x` | `463.37` | `276.24` | `124.38` | `127.60` | `0` / `0` |
+| | `BitLock Engine + ROCm (Unquantized, 0 Python)` | `768.15 MB` | `746.77 MB` | `1.000x` | `463.37` | `276.24` | `124.38` | `127.60` | `0` / `0` |
 | | `BitLock + PyTorch ROCm (Quantized, PyTorch)` | `712.19 MB` | `711.78 MB` | `1.079x` (`-7.29%`) | `459.49` | `278.57` | `86.22` | `88.97` | `0` / `0` |
 | | **`Pure BitLock Engine (Quantized, Vulkan 1.3+)`** | **`712.19 MB`** | **`690.48 MB`** | **`1.079x` (`-7.29%`)** | `617.51` | `207.28` | **`154.67`** | **`155.30`** | **`0` / `0`** |
 | **`TinyLlama-1.1B`** (`NVFP4`, `--fp4=true`) | `HF + PyTorch ROCm (Native, No Quantization)` | `807.40 MB` | `807.40 MB` | `1.000x` | — | — | *Unsupported*<sup>4</sup> | *Unsupported*<sup>4</sup> | `—` |
-| | `BitLock + PyTorch ROCm (Native, 0 Python)` | `807.40 MB` | `746.77 MB` | `1.000x` | `819.96` | `156.11` | `95.36` | `97.24` | `0` / `0` |
+| | `BitLock Engine + ROCm (Unquantized, 0 Python)` | `807.40 MB` | `746.77 MB` | `1.000x` | `819.96` | `156.11` | `95.36` | `97.24` | `0` / `0` |
 | | `BitLock + PyTorch ROCm (Quantized, PyTorch)` | `751.41 MB` | `751.05 MB` | `1.075x` (`-6.93%`) | `821.46` | `155.82` | `64.50` | `66.54` | `0` / `0` |
 | | **`Pure BitLock Engine (Quantized, Vulkan 1.3+)`** | **`751.41 MB`** | **`690.48 MB`** | **`1.075x` (`-6.93%`)** | `523.61` | `244.46` | **`179.36`** | **`180.43`** | **`0` / `0`** |
 
 *(<sup>1</sup> Stock HuggingFace `OlmoeExperts` performs an unpinned host tensor copy that prevents `torch.cuda.CUDAGraph` capture on Row 1. <sup>2</sup> Row 2 unquantized `OLMoE` loops `hipBLASLt` per routed expert, whereas Row 4 executes grouped batched Vulkan `MoE` at `171.00 tok/s`. <sup>3</sup> Row 3 uses the frozen RDNA 4 HIP backend covered by [`KNOWN_ISSUES.md`](KNOWN_ISSUES.md); Row 4 Vulkan runs `FP8 E4M3` with `0` issues. <sup>4</sup> Stock PyTorch ROCm on `gfx1201` has no native `.g_idx` `GPTQ` or `NVFP4` (`E2M1`+`UE4M3`) GEMM kernels.)*
 
-### 2.3 Equivalence, Multimodal/`MoE`, Cross-Vendor Portability & RDNA 4 HIP Status
+### 2.4 Equivalence, Multimodal/`MoE`, Cross-Vendor Portability & RDNA 4 HIP Status
 
 - **`23/23` Standard Equivalence Cases (`Vulkan`):** `100%` PASS across all `7` primary dtypes, `12` `--disable-*` lockouts, `3` `--accuracy-mode strict` runs, and bounded-RAM (`--max-memory 512M`) streaming (`0` divergences, `0` ties).
 - **`27/27` Multimodal (`Conv1d`/`2d`/`3d`) & `2D`/`3D` `MoE` + `vLLM` DMA-BUF:** `27/27` PASS across vision, audio, and fused/separate `MoE` (`0 / 2,592` divergences, **`1.05x–1.44x`** speedups up to **`1,984.42 tok/s`**), plus zero-copy PyTorch `<->` Vulkan `VK_EXT_external_memory_dma_buf` PASS.
