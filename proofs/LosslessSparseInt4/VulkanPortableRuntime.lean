@@ -7,7 +7,7 @@ Copyright (c) 2026 BitLock Maintainers & Contributors
   ========================================
   Pure `Init`-only Lean `4.35.0` formal verification of the cross-vendor Vulkan `1.3+` /
   SPIR-V `1.6` portable compute runtime (`GENERAL_VULKAN_IMPLEMENTATION_PLAN.md` §8,
-  `Core Rule 13`), proving twelve primary theorems before shader authoring:
+  `Core Rule 13`), proving thirteen primary theorems before shader authoring:
 
     1. **`vulkan_subgroup_reduce_agnostic_exact`:**
        For every power-of-two subgroup size `S ∈ {8, 16, 32, 64, 128}` and workgroup size
@@ -128,6 +128,18 @@ Copyright (c) 2026 BitLock Maintainers & Contributors
            sensitivity completely for all `tileBytes >= 1,424` and `tops10 >= 8` (`>= 0.8 TOPS`), and
            `8 * kCols` (`kCols <= 8,388,608`) fits inside `64 MiB` `L3` where GDDR6 billing overestimates
            `H_64` activation-slicer memory latency by `>= 4x` whenever `bwL3 >= 4 * bwGddr6`.
+
+    13. **`vulkan_perm_k_subfmt2_unscaled_gidx_bounded_span_and_scale_exact`:**
+        Certifies zero-`BFP24`-truncation permuted `.g_idx` `GPTQ` `subfmt 2` exact `BF16`/`FP16`
+        bounded-span `i64` decoding (`gpu_vulkan/gemv/gemv_gptq_fast.comp`):
+        (1) `subfmt 2` `+8` bias hoist exact identity `(qv - 8) - (qz - 8) = qv - qz`;
+        (2) concrete `>= 16`-octave unrotated `BF16` `BFP24` truncation counterexample
+            (`4 * rneGridIndex 2 129 = 128 != 129`);
+        (3) unscaled `(B = 19, S = 38, WMax = 256)` `8`-column bounded-span exact `i64` sum
+            (`|w_x| <= 524,032 < 2^19`, `|sum8_u| < 2^60 < i64WindowLimit`);
+        (4) hoisted `8`-column `FP16`/`BF16` companion scale factorization (`B = 30, S = 27`)
+            proving `sum8_u * sc_odd = gidxBoundedSpanSumAt (eBase + eSc) terms_sc` and bit-for-bit
+            identical canonical `StickyAccI64` state (`gidxBoundedSpanSumAt_mul_scale_exact`).
 
   Used by:
     - `LosslessSparseInt4` root library and `LosslessSparseInt4.AxiomAudit`
@@ -4898,6 +4910,210 @@ theorem vulkan_gddr6_multislice_vs_packed_float_roofline_law :
       rw [hScale]
       exact Nat.mul_le_mul_left (250 * (8 * kCols)) hBwL3
 
+/-! ## 13. Permuted `.g_idx` `GPTQ` `subfmt 2` Unscaled `i64` Bounded-Span & Hoisted Scale (`Phase V.62`) -/
+
+private theorem gidxShiftedTermAt_mul_scale (eBase eSc sc : Int) (te : Int × Int) :
+    gidxShiftedTermAt eBase te * sc =
+      gidxShiftedTermAt (eBase + eSc) (te.1 * sc, te.2 + eSc) := by
+  by_cases hp : te.1 = 0
+  · have hb0 : (te.1 == 0) = true := beq_iff_eq.mpr hp
+    have hpSc0 : te.1 * sc = 0 := by rw [hp, Int.zero_mul]
+    have hbSc0 : (te.1 * sc == 0) = true := beq_iff_eq.mpr hpSc0
+    unfold gidxShiftedTermAt
+    simp [hb0, hbSc0]
+  · have hbNe : (te.1 == 0) = false := beq_false_of_ne hp
+    by_cases hsc : sc = 0
+    · unfold gidxShiftedTermAt
+      simp [hbNe, hsc]
+    · have hpScNe : te.1 * sc ≠ 0 := Int.mul_ne_zero hp hsc
+      have hbScNe : (te.1 * sc == 0) = false := beq_false_of_ne hpScNe
+      have hExpEq : (te.2 + eSc) - (eBase + eSc) = te.2 - eBase := by omega
+      unfold gidxShiftedTermAt
+      simp only [hbNe, hbScNe, Bool.false_eq_true, ↓reduceIte]
+      rw [hExpEq]
+      rw [Int.mul_assoc, Int.mul_comm ((2 ^ (te.2 - eBase).toNat : Nat) : Int) sc, ← Int.mul_assoc]
+
+private theorem gidxBoundedSpanSumAt_foldl_mul_scale (eBase eSc sc s0 : Int)
+    (terms : List (Int × Int)) :
+    terms.foldl (fun s te => s + gidxShiftedTermAt eBase te) s0 * sc =
+      (terms.map (fun te => (te.1 * sc, te.2 + eSc))).foldl
+        (fun s te => s + gidxShiftedTermAt (eBase + eSc) te) (s0 * sc) := by
+  induction terms generalizing s0 with
+  | nil => rfl
+  | cons te rest ih =>
+    simp only [List.map_cons, List.foldl_cons]
+    have hInit : (s0 + gidxShiftedTermAt eBase te) * sc =
+        s0 * sc + gidxShiftedTermAt (eBase + eSc) (te.1 * sc, te.2 + eSc) := by
+      rw [Int.add_mul, gidxShiftedTermAt_mul_scale]
+    rw [← hInit]
+    exact ih (s0 + gidxShiftedTermAt eBase te)
+
+/-- Exact linearity of bounded-span `8`-column shifted integer summation under an arbitrary
+    common `(sc, eSc)` group scale factor (`Core Rule 13`, `Phase V.62`). -/
+theorem gidxBoundedSpanSumAt_mul_scale_exact (eBase eSc sc : Int) (terms : List (Int × Int)) :
+    gidxBoundedSpanSumAt eBase terms * sc =
+      gidxBoundedSpanSumAt (eBase + eSc) (terms.map (fun te => (te.1 * sc, te.2 + eSc))) := by
+  unfold gidxBoundedSpanSumAt
+  have h := gidxBoundedSpanSumAt_foldl_mul_scale eBase eSc sc 0 terms
+  rwa [Int.zero_mul] at h
+
+/-- **Primary Theorem 13 (`vulkan_perm_k_subfmt2_unscaled_gidx_bounded_span_and_scale_exact`):**
+    Formal verification of zero-`BFP24`-truncation permuted `.g_idx` `GPTQ` `subfmt 2`
+    exact `BF16`/`FP16` decoding in `gpu_vulkan/gemv/gemv_gptq_fast.comp`:
+    1. **`subfmt 2` `+8` Bias Hoist Identity:** `(qv - 8) - (qz - 8) = qv - qz`.
+    2. **Unrotated `>= 16`-Octave `BF16` `BFP24` Truncation Witness:** `4 * rneGridIndex 2 129 = 128 ≠ 129`
+       (when an unrotated `64`-col `SwiGLU`/`RoPE` block spans `>= 16` octaves, `BFP24` truncates `sig11`).
+    3. **Unscaled `(B = 19, S = 38, WMax = 256)` Exact `8`-Column `i64` Reduction:**
+       For `|w_eff| <= 256`, `1 <= sig11 < 2^11`, and span `<= 38`, `w_x` fits in `19` bits (`< 2^19`),
+       and `sum8_u` stays strictly `< 2^60 < i64WindowLimit` with exact `StickyAccI64` equivalence.
+    4. **Hoisted `8`-Column `FP16`/`BF16` Companion Scale Factorization (`B = 30, S = 27`):**
+       When all `<= 8` columns in a `blk64` sub-group share uniform scale `(sc_odd, eSc)` with
+       `|sc_odd| < 2048` and exponent span `<= 27`, scaling `sum8_u * sc_odd` once after the
+       `8`-column integer sum produces the **exact same `StickyAccI64Canonical` state** and
+       non-overflowing `64`-bit integer value as per-column companion scaling (`gidxBoundedSpanSumAt_mul_scale_exact`). -/
+theorem vulkan_perm_k_subfmt2_unscaled_gidx_bounded_span_and_scale_exact :
+    -- (1) `subfmt 2` `+8` bias hoist exact identity
+    (∀ qv qz : Int, (qv - 8) - (qz - 8) = qv - qz) ∧
+    -- (2) Concrete `>= 16`-octave `BF16` `BFP24` truncation counterexample
+    (4 * rneGridIndex 2 129 = 128 ∧ 4 * rneGridIndex 2 129 ≠ 129) ∧
+    -- (3) Unscaled `(B = 19, S = 38, WMax = 256)` exact `8`-column `i64` sum & fold
+    ((∀ (w_eff sgn_el : Int) (sig11 : Nat),
+        w_eff.natAbs ≤ 256 → 1 ≤ sig11 → sig11 < 2 ^ 11 → (sgn_el = 1 ∨ sgn_el = -1) →
+        let w_x : Int := w_eff * (sgn_el * (sig11 : Int))
+        w_x.natAbs ≤ 256 * 2047 ∧
+        w_x.natAbs < 2 ^ 19 ∧
+        (bv32OfSigned w_x).toInt = w_x ∧
+        w_x.natAbs < i64WindowLimit ∧
+        (bv64OfSigned w_x).toInt = w_x) ∧
+     (∀ (eBase : Int) (cols : List (Int × Int × Int)),
+        cols.length ≤ 8 →
+        (∀ c ∈ cols,
+          c.1 * c.2.1 = 0 ∨
+          (c.1.natAbs ≤ 256 ∧ 1 ≤ c.2.1.natAbs ∧ c.2.1.natAbs < 2 ^ 11 ∧
+           eBase ≤ c.2.2 ∧ c.2.2 ≤ eBase + 38)) →
+        let terms_u := cols.map (fun c => (c.1 * c.2.1, c.2.2))
+        let sum8_u := gidxBoundedSpanSumAt eBase terms_u
+        sum8_u.natAbs < 2 ^ 60 ∧ sum8_u.natAbs < i64WindowLimit ∧
+        (bv64OfSigned sum8_u).toInt = sum8_u ∧ (gidxBv64SumFold eBase terms_u).toInt = sum8_u ∧
+        gidxRawMergeFold terms_u = stickyAccI64Canonicalize ⟨sum8_u, eBase⟩ ∧
+        gidxSkipZeroMergeFold terms_u = stickyAccI64Canonicalize ⟨sum8_u, eBase⟩ ∧
+        StickyAccI64Canonical (gidxSkipZeroMergeFold terms_u) ∧
+        (sum8_u = 0 ↔ (gidxSkipZeroMergeFold terms_u).acc = 0))) ∧
+    -- (4) Hoisted `(B = 30, S = 27)` uniform companion scale factorization exactness
+    (∀ (eBase eSc sc_odd : Int) (cols : List (Int × Int × Int)),
+      sc_odd.natAbs < 2048 →
+      cols.length ≤ 8 →
+      (∀ c ∈ cols,
+        c.1 * c.2.1 = 0 ∨
+        (c.1.natAbs ≤ 256 ∧ 1 ≤ c.2.1.natAbs ∧ c.2.1.natAbs < 2 ^ 11 ∧
+         eBase ≤ c.2.2 ∧ c.2.2 ≤ eBase + 27)) →
+      let terms_u := cols.map (fun c => (c.1 * c.2.1, c.2.2))
+      let sum8_u := gidxBoundedSpanSumAt eBase terms_u
+      let terms_sc := cols.map (fun c => ((c.1 * c.2.1) * sc_odd, c.2.2 + eSc))
+      let sum8_sc := gidxBoundedSpanSumAt (eBase + eSc) terms_sc
+      sum8_u.natAbs < 2 ^ 60 ∧
+      sum8_u.natAbs < i64WindowLimit ∧
+      (bv64OfSigned sum8_u).toInt = sum8_u ∧
+      sum8_u * sc_odd = sum8_sc ∧
+      (sum8_u * sc_odd).natAbs < 2 ^ 60 ∧
+      (sum8_u * sc_odd).natAbs < i64WindowLimit ∧
+      (bv64OfSigned (sum8_u * sc_odd)).toInt = sum8_u * sc_odd ∧
+      stickyAccI64Canonicalize ⟨sum8_u * sc_odd, eBase + eSc⟩ = gidxSkipZeroMergeFold terms_sc ∧
+      StickyAccI64Canonical (stickyAccI64Canonicalize ⟨sum8_u * sc_odd, eBase + eSc⟩)) := by
+  have hR19 := gidxRegime_col_and_fold 19 38 256 2
+    (by decide) (by decide) (by decide) (by decide) (by decide) (by decide)
+  have hR30 := gidxRegime_col_and_fold 30 27 256 2048
+    (by decide) (by decide) (by decide) (by decide) (by decide) (by decide)
+  have hUnscFold : ∀ (eBase : Int) (cols : List (Int × Int × Int)),
+      cols.length ≤ 8 →
+      (∀ c ∈ cols,
+        c.1 * c.2.1 = 0 ∨
+        (c.1.natAbs ≤ 256 ∧ 1 ≤ c.2.1.natAbs ∧ c.2.1.natAbs < 2 ^ 11 ∧
+         eBase ≤ c.2.2 ∧ c.2.2 ≤ eBase + 38)) →
+      let terms_u := cols.map (fun c => (c.1 * c.2.1, c.2.2))
+      let sum8_u := gidxBoundedSpanSumAt eBase terms_u
+      sum8_u.natAbs < 2 ^ 60 ∧ sum8_u.natAbs < i64WindowLimit ∧
+      (bv64OfSigned sum8_u).toInt = sum8_u ∧ (gidxBv64SumFold eBase terms_u).toInt = sum8_u ∧
+      gidxRawMergeFold terms_u = stickyAccI64Canonicalize ⟨sum8_u, eBase⟩ ∧
+      gidxSkipZeroMergeFold terms_u = stickyAccI64Canonicalize ⟨sum8_u, eBase⟩ ∧
+      StickyAccI64Canonical (gidxSkipZeroMergeFold terms_u) ∧
+      (sum8_u = 0 ↔ (gidxSkipZeroMergeFold terms_u).acc = 0) := by
+    intro eBase cols hLen hCols
+    let cols4 := cols.map (fun c => (c.1, c.2.1, (1 : Int), c.2.2))
+    have hLen4 : cols4.length ≤ 8 := by dsimp only [cols4]; rw [List.length_map]; exact hLen
+    have hCols4 : ∀ c4 ∈ cols4,
+        (c4.1 * c4.2.1) * c4.2.2.1 = 0 ∨
+        (c4.1.natAbs ≤ 256 ∧ 1 ≤ c4.2.1.natAbs ∧ c4.2.1.natAbs < 2 ^ 11 ∧
+         c4.2.2.1.natAbs < 2 ∧ eBase ≤ c4.2.2.2 ∧ c4.2.2.2 ≤ eBase + (38 : Int)) := by
+      intro c4 hcMem
+      rcases List.mem_map.mp hcMem with ⟨c, hcOrig, rfl⟩
+      rcases hCols c hcOrig with hZ | ⟨hW, hALo, hAHi, heLo, heHi⟩
+      · exact Or.inl (by rw [Int.mul_one]; exact hZ)
+      · exact Or.inr ⟨hW, hALo, hAHi, show ((1 : Int)).natAbs < 2 by decide, heLo, heHi⟩
+    have hRes := hR19.2 eBase cols4 hLen4 hCols4
+    dsimp only [] at hRes
+    have hTermsEq : cols4.map (fun c4 => ((c4.1 * c4.2.1) * c4.2.2.1, c4.2.2.2)) =
+        cols.map (fun c => (c.1 * c.2.1, c.2.2)) := by
+      dsimp only [cols4]
+      rw [List.map_map]
+      apply List.map_congr_left
+      intro c _
+      exact Prod.ext (Int.mul_one _) rfl
+    rwa [hTermsEq] at hRes
+  refine ⟨fun qv qz => by omega, by decide, ⟨?_, hUnscFold⟩, ?_⟩
+  · intro w_eff sgn_el sig11 hW hSigLo hSigHi hSgn
+    have hCol := hR19.1 w_eff 1 sgn_el sig11 hW hSigLo hSigHi hSgn (by decide)
+    dsimp only [] at hCol ⊢
+    rw [Int.mul_one] at hCol
+    exact ⟨hCol.1, hCol.2.2.2.1, hCol.2.1, hCol.2.2.2.2.1, hCol.2.2.2.2.2⟩
+  · intro eBase eSc sc_odd cols hScOdd hLen hCols
+    have hU := hUnscFold eBase cols hLen (fun c hc => by
+      rcases hCols c hc with hZ | ⟨hW, hALo, hAHi, heLo, heHi⟩
+      · exact Or.inl hZ
+      · exact Or.inr ⟨hW, hALo, hAHi, heLo, by omega⟩)
+    let colsSc4 := cols.map (fun c => (c.1, c.2.1, sc_odd, c.2.2 + eSc))
+    have hLenSc : colsSc4.length ≤ 8 := by dsimp only [colsSc4]; rw [List.length_map]; exact hLen
+    have hColsSc : ∀ c4 ∈ colsSc4,
+        (c4.1 * c4.2.1) * c4.2.2.1 = 0 ∨
+        (c4.1.natAbs ≤ 256 ∧ 1 ≤ c4.2.1.natAbs ∧ c4.2.1.natAbs < 2 ^ 11 ∧
+         c4.2.2.1.natAbs < 2048 ∧ eBase + eSc ≤ c4.2.2.2 ∧ c4.2.2.2 ≤ (eBase + eSc) + (27 : Int)) := by
+      intro c4 hcMem
+      rcases List.mem_map.mp hcMem with ⟨c, hcOrig, rfl⟩
+      rcases hCols c hcOrig with hZ | ⟨hW, hALo, hAHi, heLo, heHi⟩
+      · exact Or.inl (by rw [hZ, Int.zero_mul])
+      · dsimp only []
+        exact Or.inr ⟨hW, hALo, hAHi, hScOdd, by omega, by omega⟩
+    have hSc := hR30.2 (eBase + eSc) colsSc4 hLenSc hColsSc
+    dsimp only [] at hSc
+    have hTermsScEq : colsSc4.map (fun c4 => ((c4.1 * c4.2.1) * c4.2.2.1, c4.2.2.2)) =
+        cols.map (fun c => ((c.1 * c.2.1) * sc_odd, c.2.2 + eSc)) := by
+      dsimp only [colsSc4]
+      rw [List.map_map]
+      rfl
+    rw [hTermsScEq] at hSc
+    dsimp only [] at hU ⊢
+    let terms_u := cols.map (fun c => (c.1 * c.2.1, c.2.2))
+    let sum8_u := gidxBoundedSpanSumAt eBase terms_u
+    let terms_sc := cols.map (fun c => ((c.1 * c.2.1) * sc_odd, c.2.2 + eSc))
+    let sum8_sc := gidxBoundedSpanSumAt (eBase + eSc) terms_sc
+    have hMulEq : sum8_u * sc_odd = sum8_sc := by
+      dsimp only [sum8_u, sum8_sc, terms_u, terms_sc]
+      rw [gidxBoundedSpanSumAt_mul_scale_exact eBase eSc sc_odd]
+      rw [List.map_map]
+      rfl
+    have hCanEq : stickyAccI64Canonicalize ⟨sum8_u * sc_odd, eBase + eSc⟩ =
+        gidxSkipZeroMergeFold terms_sc := by
+      rw [hMulEq]
+      exact hSc.2.2.2.2.2.1.symm
+    have hCanOk : StickyAccI64Canonical (stickyAccI64Canonicalize ⟨sum8_u * sc_odd, eBase + eSc⟩) := by
+      rw [hCanEq]
+      exact hSc.2.2.2.2.2.2.1
+    exact ⟨hU.1, hU.2.1, hU.2.2.1, hMulEq,
+           by rw [hMulEq]; exact hSc.1,
+           by rw [hMulEq]; exact hSc.2.1,
+           by rw [hMulEq]; exact hSc.2.2.1,
+           hCanEq, hCanOk⟩
+
 end LosslessSparseInt4.VulkanPortableRuntime
 
 namespace LosslessSparseInt4
@@ -4916,6 +5132,7 @@ export VulkanPortableRuntime (
   vulkan_gidx_8col_bounded_span_i64_sum_exact
   vulkan_nvfp4_swar_qb_ballot_skip_exact
   vulkan_gddr6_multislice_vs_packed_float_roofline_law
+  vulkan_perm_k_subfmt2_unscaled_gidx_bounded_span_and_scale_exact
   vulkan_subgroup_divides_workgroup
   twoLevelFinSum_eq_flat
   stickyTreeOfFin_spec
@@ -4947,6 +5164,7 @@ export VulkanPortableRuntime (
   fp16TwoWinFinalize_spec
   unpackBf16Fp16ToDyadicSig11_spec
   rat10fsMax_lt_of_lt_of_lt
+  gidxBoundedSpanSumAt_mul_scale_exact
 )
 
 end LosslessSparseInt4
