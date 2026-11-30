@@ -1,6 +1,6 @@
 # BitLock
 
-**Authors:** Dimitri Spencer (First Author), with Gemini Argon, Gemini Hydrogen, and Gemini Carbon (Co-Authors)
+**Authors:** dimitri91209 (First Author), with Gemini Argon, Gemini Hydrogen, and Gemini Carbon (Co-Authors)
 
 **BitLock** (`bitlock` / `lsi4` v0.3) is a data-free, `100%` bit-exact quantization compiler and zero-decompression GPU runtime for `.safetensors` models across **`FP32`**, **`FP16`**, **`BF16`**, **`FP8`** (`E4M3` / `E5M2`), **`INT8`**, **`GPTQ` / `AWQ` `INT4`**, and **`NVFP4`** (`E2M1` + `UE4M3`).
 
