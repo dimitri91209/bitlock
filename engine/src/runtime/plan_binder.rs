@@ -1973,7 +1973,6 @@ pub(super) struct VulkanLinearPlan {
     pub(super) transform_kind: u32,
     pub(super) any_h64_swiz: bool,
     pub(super) has_h64_csr: bool,
-    pub(super) has_perm_k: bool,
     pub(super) gidx_g16: bool,
     pub(super) use_u128_companion: bool,
     pub(super) torch_stage_rne: bool,
@@ -2157,55 +2156,6 @@ impl VulkanLinearPlan {
                     )?;
                     graph.cmd_barrier_compute_rw();
                     (Some(b_h64), Some(b_h64))
-                } else if self.has_perm_k && n_tokens <= 4 {
-                    if let Some((gi_buf, gi_off, gi_len)) = gi_bind {
-                        if gi_len >= (k as u64) * 8 {
-                            let num_b64 = k.div_ceil(64) as usize;
-                            let mut h64_guard = self.h64_scratch.lock().unwrap();
-                            let need_alloc = h64_guard
-                                .as_ref()
-                                .is_none_or(|(cap_n, _)| *cap_n < n_tokens);
-                            if need_alloc {
-                                let cap_n = n_tokens.max(16);
-                                let cap_bytes = (cap_n as usize)
-                                    .saturating_mul(num_b64)
-                                    .saturating_mul(RDNA4_ACT_TILE_STRIDE_WORDS * 4)
-                                    .max(16);
-                                let buf = vk.create_rw_uninit_buf("vk_lin_h64_act", cap_bytes)?;
-                                *h64_guard = Some((cap_n, buf));
-                            }
-                            let b_act = VulkanBackend::buf_binding(&h64_guard.as_ref().unwrap().1);
-                            drop(h64_guard);
-                            let perm_k_bind = Some((gi_buf, gi_off + (k as u64) * 4, (k as u64) * 4));
-                            let tkind = encode_act_quant_transform_kind(
-                                0,
-                                0,
-                                ACT_VIEW_IU8,
-                                ACT_VIEW_NONE,
-                            ) | ACT_QUANT_BFP24_PROMOTE_BITS;
-                            vk.record_h64_quant_act_tiles(
-                                graph,
-                                x_bind,
-                                perm_k_bind,
-                                None,
-                                0,
-                                Some(b_act),
-                                None,
-                                None,
-                                1.0f32,
-                                n_tokens,
-                                k,
-                                act_d as u32,
-                                tkind,
-                            )?;
-                            graph.cmd_barrier_compute_rw();
-                            (Some(b_act), None)
-                        } else {
-                            (None, None)
-                        }
-                    } else {
-                        (None, None)
-                    }
                 } else {
                     (None, None)
                 };
@@ -11299,7 +11249,6 @@ impl Lsi4Runtime {
                 transform_kind: 0,
                 any_h64_swiz: false,
                 has_h64_csr: false,
-                has_perm_k: false,
                 gidx_g16: raw_gidx_g16,
                 use_u128_companion: use_u128_raw,
                 torch_stage_rne: false,
@@ -11738,7 +11687,6 @@ impl Lsi4Runtime {
             transform_kind: parsed.transform_kind,
             any_h64_swiz,
             has_h64_csr: parsed.has_h64_csr,
-            has_perm_k: (parsed.mc_words[MC_WORD_STATIC_FLAGS] & VK_MC_FLAG_GIDX_HAS_PERM_K) != 0,
             gidx_g16: parsed.gidx_per_g16,
             use_u128_companion: parsed.sub64_comp,
             torch_stage_rne,

@@ -5061,6 +5061,28 @@ impl<B: BackendRunnerOps> ModelRunnerCore<B> {
         is_decode_step: bool,
         pos_override: u32,
     ) -> Result<(), String> {
+        self.record_decoder_stack_range(
+            b,
+            ws,
+            rec,
+            n_tokens,
+            is_decode_step,
+            pos_override,
+            0..self.layers.len(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_decoder_stack_range(
+        &self,
+        b: &B,
+        ws: &ModelWorkspace<B>,
+        rec: &mut B::Recorder,
+        n_tokens: u32,
+        is_decode_step: bool,
+        pos_override: u32,
+        layer_range: std::ops::Range<usize>,
+    ) -> Result<(), String> {
         let dt = self.cfg.act_dtype;
         let h = self.cfg.hidden_size as u32;
         let n_qh = self.cfg.num_attention_heads as u32;
@@ -5094,7 +5116,8 @@ impl<B: BackendRunnerOps> ModelRunnerCore<B> {
         let mlp_out_s = b.buf_slice(&ws.mlp_out_buf);
         let state_s = b.buf_slice(&ws.decode_state_buf);
 
-        for (li, layer) in self.layers.iter().enumerate() {
+        for li in layer_range {
+            let layer = &self.layers[li];
             let kc_s = b.buf_slice(&ws.k_caches[li]);
             let vc_s = b.buf_slice(&ws.v_caches[li]);
 
@@ -6224,10 +6247,44 @@ impl<B: BackendRunnerOps> ModelRunnerCore<B> {
             self.run_multimodal_prefill_frontend(b, ws, prompt_ids[0], p_len as u32)?;
         }
 
-        // Step C: Single-submission decoder stack + last-token final norm + lm_head + GPU argmax
+        // Step C: Decoder stack (chunked every 2 layers on multi-token FP32 or >= 512-token prompts
+        // so single Vulkan command buffers stay well below OS/driver ~2.0s TDR watchdogs) +
+        // last-token final norm + lm_head + GPU argmax.
+        let chunk_layers = if (dt == LSI4_DTYPE_F32 && p_len > 8) || p_len >= 512 {
+            2usize
+        } else {
+            self.layers.len().max(1)
+        };
         {
+            let total_layers = self.layers.len();
+            let mut l_start = 0usize;
+            while l_start + chunk_layers < total_layers {
+                let l_end = l_start + chunk_layers;
+                let mut rec = b.begin_eager()?;
+                self.record_decoder_stack_range(
+                    b,
+                    ws,
+                    &mut rec,
+                    p_len as u32,
+                    false,
+                    0,
+                    l_start..l_end,
+                )?;
+                b.submit_eager_and_wait(rec)?;
+                l_start = l_end;
+            }
             let mut rec = b.begin_eager()?;
-            self.record_decoder_stack(b, ws, &mut rec, p_len as u32, false, 0)?;
+            if l_start < total_layers {
+                self.record_decoder_stack_range(
+                    b,
+                    ws,
+                    &mut rec,
+                    p_len as u32,
+                    false,
+                    0,
+                    l_start..total_layers,
+                )?;
+            }
             // Copy last token hidden vector `[p_len - 1, H]` -> `last_hidden_buf[0, H]` (offset 0!)
             let last_off = ((p_len - 1) * self.cfg.hidden_size * eb) as u64;
             let row_bytes = (self.cfg.hidden_size * eb) as u64;

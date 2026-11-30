@@ -362,12 +362,23 @@ void stage_acts_16col(uint a_lid, uint wg_n0, uint kg16, uint act_dt, bool direc
         int sum4 = 0;
         uint has_b1_u = 0u;
         uint has_b0_u = 0u;
+        uint bfp24_inexact_u = 0u;
         if (valid_tok && any_nz_u != 0u) {
             for (uint j = 0u; j < 4u; ++j) {
                 int q23 = 0;
-                if (els[j].sig24 != 0u && els[j].nonfin == 0u) {
-                    q23 = barrel_slice_sig26_rne_int(els[j].sign, els[j].sig24 << 2u, els[j].exp_top, ex);
-                    q23 = clamp(q23, -8388607, 8388607);
+                if (els[j].nonfin != 0u) {
+                    bfp24_inexact_u = 1u;
+                } else if (els[j].sig24 != 0u) {
+                    uint sig26 = els[j].sig24 << 2u;
+                    int q23_raw = barrel_slice_sig26_rne_int(els[j].sign, sig26, els[j].exp_top, ex);
+                    q23 = clamp(q23_raw, -8388607, 8388607);
+                    if (has_perm_k) {
+                        int t_shr = (25 - els[j].exp_top) + ex;
+                        uint s_chk = uint(clamp(t_shr, 1, 26));
+                        if (t_shr <= 0 || t_shr >= 27 || ((sig26 & ((1u << s_chk) - 1u)) != 0u) || q23 != q23_raw) {
+                            bfp24_inexact_u = 1u;
+                        }
+                    }
                 }
                 sum4 += q23;
                 int b2_v = q23 >> 16;
@@ -422,6 +433,10 @@ void stage_acts_16col(uint a_lid, uint wg_n0, uint kg16, uint act_dt, bool direc
         has_b1_u |= subgroupShuffleXor(has_b1_u, 1u);
         has_b0_u |= subgroupShuffleXor(has_b0_u, 2u);
         has_b0_u |= subgroupShuffleXor(has_b0_u, 1u);
+        if (has_perm_k) {
+            bfp24_inexact_u |= subgroupShuffleXor(bfp24_inexact_u, 2u);
+            bfp24_inexact_u |= subgroupShuffleXor(bfp24_inexact_u, 1u);
+        }
 
         if (wi == 0u) {
             if (!valid_tok || any_nz_u == 0u) {
@@ -436,14 +451,16 @@ void stage_acts_16col(uint a_lid, uint wg_n0, uint kg16, uint act_dt, bool direc
             } else {
                 s_x_exp[t_loc] = ex + 16;
                 s_x_sum[t_loc] = sum_q;
-                uint xfl_v = ((has_b1_u != 0u) ? 2u : 0u) | ((has_b0_u != 0u) ? 4u : 0u);
+                uint xfl_v = ((has_b1_u != 0u) ? 2u : 0u)
+                    | ((has_b0_u != 0u) ? 4u : 0u)
+                    | ((has_perm_k && bfp24_inexact_u != 0u) ? 0x80000000u : 0u);
                 s_x_flags[t_loc] = xfl_v;
 #if LSI4_VK_USE_COOPMAT_INT8 == 1
                 s_x_b2_sum[t_loc] = sum_b2;
                 s_x_b1_sum[t_loc] = sum_b1;
                 s_x_b0_sum[t_loc] = sum_b0;
-                if (xfl_v != 0u) {
-                    atomicOr(s_wg_xfl[xfl_slot], xfl_v);
+                if ((xfl_v & 6u) != 0u) {
+                    atomicOr(s_wg_xfl[xfl_slot], xfl_v & 6u);
                 }
 #endif
             }
@@ -1578,6 +1595,13 @@ void run_raw_per_col_gidx_gemm(
         }
 
         if (tok < pc.N) {
+            Lsi4U64 comb_sig56;
+            int comb_exp;
+            uint neg_sc, is_zero_sc, nonfin_sc;
+            combine_post_sig32_and_row_sc_int(
+                pc.ps_sig32, pc.ps_exp_flags, false, 0x3F800000u,
+                comb_sig56, comb_exp, neg_sc, is_zero_sc, nonfin_sc
+            );
             for (uint e = 0u; e < HALF_ELEMS; ++e) {
                 uint idx = lid + e * uint(LSI4_VK_LOCAL_SIZE_X);
                 uint r_loc16 = idx >> 5u;
@@ -1585,10 +1609,8 @@ void run_raw_per_col_gidx_gemm(
                 if (rm >= pc.M) {
                     break;
                 }
-                uint w0 = 0u, w1 = 0u, w2 = 0u, w3 = 0u, w4 = 0u, w5 = 0u, w6 = 0u, w7 = 0u;
-                uint bq0 = 0u, bq1 = 0u, bq2 = 0u, bq3 = 0u;
+                StickyAccI64 tot = sticky_acc_i64_zero();
                 for (uint blk64 = 0u; blk64 < num_b64; ++blk64) {
-                    StickyAccI64 acc = sticky_acc_i64_zero();
                     for (uint h8 = 0u; h8 < 8u; ++h8) {
                         uint col0 = blk64 * 64u + h8 * 8u;
                         if (col0 >= pc.K) break;
@@ -1597,44 +1619,22 @@ void run_raw_per_col_gidx_gemm(
                             use_lut, is_sc16_lut, n_grp_gidx, hm
                         );
                         if (!lsi4_i64_is_zero(sub8.acc)) {
-                            acc = sticky_acc_i64_merge(acc, sub8);
+                            tot = sticky_acc_i64_merge(tot, sub8);
                         }
                     }
-                    uint b_slot = blk64 & 3u;
-                    uint r_f32 = rne_sticky_i64_to_f32_bits(acc);
-                    if (b_slot == 0u)      bq0 = r_f32;
-                    else if (b_slot == 1u) bq1 = r_f32;
-                    else if (b_slot == 2u) bq2 = r_f32;
-                    else                   bq3 = r_f32;
-
-                    if (b_slot == 3u || blk64 + 1u == num_b64) {
-                        uint q_idx = blk64 >> 2u;
-                        uint w_slot = q_idx & 7u;
-                        uint qx = b64_256_w8_tree_quad_f32_bits(bq0, bq1, bq2, bq3);
-                        if (w_slot == 0u)      w0 = (q_idx < 8u) ? qx : vk_ieee_f32_add_bits(w0, qx);
-                        else if (w_slot == 1u) w1 = (q_idx < 8u) ? qx : vk_ieee_f32_add_bits(w1, qx);
-                        else if (w_slot == 2u) w2 = (q_idx < 8u) ? qx : vk_ieee_f32_add_bits(w2, qx);
-                        else if (w_slot == 3u) w3 = (q_idx < 8u) ? qx : vk_ieee_f32_add_bits(w3, qx);
-                        else if (w_slot == 4u) w4 = (q_idx < 8u) ? qx : vk_ieee_f32_add_bits(w4, qx);
-                        else if (w_slot == 5u) w5 = (q_idx < 8u) ? qx : vk_ieee_f32_add_bits(w5, qx);
-                        else if (w_slot == 6u) w6 = (q_idx < 8u) ? qx : vk_ieee_f32_add_bits(w6, qx);
-                        else                   w7 = (q_idx < 8u) ? qx : vk_ieee_f32_add_bits(w7, qx);
-                        bq0 = 0u; bq1 = 0u; bq2 = 0u; bq3 = 0u;
-                    }
                 }
+                if (pc.tensor_scale_s2_bits != 0x3F800000u) {
+                    tot = scale_sticky_f32_bits_compact_vk(tot, pc.tensor_scale_s2_bits);
+                }
+                uint sum_zero = lsi4_i64_is_zero(tot.acc) ? 1u : 0u;
+                uint sum_neg = lsi4_i64_is_neg(tot.acc) ? 1u : 0u;
+                StickyAccI64 scaled = apply_int_post_scale_sig56_sticky_i64(tot, comb_sig56, comb_exp, neg_sc);
                 uint bias_b = has_bias ? LSI4_LOAD_ACT_F32_BITS(bias_buf.data, rm, bias_dt) : 0u;
                 uint out_idx = tok * row_stride + rm;
                 uint prev_b = has_acc_prev ? LSI4_LOAD_ACT_F32_BITS(out_buf.data, out_idx, out_dt) : 0u;
-                uint s01 = vk_ieee_f32_add_bits(w0, w1);
-                uint s23 = vk_ieee_f32_add_bits(w2, w3);
-                uint s45 = vk_ieee_f32_add_bits(w4, w5);
-                uint s67 = vk_ieee_f32_add_bits(w6, w7);
-                uint cf = vk_ieee_f32_add_bits(
-                    vk_ieee_f32_add_bits(s01, s23),
-                    vk_ieee_f32_add_bits(s45, s67)
-                );
-                uint out_bits = finalize_f32_chunk_epilogue_vk(
-                    cf, pc.ps_sig32, pc.ps_exp_flags, pc.tensor_scale_s2_bits,
+                uint out_bits = finalize_sticky_i64_with_optional_addends_int(
+                    scaled, sum_zero, sum_neg, 0u,
+                    neg_sc, is_zero_sc, nonfin_sc,
                     has_bias, bias_b, has_acc_prev, prev_b, out_dt
                 );
                 if (out_dt == LSI4_GPU_DTYPE_F32) {
@@ -1757,7 +1757,7 @@ void main() {
         && (comp_s_mode_top == LSI4_GPU_COMP_SCALE_PER_ROW);
 #endif
 
-    bool fast_blk64_i64 = (!is_raw_mode) && hm.is_uni
+    bool fast_blk64_i64 = (!is_raw_mode) && !has_perm_k && hm.is_uni
         && ((pc.aux_flags & 6u) == 0u)
         && !swizzled_subfmt_needs_u4_shift8(hm.b0_eff_sub, hm.b0_scf, native_dt)
         && (hm.b0_scf == LSI4_GPU_TILE_SCALE_NONE || hm.b0_scf == LSI4_GPU_TILE_SCALE_EXP8_16)
@@ -2429,12 +2429,76 @@ void main() {
                 if (n_h64_passes > 1u && (((r_loc < 16u) ? sub0_h64 : sub1_h64) != cur_h64)) {
                     continue;
                 }
+                uint lo_flags = s_w_has_lo[r_loc];
                 uint w_sc_b = s_w_scale_bits[r_loc];
                 uint w_zp_b = s_w_zp_bits[r_loc];
+                if (has_perm_k && !cur_h64 && ((s_x_flags[t_loc] & 0x80000000u) != 0u)
+                    && (lo_flags == 0u) && ((w_zp_b & 0x7FFFFFFFu) == 0u)) {
+                    int izp_p = s_w_comp_zp[r_loc];
+                    uint csc_b_p = s_w_comp_sc[r_loc];
+#if LSI4_VK_GEMM_INT_MODE == 1
+                    uint eff_csc_p = csc_b_p;
+#else
+                    uint eff_csc_p = fp8_per_row_sc ? 0x3F800000u : csc_b_p;
+#endif
+                    if (((w_sc_b & 0x7FFFFFFFu) != 0u) && ((eff_csc_p & 0x7FFFFFFFu) != 0u)) {
+                        uint tb_k = tok * pc.K;
+#if LSI4_VK_GEMM_INT_MODE == 1
+                        StickySuperAccI128 exact_sub = sticky_superacc_i128_zero();
+#else
+                        StickyAccI64 exact_sub = sticky_acc_i64_zero();
+#endif
+                        for (uint c = 0u; c < 16u; ++c) {
+                            uint col = kg16 + c;
+                            if (col >= pc.K) break;
+#if LSI4_VK_USE_COOPMAT_INT8 == 1
+                            int qv = int(s_w[r_loc * 16u + c]);
+#else
+                            int qv = bitfieldExtract(int(s_w_u32[r_loc * 4u + (c >> 2u)]), int((c & 3u) * 8u), 8);
+#endif
+                            int w_eff = qv - izp_p;
+                            if (w_eff == 0) continue;
+                            uint src_col = g_idx_buf.data[pc.K + col];
+                            if (src_col >= pc.K) continue;
+                            ActDyadicElem el = LSI4_LOAD_ACT_DYADIC(x_buf.data, tb_k + src_col, act_dt);
+                            if (el.sig24 == 0u || el.nonfin != 0u) continue;
+                            int a_s24 = (el.sign != 0u) ? -int(el.sig24) : int(el.sig24);
+                            int t_exp = (el.exp_top - 23) + s_w_exp_adj[r_loc];
+#if LSI4_VK_GEMM_INT_MODE == 1
+                            StickySuperAccI128 term = sticky_superacc_i128_from_i64(
+                                lsi4_i64_mul_i32_i32(w_eff, a_s24), t_exp
+                            );
+                            exact_sub = sticky_superacc_i128_merge(exact_sub, term);
+#else
+                            StickyAccI64 term = sticky_acc_i64_from_i64(
+                                lsi4_i64_mul_i32_i32(w_eff, a_s24), t_exp
+                            );
+                            exact_sub = sticky_acc_i64_merge(exact_sub, term);
+#endif
+                        }
+#if LSI4_VK_GEMM_INT_MODE == 1
+                        if (w_sc_b != 0x3F800000u && !lsi4_u64_is_zero(lsi4_u64_or(exact_sub.hi, exact_sub.lo))) {
+                            exact_sub = scale_u128_f32_bits_compact_vk(exact_sub, w_sc_b);
+                        }
+                        if (eff_csc_p != 0x3F800000u && !lsi4_u64_is_zero(lsi4_u64_or(exact_sub.hi, exact_sub.lo))) {
+                            exact_sub = scale_u128_f32_bits_compact_vk(exact_sub, eff_csc_p);
+                        }
+                        acc[e] = sticky_superacc_i128_merge(acc[e], exact_sub);
+#else
+                        if (w_sc_b != 0x3F800000u && !lsi4_i64_is_zero(exact_sub.acc)) {
+                            exact_sub = scale_sticky_f32_bits_compact_vk(exact_sub, w_sc_b);
+                        }
+                        if (eff_csc_p != 0x3F800000u && !lsi4_i64_is_zero(exact_sub.acc)) {
+                            exact_sub = scale_sticky_f32_bits_compact_vk(exact_sub, eff_csc_p);
+                        }
+                        acc[e] = sticky_acc_i64_merge(acc[e], exact_sub);
+#endif
+                    }
+                    continue;
+                }
                 int izp = s_w_comp_zp[r_loc];
                 int sum_x16 = s_x_sum[t_loc];
                 if (((w_sc_b | w_zp_b) & 0x7FFFFFFFu) == 0u && (izp == 0 || sum_x16 == 0)) continue;
-                uint lo_flags = s_w_has_lo[r_loc];
                 bool pair_sc = (lo_flags & LSI4_W_LIMB_LO_PAIR_SC) != 0u;
                 bool sc_nz = (w_sc_b & 0x7FFFFFFFu) != 0u;
                 bool lo_sc_nz = (w_zp_b & 0x7FFFFFFFu) != 0u;
