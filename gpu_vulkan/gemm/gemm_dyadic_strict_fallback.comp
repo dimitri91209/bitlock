@@ -1,0 +1,493 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 BitLock Maintainers & Contributors
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#if LSI4_VK_USE_INT64 == 1
+#extension GL_ARB_gpu_shader_int64 : require
+#endif
+
+// gpu_vulkan/gemm/gemm_dyadic_strict_fallback.comp — Stage 2B Pure-Integer Exact Batched GEMM
+// (N >= 4) for StrictBitwise / Block64 / Two-Plane ENC_SPLIT3_BF16 / H_64 BF16 & FP16
+// (StickyAccI64, 0 u128, 0 OpTypeFloat) and Isolated FP32 / FP64 (StickySuperAccI128, 0 OpTypeFloat).
+//
+// Modes (selected at offline compile time via -DLSI4_VK_GEMM_STRICT_MODE=<0|1>):
+//   0: gemm_dyadic_strict_bf16_fp16 — Pure-integer 0-float StickyAccI64 StrictBitwise / Block64 / H_64 (0 u128)
+//   1: gemm_dyadic_strict_fp32_u128 — Pure-integer 0-float StickySuperAccI128 exact FP32 / FP64 (isolated u128)
+//
+// Why its math is exact:
+//   Decodes all swizzled Wave32 subformats (0..25), block-64 planes (including two-plane
+//   ENC_SPLIT3_BF16 across BF16/FP16/FP32/FP64), companions (scale, qzero, g_idx), and online
+//   integer WHT-64 (H_64 + Rademacher sign flips + rotated H_64 CSR) directly in integer dyadic
+//   arithmetic (`0` intermediate FP32 rounding before dot, `0` OpTypeFloat, Core Rule 14),
+//   accumulating into 62-bit StickyAccI64 (Mode 0) or 126-bit StickySuperAccI128 (Mode 1) before
+//   one single final RNE cast.
+//
+// Used by:
+//   - Compiled by gpu_vulkan/build_and_audit.py -> gpu_vulkan/bin/gemm_dyadic_strict_{bf16_fp16,fp32_u128}_{full,core13}.spv
+//   - Dispatched by engine/src/backends/vulkan/launchers.rs & engine/src/runtime/linear_executor.rs
+//
+// Calls:
+//   - gpu_vulkan/common/{storage_accessors, packed_float_unpack, swizzled_tile_unpack, block64_plane_unpack}.glsl
+//   - gpu_vulkan/include/{sticky_int64_accumulator, walsh_hadamard_integer, inline_outlier_strip, splitk_epilogue_common}.glsl
+//   - Mode 1 ONLY: gpu_vulkan/common/fp32_u128_epilogue.glsl.
+
+#ifndef LSI4_VK_GEMM_STRICT_MODE
+#define LSI4_VK_GEMM_STRICT_MODE 0
+#endif
+
+#include "storage_accessors.glsl"
+#include "packed_float_unpack.glsl"
+#include "inline_outlier_strip.glsl"
+#include "splitk_epilogue_common.glsl"
+#include "swizzled_tile_unpack.glsl"
+#include "walsh_hadamard_integer.glsl"
+#include "block64_plane_unpack.glsl"
+#if LSI4_VK_GEMM_STRICT_MODE == 1
+#include "fp32_u128_epilogue.glsl"
+#endif
+
+layout(local_size_x = LSI4_VK_LOCAL_SIZE_X, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer PlanesBuf { uint data[]; } planes_buf;
+layout(set = 0, binding = 1, std430) readonly buffer McPlanBuf { uint data[]; } mc_plan_buf;
+layout(set = 0, binding = 2, std430) readonly buffer TileDirBuf { uint data[]; } tile_dir_buf;
+layout(set = 0, binding = 3, std430) readonly buffer PlaneBBuf { uint data[]; } plane_b_buf;
+layout(set = 0, binding = 4, std430) readonly buffer XBuf { uint data[]; } x_buf;
+layout(set = 0, binding = 5, std430) readonly buffer ScaleBuf { uint data[]; } scale_buf;
+layout(set = 0, binding = 6, std430) readonly buffer QzerosBuf { uint data[]; } qzeros_buf;
+layout(set = 0, binding = 7, std430) readonly buffer GIdxBuf { uint data[]; } g_idx_buf;
+layout(set = 0, binding = 8, std430) readonly buffer CsrRowOffBuf { uint data[]; } csr_ro_buf;
+layout(set = 0, binding = 9, std430) readonly buffer CsrColIdxBuf { uint data[]; } csr_ck_buf;
+layout(set = 0, binding = 10, std430) readonly buffer CsrValsBuf { uint data[]; } csr_cv_buf;
+layout(set = 0, binding = 11, std430) readonly buffer BiasBuf { uint data[]; } bias_buf;
+layout(set = 0, binding = 12, std430) buffer OutBuf { uint data[]; } out_buf;
+
+#define LSI4_GM_PLANES_READ(w) (planes_buf.data[(w)])
+#define LSI4_GM_MC_READ(w)     (mc_plan_buf.data[(w)])
+#define LSI4_GM_DIR_READ(w)    (tile_dir_buf.data[(w)])
+#define LSI4_GM_PB_READ(w)     (plane_b_buf.data[(w)])
+#define LSI4_GM_SC_READ(w)     (scale_buf.data[(w)])
+#define LSI4_GM_ZP_READ(w)     (qzeros_buf.data[(w)])
+#define LSI4_GM_GI_READ(w)     (g_idx_buf.data[(w)])
+
+layout(push_constant) uniform GemmStrictPush {
+    uint ps_sig32;
+    uint ps_exp_flags;
+    uint tensor_scale_s2_bits;
+    uint M;
+    uint N;
+    uint K;
+    uint dtypes_packed;  // [7:0]=act_dt, [15:8]=out_dt, [23:16]=bias_dt, [31:24]=native_dt
+    uint call_flags;
+    uint out_row_stride;
+    uint aux_flags;      // bit0=tile_dir, bit1=csr, bit2=bias, bit3=raw, bit4=scale, bit5=qzeros, bit6=g_idx, bit7=plane_b
+} pc;
+
+// Shared memory:
+//   2,048 B (s_wht) + 4,096 B (s_w_*) + 1,024 B (s_x_nat_bits) + 4,096 B (s_xh64_*) = 11,264 B << 16,384 B.
+shared uint s_w_lo[256];
+shared uint s_w_hi[256];
+shared int s_w_exp[256];
+shared uint s_w_meta[256];
+shared uint s_x_nat_bits[256];
+shared uint s_xh64_lo[LSI4_VK_LOCAL_SIZE_X];
+shared uint s_xh64_hi[LSI4_VK_LOCAL_SIZE_X];
+shared int s_xh64_exp[LSI4_VK_LOCAL_SIZE_X];
+shared uint s_xh64_nf[LSI4_VK_LOCAL_SIZE_X];
+
+#if LSI4_VK_GEMM_STRICT_MODE == 1
+void accum_pair_gemm(
+    StickyAccI64 w_acc,
+    uint w_nf,
+    uint w_nz,
+    StickyAccI64 x_acc,
+    uint x_nf,
+    uint x_nz,
+    inout StickySuperAccI128 acc,
+    inout uint nonfin
+) {
+    uint psgn = 0u, tnf = 0u;
+    Lsi4U64 phi, plo;
+    int pexp = 0;
+    bool pnz = false;
+    mul_sticky_i64_pair_to_prod128(w_acc, w_nf, w_nz, x_acc, x_nf, x_nz, psgn, phi, plo, pexp, pnz, tnf);
+    if (tnf != 0u) {
+        nonfin = (nonfin == 0u) ? tnf : ieee_nonfin_add_bits_int(nonfin, tnf);
+    } else if (pnz && nonfin == 0u) {
+        StickySuperAccI128 term = sticky_superacc_i128_canonicalize(
+            StickySuperAccI128(psgn, 0u, phi, plo, pexp)
+        );
+        acc = sticky_superacc_i128_merge(acc, term);
+    }
+}
+#else
+void accum_pair_gemm(
+    StickyAccI64 w_acc,
+    uint w_nf,
+    uint w_nz,
+    StickyAccI64 x_acc,
+    uint x_nf,
+    uint x_nz,
+    inout StickyAccI64 acc,
+    inout uint nonfin
+) {
+    uint psgn = 0u, tnf = 0u;
+    Lsi4U64 phi, plo;
+    int pexp = 0;
+    bool pnz = false;
+    mul_sticky_i64_pair_to_prod128(w_acc, w_nf, w_nz, x_acc, x_nf, x_nz, psgn, phi, plo, pexp, pnz, tnf);
+    if (tnf != 0u) {
+        nonfin = (nonfin == 0u) ? tnf : ieee_nonfin_add_bits_int(nonfin, tnf);
+    } else if (pnz && nonfin == 0u) {
+        acc = sticky_acc_i64_merge(acc, fold_prod128_to_sticky_i64(psgn, phi, plo, pexp));
+    }
+}
+#endif
+
+void main() {
+    uint wg_n0 = gl_WorkGroupID.x * 16u;
+    uint wg_m0 = gl_WorkGroupID.y * 16u;
+    if (wg_m0 >= pc.M || wg_n0 >= pc.N || pc.K == 0u) {
+        return;
+    }
+    uint lid = gl_LocalInvocationID.x;
+    uint num_b64 = (pc.K + 63u) >> 6u;
+    uint act_dt = pc.dtypes_packed & 0xFFu;
+    uint out_dt = (pc.dtypes_packed >> 8u) & 0xFFu;
+    uint bias_dt = (pc.dtypes_packed >> 16u) & 0xFFu;
+    uint native_dt = (pc.dtypes_packed >> 24u) & 0xFFu;
+    bool has_tdir = (pc.aux_flags & 1u) != 0u;
+    bool do_csr = ((pc.aux_flags & 2u) != 0u) && ((pc.call_flags & LSI4_MC_CALL_INLINE_CSR) != 0u);
+    bool is_raw = (pc.aux_flags & 8u) != 0u;
+    bool has_sc = (pc.aux_flags & 16u) != 0u;
+    bool has_zp = (pc.aux_flags & 32u) != 0u;
+    bool has_gi = (pc.aux_flags & 64u) != 0u;
+    bool has_pb_bind = (pc.aux_flags & 128u) != 0u;
+
+    uint mc_flags = (!is_raw || has_sc || has_zp) ? mc_plan_buf.data[LSI4_MC_WORD_STATIC_FLAGS] : 0u;
+    uint scale_cfg = (!is_raw || has_sc || has_zp) ? mc_plan_buf.data[LSI4_MC_WORD_COMP_CFG0] : 0u;
+    uint group_size_pk = (!is_raw || has_sc || has_zp) ? mc_plan_buf.data[LSI4_MC_WORD_GROUP_SIZE_PACKED] : 0u;
+    uint scale_cols = (!is_raw || has_sc || has_zp) ? mc_plan_buf.data[LSI4_MC_WORD_SCALE_COLS] : 0u;
+    bool gidx_g16 = (mc_flags & LSI4_MC_STATIC_GIDX_PER_G16) != 0u;
+    uint raw_byte_len = is_raw ? (pc.M * pc.K * 8u) : mc_plan_buf.data[LSI4_MC_WORD_PLANES_BYTE_LEN];
+    if (has_pb_bind && raw_byte_len == 0u) {
+        raw_byte_len = plane_b_buf.data[0] & 0u;
+    }
+    bool any_h64 = !is_raw && ((mc_flags & (LSI4_VK_MC_FLAG_ANY_H64 | LSI4_MC_STATIC_HAS_H64_CSR)) != 0u);
+
+    const uint ELEMS_PER_THREAD = 256u / uint(LSI4_VK_LOCAL_SIZE_X);
+    const uint TOK_STEP = uint(LSI4_VK_LOCAL_SIZE_X) >> 6u;
+#if LSI4_VK_GEMM_STRICT_MODE == 1
+    StickySuperAccI128 acc[ELEMS_PER_THREAD];
+    for (uint e = 0u; e < ELEMS_PER_THREAD; ++e) acc[e] = sticky_superacc_i128_zero();
+#else
+    StickyAccI64 acc[ELEMS_PER_THREAD];
+    for (uint e = 0u; e < ELEMS_PER_THREAD; ++e) acc[e] = sticky_acc_i64_zero();
+#endif
+    uint nonfin[ELEMS_PER_THREAD];
+    for (uint e = 0u; e < ELEMS_PER_THREAD; ++e) nonfin[e] = 0u;
+
+    if (!any_h64) {
+        for (uint k0 = 0u; k0 < pc.K; k0 += 16u) {
+            for (uint idx = lid; idx < 256u; idx += uint(LSI4_VK_LOCAL_SIZE_X)) {
+                uint r_loc = idx >> 4u;
+                uint c_loc = idx & 15u;
+                uint rm = wg_m0 + r_loc;
+                uint col = k0 + c_loc;
+                StickyAccI64 w_acc = sticky_acc_i64_zero();
+                uint w_nf = 0u, w_nz = 0u;
+                bool w_h64 = false;
+                if (rm < pc.M && col < pc.K) {
+                    LSI4_DECODE_STRICT_WEIGHT_STICKY(
+                        LSI4_GM_PLANES_READ, LSI4_GM_MC_READ, LSI4_GM_DIR_READ, LSI4_GM_PB_READ,
+                        LSI4_GM_SC_READ, LSI4_GM_ZP_READ, LSI4_GM_GI_READ,
+                        rm, col, pc.M, pc.K, native_dt, is_raw, has_tdir, has_sc, has_zp, has_gi, gidx_g16,
+                        scale_cfg, group_size_pk, scale_cols, raw_byte_len, w_acc, w_nf, w_nz, w_h64
+                    );
+                }
+                uvec2 wu = lsi4_i64_to_uvec2(w_acc.acc);
+                s_w_lo[idx] = wu.x;
+                s_w_hi[idx] = wu.y;
+                s_w_exp[idx] = w_acc.exp2;
+                s_w_meta[idx] = pack_strict_w_meta_u32(w_nf, w_nz, w_h64);
+
+                uint tok = wg_n0 + r_loc;
+                s_x_nat_bits[idx] = (tok < pc.N && col < pc.K)
+                    ? LSI4_LOAD_ACT_F32_BITS(x_buf.data, tok * pc.K + col, act_dt)
+                    : 0u;
+            }
+            barrier();
+
+            uint k_lim = min(16u, pc.K - k0);
+            for (uint e = 0u; e < ELEMS_PER_THREAD; ++e) {
+                uint idx = lid + e * uint(LSI4_VK_LOCAL_SIZE_X);
+                uint r_loc = idx >> 4u;
+                uint t_loc = idx & 15u;
+                if (wg_m0 + r_loc < pc.M && wg_n0 + t_loc < pc.N) {
+                    for (uint kc = 0u; kc < k_lim; ++kc) {
+                        uint w_i = r_loc * 16u + kc;
+                        StickyAccI64 w_acc = StickyAccI64(
+                            lsi4_i64_from_uvec2(uvec2(s_w_lo[w_i], s_w_hi[w_i])),
+                            s_w_exp[w_i]
+                        );
+                        uint w_nf, w_nz;
+                        bool w_h64;
+                        unpack_strict_w_meta_u32(s_w_meta[w_i], w_nf, w_nz, w_h64);
+                        StickyAccI64 x_acc;
+                        uint x_nf, x_nz;
+                        unpack_f32_bits_to_sticky_with_flags(s_x_nat_bits[t_loc * 16u + kc], x_acc, x_nf, x_nz);
+                        accum_pair_gemm(w_acc, w_nf, w_nz, x_acc, x_nf, x_nz, acc[e], nonfin[e]);
+                    }
+                }
+            }
+            barrier();
+        }
+    } else {
+        uint h_ro = mc_plan_buf.data[LSI4_VK_MC_WORD_H64_CSR_RO_OFF];
+        uint h_ck = mc_plan_buf.data[LSI4_VK_MC_WORD_H64_CSR_CK_OFF];
+        uint h_cv = mc_plan_buf.data[LSI4_VK_MC_WORD_H64_CSR_CV_OFF];
+        bool do_h64_csr = (h_ro != 0u && h_ck != 0u && h_cv != 0u)
+            && ((pc.call_flags & LSI4_MC_CALL_INLINE_CSR) != 0u);
+        uint h_it[ELEMS_PER_THREAD];
+        uint h_end[ELEMS_PER_THREAD];
+        for (uint e = 0u; e < ELEMS_PER_THREAD; ++e) {
+            uint idx = lid + e * uint(LSI4_VK_LOCAL_SIZE_X);
+            uint rm_e = wg_m0 + (idx >> 4u);
+            h_it[e] = (do_h64_csr && rm_e < pc.M) ? mc_plan_buf.data[h_ro + rm_e] : 0u;
+            h_end[e] = (do_h64_csr && rm_e < pc.M) ? mc_plan_buf.data[h_ro + rm_e + 1u] : 0u;
+        }
+
+        uint tok_cnt_wg = min(16u, pc.N - wg_n0);
+        for (uint cb = 0u; cb < num_b64; ++cb) {
+            uint k_blk = cb * 64u;
+            for (uint t_base = 0u; t_base < tok_cnt_wg; t_base += TOK_STEP) {
+                uint t_sub = lid >> 6u;
+                uint lane64 = lid & 63u;
+                uint tok_tr = wg_n0 + t_base + t_sub;
+                uint col_tr = k_blk + lane64;
+                ActDyadicElem el = (t_base + t_sub < tok_cnt_wg && col_tr < pc.K)
+                    ? LSI4_LOAD_ACT_DYADIC(x_buf.data, tok_tr * pc.K + col_tr, act_dt)
+                    : act_dyadic_zero();
+                if (t_base + t_sub < tok_cnt_wg && col_tr < pc.K && el.nonfin == 0u && el.sig24 != 0u) {
+                    uint sbit = 0u;
+                    LSI4_MC_PLAN_SIGN_FLIP_BIT(LSI4_GM_MC_READ, uvec2(0u, 0u), col_tr, sbit);
+                    el.sign ^= sbit;
+                }
+                StickyAccI64 xh_acc;
+                uint xh_nf_flag;
+                blk64_transform_dyadic_int(el, lid, LSI4_GPU_TRANSFORM_WHT64_DYADIC, false, xh_acc, xh_nf_flag);
+                uvec2 xh_u = lsi4_i64_to_uvec2(xh_acc.acc);
+                s_xh64_lo[lid] = xh_u.x;
+                s_xh64_hi[lid] = xh_u.y;
+                s_xh64_exp[lid] = xh_acc.exp2;
+                s_xh64_nf[lid] = (xh_nf_flag != 0u) ? 0x7FC00000u : 0u;
+                barrier();
+
+                if (do_h64_csr) {
+                    for (uint e = 0u; e < ELEMS_PER_THREAD; ++e) {
+                        uint idx = lid + e * uint(LSI4_VK_LOCAL_SIZE_X);
+                        uint r_loc = idx >> 4u;
+                        uint t_loc = idx & 15u;
+                        uint rm_e = wg_m0 + r_loc;
+                        if (rm_e < pc.M && t_loc >= t_base && t_loc < min(t_base + TOK_STEP, tok_cnt_wg)) {
+                            uint t_rel = t_loc - t_base;
+                            uint h_sc_b = 0x3F800000u;
+                            if (has_sc && h_it[e] < h_end[e]) {
+                                LSI4_LOAD_COMP_SCALE_FROM_CFG(
+                                    LSI4_GM_SC_READ, LSI4_GM_GI_READ, true, has_gi, gidx_g16,
+                                    scale_cfg, group_size_pk, scale_cols, pc.M, pc.K, rm_e, 0u, h_sc_b
+                                );
+                            }
+                            while (h_it[e] < h_end[e]) {
+                                uint ck = mc_plan_buf.data[h_ck + h_it[e]];
+                                if (ck >= k_blk + 64u) break;
+                                if (ck >= k_blk && ck < pc.K) {
+                                    uvec2 cv64 = uvec2(
+                                        mc_plan_buf.data[h_cv + h_it[e] * 2u + 0u],
+                                        mc_plan_buf.data[h_cv + h_it[e] * 2u + 1u]
+                                    );
+                                    StickyAccI64 wc_acc;
+                                    uint wc_nf, wc_nz;
+                                    unpack_f64_bits_to_sticky_with_flags(cv64, wc_acc, wc_nf, wc_nz);
+                                    if (has_sc) {
+                                        wc_acc = scale_sticky_i64_by_f32_bits_exact(wc_acc, h_sc_b, wc_nf, wc_nz);
+                                    }
+                                    uint x_slot = t_rel * 64u + (ck - k_blk);
+                                    StickyAccI64 xc_acc = StickyAccI64(
+                                        lsi4_i64_from_uvec2(uvec2(s_xh64_lo[x_slot], s_xh64_hi[x_slot])),
+                                        s_xh64_exp[x_slot]
+                                    );
+                                    accum_pair_gemm(wc_acc, wc_nf, wc_nz, xc_acc, s_xh64_nf[x_slot], 0u, acc[e], nonfin[e]);
+                                }
+                                h_it[e] += 1u;
+                            }
+                        }
+                    }
+                }
+
+                for (uint g = 0u; g < 4u; ++g) {
+                    uint k0 = k_blk + g * 16u;
+                    if (k0 >= pc.K) break;
+                    for (uint idx = lid; idx < 256u; idx += uint(LSI4_VK_LOCAL_SIZE_X)) {
+                        uint r_loc = idx >> 4u;
+                        uint c_loc = idx & 15u;
+                        uint rm = wg_m0 + r_loc;
+                        uint col = k0 + c_loc;
+                        StickyAccI64 w_acc = sticky_acc_i64_zero();
+                        uint w_nf = 0u, w_nz = 0u;
+                        bool w_h64 = false;
+                        if (rm < pc.M && col < pc.K) {
+                            LSI4_DECODE_STRICT_WEIGHT_STICKY(
+                                LSI4_GM_PLANES_READ, LSI4_GM_MC_READ, LSI4_GM_DIR_READ, LSI4_GM_PB_READ,
+                                LSI4_GM_SC_READ, LSI4_GM_ZP_READ, LSI4_GM_GI_READ,
+                                rm, col, pc.M, pc.K, native_dt, false, has_tdir, has_sc, has_zp, has_gi, gidx_g16,
+                                scale_cfg, group_size_pk, scale_cols, raw_byte_len, w_acc, w_nf, w_nz, w_h64
+                            );
+                        }
+                        uvec2 wu = lsi4_i64_to_uvec2(w_acc.acc);
+                        s_w_lo[idx] = wu.x;
+                        s_w_hi[idx] = wu.y;
+                        s_w_exp[idx] = w_acc.exp2;
+                        s_w_meta[idx] = pack_strict_w_meta_u32(w_nf, w_nz, w_h64);
+
+                        uint tok = wg_n0 + r_loc;
+                        s_x_nat_bits[idx] = (tok < pc.N && col < pc.K)
+                            ? LSI4_LOAD_ACT_F32_BITS(x_buf.data, tok * pc.K + col, act_dt)
+                            : 0u;
+                    }
+                    barrier();
+
+                    uint k_lim = min(16u, pc.K - k0);
+                    for (uint e = 0u; e < ELEMS_PER_THREAD; ++e) {
+                        uint idx = lid + e * uint(LSI4_VK_LOCAL_SIZE_X);
+                        uint r_loc = idx >> 4u;
+                        uint t_loc = idx & 15u;
+                        if (wg_m0 + r_loc < pc.M && t_loc >= t_base && t_loc < min(t_base + TOK_STEP, tok_cnt_wg)) {
+                            uint t_rel = t_loc - t_base;
+                            for (uint kc = 0u; kc < k_lim; ++kc) {
+                                uint w_i = r_loc * 16u + kc;
+                                StickyAccI64 w_acc = StickyAccI64(
+                                    lsi4_i64_from_uvec2(uvec2(s_w_lo[w_i], s_w_hi[w_i])),
+                                    s_w_exp[w_i]
+                                );
+                                uint w_nf, w_nz;
+                                bool w_h64;
+                                unpack_strict_w_meta_u32(s_w_meta[w_i], w_nf, w_nz, w_h64);
+                                StickyAccI64 x_acc;
+                                uint x_nf = 0u, x_nz = 0u;
+                                if (w_h64) {
+                                    uint x_slot = t_rel * 64u + g * 16u + kc;
+                                    x_acc = StickyAccI64(
+                                        lsi4_i64_from_uvec2(uvec2(s_xh64_lo[x_slot], s_xh64_hi[x_slot])),
+                                        s_xh64_exp[x_slot]
+                                    );
+                                    x_nf = s_xh64_nf[x_slot];
+                                } else {
+                                    unpack_f32_bits_to_sticky_with_flags(s_x_nat_bits[t_loc * 16u + kc], x_acc, x_nf, x_nz);
+                                }
+                                accum_pair_gemm(w_acc, w_nf, w_nz, x_acc, x_nf, x_nz, acc[e], nonfin[e]);
+                            }
+                        }
+                    }
+                    barrier();
+                }
+            }
+        }
+    }
+
+    Lsi4U64 comb_sig56;
+    int comb_exp;
+    uint neg_sc, is_zero_sc, nonfin_sc;
+    combine_post_sig32_and_row_sc_int(
+        pc.ps_sig32, pc.ps_exp_flags, (pc.tensor_scale_s2_bits != 0x3F800000u), pc.tensor_scale_s2_bits,
+        comb_sig56, comb_exp, neg_sc, is_zero_sc, nonfin_sc
+    );
+    uint row_stride = (pc.out_row_stride != 0u) ? pc.out_row_stride : pc.M;
+    bool has_bias = ((pc.aux_flags & 4u) != 0u) && (bias_dt != 0u);
+    bool has_acc_prev = (pc.call_flags & LSI4_MC_CALL_ACCUMULATE) != 0u;
+
+    for (uint e = 0u; e < ELEMS_PER_THREAD; ++e) {
+        uint idx = lid + e * uint(LSI4_VK_LOCAL_SIZE_X);
+        uint r_loc = idx >> 4u;
+        uint t_loc = idx & 15u;
+        uint rm = wg_m0 + r_loc;
+        uint tok = wg_n0 + t_loc;
+        if (rm >= pc.M || tok >= pc.N) continue;
+
+        uint nf = nonfin[e];
+#if LSI4_VK_GEMM_STRICT_MODE == 1
+        StickySuperAccI128 tot = acc[e];
+        if (do_csr) {
+            uint beg = csr_ro_buf.data[rm];
+            uint end = csr_ro_buf.data[rm + 1u];
+            uint tb = tok * pc.K;
+            for (uint it = beg; it < end; ++it) {
+                uint col = csr_ck_buf.data[it];
+                if (col < pc.K) {
+                    StickyAccI64 wc_acc, xc_acc;
+                    uint wc_nf, wc_nz, xc_nf, xc_nz;
+                    unpack_f32_bits_to_sticky_with_flags(csr_cv_buf.data[it], wc_acc, wc_nf, wc_nz);
+                    if (has_sc) {
+                        uint sc_b = 0x3F800000u;
+                        LSI4_LOAD_COMP_SCALE_FROM_CFG(
+                            LSI4_GM_SC_READ, LSI4_GM_GI_READ, true, has_gi, gidx_g16,
+                            scale_cfg, group_size_pk, scale_cols, pc.M, pc.K, rm, col, sc_b
+                        );
+                        wc_acc = scale_sticky_i64_by_f32_bits_exact(wc_acc, sc_b, wc_nf, wc_nz);
+                    }
+                    unpack_f32_bits_to_sticky_with_flags(LSI4_LOAD_ACT_F32_BITS(x_buf.data, tb + col, act_dt), xc_acc, xc_nf, xc_nz);
+                    accum_pair_gemm(wc_acc, wc_nf, wc_nz, xc_acc, xc_nf, xc_nz, tot, nf);
+                }
+            }
+        }
+        uint sum_zero = lsi4_u64_is_zero(lsi4_u64_or(tot.hi, tot.lo)) ? 1u : 0u;
+        uint sum_neg = tot.sign & 1u;
+        StickyAccI64 scaled = apply_int_post_scale_sig56_u128_to_i64(tot, comb_sig56, comb_exp, neg_sc);
+#else
+        StickyAccI64 tot = acc[e];
+        if (do_csr) {
+            uint beg = csr_ro_buf.data[rm];
+            uint end = csr_ro_buf.data[rm + 1u];
+            uint tb = tok * pc.K;
+            for (uint it = beg; it < end; ++it) {
+                uint col = csr_ck_buf.data[it];
+                if (col < pc.K) {
+                    StickyAccI64 wc_acc, xc_acc;
+                    uint wc_nf, wc_nz, xc_nf, xc_nz;
+                    unpack_f32_bits_to_sticky_with_flags(csr_cv_buf.data[it], wc_acc, wc_nf, wc_nz);
+                    if (has_sc) {
+                        uint sc_b = 0x3F800000u;
+                        LSI4_LOAD_COMP_SCALE_FROM_CFG(
+                            LSI4_GM_SC_READ, LSI4_GM_GI_READ, true, has_gi, gidx_g16,
+                            scale_cfg, group_size_pk, scale_cols, pc.M, pc.K, rm, col, sc_b
+                        );
+                        wc_acc = scale_sticky_i64_by_f32_bits_exact(wc_acc, sc_b, wc_nf, wc_nz);
+                    }
+                    unpack_f32_bits_to_sticky_with_flags(LSI4_LOAD_ACT_F32_BITS(x_buf.data, tb + col, act_dt), xc_acc, xc_nf, xc_nz);
+                    accum_pair_gemm(wc_acc, wc_nf, wc_nz, xc_acc, xc_nf, xc_nz, tot, nf);
+                }
+            }
+        }
+        uint sum_zero = lsi4_i64_is_zero(tot.acc) ? 1u : 0u;
+        uint sum_neg = lsi4_i64_is_neg(tot.acc) ? 1u : 0u;
+        StickyAccI64 scaled = apply_int_post_scale_sig56_sticky_i64(tot, comb_sig56, comb_exp, neg_sc);
+#endif
+        uint bias_b = has_bias ? LSI4_LOAD_ACT_F32_BITS(bias_buf.data, rm, bias_dt) : 0u;
+        uint out_idx = tok * row_stride + rm;
+        uint prev_b = has_acc_prev ? LSI4_LOAD_ACT_F32_BITS(out_buf.data, out_idx, out_dt) : 0u;
+        uint out_bits = finalize_sticky_i64_with_optional_addends_int(
+            scaled, sum_zero, sum_neg, nf,
+            neg_sc, is_zero_sc, nonfin_sc,
+            has_bias, bias_b, has_acc_prev, prev_b, out_dt
+        );
+        if (out_dt == LSI4_GPU_DTYPE_F32) {
+            out_buf.data[out_idx] = out_bits;
+        } else {
+            LSI4_ATOMIC_STORE_U16_SLOT(out_buf.data, out_idx, out_bits);
+        }
+    }
+}

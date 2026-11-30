@@ -1,0 +1,310 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 BitLock Maintainers & Contributors
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#extension GL_EXT_control_flow_attributes : enable
+#if LSI4_VK_USE_INT64 == 1
+#extension GL_ARB_gpu_shader_int64 : require
+#endif
+
+// gpu_vulkan/funnel/funnel_pass2_norm_mark.comp — Pure-Integer Certified L2 Bound, Self-Resetting
+// Acquire-Release Atomic Arrival Counter & Subgroup-Agnostic Survivor Compaction (0 Float Ops,
+// 0 OpFDiv/Fma/Sqrt, 0 u128, 0 vkCmdFillBuffer Across >= 100 Reusable Command-Buffer Replays).
+//
+// Modes (selected at offline compile time via -DLSI4_VK_FUNNEL_P2_MODE=<0|1>):
+//   0: funnel_pass2_norm_max  — Multi-WG (G = min(ceil(M / 1024), 64) x N tokens) upward-certified
+//                               ||x||_2 (ceil_dyadic_u64_add + isqrt_ceil_u64), coalesced uvec4
+//                               exact_funnel_row_lb_ord_int scan, and self-resetting acquire-release
+//                               arrival counter (VulkanPortableRuntime.lean::
+//                               vulkan_reusable_cmdbuf_counter_reset_exact) that writes x_norm[tok],
+//                               max_lb[tok], resets n_surv[tok] = 0, and resets wg_counter[tok] = 0.
+//   1: funnel_pass2_mark_surv — Multi-WG (G x N tokens) coalesced pure-integer survivor predicate
+//                               (exact_funnel_row_keep_int) + subgroup-agnostic ballot compaction
+//                               (subgroupBallot + subgroupBallotBitCount + subgroupBallotExclusiveBitCount).
+//
+// Why its math is exact:
+//   Reuses 100% pure-integer certified upward L2 norm and directed Cauchy-Schwarz lower/upper
+//   bound predicates from gpu_vulkan/include/exact_funnel_bounds.glsl (0 OpFDiv, 0 Fma, 0 Sqrt,
+//   0 float contraction ambiguity across GPU vendors), guaranteeing 0 false-negative survivor prunings.
+//
+// Used by:
+//   - Compiled by gpu_vulkan/build_and_audit.py -> gpu_vulkan/bin/funnel_pass2_{norm_max,mark_surv}_{full,core13}.spv
+//   - Dispatched by engine/src/backends/vulkan/launchers.rs & engine/src/runtime/funnel_executor.rs
+//
+// Calls:
+//   - gpu_vulkan/include/exact_funnel_bounds.glsl
+//   - gpu_vulkan/common/{storage_accessors, subgroup_ops}.glsl.
+
+#ifndef LSI4_VK_FUNNEL_P2_MODE
+#define LSI4_VK_FUNNEL_P2_MODE 0
+#endif
+
+#include "exact_funnel_bounds.glsl"
+#include "storage_accessors.glsl"
+#include "subgroup_ops.glsl"
+
+layout(local_size_x = LSI4_VK_LOCAL_SIZE_X, local_size_y = 1, local_size_z = 1) in;
+
+#if LSI4_VK_FUNNEL_P2_MODE == 0
+
+layout(set = 0, binding = 0, std430) readonly buffer XBuf { uint data[]; } x_buf;
+layout(set = 0, binding = 1, std430) readonly buffer ScoresBuf { uint data[]; } scores_buf;
+layout(set = 0, binding = 2, std430) readonly buffer RowErrBuf { uint data[]; } row_err_buf;
+layout(set = 0, binding = 3, std430) coherent buffer WgPartialsBuf { uint data[]; } wg_partials_buf;
+layout(set = 0, binding = 4, std430) coherent buffer WgCounterBuf { uint data[]; } wg_counter_buf;
+layout(set = 0, binding = 5, std430) coherent buffer XNormOutBuf { uint data[]; } x_norm_buf;
+layout(set = 0, binding = 6, std430) coherent buffer MaxLbOutBuf { uint data[]; } max_lb_buf;
+layout(set = 0, binding = 7, std430) coherent buffer NSurvOutBuf { uint data[]; } n_surv_buf;
+layout(set = 0, binding = 1, std430) readonly buffer ScoresU4Buf { uvec4 data[]; } scores_u4_buf;
+layout(set = 0, binding = 2, std430) readonly buffer RowErrU4Buf { uvec4 data[]; } row_err_u4_buf;
+
+layout(push_constant) uniform FunnelPass2NormMaxPush {
+    uint M;
+    uint N;
+    uint K;
+    uint act_dtype;
+    uint inv_ps_abs_bits;  // |1 / post_scale| f32 bits if bias/scale affects row_err, else 0x3F800000u
+} pc;
+
+shared uint s_norm_lo[LSI4_VK_LOCAL_SIZE_X];
+shared uint s_norm_hi[LSI4_VK_LOCAL_SIZE_X];
+shared int  s_norm_exp[LSI4_VK_LOCAL_SIZE_X];
+shared uint s_norm_nf[LSI4_VK_LOCAL_SIZE_X];
+shared uint s_x_norm_bits;
+shared uint s_is_last_wg;
+
+uint compute_certified_x_l2_norm_bits(uint tok, uint lid) {
+    Lsi4U64 m_sum = lsi4_u64_zero();
+    int e_sum = 0;
+    uint any_nf = 0u;
+    uint base_k = tok * pc.K;
+
+    bool fast_x16 = (pc.act_dtype == LSI4_GPU_DTYPE_BF16 || pc.act_dtype == LSI4_GPU_DTYPE_F16);
+    for (uint c = lid; c < pc.K; c += uint(LSI4_VK_LOCAL_SIZE_X)) {
+        uint idx_c = base_k + c;
+        ActDyadicElem el = fast_x16
+            ? unpack_word_to_dyadic_int(x_buf.data[idx_c >> 1u], idx_c, pc.act_dtype)
+            : LSI4_LOAD_ACT_DYADIC(x_buf.data, idx_c, pc.act_dtype);
+        if (el.nonfin != 0u) {
+            any_nf = 1u;
+        } else if (el.sig24 != 0u) {
+            Lsi4U64 sq = lsi4_u64_mul_u32_u32(el.sig24, el.sig24);
+            int sq_exp = 2 * (el.exp_top - 23);
+            Lsi4U64 nm;
+            int ne;
+            ceil_dyadic_u64_add(m_sum, e_sum, sq, sq_exp, nm, ne);
+            m_sum = nm;
+            e_sum = ne;
+        }
+    }
+
+    uvec2 su = lsi4_u64_to_uvec2(m_sum);
+    s_norm_lo[lid] = su.x;
+    s_norm_hi[lid] = su.y;
+    s_norm_exp[lid] = e_sum;
+    s_norm_nf[lid] = any_nf;
+    barrier();
+
+    bool fast_sg32 = (gl_SubgroupSize >= 32u) && ((gl_SubgroupSize & 31u) == 0u);
+    uint min_lds_stride = fast_sg32 ? 32u : 1u;
+    [[dont_unroll]]
+    for (uint stride = uint(LSI4_VK_LOCAL_SIZE_X) >> 1u; stride >= min_lds_stride; stride >>= 1u) {
+        if (lid < stride) {
+            s_norm_nf[lid] |= s_norm_nf[lid + stride];
+            Lsi4U64 ma = lsi4_u64_from_uvec2(uvec2(s_norm_lo[lid], s_norm_hi[lid]));
+            Lsi4U64 mb = lsi4_u64_from_uvec2(uvec2(s_norm_lo[lid + stride], s_norm_hi[lid + stride]));
+            Lsi4U64 nm;
+            int ne;
+            ceil_dyadic_u64_add(ma, s_norm_exp[lid], mb, s_norm_exp[lid + stride], nm, ne);
+            uvec2 nu = lsi4_u64_to_uvec2(nm);
+            s_norm_lo[lid] = nu.x;
+            s_norm_hi[lid] = nu.y;
+            s_norm_exp[lid] = ne;
+        }
+        barrier();
+    }
+    if (fast_sg32) {
+        if (lid < 32u) {
+            uint nf32 = s_norm_nf[lid];
+            uvec2 mu32 = uvec2(s_norm_lo[lid], s_norm_hi[lid]);
+            int me32 = s_norm_exp[lid];
+            [[dont_unroll]]
+            for (uint sh = 16u; sh >= 1u; sh >>= 1u) {
+                uint nf_p = subgroupShuffleXor(nf32, sh);
+                uint lo_p = subgroupShuffleXor(mu32.x, sh);
+                uint hi_p = subgroupShuffleXor(mu32.y, sh);
+                int e_p = subgroupShuffleXor(me32, sh);
+                nf32 |= nf_p;
+                Lsi4U64 nm;
+                int ne;
+                ceil_dyadic_u64_add(lsi4_u64_from_uvec2(mu32), me32, lsi4_u64_from_uvec2(uvec2(lo_p, hi_p)), e_p, nm, ne);
+                mu32 = lsi4_u64_to_uvec2(nm);
+                me32 = ne;
+            }
+            if (lid == 0u) {
+                s_norm_nf[0] = nf32;
+                s_norm_lo[0] = mu32.x;
+                s_norm_hi[0] = mu32.y;
+                s_norm_exp[0] = me32;
+            }
+        }
+        barrier();
+    }
+
+    if (lid == 0u) {
+        if (s_norm_nf[0] != 0u) {
+            s_x_norm_bits = 0x7F800000u;
+        } else {
+            Lsi4U64 tot_m = lsi4_u64_from_uvec2(uvec2(s_norm_lo[0], s_norm_hi[0]));
+            int tot_e = s_norm_exp[0];
+            if (lsi4_u64_is_zero(tot_m)) {
+                s_x_norm_bits = 0u;
+            } else {
+                // Make tot_e even so sqrt(tot_m * 2^tot_e) = sqrt(tot_m) * 2^(tot_e / 2).
+                if ((tot_e & 1) != 0) {
+                    Lsi4U64 lim63 = lsi4_u64_shl(lsi4_u64_one(), 63u);
+                    if (lsi4_u64_ge(tot_m, lim63)) {
+                        tot_m = ceil_shr_u64(tot_m, 1u);
+                        tot_e += 1;
+                    } else {
+                        tot_m = lsi4_u64_shl(tot_m, 1u);
+                        tot_e -= 1;
+                    }
+                }
+                Lsi4U64 root = isqrt_ceil_u64(tot_m);
+                uint norm_b = ceil_u64_exp2_to_pos_f32_bits_int(root, tot_e >> 1);
+                if (pc.inv_ps_abs_bits != 0x3F800000u && pc.inv_ps_abs_bits != 0u) {
+                    norm_b = ieee_f32_mul_ceil_pos_bits_int(norm_b, pc.inv_ps_abs_bits & 0x7FFFFFFFu);
+                }
+                s_x_norm_bits = norm_b;
+            }
+        }
+    }
+    barrier();
+    return s_x_norm_bits;
+}
+
+void main() {
+    uint tok = gl_WorkGroupID.y;
+    if (tok >= pc.N || pc.M == 0u) return;
+    uint lid = gl_LocalInvocationID.x;
+    uint wg_x = gl_WorkGroupID.x;
+    uint grid_x = gl_NumWorkGroups.x;
+
+    uint x_norm_b = compute_certified_x_l2_norm_bits(tok, lid);
+
+    // Coalesced 4-element-per-thread pure-integer lower-bound scan.
+    uint local_max = ieee_bits_to_ordered_u32_int(0xFF800000u);
+    uint score_base = tok * pc.M;
+    uint stride_rows = grid_x * uint(LSI4_VK_LOCAL_SIZE_X) * 4u;
+    bool aligned_scores = ((score_base & 3u) == 0u);
+    for (uint r0 = (wg_x * uint(LSI4_VK_LOCAL_SIZE_X) + lid) * 4u; r0 < pc.M; r0 += stride_rows) {
+        bool use_u4 = aligned_scores && (r0 + 4u <= pc.M);
+        uvec4 sa4 = use_u4 ? scores_u4_buf.data[(score_base + r0) >> 2u] : uvec4(0u);
+        uvec4 err4 = use_u4 ? row_err_u4_buf.data[r0 >> 2u] : uvec4(0u);
+        for (uint j = 0u; j < 4u; ++j) {
+            uint r = r0 + j;
+            if (r < pc.M) {
+                uint sa_u = use_u4 ? sa4[j] : scores_buf.data[score_base + r];
+                uint err_u = use_u4 ? err4[j] : row_err_buf.data[r];
+                local_max = max(local_max, exact_funnel_row_lb_ord_int(sa_u, err_u, x_norm_b));
+            }
+        }
+    }
+
+    uint wg_max = vk_wg_reduce_max_u32(local_max, lid);
+
+    // Self-resetting acquire-release atomic arrival counter across grid_x workgroups
+    // (0 vkCmdFillBuffer needed across >= 100 consecutive reusable command-buffer replays).
+    if (lid == 0u) {
+        atomicExchange(wg_partials_buf.data[tok * LSI4_FUNNEL_PASS2_N1_MAX_WGS + wg_x], wg_max);
+        memoryBarrierBuffer();
+        uint prev = atomicAdd(wg_counter_buf.data[tok], 1u);
+        s_is_last_wg = (prev + 1u == grid_x) ? 1u : 0u;
+    }
+    barrier();
+
+    if (s_is_last_wg != 0u) {
+        memoryBarrierBuffer();
+        uint my_val = (lid < grid_x)
+            ? atomicOr(wg_partials_buf.data[tok * LSI4_FUNNEL_PASS2_N1_MAX_WGS + lid], 0u)
+            : ieee_bits_to_ordered_u32_int(0xFF800000u);
+        uint final_max = vk_wg_reduce_max_u32(my_val, lid);
+        if (lid == 0u) {
+            atomicExchange(x_norm_buf.data[tok], x_norm_b);
+            atomicExchange(max_lb_buf.data[tok], final_max);
+            atomicExchange(n_surv_buf.data[tok], 0u);
+            atomicExchange(wg_counter_buf.data[tok], 0u);
+            memoryBarrierBuffer();
+        }
+    }
+}
+
+#else // LSI4_VK_FUNNEL_P2_MODE == 1 (Pure-Integer Survivor Filter & Subgroup-Agnostic Ballot Compaction)
+
+layout(set = 0, binding = 0, std430) readonly buffer ScoresBuf { uint data[]; } scores_buf;
+layout(set = 0, binding = 1, std430) readonly buffer RowErrBuf { uint data[]; } row_err_buf;
+layout(set = 0, binding = 2, std430) readonly buffer XNormInBuf { uint data[]; } x_norm_buf;
+layout(set = 0, binding = 3, std430) readonly buffer MaxLbInBuf { uint data[]; } max_lb_buf;
+layout(set = 0, binding = 4, std430) coherent buffer SurvIdxBuf { uint data[]; } surv_idx_buf;
+layout(set = 0, binding = 5, std430) coherent buffer NSurvBuf { uint data[]; } n_surv_buf;
+layout(set = 0, binding = 0, std430) readonly buffer ScoresU4Buf { uvec4 data[]; } scores_u4_buf;
+layout(set = 0, binding = 1, std430) readonly buffer RowErrU4Buf { uvec4 data[]; } row_err_u4_buf;
+
+layout(push_constant) uniform FunnelPass2MarkSurvPush {
+    uint M;
+    uint N;
+    uint surv_cap;
+} pc;
+
+void main() {
+    uint tok = gl_WorkGroupID.y;
+    if (tok >= pc.N || pc.M == 0u) return;
+    uint lid = gl_LocalInvocationID.x;
+    uint wg_x = gl_WorkGroupID.x;
+    uint grid_x = gl_NumWorkGroups.x;
+
+    uint x_norm_b = x_norm_buf.data[tok];
+    uint ord_lb = max_lb_buf.data[tok];
+    uint score_base = tok * pc.M;
+    uint surv_base = tok * pc.surv_cap;
+
+    // Uniform iteration count across all lanes in every subgroup so subgroupBallot is 100% uniform.
+    uint stride_rows = grid_x * uint(LSI4_VK_LOCAL_SIZE_X) * 4u;
+    uint n_iters = (pc.M + stride_rows - 1u) / stride_rows;
+    bool aligned_scores = ((score_base & 3u) == 0u);
+    for (uint iter = 0u; iter < n_iters; ++iter) {
+        uint r0 = iter * stride_rows + (wg_x * uint(LSI4_VK_LOCAL_SIZE_X) + lid) * 4u;
+        bool use_u4 = aligned_scores && (r0 + 4u <= pc.M);
+        uvec4 sa4 = use_u4 ? scores_u4_buf.data[(score_base + r0) >> 2u] : uvec4(0u);
+        uvec4 err4 = use_u4 ? row_err_u4_buf.data[r0 >> 2u] : uvec4(0u);
+        for (uint j = 0u; j < 4u; ++j) {
+            uint r = r0 + j;
+            bool keep = false;
+            if (r < pc.M) {
+                uint sa_u = use_u4 ? sa4[j] : scores_buf.data[score_base + r];
+                uint err_u = use_u4 ? err4[j] : row_err_buf.data[r];
+                keep = exact_funnel_row_keep_int(sa_u, err_u, x_norm_b, ord_lb);
+            }
+            uvec4 ballot = subgroupBallot(keep);
+            uint sg_cnt = subgroupBallotBitCount(ballot);
+            uint sg_off = subgroupBallotExclusiveBitCount(ballot);
+            uint base_idx = 0u;
+            if (sg_cnt > 0u) {
+                if (subgroupElect()) {
+                    base_idx = atomicAdd(n_surv_buf.data[tok], sg_cnt);
+                }
+                base_idx = subgroupBroadcastFirst(base_idx);
+            }
+            if (keep && (base_idx + sg_off) < pc.surv_cap) {
+                surv_idx_buf.data[surv_base + base_idx + sg_off] = r;
+            }
+        }
+    }
+}
+
+#endif

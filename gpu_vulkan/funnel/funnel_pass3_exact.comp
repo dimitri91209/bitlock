@@ -1,0 +1,1048 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 BitLock Maintainers & Contributors
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#extension GL_EXT_control_flow_attributes : enable
+#if LSI4_VK_USE_INT64 == 1
+#extension GL_ARB_gpu_shader_int64 : require
+#endif
+
+// gpu_vulkan/funnel/funnel_pass3_exact.comp — 100% Pure-Integer ExactFunnel Pass-3 Survivor
+// Replay Over Multi-Subformat Plane-A {1, 2, 3, 4, 5, 6, 7} & Host-Mapped LPB7 Plane-B (0 OpTypeFloat,
+// 0 Intra-Step Float Rounding, Strict u128 Isolation: StickyAccI64 for BF16/FP16/FP8/FP32 in Mode 0
+// vs Isolated StickySuperAccI128 for FP32 & FP64 in Mode 1).
+//
+// Modes (selected at offline compile time via -DLSI4_VK_FUNNEL_P3_FP32=<0|1|2>):
+//   0: funnel_pass3_i64         — Exact LPB7 survivor replay for BF16/FP16/FP8 in 62-bit StickyAccI64
+//                                 (STRICTLY 0 u128 includes or helpers; 0 OpTypeFloat).
+//   1: funnel_pass3_fp32_u128   — Exact LPB7 survivor replay for FP32 in isolated 126-bit
+//                                 StickySuperAccI128 (fp32_u128_epilogue.glsl; 0 OpTypeFloat).
+//   2: funnel_pass3_sub7_w16_i64 — Stripped 7-binding desktop Wave32 subfmt 7 + EXP8_16 LPB7 survivor
+//                                 replay for BF16/FP16 unit-scale heads (32 B PC, 1,380 B shmem,
+//                                 0 u128, 0 OpTypeFloat).
+//
+// Why its math is exact:
+//   For every surviving vocabulary row (or all M rows densely on survivor-cap overflow, guaranteeing
+//   0 false negatives), reads LPB7 Plane-B directly from VulkanMappedHostBuffer (HOST_VISIBLE,
+//   zero VRAM copies) or GDDR6 VRAM (`plane_b_vram`), runs a subgroup-size-agnostic inclusive prefix
+//   scan (vk_wg_inclusive_scan_u32, certified in VulkanPortableRuntime.lean::
+//   vulkan_subgroup_reduce_agnostic_exact) over lo_b = P_bits - findMSB(|q_8|), reconstructs exact
+//   IEEE-754 weight bits, multiplies exact integer significands (i64)p_w * (i64)p_x, reduces across
+//   the workgroup in StickyAccI64 or StickySuperAccI128, and performs one single final IEEE-754 RNE
+//   cast to out_dtype.
+//
+// Used by:
+//   - Compiled by gpu_vulkan/build_and_audit.py -> gpu_vulkan/bin/funnel_pass3_{i64,fp32_u128,sub7_w16_i64}_{full,core13}.spv
+//   - Dispatched by engine/src/backends/vulkan/launchers.rs & engine/src/runtime/funnel_executor.rs
+//
+// Calls:
+//   - gpu_vulkan/common/{storage_accessors, subgroup_ops}.glsl
+//   - Mode 0: gpu_vulkan/include/{sticky_int64_accumulator, splitk_epilogue_common}.glsl (0 u128)
+//   - Mode 1: gpu_vulkan/common/fp32_u128_epilogue.glsl (isolated StickySuperAccI128).
+
+#ifndef LSI4_VK_FUNNEL_P3_FP32
+#define LSI4_VK_FUNNEL_P3_FP32 0
+#endif
+
+#include "storage_accessors.glsl"
+#include "subgroup_ops.glsl"
+#include "swizzled_tile_unpack.glsl"
+#include "sticky_int64_accumulator.glsl"
+#include "splitk_epilogue_common.glsl"
+#if LSI4_VK_FUNNEL_P3_FP32 == 1
+#include "fp32_u128_epilogue.glsl"
+#endif
+
+#define LSI4_FUNNEL_P3_PLANES_READ(word_idx) (planes_buf.data[(word_idx)])
+
+layout(local_size_x = LSI4_VK_LOCAL_SIZE_X, local_size_y = 1, local_size_z = 1) in;
+
+#if LSI4_VK_FUNNEL_P3_FP32 != 2
+layout(set = 0, binding = 0, std430) readonly buffer PlanesBuf { uint data[]; } planes_buf;
+layout(set = 0, binding = 1, std430) readonly buffer PlaneBBuf { uint data[]; } plane_b_buf;
+layout(set = 0, binding = 2, std430) readonly buffer McPlanBuf { uint data[]; } mc_plan_buf;
+layout(set = 0, binding = 3, std430) readonly buffer XBuf { uint data[]; } x_buf;
+layout(set = 0, binding = 4, std430) readonly buffer SurvIdxBuf { uint data[]; } surv_idx_buf;
+layout(set = 0, binding = 5, std430) readonly buffer NSurvBuf { uint data[]; } n_surv_buf;
+layout(set = 0, binding = 6, std430) readonly buffer RowScaleBuf { uint data[]; } row_scale_buf;
+layout(set = 0, binding = 7, std430) readonly buffer BiasBuf { uint data[]; } bias_buf;
+layout(set = 0, binding = 8, std430) buffer OutBuf { uint data[]; } out_buf;
+
+layout(push_constant) uniform FunnelPass3Push {
+    uint tot_sig32;
+    uint tot_exp_flags;
+    uint M;
+    uint N;
+    uint K;
+    uint surv_cap;
+    uint dtypes_packed;   // [7:0]=act_dt, [15:8]=out_dt, [23:16]=bias_dt, [31:24]=native_dt
+    uint aux_flags;       // bit0=has_row_scale, bit1=has_bias, bit2=accumulate, bit3=dense_all_rows, [15:8]=row_sc_dt
+    uint out_row_stride;
+    uint plane_b_byte_len;
+} pc;
+
+const uint P3_BLKS_PER_WG = uint(LSI4_VK_LOCAL_SIZE_X) >> 6u;
+
+shared uint s_blk_off[LSI4_VK_LOCAL_SIZE_X];
+shared uint s_chunk_bytes;
+shared uint s_slot_bit_base[4];
+
+#if LSI4_VK_FUNNEL_P3_FP32 != 1
+shared uint s_acc_lo[LSI4_VK_LOCAL_SIZE_X];
+shared uint s_acc_hi[LSI4_VK_LOCAL_SIZE_X];
+shared int  s_acc_exp[LSI4_VK_LOCAL_SIZE_X];
+shared uint s_acc_nf[LSI4_VK_LOCAL_SIZE_X];
+shared uint s_pb_words[8][35];
+#else
+shared uint s_u128_lo_lo[LSI4_VK_LOCAL_SIZE_X];
+shared uint s_u128_lo_hi[LSI4_VK_LOCAL_SIZE_X];
+shared uint s_u128_hi_lo[LSI4_VK_LOCAL_SIZE_X];
+shared uint s_u128_hi_hi[LSI4_VK_LOCAL_SIZE_X];
+shared uint s_u128_se[LSI4_VK_LOCAL_SIZE_X];
+shared uint s_u128_nf[LSI4_VK_LOCAL_SIZE_X];
+#endif
+#else // LSI4_VK_FUNNEL_P3_FP32 == 2 (Stripped 7-Binding Subfmt 7 + EXP8_16 W16 i64 Survivor Replay)
+layout(set = 0, binding = 0, std430) readonly buffer PlanesBuf { uint data[]; } planes_buf;
+layout(set = 0, binding = 1, std430) readonly buffer PlaneBBuf { uint data[]; } plane_b_buf;
+layout(set = 0, binding = 2, std430) readonly buffer McPlanBuf { uint data[]; } mc_plan_buf;
+layout(set = 0, binding = 3, std430) readonly buffer XBuf { uint data[]; } x_buf;
+layout(set = 0, binding = 4, std430) readonly buffer SurvIdxBuf { uint data[]; } surv_idx_buf;
+layout(set = 0, binding = 5, std430) readonly buffer NSurvBuf { uint data[]; } n_surv_buf;
+layout(set = 0, binding = 6, std430) buffer OutBuf { uint data[]; } out_buf;
+
+layout(push_constant) uniform FunnelPass3Sub7W16Push {
+    uint M;
+    uint N;
+    uint K;
+    uint surv_cap;
+    uint dtypes_packed;   // [7:0]=act_dt, [15:8]=out_dt, [23:16]=native_dt
+    uint aux_flags;       // bit3=dense_all_rows
+    uint out_row_stride;
+    uint plane_b_byte_len;
+} pc;
+
+shared uint s_blk_off[32];
+shared uint s_chunk_bytes;
+shared uint s_acc_lo[8];
+shared uint s_acc_hi[8];
+shared int  s_acc_exp[8];
+shared uint s_acc_nf[8];
+shared uint s_pb_words[8][35];
+#endif
+
+uint extract_lpb7_bits_p3(uint blk_byte_start, uint bit_pos, uint bw) {
+    if (bw == 0u) return 0u;
+    uint byte_pos = blk_byte_start + (bit_pos >> 3u);
+    uint bit_sh = bit_pos & 7u;
+    uint lo = 0u;
+    LSI4_LOAD_U32_SAFE(plane_b_buf.data, pc.plane_b_byte_len, byte_pos, lo);
+    uint raw_shifted = lo;
+    if (bit_sh != 0u) {
+        uint hi_b = 0u;
+        if (bit_sh + bw > 32u) {
+            LSI4_LOAD_BYTE_SAFE(plane_b_buf.data, pc.plane_b_byte_len, byte_pos + 4u, hi_b);
+        }
+        raw_shifted = (lo >> bit_sh) | (hi_b << (32u - bit_sh));
+    }
+    uint mask = (bw >= 32u) ? 0xFFFFFFFFu : ((1u << bw) - 1u);
+    return raw_shifted & mask;
+}
+
+#if LSI4_VK_FUNNEL_P3_FP32 == 1
+uvec2 extract_lpb7_bits64_p3(uint blk_byte_start, uint bit_pos, uint bw) {
+    if (bw == 0u) return uvec2(0u, 0u);
+    if (bw <= 32u) return uvec2(extract_lpb7_bits_p3(blk_byte_start, bit_pos, bw), 0u);
+    return uvec2(
+        extract_lpb7_bits_p3(blk_byte_start, bit_pos, 32u),
+        extract_lpb7_bits_p3(blk_byte_start, bit_pos + 32u, bw - 32u)
+    );
+}
+#endif
+
+#if LSI4_VK_FUNNEL_P3_FP32 != 1
+uint load_pb_u32_clamped_p3(uint word_idx, uint max_words, uint rem_bytes) {
+    if (word_idx >= max_words) return 0u;
+    uint w = plane_b_buf.data[word_idx];
+    if (rem_bytes != 0u && word_idx + 1u == max_words) {
+        w &= (1u << (rem_bytes * 8u)) - 1u;
+    }
+    return w;
+}
+
+uint extract_lpb7_lds_p3(uint kw_slot, uint base_bit_rem, uint rel_bit_pos, uint bw) {
+    if (bw == 0u) return 0u;
+    uint tot_bit = base_bit_rem + rel_bit_pos;
+    uint wi = tot_bit >> 5u;
+    uint bsh = tot_bit & 31u;
+    uint lo_w = s_pb_words[kw_slot][wi];
+    uint raw_sh = (bsh == 0u) ? lo_w : ((lo_w >> bsh) | (s_pb_words[kw_slot][wi + 1u] << (32u - bsh)));
+    uint mask = (bw >= 32u) ? 0xFFFFFFFFu : ((1u << bw) - 1u);
+    return raw_sh & mask;
+}
+
+void accum_p3_elem_i64(
+    int q8,
+    uint e_top,
+    uint val_bits,
+    ActDyadicElem x_el,
+    uint x_tok_base,
+    uint col,
+    uint act_dt,
+    uint native_dt,
+    uint e_bits,
+    uint p_bits,
+    int bias_e,
+    inout Lsi4I64 sum8,
+    inout int cur_emin,
+    inout int cur_emax,
+    inout uint n_sum8,
+    inout bool sum8_active,
+    inout StickyAccI64 acc64,
+    inout uint local_nf
+) {
+    uint raw_w = reconstruct_lpb7_raw32(q8, e_top, val_bits, e_bits, p_bits, bias_e);
+    ActDyadicElem w_el = unpack_word_to_dyadic_int(raw_w, 0u, native_dt);
+    if (w_el.nonfin != 0u || x_el.nonfin != 0u) {
+        if (sum8_active) {
+            if (n_sum8 > 0u && !lsi4_i64_is_zero(sum8)) {
+                acc64 = sticky_acc_i64_canonicalize(StickyAccI64(sum8, cur_emin));
+            }
+            sum8_active = false;
+        }
+        uint w_fb = raw32_bits_to_f32_bits_by_dtype_int(raw_w, native_dt);
+        uint x_fb = LSI4_LOAD_ACT_F32_BITS(x_buf.data, x_tok_base + col, act_dt);
+        uint p_nf = ieee_nonfin_mul_bits_int(w_fb, x_fb);
+        local_nf = (local_nf == 0u) ? p_nf : ieee_nonfin_add_bits_int(local_nf, p_nf);
+        return;
+    }
+    if (w_el.sig24 == 0u || x_el.sig24 == 0u) return;
+
+    bool is_16_pair = (native_dt == LSI4_GPU_DTYPE_BF16 || native_dt == LSI4_GPU_DTYPE_F16)
+        && (act_dt == LSI4_GPU_DTYPE_BF16 || act_dt == LSI4_GPU_DTYPE_F16);
+    if (is_16_pair) {
+        // Exact 11-bit significand factorization (`VulkanPortableRuntime.lean::unpackBf16Fp16ToDyadicSig11_spec` :3390,
+        // commit e0bc6d7) + bounded-span `<= 8`-term exact `int64` sum (`B = 22, S = 35, B + S = 57`,
+        // `VulkanPortableRuntime.lean::vulkan_gidx_8col_bounded_span_i64_sum_exact` :4286, commit 29d1fa0).
+        int prod22 = int(w_el.sig24 >> 13u) * int(x_el.sig24 >> 13u);
+        int signed_p22 = ((w_el.sign ^ x_el.sign) != 0u) ? -prod22 : prod22;
+        int e_col = w_el.exp_top + x_el.exp_top - 20;
+        if (sum8_active) {
+            int new_emin = (n_sum8 > 0u) ? min(cur_emin, e_col) : e_col;
+            int new_emax = (n_sum8 > 0u) ? max(cur_emax, e_col) : e_col;
+            if (n_sum8 < 8u && (new_emax - new_emin) <= 35) {
+                Lsi4I64 p64 = lsi4_i64_from_i32(signed_p22);
+                if (n_sum8 == 0u) {
+                    sum8 = p64;
+                    cur_emin = e_col;
+                    cur_emax = e_col;
+                } else if (e_col < cur_emin) {
+                    sum8 = lsi4_i64_add(lsi4_i64_shl_safe(sum8, uint(cur_emin - e_col)), p64);
+                    cur_emin = e_col;
+                } else {
+                    sum8 = lsi4_i64_add(sum8, lsi4_i64_shl_safe(p64, uint(e_col - cur_emin)));
+                    cur_emax = new_emax;
+                }
+                n_sum8 += 1u;
+                return;
+            }
+            if (n_sum8 > 0u && !lsi4_i64_is_zero(sum8)) {
+                acc64 = sticky_acc_i64_canonicalize(StickyAccI64(sum8, cur_emin));
+            }
+            sum8_active = false;
+        }
+        acc64 = sticky_acc_i64_merge(acc64, StickyAccI64(lsi4_i64_from_i32(signed_p22), e_col));
+        return;
+    }
+
+    if (sum8_active) {
+        if (n_sum8 > 0u && !lsi4_i64_is_zero(sum8)) {
+            acc64 = sticky_acc_i64_canonicalize(StickyAccI64(sum8, cur_emin));
+        }
+        sum8_active = false;
+    }
+    Lsi4U64 mag_p = lsi4_u64_mul_u32_u32(w_el.sig24, x_el.sig24);
+    int exp_p = (w_el.exp_top - 23) + (x_el.exp_top - 23);
+    Lsi4I64 signed_p = lsi4_i64_from_sign_mag((w_el.sign ^ x_el.sign) != 0u, mag_p);
+    acc64 = sticky_acc_i64_merge(acc64, StickyAccI64(signed_p, exp_p));
+}
+#endif
+
+#if LSI4_VK_FUNNEL_P3_FP32 != 2
+void main() {
+    uint tok = gl_WorkGroupID.y;
+    if (tok >= pc.N || pc.M == 0u || pc.K == 0u) return;
+
+    bool dense_all_rows = (pc.aux_flags & 8u) != 0u;
+    uint raw_cnt = dense_all_rows ? pc.M : n_surv_buf.data[tok];
+    if (raw_cnt == 0u) return;
+    bool overflow = dense_all_rows || (raw_cnt > pc.surv_cap);
+    uint eff_cnt = overflow ? pc.M : raw_cnt;
+    if (gl_WorkGroupID.x >= eff_cnt) return;
+
+    uint lid = gl_LocalInvocationID.x;
+    uint blk_slot = lid >> 6u;
+    uint lane64 = lid & 63u;
+
+    uint act_dt = pc.dtypes_packed & 0xFFu;
+    uint out_dt = (pc.dtypes_packed >> 8u) & 0xFFu;
+    uint bias_dt = (pc.dtypes_packed >> 16u) & 0xFFu;
+    uint native_dt = (pc.dtypes_packed >> 24u) & 0xFFu;
+    uint row_sc_dt = (pc.aux_flags >> 8u) & 0xFFu;
+    bool has_row_sc = (pc.aux_flags & 1u) != 0u && row_sc_dt != 0u;
+    bool has_bias = (pc.aux_flags & 2u) != 0u && bias_dt != 0u;
+    bool has_acc = (pc.aux_flags & 4u) != 0u;
+
+    uint e_bits, p_bits, w_raw, blk_len_bias;
+    int bias_e;
+    lpb7_format_params(native_dt, e_bits, p_bits, bias_e, w_raw, blk_len_bias);
+
+    uint num_b64 = (pc.K + 63u) >> 6u;
+    uint bbase = LSI4_MC_HEADER_WORDS;
+    uint p_off = mc_plan_buf.data[bbase + LSI4_MC_BKT_PLANE_OFF];
+    uint cfg4 = mc_plan_buf.data[bbase + LSI4_MC_BKT_CFG4];
+    uint subfmt = cfg4 & 0xFFu;
+    uint scale_fmt = (cfg4 >> 8u) & 0xFFu;
+    uint va_slices = (cfg4 >> 16u) & 0xFFu;
+    uint aux_stride = ((cfg4 >> 24u) & 0xFFu) * 64u;
+    uint elem_dt = mc_plan_buf.data[bbase + LSI4_MC_BKT_CFG5] & 0xFFu;
+    uint sc_stride = tile_scale_byte_stride(scale_fmt);
+    uint va_base = p_off + mc_plan_buf.data[bbase + LSI4_MC_BKT_VA_REL_OFF];
+    uint sc_base = p_off + mc_plan_buf.data[bbase + LSI4_MC_BKT_SCALE_REL_OFF];
+    uint aux_base = p_off + mc_plan_buf.data[bbase + LSI4_MC_BKT_AUX_REL_OFF];
+    bool is_subfmt7_exp8 = (subfmt == LSI4_GPU_TILE_SUBFMT_T4_WMMA_IU8_DENSE)
+        && (scale_fmt == LSI4_GPU_TILE_SCALE_EXP8_16);
+
+    uint lpb_m = plane_b_buf.data[1];
+    uint lpb_bpr = plane_b_buf.data[2];
+    uint x_tok_base = tok * pc.K;
+
+    for (uint slot = gl_WorkGroupID.x; slot < eff_cnt; slot += gl_NumWorkGroups.x) {
+        uint row = overflow ? slot : surv_idx_buf.data[tok * pc.surv_cap + slot];
+        if (row >= pc.M || row >= lpb_m) continue;
+
+        uint tile_m = row >> 4u;
+        uint id16 = row & 15u;
+
+        uint running_byte_off = plane_b_buf.data[4u + row];
+        uint blk_len_base = 16u + (lpb_m + 1u) * 4u + row * lpb_bpr;
+
+#if LSI4_VK_FUNNEL_P3_FP32 != 1
+        bool fast_p3_burst_row = (w_raw == 16u) && (gl_SubgroupSize >= 32u) && ((gl_SubgroupSize & 31u) == 0u);
+        StickyAccI64 acc64 = sticky_acc_i64_zero();
+        Lsi4I64 sum8 = lsi4_i64_zero();
+        int cur_emin = 0;
+        int cur_emax = 0;
+        uint n_sum8 = 0u;
+        bool sum8_active = fast_p3_burst_row
+            && (native_dt == LSI4_GPU_DTYPE_BF16 || native_dt == LSI4_GPU_DTYPE_F16)
+            && (act_dt == LSI4_GPU_DTYPE_BF16 || act_dt == LSI4_GPU_DTYPE_F16);
+#else
+        StickySuperAccI128 acc128 = sticky_superacc_i128_zero();
+#endif
+        uint local_nf = 0u;
+
+        // Walk all blk64 blocks of this surviving row in uniform chunks of LOCAL_SIZE_X blocks.
+        for (uint cb_base = 0u; cb_base < num_b64; cb_base += uint(LSI4_VK_LOCAL_SIZE_X)) {
+            uint chunk_blks = min(uint(LSI4_VK_LOCAL_SIZE_X), num_b64 - cb_base);
+#if LSI4_VK_FUNNEL_P3_FP32 != 1
+            bool fast_p3_burst = (w_raw == 16u) && (gl_SubgroupSize >= 32u) && ((gl_SubgroupSize & 31u) == 0u);
+            if (fast_p3_burst && chunk_blks <= 32u) {
+                if ((lid >> 5u) == 0u) {
+                    uint l32_o = lid & 31u;
+                    uint sg_inv_o = gl_SubgroupInvocationID;
+                    uint sg_b_o = sg_inv_o & ~31u;
+                    uint w4 = 0u;
+                    if (l32_o < 8u && (cb_base + l32_o * 4u) < lpb_bpr) {
+                        LSI4_LOAD_U32_SAFE(plane_b_buf.data, pc.plane_b_byte_len, blk_len_base + cb_base + l32_o * 4u, w4);
+                    }
+                    uint w_bcast = subgroupShuffle(w4, sg_b_o | (l32_o >> 2u));
+                    uint blm1 = (w_bcast >> ((l32_o & 3u) * 8u)) & 0xFFu;
+                    uint blen = ((cb_base + l32_o) < lpb_bpr && l32_o < chunk_blks) ? (blm1 + blk_len_bias) : 0u;
+                    uint sc = blen;
+                    uint ps;
+                    ps = subgroupShuffle(sc, (l32_o >= 1u)  ? (sg_b_o | (l32_o - 1u))  : sg_inv_o); if (l32_o >= 1u)  sc += ps;
+                    ps = subgroupShuffle(sc, (l32_o >= 2u)  ? (sg_b_o | (l32_o - 2u))  : sg_inv_o); if (l32_o >= 2u)  sc += ps;
+                    ps = subgroupShuffle(sc, (l32_o >= 4u)  ? (sg_b_o | (l32_o - 4u))  : sg_inv_o); if (l32_o >= 4u)  sc += ps;
+                    ps = subgroupShuffle(sc, (l32_o >= 8u)  ? (sg_b_o | (l32_o - 8u))  : sg_inv_o); if (l32_o >= 8u)  sc += ps;
+                    ps = subgroupShuffle(sc, (l32_o >= 16u) ? (sg_b_o | (l32_o - 16u)) : sg_inv_o); if (l32_o >= 16u) sc += ps;
+                    s_blk_off[l32_o] = running_byte_off + (sc - blen);
+                    if (l32_o == 31u) {
+                        s_chunk_bytes = sc;
+                    }
+                }
+                barrier();
+            } else
+#endif
+            {
+                uint cb_len_idx = cb_base + lid;
+                uint blen = 0u;
+                if (cb_len_idx < lpb_bpr && cb_len_idx < num_b64) {
+                    uint blm1 = 0u;
+                    LSI4_LOAD_BYTE_SAFE(plane_b_buf.data, pc.plane_b_byte_len, blk_len_base + cb_len_idx, blm1);
+                    blen = blm1 + blk_len_bias;
+                }
+                uint inc_bytes = vk_wg_inclusive_scan_u32(blen, lid);
+                s_blk_off[lid] = running_byte_off + (inc_bytes - blen);
+                if (lid == uint(LSI4_VK_LOCAL_SIZE_X) - 1u) {
+                    s_chunk_bytes = inc_bytes;
+                }
+                barrier();
+            }
+            uint prev_row_off = running_byte_off;
+            running_byte_off += s_chunk_bytes;
+
+#if LSI4_VK_FUNNEL_P3_FP32 != 1
+            if (fast_p3_burst) {
+                const uint P3_N_WAVES = uint(LSI4_VK_LOCAL_SIZE_X) >> 5u;
+                uint kw_base = lid >> 5u;
+                uint lane32 = lid & 31u;
+                uint j0 = lane32 * 2u;
+                uint max_pb_words = (pc.plane_b_byte_len + 3u) >> 2u;
+                uint rem_pb_bytes = pc.plane_b_byte_len & 3u;
+                uint wave_iters = (chunk_blks + P3_N_WAVES - 1u) / P3_N_WAVES;
+                uint sg_inv = gl_SubgroupInvocationID;
+                uint sg_b = sg_inv & ~31u;
+
+                for (uint wi_step = 0u; wi_step < wave_iters; ++wi_step) {
+                    uint local_cb = wi_step * P3_N_WAVES + kw_base;
+                    uint cb = cb_base + local_cb;
+                    bool cb_valid = (local_cb < chunk_blks) && (cb < num_b64);
+                    uint blk_byte_start = cb_valid ? s_blk_off[local_cb] : prev_row_off;
+                    uint next_byte = cb_valid
+                        ? ((local_cb + 1u < chunk_blks) ? s_blk_off[local_cb + 1u] : running_byte_off)
+                        : prev_row_off;
+                    uint blk_bytes = next_byte - blk_byte_start;
+                    bool use_lds_pb = cb_valid && (blk_bytes <= 128u);
+                    uint w0_idx = blk_byte_start >> 2u;
+                    uint base_bit_rem = (blk_byte_start & 3u) << 3u;
+                    uint need_w = use_lds_pb ? (((blk_byte_start & 3u) + blk_bytes + 3u) >> 2u) : 0u;
+
+                    s_pb_words[kw_base][lane32] = (lane32 < need_w)
+                        ? load_pb_u32_clamped_p3(w0_idx + lane32, max_pb_words, rem_pb_bytes)
+                        : 0u;
+                    if (lane32 < 3u) {
+                        uint w_hi = 32u + lane32;
+                        s_pb_words[kw_base][w_hi] = (w_hi < need_w)
+                            ? load_pb_u32_clamped_p3(w0_idx + w_hi, max_pb_words, rem_pb_bytes)
+                            : 0u;
+                    }
+                    subgroupMemoryBarrierShared();
+                    subgroupBarrier();
+
+                    int q8_0 = 0, q8_1 = 0;
+                    uint e_top = 0u;
+                    uint bw0 = 0u, bw1 = 0u;
+                    if (cb_valid) {
+                        uint t_idx = tile_m * num_b64 + cb;
+                        uint va_off = va_base + t_idx * va_slices * 256u;
+                        uint sc_off = sc_base + t_idx * sc_stride;
+                        if (is_subfmt7_exp8) {
+                            e_top = LSI4_LOAD_BYTE_UNCHECKED(planes_buf.data, sc_off + id16);
+                            uint bo2 = va_off + (j0 >> 4u) * 256u + ((((j0 >> 3u) & 1u) << 4u) | id16) * 8u + (j0 & 7u);
+                            uint qp = LSI4_SWIZZLED_READ_U16_ALIGNED(LSI4_FUNNEL_P3_PLANES_READ, bo2);
+                            q8_0 = sign_extend_i8(qp & 0xFFu);
+                            q8_1 = sign_extend_i8((qp >> 8u) & 0xFFu);
+                        } else {
+                            uint aux_off = aux_base + t_idx * aux_stride;
+                            LSI4_LOAD_FUNNEL_PLANE_A_ETOP(LSI4_FUNNEL_P3_PLANES_READ, scale_fmt, subfmt, sc_off, id16, e_top);
+                            LSI4_UNPACK_FUNNEL_PLANE_A_QA_PAIR(
+                                LSI4_FUNNEL_P3_PLANES_READ, subfmt, elem_dt, va_off, aux_off,
+                                id16, j0, q8_0, q8_1
+                            );
+                        }
+                        bw0 = lpb7_residual_bitwidth(q8_0, p_bits, w_raw);
+                        bw1 = lpb7_residual_bitwidth(q8_1, p_bits, w_raw);
+                    }
+
+                    uint pair_bw = bw0 + bw1;
+                    uint scan32 = pair_bw;
+                    uint p_s;
+                    p_s = subgroupShuffle(scan32, (lane32 >= 1u)  ? (sg_b | (lane32 - 1u))  : sg_inv); if (lane32 >= 1u)  scan32 += p_s;
+                    p_s = subgroupShuffle(scan32, (lane32 >= 2u)  ? (sg_b | (lane32 - 2u))  : sg_inv); if (lane32 >= 2u)  scan32 += p_s;
+                    p_s = subgroupShuffle(scan32, (lane32 >= 4u)  ? (sg_b | (lane32 - 4u))  : sg_inv); if (lane32 >= 4u)  scan32 += p_s;
+                    p_s = subgroupShuffle(scan32, (lane32 >= 8u)  ? (sg_b | (lane32 - 8u))  : sg_inv); if (lane32 >= 8u)  scan32 += p_s;
+                    p_s = subgroupShuffle(scan32, (lane32 >= 16u) ? (sg_b | (lane32 - 16u)) : sg_inv); if (lane32 >= 16u) scan32 += p_s;
+                    uint rel_bit0 = scan32 - pair_bw;
+                    uint rel_bit1 = rel_bit0 + bw0;
+
+                    uint col0 = cb * 64u + j0;
+                    if (cb_valid && col0 < pc.K) {
+                        bool fast_x_pair = (act_dt == LSI4_GPU_DTYPE_BF16 || act_dt == LSI4_GPU_DTYPE_F16)
+                            && ((x_tok_base & 1u) == 0u) && (col0 + 1u < pc.K);
+                        ActDyadicElem x_el0 = act_dyadic_zero();
+                        ActDyadicElem x_el1 = act_dyadic_zero();
+                        if (fast_x_pair) {
+                            uint x_pair = x_buf.data[(x_tok_base + col0) >> 1u];
+                            x_el0 = unpack_word_to_dyadic_int(x_pair, 0u, act_dt);
+                            x_el1 = unpack_word_to_dyadic_int(x_pair, 1u, act_dt);
+                        } else {
+                            x_el0 = LSI4_LOAD_ACT_DYADIC(x_buf.data, x_tok_base + col0, act_dt);
+                            if (col0 + 1u < pc.K) {
+                                x_el1 = LSI4_LOAD_ACT_DYADIC(x_buf.data, x_tok_base + col0 + 1u, act_dt);
+                            }
+                        }
+                        uint pair_cnt = (col0 + 1u < pc.K) ? 2u : 1u;
+                        [[dont_unroll]]
+                        for (uint pe = 0u; pe < pair_cnt; ++pe) {
+                            int q8_p = (pe == 0u) ? q8_0 : q8_1;
+                            uint rel_b = (pe == 0u) ? rel_bit0 : rel_bit1;
+                            uint bw_p = (pe == 0u) ? bw0 : bw1;
+                            ActDyadicElem x_el = (pe == 0u) ? x_el0 : x_el1;
+                            uint vb_p = use_lds_pb
+                                ? extract_lpb7_lds_p3(kw_base, base_bit_rem, rel_b, bw_p)
+                                : extract_lpb7_bits_p3(blk_byte_start, rel_b, bw_p);
+                            accum_p3_elem_i64(
+                                q8_p, e_top, vb_p, x_el, x_tok_base, col0 + pe,
+                                act_dt, native_dt, e_bits, p_bits, bias_e,
+                                sum8, cur_emin, cur_emax, n_sum8, sum8_active, acc64, local_nf
+                            );
+                        }
+                    }
+                    if (wi_step + 1u < wave_iters) {
+                        subgroupBarrier();
+                    }
+                }
+                if (cb_base + uint(LSI4_VK_LOCAL_SIZE_X) < num_b64) {
+                    barrier();
+                }
+            } else
+#endif
+            {
+                uint sub_iters = (chunk_blks + P3_BLKS_PER_WG - 1u) / P3_BLKS_PER_WG;
+                [[dont_unroll]]
+                for (uint si = 0u; si < sub_iters; ++si) {
+                    uint local_cb = si * P3_BLKS_PER_WG + blk_slot;
+                    uint cb = cb_base + local_cb;
+                    bool cb_valid = (local_cb < chunk_blks) && (cb < num_b64);
+                    uint col = cb * 64u + lane64;
+                    bool col_valid = cb_valid && (col < pc.K);
+
+                    int q8 = 0;
+                    uint e_top = 0u;
+                    uint bw = 0u;
+                    if (cb_valid) {
+                        uint t_idx = tile_m * num_b64 + cb;
+                        uint va_off = va_base + t_idx * va_slices * 256u;
+                        uint sc_off = sc_base + t_idx * sc_stride;
+                        if (is_subfmt7_exp8) {
+                            e_top = LSI4_LOAD_BYTE_UNCHECKED(planes_buf.data, sc_off + id16);
+                            uint bo = va_off + (lane64 >> 4u) * 256u + ((((lane64 >> 3u) & 1u) << 4u) | id16) * 8u + (lane64 & 7u);
+                            q8 = sign_extend_i8(LSI4_LOAD_BYTE_UNCHECKED(planes_buf.data, bo));
+                        } else {
+                            uint aux_off = aux_base + t_idx * aux_stride;
+                            LSI4_LOAD_FUNNEL_PLANE_A_ETOP(LSI4_FUNNEL_P3_PLANES_READ, scale_fmt, subfmt, sc_off, id16, e_top);
+                            LSI4_UNPACK_FUNNEL_PLANE_A_QA(
+                                LSI4_FUNNEL_P3_PLANES_READ, subfmt, elem_dt, va_off, aux_off,
+                                id16, lane64, q8
+                            );
+                        }
+                        bw = lpb7_residual_bitwidth(q8, p_bits, w_raw);
+                    }
+
+                    // Subgroup-size-agnostic inclusive prefix scan (VulkanPortableRuntime.lean).
+                    uint inc_bits = vk_wg_inclusive_scan_u32(bw, lid);
+                    if (lane64 == 0u) {
+                        s_slot_bit_base[blk_slot] = inc_bits - bw;
+                    }
+                    barrier();
+
+                    if (col_valid) {
+                        uint bit_pos = (inc_bits - bw) - s_slot_bit_base[blk_slot];
+                        uint blk_byte_start = s_blk_off[local_cb];
+#if LSI4_VK_FUNNEL_P3_FP32 == 1
+                        if (native_dt == LSI4_GPU_DTYPE_F64) {
+                            uvec2 val64 = extract_lpb7_bits64_p3(blk_byte_start, bit_pos, bw);
+                            uvec2 raw64 = reconstruct_lpb7_fp64_raw64(q8, e_top, val64);
+                            uint w_sgn, w_nf;
+                            Lsi4U64 p_w53;
+                            int exp_w;
+                            unpack_ieee_f64_bits_to_dyadic53_int(raw64, w_sgn, p_w53, exp_w, w_nf);
+
+                            uint x_sgn, x_nf;
+                            Lsi4U64 p_x;
+                            int exp_x;
+                            if (act_dt == LSI4_GPU_DTYPE_F64) {
+                                uint xb_idx = (x_tok_base + col) * 2u;
+                                unpack_ieee_f64_bits_to_dyadic53_int(
+                                    uvec2(x_buf.data[xb_idx], x_buf.data[xb_idx + 1u]),
+                                    x_sgn, p_x, exp_x, x_nf
+                                );
+                            } else {
+                                ActDyadicElem x_el = LSI4_LOAD_ACT_DYADIC(x_buf.data, x_tok_base + col, act_dt);
+                                x_sgn = x_el.sign;
+                                p_x = lsi4_u64_from_u32(x_el.sig24);
+                                exp_x = x_el.exp_top - 23;
+                                x_nf = (x_el.nonfin != 0u)
+                                    ? LSI4_LOAD_ACT_F32_BITS(x_buf.data, x_tok_base + col, act_dt)
+                                    : 0u;
+                            }
+
+                            if (w_nf != 0u || x_nf != 0u) {
+                                uint w_fb = (w_nf != 0u)
+                                    ? w_nf
+                                    : (lsi4_u64_is_zero(p_w53) ? (w_sgn << 31u) : ((w_sgn << 31u) | 0x3F800000u));
+                                uint x_fb = (x_nf != 0u)
+                                    ? x_nf
+                                    : (lsi4_u64_is_zero(p_x) ? (x_sgn << 31u) : ((x_sgn << 31u) | 0x3F800000u));
+                                uint p_nf = ieee_nonfin_mul_bits_int(w_fb, x_fb);
+                                local_nf = (local_nf == 0u) ? p_nf : ieee_nonfin_add_bits_int(local_nf, p_nf);
+                            } else if (!lsi4_u64_is_zero(p_w53) && !lsi4_u64_is_zero(p_x)) {
+                                // Certified `< 2^106 < 2^126` (`Rdna4SubformatsAndFunnel.lean::mulU64U64ToU128_exact`).
+                                Lsi4U64 prod_hi, prod_lo;
+                                lsi4_mul_u64_u64_to_u128(p_w53, p_x, prod_hi, prod_lo);
+                                StickySuperAccI128 term128 = sticky_superacc_i128_canonicalize(
+                                    StickySuperAccI128(w_sgn ^ x_sgn, 0u, prod_hi, prod_lo, exp_w + exp_x)
+                                );
+                                acc128 = sticky_superacc_i128_merge(acc128, term128);
+                            }
+                        } else
+#endif
+                        {
+                            uint val_bits = extract_lpb7_bits_p3(blk_byte_start, bit_pos, bw);
+                            uint raw_w = reconstruct_lpb7_raw32(q8, e_top, val_bits, e_bits, p_bits, bias_e);
+
+                            ActDyadicElem w_el = unpack_word_to_dyadic_int(raw_w, 0u, native_dt);
+                            ActDyadicElem x_el = LSI4_LOAD_ACT_DYADIC(x_buf.data, x_tok_base + col, act_dt);
+                            if (w_el.nonfin != 0u || x_el.nonfin != 0u) {
+                                uint w_fb = raw32_bits_to_f32_bits_by_dtype_int(raw_w, native_dt);
+                                uint x_fb = LSI4_LOAD_ACT_F32_BITS(x_buf.data, x_tok_base + col, act_dt);
+                                uint p_nf = ieee_nonfin_mul_bits_int(w_fb, x_fb);
+                                local_nf = (local_nf == 0u) ? p_nf : ieee_nonfin_add_bits_int(local_nf, p_nf);
+                            } else if (w_el.sig24 != 0u && x_el.sig24 != 0u) {
+                                Lsi4U64 mag_p = lsi4_u64_mul_u32_u32(w_el.sig24, x_el.sig24);
+                                int exp_p = (w_el.exp_top - 23) + (x_el.exp_top - 23);
+                                Lsi4I64 signed_p = lsi4_i64_from_sign_mag((w_el.sign ^ x_el.sign) != 0u, mag_p);
+#if LSI4_VK_FUNNEL_P3_FP32 != 1
+                                acc64 = sticky_acc_i64_merge(acc64, sticky_acc_i64_from_i64(signed_p, exp_p));
+#else
+                                acc128 = sticky_superacc_i128_merge(acc128, sticky_superacc_i128_from_i64(signed_p, exp_p));
+#endif
+                            }
+                        }
+                    }
+                }
+                barrier();
+            }
+        }
+
+        // Workgroup-wide exact tree reduction (100% subgroup-size-agnostic, 0 float ops).
+#if LSI4_VK_FUNNEL_P3_FP32 != 1
+        if (sum8_active && n_sum8 > 0u && !lsi4_i64_is_zero(sum8)) {
+            acc64 = sticky_acc_i64_canonicalize(StickyAccI64(sum8, cur_emin));
+        }
+        if ((gl_SubgroupSize >= 32u) && ((gl_SubgroupSize & 31u) == 0u)) {
+            const uint P3_RED_WAVES = uint(LSI4_VK_LOCAL_SIZE_X) >> 5u;
+            uint kw_r = lid >> 5u;
+            uint l32_r = lid & 31u;
+            [[dont_unroll]]
+            for (uint d = 16u; d >= 1u; d >>= 1u) {
+                uvec2 bu = lsi4_i64_to_uvec2(acc64.acc);
+                uint o_lo = subgroupShuffleXor(bu.x, d);
+                uint o_hi = subgroupShuffleXor(bu.y, d);
+                int o_exp = subgroupShuffleXor(acc64.exp2, d);
+                uint o_nf = subgroupShuffleXor(local_nf, d);
+                if ((l32_r & d) == 0u) {
+                    if (o_nf != 0u) {
+                        local_nf = (local_nf == 0u) ? o_nf : ieee_nonfin_add_bits_int(local_nf, o_nf);
+                    }
+                    acc64 = sticky_acc_i64_merge(acc64, StickyAccI64(lsi4_i64_from_uvec2(uvec2(o_lo, o_hi)), o_exp));
+                }
+            }
+            if (l32_r == 0u) {
+                uvec2 wu = lsi4_i64_to_uvec2(acc64.acc);
+                s_acc_lo[kw_r] = wu.x;
+                s_acc_hi[kw_r] = wu.y;
+                s_acc_exp[kw_r] = acc64.exp2;
+                s_acc_nf[kw_r] = local_nf;
+            }
+            barrier();
+            if (lid == 0u) {
+                StickyAccI64 tot_w = StickyAccI64(lsi4_i64_from_uvec2(uvec2(s_acc_lo[0], s_acc_hi[0])), s_acc_exp[0]);
+                uint nf_w = s_acc_nf[0];
+                [[dont_unroll]]
+                for (uint w = 1u; w < P3_RED_WAVES; ++w) {
+                    uint nf_b = s_acc_nf[w];
+                    if (nf_b != 0u) {
+                        nf_w = (nf_w == 0u) ? nf_b : ieee_nonfin_add_bits_int(nf_w, nf_b);
+                    }
+                    StickyAccI64 wb = StickyAccI64(lsi4_i64_from_uvec2(uvec2(s_acc_lo[w], s_acc_hi[w])), s_acc_exp[w]);
+                    tot_w = sticky_acc_i64_merge(tot_w, wb);
+                }
+                uvec2 tu = lsi4_i64_to_uvec2(tot_w.acc);
+                s_acc_lo[0] = tu.x;
+                s_acc_hi[0] = tu.y;
+                s_acc_exp[0] = tot_w.exp2;
+                s_acc_nf[0] = nf_w;
+            }
+        } else {
+            uvec2 au = lsi4_i64_to_uvec2(acc64.acc);
+            s_acc_lo[lid] = au.x;
+            s_acc_hi[lid] = au.y;
+            s_acc_exp[lid] = acc64.exp2;
+            s_acc_nf[lid] = local_nf;
+            barrier();
+
+            [[dont_unroll]]
+            for (uint stride = uint(LSI4_VK_LOCAL_SIZE_X) >> 1u; stride >= 1u; stride >>= 1u) {
+                if (lid < stride) {
+                    uint nf_a = s_acc_nf[lid];
+                    uint nf_b = s_acc_nf[lid + stride];
+                    if (nf_b != 0u) {
+                        s_acc_nf[lid] = (nf_a == 0u) ? nf_b : ieee_nonfin_add_bits_int(nf_a, nf_b);
+                    }
+                    StickyAccI64 a = StickyAccI64(lsi4_i64_from_uvec2(uvec2(s_acc_lo[lid], s_acc_hi[lid])), s_acc_exp[lid]);
+                    StickyAccI64 b = StickyAccI64(lsi4_i64_from_uvec2(uvec2(s_acc_lo[lid + stride], s_acc_hi[lid + stride])), s_acc_exp[lid + stride]);
+                    StickyAccI64 m = sticky_acc_i64_merge(a, b);
+                    uvec2 mu = lsi4_i64_to_uvec2(m.acc);
+                    s_acc_lo[lid] = mu.x;
+                    s_acc_hi[lid] = mu.y;
+                    s_acc_exp[lid] = m.exp2;
+                }
+                barrier();
+            }
+        }
+
+        if (lid == 0u) {
+            StickyAccI64 tot = StickyAccI64(lsi4_i64_from_uvec2(uvec2(s_acc_lo[0], s_acc_hi[0])), s_acc_exp[0]);
+            uint tot_nf = s_acc_nf[0];
+            uint rsc_bits = has_row_sc ? LSI4_LOAD_SCALE_F32_BITS(row_scale_buf.data, row, row_sc_dt) : 0x3F800000u;
+            uint bb_bits = has_bias ? LSI4_LOAD_ACT_F32_BITS(bias_buf.data, row, bias_dt) : 0u;
+            uint prev_bits = has_acc ? LSI4_LOAD_ACT_F32_BITS(out_buf.data, tok * pc.out_row_stride + row, out_dt) : 0u;
+
+            Lsi4U64 comb_sig56;
+            int comb_exp;
+            uint neg_sc, zero_sc, nf_sc;
+            combine_post_sig32_and_row_sc_int(
+                pc.tot_sig32, pc.tot_exp_flags, has_row_sc, rsc_bits,
+                comb_sig56, comb_exp, neg_sc, zero_sc, nf_sc);
+            uint sum_zero = lsi4_i64_is_zero(tot.acc) ? 1u : 0u;
+            uint sum_neg = lsi4_i64_is_neg(tot.acc) ? 1u : 0u;
+            StickyAccI64 scaled = (tot_nf == 0u && sum_zero == 0u && nf_sc == 0u && zero_sc == 0u)
+                ? apply_int_post_scale_sig56_sticky_i64(tot, comb_sig56, comb_exp, neg_sc)
+                : sticky_acc_i64_zero();
+            uint enc = finalize_sticky_i64_with_optional_addends_int(
+                scaled, sum_zero, sum_neg, tot_nf, neg_sc, zero_sc, nf_sc,
+                has_bias, bb_bits, has_acc, prev_bits, out_dt);
+            if (out_dt == LSI4_GPU_DTYPE_F32) {
+                out_buf.data[tok * pc.out_row_stride + row] = enc;
+            } else {
+                LSI4_ATOMIC_STORE_U16_SLOT(out_buf.data, tok * pc.out_row_stride + row, enc);
+            }
+        }
+#else
+        uvec2 lo_u = lsi4_u64_to_uvec2(acc128.lo);
+        uvec2 hi_u = lsi4_u64_to_uvec2(acc128.hi);
+        s_u128_lo_lo[lid] = lo_u.x;
+        s_u128_lo_hi[lid] = lo_u.y;
+        s_u128_hi_lo[lid] = hi_u.x;
+        s_u128_hi_hi[lid] = hi_u.y;
+        s_u128_se[lid] = pack_u128_se(acc128.sign, acc128.exp2);
+        s_u128_nf[lid] = local_nf;
+        barrier();
+
+        [[dont_unroll]]
+        for (uint stride = uint(LSI4_VK_LOCAL_SIZE_X) >> 1u; stride >= 1u; stride >>= 1u) {
+            if (lid < stride) {
+                uint nf_a = s_u128_nf[lid];
+                uint nf_b = s_u128_nf[lid + stride];
+                if (nf_b != 0u) {
+                    s_u128_nf[lid] = (nf_a == 0u) ? nf_b : ieee_nonfin_add_bits_int(nf_a, nf_b);
+                }
+                uint sa, sb;
+                int ea, eb;
+                unpack_u128_se(s_u128_se[lid], sa, ea);
+                unpack_u128_se(s_u128_se[lid + stride], sb, eb);
+                StickySuperAccI128 a = StickySuperAccI128(
+                    sa, 0u,
+                    lsi4_u64_from_uvec2(uvec2(s_u128_hi_lo[lid], s_u128_hi_hi[lid])),
+                    lsi4_u64_from_uvec2(uvec2(s_u128_lo_lo[lid], s_u128_lo_hi[lid])),
+                    ea);
+                StickySuperAccI128 b = StickySuperAccI128(
+                    sb, 0u,
+                    lsi4_u64_from_uvec2(uvec2(s_u128_hi_lo[lid + stride], s_u128_hi_hi[lid + stride])),
+                    lsi4_u64_from_uvec2(uvec2(s_u128_lo_lo[lid + stride], s_u128_lo_hi[lid + stride])),
+                    eb);
+                StickySuperAccI128 m = sticky_superacc_i128_merge(a, b);
+                uvec2 mlo = lsi4_u64_to_uvec2(m.lo);
+                uvec2 mhi = lsi4_u64_to_uvec2(m.hi);
+                s_u128_lo_lo[lid] = mlo.x;
+                s_u128_lo_hi[lid] = mlo.y;
+                s_u128_hi_lo[lid] = mhi.x;
+                s_u128_hi_hi[lid] = mhi.y;
+                s_u128_se[lid] = pack_u128_se(m.sign, m.exp2);
+            }
+            barrier();
+        }
+
+        if (lid == 0u) {
+            uint stot;
+            int etot;
+            unpack_u128_se(s_u128_se[0], stot, etot);
+            StickySuperAccI128 tot128 = StickySuperAccI128(
+                stot, 0u,
+                lsi4_u64_from_uvec2(uvec2(s_u128_hi_lo[0], s_u128_hi_hi[0])),
+                lsi4_u64_from_uvec2(uvec2(s_u128_lo_lo[0], s_u128_lo_hi[0])),
+                etot);
+            uint tot_nf = s_u128_nf[0];
+            uint rsc_bits = has_row_sc ? LSI4_LOAD_SCALE_F32_BITS(row_scale_buf.data, row, row_sc_dt) : 0x3F800000u;
+            uint bb_bits = has_bias ? LSI4_LOAD_ACT_F32_BITS(bias_buf.data, row, bias_dt) : 0u;
+            uint prev_bits = has_acc ? LSI4_LOAD_ACT_F32_BITS(out_buf.data, tok * pc.out_row_stride + row, out_dt) : 0u;
+
+            Lsi4U64 comb_sig56;
+            int comb_exp;
+            uint neg_sc, zero_sc, nf_sc;
+            combine_post_sig32_and_row_sc_int(
+                pc.tot_sig32, pc.tot_exp_flags, has_row_sc, rsc_bits,
+                comb_sig56, comb_exp, neg_sc, zero_sc, nf_sc);
+            bool is_zero_128 = lsi4_u64_is_zero(lsi4_u64_or(tot128.hi, tot128.lo));
+            uint sum_zero = is_zero_128 ? 1u : 0u;
+            uint sum_neg = is_zero_128 ? 0u : tot128.sign;
+            StickyAccI64 scaled = (tot_nf == 0u && sum_zero == 0u && nf_sc == 0u && zero_sc == 0u)
+                ? apply_int_post_scale_sig56_u128_to_i64(tot128, comb_sig56, comb_exp, neg_sc)
+                : sticky_acc_i64_zero();
+            uint enc = finalize_sticky_i64_with_optional_addends_int(
+                scaled, sum_zero, sum_neg, tot_nf, neg_sc, zero_sc, nf_sc,
+                has_bias, bb_bits, has_acc, prev_bits, out_dt);
+            if (out_dt == LSI4_GPU_DTYPE_F32) {
+                out_buf.data[tok * pc.out_row_stride + row] = enc;
+            } else {
+                LSI4_ATOMIC_STORE_U16_SLOT(out_buf.data, tok * pc.out_row_stride + row, enc);
+            }
+        }
+#endif
+        barrier();
+    }
+}
+
+#else // LSI4_VK_FUNNEL_P3_FP32 == 2 (Stripped 7-Binding Subfmt 7 + EXP8_16 W16 i64 Survivor Replay)
+
+void main() {
+    uint tok = gl_WorkGroupID.y;
+    if (tok >= pc.N || pc.M == 0u || pc.K == 0u) return;
+
+    bool dense_all_rows = (pc.aux_flags & 8u) != 0u;
+    uint raw_cnt = dense_all_rows ? pc.M : n_surv_buf.data[tok];
+    if (raw_cnt == 0u) return;
+    bool overflow = dense_all_rows || (raw_cnt > pc.surv_cap);
+    uint eff_cnt = overflow ? pc.M : raw_cnt;
+    if (gl_WorkGroupID.x >= eff_cnt) return;
+
+    uint lid = gl_LocalInvocationID.x;
+    uint kw_base = lid >> 5u;
+    uint lane32 = lid & 31u;
+    uint j0 = lane32 * 2u;
+
+    uint act_dt = pc.dtypes_packed & 0xFFu;
+    uint out_dt = (pc.dtypes_packed >> 8u) & 0xFFu;
+    uint native_dt = (pc.dtypes_packed >> 16u) & 0xFFu;
+
+    uint e_bits, p_bits, w_raw, blk_len_bias;
+    int bias_e;
+    lpb7_format_params(native_dt, e_bits, p_bits, bias_e, w_raw, blk_len_bias);
+
+    uint num_b64 = (pc.K + 63u) >> 6u;
+    uint bbase = LSI4_MC_HEADER_WORDS;
+    uint p_off = mc_plan_buf.data[bbase + LSI4_MC_BKT_PLANE_OFF];
+    uint va_base = p_off + mc_plan_buf.data[bbase + LSI4_MC_BKT_VA_REL_OFF];
+    uint sc_base = p_off + mc_plan_buf.data[bbase + LSI4_MC_BKT_SCALE_REL_OFF];
+
+    uint lpb_m = plane_b_buf.data[1];
+    uint lpb_bpr = plane_b_buf.data[2];
+    uint x_tok_base = tok * pc.K;
+    uint max_pb_words = (pc.plane_b_byte_len + 3u) >> 2u;
+    uint rem_pb_bytes = pc.plane_b_byte_len & 3u;
+    uint sg_inv = gl_SubgroupInvocationID;
+    uint sg_b = sg_inv & ~31u;
+
+    for (uint slot = gl_WorkGroupID.x; slot < eff_cnt; slot += gl_NumWorkGroups.x) {
+        uint row = overflow ? slot : surv_idx_buf.data[tok * pc.surv_cap + slot];
+        if (row >= pc.M || row >= lpb_m) continue;
+
+        uint tile_m = row >> 4u;
+        uint id16 = row & 15u;
+        uint running_byte_off = plane_b_buf.data[4u + row];
+        uint blk_len_base = 16u + (lpb_m + 1u) * 4u + row * lpb_bpr;
+
+        StickyAccI64 acc64 = sticky_acc_i64_zero();
+        Lsi4I64 sum8 = lsi4_i64_zero();
+        int cur_emin = 0;
+        int cur_emax = 0;
+        uint n_sum8 = 0u;
+        bool sum8_active = true;
+        uint local_nf = 0u;
+
+        for (uint cb_base = 0u; cb_base < num_b64; cb_base += 32u) {
+            uint chunk_blks = min(32u, num_b64 - cb_base);
+            if (kw_base == 0u) {
+                uint w4 = 0u;
+                if (lane32 < 8u && (cb_base + lane32 * 4u) < lpb_bpr) {
+                    LSI4_LOAD_U32_SAFE(plane_b_buf.data, pc.plane_b_byte_len, blk_len_base + cb_base + lane32 * 4u, w4);
+                }
+                uint w_bcast = subgroupShuffle(w4, sg_b | (lane32 >> 2u));
+                uint blm1 = (w_bcast >> ((lane32 & 3u) * 8u)) & 0xFFu;
+                uint blen = ((cb_base + lane32) < lpb_bpr && lane32 < chunk_blks) ? (blm1 + blk_len_bias) : 0u;
+                uint sc = blen;
+                uint ps;
+                ps = subgroupShuffle(sc, (lane32 >= 1u)  ? (sg_b | (lane32 - 1u))  : sg_inv); if (lane32 >= 1u)  sc += ps;
+                ps = subgroupShuffle(sc, (lane32 >= 2u)  ? (sg_b | (lane32 - 2u))  : sg_inv); if (lane32 >= 2u)  sc += ps;
+                ps = subgroupShuffle(sc, (lane32 >= 4u)  ? (sg_b | (lane32 - 4u))  : sg_inv); if (lane32 >= 4u)  sc += ps;
+                ps = subgroupShuffle(sc, (lane32 >= 8u)  ? (sg_b | (lane32 - 8u))  : sg_inv); if (lane32 >= 8u)  sc += ps;
+                ps = subgroupShuffle(sc, (lane32 >= 16u) ? (sg_b | (lane32 - 16u)) : sg_inv); if (lane32 >= 16u) sc += ps;
+                s_blk_off[lane32] = running_byte_off + (sc - blen);
+                if (lane32 == 31u) {
+                    s_chunk_bytes = sc;
+                }
+            }
+            barrier();
+
+            uint prev_row_off = running_byte_off;
+            running_byte_off += s_chunk_bytes;
+            uint wave_iters = (chunk_blks + 7u) >> 3u;
+
+            for (uint wi_step = 0u; wi_step < wave_iters; ++wi_step) {
+                uint local_cb = wi_step * 8u + kw_base;
+                uint cb = cb_base + local_cb;
+                bool cb_valid = (local_cb < chunk_blks) && (cb < num_b64);
+                uint blk_byte_start = cb_valid ? s_blk_off[local_cb] : prev_row_off;
+                uint next_byte = cb_valid
+                    ? ((local_cb + 1u < chunk_blks) ? s_blk_off[local_cb + 1u] : running_byte_off)
+                    : prev_row_off;
+                uint blk_bytes = next_byte - blk_byte_start;
+                bool use_lds_pb = cb_valid && (blk_bytes <= 128u);
+                uint w0_idx = blk_byte_start >> 2u;
+                uint base_bit_rem = (blk_byte_start & 3u) << 3u;
+                uint need_w = use_lds_pb ? (((blk_byte_start & 3u) + blk_bytes + 3u) >> 2u) : 0u;
+
+                s_pb_words[kw_base][lane32] = (lane32 < need_w)
+                    ? load_pb_u32_clamped_p3(w0_idx + lane32, max_pb_words, rem_pb_bytes)
+                    : 0u;
+                if (lane32 < 3u) {
+                    uint w_hi = 32u + lane32;
+                    s_pb_words[kw_base][w_hi] = (w_hi < need_w)
+                        ? load_pb_u32_clamped_p3(w0_idx + w_hi, max_pb_words, rem_pb_bytes)
+                        : 0u;
+                }
+                subgroupMemoryBarrierShared();
+                subgroupBarrier();
+
+                int q8_0 = 0, q8_1 = 0;
+                uint e_top = 0u;
+                uint bw0 = 0u, bw1 = 0u;
+                if (cb_valid) {
+                    uint t_idx = tile_m * num_b64 + cb;
+                    uint va_off = va_base + t_idx * 1024u;
+                    uint sc_off = sc_base + t_idx * 16u;
+                    e_top = LSI4_LOAD_BYTE_UNCHECKED(planes_buf.data, sc_off + id16);
+                    uint bo2 = va_off + (j0 >> 4u) * 256u + ((((j0 >> 3u) & 1u) << 4u) | id16) * 8u + (j0 & 7u);
+                    uint qp = LSI4_SWIZZLED_READ_U16_ALIGNED(LSI4_FUNNEL_P3_PLANES_READ, bo2);
+                    q8_0 = sign_extend_i8(qp & 0xFFu);
+                    q8_1 = sign_extend_i8((qp >> 8u) & 0xFFu);
+                    bw0 = lpb7_residual_bitwidth(q8_0, p_bits, w_raw);
+                    bw1 = lpb7_residual_bitwidth(q8_1, p_bits, w_raw);
+                }
+
+                uint pair_bw = bw0 + bw1;
+                uint scan32 = pair_bw;
+                uint p_s;
+                p_s = subgroupShuffle(scan32, (lane32 >= 1u)  ? (sg_b | (lane32 - 1u))  : sg_inv); if (lane32 >= 1u)  scan32 += p_s;
+                p_s = subgroupShuffle(scan32, (lane32 >= 2u)  ? (sg_b | (lane32 - 2u))  : sg_inv); if (lane32 >= 2u)  scan32 += p_s;
+                p_s = subgroupShuffle(scan32, (lane32 >= 4u)  ? (sg_b | (lane32 - 4u))  : sg_inv); if (lane32 >= 4u)  scan32 += p_s;
+                p_s = subgroupShuffle(scan32, (lane32 >= 8u)  ? (sg_b | (lane32 - 8u))  : sg_inv); if (lane32 >= 8u)  scan32 += p_s;
+                p_s = subgroupShuffle(scan32, (lane32 >= 16u) ? (sg_b | (lane32 - 16u)) : sg_inv); if (lane32 >= 16u) scan32 += p_s;
+                uint rel_bit0 = scan32 - pair_bw;
+                uint rel_bit1 = rel_bit0 + bw0;
+
+                uint col0 = cb * 64u + j0;
+                if (cb_valid && col0 < pc.K) {
+                    bool fast_x_pair = ((x_tok_base & 1u) == 0u) && (col0 + 1u < pc.K);
+                    ActDyadicElem x_el0 = act_dyadic_zero();
+                    ActDyadicElem x_el1 = act_dyadic_zero();
+                    if (fast_x_pair) {
+                        uint x_pair = x_buf.data[(x_tok_base + col0) >> 1u];
+                        x_el0 = unpack_word_to_dyadic_int(x_pair, 0u, act_dt);
+                        x_el1 = unpack_word_to_dyadic_int(x_pair, 1u, act_dt);
+                    } else {
+                        x_el0 = LSI4_LOAD_ACT_DYADIC(x_buf.data, x_tok_base + col0, act_dt);
+                        if (col0 + 1u < pc.K) {
+                            x_el1 = LSI4_LOAD_ACT_DYADIC(x_buf.data, x_tok_base + col0 + 1u, act_dt);
+                        }
+                    }
+                    uint pair_cnt = (col0 + 1u < pc.K) ? 2u : 1u;
+                    [[dont_unroll]]
+                    for (uint pe = 0u; pe < pair_cnt; ++pe) {
+                        int q8_p = (pe == 0u) ? q8_0 : q8_1;
+                        uint rel_b = (pe == 0u) ? rel_bit0 : rel_bit1;
+                        uint bw_p = (pe == 0u) ? bw0 : bw1;
+                        ActDyadicElem x_el = (pe == 0u) ? x_el0 : x_el1;
+                        uint vb_p = use_lds_pb
+                            ? extract_lpb7_lds_p3(kw_base, base_bit_rem, rel_b, bw_p)
+                            : extract_lpb7_bits_p3(blk_byte_start, rel_b, bw_p);
+                        accum_p3_elem_i64(
+                            q8_p, e_top, vb_p, x_el, x_tok_base, col0 + pe,
+                            act_dt, native_dt, e_bits, p_bits, bias_e,
+                            sum8, cur_emin, cur_emax, n_sum8, sum8_active, acc64, local_nf
+                        );
+                    }
+                }
+                if (wi_step + 1u < wave_iters) {
+                    subgroupBarrier();
+                }
+            }
+            if (cb_base + 32u < num_b64) {
+                barrier();
+            }
+        }
+
+        if (sum8_active && n_sum8 > 0u && !lsi4_i64_is_zero(sum8)) {
+            acc64 = sticky_acc_i64_canonicalize(StickyAccI64(sum8, cur_emin));
+        }
+        [[dont_unroll]]
+        for (uint d = 16u; d >= 1u; d >>= 1u) {
+            uvec2 bu = lsi4_i64_to_uvec2(acc64.acc);
+            uint o_lo = subgroupShuffleXor(bu.x, d);
+            uint o_hi = subgroupShuffleXor(bu.y, d);
+            int o_exp = subgroupShuffleXor(acc64.exp2, d);
+            uint o_nf = subgroupShuffleXor(local_nf, d);
+            if ((lane32 & d) == 0u) {
+                if (o_nf != 0u) {
+                    local_nf = (local_nf == 0u) ? o_nf : ieee_nonfin_add_bits_int(local_nf, o_nf);
+                }
+                acc64 = sticky_acc_i64_merge(acc64, StickyAccI64(lsi4_i64_from_uvec2(uvec2(o_lo, o_hi)), o_exp));
+            }
+        }
+        if (lane32 == 0u) {
+            uvec2 wu = lsi4_i64_to_uvec2(acc64.acc);
+            s_acc_lo[kw_base] = wu.x;
+            s_acc_hi[kw_base] = wu.y;
+            s_acc_exp[kw_base] = acc64.exp2;
+            s_acc_nf[kw_base] = local_nf;
+        }
+        barrier();
+        if (lid == 0u) {
+            StickyAccI64 tot = StickyAccI64(lsi4_i64_from_uvec2(uvec2(s_acc_lo[0], s_acc_hi[0])), s_acc_exp[0]);
+            uint tot_nf = s_acc_nf[0];
+            [[dont_unroll]]
+            for (uint w = 1u; w < 8u; ++w) {
+                uint nf_b = s_acc_nf[w];
+                if (nf_b != 0u) {
+                    tot_nf = (tot_nf == 0u) ? nf_b : ieee_nonfin_add_bits_int(tot_nf, nf_b);
+                }
+                StickyAccI64 wb = StickyAccI64(lsi4_i64_from_uvec2(uvec2(s_acc_lo[w], s_acc_hi[w])), s_acc_exp[w]);
+                tot = sticky_acc_i64_merge(tot, wb);
+            }
+            uint enc = encode_sticky_i64_or_nonfin_to_dtype_int(tot, tot_nf, out_dt);
+            if (out_dt == LSI4_GPU_DTYPE_F32) {
+                out_buf.data[tok * pc.out_row_stride + row] = enc;
+            } else {
+                LSI4_ATOMIC_STORE_U16_SLOT(out_buf.data, tok * pc.out_row_stride + row, enc);
+            }
+        }
+        barrier();
+    }
+}
+
+#endif

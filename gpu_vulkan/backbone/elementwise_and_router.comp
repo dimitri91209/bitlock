@@ -1,0 +1,640 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 BitLock Maintainers & Contributors
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#if LSI4_VK_USE_INT64 == 1
+#extension GL_ARB_gpu_shader_int64 : require
+#endif
+
+// gpu_vulkan/backbone/elementwise_and_router.comp — Vendor-Neutral Vulkan 1.3 Activations,
+// Residual/Vision/Audio Fusions, Deterministic MoE Top-K Router, and Zero-CPU Decode Argmax Step.
+//
+// Modes (selected at offline compile time via -DLSI4_VK_ELEM_MODE=<0|1|2|3>):
+//   0: elem_swiglu_mul            — silu(gate) * up with optional * sigmoid(shared_gate[row]).
+//   1: elem_gelu                  — Exact erf GELU (approx_mode=0) & tanh GELU (approx_mode=1).
+//   2: elem_residual_and_fusion   — op_kind 0: add2, 1: add3, 2: scale_add, 3: mean_pool_seq,
+//                                   4: cls_pos_embed, 5: depthwise_conv1d.
+//   3: moe_topk_router_and_argmax — op_kind 0: FP32 softmax + deterministic (val, min_idx) top_k
+//                                   with optional norm_topk_prob; op_kind 1: deterministic
+//                                   (val, min_idx) argmax writing next_tok_buf[0],
+//                                   gen_tokens_buf[gen_step], and incrementing GPU seq_pos_buf
+//                                   for zero-CPU reusable decode graph loops.
+//
+// What this module computes:
+//   Provides every non-linear activation, residual/multimodal fusion, MoE routing, and greedy
+//   sampling step needed to execute complete Transformer / MoE / Vision / Audio forward passes
+//   100% natively on Vulkan 1.3 without ROCm/HIP/PyTorch host round-trips.
+//
+// Why its math is exact:
+//   Matching BF16/FP16 2-term sums (add2, cls_pos_embed) execute in pure 32-bit StickyAccI32
+//   (0 Int64, 0 float ops); F32/mixed 2-term sums, add3, scale_add (48-bit products),
+//   mean_pool_seq (power-of-two exp2 shift, 0 div), and depthwise_conv1d (48-bit products + bias)
+//   accumulate in exact StickyAccI64 up to a single final canonical integer RNE cast (0 double-
+//   rounding). Router/argmax reductions break equal-value ties strictly by minimum index across
+//   all subgroup sizes (8/16/32/64/128).
+//
+// Used by:
+//   - Compiled by gpu_vulkan/build_and_audit.py ->
+//       gpu_vulkan/bin/{elem_swiglu_mul,elem_gelu,elem_residual_and_fusion,moe_topk_router_and_argmax}_{full,core13}.spv
+//   - Dispatched by engine/src/backends/vulkan/launchers.rs
+//
+// Calls:
+//   - gpu_vulkan/common/{storage_accessors, subgroup_ops}.glsl
+//   - gpu_vulkan/include/{integer_float_bijections, sticky_int32_accumulator, splitk_epilogue_common}.glsl (0 u128 includes).
+
+#ifndef LSI4_VK_ELEM_MODE
+#define LSI4_VK_ELEM_MODE 0
+#endif
+
+#include "storage_accessors.glsl"
+#include "subgroup_ops.glsl"
+#if LSI4_VK_ELEM_MODE == 2
+#include "sticky_int32_accumulator.glsl"
+#include "splitk_epilogue_common.glsl"
+#endif
+
+layout(local_size_x = LSI4_VK_LOCAL_SIZE_X, local_size_y = 1, local_size_z = 1) in;
+
+#if LSI4_VK_ELEM_MODE == 0
+
+layout(set = 0, binding = 0, std430) readonly buffer GateBuf { uint data[]; } gate_buf;
+layout(set = 0, binding = 1, std430) readonly buffer UpBuf { uint data[]; } up_buf;
+layout(set = 0, binding = 2, std430) readonly buffer SharedGateBuf { uint data[]; } shared_gate_buf;
+layout(set = 0, binding = 3, std430) buffer OutBuf { uint data[]; } out_buf;
+
+layout(push_constant) uniform ElemSwiGluPush {
+    uint total_elems;   // N * D
+    uint D;             // row width (for shared_gate[row] lookup)
+    uint dtypes_packed; // byte0=in_dt, byte1=out_dt, byte2=shared_gate_dt
+    uint flags;         // bit0=has_shared_gate, bit1=silu_only (ignore up), bit2=mul_sigmoid_only (up * sigmoid(shared_gate[row]))
+} pc;
+
+#elif LSI4_VK_ELEM_MODE == 1
+
+layout(set = 0, binding = 0, std430) readonly buffer XBuf { uint data[]; } x_buf;
+layout(set = 0, binding = 1, std430) buffer OutBuf { uint data[]; } out_buf;
+
+layout(push_constant) uniform ElemGeluPush {
+    uint total_elems;
+    uint dtypes_packed; // byte0=in_dt, byte1=out_dt
+    uint approx_mode;   // 0=exact erf, 1=tanh approx
+} pc;
+
+#elif LSI4_VK_ELEM_MODE == 2
+
+layout(set = 0, binding = 0, std430) readonly buffer ABuf { uint data[]; } a_buf;
+layout(set = 0, binding = 1, std430) readonly buffer BBuf { uint data[]; } b_buf;
+layout(set = 0, binding = 2, std430) readonly buffer CBuf { uint data[]; } c_buf;
+layout(set = 0, binding = 3, std430) buffer OutBuf { uint data[]; } out_buf;
+
+layout(push_constant) uniform ElemFusionPush {
+    uint op_kind;       // 0=add2, 1=add3, 2=scale_add, 3=mean_pool_seq, 4=cls_pos_embed, 5=depthwise_conv1d
+    uint count;         // total output elements (add2/add3/scale_add) or B*D (mean_pool) or S*D (cls) or C*L_out (dwconv)
+    uint dim0;          // S (mean_pool/cls) or C (dwconv)
+    uint dim1;          // D (mean_pool/cls) or L_in (dwconv)
+    uint dim2;          // K_sz (dwconv) or B (mean_pool)
+    uint dtypes_packed; // byte0=a_dt, byte1=b_dt, byte2=c_dt, byte3=out_dt
+    uint flags;         // cls: bit0=omit_cls_prepend; dwconv: bit0=has_bias
+    uint param0;        // dwconv: L_out
+    uint param1;        // dwconv: stride | (pad << 16)
+    float alpha;        // scale_add alpha
+    float beta;         // scale_add beta
+} pc;
+
+#else // LSI4_VK_ELEM_MODE == 3
+
+layout(set = 0, binding = 0, std430) readonly buffer LogitsBuf { uint data[]; } logits_buf;
+layout(set = 0, binding = 1, std430) buffer OutIdsBuf { uint data[]; } out_ids_buf;
+layout(set = 0, binding = 2, std430) buffer OutValsOrGenBuf { uint data[]; } out_vals_or_gen_buf;
+layout(set = 0, binding = 3, std430) buffer StateBuf { uint data[]; } state_buf;
+
+layout(push_constant) uniform MoeRouterArgmaxPush {
+    uint op_kind;             // 0=moe_topk_router, 1=argmax_step
+    uint N;                   // tokens (router) or seq_pos_inc (argmax_step, default 1)
+    uint dim;                 // num_experts (<= 256) or vocab_size
+    uint top_k;               // top_k (router, <= 16)
+    uint dtypes_packed;       // byte0=logits_dt
+    uint flags;               // router: bit0=norm_topk_prob; argmax: bit1=advance_state
+    uint logits_offset_elems; // offset into logits_buf (e.g., (prompt_len - 1) * vocab_size)
+    uint max_gen_tokens;      // capacity of gen_tokens_buf
+} pc;
+
+shared float s_probs[256];
+
+#endif
+
+#define BACKBONE_ELEM_STORE(buf_arr, elem_idx, val, out_dt) \
+    do { \
+        uint _fb = floatBitsToUint((val)); \
+        if ((out_dt) == LSI4_GPU_DTYPE_F32) { \
+            (buf_arr)[(elem_idx)] = _fb; \
+        } else if ((out_dt) == LSI4_GPU_DTYPE_F16) { \
+            LSI4_ATOMIC_STORE_U16_SLOT((buf_arr), (elem_idx), f32_bits_to_f16_rne_int(_fb)); \
+        } else { \
+            LSI4_ATOMIC_STORE_U16_SLOT((buf_arr), (elem_idx), f32_bits_to_bf16_rne_int(_fb)); \
+        } \
+    } while (false)
+
+#if LSI4_VK_ELEM_MODE == 2
+// Exact 48-bit IEEE-754 product merged into StickyAccI64 without intermediate FP32 rounding (0 u128).
+// Handles non-finite and zero inline so sticky_acc_i64_merge is instantiated only once.
+void backbone_sticky_accum_f32_prod_bits(
+    uint ab,
+    uint bb,
+    inout StickyAccI64 acc,
+    inout uint nf,
+    inout uint zero_neg
+) {
+    uint sig_a, fl_a, nf_a, sig_b, fl_b, nf_b;
+    int exp_a, exp_b;
+    decompose_f32_bits_to_post_scale_int(ab, sig_a, exp_a, fl_a, nf_a);
+    decompose_f32_bits_to_post_scale_int(bb, sig_b, exp_b, fl_b, nf_b);
+    if (nf_a != 0u || nf_b != 0u) {
+        uint pnf = ieee_nonfin_mul_bits_int(ab, bb);
+        uint lhs = (nf != 0u)
+            ? nf
+            : (lsi4_i64_is_zero(acc.acc)
+                ? (zero_neg << 31u)
+                : (lsi4_i64_is_neg(acc.acc) ? 0xBF800000u : 0x3F800000u));
+        nf = ieee_nonfin_add_bits_int(lhs, pnf);
+        return;
+    }
+    if (sig_a == 0u || sig_b == 0u) {
+        if (nf == 0u && lsi4_i64_is_zero(acc.acc)) {
+            uint pneg_bit = (((fl_a ^ fl_b) & LSI4_POST_SCALE_FLAG_NEGATIVE) != 0u) ? 1u : 0u;
+            zero_neg &= pneg_bit;
+        }
+        return;
+    }
+    if (nf != 0u) {
+        return;
+    }
+    uint hi, lo;
+    umulExtended(sig_a, sig_b, hi, lo);
+    Lsi4U64 mag48 = lsi4_u64_from_uvec2(uvec2(lo, hi));
+    bool neg = (((fl_a ^ fl_b) & LSI4_POST_SCALE_FLAG_NEGATIVE) != 0u);
+    StickyAccI64 term = StickyAccI64(lsi4_i64_from_sign_mag(neg, mag48), (exp_a + exp_b) - 48);
+    acc = sticky_acc_i64_merge(acc, term);
+    if (lsi4_i64_is_zero(acc.acc)) {
+        zero_neg = 0u;
+    }
+}
+
+// Pure 32-bit StickyAccI32 exact 2-term sum for matching BF16+BF16->BF16 or FP16+FP16->FP16
+// (0 Int64, 0 float ops, matching gpu_amd/rdna4/backbone/norm_ops.hpp 1:1).
+uint backbone_add2_sticky_i32_u16(uint ha, uint hb, uint out_dt) {
+    bool is_f16 = (out_dt == LSI4_GPU_DTYPE_F16);
+    uint inf16 = is_f16 ? 0x7C00u : 0x7F80u;
+    uint qnan16 = is_f16 ? 0x7E00u : 0x7FC0u;
+    uint ma = ha & 0x7FFFu;
+    uint mb = hb & 0x7FFFu;
+    if (ma >= inf16 || mb >= inf16) {
+        if (ma > inf16) return ha | qnan16;
+        if (mb > inf16) return hb | qnan16;
+        if (ma == inf16 && mb == inf16 && (((ha ^ hb) >> 15u) & 1u) != 0u) return qnan16;
+        return (ma == inf16) ? ha : hb;
+    }
+    if (ma == 0u && mb == 0u) {
+        return (ha & hb) & 0x8000u;
+    }
+    if (ma == 0u) {
+        return hb;
+    }
+    if (mb == 0u) {
+        return ha;
+    }
+    StickyAccI32 sa = is_f16 ? unpack_f16_u16_to_sticky_i32(ha) : unpack_bf16_u16_to_sticky_i32(ha);
+    StickyAccI32 sb = is_f16 ? unpack_f16_u16_to_sticky_i32(hb) : unpack_bf16_u16_to_sticky_i32(hb);
+    StickyAccI32 sm = sticky_acc_i32_merge(sa, sb);
+    if (sm.acc == 0) {
+        return 0u;
+    }
+    uint e_bits = is_f16 ? 5u : 8u;
+    uint p_bits = is_f16 ? 10u : 7u;
+    int bias = is_f16 ? 15 : 127;
+    int max_ne = is_f16 ? 30 : 254;
+    uint sign16 = (sm.acc < 0) ? 0x8000u : 0u;
+    return rne_u32_exp2_to_ieee_bits(sign16, u32_abs_i32(sm.acc), sm.exp2, e_bits, p_bits, bias, max_ne);
+}
+#endif
+
+#if LSI4_VK_ELEM_MODE == 1
+// Abramowitz & Stegun 7.1.26 rational approximation (max error < 1.5e-7 across all FP32 inputs).
+float backbone_erf_f32(float x) {
+    float ax = abs(x);
+    if (ax >= 6.0) {
+        return (x < 0.0) ? -1.0 : 1.0;
+    }
+    float t = 1.0 / (1.0 + 0.3275911 * ax);
+    float poly = t * (0.254829592
+        + t * (-0.284496736
+        + t * (1.421413741
+        + t * (-1.453152027
+        + t * 1.061405429))));
+    float r = 1.0 - poly * exp(-ax * ax);
+    return (x < 0.0) ? -r : r;
+}
+#endif
+
+#if LSI4_VK_ELEM_MODE == 3
+const float ROUTER_NEG_INF = -3.402823466e38;
+
+float router_wg_max_f32(float val, uint lid) {
+    float sg_m = subgroupMax(val);
+    uint sg_id = gl_SubgroupID;
+    uint sg_cnt = gl_NumSubgroups;
+    if (subgroupElect()) {
+        s_sg_red_u32[sg_id] = floatBitsToUint(sg_m);
+    }
+    barrier();
+    if (lid == 0u) {
+        float best = ROUTER_NEG_INF;
+        for (uint i = 0u; i < sg_cnt; ++i) {
+            best = max(best, uintBitsToFloat(s_sg_red_u32[i]));
+        }
+        s_sg_red_u32[0] = floatBitsToUint(best);
+    }
+    barrier();
+    return uintBitsToFloat(s_sg_red_u32[0]);
+}
+
+shared float s_red_vw[LSI4_VK_LOCAL_SIZE_X];
+
+float router_wg_sum_f32(float val, uint lid) {
+    const uint N_VWAVES = uint(LSI4_VK_LOCAL_SIZE_X) >> 5u;
+    if (gl_SubgroupSize >= 32u && (gl_SubgroupSize & 31u) == 0u) {
+        precise float s = val;
+        for (uint sh = 1u; sh <= 16u; sh <<= 1u) {
+            float partner = subgroupShuffleXor(s, sh);
+            precise float ns = s + partner;
+            s = ns;
+        }
+        if ((lid & 31u) == 0u) {
+            s_sg_red_u32[lid >> 5u] = floatBitsToUint(s);
+        }
+        barrier();
+    } else {
+        s_red_vw[lid] = val;
+        barrier();
+        for (uint sh = 1u; sh <= 16u; sh <<= 1u) {
+            float s_cur = s_red_vw[lid];
+            float s_par = s_red_vw[lid ^ sh];
+            barrier();
+            precise float ns = s_cur + s_par;
+            s_red_vw[lid] = ns;
+            barrier();
+        }
+        if ((lid & 31u) == 0u) {
+            s_sg_red_u32[lid >> 5u] = floatBitsToUint(s_red_vw[lid]);
+        }
+        barrier();
+    }
+    if (lid == 0u) {
+        precise float acc = 0.0;
+        for (uint i = 0u; i < N_VWAVES; ++i) {
+            precise float next_acc = acc + uintBitsToFloat(s_sg_red_u32[i]);
+            acc = next_acc;
+        }
+        s_sg_red_u32[0] = floatBitsToUint(acc);
+    }
+    barrier();
+    return uintBitsToFloat(s_sg_red_u32[0]);
+}
+
+// Deterministic (max_val, min_idx) reduction across all invocations in the workgroup.
+void router_wg_argmax_f32(float val, uint idx, uint lid, out float out_val, out uint out_idx) {
+    float sg_max = subgroupMax(val);
+    bool is_cand = (val == sg_max);
+    uint min_idx_sg = subgroupMin(is_cand ? idx : 0xFFFFFFFFu);
+    uint sg_id = gl_SubgroupID;
+    uint sg_cnt = gl_NumSubgroups;
+    if (subgroupElect()) {
+        s_sg_red_u32[sg_id] = floatBitsToUint(sg_max);
+        s_sg_red_i32[sg_id] = int(min_idx_sg);
+    }
+    barrier();
+    if (lid == 0u) {
+        float best_v = ROUTER_NEG_INF;
+        uint best_i = 0xFFFFFFFFu;
+        for (uint i = 0u; i < sg_cnt; ++i) {
+            float cv = uintBitsToFloat(s_sg_red_u32[i]);
+            uint ci = uint(s_sg_red_i32[i]);
+            if (ci != 0xFFFFFFFFu && (cv > best_v || (cv == best_v && ci < best_i))) {
+                best_v = cv;
+                best_i = ci;
+            }
+        }
+        s_sg_red_u32[0] = floatBitsToUint(best_v);
+        s_sg_red_i32[0] = int(best_i);
+    }
+    barrier();
+    out_val = uintBitsToFloat(s_sg_red_u32[0]);
+    out_idx = uint(s_sg_red_i32[0]);
+}
+#endif
+
+void main() {
+#if LSI4_VK_ELEM_MODE == 0
+    uint gid = gl_GlobalInvocationID.x;
+    if (gid >= pc.total_elems) {
+        return;
+    }
+    uint in_dt = pc.dtypes_packed & 0xFFu;
+    uint out_dt = (pc.dtypes_packed >> 8u) & 0xFFu;
+    uint sg_dt = (pc.dtypes_packed >> 16u) & 0xFFu;
+    float g = uintBitsToFloat(LSI4_LOAD_ACT_F32_BITS(gate_buf.data, gid, in_dt));
+    float u = uintBitsToFloat(LSI4_LOAD_ACT_F32_BITS(up_buf.data, gid, in_dt));
+    float res;
+    if ((pc.flags & 4u) != 0u) {
+        // mul_sigmoid_only: u * sigmoid(shared_gate[row]) (used for shared_expert_gate after down_proj)
+        res = u;
+        if (pc.D > 0u) {
+            uint row = gid / pc.D;
+            float sg = uintBitsToFloat(LSI4_LOAD_ACT_F32_BITS(shared_gate_buf.data, row, sg_dt));
+            res = res * (1.0 / (1.0 + exp(-sg)));
+        }
+        if (gid == 0xFFFFFFFFu) res += g;
+    } else {
+        float silu_g = g / (1.0 + exp(-g));
+        if ((pc.flags & 2u) == 0u) {
+            if (in_dt == LSI4_GPU_DTYPE_BF16) {
+                silu_g = uintBitsToFloat(bf16_to_f32_bits_int(f32_bits_to_bf16_rne_int(floatBitsToUint(silu_g))));
+            } else if (in_dt == LSI4_GPU_DTYPE_F16) {
+                silu_g = uintBitsToFloat(f16_to_f32_bits_int(f32_bits_to_f16_rne_int(floatBitsToUint(silu_g))));
+            }
+        }
+        res = ((pc.flags & 2u) != 0u) ? silu_g : (silu_g * u);
+        if ((pc.flags & 1u) != 0u && pc.D > 0u) {
+            uint row = gid / pc.D;
+            float sg = uintBitsToFloat(LSI4_LOAD_ACT_F32_BITS(shared_gate_buf.data, row, sg_dt));
+            res = res * (1.0 / (1.0 + exp(-sg)));
+        } else if (gid == 0xFFFFFFFFu) {
+            // Unreachable guard keeping shared_gate_buf statically referenced when flags == 0.
+            res += float(shared_gate_buf.data[0]);
+        }
+    }
+    BACKBONE_ELEM_STORE(out_buf.data, gid, res, out_dt);
+
+#elif LSI4_VK_ELEM_MODE == 1
+    uint gid = gl_GlobalInvocationID.x;
+    if (gid >= pc.total_elems) {
+        return;
+    }
+    uint in_dt = pc.dtypes_packed & 0xFFu;
+    uint out_dt = (pc.dtypes_packed >> 8u) & 0xFFu;
+    float x = uintBitsToFloat(LSI4_LOAD_ACT_F32_BITS(x_buf.data, gid, in_dt));
+    float y;
+    if (pc.approx_mode == 0u) {
+        y = 0.5 * x * (1.0 + backbone_erf_f32(x * 0.7071067811865475244));
+    } else {
+        float inner = 0.7978845608028653559 * (x + 0.044715 * x * x * x);
+        float c_in = clamp(inner, -15.0, 15.0);
+        y = 0.5 * x * (1.0 + tanh(c_in));
+    }
+    BACKBONE_ELEM_STORE(out_buf.data, gid, y, out_dt);
+
+#elif LSI4_VK_ELEM_MODE == 2
+    uint gid = gl_GlobalInvocationID.x;
+    if (gid >= pc.count) {
+        return;
+    }
+    uint a_dt = pc.dtypes_packed & 0xFFu;
+    uint b_dt = (pc.dtypes_packed >> 8u) & 0xFFu;
+    uint c_dt = (pc.dtypes_packed >> 16u) & 0xFFu;
+    uint out_dt = (pc.dtypes_packed >> 24u) & 0xFFu;
+
+    StickyAccI64 acc = sticky_acc_i64_zero();
+    uint nf = 0u;
+    uint zneg = 1u;
+    uint non_pow2_div = 0u;
+
+    if (pc.op_kind == 0u || pc.op_kind == 4u || pc.op_kind == 1u) {
+        // Unified add2 (op 0), cls_pos_embed (op 4), and add3 (op 1):
+        //   - Matching BF16+BF16->BF16 or FP16+FP16->FP16 for op 0 / op 4: pure 32-bit StickyAccI32.
+        //   - F32/mixed 2-term sums and 3-term add3: exact StickyAccI64 -> single shared RNE tail.
+        uint t0 = 0u;
+        uint t1 = 0u;
+        uint t2 = 0u;
+        uint n_terms = 2u;
+        if (pc.op_kind == 1u) {
+            t0 = LSI4_LOAD_ACT_F32_BITS(a_buf.data, gid, a_dt);
+            t1 = LSI4_LOAD_ACT_F32_BITS(b_buf.data, gid, b_dt);
+            t2 = LSI4_LOAD_ACT_F32_BITS(c_buf.data, gid, c_dt);
+            n_terms = 3u;
+        } else {
+            bool use_cls = false;
+            uint lhs_idx = gid;
+            uint lhs_dt = a_dt;
+            if (pc.op_kind == 4u) {
+                uint D = max(pc.dim1, 1u);
+                uint t_idx = gid / D;
+                uint d_idx = gid - t_idx * D;
+                bool omit_cls = (pc.flags & 1u) != 0u;
+                if (!omit_cls) {
+                    if (t_idx == 0u) {
+                        use_cls = true;
+                        lhs_idx = d_idx;
+                        lhs_dt = c_dt;
+                    } else {
+                        lhs_idx = (t_idx - 1u) * D + d_idx;
+                    }
+                }
+            }
+            if (lhs_dt == out_dt && b_dt == out_dt
+                && (out_dt == LSI4_GPU_DTYPE_BF16 || out_dt == LSI4_GPU_DTYPE_F16)) {
+                uint ha = 0u;
+                if (use_cls) {
+                    ha = LSI4_LOAD_U16_ELEM(c_buf.data, lhs_idx);
+                } else {
+                    ha = LSI4_LOAD_U16_ELEM(a_buf.data, lhs_idx);
+                }
+                uint hb = LSI4_LOAD_U16_ELEM(b_buf.data, gid);
+                uint enc = backbone_add2_sticky_i32_u16(ha, hb, out_dt);
+                LSI4_ATOMIC_STORE_U16_SLOT(out_buf.data, gid, enc);
+                return;
+            }
+            if (use_cls) {
+                t0 = LSI4_LOAD_ACT_F32_BITS(c_buf.data, lhs_idx, lhs_dt);
+            } else {
+                t0 = LSI4_LOAD_ACT_F32_BITS(a_buf.data, lhs_idx, lhs_dt);
+            }
+            t1 = LSI4_LOAD_ACT_F32_BITS(b_buf.data, gid, b_dt);
+        }
+        for (uint ti = 0u; ti < n_terms; ++ti) {
+            uint tb = (ti == 0u) ? t0 : ((ti == 1u) ? t1 : t2);
+            merge_f32_bits_addend_into_sticky_i64(tb, acc, nf, zneg);
+        }
+    } else if (pc.op_kind == 2u) {
+        // scale_add: out = alpha * a + beta * b via exact 48-bit StickyAccI64 + single final RNE
+        uint ab = LSI4_LOAD_ACT_F32_BITS(a_buf.data, gid, a_dt);
+        uint b_idx = ((pc.flags & 1u) != 0u && pc.dim1 > 0u) ? (gid % pc.dim1) : gid;
+        uint bb = LSI4_LOAD_ACT_F32_BITS(b_buf.data, b_idx, b_dt);
+        uint alpha_b = floatBitsToUint(pc.alpha);
+        uint beta_b = floatBitsToUint(pc.beta);
+        for (uint ti = 0u; ti < 2u; ++ti) {
+            backbone_sticky_accum_f32_prod_bits(
+                (ti == 0u) ? ab : bb,
+                (ti == 0u) ? alpha_b : beta_b,
+                acc, nf, zneg);
+        }
+    } else if (pc.op_kind == 3u) {
+        // mean_pool_seq: exact StickyAccI64 sum; power-of-two S shifts exp2 (0 div, 0 double-rounding).
+        uint S = max(pc.dim0, 1u);
+        uint D = max(pc.dim1, 1u);
+        uint b_idx = gid / D;
+        uint d_idx = gid - b_idx * D;
+        for (uint s = 0u; s < S; ++s) {
+            uint a_idx = (b_idx * S + s) * D + d_idx;
+            merge_f32_bits_addend_into_sticky_i64(LSI4_LOAD_ACT_F32_BITS(a_buf.data, a_idx, a_dt), acc, nf, zneg);
+        }
+        if ((S & (S - 1u)) == 0u) {
+            if (nf == 0u && !lsi4_i64_is_zero(acc.acc)) {
+                acc.exp2 -= int(ctz32_u32(S));
+            }
+        } else {
+            non_pow2_div = S;
+        }
+    } else {
+        // op_kind == 5: depthwise_conv1d over [C, L_in] with kernel b[C, K_sz], optional bias c[C]
+        // Exact 48-bit products + bias accumulated in StickyAccI64 up to single final RNE cast.
+        zneg = 0u;
+        uint L_in = pc.dim1;
+        uint K_sz = pc.dim2;
+        uint L_out = max(pc.param0, 1u);
+        uint stride = max(pc.param1 & 0xFFFFu, 1u);
+        uint pad = (pc.param1 >> 16u) & 0xFFFFu;
+        uint ch = gid / L_out;
+        uint o_pos = gid - ch * L_out;
+        for (uint k = 0u; k < K_sz; ++k) {
+            int in_pos = int(o_pos * stride + k) - int(pad);
+            if (in_pos >= 0 && uint(in_pos) < L_in) {
+                uint xb = LSI4_LOAD_ACT_F32_BITS(a_buf.data, ch * L_in + uint(in_pos), a_dt);
+                uint wb = LSI4_LOAD_ACT_F32_BITS(b_buf.data, ch * K_sz + k, b_dt);
+                backbone_sticky_accum_f32_prod_bits(xb, wb, acc, nf, zneg);
+            }
+        }
+        if ((pc.flags & 1u) != 0u) {
+            uint cb = LSI4_LOAD_ACT_F32_BITS(c_buf.data, ch, c_dt);
+            merge_f32_bits_addend_into_sticky_i64(cb, acc, nf, zneg);
+        }
+    }
+
+    // Single shared StickyAccI64 RNE store tail (handles op 0..5 + non-pow2 mean_pool_seq cleanly).
+    uint store_dt = (non_pow2_div != 0u) ? LSI4_GPU_DTYPE_F32 : out_dt;
+    uint enc = (nf == 0u && lsi4_i64_is_zero(acc.acc))
+        ? ((zneg != 0u) ? ((store_dt == LSI4_GPU_DTYPE_F32) ? 0x80000000u : 0x8000u) : 0u)
+        : encode_sticky_i64_or_nonfin_to_dtype_int(acc, nf, store_dt);
+    if (non_pow2_div != 0u) {
+        BACKBONE_ELEM_STORE(out_buf.data, gid, uintBitsToFloat(enc) / float(non_pow2_div), out_dt);
+    } else if (out_dt == LSI4_GPU_DTYPE_F32) {
+        out_buf.data[gid] = enc;
+    } else {
+        LSI4_ATOMIC_STORE_U16_SLOT(out_buf.data, gid, enc);
+    }
+
+#else // LSI4_VK_ELEM_MODE == 3
+    uint lid = gl_LocalInvocationID.x;
+    uint logits_dt = pc.dtypes_packed & 0xFFu;
+
+    if (pc.op_kind == 0u) {
+        // moe_topk_router: 1 workgroup per token, softmax + deterministic (val, min_idx) top_k
+        uint tok = gl_WorkGroupID.x;
+        if (tok >= pc.N || pc.dim == 0u || pc.dim > 256u || pc.top_k == 0u) {
+            return;
+        }
+        uint base_off = pc.logits_offset_elems + tok * pc.dim;
+        float my_max = ROUTER_NEG_INF;
+        for (uint e = lid; e < pc.dim; e += uint(LSI4_VK_LOCAL_SIZE_X)) {
+            float lv = uintBitsToFloat(LSI4_LOAD_ACT_F32_BITS(logits_buf.data, base_off + e, logits_dt));
+            s_probs[e] = lv;
+            my_max = max(my_max, lv);
+        }
+        float max_l = router_wg_max_f32(my_max, lid);
+
+        float my_sum = 0.0;
+        for (uint e = lid; e < pc.dim; e += uint(LSI4_VK_LOCAL_SIZE_X)) {
+            float p = exp(s_probs[e] - max_l);
+            s_probs[e] = p;
+            my_sum += p;
+        }
+        float sum_p = router_wg_sum_f32(my_sum, lid);
+        float inv_sum = (sum_p > 0.0) ? (1.0 / sum_p) : 0.0;
+        for (uint e = lid; e < pc.dim; e += uint(LSI4_VK_LOCAL_SIZE_X)) {
+            s_probs[e] = s_probs[e] * inv_sum;
+        }
+        barrier();
+
+        uint eff_k = min(pc.top_k, pc.dim);
+        float top_sum = 0.0;
+        for (uint k = 0u; k < eff_k; ++k) {
+            float loc_v = ROUTER_NEG_INF;
+            uint loc_i = 0xFFFFFFFFu;
+            for (uint e = lid; e < pc.dim; e += uint(LSI4_VK_LOCAL_SIZE_X)) {
+                float pv = s_probs[e];
+                if (pv > loc_v || (pv == loc_v && e < loc_i)) {
+                    loc_v = pv;
+                    loc_i = e;
+                }
+            }
+            float best_v;
+            uint best_i;
+            router_wg_argmax_f32(loc_v, loc_i, lid, best_v, best_i);
+            if (lid == 0u) {
+                uint dst = tok * pc.top_k + k;
+                out_ids_buf.data[dst] = best_i;
+                out_vals_or_gen_buf.data[dst] = floatBitsToUint(best_v);
+                s_probs[best_i] = ROUTER_NEG_INF;
+                top_sum += best_v;
+            }
+            barrier();
+        }
+        if (lid == 0u && (pc.flags & 1u) != 0u && top_sum > 0.0) {
+            float inv_top = 1.0 / top_sum;
+            for (uint k = 0u; k < eff_k; ++k) {
+                uint dst = tok * pc.top_k + k;
+                float w = uintBitsToFloat(out_vals_or_gen_buf.data[dst]) * inv_top;
+                out_vals_or_gen_buf.data[dst] = floatBitsToUint(w);
+            }
+        }
+        if (lid == 0u && (pc.flags & 4u) != 0u) {
+            state_buf.data[0] = pc.N;
+        }
+    } else {
+        // op_kind == 1: argmax_step over logits[logits_offset_elems .. +dim) ->
+        // writes next_tok_buf[0], gen_tokens_buf[gen_step], and increments state_buf[0..1].
+        if (gl_WorkGroupID.x != 0u || pc.dim == 0u) {
+            return;
+        }
+        float loc_v = ROUTER_NEG_INF;
+        uint loc_i = 0xFFFFFFFFu;
+        for (uint i = lid; i < pc.dim; i += uint(LSI4_VK_LOCAL_SIZE_X)) {
+            float lv = uintBitsToFloat(
+                LSI4_LOAD_ACT_F32_BITS(logits_buf.data, pc.logits_offset_elems + i, logits_dt)
+            );
+            if (lv > loc_v || (lv == loc_v && i < loc_i)) {
+                loc_v = lv;
+                loc_i = i;
+            }
+        }
+        float best_v;
+        uint best_i;
+        router_wg_argmax_f32(loc_v, loc_i, lid, best_v, best_i);
+        if (lid == 0u) {
+            out_ids_buf.data[0] = best_i;
+            uint gen_step = state_buf.data[1];
+            if (gen_step < pc.max_gen_tokens) {
+                out_vals_or_gen_buf.data[gen_step] = best_i;
+            }
+            if ((pc.flags & 2u) != 0u) {
+                uint inc = (pc.N != 0u) ? pc.N : 1u;
+                state_buf.data[0] = state_buf.data[0] + inc;
+                state_buf.data[1] = gen_step + 1u;
+            }
+        }
+    }
+#endif
+}

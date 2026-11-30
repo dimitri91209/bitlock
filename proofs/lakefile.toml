@@ -1,0 +1,6 @@
+name = "LosslessSparseInt4"
+version = "0.1.0"
+defaultTargets = ["LosslessSparseInt4"]
+
+[[lean_lib]]
+name = "LosslessSparseInt4"

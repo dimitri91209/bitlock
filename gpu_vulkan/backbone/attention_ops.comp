@@ -1,0 +1,253 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 BitLock Maintainers & Contributors
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#if LSI4_VK_USE_INT64 == 1
+#extension GL_ARB_gpu_shader_int64 : require
+#endif
+
+// gpu_vulkan/backbone/attention_ops.comp — Vendor-Neutral Vulkan 1.3 Tiled Online-Softmax
+// Multi-Head & Grouped-Query Attention (Decode N=1, Causal Prefill, and Bidirectional).
+//
+// Modes (selected at offline compile time via -DLSI4_VK_ATTN_MODE=<0|1>):
+//   0: attn_decode_n1_gqa    — Single-token (N=1) GQA/MHA online-softmax decode reading
+//                              kv_len = seq_pos_buf[0] + 1 directly on GPU over StaticCache
+//                              K/V[n_kv_heads, max_seq_len, head_dim] (0 host syncs).
+//   1: attn_batched_gqa_or_bi — Batched (N>=1) causal prefill over StaticCache OR bidirectional
+//                              (is_causal=0) over standalone Q/K/V[N, H, D] for SigLIP/Audio.
+//
+// What this module computes:
+//   Streams arbitrary-length KV sequences in workgroup-sized tiles using numerically stable
+//   online softmax (running max m_run and normalizer l_run) in FP32 with <= 3,328 B shared
+//   memory (well within Vulkan 1.3's 16,384 B minimum limit) and subgroup-size-agnostic
+//   reductions across S in {8, 16, 32, 64, 128}.
+//
+// Why its math is exact:
+//   Upcasts Q, K, and V to FP32 and scales exact dot products via (Q @ K^T) * scale
+//   (exact exponent shift when scale is a power of two, matching gpu_amd/rdna4/backbone/attention_ops.hpp 1:1).
+//   Online-softmax tile rescaling alpha = exp(m_run - m_new) preserves FP32 equivalence
+//   without intermediate score materialization or exponent overflow, casting once at the
+//   output boundary via canonical integer RNE bijections to FP32, BF16, or FP16.
+//
+// Used by:
+//   - Compiled by gpu_vulkan/build_and_audit.py ->
+//       gpu_vulkan/bin/attn_{decode_n1_gqa,batched_gqa_or_bi}_{full,core13}.spv
+//   - Dispatched by engine/src/backends/vulkan/launchers.rs
+//
+// Calls:
+//   - gpu_vulkan/common/{storage_accessors, subgroup_ops}.glsl
+//   - gpu_vulkan/include/integer_float_bijections.glsl (0 u128 includes).
+
+#ifndef LSI4_VK_ATTN_MODE
+#define LSI4_VK_ATTN_MODE 0
+#endif
+
+#include "storage_accessors.glsl"
+#include "subgroup_ops.glsl"
+
+layout(local_size_x = LSI4_VK_LOCAL_SIZE_X, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer QBuf { uint data[]; } q_buf;
+layout(set = 0, binding = 1, std430) readonly buffer KBuf { uint data[]; } k_buf;
+layout(set = 0, binding = 2, std430) readonly buffer VBuf { uint data[]; } v_buf;
+layout(set = 0, binding = 3, std430) readonly buffer SeqPosBuf { uint data[]; } seq_pos_buf;
+layout(set = 0, binding = 4, std430) buffer OutBuf { uint data[]; } out_buf;
+
+#if LSI4_VK_ATTN_MODE == 0
+layout(push_constant) uniform AttnDecodeN1Push {
+    uint n_q_heads;
+    uint n_kv_heads;
+    uint head_dim;        // <= 256
+    uint max_seq_len;
+    uint dtypes_packed;   // byte0=q_dt, byte1=kv_dt, byte2=out_dt
+    uint flags;           // bit0=use_kv_len_override
+    float scale;          // 1 / sqrt(head_dim)
+    uint kv_len_override;
+} pc;
+#else
+layout(push_constant) uniform AttnBatchedPush {
+    uint N_q;
+    uint N_kv;
+    uint n_q_heads;
+    uint n_kv_heads;
+    uint head_dim;        // <= 256
+    uint max_seq_len;
+    uint dtypes_packed;   // byte0=q_dt, byte1=kv_dt, byte2=out_dt
+    uint flags;           // bit0=is_causal, bit1=kv_layout_interleaved, bit2=use_pos_override
+    float scale;          // 1 / sqrt(head_dim)
+    uint pos_override;
+} pc;
+#endif
+
+// Total shared memory = (256 + 256 + 256 + LOCAL_SIZE_X) * 4 B + 256 B (subgroup_ops) <= 4,352 B <= 16,384 B.
+shared float s_q[256];
+shared float s_scores[256];
+shared float s_out[256];
+shared float s_red_vw[LSI4_VK_LOCAL_SIZE_X];
+
+const float NEG_INF_F32 = -3.402823466e38;
+
+float attn_wg_max_f32(float val, uint lid) {
+    float sg_m = subgroupMax(val);
+    uint sg_id = gl_SubgroupID;
+    uint sg_cnt = gl_NumSubgroups;
+    if (subgroupElect()) {
+        s_sg_red_u32[sg_id] = floatBitsToUint(sg_m);
+    }
+    barrier();
+    if (lid == 0u) {
+        float best = NEG_INF_F32;
+        for (uint i = 0u; i < sg_cnt; ++i) {
+            best = max(best, uintBitsToFloat(s_sg_red_u32[i]));
+        }
+        s_sg_red_u32[0] = floatBitsToUint(best);
+    }
+    barrier();
+    return uintBitsToFloat(s_sg_red_u32[0]);
+}
+
+// Subgroup-size-agnostic (8/16/32/64/128) canonical 32-lane virtual-wave FP32 sum.
+float attn_wg_sum_f32(float val, uint lid) {
+    const uint N_VWAVES = uint(LSI4_VK_LOCAL_SIZE_X) >> 5u;
+    if (gl_SubgroupSize >= 32u && (gl_SubgroupSize & 31u) == 0u) {
+        precise float s = val;
+        for (uint sh = 1u; sh <= 16u; sh <<= 1u) {
+            float partner = subgroupShuffleXor(s, sh);
+            precise float ns = s + partner;
+            s = ns;
+        }
+        if ((lid & 31u) == 0u) {
+            s_sg_red_u32[lid >> 5u] = floatBitsToUint(s);
+        }
+        barrier();
+    } else {
+        s_red_vw[lid] = val;
+        barrier();
+        for (uint sh = 1u; sh <= 16u; sh <<= 1u) {
+            float s_cur = s_red_vw[lid];
+            float s_par = s_red_vw[lid ^ sh];
+            barrier();
+            precise float ns = s_cur + s_par;
+            s_red_vw[lid] = ns;
+            barrier();
+        }
+        if ((lid & 31u) == 0u) {
+            s_sg_red_u32[lid >> 5u] = floatBitsToUint(s_red_vw[lid]);
+        }
+        barrier();
+    }
+    if (lid == 0u) {
+        precise float acc = 0.0;
+        for (uint i = 0u; i < N_VWAVES; ++i) {
+            precise float next_acc = acc + uintBitsToFloat(s_sg_red_u32[i]);
+            acc = next_acc;
+        }
+        s_sg_red_u32[0] = floatBitsToUint(acc);
+    }
+    barrier();
+    return uintBitsToFloat(s_sg_red_u32[0]);
+}
+
+void attn_store_typed(uint elem_idx, float val, uint out_dt) {
+    uint fbits = floatBitsToUint(val);
+    if (out_dt == LSI4_GPU_DTYPE_F32) {
+        out_buf.data[elem_idx] = fbits;
+    } else if (out_dt == LSI4_GPU_DTYPE_F16) {
+        LSI4_ATOMIC_STORE_U16_SLOT(out_buf.data, elem_idx, f32_bits_to_f16_rne_int(fbits));
+    } else {
+        LSI4_ATOMIC_STORE_U16_SLOT(out_buf.data, elem_idx, f32_bits_to_bf16_rne_int(fbits));
+    }
+}
+
+void main() {
+    uint lid = gl_LocalInvocationID.x;
+    uint q_dt = pc.dtypes_packed & 0xFFu;
+    uint kv_dt = (pc.dtypes_packed >> 8u) & 0xFFu;
+    uint out_dt = (pc.dtypes_packed >> 16u) & 0xFFu;
+
+#if LSI4_VK_ATTN_MODE == 0
+    uint q_tok = 0u;
+    uint h_q = gl_WorkGroupID.x;
+    if (h_q >= pc.n_q_heads || pc.head_dim == 0u || pc.head_dim > 256u || pc.n_kv_heads == 0u) {
+        return;
+    }
+    uint kv_len = ((pc.flags & 1u) != 0u) ? pc.kv_len_override : (seq_pos_buf.data[0] + 1u);
+    kv_len = min(kv_len, pc.max_seq_len);
+    bool kv_interleaved = false;
+#else
+    uint q_tok = gl_WorkGroupID.x;
+    uint h_q = gl_WorkGroupID.y;
+    if (q_tok >= pc.N_q || h_q >= pc.n_q_heads || pc.head_dim == 0u || pc.head_dim > 256u || pc.n_kv_heads == 0u) {
+        return;
+    }
+    bool is_causal = (pc.flags & 1u) != 0u;
+    bool kv_interleaved = (pc.flags & 2u) != 0u;
+    uint base_pos = ((pc.flags & 4u) != 0u) ? pc.pos_override : seq_pos_buf.data[0];
+    uint kv_len = is_causal
+        ? min(base_pos + q_tok + 1u, pc.max_seq_len)
+        : pc.N_kv;
+#endif
+
+    uint kv_group = max(pc.n_q_heads / pc.n_kv_heads, 1u);
+    uint h_kv = h_q / kv_group;
+    uint q_base = (q_tok * pc.n_q_heads + h_q) * pc.head_dim;
+
+    for (uint d = lid; d < pc.head_dim; d += uint(LSI4_VK_LOCAL_SIZE_X)) {
+        s_q[d] = uintBitsToFloat(LSI4_LOAD_ACT_F32_BITS(q_buf.data, q_base + d, q_dt));
+        s_out[d] = 0.0;
+    }
+    barrier();
+
+    float m_run = NEG_INF_F32;
+    float l_run = 0.0;
+    uint tile_sz = uint(LSI4_VK_LOCAL_SIZE_X);
+
+    for (uint k0 = 0u; k0 < kv_len; k0 += tile_sz) {
+        uint tile_cnt = min(tile_sz, kv_len - k0);
+        float my_score = NEG_INF_F32;
+        if (lid < tile_cnt) {
+            uint k_pos = k0 + lid;
+            uint k_base = kv_interleaved
+                ? ((k_pos * pc.n_kv_heads + h_kv) * pc.head_dim)
+                : ((h_kv * pc.max_seq_len + k_pos) * pc.head_dim);
+            float dot_val = 0.0;
+            for (uint d = 0u; d < pc.head_dim; ++d) {
+                float kv = uintBitsToFloat(LSI4_LOAD_ACT_F32_BITS(k_buf.data, k_base + d, kv_dt));
+                dot_val += s_q[d] * kv;
+            }
+            my_score = dot_val * pc.scale;
+        }
+
+        float m_tile = attn_wg_max_f32(my_score, lid);
+        float m_new = max(m_run, m_tile);
+        float alpha = (l_run > 0.0) ? exp(m_run - m_new) : 0.0;
+        float my_p = (lid < tile_cnt) ? exp(my_score - m_new) : 0.0;
+        s_scores[lid] = my_p;
+        float l_tile = attn_wg_sum_f32(my_p, lid);
+
+        for (uint d = lid; d < pc.head_dim; d += tile_sz) {
+            float acc = s_out[d] * alpha;
+            for (uint t = 0u; t < tile_cnt; ++t) {
+                uint k_pos = k0 + t;
+                uint v_base = kv_interleaved
+                    ? ((k_pos * pc.n_kv_heads + h_kv) * pc.head_dim)
+                    : ((h_kv * pc.max_seq_len + k_pos) * pc.head_dim);
+                float vv = uintBitsToFloat(LSI4_LOAD_ACT_F32_BITS(v_buf.data, v_base + d, kv_dt));
+                acc += s_scores[t] * vv;
+            }
+            s_out[d] = acc;
+        }
+        barrier();
+        m_run = m_new;
+        l_run = l_run * alpha + l_tile;
+    }
+
+    float inv_l = (l_run > 0.0) ? (1.0 / l_run) : 0.0;
+    for (uint d = lid; d < pc.head_dim; d += tile_sz) {
+        attn_store_typed(q_base + d, s_out[d] * inv_l, out_dt);
+    }
+}

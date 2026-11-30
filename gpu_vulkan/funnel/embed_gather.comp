@@ -1,0 +1,992 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 BitLock Maintainers & Contributors
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#extension GL_EXT_control_flow_attributes : enable
+#if LSI4_VK_USE_INT64 == 1
+#extension GL_ARB_gpu_shader_int64 : require
+#endif
+
+// gpu_vulkan/funnel/embed_gather.comp — O(1) Compressed & RawPassthrough Token Embedding Lookup
+// Across BF16, FP16, FP32, INT8, UINT8, INT4, UINT4, NVFP4, NF4, FP8 E4M3, and FP8 E5M2
+// (100% Pure-Integer, 0 Floating-Point Ops, 0 u128, 0 Host Syncs).
+//
+// Modes (selected at offline compile time via -DLSI4_VK_EMBED_MODE=<0|1|2>):
+//   0: embed_gather_raw         — Direct O(1) lookup over RawPassthrough embedding tables with optional
+//                                 companion scale/qzeros/g_idx, post-scale, tensor_scale_s2, and bias.
+//   1: embed_gather_v3          — Direct O(1) lookup over compressed Version 0.3 swizzled tiles
+//                                 (subformats 0..25), optional LPB7 Plane-B exact reconstruction, optional CSR outlier patches,
+//                                 optional inverse H_64/K_16 + Rademacher sign flips, companion scales, and bias.
+//   2: embed_gather_block64_fast — Stripped 4-binding O(1) lookup over unit-scale pure block-64
+//                                 (ENC_BAOST4_CLZ_KB1 / ENC_PASSTHROUGH / ZERO_SENTINEL, 0 B shmem,
+//                                 0 u128, 0 OpTypeFloat) for BF16 / FP16 / FP32 vocabularies.
+//
+// Why its math is exact:
+//   Every stored weight element (raw or compressed tile + optional LPB7 Plane-B + CSR outlier)
+//   is reconstructed bit-for-bit in pure integer arithmetic, optionally inverse-transformed via
+//   exact 24-bit multi-window integer peeling (walsh_hadamard_integer.glsl), scaled and biased
+//   inside 62-bit StickyAccI64, and cast once via IEEE-754 RNE to the target output dtype.
+//
+// Used by:
+//   - Compiled by gpu_vulkan/build_and_audit.py -> gpu_vulkan/bin/embed_gather_{raw,v3,block64_fast}_{full,core13}.spv
+//   - Dispatched by engine/src/backends/vulkan/launchers.rs & engine/src/runtime/embedding_executor.rs
+//
+// Calls:
+//   - gpu_vulkan/common/{storage_accessors, subgroup_ops, packed_float_unpack,
+//     swizzled_tile_unpack, block64_plane_unpack}.glsl
+//   - gpu_vulkan/include/{sticky_int64_accumulator, walsh_hadamard_integer, splitk_epilogue_common}.glsl.
+
+#ifndef LSI4_VK_EMBED_MODE
+#define LSI4_VK_EMBED_MODE 0
+#endif
+
+#include "storage_accessors.glsl"
+#include "subgroup_ops.glsl"
+#include "packed_float_unpack.glsl"
+#include "sticky_int64_accumulator.glsl"
+#include "splitk_epilogue_common.glsl"
+#include "swizzled_tile_unpack.glsl"
+#if LSI4_VK_EMBED_MODE == 1
+#include "walsh_hadamard_integer.glsl"
+#define LSI4_EMBED_PLANES_READ(word_idx) (planes_buf.data[(word_idx)])
+#define LSI4_EMBED_MC_READ(word_idx)     (mc_plan_buf.data[(word_idx)])
+#define LSI4_EMBED_DIR_READ(word_idx)    (tile_dir_buf.data[(word_idx)])
+#define LSI4_EMBED_PB_READ(word_idx)     (plane_b_buf.data[(word_idx)])
+#elif LSI4_VK_EMBED_MODE == 2
+#define LSI4_EMBED_PLANES_READ(word_idx) (planes_buf.data[(word_idx)])
+#define LSI4_EMBED_MC_READ(word_idx)     (mc_plan_buf.data[(word_idx)])
+#define LSI4_EMBED_DIR_READ(word_idx)    (0u)
+#endif
+#include "block64_plane_unpack.glsl"
+#if LSI4_VK_EMBED_MODE != 2
+#define LSI4_EMBED_SC_READ(word_idx)     (scale_buf.data[(word_idx)])
+#define LSI4_EMBED_ZP_READ(word_idx)     (qzeros_buf.data[(word_idx)])
+#define LSI4_EMBED_GI_READ(word_idx)     (g_idx_buf.data[(word_idx)])
+#endif
+
+layout(local_size_x = LSI4_VK_LOCAL_SIZE_X, local_size_y = 1, local_size_z = 1) in;
+
+#if LSI4_VK_EMBED_MODE == 0
+
+layout(set = 0, binding = 0, std430) readonly buffer IdsBuf { uint data[]; } ids_buf;
+layout(set = 0, binding = 1, std430) readonly buffer RawWBuf { uint data[]; } raw_w_buf;
+layout(set = 0, binding = 2, std430) readonly buffer ScaleBuf { uint data[]; } scale_buf;
+layout(set = 0, binding = 3, std430) readonly buffer QzerosBuf { uint data[]; } qzeros_buf;
+layout(set = 0, binding = 4, std430) readonly buffer GIdxBuf { uint data[]; } g_idx_buf;
+layout(set = 0, binding = 5, std430) readonly buffer BiasBuf { uint data[]; } bias_buf;
+layout(set = 0, binding = 6, std430) buffer OutBuf { uint data[]; } out_buf;
+
+layout(push_constant) uniform EmbedRawPush {
+    uint V;
+    uint K;
+    uint N;
+    uint dtypes_packed;  // [7:0]=raw_dt, [15:8]=out_dt, [23:16]=bias_dt, [31:24]=id_is_i64
+    uint aux_flags;      // bit0=scale, bit1=qzeros, bit2=g_idx, bit3=bias, bit4=gidx_g16
+    uint scale_cfg;      // [7:0]=scale_dt, [15:8]=zero_dt, [23:16]=scale_mode, [24]=gptq_p1
+    uint group_size_pk;  // [15:0]=group_size, [31:16]=block_n
+    uint scale_cols;
+    uint tot_sig32;
+    uint tot_exp_flags;
+    uint out_row_stride;
+    uint row_offset;
+    uint total_v_rows;
+} pc;
+
+int load_token_id_raw(uint tok, bool is_i64) {
+    if (!is_i64) {
+        return int(ids_buf.data[tok]);
+    }
+    uint lo = ids_buf.data[tok * 2u + 0u];
+    uint hi = ids_buf.data[tok * 2u + 1u];
+    if (hi != 0u) {
+        return -1;
+    }
+    return int(lo);
+}
+
+uint load_comp_scale_raw(uint row, uint col) {
+    uint out_sc = 0x3F800000u;
+    LSI4_LOAD_COMP_SCALE_FROM_CFG(
+        LSI4_EMBED_SC_READ, LSI4_EMBED_GI_READ,
+        (pc.aux_flags & 1u) != 0u, (pc.aux_flags & 4u) != 0u, (pc.aux_flags & 16u) != 0u,
+        pc.scale_cfg, pc.group_size_pk, pc.scale_cols, pc.V, pc.K, row, col, out_sc
+    );
+    return out_sc;
+}
+
+int load_comp_qzero_raw(uint row, uint col) {
+    int out_zp = 0;
+    LSI4_LOAD_COMP_QZERO_FROM_CFG(
+        LSI4_EMBED_ZP_READ, LSI4_EMBED_GI_READ,
+        (pc.aux_flags & 2u) != 0u, (pc.aux_flags & 4u) != 0u, (pc.aux_flags & 16u) != 0u,
+        pc.scale_cfg, pc.group_size_pk, pc.scale_cols, pc.V, row, col, out_zp
+    );
+    return out_zp;
+}
+
+uint eval_raw_embed_elem(uint row, uint col, uint raw_dt, uint out_dt, uint bias_dt) {
+    uint idx = row * pc.K + col;
+    bool has_comp_sc = (pc.aux_flags & 1u) != 0u;
+    bool has_comp_zp = (pc.aux_flags & 2u) != 0u;
+    bool has_bias = (pc.aux_flags & 8u) != 0u && bias_dt != 0u;
+
+    uint elem_f32_bits = 0u;
+    StickyAccI64 val_acc = sticky_acc_i64_zero();
+    uint sum_nf = 0u;
+    uint sum_zero = 1u;
+    uint sgn = 0u;
+    if (raw_dt == LSI4_GPU_DTYPE_F64) {
+        uvec2 raw64 = uvec2(raw_w_buf.data[idx * 2u + 0u], raw_w_buf.data[idx * 2u + 1u]);
+        Lsi4U64 sig53;
+        int exp2_64;
+        unpack_ieee_f64_bits_to_dyadic53_int(raw64, sgn, sig53, exp2_64, sum_nf);
+        if (sum_nf == 0u && !lsi4_u64_is_zero(sig53)) {
+            sum_zero = 0u;
+            val_acc = sticky_acc_i64_from_i64(lsi4_i64_from_sign_mag(sgn != 0u, sig53), exp2_64);
+        }
+    } else {
+        if (has_comp_zp) {
+            int q = LSI4_LOAD_DISCRETE_I8(raw_w_buf.data, idx, raw_dt) - load_comp_qzero_raw(row, col);
+            elem_f32_bits = rne_i32_exp2_to_f32_bits_int(q, (raw_dt == LSI4_GPU_DTYPE_NVFP4) ? -1 : 0);
+        } else {
+            elem_f32_bits = LSI4_LOAD_ACT_F32_BITS(raw_w_buf.data, idx, raw_dt);
+        }
+        uint mag = elem_f32_bits & 0x7FFFFFFFu;
+        sgn = elem_f32_bits >> 31u;
+        sum_nf = (mag >= 0x7F800000u) ? elem_f32_bits : 0u;
+        sum_zero = (mag == 0u) ? 1u : 0u;
+        if (sum_nf == 0u && sum_zero == 0u) {
+            val_acc = unpack_ieee_f32_bits_to_sticky_i64(elem_f32_bits);
+        }
+    }
+
+    uint csc_bits = has_comp_sc ? load_comp_scale_raw(row, col) : 0x3F800000u;
+    Lsi4U64 comb_sig56;
+    int comb_exp;
+    uint neg_sc, zero_sc, nf_sc;
+    combine_post_sig32_and_row_sc_int(
+        pc.tot_sig32, pc.tot_exp_flags, has_comp_sc, csc_bits,
+        comb_sig56, comb_exp, neg_sc, zero_sc, nf_sc);
+
+    StickyAccI64 scaled = (sum_nf == 0u && sum_zero == 0u && nf_sc == 0u && zero_sc == 0u)
+        ? apply_int_post_scale_sig56_sticky_i64(val_acc, comb_sig56, comb_exp, neg_sc)
+        : sticky_acc_i64_zero();
+    uint bias_bits = has_bias ? LSI4_LOAD_ACT_F32_BITS(bias_buf.data, col, bias_dt) : 0u;
+    return finalize_sticky_i64_with_optional_addends_int(
+        scaled, sum_zero, sgn, sum_nf, neg_sc, zero_sc, nf_sc,
+        has_bias, bias_bits, false, 0u, out_dt);
+}
+
+void main() {
+    uint tok = gl_WorkGroupID.y;
+    if (tok >= pc.N || pc.K == 0u) return;
+    uint raw_dt = pc.dtypes_packed & 0xFFu;
+    uint out_dt = (pc.dtypes_packed >> 8u) & 0xFFu;
+    uint bias_dt = (pc.dtypes_packed >> 16u) & 0xFFu;
+    bool id_is_i64 = ((pc.dtypes_packed >> 24u) & 1u) != 0u;
+
+    int tid = load_token_id_raw(tok, id_is_i64);
+    uint eff_total_v = (pc.total_v_rows != 0u) ? pc.total_v_rows : pc.V;
+    bool global_valid = (tid >= 0) && (uint(tid) < eff_total_v);
+    int rel_tid = tid - int(pc.row_offset);
+    bool in_chunk = global_valid && (rel_tid >= 0) && (uint(rel_tid) < pc.V);
+    if (!in_chunk && !(!global_valid && pc.row_offset == 0u)) return;
+    bool valid_row = in_chunk;
+    uint row = valid_row ? uint(rel_tid) : 0u;
+
+    uint gidx = gl_WorkGroupID.x * uint(LSI4_VK_LOCAL_SIZE_X) + gl_LocalInvocationID.x;
+    bool aligned_pair = (out_dt != LSI4_GPU_DTYPE_F32)
+        && ((pc.out_row_stride & 1u) == 0u)
+        && ((pc.K & 1u) == 0u);
+    if (pc.aux_flags == 0u
+        && is_unit_post_scale_swiz(pc.tot_sig32, pc.tot_exp_flags)
+        && raw_dt == out_dt) {
+        if (out_dt == LSI4_GPU_DTYPE_F32) {
+            if (gidx >= pc.K) return;
+            uint w = valid_row ? raw_w_buf.data[row * pc.K + gidx] : 0u;
+            if ((w & 0x7F800000u) == 0x7F800000u && (w & 0x007FFFFFu) != 0u) w |= 0x00400000u;
+            out_buf.data[tok * pc.out_row_stride + gidx] = w;
+            return;
+        }
+        if (aligned_pair && (out_dt == LSI4_GPU_DTYPE_BF16 || out_dt == LSI4_GPU_DTYPE_F16)) {
+            uint c0 = gidx * 2u;
+            if (c0 >= pc.K) return;
+            uint pair = valid_row ? raw_w_buf.data[(row * pc.K + c0) >> 1u] : 0u;
+            uint h0 = pair & 0xFFFFu;
+            uint h1 = pair >> 16u;
+            uint exp_m = (out_dt == LSI4_GPU_DTYPE_F16) ? 0x7C00u : 0x7F80u;
+            uint man_m = (out_dt == LSI4_GPU_DTYPE_F16) ? 0x03FFu : 0x007Fu;
+            uint qnan_b = (out_dt == LSI4_GPU_DTYPE_F16) ? 0x0200u : 0x0040u;
+            if ((h0 & exp_m) == exp_m && (h0 & man_m) != 0u) h0 |= qnan_b;
+            if ((h1 & exp_m) == exp_m && (h1 & man_m) != 0u) h1 |= qnan_b;
+            out_buf.data[(tok * pc.out_row_stride + c0) >> 1u] = pack_u16_pair(h0, h1);
+            return;
+        }
+    }
+
+    uint c_base = aligned_pair ? (gidx * 2u) : gidx;
+    if (c_base >= pc.K) return;
+    uint elem_cnt = aligned_pair ? 2u : 1u;
+    uint h_pair[2] = uint[2](0u, 0u);
+    [[dont_unroll]]
+    for (uint pe = 0u; pe < elem_cnt; ++pe) {
+        h_pair[pe] = valid_row ? eval_raw_embed_elem(row, c_base + pe, raw_dt, out_dt, bias_dt) : 0u;
+    }
+    if (out_dt == LSI4_GPU_DTYPE_F32) {
+        out_buf.data[tok * pc.out_row_stride + gidx] = h_pair[0];
+    } else if (aligned_pair) {
+        out_buf.data[(tok * pc.out_row_stride + c_base) >> 1u] = pack_u16_pair(h_pair[0], h_pair[1]);
+    } else {
+        LSI4_ATOMIC_STORE_U16_SLOT(out_buf.data, tok * pc.out_row_stride + gidx, h_pair[0]);
+    }
+}
+
+#elif LSI4_VK_EMBED_MODE == 1 // Compressed Version 0.3 Swizzled + Optional LPB7 Plane-B + CSR + H64/K16
+
+layout(set = 0, binding = 0, std430) readonly buffer IdsBuf { uint data[]; } ids_buf;
+layout(set = 0, binding = 1, std430) readonly buffer PlanesBuf { uint data[]; } planes_buf;
+layout(set = 0, binding = 2, std430) readonly buffer McPlanBuf { uint data[]; } mc_plan_buf;
+layout(set = 0, binding = 3, std430) readonly buffer TileDirBuf { uint data[]; } tile_dir_buf;
+layout(set = 0, binding = 4, std430) readonly buffer PlaneBBuf { uint data[]; } plane_b_buf;
+layout(set = 0, binding = 5, std430) readonly buffer ScaleBuf { uint data[]; } scale_buf;
+layout(set = 0, binding = 6, std430) readonly buffer QzerosBuf { uint data[]; } qzeros_buf;
+layout(set = 0, binding = 7, std430) readonly buffer GIdxBuf { uint data[]; } g_idx_buf;
+layout(set = 0, binding = 8, std430) readonly buffer CsrRowOffBuf { uint data[]; } csr_ro_buf;
+layout(set = 0, binding = 9, std430) readonly buffer CsrColIdxBuf { uint data[]; } csr_ck_buf;
+layout(set = 0, binding = 10, std430) readonly buffer CsrValsBuf { uint data[]; } csr_cv_buf;
+layout(set = 0, binding = 11, std430) readonly buffer BiasBuf { uint data[]; } bias_buf;
+layout(set = 0, binding = 12, std430) buffer OutBuf { uint data[]; } out_buf;
+
+layout(push_constant) uniform EmbedV3Push {
+    uint V;
+    uint K;
+    uint N;
+    uint dtypes_packed;   // [7:0]=native_dt, [15:8]=out_dt, [23:16]=bias_dt, [31:24]=id_is_i64
+    uint aux_flags;       // bit0=tile_dir, bit1=plane_b, bit2=scale, bit3=qzeros, bit4=g_idx, bit5=csr, bit6=bias, bit7=gidx_g16
+    uint scale_cfg;       // [7:0]=scale_dt, [15:8]=zero_dt, [23:16]=scale_mode, [24]=gptq_p1
+    uint group_size_pk;   // [15:0]=group_size, [31:16]=block_n
+    uint scale_cols;
+    uint tot_sig32;
+    uint tot_exp_flags;
+    uint out_row_stride;
+    uint transform_kind;  // 0=none, 1=H_64, 2=K_16
+    uint sign_seed_lo;
+    uint sign_seed_hi;
+    uint plane_b_byte_len;
+    uint row_offset;
+    uint total_v_rows;
+} pc;
+
+const uint EMBED_BLKS_PER_WG = uint(LSI4_VK_LOCAL_SIZE_X) >> 6u;
+shared uint s_slot_bit_base[4];
+shared uint s_blk_byte_off[4];
+shared uint s_out16_pair[LSI4_VK_LOCAL_SIZE_X];
+
+int load_token_id_v3(uint tok, bool is_i64) {
+    if (!is_i64) {
+        return int(ids_buf.data[tok]);
+    }
+    uint lo = ids_buf.data[tok * 2u + 0u];
+    uint hi = ids_buf.data[tok * 2u + 1u];
+    if (hi != 0u) return -1;
+    return int(lo);
+}
+
+uint load_comp_scale_v3(uint row, uint col) {
+    uint out_sc = 0x3F800000u;
+    LSI4_LOAD_COMP_SCALE_FROM_CFG(
+        LSI4_EMBED_SC_READ, LSI4_EMBED_GI_READ,
+        (pc.aux_flags & 4u) != 0u, (pc.aux_flags & 16u) != 0u, (pc.aux_flags & 128u) != 0u,
+        pc.scale_cfg, pc.group_size_pk, pc.scale_cols, pc.V, pc.K, row, col, out_sc
+    );
+    return out_sc;
+}
+
+int load_comp_qzero_v3(uint row, uint col) {
+    int out_zp = 0;
+    LSI4_LOAD_COMP_QZERO_FROM_CFG(
+        LSI4_EMBED_ZP_READ, LSI4_EMBED_GI_READ,
+        (pc.aux_flags & 8u) != 0u, (pc.aux_flags & 16u) != 0u, (pc.aux_flags & 128u) != 0u,
+        pc.scale_cfg, pc.group_size_pk, pc.scale_cols, pc.V, row, col, out_zp
+    );
+    return out_zp;
+}
+
+uint extract_lpb7_bits_safe(uint blk_byte_start, uint bit_pos, uint bw) {
+    uint out_bits = 0u;
+    LSI4_BLK64_EXTRACT_BITS_SAFE(LSI4_EMBED_PB_READ, pc.plane_b_byte_len, blk_byte_start, bit_pos, bw, out_bits);
+    return out_bits;
+}
+
+uvec2 extract_lpb7_bits64_safe(uint blk_byte_start, uint bit_pos, uint bw) {
+    uvec2 res = uvec2(0u, 0u);
+    [[dont_unroll]]
+    for (uint w = 0u; w < 2u; ++w) {
+        uint rem = (bw > w * 32u) ? min(bw - w * 32u, 32u) : 0u;
+        if (rem > 0u) {
+            uint part = extract_lpb7_bits_safe(blk_byte_start, bit_pos + w * 32u, rem);
+            if (w == 0u) res.x = part;
+            else res.y = part;
+        }
+    }
+    return res;
+}
+
+uint find_embed_csr_first_idx(uint row, uint col, out uint hi_end_out) {
+    uint lo_ci = csr_ro_buf.data[row];
+    uint hi_end = csr_ro_buf.data[row + 1u];
+    uint hi_ci = hi_end;
+    [[dont_unroll]]
+    while (lo_ci < hi_ci) {
+        uint mid_ci = lo_ci + ((hi_ci - lo_ci) >> 1u);
+        if (csr_ck_buf.data[mid_ci] < col) {
+            lo_ci = mid_ci + 1u;
+        } else {
+            hi_ci = mid_ci;
+        }
+    }
+    hi_end_out = hi_end;
+    return lo_ci;
+}
+
+bool lookup_embed_csr_single_f32_bits(uint row, uint col, out uint cv_bits, out bool multi_hit) {
+    cv_bits = 0u;
+    multi_hit = false;
+    uint hi_end = 0u;
+    uint lo_ci = find_embed_csr_first_idx(row, col, hi_end);
+    if (lo_ci < hi_end && csr_ck_buf.data[lo_ci] == col) {
+        cv_bits = csr_cv_buf.data[lo_ci];
+        multi_hit = (lo_ci + 1u < hi_end && csr_ck_buf.data[lo_ci + 1u] == col);
+        return true;
+    }
+    return false;
+}
+
+void merge_embed_nat_csr_sticky_i64(
+    uint row,
+    uint col,
+    inout StickyAccI64 acc_io,
+    inout uint nf_io,
+    inout uint nz_io
+) {
+    uint hi_end = 0u;
+    uint lo_ci = find_embed_csr_first_idx(row, col, hi_end);
+    [[dont_unroll]]
+    while (lo_ci < hi_end && csr_ck_buf.data[lo_ci] == col) {
+        uint cv = csr_cv_buf.data[lo_ci];
+        if ((cv & 0x7FFFFFFFu) == 0u) {
+            if (nf_io == 0u && lsi4_i64_is_zero(acc_io.acc)) {
+                nz_io |= (cv >> 31u);
+            }
+        } else {
+            merge_f32_bits_addend_into_sticky_i64(cv, acc_io, nf_io, nz_io);
+        }
+        lo_ci += 1u;
+    }
+}
+
+void store_embed_v3_fast_sg2(uint tok, uint col, uint lane64, bool col_valid, uint out_dt, uint enc_fast) {
+    if (out_dt == LSI4_GPU_DTYPE_F32) {
+        if (col_valid) {
+            out_buf.data[tok * pc.out_row_stride + col] = enc_fast;
+        }
+    } else if ((pc.out_row_stride & 1u) == 0u && (pc.K & 1u) == 0u) {
+        uint hi = subgroupShuffleXor(enc_fast, 1u);
+        if (col_valid && (lane64 & 1u) == 0u) {
+            out_buf.data[(tok * pc.out_row_stride + col) >> 1u] = pack_u16_pair(enc_fast, hi);
+        }
+    } else if (col_valid) {
+        LSI4_ATOMIC_STORE_U16_SLOT(out_buf.data, tok * pc.out_row_stride + col, enc_fast);
+    }
+}
+
+void main() {
+    uint tok = gl_WorkGroupID.y;
+    if (tok >= pc.N || pc.K == 0u) return;
+    uint lid = gl_LocalInvocationID.x;
+    uint blk_slot = lid >> 6u;
+    uint lane64 = lid & 63u;
+    uint num_b64 = (pc.K + 63u) >> 6u;
+    uint cb = gl_WorkGroupID.x * EMBED_BLKS_PER_WG + blk_slot;
+    uint col = cb * 64u + lane64;
+    bool cb_valid = (cb < num_b64);
+    bool col_valid = cb_valid && (col < pc.K);
+
+    uint native_dt = pc.dtypes_packed & 0xFFu;
+    uint out_dt = (pc.dtypes_packed >> 8u) & 0xFFu;
+    uint bias_dt = (pc.dtypes_packed >> 16u) & 0xFFu;
+    bool id_is_i64 = ((pc.dtypes_packed >> 24u) & 1u) != 0u;
+
+    int tid = load_token_id_v3(tok, id_is_i64);
+    uint eff_total_v = (pc.total_v_rows != 0u) ? pc.total_v_rows : pc.V;
+    bool global_valid = (tid >= 0) && (uint(tid) < eff_total_v);
+    int rel_tid = tid - int(pc.row_offset);
+    bool in_chunk = global_valid && (rel_tid >= 0) && (uint(rel_tid) < pc.V);
+    if (!in_chunk && !(!global_valid && pc.row_offset == 0u)) return;
+    bool valid_row = in_chunk;
+    uint row = valid_row ? uint(rel_tid) : 0u;
+
+    uint mc_flags = mc_plan_buf.data[LSI4_MC_WORD_STATIC_FLAGS];
+    uint raw_bkt_word = mc_plan_buf.data[LSI4_MC_WORD_BUCKET_COUNT];
+    uint nbkt_sw = raw_bkt_word & 0x7FFFFFFFu;
+    bool pure_block64 = (nbkt_sw == 0u)
+        && (((raw_bkt_word & 0x80000000u) != 0u) || ((mc_flags & LSI4_VK_MC_FLAG_HAS_BLK64_A) != 0u));
+    bool any_h64_meta = (pc.transform_kind != 0u)
+        || ((mc_flags & (LSI4_VK_MC_FLAG_ANY_H64 | LSI4_MC_STATIC_HAS_H64_CSR)) != 0u);
+
+    bool fast_unit_embed = (!any_h64_meta)
+        && ((pc.aux_flags & (4u | 8u | 64u)) == 0u)
+        && is_unit_post_scale_swiz(pc.tot_sig32, pc.tot_exp_flags)
+        && (out_dt == LSI4_GPU_DTYPE_BF16 || out_dt == LSI4_GPU_DTYPE_F16 || out_dt == LSI4_GPU_DTYPE_F32);
+    bool sg2_even = (gl_SubgroupSize >= 2u) && ((gl_SubgroupSize & 1u) == 0u);
+
+    // Subgroup-uniform O(1) direct 16/32-bit fast path for unit-scale `block64` (`OCTAVE_CLZ_KB1`,
+    // `PASSTHROUGH`, `ZERO_SENTINEL`) embedding tables (`enc_9` on GPTQ/NVFP4/BF16/FP16/FP32 models,
+    // zero StickyAccI64 clz/ctz/RNE round-trip).
+    if (pure_block64
+        && fast_unit_embed
+        && (pc.aux_flags & (2u | 32u)) == 0u
+        && (mc_flags & LSI4_VK_MC_FLAG_HAS_PLANE_B) == 0u
+        && out_dt == native_dt
+        && sg2_even) {
+        uint elem_idx_f = row * pc.K + col;
+        uint blk64_f = elem_idx_f >> 6u;
+        uint l64_f = elem_idx_f & 63u;
+        uint off_f = 0u;
+        uint meta_f = LSI4_GPU_ENC_ZERO_SENTINEL;
+        if (valid_row && col_valid) {
+            LSI4_RESOLVE_BLOCK64_DIR_A_ENTRY(LSI4_EMBED_MC_READ, LSI4_EMBED_DIR_READ, blk64_f, off_f, meta_f);
+        }
+        uint enc_f = meta_f & LSI4_GPU_BLK_META_ENC_MASK;
+        bool lane_fast_ok = ((meta_f & LSI4_GPU_BLK_META_H64_BIT) == 0u)
+            && ((enc_f == LSI4_GPU_ENC_OCTAVE_CLZ_KB1)
+                || (enc_f == LSI4_GPU_ENC_PASSTHROUGH)
+                || (enc_f == LSI4_GPU_ENC_ZERO_SENTINEL));
+        if (subgroupBallot(!lane_fast_ok) == uvec4(0u)) {
+            uint enc_fast = 0u;
+            if (valid_row && col_valid && enc_f != LSI4_GPU_ENC_ZERO_SENTINEL) {
+                uint planes_len_f = mc_plan_buf.data[LSI4_MC_WORD_PLANES_BYTE_LEN];
+                uint exp_m_f = (out_dt == LSI4_GPU_DTYPE_F32) ? 0x7F800000u : ((out_dt == LSI4_GPU_DTYPE_F16) ? 0x7C00u : 0x7F80u);
+                uint man_m_f = (out_dt == LSI4_GPU_DTYPE_F32) ? 0x007FFFFFu : ((out_dt == LSI4_GPU_DTYPE_F16) ? 0x03FFu : 0x007Fu);
+                uint qnan_f  = (out_dt == LSI4_GPU_DTYPE_F32) ? 0x00400000u : ((out_dt == LSI4_GPU_DTYPE_F16) ? 0x0200u : 0x0040u);
+                if (enc_f == LSI4_GPU_ENC_PASSTHROUGH) {
+                    if (out_dt == LSI4_GPU_DTYPE_F32) {
+                        LSI4_LOAD_U32_SAFE(planes_buf.data, planes_len_f, off_f + l64_f * 4u, enc_fast);
+                    } else {
+                        LSI4_LOAD_U16_SAFE(planes_buf.data, planes_len_f, off_f + l64_f * 2u, enc_fast);
+                    }
+                } else {
+                    uint st_f = 0u, raw32_v = 0u, esc_off_f = 0u, esc_idx_f = 0u;
+                    uvec2 raw64_unused = uvec2(0u, 0u);
+                    LSI4_DECODE_OCTAVE_CLZ_KB1_ELEM(
+                        LSI4_EMBED_PLANES_READ, off_f, l64_f, planes_len_f, out_dt,
+                        st_f, raw32_v, raw64_unused, esc_off_f, esc_idx_f
+                    );
+                    if (st_f == 1u) {
+                        enc_fast = raw32_v;
+                    } else if (st_f == 2u) {
+                        if (out_dt == LSI4_GPU_DTYPE_F32) {
+                            LSI4_LOAD_U32_SAFE(planes_buf.data, planes_len_f, esc_off_f + esc_idx_f * 4u, enc_fast);
+                        } else {
+                            LSI4_LOAD_U16_SAFE(planes_buf.data, planes_len_f, esc_off_f + esc_idx_f * 2u, enc_fast);
+                        }
+                    }
+                }
+                if ((enc_fast & exp_m_f) == exp_m_f && (enc_fast & man_m_f) != 0u) {
+                    enc_fast |= qnan_f;
+                }
+            }
+            store_embed_v3_fast_sg2(tok, col, lane64, col_valid, out_dt, enc_fast);
+            return;
+        }
+    }
+
+    // Subgroup-uniform O(1) direct 16-bit fast path for unit-scale `subfmt 22` (BF16) and
+    // `subfmt 23` (FP16) embedding tables via canonical `LSI4_UNPACK_OCTAVE8_SWIZ_RAW_BITS` (`Core Rule 2`).
+    if (!pure_block64
+        && fast_unit_embed
+        && (pc.aux_flags & 2u) == 0u
+        && sg2_even
+        && (out_dt == LSI4_GPU_DTYPE_BF16 || out_dt == LSI4_GPU_DTYPE_F16)) {
+        uint t_idx0 = (row >> 4u) * num_b64 + cb;
+        uint bkt0 = 0u;
+        uint dir_sub0 = 1u;
+        if (valid_row && cb_valid && (pc.aux_flags & 1u) != 0u) {
+            uint tile_id0 = t_idx0;
+            t_idx0 = tile_dir_buf.data[tile_id0 * 2u + 0u];
+            uint bmeta0 = tile_dir_buf.data[tile_id0 * 2u + 1u];
+            bkt0 = bmeta0 & 0xFFu;
+            dir_sub0 = (bmeta0 >> 8u) & 0xFFu;
+        }
+        uint bbase0 = LSI4_MC_HEADER_WORDS + bkt0 * LSI4_MC_BUCKET_WORDS;
+        uint cfg4_0 = (bkt0 < nbkt_sw) ? mc_plan_buf.data[bbase0 + LSI4_MC_BKT_CFG4] : 0u;
+        uint cfg5_0 = (bkt0 < nbkt_sw) ? mc_plan_buf.data[bbase0 + LSI4_MC_BKT_CFG5] : 0u;
+        uint sub0 = (dir_sub0 == 0u) ? 0u : (cfg4_0 & 0xFFu);
+        uint scf0 = (cfg4_0 >> 8u) & 0xFFu;
+        uint cv_csr = 0u;
+        bool multi_csr = false;
+        bool has_csr_hit = false;
+        if (valid_row && (pc.aux_flags & 32u) != 0u) {
+            uint r_beg = subgroupBroadcastFirst(csr_ro_buf.data[row]);
+            uint r_end = subgroupBroadcastFirst(csr_ro_buf.data[row + 1u]);
+            if (r_beg < r_end) {
+                uint c_lo = subgroupBroadcastFirst(csr_ck_buf.data[r_beg]);
+                uint c_hi = subgroupBroadcastFirst(csr_ck_buf.data[r_end - 1u]);
+                if (col_valid && col >= c_lo && col <= c_hi) {
+                    has_csr_hit = lookup_embed_csr_single_f32_bits(row, col, cv_csr, multi_csr);
+                }
+            }
+        }
+        bool lane_swiz_fast_ok = (!valid_row || !col_valid)
+            || (dir_sub0 != LSI4_GPU_TILE_SUBFMT_FALLBACK_BLOCK64
+                && !multi_csr
+                && ((cfg5_0 >> 8u) & 1u) == 0u
+                && (sub0 == 0u
+                    || (bkt0 < nbkt_sw
+                        && scf0 == LSI4_GPU_TILE_SCALE_EXP8_16
+                        && ((sub0 == 22u && out_dt == LSI4_GPU_DTYPE_BF16)
+                            || (sub0 == 23u && out_dt == LSI4_GPU_DTYPE_F16)))));
+        if (subgroupBallot(!lane_swiz_fast_ok) == uvec4(0u)) {
+            uint enc_fast = 0u;
+            bool need_slow_add = false;
+            if (valid_row && col_valid) {
+                if (sub0 != 0u) {
+                    uint p_off0 = mc_plan_buf.data[bbase0 + LSI4_MC_BKT_PLANE_OFF];
+                    uint va_slices0 = (cfg4_0 >> 16u) & 0xFFu;
+                    uint aux_stride0 = ((cfg4_0 >> 24u) & 0xFFu) * 64u;
+                    uint id16_0 = row & 15u;
+                    uint va_off0 = p_off0 + mc_plan_buf.data[bbase0 + LSI4_MC_BKT_VA_REL_OFF] + t_idx0 * va_slices0 * 256u;
+                    uint sc_off0 = p_off0 + mc_plan_buf.data[bbase0 + LSI4_MC_BKT_SCALE_REL_OFF] + t_idx0 * 16u;
+                    uint aux_off0 = p_off0 + mc_plan_buf.data[bbase0 + LSI4_MC_BKT_AUX_REL_OFF] + t_idx0 * aux_stride0;
+                    uint e_top0 = LSI4_LOAD_BYTE_UNCHECKED(planes_buf.data, sc_off0 + id16_0);
+                    bool iz_fast = false;
+                    uint nz_fast = 0u;
+                    LSI4_UNPACK_OCTAVE8_SWIZ_RAW_BITS(
+                        LSI4_EMBED_PLANES_READ, sub0, va_off0, aux_off0, e_top0,
+                        id16_0, lane64, enc_fast, iz_fast, nz_fast
+                    );
+                    if (!iz_fast) {
+                        uint exp_m0 = (out_dt == LSI4_GPU_DTYPE_F16) ? 0x7C00u : 0x7F80u;
+                        uint man_m0 = (out_dt == LSI4_GPU_DTYPE_F16) ? 0x03FFu : 0x007Fu;
+                        uint qnan0  = (out_dt == LSI4_GPU_DTYPE_F16) ? 0x0200u : 0x0040u;
+                        if ((enc_fast & exp_m0) == exp_m0 && (enc_fast & man_m0) != 0u) {
+                            enc_fast |= qnan0;
+                        }
+                    }
+                }
+                if (has_csr_hit) {
+                    if (enc_fast != 0u && (cv_csr & 0x7FFFFFFFu) != 0u) {
+                        need_slow_add = true;
+                    } else {
+                        enc_fast = (out_dt == LSI4_GPU_DTYPE_F16)
+                            ? f32_bits_to_f16_rne_int(cv_csr)
+                            : f32_bits_to_bf16_rne_int(cv_csr);
+                    }
+                }
+            }
+            if (subgroupBallot(need_slow_add) == uvec4(0u)) {
+                store_embed_v3_fast_sg2(tok, col, lane64, col_valid, out_dt, enc_fast);
+                return;
+            }
+        }
+    }
+
+    int qa_lpb7 = 0;
+    uint etop_lpb7 = 0u;
+    bool is_lpb7 = false;
+    bool lane_is_h64 = false;
+    StickyAccI64 elem_acc = sticky_acc_i64_zero();
+    uint elem_nf = 0u;
+    uint elem_neg_zero = 0u;
+    bool has_lpb7_pb = ((pc.aux_flags & 2u) != 0u)
+        && !pure_block64
+        && ((mc_flags & LSI4_VK_MC_FLAG_HAS_BLK64_A) == 0u);
+
+    if (valid_row && cb_valid) {
+        if (!pure_block64 || col_valid) {
+            LSI4_DECODE_V3_ANY_ELEM_STICKY(
+                LSI4_EMBED_PLANES_READ, LSI4_EMBED_MC_READ, LSI4_EMBED_DIR_READ, LSI4_EMBED_PB_READ,
+                (pc.aux_flags & 1u) != 0u, has_lpb7_pb, row, col, pc.K, native_dt,
+                elem_acc, elem_nf, elem_neg_zero, qa_lpb7, etop_lpb7, is_lpb7, lane_is_h64
+            );
+        }
+    }
+
+    bool has_direct_lpb7_enc = false;
+    uint direct_lpb7_enc = 0u;
+
+    // Optional LPB7 Plane-B exact reconstruction across {BF16, FP16, FP32, FP64} and Plane-A {1..7}.
+    if (has_lpb7_pb) {
+        uint e_bits, p_bits, w_raw, blk_len_bias;
+        int bias_e;
+        lpb7_format_params(native_dt, e_bits, p_bits, bias_e, w_raw, blk_len_bias);
+
+        uint m_rows = (pc.plane_b_byte_len >= 16u) ? plane_b_buf.data[1] : 0u;
+        uint bpr = (pc.plane_b_byte_len >= 16u) ? plane_b_buf.data[2] : 0u;
+        if (gl_SubgroupSize >= 32u && (gl_SubgroupSize & 31u) == 0u) {
+            if (lane64 < 32u) {
+                uint part_boff = 0u;
+                if (valid_row && cb_valid && row < m_rows && cb < bpr) {
+                    if (lane64 == 0u) {
+                        part_boff = plane_b_buf.data[4u + row];
+                    }
+                    uint len_base = 16u + (m_rows + 1u) * 4u + row * bpr;
+                    [[dont_unroll]]
+                    for (uint b4 = lane64 * 4u; b4 < cb; b4 += 128u) {
+                        uint w4 = 0u;
+                        LSI4_LOAD_U32_SAFE(plane_b_buf.data, pc.plane_b_byte_len, len_base + b4, w4);
+                        [[dont_unroll]]
+                        for (uint k4 = 0u; k4 < 4u; ++k4) {
+                            if (b4 + k4 < cb) {
+                                part_boff += ((w4 >> (k4 * 8u)) & 0xFFu) + blk_len_bias;
+                            }
+                        }
+                    }
+                }
+                part_boff += subgroupShuffleXor(part_boff, 1u);
+                part_boff += subgroupShuffleXor(part_boff, 2u);
+                part_boff += subgroupShuffleXor(part_boff, 4u);
+                part_boff += subgroupShuffleXor(part_boff, 8u);
+                part_boff += subgroupShuffleXor(part_boff, 16u);
+                if (lane64 == 0u) {
+                    s_blk_byte_off[blk_slot] = part_boff;
+                }
+            }
+        } else if (lane64 == 0u) {
+            uint boff = 0u;
+            if (valid_row && cb_valid && row < m_rows && cb < bpr) {
+                boff = plane_b_buf.data[4u + row];
+                uint len_base = 16u + (m_rows + 1u) * 4u + row * bpr;
+                [[dont_unroll]]
+                for (uint b = 0u; b < cb; ++b) {
+                    uint blm1 = 0u;
+                    LSI4_LOAD_BYTE_SAFE(plane_b_buf.data, pc.plane_b_byte_len, len_base + b, blm1);
+                    boff += (blm1 + blk_len_bias);
+                }
+            }
+            s_blk_byte_off[blk_slot] = boff;
+        }
+
+        uint bw = (valid_row && cb_valid && is_lpb7)
+            ? lpb7_residual_bitwidth(qa_lpb7, p_bits, w_raw)
+            : 0u;
+        uint inc_all = vk_wg_inclusive_scan_u32(bw, lid);
+        if (lane64 == 0u) {
+            s_slot_bit_base[blk_slot] = inc_all - bw;
+        }
+        barrier();
+
+        if (valid_row && cb_valid && is_lpb7) {
+            uint bit_pos = (inc_all - bw) - s_slot_bit_base[blk_slot];
+            if (native_dt == LSI4_GPU_DTYPE_F64) {
+                uvec2 val64 = extract_lpb7_bits64_safe(s_blk_byte_off[blk_slot], bit_pos, bw);
+                uvec2 raw64 = reconstruct_lpb7_fp64_raw64(qa_lpb7, etop_lpb7, val64);
+                unpack_f64_bits_to_sticky_with_flags(raw64, elem_acc, elem_nf, elem_neg_zero);
+            } else {
+                uint val_bits = extract_lpb7_bits_safe(s_blk_byte_off[blk_slot], bit_pos, bw);
+                uint raw_w = reconstruct_lpb7_raw32(qa_lpb7, etop_lpb7, val_bits, e_bits, p_bits, bias_e);
+                uint exp_m_l = (out_dt == LSI4_GPU_DTYPE_F32) ? 0x7F800000u : ((out_dt == LSI4_GPU_DTYPE_F16) ? 0x7C00u : 0x7F80u);
+                uint man_m_l = (out_dt == LSI4_GPU_DTYPE_F32) ? 0x007FFFFFu : ((out_dt == LSI4_GPU_DTYPE_F16) ? 0x03FFu : 0x007Fu);
+                if (fast_unit_embed && native_dt == out_dt && (pc.aux_flags & 32u) == 0u
+                    && ((raw_w & exp_m_l) != exp_m_l || (raw_w & man_m_l) == 0u)) {
+                    has_direct_lpb7_enc = true;
+                    direct_lpb7_enc = raw_w;
+                } else {
+                    unpack_f32_bits_to_sticky_with_flags(
+                        raw32_bits_to_f32_bits_by_dtype_int(raw_w, native_dt),
+                        elem_acc, elem_nf, elem_neg_zero
+                    );
+                }
+            }
+        }
+    }
+
+    // Optional rotated H_64 CSR outlier patch (applied before inverse H_64 transform).
+    bool h64_csr_hit = false;
+    if (valid_row && col_valid && (mc_flags & LSI4_MC_STATIC_HAS_H64_CSR) != 0u) {
+        LSI4_MERGE_H64_CSR_ELEM_STICKY_I64(
+            LSI4_EMBED_MC_READ, row, col, elem_acc, elem_nf, elem_neg_zero, h64_csr_hit
+        );
+    }
+
+    if (fast_unit_embed) {
+        if (valid_row && col_valid && (pc.aux_flags & 32u) != 0u) {
+            merge_embed_nat_csr_sticky_i64(row, col, elem_acc, elem_nf, elem_neg_zero);
+            has_direct_lpb7_enc = false;
+        }
+        uint enc = 0u;
+        if (valid_row && col_valid) {
+            if (has_direct_lpb7_enc) {
+                enc = direct_lpb7_enc;
+            } else if (elem_nf == 0u && lsi4_i64_is_zero(elem_acc.acc)) {
+                enc = (elem_neg_zero != 0u)
+                    ? ((out_dt == LSI4_GPU_DTYPE_F32) ? 0x80000000u : 0x8000u)
+                    : 0u;
+            } else {
+                enc = encode_sticky_i64_or_nonfin_to_dtype_int(elem_acc, elem_nf, out_dt);
+            }
+        }
+        if (out_dt == LSI4_GPU_DTYPE_F32) {
+            if (col_valid) {
+                out_buf.data[tok * pc.out_row_stride + col] = enc;
+            }
+        } else if ((pc.out_row_stride & 1u) == 0u && (pc.K & 1u) == 0u) {
+            if (gl_SubgroupSize >= 2u && (gl_SubgroupSize & 1u) == 0u) {
+                uint hi = subgroupShuffleXor(enc, 1u);
+                if (col_valid && (lane64 & 1u) == 0u) {
+                    out_buf.data[(tok * pc.out_row_stride + col) >> 1u] = pack_u16_pair(enc, hi);
+                }
+            } else {
+                s_out16_pair[lid] = enc;
+                barrier();
+                if (col_valid && (lane64 & 1u) == 0u) {
+                    uint hi = s_out16_pair[lid + 1u];
+                    out_buf.data[(tok * pc.out_row_stride + col) >> 1u] = pack_u16_pair(enc, hi);
+                }
+            }
+        } else if (col_valid) {
+            LSI4_ATOMIC_STORE_U16_SLOT(out_buf.data, tok * pc.out_row_stride + col, enc);
+        }
+        return;
+    }
+
+    // Determine per-64-column-block inverse transform mask uniformly across the workgroup.
+    bool blk_need_inv_tr = false;
+    bool wg_any_tr = false;
+    if (any_h64_meta) {
+        if (has_lpb7_pb) {
+            barrier();
+        }
+        if (lane64 == 0u) {
+            s_slot_bit_base[blk_slot] = 0u;
+        }
+        barrier();
+        bool lane_req_tr = valid_row && cb_valid
+            && (lane_is_h64 || h64_csr_hit || (pc.transform_kind != 0u && (mc_flags & LSI4_VK_MC_FLAG_ANY_H64) == 0u));
+        if (lane_req_tr) {
+            atomicOr(s_slot_bit_base[blk_slot], 1u);
+        }
+        barrier();
+        blk_need_inv_tr = (s_slot_bit_base[blk_slot] != 0u);
+        for (uint s = 0u; s < EMBED_BLKS_PER_WG; ++s) {
+            if (s_slot_bit_base[s] != 0u) {
+                wg_any_tr = true;
+            }
+        }
+    }
+
+    StickyAccI64 val_acc = elem_acc;
+    uint sum_nf = elem_nf;
+    uint val_nz = elem_neg_zero;
+
+    if (wg_any_tr) {
+        uint eff_tk = (pc.transform_kind != 0u) ? pc.transform_kind : LSI4_GPU_TRANSFORM_WHT64_DYADIC;
+        StickyAccI64 in_tr = (blk_need_inv_tr && valid_row && col_valid && elem_nf == 0u)
+            ? elem_acc
+            : sticky_acc_i64_zero();
+        uint in_nf = (blk_need_inv_tr && valid_row && col_valid && elem_nf != 0u) ? 1u : 0u;
+        StickyAccI64 tr_acc = sticky_acc_i64_zero();
+        uint out_nf = 0u;
+        blk64_transform_sticky_i64_int(in_tr, in_nf, lid, eff_tk, true, tr_acc, out_nf);
+        if (blk_need_inv_tr) {
+            val_nz = 0u;
+            if (out_nf != 0u) {
+                sum_nf = 0x7FC00000u;
+                val_acc = sticky_acc_i64_zero();
+            } else {
+                val_acc = tr_acc;
+                if (!lsi4_i64_is_zero(val_acc.acc)) {
+                    uint sbit = 0u;
+                    LSI4_MC_PLAN_SIGN_FLIP_BIT(
+                        LSI4_EMBED_MC_READ, uvec2(pc.sign_seed_lo, pc.sign_seed_hi), col, sbit
+                    );
+                    if (sbit != 0u) {
+                        val_acc.acc = lsi4_i64_neg(val_acc.acc);
+                    }
+                }
+            }
+        }
+    }
+
+    // Natural-domain additive CSR patches (applied after inverse H_64 transform).
+    if (valid_row && col_valid && (pc.aux_flags & 32u) != 0u) {
+        merge_embed_nat_csr_sticky_i64(row, col, val_acc, sum_nf, val_nz);
+    }
+
+    uint sum_zero = 1u;
+    uint sum_sgn = 0u;
+    if (valid_row && col_valid) {
+        if (!blk_need_inv_tr && (pc.aux_flags & 8u) != 0u && sum_nf == 0u) {
+            int zp = load_comp_qzero_v3(row, col);
+            if (zp != 0) {
+                val_acc = sticky_acc_i64_merge(val_acc, sticky_acc_i64_from_i64(lsi4_i64_from_i32(-zp), 0));
+                if (!lsi4_i64_is_zero(val_acc.acc)) {
+                    val_nz = 0u;
+                }
+            }
+        }
+        if (sum_nf != 0u) {
+            sum_sgn = sum_nf >> 31u;
+            sum_zero = 0u;
+        } else if (lsi4_i64_is_zero(val_acc.acc)) {
+            sum_sgn = val_nz;
+            sum_zero = 1u;
+        } else {
+            sum_sgn = lsi4_i64_is_neg(val_acc.acc) ? 1u : 0u;
+            sum_zero = 0u;
+        }
+    }
+
+    uint enc = 0u;
+    if (valid_row && col_valid) {
+        bool has_comp_sc = (pc.aux_flags & 4u) != 0u;
+        bool has_bias = (pc.aux_flags & 64u) != 0u && bias_dt != 0u;
+        uint csc_bits = has_comp_sc ? load_comp_scale_v3(row, col) : 0x3F800000u;
+        Lsi4U64 comb_sig56;
+        int comb_exp;
+        uint neg_sc, zero_sc, nf_sc;
+        combine_post_sig32_and_row_sc_int(
+            pc.tot_sig32, pc.tot_exp_flags, has_comp_sc, csc_bits,
+            comb_sig56, comb_exp, neg_sc, zero_sc, nf_sc);
+        StickyAccI64 scaled = (sum_nf == 0u && sum_zero == 0u && nf_sc == 0u && zero_sc == 0u)
+            ? apply_int_post_scale_sig56_sticky_i64(val_acc, comb_sig56, comb_exp, neg_sc)
+            : sticky_acc_i64_zero();
+        uint bias_bits = has_bias ? LSI4_LOAD_ACT_F32_BITS(bias_buf.data, col, bias_dt) : 0u;
+        enc = finalize_sticky_i64_with_optional_addends_int(
+            scaled, sum_zero, sum_sgn, sum_nf, neg_sc, zero_sc, nf_sc,
+            has_bias, bias_bits, false, 0u, out_dt);
+    }
+
+    if (out_dt == LSI4_GPU_DTYPE_F32) {
+        if (col_valid) {
+            out_buf.data[tok * pc.out_row_stride + col] = enc;
+        }
+    } else if ((pc.out_row_stride & 1u) == 0u && (pc.K & 1u) == 0u) {
+        if (gl_SubgroupSize >= 2u && (gl_SubgroupSize & 1u) == 0u) {
+            uint hi = subgroupShuffleXor(enc, 1u);
+            if (col_valid && (lane64 & 1u) == 0u) {
+                out_buf.data[(tok * pc.out_row_stride + col) >> 1u] = pack_u16_pair(enc, hi);
+            }
+        } else {
+            s_out16_pair[lid] = enc;
+            barrier();
+            if (col_valid && (lane64 & 1u) == 0u) {
+                uint hi = s_out16_pair[lid + 1u];
+                out_buf.data[(tok * pc.out_row_stride + col) >> 1u] = pack_u16_pair(enc, hi);
+            }
+        }
+    } else {
+        if (col_valid) {
+            LSI4_ATOMIC_STORE_U16_SLOT(out_buf.data, tok * pc.out_row_stride + col, enc);
+        }
+    }
+}
+
+#else // LSI4_VK_EMBED_MODE == 2 (Stripped 4-Binding Unit-Scale Block64 CLZ_KB1 Fast Gather)
+
+layout(set = 0, binding = 0, std430) readonly buffer IdsBuf { uint data[]; } ids_buf;
+layout(set = 0, binding = 1, std430) readonly buffer PlanesBuf { uint data[]; } planes_buf;
+layout(set = 0, binding = 2, std430) readonly buffer McPlanBuf { uint data[]; } mc_plan_buf;
+layout(set = 0, binding = 3, std430) buffer OutBuf { uint data[]; } out_buf;
+
+layout(push_constant) uniform EmbedBlock64FastPush {
+    uint V;
+    uint K;
+    uint N;
+    uint dtypes_packed;  // [7:0]=native_dt, [15:8]=out_dt, [31:24]=id_is_i64
+    uint out_row_stride;
+    uint row_offset;
+    uint total_v_rows;
+} pc;
+
+int load_token_id_blk64(uint tok, bool is_i64) {
+    if (!is_i64) {
+        return int(ids_buf.data[tok]);
+    }
+    uint lo = ids_buf.data[tok * 2u + 0u];
+    uint hi = ids_buf.data[tok * 2u + 1u];
+    if (hi != 0u) return -1;
+    return int(lo);
+}
+
+void main() {
+    uint tok = gl_WorkGroupID.y;
+    if (tok >= pc.N || pc.K == 0u) return;
+    uint lid = gl_LocalInvocationID.x;
+    uint col = (gl_WorkGroupID.x * (uint(LSI4_VK_LOCAL_SIZE_X) >> 6u) + (lid >> 6u)) * 64u + (lid & 63u);
+    bool col_valid = (col < pc.K);
+
+    uint native_dt = pc.dtypes_packed & 0xFFu;
+    uint out_dt = (pc.dtypes_packed >> 8u) & 0xFFu;
+    bool id_is_i64 = ((pc.dtypes_packed >> 24u) & 1u) != 0u;
+
+    int tid = load_token_id_blk64(tok, id_is_i64);
+    uint eff_total_v = (pc.total_v_rows != 0u) ? pc.total_v_rows : pc.V;
+    bool global_valid = (tid >= 0) && (uint(tid) < eff_total_v);
+    int rel_tid = tid - int(pc.row_offset);
+    bool in_chunk = global_valid && (rel_tid >= 0) && (uint(rel_tid) < pc.V);
+    if (!in_chunk && !(!global_valid && pc.row_offset == 0u)) return;
+
+    uint row = in_chunk ? uint(rel_tid) : 0u;
+    uint enc_fast = 0u;
+    if (in_chunk && col_valid) {
+        uint elem_idx = row * pc.K + col;
+        uint blk64 = elem_idx >> 6u;
+        uint l64 = elem_idx & 63u;
+        uint off_f = 0u;
+        uint meta_f = LSI4_GPU_ENC_ZERO_SENTINEL;
+        LSI4_RESOLVE_BLOCK64_DIR_A_ENTRY(LSI4_EMBED_MC_READ, LSI4_EMBED_DIR_READ, blk64, off_f, meta_f);
+        uint enc_f = meta_f & LSI4_GPU_BLK_META_ENC_MASK;
+        if (enc_f != LSI4_GPU_ENC_ZERO_SENTINEL) {
+            uint planes_len_f = mc_plan_buf.data[LSI4_MC_WORD_PLANES_BYTE_LEN];
+            if (enc_f == LSI4_GPU_ENC_PASSTHROUGH) {
+                if (native_dt == LSI4_GPU_DTYPE_F32) {
+                    LSI4_LOAD_U32_SAFE(planes_buf.data, planes_len_f, off_f + l64 * 4u, enc_fast);
+                } else {
+                    LSI4_LOAD_U16_SAFE(planes_buf.data, planes_len_f, off_f + l64 * 2u, enc_fast);
+                }
+            } else {
+                uint st_f = 0u, raw32_v = 0u, esc_off_f = 0u, esc_idx_f = 0u;
+                uvec2 raw64_unused = uvec2(0u, 0u);
+                LSI4_DECODE_OCTAVE_CLZ_KB1_ELEM(
+                    LSI4_EMBED_PLANES_READ, off_f, l64, planes_len_f, native_dt,
+                    st_f, raw32_v, raw64_unused, esc_off_f, esc_idx_f
+                );
+                if (st_f == 1u) {
+                    enc_fast = raw32_v;
+                } else if (st_f == 2u) {
+                    if (native_dt == LSI4_GPU_DTYPE_F32) {
+                        LSI4_LOAD_U32_SAFE(planes_buf.data, planes_len_f, esc_off_f + esc_idx_f * 4u, enc_fast);
+                    } else {
+                        LSI4_LOAD_U16_SAFE(planes_buf.data, planes_len_f, esc_off_f + esc_idx_f * 2u, enc_fast);
+                    }
+                }
+            }
+            uint exp_m_f = (native_dt == LSI4_GPU_DTYPE_F32) ? 0x7F800000u : ((native_dt == LSI4_GPU_DTYPE_F16) ? 0x7C00u : 0x7F80u);
+            uint man_m_f = (native_dt == LSI4_GPU_DTYPE_F32) ? 0x007FFFFFu : ((native_dt == LSI4_GPU_DTYPE_F16) ? 0x03FFu : 0x007Fu);
+            uint qnan_f  = (native_dt == LSI4_GPU_DTYPE_F32) ? 0x00400000u : ((native_dt == LSI4_GPU_DTYPE_F16) ? 0x0200u : 0x0040u);
+            if ((enc_fast & exp_m_f) == exp_m_f && (enc_fast & man_m_f) != 0u) {
+                enc_fast |= qnan_f;
+            }
+        }
+    }
+
+    if (out_dt == LSI4_GPU_DTYPE_F32) {
+        if (col_valid) {
+            out_buf.data[tok * pc.out_row_stride + col] = enc_fast;
+        }
+    } else if ((pc.out_row_stride & 1u) == 0u && (pc.K & 1u) == 0u) {
+        uint hi = subgroupShuffleXor(enc_fast, 1u);
+        if (col_valid && (col & 1u) == 0u) {
+            out_buf.data[(tok * pc.out_row_stride + col) >> 1u] = pack_u16_pair(enc_fast, hi);
+        }
+    } else if (col_valid) {
+        LSI4_ATOMIC_STORE_U16_SLOT(out_buf.data, tok * pc.out_row_stride + col, enc_fast);
+    }
+}
+
+#endif

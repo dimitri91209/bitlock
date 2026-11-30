@@ -1,0 +1,772 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 BitLock Maintainers & Contributors
+#ifndef LSI4_GPU_VULKAN_PACKED_FLOAT_UNPACK_GLSL
+#define LSI4_GPU_VULKAN_PACKED_FLOAT_UNPACK_GLSL
+
+// gpu_vulkan/common/packed_float_unpack.glsl — Pure-uint32 SWAR 2x16-Bit BF16 (Subformats 22,
+// 21, 16) and FP16 (Subformats 23, 19, 20) Unpackers & 0-ULP Scale/e_top Resolvers.
+//
+// What this module computes:
+//   Vendor-neutral pure-uint32 mirror of gpu_amd/rdna4/common/vop3p_float_unpack.hpp:
+//     1. Guard-bit SWAR 2x16-bit bit-exact IEEE-754 unpackers for BF16 subformats 22/21/16
+//        and FP16 subformats 23/19 (zero LDS LUT, zero cross-lane borrow bleed, exact 2^8 BF16
+//        subnormal pre-scaling and un-prescaled native IEEE-754 FP16 subfmt 19 reconstruction).
+//     2. Exact subformat 19 F32_16 -91 exponent-bias resolver and BF16-only (eff_sub == 16u)
+//        ts_b * 2^21 post-scale guard.
+//     3. Canonical EXP8_16 exponent bias lookup across all subformats (20..25).
+//
+// Used by:
+//   - gpu_vulkan/{gemv,gemm,moe,epilogue}/*.comp
+//
+// Calls:
+//   - Primitives in gpu_vulkan/include/{common_types, integer_float_bijections}.glsl.
+
+#include "common_types.glsl"
+#include "integer_float_bijections.glsl"
+
+// Extract two consecutive bytes (2*k, 2*k+1) from uvec2 w0_pair into 16-bit SWAR slots [7:0], [23:16].
+uint vk_unpack_byte_pair_swar(uvec2 w0_pair, uint k) {
+    uint w_src = (k < 2u) ? w0_pair.x : w0_pair.y;
+    uint half_w = ((k & 1u) == 0u) ? (w_src & 0xFFFFu) : (w_src >> 16u);
+    return (half_w & 0xFFu) | ((half_w & 0xFF00u) << 8u);
+}
+
+// Pure-u32 guard-bit SWAR unpack of BF16 subfmt 22 (11 b/w, 8-octave) -> packed 2x BF16 bits.
+uint unpack_bf16_subfmt22_pair_u32(uint e_top, uvec2 w0_pair, uint cw16, uint hi8, uint k) {
+    uint et2 = (e_top & 0xFFu) * 0x00010001u;
+    uint sm2 = vk_unpack_byte_pair_swar(w0_pair, k);
+    uint de_e = (((hi8 >> (2u * k)) & 1u) << 2u) | ((cw16 >> (4u * k)) & 3u);
+    uint de_o = (((hi8 >> (2u * k + 1u)) & 1u) << 2u) | ((cw16 >> (4u * k + 2u)) & 3u);
+    uint de2 = de_e | (de_o << 16u);
+    uint exp2 = ((et2 | 0x01000100u) - de2) & 0x00FF00FFu;
+    uint sgn2 = (sm2 & 0x00800080u) << 8u;
+    uint mant2 = sm2 & 0x007F007Fu;
+    uint raw2 = sgn2 | (exp2 << 7u) | mant2;
+    uint sm_e = sm2 & 0xFFu;
+    uint sm_o = sm2 >> 16u;
+    uint ze_nz = sm_e | (de_e ^ 7u);
+    uint zo_nz = sm_o | (de_o ^ 7u);
+    uint zmask = ((ze_nz == 0u) ? 0u : 0x0000FFFFu) | ((zo_nz == 0u) ? 0u : 0xFFFF0000u);
+    return (raw2 & zmask) & ((e_top == 0u) ? 0u : 0xFFFFFFFFu);
+}
+
+// Constant-shift branchless 2-element (1-pair) SWAR unpack of BF16 subfmt 22 from pre-extracted
+// 16-bit SWAR sign-mantissa pair `sm2`, 4-bit low exponent-delta pair `cw_nib`, and 2-bit high
+// exponent-delta pair `hi2` (`0` dynamic shifts, `0` branches, `0` per-pair `et * 0x00010001u`).
+uint unpack_bf16_subfmt22_pair_swar_u32(
+    uint et_guard2,
+    uint et_nz_mask,
+    uint sm2,
+    uint cw_nib,
+    uint hi2
+) {
+    uint de2 = ((hi2 & 1u) << 2u) | (cw_nib & 3u) | ((hi2 & 2u) << 17u) | ((cw_nib & 0xCu) << 14u);
+    uint exp2 = (et_guard2 - de2) & 0x00FF00FFu;
+    uint raw2 = ((sm2 & 0x00800080u) << 8u) | (exp2 << 7u) | (sm2 & 0x007F007Fu);
+    uint z = sm2 | (de2 ^ 0x00070007u);
+    uint nz = (z + 0x00FF00FFu) & 0x01000100u;
+    uint zm = (nz << 8u) - (nz >> 8u);
+    return (raw2 & zm) & et_nz_mask;
+}
+
+// Constant-shift branchless 8-element (4-pair) SWAR unpack of BF16 subfmt 22 (`0` dynamic shifts,
+// `0` branches; bit-identical to 4x `unpack_bf16_subfmt22_pair_u32` across all `2^32` bit patterns).
+void unpack_bf16_subfmt22_quad_u32(
+    uint et_guard2,
+    uint et_nz_mask,
+    uvec2 w0_pair,
+    uint cw16,
+    uint hi8,
+    out uint p0,
+    out uint p1,
+    out uint p2,
+    out uint p3
+) {
+    uint sm0 = (w0_pair.x & 0x000000FFu) | ((w0_pair.x & 0x0000FF00u) << 8u);
+    p0 = unpack_bf16_subfmt22_pair_swar_u32(et_guard2, et_nz_mask, sm0, cw16, hi8);
+
+    uint sm1 = ((w0_pair.x >> 16u) & 0x000000FFu) | ((w0_pair.x >> 8u) & 0x00FF0000u);
+    p1 = unpack_bf16_subfmt22_pair_swar_u32(et_guard2, et_nz_mask, sm1, cw16 >> 4u, hi8 >> 2u);
+
+    uint sm2 = (w0_pair.y & 0x000000FFu) | ((w0_pair.y & 0x0000FF00u) << 8u);
+    p2 = unpack_bf16_subfmt22_pair_swar_u32(et_guard2, et_nz_mask, sm2, cw16 >> 8u, hi8 >> 4u);
+
+    uint sm3 = ((w0_pair.y >> 16u) & 0x000000FFu) | ((w0_pair.y >> 8u) & 0x00FF0000u);
+    p3 = unpack_bf16_subfmt22_pair_swar_u32(et_guard2, et_nz_mask, sm3, cw16 >> 12u, hi8 >> 6u);
+}
+
+// Fast SWAR unpack of BF16 subfmt 21 (normal exponent band e_top >= 15 && e_top <= 254).
+uint unpack_bf16_subfmt21_swar_pair_u32(uint e_top, uvec2 w0_pair, uint nw, uint k) {
+    uint sm2 = vk_unpack_byte_pair_swar(w0_pair, k);
+    uint nib_e = (nw >> (8u * k)) & 0xFu;
+    uint nib_o = (nw >> (8u * k + 4u)) & 0xFu;
+    uint etp1_2 = (((e_top + 1u) & 0xFFu) * 0x00010001u) | 0x01000100u;
+    uint exp2 = (etp1_2 - (nib_e | (nib_o << 16u))) & 0x00FF00FFu;
+    uint sgn2 = (sm2 & 0x00800080u) << 8u;
+    uint mant2 = sm2 & 0x007F007Fu;
+    uint et_nz = (e_top == 0u) ? 0u : 0x7FFF7FFFu;
+    uint nz2 = (((nib_e == 0u) ? 0u : 0x00007FFFu) | ((nib_o == 0u) ? 0u : 0x7FFF0000u)) & et_nz;
+    return sgn2 | (((exp2 << 7u) | mant2) & nz2);
+}
+
+// General BF16 subfmt 21/16 pair unpacker (supports 2^8 subnormal prescale & 3-band split_part).
+uint unpack_bf16_subfmt21_or_16_pair_u32(
+    uint eff_sub,
+    uint e_top,
+    uvec2 w0_pair,
+    uint nw,
+    uint k,
+    uint split_part
+) {
+    bool is21 = (eff_sub == LSI4_GPU_TILE_SUBFMT_T5_MEMSAVER_SM8_SH4);
+    bool prescale21 = is21 && (e_top >= 1u && e_top <= 14u);
+    uint w_src = (k < 2u) ? w0_pair.x : w0_pair.y;
+    uint pair_u = 0u;
+    for (uint hi = 0u; hi < 2u; ++hi) {
+        uint jb = 2u * k + hi;
+        uint b0v = (w_src >> ((jb & 3u) * 8u)) & 0xFFu;
+        uint nib = (nw >> (jb * 4u)) & 0xFu;
+        uint bf16 = 0u;
+        if (is21) {
+            uint sgn15 = (b0v & 0x80u) << 8u;
+            uint mant7 = b0v & 0x7Fu;
+            bool keep = (split_part == 0u)
+                || ((split_part == 1u) ? (nib <= 5u) : ((split_part == 2u) ? (nib >= 6u && nib <= 10u) : (nib >= 11u)));
+            if (e_top == 0u || nib == 0u || !keep) {
+                bf16 = (split_part <= 1u) ? sgn15 : 0u;
+            } else if (nib <= e_top) {
+                uint exp8 = (e_top + 1u - nib) + (prescale21 ? 8u : 0u);
+                bf16 = sgn15 | ((exp8 & 0xFFu) << 7u) | mant7;
+            } else {
+                uint lz = clz32_u32(mant7 | 1u) - 24u;
+                bf16 = (mant7 == 0u) ? sgn15 : (sgn15 | ((9u - lz) << 7u) | ((mant7 << lz) & 0x7Fu));
+            }
+        } else {
+            uint code12 = b0v | (nib << 8u);
+            uint edp1 = (code12 >> 7u) & 0xFu;
+            uint sgn15 = ((code12 >> 11u) & 1u) << 15u;
+            uint mant7 = code12 & 0x7Fu;
+            bool keep = (split_part == 0u)
+                || ((split_part == 1u) ? (edp1 <= 5u) : ((split_part == 2u) ? (edp1 >= 6u && edp1 <= 10u) : (edp1 >= 11u)));
+            bf16 = ((e_top == 0u) || (edp1 == 0u) || (!keep)) ? 0u
+                 : (sgn15 | (((e_top + 1u - edp1) & 0xFFu) << 7u) | mant7);
+        }
+        pair_u |= (bf16 << (hi * 16u));
+    }
+    return pair_u;
+}
+
+// Pure-u32 branchless guard-bit SWAR unpack of FP16 subfmt 23 (14 b/w, 8-octave) with precomputed et_guard2/et_nz_mask.
+uint unpack_fp16_subfmt23_pair_pre_u32(
+    uint et_guard2,
+    uint et_nz_mask,
+    uvec2 w0_pair,
+    uint nw,
+    uint cw16,
+    uint k
+) {
+    uint sm2 = vk_unpack_byte_pair_swar(w0_pair, k);
+    uint nw_k = nw >> (8u * k);
+    uint nib2 = (nw_k & 0xFu) | ((nw_k & 0xF0u) << 12u);
+    uint cw_k = cw16 >> (4u * k);
+    uint de2 = ((cw_k & 3u) << 1u) | ((cw_k & 0xCu) << 15u) | ((nib2 >> 3u) & 0x00010001u);
+    uint exp2 = (et_guard2 - de2) & 0x001F001Fu;
+    uint mlo2 = nib2 & 0x00070007u;
+    uint raw2 = ((sm2 & 0x00800080u) << 8u) | (exp2 << 10u) | ((sm2 & 0x007F007Fu) << 3u) | mlo2;
+    uint z_swar = sm2 | mlo2 | (de2 ^ 0x00070007u);
+    uint nz = (z_swar + 0x00FF00FFu) & 0x01000100u;
+    uint zm = (nz << 8u) - (nz >> 8u);
+    return (raw2 & zm) & et_nz_mask;
+}
+
+// Constant-shift branchless 2-element (1-pair) SWAR unpack of FP16 subfmt 23 when caller already
+// guarded `et == 0u` once per blk64 (omits `& et_nz_mask`; shift-subtract zero-mask avoids u32 mul).
+uint unpack_fp16_subfmt23_pair_swar_nz_u32(
+    uint et_guard2,
+    uint sm2,
+    uint nw_byte,
+    uint cw_nib
+) {
+    uint nib2 = (nw_byte & 0xFu) | ((nw_byte & 0xF0u) << 12u);
+    uint de2 = ((cw_nib & 3u) << 1u) | ((cw_nib & 0xCu) << 15u) | ((nib2 >> 3u) & 0x00010001u);
+    uint exp2 = (et_guard2 - de2) & 0x001F001Fu;
+    uint mlo2 = nib2 & 0x00070007u;
+    uint raw2 = ((sm2 & 0x00800080u) << 8u) | (exp2 << 10u) | ((sm2 & 0x007F007Fu) << 3u) | mlo2;
+    uint z = sm2 | mlo2 | (de2 ^ 0x00070007u);
+    uint nz = (z + 0x00FF00FFu) & 0x01000100u;
+    uint zm = (nz << 8u) - (nz >> 8u);
+    return raw2 & zm;
+}
+
+// Constant-shift branchless 2-element (1-pair) SWAR unpack of FP16 subfmt 23 from pre-extracted
+// 16-bit SWAR sign-mantissa pair `sm2`, 8-bit low-nibble pair `nw_byte`, and 4-bit carry pair `cw_nib`.
+uint unpack_fp16_subfmt23_pair_swar_u32(
+    uint et_guard2,
+    uint et_nz_mask,
+    uint sm2,
+    uint nw_byte,
+    uint cw_nib
+) {
+    return unpack_fp16_subfmt23_pair_swar_nz_u32(et_guard2, sm2, nw_byte, cw_nib) & et_nz_mask;
+}
+
+// Constant-shift branchless 8-element (4-pair) SWAR unpack of FP16 subfmt 23 when caller already
+// guarded `et == 0u` once per blk64 (0 `& et_nz_mask` ops, 0 dynamic shifts, 0 branches).
+void unpack_fp16_subfmt23_quad_nz_u32(
+    uint et_guard2,
+    uvec2 w0_pair,
+    uint nw,
+    uint cw16,
+    out uint p0,
+    out uint p1,
+    out uint p2,
+    out uint p3
+) {
+    uint sm0 = (w0_pair.x & 0x000000FFu) | ((w0_pair.x & 0x0000FF00u) << 8u);
+    p0 = unpack_fp16_subfmt23_pair_swar_nz_u32(et_guard2, sm0, nw, cw16);
+
+    uint sm1 = ((w0_pair.x >> 16u) & 0x000000FFu) | ((w0_pair.x >> 8u) & 0x00FF0000u);
+    p1 = unpack_fp16_subfmt23_pair_swar_nz_u32(et_guard2, sm1, nw >> 8u, cw16 >> 4u);
+
+    uint sm2 = (w0_pair.y & 0x000000FFu) | ((w0_pair.y & 0x0000FF00u) << 8u);
+    p2 = unpack_fp16_subfmt23_pair_swar_nz_u32(et_guard2, sm2, nw >> 16u, cw16 >> 8u);
+
+    uint sm3 = ((w0_pair.y >> 16u) & 0x000000FFu) | ((w0_pair.y >> 8u) & 0x00FF0000u);
+    p3 = unpack_fp16_subfmt23_pair_swar_nz_u32(et_guard2, sm3, nw >> 24u, cw16 >> 12u);
+}
+
+// Constant-shift branchless 8-element (4-pair) SWAR unpack of FP16 subfmt 23 (0 dynamic shifts, 0 branches).
+void unpack_fp16_subfmt23_quad_u32(
+    uint et_guard2,
+    uint et_nz_mask,
+    uvec2 w0_pair,
+    uint nw,
+    uint cw16,
+    out uint p0,
+    out uint p1,
+    out uint p2,
+    out uint p3
+) {
+    uint sm0 = (w0_pair.x & 0x000000FFu) | ((w0_pair.x & 0x0000FF00u) << 8u);
+    p0 = unpack_fp16_subfmt23_pair_swar_u32(et_guard2, et_nz_mask, sm0, nw, cw16);
+
+    uint sm1 = ((w0_pair.x >> 16u) & 0x000000FFu) | ((w0_pair.x >> 8u) & 0x00FF0000u);
+    p1 = unpack_fp16_subfmt23_pair_swar_u32(et_guard2, et_nz_mask, sm1, nw >> 8u, cw16 >> 4u);
+
+    uint sm2 = (w0_pair.y & 0x000000FFu) | ((w0_pair.y & 0x0000FF00u) << 8u);
+    p2 = unpack_fp16_subfmt23_pair_swar_u32(et_guard2, et_nz_mask, sm2, nw >> 16u, cw16 >> 8u);
+
+    uint sm3 = ((w0_pair.y >> 16u) & 0x000000FFu) | ((w0_pair.y >> 8u) & 0x00FF0000u);
+    p3 = unpack_fp16_subfmt23_pair_swar_u32(et_guard2, et_nz_mask, sm3, nw >> 24u, cw16 >> 12u);
+}
+
+// Pure-u32 guard-bit SWAR unpack of FP16 subfmt 23 (14 b/w, 8-octave) -> packed 2x FP16 bits.
+uint unpack_fp16_subfmt23_pair_u32(uint e_top, uvec2 w0_pair, uint nw, uint cw16, uint k) {
+    uint et_guard2 = ((e_top & 0x3Fu) * 0x00010001u) | 0x00400040u;
+    uint et_nz_mask = (0u - uint(e_top != 0u));
+    return unpack_fp16_subfmt23_pair_pre_u32(et_guard2, et_nz_mask, w0_pair, nw, cw16, k);
+}
+
+// Constant-shift branchless 2-element (1-pair) SWAR unpack of FP16 subfmt 19 (et <= 30, cr2 != 3)
+// from pre-extracted 16-bit SWAR byte pair `b0_2`, `nw_byte`, `cw_nib`, and 2-bit sign pair `hi2`.
+uint unpack_fp16_subfmt19_pair_swar_u32(
+    uint etp1_2,
+    uint et_nz_mask,
+    uint b0_2,
+    uint nw_byte,
+    uint cw_nib,
+    uint hi2
+) {
+    uint nib2 = (nw_byte & 0xFu) | ((nw_byte & 0xF0u) << 12u);
+    uint cr2 = (cw_nib & 3u) | ((cw_nib & 0xCu) << 14u);
+    uint sgn_e = (hi2 & 1u) << 15u;
+    uint sgn_o = (hi2 & 2u) << 30u;
+    uint code2 = b0_2 | (nib2 << 8u) | (cr2 << 12u);
+    uint edp1_2 = (code2 >> 10u) & 0x000F000Fu;
+    uint m10_2 = code2 & 0x03FF03FFu;
+    uint exp2 = (etp1_2 - edp1_2) & 0x001F001Fu;
+    uint raw2 = sgn_e | sgn_o | (exp2 << 10u) | m10_2;
+    uint nz8 = (edp1_2 + 0x000F000Fu) & 0x00100010u;
+    uint zm = (nz8 << 12u) - (nz8 >> 4u);
+    return (raw2 & zm) & et_nz_mask;
+}
+
+// Constant-shift branchless 8-element (4-pair) SWAR unpack of FP16 subfmt 19 (1 <= et <= 30,
+// cr2 != 3 so edp1 <= 11; 0 dynamic shifts, 0 branches, un-prescaled IEEE-754 FP16 output).
+void unpack_fp16_subfmt19_quad_swar_u32(
+    uint etp1_2,
+    uint et_nz_mask,
+    uvec2 w0_pair,
+    uint nw,
+    uint cw16,
+    uint hi8,
+    out uint p0,
+    out uint p1,
+    out uint p2,
+    out uint p3
+) {
+    uint b0 = (w0_pair.x & 0x000000FFu) | ((w0_pair.x & 0x0000FF00u) << 8u);
+    p0 = unpack_fp16_subfmt19_pair_swar_u32(etp1_2, et_nz_mask, b0, nw, cw16, hi8);
+
+    uint b1 = ((w0_pair.x >> 16u) & 0x000000FFu) | ((w0_pair.x >> 8u) & 0x00FF0000u);
+    p1 = unpack_fp16_subfmt19_pair_swar_u32(etp1_2, et_nz_mask, b1, nw >> 8u, cw16 >> 4u, hi8 >> 2u);
+
+    uint b2 = (w0_pair.y & 0x000000FFu) | ((w0_pair.y & 0x0000FF00u) << 8u);
+    p2 = unpack_fp16_subfmt19_pair_swar_u32(etp1_2, et_nz_mask, b2, nw >> 16u, cw16 >> 8u, hi8 >> 4u);
+
+    uint b3 = ((w0_pair.y >> 16u) & 0x000000FFu) | ((w0_pair.y >> 8u) & 0x00FF0000u);
+    p3 = unpack_fp16_subfmt19_pair_swar_u32(etp1_2, et_nz_mask, b3, nw >> 24u, cw16 >> 12u, hi8 >> 6u);
+}
+
+// Straight-line pure-u32 guard-bit SWAR unpack of FP16 subfmt 19 (normal band 13 <= e_top <= 30)
+// with precomputed etp1_2 = (((e_top + 1u) & 0x3Fu) * 0x00010001u) | 0x00400040u.
+uint unpack_fp16_subfmt19_swar_pair_pre_u32(
+    uint etp1_2,
+    uvec2 w0_pair,
+    uint nw,
+    uint cw16,
+    uint hi8,
+    uint k
+) {
+    uint b0_2 = vk_unpack_byte_pair_swar(w0_pair, k);
+    uint nw_k = nw >> (8u * k);
+    uint nib2 = (nw_k & 0xFu) | ((nw_k & 0xF0u) << 12u);
+    uint cw_k = cw16 >> (4u * k);
+    uint cr2 = (cw_k & 3u) | ((cw_k & 0xCu) << 14u);
+    uint sgn_e = ((hi8 >> (2u * k)) & 1u) << 15u;
+    uint sgn_o = ((hi8 >> (2u * k + 1u)) & 1u) << 31u;
+    uint code2 = b0_2 | (nib2 << 8u) | (cr2 << 12u);
+    uint edp1_2 = (code2 >> 10u) & 0x000F000Fu;
+    uint m10_2 = code2 & 0x03FF03FFu;
+    uint exp2 = (etp1_2 - edp1_2) & 0x001F001Fu;
+    uint raw2 = sgn_e | sgn_o | (exp2 << 10u) | m10_2;
+    uint nz8 = (edp1_2 + 0x000F000Fu) & 0x00100010u;
+    uint zm = (nz8 << 12u) - (nz8 >> 4u);
+    return raw2 & zm;
+}
+
+// Straight-line pure-u32 guard-bit SWAR unpack of FP16 subfmt 19 (normal band 13 <= e_top <= 30).
+uint unpack_fp16_subfmt19_swar_pair_u32(uint e_top, uvec2 w0_pair, uint nw, uint cw16, uint hi8, uint k) {
+    uint etp1_2 = (((e_top + 1u) & 0x3Fu) * 0x00010001u) | 0x00400040u;
+    return unpack_fp16_subfmt19_swar_pair_pre_u32(etp1_2, w0_pair, nw, cw16, hi8, k);
+}
+
+// General FP16 subfmt 19 (12-octave + native IEEE-754 FP16 subnormals) pair unpacker -> packed 2x FP16 bits.
+// When split_part == 0u, reconstructs un-prescaled raw IEEE-754 FP16 bits directly per
+// Rdna4SubformatsAndFunnel.lean::fp16_twelve_octave_code14_bijection_exact (subfmt19RecoverRaw16:
+// edp1 <= 12 -> sgn15 | ((e_top + 1 - edp1) << 10) | m10; edp1 == 13 -> sgn15 | m10).
+// Preserves 2^10 prescaling when split_part != 0u (3-band strict-fallback callers).
+uint unpack_fp16_subfmt19_pair_u32(
+    uint e_top,
+    uvec2 w0_pair,
+    uint nw,
+    uint cw16,
+    uint hi8,
+    uint k,
+    uint split_part
+) {
+    bool prescale19 = (split_part != 0u) && (e_top >= 1u && e_top <= 12u);
+    uint w_src = (k < 2u) ? w0_pair.x : w0_pair.y;
+    uint pair_u = 0u;
+    for (uint hi = 0u; hi < 2u; ++hi) {
+        uint jb = 2u * k + hi;
+        uint b0v = (w_src >> ((jb & 3u) * 8u)) & 0xFFu;
+        uint nib4 = (nw >> (jb * 4u)) & 0xFu;
+        uint cr2 = (cw16 >> (jb * 2u)) & 3u;
+        uint sgn15 = ((hi8 >> jb) & 1u) << 15u;
+        uint code14 = b0v | (nib4 << 8u) | (cr2 << 12u);
+        uint edp1 = (code14 >> 10u) & 0xFu;
+        uint m10 = code14 & 0x3FFu;
+        bool keep = (split_part == 0u)
+            || ((split_part == 1u) ? (edp1 <= 4u) : ((split_part == 2u) ? (edp1 >= 5u && edp1 <= 8u) : (edp1 >= 9u)));
+        uint fp16 = 0u;
+        if (e_top != 0u && edp1 != 0u && keep) {
+            if (edp1 <= 12u) {
+                uint exp5 = (e_top + 1u - edp1) + (prescale19 ? 10u : 0u);
+                fp16 = sgn15 | ((exp5 & 0x1Fu) << 10u) | m10;
+            } else if (m10 != 0u) {
+                if (split_part == 0u) {
+                    fp16 = sgn15 | m10;
+                } else {
+                    uint lz = clz32_u32(m10 | 1u) - 21u;
+                    fp16 = sgn15 | ((11u - lz) << 10u) | ((m10 << lz) & 0x3FFu);
+                }
+            }
+        }
+        pair_u |= (fp16 << (hi * 16u));
+    }
+    return pair_u;
+}
+
+// Canonical 0-ULP e_top resolver for BF16/FP16 dyadic tiles (including subfmt 19 F32_16 -91 bias).
+uint resolve_dyadic_etop_from_raw(bool is_bf16, uint eff_sub, uint s_scf, uint sc_raw, uint id16) {
+    if (s_scf == LSI4_GPU_TILE_SCALE_EXP8_16) {
+        uint et_raw = (sc_raw >> ((id16 & 3u) << 3u)) & 0xFFu;
+        if (!is_bf16) {
+            return (eff_sub == LSI4_GPU_TILE_SUBFMT_RUNTIME_DYADIC_F16_7 && et_raw > 112u)
+                ? (et_raw - 112u) : et_raw;
+        }
+        return et_raw;
+    }
+    if (!is_bf16) {
+        if (eff_sub == LSI4_GPU_TILE_SUBFMT_RUNTIME_DYADIC_F16_7
+            && s_scf == LSI4_GPU_TILE_SCALE_F32_16) {
+            return ((sc_raw & 0x7FFFFFFFu) == 0u) ? 0u : ((sc_raw >> 23u) - 91u);
+        }
+        return 15u;
+    }
+    return 127u;
+}
+
+bool dyadic_row_prescaled(bool is_bf16, uint eff_sub, uint e_top) {
+    if (is_bf16) {
+        return (eff_sub == LSI4_GPU_TILE_SUBFMT_T5_MEMSAVER_SM8_SH4) && (e_top >= 1u && e_top <= 14u);
+    }
+    return false;
+}
+
+// Patch a 16-bit halfword `h16` into either the low (hi_half == 0) or high (hi_half == 1) slot of `pair_u`.
+void patch_packed_u16_lane(inout uint pair_u, uint hi_half, uint h16) {
+    pair_u = (hi_half == 0u)
+        ? ((pair_u & 0xFFFF0000u) | (h16 & 0xFFFFu))
+        : ((pair_u & 0x0000FFFFu) | ((h16 & 0xFFFFu) << 16u));
+}
+
+// Guard ts_b * 2^21 post-scaling strictly to BF16 subfmt 16 (never FP16 subfmt 19).
+bool dyadic_needs_ts_postscale21(uint eff_sub, uint s_scf) {
+    return (eff_sub == LSI4_GPU_TILE_SUBFMT_T5_DYADIC_EXPDELTA_IU8)
+        && (s_scf != LSI4_GPU_TILE_SCALE_EXP8_16)
+        && (s_scf != LSI4_GPU_TILE_SCALE_NONE);
+}
+
+int exp8_16_bias_for_subfmt(uint subfmt_id, uint native_dtype) {
+    if (subfmt_id == LSI4_GPU_TILE_SUBFMT_T5_MEMSAVER_SM8_SH4) return 148;
+    if (subfmt_id == LSI4_GPU_TILE_SUBFMT_OCTAVE8_FP32_27B) return 157;
+    if (subfmt_id == LSI4_GPU_TILE_SUBFMT_OCTAVE8_FP16_14B) return 32;
+    if (subfmt_id == LSI4_GPU_TILE_SUBFMT_OCTAVE8_FP8_7B) return 17;
+    if (subfmt_id == LSI4_GPU_TILE_SUBFMT_T5_DIRECT_8OCT_IU8_IU4_SP4
+        && native_dtype == LSI4_GPU_DTYPE_F16) return 29;
+    return 141;
+}
+
+#ifdef LSI4_GPU_VULKAN_SPLITK_EPILOGUE_COMMON_GLSL
+// Canonical single-step StickyAccI64 MoE projection epilogue (`Core Rule 2` & `Core Rule 14`,
+// `0` float ops, `0` u128, `0` intermediate FP32 double-rounding; certified by
+// DirectMatrixCoreAndSuperacc.lean::sticky_i64_dtype_matched_rne_exact):
+//   Merges `dot_f32_bits` + optional un-skipped `(csr_acc, csr_nonfin_bits, csr_all_neg_zero)`,
+//   scales by exact `(ps_sig32, ps_exp_flags) * row_sc_bits` via `combine_post_sig32_and_row_sc_int`
+//   + `apply_int_post_scale_sig56_sticky_i64`, and merges optional `bias_bits` in 62-bit
+//   `StickyAccI64` without intra-step float rounding.
+void eval_fast_moe_sticky_i64_epilogue_state_int(
+    uint dot_f32_bits,
+    bool row_has_csr,
+    StickyAccI64 csr_acc,
+    uint csr_nonfin_bits,
+    uint csr_all_neg_zero,
+    bool has_row_sc,
+    uint row_sc_bits,
+    uint ps_sig32,
+    uint ps_exp_flags,
+    bool has_bias,
+    uint bias_bits,
+    out StickyAccI64 out_acc,
+    out uint out_nonfin_bits,
+    out uint out_zero_neg
+) {
+    uint val_mag = dot_f32_bits & 0x7FFFFFFFu;
+    uint sum_nonfin = (val_mag >= 0x7F800000u) ? dot_f32_bits : 0u;
+    uint sum_neg_sign = dot_f32_bits >> 31u;
+    StickyAccI64 acc = (sum_nonfin == 0u && val_mag != 0u)
+        ? unpack_ieee_f32_bits_to_sticky_i64(dot_f32_bits)
+        : sticky_acc_i64_zero();
+
+    if (row_has_csr) {
+        if (csr_nonfin_bits != 0u) {
+            sum_nonfin = (sum_nonfin != 0u)
+                ? ieee_nonfin_add_bits_int(sum_nonfin, csr_nonfin_bits)
+                : csr_nonfin_bits;
+            acc = sticky_acc_i64_zero();
+        } else if (sum_nonfin == 0u) {
+            if (!lsi4_i64_is_zero(csr_acc.acc)) {
+                acc = sticky_acc_i64_merge(acc, csr_acc);
+                if (lsi4_i64_is_zero(acc.acc)) {
+                    sum_neg_sign = 0u;
+                }
+            } else if (lsi4_i64_is_zero(acc.acc)) {
+                sum_neg_sign &= csr_all_neg_zero;
+            }
+        }
+    }
+
+    uint sum_was_zero = (sum_nonfin == 0u && lsi4_i64_is_zero(acc.acc)) ? 1u : 0u;
+    if (sum_nonfin == 0u && sum_was_zero == 0u) {
+        sum_neg_sign = lsi4_i64_is_neg(acc.acc) ? 1u : 0u;
+    }
+
+    bool unit_ps = (ps_sig32 == 0x80000000u)
+        && (unpack_i16_from_lo16(ps_exp_flags) == 1)
+        && (((ps_exp_flags >> 16u) & ~LSI4_POST_SCALE_FLAG_POW2) == 0u);
+
+    uint neg_scale = 0u;
+    uint is_zero_scale = 0u;
+    uint nonfin_scale = 0u;
+    StickyAccI64 scaled_sum = sticky_acc_i64_zero();
+    if (unit_ps && !has_row_sc) {
+        if (sum_nonfin == 0u && sum_was_zero == 0u) {
+            scaled_sum = acc;
+        }
+    } else {
+        Lsi4U64 comb_sig56;
+        int comb_exp;
+        combine_post_sig32_and_row_sc_int(
+            ps_sig32, ps_exp_flags, has_row_sc, row_sc_bits,
+            comb_sig56, comb_exp, neg_scale, is_zero_scale, nonfin_scale
+        );
+        if (sum_nonfin == 0u && sum_was_zero == 0u && nonfin_scale == 0u && is_zero_scale == 0u) {
+            scaled_sum = apply_int_post_scale_sig56_sticky_i64(acc, comb_sig56, comb_exp, neg_scale);
+        }
+    }
+
+    out_nonfin_bits = 0u;
+    out_zero_neg = 0u;
+    if (sum_nonfin != 0u || nonfin_scale != 0u) {
+        uint lhs = (sum_nonfin != 0u)
+            ? sum_nonfin
+            : ((sum_was_zero != 0u) ? (sum_neg_sign << 31u) : ((sum_neg_sign << 31u) | 0x3F800000u));
+        uint rhs = (nonfin_scale != 0u)
+            ? nonfin_scale
+            : ((is_zero_scale != 0u) ? ((neg_scale & 1u) << 31u) : (((neg_scale & 1u) << 31u) | 0x3F800000u));
+        out_nonfin_bits = ieee_nonfin_mul_bits_int(lhs, rhs);
+        scaled_sum = sticky_acc_i64_zero();
+    } else if (sum_was_zero != 0u || is_zero_scale != 0u) {
+        scaled_sum = sticky_acc_i64_zero();
+        out_zero_neg = (sum_neg_sign ^ neg_scale) & 1u;
+    }
+
+    if (has_bias) {
+        merge_f32_bits_addend_into_sticky_i64(bias_bits, scaled_sum, out_nonfin_bits, out_zero_neg);
+    }
+    out_acc = scaled_sum;
+}
+
+uint encode_moe_sticky_i64_state_to_dtype_int(
+    StickyAccI64 acc,
+    uint nonfin_bits,
+    uint zero_neg,
+    uint out_dt
+) {
+    if (nonfin_bits == 0u && lsi4_i64_is_zero(acc.acc)) {
+        return (zero_neg != 0u)
+            ? ((out_dt == LSI4_GPU_DTYPE_F32) ? 0x80000000u : 0x8000u)
+            : 0u;
+    }
+    return encode_sticky_i64_or_nonfin_to_dtype_int(acc, nonfin_bits, out_dt);
+}
+#endif // LSI4_GPU_VULKAN_SPLITK_EPILOGUE_COMMON_GLSL
+
+#if defined(LSI4_GPU_VULKAN_MOE_COMMON_GLSL) \
+    && defined(LSI4_GPU_VULKAN_SPLITK_EPILOGUE_COMMON_GLSL) \
+    && defined(LSI4_GPU_VULKAN_INLINE_OUTLIER_STRIP_GLSL)
+// Shared descriptor-reading wrapper for `moe_bf16_fast_coop.comp` and `moe_fp16_fast_coop.comp`
+// (`Core Rule 2`: single definition, `0` copy-paste duplication across `.comp` shaders).
+#define LSI4_DEFINE_FAST_MOE_STICKY_EPILOGUE_FNS() \
+void load_moe_fast_epilogue_aux_int( \
+    uint pbase, \
+    uint rm_local, \
+    uint row_global, \
+    uint act_row, \
+    uint K, \
+    uint act_dt, \
+    bool skip_csr, \
+    out bool row_has_csr, \
+    out StickyAccI64 csr_acc, \
+    out uint csr_nf, \
+    out uint csr_all_neg_zero, \
+    out bool has_row_sc, \
+    out uint row_sc_bits, \
+    out uint ps_sig32, \
+    out uint ps_ef, \
+    out bool unit_ps, \
+    out bool has_bias, \
+    out uint bias_bits \
+) { \
+    uint dtypes_pk = exp_table_buf.data[pbase + LSI4_VK_MOE_W_DTYPES_PK]; \
+    uint aux_flags = (dtypes_pk >> 24u) & 0xFFu; \
+    uint bias_dt = (dtypes_pk >> 8u) & 0xFFu; \
+    row_has_csr = false; \
+    csr_acc = sticky_acc_i64_zero(); \
+    csr_nf = 0u; \
+    csr_all_neg_zero = 1u; \
+    if (!skip_csr && (aux_flags & LSI4_VK_MOE_AUX_CSR) != 0u) { \
+        uint ro_lo = exp_table_buf.data[pbase + LSI4_VK_MOE_W_CSR_RO_LO]; \
+        uint ro_hi = exp_table_buf.data[pbase + LSI4_VK_MOE_W_CSR_RO_LO + 1u]; \
+        if (LSI4_MOE_REF_VALID(ro_lo, ro_hi)) { \
+            LSI4_MOE_REF_T ro_ref = LSI4_MOE_MAKE_REF(ro_lo, ro_hi); \
+            uint beg = LSI4_MOE_READ(ro_ref, row_global); \
+            uint end = LSI4_MOE_READ(ro_ref, row_global + 1u); \
+            if (beg < end) { \
+                row_has_csr = true; \
+                LSI4_MOE_REF_T ck_ref = LSI4_MOE_MAKE_REF( \
+                    exp_table_buf.data[pbase + LSI4_VK_MOE_W_CSR_CK_LO], \
+                    exp_table_buf.data[pbase + LSI4_VK_MOE_W_CSR_CK_LO + 1u] \
+                ); \
+                LSI4_MOE_REF_T cv_ref = LSI4_MOE_MAKE_REF( \
+                    exp_table_buf.data[pbase + LSI4_VK_MOE_W_CSR_CV_LO], \
+                    exp_table_buf.data[pbase + LSI4_VK_MOE_W_CSR_CV_LO + 1u] \
+                ); \
+                uint tok_base = act_row * K; \
+                for (uint it = beg; it < end; ++it) { \
+                    uint col = LSI4_MOE_READ(ck_ref, it); \
+                    if (col < K) { \
+                        uint wb = LSI4_MOE_READ(cv_ref, it); \
+                        uint xb = LSI4_LOAD_ACT_F32_BITS(act_buf.data, tok_base + col, act_dt); \
+                        csr_all_neg_zero &= ((wb ^ xb) >> 31u); \
+                        accum_csr_f32_bits_term_sticky_i64(wb, xb, csr_acc, csr_nf); \
+                    } \
+                } \
+            } \
+        } \
+    } \
+    has_row_sc = false; \
+    row_sc_bits = 0x3F800000u; \
+    if ((aux_flags & LSI4_VK_MOE_AUX_SCALE) != 0u) { \
+        uint sc_cfg = exp_table_buf.data[pbase + LSI4_VK_MOE_W_SCALE_CFG]; \
+        uint sc_mode = (sc_cfg >> 16u) & 0xFFu; \
+        uint sc_dt = sc_cfg & 0xFFu; \
+        if (sc_mode == LSI4_GPU_COMP_SCALE_PER_ROW) { \
+            uint sc_lo = exp_table_buf.data[pbase + LSI4_VK_MOE_W_SCALE_LO]; \
+            uint sc_hi = exp_table_buf.data[pbase + LSI4_VK_MOE_W_SCALE_LO + 1u]; \
+            if (LSI4_MOE_REF_VALID(sc_lo, sc_hi)) { \
+                LSI4_MOE_REF_T sc_ref = LSI4_MOE_MAKE_REF(sc_lo, sc_hi); \
+                row_sc_bits = LSI4_MOE_LOAD_AUX_F32_BITS(sc_ref, row_global, sc_dt); \
+                has_row_sc = (row_sc_bits != 0x3F800000u); \
+            } \
+        } \
+    } \
+    ps_sig32 = exp_table_buf.data[pbase + LSI4_VK_MOE_W_PS_SIG32]; \
+    ps_ef = exp_table_buf.data[pbase + LSI4_VK_MOE_W_PS_EXP_FLAGS]; \
+    unit_ps = (ps_sig32 == 0x80000000u) \
+        && (unpack_i16_from_lo16(ps_ef) == 1) \
+        && (((ps_ef >> 16u) & ~LSI4_POST_SCALE_FLAG_POW2) == 0u); \
+    has_bias = false; \
+    bias_bits = 0u; \
+    if ((aux_flags & LSI4_VK_MOE_AUX_BIAS) != 0u && bias_dt != 0u) { \
+        uint b_lo = exp_table_buf.data[pbase + LSI4_VK_MOE_W_BIAS_LO]; \
+        uint b_hi = exp_table_buf.data[pbase + LSI4_VK_MOE_W_BIAS_LO + 1u]; \
+        if (LSI4_MOE_REF_VALID(b_lo, b_hi)) { \
+            LSI4_MOE_REF_T b_ref = LSI4_MOE_MAKE_REF(b_lo, b_hi); \
+            bias_bits = LSI4_MOE_LOAD_AUX_F32_BITS(b_ref, rm_local, bias_dt); \
+            has_bias = true; \
+        } \
+    } \
+} \
+uint eval_moe_gate_up_sticky_epilogue_f32_bits( \
+    uint pbase, \
+    uint rm_local, \
+    uint row_global, \
+    uint act_row, \
+    uint K, \
+    uint act_dt, \
+    uint dot_bits, \
+    bool skip_csr, \
+    uint out_dtype_flags \
+) { \
+    bool row_has_csr, has_row_sc, unit_ps, has_bias; \
+    StickyAccI64 csr_acc; \
+    uint csr_nf, csr_all_neg_zero, row_sc_bits, ps_sig32, ps_ef, bias_bits; \
+    load_moe_fast_epilogue_aux_int( \
+        pbase, rm_local, row_global, act_row, K, act_dt, skip_csr, \
+        row_has_csr, csr_acc, csr_nf, csr_all_neg_zero, \
+        has_row_sc, row_sc_bits, ps_sig32, ps_ef, unit_ps, has_bias, bias_bits \
+    ); \
+    bool stage_rne = (out_dtype_flags & LSI4_VK_MOE_DTYPE_TORCH_STAGE_RNE) != 0u; \
+    uint stage_dt = stage_rne ? (out_dtype_flags & 0xFFu) : LSI4_GPU_DTYPE_F32; \
+    if (!row_has_csr && !has_row_sc && unit_ps && !has_bias) { \
+        return (stage_dt == LSI4_GPU_DTYPE_F32) \
+            ? dot_bits \
+            : round_f32_bits_to_dtype_f32_bits_int(dot_bits, stage_dt); \
+    } \
+    StickyAccI64 ep_acc; \
+    uint ep_nf, ep_zneg; \
+    eval_fast_moe_sticky_i64_epilogue_state_int( \
+        dot_bits, row_has_csr, csr_acc, csr_nf, csr_all_neg_zero, \
+        has_row_sc, row_sc_bits, ps_sig32, ps_ef, has_bias, bias_bits, \
+        ep_acc, ep_nf, ep_zneg \
+    ); \
+    uint enc = encode_moe_sticky_i64_state_to_dtype_int(ep_acc, ep_nf, ep_zneg, stage_dt); \
+    if (stage_dt == LSI4_GPU_DTYPE_F32) return enc; \
+    return (stage_dt == LSI4_GPU_DTYPE_F16) ? f16_to_f32_bits_int(enc) : bf16_to_f32_bits_int(enc); \
+} \
+void eval_and_store_moe_down_sticky_epilogue( \
+    uint pbase, \
+    uint r_slot, \
+    uint rm_local, \
+    uint row_global, \
+    uint act_row, \
+    uint K, \
+    uint act_dt, \
+    uint dot_bits, \
+    bool skip_csr, \
+    uint out_dim, \
+    uint out_dt, \
+    bool direct_y \
+) { \
+    bool row_has_csr, has_row_sc, unit_ps, has_bias; \
+    StickyAccI64 csr_acc; \
+    uint csr_nf, csr_all_neg_zero, row_sc_bits, ps_sig32, ps_ef, bias_bits; \
+    load_moe_fast_epilogue_aux_int( \
+        pbase, rm_local, row_global, act_row, K, act_dt, skip_csr, \
+        row_has_csr, csr_acc, csr_nf, csr_all_neg_zero, \
+        has_row_sc, row_sc_bits, ps_sig32, ps_ef, unit_ps, has_bias, bias_bits \
+    ); \
+    bool is_trivial = !row_has_csr && !has_row_sc && unit_ps && !has_bias; \
+    if (direct_y) { \
+        uint enc; \
+        if (is_trivial) { \
+            enc = (out_dt == LSI4_GPU_DTYPE_F32) \
+                ? dot_bits \
+                : ((out_dt == LSI4_GPU_DTYPE_F16) \
+                    ? f32_bits_to_f16_rne_int(dot_bits) \
+                    : f32_bits_to_bf16_rne_int(dot_bits)); \
+        } else { \
+            StickyAccI64 ep_acc; \
+            uint ep_nf, ep_zneg; \
+            eval_fast_moe_sticky_i64_epilogue_state_int( \
+                dot_bits, row_has_csr, csr_acc, csr_nf, csr_all_neg_zero, \
+                has_row_sc, row_sc_bits, ps_sig32, ps_ef, has_bias, bias_bits, \
+                ep_acc, ep_nf, ep_zneg \
+            ); \
+            enc = encode_moe_sticky_i64_state_to_dtype_int(ep_acc, ep_nf, ep_zneg, out_dt); \
+        } \
+        uint out_idx = r_slot * out_dim + rm_local; \
+        if (out_dt == LSI4_GPU_DTYPE_F32) { \
+            out_buf.data[out_idx] = enc; \
+        } else { \
+            LSI4_ATOMIC_STORE_U16_SLOT(out_buf.data, out_idx, enc); \
+        } \
+        return; \
+    } \
+    StickyAccI64 s64; \
+    uint nonfin; \
+    if (is_trivial) { \
+        uint fmag = dot_bits & 0x7FFFFFFFu; \
+        nonfin = (fmag >= 0x7F800000u) ? dot_bits : 0u; \
+        s64 = (nonfin != 0u) ? sticky_acc_i64_zero() : unpack_ieee_f32_bits_to_sticky_i64(dot_bits); \
+    } else { \
+        uint ep_zneg; \
+        eval_fast_moe_sticky_i64_epilogue_state_int( \
+            dot_bits, row_has_csr, csr_acc, csr_nf, csr_all_neg_zero, \
+            has_row_sc, row_sc_bits, ps_sig32, ps_ef, has_bias, bias_bits, \
+            s64, nonfin, ep_zneg \
+        ); \
+    } \
+    StickySplitKPartI64 pt = sticky_part_i64_pack(s64, nonfin); \
+    uint dst = (r_slot * out_dim + rm_local) * 4u; \
+    out_buf.data[dst + 0u] = pt.acc_lo; \
+    out_buf.data[dst + 1u] = pt.acc_hi; \
+    out_buf.data[dst + 2u] = uint(pt.exp2); \
+    out_buf.data[dst + 3u] = pt.nonfin_bits; \
+}
+#endif
+
+#endif // LSI4_GPU_VULKAN_PACKED_FLOAT_UNPACK_GLSL

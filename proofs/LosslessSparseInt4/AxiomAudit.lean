@@ -1,0 +1,522 @@
+/-
+SPDX-License-Identifier: Apache-2.0
+Copyright (c) 2026 BitLock Maintainers & Contributors
+-/
+/-
+  LosslessSparseInt4.AxiomAudit
+  =============================
+  Comprehensive `#print axioms` audit over ALL `432` exported theorems (`112` Primary + `320` Supporting)
+  across all nine `LosslessSparseInt4` proof modules (`DyadicOctaveBijection`,
+  `Sparse2of4AndCoalescing`, `EntropyAndAmortization`, `ExactFunnelAndDirectLayout`,
+  `Hadamard64AndResidualPeeling`, `ZeroDivergenceExpDeltaAndFunnel`,
+  `DirectMatrixCoreAndSuperacc`, `Rdna4RuntimeAndSubformats` unifying
+  `Rdna4PackedFloatUnpack`, `Rdna4SubformatsAndFunnel`, `Rdna4VdotAndFloatTrees`,
+  and `Rdna4ConvIm2colEquivalence`, and `VulkanPortableRuntime`),
+  certifying `0` `sorryAx`, `0` custom `axiom` declarations, `0` compiler-trusted tactics,
+  and `0` kernel-bypass options.
+
+  Allowed standard Lean `4.35.0` foundational axioms ONLY:
+  subset of `{propext, Classical.choice, Quot.sound}`.
+
+  Used by:
+    - `LosslessSparseInt4` root library and `proofs/BUILD_AND_AXIOM_LOG.txt`
+
+  Calls:
+    - `LosslessSparseInt4.DyadicOctaveBijection`
+    - `LosslessSparseInt4.Sparse2of4AndCoalescing`
+    - `LosslessSparseInt4.EntropyAndAmortization`
+    - `LosslessSparseInt4.ExactFunnelAndDirectLayout`
+    - `LosslessSparseInt4.Hadamard64AndResidualPeeling`
+    - `LosslessSparseInt4.ZeroDivergenceExpDeltaAndFunnel`
+    - `LosslessSparseInt4.DirectMatrixCoreAndSuperacc`
+    - `LosslessSparseInt4.Rdna4RuntimeAndSubformats`
+    - `LosslessSparseInt4.VulkanPortableRuntime`
+-/
+
+import LosslessSparseInt4.DyadicOctaveBijection
+import LosslessSparseInt4.Sparse2of4AndCoalescing
+import LosslessSparseInt4.EntropyAndAmortization
+import LosslessSparseInt4.ExactFunnelAndDirectLayout
+import LosslessSparseInt4.Hadamard64AndResidualPeeling
+import LosslessSparseInt4.ZeroDivergenceExpDeltaAndFunnel
+import LosslessSparseInt4.DirectMatrixCoreAndSuperacc
+import LosslessSparseInt4.Rdna4RuntimeAndSubformats
+import LosslessSparseInt4.VulkanPortableRuntime
+
+/-! ## 1. Primary Deliverable Theorems (`SPEC.md` & `lsi4` v0.3 Contracts) -/
+
+-- Module 1: `LosslessSparseInt4.DyadicOctaveBijection` (17 Primary)
+#print axioms LosslessSparseInt4.baost4_canonical_formats_wellFormed
+#print axioms LosslessSparseInt4.packFloatBits_extract_bijection
+#print axioms LosslessSparseInt4.baost4_three_way_partition
+#print axioms LosslessSparseInt4.clz32_eq_msb_scan
+#print axioms LosslessSparseInt4.octave_bands_pairwise_disjoint
+#print axioms LosslessSparseInt4.clz_octave_recovery_bijection
+#print axioms LosslessSparseInt4.baost4_universal_full_domain_roundtrip
+#print axioms LosslessSparseInt4.nibble_slice_soundness_and_zero_alignment
+#print axioms LosslessSparseInt4.octave_block16_strict_termination
+#print axioms LosslessSparseInt4.nvfp4_dual_int4_bijection
+#print axioms LosslessSparseInt4.amdgcn_perm_07060302_pack_unpack_exact
+#print axioms LosslessSparseInt4.bf16_all_65536_bitpatterns_roundtrip_native
+#print axioms LosslessSparseInt4.f16_all_65536_bitpatterns_roundtrip_native
+#print axioms LosslessSparseInt4.f8e4m3_all_256_bitpatterns_roundtrip_native
+#print axioms LosslessSparseInt4.f8e5m2_all_256_bitpatterns_roundtrip_native
+#print axioms LosslessSparseInt4.f32_all_2pow32_bitpatterns_roundtrip
+#print axioms LosslessSparseInt4.baost4_f64_full_domain_roundtrip
+
+-- Module 2: `LosslessSparseInt4.Sparse2of4AndCoalescing` (4 Primary)
+#print axioms LosslessSparseInt4.lut_00ED9C84_bijection
+#print axioms LosslessSparseInt4.quad_3mode_2of4_decomposition_exact
+#print axioms LosslessSparseInt4.cdna_int8_carry_rippled_coalescing_exact
+#print axioms LosslessSparseInt4.rdna4_swmmac_eq_cdna_smfmac_quad_dot
+
+-- Module 3: `LosslessSparseInt4.EntropyAndAmortization` (4 Primary)
+#print axioms LosslessSparseInt4.fin_pigeonhole
+#print axioms LosslessSparseInt4.universal_fixed_length_compression_impossible
+#print axioms LosslessSparseInt4.baost4_bit_budget_and_lossless_reduction
+#print axioms LosslessSparseInt4.sparse_tops_amortization_law
+
+-- Module 4: `LosslessSparseInt4.ExactFunnelAndDirectLayout` (16 Primary)
+#print axioms LosslessSparseInt4.tpos4_centered_pass1_disjoint_bijection
+#print axioms LosslessSparseInt4.tpos4_dual_int4_vram_split_bijection
+#print axioms LosslessSparseInt4.nvfp4_inreg_lut_bijection
+#print axioms LosslessSparseInt4.vecDot_eq_of_pointwise
+#print axioms LosslessSparseInt4.signed_zero_dot_outcome_invariance
+#print axioms LosslessSparseInt4.vecDot_add_left
+#print axioms LosslessSparseInt4.vecDot_add_right
+#print axioms LosslessSparseInt4.vecSumSq_nonneg
+#print axioms LosslessSparseInt4.vecDot_eq_zero_of_vecSumSq_eq_zero
+#print axioms LosslessSparseInt4.bilinear_quant_error_triangle_bound
+#print axioms LosslessSparseInt4.argmaxFrom_spec
+#print axioms LosslessSparseInt4.argmaxCanonical_unique
+#print axioms LosslessSparseInt4.exact_funnel_zero_greedy_divergence
+#print axioms LosslessSparseInt4.zero_decompression_optimal_dispatch_cap_and_savings
+#print axioms LosslessSparseInt4.nvfp4_qb_active_iff_top2_mag
+#print axioms LosslessSparseInt4.tops_cascade_tier_hierarchy_and_exact_peeling
+
+-- Module 5: `LosslessSparseInt4.Hadamard64AndResidualPeeling` (25 Primary v0.3 & Core Rule 13 Guarantees)
+#print axioms LosslessSparseInt4.WalshHadamard64_Isometry
+#print axioms LosslessSparseInt4.WalshHadamard64_Involution
+#print axioms LosslessSparseInt4.h64_int32_pipeline_nonOverflow_18oct
+#print axioms LosslessSparseInt4.natural_t0_zero_norm_and_ops
+#print axioms LosslessSparseInt4.natural_t1_sparse2of4_preserves_dot_pre_h64
+#print axioms LosslessSparseInt4.h64_canonical_sparse_densification
+#print axioms LosslessSparseInt4.rdna4_roofline_hierarchy_monotonic
+#print axioms LosslessSparseInt4.residual_peeling_exact_reconstruction
+#print axioms LosslessSparseInt4.residual_peeling_spatial_dot_additivity
+#print axioms LosslessSparseInt4.residual_peeling_hadamard_dot_additivity
+#print axioms LosslessSparseInt4.multi_tier_cascade_peeling_exact
+#print axioms LosslessSparseInt4.disabled_dtype_filter_soundness
+#print axioms LosslessSparseInt4.fine_slice_2of4_16x_distortion_cut
+#print axioms LosslessSparseInt4.fp8_compact_octave_pack_exact
+#print axioms LosslessSparseInt4.decoded_scale_residual_exactness
+#print axioms LosslessSparseInt4.decoded_scale_inner_product_exactness
+#print axioms LosslessSparseInt4.scale_drift_elimination_guarantee
+#print axioms LosslessSparseInt4.ue4m3_subnormal_0x3B3B3B00_exact
+#print axioms LosslessSparseInt4.t4_three_dual_int4_codecs_exact
+#print axioms LosslessSparseInt4.signed_coarse_s4_2of4_peel_bijection_exact
+#print axioms LosslessSparseInt4.e8m0_complement_254_exact
+#print axioms LosslessSparseInt4.bounded_memory_stored_le_native
+#print axioms LosslessSparseInt4.bounded_memory_strict_reduction_or_passthrough
+#print axioms LosslessSparseInt4.cascade_passthrough_fallback_guarantee
+#print axioms LosslessSparseInt4.tile_aligned_chunk_budget_bound
+
+-- Module 6: `LosslessSparseInt4.ZeroDivergenceExpDeltaAndFunnel` (10 Primary Zero-Divergence Guarantees)
+#print axioms LosslessSparseInt4.expDelta_canonical_formats_wellFormed
+#print axioms LosslessSparseInt4.exp_delta_coded_lane_bit_exact_bijection
+#print axioms LosslessSparseInt4.exp_delta_single_plane_block64_exact
+#print axioms LosslessSparseInt4.two_plane_split_bitwise_or_exact
+#print axioms LosslessSparseInt4.two_plane_block64_full_domain_exact
+#print axioms LosslessSparseInt4.two_plane_midpoint_plane_a_error_bound
+#print axioms LosslessSparseInt4.upward_rounded_row_envelope_zero_false_negatives
+#print axioms LosslessSparseInt4.BF16_NearestEven_HalfULP_Absorption
+#print axioms LosslessSparseInt4.Dynamic_ExponentSkip_HalfULP_BF16_Absorption_Exact
+#print axioms LosslessSparseInt4.zero_loss_tolerance_invariant_zero_divergence
+
+-- Module 7: `LosslessSparseInt4.DirectMatrixCoreAndSuperacc` (5 Primary Phase 3F-A & 3F-B Guarantees)
+#print axioms LosslessSparseInt4.subfmt20_eight_octave_mixed_radix_and_fine_zero_exact
+#print axioms LosslessSparseInt4.subfmt21_byte_sm_nib_sh_bijection_exact
+#print axioms LosslessSparseInt4.sticky_i64_dtype_matched_rne_exact
+#print axioms LosslessSparseInt4.sticky_lsb_superacc_rne_exact
+#print axioms LosslessSparseInt4.vnni_unsigned_bias_hoist_12_8_128_exact
+
+-- Module 8: `LosslessSparseInt4.Rdna4RuntimeAndSubformats` (20 Primary Phase 6.05, Phase 6.5 Conv & Core Rule 13 RDNA 4 Runtime & Subformat Guarantees)
+#print axioms LosslessSparseInt4.rdna4_swar_packed_bf16_pair_unpack_exact
+#print axioms LosslessSparseInt4.rdna4_swar_packed_fp16_pair_unpack_exact
+#print axioms LosslessSparseInt4.rdna4_subnormal_row_prescale_and_fp16_bias91_exact
+#print axioms LosslessSparseInt4.rdna4_f32_bits_to_bf16_rne_exact
+#print axioms LosslessSparseInt4.eight_octave_de3_tile_bijection_and_byte_bounds
+#print axioms LosslessSparseInt4.fp16_twelve_octave_code14_bijection_exact
+#print axioms LosslessSparseInt4.funnel_int8_clz_variable_residual_and_u8_block_tail_exact
+#print axioms LosslessSparseInt4.funnel_multidtype_plane_a_and_fp64_lpb7_exact
+#print axioms LosslessSparseInt4.bf16_act_prequant_weight_product_fits_fp32_exact
+#print axioms LosslessSparseInt4.noncontracted_pairwise_tree_schedule_deterministic_exact
+#print axioms LosslessSparseInt4.rdna4_wave32_vdot_permlanex16_eq_wmma_col0_exact
+#print axioms LosslessSparseInt4.moe_stage_bf16_rne_and_self_resetting_counter_exact
+#print axioms LosslessSparseInt4.Rdna4VdotAndFloatTrees.rdna4_halfwave_8col_vdot_eq_masked_wmma_col0
+#print axioms LosslessSparseInt4.Rdna4VdotAndFloatTrees.p8_seq32_w4seq_schedule_deterministic_exact
+#print axioms LosslessSparseInt4.rdna4_cyclic_staggeru_prewmma_csr_and_moe_fp32_combine_exact
+#print axioms LosslessSparseInt4.rdna4_sticky_acc_i32_no_overflow_and_single_final_rne_exact
+#print axioms LosslessSparseInt4.divmod_u32_mul_hi_one_step_exact
+#print axioms LosslessSparseInt4.bv32_divmod_mul_hi_one_step_exact
+#print axioms LosslessSparseInt4.conv3d_im2col_gemm_transpose_exact_equivalence
+#print axioms LosslessSparseInt4.conv3d_patch_embed_non_overlapping_in_bounds
+
+-- Module 9: `LosslessSparseInt4.VulkanPortableRuntime` (11 Primary Phase V.0, Phase V.58 & Core Rule 13 Vulkan 1.3+ / SPIR-V 1.6 Guarantees)
+#print axioms LosslessSparseInt4.vulkan_subgroup_reduce_agnostic_exact
+#print axioms LosslessSparseInt4.vulkan_coopmat_mnk_tiling_bijection
+#print axioms LosslessSparseInt4.vulkan_uvec2_emulated_i64_sticky_exact
+#print axioms LosslessSparseInt4.vulkan_opsdot_eq_vdot4_exact
+#print axioms LosslessSparseInt4.vulkan_umulextended_divmod_exact
+#print axioms LosslessSparseInt4.vulkan_reusable_cmdbuf_counter_reset_exact
+#print axioms LosslessSparseInt4.vulkan_sticky_i64_and_u128_merge_no_overflow_exact
+#print axioms LosslessSparseInt4.vulkan_fp16_two_window_csr_i64_exact
+#print axioms LosslessSparseInt4.vulkan_bf16_fp16_gidx_single_i64_mul_exact
+#print axioms LosslessSparseInt4.VulkanPortableRuntime.vulkan_gidx_8col_bounded_span_i64_sum_exact
+#print axioms LosslessSparseInt4.vulkan_nvfp4_swar_qb_ballot_skip_exact
+
+/-! ## 2. Supporting Exported Lemmas & Helper Theorems (Complete Library Coverage) -/
+
+-- Supporting theorems in `LosslessSparseInt4.DyadicOctaveBijection` (36)
+#print axioms LosslessSparseInt4.shiftLeft_or_eq_mul_add
+#print axioms LosslessSparseInt4.forall_bitvec8_of_nibbles
+#print axioms LosslessSparseInt4.forall_bitvec8_of_fin
+#print axioms LosslessSparseInt4.forall_bitvec16_of_fin
+#print axioms LosslessSparseInt4.packFloatBits_eq_shift_or
+#print axioms LosslessSparseInt4.bitLen_eq_of_two_pow_range
+#print axioms LosslessSparseInt4.bitLen_le_of_lt_two_pow
+#print axioms LosslessSparseInt4.lowNibblePlaceSum_shift
+#print axioms LosslessSparseInt4.lowNibblePlaceSum_congr
+#print axioms LosslessSparseInt4.lowNibblePlaceSum_lt
+#print axioms LosslessSparseInt4.lowNibblePlaceSum_eq_zero_iff
+#print axioms LosslessSparseInt4.lowNibblePlaceSum_digits_bijection
+#print axioms LosslessSparseInt4.sixteen_pow_pred_mul_eight
+#print axioms LosslessSparseInt4.countActive_le_bound
+#print axioms LosslessSparseInt4.countActive_mono
+#print axioms LosslessSparseInt4.countActive_strict_lt
+#print axioms LosslessSparseInt4.maxActiveExp_ge
+#print axioms LosslessSparseInt4.countActive_zero_imp_all_false
+#print axioms LosslessSparseInt4.maxActiveExp_attained
+#print axioms LosslessSparseInt4.and_ffff0000_toNat
+#print axioms LosslessSparseInt4.byte_step_lt
+#print axioms LosslessSparseInt4.compose_four_bytes_toNat
+#print axioms LosslessSparseInt4.getByte32_0_toNat
+#print axioms LosslessSparseInt4.getByte32_1_toNat
+#print axioms LosslessSparseInt4.getByte32_2_toNat
+#print axioms LosslessSparseInt4.getByte32_3_toNat
+#print axioms LosslessSparseInt4.pack_upper_halves_bytes_arith
+#print axioms LosslessSparseInt4.unpack_bytes_arith
+#print axioms LosslessSparseInt4.vPermB32_07060302_toNat
+#print axioms LosslessSparseInt4.vPermB32_unpack_selectors_toNat
+#print axioms LosslessSparseInt4.list_all_range_lt_16
+#print axioms LosslessSparseInt4.int_le_of_natAbs_le
+#print axioms LosslessSparseInt4.baost4ExecCheckDelta_true
+#print axioms LosslessSparseInt4.baost4ExecCheckAllOctaves_true
+#print axioms LosslessSparseInt4.fmtF64_wellFormed64
+#print axioms LosslessSparseInt4.clz64_octave_recovery_bijection
+
+-- Supporting theorems in `LosslessSparseInt4.Sparse2of4AndCoalescing` (4)
+#print axioms LosslessSparseInt4.bytePlaceSum_shift
+#print axioms LosslessSparseInt4.coalesce_step_exact
+#print axioms LosslessSparseInt4.swmmacLowQuadAccum_eq_dense
+#print axioms LosslessSparseInt4.cdnaSmfmacQuadEval_eq_bytePlaceSum
+
+-- Supporting theorems in `LosslessSparseInt4.EntropyAndAmortization` (6)
+#print axioms LosslessSparseInt4.findFinCollision_none
+#print axioms LosslessSparseInt4.punctureFin_injective
+#print axioms LosslessSparseInt4.two_pow_strict_mono
+#print axioms LosslessSparseInt4.shorterCodewordCount_eq
+#print axioms LosslessSparseInt4.quadModePayloadBits_closed_form
+#print axioms LosslessSparseInt4.baost4SinglePassBits_eq
+
+-- Supporting theorems in `LosslessSparseInt4.ExactFunnelAndDirectLayout` (2)
+#print axioms LosslessSparseInt4.int_sq_nonneg
+#print axioms LosslessSparseInt4.vecDot_cauchy_schwarz_int
+
+-- Supporting theorems in `LosslessSparseInt4.Hadamard64AndResidualPeeling` (23)
+#print axioms LosslessSparseInt4.pow2_succ_add
+#print axioms LosslessSparseInt4.finSum_cast_eq
+#print axioms LosslessSparseInt4.finSum_congr
+#print axioms LosslessSparseInt4.finSum_add
+#print axioms LosslessSparseInt4.finSum_sub
+#print axioms LosslessSparseInt4.finSum_mul_left
+#print axioms LosslessSparseInt4.finSum_zero
+#print axioms LosslessSparseInt4.dot64_add_left
+#print axioms LosslessSparseInt4.dot64_add_right
+#print axioms LosslessSparseInt4.dot64_smul_left
+#print axioms LosslessSparseInt4.dot64_sub_right
+#print axioms LosslessSparseInt4.finSum_split_add
+#print axioms LosslessSparseInt4.finSum_split_pow2
+#print axioms LosslessSparseInt4.fwht_zero
+#print axioms LosslessSparseInt4.fwht_add
+#print axioms LosslessSparseInt4.fwht_sub
+#print axioms LosslessSparseInt4.fwht_mul_left
+#print axioms LosslessSparseInt4.butterfly_dot_step
+#print axioms LosslessSparseInt4.fwht_isometry
+#print axioms LosslessSparseInt4.bv32_add_sub_toInt_exact
+#print axioms LosslessSparseInt4.fwhtBv32_stage_nonOverflow_and_exact
+#print axioms LosslessSparseInt4.fwht_one_hot_zero
+#print axioms LosslessSparseInt4.block64QuadDotSum_eq_finSum
+
+-- Supporting theorems in `LosslessSparseInt4.ZeroDivergenceExpDeltaAndFunnel` (4)
+#print axioms LosslessSparseInt4.expDeltaPackCode_eq_packFloatBits
+#print axioms LosslessSparseInt4.shiftLeft_and_lt_eq_zero
+#print axioms LosslessSparseInt4.fp32ToBf16RneBits_eq_rneGridIndex
+#print axioms LosslessSparseInt4.rneGridIndex_multiple_step
+
+-- Supporting theorems in `LosslessSparseInt4.DirectMatrixCoreAndSuperacc` (40)
+#print axioms LosslessSparseInt4.int_ediv_emod_of_eq
+#print axioms LosslessSparseInt4.nat_or_one_eq
+#print axioms LosslessSparseInt4.subfmt20_mixed_radix_bijection
+#print axioms LosslessSparseInt4.subfmt20_octave_clz_roundtrip_and_scale
+#print axioms LosslessSparseInt4.subfmt20PackSparseQuadLo4_spec
+#print axioms LosslessSparseInt4.subfmt21_sm_byte_bijection
+#print axioms LosslessSparseInt4.stickyShr_eq_div_two_pow_succ
+#print axioms LosslessSparseInt4.stickyShrNat_eq_stickyShr
+#print axioms LosslessSparseInt4.stickyShr_comp
+#print axioms LosslessSparseInt4.rneGridIndex_stickyShr_exact
+#print axioms LosslessSparseInt4.stickyShr_window_bound
+#print axioms LosslessSparseInt4.exactChunkSum_append
+#print axioms LosslessSparseInt4.exactSplitKSum_eq_flatten
+#print axioms LosslessSparseInt4.stickyShr_add_aligned_exact
+#print axioms LosslessSparseInt4.superacc_foldl_invariant
+#print axioms LosslessSparseInt4.mergeSubwindowTail_eq_stickyShr
+#print axioms LosslessSparseInt4.u128StickyShrPair_exact
+#print axioms LosslessSparseInt4.byte_nibble_pack_unpack_bijection
+#print axioms LosslessSparseInt4.vnni_nvfp4_plus12_lut_bijection
+#print axioms LosslessSparseInt4.vnni_int4_xor8_bijection
+#print axioms LosslessSparseInt4.vnni_int8_xor128_bijection
+#print axioms LosslessSparseInt4.vnni_bias_hoist_finSum_exact
+#print axioms LosslessSparseInt4.vnni_bias_hoist_vecDot_exact
+#print axioms LosslessSparseInt4.finSum_quad_group
+#print axioms LosslessSparseInt4.vpdpbusdZmm64_sum_eq_dot64
+#print axioms LosslessSparseInt4.vnni_multi_block_xsum_hoist_exact
+#print axioms LosslessSparseInt4.finSum_update_diff
+#print axioms LosslessSparseInt4.finSum_perm_bijection
+#print axioms LosslessSparseInt4.vnni_eo128_lane_perm_exact
+#print axioms LosslessSparseInt4.vnni_u8_u8_xor128_hoist_exact
+#print axioms LosslessSparseInt4.vnni_multilimb_horner_bfp16_bfp24_exact
+#print axioms LosslessSparseInt4.finSum_bounds
+#print axioms LosslessSparseInt4.bv32OfSigned_toInt_exact
+#print axioms LosslessSparseInt4.bv64OfSigned_toInt_exact
+#print axioms LosslessSparseInt4.bv32_add_sub_of_result_bounds
+#print axioms LosslessSparseInt4.bv64_add_sub_of_result_bounds
+#print axioms LosslessSparseInt4.bv32_mul_bias_toInt_exact
+#print axioms LosslessSparseInt4.finSumBv32_toInt_exact
+#print axioms LosslessSparseInt4.finSumBv64_toInt_exact
+#print axioms LosslessSparseInt4.vnni_i32_accumulator_nonOverflow_exact
+
+-- Supporting theorems in `LosslessSparseInt4.Rdna4PackedFloatUnpack` (17)
+#print axioms LosslessSparseInt4.Rdna4PackedFloatUnpack.swarPair_lt
+#print axioms LosslessSparseInt4.Rdna4PackedFloatUnpack.swarPair_mod_div
+#print axioms LosslessSparseInt4.Rdna4PackedFloatUnpack.swarPair_testBit
+#print axioms LosslessSparseInt4.Rdna4PackedFloatUnpack.swarPair_and
+#print axioms LosslessSparseInt4.Rdna4PackedFloatUnpack.swarPair_or
+#print axioms LosslessSparseInt4.Rdna4PackedFloatUnpack.swarPair_shl
+#print axioms LosslessSparseInt4.Rdna4PackedFloatUnpack.swar_guard_exp_sub_exact
+#print axioms LosslessSparseInt4.Rdna4PackedFloatUnpack.readPackedByteFromPair_lt
+#print axioms LosslessSparseInt4.Rdna4PackedFloatUnpack.vPermB32_unpack_byte_pair
+#print axioms LosslessSparseInt4.Rdna4PackedFloatUnpack.bv32_shr_and_pow_eq
+#print axioms LosslessSparseInt4.Rdna4PackedFloatUnpack.swarPair_lo_eq_zero_iff
+#print axioms LosslessSparseInt4.Rdna4PackedFloatUnpack.swarPair_hi_eq_zero_iff
+#print axioms LosslessSparseInt4.Rdna4PackedFloatUnpack.exists_pow_range_of_pos
+#print axioms LosslessSparseInt4.Rdna4PackedFloatUnpack.bitLen_or_one
+#print axioms LosslessSparseInt4.Rdna4PackedFloatUnpack.clz32_subnormal_prescale_exact
+#print axioms LosslessSparseInt4.Rdna4PackedFloatUnpack.subfmt21PackSm_and_128_shl8
+#print axioms LosslessSparseInt4.Rdna4PackedFloatUnpack.rneGridIndex_neg
+
+-- Supporting theorems in `LosslessSparseInt4.Rdna4SubformatsAndFunnel` (14)
+#print axioms LosslessSparseInt4.Rdna4SubformatsAndFunnel.clz32_of_two_pow_range
+#print axioms LosslessSparseInt4.Rdna4SubformatsAndFunnel.packTwoFields_bijection
+#print axioms LosslessSparseInt4.Rdna4SubformatsAndFunnel.eight_octave_canonical_formats_valid
+#print axioms LosslessSparseInt4.Rdna4SubformatsAndFunnel.eight_octave_tile_byte_bounds_exact
+#print axioms LosslessSparseInt4.Rdna4SubformatsAndFunnel.packEightOctaveSmDeSplit_bijection
+#print axioms LosslessSparseInt4.Rdna4SubformatsAndFunnel.packEightOctaveFp16Slices_bijection
+#print axioms LosslessSparseInt4.Rdna4SubformatsAndFunnel.packEightOctaveFp32Slices_bijection
+#print axioms LosslessSparseInt4.Rdna4SubformatsAndFunnel.eight_octave_swar_guard_exp_exact
+#print axioms LosslessSparseInt4.Rdna4SubformatsAndFunnel.fp16Code14_slice_bijection
+#print axioms LosslessSparseInt4.Rdna4SubformatsAndFunnel.bitLen_or_one_eq
+#print axioms LosslessSparseInt4.Rdna4SubformatsAndFunnel.funnel_canonical_formats_valid
+#print axioms LosslessSparseInt4.Rdna4SubformatsAndFunnel.funnel_gen_canonical_formats_valid
+#print axioms LosslessSparseInt4.Rdna4SubformatsAndFunnel.bv64OfSigned_mul_eq
+#print axioms LosslessSparseInt4.Rdna4SubformatsAndFunnel.mulU64U64ToU128_exact
+
+-- Supporting theorems in `LosslessSparseInt4.Rdna4VdotAndFloatTrees` (122)
+#print axioms LosslessSparseInt4.Rdna4VdotAndFloatTrees.bitLen_upper_lt_two_pow
+#print axioms LosslessSparseInt4.Rdna4VdotAndFloatTrees.encodeExactFp32FromInt_exact
+#print axioms LosslessSparseInt4.Rdna4VdotAndFloatTrees.fp32_24bit_endpoint_exact
+#print axioms LosslessSparseInt4.Rdna4VdotAndFloatTrees.dotN_natAbs_bound
+#print axioms LosslessSparseInt4.Rdna4VdotAndFloatTrees.pairwiseHalvingStep_length
+#print axioms LosslessSparseInt4.Rdna4VdotAndFloatTrees.listGetOr_append_left
+#print axioms LosslessSparseInt4.Rdna4VdotAndFloatTrees.listGetOr_append_singleton_at
+#print axioms LosslessSparseInt4.Rdna4VdotAndFloatTrees.ldsSequentialPassStep_unwritten_ge
+#print axioms LosslessSparseInt4.Rdna4VdotAndFloatTrees.ldsSequentialPassStep_eq_pairwise_idx
+#print axioms LosslessSparseInt4.Rdna4VdotAndFloatTrees.listGetOr_pairwiseHalvingStep_exact
+#print axioms LosslessSparseInt4.Rdna4VdotAndFloatTrees.ldsAlltreeGpuLoop_eq_reduceAllTree
+#print axioms LosslessSparseInt4.Rdna4VdotAndFloatTrees.gpuWriteBatchLdsGo_spec
+#print axioms LosslessSparseInt4.Rdna4VdotAndFloatTrees.gpuWriteBatchLds_eq_on_range
+#print axioms LosslessSparseInt4.Rdna4VdotAndFloatTrees.splitIntoGroupsOf_length_le_div_ceil
+#print axioms LosslessSparseInt4.Rdna4VdotAndFloatTrees.b64Seq4AlltreeGpuExec_eq_ref
+#print axioms LosslessSparseInt4.Rdna4VdotAndFloatTrees.b64256W8TreeQuadLoop_eq_quadTree4
+#print axioms LosslessSparseInt4.Rdna4VdotAndFloatTrees.waveLoop_eq_foldl1OrZero
+#print axioms LosslessSparseInt4.Rdna4VdotAndFloatTrees.b64256W8TreeGpuExec_eq_ref
+#print axioms LosslessSparseInt4.Rdna4VdotAndFloatTrees.wave32Half_wave32Lane
+#print axioms LosslessSparseInt4.Rdna4VdotAndFloatTrees.wave32Row_wave32Lane
+#print axioms LosslessSparseInt4.Rdna4VdotAndFloatTrees.permlanex16_0x76543210_0xFEDCBA98_exact
+#print axioms LosslessSparseInt4.Rdna4VdotAndFloatTrees.nat_or_comm
+#print axioms LosslessSparseInt4.Rdna4VdotAndFloatTrees.nat_or_assoc
+#print axioms LosslessSparseInt4.Rdna4VdotAndFloatTrees.nat_or_shiftLeft_dist
+#print axioms LosslessSparseInt4.Rdna4VdotAndFloatTrees.nat_shiftLeft_add
+#print axioms LosslessSparseInt4.Rdna4VdotAndFloatTrees.nat_or_shiftLeft8_eq_add_mul
+#print axioms LosslessSparseInt4.Rdna4VdotAndFloatTrees.pack4BytesToU32_toNat
+#print axioms LosslessSparseInt4.Rdna4VdotAndFloatTrees.unpackByteSigned_pack4
+#print axioms LosslessSparseInt4.Rdna4VdotAndFloatTrees.unpackNibbleSigned_pack8
+#print axioms LosslessSparseInt4.Rdna4VdotAndFloatTrees.bv32OfSigned_add
+#print axioms LosslessSparseInt4.Rdna4VdotAndFloatTrees.dot16_eq_sum_halves
+#print axioms LosslessSparseInt4.Rdna4VdotAndFloatTrees.dot16_eq_sum_octs
+#print axioms LosslessSparseInt4.Rdna4VdotAndFloatTrees.roundF32BitsToBf16U16_finite_eq_fp32ToBf16RneBits
+#print axioms LosslessSparseInt4.Rdna4VdotAndFloatTrees.shiftRight_or_eq
+#print axioms LosslessSparseInt4.Rdna4VdotAndFloatTrees.and_or_distrib_right
+#print axioms LosslessSparseInt4.Rdna4VdotAndFloatTrees.and_assoc_eq
+#print axioms LosslessSparseInt4.Rdna4VdotAndFloatTrees.or_and_self_right
+#print axioms LosslessSparseInt4.Rdna4VdotAndFloatTrees.or_eq_left_of_and_eq_right
+#print axioms LosslessSparseInt4.Rdna4VdotAndFloatTrees.roundF32BitsToBf16U16_lt_65536
+#print axioms LosslessSparseInt4.Rdna4VdotAndFloatTrees.roundF32BitsToBf16F32Bits_eq_shiftLeft
+#print axioms LosslessSparseInt4.Rdna4VdotAndFloatTrees.roundF32BitsToBf16F32Bits_shiftRight16
+#print axioms LosslessSparseInt4.Rdna4VdotAndFloatTrees.shiftLeft16_and_7fffffff
+#print axioms LosslessSparseInt4.Rdna4VdotAndFloatTrees.roundF32BitsToBf16U16_idempotent_bf16
+#print axioms LosslessSparseInt4.Rdna4VdotAndFloatTrees.roundF32BitsToBf16U16_idempotent_all_bf16
+#print axioms LosslessSparseInt4.Rdna4VdotAndFloatTrees.roundF32BitsToBf16_nonNan_of_nonNan
+#print axioms LosslessSparseInt4.Rdna4VdotAndFloatTrees.roundF32BitsToBf16_zero_of_zero
+#print axioms LosslessSparseInt4.Rdna4VdotAndFloatTrees.roundF32BitsToBf16_nan_of_nan
+#print axioms LosslessSparseInt4.Rdna4VdotAndFloatTrees.roundF32BitsToBf16_compose_exact
+#print axioms LosslessSparseInt4.Rdna4VdotAndFloatTrees.quietenF32Nan_nan
+#print axioms LosslessSparseInt4.Rdna4VdotAndFloatTrees.gpuSwigluRolledLoopBf16_eq_gpuSwigluStageRne
+#print axioms LosslessSparseInt4.Rdna4VdotAndFloatTrees.gpuSwigluStageRne_eq_pytorchRefSwigluBf16
+#print axioms LosslessSparseInt4.Rdna4VdotAndFloatTrees.roundF32BitsToBf16F32Bits_foldl_canon
+#print axioms LosslessSparseInt4.Rdna4VdotAndFloatTrees.runReplayPrefix_invariant
+#print axioms LosslessSparseInt4.Rdna4VdotAndFloatTrees.ite_of_pos
+#print axioms LosslessSparseInt4.Rdna4VdotAndFloatTrees.ite_of_neg
+#print axioms LosslessSparseInt4.Rdna4VdotAndFloatTrees.dite_of_pos
+#print axioms LosslessSparseInt4.Rdna4VdotAndFloatTrees.dite_of_neg
+#print axioms LosslessSparseInt4.Rdna4VdotAndFloatTrees.sudot4Pair_pack8_exact
+#print axioms LosslessSparseInt4.Rdna4VdotAndFloatTrees.sudot4Pair_zero_right
+#print axioms LosslessSparseInt4.Rdna4VdotAndFloatTrees.vdot4Half_unmerged_exact
+#print axioms LosslessSparseInt4.Rdna4VdotAndFloatTrees.wmma16x16x16Iu8Hw_masked_vb_col0_exact
+#print axioms LosslessSparseInt4.Rdna4VdotAndFloatTrees.wmma16x16Int_masked_half_exact
+#print axioms LosslessSparseInt4.Rdna4VdotAndFloatTrees.rneI64Exp2ToF32FastBits_eq_encodeExactFp32FromInt
+#print axioms LosslessSparseInt4.Rdna4VdotAndFloatTrees.validNonNegZeroFp32_zero
+#print axioms LosslessSparseInt4.Rdna4VdotAndFloatTrees.encodeExactFp32FromInt_validNonNegZero
+#print axioms LosslessSparseInt4.Rdna4VdotAndFloatTrees.ieeeF32AddBits_add0_helpers
+#print axioms LosslessSparseInt4.Rdna4VdotAndFloatTrees.ieeeF32AddBits_left_right_id_of_valid
+#print axioms LosslessSparseInt4.Rdna4VdotAndFloatTrees.ieeeF32AddBits_preserves_valid
+#print axioms LosslessSparseInt4.Rdna4VdotAndFloatTrees.foldl_ieeeF32AddBits_preserves_valid
+#print axioms LosslessSparseInt4.Rdna4VdotAndFloatTrees.p8Seq32Chunk_eq_foldl1OrZero
+#print axioms LosslessSparseInt4.Rdna4VdotAndFloatTrees.stride4IndicesGo_succ
+#print axioms LosslessSparseInt4.Rdna4VdotAndFloatTrees.stride4Indices_succ
+#print axioms LosslessSparseInt4.Rdna4VdotAndFloatTrees.foldl_w4seqUpdateMod4_range_eq
+#print axioms LosslessSparseInt4.Rdna4VdotAndFloatTrees.w4seqFoldBatchLds_eq_stride4
+#print axioms LosslessSparseInt4.Rdna4VdotAndFloatTrees.wave32_stride8_disjoint_ownership
+#print axioms LosslessSparseInt4.Rdna4VdotAndFloatTrees.w4seqFoldBatchLds_shift_offset
+#print axioms LosslessSparseInt4.Rdna4VdotAndFloatTrees.splitIntoGroupsOf_nonempty
+#print axioms LosslessSparseInt4.Rdna4VdotAndFloatTrees.w4seqGpuExec_eq_ref
+#print axioms LosslessSparseInt4.Rdna4VdotAndFloatTrees.w4seqRef_eq_foldl1
+#print axioms LosslessSparseInt4.Rdna4VdotAndFloatTrees.w4seqCombine_eq_uncond_of_right_id
+#print axioms LosslessSparseInt4.Rdna4VdotAndFloatTrees.ieeeF32AddBits_of_sum_range
+#print axioms LosslessSparseInt4.Rdna4VdotAndFloatTrees.wrapBlk64_lt
+#print axioms LosslessSparseInt4.Rdna4VdotAndFloatTrees.unWrapBlk64_lt
+#print axioms LosslessSparseInt4.Rdna4VdotAndFloatTrees.wrapBlk64_eq_mod
+#print axioms LosslessSparseInt4.Rdna4VdotAndFloatTrees.unWrapBlk64_wrapBlk64
+#print axioms LosslessSparseInt4.Rdna4VdotAndFloatTrees.wrapBlk64_unWrapBlk64
+#print axioms LosslessSparseInt4.Rdna4VdotAndFloatTrees.wrapBlk64Fin_bijection
+#print axioms LosslessSparseInt4.Rdna4VdotAndFloatTrees.wrapBlk64_pow2_eq_and
+#print axioms LosslessSparseInt4.Rdna4VdotAndFloatTrees.mt128_wave_uniformity
+#print axioms LosslessSparseInt4.Rdna4VdotAndFloatTrees.subfmt21_low_etop_zero_outliers
+#print axioms LosslessSparseInt4.Rdna4VdotAndFloatTrees.subfmt21_nat_csr_outlier_implies_eTop_ge_15
+#print axioms LosslessSparseInt4.Rdna4VdotAndFloatTrees.wtTile_coord_bounds
+#print axioms LosslessSparseInt4.Rdna4VdotAndFloatTrees.wtTile_coord_bijection
+#print axioms LosslessSparseInt4.Rdna4VdotAndFloatTrees.patchWtS8Pair_spec
+#print axioms LosslessSparseInt4.Rdna4VdotAndFloatTrees.wtS8FromMatrix_spec
+#print axioms LosslessSparseInt4.Rdna4VdotAndFloatTrees.patchWtS8Tile_exact
+#print axioms LosslessSparseInt4.Rdna4VdotAndFloatTrees.patchWtS8TileList_exact
+#print axioms LosslessSparseInt4.Rdna4VdotAndFloatTrees.gpuCombineFp32SlotLoopGo_eq_foldl
+#print axioms LosslessSparseInt4.Rdna4VdotAndFloatTrees.gpuCombineFp32TorchStageRne_eq_pytorch_active
+#print axioms LosslessSparseInt4.Rdna4VdotAndFloatTrees.ieeeF32AddBits_negZero_right_of_valid
+#print axioms LosslessSparseInt4.Rdna4VdotAndFloatTrees.ieeeF32AddBits_nan_left
+#print axioms LosslessSparseInt4.Rdna4VdotAndFloatTrees.ieeeF32AddBits_nan_right
+#print axioms LosslessSparseInt4.Rdna4VdotAndFloatTrees.bf16WeightedRouteTerm_lt_two_pow_32
+#print axioms LosslessSparseInt4.Rdna4VdotAndFloatTrees.bf16WeightedRouteTerm_ieee_zero_of_zero_weight
+#print axioms LosslessSparseInt4.Rdna4VdotAndFloatTrees.gpuCombineFp32TorchStageRne_eq_pytorch_ieee
+#print axioms LosslessSparseInt4.Rdna4VdotAndFloatTrees.combineFp32_valid_nonNegZero_and_guards
+#print axioms LosslessSparseInt4.Rdna4VdotAndFloatTrees.stickyShr_neg
+#print axioms LosslessSparseInt4.Rdna4VdotAndFloatTrees.stickyShrU32_eq_stickyShr
+#print axioms LosslessSparseInt4.Rdna4VdotAndFloatTrees.stickyShr32_eq_stickyShr
+#print axioms LosslessSparseInt4.Rdna4VdotAndFloatTrees.sticky_acc_i32_sum_no_overflow
+#print axioms LosslessSparseInt4.Rdna4VdotAndFloatTrees.sticky_acc_i32_from_sig64_compact_bound
+#print axioms LosslessSparseInt4.Rdna4VdotAndFloatTrees.natCtz_spec
+#print axioms LosslessSparseInt4.Rdna4VdotAndFloatTrees.stickyAccI32Canonicalize_spec
+#print axioms LosslessSparseInt4.Rdna4VdotAndFloatTrees.stickyAccI32Canonical_unique
+#print axioms LosslessSparseInt4.Rdna4VdotAndFloatTrees.rneGridIndex_mul_scale
+#print axioms LosslessSparseInt4.Rdna4VdotAndFloatTrees.rneU32_qRne_eq_rneGridIndex
+#print axioms LosslessSparseInt4.Rdna4VdotAndFloatTrees.rneU32Exp2ToIeeeBits_shiftLeft_eq
+#print axioms LosslessSparseInt4.Rdna4VdotAndFloatTrees.sticky_acc_i32_guard_bits_and_double_rounding_immunity
+#print axioms LosslessSparseInt4.Rdna4VdotAndFloatTrees.stickyAccI32Merge_no_overflow_and_canonical
+#print axioms LosslessSparseInt4.Rdna4VdotAndFloatTrees.stickyAccI32Merge_dyadic_order_independent
+#print axioms LosslessSparseInt4.Rdna4VdotAndFloatTrees.unpackBf16AndF16ToStickyI32_exact
+#print axioms LosslessSparseInt4.Rdna4VdotAndFloatTrees.gpuCombineStickyI32TorchStageRne_exact
+
+-- Supporting theorems in `LosslessSparseInt4.Rdna4ConvIm2colEquivalence` (22)
+#print axioms LosslessSparseInt4.Rdna4ConvIm2colEquivalence.divmodRecipCoeff_eq_cases
+#print axioms LosslessSparseInt4.Rdna4ConvIm2colEquivalence.divmodRecipCoeff_lt
+#print axioms LosslessSparseInt4.Rdna4ConvIm2colEquivalence.divmodRecipCoeff_mul_bounds
+#print axioms LosslessSparseInt4.Rdna4ConvIm2colEquivalence.nat_divmod_unique
+#print axioms LosslessSparseInt4.Rdna4ConvIm2colEquivalence.bv32DivmodRecipCoeff_toNat
+#print axioms LosslessSparseInt4.Rdna4ConvIm2colEquivalence.bv32MulHi_toNat
+#print axioms LosslessSparseInt4.Rdna4ConvIm2colEquivalence.encode2D_decode2D_bijection
+#print axioms LosslessSparseInt4.Rdna4ConvIm2colEquivalence.encode3D_decode3D_bijection
+#print axioms LosslessSparseInt4.Rdna4ConvIm2colEquivalence.decode4D_bijection_and_divmod_chain
+#print axioms LosslessSparseInt4.Rdna4ConvIm2colEquivalence.coordInBounds_iff_unsigned_bv32
+#print axioms LosslessSparseInt4.Rdna4ConvIm2colEquivalence.conv3d_weight_row_major_5d_eq_2d
+#print axioms LosslessSparseInt4.Rdna4ConvIm2colEquivalence.im2colCol_access_in_bounds
+#print axioms LosslessSparseInt4.Rdna4ConvIm2colEquivalence.nhwcToNchw_bijection
+#print axioms LosslessSparseInt4.Rdna4ConvIm2colEquivalence.flatten_ofFn_ofFn
+#print axioms LosslessSparseInt4.Rdna4ConvIm2colEquivalence.finSum_mul_split
+#print axioms LosslessSparseInt4.Rdna4ConvIm2colEquivalence.finSum_eq_list_foldl
+#print axioms LosslessSparseInt4.Rdna4ConvIm2colEquivalence.conv3d_ordered_term_list_eq_im2col_gemm_list
+#print axioms LosslessSparseInt4.Rdna4ConvIm2colEquivalence.conv3d_ordered_reduction_eq_nhwc_to_nchw
+#print axioms LosslessSparseInt4.Rdna4ConvIm2colEquivalence.conv3d_nhwc_1group_eq
+#print axioms LosslessSparseInt4.Rdna4ConvIm2colEquivalence.conv3d_subsumes_conv1d_exact
+#print axioms LosslessSparseInt4.Rdna4ConvIm2colEquivalence.conv3d_subsumes_conv2d_exact
+#print axioms LosslessSparseInt4.Rdna4ConvIm2colEquivalence.patchEmbedAxis_in_bounds_and_bijection
+
+-- Supporting theorems in `LosslessSparseInt4.VulkanPortableRuntime` (30)
+#print axioms LosslessSparseInt4.VulkanPortableRuntime.vulkan_subgroup_divides_workgroup
+#print axioms LosslessSparseInt4.VulkanPortableRuntime.twoLevelFinSum_eq_flat
+#print axioms LosslessSparseInt4.VulkanPortableRuntime.stickyTreeOfFin_spec
+#print axioms LosslessSparseInt4.VulkanPortableRuntime.twoLevelStickyMergeTree_spec
+#print axioms LosslessSparseInt4.VulkanPortableRuntime.reducePow2Tree_two_level_exact
+#print axioms LosslessSparseInt4.VulkanPortableRuntime.vulkan_coopmat_divides_v3lt
+#print axioms LosslessSparseInt4.VulkanPortableRuntime.uvec2_u64_bijection
+#print axioms LosslessSparseInt4.VulkanPortableRuntime.uvec2ToU64_toNat
+#print axioms LosslessSparseInt4.VulkanPortableRuntime.uvec2Add_eq_u64
+#print axioms LosslessSparseInt4.VulkanPortableRuntime.uvec2Sub_eq_u64
+#print axioms LosslessSparseInt4.VulkanPortableRuntime.uvec2Neg_eq_u64
+#print axioms LosslessSparseInt4.VulkanPortableRuntime.uvec2Shr_eq_u64
+#print axioms LosslessSparseInt4.VulkanPortableRuntime.uvec2Asr_eq_u64
+#print axioms LosslessSparseInt4.VulkanPortableRuntime.uvec2StickyShrU64_exact
+#print axioms LosslessSparseInt4.VulkanPortableRuntime.uvec2StickyShrI64_exact
+#print axioms LosslessSparseInt4.VulkanPortableRuntime.glslUmulExtended_spec
+#print axioms LosslessSparseInt4.VulkanPortableRuntime.vkGraphReplayPrefix_invariant
+#print axioms LosslessSparseInt4.VulkanPortableRuntime.natMsb_spec
+#print axioms LosslessSparseInt4.VulkanPortableRuntime.signed_i64_naive_merge_overflow_and_shHi0_counterexamples
+#print axioms LosslessSparseInt4.VulkanPortableRuntime.stickySignMagMergeCore_exact
+#print axioms LosslessSparseInt4.VulkanPortableRuntime.stickyAccI64Canonicalize_spec
+#print axioms LosslessSparseInt4.VulkanPortableRuntime.stickyAccI64MergeU64_spec
+#print axioms LosslessSparseInt4.VulkanPortableRuntime.stickySuperAccU128MergeStep_spec
+#print axioms LosslessSparseInt4.VulkanPortableRuntime.stickyShr_mul_two_pow
+#print axioms LosslessSparseInt4.VulkanPortableRuntime.stickyShrNat_mul_two_pow
+#print axioms LosslessSparseInt4.VulkanPortableRuntime.stickyAccI64Canonical_eq_of_dyadic_eq
+#print axioms LosslessSparseInt4.VulkanPortableRuntime.stickyAccI64Canonicalize_eq_of_dyadic_eq
+#print axioms LosslessSparseInt4.VulkanPortableRuntime.fp16TwoWinStep_bounds_and_scaled_eq
+#print axioms LosslessSparseInt4.VulkanPortableRuntime.fp16TwoWinFinalize_spec
+#print axioms LosslessSparseInt4.VulkanPortableRuntime.unpackBf16Fp16ToDyadicSig11_spec

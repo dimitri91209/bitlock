@@ -1,0 +1,24 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "bitlock"
+version = "0.3.0"
+description = "BitLock: Universal lossless & greedy-exact safetensors quantizer and GPU/CPU runtime"
+readme = "README.md"
+license = { text = "Apache-2.0" }
+authors = [{ name = "Dimitri Spencer" }]
+requires-python = ">=3.10"
+dependencies = [
+    "torch>=2.3",
+    "transformers>=5.0",
+    "safetensors>=0.4",
+]
+
+[project.urls]
+Repository = "https://github.com/dimitri91209/bitlock"
+
+[tool.setuptools.packages.find]
+where = ["integrations"]
+include = ["bitlock*", "lsi4_hf*", "lsi4_vllm*", "python_autoload*"]

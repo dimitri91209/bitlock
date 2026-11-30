@@ -1,0 +1,121 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 BitLock Maintainers & Contributors
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#if LSI4_VK_USE_INT64 == 1
+#extension GL_ARB_gpu_shader_int64 : require
+#endif
+
+// gpu_vulkan/conv/conv_nhwc_to_nchw_b16.comp — Stage 4b Pure-Integer Bank-Conflict-Free
+// [32][33] Shared-Memory Grouped NHWC -> NCHW Transpose for 16-Bit Outputs (BF16 / FP16,
+// 0 OpTypeFloat, 0 OpFDiv / OpUDiv, 0 u128, Push Constants = 20 B, Shared Memory = 4,224 B).
+//
+// What this shader computes:
+//   Transposes grouped 2D GEMM outputs src[G, B * S_out, M_g] into contiguous NCHW outputs
+//   dst[B, G * M_g, S_out] through a bank-conflict-free [32][33] shared tile. Uses coalesced
+//   aligned u32 pair stores when S_out is even and wait-free atomic 16-bit slot stores when
+//   S_out is odd (100% Core13 portable across arbitrary odd/even S_out and M_g).
+//
+// Why its math is exact:
+//   Formally verified in Lean 4 (Rdna4ConvIm2colEquivalence.lean::nhwcToNchw_bijection &
+//   VulkanPortableRuntime.lean::vulkan_umulextended_divmod_exact).
+//
+// Used by:
+//   - Compiled by gpu_vulkan/build_and_audit.py -> gpu_vulkan/bin/conv_nhwc_to_nchw_b16_{full,core13}.spv
+//   - Dispatched by engine/src/backends/vulkan/launchers.rs & engine/src/runtime/conv_executor.rs
+//
+// Calls:
+//   - gpu_vulkan/include/common_types.glsl (divmod_u32_mul_hi_one_step)
+//   - gpu_vulkan/common/storage_accessors.glsl (LSI4_LOAD_U16_ELEM, LSI4_ATOMIC_STORE_U16_SLOT).
+
+#include "storage_accessors.glsl"
+
+layout(local_size_x = LSI4_VK_LOCAL_SIZE_X, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer SrcBuf { uint data[]; } src_buf;
+layout(set = 0, binding = 1, std430) buffer DstBuf { uint data[]; } dst_buf;
+
+layout(push_constant) uniform ConvTransposePush {
+    uint b;
+    uint g;
+    uint s_out;
+    uint m_g;
+    uint recip_b;
+} pc;
+
+// Bank-conflict-free 32x33 u32 shared tile = 4,224 B << 16,384 B Vulkan 1.3 minimum ceiling.
+shared uint s_tile[32][33];
+
+void main() {
+    uint bz = gl_WorkGroupID.z;
+    uint bg_total = pc.b * pc.g;
+    if (bz >= bg_total || pc.m_g == 0u || pc.s_out == 0u) {
+        return;
+    }
+
+    uint b_idx = 0u;
+    uint g_idx = 0u;
+    if (pc.g <= 1u) {
+        g_idx = 0u;
+        b_idx = bz;
+    } else if (pc.b <= 1u) {
+        g_idx = bz;
+        b_idx = 0u;
+    } else {
+        g_idx = divmod_u32_mul_hi_one_step(bz, pc.b, pc.recip_b, b_idx);
+    }
+
+    uint lid = gl_LocalInvocationID.x;
+    uint tx = lid & 31u;
+    uint ty = lid >> 5u;
+    uint rows_step = uint(LSI4_VK_LOCAL_SIZE_X) >> 5u; // 8 on desktop (256), 4 on core13 (128)
+    uint iters = 32u / rows_step;
+
+    uint mg_base = gl_WorkGroupID.x * 32u;
+    uint s_base = gl_WorkGroupID.y * 32u;
+
+    // Phase 1: Coalesced global reads along innermost M_g axis into padded [32][33] shared tile.
+    uint mg_col = mg_base + tx;
+    uint src_gb_base = (g_idx * pc.b + b_idx) * pc.s_out;
+    for (uint i = 0u; i < iters; ++i) {
+        uint s_local = ty + i * rows_step;
+        uint s_idx = s_base + s_local;
+        uint val16 = 0u;
+        if (s_idx < pc.s_out && mg_col < pc.m_g) {
+            uint src_idx = (src_gb_base + s_idx) * pc.m_g + mg_col;
+            val16 = LSI4_LOAD_U16_ELEM(src_buf.data, src_idx);
+        }
+        s_tile[s_local][tx] = val16;
+    }
+
+    barrier();
+
+    // Phase 2: Bank-conflict-free transposed shared reads and coalesced writes along S_out.
+    uint s_col = s_base + tx;
+    uint c_out_total = pc.g * pc.m_g;
+    uint dst_b_base = b_idx * c_out_total + g_idx * pc.m_g;
+    if ((pc.s_out & 1u) == 0u) {
+        if ((tx & 1u) == 0u && s_col < pc.s_out) {
+            for (uint i = 0u; i < iters; ++i) {
+                uint mg_local = ty + i * rows_step;
+                uint mg_idx = mg_base + mg_local;
+                if (mg_idx < pc.m_g) {
+                    uint v0 = s_tile[tx][mg_local] & 0xFFFFu;
+                    uint v1 = s_tile[tx + 1u][mg_local] & 0xFFFFu;
+                    uint dst_idx = (dst_b_base + mg_idx) * pc.s_out + s_col;
+                    dst_buf.data[dst_idx >> 1u] = v0 | (v1 << 16u);
+                }
+            }
+        }
+    } else {
+        for (uint i = 0u; i < iters; ++i) {
+            uint mg_local = ty + i * rows_step;
+            uint mg_idx = mg_base + mg_local;
+            uint val16 = s_tile[tx][mg_local];
+            if (mg_idx < pc.m_g && s_col < pc.s_out) {
+                uint dst_idx = (dst_b_base + mg_idx) * pc.s_out + s_col;
+                LSI4_ATOMIC_STORE_U16_SLOT(dst_buf.data, dst_idx, val16);
+            }
+        }
+    }
+}

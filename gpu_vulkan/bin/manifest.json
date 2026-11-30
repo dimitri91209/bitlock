@@ -1,0 +1,3239 @@
+{
+  "entrypoints": {
+    "activation_integer_slicer_core13": {
+      "entrypoint": "activation_integer_slicer",
+      "local_size": [
+        128,
+        1,
+        1
+      ],
+      "profile": "core13",
+      "push_constant_bytes": 32,
+      "rel_source": "epilogue/activation_integer_slicer.comp",
+      "sha256": "72c98e0ce362447fc09a704ab215015da55e77b778b65aaa07e43ed2bf1b8223",
+      "shared_memory_bytes": 1024,
+      "spv": "activation_integer_slicer_core13.spv",
+      "spv_bytes": 113540,
+      "storage_profile": "core13"
+    },
+    "activation_integer_slicer_full": {
+      "entrypoint": "activation_integer_slicer",
+      "local_size": [
+        256,
+        1,
+        1
+      ],
+      "profile": "desktop",
+      "push_constant_bytes": 32,
+      "rel_source": "epilogue/activation_integer_slicer.comp",
+      "sha256": "300e37345ea5e349aa5a85914647eba22328114850fe6349960053ab8a9c6771",
+      "shared_memory_bytes": 2048,
+      "spv": "activation_integer_slicer_full.spv",
+      "spv_bytes": 98008,
+      "storage_profile": "full"
+    },
+    "activation_transform_f32_core13": {
+      "entrypoint": "activation_transform_f32",
+      "local_size": [
+        128,
+        1,
+        1
+      ],
+      "profile": "core13",
+      "push_constant_bytes": 32,
+      "rel_source": "epilogue/activation_integer_slicer.comp",
+      "sha256": "c02d53ce1927e3488a8085bd89fad4aebbc90896ccea941e9b98aeedc1a68ac4",
+      "shared_memory_bytes": 1024,
+      "spv": "activation_transform_f32_core13.spv",
+      "spv_bytes": 50168,
+      "storage_profile": "core13"
+    },
+    "activation_transform_f32_full": {
+      "entrypoint": "activation_transform_f32",
+      "local_size": [
+        256,
+        1,
+        1
+      ],
+      "profile": "desktop",
+      "push_constant_bytes": 32,
+      "rel_source": "epilogue/activation_integer_slicer.comp",
+      "sha256": "28f9f3ba22456887f08b496f23544a568ec37b9b885464f36b75d6bfd1e2272a",
+      "shared_memory_bytes": 2048,
+      "spv": "activation_transform_f32_full.spv",
+      "spv_bytes": 39648,
+      "storage_profile": "full"
+    },
+    "attn_batched_gqa_or_bi_core13": {
+      "entrypoint": "attn_batched_gqa_or_bi",
+      "local_size": [
+        128,
+        1,
+        1
+      ],
+      "profile": "core13",
+      "push_constant_bytes": 40,
+      "rel_source": "backbone/attention_ops.comp",
+      "sha256": "508be1736e13cda686941b610c69d220ef77b0ee8e70628e0629ea36e4b5cbf1",
+      "shared_memory_bytes": 3712,
+      "spv": "attn_batched_gqa_or_bi_core13.spv",
+      "spv_bytes": 32892,
+      "storage_profile": "core13"
+    },
+    "attn_batched_gqa_or_bi_full": {
+      "entrypoint": "attn_batched_gqa_or_bi",
+      "local_size": [
+        256,
+        1,
+        1
+      ],
+      "profile": "desktop",
+      "push_constant_bytes": 40,
+      "rel_source": "backbone/attention_ops.comp",
+      "sha256": "ddc14b88a2404f17ba75ccd12be428309a94b0c184734b042889ad4cd250112d",
+      "shared_memory_bytes": 4224,
+      "spv": "attn_batched_gqa_or_bi_full.spv",
+      "spv_bytes": 32860,
+      "storage_profile": "full"
+    },
+    "attn_decode_n1_gqa_core13": {
+      "entrypoint": "attn_decode_n1_gqa",
+      "local_size": [
+        128,
+        1,
+        1
+      ],
+      "profile": "core13",
+      "push_constant_bytes": 32,
+      "rel_source": "backbone/attention_ops.comp",
+      "sha256": "6b7eb1cfe211a1613562b7ed06f38049db724ead0f9071ab93cb63f6cb3933f7",
+      "shared_memory_bytes": 3712,
+      "spv": "attn_decode_n1_gqa_core13.spv",
+      "spv_bytes": 31932,
+      "storage_profile": "core13"
+    },
+    "attn_decode_n1_gqa_full": {
+      "entrypoint": "attn_decode_n1_gqa",
+      "local_size": [
+        256,
+        1,
+        1
+      ],
+      "profile": "desktop",
+      "push_constant_bytes": 32,
+      "rel_source": "backbone/attention_ops.comp",
+      "sha256": "f6a2437cc83f150f8f8a48d87e9fb80b788b8b8f1d1050c124b8f61bbfa04dbf",
+      "shared_memory_bytes": 4224,
+      "spv": "attn_decode_n1_gqa_full.spv",
+      "spv_bytes": 31900,
+      "storage_profile": "full"
+    },
+    "backbone_layernorm_core13": {
+      "entrypoint": "backbone_layernorm",
+      "local_size": [
+        128,
+        1,
+        1
+      ],
+      "profile": "core13",
+      "push_constant_bytes": 24,
+      "rel_source": "backbone/norm_ops.comp",
+      "sha256": "3d8673ed22143e3886bda0b54d417299a96a3af3fc3dcb7ba06dabbc645b13c3",
+      "shared_memory_bytes": 640,
+      "spv": "backbone_layernorm_core13.spv",
+      "spv_bytes": 66212,
+      "storage_profile": "core13"
+    },
+    "backbone_layernorm_full": {
+      "entrypoint": "backbone_layernorm",
+      "local_size": [
+        256,
+        1,
+        1
+      ],
+      "profile": "desktop",
+      "push_constant_bytes": 24,
+      "rel_source": "backbone/norm_ops.comp",
+      "sha256": "097490235d74f0fab8c604ef1c8c878648a8dd562d3c90088a43c5cb16e8ace1",
+      "shared_memory_bytes": 1152,
+      "spv": "backbone_layernorm_full.spv",
+      "spv_bytes": 65352,
+      "storage_profile": "full"
+    },
+    "backbone_rmsnorm_core13": {
+      "entrypoint": "backbone_rmsnorm",
+      "local_size": [
+        128,
+        1,
+        1
+      ],
+      "profile": "core13",
+      "push_constant_bytes": 24,
+      "rel_source": "backbone/norm_ops.comp",
+      "sha256": "732d096f2c693eebd99ed3a27cb8ec7098c677f34d24d9adc63933ce7c876c3c",
+      "shared_memory_bytes": 640,
+      "spv": "backbone_rmsnorm_core13.spv",
+      "spv_bytes": 30880,
+      "storage_profile": "core13"
+    },
+    "backbone_rmsnorm_full": {
+      "entrypoint": "backbone_rmsnorm",
+      "local_size": [
+        256,
+        1,
+        1
+      ],
+      "profile": "desktop",
+      "push_constant_bytes": 24,
+      "rel_source": "backbone/norm_ops.comp",
+      "sha256": "7d0114fda0adeae86c462469255030420bf89ab504c3f076b394e5e58ec7f159",
+      "shared_memory_bytes": 1152,
+      "spv": "backbone_rmsnorm_full.spv",
+      "spv_bytes": 30896,
+      "storage_profile": "full"
+    },
+    "conv3d_im2col_b16_core13": {
+      "entrypoint": "conv3d_im2col_b16",
+      "local_size": [
+        128,
+        1,
+        1
+      ],
+      "profile": "core13",
+      "push_constant_bytes": 120,
+      "rel_source": "conv/conv3d_im2col_b16.comp",
+      "sha256": "cc88c57ade33a33174610733c68b564f9ad2e1f0c758b04142a8eb46236a0ff8",
+      "shared_memory_bytes": 512,
+      "spv": "conv3d_im2col_b16_core13.spv",
+      "spv_bytes": 7028,
+      "storage_profile": "core13"
+    },
+    "conv3d_im2col_b16_full": {
+      "entrypoint": "conv3d_im2col_b16",
+      "local_size": [
+        256,
+        1,
+        1
+      ],
+      "profile": "desktop",
+      "push_constant_bytes": 120,
+      "rel_source": "conv/conv3d_im2col_b16.comp",
+      "sha256": "30095b4f4f8e580bfa29621ca9a8c1f12129879ab49573548f7d34e712305958",
+      "shared_memory_bytes": 1024,
+      "spv": "conv3d_im2col_b16_full.spv",
+      "spv_bytes": 7044,
+      "storage_profile": "full"
+    },
+    "conv3d_im2col_b32_core13": {
+      "entrypoint": "conv3d_im2col_b32",
+      "local_size": [
+        128,
+        1,
+        1
+      ],
+      "profile": "core13",
+      "push_constant_bytes": 120,
+      "rel_source": "conv/conv3d_im2col_b32.comp",
+      "sha256": "f171062bf4f114672eec550da8869d60f7f5fba8e4e41dd88d6733bbd2131882",
+      "shared_memory_bytes": 0,
+      "spv": "conv3d_im2col_b32_core13.spv",
+      "spv_bytes": 5808,
+      "storage_profile": "core13"
+    },
+    "conv3d_im2col_b32_full": {
+      "entrypoint": "conv3d_im2col_b32",
+      "local_size": [
+        256,
+        1,
+        1
+      ],
+      "profile": "desktop",
+      "push_constant_bytes": 120,
+      "rel_source": "conv/conv3d_im2col_b32.comp",
+      "sha256": "ad777f4380aa09f43c8b0b04045748e4f656a33720c34f48272ca1bfd5488561",
+      "shared_memory_bytes": 0,
+      "spv": "conv3d_im2col_b32_full.spv",
+      "spv_bytes": 5808,
+      "storage_profile": "full"
+    },
+    "conv_nhwc_to_nchw_b16_core13": {
+      "entrypoint": "conv_nhwc_to_nchw_b16",
+      "local_size": [
+        128,
+        1,
+        1
+      ],
+      "profile": "core13",
+      "push_constant_bytes": 20,
+      "rel_source": "conv/conv_nhwc_to_nchw_b16.comp",
+      "sha256": "8145b7d7a40861756ef7b9cd958722b36c13385d44071e9b3d5b923e1af03ce6",
+      "shared_memory_bytes": 4224,
+      "spv": "conv_nhwc_to_nchw_b16_core13.spv",
+      "spv_bytes": 5260,
+      "storage_profile": "core13"
+    },
+    "conv_nhwc_to_nchw_b16_full": {
+      "entrypoint": "conv_nhwc_to_nchw_b16",
+      "local_size": [
+        256,
+        1,
+        1
+      ],
+      "profile": "desktop",
+      "push_constant_bytes": 20,
+      "rel_source": "conv/conv_nhwc_to_nchw_b16.comp",
+      "sha256": "c4e1fcb8a31e4ed88dffc9aa5da013602582ae96bf002ddee650c51a103be41a",
+      "shared_memory_bytes": 4224,
+      "spv": "conv_nhwc_to_nchw_b16_full.spv",
+      "spv_bytes": 5260,
+      "storage_profile": "full"
+    },
+    "conv_nhwc_to_nchw_b32_core13": {
+      "entrypoint": "conv_nhwc_to_nchw_b32",
+      "local_size": [
+        128,
+        1,
+        1
+      ],
+      "profile": "core13",
+      "push_constant_bytes": 20,
+      "rel_source": "conv/conv_nhwc_to_nchw_b32.comp",
+      "sha256": "00ab6e9b1b9851c944f0387d7430b4c5195457786aada95c80c97124d476e6bf",
+      "shared_memory_bytes": 4224,
+      "spv": "conv_nhwc_to_nchw_b32_core13.spv",
+      "spv_bytes": 3872,
+      "storage_profile": "core13"
+    },
+    "conv_nhwc_to_nchw_b32_full": {
+      "entrypoint": "conv_nhwc_to_nchw_b32",
+      "local_size": [
+        256,
+        1,
+        1
+      ],
+      "profile": "desktop",
+      "push_constant_bytes": 20,
+      "rel_source": "conv/conv_nhwc_to_nchw_b32.comp",
+      "sha256": "dab6ffe392d9e34ddff16739fea5fd5aca8139b167cae5e288aa0d2ae90420be",
+      "shared_memory_bytes": 4224,
+      "spv": "conv_nhwc_to_nchw_b32_full.spv",
+      "spv_bytes": 3872,
+      "storage_profile": "full"
+    },
+    "csr_patch_gemm_f32_core13": {
+      "entrypoint": "csr_patch_gemm_f32",
+      "local_size": [
+        64,
+        1,
+        1
+      ],
+      "profile": "core13",
+      "push_constant_bytes": 16,
+      "rel_source": "epilogue/dequant_and_csr_patch.comp",
+      "sha256": "e618eb626ad58a7874f159f2b658dc7cd92c33aa68b83c767dc0cdecad8da7c4",
+      "shared_memory_bytes": 256,
+      "spv": "csr_patch_gemm_f32_core13.spv",
+      "spv_bytes": 26640,
+      "storage_profile": "core13"
+    },
+    "csr_patch_gemm_f32_full": {
+      "entrypoint": "csr_patch_gemm_f32",
+      "local_size": [
+        64,
+        1,
+        1
+      ],
+      "profile": "desktop",
+      "push_constant_bytes": 16,
+      "rel_source": "epilogue/dequant_and_csr_patch.comp",
+      "sha256": "e618eb626ad58a7874f159f2b658dc7cd92c33aa68b83c767dc0cdecad8da7c4",
+      "shared_memory_bytes": 256,
+      "spv": "csr_patch_gemm_f32_full.spv",
+      "spv_bytes": 26640,
+      "storage_profile": "full"
+    },
+    "dequant_clz_bf16_core13": {
+      "entrypoint": "dequant_clz_bf16",
+      "local_size": [
+        128,
+        1,
+        1
+      ],
+      "profile": "core13",
+      "push_constant_bytes": 4,
+      "rel_source": "epilogue/dequant_and_csr_patch.comp",
+      "sha256": "1badcb9864449d3c217ddc9179229d150ca38d7d4bd4f6ec5cf076a31f7dd47c",
+      "shared_memory_bytes": 0,
+      "spv": "dequant_clz_bf16_core13.spv",
+      "spv_bytes": 8316,
+      "storage_profile": "core13"
+    },
+    "dequant_clz_bf16_full": {
+      "entrypoint": "dequant_clz_bf16",
+      "local_size": [
+        256,
+        1,
+        1
+      ],
+      "profile": "desktop",
+      "push_constant_bytes": 4,
+      "rel_source": "epilogue/dequant_and_csr_patch.comp",
+      "sha256": "aa745ad05dbdc0b0c16346fb721b8e58f1b7d5775dab2674404327d8272c089b",
+      "shared_memory_bytes": 0,
+      "spv": "dequant_clz_bf16_full.spv",
+      "spv_bytes": 8332,
+      "storage_profile": "full"
+    },
+    "dequant_clz_f32_core13": {
+      "entrypoint": "dequant_clz_f32",
+      "local_size": [
+        128,
+        1,
+        1
+      ],
+      "profile": "core13",
+      "push_constant_bytes": 4,
+      "rel_source": "epilogue/dequant_and_csr_patch.comp",
+      "sha256": "cfbbf8298db8423c5d60fdde8e32da9ca199f45349197237eef7ba6ce16e3a3b",
+      "shared_memory_bytes": 0,
+      "spv": "dequant_clz_f32_core13.spv",
+      "spv_bytes": 5800,
+      "storage_profile": "core13"
+    },
+    "dequant_clz_f32_full": {
+      "entrypoint": "dequant_clz_f32",
+      "local_size": [
+        256,
+        1,
+        1
+      ],
+      "profile": "desktop",
+      "push_constant_bytes": 4,
+      "rel_source": "epilogue/dequant_and_csr_patch.comp",
+      "sha256": "e3cf2b96667385499c04532bb1216e589cdfc7a795807acdca56553b10765b0f",
+      "shared_memory_bytes": 0,
+      "spv": "dequant_clz_f32_full.spv",
+      "spv_bytes": 5800,
+      "storage_profile": "full"
+    },
+    "dequant_raw_to_f32_core13": {
+      "entrypoint": "dequant_raw_to_f32",
+      "local_size": [
+        128,
+        1,
+        1
+      ],
+      "profile": "core13",
+      "push_constant_bytes": 40,
+      "rel_source": "epilogue/dequant_and_csr_patch.comp",
+      "sha256": "04798358d5b2f8f7a39bd54407a00bf297393c76e514e7318a0d4f7d3a7a7e12",
+      "shared_memory_bytes": 0,
+      "spv": "dequant_raw_to_f32_core13.spv",
+      "spv_bytes": 53484,
+      "storage_profile": "core13"
+    },
+    "dequant_raw_to_f32_full": {
+      "entrypoint": "dequant_raw_to_f32",
+      "local_size": [
+        256,
+        1,
+        1
+      ],
+      "profile": "desktop",
+      "push_constant_bytes": 40,
+      "rel_source": "epilogue/dequant_and_csr_patch.comp",
+      "sha256": "51ce8b4d818c529a50d662409229cf7405ccc0827fcb6af99b92e539226787f5",
+      "shared_memory_bytes": 0,
+      "spv": "dequant_raw_to_f32_full.spv",
+      "spv_bytes": 53500,
+      "storage_profile": "full"
+    },
+    "dequant_swizzled_tile_to_f32_core13": {
+      "entrypoint": "dequant_swizzled_tile_to_f32",
+      "local_size": [
+        128,
+        1,
+        1
+      ],
+      "profile": "core13",
+      "push_constant_bytes": 32,
+      "rel_source": "epilogue/dequant_and_csr_patch.comp",
+      "sha256": "33cf930f0ad6ffaf37ed64bee1031cf7f6559b1bffee36986315e8a8c7254f56",
+      "shared_memory_bytes": 0,
+      "spv": "dequant_swizzled_tile_to_f32_core13.spv",
+      "spv_bytes": 45516,
+      "storage_profile": "core13"
+    },
+    "dequant_swizzled_tile_to_f32_full": {
+      "entrypoint": "dequant_swizzled_tile_to_f32",
+      "local_size": [
+        256,
+        1,
+        1
+      ],
+      "profile": "desktop",
+      "push_constant_bytes": 32,
+      "rel_source": "epilogue/dequant_and_csr_patch.comp",
+      "sha256": "385f6853791974a3ad5e4dc397a27050049f5d20131ad89832d733f7ab15b779",
+      "shared_memory_bytes": 0,
+      "spv": "dequant_swizzled_tile_to_f32_full.spv",
+      "spv_bytes": 45516,
+      "storage_profile": "full"
+    },
+    "elem_gelu_core13": {
+      "entrypoint": "elem_gelu",
+      "local_size": [
+        128,
+        1,
+        1
+      ],
+      "profile": "core13",
+      "push_constant_bytes": 12,
+      "rel_source": "backbone/elementwise_and_router.comp",
+      "sha256": "e66954a9997cf260b221710a1c5f8c500d91b95db9e175908f292cdf845cb03c",
+      "shared_memory_bytes": 0,
+      "spv": "elem_gelu_core13.spv",
+      "spv_bytes": 13484,
+      "storage_profile": "core13"
+    },
+    "elem_gelu_full": {
+      "entrypoint": "elem_gelu",
+      "local_size": [
+        256,
+        1,
+        1
+      ],
+      "profile": "desktop",
+      "push_constant_bytes": 12,
+      "rel_source": "backbone/elementwise_and_router.comp",
+      "sha256": "27c6adf1e52a6f1fdb41d20fb2d5f7a569ef8b15db4e366b2d92b09048f742b2",
+      "shared_memory_bytes": 0,
+      "spv": "elem_gelu_full.spv",
+      "spv_bytes": 13484,
+      "storage_profile": "full"
+    },
+    "elem_residual_and_fusion_core13": {
+      "entrypoint": "elem_residual_and_fusion",
+      "local_size": [
+        128,
+        1,
+        1
+      ],
+      "profile": "core13",
+      "push_constant_bytes": 44,
+      "rel_source": "backbone/elementwise_and_router.comp",
+      "sha256": "46642571a9465f2371877fe1640d7465b2d1dbec6d9bbd0a1a619db09f55c195",
+      "shared_memory_bytes": 0,
+      "spv": "elem_residual_and_fusion_core13.spv",
+      "spv_bytes": 182936,
+      "storage_profile": "core13"
+    },
+    "elem_residual_and_fusion_full": {
+      "entrypoint": "elem_residual_and_fusion",
+      "local_size": [
+        256,
+        1,
+        1
+      ],
+      "profile": "desktop",
+      "push_constant_bytes": 44,
+      "rel_source": "backbone/elementwise_and_router.comp",
+      "sha256": "6e996d08ca4b26be9d655918ec0fef52a2558ca5ad0b86a76ea32baa9d2d7521",
+      "shared_memory_bytes": 0,
+      "spv": "elem_residual_and_fusion_full.spv",
+      "spv_bytes": 160708,
+      "storage_profile": "full"
+    },
+    "elem_swiglu_mul_core13": {
+      "entrypoint": "elem_swiglu_mul",
+      "local_size": [
+        128,
+        1,
+        1
+      ],
+      "profile": "core13",
+      "push_constant_bytes": 16,
+      "rel_source": "backbone/elementwise_and_router.comp",
+      "sha256": "b726c06c9804d9b6e7511f0433ed752d1c08ff13c1c06b7df9d010b6d0bcdcea",
+      "shared_memory_bytes": 0,
+      "spv": "elem_swiglu_mul_core13.spv",
+      "spv_bytes": 35796,
+      "storage_profile": "core13"
+    },
+    "elem_swiglu_mul_full": {
+      "entrypoint": "elem_swiglu_mul",
+      "local_size": [
+        256,
+        1,
+        1
+      ],
+      "profile": "desktop",
+      "push_constant_bytes": 16,
+      "rel_source": "backbone/elementwise_and_router.comp",
+      "sha256": "4b56d8bb471b288f52b0b6b8ec5c52ec60664d0936bd788d23c7a17907f32a2b",
+      "shared_memory_bytes": 0,
+      "spv": "elem_swiglu_mul_full.spv",
+      "spv_bytes": 35796,
+      "storage_profile": "full"
+    },
+    "embed_gather_block64_fast_core13": {
+      "entrypoint": "embed_gather_block64_fast",
+      "local_size": [
+        128,
+        1,
+        1
+      ],
+      "profile": "core13",
+      "push_constant_bytes": 28,
+      "rel_source": "funnel/embed_gather.comp",
+      "sha256": "fa6c32c1719908ce3cbb78b70b71f2f6ac8a89b6f97955ef05d182ee78135b4d",
+      "shared_memory_bytes": 0,
+      "spv": "embed_gather_block64_fast_core13.spv",
+      "spv_bytes": 25240,
+      "storage_profile": "core13"
+    },
+    "embed_gather_block64_fast_full": {
+      "entrypoint": "embed_gather_block64_fast",
+      "local_size": [
+        256,
+        1,
+        1
+      ],
+      "profile": "desktop",
+      "push_constant_bytes": 28,
+      "rel_source": "funnel/embed_gather.comp",
+      "sha256": "2af2b8557afb0b6b844feececab8ff2369e7d7ea647fd390ad0619be2773dd01",
+      "shared_memory_bytes": 0,
+      "spv": "embed_gather_block64_fast_full.spv",
+      "spv_bytes": 25240,
+      "storage_profile": "full"
+    },
+    "embed_gather_raw_core13": {
+      "entrypoint": "embed_gather_raw",
+      "local_size": [
+        128,
+        1,
+        1
+      ],
+      "profile": "core13",
+      "push_constant_bytes": 52,
+      "rel_source": "funnel/embed_gather.comp",
+      "sha256": "999c020a49f763ad94403928e2d2e08857977f9aaa17c8a03a1ae5db577b1d9d",
+      "shared_memory_bytes": 0,
+      "spv": "embed_gather_raw_core13.spv",
+      "spv_bytes": 77336,
+      "storage_profile": "core13"
+    },
+    "embed_gather_raw_full": {
+      "entrypoint": "embed_gather_raw",
+      "local_size": [
+        256,
+        1,
+        1
+      ],
+      "profile": "desktop",
+      "push_constant_bytes": 52,
+      "rel_source": "funnel/embed_gather.comp",
+      "sha256": "81e5484d79a4314d96063294c9eb5d322fd24cc63ad7d69118950b0a3346f782",
+      "shared_memory_bytes": 0,
+      "spv": "embed_gather_raw_full.spv",
+      "spv_bytes": 67044,
+      "storage_profile": "full"
+    },
+    "embed_gather_v3_core13": {
+      "entrypoint": "embed_gather_v3",
+      "local_size": [
+        128,
+        1,
+        1
+      ],
+      "profile": "core13",
+      "push_constant_bytes": 68,
+      "rel_source": "funnel/embed_gather.comp",
+      "sha256": "7958c0b470c5464f01aea0418b2accaf74bd28c7c2785cae25eaec4565abac97",
+      "shared_memory_bytes": 1696,
+      "spv": "embed_gather_v3_core13.spv",
+      "spv_bytes": 581216,
+      "storage_profile": "core13"
+    },
+    "embed_gather_v3_full": {
+      "entrypoint": "embed_gather_v3",
+      "local_size": [
+        256,
+        1,
+        1
+      ],
+      "profile": "desktop",
+      "push_constant_bytes": 68,
+      "rel_source": "funnel/embed_gather.comp",
+      "sha256": "6f8d961aa722297d40b9802af26f292550246b9da55fae64f715e60cb7f338f8",
+      "shared_memory_bytes": 3232,
+      "spv": "embed_gather_v3_full.spv",
+      "spv_bytes": 494104,
+      "storage_profile": "full"
+    },
+    "epilogue_f32_to_out_core13": {
+      "entrypoint": "epilogue_f32_to_out",
+      "local_size": [
+        128,
+        1,
+        1
+      ],
+      "profile": "core13",
+      "push_constant_bytes": 24,
+      "rel_source": "epilogue/splitk_integer_epilogue.comp",
+      "sha256": "9fffe8049ac968fa81e4c552ae0727e7738e8ab2a32401241d5536154bfde84c",
+      "shared_memory_bytes": 0,
+      "spv": "epilogue_f32_to_out_core13.spv",
+      "spv_bytes": 41560,
+      "storage_profile": "core13"
+    },
+    "epilogue_f32_to_out_full": {
+      "entrypoint": "epilogue_f32_to_out",
+      "local_size": [
+        256,
+        1,
+        1
+      ],
+      "profile": "desktop",
+      "push_constant_bytes": 24,
+      "rel_source": "epilogue/splitk_integer_epilogue.comp",
+      "sha256": "a9d1ea2779bad792e43883ac47eb012f706813994036fb2d07300708ae86592e",
+      "shared_memory_bytes": 0,
+      "spv": "epilogue_f32_to_out_full.spv",
+      "spv_bytes": 33208,
+      "storage_profile": "full"
+    },
+    "funnel_pass1_batched_tier_a_full": {
+      "entrypoint": "funnel_pass1_batched_tier_a",
+      "local_size": [
+        256,
+        1,
+        1
+      ],
+      "profile": "desktop",
+      "push_constant_bytes": 44,
+      "rel_source": "funnel/funnel_pass1_dot_coop.comp",
+      "sha256": "c2fbb932ce771ee8f05defcab32b0ff70ed2cad645b98a872280acc420a857d4",
+      "shared_memory_bytes": 7432,
+      "spv": "funnel_pass1_batched_tier_a_full.spv",
+      "spv_bytes": 143832,
+      "storage_profile": "full"
+    },
+    "funnel_pass1_batched_tier_b_core13": {
+      "entrypoint": "funnel_pass1_batched_tier_b",
+      "local_size": [
+        128,
+        1,
+        1
+      ],
+      "profile": "core13",
+      "push_constant_bytes": 44,
+      "rel_source": "funnel/funnel_pass1_dot_coop.comp",
+      "sha256": "3b6b950ea20b272cc9a883b8b2ecbd0b8b4b601f24cb7e5a9003d75b66fb0993",
+      "shared_memory_bytes": 3072,
+      "spv": "funnel_pass1_batched_tier_b_core13.spv",
+      "spv_bytes": 176256,
+      "storage_profile": "core13"
+    },
+    "funnel_pass1_batched_tier_b_full": {
+      "entrypoint": "funnel_pass1_batched_tier_b",
+      "local_size": [
+        256,
+        1,
+        1
+      ],
+      "profile": "desktop",
+      "push_constant_bytes": 44,
+      "rel_source": "funnel/funnel_pass1_dot_coop.comp",
+      "sha256": "8b07cc89e2a849120e902cbbdc4607ceb6209210a01d3b2f0d50110644e6eb60",
+      "shared_memory_bytes": 3072,
+      "spv": "funnel_pass1_batched_tier_b_full.spv",
+      "spv_bytes": 139828,
+      "storage_profile": "full"
+    },
+    "funnel_pass1_batched_tier_c_core13": {
+      "entrypoint": "funnel_pass1_batched_tier_c",
+      "local_size": [
+        128,
+        1,
+        1
+      ],
+      "profile": "core13",
+      "push_constant_bytes": 44,
+      "rel_source": "funnel/funnel_pass1_dot_coop.comp",
+      "sha256": "6720cc93860102f99a04e8a704d96505fde811432851865c3fd7e37215b84960",
+      "shared_memory_bytes": 3072,
+      "spv": "funnel_pass1_batched_tier_c_core13.spv",
+      "spv_bytes": 183792,
+      "storage_profile": "core13"
+    },
+    "funnel_pass1_batched_tier_c_full": {
+      "entrypoint": "funnel_pass1_batched_tier_c",
+      "local_size": [
+        256,
+        1,
+        1
+      ],
+      "profile": "desktop",
+      "push_constant_bytes": 44,
+      "rel_source": "funnel/funnel_pass1_dot_coop.comp",
+      "sha256": "cd74843e9b585fc3b438d492c0424931a0d048c5e913d6760d334539c3413b95",
+      "shared_memory_bytes": 3072,
+      "spv": "funnel_pass1_batched_tier_c_full.spv",
+      "spv_bytes": 147364,
+      "storage_profile": "full"
+    },
+    "funnel_pass1_n1_tier_b_core13": {
+      "entrypoint": "funnel_pass1_n1_tier_b",
+      "local_size": [
+        128,
+        1,
+        1
+      ],
+      "profile": "core13",
+      "push_constant_bytes": 44,
+      "rel_source": "funnel/funnel_pass1_dot_coop.comp",
+      "sha256": "be14f2511ddba9d2a760ab030f0430e1b8bfc0b4f1584aa56f2b769733e0e5c4",
+      "shared_memory_bytes": 2560,
+      "spv": "funnel_pass1_n1_tier_b_core13.spv",
+      "spv_bytes": 306480,
+      "storage_profile": "core13"
+    },
+    "funnel_pass1_n1_tier_b_full": {
+      "entrypoint": "funnel_pass1_n1_tier_b",
+      "local_size": [
+        256,
+        1,
+        1
+      ],
+      "profile": "desktop",
+      "push_constant_bytes": 44,
+      "rel_source": "funnel/funnel_pass1_dot_coop.comp",
+      "sha256": "9df4edd21a09f7c58d5daac7817fa5219d736473d2ef1f0fd00369b2d353ba85",
+      "shared_memory_bytes": 5056,
+      "spv": "funnel_pass1_n1_tier_b_full.spv",
+      "spv_bytes": 242700,
+      "storage_profile": "full"
+    },
+    "funnel_pass1_n1_tier_c_core13": {
+      "entrypoint": "funnel_pass1_n1_tier_c",
+      "local_size": [
+        128,
+        1,
+        1
+      ],
+      "profile": "core13",
+      "push_constant_bytes": 44,
+      "rel_source": "funnel/funnel_pass1_dot_coop.comp",
+      "sha256": "1e8c46e0a0ea772aba9d573cdbdf498134ae52e27824e77b5f1e16a9b699baa2",
+      "shared_memory_bytes": 2560,
+      "spv": "funnel_pass1_n1_tier_c_core13.spv",
+      "spv_bytes": 311928,
+      "storage_profile": "core13"
+    },
+    "funnel_pass1_n1_tier_c_full": {
+      "entrypoint": "funnel_pass1_n1_tier_c",
+      "local_size": [
+        256,
+        1,
+        1
+      ],
+      "profile": "desktop",
+      "push_constant_bytes": 44,
+      "rel_source": "funnel/funnel_pass1_dot_coop.comp",
+      "sha256": "cc84db41f91cf28c62b22f14c8ed1ade5a9c942ef8b9dd91766ee80b44fa7c65",
+      "shared_memory_bytes": 5056,
+      "spv": "funnel_pass1_n1_tier_c_full.spv",
+      "spv_bytes": 248148,
+      "storage_profile": "full"
+    },
+    "funnel_pass1_sub7_n1_tier_b_full": {
+      "entrypoint": "funnel_pass1_sub7_n1_tier_b",
+      "local_size": [
+        256,
+        1,
+        1
+      ],
+      "profile": "desktop",
+      "push_constant_bytes": 16,
+      "rel_source": "funnel/funnel_pass1_dot_coop.comp",
+      "sha256": "c83d59adf9c783ab54bd33b1bc43b9387a611a91abe975c461280453304430ab",
+      "shared_memory_bytes": 1568,
+      "spv": "funnel_pass1_sub7_n1_tier_b_full.spv",
+      "spv_bytes": 104612,
+      "storage_profile": "full"
+    },
+    "funnel_pass2_mark_surv_core13": {
+      "entrypoint": "funnel_pass2_mark_surv",
+      "local_size": [
+        128,
+        1,
+        1
+      ],
+      "profile": "core13",
+      "push_constant_bytes": 12,
+      "rel_source": "funnel/funnel_pass2_norm_mark.comp",
+      "sha256": "24187bb433b937da3c9f59a4d73778837d4a8b6fa7d126dea3bc7371e6a34321",
+      "shared_memory_bytes": 0,
+      "spv": "funnel_pass2_mark_surv_core13.spv",
+      "spv_bytes": 17840,
+      "storage_profile": "core13"
+    },
+    "funnel_pass2_mark_surv_full": {
+      "entrypoint": "funnel_pass2_mark_surv",
+      "local_size": [
+        256,
+        1,
+        1
+      ],
+      "profile": "desktop",
+      "push_constant_bytes": 12,
+      "rel_source": "funnel/funnel_pass2_norm_mark.comp",
+      "sha256": "fe4aea28910e6e9ac73e00bd7f5f849d1d229ec15b6e16c34a89bb69413dfb50",
+      "shared_memory_bytes": 0,
+      "spv": "funnel_pass2_mark_surv_full.spv",
+      "spv_bytes": 15436,
+      "storage_profile": "full"
+    },
+    "funnel_pass2_norm_max_core13": {
+      "entrypoint": "funnel_pass2_norm_max",
+      "local_size": [
+        128,
+        1,
+        1
+      ],
+      "profile": "core13",
+      "push_constant_bytes": 20,
+      "rel_source": "funnel/funnel_pass2_norm_mark.comp",
+      "sha256": "7d666cf045006b80a1695551af4efeb89a831a69173466b0c83a8463eaf912bd",
+      "shared_memory_bytes": 2184,
+      "spv": "funnel_pass2_norm_max_core13.spv",
+      "spv_bytes": 76836,
+      "storage_profile": "core13"
+    },
+    "funnel_pass2_norm_max_full": {
+      "entrypoint": "funnel_pass2_norm_max",
+      "local_size": [
+        256,
+        1,
+        1
+      ],
+      "profile": "desktop",
+      "push_constant_bytes": 20,
+      "rel_source": "funnel/funnel_pass2_norm_mark.comp",
+      "sha256": "ccf423f785474498293b3bf43dceefe6abe4c2f234641a07dce4ee463bf23e4a",
+      "shared_memory_bytes": 4232,
+      "spv": "funnel_pass2_norm_max_full.spv",
+      "spv_bytes": 60768,
+      "storage_profile": "full"
+    },
+    "funnel_pass3_fp32_u128_core13": {
+      "entrypoint": "funnel_pass3_fp32_u128",
+      "local_size": [
+        128,
+        1,
+        1
+      ],
+      "profile": "core13",
+      "push_constant_bytes": 40,
+      "rel_source": "funnel/funnel_pass3_exact.comp",
+      "sha256": "c6dc2a9ed60687ec5927bb2c643e1a294dd8ee59ab68eb29c09607bc06a291e1",
+      "shared_memory_bytes": 3732,
+      "spv": "funnel_pass3_fp32_u128_core13.spv",
+      "spv_bytes": 233744,
+      "storage_profile": "core13"
+    },
+    "funnel_pass3_fp32_u128_full": {
+      "entrypoint": "funnel_pass3_fp32_u128",
+      "local_size": [
+        256,
+        1,
+        1
+      ],
+      "profile": "desktop",
+      "push_constant_bytes": 40,
+      "rel_source": "funnel/funnel_pass3_exact.comp",
+      "sha256": "8a9db26123ad3c9b0917b37ede821c9bcc3fea90e5f63f07e752c744f363fecb",
+      "shared_memory_bytes": 7316,
+      "spv": "funnel_pass3_fp32_u128_full.spv",
+      "spv_bytes": 183380,
+      "storage_profile": "full"
+    },
+    "funnel_pass3_i64_core13": {
+      "entrypoint": "funnel_pass3_i64",
+      "local_size": [
+        128,
+        1,
+        1
+      ],
+      "profile": "core13",
+      "push_constant_bytes": 40,
+      "rel_source": "funnel/funnel_pass3_exact.comp",
+      "sha256": "5472b9f4112a96f9d04f2737333598ad303efdb46d1dd9a1c709082bb37fe5a0",
+      "shared_memory_bytes": 3828,
+      "spv": "funnel_pass3_i64_core13.spv",
+      "spv_bytes": 288976,
+      "storage_profile": "core13"
+    },
+    "funnel_pass3_i64_full": {
+      "entrypoint": "funnel_pass3_i64",
+      "local_size": [
+        256,
+        1,
+        1
+      ],
+      "profile": "desktop",
+      "push_constant_bytes": 40,
+      "rel_source": "funnel/funnel_pass3_exact.comp",
+      "sha256": "70cc8962090c8cc0ab75cf7e1197865acf0fd9b1cdc6ab1f33880a7f1e05aa4e",
+      "shared_memory_bytes": 6388,
+      "spv": "funnel_pass3_i64_full.spv",
+      "spv_bytes": 249052,
+      "storage_profile": "full"
+    },
+    "funnel_pass3_sub7_w16_i64_full": {
+      "entrypoint": "funnel_pass3_sub7_w16_i64",
+      "local_size": [
+        256,
+        1,
+        1
+      ],
+      "profile": "desktop",
+      "push_constant_bytes": 32,
+      "rel_source": "funnel/funnel_pass3_exact.comp",
+      "sha256": "50e01abe855bffbbe4e6823ea9852c443165e1305b5e9434f1eaa3a8dcd8ba60",
+      "shared_memory_bytes": 1380,
+      "spv": "funnel_pass3_sub7_w16_i64_full.spv",
+      "spv_bytes": 115220,
+      "storage_profile": "full"
+    },
+    "gemm_bf16_fast_portable_core13": {
+      "entrypoint": "gemm_bf16_fast_portable",
+      "local_size": [
+        128,
+        1,
+        1
+      ],
+      "profile": "core13",
+      "push_constant_bytes": 36,
+      "rel_source": "gemm/gemm_bf16_fast_coop.comp",
+      "sha256": "a8e1c7791b78f20de9047babd458957fabbc5562edb5a61737458ebdd31dcd20",
+      "shared_memory_bytes": 8320,
+      "spv": "gemm_bf16_fast_portable_core13.spv",
+      "spv_bytes": 142224,
+      "storage_profile": "core13"
+    },
+    "gemm_bf16_fast_portable_full": {
+      "entrypoint": "gemm_bf16_fast_portable",
+      "local_size": [
+        256,
+        1,
+        1
+      ],
+      "profile": "desktop",
+      "push_constant_bytes": 36,
+      "rel_source": "gemm/gemm_bf16_fast_coop.comp",
+      "sha256": "ebb794979416dd0abf38343583792f43fd4cba6144619af9279a57096e99883b",
+      "shared_memory_bytes": 8320,
+      "spv": "gemm_bf16_fast_portable_full.spv",
+      "spv_bytes": 120340,
+      "storage_profile": "full"
+    },
+    "gemm_bf16_fast_tier_a_full": {
+      "entrypoint": "gemm_bf16_fast_tier_a",
+      "local_size": [
+        128,
+        1,
+        1
+      ],
+      "profile": "desktop",
+      "push_constant_bytes": 36,
+      "rel_source": "gemm/gemm_bf16_fast_coop.comp",
+      "sha256": "cb3986e4ea8d69cb75aef659de2ae1e56d1a3f34fcd324d3de2c8bf50ae2c526",
+      "shared_memory_bytes": 12416,
+      "spv": "gemm_bf16_fast_tier_a_full.spv",
+      "spv_bytes": 218364,
+      "storage_profile": "full"
+    },
+    "gemm_direct_int_tier_a_full": {
+      "entrypoint": "gemm_direct_int_tier_a",
+      "local_size": [
+        256,
+        1,
+        1
+      ],
+      "profile": "desktop",
+      "push_constant_bytes": 52,
+      "rel_source": "gemm/gemm_direct_int_coop.comp",
+      "sha256": "7823ad1f9a04716367d767241530209405a52ae4b38f14c762a4522d6fb0af4b",
+      "shared_memory_bytes": 11272,
+      "spv": "gemm_direct_int_tier_a_full.spv",
+      "spv_bytes": 518536,
+      "storage_profile": "full"
+    },
+    "gemm_direct_int_tier_b_core13": {
+      "entrypoint": "gemm_direct_int_tier_b",
+      "local_size": [
+        128,
+        1,
+        1
+      ],
+      "profile": "core13",
+      "push_constant_bytes": 52,
+      "rel_source": "gemm/gemm_direct_int_coop.comp",
+      "sha256": "72ecd808d892678c54d6bb7b839d6a5fc52383a84dafd6ddef38f7504486363f",
+      "shared_memory_bytes": 8832,
+      "spv": "gemm_direct_int_tier_b_core13.spv",
+      "spv_bytes": 544936,
+      "storage_profile": "core13"
+    },
+    "gemm_direct_int_tier_b_full": {
+      "entrypoint": "gemm_direct_int_tier_b",
+      "local_size": [
+        256,
+        1,
+        1
+      ],
+      "profile": "desktop",
+      "push_constant_bytes": 52,
+      "rel_source": "gemm/gemm_direct_int_coop.comp",
+      "sha256": "7e6f70c7b88f668852a312a6ce998a9ee570f6d4dc700b9e6e3dcd8d8f489036",
+      "shared_memory_bytes": 8832,
+      "spv": "gemm_direct_int_tier_b_full.spv",
+      "spv_bytes": 465792,
+      "storage_profile": "full"
+    },
+    "gemm_direct_int_tier_c_core13": {
+      "entrypoint": "gemm_direct_int_tier_c",
+      "local_size": [
+        128,
+        1,
+        1
+      ],
+      "profile": "core13",
+      "push_constant_bytes": 52,
+      "rel_source": "gemm/gemm_direct_int_coop.comp",
+      "sha256": "2153c66b596d0762e7a4b3209f8ea2157f9d6d0fa3cf7b4492a250797e2b3880",
+      "shared_memory_bytes": 8832,
+      "spv": "gemm_direct_int_tier_c_core13.spv",
+      "spv_bytes": 550792,
+      "storage_profile": "core13"
+    },
+    "gemm_direct_int_tier_c_full": {
+      "entrypoint": "gemm_direct_int_tier_c",
+      "local_size": [
+        256,
+        1,
+        1
+      ],
+      "profile": "desktop",
+      "push_constant_bytes": 52,
+      "rel_source": "gemm/gemm_direct_int_coop.comp",
+      "sha256": "c44374e67b3e197bf11b050b711c49b5734c4d02bdb2b718985df0618929b990",
+      "shared_memory_bytes": 8832,
+      "spv": "gemm_direct_int_tier_c_full.spv",
+      "spv_bytes": 471648,
+      "storage_profile": "full"
+    },
+    "gemm_direct_int_u128_core13": {
+      "entrypoint": "gemm_direct_int_u128",
+      "local_size": [
+        128,
+        1,
+        1
+      ],
+      "profile": "core13",
+      "push_constant_bytes": 52,
+      "rel_source": "gemm/gemm_direct_int_coop.comp",
+      "sha256": "a9ffcb17f9407597726b8fb647915832520279ab9ec5ee5628761afd6d566245",
+      "shared_memory_bytes": 4736,
+      "spv": "gemm_direct_int_u128_core13.spv",
+      "spv_bytes": 567424,
+      "storage_profile": "core13"
+    },
+    "gemm_direct_int_u128_full": {
+      "entrypoint": "gemm_direct_int_u128",
+      "local_size": [
+        256,
+        1,
+        1
+      ],
+      "profile": "desktop",
+      "push_constant_bytes": 52,
+      "rel_source": "gemm/gemm_direct_int_coop.comp",
+      "sha256": "2d8095d5f1960cc162b3da74c5e6fbb9caad7736f03ac7567094e7f2d5c3c36a",
+      "shared_memory_bytes": 4736,
+      "spv": "gemm_direct_int_u128_full.spv",
+      "spv_bytes": 442248,
+      "storage_profile": "full"
+    },
+    "gemm_dyadic_strict_bf16_fp16_core13": {
+      "entrypoint": "gemm_dyadic_strict_bf16_fp16",
+      "local_size": [
+        128,
+        1,
+        1
+      ],
+      "profile": "core13",
+      "push_constant_bytes": 40,
+      "rel_source": "gemm/gemm_dyadic_strict_fallback.comp",
+      "sha256": "cf804db684f18274091c7ddc17afb523da17bfa2a6e223f183be3a8460b7f097",
+      "shared_memory_bytes": 8192,
+      "spv": "gemm_dyadic_strict_bf16_fp16_core13.spv",
+      "spv_bytes": 1055512,
+      "storage_profile": "core13"
+    },
+    "gemm_dyadic_strict_bf16_fp16_full": {
+      "entrypoint": "gemm_dyadic_strict_bf16_fp16",
+      "local_size": [
+        256,
+        1,
+        1
+      ],
+      "profile": "desktop",
+      "push_constant_bytes": 40,
+      "rel_source": "gemm/gemm_dyadic_strict_fallback.comp",
+      "sha256": "1e54b80dcede4b6b285a69a73140bcfdfa62af79fa4293ae62b3a34fdc873aae",
+      "shared_memory_bytes": 11264,
+      "spv": "gemm_dyadic_strict_bf16_fp16_full.spv",
+      "spv_bytes": 883936,
+      "storage_profile": "full"
+    },
+    "gemm_dyadic_strict_fp32_u128_core13": {
+      "entrypoint": "gemm_dyadic_strict_fp32_u128",
+      "local_size": [
+        128,
+        1,
+        1
+      ],
+      "profile": "core13",
+      "push_constant_bytes": 40,
+      "rel_source": "gemm/gemm_dyadic_strict_fallback.comp",
+      "sha256": "050cb837307bc5b9aec1a62d8f7ced6d5e0c2557cee4c195bb2b5ec35b6c7139",
+      "shared_memory_bytes": 8192,
+      "spv": "gemm_dyadic_strict_fp32_u128_core13.spv",
+      "spv_bytes": 1092816,
+      "storage_profile": "core13"
+    },
+    "gemm_dyadic_strict_fp32_u128_full": {
+      "entrypoint": "gemm_dyadic_strict_fp32_u128",
+      "local_size": [
+        256,
+        1,
+        1
+      ],
+      "profile": "desktop",
+      "push_constant_bytes": 40,
+      "rel_source": "gemm/gemm_dyadic_strict_fallback.comp",
+      "sha256": "eab05e7320a3968b54220058dcc8b460da41182907faac9c9d229f93a479218a",
+      "shared_memory_bytes": 11264,
+      "spv": "gemm_dyadic_strict_fp32_u128_full.spv",
+      "spv_bytes": 895372,
+      "storage_profile": "full"
+    },
+    "gemm_fp16_fast_portable_core13": {
+      "entrypoint": "gemm_fp16_fast_portable",
+      "local_size": [
+        128,
+        1,
+        1
+      ],
+      "profile": "core13",
+      "push_constant_bytes": 36,
+      "rel_source": "gemm/gemm_fp16_fast_coop.comp",
+      "sha256": "b259eda82f34e6e0ed9d828fd1524c65faa6fed7342bfe382fc85727d3de6196",
+      "shared_memory_bytes": 8192,
+      "spv": "gemm_fp16_fast_portable_core13.spv",
+      "spv_bytes": 146372,
+      "storage_profile": "core13"
+    },
+    "gemm_fp16_fast_portable_full": {
+      "entrypoint": "gemm_fp16_fast_portable",
+      "local_size": [
+        256,
+        1,
+        1
+      ],
+      "profile": "desktop",
+      "push_constant_bytes": 36,
+      "rel_source": "gemm/gemm_fp16_fast_coop.comp",
+      "sha256": "f73a4b96869efcba9e9dc0a5271be9275a91868f27a1a76922a9bc8879bd3169",
+      "shared_memory_bytes": 8192,
+      "spv": "gemm_fp16_fast_portable_full.spv",
+      "spv_bytes": 124504,
+      "storage_profile": "full"
+    },
+    "gemm_fp16_fast_tier_a_full": {
+      "entrypoint": "gemm_fp16_fast_tier_a",
+      "local_size": [
+        128,
+        1,
+        1
+      ],
+      "profile": "desktop",
+      "push_constant_bytes": 36,
+      "rel_source": "gemm/gemm_fp16_fast_coop.comp",
+      "sha256": "b96ec4c80d1bfb02c2560cb37d0de98441d5a65f3b1ca5d815d004f3fd359772",
+      "shared_memory_bytes": 12800,
+      "spv": "gemm_fp16_fast_tier_a_full.spv",
+      "spv_bytes": 128248,
+      "storage_profile": "full"
+    },
+    "gemm_passthrough_bf16_portable_core13": {
+      "entrypoint": "gemm_passthrough_bf16_portable",
+      "local_size": [
+        128,
+        1,
+        1
+      ],
+      "profile": "core13",
+      "push_constant_bytes": 36,
+      "rel_source": "gemm/gemm_bf16_fast_coop.comp",
+      "sha256": "a6055126d2afb757436b9ac6a09634e647f83a2e9e041b5c530b3165b64ef1f8",
+      "shared_memory_bytes": 8192,
+      "spv": "gemm_passthrough_bf16_portable_core13.spv",
+      "spv_bytes": 82176,
+      "storage_profile": "core13"
+    },
+    "gemm_passthrough_bf16_portable_full": {
+      "entrypoint": "gemm_passthrough_bf16_portable",
+      "local_size": [
+        256,
+        1,
+        1
+      ],
+      "profile": "desktop",
+      "push_constant_bytes": 36,
+      "rel_source": "gemm/gemm_bf16_fast_coop.comp",
+      "sha256": "af7f69be0557a90d581c698778037f892d54a54652218d80c68ffa3529ba44f2",
+      "shared_memory_bytes": 8192,
+      "spv": "gemm_passthrough_bf16_portable_full.spv",
+      "spv_bytes": 69140,
+      "storage_profile": "full"
+    },
+    "gemm_passthrough_bf16_tier_a_full": {
+      "entrypoint": "gemm_passthrough_bf16_tier_a",
+      "local_size": [
+        128,
+        1,
+        1
+      ],
+      "profile": "desktop",
+      "push_constant_bytes": 36,
+      "rel_source": "gemm/gemm_bf16_fast_coop.comp",
+      "sha256": "b505748ec8846c15cb8738d30e7b6349663cf6e4861e045922cc96f49efce5e1",
+      "shared_memory_bytes": 12288,
+      "spv": "gemm_passthrough_bf16_tier_a_full.spv",
+      "spv_bytes": 129160,
+      "storage_profile": "full"
+    },
+    "gemm_passthrough_fp16_portable_core13": {
+      "entrypoint": "gemm_passthrough_fp16_portable",
+      "local_size": [
+        128,
+        1,
+        1
+      ],
+      "profile": "core13",
+      "push_constant_bytes": 36,
+      "rel_source": "gemm/gemm_fp16_fast_coop.comp",
+      "sha256": "baa10d8aa8d03530e5645658a993603cbb12203b2930c5d2e9e9d725b3f74f67",
+      "shared_memory_bytes": 8192,
+      "spv": "gemm_passthrough_fp16_portable_core13.spv",
+      "spv_bytes": 83368,
+      "storage_profile": "core13"
+    },
+    "gemm_passthrough_fp16_portable_full": {
+      "entrypoint": "gemm_passthrough_fp16_portable",
+      "local_size": [
+        256,
+        1,
+        1
+      ],
+      "profile": "desktop",
+      "push_constant_bytes": 36,
+      "rel_source": "gemm/gemm_fp16_fast_coop.comp",
+      "sha256": "a298b0fb3d5463f5621d22a9b7ebf17b0538ec90d57a0570d20b5f1c18e25d8b",
+      "shared_memory_bytes": 8192,
+      "spv": "gemm_passthrough_fp16_portable_full.spv",
+      "spv_bytes": 70332,
+      "storage_profile": "full"
+    },
+    "gemm_passthrough_fp16_tier_a_full": {
+      "entrypoint": "gemm_passthrough_fp16_tier_a",
+      "local_size": [
+        128,
+        1,
+        1
+      ],
+      "profile": "desktop",
+      "push_constant_bytes": 36,
+      "rel_source": "gemm/gemm_fp16_fast_coop.comp",
+      "sha256": "ee0d229eedf7546399fb52691c6287ff938139f266cefdb464d782b54cf12312",
+      "shared_memory_bytes": 12800,
+      "spv": "gemm_passthrough_fp16_tier_a_full.spv",
+      "spv_bytes": 73528,
+      "storage_profile": "full"
+    },
+    "gemm_verify_suite_tier_b_core13": {
+      "entrypoint": "gemm_verify_suite_tier_b",
+      "local_size": [
+        128,
+        1,
+        1
+      ],
+      "profile": "core13",
+      "push_constant_bytes": 44,
+      "rel_source": "gemm/gemm_direct_int_coop.comp",
+      "sha256": "fd318fa3431ca33c37349bfc9e5d573d165ce845ad8555ce3aae882d92af0267",
+      "shared_memory_bytes": 0,
+      "spv": "gemm_verify_suite_tier_b_core13.spv",
+      "spv_bytes": 24872,
+      "storage_profile": "core13"
+    },
+    "gemm_verify_suite_tier_b_full": {
+      "entrypoint": "gemm_verify_suite_tier_b",
+      "local_size": [
+        256,
+        1,
+        1
+      ],
+      "profile": "desktop",
+      "push_constant_bytes": 44,
+      "rel_source": "gemm/gemm_direct_int_coop.comp",
+      "sha256": "55622cc89c691feb9abdd84a87a33a77dd0415f6990f38720c95f40f10ab83d9",
+      "shared_memory_bytes": 0,
+      "spv": "gemm_verify_suite_tier_b_full.spv",
+      "spv_bytes": 24872,
+      "storage_profile": "full"
+    },
+    "gemm_verify_suite_tier_c_core13": {
+      "entrypoint": "gemm_verify_suite_tier_c",
+      "local_size": [
+        128,
+        1,
+        1
+      ],
+      "profile": "core13",
+      "push_constant_bytes": 44,
+      "rel_source": "gemm/gemm_direct_int_coop.comp",
+      "sha256": "80a34ad82e64b37ab625e8673e492bdebc9f465ed6eea1518e86ec11c2660459",
+      "shared_memory_bytes": 0,
+      "spv": "gemm_verify_suite_tier_c_core13.spv",
+      "spv_bytes": 26172,
+      "storage_profile": "core13"
+    },
+    "gemm_verify_suite_tier_c_full": {
+      "entrypoint": "gemm_verify_suite_tier_c",
+      "local_size": [
+        256,
+        1,
+        1
+      ],
+      "profile": "desktop",
+      "push_constant_bytes": 44,
+      "rel_source": "gemm/gemm_direct_int_coop.comp",
+      "sha256": "63fd6d54a5fba21d21094768ea8479aa733ebc31db5406721b891ffe867168e8",
+      "shared_memory_bytes": 0,
+      "spv": "gemm_verify_suite_tier_c_full.spv",
+      "spv_bytes": 26172,
+      "storage_profile": "full"
+    },
+    "gemv_bf16_fast_n1_core13": {
+      "entrypoint": "gemv_bf16_fast_n1",
+      "local_size": [
+        128,
+        1,
+        1
+      ],
+      "profile": "core13",
+      "push_constant_bytes": 36,
+      "rel_source": "gemv/gemv_bf16_fast.comp",
+      "sha256": "cf1b854c29b7150cf1cd5a7a376b200d674d1bd6743ad0a9b14e1e07c9af59f0",
+      "shared_memory_bytes": 5184,
+      "spv": "gemv_bf16_fast_n1_core13.spv",
+      "spv_bytes": 158596,
+      "storage_profile": "core13"
+    },
+    "gemv_bf16_fast_n1_full": {
+      "entrypoint": "gemv_bf16_fast_n1",
+      "local_size": [
+        256,
+        1,
+        1
+      ],
+      "profile": "desktop",
+      "push_constant_bytes": 36,
+      "rel_source": "gemv/gemv_bf16_fast.comp",
+      "sha256": "1f380bd1d52e398bd3f05e5700e8c361a7f409b827f0a482e0fbded1be1bc72d",
+      "shared_memory_bytes": 5184,
+      "spv": "gemv_bf16_fast_n1_full.spv",
+      "spv_bytes": 162920,
+      "storage_profile": "full"
+    },
+    "gemv_bf16_fast_n4_core13": {
+      "entrypoint": "gemv_bf16_fast_n4",
+      "local_size": [
+        128,
+        1,
+        1
+      ],
+      "profile": "core13",
+      "push_constant_bytes": 36,
+      "rel_source": "gemv/gemv_bf16_fast.comp",
+      "sha256": "747bdbcdafffbd789e440f3402abedf197a218b5c1f5641cec9f3342a739ac10",
+      "shared_memory_bytes": 5184,
+      "spv": "gemv_bf16_fast_n4_core13.spv",
+      "spv_bytes": 147252,
+      "storage_profile": "core13"
+    },
+    "gemv_bf16_fast_n4_full": {
+      "entrypoint": "gemv_bf16_fast_n4",
+      "local_size": [
+        256,
+        1,
+        1
+      ],
+      "profile": "desktop",
+      "push_constant_bytes": 36,
+      "rel_source": "gemv/gemv_bf16_fast.comp",
+      "sha256": "0450da639bf026cf91ff8ad3511f43d0bd321f92107ef6054ca974146c29c1e2",
+      "shared_memory_bytes": 5184,
+      "spv": "gemv_bf16_fast_n4_full.spv",
+      "spv_bytes": 151576,
+      "storage_profile": "full"
+    },
+    "gemv_fp16_fast_n1_core13": {
+      "entrypoint": "gemv_fp16_fast_n1",
+      "local_size": [
+        128,
+        1,
+        1
+      ],
+      "profile": "core13",
+      "push_constant_bytes": 36,
+      "rel_source": "gemv/gemv_fp16_fast.comp",
+      "sha256": "3b80f96515605bc4bfe7d090dc2829bb1e9ee6995340ac6b910cd29c517c4400",
+      "shared_memory_bytes": 5184,
+      "spv": "gemv_fp16_fast_n1_core13.spv",
+      "spv_bytes": 216300,
+      "storage_profile": "core13"
+    },
+    "gemv_fp16_fast_n1_full": {
+      "entrypoint": "gemv_fp16_fast_n1",
+      "local_size": [
+        256,
+        1,
+        1
+      ],
+      "profile": "desktop",
+      "push_constant_bytes": 36,
+      "rel_source": "gemv/gemv_fp16_fast.comp",
+      "sha256": "8314b2c8e7345715c70e8ebeffb0ddfd148e76f353b7faac1b865b8ca839f768",
+      "shared_memory_bytes": 5184,
+      "spv": "gemv_fp16_fast_n1_full.spv",
+      "spv_bytes": 186988,
+      "storage_profile": "full"
+    },
+    "gemv_fp16_fast_n1_tier_a_full": {
+      "entrypoint": "gemv_fp16_fast_n1_tier_a",
+      "local_size": [
+        256,
+        1,
+        1
+      ],
+      "profile": "desktop",
+      "push_constant_bytes": 88,
+      "rel_source": "gemv/gemv_fp16_fast.comp",
+      "sha256": "808a612f87579c782a5e886673db525e3c6d0989d26be3c2c885bdd43f6a36fd",
+      "shared_memory_bytes": 512,
+      "spv": "gemv_fp16_fast_n1_tier_a_full.spv",
+      "spv_bytes": 151752,
+      "storage_profile": "full"
+    },
+    "gemv_fp16_fast_n4_core13": {
+      "entrypoint": "gemv_fp16_fast_n4",
+      "local_size": [
+        128,
+        1,
+        1
+      ],
+      "profile": "core13",
+      "push_constant_bytes": 36,
+      "rel_source": "gemv/gemv_fp16_fast.comp",
+      "sha256": "ad7a05a9bf06bc9e9e9c219741719263ae5bd4eacff7d4e46b0f4e3a17d512c3",
+      "shared_memory_bytes": 5184,
+      "spv": "gemv_fp16_fast_n4_core13.spv",
+      "spv_bytes": 176640,
+      "storage_profile": "core13"
+    },
+    "gemv_fp16_fast_n4_full": {
+      "entrypoint": "gemv_fp16_fast_n4",
+      "local_size": [
+        256,
+        1,
+        1
+      ],
+      "profile": "desktop",
+      "push_constant_bytes": 36,
+      "rel_source": "gemv/gemv_fp16_fast.comp",
+      "sha256": "4e4eba8f0539a353083957c053dc198559603423a126dc4ce0aa25ed30ed9265",
+      "shared_memory_bytes": 5184,
+      "spv": "gemv_fp16_fast_n4_full.spv",
+      "spv_bytes": 147328,
+      "storage_profile": "full"
+    },
+    "gemv_fp16_fast_sub23_n1_tier_a_full": {
+      "entrypoint": "gemv_fp16_fast_sub23_n1_tier_a",
+      "local_size": [
+        256,
+        1,
+        1
+      ],
+      "profile": "desktop",
+      "push_constant_bytes": 48,
+      "rel_source": "gemv/gemv_fp16_fast.comp",
+      "sha256": "2c417620148529fb6ba2481487e1414db61fd4dd5801c3e6a949840b98a5607b",
+      "shared_memory_bytes": 512,
+      "spv": "gemv_fp16_fast_sub23_n1_tier_a_full.spv",
+      "spv_bytes": 71244,
+      "storage_profile": "full"
+    },
+    "gemv_fp8_swiz_tier_b_core13": {
+      "entrypoint": "gemv_fp8_swiz_tier_b",
+      "local_size": [
+        128,
+        1,
+        1
+      ],
+      "profile": "core13",
+      "push_constant_bytes": 40,
+      "rel_source": "gemv/gemv_fp8_fast.comp",
+      "sha256": "78698fd42f999d0c4c29c64309e9e63d3d35cbc13c915fe338f0dfbc67ee43c5",
+      "shared_memory_bytes": 5184,
+      "spv": "gemv_fp8_swiz_tier_b_core13.spv",
+      "spv_bytes": 399352,
+      "storage_profile": "core13"
+    },
+    "gemv_fp8_swiz_tier_b_full": {
+      "entrypoint": "gemv_fp8_swiz_tier_b",
+      "local_size": [
+        256,
+        1,
+        1
+      ],
+      "profile": "desktop",
+      "push_constant_bytes": 40,
+      "rel_source": "gemv/gemv_fp8_fast.comp",
+      "sha256": "89dff86cd488db9363b91e81d34287582bfa37a6c851f3634164cd0f6e5d8d78",
+      "shared_memory_bytes": 5184,
+      "spv": "gemv_fp8_swiz_tier_b_full.spv",
+      "spv_bytes": 331452,
+      "storage_profile": "full"
+    },
+    "gemv_fp8_swiz_tier_c_core13": {
+      "entrypoint": "gemv_fp8_swiz_tier_c",
+      "local_size": [
+        128,
+        1,
+        1
+      ],
+      "profile": "core13",
+      "push_constant_bytes": 40,
+      "rel_source": "gemv/gemv_fp8_fast.comp",
+      "sha256": "572cee780a50dd5ce2ec7c680c997475c145c0fcc9b1cce5593bba4931b3b4d2",
+      "shared_memory_bytes": 5184,
+      "spv": "gemv_fp8_swiz_tier_c_core13.spv",
+      "spv_bytes": 409184,
+      "storage_profile": "core13"
+    },
+    "gemv_fp8_swiz_tier_c_full": {
+      "entrypoint": "gemv_fp8_swiz_tier_c",
+      "local_size": [
+        256,
+        1,
+        1
+      ],
+      "profile": "desktop",
+      "push_constant_bytes": 40,
+      "rel_source": "gemv/gemv_fp8_fast.comp",
+      "sha256": "ada9194e29c0b9ec74bad70cddd93e55dcc5c24b3e30430f3d838c4067ce3aa3",
+      "shared_memory_bytes": 5184,
+      "spv": "gemv_fp8_swiz_tier_c_full.spv",
+      "spv_bytes": 341284,
+      "storage_profile": "full"
+    },
+    "gemv_gptq_swiz_tier_b_core13": {
+      "entrypoint": "gemv_gptq_swiz_tier_b",
+      "local_size": [
+        128,
+        1,
+        1
+      ],
+      "profile": "core13",
+      "push_constant_bytes": 40,
+      "rel_source": "gemv/gemv_gptq_fast.comp",
+      "sha256": "6ecf35c129b467e6c69d072d3d883a051b5bedbff2e83df4b256d0dbadd56c21",
+      "shared_memory_bytes": 5184,
+      "spv": "gemv_gptq_swiz_tier_b_core13.spv",
+      "spv_bytes": 546968,
+      "storage_profile": "core13"
+    },
+    "gemv_gptq_swiz_tier_b_full": {
+      "entrypoint": "gemv_gptq_swiz_tier_b",
+      "local_size": [
+        256,
+        1,
+        1
+      ],
+      "profile": "desktop",
+      "push_constant_bytes": 40,
+      "rel_source": "gemv/gemv_gptq_fast.comp",
+      "sha256": "09d611a98e8b252839970e80bd5bd507f2cc624d89894a4f2981bd16f9650c7d",
+      "shared_memory_bytes": 5184,
+      "spv": "gemv_gptq_swiz_tier_b_full.spv",
+      "spv_bytes": 450032,
+      "storage_profile": "full"
+    },
+    "gemv_gptq_swiz_tier_c_core13": {
+      "entrypoint": "gemv_gptq_swiz_tier_c",
+      "local_size": [
+        128,
+        1,
+        1
+      ],
+      "profile": "core13",
+      "push_constant_bytes": 40,
+      "rel_source": "gemv/gemv_gptq_fast.comp",
+      "sha256": "4a987b68c67826293f40992ac1480991c90206b844592bd15942f4da262ddca3",
+      "shared_memory_bytes": 5184,
+      "spv": "gemv_gptq_swiz_tier_c_core13.spv",
+      "spv_bytes": 558312,
+      "storage_profile": "core13"
+    },
+    "gemv_gptq_swiz_tier_c_full": {
+      "entrypoint": "gemv_gptq_swiz_tier_c",
+      "local_size": [
+        256,
+        1,
+        1
+      ],
+      "profile": "desktop",
+      "push_constant_bytes": 40,
+      "rel_source": "gemv/gemv_gptq_fast.comp",
+      "sha256": "cd37bdcdf82ba03a7c724a9c912cd1b177af0feda72cda02d0c9ecf43d96a906",
+      "shared_memory_bytes": 5184,
+      "spv": "gemv_gptq_swiz_tier_c_full.spv",
+      "spv_bytes": 461376,
+      "storage_profile": "full"
+    },
+    "gemv_int8_swiz_tier_b_core13": {
+      "entrypoint": "gemv_int8_swiz_tier_b",
+      "local_size": [
+        128,
+        1,
+        1
+      ],
+      "profile": "core13",
+      "push_constant_bytes": 40,
+      "rel_source": "gemv/gemv_int8_fast.comp",
+      "sha256": "063ad13d0d92be17d243f403aca72f00ad993ca9da830f158fdb7ccd0dfb298d",
+      "shared_memory_bytes": 5184,
+      "spv": "gemv_int8_swiz_tier_b_core13.spv",
+      "spv_bytes": 549316,
+      "storage_profile": "core13"
+    },
+    "gemv_int8_swiz_tier_b_full": {
+      "entrypoint": "gemv_int8_swiz_tier_b",
+      "local_size": [
+        256,
+        1,
+        1
+      ],
+      "profile": "desktop",
+      "push_constant_bytes": 40,
+      "rel_source": "gemv/gemv_int8_fast.comp",
+      "sha256": "175bfe78bf41dca72801df793b59ec6c48952fa3b82c94c51d9a00c3977eacac",
+      "shared_memory_bytes": 5184,
+      "spv": "gemv_int8_swiz_tier_b_full.spv",
+      "spv_bytes": 452380,
+      "storage_profile": "full"
+    },
+    "gemv_int8_swiz_tier_c_core13": {
+      "entrypoint": "gemv_int8_swiz_tier_c",
+      "local_size": [
+        128,
+        1,
+        1
+      ],
+      "profile": "core13",
+      "push_constant_bytes": 40,
+      "rel_source": "gemv/gemv_int8_fast.comp",
+      "sha256": "edde992067c4493deb8402b068179df4c72d5ecacf55dd254ef929cf4b4eecbf",
+      "shared_memory_bytes": 5184,
+      "spv": "gemv_int8_swiz_tier_c_core13.spv",
+      "spv_bytes": 560660,
+      "storage_profile": "core13"
+    },
+    "gemv_int8_swiz_tier_c_full": {
+      "entrypoint": "gemv_int8_swiz_tier_c",
+      "local_size": [
+        256,
+        1,
+        1
+      ],
+      "profile": "desktop",
+      "push_constant_bytes": 40,
+      "rel_source": "gemv/gemv_int8_fast.comp",
+      "sha256": "525321d3223b54e4db1eebeb58c5bb9d028b8e0735804d71ad66e479e4ec5be6",
+      "shared_memory_bytes": 5184,
+      "spv": "gemv_int8_swiz_tier_c_full.spv",
+      "spv_bytes": 463724,
+      "storage_profile": "full"
+    },
+    "gemv_nvfp4_swiz_tier_b_core13": {
+      "entrypoint": "gemv_nvfp4_swiz_tier_b",
+      "local_size": [
+        128,
+        1,
+        1
+      ],
+      "profile": "core13",
+      "push_constant_bytes": 40,
+      "rel_source": "gemv/gemv_nvfp4_fast.comp",
+      "sha256": "89c0da7e79782a76a31a0c530fbaf0fd6e366c09f70c898f330d5593267720f3",
+      "shared_memory_bytes": 5184,
+      "spv": "gemv_nvfp4_swiz_tier_b_core13.spv",
+      "spv_bytes": 466940,
+      "storage_profile": "core13"
+    },
+    "gemv_nvfp4_swiz_tier_b_full": {
+      "entrypoint": "gemv_nvfp4_swiz_tier_b",
+      "local_size": [
+        256,
+        1,
+        1
+      ],
+      "profile": "desktop",
+      "push_constant_bytes": 40,
+      "rel_source": "gemv/gemv_nvfp4_fast.comp",
+      "sha256": "11c71078789fe99c5f5b76da37e56534ef9dd0eb82551630dda1b30b3c486485",
+      "shared_memory_bytes": 5184,
+      "spv": "gemv_nvfp4_swiz_tier_b_full.spv",
+      "spv_bytes": 392456,
+      "storage_profile": "full"
+    },
+    "gemv_nvfp4_swiz_tier_c_core13": {
+      "entrypoint": "gemv_nvfp4_swiz_tier_c",
+      "local_size": [
+        128,
+        1,
+        1
+      ],
+      "profile": "core13",
+      "push_constant_bytes": 40,
+      "rel_source": "gemv/gemv_nvfp4_fast.comp",
+      "sha256": "f953ec6a3d227f55f784c517192326daccc54e43ed3f4ac963530b79072e0820",
+      "shared_memory_bytes": 5184,
+      "spv": "gemv_nvfp4_swiz_tier_c_core13.spv",
+      "spv_bytes": 478284,
+      "storage_profile": "core13"
+    },
+    "gemv_nvfp4_swiz_tier_c_full": {
+      "entrypoint": "gemv_nvfp4_swiz_tier_c",
+      "local_size": [
+        256,
+        1,
+        1
+      ],
+      "profile": "desktop",
+      "push_constant_bytes": 40,
+      "rel_source": "gemv/gemv_nvfp4_fast.comp",
+      "sha256": "daab613d8d1ce3d22ecff52ad49dcc20f65aad2e402fb563a2da991726f5f66b",
+      "shared_memory_bytes": 5184,
+      "spv": "gemv_nvfp4_swiz_tier_c_full.spv",
+      "spv_bytes": 403800,
+      "storage_profile": "full"
+    },
+    "gemv_passthrough_native_core13": {
+      "entrypoint": "gemv_passthrough_native",
+      "local_size": [
+        128,
+        1,
+        1
+      ],
+      "profile": "core13",
+      "push_constant_bytes": 64,
+      "rel_source": "gemv/gemv_bf16_fast.comp",
+      "sha256": "b8041a40148be54fd95e789fb793baf1da169f787d79bee0363bf5968dfbee92",
+      "shared_memory_bytes": 1024,
+      "spv": "gemv_passthrough_native_core13.spv",
+      "spv_bytes": 103676,
+      "storage_profile": "core13"
+    },
+    "gemv_passthrough_native_full": {
+      "entrypoint": "gemv_passthrough_native",
+      "local_size": [
+        256,
+        1,
+        1
+      ],
+      "profile": "desktop",
+      "push_constant_bytes": 64,
+      "rel_source": "gemv/gemv_bf16_fast.comp",
+      "sha256": "b30b55bc6d1ae0d6391902c74918df4afeb50f5d137841c362363901b487e13f",
+      "shared_memory_bytes": 1024,
+      "spv": "gemv_passthrough_native_full.spv",
+      "spv_bytes": 90776,
+      "storage_profile": "full"
+    },
+    "gemv_prequant_raw_tier_b_core13": {
+      "entrypoint": "gemv_prequant_raw_tier_b",
+      "local_size": [
+        128,
+        1,
+        1
+      ],
+      "profile": "core13",
+      "push_constant_bytes": 64,
+      "rel_source": "gemv/gemv_prequant_vdot.comp",
+      "sha256": "3f1d62c3dff3c155ba1299076216aea6d63f570491254816afe750f123194cf7",
+      "shared_memory_bytes": 7680,
+      "spv": "gemv_prequant_raw_tier_b_core13.spv",
+      "spv_bytes": 614620,
+      "storage_profile": "core13"
+    },
+    "gemv_prequant_raw_tier_b_full": {
+      "entrypoint": "gemv_prequant_raw_tier_b",
+      "local_size": [
+        256,
+        1,
+        1
+      ],
+      "profile": "desktop",
+      "push_constant_bytes": 64,
+      "rel_source": "gemv/gemv_prequant_vdot.comp",
+      "sha256": "74490847f8fb332a0c57c9bb19ae346466db82e4bef066f0e2a02afa5c2416b7",
+      "shared_memory_bytes": 7680,
+      "spv": "gemv_prequant_raw_tier_b_full.spv",
+      "spv_bytes": 498656,
+      "storage_profile": "full"
+    },
+    "gemv_prequant_raw_tier_c_core13": {
+      "entrypoint": "gemv_prequant_raw_tier_c",
+      "local_size": [
+        128,
+        1,
+        1
+      ],
+      "profile": "core13",
+      "push_constant_bytes": 64,
+      "rel_source": "gemv/gemv_prequant_vdot.comp",
+      "sha256": "c029178966e1b000c6a12942d0e162087b3283fe8668591e0e70bb22ebf6f9b2",
+      "shared_memory_bytes": 7680,
+      "spv": "gemv_prequant_raw_tier_c_core13.spv",
+      "spv_bytes": 627868,
+      "storage_profile": "core13"
+    },
+    "gemv_prequant_raw_tier_c_full": {
+      "entrypoint": "gemv_prequant_raw_tier_c",
+      "local_size": [
+        256,
+        1,
+        1
+      ],
+      "profile": "desktop",
+      "push_constant_bytes": 64,
+      "rel_source": "gemv/gemv_prequant_vdot.comp",
+      "sha256": "3814b144447ad0c51ee51dcaea8431ed6bac522d96241ff71a29443256f38b53",
+      "shared_memory_bytes": 7680,
+      "spv": "gemv_prequant_raw_tier_c_full.spv",
+      "spv_bytes": 511904,
+      "storage_profile": "full"
+    },
+    "gemv_strict_bf16_fp16_core13": {
+      "entrypoint": "gemv_strict_bf16_fp16",
+      "local_size": [
+        128,
+        1,
+        1
+      ],
+      "profile": "core13",
+      "push_constant_bytes": 40,
+      "rel_source": "gemv/gemv_float_strict_fallback.comp",
+      "sha256": "4aa3d19f5c923e257d756a0b691e4de53abdd80af8aea2cb81c739198f43004b",
+      "shared_memory_bytes": 5120,
+      "spv": "gemv_strict_bf16_fp16_core13.spv",
+      "spv_bytes": 1060920,
+      "storage_profile": "core13"
+    },
+    "gemv_strict_bf16_fp16_full": {
+      "entrypoint": "gemv_strict_bf16_fp16",
+      "local_size": [
+        256,
+        1,
+        1
+      ],
+      "profile": "desktop",
+      "push_constant_bytes": 40,
+      "rel_source": "gemv/gemv_float_strict_fallback.comp",
+      "sha256": "3812492a5471bde7244c73c93bd31a442e2695e932fbb883120da1f70ab8eb1f",
+      "shared_memory_bytes": 8192,
+      "spv": "gemv_strict_bf16_fp16_full.spv",
+      "spv_bytes": 893604,
+      "storage_profile": "full"
+    },
+    "gemv_strict_fp32_u128_core13": {
+      "entrypoint": "gemv_strict_fp32_u128",
+      "local_size": [
+        128,
+        1,
+        1
+      ],
+      "profile": "core13",
+      "push_constant_bytes": 40,
+      "rel_source": "gemv/gemv_float_strict_fallback.comp",
+      "sha256": "1e567b96f41dcd10b56102da6e080dbe4261d31ef67205604fa0012585136f79",
+      "shared_memory_bytes": 10880,
+      "spv": "gemv_strict_fp32_u128_core13.spv",
+      "spv_bytes": 1671008,
+      "storage_profile": "core13"
+    },
+    "gemv_strict_fp32_u128_full": {
+      "entrypoint": "gemv_strict_fp32_u128",
+      "local_size": [
+        256,
+        1,
+        1
+      ],
+      "profile": "desktop",
+      "push_constant_bytes": 40,
+      "rel_source": "gemv/gemv_float_strict_fallback.comp",
+      "sha256": "f2a6c6bbc561aed84e51ad10e4c69895646d109125932283647b377cd22ef14d",
+      "shared_memory_bytes": 12416,
+      "spv": "gemv_strict_fp32_u128_full.spv",
+      "spv_bytes": 1343180,
+      "storage_profile": "full"
+    },
+    "moe_bf16_down_n1_core13": {
+      "entrypoint": "moe_bf16_down_n1",
+      "local_size": [
+        128,
+        1,
+        1
+      ],
+      "profile": "core13",
+      "push_constant_bytes": 24,
+      "rel_source": "moe/moe_bf16_fast_coop.comp",
+      "sha256": "6e995b32337c315193337d32776b4cba73ece02e3e1f224d340ca9669e98c0d7",
+      "shared_memory_bytes": 1024,
+      "spv": "moe_bf16_down_n1_core13.spv",
+      "spv_bytes": 147884,
+      "storage_profile": "core13"
+    },
+    "moe_bf16_down_n1_full": {
+      "entrypoint": "moe_bf16_down_n1",
+      "local_size": [
+        256,
+        1,
+        1
+      ],
+      "profile": "desktop",
+      "push_constant_bytes": 24,
+      "rel_source": "moe/moe_bf16_fast_coop.comp",
+      "sha256": "bd0f2535f1ae3de2d4ecd4c9dbbf7c0c29d3e5b4e23daf2e4accfd51f0f56c11",
+      "shared_memory_bytes": 1024,
+      "spv": "moe_bf16_down_n1_full.spv",
+      "spv_bytes": 120596,
+      "storage_profile": "full"
+    },
+    "moe_bf16_down_n1_generic_core13": {
+      "entrypoint": "moe_bf16_down_n1_generic",
+      "local_size": [
+        128,
+        1,
+        1
+      ],
+      "profile": "core13",
+      "push_constant_bytes": 24,
+      "rel_source": "moe/moe_bf16_fast_coop.comp",
+      "sha256": "d24e5340cc0409fa0d5de2a9d1feaf3183b210a9a2d392bb482302b5af730263",
+      "shared_memory_bytes": 1024,
+      "spv": "moe_bf16_down_n1_generic_core13.spv",
+      "spv_bytes": 172580,
+      "storage_profile": "core13"
+    },
+    "moe_bf16_down_n1_generic_full": {
+      "entrypoint": "moe_bf16_down_n1_generic",
+      "local_size": [
+        256,
+        1,
+        1
+      ],
+      "profile": "desktop",
+      "push_constant_bytes": 24,
+      "rel_source": "moe/moe_bf16_fast_coop.comp",
+      "sha256": "321f0c8e57437f618291b7a84c4340c0ec893466cefe9252156097856d9cc3ee",
+      "shared_memory_bytes": 1024,
+      "spv": "moe_bf16_down_n1_generic_full.spv",
+      "spv_bytes": 145340,
+      "storage_profile": "full"
+    },
+    "moe_bf16_down_portable_core13": {
+      "entrypoint": "moe_bf16_down_portable",
+      "local_size": [
+        128,
+        1,
+        1
+      ],
+      "profile": "core13",
+      "push_constant_bytes": 24,
+      "rel_source": "moe/moe_bf16_fast_coop.comp",
+      "sha256": "01fe9eb4a1f9178c79cc297034e9d0f362319edf689a35f9bd94e83a94c0c7da",
+      "shared_memory_bytes": 4224,
+      "spv": "moe_bf16_down_portable_core13.spv",
+      "spv_bytes": 168784,
+      "storage_profile": "core13"
+    },
+    "moe_bf16_down_portable_full": {
+      "entrypoint": "moe_bf16_down_portable",
+      "local_size": [
+        256,
+        1,
+        1
+      ],
+      "profile": "desktop",
+      "push_constant_bytes": 24,
+      "rel_source": "moe/moe_bf16_fast_coop.comp",
+      "sha256": "743dde755d68c9fc52bb07e536097c8f4a480471416856740808a73c67bc468c",
+      "shared_memory_bytes": 4224,
+      "spv": "moe_bf16_down_portable_full.spv",
+      "spv_bytes": 140488,
+      "storage_profile": "full"
+    },
+    "moe_bf16_down_tier_a_full": {
+      "entrypoint": "moe_bf16_down_tier_a",
+      "local_size": [
+        256,
+        1,
+        1
+      ],
+      "profile": "desktop",
+      "push_constant_bytes": 24,
+      "rel_source": "moe/moe_bf16_fast_coop.comp",
+      "sha256": "e427c55dfbf4f940966030ce0b25388ca53bdf079978d0f7a2d89362df56b433",
+      "shared_memory_bytes": 5248,
+      "spv": "moe_bf16_down_tier_a_full.spv",
+      "spv_bytes": 286648,
+      "storage_profile": "full"
+    },
+    "moe_bf16_gate_up_n1_core13": {
+      "entrypoint": "moe_bf16_gate_up_n1",
+      "local_size": [
+        128,
+        1,
+        1
+      ],
+      "profile": "core13",
+      "push_constant_bytes": 24,
+      "rel_source": "moe/moe_bf16_fast_coop.comp",
+      "sha256": "5a891dcc01faaf38e4b95c22b34995a0f1a4e45a3b605f18e099e529de9d8c0e",
+      "shared_memory_bytes": 2112,
+      "spv": "moe_bf16_gate_up_n1_core13.spv",
+      "spv_bytes": 222652,
+      "storage_profile": "core13"
+    },
+    "moe_bf16_gate_up_n1_full": {
+      "entrypoint": "moe_bf16_gate_up_n1",
+      "local_size": [
+        256,
+        1,
+        1
+      ],
+      "profile": "desktop",
+      "push_constant_bytes": 24,
+      "rel_source": "moe/moe_bf16_fast_coop.comp",
+      "sha256": "70fcb7660f71097dec366522049e5a3590f4b7a80dd130db3ba2935c6aad0162",
+      "shared_memory_bytes": 2112,
+      "spv": "moe_bf16_gate_up_n1_full.spv",
+      "spv_bytes": 188724,
+      "storage_profile": "full"
+    },
+    "moe_bf16_gate_up_n1_generic_core13": {
+      "entrypoint": "moe_bf16_gate_up_n1_generic",
+      "local_size": [
+        128,
+        1,
+        1
+      ],
+      "profile": "core13",
+      "push_constant_bytes": 24,
+      "rel_source": "moe/moe_bf16_fast_coop.comp",
+      "sha256": "db437b7a16c106449bca7937ef3b777fdec1ff5edc3f713c0d6c7771fbaa7091",
+      "shared_memory_bytes": 1152,
+      "spv": "moe_bf16_gate_up_n1_generic_core13.spv",
+      "spv_bytes": 239056,
+      "storage_profile": "core13"
+    },
+    "moe_bf16_gate_up_n1_generic_full": {
+      "entrypoint": "moe_bf16_gate_up_n1_generic",
+      "local_size": [
+        256,
+        1,
+        1
+      ],
+      "profile": "desktop",
+      "push_constant_bytes": 24,
+      "rel_source": "moe/moe_bf16_fast_coop.comp",
+      "sha256": "4b2f5bc101c0f508111468c10468c5e9a3ac601c3386a774b3034aa2d6af4438",
+      "shared_memory_bytes": 1152,
+      "spv": "moe_bf16_gate_up_n1_generic_full.spv",
+      "spv_bytes": 204612,
+      "storage_profile": "full"
+    },
+    "moe_bf16_gate_up_portable_core13": {
+      "entrypoint": "moe_bf16_gate_up_portable",
+      "local_size": [
+        128,
+        1,
+        1
+      ],
+      "profile": "core13",
+      "push_constant_bytes": 24,
+      "rel_source": "moe/moe_bf16_fast_coop.comp",
+      "sha256": "5203db2276d833b92fae3f14a2168547f58836a5ccdc3f023bd57261100d75a6",
+      "shared_memory_bytes": 5248,
+      "spv": "moe_bf16_gate_up_portable_core13.spv",
+      "spv_bytes": 148584,
+      "storage_profile": "core13"
+    },
+    "moe_bf16_gate_up_portable_full": {
+      "entrypoint": "moe_bf16_gate_up_portable",
+      "local_size": [
+        256,
+        1,
+        1
+      ],
+      "profile": "desktop",
+      "push_constant_bytes": 24,
+      "rel_source": "moe/moe_bf16_fast_coop.comp",
+      "sha256": "d5c0b76d14ed7b3b69e19eb9f581f0cda5d9a513a44a360ef1ee103260e60f09",
+      "shared_memory_bytes": 5248,
+      "spv": "moe_bf16_gate_up_portable_full.spv",
+      "spv_bytes": 130512,
+      "storage_profile": "full"
+    },
+    "moe_bf16_gate_up_tier_a_full": {
+      "entrypoint": "moe_bf16_gate_up_tier_a",
+      "local_size": [
+        256,
+        1,
+        1
+      ],
+      "profile": "desktop",
+      "push_constant_bytes": 24,
+      "rel_source": "moe/moe_bf16_fast_coop.comp",
+      "sha256": "f6b21f30b91238876bee0fdc622687af8ba1259b58c4e7f996356c6dd026c901",
+      "shared_memory_bytes": 6272,
+      "spv": "moe_bf16_gate_up_tier_a_full.spv",
+      "spv_bytes": 260872,
+      "storage_profile": "full"
+    },
+    "moe_bucket_routes_core13": {
+      "entrypoint": "moe_bucket_routes",
+      "local_size": [
+        128,
+        1,
+        1
+      ],
+      "profile": "core13",
+      "push_constant_bytes": 20,
+      "rel_source": "moe/moe_bucket_and_swiglu_slice.comp",
+      "sha256": "cf37d7e1f8da5d7d375fdd1168bee0698592b24095fbd6f4bd4e2920191021b5",
+      "shared_memory_bytes": 4608,
+      "spv": "moe_bucket_routes_core13.spv",
+      "spv_bytes": 7860,
+      "storage_profile": "core13"
+    },
+    "moe_bucket_routes_full": {
+      "entrypoint": "moe_bucket_routes",
+      "local_size": [
+        256,
+        1,
+        1
+      ],
+      "profile": "desktop",
+      "push_constant_bytes": 20,
+      "rel_source": "moe/moe_bucket_and_swiglu_slice.comp",
+      "sha256": "471d131773b026c2dd7a33011497b4f01cb7605d8ca1765b5ff0c660f87574ee",
+      "shared_memory_bytes": 5120,
+      "spv": "moe_bucket_routes_full.spv",
+      "spv_bytes": 7860,
+      "storage_profile": "full"
+    },
+    "moe_combine_rne_core13": {
+      "entrypoint": "moe_combine_rne",
+      "local_size": [
+        128,
+        1,
+        1
+      ],
+      "profile": "core13",
+      "push_constant_bytes": 24,
+      "rel_source": "moe/moe_combine_rne.comp",
+      "sha256": "b6f573b31fcd2acb123fcda97114f73c9d2d32aec5772ba83de9aa06c2920db3",
+      "shared_memory_bytes": 0,
+      "spv": "moe_combine_rne_core13.spv",
+      "spv_bytes": 135152,
+      "storage_profile": "core13"
+    },
+    "moe_combine_rne_full": {
+      "entrypoint": "moe_combine_rne",
+      "local_size": [
+        256,
+        1,
+        1
+      ],
+      "profile": "desktop",
+      "push_constant_bytes": 24,
+      "rel_source": "moe/moe_combine_rne.comp",
+      "sha256": "74fa850f47c206ceef2f8d58be0ad78a4d79fa4d92f2c0fac9c49ac0e76d56c2",
+      "shared_memory_bytes": 0,
+      "spv": "moe_combine_rne_full.spv",
+      "spv_bytes": 111092,
+      "storage_profile": "full"
+    },
+    "moe_fp16_down_n1_core13": {
+      "entrypoint": "moe_fp16_down_n1",
+      "local_size": [
+        128,
+        1,
+        1
+      ],
+      "profile": "core13",
+      "push_constant_bytes": 24,
+      "rel_source": "moe/moe_fp16_fast_coop.comp",
+      "sha256": "2713366e97ff2632001d259b4a4785281bd0e6c30f38245877a1e80458ba5fcd",
+      "shared_memory_bytes": 1024,
+      "spv": "moe_fp16_down_n1_core13.spv",
+      "spv_bytes": 136860,
+      "storage_profile": "core13"
+    },
+    "moe_fp16_down_n1_full": {
+      "entrypoint": "moe_fp16_down_n1",
+      "local_size": [
+        256,
+        1,
+        1
+      ],
+      "profile": "desktop",
+      "push_constant_bytes": 24,
+      "rel_source": "moe/moe_fp16_fast_coop.comp",
+      "sha256": "b4c78fc876af1b3bc2deb6a72557146b75d0bc6cfca8945661a226b8483bac77",
+      "shared_memory_bytes": 1024,
+      "spv": "moe_fp16_down_n1_full.spv",
+      "spv_bytes": 123396,
+      "storage_profile": "full"
+    },
+    "moe_fp16_down_n1_generic_core13": {
+      "entrypoint": "moe_fp16_down_n1_generic",
+      "local_size": [
+        128,
+        1,
+        1
+      ],
+      "profile": "core13",
+      "push_constant_bytes": 24,
+      "rel_source": "moe/moe_fp16_fast_coop.comp",
+      "sha256": "7a91d8c2dad32d4ae2e95266b9f8b6e74a8cb932ed183437b303f0c2d9256c28",
+      "shared_memory_bytes": 1024,
+      "spv": "moe_fp16_down_n1_generic_core13.spv",
+      "spv_bytes": 174980,
+      "storage_profile": "core13"
+    },
+    "moe_fp16_down_n1_generic_full": {
+      "entrypoint": "moe_fp16_down_n1_generic",
+      "local_size": [
+        256,
+        1,
+        1
+      ],
+      "profile": "desktop",
+      "push_constant_bytes": 24,
+      "rel_source": "moe/moe_fp16_fast_coop.comp",
+      "sha256": "ed64bee12a8def3ba60574b87f3776b86613a2a888790d426700d7a1b89218f7",
+      "shared_memory_bytes": 1024,
+      "spv": "moe_fp16_down_n1_generic_full.spv",
+      "spv_bytes": 147552,
+      "storage_profile": "full"
+    },
+    "moe_fp16_down_portable_core13": {
+      "entrypoint": "moe_fp16_down_portable",
+      "local_size": [
+        128,
+        1,
+        1
+      ],
+      "profile": "core13",
+      "push_constant_bytes": 24,
+      "rel_source": "moe/moe_fp16_fast_coop.comp",
+      "sha256": "23f9f272228c208eec423ddab5ef487fc1040c8f81626586c36ecacf00490fac",
+      "shared_memory_bytes": 4160,
+      "spv": "moe_fp16_down_portable_core13.spv",
+      "spv_bytes": 161380,
+      "storage_profile": "core13"
+    },
+    "moe_fp16_down_portable_full": {
+      "entrypoint": "moe_fp16_down_portable",
+      "local_size": [
+        256,
+        1,
+        1
+      ],
+      "profile": "desktop",
+      "push_constant_bytes": 24,
+      "rel_source": "moe/moe_fp16_fast_coop.comp",
+      "sha256": "f5802cb32439ce5e627b6aadd96ce2f93dabef7d090889aa1f5a9a5c1ec18e0b",
+      "shared_memory_bytes": 4160,
+      "spv": "moe_fp16_down_portable_full.spv",
+      "spv_bytes": 133320,
+      "storage_profile": "full"
+    },
+    "moe_fp16_down_tier_a_full": {
+      "entrypoint": "moe_fp16_down_tier_a",
+      "local_size": [
+        256,
+        1,
+        1
+      ],
+      "profile": "desktop",
+      "push_constant_bytes": 24,
+      "rel_source": "moe/moe_fp16_fast_coop.comp",
+      "sha256": "c888155205b92094ccb5f14445b593fdfb2285ed671cee11ab11a81348571d2b",
+      "shared_memory_bytes": 5184,
+      "spv": "moe_fp16_down_tier_a_full.spv",
+      "spv_bytes": 159280,
+      "storage_profile": "full"
+    },
+    "moe_fp16_gate_up_n1_core13": {
+      "entrypoint": "moe_fp16_gate_up_n1",
+      "local_size": [
+        128,
+        1,
+        1
+      ],
+      "profile": "core13",
+      "push_constant_bytes": 24,
+      "rel_source": "moe/moe_fp16_fast_coop.comp",
+      "sha256": "f3a5b95e696622681f947be5ba64fe4d2bcaee66137371b493d131fb145755fd",
+      "shared_memory_bytes": 2112,
+      "spv": "moe_fp16_gate_up_n1_core13.spv",
+      "spv_bytes": 190504,
+      "storage_profile": "core13"
+    },
+    "moe_fp16_gate_up_n1_full": {
+      "entrypoint": "moe_fp16_gate_up_n1",
+      "local_size": [
+        256,
+        1,
+        1
+      ],
+      "profile": "desktop",
+      "push_constant_bytes": 24,
+      "rel_source": "moe/moe_fp16_fast_coop.comp",
+      "sha256": "f7af15e64d247251156974c1d78ccb5881ec4ee99e2e5eb4b30720b788b8aa4a",
+      "shared_memory_bytes": 2112,
+      "spv": "moe_fp16_gate_up_n1_full.spv",
+      "spv_bytes": 175640,
+      "storage_profile": "full"
+    },
+    "moe_fp16_gate_up_n1_generic_core13": {
+      "entrypoint": "moe_fp16_gate_up_n1_generic",
+      "local_size": [
+        128,
+        1,
+        1
+      ],
+      "profile": "core13",
+      "push_constant_bytes": 24,
+      "rel_source": "moe/moe_fp16_fast_coop.comp",
+      "sha256": "6740806d7243ed0adafa3379c3a5bccfe4cb53a97f3076f9ece48d1e31d1f854",
+      "shared_memory_bytes": 1152,
+      "spv": "moe_fp16_gate_up_n1_generic_core13.spv",
+      "spv_bytes": 240636,
+      "storage_profile": "core13"
+    },
+    "moe_fp16_gate_up_n1_generic_full": {
+      "entrypoint": "moe_fp16_gate_up_n1_generic",
+      "local_size": [
+        256,
+        1,
+        1
+      ],
+      "profile": "desktop",
+      "push_constant_bytes": 24,
+      "rel_source": "moe/moe_fp16_fast_coop.comp",
+      "sha256": "2ec0aea21c929913382854e89128b60d0f70b8d9fb69453ecaeb36707f79124e",
+      "shared_memory_bytes": 1152,
+      "spv": "moe_fp16_gate_up_n1_generic_full.spv",
+      "spv_bytes": 205932,
+      "storage_profile": "full"
+    },
+    "moe_fp16_gate_up_portable_core13": {
+      "entrypoint": "moe_fp16_gate_up_portable",
+      "local_size": [
+        128,
+        1,
+        1
+      ],
+      "profile": "core13",
+      "push_constant_bytes": 24,
+      "rel_source": "moe/moe_fp16_fast_coop.comp",
+      "sha256": "7e3f0c4ca17dfad0a9451e963b348cebcf16d196d4ac4da2ac9db3c4987f6e75",
+      "shared_memory_bytes": 5184,
+      "spv": "moe_fp16_gate_up_portable_core13.spv",
+      "spv_bytes": 141168,
+      "storage_profile": "core13"
+    },
+    "moe_fp16_gate_up_portable_full": {
+      "entrypoint": "moe_fp16_gate_up_portable",
+      "local_size": [
+        256,
+        1,
+        1
+      ],
+      "profile": "desktop",
+      "push_constant_bytes": 24,
+      "rel_source": "moe/moe_fp16_fast_coop.comp",
+      "sha256": "adc62ce113a3c921a7deee5792ed6296bac9788a8428bd132110d32fa50a627b",
+      "shared_memory_bytes": 5184,
+      "spv": "moe_fp16_gate_up_portable_full.spv",
+      "spv_bytes": 123332,
+      "storage_profile": "full"
+    },
+    "moe_fp16_gate_up_tier_a_full": {
+      "entrypoint": "moe_fp16_gate_up_tier_a",
+      "local_size": [
+        256,
+        1,
+        1
+      ],
+      "profile": "desktop",
+      "push_constant_bytes": 24,
+      "rel_source": "moe/moe_fp16_fast_coop.comp",
+      "sha256": "55fb0d6a71d1231ef9a1860276ff159949fb5705a71c891c26ea64100531c041",
+      "shared_memory_bytes": 6208,
+      "spv": "moe_fp16_gate_up_tier_a_full.spv",
+      "spv_bytes": 149308,
+      "storage_profile": "full"
+    },
+    "moe_fp32_dot_down_core13": {
+      "entrypoint": "moe_fp32_dot_down",
+      "local_size": [
+        128,
+        1,
+        1
+      ],
+      "profile": "core13",
+      "push_constant_bytes": 24,
+      "rel_source": "moe/moe_fp32_dot.comp",
+      "sha256": "1336f887095763a4441be89bbdbaa7df99eddb0396cdb97689efc9a32c9020a1",
+      "shared_memory_bytes": 3072,
+      "spv": "moe_fp32_dot_down_core13.spv",
+      "spv_bytes": 194704,
+      "storage_profile": "core13"
+    },
+    "moe_fp32_dot_down_full": {
+      "entrypoint": "moe_fp32_dot_down",
+      "local_size": [
+        256,
+        1,
+        1
+      ],
+      "profile": "desktop",
+      "push_constant_bytes": 24,
+      "rel_source": "moe/moe_fp32_dot.comp",
+      "sha256": "11ac1191f047badfa4a0356fa1fe0e10971b7503d790225e49d4f51c7773a771",
+      "shared_memory_bytes": 6144,
+      "spv": "moe_fp32_dot_down_full.spv",
+      "spv_bytes": 139312,
+      "storage_profile": "full"
+    },
+    "moe_fp32_dot_gate_up_core13": {
+      "entrypoint": "moe_fp32_dot_gate_up",
+      "local_size": [
+        128,
+        1,
+        1
+      ],
+      "profile": "core13",
+      "push_constant_bytes": 24,
+      "rel_source": "moe/moe_fp32_dot.comp",
+      "sha256": "1f4cf8d6b00d86a7c4c8ead595d477ef6acd6690f43ad50fc3df4fddddaa5253",
+      "shared_memory_bytes": 3136,
+      "spv": "moe_fp32_dot_gate_up_core13.spv",
+      "spv_bytes": 383808,
+      "storage_profile": "core13"
+    },
+    "moe_fp32_dot_gate_up_full": {
+      "entrypoint": "moe_fp32_dot_gate_up",
+      "local_size": [
+        256,
+        1,
+        1
+      ],
+      "profile": "desktop",
+      "push_constant_bytes": 24,
+      "rel_source": "moe/moe_fp32_dot.comp",
+      "sha256": "cd3cb95273c178c83d54caf183d97506fee83f0259a35301d7e71ddd2a74d931",
+      "shared_memory_bytes": 6208,
+      "spv": "moe_fp32_dot_gate_up_full.spv",
+      "spv_bytes": 276580,
+      "storage_profile": "full"
+    },
+    "moe_int_dot_down_tier_b_core13": {
+      "entrypoint": "moe_int_dot_down_tier_b",
+      "local_size": [
+        128,
+        1,
+        1
+      ],
+      "profile": "core13",
+      "push_constant_bytes": 24,
+      "rel_source": "moe/moe_int_dot.comp",
+      "sha256": "2b6f040976ce592aa3a914db3ad0f12ca44005df565e27f27bb3bfbda9e7caa9",
+      "shared_memory_bytes": 4992,
+      "spv": "moe_int_dot_down_tier_b_core13.spv",
+      "spv_bytes": 350500,
+      "storage_profile": "core13"
+    },
+    "moe_int_dot_down_tier_b_full": {
+      "entrypoint": "moe_int_dot_down_tier_b",
+      "local_size": [
+        256,
+        1,
+        1
+      ],
+      "profile": "desktop",
+      "push_constant_bytes": 24,
+      "rel_source": "moe/moe_int_dot.comp",
+      "sha256": "8487c0a0190b7a96bb6cb2a1a290c18133aac92ee71d480d6a56d9d27f54e385",
+      "shared_memory_bytes": 4992,
+      "spv": "moe_int_dot_down_tier_b_full.spv",
+      "spv_bytes": 284944,
+      "storage_profile": "full"
+    },
+    "moe_int_dot_down_tier_c_core13": {
+      "entrypoint": "moe_int_dot_down_tier_c",
+      "local_size": [
+        128,
+        1,
+        1
+      ],
+      "profile": "core13",
+      "push_constant_bytes": 24,
+      "rel_source": "moe/moe_int_dot.comp",
+      "sha256": "a29436eb6b0b51531c69b89ca93a1bcdd4b43d65e091a6a120ded3d9c5ef7f39",
+      "shared_memory_bytes": 4992,
+      "spv": "moe_int_dot_down_tier_c_core13.spv",
+      "spv_bytes": 369116,
+      "storage_profile": "core13"
+    },
+    "moe_int_dot_down_tier_c_full": {
+      "entrypoint": "moe_int_dot_down_tier_c",
+      "local_size": [
+        256,
+        1,
+        1
+      ],
+      "profile": "desktop",
+      "push_constant_bytes": 24,
+      "rel_source": "moe/moe_int_dot.comp",
+      "sha256": "e1efa445483c93205c910dbd967c21124cb6f32a1f3d8e071494708af49164f6",
+      "shared_memory_bytes": 4992,
+      "spv": "moe_int_dot_down_tier_c_full.spv",
+      "spv_bytes": 303560,
+      "storage_profile": "full"
+    },
+    "moe_int_dot_gate_up_tier_b_core13": {
+      "entrypoint": "moe_int_dot_gate_up_tier_b",
+      "local_size": [
+        128,
+        1,
+        1
+      ],
+      "profile": "core13",
+      "push_constant_bytes": 24,
+      "rel_source": "moe/moe_int_dot.comp",
+      "sha256": "6f5be2d9de6db2edf557dfb45af44c5eae4f5eaad952baa022389965362cd9b9",
+      "shared_memory_bytes": 5120,
+      "spv": "moe_int_dot_gate_up_tier_b_core13.spv",
+      "spv_bytes": 709176,
+      "storage_profile": "core13"
+    },
+    "moe_int_dot_gate_up_tier_b_full": {
+      "entrypoint": "moe_int_dot_gate_up_tier_b",
+      "local_size": [
+        256,
+        1,
+        1
+      ],
+      "profile": "desktop",
+      "push_constant_bytes": 24,
+      "rel_source": "moe/moe_int_dot.comp",
+      "sha256": "6680e2131058854de47ce5bad8f842c2980c96f4faab6cb01c8c32f20efe9b92",
+      "shared_memory_bytes": 5120,
+      "spv": "moe_int_dot_gate_up_tier_b_full.spv",
+      "spv_bytes": 577952,
+      "storage_profile": "full"
+    },
+    "moe_int_dot_gate_up_tier_c_core13": {
+      "entrypoint": "moe_int_dot_gate_up_tier_c",
+      "local_size": [
+        128,
+        1,
+        1
+      ],
+      "profile": "core13",
+      "push_constant_bytes": 24,
+      "rel_source": "moe/moe_int_dot.comp",
+      "sha256": "564a181a7b825ef442870c6b4f729dd25716cf5c976b0519fe72ad7678574057",
+      "shared_memory_bytes": 5120,
+      "spv": "moe_int_dot_gate_up_tier_c_core13.spv",
+      "spv_bytes": 746456,
+      "storage_profile": "core13"
+    },
+    "moe_int_dot_gate_up_tier_c_full": {
+      "entrypoint": "moe_int_dot_gate_up_tier_c",
+      "local_size": [
+        256,
+        1,
+        1
+      ],
+      "profile": "desktop",
+      "push_constant_bytes": 24,
+      "rel_source": "moe/moe_int_dot.comp",
+      "sha256": "2f75e5f4f6c78a7c85fd4161e0da66ce2aea5f5212f26046eb9e4bffaa91b694",
+      "shared_memory_bytes": 5120,
+      "spv": "moe_int_dot_gate_up_tier_c_full.spv",
+      "spv_bytes": 615232,
+      "storage_profile": "full"
+    },
+    "moe_int_down_tier_a_full": {
+      "entrypoint": "moe_int_down_tier_a",
+      "local_size": [
+        256,
+        1,
+        1
+      ],
+      "profile": "desktop",
+      "push_constant_bytes": 24,
+      "rel_source": "moe/moe_int_coop.comp",
+      "sha256": "a2f3ceeef39bb96c15cc1f76e2200198f3019f964974acea51f22f74821efaf5",
+      "shared_memory_bytes": 6404,
+      "spv": "moe_int_down_tier_a_full.spv",
+      "spv_bytes": 361760,
+      "storage_profile": "full"
+    },
+    "moe_int_down_tier_b_core13": {
+      "entrypoint": "moe_int_down_tier_b",
+      "local_size": [
+        128,
+        1,
+        1
+      ],
+      "profile": "core13",
+      "push_constant_bytes": 24,
+      "rel_source": "moe/moe_int_coop.comp",
+      "sha256": "499fed088a4bf99d7edac9ad01de4dc45ff49488a43efb2292a3191f64203ca6",
+      "shared_memory_bytes": 2432,
+      "spv": "moe_int_down_tier_b_core13.spv",
+      "spv_bytes": 457412,
+      "storage_profile": "core13"
+    },
+    "moe_int_down_tier_b_full": {
+      "entrypoint": "moe_int_down_tier_b",
+      "local_size": [
+        256,
+        1,
+        1
+      ],
+      "profile": "desktop",
+      "push_constant_bytes": 24,
+      "rel_source": "moe/moe_int_coop.comp",
+      "sha256": "f363fdef634d78aec9c44e3bfdb8c442a6697c2ab2e1968315af845077243b10",
+      "shared_memory_bytes": 2432,
+      "spv": "moe_int_down_tier_b_full.spv",
+      "spv_bytes": 355828,
+      "storage_profile": "full"
+    },
+    "moe_int_down_tier_c_core13": {
+      "entrypoint": "moe_int_down_tier_c",
+      "local_size": [
+        128,
+        1,
+        1
+      ],
+      "profile": "core13",
+      "push_constant_bytes": 24,
+      "rel_source": "moe/moe_int_coop.comp",
+      "sha256": "6e119848419b25b367653cdf057289189983d552dcfeaed771c648f20e7c8171",
+      "shared_memory_bytes": 2432,
+      "spv": "moe_int_down_tier_c_core13.spv",
+      "spv_bytes": 468616,
+      "storage_profile": "core13"
+    },
+    "moe_int_down_tier_c_full": {
+      "entrypoint": "moe_int_down_tier_c",
+      "local_size": [
+        256,
+        1,
+        1
+      ],
+      "profile": "desktop",
+      "push_constant_bytes": 24,
+      "rel_source": "moe/moe_int_coop.comp",
+      "sha256": "ffdb9d640742cd2614f3f1191ae8074d5d5ee12463fb4a09e7fc453a759fdc24",
+      "shared_memory_bytes": 2432,
+      "spv": "moe_int_down_tier_c_full.spv",
+      "spv_bytes": 367032,
+      "storage_profile": "full"
+    },
+    "moe_int_gate_up_tier_a_full": {
+      "entrypoint": "moe_int_gate_up_tier_a",
+      "local_size": [
+        256,
+        1,
+        1
+      ],
+      "profile": "desktop",
+      "push_constant_bytes": 24,
+      "rel_source": "moe/moe_int_coop.comp",
+      "sha256": "d12700890b62affc0fa0aeb4d44d1a8eb58e5e7088bb1fbb6031335c820a1794",
+      "shared_memory_bytes": 7428,
+      "spv": "moe_int_gate_up_tier_a_full.spv",
+      "spv_bytes": 376876,
+      "storage_profile": "full"
+    },
+    "moe_int_gate_up_tier_b_core13": {
+      "entrypoint": "moe_int_gate_up_tier_b",
+      "local_size": [
+        128,
+        1,
+        1
+      ],
+      "profile": "core13",
+      "push_constant_bytes": 24,
+      "rel_source": "moe/moe_int_coop.comp",
+      "sha256": "9049f761b2d99ee0a7b1164cb86f1875c189ad88f1ea8be0fcdff5e6d58fe521",
+      "shared_memory_bytes": 3456,
+      "spv": "moe_int_gate_up_tier_b_core13.spv",
+      "spv_bytes": 472544,
+      "storage_profile": "core13"
+    },
+    "moe_int_gate_up_tier_b_full": {
+      "entrypoint": "moe_int_gate_up_tier_b",
+      "local_size": [
+        256,
+        1,
+        1
+      ],
+      "profile": "desktop",
+      "push_constant_bytes": 24,
+      "rel_source": "moe/moe_int_coop.comp",
+      "sha256": "bd843f4756723a41fbe6364ab5a028b2c0869eb87c70354438ba906ae03cb279",
+      "shared_memory_bytes": 3456,
+      "spv": "moe_int_gate_up_tier_b_full.spv",
+      "spv_bytes": 370928,
+      "storage_profile": "full"
+    },
+    "moe_int_gate_up_tier_c_core13": {
+      "entrypoint": "moe_int_gate_up_tier_c",
+      "local_size": [
+        128,
+        1,
+        1
+      ],
+      "profile": "core13",
+      "push_constant_bytes": 24,
+      "rel_source": "moe/moe_int_coop.comp",
+      "sha256": "316e43bcda1de954263f87316bae5757dfa01ab7e102f7968377a5f3c50a9834",
+      "shared_memory_bytes": 3456,
+      "spv": "moe_int_gate_up_tier_c_core13.spv",
+      "spv_bytes": 483748,
+      "storage_profile": "core13"
+    },
+    "moe_int_gate_up_tier_c_full": {
+      "entrypoint": "moe_int_gate_up_tier_c",
+      "local_size": [
+        256,
+        1,
+        1
+      ],
+      "profile": "desktop",
+      "push_constant_bytes": 24,
+      "rel_source": "moe/moe_int_coop.comp",
+      "sha256": "87a4a58be2899845cec080910e58231c7e5db6b21de3c3303631a2457697ac4b",
+      "shared_memory_bytes": 3456,
+      "spv": "moe_int_gate_up_tier_c_full.spv",
+      "spv_bytes": 382132,
+      "storage_profile": "full"
+    },
+    "moe_strict_down_i64_core13": {
+      "entrypoint": "moe_strict_down_i64",
+      "local_size": [
+        128,
+        1,
+        1
+      ],
+      "profile": "core13",
+      "push_constant_bytes": 24,
+      "rel_source": "moe/moe_dyadic_strict_fallback.comp",
+      "sha256": "0dd38403f51cfa3a94e7c050be5eb74ecee8d3fde8c2c70a340b338a60f5f8fa",
+      "shared_memory_bytes": 8256,
+      "spv": "moe_strict_down_i64_core13.spv",
+      "spv_bytes": 1047444,
+      "storage_profile": "core13"
+    },
+    "moe_strict_down_i64_full": {
+      "entrypoint": "moe_strict_down_i64",
+      "local_size": [
+        256,
+        1,
+        1
+      ],
+      "profile": "desktop",
+      "push_constant_bytes": 24,
+      "rel_source": "moe/moe_dyadic_strict_fallback.comp",
+      "sha256": "c0b8444b83d5c9606494a3417de435081c426cca6edeaec827507922fb8e42d8",
+      "shared_memory_bytes": 11328,
+      "spv": "moe_strict_down_i64_full.spv",
+      "spv_bytes": 875704,
+      "storage_profile": "full"
+    },
+    "moe_strict_down_u128_core13": {
+      "entrypoint": "moe_strict_down_u128",
+      "local_size": [
+        128,
+        1,
+        1
+      ],
+      "profile": "core13",
+      "push_constant_bytes": 24,
+      "rel_source": "moe/moe_dyadic_strict_fallback.comp",
+      "sha256": "19613792a4108aa96af4b0b34dd1fc6f7bbd8e746248eb47e9caa6fd2314c435",
+      "shared_memory_bytes": 8256,
+      "spv": "moe_strict_down_u128_core13.spv",
+      "spv_bytes": 1108532,
+      "storage_profile": "core13"
+    },
+    "moe_strict_down_u128_full": {
+      "entrypoint": "moe_strict_down_u128",
+      "local_size": [
+        256,
+        1,
+        1
+      ],
+      "profile": "desktop",
+      "push_constant_bytes": 24,
+      "rel_source": "moe/moe_dyadic_strict_fallback.comp",
+      "sha256": "e2a9fa2670b534e2825e81a90e49856d5c897151afb9140c5b90fcca5598dba3",
+      "shared_memory_bytes": 11328,
+      "spv": "moe_strict_down_u128_full.spv",
+      "spv_bytes": 899852,
+      "storage_profile": "full"
+    },
+    "moe_strict_gate_up_i64_core13": {
+      "entrypoint": "moe_strict_gate_up_i64",
+      "local_size": [
+        128,
+        1,
+        1
+      ],
+      "profile": "core13",
+      "push_constant_bytes": 24,
+      "rel_source": "moe/moe_dyadic_strict_fallback.comp",
+      "sha256": "f306aa9d1925c00306daddc8322f9e1848e366c451761864596ad8f5df6195e7",
+      "shared_memory_bytes": 9280,
+      "spv": "moe_strict_gate_up_i64_core13.spv",
+      "spv_bytes": 1062348,
+      "storage_profile": "core13"
+    },
+    "moe_strict_gate_up_i64_full": {
+      "entrypoint": "moe_strict_gate_up_i64",
+      "local_size": [
+        256,
+        1,
+        1
+      ],
+      "profile": "desktop",
+      "push_constant_bytes": 24,
+      "rel_source": "moe/moe_dyadic_strict_fallback.comp",
+      "sha256": "9cae89547e7ba0f15ee8870e6dea85523f176aad67ec11dd0ba653f5c41c4939",
+      "shared_memory_bytes": 12352,
+      "spv": "moe_strict_gate_up_i64_full.spv",
+      "spv_bytes": 890560,
+      "storage_profile": "full"
+    },
+    "moe_strict_gate_up_u128_core13": {
+      "entrypoint": "moe_strict_gate_up_u128",
+      "local_size": [
+        128,
+        1,
+        1
+      ],
+      "profile": "core13",
+      "push_constant_bytes": 24,
+      "rel_source": "moe/moe_dyadic_strict_fallback.comp",
+      "sha256": "e7f709eedc67325f332bfaa55bc5b774fce840ad3bac16b5a30b2b7971359f85",
+      "shared_memory_bytes": 9280,
+      "spv": "moe_strict_gate_up_u128_core13.spv",
+      "spv_bytes": 1116876,
+      "storage_profile": "core13"
+    },
+    "moe_strict_gate_up_u128_full": {
+      "entrypoint": "moe_strict_gate_up_u128",
+      "local_size": [
+        256,
+        1,
+        1
+      ],
+      "profile": "desktop",
+      "push_constant_bytes": 24,
+      "rel_source": "moe/moe_dyadic_strict_fallback.comp",
+      "sha256": "485ae56e0b3e1f43036ed2727f0dd2a004d9efda4c2c7844b8ae08e2a142958a",
+      "shared_memory_bytes": 12352,
+      "spv": "moe_strict_gate_up_u128_full.spv",
+      "spv_bytes": 909912,
+      "storage_profile": "full"
+    },
+    "moe_swiglu_slice_i64_core13": {
+      "entrypoint": "moe_swiglu_slice_i64",
+      "local_size": [
+        128,
+        1,
+        1
+      ],
+      "profile": "core13",
+      "push_constant_bytes": 16,
+      "rel_source": "moe/moe_bucket_and_swiglu_slice.comp",
+      "sha256": "0f9a8782a8418a03a7dc6af9f87e2c21507b56159c761cb91f995ba5a282525a",
+      "shared_memory_bytes": 0,
+      "spv": "moe_swiglu_slice_i64_core13.spv",
+      "spv_bytes": 32556,
+      "storage_profile": "core13"
+    },
+    "moe_swiglu_slice_i64_full": {
+      "entrypoint": "moe_swiglu_slice_i64",
+      "local_size": [
+        256,
+        1,
+        1
+      ],
+      "profile": "desktop",
+      "push_constant_bytes": 16,
+      "rel_source": "moe/moe_bucket_and_swiglu_slice.comp",
+      "sha256": "05b7b6fd3756a875ad19be6c44d5bea0868febbf284c9043ac5c506992609be7",
+      "shared_memory_bytes": 0,
+      "spv": "moe_swiglu_slice_i64_full.spv",
+      "spv_bytes": 27648,
+      "storage_profile": "full"
+    },
+    "moe_topk_router_and_argmax_core13": {
+      "entrypoint": "moe_topk_router_and_argmax",
+      "local_size": [
+        128,
+        1,
+        1
+      ],
+      "profile": "core13",
+      "push_constant_bytes": 32,
+      "rel_source": "backbone/elementwise_and_router.comp",
+      "sha256": "9b68a9af54431f7bf0f4b5ace144029bd6ef8bb645df26c3364d8284f69ed205",
+      "shared_memory_bytes": 1792,
+      "spv": "moe_topk_router_and_argmax_core13.spv",
+      "spv_bytes": 25388,
+      "storage_profile": "core13"
+    },
+    "moe_topk_router_and_argmax_full": {
+      "entrypoint": "moe_topk_router_and_argmax",
+      "local_size": [
+        256,
+        1,
+        1
+      ],
+      "profile": "desktop",
+      "push_constant_bytes": 32,
+      "rel_source": "backbone/elementwise_and_router.comp",
+      "sha256": "de000f86ba163aeb89ccd526088e66f19b0cfd386949bbff92668502632f2275",
+      "shared_memory_bytes": 2304,
+      "spv": "moe_topk_router_and_argmax_full.spv",
+      "spv_bytes": 25356,
+      "storage_profile": "full"
+    },
+    "rope_gptneox_interleaved_qkv_cache_core13": {
+      "entrypoint": "rope_gptneox_interleaved_qkv_cache",
+      "local_size": [
+        128,
+        1,
+        1
+      ],
+      "profile": "core13",
+      "push_constant_bytes": 40,
+      "rel_source": "backbone/rope_and_kv_cache.comp",
+      "sha256": "1e9b4d4d42de344fb4d79a0fe421dfe2101d666bff7c13c80cdaa07dbcd19b4b",
+      "shared_memory_bytes": 0,
+      "spv": "rope_gptneox_interleaved_qkv_cache_core13.spv",
+      "spv_bytes": 113108,
+      "storage_profile": "core13"
+    },
+    "rope_gptneox_interleaved_qkv_cache_full": {
+      "entrypoint": "rope_gptneox_interleaved_qkv_cache",
+      "local_size": [
+        256,
+        1,
+        1
+      ],
+      "profile": "desktop",
+      "push_constant_bytes": 40,
+      "rel_source": "backbone/rope_and_kv_cache.comp",
+      "sha256": "cbdb9831f1d4cd7cf9f2e1b81178625b3474697a7c329892245c25bb79c77537",
+      "shared_memory_bytes": 0,
+      "spv": "rope_gptneox_interleaved_qkv_cache_full.spv",
+      "spv_bytes": 100056,
+      "storage_profile": "full"
+    },
+    "rope_split_qkv_cache_core13": {
+      "entrypoint": "rope_split_qkv_cache",
+      "local_size": [
+        128,
+        1,
+        1
+      ],
+      "profile": "core13",
+      "push_constant_bytes": 44,
+      "rel_source": "backbone/rope_and_kv_cache.comp",
+      "sha256": "7698e8cdea6130ae09bfe5dd564313d1b70fffd7922f0beb4465feb4e8659105",
+      "shared_memory_bytes": 0,
+      "spv": "rope_split_qkv_cache_core13.spv",
+      "spv_bytes": 118620,
+      "storage_profile": "core13"
+    },
+    "rope_split_qkv_cache_full": {
+      "entrypoint": "rope_split_qkv_cache",
+      "local_size": [
+        256,
+        1,
+        1
+      ],
+      "profile": "desktop",
+      "push_constant_bytes": 44,
+      "rel_source": "backbone/rope_and_kv_cache.comp",
+      "sha256": "4093ce0eb2fc8eea6785bb4e40bcc71521de583927b2b62ce4c6d31ad2276daf",
+      "shared_memory_bytes": 0,
+      "spv": "rope_split_qkv_cache_full.spv",
+      "spv_bytes": 105568,
+      "storage_profile": "full"
+    },
+    "splitk_reduce_sticky_i64_core13": {
+      "entrypoint": "splitk_reduce_sticky_i64",
+      "local_size": [
+        128,
+        1,
+        1
+      ],
+      "profile": "core13",
+      "push_constant_bytes": 40,
+      "rel_source": "epilogue/splitk_integer_epilogue.comp",
+      "sha256": "a6d15c862088ca98c9d9ae10ee21137fb451fb4eec10320e107f3ec9cde4de50",
+      "shared_memory_bytes": 0,
+      "spv": "splitk_reduce_sticky_i64_core13.spv",
+      "spv_bytes": 81992,
+      "storage_profile": "core13"
+    },
+    "splitk_reduce_sticky_i64_full": {
+      "entrypoint": "splitk_reduce_sticky_i64",
+      "local_size": [
+        256,
+        1,
+        1
+      ],
+      "profile": "desktop",
+      "push_constant_bytes": 40,
+      "rel_source": "epilogue/splitk_integer_epilogue.comp",
+      "sha256": "ecd55db263cbdc0d474d77432dcd2c6dd33bb4d2688bba979e3918726067dc85",
+      "shared_memory_bytes": 0,
+      "spv": "splitk_reduce_sticky_i64_full.spv",
+      "spv_bytes": 65408,
+      "storage_profile": "full"
+    },
+    "splitk_reduce_sticky_u128_core13": {
+      "entrypoint": "splitk_reduce_sticky_u128",
+      "local_size": [
+        128,
+        1,
+        1
+      ],
+      "profile": "core13",
+      "push_constant_bytes": 40,
+      "rel_source": "epilogue/splitk_integer_epilogue.comp",
+      "sha256": "399c20162d5d016685c4212cc9abc836e205bd687116f2defe9150d2a077ed56",
+      "shared_memory_bytes": 0,
+      "spv": "splitk_reduce_sticky_u128_core13.spv",
+      "spv_bytes": 104692,
+      "storage_profile": "core13"
+    },
+    "splitk_reduce_sticky_u128_full": {
+      "entrypoint": "splitk_reduce_sticky_u128",
+      "local_size": [
+        256,
+        1,
+        1
+      ],
+      "profile": "desktop",
+      "push_constant_bytes": 40,
+      "rel_source": "epilogue/splitk_integer_epilogue.comp",
+      "sha256": "c19cc6147d01dca6d044f935e39f738c870655f741e5052a17cbae2b1a777072",
+      "shared_memory_bytes": 0,
+      "spv": "splitk_reduce_sticky_u128_full.spv",
+      "spv_bytes": 74700,
+      "storage_profile": "full"
+    },
+    "stage_tile_to_linear_core13": {
+      "entrypoint": "stage_tile_to_linear",
+      "local_size": [
+        128,
+        1,
+        1
+      ],
+      "profile": "core13",
+      "push_constant_bytes": 16,
+      "rel_source": "gemm/stage_tile_to_linear.comp",
+      "sha256": "f76b7f30557f0667c6126ee64328d8fce3457c9dd8e123b2d5adcb31a5c26356",
+      "shared_memory_bytes": 0,
+      "spv": "stage_tile_to_linear_core13.spv",
+      "spv_bytes": 7816,
+      "storage_profile": "core13"
+    },
+    "stage_tile_to_linear_full": {
+      "entrypoint": "stage_tile_to_linear",
+      "local_size": [
+        256,
+        1,
+        1
+      ],
+      "profile": "desktop",
+      "push_constant_bytes": 16,
+      "rel_source": "gemm/stage_tile_to_linear.comp",
+      "sha256": "d81cc5db1d976540ca1e85e5c159139a09bfaf375f4398bca13303c67e46a267",
+      "shared_memory_bytes": 0,
+      "spv": "stage_tile_to_linear_full.spv",
+      "spv_bytes": 7816,
+      "storage_profile": "full"
+    }
+  },
+  "schema_version": 1,
+  "target_env": "vulkan1.3",
+  "target_spv": "spv1.6"
+}

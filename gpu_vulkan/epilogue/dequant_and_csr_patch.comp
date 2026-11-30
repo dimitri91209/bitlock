@@ -1,0 +1,714 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#if defined(LSI4_VK_USE_INT64) && (LSI4_VK_USE_INT64 == 1)
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#endif
+
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 BitLock Maintainers & Contributors
+//
+// gpu_vulkan/epilogue/dequant_and_csr_patch.comp — Stage 4 (Cross-Vendor Vulkan 1.3+):
+// Pure-Integer Explicit Dequantization (`dequantize=True` / `bitlock verify`) &
+// Subgroup-Size-Agnostic Compressed Sparse Row Outlier Patch GEMM.
+//
+// Compile-time mode selector (all 5 modes emit 0 OpTypeFloat and 0 u128):
+//   -DLSI4_VK_DEQUANT_MODE=0 (default): dequant_clz_bf16 (CLZ octave BF16 pair unpacker).
+//   -DLSI4_VK_DEQUANT_MODE=1: dequant_clz_f32 (CLZ octave FP32 7-slice unpacker).
+//   -DLSI4_VK_DEQUANT_MODE=2: dequant_raw_to_f32 (raw float/INT8/INT4/NVFP4/NF4/GPTQ dequant).
+//   -DLSI4_VK_DEQUANT_MODE=3: csr_patch_gemm_f32 (subgroup-agnostic 64-lane pairwise CSR patch).
+//   -DLSI4_VK_DEQUANT_MODE=4: dequant_swizzled_tile_to_f32 (explicit dequantize=True swizzled
+//       [16 x 64] tile decoder across subformats 1..25 & scale_fmt 0..5).
+//
+// Why its math is exact:
+//   Every decode, scale multiplication, and CSR reduction executes strictly in pure-integer
+//   IEEE-754 bit arithmetic (0 float ops, 0 OpFDiv, 0 FMA, 0 u128). `csr_patch_gemm_f32` reduces
+//   64 lanes through a fixed shared-memory pairwise tree matching AMD RDNA 4 Wave32 identically
+//   across all Vulkan subgroup sizes (8, 16, 32, 64, 128).
+//
+// Used by:
+//   - engine/src/backends/vulkan/launchers.rs::{dequant_bf16_verify, dequant_f32_verify,
+//     launch_dequant_raw_to_f32, launch_csr_patch_gemm_f32, launch_dequant_swizzled_tile_to_f32}.
+//
+// Calls:
+//   - gpu_vulkan/include/{integer_float_bijections, splitk_epilogue_common}.glsl,
+//     gpu_vulkan/common/{storage_accessors, packed_float_unpack}.glsl.
+
+#ifndef LSI4_VK_DEQUANT_MODE
+#define LSI4_VK_DEQUANT_MODE 0
+#endif
+
+#include "integer_float_bijections.glsl"
+#include "storage_accessors.glsl"
+#if LSI4_VK_DEQUANT_MODE == 4
+#include "packed_float_unpack.glsl"
+#endif
+
+#if LSI4_VK_DEQUANT_MODE == 0
+
+layout(local_size_x = LSI4_VK_LOCAL_SIZE_X, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer BlockPassOffBuf { uint data[]; } block_pass_offsets;
+layout(set = 0, binding = 1, std430) readonly buffer PassHeaderBuf { uint data[]; } pass_headers;
+layout(set = 0, binding = 2, std430) readonly buffer PassSliceBuf { uint data[]; } pass_slices;
+layout(set = 0, binding = 3, std430) readonly buffer BlockEscOffBuf { uint data[]; } block_esc_offsets;
+layout(set = 0, binding = 4, std430) readonly buffer EscEntryBuf { uint data[]; } esc_entries;
+layout(set = 0, binding = 5, std430) writeonly buffer OutBf16PairsBuf { uint data[]; } out_bf16_pairs;
+
+layout(push_constant) uniform PushConstants {
+    uint num_pairs;
+} pc;
+
+int decode_sparse3mode_lane_q(uint modes_sels, uint slice_word_base, uint n_slices, uint lane_in_block) {
+    uint q = lane_in_block >> 2u;
+    uint l = lane_in_block & 3u;
+    uint m0 = modes_sels & 3u;
+    uint m1 = (modes_sels >> 2u) & 3u;
+    uint m2 = (modes_sels >> 4u) & 3u;
+    uint nib_off = ((q >= 1u) ? (2u * m0) : 0u)
+                 + ((q >= 2u) ? (2u * m1) : 0u)
+                 + ((q >= 3u) ? (2u * m2) : 0u);
+    uint mq = (modes_sels >> (2u * q)) & 3u;
+    if (mq == 0u) {
+        return 0;
+    }
+    uint sub_nib = 0u;
+    if (mq == 1u) {
+        uint sel = (modes_sels >> (8u + 4u * q)) & 0xFu;
+        uint s0 = sel & 3u;
+        uint s1 = (sel >> 2u) & 3u;
+        if (l == s0) {
+            sub_nib = nib_off;
+        } else if (l == s1) {
+            sub_nib = nib_off + 1u;
+        } else {
+            return 0;
+        }
+    } else {
+        sub_nib = nib_off + l;
+    }
+    uint word_idx = sub_nib >> 3u;
+    uint shift = (sub_nib & 7u) << 2u;
+    uint top_r = n_slices - 1u;
+    uint top_nib = (pass_slices.data[slice_word_base + top_r * 2u + word_idx] >> shift) & 0xFu;
+    int q_val = sign_extend_i4(top_nib);
+    for (uint step = 1u; step < n_slices; ++step) {
+        uint r = top_r - step;
+        uint u_nib = (pass_slices.data[slice_word_base + r * 2u + word_idx] >> shift) & 0xFu;
+        q_val = shl_i32_safe(q_val, 4u) + int(u_nib);
+    }
+    return q_val;
+}
+
+void main() {
+    uint gid = gl_WorkGroupID.x * uint(LSI4_VK_LOCAL_SIZE_X) + gl_LocalInvocationID.x;
+    if (gid >= pc.num_pairs) {
+        return;
+    }
+    uint blk = gid >> 3u;
+    uint lane_even = (gid & 7u) << 1u;
+    uint lane_odd = lane_even + 1u;
+
+    uint lo_hi16 = 0u;
+    uint hi_hi16 = 0u;
+
+    uint p_begin = block_pass_offsets.data[blk];
+    uint p_end = block_pass_offsets.data[blk + 1u];
+    for (uint p = p_begin; p < p_end; ++p) {
+        uint e_max = pass_headers.data[p * 2u + 0u];
+        uint modes_sels = pass_headers.data[p * 2u + 1u];
+        uint sw_base = p * 6u;
+        int q_even = decode_sparse3mode_lane_q(modes_sels, sw_base, 3u, lane_even);
+        int q_odd = decode_sparse3mode_lane_q(modes_sels, sw_base, 3u, lane_odd);
+        lo_hi16 |= clz_recover_bf16_hi16(e_max, q_even);
+        hi_hi16 |= clz_recover_bf16_hi16(e_max, q_odd);
+    }
+
+    uint e_begin = block_esc_offsets.data[blk];
+    uint e_end = block_esc_offsets.data[blk + 1u];
+    for (uint e = e_begin; e < e_end; ++e) {
+        uint entry = esc_entries.data[e];
+        uint idx = entry & 0xFu;
+        uint raw_hi16 = entry & 0xFFFF0000u;
+        if (idx == lane_even) lo_hi16 = raw_hi16;
+        if (idx == lane_odd) hi_hi16 = raw_hi16;
+    }
+
+    out_bf16_pairs.data[gid] = (lo_hi16 >> 16u) | (hi_hi16 & 0xFFFF0000u);
+}
+
+#elif LSI4_VK_DEQUANT_MODE == 1
+
+layout(local_size_x = LSI4_VK_LOCAL_SIZE_X, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer BlockPassOffBuf { uint data[]; } block_pass_offsets;
+layout(set = 0, binding = 1, std430) readonly buffer PassHeaderBuf { uint data[]; } pass_headers;
+layout(set = 0, binding = 2, std430) readonly buffer PassSliceBuf { uint data[]; } pass_slices;
+layout(set = 0, binding = 3, std430) readonly buffer BlockEscOffBuf { uint data[]; } block_esc_offsets;
+layout(set = 0, binding = 4, std430) readonly buffer EscIdxBuf { uint data[]; } esc_indices;
+layout(set = 0, binding = 5, std430) readonly buffer EscBitsBuf { uint data[]; } esc_raw_bits;
+layout(set = 0, binding = 6, std430) writeonly buffer OutF32BitsBuf { uint data[]; } out_f32_bits;
+
+layout(push_constant) uniform PushConstants {
+    uint num_elems;
+} pc;
+
+int decode_sparse3mode_lane_q(uint modes_sels, uint slice_word_base, uint n_slices, uint lane_in_block) {
+    uint q = lane_in_block >> 2u;
+    uint l = lane_in_block & 3u;
+    uint m0 = modes_sels & 3u;
+    uint m1 = (modes_sels >> 2u) & 3u;
+    uint m2 = (modes_sels >> 4u) & 3u;
+    uint nib_off = ((q >= 1u) ? (2u * m0) : 0u)
+                 + ((q >= 2u) ? (2u * m1) : 0u)
+                 + ((q >= 3u) ? (2u * m2) : 0u);
+    uint mq = (modes_sels >> (2u * q)) & 3u;
+    if (mq == 0u) {
+        return 0;
+    }
+    uint sub_nib = 0u;
+    if (mq == 1u) {
+        uint sel = (modes_sels >> (8u + 4u * q)) & 0xFu;
+        uint s0 = sel & 3u;
+        uint s1 = (sel >> 2u) & 3u;
+        if (l == s0) {
+            sub_nib = nib_off;
+        } else if (l == s1) {
+            sub_nib = nib_off + 1u;
+        } else {
+            return 0;
+        }
+    } else {
+        sub_nib = nib_off + l;
+    }
+    uint word_idx = sub_nib >> 3u;
+    uint shift = (sub_nib & 7u) << 2u;
+    uint top_r = n_slices - 1u;
+    uint top_nib = (pass_slices.data[slice_word_base + top_r * 2u + word_idx] >> shift) & 0xFu;
+    int q_val = sign_extend_i4(top_nib);
+    for (uint step = 1u; step < n_slices; ++step) {
+        uint r = top_r - step;
+        uint u_nib = (pass_slices.data[slice_word_base + r * 2u + word_idx] >> shift) & 0xFu;
+        q_val = shl_i32_safe(q_val, 4u) + int(u_nib);
+    }
+    return q_val;
+}
+
+void main() {
+    uint gid = gl_WorkGroupID.x * uint(LSI4_VK_LOCAL_SIZE_X) + gl_LocalInvocationID.x;
+    if (gid >= pc.num_elems) {
+        return;
+    }
+    uint blk = gid >> 4u;
+    uint lane_in_blk = gid & 15u;
+    uint bits = 0u;
+
+    uint p_begin = block_pass_offsets.data[blk];
+    uint p_end = block_pass_offsets.data[blk + 1u];
+    for (uint p = p_begin; p < p_end; ++p) {
+        uint e_max = pass_headers.data[p * 2u + 0u];
+        uint modes_sels = pass_headers.data[p * 2u + 1u];
+        int q_val = decode_sparse3mode_lane_q(modes_sels, p * 14u, 7u, lane_in_blk);
+        bits |= clz_recover_f32_bits(e_max, q_val);
+    }
+
+    uint e_begin = block_esc_offsets.data[blk];
+    uint e_end = block_esc_offsets.data[blk + 1u];
+    for (uint e = e_begin; e < e_end; ++e) {
+        if ((esc_indices.data[e] & 0xFu) == lane_in_blk) {
+            bits = esc_raw_bits.data[e];
+        }
+    }
+
+    out_f32_bits.data[gid] = bits;
+}
+
+#elif LSI4_VK_DEQUANT_MODE == 2
+
+layout(local_size_x = LSI4_VK_LOCAL_SIZE_X, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer WBuf { uint data[]; } w_buf;
+layout(set = 0, binding = 1, std430) readonly buffer ScaleBuf { uint data[]; } scale_buf;
+layout(set = 0, binding = 2, std430) readonly buffer Aux0Buf { uint data[]; } aux0_buf;
+layout(set = 0, binding = 3, std430) readonly buffer GIdxBuf { uint data[]; } g_idx_buf;
+layout(set = 0, binding = 4, std430) readonly buffer BlockTiersBuf { uint data[]; } block_tiers_buf;
+layout(set = 0, binding = 5, std430) buffer OutF32Buf { uint data[]; } out_f32_buf;
+
+layout(push_constant) uniform PushConstants {
+    uint tensor_scale_s2_bits;
+    uint row_offset;
+    uint rows;
+    uint m_total;
+    uint cols;
+    uint dtypes_packed; // [7:0]=w_dt, [15:8]=sc_dt, [23:16]=zero_dt, [31:24]=op_mode
+    uint scale_cfg;     // [7:0]=sc_mode, [15:8]=active_tier
+    uint group_size;
+    uint scale_cols;
+    uint ptr_flags;     // bit0: has_scale, bit1: has_aux0, bit2: has_g_idx, bit3: has_block_tiers
+} pc;
+
+bool block_matches_tier_vk(bool has_tiers, uint active_tier, uint blk_idx) {
+    if (!has_tiers || active_tier == 0u) {
+        return true;
+    }
+    uint t_byte = LSI4_LOAD_BYTE_UNCHECKED(block_tiers_buf.data, blk_idx);
+    return t_byte == active_tier;
+}
+
+void main() {
+    uint rg = gl_WorkGroupID.y;
+    uint kg = gl_WorkGroupID.x * uint(LSI4_VK_LOCAL_SIZE_X) + gl_LocalInvocationID.x;
+    if (rg >= pc.rows || kg >= pc.cols) {
+        return;
+    }
+
+    uint w_dt = pc.dtypes_packed & 0xFFu;
+    uint sc_dt = (pc.dtypes_packed >> 8u) & 0xFFu;
+    uint zero_dt = (pc.dtypes_packed >> 16u) & 0xFFu;
+    uint op_mode = (pc.dtypes_packed >> 24u) & 0xFFu;
+
+    uint sc_mode = pc.scale_cfg & 0xFFu;
+    uint active_tier = (pc.scale_cfg >> 8u) & 0xFFu;
+    uint gs = (pc.group_size == 0u) ? 16u : pc.group_size;
+
+    bool has_scale = (pc.ptr_flags & 1u) != 0u;
+    bool has_aux0 = (pc.ptr_flags & 2u) != 0u;
+    bool has_g_idx = (pc.ptr_flags & 4u) != 0u;
+    bool has_tiers = (pc.ptr_flags & 8u) != 0u;
+
+    uint dst_local = rg * pc.cols + kg;
+    if (op_mode == 5u) {
+        uint dst_strided = rg * pc.m_total + pc.row_offset + kg;
+        out_f32_buf.data[dst_strided] = ieee_f32_add_bits_int(out_f32_buf.data[dst_strided], aux0_buf.data[dst_local]);
+        return;
+    }
+    uint rg_g = pc.row_offset + rg;
+    if (op_mode == 4u) {
+        out_f32_buf.data[dst_local] = LSI4_LOAD_ACT_F32_BITS(w_buf.data, rg_g * pc.cols + kg, w_dt);
+        return;
+    }
+
+    uint num_blks16 = (pc.cols + 15u) >> 4u;
+    uint blk_idx = rg_g * num_blks16 + (kg >> 4u);
+    if (!block_matches_tier_vk(has_tiers, active_tier, blk_idx)) {
+        out_f32_buf.data[dst_local] = 0u;
+        return;
+    }
+
+    uint sb = pc.tensor_scale_s2_bits;
+    if (op_mode == 0u) {
+        uint wb = LSI4_LOAD_ACT_F32_BITS(w_buf.data, rg_g * pc.cols + kg, w_dt);
+        if (has_scale && sc_mode != LSI4_GPU_COMP_SCALE_NONE) {
+            uint s_idx = 0u;
+            if (sc_mode == LSI4_GPU_COMP_SCALE_PER_ROW) {
+                s_idx = rg_g;
+            } else if (sc_mode == LSI4_GPU_COMP_SCALE_PER_BLK16) {
+                s_idx = blk_idx;
+            } else if (sc_mode == LSI4_GPU_COMP_SCALE_BLOCK2D_INV) {
+                uint bn = ((gs >> 16u) != 0u) ? (gs >> 16u) : (gs & 0xFFFFu);
+                uint bk = ((gs & 0xFFFFu) != 0u) ? (gs & 0xFFFFu) : 1u;
+                s_idx = div_u32_pure_int(rg_g, bn) * pc.scale_cols + div_u32_pure_int(kg, bk);
+            } else if (sc_mode == LSI4_GPU_COMP_SCALE_GROUP_ROWMAJ) {
+                s_idx = rg_g * pc.scale_cols + div_u32_pure_int(kg, gs);
+            } else if (sc_mode == LSI4_GPU_COMP_SCALE_GROUP_KMAJ) {
+                s_idx = div_u32_pure_int(kg, gs) * pc.m_total + rg_g;
+            }
+            sb = ieee_f32_mul_bits_int(sb, LSI4_LOAD_SCALE_F32_BITS(scale_buf.data, s_idx, sc_dt));
+        }
+        out_f32_buf.data[dst_local] = ieee_f32_mul_bits_int(wb, sb);
+        return;
+    }
+
+    // op_mode == 1: INT8 / UINT8 / INT4 / UINT4 / NVFP4 / NF4 weights with optional scale/qzeros/g_idx.
+    uint g_col = has_g_idx ? g_idx_buf.data[kg] : div_u32_pure_int(kg, gs);
+    if (has_scale && sc_mode != LSI4_GPU_COMP_SCALE_NONE) {
+        uint s_idx = 0u;
+        if (sc_mode == LSI4_GPU_COMP_SCALE_PER_ROW) {
+            s_idx = rg_g;
+        } else if (sc_mode == LSI4_GPU_COMP_SCALE_PER_BLK16
+                   || sc_mode == LSI4_GPU_COMP_SCALE_PER_BLK16_ALT4
+                   || sc_mode == LSI4_GPU_COMP_SCALE_PER_BLK16_ALT5) {
+            s_idx = blk_idx;
+        } else if (sc_mode == LSI4_GPU_COMP_SCALE_GROUP_ROWMAJ) {
+            s_idx = rg_g * pc.scale_cols + g_col;
+        }
+        sb = ieee_f32_mul_bits_int(sb, LSI4_LOAD_SCALE_F32_BITS(scale_buf.data, s_idx, sc_dt));
+    }
+    uint elem_idx = rg_g * pc.cols + kg;
+    uint w_bits = 0u;
+    if (w_dt == LSI4_GPU_DTYPE_NF4) {
+        uint nib = (w_buf.data[elem_idx >> 3u] >> ((elem_idx & 7u) << 2u)) & 0xFu;
+        w_bits = decode_nf4_exact_to_f32_bits_int(nib);
+    } else {
+        int q2 = LSI4_LOAD_INT_FP4_TWICE_I32(w_buf.data, elem_idx, w_dt);
+        if (has_aux0 && zero_dt != 0u) {
+            uint z_idx = (sc_mode == LSI4_GPU_COMP_SCALE_PER_ROW) ? rg_g : (rg_g * pc.scale_cols + g_col);
+            q2 -= LSI4_LOAD_INT_FP4_TWICE_I32(aux0_buf.data, z_idx, zero_dt);
+        }
+        w_bits = small_i32_exp2_to_f32_bits_int(q2, -1);
+    }
+    out_f32_buf.data[dst_local] = ieee_f32_mul_bits_int(w_bits, sb);
+}
+
+#elif LSI4_VK_DEQUANT_MODE == 3
+
+// Fixed 64-lane pairwise binary tree matching AMD RDNA 4 Wave32 csr_patch_gemm_common<32u>
+// identically across all Vulkan subgroup sizes (8, 16, 32, 64, 128) and <= 128 Core13 LocalSize.
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer RowOffBuf { uint data[]; } row_offsets;
+layout(set = 0, binding = 1, std430) readonly buffer ColKBuf { uint data[]; } col_k_indices;
+layout(set = 0, binding = 2, std430) readonly buffer ValsF32Buf { uint data[]; } vals_f32_bits;
+layout(set = 0, binding = 3, std430) readonly buffer XBuf { uint data[]; } x_buf;
+layout(set = 0, binding = 4, std430) buffer COutBuf { uint data[]; } c_out_bits;
+
+layout(push_constant) uniform PushConstants {
+    uint M;
+    uint N;
+    uint K;
+    uint x_dtype;
+} pc;
+
+shared uint s_csr_acc[64];
+
+void main() {
+    uint col_n = gl_WorkGroupID.x;
+    uint row_m = gl_WorkGroupID.y;
+    uint lane = gl_LocalInvocationID.x;
+    bool active_wg = (row_m < pc.M) && (col_n < pc.N);
+
+    uint acc_bits = 0u;
+    if (active_wg) {
+        uint beg = row_offsets.data[row_m];
+        uint end = row_offsets.data[row_m + 1u];
+        for (uint idx = beg + lane; idx < end; idx += 64u) {
+            uint k_idx = col_k_indices.data[idx];
+            if (k_idx < pc.K) {
+                uint xv = LSI4_LOAD_ACT_F32_BITS(x_buf.data, col_n * pc.K + k_idx, pc.x_dtype);
+                acc_bits = ieee_f32_add_bits_int(acc_bits, ieee_f32_mul_bits_int(vals_f32_bits.data[idx], xv));
+            }
+        }
+    }
+
+    // Exact Wave32-compatible 2x32 butterfly reduction tree in shared memory (0 subgroup dependence).
+    s_csr_acc[lane] = acc_bits;
+    barrier();
+    for (uint off = 16u; off >= 1u; off >>= 1u) {
+        uint peer = s_csr_acc[lane ^ off];
+        barrier();
+        acc_bits = ieee_f32_add_bits_int(acc_bits, peer);
+        s_csr_acc[lane] = acc_bits;
+        barrier();
+    }
+    if (active_wg && lane == 0u) {
+        uint wg_sum = ieee_f32_add_bits_int(s_csr_acc[0], s_csr_acc[32]);
+        uint dst_idx = col_n * pc.M + row_m;
+        c_out_bits.data[dst_idx] = ieee_f32_add_bits_int(c_out_bits.data[dst_idx], wg_sum);
+    }
+}
+
+#else // LSI4_VK_DEQUANT_MODE == 4: dequant_swizzled_tile_to_f32
+
+layout(local_size_x = LSI4_VK_LOCAL_SIZE_X, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer PlanesBuf { uint data[]; } planes_buf;
+layout(set = 0, binding = 1, std430) readonly buffer McPlanBuf { uint data[]; } mc_plan_buf;
+layout(set = 0, binding = 2, std430) readonly buffer TileDirBuf { uint data[]; } tile_dir_buf;
+layout(set = 0, binding = 3, std430) writeonly buffer OutF32Buf { uint data[]; } out_f32_buf;
+
+layout(push_constant) uniform PushConstants {
+    uint planes_len;
+    uint M;
+    uint K;
+    uint row_start;
+    uint row_count;
+    uint native_dtype;
+    uint has_tile_dir;
+    uint pad0;
+} pc;
+
+void main() {
+    uint r_local = gl_WorkGroupID.y;
+    uint kg = gl_WorkGroupID.x * uint(LSI4_VK_LOCAL_SIZE_X) + gl_LocalInvocationID.x;
+    uint row_m = pc.row_start + r_local;
+    if (r_local >= pc.row_count || row_m >= pc.M || kg >= pc.K) {
+        return;
+    }
+
+    uint dst_idx = r_local * pc.K + kg;
+    if ((mc_plan_buf.data[LSI4_MC_WORD_STATIC_FLAGS] & LSI4_MC_STATIC_RAW_MODE) != 0u) {
+        out_f32_buf.data[dst_idx] = 0u;
+        return;
+    }
+
+    uint num_b64 = (pc.K + 63u) >> 6u;
+    uint tile_m = row_m >> 4u;
+    uint r = row_m & 15u;
+    uint col_blk = kg >> 6u;
+    uint j = kg & 63u;
+    uint tile_id = tile_m * num_b64 + col_blk;
+
+    uint t_idx = tile_id;
+    uint bucket_idx = 0u;
+    if (pc.has_tile_dir != 0u) {
+        t_idx = tile_dir_buf.data[tile_id * 2u + 0u];
+        uint bmeta = tile_dir_buf.data[tile_id * 2u + 1u];
+        uint dir_sub = (bmeta >> 8u) & 0xFFu;
+        if (dir_sub == LSI4_GPU_TILE_SUBFMT_T0_ZERO) {
+            out_f32_buf.data[dst_idx] = 0u;
+            return;
+        }
+        if (dir_sub == LSI4_GPU_TILE_SUBFMT_FALLBACK_BLOCK64) {
+            out_f32_buf.data[dst_idx] = 0u;
+            return;
+        }
+        bucket_idx = bmeta & 0xFFu;
+    }
+    if (bucket_idx >= mc_plan_buf.data[LSI4_MC_WORD_BUCKET_COUNT]) {
+        out_f32_buf.data[dst_idx] = 0u;
+        return;
+    }
+
+    uint bbase = LSI4_MC_HEADER_WORDS + bucket_idx * LSI4_MC_BUCKET_WORDS;
+    uint p_off = mc_plan_buf.data[bbase + LSI4_MC_BKT_PLANE_OFF];
+    uint va_rel = mc_plan_buf.data[bbase + LSI4_MC_BKT_VA_REL_OFF];
+    uint sc_rel = mc_plan_buf.data[bbase + LSI4_MC_BKT_SCALE_REL_OFF];
+    uint aux_rel = mc_plan_buf.data[bbase + LSI4_MC_BKT_AUX_REL_OFF];
+    uint cfg4 = mc_plan_buf.data[bbase + LSI4_MC_BKT_CFG4];
+    uint cfg5 = mc_plan_buf.data[bbase + LSI4_MC_BKT_CFG5];
+
+    uint subfmt = cfg4 & 0xFFu;
+    uint scale_fmt = (cfg4 >> 8u) & 0xFFu;
+    uint va_slices = (cfg4 >> 16u) & 0xFFu;
+    uint aux_stride = ((cfg4 >> 24u) & 0xFFu) * 64u;
+    uint elem_dtype = cfg5 & 0xFFu;
+
+    uint sc_stride = tile_scale_byte_stride(scale_fmt);
+    uint va_off = p_off + va_rel + t_idx * va_slices * 256u;
+    uint sc_off = p_off + sc_rel + t_idx * sc_stride;
+    uint aux_off = p_off + aux_rel + t_idx * aux_stride;
+    if (va_off + va_slices * 256u > pc.planes_len
+        || sc_off + sc_stride > pc.planes_len
+        || aux_off + aux_stride > pc.planes_len) {
+        out_f32_buf.data[dst_idx] = 0u;
+        return;
+    }
+
+    uint e_top_exp8 = (scale_fmt == 5u) ? LSI4_LOAD_BYTE_UNCHECKED(planes_buf.data, sc_off + r) : 0u;
+    int exp8_bias = exp8_16_bias_for_subfmt(subfmt, pc.native_dtype);
+    uint sc_word_base = sc_off >> 2u;
+    uint sc_hi_b = 0x3F800000u;
+    uint sc_lo_b = 0u;
+    uint zp_b = 0u;
+    if (scale_fmt != 5u) {
+        LSI4_LOAD_TILE_SCALE_BITS(planes_buf.data, sc_word_base, scale_fmt, r, 0u, sc_hi_b);
+    }
+    if (scale_fmt == 3u) {
+        LSI4_LOAD_TILE_SCALE_BITS(planes_buf.data, sc_word_base, scale_fmt, r, 1u, sc_lo_b);
+    }
+    if (scale_fmt == 4u) {
+        LSI4_LOAD_TILE_SCALE_BITS(planes_buf.data, sc_word_base, scale_fmt, r, 2u, zp_b);
+    }
+
+    uint bo_iu8 = (j >> 4u) * 256u + ((((j >> 3u) & 1u) << 4u) | r) * 8u + (j & 7u);
+    if (subfmt == 21u || (subfmt >= 22u && subfmt <= 25u)) {
+        uint g = j >> 4u;
+        uint g_pair = g >> 1u;
+        uint sub = g & 1u;
+        uint jb = j & 7u;
+        uint tlane8 = (((j >> 3u) & 1u) << 4u) | r;
+        uint p_bits = (subfmt == 24u) ? 23u : ((subfmt == 23u) ? 10u : ((subfmt == 25u) ? 3u : 7u));
+        uint e_bits = (subfmt == 23u) ? 5u : ((subfmt == 25u) ? 4u : 8u);
+        uint sign = 0u, mant = 0u, de_sub = 0u;
+        bool is_zero = (e_top_exp8 == 0u);
+        if (subfmt == 25u) {
+            uint nw = planes_buf.data[(va_off + g_pair * 256u + tlane8 * 8u + sub * 4u) >> 2u];
+            uint cw = planes_buf.data[(va_off + 512u + tlane8 * 8u + g_pair * 4u) >> 2u];
+            uint hi1w = planes_buf.data[(aux_off + tlane8 * 4u) >> 2u];
+            uint sm4 = (nw >> (jb * 4u)) & 0xFu;
+            sign = (sm4 >> 3u) & 1u;
+            mant = sm4 & 0x7u;
+            de_sub = (((hi1w >> (g * 8u + jb)) & 1u) << 2u) | ((cw >> (sub * 16u + jb * 2u)) & 0x3u);
+            is_zero = is_zero || (sign == 0u && mant == 0u && de_sub == 7u);
+        } else {
+            uint sm_hi = LSI4_LOAD_BYTE_UNCHECKED(planes_buf.data, va_off + bo_iu8);
+            sign = (sm_hi >> 7u) & 1u;
+            if (subfmt == 21u) {
+                uint nw = planes_buf.data[(va_off + 1024u + g_pair * 256u + tlane8 * 8u + sub * 4u) >> 2u];
+                uint sh = (nw >> (jb * 4u)) & 0xFu;
+                mant = sm_hi & 0x7Fu;
+                de_sub = sh - 1u;
+                is_zero = is_zero || (sh == 0u);
+            } else if (subfmt == 23u) {
+                uint nw = planes_buf.data[(va_off + 1024u + g_pair * 256u + tlane8 * 8u + sub * 4u) >> 2u];
+                uint cw = planes_buf.data[(va_off + 1536u + tlane8 * 8u + g_pair * 4u) >> 2u];
+                uint nib4 = (nw >> (jb * 4u)) & 0xFu;
+                mant = ((sm_hi & 0x7Fu) << 3u) | (nib4 & 0x7u);
+                de_sub = (((cw >> (sub * 16u + jb * 2u)) & 0x3u) << 1u) | ((nib4 >> 3u) & 1u);
+                is_zero = is_zero || (sign == 0u && mant == 0u && de_sub == 7u);
+            } else {
+                uint cw = planes_buf.data[(va_off + ((subfmt == 24u) ? 3072u : 1024u) + tlane8 * 8u + g_pair * 4u) >> 2u];
+                uint hi1w = planes_buf.data[(aux_off + tlane8 * 4u) >> 2u];
+                de_sub = (((hi1w >> (g * 8u + jb)) & 1u) << 2u) | ((cw >> (sub * 16u + jb * 2u)) & 0x3u);
+                if (subfmt == 24u) {
+                    uint mid = LSI4_LOAD_BYTE_UNCHECKED(planes_buf.data, va_off + 1024u + bo_iu8);
+                    uint lo = LSI4_LOAD_BYTE_UNCHECKED(planes_buf.data, va_off + 2048u + bo_iu8);
+                    mant = ((sm_hi & 0x7Fu) << 16u) | (mid << 8u) | lo;
+                } else {
+                    mant = sm_hi & 0x7Fu;
+                }
+                is_zero = is_zero || (sign == 0u && mant == 0u && de_sub == 7u);
+            }
+        }
+        if (is_zero) {
+            out_f32_buf.data[dst_idx] = (subfmt == 21u) ? (sign << 31u) : 0u;
+            return;
+        }
+        uint raw_bits = (sign << (p_bits + e_bits)) | (((e_top_exp8 - de_sub) & ((1u << e_bits) - 1u)) << p_bits) | mant;
+        uint dec_b = (subfmt == 24u) ? raw_bits
+                   : ((subfmt == 23u) ? f16_to_f32_bits_int(raw_bits)
+                   : ((subfmt == 25u) ? decode_f8e4m3_to_f32_bits_int(raw_bits) : (raw_bits << 16u)));
+        out_f32_buf.data[dst_idx] = dec_b;
+        return;
+    }
+
+    uint val_bits = 0u;
+    int q_common = 0;
+    uint sc_common_b = sc_hi_b;
+    uint zp_common_b = 0u;
+    bool use_q_common = false;
+
+    uint n_iu8 = (subfmt == 17u) ? 4u
+               : ((subfmt == 13u || subfmt == 15u) ? 3u
+               : ((subfmt == 12u) ? 2u
+               : ((subfmt == 7u || subfmt == 9u || subfmt == 10u || subfmt == 11u || subfmt == 20u) ? 1u : 0u)));
+    if (n_iu8 > 0u) {
+        uint acc_u = 0u;
+        for (uint lb = 0u; lb < n_iu8; ++lb) {
+            uint b = LSI4_LOAD_BYTE_UNCHECKED(planes_buf.data, va_off + lb * 1024u + bo_iu8);
+            acc_u = (lb == 0u) ? uint(sign_extend_i8(b)) : ((acc_u << 8u) | b);
+        }
+        q_common = int(acc_u);
+        if (subfmt == 13u) zp_common_b = zp_b;
+        use_q_common = true;
+    }
+
+    if (subfmt == 2u || subfmt == 14u || subfmt == 10u || subfmt == 15u || subfmt == 20u) {
+        uint d4_base = va_off + ((subfmt == 15u) ? 3072u : ((subfmt == 10u || subfmt == 20u) ? 1024u : 0u));
+        uint tlane4 = (((j >> 4u) & 1u) << 4u) | r;
+        uint rem16 = j & 15u;
+        uint vb = LSI4_LOAD_BYTE_UNCHECKED(planes_buf.data, d4_base + (j >> 5u) * 256u + tlane4 * 8u + (rem16 >> 1u));
+        uint nib = ((rem16 & 1u) == 0u) ? (vb & 0xFu) : ((vb >> 4u) & 0xFu);
+        if (subfmt == 2u || subfmt == 14u) {
+            q_common = sign_extend_i4(nib) + ((pc.native_dtype == 11u && scale_fmt == 0u) ? 8 : 0);
+            zp_common_b = zp_b;
+            use_q_common = true;
+        } else {
+            q_common = int((uint(q_common) << 4u) | nib);
+        }
+    } else if (subfmt == 3u || subfmt == 4u || subfmt == 6u) {
+        uint q = (j >> 2u) & 7u;
+        uint l_in_q = j & 3u;
+        uint tlane = ((j >> 5u) << 4u) | r;
+        uint odd_off = (l_in_q >= 2u) ? 256u : 0u;
+        uint bh = LSI4_LOAD_BYTE_UNCHECKED(planes_buf.data, va_off + odd_off + tlane * 8u + q);
+        q_common = sign_extend_i4(((l_in_q & 1u) == 0u) ? (bh & 0xFu) : ((bh >> 4u) & 0xFu));
+        if (subfmt == 6u) {
+            uint bl = LSI4_LOAD_BYTE_UNCHECKED(planes_buf.data, va_off + 512u + odd_off + tlane * 8u + q);
+            uint nl = ((l_in_q & 1u) == 0u) ? (bl & 0xFu) : ((bl >> 4u) & 0xFu);
+            q_common = int((uint(q_common) << 4u) | nl);
+        }
+        use_q_common = true;
+    } else if (subfmt == 8u) {
+        uint tlane = (((j >> 3u) & 1u) << 4u) | r;
+        uint b_in_8 = j & 7u;
+        uint pk = LSI4_LOAD_BYTE_UNCHECKED(planes_buf.data, va_off + (j >> 4u) * 128u + tlane * 4u + (b_in_8 & 3u));
+        q_common = decode_e2m1_twice_i32((b_in_8 < 4u) ? (pk & 0xFu) : ((pk >> 4u) & 0xFu));
+        sc_common_b = 0x3F000000u; // 0.5f
+        use_q_common = true;
+    } else if (subfmt == 16u || subfmt == 18u || subfmt == 19u) {
+        uint g = j >> 4u;
+        uint g_pair = g >> 1u;
+        uint sub = g & 1u;
+        uint jb = j & 7u;
+        uint tlane8 = (((j >> 3u) & 1u) << 4u) | r;
+        bool is14 = (subfmt == 18u || va_slices == 14u);
+        bool is7 = (subfmt == 19u || va_slices == 7u);
+        uint nw = planes_buf.data[(va_off + (is14 ? 3072u : 1024u) + g_pair * 256u + tlane8 * 8u + sub * 4u) >> 2u];
+        uint b0v = LSI4_LOAD_BYTE_UNCHECKED(planes_buf.data, va_off + bo_iu8);
+        uint b1v = is14 ? LSI4_LOAD_BYTE_UNCHECKED(planes_buf.data, va_off + 1024u + bo_iu8) : 0u;
+        uint b2v = is14 ? LSI4_LOAD_BYTE_UNCHECKED(planes_buf.data, va_off + 2048u + bo_iu8) : 0u;
+        uint cw = is7 ? planes_buf.data[(va_off + 1536u + tlane8 * 8u + g_pair * 4u) >> 2u] : 0u;
+        uint sgn_w = is7 ? planes_buf.data[(aux_off + tlane8 * 4u) >> 2u] : 0u;
+        uint nib = (nw >> (jb * 4u)) & 0xFu;
+        uint code14 = b0v | (nib << 8u) | (((cw >> (sub * 16u + jb * 2u)) & 0x3u) << 12u);
+        uint code28 = b0v | (b1v << 8u) | (b2v << 16u) | (nib << 24u);
+        uint edp1 = is14 ? ((code28 >> 23u) & 0xFu) : (is7 ? ((code14 >> 10u) & 0xFu) : ((code14 >> 7u) & 0xFu));
+        uint e_top = is14 ? ((sc_hi_b >> 23u) + 37u) : (is7 ? ((sc_hi_b >> 23u) - 91u) : ((sc_hi_b >> 23u) + 21u));
+        uint exp_u = e_top + 1u - edp1;
+        uint sgn = is14 ? ((code28 >> 27u) & 1u) : (is7 ? ((sgn_w >> (g * 8u + jb)) & 1u) : ((code14 >> 11u) & 1u));
+        uint m10 = code14 & 0x3FFu;
+        uint dec_bits = is14
+            ? ((sgn << 31u) | (exp_u << 23u) | (code28 & 0x7FFFFFu))
+            : (is7 ? f16_to_f32_bits_int((sgn << 15u) | ((edp1 <= 12u) ? ((exp_u << 10u) | m10) : m10))
+                   : (((sgn << 15u) | (exp_u << 7u) | (code14 & 0x7Fu)) << 16u));
+        val_bits = (edp1 != 0u) ? dec_bits : 0u;
+    }
+
+    if (subfmt == 1u || subfmt == 4u || subfmt == 9u || subfmt == 20u) {
+        if (subfmt == 9u || subfmt == 20u) q_common = shl_i32_safe(q_common, 4u);
+        uint q = (j >> 2u) & 7u;
+        uint l_in_q = j & 3u;
+        uint tlane4 = ((j >> 5u) << 4u) | r;
+        uint vidx = planes_buf.data[(aux_off + tlane4 * 4u) >> 2u];
+        uint sel = (vidx >> (4u * q)) & 0xFu;
+        uint l0 = sel & 3u;
+        uint l1 = (sel >> 2u) & 3u;
+        if (l0 != l1 && (l_in_q == l0 || l_in_q == l1)) {
+            uint sp_base = va_off + ((subfmt == 20u) ? 1536u : ((subfmt == 9u) ? 1024u : ((subfmt == 4u) ? 512u : 0u)));
+            uint sb = LSI4_LOAD_BYTE_UNCHECKED(planes_buf.data, sp_base + tlane4 * 8u + q);
+            uint nib = (l_in_q == l0) ? (sb & 0xFu) : ((sb >> 4u) & 0xFu);
+            if (subfmt == 1u) {
+                q_common = (elem_dtype == 10u) ? decode_e2m1_twice_i32(nib) : sign_extend_i4(nib);
+                if (elem_dtype == 10u) sc_common_b = ieee_f32_mul_bits_int(0x3F000000u, sc_hi_b);
+                use_q_common = true;
+            } else if (subfmt == 4u) {
+                zp_common_b = ieee_f32_mul_bits_int(small_i32_exp2_to_f32_bits_int(sign_extend_i4(nib), 0), sc_lo_b);
+            } else if (subfmt == 20u) {
+                q_common += int(nib);
+            } else {
+                q_common += sign_extend_i4(nib);
+            }
+        }
+    } else if (subfmt == 5u || subfmt == 11u) {
+        if (subfmt == 11u) q_common = shl_i32_safe(q_common, 8u);
+        uint s = j >> 5u;
+        uint tlane_sp = (((j >> 4u) & 1u) << 4u) | r;
+        uint q = (j >> 2u) & 3u;
+        uint l_in_q = j & 3u;
+        uint vidx16 = LSI4_LOAD_U16_ALIGNED(planes_buf.data, aux_off + s * 64u + tlane_sp * 2u);
+        uint sel = (vidx16 >> (4u * q)) & 0xFu;
+        uint l0 = sel & 3u;
+        uint l1 = (sel >> 2u) & 3u;
+        if (l0 != l1 && (l_in_q == l0 || l_in_q == l1)) {
+            uint sp8_base = va_off + ((subfmt == 11u) ? 1024u : 0u);
+            uint b_off = sp8_base + s * 256u + tlane_sp * 8u + 2u * q + ((l_in_q == l0) ? 0u : 1u);
+            int sv = sign_extend_i8(LSI4_LOAD_BYTE_UNCHECKED(planes_buf.data, b_off));
+            q_common = (subfmt == 11u) ? (q_common + sv) : sv;
+            use_q_common = true;
+        }
+    }
+
+    if (use_q_common) {
+        if (scale_fmt == 5u) {
+            val_bits = (e_top_exp8 == 0u || q_common == 0)
+                ? 0u
+                : rne_i32_exp2_to_f32_bits_int(q_common, int(e_top_exp8) - exp8_bias);
+        } else {
+            uint q_f32_b = rne_i32_exp2_to_f32_bits_int(q_common, 0);
+            val_bits = ieee_f32_add_bits_int(ieee_f32_mul_bits_int(q_f32_b, sc_common_b), zp_common_b);
+        }
+    }
+    out_f32_buf.data[dst_idx] = val_bits;
+}
+
+#endif

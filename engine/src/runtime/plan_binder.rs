@@ -1,0 +1,14015 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 BitLock Maintainers & Contributors
+//! Multi-backend `Lsi4Runtime` context, telemetry counters, bounded host/device residency caches,
+//! and one-time GPU execution-plan binders (`V3HipPlan`, `RawMcHipPlan`, `Lsi4LinearPlan`).
+//!
+//! Executes at runtime creation and model/layer load time: initializes CPU capability flags and
+//! AMD Heterogeneous-Compute Interface for Portability (`HIP`) or Vulkan backends, resolves companion
+//! bundles, uploads device-resident weight/directory/Compressed Sparse Row (`CSR`)/envelope tables
+//! within bounded Video Random-Access Memory (`VRAM`) budgets, and binds zero-parse `Lsi4LinearPlan`
+//! handles using canonical word offsets matching `include/lsi4_gpu_abi.h`.
+//!
+//! Used by: `crate::runtime::linear_executor`, `crate::runtime::embedding_executor`,
+//! `crate::runtime::funnel_executor`, `crate::runtime::moe_executor`, `crate::runtime::model_handle`,
+//! `crate::runtime::c_abi_exports`, and re-exported by `crate::runtime`.
+//! Calls: `crate::common::{binary_io, disable_flags, dtypes, float_formats, gpu_abi_layout, size_parser}`,
+//! `crate::codec`, `crate::backends::{cpu, hip, vulkan}`, and `crate::runtime::pointer_and_aux`.
+
+use crate::backends::cpu::{decode_scale_f64, CpuCaps};
+use crate::backends::hip::driver_ffi::HipApi;
+use crate::backends::hip::{
+    HipBackend, HipBuffer, HipMappedHostBuffer, ResidentWeightGuard, MC_CALL_FAM_DIRECT,
+    MC_CALL_FAM_DIRECT_FP32, MC_CALL_FAM_DYADIC, MC_CALL_FAM_DYADIC_FP32, MC_CALL_FAM_SPARSE,
+    MC_CALL_FAM_SPI8, MC_CALL_FAM_SUB64_COMP, MC_CALL_FAM_SUB64_CSP, MC_CALL_FLAG_RAW_MODE,
+};
+use crate::backends::vulkan::loader::VkBuffer;
+use crate::backends::vulkan::{
+    VulkanBackend, VulkanCapturedHostNode, VulkanCommandGraphRing, VulkanComputePipeline,
+    VulkanDeviceBuffer, VulkanForeignBufferCache, VulkanImportedDmabuf, VulkanMappedHostBuffer,
+};
+use crate::codec::dyadic_bijections::mixed_s4u4_combine;
+use crate::codec::exact_funnel_planes::is_supported_lpb7_plane_a_subfmt;
+use crate::codec::gpu_execution_metadata::{build_v3_block64_dir_words, pack_v3_block64_meta_word};
+use crate::codec::swizzled_matrix_tiles::{
+    pack_va_wmma_iu4_dense_tile, unpack_va_swmmac_evod_dense_row_i8,
+    unpack_va_swmmac_iu4_2of4_row_i8, unpack_va_swmmac_iu8_2of4_row_i8,
+};
+use crate::codec::{
+    assemble_v3_payload, csr_patch_record_count, decode_csr_patch_record_f64,
+    is_subfmt7_split3_plane_b, pack_f32_16_scales, pack_va_nvfp4_wmma_iu8_tile,
+    pack_va_wmma_iu8_dense_tile, parse_gpu_exec_meta_from_payload, parse_gpu_exec_meta_slice,
+    prelim1_de3_decode_dyadic_int, subfmt21_decode_dyadic_int, visit_dyadic_outliers_in_meta,
+    PlaneBuild,
+};
+use crate::common::binary_io::{read_f32_le, read_u32_le};
+use crate::common::disable_flags::{effective_disabled_dtypes_mask, DisabledDtypesMask};
+use crate::common::dtypes::{
+    dtype_byte_len, LSI4_DTYPE_BF16, LSI4_DTYPE_F16, LSI4_DTYPE_F32, LSI4_DTYPE_F64,
+    LSI4_DTYPE_F8_E4M3, LSI4_DTYPE_F8_E5M2, LSI4_DTYPE_I32, LSI4_DTYPE_I4_PACKED, LSI4_DTYPE_I8,
+    LSI4_DTYPE_NF4, LSI4_DTYPE_NVFP4, LSI4_DTYPE_U32, LSI4_DTYPE_U4_PACKED, LSI4_DTYPE_U8,
+};
+use crate::common::float_formats::sign_extend_i4;
+pub(super) use crate::common::gpu_abi_layout::{
+    ACT_QUANT_BFP24_PROMOTE_BITS, ACT_QUANT_K16_ANCHOR_BIT, ACT_QUANT_K16_SINGLE_BIT,
+    CDNA_ACT_TILE_STRIDE_WORDS, MC_CALL_ACCUMULATE, MC_CALL_COMPACT_MODE, MC_CALL_INLINE_CSR,
+    MC_CALL_SPLITK_SHIFT, MC_CALL_WRITE_ROWMAJOR_TYPED,
+};
+use crate::common::gpu_abi_layout::{
+    is_raw_passthrough_payload_bytes, parse_swizzled_tile_plane_header,
+    parse_v3_payload_directory_slice, tile_scale_stride_bytes, v3_plane_slice, Lsi4AuxTensors,
+    Lsi4GpuExecMeta, Lsi4RuntimeOpts, RuntimeIntPrecisionTier, SwizzledTilePlaneHeader, TensorRole,
+    TensorRuntimeDesc, V3PayloadHeader, V3PlaneEntry, BLK_META_DTYPE_MASK, BLK_META_DTYPE_SHIFT,
+    BLK_META_ENC_MASK, BLK_META_H64_BIT, BLK_META_ZERO_SENTINEL, DESC_FLAG_HAS_QZEROS,
+    DESC_FLAG_HAS_SCALE, DESC_FLAG_HAS_SIMHASH_FUNNEL, DESC_FLAG_HAS_WEIGHT_SCALE_INV,
+    DESC_FLAG_IS_MULTI_CHUNK_PLANES, DESC_FLAG_IS_PASSTHROUGH, DESC_FLAG_STRICT,
+    DESC_FLAG_TIED_EMBED_LM_HEAD, DESC_FLAG_USE_24_XLO, ENC_ASYM_AFFINE_INT4, ENC_BALANCED_DUAL_S4,
+    ENC_BAOST4_CLZ_KB1, ENC_BF16_CAST, ENC_COMPACT_DELTA_INT8, ENC_E2M1_PAIR_SPLIT, ENC_F16_CAST,
+    ENC_F32_CAST, ENC_FINE_SLICE_2OF4, ENC_FP8_CAST, ENC_FP8_POS_COMPACT_5B,
+    ENC_FP8_POS_COMPACT_6B, ENC_H64_SLICE1_INT4, ENC_INT8_SCALED, ENC_MIXED_S4_U4, ENC_NF4_LUT_Q16,
+    ENC_PASSTHROUGH, ENC_SIGN_MASK, ENC_SPARSE_2OF4, ENC_SPLIT3_BF16, ENC_SWIZZLED_INT8,
+    ENC_TCAS_V2_COMPAT, ENC_UNSIGNED_MID_RISER,
+    LSI4_BACKEND_AUTO, LSI4_BACKEND_CPU, LSI4_BACKEND_HIP, LSI4_BACKEND_VULKAN,
+    LSI4_EXEC_META_FLAG_HAS_DYADIC_STRIPS, LSI4_EXEC_META_FLAG_HAS_FLAT_OUTLIERS,
+    LSI4_EXEC_META_MC_ALL_SWIZZLED, LSI4_EXEC_META_MC_ANY_T0_TILE, LSI4_EXEC_META_MC_NEEDS_H64,
+    LSI4_EXEC_META_MC_NEEDS_NAT, LSI4_EXEC_META_MC_NEEDS_X_H64_F32,
+    LSI4_EXEC_META_MC_ROW_ERR_NONZERO, LSI4_GPU_EXEC_META_HEADER_BYTES, LSI4_GPU_EXEC_META_MAGIC,
+    LSI4_GPU_EXEC_META_VERSION, LSI4_MC_CALL_TORCH_STAGE_RNE, LSI4_MEM_AUTO,
+    LSI4_MULTI_CHUNK_MAGIC, LSI4_SCALE_BLOCK2D_INV, LSI4_SCALE_GROUP_WISE, LSI4_SCALE_PER_BLK16,
+    LSI4_SCALE_PER_COL, LSI4_SCALE_PER_ROW, LSI4_SCALE_SCALAR, LSI4_SIBLING_TAG_TORCH_STAGE_RNE,
+    LSI4_SIBLING_TAG_VALUE_MASK, MC_BUCKET_STRIDE_WORDS, MC_BUCKET_WORD_AUX_OFFSET,
+    MC_BUCKET_WORD_ELEM_H64_CFG, MC_BUCKET_WORD_PLANE_OFFSET, MC_BUCKET_WORD_SCALE_OFFSET,
+    MC_BUCKET_WORD_SUBFMT_CFG, MC_BUCKET_WORD_TILE_COUNT, MC_BUCKET_WORD_VA_OFFSET,
+    MC_PLAN_HEADER_WORDS, MC_STATIC_FLAG_COMP_K16, MC_STATIC_FLAG_GPTQ_K_MAJOR,
+    MC_STATIC_FLAG_G_IDX_PER_G16, MC_STATIC_FLAG_HAS_COMPANION, MC_STATIC_FLAG_HAS_H64_CSR,
+    MC_STATIC_FLAG_HAS_NAT_CSR, MC_STATIC_FLAG_RAW_MODE, MC_WORD_ACT_PRECISION_CFG,
+    MC_WORD_COMP_CFG0, MC_WORD_GROUP_SIZE_PACKED, MC_WORD_G_IDX_DEV_HI, MC_WORD_G_IDX_DEV_LO,
+    MC_WORD_H64_CSR_COL_IDX_HI, MC_WORD_H64_CSR_COL_IDX_LO, MC_WORD_H64_CSR_ROW_OFF_HI,
+    MC_WORD_H64_CSR_ROW_OFF_LO, MC_WORD_H64_CSR_VALS_HI, MC_WORD_H64_CSR_VALS_LO,
+    MC_WORD_MASTER_LUT_HI, MC_WORD_MASTER_LUT_LO, MC_WORD_NATIVE_DTYPE, MC_WORD_NAT_CSR_COL_IDX_HI,
+    MC_WORD_NAT_CSR_COL_IDX_LO, MC_WORD_NAT_CSR_ROW_OFF_HI, MC_WORD_NAT_CSR_ROW_OFF_LO,
+    MC_WORD_NAT_CSR_VALS_HI, MC_WORD_NAT_CSR_VALS_LO, MC_WORD_NUM_BUCKETS,
+    MC_WORD_PLANES_BYTE_LEN, MC_WORD_QZEROS_DEV_HI, MC_WORD_QZEROS_DEV_LO, MC_WORD_SCALE_COLS,
+    MC_WORD_SCALE_DEV_HI, MC_WORD_SCALE_DEV_LO, MC_WORD_STATIC_FLAGS, MC_WORD_TILE_DIR_HI,
+    MC_WORD_TILE_DIR_LO, PLANE_FLAG_CSR_PATCH, PLANE_FLAG_GIDX_CANON_SORTED, PLANE_FLAG_H64,
+    PLANE_FLAG_INDEXED_BLOCKS, PLANE_FLAG_PLANE_B, PLANE_FLAG_SIDEBAND, PLANE_FLAG_SWIZZLED_EV_OD, PLANE_ID_GPU_EXEC_META,
+    PLANE_TIER_BIAS, PLANE_TIER_ROW_ENVELOPE, PLANE_TIER_SIGN_MASK, TILE_DIR_FALLBACK_BLOCK64,
+    TILE_SCALE_BF16_16, TILE_SCALE_BF16_PAIR_16, TILE_SCALE_EXP8_16, TILE_SCALE_F32_16,
+    TILE_SCALE_F32_AFFINE_16, TILE_SCALE_NONE, TILE_SUBFMT_PRELIM1_BF16_11B,
+    TILE_SUBFMT_PRELIM1_FP16_14B, TILE_SUBFMT_PRELIM1_FP32_27B, TILE_SUBFMT_PRELIM1_FP8_7B,
+    TILE_SUBFMT_T1_SWMMAC_IU4_2OF4, TILE_SUBFMT_T2_ASYM_AFFINE_IU4, TILE_SUBFMT_T2_NVFP4_WMMA_IU8,
+    TILE_SUBFMT_T2_SWMMAC_EVOD_DENSE, TILE_SUBFMT_T2_WMMA_IU4_DENSE,
+    TILE_SUBFMT_T3_SPARSE_FINE_IU4, TILE_SUBFMT_T4_DUAL_S4U4_SWMMAC,
+    TILE_SUBFMT_T4_SWMMAC_IU8_2OF4, TILE_SUBFMT_T4_WMMA_IU8_DENSE,
+    TILE_SUBFMT_T5_DIRECT_8OCT_IU8_IU4_SP4, TILE_SUBFMT_T5_DUAL_16B_IU8,
+    TILE_SUBFMT_T5_DYADIC_EXPDELTA_IU8, TILE_SUBFMT_T5_HYBRID_12B_IU8_DN4,
+    TILE_SUBFMT_T5_HYBRID_12B_IU8_SP4, TILE_SUBFMT_T5_HYBRID_16B_IU8_SP8,
+    TILE_SUBFMT_T5_MEMSAVER_SM8_SH4, TILE_SUBFMT_T6_SPLIT3_24B_IU8,
+    TILE_SUBFMT_T6_SPLIT4_28B_IU8_IU4, TILE_SUBFMT_T6_SPLIT4_32B_IU8, V3_DESC_BLK_DIR_A_PTR_HI,
+    V3_DESC_BLK_DIR_A_PTR_LO, V3_DESC_BLK_DIR_B_PTR_HI, V3_DESC_BLK_DIR_B_PTR_LO,
+    V3_DESC_COMP_CFG0, V3_DESC_CSR_COL_IDX_PTR_HI, V3_DESC_CSR_COL_IDX_PTR_LO, V3_DESC_CSR_FLAG,
+    V3_DESC_CSR_ROW_OFF_PTR_HI, V3_DESC_CSR_ROW_OFF_PTR_LO, V3_DESC_CSR_VALS_PTR_HI,
+    V3_DESC_CSR_VALS_PTR_LO, V3_DESC_GROUP_SIZE_PACKED, V3_DESC_G_IDX_PTR_HI, V3_DESC_G_IDX_PTR_LO,
+    V3_DESC_MC_PLAN_PTR_HI, V3_DESC_MC_PLAN_PTR_LO, V3_DESC_PLANES_BYTE_LEN,
+    V3_DESC_PLANE_B_BASE_OFF, V3_DESC_PLANE_B_BYTE_LEN, V3_DESC_PLANE_B_PTR_HI,
+    V3_DESC_PLANE_B_PTR_LO, V3_DESC_QZEROS_PTR_HI, V3_DESC_QZEROS_PTR_LO, V3_DESC_SCALE_COLS,
+    V3_DESC_SCALE_PTR_HI, V3_DESC_SCALE_PTR_LO, V3_DESC_SIGN_MASK_PTR_HI, V3_DESC_SIGN_MASK_PTR_LO,
+    V3_DESC_SIGN_SEED_HI, V3_DESC_SIGN_SEED_LO, V3_DESC_STATIC_FLAGS, V3_DESC_UNI_A_META,
+    V3_DESC_UNI_A_OFF, V3_DESC_UNI_A_STRIDE, V3_DESC_UNI_B_META, V3_DESC_UNI_B_OFF,
+    V3_DESC_UNI_B_STRIDE, V3_HIP_PLAN_DESC_WORDS, V3_STATIC_FLAG_ANY_H64,
+    V3_STATIC_FLAG_HAS_COMPANION, V3_STATIC_FLAG_HAS_PLANE_B, V3_TILE_PLANE_MAGIC,
+};
+use crate::common::size_parser::detect_mem_max_bytes;
+use crate::runtime::pointer_and_aux::{
+    classify_aux_ptr_safe_with_vk, classify_ptr_safe_with_vk, detect_vram_max_bytes,
+    effective_v3_sign_seed, ensure_process_rlimit_nofile_once, offset_ptr_loc,
+    parse_multi_chunk_dir, read_ptr_to_host, read_ptr_to_host_with_vk, slice_aux_for_row_chunk,
+    swizzled_subfmt_allowed_under_mask, tier_entry_allowed_under_mask, unpack_indexed_plane_local,
+    AuxCompanionHost, CachedBytes, PtrLocation, ResolvedAux, COMP_SCALE_BLOCK2D_INV,
+    COMP_SCALE_GROUP_KMAJ, COMP_SCALE_GROUP_ROWMAJ, COMP_SCALE_NONE, COMP_SCALE_PER_BLK16,
+    COMP_SCALE_PER_BLK16_ALT4, COMP_SCALE_PER_BLK16_ALT5, COMP_SCALE_PER_ROW,
+};
+use std::collections::HashMap;
+use std::ffi::c_void;
+use std::mem::{align_of, offset_of, size_of};
+use std::sync::{Arc, Mutex};
+
+// ============================================================================
+// GPU Activation-View, Tile-Stride, Plan-Descriptor & Call-Flag Constants
+// (Mirroring include/lsi4_gpu_abi.h Bit-for-Bit)
+// ============================================================================
+
+/// Activation slicer view mask (`0`): omit activation tile view generation.
+///
+/// Used by: `Lsi4Runtime::exec_mc_single_on_hip` and `Lsi4Runtime::create_linear_plan`.
+/// Calls: None (constant).
+pub(super) const ACT_VIEW_NONE: u8 = 0;
+
+/// Activation slicer view mask (`1`): emit 8-bit integer (`iu8`) sliced activation limbs (`LSI4_GPU_ACT_VIEW_IU8`).
+///
+/// Used by: `subfmt_act_views_rdna4`, `raw_mode_act_views_rdna4`, and Matrix-Core plan builders.
+/// Calls: None (constant).
+pub(super) const ACT_VIEW_IU8: u8 = 1;
+
+/// Activation slicer view mask (`2`): emit 4-bit integer (`iu4`) sliced activation limbs (`LSI4_GPU_ACT_VIEW_IU4`).
+///
+/// Used by: `subfmt_act_views_rdna4` and `raw_mode_act_views_rdna4`.
+/// Calls: None (constant).
+pub(super) const ACT_VIEW_IU4: u8 = 2;
+
+/// Activation slicer view mask (`3`): emit both 8-bit (`iu8`) and 4-bit (`iu4`) sliced activation limbs (`LSI4_GPU_ACT_VIEW_BOTH`).
+///
+/// Used by: `subfmt_act_views_rdna4` and `Lsi4Runtime::exec_mc_single_on_hip`.
+/// Calls: None (constant).
+pub(super) const ACT_VIEW_BOTH: u8 = 3;
+
+/// Number of `u32` words (`112`, `448` bytes) per AMD RDNA 4 Wave32 sliced activation tile record
+/// (`include/lsi4_gpu_abi.h::LSI4_GPU_RDNA4_ACT_TILE_STRIDE`).
+///
+/// Used by: `Lsi4Runtime::exec_mc_single_on_hip`, `Lsi4Runtime::try_exec_matrix_core_hip`, and
+/// `Lsi4Runtime::exec_linear_plan`.
+/// Calls: None (constant).
+pub(super) const RDNA4_ACT_TILE_STRIDE_WORDS: usize = 112;
+
+const _: () = {
+    assert!(V3_DESC_PLANE_B_BASE_OFF + 1 == V3_HIP_PLAN_DESC_WORDS);
+};
+
+/// Instinct CDNA `.hsaco` compatibility flag (`true` as of `Phase 3C.4`: both `gfx942`/`gfx950`
+/// Wave64 and `gfx1201`/`gfx1200` Wave32 `.hsaco` modules natively execute `subfmt 20`, `subfmt 21`,
+/// `TILE_SCALE_EXP8_16`, and `[16 x 64]` zero-padded boundary tiles in-place).
+pub(crate) const HSACO_SUPPORTS_SUBFMT_20_21_CDNA: bool = true;
+
+/// Return `true` when `hip`'s loaded `.hsaco` natively executes `subfmt 20`, `subfmt 21`,
+/// `TILE_SCALE_EXP8_16`, and `[16 x 64]` zero-padded boundary tiles without load-time transcoding.
+///
+/// Used by: `Lsi4Runtime::try_get_or_build_v3_hip_plan_inner` and `Lsi4Runtime::try_bind_v3_hip_plan_from_exec_meta`.
+/// Calls: `HipBackend::is_rdna4`.
+#[inline]
+pub(crate) fn hsaco_supports_subfmt_20_21(hip: &HipBackend) -> bool {
+    hip.is_rdna4() || HSACO_SUPPORTS_SUBFMT_20_21_CDNA
+}
+
+/// RDNA 4 `.hsaco` support flag for `Preliminary #1` (`subfmt 22..=25`) and `HAS_FLAT_OUTLIERS`
+/// (`false` during `Phase 5.1/5.2`, flipped `true` in `Phase 5.3` once `gfx1201` `.hsaco` is rebuilt).
+pub(crate) const HSACO_SUPPORTS_PRELIM1_RDNA4: bool = true;
+
+/// Return `true` when `hip`'s loaded `.hsaco` natively executes `Preliminary #1` (`subfmt 22..=25`)
+/// and flat dyadic outlier words without load-time compat transcoding.
+#[inline]
+pub(crate) fn hsaco_supports_prelim1_22_25(hip: &HipBackend) -> bool {
+    hip.is_rdna4() && HSACO_SUPPORTS_PRELIM1_RDNA4
+}
+
+/// Return `true` when locked RDNA 4 / CDNA `MC_CALL_FAM_SUB64_{COMP,CSP}` kernels natively execute
+/// `(subfmt, elem_dtype)` under sub-64/grouped/block2d companion scaling (`sub64_comp == true`).
+///
+/// Used by: `transcode_v3_payload_subfmt20_21_compat`, `Lsi4Runtime::try_get_or_build_v3_hip_plan_inner`,
+/// and `Lsi4Runtime::try_bind_v3_hip_plan_from_exec_meta`.
+/// Calls: None.
+#[inline]
+fn hip_supports_sub64_comp_bucket(subfmt: u8, elem_dtype: u8, comp_k16: bool) -> bool {
+    match subfmt {
+        0 => true,
+        TILE_SUBFMT_T1_SWMMAC_IU4_2OF4 => elem_dtype == LSI4_DTYPE_NVFP4 && comp_k16,
+        TILE_SUBFMT_T2_WMMA_IU4_DENSE
+        | TILE_SUBFMT_T4_WMMA_IU8_DENSE
+        | TILE_SUBFMT_T2_NVFP4_WMMA_IU8
+        | TILE_SUBFMT_T5_HYBRID_12B_IU8_SP4
+        | TILE_SUBFMT_T5_HYBRID_12B_IU8_DN4
+        | TILE_SUBFMT_T5_DUAL_16B_IU8
+        | TILE_SUBFMT_T6_SPLIT3_24B_IU8
+        | TILE_SUBFMT_T6_SPLIT4_28B_IU8_IU4
+        | TILE_SUBFMT_T6_SPLIT4_32B_IU8
+        | TILE_SUBFMT_T5_DIRECT_8OCT_IU8_IU4_SP4
+        | TILE_SUBFMT_PRELIM1_FP8_7B => true,
+        _ => false,
+    }
+}
+
+/// Return `true` when `subfmt` (`0..=15`, `17`, `20`, `25`) is unpacked directly by the shared
+/// Vulkan integer tile helper `gpu_vulkan/common/swizzled_tile_unpack.glsl` (`gemv_prequant_vdot`,
+/// `gemm_direct_int_coop`, `moe_int_coop`, `moe_int_dot`).
+///
+/// Used by: `Lsi4Runtime::parse_vulkan_v3_proj_meta` (`Core Rule 2`).
+/// Calls: None.
+#[inline]
+pub(crate) const fn is_vulkan_swiz_int_unpack_subfmt(subfmt: u8) -> bool {
+    matches!(subfmt, 0..=15 | 17 | 20 | 25)
+}
+
+/// Return `true` when `subfmt` (`1..=7`) is supported as a swizzled `LPB7` `ExactFunnel` `Plane-A`
+/// tile format by `gpu_vulkan/funnel/{funnel_pass1_dot_coop,funnel_pass3_exact}.comp`.
+///
+/// Used by: `Lsi4Runtime::{query_v3_plane_b_split, try_build_vulkan_funnel_plan_split}` (`Core Rule 2`).
+/// Calls: `is_supported_lpb7_plane_a_subfmt`.
+#[inline]
+pub(crate) const fn is_vulkan_lpb7_plane_a_subfmt(subfmt: u8) -> bool {
+    is_supported_lpb7_plane_a_subfmt(subfmt) || subfmt == TILE_SUBFMT_T2_SWMMAC_EVOD_DENSE
+}
+
+/// Vulkan-extended `mc_plan` header word indices (`0..=16`, unused on Vulkan pointer-free descriptors),
+/// matching `gpu_vulkan/common/swizzled_tile_unpack.glsl::LSI4_VK_MC_WORD_*` bit-for-bit.
+const VK_MC_WORD_BLK_DIR_A_OFF: usize = 0;
+const VK_MC_WORD_UNI_A_OFF: usize = 1;
+const VK_MC_WORD_UNI_A_META: usize = 2;
+const VK_MC_WORD_UNI_A_STRIDE: usize = 3;
+const VK_MC_WORD_BLK_DIR_B_OFF: usize = 4;
+const VK_MC_WORD_UNI_B_OFF: usize = 5;
+const VK_MC_WORD_UNI_B_META: usize = 6;
+const VK_MC_WORD_UNI_B_STRIDE: usize = 7;
+const VK_MC_WORD_PLANE_B_BASE: usize = 8;
+const VK_MC_WORD_PLANE_B_LEN: usize = 9;
+const VK_MC_WORD_SIGN_SEED_LO: usize = 10;
+const VK_MC_WORD_SIGN_SEED_HI: usize = 11;
+const VK_MC_WORD_SIGN_MASK_OFF: usize = 12;
+const VK_MC_WORD_H64_CSR_RO_OFF: usize = 14;
+const VK_MC_WORD_H64_CSR_CK_OFF: usize = 15;
+const VK_MC_WORD_H64_CSR_CV_OFF: usize = 16;
+
+/// Vulkan-extended `MC_WORD_STATIC_FLAGS` bits `[20:16]`, matching
+/// `gpu_vulkan/common/swizzled_tile_unpack.glsl::LSI4_VK_MC_FLAG_*`.
+const VK_MC_FLAG_HAS_BLK64_A: u32 = 1u32 << 16;
+const VK_MC_FLAG_HAS_PLANE_B: u32 = 1u32 << 17;
+const VK_MC_FLAG_HAS_SIGN_MASK: u32 = 1u32 << 18;
+const VK_MC_FLAG_ANY_H64: u32 = 1u32 << 19;
+const VK_MC_FLAG_PLANE_B_SPLIT: u32 = 1u32 << 20;
+const VK_MC_FLAG_GIDX_HAS_PERM_K: u32 = 1u32 << 21;
+
+/// Sort `0..k` deterministically by `(g_idx[col], col)` and return `(g16, order)` when every
+/// `16`-column block of the sorted order shares a uniform group index.
+///
+/// Used by: `try_get_or_build_v3_hip_plan_impl`, `try_bind_v3_hip_plan_from_exec_meta`, and
+/// `parse_vulkan_v3_proj_meta_ex` (`Core Rule 2`).
+fn derive_canon_gidx_g16_and_perm(gb: &[u8], k: usize) -> Option<(Vec<u32>, Vec<u32>)> {
+    if k < 16 || (k % 16) != 0 || gb.len() < k * 4 {
+        return None;
+    }
+    let mut order: Vec<u32> = (0..(k as u32)).collect();
+    order.sort_by_key(|&c| (read_u32_le(gb, c as usize), c));
+    let mut g16 = Vec::with_capacity(k / 16);
+    for b16 in 0..(k / 16) {
+        let g0 = read_u32_le(gb, order[b16 * 16] as usize);
+        if (1..16).any(|j| read_u32_le(gb, order[b16 * 16 + j] as usize) != g0) {
+            return None;
+        }
+        g16.push(g0);
+    }
+    Some((g16, order))
+}
+
+/// Return `true` when `enc` is one of the 20 `block_size == 64` `Plane-A` encodings decoded
+/// natively in-place on GPU by `gpu_vulkan/common/block64_plane_unpack.glsl`.
+///
+/// Used by: `Lsi4Runtime::parse_vulkan_v3_proj_meta_ex` (`Core Rule 2`).
+/// Calls: None.
+#[inline]
+const fn is_vulkan_block64_a_enc(enc: u8) -> bool {
+    matches!(
+        enc,
+        ENC_MIXED_S4_U4
+            | ENC_BALANCED_DUAL_S4
+            | ENC_UNSIGNED_MID_RISER
+            | ENC_ASYM_AFFINE_INT4
+            | ENC_E2M1_PAIR_SPLIT
+            | ENC_NF4_LUT_Q16
+            | ENC_FP8_POS_COMPACT_5B
+            | ENC_FP8_POS_COMPACT_6B
+            | ENC_BAOST4_CLZ_KB1
+            | ENC_SPARSE_2OF4
+            | ENC_SPLIT3_BF16
+            | ENC_COMPACT_DELTA_INT8
+            | ENC_FINE_SLICE_2OF4
+            | ENC_PASSTHROUGH
+            | ENC_H64_SLICE1_INT4
+            | ENC_INT8_SCALED
+            | ENC_FP8_CAST
+            | ENC_BF16_CAST
+            | ENC_F16_CAST
+            | ENC_F32_CAST
+    )
+}
+
+/// Build either a uniform `(uni_off, uni_meta, uni_stride)` descriptor (`0` bytes read from VRAM)
+/// or a `[offset_u32, meta_u32]` (`2 * total_b64` words) `block64` directory table while reading
+/// strictly compact `[count, fixed_stride, idx_ids, optional_offsets]` index prefixes (`0` bulk
+/// block body D2H downloads on `PtrLocation::HipDevice`).
+///
+/// Used by: `Lsi4Runtime::parse_vulkan_v3_proj_meta_ex` (`Core Rule 1` & `Core Rule 2`).
+/// Calls: `pack_v3_block64_meta_word`, `read_u32_le`.
+fn build_vulkan_v3_block64_dir_zero_d2h(
+    plane_entries: &[V3PlaneEntry],
+    total_b64: usize,
+    exec_meta_dir_words: Option<Vec<u32>>,
+    read_slice: &dyn Fn(usize, usize) -> Result<Vec<u8>, String>,
+) -> Result<(Option<Vec<u32>>, u32, u32, u32), String> {
+    if plane_entries.is_empty() {
+        return Ok((None, 0, BLK_META_ZERO_SENTINEL, 0));
+    }
+    if plane_entries.len() == 1 && (plane_entries[0].plane_flags & PLANE_FLAG_INDEXED_BLOCKS) == 0
+    {
+        let e = plane_entries[0];
+        let stride = e.byte_len_u32 / (total_b64.max(1) as u32);
+        return Ok((None, e.offset_u32, pack_v3_block64_meta_word(&e), stride));
+    }
+    if let Some(dir) = exec_meta_dir_words {
+        if dir.len() == total_b64 * 2 {
+            return Ok((Some(dir), 0, BLK_META_ZERO_SENTINEL, 0));
+        }
+    }
+    let mut dir = vec![0u32; total_b64 * 2];
+    for b in 0..total_b64 {
+        dir[b * 2 + 1] = BLK_META_ZERO_SENTINEL;
+    }
+    for &fe in plane_entries {
+        let bmeta = pack_v3_block64_meta_word(&fe);
+        if (fe.plane_flags & PLANE_FLAG_INDEXED_BLOCKS) == 0 {
+            let stride = fe.byte_len_u32 / (total_b64.max(1) as u32);
+            for blk_id in 0..total_b64 {
+                dir[blk_id * 2] = fe.offset_u32 + (blk_id as u32) * stride;
+                dir[blk_id * 2 + 1] = bmeta;
+            }
+        } else {
+            let plen = fe.byte_len_u32 as usize;
+            if plen < 8 {
+                return Err("truncated V3 indexed plane header".to_string());
+            }
+            let base_off = fe.offset_u32 as usize;
+            let hdr8 = read_slice(base_off, 8)?;
+            let count = read_u32_le(&hdr8, 0) as usize;
+            let fixed_stride = read_u32_le(&hdr8, 1) as usize;
+            let idx_bytes_end = 8usize
+                .checked_add(count.checked_mul(4).ok_or("indexed count overflow")?)
+                .ok_or("indexed header overflow")?;
+            let idx_padded_end = (idx_bytes_end + 7) & !7;
+            if idx_padded_end > plen {
+                return Err("truncated V3 indexed block ids".to_string());
+            }
+            if fixed_stride > 0 {
+                let bodies_need = idx_padded_end
+                    .checked_add(
+                        count
+                            .checked_mul(fixed_stride)
+                            .ok_or("fixed_stride overflow")?,
+                    )
+                    .ok_or("fixed_stride body overflow")?;
+                if bodies_need > plen {
+                    return Err("truncated fixed-stride V3 indexed bodies".to_string());
+                }
+                let prefix = read_slice(base_off, idx_padded_end)?;
+                let bodies_base = fe.offset_u32 + (idx_padded_end as u32);
+                for i in 0..count {
+                    let blk_id = read_u32_le(&prefix[8..], i) as usize;
+                    if blk_id < total_b64 {
+                        dir[blk_id * 2] = bodies_base + (i * fixed_stride) as u32;
+                        dir[blk_id * 2 + 1] = bmeta;
+                    }
+                }
+            } else {
+                let off_bytes = (count + 1)
+                    .checked_mul(4)
+                    .ok_or("variable offsets overflow")?;
+                let off_padded_end = (idx_padded_end
+                    .checked_add(off_bytes)
+                    .ok_or("variable header overflow")?
+                    + 7)
+                    & !7;
+                if off_padded_end > plen {
+                    return Err("truncated V3 variable offsets".to_string());
+                }
+                let prefix = read_slice(base_off, off_padded_end)?;
+                let bodies_base = fe.offset_u32 + (off_padded_end as u32);
+                let offs_slice = &prefix[idx_padded_end..idx_padded_end + off_bytes];
+                for i in 0..count {
+                    let blk_id = read_u32_le(&prefix[8..], i) as usize;
+                    let rel = read_u32_le(offs_slice, i);
+                    if blk_id < total_b64 {
+                        dir[blk_id * 2] = bodies_base + rel;
+                        dir[blk_id * 2 + 1] = bmeta;
+                    }
+                }
+            }
+        }
+    }
+    Ok((Some(dir), 0, BLK_META_ZERO_SENTINEL, 0))
+}
+
+/// Construct the exact IEEE-754 binary32 (`f32`) bit pattern for `0.0` (`e_top == 0`) or `2^(e_top - exp_bias)`
+/// (`-149 <= e_top - exp_bias <= 127`) using pure integer shifts (`0` floating-point instructions).
+///
+/// Mathematical exactness: Every normal (`-126..=127`) and subnormal (`-149..=-127`) binary32 power of two
+/// has an exact single-bit representation (`((unbiased + 127) << 23)` or `1u32 << (unbiased + 149)`),
+/// covering the full `BF16` (`e_top in 1..=254`, `exp_bias in {141, 148}` -> `-147..=113`) and `F16`
+/// (`e_top in 1..=30`, `exp_bias = 29` -> `-28..=1`) ranges without rounding.
+///
+/// Used by: `transcode_v3_payload_subfmt20_21_compat`.
+/// Calls: None.
+#[inline]
+fn exp8_16_to_f32_bits_exact(e_top: u8, exp_bias: i32) -> u32 {
+    if e_top == 0 {
+        return 0u32;
+    }
+    let unbiased = (e_top as i32) - exp_bias;
+    if (-126..=127).contains(&unbiased) {
+        ((unbiased + 127) as u32) << 23
+    } else if (-149..=-127).contains(&unbiased) {
+        1u32 << ((unbiased + 149) as u32)
+    } else {
+        0u32
+    }
+}
+
+/// Pure-integer load-time compatibility transcoder converting `subfmt 20` (`TILE_SUBFMT_T5_DIRECT_8OCT_IU8_IU4_SP4`),
+/// `subfmt 21` (`TILE_SUBFMT_T5_MEMSAVER_SM8_SH4`), and `TILE_SCALE_EXP8_16` swizzled planes into
+/// `subfmt 12` (`TILE_SUBFMT_T5_DUAL_16B_IU8`) / `subfmt 16` (`TILE_SUBFMT_T5_DYADIC_EXPDELTA_IU8`, `va_slices = 6`)
+/// / `subfmt 13` (`TILE_SUBFMT_T6_SPLIT3_24B_IU8`, `va_slices = 12`) with `TILE_SCALE_F32_16` scales while
+/// `!HSACO_SUPPORTS_SUBFMT_20_21`.
+///
+/// Mathematical exactness:
+/// - `subfmt 20 -> subfmt 12`: `va[0..1024]` (`q_hi8`) copies verbatim, while `u_mid4` (`va[1024..1536]`)
+///   and 2-of-4 `u_lo4` (`va[1536..1792]` + `aux[0..128]`) merge via `(u_mid4 << 4) | u_lo4` into
+///   `lo8` (`va_12[1024..2048]`), preserving `Q_16 = (q_hi8 << 8) | lo8` bit-for-bit.
+/// - `subfmt 21 -> subfmt 16` (`va_slices = 6`) when every active row has normal `f32` scale (`e_top >= 22`)
+///   and normal `BF16` shifts (`sh_nib <= e_top`), reconstructing `code12 = (sign << 11) | (exp_delta_plus1 << 7) | mant`
+///   bit-for-bit; otherwise (`1 <= e_top <= 21` or IEEE-754 `BF16` subnormals `sh_nib == e_top + 1`),
+///   transcodes in pure integer arithmetic via `subfmt21_decode_dyadic_int` into `3 x iu8` (`subfmt 13`).
+///
+/// Used by: `Lsi4Runtime::try_get_or_build_v3_hip_plan_inner`.
+/// Calls: `parse_v3_payload_directory`, `v3_plane_slice`, `parse_swizzled_tile_plane_header`,
+/// `pack_va_wmma_iu8_dense_tile`, `exp8_16_to_f32_bits_exact`, `subfmt21_decode_dyadic_int`,
+/// and `build_v3_payload_from_planes`.
+fn transcode_v3_payload_subfmt20_21_compat(
+    planes: &[u8],
+    native_dtype: u8,
+    supports_native_20_21: bool,
+    supports_prelim1_22_25: bool,
+    sub64_comp_hip: bool,
+    comp_k16_hip: bool,
+) -> Result<Option<Vec<u8>>, String> {
+    if supports_native_20_21 && supports_prelim1_22_25 && !sub64_comp_hip {
+        return Ok(None);
+    }
+    let is_prelim1_subfmt = |sf: u8| {
+        matches!(
+            sf,
+            TILE_SUBFMT_PRELIM1_BF16_11B
+                | TILE_SUBFMT_PRELIM1_FP16_14B
+                | TILE_SUBFMT_PRELIM1_FP32_27B
+                | TILE_SUBFMT_PRELIM1_FP8_7B
+        )
+    };
+    let is_legacy_20_21 = |sf: u8, scf: u8| {
+        sf == TILE_SUBFMT_T5_DIRECT_8OCT_IU8_IU4_SP4
+            || sf == TILE_SUBFMT_T5_MEMSAVER_SM8_SH4
+            || (scf == TILE_SCALE_EXP8_16 && !is_prelim1_subfmt(sf))
+    };
+    let (hdr, entries) = parse_v3_payload_directory_slice(planes)?;
+    let mut any_transcode = false;
+    for e in entries {
+        if (e.plane_flags & PLANE_FLAG_SWIZZLED_EV_OD) != 0 {
+            let pslice = v3_plane_slice(planes, e)?;
+            let shdr = parse_swizzled_tile_plane_header(pslice)?;
+            if (!supports_native_20_21 && is_legacy_20_21(shdr.subfmt, shdr.scale_fmt))
+                || (!supports_prelim1_22_25 && is_prelim1_subfmt(shdr.subfmt))
+                || (sub64_comp_hip
+                    && !hip_supports_sub64_comp_bucket(shdr.subfmt, e.elem_dtype, comp_k16_hip))
+            {
+                any_transcode = true;
+                break;
+            }
+        }
+    }
+    if !any_transcode {
+        return Ok(None);
+    }
+
+    let mut out_planes: Vec<PlaneBuild> = Vec::with_capacity(entries.len());
+    for e in entries {
+        if e.tier_id == PLANE_ID_GPU_EXEC_META {
+            continue;
+        }
+        let pslice = v3_plane_slice(planes, e)?;
+        if (e.plane_flags & PLANE_FLAG_SWIZZLED_EV_OD) == 0 {
+            out_planes.push(PlaneBuild {
+                tier_id: e.tier_id,
+                plane_flags: e.plane_flags,
+                elem_dtype: e.elem_dtype,
+                encoding: e.encoding,
+                elem_count: e.elem_count,
+                data: pslice.to_vec(),
+            });
+            continue;
+        }
+        let shdr = parse_swizzled_tile_plane_header(pslice)?;
+        let need_20_21 = !supports_native_20_21 && is_legacy_20_21(shdr.subfmt, shdr.scale_fmt);
+        let need_prelim1 = !supports_prelim1_22_25 && is_prelim1_subfmt(shdr.subfmt);
+        let need_sub64 = sub64_comp_hip
+            && !hip_supports_sub64_comp_bucket(shdr.subfmt, e.elem_dtype, comp_k16_hip);
+        if !need_20_21 && !need_prelim1 && !need_sub64 {
+            out_planes.push(PlaneBuild {
+                tier_id: e.tier_id,
+                plane_flags: e.plane_flags,
+                elem_dtype: e.elem_dtype,
+                encoding: e.encoding,
+                elem_count: e.elem_count,
+                data: pslice.to_vec(),
+            });
+            continue;
+        }
+
+        let tcount = shdr.tile_count as usize;
+        let indexed = shdr.idx_offset != 0;
+        let idx_bytes: &[u8] = if indexed {
+            let ioff = shdr.idx_offset as usize;
+            let iend = ioff
+                .checked_add(tcount.checked_mul(4).ok_or("swizzled idx overflow")?)
+                .ok_or("swizzled idx end overflow")?;
+            if iend > pslice.len() {
+                return Err("swizzled compat transcode idx out of bounds".to_string());
+            }
+            &pslice[ioff..iend]
+        } else {
+            &[]
+        };
+
+        if shdr.subfmt == TILE_SUBFMT_T5_DIRECT_8OCT_IU8_IU4_SP4 {
+            if shdr.va_slices != 7 || shdr.aux_stride_64 < 2 {
+                return Err("invalid subfmt 20 header in compat transcode".to_string());
+            }
+            let exp_bias = if native_dtype == LSI4_DTYPE_F16 {
+                29
+            } else {
+                141
+            };
+            let new_va_slices = 8u8;
+            let va_offset = 256usize;
+            let va_len = tcount * (new_va_slices as usize) * 256;
+            let aux_offset = va_offset + va_len;
+            let scale_offset = aux_offset;
+            let scale_len = tcount * 64;
+            let new_idx_offset = if indexed { scale_offset + scale_len } else { 0 };
+            let total_len = if indexed {
+                new_idx_offset + tcount * 4
+            } else {
+                scale_offset + scale_len
+            };
+
+            let new_hdr = SwizzledTilePlaneHeader {
+                magic: V3_TILE_PLANE_MAGIC,
+                subfmt: TILE_SUBFMT_T5_DUAL_16B_IU8,
+                scale_fmt: TILE_SCALE_F32_16,
+                va_slices: new_va_slices,
+                aux_stride_64: 0,
+                tile_count: shdr.tile_count,
+                blks_per_row: shdr.blks_per_row,
+                va_offset: va_offset as u32,
+                scale_offset: scale_offset as u32,
+                aux_offset: aux_offset as u32,
+                idx_offset: new_idx_offset as u32,
+            };
+            let mut pdata = Vec::with_capacity(total_len);
+            pdata.extend_from_slice(bytemuck::bytes_of(&new_hdr));
+            pdata.resize(va_offset, 0u8);
+            if pslice.len() >= 44 && pdata.len() >= 44 {
+                pdata[32..44].copy_from_slice(&pslice[32..44]);
+            }
+
+            let src_aux_stride = (shdr.aux_stride_64 as usize) * 64;
+            let src_sc_stride = if shdr.scale_fmt == TILE_SCALE_EXP8_16 {
+                16usize
+            } else {
+                64usize
+            };
+
+            for t in 0..tcount {
+                let va_s = (shdr.va_offset as usize) + t * 1792;
+                let va_src = &pslice[va_s..va_s + 1792];
+                let aux_s = (shdr.aux_offset as usize) + t * src_aux_stride;
+                let aux_src = &pslice[aux_s..aux_s + src_aux_stride];
+
+                let mut lo8 = [[0u8; 64]; 16];
+                for s in 0..2usize {
+                    for half in 0..2usize {
+                        for r in 0..16usize {
+                            let lane = (half << 4) | r;
+                            let base_j = s * 32 + half * 16;
+                            for b in 0..8usize {
+                                let mb = va_src[1024 + s * 256 + lane * 8 + b];
+                                lo8[r][base_j + 2 * b] = (mb & 0xF) << 4;
+                                lo8[r][base_j + 2 * b + 1] = (mb >> 4) << 4;
+                            }
+                        }
+                    }
+                }
+                for half in 0..2usize {
+                    for r in 0..16usize {
+                        let lane = (half << 4) | r;
+                        let vidx =
+                            u32::from_le_bytes(aux_src[lane * 4..lane * 4 + 4].try_into().unwrap());
+                        for q in 0..8usize {
+                            let gq = half * 8 + q;
+                            let qb = gq * 4;
+                            let pbyte = va_src[1536 + lane * 8 + q];
+                            let sel4 = ((vidx >> (4 * q)) & 0xF) as usize;
+                            let l0 = sel4 & 3;
+                            let l1 = (sel4 >> 2) & 3;
+                            if l0 != l1 {
+                                lo8[r][qb + l0] |= pbyte & 0xF;
+                                lo8[r][qb + l1] |= (pbyte >> 4) & 0xF;
+                            }
+                        }
+                    }
+                }
+                pdata.extend_from_slice(&va_src[0..1024]);
+                pdata.extend_from_slice(&pack_va_wmma_iu8_dense_tile(&lo8));
+            }
+            for t in 0..tcount {
+                let sc_s = (shdr.scale_offset as usize) + t * src_sc_stride;
+                let sc_src = &pslice[sc_s..sc_s + src_sc_stride];
+                if shdr.scale_fmt == TILE_SCALE_EXP8_16 {
+                    for &et in &sc_src[0..16] {
+                        let bits = exp8_16_to_f32_bits_exact(et, exp_bias);
+                        pdata.extend_from_slice(&bits.to_le_bytes());
+                    }
+                } else {
+                    pdata.extend_from_slice(&sc_src[0..64]);
+                }
+            }
+            if indexed {
+                pdata.extend_from_slice(idx_bytes);
+            }
+            out_planes.push(PlaneBuild {
+                tier_id: e.tier_id,
+                plane_flags: e.plane_flags,
+                elem_dtype: LSI4_DTYPE_I8,
+                encoding: ENC_SWIZZLED_INT8,
+                elem_count: e.elem_count,
+                data: pdata,
+            });
+        } else if shdr.subfmt == TILE_SUBFMT_T5_MEMSAVER_SM8_SH4 {
+            if shdr.va_slices != 6 {
+                return Err("invalid subfmt 21 header in compat transcode".to_string());
+            }
+            let src_sc_stride = if shdr.scale_fmt == TILE_SCALE_EXP8_16 {
+                16usize
+            } else {
+                64usize
+            };
+            let mut can_use_subfmt16 = shdr.scale_fmt == TILE_SCALE_EXP8_16;
+            if can_use_subfmt16 {
+                'scan21: for t in 0..tcount {
+                    let sc_s = (shdr.scale_offset as usize) + t * src_sc_stride;
+                    let sc_src = &pslice[sc_s..sc_s + src_sc_stride];
+                    for &et in &sc_src[0..16] {
+                        if et != 0 && !(22..=254).contains(&et) {
+                            can_use_subfmt16 = false;
+                            break 'scan21;
+                        }
+                    }
+                }
+            }
+
+            if can_use_subfmt16 {
+                let va_offset = 256usize;
+                let va_len = tcount * 1536;
+                let aux_offset = va_offset + va_len;
+                let scale_offset = aux_offset;
+                let scale_len = tcount * 64;
+                let new_idx_offset = if indexed { scale_offset + scale_len } else { 0 };
+                let total_len = if indexed {
+                    new_idx_offset + tcount * 4
+                } else {
+                    scale_offset + scale_len
+                };
+
+                let new_hdr = SwizzledTilePlaneHeader {
+                    magic: V3_TILE_PLANE_MAGIC,
+                    subfmt: TILE_SUBFMT_T5_DYADIC_EXPDELTA_IU8,
+                    scale_fmt: TILE_SCALE_F32_16,
+                    va_slices: 6,
+                    aux_stride_64: 0,
+                    tile_count: shdr.tile_count,
+                    blks_per_row: shdr.blks_per_row,
+                    va_offset: va_offset as u32,
+                    scale_offset: scale_offset as u32,
+                    aux_offset: aux_offset as u32,
+                    idx_offset: new_idx_offset as u32,
+                };
+                let mut pdata = Vec::with_capacity(total_len);
+                pdata.extend_from_slice(bytemuck::bytes_of(&new_hdr));
+                pdata.resize(va_offset, 0u8);
+                if pslice.len() >= 44 && pdata.len() >= 44 {
+                    pdata[32..44].copy_from_slice(&pslice[32..44]);
+                }
+
+                let mut tile_va = [0u8; 1536];
+                for t in 0..tcount {
+                    let va_s = (shdr.va_offset as usize) + t * 1536;
+                    tile_va.copy_from_slice(&pslice[va_s..va_s + 1536]);
+                    for g in 0..4usize {
+                        let g_pair = g >> 1;
+                        let sub = g & 1;
+                        for half in 0..2usize {
+                            for r in 0..16usize {
+                                let lane = (half << 4) | r;
+                                let o0 = g * 256 + lane * 8;
+                                let noff = 1024 + g_pair * 256 + lane * 8 + sub * 4;
+                                let nw =
+                                    u32::from_le_bytes(tile_va[noff..noff + 4].try_into().unwrap());
+                                let mut new_nw = 0u32;
+                                for jb in 0..8usize {
+                                    let sm = tile_va[o0 + jb];
+                                    let sh = ((nw >> (jb * 4)) & 0xF) as u8;
+                                    let (b0v, nib) = if sh == 0 {
+                                        (0u8, 0u8)
+                                    } else {
+                                        (
+                                            (sm & 0x7F) | ((sh & 1) << 7),
+                                            ((sm >> 4) & 0x8) | ((sh >> 1) & 0x7),
+                                        )
+                                    };
+                                    tile_va[o0 + jb] = b0v;
+                                    new_nw |= (nib as u32) << (jb * 4);
+                                }
+                                tile_va[noff..noff + 4].copy_from_slice(&new_nw.to_le_bytes());
+                            }
+                        }
+                    }
+                    pdata.extend_from_slice(&tile_va);
+                }
+                for t in 0..tcount {
+                    let sc_s = (shdr.scale_offset as usize) + t * src_sc_stride;
+                    let sc_src = &pslice[sc_s..sc_s + src_sc_stride];
+                    for &et in &sc_src[0..16] {
+                        let bits = exp8_16_to_f32_bits_exact(et, 148);
+                        pdata.extend_from_slice(&bits.to_le_bytes());
+                    }
+                }
+                if indexed {
+                    pdata.extend_from_slice(idx_bytes);
+                }
+                out_planes.push(PlaneBuild {
+                    tier_id: e.tier_id,
+                    plane_flags: e.plane_flags,
+                    elem_dtype: LSI4_DTYPE_I8,
+                    encoding: ENC_SWIZZLED_INT8,
+                    elem_count: e.elem_count,
+                    data: pdata,
+                });
+            } else {
+                // Rows with `1 <= e_top <= 21` (including `1 <= e_top <= 14` IEEE-754 `BF16` subnormals)
+                // transcode losslessly in pure integer arithmetic to `subfmt 13` (`3 x iu8` `24`-bit `z24`).
+                let va_offset = 256usize;
+                let va_len = tcount * 3072;
+                let aux_offset = va_offset + va_len;
+                let scale_offset = aux_offset;
+                let scale_len = tcount * 64;
+                let new_idx_offset = if indexed { scale_offset + scale_len } else { 0 };
+                let total_len = if indexed {
+                    new_idx_offset + tcount * 4
+                } else {
+                    scale_offset + scale_len
+                };
+
+                let new_hdr = SwizzledTilePlaneHeader {
+                    magic: V3_TILE_PLANE_MAGIC,
+                    subfmt: TILE_SUBFMT_T6_SPLIT3_24B_IU8,
+                    scale_fmt: TILE_SCALE_F32_16,
+                    va_slices: 12,
+                    aux_stride_64: 0,
+                    tile_count: shdr.tile_count,
+                    blks_per_row: shdr.blks_per_row,
+                    va_offset: va_offset as u32,
+                    scale_offset: scale_offset as u32,
+                    aux_offset: aux_offset as u32,
+                    idx_offset: new_idx_offset as u32,
+                };
+                let mut pdata = Vec::with_capacity(total_len);
+                pdata.extend_from_slice(bytemuck::bytes_of(&new_hdr));
+                pdata.resize(va_offset, 0u8);
+                if pslice.len() >= 44 && pdata.len() >= 44 {
+                    pdata[32..44].copy_from_slice(&pslice[32..44]);
+                }
+
+                for t in 0..tcount {
+                    let va_s = (shdr.va_offset as usize) + t * 1536;
+                    let va_src = &pslice[va_s..va_s + 1536];
+                    let sc_s = (shdr.scale_offset as usize) + t * src_sc_stride;
+                    let sc_src = &pslice[sc_s..sc_s + src_sc_stride];
+                    let mut b2 = [[0u8; 64]; 16];
+                    let mut b1 = [[0u8; 64]; 16];
+                    let mut b0 = [[0u8; 64]; 16];
+                    for g in 0..4usize {
+                        let g_pair = g >> 1;
+                        let sub = g & 1;
+                        for half in 0..2usize {
+                            for r in 0..16usize {
+                                let et = if shdr.scale_fmt == TILE_SCALE_EXP8_16 {
+                                    sc_src[r]
+                                } else {
+                                    0u8
+                                };
+                                let lane = (half << 4) | r;
+                                let base_j = g * 16 + half * 8;
+                                let o0 = g * 256 + lane * 8;
+                                let noff = 1024 + g_pair * 256 + lane * 8 + sub * 4;
+                                let nw =
+                                    u32::from_le_bytes(va_src[noff..noff + 4].try_into().unwrap());
+                                for jb in 0..8usize {
+                                    let sm = va_src[o0 + jb];
+                                    let sh = ((nw >> (jb * 4)) & 0xF) as u8;
+                                    let z24 = subfmt21_decode_dyadic_int(et, sm, sh);
+                                    let j = base_j + jb;
+                                    b2[r][j] = ((z24 >> 16) as i8) as u8;
+                                    b1[r][j] = ((z24 >> 8) & 0xFF) as u8;
+                                    b0[r][j] = (z24 & 0xFF) as u8;
+                                }
+                            }
+                        }
+                    }
+                    pdata.extend_from_slice(&pack_va_wmma_iu8_dense_tile(&b2));
+                    pdata.extend_from_slice(&pack_va_wmma_iu8_dense_tile(&b1));
+                    pdata.extend_from_slice(&pack_va_wmma_iu8_dense_tile(&b0));
+                }
+                for t in 0..tcount {
+                    let sc_s = (shdr.scale_offset as usize) + t * src_sc_stride;
+                    let sc_src = &pslice[sc_s..sc_s + src_sc_stride];
+                    if shdr.scale_fmt == TILE_SCALE_EXP8_16 {
+                        for &et in &sc_src[0..16] {
+                            let bits = exp8_16_to_f32_bits_exact(et, 148);
+                            pdata.extend_from_slice(&bits.to_le_bytes());
+                        }
+                    } else {
+                        pdata.extend_from_slice(&sc_src[0..64]);
+                    }
+                }
+                if indexed {
+                    pdata.extend_from_slice(idx_bytes);
+                }
+                out_planes.push(PlaneBuild {
+                    tier_id: e.tier_id,
+                    plane_flags: e.plane_flags,
+                    elem_dtype: LSI4_DTYPE_I8,
+                    encoding: ENC_SWIZZLED_INT8,
+                    elem_count: e.elem_count,
+                    data: pdata,
+                });
+            }
+        } else if is_prelim1_subfmt(shdr.subfmt) {
+            let (tgt_subfmt, new_va_slices, p_bits, exp_bias) = match shdr.subfmt {
+                TILE_SUBFMT_PRELIM1_BF16_11B => (TILE_SUBFMT_T5_DUAL_16B_IU8, 8u8, 7u32, 141i32),
+                TILE_SUBFMT_PRELIM1_FP16_14B => (TILE_SUBFMT_T6_SPLIT3_24B_IU8, 12u8, 10u32, 32i32),
+                TILE_SUBFMT_PRELIM1_FP32_27B => (TILE_SUBFMT_T6_SPLIT4_32B_IU8, 16u8, 23u32, 157i32),
+                _ => (TILE_SUBFMT_T5_DUAL_16B_IU8, 8u8, 3u32, 17i32),
+            };
+            let src_va_bytes = (shdr.va_slices as usize) * 256;
+            let src_aux_bytes = (shdr.aux_stride_64 as usize) * 64;
+            let va_end = (shdr.va_offset as usize).saturating_add(tcount * src_va_bytes);
+            let aux_end = (shdr.aux_offset as usize).saturating_add(tcount * src_aux_bytes);
+            let sc_end = (shdr.scale_offset as usize).saturating_add(tcount * 16);
+            if va_end > pslice.len() || aux_end > pslice.len() || sc_end > pslice.len() {
+                return Err("prelim1 compat transcode slice out of bounds".to_string());
+            }
+            let va_offset = 256usize;
+            let va_len = tcount * (new_va_slices as usize) * 256;
+            let aux_offset = va_offset + va_len;
+            let scale_offset = aux_offset;
+            let scale_len = tcount * 64;
+            let new_idx_offset = if indexed { scale_offset + scale_len } else { 0 };
+            let total_len = if indexed {
+                new_idx_offset + tcount * 4
+            } else {
+                scale_offset + scale_len
+            };
+            let new_hdr = SwizzledTilePlaneHeader {
+                magic: V3_TILE_PLANE_MAGIC,
+                subfmt: tgt_subfmt,
+                scale_fmt: TILE_SCALE_F32_16,
+                va_slices: new_va_slices,
+                aux_stride_64: 0,
+                tile_count: shdr.tile_count,
+                blks_per_row: shdr.blks_per_row,
+                va_offset: va_offset as u32,
+                scale_offset: scale_offset as u32,
+                aux_offset: aux_offset as u32,
+                idx_offset: new_idx_offset as u32,
+            };
+            let mut pdata = Vec::with_capacity(total_len);
+            pdata.extend_from_slice(bytemuck::bytes_of(&new_hdr));
+            pdata.resize(va_offset, 0u8);
+            if pslice.len() >= 44 && pdata.len() >= 44 {
+                pdata[32..44].copy_from_slice(&pslice[32..44]);
+            }
+            for t in 0..tcount {
+                let va_src = &pslice[shdr.va_offset as usize + t * src_va_bytes
+                    ..shdr.va_offset as usize + (t + 1) * src_va_bytes];
+                let aux_src = &pslice[shdr.aux_offset as usize + t * src_aux_bytes
+                    ..shdr.aux_offset as usize + (t + 1) * src_aux_bytes];
+                let sc_src =
+                    &pslice[(shdr.scale_offset as usize) + t * 16..(shdr.scale_offset as usize) + (t + 1) * 16];
+                let mut b3 = [[0u8; 64]; 16];
+                let mut b2 = [[0u8; 64]; 16];
+                let mut b1 = [[0u8; 64]; 16];
+                let mut b0 = [[0u8; 64]; 16];
+                for g in 0..4usize {
+                    let (g_pair, sub) = (g >> 1, g & 1);
+                    for half in 0..2usize {
+                        for r in 0..16usize {
+                            let et = sc_src[r];
+                            let lane = (half << 4) | r;
+                            let base_j = g * 16 + half * 8;
+                            let o0 = g * 256 + lane * 8;
+                            for jb in 0..8usize {
+                                let (sign, mant, de3) = match shdr.subfmt {
+                                    TILE_SUBFMT_PRELIM1_BF16_11B => {
+                                        let cw = u32::from_le_bytes(va_src[1024 + lane * 8 + g_pair * 4..1024 + lane * 8 + g_pair * 4 + 4].try_into().unwrap());
+                                        let hi1w = u32::from_le_bytes(aux_src[lane * 4..lane * 4 + 4].try_into().unwrap());
+                                        let sm = va_src[o0 + jb];
+                                        (((sm >> 7) & 1) as u32, (sm & 0x7F) as u32, (((hi1w >> (g * 8 + jb)) & 1) << 2) | ((cw >> (sub * 16 + jb * 2)) & 0x3))
+                                    }
+                                    TILE_SUBFMT_PRELIM1_FP16_14B => {
+                                        let noff = 1024 + g_pair * 256 + lane * 8 + sub * 4;
+                                        let nw = u32::from_le_bytes(va_src[noff..noff + 4].try_into().unwrap());
+                                        let coff = 1536 + lane * 8 + g_pair * 4;
+                                        let cw = u32::from_le_bytes(va_src[coff..coff + 4].try_into().unwrap());
+                                        let sm_hi = va_src[o0 + jb];
+                                        let nib4 = (nw >> (jb * 4)) & 0xF;
+                                        let de_hi2 = (cw >> (sub * 16 + jb * 2)) & 0x3;
+                                        (((sm_hi >> 7) & 1) as u32, (((sm_hi & 0x7F) as u32) << 3) | (nib4 & 0x7), (de_hi2 << 1) | ((nib4 >> 3) & 1))
+                                    }
+                                    TILE_SUBFMT_PRELIM1_FP32_27B => {
+                                        let coff = 3072 + lane * 8 + g_pair * 4;
+                                        let cw = u32::from_le_bytes(va_src[coff..coff + 4].try_into().unwrap());
+                                        let hi1w = u32::from_le_bytes(aux_src[lane * 4..lane * 4 + 4].try_into().unwrap());
+                                        let sm_hi = va_src[o0 + jb];
+                                        let mid = va_src[1024 + o0 + jb] as u32;
+                                        let lo = va_src[2048 + o0 + jb] as u32;
+                                        (((sm_hi >> 7) & 1) as u32, (((sm_hi & 0x7F) as u32) << 16) | (mid << 8) | lo, (((hi1w >> (g * 8 + jb)) & 1) << 2) | ((cw >> (sub * 16 + jb * 2)) & 0x3))
+                                    }
+                                    _ => {
+                                        let noff = g_pair * 256 + lane * 8 + sub * 4;
+                                        let nw = u32::from_le_bytes(va_src[noff..noff + 4].try_into().unwrap());
+                                        let coff = 512 + lane * 8 + g_pair * 4;
+                                        let cw = u32::from_le_bytes(va_src[coff..coff + 4].try_into().unwrap());
+                                        let hi1w = u32::from_le_bytes(aux_src[lane * 4..lane * 4 + 4].try_into().unwrap());
+                                        let sm4 = (nw >> (jb * 4)) & 0xF;
+                                        ((sm4 >> 3) & 1, sm4 & 0x7, (((hi1w >> (g * 8 + jb)) & 1) << 2) | ((cw >> (sub * 16 + jb * 2)) & 0x3))
+                                    }
+                                };
+                                let mut z = prelim1_de3_decode_dyadic_int(p_bits, et, sign, mant, de3);
+                                if shdr.subfmt == TILE_SUBFMT_PRELIM1_FP32_27B && (1..=7).contains(&et) {
+                                    z >>= 8 - et;
+                                }
+                                let j = base_j + jb;
+                                b3[r][j] = ((z >> 24) as i8) as u8;
+                                b2[r][j] = ((z >> 16) & 0xFF) as u8;
+                                b1[r][j] = ((z >> 8) & 0xFF) as u8;
+                                b0[r][j] = (z & 0xFF) as u8;
+                            }
+                        }
+                    }
+                }
+                if new_va_slices == 16 {
+                    pdata.extend_from_slice(&pack_va_wmma_iu8_dense_tile(&b3));
+                    pdata.extend_from_slice(&pack_va_wmma_iu8_dense_tile(&b2));
+                    pdata.extend_from_slice(&pack_va_wmma_iu8_dense_tile(&b1));
+                    pdata.extend_from_slice(&pack_va_wmma_iu8_dense_tile(&b0));
+                } else if new_va_slices == 12 {
+                    pdata.extend_from_slice(&pack_va_wmma_iu8_dense_tile(&b2));
+                    pdata.extend_from_slice(&pack_va_wmma_iu8_dense_tile(&b1));
+                    pdata.extend_from_slice(&pack_va_wmma_iu8_dense_tile(&b0));
+                } else {
+                    pdata.extend_from_slice(&pack_va_wmma_iu8_dense_tile(&b1));
+                    pdata.extend_from_slice(&pack_va_wmma_iu8_dense_tile(&b0));
+                }
+            }
+            for t in 0..tcount {
+                let sc_s = (shdr.scale_offset as usize) + t * 16;
+                for &et in &pslice[sc_s..sc_s + 16] {
+                    let et_eff = if shdr.subfmt == TILE_SUBFMT_PRELIM1_FP32_27B && (1..=7).contains(&et) {
+                        8
+                    } else {
+                        et
+                    };
+                    let bits = exp8_16_to_f32_bits_exact(et_eff, exp_bias);
+                    pdata.extend_from_slice(&bits.to_le_bytes());
+                }
+            }
+            if indexed {
+                pdata.extend_from_slice(idx_bytes);
+            }
+            out_planes.push(PlaneBuild {
+                tier_id: e.tier_id,
+                plane_flags: e.plane_flags,
+                elem_dtype: LSI4_DTYPE_I8,
+                encoding: ENC_SWIZZLED_INT8,
+                elem_count: e.elem_count,
+                data: pdata,
+            });
+        } else if need_sub64 {
+            let src_va_bytes = (shdr.va_slices as usize) * 256;
+            let src_aux_bytes = (shdr.aux_stride_64 as usize) * 64;
+            let src_sc_bytes = tile_scale_stride_bytes(shdr.scale_fmt);
+            let va_end = (shdr.va_offset as usize).saturating_add(tcount * src_va_bytes);
+            let aux_end = (shdr.aux_offset as usize).saturating_add(tcount * src_aux_bytes);
+            let sc_end = (shdr.scale_offset as usize).saturating_add(tcount * src_sc_bytes);
+            if va_end > pslice.len() || aux_end > pslice.len() || sc_end > pslice.len() {
+                return Err("sub64_comp compat transcode slice out of bounds".to_string());
+            }
+            let unpack_evod_4 = |va_512: &[u8]| -> [[i8; 64]; 16] {
+                core::array::from_fn(|r| unpack_va_swmmac_evod_dense_row_i8(va_512, r))
+            };
+            let unpack_sp4 = |va_256: &[u8], aux_128: &[u8]| -> [[i8; 64]; 16] {
+                core::array::from_fn(|r| unpack_va_swmmac_iu4_2of4_row_i8(va_256, aux_128, r))
+            };
+            let unpack_sp8 = |va_512: &[u8], aux_128: &[u8]| -> [[i8; 64]; 16] {
+                core::array::from_fn(|r| unpack_va_swmmac_iu8_2of4_row_i8(va_512, aux_128, r))
+            };
+
+            let mut sub4_needs_16b = false;
+            if shdr.subfmt == TILE_SUBFMT_T3_SPARSE_FINE_IU4 {
+                'chk4: for t in 0..tcount {
+                    let va_src = &pslice[shdr.va_offset as usize + t * src_va_bytes
+                        ..shdr.va_offset as usize + (t + 1) * src_va_bytes];
+                    let aux_src = &pslice[shdr.aux_offset as usize + t * src_aux_bytes
+                        ..shdr.aux_offset as usize + (t + 1) * src_aux_bytes];
+                    let hi = unpack_evod_4(&va_src[0..512]);
+                    let lo = unpack_sp4(&va_src[512..768], &aux_src[0..128]);
+                    for r in 0..16 {
+                        for j in 0..64 {
+                            if ((hi[r][j] as i32) << 4) + (lo[r][j] as i32) < -128 {
+                                sub4_needs_16b = true;
+                                break 'chk4;
+                            }
+                        }
+                    }
+                }
+            }
+
+            let (tgt_subfmt, new_va_slices, tgt_scale_fmt, new_sc_stride, tgt_elem_dt) =
+                match shdr.subfmt {
+                    TILE_SUBFMT_T1_SWMMAC_IU4_2OF4 | TILE_SUBFMT_T2_SWMMAC_EVOD_DENSE => (
+                        TILE_SUBFMT_T2_WMMA_IU4_DENSE,
+                        2u8,
+                        shdr.scale_fmt,
+                        src_sc_bytes,
+                        e.elem_dtype,
+                    ),
+                    TILE_SUBFMT_T3_SPARSE_FINE_IU4 => {
+                        let (tsf, tvs) = if sub4_needs_16b {
+                            (TILE_SUBFMT_T5_DUAL_16B_IU8, 8u8)
+                        } else {
+                            (TILE_SUBFMT_T4_WMMA_IU8_DENSE, 4u8)
+                        };
+                        (tsf, tvs, TILE_SCALE_BF16_16, 32usize, LSI4_DTYPE_I8)
+                    }
+                    TILE_SUBFMT_T4_SWMMAC_IU8_2OF4 | TILE_SUBFMT_T4_DUAL_S4U4_SWMMAC => (
+                        TILE_SUBFMT_T4_WMMA_IU8_DENSE,
+                        4u8,
+                        shdr.scale_fmt,
+                        src_sc_bytes,
+                        LSI4_DTYPE_I8,
+                    ),
+                    TILE_SUBFMT_T5_HYBRID_16B_IU8_SP8 => (
+                        TILE_SUBFMT_T5_DUAL_16B_IU8,
+                        8u8,
+                        shdr.scale_fmt,
+                        src_sc_bytes,
+                        LSI4_DTYPE_I8,
+                    ),
+                    _ => return Ok(None),
+                };
+
+            let va_offset = 256usize;
+            let va_len = tcount * (new_va_slices as usize) * 256;
+            let aux_offset = va_offset + va_len;
+            let scale_offset = aux_offset;
+            let scale_len = tcount * new_sc_stride;
+            let new_idx_offset = if indexed { scale_offset + scale_len } else { 0 };
+            let total_len = if indexed {
+                new_idx_offset + tcount * 4
+            } else {
+                scale_offset + scale_len
+            };
+            let new_hdr = SwizzledTilePlaneHeader {
+                magic: V3_TILE_PLANE_MAGIC,
+                subfmt: tgt_subfmt,
+                scale_fmt: tgt_scale_fmt,
+                va_slices: new_va_slices,
+                aux_stride_64: 0,
+                tile_count: shdr.tile_count,
+                blks_per_row: shdr.blks_per_row,
+                va_offset: va_offset as u32,
+                scale_offset: scale_offset as u32,
+                aux_offset: aux_offset as u32,
+                idx_offset: new_idx_offset as u32,
+            };
+            let mut pdata = Vec::with_capacity(total_len);
+            pdata.extend_from_slice(bytemuck::bytes_of(&new_hdr));
+            pdata.resize(va_offset, 0u8);
+            if pslice.len() >= 44 && pdata.len() >= 44 {
+                pdata[32..44].copy_from_slice(&pslice[32..44]);
+            }
+            for t in 0..tcount {
+                let va_src = &pslice[shdr.va_offset as usize + t * src_va_bytes
+                    ..shdr.va_offset as usize + (t + 1) * src_va_bytes];
+                let aux_src = &pslice[shdr.aux_offset as usize + t * src_aux_bytes
+                    ..shdr.aux_offset as usize + (t + 1) * src_aux_bytes];
+                match shdr.subfmt {
+                    TILE_SUBFMT_T1_SWMMAC_IU4_2OF4 | TILE_SUBFMT_T2_SWMMAC_EVOD_DENSE => {
+                        let q4 = if shdr.subfmt == TILE_SUBFMT_T1_SWMMAC_IU4_2OF4 {
+                            unpack_sp4(&va_src[0..256], &aux_src[0..128])
+                        } else {
+                            unpack_evod_4(&va_src[0..512])
+                        };
+                        let mut nibs = [[0u8; 64]; 16];
+                        for r in 0..16 {
+                            for j in 0..64 {
+                                nibs[r][j] = (q4[r][j] as u8) & 0xF;
+                            }
+                        }
+                        pdata.extend_from_slice(&pack_va_wmma_iu4_dense_tile(&nibs));
+                    }
+                    TILE_SUBFMT_T3_SPARSE_FINE_IU4 => {
+                        let hi = unpack_evod_4(&va_src[0..512]);
+                        let lo = unpack_sp4(&va_src[512..768], &aux_src[0..128]);
+                        if sub4_needs_16b {
+                            let mut b1 = [[0u8; 64]; 16];
+                            let mut b0 = [[0u8; 64]; 16];
+                            for r in 0..16 {
+                                for j in 0..64 {
+                                    let q = ((hi[r][j] as i32) << 4) + (lo[r][j] as i32);
+                                    b1[r][j] = ((q >> 8) as i8) as u8;
+                                    b0[r][j] = (q & 0xFF) as u8;
+                                }
+                            }
+                            pdata.extend_from_slice(&pack_va_wmma_iu8_dense_tile(&b1));
+                            pdata.extend_from_slice(&pack_va_wmma_iu8_dense_tile(&b0));
+                        } else {
+                            let mut b0 = [[0u8; 64]; 16];
+                            for r in 0..16 {
+                                for j in 0..64 {
+                                    let q = ((hi[r][j] as i32) << 4) + (lo[r][j] as i32);
+                                    b0[r][j] = (q as i8) as u8;
+                                }
+                            }
+                            pdata.extend_from_slice(&pack_va_wmma_iu8_dense_tile(&b0));
+                        }
+                    }
+                    TILE_SUBFMT_T4_SWMMAC_IU8_2OF4 | TILE_SUBFMT_T4_DUAL_S4U4_SWMMAC => {
+                        let mut b0 = [[0u8; 64]; 16];
+                        if shdr.subfmt == TILE_SUBFMT_T4_SWMMAC_IU8_2OF4 {
+                            let sp = unpack_sp8(&va_src[0..512], &aux_src[0..128]);
+                            for r in 0..16 {
+                                for j in 0..64 {
+                                    b0[r][j] = sp[r][j] as u8;
+                                }
+                            }
+                        } else {
+                            let hi = unpack_evod_4(&va_src[0..512]);
+                            let lo = unpack_evod_4(&va_src[512..1024]);
+                            for r in 0..16 {
+                                for j in 0..64 {
+                                    b0[r][j] =
+                                        mixed_s4u4_combine(hi[r][j], (lo[r][j] as u8) & 0xF) as u8;
+                                }
+                            }
+                        }
+                        pdata.extend_from_slice(&pack_va_wmma_iu8_dense_tile(&b0));
+                    }
+                    TILE_SUBFMT_T5_HYBRID_16B_IU8_SP8 => {
+                        let lo = unpack_sp8(&va_src[1024..1536], &aux_src[0..128]);
+                        let mut b1 = [[0u8; 64]; 16];
+                        let mut b0 = [[0u8; 64]; 16];
+                        for g in 0..4usize {
+                            for half in 0..2usize {
+                                for r in 0..16usize {
+                                    let lane = (half << 4) | r;
+                                    let base_j = g * 16 + half * 8;
+                                    for jb in 0..8usize {
+                                        let j = base_j + jb;
+                                        let hi8 = va_src[g * 256 + lane * 8 + jb] as i8 as i32;
+                                        let q16 = (hi8 << 8) + (lo[r][j] as i32);
+                                        b1[r][j] = ((q16 >> 8) as i8) as u8;
+                                        b0[r][j] = (q16 & 0xFF) as u8;
+                                    }
+                                }
+                            }
+                        }
+                        pdata.extend_from_slice(&pack_va_wmma_iu8_dense_tile(&b1));
+                        pdata.extend_from_slice(&pack_va_wmma_iu8_dense_tile(&b0));
+                    }
+                    _ => unreachable!(),
+                }
+            }
+            for t in 0..tcount {
+                let sc_s = (shdr.scale_offset as usize) + t * src_sc_bytes;
+                if shdr.subfmt == TILE_SUBFMT_T3_SPARSE_FINE_IU4
+                    && shdr.scale_fmt == TILE_SCALE_BF16_PAIR_16
+                {
+                    pdata.extend_from_slice(&pslice[sc_s + 32..sc_s + 64]);
+                } else if new_sc_stride > 0 {
+                    pdata.extend_from_slice(&pslice[sc_s..sc_s + new_sc_stride]);
+                }
+            }
+            if indexed {
+                pdata.extend_from_slice(idx_bytes);
+            }
+            out_planes.push(PlaneBuild {
+                tier_id: e.tier_id,
+                plane_flags: e.plane_flags,
+                elem_dtype: tgt_elem_dt,
+                encoding: if tgt_subfmt == TILE_SUBFMT_T2_WMMA_IU4_DENSE {
+                    e.encoding
+                } else {
+                    ENC_SWIZZLED_INT8
+                },
+                elem_count: e.elem_count,
+                data: pdata,
+            });
+        } else {
+            let va_offset = 256usize;
+            let va_len = tcount * (shdr.va_slices as usize) * 256;
+            let aux_offset = va_offset + va_len;
+            let aux_len = tcount * (shdr.aux_stride_64 as usize) * 64;
+            let scale_offset = aux_offset + aux_len;
+            let scale_len = tcount * 64;
+            let new_idx_offset = if indexed { scale_offset + scale_len } else { 0 };
+            let total_len = if indexed {
+                new_idx_offset + tcount * 4
+            } else {
+                scale_offset + scale_len
+            };
+            let exp_bias = if native_dtype == LSI4_DTYPE_F16 {
+                29
+            } else {
+                141
+            };
+            let new_hdr = SwizzledTilePlaneHeader {
+                magic: V3_TILE_PLANE_MAGIC,
+                subfmt: shdr.subfmt,
+                scale_fmt: TILE_SCALE_F32_16,
+                va_slices: shdr.va_slices,
+                aux_stride_64: shdr.aux_stride_64,
+                tile_count: shdr.tile_count,
+                blks_per_row: shdr.blks_per_row,
+                va_offset: va_offset as u32,
+                scale_offset: scale_offset as u32,
+                aux_offset: aux_offset as u32,
+                idx_offset: new_idx_offset as u32,
+            };
+            let mut pdata = Vec::with_capacity(total_len);
+            pdata.extend_from_slice(bytemuck::bytes_of(&new_hdr));
+            pdata.resize(va_offset, 0u8);
+            if pslice.len() >= 44 && pdata.len() >= 44 {
+                pdata[32..44].copy_from_slice(&pslice[32..44]);
+            }
+            pdata.extend_from_slice(&pslice[shdr.va_offset as usize..shdr.va_offset as usize + va_len]);
+            pdata.extend_from_slice(
+                &pslice[shdr.aux_offset as usize..shdr.aux_offset as usize + aux_len],
+            );
+            for t in 0..tcount {
+                let sc_s = (shdr.scale_offset as usize) + t * 16;
+                for &et in &pslice[sc_s..sc_s + 16] {
+                    let bits = exp8_16_to_f32_bits_exact(et, exp_bias);
+                    pdata.extend_from_slice(&bits.to_le_bytes());
+                }
+            }
+            if indexed {
+                pdata.extend_from_slice(idx_bytes);
+            }
+            out_planes.push(PlaneBuild {
+                tier_id: e.tier_id,
+                plane_flags: e.plane_flags,
+                elem_dtype: e.elem_dtype,
+                encoding: e.encoding,
+                elem_count: e.elem_count,
+                data: pdata,
+            });
+        }
+    }
+    Ok(Some(assemble_v3_payload(hdr.block_size, hdr.tag_fmt, out_planes)))
+}
+
+/// Select the required RDNA 4 integer activation view bitmask (`ACT_VIEW_IU8`, `ACT_VIEW_IU4`, or `ACT_VIEW_BOTH`)
+/// for a swizzled tile plane of `subfmt` (`1..=17`).
+///
+/// Mathematical exactness: Matches the exact hardware instruction operands (`v_wmma_i32_16x16x16_iu8`
+/// vs `v_wmma_i32_16x16x32_iu4` / `v_swmmac_i32_16x16x64_iu4`) consumed by each subformat in
+/// `gpu_amd/rdna4/` so unused activation nibble/byte limbs are never computed.
+///
+/// Used by: `Lsi4Runtime::try_get_or_build_v3_hip_plan`.
+/// Calls: None.
+#[inline]
+pub(super) fn subfmt_act_views_rdna4(
+    subfmt: u8,
+    elem_dtype: u8,
+    comp_k16: bool,
+    sub64_comp: bool,
+) -> u8 {
+    if sub64_comp {
+        return ACT_VIEW_IU8;
+    }
+    match subfmt {
+        TILE_SUBFMT_T1_SWMMAC_IU4_2OF4 => {
+            if elem_dtype == LSI4_DTYPE_NVFP4 && comp_k16 {
+                ACT_VIEW_IU8
+            } else {
+                ACT_VIEW_IU4
+            }
+        }
+        TILE_SUBFMT_T2_WMMA_IU4_DENSE
+        | TILE_SUBFMT_T2_SWMMAC_EVOD_DENSE
+        | TILE_SUBFMT_T3_SPARSE_FINE_IU4
+        | TILE_SUBFMT_T4_DUAL_S4U4_SWMMAC
+        | TILE_SUBFMT_T2_ASYM_AFFINE_IU4 => ACT_VIEW_IU4,
+        TILE_SUBFMT_T4_SWMMAC_IU8_2OF4
+        | TILE_SUBFMT_T4_WMMA_IU8_DENSE
+        | TILE_SUBFMT_T2_NVFP4_WMMA_IU8
+        | TILE_SUBFMT_T5_HYBRID_16B_IU8_SP8
+        | TILE_SUBFMT_T5_DUAL_16B_IU8
+        | TILE_SUBFMT_T6_SPLIT3_24B_IU8
+        | TILE_SUBFMT_T5_DYADIC_EXPDELTA_IU8
+        | TILE_SUBFMT_T6_SPLIT4_32B_IU8
+        | 18
+        | 19
+        | TILE_SUBFMT_T5_MEMSAVER_SM8_SH4
+        | TILE_SUBFMT_PRELIM1_BF16_11B
+        | TILE_SUBFMT_PRELIM1_FP32_27B => ACT_VIEW_IU8,
+        TILE_SUBFMT_T5_HYBRID_12B_IU8_SP4
+        | TILE_SUBFMT_T5_HYBRID_12B_IU8_DN4
+        | TILE_SUBFMT_T6_SPLIT4_28B_IU8_IU4
+        | TILE_SUBFMT_T5_DIRECT_8OCT_IU8_IU4_SP4
+        | TILE_SUBFMT_PRELIM1_FP16_14B
+        | TILE_SUBFMT_PRELIM1_FP8_7B => ACT_VIEW_BOTH,
+        _ => ACT_VIEW_BOTH,
+    }
+}
+
+/// Select the required RDNA 4 integer activation view bitmask for unswizzled raw passthrough quantized weights.
+///
+/// Used by: `Lsi4Runtime::try_get_or_build_raw_mc_hip_plan`.
+/// Calls: None.
+#[inline]
+pub(super) fn raw_mode_act_views_rdna4(mc_native_dtype: u8, sub64_comp: bool) -> u8 {
+    let _ = (mc_native_dtype, sub64_comp);
+    ACT_VIEW_IU8
+}
+
+/// Select the eligible single-launch `8`-wave RDNA 4 fused decode Matrix-Core GEMV mode (`0..=5`)
+/// for a `V3HipPlan` from its native dtype, bucket `(subfmt, scale_fmt, va_slices)` table, and
+/// companion metadata (`None` when multi-pass / H64 / unsupported scale format requires standard GEMM).
+///
+/// Used by: `Lsi4Runtime::try_get_or_build_v3_hip_plan_inner` and `Lsi4Runtime::try_bind_v3_hip_plan_from_exec_meta`.
+/// Calls: `HipBackend::has_rdna4_fused_gemv`.
+pub(super) fn compute_v3_rdna4_fused_gemv_mode(
+    hip: &HipBackend,
+    native_dtype: u8,
+    is_strict: bool,
+    aux: &ResolvedAux,
+    m: usize,
+    k: usize,
+    can_run_mc_gemm: bool,
+    needs_h64: bool,
+    has_h64_csr: bool,
+    has_nat_csr: bool,
+    has_plane_b: bool,
+    has_companion: bool,
+    buckets_words: &[u32],
+) -> Option<u8> {
+    if !hip.has_rdna4_fused_gemv() || !can_run_mc_gemm || needs_h64 || has_h64_csr || has_plane_b {
+        return None;
+    }
+    let total_tiles = m.div_ceil(16) * k.div_ceil(64);
+    let iter_buckets = || {
+        buckets_words
+            .chunks_exact(MC_BUCKET_STRIDE_WORDS)
+            .map(|bkt| {
+                let cfg4 = bkt[MC_BUCKET_WORD_SUBFMT_CFG];
+                let subfmt = (cfg4 & 0xFF) as u8;
+                let scale_fmt = ((cfg4 >> 8) & 0xFF) as u8;
+                let va_slices = ((cfg4 >> 16) & 0xFF) as u8;
+                (subfmt, scale_fmt, va_slices)
+            })
+    };
+    match native_dtype {
+        LSI4_DTYPE_BF16 => {
+            if has_companion {
+                return None;
+            }
+            if !is_strict || !has_nat_csr || total_tiles > 128 {
+                let dyadic_fast_ok = iter_buckets().all(|(sf, scf, vas)| {
+                    matches!(scf, 0 | 1 | 2 | 5)
+                        && (matches!(sf, 0 | 21 | 22) || (sf == 16 && vas == 6))
+                });
+                if dyadic_fast_ok {
+                    return Some(7);
+                }
+            }
+            let ok = iter_buckets().all(|(sf, scf, vas)| {
+                matches!(scf, 0 | 1 | 2 | 5)
+                    && (matches!(sf, 0 | 1 | 2 | 5 | 7 | 10 | 12 | 13 | 20 | 21 | 22)
+                        || (sf == 16 && vas == 6))
+            });
+            if ok { Some(0) } else { None }
+        }
+        LSI4_DTYPE_F16 => {
+            if has_companion {
+                return None;
+            }
+            if !is_strict {
+                let dyadic_fast_ok = iter_buckets().all(|(sf, scf, vas)| {
+                    matches!(scf, 0 | 1 | 2 | 5)
+                        && (matches!(sf, 0 | 19 | 20 | 23) || (sf == 16 && vas == 7))
+                });
+                if dyadic_fast_ok {
+                    return Some(8);
+                }
+            }
+            let ok = iter_buckets().all(|(sf, scf, vas)| {
+                matches!(scf, 0 | 1 | 2 | 5)
+                    && (matches!(sf, 0 | 1 | 2 | 5 | 7 | 10 | 12 | 13 | 19 | 20 | 23)
+                        || (sf == 16 && vas == 7))
+            });
+            if ok { Some(1) } else { None }
+        }
+        LSI4_DTYPE_F32 => {
+            if has_companion {
+                return None;
+            }
+            let ok = iter_buckets().all(|(sf, scf, vas)| {
+                matches!(scf, 0 | 1 | 2 | 5)
+                    && (matches!(sf, 0 | 1 | 2 | 5 | 7 | 12 | 13 | 15 | 17 | 18 | 24)
+                        || (sf == 16 && vas == 14))
+            });
+            if ok { Some(2) } else { None }
+        }
+        LSI4_DTYPE_F8_E4M3 => {
+            if is_strict {
+                return None;
+            }
+            let sc_ok = !has_companion
+                || matches!(
+                    aux.scale_mode,
+                    COMP_SCALE_NONE
+                        | COMP_SCALE_BLOCK2D_INV
+                        | COMP_SCALE_PER_BLK16
+                        | COMP_SCALE_PER_BLK16_ALT4
+                        | COMP_SCALE_PER_BLK16_ALT5
+                )
+                || (aux.scale_mode == COMP_SCALE_PER_ROW && !has_nat_csr && aux.zero_dtype == 0);
+            if !sc_ok || !aux.qzeros_ptr.is_null() || !aux.g_idx_ptr.is_null() {
+                return None;
+            }
+            let ok = iter_buckets()
+                .all(|(sf, scf, _)| matches!(scf, 0 | 5) && matches!(sf, 0 | 7 | 25));
+            if ok { Some(5) } else { None }
+        }
+        LSI4_DTYPE_I8
+        | LSI4_DTYPE_U8
+        | LSI4_DTYPE_I4_PACKED
+        | LSI4_DTYPE_U4_PACKED
+        | LSI4_DTYPE_NVFP4
+        | LSI4_DTYPE_I32
+        | LSI4_DTYPE_U32 => {
+            // For `NVFP4`, natural-domain CSR records exclusively store `-0.0` (`0x8` `E2M1` nibbles)
+            // for bit-exact checkpoint round-trip and contribute zero to non-strict dot products
+            // (`ExactFunnelAndDirectLayout.lean::signed_zero_dot_outcome_invariance`).
+            if is_strict
+                || (has_nat_csr && native_dtype != LSI4_DTYPE_NVFP4)
+                || aux.scale_mode == COMP_SCALE_BLOCK2D_INV
+                || (!aux.g_idx_ptr.is_null() && aux.g_idx_len_bytes < k * 4)
+            {
+                return None;
+            }
+            let ok = iter_buckets().all(|(sf, scf, _)| {
+                (matches!(scf, 0 | 5) && matches!(sf, 0 | 1 | 2 | 5 | 7 | 8 | 10 | 12))
+                    || (sf == 14
+                        && scf == 4
+                        && matches!(native_dtype, LSI4_DTYPE_I8 | LSI4_DTYPE_U8))
+            });
+            if ok { Some(4) } else { None }
+        }
+        _ => None,
+    }
+}
+
+/// Map a swizzled `(subfmt, va_slices, sub64_comp)` bucket to its unique disjoint RDNA 4 `< 16`-KB
+/// Matrix-Core kernel family bit (`MC_CALL_FAM_*`).
+///
+/// Used by: `Lsi4Runtime::try_get_or_build_v3_hip_plan_inner` and `Lsi4Runtime::try_bind_v3_hip_plan_from_exec_meta`.
+/// Calls: None (pure integer match table).
+#[inline]
+pub(super) fn mc_family_bit_for_bucket(subfmt: u8, va_slices: u8, sub64_comp: bool) -> u32 {
+    if sub64_comp {
+        match subfmt {
+            1 | 9 | 20 => MC_CALL_FAM_SUB64_CSP,
+            2 | 7 | 8 | 10 | 12 | 13 | 15 | 17 | 25 => MC_CALL_FAM_SUB64_COMP,
+            _ => 0,
+        }
+    } else {
+        match subfmt {
+            1 | 2 | 3 | 4 | 6 => MC_CALL_FAM_SPARSE,
+            5 | 7 | 8 | 9 | 11 => MC_CALL_FAM_SPI8,
+            10 | 12 | 14 | 20 => MC_CALL_FAM_DIRECT,
+            13 | 15 | 17 => MC_CALL_FAM_DIRECT_FP32,
+            16 if va_slices == 14 => MC_CALL_FAM_DYADIC_FP32,
+            18 | 24 => MC_CALL_FAM_DYADIC_FP32,
+            16 | 19 | 21 | 22 | 23 | 25 => MC_CALL_FAM_DYADIC,
+            _ => 0,
+        }
+    }
+}
+
+/// Pack `k16_bit` (`bit 8`), `h64_tkind` (`bits [7:0]`), `nat_views` (`bits [10:9]`), and `h64_views`
+/// (`bits [12:11]`) into the `u32` `transform_kind` word expected by `launch_h64_quant_act_tiles`.
+///
+/// Used by: `Lsi4Runtime::exec_mc_single_on_hip`, `Lsi4Runtime::try_exec_matrix_core_hip`, and
+/// `Lsi4Runtime::exec_linear_plan`.
+/// Calls: None (pure bitwise packing).
+#[inline]
+pub(super) fn encode_act_quant_transform_kind(
+    k16_bit: u32,
+    h64_tkind: u32,
+    nat_views: u8,
+    h64_views: u8,
+) -> u32 {
+    (k16_bit & ACT_QUANT_K16_ANCHOR_BIT)
+        | (h64_tkind & 0xFFu32)
+        | (((nat_views & 3) as u32) << 9)
+        | (((h64_views & 3) as u32) << 11)
+}
+
+/// Compute a fast `O(1)` 64-bit FNV-1a sample hash over head, midpoint, and tail windows of `bytes`
+/// to prevent address-reuse (`ABA`) cache collisions when temporary host buffers reuse heap addresses.
+///
+/// Mathematical exactness: Hashes the exact byte slice for `<= 8,192`-byte tensors and three 256-byte
+/// boundary/interior windows mixed with `bytes.len()` for larger tensors.
+///
+/// Used by: `GpuWeightKey::from_desc`, `Lsi4Runtime::try_get_or_build_v3_hip_plan`, and
+/// `Lsi4Runtime::try_get_or_build_raw_mc_hip_plan`.
+/// Calls: `u64::wrapping_mul`.
+#[inline]
+pub(super) fn fast_sample_hash64(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325 ^ (bytes.len() as u64);
+    let mix = |acc: &mut u64, slice: &[u8]| {
+        for &b in slice {
+            *acc ^= b as u64;
+            *acc = acc.wrapping_mul(0x0100_0000_01b3);
+        }
+    };
+    if bytes.len() <= 8192 {
+        mix(&mut h, bytes);
+    } else {
+        let mid = (bytes.len() / 2).saturating_sub(128);
+        let tail = bytes.len() - 256;
+        mix(&mut h, &bytes[..256]);
+        mix(&mut h, &bytes[mid..mid + 256]);
+        mix(&mut h, &bytes[tail..]);
+    }
+    h
+}
+
+/// Compute a deterministic, non-zero `64`-bit `tensor_unique_id` for `ColdStagingSlot` tags from
+/// `desc`, `host_bytes` (pointer address + length + boundary/interior sample hash), and `sub_salt`.
+///
+/// `ABA` exactness: Mixes `fast_sample_hash64(host_bytes)` with `host_bytes.as_ptr()`, shape,
+/// `native_dtype`, `flags`, `sign_seed_u64`, and `sub_salt` (chunk index) via SplitMix64 avalanche
+/// constants so distinct tensors or overwritten host buffers at an identical virtual address never
+/// collide in `HipStreamExecWorkspace::cold_staging_slots`.
+///
+/// Used by: `linear_executor`, `funnel_executor`, and `embedding_executor`.
+/// Calls: `fast_sample_hash64`.
+#[inline]
+pub(super) fn cold_staging_tensor_uid(
+    desc: &TensorRuntimeDesc,
+    host_bytes: &[u8],
+    sub_salt: u64,
+) -> u64 {
+    let mut z = fast_sample_hash64(host_bytes)
+        ^ (host_bytes.as_ptr() as usize as u64).rotate_left(17)
+        ^ ((desc.m_rows as u64) << 32 | (desc.k_cols as u64))
+        ^ ((desc.native_dtype as u64) << 48 | (desc.flags as u64) << 32)
+        ^ desc.sign_seed_u64.rotate_right(11)
+        ^ sub_salt.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    (z ^ (z >> 31)).max(1)
+}
+
+/// Lookup key for cached raw passthrough HIP/Vulkan weight buffers in `Lsi4Runtime::gpu_cache`.
+///
+/// Used by: `Lsi4Runtime::try_get_or_upload_hip_resident` and `Lsi4Runtime::try_get_or_upload_vulkan_resident`.
+/// Calls: `fast_sample_hash64`.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) struct GpuWeightKey {
+    ptr: usize,
+    len: usize,
+    native_dtype: u8,
+    m_rows: u32,
+    k_cols: u32,
+    sample_hash: u64,
+}
+
+impl GpuWeightKey {
+    /// Build an `ABA`-safe `GpuWeightKey` from `desc` and `host_bytes`.
+    ///
+    /// Used by: `try_get_or_upload_hip_resident` and `try_get_or_upload_vulkan_resident`.
+    /// Calls: `fast_sample_hash64`.
+    #[inline]
+    pub(super) fn from_desc(desc: &TensorRuntimeDesc, host_bytes: &[u8]) -> Self {
+        Self {
+            ptr: host_bytes.as_ptr() as usize,
+            len: host_bytes.len(),
+            native_dtype: desc.native_dtype,
+            m_rows: desc.m_rows,
+            k_cols: desc.k_cols,
+            sample_hash: fast_sample_hash64(host_bytes),
+        }
+    }
+}
+
+/// Device-resident raw weight buffer cached for AMD HIP execution.
+///
+/// Used by: `Lsi4Runtime::gpu_cache` and direct HIP linear executors.
+/// Calls: None.
+pub(super) struct CachedGpuWeight {
+    pub(super) hip_buf: Option<HipBuffer<u8>>,
+    pub(super) byte_len: usize,
+}
+
+/// Lookup key for cached compiled V3 GPU execution plans in `Lsi4Runtime::v3_hip_cache`.
+///
+/// Used by: `Lsi4Runtime::try_get_or_build_v3_hip_plan`.
+/// Calls: None.
+enum ExecMetaBindOutcome {
+    Bound(Arc<V3HipPlan>),
+    Disallowed,
+    CompatTranscodeNeeded,
+    UnsupportedFallback,
+}
+
+/// Host-mapped physical-tail `Plane-B` binding specification (`[base_off .. base_off + byte_len)`)
+/// paired with an in-place GPU VRAM prefix (`planes_u8[..base_off]`).
+///
+/// Used by: `Lsi4Runtime::try_bind_v3_hip_plan_from_exec_meta` and
+/// `Lsi4Runtime::create_linear_plan_with_plane_b`.
+/// Calls: None.
+struct SplitPlaneBSpec<'a> {
+    mapped_buf: HipMappedHostBuffer,
+    base_off: usize,
+    byte_len: usize,
+    host_slice: &'a [u8],
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) struct V3PlanKey {
+    planes_ptr: usize,
+    planes_len: usize,
+    sample_hash: u64,
+    m_rows: u32,
+    k_cols: u32,
+    native_dtype: u8,
+    disabled_mask: u32,
+    scale_ptr: usize,
+    qzeros_ptr: usize,
+    g_idx_ptr: usize,
+    scale_mode: u32,
+    scale_cols: usize,
+    block_n: usize,
+    block_k: usize,
+    caller_uses_resident_on_dev: bool,
+}
+
+/// Compiled device-resident V3 HIP execution plan owning block/tile directories, `mc_plan_buf`,
+/// `plan_desc_buf` (`34` `u32` words), `CSR` outlier arrays, `ExactFunnel` `row_err_buf`, and embedded bias.
+///
+/// Used by: `Lsi4Runtime::try_get_or_build_v3_hip_plan`, `Lsi4Runtime::create_linear_plan`,
+/// `linear_executor`, `embedding_executor`, and `funnel_executor`.
+/// Calls: None.
+pub(super) struct V3HipPlan {
+    pub(super) resident_planes_buf: Option<Arc<HipBuffer<u8>>>,
+    pub(super) _blk_dir_a_buf: Option<HipBuffer<u32>>,
+    pub(super) _blk_dir_b_buf: Option<HipBuffer<u32>>,
+    pub(super) _tile_dir_buf: Option<HipBuffer<u32>>,
+    pub(super) mc_plan_buf: Option<HipBuffer<u32>>,
+    pub(super) sign_mask_buf: Option<Arc<HipBuffer<u32>>>,
+    pub(super) _scale_buf: Option<HipBuffer<u8>>,
+    pub(super) _qzeros_buf: Option<HipBuffer<u8>>,
+    pub(super) _g_idx_buf: Option<HipBuffer<u8>>,
+    pub(super) perm_k_buf: Option<Arc<HipBuffer<u32>>>,
+    pub(super) _mapped_plane_b: Option<HipMappedHostBuffer>,
+    pub(super) plan_desc_buf: HipBuffer<u32>,
+    pub(super) row_err_buf: Option<HipBuffer<f32>>,
+    pub(super) all_zero_err: bool,
+    pub(super) has_plane_b: bool,
+    pub(super) any_h64: bool,
+    pub(super) needs_nat: bool,
+    pub(super) needs_h64: bool,
+    pub(super) nat_views: u8,
+    pub(super) h64_views: u8,
+    pub(super) needs_x_h64_f32: bool,
+    pub(super) can_run_mc_gemm: bool,
+    pub(super) mc_fam_flags: u32,
+    pub(super) fused_gemv_mode: Option<u8>,
+    pub(super) can_run_funnel_mc: bool,
+    pub(super) funnel_plane_a_subfmt7_only: bool,
+    pub(super) funnel_uses_subfmt7: bool,
+    pub(super) funnel_b_is_lpb7: bool,
+    pub(super) is_strict: bool,
+    pub(super) downstream_alpha_f32: f32,
+    pub(super) can_run_embed_gpu: bool,
+    pub(super) csr_ro_buf: Option<HipBuffer<u32>>,
+    pub(super) csr_ck_buf: Option<HipBuffer<u32>>,
+    pub(super) csr_v_buf: Option<HipBuffer<f32>>,
+    pub(super) _h64_csr_ro_buf: Option<HipBuffer<u32>>,
+    pub(super) _h64_csr_ck_buf: Option<HipBuffer<u32>>,
+    pub(super) _h64_csr_v_buf: Option<HipBuffer<f32>>,
+    pub(super) emb_bias_buf: Option<HipBuffer<u8>>,
+    pub(super) emb_bias_dtype: u8,
+    pub(super) vram_bytes: usize,
+}
+
+/// Lookup key for cached raw quantized Matrix-Core HIP plans (`NVFP4`, `GPTQ`, `AWQ`, `INT8`, `FP8`).
+///
+/// Used by: `Lsi4Runtime::try_get_or_build_raw_mc_hip_plan`.
+/// Calls: None.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) struct RawMcPlanKey {
+    raw_ptr: usize,
+    raw_len: usize,
+    sample_hash: u64,
+    m_rows: u32,
+    k_cols: u32,
+    native_dtype: u8,
+    disabled_mask: u32,
+    scale_ptr: usize,
+    qzeros_ptr: usize,
+    g_idx_ptr: usize,
+    scale_dtype: u8,
+    zero_dtype: u8,
+    scale_mode: u32,
+    group_size: usize,
+    scale_cols: usize,
+    block_n: usize,
+    block_k: usize,
+    gptq_k_major: bool,
+    gptq_v1_plus_one: bool,
+}
+
+/// Compiled device-resident Matrix-Core HIP plan for raw quantized weights (`NVFP4`, `GPTQ`, `AWQ`, `W8A8`, `FP8`).
+///
+/// Used by: `Lsi4Runtime::try_get_or_build_raw_mc_hip_plan`, `Lsi4Runtime::create_linear_plan`, and
+/// `Lsi4Runtime::try_exec_matrix_core_hip`.
+/// Calls: None.
+pub(super) struct RawMcHipPlan {
+    pub(super) resident_w_buf: Option<HipBuffer<u8>>,
+    pub(super) perm_k_buf: Option<Arc<HipBuffer<u32>>>,
+    pub(super) _sorted_g16_buf: Option<HipBuffer<u32>>,
+    pub(super) _scale_buf: Option<HipBuffer<u8>>,
+    pub(super) _qzeros_buf: Option<HipBuffer<u8>>,
+    pub(super) _g_idx_buf: Option<HipBuffer<u8>>,
+    pub(super) _csr_ro_buf: Option<HipBuffer<u32>>,
+    pub(super) _csr_ck_buf: Option<HipBuffer<u32>>,
+    pub(super) _csr_v_buf: Option<HipBuffer<f32>>,
+    pub(super) mc_plan_buf: HipBuffer<u32>,
+    pub(super) nat_views: u8,
+    pub(super) is_raw_mode: bool,
+    pub(super) mc_fam_flags: u32,
+    pub(super) fused_gemv_mode: Option<u8>,
+    pub(super) vram_bytes: usize,
+}
+
+/// Registered activation-slicer view requirement for one slot (`0..16`) of a sibling projection group
+/// (for example, shared input `X` across `q_proj`, `k_proj`, and `v_proj`, or `gate_proj` and `up_proj`).
+///
+/// Used by: `Lsi4Runtime::register_sibling_group_req` and `Lsi4Runtime::exec_mc_single_on_hip`.
+/// Calls: None.
+#[derive(Clone, Default)]
+pub(super) struct SiblingSlotReq {
+    pub(super) nat_views: u8,
+    pub(super) h64_views: u8,
+    pub(super) needs_x_h64_f32: bool,
+    pub(super) k16_bit: u32,
+    pub(super) h64_tkind: u32,
+    pub(super) sign_seed_u64: u64,
+    pub(super) sign_mask_buf: Option<Arc<HipBuffer<u32>>>,
+}
+
+/// Exact `56`-byte `#[repr(C)]` kernel-launch and synchronization telemetry counters matching
+/// `include/lsi4_runtime.h::Lsi4RuntimeTelemetry`.
+///
+/// ABI exactness: Seven consecutive `u64` fields (`7 * 8 = 56` bytes, 8-byte aligned) verified at
+/// compile time via `size_of`, `align_of`, and `offset_of!`.
+///
+/// Used by: `Lsi4Runtime::get_telemetry`, `lsi4_runtime_get_telemetry`, and telemetry parity tests.
+/// Calls: None.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Lsi4RuntimeTelemetry {
+    pub matrix_core_launches: u64,
+    pub h64_act_quant_launches: u64,
+    pub act_cache_hits: u64,
+    pub embed_gpu_launches: u64,
+    pub hipblaslt_float_launches: u64,
+    pub scratch_unpack_launches: u64,
+    pub stream_sync_calls: u64,
+}
+
+const _: () = {
+    assert!(size_of::<Lsi4RuntimeTelemetry>() == 56);
+    assert!(align_of::<Lsi4RuntimeTelemetry>() == 8);
+    assert!(offset_of!(Lsi4RuntimeTelemetry, matrix_core_launches) == 0);
+    assert!(offset_of!(Lsi4RuntimeTelemetry, h64_act_quant_launches) == 8);
+    assert!(offset_of!(Lsi4RuntimeTelemetry, act_cache_hits) == 16);
+    assert!(offset_of!(Lsi4RuntimeTelemetry, embed_gpu_launches) == 24);
+    assert!(offset_of!(Lsi4RuntimeTelemetry, hipblaslt_float_launches) == 32);
+    assert!(offset_of!(Lsi4RuntimeTelemetry, scratch_unpack_launches) == 40);
+    assert!(offset_of!(Lsi4RuntimeTelemetry, stream_sync_calls) == 48);
+};
+
+/// Pre-parsed host-side `ExactFunnel` directory, scale-folded Cauchy-Schwarz `row_err_f32` bounds,
+/// and owned companion scale/zero-point/group-index tables bound once inside `Lsi4LinearPlan` for
+/// host/F64 funnel execution (`0` per-call directory parsing or companion copies).
+///
+/// Used by: `Lsi4Runtime::create_linear_plan` and `Lsi4Runtime::exec_lm_head_funnel_plan_with_mem`.
+/// Calls: `AuxCompanionHost`.
+pub(super) struct PreboundHostFunnel {
+    pub(super) entries: Vec<V3PlaneEntry>,
+    pub(super) row_err_f32: Vec<f32>,
+    pub(super) scale: Option<Vec<u8>>,
+    pub(super) qzeros: Option<Vec<u8>>,
+    pub(super) g_idx: Option<Vec<u32>>,
+}
+
+impl PreboundHostFunnel {
+    /// Borrow the pre-materialized companion slices as a zero-allocation `AuxCompanionHost` view.
+    ///
+    /// Used by: `Lsi4Runtime::exec_lm_head_funnel_plan_with_mem`.
+    /// Calls: `std::borrow::Cow::Borrowed`.
+    #[inline]
+    pub(super) fn as_aux_comp<'a>(&'a self, aux: &'a ResolvedAux) -> AuxCompanionHost<'a> {
+        AuxCompanionHost {
+            aux,
+            scale: self.scale.as_deref().map(std::borrow::Cow::Borrowed),
+            qzeros: self.qzeros.as_deref().map(std::borrow::Cow::Borrowed),
+            g_idx: self.g_idx.as_deref().map(std::borrow::Cow::Borrowed),
+        }
+    }
+}
+
+/// Fast-path dispatch variant bound once inside `Lsi4LinearPlan` at `create_linear_plan` time.
+///
+/// Retains owning `Arc` / `HipBuffer` handles so raw device pointers (`planes_dev`, `mc_plan_dev`,
+/// `bias_dev`) remain valid for the entire lifetime of the `Lsi4LinearPlan`.
+///
+/// Used by: `Lsi4Runtime::create_linear_plan`, `Lsi4Runtime::exec_linear_plan`, and
+/// `Lsi4Runtime::exec_lm_head_funnel_plan`.
+/// Calls: None.
+/// Dispatch kernel family resolved once at load time for a precompiled Vulkan linear plan.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum VulkanLinearFamily {
+    /// Fast swizzled `BF16` (`subfmt 22/21/16`, `0` `u128`).
+    Bf16Fast,
+    /// Fast swizzled `FP16` (`subfmt 23/19/20`, `0` `u128`).
+    Fp16Fast,
+    /// Pre-quantized swizzled integer/FP4/FP8 (`NVFP4`, `GPTQ`, `AWQ`, `W8A8`, `FP8`, `subfmt 1/2/3/5/7/8/14/25`).
+    PrequantInt,
+    /// Strict bitwise pure-integer `BF16`/`FP16` (`StickyAccI64`, `0` `u128`).
+    StrictBf16Fp16,
+    /// Isolated `FP32` pure-integer (`StickySuperAccI128`).
+    StrictFp32U128,
+    /// Native `T7 Passthrough` across all `7` input dtypes.
+    RawPassthrough,
+}
+
+/// Precompiled zero-parse Vulkan `1.3+` linear execution handle owning persistent VRAM weight
+/// planes, `mc_plan` metadata, optional `tile_dir`/companion/CSR/bias buffers, and a reusable
+/// `VulkanCommandGraphRing` (`0` per-token allocations, `0` scratch unpacks, `0` host syncs on GPU buffers).
+///
+/// Drop order safety: `exec_ring` and `captured_nodes` are declared BEFORE all GPU buffer fields
+/// so Rust's declaration-order `Drop` glue waits on all in-flight command buffers and releases
+/// captured host nodes before destroying any `VkBuffer` or imported DMA-BUF handle.
+/// Drop guard placed as the LAST field of persistent Vulkan plans so `dmabuf_cache.clear()` runs
+/// strictly AFTER `exec_ring` waits on all in-flight command buffers, eliminating stale PyTorch
+/// CUDA-pointer aliasing across sequential model loads with `0` steady-state decode overhead.
+pub(super) struct ClearDmabufCacheOnDrop(pub(super) Arc<VulkanForeignBufferCache>);
+
+impl Drop for ClearDmabufCacheOnDrop {
+    fn drop(&mut self) {
+        self.0.clear();
+    }
+}
+
+pub(super) struct VulkanLinearPlan {
+    pub(super) exec_ring: Mutex<VulkanCommandGraphRing>,
+    pub(super) captured_nodes: Mutex<Vec<Arc<VulkanCapturedHostNode>>>,
+    pub(super) family: VulkanLinearFamily,
+    pub(super) planes_buf: Option<VulkanDeviceBuffer>,
+    pub(super) planes_dmabuf: Option<Arc<VulkanImportedDmabuf>>,
+    pub(super) plane_b_host: Option<VulkanMappedHostBuffer>,
+    pub(super) plane_b_rel_off: u64,
+    pub(super) plane_b_byte_len: u32,
+    pub(super) mc_plan_buf: Option<VulkanDeviceBuffer>,
+    pub(super) tile_dir_buf: Option<VulkanDeviceBuffer>,
+    pub(super) sign_mask_buf: Option<VulkanDeviceBuffer>,
+    pub(super) h64_scratch: Mutex<Option<(u32, VulkanDeviceBuffer)>>,
+    pub(super) scale_buf: Option<VulkanDeviceBuffer>,
+    pub(super) qzeros_buf: Option<VulkanDeviceBuffer>,
+    pub(super) g_idx_buf: Option<VulkanDeviceBuffer>,
+    pub(super) csr_ro_buf: Option<VulkanDeviceBuffer>,
+    pub(super) csr_col_buf: Option<VulkanDeviceBuffer>,
+    pub(super) csr_val_buf: Option<VulkanDeviceBuffer>,
+    pub(super) bias_buf: Option<VulkanDeviceBuffer>,
+    pub(super) bias_dtype: u8,
+    pub(super) native_dtype: u8,
+    pub(super) tensor_scale_s2: f32,
+    pub(super) post_scale_f32: f32,
+    pub(super) m: u32,
+    pub(super) k: u32,
+    pub(super) scale_cfg: u32,
+    pub(super) group_size_pk: u32,
+    pub(super) scale_cols: u32,
+    pub(super) sign_seed_u64: u64,
+    pub(super) transform_kind: u32,
+    pub(super) any_h64_swiz: bool,
+    pub(super) has_h64_csr: bool,
+    pub(super) has_perm_k: bool,
+    pub(super) gidx_g16: bool,
+    pub(super) use_u128_companion: bool,
+    pub(super) torch_stage_rne: bool,
+    pub(super) fp16_inline_pc: Option<(u32, [u32; 13])>,
+    pub(super) tile_packed_csr: bool,
+    pub(super) _dmabuf_cache_guard: ClearDmabufCacheOnDrop,
+}
+
+impl VulkanLinearPlan {
+    #[inline]
+    pub(super) fn planes_binding(&self) -> (VkBuffer, u64, u64) {
+        if let Some(ref b) = self.planes_buf {
+            VulkanBackend::buf_binding(b)
+        } else {
+            VulkanBackend::dmabuf_binding(self.planes_dmabuf.as_ref().unwrap())
+        }
+    }
+
+    #[inline]
+    pub(super) fn plane_b_binding(&self) -> Option<(VkBuffer, u64, u64)> {
+        let pb = self.plane_b_host.as_ref()?;
+        let (buf, base_off, total_len) = VulkanBackend::mapped_host_binding(pb);
+        let rel = self.plane_b_rel_off;
+        let len = total_len.saturating_sub(rel).max(16);
+        Some((buf, base_off + rel, len))
+    }
+
+    /// Record this precompiled `VulkanLinearPlan` directly into an open `VulkanCommandGraph`
+    /// (`0` intermediate queue submits, `0` host syncs — shared by `conv_executor` to fuse
+    /// `im2col -> linear_plan -> nhwc_to_nchw` into one command buffer).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn record_dispatch(
+        &self,
+        vk: &VulkanBackend,
+        graph: &mut crate::backends::vulkan::VulkanCommandGraph,
+        x_bind: (VkBuffer, u64, u64),
+        y_bind: (VkBuffer, u64, u64),
+        act_d: u8,
+        out_d: u8,
+        n_tokens: u32,
+    ) -> Result<(), String> {
+        self.record_dispatch_strided(vk, graph, x_bind, y_bind, act_d, out_d, n_tokens, self.m)
+    }
+
+    /// Record this precompiled `VulkanLinearPlan` into `graph` with explicit `out_row_stride`
+    /// (`self.m` for standalone `[N, M]` outputs, or `m_total` for row-chunked `L3MC` slices).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn record_dispatch_strided(
+        &self,
+        vk: &VulkanBackend,
+        graph: &mut crate::backends::vulkan::VulkanCommandGraph,
+        x_bind: (VkBuffer, u64, u64),
+        y_bind: (VkBuffer, u64, u64),
+        act_d: u8,
+        out_d: u8,
+        n_tokens: u32,
+        out_row_stride: u32,
+    ) -> Result<(), String> {
+        let (ps_sig32, ps_ef) =
+            crate::codec::gpu_execution_metadata::encode_runtime_int_post_scale_sig32(
+                self.tensor_scale_s2,
+                self.post_scale_f32,
+            );
+        let dtypes_packed = (act_d as u32)
+            | ((out_d as u32) << 8)
+            | ((self.bias_dtype as u32) << 16)
+            | ((self.native_dtype as u32) << 24);
+        let call_flags = MC_CALL_WRITE_ROWMAJOR_TYPED
+            | if self.csr_ro_buf.is_some() || self.has_h64_csr {
+                MC_CALL_INLINE_CSR
+            } else {
+                0
+            }
+            | if self.torch_stage_rne {
+                LSI4_MC_CALL_TORCH_STAGE_RNE
+            } else {
+                0
+            };
+        let p_bind = self.planes_binding();
+        let pb_bind = self.plane_b_binding();
+        let mc_bind = self.mc_plan_buf.as_ref().map(VulkanBackend::buf_binding);
+        let td_bind = self.tile_dir_buf.as_ref().map(VulkanBackend::buf_binding);
+        let sc_bind = self.scale_buf.as_ref().map(VulkanBackend::buf_binding);
+        let qz_bind = self.qzeros_buf.as_ref().map(VulkanBackend::buf_binding);
+        let gi_bind = self.g_idx_buf.as_ref().map(VulkanBackend::buf_binding);
+        let csr_ro = self.csr_ro_buf.as_ref().map(VulkanBackend::buf_binding);
+        let csr_ck = self.csr_col_buf.as_ref().map(VulkanBackend::buf_binding);
+        let csr_v = self.csr_val_buf.as_ref().map(VulkanBackend::buf_binding);
+        let b_bind = self.bias_buf.as_ref().map(VulkanBackend::buf_binding);
+        let m = self.m;
+        let k = self.k;
+
+        match self.family {
+            VulkanLinearFamily::Bf16Fast => {
+                let mc = mc_bind.ok_or_else(|| "missing mc_plan_buf for Bf16Fast".to_string())?;
+                if n_tokens <= 4 {
+                    vk.record_gemv_bf16_fast(
+                        graph, p_bind, mc, td_bind, x_bind, csr_ro, csr_ck, csr_v, b_bind, y_bind,
+                        ps_sig32, ps_ef, m, n_tokens, k, dtypes_packed, call_flags, out_row_stride,
+                    )
+                } else {
+                    vk.record_gemm_bf16_fast(
+                        graph, p_bind, mc, td_bind, x_bind, csr_ro, csr_ck, csr_v, b_bind, y_bind,
+                        ps_sig32, ps_ef, m, n_tokens, k, dtypes_packed, call_flags, out_row_stride,
+                    )
+                }
+            }
+            VulkanLinearFamily::Fp16Fast => {
+                let mc = mc_bind.ok_or_else(|| "missing mc_plan_buf for Fp16Fast".to_string())?;
+                if n_tokens <= 4 {
+                    vk.record_gemv_fp16_fast_ex(
+                        graph,
+                        p_bind,
+                        mc,
+                        td_bind,
+                        x_bind,
+                        csr_ro,
+                        csr_ck,
+                        csr_v,
+                        b_bind,
+                        y_bind,
+                        ps_sig32,
+                        ps_ef,
+                        m,
+                        n_tokens,
+                        k,
+                        dtypes_packed,
+                        call_flags,
+                        out_row_stride,
+                        self.fp16_inline_pc.as_ref().map(|(c, w)| (*c, w)),
+                        self.tile_packed_csr,
+                    )
+                } else {
+                    vk.record_gemm_fp16_fast(
+                        graph, p_bind, mc, td_bind, x_bind, csr_ro, csr_ck, csr_v, b_bind, y_bind,
+                        ps_sig32, ps_ef, m, n_tokens, k, dtypes_packed, call_flags, out_row_stride,
+                    )
+                }
+            }
+            VulkanLinearFamily::PrequantInt => {
+                let mc =
+                    mc_bind.ok_or_else(|| "missing mc_plan_buf for PrequantInt".to_string())?;
+                let (x_gemv_act_bind, x_gemm_h64_bind) = if self.any_h64_swiz {
+                    let num_b64 = k.div_ceil(64) as usize;
+                    let mut h64_guard = self.h64_scratch.lock().unwrap();
+                    let need_alloc = h64_guard
+                        .as_ref()
+                        .is_none_or(|(cap_n, _)| *cap_n < n_tokens);
+                    if need_alloc {
+                        let cap_n = n_tokens.max(16);
+                        let cap_bytes = (cap_n as usize)
+                            .saturating_mul(num_b64)
+                            .saturating_mul(RDNA4_ACT_TILE_STRIDE_WORDS * 4)
+                            .max(16);
+                        let buf = vk.create_rw_uninit_buf("vk_lin_h64_act", cap_bytes)?;
+                        *h64_guard = Some((cap_n, buf));
+                    }
+                    let b_h64 = VulkanBackend::buf_binding(&h64_guard.as_ref().unwrap().1);
+                    drop(h64_guard);
+                    let sm_bind = self.sign_mask_buf.as_ref().map(VulkanBackend::buf_binding);
+                    let tkind = encode_act_quant_transform_kind(
+                        0,
+                        self.transform_kind.max(1),
+                        ACT_VIEW_NONE,
+                        ACT_VIEW_IU8,
+                    ) | ACT_QUANT_BFP24_PROMOTE_BITS;
+                    vk.record_h64_quant_act_tiles(
+                        graph,
+                        x_bind,
+                        None,
+                        sm_bind,
+                        self.sign_seed_u64,
+                        None,
+                        Some(b_h64),
+                        None,
+                        1.0f32,
+                        n_tokens,
+                        k,
+                        act_d as u32,
+                        tkind,
+                    )?;
+                    graph.cmd_barrier_compute_rw();
+                    (Some(b_h64), Some(b_h64))
+                } else if self.has_perm_k && n_tokens <= 4 {
+                    if let Some((gi_buf, gi_off, gi_len)) = gi_bind {
+                        if gi_len >= (k as u64) * 8 {
+                            let num_b64 = k.div_ceil(64) as usize;
+                            let mut h64_guard = self.h64_scratch.lock().unwrap();
+                            let need_alloc = h64_guard
+                                .as_ref()
+                                .is_none_or(|(cap_n, _)| *cap_n < n_tokens);
+                            if need_alloc {
+                                let cap_n = n_tokens.max(16);
+                                let cap_bytes = (cap_n as usize)
+                                    .saturating_mul(num_b64)
+                                    .saturating_mul(RDNA4_ACT_TILE_STRIDE_WORDS * 4)
+                                    .max(16);
+                                let buf = vk.create_rw_uninit_buf("vk_lin_h64_act", cap_bytes)?;
+                                *h64_guard = Some((cap_n, buf));
+                            }
+                            let b_act = VulkanBackend::buf_binding(&h64_guard.as_ref().unwrap().1);
+                            drop(h64_guard);
+                            let perm_k_bind = Some((gi_buf, gi_off + (k as u64) * 4, (k as u64) * 4));
+                            let tkind = encode_act_quant_transform_kind(
+                                0,
+                                0,
+                                ACT_VIEW_IU8,
+                                ACT_VIEW_NONE,
+                            ) | ACT_QUANT_BFP24_PROMOTE_BITS;
+                            vk.record_h64_quant_act_tiles(
+                                graph,
+                                x_bind,
+                                perm_k_bind,
+                                None,
+                                0,
+                                Some(b_act),
+                                None,
+                                None,
+                                1.0f32,
+                                n_tokens,
+                                k,
+                                act_d as u32,
+                                tkind,
+                            )?;
+                            graph.cmd_barrier_compute_rw();
+                            (Some(b_act), None)
+                        } else {
+                            (None, None)
+                        }
+                    } else {
+                        (None, None)
+                    }
+                } else {
+                    (None, None)
+                };
+                if n_tokens <= 4 {
+                    match self.native_dtype {
+                        LSI4_DTYPE_F8_E4M3 => vk.record_gemv_fp8_fast_ex(
+                            graph, p_bind, mc, td_bind, x_bind, x_gemv_act_bind, sc_bind,
+                            gi_bind, csr_ro, csr_ck, csr_v, b_bind, y_bind, ps_sig32, ps_ef,
+                            1.0f32, m, n_tokens, k, dtypes_packed, call_flags, out_row_stride,
+                        ),
+                        LSI4_DTYPE_NVFP4 => vk.record_gemv_nvfp4_fast_ex(
+                            graph, p_bind, mc, td_bind, x_bind, x_gemv_act_bind, sc_bind,
+                            gi_bind, csr_ro, csr_ck, csr_v, b_bind, y_bind, ps_sig32, ps_ef,
+                            1.0f32, m, n_tokens, k, dtypes_packed, call_flags, out_row_stride,
+                        ),
+                        LSI4_DTYPE_U4_PACKED | LSI4_DTYPE_I4_PACKED | LSI4_DTYPE_NF4 => {
+                            vk.record_gemv_gptq_fast_ex(
+                                graph, p_bind, mc, td_bind, x_bind, x_gemv_act_bind, sc_bind,
+                                qz_bind, gi_bind, csr_ro, csr_ck, csr_v, b_bind, y_bind, ps_sig32,
+                                ps_ef, 1.0f32, m, n_tokens, k, dtypes_packed, call_flags,
+                                out_row_stride,
+                            )
+                        }
+                        _ => vk.record_gemv_int8_fast_ex(
+                            graph, p_bind, mc, td_bind, x_bind, x_gemv_act_bind, sc_bind, qz_bind,
+                            gi_bind, csr_ro, csr_ck, csr_v, b_bind, y_bind, ps_sig32, ps_ef,
+                            1.0f32, m, n_tokens, k, dtypes_packed, call_flags, out_row_stride,
+                        ),
+                    }
+                } else {
+                    vk.record_gemm_direct_int_ex(
+                        graph,
+                        self.use_u128_companion,
+                        false,
+                        p_bind,
+                        Some(mc),
+                        td_bind,
+                        x_bind,
+                        x_gemm_h64_bind,
+                        sc_bind,
+                        qz_bind,
+                        gi_bind,
+                        csr_ro,
+                        csr_ck,
+                        csr_v,
+                        b_bind,
+                        y_bind,
+                        ps_sig32,
+                        ps_ef,
+                        1.0f32,
+                        m,
+                        n_tokens,
+                        k,
+                        dtypes_packed,
+                        call_flags,
+                        out_row_stride,
+                        self.scale_cfg,
+                        self.group_size_pk,
+                        self.scale_cols,
+                    )
+                }
+            }
+            VulkanLinearFamily::StrictBf16Fp16 | VulkanLinearFamily::StrictFp32U128 => {
+                let is_u128 = self.family == VulkanLinearFamily::StrictFp32U128;
+                if n_tokens <= 4 {
+                    vk.record_gemv_strict_ex(
+                        graph,
+                        is_u128,
+                        false,
+                        p_bind,
+                        mc_bind,
+                        td_bind,
+                        pb_bind,
+                        x_bind,
+                        sc_bind,
+                        qz_bind,
+                        gi_bind,
+                        csr_ro,
+                        csr_ck,
+                        csr_v,
+                        b_bind,
+                        y_bind,
+                        ps_sig32,
+                        ps_ef,
+                        1.0f32,
+                        m,
+                        n_tokens,
+                        k,
+                        dtypes_packed,
+                        call_flags,
+                        out_row_stride,
+                    )
+                } else {
+                    vk.record_gemm_dyadic_strict_ex(
+                        graph,
+                        is_u128,
+                        false,
+                        p_bind,
+                        mc_bind,
+                        td_bind,
+                        pb_bind,
+                        x_bind,
+                        sc_bind,
+                        qz_bind,
+                        gi_bind,
+                        csr_ro,
+                        csr_ck,
+                        csr_v,
+                        b_bind,
+                        y_bind,
+                        ps_sig32,
+                        ps_ef,
+                        1.0f32,
+                        m,
+                        n_tokens,
+                        k,
+                        dtypes_packed,
+                        call_flags,
+                        out_row_stride,
+                    )
+                }
+            }
+            VulkanLinearFamily::RawPassthrough => {
+                let d = self.native_dtype;
+                let strict_raw_gemm_only = d == LSI4_DTYPE_F64
+                    || d == LSI4_DTYPE_F32
+                    || (n_tokens > 4
+                        && (matches!(d, LSI4_DTYPE_NF4 | LSI4_DTYPE_F8_E5M2)
+                            || (matches!(d, LSI4_DTYPE_BF16 | LSI4_DTYPE_F16)
+                                && sc_bind.is_some())));
+                if d == LSI4_DTYPE_F64 || (d == LSI4_DTYPE_F32 && sc_bind.is_none()) || strict_raw_gemm_only && n_tokens > 4 {
+                    let is_u128_raw = matches!(d, LSI4_DTYPE_F32 | LSI4_DTYPE_F64);
+                    if n_tokens <= 4 {
+                        vk.record_gemv_strict_ex(
+                            graph,
+                            is_u128_raw,
+                            true,
+                            p_bind,
+                            mc_bind,
+                            None,
+                            None,
+                            x_bind,
+                            sc_bind,
+                            qz_bind,
+                            gi_bind,
+                            None,
+                            None,
+                            None,
+                            b_bind,
+                            y_bind,
+                            ps_sig32,
+                            ps_ef,
+                            1.0f32,
+                            m,
+                            n_tokens,
+                            k,
+                            dtypes_packed,
+                            call_flags,
+                            out_row_stride,
+                        )
+                    } else {
+                        vk.record_gemm_dyadic_strict_ex(
+                            graph,
+                            is_u128_raw,
+                            true,
+                            p_bind,
+                            mc_bind,
+                            None,
+                            None,
+                            x_bind,
+                            sc_bind,
+                            qz_bind,
+                            gi_bind,
+                            None,
+                            None,
+                            None,
+                            b_bind,
+                            y_bind,
+                            ps_sig32,
+                            ps_ef,
+                            1.0f32,
+                            m,
+                            n_tokens,
+                            k,
+                            dtypes_packed,
+                            call_flags,
+                            out_row_stride,
+                        )
+                    }
+                } else if d == LSI4_DTYPE_BF16 && sc_bind.is_none() && n_tokens > 4 {
+                    vk.record_gemm_passthrough_bf16(
+                        graph, p_bind, x_bind, b_bind, y_bind, ps_sig32, ps_ef, m, n_tokens, k,
+                        dtypes_packed, call_flags, out_row_stride,
+                    )
+                } else if d == LSI4_DTYPE_F16 && sc_bind.is_none() && n_tokens > 4 {
+                    vk.record_gemm_passthrough_fp16(
+                        graph, p_bind, x_bind, b_bind, y_bind, ps_sig32, ps_ef, m, n_tokens, k,
+                        dtypes_packed, call_flags, out_row_stride,
+                    )
+                } else if n_tokens <= 4 {
+                    if matches!(
+                        d,
+                        LSI4_DTYPE_I8
+                            | LSI4_DTYPE_U8
+                            | LSI4_DTYPE_I4_PACKED
+                            | LSI4_DTYPE_U4_PACKED
+                            | LSI4_DTYPE_NVFP4
+                            | LSI4_DTYPE_F8_E4M3
+                            | LSI4_DTYPE_F8_E5M2
+                    ) {
+                        vk.record_gemv_prequant_raw(
+                            graph,
+                            p_bind,
+                            sc_bind,
+                            qz_bind,
+                            gi_bind,
+                            x_bind,
+                            b_bind,
+                            y_bind,
+                            ps_sig32,
+                            ps_ef,
+                            1.0f32,
+                            m,
+                            n_tokens,
+                            k,
+                            d as u32,
+                            act_d as u32,
+                            out_d as u32,
+                            self.scale_cfg,
+                            self.group_size_pk,
+                            self.scale_cols,
+                            out_row_stride,
+                            self.bias_dtype as u32,
+                            call_flags,
+                        )
+                    } else {
+                        vk.record_gemv_passthrough_native(
+                            graph,
+                            p_bind,
+                            sc_bind,
+                            qz_bind,
+                            gi_bind,
+                            x_bind,
+                            b_bind,
+                            y_bind,
+                            ps_sig32,
+                            ps_ef,
+                            1.0f32,
+                            m,
+                            n_tokens,
+                            k,
+                            d as u32,
+                            act_d as u32,
+                            out_d as u32,
+                            self.scale_cfg,
+                            self.group_size_pk,
+                            self.scale_cols,
+                            out_row_stride,
+                            self.bias_dtype as u32,
+                            call_flags,
+                        )
+                    }
+                } else {
+                    vk.record_gemm_direct_int(
+                        graph,
+                        self.use_u128_companion,
+                        true,
+                        p_bind,
+                        None,
+                        None,
+                        x_bind,
+                        sc_bind,
+                        qz_bind,
+                        gi_bind,
+                        None,
+                        None,
+                        None,
+                        b_bind,
+                        y_bind,
+                        ps_sig32,
+                        ps_ef,
+                        1.0f32,
+                        m,
+                        n_tokens,
+                        k,
+                        dtypes_packed,
+                        call_flags,
+                        out_row_stride,
+                        self.scale_cfg,
+                        self.group_size_pk,
+                        self.scale_cols,
+                    )
+                }
+            }
+        }
+    }
+}
+
+/// Parsed Version 0.3 swizzled Wave32 tile, `block64`, two-plane `ENC_SPLIT3_BF16`, and `H_64`
+/// projection metadata shared by `VulkanLinearPlan`, `VulkanEmbedPlan`, and Vulkan `MoE` plan
+/// binders (`Core Rule 2` — single canonical parser, `0` CPU re-encode, `0` bulk `Plane-A` D2H on `HipDevice`).
+pub(super) struct VulkanParsedV3Proj {
+    pub(super) planes_dmabuf: Option<Arc<VulkanImportedDmabuf>>,
+    pub(super) planes_byte_len: usize,
+    pub(super) plane_b_tail_bytes: Option<Vec<u8>>,
+    pub(super) plane_b_byte_len: u32,
+    pub(super) parsed_swiz: Vec<(V3PlaneEntry, SwizzledTilePlaneHeader)>,
+    pub(super) csr_outliers: Vec<(usize, usize, f32)>,
+    pub(super) mc_words: Vec<u32>,
+    pub(super) tile_dir_words: Option<Vec<u32>>,
+    pub(super) csr_ro: Option<Vec<u32>>,
+    pub(super) csr_col: Option<Vec<u32>>,
+    pub(super) csr_val: Option<Vec<f32>>,
+    pub(super) embedded_bias: Option<(Vec<u8>, u8)>,
+    pub(super) sign_mask_bytes: Option<Vec<u8>>,
+    pub(super) sign_seed_u64: u64,
+    pub(super) transform_kind: u32,
+    pub(super) has_block64_a: bool,
+    pub(super) has_plane_b: bool,
+    pub(super) any_h64: bool,
+    pub(super) has_h64_csr: bool,
+    pub(super) all_bf16_fast: bool,
+    pub(super) all_fp16_fast: bool,
+    pub(super) all_swiz_int_unpack: bool,
+    pub(super) sub64_comp: bool,
+    pub(super) pure_blk64_clz_fast_ok: bool,
+    pub(super) gidx_per_g16: bool,
+    pub(super) scale_cfg: u32,
+    pub(super) group_size_pk: u32,
+    pub(super) gidx_bytes: Option<Vec<u8>>,
+}
+
+/// Reusable GPU scratch buffers for a precompiled `VulkanFunnelPlan` (`wg_counter_buf` is zeroed
+/// ONCE at allocation time; `funnel_pass2_norm_max` resets both `n_surv_buf` and `wg_counter_buf`
+/// via its self-resetting acquire-release atomic arrival counter -> `0` `vkCmdFillBuffer` on replay).
+pub(super) struct VulkanFunnelScratch {
+    pub(super) scores_buf: VulkanDeviceBuffer,
+    pub(super) wg_partials_buf: VulkanDeviceBuffer,
+    pub(super) wg_counter_buf: VulkanDeviceBuffer,
+    pub(super) x_norm_buf: VulkanDeviceBuffer,
+    pub(super) max_lb_buf: VulkanDeviceBuffer,
+    pub(super) surv_idx_buf: VulkanDeviceBuffer,
+    pub(super) n_surv_buf: VulkanDeviceBuffer,
+    pub(super) max_n: u32,
+    pub(super) max_counter_n: u32,
+    pub(super) surv_cap: u32,
+}
+
+impl VulkanFunnelScratch {
+    pub(super) fn allocate(
+        vk: &VulkanBackend,
+        m: u32,
+        max_n: u32,
+        surv_cap: u32,
+    ) -> Result<Self, String> {
+        let n_eff = max_n.max(1);
+        let counter_n_eff = n_eff.max(2048);
+        let cap_eff = surv_cap.max(1);
+        let scores_bytes = (m as usize).saturating_mul(n_eff as usize).saturating_mul(4).max(16);
+        let partials_bytes = (n_eff as usize).saturating_mul(64).saturating_mul(4).max(16);
+        let per_tok_bytes = (n_eff as usize).saturating_mul(4).max(16);
+        let counter_bytes = (counter_n_eff as usize).saturating_mul(4).max(16);
+        let surv_idx_bytes = (n_eff as usize)
+            .saturating_mul(cap_eff as usize)
+            .saturating_mul(4)
+            .max(16);
+        Ok(Self {
+            scores_buf: vk.create_rw_uninit_buf("vk_funnel_scores", scores_bytes)?,
+            wg_partials_buf: vk.create_rw_uninit_buf("vk_funnel_wg_partials", partials_bytes)?,
+            wg_counter_buf: vk.create_rw_zero_buf("vk_funnel_wg_counter", counter_bytes)?,
+            x_norm_buf: vk.create_rw_uninit_buf("vk_funnel_x_norm", per_tok_bytes)?,
+            max_lb_buf: vk.create_rw_uninit_buf("vk_funnel_max_lb", per_tok_bytes)?,
+            surv_idx_buf: vk.create_rw_uninit_buf("vk_funnel_surv_idx", surv_idx_bytes)?,
+            n_surv_buf: vk.create_rw_zero_buf("vk_funnel_n_surv", counter_bytes)?,
+            max_n: n_eff,
+            max_counter_n: counter_n_eff,
+            surv_cap: cap_eff,
+        })
+    }
+
+    /// Grow overwritten funnel scratch buffers on larger `n_tokens` with `0` caller-thread host waits
+    /// whenever `n <= max_counter_n` (`wg_counter_buf` and `n_surv_buf` stay pre-zeroed and self-resetting).
+    pub(super) fn ensure_capacity(
+        &mut self,
+        vk: &VulkanBackend,
+        m: u32,
+        n: u32,
+    ) -> Result<(), String> {
+        if n <= self.max_n {
+            return Ok(());
+        }
+        let n_eff = n.max(1);
+        let scores_bytes = (m as usize).saturating_mul(n_eff as usize).saturating_mul(4).max(16);
+        let partials_bytes = (n_eff as usize).saturating_mul(64).saturating_mul(4).max(16);
+        let per_tok_bytes = (n_eff as usize).saturating_mul(4).max(16);
+        let surv_idx_bytes = (n_eff as usize)
+            .saturating_mul(self.surv_cap as usize)
+            .saturating_mul(4)
+            .max(16);
+        self.scores_buf = vk.create_rw_uninit_buf("vk_funnel_scores", scores_bytes)?;
+        self.wg_partials_buf = vk.create_rw_uninit_buf("vk_funnel_wg_partials", partials_bytes)?;
+        self.x_norm_buf = vk.create_rw_uninit_buf("vk_funnel_x_norm", per_tok_bytes)?;
+        self.max_lb_buf = vk.create_rw_uninit_buf("vk_funnel_max_lb", per_tok_bytes)?;
+        self.surv_idx_buf = vk.create_rw_uninit_buf("vk_funnel_surv_idx", surv_idx_bytes)?;
+        if n_eff > self.max_counter_n {
+            let counter_n_eff = n_eff.next_power_of_two().max(2048);
+            let counter_bytes = (counter_n_eff as usize).saturating_mul(4).max(16);
+            self.wg_counter_buf = vk.create_rw_zero_buf("vk_funnel_wg_counter", counter_bytes)?;
+            self.n_surv_buf = vk.create_rw_zero_buf("vk_funnel_n_surv", counter_bytes)?;
+            self.max_counter_n = counter_n_eff;
+        }
+        self.max_n = n_eff;
+        Ok(())
+    }
+}
+
+/// Precompiled zero-parse Vulkan `1.3+` two-plane `LPB7` `ExactFunnel` execution handle.
+///
+/// Physical layout & drop-order safety:
+///   - `exec_ring` and `captured_nodes` are declared BEFORE all GPU / host-mapped buffers so Rust's
+///     declaration-order `Drop` glue drains all in-flight command buffers before destroying any
+///     `VkBuffer`, DMA-BUF import, or `VulkanMappedHostBuffer`.
+///   - `Plane-A` (`planes_u8[..plane_b_base_off]`) lives in VRAM (`planes_buf` or zero-copy
+///     `planes_dmabuf`) with `0` bulk `Plane-A` D2H downloads.
+///   - `LPB7` `Plane-B` lives strictly in `VulkanMappedHostBuffer` (`0` VRAM copies).
+pub(super) struct VulkanFunnelPlan {
+    pub(super) exec_ring: Mutex<VulkanCommandGraphRing>,
+    pub(super) captured_nodes: Mutex<Vec<Arc<VulkanCapturedHostNode>>>,
+    pub(super) init_scratch: VulkanFunnelScratch,
+    pub(super) overflow_scratch: Mutex<Option<VulkanFunnelScratch>>,
+    pub(super) planes_buf: Option<VulkanDeviceBuffer>,
+    pub(super) planes_dmabuf: Option<Arc<VulkanImportedDmabuf>>,
+    pub(super) plane_b_vram: Option<VulkanDeviceBuffer>,
+    pub(super) plane_b_host: Option<VulkanMappedHostBuffer>,
+    pub(super) plane_b_rel_off: u64,
+    pub(super) plane_b_byte_len: u32,
+    pub(super) mc_plan_buf: VulkanDeviceBuffer,
+    pub(super) row_err_buf: Option<VulkanDeviceBuffer>,
+    pub(super) row_err_in_planes_off: Option<u64>,
+    pub(super) row_scale_buf: Option<VulkanDeviceBuffer>,
+    pub(super) row_scale_dtype: u8,
+    pub(super) bias_buf: Option<VulkanDeviceBuffer>,
+    pub(super) bias_dtype: u8,
+    pub(super) native_dtype: u8,
+    pub(super) tensor_scale_s2: f32,
+    pub(super) post_scale_f32: f32,
+    pub(super) s2_sig32: u32,
+    pub(super) s2_exp_flags: u32,
+    pub(super) tot_sig32: u32,
+    pub(super) tot_exp_flags: u32,
+    pub(super) bias_inv_ps_bits: u32,
+    pub(super) use_fp32_u128: bool,
+    pub(super) sub7_p1_n1_ok: bool,
+    pub(super) sub7_p3_w16_ok: bool,
+    pub(super) m: u32,
+    pub(super) k: u32,
+    pub(super) is_vocab_head: bool,
+    pub(super) pipe_p1_sub7_n1: Option<Arc<VulkanComputePipeline>>,
+    pub(super) pipe_p1_n1: Option<Arc<VulkanComputePipeline>>,
+    pub(super) pipe_p2_norm_max: Option<Arc<VulkanComputePipeline>>,
+    pub(super) pipe_p2_mark_surv: Option<Arc<VulkanComputePipeline>>,
+    pub(super) pipe_p3_sub7_w16: Option<Arc<VulkanComputePipeline>>,
+    pub(super) pipe_p3_generic: Arc<VulkanComputePipeline>,
+    pub(super) _dmabuf_cache_guard: ClearDmabufCacheOnDrop,
+}
+
+impl VulkanFunnelPlan {
+    #[inline]
+    pub(super) fn planes_binding(&self) -> (VkBuffer, u64, u64) {
+        if let Some(ref b) = self.planes_buf {
+            VulkanBackend::buf_binding(b)
+        } else {
+            VulkanBackend::dmabuf_binding(self.planes_dmabuf.as_ref().unwrap())
+        }
+    }
+
+    #[inline]
+    pub(super) fn plane_b_binding(&self) -> (VkBuffer, u64, u64) {
+        let (buf, base_off, total_len) = if let Some(ref vb) = self.plane_b_vram {
+            VulkanBackend::buf_binding(vb)
+        } else {
+            VulkanBackend::mapped_host_binding(
+                self.plane_b_host
+                    .as_ref()
+                    .expect("VulkanFunnelPlan missing plane_b_host"),
+            )
+        };
+        let rel = self.plane_b_rel_off;
+        let len = total_len.saturating_sub(rel).max(16);
+        (buf, base_off + rel, len)
+    }
+
+    #[inline]
+    pub(super) fn row_err_binding(&self) -> (VkBuffer, u64, u64) {
+        if let Some(ref b) = self.row_err_buf {
+            VulkanBackend::buf_binding(b)
+        } else {
+            let (buf, base_off, _) = self.planes_binding();
+            let rel = self.row_err_in_planes_off.unwrap_or(0);
+            (buf, base_off + rel, (self.m as u64).saturating_mul(4).max(16))
+        }
+    }
+
+    /// Record the complete 3-pass `LPB7` `ExactFunnel` pipeline directly into an open
+    /// `VulkanCommandGraph` (`0` `vkCmdFillBuffer`, `0` host syncs — shared by `model_runner`).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn record_into_graph(
+        &self,
+        vk: &VulkanBackend,
+        graph: &mut crate::backends::vulkan::VulkanCommandGraph,
+        b_x: (VkBuffer, u64, u64),
+        b_y: (VkBuffer, u64, u64),
+        act_d: u8,
+        out_d: u8,
+        n_tokens: u32,
+    ) -> Result<(), String> {
+        self.record_into_graph_strided(vk, graph, b_x, b_y, act_d, out_d, n_tokens, self.m)
+    }
+
+    /// Record the complete 3-pass `LPB7` `ExactFunnel` pipeline into `graph` with explicit
+    /// `out_row_stride` (`self.m` for single-chunk `[N, M]`, or `m_total` for `L3MC` row slices).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn record_into_graph_strided(
+        &self,
+        vk: &VulkanBackend,
+        graph: &mut crate::backends::vulkan::VulkanCommandGraph,
+        b_x: (VkBuffer, u64, u64),
+        b_y: (VkBuffer, u64, u64),
+        act_d: u8,
+        out_d: u8,
+        n_tokens: u32,
+        out_row_stride: u32,
+    ) -> Result<(), String> {
+        if self.m == 0 || self.k == 0 || n_tokens == 0 {
+            return Ok(());
+        }
+        let overflow_guard = if self.is_vocab_head && n_tokens > self.init_scratch.max_n {
+            let mut g = self.overflow_scratch.lock().unwrap();
+            if let Some(ref mut sc) = *g {
+                sc.ensure_capacity(vk, self.m, n_tokens)?;
+            } else {
+                *g = Some(VulkanFunnelScratch::allocate(
+                    vk,
+                    self.m,
+                    n_tokens,
+                    self.init_scratch.surv_cap,
+                )?);
+            }
+            Some(g)
+        } else {
+            None
+        };
+        let scratch: &VulkanFunnelScratch = match overflow_guard.as_deref() {
+            Some(Some(sc)) => sc,
+            _ => &self.init_scratch,
+        };
+        let b_planes = self.planes_binding();
+        let b_plane_b = self.plane_b_binding();
+        let b_mc_plan = VulkanBackend::buf_binding(&self.mc_plan_buf);
+        let b_row_err = self.row_err_binding();
+        let b_row_scale = self.row_scale_buf.as_ref().map(VulkanBackend::buf_binding);
+        let b_bias = self.bias_buf.as_ref().map(VulkanBackend::buf_binding);
+        let b_scores = VulkanBackend::buf_binding(&scratch.scores_buf);
+        let b_wg_partials = VulkanBackend::buf_binding(&scratch.wg_partials_buf);
+        let b_wg_counter = VulkanBackend::buf_binding(&scratch.wg_counter_buf);
+        let b_x_norm = VulkanBackend::buf_binding(&scratch.x_norm_buf);
+        let b_max_lb = VulkanBackend::buf_binding(&scratch.max_lb_buf);
+        let b_surv_idx = VulkanBackend::buf_binding(&scratch.surv_idx_buf);
+        let b_n_surv = VulkanBackend::buf_binding(&scratch.n_surv_buf);
+        let p1_dtypes_pk = (act_d as u32)
+            | ((out_d as u32) << 8)
+            | ((self.bias_dtype as u32) << 16)
+            | ((self.row_scale_dtype as u32) << 24);
+        let p3_dtypes_pk = (act_d as u32)
+            | ((out_d as u32) << 8)
+            | ((self.bias_dtype as u32) << 16)
+            | ((self.native_dtype as u32) << 24);
+        let use_p3_sub7_w16 = self.sub7_p3_w16_ok
+            && matches!(act_d, LSI4_DTYPE_BF16 | LSI4_DTYPE_F16)
+            && matches!(out_d, LSI4_DTYPE_BF16 | LSI4_DTYPE_F16 | LSI4_DTYPE_F32);
+
+        if !self.is_vocab_head {
+            return if use_p3_sub7_w16 {
+                vk.record_funnel_pass3_sub7_w16_i64(
+                    graph,
+                    self.pipe_p3_sub7_w16.as_deref(),
+                    b_planes,
+                    b_plane_b,
+                    b_mc_plan,
+                    b_x,
+                    b_surv_idx,
+                    b_n_surv,
+                    b_y,
+                    self.m,
+                    n_tokens,
+                    self.k,
+                    scratch.surv_cap,
+                    act_d,
+                    out_d,
+                    self.native_dtype,
+                    true,
+                    out_row_stride,
+                    self.plane_b_byte_len,
+                )
+            } else {
+                vk.record_funnel_pass3_exact_ex_with_pipe(
+                    graph,
+                    Some(&self.pipe_p3_generic),
+                    self.use_fp32_u128,
+                    b_planes,
+                    b_plane_b,
+                    b_mc_plan,
+                    b_x,
+                    b_surv_idx,
+                    b_n_surv,
+                    b_row_scale,
+                    b_bias,
+                    b_y,
+                    self.tot_sig32,
+                    self.tot_exp_flags,
+                    self.m,
+                    n_tokens,
+                    self.k,
+                    scratch.surv_cap,
+                    p3_dtypes_pk,
+                    self.row_scale_dtype as u32,
+                    false,
+                    true,
+                    out_row_stride,
+                    self.plane_b_byte_len,
+                )
+            };
+        }
+
+        if n_tokens <= 1 {
+            if self.sub7_p1_n1_ok
+                && matches!(act_d, LSI4_DTYPE_BF16 | LSI4_DTYPE_F16)
+                && matches!(out_d, LSI4_DTYPE_BF16 | LSI4_DTYPE_F16)
+                && (out_row_stride % 2) == 0
+            {
+                vk.record_funnel_pass1_sub7_n1(
+                    graph,
+                    self.pipe_p1_sub7_n1.as_deref(),
+                    b_planes,
+                    b_mc_plan,
+                    b_x,
+                    b_scores,
+                    b_y,
+                    self.m,
+                    self.k,
+                    p1_dtypes_pk,
+                    out_row_stride,
+                )?;
+            } else {
+                vk.record_funnel_pass1_n1_with_pipe(
+                    graph,
+                    self.pipe_p1_n1.as_deref(),
+                    b_planes,
+                    b_mc_plan,
+                    b_x,
+                    b_row_scale,
+                    b_bias,
+                    b_scores,
+                    b_y,
+                    self.s2_sig32,
+                    self.s2_exp_flags,
+                    self.tot_sig32,
+                    self.tot_exp_flags,
+                    self.bias_inv_ps_bits,
+                    self.m,
+                    self.k,
+                    p1_dtypes_pk,
+                    false,
+                    out_row_stride,
+                )?;
+            }
+        } else {
+            vk.record_funnel_pass1_batched(
+                graph,
+                b_planes,
+                b_mc_plan,
+                b_x,
+                b_row_scale,
+                b_bias,
+                b_scores,
+                b_y,
+                self.s2_sig32,
+                self.s2_exp_flags,
+                self.tot_sig32,
+                self.tot_exp_flags,
+                self.bias_inv_ps_bits,
+                self.m,
+                n_tokens,
+                self.k,
+                p1_dtypes_pk,
+                false,
+                out_row_stride,
+            )?;
+        }
+        graph.cmd_barrier_compute_rw();
+        vk.record_funnel_pass2_norm_max_with_pipe(
+            graph,
+            self.pipe_p2_norm_max.as_deref(),
+            b_x,
+            b_scores,
+            b_row_err,
+            b_wg_partials,
+            b_wg_counter,
+            b_x_norm,
+            b_max_lb,
+            b_n_surv,
+            self.m,
+            n_tokens,
+            self.k,
+            act_d as u32,
+            0x3F80_0000u32,
+        )?;
+        graph.cmd_barrier_compute_rw();
+        vk.record_funnel_pass2_mark_surv_with_pipe(
+            graph,
+            self.pipe_p2_mark_surv.as_deref(),
+            b_scores,
+            b_row_err,
+            b_x_norm,
+            b_max_lb,
+            b_surv_idx,
+            b_n_surv,
+            self.m,
+            n_tokens,
+            scratch.surv_cap,
+        )?;
+        graph.cmd_barrier_compute_rw();
+        if use_p3_sub7_w16 {
+            vk.record_funnel_pass3_sub7_w16_i64(
+                graph,
+                self.pipe_p3_sub7_w16.as_deref(),
+                b_planes,
+                b_plane_b,
+                b_mc_plan,
+                b_x,
+                b_surv_idx,
+                b_n_surv,
+                b_y,
+                self.m,
+                n_tokens,
+                self.k,
+                scratch.surv_cap,
+                act_d,
+                out_d,
+                self.native_dtype,
+                false,
+                out_row_stride,
+                self.plane_b_byte_len,
+            )
+        } else {
+            vk.record_funnel_pass3_exact_ex_with_pipe(
+                graph,
+                Some(&self.pipe_p3_generic),
+                self.use_fp32_u128,
+                b_planes,
+                b_plane_b,
+                b_mc_plan,
+                b_x,
+                b_surv_idx,
+                b_n_surv,
+                b_row_scale,
+                b_bias,
+                b_y,
+                self.tot_sig32,
+                self.tot_exp_flags,
+                self.m,
+                n_tokens,
+                self.k,
+                scratch.surv_cap,
+                p3_dtypes_pk,
+                self.row_scale_dtype as u32,
+                false,
+                false,
+                out_row_stride,
+                self.plane_b_byte_len,
+            )
+        }
+    }
+}
+
+/// Precompiled zero-parse Vulkan `1.3+` `O(1)` embedding gather handle (`RawPassthrough` or
+/// compressed Version 0.3 swizzled + optional `LPB7` `Plane-B`, `CSR`, `H_64`/`K_16`, companions).
+///
+/// Drop order safety: `exec_ring` and `captured_nodes` are declared BEFORE all GPU buffers.
+pub(super) struct VulkanEmbedPlan {
+    pub(super) exec_ring: Mutex<VulkanCommandGraphRing>,
+    pub(super) captured_nodes: Mutex<Vec<Arc<VulkanCapturedHostNode>>>,
+    pub(super) is_raw_passthrough: bool,
+    pub(super) can_blk64_fast: bool,
+    pub(super) planes_buf: Option<VulkanDeviceBuffer>,
+    pub(super) planes_dmabuf: Option<Arc<VulkanImportedDmabuf>>,
+    pub(super) mc_plan_buf: Option<VulkanDeviceBuffer>,
+    pub(super) tile_dir_buf: Option<VulkanDeviceBuffer>,
+    pub(super) plane_b_host: Option<VulkanMappedHostBuffer>,
+    pub(super) plane_b_rel_off: u64,
+    pub(super) plane_b_byte_len: u32,
+    pub(super) scale_buf: Option<VulkanDeviceBuffer>,
+    pub(super) qzeros_buf: Option<VulkanDeviceBuffer>,
+    pub(super) g_idx_buf: Option<VulkanDeviceBuffer>,
+    pub(super) csr_ro_buf: Option<VulkanDeviceBuffer>,
+    pub(super) csr_col_buf: Option<VulkanDeviceBuffer>,
+    pub(super) csr_val_buf: Option<VulkanDeviceBuffer>,
+    pub(super) bias_buf: Option<VulkanDeviceBuffer>,
+    pub(super) bias_dtype: u8,
+    pub(super) native_dtype: u8,
+    pub(super) tot_sig32: u32,
+    pub(super) tot_exp_flags: u32,
+    pub(super) v_rows: u32,
+    pub(super) k: u32,
+    pub(super) gidx_g16: bool,
+    pub(super) scale_cfg: u32,
+    pub(super) group_size_pk: u32,
+    pub(super) scale_cols: u32,
+    pub(super) transform_kind: u32,
+    pub(super) sign_seed_u64: u64,
+    pub(super) pipe_raw: Option<Arc<VulkanComputePipeline>>,
+    pub(super) pipe_blk64_fast: Option<Arc<VulkanComputePipeline>>,
+    pub(super) pipe_v3: Option<Arc<VulkanComputePipeline>>,
+    pub(super) _dmabuf_cache_guard: ClearDmabufCacheOnDrop,
+}
+
+impl VulkanEmbedPlan {
+    #[inline]
+    pub(super) fn planes_binding(&self) -> (VkBuffer, u64, u64) {
+        if let Some(ref b) = self.planes_buf {
+            VulkanBackend::buf_binding(b)
+        } else {
+            VulkanBackend::dmabuf_binding(self.planes_dmabuf.as_ref().unwrap())
+        }
+    }
+
+    #[inline]
+    pub(super) fn plane_b_binding(&self) -> Option<(VkBuffer, u64, u64)> {
+        let pb = self.plane_b_host.as_ref()?;
+        let (buf, base_off, total_len) = VulkanBackend::mapped_host_binding(pb);
+        let rel = self.plane_b_rel_off;
+        let len = total_len.saturating_sub(rel).max(16);
+        Some((buf, base_off + rel, len))
+    }
+
+    /// Record `O(1)` Vulkan embedding gather directly into an open `VulkanCommandGraph`
+    /// (`0` host syncs — shared by `model_runner`).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn record_into_graph(
+        &self,
+        vk: &VulkanBackend,
+        graph: &mut crate::backends::vulkan::VulkanCommandGraph,
+        b_ids: (VkBuffer, u64, u64),
+        id_d: u8,
+        b_y: (VkBuffer, u64, u64),
+        out_d: u8,
+        n_tokens: u32,
+    ) -> Result<(), String> {
+        self.record_into_graph_chunk(vk, graph, b_ids, id_d, b_y, out_d, n_tokens, 0, 0)
+    }
+
+    /// Record `O(1)` Vulkan embedding gather for row slice `[row_offset .. row_offset + self.v_rows)`
+    /// of a `total_v_rows` multi-chunk vocabulary (`0, 0` for single-chunk).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn record_into_graph_chunk(
+        &self,
+        vk: &VulkanBackend,
+        graph: &mut crate::backends::vulkan::VulkanCommandGraph,
+        b_ids: (VkBuffer, u64, u64),
+        id_d: u8,
+        b_y: (VkBuffer, u64, u64),
+        out_d: u8,
+        n_tokens: u32,
+        row_offset: u32,
+        total_v_rows: u32,
+    ) -> Result<(), String> {
+        let id_is_i64 = u32::from(id_d == crate::common::dtypes::LSI4_DTYPE_I64);
+        let dtypes_packed = (self.native_dtype as u32)
+            | ((out_d as u32) << 8)
+            | ((self.bias_dtype as u32) << 16)
+            | (id_is_i64 << 24);
+        let b_planes = self.planes_binding();
+        if self.is_raw_passthrough {
+            let b_scale = self.scale_buf.as_ref().map(VulkanBackend::buf_binding);
+            let b_qzeros = self.qzeros_buf.as_ref().map(VulkanBackend::buf_binding);
+            let b_g_idx = self.g_idx_buf.as_ref().map(VulkanBackend::buf_binding);
+            let b_bias = self.bias_buf.as_ref().map(VulkanBackend::buf_binding);
+            vk.record_embed_gather_raw_chunk_with_pipe(
+                graph,
+                self.pipe_raw.as_deref(),
+                b_ids,
+                b_planes,
+                b_scale,
+                b_qzeros,
+                b_g_idx,
+                b_bias,
+                b_y,
+                self.v_rows,
+                self.k,
+                n_tokens,
+                dtypes_packed,
+                self.gidx_g16,
+                self.scale_cfg,
+                self.group_size_pk,
+                self.scale_cols,
+                self.tot_sig32,
+                self.tot_exp_flags,
+                self.k,
+                row_offset,
+                total_v_rows,
+            )?;
+        } else if self.can_blk64_fast
+            && out_d == self.native_dtype
+            && (out_d == LSI4_DTYPE_F32 || (self.k & 1) == 0)
+        {
+            let b_mc_plan = VulkanBackend::buf_binding(
+                self.mc_plan_buf
+                    .as_ref()
+                    .ok_or_else(|| "missing mc_plan_buf in VulkanEmbedPlan".to_string())?,
+            );
+            vk.record_embed_gather_block64_fast_chunk(
+                graph,
+                self.pipe_blk64_fast.as_deref(),
+                b_ids,
+                b_planes,
+                b_mc_plan,
+                b_y,
+                self.v_rows,
+                self.k,
+                n_tokens,
+                dtypes_packed,
+                self.k,
+                row_offset,
+                total_v_rows,
+            )?;
+        } else {
+            let b_mc_plan = VulkanBackend::buf_binding(
+                self.mc_plan_buf
+                    .as_ref()
+                    .ok_or_else(|| "missing mc_plan_buf in VulkanEmbedPlan".to_string())?,
+            );
+            let b_tile_dir = self.tile_dir_buf.as_ref().map(VulkanBackend::buf_binding);
+            let b_plane_b = self.plane_b_binding();
+            let b_scale = self.scale_buf.as_ref().map(VulkanBackend::buf_binding);
+            let b_qzeros = self.qzeros_buf.as_ref().map(VulkanBackend::buf_binding);
+            let b_g_idx = self.g_idx_buf.as_ref().map(VulkanBackend::buf_binding);
+            let b_csr_ro = self.csr_ro_buf.as_ref().map(VulkanBackend::buf_binding);
+            let b_csr_ck = self.csr_col_buf.as_ref().map(VulkanBackend::buf_binding);
+            let b_csr_cv = self.csr_val_buf.as_ref().map(VulkanBackend::buf_binding);
+            let b_bias = self.bias_buf.as_ref().map(VulkanBackend::buf_binding);
+            vk.record_embed_gather_v3_chunk_with_pipe(
+                graph,
+                self.pipe_v3.as_deref(),
+                b_ids,
+                b_planes,
+                b_mc_plan,
+                b_tile_dir,
+                b_plane_b,
+                b_scale,
+                b_qzeros,
+                b_g_idx,
+                b_csr_ro,
+                b_csr_ck,
+                b_csr_cv,
+                b_bias,
+                b_y,
+                self.v_rows,
+                self.k,
+                n_tokens,
+                dtypes_packed,
+                self.gidx_g16,
+                self.scale_cfg,
+                self.group_size_pk,
+                self.scale_cols,
+                self.tot_sig32,
+                self.tot_exp_flags,
+                self.k,
+                self.transform_kind,
+                self.sign_seed_u64,
+                self.plane_b_byte_len,
+                row_offset,
+                total_v_rows,
+            )?;
+        }
+        Ok(())
+    }
+}
+
+/// Per-chunk execution plan inside `VulkanMultiChunkLinearPlan` (`DESC_FLAG_IS_MULTI_CHUNK_PLANES` / `L3MC`).
+pub(super) enum VulkanLinearChunkItem {
+    Funnel(Arc<VulkanFunnelPlan>),
+    Linear(Arc<VulkanLinearPlan>),
+}
+
+/// Precompiled multi-chunk (`L3MC`) Vulkan `1.3+` linear / `ExactFunnel` plan produced under
+/// `--mem-max` streaming quantization (`0` `vkCmdFillBuffer`, `0` host syncs, graph-replayable).
+///
+/// Drop order safety: `exec_ring` and `captured_nodes` are declared BEFORE chunk plans and scratch buffers.
+pub(super) struct VulkanMultiChunkLinearPlan {
+    pub(super) exec_ring: Mutex<VulkanCommandGraphRing>,
+    pub(super) captured_nodes: Mutex<Vec<Arc<VulkanCapturedHostNode>>>,
+    pub(super) unaligned_tmp: Mutex<Option<(usize, VulkanDeviceBuffer)>>,
+    pub(super) chunks: Vec<(u32, u32, VulkanLinearChunkItem)>,
+    pub(super) m_total: u32,
+    pub(super) k: u32,
+    pub(super) _dmabuf_cache_guard: ClearDmabufCacheOnDrop,
+}
+
+impl VulkanMultiChunkLinearPlan {
+    /// Record all row chunks `[row_off .. row_off + chunk_rows)` into `graph` (`0` host syncs).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn record_into_graph(
+        &self,
+        vk: &VulkanBackend,
+        graph: &mut crate::backends::vulkan::VulkanCommandGraph,
+        b_x: (VkBuffer, u64, u64),
+        b_y: (VkBuffer, u64, u64),
+        act_d: u8,
+        out_d: u8,
+        n_tokens: u32,
+    ) -> Result<(), String> {
+        let out_eb = dtype_byte_len(out_d, 1);
+        let align = vk
+            .caps()
+            .min_storage_buffer_offset_alignment
+            .max(4);
+        let total_row_pitch = (self.m_total as usize) * out_eb;
+
+        for &(row_off, chunk_rows, ref item) in &self.chunks {
+            let row_byte_off = (row_off as u64) * (out_eb as u64);
+            let chunk_row_bytes = (chunk_rows as usize) * out_eb;
+            let dst_off = b_y.1 + row_byte_off;
+            if (dst_off % align) == 0 {
+                let b_y_chunk = (b_y.0, dst_off, b_y.2.saturating_sub(row_byte_off).max(16));
+                match item {
+                    VulkanLinearChunkItem::Funnel(vkf) => {
+                        vkf.record_into_graph_strided(
+                            vk,
+                            graph,
+                            b_x,
+                            b_y_chunk,
+                            act_d,
+                            out_d,
+                            n_tokens,
+                            self.m_total,
+                        )?;
+                    }
+                    VulkanLinearChunkItem::Linear(vkl) => {
+                        vkl.record_dispatch_strided(
+                            vk,
+                            graph,
+                            b_x,
+                            b_y_chunk,
+                            act_d,
+                            out_d,
+                            n_tokens,
+                            self.m_total,
+                        )?;
+                    }
+                }
+            } else {
+                let need_tmp = ((n_tokens as usize) * chunk_row_bytes).max(16);
+                let mut tmp_guard = self.unaligned_tmp.lock().unwrap();
+                let rebuild = tmp_guard.as_ref().is_none_or(|(cap, _)| *cap < need_tmp);
+                if rebuild {
+                    let b = vk.create_rw_zero_buf("vk_mc_chunk_tmp", need_tmp)?;
+                    *tmp_guard = Some((need_tmp, b));
+                }
+                let b_tmp = VulkanBackend::buf_binding(&tmp_guard.as_ref().unwrap().1);
+                match item {
+                    VulkanLinearChunkItem::Funnel(vkf) => {
+                        vkf.record_into_graph_strided(
+                            vk, graph, b_x, b_tmp, act_d, out_d, n_tokens, chunk_rows,
+                        )?;
+                    }
+                    VulkanLinearChunkItem::Linear(vkl) => {
+                        vkl.record_dispatch_strided(
+                            vk, graph, b_x, b_tmp, act_d, out_d, n_tokens, chunk_rows,
+                        )?;
+                    }
+                }
+                graph.cmd_barrier_compute_to_transfer();
+                let mut regions = Vec::with_capacity(n_tokens as usize);
+                for tok in 0..(n_tokens as usize) {
+                    regions.push(crate::backends::vulkan::loader::VkBufferCopy {
+                        src_offset: b_tmp.1 + (tok * chunk_row_bytes) as u64,
+                        dst_offset: b_y.1 + (tok * total_row_pitch) as u64 + row_byte_off,
+                        size: chunk_row_bytes as u64,
+                    });
+                }
+                graph.cmd_copy_buffer_regions(b_tmp.0, b_y.0, &regions);
+                graph.cmd_barrier_transfer_to_compute();
+            }
+        }
+        Ok(())
+    }
+
+    /// Record tied `O(1)` embedding gather across all row chunks of `self` (`0` duplicate VRAM uploads).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn record_tied_embed_into_graph(
+        &self,
+        vk: &VulkanBackend,
+        graph: &mut crate::backends::vulkan::VulkanCommandGraph,
+        b_ids: (VkBuffer, u64, u64),
+        id_d: u8,
+        b_y: (VkBuffer, u64, u64),
+        out_d: u8,
+        n_tokens: u32,
+    ) -> Result<(), String> {
+        let id_is_i64 = u32::from(id_d == crate::common::dtypes::LSI4_DTYPE_I64);
+        for &(row_off, _chunk_rows, ref item) in &self.chunks {
+            match item {
+                VulkanLinearChunkItem::Funnel(vkf) => {
+                    let (tot_sig32, tot_exp_flags) =
+                        crate::codec::gpu_execution_metadata::encode_runtime_int_post_scale_sig32(
+                            vkf.tensor_scale_s2,
+                            vkf.post_scale_f32,
+                        );
+                    let dtypes_packed = (vkf.native_dtype as u32)
+                        | ((out_d as u32) << 8)
+                        | ((vkf.bias_dtype as u32) << 16)
+                        | (id_is_i64 << 24);
+                    vk.record_embed_gather_v3_chunk(
+                        graph,
+                        b_ids,
+                        vkf.planes_binding(),
+                        VulkanBackend::buf_binding(&vkf.mc_plan_buf),
+                        None,
+                        Some(vkf.plane_b_binding()),
+                        vkf.row_scale_buf.as_ref().map(VulkanBackend::buf_binding),
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        vkf.bias_buf.as_ref().map(VulkanBackend::buf_binding),
+                        b_y,
+                        vkf.m,
+                        vkf.k,
+                        n_tokens,
+                        dtypes_packed,
+                        false,
+                        0,
+                        0,
+                        0,
+                        tot_sig32,
+                        tot_exp_flags,
+                        vkf.k,
+                        0,
+                        0,
+                        vkf.plane_b_byte_len,
+                        row_off,
+                        self.m_total,
+                    )?;
+                }
+                VulkanLinearChunkItem::Linear(vkl) => {
+                    let (tot_sig32, tot_exp_flags) =
+                        crate::codec::gpu_execution_metadata::encode_runtime_int_post_scale_sig32(
+                            vkl.tensor_scale_s2,
+                            vkl.post_scale_f32,
+                        );
+                    let dtypes_packed = (vkl.native_dtype as u32)
+                        | ((out_d as u32) << 8)
+                        | ((vkl.bias_dtype as u32) << 16)
+                        | (id_is_i64 << 24);
+                    if matches!(vkl.family, VulkanLinearFamily::RawPassthrough) {
+                        vk.record_embed_gather_raw_chunk(
+                            graph,
+                            b_ids,
+                            vkl.planes_binding(),
+                            vkl.scale_buf.as_ref().map(VulkanBackend::buf_binding),
+                            vkl.qzeros_buf.as_ref().map(VulkanBackend::buf_binding),
+                            vkl.g_idx_buf.as_ref().map(VulkanBackend::buf_binding),
+                            vkl.bias_buf.as_ref().map(VulkanBackend::buf_binding),
+                            b_y,
+                            vkl.m,
+                            vkl.k,
+                            n_tokens,
+                            dtypes_packed,
+                            vkl.gidx_g16,
+                            vkl.scale_cfg,
+                            vkl.group_size_pk,
+                            vkl.scale_cols,
+                            tot_sig32,
+                            tot_exp_flags,
+                            vkl.k,
+                            row_off,
+                            self.m_total,
+                        )?;
+                    } else {
+                        let mc = VulkanBackend::buf_binding(
+                            vkl.mc_plan_buf
+                                .as_ref()
+                                .ok_or_else(|| "missing mc_plan_buf on tied VulkanLinear".to_string())?,
+                        );
+                        vk.record_embed_gather_v3_chunk(
+                            graph,
+                            b_ids,
+                            vkl.planes_binding(),
+                            mc,
+                            vkl.tile_dir_buf.as_ref().map(VulkanBackend::buf_binding),
+                            vkl.plane_b_binding(),
+                            vkl.scale_buf.as_ref().map(VulkanBackend::buf_binding),
+                            vkl.qzeros_buf.as_ref().map(VulkanBackend::buf_binding),
+                            vkl.g_idx_buf.as_ref().map(VulkanBackend::buf_binding),
+                            vkl.csr_ro_buf.as_ref().map(VulkanBackend::buf_binding),
+                            vkl.csr_col_buf.as_ref().map(VulkanBackend::buf_binding),
+                            vkl.csr_val_buf.as_ref().map(VulkanBackend::buf_binding),
+                            vkl.bias_buf.as_ref().map(VulkanBackend::buf_binding),
+                            b_y,
+                            vkl.m,
+                            vkl.k,
+                            n_tokens,
+                            dtypes_packed,
+                            vkl.gidx_g16,
+                            vkl.scale_cfg,
+                            vkl.group_size_pk,
+                            vkl.scale_cols,
+                            tot_sig32,
+                            tot_exp_flags,
+                            vkl.k,
+                            vkl.transform_kind,
+                            vkl.sign_seed_u64,
+                            vkl.plane_b_byte_len,
+                            row_off,
+                            self.m_total,
+                        )?;
+                    }
+                }
+            }
+            vk.telemetry_embed_gpu_launches
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        Ok(())
+    }
+}
+
+/// Precompiled multi-chunk (`L3MC`) Vulkan `1.3+` `O(1)` embedding gather plan.
+///
+/// Drop order safety: `exec_ring` and `captured_nodes` are declared BEFORE chunk plans.
+pub(super) struct VulkanMultiChunkEmbedPlan {
+    pub(super) exec_ring: Mutex<VulkanCommandGraphRing>,
+    pub(super) captured_nodes: Mutex<Vec<Arc<VulkanCapturedHostNode>>>,
+    pub(super) chunks: Vec<(u32, Arc<VulkanEmbedPlan>)>,
+    pub(super) total_v_rows: u32,
+    pub(super) k: u32,
+    pub(super) _dmabuf_cache_guard: ClearDmabufCacheOnDrop,
+}
+
+impl VulkanMultiChunkEmbedPlan {
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn record_into_graph(
+        &self,
+        vk: &VulkanBackend,
+        graph: &mut crate::backends::vulkan::VulkanCommandGraph,
+        b_ids: (VkBuffer, u64, u64),
+        id_d: u8,
+        b_y: (VkBuffer, u64, u64),
+        out_d: u8,
+        n_tokens: u32,
+    ) -> Result<(), String> {
+        for &(row_off, ref cplan) in &self.chunks {
+            cplan.record_into_graph_chunk(
+                vk,
+                graph,
+                b_ids,
+                id_d,
+                b_y,
+                out_d,
+                n_tokens,
+                row_off,
+                self.total_v_rows,
+            )?;
+        }
+        Ok(())
+    }
+}
+
+pub(super) enum PrecompiledLinearFast {
+    VulkanLinear(Arc<VulkanLinearPlan>),
+    ExactFunnelVulkan(Arc<VulkanFunnelPlan>),
+    VulkanMultiChunk(Arc<VulkanMultiChunkLinearPlan>),
+    MatrixCoreSingle {
+        planes_dev: *const c_void,
+        mc_plan_dev: *const c_void,
+        perm_k_dev: *const c_void,
+        sign_mask_dev: *const c_void,
+        sign_seed_u64: u64,
+        transform_kind: u32,
+        needs_nat: bool,
+        needs_h64: bool,
+        nat_views: u8,
+        h64_views: u8,
+        needs_x_h64_f32: bool,
+        bias_dev: *const c_void,
+        bias_dtype: u8,
+        tensor_scale_s2: f32,
+        post_scale_f32: f32,
+        m: u32,
+        k: u32,
+        bh7_bit: u32,
+        fused_gemv_mode: Option<u8>,
+        _keep_v3: Option<Arc<V3HipPlan>>,
+        _keep_raw: Option<Arc<RawMcHipPlan>>,
+        _keep_w: Option<HipBuffer<u8>>,
+        _keep_bias: Option<HipBuffer<u8>>,
+    },
+    MatrixCoreMultiChunk {
+        chunks: Vec<(usize, usize, *const c_void, Option<HipBuffer<u8>>, Arc<V3HipPlan>)>,
+        sign_mask_dev: *const c_void,
+        sign_seed_u64: u64,
+        transform_kind: u32,
+        any_nat: bool,
+        any_h64: bool,
+        union_nat_views: u8,
+        union_h64_views: u8,
+        any_xh64: bool,
+        bias_dev: *const c_void,
+        bias_dtype: u8,
+        tensor_scale_s2: f32,
+        post_scale_f32: f32,
+        m_total: usize,
+        k: usize,
+        bh7_bit: u32,
+        _keep_bias: Option<HipBuffer<u8>>,
+    },
+    ExactFunnelHip {
+        chunks: Vec<(usize, usize, *const c_void, Option<HipBuffer<u8>>, Arc<V3HipPlan>)>,
+        bias_dev: *const c_void,
+        bias_dtype: u8,
+        m_total: usize,
+        k: usize,
+        _keep_bias: Option<HipBuffer<u8>>,
+    },
+    NativeFloatHipBlasLt {
+        w_dev: *const c_void,
+        bias_dev: *const c_void,
+        bias_dtype: u8,
+        post_scale_f32: f32,
+        native_dtype: u8,
+        m: usize,
+        k: usize,
+        _keep_w: Option<HipBuffer<u8>>,
+        _keep_bias: Option<HipBuffer<u8>>,
+    },
+    Fallback,
+}
+
+unsafe impl Send for PrecompiledLinearFast {}
+unsafe impl Sync for PrecompiledLinearFast {}
+
+/// Precompiled zero-parse linear and two-plane `ExactFunnel` execution handle created via
+/// `Lsi4Runtime::create_linear_plan` (`lsi4_linear_plan_create`) and executed per token via
+/// `Lsi4Runtime::exec_linear_plan` or `Lsi4Runtime::exec_lm_head_funnel_plan`.
+///
+/// Lifetime exactness: Owns `hip_api: Option<Arc<HipApi>>` independently of `Lsi4Runtime`; if any GPU
+/// kernel was launched on this plan (`gpu_launched == true`), `Drop` calls `hipDeviceSynchronize`
+/// before releasing owned `HipBuffer` allocations, making destruction safe even while a non-blocking
+/// HIP stream is running or after `lsi4_runtime_destroy(ctx)`.
+///
+/// Used by: `Lsi4Runtime::{create_linear_plan, exec_linear_plan, exec_lm_head_funnel_plan}`,
+/// `Lsi4ModelHandle`, and C/Python `Lsi4Linear` / `Lsi4VllmLinearMethod` layers.
+/// Calls: `HipApi::device_synchronize` on `Drop`.
+pub struct Lsi4LinearPlan {
+    pub(super) desc: TensorRuntimeDesc,
+    pub(super) planes_ptr: *const c_void,
+    pub(super) planes_len: usize,
+    pub(super) aux_copy: Option<Lsi4AuxTensors>,
+    pub(super) resolved_aux: ResolvedAux,
+    pub(super) host_funnel: Option<PreboundHostFunnel>,
+    pub(super) mem_flags: u32,
+    pub(super) sibling_tag: u32,
+    pub(super) fast: PrecompiledLinearFast,
+    pub(super) hip_api: Option<Arc<HipApi>>,
+    pub(super) gpu_launched: std::sync::atomic::AtomicBool,
+    pub(super) _keepalive: Option<Arc<dyn std::any::Any + Send + Sync>>,
+    pub(super) _resident_guards: Vec<ResidentWeightGuard>,
+}
+
+unsafe impl Send for Lsi4LinearPlan {}
+unsafe impl Sync for Lsi4LinearPlan {}
+
+impl Lsi4LinearPlan {
+    #[inline]
+    pub(super) fn vk_linear_plan(&self) -> Option<&VulkanLinearPlan> {
+        match &self.fast {
+            PrecompiledLinearFast::VulkanLinear(p) => Some(p),
+            _ => None,
+        }
+    }
+}
+
+#[cfg(test)]
+impl Lsi4LinearPlan {
+    pub(crate) fn is_exact_funnel_vulkan(&self) -> bool {
+        matches!(self.fast, PrecompiledLinearFast::ExactFunnelVulkan(_))
+    }
+
+    pub(crate) fn is_vulkan_linear(&self) -> bool {
+        matches!(self.fast, PrecompiledLinearFast::VulkanLinear(_))
+    }
+
+    pub(crate) fn is_vulkan_prequant_int(&self) -> bool {
+        matches!(
+            &self.fast,
+            PrecompiledLinearFast::VulkanLinear(p)
+                if matches!(p.family, VulkanLinearFamily::PrequantInt)
+        )
+    }
+
+    pub(crate) fn vk_uses_zero_copy_dmabuf_only(&self) -> bool {
+        match &self.fast {
+            PrecompiledLinearFast::ExactFunnelVulkan(p) => {
+                p.planes_dmabuf.is_some() && p.planes_buf.is_none()
+            }
+            PrecompiledLinearFast::VulkanLinear(p) => {
+                p.planes_dmabuf.is_some() && p.planes_buf.is_none()
+            }
+            _ => false,
+        }
+    }
+}
+
+impl Drop for Lsi4LinearPlan {
+    /// Synchronize the active HIP device if any asynchronous GPU kernel was launched through `self`
+    /// before releasing prebound `HipBuffer` allocations.
+    ///
+    /// Used by: Rust `Drop` glue when an `Lsi4LinearPlan` is destroyed (including `lsi4_linear_plan_destroy`).
+    /// Calls: `AtomicBool::load` and `HipDriverApi::device_synchronize`.
+    fn drop(&mut self) {
+        if self.gpu_launched.load(std::sync::atomic::Ordering::Relaxed) {
+            if let Some(ref api) = self.hip_api {
+                unsafe {
+                    let _ = (api.device_synchronize)();
+                }
+            }
+        }
+    }
+}
+
+/// Fast-path GPU dispatch variant bound once inside `Lsi4EmbedPlan` at `create_embed_plan` time.
+///
+/// Used by: `Lsi4Runtime::create_embed_plan` and `Lsi4Runtime::exec_embed_plan`.
+/// Calls: None.
+pub(super) enum PrecompiledEmbedFast {
+    VulkanEmbed(Arc<VulkanEmbedPlan>),
+    VulkanMultiChunkEmbed(Arc<VulkanMultiChunkEmbedPlan>),
+    RawPassthroughHip {
+        raw_dev: *const c_void,
+        v_rows: u32,
+        k: u32,
+        native_dtype: u8,
+        sign_seed_u64: u64,
+        tensor_scale_s2: f32,
+        post_scale_f32: f32,
+        _keep_w: Option<HipBuffer<u8>>,
+    },
+    V3CompressedSingleHip {
+        planes_dev: *const c_void,
+        plan_desc_dev: *const c_void,
+        sign_mask_dev: *const c_void,
+        v_rows: u32,
+        k: u32,
+        native_dtype: u8,
+        sign_seed_u64: u64,
+        tensor_scale_s2: f32,
+        post_scale_f32: f32,
+        _keep_v3: Arc<V3HipPlan>,
+        _keep_w: Option<HipBuffer<u8>>,
+    },
+    V3CompressedMultiChunkHip {
+        chunks: Vec<(usize, usize, *const c_void, Option<HipBuffer<u8>>, Arc<V3HipPlan>)>,
+        k: usize,
+        native_dtype: u8,
+        sign_seed_u64: u64,
+        tensor_scale_s2: f32,
+        post_scale_f32: f32,
+    },
+    Fallback,
+}
+
+unsafe impl Send for PrecompiledEmbedFast {}
+unsafe impl Sync for PrecompiledEmbedFast {}
+
+/// Precompiled zero-parse vocabulary embedding-gather handle created via `Lsi4Runtime::create_embed_plan`
+/// (`lsi4_embed_plan_create`) and executed per step via `Lsi4Runtime::exec_embed_plan` (`lsi4_exec_embed_plan`).
+///
+/// Lifetime exactness: Owns `hip_api: Option<Arc<HipApi>>` independently of `Lsi4Runtime`; if any GPU
+/// kernel was launched on this plan (`gpu_launched == true`), `Drop` calls `hipDeviceSynchronize`
+/// before freeing owned `HipBuffer` allocations, making destruction safe while a stream is running or
+/// after `lsi4_runtime_destroy(ctx)`.
+///
+/// Used by: `Lsi4Runtime::{create_embed_plan, exec_embed_plan}`, `Lsi4ModelHandle`, and C/Python
+/// `Lsi4Embedding` layers.
+/// Calls: `HipApi::device_synchronize` on `Drop`.
+pub struct Lsi4EmbedPlan {
+    pub(super) desc: TensorRuntimeDesc,
+    pub(super) planes_ptr: *const c_void,
+    pub(super) planes_len: usize,
+    pub(super) aux_copy: Option<Lsi4AuxTensors>,
+    pub(super) resolved_aux: ResolvedAux,
+    pub(super) mem_flags: u32,
+    pub(super) fast: PrecompiledEmbedFast,
+    pub(super) hip_api: Option<Arc<HipApi>>,
+    pub(super) gpu_launched: std::sync::atomic::AtomicBool,
+    pub(super) _keepalive: Option<Arc<dyn std::any::Any + Send + Sync>>,
+}
+
+unsafe impl Send for Lsi4EmbedPlan {}
+unsafe impl Sync for Lsi4EmbedPlan {}
+
+#[cfg(test)]
+impl Lsi4EmbedPlan {
+    pub(crate) fn is_vulkan_embed(&self) -> bool {
+        matches!(self.fast, PrecompiledEmbedFast::VulkanEmbed(_))
+    }
+
+    pub(crate) fn vk_uses_zero_copy_dmabuf_only(&self) -> bool {
+        match &self.fast {
+            PrecompiledEmbedFast::VulkanEmbed(p) => {
+                p.planes_dmabuf.is_some() && p.planes_buf.is_none()
+            }
+            _ => false,
+        }
+    }
+}
+
+impl Drop for Lsi4EmbedPlan {
+    /// Synchronize the active HIP device if any asynchronous GPU embedding gather was launched through
+    /// `self` before releasing prebound `HipBuffer` allocations.
+    ///
+    /// Used by: Rust `Drop` glue when an `Lsi4EmbedPlan` is destroyed (including `lsi4_embed_plan_destroy`).
+    /// Calls: `AtomicBool::load` and `HipDriverApi::device_synchronize`.
+    fn drop(&mut self) {
+        if self.gpu_launched.load(std::sync::atomic::Ordering::Relaxed) {
+            if let Some(ref api) = self.hip_api {
+                unsafe {
+                    let _ = (api.device_synchronize)();
+                }
+            }
+        }
+    }
+}
+
+/// Core multi-backend execution context (`CPU AVX-512` / `AMD HIP` / `Vulkan`) managing hardware
+/// handles, bounded `VRAM`/host-memory budgets, and thread-safe compiled plan caches.
+///
+/// Used by: All `crate::runtime` executors, `Lsi4ModelHandle`, `liblsi4.so` C-ABI callers, and tests.
+/// Calls: `HipBackend`, `VulkanBackend`, `CpuCaps`, and `crate::runtime` plan/execution methods.
+pub struct Lsi4Runtime {
+    pub opts: Lsi4RuntimeOpts,
+    pub effective_disabled_mask: u32,
+    pub vram_budget_bytes: u64,
+    pub mem_budget_bytes: u64,
+    pub cpu_caps: CpuCaps,
+    pub hip: Option<HipBackend>,
+    pub vulkan: Option<VulkanBackend>,
+    pub active_backend: u8,
+    pub(super) resident_bytes: Mutex<u64>,
+    pub(super) gpu_cache: Mutex<HashMap<GpuWeightKey, Arc<CachedGpuWeight>>>,
+    pub(super) v3_hip_cache: Mutex<HashMap<V3PlanKey, Arc<V3HipPlan>>>,
+    pub(super) raw_mc_cache: Mutex<HashMap<RawMcPlanKey, Arc<RawMcHipPlan>>>,
+    pub(super) sibling_group_reqs: Mutex<HashMap<(u32, u32), [Option<SiblingSlotReq>; 16]>>,
+    pub(super) perm_k_cache: Mutex<HashMap<Vec<u32>, Arc<HipBuffer<u32>>>>,
+    pub(super) scalar_f64_cache: Mutex<HashMap<(usize, u8, u32, u32, u64, u64), f64>>,
+    pub(super) hdr24_cache: Mutex<HashMap<(usize, usize), [u8; 24]>>,
+    pub(super) mc_dir_cache: Mutex<HashMap<(usize, usize), Vec<(usize, usize, usize)>>>,
+    pub(super) compressed_host_bytes: Mutex<u64>,
+    pub(super) compressed_host_cache:
+        Mutex<HashMap<(usize, usize, u32, u32, u8, u64), Arc<Vec<u8>>>>,
+    pub(super) plan_meta_slab: Mutex<Option<(Arc<HipBuffer<u8>>, usize)>>,
+    pub(super) telemetry_exec_meta_in_place_binds: std::sync::atomic::AtomicU64,
+}
+
+/// Infer exact group or block size from `(dim_len, n_groups)` when `dim_len` is padded or unaligned
+/// to `16`-column sub-blocks (for example `k = 4304` with `34` `GPTQ` groups -> `128`).
+fn infer_group_size_from_counts(dim_len: usize, n_groups: usize) -> usize {
+    if n_groups <= 1 {
+        return dim_len.max(1);
+    }
+    if dim_len % n_groups == 0 && ((dim_len / n_groups) % 16) == 0 {
+        return dim_len / n_groups;
+    }
+    for cand in [16usize, 32, 64, 128, 256, 512, 1024] {
+        if dim_len.div_ceil(cand) == n_groups {
+            return cand;
+        }
+    }
+    if dim_len % n_groups == 0 {
+        return dim_len / n_groups;
+    }
+    let raw_ceil = dim_len.div_ceil(n_groups);
+    let aligned16 = (raw_ceil + 15) & !15usize;
+    if aligned16 > 0 && dim_len.div_ceil(aligned16) == n_groups {
+        return aligned16;
+    }
+    raw_ceil.max(1)
+}
+
+impl Lsi4Runtime {
+    /// Initialize a multi-backend `Lsi4Runtime` from optional `Lsi4RuntimeOpts` (`32` bytes).
+    ///
+    /// Automatically raises `RLIMIT_NOFILE >= 4096` once per process, validates `Lsi4RuntimeOpts.size_bytes`,
+    /// resolves `effective_disabled_dtypes_mask`, probes `CpuCaps`, initializes `HipBackend` and/or
+    /// `VulkanBackend` according to `backend_pref` and `LSI4_BACKEND` (`HIP -> Vulkan -> CPU` under
+    /// `LSI4_BACKEND_AUTO`), and computes `VRAM` and host-memory budgets.
+    ///
+    /// Used by: `Lsi4ModelHandle::open`, `lsi4_runtime_create`, and Rust integration tests.
+    /// Calls: `ensure_process_rlimit_nofile_once`, `effective_disabled_dtypes_mask`, `CpuCaps::detect`,
+    /// `HipBackend::new`, `VulkanBackend::new`, `detect_vram_max_bytes`, and `detect_mem_max_bytes`.
+    pub fn new(opts_in: Option<&Lsi4RuntimeOpts>) -> Result<Self, String> {
+        ensure_process_rlimit_nofile_once();
+        let opts = opts_in.copied().unwrap_or_default();
+        if opts.size_bytes != 0 && opts.size_bytes != size_of::<Lsi4RuntimeOpts>() as u32 {
+            return Err(format!(
+                "Lsi4RuntimeOpts.size_bytes mismatch: got {}, expected {}",
+                opts.size_bytes,
+                size_of::<Lsi4RuntimeOpts>()
+            ));
+        }
+
+        let effective_disabled_mask =
+            effective_disabled_dtypes_mask(opts.disabled_dtypes_mask, opts.honor_env != 0);
+        let cpu_caps = CpuCaps::detect();
+
+        let env_backend = std::env::var("LSI4_BACKEND")
+            .ok()
+            .map(|s| match s.trim().to_ascii_lowercase().as_str() {
+                "cpu" => LSI4_BACKEND_CPU,
+                "hip" => LSI4_BACKEND_HIP,
+                "vulkan" | "vk" => LSI4_BACKEND_VULKAN,
+                _ => LSI4_BACKEND_AUTO,
+            })
+            .unwrap_or(LSI4_BACKEND_AUTO);
+
+        let pref = if opts.backend_pref != LSI4_BACKEND_AUTO {
+            opts.backend_pref
+        } else {
+            env_backend
+        };
+
+        let mut hip = None;
+        let mut vulkan = None;
+
+        if pref == LSI4_BACKEND_HIP || pref == LSI4_BACKEND_AUTO {
+            match HipBackend::new() {
+                Ok(h) => hip = Some(h),
+                Err(e) => {
+                    if pref == LSI4_BACKEND_HIP {
+                        return Err(format!("requested HIP backend unavailable: {}", e));
+                    }
+                }
+            }
+        }
+        if (pref == LSI4_BACKEND_VULKAN) || (pref == LSI4_BACKEND_AUTO && hip.is_none()) {
+            match VulkanBackend::new() {
+                Ok(v) => vulkan = Some(v),
+                Err(e) => {
+                    if pref == LSI4_BACKEND_VULKAN {
+                        return Err(format!("requested Vulkan backend unavailable: {}", e));
+                    }
+                }
+            }
+        }
+
+        let active_backend = if pref == LSI4_BACKEND_CPU {
+            LSI4_BACKEND_CPU
+        } else if hip.is_some() {
+            LSI4_BACKEND_HIP
+        } else if vulkan.is_some() {
+            LSI4_BACKEND_VULKAN
+        } else {
+            LSI4_BACKEND_CPU
+        };
+
+        let vram_budget_bytes =
+            detect_vram_max_bytes(opts.vram_max_bytes, hip.as_ref(), vulkan.as_ref());
+        let mem_budget_bytes = detect_mem_max_bytes(opts.mem_max_bytes);
+        let plan_meta_slab = if let Some(ref h) = hip {
+            let init_slab = HipBuffer::alloc(h, 524_288).ok().map(|b| (Arc::new(b), 0usize));
+            h.reset_telemetry();
+            init_slab
+        } else {
+            None
+        };
+
+        Ok(Self {
+            opts,
+            effective_disabled_mask,
+            vram_budget_bytes,
+            mem_budget_bytes,
+            cpu_caps,
+            hip,
+            vulkan,
+            active_backend,
+            resident_bytes: Mutex::new(0),
+            gpu_cache: Mutex::new(HashMap::new()),
+            v3_hip_cache: Mutex::new(HashMap::new()),
+            raw_mc_cache: Mutex::new(HashMap::new()),
+            sibling_group_reqs: Mutex::new(HashMap::new()),
+            perm_k_cache: Mutex::new(HashMap::new()),
+            scalar_f64_cache: Mutex::new(HashMap::new()),
+            hdr24_cache: Mutex::new(HashMap::new()),
+            mc_dir_cache: Mutex::new(HashMap::new()),
+            compressed_host_bytes: Mutex::new(0),
+            compressed_host_cache: Mutex::new(HashMap::new()),
+            plan_meta_slab: Mutex::new(plan_meta_slab),
+            telemetry_exec_meta_in_place_binds: std::sync::atomic::AtomicU64::new(0),
+        })
+    }
+
+    /// Zero all atomic GPU kernel-launch and synchronization telemetry counters on the active GPU backend.
+    ///
+    /// Used by: `lsi4_runtime_reset_telemetry` and telemetry parity tests.
+    /// Calls: `HipBackend::reset_telemetry` and `VulkanBackend::reset_telemetry`.
+    pub fn reset_telemetry(&self) {
+        self.telemetry_exec_meta_in_place_binds
+            .store(0, std::sync::atomic::Ordering::Relaxed);
+        if let Some(ref hip) = self.hip {
+            hip.reset_telemetry();
+        }
+        if let Some(ref vk) = self.vulkan {
+            vk.reset_telemetry();
+        }
+    }
+
+    /// Snapshot all atomic GPU kernel-launch and synchronization telemetry counters into `Lsi4RuntimeTelemetry`.
+    ///
+    /// Used by: `lsi4_runtime_get_telemetry` and telemetry parity tests.
+    /// Calls: `AtomicU64::load` and `VulkanBackend::telemetry_stream_sync_calls`.
+    pub fn get_telemetry(&self) -> Lsi4RuntimeTelemetry {
+        use std::sync::atomic::Ordering::Relaxed;
+        if self.active_backend == LSI4_BACKEND_VULKAN {
+            let Some(ref vk) = self.vulkan else {
+                return Lsi4RuntimeTelemetry::default();
+            };
+            return Lsi4RuntimeTelemetry {
+                matrix_core_launches: vk.telemetry_matrix_core_launches.load(Relaxed),
+                h64_act_quant_launches: vk.telemetry_h64_act_quant_launches.load(Relaxed),
+                act_cache_hits: vk.telemetry_act_cache_hits.load(Relaxed),
+                embed_gpu_launches: vk.telemetry_embed_gpu_launches.load(Relaxed),
+                hipblaslt_float_launches: 0,
+                scratch_unpack_launches: 0,
+                stream_sync_calls: vk.telemetry_stream_sync_calls(),
+            };
+        }
+        let Some(ref hip) = self.hip else {
+            return Lsi4RuntimeTelemetry::default();
+        };
+        Lsi4RuntimeTelemetry {
+            matrix_core_launches: hip.telemetry_matrix_core_launches.load(Relaxed),
+            h64_act_quant_launches: hip.telemetry_h64_act_quant_launches.load(Relaxed),
+            act_cache_hits: hip.telemetry_act_cache_hits.load(Relaxed),
+            embed_gpu_launches: hip.telemetry_embed_gpu_launches.load(Relaxed),
+            hipblaslt_float_launches: hip.telemetry_hipblaslt_float_launches.load(Relaxed),
+            scratch_unpack_launches: hip.telemetry_scratch_unpack_launches.load(Relaxed),
+            stream_sync_calls: hip.telemetry_stream_sync_calls.load(Relaxed),
+        }
+    }
+
+    /// Return the cumulative count of non-null `HipBackend::classify_pointer` (`hipPointerGetAttributes`)
+    /// driver queries on the active HIP backend since initialization or `Self::reset_telemetry`.
+    ///
+    /// Used by: Telemetry integration tests verifying `LSI4_MEM_HIP_DATA_HOST_DESC` and cached plans.
+    /// Calls: `HipBackend::pointer_query_calls`.
+    #[inline]
+    pub fn pointer_query_calls(&self) -> u64 {
+        self.hip
+            .as_ref()
+            .map(|h| h.pointer_query_calls())
+            .unwrap_or(0)
+    }
+
+    /// Return the cumulative count of `hipMalloc` driver allocations since initialization or `Self::reset_telemetry`.
+    ///
+    /// Used by: Zero-allocation parity and C-ABI telemetry tests (`engine/tests/`).
+    /// Calls: `HipBackend::hip_malloc_calls`.
+    #[inline]
+    pub fn hip_malloc_calls(&self) -> u64 {
+        self.hip
+            .as_ref()
+            .map(|h| h.hip_malloc_calls())
+            .unwrap_or(0)
+    }
+
+    /// Return the cumulative byte volume downloaded from GPU VRAM to host (`D2H`) since initialization
+    /// or `Self::reset_telemetry`.
+    ///
+    /// Used by: Zero-`D2H` plan-binding and MoE parity tests (`engine/tests/`).
+    /// Calls: `HipBackend::d2h_transfer_bytes`.
+    #[inline]
+    pub fn d2h_transfer_bytes(&self) -> u64 {
+        self.hip
+            .as_ref()
+            .map(|h| h.d2h_transfer_bytes())
+            .unwrap_or(0)
+    }
+
+    /// Return the cumulative count of `V3HipPlan` binds resolved directly from `PLANE_ID_GPU_EXEC_META`.
+    ///
+    /// Used by: In-place `PLANE_ID_GPU_EXEC_META` plan-binding parity tests (`engine/tests/`).
+    /// Calls: `AtomicU64::load`.
+    #[inline]
+    pub fn exec_meta_in_place_binds(&self) -> u64 {
+        self.telemetry_exec_meta_in_place_binds
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Sub-allocate a `256`-byte-aligned slice inside `self.plan_meta_slab` (`0` per-tensor `hipMalloc` calls
+    /// while the `512 KiB` slab page has remaining capacity).
+    ///
+    /// Used by: `Lsi4Runtime::try_get_or_build_v3_hip_plan_inner` and `Lsi4Runtime::try_bind_v3_hip_plan_from_exec_meta`.
+    /// Calls: `HipBuffer::alloc` and `HipBuffer::upload_into_slab`.
+    pub(super) fn upload_plan_slice_from_slab<T: Copy>(
+        &self,
+        hip: &HipBackend,
+        slice: &[T],
+    ) -> Result<HipBuffer<T>, String> {
+        let needed_bytes = slice.len() * size_of::<T>();
+        let alloc_bytes = needed_bytes.max(4);
+        let mut guard = self
+            .plan_meta_slab
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some((ref slab, ref mut cur)) = *guard {
+            let aligned = (*cur + 255) & !255usize;
+            if aligned + alloc_bytes <= slab.byte_len() {
+                *cur = aligned + alloc_bytes;
+                return HipBuffer::upload_into_slab(slab, aligned, slice);
+            }
+        }
+        let slab_cap = alloc_bytes.next_multiple_of(256).max(524_288);
+        let new_slab = Arc::new(HipBuffer::alloc(hip, slab_cap)?);
+        let out = HipBuffer::upload_into_slab(&new_slab, 0, slice)?;
+        *guard = Some((new_slab, alloc_bytes));
+        Ok(out)
+    }
+
+    /// Combine runtime-level and tensor-descriptor-level disabled data-type masks via bitwise OR.
+    ///
+    /// Used by: Plan builders and linear/Mixture-of-Experts executors.
+    /// Calls: None.
+    #[inline]
+    pub(super) fn effective_mask_for_desc(&self, desc: &TensorRuntimeDesc) -> DisabledDtypesMask {
+        DisabledDtypesMask(self.effective_disabled_mask | desc.disabled_dtypes_mask)
+    }
+
+    /// Choose a 16-row-aligned streaming row chunk size fitting comfortably inside `min(vram_budget, mem_budget) / 4`.
+    ///
+    /// Used by: `Lsi4Runtime::try_exec_direct_hip`.
+    /// Calls: None.
+    #[inline]
+    pub(super) fn choose_chunk_rows(&self, row_bytes_est: usize, total_rows: usize) -> usize {
+        let budget = self
+            .vram_budget_bytes
+            .min(self.mem_budget_bytes)
+            .max(4 * 1024 * 1024);
+        let double_buf_target = (budget / 4) as usize;
+        let rb = row_bytes_est.max(64);
+        let max_rows = (double_buf_target / rb).max(16);
+        let aligned = (max_rows / 16).max(1) * 16;
+        aligned.min(total_rows).max(1)
+    }
+
+    /// Borrow host-resident weight planes directly or download HIP device-resident planes into a
+    /// bounded (`<= mem_budget_bytes / 2`) host cache so repeated host/plan accesses avoid redundant transfers.
+    ///
+    /// Used by: `try_get_or_build_v3_hip_plan` and host fallback paths across linear, funnel,
+    /// embedding, Mixture-of-Experts, and dequantization executors.
+    /// Calls: `HipBackend::download_bytes_async`, `HipBackend::stream_synchronize`, `HipBackend::device_synchronize`.
+    pub(super) fn read_planes_cached<'a>(
+        &self,
+        ptr: *const c_void,
+        byte_len: usize,
+        loc: PtrLocation,
+        desc: &TensorRuntimeDesc,
+        hip_stream: *mut c_void,
+    ) -> Result<CachedBytes<'a>, String> {
+        if byte_len == 0 {
+            return Ok(CachedBytes::Borrowed(&[]));
+        }
+        match loc {
+            PtrLocation::Null => {
+                Err("null planes pointer supplied for non-empty buffer".to_string())
+            }
+            PtrLocation::Host => {
+                let s = unsafe { std::slice::from_raw_parts(ptr as *const u8, byte_len) };
+                Ok(CachedBytes::Borrowed(s))
+            }
+            PtrLocation::HipDevice(dptr) => {
+                let allow_cache = (self.opts.flags & 1) != 0;
+                let key = (
+                    ptr as usize,
+                    byte_len,
+                    desc.m_rows,
+                    desc.k_cols,
+                    desc.native_dtype,
+                    desc.sign_seed_u64
+                        ^ ((desc.flags as u64) << 48)
+                        ^ ((desc.post_scale_f32.to_bits() as u64) << 16),
+                );
+                if allow_cache {
+                    if let Some(hit) = self.compressed_host_cache.lock().unwrap().get(&key).cloned()
+                    {
+                        return Ok(CachedBytes::Shared(hit));
+                    }
+                }
+                let host_buf = if let Some(hip) = self.hip.as_ref() {
+                    let mut buf = vec![0u8; byte_len];
+                    hip.download_bytes_async(&mut buf, dptr as *const c_void, hip_stream)?;
+                    if !hip_stream.is_null() {
+                        hip.stream_synchronize(hip_stream)?;
+                    } else {
+                        hip.device_synchronize()?;
+                    }
+                    buf
+                } else if let Some(vk) = self.vulkan.as_ref() {
+                    vk.read_hip_device_bytes(dptr as *const c_void, byte_len, hip_stream)?
+                } else {
+                    return Err(
+                        "HIP device pointer passed without initialized HIP or Vulkan backend"
+                            .to_string(),
+                    );
+                };
+                let budget_half = self.mem_budget_bytes / 2;
+                let need = byte_len as u64;
+                if allow_cache && need <= self.mem_budget_bytes / 4 && need <= budget_half {
+                    let mut used = self.compressed_host_bytes.lock().unwrap();
+                    let mut map = self.compressed_host_cache.lock().unwrap();
+                    if *used + need > budget_half {
+                        map.clear();
+                        *used = 0;
+                    }
+                    let arc = Arc::new(host_buf);
+                    map.insert(key, Arc::clone(&arc));
+                    *used += need;
+                    return Ok(CachedBytes::Shared(arc));
+                }
+                Ok(CachedBytes::Owned(host_buf))
+            }
+        }
+    }
+
+    /// Validate and resolve optional `Lsi4AuxTensors` (`96` bytes) into a `ResolvedAux` descriptor.
+    ///
+    /// Mathematical exactness: Never multiplies linear floating-point activations by calibration-only
+    /// `input_scale_ptr`; overwrites `tensor_scale_s2` with `weight_scale_2_ptr` (rather than squaring
+    /// `s2 * s2` when both carry the global scale); folds scalar `LSI4_SCALE_SCALAR` into `tensor_scale_s2`;
+    /// and classifies `AutoGPTQ` v1 column-major `qweight` / `qzeros + 1` layouts accurately.
+    ///
+    /// Read and decode a single scalar companion element (`weight_scale_2_ptr` or `LSI4_SCALE_SCALAR`
+    /// `weight_scale_ptr`) at full `64`-bit `f64` precision, caching verified GPU device scalars in
+    /// `scalar_f64_cache`.
+    ///
+    /// Exactness & zero-sync guarantee:
+    /// 1. When `classify_aux_ptr_safe` yields `PtrLocation::HipDevice(dp)`, probes `scalar_f64_cache`
+    ///    first (`O(1)` lock, `0` `hipPointerGetAttributes` calls, `0` stream syncs on steady-state hits).
+    /// 2. On a cold miss under explicit device outer flags (`mem_flags != LSI4_MEM_AUTO`), attempts
+    ///    direct `read_ptr_to_host(..., PtrLocation::HipDevice(dp), ...)` (`0` `hipPointerGetAttributes`
+    ///    calls), inserting into `scalar_f64_cache` on `Ok` and falling back to
+    ///    `classify_ptr_safe(ptr, LSI4_MEM_AUTO, hip_ref)` on `Err(_)` without caching CPU stack pointers.
+    /// 3. On a cold miss under `mem_flags == LSI4_MEM_AUTO`, classifies `ptr` via
+    ///    `classify_ptr_safe(ptr, LSI4_MEM_AUTO, hip_ref)` so mixed `LSI4_AUX_MEM_HIP_DEVICE` + CPU
+    ///    stack scalar callers read host memory cleanly without poisoning `scalar_f64_cache` even on
+    ///    Unified/Large-BAR ROCm systems, inserting into `scalar_f64_cache` strictly when `HipDevice`.
+    ///
+    /// Used by: `Self::resolve_aux_bundle`.
+    /// Calls: `classify_aux_ptr_safe`, `classify_ptr_safe`, `read_ptr_to_host`, `dtype_byte_len`,
+    /// `decode_scale_f64`.
+    fn resolve_scalar_companion_f64(
+        &self,
+        desc: &TensorRuntimeDesc,
+        ptr: *const c_void,
+        elem_dtype: u8,
+        aux_mem_flags: u32,
+        mem_flags: u32,
+        hip_stream: *mut c_void,
+    ) -> Result<f64, String> {
+        let hip_ref = self.hip.as_ref();
+        let vk_ref = self.vulkan.as_ref();
+        let nbytes = dtype_byte_len(elem_dtype, 1).max(1);
+        let loc = classify_aux_ptr_safe_with_vk(ptr, aux_mem_flags, mem_flags, hip_ref, vk_ref);
+        match loc {
+            PtrLocation::HipDevice(dp) => {
+                let key = (
+                    dp as usize,
+                    elem_dtype,
+                    desc.m_rows,
+                    desc.k_cols,
+                    desc.sign_seed_u64,
+                    desc.planes_byte_len,
+                );
+                if let Some(v) = self.scalar_f64_cache.lock().unwrap().get(&key).copied() {
+                    return Ok(v);
+                }
+                if (mem_flags & 0xFF) != LSI4_MEM_AUTO {
+                    if let Ok(bytes) =
+                        read_ptr_to_host_with_vk(ptr, nbytes, loc, hip_ref, vk_ref, hip_stream)
+                    {
+                        let v = decode_scale_f64(&bytes, 0, elem_dtype);
+                        let mut sc_map = self.scalar_f64_cache.lock().unwrap();
+                        if sc_map.len() < 16384 {
+                            sc_map.insert(key, v);
+                        }
+                        return Ok(v);
+                    }
+                }
+                let actual_loc = classify_ptr_safe_with_vk(ptr, LSI4_MEM_AUTO, hip_ref, vk_ref);
+                let bytes =
+                    read_ptr_to_host_with_vk(ptr, nbytes, actual_loc, hip_ref, vk_ref, hip_stream)?;
+                let v = decode_scale_f64(&bytes, 0, elem_dtype);
+                if matches!(actual_loc, PtrLocation::HipDevice(_)) {
+                    let mut sc_map = self.scalar_f64_cache.lock().unwrap();
+                    if sc_map.len() < 16384 {
+                        sc_map.insert(key, v);
+                    }
+                }
+                Ok(v)
+            }
+            _ => {
+                let bytes =
+                    read_ptr_to_host_with_vk(ptr, nbytes, loc, hip_ref, vk_ref, hip_stream)?;
+                Ok(decode_scale_f64(&bytes, 0, elem_dtype))
+            }
+        }
+    }
+
+    /// Resolve an optional `96`-byte `Lsi4AuxTensors` structure into a validated `ResolvedAux` bundle.
+    ///
+    /// Used by: `create_linear_plan`, `create_embed_plan`, `exec_linear_desc_tagged_with_aux`,
+    /// `exec_lm_head_funnel_desc`, `exec_embed_desc_with_aux`, `exec_moe_grouped_desc`, and `dequant_desc`.
+    /// Calls: `Self::resolve_scalar_companion_f64`, `classify_aux_ptr_safe`, `dtype_byte_len`.
+    pub(super) fn resolve_aux_bundle(
+        &self,
+        desc: &TensorRuntimeDesc,
+        aux_opt: Option<&Lsi4AuxTensors>,
+        mem_flags: u32,
+        hip_stream: *mut c_void,
+    ) -> Result<ResolvedAux, String> {
+        let m = desc.m_rows as usize;
+        let k = desc.k_cols as usize;
+        let base_s2_f32 = desc.tensor_scale_s2;
+        let base_post_f32 = desc.post_scale_f32;
+        let mut out = ResolvedAux {
+            tensor_scale_s2: base_s2_f32,
+            tensor_scale_s2_f64: base_s2_f32 as f64,
+            post_scale_f32: base_post_f32,
+            post_scale_f64: base_post_f32 as f64,
+            ..Default::default()
+        };
+
+        let Some(aux) = aux_opt else {
+            return Ok(out);
+        };
+        if aux.size_bytes != 0 && aux.size_bytes != size_of::<Lsi4AuxTensors>() as u32 {
+            return Err(format!(
+                "Lsi4AuxTensors.size_bytes mismatch: got {}, expected {}",
+                aux.size_bytes,
+                size_of::<Lsi4AuxTensors>()
+            ));
+        }
+        let hip_ref = self.hip.as_ref();
+        let vk_ref = self.vulkan.as_ref();
+
+        // `input_scale_ptr` is strictly calibration metadata; never multiply linear float output by `input_scale`.
+        // `desc.tensor_scale_s2` may mirror `weight_scale_2`; when `aux.weight_scale_2_ptr` is provided,
+        // take the pointer's scalar value directly instead of squaring `s2 * s2`, caching device scalars
+        // in `scalar_f64_cache` so steady-state `LSI4_MEM_HIP_DATA_HOST_DESC` calls perform `0` D2H syncs.
+        if !aux.weight_scale_2_ptr.is_null() {
+            let s2_f64 = self.resolve_scalar_companion_f64(
+                desc,
+                aux.weight_scale_2_ptr,
+                LSI4_DTYPE_F32,
+                aux.aux_mem_flags,
+                mem_flags,
+                hip_stream,
+            )?;
+            out.tensor_scale_s2_f64 = s2_f64;
+            out.tensor_scale_s2 = s2_f64 as f32;
+        }
+
+        if !aux.weight_scale_ptr.is_null() {
+            let s_dtype = if aux.scale_dtype != 0 {
+                aux.scale_dtype
+            } else {
+                LSI4_DTYPE_F32
+            };
+            out.scale_dtype = s_dtype;
+            let sr = aux.scale_rows.max(1) as usize;
+            let sc = aux.scale_cols.max(1) as usize;
+            let mut n_elems = sr * sc;
+            if aux.scale_kind == LSI4_SCALE_PER_ROW && aux.scale_rows == 0 {
+                n_elems = m;
+            } else if aux.scale_kind == LSI4_SCALE_SCALAR {
+                n_elems = 1;
+            }
+            let loc = classify_aux_ptr_safe_with_vk(
+                aux.weight_scale_ptr,
+                aux.aux_mem_flags,
+                mem_flags,
+                hip_ref,
+                vk_ref,
+            );
+            if aux.scale_kind == LSI4_SCALE_SCALAR {
+                let sc_val_f64 = self.resolve_scalar_companion_f64(
+                    desc,
+                    aux.weight_scale_ptr,
+                    s_dtype,
+                    aux.aux_mem_flags,
+                    mem_flags,
+                    hip_stream,
+                )?;
+                out.tensor_scale_s2_f64 *= sc_val_f64;
+                out.tensor_scale_s2 = out.tensor_scale_s2_f64 as f32;
+            } else {
+                out.scale_loc = loc;
+                out.scale_ptr = aux.weight_scale_ptr;
+                out.scale_len_bytes = dtype_byte_len(s_dtype, n_elems);
+                out.scale_rows = sr;
+                out.scale_cols = sc;
+                out.block_n = if aux.scale_inv_block_n > 0 {
+                    aux.scale_inv_block_n as usize
+                } else if aux.scale_kind == LSI4_SCALE_BLOCK2D_INV {
+                    infer_group_size_from_counts(m, sr)
+                } else {
+                    1
+                };
+                out.block_k = if aux.scale_inv_block_k > 0 {
+                    aux.scale_inv_block_k as usize
+                } else if aux.scale_kind == LSI4_SCALE_BLOCK2D_INV {
+                    infer_group_size_from_counts(k, sc)
+                } else {
+                    1
+                };
+                out.group_size = if aux.group_size > 0 {
+                    aux.group_size as usize
+                } else if aux.scale_kind == LSI4_SCALE_BLOCK2D_INV {
+                    out.block_k.max(1)
+                } else if aux.scale_kind == LSI4_SCALE_PER_BLK16 {
+                    16
+                } else if aux.scale_kind == LSI4_SCALE_GROUP_WISE && sc == m {
+                    infer_group_size_from_counts(k, sr)
+                } else if aux.scale_kind == LSI4_SCALE_GROUP_WISE {
+                    infer_group_size_from_counts(k, sc)
+                } else {
+                    16
+                };
+
+                out.scale_mode = match aux.scale_kind {
+                    LSI4_SCALE_PER_ROW => COMP_SCALE_PER_ROW,
+                    LSI4_SCALE_PER_BLK16 => COMP_SCALE_PER_BLK16,
+                    LSI4_SCALE_BLOCK2D_INV => COMP_SCALE_BLOCK2D_INV,
+                    LSI4_SCALE_GROUP_WISE => {
+                        let is_k_major_i32 =
+                            matches!(desc.native_dtype, LSI4_DTYPE_I32 | LSI4_DTYPE_U32);
+                        if sc == m
+                            && (sr != m
+                                || aux.zero_dtype == LSI4_DTYPE_I32
+                                || aux.zero_dtype == LSI4_DTYPE_U32
+                                || is_k_major_i32)
+                        {
+                            out.gptq_k_major = is_k_major_i32;
+                            COMP_SCALE_GROUP_KMAJ
+                        } else {
+                            out.scale_cols = sc;
+                            COMP_SCALE_GROUP_ROWMAJ
+                        }
+                    }
+                    LSI4_SCALE_PER_COL => COMP_SCALE_GROUP_ROWMAJ,
+                    _ => COMP_SCALE_NONE,
+                };
+            }
+        }
+
+        if !aux.qzeros_ptr.is_null() {
+            let z_dtype = if aux.zero_dtype != 0 {
+                aux.zero_dtype
+            } else {
+                LSI4_DTYPE_I32
+            };
+            out.zero_dtype = z_dtype;
+            out.qzeros_loc = classify_aux_ptr_safe_with_vk(
+                aux.qzeros_ptr,
+                aux.aux_mem_flags,
+                mem_flags,
+                hip_ref,
+                vk_ref,
+            );
+            out.qzeros_ptr = aux.qzeros_ptr;
+            let gs = if out.group_size > 0 {
+                out.group_size
+            } else {
+                128
+            };
+            let n_groups = if out.scale_mode == COMP_SCALE_GROUP_KMAJ
+                || z_dtype == LSI4_DTYPE_I32
+                || z_dtype == LSI4_DTYPE_U32
+            {
+                if aux.scale_rows > 0 {
+                    aux.scale_rows as usize
+                } else {
+                    k.div_ceil(gs)
+                }
+            } else if aux.scale_cols > 0 {
+                aux.scale_cols as usize
+            } else {
+                k.div_ceil(gs)
+            };
+            if z_dtype == LSI4_DTYPE_I32 || z_dtype == LSI4_DTYPE_U32 {
+                // AutoGPTQ v1 packs `zero_point - 1` into `[n_groups, M / 8]` `i32` words.
+                out.gptq_v1_plus_one = true;
+                out.qzeros_len_bytes = n_groups * m.div_ceil(8) * 4;
+            } else if out.scale_mode == COMP_SCALE_PER_ROW
+                || (out.scale_mode == COMP_SCALE_NONE && aux.scale_cols <= 1)
+            {
+                out.qzeros_len_bytes = dtype_byte_len(z_dtype, m * out.scale_cols.max(1));
+            } else {
+                out.qzeros_len_bytes = dtype_byte_len(z_dtype, m * n_groups.max(1));
+            }
+        }
+
+        if !aux.g_idx_ptr.is_null() {
+            out.g_idx_loc = classify_aux_ptr_safe_with_vk(
+                aux.g_idx_ptr,
+                aux.aux_mem_flags,
+                mem_flags,
+                hip_ref,
+                vk_ref,
+            );
+            out.g_idx_ptr = aux.g_idx_ptr;
+            out.g_idx_len_bytes = k * 4;
+        }
+
+        if !aux.bias_ptr.is_null() {
+            let b_dtype = if aux.bias_dtype != 0 {
+                aux.bias_dtype
+            } else {
+                LSI4_DTYPE_BF16
+            };
+            out.bias_dtype = b_dtype;
+            out.bias_loc = classify_aux_ptr_safe_with_vk(
+                aux.bias_ptr,
+                aux.aux_mem_flags,
+                mem_flags,
+                hip_ref,
+                vk_ref,
+            );
+            out.bias_ptr = aux.bias_ptr;
+            out.bias_len_bytes = dtype_byte_len(b_dtype, m);
+        }
+
+        Ok(out)
+    }
+
+    /// Look up or upload `host_bytes` into bounded HIP `VRAM` (`resident_bytes <= vram_budget_bytes`).
+    ///
+    /// Used by: `try_exec_direct_hip` and `try_exec_hipblaslt_linear`.
+    /// Calls: `GpuWeightKey::from_desc`, `HipBackend::upload_bytes`.
+    pub(super) fn try_get_or_upload_hip_resident(
+        &self,
+        desc: &TensorRuntimeDesc,
+        host_bytes: &[u8],
+    ) -> Result<Option<Arc<CachedGpuWeight>>, String> {
+        let Some(hip) = self.hip.as_ref() else {
+            return Ok(None);
+        };
+        if (self.opts.flags & 1) == 0 || host_bytes.is_empty() {
+            return Ok(None);
+        }
+        let key = GpuWeightKey::from_desc(desc, host_bytes);
+        {
+            let guard = self.gpu_cache.lock().unwrap();
+            if let Some(hit) = guard.get(&key) {
+                if hit.byte_len == host_bytes.len() && hit.hip_buf.is_some() {
+                    return Ok(Some(Arc::clone(hit)));
+                }
+            }
+        }
+        let need = host_bytes.len() as u64;
+        let mut res_guard = self.resident_bytes.lock().unwrap();
+        if *res_guard + need > self.vram_budget_bytes {
+            return Ok(None);
+        }
+        let buf = hip.upload_bytes(host_bytes)?;
+        *res_guard += need;
+        let entry = Arc::new(CachedGpuWeight {
+            hip_buf: Some(buf),
+            byte_len: host_bytes.len(),
+        });
+        self.gpu_cache
+            .lock()
+            .unwrap()
+            .insert(key, Arc::clone(&entry));
+        Ok(Some(entry))
+    }
+
+    /// Determine whether `planes` holds unframed raw passthrough weight bytes rather than a V3 directory.
+    ///
+    /// Mathematical exactness: Guards against raw floating-point tensors starting with `0.0`
+    /// (`num_planes == 0`) or coincidental bit patterns from being misclassified as V3 headers.
+    ///
+    /// Used by: `try_unwrap_direct_passthrough`, `try_get_or_build_v3_hip_plan`, and host linear,
+    /// funnel, embedding, Mixture-of-Experts, and dequantization executors.
+    /// Calls: `parse_v3_payload_directory`.
+    #[inline]
+    pub(super) fn is_raw_passthrough_bytes(
+        desc: &TensorRuntimeDesc,
+        planes: &[u8],
+        expected_raw: usize,
+    ) -> bool {
+        is_raw_passthrough_payload_bytes(desc, planes, expected_raw)
+    }
+
+    /// Unwrap either raw unframed passthrough weights or a single-plane 24-byte-headered `ENC_PASSTHROUGH`
+    /// V3 container into `(raw_ptr, raw_byte_len, raw_loc)` without copying weight payloads.
+    ///
+    /// Used by: `create_linear_plan`, `exec_linear_desc_tagged`, and `exec_embed_desc`.
+    /// Calls: `dtype_byte_len`, `is_raw_passthrough_bytes`, `HipBackend::download_bytes_async`.
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn try_unwrap_direct_passthrough(
+        &self,
+        desc: &TensorRuntimeDesc,
+        planes_ptr: *const c_void,
+        planes_len: usize,
+        planes_loc: PtrLocation,
+        gptq_k_major: bool,
+        hip_ref: Option<&HipBackend>,
+        hip_stream: *mut c_void,
+    ) -> Result<Option<(*const c_void, usize, PtrLocation)>, String> {
+        if (desc.flags & DESC_FLAG_IS_MULTI_CHUNK_PLANES) != 0 {
+            return Ok(None);
+        }
+        let total_elems = (desc.m_rows as usize) * (desc.k_cols as usize);
+        let expected_raw = if gptq_k_major {
+            total_elems.div_ceil(2)
+        } else {
+            dtype_byte_len(desc.native_dtype, total_elems)
+        };
+        let planes_h_opt = if matches!(planes_loc, PtrLocation::Host) {
+            Some(unsafe { std::slice::from_raw_parts(planes_ptr as *const u8, planes_len) })
+        } else {
+            None
+        };
+        if (desc.flags & DESC_FLAG_IS_PASSTHROUGH) != 0 && planes_len == expected_raw {
+            return Ok(Some((planes_ptr, planes_len, planes_loc)));
+        }
+        if let Some(p) = planes_h_opt {
+            if Self::is_raw_passthrough_bytes(desc, p, expected_raw) {
+                return Ok(Some((planes_ptr, planes_len, planes_loc)));
+            }
+        }
+        if expected_raw > 0
+            && planes_len >= 24 + expected_raw
+            && planes_len <= 24 + expected_raw + 8
+        {
+            let mut hdr24 = [0u8; 24];
+            let got_hdr = match planes_loc {
+                PtrLocation::Host => {
+                    hdr24.copy_from_slice(&planes_h_opt.unwrap()[..24]);
+                    true
+                }
+                PtrLocation::HipDevice(dp) => {
+                    let allow_cache = (self.opts.flags & 1) != 0;
+                    let hkey = (dp as usize, planes_len);
+                    let cached_hdr = if allow_cache {
+                        self.hdr24_cache.lock().unwrap().get(&hkey).copied()
+                    } else {
+                        None
+                    };
+                    if let Some(hit) = cached_hdr {
+                        hdr24 = hit;
+                        true
+                    } else if let Some(hip) = hip_ref {
+                        hip.download_bytes_async(&mut hdr24, dp as *const c_void, hip_stream)?;
+                        if !hip_stream.is_null() {
+                            hip.stream_synchronize(hip_stream)?;
+                        } else {
+                            hip.device_synchronize()?;
+                        }
+                        if allow_cache {
+                            self.hdr24_cache.lock().unwrap().insert(hkey, hdr24);
+                        }
+                        true
+                    } else if let Some(vk) = self.vulkan.as_ref() {
+                        let bytes = vk.read_hip_device_bytes(dp as *const c_void, 24, hip_stream)?;
+                        hdr24.copy_from_slice(&bytes);
+                        if allow_cache {
+                            self.hdr24_cache.lock().unwrap().insert(hkey, hdr24);
+                        }
+                        true
+                    } else {
+                        false
+                    }
+                }
+                PtrLocation::Null => false,
+            };
+            if got_hdr {
+                let hdr: V3PayloadHeader = *bytemuck::from_bytes(&hdr24[0..8]);
+                let ent: V3PlaneEntry = *bytemuck::from_bytes(&hdr24[8..24]);
+                if hdr.num_planes == 1
+                    && matches!(hdr.block_size, 16 | 64)
+                    && ent.encoding == ENC_PASSTHROUGH
+                    && (ent.plane_flags & PLANE_FLAG_INDEXED_BLOCKS) == 0
+                    && ent.offset_u32 == 24
+                    && ent.byte_len_u32 as usize == expected_raw
+                {
+                    let sub_ptr = unsafe { planes_ptr.byte_add(24) };
+                    let sub_loc = match planes_loc {
+                        PtrLocation::HipDevice(dp) => {
+                            PtrLocation::HipDevice(unsafe { dp.byte_add(24) })
+                        }
+                        other => other,
+                    };
+                    return Ok(Some((sub_ptr, expected_raw, sub_loc)));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    /// Read and cache an `L3MC` multi-chunk planes directory from either host memory or HIP device `VRAM`.
+    ///
+    /// Downloads only the compact `8 + 16 * num_chunks`-byte directory header (never the multi-megabyte
+    /// chunk payloads) when `planes_ptr` resides on device.
+    ///
+    /// Used by: `create_linear_plan`, `linear_executor`, `embedding_executor`, and `funnel_executor`.
+    /// Calls: `parse_multi_chunk_dir`, `read_u32_le`, `HipBackend::download_bytes_async`.
+    pub(super) fn parse_multi_chunk_dir_any_loc(
+        &self,
+        planes_ptr: *const c_void,
+        planes_len: usize,
+        planes_loc: PtrLocation,
+        hip: &HipBackend,
+        hip_stream: *mut c_void,
+    ) -> Result<Vec<(usize, usize, usize)>, String> {
+        if planes_len < 8 {
+            return Err("truncated multi-chunk planes header".to_string());
+        }
+        match planes_loc {
+            PtrLocation::Host => {
+                let s = unsafe { std::slice::from_raw_parts(planes_ptr as *const u8, planes_len) };
+                parse_multi_chunk_dir(s)
+            }
+            PtrLocation::HipDevice(dp) => {
+                let allow_cache = (self.opts.flags & 1) != 0;
+                let ckey = (dp as usize, planes_len);
+                if allow_cache {
+                    if let Some(hit) = self.mc_dir_cache.lock().unwrap().get(&ckey).cloned() {
+                        return Ok(hit);
+                    }
+                }
+                let mut hdr8 = [0u8; 8];
+                hip.download_bytes_async(&mut hdr8, dp as *const c_void, hip_stream)?;
+                if !hip_stream.is_null() {
+                    hip.stream_synchronize(hip_stream)?;
+                } else {
+                    hip.device_synchronize()?;
+                }
+                let magic = read_u32_le(&hdr8, 0);
+                if magic != LSI4_MULTI_CHUNK_MAGIC {
+                    return Err(format!("invalid MULTI_CHUNK_MAGIC 0x{:08x}", magic));
+                }
+                let num_chunks = read_u32_le(&hdr8, 1) as usize;
+                let dir_bytes = 8usize.saturating_add(num_chunks.saturating_mul(16));
+                if dir_bytes > planes_len {
+                    return Err("truncated device multi-chunk directory".to_string());
+                }
+                let mut dir_buf = vec![0u8; dir_bytes];
+                hip.download_bytes_async(&mut dir_buf, dp as *const c_void, hip_stream)?;
+                if !hip_stream.is_null() {
+                    hip.stream_synchronize(hip_stream)?;
+                } else {
+                    hip.device_synchronize()?;
+                }
+                let parsed = parse_multi_chunk_dir(&dir_buf)?;
+                if allow_cache {
+                    self.mc_dir_cache
+                        .lock()
+                        .unwrap()
+                        .insert(ckey, parsed.clone());
+                }
+                Ok(parsed)
+            }
+            PtrLocation::Null => Err("null multi-chunk planes".to_string()),
+        }
+    }
+
+    /// Extract an explicit bit-packed Rademacher sign-mask sideband (`PLANE_TIER_SIGN_MASK`, excluding
+    /// 8-byte `ENC_SIGN_MASK` seed records) from `planes` if present.
+    ///
+    /// Used by: `try_get_or_build_v3_hip_plan`, `linear_executor`, `funnel_executor`, `embedding_executor`,
+    /// and `moe_executor`.
+    /// Calls: `parse_v3_payload_directory`, `v3_plane_slice`.
+    pub(super) fn extract_v3_sign_mask(&self, planes: &[u8]) -> Option<Vec<u8>> {
+        if let Ok((_hdr, entries)) = parse_v3_payload_directory_slice(planes) {
+            for e in entries {
+                if e.tier_id == PLANE_TIER_SIGN_MASK
+                    && e.encoding != ENC_SIGN_MASK
+                    && e.byte_len_u32 > 0
+                {
+                    if let Ok(s) = v3_plane_slice(planes, e) {
+                        if !s.is_empty() {
+                            return Some(s.to_vec());
+                        }
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// Extract an embedded linear bias sideband (`PLANE_TIER_BIAS`) and its `elem_dtype` from `planes`.
+    ///
+    /// Used by: `try_get_or_build_v3_hip_plan` and `Lsi4Runtime::exec_linear_general_bytes`.
+    /// Calls: `parse_v3_payload_directory`, `v3_plane_slice`.
+    pub(super) fn extract_v3_bias_bytes(&self, planes: &[u8]) -> Option<(Vec<u8>, u8)> {
+        if let Ok((_hdr, entries)) = parse_v3_payload_directory_slice(planes) {
+            for e in entries {
+                if e.tier_id == PLANE_TIER_BIAS {
+                    if let Ok(s) = v3_plane_slice(planes, e) {
+                        return Some((s.to_vec(), e.elem_dtype));
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// Return `true` when any V3 plane inside `planes` (or its first multi-chunk slice) carries `PLANE_FLAG_H64`.
+    ///
+    /// Used by: `linear_executor`, `funnel_executor`, and `moe_executor`.
+    /// Calls: `parse_v3_payload_directory`, `parse_multi_chunk_dir`.
+    pub(super) fn payload_has_h64(&self, planes: &[u8], is_multi_chunk: bool) -> bool {
+        let check = |buf: &[u8]| -> bool {
+            if let Ok((_, entries)) = parse_v3_payload_directory_slice(buf) {
+                return entries.iter().any(|e| (e.plane_flags & PLANE_FLAG_H64) != 0);
+            }
+            false
+        };
+        if !is_multi_chunk {
+            return check(planes);
+        }
+        if let Ok(chunks) = parse_multi_chunk_dir(planes) {
+            if let Some((off, len, _)) = chunks.first() {
+                if off + len <= planes.len() {
+                    return check(&planes[*off..off + len]);
+                }
+            }
+        }
+        false
+    }
+
+    /// Return `true` when runtime execution must enforce `StrictBitwise` (`Kulisch896` integer
+    /// accumulation) rather than compact fast-inference mode (`accuracy_mode == 1`).
+    ///
+    /// Exactness: Enforces cold `StrictBitwise` integer accumulation whenever the tensor was
+    /// encoded with `DESC_FLAG_STRICT` (`AccuracyMode::StrictBitwise`) or the runtime context
+    /// explicitly requests `opts.accuracy_mode == 0`, while routing compact (`accuracy_mode == 1`,
+    /// `DESC_FLAG_STRICT == 0`) checkpoints onto dedicated fast-inference GPU kernels.
+    #[inline]
+    pub(super) fn effective_is_strict(&self, desc: &TensorRuntimeDesc) -> bool {
+        (desc.flags & DESC_FLAG_STRICT) != 0 || self.opts.accuracy_mode == 0
+    }
+
+    /// Decide whether dynamic GPU input activations must promote to `3`-limb `24`-bit `BFP24`
+    /// (`ACT_QUANT_BFP24_PROMOTE_BITS`, hardware `b0 == 0` ballot-skip) for `desc`.
+    ///
+    /// Mathematical exactness:
+    /// - Two-Plane `ExactFunnel` (`ENC_SPLIT3_BF16`, `DESC_FLAG_HAS_SIMHASH_FUNNEL != 0` without
+    ///   `DESC_FLAG_USE_24_XLO`) keeps `2`-limb `16`-bit `BFP16` screening unless `DESC_FLAG_STRICT`
+    ///   or asymmetric `qzeros` (`has_qz`) is present.
+    /// - Compressed floating-point projections (`BF16`, `FP16`, `FP32` with `DESC_FLAG_IS_PASSTHROUGH == 0`)
+    ///   and quantized floating-point / `4`-bit families (`FP8` `E4M3`/`E5M2`, `NVFP4`, `NF4`,
+    ///   packed `INT4`/`UINT4`) promote to `BFP24` so dynamic activation slicing adds zero extra
+    ///   octave truncation error against `FP32` / `BF16` native reduction oracles.
+    /// - `W8A8` `INT8`/`UINT8` (`LSI4_DTYPE_I8`, `LSI4_DTYPE_U8`) is never auto-promoted unless
+    ///   `DESC_FLAG_STRICT`, `DESC_FLAG_USE_24_XLO`, or `has_qz` is active, preserving exact `BFP16`
+    ///   parity with `W8A8` `BF16` channel-scaled oracles.
+    ///
+    /// Used by: `Lsi4Runtime::choose_k16_anchor_bit`, `Lsi4Runtime::try_get_or_build_v3_hip_plan_inner`,
+    /// `Lsi4Runtime::try_bind_v3_hip_plan_from_exec_meta`, `Lsi4Runtime::try_get_or_build_raw_mc_hip_plan`,
+    /// and `crate::runtime::moe_executor::Lsi4Runtime::bind_stacked_moe_proj_rdna4`.
+    /// Calls: None.
+    #[inline]
+    pub(super) fn should_promote_bfp24(desc: &TensorRuntimeDesc, has_qz: bool) -> bool {
+        if (desc.flags & DESC_FLAG_HAS_SIMHASH_FUNNEL) != 0
+            && (desc.flags & DESC_FLAG_USE_24_XLO) == 0
+        {
+            return (desc.flags & DESC_FLAG_STRICT) != 0 || has_qz;
+        }
+        (desc.flags & (DESC_FLAG_STRICT | DESC_FLAG_USE_24_XLO)) != 0
+            || has_qz
+            || ((desc.flags & DESC_FLAG_IS_PASSTHROUGH) == 0
+                && matches!(
+                    desc.native_dtype,
+                    LSI4_DTYPE_BF16 | LSI4_DTYPE_F16 | LSI4_DTYPE_F32
+                ))
+            || matches!(
+                desc.native_dtype,
+                LSI4_DTYPE_F8_E4M3
+                    | LSI4_DTYPE_F8_E5M2
+                    | LSI4_DTYPE_NVFP4
+                    | LSI4_DTYPE_NF4
+                    | LSI4_DTYPE_I4_PACKED
+                    | LSI4_DTYPE_U4_PACKED
+            )
+    }
+
+    /// Return natural-domain activation slicer flags (`ACT_QUANT_K16_SINGLE_BIT` when sub-64-column
+    /// companion scales/zero-points require 16-column sub-block scale anchors, plus
+    /// `ACT_QUANT_BFP24_PROMOTE_BITS` when `Self::should_promote_bfp24` selects `3`-limb `BFP24`
+    /// activation slicing with hardware `b0 == 0` ballot-skip).
+    ///
+    /// Used by: `create_linear_plan` and `Lsi4Runtime::try_exec_matrix_core_hip`.
+    /// Calls: `Self::should_promote_bfp24`.
+    #[inline]
+    pub(super) fn choose_k16_anchor_bit(desc: &TensorRuntimeDesc, aux: &ResolvedAux) -> u32 {
+        let has_comp = !aux.scale_ptr.is_null()
+            || !aux.qzeros_ptr.is_null()
+            || !aux.g_idx_ptr.is_null()
+            || (desc.flags
+                & (DESC_FLAG_HAS_SCALE | DESC_FLAG_HAS_QZEROS | DESC_FLAG_HAS_WEIGHT_SCALE_INV))
+                != 0;
+        let per_row_only = !aux.scale_ptr.is_null()
+            && aux.scale_mode == COMP_SCALE_PER_ROW
+            && aux.zero_dtype == 0
+            && aux.qzeros_ptr.is_null()
+            && aux.g_idx_ptr.is_null();
+        let k16 = if has_comp && !per_row_only {
+            ACT_QUANT_K16_SINGLE_BIT
+        } else {
+            0u32
+        };
+        let has_qz = !aux.qzeros_ptr.is_null()
+            || aux.zero_dtype != 0
+            || (desc.flags & DESC_FLAG_HAS_QZEROS) != 0;
+        let bfp24 = if Self::should_promote_bfp24(desc, has_qz) {
+            ACT_QUANT_BFP24_PROMOTE_BITS
+        } else {
+            0u32
+        };
+        k16 | bfp24
+    }
+
+    /// Record a sibling projection slot's natural and `H_64` activation view requirements under
+    /// `(sibling_tag >> 4, k_cols)` so the first sibling projection slices `X` once for all siblings.
+    ///
+    /// Used by: `Lsi4Runtime::create_linear_plan`.
+    /// Calls: `std::array::from_fn`.
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn register_sibling_group_req(
+        &self,
+        sibling_tag: u32,
+        k_cols: u32,
+        nat_views: u8,
+        h64_views: u8,
+        needs_x_h64_f32: bool,
+        k16_bit: u32,
+        h64_tkind: u32,
+        sign_seed_u64: u64,
+        sign_mask_buf: Option<&Arc<HipBuffer<u32>>>,
+    ) {
+        let clean_tag = sibling_tag & LSI4_SIBLING_TAG_VALUE_MASK;
+        let group_id = clean_tag >> 4;
+        if group_id == 0 || (nat_views == 0 && h64_views == 0) {
+            return;
+        }
+        let slot_idx = (clean_tag & 0xF) as usize;
+        let mut map = self.sibling_group_reqs.lock().unwrap();
+        let slots = map
+            .entry((group_id, k_cols))
+            .or_insert_with(|| std::array::from_fn(|_| None));
+        if slot_idx == 0 && slots[0].is_some() {
+            for s in slots.iter_mut() {
+                *s = None;
+            }
+        }
+        slots[slot_idx] = Some(SiblingSlotReq {
+            nat_views,
+            h64_views,
+            needs_x_h64_f32,
+            k16_bit,
+            h64_tkind: h64_tkind & 0xFF,
+            sign_seed_u64,
+            sign_mask_buf: sign_mask_buf.cloned(),
+        });
+    }
+
+    /// Look up or build a cached device-resident `V3HipPlan` (`34`-word `plan_desc_buf` plus optional
+    /// `32 + 8 * num_buckets`-word `mc_plan_buf`) for a single-chunk V3 tensor payload.
+    ///
+    /// Mathematical & ABI exactness: Writes every pointer and configuration field at the exact
+    /// `MC_WORD_*`, `MC_BUCKET_WORD_*`, and `V3_DESC_*` indices locked in `include/lsi4_gpu_abi.h`
+    /// and `crate::common::gpu_abi_layout`.
+    ///
+    /// Used by: `try_exec_matrix_core_hip`, `try_exec_hipblaslt_linear`, `try_exec_v3_hip`,
+    /// `try_exec_v3_funnel_hip`, `exec_embed_desc`, and `dequant_desc`.
+    /// Calls: `Self::try_get_or_build_v3_hip_plan_inner`.
+    /// Cache and upload canonical sorted column permutation (`perm_k`) buffers on HIP so
+    /// sibling projections sharing identical `.g_idx` reuse the same device pointer in `ws.act_cache`.
+    fn get_or_upload_perm_k(
+        &self,
+        hip: &HipBackend,
+        order: Vec<u32>,
+    ) -> Result<Arc<HipBuffer<u32>>, String> {
+        if let Some(hit) = self.perm_k_cache.lock().unwrap().get(&order).cloned() {
+            return Ok(hit);
+        }
+        let (pkb, _) = HipBuffer::upload_raw(&hip.api_arc(), &order)?;
+        let arc = Arc::new(pkb);
+        let mut pmap = self.perm_k_cache.lock().unwrap();
+        if pmap.len() < 1024 {
+            pmap.insert(order, Arc::clone(&arc));
+        }
+        Ok(arc)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn try_get_or_build_v3_hip_plan(
+        &self,
+        desc: &TensorRuntimeDesc,
+        planes_ptr: *const c_void,
+        planes_len: usize,
+        planes_loc: PtrLocation,
+        aux: &ResolvedAux,
+        hip: &HipBackend,
+        hip_stream: *mut c_void,
+    ) -> Result<Option<Arc<V3HipPlan>>, String> {
+        self.try_get_or_build_v3_hip_plan_inner(
+            desc, planes_ptr, planes_len, planes_loc, aux, hip, hip_stream, true,
+        )
+    }
+
+    /// Build or look up a cached `V3HipPlan`, optionally enabling `resident_planes_buf` substitution
+    /// on device-resident inputs (`caller_uses_resident_on_dev == true`) for `create_linear_plan` and
+    /// `create_embed_plan`.
+    ///
+    /// Used by: `try_get_or_build_v3_hip_plan`, `create_linear_plan`, and `create_embed_plan`.
+    /// Calls: `effective_mask_for_desc`, `fast_sample_hash64`, `read_planes_cached`,
+    /// `parse_v3_payload_directory`, `parse_swizzled_tile_plane_header`,
+    /// `transcode_v3_payload_subfmt20_21_compat`, `Self::should_promote_bfp24`,
+    /// `RuntimeIntPrecisionTier::select`, and `HipBuffer::upload_raw`.
+    #[allow(clippy::too_many_arguments)]
+    fn try_get_or_build_v3_hip_plan_inner(
+        &self,
+        desc: &TensorRuntimeDesc,
+        planes_ptr: *const c_void,
+        planes_len: usize,
+        planes_loc: PtrLocation,
+        aux: &ResolvedAux,
+        hip: &HipBackend,
+        hip_stream: *mut c_void,
+        caller_uses_resident_on_dev: bool,
+    ) -> Result<Option<Arc<V3HipPlan>>, String> {
+        self.try_get_or_build_v3_hip_plan_impl(
+            desc,
+            planes_ptr,
+            planes_len,
+            planes_loc,
+            aux,
+            hip,
+            hip_stream,
+            caller_uses_resident_on_dev,
+            true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_get_or_build_v3_hip_plan_impl(
+        &self,
+        desc: &TensorRuntimeDesc,
+        planes_ptr: *const c_void,
+        planes_len: usize,
+        planes_loc: PtrLocation,
+        aux: &ResolvedAux,
+        hip: &HipBackend,
+        hip_stream: *mut c_void,
+        caller_uses_resident_on_dev: bool,
+        allow_cache_override: bool,
+    ) -> Result<Option<Arc<V3HipPlan>>, String> {
+        let m = desc.m_rows as usize;
+        let k = desc.k_cols as usize;
+        let d = desc.native_dtype;
+        if m == 0
+            || k == 0
+            || desc.num_experts > 1
+            || aux.gptq_k_major
+            || !hip.has_v03_general_kernels()
+            || !matches!(
+                d,
+                LSI4_DTYPE_F8_E5M2
+                    | LSI4_DTYPE_F8_E4M3
+                    | LSI4_DTYPE_BF16
+                    | LSI4_DTYPE_F16
+                    | LSI4_DTYPE_F32
+                    | LSI4_DTYPE_I8
+                    | LSI4_DTYPE_U8
+                    | LSI4_DTYPE_I4_PACKED
+                    | LSI4_DTYPE_NVFP4
+                    | LSI4_DTYPE_U4_PACKED
+                    | LSI4_DTYPE_NF4
+            )
+        {
+            return Ok(None);
+        }
+
+        let mask = self.effective_mask_for_desc(desc);
+        let allow_cache = allow_cache_override && ((self.opts.flags & 1) != 0);
+        let sample_hash = match planes_loc {
+            PtrLocation::Host => {
+                let s = unsafe { std::slice::from_raw_parts(planes_ptr as *const u8, planes_len) };
+                fast_sample_hash64(s) ^ ((desc.flags as u64) << 48)
+            }
+            PtrLocation::HipDevice(dp) => {
+                desc.sign_seed_u64
+                    ^ (dp as usize as u64).rotate_left(13)
+                    ^ ((desc.flags as u64) << 48)
+                    ^ ((desc.post_scale_f32.to_bits() as u64) << 16)
+                    ^ ((desc.tier_mask as u64) << 32)
+            }
+            PtrLocation::Null => return Ok(None),
+        };
+        let key = V3PlanKey {
+            planes_ptr: planes_ptr as usize,
+            planes_len,
+            sample_hash,
+            m_rows: desc.m_rows,
+            k_cols: desc.k_cols,
+            native_dtype: d,
+            disabled_mask: mask.0,
+            scale_ptr: aux.scale_ptr as usize,
+            qzeros_ptr: aux.qzeros_ptr as usize,
+            g_idx_ptr: aux.g_idx_ptr as usize,
+            scale_mode: aux.scale_mode,
+            scale_cols: aux.scale_cols,
+            block_n: aux.block_n,
+            block_k: aux.block_k,
+            caller_uses_resident_on_dev,
+        };
+        if allow_cache {
+            if let Some(hit) = self.v3_hip_cache.lock().unwrap().get(&key).cloned() {
+                return Ok(Some(hit));
+            }
+        }
+
+        // If host-resident and exceeds half VRAM budget, let bounded chunked host/GPU path handle it.
+        if allow_cache_override
+            && matches!(planes_loc, PtrLocation::Host)
+            && (planes_len as u64) > (self.vram_budget_bytes / 2)
+        {
+            return Ok(None);
+        }
+
+        let expected_raw = dtype_byte_len(d, m * k);
+        // Zero-weight-D2H, zero-hipMalloc fast path when weights already reside in GPU VRAM (`HipDevice`)
+        // and carry `256`-byte-aligned `PLANE_ID_GPU_EXEC_META`.
+        if let PtrLocation::HipDevice(dp) = planes_loc {
+            if (desc.flags & DESC_FLAG_IS_PASSTHROUGH) != 0 && planes_len == expected_raw {
+                return Ok(None);
+            }
+            if planes_len >= size_of::<V3PayloadHeader>() + size_of::<V3PlaneEntry>() {
+                let prefix_len = planes_len.min(512);
+                let mut hdr_stack = [0u8; 512];
+                hip.download_bytes_async(
+                    &mut hdr_stack[..prefix_len],
+                    dp as *const c_void,
+                    hip_stream,
+                )?;
+                if !hip_stream.is_null() {
+                    hip.stream_synchronize(hip_stream)?;
+                } else {
+                    hip.device_synchronize()?;
+                }
+                let hdr: V3PayloadHeader = bytemuck::pod_read_unaligned(&hdr_stack[0..8]);
+                if hdr.num_planes == 0 {
+                    if (desc.tier_mask & 1) == 0 || expected_raw > 8 {
+                        return Ok(None);
+                    }
+                } else if hdr.block_size != 64 {
+                    return Ok(None);
+                } else if hdr.num_planes <= 256 {
+                    let dir_bytes = 8usize + (hdr.num_planes as usize) * size_of::<V3PlaneEntry>();
+                    if dir_bytes <= planes_len {
+                        let dir_vec;
+                        let dir_slice: &[u8] = if dir_bytes <= prefix_len {
+                            &hdr_stack[..dir_bytes]
+                        } else {
+                            let mut dv = vec![0u8; dir_bytes];
+                            hip.download_bytes_async(&mut dv, dp as *const c_void, hip_stream)?;
+                            if !hip_stream.is_null() {
+                                hip.stream_synchronize(hip_stream)?;
+                            } else {
+                                hip.device_synchronize()?;
+                            }
+                            dir_vec = dv;
+                            &dir_vec
+                        };
+                        let init_entries: Vec<V3PlaneEntry> = (0..(hdr.num_planes as usize))
+                            .map(|pi| {
+                                let o = 8 + pi * size_of::<V3PlaneEntry>();
+                                bytemuck::pod_read_unaligned(&dir_slice[o..o + size_of::<V3PlaneEntry>()])
+                            })
+                            .collect();
+                        if let Some(meta_ent) = init_entries
+                            .iter()
+                            .find(|e| e.tier_id == PLANE_ID_GPU_EXEC_META)
+                        {
+                            let m_off = meta_ent.offset_u32 as usize;
+                            let m_len = meta_ent.byte_len_u32 as usize;
+                            if m_off % 256 == 0
+                                && m_len >= 256
+                                && m_off.saturating_add(m_len) <= planes_len
+                            {
+                                let mut meta_bytes = vec![0u8; m_len];
+                                hip.download_bytes_async(
+                                    &mut meta_bytes,
+                                    unsafe { (dp as *const c_void).byte_add(m_off) },
+                                    hip_stream,
+                                )?;
+                                if !hip_stream.is_null() {
+                                    hip.stream_synchronize(hip_stream)?;
+                                } else {
+                                    hip.device_synchronize()?;
+                                }
+                                if let Ok((_, meta_hdr, mslice)) =
+                                    parse_gpu_exec_meta_slice(m_off, &meta_bytes)
+                                {
+                                    match self.try_bind_v3_hip_plan_from_exec_meta(
+                                        desc,
+                                        planes_len,
+                                        dp as usize as u64,
+                                        None,
+                                        &init_entries,
+                                        m_off,
+                                        &meta_hdr,
+                                        mslice,
+                                        mask,
+                                        aux,
+                                        hip,
+                                        hip_stream,
+                                        None,
+                                    )? {
+                                        ExecMetaBindOutcome::Bound(plan) => {
+                                            if allow_cache {
+                                                let mut used = self.resident_bytes.lock().unwrap();
+                                                let mut map = self.v3_hip_cache.lock().unwrap();
+                                                let need = plan.vram_bytes as u64;
+                                                if *used + need <= self.vram_budget_bytes {
+                                                    *used += need;
+                                                    map.insert(key, Arc::clone(&plan));
+                                                }
+                                            }
+                                            return Ok(Some(plan));
+                                        }
+                                        ExecMetaBindOutcome::Disallowed => return Ok(None),
+                                        ExecMetaBindOutcome::CompatTranscodeNeeded => {
+                                            if !caller_uses_resident_on_dev {
+                                                return Ok(None);
+                                            }
+                                        }
+                                        ExecMetaBindOutcome::UnsupportedFallback => {}
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut planes_h =
+            self.read_planes_cached(planes_ptr, planes_len, planes_loc, desc, hip_stream)?;
+        if Self::is_raw_passthrough_bytes(desc, &planes_h, expected_raw) {
+            return Ok(None);
+        }
+        let has_comp_init = !aux.scale_ptr.is_null()
+            || !aux.qzeros_ptr.is_null()
+            || !aux.g_idx_ptr.is_null();
+        let sub64_comp_hip = has_comp_init
+            && !(aux.scale_mode == COMP_SCALE_PER_ROW && aux.zero_dtype == 0);
+        let comp_k16_hip = has_comp_init
+            && matches!(
+                aux.scale_mode,
+                COMP_SCALE_PER_BLK16
+                    | COMP_SCALE_PER_BLK16_ALT4
+                    | COMP_SCALE_PER_BLK16_ALT5
+                    | COMP_SCALE_BLOCK2D_INV
+                    | COMP_SCALE_GROUP_ROWMAJ
+                    | COMP_SCALE_GROUP_KMAJ
+            )
+            && (if aux.scale_mode == COMP_SCALE_BLOCK2D_INV {
+                aux.block_k
+            } else {
+                aux.group_size
+            }) <= 16;
+        let mut orig_dyadic_outliers: Vec<(usize, usize, f32)> = Vec::new();
+        if let Ok(Some((m_off, meta_hdr, mslice))) = parse_gpu_exec_meta_from_payload(&planes_h) {
+            visit_dyadic_outliers_in_meta(&meta_hdr, mslice, |rg, kg, vf, is_nz| {
+                if !is_nz && rg < m && kg < k {
+                    orig_dyadic_outliers.push((rg, kg, vf as f32));
+                }
+            })?;
+            if matches!(planes_loc, PtrLocation::Host) && allow_cache {
+                let can_fit_planes = {
+                    let used = *self.resident_bytes.lock().unwrap();
+                    used.saturating_add(planes_h.len() as u64)
+                        .saturating_add(4096)
+                        <= self.vram_budget_bytes
+                };
+                if can_fit_planes {
+                    let (_, init_entries) = parse_v3_payload_directory_slice(&planes_h)?;
+                    let sup_20_21 = hsaco_supports_subfmt_20_21(hip);
+                    let sup_prelim1 = hsaco_supports_prelim1_22_25(hip);
+                    let needs_compat = (!sup_prelim1
+                        && (meta_hdr.meta_flags_u32 & LSI4_EXEC_META_FLAG_HAS_FLAT_OUTLIERS) != 0)
+                        || {
+                            let nb = meta_hdr.mc_num_buckets_u32 as usize;
+                            let boff = meta_hdr.mc_buckets_off_u32 as usize;
+                            let bend = boff + nb * MC_BUCKET_STRIDE_WORDS * 4;
+                            bend <= mslice.len()
+                                && (0..nb).any(|bi| {
+                                    let cfg4 = read_u32_le(
+                                        &mslice[boff..bend],
+                                        bi * MC_BUCKET_STRIDE_WORDS + MC_BUCKET_WORD_SUBFMT_CFG,
+                                    );
+                                    let cfg5 = read_u32_le(
+                                        &mslice[boff..bend],
+                                        bi * MC_BUCKET_STRIDE_WORDS + MC_BUCKET_WORD_ELEM_H64_CFG,
+                                    );
+                                    let sf = (cfg4 & 0xFF) as u8;
+                                    let scf = ((cfg4 >> 8) & 0xFF) as u8;
+                                    let edt = (cfg5 & 0xFF) as u8;
+                                    let is_p1 = (22..=25).contains(&sf);
+                                    let is_20_21 = sf == TILE_SUBFMT_T5_DIRECT_8OCT_IU8_IU4_SP4
+                                        || sf == TILE_SUBFMT_T5_MEMSAVER_SM8_SH4
+                                        || (scf == TILE_SCALE_EXP8_16 && !is_p1);
+                                    (!sup_20_21 && is_20_21)
+                                        || (!sup_prelim1 && is_p1)
+                                        || (sub64_comp_hip
+                                            && !hip_supports_sub64_comp_bucket(
+                                                sf,
+                                                edt,
+                                                comp_k16_hip,
+                                            ))
+                                })
+                        };
+                    if !needs_compat
+                        && !init_entries
+                            .iter()
+                            .any(|e| (e.plane_flags & PLANE_FLAG_CSR_PATCH) != 0)
+                    {
+                        let (b, _) = HipBuffer::upload_raw(&hip.api_arc(), &planes_h)?;
+                        let arc_b = Arc::new(b);
+                        let dev_addr = arc_b.as_raw_ptr() as usize as u64;
+                        match self.try_bind_v3_hip_plan_from_exec_meta(
+                            desc,
+                            planes_h.len(),
+                            dev_addr,
+                            Some(arc_b),
+                            init_entries,
+                            m_off,
+                            &meta_hdr,
+                            mslice,
+                            mask,
+                            aux,
+                            hip,
+                            hip_stream,
+                            None,
+                        )? {
+                            ExecMetaBindOutcome::Bound(plan) => {
+                                let mut used = self.resident_bytes.lock().unwrap();
+                                let mut map = self.v3_hip_cache.lock().unwrap();
+                                let need = plan.vram_bytes as u64;
+                                if *used + need <= self.vram_budget_bytes {
+                                    *used += need;
+                                    map.insert(key, Arc::clone(&plan));
+                                }
+                                return Ok(Some(plan));
+                            }
+                            ExecMetaBindOutcome::Disallowed => return Ok(None),
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
+        let any_h64 = {
+            let Ok((hdr, init_entries)) = parse_v3_payload_directory_slice(&planes_h) else {
+                return Ok(None);
+            };
+            if hdr.block_size != 64 {
+                return Ok(None);
+            }
+            for e in init_entries {
+                if !tier_entry_allowed_under_mask(e, d, mask) {
+                    return Ok(None);
+                }
+                if e.encoding == ENC_TCAS_V2_COMPAT {
+                    return Ok(None);
+                }
+                if (e.plane_flags & PLANE_FLAG_CSR_PATCH) != 0
+                    && (e.plane_flags & PLANE_FLAG_PLANE_B) != 0
+                {
+                    return Ok(None);
+                }
+                if (e.plane_flags & PLANE_FLAG_SIDEBAND) == 0
+                    && (e.plane_flags & PLANE_FLAG_PLANE_B) == 0
+                    && (e.plane_flags & PLANE_FLAG_CSR_PATCH) == 0
+                    && e.tier_id > 0
+                    && e.tier_id < 0x80
+                    && (e.plane_flags & PLANE_FLAG_SWIZZLED_EV_OD) != 0
+                {
+                    let pslice = v3_plane_slice(&planes_h, e)?;
+                    let Ok(shdr) = parse_swizzled_tile_plane_header(pslice) else {
+                        return Ok(None);
+                    };
+                    if !swizzled_subfmt_allowed_under_mask(shdr.subfmt, e.elem_dtype, mask) {
+                        return Ok(None);
+                    }
+                }
+            }
+            let ah = init_entries
+                .iter()
+                .any(|e| (e.plane_flags & PLANE_FLAG_H64) != 0);
+            if ah && (k % 64 != 0) {
+                return Ok(None);
+            }
+            ah
+        };
+
+        let compat_transcoded = transcode_v3_payload_subfmt20_21_compat(
+            &planes_h,
+            d,
+            hsaco_supports_subfmt_20_21(hip),
+            hsaco_supports_prelim1_22_25(hip),
+            sub64_comp_hip,
+            comp_k16_hip,
+        )?;
+        let needs_compat_transcode = compat_transcoded.is_some();
+        if let Some(trans_vec) = compat_transcoded {
+            if !caller_uses_resident_on_dev && matches!(planes_loc, PtrLocation::HipDevice(_)) {
+                return Ok(None);
+            }
+            let used = *self.resident_bytes.lock().unwrap();
+            if used
+                .saturating_add(trans_vec.len() as u64)
+                .saturating_add(4096)
+                > self.vram_budget_bytes
+            {
+                return Ok(None);
+            }
+            planes_h = CachedBytes::Owned(trans_vec);
+        }
+        let (_, entries) = parse_v3_payload_directory_slice(&planes_h)?;
+        let eff_planes_len = planes_h.len();
+
+        let total_b64 = (m * k).div_ceil(64).max(1);
+
+        let a_entries: Vec<&V3PlaneEntry> = entries
+            .iter()
+            .filter(|e| {
+                (e.plane_flags & PLANE_FLAG_SIDEBAND) == 0
+                    && (e.plane_flags & PLANE_FLAG_PLANE_B) == 0
+                    && (e.plane_flags & PLANE_FLAG_CSR_PATCH) == 0
+                    && e.tier_id > 0
+                    && e.tier_id < 0x80
+            })
+            .collect();
+        let b_entries: Vec<&V3PlaneEntry> = entries
+            .iter()
+            .filter(|e| {
+                (e.plane_flags & PLANE_FLAG_SIDEBAND) == 0
+                    && (e.plane_flags & PLANE_FLAG_PLANE_B) != 0
+                    && (e.plane_flags & PLANE_FLAG_CSR_PATCH) == 0
+                    && e.tier_id < 0x80
+            })
+            .collect();
+
+        let swizzled_a_entries: Vec<&V3PlaneEntry> = a_entries
+            .iter()
+            .copied()
+            .filter(|e| (e.plane_flags & PLANE_FLAG_SWIZZLED_EV_OD) != 0)
+            .collect();
+        let block64_a_entries: Vec<&V3PlaneEntry> = a_entries
+            .iter()
+            .copied()
+            .filter(|e| (e.plane_flags & PLANE_FLAG_SWIZZLED_EV_OD) == 0)
+            .collect();
+
+        let (blk_dir_a_buf, uni_a_off, uni_a_meta, uni_a_stride) = if block64_a_entries.is_empty() {
+            (None, 0u32, BLK_META_ZERO_SENTINEL, 0u32)
+        } else if block64_a_entries.len() == 1
+            && swizzled_a_entries.is_empty()
+            && (block64_a_entries[0].plane_flags & PLANE_FLAG_INDEXED_BLOCKS) == 0
+        {
+            let e = block64_a_entries[0];
+            let pslice = v3_plane_slice(&planes_h, e)?;
+            let stride = (pslice.len() / total_b64) as u32;
+            (None, e.offset_u32, pack_v3_block64_meta_word(e), stride)
+        } else {
+            let mut a_with_slices = Vec::with_capacity(block64_a_entries.len());
+            for &e in &block64_a_entries {
+                a_with_slices.push((*e, v3_plane_slice(&planes_h, e)?));
+            }
+            let dir = build_v3_block64_dir_words(&a_with_slices, total_b64)?;
+            let (buf, _) = HipBuffer::upload_raw(&hip.api_arc(), &dir)?;
+            (Some(buf), 0u32, BLK_META_ZERO_SENTINEL, 0u32)
+        };
+
+        let has_plane_b = !b_entries.is_empty();
+        let (blk_dir_b_buf, uni_b_off, uni_b_meta, uni_b_stride) = if !has_plane_b {
+            (None, 0u32, BLK_META_ZERO_SENTINEL, 0u32)
+        } else if b_entries.len() == 1
+            && (b_entries[0].plane_flags & PLANE_FLAG_INDEXED_BLOCKS) == 0
+        {
+            let e = b_entries[0];
+            let pslice = v3_plane_slice(&planes_h, e)?;
+            let stride = (pslice.len() / total_b64) as u32;
+            (None, e.offset_u32, pack_v3_block64_meta_word(e), stride)
+        } else {
+            let mut b_with_slices = Vec::with_capacity(b_entries.len());
+            for &e in &b_entries {
+                b_with_slices.push((*e, v3_plane_slice(&planes_h, e)?));
+            }
+            let dir = build_v3_block64_dir_words(&b_with_slices, total_b64)?;
+            let (buf, _) = HipBuffer::upload_raw(&hip.api_arc(), &dir)?;
+            (Some(buf), 0u32, BLK_META_ZERO_SENTINEL, 0u32)
+        };
+
+        let eff_sign_seed = effective_v3_sign_seed(desc.sign_seed_u64, &planes_h);
+        let sign_mask_buf = if any_h64 {
+            if let Some(sm_bytes) = self.extract_v3_sign_mask(&planes_h) {
+                let num_col_b64 = k / 64;
+                let mut sm_words = vec![0u32; num_col_b64 * 2];
+                for b in 0..num_col_b64 {
+                    if (b + 1) * 8 <= sm_bytes.len() {
+                        sm_words[b * 2] = read_u32_le(&sm_bytes, b * 2);
+                        sm_words[b * 2 + 1] = read_u32_le(&sm_bytes, b * 2 + 1);
+                    }
+                }
+                let (buf, _) = HipBuffer::upload_raw(&hip.api_arc(), &sm_words)?;
+                Some(Arc::new(buf))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let sub64_comp_scale = !aux.scale_ptr.is_null()
+            && aux.scale_mode != COMP_SCALE_NONE
+            && !(aux.scale_mode == COMP_SCALE_PER_ROW && aux.zero_dtype == 0);
+        let aux_comp_opt =
+            if !aux.scale_ptr.is_null() || (aux.tensor_scale_s2_f64 - 1.0).abs() > 0.0 {
+                Some(AuxCompanionHost::load(aux, k, Some(hip), hip_stream)?)
+            } else {
+                None
+            };
+
+        let build_csr_domain = |want_h64: bool| -> Result<
+            (
+                Option<HipBuffer<u32>>,
+                Option<HipBuffer<u32>>,
+                Option<HipBuffer<f32>>,
+            ),
+            String,
+        > {
+            let has_dom = entries.iter().any(|e| {
+                (e.plane_flags & PLANE_FLAG_CSR_PATCH) != 0
+                    && (e.plane_flags & PLANE_FLAG_PLANE_B) == 0
+                    && (((e.plane_flags & PLANE_FLAG_H64) != 0) == want_h64)
+            }) || (!want_h64 && !orig_dyadic_outliers.is_empty());
+            if !has_dom {
+                return Ok((None, None, None));
+            }
+            let mut counts = vec![0u32; m];
+            for e in entries {
+                if (e.plane_flags & PLANE_FLAG_CSR_PATCH) == 0
+                    || (e.plane_flags & PLANE_FLAG_PLANE_B) != 0
+                    || (((e.plane_flags & PLANE_FLAG_H64) != 0) != want_h64)
+                {
+                    continue;
+                }
+                let pslice = v3_plane_slice(&planes_h, e)?;
+                let n_recs = csr_patch_record_count(pslice, e.elem_dtype)?;
+                for rec_idx in 0..n_recs {
+                    let (e_idx, _, _) = decode_csr_patch_record_f64(pslice, rec_idx, e.elem_dtype);
+                    let rg = e_idx / k;
+                    if rg < m {
+                        counts[rg] += 1;
+                    }
+                }
+            }
+            if !want_h64 {
+                for &(rg, _, _) in &orig_dyadic_outliers {
+                    if rg < m {
+                        counts[rg] += 1;
+                    }
+                }
+            }
+            let mut row_off = vec![0u32; m + 1];
+            for r in 0..m {
+                row_off[r + 1] = row_off[r] + counts[r];
+            }
+            let nnz = row_off[m] as usize;
+            if nnz == 0 {
+                return Ok((None, None, None));
+            }
+            let mut wpos = row_off[..m].to_vec();
+            let mut col_k = vec![0u32; nnz];
+            let mut vals = vec![0.0f32; nnz];
+            for e in entries {
+                if (e.plane_flags & PLANE_FLAG_CSR_PATCH) == 0
+                    || (e.plane_flags & PLANE_FLAG_PLANE_B) != 0
+                    || (((e.plane_flags & PLANE_FLAG_H64) != 0) != want_h64)
+                {
+                    continue;
+                }
+                let pslice = v3_plane_slice(&planes_h, e)?;
+                let n_recs = csr_patch_record_count(pslice, e.elem_dtype)?;
+                for rec_idx in 0..n_recs {
+                    let (e_idx, val_f64, _) =
+                        decode_csr_patch_record_f64(pslice, rec_idx, e.elem_dtype);
+                    let rg = e_idx / k;
+                    let kg = e_idx % k;
+                    if rg < m {
+                        let p = wpos[rg] as usize;
+                        wpos[rg] += 1;
+                        col_k[p] = kg as u32;
+                        let eff_val = if !want_h64 && sub64_comp_scale {
+                            if let Some(ref aux_comp) = aux_comp_opt {
+                                val_f64 * aux_comp.comp_elem_scale_at(rg, kg, m, k)
+                            } else {
+                                val_f64
+                            }
+                        } else {
+                            val_f64
+                        };
+                        vals[p] = eff_val as f32;
+                    }
+                }
+            }
+            if !want_h64 {
+                for &(rg, kg, vf) in &orig_dyadic_outliers {
+                    if rg < m {
+                        let p = wpos[rg] as usize;
+                        wpos[rg] += 1;
+                        col_k[p] = kg as u32;
+                        let eff_val = if sub64_comp_scale {
+                            if let Some(ref aux_comp) = aux_comp_opt {
+                                (vf as f64) * aux_comp.comp_elem_scale_at(rg, kg, m, k)
+                            } else {
+                                vf as f64
+                            }
+                        } else {
+                            vf as f64
+                        };
+                        vals[p] = eff_val as f32;
+                    }
+                }
+            }
+            let bro = self.upload_plan_slice_from_slab(hip, &row_off)?;
+            let bck = self.upload_plan_slice_from_slab(hip, &col_k)?;
+            let bv = self.upload_plan_slice_from_slab(hip, &vals)?;
+            Ok((Some(bro), Some(bck), Some(bv)))
+        };
+
+        let (csr_ro_buf, csr_ck_buf, csr_v_buf) = build_csr_domain(false)?;
+        let (h64_csr_ro_buf, h64_csr_ck_buf, h64_csr_v_buf) = build_csr_domain(true)?;
+
+        let compute_row_max_sc = |aux_comp_opt: &Option<AuxCompanionHost>, r: usize| -> f64 {
+            if let Some(ref aux_comp) = aux_comp_opt {
+                match aux.scale_mode {
+                    COMP_SCALE_NONE => aux.tensor_scale_s2_f64.abs(),
+                    COMP_SCALE_PER_ROW => aux_comp.scale_at(r, 0, m, k).abs(),
+                    _ => {
+                        let step = if matches!(
+                            aux.scale_mode,
+                            COMP_SCALE_PER_BLK16
+                                | COMP_SCALE_PER_BLK16_ALT4
+                                | COMP_SCALE_PER_BLK16_ALT5
+                        ) {
+                            16
+                        } else if aux.scale_mode == COMP_SCALE_BLOCK2D_INV {
+                            aux.block_k.max(1)
+                        } else {
+                            aux.group_size.max(1)
+                        };
+                        let mut ms = 0.0f64;
+                        let mut kg = 0usize;
+                        while kg < k {
+                            ms = ms.max(aux_comp.scale_at(r, kg, m, k).abs());
+                            kg += step;
+                        }
+                        ms
+                    }
+                }
+            } else {
+                1.0
+            }
+        };
+
+        let mut all_zero_err = true;
+        let row_err_buf =
+            if let Some(renv) = entries.iter().find(|e| e.tier_id == PLANE_TIER_ROW_ENVELOPE) {
+                let renv_bytes = v3_plane_slice(&planes_h, renv)?;
+                if renv_bytes.len() >= m * 16 {
+                    let mut row_err_f32 = vec![0.0f32; m];
+                    for (r, slot) in row_err_f32.iter_mut().enumerate() {
+                        let res_sq = read_f32_le(renv_bytes, r * 4 + 3).max(0.0) as f64;
+                        if res_sq == 0.0 {
+                            *slot = 0.0;
+                            continue;
+                        }
+                        let prod = res_sq.sqrt() * compute_row_max_sc(&aux_comp_opt, r);
+                        *slot = if prod == 0.0 {
+                            0.0
+                        } else {
+                            ((prod as f32).max(0.0)).next_up()
+                        };
+                    }
+                    all_zero_err = row_err_f32.iter().all(|&v| v == 0.0);
+                    let (ber, _) = HipBuffer::upload_raw(&hip.api_arc(), &row_err_f32)?;
+                    Some(ber)
+                } else {
+                    None
+                }
+            } else if has_plane_b
+                && b_entries.len() == 1
+                && b_entries[0].encoding == ENC_SWIZZLED_INT8
+                && (b_entries[0].plane_flags & PLANE_FLAG_INDEXED_BLOCKS) == 0
+            {
+                let pslice = v3_plane_slice(&planes_h, b_entries[0])?;
+                if let Ok(shdr) = parse_swizzled_tile_plane_header(pslice) {
+                    let num_tm = m.div_ceil(16);
+                    let num_tk = k.div_ceil(64);
+                    let sc_stride = match shdr.scale_fmt {
+                        TILE_SCALE_NONE
+                        | TILE_SCALE_BF16_16
+                        | TILE_SCALE_F32_16
+                        | TILE_SCALE_BF16_PAIR_16
+                        | TILE_SCALE_EXP8_16 => tile_scale_stride_bytes(shdr.scale_fmt),
+                        _ => usize::MAX,
+                    };
+                    let va_stride = (shdr.va_slices as usize) * 256;
+                    let total_t = num_tm * num_tk;
+                    let va_end = (shdr.va_offset as usize).saturating_add(total_t * va_stride);
+                    let sc_end = (shdr.scale_offset as usize)
+                        .saturating_add(total_t.saturating_mul(sc_stride));
+                    if shdr.subfmt == TILE_SUBFMT_T4_WMMA_IU8_DENSE
+                        && shdr.idx_offset == 0
+                        && (shdr.tile_count as usize) >= total_t
+                        && sc_stride != usize::MAX
+                        && va_end <= pslice.len()
+                        && sc_end <= pslice.len()
+                    {
+                        let mut row_err_f32 = vec![0.0f32; m];
+                        for tm in 0..num_tm {
+                            for r in 0..16usize {
+                                let row = tm * 16 + r;
+                                if row >= m {
+                                    continue;
+                                }
+                                let max_sc = compute_row_max_sc(&aux_comp_opt, row);
+                                let mut sq_sum = 0.0f64;
+                                for cb in 0..num_tk {
+                                    let tid = tm * num_tk + cb;
+                                    let sc_off = (shdr.scale_offset as usize) + tid * sc_stride;
+                                    let tsc = match shdr.scale_fmt {
+                                        TILE_SCALE_NONE => 1.0f64,
+                                        TILE_SCALE_BF16_16 => {
+                                            let u = u16::from_le_bytes([
+                                                pslice[sc_off + r * 2],
+                                                pslice[sc_off + r * 2 + 1],
+                                            ]);
+                                            f32::from_bits((u as u32) << 16) as f64
+                                        }
+                                        TILE_SCALE_EXP8_16 => {
+                                            let e = pslice[sc_off + r];
+                                            if e == 0 {
+                                                0.0
+                                            } else {
+                                                2.0f64.powi((e as i32) - 141)
+                                            }
+                                        }
+                                        _ => f32::from_le_bytes(
+                                            pslice[sc_off + r * 4..sc_off + r * 4 + 4]
+                                                .try_into()
+                                                .unwrap(),
+                                        ) as f64,
+                                    };
+                                    if tsc == 0.0 {
+                                        continue;
+                                    }
+                                    let va_off = (shdr.va_offset as usize) + tid * va_stride;
+                                    for g in 0..4usize {
+                                        for half in 0..2usize {
+                                            let lane = (half << 4) | r;
+                                            for b in 0..8usize {
+                                                let col = cb * 64 + g * 16 + half * 8 + b;
+                                                if col < k {
+                                                    let q8 = pslice
+                                                        [va_off + g * 256 + lane * 8 + b]
+                                                        as i8 as f64;
+                                                    let v = q8 * tsc;
+                                                    sq_sum += v * v;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                let prod = sq_sum.sqrt() * max_sc;
+                                row_err_f32[row] = if prod == 0.0 {
+                                    0.0
+                                } else {
+                                    ((prod as f32).max(0.0)).next_up()
+                                };
+                            }
+                        }
+                        all_zero_err = row_err_f32.iter().all(|&v| v == 0.0);
+                        let (ber, _) = HipBuffer::upload_raw(&hip.api_arc(), &row_err_f32)?;
+                        Some(ber)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else if let Ok(Some((_, meta_h, msl))) = parse_gpu_exec_meta_from_payload(&planes_h) {
+                let re_off = meta_h.row_err_off_u32 as usize;
+                let re_end = re_off.saturating_add(m * 4);
+                if re_off != 0 && (meta_h.row_err_count_u32 as usize) >= m && re_end <= msl.len() {
+                    if aux.scale_ptr.is_null()
+                        && (aux.tensor_scale_s2 - meta_h.tensor_scale_s2_f32).abs() == 0.0
+                    {
+                        let mut row_err_f32 = vec![0.0f32; m];
+                        for (r, slot) in row_err_f32.iter_mut().enumerate() {
+                            *slot = read_f32_le(&msl[re_off..re_end], r);
+                        }
+                        all_zero_err = row_err_f32.iter().all(|&v| v == 0.0);
+                        Some(self.upload_plan_slice_from_slab(hip, &row_err_f32)?)
+                    } else {
+                        let base_s2 = (meta_h.tensor_scale_s2_f32 as f64).abs().max(1e-38);
+                        let mut row_err_f32 = vec![0.0f32; m];
+                        for (r, slot) in row_err_f32.iter_mut().enumerate() {
+                            let pre_err = read_f32_le(&msl[re_off..re_end], r).max(0.0) as f64;
+                            if pre_err == 0.0 {
+                                *slot = 0.0;
+                                continue;
+                            }
+                            let unscaled = if (meta_h.tensor_scale_s2_f32 - 1.0).abs() > 0.0
+                                && meta_h.tensor_scale_s2_f32 != 0.0
+                            {
+                                pre_err / base_s2
+                            } else {
+                                pre_err
+                            };
+                            let prod = unscaled * compute_row_max_sc(&aux_comp_opt, r);
+                            *slot = if prod == 0.0 {
+                                0.0
+                            } else {
+                                ((prod as f32).max(0.0)).next_up()
+                            };
+                        }
+                        all_zero_err = row_err_f32.iter().all(|&v| v == 0.0);
+                        Some(self.upload_plan_slice_from_slab(hip, &row_err_f32)?)
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+        let mut scale_buf = None;
+        let scale_dev_addr: u64 = match aux.scale_loc {
+            PtrLocation::Null => 0,
+            PtrLocation::HipDevice(dp) => dp as usize as u64,
+            PtrLocation::Host => {
+                let s =
+                    unsafe { std::slice::from_raw_parts(aux.scale_ptr as *const u8, aux.scale_len_bytes) };
+                let (b, _) = HipBuffer::upload_raw(&hip.api_arc(), s)?;
+                let addr = b.as_raw_ptr() as usize as u64;
+                scale_buf = Some(b);
+                addr
+            }
+        };
+
+        let mut qzeros_buf = None;
+        let qzeros_dev_addr: u64 = match aux.qzeros_loc {
+            PtrLocation::Null => 0,
+            PtrLocation::HipDevice(dp) => dp as usize as u64,
+            PtrLocation::Host => {
+                let s = unsafe {
+                    std::slice::from_raw_parts(aux.qzeros_ptr as *const u8, aux.qzeros_len_bytes)
+                };
+                let (b, _) = HipBuffer::upload_raw(&hip.api_arc(), s)?;
+                let addr = b.as_raw_ptr() as usize as u64;
+                qzeros_buf = Some(b);
+                addr
+            }
+        };
+
+        let mut g_idx_buf = None;
+        let mut perm_k_buf: Option<Arc<HipBuffer<u32>>> = None;
+        let mut g_idx_dev_addr: u64 = match aux.g_idx_loc {
+            PtrLocation::Null => 0,
+            PtrLocation::HipDevice(dp) => dp as usize as u64,
+            PtrLocation::Host => {
+                let s =
+                    unsafe { std::slice::from_raw_parts(aux.g_idx_ptr as *const u8, aux.g_idx_len_bytes) };
+                let (b, _) = HipBuffer::upload_raw(&hip.api_arc(), s)?;
+                let addr = b.as_raw_ptr() as usize as u64;
+                g_idx_buf = Some(b);
+                addr
+            }
+        };
+
+        let mut emb_bias_buf = None;
+        let mut emb_bias_dtype = 0u8;
+        if aux.bias_ptr.is_null() {
+            if let Some((bvec, bdt)) = self.extract_v3_bias_bytes(&planes_h) {
+                if bvec.len() >= dtype_byte_len(bdt, m) {
+                    let (b, _) = HipBuffer::upload_raw(&hip.api_arc(), &bvec)?;
+                    emb_bias_buf = Some(b);
+                    emb_bias_dtype = bdt;
+                }
+            }
+        }
+
+        let resident_planes_buf = if needs_compat_transcode {
+            if matches!(planes_loc, PtrLocation::Null) {
+                return Ok(None);
+            }
+            let (b, _) = HipBuffer::upload_raw(&hip.api_arc(), &planes_h)?;
+            Some(Arc::new(b))
+        } else {
+            match planes_loc {
+                PtrLocation::HipDevice(_) => None,
+                PtrLocation::Host => {
+                    let can_fit_planes = allow_cache && {
+                        let used = *self.resident_bytes.lock().unwrap();
+                        used.saturating_add(planes_h.len() as u64)
+                            .saturating_add(4096)
+                            <= self.vram_budget_bytes
+                    };
+                    if can_fit_planes {
+                        let (b, _) = HipBuffer::upload_raw(&hip.api_arc(), &planes_h)?;
+                        Some(Arc::new(b))
+                    } else {
+                        None
+                    }
+                }
+                PtrLocation::Null => return Ok(None),
+            }
+        };
+
+        let has_companion = scale_dev_addr != 0 || qzeros_dev_addr != 0 || g_idx_dev_addr != 0;
+        let static_flags: u32 = (if has_plane_b {
+            V3_STATIC_FLAG_HAS_PLANE_B
+        } else {
+            0
+        }) | (if has_companion {
+            V3_STATIC_FLAG_HAS_COMPANION
+        } else {
+            0
+        }) | (if any_h64 {
+            V3_STATIC_FLAG_ANY_H64
+        } else {
+            0
+        });
+
+        let dir_a_addr = blk_dir_a_buf
+            .as_ref()
+            .map(|b| b.as_raw_ptr() as usize as u64)
+            .unwrap_or(0);
+        let dir_b_addr = blk_dir_b_buf
+            .as_ref()
+            .map(|b| b.as_raw_ptr() as usize as u64)
+            .unwrap_or(0);
+        let sm_addr = sign_mask_buf
+            .as_ref()
+            .map(|b| b.as_raw_ptr() as usize as u64)
+            .unwrap_or(0);
+        let csr_ro_addr = csr_ro_buf
+            .as_ref()
+            .map(|b| b.as_raw_ptr() as usize as u64)
+            .unwrap_or(0);
+        let csr_ck_addr = csr_ck_buf
+            .as_ref()
+            .map(|b| b.as_raw_ptr() as usize as u64)
+            .unwrap_or(0);
+        let csr_v_addr = csr_v_buf
+            .as_ref()
+            .map(|b| b.as_raw_ptr() as usize as u64)
+            .unwrap_or(0);
+        let h64_csr_ro_addr = h64_csr_ro_buf
+            .as_ref()
+            .map(|b| b.as_raw_ptr() as usize as u64)
+            .unwrap_or(0);
+        let h64_csr_ck_addr = h64_csr_ck_buf
+            .as_ref()
+            .map(|b| b.as_raw_ptr() as usize as u64)
+            .unwrap_or(0);
+        let h64_csr_v_addr = h64_csr_v_buf
+            .as_ref()
+            .map(|b| b.as_raw_ptr() as usize as u64)
+            .unwrap_or(0);
+        let csr_flag: u32 = if csr_ro_addr != 0 && csr_ck_addr != 0 && csr_v_addr != 0 {
+            1
+        } else {
+            0
+        };
+        let h64_csr_flag: bool =
+            h64_csr_ro_addr != 0 && h64_csr_ck_addr != 0 && h64_csr_v_addr != 0;
+        let comp_cfg0: u32 = (aux.scale_dtype as u32)
+            | ((aux.zero_dtype as u32) << 8)
+            | ((aux.scale_mode & 0xFF) << 16)
+            | (if aux.gptq_v1_plus_one { 1u32 << 24 } else { 0 });
+        let group_size_packed: u32 = if aux.scale_mode == COMP_SCALE_BLOCK2D_INV {
+            ((aux.block_k & 0xFFFF) | ((aux.block_n & 0xFFFF) << 16)) as u32
+        } else {
+            (aux.group_size & 0xFFFF) as u32
+        };
+
+        // Build `mc_plan_buf` (`32 + 8 * num_buckets` words) whenever `SwizzledTilePlaneHeader` planes exist
+        // or when a `[16*TM, 64*TK]` tensor is `100%` `T0` Zero (`a_entries` & `b_entries` empty).
+        let can_build_mc = m >= 1
+            && k >= 1
+            && (hsaco_supports_subfmt_20_21(hip)
+                || (m >= 16 && m % 16 == 0 && k >= 64 && k % 64 == 0))
+            && (!swizzled_a_entries.is_empty()
+                || (block64_a_entries.is_empty() && b_entries.is_empty()));
+        if !can_build_mc && (!swizzled_a_entries.is_empty() || h64_csr_flag) {
+            return Ok(None);
+        }
+
+        let mut tile_dir_buf: Option<HipBuffer<u32>> = None;
+        let mut mc_plan_buf: Option<HipBuffer<u32>> = None;
+        let mut needs_nat = false;
+        let mut needs_h64 = false;
+        let mut nat_views: u8 = 0;
+        let mut h64_views: u8 = 0;
+        let needs_x_h64_f32 = h64_csr_flag;
+        let mut can_run_mc_gemm = false;
+        let mut mc_fam_flags: u32 = 0;
+        let mut fused_gemv_mode: Option<u8> = None;
+
+        if can_build_mc {
+            let num_tiles_m = m.div_ceil(16);
+            let num_b64_col = k.div_ceil(64);
+            let total_tiles = num_tiles_m * num_b64_col;
+            let has_rem_blocks = !block64_a_entries.is_empty() || has_plane_b;
+            let comp_k16 = has_companion
+                && matches!(
+                    aux.scale_mode,
+                    COMP_SCALE_PER_BLK16
+                        | COMP_SCALE_PER_BLK16_ALT4
+                        | COMP_SCALE_PER_BLK16_ALT5
+                        | COMP_SCALE_BLOCK2D_INV
+                        | COMP_SCALE_GROUP_ROWMAJ
+                        | COMP_SCALE_GROUP_KMAJ
+                )
+                && (if aux.scale_mode == COMP_SCALE_BLOCK2D_INV {
+                    aux.block_k
+                } else {
+                    aux.group_size
+                }) <= 16;
+            let per_row_comp_only =
+                has_companion && aux.scale_mode == COMP_SCALE_PER_ROW && aux.zero_dtype == 0;
+            let sub64_comp = has_companion && !per_row_comp_only;
+            if sub64_comp && aux.scale_mode == COMP_SCALE_BLOCK2D_INV && (aux.block_k % 16 != 0) {
+                can_run_mc_gemm = false;
+            } else {
+                can_run_mc_gemm = !has_rem_blocks;
+            }
+
+            let mut buckets_words: Vec<u32> =
+                Vec::with_capacity(swizzled_a_entries.len() * MC_BUCKET_STRIDE_WORDS);
+            let mut parsed_swiz: Vec<(&V3PlaneEntry, SwizzledTilePlaneHeader, &[u8])> =
+                Vec::with_capacity(swizzled_a_entries.len());
+            for e in &swizzled_a_entries {
+                let pslice = v3_plane_slice(&planes_h, e)?;
+                let shdr = parse_swizzled_tile_plane_header(pslice)?;
+                let is_h = (e.plane_flags & PLANE_FLAG_H64) != 0;
+                let v = if hip.is_rdna4() {
+                    subfmt_act_views_rdna4(shdr.subfmt, e.elem_dtype, comp_k16, sub64_comp)
+                } else {
+                    ACT_VIEW_IU8
+                };
+                if is_h {
+                    needs_h64 = true;
+                    h64_views |= v;
+                } else {
+                    needs_nat = true;
+                    nat_views |= v;
+                }
+                if sub64_comp {
+                    let sub_ok = mc_family_bit_for_bucket(shdr.subfmt, shdr.va_slices, true) != 0
+                        && (shdr.subfmt != TILE_SUBFMT_T1_SWMMAC_IU4_2OF4
+                            || (e.elem_dtype == LSI4_DTYPE_NVFP4 && comp_k16));
+                    if !sub_ok {
+                        can_run_mc_gemm = false;
+                    }
+                }
+                mc_fam_flags |= mc_family_bit_for_bucket(shdr.subfmt, shdr.va_slices, sub64_comp);
+                let cfg4 = (shdr.subfmt as u32)
+                    | ((shdr.scale_fmt as u32) << 8)
+                    | ((shdr.va_slices as u32) << 16)
+                    | ((shdr.aux_stride_64 as u32) << 24);
+                let cfg5 = (e.elem_dtype as u32) | (if is_h { 1u32 << 8 } else { 0 });
+                let mut bkt = [0u32; MC_BUCKET_STRIDE_WORDS];
+                bkt[MC_BUCKET_WORD_PLANE_OFFSET] = e.offset_u32;
+                bkt[MC_BUCKET_WORD_VA_OFFSET] = shdr.va_offset;
+                bkt[MC_BUCKET_WORD_SCALE_OFFSET] = shdr.scale_offset;
+                bkt[MC_BUCKET_WORD_AUX_OFFSET] = shdr.aux_offset;
+                bkt[MC_BUCKET_WORD_SUBFMT_CFG] = cfg4;
+                bkt[MC_BUCKET_WORD_ELEM_H64_CFG] = cfg5;
+                bkt[MC_BUCKET_WORD_TILE_COUNT] = shdr.tile_count;
+                buckets_words.extend_from_slice(&bkt);
+                parsed_swiz.push((e, shdr, pslice));
+            }
+            if h64_csr_flag {
+                needs_h64 = true;
+                h64_views |= ACT_VIEW_IU8;
+            }
+
+            let is_uniform_single = parsed_swiz.len() == 1
+                && parsed_swiz[0].1.idx_offset == 0
+                && (parsed_swiz[0].1.tile_count as usize) == total_tiles
+                && block64_a_entries.is_empty();
+
+            let mut any_t0_tile = parsed_swiz.is_empty();
+            if !is_uniform_single && !parsed_swiz.is_empty() {
+                let mut tdir = vec![0u32; total_tiles * 2];
+                if !block64_a_entries.is_empty() {
+                    for e in &block64_a_entries {
+                        let pslice = v3_plane_slice(&planes_h, e)?;
+                        if (e.plane_flags & PLANE_FLAG_INDEXED_BLOCKS) != 0 {
+                            let (count, _, idx_slice, _, _) = unpack_indexed_plane_local(pslice)?;
+                            for i in 0..count {
+                                let blk_id = read_u32_le(idx_slice, i) as usize;
+                                if blk_id < total_b64 {
+                                    let r = blk_id / num_b64_col;
+                                    let cb = blk_id % num_b64_col;
+                                    let tid = (r / 16) * num_b64_col + cb;
+                                    if tid < total_tiles {
+                                        tdir[tid * 2 + 1] = TILE_DIR_FALLBACK_BLOCK64;
+                                    }
+                                }
+                            }
+                        } else {
+                            for tid in 0..total_tiles {
+                                tdir[tid * 2 + 1] = TILE_DIR_FALLBACK_BLOCK64;
+                            }
+                        }
+                    }
+                }
+                for (b_idx, &(_e, shdr, pslice)) in parsed_swiz.iter().enumerate() {
+                    if shdr.idx_offset == 0 {
+                        for t_idx in 0..(shdr.tile_count as usize).min(total_tiles) {
+                            tdir[t_idx * 2] = t_idx as u32;
+                            tdir[t_idx * 2 + 1] = (b_idx as u32) | ((shdr.subfmt as u32) << 8);
+                        }
+                    } else {
+                        let ioff = shdr.idx_offset as usize;
+                        let cnt = shdr.tile_count as usize;
+                        if ioff + cnt * 4 > pslice.len() {
+                            return Ok(None);
+                        }
+                        let idx_s = &pslice[ioff..ioff + cnt * 4];
+                        for t_idx in 0..cnt {
+                            let tid = read_u32_le(idx_s, t_idx) as usize;
+                            if tid < total_tiles {
+                                tdir[tid * 2] = t_idx as u32;
+                                tdir[tid * 2 + 1] = (b_idx as u32) | ((shdr.subfmt as u32) << 8);
+                            }
+                        }
+                    }
+                }
+                any_t0_tile = (0..total_tiles).any(|tid| ((tdir[tid * 2 + 1] >> 8) & 0xFF) == 0);
+                let (tbuf, _) = HipBuffer::upload_raw(&hip.api_arc(), &tdir)?;
+                tile_dir_buf = Some(tbuf);
+            }
+            let gidx_canon_sorted = parsed_swiz
+                .iter()
+                .any(|&(e, _, _)| (e.plane_flags & PLANE_FLAG_GIDX_CANON_SORTED) != 0);
+            let mut gidx_per_g16 = false;
+            if !aux.g_idx_ptr.is_null() && can_run_mc_gemm {
+                let gb = read_ptr_to_host(
+                    aux.g_idx_ptr,
+                    aux.g_idx_len_bytes,
+                    aux.g_idx_loc,
+                    Some(hip),
+                    hip_stream,
+                )?;
+                if gidx_canon_sorted {
+                    if let Some((g16, order)) = derive_canon_gidx_g16_and_perm(&gb, k) {
+                        let (gb16, _) = HipBuffer::upload_raw(
+                            &hip.api_arc(),
+                            bytemuck::cast_slice::<u32, u8>(&g16),
+                        )?;
+                        g_idx_dev_addr = gb16.as_raw_ptr() as usize as u64;
+                        g_idx_buf = Some(gb16);
+                        gidx_per_g16 = true;
+                        perm_k_buf = Some(self.get_or_upload_perm_k(hip, order)?);
+                    } else {
+                        can_run_mc_gemm = false;
+                    }
+                } else if gb.len() >= k * 4 {
+                    for b16 in 0..(k / 16) {
+                        let g0 = read_u32_le(&gb, b16 * 16);
+                        if (1..16).any(|j| read_u32_le(&gb, b16 * 16 + j) != g0) {
+                            can_run_mc_gemm = false;
+                            break;
+                        }
+                    }
+                }
+            }
+            if !aux.qzeros_ptr.is_null() && aux.zero_dtype != 0 && any_t0_tile {
+                can_run_mc_gemm = false;
+            }
+
+            let tdir_addr = tile_dir_buf
+                .as_ref()
+                .map(|b| b.as_raw_ptr() as usize as u64)
+                .unwrap_or(0);
+            let mc_static_flags: u32 = (if has_companion {
+                MC_STATIC_FLAG_HAS_COMPANION
+            } else {
+                0
+            }) | (if csr_flag != 0 {
+                MC_STATIC_FLAG_HAS_NAT_CSR
+            } else {
+                0
+            }) | (if h64_csr_flag {
+                MC_STATIC_FLAG_HAS_H64_CSR
+            } else {
+                0
+            }) | (if comp_k16 {
+                MC_STATIC_FLAG_COMP_K16
+            } else {
+                0
+            }) | (if gidx_per_g16 {
+                MC_STATIC_FLAG_G_IDX_PER_G16
+            } else {
+                0
+            });
+
+            let mut mc_words = vec![0u32; MC_PLAN_HEADER_WORDS + buckets_words.len()];
+            mc_words[MC_WORD_TILE_DIR_LO] = tdir_addr as u32;
+            mc_words[MC_WORD_TILE_DIR_HI] = (tdir_addr >> 32) as u32;
+            mc_words[MC_WORD_SCALE_DEV_LO] = scale_dev_addr as u32;
+            mc_words[MC_WORD_SCALE_DEV_HI] = (scale_dev_addr >> 32) as u32;
+            mc_words[MC_WORD_QZEROS_DEV_LO] = qzeros_dev_addr as u32;
+            mc_words[MC_WORD_QZEROS_DEV_HI] = (qzeros_dev_addr >> 32) as u32;
+            mc_words[MC_WORD_G_IDX_DEV_LO] = g_idx_dev_addr as u32;
+            mc_words[MC_WORD_G_IDX_DEV_HI] = (g_idx_dev_addr >> 32) as u32;
+            mc_words[MC_WORD_NAT_CSR_ROW_OFF_LO] = csr_ro_addr as u32;
+            mc_words[MC_WORD_NAT_CSR_ROW_OFF_HI] = (csr_ro_addr >> 32) as u32;
+            mc_words[MC_WORD_NAT_CSR_COL_IDX_LO] = csr_ck_addr as u32;
+            mc_words[MC_WORD_NAT_CSR_COL_IDX_HI] = (csr_ck_addr >> 32) as u32;
+            mc_words[MC_WORD_NAT_CSR_VALS_LO] = csr_v_addr as u32;
+            mc_words[MC_WORD_NAT_CSR_VALS_HI] = (csr_v_addr >> 32) as u32;
+            mc_words[MC_WORD_H64_CSR_ROW_OFF_LO] = h64_csr_ro_addr as u32;
+            mc_words[MC_WORD_H64_CSR_ROW_OFF_HI] = (h64_csr_ro_addr >> 32) as u32;
+            mc_words[MC_WORD_H64_CSR_COL_IDX_LO] = h64_csr_ck_addr as u32;
+            mc_words[MC_WORD_H64_CSR_COL_IDX_HI] = (h64_csr_ck_addr >> 32) as u32;
+            mc_words[MC_WORD_H64_CSR_VALS_LO] = h64_csr_v_addr as u32;
+            mc_words[MC_WORD_H64_CSR_VALS_HI] = (h64_csr_v_addr >> 32) as u32;
+            mc_words[MC_WORD_PLANES_BYTE_LEN] = eff_planes_len as u32;
+            mc_words[MC_WORD_COMP_CFG0] = comp_cfg0;
+            mc_words[MC_WORD_GROUP_SIZE_PACKED] = group_size_packed;
+            mc_words[MC_WORD_SCALE_COLS] = aux.scale_cols as u32;
+            mc_words[MC_WORD_STATIC_FLAGS] = mc_static_flags;
+            mc_words[MC_WORD_NUM_BUCKETS] = parsed_swiz.len() as u32;
+            mc_words[MC_WORD_NATIVE_DTYPE] = d as u32;
+            let act_dt = if Self::should_promote_bfp24(desc, !aux.qzeros_ptr.is_null()) {
+                LSI4_DTYPE_F32
+            } else {
+                LSI4_DTYPE_BF16
+            };
+            let prec_tier = RuntimeIntPrecisionTier::select(d, act_dt);
+            mc_words[MC_WORD_ACT_PRECISION_CFG] = (act_dt as u32) | ((prec_tier as u32) << 8);
+            let master_lut_addr = hip.master_lut_dev_addr();
+            mc_words[MC_WORD_MASTER_LUT_LO] = master_lut_addr as u32;
+            mc_words[MC_WORD_MASTER_LUT_HI] = (master_lut_addr >> 32) as u32;
+            mc_words[MC_PLAN_HEADER_WORDS..].copy_from_slice(&buckets_words);
+
+            let eff_is_strict = self.effective_is_strict(desc);
+            if can_run_mc_gemm && mc_fam_flags == 0 {
+                mc_fam_flags = MC_CALL_FAM_DIRECT;
+            }
+            fused_gemv_mode = compute_v3_rdna4_fused_gemv_mode(
+                hip,
+                d,
+                eff_is_strict,
+                aux,
+                m,
+                k,
+                can_run_mc_gemm,
+                needs_h64,
+                h64_csr_flag,
+                csr_flag != 0,
+                has_plane_b,
+                has_companion,
+                &buckets_words,
+            );
+            if perm_k_buf.is_some() {
+                fused_gemv_mode = None;
+            }
+            let mbuf = self.upload_plan_slice_from_slab(hip, &mc_words)?;
+            mc_plan_buf = Some(mbuf);
+        }
+
+        let funnel_b_swiz7_ok = b_entries.len() == 1
+            && b_entries[0].encoding == ENC_SWIZZLED_INT8
+            && (b_entries[0].plane_flags & PLANE_FLAG_INDEXED_BLOCKS) == 0
+            && v3_plane_slice(&planes_h, b_entries[0])
+                .ok()
+                .and_then(|s| parse_swizzled_tile_plane_header(s).ok())
+                .is_some_and(|sh| {
+                    sh.subfmt == TILE_SUBFMT_T4_WMMA_IU8_DENSE && sh.idx_offset == 0
+                });
+        let funnel_b_lpb7_ok = b_entries.len() == 1
+            && b_entries[0].encoding == ENC_SPLIT3_BF16
+            && (b_entries[0].plane_flags & PLANE_FLAG_INDEXED_BLOCKS) == 0
+            && v3_plane_slice(&planes_h, b_entries[0])
+                .ok()
+                .is_some_and(is_subfmt7_split3_plane_b);
+        let funnel_subfmt7_ok = mc_plan_buf.is_some()
+            && !swizzled_a_entries.is_empty()
+            && block64_a_entries.is_empty()
+            && swizzled_a_entries.iter().all(|e| {
+                v3_plane_slice(&planes_h, e)
+                    .ok()
+                    .and_then(|s| parse_swizzled_tile_plane_header(s).ok())
+                    .is_some_and(|sh| matches!(sh.subfmt, 0 | TILE_SUBFMT_T4_WMMA_IU8_DENSE))
+            })
+            && (b_entries.is_empty()
+                || funnel_b_swiz7_ok
+                || funnel_b_lpb7_ok
+                || (k % 64 == 0
+                    && b_entries.iter().all(|e| {
+                        matches!(
+                            e.encoding,
+                            ENC_PASSTHROUGH | ENC_BF16_CAST | ENC_F16_CAST | ENC_F32_CAST
+                        )
+                    })));
+        let funnel_block64_ok = swizzled_a_entries.is_empty()
+            && (k % 64 == 0)
+            && block64_a_entries.iter().all(|e| {
+                matches!(
+                    e.encoding,
+                    ENC_BAOST4_CLZ_KB1
+                        | ENC_SPLIT3_BF16
+                        | ENC_PASSTHROUGH
+                        | ENC_BF16_CAST
+                        | ENC_F16_CAST
+                        | ENC_F32_CAST
+                )
+            })
+            && b_entries.iter().all(|e| e.encoding == ENC_SPLIT3_BF16);
+        let is_moe_proj_role = matches!(
+            desc.role,
+            r if r == TensorRole::MoeExpert3D as u8 || r == TensorRole::MoeRouterGate as u8
+        );
+        let is_2d3d_proj_role = TensorRole::is_projection_u8(desc.role);
+        let can_run_funnel_mc = hip.has_matrix_core_kernels()
+            && !is_moe_proj_role
+            && (!b_entries.is_empty()
+                || (!is_2d3d_proj_role
+                    && (desc.role == TensorRole::EmbedOrTiedLmHead as u8
+                        || desc.role == TensorRole::GenericNd as u8)))
+            && csr_ro_buf.is_none()
+            && h64_csr_ro_buf.is_none()
+            && aux.qzeros_ptr.is_null()
+            && matches!(aux.scale_mode, COMP_SCALE_NONE | COMP_SCALE_PER_ROW)
+            && matches!(
+                d,
+                LSI4_DTYPE_BF16
+                    | LSI4_DTYPE_F16
+                    | LSI4_DTYPE_F32
+                    | LSI4_DTYPE_F8_E4M3
+                    | LSI4_DTYPE_F8_E5M2
+                    | LSI4_DTYPE_I8
+            )
+            && (funnel_subfmt7_ok || funnel_block64_ok);
+        let funnel_uses_subfmt7 = funnel_subfmt7_ok;
+        let funnel_plane_a_subfmt7_only = funnel_subfmt7_ok;
+        let funnel_b_is_lpb7 = funnel_subfmt7_ok
+            && funnel_b_lpb7_ok
+            && matches!(d, LSI4_DTYPE_BF16 | LSI4_DTYPE_F16 | LSI4_DTYPE_F32);
+        let is_strict = self.effective_is_strict(desc);
+        let downstream_alpha_f32 =
+            if desc.downstream_alpha_f32 > 0.0 && desc.downstream_alpha_f32.is_finite() {
+                desc.downstream_alpha_f32
+            } else {
+                1.0
+            };
+
+        let can_run_embed_gpu = (k % 64 == 0)
+            && (hsaco_supports_subfmt_20_21(hip)
+                || !needs_compat_transcode
+                || (desc.flags & DESC_FLAG_STRICT) == 0)
+            && (mc_plan_buf.is_some() || swizzled_a_entries.is_empty())
+            && block64_a_entries.iter().all(|e| {
+                matches!(
+                    e.encoding,
+                    ENC_BAOST4_CLZ_KB1
+                        | ENC_SPLIT3_BF16
+                        | ENC_PASSTHROUGH
+                        | ENC_BF16_CAST
+                        | ENC_F16_CAST
+                        | ENC_F32_CAST
+                )
+            })
+            && b_entries.iter().all(|e| e.encoding == ENC_SPLIT3_BF16)
+            && (b_entries.is_empty() || swizzled_a_entries.is_empty())
+            && (aux.qzeros_ptr.is_null()
+                || !swizzled_a_entries.is_empty()
+                || !block64_a_entries.is_empty());
+
+        let mc_plan_addr = mc_plan_buf
+            .as_ref()
+            .map(|b| b.as_raw_ptr() as usize as u64)
+            .unwrap_or(0);
+        let mut plan_desc = [0u32; V3_HIP_PLAN_DESC_WORDS];
+        plan_desc[V3_DESC_BLK_DIR_A_PTR_LO] = dir_a_addr as u32;
+        plan_desc[V3_DESC_BLK_DIR_A_PTR_HI] = (dir_a_addr >> 32) as u32;
+        plan_desc[V3_DESC_BLK_DIR_B_PTR_LO] = dir_b_addr as u32;
+        plan_desc[V3_DESC_BLK_DIR_B_PTR_HI] = (dir_b_addr >> 32) as u32;
+        plan_desc[V3_DESC_SIGN_MASK_PTR_LO] = sm_addr as u32;
+        plan_desc[V3_DESC_SIGN_MASK_PTR_HI] = (sm_addr >> 32) as u32;
+        plan_desc[V3_DESC_SCALE_PTR_LO] = scale_dev_addr as u32;
+        plan_desc[V3_DESC_SCALE_PTR_HI] = (scale_dev_addr >> 32) as u32;
+        plan_desc[V3_DESC_QZEROS_PTR_LO] = qzeros_dev_addr as u32;
+        plan_desc[V3_DESC_QZEROS_PTR_HI] = (qzeros_dev_addr >> 32) as u32;
+        plan_desc[V3_DESC_G_IDX_PTR_LO] = g_idx_dev_addr as u32;
+        plan_desc[V3_DESC_G_IDX_PTR_HI] = (g_idx_dev_addr >> 32) as u32;
+        plan_desc[V3_DESC_PLANES_BYTE_LEN] = eff_planes_len as u32;
+        plan_desc[V3_DESC_UNI_A_OFF] = uni_a_off;
+        plan_desc[V3_DESC_UNI_A_META] = uni_a_meta;
+        plan_desc[V3_DESC_UNI_A_STRIDE] = uni_a_stride;
+        plan_desc[V3_DESC_UNI_B_OFF] = uni_b_off;
+        plan_desc[V3_DESC_UNI_B_META] = uni_b_meta;
+        plan_desc[V3_DESC_UNI_B_STRIDE] = uni_b_stride;
+        plan_desc[V3_DESC_COMP_CFG0] = comp_cfg0;
+        plan_desc[V3_DESC_GROUP_SIZE_PACKED] = group_size_packed;
+        plan_desc[V3_DESC_SCALE_COLS] = aux.scale_cols as u32;
+        plan_desc[V3_DESC_STATIC_FLAGS] = static_flags;
+        plan_desc[V3_DESC_CSR_FLAG] = csr_flag;
+        plan_desc[V3_DESC_CSR_ROW_OFF_PTR_LO] = csr_ro_addr as u32;
+        plan_desc[V3_DESC_CSR_ROW_OFF_PTR_HI] = (csr_ro_addr >> 32) as u32;
+        plan_desc[V3_DESC_CSR_COL_IDX_PTR_LO] = csr_ck_addr as u32;
+        plan_desc[V3_DESC_CSR_COL_IDX_PTR_HI] = (csr_ck_addr >> 32) as u32;
+        plan_desc[V3_DESC_CSR_VALS_PTR_LO] = csr_v_addr as u32;
+        plan_desc[V3_DESC_CSR_VALS_PTR_HI] = (csr_v_addr >> 32) as u32;
+        plan_desc[V3_DESC_MC_PLAN_PTR_LO] = mc_plan_addr as u32;
+        plan_desc[V3_DESC_MC_PLAN_PTR_HI] = (mc_plan_addr >> 32) as u32;
+        plan_desc[V3_DESC_SIGN_SEED_LO] = eff_sign_seed as u32;
+        plan_desc[V3_DESC_SIGN_SEED_HI] = (eff_sign_seed >> 32) as u32;
+        let plan_desc_buf = self.upload_plan_slice_from_slab(hip, &plan_desc)?;
+
+        let vram_bytes = resident_planes_buf.as_ref().map(|b| b.byte_len()).unwrap_or(0)
+            + blk_dir_a_buf.as_ref().map(|b| b.byte_len()).unwrap_or(0)
+            + blk_dir_b_buf.as_ref().map(|b| b.byte_len()).unwrap_or(0)
+            + tile_dir_buf.as_ref().map(|b| b.byte_len()).unwrap_or(0)
+            + mc_plan_buf.as_ref().map(|b| b.byte_len()).unwrap_or(0)
+            + sign_mask_buf.as_ref().map(|b| b.byte_len()).unwrap_or(0)
+            + scale_buf.as_ref().map(|b| b.byte_len()).unwrap_or(0)
+            + qzeros_buf.as_ref().map(|b| b.byte_len()).unwrap_or(0)
+            + g_idx_buf.as_ref().map(|b| b.byte_len()).unwrap_or(0)
+            + row_err_buf.as_ref().map(|b| b.byte_len()).unwrap_or(0)
+            + csr_ro_buf.as_ref().map(|b| b.byte_len()).unwrap_or(0)
+            + csr_ck_buf.as_ref().map(|b| b.byte_len()).unwrap_or(0)
+            + csr_v_buf.as_ref().map(|b| b.byte_len()).unwrap_or(0)
+            + h64_csr_ro_buf.as_ref().map(|b| b.byte_len()).unwrap_or(0)
+            + h64_csr_ck_buf.as_ref().map(|b| b.byte_len()).unwrap_or(0)
+            + h64_csr_v_buf.as_ref().map(|b| b.byte_len()).unwrap_or(0)
+            + plan_desc_buf.byte_len();
+
+        let plan = Arc::new(V3HipPlan {
+            resident_planes_buf,
+            _blk_dir_a_buf: blk_dir_a_buf,
+            _blk_dir_b_buf: blk_dir_b_buf,
+            _tile_dir_buf: tile_dir_buf,
+            mc_plan_buf,
+            sign_mask_buf,
+            _scale_buf: scale_buf,
+            _qzeros_buf: qzeros_buf,
+            _g_idx_buf: g_idx_buf,
+            perm_k_buf,
+            _mapped_plane_b: None,
+            plan_desc_buf,
+            row_err_buf,
+            all_zero_err,
+            has_plane_b,
+            any_h64,
+            needs_nat,
+            needs_h64,
+            nat_views,
+            h64_views,
+            needs_x_h64_f32,
+            can_run_mc_gemm,
+            mc_fam_flags,
+            fused_gemv_mode,
+            can_run_funnel_mc,
+            funnel_plane_a_subfmt7_only,
+            funnel_uses_subfmt7,
+            funnel_b_is_lpb7,
+            is_strict,
+            downstream_alpha_f32,
+            can_run_embed_gpu,
+            csr_ro_buf,
+            csr_ck_buf,
+            csr_v_buf,
+            _h64_csr_ro_buf: h64_csr_ro_buf,
+            _h64_csr_ck_buf: h64_csr_ck_buf,
+            _h64_csr_v_buf: h64_csr_v_buf,
+            emb_bias_buf,
+            emb_bias_dtype,
+            vram_bytes,
+        });
+
+        if allow_cache {
+            let mut used = self.resident_bytes.lock().unwrap();
+            let mut map = self.v3_hip_cache.lock().unwrap();
+            let need = plan.vram_bytes as u64;
+            if *used + need <= self.vram_budget_bytes {
+                *used += need;
+                map.insert(key, Arc::clone(&plan));
+            }
+        }
+        Ok(Some(plan))
+    }
+
+    /// Bind a `V3HipPlan` directly in-place from a validated `256`-byte-aligned `PLANE_ID_GPU_EXEC_META`
+    /// plane at `base_dev_addr + meta_off` (`0` weight-plane D2H downloads, `0` directory `hipMalloc` calls,
+    /// `0` runtime `.sqrt()`).
+    ///
+    /// Used by: `Lsi4Runtime::try_get_or_build_v3_hip_plan_inner`.
+    /// Calls: `tier_entry_allowed_under_mask`, `swizzled_subfmt_allowed_under_mask`,
+    /// `hsaco_supports_subfmt_20_21`, `HipBuffer::non_owning_view`, `visit_dyadic_outliers_in_meta`,
+    /// `Lsi4Runtime::upload_plan_slice_from_slab`, `AuxCompanionHost::load`, `subfmt_act_views_rdna4`,
+    /// `mc_family_bit_for_bucket`, `Self::should_promote_bfp24`, `RuntimeIntPrecisionTier::select`,
+    /// and `read_ptr_to_host`.
+    #[allow(clippy::too_many_arguments)]
+    fn try_bind_v3_hip_plan_from_exec_meta(
+        &self,
+        desc: &TensorRuntimeDesc,
+        eff_planes_len: usize,
+        base_dev_addr: u64,
+        resident_planes_buf: Option<Arc<HipBuffer<u8>>>,
+        init_entries: &[V3PlaneEntry],
+        meta_off: usize,
+        meta: &Lsi4GpuExecMeta,
+        mslice: &[u8],
+        mask: DisabledDtypesMask,
+        aux: &ResolvedAux,
+        hip: &HipBackend,
+        hip_stream: *mut c_void,
+        split_b_opt: Option<SplitPlaneBSpec<'_>>,
+    ) -> Result<ExecMetaBindOutcome, String> {
+        let m = desc.m_rows as usize;
+        let k = desc.k_cols as usize;
+        let d = desc.native_dtype;
+        for e in init_entries {
+            if !tier_entry_allowed_under_mask(e, d, mask) {
+                return Ok(ExecMetaBindOutcome::Disallowed);
+            }
+            if e.encoding == ENC_TCAS_V2_COMPAT {
+                return Ok(ExecMetaBindOutcome::Disallowed);
+            }
+            if (e.plane_flags & PLANE_FLAG_CSR_PATCH) != 0 {
+                return Ok(ExecMetaBindOutcome::UnsupportedFallback);
+            }
+        }
+        let any_h64 = init_entries
+            .iter()
+            .any(|e| (e.plane_flags & PLANE_FLAG_H64) != 0);
+        if any_h64 && (k % 64 != 0) {
+            return Ok(ExecMetaBindOutcome::Disallowed);
+        }
+
+        let num_b = meta.mc_num_buckets_u32 as usize;
+        let b_off = meta.mc_buckets_off_u32 as usize;
+        let b_end = b_off.saturating_add(num_b * MC_BUCKET_STRIDE_WORDS * 4);
+        if b_end > mslice.len() {
+            return Ok(ExecMetaBindOutcome::UnsupportedFallback);
+        }
+        let mut buckets_words = Vec::with_capacity(num_b * MC_BUCKET_STRIDE_WORDS);
+        for wi in 0..(num_b * MC_BUCKET_STRIDE_WORDS) {
+            buckets_words.push(read_u32_le(&mslice[b_off..b_end], wi));
+        }
+        if !hsaco_supports_prelim1_22_25(hip)
+            && (meta.meta_flags_u32 & LSI4_EXEC_META_FLAG_HAS_FLAT_OUTLIERS) != 0
+        {
+            return Ok(ExecMetaBindOutcome::CompatTranscodeNeeded);
+        }
+        let has_comp_init = !aux.scale_ptr.is_null()
+            || !aux.qzeros_ptr.is_null()
+            || !aux.g_idx_ptr.is_null();
+        let sub64_comp_init = has_comp_init
+            && !(aux.scale_mode == COMP_SCALE_PER_ROW && aux.zero_dtype == 0);
+        let comp_k16_init = has_comp_init
+            && matches!(
+                aux.scale_mode,
+                COMP_SCALE_PER_BLK16
+                    | COMP_SCALE_PER_BLK16_ALT4
+                    | COMP_SCALE_PER_BLK16_ALT5
+                    | COMP_SCALE_BLOCK2D_INV
+                    | COMP_SCALE_GROUP_ROWMAJ
+                    | COMP_SCALE_GROUP_KMAJ
+            )
+            && (if aux.scale_mode == COMP_SCALE_BLOCK2D_INV {
+                aux.block_k
+            } else {
+                aux.group_size
+            }) <= 16;
+        for bi in 0..num_b {
+            let cfg4 = buckets_words[bi * MC_BUCKET_STRIDE_WORDS + MC_BUCKET_WORD_SUBFMT_CFG];
+            let subfmt = (cfg4 & 0xFF) as u8;
+            let scale_fmt = ((cfg4 >> 8) & 0xFF) as u8;
+            let cfg5 = buckets_words[bi * MC_BUCKET_STRIDE_WORDS + MC_BUCKET_WORD_ELEM_H64_CFG];
+            let elem_dtype = (cfg5 & 0xFF) as u8;
+            if !swizzled_subfmt_allowed_under_mask(subfmt, elem_dtype, mask) {
+                return Ok(ExecMetaBindOutcome::Disallowed);
+            }
+            let is_prelim1 = (22..=25).contains(&subfmt);
+            let need_20_21 = !hsaco_supports_subfmt_20_21(hip)
+                && (subfmt == TILE_SUBFMT_T5_DIRECT_8OCT_IU8_IU4_SP4
+                    || subfmt == TILE_SUBFMT_T5_MEMSAVER_SM8_SH4
+                    || (scale_fmt == TILE_SCALE_EXP8_16 && !is_prelim1));
+            let need_prelim1 = !hsaco_supports_prelim1_22_25(hip) && is_prelim1;
+            let need_sub64 = sub64_comp_init
+                && !hip_supports_sub64_comp_bucket(subfmt, elem_dtype, comp_k16_init);
+            if need_20_21 || need_prelim1 || need_sub64 {
+                return Ok(ExecMetaBindOutcome::CompatTranscodeNeeded);
+            }
+        }
+
+        let a_entries: Vec<&V3PlaneEntry> = init_entries
+            .iter()
+            .filter(|e| {
+                (e.plane_flags & PLANE_FLAG_SIDEBAND) == 0
+                    && (e.plane_flags & PLANE_FLAG_PLANE_B) == 0
+                    && (e.plane_flags & PLANE_FLAG_CSR_PATCH) == 0
+                    && e.tier_id > 0
+                    && e.tier_id < 0x80
+            })
+            .collect();
+        let swizzled_a_entries: Vec<&V3PlaneEntry> = a_entries
+            .iter()
+            .copied()
+            .filter(|e| (e.plane_flags & PLANE_FLAG_SWIZZLED_EV_OD) != 0)
+            .collect();
+        let block64_a_entries: Vec<&V3PlaneEntry> = a_entries
+            .iter()
+            .copied()
+            .filter(|e| (e.plane_flags & PLANE_FLAG_SWIZZLED_EV_OD) == 0)
+            .collect();
+        let b_entries: Vec<&V3PlaneEntry> = init_entries
+            .iter()
+            .filter(|e| {
+                (e.plane_flags & PLANE_FLAG_SIDEBAND) == 0
+                    && (e.plane_flags & PLANE_FLAG_PLANE_B) != 0
+                    && (e.plane_flags & PLANE_FLAG_CSR_PATCH) == 0
+                    && e.tier_id < 0x80
+            })
+            .collect();
+
+        if !swizzled_a_entries.is_empty() && num_b != swizzled_a_entries.len() {
+            return Ok(ExecMetaBindOutcome::UnsupportedFallback);
+        }
+
+        let total_b64 = (m * k).div_ceil(64).max(1);
+        let pack_meta = |e: &V3PlaneEntry| -> u32 {
+            ((e.encoding as u32) & BLK_META_ENC_MASK)
+                | (((e.elem_dtype as u32) & BLK_META_DTYPE_MASK) << BLK_META_DTYPE_SHIFT)
+                | (if (e.plane_flags & PLANE_FLAG_H64) != 0 {
+                    BLK_META_H64_BIT
+                } else {
+                    0
+                })
+        };
+
+        let meta_dev_base = base_dev_addr + (meta_off as u64);
+        let keep_owner = resident_planes_buf.clone();
+
+        let (dir_a_addr, uni_a_off, uni_a_meta, uni_a_stride) = if meta.blk_dir_a_off_u32 != 0 {
+            (
+                meta_dev_base + (meta.blk_dir_a_off_u32 as u64),
+                0u32,
+                BLK_META_ZERO_SENTINEL,
+                0u32,
+            )
+        } else if block64_a_entries.len() == 1
+            && swizzled_a_entries.is_empty()
+            && (block64_a_entries[0].plane_flags & PLANE_FLAG_INDEXED_BLOCKS) == 0
+        {
+            let e = block64_a_entries[0];
+            (
+                0u64,
+                e.offset_u32,
+                pack_meta(e),
+                e.byte_len_u32 / (total_b64 as u32),
+            )
+        } else {
+            (0u64, 0u32, BLK_META_ZERO_SENTINEL, 0u32)
+        };
+
+        let has_plane_b = !b_entries.is_empty();
+        let (dir_b_addr, uni_b_off, uni_b_meta, uni_b_stride) = if meta.blk_dir_b_off_u32 != 0 {
+            (
+                meta_dev_base + (meta.blk_dir_b_off_u32 as u64),
+                0u32,
+                BLK_META_ZERO_SENTINEL,
+                0u32,
+            )
+        } else if b_entries.len() == 1
+            && (b_entries[0].plane_flags & PLANE_FLAG_INDEXED_BLOCKS) == 0
+        {
+            let e = b_entries[0];
+            (
+                0u64,
+                e.offset_u32,
+                pack_meta(e),
+                e.byte_len_u32 / (total_b64 as u32),
+            )
+        } else {
+            (0u64, 0u32, BLK_META_ZERO_SENTINEL, 0u32)
+        };
+
+        let eff_sign_seed = if desc.sign_seed_u64 != 0 {
+            desc.sign_seed_u64
+        } else {
+            meta.sign_seed_u64
+        };
+        let (sign_mask_buf, sm_addr) =
+            if any_h64 && meta.sign_mask_off_u32 != 0 && meta.sign_mask_bytes_u32 >= 8 {
+                let addr = meta_dev_base + (meta.sign_mask_off_u32 as u64);
+                let words = (meta.sign_mask_bytes_u32 as usize) / 4;
+                (
+                    Some(Arc::new(HipBuffer::non_owning_view(
+                        &hip.api_arc(),
+                        addr as usize as *mut c_void,
+                        words,
+                        keep_owner.clone(),
+                    ))),
+                    addr,
+                )
+            } else {
+                (None, 0u64)
+            };
+
+        // Materialize 32-lane 4-byte dyadic outlier strips into slab-backed CSR views while pre-3C `.hsaco` is active.
+        let sub64_comp_scale = !aux.scale_ptr.is_null()
+            && aux.scale_mode != COMP_SCALE_NONE
+            && !(aux.scale_mode == COMP_SCALE_PER_ROW && aux.zero_dtype == 0);
+        let has_meta_outliers = (meta.meta_flags_u32
+            & (LSI4_EXEC_META_FLAG_HAS_DYADIC_STRIPS | LSI4_EXEC_META_FLAG_HAS_FLAT_OUTLIERS))
+            != 0;
+        let need_aux_comp_for_row_err = meta.row_err_off_u32 != 0
+            && (meta.row_err_count_u32 as usize) >= m
+            && (meta.row_err_off_u32 as usize).saturating_add(m * 4) <= mslice.len()
+            && (!aux.scale_ptr.is_null()
+                || (aux.tensor_scale_s2 - meta.tensor_scale_s2_f32).abs() != 0.0);
+        let aux_comp_opt = if (sub64_comp_scale && has_meta_outliers) || need_aux_comp_for_row_err
+        {
+            Some(AuxCompanionHost::load(aux, k, Some(hip), hip_stream)?)
+        } else {
+            None
+        };
+
+        let mut csr_ro_buf: Option<HipBuffer<u32>> = None;
+        let mut csr_ck_buf: Option<HipBuffer<u32>> = None;
+        let mut csr_v_buf: Option<HipBuffer<f32>> = None;
+        if has_meta_outliers {
+            let mut outliers: Vec<(usize, usize, f32)> = Vec::new();
+            visit_dyadic_outliers_in_meta(meta, mslice, |rg, kg, vf, is_nz| {
+                if !is_nz && rg < m && kg < k {
+                    let eff_vf = if sub64_comp_scale {
+                        if let Some(ref aux_comp) = aux_comp_opt {
+                            vf * aux_comp.comp_elem_scale_at(rg, kg, m, k)
+                        } else {
+                            vf
+                        }
+                    } else {
+                        vf
+                    };
+                    outliers.push((rg, kg, eff_vf as f32));
+                }
+            })?;
+            if !outliers.is_empty() {
+                let mut counts = vec![0u32; m];
+                for &(rg, _, _) in &outliers {
+                    counts[rg] += 1;
+                }
+                let mut row_off = vec![0u32; m + 1];
+                for r in 0..m {
+                    row_off[r + 1] = row_off[r] + counts[r];
+                }
+                let nnz = row_off[m] as usize;
+                let mut wpos = row_off[..m].to_vec();
+                let mut col_k = vec![0u32; nnz];
+                let mut vals = vec![0.0f32; nnz];
+                for &(rg, kg, vf) in &outliers {
+                    let p = wpos[rg] as usize;
+                    wpos[rg] += 1;
+                    col_k[p] = kg as u32;
+                    vals[p] = vf;
+                }
+                csr_ro_buf = Some(self.upload_plan_slice_from_slab(hip, &row_off)?);
+                csr_ck_buf = Some(self.upload_plan_slice_from_slab(hip, &col_k)?);
+                csr_v_buf = Some(self.upload_plan_slice_from_slab(hip, &vals)?);
+            }
+        }
+
+        let mut all_zero_err = true;
+        let row_err_buf = if meta.row_err_off_u32 != 0 && (meta.row_err_count_u32 as usize) >= m {
+            let re_off = meta.row_err_off_u32 as usize;
+            let re_end = re_off.saturating_add(m * 4);
+            if re_end > mslice.len() {
+                return Ok(ExecMetaBindOutcome::UnsupportedFallback);
+            }
+            if aux.scale_ptr.is_null()
+                && (aux.tensor_scale_s2 - meta.tensor_scale_s2_f32).abs() == 0.0
+            {
+                all_zero_err = (meta.mc_call_flags_u32 & LSI4_EXEC_META_MC_ROW_ERR_NONZERO) == 0;
+                let re_addr = meta_dev_base + (meta.row_err_off_u32 as u64);
+                Some(HipBuffer::non_owning_view(
+                    &hip.api_arc(),
+                    re_addr as usize as *mut c_void,
+                    m,
+                    keep_owner.clone(),
+                ))
+            } else {
+                let base_s2 = (meta.tensor_scale_s2_f32 as f64).abs().max(1e-38);
+                let loaded_aux_comp;
+                let aux_comp = match aux_comp_opt.as_ref() {
+                    Some(c) => c,
+                    None => {
+                        loaded_aux_comp = AuxCompanionHost::load(aux, k, Some(hip), hip_stream)?;
+                        &loaded_aux_comp
+                    }
+                };
+                let mut row_err_f32 = vec![0.0f32; m];
+                for (r, slot) in row_err_f32.iter_mut().enumerate() {
+                    let pre_err = read_f32_le(&mslice[re_off..re_end], r).max(0.0) as f64;
+                    if pre_err == 0.0 {
+                        *slot = 0.0;
+                        continue;
+                    }
+                    let unscaled = if (meta.tensor_scale_s2_f32 - 1.0).abs() > 0.0
+                        && meta.tensor_scale_s2_f32 != 0.0
+                    {
+                        pre_err / base_s2
+                    } else {
+                        pre_err
+                    };
+                    let max_sc = match aux.scale_mode {
+                        COMP_SCALE_NONE => aux.tensor_scale_s2_f64.abs(),
+                        COMP_SCALE_PER_ROW => aux_comp.scale_at(r, 0, m, k).abs(),
+                        _ => {
+                            let step = if matches!(
+                                aux.scale_mode,
+                                COMP_SCALE_PER_BLK16
+                                    | COMP_SCALE_PER_BLK16_ALT4
+                                    | COMP_SCALE_PER_BLK16_ALT5
+                            ) {
+                                16
+                            } else if aux.scale_mode == COMP_SCALE_BLOCK2D_INV {
+                                aux.block_k.max(1)
+                            } else {
+                                aux.group_size.max(1)
+                            };
+                            let mut ms = 0.0f64;
+                            let mut kg = 0usize;
+                            while kg < k {
+                                ms = ms.max(aux_comp.scale_at(r, kg, m, k).abs());
+                                kg += step;
+                            }
+                            ms
+                        }
+                    };
+                    let prod = unscaled * max_sc;
+                    *slot = if prod == 0.0 {
+                        0.0
+                    } else {
+                        ((prod as f32).max(0.0)).next_up()
+                    };
+                }
+                all_zero_err = row_err_f32.iter().all(|&v| v == 0.0);
+                Some(self.upload_plan_slice_from_slab(hip, &row_err_f32)?)
+            }
+        } else {
+            None
+        };
+
+        let mut scale_buf = None;
+        let scale_dev_addr: u64 = match aux.scale_loc {
+            PtrLocation::Null => 0,
+            PtrLocation::HipDevice(dp) => dp as usize as u64,
+            PtrLocation::Host => {
+                let s = unsafe {
+                    std::slice::from_raw_parts(aux.scale_ptr as *const u8, aux.scale_len_bytes)
+                };
+                let b = self.upload_plan_slice_from_slab(hip, s)?;
+                let addr = b.as_raw_ptr() as usize as u64;
+                scale_buf = Some(b);
+                addr
+            }
+        };
+        let mut qzeros_buf = None;
+        let qzeros_dev_addr: u64 = match aux.qzeros_loc {
+            PtrLocation::Null => 0,
+            PtrLocation::HipDevice(dp) => dp as usize as u64,
+            PtrLocation::Host => {
+                let s = unsafe {
+                    std::slice::from_raw_parts(aux.qzeros_ptr as *const u8, aux.qzeros_len_bytes)
+                };
+                let b = self.upload_plan_slice_from_slab(hip, s)?;
+                let addr = b.as_raw_ptr() as usize as u64;
+                qzeros_buf = Some(b);
+                addr
+            }
+        };
+        let mut g_idx_buf = None;
+        let mut perm_k_buf: Option<Arc<HipBuffer<u32>>> = None;
+        let mut g_idx_dev_addr: u64 = match aux.g_idx_loc {
+            PtrLocation::Null => 0,
+            PtrLocation::HipDevice(dp) => dp as usize as u64,
+            PtrLocation::Host => {
+                let s = unsafe {
+                    std::slice::from_raw_parts(aux.g_idx_ptr as *const u8, aux.g_idx_len_bytes)
+                };
+                let b = self.upload_plan_slice_from_slab(hip, s)?;
+                let addr = b.as_raw_ptr() as usize as u64;
+                g_idx_buf = Some(b);
+                addr
+            }
+        };
+
+        let mut emb_bias_buf = None;
+        let mut emb_bias_dtype = 0u8;
+        if aux.bias_ptr.is_null() {
+            if let Some(be) = init_entries.iter().find(|e| e.tier_id == PLANE_TIER_BIAS) {
+                let blen = be.byte_len_u32 as usize;
+                if blen >= dtype_byte_len(be.elem_dtype, m) {
+                    let b_addr = base_dev_addr + (be.offset_u32 as u64);
+                    emb_bias_buf = Some(HipBuffer::non_owning_view(
+                        &hip.api_arc(),
+                        b_addr as usize as *mut c_void,
+                        blen,
+                        keep_owner.clone(),
+                    ));
+                    emb_bias_dtype = be.elem_dtype;
+                }
+            }
+        }
+
+        let has_companion = scale_dev_addr != 0 || qzeros_dev_addr != 0 || g_idx_dev_addr != 0;
+        let static_flags: u32 = (if has_plane_b {
+            V3_STATIC_FLAG_HAS_PLANE_B
+        } else {
+            0
+        }) | (if has_companion {
+            V3_STATIC_FLAG_HAS_COMPANION
+        } else {
+            0
+        }) | (if any_h64 {
+            V3_STATIC_FLAG_ANY_H64
+        } else {
+            0
+        });
+
+        let csr_ro_addr = csr_ro_buf
+            .as_ref()
+            .map(|b| b.as_raw_ptr() as usize as u64)
+            .unwrap_or(0);
+        let csr_ck_addr = csr_ck_buf
+            .as_ref()
+            .map(|b| b.as_raw_ptr() as usize as u64)
+            .unwrap_or(0);
+        let csr_v_addr = csr_v_buf
+            .as_ref()
+            .map(|b| b.as_raw_ptr() as usize as u64)
+            .unwrap_or(0);
+        let csr_flag: u32 = if csr_ro_addr != 0 && csr_ck_addr != 0 && csr_v_addr != 0 {
+            1
+        } else {
+            0
+        };
+        let comp_cfg0: u32 = (aux.scale_dtype as u32)
+            | ((aux.zero_dtype as u32) << 8)
+            | ((aux.scale_mode & 0xFF) << 16)
+            | (if aux.gptq_v1_plus_one { 1u32 << 24 } else { 0 });
+        let group_size_packed: u32 = if aux.scale_mode == COMP_SCALE_BLOCK2D_INV {
+            ((aux.block_k & 0xFFFF) | ((aux.block_n & 0xFFFF) << 16)) as u32
+        } else {
+            (aux.group_size & 0xFFFF) as u32
+        };
+
+        let can_build_mc = m >= 1
+            && k >= 1
+            && (hsaco_supports_subfmt_20_21(hip)
+                || (m >= 16 && m % 16 == 0 && k >= 64 && k % 64 == 0))
+            && (num_b > 0
+                || (swizzled_a_entries.is_empty()
+                    && block64_a_entries.is_empty()
+                    && b_entries.is_empty()));
+        if !can_build_mc && !swizzled_a_entries.is_empty() {
+            return Ok(ExecMetaBindOutcome::Disallowed);
+        }
+
+        let mut mc_plan_buf: Option<HipBuffer<u32>> = None;
+        let mut needs_nat = (meta.mc_call_flags_u32 & LSI4_EXEC_META_MC_NEEDS_NAT) != 0;
+        let mut needs_h64 = (meta.mc_call_flags_u32 & LSI4_EXEC_META_MC_NEEDS_H64) != 0;
+        let mut nat_views: u8 = 0;
+        let mut h64_views: u8 = 0;
+        let needs_x_h64_f32 = (meta.mc_call_flags_u32 & LSI4_EXEC_META_MC_NEEDS_X_H64_F32) != 0;
+        let mut can_run_mc_gemm = false;
+        let mut mc_fam_flags: u32 = 0;
+        let mut fused_gemv_mode: Option<u8> = None;
+
+        if can_build_mc {
+            let has_rem_blocks =
+                (meta.mc_call_flags_u32 & LSI4_EXEC_META_MC_ALL_SWIZZLED) == 0 || has_plane_b;
+            let comp_k16 = has_companion
+                && matches!(
+                    aux.scale_mode,
+                    COMP_SCALE_PER_BLK16
+                        | COMP_SCALE_PER_BLK16_ALT4
+                        | COMP_SCALE_PER_BLK16_ALT5
+                        | COMP_SCALE_BLOCK2D_INV
+                        | COMP_SCALE_GROUP_ROWMAJ
+                        | COMP_SCALE_GROUP_KMAJ
+                )
+                && (if aux.scale_mode == COMP_SCALE_BLOCK2D_INV {
+                    aux.block_k
+                } else {
+                    aux.group_size
+                }) <= 16;
+            let per_row_comp_only =
+                has_companion && aux.scale_mode == COMP_SCALE_PER_ROW && aux.zero_dtype == 0;
+            let sub64_comp = has_companion && !per_row_comp_only;
+            if sub64_comp && aux.scale_mode == COMP_SCALE_BLOCK2D_INV && (aux.block_k % 16 != 0) {
+                can_run_mc_gemm = false;
+            } else {
+                can_run_mc_gemm = !has_rem_blocks;
+            }
+
+            for bi in 0..num_b {
+                let cfg4 = buckets_words[bi * MC_BUCKET_STRIDE_WORDS + MC_BUCKET_WORD_SUBFMT_CFG];
+                let subfmt = (cfg4 & 0xFF) as u8;
+                let va_slices = ((cfg4 >> 16) & 0xFF) as u8;
+                let cfg5 = buckets_words[bi * MC_BUCKET_STRIDE_WORDS + MC_BUCKET_WORD_ELEM_H64_CFG];
+                let elem_dtype = (cfg5 & 0xFF) as u8;
+                let is_h = (cfg5 & 0x100) != 0;
+                let v = if hip.is_rdna4() {
+                    subfmt_act_views_rdna4(subfmt, elem_dtype, comp_k16, sub64_comp)
+                } else {
+                    ACT_VIEW_IU8
+                };
+                if is_h {
+                    needs_h64 = true;
+                    h64_views |= v;
+                } else {
+                    needs_nat = true;
+                    nat_views |= v;
+                }
+                if sub64_comp {
+                    let sub_ok = mc_family_bit_for_bucket(subfmt, va_slices, true) != 0
+                        && (subfmt != TILE_SUBFMT_T1_SWMMAC_IU4_2OF4
+                            || (elem_dtype == LSI4_DTYPE_NVFP4 && comp_k16));
+                    if !sub_ok {
+                        can_run_mc_gemm = false;
+                    }
+                }
+                mc_fam_flags |= mc_family_bit_for_bucket(subfmt, va_slices, sub64_comp);
+            }
+            let gidx_canon_sorted = swizzled_a_entries
+                .iter()
+                .any(|e| (e.plane_flags & PLANE_FLAG_GIDX_CANON_SORTED) != 0);
+            let mut gidx_per_g16 = false;
+            if !aux.g_idx_ptr.is_null() && can_run_mc_gemm {
+                let gb = read_ptr_to_host(
+                    aux.g_idx_ptr,
+                    aux.g_idx_len_bytes,
+                    aux.g_idx_loc,
+                    Some(hip),
+                    hip_stream,
+                )?;
+                if gidx_canon_sorted {
+                    if let Some((g16, order)) = derive_canon_gidx_g16_and_perm(&gb, k) {
+                        let gb16 = self.upload_plan_slice_from_slab(
+                            hip,
+                            bytemuck::cast_slice::<u32, u8>(&g16),
+                        )?;
+                        g_idx_dev_addr = gb16.as_raw_ptr() as usize as u64;
+                        g_idx_buf = Some(gb16);
+                        gidx_per_g16 = true;
+                        perm_k_buf = Some(self.get_or_upload_perm_k(hip, order)?);
+                    } else {
+                        can_run_mc_gemm = false;
+                    }
+                } else if gb.len() >= k * 4 {
+                    for b16 in 0..(k / 16) {
+                        let g0 = read_u32_le(&gb, b16 * 16);
+                        if (1..16).any(|j| read_u32_le(&gb, b16 * 16 + j) != g0) {
+                            can_run_mc_gemm = false;
+                            break;
+                        }
+                    }
+                }
+            }
+            let any_t0_tile = (meta.mc_call_flags_u32 & LSI4_EXEC_META_MC_ANY_T0_TILE) != 0;
+            if !aux.qzeros_ptr.is_null() && aux.zero_dtype != 0 && any_t0_tile {
+                can_run_mc_gemm = false;
+            }
+
+            let uniform_pa_single = num_b == 1
+                && swizzled_a_entries.len() == 1
+                && (swizzled_a_entries[0].plane_flags & PLANE_FLAG_INDEXED_BLOCKS) == 0
+                && block64_a_entries.is_empty()
+                && !any_t0_tile
+                && buckets_words
+                    .get(MC_BUCKET_WORD_TILE_COUNT)
+                    .copied()
+                    .unwrap_or(0)
+                    == (m.div_ceil(16) * k.div_ceil(64)) as u32;
+            let tdir_addr = if meta.tile_dir_off_u32 != 0 && !uniform_pa_single {
+                meta_dev_base + (meta.tile_dir_off_u32 as u64)
+            } else {
+                0u64
+            };
+            let mc_static_flags: u32 = (if has_companion {
+                MC_STATIC_FLAG_HAS_COMPANION
+            } else {
+                0
+            }) | (if csr_flag != 0 {
+                MC_STATIC_FLAG_HAS_NAT_CSR
+            } else {
+                0
+            }) | (if comp_k16 {
+                MC_STATIC_FLAG_COMP_K16
+            } else {
+                0
+            }) | (if gidx_per_g16 {
+                MC_STATIC_FLAG_G_IDX_PER_G16
+            } else {
+                0
+            });
+
+            let mut mc_words = vec![0u32; MC_PLAN_HEADER_WORDS + buckets_words.len()];
+            mc_words[MC_WORD_TILE_DIR_LO] = tdir_addr as u32;
+            mc_words[MC_WORD_TILE_DIR_HI] = (tdir_addr >> 32) as u32;
+            mc_words[MC_WORD_SCALE_DEV_LO] = scale_dev_addr as u32;
+            mc_words[MC_WORD_SCALE_DEV_HI] = (scale_dev_addr >> 32) as u32;
+            mc_words[MC_WORD_QZEROS_DEV_LO] = qzeros_dev_addr as u32;
+            mc_words[MC_WORD_QZEROS_DEV_HI] = (qzeros_dev_addr >> 32) as u32;
+            mc_words[MC_WORD_G_IDX_DEV_LO] = g_idx_dev_addr as u32;
+            mc_words[MC_WORD_G_IDX_DEV_HI] = (g_idx_dev_addr >> 32) as u32;
+            mc_words[MC_WORD_NAT_CSR_ROW_OFF_LO] = csr_ro_addr as u32;
+            mc_words[MC_WORD_NAT_CSR_ROW_OFF_HI] = (csr_ro_addr >> 32) as u32;
+            mc_words[MC_WORD_NAT_CSR_COL_IDX_LO] = csr_ck_addr as u32;
+            mc_words[MC_WORD_NAT_CSR_COL_IDX_HI] = (csr_ck_addr >> 32) as u32;
+            mc_words[MC_WORD_NAT_CSR_VALS_LO] = csr_v_addr as u32;
+            mc_words[MC_WORD_NAT_CSR_VALS_HI] = (csr_v_addr >> 32) as u32;
+            mc_words[MC_WORD_PLANES_BYTE_LEN] = eff_planes_len as u32;
+            mc_words[MC_WORD_COMP_CFG0] = comp_cfg0;
+            mc_words[MC_WORD_GROUP_SIZE_PACKED] = group_size_packed;
+            mc_words[MC_WORD_SCALE_COLS] = aux.scale_cols as u32;
+            mc_words[MC_WORD_STATIC_FLAGS] = mc_static_flags;
+            mc_words[MC_WORD_NUM_BUCKETS] = num_b as u32;
+            mc_words[MC_WORD_NATIVE_DTYPE] = d as u32;
+            let act_dt = if Self::should_promote_bfp24(desc, !aux.qzeros_ptr.is_null()) {
+                LSI4_DTYPE_F32
+            } else {
+                meta.act_dtype_u8.max(LSI4_DTYPE_BF16)
+            };
+            let prec_tier = RuntimeIntPrecisionTier::select(d, act_dt);
+            mc_words[MC_WORD_ACT_PRECISION_CFG] = (act_dt as u32) | ((prec_tier as u32) << 8);
+            let master_lut_addr = hip.master_lut_dev_addr();
+            mc_words[MC_WORD_MASTER_LUT_LO] = master_lut_addr as u32;
+            mc_words[MC_WORD_MASTER_LUT_HI] = (master_lut_addr >> 32) as u32;
+            mc_words[MC_PLAN_HEADER_WORDS..].copy_from_slice(&buckets_words);
+
+            let eff_is_strict = self.effective_is_strict(desc);
+            if can_run_mc_gemm && mc_fam_flags == 0 {
+                mc_fam_flags = MC_CALL_FAM_DIRECT;
+            }
+            fused_gemv_mode = compute_v3_rdna4_fused_gemv_mode(
+                hip,
+                d,
+                eff_is_strict,
+                aux,
+                m,
+                k,
+                can_run_mc_gemm,
+                needs_h64,
+                needs_x_h64_f32,
+                csr_flag != 0,
+                has_plane_b,
+                has_companion,
+                &buckets_words,
+            );
+            if perm_k_buf.is_some() {
+                fused_gemv_mode = None;
+            }
+            mc_plan_buf = Some(self.upload_plan_slice_from_slab(hip, &mc_words)?);
+        }
+
+        let funnel_b_swiz7_ok = b_entries.len() == 1
+            && b_entries[0].encoding == ENC_SWIZZLED_INT8
+            && (b_entries[0].plane_flags & PLANE_FLAG_INDEXED_BLOCKS) == 0
+            && meta.blk_dir_b_off_u32 == 0;
+        let funnel_b_lpb7_ok = b_entries.len() == 1
+            && b_entries[0].encoding == ENC_SPLIT3_BF16
+            && (b_entries[0].plane_flags & PLANE_FLAG_INDEXED_BLOCKS) == 0
+            && meta.blk_dir_b_off_u32 == 0
+            && (b_entries[0].byte_len_u32 as usize) >= 16
+            && match split_b_opt.as_ref() {
+                Some(sb) => {
+                    let e_off = b_entries[0].offset_u32 as usize;
+                    e_off >= sb.base_off
+                        && (e_off - sb.base_off) + 16 <= sb.host_slice.len()
+                        && is_subfmt7_split3_plane_b(&sb.host_slice[e_off - sb.base_off..])
+                }
+                None => true,
+            };
+        let funnel_subfmt7_ok = mc_plan_buf.is_some()
+            && !swizzled_a_entries.is_empty()
+            && block64_a_entries.is_empty()
+            && (0..num_b).all(|bi| {
+                let sf = (buckets_words[bi * MC_BUCKET_STRIDE_WORDS + MC_BUCKET_WORD_SUBFMT_CFG]
+                    & 0xFF) as u8;
+                matches!(sf, 0 | TILE_SUBFMT_T4_WMMA_IU8_DENSE)
+            })
+            && (b_entries.is_empty()
+                || funnel_b_swiz7_ok
+                || funnel_b_lpb7_ok
+                || (k % 64 == 0
+                    && b_entries.iter().all(|e| {
+                        matches!(
+                            e.encoding,
+                            ENC_PASSTHROUGH | ENC_BF16_CAST | ENC_F16_CAST | ENC_F32_CAST
+                        )
+                    })));
+        let funnel_block64_ok = swizzled_a_entries.is_empty()
+            && (k % 64 == 0)
+            && block64_a_entries.iter().all(|e| {
+                matches!(
+                    e.encoding,
+                    ENC_BAOST4_CLZ_KB1
+                        | ENC_SPLIT3_BF16
+                        | ENC_PASSTHROUGH
+                        | ENC_BF16_CAST
+                        | ENC_F16_CAST
+                        | ENC_F32_CAST
+                )
+            })
+            && b_entries.iter().all(|e| e.encoding == ENC_SPLIT3_BF16);
+        let is_moe_proj_role = matches!(
+            desc.role,
+            r if r == TensorRole::MoeExpert3D as u8 || r == TensorRole::MoeRouterGate as u8
+        );
+        let is_2d3d_proj_role = TensorRole::is_projection_u8(desc.role);
+        let can_run_funnel_mc = hip.has_matrix_core_kernels()
+            && !is_moe_proj_role
+            && (!b_entries.is_empty()
+                || (!is_2d3d_proj_role
+                    && (desc.role == TensorRole::EmbedOrTiedLmHead as u8
+                        || desc.role == TensorRole::GenericNd as u8)))
+            && csr_ro_buf.is_none()
+            && aux.qzeros_ptr.is_null()
+            && matches!(aux.scale_mode, COMP_SCALE_NONE | COMP_SCALE_PER_ROW)
+            && matches!(
+                d,
+                LSI4_DTYPE_BF16
+                    | LSI4_DTYPE_F16
+                    | LSI4_DTYPE_F32
+                    | LSI4_DTYPE_F8_E4M3
+                    | LSI4_DTYPE_F8_E5M2
+                    | LSI4_DTYPE_I8
+            )
+            && (funnel_subfmt7_ok || funnel_block64_ok);
+        let funnel_uses_subfmt7 = funnel_subfmt7_ok;
+        let funnel_plane_a_subfmt7_only = funnel_subfmt7_ok;
+        let funnel_b_is_lpb7 = funnel_subfmt7_ok
+            && funnel_b_lpb7_ok
+            && matches!(d, LSI4_DTYPE_BF16 | LSI4_DTYPE_F16 | LSI4_DTYPE_F32);
+        let is_strict = self.effective_is_strict(desc);
+        let downstream_alpha_f32 =
+            if desc.downstream_alpha_f32 > 0.0 && desc.downstream_alpha_f32.is_finite() {
+                desc.downstream_alpha_f32
+            } else if meta.downstream_alpha_f32 > 0.0 && meta.downstream_alpha_f32.is_finite() {
+                meta.downstream_alpha_f32
+            } else {
+                1.0
+            };
+
+        let can_run_embed_gpu = (k % 64 == 0)
+            && (mc_plan_buf.is_some() || swizzled_a_entries.is_empty())
+            && block64_a_entries.iter().all(|e| {
+                matches!(
+                    e.encoding,
+                    ENC_BAOST4_CLZ_KB1
+                        | ENC_SPLIT3_BF16
+                        | ENC_PASSTHROUGH
+                        | ENC_BF16_CAST
+                        | ENC_F16_CAST
+                        | ENC_F32_CAST
+                )
+            })
+            && b_entries.iter().all(|e| e.encoding == ENC_SPLIT3_BF16)
+            && (b_entries.is_empty() || swizzled_a_entries.is_empty())
+            && (aux.qzeros_ptr.is_null()
+                || !swizzled_a_entries.is_empty()
+                || !block64_a_entries.is_empty());
+
+        let mc_plan_addr = mc_plan_buf
+            .as_ref()
+            .map(|b| b.as_raw_ptr() as usize as u64)
+            .unwrap_or(0);
+        let mut plan_desc = [0u32; V3_HIP_PLAN_DESC_WORDS];
+        plan_desc[V3_DESC_BLK_DIR_A_PTR_LO] = dir_a_addr as u32;
+        plan_desc[V3_DESC_BLK_DIR_A_PTR_HI] = (dir_a_addr >> 32) as u32;
+        plan_desc[V3_DESC_BLK_DIR_B_PTR_LO] = dir_b_addr as u32;
+        plan_desc[V3_DESC_BLK_DIR_B_PTR_HI] = (dir_b_addr >> 32) as u32;
+        plan_desc[V3_DESC_SIGN_MASK_PTR_LO] = sm_addr as u32;
+        plan_desc[V3_DESC_SIGN_MASK_PTR_HI] = (sm_addr >> 32) as u32;
+        plan_desc[V3_DESC_SCALE_PTR_LO] = scale_dev_addr as u32;
+        plan_desc[V3_DESC_SCALE_PTR_HI] = (scale_dev_addr >> 32) as u32;
+        plan_desc[V3_DESC_QZEROS_PTR_LO] = qzeros_dev_addr as u32;
+        plan_desc[V3_DESC_QZEROS_PTR_HI] = (qzeros_dev_addr >> 32) as u32;
+        plan_desc[V3_DESC_G_IDX_PTR_LO] = g_idx_dev_addr as u32;
+        plan_desc[V3_DESC_G_IDX_PTR_HI] = (g_idx_dev_addr >> 32) as u32;
+        plan_desc[V3_DESC_PLANES_BYTE_LEN] = eff_planes_len as u32;
+        plan_desc[V3_DESC_UNI_A_OFF] = uni_a_off;
+        plan_desc[V3_DESC_UNI_A_META] = uni_a_meta;
+        plan_desc[V3_DESC_UNI_A_STRIDE] = uni_a_stride;
+        plan_desc[V3_DESC_UNI_B_OFF] = uni_b_off;
+        plan_desc[V3_DESC_UNI_B_META] = uni_b_meta;
+        plan_desc[V3_DESC_UNI_B_STRIDE] = uni_b_stride;
+        plan_desc[V3_DESC_COMP_CFG0] = comp_cfg0;
+        plan_desc[V3_DESC_GROUP_SIZE_PACKED] = group_size_packed;
+        plan_desc[V3_DESC_SCALE_COLS] = aux.scale_cols as u32;
+        plan_desc[V3_DESC_STATIC_FLAGS] = static_flags;
+        plan_desc[V3_DESC_CSR_FLAG] = csr_flag;
+        plan_desc[V3_DESC_CSR_ROW_OFF_PTR_LO] = csr_ro_addr as u32;
+        plan_desc[V3_DESC_CSR_ROW_OFF_PTR_HI] = (csr_ro_addr >> 32) as u32;
+        plan_desc[V3_DESC_CSR_COL_IDX_PTR_LO] = csr_ck_addr as u32;
+        plan_desc[V3_DESC_CSR_COL_IDX_PTR_HI] = (csr_ck_addr >> 32) as u32;
+        plan_desc[V3_DESC_CSR_VALS_PTR_LO] = csr_v_addr as u32;
+        plan_desc[V3_DESC_CSR_VALS_PTR_HI] = (csr_v_addr >> 32) as u32;
+        plan_desc[V3_DESC_MC_PLAN_PTR_LO] = mc_plan_addr as u32;
+        plan_desc[V3_DESC_MC_PLAN_PTR_HI] = (mc_plan_addr >> 32) as u32;
+        plan_desc[V3_DESC_SIGN_SEED_LO] = eff_sign_seed as u32;
+        plan_desc[V3_DESC_SIGN_SEED_HI] = (eff_sign_seed >> 32) as u32;
+        let mapped_plane_b = if let Some(sb) = split_b_opt {
+            let mb_addr = sb.mapped_buf.dev_ptr() as usize as u64;
+            plan_desc[V3_DESC_PLANE_B_PTR_LO] = mb_addr as u32;
+            plan_desc[V3_DESC_PLANE_B_PTR_HI] = (mb_addr >> 32) as u32;
+            plan_desc[V3_DESC_PLANE_B_BYTE_LEN] = sb.byte_len as u32;
+            plan_desc[V3_DESC_PLANE_B_BASE_OFF] = sb.base_off as u32;
+            Some(sb.mapped_buf)
+        } else {
+            None
+        };
+        let plan_desc_buf = self.upload_plan_slice_from_slab(hip, &plan_desc)?;
+
+        let vram_bytes = resident_planes_buf.as_ref().map(|b| b.byte_len()).unwrap_or(0)
+            + mc_plan_buf.as_ref().map(|b| b.byte_len()).unwrap_or(0)
+            + scale_buf.as_ref().map(|b| b.byte_len()).unwrap_or(0)
+            + qzeros_buf.as_ref().map(|b| b.byte_len()).unwrap_or(0)
+            + g_idx_buf.as_ref().map(|b| b.byte_len()).unwrap_or(0)
+            + csr_ro_buf.as_ref().map(|b| b.byte_len()).unwrap_or(0)
+            + csr_ck_buf.as_ref().map(|b| b.byte_len()).unwrap_or(0)
+            + csr_v_buf.as_ref().map(|b| b.byte_len()).unwrap_or(0)
+            + plan_desc_buf.byte_len();
+
+        self.telemetry_exec_meta_in_place_binds
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+
+        Ok(ExecMetaBindOutcome::Bound(Arc::new(V3HipPlan {
+            resident_planes_buf,
+            _blk_dir_a_buf: None,
+            _blk_dir_b_buf: None,
+            _tile_dir_buf: None,
+            mc_plan_buf,
+            sign_mask_buf,
+            _scale_buf: scale_buf,
+            _qzeros_buf: qzeros_buf,
+            _g_idx_buf: g_idx_buf,
+            perm_k_buf,
+            _mapped_plane_b: mapped_plane_b,
+            plan_desc_buf,
+            row_err_buf,
+            all_zero_err,
+            has_plane_b,
+            any_h64,
+            needs_nat,
+            needs_h64,
+            nat_views,
+            h64_views,
+            needs_x_h64_f32,
+            can_run_mc_gemm,
+            mc_fam_flags,
+            fused_gemv_mode,
+            can_run_funnel_mc,
+            funnel_plane_a_subfmt7_only,
+            funnel_uses_subfmt7,
+            funnel_b_is_lpb7,
+            is_strict,
+            downstream_alpha_f32,
+            can_run_embed_gpu,
+            csr_ro_buf,
+            csr_ck_buf,
+            csr_v_buf,
+            _h64_csr_ro_buf: None,
+            _h64_csr_ck_buf: None,
+            _h64_csr_v_buf: None,
+            emb_bias_buf,
+            emb_bias_dtype,
+            vram_bytes,
+        })))
+    }
+
+    /// Decode an offline `PLANE_FLAG_GIDX_CANON_SORTED` `GPTQ` `U4_PACKED` weight payload back to
+    /// original `.g_idx` column order once at HIP plan-bind time so `try_get_or_build_raw_mc_hip_plan`
+    /// builds the exact `1`-cycle `V_DOT` (`mode 6`) resident pre-swizzle (`0` runtime `perm_k`
+    /// scatter or `u128` decode fallback).
+    ///
+    /// Mathematical exactness: Restores the inverse of `(g_idx[col], col)` canonical sorting via
+    /// `decode_tcas_v3_with_dtype(DtypeCode::U4, ...)` and `derive_canon_gidx_g16_and_perm`,
+    /// producing exact row-major `[m, k / 2]` `U4_PACKED` bytes (`gptq_k_major = false`).
+    ///
+    /// Used by: `create_linear_plan` and `try_exec_matrix_core_hip`.
+    /// Calls: `read_ptr_to_host`, `parse_v3_payload_directory_slice`,
+    /// `decode_tcas_v3_with_dtype`, and `derive_canon_gidx_g16_and_perm`.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn try_unpack_canon_sorted_u4_for_hip(
+        &self,
+        desc: &TensorRuntimeDesc,
+        planes_ptr: *const c_void,
+        planes_len: usize,
+        planes_loc: PtrLocation,
+        aux: &ResolvedAux,
+        hip: &HipBackend,
+        hip_stream: *mut c_void,
+    ) -> Result<Option<Vec<u8>>, String> {
+        let m = desc.m_rows as usize;
+        let k = desc.k_cols as usize;
+        if desc.native_dtype != LSI4_DTYPE_U4_PACKED
+            || (desc.flags & DESC_FLAG_IS_MULTI_CHUNK_PLANES) != 0
+            || aux.g_idx_ptr.is_null()
+            || aux.g_idx_len_bytes < k * 4
+            || m == 0
+            || k < 64
+            || (k % 64) != 0
+            || planes_ptr.is_null()
+            || planes_len == 0
+        {
+            return Ok(None);
+        }
+        let planes_h = read_ptr_to_host(planes_ptr, planes_len, planes_loc, Some(hip), hip_stream)?;
+        let Ok((_hdr, entries)) = parse_v3_payload_directory_slice(&planes_h) else {
+            return Ok(None);
+        };
+        let has_canon_sorted = entries.iter().any(|e| {
+            e.tier_id > 0
+                && e.tier_id < 0x80
+                && (e.plane_flags & PLANE_FLAG_SIDEBAND) == 0
+                && (e.plane_flags & PLANE_FLAG_PLANE_B) == 0
+                && (e.plane_flags & PLANE_FLAG_CSR_PATCH) == 0
+                && (e.plane_flags & PLANE_FLAG_GIDX_CANON_SORTED) != 0
+        });
+        if !has_canon_sorted {
+            return Ok(None);
+        }
+        let mut sorted_u4 = Vec::new();
+        crate::codec::cascade_selector::decode_tcas_v3_with_dtype(
+            crate::common::dtypes::DtypeCode::U4,
+            m * k,
+            desc.sign_seed_u64,
+            &planes_h,
+            &mut sorted_u4,
+        )?;
+        let row_bytes_u4 = k / 2;
+        if sorted_u4.len() < m * row_bytes_u4 {
+            return Ok(None);
+        }
+        let gb = read_ptr_to_host(
+            aux.g_idx_ptr,
+            k * 4,
+            aux.g_idx_loc,
+            Some(hip),
+            hip_stream,
+        )?;
+        let Some((_g16, order)) = derive_canon_gidx_g16_and_perm(&gb, k) else {
+            return Ok(None);
+        };
+        let mut orig_u4 = vec![0u8; m * row_bytes_u4];
+        for r in 0..m {
+            let src_row = &sorted_u4[r * row_bytes_u4..(r + 1) * row_bytes_u4];
+            let dst_row = &mut orig_u4[r * row_bytes_u4..(r + 1) * row_bytes_u4];
+            for (new_c, &orig_c_u32) in order.iter().enumerate() {
+                let orig_c = orig_c_u32 as usize;
+                let nib = (src_row[new_c >> 1] >> ((new_c & 1) * 4)) & 0xF;
+                dst_row[orig_c >> 1] |= nib << ((orig_c & 1) * 4);
+            }
+        }
+        Ok(Some(orig_u4))
+    }
+
+    /// Look up or build a cached device-resident `RawMcHipPlan` for raw quantized passthrough weights
+    /// (`NVFP4`, `GPTQ`, `AWQ`, `INT8`, `FP8` with `K % 16 == 0`).
+    ///
+    /// Mathematical exactness: When `GPTQ`/`AWQ` 4-bit weights carry `BF16` or `F16` group scales,
+    /// decomposes `(w - izp) * sig_sc * 2^(e_sc - e_base)` in exact `i64` arithmetic across canonical
+    /// `0..K` column order into 3-limb (`subfmt 13`) or 4-limb (`subfmt 17`) `INT8` Matrix-Core tiles
+    /// (`perm_k_buf = None`), falling back to sorted `g_idx` permutation or direct raw Matrix-Core mode
+    /// when outside dyadic prepack bounds.
+    ///
+    /// Used by: `create_linear_plan` and `try_exec_matrix_core_hip`.
+    /// Calls: `effective_mask_for_desc`, `fast_sample_hash64`, `read_ptr_to_host`,
+    /// `pack_va_wmma_iu8_dense_tile`, `pack_f32_16_scales`, `Self::should_promote_bfp24`,
+    /// `RuntimeIntPrecisionTier::select`, and `HipBuffer::upload_raw`.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn try_get_or_build_raw_mc_hip_plan(
+        &self,
+        desc: &TensorRuntimeDesc,
+        raw_ptr: *const c_void,
+        raw_len: usize,
+        raw_loc: PtrLocation,
+        aux: &ResolvedAux,
+        hip: &HipBackend,
+        hip_stream: *mut c_void,
+    ) -> Result<Option<Arc<RawMcHipPlan>>, String> {
+        let m = desc.m_rows as usize;
+        let k = desc.k_cols as usize;
+        let d = desc.native_dtype;
+        if m == 0
+            || k < 16
+            || (k % 16) != 0
+            || desc.num_experts > 1
+            || desc.transform_kind != 0
+            || !hip.has_matrix_core_kernels()
+        {
+            return Ok(None);
+        }
+        let is_quant_raw = matches!(
+            d,
+            LSI4_DTYPE_F8_E4M3
+                | LSI4_DTYPE_I8
+                | LSI4_DTYPE_U8
+                | LSI4_DTYPE_I4_PACKED
+                | LSI4_DTYPE_NVFP4
+                | LSI4_DTYPE_U4_PACKED
+        ) || (matches!(d, LSI4_DTYPE_I32 | LSI4_DTYPE_U32) && aux.gptq_k_major);
+        if !is_quant_raw {
+            return Ok(None);
+        }
+        if aux.scale_mode == COMP_SCALE_BLOCK2D_INV && (aux.block_k % 16 != 0) {
+            return Ok(None);
+        }
+        if matches!(raw_loc, PtrLocation::Host)
+            && (raw_len as u64) > (self.vram_budget_bytes / 2)
+        {
+            return Ok(None);
+        }
+
+        let allow_cache = (self.opts.flags & 1) != 0;
+        let sample_hash = match raw_loc {
+            PtrLocation::Host => {
+                let s = unsafe { std::slice::from_raw_parts(raw_ptr as *const u8, raw_len) };
+                fast_sample_hash64(s) ^ ((desc.flags as u64) << 40)
+            }
+            PtrLocation::HipDevice(dp) => {
+                (dp as usize as u64).rotate_left(17)
+                    ^ ((desc.flags as u64) << 40)
+                    ^ (m as u64).wrapping_mul(0x9e37_79b9)
+                    ^ (k as u64)
+            }
+            PtrLocation::Null => return Ok(None),
+        };
+        let mask = self.effective_mask_for_desc(desc);
+        let key = RawMcPlanKey {
+            raw_ptr: raw_ptr as usize,
+            raw_len,
+            sample_hash,
+            m_rows: desc.m_rows,
+            k_cols: desc.k_cols,
+            native_dtype: d,
+            disabled_mask: mask.0,
+            scale_ptr: aux.scale_ptr as usize,
+            qzeros_ptr: aux.qzeros_ptr as usize,
+            g_idx_ptr: aux.g_idx_ptr as usize,
+            scale_dtype: aux.scale_dtype,
+            zero_dtype: aux.zero_dtype,
+            scale_mode: aux.scale_mode,
+            group_size: aux.group_size,
+            scale_cols: aux.scale_cols,
+            block_n: aux.block_n,
+            block_k: aux.block_k,
+            gptq_k_major: aux.gptq_k_major,
+            gptq_v1_plus_one: aux.gptq_v1_plus_one,
+        };
+        if allow_cache {
+            if let Some(hit) = self.raw_mc_cache.lock().unwrap().get(&key).cloned() {
+                return Ok(Some(hit));
+            }
+        }
+
+        let mut perm_k_buf: Option<Arc<HipBuffer<u32>>> = None;
+        let mut sorted_g16_buf: Option<HipBuffer<u32>> = None;
+        let mut resident_w_buf: Option<HipBuffer<u8>> = None;
+        let mut g_idx_buf: Option<HipBuffer<u8>> = None;
+        let mut eff_gptq_k_major = aux.gptq_k_major;
+        let mut g_idx_per_g16 = false;
+
+        let per_row_only = !aux.scale_ptr.is_null()
+            && aux.scale_mode == COMP_SCALE_PER_ROW
+            && aux.zero_dtype == 0
+            && aux.qzeros_ptr.is_null()
+            && aux.g_idx_ptr.is_null();
+        let want_dyadic_prepack = !hsaco_supports_prelim1_22_25(hip)
+            && mask.allows_int8()
+            && !aux.scale_ptr.is_null()
+            && !per_row_only
+            && matches!(
+                d,
+                LSI4_DTYPE_U4_PACKED | LSI4_DTYPE_I4_PACKED | LSI4_DTYPE_I32 | LSI4_DTYPE_U32
+            )
+            && matches!(aux.scale_dtype, LSI4_DTYPE_F16 | LSI4_DTYPE_BF16)
+            && matches!(
+                aux.scale_mode,
+                COMP_SCALE_PER_BLK16
+                    | COMP_SCALE_PER_BLK16_ALT4
+                    | COMP_SCALE_PER_BLK16_ALT5
+                    | COMP_SCALE_GROUP_ROWMAJ
+                    | COMP_SCALE_GROUP_KMAJ
+            );
+        let is_strict = self.effective_is_strict(desc);
+        let can_fused_raw_per_col_gidx = !is_strict
+            && !Self::is_test_mc_split_k_override_active()
+            && !want_dyadic_prepack
+            && hip.has_rdna4_fused_gemv()
+            && !aux.g_idx_ptr.is_null()
+            && !aux.scale_ptr.is_null()
+            && matches!(
+                d,
+                LSI4_DTYPE_U4_PACKED | LSI4_DTYPE_I4_PACKED | LSI4_DTYPE_I32 | LSI4_DTYPE_U32
+            )
+            && matches!(aux.scale_dtype, LSI4_DTYPE_F16 | LSI4_DTYPE_BF16)
+            && matches!(
+                aux.zero_dtype,
+                0 | LSI4_DTYPE_U4_PACKED
+                    | LSI4_DTYPE_I4_PACKED
+                    | LSI4_DTYPE_I32
+                    | LSI4_DTYPE_U32
+            )
+            && matches!(
+                aux.scale_mode,
+                COMP_SCALE_GROUP_ROWMAJ | COMP_SCALE_GROUP_KMAJ
+            );
+
+        // Inspect `.g_idx` at plan-build time: if monotone canonical `col / group_size` (`0..K`),
+        // route `group_size >= 64` (`% 64 == 0`) to fast `subfmt 14` `mode 4` (`iu4` pre-swizzle)
+        // and omit redundant `g_idx` uploads; if scrambled `desc_act`, route to exact `mode 6` `IS_GPTQ_GIDX`.
+        let mut gs_canon = aux.group_size.max(1);
+        let mut is_canon_gidx = aux.g_idx_ptr.is_null();
+        let mut need_col_sort = false;
+        let mut g_idx_host: Vec<u32> = Vec::new();
+        if !aux.g_idx_ptr.is_null() {
+            if aux.g_idx_len_bytes < k * 4 {
+                return Ok(None);
+            }
+            let gb = read_ptr_to_host(
+                aux.g_idx_ptr,
+                k * 4,
+                aux.g_idx_loc,
+                Some(hip),
+                hip_stream,
+            )?;
+            if gb.len() < k * 4 {
+                return Ok(None);
+            }
+            g_idx_host = (0..k).map(|i| read_u32_le(&gb, i)).collect();
+            if (0..k).all(|c| g_idx_host[c] as usize == c / gs_canon) {
+                is_canon_gidx = true;
+            } else if !g_idx_host.is_empty() && g_idx_host[0] == 0 {
+                let run0 = g_idx_host.iter().take_while(|&&g| g == 0).count();
+                if run0 >= 16
+                    && (run0 % 16) == 0
+                    && (0..k).all(|c| g_idx_host[c] as usize == c / run0)
+                {
+                    gs_canon = run0;
+                    is_canon_gidx = true;
+                }
+            }
+            if !is_canon_gidx && !can_fused_raw_per_col_gidx {
+                for b16 in 0..k.div_ceil(16) {
+                    let g0 = g_idx_host[b16 * 16];
+                    if g_idx_host[b16 * 16..(b16 * 16 + 16).min(k)]
+                        .iter()
+                        .any(|&x| x != g0)
+                    {
+                        need_col_sort = true;
+                        break;
+                    }
+                }
+            }
+        }
+        let want_i8_preswizzle = hip.is_rdna4()
+            && d == LSI4_DTYPE_I8
+            && desc.num_experts <= 1
+            && desc.role != TensorRole::MoeExpert3D as u8
+            && mask.allows_int8()
+            && !need_col_sort
+            && aux.qzeros_ptr.is_null()
+            && aux.zero_dtype == 0
+            && aux.g_idx_ptr.is_null()
+            && ((aux.scale_mode == COMP_SCALE_NONE && aux.scale_ptr.is_null())
+                || (aux.scale_mode == COMP_SCALE_PER_ROW && !aux.scale_ptr.is_null()))
+            && k >= 16
+            && (k % 16) == 0;
+        let want_nvfp4_preswizzle = hip.is_rdna4()
+            && d == LSI4_DTYPE_NVFP4
+            && desc.num_experts <= 1
+            && desc.role != TensorRole::MoeExpert3D as u8
+            && mask.allows_fp4()
+            && !need_col_sort
+            && aux.qzeros_ptr.is_null()
+            && aux.zero_dtype == 0
+            && aux.g_idx_ptr.is_null()
+            && ((aux.scale_mode == COMP_SCALE_NONE && aux.scale_ptr.is_null())
+                || (matches!(
+                    aux.scale_mode,
+                    COMP_SCALE_PER_ROW
+                        | COMP_SCALE_PER_BLK16
+                        | COMP_SCALE_PER_BLK16_ALT4
+                        | COMP_SCALE_PER_BLK16_ALT5
+                ) && !aux.scale_ptr.is_null()))
+            && k >= 16
+            && (k % 16) == 0;
+        let want_gptq_subfmt14_preswizzle = !is_strict
+            && !Self::is_test_mc_split_k_override_active()
+            && hip.has_rdna4_fused_gemv()
+            && is_canon_gidx
+            && gs_canon >= 64
+            && (gs_canon % 64) == 0
+            && desc.num_experts <= 1
+            && desc.role != TensorRole::MoeExpert3D as u8
+            && mask.allows_dense_int4()
+            && !aux.scale_ptr.is_null()
+            && matches!(
+                d,
+                LSI4_DTYPE_U4_PACKED | LSI4_DTYPE_I4_PACKED | LSI4_DTYPE_I32 | LSI4_DTYPE_U32
+            )
+            && matches!(
+                aux.scale_dtype,
+                LSI4_DTYPE_F16 | LSI4_DTYPE_BF16 | LSI4_DTYPE_F32
+            )
+            && matches!(
+                aux.zero_dtype,
+                0 | LSI4_DTYPE_I8
+                    | LSI4_DTYPE_U8
+                    | LSI4_DTYPE_I4_PACKED
+                    | LSI4_DTYPE_U4_PACKED
+                    | LSI4_DTYPE_I32
+                    | LSI4_DTYPE_U32
+            )
+            && matches!(
+                aux.scale_mode,
+                COMP_SCALE_GROUP_ROWMAJ | COMP_SCALE_GROUP_KMAJ
+            )
+            && k >= 16
+            && (k % 16) == 0;
+        let want_preswizzle = !want_dyadic_prepack
+            && (want_i8_preswizzle || want_nvfp4_preswizzle || want_gptq_subfmt14_preswizzle);
+        if want_dyadic_prepack {
+            let num_tiles_m = m.div_ceil(16);
+            let num_b64 = k.div_ceil(64);
+            let total_tiles = num_tiles_m * num_b64;
+            let max_plan_bytes = total_tiles.saturating_mul(16 * 256 + 64);
+            if max_plan_bytes <= (self.vram_budget_bytes as usize / 2)
+                && max_plan_bytes <= (u32::MAX as usize)
+            {
+                let raw_host = read_ptr_to_host(raw_ptr, raw_len, raw_loc, Some(hip), hip_stream)?;
+                let scale_host = read_ptr_to_host(
+                    aux.scale_ptr,
+                    aux.scale_len_bytes,
+                    aux.scale_loc,
+                    Some(hip),
+                    hip_stream,
+                )?;
+                let qz_host = if !aux.qzeros_ptr.is_null() && aux.zero_dtype != 0 {
+                    Some(read_ptr_to_host(
+                        aux.qzeros_ptr,
+                        aux.qzeros_len_bytes,
+                        aux.qzeros_loc,
+                        Some(hip),
+                        hip_stream,
+                    )?)
+                } else {
+                    None
+                };
+
+                let parse_u16_scale_dyadic = |bits: u16, sdt: u8| -> Option<(i64, i32)> {
+                    let sign = (bits >> 15) & 1;
+                    let (exp, mant, bias_sub) = if sdt == LSI4_DTYPE_BF16 {
+                        (((bits >> 7) & 0xFF) as i32, (bits & 0x7F) as i64, 134i32)
+                    } else {
+                        (((bits >> 10) & 0x1F) as i32, (bits & 0x3FF) as i64, 25i32)
+                    };
+                    let max_e = if sdt == LSI4_DTYPE_BF16 { 255 } else { 31 };
+                    if exp == max_e {
+                        return None;
+                    }
+                    if exp == 0 && mant == 0 {
+                        return Some((0, 0));
+                    }
+                    let (mut m_val, mut e_val) = if exp == 0 {
+                        (mant, 1 - bias_sub)
+                    } else {
+                        let impl_bit = if sdt == LSI4_DTYPE_BF16 {
+                            128i64
+                        } else {
+                            1024i64
+                        };
+                        (impl_bit | mant, exp - bias_sub)
+                    };
+                    let tz = m_val.trailing_zeros();
+                    m_val >>= tz;
+                    e_val += tz as i32;
+                    Some((if sign != 0 { -m_val } else { m_val }, e_val))
+                };
+
+                let num_blks16 = k.div_ceil(16);
+                let gs = if !aux.g_idx_ptr.is_null() && is_canon_gidx {
+                    gs_canon
+                } else {
+                    aux.group_size.max(1)
+                };
+                let sc_cols = aux.scale_cols.max(1);
+                let m8 = m.div_ceil(8);
+                let mut prepack_ok = true;
+                let mut need_4_limbs = false;
+                let mut all_z: Vec<[[i32; 64]; 16]> = Vec::with_capacity(total_tiles);
+                let mut all_scales: Vec<[f32; 16]> = Vec::with_capacity(total_tiles);
+
+                'tile_loop: for tile_m in 0..num_tiles_m {
+                    for col_blk in 0..num_b64 {
+                        let mut tile_z = [[0i32; 64]; 16];
+                        let mut tile_sc = [1.0f32; 16];
+                        for r_loc in 0..16 {
+                            let r = tile_m * 16 + r_loc;
+                            if r >= m {
+                                continue;
+                            }
+                            let mut prod = [0i64; 64];
+                            let mut prod_e = [0i32; 64];
+                            let mut e_min = i32::MAX;
+                            for j in 0..64 {
+                                let c = col_blk * 64 + j;
+                                if c >= k {
+                                    continue;
+                                }
+                                let w_int: i64 = if aux.gptq_k_major {
+                                    let wi = (c >> 3) * m + r;
+                                    if wi * 4 + 4 > raw_host.len() {
+                                        prepack_ok = false;
+                                        break 'tile_loop;
+                                    }
+                                    let w = read_u32_le(&raw_host, wi);
+                                    ((w >> ((c & 7) * 4)) & 0xF) as i64
+                                } else {
+                                    let bi = r * (k / 2) + (c >> 1);
+                                    if bi >= raw_host.len() {
+                                        prepack_ok = false;
+                                        break 'tile_loop;
+                                    }
+                                    let b = raw_host[bi];
+                                    let nib = (b >> ((c & 1) * 4)) & 0xF;
+                                    if d == LSI4_DTYPE_I4_PACKED {
+                                        sign_extend_i4(nib) as i64
+                                    } else {
+                                        nib as i64
+                                    }
+                                };
+                                let g_col = if !g_idx_host.is_empty() {
+                                    g_idx_host[c] as usize
+                                } else {
+                                    c / gs
+                                };
+                                let s_idx = match aux.scale_mode {
+                                    COMP_SCALE_PER_BLK16
+                                    | COMP_SCALE_PER_BLK16_ALT4
+                                    | COMP_SCALE_PER_BLK16_ALT5 => r * num_blks16 + (c >> 4),
+                                    COMP_SCALE_GROUP_ROWMAJ => r * sc_cols + g_col,
+                                    COMP_SCALE_GROUP_KMAJ => g_col * m + r,
+                                    _ => {
+                                        prepack_ok = false;
+                                        break 'tile_loop;
+                                    }
+                                };
+                                if s_idx * 2 + 2 > scale_host.len() {
+                                    prepack_ok = false;
+                                    break 'tile_loop;
+                                }
+                                let sbits = u16::from_le_bytes([
+                                    scale_host[s_idx * 2],
+                                    scale_host[s_idx * 2 + 1],
+                                ]);
+                                let Some((m_sc, e_sc)) =
+                                    parse_u16_scale_dyadic(sbits, aux.scale_dtype)
+                                else {
+                                    prepack_ok = false;
+                                    break 'tile_loop;
+                                };
+                                let izp: i64 = if let Some(ref zb) = qz_host {
+                                    if aux.scale_mode == COMP_SCALE_GROUP_KMAJ
+                                        || aux.gptq_v1_plus_one
+                                    {
+                                        let wi = g_col * m8 + (r >> 3);
+                                        if wi * 4 + 4 > zb.len() {
+                                            prepack_ok = false;
+                                            break 'tile_loop;
+                                        }
+                                        let w = read_u32_le(zb, wi);
+                                        (((w >> ((r & 7) * 4)) & 0xF) as i64)
+                                            + if aux.gptq_v1_plus_one { 1 } else { 0 }
+                                    } else {
+                                        let zi = r * sc_cols + g_col;
+                                        match aux.zero_dtype {
+                                            LSI4_DTYPE_I8 => {
+                                                if zi >= zb.len() {
+                                                    prepack_ok = false;
+                                                    break 'tile_loop;
+                                                }
+                                                (zb[zi] as i8) as i64
+                                            }
+                                            LSI4_DTYPE_U8 => {
+                                                if zi >= zb.len() {
+                                                    prepack_ok = false;
+                                                    break 'tile_loop;
+                                                }
+                                                zb[zi] as i64
+                                            }
+                                            LSI4_DTYPE_I4_PACKED => {
+                                                if (zi >> 1) >= zb.len() {
+                                                    prepack_ok = false;
+                                                    break 'tile_loop;
+                                                }
+                                                let nib = (zb[zi >> 1] >> ((zi & 1) * 4)) & 0xF;
+                                                sign_extend_i4(nib) as i64
+                                            }
+                                            LSI4_DTYPE_U4_PACKED => {
+                                                if (zi >> 1) >= zb.len() {
+                                                    prepack_ok = false;
+                                                    break 'tile_loop;
+                                                }
+                                                ((zb[zi >> 1] >> ((zi & 1) * 4)) & 0xF) as i64
+                                            }
+                                            LSI4_DTYPE_I32 => {
+                                                if zi * 4 + 4 > zb.len() {
+                                                    prepack_ok = false;
+                                                    break 'tile_loop;
+                                                }
+                                                (read_u32_le(zb, zi) as i32) as i64
+                                            }
+                                            _ => {
+                                                prepack_ok = false;
+                                                break 'tile_loop;
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    0
+                                };
+                                let mut p = (w_int - izp) * m_sc;
+                                if p != 0 {
+                                    let tz = p.trailing_zeros();
+                                    p >>= tz;
+                                    let e_p = e_sc + tz as i32;
+                                    prod[j] = p;
+                                    prod_e[j] = e_p;
+                                    e_min = e_min.min(e_p);
+                                }
+                            }
+                            if e_min != i32::MAX {
+                                let e_base = e_min.min(127);
+                                if !(-126..=127).contains(&e_base) {
+                                    prepack_ok = false;
+                                    break 'tile_loop;
+                                }
+                                tile_sc[r_loc] = f32::from_bits(((e_base + 127) as u32) << 23);
+                                for j in 0..64 {
+                                    if prod[j] != 0 {
+                                        let sh = prod_e[j] - e_base;
+                                        if !(0..=30).contains(&sh) {
+                                            prepack_ok = false;
+                                            break 'tile_loop;
+                                        }
+                                        let Some(z64) = prod[j].checked_mul(1i64 << sh) else {
+                                            prepack_ok = false;
+                                            break 'tile_loop;
+                                        };
+                                        if z64 < (i32::MIN as i64) || z64 > (i32::MAX as i64) {
+                                            prepack_ok = false;
+                                            break 'tile_loop;
+                                        }
+                                        let z32 = z64 as i32;
+                                        tile_z[r_loc][j] = z32;
+                                        if !(-8_388_608..=8_388_607).contains(&z32) {
+                                            need_4_limbs = true;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        all_z.push(tile_z);
+                        all_scales.push(tile_sc);
+                    }
+                }
+
+                if prepack_ok {
+                    let (subfmt, va_slices) = if need_4_limbs {
+                        (TILE_SUBFMT_T6_SPLIT4_32B_IU8 as u32, 16usize)
+                    } else {
+                        (TILE_SUBFMT_T6_SPLIT3_24B_IU8 as u32, 12usize)
+                    };
+                    let va_total_bytes = total_tiles * va_slices * 256;
+                    let total_bytes = va_total_bytes + total_tiles * 64;
+                    let can_fit_prepack = !matches!(raw_loc, PtrLocation::Host)
+                        || !allow_cache
+                        || {
+                            let used = *self.resident_bytes.lock().unwrap();
+                            used.saturating_add(total_bytes as u64)
+                                .saturating_add(4096)
+                                <= self.vram_budget_bytes
+                        };
+                    if can_fit_prepack
+                        && total_bytes <= (self.vram_budget_bytes as usize / 2)
+                        && total_bytes <= (u32::MAX as usize)
+                    {
+                        let mut packed = vec![0u8; total_bytes];
+                        let num_limbs = if need_4_limbs { 4usize } else { 3usize };
+                        for t_idx in 0..total_tiles {
+                            let tz = &all_z[t_idx];
+                            let tile_va_base = t_idx * va_slices * 256;
+                            for limb in 0..num_limbs {
+                                let shift = (num_limbs - 1 - limb) * 8;
+                                let mut slice_bytes = [[0u8; 64]; 16];
+                                for r_loc in 0..16 {
+                                    for j in 0..64 {
+                                        slice_bytes[r_loc][j] =
+                                            ((tz[r_loc][j] >> shift) & 0xFF) as u8;
+                                    }
+                                }
+                                let swiz = pack_va_wmma_iu8_dense_tile(&slice_bytes);
+                                let off = tile_va_base + limb * 1024;
+                                packed[off..off + 1024].copy_from_slice(&swiz);
+                            }
+                            let sc_bytes = pack_f32_16_scales(&all_scales[t_idx]);
+                            let sc_off = va_total_bytes + t_idx * 64;
+                            packed[sc_off..sc_off + 64].copy_from_slice(&sc_bytes);
+                        }
+                        let (wb, _) = HipBuffer::upload_raw(&hip.api_arc(), &packed)?;
+                        let mut mc_words = [0u32; MC_PLAN_HEADER_WORDS + MC_BUCKET_STRIDE_WORDS];
+                        mc_words[MC_WORD_PLANES_BYTE_LEN] = total_bytes as u32;
+                        mc_words[MC_WORD_NUM_BUCKETS] = 1;
+                        mc_words[MC_WORD_NATIVE_DTYPE] = LSI4_DTYPE_I8 as u32;
+                        let raw_act_dt =
+                            if Self::should_promote_bfp24(desc, !aux.qzeros_ptr.is_null()) {
+                                LSI4_DTYPE_F32
+                            } else {
+                                LSI4_DTYPE_BF16
+                            };
+                        let raw_prec_tier = RuntimeIntPrecisionTier::select(d, raw_act_dt);
+                        mc_words[MC_WORD_ACT_PRECISION_CFG] =
+                            (raw_act_dt as u32) | ((raw_prec_tier as u32) << 8);
+                        let master_lut_addr = hip.master_lut_dev_addr();
+                        mc_words[MC_WORD_MASTER_LUT_LO] = master_lut_addr as u32;
+                        mc_words[MC_WORD_MASTER_LUT_HI] = (master_lut_addr >> 32) as u32;
+                        mc_words[MC_PLAN_HEADER_WORDS + MC_BUCKET_WORD_PLANE_OFFSET] = 0;
+                        mc_words[MC_PLAN_HEADER_WORDS + MC_BUCKET_WORD_VA_OFFSET] = 0;
+                        mc_words[MC_PLAN_HEADER_WORDS + MC_BUCKET_WORD_SCALE_OFFSET] =
+                            va_total_bytes as u32;
+                        mc_words[MC_PLAN_HEADER_WORDS + MC_BUCKET_WORD_AUX_OFFSET] =
+                            total_bytes as u32;
+                        mc_words[MC_PLAN_HEADER_WORDS + MC_BUCKET_WORD_SUBFMT_CFG] =
+                            subfmt | ((TILE_SCALE_F32_16 as u32) << 8) | ((va_slices as u32) << 16);
+                        mc_words[MC_PLAN_HEADER_WORDS + MC_BUCKET_WORD_ELEM_H64_CFG] =
+                            LSI4_DTYPE_I8 as u32;
+                        mc_words[MC_PLAN_HEADER_WORDS + MC_BUCKET_WORD_TILE_COUNT] =
+                            total_tiles as u32;
+                        let (mc_plan_buf, _) = HipBuffer::upload_raw(&hip.api_arc(), &mc_words)?;
+                        let vram_bytes = wb.byte_len() + mc_plan_buf.byte_len();
+                        let plan = Arc::new(RawMcHipPlan {
+                            resident_w_buf: Some(wb),
+                            perm_k_buf: None,
+                            _sorted_g16_buf: None,
+                            _scale_buf: None,
+                            _qzeros_buf: None,
+                            _g_idx_buf: None,
+                            _csr_ro_buf: None,
+                            _csr_ck_buf: None,
+                            _csr_v_buf: None,
+                            mc_plan_buf,
+                            nat_views: ACT_VIEW_IU8,
+                            is_raw_mode: false,
+                            mc_fam_flags: MC_CALL_FAM_DIRECT_FP32,
+                            fused_gemv_mode: None,
+                            vram_bytes,
+                        });
+                        if allow_cache {
+                            let mut used = self.resident_bytes.lock().unwrap();
+                            let mut map = self.raw_mc_cache.lock().unwrap();
+                            let need = plan.vram_bytes as u64;
+                            if *used + need <= self.vram_budget_bytes {
+                                *used += need;
+                                map.insert(key, Arc::clone(&plan));
+                            }
+                        }
+                        return Ok(Some(plan));
+                    }
+                }
+            }
+        }
+
+        if need_col_sort {
+            let mut order: Vec<u32> = (0..(k as u32)).collect();
+            order.sort_by_key(|&col| g_idx_host[col as usize]);
+            let num_b16 = k.div_ceil(16);
+            let mut g16_vec = Vec::with_capacity(num_b16);
+            for b16 in 0..num_b16 {
+                let start = b16 * 16;
+                let end = (start + 16).min(k);
+                let g0 = g_idx_host[order[start] as usize];
+                for j in (start + 1)..end {
+                    if g_idx_host[order[j] as usize] != g0 {
+                        return Ok(None);
+                    }
+                }
+                g16_vec.push(g0);
+            }
+            let raw_host = read_ptr_to_host(raw_ptr, raw_len, raw_loc, Some(hip), hip_stream)?;
+            let mut sorted_w: Vec<u8>;
+            if aux.gptq_k_major
+                || matches!(
+                    d,
+                    LSI4_DTYPE_I4_PACKED | LSI4_DTYPE_U4_PACKED | LSI4_DTYPE_NVFP4
+                )
+            {
+                sorted_w = vec![0u8; (m * k) / 2];
+                for r in 0..m {
+                    for new_k in 0..k {
+                        let orig_k = order[new_k] as usize;
+                        let nib = if aux.gptq_k_major {
+                            let w = read_u32_le(&raw_host, (orig_k >> 3) * m + r);
+                            ((w >> ((orig_k & 7) * 4)) & 0xF) as u8
+                        } else {
+                            let b = raw_host[r * (k / 2) + (orig_k >> 1)];
+                            if (orig_k & 1) == 0 {
+                                b & 0xF
+                            } else {
+                                b >> 4
+                            }
+                        };
+                        let dst_idx = r * (k / 2) + (new_k >> 1);
+                        if (new_k & 1) == 0 {
+                            sorted_w[dst_idx] |= nib;
+                        } else {
+                            sorted_w[dst_idx] |= nib << 4;
+                        }
+                    }
+                }
+                eff_gptq_k_major = false;
+            } else if matches!(
+                d,
+                LSI4_DTYPE_I8 | LSI4_DTYPE_U8 | LSI4_DTYPE_F8_E4M3 | LSI4_DTYPE_F8_E5M2
+            ) {
+                sorted_w = vec![0u8; m * k];
+                for r in 0..m {
+                    for new_k in 0..k {
+                        sorted_w[r * k + new_k] = raw_host[r * k + (order[new_k] as usize)];
+                    }
+                }
+            } else {
+                return Ok(None);
+            }
+            let (wb, _) = HipBuffer::upload_raw(&hip.api_arc(), &sorted_w)?;
+            let pkb_arc = if allow_cache {
+                let cached_pk = self.perm_k_cache.lock().unwrap().get(&order).cloned();
+                if let Some(hit) = cached_pk {
+                    hit
+                } else {
+                    let (pkb, _) = HipBuffer::upload_raw(&hip.api_arc(), &order)?;
+                    let arc = Arc::new(pkb);
+                    let mut pmap = self.perm_k_cache.lock().unwrap();
+                    if pmap.len() < 1024 {
+                        pmap.insert(order, Arc::clone(&arc));
+                    }
+                    arc
+                }
+            } else {
+                let (pkb, _) = HipBuffer::upload_raw(&hip.api_arc(), &order)?;
+                Arc::new(pkb)
+            };
+            let (g16b, _) = HipBuffer::upload_raw(&hip.api_arc(), &g16_vec)?;
+            resident_w_buf = Some(wb);
+            perm_k_buf = Some(pkb_arc);
+            sorted_g16_buf = Some(g16b);
+            g_idx_per_g16 = true;
+        } else if !want_preswizzle && matches!(raw_loc, PtrLocation::Host) && allow_cache {
+            let can_fit_raw = {
+                let used = *self.resident_bytes.lock().unwrap();
+                used.saturating_add(raw_len as u64).saturating_add(4096) <= self.vram_budget_bytes
+            };
+            if can_fit_raw {
+                let s = unsafe { std::slice::from_raw_parts(raw_ptr as *const u8, raw_len) };
+                let (wb, _) = HipBuffer::upload_raw(&hip.api_arc(), s)?;
+                resident_w_buf = Some(wb);
+            }
+        }
+
+        let want_gptq_gidx_preswizzle = can_fused_raw_per_col_gidx && !is_canon_gidx;
+        if want_gptq_gidx_preswizzle {
+            let num_tiles_m = m.div_ceil(16);
+            let num_b64 = k.div_ceil(64);
+            let total_tiles = num_tiles_m * num_b64;
+            let min_raw_bytes = if aux.gptq_k_major {
+                (k / 8) * m * 4
+            } else {
+                m * (k / 2)
+            };
+            let raw_host = read_ptr_to_host(raw_ptr, raw_len, raw_loc, Some(hip), hip_stream)?;
+            let scale_host = read_ptr_to_host(
+                aux.scale_ptr,
+                aux.scale_len_bytes,
+                aux.scale_loc,
+                Some(hip),
+                hip_stream,
+            )?;
+            let qz_host_opt = if !aux.qzeros_ptr.is_null() && aux.zero_dtype != 0 {
+                Some(read_ptr_to_host(
+                    aux.qzeros_ptr,
+                    aux.qzeros_len_bytes,
+                    aux.qzeros_loc,
+                    Some(hip),
+                    hip_stream,
+                )?)
+            } else {
+                None
+            };
+            if raw_host.len() >= min_raw_bytes && g_idx_host.len() >= k {
+                let mc_native_dt_u8 = if matches!(d, LSI4_DTYPE_I32 | LSI4_DTYPE_U32) {
+                    LSI4_DTYPE_U4_PACKED
+                } else {
+                    d
+                };
+                let is_f16_sc = aux.scale_dtype == LSI4_DTYPE_F16;
+                let k_maj_qz = aux.scale_mode == COMP_SCALE_GROUP_KMAJ;
+                let km_z = k_maj_qz || aux.gptq_v1_plus_one;
+                let m8_words = m.div_ceil(8);
+                let sc_cols = aux.scale_cols.max(1);
+                let default_izp: i32 = if mc_native_dt_u8 == LSI4_DTYPE_U4_PACKED {
+                    8
+                } else {
+                    0
+                };
+                let read_u32_padded = |buf: &[u8], word_idx: usize| -> Option<u32> {
+                    let off = word_idx * 4;
+                    if off >= buf.len() {
+                        return None;
+                    }
+                    let mut b = [0u8; 4];
+                    let take = (buf.len() - off).min(4);
+                    b[..take].copy_from_slice(&buf[off..off + take]);
+                    Some(u32::from_le_bytes(b))
+                };
+                let eval_elem_dyadic = |r: usize, col: usize| -> Option<(i64, i32)> {
+                    if col >= k {
+                        return Some((0, 0));
+                    }
+                    let w_int: i32 = if aux.gptq_k_major {
+                        let wi = (col >> 3) * m + r;
+                        let wn = read_u32_le(&raw_host, wi);
+                        ((wn >> ((col & 7) * 4)) & 0xF) as i32
+                    } else {
+                        let b = raw_host[r * (k / 2) + (col >> 1)];
+                        let nib = (b >> ((col & 1) * 4)) & 0xF;
+                        if d == LSI4_DTYPE_I4_PACKED {
+                            sign_extend_i4(nib) as i32
+                        } else {
+                            nib as i32
+                        }
+                    };
+                    let gc = g_idx_host[col] as usize;
+                    let izp: i32 = if let Some(ref zb) = qz_host_opt {
+                        let zi = r * sc_cols + gc;
+                        let qw_idx = if km_z {
+                            gc * m8_words + (r >> 3)
+                        } else {
+                            zi >> 3
+                        };
+                        let qw = read_u32_padded(zb, qw_idx)?;
+                        let sh = if km_z { (r & 7) * 4 } else { (zi & 7) * 4 };
+                        let zn = (qw >> sh) & 0xF;
+                        if aux.zero_dtype == LSI4_DTYPE_I4_PACKED && !aux.gptq_v1_plus_one {
+                            sign_extend_i4(zn as u8) as i32
+                        } else {
+                            (zn as i32) + if aux.gptq_v1_plus_one { 1 } else { 0 }
+                        }
+                    } else {
+                        default_izp
+                    };
+                    let sc_idx = if k_maj_qz {
+                        gc * m + r
+                    } else {
+                        r * sc_cols + gc
+                    };
+                    if (sc_idx + 1) * 2 > scale_host.len() {
+                        return None;
+                    }
+                    let sh16 = u16::from_le_bytes([
+                        scale_host[sc_idx * 2],
+                        scale_host[sc_idx * 2 + 1],
+                    ]) as u32;
+                    let e_raw = if is_f16_sc {
+                        (sh16 >> 10) & 0x1F
+                    } else {
+                        (sh16 >> 7) & 0xFF
+                    };
+                    if e_raw == (if is_f16_sc { 31 } else { 255 }) {
+                        return None;
+                    }
+                    let m_val = (sh16 & if is_f16_sc { 0x3FF } else { 0x7F })
+                        | if e_raw != 0 {
+                            if is_f16_sc { 0x400 } else { 0x80 }
+                        } else {
+                            0
+                        };
+                    let q = w_int - izp;
+                    if q == 0 || m_val == 0 {
+                        return Some((0, 0));
+                    }
+                    let ej = ((if e_raw != 0 { e_raw } else { 1 }) as i32)
+                        - if is_f16_sc { 25 } else { 134 };
+                    let pj = (if (sh16 & 0x8000) != 0 {
+                        -(q as i64)
+                    } else {
+                        q as i64
+                    }) * (m_val as i64);
+                    let tz = pj.trailing_zeros();
+                    Some((pj >> tz, ej + (tz as i32)))
+                };
+
+                let mut pre_ok = true;
+                let mut n_limbs_max = 2usize;
+                'scan_gidx: for tm in 0..num_tiles_m {
+                    for kb in 0..num_b64 {
+                        for g in 0..4usize {
+                            let col_base = kb * 64 + g * 16;
+                            for r_loc in 0..16usize {
+                                let r = tm * 16 + r_loc;
+                                if r >= m {
+                                    continue;
+                                }
+                                let mut ps = [0i64; 16];
+                                let mut es = [0i32; 16];
+                                let mut e_min = i32::MAX;
+                                for j in 0..16usize {
+                                    let Some((p, e)) = eval_elem_dyadic(r, col_base + j) else {
+                                        pre_ok = false;
+                                        break 'scan_gidx;
+                                    };
+                                    ps[j] = p;
+                                    es[j] = e;
+                                    if p != 0 {
+                                        e_min = e_min.min(e);
+                                    }
+                                }
+                                if e_min == i32::MAX {
+                                    continue;
+                                }
+                                let mut row_limbs = 1usize;
+                                for j in 0..16usize {
+                                    if ps[j] == 0 {
+                                        continue;
+                                    }
+                                    let sh = es[j] - e_min;
+                                    if !(0..=30).contains(&sh) {
+                                        row_limbs = 4;
+                                        break;
+                                    }
+                                    let Some(v) = ps[j].checked_mul(1i64 << sh) else {
+                                        row_limbs = 4;
+                                        break;
+                                    };
+                                    if (-128..=127).contains(&v) {
+                                        row_limbs = row_limbs.max(1);
+                                    } else if (-32_768..=32_767).contains(&v) {
+                                        row_limbs = row_limbs.max(2);
+                                    } else if (-8_388_608..=8_388_607).contains(&v) {
+                                        row_limbs = row_limbs.max(3);
+                                    } else {
+                                        row_limbs = 4;
+                                    }
+                                }
+                                n_limbs_max = n_limbs_max.max(row_limbs);
+                            }
+                        }
+                    }
+                }
+
+                let va_region_bytes = total_tiles.saturating_mul(4 * n_limbs_max * 256);
+                let meta_region_bytes = total_tiles.saturating_mul(128);
+                let total_buf_bytes = va_region_bytes.saturating_add(meta_region_bytes);
+                if pre_ok && total_buf_bytes > 0 && total_buf_bytes <= (u32::MAX as usize) {
+                    let mut combined = vec![0u8; total_buf_bytes];
+                    let mut gidx_csr_outliers: Vec<(usize, usize, f32)> = Vec::new();
+                    'pack_gidx: for tm in 0..num_tiles_m {
+                        for kb in 0..num_b64 {
+                            let t_idx = tm * num_b64 + kb;
+                            let mut eb_enc_tile = [[0u16; 4]; 16];
+                            let mut nz_mask_tile = [0u16; 4];
+                            for g in 0..4usize {
+                                let col_base = kb * 64 + g * 16;
+                                let mut z_sub = [[0i32; 16]; 16];
+                                for r_loc in 0..16usize {
+                                    let r = tm * 16 + r_loc;
+                                    if r >= m {
+                                        continue;
+                                    }
+                                    let mut ps = [0i64; 16];
+                                    let mut es = [0i32; 16];
+                                    let mut e_min = i32::MAX;
+                                    let mut msb_max = i32::MIN;
+                                    for j in 0..16usize {
+                                        let (p, e) = eval_elem_dyadic(r, col_base + j).unwrap();
+                                        ps[j] = p;
+                                        es[j] = e;
+                                        if p != 0 {
+                                            e_min = e_min.min(e);
+                                            let bit_len = 63 - (p.unsigned_abs().leading_zeros() as i32);
+                                            msb_max = msb_max.max(e + bit_len);
+                                        }
+                                    }
+                                    if e_min == i32::MAX {
+                                        continue;
+                                    }
+                                    let fits_exact = (0..16usize).all(|j| {
+                                        if ps[j] == 0 {
+                                            return true;
+                                        }
+                                        let sh = es[j] - e_min;
+                                        (0..=30).contains(&sh)
+                                            && ps[j]
+                                                .checked_mul(1i64 << sh)
+                                                .is_some_and(|v| {
+                                                    (i32::MIN as i64..=i32::MAX as i64).contains(&v)
+                                                })
+                                    });
+                                    let mut v64 = [0i64; 16];
+                                    let mut row_limbs = 1usize;
+                                    let eff_e_min = if fits_exact {
+                                        for j in 0..16usize {
+                                            if ps[j] != 0 {
+                                                let v = ps[j] << (es[j] - e_min);
+                                                v64[j] = v;
+                                                if !(-128..=127).contains(&v) {
+                                                    if (-32_768..=32_767).contains(&v) {
+                                                        row_limbs = row_limbs.max(2);
+                                                    } else if (-8_388_608..=8_388_607).contains(&v)
+                                                    {
+                                                        row_limbs = row_limbs.max(3);
+                                                    } else {
+                                                        row_limbs = 4;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        e_min
+                                    } else {
+                                        row_limbs = 4;
+                                        let eb4 = msb_max - 30;
+                                        for j in 0..16usize {
+                                            if ps[j] == 0 {
+                                                continue;
+                                            }
+                                            let sh = es[j] - eb4;
+                                            if sh >= 0 {
+                                                v64[j] = ps[j] << sh;
+                                            } else if sh <= -63 {
+                                                let vf = ((ps[j] as f64) * 2.0f64.powi(es[j])) as f32;
+                                                if vf != 0.0 {
+                                                    gidx_csr_outliers.push((r, col_base + j, vf));
+                                                }
+                                            } else {
+                                                let div = 1i64 << (-sh);
+                                                let q_hi = ps[j] / div;
+                                                let rem_p = ps[j] - q_hi * div;
+                                                v64[j] = q_hi;
+                                                if rem_p != 0 {
+                                                    let vf =
+                                                        ((rem_p as f64) * 2.0f64.powi(es[j])) as f32;
+                                                    if vf != 0.0 {
+                                                        gidx_csr_outliers
+                                                            .push((r, col_base + j, vf));
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        eb4
+                                    };
+                                    let left_sh = (n_limbs_max - row_limbs) * 8;
+                                    let e_base_rg = eff_e_min - (left_sh as i32);
+                                    let eb_enc = e_base_rg + 1024;
+                                    if !(1..=4095).contains(&eb_enc) {
+                                        pre_ok = false;
+                                        break 'pack_gidx;
+                                    }
+                                    eb_enc_tile[r_loc][g] = eb_enc as u16;
+                                    for j in 0..16usize {
+                                        z_sub[r_loc][j] = (v64[j] as i32) << left_sh;
+                                    }
+                                }
+                                let mut nz_mask = 0u16;
+                                for ul in 0..n_limbs_max {
+                                    let sh_ul = (n_limbs_max - 1 - ul) * 8;
+                                    let slice_idx = (t_idx * 4 + g) * n_limbs_max + ul;
+                                    let slice_base = slice_idx * 256;
+                                    let mut any_nz = false;
+                                    for half in 0..2usize {
+                                        for r_loc in 0..16usize {
+                                            let lane = (half << 4) | r_loc;
+                                            let dst = slice_base + lane * 8;
+                                            for c8 in 0..8usize {
+                                                let b = ((z_sub[r_loc][half * 8 + c8] >> sh_ul)
+                                                    & 0xFF) as u8;
+                                                combined[dst + c8] = b;
+                                                if b != 0 {
+                                                    any_nz = true;
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if any_nz {
+                                        nz_mask |= 1u16 << ul;
+                                    }
+                                }
+                                nz_mask_tile[g] = nz_mask;
+                            }
+                            let meta_tile_base = va_region_bytes + t_idx * 128;
+                            for r_loc in 0..16usize {
+                                for g in 0..4usize {
+                                    let m16 = ((nz_mask_tile[g] & 0xF) << 12)
+                                        | (eb_enc_tile[r_loc][g] & 0xFFF);
+                                    let mo = meta_tile_base + r_loc * 8 + g * 2;
+                                    combined[mo..mo + 2].copy_from_slice(&m16.to_le_bytes());
+                                }
+                            }
+                        }
+                    }
+
+                    if pre_ok {
+                        let (csr_ro_buf, csr_ck_buf, csr_v_buf, csr_vram_bytes) =
+                            if !gidx_csr_outliers.is_empty() {
+                                gidx_csr_outliers.sort_unstable_by_key(|&(rg, kg, _)| (rg, kg));
+                                let mut row_off = vec![0u32; m + 1];
+                                for &(rg, _, _) in &gidx_csr_outliers {
+                                    if rg < m {
+                                        row_off[rg + 1] += 1;
+                                    }
+                                }
+                                for r in 0..m {
+                                    row_off[r + 1] += row_off[r];
+                                }
+                                let nnz = row_off[m] as usize;
+                                let mut col_k = Vec::with_capacity(nnz);
+                                let mut vals = Vec::with_capacity(nnz);
+                                for &(rg, kg, vf) in &gidx_csr_outliers {
+                                    if rg < m {
+                                        col_k.push(kg as u32);
+                                        vals.push(vf);
+                                    }
+                                }
+                                let bro = self.upload_plan_slice_from_slab(hip, &row_off)?;
+                                let bck = self.upload_plan_slice_from_slab(hip, &col_k)?;
+                                let bv = self.upload_plan_slice_from_slab(hip, &vals)?;
+                                let bytes = bro.byte_len() + bck.byte_len() + bv.byte_len();
+                                (Some(bro), Some(bck), Some(bv), bytes)
+                            } else {
+                                (None, None, None, 0usize)
+                            };
+                        let csr_ro_addr = csr_ro_buf
+                            .as_ref()
+                            .map(|b| b.as_raw_ptr() as usize as u64)
+                            .unwrap_or(0);
+                        let csr_ck_addr = csr_ck_buf
+                            .as_ref()
+                            .map(|b| b.as_raw_ptr() as usize as u64)
+                            .unwrap_or(0);
+                        let csr_v_addr = csr_v_buf
+                            .as_ref()
+                            .map(|b| b.as_raw_ptr() as usize as u64)
+                            .unwrap_or(0);
+                        let has_csr = csr_ro_addr != 0 && csr_ck_addr != 0 && csr_v_addr != 0;
+
+                        let (swiz_buf, _) = HipBuffer::upload_raw(&hip.api_arc(), &combined)?;
+                        let gidx_meta_addr =
+                            (swiz_buf.as_raw_ptr() as usize as u64) + (va_region_bytes as u64);
+                        let mut mc_words = [0u32; MC_PLAN_HEADER_WORDS];
+                        mc_words[MC_WORD_G_IDX_DEV_LO] = gidx_meta_addr as u32;
+                        mc_words[MC_WORD_G_IDX_DEV_HI] = (gidx_meta_addr >> 32) as u32;
+                        mc_words[MC_WORD_NAT_CSR_ROW_OFF_LO] = csr_ro_addr as u32;
+                        mc_words[MC_WORD_NAT_CSR_ROW_OFF_HI] = (csr_ro_addr >> 32) as u32;
+                        mc_words[MC_WORD_NAT_CSR_COL_IDX_LO] = csr_ck_addr as u32;
+                        mc_words[MC_WORD_NAT_CSR_COL_IDX_HI] = (csr_ck_addr >> 32) as u32;
+                        mc_words[MC_WORD_NAT_CSR_VALS_LO] = csr_v_addr as u32;
+                        mc_words[MC_WORD_NAT_CSR_VALS_HI] = (csr_v_addr >> 32) as u32;
+                        mc_words[MC_WORD_PLANES_BYTE_LEN] = total_buf_bytes as u32;
+                        mc_words[MC_WORD_STATIC_FLAGS] = if has_csr {
+                            MC_STATIC_FLAG_HAS_NAT_CSR
+                        } else {
+                            0
+                        };
+                        mc_words[MC_WORD_NUM_BUCKETS] = n_limbs_max as u32;
+                        mc_words[MC_WORD_NATIVE_DTYPE] = mc_native_dt_u8 as u32;
+                        let raw_act_dt =
+                            if Self::should_promote_bfp24(desc, !aux.qzeros_ptr.is_null()) {
+                                LSI4_DTYPE_F32
+                            } else {
+                                LSI4_DTYPE_BF16
+                            };
+                        let raw_prec_tier = RuntimeIntPrecisionTier::select(d, raw_act_dt);
+                        mc_words[MC_WORD_ACT_PRECISION_CFG] =
+                            (raw_act_dt as u32) | ((raw_prec_tier as u32) << 8);
+                        let master_lut_addr = hip.master_lut_dev_addr();
+                        mc_words[MC_WORD_MASTER_LUT_LO] = master_lut_addr as u32;
+                        mc_words[MC_WORD_MASTER_LUT_HI] = (master_lut_addr >> 32) as u32;
+
+                        let (mc_plan_buf, _) = HipBuffer::upload_raw(&hip.api_arc(), &mc_words)?;
+                        let vram_bytes =
+                            swiz_buf.byte_len() + mc_plan_buf.byte_len() + csr_vram_bytes;
+                        let plan = Arc::new(RawMcHipPlan {
+                            resident_w_buf: Some(swiz_buf),
+                            perm_k_buf: None,
+                            _sorted_g16_buf: None,
+                            _scale_buf: None,
+                            _qzeros_buf: None,
+                            _g_idx_buf: None,
+                            _csr_ro_buf: csr_ro_buf,
+                            _csr_ck_buf: csr_ck_buf,
+                            _csr_v_buf: csr_v_buf,
+                            mc_plan_buf,
+                            nat_views: ACT_VIEW_IU8,
+                            is_raw_mode: false,
+                            mc_fam_flags: if has_csr { MC_CALL_INLINE_CSR } else { 0 },
+                            fused_gemv_mode: Some(6),
+                            vram_bytes,
+                        });
+                        if allow_cache {
+                            let mut used = self.resident_bytes.lock().unwrap();
+                            let mut map = self.raw_mc_cache.lock().unwrap();
+                            let need = plan.vram_bytes as u64;
+                            if *used + need <= self.vram_budget_bytes {
+                                *used += need;
+                                map.insert(key, Arc::clone(&plan));
+                            }
+                        }
+                        return Ok(Some(plan));
+                    }
+                }
+            }
+        }
+
+        let mut scale_buf = None;
+        let scale_dev_addr: u64 = match aux.scale_loc {
+            PtrLocation::Null => 0,
+            PtrLocation::HipDevice(dp) => dp as usize as u64,
+            PtrLocation::Host => {
+                let s =
+                    unsafe { std::slice::from_raw_parts(aux.scale_ptr as *const u8, aux.scale_len_bytes) };
+                let (b, _) = HipBuffer::upload_raw(&hip.api_arc(), s)?;
+                let addr = b.as_raw_ptr() as usize as u64;
+                scale_buf = Some(b);
+                addr
+            }
+        };
+
+        let mut qzeros_buf = None;
+        let qzeros_dev_addr: u64 = if want_gptq_subfmt14_preswizzle {
+            0
+        } else {
+            match aux.qzeros_loc {
+                PtrLocation::Null => 0,
+                PtrLocation::HipDevice(dp) => dp as usize as u64,
+                PtrLocation::Host => {
+                    let s = unsafe {
+                        std::slice::from_raw_parts(
+                            aux.qzeros_ptr as *const u8,
+                            aux.qzeros_len_bytes,
+                        )
+                    };
+                    let (b, _) = HipBuffer::upload_raw(&hip.api_arc(), s)?;
+                    let addr = b.as_raw_ptr() as usize as u64;
+                    qzeros_buf = Some(b);
+                    addr
+                }
+            }
+        };
+
+        let g_idx_dev_addr: u64 = if is_canon_gidx {
+            0
+        } else if let Some(ref g16b) = sorted_g16_buf {
+            g16b.as_raw_ptr() as usize as u64
+        } else {
+            match aux.g_idx_loc {
+                PtrLocation::Null => 0,
+                PtrLocation::HipDevice(dp) => dp as usize as u64,
+                PtrLocation::Host => {
+                    let s = unsafe {
+                        std::slice::from_raw_parts(aux.g_idx_ptr as *const u8, aux.g_idx_len_bytes)
+                    };
+                    let (b, _) = HipBuffer::upload_raw(&hip.api_arc(), s)?;
+                    let addr = b.as_raw_ptr() as usize as u64;
+                    g_idx_buf = Some(b);
+                    addr
+                }
+            }
+        };
+
+        let has_companion = scale_dev_addr != 0 || qzeros_dev_addr != 0 || g_idx_dev_addr != 0;
+        let comp_cfg0: u32 = (aux.scale_dtype as u32)
+            | ((aux.zero_dtype as u32) << 8)
+            | ((aux.scale_mode & 0xFF) << 16)
+            | (if aux.gptq_v1_plus_one { 1u32 << 24 } else { 0 });
+        let group_size_packed: u32 = if aux.scale_mode == COMP_SCALE_BLOCK2D_INV {
+            ((aux.block_k & 0xFFFF) | ((aux.block_n & 0xFFFF) << 16)) as u32
+        } else if !aux.g_idx_ptr.is_null() && is_canon_gidx {
+            (gs_canon & 0xFFFF) as u32
+        } else {
+            (aux.group_size & 0xFFFF) as u32
+        };
+        let mc_native_dtype: u32 = if matches!(d, LSI4_DTYPE_I32 | LSI4_DTYPE_U32) {
+            LSI4_DTYPE_U4_PACKED as u32
+        } else {
+            d as u32
+        };
+
+        if want_preswizzle {
+            let num_tiles_m = m.div_ceil(16);
+            let num_b64 = k.div_ceil(64);
+            let total_tiles = num_tiles_m * num_b64;
+            let (subfmt, scf_swiz, va_slices, tile_bytes): (u8, u32, u32, usize) =
+                if want_i8_preswizzle {
+                    (TILE_SUBFMT_T4_WMMA_IU8_DENSE, 0u32, 4u32, 1024usize)
+                } else if want_nvfp4_preswizzle {
+                    (TILE_SUBFMT_T2_NVFP4_WMMA_IU8, 0u32, 2u32, 512usize)
+                } else {
+                    (
+                        TILE_SUBFMT_T2_ASYM_AFFINE_IU4,
+                        TILE_SCALE_F32_AFFINE_16 as u32,
+                        2u32,
+                        640usize,
+                    )
+                };
+            let total_swiz_bytes = total_tiles.saturating_mul(tile_bytes);
+            if total_swiz_bytes > 0 && total_swiz_bytes <= (u32::MAX as usize) {
+                let raw_host = read_ptr_to_host(raw_ptr, raw_len, raw_loc, Some(hip), hip_stream)?;
+                let min_raw_bytes = if want_i8_preswizzle {
+                    m * k
+                } else if aux.gptq_k_major {
+                    (k / 8) * m * 4
+                } else {
+                    m * (k / 2)
+                };
+                let qz_host_opt =
+                    if want_gptq_subfmt14_preswizzle && !aux.qzeros_ptr.is_null() && aux.zero_dtype != 0
+                    {
+                        Some(read_ptr_to_host(
+                            aux.qzeros_ptr,
+                            aux.qzeros_len_bytes,
+                            aux.qzeros_loc,
+                            Some(hip),
+                            hip_stream,
+                        )?)
+                    } else {
+                        None
+                    };
+                if raw_host.len() >= min_raw_bytes {
+                    let mut swiz_bytes = Vec::with_capacity(total_swiz_bytes);
+                    let mut swiz_ok = true;
+                    if want_i8_preswizzle {
+                        for tm in 0..num_tiles_m {
+                            for kb in 0..num_b64 {
+                                let k0 = kb * 64;
+                                let mut bytes_64 = [[0u8; 64]; 16];
+                                if k0 < k {
+                                    let take = (k - k0).min(64);
+                                    for r_local in 0..16usize {
+                                        let rg = tm * 16 + r_local;
+                                        if rg < m {
+                                            let src_off = rg * k + k0;
+                                            bytes_64[r_local][..take]
+                                                .copy_from_slice(&raw_host[src_off..src_off + take]);
+                                        }
+                                    }
+                                }
+                                swiz_bytes
+                                    .extend_from_slice(&pack_va_wmma_iu8_dense_tile(&bytes_64));
+                            }
+                        }
+                    } else if want_nvfp4_preswizzle {
+                        let k_half = k / 2;
+                        for tm in 0..num_tiles_m {
+                            for kb in 0..num_b64 {
+                                let p0 = kb * 32;
+                                let mut nibs_64 = [[0u8; 64]; 16];
+                                if p0 < k_half {
+                                    let take_p = (k_half - p0).min(32);
+                                    for r_local in 0..16usize {
+                                        let rg = tm * 16 + r_local;
+                                        if rg < m {
+                                            let src_off = rg * k_half + p0;
+                                            for p in 0..take_p {
+                                                let b = raw_host[src_off + p];
+                                                nibs_64[r_local][p * 2] = b & 0xF;
+                                                nibs_64[r_local][p * 2 + 1] = b >> 4;
+                                            }
+                                        }
+                                    }
+                                }
+                                swiz_bytes
+                                    .extend_from_slice(&pack_va_nvfp4_wmma_iu8_tile(&nibs_64));
+                            }
+                        }
+                    } else {
+                        let va_total = total_tiles * 512;
+                        swiz_bytes.resize(total_swiz_bytes, 0u8);
+                        let m8 = m.div_ceil(8);
+                        let sc_cols = aux.scale_cols.max(1);
+                        let is_signed_i4 = d == LSI4_DTYPE_I4_PACKED;
+                        let u4_base: i32 = if is_signed_i4 { 0 } else { 8 };
+                        'swiz14: for tm in 0..num_tiles_m {
+                            for kb in 0..num_b64 {
+                                let t_idx = tm * num_b64 + kb;
+                                let k0 = kb * 64;
+                                let g_col = k0 / gs_canon;
+                                let mut nibs_64 = [[0u8; 64]; 16];
+                                let mut zps16 = [0.0f32; 16];
+                                for r_local in 0..16usize {
+                                    let rg = tm * 16 + r_local;
+                                    if rg >= m {
+                                        continue;
+                                    }
+                                    let izp: i32 = if let Some(ref zb) = qz_host_opt {
+                                        if aux.scale_mode == COMP_SCALE_GROUP_KMAJ
+                                            || aux.gptq_v1_plus_one
+                                        {
+                                            let wi = g_col * m8 + (rg >> 3);
+                                            if wi * 4 + 4 > zb.len() {
+                                                swiz_ok = false;
+                                                break 'swiz14;
+                                            }
+                                            let w = read_u32_le(zb, wi);
+                                            (((w >> ((rg & 7) * 4)) & 0xF) as i32)
+                                                + if aux.gptq_v1_plus_one { 1 } else { 0 }
+                                        } else {
+                                            let zi = rg * sc_cols + g_col;
+                                            match aux.zero_dtype {
+                                                LSI4_DTYPE_I8 => {
+                                                    if zi >= zb.len() {
+                                                        swiz_ok = false;
+                                                        break 'swiz14;
+                                                    }
+                                                    (zb[zi] as i8) as i32
+                                                }
+                                                LSI4_DTYPE_U8 => {
+                                                    if zi >= zb.len() {
+                                                        swiz_ok = false;
+                                                        break 'swiz14;
+                                                    }
+                                                    zb[zi] as i32
+                                                }
+                                                LSI4_DTYPE_I4_PACKED => {
+                                                    if (zi >> 1) >= zb.len() {
+                                                        swiz_ok = false;
+                                                        break 'swiz14;
+                                                    }
+                                                    let nib = (zb[zi >> 1] >> ((zi & 1) * 4)) & 0xF;
+                                                    sign_extend_i4(nib) as i32
+                                                }
+                                                LSI4_DTYPE_U4_PACKED => {
+                                                    if (zi >> 1) >= zb.len() {
+                                                        swiz_ok = false;
+                                                        break 'swiz14;
+                                                    }
+                                                    ((zb[zi >> 1] >> ((zi & 1) * 4)) & 0xF) as i32
+                                                }
+                                                LSI4_DTYPE_I32 | LSI4_DTYPE_U32 => {
+                                                    if zi * 4 + 4 > zb.len() {
+                                                        swiz_ok = false;
+                                                        break 'swiz14;
+                                                    }
+                                                    read_u32_le(zb, zi) as i32
+                                                }
+                                                _ => {
+                                                    swiz_ok = false;
+                                                    break 'swiz14;
+                                                }
+                                            }
+                                        }
+                                    } else {
+                                        u4_base
+                                    };
+                                    zps16[r_local] = (u4_base - izp) as f32;
+                                    for j in 0..64usize {
+                                        let c = k0 + j;
+                                        if c >= k {
+                                            nibs_64[r_local][j] = 0;
+                                            continue;
+                                        }
+                                        let q_i4: i8 = if aux.gptq_k_major {
+                                            let wi = (c >> 3) * m + rg;
+                                            let w = read_u32_le(&raw_host, wi);
+                                            let u4 = ((w >> ((c & 7) * 4)) & 0xF) as i32;
+                                            (u4 - 8) as i8
+                                        } else {
+                                            let b = raw_host[rg * (k / 2) + (c >> 1)];
+                                            let nib = (b >> ((c & 1) * 4)) & 0xF;
+                                            if is_signed_i4 {
+                                                sign_extend_i4(nib) as i8
+                                            } else {
+                                                (nib as i32 - 8) as i8
+                                            }
+                                        };
+                                        nibs_64[r_local][j] = (q_i4 as u8) & 0xF;
+                                    }
+                                }
+                                let va_off = t_idx * 512;
+                                for s in 0..2usize {
+                                    for half in 0..2usize {
+                                        for row_m in 0..16usize {
+                                            let lane = (half << 4) | row_m;
+                                            let base_j = s * 32 + half * 16;
+                                            for b_idx in 0..8usize {
+                                                let n0 = nibs_64[row_m][base_j + 2 * b_idx] & 0xF;
+                                                let n1 =
+                                                    nibs_64[row_m][base_j + 2 * b_idx + 1] & 0xF;
+                                                swiz_bytes[va_off + s * 256 + lane * 8 + b_idx] =
+                                                    n0 | (n1 << 4);
+                                            }
+                                        }
+                                    }
+                                }
+                                let sc_off = va_total + t_idx * 128;
+                                for r_local in 0..16usize {
+                                    let one_b = 1.0f32.to_bits().to_le_bytes();
+                                    let zp_b = zps16[r_local].to_bits().to_le_bytes();
+                                    swiz_bytes[sc_off + r_local * 4..sc_off + r_local * 4 + 4]
+                                        .copy_from_slice(&one_b);
+                                    swiz_bytes
+                                        [sc_off + 64 + r_local * 4..sc_off + 64 + r_local * 4 + 4]
+                                        .copy_from_slice(&zp_b);
+                                }
+                            }
+                        }
+                    }
+                    if swiz_ok {
+                        let (swiz_buf, _) = HipBuffer::upload_raw(&hip.api_arc(), &swiz_bytes)?;
+                        let comp_k16 = has_companion
+                            && matches!(
+                                aux.scale_mode,
+                                COMP_SCALE_PER_BLK16
+                                    | COMP_SCALE_PER_BLK16_ALT4
+                                    | COMP_SCALE_PER_BLK16_ALT5
+                            );
+                        let mc_fam_flags = if comp_k16 || want_gptq_subfmt14_preswizzle {
+                            MC_CALL_FAM_SUB64_COMP
+                        } else {
+                            MC_CALL_FAM_SPI8
+                        };
+                        let mc_static_flags: u32 = (if has_companion {
+                            MC_STATIC_FLAG_HAS_COMPANION
+                        } else {
+                            0
+                        }) | (if comp_k16 {
+                            MC_STATIC_FLAG_COMP_K16
+                        } else {
+                            0
+                        });
+                        let eff_comp_cfg0 = if want_gptq_subfmt14_preswizzle {
+                            (aux.scale_dtype as u32) | ((aux.scale_mode & 0xFF) << 16)
+                        } else {
+                            comp_cfg0
+                        };
+                        let eff_native_dt = if want_gptq_subfmt14_preswizzle {
+                            LSI4_DTYPE_I8
+                        } else {
+                            d
+                        };
+                        let eff_elem_dt = if want_gptq_subfmt14_preswizzle {
+                            LSI4_DTYPE_I4_PACKED
+                        } else {
+                            d
+                        };
+                        let mut mc_words = [0u32; MC_PLAN_HEADER_WORDS + MC_BUCKET_STRIDE_WORDS];
+                        mc_words[MC_WORD_SCALE_DEV_LO] = scale_dev_addr as u32;
+                        mc_words[MC_WORD_SCALE_DEV_HI] = (scale_dev_addr >> 32) as u32;
+                        mc_words[MC_WORD_PLANES_BYTE_LEN] = swiz_bytes.len() as u32;
+                        mc_words[MC_WORD_COMP_CFG0] = eff_comp_cfg0;
+                        mc_words[MC_WORD_GROUP_SIZE_PACKED] = group_size_packed;
+                        mc_words[MC_WORD_SCALE_COLS] = aux.scale_cols as u32;
+                        mc_words[MC_WORD_STATIC_FLAGS] = mc_static_flags;
+                        mc_words[MC_WORD_NUM_BUCKETS] = 1;
+                        mc_words[MC_WORD_NATIVE_DTYPE] = eff_native_dt as u32;
+                        let raw_act_dt =
+                            if Self::should_promote_bfp24(desc, !aux.qzeros_ptr.is_null()) {
+                                LSI4_DTYPE_F32
+                            } else {
+                                LSI4_DTYPE_BF16
+                            };
+                        let raw_prec_tier = RuntimeIntPrecisionTier::select(d, raw_act_dt);
+                        mc_words[MC_WORD_ACT_PRECISION_CFG] =
+                            (raw_act_dt as u32) | ((raw_prec_tier as u32) << 8);
+                        let master_lut_addr = hip.master_lut_dev_addr();
+                        mc_words[MC_WORD_MASTER_LUT_LO] = master_lut_addr as u32;
+                        mc_words[MC_WORD_MASTER_LUT_HI] = (master_lut_addr >> 32) as u32;
+                        if want_gptq_subfmt14_preswizzle {
+                            mc_words[MC_PLAN_HEADER_WORDS + MC_BUCKET_WORD_SCALE_OFFSET] =
+                                (total_tiles * 512) as u32;
+                            mc_words[MC_PLAN_HEADER_WORDS + MC_BUCKET_WORD_AUX_OFFSET] =
+                                total_swiz_bytes as u32;
+                        }
+                        mc_words[MC_PLAN_HEADER_WORDS + MC_BUCKET_WORD_SUBFMT_CFG] =
+                            (subfmt as u32) | (scf_swiz << 8) | (va_slices << 16);
+                        mc_words[MC_PLAN_HEADER_WORDS + MC_BUCKET_WORD_ELEM_H64_CFG] =
+                            eff_elem_dt as u32;
+                        mc_words[MC_PLAN_HEADER_WORDS + MC_BUCKET_WORD_TILE_COUNT] =
+                            total_tiles as u32;
+
+                        let (mc_plan_buf, _) = HipBuffer::upload_raw(&hip.api_arc(), &mc_words)?;
+                        let vram_bytes = swiz_buf.byte_len()
+                            + scale_buf.as_ref().map(|b| b.byte_len()).unwrap_or(0)
+                            + mc_plan_buf.byte_len();
+                        let fused_gemv_mode = if !is_strict && hip.has_rdna4_fused_gemv() {
+                            Some(4)
+                        } else {
+                            None
+                        };
+                        let plan = Arc::new(RawMcHipPlan {
+                            resident_w_buf: Some(swiz_buf),
+                            perm_k_buf: None,
+                            _sorted_g16_buf: None,
+                            _scale_buf: scale_buf,
+                            _qzeros_buf: None,
+                            _g_idx_buf: None,
+                            _csr_ro_buf: None,
+                            _csr_ck_buf: None,
+                            _csr_v_buf: None,
+                            mc_plan_buf,
+                            nat_views: ACT_VIEW_IU8,
+                            is_raw_mode: false,
+                            mc_fam_flags,
+                            fused_gemv_mode,
+                            vram_bytes,
+                        });
+                        if allow_cache {
+                            let mut used = self.resident_bytes.lock().unwrap();
+                            let mut map = self.raw_mc_cache.lock().unwrap();
+                            let need = plan.vram_bytes as u64;
+                            if *used + need <= self.vram_budget_bytes {
+                                *used += need;
+                                map.insert(key, Arc::clone(&plan));
+                            }
+                        }
+                        return Ok(Some(plan));
+                    }
+                }
+            }
+        }
+        let per_row_comp_only =
+            has_companion && aux.scale_mode == COMP_SCALE_PER_ROW && aux.zero_dtype == 0;
+        let sub64_comp = has_companion && !per_row_comp_only;
+        let nat_views = if hip.is_rdna4() {
+            raw_mode_act_views_rdna4(mc_native_dtype as u8, sub64_comp)
+        } else {
+            ACT_VIEW_IU8
+        };
+        let mc_static_flags: u32 = (if has_companion {
+            MC_STATIC_FLAG_HAS_COMPANION
+        } else {
+            0
+        }) | MC_STATIC_FLAG_RAW_MODE
+            | (if eff_gptq_k_major {
+                MC_STATIC_FLAG_GPTQ_K_MAJOR
+            } else {
+                0
+            })
+            | (if g_idx_per_g16 {
+                MC_STATIC_FLAG_G_IDX_PER_G16
+            } else {
+                0
+            });
+
+        let mut mc_words = [0u32; MC_PLAN_HEADER_WORDS];
+        mc_words[MC_WORD_SCALE_DEV_LO] = scale_dev_addr as u32;
+        mc_words[MC_WORD_SCALE_DEV_HI] = (scale_dev_addr >> 32) as u32;
+        mc_words[MC_WORD_QZEROS_DEV_LO] = qzeros_dev_addr as u32;
+        mc_words[MC_WORD_QZEROS_DEV_HI] = (qzeros_dev_addr >> 32) as u32;
+        mc_words[MC_WORD_G_IDX_DEV_LO] = g_idx_dev_addr as u32;
+        mc_words[MC_WORD_G_IDX_DEV_HI] = (g_idx_dev_addr >> 32) as u32;
+        mc_words[MC_WORD_PLANES_BYTE_LEN] = raw_len as u32;
+        mc_words[MC_WORD_COMP_CFG0] = comp_cfg0;
+        mc_words[MC_WORD_GROUP_SIZE_PACKED] = group_size_packed;
+        mc_words[MC_WORD_SCALE_COLS] = aux.scale_cols as u32;
+        mc_words[MC_WORD_STATIC_FLAGS] = mc_static_flags;
+        mc_words[MC_WORD_NATIVE_DTYPE] = mc_native_dtype;
+        let raw_act_dt = if Self::should_promote_bfp24(desc, !aux.qzeros_ptr.is_null()) {
+            LSI4_DTYPE_F32
+        } else {
+            LSI4_DTYPE_BF16
+        };
+        let raw_prec_tier = RuntimeIntPrecisionTier::select(d, raw_act_dt);
+        mc_words[MC_WORD_ACT_PRECISION_CFG] =
+            (raw_act_dt as u32) | ((raw_prec_tier as u32) << 8);
+        let master_lut_addr = hip.master_lut_dev_addr();
+        mc_words[MC_WORD_MASTER_LUT_LO] = master_lut_addr as u32;
+        mc_words[MC_WORD_MASTER_LUT_HI] = (master_lut_addr >> 32) as u32;
+
+        let (mc_plan_buf, _) = HipBuffer::upload_raw(&hip.api_arc(), &mc_words)?;
+        let vram_bytes = resident_w_buf.as_ref().map(|b| b.byte_len()).unwrap_or(0)
+            + perm_k_buf.as_ref().map(|b| b.byte_len()).unwrap_or(0)
+            + sorted_g16_buf.as_ref().map(|b| b.byte_len()).unwrap_or(0)
+            + scale_buf.as_ref().map(|b| b.byte_len()).unwrap_or(0)
+            + qzeros_buf.as_ref().map(|b| b.byte_len()).unwrap_or(0)
+            + g_idx_buf.as_ref().map(|b| b.byte_len()).unwrap_or(0)
+            + mc_plan_buf.byte_len();
+        let fused_gemv_mode = if can_fused_raw_per_col_gidx && !is_canon_gidx {
+            Some(6)
+        } else if !is_strict
+            && hip.has_rdna4_fused_gemv()
+            && perm_k_buf.is_none()
+            && (is_canon_gidx || g_idx_per_g16)
+            && matches!(
+                mc_native_dtype as u8,
+                LSI4_DTYPE_I8
+                    | LSI4_DTYPE_U8
+                    | LSI4_DTYPE_I4_PACKED
+                    | LSI4_DTYPE_U4_PACKED
+                    | LSI4_DTYPE_NVFP4
+                    | LSI4_DTYPE_F8_E4M3
+            )
+        {
+            Some(3)
+        } else {
+            None
+        };
+
+        let plan = Arc::new(RawMcHipPlan {
+            resident_w_buf,
+            perm_k_buf,
+            _sorted_g16_buf: sorted_g16_buf,
+            _scale_buf: scale_buf,
+            _qzeros_buf: qzeros_buf,
+            _g_idx_buf: g_idx_buf,
+            _csr_ro_buf: None,
+            _csr_ck_buf: None,
+            _csr_v_buf: None,
+            mc_plan_buf,
+            nat_views,
+            is_raw_mode: true,
+            mc_fam_flags: 0,
+            fused_gemv_mode,
+            vram_bytes,
+        });
+
+        if allow_cache {
+            let mut used = self.resident_bytes.lock().unwrap();
+            let mut map = self.raw_mc_cache.lock().unwrap();
+            let need = plan.vram_bytes as u64;
+            if *used + need <= self.vram_budget_bytes {
+                *used += need;
+                map.insert(key, Arc::clone(&plan));
+            }
+        }
+        Ok(Some(plan))
+    }
+
+    /// Precompile a zero-parse `Lsi4LinearPlan` for repeated per-token `exec_linear_plan` and
+    /// `exec_lm_head_funnel_plan` dispatches.
+    ///
+    /// Resolves companion tensors once at load time, pre-binds single-chunk/multi-chunk Matrix-Core,
+    /// Two-Plane `ExactFunnel`, or `HipBlasLt` device pointers and host funnel envelopes, and registers
+    /// `sibling_tag` view requirements so forward passes perform zero header parsing, zero companion
+    /// resolution, zero `hipPointerGetAttributes` calls, and zero host synchronizations.
+    ///
+    /// Used by: `lsi4_linear_plan_create`, `Lsi4ModelHandle`, and Rust integration tests.
+    /// Calls: `resolve_aux_bundle`, `classify_ptr_safe`, `try_unwrap_direct_passthrough`,
+    /// `try_get_or_build_raw_mc_hip_plan`, `try_get_or_build_v3_hip_plan`, `register_sibling_group_req`.
+    pub fn create_linear_plan(
+        &self,
+        desc: &TensorRuntimeDesc,
+        planes_ptr: *const c_void,
+        planes_len: usize,
+        aux_opt: Option<&Lsi4AuxTensors>,
+        mem_flags: u32,
+        sibling_tag: u32,
+    ) -> Result<Lsi4LinearPlan, String> {
+        let m = desc.m_rows as usize;
+        let k = desc.k_cols as usize;
+        if m == 0 || k == 0 || planes_ptr.is_null() {
+            return Err(
+                "invalid descriptor or null planes_ptr in lsi4_linear_plan_create".to_string(),
+            );
+        }
+
+        let resolved_aux =
+            self.resolve_aux_bundle(desc, aux_opt, mem_flags, std::ptr::null_mut())?;
+        let hip_ref = self.hip.as_ref();
+        let vk_ref = self.vulkan.as_ref();
+        let planes_loc = classify_ptr_safe_with_vk(planes_ptr, mem_flags, hip_ref, vk_ref);
+        let hip_api = hip_ref.map(|h| h.api_arc());
+
+        let mut host_funnel: Option<PreboundHostFunnel> = None;
+        if (desc.flags & DESC_FLAG_IS_MULTI_CHUNK_PLANES) == 0
+            && matches!(planes_loc, PtrLocation::Host)
+        {
+            let planes_s = unsafe { std::slice::from_raw_parts(planes_ptr as *const u8, planes_len) };
+            let expected_raw_funnel = dtype_byte_len(desc.native_dtype, m * k);
+            if !Self::is_raw_passthrough_bytes(desc, planes_s, expected_raw_funnel) {
+                if let Ok((_, entries)) = parse_v3_payload_directory_slice(planes_s) {
+                    let row_env_entry =
+                        entries.iter().find(|e| e.tier_id == PLANE_TIER_ROW_ENVELOPE);
+                    let has_plane_b = entries
+                        .iter()
+                        .any(|e| (e.plane_flags & PLANE_FLAG_PLANE_B) != 0);
+                    if let (Some(renv), true) = (row_env_entry, has_plane_b) {
+                        if let Ok(renv_bytes) = v3_plane_slice(planes_s, renv) {
+                            if renv_bytes.len() >= m * 16 {
+                                if let Ok(aux_comp) = AuxCompanionHost::load_with_vk(
+                                    &resolved_aux,
+                                    k,
+                                    hip_ref,
+                                    vk_ref,
+                                    std::ptr::null_mut(),
+                                ) {
+                                    let mut row_err_f32 = vec![0.0f32; m];
+                                    let used_precomputed_err = resolved_aux.scale_ptr.is_null()
+                                        && parse_gpu_exec_meta_from_payload(planes_s)
+                                            .ok()
+                                            .flatten()
+                                            .is_some_and(|(_, meta_h, msl)| {
+                                                let roff = meta_h.row_err_off_u32 as usize;
+                                                let rend = roff.saturating_add(m * 4);
+                                                if roff != 0
+                                                    && (meta_h.row_err_count_u32 as usize) >= m
+                                                    && rend <= msl.len()
+                                                    && (resolved_aux.tensor_scale_s2
+                                                        - meta_h.tensor_scale_s2_f32)
+                                                        .abs()
+                                                        == 0.0
+                                                {
+                                                    for r in 0..m {
+                                                        row_err_f32[r] =
+                                                            read_f32_le(&msl[roff..rend], r);
+                                                    }
+                                                    true
+                                                } else {
+                                                    false
+                                                }
+                                            });
+                                    if !used_precomputed_err {
+                                        for r in 0..m {
+                                            let res_sq = read_f32_le(renv_bytes, r * 4 + 3);
+                                            row_err_f32[r] = res_sq.max(0.0).sqrt();
+                                        }
+                                        if !resolved_aux.scale_ptr.is_null()
+                                            || (resolved_aux.tensor_scale_s2_f64 - 1.0).abs() > 0.0
+                                        {
+                                            for r in 0..m {
+                                                let max_sc = match resolved_aux.scale_mode {
+                                                    COMP_SCALE_NONE => {
+                                                        resolved_aux.tensor_scale_s2_f64.abs()
+                                                    }
+                                                    COMP_SCALE_PER_ROW => {
+                                                        aux_comp.scale_at(r, 0, m, k).abs()
+                                                    }
+                                                    _ => {
+                                                        let step = if matches!(
+                                                            resolved_aux.scale_mode,
+                                                            COMP_SCALE_PER_BLK16
+                                                                | COMP_SCALE_PER_BLK16_ALT4
+                                                                | COMP_SCALE_PER_BLK16_ALT5
+                                                        ) {
+                                                            16
+                                                        } else if resolved_aux.scale_mode
+                                                            == COMP_SCALE_BLOCK2D_INV
+                                                        {
+                                                            resolved_aux.block_k.max(1)
+                                                        } else {
+                                                            resolved_aux.group_size.max(1)
+                                                        };
+                                                        let mut ms = 0.0f64;
+                                                        let mut kg = 0usize;
+                                                        while kg < k {
+                                                            ms = ms.max(
+                                                                aux_comp
+                                                                    .scale_at(r, kg, m, k)
+                                                                    .abs(),
+                                                            );
+                                                            kg += step;
+                                                        }
+                                                        ms
+                                                    }
+                                                };
+                                                let prod = (row_err_f32[r] as f64) * max_sc;
+                                                row_err_f32[r] = if prod == 0.0 {
+                                                    0.0
+                                                } else {
+                                                    ((prod as f32).max(0.0)).next_up()
+                                                };
+                                            }
+                                        }
+                                    }
+                                    host_funnel = Some(PreboundHostFunnel {
+                                        entries: entries.to_vec(),
+                                        row_err_f32,
+                                        scale: aux_comp.scale.map(|c| c.into_owned()),
+                                        qzeros: aux_comp.qzeros.map(|c| c.into_owned()),
+                                        g_idx: aux_comp.g_idx.map(|c| c.into_owned()),
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut fast = PrecompiledLinearFast::Fallback;
+        let mut resident_guards: Vec<ResidentWeightGuard> = Vec::new();
+        if self.active_backend == LSI4_BACKEND_HIP
+            && desc.num_experts <= 1
+            && (m * k) <= 1_000_000_000
+        {
+            if let Some(hip) = hip_ref {
+                let aux = &resolved_aux;
+                let passthrough_unwrapped = self.try_unwrap_direct_passthrough(
+                    desc,
+                    planes_ptr,
+                    planes_len,
+                    planes_loc,
+                    aux.gptq_k_major,
+                    Some(hip),
+                    std::ptr::null_mut(),
+                )?;
+                let eff_compact_mode = !self.effective_is_strict(desc);
+                let stage_rne_mc_bit: u32 = if hip.is_rdna4()
+                    && (sibling_tag & LSI4_SIBLING_TAG_TORCH_STAGE_RNE) != 0
+                {
+                    LSI4_MC_CALL_TORCH_STAGE_RNE
+                } else {
+                    0u32
+                };
+                let bh7_bit: u32 =
+                    (if eff_compact_mode {
+                        MC_CALL_COMPACT_MODE
+                    } else {
+                        0u32
+                    }) | stage_rne_mc_bit;
+
+                let upload_bias_once =
+                    || -> Result<(*const c_void, u8, Option<HipBuffer<u8>>), String> {
+                        match aux.bias_loc {
+                            PtrLocation::HipDevice(dp) => {
+                                Ok((dp as *const c_void, aux.bias_dtype, None))
+                            }
+                            PtrLocation::Host => {
+                                let s = unsafe {
+                                    std::slice::from_raw_parts(
+                                        aux.bias_ptr as *const u8,
+                                        aux.bias_len_bytes,
+                                    )
+                                };
+                                let (b, _) = HipBuffer::upload_raw(&hip.api_arc(), s)?;
+                                let p = b.as_raw_ptr() as *const c_void;
+                                Ok((p, aux.bias_dtype, Some(b)))
+                            }
+                            PtrLocation::Null => Ok((std::ptr::null(), 0, None)),
+                        }
+                    };
+
+                let canon_orig_u4 =
+                    if passthrough_unwrapped.is_none() && hip.has_matrix_core_kernels() {
+                        self.try_unpack_canon_sorted_u4_for_hip(
+                            desc,
+                            planes_ptr,
+                            planes_len,
+                            planes_loc,
+                            aux,
+                            hip,
+                            std::ptr::null_mut(),
+                        )?
+                    } else {
+                        None
+                    };
+                let eff_raw = passthrough_unwrapped.or_else(|| {
+                    canon_orig_u4
+                        .as_ref()
+                        .map(|b| (b.as_ptr() as *const c_void, b.len(), PtrLocation::Host))
+                });
+                let eff_aux_storage;
+                let eff_aux = if canon_orig_u4.is_some() {
+                    eff_aux_storage = {
+                        let mut a = aux.clone();
+                        a.gptq_k_major = false;
+                        a
+                    };
+                    &eff_aux_storage
+                } else {
+                    aux
+                };
+
+                if let Some((raw_ptr, raw_len, raw_loc)) = eff_raw {
+                    if hip.has_matrix_core_kernels() {
+                        if let Some(rplan) = self.try_get_or_build_raw_mc_hip_plan(
+                            desc,
+                            raw_ptr,
+                            raw_len,
+                            raw_loc,
+                            eff_aux,
+                            hip,
+                            std::ptr::null_mut(),
+                        )? {
+                            let mut keep_w: Option<HipBuffer<u8>> = None;
+                            let w_dev: *const c_void = if let Some(ref wb) = rplan.resident_w_buf {
+                                wb.as_raw_ptr() as *const c_void
+                            } else {
+                                match raw_loc {
+                                    PtrLocation::HipDevice(dp) => dp as *const c_void,
+                                    PtrLocation::Host => {
+                                        let s = unsafe {
+                                            std::slice::from_raw_parts(raw_ptr as *const u8, raw_len)
+                                        };
+                                        let (wb, _) = HipBuffer::upload_raw(&hip.api_arc(), s)?;
+                                        let p = wb.as_raw_ptr() as *const c_void;
+                                        keep_w = Some(wb);
+                                        p
+                                    }
+                                    PtrLocation::Null => std::ptr::null(),
+                                }
+                            };
+                            if !w_dev.is_null() {
+                                if let Some(g) = hip.acquire_resident_weight_region(w_dev as usize as u64, raw_len) {
+                                    resident_guards.push(g);
+                                }
+                                let (bias_dev, bias_dtype, keep_bias) = upload_bias_once()?;
+                                let perm_k_dev = rplan
+                                    .perm_k_buf
+                                    .as_ref()
+                                    .map(|b| b.as_raw_ptr() as *const c_void)
+                                    .unwrap_or(std::ptr::null());
+                                let mc_plan_dev = rplan.mc_plan_buf.as_raw_ptr() as *const c_void;
+                                let raw_flag = if rplan.is_raw_mode {
+                                    MC_CALL_FLAG_RAW_MODE
+                                } else {
+                                    0
+                                };
+                                let k16_bit = Self::choose_k16_anchor_bit(desc, eff_aux);
+                                self.register_sibling_group_req(
+                                    sibling_tag,
+                                    k as u32,
+                                    rplan.nat_views,
+                                    ACT_VIEW_NONE,
+                                    false,
+                                    k16_bit,
+                                    0,
+                                    0,
+                                    None,
+                                );
+                                let fg_mode = rplan.fused_gemv_mode;
+                                fast = PrecompiledLinearFast::MatrixCoreSingle {
+                                    planes_dev: w_dev,
+                                    mc_plan_dev,
+                                    perm_k_dev,
+                                    sign_mask_dev: std::ptr::null(),
+                                    sign_seed_u64: 0,
+                                    transform_kind: k16_bit,
+                                    needs_nat: true,
+                                    needs_h64: false,
+                                    nat_views: rplan.nat_views,
+                                    h64_views: ACT_VIEW_NONE,
+                                    needs_x_h64_f32: false,
+                                    bias_dev,
+                                    bias_dtype,
+                                    tensor_scale_s2: eff_aux.tensor_scale_s2,
+                                    post_scale_f32: eff_aux.post_scale_f32,
+                                    m: m as u32,
+                                    k: k as u32,
+                                    bh7_bit: bh7_bit | raw_flag | rplan.mc_fam_flags,
+                                    fused_gemv_mode: fg_mode,
+                                    _keep_v3: None,
+                                    _keep_raw: Some(rplan),
+                                    _keep_w: keep_w,
+                                    _keep_bias: keep_bias,
+                                };
+                            }
+                        }
+                    }
+
+                    if matches!(fast, PrecompiledLinearFast::Fallback)
+                        && hip.has_hipblaslt()
+                        && matches!(
+                            desc.native_dtype,
+                            LSI4_DTYPE_BF16 | LSI4_DTYPE_F16 | LSI4_DTYPE_F32
+                        )
+                        && desc.transform_kind == 0
+                        && aux.scale_ptr.is_null()
+                        && aux.qzeros_ptr.is_null()
+                        && aux.g_idx_ptr.is_null()
+                        && !aux.gptq_k_major
+                        && !aux.gptq_v1_plus_one
+                        && aux.tensor_scale_s2_f64.is_finite()
+                        && aux.post_scale_f64.is_finite()
+                    {
+                        let mut keep_w: Option<HipBuffer<u8>> = None;
+                        let w_dev: *const c_void = match raw_loc {
+                            PtrLocation::HipDevice(dp) => dp as *const c_void,
+                            PtrLocation::Host if (raw_len as u64) <= (self.vram_budget_bytes / 2) =>
+                            {
+                                let s = unsafe {
+                                    std::slice::from_raw_parts(raw_ptr as *const u8, raw_len)
+                                };
+                                let (wb, _) = HipBuffer::upload_raw(&hip.api_arc(), s)?;
+                                let p = wb.as_raw_ptr() as *const c_void;
+                                keep_w = Some(wb);
+                                p
+                            }
+                            _ => std::ptr::null(),
+                        };
+                        if !w_dev.is_null() {
+                            if let Some(g) = hip.acquire_resident_weight_region(w_dev as usize as u64, raw_len) {
+                                resident_guards.push(g);
+                            }
+                            let (bias_dev, bias_dtype, keep_bias) = upload_bias_once()?;
+                            fast = PrecompiledLinearFast::NativeFloatHipBlasLt {
+                                w_dev,
+                                bias_dev,
+                                bias_dtype,
+                                post_scale_f32: aux.tensor_scale_s2 * aux.post_scale_f32,
+                                native_dtype: desc.native_dtype,
+                                m,
+                                k,
+                                _keep_w: keep_w,
+                                _keep_bias: keep_bias,
+                            };
+                        }
+                    }
+                }
+                if matches!(fast, PrecompiledLinearFast::Fallback)
+                    && passthrough_unwrapped.is_none()
+                    && (desc.flags & DESC_FLAG_IS_MULTI_CHUNK_PLANES) == 0
+                    && (hip.has_matrix_core_kernels() || hip.has_v03_general_kernels())
+                {
+                    if let Some(plan) = self.try_get_or_build_v3_hip_plan_inner(
+                        desc,
+                        planes_ptr,
+                        planes_len,
+                        planes_loc,
+                        aux,
+                        hip,
+                        std::ptr::null_mut(),
+                        true,
+                    )? {
+                        if hip.has_matrix_core_kernels()
+                            && plan.can_run_mc_gemm
+                            && plan.mc_plan_buf.is_some()
+                        {
+                            let mut keep_w: Option<HipBuffer<u8>> = None;
+                            let p_dev: *const c_void =
+                                if let Some(ref b) = plan.resident_planes_buf {
+                                    b.as_raw_ptr() as *const c_void
+                                } else {
+                                    match planes_loc {
+                                        PtrLocation::HipDevice(dp) => dp as *const c_void,
+                                        PtrLocation::Host => {
+                                            let s = unsafe {
+                                                std::slice::from_raw_parts(
+                                                    planes_ptr as *const u8,
+                                                    planes_len,
+                                                )
+                                            };
+                                            let (wb, _) = HipBuffer::upload_raw(&hip.api_arc(), s)?;
+                                            let p = wb.as_raw_ptr() as *const c_void;
+                                            keep_w = Some(wb);
+                                            p
+                                        }
+                                        PtrLocation::Null => std::ptr::null(),
+                                    }
+                                };
+                            if !p_dev.is_null() {
+                                if let Some(g) = hip.acquire_resident_weight_region(p_dev as usize as u64, planes_len) {
+                                    resident_guards.push(g);
+                                }
+                                let (mut bias_dev, mut bias_dtype, keep_bias) = upload_bias_once()?;
+                                if bias_dev.is_null() {
+                                    if let Some(ref eb) = plan.emb_bias_buf {
+                                        bias_dev = eb.as_raw_ptr() as *const c_void;
+                                        bias_dtype = plan.emb_bias_dtype;
+                                    }
+                                }
+                                let sm_dev = plan
+                                    .sign_mask_buf
+                                    .as_ref()
+                                    .map(|b| b.as_raw_ptr() as *const c_void)
+                                    .unwrap_or(std::ptr::null());
+                                let mc_plan_dev =
+                                    plan.mc_plan_buf.as_ref().unwrap().as_raw_ptr() as *const c_void;
+                                let k16_bit = Self::choose_k16_anchor_bit(desc, aux);
+                                let h64_tk = if desc.transform_kind != 0 {
+                                    desc.transform_kind as u32
+                                } else {
+                                    1u32
+                                };
+                                let tkind = h64_tk | k16_bit;
+                                self.register_sibling_group_req(
+                                    sibling_tag,
+                                    k as u32,
+                                    plan.nat_views,
+                                    plan.h64_views,
+                                    plan.needs_x_h64_f32,
+                                    k16_bit,
+                                    h64_tk,
+                                    desc.sign_seed_u64,
+                                    plan.sign_mask_buf.as_ref(),
+                                );
+                                let csr_bit =
+                                    if plan.csr_ro_buf.is_some() || plan._h64_csr_ro_buf.is_some() {
+                                        MC_CALL_INLINE_CSR
+                                    } else {
+                                        0
+                                    };
+                                let perm_k_dev = plan
+                                    .perm_k_buf
+                                    .as_ref()
+                                    .map(|b| b.as_raw_ptr() as *const c_void)
+                                    .unwrap_or(std::ptr::null());
+                                let fg_mode = plan.fused_gemv_mode;
+                                fast = PrecompiledLinearFast::MatrixCoreSingle {
+                                    planes_dev: p_dev,
+                                    mc_plan_dev,
+                                    perm_k_dev,
+                                    sign_mask_dev: sm_dev,
+                                    sign_seed_u64: desc.sign_seed_u64,
+                                    transform_kind: tkind,
+                                    needs_nat: plan.needs_nat,
+                                    needs_h64: plan.needs_h64,
+                                    nat_views: plan.nat_views,
+                                    h64_views: plan.h64_views,
+                                    needs_x_h64_f32: plan.needs_x_h64_f32,
+                                    bias_dev,
+                                    bias_dtype,
+                                    tensor_scale_s2: aux.tensor_scale_s2,
+                                    post_scale_f32: aux.post_scale_f32,
+                                    m: m as u32,
+                                    k: k as u32,
+                                    bh7_bit: bh7_bit | csr_bit | plan.mc_fam_flags,
+                                    fused_gemv_mode: fg_mode,
+                                    _keep_v3: Some(plan),
+                                    _keep_raw: None,
+                                    _keep_w: keep_w,
+                                    _keep_bias: keep_bias,
+                                };
+                            }
+                        } else if desc.transform_kind == 0
+                            && !matches!(
+                                desc.role,
+                                r if r == TensorRole::MoeExpert3D as u8
+                                    || r == TensorRole::MoeRouterGate as u8
+                            )
+                            && hip.has_v03_general_kernels()
+                            && plan.row_err_buf.is_some()
+                            && plan.has_plane_b
+                            && plan.csr_ro_buf.is_none()
+                            && (!TensorRole::is_projection_u8(desc.role) || plan.can_run_funnel_mc)
+                            && (!plan.funnel_b_is_lpb7 || plan.can_run_funnel_mc)
+                        {
+                            let mut keep_w: Option<HipBuffer<u8>> = None;
+                            let p_dev: *const c_void =
+                                if let Some(ref b) = plan.resident_planes_buf {
+                                    b.as_raw_ptr() as *const c_void
+                                } else {
+                                    match planes_loc {
+                                        PtrLocation::HipDevice(dp) => dp as *const c_void,
+                                        PtrLocation::Host => {
+                                            if (planes_len as u64) <= (self.vram_budget_bytes / 2) {
+                                                let s = unsafe {
+                                                    std::slice::from_raw_parts(
+                                                        planes_ptr as *const u8,
+                                                        planes_len,
+                                                    )
+                                                };
+                                                let (wb, _) =
+                                                    HipBuffer::upload_raw(&hip.api_arc(), s)?;
+                                                let p = wb.as_raw_ptr() as *const c_void;
+                                                keep_w = Some(wb);
+                                                p
+                                            } else {
+                                                std::ptr::null()
+                                            }
+                                        }
+                                        PtrLocation::Null => std::ptr::null(),
+                                    }
+                                };
+                            if !p_dev.is_null() {
+                                if let Some(g) = hip.acquire_resident_weight_region(p_dev as usize as u64, planes_len) {
+                                    resident_guards.push(g);
+                                }
+                                let (mut bias_dev, mut bias_dtype, keep_bias) = upload_bias_once()?;
+                                if bias_dev.is_null() {
+                                    if let Some(ref eb) = plan.emb_bias_buf {
+                                        bias_dev = eb.as_raw_ptr() as *const c_void;
+                                        bias_dtype = plan.emb_bias_dtype;
+                                    }
+                                }
+                                if hip.has_rdna4_n1_funnel() {
+                                    hip.with_stream_workspace(std::ptr::null_mut(), |ws| {
+                                        ws.ensure_funnel_n1_wg_ws(hip, std::ptr::null_mut())
+                                            .map(|_| ())
+                                    })?;
+                                }
+                                fast = PrecompiledLinearFast::ExactFunnelHip {
+                                    chunks: vec![(0, m, p_dev, keep_w, plan)],
+                                    bias_dev,
+                                    bias_dtype,
+                                    m_total: m,
+                                    k,
+                                    _keep_bias: keep_bias,
+                                };
+                            }
+                        }
+                    }
+                } else if (desc.flags & DESC_FLAG_IS_MULTI_CHUNK_PLANES) != 0
+                    && (hip.has_matrix_core_kernels() || hip.has_v03_general_kernels())
+                {
+                    if let Ok(chunks) = self.parse_multi_chunk_dir_any_loc(
+                        planes_ptr,
+                        planes_len,
+                        planes_loc,
+                        hip,
+                        std::ptr::null_mut(),
+                    ) {
+                        if hip.has_matrix_core_kernels() {
+                            let mut chunk_items: Vec<(
+                                usize,
+                                usize,
+                                *const c_void,
+                                Option<HipBuffer<u8>>,
+                                Arc<V3HipPlan>,
+                            )> = Vec::with_capacity(chunks.len());
+                            let mut row_cursor = 0usize;
+                            let mut all_ok = !chunks.is_empty();
+                            for &(rel_off, blen, chunk_rows) in &chunks {
+                                let is_last_chunk = row_cursor + chunk_rows == m;
+                                if chunk_rows == 0
+                                    || (!is_last_chunk
+                                        && (chunk_rows < 16 || (chunk_rows % 16) != 0))
+                                    || row_cursor + chunk_rows > m
+                                    || rel_off + blen > planes_len
+                                {
+                                    all_ok = false;
+                                    break;
+                                }
+                                let Some(sub_aux) =
+                                    slice_aux_for_row_chunk(aux, row_cursor, chunk_rows, k)
+                                else {
+                                    all_ok = false;
+                                    break;
+                                };
+                                let mut sub_desc = *desc;
+                                sub_desc.m_rows = chunk_rows as u32;
+                                sub_desc.flags &= !DESC_FLAG_IS_MULTI_CHUNK_PLANES;
+                                sub_desc.planes_byte_len = blen as u64;
+                                let (sub_ptr, sub_loc) =
+                                    offset_ptr_loc(planes_ptr, planes_loc, rel_off);
+                                let Some(plan) = self.try_get_or_build_v3_hip_plan_inner(
+                                    &sub_desc,
+                                    sub_ptr,
+                                    blen,
+                                    sub_loc,
+                                    &sub_aux,
+                                    hip,
+                                    std::ptr::null_mut(),
+                                    true,
+                                )?
+                                else {
+                                    all_ok = false;
+                                    break;
+                                };
+                                if !plan.can_run_mc_gemm || plan.mc_plan_buf.is_some() == false {
+                                    all_ok = false;
+                                    break;
+                                };
+                                let (dev_p, keep_c) =
+                                    if let Some(ref b) = plan.resident_planes_buf {
+                                        (b.as_raw_ptr() as *const c_void, None)
+                                    } else {
+                                        match sub_loc {
+                                            PtrLocation::HipDevice(dp) => {
+                                                (dp as *const c_void, None)
+                                            }
+                                            PtrLocation::Host => {
+                                                let s = unsafe {
+                                                    std::slice::from_raw_parts(
+                                                        sub_ptr as *const u8,
+                                                        blen,
+                                                    )
+                                                };
+                                                let (wb, _) =
+                                                    HipBuffer::upload_raw(&hip.api_arc(), s)?;
+                                                let p = wb.as_raw_ptr() as *const c_void;
+                                                (p, Some(wb))
+                                            }
+                                            PtrLocation::Null => {
+                                                all_ok = false;
+                                                break;
+                                            }
+                                        }
+                                    };
+                                if let Some(g) = hip.acquire_resident_weight_region(dev_p as usize as u64, blen) {
+                                    resident_guards.push(g);
+                                }
+                                chunk_items.push((row_cursor, chunk_rows, dev_p, keep_c, plan));
+                                row_cursor += chunk_rows;
+                            }
+                            if all_ok && row_cursor == m {
+                                let (bias_dev, bias_dtype, keep_bias) = upload_bias_once()?;
+                                let any_nat = chunk_items.iter().any(|c| c.4.needs_nat);
+                                let any_h64 = chunk_items.iter().any(|c| c.4.needs_h64);
+                                let union_nat_views =
+                                    chunk_items.iter().fold(0u8, |acc, c| acc | c.4.nat_views);
+                                let union_h64_views =
+                                    chunk_items.iter().fold(0u8, |acc, c| acc | c.4.h64_views);
+                                let any_xh64 = chunk_items.iter().any(|c| c.4.needs_x_h64_f32);
+                                let sm_dev = chunk_items
+                                    .iter()
+                                    .find_map(|c| {
+                                        c.4.sign_mask_buf
+                                            .as_ref()
+                                            .map(|b| b.as_raw_ptr() as *const c_void)
+                                    })
+                                    .unwrap_or(std::ptr::null());
+                                let k16_bit = Self::choose_k16_anchor_bit(desc, aux);
+                                let tkind = (if desc.transform_kind != 0 {
+                                    desc.transform_kind as u32
+                                } else {
+                                    1u32
+                                }) | k16_bit;
+                                fast = PrecompiledLinearFast::MatrixCoreMultiChunk {
+                                    chunks: chunk_items,
+                                    sign_mask_dev: sm_dev,
+                                    sign_seed_u64: desc.sign_seed_u64,
+                                    transform_kind: tkind,
+                                    any_nat,
+                                    any_h64,
+                                    union_nat_views,
+                                    union_h64_views,
+                                    any_xh64,
+                                    bias_dev,
+                                    bias_dtype,
+                                    tensor_scale_s2: aux.tensor_scale_s2,
+                                    post_scale_f32: aux.post_scale_f32,
+                                    m_total: m,
+                                    k,
+                                    bh7_bit,
+                                    _keep_bias: keep_bias,
+                                };
+                            }
+                        }
+
+                        if matches!(fast, PrecompiledLinearFast::Fallback)
+                            && desc.transform_kind == 0
+                            && !matches!(
+                                desc.role,
+                                r if r == TensorRole::MoeExpert3D as u8
+                                    || r == TensorRole::MoeRouterGate as u8
+                            )
+                            && (!TensorRole::is_projection_u8(desc.role)
+                                || hip.has_matrix_core_kernels())
+                            && hip.has_v03_general_kernels()
+                            && (planes_len as u64) <= (self.vram_budget_bytes / 2)
+                        {
+                            let mut funnel_chunks: Vec<(
+                                usize,
+                                usize,
+                                *const c_void,
+                                Option<HipBuffer<u8>>,
+                                Arc<V3HipPlan>,
+                            )> = Vec::with_capacity(chunks.len());
+                            let mut row_cursor = 0usize;
+                            let mut all_ok = !chunks.is_empty();
+                            for &(rel_off, blen, chunk_rows) in &chunks {
+                                if chunk_rows == 0
+                                    || row_cursor + chunk_rows > m
+                                    || rel_off + blen > planes_len
+                                {
+                                    all_ok = false;
+                                    break;
+                                }
+                                let Some(sub_aux) =
+                                    slice_aux_for_row_chunk(aux, row_cursor, chunk_rows, k)
+                                else {
+                                    all_ok = false;
+                                    break;
+                                };
+                                let mut sub_desc = *desc;
+                                sub_desc.m_rows = chunk_rows as u32;
+                                sub_desc.flags &= !DESC_FLAG_IS_MULTI_CHUNK_PLANES;
+                                sub_desc.planes_byte_len = blen as u64;
+                                let (sub_ptr, sub_loc) =
+                                    offset_ptr_loc(planes_ptr, planes_loc, rel_off);
+                                let Some(plan) = self.try_get_or_build_v3_hip_plan(
+                                    &sub_desc,
+                                    sub_ptr,
+                                    blen,
+                                    sub_loc,
+                                    &sub_aux,
+                                    hip,
+                                    std::ptr::null_mut(),
+                                )?
+                                else {
+                                    all_ok = false;
+                                    break;
+                                };
+                                if plan.row_err_buf.is_none()
+                                    || !plan.has_plane_b
+                                    || plan.csr_ro_buf.is_some()
+                                    || (plan.funnel_b_is_lpb7 && !plan.can_run_funnel_mc)
+                                {
+                                    all_ok = false;
+                                    break;
+                                }
+                                let (dev_p, keep_c) = match sub_loc {
+                                    PtrLocation::HipDevice(dp) => (dp as *const c_void, None),
+                                    PtrLocation::Host => {
+                                        if let Some(ref b) = plan.resident_planes_buf {
+                                            (b.as_raw_ptr() as *const c_void, None)
+                                        } else {
+                                            let s = unsafe {
+                                                std::slice::from_raw_parts(
+                                                    sub_ptr as *const u8,
+                                                    blen,
+                                                )
+                                            };
+                                            let (wb, _) = HipBuffer::upload_raw(&hip.api_arc(), s)?;
+                                            let p = wb.as_raw_ptr() as *const c_void;
+                                            (p, Some(wb))
+                                        }
+                                    }
+                                    PtrLocation::Null => {
+                                        all_ok = false;
+                                        break;
+                                    }
+                                };
+                                if let Some(g) = hip.acquire_resident_weight_region(dev_p as usize as u64, blen) {
+                                    resident_guards.push(g);
+                                }
+                                funnel_chunks.push((row_cursor, chunk_rows, dev_p, keep_c, plan));
+                                row_cursor += chunk_rows;
+                            }
+                            if all_ok && row_cursor == m {
+                                if hip.has_rdna4_n1_funnel() {
+                                    hip.with_stream_workspace(std::ptr::null_mut(), |ws| {
+                                        ws.ensure_funnel_n1_wg_ws(hip, std::ptr::null_mut())
+                                            .map(|_| ())
+                                    })?;
+                                }
+                                let (bias_dev, bias_dtype, keep_bias) = upload_bias_once()?;
+                                fast = PrecompiledLinearFast::ExactFunnelHip {
+                                    chunks: funnel_chunks,
+                                    bias_dev,
+                                    bias_dtype,
+                                    m_total: m,
+                                    k,
+                                    _keep_bias: keep_bias,
+                                };
+                            }
+                        }
+                    }
+                }
+            }
+        } else if self.active_backend == LSI4_BACKEND_VULKAN
+            && desc.num_experts <= 1
+            && (m * k) <= 1_000_000_000
+        {
+            if let Some(vk) = self.vulkan.as_ref() {
+                if vk.has_v03_linear_shaders() {
+                    let is_vk_moe_proj_role = matches!(
+                        desc.role,
+                        r if r == TensorRole::MoeExpert3D as u8
+                            || r == TensorRole::MoeRouterGate as u8
+                    );
+                    if (desc.flags & DESC_FLAG_IS_MULTI_CHUNK_PLANES) != 0 {
+                        if let Ok(chunks) =
+                            self.parse_multi_chunk_dir_vk(planes_ptr, planes_len, planes_loc, vk)
+                        {
+                            let mut chunk_items: Vec<(u32, u32, VulkanLinearChunkItem)> =
+                                Vec::with_capacity(chunks.len());
+                            let mut row_cursor = 0usize;
+                            let mut all_ok = !chunks.is_empty();
+                            for &(rel_off, blen, chunk_rows) in &chunks {
+                                if chunk_rows == 0
+                                    || row_cursor + chunk_rows > m
+                                    || rel_off + blen > planes_len
+                                {
+                                    all_ok = false;
+                                    break;
+                                }
+                                let Some(sub_aux) =
+                                    slice_aux_for_row_chunk(&resolved_aux, row_cursor, chunk_rows, k)
+                                else {
+                                    all_ok = false;
+                                    break;
+                                };
+                                let mut sub_desc = *desc;
+                                sub_desc.m_rows = chunk_rows as u32;
+                                sub_desc.flags &= !DESC_FLAG_IS_MULTI_CHUNK_PLANES;
+                                sub_desc.planes_byte_len = blen as u64;
+                                let (sub_ptr, sub_loc) =
+                                    offset_ptr_loc(planes_ptr, planes_loc, rel_off);
+                                if matches!(sub_loc, PtrLocation::Host)
+                                    && sub_desc.sign_seed_u64 == 0
+                                {
+                                    let s = unsafe {
+                                        std::slice::from_raw_parts(sub_ptr as *const u8, blen)
+                                    };
+                                    sub_desc.sign_seed_u64 =
+                                        effective_v3_sign_seed(desc.sign_seed_u64, s);
+                                }
+                                let mut built: Option<VulkanLinearChunkItem> = None;
+                                if !is_vk_moe_proj_role && sub_desc.transform_kind == 0 {
+                                    if let Some(vkf) = self.try_build_vulkan_funnel_plan_full(
+                                        &sub_desc,
+                                        sub_ptr,
+                                        blen,
+                                        sub_loc,
+                                        &sub_aux,
+                                        vk,
+                                    )? {
+                                        built = Some(VulkanLinearChunkItem::Funnel(Arc::new(vkf)));
+                                    }
+                                }
+                                if built.is_none() {
+                                    if let Some(vkl) = self.try_build_vulkan_linear_plan(
+                                        &sub_desc,
+                                        sub_ptr,
+                                        blen,
+                                        sub_loc,
+                                        &sub_aux,
+                                        sibling_tag,
+                                        vk,
+                                    )? {
+                                        built = Some(VulkanLinearChunkItem::Linear(Arc::new(vkl)));
+                                    }
+                                }
+                                let Some(item) = built else {
+                                    all_ok = false;
+                                    break;
+                                };
+                                chunk_items.push((row_cursor as u32, chunk_rows as u32, item));
+                                row_cursor += chunk_rows;
+                            }
+                            if all_ok && row_cursor == m {
+                                let exec_ring = vk.create_command_graph_ring(8)?;
+                                fast = PrecompiledLinearFast::VulkanMultiChunk(Arc::new(
+                                    VulkanMultiChunkLinearPlan {
+                                        exec_ring: Mutex::new(exec_ring),
+                                        captured_nodes: Mutex::new(Vec::new()),
+                                        unaligned_tmp: Mutex::new(None),
+                                        chunks: chunk_items,
+                                        m_total: m as u32,
+                                        k: k as u32,
+                                        _dmabuf_cache_guard: ClearDmabufCacheOnDrop(
+                                            vk.dmabuf_cache_arc(),
+                                        ),
+                                    },
+                                ));
+                            }
+                        }
+                    } else {
+                        if !is_vk_moe_proj_role && desc.transform_kind == 0 {
+                            if let Some(vk_funnel) = self.try_build_vulkan_funnel_plan_full(
+                                desc,
+                                planes_ptr,
+                                planes_len,
+                                planes_loc,
+                                &resolved_aux,
+                                vk,
+                            )? {
+                                fast = PrecompiledLinearFast::ExactFunnelVulkan(Arc::new(vk_funnel));
+                            }
+                        }
+                        if matches!(fast, PrecompiledLinearFast::Fallback) {
+                            if let Some(vk_plan) = self.try_build_vulkan_linear_plan(
+                                desc,
+                                planes_ptr,
+                                planes_len,
+                                planes_loc,
+                                &resolved_aux,
+                                sibling_tag,
+                                vk,
+                            )? {
+                                fast = PrecompiledLinearFast::VulkanLinear(Arc::new(vk_plan));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        Ok(Lsi4LinearPlan {
+            desc: *desc,
+            planes_ptr,
+            planes_len,
+            aux_copy: aux_opt.copied(),
+            resolved_aux,
+            host_funnel,
+            mem_flags,
+            sibling_tag,
+            fast,
+            hip_api,
+            gpu_launched: std::sync::atomic::AtomicBool::new(false),
+            _keepalive: None,
+            _resident_guards: resident_guards,
+        })
+    }
+
+    /// Parse a Version 0.3 payload header and plane directory directly from a zero-copy imported
+    /// DMA-BUF by reading only the compact leading prefix (`<= 512 B`, expanding to `dir_end` only
+    /// when a payload carries `> 31` planes), guaranteeing zero bulk `Plane-A` device-to-host reads.
+    ///
+    /// Used by: `try_build_vulkan_linear_plan`, `try_build_vulkan_funnel_plan_full`,
+    /// `try_build_vulkan_embed_plan`, `parse_vulkan_v3_proj_meta`, and `moe_executor`.
+    /// Calls: `VulkanBackend::read_dmabuf_slice`.
+    pub(super) fn read_v3_directory_from_dmabuf(
+        vk: &VulkanBackend,
+        dma: &VulkanImportedDmabuf,
+        total_len: usize,
+    ) -> Result<Option<(V3PayloadHeader, Vec<V3PlaneEntry>)>, String> {
+        if total_len < size_of::<V3PayloadHeader>() {
+            return Ok(None);
+        }
+        let prefix_len = total_len.min(512);
+        let mut hdr_stack = [0u8; 512];
+        vk.read_dmabuf_slice(dma, 0, &mut hdr_stack[..prefix_len])?;
+        let hdr: V3PayloadHeader = bytemuck::pod_read_unaligned(&hdr_stack[0..8]);
+        if !matches!(hdr.block_size, 16 | 64) {
+            return Ok(None);
+        }
+        let n = hdr.num_planes as usize;
+        if n == 0 {
+            if total_len == size_of::<V3PayloadHeader>() && hdr.tag_fmt == 0 {
+                return Ok(Some((hdr, Vec::new())));
+            }
+            return Ok(None);
+        }
+        if n > 256 {
+            return Ok(None);
+        }
+        let Some(dir_end) = size_of::<V3PayloadHeader>()
+            .checked_add(n.saturating_mul(size_of::<V3PlaneEntry>()))
+        else {
+            return Ok(None);
+        };
+        if dir_end > total_len {
+            return Ok(None);
+        }
+        let dir_owned: Vec<u8>;
+        let dir_slice: &[u8] = if dir_end <= prefix_len {
+            &hdr_stack[..dir_end]
+        } else {
+            let mut dv = vec![0u8; dir_end];
+            vk.read_dmabuf_slice(dma, 0, &mut dv)?;
+            dir_owned = dv;
+            &dir_owned
+        };
+        let mut entries = Vec::with_capacity(n);
+        for i in 0..n {
+            let off = size_of::<V3PayloadHeader>() + i * size_of::<V3PlaneEntry>();
+            let e: V3PlaneEntry =
+                bytemuck::pod_read_unaligned(&dir_slice[off..off + size_of::<V3PlaneEntry>()]);
+            let Some(end) = (e.offset_u32 as usize).checked_add(e.byte_len_u32 as usize) else {
+                return Ok(None);
+            };
+            if end > total_len {
+                return Ok(None);
+            }
+            entries.push(e);
+        }
+        Ok(Some((hdr, entries)))
+    }
+
+    /// Parse Version 0.3 swizzled Wave32 tile buckets, `block64` planes, optional two-plane
+    /// `ENC_SPLIT3_BF16`, `H_64` rotation metadata (`sign_seed`, `sign_mask`, `H_64` `CSR`),
+    /// `NAT_CSR` outliers, and embedded bias directly from host memory or a zero-copy imported
+    /// `HipDevice` DMA-BUF (`0` CPU re-encode, `0` bulk `Plane-A` D2H), returning `Ok(None)` for
+    /// `T7 Passthrough` / unsupported layouts.
+    ///
+    /// Used by: `moe_executor` Vulkan grouped & 4-launch `MoE` plan builders (`Core Rule 2`).
+    /// Calls: `Self::parse_vulkan_v3_proj_meta_ex`.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn parse_vulkan_v3_proj_meta(
+        &self,
+        desc: &TensorRuntimeDesc,
+        m_total_rows: usize,
+        k_cols: usize,
+        planes_ptr: *const c_void,
+        planes_len: usize,
+        planes_loc: PtrLocation,
+        aux: &ResolvedAux,
+        vk: &VulkanBackend,
+    ) -> Result<Option<VulkanParsedV3Proj>, String> {
+        self.parse_vulkan_v3_proj_meta_ex(
+            desc,
+            m_total_rows,
+            k_cols,
+            planes_ptr,
+            planes_len,
+            planes_loc,
+            None,
+            false,
+            false,
+            false,
+            aux,
+            vk,
+        )
+    }
+
+    /// Extended canonical Version 0.3 swizzled Wave32 tile + `block64` + two-plane `ENC_SPLIT3_BF16`
+    /// + `H_64` metadata parser shared across `VulkanLinearPlan`, `VulkanEmbedPlan`, and Vulkan `MoE`
+    /// (`Core Rule 1` & `Core Rule 2`: `0` CPU re-encode, `0` bulk `Plane-A` D2H).
+    #[allow(clippy::too_many_arguments)]
+    fn parse_vulkan_v3_proj_meta_ex(
+        &self,
+        desc: &TensorRuntimeDesc,
+        m_total_rows: usize,
+        k_cols: usize,
+        planes_ptr: *const c_void,
+        planes_len: usize,
+        planes_loc: PtrLocation,
+        split_plane_b: Option<(&[u8], usize)>,
+        allow_split_plane_b: bool,
+        allow_lpb7_plane_b: bool,
+        is_embed_bias_k: bool,
+        aux: &ResolvedAux,
+        vk: &VulkanBackend,
+    ) -> Result<Option<VulkanParsedV3Proj>, String> {
+        let d = desc.native_dtype;
+        if m_total_rows == 0
+            || k_cols == 0
+            || aux.gptq_k_major
+            || (desc.flags & DESC_FLAG_IS_MULTI_CHUNK_PLANES) != 0
+        {
+            return Ok(None);
+        }
+        let expected_raw = dtype_byte_len(d, m_total_rows * k_cols);
+        let mut planes_dmabuf: Option<Arc<VulkanImportedDmabuf>> = None;
+        let host_slice_opt: Option<&[u8]>;
+        let (hdr, entries): (V3PayloadHeader, Vec<V3PlaneEntry>) =
+            if let Some((pb_tail, pb_base)) = split_plane_b {
+                if pb_base > planes_len {
+                    return Ok(None);
+                }
+                let dir_bytes_vec: Vec<u8> = match planes_loc {
+                    PtrLocation::Host => {
+                        let s = unsafe {
+                            std::slice::from_raw_parts(planes_ptr as *const u8, pb_base)
+                        };
+                        if s.len() < size_of::<V3PayloadHeader>() {
+                            return Ok(None);
+                        }
+                        let h: V3PayloadHeader = bytemuck::pod_read_unaligned(&s[0..8]);
+                        if h.block_size != 64 || h.num_planes == 0 || h.num_planes > 256 {
+                            return Ok(None);
+                        }
+                        let db = size_of::<V3PayloadHeader>()
+                            + (h.num_planes as usize) * size_of::<V3PlaneEntry>();
+                        if db > s.len() {
+                            return Ok(None);
+                        }
+                        host_slice_opt = Some(s);
+                        s[..db].to_vec()
+                    }
+                    PtrLocation::HipDevice(dp) => {
+                        let dma = vk.import_hip_device_ptr_fresh(dp as *const c_void, pb_base)?;
+                        let pfx_len = pb_base.min(512);
+                        let mut hdr_stack = [0u8; 512];
+                        vk.read_dmabuf_slice(&dma, 0, &mut hdr_stack[..pfx_len])?;
+                        let h: V3PayloadHeader = bytemuck::pod_read_unaligned(&hdr_stack[0..8]);
+                        if h.block_size != 64 || h.num_planes == 0 || h.num_planes > 256 {
+                            return Ok(None);
+                        }
+                        let db = size_of::<V3PayloadHeader>()
+                            + (h.num_planes as usize) * size_of::<V3PlaneEntry>();
+                        if db > pb_base {
+                            return Ok(None);
+                        }
+                        let dv = if db <= pfx_len {
+                            hdr_stack[..db].to_vec()
+                        } else {
+                            let mut v = vec![0u8; db];
+                            vk.read_dmabuf_slice(&dma, 0, &mut v)?;
+                            v
+                        };
+                        planes_dmabuf = Some(dma);
+                        host_slice_opt = None;
+                        dv
+                    }
+                    PtrLocation::Null => return Ok(None),
+                };
+                let h_parsed: V3PayloadHeader = bytemuck::pod_read_unaligned(&dir_bytes_vec[0..8]);
+                let Some((es, _)) = Self::parse_v3_split_prefix_directory(
+                    &dir_bytes_vec,
+                    pb_base,
+                    pb_tail.len(),
+                ) else {
+                    return Ok(None);
+                };
+                (h_parsed, es)
+            } else {
+                match planes_loc {
+                    PtrLocation::Host => {
+                        let s = unsafe {
+                            std::slice::from_raw_parts(planes_ptr as *const u8, planes_len)
+                        };
+                        if Self::is_raw_passthrough_bytes(desc, s, expected_raw) {
+                            return Ok(None);
+                        }
+                        let (h, es) = match parse_v3_payload_directory_slice(s) {
+                            Ok(v) => v,
+                            Err(_) => return Ok(None),
+                        };
+                        host_slice_opt = Some(s);
+                        (h, es.to_vec())
+                    }
+                    PtrLocation::HipDevice(dp) => {
+                        let dma =
+                            vk.import_hip_device_ptr_fresh(dp as *const c_void, planes_len)?;
+                        let Some((h, es)) =
+                            Self::read_v3_directory_from_dmabuf(vk, &dma, planes_len)?
+                        else {
+                            return Ok(None);
+                        };
+                        if planes_len == expected_raw
+                            && ((desc.flags & DESC_FLAG_IS_PASSTHROUGH) != 0
+                                || (h.num_planes == 0
+                                    && ((desc.tier_mask & 1) == 0 || expected_raw > 8))
+                                || (h.num_planes > 0 && !matches!(h.block_size, 16 | 64)))
+                        {
+                            return Ok(None);
+                        }
+                        planes_dmabuf = Some(dma);
+                        host_slice_opt = None;
+                        (h, es)
+                    }
+                    PtrLocation::Null => return Ok(None),
+                }
+            };
+        if hdr.block_size != 64 {
+            return Ok(None);
+        }
+
+        let prefix_cap = split_plane_b.map_or(planes_len, |(_, pb_base)| pb_base);
+        let read_meta_slice = |off: usize, len: usize| -> Result<Vec<u8>, String> {
+            let end = off
+                .checked_add(len)
+                .ok_or_else(|| "V3 metadata slice offset overflow".to_string())?;
+            if let Some((pb_tail, pb_base)) = split_plane_b {
+                if off >= pb_base {
+                    let rel = off - pb_base;
+                    let rel_end = rel
+                        .checked_add(len)
+                        .ok_or_else(|| "V3 split Plane-B slice overflow".to_string())?;
+                    if rel_end > pb_tail.len() {
+                        return Err("V3 split Plane-B slice out of bounds".to_string());
+                    }
+                    return Ok(pb_tail[rel..rel_end].to_vec());
+                }
+            }
+            if end > prefix_cap {
+                return Err(format!(
+                    "V3 metadata slice [{}..{}] out of bounds (cap={})",
+                    off, end, prefix_cap
+                ));
+            }
+            if let Some(ref dma) = planes_dmabuf {
+                let mut out = vec![0u8; len];
+                vk.read_dmabuf_slice(dma, off, &mut out)?;
+                Ok(out)
+            } else {
+                Ok(host_slice_opt.unwrap()[off..end].to_vec())
+            }
+        };
+
+        let include_neg_zero_csr =
+            is_embed_bias_k || (desc.flags & DESC_FLAG_TIED_EMBED_LM_HEAD) != 0;
+        let push_exact_f64_csr =
+            |dst: &mut Vec<(usize, usize, f32)>, rg: usize, kg: usize, val: f64, is_nz: bool| {
+                if is_nz {
+                    if include_neg_zero_csr {
+                        dst.push((rg, kg, f32::from_bits(0x8000_0000u32)));
+                    }
+                    return;
+                }
+                let hi = val as f32;
+                dst.push((rg, kg, hi));
+                if hi.is_finite() && val.is_finite() {
+                    let rem1 = val - (hi as f64);
+                    let lo1 = rem1 as f32;
+                    if lo1 != 0.0 {
+                        dst.push((rg, kg, lo1));
+                        let lo2 = (rem1 - (lo1 as f64)) as f32;
+                        if lo2 != 0.0 {
+                            dst.push((rg, kg, lo2));
+                        }
+                    }
+                }
+            };
+
+        let mut swizzled_a: Vec<V3PlaneEntry> = Vec::new();
+        let mut block64_a: Vec<V3PlaneEntry> = Vec::new();
+        let mut plane_b_entries: Vec<V3PlaneEntry> = Vec::new();
+        let mut exec_meta_entry: Option<V3PlaneEntry> = None;
+        let mut bias_entry: Option<V3PlaneEntry> = None;
+        let mut sign_seed_entry: Option<V3PlaneEntry> = None;
+        let mut sign_mask_entry: Option<V3PlaneEntry> = None;
+        let mut any_h64 = desc.transform_kind != 0;
+        let mut csr_outliers: Vec<(usize, usize, f32)> = Vec::new();
+        let mut h64_csr_outliers: Vec<(usize, usize, u64)> = Vec::new();
+        let mut saw_nat_csr_plane = false;
+
+        for &e in &entries {
+            if e.tier_id == PLANE_ID_GPU_EXEC_META {
+                exec_meta_entry = Some(e);
+                continue;
+            }
+            if e.tier_id == PLANE_TIER_BIAS {
+                bias_entry = Some(e);
+                continue;
+            }
+            if e.tier_id == PLANE_TIER_SIGN_MASK {
+                if e.encoding == ENC_SIGN_MASK && e.byte_len_u32 == 8 {
+                    sign_seed_entry = Some(e);
+                } else if e.byte_len_u32 >= 8 {
+                    sign_mask_entry = Some(e);
+                }
+                continue;
+            }
+            if e.tier_id == PLANE_TIER_ROW_ENVELOPE
+                || e.tier_id == crate::common::gpu_abi_layout::PLANE_TIER_W_SUM
+                || (e.plane_flags & PLANE_FLAG_SIDEBAND) != 0
+            {
+                continue;
+            }
+            if (e.plane_flags & PLANE_FLAG_PLANE_B) != 0 {
+                if e.encoding != ENC_SPLIT3_BF16 {
+                    return Ok(None);
+                }
+                plane_b_entries.push(e);
+                continue;
+            }
+            if (e.plane_flags & PLANE_FLAG_CSR_PATCH) != 0 {
+                let is_h64_csr = (e.plane_flags & PLANE_FLAG_H64) != 0;
+                if is_h64_csr {
+                    any_h64 = true;
+                } else {
+                    saw_nat_csr_plane = true;
+                }
+                let pslice = read_meta_slice(e.offset_u32 as usize, e.byte_len_u32 as usize)?;
+                let cnt = csr_patch_record_count(&pslice, e.elem_dtype)?;
+                for ri in 0..cnt {
+                    let (elem_idx, val, is_nz) =
+                        decode_csr_patch_record_f64(&pslice, ri, e.elem_dtype);
+                    let rg = elem_idx / k_cols;
+                    let kg = elem_idx % k_cols;
+                    if rg < m_total_rows && kg < k_cols {
+                        if is_h64_csr {
+                            if !is_nz {
+                                h64_csr_outliers.push((rg, kg, val.to_bits()));
+                            }
+                        } else {
+                            push_exact_f64_csr(&mut csr_outliers, rg, kg, val, is_nz);
+                        }
+                    }
+                }
+                continue;
+            }
+            if (e.plane_flags & PLANE_FLAG_H64) != 0 {
+                any_h64 = true;
+            }
+            if (e.plane_flags & PLANE_FLAG_SWIZZLED_EV_OD) != 0 {
+                swizzled_a.push(e);
+            } else if is_vulkan_block64_a_enc(e.encoding) {
+                block64_a.push(e);
+            } else {
+                return Ok(None);
+            }
+        }
+
+        if swizzled_a.is_empty() && block64_a.is_empty() && h64_csr_outliers.is_empty() {
+            return Ok(None);
+        }
+
+        let bias_elem_need = if is_embed_bias_k {
+            k_cols
+        } else {
+            m_total_rows
+        };
+        let embedded_bias_early = if let Some(be) = bias_entry {
+            let blen = be.byte_len_u32 as usize;
+            if blen >= dtype_byte_len(be.elem_dtype, bias_elem_need) {
+                Some((read_meta_slice(be.offset_u32 as usize, blen)?, be.elem_dtype))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let mut exec_meta_dir_a: Option<Vec<u32>> = None;
+        let mut exec_meta_dir_b: Option<Vec<u32>> = None;
+        let mut exec_meta_sign_seed: u64 = 0;
+        let mut exec_meta_sign_mask: Option<Vec<u8>> = None;
+        let mut exec_meta_tkind: u8 = 0;
+        let total_b64 = if !swizzled_a.is_empty() {
+            (m_total_rows.div_ceil(16) * 16 * k_cols.div_ceil(64))
+                .max((m_total_rows * k_cols).div_ceil(64))
+                .max(1)
+        } else {
+            (m_total_rows * k_cols).div_ceil(64).max(1)
+        };
+
+        if let Some(meta_ent) = exec_meta_entry {
+            let m_off = meta_ent.offset_u32 as usize;
+            let m_len = meta_ent.byte_len_u32 as usize;
+            if m_off % 256 == 0
+                && m_len >= LSI4_GPU_EXEC_META_HEADER_BYTES
+                && m_off.saturating_add(m_len) <= prefix_cap
+            {
+                let hdr_bytes = read_meta_slice(m_off, LSI4_GPU_EXEC_META_HEADER_BYTES)?;
+                let meta_hdr: Lsi4GpuExecMeta = bytemuck::pod_read_unaligned(&hdr_bytes);
+                if meta_hdr.magic_u32 == LSI4_GPU_EXEC_META_MAGIC
+                    && meta_hdr.version_u16 == LSI4_GPU_EXEC_META_VERSION
+                    && meta_hdr.header_bytes_u16 == LSI4_GPU_EXEC_META_HEADER_BYTES as u16
+                {
+                    exec_meta_sign_seed = meta_hdr.sign_seed_u64;
+                    exec_meta_tkind = meta_hdr.transform_kind_u8;
+                    let has_outliers = !saw_nat_csr_plane
+                        && (meta_hdr.meta_flags_u32
+                            & (LSI4_EXEC_META_FLAG_HAS_FLAT_OUTLIERS
+                                | LSI4_EXEC_META_FLAG_HAS_DYADIC_STRIPS))
+                            != 0
+                        && meta_hdr.outlier_strips_count_u32 > 0;
+                    let need_dir_a = !block64_a.is_empty()
+                        && !(block64_a.len() == 1
+                            && (block64_a[0].plane_flags & PLANE_FLAG_INDEXED_BLOCKS) == 0)
+                        && meta_hdr.blk_dir_a_off_u32 != 0
+                        && (meta_hdr.blk_dir_count_u32 as usize) == total_b64;
+                    let need_dir_b = !plane_b_entries.is_empty()
+                        && !(plane_b_entries.len() == 1
+                            && (plane_b_entries[0].plane_flags & PLANE_FLAG_INDEXED_BLOCKS) == 0)
+                        && meta_hdr.blk_dir_b_off_u32 != 0
+                        && (meta_hdr.blk_dir_count_u32 as usize) == total_b64;
+                    let need_sm = any_h64
+                        && meta_hdr.sign_mask_off_u32 != 0
+                        && meta_hdr.sign_mask_bytes_u32 >= 8;
+
+                    if has_outliers || need_dir_a || need_dir_b || need_sm {
+                        let meta_bytes = read_meta_slice(m_off, m_len)?;
+                        if let Ok((_, valid_hdr, mslice)) =
+                            parse_gpu_exec_meta_slice(m_off, &meta_bytes)
+                        {
+                            if has_outliers && !saw_nat_csr_plane {
+                                let _ = visit_dyadic_outliers_in_meta(
+                                    &valid_hdr,
+                                    mslice,
+                                    |rg, kg, vf, is_nz| {
+                                        if rg < m_total_rows && kg < k_cols {
+                                            push_exact_f64_csr(
+                                                &mut csr_outliers,
+                                                rg,
+                                                kg,
+                                                vf,
+                                                is_nz,
+                                            );
+                                        }
+                                    },
+                                );
+                            }
+                            let dir_bytes = total_b64 * 8;
+                            if need_dir_a {
+                                let off_a = valid_hdr.blk_dir_a_off_u32 as usize;
+                                if off_a.saturating_add(dir_bytes) <= mslice.len() {
+                                    let mut w = vec![0u32; total_b64 * 2];
+                                    w.copy_from_slice(bytemuck::cast_slice(
+                                        &mslice[off_a..off_a + dir_bytes],
+                                    ));
+                                    exec_meta_dir_a = Some(w);
+                                }
+                            }
+                            if need_dir_b {
+                                let off_b = valid_hdr.blk_dir_b_off_u32 as usize;
+                                if off_b.saturating_add(dir_bytes) <= mslice.len() {
+                                    let mut w = vec![0u32; total_b64 * 2];
+                                    w.copy_from_slice(bytemuck::cast_slice(
+                                        &mslice[off_b..off_b + dir_bytes],
+                                    ));
+                                    exec_meta_dir_b = Some(w);
+                                }
+                            }
+                            if need_sm {
+                                let sm_off = valid_hdr.sign_mask_off_u32 as usize;
+                                let sm_len = valid_hdr.sign_mask_bytes_u32 as usize;
+                                if sm_off.saturating_add(sm_len) <= mslice.len() {
+                                    exec_meta_sign_mask =
+                                        Some(mslice[sm_off..sm_off + sm_len].to_vec());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let sign_seed_u64 = if desc.sign_seed_u64 != 0 {
+            desc.sign_seed_u64
+        } else if exec_meta_sign_seed != 0 {
+            exec_meta_sign_seed
+        } else if let Some(se) = sign_seed_entry {
+            let sb = read_meta_slice(se.offset_u32 as usize, 8)?;
+            u64::from_le_bytes(sb[0..8].try_into().unwrap())
+        } else {
+            0
+        };
+
+        let sign_mask_bytes = if !any_h64 {
+            None
+        } else if let Some(sm) = exec_meta_sign_mask {
+            Some(sm)
+        } else if let Some(sme) = sign_mask_entry {
+            Some(read_meta_slice(
+                sme.offset_u32 as usize,
+                sme.byte_len_u32 as usize,
+            )?)
+        } else {
+            None
+        };
+
+        let transform_kind = if any_h64 {
+            if desc.transform_kind != 0 {
+                desc.transform_kind as u32
+            } else if exec_meta_tkind != 0 {
+                exec_meta_tkind as u32
+            } else {
+                1u32
+            }
+        } else {
+            0u32
+        };
+
+        let has_block64_a = !block64_a.is_empty();
+        let has_plane_b = !plane_b_entries.is_empty();
+        let mut is_lpb7_pb = false;
+        let mut plane_b_split = false;
+        let mut plane_b_base_u32 = 0u32;
+        let mut plane_b_byte_len = 0u32;
+        let mut plane_b_tail_bytes: Option<Vec<u8>> = None;
+        let mut planes_a_len = prefix_cap;
+
+        if has_plane_b {
+            if plane_b_entries.len() == 1
+                && (plane_b_entries[0].plane_flags & PLANE_FLAG_INDEXED_BLOCKS) == 0
+                && !swizzled_a.is_empty()
+                && block64_a.is_empty()
+            {
+                let pbe = plane_b_entries[0];
+                if (pbe.byte_len_u32 as usize) < 16 {
+                    return Ok(None);
+                }
+                let pbhdr = read_meta_slice(pbe.offset_u32 as usize, 16)?;
+                if is_subfmt7_split3_plane_b(&pbhdr) {
+                    if !allow_lpb7_plane_b {
+                        return Ok(None);
+                    }
+                    is_lpb7_pb = true;
+                }
+            }
+            if is_lpb7_pb {
+                let pbe = plane_b_entries[0];
+                let pbs = read_meta_slice(pbe.offset_u32 as usize, pbe.byte_len_u32 as usize)?;
+                plane_b_byte_len = pbs.len() as u32;
+                plane_b_base_u32 = pbe.offset_u32;
+                plane_b_split = true;
+                plane_b_tail_bytes = Some(pbs);
+                let max_non_b_end = entries
+                    .iter()
+                    .filter(|e| (e.plane_flags & PLANE_FLAG_PLANE_B) == 0)
+                    .map(|e| (e.offset_u32 as usize).saturating_add(e.byte_len_u32 as usize))
+                    .max()
+                    .unwrap_or(0);
+                let pb_off = pbe.offset_u32 as usize;
+                if split_plane_b.is_none() && pb_off >= max_non_b_end && (pb_off % 4) == 0 {
+                    planes_a_len = pb_off;
+                }
+            } else if let Some((pb_tail, pb_base)) = split_plane_b {
+                let max_b_end = plane_b_entries
+                    .iter()
+                    .map(|e| (e.offset_u32 as usize).saturating_add(e.byte_len_u32 as usize))
+                    .max()
+                    .unwrap_or(pb_base);
+                let b_len = max_b_end.saturating_sub(pb_base);
+                if b_len == 0 || b_len > pb_tail.len() {
+                    return Ok(None);
+                }
+                plane_b_split = true;
+                plane_b_base_u32 = pb_base as u32;
+                plane_b_byte_len = b_len as u32;
+                plane_b_tail_bytes = Some(pb_tail[..b_len].to_vec());
+                planes_a_len = pb_base;
+            } else if allow_split_plane_b {
+                let min_b_off = plane_b_entries
+                    .iter()
+                    .map(|e| e.offset_u32 as usize)
+                    .min()
+                    .unwrap_or(0);
+                let max_b_end = plane_b_entries
+                    .iter()
+                    .map(|e| (e.offset_u32 as usize).saturating_add(e.byte_len_u32 as usize))
+                    .max()
+                    .unwrap_or(0);
+                let max_non_b_end = entries
+                    .iter()
+                    .filter(|e| (e.plane_flags & PLANE_FLAG_PLANE_B) == 0)
+                    .map(|e| (e.offset_u32 as usize).saturating_add(e.byte_len_u32 as usize))
+                    .max()
+                    .unwrap_or(0);
+                let dir_end =
+                    size_of::<V3PayloadHeader>() + entries.len() * size_of::<V3PlaneEntry>();
+                if min_b_off >= dir_end
+                    && min_b_off >= max_non_b_end
+                    && (min_b_off % 4) == 0
+                    && max_b_end > min_b_off
+                    && max_b_end <= planes_len
+                {
+                    let b_len = max_b_end - min_b_off;
+                    let pbs = read_meta_slice(min_b_off, b_len)?;
+                    plane_b_split = true;
+                    plane_b_base_u32 = min_b_off as u32;
+                    plane_b_byte_len = b_len as u32;
+                    plane_b_tail_bytes = Some(pbs);
+                    planes_a_len = min_b_off;
+                }
+            }
+        }
+
+        let (blk_dir_a_opt, uni_a_off, uni_a_meta, uni_a_stride) = if has_block64_a {
+            build_vulkan_v3_block64_dir_zero_d2h(
+                &block64_a,
+                total_b64,
+                exec_meta_dir_a,
+                &read_meta_slice,
+            )?
+        } else {
+            (None, 0, BLK_META_ZERO_SENTINEL, 0)
+        };
+
+        let (blk_dir_b_opt, uni_b_off, uni_b_meta, uni_b_stride) = if has_plane_b && !is_lpb7_pb {
+            build_vulkan_v3_block64_dir_zero_d2h(
+                &plane_b_entries,
+                total_b64,
+                exec_meta_dir_b,
+                &read_meta_slice,
+            )?
+        } else {
+            (None, 0, BLK_META_ZERO_SENTINEL, 0)
+        };
+
+        let eff_zero_dtype = if matches!(aux.zero_dtype, LSI4_DTYPE_I32 | LSI4_DTYPE_U32)
+            && (m_total_rows % 8 == 0)
+        {
+            LSI4_DTYPE_U4_PACKED
+        } else {
+            aux.zero_dtype
+        };
+        let scale_cfg: u32 = (aux.scale_dtype as u32)
+            | ((eff_zero_dtype as u32) << 8)
+            | ((aux.scale_mode & 0xFF) << 16)
+            | (if aux.gptq_v1_plus_one { 1u32 << 24 } else { 0 });
+        let group_size_pk: u32 = if aux.scale_mode == COMP_SCALE_BLOCK2D_INV {
+            ((aux.block_k & 0xFFFF) | ((aux.block_n & 0xFFFF) << 16)) as u32
+        } else {
+            (aux.group_size & 0xFFFF) as u32
+        };
+
+        let num_tiles_m = m_total_rows.div_ceil(16);
+        let num_b64_col = k_cols.div_ceil(64);
+        let total_tiles = num_tiles_m * num_b64_col;
+        let has_companion = !aux.scale_ptr.is_null() || !aux.qzeros_ptr.is_null();
+        let comp_k16 = has_companion
+            && matches!(
+                aux.scale_mode,
+                COMP_SCALE_PER_BLK16
+                    | COMP_SCALE_PER_BLK16_ALT4
+                    | COMP_SCALE_PER_BLK16_ALT5
+                    | COMP_SCALE_BLOCK2D_INV
+                    | COMP_SCALE_GROUP_ROWMAJ
+                    | COMP_SCALE_GROUP_KMAJ
+            )
+            && (if aux.scale_mode == COMP_SCALE_BLOCK2D_INV {
+                aux.block_k
+            } else {
+                aux.group_size
+            }) <= 16;
+        let per_row_comp_only =
+            has_companion && aux.scale_mode == COMP_SCALE_PER_ROW && aux.zero_dtype == 0;
+        let sub64_comp = has_companion && !per_row_comp_only;
+
+        let mut buckets_words: Vec<u32> =
+            Vec::with_capacity(swizzled_a.len() * MC_BUCKET_STRIDE_WORDS);
+        let mut parsed_swiz: Vec<(V3PlaneEntry, SwizzledTilePlaneHeader)> =
+            Vec::with_capacity(swizzled_a.len());
+        let mut all_bf16_fast = d == LSI4_DTYPE_BF16
+            && !has_companion
+            && !has_block64_a
+            && !has_plane_b
+            && !any_h64
+            && !swizzled_a.is_empty();
+        let mut all_fp16_fast = d == LSI4_DTYPE_F16
+            && !has_companion
+            && !has_block64_a
+            && !has_plane_b
+            && !any_h64
+            && !swizzled_a.is_empty();
+        let mut all_swiz_int_unpack = d != LSI4_DTYPE_F32
+            && d != LSI4_DTYPE_F64
+            && !has_block64_a
+            && !has_plane_b
+            && h64_csr_outliers.is_empty()
+            && !swizzled_a.is_empty();
+
+        for &e in &swizzled_a {
+            if (e.byte_len_u32 as usize) < 32 {
+                return Ok(None);
+            }
+            let shdr_bytes = read_meta_slice(e.offset_u32 as usize, 32)?;
+            let shdr = parse_swizzled_tile_plane_header(&shdr_bytes)?;
+            if !(matches!(shdr.scale_fmt, 0 | 1 | 2 | 5)
+                && (matches!(shdr.subfmt, 0 | 21 | 22)
+                    || (shdr.subfmt == 16 && shdr.va_slices == 6)))
+            {
+                all_bf16_fast = false;
+            }
+            if !(matches!(shdr.scale_fmt, 0 | 1 | 2 | 5)
+                && (matches!(shdr.subfmt, 0 | 19 | 23)
+                    || (shdr.subfmt == 16 && shdr.va_slices == 7)))
+            {
+                all_fp16_fast = false;
+            }
+            if !is_vulkan_swiz_int_unpack_subfmt(shdr.subfmt) {
+                all_swiz_int_unpack = false;
+            }
+            let cfg4 = (shdr.subfmt as u32)
+                | ((shdr.scale_fmt as u32) << 8)
+                | ((shdr.va_slices as u32) << 16)
+                | ((shdr.aux_stride_64 as u32) << 24);
+            let is_bkt_h64 = (e.plane_flags & PLANE_FLAG_H64) != 0 || desc.transform_kind != 0;
+            let cfg5 = (e.elem_dtype as u32) | (if is_bkt_h64 { 1u32 << 8 } else { 0 });
+            let mut bkt = [0u32; MC_BUCKET_STRIDE_WORDS];
+            bkt[MC_BUCKET_WORD_PLANE_OFFSET] = e.offset_u32;
+            bkt[MC_BUCKET_WORD_VA_OFFSET] = shdr.va_offset;
+            bkt[MC_BUCKET_WORD_SCALE_OFFSET] = shdr.scale_offset;
+            bkt[MC_BUCKET_WORD_AUX_OFFSET] = shdr.aux_offset;
+            bkt[MC_BUCKET_WORD_SUBFMT_CFG] = cfg4;
+            bkt[MC_BUCKET_WORD_ELEM_H64_CFG] = cfg5;
+            bkt[MC_BUCKET_WORD_TILE_COUNT] = shdr.tile_count;
+            buckets_words.extend_from_slice(&bkt);
+            parsed_swiz.push((e, shdr));
+        }
+
+        let tile_dir_words = if parsed_swiz.is_empty() {
+            None
+        } else {
+            let is_uniform_single = !has_block64_a
+                && parsed_swiz.len() == 1
+                && parsed_swiz[0].1.idx_offset == 0
+                && (parsed_swiz[0].1.tile_count as usize) == total_tiles;
+            if is_uniform_single {
+                None
+            } else {
+                let mut tdir = vec![0u32; total_tiles * 2];
+                if has_block64_a {
+                    for slot in tdir.chunks_exact_mut(2) {
+                        slot[1] = TILE_DIR_FALLBACK_BLOCK64;
+                    }
+                }
+                for (b_idx, &(e, shdr)) in parsed_swiz.iter().enumerate() {
+                    if shdr.idx_offset == 0 {
+                        for t_idx in 0..(shdr.tile_count as usize).min(total_tiles) {
+                            tdir[t_idx * 2] = t_idx as u32;
+                            tdir[t_idx * 2 + 1] = (b_idx as u32) | ((shdr.subfmt as u32) << 8);
+                        }
+                    } else {
+                        let ioff = shdr.idx_offset as usize;
+                        let cnt = shdr.tile_count as usize;
+                        let idx_len = cnt.saturating_mul(4);
+                        if ioff.saturating_add(idx_len) > e.byte_len_u32 as usize {
+                            return Ok(None);
+                        }
+                        let idx_s = read_meta_slice((e.offset_u32 as usize) + ioff, idx_len)?;
+                        for t_idx in 0..cnt {
+                            let tid = read_u32_le(&idx_s, t_idx) as usize;
+                            if tid < total_tiles {
+                                tdir[tid * 2] = t_idx as u32;
+                                tdir[tid * 2 + 1] =
+                                    (b_idx as u32) | ((shdr.subfmt as u32) << 8);
+                            }
+                        }
+                    }
+                }
+                Some(tdir)
+            }
+        };
+
+        if planes_a_len < prefix_cap {
+            if let PtrLocation::HipDevice(dp) = planes_loc {
+                drop(planes_dmabuf);
+                planes_dmabuf =
+                    Some(vk.import_hip_device_ptr_fresh(dp as *const c_void, planes_a_len)?);
+            }
+        }
+
+        let (csr_ro, csr_col, csr_val) = if !csr_outliers.is_empty() {
+            csr_outliers.sort_by_key(|&(r, c, _)| (r, c));
+            let mut row_off = vec![0u32; m_total_rows + 1];
+            let mut col_idx = Vec::with_capacity(csr_outliers.len());
+            let mut vals = Vec::with_capacity(csr_outliers.len());
+            for &(r, c, v) in &csr_outliers {
+                row_off[r + 1] += 1;
+                col_idx.push(c as u32);
+                vals.push(v);
+            }
+            for r in 0..m_total_rows {
+                row_off[r + 1] += row_off[r];
+            }
+            (Some(row_off), Some(col_idx), Some(vals))
+        } else {
+            (None, None, None)
+        };
+
+        let gidx_canon_sorted = parsed_swiz
+            .iter()
+            .any(|&(e, _)| (e.plane_flags & PLANE_FLAG_GIDX_CANON_SORTED) != 0);
+        let mut gidx_per_g16 = false;
+        let mut gidx_has_perm_k = false;
+        let gidx_bytes = if !aux.g_idx_ptr.is_null() && aux.g_idx_len_bytes > 0 {
+            let gb = read_ptr_to_host_with_vk(
+                aux.g_idx_ptr,
+                aux.g_idx_len_bytes,
+                aux.g_idx_loc,
+                self.hip.as_ref(),
+                Some(vk),
+                std::ptr::null_mut(),
+            )?;
+            if gidx_canon_sorted {
+                if !all_swiz_int_unpack {
+                    return Ok(None);
+                }
+                let Some((g16, order)) = derive_canon_gidx_g16_and_perm(&gb, k_cols) else {
+                    return Ok(None);
+                };
+                let mut combined = vec![0u32; k_cols * 2];
+                combined[..g16.len()].copy_from_slice(&g16);
+                combined[k_cols..k_cols * 2].copy_from_slice(&order);
+                gidx_per_g16 = true;
+                gidx_has_perm_k = true;
+                Some(bytemuck::cast_slice(&combined).to_vec())
+            } else {
+                if gb.len() >= k_cols * 4 {
+                    gidx_per_g16 = (0..(k_cols / 16)).all(|b16| {
+                        let g0 = read_u32_le(&gb, b16 * 16);
+                        (1..16).all(|j| read_u32_le(&gb, b16 * 16 + j) == g0)
+                    });
+                }
+                Some(gb.into_owned())
+            }
+        } else {
+            None
+        };
+
+        let has_h64_csr = !h64_csr_outliers.is_empty();
+        let has_sign_mask = sign_mask_bytes.is_some();
+        let mc_static_flags: u32 = (if has_companion {
+            MC_STATIC_FLAG_HAS_COMPANION
+        } else {
+            0
+        }) | (if has_h64_csr {
+            MC_STATIC_FLAG_HAS_H64_CSR
+        } else {
+            0
+        }) | (if csr_ro.is_some() {
+            MC_STATIC_FLAG_HAS_NAT_CSR
+        } else {
+            0
+        }) | (if comp_k16 { MC_STATIC_FLAG_COMP_K16 } else { 0 })
+            | (if gidx_per_g16 {
+                MC_STATIC_FLAG_G_IDX_PER_G16
+            } else {
+                0
+            })
+            | (if has_block64_a {
+                VK_MC_FLAG_HAS_BLK64_A
+            } else {
+                0
+            })
+            | (if has_plane_b && !is_lpb7_pb {
+                VK_MC_FLAG_HAS_PLANE_B
+            } else {
+                0
+            })
+            | (if has_sign_mask {
+                VK_MC_FLAG_HAS_SIGN_MASK
+            } else {
+                0
+            })
+            | (if any_h64 { VK_MC_FLAG_ANY_H64 } else { 0 })
+            | (if plane_b_split && !is_lpb7_pb {
+                VK_MC_FLAG_PLANE_B_SPLIT
+            } else {
+                0
+            })
+            | (if gidx_has_perm_k {
+                VK_MC_FLAG_GIDX_HAS_PERM_K
+            } else {
+                0
+            });
+
+        let mut mc_words = vec![0u32; MC_PLAN_HEADER_WORDS + buckets_words.len()];
+        mc_words[VK_MC_WORD_UNI_A_OFF] = uni_a_off;
+        mc_words[VK_MC_WORD_UNI_A_META] = uni_a_meta;
+        mc_words[VK_MC_WORD_UNI_A_STRIDE] = uni_a_stride;
+        mc_words[VK_MC_WORD_UNI_B_OFF] = uni_b_off;
+        mc_words[VK_MC_WORD_UNI_B_META] = uni_b_meta;
+        mc_words[VK_MC_WORD_UNI_B_STRIDE] = uni_b_stride;
+        mc_words[VK_MC_WORD_PLANE_B_BASE] = plane_b_base_u32;
+        mc_words[VK_MC_WORD_PLANE_B_LEN] = plane_b_byte_len;
+        mc_words[VK_MC_WORD_SIGN_SEED_LO] = sign_seed_u64 as u32;
+        mc_words[VK_MC_WORD_SIGN_SEED_HI] = (sign_seed_u64 >> 32) as u32;
+        mc_words[MC_WORD_PLANES_BYTE_LEN] = planes_a_len as u32;
+        mc_words[MC_WORD_COMP_CFG0] = scale_cfg;
+        mc_words[MC_WORD_GROUP_SIZE_PACKED] = group_size_pk;
+        mc_words[MC_WORD_SCALE_COLS] = aux.scale_cols as u32;
+        mc_words[MC_WORD_STATIC_FLAGS] = mc_static_flags;
+        mc_words[MC_WORD_NUM_BUCKETS] = parsed_swiz.len() as u32;
+        mc_words[MC_WORD_NATIVE_DTYPE] = d as u32;
+        mc_words[MC_PLAN_HEADER_WORDS..].copy_from_slice(&buckets_words);
+
+        if let Some(ref dir_a) = blk_dir_a_opt {
+            mc_words[VK_MC_WORD_BLK_DIR_A_OFF] = mc_words.len() as u32;
+            mc_words.extend_from_slice(dir_a);
+        }
+        if let Some(ref dir_b) = blk_dir_b_opt {
+            mc_words[VK_MC_WORD_BLK_DIR_B_OFF] = mc_words.len() as u32;
+            mc_words.extend_from_slice(dir_b);
+        }
+        if let Some(ref sm_bytes) = sign_mask_bytes {
+            let sm_words_len = sm_bytes.len().div_ceil(4);
+            let sm_off = mc_words.len();
+            mc_words[VK_MC_WORD_SIGN_MASK_OFF] = sm_off as u32;
+            mc_words.resize(sm_off + sm_words_len, 0u32);
+            bytemuck::cast_slice_mut::<u32, u8>(&mut mc_words[sm_off..])[..sm_bytes.len()]
+                .copy_from_slice(sm_bytes);
+        }
+        if has_h64_csr {
+            h64_csr_outliers.sort_by_key(|&(r, c, _)| (r, c));
+            let mut hro = vec![0u32; m_total_rows + 1];
+            let mut hck = Vec::with_capacity(h64_csr_outliers.len());
+            let mut hcv = Vec::with_capacity(h64_csr_outliers.len() * 2);
+            for &(r, c, bits64) in &h64_csr_outliers {
+                hro[r + 1] += 1;
+                hck.push(c as u32);
+                hcv.push(bits64 as u32);
+                hcv.push((bits64 >> 32) as u32);
+            }
+            for r in 0..m_total_rows {
+                hro[r + 1] += hro[r];
+            }
+            mc_words[VK_MC_WORD_H64_CSR_RO_OFF] = mc_words.len() as u32;
+            mc_words.extend_from_slice(&hro);
+            mc_words[VK_MC_WORD_H64_CSR_CK_OFF] = mc_words.len() as u32;
+            mc_words.extend_from_slice(&hck);
+            mc_words[VK_MC_WORD_H64_CSR_CV_OFF] = mc_words.len() as u32;
+            mc_words.extend_from_slice(&hcv);
+        }
+
+        let pure_blk64_clz_fast_ok = matches!(d, LSI4_DTYPE_BF16 | LSI4_DTYPE_F16 | LSI4_DTYPE_F32)
+            && (k_cols % 64) == 0
+            && has_block64_a
+            && swizzled_a.is_empty()
+            && !has_plane_b
+            && !any_h64
+            && !has_companion
+            && csr_outliers.is_empty()
+            && h64_csr_outliers.is_empty()
+            && sign_mask_bytes.is_none()
+            && desc.transform_kind == 0
+            && block64_a.iter().all(|e| {
+                (e.plane_flags & PLANE_FLAG_H64) == 0
+                    && e.elem_dtype == d
+                    && matches!(e.encoding, ENC_BAOST4_CLZ_KB1 | ENC_PASSTHROUGH)
+            });
+
+        Ok(Some(VulkanParsedV3Proj {
+            planes_dmabuf,
+            planes_byte_len: planes_a_len,
+            plane_b_tail_bytes,
+            plane_b_byte_len,
+            parsed_swiz,
+            csr_outliers,
+            mc_words,
+            tile_dir_words,
+            csr_ro,
+            csr_col,
+            csr_val,
+            embedded_bias: embedded_bias_early,
+            sign_mask_bytes,
+            sign_seed_u64,
+            transform_kind,
+            has_block64_a,
+            has_plane_b,
+            any_h64,
+            has_h64_csr,
+            all_bf16_fast,
+            all_fp16_fast,
+            all_swiz_int_unpack,
+            sub64_comp,
+            pure_blk64_clz_fast_ok,
+            gidx_per_g16,
+            scale_cfg,
+            group_size_pk,
+            gidx_bytes,
+        }))
+    }
+
+    /// Precompile a zero-parse `VulkanLinearPlan` for `T7 Passthrough` or Version 0.3 swizzled
+    /// Wave32 tile / `block64` / two-plane `ENC_SPLIT3_BF16` / `H_64` (`T0..T6`) weights across all
+    /// `7` input dtypes with zero dense float decompression and zero bulk D2H, delegating compressed
+    /// Version 0.3 swizzled Wave32 tile parsing to `Self::parse_vulkan_v3_proj_meta_ex` (`Core Rule 2`).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn try_build_vulkan_linear_plan(
+        &self,
+        desc: &TensorRuntimeDesc,
+        planes_ptr: *const c_void,
+        planes_len: usize,
+        planes_loc: PtrLocation,
+        aux: &ResolvedAux,
+        sibling_tag: u32,
+        vk: &VulkanBackend,
+    ) -> Result<Option<VulkanLinearPlan>, String> {
+        self.try_build_vulkan_linear_plan_ex(
+            desc,
+            planes_ptr,
+            planes_len,
+            planes_loc,
+            None,
+            aux,
+            sibling_tag,
+            vk,
+        )
+    }
+
+    /// Precompile a zero-parse `VulkanLinearPlan` with optional pre-split host-mapped `Plane-B` tail.
+    #[allow(clippy::too_many_arguments)]
+    fn try_build_vulkan_linear_plan_ex(
+        &self,
+        desc: &TensorRuntimeDesc,
+        planes_ptr: *const c_void,
+        planes_len: usize,
+        planes_loc: PtrLocation,
+        split_plane_b: Option<(&[u8], usize)>,
+        aux: &ResolvedAux,
+        sibling_tag: u32,
+        vk: &VulkanBackend,
+    ) -> Result<Option<VulkanLinearPlan>, String> {
+        let m = desc.m_rows as usize;
+        let k = desc.k_cols as usize;
+        let d = desc.native_dtype;
+        if m == 0 || k == 0 {
+            return Ok(None);
+        }
+        let hip_ref = self.hip.as_ref();
+        let upload_opt_aux = |ptr: *const c_void,
+                              len: usize,
+                              loc: PtrLocation,
+                              label: &str|
+         -> Result<Option<VulkanDeviceBuffer>, String> {
+            if ptr.is_null() || len == 0 {
+                return Ok(None);
+            }
+            let bytes =
+                read_ptr_to_host_with_vk(ptr, len, loc, hip_ref, Some(vk), std::ptr::null_mut())?;
+            Ok(Some(vk.create_ro_bytes_padded(label, &bytes)?))
+        };
+
+        let eff_zero_dtype = if matches!(aux.zero_dtype, LSI4_DTYPE_I32 | LSI4_DTYPE_U32)
+            && (m % 8 == 0)
+        {
+            LSI4_DTYPE_U4_PACKED
+        } else {
+            aux.zero_dtype
+        };
+        let scale_cfg: u32 = (aux.scale_dtype as u32)
+            | ((eff_zero_dtype as u32) << 8)
+            | ((aux.scale_mode & 0xFF) << 16)
+            | (if aux.gptq_v1_plus_one { 1u32 << 24 } else { 0 });
+        let group_size_pk: u32 = if aux.scale_mode == COMP_SCALE_BLOCK2D_INV {
+            ((aux.block_k & 0xFFFF) | ((aux.block_n & 0xFFFF) << 16)) as u32
+        } else {
+            (aux.group_size & 0xFFFF) as u32
+        };
+        let eff_is_strict = self.effective_is_strict(desc);
+
+        // 1. Direct T7 Passthrough (raw unmodified weights, zero copy via DMA-BUF when HipDevice;
+        // AutoGPTQ k-major packed `i32` tensors repack at load time to row-major `U4_PACKED` in
+        // original `0..K` column order, preserving `256`-column chunk boundaries with raw `g_idx`).
+        let passthrough_unwrapped = if split_plane_b.is_none() {
+            self.try_unwrap_direct_passthrough(
+                desc,
+                planes_ptr,
+                planes_len,
+                planes_loc,
+                aux.gptq_k_major,
+                hip_ref,
+                std::ptr::null_mut(),
+            )?
+        } else {
+            None
+        };
+        if let Some((raw_ptr, raw_len, raw_loc)) = passthrough_unwrapped {
+            let mut planes_buf = None;
+            let mut planes_dmabuf = None;
+            let mut eff_native_dtype = d;
+            if aux.gptq_k_major {
+                if m % 8 != 0 || k % 8 != 0 || raw_len < (m * k) / 2 {
+                    return Ok(None);
+                }
+                let raw_host = read_ptr_to_host_with_vk(
+                    raw_ptr,
+                    raw_len,
+                    raw_loc,
+                    hip_ref,
+                    Some(vk),
+                    std::ptr::null_mut(),
+                )?;
+                let mut repacked_w = vec![0u8; (m * k) / 2];
+                for r in 0..m {
+                    let row_off = r * (k / 2);
+                    for col in 0..k {
+                        let w = read_u32_le(&raw_host, (col >> 3) * m + r);
+                        let nib = ((w >> ((col & 7) * 4)) & 0xF) as u8;
+                        let dst_idx = row_off + (col >> 1);
+                        if (col & 1) == 0 {
+                            repacked_w[dst_idx] |= nib;
+                        } else {
+                            repacked_w[dst_idx] |= nib << 4;
+                        }
+                    }
+                }
+                planes_buf = Some(vk.create_ro_bytes_padded("vk_gptq_repacked_w", &repacked_w)?);
+                eff_native_dtype = LSI4_DTYPE_U4_PACKED;
+            } else {
+                match raw_loc {
+                    PtrLocation::HipDevice(dp) => {
+                        planes_dmabuf =
+                            Some(vk.import_hip_device_ptr_fresh(dp as *const c_void, raw_len)?);
+                    }
+                    PtrLocation::Host => {
+                        let s =
+                            unsafe { std::slice::from_raw_parts(raw_ptr as *const u8, raw_len) };
+                        planes_buf = Some(vk.create_ro_bytes_padded("vk_raw_w", s)?);
+                    }
+                    PtrLocation::Null => return Ok(None),
+                }
+            }
+            let mut raw_gidx_g16 = false;
+            let g_idx_buf = if !aux.g_idx_ptr.is_null() && aux.g_idx_len_bytes > 0 {
+                let gb = read_ptr_to_host_with_vk(
+                    aux.g_idx_ptr,
+                    aux.g_idx_len_bytes,
+                    aux.g_idx_loc,
+                    hip_ref,
+                    Some(vk),
+                    std::ptr::null_mut(),
+                )?;
+                if gb.len() >= k * 4 {
+                    raw_gidx_g16 = (0..(k / 16)).all(|b16| {
+                        let g0 = read_u32_le(&gb, b16 * 16);
+                        (1..16).all(|j| read_u32_le(&gb, b16 * 16 + j) == g0)
+                    });
+                }
+                Some(vk.create_ro_bytes_padded("vk_raw_gi", &gb)?)
+            } else {
+                None
+            };
+            let scale_buf =
+                upload_opt_aux(aux.scale_ptr, aux.scale_len_bytes, aux.scale_loc, "vk_raw_sc")?;
+            let qzeros_buf = upload_opt_aux(
+                aux.qzeros_ptr,
+                aux.qzeros_len_bytes,
+                aux.qzeros_loc,
+                "vk_raw_qz",
+            )?;
+            let bias_buf =
+                upload_opt_aux(aux.bias_ptr, aux.bias_len_bytes, aux.bias_loc, "vk_raw_bias")?;
+            let raw_mc_plan_buf = if scale_buf.is_some() || qzeros_buf.is_some() {
+                let mut mw = [0u32; MC_PLAN_HEADER_WORDS];
+                mw[MC_WORD_PLANES_BYTE_LEN] = raw_len as u32;
+                mw[MC_WORD_COMP_CFG0] = scale_cfg;
+                mw[MC_WORD_GROUP_SIZE_PACKED] = group_size_pk;
+                mw[MC_WORD_SCALE_COLS] = aux.scale_cols as u32;
+                mw[MC_WORD_STATIC_FLAGS] = MC_STATIC_FLAG_HAS_COMPANION
+                    | if raw_gidx_g16 {
+                        MC_STATIC_FLAG_G_IDX_PER_G16
+                    } else {
+                        0
+                    };
+                mw[MC_WORD_NATIVE_DTYPE] = eff_native_dtype as u32;
+                Some(vk.create_ro_bytes_padded("vk_raw_mc_plan", bytemuck::cast_slice(&mw))?)
+            } else {
+                None
+            };
+            let use_u128_raw = matches!(d, LSI4_DTYPE_F32 | LSI4_DTYPE_F64)
+                || (scale_buf.is_some()
+                    && !matches!(
+                        aux.scale_mode,
+                        COMP_SCALE_NONE
+                            | COMP_SCALE_PER_ROW
+                            | COMP_SCALE_GROUP_KMAJ
+                            | COMP_SCALE_GROUP_ROWMAJ
+                    ));
+            let exec_ring = vk.create_command_graph_ring(8)?;
+            return Ok(Some(VulkanLinearPlan {
+                exec_ring: Mutex::new(exec_ring),
+                captured_nodes: Mutex::new(Vec::new()),
+                family: VulkanLinearFamily::RawPassthrough,
+                planes_buf,
+                planes_dmabuf,
+                plane_b_host: None,
+                plane_b_rel_off: 0,
+                plane_b_byte_len: 0,
+                mc_plan_buf: raw_mc_plan_buf,
+                tile_dir_buf: None,
+                sign_mask_buf: None,
+                h64_scratch: Mutex::new(None),
+                scale_buf,
+                qzeros_buf,
+                g_idx_buf,
+                csr_ro_buf: None,
+                csr_col_buf: None,
+                csr_val_buf: None,
+                bias_buf,
+                bias_dtype: aux.bias_dtype,
+                native_dtype: eff_native_dtype,
+                tensor_scale_s2: aux.tensor_scale_s2,
+                post_scale_f32: aux.post_scale_f32,
+                m: m as u32,
+                k: k as u32,
+                scale_cfg,
+                group_size_pk,
+                scale_cols: aux.scale_cols as u32,
+                sign_seed_u64: 0,
+                transform_kind: 0,
+                any_h64_swiz: false,
+                has_h64_csr: false,
+                has_perm_k: false,
+                gidx_g16: raw_gidx_g16,
+                use_u128_companion: use_u128_raw,
+                torch_stage_rne: false,
+                fp16_inline_pc: None,
+                tile_packed_csr: false,
+                _dmabuf_cache_guard: ClearDmabufCacheOnDrop(vk.dmabuf_cache_arc()),
+            }));
+        }
+        if aux.gptq_k_major {
+            return Ok(None);
+        }
+
+        // 2. Version 0.3 swizzled Wave32 tile / block64 / two-plane ENC_SPLIT3_BF16 / H_64 compressed
+        // payload (`T0..T6`, single canonical zero-D2H parser `Core Rule 2`).
+        let Some(parsed) = self.parse_vulkan_v3_proj_meta_ex(
+            desc,
+            m,
+            k,
+            planes_ptr,
+            planes_len,
+            planes_loc,
+            split_plane_b,
+            true,
+            false,
+            false,
+            aux,
+            vk,
+        )?
+        else {
+            return Ok(None);
+        };
+
+        let scale_buf =
+            upload_opt_aux(aux.scale_ptr, aux.scale_len_bytes, aux.scale_loc, "vk_scale")?;
+        let qzeros_buf = upload_opt_aux(
+            aux.qzeros_ptr,
+            aux.qzeros_len_bytes,
+            aux.qzeros_loc,
+            "vk_qzeros",
+        )?;
+        let g_idx_buf = if let Some(ref gb) = parsed.gidx_bytes {
+            Some(vk.create_ro_bytes_padded("vk_gidx", gb)?)
+        } else {
+            None
+        };
+        let (bias_buf, bias_dtype) = if !aux.bias_ptr.is_null() && aux.bias_len_bytes > 0 {
+            (
+                upload_opt_aux(aux.bias_ptr, aux.bias_len_bytes, aux.bias_loc, "vk_bias")?,
+                aux.bias_dtype,
+            )
+        } else if let Some((ref bvec, bdt)) = parsed.embedded_bias {
+            (
+                Some(vk.create_ro_bytes_padded("vk_emb_bias", bvec)?),
+                bdt,
+            )
+        } else {
+            (None, 0)
+        };
+
+        let total_tiles = m.div_ceil(16) * k.div_ceil(64);
+        let is_uniform_single = parsed.tile_dir_words.is_none() && !parsed.has_block64_a;
+        let tile_dir_buf = if let Some(ref tdir) = parsed.tile_dir_words {
+            Some(vk.create_ro_bytes_padded("vk_tdir", bytemuck::cast_slice(tdir))?)
+        } else {
+            None
+        };
+
+        // Keep 3-buffer `(ro, ck, cv)` CSR layout whenever `DESC_FLAG_TIED_EMBED_LM_HEAD` is set
+        // so `model_runner` `VkEmbedOp::BitLockTied` (`record_embed_gather_v3`) applies every
+        // `FP16`/`BF16`/`FP32` outlier losslessly.
+        let is_tied_embed_lm_head = (desc.flags & DESC_FLAG_TIED_EMBED_LM_HEAD) != 0;
+        let no_dup_csr_rc = parsed
+            .csr_outliers
+            .windows(2)
+            .all(|w| w[0].0 != w[1].0 || w[0].1 != w[1].1);
+        let all_f16_exact_csr = !parsed.csr_outliers.is_empty()
+            && no_dup_csr_rc
+            && parsed.csr_outliers.iter().all(|&(_r, _c, v)| {
+                let h16 = crate::common::float_formats::f32_to_f16_bits_rne_safe(v);
+                ((h16 >> 10) & 0x1F) < 31
+                    && crate::common::float_formats::f16_bits_to_f32(h16).to_bits() == v.to_bits()
+            });
+        let (csr_ro_buf, csr_col_buf, csr_val_buf, tile_packed_csr) = if !parsed.csr_outliers.is_empty() {
+            let mut row_nnz_ok = true;
+            if (!eff_is_strict || total_tiles > 128)
+                && !is_tied_embed_lm_head
+                && parsed.all_fp16_fast
+                && d == LSI4_DTYPE_F16
+                && k <= 65536
+            {
+                let mut rcnt = vec![0u32; m];
+                for &(r, _, _) in &parsed.csr_outliers {
+                    rcnt[r] += 1;
+                    if rcnt[r] > 1024 {
+                        row_nnz_ok = false;
+                        break;
+                    }
+                }
+            }
+            let can_pack_f16_csr = (!eff_is_strict || total_tiles > 128)
+                && !is_tied_embed_lm_head
+                && parsed.all_fp16_fast
+                && d == LSI4_DTYPE_F16
+                && k <= 65536
+                && row_nnz_ok
+                && all_f16_exact_csr
+                && parsed.csr_outliers.iter().all(|&(_r, c, _v)| c < 65536);
+            let ro = parsed.csr_ro.as_ref().unwrap();
+            if can_pack_f16_csr {
+                let mut ro_vec = ro.clone();
+                let mut packed_ck_f16 = Vec::with_capacity(parsed.csr_outliers.len());
+                for &(_r, c, v) in &parsed.csr_outliers {
+                    let h16 = crate::common::float_formats::f32_to_f16_bits_rne_safe(v) as u32;
+                    packed_ck_f16.push((c as u32) | (h16 << 16));
+                }
+                let base_nnz = packed_ck_f16.len() as u32;
+                let mut use_tile_packed = false;
+                let num_b64 = k.div_ceil(64);
+                if ro_vec.len() == m + 1
+                    && ro_vec[m] == base_nnz
+                    && total_tiles > 0
+                    && total_tiles <= (1usize << 22)
+                    && num_b64 > 0
+                    && (base_nnz as usize) < 0x7FFF_0000
+                {
+                    let mut per_tile: Vec<Vec<(u8, u8, u16)>> = vec![Vec::new(); total_tiles];
+                    for &(r, c, v) in &parsed.csr_outliers {
+                        let tid = (r / 16) * num_b64 + (c / 64);
+                        if tid < total_tiles {
+                            let c_in_tile = (c & 63) as u8;
+                            let lane32 =
+                                ((((c_in_tile >> 3) & 1) << 4) | ((r & 15) as u8)) as u8;
+                            let h16 = crate::common::float_formats::f32_to_f16_bits_rne_safe(v);
+                            per_tile[tid].push((lane32, c_in_tile, h16));
+                        }
+                    }
+                    let tile_ro_start = ro_vec.len();
+                    ro_vec.resize(tile_ro_start + total_tiles * 2, 0u32);
+                    let mut overflow = false;
+                    let mut runs: Vec<(u8, usize, usize)> = Vec::with_capacity(32);
+                    'tile_pack: for (tid, mut items) in per_tile.into_iter().enumerate() {
+                        if items.is_empty() {
+                            continue;
+                        }
+                        items.sort_by_key(|&(lane32, c_in_tile, _)| (lane32, c_in_tile));
+                        runs.clear();
+                        let mut lane_mask32 = 0u32;
+                        let mut has_multi = false;
+                        let mut i = 0usize;
+                        while i < items.len() {
+                            let l = items[i].0;
+                            let start = i;
+                            while i < items.len() && items[i].0 == l {
+                                i += 1;
+                            }
+                            let cnt = i - start;
+                            if cnt > 32 {
+                                overflow = true;
+                                break 'tile_pack;
+                            }
+                            if cnt >= 2 {
+                                has_multi = true;
+                            }
+                            lane_mask32 |= 1u32 << (l as u32);
+                            runs.push((l, start, i));
+                        }
+                        let ck_base = packed_ck_f16.len() as u32;
+                        if ck_base >= 0x7FFF_F000u32 {
+                            overflow = true;
+                            break 'tile_pack;
+                        }
+                        if !has_multi {
+                            for &(_, start, _) in &runs {
+                                let (_, c_in_tile, h16) = items[start];
+                                packed_ck_f16
+                                    .push((c_in_tile as u32) | ((h16 as u32) << 16));
+                            }
+                            ro_vec[tile_ro_start + tid * 2] = ck_base;
+                            ro_vec[tile_ro_start + tid * 2 + 1] = lane_mask32;
+                        } else {
+                            packed_ck_f16.resize((ck_base as usize) + runs.len(), 0u32);
+                            for (rank, &(_, start, end)) in runs.iter().enumerate() {
+                                let cnt = end - start;
+                                if cnt == 1 {
+                                    let (_, c_in_tile, h16) = items[start];
+                                    packed_ck_f16[(ck_base as usize) + rank] =
+                                        (c_in_tile as u32) | ((h16 as u32) << 16);
+                                } else {
+                                    let rel_off = (packed_ck_f16.len() as u32) - ck_base;
+                                    if rel_off >= (1u32 << 20) {
+                                        overflow = true;
+                                        break 'tile_pack;
+                                    }
+                                    for &(_, c_in_tile, h16) in &items[start..end] {
+                                        packed_ck_f16
+                                            .push((c_in_tile as u32) | ((h16 as u32) << 16));
+                                    }
+                                    packed_ck_f16[(ck_base as usize) + rank] = 0x0040u32
+                                        | ((((cnt - 2) as u32) & 0x1Fu32) << 7)
+                                        | (rel_off << 12);
+                                }
+                            }
+                            ro_vec[tile_ro_start + tid * 2] = ck_base | 0x8000_0000u32;
+                            ro_vec[tile_ro_start + tid * 2 + 1] = lane_mask32;
+                        }
+                    }
+                    if overflow {
+                        ro_vec.truncate(tile_ro_start);
+                        packed_ck_f16.truncate(base_nnz as usize);
+                    } else {
+                        use_tile_packed = true;
+                    }
+                }
+                (
+                    Some(vk.create_ro_bytes_padded("vk_csr_ro", bytemuck::cast_slice(&ro_vec))?),
+                    Some(
+                        vk.create_ro_bytes_padded(
+                            "vk_csr_ck_f16",
+                            bytemuck::cast_slice(&packed_ck_f16),
+                        )?,
+                    ),
+                    None,
+                    use_tile_packed,
+                )
+            } else {
+                let ck = parsed.csr_col.as_ref().unwrap();
+                let cv = parsed.csr_val.as_ref().unwrap();
+                (
+                    Some(vk.create_ro_bytes_padded("vk_csr_ro", bytemuck::cast_slice(ro))?),
+                    Some(vk.create_ro_bytes_padded("vk_csr_ck", bytemuck::cast_slice(ck))?),
+                    Some(vk.create_ro_bytes_padded("vk_csr_v", bytemuck::cast_slice(cv))?),
+                    false,
+                )
+            }
+        } else {
+            (None, None, None, false)
+        };
+
+        let planes_buf = if parsed.planes_dmabuf.is_some() {
+            None
+        } else {
+            let s = unsafe {
+                std::slice::from_raw_parts(planes_ptr as *const u8, parsed.planes_byte_len)
+            };
+            Some(vk.create_ro_bytes_padded("vk_v3_planes", s)?)
+        };
+        let plane_b_host = if let Some(ref pbs) = parsed.plane_b_tail_bytes {
+            Some(vk.create_mapped_host_buffer(pbs)?)
+        } else {
+            None
+        };
+        let mc_plan_buf =
+            Some(vk.create_ro_bytes_padded("vk_mc_plan", bytemuck::cast_slice(&parsed.mc_words))?);
+
+        let allow_bf16_strict_fast = csr_ro_buf.is_none() || total_tiles > 128;
+        let family = if matches!(d, LSI4_DTYPE_F32 | LSI4_DTYPE_F64)
+            || RuntimeIntPrecisionTier::select(d, d).uses_bfp24()
+        {
+            VulkanLinearFamily::StrictFp32U128
+        } else if parsed.has_block64_a || parsed.has_plane_b || parsed.has_h64_csr {
+            VulkanLinearFamily::StrictBf16Fp16
+        } else if parsed.all_bf16_fast && (!eff_is_strict || allow_bf16_strict_fast) {
+            VulkanLinearFamily::Bf16Fast
+        } else if parsed.all_fp16_fast && (!eff_is_strict || allow_bf16_strict_fast) {
+            VulkanLinearFamily::Fp16Fast
+        } else if eff_is_strict
+            && (matches!(d, LSI4_DTYPE_BF16 | LSI4_DTYPE_F16) || parsed.any_h64)
+        {
+            VulkanLinearFamily::StrictBf16Fp16
+        } else if parsed.all_swiz_int_unpack {
+            VulkanLinearFamily::PrequantInt
+        } else {
+            VulkanLinearFamily::StrictBf16Fp16
+        };
+
+        let any_h64_swiz =
+            matches!(family, VulkanLinearFamily::PrequantInt) && parsed.any_h64;
+        let sign_mask_buf = if any_h64_swiz {
+            if let Some(ref sm) = parsed.sign_mask_bytes {
+                Some(vk.create_ro_bytes_padded("vk_lin_sign_mask", sm)?)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let torch_stage_rne = ((sibling_tag & LSI4_SIBLING_TAG_TORCH_STAGE_RNE) != 0
+            && matches!(family, VulkanLinearFamily::Bf16Fast)
+            && parsed
+                .parsed_swiz
+                .iter()
+                .all(|&(_, shdr)| matches!(shdr.subfmt, 0 | 21 | 22) && matches!(shdr.scale_fmt, 0 | 5))
+            && parsed.csr_outliers.iter().all(|&(_, _, v)| {
+                let vb = v.to_bits();
+                (vb & 0xFFFF) == 0 && ((vb >> 23) & 0xFF) <= 246
+            }))
+            || (matches!(family, VulkanLinearFamily::Fp16Fast) && all_f16_exact_csr);
+        let fp16_inline_pc = if matches!(family, VulkanLinearFamily::Fp16Fast)
+            && (k % 64 == 0)
+            && (is_uniform_single || total_tiles <= 65534)
+            && !parsed.parsed_swiz.is_empty()
+            && parsed.parsed_swiz.len() <= 2
+        {
+            let (e0, s0) = parsed.parsed_swiz[0];
+            let b0_va_off = e0.offset_u32.wrapping_add(s0.va_offset);
+            let b0_sc_off = e0.offset_u32.wrapping_add(s0.scale_offset);
+            let b0_cfg4 = (s0.subfmt as u32)
+                | ((s0.scale_fmt as u32) << 8)
+                | ((s0.va_slices as u32) << 16)
+                | ((s0.aux_stride_64 as u32) << 24);
+            let b0_ok = (b0_va_off & 7) == 0
+                && (b0_sc_off & 3) == 0
+                && s0.subfmt == 23
+                && s0.scale_fmt == 5;
+            if !b0_ok {
+                None
+            } else if is_uniform_single {
+                let mut words = [0u32; 13];
+                words[0] = b0_cfg4;
+                words[1] = b0_va_off >> 2;
+                words[2] = b0_sc_off >> 2;
+                words[7..13].fill(0xFFFF_FFFFu32);
+                Some((0u32, words))
+            } else if parsed.parsed_swiz.len() == 2 {
+                let (e1, s1) = parsed.parsed_swiz[1];
+                let b1_va_off = e1.offset_u32.wrapping_add(s1.va_offset);
+                let b1_sc_off = e1.offset_u32.wrapping_add(s1.scale_offset);
+                let b1_aux_off = e1.offset_u32.wrapping_add(s1.aux_offset);
+                let b1_cfg4 = (s1.subfmt as u32)
+                    | ((s1.scale_fmt as u32) << 8)
+                    | ((s1.va_slices as u32) << 16)
+                    | ((s1.aux_stride_64 as u32) << 24);
+                let b1_ok = (b1_va_off & 7) == 0
+                    && (b1_sc_off & 3) == 0
+                    && (b1_aux_off & 3) == 0
+                    && s1.subfmt != 0;
+                if let (true, Some(ref tdir)) = (b1_ok, &parsed.tile_dir_words) {
+                    let mut b1_tids: Vec<u16> = Vec::new();
+                    let mut valid = true;
+                    for tid in 0..total_tiles {
+                        let bmeta = tdir[tid * 2 + 1];
+                        let b_idx = bmeta & 0xFF;
+                        let dir_sub = (bmeta >> 8) & 0xFF;
+                        if dir_sub == 0 {
+                            valid = false;
+                            break;
+                        }
+                        if b_idx == 1 {
+                            if b1_tids.len() >= 12 {
+                                valid = false;
+                                break;
+                            }
+                            b1_tids.push(tid as u16);
+                        } else if b_idx != 0 {
+                            valid = false;
+                            break;
+                        }
+                    }
+                    if valid {
+                        for tid in 0..total_tiles {
+                            let rank = b1_tids.iter().filter(|&&x| (x as usize) < tid).count();
+                            let hit = b1_tids.iter().any(|&x| (x as usize) == tid);
+                            let (exp_bkt, exp_tidx) = if hit {
+                                (1u32, rank as u32)
+                            } else {
+                                (0u32, (tid - rank) as u32)
+                            };
+                            if (tdir[tid * 2 + 1] & 0xFF) != exp_bkt || tdir[tid * 2] != exp_tidx {
+                                valid = false;
+                                break;
+                            }
+                        }
+                    }
+                    if valid {
+                        let mut slots = [0xFFFFu16; 12];
+                        for (j, &t16) in b1_tids.iter().enumerate() {
+                            slots[j] = t16;
+                        }
+                        let mut words = [0u32; 13];
+                        words[0] = b0_cfg4;
+                        words[1] = b0_va_off >> 2;
+                        words[2] = b0_sc_off >> 2;
+                        words[3] = b1_cfg4;
+                        words[4] = b1_va_off >> 2;
+                        words[5] = b1_sc_off >> 2;
+                        words[6] = b1_aux_off >> 2;
+                        for w in 0..6 {
+                            words[7 + w] =
+                                (slots[2 * w] as u32) | ((slots[2 * w + 1] as u32) << 16);
+                        }
+                        Some((b1_tids.len() as u32, words))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let exec_ring = vk.create_command_graph_ring(8)?;
+        Ok(Some(VulkanLinearPlan {
+            exec_ring: Mutex::new(exec_ring),
+            captured_nodes: Mutex::new(Vec::new()),
+            family,
+            planes_buf,
+            planes_dmabuf: parsed.planes_dmabuf,
+            plane_b_host,
+            plane_b_rel_off: 0,
+            plane_b_byte_len: parsed.plane_b_byte_len,
+            mc_plan_buf,
+            tile_dir_buf,
+            sign_mask_buf,
+            h64_scratch: Mutex::new(None),
+            scale_buf,
+            qzeros_buf,
+            g_idx_buf,
+            csr_ro_buf,
+            csr_col_buf,
+            csr_val_buf,
+            bias_buf,
+            bias_dtype,
+            native_dtype: d,
+            tensor_scale_s2: aux.tensor_scale_s2,
+            post_scale_f32: aux.post_scale_f32,
+            m: m as u32,
+            k: k as u32,
+            scale_cfg: parsed.scale_cfg,
+            group_size_pk: parsed.group_size_pk,
+            scale_cols: aux.scale_cols as u32,
+            sign_seed_u64: parsed.sign_seed_u64,
+            transform_kind: parsed.transform_kind,
+            any_h64_swiz,
+            has_h64_csr: parsed.has_h64_csr,
+            has_perm_k: (parsed.mc_words[MC_WORD_STATIC_FLAGS] & VK_MC_FLAG_GIDX_HAS_PERM_K) != 0,
+            gidx_g16: parsed.gidx_per_g16,
+            use_u128_companion: parsed.sub64_comp,
+            torch_stage_rne,
+            fp16_inline_pc,
+            tile_packed_csr,
+            _dmabuf_cache_guard: ClearDmabufCacheOnDrop(vk.dmabuf_cache_arc()),
+        }))
+    }
+
+    /// Validate a Version 0.3 header and plane directory inside `dir_slice` against a physical-tail
+    /// `Plane-B` split (`V3TailPartition`) at `plane_b_base_off` with `plane_b_tail_len` host tail bytes,
+    /// returning `(entries, plane_b_byte_len)` when every non-`Plane-B` plane lies in `[0..plane_b_base_off]`
+    /// and every `Plane-B` plane lies in `[plane_b_base_off .. plane_b_base_off + plane_b_tail_len]`.
+    fn parse_v3_split_prefix_directory(
+        dir_slice: &[u8],
+        plane_b_base_off: usize,
+        plane_b_tail_len: usize,
+    ) -> Option<(Vec<V3PlaneEntry>, usize)> {
+        if dir_slice.len() < size_of::<V3PayloadHeader>() {
+            return None;
+        }
+        let hdr: V3PayloadHeader = bytemuck::pod_read_unaligned(&dir_slice[0..8]);
+        let n_planes = hdr.num_planes as usize;
+        if hdr.block_size != 64 || n_planes == 0 || n_planes > 256 {
+            return None;
+        }
+        let dir_end = size_of::<V3PayloadHeader>()
+            .checked_add(n_planes.checked_mul(size_of::<V3PlaneEntry>())?)?;
+        if dir_end > dir_slice.len() || dir_end > plane_b_base_off {
+            return None;
+        }
+        let total_cap = plane_b_base_off.checked_add(plane_b_tail_len)?;
+        let mut entries = Vec::with_capacity(n_planes);
+        let mut b_max_end = 0usize;
+        let mut saw_plane_b = false;
+        for i in 0..n_planes {
+            let off = size_of::<V3PayloadHeader>() + i * size_of::<V3PlaneEntry>();
+            let e: V3PlaneEntry =
+                bytemuck::pod_read_unaligned(&dir_slice[off..off + size_of::<V3PlaneEntry>()]);
+            if (e.plane_flags & PLANE_FLAG_CSR_PATCH) != 0 {
+                return None;
+            }
+            let start = e.offset_u32 as usize;
+            let len = e.byte_len_u32 as usize;
+            let end = start.checked_add(len)?;
+            if (e.plane_flags & PLANE_FLAG_PLANE_B) != 0 {
+                if start < plane_b_base_off || end > total_cap {
+                    return None;
+                }
+                saw_plane_b = true;
+                b_max_end = b_max_end.max(end);
+            } else {
+                if (len > 0 && start < dir_end) || end > plane_b_base_off {
+                    return None;
+                }
+            }
+            entries.push(e);
+        }
+        let b_byte_len = b_max_end.checked_sub(plane_b_base_off)?;
+        if !saw_plane_b || b_byte_len == 0 || b_byte_len > plane_b_tail_len {
+            return None;
+        }
+        Some((entries, b_byte_len))
+    }
+
+    /// Bind a split-`Plane-B` `V3HipPlan` from compact header and `RowEnvelope` slices when a synthetic
+    /// payload omits `PLANE_ID_GPU_EXEC_META`, performing zero `Plane-A` device-to-host downloads.
+    #[allow(clippy::too_many_arguments)]
+    fn try_bind_split_plane_b_without_exec_meta(
+        &self,
+        desc: &TensorRuntimeDesc,
+        base_dev_addr: u64,
+        resident_planes_buf: Option<Arc<HipBuffer<u8>>>,
+        init_entries: &[V3PlaneEntry],
+        swiz_hdr_bytes: &[u8; 32],
+        renv_bytes: &[u8],
+        aux: &ResolvedAux,
+        hip: &HipBackend,
+        split_b: SplitPlaneBSpec<'_>,
+    ) -> Result<Option<Arc<V3HipPlan>>, String> {
+        let m = desc.m_rows as usize;
+        let k = desc.k_cols as usize;
+        let d = desc.native_dtype;
+        let mask = self.effective_mask_for_desc(desc);
+        if renv_bytes.len() < m * 16
+            || !aux.qzeros_ptr.is_null()
+            || !aux.g_idx_ptr.is_null()
+            || !matches!(aux.scale_mode, COMP_SCALE_NONE | COMP_SCALE_PER_ROW)
+        {
+            return Ok(None);
+        }
+        for e in init_entries {
+            if !tier_entry_allowed_under_mask(e, d, mask)
+                || e.encoding == ENC_TCAS_V2_COMPAT
+                || (e.plane_flags & (PLANE_FLAG_CSR_PATCH | PLANE_FLAG_H64)) != 0
+            {
+                return Ok(None);
+            }
+        }
+        let a_entries: Vec<&V3PlaneEntry> = init_entries
+            .iter()
+            .filter(|e| {
+                (e.plane_flags & PLANE_FLAG_SIDEBAND) == 0
+                    && (e.plane_flags & PLANE_FLAG_PLANE_B) == 0
+                    && e.tier_id > 0
+                    && e.tier_id < 0x80
+            })
+            .collect();
+        let b_entries: Vec<&V3PlaneEntry> = init_entries
+            .iter()
+            .filter(|e| {
+                (e.plane_flags & PLANE_FLAG_SIDEBAND) == 0
+                    && (e.plane_flags & PLANE_FLAG_PLANE_B) != 0
+                    && e.tier_id < 0x80
+            })
+            .collect();
+        if a_entries.len() != 1
+            || b_entries.len() != 1
+            || (a_entries[0].plane_flags & PLANE_FLAG_SWIZZLED_EV_OD) == 0
+            || (a_entries[0].plane_flags & PLANE_FLAG_INDEXED_BLOCKS) != 0
+            || (b_entries[0].plane_flags & PLANE_FLAG_INDEXED_BLOCKS) != 0
+        {
+            return Ok(None);
+        }
+        let pa_ent = a_entries[0];
+        let pb_ent = b_entries[0];
+        let shdr: SwizzledTilePlaneHeader = bytemuck::pod_read_unaligned(swiz_hdr_bytes);
+        let expected_tiles = m.div_ceil(16) * k.div_ceil(64);
+        if shdr.magic != V3_TILE_PLANE_MAGIC
+            || shdr.subfmt != TILE_SUBFMT_T4_WMMA_IU8_DENSE
+            || shdr.idx_offset != 0
+            || (shdr.tile_count as usize) != expected_tiles
+            || !swizzled_subfmt_allowed_under_mask(shdr.subfmt, pa_ent.elem_dtype, mask)
+        {
+            return Ok(None);
+        }
+        let pb_rel = (pb_ent.offset_u32 as usize).checked_sub(split_b.base_off);
+        let funnel_b_lpb7_ok = pb_ent.encoding == ENC_SPLIT3_BF16
+            && (pb_ent.byte_len_u32 as usize) >= 16
+            && pb_rel.is_some_and(|ro| {
+                ro + 16 <= split_b.host_slice.len()
+                    && is_subfmt7_split3_plane_b(&split_b.host_slice[ro..])
+            });
+        let funnel_b_swiz7_ok = pb_ent.encoding == ENC_SWIZZLED_INT8;
+        if !funnel_b_lpb7_ok && !funnel_b_swiz7_ok {
+            return Ok(None);
+        }
+
+        let aux_comp_opt =
+            if !aux.scale_ptr.is_null() || (aux.tensor_scale_s2_f64 - 1.0).abs() > 0.0 {
+                Some(AuxCompanionHost::load(
+                    aux,
+                    k,
+                    Some(hip),
+                    std::ptr::null_mut(),
+                )?)
+            } else {
+                None
+            };
+        let mut row_err_f32 = vec![0.0f32; m];
+        for (r, slot) in row_err_f32.iter_mut().enumerate() {
+            let res_sq = read_f32_le(renv_bytes, r * 4 + 3).max(0.0) as f64;
+            if res_sq == 0.0 {
+                *slot = 0.0;
+                continue;
+            }
+            let max_sc = match aux_comp_opt.as_ref() {
+                Some(ac) => match aux.scale_mode {
+                    COMP_SCALE_PER_ROW => ac.scale_at(r, 0, m, k).abs(),
+                    _ => aux.tensor_scale_s2_f64.abs(),
+                },
+                None => 1.0,
+            };
+            let prod = res_sq.sqrt() * max_sc;
+            *slot = if prod == 0.0 {
+                0.0
+            } else {
+                ((prod as f32).max(0.0)).next_up()
+            };
+        }
+        let all_zero_err = row_err_f32.iter().all(|&v| v == 0.0);
+        let row_err_buf = Some(self.upload_plan_slice_from_slab(hip, &row_err_f32)?);
+
+        let mut scale_buf = None;
+        let scale_dev_addr: u64 = match aux.scale_loc {
+            PtrLocation::Null => 0,
+            PtrLocation::HipDevice(dp) => dp as usize as u64,
+            PtrLocation::Host => {
+                let s = unsafe {
+                    std::slice::from_raw_parts(aux.scale_ptr as *const u8, aux.scale_len_bytes)
+                };
+                let b = self.upload_plan_slice_from_slab(hip, s)?;
+                let addr = b.as_raw_ptr() as usize as u64;
+                scale_buf = Some(b);
+                addr
+            }
+        };
+        let has_companion = scale_dev_addr != 0;
+        let comp_cfg0: u32 = (aux.scale_dtype as u32) | ((aux.scale_mode & 0xFF) << 16);
+        let group_size_packed: u32 = (aux.group_size & 0xFFFF) as u32;
+
+        let mut buckets_words = [0u32; MC_BUCKET_STRIDE_WORDS];
+        buckets_words[MC_BUCKET_WORD_PLANE_OFFSET] = pa_ent.offset_u32;
+        buckets_words[MC_BUCKET_WORD_VA_OFFSET] = shdr.va_offset;
+        buckets_words[MC_BUCKET_WORD_SCALE_OFFSET] = shdr.scale_offset;
+        buckets_words[MC_BUCKET_WORD_AUX_OFFSET] = shdr.aux_offset;
+        buckets_words[MC_BUCKET_WORD_SUBFMT_CFG] = (shdr.subfmt as u32)
+            | ((shdr.scale_fmt as u32) << 8)
+            | ((shdr.va_slices as u32) << 16)
+            | ((shdr.aux_stride_64 as u32) << 24);
+        buckets_words[MC_BUCKET_WORD_ELEM_H64_CFG] = pa_ent.elem_dtype as u32;
+        buckets_words[MC_BUCKET_WORD_TILE_COUNT] = shdr.tile_count;
+
+        let mut mc_words = vec![0u32; MC_PLAN_HEADER_WORDS + MC_BUCKET_STRIDE_WORDS];
+        mc_words[MC_WORD_SCALE_DEV_LO] = scale_dev_addr as u32;
+        mc_words[MC_WORD_SCALE_DEV_HI] = (scale_dev_addr >> 32) as u32;
+        mc_words[MC_WORD_PLANES_BYTE_LEN] = split_b.base_off as u32;
+        mc_words[MC_WORD_COMP_CFG0] = comp_cfg0;
+        mc_words[MC_WORD_GROUP_SIZE_PACKED] = group_size_packed;
+        mc_words[MC_WORD_SCALE_COLS] = aux.scale_cols as u32;
+        mc_words[MC_WORD_STATIC_FLAGS] = if has_companion {
+            MC_STATIC_FLAG_HAS_COMPANION
+        } else {
+            0
+        };
+        mc_words[MC_WORD_NUM_BUCKETS] = 1;
+        mc_words[MC_WORD_NATIVE_DTYPE] = d as u32;
+        let act_dt = if Self::should_promote_bfp24(desc, false) {
+            LSI4_DTYPE_F32
+        } else {
+            LSI4_DTYPE_BF16
+        };
+        let prec_tier = RuntimeIntPrecisionTier::select(d, act_dt);
+        mc_words[MC_WORD_ACT_PRECISION_CFG] = (act_dt as u32) | ((prec_tier as u32) << 8);
+        let master_lut_addr = hip.master_lut_dev_addr();
+        mc_words[MC_WORD_MASTER_LUT_LO] = master_lut_addr as u32;
+        mc_words[MC_WORD_MASTER_LUT_HI] = (master_lut_addr >> 32) as u32;
+        mc_words[MC_PLAN_HEADER_WORDS..].copy_from_slice(&buckets_words);
+        let mc_plan_buf = Some(self.upload_plan_slice_from_slab(hip, &mc_words)?);
+        let mc_plan_addr = mc_plan_buf
+            .as_ref()
+            .map(|b| b.as_raw_ptr() as usize as u64)
+            .unwrap_or(0);
+
+        let mut emb_bias_buf = None;
+        let mut emb_bias_dtype = 0u8;
+        if aux.bias_ptr.is_null() {
+            if let Some(be) = init_entries.iter().find(|e| e.tier_id == PLANE_TIER_BIAS) {
+                let blen = be.byte_len_u32 as usize;
+                if blen >= dtype_byte_len(be.elem_dtype, m) {
+                    let b_addr = base_dev_addr + (be.offset_u32 as u64);
+                    emb_bias_buf = Some(HipBuffer::non_owning_view(
+                        &hip.api_arc(),
+                        b_addr as usize as *mut c_void,
+                        blen,
+                        resident_planes_buf.clone(),
+                    ));
+                    emb_bias_dtype = be.elem_dtype;
+                }
+            }
+        }
+
+        let total_b64 = (m * k).div_ceil(64).max(1) as u32;
+        let uni_b_meta = ((pb_ent.encoding as u32) & BLK_META_ENC_MASK)
+            | (((pb_ent.elem_dtype as u32) & BLK_META_DTYPE_MASK) << BLK_META_DTYPE_SHIFT);
+        let mb_addr = split_b.mapped_buf.dev_ptr() as usize as u64;
+        let static_flags = V3_STATIC_FLAG_HAS_PLANE_B
+            | if has_companion {
+                V3_STATIC_FLAG_HAS_COMPANION
+            } else {
+                0
+            };
+
+        let mut plan_desc = [0u32; V3_HIP_PLAN_DESC_WORDS];
+        plan_desc[V3_DESC_SCALE_PTR_LO] = scale_dev_addr as u32;
+        plan_desc[V3_DESC_SCALE_PTR_HI] = (scale_dev_addr >> 32) as u32;
+        plan_desc[V3_DESC_PLANES_BYTE_LEN] = split_b.base_off as u32;
+        plan_desc[V3_DESC_UNI_A_META] = BLK_META_ZERO_SENTINEL;
+        plan_desc[V3_DESC_UNI_B_OFF] = pb_ent.offset_u32;
+        plan_desc[V3_DESC_UNI_B_META] = uni_b_meta;
+        plan_desc[V3_DESC_UNI_B_STRIDE] = pb_ent.byte_len_u32 / total_b64;
+        plan_desc[V3_DESC_COMP_CFG0] = comp_cfg0;
+        plan_desc[V3_DESC_GROUP_SIZE_PACKED] = group_size_packed;
+        plan_desc[V3_DESC_SCALE_COLS] = aux.scale_cols as u32;
+        plan_desc[V3_DESC_STATIC_FLAGS] = static_flags;
+        plan_desc[V3_DESC_MC_PLAN_PTR_LO] = mc_plan_addr as u32;
+        plan_desc[V3_DESC_MC_PLAN_PTR_HI] = (mc_plan_addr >> 32) as u32;
+        plan_desc[V3_DESC_SIGN_SEED_LO] = desc.sign_seed_u64 as u32;
+        plan_desc[V3_DESC_SIGN_SEED_HI] = (desc.sign_seed_u64 >> 32) as u32;
+        plan_desc[V3_DESC_PLANE_B_PTR_LO] = mb_addr as u32;
+        plan_desc[V3_DESC_PLANE_B_PTR_HI] = (mb_addr >> 32) as u32;
+        plan_desc[V3_DESC_PLANE_B_BYTE_LEN] = split_b.byte_len as u32;
+        plan_desc[V3_DESC_PLANE_B_BASE_OFF] = split_b.base_off as u32;
+        let plan_desc_buf = self.upload_plan_slice_from_slab(hip, &plan_desc)?;
+
+        let vram_bytes = resident_planes_buf.as_ref().map(|b| b.byte_len()).unwrap_or(0)
+            + mc_plan_buf.as_ref().map(|b| b.byte_len()).unwrap_or(0)
+            + scale_buf.as_ref().map(|b| b.byte_len()).unwrap_or(0)
+            + row_err_buf.as_ref().map(|b| b.byte_len()).unwrap_or(0)
+            + plan_desc_buf.byte_len();
+        let downstream_alpha_f32 =
+            if desc.downstream_alpha_f32 > 0.0 && desc.downstream_alpha_f32.is_finite() {
+                desc.downstream_alpha_f32
+            } else {
+                1.0
+            };
+
+        Ok(Some(Arc::new(V3HipPlan {
+            resident_planes_buf,
+            _blk_dir_a_buf: None,
+            _blk_dir_b_buf: None,
+            _tile_dir_buf: None,
+            mc_plan_buf,
+            sign_mask_buf: None,
+            _scale_buf: scale_buf,
+            _qzeros_buf: None,
+            _g_idx_buf: None,
+            perm_k_buf: None,
+            _mapped_plane_b: Some(split_b.mapped_buf),
+            plan_desc_buf,
+            row_err_buf,
+            all_zero_err,
+            has_plane_b: true,
+            any_h64: false,
+            needs_nat: true,
+            needs_h64: false,
+            nat_views: ACT_VIEW_IU8,
+            h64_views: ACT_VIEW_NONE,
+            needs_x_h64_f32: false,
+            can_run_mc_gemm: false,
+            mc_fam_flags: mc_family_bit_for_bucket(shdr.subfmt, shdr.va_slices, false),
+            fused_gemv_mode: None,
+            can_run_funnel_mc: hip.has_matrix_core_kernels(),
+            funnel_plane_a_subfmt7_only: true,
+            funnel_uses_subfmt7: true,
+            funnel_b_is_lpb7: funnel_b_lpb7_ok
+                && matches!(d, LSI4_DTYPE_BF16 | LSI4_DTYPE_F16 | LSI4_DTYPE_F32),
+            is_strict: self.effective_is_strict(desc),
+            downstream_alpha_f32,
+            can_run_embed_gpu: false,
+            csr_ro_buf: None,
+            csr_ck_buf: None,
+            csr_v_buf: None,
+            _h64_csr_ro_buf: None,
+            _h64_csr_ck_buf: None,
+            _h64_csr_v_buf: None,
+            emb_bias_buf,
+            emb_bias_dtype,
+            vram_bytes,
+        })))
+    }
+
+    /// Inspect whether a host V3 `.lsi4_planes` payload satisfies `V3TailPartition` (`[Directory |
+    /// Plane-A | RowEnvelope | W_SUM | PLANE_ID_GPU_EXEC_META | Plane-B]`) and is eligible for
+    /// zero-VRAM host-mapped `ExactFunnel` `Plane-B` offloading (`hipHostRegisterMapped` on HIP or
+    /// `VulkanMappedHostBuffer` on Vulkan `1.3+`), returning `(plane_b_base_off, plane_b_byte_len)`.
+    pub fn query_v3_plane_b_split(
+        &self,
+        desc: &TensorRuntimeDesc,
+        planes: &[u8],
+    ) -> Option<(usize, usize)> {
+        let is_vk = self.active_backend == LSI4_BACKEND_VULKAN;
+        let backend_ok = match self.active_backend {
+            LSI4_BACKEND_HIP => self
+                .hip
+                .as_ref()
+                .is_some_and(|hip| hsaco_supports_prelim1_22_25(hip)),
+            LSI4_BACKEND_VULKAN => self
+                .vulkan
+                .as_ref()
+                .is_some_and(|vk| vk.has_v03_linear_shaders()),
+            _ => false,
+        };
+        let role_blocked = matches!(
+            desc.role,
+            r if r == TensorRole::MoeExpert3D as u8
+                || r == TensorRole::MoeRouterGate as u8
+        );
+        let dtype_ok = if is_vk {
+            matches!(
+                desc.native_dtype,
+                LSI4_DTYPE_BF16
+                    | LSI4_DTYPE_F16
+                    | LSI4_DTYPE_F32
+                    | LSI4_DTYPE_F64
+                    | LSI4_DTYPE_F8_E4M3
+                    | LSI4_DTYPE_F8_E5M2
+            )
+        } else {
+            matches!(
+                desc.native_dtype,
+                LSI4_DTYPE_BF16 | LSI4_DTYPE_F16 | LSI4_DTYPE_F32
+            )
+        };
+        if !backend_ok
+            || !dtype_ok
+            || (desc.flags & DESC_FLAG_IS_MULTI_CHUNK_PLANES) != 0
+            || (!is_vk && desc.transform_kind != 0)
+            || desc.num_experts > 1
+            || role_blocked
+        {
+            return None;
+        }
+        let (hdr, entries) = parse_v3_payload_directory_slice(planes).ok()?;
+        if hdr.block_size != 64
+            || (!is_vk
+                && entries
+                    .iter()
+                    .any(|e| (e.plane_flags & PLANE_FLAG_CSR_PATCH) != 0))
+        {
+            return None;
+        }
+        let has_vram_funnel_meta = is_vk
+            || entries.iter().any(|e| {
+                (e.plane_flags & PLANE_FLAG_PLANE_B) == 0
+                    && (e.tier_id == PLANE_TIER_ROW_ENVELOPE || e.tier_id == PLANE_ID_GPU_EXEC_META)
+            });
+        if !has_vram_funnel_meta {
+            return None;
+        }
+        let a_entries: Vec<&V3PlaneEntry> = entries
+            .iter()
+            .filter(|e| {
+                (e.plane_flags & PLANE_FLAG_SIDEBAND) == 0
+                    && (e.plane_flags & PLANE_FLAG_PLANE_B) == 0
+                    && (e.plane_flags & PLANE_FLAG_CSR_PATCH) == 0
+                    && e.tier_id > 0
+                    && e.tier_id < 0x80
+            })
+            .collect();
+        let b_entries: Vec<&V3PlaneEntry> = entries
+            .iter()
+            .filter(|e| (e.plane_flags & PLANE_FLAG_PLANE_B) != 0)
+            .collect();
+        if is_vk {
+            if a_entries.is_empty()
+                || b_entries.is_empty()
+                || b_entries.iter().any(|e| e.encoding != ENC_SPLIT3_BF16)
+            {
+                return None;
+            }
+            let is_swiz_lpb7 = a_entries.len() == 1
+                && (a_entries[0].plane_flags & PLANE_FLAG_SWIZZLED_EV_OD) != 0
+                && b_entries.len() == 1
+                && (b_entries[0].plane_flags & PLANE_FLAG_INDEXED_BLOCKS) == 0
+                && desc.transform_kind == 0
+                && !entries
+                    .iter()
+                    .any(|e| (e.plane_flags & (PLANE_FLAG_CSR_PATCH | PLANE_FLAG_H64)) != 0);
+            if is_swiz_lpb7 {
+                let has_funnel_meta = entries.iter().any(|e| {
+                    (e.plane_flags & PLANE_FLAG_PLANE_B) == 0
+                        && (e.tier_id == PLANE_TIER_ROW_ENVELOPE
+                            || e.tier_id == PLANE_ID_GPU_EXEC_META)
+                });
+                let pa_slice = v3_plane_slice(planes, a_entries[0]).ok()?;
+                let shdr = parse_swizzled_tile_plane_header(pa_slice).ok()?;
+                let pb_slice = v3_plane_slice(planes, b_entries[0]).ok()?;
+                if !has_funnel_meta
+                    || shdr.idx_offset != 0
+                    || !is_vulkan_lpb7_plane_a_subfmt(shdr.subfmt)
+                    || !is_subfmt7_split3_plane_b(pb_slice)
+                {
+                    return None;
+                }
+            } else {
+                let all_blk64_ok = a_entries.iter().all(|ae| {
+                    (ae.plane_flags & PLANE_FLAG_SWIZZLED_EV_OD) == 0
+                        && is_vulkan_block64_a_enc(ae.encoding)
+                });
+                if !all_blk64_ok {
+                    return None;
+                }
+            }
+        } else {
+            for &ae in &a_entries {
+                if (ae.plane_flags & PLANE_FLAG_SWIZZLED_EV_OD) != 0 {
+                    let pa_slice = v3_plane_slice(planes, ae).ok()?;
+                    let shdr = parse_swizzled_tile_plane_header(pa_slice).ok()?;
+                    if shdr.subfmt != TILE_SUBFMT_T4_WMMA_IU8_DENSE {
+                        return None;
+                    }
+                }
+            }
+        }
+        let dir_end = size_of::<V3PayloadHeader>() + entries.len() * size_of::<V3PlaneEntry>();
+        let min_b_off = entries
+            .iter()
+            .filter(|e| (e.plane_flags & PLANE_FLAG_PLANE_B) != 0)
+            .map(|e| e.offset_u32 as usize)
+            .min()?;
+        let max_b_end = entries
+            .iter()
+            .filter(|e| (e.plane_flags & PLANE_FLAG_PLANE_B) != 0)
+            .map(|e| (e.offset_u32 as usize).saturating_add(e.byte_len_u32 as usize))
+            .max()?;
+        let max_non_b_end = entries
+            .iter()
+            .filter(|e| (e.plane_flags & PLANE_FLAG_PLANE_B) == 0)
+            .map(|e| (e.offset_u32 as usize).saturating_add(e.byte_len_u32 as usize))
+            .max()
+            .unwrap_or(0);
+        if dir_end > min_b_off
+            || max_non_b_end > min_b_off
+            || (min_b_off % 4) != 0
+            || max_b_end <= min_b_off
+            || max_b_end > planes.len()
+        {
+            return None;
+        }
+        Some((min_b_off, max_b_end - min_b_off))
+    }
+
+    /// Compute the VRAM-resident byte count of a single-chunk or `L3MC` multi-chunk V3 payload by
+    /// subtracting any host-mapped `Plane-B` tail bytes (`0` VRAM allocation for `Plane-B`).
+    pub fn query_v3_vram_bytes(&self, desc: &TensorRuntimeDesc, planes: &[u8]) -> u64 {
+        if let Some((b_off, _)) = self.query_v3_plane_b_split(desc, planes) {
+            return b_off as u64;
+        }
+        if (desc.flags & DESC_FLAG_IS_MULTI_CHUNK_PLANES) != 0 {
+            if let Ok(chunks) = parse_multi_chunk_dir(planes) {
+                let mut total = 0u64;
+                for &(rel_off, blen, chunk_rows) in &chunks {
+                    if rel_off + blen > planes.len() {
+                        return planes.len() as u64;
+                    }
+                    let mut sub_desc = *desc;
+                    sub_desc.m_rows = chunk_rows as u32;
+                    sub_desc.flags &= !DESC_FLAG_IS_MULTI_CHUNK_PLANES;
+                    sub_desc.planes_byte_len = blen as u64;
+                    let sub_s = &planes[rel_off..rel_off + blen];
+                    if let Some((b_off, _)) = self.query_v3_plane_b_split(&sub_desc, sub_s) {
+                        total = total.saturating_add(b_off as u64);
+                    } else {
+                        total = total.saturating_add(blen as u64);
+                    }
+                }
+                return total;
+            }
+        }
+        planes.len() as u64
+    }
+
+    /// Parse a multi-chunk `L3MC` directory on Vulkan from either host memory or a zero-copy
+    /// imported `HipDevice` DMA-BUF (`0` ROCm dependency, `0` bulk `Plane-A` D2H).
+    pub(super) fn parse_multi_chunk_dir_vk(
+        &self,
+        planes_ptr: *const c_void,
+        planes_len: usize,
+        planes_loc: PtrLocation,
+        vk: &VulkanBackend,
+    ) -> Result<Vec<(usize, usize, usize)>, String> {
+        if planes_len < 8 {
+            return Err("truncated multi-chunk planes header".to_string());
+        }
+        match planes_loc {
+            PtrLocation::Host => {
+                let s = unsafe { std::slice::from_raw_parts(planes_ptr as *const u8, planes_len) };
+                parse_multi_chunk_dir(s)
+            }
+            PtrLocation::HipDevice(dp) => {
+                let dma = vk.import_hip_device_ptr_fresh(dp as *const c_void, planes_len)?;
+                let mut hdr8 = [0u8; 8];
+                vk.read_dmabuf_slice(&dma, 0, &mut hdr8)?;
+                let magic = read_u32_le(&hdr8, 0);
+                if magic != LSI4_MULTI_CHUNK_MAGIC {
+                    return Err(format!("invalid MULTI_CHUNK_MAGIC 0x{:08x}", magic));
+                }
+                let num_chunks = read_u32_le(&hdr8, 1) as usize;
+                let dir_bytes = 8usize.saturating_add(num_chunks.saturating_mul(16));
+                if dir_bytes > planes_len {
+                    return Err("truncated device multi-chunk directory".to_string());
+                }
+                let mut dir_buf = vec![0u8; dir_bytes];
+                vk.read_dmabuf_slice(&dma, 0, &mut dir_buf)?;
+                parse_multi_chunk_dir(&dir_buf)
+            }
+            PtrLocation::Null => Err("null multi-chunk planes".to_string()),
+        }
+    }
+
+    /// Precompile a zero-parse `Lsi4LinearPlan` with an explicit host `Plane-B` tail buffer
+    /// (`[plane_b_base_off..orig_len)`) registered via `hipHostRegisterMapped` when active,
+    /// binding `planes_ptr` (`planes_u8[..plane_b_base_off]`) directly in place in GPU VRAM with
+    /// zero `Plane-A` device-to-host downloads and zero duplicate `row_err_buf` VRAM copies.
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_linear_plan_with_plane_b(
+        &self,
+        desc: &TensorRuntimeDesc,
+        planes_ptr: *const c_void,
+        planes_len: usize,
+        aux_opt: Option<&Lsi4AuxTensors>,
+        plane_b_tail_ptr: *const c_void,
+        plane_b_tail_len: usize,
+        plane_b_base_off: usize,
+        mem_flags: u32,
+        sibling_tag: u32,
+    ) -> Result<Lsi4LinearPlan, String> {
+        if plane_b_tail_ptr.is_null() || plane_b_tail_len == 0 {
+            return self.create_linear_plan(
+                desc,
+                planes_ptr,
+                planes_len,
+                aux_opt,
+                mem_flags,
+                sibling_tag,
+            );
+        }
+        let m = desc.m_rows as usize;
+        let k = desc.k_cols as usize;
+        if m == 0 || k == 0 || planes_ptr.is_null() || plane_b_base_off > planes_len {
+            return Err(
+                "invalid descriptor or Plane-B bounds in lsi4_linear_plan_create_with_plane_b"
+                    .to_string(),
+            );
+        }
+        let resolved_aux =
+            self.resolve_aux_bundle(desc, aux_opt, mem_flags, std::ptr::null_mut())?;
+        let planes_loc =
+            classify_ptr_safe_with_vk(planes_ptr, mem_flags, self.hip.as_ref(), self.vulkan.as_ref());
+        if matches!(planes_loc, PtrLocation::Null) {
+            return Err("null planes_ptr in lsi4_linear_plan_create_with_plane_b".to_string());
+        }
+        let plane_b_tail =
+            unsafe { std::slice::from_raw_parts(plane_b_tail_ptr as *const u8, plane_b_tail_len) };
+
+        let is_moe_proj_role = matches!(
+            desc.role,
+            r if r == TensorRole::MoeExpert3D as u8
+                || r == TensorRole::MoeRouterGate as u8
+        );
+        if self.active_backend == LSI4_BACKEND_HIP
+            && desc.num_experts <= 1
+            && (desc.flags & DESC_FLAG_IS_MULTI_CHUNK_PLANES) == 0
+            && desc.transform_kind == 0
+            && !is_moe_proj_role
+            && plane_b_base_off >= size_of::<V3PayloadHeader>() + size_of::<V3PlaneEntry>()
+            && (plane_b_base_off % 4) == 0
+        {
+            if let Some(hip) = self
+                .hip
+                .as_ref()
+                .filter(|h| hsaco_supports_prelim1_22_25(h) && h.has_v03_general_kernels())
+            {
+                let mask = self.effective_mask_for_desc(desc);
+                let bound_opt: Option<(*const c_void, Arc<V3HipPlan>)> = match planes_loc {
+                    PtrLocation::HipDevice(dp) => {
+                        let prefix_len = plane_b_base_off.min(512);
+                        let mut hdr_stack = [0u8; 512];
+                        hip.download_bytes_async(
+                            &mut hdr_stack[..prefix_len],
+                            dp as *const c_void,
+                            std::ptr::null_mut(),
+                        )?;
+                        hip.device_synchronize()?;
+                        let hdr: V3PayloadHeader = bytemuck::pod_read_unaligned(&hdr_stack[0..8]);
+                        let dir_vec;
+                        let dir_slice_opt: Option<&[u8]> =
+                            if hdr.block_size == 64 && hdr.num_planes > 0 && hdr.num_planes <= 256 {
+                                let dir_bytes = size_of::<V3PayloadHeader>()
+                                    + (hdr.num_planes as usize) * size_of::<V3PlaneEntry>();
+                                if dir_bytes <= prefix_len {
+                                    Some(&hdr_stack[..dir_bytes])
+                                } else if dir_bytes <= plane_b_base_off {
+                                    let mut dv = vec![0u8; dir_bytes];
+                                    hip.download_bytes_async(
+                                        &mut dv,
+                                        dp as *const c_void,
+                                        std::ptr::null_mut(),
+                                    )?;
+                                    hip.device_synchronize()?;
+                                    dir_vec = dv;
+                                    Some(&dir_vec)
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            };
+                        let mut dev_bound = None;
+                        if let Some(dir_slice) = dir_slice_opt {
+                            if let Some((init_entries, b_byte_len)) =
+                                Self::parse_v3_split_prefix_directory(
+                                    dir_slice,
+                                    plane_b_base_off,
+                                    plane_b_tail.len(),
+                                )
+                            {
+                                if let Some(meta_ent) = init_entries
+                                    .iter()
+                                    .find(|e| e.tier_id == PLANE_ID_GPU_EXEC_META)
+                                {
+                                    let m_off = meta_ent.offset_u32 as usize;
+                                    let m_len = meta_ent.byte_len_u32 as usize;
+                                    if m_off % 256 == 0
+                                        && m_len >= 256
+                                        && m_off.saturating_add(m_len) <= plane_b_base_off
+                                    {
+                                        let mut meta_bytes = vec![0u8; m_len];
+                                        hip.download_bytes_async(
+                                            &mut meta_bytes,
+                                            unsafe { (dp as *const c_void).byte_add(m_off) },
+                                            std::ptr::null_mut(),
+                                        )?;
+                                        hip.device_synchronize()?;
+                                        if let Ok((_, meta_hdr, mslice)) =
+                                            parse_gpu_exec_meta_slice(m_off, &meta_bytes)
+                                        {
+                                            let mapped_b = HipMappedHostBuffer::from_slice_mapped(
+                                                &hip.api_arc(),
+                                                &plane_b_tail[..b_byte_len],
+                                            )?;
+                                            if let ExecMetaBindOutcome::Bound(plan) = self
+                                                .try_bind_v3_hip_plan_from_exec_meta(
+                                                    desc,
+                                                    plane_b_base_off,
+                                                    dp as usize as u64,
+                                                    None,
+                                                    &init_entries,
+                                                    m_off,
+                                                    &meta_hdr,
+                                                    mslice,
+                                                    mask,
+                                                    &resolved_aux,
+                                                    hip,
+                                                    std::ptr::null_mut(),
+                                                    Some(SplitPlaneBSpec {
+                                                        mapped_buf: mapped_b,
+                                                        base_off: plane_b_base_off,
+                                                        byte_len: b_byte_len,
+                                                        host_slice: &plane_b_tail[..b_byte_len],
+                                                    }),
+                                                )?
+                                            {
+                                                dev_bound = Some((dp as *const c_void, plan));
+                                            }
+                                        }
+                                    }
+                                } else if let (Some(pa_ent), Some(renv_ent)) = (
+                                    init_entries.iter().find(|e| {
+                                        (e.plane_flags & PLANE_FLAG_SIDEBAND) == 0
+                                            && (e.plane_flags & PLANE_FLAG_PLANE_B) == 0
+                                            && (e.plane_flags & PLANE_FLAG_SWIZZLED_EV_OD) != 0
+                                    }),
+                                    init_entries
+                                        .iter()
+                                        .find(|e| e.tier_id == PLANE_TIER_ROW_ENVELOPE),
+                                ) {
+                                    let pa_off = pa_ent.offset_u32 as usize;
+                                    let re_off = renv_ent.offset_u32 as usize;
+                                    let re_len = renv_ent.byte_len_u32 as usize;
+                                    if pa_off.saturating_add(32) <= plane_b_base_off
+                                        && re_len >= m * 16
+                                        && re_off.saturating_add(re_len) <= plane_b_base_off
+                                    {
+                                        let mut swiz_hdr_bytes = [0u8; 32];
+                                        let mut renv_bytes = vec![0u8; re_len];
+                                        hip.download_bytes_async(
+                                            &mut swiz_hdr_bytes,
+                                            unsafe { (dp as *const c_void).byte_add(pa_off) },
+                                            std::ptr::null_mut(),
+                                        )?;
+                                        hip.download_bytes_async(
+                                            &mut renv_bytes,
+                                            unsafe { (dp as *const c_void).byte_add(re_off) },
+                                            std::ptr::null_mut(),
+                                        )?;
+                                        hip.device_synchronize()?;
+                                        let mapped_b = HipMappedHostBuffer::from_slice_mapped(
+                                            &hip.api_arc(),
+                                            &plane_b_tail[..b_byte_len],
+                                        )?;
+                                        if let Some(plan) = self
+                                            .try_bind_split_plane_b_without_exec_meta(
+                                                desc,
+                                                dp as usize as u64,
+                                                None,
+                                                &init_entries,
+                                                &swiz_hdr_bytes,
+                                                &renv_bytes,
+                                                &resolved_aux,
+                                                hip,
+                                                SplitPlaneBSpec {
+                                                    mapped_buf: mapped_b,
+                                                    base_off: plane_b_base_off,
+                                                    byte_len: b_byte_len,
+                                                    host_slice: &plane_b_tail[..b_byte_len],
+                                                },
+                                            )?
+                                        {
+                                            dev_bound = Some((dp as *const c_void, plan));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        dev_bound
+                    }
+                    PtrLocation::Host => {
+                        let host_prefix = unsafe {
+                            std::slice::from_raw_parts(planes_ptr as *const u8, plane_b_base_off)
+                        };
+                        let mut host_bound = None;
+                        if let Some((init_entries, b_byte_len)) =
+                            Self::parse_v3_split_prefix_directory(
+                                host_prefix,
+                                plane_b_base_off,
+                                plane_b_tail.len(),
+                            )
+                        {
+                            if let Ok(Some((m_off, meta_hdr, mslice))) =
+                                parse_gpu_exec_meta_from_payload(host_prefix)
+                            {
+                                let (wb, _) = HipBuffer::upload_raw(&hip.api_arc(), host_prefix)?;
+                                let arc_wb = Arc::new(wb);
+                                let p_dev = arc_wb.as_raw_ptr() as *const c_void;
+                                let mapped_b = HipMappedHostBuffer::from_slice_mapped(
+                                    &hip.api_arc(),
+                                    &plane_b_tail[..b_byte_len],
+                                )?;
+                                if let ExecMetaBindOutcome::Bound(plan) = self
+                                    .try_bind_v3_hip_plan_from_exec_meta(
+                                        desc,
+                                        plane_b_base_off,
+                                        p_dev as usize as u64,
+                                        Some(arc_wb),
+                                        &init_entries,
+                                        m_off,
+                                        &meta_hdr,
+                                        mslice,
+                                        mask,
+                                        &resolved_aux,
+                                        hip,
+                                        std::ptr::null_mut(),
+                                        Some(SplitPlaneBSpec {
+                                            mapped_buf: mapped_b,
+                                            base_off: plane_b_base_off,
+                                            byte_len: b_byte_len,
+                                            host_slice: &plane_b_tail[..b_byte_len],
+                                        }),
+                                    )?
+                                {
+                                    host_bound = Some((p_dev, plan));
+                                }
+                            } else if let (Some(pa_ent), Some(renv_ent)) = (
+                                init_entries.iter().find(|e| {
+                                    (e.plane_flags & PLANE_FLAG_SIDEBAND) == 0
+                                        && (e.plane_flags & PLANE_FLAG_PLANE_B) == 0
+                                        && (e.plane_flags & PLANE_FLAG_SWIZZLED_EV_OD) != 0
+                                }),
+                                init_entries
+                                    .iter()
+                                    .find(|e| e.tier_id == PLANE_TIER_ROW_ENVELOPE),
+                            ) {
+                                let pa_off = pa_ent.offset_u32 as usize;
+                                let re_off = renv_ent.offset_u32 as usize;
+                                let re_len = renv_ent.byte_len_u32 as usize;
+                                if pa_off.saturating_add(32) <= host_prefix.len()
+                                    && re_len >= m * 16
+                                    && re_off.saturating_add(re_len) <= host_prefix.len()
+                                {
+                                    let mut swiz_hdr_bytes = [0u8; 32];
+                                    swiz_hdr_bytes
+                                        .copy_from_slice(&host_prefix[pa_off..pa_off + 32]);
+                                    let (wb, _) =
+                                        HipBuffer::upload_raw(&hip.api_arc(), host_prefix)?;
+                                    let arc_wb = Arc::new(wb);
+                                    let p_dev = arc_wb.as_raw_ptr() as *const c_void;
+                                    let mapped_b = HipMappedHostBuffer::from_slice_mapped(
+                                        &hip.api_arc(),
+                                        &plane_b_tail[..b_byte_len],
+                                    )?;
+                                    if let Some(plan) = self
+                                        .try_bind_split_plane_b_without_exec_meta(
+                                            desc,
+                                            p_dev as usize as u64,
+                                            Some(arc_wb),
+                                            &init_entries,
+                                            &swiz_hdr_bytes,
+                                            &host_prefix[re_off..re_off + re_len],
+                                            &resolved_aux,
+                                            hip,
+                                            SplitPlaneBSpec {
+                                                mapped_buf: mapped_b,
+                                                base_off: plane_b_base_off,
+                                                byte_len: b_byte_len,
+                                                host_slice: &plane_b_tail[..b_byte_len],
+                                            },
+                                        )?
+                                    {
+                                        host_bound = Some((p_dev, plan));
+                                    }
+                                }
+                            }
+                        }
+                        host_bound
+                    }
+                    PtrLocation::Null => None,
+                };
+
+                if let Some((p_dev, v3_plan)) = bound_opt {
+                    if v3_plan.row_err_buf.is_some()
+                        && v3_plan.has_plane_b
+                        && v3_plan.csr_ro_buf.is_none()
+                        && (!v3_plan.funnel_b_is_lpb7 || v3_plan.can_run_funnel_mc)
+                    {
+                        if hip.has_rdna4_n1_funnel() {
+                            hip.with_stream_workspace(std::ptr::null_mut(), |ws| {
+                                ws.ensure_funnel_n1_wg_ws(hip, std::ptr::null_mut())
+                                    .map(|_| ())
+                            })?;
+                        }
+                        let (mut bias_dev, mut bias_dtype, keep_bias) = match resolved_aux.bias_loc
+                        {
+                            PtrLocation::HipDevice(dp) => {
+                                (dp as *const c_void, resolved_aux.bias_dtype, None)
+                            }
+                            PtrLocation::Host => {
+                                let s = unsafe {
+                                    std::slice::from_raw_parts(
+                                        resolved_aux.bias_ptr as *const u8,
+                                        resolved_aux.bias_len_bytes,
+                                    )
+                                };
+                                let (b, _) = HipBuffer::upload_raw(&hip.api_arc(), s)?;
+                                let p = b.as_raw_ptr() as *const c_void;
+                                (p, resolved_aux.bias_dtype, Some(b))
+                            }
+                            PtrLocation::Null => (std::ptr::null(), 0, None),
+                        };
+                        if bias_dev.is_null() {
+                            if let Some(ref eb) = v3_plan.emb_bias_buf {
+                                bias_dev = eb.as_raw_ptr() as *const c_void;
+                                bias_dtype = v3_plan.emb_bias_dtype;
+                            }
+                        }
+                        return Ok(Lsi4LinearPlan {
+                            desc: *desc,
+                            planes_ptr,
+                            planes_len,
+                            aux_copy: aux_opt.copied(),
+                            resolved_aux,
+                            host_funnel: None,
+                            mem_flags,
+                            sibling_tag,
+                            fast: PrecompiledLinearFast::ExactFunnelHip {
+                                chunks: vec![(0, m, p_dev, None, v3_plan)],
+                                bias_dev,
+                                bias_dtype,
+                                m_total: m,
+                                k,
+                                _keep_bias: keep_bias,
+                            },
+                            hip_api: Some(hip.api_arc()),
+                            gpu_launched: std::sync::atomic::AtomicBool::new(false),
+                            _keepalive: None,
+                            _resident_guards: hip
+                                .acquire_resident_weight_region(
+                                    p_dev as usize as u64,
+                                    plane_b_base_off,
+                                )
+                                .into_iter()
+                                .collect(),
+                        });
+                    }
+                }
+            }
+        }
+
+        if self.active_backend == LSI4_BACKEND_VULKAN
+            && desc.num_experts <= 1
+            && (desc.flags & DESC_FLAG_IS_MULTI_CHUNK_PLANES) == 0
+            && !matches!(
+                desc.role,
+                r if r == TensorRole::MoeExpert3D as u8
+                    || r == TensorRole::MoeRouterGate as u8
+            )
+            && plane_b_base_off >= size_of::<V3PayloadHeader>() + size_of::<V3PlaneEntry>()
+            && (plane_b_base_off % 4) == 0
+        {
+            if let Some(vk) = self.vulkan.as_ref().filter(|v| v.has_v03_linear_shaders()) {
+                if desc.transform_kind == 0 {
+                    if let Some(vk_funnel) = self.try_build_vulkan_funnel_plan_split(
+                        desc,
+                        planes_ptr,
+                        plane_b_base_off,
+                        planes_loc,
+                        plane_b_tail,
+                        &resolved_aux,
+                        vk,
+                    )? {
+                        return Ok(Lsi4LinearPlan {
+                            desc: *desc,
+                            planes_ptr,
+                            planes_len,
+                            aux_copy: aux_opt.copied(),
+                            resolved_aux,
+                            host_funnel: None,
+                            mem_flags,
+                            sibling_tag,
+                            fast: PrecompiledLinearFast::ExactFunnelVulkan(Arc::new(vk_funnel)),
+                            hip_api: self.hip.as_ref().map(|h| h.api_arc()),
+                            gpu_launched: std::sync::atomic::AtomicBool::new(false),
+                            _keepalive: None,
+                            _resident_guards: Vec::new(),
+                        });
+                    }
+                }
+                if let Some(vk_lin) = self.try_build_vulkan_linear_plan_ex(
+                    desc,
+                    planes_ptr,
+                    plane_b_base_off,
+                    planes_loc,
+                    Some((plane_b_tail, plane_b_base_off)),
+                    &resolved_aux,
+                    sibling_tag,
+                    vk,
+                )? {
+                    return Ok(Lsi4LinearPlan {
+                        desc: *desc,
+                        planes_ptr,
+                        planes_len,
+                        aux_copy: aux_opt.copied(),
+                        resolved_aux,
+                        host_funnel: None,
+                        mem_flags,
+                        sibling_tag,
+                        fast: PrecompiledLinearFast::VulkanLinear(Arc::new(vk_lin)),
+                        hip_api: self.hip.as_ref().map(|h| h.api_arc()),
+                        gpu_launched: std::sync::atomic::AtomicBool::new(false),
+                        _keepalive: None,
+                        _resident_guards: Vec::new(),
+                    });
+                }
+            }
+        }
+
+        if matches!(planes_loc, PtrLocation::HipDevice(_)) {
+            return Err(
+                "lsi4_linear_plan_create_with_plane_b refuses bulk Plane-A D2H download on VRAM planes_ptr; \
+                 payload must satisfy physical-tail V3TailPartition on an active RDNA 4 HIP or Vulkan 1.3+ backend"
+                    .to_string(),
+            );
+        }
+
+        let host_prefix =
+            unsafe { std::slice::from_raw_parts(planes_ptr as *const u8, plane_b_base_off) };
+        let mut full_planes = Vec::with_capacity(plane_b_base_off + plane_b_tail_len);
+        full_planes.extend_from_slice(host_prefix);
+        full_planes.extend_from_slice(plane_b_tail);
+        let full_keep = Arc::new(full_planes);
+        let mut full_desc = *desc;
+        full_desc.planes_byte_len = full_keep.len() as u64;
+        let mut plan = self.create_linear_plan(
+            &full_desc,
+            full_keep.as_ptr() as *const c_void,
+            full_keep.len(),
+            aux_opt,
+            crate::common::gpu_abi_layout::LSI4_MEM_ALL_HOST,
+            sibling_tag,
+        )?;
+        plan._keepalive = Some(full_keep);
+        Ok(plan)
+    }
+
+    /// Precompile a zero-parse `Lsi4EmbedPlan` for repeated per-step `exec_embed_plan` dispatches.
+    ///
+    /// Resolves companion scales once at load time and pre-binds compressed `V3HipPlan` or raw
+    /// passthrough device buffers so steady-state token gathering performs zero header parsing,
+    /// zero companion resolution, zero `hipPointerGetAttributes` calls, zero `hipMalloc` calls,
+    /// and zero host synchronizations.
+    ///
+    /// Used by: `lsi4_embed_plan_create`, `Lsi4ModelHandle`, and Rust integration tests.
+    /// Calls: `resolve_aux_bundle`, `classify_ptr_safe`, `try_unwrap_direct_passthrough`,
+    /// `try_get_or_build_v3_hip_plan`, `parse_multi_chunk_dir_any_loc`.
+    pub fn create_embed_plan(
+        &self,
+        desc: &TensorRuntimeDesc,
+        planes_ptr: *const c_void,
+        planes_len: usize,
+        aux_opt: Option<&Lsi4AuxTensors>,
+        mem_flags: u32,
+    ) -> Result<Lsi4EmbedPlan, String> {
+        let v_rows = desc.m_rows as usize;
+        let k = desc.k_cols as usize;
+        if v_rows == 0 || k == 0 || planes_ptr.is_null() {
+            return Err(
+                "invalid descriptor or null planes_ptr in lsi4_embed_plan_create".to_string(),
+            );
+        }
+
+        let resolved_aux =
+            self.resolve_aux_bundle(desc, aux_opt, mem_flags, std::ptr::null_mut())?;
+        let hip_ref = self.hip.as_ref();
+        let planes_loc =
+            classify_ptr_safe_with_vk(planes_ptr, mem_flags, hip_ref, self.vulkan.as_ref());
+        let hip_api = hip_ref.map(|h| h.api_arc());
+
+        let mut fast = PrecompiledEmbedFast::Fallback;
+        if self.active_backend == LSI4_BACKEND_HIP
+            && k >= 64
+            && (k % 64) == 0
+            && !resolved_aux.gptq_k_major
+        {
+            if let Some(hip) = hip_ref {
+                if hip.has_matrix_core_kernels() {
+                    let aux = &resolved_aux;
+                    if (desc.flags & DESC_FLAG_IS_MULTI_CHUNK_PLANES) == 0 {
+                        let passthrough_unwrapped = self.try_unwrap_direct_passthrough(
+                            desc,
+                            planes_ptr,
+                            planes_len,
+                            planes_loc,
+                            false,
+                            Some(hip),
+                            std::ptr::null_mut(),
+                        )?;
+                        if let Some((raw_ptr, raw_len, raw_loc)) = passthrough_unwrapped {
+                            if desc.transform_kind == 0
+                                && aux.scale_ptr.is_null()
+                                && aux.qzeros_ptr.is_null()
+                                && aux.g_idx_ptr.is_null()
+                            {
+                                let mut keep_w: Option<HipBuffer<u8>> = None;
+                                let raw_dev: *const c_void = match raw_loc {
+                                    PtrLocation::HipDevice(dp) => dp as *const c_void,
+                                    PtrLocation::Host
+                                        if (raw_len as u64) <= (self.vram_budget_bytes / 2) =>
+                                    {
+                                        let s = unsafe {
+                                            std::slice::from_raw_parts(
+                                                raw_ptr as *const u8,
+                                                raw_len,
+                                            )
+                                        };
+                                        let (wb, _) = HipBuffer::upload_raw(&hip.api_arc(), s)?;
+                                        let p = wb.as_raw_ptr() as *const c_void;
+                                        keep_w = Some(wb);
+                                        p
+                                    }
+                                    _ => std::ptr::null(),
+                                };
+                                if !raw_dev.is_null() {
+                                    fast = PrecompiledEmbedFast::RawPassthroughHip {
+                                        raw_dev,
+                                        v_rows: v_rows as u32,
+                                        k: k as u32,
+                                        native_dtype: desc.native_dtype,
+                                        sign_seed_u64: desc.sign_seed_u64,
+                                        tensor_scale_s2: aux.tensor_scale_s2,
+                                        post_scale_f32: aux.post_scale_f32,
+                                        _keep_w: keep_w,
+                                    };
+                                }
+                            }
+                        } else if let Some(plan) = self.try_get_or_build_v3_hip_plan_inner(
+                            desc,
+                            planes_ptr,
+                            planes_len,
+                            planes_loc,
+                            aux,
+                            hip,
+                            std::ptr::null_mut(),
+                            true,
+                        )? {
+                            if plan.can_run_embed_gpu {
+                                let mut keep_w: Option<HipBuffer<u8>> = None;
+                                let p_dev: *const c_void =
+                                    if let Some(ref b) = plan.resident_planes_buf {
+                                        b.as_raw_ptr() as *const c_void
+                                    } else {
+                                        match planes_loc {
+                                            PtrLocation::HipDevice(dp) => dp as *const c_void,
+                                            PtrLocation::Host => {
+                                                if (planes_len as u64)
+                                                    <= (self.vram_budget_bytes / 2)
+                                                {
+                                                    let s = unsafe {
+                                                        std::slice::from_raw_parts(
+                                                            planes_ptr as *const u8,
+                                                            planes_len,
+                                                        )
+                                                    };
+                                                    let (wb, _) =
+                                                        HipBuffer::upload_raw(&hip.api_arc(), s)?;
+                                                    let p = wb.as_raw_ptr() as *const c_void;
+                                                    keep_w = Some(wb);
+                                                    p
+                                                } else {
+                                                    std::ptr::null()
+                                                }
+                                            }
+                                            PtrLocation::Null => std::ptr::null(),
+                                        }
+                                    };
+                                if !p_dev.is_null() {
+                                    let sm_dev = plan
+                                        .sign_mask_buf
+                                        .as_ref()
+                                        .map(|b| b.as_raw_ptr() as *const c_void)
+                                        .unwrap_or(std::ptr::null());
+                                    let plan_desc_dev =
+                                        plan.plan_desc_buf.as_raw_ptr() as *const c_void;
+                                    fast = PrecompiledEmbedFast::V3CompressedSingleHip {
+                                        planes_dev: p_dev,
+                                        plan_desc_dev,
+                                        sign_mask_dev: sm_dev,
+                                        v_rows: v_rows as u32,
+                                        k: k as u32,
+                                        native_dtype: desc.native_dtype,
+                                        sign_seed_u64: desc.sign_seed_u64,
+                                        tensor_scale_s2: aux.tensor_scale_s2,
+                                        post_scale_f32: aux.post_scale_f32,
+                                        _keep_v3: plan,
+                                        _keep_w: keep_w,
+                                    };
+                                }
+                            }
+                        }
+                    } else if (planes_len as u64) <= (self.vram_budget_bytes / 2) {
+                        if let Ok(chunks) = self.parse_multi_chunk_dir_any_loc(
+                            planes_ptr,
+                            planes_len,
+                            planes_loc,
+                            hip,
+                            std::ptr::null_mut(),
+                        ) {
+                            let mut chunk_items: Vec<(
+                                usize,
+                                usize,
+                                *const c_void,
+                                Option<HipBuffer<u8>>,
+                                Arc<V3HipPlan>,
+                            )> = Vec::with_capacity(chunks.len());
+                            let mut row_cursor = 0usize;
+                            let mut all_ok = !chunks.is_empty();
+                            for (rel_off, blen, chunk_rows) in chunks {
+                                if chunk_rows == 0
+                                    || row_cursor + chunk_rows > v_rows
+                                    || rel_off + blen > planes_len
+                                {
+                                    all_ok = false;
+                                    break;
+                                }
+                                let Some(sub_aux) =
+                                    slice_aux_for_row_chunk(aux, row_cursor, chunk_rows, k)
+                                else {
+                                    all_ok = false;
+                                    break;
+                                };
+                                let mut sub_desc = *desc;
+                                sub_desc.m_rows = chunk_rows as u32;
+                                sub_desc.flags &= !DESC_FLAG_IS_MULTI_CHUNK_PLANES;
+                                sub_desc.planes_byte_len = blen as u64;
+                                let (sub_ptr, sub_loc) =
+                                    offset_ptr_loc(planes_ptr, planes_loc, rel_off);
+                                let Some(plan) = self.try_get_or_build_v3_hip_plan_inner(
+                                    &sub_desc,
+                                    sub_ptr,
+                                    blen,
+                                    sub_loc,
+                                    &sub_aux,
+                                    hip,
+                                    std::ptr::null_mut(),
+                                    true,
+                                )?
+                                else {
+                                    all_ok = false;
+                                    break;
+                                };
+                                if !plan.can_run_embed_gpu {
+                                    all_ok = false;
+                                    break;
+                                }
+                                let (dev_p, keep_c) =
+                                    if let Some(ref b) = plan.resident_planes_buf {
+                                        (b.as_raw_ptr() as *const c_void, None)
+                                    } else {
+                                        match sub_loc {
+                                            PtrLocation::HipDevice(dp) => {
+                                                (dp as *const c_void, None)
+                                            }
+                                            PtrLocation::Host => {
+                                                let s = unsafe {
+                                                    std::slice::from_raw_parts(
+                                                        sub_ptr as *const u8,
+                                                        blen,
+                                                    )
+                                                };
+                                                let (wb, _) =
+                                                    HipBuffer::upload_raw(&hip.api_arc(), s)?;
+                                                let p = wb.as_raw_ptr() as *const c_void;
+                                                (p, Some(wb))
+                                            }
+                                            PtrLocation::Null => {
+                                                all_ok = false;
+                                                break;
+                                            }
+                                        }
+                                    };
+                                chunk_items.push((row_cursor, chunk_rows, dev_p, keep_c, plan));
+                                row_cursor += chunk_rows;
+                            }
+                            if all_ok && row_cursor == v_rows {
+                                fast = PrecompiledEmbedFast::V3CompressedMultiChunkHip {
+                                    chunks: chunk_items,
+                                    k,
+                                    native_dtype: desc.native_dtype,
+                                    sign_seed_u64: desc.sign_seed_u64,
+                                    tensor_scale_s2: aux.tensor_scale_s2,
+                                    post_scale_f32: aux.post_scale_f32,
+                                };
+                            }
+                        }
+                    }
+                }
+            }
+        } else if self.active_backend == LSI4_BACKEND_VULKAN && !resolved_aux.gptq_k_major {
+            if let Some(vk) = self.vulkan.as_ref().filter(|v| v.has_v03_linear_shaders()) {
+                if (desc.flags & DESC_FLAG_IS_MULTI_CHUNK_PLANES) == 0 {
+                    if let Some(vk_embed) = self.try_build_vulkan_embed_plan(
+                        desc,
+                        planes_ptr,
+                        planes_len,
+                        planes_loc,
+                        &resolved_aux,
+                        vk,
+                    )? {
+                        fast = PrecompiledEmbedFast::VulkanEmbed(Arc::new(vk_embed));
+                    }
+                } else if let Ok(chunks) =
+                    self.parse_multi_chunk_dir_vk(planes_ptr, planes_len, planes_loc, vk)
+                {
+                    let mut chunk_items: Vec<(u32, Arc<VulkanEmbedPlan>)> =
+                        Vec::with_capacity(chunks.len());
+                    let mut row_cursor = 0usize;
+                    let mut all_ok = !chunks.is_empty();
+                    for &(rel_off, blen, chunk_rows) in &chunks {
+                        if chunk_rows == 0
+                            || row_cursor + chunk_rows > v_rows
+                            || rel_off + blen > planes_len
+                        {
+                            all_ok = false;
+                            break;
+                        }
+                        let Some(sub_aux) =
+                            slice_aux_for_row_chunk(&resolved_aux, row_cursor, chunk_rows, k)
+                        else {
+                            all_ok = false;
+                            break;
+                        };
+                        let mut sub_desc = *desc;
+                        sub_desc.m_rows = chunk_rows as u32;
+                        sub_desc.flags &= !DESC_FLAG_IS_MULTI_CHUNK_PLANES;
+                        sub_desc.planes_byte_len = blen as u64;
+                        let (sub_ptr, sub_loc) = offset_ptr_loc(planes_ptr, planes_loc, rel_off);
+                        if matches!(sub_loc, PtrLocation::Host) && sub_desc.sign_seed_u64 == 0 {
+                            let s =
+                                unsafe { std::slice::from_raw_parts(sub_ptr as *const u8, blen) };
+                            sub_desc.sign_seed_u64 =
+                                effective_v3_sign_seed(desc.sign_seed_u64, s);
+                        }
+                        let Some(vk_embed) = self.try_build_vulkan_embed_plan(
+                            &sub_desc,
+                            sub_ptr,
+                            blen,
+                            sub_loc,
+                            &sub_aux,
+                            vk,
+                        )?
+                        else {
+                            all_ok = false;
+                            break;
+                        };
+                        chunk_items.push((row_cursor as u32, Arc::new(vk_embed)));
+                        row_cursor += chunk_rows;
+                    }
+                    if all_ok && row_cursor == v_rows {
+                        let exec_ring = vk.create_command_graph_ring(8)?;
+                        fast = PrecompiledEmbedFast::VulkanMultiChunkEmbed(Arc::new(
+                            VulkanMultiChunkEmbedPlan {
+                                exec_ring: Mutex::new(exec_ring),
+                                captured_nodes: Mutex::new(Vec::new()),
+                                chunks: chunk_items,
+                                total_v_rows: v_rows as u32,
+                                k: k as u32,
+                                _dmabuf_cache_guard: ClearDmabufCacheOnDrop(vk.dmabuf_cache_arc()),
+                            },
+                        ));
+                    }
+                }
+            }
+        }
+
+        Ok(Lsi4EmbedPlan {
+            desc: *desc,
+            planes_ptr,
+            planes_len,
+            aux_copy: aux_opt.copied(),
+            resolved_aux,
+            mem_flags,
+            fast,
+            hip_api,
+            gpu_launched: std::sync::atomic::AtomicBool::new(false),
+            _keepalive: None,
+        })
+    }
+
+    /// Precompile a zero-parse `VulkanFunnelPlan` from a split `[planes_prefix | plane_b_tail]`
+    /// two-plane `subfmt 7` + `LPB7` `ExactFunnel` payload with **`0` bulk `Plane-A` D2H downloads**
+    /// and `Plane-B` bound strictly in `VulkanMappedHostBuffer` (`0` VRAM copies).
+    #[allow(clippy::too_many_arguments)]
+    fn try_build_vulkan_funnel_plan_split(
+        &self,
+        desc: &TensorRuntimeDesc,
+        planes_ptr: *const c_void,
+        plane_b_base_off: usize,
+        planes_loc: PtrLocation,
+        plane_b_tail: &[u8],
+        aux: &ResolvedAux,
+        vk: &VulkanBackend,
+    ) -> Result<Option<VulkanFunnelPlan>, String> {
+        let m = desc.m_rows as usize;
+        let k = desc.k_cols as usize;
+        let d = desc.native_dtype;
+        if m == 0
+            || k == 0
+            || !matches!(
+                d,
+                LSI4_DTYPE_BF16
+                    | LSI4_DTYPE_F16
+                    | LSI4_DTYPE_F32
+                    | LSI4_DTYPE_F64
+                    | LSI4_DTYPE_F8_E4M3
+                    | LSI4_DTYPE_F8_E5M2
+            )
+            || aux.gptq_k_major
+            || !aux.qzeros_ptr.is_null()
+            || !(aux.post_scale_f32 > 0.0
+                && aux.post_scale_f32.is_finite()
+                && aux.tensor_scale_s2.is_finite()
+                && aux.tensor_scale_s2 != 0.0)
+        {
+            return Ok(None);
+        }
+
+        // Step 1: Acquire prefix backing (zero-copy DMA-BUF on HipDevice or single upload on Host)
+        // and read ONLY the small directory + SwizzledTilePlaneHeader + ExecMeta / RowEnvelope.
+        let mut planes_buf: Option<VulkanDeviceBuffer> = None;
+        let mut planes_dmabuf: Option<Arc<VulkanImportedDmabuf>> = None;
+        let dir_bytes_vec: Vec<u8>;
+        match planes_loc {
+            PtrLocation::HipDevice(dp) => {
+                let dma = vk.import_hip_device_ptr_fresh(dp, plane_b_base_off)?;
+                let prefix_len = plane_b_base_off.min(512);
+                let mut hdr_stack = [0u8; 512];
+                vk.read_dmabuf_slice(&dma, 0, &mut hdr_stack[..prefix_len])?;
+                let hdr: V3PayloadHeader = bytemuck::pod_read_unaligned(&hdr_stack[0..8]);
+                if hdr.block_size != 64 || hdr.num_planes == 0 || hdr.num_planes > 256 {
+                    return Ok(None);
+                }
+                let dir_bytes = size_of::<V3PayloadHeader>()
+                    + (hdr.num_planes as usize) * size_of::<V3PlaneEntry>();
+                if dir_bytes > plane_b_base_off {
+                    return Ok(None);
+                }
+                if dir_bytes <= prefix_len {
+                    dir_bytes_vec = hdr_stack[..dir_bytes].to_vec();
+                } else {
+                    let mut dv = vec![0u8; dir_bytes];
+                    vk.read_dmabuf_slice(&dma, 0, &mut dv)?;
+                    dir_bytes_vec = dv;
+                }
+                planes_dmabuf = Some(dma);
+            }
+            PtrLocation::Host => {
+                let host_prefix = unsafe {
+                    std::slice::from_raw_parts(planes_ptr as *const u8, plane_b_base_off)
+                };
+                if host_prefix.len() < size_of::<V3PayloadHeader>() {
+                    return Ok(None);
+                }
+                let hdr: V3PayloadHeader = bytemuck::pod_read_unaligned(&host_prefix[0..8]);
+                if hdr.block_size != 64 || hdr.num_planes == 0 || hdr.num_planes > 256 {
+                    return Ok(None);
+                }
+                let dir_bytes = size_of::<V3PayloadHeader>()
+                    + (hdr.num_planes as usize) * size_of::<V3PlaneEntry>();
+                if dir_bytes > plane_b_base_off {
+                    return Ok(None);
+                }
+                dir_bytes_vec = host_prefix[..dir_bytes].to_vec();
+                planes_buf = Some(vk.create_ro_bytes_padded("vk_funnel_planes_a", host_prefix)?);
+            }
+            PtrLocation::Null => return Ok(None),
+        }
+
+        let Some((init_entries, b_byte_len)) = Self::parse_v3_split_prefix_directory(
+            &dir_bytes_vec,
+            plane_b_base_off,
+            plane_b_tail.len(),
+        ) else {
+            return Ok(None);
+        };
+        if init_entries
+            .iter()
+            .any(|e| (e.plane_flags & PLANE_FLAG_CSR_PATCH) != 0 || (e.plane_flags & PLANE_FLAG_H64) != 0)
+        {
+            return Ok(None);
+        }
+        let a_entries: Vec<&V3PlaneEntry> = init_entries
+            .iter()
+            .filter(|e| {
+                (e.plane_flags & PLANE_FLAG_SIDEBAND) == 0
+                    && (e.plane_flags & PLANE_FLAG_PLANE_B) == 0
+                    && (e.plane_flags & PLANE_FLAG_SWIZZLED_EV_OD) != 0
+            })
+            .collect();
+        let b_entries: Vec<&V3PlaneEntry> = init_entries
+            .iter()
+            .filter(|e| (e.plane_flags & PLANE_FLAG_PLANE_B) != 0)
+            .collect();
+        if a_entries.len() != 1
+            || b_entries.len() != 1
+            || (b_entries[0].plane_flags & PLANE_FLAG_INDEXED_BLOCKS) != 0
+        {
+            return Ok(None);
+        }
+        let pa_ent = a_entries[0];
+        let pb_ent = b_entries[0];
+        let Some(pb_rel) = (pb_ent.offset_u32 as usize).checked_sub(plane_b_base_off) else {
+            return Ok(None);
+        };
+        if pb_ent.encoding != ENC_SPLIT3_BF16
+            || (pb_ent.byte_len_u32 as usize) < 16
+            || pb_rel + 16 > b_byte_len
+            || !is_subfmt7_split3_plane_b(&plane_b_tail[pb_rel..])
+        {
+            return Ok(None);
+        }
+
+        // Helper to read small metadata slices from prefix without ever downloading bulk Plane-A.
+        let read_prefix_meta = |off: usize, len: usize| -> Result<Vec<u8>, String> {
+            let end = off
+                .checked_add(len)
+                .ok_or_else(|| "prefix metadata offset overflow".to_string())?;
+            if end > plane_b_base_off {
+                return Err("prefix metadata slice exceeds plane_b_base_off".to_string());
+            }
+            if let Some(ref dma) = planes_dmabuf {
+                let mut out = vec![0u8; len];
+                vk.read_dmabuf_slice(dma, off, &mut out)?;
+                Ok(out)
+            } else {
+                let host_prefix = unsafe {
+                    std::slice::from_raw_parts(planes_ptr as *const u8, plane_b_base_off)
+                };
+                Ok(host_prefix[off..end].to_vec())
+            }
+        };
+
+        let swiz_hdr_bytes = read_prefix_meta(pa_ent.offset_u32 as usize, 32)?;
+        let shdr: SwizzledTilePlaneHeader = bytemuck::pod_read_unaligned(&swiz_hdr_bytes[..32]);
+        let expected_tiles = m.div_ceil(16) * k.div_ceil(64);
+        let mask = self.effective_mask_for_desc(desc);
+        if shdr.magic != V3_TILE_PLANE_MAGIC
+            || !is_vulkan_lpb7_plane_a_subfmt(shdr.subfmt)
+            || !swizzled_subfmt_allowed_under_mask(shdr.subfmt, pa_ent.elem_dtype, mask)
+            || shdr.idx_offset != 0
+            || (shdr.tile_count as usize) != expected_tiles
+        {
+            return Ok(None);
+        }
+
+        // Step 2: Resolve certified `row_err[M]` (preferring in-place GPU ExecMeta when unscaled
+        // and aligned -> 0 duplicate VRAM copies; otherwise compute from ExecMeta or RowEnvelope).
+        let needs_row_err_scaling =
+            !aux.scale_ptr.is_null() || (aux.tensor_scale_s2_f64 - 1.0).abs() > 0.0;
+        let min_ssbo_align = vk.caps().min_storage_buffer_offset_alignment.max(4);
+        let base_planes_off = planes_dmabuf.as_ref().map(|d| d.byte_offset()).unwrap_or(0);
+
+        let mut row_err_buf: Option<VulkanDeviceBuffer> = None;
+        let mut row_err_in_planes_off: Option<u64> = None;
+
+        if let Some(meta_ent) = init_entries.iter().find(|e| e.tier_id == PLANE_ID_GPU_EXEC_META) {
+            let m_off = meta_ent.offset_u32 as usize;
+            let m_len = meta_ent.byte_len_u32 as usize;
+            if m_off % 256 == 0 && m_len >= 256 && m_off.saturating_add(m_len) <= plane_b_base_off {
+                let meta_hdr_bytes = read_prefix_meta(m_off, size_of::<Lsi4GpuExecMeta>())?;
+                let meta_hdr: Lsi4GpuExecMeta = bytemuck::pod_read_unaligned(&meta_hdr_bytes);
+                let re_rel = meta_hdr.row_err_off_u32 as usize;
+                let re_cnt = meta_hdr.row_err_count_u32 as usize;
+                if re_rel != 0 && re_cnt >= m && re_rel.saturating_add(m * 4) <= m_len {
+                    let abs_re_off = (m_off + re_rel) as u64;
+                    if !needs_row_err_scaling && ((base_planes_off + abs_re_off) % min_ssbo_align) == 0 {
+                        row_err_in_planes_off = Some(abs_re_off);
+                    } else {
+                        let raw_re = read_prefix_meta(m_off + re_rel, m * 4)?;
+                        let aux_comp = if needs_row_err_scaling {
+                            Some(AuxCompanionHost::load_with_vk(
+                                aux,
+                                k,
+                                self.hip.as_ref(),
+                                Some(vk),
+                                std::ptr::null_mut(),
+                            )?)
+                        } else {
+                            None
+                        };
+                        let mut re_f32 = vec![0.0f32; m];
+                        for (r, slot) in re_f32.iter_mut().enumerate() {
+                            let base_err = read_f32_le(&raw_re, r).max(0.0) as f64;
+                            let max_sc = match aux_comp.as_ref() {
+                                Some(ac) => match aux.scale_mode {
+                                    COMP_SCALE_PER_ROW => ac.scale_at(r, 0, m, k).abs(),
+                                    _ => aux.tensor_scale_s2_f64.abs(),
+                                },
+                                None => 1.0,
+                            };
+                            let prod = base_err * max_sc;
+                            *slot = if prod == 0.0 {
+                                0.0
+                            } else {
+                                ((prod as f32).max(0.0)).next_up()
+                            };
+                        }
+                        row_err_buf = Some(vk.create_ro_bytes_padded(
+                            "vk_funnel_row_err",
+                            bytemuck::cast_slice(&re_f32),
+                        )?);
+                    }
+                }
+            }
+        }
+        if row_err_buf.is_none() && row_err_in_planes_off.is_none() {
+            let Some(renv_ent) = init_entries.iter().find(|e| e.tier_id == PLANE_TIER_ROW_ENVELOPE)
+            else {
+                return Ok(None);
+            };
+            let re_off = renv_ent.offset_u32 as usize;
+            let re_len = renv_ent.byte_len_u32 as usize;
+            if re_len < m * 16 || re_off.saturating_add(re_len) > plane_b_base_off {
+                return Ok(None);
+            }
+            let renv_bytes = read_prefix_meta(re_off, m * 16)?;
+            let aux_comp = if needs_row_err_scaling {
+                Some(AuxCompanionHost::load_with_vk(
+                    aux,
+                    k,
+                    self.hip.as_ref(),
+                    Some(vk),
+                    std::ptr::null_mut(),
+                )?)
+            } else {
+                None
+            };
+            let mut re_f32 = vec![0.0f32; m];
+            for (r, slot) in re_f32.iter_mut().enumerate() {
+                let res_sq = read_f32_le(&renv_bytes, r * 4 + 3).max(0.0) as f64;
+                if res_sq == 0.0 {
+                    *slot = 0.0;
+                    continue;
+                }
+                let max_sc = match aux_comp.as_ref() {
+                    Some(ac) => match aux.scale_mode {
+                        COMP_SCALE_PER_ROW => ac.scale_at(r, 0, m, k).abs(),
+                        _ => aux.tensor_scale_s2_f64.abs(),
+                    },
+                    None => 1.0,
+                };
+                let prod = res_sq.sqrt() * max_sc;
+                *slot = if prod == 0.0 {
+                    0.0
+                } else {
+                    ((prod as f32).max(0.0)).next_up()
+                };
+            }
+            row_err_buf = Some(vk.create_ro_bytes_padded(
+                "vk_funnel_row_err",
+                bytemuck::cast_slice(&re_f32),
+            )?);
+        }
+
+        // Step 3: Build compact single-bucket `mc_plan` metadata for `subfmt 7` `Plane-A`.
+        let mut mc_words = vec![0u32; MC_PLAN_HEADER_WORDS + MC_BUCKET_STRIDE_WORDS];
+        mc_words[MC_WORD_PLANES_BYTE_LEN] = plane_b_base_off as u32;
+        mc_words[MC_WORD_NUM_BUCKETS] = 1;
+        mc_words[MC_WORD_NATIVE_DTYPE] = d as u32;
+        mc_words[MC_PLAN_HEADER_WORDS + MC_BUCKET_WORD_PLANE_OFFSET] = pa_ent.offset_u32;
+        mc_words[MC_PLAN_HEADER_WORDS + MC_BUCKET_WORD_VA_OFFSET] = shdr.va_offset;
+        mc_words[MC_PLAN_HEADER_WORDS + MC_BUCKET_WORD_SCALE_OFFSET] = shdr.scale_offset;
+        mc_words[MC_PLAN_HEADER_WORDS + MC_BUCKET_WORD_AUX_OFFSET] = shdr.aux_offset;
+        mc_words[MC_PLAN_HEADER_WORDS + MC_BUCKET_WORD_SUBFMT_CFG] = (shdr.subfmt as u32)
+            | ((shdr.scale_fmt as u32) << 8)
+            | ((shdr.va_slices as u32) << 16)
+            | ((shdr.aux_stride_64 as u32) << 24);
+        mc_words[MC_PLAN_HEADER_WORDS + MC_BUCKET_WORD_ELEM_H64_CFG] = pa_ent.elem_dtype as u32;
+        mc_words[MC_PLAN_HEADER_WORDS + MC_BUCKET_WORD_TILE_COUNT] = shdr.tile_count;
+        let mc_plan_buf = vk.create_ro_bytes_padded("vk_funnel_mc_plan", bytemuck::cast_slice(&mc_words))?;
+
+        // Step 4: Bind optional per-row companion scale and bias.
+        let mut row_scale_buf = None;
+        let mut row_scale_dtype = 0u8;
+        if !aux.scale_ptr.is_null() && aux.scale_mode == COMP_SCALE_PER_ROW {
+            let bytes = read_ptr_to_host_with_vk(
+                aux.scale_ptr,
+                aux.scale_len_bytes,
+                aux.scale_loc,
+                self.hip.as_ref(),
+                Some(vk),
+                std::ptr::null_mut(),
+            )?;
+            row_scale_buf = Some(vk.create_ro_bytes_padded("vk_funnel_row_sc", &bytes)?);
+            row_scale_dtype = aux.scale_dtype;
+        }
+        let mut bias_buf = None;
+        let mut bias_dtype = 0u8;
+        if !aux.bias_ptr.is_null() && aux.bias_dtype != 0 {
+            let bytes = read_ptr_to_host_with_vk(
+                aux.bias_ptr,
+                aux.bias_len_bytes,
+                aux.bias_loc,
+                self.hip.as_ref(),
+                Some(vk),
+                std::ptr::null_mut(),
+            )?;
+            bias_buf = Some(vk.create_ro_bytes_padded("vk_funnel_bias", &bytes)?);
+            bias_dtype = aux.bias_dtype;
+        } else if let Some(be) = init_entries.iter().find(|e| e.tier_id == PLANE_TIER_BIAS) {
+            let blen = be.byte_len_u32 as usize;
+            if blen >= dtype_byte_len(be.elem_dtype, m) {
+                let bbytes = read_prefix_meta(be.offset_u32 as usize, blen)?;
+                bias_buf = Some(vk.create_ro_bytes_padded("vk_funnel_emb_bias", &bbytes)?);
+                bias_dtype = be.elem_dtype;
+            }
+        }
+
+        // Step 5: Place `LPB7` `Plane-B` in GDDR6 VRAM whenever `planes_loc` is host-staged and
+        // `Plane-B` fits in `vram_budget_bytes` (keeping total VRAM strictly `<` native while
+        // running `Pass-3` at `550 GB/s`), reserving persistent `VulkanMappedHostBuffer` for
+        // `PtrLocation::HipDevice` zero-copy DMA-BUF or tight-VRAM budget fallback.
+        let is_vocab_head = desc.role == TensorRole::EmbedOrTiedLmHead as u8;
+        let pb_slice = &plane_b_tail[pb_rel..b_byte_len];
+        let want_pb_vram = !is_vocab_head || matches!(planes_loc, PtrLocation::Host);
+        let (plane_b_vram, plane_b_host) = if want_pb_vram
+            && vk
+                .allocator()
+                .vram_allocated_bytes()
+                .saturating_add(pb_slice.len() as u64)
+                <= self.vram_budget_bytes
+        {
+            match vk.create_ro_bytes_padded("vk_funnel_plane_b_vram", pb_slice) {
+                Ok(vb) => (Some(vb), None),
+                Err(_) => (None, Some(vk.create_mapped_host_buffer(pb_slice)?)),
+            }
+        } else {
+            (None, Some(vk.create_mapped_host_buffer(pb_slice)?))
+        };
+        let surv_cap = (m as u32).min(4096).max(64);
+        let init_scratch = if is_vocab_head {
+            VulkanFunnelScratch::allocate(vk, m as u32, 4, surv_cap)?
+        } else {
+            VulkanFunnelScratch::allocate(vk, 16, 1, 64)?
+        };
+        let (s2_sig32, s2_exp_flags) =
+            crate::codec::gpu_execution_metadata::encode_runtime_int_post_scale_sig32(
+                aux.tensor_scale_s2,
+                1.0,
+            );
+        let (tot_sig32, tot_exp_flags) =
+            crate::codec::gpu_execution_metadata::encode_runtime_int_post_scale_sig32(
+                aux.tensor_scale_s2,
+                aux.post_scale_f32,
+            );
+        let bias_inv_ps_bits = if aux.post_scale_f32.is_finite() && aux.post_scale_f32 != 0.0 {
+            (1.0f64 / (aux.post_scale_f32 as f64)) as f32
+        } else {
+            0.0f32
+        }
+        .to_bits();
+        let use_fp32_u128 = matches!(d, LSI4_DTYPE_F32 | LSI4_DTYPE_F64);
+        let is_unit_scale = aux.tensor_scale_s2.to_bits() == 0x3F80_0000
+            && aux.post_scale_f32.to_bits() == 0x3F80_0000;
+        let va_abs_off = (pa_ent.offset_u32 as u64).saturating_add(shdr.va_offset as u64);
+        let sc_abs_off = (pa_ent.offset_u32 as u64).saturating_add(shdr.scale_offset as u64);
+        let sub7_p1_n1_ok = is_vocab_head
+            && vk.can_use_sub7_funnel_n1_fast()
+            && shdr.subfmt == 7
+            && shdr.scale_fmt == 5
+            && (m % 2) == 0
+            && (k % 64) == 0
+            && (va_abs_off % 8) == 0
+            && (sc_abs_off % 4) == 0
+            && (base_planes_off % 8) == 0
+            && is_unit_scale
+            && row_scale_buf.is_none()
+            && bias_buf.is_none();
+        let sub7_p3_w16_ok = vk.can_use_sub7_funnel_p3_w16()
+            && shdr.subfmt == 7
+            && shdr.scale_fmt == 5
+            && matches!(d, LSI4_DTYPE_BF16 | LSI4_DTYPE_F16)
+            && is_unit_scale
+            && row_scale_buf.is_none()
+            && bias_buf.is_none();
+        let pipe_p1_sub7_n1 = if sub7_p1_n1_ok {
+            Some(vk.load_linear_pipeline_no_telemetry("funnel_pass1_sub7_n1_tier_b", 5, 16, None)?)
+        } else {
+            None
+        };
+        let pipe_p1_n1 = if is_vocab_head {
+            let p1_ep = if vk.use_int_dot_decode() {
+                "funnel_pass1_n1_tier_b"
+            } else {
+                "funnel_pass1_n1_tier_c"
+            };
+            Some(vk.load_linear_pipeline_no_telemetry(p1_ep, 7, 44, None)?)
+        } else {
+            None
+        };
+        let pipe_p2_norm_max = if is_vocab_head {
+            Some(vk.load_linear_pipeline_no_telemetry("funnel_pass2_norm_max", 8, 20, None)?)
+        } else {
+            None
+        };
+        let pipe_p2_mark_surv = if is_vocab_head {
+            Some(vk.load_linear_pipeline_no_telemetry("funnel_pass2_mark_surv", 6, 12, None)?)
+        } else {
+            None
+        };
+        let pipe_p3_sub7_w16 = if sub7_p3_w16_ok {
+            Some(vk.load_linear_pipeline_no_telemetry("funnel_pass3_sub7_w16_i64", 7, 32, None)?)
+        } else {
+            None
+        };
+        let p3_ep = if use_fp32_u128 {
+            "funnel_pass3_fp32_u128"
+        } else {
+            "funnel_pass3_i64"
+        };
+        let pipe_p3_generic = vk.load_linear_pipeline_no_telemetry(p3_ep, 9, 40, None)?;
+        let exec_ring = vk.create_command_graph_ring(8)?;
+
+        Ok(Some(VulkanFunnelPlan {
+            exec_ring: Mutex::new(exec_ring),
+            captured_nodes: Mutex::new(Vec::new()),
+            init_scratch,
+            overflow_scratch: Mutex::new(None),
+            planes_buf,
+            planes_dmabuf,
+            plane_b_vram,
+            plane_b_host,
+            plane_b_rel_off: 0,
+            plane_b_byte_len: pb_slice.len() as u32,
+            mc_plan_buf,
+            row_err_buf,
+            row_err_in_planes_off,
+            row_scale_buf,
+            row_scale_dtype,
+            bias_buf,
+            bias_dtype,
+            native_dtype: d,
+            tensor_scale_s2: aux.tensor_scale_s2,
+            post_scale_f32: aux.post_scale_f32,
+            s2_sig32,
+            s2_exp_flags,
+            tot_sig32,
+            tot_exp_flags,
+            bias_inv_ps_bits,
+            use_fp32_u128,
+            sub7_p1_n1_ok,
+            sub7_p3_w16_ok,
+            m: m as u32,
+            k: k as u32,
+            is_vocab_head,
+            pipe_p1_sub7_n1,
+            pipe_p1_n1,
+            pipe_p2_norm_max,
+            pipe_p2_mark_surv,
+            pipe_p3_sub7_w16,
+            pipe_p3_generic,
+            _dmabuf_cache_guard: ClearDmabufCacheOnDrop(vk.dmabuf_cache_arc()),
+        }))
+    }
+
+    /// Precompile a `VulkanFunnelPlan` from a full (unsplit) two-plane `subfmt 7` + `LPB7` payload
+    /// (on either `PtrLocation::Host` or `PtrLocation::HipDevice` tied `lm_head` buffers) by reading
+    /// only the tiny V3 directory + physical tail `Plane-B` (`0` `Plane-A` D2H downloads) and peeling
+    /// `Plane-B` into `VulkanMappedHostBuffer` (`0` VRAM cost).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn try_build_vulkan_funnel_plan_full(
+        &self,
+        desc: &TensorRuntimeDesc,
+        planes_ptr: *const c_void,
+        planes_len: usize,
+        planes_loc: PtrLocation,
+        aux: &ResolvedAux,
+        vk: &VulkanBackend,
+    ) -> Result<Option<VulkanFunnelPlan>, String> {
+        if !matches!(
+            desc.native_dtype,
+            LSI4_DTYPE_BF16
+                | LSI4_DTYPE_F16
+                | LSI4_DTYPE_F32
+                | LSI4_DTYPE_F64
+                | LSI4_DTYPE_F8_E4M3
+                | LSI4_DTYPE_F8_E5M2
+        ) || (desc.flags & DESC_FLAG_IS_MULTI_CHUNK_PLANES) != 0
+            || desc.transform_kind != 0
+            || desc.num_experts > 1
+            || matches!(
+                desc.role,
+                r if r == TensorRole::MoeExpert3D as u8
+                    || r == TensorRole::MoeRouterGate as u8
+            )
+        {
+            return Ok(None);
+        }
+        match planes_loc {
+            PtrLocation::Host => {
+                let planes_host: &[u8] = unsafe {
+                    std::slice::from_raw_parts(planes_ptr as *const u8, planes_len)
+                };
+                let Some((b_off, b_len)) = self.query_v3_plane_b_split(desc, planes_host) else {
+                    return Ok(None);
+                };
+                self.try_build_vulkan_funnel_plan_split(
+                    desc,
+                    planes_ptr,
+                    b_off,
+                    PtrLocation::Host,
+                    &planes_host[b_off..b_off + b_len],
+                    aux,
+                    vk,
+                )
+            }
+            PtrLocation::HipDevice(dp) => {
+                let full_dma = vk.import_hip_device_ptr_fresh(dp as *const c_void, planes_len)?;
+                let Some((hdr, entries)) =
+                    Self::read_v3_directory_from_dmabuf(vk, &full_dma, planes_len)?
+                else {
+                    return Ok(None);
+                };
+                if hdr.block_size != 64
+                    || entries
+                        .iter()
+                        .any(|e| (e.plane_flags & PLANE_FLAG_CSR_PATCH) != 0)
+                {
+                    return Ok(None);
+                }
+                let has_vram_funnel_meta = entries.iter().any(|e| {
+                    (e.plane_flags & PLANE_FLAG_PLANE_B) == 0
+                        && (e.tier_id == PLANE_TIER_ROW_ENVELOPE
+                            || e.tier_id == PLANE_ID_GPU_EXEC_META)
+                });
+                if !has_vram_funnel_meta {
+                    return Ok(None);
+                }
+                let dir_end =
+                    size_of::<V3PayloadHeader>() + entries.len() * size_of::<V3PlaneEntry>();
+                let Some(min_b_off) = entries
+                    .iter()
+                    .filter(|e| (e.plane_flags & PLANE_FLAG_PLANE_B) != 0)
+                    .map(|e| e.offset_u32 as usize)
+                    .min()
+                else {
+                    return Ok(None);
+                };
+                let Some(max_b_end) = entries
+                    .iter()
+                    .filter(|e| (e.plane_flags & PLANE_FLAG_PLANE_B) != 0)
+                    .map(|e| (e.offset_u32 as usize).saturating_add(e.byte_len_u32 as usize))
+                    .max()
+                else {
+                    return Ok(None);
+                };
+                let max_non_b_end = entries
+                    .iter()
+                    .filter(|e| (e.plane_flags & PLANE_FLAG_PLANE_B) == 0)
+                    .map(|e| (e.offset_u32 as usize).saturating_add(e.byte_len_u32 as usize))
+                    .max()
+                    .unwrap_or(0);
+                if dir_end > min_b_off
+                    || max_non_b_end > min_b_off
+                    || (min_b_off % 4) != 0
+                    || max_b_end <= min_b_off
+                    || max_b_end > planes_len
+                {
+                    return Ok(None);
+                }
+                let b_off = min_b_off;
+                let b_len = max_b_end - min_b_off;
+                let mut pb_tail = vec![0u8; b_len];
+                vk.read_dmabuf_slice(&full_dma, b_off, &mut pb_tail)?;
+                drop(full_dma);
+                self.try_build_vulkan_funnel_plan_split(
+                    desc,
+                    planes_ptr,
+                    b_off,
+                    PtrLocation::HipDevice(dp),
+                    &pb_tail,
+                    aux,
+                    vk,
+                )
+            }
+            PtrLocation::Null => Ok(None),
+        }
+    }
+
+    /// Precompile a zero-parse `VulkanEmbedPlan` for `O(1)` GPU vocabulary embedding lookup
+    /// (`RawPassthrough` or compressed Version 0.3 swizzled + optional `LPB7` `Plane-B`, `CSR`,
+    /// `H_64`/`K_16`, companions, and bias).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn try_build_vulkan_embed_plan(
+        &self,
+        desc: &TensorRuntimeDesc,
+        planes_ptr: *const c_void,
+        planes_len: usize,
+        planes_loc: PtrLocation,
+        aux: &ResolvedAux,
+        vk: &VulkanBackend,
+    ) -> Result<Option<VulkanEmbedPlan>, String> {
+        let v_rows = desc.m_rows as usize;
+        let k = desc.k_cols as usize;
+        let d = desc.native_dtype;
+        if v_rows == 0 || k == 0 || aux.gptq_k_major {
+            return Ok(None);
+        }
+        let hip_ref = self.hip.as_ref();
+        let upload_opt_aux = |ptr: *const c_void,
+                              len: usize,
+                              loc: PtrLocation,
+                              label: &str|
+         -> Result<Option<VulkanDeviceBuffer>, String> {
+            if ptr.is_null() || len == 0 {
+                return Ok(None);
+            }
+            let bytes =
+                read_ptr_to_host_with_vk(ptr, len, loc, hip_ref, Some(vk), std::ptr::null_mut())?;
+            Ok(Some(vk.create_ro_bytes_padded(label, &bytes)?))
+        };
+        let eff_zero_dtype = if matches!(aux.zero_dtype, LSI4_DTYPE_I32 | LSI4_DTYPE_U32)
+            && (v_rows % 8 == 0)
+        {
+            LSI4_DTYPE_U4_PACKED
+        } else {
+            aux.zero_dtype
+        };
+        let scale_cfg: u32 = (aux.scale_dtype as u32)
+            | ((eff_zero_dtype as u32) << 8)
+            | ((aux.scale_mode & 0xFF) << 16)
+            | (if aux.gptq_v1_plus_one { 1u32 << 24 } else { 0 });
+        let group_size_pk: u32 = ((aux.group_size & 0xFFFF) as u32)
+            | (((aux.block_n.max(aux.group_size) & 0xFFFF) as u32) << 16);
+        let gidx_g16 = aux.g_idx_len_bytes > 0
+            && aux.g_idx_len_bytes < k * 4
+            && aux.g_idx_len_bytes >= k.div_ceil(16) * 4;
+
+        // 1. Direct RawPassthrough embedding table.
+        if let Some((raw_ptr, raw_len, raw_loc)) = self.try_unwrap_direct_passthrough(
+            desc,
+            planes_ptr,
+            planes_len,
+            planes_loc,
+            false,
+            hip_ref,
+            std::ptr::null_mut(),
+        )? {
+            let mut planes_buf = None;
+            let mut planes_dmabuf = None;
+            match raw_loc {
+                PtrLocation::HipDevice(dp) => {
+                    planes_dmabuf = Some(vk.import_hip_device_ptr_fresh(dp, raw_len)?);
+                }
+                PtrLocation::Host => {
+                    let s = unsafe { std::slice::from_raw_parts(raw_ptr as *const u8, raw_len) };
+                    planes_buf = Some(vk.create_ro_bytes_padded("vk_embed_raw_w", s)?);
+                }
+                PtrLocation::Null => return Ok(None),
+            }
+            let scale_buf =
+                upload_opt_aux(aux.scale_ptr, aux.scale_len_bytes, aux.scale_loc, "vk_emb_sc")?;
+            let qzeros_buf = upload_opt_aux(
+                aux.qzeros_ptr,
+                aux.qzeros_len_bytes,
+                aux.qzeros_loc,
+                "vk_emb_qz",
+            )?;
+            let g_idx_buf =
+                upload_opt_aux(aux.g_idx_ptr, aux.g_idx_len_bytes, aux.g_idx_loc, "vk_emb_gi")?;
+            let bias_buf =
+                upload_opt_aux(aux.bias_ptr, aux.bias_len_bytes, aux.bias_loc, "vk_emb_bias")?;
+            let (tot_sig32, tot_exp_flags) =
+                crate::codec::gpu_execution_metadata::encode_runtime_int_post_scale_sig32(
+                    aux.tensor_scale_s2,
+                    aux.post_scale_f32,
+                );
+            let pipe_raw =
+                Some(vk.load_linear_pipeline_no_telemetry("embed_gather_raw", 7, 52, None)?);
+            let exec_ring = vk.create_command_graph_ring(8)?;
+            return Ok(Some(VulkanEmbedPlan {
+                exec_ring: Mutex::new(exec_ring),
+                captured_nodes: Mutex::new(Vec::new()),
+                is_raw_passthrough: true,
+                can_blk64_fast: false,
+                planes_buf,
+                planes_dmabuf,
+                mc_plan_buf: None,
+                tile_dir_buf: None,
+                plane_b_host: None,
+                plane_b_rel_off: 0,
+                plane_b_byte_len: 0,
+                scale_buf,
+                qzeros_buf,
+                g_idx_buf,
+                csr_ro_buf: None,
+                csr_col_buf: None,
+                csr_val_buf: None,
+                bias_buf,
+                bias_dtype: aux.bias_dtype,
+                native_dtype: d,
+                tot_sig32,
+                tot_exp_flags,
+                v_rows: v_rows as u32,
+                k: k as u32,
+                gidx_g16,
+                scale_cfg,
+                group_size_pk,
+                scale_cols: aux.scale_cols as u32,
+                transform_kind: 0,
+                sign_seed_u64: 0,
+                pipe_raw,
+                pipe_blk64_fast: None,
+                pipe_v3: None,
+                _dmabuf_cache_guard: ClearDmabufCacheOnDrop(vk.dmabuf_cache_arc()),
+            }));
+        }
+
+        // 2. Compressed Version 0.3 swizzled Wave32 tile / block64 / LPB7 or two-plane
+        // ENC_SPLIT3_BF16 / H_64 / CSR (`0` CPU re-encode, `0` bulk Plane-A D2H via shared
+        // `Self::parse_vulkan_v3_proj_meta_ex` `Core Rule 2`).
+        let Some(parsed) = self.parse_vulkan_v3_proj_meta_ex(
+            desc, v_rows, k, planes_ptr, planes_len, planes_loc, None, true, true, true, aux, vk,
+        )?
+        else {
+            return Ok(None);
+        };
+
+        let (csr_ro_buf, csr_col_buf, csr_val_buf) = if !parsed.csr_outliers.is_empty() {
+            let ro = parsed.csr_ro.as_ref().unwrap();
+            let ck = parsed.csr_col.as_ref().unwrap();
+            let cv = parsed.csr_val.as_ref().unwrap();
+            (
+                Some(vk.create_ro_bytes_padded("vk_emb_csr_ro", bytemuck::cast_slice(ro))?),
+                Some(vk.create_ro_bytes_padded("vk_emb_csr_ck", bytemuck::cast_slice(ck))?),
+                Some(vk.create_ro_bytes_padded("vk_emb_csr_cv", bytemuck::cast_slice(cv))?),
+            )
+        } else {
+            (None, None, None)
+        };
+
+        let (bias_buf, bias_dtype) = if !aux.bias_ptr.is_null() && aux.bias_len_bytes > 0 {
+            (
+                upload_opt_aux(aux.bias_ptr, aux.bias_len_bytes, aux.bias_loc, "vk_emb_bias")?,
+                aux.bias_dtype,
+            )
+        } else if let Some((ref bvec, bdt)) = parsed.embedded_bias {
+            (
+                Some(vk.create_ro_bytes_padded("vk_emb_inline_bias", bvec)?),
+                bdt,
+            )
+        } else {
+            (None, 0)
+        };
+
+        let planes_buf = if parsed.planes_dmabuf.is_some() {
+            None
+        } else {
+            let s = unsafe {
+                std::slice::from_raw_parts(planes_ptr as *const u8, parsed.planes_byte_len)
+            };
+            Some(vk.create_ro_bytes_padded("vk_emb_planes", s)?)
+        };
+        let plane_b_host = if let Some(ref pbs) = parsed.plane_b_tail_bytes {
+            Some(vk.create_mapped_host_buffer(pbs)?)
+        } else {
+            None
+        };
+        let mc_plan_buf =
+            Some(vk.create_ro_bytes_padded("vk_emb_mc_plan", bytemuck::cast_slice(&parsed.mc_words))?);
+        let tile_dir_buf = if let Some(ref tdir) = parsed.tile_dir_words {
+            Some(vk.create_ro_bytes_padded(
+                "vk_emb_tile_dir",
+                bytemuck::cast_slice(tdir),
+            )?)
+        } else {
+            None
+        };
+        let scale_buf =
+            upload_opt_aux(aux.scale_ptr, aux.scale_len_bytes, aux.scale_loc, "vk_emb_sc")?;
+        let qzeros_buf =
+            upload_opt_aux(aux.qzeros_ptr, aux.qzeros_len_bytes, aux.qzeros_loc, "vk_emb_qz")?;
+        let g_idx_buf = if let Some(ref gb) = parsed.gidx_bytes {
+            Some(vk.create_ro_bytes_padded("vk_emb_gi", gb)?)
+        } else {
+            None
+        };
+        let (tot_sig32, tot_exp_flags) =
+            crate::codec::gpu_execution_metadata::encode_runtime_int_post_scale_sig32(
+                aux.tensor_scale_s2,
+                aux.post_scale_f32,
+            );
+        let can_blk64_fast = parsed.pure_blk64_clz_fast_ok
+            && aux.tensor_scale_s2.to_bits() == 0x3F80_0000
+            && aux.post_scale_f32.to_bits() == 0x3F80_0000
+            && bias_buf.is_none()
+            && scale_buf.is_none()
+            && qzeros_buf.is_none()
+            && g_idx_buf.is_none();
+        let pipe_blk64_fast = if can_blk64_fast {
+            Some(vk.load_linear_pipeline_no_telemetry(
+                "embed_gather_block64_fast",
+                4,
+                28,
+                None,
+            )?)
+        } else {
+            None
+        };
+        let pipe_v3 = Some(vk.load_linear_pipeline_no_telemetry(
+            "embed_gather_v3",
+            13,
+            68,
+            None,
+        )?);
+        let exec_ring = vk.create_command_graph_ring(8)?;
+
+        Ok(Some(VulkanEmbedPlan {
+            exec_ring: Mutex::new(exec_ring),
+            captured_nodes: Mutex::new(Vec::new()),
+            is_raw_passthrough: false,
+            can_blk64_fast,
+            planes_buf,
+            planes_dmabuf: parsed.planes_dmabuf,
+            mc_plan_buf,
+            tile_dir_buf,
+            plane_b_host,
+            plane_b_rel_off: 0,
+            plane_b_byte_len: parsed.plane_b_byte_len,
+            scale_buf,
+            qzeros_buf,
+            g_idx_buf,
+            csr_ro_buf,
+            csr_col_buf,
+            csr_val_buf,
+            bias_buf,
+            bias_dtype,
+            native_dtype: d,
+            tot_sig32,
+            tot_exp_flags,
+            v_rows: v_rows as u32,
+            k: k as u32,
+            gidx_g16: parsed.gidx_per_g16,
+            scale_cfg: parsed.scale_cfg,
+            group_size_pk: parsed.group_size_pk,
+            scale_cols: aux.scale_cols as u32,
+            transform_kind: parsed.transform_kind,
+            sign_seed_u64: parsed.sign_seed_u64,
+            pipe_raw: None,
+            pipe_blk64_fast,
+            pipe_v3,
+            _dmabuf_cache_guard: ClearDmabufCacheOnDrop(vk.dmabuf_cache_arc()),
+        }))
+    }
+}

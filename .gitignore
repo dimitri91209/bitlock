@@ -1,0 +1,38 @@
+# Build & cache artifacts
+/engine/target/
+/engine/bin/
+/gpu_amd/bin/*.o
+!gpu_amd/bin/*.hsaco
+/proofs/.lake/
+/integrations/c_abi_demo/c_abi_demo
+/integrations/c_abi_demo/lsi4_c_abi_demo
+__pycache__/
+*.py[cod]
+*.so
+*.a
+.DS_Store
+
+# Local checkpoints, generated runtime dirs & user local overrides
+/test_models/
+/runtime_configs/
+*.safetensors
+*.lsi4
+bitlock.local.yaml
+
+# Internal research/session scratch files (contain local machine paths)
+/research_staging/
+/swarm_kit/
+/TOPS_TIERED_H64_QUANTIZATION_AND_RUNTIME_PLAN.md
+/TODO.md
+/SPEC.md
+/paper/
+/BENCHMARK_AND_PARITY_REPORT.json
+/engine/BENCHMARK_AND_PARITY_REPORT.json
+/engine/gpu_verify_report.json
+/gpu_amd/GFX1201_LIVE_SILICON_REPORT.json
+/gpu_amd/MULTI_ARCH_ISA_AUDIT.json
+
+# Local Antigravity AGENTS.md hierarchy & PreToolUse hooks (contain local machine paths)
+/AGENTS.md
+/**/AGENTS.md
+/.agents/

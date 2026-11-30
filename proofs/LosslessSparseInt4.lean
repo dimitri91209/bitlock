@@ -1,0 +1,39 @@
+/-
+SPDX-License-Identifier: Apache-2.0
+Copyright (c) 2026 BitLock Maintainers & Contributors
+-/
+/-
+  LosslessSparseInt4
+  ==================
+  Root module for the Lean 4.35.0 (`Init`-only, zero external dependencies)
+  formal verification suite accompanying BitLock (`432` exported theorems —
+  `112` Primary + `320` Supporting — across nine proof modules, including four
+  RDNA 4 runtime submodules and `VulkanPortableRuntime`, plus `AxiomAudit`).
+
+  Used by:
+    - `lake build` default library target `LosslessSparseInt4`
+    - `lake env leanchecker --fresh LosslessSparseInt4` independent kernel replay
+
+  Calls:
+    - `LosslessSparseInt4.DyadicOctaveBijection`
+    - `LosslessSparseInt4.Sparse2of4AndCoalescing`
+    - `LosslessSparseInt4.EntropyAndAmortization`
+    - `LosslessSparseInt4.ExactFunnelAndDirectLayout`
+    - `LosslessSparseInt4.Hadamard64AndResidualPeeling`
+    - `LosslessSparseInt4.ZeroDivergenceExpDeltaAndFunnel`
+    - `LosslessSparseInt4.DirectMatrixCoreAndSuperacc`
+    - `LosslessSparseInt4.Rdna4RuntimeAndSubformats`
+    - `LosslessSparseInt4.VulkanPortableRuntime`
+    - `LosslessSparseInt4.AxiomAudit`
+-/
+
+import LosslessSparseInt4.DyadicOctaveBijection
+import LosslessSparseInt4.Sparse2of4AndCoalescing
+import LosslessSparseInt4.EntropyAndAmortization
+import LosslessSparseInt4.ExactFunnelAndDirectLayout
+import LosslessSparseInt4.Hadamard64AndResidualPeeling
+import LosslessSparseInt4.ZeroDivergenceExpDeltaAndFunnel
+import LosslessSparseInt4.DirectMatrixCoreAndSuperacc
+import LosslessSparseInt4.Rdna4RuntimeAndSubformats
+import LosslessSparseInt4.VulkanPortableRuntime
+import LosslessSparseInt4.AxiomAudit

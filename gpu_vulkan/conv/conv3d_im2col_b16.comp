@@ -1,0 +1,131 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 BitLock Maintainers & Contributors
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#if LSI4_VK_USE_INT64 == 1
+#extension GL_ARB_gpu_shader_int64 : require
+#endif
+
+// gpu_vulkan/conv/conv3d_im2col_b16.comp — Stage 4b Pure-Integer Zero-Unpack Grouped
+// Conv1d / Conv2d / Conv3d im2col for 16-Bit Activations (BF16 / FP16, 0 OpTypeFloat,
+// 0 OpFDiv / OpUDiv, 0 u128, Push Constants = 120 B <= 128 B, Shared Memory <= 1,024 B).
+//
+// What this shader computes:
+//   Unpacks contiguous 5D activations X[B, G * C_in_g, D_in, H_in, W_in] (subsuming Conv1d and
+//   Conv2d via unit leading spatial extents) into zero-padded grouped patch matrices
+//   col[G, B * S_out, K_patch] using raw 16-bit integer bit moves, exact branchless 1-step
+//   umulExtended reciprocal divmod (divmod_u32_mul_hi_one_step), and unsigned wrap-around bounds
+//   checks ((raw - pad) < dim). Coalesced aligned u32 pair stores when K_patch is even; wait-free
+//   atomic 16-bit slot stores when K_patch is odd (100% Core13 portable with 0 16-bit storage).
+//
+// Why its math is exact:
+//   Formally verified in Lean 4 (VulkanPortableRuntime.lean::vulkan_umulextended_divmod_exact,
+//   Rdna4ConvIm2colEquivalence.lean::coordInBounds_iff_unsigned_bv32 &
+//   conv3d_im2col_gemm_transpose_exact_equivalence).
+//
+// Used by:
+//   - Compiled by gpu_vulkan/build_and_audit.py -> gpu_vulkan/bin/conv3d_im2col_b16_{full,core13}.spv
+//   - Dispatched by engine/src/backends/vulkan/launchers.rs & engine/src/runtime/conv_executor.rs
+//
+// Calls:
+//   - gpu_vulkan/include/common_types.glsl (divmod_u32_mul_hi_one_step)
+//   - gpu_vulkan/common/storage_accessors.glsl (LSI4_LOAD_U16_ELEM, LSI4_ATOMIC_STORE_U16_SLOT).
+
+#include "storage_accessors.glsl"
+
+layout(local_size_x = LSI4_VK_LOCAL_SIZE_X, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer XBuf { uint data[]; } x_buf;
+layout(set = 0, binding = 1, std430) buffer ColBuf { uint data[]; } col_buf;
+
+// Compact 120-byte push constant block (<= 128 B Vulkan 1.3 minimum ceiling).
+layout(push_constant) uniform Conv3dIm2colPush {
+    uint batch_size;
+    uint g;
+    uint c_in_g;
+    uint d_in;
+    uint h_in;
+    uint w_in;
+    uint stride_d;
+    uint stride_h;
+    uint stride_w;
+    uint pad_d;
+    uint pad_h;
+    uint pad_w;
+    uint dil_d;
+    uint dil_h;
+    uint dil_w;
+    uint w_out;
+    uint out_hw;
+    uint s_out;
+    uint k_w;
+    uint k_hw;
+    uint k_dhw;
+    uint k_patch;
+    uint in_hw;
+    uint in_dhw;
+    uint recip_w_out;
+    uint recip_out_hw;
+    uint recip_s_out;
+    uint recip_k_w;
+    uint recip_k_hw;
+    uint recip_k_dhw;
+} pc;
+
+// Tiny 1,024 B staging buffer to pair adjacent 16-bit elements into coalesced u32 writes when K_patch is even.
+shared uint s_pair[LSI4_VK_LOCAL_SIZE_X];
+
+void main() {
+    uint lid = gl_LocalInvocationID.x;
+    uint lane = lid & 31u;
+    uint row_sub = lid >> 5u;
+    uint rows_per_wg = uint(LSI4_VK_LOCAL_SIZE_X) >> 5u;
+
+    uint k = gl_WorkGroupID.x * 32u + lane;
+    uint bs = gl_WorkGroupID.y * rows_per_wg + row_sub;
+    uint g_idx = gl_WorkGroupID.z;
+
+    uint bs_total = pc.batch_size * pc.s_out;
+    bool active_lane = (g_idx < pc.g) && (bs < bs_total) && (k < pc.k_patch);
+
+    uint val16 = 0u;
+    if (active_lane) {
+        uint s_rem = 0u;
+        uint b_idx = divmod_u32_mul_hi_one_step(bs, pc.s_out, pc.recip_s_out, s_rem);
+        uint hw_rem = 0u;
+        uint od = divmod_u32_mul_hi_one_step(s_rem, pc.out_hw, pc.recip_out_hw, hw_rem);
+        uint ow = 0u;
+        uint oh = divmod_u32_mul_hi_one_step(hw_rem, pc.w_out, pc.recip_w_out, ow);
+
+        uint k_rem_dhw = 0u;
+        uint icg = divmod_u32_mul_hi_one_step(k, pc.k_dhw, pc.recip_k_dhw, k_rem_dhw);
+        uint k_rem_hw = 0u;
+        uint kd = divmod_u32_mul_hi_one_step(k_rem_dhw, pc.k_hw, pc.recip_k_hw, k_rem_hw);
+        uint kw = 0u;
+        uint kh = divmod_u32_mul_hi_one_step(k_rem_hw, pc.k_w, pc.recip_k_w, kw);
+
+        uint id = od * pc.stride_d + kd * pc.dil_d - pc.pad_d;
+        uint ih = oh * pc.stride_h + kh * pc.dil_h - pc.pad_h;
+        uint iw = ow * pc.stride_w + kw * pc.dil_w - pc.pad_w;
+        if (id < pc.d_in && ih < pc.h_in && iw < pc.w_in) {
+            uint c_in_idx = g_idx * pc.c_in_g + icg;
+            uint c_in_total = pc.g * pc.c_in_g;
+            uint x_spatial = id * pc.in_hw + ih * pc.w_in + iw;
+            uint x_idx = (b_idx * c_in_total + c_in_idx) * pc.in_dhw + x_spatial;
+            val16 = LSI4_LOAD_U16_ELEM(x_buf.data, x_idx);
+        }
+    }
+
+    if ((pc.k_patch & 1u) == 0u) {
+        s_pair[lid] = val16;
+        barrier();
+        if (active_lane && ((lane & 1u) == 0u)) {
+            uint col_idx = (g_idx * bs_total + bs) * pc.k_patch + k;
+            uint hi16 = s_pair[lid + 1u];
+            col_buf.data[col_idx >> 1u] = (val16 & 0xFFFFu) | ((hi16 & 0xFFFFu) << 16u);
+        }
+    } else if (active_lane) {
+        uint col_idx = (g_idx * bs_total + bs) * pc.k_patch + k;
+        LSI4_ATOMIC_STORE_U16_SLOT(col_buf.data, col_idx, val16);
+    }
+}

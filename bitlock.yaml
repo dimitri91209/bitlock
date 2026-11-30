@@ -1,0 +1,87 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 BitLock Maintainers & Contributors
+#
+# BitLock Quantization, Runtime Residency, and HTTP Serving Configuration
+#
+# Used by:
+#   - Rust command-line binary (`./engine/target/release/bitlock --config bitlock.yaml` and
+#     `./engine/target/release/bitlock emit-configs --config bitlock.yaml`).
+#   - Python shared YAML parser (`integrations/lsi4_hf/yaml_config.py:load_bitlock_yaml`), invoked
+#     by `python3 scripts/run_checkpoint.py --config bitlock.yaml`.
+#
+# Quick usage:
+#   1. Edit `input`, `output`, and `max_memory`, then quantize offline on CPU:
+#        ./engine/target/release/bitlock --config bitlock.yaml
+#   2. Run deterministic greedy generation on the quantized checkpoint:
+#        python3 scripts/run_checkpoint.py --config bitlock.yaml --prompt "What is 17 + 25?"
+
+# Source HuggingFace `.safetensors` checkpoint directory and target BitLock output directory.
+input: "./models/my-model"
+output: "./models/my-model-bitlock"
+
+# Maximum host CPU random-access memory (`max_memory`) used during streaming offline quantization
+# and runtime host plane caching (for example `"256M"`, `"4G"`, `"60G"`, or `"auto"`).
+max_memory: "60G"
+
+# Maximum graphics-processor video memory (`vram_max`) used for GPU-resident compressed planes
+# (for example `"8G"`, `"24G"`, or `"auto"` for ~85% of free GPU video memory).
+vram_max: "auto"
+
+# Lossless quantization mode (`0.0`-ULP exactness across `BF16`, `FP16`, `FP32`, `FP8`, `NVFP4`,
+# `INT8`, `INT4`, `GPTQ`, and `AWQ` checkpoints):
+#   compact : Default lossless mode (command-line equivalent `--accuracy-mode bh7`). Uses lossless
+#             multi-slice `32`-bit integer Matrix-Core tiles on speed-winning `2D`/`3D` projections,
+#             Two-Plane Exact-Funnel (`Plane-A` + `RowEnvelope` + `Plane-B`) on language-model
+#             vocabulary output heads, negative-zero `-0.0 -> +0.0` canonicalization, and canonical
+#             `NaN` payloads, leaving any speed-losing or disabled tensors in their native dtype.
+#   strict  : Bitwise-identical lossless round-trip across every tensor (`--accuracy-mode strict`),
+#             preserving verbatim `-0.0` and distinct `NaN` bit payloads without Two-Plane
+#             Exact-Funnel splitting.
+mode: "compact"
+
+# Output checkpoint container format: `"safetensors"` (drop-in for HuggingFace Transformers and vLLM),
+# `"lsi4"` (standalone streaming binary container), or `"both"`.
+format: "safetensors"
+
+# Runtime execution backend: `"auto"` (prefers GPU HIP/Vulkan when available, then host CPU),
+# `"hip"`, `"vulkan"`, or `"cpu"`.
+backend: "auto"
+
+# Optional filesystem path to the AMD ROCm / HIP runtime directory (leave empty for automatic discovery).
+rocm_path: ""
+
+# Architecture-aware default `fp4` (`NVFP4` / `E2M1` / `NF4`) output policy:
+#   - By default, `fp4` output planes are DISABLED (`DISABLE_FP4 = 1`) on AMD RDNA 4 `gfx120x`
+#     (`gfx1200`, `gfx1201`), AMD Instinct CDNA 3 (`gfx942`), CPU (`x86_64`, `aarch64`), Vulkan,
+#     and every other target that lacks native `FP4` Tensor or Matrix Cores.
+#   - `fp4` output planes default to ENABLED (`0`) ONLY on compiler-verified native-`FP4`
+#     Matrix/Tensor-Core architectures: AMD Instinct CDNA 4 (`gfx950`), `gfx1250` / `gfx1251`,
+#     and NVIDIA Blackwell (`sm_100`, `sm_120`).
+#   - To explicitly override this default and enable `fp4` output planes on `gfx120x`, `gfx942`,
+#     or CPU, set `fp4: true` under `enable:` below (or pass `--fp4=true` / `--enable-fp4` on the
+#     command line). Keeping `disable.fp4: false` and `enable.fp4: false` leaves the architecture
+#     default unchanged (neutral).
+enable:
+  fp4: false          # Set `true` (or pass `--fp4=true` / `--enable-fp4`) to force-enable `NVFP4` / `NF4` output planes
+
+# Optionally lock out any individual output quantization dtype (`true` disables that format;
+# `false` is neutral; any tensor whose candidate integer Matrix-Core formats are disabled or
+# slower/larger than native stays verbatim in its original `.safetensors` dtype):
+disable:
+  fp4: false          # Set `true` (or `--disable-fp4` / `--fp4=false`) to disable `NVFP4` / `NF4` even on native-`FP4` targets
+  int4: false         # All `INT4` (`sparse_int4` and `dense_int4`) output planes
+  sparse_int4: false  # 2-of-4 structured sparse `INT4` output planes
+  dense_int4: false   # Dense and multi-slice `INT4` output planes
+  fp8: false          # `FP8` (`E4M3` / `E5M2`) output planes
+  int8: false         # `INT8` output planes
+  bf16: false         # `BF16` output planes
+  fp16: false         # `FP16` output planes
+  fp32: false         # `FP32` output planes
+
+# Optional OpenAI-compatible HTTP serving parameters consumed by `bitlock emit-configs --config bitlock.yaml`.
+serve:
+  out_dir: "runtime_configs"
+  host: "127.0.0.1"
+  port: 8096
+  device: "auto"
+  dtype: "auto"

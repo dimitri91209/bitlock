@@ -1,0 +1,292 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 BitLock Maintainers & Contributors
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#if LSI4_VK_USE_INT64 == 1
+#extension GL_ARB_gpu_shader_int64 : require
+#endif
+
+// gpu_vulkan/moe/moe_bucket_and_swiglu_slice.comp — Stage 2C Launch 1: Deterministic GPU
+// Token-to-Expert Route Bucketing & Active Work-Tile Compaction (Self-Resetting Atomic
+// Counters, 0 Host Syncs, 0 vkCmdFillBuffer Across Reusable Command-Buffer Replays) Plus
+// Optional StickySplitKPartI64 SwiGLU Intermediate Slicer (0 u128, 0 OpFDiv/Fma/Sqrt).
+//
+// Modes (selected at offline compile time via -DLSI4_VK_MOE_BUCKET_MODE=<0|1>):
+//   0: moe_bucket_routes     — Pure-integer (0 OpTypeFloat) deterministic ascending-route
+//                              bucketing into 16-route worklist items (eid, start, count, 0)
+//                              and self-resetting arrival counter d_counters[2] == 0.
+//   1: moe_swiglu_slice_i64  — Standalone StickySplitKPartI64 gate+up -> hazard-free SwiGLU
+//                              -> compact inter_buf writer (for mixed-family fallback).
+//
+// Why its math is exact:
+//   Bucketing preserves ascending route index order deterministically across all subgroup sizes
+//   S in {8, 16, 32, 64, 128} and unconditionally resets both histogram counts and the acquire-
+//   release arrival counter d_counters[2] to 0 before completion (matching VulkanPortableRuntime.lean::
+//   vulkan_reusable_cmdbuf_counter_reset_exact), requiring 0 vkCmdFillBuffer on replay.
+//
+// Used by:
+//   - Compiled by gpu_vulkan/build_and_audit.py -> gpu_vulkan/bin/moe_{bucket_routes,swiglu_slice_i64}_{full,core13}.spv
+//   - Dispatched by engine/src/backends/vulkan/launchers.rs & engine/src/runtime/moe_executor.rs
+//
+// Calls:
+//   - Mode 0: gpu_vulkan/include/common_types.glsl (0 float ops, 0 u128).
+//   - Mode 1: gpu_vulkan/include/sticky_int64_accumulator.glsl, gpu_vulkan/common/{storage_accessors, moe_common}.glsl.
+
+#ifndef LSI4_VK_MOE_BUCKET_MODE
+#define LSI4_VK_MOE_BUCKET_MODE 0
+#endif
+
+#if LSI4_VK_MOE_BUCKET_MODE == 0
+#define LSI4_VK_MOE_PURE_INT_ONLY 1
+#include "common_types.glsl"
+#else
+#define LSI4_VK_MOE_NO_BDA 1
+#include "storage_accessors.glsl"
+#include "sticky_int64_accumulator.glsl"
+#include "moe_common.glsl"
+#endif
+
+layout(local_size_x = LSI4_VK_LOCAL_SIZE_X, local_size_y = 1, local_size_z = 1) in;
+
+#if LSI4_VK_MOE_BUCKET_MODE == 0
+
+layout(set = 0, binding = 0, std430) readonly buffer ExpertIdsBuf { int data[]; } expert_ids_buf;
+layout(set = 0, binding = 1, std430) readonly buffer ExpertWeightsBuf { uint data[]; } expert_weights_buf;
+layout(set = 0, binding = 2, std430) coherent buffer ExpertCountsBuf { uint data[]; } expert_counts_buf;
+layout(set = 0, binding = 3, std430) writeonly buffer SortedRoutesBuf { uint data[]; } sorted_routes_buf;
+layout(set = 0, binding = 4, std430) writeonly buffer WorklistBuf { uvec4 data[]; } worklist_buf;
+layout(set = 0, binding = 5, std430) coherent buffer CountersBuf { uint data[]; } counters_buf;
+
+layout(push_constant) uniform MoeBucketPush {
+    uint num_experts;
+    uint n_tokens;
+    uint top_k;
+    uint has_weights;
+    uint recip_top_k;
+} pc;
+
+// 512*4 + 512*4 + 256*4 = 5,120 B << 16,384 B Vulkan 1.3 minimum shared-memory limit.
+shared uint s_counts[512];
+shared uint s_cursors[512];
+shared uint s_chunk_eid[LSI4_VK_LOCAL_SIZE_X];
+
+void main() {
+    uint lid = gl_LocalInvocationID.x;
+    uint wg_sz = uint(LSI4_VK_LOCAL_SIZE_X);
+    uint num_exp = pc.num_experts;
+    uint total_r = pc.n_tokens * pc.top_k;
+    bool use_lds_hist = (num_exp <= 512u);
+
+    // Self-resetting arrival counter: increment on entry and atomically reset to 0 on exit
+    // (0 vkCmdFillBuffer needed across unlimited reusable VkCommandBuffer replays).
+    if (lid == 0u) {
+        atomicAdd(counters_buf.data[2], 1u);
+    }
+
+    for (uint e = lid; e < num_exp; e += wg_sz) {
+        if (use_lds_hist) {
+            s_counts[e] = 0u;
+        } else {
+            expert_counts_buf.data[e] = 0u;
+        }
+    }
+    if (!use_lds_hist) {
+        memoryBarrierBuffer();
+    }
+    barrier();
+
+    // Pass 1: Parallel histogram over all valid active (token, slot) routes.
+    for (uint r = lid; r < total_r; r += wg_sz) {
+        int eid = expert_ids_buf.data[r];
+        uint ew_b = (pc.has_weights != 0u) ? expert_weights_buf.data[r] : 0x3F800000u;
+        bool ok = (eid >= 0) && (uint(eid) < num_exp) && ((ew_b & 0x7FFFFFFFu) != 0u);
+        if (ok) {
+            if (use_lds_hist) {
+                atomicAdd(s_counts[uint(eid)], 1u);
+            } else {
+                atomicAdd(expert_counts_buf.data[uint(eid)], 1u);
+            }
+        }
+    }
+    if (!use_lds_hist) {
+        memoryBarrierBuffer();
+    }
+    barrier();
+
+    // Pass 2: Deterministic prefix scan + 16-route work-tile compaction.
+    if (lid == 0u) {
+        uint cur_r = 0u;
+        uint cur_t = 0u;
+        for (uint e = 0u; e < num_exp; ++e) {
+            uint c = use_lds_hist ? s_counts[e] : expert_counts_buf.data[e];
+            if (use_lds_hist) {
+                s_cursors[e] = cur_r;
+            } else {
+                expert_counts_buf.data[num_exp + e] = cur_r;
+            }
+            uint te = (c + 15u) >> 4u;
+            for (uint ti = 0u; ti < te; ++ti) {
+                uint rem = c - ti * 16u;
+                worklist_buf.data[cur_t + ti] = uvec4(
+                    e,
+                    cur_r + ti * 16u,
+                    (rem < 16u) ? rem : 16u,
+                    0u
+                );
+            }
+            cur_r += c;
+            cur_t += te;
+        }
+        counters_buf.data[0] = cur_t;
+        counters_buf.data[1] = cur_r;
+    }
+    if (!use_lds_hist) {
+        memoryBarrierBuffer();
+    }
+    barrier();
+
+    // Pass 3: Deterministic ascending-route scatter into sorted_routes_buf[dst] = (tok, r_slot).
+    if (pc.top_k != 0u && total_r != 0u) {
+        for (uint r_base = 0u; r_base < total_r; r_base += wg_sz) {
+            uint r = r_base + lid;
+            uint my_eid = 0xFFFFFFFFu;
+            if (r < total_r) {
+                int eid = expert_ids_buf.data[r];
+                uint ew_b = (pc.has_weights != 0u) ? expert_weights_buf.data[r] : 0x3F800000u;
+                if ((eid >= 0) && (uint(eid) < num_exp) && ((ew_b & 0x7FFFFFFFu) != 0u)) {
+                    my_eid = uint(eid);
+                }
+            }
+            s_chunk_eid[lid] = my_eid;
+            barrier();
+
+            uint base_pos = 0u;
+            uint rank = 0u;
+            bool is_last = false;
+            if (my_eid != 0xFFFFFFFFu) {
+                base_pos = use_lds_hist ? s_cursors[my_eid] : expert_counts_buf.data[num_exp + my_eid];
+                for (uint j = 0u; j < lid; ++j) {
+                    if (s_chunk_eid[j] == my_eid) {
+                        ++rank;
+                    }
+                }
+                is_last = true;
+                for (uint j = lid + 1u; j < wg_sz; ++j) {
+                    if (s_chunk_eid[j] == my_eid) {
+                        is_last = false;
+                        break;
+                    }
+                }
+                uint slot_rem = 0u;
+                uint tok_idx = (pc.top_k == 1u)
+                    ? r
+                    : divmod_u32_mul_hi_one_step(r, pc.top_k, pc.recip_top_k, slot_rem);
+                uint dst = base_pos + rank;
+                sorted_routes_buf.data[dst * 2u + 0u] = tok_idx;
+                sorted_routes_buf.data[dst * 2u + 1u] = r;
+            }
+            barrier();
+
+            if (my_eid != 0xFFFFFFFFu && is_last) {
+                if (use_lds_hist) {
+                    s_cursors[my_eid] = base_pos + rank + 1u;
+                } else {
+                    expert_counts_buf.data[num_exp + my_eid] = base_pos + rank + 1u;
+                    memoryBarrierBuffer();
+                }
+            }
+            barrier();
+        }
+    }
+
+    // Complete self-reset of arrival counter to 0 before returning.
+    memoryBarrierBuffer();
+    barrier();
+    if (lid == 0u) {
+        uint prev = atomicAdd(counters_buf.data[2], 0xFFFFFFFFu);
+        if (prev == 1u) {
+            counters_buf.data[2] = 0u;
+        }
+    }
+}
+
+#else // LSI4_VK_MOE_BUCKET_MODE == 1: Standalone StickySplitKPartI64 -> SwiGLU -> inter_buf
+
+layout(set = 0, binding = 0, std430) readonly buffer WorklistBuf { uvec4 data[]; } worklist_buf;
+layout(set = 0, binding = 1, std430) readonly buffer CountersBuf { uint data[]; } counters_buf;
+layout(set = 0, binding = 2, std430) readonly buffer SortedRoutesBuf { uint data[]; } sorted_routes_buf;
+layout(set = 0, binding = 3, std430) readonly buffer GateStickyBuf { uint data[]; } gate_sticky_buf;
+layout(set = 0, binding = 4, std430) readonly buffer UpStickyBuf { uint data[]; } up_sticky_buf;
+layout(set = 0, binding = 5, std430) buffer InterOutBuf { uint data[]; } inter_out_buf;
+
+layout(push_constant) uniform MoeSwigluSlicePush {
+    uint inter_dim;
+    uint inter_dtype;
+    uint down_scale_inv_bits;
+    uint flags;
+} pc;
+
+void main() {
+    uint tile_z = gl_WorkGroupID.z;
+    uint active_tiles = counters_buf.data[0];
+    if (tile_z >= active_tiles || pc.inter_dim == 0u) {
+        return;
+    }
+
+    uvec4 wl = worklist_buf.data[tile_z];
+    uint route_start = wl.y;
+    uint route_count = wl.z;
+
+    uint col = gl_WorkGroupID.x * uint(LSI4_VK_LOCAL_SIZE_X) + gl_LocalInvocationID.x;
+    if (col >= pc.inter_dim) {
+        return;
+    }
+
+    uint dt_raw = pc.inter_dtype & 0xFFu;
+    bool scale_is_unit = (pc.down_scale_inv_bits == 0x3F800000u) || (pc.down_scale_inv_bits == 0u);
+    bool write_f32 = (dt_raw == LSI4_GPU_DTYPE_F32) || !scale_is_unit;
+
+    for (uint loc = 0u; loc < route_count; ++loc) {
+        uint r_pos = route_start + loc;
+        uint r_slot = sorted_routes_buf.data[r_pos * 2u + 1u];
+        uint p_idx = r_slot * pc.inter_dim + col;
+
+        uint g_base = p_idx * 4u;
+        StickySplitKPartI64 gp = StickySplitKPartI64(
+            gate_sticky_buf.data[g_base + 0u],
+            gate_sticky_buf.data[g_base + 1u],
+            int(gate_sticky_buf.data[g_base + 2u]),
+            gate_sticky_buf.data[g_base + 3u]
+        );
+        uint gb = (gp.nonfin_bits != 0u) ? gp.nonfin_bits : rne_sticky_i64_to_f32_bits(sticky_acc_i64_from_part(gp));
+
+        StickySplitKPartI64 up = StickySplitKPartI64(
+            up_sticky_buf.data[g_base + 0u],
+            up_sticky_buf.data[g_base + 1u],
+            int(up_sticky_buf.data[g_base + 2u]),
+            up_sticky_buf.data[g_base + 3u]
+        );
+        uint ub = (up.nonfin_bits != 0u) ? up.nonfin_bits : rne_sticky_i64_to_f32_bits(sticky_acc_i64_from_part(up));
+
+        uint sb = eval_swiglu_rounded_f32_bits_vk(gb, ub, pc.inter_dtype);
+        if (!scale_is_unit) {
+            sb = ieee_f32_mul_bits_int(sb, pc.down_scale_inv_bits);
+        }
+
+        uint out_idx = r_pos * pc.inter_dim + col;
+        if (write_f32) {
+            inter_out_buf.data[out_idx] = sb;
+        } else {
+            uint h16 = (dt_raw == LSI4_GPU_DTYPE_F16)
+                ? f32_bits_to_f16_rne_int(sb)
+                : f32_bits_to_bf16_rne_int(sb);
+            LSI4_ATOMIC_STORE_U16_SLOT(inter_out_buf.data, out_idx, h16);
+        }
+    }
+}
+
+#endif

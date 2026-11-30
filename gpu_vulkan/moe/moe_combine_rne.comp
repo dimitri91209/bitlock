@@ -1,0 +1,287 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 BitLock Maintainers & Contributors
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#if LSI4_VK_USE_INT64 == 1
+#extension GL_ARB_gpu_shader_int64 : require
+#endif
+
+// gpu_vulkan/moe/moe_combine_rne.comp — Stage 2C Launch 4: Pure-Integer Exact MoE Route
+// Combine with 30-Bit StickyAccI32 (BF16/FP16 top_k <= 8), 62-Bit StickyAccI64 (FP32 /
+// General top_k), TORCH_STAGE_RNE Support, and Deterministic Smallest-Expert-Index
+// Tie-Breaking (0 u128, 0 OpFDiv/Fma/Sqrt, 0 Float Contraction Ambiguity).
+//
+// What this shader computes:
+//   Combines per-route StickySplitKPartI64 outputs from Launch 3 across top_k active experts
+//   per token:
+//     - When TORCH_STAGE_RNE is set (e.g., OlmoeExperts BF16/FP16): iterates slots 0..top_k-1,
+//       rounds each expert output & routing weight to out_dtype, and accumulates into exact
+//       30-bit StickyAccI32 (BF16/FP16 top_k <= 8, matching Lean-proved
+//       rdna4_sticky_acc_i32_no_overflow_and_single_final_rne_exact) or 62-bit StickyAccI64.
+//     - Otherwise: iterates active routes in strictly ascending (expert_id, slot) order
+//       (deterministic smallest-expert-index tie-breaking), scales by exact integer routing
+//       weight, accumulates in 62-bit StickyAccI64 (or StickyAccI32 for BF16/FP16 top_k <= 8
+//       exact combine), and performs one single final RNE cast to BF16, FP16, or FP32.
+//
+// Why its math is exact:
+//   100% pure-integer sticky accumulation (0 intra-step float rounding, 0 double-rounding,
+//   0 u128, 0 OpTypeFloat, bit-identical across Profile_Full & Profile_Core13).
+//
+// Used by:
+//   - Compiled by gpu_vulkan/build_and_audit.py -> gpu_vulkan/bin/moe_combine_rne_{full,core13}.spv
+//   - Dispatched by engine/src/backends/vulkan/launchers.rs & engine/src/runtime/moe_executor.rs
+//
+// Calls:
+//   - gpu_vulkan/include/{sticky_int32_accumulator, sticky_int64_accumulator,
+//     integer_float_bijections, splitk_epilogue_common}.glsl
+//   - gpu_vulkan/common/storage_accessors.glsl (0 u128 includes).
+
+#define LSI4_VK_MOE_PURE_INT_ONLY 1
+#define LSI4_VK_MOE_NO_BDA 1
+#include "storage_accessors.glsl"
+#include "sticky_int32_accumulator.glsl"
+#include "sticky_int64_accumulator.glsl"
+#include "splitk_epilogue_common.glsl"
+#include "moe_common.glsl"
+
+layout(local_size_x = LSI4_VK_LOCAL_SIZE_X, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer ExpertIdsBuf { int data[]; } expert_ids_buf;
+layout(set = 0, binding = 1, std430) readonly buffer ExpertWeightsBuf { uint data[]; } expert_weights_buf;
+layout(set = 0, binding = 2, std430) readonly buffer RouteStickyBuf { uint data[]; } route_sticky_buf;
+layout(set = 0, binding = 3, std430) buffer YOutBuf { uint data[]; } y_out_buf;
+
+layout(push_constant) uniform MoeCombinePush {
+    uint num_experts;
+    uint n_tokens;
+    uint top_k;
+    uint out_dim;
+    uint out_dtype_flags; // [7:0]=out_dt, bit8=torch_stage_rne
+    uint has_weights;
+} pc;
+
+void main() {
+    uint tok = gl_WorkGroupID.y;
+    if (tok >= pc.n_tokens || pc.out_dim == 0u) {
+        return;
+    }
+
+    uint dt_raw = pc.out_dtype_flags & 0xFFu;
+    bool torch_stage_rne = (pc.out_dtype_flags & LSI4_VK_MOE_DTYPE_TORCH_STAGE_RNE) != 0u;
+    bool is_f32_out = (dt_raw == LSI4_GPU_DTYPE_F32);
+    bool use_i32_torch = torch_stage_rne && (pc.top_k <= 8u)
+        && (dt_raw == LSI4_GPU_DTYPE_BF16 || dt_raw == LSI4_GPU_DTYPE_F16);
+
+    uint idx = gl_WorkGroupID.x * uint(LSI4_VK_LOCAL_SIZE_X) + gl_LocalInvocationID.x;
+    uint rm0 = is_f32_out ? idx : (idx * 2u);
+    if (rm0 >= pc.out_dim) {
+        return;
+    }
+    bool has_rm1 = (!is_f32_out) && (rm0 + 1u < pc.out_dim);
+
+    StickyAccI32 acc0_32 = sticky_acc_i32_zero();
+    StickyAccI32 acc1_32 = sticky_acc_i32_zero();
+    StickyAccI64 acc0_64 = sticky_acc_i64_zero();
+    StickyAccI64 acc1_64 = sticky_acc_i64_zero();
+    uint nf0 = 0u;
+    uint nf1 = 0u;
+
+    uint r_tok_base = tok * pc.top_k;
+    uint prev_eid = 0u;
+    uint prev_slot = 0u;
+    bool has_prev = false;
+
+    for (uint step = 0u; step < pc.top_k; ++step) {
+        uint best_slot = 0xFFFFFFFFu;
+        uint best_eid = 0xFFFFFFFFu;
+        uint best_ew_b = 0u;
+
+        if (torch_stage_rne) {
+            uint r_idx_s = r_tok_base + step;
+            int eid_s = expert_ids_buf.data[r_idx_s];
+            uint ew_s = (pc.has_weights != 0u) ? expert_weights_buf.data[r_idx_s] : 0x3F800000u;
+            if (eid_s < 0 || uint(eid_s) >= pc.num_experts || (ew_s & 0x7FFFFFFFu) == 0u) {
+                continue;
+            }
+            best_slot = step;
+            best_eid = uint(eid_s);
+            best_ew_b = ew_s;
+        } else {
+            // Deterministic ascending (expert_id, slot) order (smallest-expert-index tie-breaking,
+            // pure 32-bit lexicographical comparison -> 0 Int64 required on Profile_Core13).
+            for (uint slot = 0u; slot < pc.top_k; ++slot) {
+                uint r_idx = r_tok_base + slot;
+                int eid_i = expert_ids_buf.data[r_idx];
+                uint ew_b = (pc.has_weights != 0u) ? expert_weights_buf.data[r_idx] : 0x3F800000u;
+                if (eid_i < 0 || uint(eid_i) >= pc.num_experts || (ew_b & 0x7FFFFFFFu) == 0u) {
+                    continue;
+                }
+                uint ue = uint(eid_i);
+                bool gt_prev = !has_prev || (ue > prev_eid) || ((ue == prev_eid) && (slot > prev_slot));
+                bool lt_best = (best_slot == 0xFFFFFFFFu)
+                    || (ue < best_eid)
+                    || ((ue == best_eid) && (slot < best_slot));
+                if (gt_prev && lt_best) {
+                    best_eid = ue;
+                    best_slot = slot;
+                    best_ew_b = ew_b;
+                }
+            }
+            if (best_slot == 0xFFFFFFFFu) {
+                break;
+            }
+            prev_eid = best_eid;
+            prev_slot = best_slot;
+            has_prev = true;
+        }
+
+        uint ew_sig24 = 0u;
+        int ew_exp2 = 0;
+        uint ew_flags = 0u;
+        uint ew_nf = 0u;
+        if (!torch_stage_rne) {
+            decompose_f32_bits_to_post_scale_int(best_ew_b, ew_sig24, ew_exp2, ew_flags, ew_nf);
+        }
+        uint ew_b_r = torch_stage_rne
+            ? round_f32_bits_to_dtype_f32_bits_int(best_ew_b, dt_raw)
+            : best_ew_b;
+
+        uint r_idx = r_tok_base + best_slot;
+        uint c_cnt = has_rm1 ? 2u : 1u;
+        for (uint c = 0u; c < c_cnt; ++c) {
+            uint rm = rm0 + c;
+            uint p_off = (r_idx * pc.out_dim + rm) * 4u;
+            StickySplitKPartI64 pt = StickySplitKPartI64(
+                route_sticky_buf.data[p_off + 0u],
+                route_sticky_buf.data[p_off + 1u],
+                int(route_sticky_buf.data[p_off + 2u]),
+                route_sticky_buf.data[p_off + 3u]
+            );
+            StickyAccI64 v64 = sticky_acc_i64_from_part(pt);
+            uint part_nf = pt.nonfin_bits;
+
+            if (torch_stage_rne) {
+                uint exp_torch_b = 0u;
+                if (part_nf == 0u && dt_raw == LSI4_GPU_DTYPE_BF16) {
+                    StickyAccI32 v32 = sticky_acc_i32_from_i64_compact(v64.acc, v64.exp2);
+                    exp_torch_b = bf16_to_f32_bits_int(rne_sticky_i32_to_bf16_bits(v32));
+                } else if (part_nf == 0u && dt_raw == LSI4_GPU_DTYPE_F16) {
+                    StickyAccI32 v32 = sticky_acc_i32_from_i64_compact(v64.acc, v64.exp2);
+                    exp_torch_b = f16_to_f32_bits_int(rne_sticky_i32_to_f16_bits(v32));
+                } else {
+                    uint enc_e = encode_sticky_i64_or_nonfin_to_dtype_int(v64, part_nf, dt_raw);
+                    exp_torch_b = (dt_raw == LSI4_GPU_DTYPE_BF16) ? bf16_to_f32_bits_int(enc_e)
+                        : ((dt_raw == LSI4_GPU_DTYPE_F16) ? f16_to_f32_bits_int(enc_e) : enc_e);
+                }
+
+                uint w_term = round_f32_bits_to_dtype_f32_bits_int(
+                    ieee_f32_mul_bits_int(exp_torch_b, ew_b_r),
+                    dt_raw
+                );
+                uint wt_mag = w_term & 0x7FFFFFFFu;
+                uint prev_nf = (c == 0u) ? nf0 : nf1;
+                if (wt_mag >= 0x7F800000u) {
+                    uint lhs = prev_nf;
+                    if (lhs == 0u) {
+                        if (use_i32_torch) {
+                            StickyAccI32 c32 = (c == 0u) ? acc0_32 : acc1_32;
+                            lhs = (c32.acc == 0) ? 0u : ((c32.acc < 0) ? 0xBF800000u : 0x3F800000u);
+                        } else {
+                            StickyAccI64 c64 = (c == 0u) ? acc0_64 : acc1_64;
+                            lhs = lsi4_i64_is_zero(c64.acc) ? 0u : (lsi4_i64_is_neg(c64.acc) ? 0xBF800000u : 0x3F800000u);
+                        }
+                    }
+                    uint nxt_nf = ieee_nonfin_add_bits_int(lhs, w_term);
+                    if (c == 0u) {
+                        nf0 = nxt_nf;
+                        acc0_32 = sticky_acc_i32_zero();
+                        acc0_64 = sticky_acc_i64_zero();
+                    } else {
+                        nf1 = nxt_nf;
+                        acc1_32 = sticky_acc_i32_zero();
+                        acc1_64 = sticky_acc_i64_zero();
+                    }
+                } else if (prev_nf == 0u && wt_mag != 0u) {
+                    if (use_i32_torch) {
+                        StickyAccI32 wt32 = (dt_raw == LSI4_GPU_DTYPE_BF16)
+                            ? unpack_bf16_u16_to_sticky_i32((w_term >> 16u) & 0xFFFFu)
+                            : unpack_f16_u16_to_sticky_i32(f32_bits_to_f16_rne_int(w_term));
+                        if (c == 0u) acc0_32 = sticky_acc_i32_merge(acc0_32, wt32);
+                        else         acc1_32 = sticky_acc_i32_merge(acc1_32, wt32);
+                    } else {
+                        StickyAccI64 wt64 = unpack_ieee_f32_bits_to_sticky_i64(w_term);
+                        if (c == 0u) acc0_64 = sticky_acc_i64_merge(acc0_64, wt64);
+                        else         acc1_64 = sticky_acc_i64_merge(acc1_64, wt64);
+                    }
+                }
+            } else {
+                uint cur_nf = (c == 0u) ? nf0 : nf1;
+                StickyAccI64 cur_acc = (c == 0u) ? acc0_64 : acc1_64;
+                if (ew_nf != 0u) {
+                    uint tnf = (part_nf != 0u)
+                        ? ieee_nonfin_mul_bits_int(part_nf, best_ew_b)
+                        : (lsi4_i64_is_zero(v64.acc) ? 0x7FC00000u : (best_ew_b ^ (lsi4_i64_is_neg(v64.acc) ? 0x80000000u : 0u)));
+                    cur_nf = (cur_nf == 0u) ? tnf : ieee_nonfin_add_bits_int(cur_nf, tnf);
+                } else if (part_nf != 0u) {
+                    uint tnf = part_nf ^ (((ew_flags & LSI4_POST_SCALE_FLAG_NEGATIVE) != 0u) ? 0x80000000u : 0u);
+                    cur_nf = (cur_nf == 0u) ? tnf : ieee_nonfin_add_bits_int(cur_nf, tnf);
+                } else if (!lsi4_i64_is_zero(v64.acc)) {
+                    bool is_unit_ew = (ew_sig24 == 0x00800000u)
+                        && (ew_exp2 == 1)
+                        && ((ew_flags & LSI4_POST_SCALE_FLAG_NEGATIVE) == 0u);
+                    StickyAccI64 term = is_unit_ew
+                        ? v64
+                        : apply_int_post_scale_sticky_i64(v64, ew_sig24, ew_exp2, ew_flags);
+                    cur_acc = sticky_acc_i64_merge(cur_acc, term);
+                }
+                if (c == 0u) {
+                    acc0_64 = cur_acc;
+                    nf0 = cur_nf;
+                } else {
+                    acc1_64 = cur_acc;
+                    nf1 = cur_nf;
+                }
+            }
+        }
+    }
+
+    uint enc0 = 0u;
+    if (use_i32_torch && nf0 == 0u) {
+        enc0 = (dt_raw == LSI4_GPU_DTYPE_BF16)
+            ? rne_sticky_i32_to_bf16_bits(acc0_32)
+            : rne_sticky_i32_to_f16_bits(acc0_32);
+    } else {
+        enc0 = encode_sticky_i64_or_nonfin_to_dtype_int(acc0_64, nf0, dt_raw);
+    }
+
+    uint out_base = tok * pc.out_dim + rm0;
+    if (is_f32_out) {
+        y_out_buf.data[out_base] = enc0;
+        return;
+    }
+
+    if (has_rm1 && ((out_base & 1u) == 0u)) {
+        uint enc1 = 0u;
+        if (use_i32_torch && nf1 == 0u) {
+            enc1 = (dt_raw == LSI4_GPU_DTYPE_BF16)
+                ? rne_sticky_i32_to_bf16_bits(acc1_32)
+                : rne_sticky_i32_to_f16_bits(acc1_32);
+        } else {
+            enc1 = encode_sticky_i64_or_nonfin_to_dtype_int(acc1_64, nf1, dt_raw);
+        }
+        y_out_buf.data[out_base >> 1u] = pack_u16_pair(enc0, enc1);
+    } else {
+        LSI4_ATOMIC_STORE_U16_SLOT(y_out_buf.data, out_base, enc0);
+        if (has_rm1) {
+            uint enc1 = 0u;
+            if (use_i32_torch && nf1 == 0u) {
+                enc1 = (dt_raw == LSI4_GPU_DTYPE_BF16)
+                    ? rne_sticky_i32_to_bf16_bits(acc1_32)
+                    : rne_sticky_i32_to_f16_bits(acc1_32);
+            } else {
+                enc1 = encode_sticky_i64_or_nonfin_to_dtype_int(acc1_64, nf1, dt_raw);
+            }
+            LSI4_ATOMIC_STORE_U16_SLOT(y_out_buf.data, out_base + 1u, enc1);
+        }
+    }
+}

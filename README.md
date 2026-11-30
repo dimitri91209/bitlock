@@ -1,0 +1,318 @@
+# BitLock
+
+**Authors:** Dimitri Spencer (First Author), with Gemini Argon, Gemini Hydrogen, and Gemini Carbon (Co-Authors)
+
+**BitLock** (`bitlock` / `lsi4` v0.3) is a data-free, `100%` bit-exact quantization compiler and zero-decompression GPU runtime for `.safetensors` models across **`FP32`**, **`FP16`**, **`BF16`**, **`FP8`** (`E4M3` / `E5M2`), **`INT8`**, **`GPTQ` / `AWQ` `INT4`**, and **`NVFP4`** (`E2M1` + `UE4M3`).
+
+Instead of rounding weights or wrapping shards in slow entropy coders (`0` `zstd`, `LZ4`, `ANS`, or Huffman), BitLock strips redundant exponent, sign, and zero bits offline into `256`-byte-aligned `[16 x 64]` hardware tiles and executes them **directly from GPU VRAM** with zero dense weight unpacking.
+
+Every quantized checkpoint satisfies three hard invariants against the unmodified `.safetensors` input:
+
+- **Smaller (`quantized_bytes < original_bytes`, `100%` Bit-Exact):** Every weight round-trips bit-for-bit (`bitlock verify` -> `outcome_lossless_match == true`). Any tensor that cannot both shrink byte size and beat native latency stays verbatim `Passthrough`.
+- **Faster (`bitlock_tok_s > native_safetensors_tok_s`, Eager & Graph):** Streams `10.9%–48.4%` fewer weight bytes directly into hardware dot-product and Cooperative-Matrix / Matrix-Core units (`0` scratch unpacks, `0` per-token host syncs, `0` steady-state allocations).
+- **Zero Greedy Token Flips (`free_running_divergences == 0`, `0` Ties):** Verified across `23/23` standard equivalence cases (`7` input dtypes), `allenai/OLMoE-1B-7B-0924-Instruct` (`64` experts), and `27/27` multimodal (`Conv1d`/`2d`/`3d`) & `2D`/`3D` `MoE` checkpoints.
+
+**Quick Links:** [License (`Apache-2.0`)](LICENSE) · [`432` Lean `4.35.0` Theorems (`0` `sorryAx`)](proofs/README.md) · [Accumulator Width Law](proofs/ACCUMULATOR_WIDTH_REFERENCE.md) · [`202` Vulkan SPIR-V `1.6` Shaders](gpu_vulkan/VULKAN_SPIRV_AUDIT.json) · [`119` RDNA 4 `.hsaco` Kernels](gpu_amd/MULTI_ARCH_ISA_AUDIT.json) · [Known Issues](KNOWN_ISSUES.md)
+
+---
+
+## Table of Contents
+
+1. [Quantization Backbone: Lean-Proved Float-to-`Int` Theorem & Lossless Hadamard Rotation](#1-quantization-backbone-lean-proved-float-to-int-theorem--lossless-hadamard-rotation)
+2. [Verified Benchmarks (`Vulkan 1.3+` & `AMD RDNA 4 HIP`)](#2-verified-benchmarks-vulkan-13--amd-rdna-4-hip)
+3. [Supported Platforms & Backends](#3-supported-platforms--backends)
+4. [Quick Start & KV Cache Sizing](#4-quick-start--kv-cache-sizing)
+5. [Serving Through `vLLM`, `Transformers Serve`, `OpenCode` & `Lemonade`](#5-serving-through-vllm-transformers-serve-opencode--lemonade)
+6. [CLI, Flags, Environment Variables & Library Discovery](#6-cli-flags-environment-variables--library-discovery)
+7. [Building From Source (`--offline`) & Proof Replay](#7-building-from-source---offline--proof-replay)
+8. [Lean `4.35.0` Proof Index, Roadmap & License](#8-lean-4350-proof-index-roadmap--license)
+
+---
+
+## 1. Quantization Backbone: Lean-Proved Float-to-`Int` Theorem & Lossless Hadamard Rotation
+
+BitLock rests on a simple machine-checked mathematical observation: **every finite binary floating-point weight is already an exact integer scaled by a shared block power of two.** Lifting floats into exact intermediate integers ($\mathbb{Z}$) makes Walsh–Hadamard ($H_{64}$) rotation **100% lossless**—solving the IEEE butterfly rounding drift that previously prevented exact float-to-integer rotation in `QuIP#`, `QuaRot`, and `SpinQuant`—before peeling weights into compact hardware target dtypes:
+
+```mermaid
+flowchart LR
+    A["1. Exact Float-to-Int Dyadic Lift (clz / Octave Windows)"] --> B["2. Lossless Integer Hadamard Rotation (H64 over Z)"]
+    B --> C["3. Peeling Into Target Dtypes (2:4 Sparse-INT4, INT8, Compact Float)"]
+    C --> D["4. Cauchy-Schwarz ExactFunnel + Sticky Int → Single RNE"]
+```
+
+### 1.1 Expressing Floats as Exact Integers & Lossless $H_{64}$ Rotation (`Float <-> Int`)
+
+**1. Exact `Float <-> Int` Dyadic Bijection (`DyadicOctaveBijection.lean`):** Any normal float $w = (-1)^s (2^P + m) \cdot 2^{e - B - P}$ across `FP8`, `BF16`, `FP16`, `FP32`, and `FP64` factors relative to a block top exponent $e_{\max}$ into an **exact signed integer** $Q \in \mathbb{Z}$ (`clz_octave_recovery_bijection`, `clz64_octave_recovery_bijection`, `baost4_universal_full_domain_roundtrip`, `baost4_f64_full_domain_roundtrip`). Within a `4`-octave window, a single leading-zero count (`clz`) recovers $(s, e, m)$ in **zero per-weight exponent bits**:
+
+$$
+Q = (-1)^s (2^P + m)\,2^{3 - (e_{\max} - e)} \in \mathbb{Z}, \qquad k = \mathrm{msb}(|Q|) - P, \qquad e = e_{\max} - (3 - k), \qquad m = (|Q| \gg k) - 2^P
+$$
+
+**2. Lossless Walsh–Hadamard Rotation Over $\mathbb{Z}$ (`Hadamard64AndResidualPeeling.lean`):** Prior Hadamard quantizers multiply by $\frac{1}{\sqrt{n}}$ in IEEE float, losing low bits at every butterfly stage. Once floats are lifted to exact intermediate integers $z \in \mathbb{Z}$ (`i32` / `i64` octave windows, summed across arbitrarily wide exponent spans via $H_{2^k}(a + b) = H_{2^k} a + H_{2^k} b$, `fwht_add`), choosing block width $2^k = 64 = 2^6$ ($\sqrt{64} = 8 = 2^3$) turns normalization and inversion into an **exact `6`-bit shift** (`fwht_isometry`, `WalshHadamard64_Isometry`, `WalshHadamard64_Involution`):
+
+$$
+\langle H_{64} x,\; H_{64} z \rangle \;=\; 64\,\langle x, z \rangle, \qquad \bigl(H_{64}(H_{64} z)\bigr) \gg 6 \;=\; z
+$$
+
+Weights rotate offline (`0` float ops, `0` rounding drift, `0` extra weight bytes; `h64_int32_pipeline_nonOverflow_18oct` certifies single-register `i32` execution on `BF16`/`FP8`/`NVFP4`, with `i64` windows on `FP16`/`FP32`), suppressing channel spikes by `3.1x–4.8x` with `100%` bit-exact invertibility. *(Natural `0-Op` zero and `1-Op` `2:4` sparse tiles are screened **before** $H_{64}$, since $H_{64}$ densifies single-lane spikes: `h64_canonical_sparse_densification`.)*
+
+### 1.2 Lowering Intermediate Integers Into Target Dtypes (See [`proofs/`](proofs/README.md) for All `432` Theorems)
+
+From those exact intermediate integers, BitLock peels and packs `[16 x 64]` tiles ($H_{64} z = W_{\mathrm{hi}} + R$, `multi_tier_cascade_peeling_exact`) into whichever target representation is **both smaller and faster** than native `.safetensors` (every per-dtype bijection and byte-budget certificate is machine-checked in [`proofs/`](proofs/README.md) for study and reuse):
+
+- **Unpruned `2:4` Sparse-`INT4` (`sw_ix = 0x44444444`) & `Dual-INT4` Slicing:** Constant selector `sw_ix = 0x44444444` maps contiguous lanes `(0, 1)` so unpruned `NVFP4` (`2w = p + q`) and dense `INT4` sub-tiles run directly on `2:4` Sparse Matrix Cores ($\mathrm{SWMMAC}([a,a], [p,q,0,0], \mathtt{0x44444444}) = 2aw$), paired with `0x00ED9C84` natural `2:4` selectors and radix-`16` `Dual-INT4` / `(v + 8) >> 4` residual peeling (`Sparse2of4AndCoalescing.lean`, `ExactFunnelAndDirectLayout.lean`).
+- **Offline `.g_idx` Sort & Strict Roofline Gate:** `GPTQ` `.g_idx` columns sort canonically offline (`0` runtime permutation scratches), and any tensor that cannot beat **both** `native_bytes` and native roofline latency stays verbatim `Passthrough`.
+- **Cauchy–Schwarz `ExactFunnel` (`lm_head`):** `Plane-A` (`W_hi` + upward-rounded block $L_2$ residual norms $\hat{\rho}_{i,b}$ in VRAM) prunes `> 95%–99.99%` of vocabulary rows on GPU before `Pass-3` evaluates surviving rows from host-mapped `Plane-B` in pure integer arithmetic (`0` float ops, `0` false negatives: `exact_funnel_zero_greedy_divergence`):
+
+$$
+\ell_i(x) \;\le\; U_i(x) := \hat{\ell}_i(x) + \sum_b \|\tilde{x}_b\|_2\,\hat{\rho}_{i,b}, \qquad U_i(x) < \max_j \bigl(\hat{\ell}_j(x) - E_j(x)\bigr) \implies \text{row } i \text{ pruned}
+$$
+
+| Source Dtype | Compact `[16 x 64]` Tile Representation (`1,024` Weights) | Tile Size vs Native | Byte Savings | Primary GPU Fast Path |
+| :---: | :--- | :-: | :-: | :--- |
+| **`BF16`** | `8`-octave (`3`-bit $\Delta e$), `15`-octave (`4`-bit shift), or `H64` peeled tiles + `16 B` `e_max` | `1,424–1,552 B` vs `2,048 B` | **`-24.2%` to `-30.5%`** | `2x16`-bit integer unpack -> `BF16` `CoopMat` / `WMMA` / `fdot2` |
+| **`FP16`** | `8`-octave (`3`-bit $\Delta e$) or `12`-octave (`14`-bit `code14` + sign bitmap) + `16 B` `e_max` | `1,808–1,984 B` vs `2,048 B` | **`-3.1%` to `-11.7%`** | Inline outlier patch + `2x16`-bit unpack -> `FP16` `CoopMat` / `WMMA` |
+| **`FP32`** | `2`/`3`-limb integer slices or `8`-octave `23`-bit mantissa + `3`-bit $\Delta e$ + `16 B` `e_max` | `2,064–3,472 B` vs `4,096 B` | **`-15.2%` to `-49.6%`** | Multi-limb `INT8` dot / `FP32` unpack -> `StickySuperAccI128` |
+| **`FP8 E4M3`** | `4`-bit sign+mantissa nibble + `3`-bit $\Delta e$ + `16 B` `e_max` (`15`-bit dyadic int) | `912 B` vs `1,024 B` | **`-10.9%`** | Dedicated `gemv_fp8_fast` / `2`-limb `INT8` `CoopMat` -> `StickyAccI64` |
+| **`INT8` / `GPTQ` / `NVFP4`** | `H64` + `sw_ix = 0x44444444` `Dual-INT4`, `2:4` `0x00ED9C84`, `(v+8)>>4` peel & `.g_idx` sort | `384–960 B` vs `512–1,024 B` | **Up to `-48.4%`** | Dedicated single-dtype `OpSDot` / `V_DOT` / `CoopMat` -> `StickyAccI32`/`I64` |
+
+### 1.3 Narrowest Sticky Integer Accumulators & Zero Double-Rounding ([`ACCUMULATOR_WIDTH_REFERENCE.md`](proofs/ACCUMULATOR_WIDTH_REFERENCE.md))
+
+Rounding an exact sum to `FP32` and then to `BF16`/`FP16` causes midpoint double-rounding flips (e.g., $2^{24} + 2^{15} + 1 \to 2^{24} + 2^{16} \to 2^{24} + 2^{17}$ instead of `RNE` $2^{24}$). BitLock accumulates in exact integer/dyadic arithmetic up to **one final IEEE-754 `RNE` cast**, isolating three standalone accumulator widths (`0` cross-width header bloat):
+
+- **`StickyAccI32` (`30`-bit signed window, `< 2^{29}`):** Default for `<= 64`-col inner dots, `WHT-64`, fixed-scale `INT4 x INT8` (`K <= 2,097,151`) & `INT8 x INT8` (`K <= 131,071`), `OLMoE` `top_k <= 8` combine, and `2`-term `BF16`/`FP16` residual adds.
+- **`StickyAccI64` (`62`-bit signed window + sticky LSB, native `int64` or `Profile_Core13` `uvec2`):** Cross-tile `K`-merges, `Split-K`, `ExactFunnel` `Pass-1`/`Pass-3`, `.g_idx` `GPTQ` `8`-col bounded-span sums, and `>= 3`-term / `FP32`-operand backbone ops.
+- **`StickySuperAccI128` (`126`-bit `2 x u64` + sticky LSB = `102` guard bits above `FP32`):** Strictly isolated to `FP32`/`FP64` weights, sub-`64` companion `GEMM`, and `FP32`-I/O `MoE` (`0` `u128` instructions anywhere else, enforced by `build_and_audit.py`).
+
+---
+
+## 2. Verified Benchmarks (`Vulkan 1.3+` & `AMD RDNA 4 HIP`)
+
+Measured strictly against unmodified `.safetensors` checkpoints on **AMD Radeon AI PRO R9700 (`gfx1201`)** with `0` teacher-forced evaluations, `0` ties, and `outcome_lossless_match == true`:
+
+### 2.1 Pure Cross-Vendor Vulkan `1.3+` (`--backend vulkan`, `RADV GFX1201`, `rocm_libraries_loaded = []`)
+
+| Checkpoint (`--accuracy-mode compact`) | Dtype | Compression Ratio | Native -> BitLock Eager (`tok/s`) | Native -> BitLock Graph (`tok/s`) | Flips / Ties |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| **`TinyLlama-1.1B`** | `FP32` | **`1.144x`** (`156` tensors) | `37.89 -> 81.86` (**`2.16x`**) | `37.95 -> 83.03` (**`2.19x`**) | **`0` / `0`** |
+| **`Pythia-410M`** | `FP16` | **`1.085x`** (`98` tensors) | `351.81 -> 367.71` (**`1.05x`**) | `356.37 -> 376.72` (**`1.06x`**) | **`0` / `0`** |
+| **`TinyLlama-1.1B`** | `BF16` | **`1.310x`** (`2.20 -> 1.68 GB`) | `211.14 -> 224.78` (**`1.06x`**) | `212.31 -> 226.53` (**`1.07x`**) | **`0` / `0`** |
+| **`TinyLlama-1.1B`** | `FP8 E4M3` | **`1.099x`** (`152` tensors) | `115.13 -> 137.04` (**`1.19x`**) | `116.04 -> 136.80` (**`1.18x`**) | **`0` / `0`** |
+| **`TinyLlama-1.1B`** | `W8A8 INT8` | **`1.048x`** (`156` tensors) | `99.05 -> 118.78` (**`1.20x`**) | `99.70 -> 119.04` (**`1.19x`**) | **`0` / `0`** |
+| **`TinyLlama-1.1B`** | `GPTQ INT4` | **`1.079x`** (`156` tensors) | `95.75 -> 133.01` (**`1.39x`–`1.42x`**) | `96.71 -> 134.66` (**`1.39x`–`1.43x`**) | **`0` / `0`** |
+| **`TinyLlama-1.1B`** (`--fp4=true`) | `NVFP4` | **`1.075x`** (`156` tensors) | `115.26 -> 173.11` (**`1.50x`–`1.53x`**) | `116.12 -> 173.15` (**`1.49x`–`1.50x`**) | **`0` / `0`** |
+| **`OLMoE-1B-7B-0924-Instruct`** (`64` Experts) | `BF16` | **`1.301x`** (`13.84 -> 10.64 GB`) | `166.56 -> 171.31` (**`1.03x`**) | `167.38 -> 172.32` (**`1.03x`**) | **`0` / `0`** |
+
+- **`23/23` Standard Equivalence Cases (`Vulkan`):** `100%` PASS across all `7` primary dtypes, `--disable-*` lockouts, `--accuracy-mode strict`, and `--max-memory 512M` bounded-RAM multi-chunk streaming (`0` divergences, `0` ties).
+- **`27/27` Multimodal (`Conv1d`/`2d`/`3d`) & `2D`/`3D` `MoE` + `vLLM` DMA-BUF:** `27/27` PASS across vision, audio, and fused/separate `MoE` (`0 / 2,592` divergences, **`1.05x–1.44x`** speedups up to **`1,984.42 tok/s`**), plus zero-copy PyTorch `<->` Vulkan `VK_EXT_external_memory_dma_buf` PASS.
+- **`12/12` Cross-Vendor Portability Matrix:** `Tier {A, B, C} x Storage {Full, Core13} x Subgroup {32, 64}` produces `100%` bit-identical token sequences across every hardware profile.
+
+### 2.2 AMD RDNA 4 HIP (`--backend hip`, `gfx1201` Dedicated Wave32 Kernels)
+
+- **Verified `BF16` / `FP16` / `FP32` / `OLMoE-1B-7B` & `27/27` Multimodal/`MoE`:** `119/119` Wave32 `.hsaco` kernels pass static ISA audits (`<= 96` VGPRs, `<= 32 KiB` `.text`, `0` register spills, `0` True16 `.l`/`.h`); `FP32` (`1.65x`), `FP16` (`1.14x`), `BF16` (`1.18x`), `OLMoE-1B-7B` (`-23.14%`), and `27/27` Multimodal/`MoE` pass with `0` divergences.
+- **Locked Kernel Note:** `gpu_amd/rdna4/` is currently write-locked while Vulkan `1.3+` serves as the primary universal backend; `4` known RDNA 4 rounding/CSR items scheduled for Roadmap Item #4 are documented in [`KNOWN_ISSUES.md`](KNOWN_ISSUES.md) (use `--backend vulkan` for `FP8` decode in the meantime).
+
+---
+
+## 3. Supported Platforms & Backends
+
+One quantized `.safetensors` directory runs unmodified across every target (`0` format forks):
+
+| Platform / GPU Target | Backend | Execution Tier & Storage Profile | Status |
+| :--- | :---: | :--- | :---: |
+| **Linux — AMD RDNA 4 (`gfx1201` / `gfx1200`)** | `vulkan` & `hip` | Vulkan Tier A (`CoopMat`) / Tier B (`OpSDot`) + `Profile_Full`; or HIP Wave32 | **Hardware Certified** |
+| **Linux / Windows — NVIDIA (Turing -> Blackwell)** | `vulkan` | Decode Tier B (`OpSDot`), Prefill Tier A (`CoopMat`) + `Profile_Full` | **Supported (`Vulkan 1.3+`)** |
+| **Linux / Windows — AMD RDNA 2 / RDNA 3 & Intel Arc (Xe / Xe2)** | `vulkan` | Decode Tier B (`OpSDot`), Prefill Tier A (`CoopMat`) + `Profile_Full` | **Supported (`Vulkan 1.3+`)** |
+| **macOS — Apple Silicon (`M1`–`M4` via `MoltenVK` `1.3+`)** | `vulkan` | Tier C / Tier B + `Profile_Core13` (`<= 128 B` PC, `<= 16 KiB` shmem, unified RAM) | **Supported (`Profile_Core13`)** |
+| **Mobile / ARM — Qualcomm Adreno & Arm Mali / Immortalis** | `vulkan` | Tier B / Tier A, `Profile_Full` or `Profile_Core13` (`subgroupSize` `16`–`128`) | **Supported (`Vulkan 1.3+`)** |
+| **CPU-Only Hosts & Headless CI — Mesa `lavapipe`** | `vulkan` | Tier C + `Profile_Core13` (`LSI4_VULKAN_DEVICE=llvmpipe`) | **Supported (Software ICD)** |
+
+> [!NOTE]
+> **Dedicated `CPU` (`Zen 4 AVX-512 VNNI`) & `AMD Instinct CDNA 3/4` (`gfx942` / `gfx950`) Ports:**
+> Offline quantization (`quantize-model`), bit-exact `verify`, `inspect`, and `dequantize` run natively on any `x86_64` / `aarch64` CPU today. Until the dedicated `AVX-512 VNNI` and Wave64 `CDNA 3/4` ([`GFX942_GFX950_GFX1250_IMPLEMENTATION_PLAN.md`](GFX942_GFX950_GFX1250_IMPLEMENTATION_PLAN.md)) v0.3 runtime ports land, use **`--backend vulkan`** (via `RADV`/`AMDVLK` on Instinct GPUs or Mesa `lavapipe` on CPU-only hosts).
+
+---
+
+## 4. Quick Start & KV Cache Sizing
+
+### 4.1 Quantize & Verify Offline on CPU
+
+```bash
+# 1. Quantize any HuggingFace .safetensors model directory (data-free, bounded RAM):
+./engine/target/release/bitlock quantize-model \
+  --input ./models/OLMoE-1B-7B-0924-Instruct \
+  --output ./models/OLMoE-1B-7B-0924-Instruct-bitlock \
+  --max-memory 32G \
+  --accuracy-mode compact
+
+# 2. Verify 100% bit-exact lossless reconstruction against the original checkpoint:
+./engine/target/release/bitlock verify \
+  --input ./models/OLMoE-1B-7B-0924-Instruct-bitlock \
+  --original ./models/OLMoE-1B-7B-0924-Instruct \
+  --with-inspect \
+  --max-memory 16G
+```
+
+*(Or run `./engine/target/release/bitlock --config bitlock.yaml`.)*
+
+### 4.2 Run GPU Self-Tests, Benchmarks & Python Inference
+
+```bash
+# Built-in GPU bit-exactness & ExactFunnel self-test (zero ROCm/CUDA/Python required):
+LSI4_VULKAN_BIN_DIR="$PWD/gpu_vulkan/bin" ./engine/target/release/bitlock gpu-verify --backend vulkan
+
+# End-to-end Eager + Reusable Command-Buffer Graph decode benchmark:
+LSI4_VULKAN_BIN_DIR="$PWD/gpu_vulkan/bin" ./engine/target/release/bitlock model-bench \
+  --model ./models/OLMoE-1B-7B-0924-Instruct-bitlock \
+  --backend vulkan --graph --gen-tokens 64 --max-seq-len 2048
+
+# Prompt generation via Python CLI:
+python3 scripts/run_checkpoint.py \
+  --model ./models/OLMoE-1B-7B-0924-Instruct-bitlock \
+  --backend vulkan \
+  --prompt "Explain why dyadic integer accumulation prevents double rounding." \
+  --max-new-tokens 128
+```
+
+Load directly in HuggingFace `Transformers` (`dequantize=False`, compressed planes stay on GPU):
+
+```python
+import sys
+sys.path.insert(0, "integrations")
+from lsi4_hf import load_lsi4_CausalLM
+
+model, tokenizer = load_lsi4_CausalLM(
+    "./models/OLMoE-1B-7B-0924-Instruct-bitlock",
+    backend="vulkan",  # or "hip" on AMD RDNA 4
+    device="cuda",
+)
+```
+
+### 4.3 Sizing the KV Cache (`--max-seq-len`)
+
+`Lsi4ModelRunner` pre-allocates a static-address `KV` cache in native activation precision (`BF16`/`FP16` = `2 B`, `FP32` = `4 B`; quantized `FP8`/`INT8`/`INT4` KV caches are on the roadmap) for `0`-allocation graph replay:
+
+$$
+\text{KV Cache Bytes} = 2 \times L \times H_{\text{kv}} \times D_{\text{head}} \times S_{\max} \times B_{\text{act}}
+$$
+
+| Model | $L \times H_{\text{kv}} \times D_{\text{head}}$ | Dtype | Per `1K` Tokens | `--max-seq-len 4096` | `--max-seq-len 32768` |
+| :--- | :---: | :---: | :-: | :-: | :-: |
+| **TinyLlama-1.1B (`GQA`)** | `22 x 4 x 64` | `BF16` | `22 MiB` | `88 MiB` | `704 MiB` |
+| **OLMoE-1B-7B (`64` Experts)** | `16 x 16 x 64` | `BF16` | `64 MiB` | `256 MiB` | `2.00 GiB` |
+| **Pythia-410M (`MHA`)** | `24 x 16 x 64` | `FP16` | `96 MiB` | `384 MiB` | `3.00 GiB` |
+| **Llama-3-8B (`GQA`)** | `32 x 8 x 128` | `BF16` | `128 MiB` | `512 MiB` | `4.00 GiB` |
+
+*(Note: `ExactFunnel` `Plane-B` vocabulary tails stay in host-mapped RAM and do not consume discrete GPU VRAM.)*
+
+---
+
+## 5. Serving Through `vLLM`, `Transformers Serve`, `OpenCode` & `Lemonade`
+
+Generate ready-to-run launcher scripts and JSON configs in one command:
+
+```bash
+./engine/target/release/bitlock emit-configs \
+  --config bitlock.yaml \
+  --model ./models/OLMoE-1B-7B-0924-Instruct-bitlock \
+  --model-id olmoe-1b-7b-bitlock \
+  --backend vulkan --host 127.0.0.1 --port 8096 --out-dir runtime_configs
+```
+
+- **`vLLM` (`integrations/lsi4_vllm`):** Serves `--quantization lsi4` with zero-copy Linux `DMA-BUF` PyTorch `<->` Vulkan tensor sharing (`0` PCIe bounce copies), turning BitLock's weight savings directly into larger paged KV capacity:
+  ```bash
+  PYTHONPATH="$PWD/integrations:${PYTHONPATH:-}" LSI4_BACKEND=vulkan LSI4_VULKAN_BIN_DIR="$PWD/gpu_vulkan/bin" \
+    vllm serve ./models/OLMoE-1B-7B-0924-Instruct-bitlock --quantization lsi4 --dtype bfloat16 --max-model-len 4096
+  ```
+- **`Transformers Serve` / `OpenCode` / `Lemonade`:** Run `bash runtime_configs/run_transformers_lsi4_serve.sh` and point `OpenCode` (`runtime_configs/opencode.json`) or `Lemonade` (`runtime_configs/register_lemonade_lsi4.sh`) at the local OpenAI-compatible endpoint. A zero-Python native Rust `bitlock serve` HTTP server is scheduled in Roadmap Item #1.
+
+---
+
+## 6. CLI, Flags, Environment Variables & Library Discovery
+
+### 6.1 CLI Subcommands (`BITLOCK_*` env < `--config bitlock.yaml` < CLI flags)
+
+| Subcommand | Purpose |
+| :--- | :--- |
+| `quantize-model` | Quantize a `.safetensors` directory or file (`--input <in> --output <out> [--accuracy-mode compact\|strict] [--max-memory 32G] [--roofline-passthrough]`). |
+| `verify` | Bit-for-bit lossless check against unmodified original `.safetensors` (`--input <quant> --original <orig> [--with-inspect]`). |
+| `inspect` | Emit JSON breakdown of per-tensor descriptors, tile formats, `Plane-A`/`Plane-B` sizes, and compression ratios. |
+| `dequantize` | Reconstruct bit-exact native `.safetensors` shards from a quantized directory or `.lsi4` stream. |
+| `gpu-verify` | Run built-in hardware dequant, `ExactFunnel` (`BF16`/`FP32`/`FP64`), `NVFP4`, and Cold-L3 parity self-tests (`--backend vulkan\|hip\|both`). |
+| `model-bench` | Pure-Rust `Lsi4ModelRunner` greedy generation & decode throughput benchmark (`--model <dir> --backend vulkan [--graph]`). |
+| `emit-configs` | Generate `vLLM`, `Transformers Serve`, `OpenCode`, and `Lemonade` configs (`--model <dir> --out-dir runtime_configs`). |
+| `quantize` / `slice-safetensors` / `cpu-bench` | Single-shard `.lsi4` stream quantizer, `.safetensors` tensor-slicing helper, and synthetic host codec benchmark. |
+
+- **Accuracy Modes:** `compact` (default: multi-slice integer tiles, `-0.0 -> +0.0` dot-invariant canonicalization, Two-Plane `ExactFunnel` on `lm_head`) vs `strict` (`--accuracy-mode strict` / `--bitwise-strict`: preserves `-0.0`, subnormals, `±Inf`, and distinct `NaN` bit payloads everywhere).
+- **`FP4` Output Policy:** `FP4` (`E2M1`) output planes default to disabled on targets without native `FP4` Matrix/Tensor Cores; existing `NVFP4` checkpoints always run losslessly, and `--fp4=true` explicitly enables `FP4` output planes (`--disable-{fp4,int4,sparse-int4,dense-int4,fp8,int8,bf16,fp16,fp32,f64}` lock out individual tiers).
+
+### 6.2 Key Environment Variables & Relocation Overrides
+
+Because `gpu_vulkan/bin/*.spv` (`202` shaders + `manifest.json`) and GPU driver libraries load dynamically at runtime, set explicit paths whenever moving binaries outside the repository root:
+
+| Variable | Default | When to Set Explicitly |
+| :--- | :---: | :--- |
+| `LSI4_VULKAN_BIN_DIR` | `<repo>/gpu_vulkan/bin` | **Required** when running `bitlock` / `liblsi4.so` outside the repo tree so `.spv` shaders are found. |
+| `LSI4_VULKAN_DEVICE` | *(first discrete GPU)* | Select GPU index (`0`, `1`) or name substring (`R9700`, `llvmpipe`) on multi-GPU or `lavapipe` hosts. |
+| `LSI4_VULKAN_LIB` | *(system `libvulkan`)* | Custom `libvulkan.so.1` / `vulkan-1.dll` / `libMoltenVK.dylib` path (NixOS, custom SDKs). |
+| `BITLOCK_BACKEND` (`LSI4_BACKEND`) | `auto` | Force `vulkan` or `hip`. |
+| `BITLOCK_MAX_MEMORY` / `BITLOCK_VRAM_MAX` | `auto` | Cap host RAM (`512M`–`60G`) or GPU VRAM residency (`~85%` free VRAM when `auto`). |
+| `BITLOCK_LIB_PATH` (`LSI4_LIB_PATH`) | `<repo>/engine/target/release` | Point Python `integrations/` at `liblsi4.so` / `.dylib` / `.dll` when using a custom `--target-dir`. |
+| `BITLOCK_HIP_LIB` & `BITLOCK_HIPBLASLT_LIB` | *(auto-probed)* | Point `--backend hip` at `libamdhip64.so.7` and `libhipblaslt.so.1` when `/opt/rocm` is absent. |
+| `LSI4_VULKAN_FORCE_{TIER,STORAGE}` / `SUBGROUP_SIZE` | `auto` | Diagnostic overrides (`{a,b,c}`, `{full,core13}`, `{8,16,32,64}`) for cross-vendor parity testing. |
+
+---
+
+## 7. Building From Source (`--offline`) & Proof Replay
+
+All components build offline with zero network access:
+
+```bash
+# 1. Compile & audit all 202 Vulkan 1.3 / SPIR-V 1.6 shaders + 20 self-tests + math-hazard sweep
+#    Requires: glslc, spirv-val, spirv-dis
+PYTHONDONTWRITEBYTECODE=1 python3 -B gpu_vulkan/build_and_audit.py --require-shaders
+PYTHONDONTWRITEBYTECODE=1 python3 -B gpu_vulkan/build_and_audit.py --self-test
+
+# 2. Build Rust CLI (`bitlock` / `lsi4`) & C-ABI library (`liblsi4.so`) + run 74 unit/Cold-L3 tests
+CARGO_BUILD_JOBS=8 cargo build --manifest-path engine/Cargo.toml --release --offline
+LSI4_VULKAN_BIN_DIR="$PWD/gpu_vulkan/bin" CARGO_BUILD_JOBS=8 \
+  cargo test --manifest-path engine/Cargo.toml --release --lib --offline -- --test-threads=1 --skip backends::cpu
+
+# 3. (Optional — AMD RDNA 4 HIP) Audit all 119 RDNA 4 Wave32 .hsaco kernels
+PYTHONDONTWRITEBYTECODE=1 python3 -B gpu_amd/build_and_audit.py --rdna4-only
+
+# 4. (Optional — Lean 4.35.0) Cold-build & kernel-check all 432 theorems (`Init`-only, 0 sorryAx)
+(cd proofs && LEAN_NUM_THREADS=4 LAKE_JOBS=4 lake build --no-ansi && \
+  LEAN_NUM_THREADS=4 lake env leanchecker --fresh LosslessSparseInt4)
+```
+
+---
+
+## 8. Lean `4.35.0` Proof Index, Roadmap & License
+
+### 8.1 Machine-Checked Lean `4.35.0` Proof Suite (`432` Theorems: `112` Primary + `320` Supporting)
+
+Every bijection, sparse selector, Hadamard bound, accumulator width cutoff, and command-buffer counter invariant in [`proofs/LosslessSparseInt4/`](proofs/README.md) compiles against Lean `4.35.0` `Init` alone (`0` Mathlib, `0` `sorryAx`, `{propext, Classical.choice, Quot.sound}` only):
+
+| Proof Module | Core Verified Results |
+| :--- | :--- |
+| **`DyadicOctaveBijection.lean`** | `clz32`/`clz64` octave recovery across `FP8` (`E4M3`/`E5M2`), `BF16`, `FP16`, `FP32`, `FP64`; full-domain bit-pattern round-trips; `NVFP4` (`E2M1`) `Dual-INT4` bijection. |
+| **`Sparse2of4AndCoalescing.lean`** | `0x00ED9C84` `6`-pair `2:4` selector bijection, `3`-mode quad decomposition (`0` `-8` overflow), and `SWMMAC == SMFMAC == denseQuadDot`. |
+| **`EntropyAndAmortization.lean`** | Constructive finite pigeonhole theorem, zero-entropy-coder dyadic bit-budget bounds, and sparse `TOPS` amortization laws. |
+| **`ExactFunnelAndDirectLayout.lean`** | Disjoint centered `Pass-1` split, Cauchy-Schwarz `RowEnvelope` bound, `exact_funnel_zero_greedy_divergence`, and `stored_bytes <= native_bytes` cap. |
+| **`Hadamard64AndResidualPeeling.lean`** | `WHT-64` isometry/involution & `i32` non-overflow, pre-`WHT` sparse priority, `(v+8)>>4` signed-coarse + `2:4` `INT4` peeling bijection, and bounded-RAM chunk laws. |
+| **`ZeroDivergenceExpDeltaAndFunnel.lean`** | `3b`/`4b` exponent-delta bijections, Two-Plane bitwise-OR exactness, upward-rounded `0`-false-negative `RowEnvelope`, and Voronoi half-ULP `RNE` tie safety. |
+| **`DirectMatrixCoreAndSuperacc.lean`** | Mixed-radix & `15`-octave `BF16` bijections, `StickyAccI64` single-step `RNE` (refuting `FP32 -> BF16` double rounding), `StickySuperAccI128`, and `AVX-512 VNNI` bias hoisting. |
+| **`Rdna4RuntimeAndSubformats.lean`** *(+ `8B`–`8D`)* | `2x16`-bit SWAR `BF16`/`FP16` unpack (`0` borrow bleed), `8`/`12`-octave & multi-dtype `ExactFunnel` (`FP64`), `StickyAccI32` `OLMoE` combine, and branchless `u32` `Conv1d`/`2d`/`3d` `im2col`. |
+| **`VulkanPortableRuntime.lean`** | Subgroup `{8..128}` invariance, dynamic `CoopMat` tiling, `Profile_Core13` `uvec2` `StickyAccI64`, `OpSDot == V_DOT`, self-resetting graph counters, `FP16` `2`-window CSR, `.g_idx` `GPTQ` `i64` collapse, and `0x44444444` `NVFP4` SWAR ballot skip. |
+
+### 8.2 Roadmap
+
+1. **Native Rust OpenAI-Compatible HTTP Server (`bitlock serve`):** Zero-Python `/v1/chat/completions` & `/v1/completions` server with streaming SSE and continuous batching built directly into `bitlock`.
+2. **Quantized Key-Value (`KV`) Cache Dtypes:** Optional `FP8`, `INT8`, and `INT4` static/paged `KV` cache modes alongside native `BF16`/`FP16`/`FP32` `KV` caches.
+3. **Dedicated Architecture Ports:** Port the v0.3 `8`/`12`-octave subformats and Two-Plane `ExactFunnel` stack to dedicated **AMD Instinct `CDNA 3/4` (`gfx942` / `gfx950`)** Wave64 `MFMA`/`SMFMAC` kernels ([`GFX942_GFX950_GFX1250_IMPLEMENTATION_PLAN.md`](GFX942_GFX950_GFX1250_IMPLEMENTATION_PLAN.md)) and **Host `CPU` (`AMD Zen 4 AVX-512 VNNI`)** + hybrid GPU/Host-RAM `MoE` expert offload.
+4. **AMD RDNA 4 HIP Kernel Alignment (`gpu_amd/rdna4/`):** Align the `4` frozen RDNA 4 rounding/CSR items in [`KNOWN_ISSUES.md`](KNOWN_ISSUES.md) (`FP16` inline pre-dot CSR, explicit `__builtin_fmaf` removal, uniform subnormal row scaling, and `FP8` monotonic CSR cursors) with the verified Vulkan `1.3+` shaders.
+
+### 8.3 License
+
+Licensed under the **Apache License, Version 2.0** ([`LICENSE`](LICENSE), [`NOTICE`](NOTICE)). Copyright (c) 2026 BitLock Maintainers & Contributors.
