@@ -73,9 +73,9 @@ pub use crate::common::gpu_abi_layout::{
 };
 pub use crate::common::hardware_specs::{
     rdna4_legacy_tier_peak_tops, rdna4_v3_tier_peak_tops, RDNA4_DRAM_BW_EFF_GBPS,
-    RDNA4_PEAK_TFLOPS_BF16, RDNA4_PEAK_TFLOPS_FP32, RDNA4_PEAK_TFLOPS_FP64,
-    RDNA4_PEAK_TOPS_DENSE_INT4, RDNA4_PEAK_TOPS_DUAL_INT4, RDNA4_PEAK_TOPS_FINESLICE,
-    RDNA4_PEAK_TOPS_SPARSE_INT4, RDNA4_PEAK_TOPS_SPARSE_INT8,
+    RDNA4_INFINITY_CACHE_BYTES, RDNA4_PEAK_TFLOPS_BF16, RDNA4_PEAK_TFLOPS_FP32,
+    RDNA4_PEAK_TFLOPS_FP64, RDNA4_PEAK_TOPS_DENSE_INT4, RDNA4_PEAK_TOPS_DUAL_INT4,
+    RDNA4_PEAK_TOPS_FINESLICE, RDNA4_PEAK_TOPS_SPARSE_INT4, RDNA4_PEAK_TOPS_SPARSE_INT8,
 };
 
 /// Encoded output of the legacy 7-substream block-aligned octave-sliced 2-of-4 sparse 4-bit integer
@@ -906,14 +906,22 @@ pub const fn subfmt_effective_peak_tops_rdna4(
 }
 
 /// Estimate the single-token `H_64` (`Wht64Dyadic`) activation-slicer execution time in seconds for
-/// reduction dimension `k_cols` (`8` bytes read+write + `6` butterfly stages per column on RDNA 4).
+/// reduction dimension `k_cols` (`8` bytes read+write in `64 MiB` RDNA 4 `L3` Infinity Cache at
+/// `>= 4x` GDDR6 bandwidth whenever `8 * k_cols <= RDNA4_INFINITY_CACHE_BYTES`, else GDDR6, plus `6`
+/// butterfly stages per column; `VulkanPortableRuntime.lean::vulkan_gddr6_multislice_vs_packed_float_roofline_law`).
 ///
 /// Used by: `estimate_tile_roofline_latency_sec` and `estimate_tensor_swizzled_roofline_beats_native`.
 /// Calls: None.
 #[inline]
 pub fn estimate_h64_activation_slicer_sec(k_cols: usize) -> f64 {
-    let bw = RDNA4_DRAM_BW_EFF_GBPS * 1e9;
-    let mem_s = ((k_cols * 8) as f64) / bw;
+    let act_bytes = k_cols.saturating_mul(8);
+    let bw_gddr6 = RDNA4_DRAM_BW_EFF_GBPS * 1e9;
+    let bw = if act_bytes <= RDNA4_INFINITY_CACHE_BYTES {
+        4.0 * bw_gddr6
+    } else {
+        bw_gddr6
+    };
+    let mem_s = (act_bytes as f64) / bw;
     let cmp_s = ((k_cols * 6) as f64) / (RDNA4_PEAK_TFLOPS_FP32 * 1e12);
     mem_s + cmp_s
 }

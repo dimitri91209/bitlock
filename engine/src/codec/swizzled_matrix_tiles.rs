@@ -4135,22 +4135,27 @@ pub(crate) fn encode_v3_swizzled_wave32_grid(
                             + tile_neg_zeros.len() * prelim1_rec_bytes;
                         let p_words_mult = if dtype == DtypeCode::F32 { 2usize } else { 1usize };
                         let p_out_words = (p.nat_csr.len() + tile_neg_zeros.len()) * p_words_mult;
+                        let tops_d =
+                            subfmt_effective_peak_tops_rdna4(d.subfmt, d.va_slices, dtype);
+                        let tops_p =
+                            subfmt_effective_peak_tops_rdna4(p.subfmt, p.va_slices, dtype);
                         let lat_d = estimate_tile_roofline_latency_sec(
-                            d_bytes,
-                            subfmt_effective_peak_tops_rdna4(d.subfmt, d.va_slices, dtype),
-                            0,
-                            false,
-                            m_rows,
+                            d_bytes, tops_d, 0, false, m_rows,
                         );
                         let lat_p = estimate_tile_roofline_latency_sec(
                             p_bytes,
-                            subfmt_effective_peak_tops_rdna4(p.subfmt, p.va_slices, dtype),
+                            tops_p,
                             p_out_words,
                             false,
                             m_rows,
                         );
+                        // Break equal-latency, equal-byte ties (`1,424 B` `subfmt 9` vs `subfmt 22`) by
+                        // higher Matrix-Core TOPS (`VulkanPortableRuntime.lean::vulkan_gddr6_multislice_vs_packed_float_roofline_law`),
+                        // preserving `demote_alt = Some(p)` so mixed-family tensors still coalesce to 1 launch.
                         if lat_d + 1e-15 < lat_p
-                            || ((lat_d - lat_p).abs() <= 1e-15 && d_bytes < p_bytes)
+                            || ((lat_d - lat_p).abs() <= 1e-15
+                                && (d_bytes < p_bytes
+                                    || (d_bytes == p_bytes && tops_d > tops_p)))
                         {
                             chosen = Some(d);
                             demote_alt = Some(p);
@@ -5398,10 +5403,14 @@ pub(crate) fn encode_v3_swizzled_wave32_grid(
     // splits into a single kernel family whenever `demote_alt` collapses `cur_fam_mask` to `1`
     // launch without exceeding `meta_cap` (and on `FP32` when saving the `2.5 us` extra launch
     // beats the `direct_load` byte delta).
-    if cur_fam_mask.count_ones() > 1
+    let any_h64_on_large_float = total_tiles >= 64
+        && slots
+            .iter()
+            .any(|s| s.chosen.as_ref().is_some_and(|t| t.h64));
+    if (cur_fam_mask.count_ones() > 1 || (any_h64_on_large_float && (cur_dyadic_tiles > 0 || any_prelim1_tiles)))
         && spec.num_experts <= 1
         && matches!(dtype, DtypeCode::BF16 | DtypeCode::F16 | DtypeCode::F32)
-        && cur_direct_float_tiles > 0
+        && (cur_direct_float_tiles > 0 || any_h64_on_large_float)
         && (cur_dyadic_tiles > 0 || any_prelim1_tiles)
     {
         let allow_new_vo = cur_has_vo
@@ -5410,11 +5419,13 @@ pub(crate) fn encode_v3_swizzled_wave32_grid(
             || (total_tiles >= 64
                 && effective_len(cur_payload_len, cur_meta_est, cur_has_vo, cur_any_promo) * 100
                     >= native_bytes * 99);
-        let mut swappable_indices: Vec<usize> = Vec::with_capacity(cur_direct_float_tiles);
+        let mut swappable_indices: Vec<usize> = Vec::with_capacity(cur_direct_float_tiles + 16);
         let mut all_have_dyadic_alt = true;
         for (idx, s) in slots.iter().enumerate() {
             if let Some(ref t) = s.chosen {
-                if !t.h64 && is_direct_float_subfmt(t.subfmt) {
+                if (!t.h64 && is_direct_float_subfmt(t.subfmt))
+                    || (total_tiles >= 64 && t.h64)
+                {
                     if let Some(ref alt) = s.demote_alt {
                         if !allow_new_vo && !alt.nat_csr.is_empty() {
                             all_have_dyadic_alt = false;
@@ -8179,6 +8190,62 @@ mod tests {
             decode_tcas_v3(&enc_lg.desc, &enc_lg.payload, &mut dec_lg).unwrap();
             assert_eq!(&dec_lg, raw_buf);
         }
+
+        // 2b. `BF16` `[128 x 512]` (`64` tiles >= 64): verify `subfmt 9` (`1,424 B`, `306.2 TOPS`)
+        // wins the `1,424 B == 1,424 B` tie over `subfmt 22` (`191.4 TFLOPS` + SWAR).
+        let mut raw_bf16_sub9 = vec![0u8; m_lg * k_lg * 2];
+        for r in 0..m_lg {
+            for c in 0..k_lg {
+                let sign_bit = (((r * 5 + c * 7) & 1) as u16) << 15;
+                let bf_bits: u16 = if (c & 3) < 2 {
+                    let mant7 = ((((r + c * 3) % 63) as u16) * 2 + 1) & 0x7F;
+                    sign_bit | (127u16 << 7) | mant7
+                } else {
+                    let mant7_even = (((r * 3 + c) % 63) as u16) << 1;
+                    sign_bit | (130u16 << 7) | (mant7_even & 0x7E)
+                };
+                let idx = r * k_lg + c;
+                raw_bf16_sub9[idx * 2..idx * 2 + 2].copy_from_slice(&bf_bits.to_le_bytes());
+            }
+        }
+        let spec_bf16_s9 = TcasV3EncodeSpec {
+            native_dtype: DtypeCode::BF16,
+            activation_dtype: DtypeCode::BF16 as u8,
+            role: TensorRole::LinearWeight2D,
+            m_rows: m_lg as u32,
+            k_cols: k_lg as u32,
+            accuracy_mode: AccuracyMode::OutputReferredBH7,
+            bitwise_strict: false,
+            ..Default::default()
+        };
+        let enc_bf16_s9 = encode_v3_swizzled_wave32_grid(
+            &spec_bf16_s9,
+            AccuracyMode::OutputReferredBH7,
+            &raw_bf16_sub9,
+            &raw_bf16_sub9,
+            m_lg,
+            k_lg,
+        )
+        .unwrap();
+        assert!(
+            !enc_bf16_s9.passthrough_preferred && enc_bf16_s9.payload.len() < raw_bf16_sub9.len()
+        );
+        let (_, ents_b9) = parse_v3_payload_directory(&enc_bf16_s9.payload).unwrap();
+        let sh_b9 = parse_swizzled_tile_plane_header(
+            v3_plane_slice(
+                &enc_bf16_s9.payload,
+                ents_b9
+                    .iter()
+                    .find(|e| (e.plane_flags & PLANE_FLAG_SWIZZLED_EV_OD) != 0)
+                    .unwrap(),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(sh_b9.subfmt, TILE_SUBFMT_T5_HYBRID_12B_IU8_SP4);
+        let mut dec_bf16_s9 = Vec::new();
+        decode_tcas_v3(&enc_bf16_s9.desc, &enc_bf16_s9.payload, &mut dec_bf16_s9).unwrap();
+        assert_eq!(dec_bf16_s9, raw_bf16_sub9);
 
         // 3. Zero-CSR fast `BF16`: `> 8`-octave `BF16` matrix (`[64 x 256]`, `16` tiles) on `!bitwise_strict`
         // promotes to `subfmt 21` (`0` `NAT_CSR`, `0` `HAS_FLAT_OUTLIERS`) instead of stranding outliers on `subfmt 22`.
