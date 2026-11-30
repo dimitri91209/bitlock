@@ -7,7 +7,7 @@ Copyright (c) 2026 BitLock Maintainers & Contributors
   ========================================
   Pure `Init`-only Lean `4.35.0` formal verification of the cross-vendor Vulkan `1.3+` /
   SPIR-V `1.6` portable compute runtime (`GENERAL_VULKAN_IMPLEMENTATION_PLAN.md` §8,
-  `Core Rule 13`), proving eleven primary theorems before shader authoring:
+  `Core Rule 13`), proving twelve primary theorems before shader authoring:
 
     1. **`vulkan_subgroup_reduce_agnostic_exact`:**
        For every power-of-two subgroup size `S ∈ {8, 16, 32, 64, 128}` and workgroup size
@@ -108,6 +108,26 @@ Copyright (c) 2026 BitLock Maintainers & Contributors
        `nvfp4_qb_active_iff_top2_mag` (`ExactFunnelAndDirectLayout.lean:554`), and proves exact
        subgroup-all `q_b` dot-product skip invariance (`0` dot-product drift when every lane in a
        subgroup has `mask == 0#32`).
+
+    12. **`vulkan_gddr6_multislice_vs_packed_float_roofline_law`:**
+       Exact rational (`10 fs` units, `0` float rounding) unified GDDR6 + Matrix-Core / SWAR-VALU
+       roofline theorem across all batch/token counts `nTokens >= 1`:
+       (1) all four register-accumulated multi-slice integer formats (`subfmt 9` `1,424 B` `306.2 TOPS`,
+           `subfmt 10` `1,600 B` `255.2 TOPS`, `subfmt 11` `1,728 B` `255.2 TOPS`, `subfmt 20` `1,936 B`
+           `208.8 TOPS`) strictly beat native `BF16` (`2,048 B`, `191.4 TFLOPS`) for ALL `nTokens >= 1`
+           and ALL `bw10 > 0`;
+       (2) packed-float `subfmt 22` (`1,424 B`, `191.4 TFLOPS` + `5,120` Wave32 `u32` SWAR unpack ops
+           at `24.0 TOPS`) degrades strictly slower than uncompressed native `BF16` (`2,048 B`) on
+           `540.0 GB/s` GDDR6 iff `nTokens >= 335` (`1x` tile unpack) / `nTokens >= 17` (per-token unpack);
+       (3) `subfmt 9` (`1,424 B`, `306.2 TOPS`) is Pareto-superior to `subfmt 22` across ALL `nTokens >= 1`
+           (tying in GDDR6 for `1 <= nTokens <= 226` and strictly beating `subfmt 22` iff `nTokens >= 227`
+           under `1x` unpack / `nTokens >= 12` per-token unpack, refuting `<`-only byte tie-breaking),
+           while `subfmt 10/11/20` obey exact GDDR6 ordering at `nTokens = 1` and strictly beat `subfmt 22`
+           iff `nTokens >= 257 / 280 / 316` (`1x` unpack) and `nTokens >= 14 / 15 / 17` (per-token unpack);
+       (4) evaluating `max(T_mem, T_cmp(1))` at `nTokens = 1` on `540.0 GB/s` GDDR6 erases `tops10`
+           sensitivity completely for all `tileBytes >= 1,424` and `tops10 >= 8` (`>= 0.8 TOPS`), and
+           `8 * kCols` (`kCols <= 8,388,608`) fits inside `64 MiB` `L3` where GDDR6 billing overestimates
+           `H_64` activation-slicer memory latency by `>= 4x` whenever `bwL3 >= 4 * bwGddr6`.
 
   Used by:
     - `LosslessSparseInt4` root library and `LosslessSparseInt4.AxiomAudit`
@@ -4665,6 +4685,219 @@ theorem vulkan_nvfp4_swar_qb_ballot_skip_exact :
     change e2m1TwiceVal c = lutNibbleSigned lutPosA c
     omega
 
+/-! ## 12. Unified GDDR6 & Matrix-Core Roofline Law (`Multi-Slice Int` vs `Packed-Float SWAR`) -/
+
+/-- Exact rational latency `(num / den)` in units of `10^-11` seconds (`10 fs`), avoiding all float rounding:
+    - `tileBytes` at `bw10` (`0.1 GB/s = 10^8 B/s`) takes `(1000 * tileBytes) / bw10` (`10 fs`),
+    - `ops` at `tops10` (`0.1 TOPS = 10^11 ops/s`) takes `ops / tops10` (`10 fs`). -/
+structure PosRat10fs where
+  num : Nat
+  den : Nat
+  deriving DecidableEq, Repr
+
+/-- Exact cross-multiplied non-strict rational inequality `a <= b`. -/
+def rat10fsLe (a b : PosRat10fs) : Prop :=
+  a.num * b.den ≤ b.num * a.den
+
+/-- Exact cross-multiplied strict rational inequality `a < b`. -/
+def rat10fsLt (a b : PosRat10fs) : Prop :=
+  a.num * b.den < b.num * a.den
+
+/-- Exact cross-multiplied rational equality `a == b`. -/
+def rat10fsEq (a b : PosRat10fs) : Prop :=
+  a.num * b.den = b.num * a.den
+
+/-- Exact rational addition `(a.num * b.den + b.num * a.den) / (a.den * b.den)`. -/
+def rat10fsAdd (a b : PosRat10fs) : PosRat10fs :=
+  ⟨a.num * b.den + b.num * a.den, a.den * b.den⟩
+
+/-- Exact rational roofline maximum `max(a, b)`. -/
+def rat10fsMax (a b : PosRat10fs) : PosRat10fs :=
+  if a.num * b.den ≤ b.num * a.den then b else a
+
+/-- GDDR6 `[16 x 64]` tile memory transfer time `(1000 * tileBytes) / bw10` (`10 fs`). -/
+def gddr6TileMem10fs (tileBytes bw10 : Nat) : PosRat10fs :=
+  ⟨1000 * tileBytes, bw10⟩
+
+/-- Zero-unpack `[16 x 64]` Matrix-Core roofline time `max(T_mem, (2048 * nTokens) / tops10)` (`10 fs`). -/
+def directIntTileRoofline10fs (tileBytes bw10 tops10 nTokens : Nat) : PosRat10fs :=
+  rat10fsMax (gddr6TileMem10fs tileBytes bw10) ⟨2048 * nTokens, tops10⟩
+
+/-- Packed-float SWAR (`subfmt 22`) `[16 x 64]` roofline time `max(T_mem, T_swar + T_wmma)` (`10 fs`). -/
+def swarFloatTileRoofline10fs (tileBytes bw10 wmmaTops10 swarOps valuTops10 nTokens : Nat) : PosRat10fs :=
+  rat10fsMax (gddr6TileMem10fs tileBytes bw10)
+    (rat10fsAdd ⟨swarOps, valuTops10⟩ ⟨2048 * nTokens, wmmaTops10⟩)
+
+private theorem cancel_pos_right {a b c : Nat} (_hc : 0 < c) (h : a * c < b * c) : a < b := by
+  rw [Nat.mul_comm a c, Nat.mul_comm b c] at h
+  exact Nat.lt_of_mul_lt_mul_left h
+
+/-- Monotonicity of exact rational `max`: if `a1 < a2` and `b1 < b2` (with positive denominators),
+    then `max(a1, b1) < max(a2, b2)`. -/
+theorem rat10fsMax_lt_of_lt_of_lt (a1 b1 a2 b2 : PosRat10fs)
+    (_ha1 : 0 < a1.den) (hb1 : 0 < b1.den) (ha2 : 0 < a2.den) (hb2 : 0 < b2.den)
+    (ha : rat10fsLt a1 a2) (hb : rat10fsLt b1 b2) :
+    rat10fsLt (rat10fsMax a1 b1) (rat10fsMax a2 b2) := by
+  unfold rat10fsMax rat10fsLt at *
+  by_cases h1 : a1.num * b1.den ≤ b1.num * a1.den <;>
+    by_cases h2 : a2.num * b2.den ≤ b2.num * a2.den
+  · simp only [h1, h2, ↓reduceIte]
+    exact hb
+  · simp only [h1, h2, ↓reduceIte]
+    have h2gt : b2.num * a2.den < a2.num * b2.den := Nat.lt_of_not_le h2
+    have hm1 : b1.num * b2.den * a2.den < b2.num * b1.den * a2.den :=
+      Nat.mul_lt_mul_of_pos_right hb ha2
+    have hm2 : b2.num * a2.den * b1.den < a2.num * b2.den * b1.den :=
+      Nat.mul_lt_mul_of_pos_right h2gt hb1
+    have hMid : b2.num * b1.den * a2.den = b2.num * a2.den * b1.den := by
+      rw [Nat.mul_assoc, Nat.mul_comm b1.den a2.den, ← Nat.mul_assoc]
+    have hLhs : b1.num * b2.den * a2.den = b1.num * a2.den * b2.den := by
+      rw [Nat.mul_assoc, Nat.mul_comm b2.den a2.den, ← Nat.mul_assoc]
+    have hRhs : a2.num * b2.den * b1.den = a2.num * b1.den * b2.den := by
+      rw [Nat.mul_assoc, Nat.mul_comm b2.den b1.den, ← Nat.mul_assoc]
+    have hChain : b1.num * a2.den * b2.den < a2.num * b1.den * b2.den := by
+      rw [← hLhs, ← hRhs]
+      exact Nat.lt_trans hm1 (by rw [hMid]; exact hm2)
+    exact cancel_pos_right hb2 hChain
+  · simp only [h1, h2, ↓reduceIte]
+    have hm1 : a1.num * a2.den * b2.den < a2.num * a1.den * b2.den :=
+      Nat.mul_lt_mul_of_pos_right ha hb2
+    have hm2 : a2.num * b2.den * a1.den ≤ b2.num * a2.den * a1.den :=
+      Nat.mul_le_mul_right a1.den h2
+    have hMid : a2.num * a1.den * b2.den = a2.num * b2.den * a1.den := by
+      rw [Nat.mul_assoc, Nat.mul_comm a1.den b2.den, ← Nat.mul_assoc]
+    have hLhs : a1.num * a2.den * b2.den = a1.num * b2.den * a2.den := by
+      rw [Nat.mul_assoc, Nat.mul_comm a2.den b2.den, ← Nat.mul_assoc]
+    have hRhs : b2.num * a2.den * a1.den = b2.num * a1.den * a2.den := by
+      rw [Nat.mul_assoc, Nat.mul_comm a2.den a1.den, ← Nat.mul_assoc]
+    have hChain : a1.num * b2.den * a2.den < b2.num * a1.den * a2.den := by
+      rw [← hLhs, ← hRhs]
+      exact Nat.lt_of_lt_of_le hm1 (by rw [hMid]; exact hm2)
+    exact cancel_pos_right ha2 hChain
+  · simp only [h1, h2, ↓reduceIte]
+    exact ha
+
+/-- **Primary Theorem 12 (`vulkan_gddr6_multislice_vs_packed_float_roofline_law`):**
+    Unified exact rational (`10 fs` units) GDDR6 (`540.0 GB/s` = `5400`) & RDNA 4 Matrix-Core /
+    Wave32 `u32` VALU (`24.0 TOPS` = `240`) roofline law comparing register-accumulated multi-slice
+    integer tiles (`subfmt 9` `1424 B` `306.2 TOPS`, `subfmt 10` `1600 B` `255.2 TOPS`, `subfmt 11`
+    `1728 B` `255.2 TOPS`, `subfmt 20` `1936 B` `208.8 TOPS`) against SWAR packed-float `subfmt 22`
+    (`1424 B`, `191.4 TFLOPS` + `5120` SWAR VALU ops) and native `BF16` (`2048 B`, `191.4 TFLOPS`). -/
+theorem vulkan_gddr6_multislice_vs_packed_float_roofline_law :
+    -- (1) Universal all-`N`, all-bandwidth strict dominance of `subfmt 9/10/11/20` over native `BF16`
+    (∀ (bw10 nTokens : Nat), 0 < bw10 → 1 ≤ nTokens →
+      (∀ (tileBytes tops10 : Nat), tileBytes < 2048 → 1914 < tops10 →
+        rat10fsLt (directIntTileRoofline10fs tileBytes bw10 tops10 nTokens)
+                  (directIntTileRoofline10fs 2048 bw10 1914 nTokens)) ∧
+      rat10fsLt (directIntTileRoofline10fs 1424 bw10 3062 nTokens)
+                (directIntTileRoofline10fs 2048 bw10 1914 nTokens) ∧
+      rat10fsLt (directIntTileRoofline10fs 1600 bw10 2552 nTokens)
+                (directIntTileRoofline10fs 2048 bw10 1914 nTokens) ∧
+      rat10fsLt (directIntTileRoofline10fs 1728 bw10 2552 nTokens)
+                (directIntTileRoofline10fs 2048 bw10 1914 nTokens) ∧
+      rat10fsLt (directIntTileRoofline10fs 1936 bw10 2088 nTokens)
+                (directIntTileRoofline10fs 2048 bw10 1914 nTokens)) ∧
+    -- (2) `subfmt 22` SWAR unpack compute inversion above the GDDR6 ridge (`N >= 335` 1x, `N >= 17` per-tok)
+    (∀ nTokens : Nat, 1 ≤ nTokens →
+      (rat10fsLt (directIntTileRoofline10fs 2048 5400 1914 nTokens)
+                 (swarFloatTileRoofline10fs 1424 5400 1914 5120 240 nTokens) ↔ 335 ≤ nTokens) ∧
+      (rat10fsLt (directIntTileRoofline10fs 2048 5400 1914 nTokens)
+                 (swarFloatTileRoofline10fs 1424 5400 1914 (5120 * nTokens) 240 nTokens) ↔ 17 ≤ nTokens)) ∧
+    -- (3) Exact GDDR6 `N = 1` ordering, `subfmt 9` Pareto superiority, & exact multi-slice `N*` crossovers
+    ((rat10fsEq (directIntTileRoofline10fs 1424 5400 3062 1)
+                (swarFloatTileRoofline10fs 1424 5400 1914 5120 240 1) ∧
+      rat10fsLt (directIntTileRoofline10fs 1424 5400 3062 1)
+                (directIntTileRoofline10fs 1600 5400 2552 1) ∧
+      rat10fsLt (directIntTileRoofline10fs 1600 5400 2552 1)
+                (directIntTileRoofline10fs 1728 5400 2552 1) ∧
+      rat10fsLt (directIntTileRoofline10fs 1728 5400 2552 1)
+                (directIntTileRoofline10fs 1936 5400 2088 1) ∧
+      rat10fsLt (directIntTileRoofline10fs 1936 5400 2088 1)
+                (directIntTileRoofline10fs 2048 5400 1914 1)) ∧
+     (∀ nTokens : Nat, 1 ≤ nTokens →
+       rat10fsLe (directIntTileRoofline10fs 1424 5400 3062 nTokens)
+                 (swarFloatTileRoofline10fs 1424 5400 1914 5120 240 nTokens) ∧
+       (rat10fsLt (directIntTileRoofline10fs 1424 5400 3062 nTokens)
+                  (swarFloatTileRoofline10fs 1424 5400 1914 5120 240 nTokens) ↔ 227 ≤ nTokens) ∧
+       (rat10fsLt (directIntTileRoofline10fs 1600 5400 2552 nTokens)
+                  (swarFloatTileRoofline10fs 1424 5400 1914 5120 240 nTokens) ↔ 257 ≤ nTokens) ∧
+       (rat10fsLt (directIntTileRoofline10fs 1728 5400 2552 nTokens)
+                  (swarFloatTileRoofline10fs 1424 5400 1914 5120 240 nTokens) ↔ 280 ≤ nTokens) ∧
+       (rat10fsLt (directIntTileRoofline10fs 1936 5400 2088 nTokens)
+                  (swarFloatTileRoofline10fs 1424 5400 1914 5120 240 nTokens) ↔ 316 ≤ nTokens) ∧
+       (rat10fsLt (directIntTileRoofline10fs 1424 5400 3062 nTokens)
+                  (swarFloatTileRoofline10fs 1424 5400 1914 (5120 * nTokens) 240 nTokens) ↔ 12 ≤ nTokens) ∧
+       (rat10fsLt (directIntTileRoofline10fs 1600 5400 2552 nTokens)
+                  (swarFloatTileRoofline10fs 1424 5400 1914 (5120 * nTokens) 240 nTokens) ↔ 14 ≤ nTokens) ∧
+       (rat10fsLt (directIntTileRoofline10fs 1728 5400 2552 nTokens)
+                  (swarFloatTileRoofline10fs 1424 5400 1914 (5120 * nTokens) 240 nTokens) ↔ 15 ≤ nTokens) ∧
+       (rat10fsLt (directIntTileRoofline10fs 1936 5400 2088 nTokens)
+                  (swarFloatTileRoofline10fs 1424 5400 1914 (5120 * nTokens) 240 nTokens) ↔ 17 ≤ nTokens))) ∧
+    -- (4) Refutation of overly-conservative `N = 1` TOPS erasure & GDDR6-billed `L3` `H_64` slicer heuristics
+    ((∀ (tileBytes tops10 : Nat), 1424 ≤ tileBytes → 8 ≤ tops10 →
+        rat10fsEq (directIntTileRoofline10fs tileBytes 5400 tops10 1)
+                  (gddr6TileMem10fs tileBytes 5400)) ∧
+     (∀ (kCols bwGddr6 bwL3 : Nat), 1 ≤ kCols → kCols ≤ 8388608 → 0 < bwGddr6 → 4 * bwGddr6 ≤ bwL3 →
+        8 * kCols ≤ 67108864 ∧
+        rat10fsLe ⟨1000 * (8 * kCols), bwL3⟩ ⟨250 * (8 * kCols), bwGddr6⟩)) := by
+  have hDom : ∀ (tileBytes bw10 tops10 nTokens : Nat),
+      0 < bw10 → 1 ≤ nTokens → tileBytes < 2048 → 1914 < tops10 →
+      rat10fsLt (directIntTileRoofline10fs tileBytes bw10 tops10 nTokens)
+                (directIntTileRoofline10fs 2048 bw10 1914 nTokens) := by
+    intro tileBytes bw10 tops10 nTokens hBw hTok hBytes hTops
+    apply rat10fsMax_lt_of_lt_of_lt _ _ _ _ hBw (by dsimp only []; omega) hBw (by dsimp only []; omega)
+    · unfold rat10fsLt gddr6TileMem10fs
+      dsimp only []
+      exact Nat.mul_lt_mul_of_pos_right (by omega : 1000 * tileBytes < 1000 * 2048) hBw
+    · unfold rat10fsLt
+      dsimp only []
+      exact Nat.mul_lt_mul_of_pos_left hTops (by omega : 0 < 2048 * nTokens)
+  refine ⟨?_, ?_, ?_, ?_⟩
+  · intro bw10 nTokens hBw hTok
+    refine ⟨fun b t hb ht => hDom b bw10 t nTokens hBw hTok hb ht,
+            hDom 1424 bw10 3062 nTokens hBw hTok (by decide) (by decide),
+            hDom 1600 bw10 2552 nTokens hBw hTok (by decide) (by decide),
+            hDom 1728 bw10 2552 nTokens hBw hTok (by decide) (by decide),
+            hDom 1936 bw10 2088 nTokens hBw hTok (by decide) (by decide)⟩
+  · intro nTokens _hTok
+    unfold directIntTileRoofline10fs swarFloatTileRoofline10fs gddr6TileMem10fs
+      rat10fsMax rat10fsAdd rat10fsLt
+    dsimp only []
+    simp only [Nat.reduceMul]
+    constructor
+    · split <;> split <;> dsimp only [] <;> (try simp only [Nat.reduceMul]) <;> omega
+    · split <;> split <;> dsimp only [] <;> (try simp only [Nat.reduceMul]) <;> omega
+  · refine ⟨?_, ?_⟩
+    · unfold directIntTileRoofline10fs swarFloatTileRoofline10fs gddr6TileMem10fs
+        rat10fsMax rat10fsAdd rat10fsEq rat10fsLt
+      dsimp only []
+      refine ⟨by decide, by decide, by decide, by decide, by decide⟩
+    · intro nTokens _hTok
+      unfold directIntTileRoofline10fs swarFloatTileRoofline10fs gddr6TileMem10fs
+        rat10fsMax rat10fsAdd rat10fsLe rat10fsLt
+      dsimp only []
+      simp only [Nat.reduceMul]
+      refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩ <;>
+        (split <;> split <;> dsimp only [] <;> (try simp only [Nat.reduceMul]) <;> omega)
+  · refine ⟨?_, ?_⟩
+    · intro tileBytes tops10 hBytes hTops
+      unfold directIntTileRoofline10fs gddr6TileMem10fs rat10fsMax rat10fsEq
+      dsimp only []
+      have hProd : 1000 * 1424 * 8 ≤ 1000 * tileBytes * tops10 :=
+        Nat.mul_le_mul (by omega) hTops
+      have hNotLe : ¬ (1000 * tileBytes * tops10 ≤ 2048 * 1 * 5400) := by omega
+      simp only [hNotLe, ↓reduceIte]
+    · intro kCols bwGddr6 bwL3 _hkLo hkHi _hBwPos hBwL3
+      refine ⟨by omega, ?_⟩
+      unfold rat10fsLe
+      dsimp only []
+      have hScale : 1000 * (8 * kCols) * bwGddr6 = 250 * (8 * kCols) * (4 * bwGddr6) := by
+        have h1000 : (1000 : Nat) = 250 * 4 := rfl
+        rw [h1000, Nat.mul_assoc 250 4 (8 * kCols), Nat.mul_comm 4 (8 * kCols),
+            ← Nat.mul_assoc 250 (8 * kCols) 4, Nat.mul_assoc (250 * (8 * kCols)) 4 bwGddr6]
+      rw [hScale]
+      exact Nat.mul_le_mul_left (250 * (8 * kCols)) hBwL3
+
 end LosslessSparseInt4.VulkanPortableRuntime
 
 namespace LosslessSparseInt4
@@ -4682,6 +4915,7 @@ export VulkanPortableRuntime (
   vulkan_bf16_fp16_gidx_single_i64_mul_exact
   vulkan_gidx_8col_bounded_span_i64_sum_exact
   vulkan_nvfp4_swar_qb_ballot_skip_exact
+  vulkan_gddr6_multislice_vs_packed_float_roofline_law
   vulkan_subgroup_divides_workgroup
   twoLevelFinSum_eq_flat
   stickyTreeOfFin_spec
@@ -4712,6 +4946,7 @@ export VulkanPortableRuntime (
   fp16TwoWinStep_bounds_and_scaled_eq
   fp16TwoWinFinalize_spec
   unpackBf16Fp16ToDyadicSig11_spec
+  rat10fsMax_lt_of_lt_of_lt
 )
 
 end LosslessSparseInt4

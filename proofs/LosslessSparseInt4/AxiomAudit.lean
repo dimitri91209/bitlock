@@ -5,7 +5,7 @@ Copyright (c) 2026 BitLock Maintainers & Contributors
 /-
   LosslessSparseInt4.AxiomAudit
   =============================
-  Comprehensive `#print axioms` audit over ALL `432` exported theorems (`112` Primary + `320` Supporting)
+  Comprehensive `#print axioms` audit over ALL `434` exported theorems (`113` Primary + `321` Supporting)
   across all nine `LosslessSparseInt4` proof modules (`DyadicOctaveBijection`,
   `Sparse2of4AndCoalescing`, `EntropyAndAmortization`, `ExactFunnelAndDirectLayout`,
   `Hadamard64AndResidualPeeling`, `ZeroDivergenceExpDeltaAndFunnel`,
@@ -162,7 +162,7 @@ import LosslessSparseInt4.VulkanPortableRuntime
 #print axioms LosslessSparseInt4.conv3d_im2col_gemm_transpose_exact_equivalence
 #print axioms LosslessSparseInt4.conv3d_patch_embed_non_overlapping_in_bounds
 
--- Module 9: `LosslessSparseInt4.VulkanPortableRuntime` (11 Primary Phase V.0, Phase V.58 & Core Rule 13 Vulkan 1.3+ / SPIR-V 1.6 Guarantees)
+-- Module 9: `LosslessSparseInt4.VulkanPortableRuntime` (12 Primary Phase V.0, Phase V.58 & Core Rule 13 Vulkan 1.3+ / SPIR-V 1.6 Guarantees)
 #print axioms LosslessSparseInt4.vulkan_subgroup_reduce_agnostic_exact
 #print axioms LosslessSparseInt4.vulkan_coopmat_mnk_tiling_bijection
 #print axioms LosslessSparseInt4.vulkan_uvec2_emulated_i64_sticky_exact
@@ -174,6 +174,7 @@ import LosslessSparseInt4.VulkanPortableRuntime
 #print axioms LosslessSparseInt4.vulkan_bf16_fp16_gidx_single_i64_mul_exact
 #print axioms LosslessSparseInt4.VulkanPortableRuntime.vulkan_gidx_8col_bounded_span_i64_sum_exact
 #print axioms LosslessSparseInt4.vulkan_nvfp4_swar_qb_ballot_skip_exact
+#print axioms LosslessSparseInt4.vulkan_gddr6_multislice_vs_packed_float_roofline_law
 
 /-! ## 2. Supporting Exported Lemmas & Helper Theorems (Complete Library Coverage) -/
 
@@ -489,7 +490,7 @@ import LosslessSparseInt4.VulkanPortableRuntime
 #print axioms LosslessSparseInt4.Rdna4ConvIm2colEquivalence.conv3d_subsumes_conv2d_exact
 #print axioms LosslessSparseInt4.Rdna4ConvIm2colEquivalence.patchEmbedAxis_in_bounds_and_bijection
 
--- Supporting theorems in `LosslessSparseInt4.VulkanPortableRuntime` (30)
+-- Supporting theorems in `LosslessSparseInt4.VulkanPortableRuntime` (31)
 #print axioms LosslessSparseInt4.VulkanPortableRuntime.vulkan_subgroup_divides_workgroup
 #print axioms LosslessSparseInt4.VulkanPortableRuntime.twoLevelFinSum_eq_flat
 #print axioms LosslessSparseInt4.VulkanPortableRuntime.stickyTreeOfFin_spec
@@ -520,3 +521,4 @@ import LosslessSparseInt4.VulkanPortableRuntime
 #print axioms LosslessSparseInt4.VulkanPortableRuntime.fp16TwoWinStep_bounds_and_scaled_eq
 #print axioms LosslessSparseInt4.VulkanPortableRuntime.fp16TwoWinFinalize_spec
 #print axioms LosslessSparseInt4.VulkanPortableRuntime.unpackBf16Fp16ToDyadicSig11_spec
+#print axioms LosslessSparseInt4.VulkanPortableRuntime.rat10fsMax_lt_of_lt_of_lt
