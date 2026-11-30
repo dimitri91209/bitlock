@@ -12,7 +12,7 @@ Every quantized checkpoint satisfies three hard invariants against the unmodifie
 - **Faster (`bitlock_tok_s > native_safetensors_tok_s`, Eager & Graph):** Streams `10.9%–48.4%` fewer weight bytes directly into hardware dot-product and Cooperative-Matrix / Matrix-Core units (`0` scratch unpacks, `0` per-token host syncs, `0` steady-state allocations).
 - **Zero Greedy Token Flips (`free_running_divergences == 0`, `0` Ties):** Verified across `23/23` standard equivalence cases (`7` input dtypes), `allenai/OLMoE-1B-7B-0924-Instruct` (`64` experts), and `27/27` multimodal (`Conv1d`/`2d`/`3d`) & `2D`/`3D` `MoE` checkpoints.
 
-**Quick Links:** [License (`Apache-2.0`)](LICENSE) · [`432` Lean `4.35.0` Theorems (`0` `sorryAx`)](proofs/README.md) · [Accumulator Width Law](proofs/ACCUMULATOR_WIDTH_REFERENCE.md) · [`202` Vulkan SPIR-V `1.6` Shaders](gpu_vulkan/VULKAN_SPIRV_AUDIT.json) · [`119` RDNA 4 `.hsaco` Kernels](gpu_amd/MULTI_ARCH_ISA_AUDIT.json) · [Known Issues](KNOWN_ISSUES.md)
+**Quick Links:** [License (`Apache-2.0`)](LICENSE) · [DOI (`10.5281/zenodo.24671233`)](https://doi.org/10.5281/zenodo.24671233) · [`432` Lean `4.35.0` Theorems (`0` `sorryAx`)](proofs/README.md) · [Accumulator Width Law](proofs/ACCUMULATOR_WIDTH_REFERENCE.md) · [`202` Vulkan SPIR-V `1.6` Shaders](gpu_vulkan/VULKAN_SPIRV_AUDIT.json) · [`119` RDNA 4 `.hsaco` Kernels](gpu_amd/MULTI_ARCH_ISA_AUDIT.json) · [Known Issues](KNOWN_ISSUES.md)
 
 ---
 
