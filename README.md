@@ -12,14 +12,14 @@ Every quantized checkpoint satisfies three hard invariants against the unmodifie
 - **Faster (`bitlock_tok_s > native_safetensors_tok_s`, Eager & Graph):** Streams `10.9%–48.4%` fewer weight bytes directly into hardware dot-product and Cooperative-Matrix / Matrix-Core units (`0` scratch unpacks, `0` per-token host syncs, `0` steady-state allocations).
 - **Zero Greedy Token Flips (`free_running_divergences == 0`, `0` Ties):** Verified across `23/23` standard equivalence cases (`7` input dtypes), `allenai/OLMoE-1B-7B-0924-Instruct` (`64` experts), and `27/27` multimodal (`Conv1d`/`2d`/`3d`) & `2D`/`3D` `MoE` checkpoints.
 
-**Quick Links:** [License (`Apache-2.0`)](LICENSE) · [DOI (`10.5281/zenodo.24671233`)](https://doi.org/10.5281/zenodo.24671233) · [`432` Lean `4.35.0` Theorems (`0` `sorryAx`)](proofs/README.md) · [Accumulator Width Law](proofs/ACCUMULATOR_WIDTH_REFERENCE.md) · [`202` Vulkan SPIR-V `1.6` Shaders](gpu_vulkan/VULKAN_SPIRV_AUDIT.json) · [`119` RDNA 4 `.hsaco` Kernels](gpu_amd/MULTI_ARCH_ISA_AUDIT.json) · [Known Issues](KNOWN_ISSUES.md)
+**Quick Links:** [License (`Apache-2.0`)](LICENSE) · [DOI (`10.5281/zenodo.24671233`)](https://doi.org/10.5281/zenodo.24671233) · [`436` Lean `4.35.0` Theorems (`0` `sorryAx`)](proofs/README.md) · [Accumulator Width Law](proofs/ACCUMULATOR_WIDTH_REFERENCE.md) · [`202` Vulkan SPIR-V `1.6` Shaders](gpu_vulkan/VULKAN_SPIRV_AUDIT.json) · [`119` RDNA 4 `.hsaco` Kernels](gpu_amd/MULTI_ARCH_ISA_AUDIT.json) · [Known Issues](KNOWN_ISSUES.md)
 
 ---
 
 ## Table of Contents
 
 1. [Quantization Backbone: Lean-Proved Float-to-`Int` Theorem & Lossless Hadamard Rotation](#1-quantization-backbone-lean-proved-float-to-int-theorem--lossless-hadamard-rotation)
-2. [Verified Benchmarks (`Vulkan 1.3+` & `AMD RDNA 4 HIP`)](#2-verified-benchmarks-vulkan-13--amd-rdna-4-hip)
+2. [Verified Benchmarks (`Vulkan 1.3+`, `PyTorch ROCm` & `AMD RDNA 4 HIP`)](#2-verified-benchmarks-vulkan-13-pytorch-rocm--amd-rdna-4-hip)
 3. [Supported Platforms & Backends](#3-supported-platforms--backends)
 4. [Quick Start & KV Cache Sizing](#4-quick-start--kv-cache-sizing)
 5. [Serving Through `vLLM`, `Transformers Serve`, `OpenCode` & `Lemonade`](#5-serving-through-vllm-transformers-serve-opencode--lemonade)
@@ -56,7 +56,7 @@ $$
 
 Weights rotate offline (`0` float ops, `0` rounding drift, `0` extra weight bytes; `h64_int32_pipeline_nonOverflow_18oct` certifies single-register `i32` execution on `BF16`/`FP8`/`NVFP4`, with `i64` windows on `FP16`/`FP32`), suppressing channel spikes by `3.1x–4.8x` with `100%` bit-exact invertibility. *(Natural `0-Op` zero and `1-Op` `2:4` sparse tiles are screened **before** $H_{64}$, since $H_{64}$ densifies single-lane spikes: `h64_canonical_sparse_densification`.)*
 
-### 1.2 Lowering Intermediate Integers Into Target Dtypes (See [`proofs/`](proofs/README.md) for All `432` Theorems)
+### 1.2 Lowering Intermediate Integers Into Target Dtypes (See [`proofs/`](proofs/README.md) for All `436` Theorems)
 
 From those exact intermediate integers, BitLock peels and packs `[16 x 64]` tiles ($H_{64} z = W_{\mathrm{hi}} + R$, `multi_tier_cascade_peeling_exact`) into whichever target representation is **both smaller and faster** than native `.safetensors` (every per-dtype bijection and byte-budget certificate is machine-checked in [`proofs/`](proofs/README.md) for study and reuse):
 
@@ -86,31 +86,74 @@ Rounding an exact sum to `FP32` and then to `BF16`/`FP16` causes midpoint double
 
 ---
 
-## 2. Verified Benchmarks (`Vulkan 1.3+` & `AMD RDNA 4 HIP`)
+## 2. Verified Benchmarks (`Vulkan 1.3+`, `PyTorch ROCm` & `AMD RDNA 4 HIP`)
 
-Measured strictly against unmodified `.safetensors` checkpoints on **AMD Radeon AI PRO R9700 (`gfx1201`)** with `0` teacher-forced evaluations, `0` ties, and `outcome_lossless_match == true`:
+Measured strictly against unmodified `.safetensors` checkpoints on **AMD Radeon AI PRO R9700 (`gfx1201`, `31.86 GiB` GDDR6, `128`-token prefill)** with `0` teacher-forced evaluations, `0` ties, and `outcome_lossless_match == true`:
 
-### 2.1 Pure Cross-Vendor Vulkan `1.3+` (`--backend vulkan`, `RADV GFX1201`, `rocm_libraries_loaded = []`)
+### 2.1 Pure Cross-Vendor Vulkan `1.3+` Summary (`--backend vulkan`, `RADV GFX1201`, `rocm_libraries_loaded = []`)
 
-| Checkpoint (`--accuracy-mode compact`) | Dtype | Compression Ratio | Native -> BitLock Eager (`tok/s`) | Native -> BitLock Graph (`tok/s`) | Flips / Ties |
+| Checkpoint (`--accuracy-mode compact`) | Dtype | Compression (`Disk`, `Saved %`) | Native -> BitLock Eager (`tok/s`) | Native -> BitLock Graph (`tok/s`) | Flips / Ties |
 | :--- | :---: | :---: | :---: | :---: | :---: |
-| **`TinyLlama-1.1B`** | `FP32` | **`1.144x`** (`156` tensors) | `37.89 -> 81.86` (**`2.16x`**) | `37.95 -> 83.03` (**`2.19x`**) | **`0` / `0`** |
-| **`Pythia-410M`** | `FP16` | **`1.085x`** (`98` tensors) | `351.81 -> 367.71` (**`1.05x`**) | `356.37 -> 376.72` (**`1.06x`**) | **`0` / `0`** |
-| **`TinyLlama-1.1B`** | `BF16` | **`1.310x`** (`2.20 -> 1.68 GB`) | `211.14 -> 224.78` (**`1.06x`**) | `212.31 -> 226.53` (**`1.07x`**) | **`0` / `0`** |
-| **`TinyLlama-1.1B`** | `FP8 E4M3` | **`1.099x`** (`152` tensors) | `115.13 -> 137.04` (**`1.19x`**) | `116.04 -> 136.80` (**`1.18x`**) | **`0` / `0`** |
-| **`TinyLlama-1.1B`** | `W8A8 INT8` | **`1.048x`** (`156` tensors) | `99.05 -> 118.78` (**`1.20x`**) | `99.70 -> 119.04` (**`1.19x`**) | **`0` / `0`** |
-| **`TinyLlama-1.1B`** | `GPTQ INT4` | **`1.079x`** (`156` tensors) | `95.75 -> 133.01` (**`1.39x`–`1.42x`**) | `96.71 -> 134.66` (**`1.39x`–`1.43x`**) | **`0` / `0`** |
-| **`TinyLlama-1.1B`** (`--fp4=true`) | `NVFP4` | **`1.075x`** (`156` tensors) | `115.26 -> 173.11` (**`1.50x`–`1.53x`**) | `116.12 -> 173.15` (**`1.49x`–`1.50x`**) | **`0` / `0`** |
-| **`OLMoE-1B-7B-0924-Instruct`** (`64` Experts) | `BF16` | **`1.301x`** (`13.84 -> 10.64 GB`) | `166.56 -> 171.31` (**`1.03x`**) | `167.38 -> 172.32` (**`1.03x`**) | **`0` / `0`** |
+| **`TinyLlama-1.1B`** | `FP32` | **`1.1436x`** (`4.40 -> 3.85 GB`, `-12.56%`) | `37.89 -> 82.39` (**`2.17x`**) | `37.95 -> 83.37` (**`2.20x`**) | **`0` / `0`** |
+| **`Pythia-410M`** | `FP16` | **`1.0846x`** (`911.37 -> 840.30 MB`, `-7.80%`) | `352.70 -> 368.36` (**`1.04x`**) | `359.63 -> 373.55` (**`1.04x`**) | **`0` / `0`** |
+| **`TinyLlama-1.1B`** | `BF16` | **`1.3102x`** (`2.20 -> 1.68 GB`, `-23.67%`) | `210.34 -> 224.65` (**`1.07x`**) | `209.85 -> 224.03` (**`1.07x`**) | **`0` / `0`** |
+| **`TinyLlama-1.1B`** | `FP8 E4M3` | **`1.0985x`** (`1.23 -> 1.12 GB`, `-8.97%`) | `115.13 -> 135.88` (**`1.18x`**) | `116.04 -> 136.20` (**`1.17x`**) | **`0` / `0`** |
+| **`TinyLlama-1.1B`** | `W8A8 INT8` | **`1.0477x`** (`1.23 -> 1.18 GB`, `-4.56%`) | `99.05 -> 125.54` (**`1.27x`**) | `99.70 -> 125.29` (**`1.26x`**) | **`0` / `0`** |
+| **`TinyLlama-1.1B`** | `GPTQ INT4` | **`1.0786x`** (`768.15 -> 712.19 MB`, `-7.29%`) | `96.67 -> 154.67` (**`1.60x`**) | `97.51 -> 155.30` (**`1.59x`**) | **`0` / `0`** |
+| **`TinyLlama-1.1B`** (`--fp4=true`) | `NVFP4` | **`1.0745x`** (`807.40 -> 751.41 MB`, `-6.93%`) | `115.26 -> 179.36` (**`1.56x`**) | `116.12 -> 180.43` (**`1.55x`**) | **`0` / `0`** |
+| **`OLMoE-1B-7B-0924-Instruct`** (`64` Experts) | `BF16` | **`1.3141x`** (`13.84 -> 10.53 GB`, `-23.90%`) | `167.88 -> 171.00` (**`1.02x`**) | `167.54 -> 170.20` (**`1.02x`**) | **`0` / `0`** |
 
-- **`23/23` Standard Equivalence Cases (`Vulkan`):** `100%` PASS across all `7` primary dtypes, `--disable-*` lockouts, `--accuracy-mode strict`, and `--max-memory 512M` bounded-RAM multi-chunk streaming (`0` divergences, `0` ties).
+### 2.2 End-to-End 4-Row Runtime Comparison (`8` Checkpoints, Exact Display Order)
+
+Each checkpoint is measured across all four runtime stacks in order:
+1. **Row 1 — `HF + PyTorch ROCm (Native, No Quantization)`** (HuggingFace Transformers + ROCm `hipBLASLt` / `scaled_mm` / `int_mm`)
+2. **Row 2 — `BitLock + PyTorch ROCm (Native, 0 Python Overhead)`** (unquantized `.safetensors` in `Lsi4ModelRunner` linked to ROCm `libhipblaslt.so.1`)
+3. **Row 3 — `BitLock + PyTorch ROCm (Quantized, Using PyTorch)`** (`lsi4_hf` compressed tensors inside PyTorch ROCm)
+4. **Row 4 — `Pure BitLock Engine (Quantized, Vulkan 1.3+, 0 PyTorch / 0 ROCm)`** (standalone Rust/Vulkan runtime, `rocm_libraries_loaded = []`)
+
+| Checkpoint (`Dtype`) | Runtime Configuration | Disk Size | Weight VRAM | Ratio (`Saved %`) | TTFT (`128 tok`, ms) | Prefill (`tok/s`) | Decode Eager (`tok/s`) | Decode Graph (`tok/s`) | Flips / Ties |
+| :--- | :--- | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :-: |
+| **`OLMoE-1B-7B`** (`BF16`, `64` Experts) | `HF + PyTorch ROCm (Native, No Quantization)` | `13.84 GB` | `13.84 GB` | `1.000x` | `49.72` | `2,574.67` | `69.62` | `N/A`<sup>1</sup> | `0` / `0` |
+| | `BitLock + PyTorch ROCm (Native, 0 Python)` | `13.84 GB` | `13.84 GB` | `1.000x` | `87.25` | `1,467.07` | `18.03`<sup>2</sup> | `18.86`<sup>2</sup> | `0` / `0` |
+| | `BitLock + PyTorch ROCm (Quantized, PyTorch)` | `10.53 GB` | `10.53 GB` | `1.314x` (`-23.90%`) | `38.13` | `3,356.51` | `80.26` | `86.64` | `0` / `0` |
+| | **`Pure BitLock Engine (Quantized, Vulkan 1.3+)`** | **`10.53 GB`** | **`10.53 GB`** | **`1.314x` (`-23.90%`)** | `96.88` | `1,321.20` | **`171.00`** | **`170.20`** | **`0` / `0`** |
+| **`TinyLlama-1.1B`** (`BF16`) | `HF + PyTorch ROCm (Native, No Quantization)` | `2.20 GB` | `2.20 GB` | `1.000x` | `13.57` | `9,434.54` | `121.96` | `134.49` | `0` / `0` |
+| | `BitLock + PyTorch ROCm (Native, 0 Python)` | `2.20 GB` | `2.20 GB` | `1.000x` | `16.11` | `7,943.35` | `178.41` | `185.12` | `0` / `0` |
+| | `BitLock + PyTorch ROCm (Quantized, PyTorch)` | `1.68 GB` | `1.68 GB` | `1.310x` (`-23.67%`) | `23.20` | `5,516.78` | `133.24` | `141.36` | `0` / `0` |
+| | **`Pure BitLock Engine (Quantized, Vulkan 1.3+)`** | **`1.68 GB`** | **`1.68 GB`** | **`1.310x` (`-23.67%`)** | `51.70` | `2,475.96` | **`224.65`** | **`224.03`** | **`0` / `0`** |
+| **`Pythia-410M`** (`FP16`) | `HF + PyTorch ROCm (Native, No Quantization)` | `911.37 MB` | `810.67 MB` | `1.000x` | `6.44` | `19,886.03` | `160.37` | `258.94` | `0` / `0` |
+| | `BitLock + PyTorch ROCm (Native, 0 Python)` | `911.37 MB` | `810.23 MB` | `1.000x` | `8.90` | `14,381.80` | `315.43` | `336.30` | `0` / `0` |
+| | `BitLock + PyTorch ROCm (Quantized, PyTorch)` | `840.30 MB` | `739.45 MB` | `1.085x` (`-7.80%`) | `16.52` | `7,748.32` | `195.57` | `267.63` | `0` / `0` |
+| | **`Pure BitLock Engine (Quantized, Vulkan 1.3+)`** | **`840.30 MB`** | **`739.00 MB`** | **`1.085x` (`-7.80%`)** | `23.16` | `5,526.58` | **`368.36`** | **`373.55`** | **`0` / `0`** |
+| **`TinyLlama-1.1B`** (`FP32`) | `HF + PyTorch ROCm (Native, No Quantization)` | `4.40 GB` | `4.40 GB` | `1.000x` | `2,737.02` | `46.77` | `0.37` | `8.86` | `0` / `0` |
+| | `BitLock + PyTorch ROCm (Native, 0 Python)` | `4.40 GB` | `4.40 GB` | `1.000x` | `89.06` | `1,437.25` | **`105.57`** | **`107.17`** | `0` / `0` |
+| | `BitLock + PyTorch ROCm (Quantized, PyTorch)` | `3.85 GB` | `3.85 GB` | `1.144x` (`-12.56%`) | `1,027.39` | `124.59` | `1.97` | `31.12` | `0` / `0` |
+| | **`Pure BitLock Engine (Quantized, Vulkan 1.3+)`** | **`3.85 GB`** | **`3.85 GB`** | **`1.144x` (`-12.56%`)** | `3,866.87` | `33.10` | `82.39` | `83.37` | **`0` / `0`** |
+| **`TinyLlama-1.1B`** (`FP8 E4M3`) | `HF + PyTorch ROCm (Native, No Quantization)` | `1.23 GB` | `1.23 GB` | `1.000x` | `11.95` | `10,712.84` | `84.30` | `115.35` | `0` / `0` |
+| | `BitLock + PyTorch ROCm (Native, 0 Python)` | `1.23 GB` | `1.23 GB` | `1.000x` | `697.08` | `183.62` | `109.15` | `110.77` | `0` / `0` |
+| | `BitLock + PyTorch ROCm (Quantized, PyTorch)`<sup>3</sup> | `1.12 GB` | `1.12 GB` | `1.099x` (`-8.97%`) | `887.02` | `144.30` | `60.04` | `61.58` | `0` / `0` |
+| | **`Pure BitLock Engine (Quantized, Vulkan 1.3+)`** | **`1.12 GB`** | **`1.12 GB`** | **`1.099x` (`-8.97%`)** | `520.29` | `246.02` | **`135.88`** | **`136.20`** | **`0` / `0`** |
+| **`TinyLlama-1.1B`** (`W8A8 INT8`) | `HF + PyTorch ROCm (Native, No Quantization)` | `1.23 GB` | `1.23 GB` | `1.000x` | `27.48` | `4,657.89` | `48.84` | `74.20` | `0` / `0` |
+| | `BitLock + PyTorch ROCm (Native, 0 Python)` | `1.23 GB` | `1.23 GB` | `1.000x` | `359.77` | `355.79` | **`173.07`** | **`181.84`** | `0` / `0` |
+| | `BitLock + PyTorch ROCm (Quantized, PyTorch)` | `1.18 GB` | `1.18 GB` | `1.048x` (`-4.56%`) | `359.38` | `356.17` | `109.99` | `115.68` | `0` / `0` |
+| | **`Pure BitLock Engine (Quantized, Vulkan 1.3+)`** | **`1.18 GB`** | **`1.17 GB`** | **`1.048x` (`-4.56%`)** | `351.08` | `364.59` | `125.54` | `125.29` | **`0` / `0`** |
+| **`TinyLlama-1.1B`** (`GPTQ INT4`) | `HF + PyTorch ROCm (Native, No Quantization)` | `768.15 MB` | `768.15 MB` | `1.000x` | — | — | *Unsupported*<sup>4</sup> | *Unsupported*<sup>4</sup> | `—` |
+| | `BitLock + PyTorch ROCm (Native, 0 Python)` | `768.15 MB` | `746.77 MB` | `1.000x` | `463.37` | `276.24` | `124.38` | `127.60` | `0` / `0` |
+| | `BitLock + PyTorch ROCm (Quantized, PyTorch)` | `712.19 MB` | `711.78 MB` | `1.079x` (`-7.29%`) | `459.49` | `278.57` | `86.22` | `88.97` | `0` / `0` |
+| | **`Pure BitLock Engine (Quantized, Vulkan 1.3+)`** | **`712.19 MB`** | **`690.48 MB`** | **`1.079x` (`-7.29%`)** | `617.51` | `207.28` | **`154.67`** | **`155.30`** | **`0` / `0`** |
+| **`TinyLlama-1.1B`** (`NVFP4`, `--fp4=true`) | `HF + PyTorch ROCm (Native, No Quantization)` | `807.40 MB` | `807.40 MB` | `1.000x` | — | — | *Unsupported*<sup>4</sup> | *Unsupported*<sup>4</sup> | `—` |
+| | `BitLock + PyTorch ROCm (Native, 0 Python)` | `807.40 MB` | `746.77 MB` | `1.000x` | `819.96` | `156.11` | `95.36` | `97.24` | `0` / `0` |
+| | `BitLock + PyTorch ROCm (Quantized, PyTorch)` | `751.41 MB` | `751.05 MB` | `1.075x` (`-6.93%`) | `821.46` | `155.82` | `64.50` | `66.54` | `0` / `0` |
+| | **`Pure BitLock Engine (Quantized, Vulkan 1.3+)`** | **`751.41 MB`** | **`690.48 MB`** | **`1.075x` (`-6.93%`)** | `523.61` | `244.46` | **`179.36`** | **`180.43`** | **`0` / `0`** |
+
+*(<sup>1</sup> Stock HuggingFace `OlmoeExperts` performs an unpinned host tensor copy that prevents `torch.cuda.CUDAGraph` capture on Row 1. <sup>2</sup> Row 2 unquantized `OLMoE` loops `hipBLASLt` per routed expert, whereas Row 4 executes grouped batched Vulkan `MoE` at `171.00 tok/s`. <sup>3</sup> Row 3 uses the frozen RDNA 4 HIP backend covered by [`KNOWN_ISSUES.md`](KNOWN_ISSUES.md); Row 4 Vulkan runs `FP8 E4M3` with `0` issues. <sup>4</sup> Stock PyTorch ROCm on `gfx1201` has no native `.g_idx` `GPTQ` or `NVFP4` (`E2M1`+`UE4M3`) GEMM kernels.)*
+
+### 2.3 Equivalence, Multimodal/`MoE`, Cross-Vendor Portability & RDNA 4 HIP Status
+
+- **`23/23` Standard Equivalence Cases (`Vulkan`):** `100%` PASS across all `7` primary dtypes, `12` `--disable-*` lockouts, `3` `--accuracy-mode strict` runs, and bounded-RAM (`--max-memory 512M`) streaming (`0` divergences, `0` ties).
 - **`27/27` Multimodal (`Conv1d`/`2d`/`3d`) & `2D`/`3D` `MoE` + `vLLM` DMA-BUF:** `27/27` PASS across vision, audio, and fused/separate `MoE` (`0 / 2,592` divergences, **`1.05x–1.44x`** speedups up to **`1,984.42 tok/s`**), plus zero-copy PyTorch `<->` Vulkan `VK_EXT_external_memory_dma_buf` PASS.
 - **`12/12` Cross-Vendor Portability Matrix:** `Tier {A, B, C} x Storage {Full, Core13} x Subgroup {32, 64}` produces `100%` bit-identical token sequences across every hardware profile.
-
-### 2.2 AMD RDNA 4 HIP (`--backend hip`, `gfx1201` Dedicated Wave32 Kernels)
-
-- **Verified `BF16` / `FP16` / `FP32` / `OLMoE-1B-7B` & `27/27` Multimodal/`MoE`:** `119/119` Wave32 `.hsaco` kernels pass static ISA audits (`<= 96` VGPRs, `<= 32 KiB` `.text`, `0` register spills, `0` True16 `.l`/`.h`); `FP32` (`1.65x`), `FP16` (`1.14x`), `BF16` (`1.18x`), `OLMoE-1B-7B` (`-23.14%`), and `27/27` Multimodal/`MoE` pass with `0` divergences.
-- **Locked Kernel Note:** `gpu_amd/rdna4/` is currently write-locked while Vulkan `1.3+` serves as the primary universal backend; `4` known RDNA 4 rounding/CSR items scheduled for Roadmap Item #4 are documented in [`KNOWN_ISSUES.md`](KNOWN_ISSUES.md) (use `--backend vulkan` for `FP8` decode in the meantime).
+- **AMD RDNA 4 HIP (`--backend hip`, Locked Kernel Set):** `119/119` Wave32 `.hsaco` kernels pass static ISA audits (`<= 96` VGPRs, `<= 32 KiB` `.text`, `0` register spills, `0` True16 `.l`/`.h`); `gpu_amd/rdna4/` remains frozen per [`KNOWN_ISSUES.md`](KNOWN_ISSUES.md) while Vulkan `1.3+` serves as the primary universal backend.
 
 ---
 
@@ -281,7 +324,7 @@ LSI4_VULKAN_BIN_DIR="$PWD/gpu_vulkan/bin" CARGO_BUILD_JOBS=8 \
 # 3. (Optional — AMD RDNA 4 HIP) Audit all 119 RDNA 4 Wave32 .hsaco kernels
 PYTHONDONTWRITEBYTECODE=1 python3 -B gpu_amd/build_and_audit.py --rdna4-only
 
-# 4. (Optional — Lean 4.35.0) Cold-build & kernel-check all 432 theorems (`Init`-only, 0 sorryAx)
+# 4. (Optional — Lean 4.35.0) Cold-build & kernel-check all 436 theorems (`Init`-only, 0 sorryAx)
 (cd proofs && LEAN_NUM_THREADS=4 LAKE_JOBS=4 lake build --no-ansi && \
   LEAN_NUM_THREADS=4 lake env leanchecker --fresh LosslessSparseInt4)
 ```
@@ -290,7 +333,7 @@ PYTHONDONTWRITEBYTECODE=1 python3 -B gpu_amd/build_and_audit.py --rdna4-only
 
 ## 8. Lean `4.35.0` Proof Index, Roadmap & License
 
-### 8.1 Machine-Checked Lean `4.35.0` Proof Suite (`432` Theorems: `112` Primary + `320` Supporting)
+### 8.1 Machine-Checked Lean `4.35.0` Proof Suite (`436` Theorems: `114` Primary + `322` Supporting)
 
 Every bijection, sparse selector, Hadamard bound, accumulator width cutoff, and command-buffer counter invariant in [`proofs/LosslessSparseInt4/`](proofs/README.md) compiles against Lean `4.35.0` `Init` alone (`0` Mathlib, `0` `sorryAx`, `{propext, Classical.choice, Quot.sound}` only):
 
@@ -304,7 +347,7 @@ Every bijection, sparse selector, Hadamard bound, accumulator width cutoff, and 
 | **`ZeroDivergenceExpDeltaAndFunnel.lean`** | `3b`/`4b` exponent-delta bijections, Two-Plane bitwise-OR exactness, upward-rounded `0`-false-negative `RowEnvelope`, and Voronoi half-ULP `RNE` tie safety. |
 | **`DirectMatrixCoreAndSuperacc.lean`** | Mixed-radix & `15`-octave `BF16` bijections, `StickyAccI64` single-step `RNE` (refuting `FP32 -> BF16` double rounding), `StickySuperAccI128`, and `AVX-512 VNNI` bias hoisting. |
 | **`Rdna4RuntimeAndSubformats.lean`** *(+ `8B`–`8D`)* | `2x16`-bit SWAR `BF16`/`FP16` unpack (`0` borrow bleed), `8`/`12`-octave & multi-dtype `ExactFunnel` (`FP64`), `StickyAccI32` `OLMoE` combine, and branchless `u32` `Conv1d`/`2d`/`3d` `im2col`. |
-| **`VulkanPortableRuntime.lean`** | Subgroup `{8..128}` invariance, dynamic `CoopMat` tiling, `Profile_Core13` `uvec2` `StickyAccI64`, `OpSDot == V_DOT`, self-resetting graph counters, `FP16` `2`-window CSR, `.g_idx` `GPTQ` `i64` collapse, and `0x44444444` `NVFP4` SWAR ballot skip. |
+| **`VulkanPortableRuntime.lean`** | Subgroup `{8..128}` invariance, dynamic `CoopMat` tiling, `Profile_Core13` `uvec2` `StickyAccI64`, `OpSDot == V_DOT`, self-resetting graph counters, `FP16` `2`-window CSR, `.g_idx` `GPTQ` unscaled/hoisted `i64` collapse (`0` `BFP24` truncation), `0x44444444` `NVFP4` SWAR skip, and GDDR6 vs `L3` `H_64` roofline law. |
 
 ### 8.2 Roadmap
 
