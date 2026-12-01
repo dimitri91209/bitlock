@@ -55,12 +55,14 @@ Copyright (c) 2026 BitLock Maintainers & Contributors
 
   Calls:
     - `LosslessSparseInt4.DyadicOctaveBijection`
+    - `LosslessSparseInt4.EntropyAndAmortization`
     - `LosslessSparseInt4.ExactFunnelAndDirectLayout`
     - `LosslessSparseInt4.Hadamard64AndResidualPeeling`
     - `LosslessSparseInt4.ZeroDivergenceExpDeltaAndFunnel`
 -/
 
 import LosslessSparseInt4.DyadicOctaveBijection
+import LosslessSparseInt4.EntropyAndAmortization
 import LosslessSparseInt4.ExactFunnelAndDirectLayout
 import LosslessSparseInt4.Hadamard64AndResidualPeeling
 import LosslessSparseInt4.ZeroDivergenceExpDeltaAndFunnel
@@ -1149,5 +1151,374 @@ theorem bf16_tapered_post_lift_dyadic_bijection_and_tile_budget_exact :
       have hTop : (128 + m) / 128 = 1 := by omega
       simp [hTop]
   · decide
+
+/-! ## 7. Exact Minimum `bpw` Lower Bound & Certified `Plane-A / Plane-B` Outlier Elimination -/
+
+theorem vecDot_sub_left (a b x : Nat → Int) (n : Nat) :
+    vecDot (fun j => a j - b j) x n = vecDot a x n - vecDot b x n := by
+  induction n with
+  | zero => simp [vecDot]
+  | succ k ih =>
+    simp only [vecDot, ih, Int.sub_mul]
+    omega
+
+theorem vecDot_two_basis_coords (w : Nat → Int) (K i0 i1 : Nat) (c0 c1 : Int)
+    (h0 : i0 < K) (h1 : i1 < K) :
+    vecDot w (fun j => (if j == i0 then c0 else 0) + (if j == i1 then c1 else 0)) K =
+      w i0 * c0 + w i1 * c1 := by
+  have hAdd := vecDot_add_right w (fun j => if j == i0 then c0 else 0) (fun j => if j == i1 then c1 else 0) K
+  unfold vecAdd at hAdd
+  rw [hAdd, vecDot_basis_coord w K i0 c0 h0, vecDot_basis_coord w K i1 c1 h1]
+
+private theorem int_sq_pos_of_ne_zero {a : Int} (h : a ≠ 0) : 0 < a * a := by
+  by_cases hPos : 0 < a
+  · exact Int.mul_pos hPos hPos
+  · have hNeg : 0 < -a := by omega
+    have hEq : a * a = (-a) * (-a) := by rw [Int.neg_mul_neg]
+    rw [hEq]
+    exact Int.mul_pos hNeg hNeg
+
+private theorem int_le_natAbs_cast (z : Int) : z ≤ (Int.natAbs z : Int) ∧ -(Int.natAbs z : Int) ≤ z := by
+  cases z with
+  | ofNat n =>
+    simp only [Int.ofNat_eq_natCast, Int.natAbs_natCast]
+    omega
+  | negSucc n =>
+    simp only [Int.natAbs_negSucc]
+    omega
+
+/-- Constructive `2x2` integer witness separating any non-collinear pair `(ui, uj)` and `(vi, vj)`
+    with strict opposite signs (`0 < ui*c0 + uj*c1` and `vi*c0 + vj*c1 < 0`). -/
+theorem noncollinear_2x2_strict_sign_split_witness (ui uj vi vj : Int)
+    (hDet : ui * vj - uj * vi ≠ 0) :
+    ∃ c0 c1 : Int, 0 < ui * c0 + uj * c1 ∧ vi * c0 + vj * c1 < 0 := by
+  have hNormPos : 0 < vi * vi + vj * vj := by
+    by_cases hvi : vi = 0
+    · by_cases hvj : vj = 0
+      · subst hvi hvj
+        simp at hDet
+      · have h1 := int_sq_pos_of_ne_zero hvj
+        subst hvi
+        omega
+    · have h1 := int_sq_pos_of_ne_zero hvi
+      have h2 := int_sq_nonneg vj
+      omega
+  let dotUV : Int := ui * vi + uj * vj
+  let S : Int := (Int.natAbs dotUV : Int) + 1
+  have hSNn : 0 ≤ S := by
+    dsimp only [S]
+    omega
+  have hDotBound := int_le_natAbs_cast dotUV
+  by_cases hPos : 0 < ui * vj - uj * vi
+  · refine ⟨S * vj - vi, -S * vi - vj, ?_, ?_⟩
+    · have hU1 : ui * (S * vj) = S * (ui * vj) := by
+        rw [← Int.mul_assoc, Int.mul_comm ui S, Int.mul_assoc]
+      have hU2 : uj * (-S * vi) = -(S * (uj * vi)) := by
+        rw [Int.neg_mul, Int.mul_neg, ← Int.mul_assoc, Int.mul_comm uj S, Int.mul_assoc]
+      have hU : ui * (S * vj - vi) + uj * (-S * vi - vj) = S * (ui * vj - uj * vi) - dotUV := by
+        dsimp only [dotUV]
+        rw [Int.mul_sub, Int.mul_sub, hU1, hU2, Int.mul_sub]
+        omega
+      have hGe1 : (1 : Int) ≤ ui * vj - uj * vi := by omega
+      have hMul := Int.mul_le_mul_of_nonneg_left hGe1 hSNn
+      rw [Int.mul_one] at hMul
+      rw [hU]
+      have hSLb : (Int.natAbs dotUV : Int) + 1 ≤ S * (ui * vj - uj * vi) := by
+        calc (Int.natAbs dotUV : Int) + 1 = S := rfl
+          _ ≤ S * (ui * vj - uj * vi) := hMul
+      omega
+    · have hV1 : vi * (S * vj) = S * (vi * vj) := by
+        rw [← Int.mul_assoc, Int.mul_comm vi S, Int.mul_assoc]
+      have hV2 : vj * (-S * vi) = -(S * (vi * vj)) := by
+        rw [Int.neg_mul, Int.mul_neg, ← Int.mul_assoc, Int.mul_comm vj S, Int.mul_assoc, Int.mul_comm vj vi]
+      have hV : vi * (S * vj - vi) + vj * (-S * vi - vj) = -(vi * vi + vj * vj) := by
+        rw [Int.mul_sub, Int.mul_sub, hV1, hV2]
+        omega
+      rw [hV]
+      omega
+  · refine ⟨-S * vj - vi, S * vi - vj, ?_, ?_⟩
+    · have hU1 : ui * (-S * vj) = -(S * (ui * vj)) := by
+        rw [Int.neg_mul, Int.mul_neg, ← Int.mul_assoc, Int.mul_comm ui S, Int.mul_assoc]
+      have hU2 : uj * (S * vi) = S * (uj * vi) := by
+        rw [← Int.mul_assoc, Int.mul_comm uj S, Int.mul_assoc]
+      have hU : ui * (-S * vj - vi) + uj * (S * vi - vj) = S * (uj * vi - ui * vj) - dotUV := by
+        dsimp only [dotUV]
+        rw [Int.mul_sub, Int.mul_sub, hU1, hU2, Int.mul_sub]
+        omega
+      have hGe1 : (1 : Int) ≤ uj * vi - ui * vj := by omega
+      have hMul := Int.mul_le_mul_of_nonneg_left hGe1 hSNn
+      rw [Int.mul_one] at hMul
+      rw [hU]
+      have hSLb : (Int.natAbs dotUV : Int) + 1 ≤ S * (uj * vi - ui * vj) := by
+        calc (Int.natAbs dotUV : Int) + 1 = S := rfl
+          _ ≤ S * (uj * vi - ui * vj) := hMul
+      omega
+    · have hV1 : vi * (-S * vj) = -(S * (vi * vj)) := by
+        rw [Int.neg_mul, Int.mul_neg, ← Int.mul_assoc, Int.mul_comm vi S, Int.mul_assoc]
+      have hV2 : vj * (S * vi) = S * (vi * vj) := by
+        rw [← Int.mul_assoc, Int.mul_comm vj S, Int.mul_assoc, Int.mul_comm vj vi]
+      have hV : vi * (-S * vj - vi) + vj * (S * vi - vj) = -(vi * vi + vj * vj) := by
+        rw [Int.mul_sub, Int.mul_sub, hV1, hV2]
+        omega
+      rw [hV]
+      omega
+
+/-- Offline permanent `Plane-B` deletion for any bias-dominated row `r` across bounded activations
+    `vecMaxAbs x K ≤ Xmax`: zero `Plane-B` disk bytes for row `r`, zero token flips. -/
+theorem dominated_row_plane_b_eliminable_offline
+    (V K Xmax : Nat) (hV : 0 < V)
+    (b : Fin V → Int) (w rB : Fin V → Nat → Int) (r s : Fin V)
+    (hDom : (((vecAbsSum (fun j => w r j - w s j) K + vecAbsSum (rB r) K) * Xmax : Nat) : Int) < b s - b r)
+    (x : Nat → Int) (hX : vecMaxAbs x K ≤ Xmax) :
+    let fExact : Fin V → Int := fun i => b i + vecDot (w i) x K
+    let fElim : Fin V → Int := fun i => b i + vecDot (w i) x K - (if i.val == r.val then vecDot (rB r) x K else 0)
+    argmaxCanonical hV fElim = argmaxCanonical hV fExact := by
+  dsimp only []
+  let fExact : Fin V → Int := fun i => b i + vecDot (w i) x K
+  let fElim : Fin V → Int := fun i => b i + vecDot (w i) x K - (if i.val == r.val then vecDot (rB r) x K else 0)
+  have hDiffAbs : Int.natAbs (vecDot (fun j => w r j - w s j) x K) ≤
+      vecAbsSum (fun j => w r j - w s j) K * Xmax :=
+    Nat.le_trans (vecDot_abs_le_l1_mul_linf _ x K) (Nat.mul_le_mul_left _ hX)
+  have hRbAbs : Int.natAbs (vecDot (rB r) x K) ≤ vecAbsSum (rB r) K * Xmax :=
+    Nat.le_trans (vecDot_abs_le_l1_mul_linf _ x K) (Nat.mul_le_mul_left _ hX)
+  have hDiffDot : vecDot (fun j => w r j - w s j) x K = vecDot (w r) x K - vecDot (w s) x K :=
+    vecDot_sub_left (w r) (w s) x K
+  have hDiffBound := int_le_natAbs_cast (vecDot (fun j => w r j - w s j) x K)
+  have hRbBound := int_le_natAbs_cast (vecDot (rB r) x K)
+  have hDistMul :
+      ((vecAbsSum (fun j => w r j - w s j) K + vecAbsSum (rB r) K) * Xmax : Nat) =
+      vecAbsSum (fun j => w r j - w s j) K * Xmax + vecAbsSum (rB r) K * Xmax :=
+    Nat.add_mul _ _ _
+  have hDom' :
+      ((vecAbsSum (fun j => w r j - w s j) K * Xmax : Nat) : Int) +
+      ((vecAbsSum (rB r) K * Xmax : Nat) : Int) < b s - b r := by
+    rw [hDistMul] at hDom
+    omega
+  have hRSNe : r.val ≠ s.val := by
+    intro hEq
+    have hFin : r = s := Fin.ext hEq
+    subst hFin
+    omega
+  have hRLtS : fExact r < fExact s := by
+    dsimp only [fExact]
+    omega
+  have hElimRLtS : fElim r < fExact s := by
+    dsimp only [fElim, fExact]
+    simp only [BEq.rfl, ↓reduceIte]
+    omega
+  let best := argmaxCanonical hV fExact
+  have hSpec := argmaxFrom_spec fExact V hV (Nat.le_refl V)
+  have hBestMax : ∀ i : Fin V, fExact i ≤ fExact best := by
+    intro i
+    simpa [best, argmaxCanonical] using hSpec.2.1 i i.isLt
+  have hBestStrict : ∀ i : Fin V, i.val < best.val → fExact i < fExact best := by
+    intro i hi
+    simpa [best, argmaxCanonical] using hSpec.2.2 i hi
+  have hSLebest : fExact s ≤ fExact best := hBestMax s
+  have hBestNeR : best.val ≠ r.val := by
+    intro hEq
+    have hFin : best = r := Fin.ext hEq
+    rw [hFin] at hSLebest
+    omega
+  have hElimBest : fElim best = fExact best := by
+    dsimp only [fElim, fExact]
+    have hBeq : (best.val == r.val) = false := beq_false_of_ne hBestNeR
+    simp [hBeq]
+  apply argmaxCanonical_unique hV fElim best
+  · intro i
+    rw [hElimBest]
+    by_cases hiR : i.val = r.val
+    · have hFin : i = r := Fin.ext hiR
+      subst hFin
+      omega
+    · have hBeq : (i.val == r.val) = false := beq_false_of_ne hiR
+      dsimp only [fElim]
+      simp only [hBeq, Bool.false_eq_true, ↓reduceIte, Int.sub_zero]
+      exact hBestMax i
+  · intro i hi
+    rw [hElimBest]
+    by_cases hiR : i.val = r.val
+    · have hFin : i = r := Fin.ext hiR
+      subst hFin
+      omega
+    · have hBeq : (i.val == r.val) = false := beq_false_of_ne hiR
+      dsimp only [fElim]
+      simp only [hBeq, Bool.false_eq_true, ↓reduceIte, Int.sub_zero]
+      exact hBestStrict i hi
+
+/-- Certified-margin selective outlier `Plane-A + sparse Plane-B`: permanently deleting all
+    non-outlier residuals (`keepOutlier i j = false`, `0` disk bytes) preserves exact
+    `argmaxCanonical` on every state `x` whose winning logit margin exceeds `bDrop best + bDrop i`. -/
+theorem certified_margin_dropped_plane_b_exact
+    (V s K : Nat) (hV : 0 < V)
+    (b : Fin V → Int) (z : Fin V → Nat → Int) (keepOutlier : Fin V → Nat → Bool) (x : Nat → Int) :
+    let fExact : Fin V → Int := fun i => b i + vecDot (z i) x K
+    let fKept : Fin V → Int := fun i => b i + vecDot (peelHiSelectiveScaled (keepOutlier i) s (z i)) x K
+    let bDrop : Fin V → Int := fun i => ((vecAbsSum (peelLoSelective (keepOutlier i) s (z i)) K * vecMaxAbs x K : Nat) : Int)
+    let best := argmaxCanonical hV fExact
+    (∀ i : Fin V, i ≠ best → bDrop best + bDrop i < fExact best - fExact i) →
+    argmaxCanonical hV fKept = best := by
+  dsimp only []
+  intro hMargin
+  let fExact : Fin V → Int := fun i => b i + vecDot (z i) x K
+  let fKept : Fin V → Int := fun i => b i + vecDot (peelHiSelectiveScaled (keepOutlier i) s (z i)) x K
+  let bDrop : Fin V → Int := fun i => ((vecAbsSum (peelLoSelective (keepOutlier i) s (z i)) K * vecMaxAbs x K : Nat) : Int)
+  let best := argmaxCanonical hV fExact
+  have hRowErr : ∀ i : Fin V,
+      fExact i - bDrop i ≤ fKept i ∧ fKept i ≤ fExact i + bDrop i := by
+    intro i
+    have hSplit := two_plane_integer_argmax_zero_tie_and_offline_impossibility.2.1 (keepOutlier i) s K (z i) x
+    have hAbs := vecDot_abs_le_l1_mul_linf (peelLoSelective (keepOutlier i) s (z i)) x K
+    have hBnd := int_le_natAbs_cast (vecDot (peelLoSelective (keepOutlier i) s (z i)) x K)
+    dsimp only [fExact, fKept, bDrop]
+    omega
+  apply argmaxCanonical_unique hV fKept best
+  · intro i
+    by_cases hEq : i = best
+    · subst hEq
+      exact Int.le_refl _
+    · have hM := hMargin i hEq
+      have hB := hRowErr best
+      have hI := hRowErr i
+      dsimp only [fExact, fKept, bDrop, best] at hM hB hI ⊢
+      omega
+  · intro i hi
+    have hNe : i ≠ best := by
+      intro hEq
+      subst hEq
+      exact Nat.lt_irrefl _ hi
+    have hM := hMargin i hNe
+    have hB := hRowErr best
+    have hI := hRowErr i
+    dsimp only [fExact, fKept, bDrop, best] at hM hB hI ⊢
+    omega
+
+/-- Uniform dense `[16 x 64]` (`1,024`-weight) tile bit budget at `bHi` bits/weight plus `metaBits` metadata. -/
+def uniformTileBits (bHi metaBits : Nat) : Nat :=
+  1024 * bHi + metaBits
+
+/-- Two-plane outlier-split `[16 x 64]` tile bit budget: `bLo`-bit dense `Plane-A` + `kOut` sparse
+    `bRec`-bit `Plane-B` outlier entries + `metaBits` metadata (`0` dropped non-outlier residual bytes). -/
+def outlierSplitTileBits (bLo kOut bRec metaBits : Nat) : Nat :=
+  1024 * bLo + kOut * bRec + metaBits
+
+/-- **Primary Theorem 7 (`checkpoint_exact_min_bpw_and_certified_plane_ab_elimination`):**
+    Complete information-theoretic and constructive characterization of the exact lowest `bpw`
+    possible across any checkpoint and exact conditions for eliminating `Plane-B` residual bits:
+    1. **Universal Unconstrained-Input Flip Witness:** For any `2`-row matrix `w0, w1` and `Plane-A`
+       approximation `wA0, wA1` whose row differences `w0 - w1` and `wA0 - wA1` are non-collinear on
+       any coordinate pair `(i0, i1)`, there exists an explicit `2`-sparse integer activation `x`
+       producing a strict, tie-free `argmaxCanonical` token flip (`0` unconditional residual bits
+       altering row-difference direction can be deleted offline for arbitrary unbounded `x`).
+    2. **Exact Offline `Plane-B` Elimination Laws:** (a) Bias-dominated rows over bounded activations
+       `vecMaxAbs x K ≤ Xmax` can delete `Plane-B` permanently (`0` disk bytes, `0` flips), and
+       (b) selective outlier `Plane-A + sparse Plane-B` (`peelHiSelectiveScaled`) permanently
+       eliminates all non-outlier residuals (`0` disk bytes, `0` flips) on every state `x` whose
+       winning logit margin exceeds `bDrop best + bDrop i`.
+    3. **Exact Information-Theoretic Minimum Bit / `bpw` Floor Across Any Checkpoint:** Any
+       collision-free encoder over `M` outcome-distinct checkpoint states requires `M ≤ 2 ^ B`
+       (`B ≥ ⌈log_2 M⌉`, i.e. `⌈log_2 M⌉ / N` `bpw`); every `< ⌈log_2 M⌉`-bit encoder collides.
+    4. **Exact `[16 x 64]` Outlier-Split `Plane-A / Plane-B` `bpw` Crossover:** Splitting `kOut`
+       outliers at `bRec` bits into `Plane-B` strictly beats uniform `bHi` iff
+       `kOut * bRec < 1024 * (bHi - bLo)` — e.g. `INT8 + kOut < 32` (`8.125 + kOut/32 bpw`) and
+       `INT4 + kOut < 160` (`4.125 + kOut/32 bpw`) both strictly beat `subfmt 29` (`9.125 bpw`). -/
+theorem checkpoint_exact_min_bpw_and_certified_plane_ab_elimination :
+    (∀ (K i0 i1 : Nat) (w0 w1 wA0 wA1 : Nat → Int),
+      i0 < K → i1 < K →
+      (w0 i0 - w1 i0) * (wA0 i1 - wA1 i1) - (w0 i1 - w1 i1) * (wA0 i0 - wA1 i0) ≠ 0 →
+      ∃ x : Nat → Int,
+        vecDot w1 x K < vecDot w0 x K ∧
+        vecDot wA0 x K < vecDot wA1 x K ∧
+        argmaxCanonical (by decide : 0 < 2) (fun i : Fin 2 => if i.val == 0 then vecDot wA0 x K else vecDot wA1 x K) ≠
+        argmaxCanonical (by decide : 0 < 2) (fun i : Fin 2 => if i.val == 0 then vecDot w0 x K else vecDot w1 x K)) ∧
+    (∀ (V K Xmax : Nat) (hV : 0 < V) (b : Fin V → Int) (w rB : Fin V → Nat → Int) (r s : Fin V),
+      (((vecAbsSum (fun j => w r j - w s j) K + vecAbsSum (rB r) K) * Xmax : Nat) : Int) < b s - b r →
+      ∀ x : Nat → Int, vecMaxAbs x K ≤ Xmax →
+        argmaxCanonical hV (fun i => b i + vecDot (w i) x K - (if i.val == r.val then vecDot (rB r) x K else 0)) =
+        argmaxCanonical hV (fun i => b i + vecDot (w i) x K)) ∧
+    (∀ (V s K : Nat) (hV : 0 < V) (b : Fin V → Int) (z : Fin V → Nat → Int)
+       (keepOutlier : Fin V → Nat → Bool) (x : Nat → Int),
+      let fExact : Fin V → Int := fun i => b i + vecDot (z i) x K
+      let fKept : Fin V → Int := fun i => b i + vecDot (peelHiSelectiveScaled (keepOutlier i) s (z i)) x K
+      let bDrop : Fin V → Int := fun i => ((vecAbsSum (peelLoSelective (keepOutlier i) s (z i)) K * vecMaxAbs x K : Nat) : Int)
+      let best := argmaxCanonical hV fExact
+      (∀ i : Fin V, i ≠ best → bDrop best + bDrop i < fExact best - fExact i) →
+      argmaxCanonical hV fKept = best) ∧
+    (∀ M B : Nat, (∃ enc : Fin M → Fin (2 ^ B), Function.Injective enc) → M ≤ 2 ^ B) ∧
+    (∀ M B : Nat, 2 ^ B < M → ∀ enc : Fin M → Fin (2 ^ B), ∃ s1 s2 : Fin M, s1 ≠ s2 ∧ enc s1 = enc s2) ∧
+    (∀ bLo bHi kOut bRec metaBits : Nat, bLo ≤ bHi →
+      (outlierSplitTileBits bLo kOut bRec metaBits < uniformTileBits bHi metaBits ↔
+        kOut * bRec < 1024 * (bHi - bLo))) ∧
+    (∀ kOut : Nat, kOut < 32 → outlierSplitTileBits 8 kOut 32 128 < uniformTileBits 9 128) ∧
+    (∀ kOut : Nat, kOut < 160 → outlierSplitTileBits 4 kOut 32 128 < uniformTileBits 9 128) := by
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
+  · intro K i0 i1 w0 w1 wA0 wA1 h0 h1 hDet
+    rcases noncollinear_2x2_strict_sign_split_witness
+        (w0 i0 - w1 i0) (w0 i1 - w1 i1) (wA0 i0 - wA1 i0) (wA0 i1 - wA1 i1) hDet with
+      ⟨c0, c1, hU, hV⟩
+    let x : Nat → Int := fun j => (if j == i0 then c0 else 0) + (if j == i1 then c1 else 0)
+    have hDotExact : vecDot w0 x K - vecDot w1 x K = (w0 i0 - w1 i0) * c0 + (w0 i1 - w1 i1) * c1 := by
+      rw [← vecDot_sub_left w0 w1 x K, vecDot_two_basis_coords _ K i0 i1 c0 c1 h0 h1]
+    have hDotA : vecDot wA0 x K - vecDot wA1 x K = (wA0 i0 - wA1 i0) * c0 + (wA0 i1 - wA1 i1) * c1 := by
+      rw [← vecDot_sub_left wA0 wA1 x K, vecDot_two_basis_coords _ K i0 i1 c0 c1 h0 h1]
+    have hExactLt : vecDot w1 x K < vecDot w0 x K := by omega
+    have hALt : vecDot wA0 x K < vecDot wA1 x K := by omega
+    refine ⟨x, hExactLt, hALt, ?_⟩
+    have hArgA :
+        argmaxCanonical (by decide : 0 < 2) (fun i : Fin 2 => if i.val == 0 then vecDot wA0 x K else vecDot wA1 x K) =
+          ⟨1, by decide⟩ := by
+      apply argmaxCanonical_unique (by decide : 0 < 2) _ ⟨1, by decide⟩
+      · intro i
+        rcases i with ⟨iv, hiv⟩
+        have hCases : iv = 0 ∨ iv = 1 := by omega
+        rcases hCases with rfl | rfl
+        · simp only [BEq.rfl, ↓reduceIte, show ((1 : Nat) == 0) = false by decide]; omega
+        · simp only [show ((1 : Nat) == 0) = false by decide]; exact Int.le_refl _
+      · intro i hi
+        rcases i with ⟨iv, hiv⟩
+        dsimp only [] at hi
+        have hZ : iv = 0 := by omega
+        subst hZ
+        simp only [BEq.rfl, ↓reduceIte, show ((1 : Nat) == 0) = false by decide]
+        exact hALt
+    have hArgExact :
+        argmaxCanonical (by decide : 0 < 2) (fun i : Fin 2 => if i.val == 0 then vecDot w0 x K else vecDot w1 x K) =
+          ⟨0, by decide⟩ := by
+      apply argmaxCanonical_unique (by decide : 0 < 2) _ ⟨0, by decide⟩
+      · intro i
+        rcases i with ⟨iv, hiv⟩
+        have hCases : iv = 0 ∨ iv = 1 := by omega
+        rcases hCases with rfl | rfl
+        · simp only [BEq.rfl, ↓reduceIte]; exact Int.le_refl _
+        · simp only [BEq.rfl, ↓reduceIte, show ((1 : Nat) == 0) = false by decide]; omega
+      · intro i hi
+        exact False.elim (Nat.not_lt_zero i.val hi)
+    rw [hArgA, hArgExact]
+    decide
+  · intro V K Xmax hV b w rB r s hDom x hX
+    exact dominated_row_plane_b_eliminable_offline V K Xmax hV b w rB r s hDom x hX
+  · intro V s K hV b z keepOutlier x
+    dsimp only []
+    intro hMargin
+    exact certified_margin_dropped_plane_b_exact V s K hV b z keepOutlier x hMargin
+  · intro M B ⟨enc, hInj⟩
+    by_cases hLe : M ≤ 2 ^ B
+    · exact hLe
+    · have hLt : 2 ^ B < M := by omega
+      rcases fin_pigeonhole (2 ^ B) M hLt enc with ⟨a, b, hNe, hEq⟩
+      exact False.elim (hNe (hInj hEq))
+  · intro M B hLt enc
+    exact fin_pigeonhole (2 ^ B) M hLt enc
+  · intro bLo bHi kOut bRec metaBits hLe
+    unfold outlierSplitTileBits uniformTileBits
+    have hSub : 1024 * (bHi - bLo) = 1024 * bHi - 1024 * bLo := Nat.mul_sub_left_distrib 1024 bHi bLo
+    have hMon : 1024 * bLo ≤ 1024 * bHi := Nat.mul_le_mul_left 1024 hLe
+    omega
+  · intro kOut hLt
+    unfold outlierSplitTileBits uniformTileBits
+    omega
+  · intro kOut hLt
+    unfold outlierSplitTileBits uniformTileBits
+    omega
 
 end LosslessSparseInt4

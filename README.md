@@ -12,7 +12,7 @@ Every quantized checkpoint satisfies three hard invariants against the unmodifie
 - **Faster (`bitlock_tok_s > native_safetensors_tok_s`, Eager & Graph):** Streams `10.9%–48.4%` fewer weight bytes directly into hardware dot-product and Cooperative-Matrix / Matrix-Core units (`0` scratch unpacks, `0` per-token host syncs, `0` steady-state allocations).
 - **Zero Greedy Token Flips (`free_running_divergences == 0`, `0` Ties):** Verified across `Qwen/Qwen3-8B` (`BF16`), `allenai/OLMoE-1B-7B-0924-Instruct` (`64` experts), `23/23` standard equivalence cases (`7` input dtypes), and `27/27` multimodal (`Conv1d`/`2d`/`3d`) & `2D`/`3D` `MoE` checkpoints.
 
-**Quick Links:** [License (`Apache-2.0`)](LICENSE) · [DOI (`10.5281/zenodo.24671233`)](https://doi.org/10.5281/zenodo.24671233) · [`456` Lean `4.35.0` Theorems (`0` `sorryAx`)](proofs/README.md) · [Accumulator Width Law](proofs/ACCUMULATOR_WIDTH_REFERENCE.md) · [`214` Vulkan SPIR-V `1.6` Shaders](gpu_vulkan/VULKAN_SPIRV_AUDIT.json) · [`119` RDNA 4 `.hsaco` Kernels](gpu_amd/MULTI_ARCH_ISA_AUDIT.json) · [Known Issues](KNOWN_ISSUES.md)
+**Quick Links:** [License (`Apache-2.0`)](LICENSE) · [DOI (`10.5281/zenodo.24671233`)](https://doi.org/10.5281/zenodo.24671233) · [`462` Lean `4.35.0` Theorems (`0` `sorryAx`)](proofs/README.md) · [Accumulator Width Law](proofs/ACCUMULATOR_WIDTH_REFERENCE.md) · [`214` Vulkan SPIR-V `1.6` Shaders](gpu_vulkan/VULKAN_SPIRV_AUDIT.json) · [`119` RDNA 4 `.hsaco` Kernels](gpu_amd/MULTI_ARCH_ISA_AUDIT.json) · [Known Issues](KNOWN_ISSUES.md)
 
 ---
 
@@ -81,7 +81,7 @@ $$
 
 Weights rotate offline (`0` float ops, `0` rounding drift, `0` extra weight bytes; `h64_int32_pipeline_nonOverflow_18oct` certifies single-register `i32` execution on `BF16`/`FP8`/`NVFP4`, with `i64` windows on `FP16`/`FP32`), suppressing channel spikes by `3.1x–4.8x` with `100%` bit-exact invertibility. *(Natural `0-Op` zero and `1-Op` `2:4` sparse tiles are screened **before** $H_{64}$, since $H_{64}$ densifies single-lane spikes: `h64_canonical_sparse_densification`.)*
 
-### 1.2 Lowering Intermediate Integers Into Target Dtypes (See [`proofs/`](proofs/README.md) for All `456` Theorems)
+### 1.2 Lowering Intermediate Integers Into Target Dtypes (See [`proofs/`](proofs/README.md) for All `462` Theorems)
 
 From those exact intermediate integers, BitLock peels and packs `[16 x 64]` tiles ($H_{64} z = W_{\mathrm{hi}} + R$, `multi_tier_cascade_peeling_exact`) into whichever target representation is **both smaller and faster** than native `.safetensors` (every per-dtype bijection and byte-budget certificate is machine-checked in [`proofs/`](proofs/README.md) for study and reuse):
 
@@ -357,7 +357,7 @@ LSI4_VULKAN_BIN_DIR="$PWD/gpu_vulkan/bin" CARGO_BUILD_JOBS=8 \
 # 3. (Optional — AMD RDNA 4 HIP) Audit all 119 RDNA 4 Wave32 .hsaco kernels
 PYTHONDONTWRITEBYTECODE=1 python3 -B gpu_amd/build_and_audit.py --rdna4-only
 
-# 4. (Optional — Lean 4.35.0) Cold-build & kernel-check all 456 theorems (`Init`-only, 0 sorryAx)
+# 4. (Optional — Lean 4.35.0) Cold-build & kernel-check all 462 theorems (`Init`-only, 0 sorryAx)
 (cd proofs && LEAN_NUM_THREADS=4 LAKE_JOBS=4 lake build --no-ansi && \
   LEAN_NUM_THREADS=4 lake env leanchecker --fresh LosslessSparseInt4)
 ```
@@ -366,7 +366,7 @@ PYTHONDONTWRITEBYTECODE=1 python3 -B gpu_amd/build_and_audit.py --rdna4-only
 
 ## 8. Lean `4.35.0` Proof Index, Roadmap & License
 
-### 8.1 Machine-Checked Lean `4.35.0` Proof Suite (`456` Theorems: `120` Primary + `336` Supporting)
+### 8.1 Machine-Checked Lean `4.35.0` Proof Suite (`462` Theorems: `121` Primary + `341` Supporting)
 
 Every bijection, sparse selector, Hadamard bound, accumulator width cutoff, and command-buffer counter invariant in [`proofs/LosslessSparseInt4/`](proofs/README.md) compiles against Lean `4.35.0` `Init` alone (`0` Mathlib, `0` `sorryAx`, `{propext, Classical.choice, Quot.sound}` only):
 
@@ -381,7 +381,7 @@ Every bijection, sparse selector, Hadamard bound, accumulator width cutoff, and 
 | **`DirectMatrixCoreAndSuperacc.lean`** | Mixed-radix & `15`-octave `BF16` bijections, `StickyAccI64` single-step `RNE` (refuting `FP32 -> BF16` double rounding), `StickySuperAccI128`, and `AVX-512 VNNI` bias hoisting. |
 | **`Rdna4RuntimeAndSubformats.lean`** *(+ `8B`–`8D`)* | `2x16`-bit SWAR `BF16`/`FP16` unpack (`0` borrow bleed), `8`/`12`-octave & multi-dtype `ExactFunnel` (`FP64`), `StickyAccI32` `OLMoE` combine, and branchless `u32` `Conv1d`/`2d`/`3d` `im2col`. |
 | **`VulkanPortableRuntime.lean`** | Subgroup `{8..128}` invariance, dynamic `CoopMat` tiling, `Profile_Core13` `uvec2` `StickyAccI64`, `OpSDot == V_DOT`, self-resetting graph counters, `FP16` `2`-window CSR, `.g_idx` `GPTQ` unscaled/hoisted `i64` collapse (`0` `BFP24` truncation), `0x44444444` `NVFP4` SWAR skip, and GDDR6 vs `L3` `H_64` roofline law. |
-| **`IntegerMantissaReductionAndZeroTies.lean`** | Integer mantissa reduction (`r`-bit floor/ceiling), exact tie-point preservation, separated-mantissa two-plane `BF16` (`8+4`) bijection (`1,024 B` `Plane-A` + `512 B` `Plane-B`), zero-flip self-speculative decode exactness, and post-lift tapered `9`-bit/`10`-bit `BF16` bijections (`subfmt 28` `1,296 B` & `subfmt 29` `1,168 B`). |
+| **`IntegerMantissaReductionAndZeroTies.lean`** | Integer mantissa reduction (`r`-bit floor/ceiling), exact tie-point preservation, separated-mantissa two-plane `BF16` (`8+4`) bijection (`1,024 B` `Plane-A` + `512 B` `Plane-B`), zero-flip self-speculative decode exactness, post-lift tapered `9`-bit/`10`-bit `BF16` bijections (`subfmt 28`/`29`), and exact minimum-`bpw` / certified `Plane-A / Plane-B` outlier-elimination laws. |
 
 ### 8.2 Roadmap
 
