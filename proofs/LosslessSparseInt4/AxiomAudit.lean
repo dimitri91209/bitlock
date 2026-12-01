@@ -5,13 +5,14 @@ Copyright (c) 2026 BitLock Maintainers & Contributors
 /-
   LosslessSparseInt4.AxiomAudit
   =============================
-  Comprehensive `#print axioms` audit over ALL `436` exported theorems (`114` Primary + `322` Supporting)
-  across all nine `LosslessSparseInt4` proof modules (`DyadicOctaveBijection`,
+  Comprehensive `#print axioms` audit over ALL `450` exported theorems (`118` Primary + `332` Supporting)
+  across all ten `LosslessSparseInt4` proof modules (`DyadicOctaveBijection`,
   `Sparse2of4AndCoalescing`, `EntropyAndAmortization`, `ExactFunnelAndDirectLayout`,
   `Hadamard64AndResidualPeeling`, `ZeroDivergenceExpDeltaAndFunnel`,
   `DirectMatrixCoreAndSuperacc`, `Rdna4RuntimeAndSubformats` unifying
   `Rdna4PackedFloatUnpack`, `Rdna4SubformatsAndFunnel`, `Rdna4VdotAndFloatTrees`,
-  and `Rdna4ConvIm2colEquivalence`, and `VulkanPortableRuntime`),
+  and `Rdna4ConvIm2colEquivalence`, `VulkanPortableRuntime`, and
+  `IntegerMantissaReductionAndZeroTies`),
   certifying `0` `sorryAx`, `0` custom `axiom` declarations, `0` compiler-trusted tactics,
   and `0` kernel-bypass options.
 
@@ -31,6 +32,7 @@ Copyright (c) 2026 BitLock Maintainers & Contributors
     - `LosslessSparseInt4.DirectMatrixCoreAndSuperacc`
     - `LosslessSparseInt4.Rdna4RuntimeAndSubformats`
     - `LosslessSparseInt4.VulkanPortableRuntime`
+    - `LosslessSparseInt4.IntegerMantissaReductionAndZeroTies`
 -/
 
 import LosslessSparseInt4.DyadicOctaveBijection
@@ -42,6 +44,7 @@ import LosslessSparseInt4.ZeroDivergenceExpDeltaAndFunnel
 import LosslessSparseInt4.DirectMatrixCoreAndSuperacc
 import LosslessSparseInt4.Rdna4RuntimeAndSubformats
 import LosslessSparseInt4.VulkanPortableRuntime
+import LosslessSparseInt4.IntegerMantissaReductionAndZeroTies
 
 /-! ## 1. Primary Deliverable Theorems (`SPEC.md` & `lsi4` v0.3 Contracts) -/
 
@@ -176,6 +179,12 @@ import LosslessSparseInt4.VulkanPortableRuntime
 #print axioms LosslessSparseInt4.vulkan_nvfp4_swar_qb_ballot_skip_exact
 #print axioms LosslessSparseInt4.vulkan_gddr6_multislice_vs_packed_float_roofline_law
 #print axioms LosslessSparseInt4.vulkan_perm_k_subfmt2_unscaled_gidx_bounded_span_and_scale_exact
+
+-- Module 10: `LosslessSparseInt4.IntegerMantissaReductionAndZeroTies` (4 Primary Direct-Integer Mantissa Reduction & Zero-Tie Funnel Guarantees)
+#print axioms LosslessSparseInt4.dyadic_lift_centered_mantissa_peel_exact
+#print axioms LosslessSparseInt4.integer_dot_two_plane_and_hadamard64_exact
+#print axioms LosslessSparseInt4.integer_voronoi_zero_tie_iff_and_two_plane_rne_exact
+#print axioms LosslessSparseInt4.two_plane_integer_argmax_zero_tie_and_offline_impossibility
 
 /-! ## 2. Supporting Exported Lemmas & Helper Theorems (Complete Library Coverage) -/
 
@@ -524,3 +533,15 @@ import LosslessSparseInt4.VulkanPortableRuntime
 #print axioms LosslessSparseInt4.VulkanPortableRuntime.unpackBf16Fp16ToDyadicSig11_spec
 #print axioms LosslessSparseInt4.VulkanPortableRuntime.rat10fsMax_lt_of_lt_of_lt
 #print axioms LosslessSparseInt4.VulkanPortableRuntime.gidxBoundedSpanSumAt_mul_scale_exact
+
+-- Supporting theorems in `LosslessSparseInt4.IntegerMantissaReductionAndZeroTies` (10)
+#print axioms LosslessSparseInt4.pow2Nat_pos
+#print axioms LosslessSparseInt4.pow2Int_pos
+#print axioms LosslessSparseInt4.pow2Int_succ
+#print axioms LosslessSparseInt4.dyadicLiftNormal_deep_octave_peelHi_zero
+#print axioms LosslessSparseInt4.vecDot_smul_left
+#print axioms LosslessSparseInt4.vecDot_abs_le_l1_mul_linf
+#print axioms LosslessSparseInt4.vecDot_abs_le_l2_ceil
+#print axioms LosslessSparseInt4.rneGridIndex_of_open_cell
+#print axioms LosslessSparseInt4.vecDot_basis_coord
+#print axioms LosslessSparseInt4.vecAbsSum_mono_selective

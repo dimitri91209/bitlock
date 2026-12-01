@@ -6,9 +6,10 @@ Copyright (c) 2026 BitLock Maintainers & Contributors
   LosslessSparseInt4
   ==================
   Root module for the Lean 4.35.0 (`Init`-only, zero external dependencies)
-  formal verification suite accompanying BitLock (`434` exported theorems —
-  `113` Primary + `321` Supporting — across nine proof modules, including four
-  RDNA 4 runtime submodules and `VulkanPortableRuntime`, plus `AxiomAudit`).
+  formal verification suite accompanying BitLock (`450` exported theorems —
+  `118` Primary + `332` Supporting — across ten proof modules, including four
+  RDNA 4 runtime submodules, `VulkanPortableRuntime`, and
+  `IntegerMantissaReductionAndZeroTies`, plus `AxiomAudit`).
 
   Used by:
     - `lake build` default library target `LosslessSparseInt4`
@@ -24,6 +25,7 @@ Copyright (c) 2026 BitLock Maintainers & Contributors
     - `LosslessSparseInt4.DirectMatrixCoreAndSuperacc`
     - `LosslessSparseInt4.Rdna4RuntimeAndSubformats`
     - `LosslessSparseInt4.VulkanPortableRuntime`
+    - `LosslessSparseInt4.IntegerMantissaReductionAndZeroTies`
     - `LosslessSparseInt4.AxiomAudit`
 -/
 
@@ -36,4 +38,5 @@ import LosslessSparseInt4.ZeroDivergenceExpDeltaAndFunnel
 import LosslessSparseInt4.DirectMatrixCoreAndSuperacc
 import LosslessSparseInt4.Rdna4RuntimeAndSubformats
 import LosslessSparseInt4.VulkanPortableRuntime
+import LosslessSparseInt4.IntegerMantissaReductionAndZeroTies
 import LosslessSparseInt4.AxiomAudit
