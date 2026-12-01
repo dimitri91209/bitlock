@@ -2309,6 +2309,7 @@ pub(crate) fn encode_for_safetensors_planes_ex(
     input_scale: f32,
     downstream_alpha: f32,
     allow_companion_preswizzle: bool,
+    allow_bf16_tapered_compact: bool,
 ) -> Result<(Vec<u8>, TopsTierStats, u8, u8, TensorRuntimeDesc, bool), String> {
     use crate::codec::descriptor_types::{DESC_FLAG_HAS_QZEROS, DESC_FLAG_HAS_SCALE};
     let dcode = DtypeCode::from_u8(dtype_code).unwrap_or(DtypeCode::Other);
@@ -2368,6 +2369,12 @@ pub(crate) fn encode_for_safetensors_planes_ex(
         tied_embed_lm_head,
         companion_flags,
         allow_companion_preswizzle: companion_slack_eligible,
+        allow_bf16_tapered_compact: allow_bf16_tapered_compact
+            && eff_acc == AccuracyMode::OutputReferredBH7
+            && !bitwise_strict
+            && dcode == DtypeCode::BF16
+            && role == TensorRole::LinearWeight2D
+            && companion_flags == 0,
         ..Default::default()
     };
 

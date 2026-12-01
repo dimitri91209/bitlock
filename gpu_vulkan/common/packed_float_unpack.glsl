@@ -286,6 +286,67 @@ void unpack_bf16_subfmt27_exact_quad_u32(
     p3 = unpack_bf16_subfmt27_exact_pair_swar_u32(et_guard2, et_nz_mask, nw_sde >> 24u, cr16_mh >> 12u, nw_lo >> 24u, b4_8 >> 6u);
 }
 
+// Branchless post-lift tapered 9-bit magnitude decoder (subfmt 29), matching Lean decodeTapered9Mag.
+uint decode_tapered9_q_abs(uint c8) {
+    uint c = c8 & 0xFFu;
+    uint top2 = c >> 6u;
+    uint sh = (top2 >= 2u) ? (top2 - 1u) : 0u;
+    uint q = (c - (sh << 6u)) << sh;
+    return (c == 1u) ? 512u : q;
+}
+
+// Branchless post-lift tapered 10-bit magnitude decoder (subfmt 28), matching Lean decodeTapered10Mag.
+uint decode_tapered10_q_abs(uint c9) {
+    uint c = c9 & 0x1FFu;
+    uint top2 = c >> 7u;
+    uint sh = (top2 >= 2u) ? (top2 - 1u) : 0u;
+    return (c - (sh << 7u)) << sh;
+}
+
+// Pure-integer exact conversion from post-lift tapered magnitude q_abs (<= 1020), sign bit sgn,
+// row exponent et, and exp_bias (135 for subfmt 29, 136 for subfmt 28) to IEEE-754 BF16 u16 bits
+// (0 float ops, 0 FTZ risk on subnormals).
+uint tapered_q_to_bf16_u16(uint q_abs, uint sgn, uint et, int exp_bias) {
+    if (q_abs == 0u || et == 0u) {
+        return 0u;
+    }
+    int msb = findMSB(q_abs);
+    int e_bf = int(et) - (exp_bias - 127) + msb;
+    uint sign_bit = (sgn & 1u) << 15u;
+    if (e_bf >= 1) {
+        uint mant7 = (msb >= 7)
+            ? ((q_abs >> uint(msb - 7)) & 0x7Fu)
+            : ((q_abs << uint(7 - msb)) & 0x7Fu);
+        return sign_bit | ((uint(e_bf) & 0xFFu) << 7u) | mant7;
+    }
+    uint sh = uint(max(int(et) - (exp_bias - 133), 0));
+    uint mant7 = (q_abs << sh) & 0x7Fu;
+    return sign_bit | mant7;
+}
+
+// Pure-integer 2-element BF16 unpack of subfmt 29 (9-bit Tapered+Carry) -> packed 2x BF16 bits.
+uint unpack_bf16_tapered9_pair_u32(uint et, uvec2 w0_pair, uint sw8, uint k) {
+    uint w_src = (k < 2u) ? w0_pair.x : w0_pair.y;
+    uint half_w = ((k & 1u) == 0u) ? (w_src & 0xFFFFu) : (w_src >> 16u);
+    uint bit0 = 2u * k;
+    uint b0 = tapered_q_to_bf16_u16(decode_tapered9_q_abs(half_w & 0xFFu), (sw8 >> bit0) & 1u, et, 135);
+    uint b1 = tapered_q_to_bf16_u16(decode_tapered9_q_abs((half_w >> 8u) & 0xFFu), (sw8 >> (bit0 + 1u)) & 1u, et, 135);
+    return b0 | (b1 << 16u);
+}
+
+// Pure-integer 2-element BF16 unpack of subfmt 28 (10-bit Tapered) -> packed 2x BF16 bits.
+uint unpack_bf16_tapered10_pair_u32(uint et, uvec2 w0_pair, uint sw8, uint hw8, uint k) {
+    uint w_src = (k < 2u) ? w0_pair.x : w0_pair.y;
+    uint half_w = ((k & 1u) == 0u) ? (w_src & 0xFFFFu) : (w_src >> 16u);
+    uint bit0 = 2u * k;
+    uint bit1 = bit0 + 1u;
+    uint c0 = (half_w & 0xFFu) | (((hw8 >> bit0) & 1u) << 8u);
+    uint c1 = ((half_w >> 8u) & 0xFFu) | (((hw8 >> bit1) & 1u) << 8u);
+    uint b0 = tapered_q_to_bf16_u16(decode_tapered10_q_abs(c0), (sw8 >> bit0) & 1u, et, 136);
+    uint b1 = tapered_q_to_bf16_u16(decode_tapered10_q_abs(c1), (sw8 >> bit1) & 1u, et, 136);
+    return b0 | (b1 << 16u);
+}
+
 // Fast SWAR unpack of BF16 subfmt 21 (normal exponent band e_top >= 15 && e_top <= 254).
 uint unpack_bf16_subfmt21_swar_pair_u32(uint e_top, uvec2 w0_pair, uint nw, uint k) {
     uint sm2 = vk_unpack_byte_pair_swar(w0_pair, k);
@@ -635,6 +696,8 @@ bool dyadic_needs_ts_postscale21(uint eff_sub, uint s_scf) {
 int exp8_16_bias_for_subfmt(uint subfmt_id, uint native_dtype) {
     if (subfmt_id == LSI4_GPU_TILE_SUBFMT_T5_MEMSAVER_SM8_SH4
         || subfmt_id == LSI4_GPU_TILE_SUBFMT_BF16_SPLIT15_6P6) return 148;
+    if (subfmt_id == LSI4_GPU_TILE_SUBFMT_BF16_TAPERED10) return 136;
+    if (subfmt_id == LSI4_GPU_TILE_SUBFMT_BF16_TAPERED9) return 135;
     if (subfmt_id == LSI4_GPU_TILE_SUBFMT_OCTAVE8_FP32_27B) return 157;
     if (subfmt_id == LSI4_GPU_TILE_SUBFMT_OCTAVE8_FP16_14B) return 32;
     if (subfmt_id == LSI4_GPU_TILE_SUBFMT_OCTAVE8_FP8_7B) return 17;

@@ -20,13 +20,16 @@
 //! `crate::codec::descriptor_types`, and `crate::packaging::{memory_budget, safetensors_io, lsi4_container}`.
 
 use crate::codec::descriptor_types::TopsTierStats;
+use crate::codec::swizzled_matrix_tiles::{
+    project_bf16_tapered_rows_bytes, uniform_bf16_tapered_subfmt,
+};
 use crate::common::binary_io::{
     ensure_rlimit_nofile_4096, fadvise_dontneed_range, hex_encode, pad8, read_proc_self_rss_kib,
 };
 use crate::common::checksum::crc32c_update;
 use crate::common::disable_flags::disabled_dtypes_names;
 use crate::common::dtypes::{
-    passthrough_elem_width, safetensors_dtype_to_code, DtypeCode, FloatFormat,
+    passthrough_elem_width, safetensors_dtype_to_code, DtypeCode, FloatFormat, DTYPE_CODE_BF16,
     DTYPE_CODE_I4_PACKED, DTYPE_CODE_I8, DTYPE_CODE_NVFP4, DTYPE_CODE_U4_PACKED,
 };
 use crate::common::gpu_abi_layout::{
@@ -574,6 +577,18 @@ fn quantize_shard_to_safetensors(
         None
     };
 
+    let checkpoint_is_wide_dense_bf16_llm = !global_tensors.iter().any(|(n, tm)| {
+        n.contains("experts")
+            || n.contains("vision")
+            || n.contains("visual")
+            || n.contains("audio")
+            || n.contains("patch_embed")
+            || n.contains("encoder.conv")
+            || (tm.shape.len() == 2
+                && tm.dtype == "BF16"
+                && !is_companion_tensor_name(n)
+                && tm.shape[1] < 4096)
+    });
     let mut roles = Vec::with_capacity(tensors.len());
     let mut pack_layouts = Vec::with_capacity(tensors.len());
     let mut can_quantize = Vec::with_capacity(tensors.len());
@@ -846,6 +861,12 @@ fn quantize_shard_to_safetensors(
                 dtype_code,
                 DTYPE_CODE_U4_PACKED | DTYPE_CODE_I4_PACKED | DTYPE_CODE_NVFP4 | DTYPE_CODE_I8
             );
+        let allow_bf16_tapered_compact = !opts.bitwise_strict
+            && opts.accuracy_mode == (AccuracyMode::OutputReferredBH7 as u8)
+            && dtype_code == DTYPE_CODE_BF16
+            && role == TensorRole::LinearWeight2D
+            && comp_flags == 0
+            && checkpoint_is_wide_dense_bf16_llm;
         let canon_gidx_order = if !opts.bitwise_strict
             && opts.accuracy_mode != 0
             && role == TensorRole::LinearWeight2D
@@ -907,6 +928,7 @@ fn quantize_shard_to_safetensors(
                     input_scale_f32,
                     tensor_downstream_alpha,
                     allow_comp_preswizzle,
+                    allow_bf16_tapered_compact,
                 )?;
             if did_gidx_canon_perm && !is_pt {
                 stamp_gidx_canon_sorted_flag(&mut planes_bytes);
@@ -1094,6 +1116,7 @@ fn quantize_shard_to_safetensors(
                         input_scale_f32,
                         tensor_downstream_alpha,
                         allow_comp_preswizzle,
+                        allow_bf16_tapered_compact,
                     )?;
                 if did_gidx_canon_perm && !is_pt {
                     stamp_gidx_canon_sorted_flag(&mut planes_bytes);
@@ -2352,9 +2375,26 @@ fn verify_safetensors_shard(
             }
             if bm > 0 {
                 byte_mismatches += bm;
-                let cm = count_outcome_mismatches(desc.native_dtype, &gptq_buf, decoded);
                 let tensor_acc =
                     AccuracyMode::from_u8(desc.accuracy_mode).unwrap_or(AccuracyMode::StrictBitwise);
+                let cm = if !bitwise_strict
+                    && tensor_acc == AccuracyMode::OutputReferredBH7
+                    && desc.native_dtype == DTYPE_CODE_BF16
+                {
+                    if let Some(sf) = uniform_bf16_tapered_subfmt(pl) {
+                        if let Some(proj) =
+                            project_bf16_tapered_rows_bytes(&gptq_buf, desc.k_cols as usize, sf)
+                        {
+                            count_outcome_mismatches(desc.native_dtype, &proj, decoded)
+                        } else {
+                            count_outcome_mismatches(desc.native_dtype, &gptq_buf, decoded)
+                        }
+                    } else {
+                        count_outcome_mismatches(desc.native_dtype, &gptq_buf, decoded)
+                    }
+                } else {
+                    count_outcome_mismatches(desc.native_dtype, &gptq_buf, decoded)
+                };
                 if cm > 0 {
                     return Err(format!(
                         "lossless tensor '{}' (accuracy_mode={}) had {} outcome mismatches",

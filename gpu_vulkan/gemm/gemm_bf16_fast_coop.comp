@@ -360,6 +360,30 @@ void stage_bf16_weights_blk64(
                         unpack_bf16_subfmt27_exact_quad_u32(
                             et_guard2, et_nz_mask, nw_sde, cr_mh16, nw_lo, b4_8,
                             p[0], p[1], p[2], p[3]);
+                    } else if (eff_sub == LSI4_GPU_TILE_SUBFMT_BF16_TAPERED9) {
+                        uvec2 w0_p = uvec2(
+                            planes_buf.data[va_w + g * 64u + lane32 * 2u],
+                            planes_buf.data[va_w + g * 64u + lane32 * 2u + 1u]
+                        );
+                        uint sw32 = planes_buf.data[aux_w + lane32];
+                        uint sw8 = (sw32 >> (g * 8u)) & 0xFFu;
+                        p[0] = unpack_bf16_tapered9_pair_u32(et, w0_p, sw8, 0u);
+                        p[1] = unpack_bf16_tapered9_pair_u32(et, w0_p, sw8, 1u);
+                        p[2] = unpack_bf16_tapered9_pair_u32(et, w0_p, sw8, 2u);
+                        p[3] = unpack_bf16_tapered9_pair_u32(et, w0_p, sw8, 3u);
+                    } else if (eff_sub == LSI4_GPU_TILE_SUBFMT_BF16_TAPERED10) {
+                        uvec2 w0_p = uvec2(
+                            planes_buf.data[va_w + g * 64u + lane32 * 2u],
+                            planes_buf.data[va_w + g * 64u + lane32 * 2u + 1u]
+                        );
+                        uint sw32 = planes_buf.data[aux_w + lane32 * 2u];
+                        uint hw32 = planes_buf.data[aux_w + lane32 * 2u + 1u];
+                        uint sw8 = (sw32 >> (g * 8u)) & 0xFFu;
+                        uint hw8 = (hw32 >> (g * 8u)) & 0xFFu;
+                        p[0] = unpack_bf16_tapered10_pair_u32(et, w0_p, sw8, hw8, 0u);
+                        p[1] = unpack_bf16_tapered10_pair_u32(et, w0_p, sw8, hw8, 1u);
+                        p[2] = unpack_bf16_tapered10_pair_u32(et, w0_p, sw8, hw8, 2u);
+                        p[3] = unpack_bf16_tapered10_pair_u32(et, w0_p, sw8, hw8, 3u);
                     } else {
                         uvec2 w0_p = uvec2(
                             planes_buf.data[va_w + g * 64u + lane32 * 2u],

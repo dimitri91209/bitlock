@@ -97,7 +97,8 @@ use crate::common::gpu_abi_layout::{
     PLANE_TIER_BIAS, PLANE_TIER_ROW_ENVELOPE, PLANE_TIER_SIGN_MASK, TILE_DIR_FALLBACK_BLOCK64,
     TILE_SCALE_BF16_16, TILE_SCALE_BF16_PAIR_16, TILE_SCALE_EXP8_16, TILE_SCALE_F32_16,
     TILE_SCALE_F32_AFFINE_16, TILE_SCALE_NONE, TILE_SUBFMT_BF16_SPLIT15_6P6,
-    TILE_SUBFMT_BF16_SPLIT8_6P5, TILE_SUBFMT_PRELIM1_BF16_11B,
+    TILE_SUBFMT_BF16_SPLIT8_6P5, TILE_SUBFMT_BF16_TAPERED10, TILE_SUBFMT_BF16_TAPERED9,
+    TILE_SUBFMT_PRELIM1_BF16_11B,
     TILE_SUBFMT_PRELIM1_FP16_14B, TILE_SUBFMT_PRELIM1_FP32_27B, TILE_SUBFMT_PRELIM1_FP8_7B,
     TILE_SUBFMT_T1_SWMMAC_IU4_2OF4, TILE_SUBFMT_T2_ASYM_AFFINE_IU4, TILE_SUBFMT_T2_NVFP4_WMMA_IU8,
     TILE_SUBFMT_T2_SWMMAC_EVOD_DENSE, TILE_SUBFMT_T2_WMMA_IU4_DENSE,
@@ -1614,6 +1615,8 @@ pub(super) fn subfmt_act_views_rdna4(
         | TILE_SUBFMT_PRELIM1_BF16_11B
         | TILE_SUBFMT_BF16_SPLIT15_6P6
         | TILE_SUBFMT_BF16_SPLIT8_6P5
+        | TILE_SUBFMT_BF16_TAPERED10
+        | TILE_SUBFMT_BF16_TAPERED9
         | TILE_SUBFMT_PRELIM1_FP32_27B => ACT_VIEW_IU8,
         TILE_SUBFMT_T5_HYBRID_12B_IU8_SP4
         | TILE_SUBFMT_T5_HYBRID_12B_IU8_DN4
@@ -2218,6 +2221,7 @@ pub(super) struct VulkanLinearPlan {
     pub(super) torch_stage_rne: bool,
     pub(super) supports_bf16_plane_a_draft: bool,
     pub(super) can_uni_sub26_fast: bool,
+    pub(super) uni_tapered_subfmt: u8,
     pub(super) fp16_inline_pc: Option<(u32, [u32; 13])>,
     pub(super) tile_packed_csr: bool,
     pub(super) _dmabuf_cache_guard: ClearDmabufCacheOnDrop,
@@ -2346,7 +2350,28 @@ impl VulkanLinearPlan {
         match self.family {
             VulkanLinearFamily::Bf16Fast => {
                 let mc = mc_bind.ok_or_else(|| "missing mc_plan_buf for Bf16Fast".to_string())?;
-                if self.can_uni_sub26_fast
+                if self.uni_tapered_subfmt != 0
+                    && act_d == LSI4_DTYPE_BF16
+                    && n_tokens == 1
+                {
+                    vk.record_gemv_bf16_tapered_n1(
+                        graph,
+                        p_bind,
+                        mc,
+                        x_bind,
+                        b_bind,
+                        y_bind,
+                        ps_sig32,
+                        ps_ef,
+                        m,
+                        n_tokens,
+                        k,
+                        dtypes_packed,
+                        call_flags,
+                        out_row_stride,
+                        self.uni_tapered_subfmt,
+                    )
+                } else if self.can_uni_sub26_fast
                     && act_d == LSI4_DTYPE_BF16
                     && (n_tokens == 1 || (!draft_plane_a && n_tokens <= 5))
                 {
@@ -11164,7 +11189,12 @@ impl Lsi4Runtime {
             if !(matches!(shdr.scale_fmt, 0 | 1 | 2 | 5)
                 && (matches!(
                     shdr.subfmt,
-                    0 | 21 | 22 | TILE_SUBFMT_BF16_SPLIT15_6P6 | TILE_SUBFMT_BF16_SPLIT8_6P5
+                    0 | 21
+                        | 22
+                        | TILE_SUBFMT_BF16_SPLIT15_6P6
+                        | TILE_SUBFMT_BF16_SPLIT8_6P5
+                        | TILE_SUBFMT_BF16_TAPERED10
+                        | TILE_SUBFMT_BF16_TAPERED9
                 ) || (shdr.subfmt == 16 && shdr.va_slices == 6)))
             {
                 all_bf16_fast = false;
@@ -11695,6 +11725,7 @@ impl Lsi4Runtime {
                 torch_stage_rne: false,
                 supports_bf16_plane_a_draft: false,
                 can_uni_sub26_fast: false,
+                uni_tapered_subfmt: 0,
                 fp16_inline_pc: None,
                 tile_packed_csr: false,
                 _dmabuf_cache_guard: ClearDmabufCacheOnDrop(vk.dmabuf_cache_arc()),
@@ -11984,7 +12015,12 @@ impl Lsi4Runtime {
             && parsed.parsed_swiz.iter().all(|&(_, shdr)| {
                 matches!(
                     shdr.subfmt,
-                    0 | 21 | 22 | TILE_SUBFMT_BF16_SPLIT15_6P6 | TILE_SUBFMT_BF16_SPLIT8_6P5
+                    0 | 21
+                        | 22
+                        | TILE_SUBFMT_BF16_SPLIT15_6P6
+                        | TILE_SUBFMT_BF16_SPLIT8_6P5
+                        | TILE_SUBFMT_BF16_TAPERED10
+                        | TILE_SUBFMT_BF16_TAPERED9
                 ) && matches!(shdr.scale_fmt, 0 | 5)
             })
             && parsed.csr_outliers.iter().all(|&(_, _, v)| {
@@ -12017,6 +12053,37 @@ impl Lsi4Runtime {
                         & 7)
                         == 0
             };
+        let uni_tapered_subfmt: u8 = if matches!(family, VulkanLinearFamily::Bf16Fast)
+            && tile_dir_buf.is_none()
+            && csr_ro_buf.is_none()
+            && !parsed.has_h64_csr
+            && (k % 64) == 0
+            && parsed.parsed_swiz.len() == 1
+        {
+            let (e0, s0) = parsed.parsed_swiz[0];
+            let va_off = e0.offset_u32.wrapping_add(s0.va_offset);
+            let aux_off = e0.offset_u32.wrapping_add(s0.aux_offset);
+            if s0.subfmt == TILE_SUBFMT_BF16_TAPERED9
+                && s0.scale_fmt == TILE_SCALE_EXP8_16
+                && s0.va_slices == 4
+                && s0.aux_stride_64 == 2
+                && (va_off & 7) == 0
+                && (aux_off & 3) == 0
+            {
+                TILE_SUBFMT_BF16_TAPERED9
+            } else if s0.subfmt == TILE_SUBFMT_BF16_TAPERED10
+                && s0.scale_fmt == TILE_SCALE_EXP8_16
+                && s0.va_slices == 4
+                && s0.aux_stride_64 == 4
+                && ((va_off | aux_off) & 7) == 0
+            {
+                TILE_SUBFMT_BF16_TAPERED10
+            } else {
+                0
+            }
+        } else {
+            0
+        };
         let fp16_inline_pc = if matches!(family, VulkanLinearFamily::Fp16Fast)
             && (k % 64 == 0)
             && (is_uniform_single || total_tiles <= 65534)
@@ -12162,6 +12229,7 @@ impl Lsi4Runtime {
             torch_stage_rne,
             supports_bf16_plane_a_draft,
             can_uni_sub26_fast,
+            uni_tapered_subfmt,
             fp16_inline_pc,
             tile_packed_csr,
             _dmabuf_cache_guard: ClearDmabufCacheOnDrop(vk.dmabuf_cache_arc()),

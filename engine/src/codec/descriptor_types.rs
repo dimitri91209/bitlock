@@ -66,7 +66,8 @@ pub use crate::common::gpu_abi_layout::{
     TILE_SUBFMT_T5_DIRECT_8OCT_IU8_IU4_SP4, TILE_SUBFMT_T5_DUAL_16B_IU8,
     TILE_SUBFMT_T5_DYADIC_EXPDELTA_IU8, TILE_SUBFMT_T5_HYBRID_12B_IU8_DN4,
     TILE_SUBFMT_T5_HYBRID_12B_IU8_SP4, TILE_SUBFMT_T5_HYBRID_16B_IU8_SP8,
-    TILE_SUBFMT_BF16_SPLIT15_6P6, TILE_SUBFMT_BF16_SPLIT8_6P5, TILE_SUBFMT_PRELIM1_BF16_11B,
+    TILE_SUBFMT_BF16_SPLIT15_6P6, TILE_SUBFMT_BF16_SPLIT8_6P5, TILE_SUBFMT_BF16_TAPERED10,
+    TILE_SUBFMT_BF16_TAPERED9, TILE_SUBFMT_PRELIM1_BF16_11B,
     TILE_SUBFMT_PRELIM1_FP16_14B,
     TILE_SUBFMT_PRELIM1_FP32_27B, TILE_SUBFMT_PRELIM1_FP8_7B, TILE_SUBFMT_T5_MEMSAVER_SM8_SH4,
     TILE_SUBFMT_T6_SPLIT3_24B_IU8,
@@ -892,6 +893,8 @@ pub const fn subfmt_effective_peak_tops_rdna4(
         | TILE_SUBFMT_PRELIM1_BF16_11B
         | TILE_SUBFMT_BF16_SPLIT15_6P6
         | TILE_SUBFMT_BF16_SPLIT8_6P5
+        | TILE_SUBFMT_BF16_TAPERED10
+        | TILE_SUBFMT_BF16_TAPERED9
         | TILE_SUBFMT_PRELIM1_FP16_14B => RDNA4_PEAK_TFLOPS_BF16,
         TILE_SUBFMT_T5_DYADIC_EXPDELTA_IU8 => {
             if va_slices == 14 {
@@ -1186,6 +1189,9 @@ pub struct TcasV3EncodeSpec {
     pub optional_group_size: u32,
     /// Opt in (multi-tensor shard packager only) to pre-swizzle equal-tile companion-scaled `2D` projections (`subfmt 1/2/7/8`).
     pub allow_companion_preswizzle: bool,
+    /// Opt in (pure dense `BF16` LLMs in `--accuracy-mode compact` only) to emit outcome-exact
+    /// post-lift tapered integer tiles (`subfmt 28` `10`-bit `1,296 B` / `subfmt 29` `9`-bit `1,168 B`).
+    pub allow_bf16_tapered_compact: bool,
 }
 
 impl Default for TcasV3EncodeSpec {
@@ -1220,6 +1226,7 @@ impl Default for TcasV3EncodeSpec {
             optional_g_idx_bytes: None,
             optional_group_size: 0,
             allow_companion_preswizzle: false,
+            allow_bf16_tapered_compact: false,
         }
     }
 }

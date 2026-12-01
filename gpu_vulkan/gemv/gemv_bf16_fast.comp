@@ -23,6 +23,8 @@
 //   4: gemv_bf16_sub26_draft_n1 — Stripped 5-binding 1,088 B-shmem uniform subfmt 26 Plane-A draft (N = 1)
 //   5: gemv_bf16_sub26_exact_n1 — Stripped 5-binding 1,088 B-shmem uniform subfmt 26 Plane-A|B exact (N = 1)
 //   6: gemv_bf16_sub26_exact_n5 — Stripped 5-binding 1,088 B-shmem uniform subfmt 26 Plane-A|B exact (N <= 5)
+//   7: gemv_bf16_tapered9_n1    — Stripped 5-binding 1,088 B-shmem uniform subfmt 29 9-bit tapered BF16 (N = 1)
+//   8: gemv_bf16_tapered10_n1   — Stripped 5-binding 1,088 B-shmem uniform subfmt 28 10-bit tapered BF16 (N = 1)
 //
 // Why its math is exact:
 //   Uses pure-u32 SWAR guard-bit BF16 unpackers (packed_float_unpack.glsl) with 2^8 subnormal
@@ -1109,6 +1111,30 @@ void main() {
                                 uint b4_8 = (b4_word >> (g * 8u)) & 0xFFu;
                                 unpack_bf16_subfmt27_exact_quad_u32(et_guard2, et_nz_mask, nw_sde, cr_mh16, nw_lo, b4_8, p0, p1, p2, p3);
                             }
+                        } else if (eff_sub == LSI4_GPU_TILE_SUBFMT_BF16_TAPERED9) {
+                            uvec2 w0_p = uvec2(
+                                planes_buf.data[va_w_lane + g * 64u],
+                                planes_buf.data[va_w_lane + g * 64u + 1u]
+                            );
+                            uint sw32 = planes_buf.data[aux_w + lane32];
+                            uint sw8 = (sw32 >> (g * 8u)) & 0xFFu;
+                            p0 = unpack_bf16_tapered9_pair_u32(et, w0_p, sw8, 0u);
+                            p1 = unpack_bf16_tapered9_pair_u32(et, w0_p, sw8, 1u);
+                            p2 = unpack_bf16_tapered9_pair_u32(et, w0_p, sw8, 2u);
+                            p3 = unpack_bf16_tapered9_pair_u32(et, w0_p, sw8, 3u);
+                        } else if (eff_sub == LSI4_GPU_TILE_SUBFMT_BF16_TAPERED10) {
+                            uvec2 w0_p = uvec2(
+                                planes_buf.data[va_w_lane + g * 64u],
+                                planes_buf.data[va_w_lane + g * 64u + 1u]
+                            );
+                            uint sw32 = planes_buf.data[aux_w + lane32 * 2u];
+                            uint hw32 = planes_buf.data[aux_w + lane32 * 2u + 1u];
+                            uint sw8 = (sw32 >> (g * 8u)) & 0xFFu;
+                            uint hw8 = (hw32 >> (g * 8u)) & 0xFFu;
+                            p0 = unpack_bf16_tapered10_pair_u32(et, w0_p, sw8, hw8, 0u);
+                            p1 = unpack_bf16_tapered10_pair_u32(et, w0_p, sw8, hw8, 1u);
+                            p2 = unpack_bf16_tapered10_pair_u32(et, w0_p, sw8, hw8, 2u);
+                            p3 = unpack_bf16_tapered10_pair_u32(et, w0_p, sw8, hw8, 3u);
                         } else {
                             uvec2 w0_p = uvec2(
                                 planes_buf.data[va_w_lane + g * 64u],
@@ -1742,6 +1768,62 @@ uint format_sub26_output_bits(
     );
 }
 
+#if LSI4_VK_GEMV_BF16_MODE == 7
+float dot_bf16_tapered9_u2_u4_precise(uvec2 v_g, uint sw8, uvec4 xpk) {
+    float w0 = uintBitsToFloat(floatBitsToUint(float(decode_tapered9_q_abs(v_g.x & 0xFFu))) | ((sw8 & 1u) << 31u));
+    float w1 = uintBitsToFloat(floatBitsToUint(float(decode_tapered9_q_abs((v_g.x >> 8u) & 0xFFu))) | (((sw8 >> 1u) & 1u) << 31u));
+    float w2 = uintBitsToFloat(floatBitsToUint(float(decode_tapered9_q_abs((v_g.x >> 16u) & 0xFFu))) | (((sw8 >> 2u) & 1u) << 31u));
+    float w3 = uintBitsToFloat(floatBitsToUint(float(decode_tapered9_q_abs(v_g.x >> 24u))) | (((sw8 >> 3u) & 1u) << 31u));
+    float w4 = uintBitsToFloat(floatBitsToUint(float(decode_tapered9_q_abs(v_g.y & 0xFFu))) | (((sw8 >> 4u) & 1u) << 31u));
+    float w5 = uintBitsToFloat(floatBitsToUint(float(decode_tapered9_q_abs((v_g.y >> 8u) & 0xFFu))) | (((sw8 >> 5u) & 1u) << 31u));
+    float w6 = uintBitsToFloat(floatBitsToUint(float(decode_tapered9_q_abs((v_g.y >> 16u) & 0xFFu))) | (((sw8 >> 6u) & 1u) << 31u));
+    float w7 = uintBitsToFloat(floatBitsToUint(float(decode_tapered9_q_abs(v_g.y >> 24u))) | (((sw8 >> 7u) & 1u) << 31u));
+    precise float m0 = w0 * uintBitsToFloat((xpk.x & 0xFFFFu) << 16u);
+    precise float m1 = w1 * uintBitsToFloat(xpk.x & 0xFFFF0000u);
+    precise float m2 = w2 * uintBitsToFloat((xpk.y & 0xFFFFu) << 16u);
+    precise float m3 = w3 * uintBitsToFloat(xpk.y & 0xFFFF0000u);
+    precise float m4 = w4 * uintBitsToFloat((xpk.z & 0xFFFFu) << 16u);
+    precise float m5 = w5 * uintBitsToFloat(xpk.z & 0xFFFF0000u);
+    precise float m6 = w6 * uintBitsToFloat((xpk.w & 0xFFFFu) << 16u);
+    precise float m7 = w7 * uintBitsToFloat(xpk.w & 0xFFFF0000u);
+    precise float s01 = m0 + m1;
+    precise float s23 = m2 + m3;
+    precise float s45 = m4 + m5;
+    precise float s67 = m6 + m7;
+    precise float s03 = s01 + s23;
+    precise float s47 = s45 + s67;
+    precise float sum = s03 + s47;
+    return sum;
+}
+#elif LSI4_VK_GEMV_BF16_MODE == 8
+float dot_bf16_tapered10_u2_u4_precise(uvec2 v_g, uint sw8, uint hw8, uvec4 xpk) {
+    float w0 = uintBitsToFloat(floatBitsToUint(float(decode_tapered10_q_abs((v_g.x & 0xFFu) | ((hw8 & 1u) << 8u)))) | ((sw8 & 1u) << 31u));
+    float w1 = uintBitsToFloat(floatBitsToUint(float(decode_tapered10_q_abs(((v_g.x >> 8u) & 0xFFu) | (((hw8 >> 1u) & 1u) << 8u)))) | (((sw8 >> 1u) & 1u) << 31u));
+    float w2 = uintBitsToFloat(floatBitsToUint(float(decode_tapered10_q_abs(((v_g.x >> 16u) & 0xFFu) | (((hw8 >> 2u) & 1u) << 8u)))) | (((sw8 >> 2u) & 1u) << 31u));
+    float w3 = uintBitsToFloat(floatBitsToUint(float(decode_tapered10_q_abs((v_g.x >> 24u) | (((hw8 >> 3u) & 1u) << 8u)))) | (((sw8 >> 3u) & 1u) << 31u));
+    float w4 = uintBitsToFloat(floatBitsToUint(float(decode_tapered10_q_abs((v_g.y & 0xFFu) | (((hw8 >> 4u) & 1u) << 8u)))) | (((sw8 >> 4u) & 1u) << 31u));
+    float w5 = uintBitsToFloat(floatBitsToUint(float(decode_tapered10_q_abs(((v_g.y >> 8u) & 0xFFu) | (((hw8 >> 5u) & 1u) << 8u)))) | (((sw8 >> 5u) & 1u) << 31u));
+    float w6 = uintBitsToFloat(floatBitsToUint(float(decode_tapered10_q_abs(((v_g.y >> 16u) & 0xFFu) | (((hw8 >> 6u) & 1u) << 8u)))) | (((sw8 >> 6u) & 1u) << 31u));
+    float w7 = uintBitsToFloat(floatBitsToUint(float(decode_tapered10_q_abs((v_g.y >> 24u) | (((hw8 >> 7u) & 1u) << 8u)))) | (((sw8 >> 7u) & 1u) << 31u));
+    precise float m0 = w0 * uintBitsToFloat((xpk.x & 0xFFFFu) << 16u);
+    precise float m1 = w1 * uintBitsToFloat(xpk.x & 0xFFFF0000u);
+    precise float m2 = w2 * uintBitsToFloat((xpk.y & 0xFFFFu) << 16u);
+    precise float m3 = w3 * uintBitsToFloat(xpk.y & 0xFFFF0000u);
+    precise float m4 = w4 * uintBitsToFloat((xpk.z & 0xFFFFu) << 16u);
+    precise float m5 = w5 * uintBitsToFloat(xpk.z & 0xFFFF0000u);
+    precise float m6 = w6 * uintBitsToFloat((xpk.w & 0xFFFFu) << 16u);
+    precise float m7 = w7 * uintBitsToFloat(xpk.w & 0xFFFF0000u);
+    precise float s01 = m0 + m1;
+    precise float s23 = m2 + m3;
+    precise float s45 = m4 + m5;
+    precise float s67 = m6 + m7;
+    precise float s03 = s01 + s23;
+    precise float s47 = s45 + s67;
+    precise float sum = s03 + s47;
+    return sum;
+}
+#endif
+
 void main() {
     uint tile_m = gl_WorkGroupID.y;
     if (tile_m * 16u >= pc.M || pc.K == 0u) {
@@ -1764,7 +1846,11 @@ void main() {
     uint aux_base0_w = (b0_p_off + mc_plan_buf.data[LSI4_MC_HEADER_WORDS + LSI4_MC_BKT_AUX_REL_OFF]) >> 2u;
 #endif
     const uint va_tile_w = 256u;
-#if LSI4_VK_GEMV_BF16_MODE != 4
+#if LSI4_VK_GEMV_BF16_MODE == 7
+    const uint aux_tile_w = 32u;
+#elif LSI4_VK_GEMV_BF16_MODE == 8
+    const uint aux_tile_w = 64u;
+#elif LSI4_VK_GEMV_BF16_MODE != 4
     const uint aux_tile_w = 128u;
 #endif
 #if LSI4_VK_GEMV_BF16_MODE == 6
@@ -1802,6 +1888,52 @@ void main() {
             uint va_u2 = (va_base0_w + tid_b * va_tile_w + lane32 * 2u) >> 1u;
             uint sc_w = sc_base0_w + tid_b * 4u;
 
+#if LSI4_VK_GEMV_BF16_MODE == 7 || LSI4_VK_GEMV_BF16_MODE == 8
+            // Upfront burst loads of Post-Lift Tapered BF16 (subfmt 29: 1,168 B/tile, subfmt 28: 1,296 B/tile).
+            uint sc_raw = planes_buf.data[sc_w + (id16 >> 2u)];
+#if LSI4_VK_GEMV_BF16_MODE == 7
+            uint sw32 = planes_buf.data[aux_base0_w + tid_b * aux_tile_w + lane32];
+#else
+            uvec2 sh32 = planes_u2_buf.data[(aux_base0_w + tid_b * aux_tile_w + lane32 * 2u) >> 1u];
+            uint sw32 = sh32.x;
+            uint hw32 = sh32.y;
+#endif
+            uvec2 v0 = planes_u2_buf.data[va_u2 + 0u];
+            uvec2 v1 = planes_u2_buf.data[va_u2 + 32u];
+            uvec2 v2 = planes_u2_buf.data[va_u2 + 64u];
+            uvec2 v3 = planes_u2_buf.data[va_u2 + 96u];
+
+            uint et = (sc_raw >> ((id16 & 3u) << 3u)) & 0xFFu;
+            uint xu4_base = blk64 * 8u + half16;
+            uvec4 a0 = x_u4_buf.data[xu4_base + 0u];
+            uvec4 a1 = x_u4_buf.data[xu4_base + 2u];
+            uvec4 a2 = x_u4_buf.data[xu4_base + 4u];
+            uvec4 a3 = x_u4_buf.data[xu4_base + 6u];
+#if LSI4_VK_GEMV_BF16_MODE == 7
+            precise float sub_step = uintBitsToFloat(et << 23u) * 0.00390625;
+            float row_step = (et >= 9u) ? uintBitsToFloat((et - 8u) << 23u) : ((et == 0u) ? 0.0 : sub_step);
+            float dg0 = dot_bf16_tapered9_u2_u4_precise(v0, sw32 & 0xFFu, a0);
+            float dg1 = dot_bf16_tapered9_u2_u4_precise(v1, (sw32 >> 8u) & 0xFFu, a1);
+            float dg2 = dot_bf16_tapered9_u2_u4_precise(v2, (sw32 >> 16u) & 0xFFu, a2);
+            float dg3 = dot_bf16_tapered9_u2_u4_precise(v3, sw32 >> 24u, a3);
+#else
+            precise float sub_step = uintBitsToFloat(et << 23u) * 0.001953125;
+            float row_step = (et >= 10u) ? uintBitsToFloat((et - 9u) << 23u) : ((et == 0u) ? 0.0 : sub_step);
+            float dg0 = dot_bf16_tapered10_u2_u4_precise(v0, sw32 & 0xFFu, hw32 & 0xFFu, a0);
+            float dg1 = dot_bf16_tapered10_u2_u4_precise(v1, (sw32 >> 8u) & 0xFFu, (hw32 >> 8u) & 0xFFu, a1);
+            float dg2 = dot_bf16_tapered10_u2_u4_precise(v2, (sw32 >> 16u) & 0xFFu, (hw32 >> 16u) & 0xFFu, a2);
+            float dg3 = dot_bf16_tapered10_u2_u4_precise(v3, sw32 >> 24u, hw32 >> 24u, a3);
+#endif
+            precise float sdg0 = dg0 * row_step;
+            precise float na0 = acc_slots[sp][0] + sdg0;
+            precise float sdg1 = dg1 * row_step;
+            precise float na1 = na0 + sdg1;
+            precise float sdg2 = dg2 * row_step;
+            precise float na2 = na1 + sdg2;
+            precise float sdg3 = dg3 * row_step;
+            precise float na3 = na2 + sdg3;
+            acc_slots[sp][0] = na3;
+#else
             // Upfront burst loads of Plane-A (1,024 B + 16 B scales = 8.125 bits/weight).
             uint sc_raw = planes_buf.data[sc_w + (id16 >> 2u)];
             uvec2 v_sh01 = planes_u2_buf.data[va_u2 + 0u];
@@ -1929,6 +2061,7 @@ void main() {
 #endif
                 }
             }
+#endif
         }
     }
 

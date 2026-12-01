@@ -129,6 +129,7 @@ NO_CONTRACTION_SHADERS = frozenset(
 PACKED_FLOAT_FAST_ENTRY_PREFIXES = (
     "gemv_bf16_fast_",
     "gemv_bf16_sub26_",
+    "gemv_bf16_tapered",
     "gemv_fp16_fast_",
     "gemm_bf16_fast_",
     "gemm_fp16_fast_",
@@ -214,6 +215,8 @@ SHADER_VARIANTS: Dict[
         ("gemv_bf16_sub26_draft_n1", ("LSI4_VK_GEMV_BF16_MODE=4",), False, False, None),
         ("gemv_bf16_sub26_exact_n1", ("LSI4_VK_GEMV_BF16_MODE=5",), False, False, None),
         ("gemv_bf16_sub26_exact_n5", ("LSI4_VK_GEMV_BF16_MODE=6",), False, False, None),
+        ("gemv_bf16_tapered9_n1", ("LSI4_VK_GEMV_BF16_MODE=7",), False, False, None),
+        ("gemv_bf16_tapered10_n1", ("LSI4_VK_GEMV_BF16_MODE=8",), False, False, None),
         ("gemv_passthrough_native", ("LSI4_VK_GEMV_BF16_MODE=2",), False, False, None),
     ),
     "gemv_fp16_fast.comp": (

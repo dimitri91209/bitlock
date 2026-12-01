@@ -274,8 +274,10 @@ enum Lsi4GpuTileSubformat LSI4_GPU_ENUM_U32 {
     LSI4_GPU_TILE_SUBFMT_PRELIM1_FP16_14B        = 23u,  /* Preliminary #1: FP16 8-octave 14 b/w (sm_hi8 + nib4 + de_hi2 + EXP8_16) -> 2x iu8 + iu4 WMMA */
     LSI4_GPU_TILE_SUBFMT_PRELIM1_FP32_27B        = 24u,  /* Preliminary #1: FP32 8-octave 27 b/w (sm_hi8 + m_mid8 + m_lo8 + de_lo2 + de_hi1 + EXP8_16) -> 4x iu8 WMMA */
     LSI4_GPU_TILE_SUBFMT_PRELIM1_FP8_7B          = 25u,  /* Preliminary #1: FP8 E4M3 8-octave 7 b/w (sm4 + de_lo2 + de_hi1 + EXP8_16) -> iu8 + iu4 WMMA */
-    LSI4_GPU_TILE_SUBFMT_BF16_SPLIT15_6P6        = 26u,  /* Separated-mantissa BF16 15-octave 6+6 b/w (Plane-A: sh4 + (sign,mant[6]) 768B; Plane-B: mant[5:0] 768B; EXP8_16 16B = 1,552B) */
+    LSI4_GPU_TILE_SUBFMT_BF16_SPLIT15_6P6        = 26u,  /* Separated-mantissa BF16 15-octave 8+4 b/w (Plane-A: sh4 + (sign,mant[6:4]) 1,024B; Plane-B: mant[3:0] 512B; EXP8_16 16B = 1,552B) */
     LSI4_GPU_TILE_SUBFMT_BF16_SPLIT8_6P5         = 27u,  /* Separated-mantissa BF16 8-octave 6+5 b/w (Plane-A: (sign,de3) + mant[6:5] 768B; Plane-B: mant[4:0] 640B; EXP8_16 16B = 1,424B) */
+    LSI4_GPU_TILE_SUBFMT_BF16_TAPERED10          = 28u,  /* Compact outcome-exact post-lift tapered 10-bit BF16 (c9_lo8 1,024B + [sign,c9_hi1] 256B + EXP8_16 16B = 1,296B) */
+    LSI4_GPU_TILE_SUBFMT_BF16_TAPERED9           = 29u,  /* Compact outcome-exact post-lift tapered 9-bit BF16 (c8 1,024B + sign 128B + EXP8_16 16B = 1,168B) */
     LSI4_GPU_TILE_SUBFMT_FALLBACK_BLOCK64        = 0xFFu /* Tile-directory sentinel routing to block-64 fallback decoder */
 };
 
