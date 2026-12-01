@@ -696,4 +696,273 @@ theorem two_plane_integer_argmax_zero_tie_and_offline_impossibility :
       · simp only [hPrune, ↓reduceIte]
         exact hBestStrict i hi
 
+/-! ## 5. Separated-Mantissa Two-Plane `BF16` (`subfmt 26`/`27`) & Zero-Flip Self-Speculative Decode -/
+
+/-- Encode `8`-bit `BF16` `(sign, mant7)` byte (`sm < 256`) for `subfmt 26` (`15`-octave Split `BF16`,
+    `1,552 B/tile` = `768 B` `Plane-A` + `768 B` `Plane-B` + `16 B` `EXP8_16`):
+    returns `(smHi2, mantMid2, mantLo4)` where `smHi2 = (sign << 1) | mant[6]` lives in `Plane-A`
+    and `(mantMid2, mantLo4) = (mant[5:4], mant[3:0])` live in `Plane-B`. -/
+def bf16Split15Encode (sm : Nat) : Nat × Nat × Nat :=
+  (sm / 64, (sm / 16) % 4, sm % 16)
+
+/-- Exact `Plane-A | Plane-B` reconstruction for `subfmt 26` (`15`-octave Split `BF16`). -/
+def bf16Split15Decode (smHi2 mantMid2 mantLo4 : Nat) : Nat :=
+  smHi2 * 64 + mantMid2 * 16 + mantLo4
+
+/-- Centered midpoint `7`-bit mantissa reconstructed from `subfmt 26` `Plane-A` alone (`0` `Plane-B` reads). -/
+def bf16Split15PlaneADraftMant (smHi2 : Nat) : Nat :=
+  (smHi2 % 2) * 64 + 32
+
+/-- Encode `(sign, de3, mant7)` for `subfmt 27` (`8`-octave Split `BF16`,
+    `1,424 B/tile` = `768 B` `Plane-A` + `640 B` `Plane-B` + `16 B` `EXP8_16`):
+    returns `(sde4, mHi2, mB4, mLo4)` where `(sde4, mHi2)` live in `Plane-A` (`6` b/w)
+    and `(mB4, mLo4) = (mant[4], mant[3:0])` live in `Plane-B` (`5` b/w). -/
+def bf16Split8Encode (sign de3 mant7 : Nat) : Nat × Nat × Nat × Nat :=
+  (sign * 8 + de3, mant7 / 32, (mant7 / 16) % 2, mant7 % 16)
+
+/-- Exact `Plane-A | Plane-B` reconstruction for `subfmt 27` (`8`-octave Split `BF16`). -/
+def bf16Split8Decode (sde4 mHi2 mB4 mLo4 : Nat) : Nat × Nat × Nat :=
+  (sde4 / 8, sde4 % 8, mHi2 * 32 + mB4 * 16 + mLo4)
+
+/-- Centered midpoint `7`-bit mantissa reconstructed from `subfmt 27` `Plane-A` alone (`0` `Plane-B` reads). -/
+def bf16Split8PlaneADraftMant (mHi2 : Nat) : Nat :=
+  mHi2 * 32 + 16
+
+/-- Exact sequential `N = 1` autoregressive greedy state after `n` steps. -/
+def exactState {State Tok : Type} (exactNext : State → Tok) (stepState : State → Tok → State)
+    (s0 : State) : Nat → State
+  | 0 => s0
+  | n + 1 =>
+    let sPrev := exactState exactNext stepState s0 n
+    stepState sPrev (exactNext sPrev)
+
+/-- Exact sequential `N = 1` autoregressive greedy token list of length `n`. -/
+def exactGreedyList {State Tok : Type} (exactNext : State → Tok) (stepState : State → Tok → State)
+    (s0 : State) : Nat → List Tok
+  | 0 => []
+  | n + 1 =>
+    let t := exactNext s0
+    t :: exactGreedyList exactNext stepState (stepState s0 t) n
+
+/-- Batched causal verification state at position `j` when feeding draft tokens `d 0, d 1, ...` from `s0`. -/
+def verifyDraftState {State Tok : Type} (stepState : State → Tok → State)
+    (s0 : State) (d : Nat → Tok) : Nat → State
+  | 0 => s0
+  | j + 1 => stepState (verifyDraftState stepState s0 d j) (d j)
+
+/-- Exact sequential state satisfies the shift identity across one step. -/
+theorem exactState_succ_shift {State Tok : Type} (exactNext : State → Tok)
+    (stepState : State → Tok → State) (s0 : State) (n : Nat) :
+    exactState exactNext stepState s0 (n + 1) =
+      exactState exactNext stepState (stepState s0 (exactNext s0)) n := by
+  induction n with
+  | zero => rfl
+  | succ k ih =>
+    change stepState (exactState exactNext stepState s0 (k + 1))
+        (exactNext (exactState exactNext stepState s0 (k + 1))) =
+      stepState (exactState exactNext stepState (stepState s0 (exactNext s0)) k)
+        (exactNext (exactState exactNext stepState (stepState s0 (exactNext s0)) k))
+    rw [ih]
+
+/-- Exact greedy rollout list splits cleanly at any intermediate boundary `a + b`. -/
+theorem exactGreedyList_add {State Tok : Type} (exactNext : State → Tok)
+    (stepState : State → Tok → State) (s0 : State) (a b : Nat) :
+    exactGreedyList exactNext stepState s0 (a + b) =
+      exactGreedyList exactNext stepState s0 a ++
+      exactGreedyList exactNext stepState (exactState exactNext stepState s0 a) b := by
+  induction a generalizing s0 with
+  | zero =>
+    simp [exactGreedyList, exactState]
+  | succ k ih =>
+    have hAdd : k + 1 + b = (k + b) + 1 := by omega
+    rw [hAdd]
+    dsimp only [exactGreedyList]
+    rw [ih (stepState s0 (exactNext s0)), exactState_succ_shift]
+    rfl
+
+/-- One self-speculative verification cycle checking up to `kRem` draft tokens `d 0, ..., d (kRem-1)`:
+    accepts the matching prefix plus `1` exact verified/bonus token (`1 <= emitted.length <= kRem + 1`). -/
+def specVerifyCycle {State Tok : Type} [DecidableEq Tok]
+    (exactNext : State → Tok) (stepState : State → Tok → State)
+    (d : Nat → Tok) : Nat → State → List Tok × State
+  | 0, s => ([exactNext s], stepState s (exactNext s))
+  | k + 1, s =>
+    let t := exactNext s
+    let s' := stepState s t
+    if d 0 = t then
+      let res := specVerifyCycle exactNext stepState (fun i => d (i + 1)) k s'
+      (t :: res.1, res.2)
+    else
+      ([t], s')
+
+/-- Batched causal verification state agrees with `exactState` on the entire verified prefix of `specVerifyCycle`. -/
+theorem verifyDraftState_eq_exactState_of_prefix {State Tok : Type}
+    (exactNext : State → Tok) (stepState : State → Tok → State)
+    (s0 : State) (d : Nat → Tok) (j : Nat)
+    (hMatch : ∀ i, i < j → d i = exactNext (exactState exactNext stepState s0 i)) :
+    verifyDraftState stepState s0 d j = exactState exactNext stepState s0 j := by
+  induction j with
+  | zero => rfl
+  | succ m ih =>
+    dsimp only [verifyDraftState, exactState]
+    have hPrev : verifyDraftState stepState s0 d m = exactState exactNext stepState s0 m :=
+      ih (fun i hi => hMatch i (by omega))
+    have hCur : d m = exactNext (exactState exactNext stepState s0 m) :=
+      hMatch m (by omega)
+    rw [hPrev, hCur]
+
+/-- Single-cycle exactness of `specVerifyCycle`:
+    1. Emits between `1` and `kRem + 1` tokens,
+    2. Emitted token list equals `exactGreedyList` of its length,
+    3. Resulting state equals `exactState` at that length, and
+    4. Every draft index `i` strictly before the final emitted token matched `exactNext (exactState ... i)`. -/
+theorem specVerifyCycle_spec {State Tok : Type} [DecidableEq Tok]
+    (exactNext : State → Tok) (stepState : State → Tok → State)
+    (d : Nat → Tok) (kRem : Nat) (s : State) :
+    let res := specVerifyCycle exactNext stepState d kRem s
+    1 ≤ res.1.length ∧
+    res.1.length ≤ kRem + 1 ∧
+    res.1 = exactGreedyList exactNext stepState s res.1.length ∧
+    res.2 = exactState exactNext stepState s res.1.length ∧
+    (∀ i, i + 1 < res.1.length → d i = exactNext (exactState exactNext stepState s i)) := by
+  induction kRem generalizing d s with
+  | zero =>
+    dsimp only [specVerifyCycle, exactGreedyList, exactState, List.length]
+    refine ⟨by omega, by omega, rfl, rfl, ?_⟩
+    intro i hi
+    omega
+  | succ k ih =>
+    dsimp only [specVerifyCycle]
+    by_cases hEq : d 0 = exactNext s
+    · simp only [hEq, ↓reduceIte]
+      have hRec := ih (fun i => d (i + 1)) (stepState s (exactNext s))
+      dsimp only [] at hRec
+      rcases hRec with ⟨hGe1, hLeK, hList, hSt, hPref⟩
+      refine ⟨by simp, by simp; omega, ?_, ?_, ?_⟩
+      · simp only [List.length_cons]
+        dsimp only [exactGreedyList]
+        exact congrArg (exactNext s :: ·) hList
+      · simp only [List.length_cons]
+        rw [exactState_succ_shift]
+        exact hSt
+      · intro i hi
+        simp only [List.length_cons] at hi
+        cases i with
+        | zero =>
+          dsimp only [exactState]
+          exact hEq
+        | succ i' =>
+          rw [exactState_succ_shift]
+          exact hPref i' (by omega)
+    · simp only [hEq, ↓reduceIte]
+      dsimp only [exactGreedyList, exactState, List.length]
+      refine ⟨by omega, by omega, rfl, rfl, ?_⟩
+      intro i hi
+      omega
+
+/-- Multi-cycle two-plane self-speculative greedy rollout over arbitrary horizon `rem` tokens
+    using any `Plane-A` draft generator `draftFn` and draft window `K`. -/
+def specMultiCycleRollout {State Tok : Type} [DecidableEq Tok]
+    (exactNext : State → Tok) (stepState : State → Tok → State)
+    (draftFn : State → Nat → Tok) (K : Nat) (rem : Nat) (s : State) : List Tok :=
+  match rem with
+  | 0 => []
+  | r + 1 =>
+    let res := specVerifyCycle exactNext stepState (draftFn s) (min K r) s
+    res.1 ++ specMultiCycleRollout exactNext stepState draftFn K (r + 1 - res.1.length) res.2
+termination_by rem
+decreasing_by
+  have hSpec := specVerifyCycle_spec exactNext stepState (draftFn s) (min K r) s
+  have _ : 1 ≤ res.1.length := hSpec.1
+  omega
+
+/-- **Primary Theorem 5 (`bf16_separated_mantissa_two_plane_and_self_speculative_zero_flip_exact`):**
+    Formal end-to-end guarantee for Separated-Mantissa Two-Plane `BF16` (`subfmt 26` & `subfmt 27`)
+    paired with batched `N = K + 1` self-speculative verification:
+    1. **`subfmt 26` (`15`-octave `6b + 6b`, `1,552 B < 2,048 B`) Bijection & Midpoint Bound:**
+       Exact lossless round-trip on all `256` `(sign, mant7)` bytes (`768 B` `Plane-A` + `768 B`
+       `Plane-B` + `16 B` `EXP8_16` = `1,552 B`, `0` extra bytes vs. `subfmt 21`), with centered
+       `Plane-A` midpoint mantissa error `<= 32` (`<= 2^-2` of `mant7`).
+    2. **`subfmt 27` (`8`-octave `6b + 5b`, `1,424 B < 2,048 B`) Bijection & Midpoint Bound:**
+       Exact lossless round-trip on all `(sign, de3, mant7)` triples (`768 B` `Plane-A` + `640 B`
+       `Plane-B` + `16 B` `EXP8_16` = `1,424 B`, `0` extra bytes vs. `subfmt 22`), with centered
+       `Plane-A` midpoint mantissa error `<= 16` (`<= 2^-3` of `mant7`).
+    3. **Zero-Flip / Zero-Tie Multi-Cycle Self-Speculative Exactness:**
+       For every horizon `T`, draft window `K`, initial state `s0`, and arbitrary `Plane-A` draft
+       generator `draftFn`, `specMultiCycleRollout` produces **100% the identical token sequence**
+       as sequential `N = 1` exact greedy decoding (`exactGreedyList`), and every verified token
+       inside each cycle is evaluated on the exact same causal state as `N = 1`. -/
+theorem bf16_separated_mantissa_two_plane_and_self_speculative_zero_flip_exact :
+    (∀ sm : Nat, sm < 256 →
+      let p := bf16Split15Encode sm
+      p.1 < 4 ∧ p.2.1 < 4 ∧ p.2.2 < 16 ∧
+      bf16Split15Decode p.1 p.2.1 p.2.2 = sm ∧
+      Int.natAbs ((bf16Split15PlaneADraftMant p.1 : Int) - ((sm % 128 : Nat) : Int)) ≤ 32) ∧
+    (∀ smHi2 mantMid2 mantLo4 : Nat, smHi2 < 4 → mantMid2 < 4 → mantLo4 < 16 →
+      bf16Split15Encode (bf16Split15Decode smHi2 mantMid2 mantLo4) = (smHi2, mantMid2, mantLo4)) ∧
+    (768 + 768 + 16 = 1552 ∧ 1552 < 2048) ∧
+    (∀ sign de3 mant7 : Nat, sign < 2 → de3 < 8 → mant7 < 128 →
+      let p := bf16Split8Encode sign de3 mant7
+      p.1 < 16 ∧ p.2.1 < 4 ∧ p.2.2.1 < 2 ∧ p.2.2.2 < 16 ∧
+      bf16Split8Decode p.1 p.2.1 p.2.2.1 p.2.2.2 = (sign, de3, mant7) ∧
+      Int.natAbs ((bf16Split8PlaneADraftMant p.2.1 : Int) - (mant7 : Int)) ≤ 16) ∧
+    (∀ sde4 mHi2 mB4 mLo4 : Nat, sde4 < 16 → mHi2 < 4 → mB4 < 2 → mLo4 < 16 →
+      let dec := bf16Split8Decode sde4 mHi2 mB4 mLo4
+      bf16Split8Encode dec.1 dec.2.1 dec.2.2 = (sde4, mHi2, mB4, mLo4)) ∧
+    (768 + 640 + 16 = 1424 ∧ 1424 < 2048) ∧
+    (∀ {State Tok : Type} [DecidableEq Tok]
+      (exactNext : State → Tok) (stepState : State → Tok → State)
+      (draftFn : State → Nat → Tok) (K T : Nat) (s0 : State),
+      specMultiCycleRollout exactNext stepState draftFn K T s0 =
+        exactGreedyList exactNext stepState s0 T) := by
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
+  · intro sm hSm
+    dsimp only [bf16Split15Encode, bf16Split15Decode, bf16Split15PlaneADraftMant]
+    omega
+  · intro smHi2 mantMid2 mantLo4 h1 h2 h3
+    dsimp only [bf16Split15Encode, bf16Split15Decode]
+    have ha : (smHi2 * 64 + mantMid2 * 16 + mantLo4) / 64 = smHi2 := by omega
+    have hb : (smHi2 * 64 + mantMid2 * 16 + mantLo4) / 16 % 4 = mantMid2 := by omega
+    have hc : (smHi2 * 64 + mantMid2 * 16 + mantLo4) % 16 = mantLo4 := by omega
+    rw [ha, hb, hc]
+  · decide
+  · intro sign de3 mant7 hS hD hM
+    dsimp only [bf16Split8Encode, bf16Split8Decode, bf16Split8PlaneADraftMant]
+    refine ⟨by omega, by omega, by omega, by omega, ?_, by omega⟩
+    have ha : (sign * 8 + de3) / 8 = sign := by omega
+    have hb : (sign * 8 + de3) % 8 = de3 := by omega
+    have hc : mant7 / 32 * 32 + mant7 / 16 % 2 * 16 + mant7 % 16 = mant7 := by omega
+    rw [ha, hb, hc]
+  · intro sde4 mHi2 mB4 mLo4 h1 h2 h3 h4
+    dsimp only [bf16Split8Encode, bf16Split8Decode]
+    have ha : sde4 / 8 * 8 + sde4 % 8 = sde4 := by omega
+    have hb : (mHi2 * 32 + mB4 * 16 + mLo4) / 32 = mHi2 := by omega
+    have hc : (mHi2 * 32 + mB4 * 16 + mLo4) / 16 % 2 = mB4 := by omega
+    have hd : (mHi2 * 32 + mB4 * 16 + mLo4) % 16 = mLo4 := by omega
+    rw [ha, hb, hc, hd]
+  · decide
+  · intro State Tok _ exactNext stepState draftFn K T
+    induction T using Nat.strongRecOn with
+    | ind rem ih =>
+      intro s0
+      cases rem with
+      | zero =>
+        unfold specMultiCycleRollout
+        rfl
+      | succ r =>
+        unfold specMultiCycleRollout
+        dsimp only []
+        have hSpec := specVerifyCycle_spec exactNext stepState (draftFn s0) (min K r) s0
+        dsimp only [] at hSpec
+        generalize hRes : specVerifyCycle exactNext stepState (draftFn s0) (min K r) s0 = res at hSpec ⊢
+        rcases hSpec with ⟨hGe1, hLeK, hList, hSt, _⟩
+        have hLenLe : res.1.length ≤ r + 1 := by omega
+        have hSubLt : r + 1 - res.1.length < r + 1 := by omega
+        have hTail := ih (r + 1 - res.1.length) hSubLt res.2
+        rw [hTail]
+        have hAdd : res.1.length + (r + 1 - res.1.length) = r + 1 := by omega
+        have hSplit := exactGreedyList_add exactNext stepState s0 res.1.length (r + 1 - res.1.length)
+        rw [hAdd] at hSplit
+        rw [hSplit, ← hList, ← hSt]
+
 end LosslessSparseInt4

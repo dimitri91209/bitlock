@@ -5,7 +5,7 @@ Copyright (c) 2026 BitLock Maintainers & Contributors
 /-
   LosslessSparseInt4.AxiomAudit
   =============================
-  Comprehensive `#print axioms` audit over ALL `450` exported theorems (`118` Primary + `332` Supporting)
+  Comprehensive `#print axioms` audit over ALL `455` exported theorems (`119` Primary + `336` Supporting)
   across all ten `LosslessSparseInt4` proof modules (`DyadicOctaveBijection`,
   `Sparse2of4AndCoalescing`, `EntropyAndAmortization`, `ExactFunnelAndDirectLayout`,
   `Hadamard64AndResidualPeeling`, `ZeroDivergenceExpDeltaAndFunnel`,
@@ -180,11 +180,12 @@ import LosslessSparseInt4.IntegerMantissaReductionAndZeroTies
 #print axioms LosslessSparseInt4.vulkan_gddr6_multislice_vs_packed_float_roofline_law
 #print axioms LosslessSparseInt4.vulkan_perm_k_subfmt2_unscaled_gidx_bounded_span_and_scale_exact
 
--- Module 10: `LosslessSparseInt4.IntegerMantissaReductionAndZeroTies` (4 Primary Direct-Integer Mantissa Reduction & Zero-Tie Funnel Guarantees)
+-- Module 10: `LosslessSparseInt4.IntegerMantissaReductionAndZeroTies` (5 Primary Direct-Integer Mantissa Reduction, Separated-Mantissa BF16 & Zero-Tie Funnel Guarantees)
 #print axioms LosslessSparseInt4.dyadic_lift_centered_mantissa_peel_exact
 #print axioms LosslessSparseInt4.integer_dot_two_plane_and_hadamard64_exact
 #print axioms LosslessSparseInt4.integer_voronoi_zero_tie_iff_and_two_plane_rne_exact
 #print axioms LosslessSparseInt4.two_plane_integer_argmax_zero_tie_and_offline_impossibility
+#print axioms LosslessSparseInt4.bf16_separated_mantissa_two_plane_and_self_speculative_zero_flip_exact
 
 /-! ## 2. Supporting Exported Lemmas & Helper Theorems (Complete Library Coverage) -/
 
@@ -534,7 +535,7 @@ import LosslessSparseInt4.IntegerMantissaReductionAndZeroTies
 #print axioms LosslessSparseInt4.VulkanPortableRuntime.rat10fsMax_lt_of_lt_of_lt
 #print axioms LosslessSparseInt4.VulkanPortableRuntime.gidxBoundedSpanSumAt_mul_scale_exact
 
--- Supporting theorems in `LosslessSparseInt4.IntegerMantissaReductionAndZeroTies` (10)
+-- Supporting theorems in `LosslessSparseInt4.IntegerMantissaReductionAndZeroTies` (14)
 #print axioms LosslessSparseInt4.pow2Nat_pos
 #print axioms LosslessSparseInt4.pow2Int_pos
 #print axioms LosslessSparseInt4.pow2Int_succ
@@ -545,3 +546,7 @@ import LosslessSparseInt4.IntegerMantissaReductionAndZeroTies
 #print axioms LosslessSparseInt4.rneGridIndex_of_open_cell
 #print axioms LosslessSparseInt4.vecDot_basis_coord
 #print axioms LosslessSparseInt4.vecAbsSum_mono_selective
+#print axioms LosslessSparseInt4.exactState_succ_shift
+#print axioms LosslessSparseInt4.exactGreedyList_add
+#print axioms LosslessSparseInt4.verifyDraftState_eq_exactState_of_prefix
+#print axioms LosslessSparseInt4.specVerifyCycle_spec
