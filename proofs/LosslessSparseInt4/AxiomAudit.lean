@@ -180,7 +180,7 @@ import LosslessSparseInt4.IntegerMantissaReductionAndZeroTies
 #print axioms LosslessSparseInt4.vulkan_gddr6_multislice_vs_packed_float_roofline_law
 #print axioms LosslessSparseInt4.vulkan_perm_k_subfmt2_unscaled_gidx_bounded_span_and_scale_exact
 
--- Module 10: `LosslessSparseInt4.IntegerMantissaReductionAndZeroTies` (7 Primary Direct-Integer Mantissa Reduction, Separated-Mantissa BF16, Tapered Post-Lift BF16, Exact Min-BPW & Certified Plane-A/B Elimination Guarantees)
+-- Module 10: `LosslessSparseInt4.IntegerMantissaReductionAndZeroTies` (9 Primary Direct-Integer Mantissa Reduction, Separated-Mantissa BF16, Tapered Post-Lift BF16, Exact Min-BPW, Certified Plane-A/B Elimination & subfmt 30 Guarantees)
 #print axioms LosslessSparseInt4.dyadic_lift_centered_mantissa_peel_exact
 #print axioms LosslessSparseInt4.integer_dot_two_plane_and_hadamard64_exact
 #print axioms LosslessSparseInt4.integer_voronoi_zero_tie_iff_and_two_plane_rne_exact
@@ -188,6 +188,8 @@ import LosslessSparseInt4.IntegerMantissaReductionAndZeroTies
 #print axioms LosslessSparseInt4.bf16_separated_mantissa_two_plane_and_self_speculative_zero_flip_exact
 #print axioms LosslessSparseInt4.bf16_tapered_post_lift_dyadic_bijection_and_tile_budget_exact
 #print axioms LosslessSparseInt4.checkpoint_exact_min_bpw_and_certified_plane_ab_elimination
+#print axioms LosslessSparseInt4.bf16_sh2_tiered_escape_bijection_and_valu_roofline_exact
+#print axioms LosslessSparseInt4.bf16_opt_anchor8_separated_mantissa_lane_mask_patch_exact
 
 /-! ## 2. Supporting Exported Lemmas & Helper Theorems (Complete Library Coverage) -/
 
@@ -537,7 +539,7 @@ import LosslessSparseInt4.IntegerMantissaReductionAndZeroTies
 #print axioms LosslessSparseInt4.VulkanPortableRuntime.rat10fsMax_lt_of_lt_of_lt
 #print axioms LosslessSparseInt4.VulkanPortableRuntime.gidxBoundedSpanSumAt_mul_scale_exact
 
--- Supporting theorems in `LosslessSparseInt4.IntegerMantissaReductionAndZeroTies` (19)
+-- Supporting theorems in `LosslessSparseInt4.IntegerMantissaReductionAndZeroTies` (23)
 #print axioms LosslessSparseInt4.pow2Nat_pos
 #print axioms LosslessSparseInt4.pow2Int_pos
 #print axioms LosslessSparseInt4.pow2Int_succ
@@ -557,3 +559,7 @@ import LosslessSparseInt4.IntegerMantissaReductionAndZeroTies
 #print axioms LosslessSparseInt4.noncollinear_2x2_strict_sign_split_witness
 #print axioms LosslessSparseInt4.dominated_row_plane_b_eliminable_offline
 #print axioms LosslessSparseInt4.certified_margin_dropped_plane_b_exact
+#print axioms LosslessSparseInt4.bf16_sh2_split_roundtrip_exact
+#print axioms LosslessSparseInt4.octad_hillis_steele_excl_scan8_exact
+#print axioms LosslessSparseInt4.bf16_opt_anchor8_patch_roundtrip_exact
+#print axioms LosslessSparseInt4.lane_mask32_rank_strict_mono

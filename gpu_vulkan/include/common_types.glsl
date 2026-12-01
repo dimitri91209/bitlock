@@ -204,6 +204,7 @@ const uint LSI4_GPU_TILE_SUBFMT_BF16_SPLIT15_6P6        = 26u;
 const uint LSI4_GPU_TILE_SUBFMT_BF16_SPLIT8_6P5         = 27u;
 const uint LSI4_GPU_TILE_SUBFMT_BF16_TAPERED10          = 28u;
 const uint LSI4_GPU_TILE_SUBFMT_BF16_TAPERED9           = 29u;
+const uint LSI4_GPU_TILE_SUBFMT_BF16_SH2_SPLIT          = 30u;
 const uint LSI4_GPU_TILE_SUBFMT_FALLBACK_BLOCK64        = 0xFFu;
 
 const uint LSI4_GPU_TILE_SCALE_NONE          = 0u;

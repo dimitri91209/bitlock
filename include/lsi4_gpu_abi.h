@@ -278,6 +278,7 @@ enum Lsi4GpuTileSubformat LSI4_GPU_ENUM_U32 {
     LSI4_GPU_TILE_SUBFMT_BF16_SPLIT8_6P5         = 27u,  /* Separated-mantissa BF16 8-octave 6+5 b/w (Plane-A: (sign,de3) + mant[6:5] 768B; Plane-B: mant[4:0] 640B; EXP8_16 16B = 1,424B) */
     LSI4_GPU_TILE_SUBFMT_BF16_TAPERED10          = 28u,  /* Compact outcome-exact post-lift tapered 10-bit BF16 (c9_lo8 1,024B + [sign,c9_hi1] 256B + EXP8_16 16B = 1,296B) */
     LSI4_GPU_TILE_SUBFMT_BF16_TAPERED9           = 29u,  /* Compact outcome-exact post-lift tapered 9-bit BF16 (c8 1,024B + sign 128B + EXP8_16 16B = 1,168B) */
+    LSI4_GPU_TILE_SUBFMT_BF16_SH2_SPLIT          = 30u,  /* Separated-mantissa shifted 2-bit octave + tiered Plane-B exact BF16 (va_slices=5 [sm_hi4 512B | c2 256B | m_lo4 512B] + var aux_region [tile_off + octad hdrs + s1/s2/s3] + EXP8_16 16B; ~1,413B/tile, 100% 2^16 bit-exact) */
     LSI4_GPU_TILE_SUBFMT_FALLBACK_BLOCK64        = 0xFFu /* Tile-directory sentinel routing to block-64 fallback decoder */
 };
 

@@ -98,6 +98,7 @@ use crate::common::gpu_abi_layout::{
     TILE_SCALE_BF16_16, TILE_SCALE_BF16_PAIR_16, TILE_SCALE_EXP8_16, TILE_SCALE_F32_16,
     TILE_SCALE_F32_AFFINE_16, TILE_SCALE_NONE, TILE_SUBFMT_BF16_SPLIT15_6P6,
     TILE_SUBFMT_BF16_SPLIT8_6P5, TILE_SUBFMT_BF16_TAPERED10, TILE_SUBFMT_BF16_TAPERED9,
+    TILE_SUBFMT_BF16_SH2_SPLIT,
     TILE_SUBFMT_PRELIM1_BF16_11B,
     TILE_SUBFMT_PRELIM1_FP16_14B, TILE_SUBFMT_PRELIM1_FP32_27B, TILE_SUBFMT_PRELIM1_FP8_7B,
     TILE_SUBFMT_T1_SWMMAC_IU4_2OF4, TILE_SUBFMT_T2_ASYM_AFFINE_IU4, TILE_SUBFMT_T2_NVFP4_WMMA_IU8,
@@ -1617,6 +1618,7 @@ pub(super) fn subfmt_act_views_rdna4(
         | TILE_SUBFMT_BF16_SPLIT8_6P5
         | TILE_SUBFMT_BF16_TAPERED10
         | TILE_SUBFMT_BF16_TAPERED9
+        | TILE_SUBFMT_BF16_SH2_SPLIT
         | TILE_SUBFMT_PRELIM1_FP32_27B => ACT_VIEW_IU8,
         TILE_SUBFMT_T5_HYBRID_12B_IU8_SP4
         | TILE_SUBFMT_T5_HYBRID_12B_IU8_DN4
@@ -2221,6 +2223,7 @@ pub(super) struct VulkanLinearPlan {
     pub(super) torch_stage_rne: bool,
     pub(super) supports_bf16_plane_a_draft: bool,
     pub(super) can_uni_sub26_fast: bool,
+    pub(super) can_uni_sub30_fast: bool,
     pub(super) uni_tapered_subfmt: u8,
     pub(super) fp16_inline_pc: Option<(u32, [u32; 13])>,
     pub(super) tile_packed_csr: bool,
@@ -2370,6 +2373,27 @@ impl VulkanLinearPlan {
                         call_flags,
                         out_row_stride,
                         self.uni_tapered_subfmt,
+                    )
+                } else if self.can_uni_sub30_fast
+                    && act_d == LSI4_DTYPE_BF16
+                    && !draft_plane_a
+                    && n_tokens <= 5
+                {
+                    vk.record_gemv_bf16_sub30_fast(
+                        graph,
+                        p_bind,
+                        mc,
+                        x_bind,
+                        b_bind,
+                        y_bind,
+                        ps_sig32,
+                        ps_ef,
+                        m,
+                        n_tokens,
+                        k,
+                        dtypes_packed,
+                        call_flags,
+                        out_row_stride,
                     )
                 } else if self.can_uni_sub26_fast
                     && act_d == LSI4_DTYPE_BF16
@@ -6959,7 +6983,7 @@ impl Lsi4Runtime {
             let need_prelim1 = !hsaco_supports_prelim1_22_25(hip) && is_prelim1;
             let need_sub64 = sub64_comp_init
                 && !hip_supports_sub64_comp_bucket(subfmt, elem_dtype, comp_k16_init);
-            if need_20_21 || need_prelim1 || need_sub64 {
+            if (28..=30).contains(&subfmt) || need_20_21 || need_prelim1 || need_sub64 {
                 return Ok(ExecMetaBindOutcome::CompatTranscodeNeeded);
             }
         }
@@ -11195,6 +11219,7 @@ impl Lsi4Runtime {
                         | TILE_SUBFMT_BF16_SPLIT8_6P5
                         | TILE_SUBFMT_BF16_TAPERED10
                         | TILE_SUBFMT_BF16_TAPERED9
+                        | TILE_SUBFMT_BF16_SH2_SPLIT
                 ) || (shdr.subfmt == 16 && shdr.va_slices == 6)))
             {
                 all_bf16_fast = false;
@@ -11725,6 +11750,7 @@ impl Lsi4Runtime {
                 torch_stage_rne: false,
                 supports_bf16_plane_a_draft: false,
                 can_uni_sub26_fast: false,
+                can_uni_sub30_fast: false,
                 uni_tapered_subfmt: 0,
                 fp16_inline_pc: None,
                 tile_packed_csr: false,
@@ -12021,6 +12047,7 @@ impl Lsi4Runtime {
                         | TILE_SUBFMT_BF16_SPLIT8_6P5
                         | TILE_SUBFMT_BF16_TAPERED10
                         | TILE_SUBFMT_BF16_TAPERED9
+                        | TILE_SUBFMT_BF16_SH2_SPLIT
                 ) && matches!(shdr.scale_fmt, 0 | 5)
             })
             && parsed.csr_outliers.iter().all(|&(_, _, v)| {
@@ -12052,6 +12079,21 @@ impl Lsi4Runtime {
                         | e0.offset_u32.wrapping_add(s0.aux_offset))
                         & 7)
                         == 0
+            };
+        let can_uni_sub30_fast = matches!(family, VulkanLinearFamily::Bf16Fast)
+            && tile_dir_buf.is_none()
+            && csr_ro_buf.is_none()
+            && !parsed.has_h64_csr
+            && (k % 64) == 0
+            && parsed.parsed_swiz.len() == 1
+            && {
+                let (e0, s0) = parsed.parsed_swiz[0];
+                s0.subfmt == TILE_SUBFMT_BF16_SH2_SPLIT
+                    && s0.scale_fmt == TILE_SCALE_EXP8_16
+                    && s0.va_slices == 5
+                    && s0.aux_stride_64 == 0
+                    && (e0.offset_u32.wrapping_add(s0.va_offset) & 7) == 0
+                    && (e0.offset_u32.wrapping_add(s0.aux_offset) & 3) == 0
             };
         let uni_tapered_subfmt: u8 = if matches!(family, VulkanLinearFamily::Bf16Fast)
             && tile_dir_buf.is_none()
@@ -12229,6 +12271,7 @@ impl Lsi4Runtime {
             torch_stage_rne,
             supports_bf16_plane_a_draft,
             can_uni_sub26_fast,
+            can_uni_sub30_fast,
             uni_tapered_subfmt,
             fp16_inline_pc,
             tile_packed_csr,

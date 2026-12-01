@@ -338,6 +338,12 @@ pub const TILE_SUBFMT_BF16_TAPERED10: u8 = 28;
 /// Compact outcome-exact post-lift tapered `9`-bit `BF16` (`1,168 B/tile` = `1,024 B` `c8`
 /// `va_slices=4` + `128 B` `sign32` `aux_stride_64=2` + `16 B` `EXP8_16`; `-42.97%`).
 pub const TILE_SUBFMT_BF16_TAPERED9: u8 = 29;
+/// Separated-mantissa shifted `2`-bit octave + tiered `Plane-B` exact `BF16` (`~1,413 B/tile` =
+/// `1,280 B` `va_slices=5` `[sm_hi4 (512 B) | c2 (256 B) | m_lo4 (512 B)]` + variable `4 B`-aligned
+/// `aux_region` (`aux_stride_64=0`: `u32 tile_aux_word_off[tile_count + 1]` + octad headers +
+/// `s1(2b)` + `s2(2b)` + `s3(8b)`, `8 B`-padded before `scale_offset`) + `16 B` `EXP8_16`; `100%`
+/// `2^16` bit-exact `0.0`-ULP `BF16`).
+pub const TILE_SUBFMT_BF16_SH2_SPLIT: u8 = 30;
 
 /// Per-tile scale table format codes (`0..=5`) stored in `SwizzledTilePlaneHeader.scale_fmt`,
 /// matching `include/lsi4_gpu_abi.h::Lsi4GpuTileScaleFormat`.

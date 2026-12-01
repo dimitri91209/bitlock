@@ -2181,6 +2181,65 @@ impl VulkanBackend {
         )
     }
 
+    /// Record stripped 5-binding `1,088 B`-shmem uniform separated-mantissa shifted `2`-bit octave
+    /// `BF16` (`subfmt 30`) exact decode `GEMV` (`N = 1` or `2 <= N <= 5`) into `graph` (`0` host syncs).
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_gemv_bf16_sub30_fast(
+        &self,
+        graph: &mut VulkanCommandGraph,
+        b_planes: (VkBuffer, u64, u64),
+        b_mc_plan: (VkBuffer, u64, u64),
+        b_x: (VkBuffer, u64, u64),
+        b_bias: Option<(VkBuffer, u64, u64)>,
+        b_out: (VkBuffer, u64, u64),
+        ps_sig32: u32,
+        ps_exp_flags: u32,
+        m: u32,
+        n: u32,
+        k: u32,
+        dtypes_packed: u32,
+        call_flags: u32,
+        out_row_stride: u32,
+    ) -> Result<(), String> {
+        if m == 0 || n == 0 || k == 0 {
+            return Ok(());
+        }
+        let entrypoint = if n <= 1 {
+            "gemv_bf16_sub30_exact_n1"
+        } else {
+            "gemv_bf16_sub30_exact_n5"
+        };
+        let aux_flags = u32::from(b_bias.is_some()) << 2;
+        let push_words: [u32; 9] = [
+            ps_sig32,
+            ps_exp_flags,
+            m,
+            n,
+            k,
+            dtypes_packed,
+            call_flags,
+            out_row_stride,
+            aux_flags,
+        ];
+        let dummy = Self::buf_binding(&self.dummy_ro_buf);
+        let bindings = [
+            b_planes,
+            b_mc_plan,
+            b_x,
+            b_bias.unwrap_or(dummy),
+            b_out,
+        ];
+        let pipe = self.load_linear_pipeline(entrypoint, 5, 36, None)?;
+        graph.cmd_dispatch_compute(
+            &pipe,
+            &bindings,
+            bytemuck::cast_slice(&push_words),
+            1,
+            m.div_ceil(16),
+            1,
+        )
+    }
+
     /// Record stripped 5-binding `1,088 B`-shmem uniform post-lift tapered `BF16` (`subfmt 29`
     /// `9`-bit or `subfmt 28` `10`-bit) `N = 1` decode `GEMV` into `graph` (`0` host syncs).
     #[allow(clippy::too_many_arguments)]

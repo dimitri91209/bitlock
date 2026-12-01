@@ -25,6 +25,8 @@
 //   6: gemv_bf16_sub26_exact_n5 — Stripped 5-binding 1,088 B-shmem uniform subfmt 26 Plane-A|B exact (N <= 5)
 //   7: gemv_bf16_tapered9_n1    — Stripped 5-binding 1,088 B-shmem uniform subfmt 29 9-bit tapered BF16 (N = 1)
 //   8: gemv_bf16_tapered10_n1   — Stripped 5-binding 1,088 B-shmem uniform subfmt 28 10-bit tapered BF16 (N = 1)
+//   9: gemv_bf16_sub30_exact_n1 — Stripped 5-binding 1,088 B-shmem uniform subfmt 30 shifted-2b split BF16 (N = 1)
+//  10: gemv_bf16_sub30_exact_n5 — Stripped 5-binding 1,088 B-shmem uniform subfmt 30 shifted-2b split BF16 (N <= 5)
 //
 // Why its math is exact:
 //   Uses pure-u32 SWAR guard-bit BF16 unpackers (packed_float_unpack.glsl) with 2^8 subnormal
@@ -46,6 +48,7 @@
 #endif
 
 #include "storage_accessors.glsl"
+#define LSI4_VK_ENABLE_SUB30_UNPACK 1
 #include "packed_float_unpack.glsl"
 #include "splitk_epilogue_common.glsl"
 
@@ -1060,6 +1063,18 @@ void main() {
                     cw1 = is_sub22 ? planes_buf.data[va_w_lane + 257u] : 0u;
                     hi32 = is_sub22 ? planes_buf.data[aux_w + lane32] : 0u;
                 }
+                uvec4 sub30_q0 = uvec4(0u), sub30_q1 = uvec4(0u), sub30_q2 = uvec4(0u), sub30_q3 = uvec4(0u);
+                if (!zero_tile && eff_sub == LSI4_GPU_TILE_SUBFMT_BF16_SH2_SPLIT) {
+                    uvec2 v_hi01 = uvec2(planes_buf.data[va_w_lane + 0u], planes_buf.data[va_w_lane + 1u]);
+                    uvec2 v_hi23 = uvec2(planes_buf.data[va_w_lane + 64u], planes_buf.data[va_w_lane + 65u]);
+                    uvec2 v_c2   = uvec2(planes_buf.data[va_w_lane + 128u], planes_buf.data[va_w_lane + 129u]);
+                    uvec2 v_lo01 = uvec2(planes_buf.data[va_w_lane + 192u], planes_buf.data[va_w_lane + 193u]);
+                    uvec2 v_lo23 = uvec2(planes_buf.data[va_w_lane + 256u], planes_buf.data[va_w_lane + 257u]);
+                    LSI4_UNPACK_BF16_SUB30_FROM_VA_REGS(
+                        planes_buf.data, v_hi01, v_hi23, v_c2, v_lo01, v_lo23,
+                        va_w - t_idx * 320u, aux_w, t_idx, et, lane32, sub30_q0, sub30_q1, sub30_q2, sub30_q3
+                    );
+                }
 
                 for (uint g = 0u; g < 4u; ++g) {
                     uint kg16 = blk64 * 64u + g * 16u;
@@ -1068,7 +1083,10 @@ void main() {
                     }
                     uint p0 = 0u, p1 = 0u, p2 = 0u, p3 = 0u;
                     if (!zero_tile) {
-                        if (eff_sub == LSI4_GPU_TILE_SUBFMT_BF16_SPLIT15_6P6) {
+                        if (eff_sub == LSI4_GPU_TILE_SUBFMT_BF16_SH2_SPLIT) {
+                            uvec4 qg = (g == 0u) ? sub30_q0 : ((g == 1u) ? sub30_q1 : ((g == 2u) ? sub30_q2 : sub30_q3));
+                            p0 = qg.x; p1 = qg.y; p2 = qg.z; p3 = qg.w;
+                        } else if (eff_sub == LSI4_GPU_TILE_SUBFMT_BF16_SPLIT15_6P6) {
                             uint nw_sh = planes_buf.data[va_w_lane + (g >> 1u) * 64u + (g & 1u)];
                             uint nw_hi = planes_buf.data[va_w_lane + 128u + (g >> 1u) * 64u + (g & 1u)];
                             if (plane_a_draft) {
@@ -1845,15 +1863,19 @@ void main() {
 #if LSI4_VK_GEMV_BF16_MODE != 4
     uint aux_base0_w = (b0_p_off + mc_plan_buf.data[LSI4_MC_HEADER_WORDS + LSI4_MC_BKT_AUX_REL_OFF]) >> 2u;
 #endif
+#if LSI4_VK_GEMV_BF16_MODE == 9 || LSI4_VK_GEMV_BF16_MODE == 10
+    const uint va_tile_w = 320u;
+#else
     const uint va_tile_w = 256u;
+#endif
 #if LSI4_VK_GEMV_BF16_MODE == 7
     const uint aux_tile_w = 32u;
 #elif LSI4_VK_GEMV_BF16_MODE == 8
     const uint aux_tile_w = 64u;
-#elif LSI4_VK_GEMV_BF16_MODE != 4
+#elif LSI4_VK_GEMV_BF16_MODE != 4 && LSI4_VK_GEMV_BF16_MODE != 9 && LSI4_VK_GEMV_BF16_MODE != 10
     const uint aux_tile_w = 128u;
 #endif
-#if LSI4_VK_GEMV_BF16_MODE == 6
+#if LSI4_VK_GEMV_BF16_MODE == 6 || LSI4_VK_GEMV_BF16_MODE == 10
     uint k_u4_stride = pc.K >> 3u;
 #endif
 
@@ -1863,7 +1885,7 @@ void main() {
     const uint SLOT_PASSES = 2u;
 #endif
 
-#if LSI4_VK_GEMV_BF16_MODE == 6
+#if LSI4_VK_GEMV_BF16_MODE == 6 || LSI4_VK_GEMV_BF16_MODE == 10
     const uint MAX_TOK = 5u;
     uint eff_n = min(pc.N, 5u);
     if (eff_n == 0u) {
@@ -1883,12 +1905,94 @@ void main() {
 
     [[unroll]] for (uint sp = 0u; sp < SLOT_PASSES; ++sp) {
         uint slot_kw = kw_base + sp * 4u;
+#if LSI4_VK_GEMV_BF16_MODE == 9 || LSI4_VK_GEMV_BF16_MODE == 10
+        // Zero-shuffle, zero-barrier optimal-anchor `8`-octave separated-mantissa `subfmt 30`:
+        // software-pipeline `(w0_cur, lm_cur)` from Section B so inside the K-loop `raw_pk`,
+        // `de_b0_32`, `sc_raw`, `VA`, `X`, and `(w0_next, lm_next)` issue in ONE parallel burst
+        // (`0` dependent hops on `98.3%–99.3%` of lanes, `1,088 B` LDS, `0` barriers in K-loop).
+        uint sub30_tcnt = (aux_base0_w - va_base0_w) / 320u;
+        uint hdr_table_w = aux_base0_w + sub30_tcnt * 32u;
+        uint patch_pool_w = hdr_table_w + sub30_tcnt * 2u;
+        uint w0_cur = 0u;
+        uint lm_cur = 0u;
+        if (slot_kw < num_b64) {
+            uint h0 = hdr_table_w + (tile_m * num_b64 + slot_kw) * 2u;
+            w0_cur = planes_buf.data[h0];
+            lm_cur = planes_buf.data[h0 + 1u];
+        }
+#endif
         for (uint blk64 = slot_kw; blk64 < num_b64; blk64 += 8u) {
             uint tid_b = tile_m * num_b64 + blk64;
             uint va_u2 = (va_base0_w + tid_b * va_tile_w + lane32 * 2u) >> 1u;
             uint sc_w = sc_base0_w + tid_b * 4u;
 
-#if LSI4_VK_GEMV_BF16_MODE == 7 || LSI4_VK_GEMV_BF16_MODE == 8
+#if LSI4_VK_GEMV_BF16_MODE == 9 || LSI4_VK_GEMV_BF16_MODE == 10
+            uint w0_tile = w0_cur;
+            uint lm_tile = lm_cur;
+            bool lane_act = ((lm_tile >> lane32) & 1u) != 0u;
+            uint rank = uint(bitCount(lm_tile & ((1u << lane32) - 1u)));
+            uint ck_base = patch_pool_w + (w0_tile & 0x7FFFFFFFu);
+            uint raw_pk = lane_act ? planes_buf.data[ck_base + rank] : 0u;
+            uint next_blk = blk64 + 8u;
+            if (next_blk < num_b64) {
+                uint nh = hdr_table_w + (tile_m * num_b64 + next_blk) * 2u;
+                w0_cur = planes_buf.data[nh];
+                lm_cur = planes_buf.data[nh + 1u];
+            }
+
+            uint de_b0_32 = planes_buf.data[aux_base0_w + tid_b * 32u + lane32];
+            uint sc_raw = planes_buf.data[sc_w + (id16 >> 2u)];
+            uvec2 v_hi01 = planes_u2_buf.data[va_u2 + 0u];
+            uvec2 v_hi23 = planes_u2_buf.data[va_u2 + 32u];
+            uvec2 v_c2   = planes_u2_buf.data[va_u2 + 64u];
+            uvec2 v_lo01 = planes_u2_buf.data[va_u2 + 96u];
+            uvec2 v_lo23 = planes_u2_buf.data[va_u2 + 128u];
+            uint xu4_base = blk64 * 8u + half16;
+#if LSI4_VK_GEMV_BF16_MODE == 9
+            uvec4 a0 = x_u4_buf.data[xu4_base + 0u];
+            uvec4 a1 = x_u4_buf.data[xu4_base + 2u];
+            uvec4 a2 = x_u4_buf.data[xu4_base + 4u];
+            uvec4 a3 = x_u4_buf.data[xu4_base + 6u];
+#endif
+            uint et = (sc_raw >> ((id16 & 3u) << 3u)) & 0xFFu;
+            uint et_g2 = ((et & 0xFFu) * 0x00010001u) | 0x01000100u;
+            uint et_nz = (et == 0u) ? 0u : 0xFFFFFFFFu;
+#if LSI4_VK_GEMV_BF16_MODE == 9
+#define LSI4_SUB30_DOT_QUAD(Q_VEC, A_VEC, X_OFF_U) \
+            { \
+                precise float _na = acc_slots[sp][0] + dot_bf16_pair_quad_u4_precise((Q_VEC).x, (Q_VEC).y, (Q_VEC).z, (Q_VEC).w, (A_VEC)); \
+                acc_slots[sp][0] = _na; \
+            }
+#else
+#define LSI4_SUB30_DOT_QUAD(Q_VEC, A_VEC, X_OFF_U) \
+            { \
+                vec4 _w0123, _w4567; \
+                unpack_bf16_quad_to_f32x8((Q_VEC).x, (Q_VEC).y, (Q_VEC).z, (Q_VEC).w, _w0123, _w4567); \
+                [[unroll]] for (uint _t = 0u; _t < MAX_TOK; ++_t) { \
+                    uint _tc = min(_t, eff_n - 1u); \
+                    uvec4 _ag = x_u4_buf.data[_tc * k_u4_stride + xu4_base + (X_OFF_U)]; \
+                    precise float _na = acc_slots[sp][_t] + dot_bf16_f32x8_u4_precise(_w0123, _w4567, _ag); \
+                    acc_slots[sp][_t] = _na; \
+                } \
+            }
+#endif
+            uvec4 q_g = unpack_bf16_subfmt30_base8_quad_uvec4(et_g2, et_nz, v_hi01.x, v_lo01.x, v_c2.x & 0xFFFFu, de_b0_32 & 0xFFu);
+            if (lane_act) { LSI4_PATCH_BF16_SUB30_QUAD_FROM_PK(planes_buf.data, ck_base, w0_tile, raw_pk, 0u, q_g); }
+            LSI4_SUB30_DOT_QUAD(q_g, a0, 0u);
+
+            q_g = unpack_bf16_subfmt30_base8_quad_uvec4(et_g2, et_nz, v_hi01.y, v_lo01.y, v_c2.x >> 16u, (de_b0_32 >> 8u) & 0xFFu);
+            if (lane_act) { LSI4_PATCH_BF16_SUB30_QUAD_FROM_PK(planes_buf.data, ck_base, w0_tile, raw_pk, 1u, q_g); }
+            LSI4_SUB30_DOT_QUAD(q_g, a1, 2u);
+
+            q_g = unpack_bf16_subfmt30_base8_quad_uvec4(et_g2, et_nz, v_hi23.x, v_lo23.x, v_c2.y & 0xFFFFu, (de_b0_32 >> 16u) & 0xFFu);
+            if (lane_act) { LSI4_PATCH_BF16_SUB30_QUAD_FROM_PK(planes_buf.data, ck_base, w0_tile, raw_pk, 2u, q_g); }
+            LSI4_SUB30_DOT_QUAD(q_g, a2, 4u);
+
+            q_g = unpack_bf16_subfmt30_base8_quad_uvec4(et_g2, et_nz, v_hi23.y, v_lo23.y, v_c2.y >> 16u, de_b0_32 >> 24u);
+            if (lane_act) { LSI4_PATCH_BF16_SUB30_QUAD_FROM_PK(planes_buf.data, ck_base, w0_tile, raw_pk, 3u, q_g); }
+            LSI4_SUB30_DOT_QUAD(q_g, a3, 6u);
+#undef LSI4_SUB30_DOT_QUAD
+#elif LSI4_VK_GEMV_BF16_MODE == 7 || LSI4_VK_GEMV_BF16_MODE == 8
             // Upfront burst loads of Post-Lift Tapered BF16 (subfmt 29: 1,168 B/tile, subfmt 28: 1,296 B/tile).
             uint sc_raw = planes_buf.data[sc_w + (id16 >> 2u)];
 #if LSI4_VK_GEMV_BF16_MODE == 7
@@ -2069,7 +2173,7 @@ void main() {
     bool full_16 = (tile_m * 16u + 16u <= pc.M);
     for (uint t = 0u; t < eff_n; ++t) {
 #if LSI4_VK_LOCAL_SIZE_X == 256
-#if LSI4_VK_GEMV_BF16_MODE == 6
+#if LSI4_VK_GEMV_BF16_MODE == 6 || LSI4_VK_GEMV_BF16_MODE == 10
         float slot_t = 0.0;
         [[unroll]] for (uint ti = 0u; ti < MAX_TOK; ++ti) {
             if (ti == t) {
@@ -2089,7 +2193,7 @@ void main() {
         }
 #else
         [[unroll]] for (uint sp = 0u; sp < SLOT_PASSES; ++sp) {
-#if LSI4_VK_GEMV_BF16_MODE == 6
+#if LSI4_VK_GEMV_BF16_MODE == 6 || LSI4_VK_GEMV_BF16_MODE == 10
             float slot_t = 0.0;
             [[unroll]] for (uint ti = 0u; ti < MAX_TOK; ++ti) {
                 if (ti == t) {

@@ -50,6 +50,7 @@
 #endif
 
 #include "storage_accessors.glsl"
+#define LSI4_VK_ENABLE_SUB30_UNPACK 1
 #include "packed_float_unpack.glsl"
 #include "inline_outlier_strip.glsl"
 #include "splitk_epilogue_common.glsl"
@@ -328,11 +329,27 @@ void stage_bf16_weights_blk64(
             } else if (g_pair == 0u && half16 == 0u) {
                 s_row_mul[r_loc] = 1.0;
             }
+            uvec4 sub30_q0 = uvec4(0u), sub30_q1 = uvec4(0u), sub30_q2 = uvec4(0u), sub30_q3 = uvec4(0u);
+            if (valid_tile && eff_sub == LSI4_GPU_TILE_SUBFMT_BF16_SH2_SPLIT) {
+                uint va_w_lane = va_w + lane32 * 2u;
+                uvec2 v_hi01 = uvec2(planes_buf.data[va_w_lane + 0u], planes_buf.data[va_w_lane + 1u]);
+                uvec2 v_hi23 = uvec2(planes_buf.data[va_w_lane + 64u], planes_buf.data[va_w_lane + 65u]);
+                uvec2 v_c2   = uvec2(planes_buf.data[va_w_lane + 128u], planes_buf.data[va_w_lane + 129u]);
+                uvec2 v_lo01 = uvec2(planes_buf.data[va_w_lane + 192u], planes_buf.data[va_w_lane + 193u]);
+                uvec2 v_lo23 = uvec2(planes_buf.data[va_w_lane + 256u], planes_buf.data[va_w_lane + 257u]);
+                LSI4_UNPACK_BF16_SUB30_FROM_VA_REGS(
+                    planes_buf.data, v_hi01, v_hi23, v_c2, v_lo01, v_lo23,
+                    va_w - t_idx * 320u, aux_w, t_idx, et, lane32, sub30_q0, sub30_q1, sub30_q2, sub30_q3
+                );
+            }
             for (uint gi = 0u; gi < 2u; ++gi) {
                 uint g = g_start + gi;
                 uint p[4];
                 if (valid_tile) {
-                    if (eff_sub == LSI4_GPU_TILE_SUBFMT_BF16_SPLIT15_6P6) {
+                    if (eff_sub == LSI4_GPU_TILE_SUBFMT_BF16_SH2_SPLIT) {
+                        uvec4 qg = (g == 0u) ? sub30_q0 : ((g == 1u) ? sub30_q1 : ((g == 2u) ? sub30_q2 : sub30_q3));
+                        p[0] = qg.x; p[1] = qg.y; p[2] = qg.z; p[3] = qg.w;
+                    } else if (eff_sub == LSI4_GPU_TILE_SUBFMT_BF16_SPLIT15_6P6) {
                         uint nw_sh = planes_buf.data[va_w + g_pair * 64u + lane32 * 2u + gi];
                         uint nw_hi = planes_buf.data[va_w + 128u + g_pair * 64u + lane32 * 2u + gi];
                         uint nw_lo = planes_buf.data[aux_w + g_pair * 64u + lane32 * 2u + gi];

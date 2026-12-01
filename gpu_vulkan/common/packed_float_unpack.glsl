@@ -698,6 +698,7 @@ int exp8_16_bias_for_subfmt(uint subfmt_id, uint native_dtype) {
         || subfmt_id == LSI4_GPU_TILE_SUBFMT_BF16_SPLIT15_6P6) return 148;
     if (subfmt_id == LSI4_GPU_TILE_SUBFMT_BF16_TAPERED10) return 136;
     if (subfmt_id == LSI4_GPU_TILE_SUBFMT_BF16_TAPERED9) return 135;
+    if (subfmt_id == LSI4_GPU_TILE_SUBFMT_BF16_SH2_SPLIT) return 141;
     if (subfmt_id == LSI4_GPU_TILE_SUBFMT_OCTAVE8_FP32_27B) return 157;
     if (subfmt_id == LSI4_GPU_TILE_SUBFMT_OCTAVE8_FP16_14B) return 32;
     if (subfmt_id == LSI4_GPU_TILE_SUBFMT_OCTAVE8_FP8_7B) return 17;
@@ -1023,6 +1024,108 @@ void eval_and_store_moe_down_sticky_epilogue( \
     out_buf.data[dst + 1u] = pt.acc_hi; \
     out_buf.data[dst + 2u] = uint(pt.exp2); \
     out_buf.data[dst + 3u] = pt.nonfin_bits; \
+}
+#endif
+
+// Constant-shift branchless 2-element (1-pair) SWAR unpack of BF16 `subfmt 30` (Lean Primary
+// Theorem 9 `bf16_opt_anchor8_separated_mantissa_lane_mask_patch_exact`): `8`-octave optimal-anchor
+// separated-mantissa (`sm_hi4`, `m_lo4`, `de_hi2`, `de_b0`), `+0.0` inline at `(sign=0, mant7=0, de3=7)`,
+// and `0` `subgroupShuffle` / `0` dynamic shifts (`13` pure SWAR ops/pair = `6.5` ops/weight).
+uint unpack_bf16_subfmt30_base8_pair_swar_u32(
+    uint et_guard2,
+    uint et_nz_mask,
+    uint hi_byte,
+    uint lo_byte,
+    uint de_hi4,
+    uint de_b0_2
+) {
+    uint hi2 = (hi_byte & 0xFu) | ((hi_byte & 0xF0u) << 12u);
+    uint lo2 = (lo_byte & 0xFu) | ((lo_byte & 0xF0u) << 12u);
+    uint de2 = ((de_hi4 & 3u) << 1u) | (de_b0_2 & 1u)
+        | (((de_hi4 & 0xCu) | (de_b0_2 & 2u)) << 15u);
+    uint exp2 = (et_guard2 - de2) & 0x00FF00FFu;
+    uint sgn2 = (hi2 & 0x00080008u) << 12u;
+    uint mant2 = ((hi2 & 0x00070007u) << 4u) | lo2;
+    uint sm2 = (sgn2 >> 8u) | mant2;
+    uint z = sm2 | (de2 ^ 0x00070007u);
+    uint nz = (z + 0x00FF00FFu) & 0x01000100u;
+    uint zm = (nz << 8u) - (nz >> 8u);
+    return (((sgn2 | (exp2 << 7u) | mant2) & zm) & et_nz_mask);
+}
+
+uvec4 unpack_bf16_subfmt30_base8_quad_uvec4(
+    uint et_guard2,
+    uint et_nz_mask,
+    uint nw_hi,
+    uint nw_lo,
+    uint de_hi16,
+    uint de_b0_8
+) {
+    return uvec4(
+        unpack_bf16_subfmt30_base8_pair_swar_u32(et_guard2, et_nz_mask, nw_hi, nw_lo, de_hi16, de_b0_8),
+        unpack_bf16_subfmt30_base8_pair_swar_u32(et_guard2, et_nz_mask, nw_hi >> 8u, nw_lo >> 8u, de_hi16 >> 4u, de_b0_8 >> 2u),
+        unpack_bf16_subfmt30_base8_pair_swar_u32(et_guard2, et_nz_mask, nw_hi >> 16u, nw_lo >> 16u, de_hi16 >> 8u, de_b0_8 >> 4u),
+        unpack_bf16_subfmt30_base8_pair_swar_u32(et_guard2, et_nz_mask, nw_hi >> 24u, nw_lo >> 24u, de_hi16 >> 12u, de_b0_8 >> 6u)
+    );
+}
+
+// Branchless single-outlier `h16 = [valid1(15) | exp8(12:5) | b5(4:0)]` exponent patch for quad `g`.
+void patch_quad_sub30_h16(uint h16, uint g, inout uvec4 q) {
+    if (((h16 >> 3u) & 0x1003u) == (0x1000u | g)) {
+        uint jb = h16 & 7u;
+        uint sh = (jb & 1u) << 4u;
+        uint clr = ~(0x7F80u << sh);
+        uint ins = ((h16 >> 5u) & 0xFFu) << (7u + sh);
+        uint kp = jb >> 1u;
+        q.x = (kp == 0u) ? ((q.x & clr) | ins) : q.x;
+        q.y = (kp == 1u) ? ((q.y & clr) | ins) : q.y;
+        q.z = (kp == 2u) ? ((q.z & clr) | ins) : q.z;
+        q.w = (kp == 3u) ? ((q.w & clr) | ins) : q.w;
+    }
+}
+
+#ifdef LSI4_VK_ENABLE_SUB30_UNPACK
+// Inline `0`-loop patch for `1..2` outliers (`98.3%–99.3%` of lanes) plus tile-gated overflow for `>= 3`.
+#define LSI4_PATCH_BF16_SUB30_QUAD_FROM_PK(PLANES_DATA, ck_base_w, w0_tile, raw_pk, g_idx, q_vec) \
+{ \
+    patch_quad_sub30_h16((raw_pk) & 0xBFFFu, (g_idx), (q_vec)); \
+    if (((raw_pk) & 0x4000u) == 0u) { \
+        patch_quad_sub30_h16((raw_pk) >> 16u, (g_idx), (q_vec)); \
+    } else if (((w0_tile) & 0x80000000u) != 0u) { \
+        uint _ebeg = (ck_base_w) + ((raw_pk) >> 20u); \
+        uint _eend = _ebeg + (((raw_pk) >> 16u) & 0xFu) + 1u; \
+        [[dont_unroll]] for (uint _ei = _ebeg; _ei < _eend; ++_ei) { \
+            uint _ew = (PLANES_DATA)[_ei]; \
+            patch_quad_sub30_h16(_ew & 0xFFFFu, (g_idx), (q_vec)); \
+            patch_quad_sub30_h16(_ew >> 16u, (g_idx), (q_vec)); \
+        } \
+    } \
+}
+
+// General `subfmt 30` unpack for `MODE = 0/1/3` and `gemm_bf16_fast_coop.comp` (`0` `subgroupShuffle`,
+// `100%` subgroup-size-agnostic across `S in {8, 16, 32, 64, 128}`).
+#define LSI4_UNPACK_BF16_SUB30_FROM_VA_REGS(PLANES_DATA, v_hi01, v_hi23, v_de_hi2, v_lo01, v_lo23, va_base_w, aux_base_w, tid_b, et_val, lane32_v, q0, q1, q2, q3) \
+{ \
+    uint _tcnt = ((aux_base_w) - (va_base_w)) / 320u; \
+    uint _de_b0_32 = (PLANES_DATA)[(aux_base_w) + (tid_b) * 32u + (lane32_v)]; \
+    uint _hdr_base = (aux_base_w) + _tcnt * 32u + (tid_b) * 2u; \
+    uint _w0_t = (PLANES_DATA)[_hdr_base]; \
+    uint _lm_t = (PLANES_DATA)[_hdr_base + 1u]; \
+    uint _et_g2 = (((et_val) & 0xFFu) * 0x00010001u) | 0x01000100u; \
+    uint _et_nz = ((et_val) == 0u) ? 0u : 0xFFFFFFFFu; \
+    (q0) = unpack_bf16_subfmt30_base8_quad_uvec4(_et_g2, _et_nz, (v_hi01).x, (v_lo01).x, (v_de_hi2).x & 0xFFFFu, _de_b0_32 & 0xFFu); \
+    (q1) = unpack_bf16_subfmt30_base8_quad_uvec4(_et_g2, _et_nz, (v_hi01).y, (v_lo01).y, (v_de_hi2).x >> 16u, (_de_b0_32 >> 8u) & 0xFFu); \
+    (q2) = unpack_bf16_subfmt30_base8_quad_uvec4(_et_g2, _et_nz, (v_hi23).x, (v_lo23).x, (v_de_hi2).y & 0xFFFFu, (_de_b0_32 >> 16u) & 0xFFu); \
+    (q3) = unpack_bf16_subfmt30_base8_quad_uvec4(_et_g2, _et_nz, (v_hi23).y, (v_lo23).y, (v_de_hi2).y >> 16u, _de_b0_32 >> 24u); \
+    if (((_lm_t >> (lane32_v)) & 1u) != 0u) { \
+        uint _ck_b = (aux_base_w) + _tcnt * 34u + (_w0_t & 0x7FFFFFFFu); \
+        uint _rk = uint(bitCount(_lm_t & ((1u << (lane32_v)) - 1u))); \
+        uint _rpk = (PLANES_DATA)[_ck_b + _rk]; \
+        LSI4_PATCH_BF16_SUB30_QUAD_FROM_PK(PLANES_DATA, _ck_b, _w0_t, _rpk, 0u, q0); \
+        LSI4_PATCH_BF16_SUB30_QUAD_FROM_PK(PLANES_DATA, _ck_b, _w0_t, _rpk, 1u, q1); \
+        LSI4_PATCH_BF16_SUB30_QUAD_FROM_PK(PLANES_DATA, _ck_b, _w0_t, _rpk, 2u, q2); \
+        LSI4_PATCH_BF16_SUB30_QUAD_FROM_PK(PLANES_DATA, _ck_b, _w0_t, _rpk, 3u, q3); \
+    } \
 }
 #endif
 
