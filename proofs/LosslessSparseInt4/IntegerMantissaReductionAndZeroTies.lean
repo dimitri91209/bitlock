@@ -965,4 +965,189 @@ theorem bf16_separated_mantissa_two_plane_and_self_speculative_zero_flip_exact :
         rw [hAdd] at hSplit
         rw [hSplit, ← hList, ← hSt]
 
+/-! ## 6. Post-Lift Tapered Integer `BF16` (`subfmt 28` `10`-Bit & `subfmt 29` `9`-Bit) Bijections -/
+
+/-- Branchless GPU integer magnitude decoder for `subfmt 29` (`9`-bit Tapered+Carry Post-Lift `BF16`,
+    `1,168 B/tile`): maps `c8 ∈ [0, 255]` bijectively onto the `256` exact `BF16` levels
+    `{0, 512} ∪ {2..127} ∪ {2k | 64 <= k < 128} ∪ {4k | 64 <= k < 128}`. -/
+def decodeTapered9Mag (c8 : Nat) : Nat :=
+  if c8 = 1 then
+    512
+  else
+    let top2 := c8 / 64
+    let sh := if top2 ≥ 2 then top2 - 1 else 0
+    (c8 - sh * 64) * (2 ^ sh)
+
+/-- Inverse encoder for `subfmt 29` (`9`-bit Tapered+Carry Post-Lift `BF16`). -/
+def encodeTapered9Mag (q : Nat) : Nat :=
+  if q ≤ 1 then 0
+  else if q = 512 then 1
+  else if q < 128 then q
+  else if q < 256 then 64 + q / 2
+  else 128 + q / 4
+
+/-- Branchless GPU integer magnitude decoder for `subfmt 28` (`10`-bit Tapered Post-Lift `BF16`,
+    `1,296 B/tile`): maps `c9 ∈ [0, 511]` bijectively onto the `512` exact `BF16` levels
+    `{0..255} ∪ {2k | 128 <= k < 256} ∪ {4k | 128 <= k < 256}` (max `1020`). -/
+def decodeTapered10Mag (c9 : Nat) : Nat :=
+  let top2 := c9 / 128
+  let sh := if top2 ≥ 2 then top2 - 1 else 0
+  (c9 - sh * 128) * (2 ^ sh)
+
+/-- Inverse encoder for `subfmt 28` (`10`-bit Tapered Post-Lift `BF16`). -/
+def encodeTapered10Mag (q : Nat) : Nat :=
+  if q < 256 then q
+  else if q < 512 then 128 + q / 2
+  else 256 + q / 4
+
+/-- **Primary Theorem 6 (`bf16_tapered_post_lift_dyadic_bijection_and_tile_budget_exact`):**
+    Formal bijection, exact top-octave `BF16` significand representation, and tile byte-budget
+    certificate for compact Post-Lift Tapered Integer `BF16`:
+    1. **`subfmt 29` (`9`-bit Tapered+Carry, `1,168 B/tile < 2,048 B`, `-42.97%`):**
+       `decodeTapered9Mag` / `encodeTapered9Mag` is an exact bijection on all `256` `c8 < 256`
+       codes with `decodeTapered9Mag c8 <= 512`, preserving all `6`-bit mantissas across the
+       top `3` octaves `deltaE ∈ {0, 1, 2}` plus exact carry `512` (`2.0 * 2^e_max`).
+    2. **`subfmt 28` (`10`-bit Tapered, `1,296 B/tile < 2,048 B`, `-36.72%`):**
+       `decodeTapered10Mag` / `encodeTapered10Mag` is an exact bijection on all `512` `c9 < 512`
+       codes with `decodeTapered10Mag c9 <= 1020`, preserving `100%` of `7`-bit `BF16` normal
+       significands (`128 + m`, `m < 128`) across the top `3` octaves `deltaE ∈ {0, 1, 2}` with
+       zero rounding error. -/
+theorem bf16_tapered_post_lift_dyadic_bijection_and_tile_budget_exact :
+    (∀ c8 : Nat, c8 < 256 →
+      encodeTapered9Mag (decodeTapered9Mag c8) = c8 ∧ decodeTapered9Mag c8 ≤ 512) ∧
+    (∀ m : Nat, m < 64 →
+      decodeTapered9Mag (192 + m) = (64 + m) * 4 ∧
+      decodeTapered9Mag (128 + m) = (64 + m) * 2 ∧
+      decodeTapered9Mag (64 + m) = 64 + m ∧
+      decodeTapered9Mag 1 = 512) ∧
+    (1024 + 128 + 16 = 1168 ∧ 1168 < 2048) ∧
+    (∀ c9 : Nat, c9 < 512 →
+      encodeTapered10Mag (decodeTapered10Mag c9) = c9 ∧ decodeTapered10Mag c9 ≤ 1020) ∧
+    (∀ m : Nat, m < 128 →
+      decodeTapered10Mag (384 + m) = (128 + m) * 4 ∧
+      decodeTapered10Mag (256 + m) = (128 + m) * 2 ∧
+      decodeTapered10Mag (128 + m) = 128 + m) ∧
+    (1024 + 256 + 16 = 1296 ∧ 1296 < 2048) := by
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_⟩
+  · intro c8 hC8
+    by_cases h1 : c8 = 1
+    · subst h1
+      decide
+    · by_cases hLt128 : c8 < 128
+      · have hGe : ¬ (c8 / 64 ≥ 2) := by omega
+        have hDec : decodeTapered9Mag c8 = c8 := by
+          unfold decodeTapered9Mag
+          dsimp only []
+          simp [h1, hGe]
+        rw [hDec]
+        refine ⟨?_, by omega⟩
+        unfold encodeTapered9Mag
+        by_cases h0 : c8 = 0
+        · subst h0; decide
+        · have hNotLe1 : ¬ (c8 ≤ 1) := by omega
+          have hNe512 : c8 ≠ 512 := by omega
+          simp [hNotLe1, hNe512, hLt128]
+      · by_cases hLt192 : c8 < 192
+        · have hTop : c8 / 64 = 2 := by omega
+          have hDec : decodeTapered9Mag c8 = (c8 - 64) * 2 := by
+            unfold decodeTapered9Mag
+            dsimp only []
+            simp [h1, hTop]
+          rw [hDec]
+          refine ⟨?_, by omega⟩
+          unfold encodeTapered9Mag
+          have h1a : ¬ ((c8 - 64) * 2 ≤ 1) := by omega
+          have h1b : (c8 - 64) * 2 ≠ 512 := by omega
+          have h1c : ¬ ((c8 - 64) * 2 < 128) := by omega
+          have h1d : (c8 - 64) * 2 < 256 := by omega
+          simp [h1a, h1b, h1c, h1d]
+          omega
+        · have hTop : c8 / 64 = 3 := by omega
+          have hDec : decodeTapered9Mag c8 = (c8 - 128) * 4 := by
+            unfold decodeTapered9Mag
+            dsimp only []
+            simp [h1, hTop]
+          rw [hDec]
+          refine ⟨?_, by omega⟩
+          unfold encodeTapered9Mag
+          have h1a : ¬ ((c8 - 128) * 4 ≤ 1) := by omega
+          have h1b : (c8 - 128) * 4 ≠ 512 := by omega
+          have h1c : ¬ ((c8 - 128) * 4 < 128) := by omega
+          have h1d : ¬ ((c8 - 128) * 4 < 256) := by omega
+          simp [h1a, h1b, h1c, h1d]
+          omega
+  · intro m hM
+    refine ⟨?_, ?_, ?_, by decide⟩
+    · unfold decodeTapered9Mag
+      dsimp only []
+      have hNe1 : 192 + m ≠ 1 := by omega
+      have hTop : (192 + m) / 64 = 3 := by omega
+      simp [hNe1, hTop]
+      omega
+    · unfold decodeTapered9Mag
+      dsimp only []
+      have hNe1 : 128 + m ≠ 1 := by omega
+      have hTop : (128 + m) / 64 = 2 := by omega
+      simp [hNe1, hTop]
+      omega
+    · unfold decodeTapered9Mag
+      dsimp only []
+      have hNe1 : 64 + m ≠ 1 := by omega
+      have hTop : (64 + m) / 64 = 1 := by omega
+      simp [hNe1, hTop]
+  · decide
+  · intro c9 hC9
+    by_cases hLt256 : c9 < 256
+    · have hGe : ¬ (c9 / 128 ≥ 2) := by omega
+      have hDec : decodeTapered10Mag c9 = c9 := by
+        unfold decodeTapered10Mag
+        dsimp only []
+        simp [hGe]
+      rw [hDec]
+      refine ⟨?_, by omega⟩
+      unfold encodeTapered10Mag
+      simp [hLt256]
+    · by_cases hLt384 : c9 < 384
+      · have hTop : c9 / 128 = 2 := by omega
+        have hDec : decodeTapered10Mag c9 = (c9 - 128) * 2 := by
+          unfold decodeTapered10Mag
+          dsimp only []
+          simp [hTop]
+        rw [hDec]
+        refine ⟨?_, by omega⟩
+        unfold encodeTapered10Mag
+        have h1a : ¬ ((c9 - 128) * 2 < 256) := by omega
+        have h1b : (c9 - 128) * 2 < 512 := by omega
+        simp [h1a, h1b]
+        omega
+      · have hTop : c9 / 128 = 3 := by omega
+        have hDec : decodeTapered10Mag c9 = (c9 - 256) * 4 := by
+          unfold decodeTapered10Mag
+          dsimp only []
+          simp [hTop]
+        rw [hDec]
+        refine ⟨?_, by omega⟩
+        unfold encodeTapered10Mag
+        have h1a : ¬ ((c9 - 256) * 4 < 256) := by omega
+        have h1b : ¬ ((c9 - 256) * 4 < 512) := by omega
+        simp [h1a, h1b]
+        omega
+  · intro m hM
+    refine ⟨?_, ?_, ?_⟩
+    · unfold decodeTapered10Mag
+      dsimp only []
+      have hTop : (384 + m) / 128 = 3 := by omega
+      simp [hTop]
+      omega
+    · unfold decodeTapered10Mag
+      dsimp only []
+      have hTop : (256 + m) / 128 = 2 := by omega
+      simp [hTop]
+      omega
+    · unfold decodeTapered10Mag
+      dsimp only []
+      have hTop : (128 + m) / 128 = 1 := by omega
+      simp [hTop]
+  · decide
+
 end LosslessSparseInt4

@@ -180,12 +180,13 @@ import LosslessSparseInt4.IntegerMantissaReductionAndZeroTies
 #print axioms LosslessSparseInt4.vulkan_gddr6_multislice_vs_packed_float_roofline_law
 #print axioms LosslessSparseInt4.vulkan_perm_k_subfmt2_unscaled_gidx_bounded_span_and_scale_exact
 
--- Module 10: `LosslessSparseInt4.IntegerMantissaReductionAndZeroTies` (5 Primary Direct-Integer Mantissa Reduction, Separated-Mantissa BF16 & Zero-Tie Funnel Guarantees)
+-- Module 10: `LosslessSparseInt4.IntegerMantissaReductionAndZeroTies` (6 Primary Direct-Integer Mantissa Reduction, Separated-Mantissa BF16, Tapered Post-Lift BF16 & Zero-Tie Funnel Guarantees)
 #print axioms LosslessSparseInt4.dyadic_lift_centered_mantissa_peel_exact
 #print axioms LosslessSparseInt4.integer_dot_two_plane_and_hadamard64_exact
 #print axioms LosslessSparseInt4.integer_voronoi_zero_tie_iff_and_two_plane_rne_exact
 #print axioms LosslessSparseInt4.two_plane_integer_argmax_zero_tie_and_offline_impossibility
 #print axioms LosslessSparseInt4.bf16_separated_mantissa_two_plane_and_self_speculative_zero_flip_exact
+#print axioms LosslessSparseInt4.bf16_tapered_post_lift_dyadic_bijection_and_tile_budget_exact
 
 /-! ## 2. Supporting Exported Lemmas & Helper Theorems (Complete Library Coverage) -/
 
