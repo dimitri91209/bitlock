@@ -1099,6 +1099,29 @@ trait BackendRunnerOps: GpuBackboneBackend + Sized {
         n_tokens: u32,
     ) -> Result<(), String>;
 
+    fn supports_bf16_plane_a_draft(&self, _op: &Self::LinearOp) -> bool {
+        false
+    }
+
+    fn supports_n8_exact_verify(&self, _op: &Self::LinearOp) -> bool {
+        false
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_linear_draft(
+        &self,
+        rt: &Lsi4Runtime,
+        rec: &mut Self::Recorder,
+        op: &Self::LinearOp,
+        x: BackboneBufSlice,
+        y: BackboneBufSlice,
+        act_dtype: u8,
+        out_dtype: u8,
+        n_tokens: u32,
+    ) -> Result<(), String> {
+        self.record_linear(rt, rec, op, x, y, act_dtype, out_dtype, n_tokens)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn record_embed(
         &self,
@@ -2509,6 +2532,84 @@ impl BackendRunnerOps for VulkanBackend {
                 }
                 PrecompiledLinearFast::VulkanMultiChunk(vkmc) => {
                     vkmc.record_into_graph(self, rec, bx, by, act_dtype, out_dtype, n_tokens)
+                }
+                _ => Err(
+                    "Vulkan runner expected VulkanLinear, ExactFunnelVulkan, or VulkanMultiChunk plan"
+                        .to_string(),
+                ),
+            },
+            VkLinearOp::NativeRaw(raw) => {
+                raw.record_into_graph(self, rec, bx, by, act_dtype, out_dtype, n_tokens)
+            }
+        }
+    }
+
+    fn supports_bf16_plane_a_draft(&self, op: &Self::LinearOp) -> bool {
+        match op {
+            VkLinearOp::BitLock(plan) => match &plan.fast {
+                PrecompiledLinearFast::VulkanLinear(vkl) => vkl.supports_bf16_plane_a_draft,
+                PrecompiledLinearFast::VulkanMultiChunk(vkmc) => {
+                    !vkmc.chunks.is_empty()
+                        && vkmc.chunks.iter().all(|(_, _, item)| match item {
+                            crate::runtime::plan_binder::VulkanLinearChunkItem::Linear(vkl) => {
+                                vkl.supports_bf16_plane_a_draft
+                            }
+                            _ => false,
+                        })
+                }
+                _ => false,
+            },
+            VkLinearOp::NativeRaw(_) => false,
+        }
+    }
+
+    fn supports_n8_exact_verify(&self, op: &Self::LinearOp) -> bool {
+        use crate::runtime::plan_binder::{VulkanLinearChunkItem, VulkanLinearFamily};
+        match op {
+            VkLinearOp::BitLock(plan) => match &plan.fast {
+                PrecompiledLinearFast::VulkanLinear(vkl) => matches!(
+                    vkl.family,
+                    VulkanLinearFamily::Bf16Fast | VulkanLinearFamily::PrequantInt
+                ),
+                PrecompiledLinearFast::VulkanMultiChunk(vkmc) => {
+                    !vkmc.chunks.is_empty()
+                        && vkmc.chunks.iter().all(|(_, _, item)| match item {
+                            VulkanLinearChunkItem::Linear(vkl) => matches!(
+                                vkl.family,
+                                VulkanLinearFamily::Bf16Fast | VulkanLinearFamily::PrequantInt
+                            ),
+                            _ => false,
+                        })
+                }
+                _ => false,
+            },
+            VkLinearOp::NativeRaw(_) => false,
+        }
+    }
+
+    fn record_linear_draft(
+        &self,
+        _rt: &Lsi4Runtime,
+        rec: &mut Self::Recorder,
+        op: &Self::LinearOp,
+        x: BackboneBufSlice,
+        y: BackboneBufSlice,
+        act_dtype: u8,
+        out_dtype: u8,
+        n_tokens: u32,
+    ) -> Result<(), String> {
+        let bx = vk_slice_binding(x);
+        let by = vk_slice_binding(y);
+        match op {
+            VkLinearOp::BitLock(plan) => match &plan.fast {
+                PrecompiledLinearFast::VulkanLinear(vkl) => {
+                    vkl.record_dispatch_ex(self, rec, bx, by, act_dtype, out_dtype, n_tokens, true)
+                }
+                PrecompiledLinearFast::ExactFunnelVulkan(vkf) => {
+                    vkf.record_into_graph_ex(self, rec, bx, by, act_dtype, out_dtype, n_tokens, true)
+                }
+                PrecompiledLinearFast::VulkanMultiChunk(vkmc) => {
+                    vkmc.record_into_graph_ex(self, rec, bx, by, act_dtype, out_dtype, n_tokens, true)
                 }
                 _ => Err(
                     "Vulkan runner expected VulkanLinear, ExactFunnelVulkan, or VulkanMultiChunk plan"
@@ -4357,9 +4458,10 @@ struct ModelWorkspace<B: GpuBackboneBackend> {
     // Decode control buffers (all offset 0, zero alignment hazards!)
     prompt_ids_buf: B::Buffer,
     cur_tok_buf: B::Buffer,
+    spec_tokens_buf: B::Buffer,
     gen_tokens_buf: B::Buffer,
     decode_state_buf: B::Buffer,
-    // Decoder activation scratch (resized to max_prefill_n)
+    // Decoder activation scratch (resized to max_prefill_n >= 8)
     hidden_buf: B::Buffer,
     norm_buf: B::Buffer,
     q_buf: B::Buffer,
@@ -4381,11 +4483,13 @@ struct ModelWorkspace<B: GpuBackboneBackend> {
     shared_inter_buf: B::Buffer,
     shared_out_buf: B::Buffer,
     shared_gate_buf: B::Buffer,
-    // Logits scratch ([1, vocab_size] for last token)
+    // Logits scratch (up to 8 rows for zero-flip self-speculative verification)
     last_hidden_buf: B::Buffer,
     logits_buf: B::Buffer,
-    // Reusable captured single-token decode graph
+    // Reusable captured decode graphs (N=1, K=7 self-spec, K=3 tail self-spec)
     decode_graph: Option<B::Graph>,
+    spec_decode_graph: Option<B::Graph>,
+    spec_tail_graph: Option<B::Graph>,
 }
 
 struct ModelRunnerCore<B: BackendRunnerOps> {
@@ -4398,6 +4502,7 @@ struct ModelRunnerCore<B: BackendRunnerOps> {
     lm_head: B::LinearOp,
     vlm_frontend: Option<VlmFrontend<B>>,
     audio_frontend: Option<AudioFrontend<B>>,
+    can_bf16_self_spec: bool,
     ws: Mutex<ModelWorkspace<B>>,
 }
 
@@ -4445,7 +4550,7 @@ fn alloc_workspace<B: GpuBackboneBackend>(
     max_prefill_n: usize,
 ) -> Result<ModelWorkspace<B>, String> {
     let eb = dtype_byte_len(cfg.act_dtype, 1);
-    let n_max = max_prefill_n.max(1);
+    let n_max = max_prefill_n.max(8);
     let h = cfg.hidden_size;
     let q_dim = cfg.num_attention_heads * cfg.head_dim;
     let kv_dim = cfg.num_key_value_heads * cfg.head_dim;
@@ -4470,8 +4575,9 @@ fn alloc_workspace<B: GpuBackboneBackend>(
         v_caches,
         prompt_ids_buf: b.alloc_zero_buf("prompt_ids", (n_max * 4).max(16))?,
         cur_tok_buf: b.alloc_zero_buf("cur_tok", 16)?,
+        spec_tokens_buf: b.alloc_zero_buf("spec_tokens", 64)?,
         gen_tokens_buf: b.alloc_zero_buf("gen_tokens", (max_seq_len * 4).max(64))?,
-        decode_state_buf: b.alloc_zero_buf("decode_state", 16)?,
+        decode_state_buf: b.alloc_zero_buf("decode_state", 64)?,
         hidden_buf: b.alloc_zero_buf("hidden", (n_max * h * eb).max(16))?,
         norm_buf: b.alloc_zero_buf("norm", (n_max * h * eb).max(16))?,
         q_buf: b.alloc_zero_buf("q", (n_max * q_dim * eb).max(16))?,
@@ -4492,12 +4598,11 @@ fn alloc_workspace<B: GpuBackboneBackend>(
         shared_inter_buf: b.alloc_zero_buf("shared_inter", (n_max * inter * eb).max(16))?,
         shared_out_buf: b.alloc_zero_buf("shared_out", (n_max * h * eb).max(16))?,
         shared_gate_buf: b.alloc_zero_buf("shared_gate", (n_max * eb).max(16))?,
-        last_hidden_buf: b.alloc_zero_buf("last_hidden", (h * eb).max(16))?,
-        logits_buf: b.alloc_zero_buf(
-            "logits",
-            (cfg.vocab_size * eb).max(16),
-        )?,
+        last_hidden_buf: b.alloc_zero_buf("last_hidden", (8 * h * eb).max(16))?,
+        logits_buf: b.alloc_zero_buf("logits", (8 * cfg.vocab_size * eb).max(16))?,
         decode_graph: None,
+        spec_decode_graph: None,
+        spec_tail_graph: None,
     })
 }
 
@@ -5022,6 +5127,76 @@ impl<B: BackendRunnerOps> ModelRunnerCore<B> {
             None
         };
 
+        let self_spec_env = std::env::var("LSI4_SELF_SPEC").ok();
+        let can_bf16_self_spec = cfg.act_dtype == LSI4_DTYPE_BF16
+            && vlm_frontend.is_none()
+            && audio_frontend.is_none()
+            && !layers.is_empty()
+            && self_spec_env.as_deref() == Some("1")
+            && {
+                let mut all_n8_exact = true;
+                let mut any_plane_a_draft = false;
+                for l in &layers {
+                    let attn_ops: [&B::LinearOp; 4];
+                    let attn_slice: &[&B::LinearOp] = match &l.attn {
+                        AttnBlock::SplitQkv {
+                            q_proj,
+                            k_proj,
+                            v_proj,
+                            o_proj,
+                            ..
+                        } => {
+                            attn_ops = [q_proj, k_proj, v_proj, o_proj];
+                            &attn_ops
+                        }
+                        AttnBlock::FusedGptNeoX { qkv_proj, dense } => {
+                            attn_ops = [qkv_proj, dense, qkv_proj, dense];
+                            &attn_ops[..2]
+                        }
+                    };
+                    for op in attn_slice {
+                        if !b.supports_n8_exact_verify(op) {
+                            all_n8_exact = false;
+                        }
+                        if b.supports_bf16_plane_a_draft(op) {
+                            any_plane_a_draft = true;
+                        }
+                    }
+                    match &l.mlp {
+                        MlpBlock::SwiGlu {
+                            gate_proj,
+                            up_proj,
+                            down_proj,
+                        } => {
+                            for op in [gate_proj, up_proj, down_proj] {
+                                if !b.supports_n8_exact_verify(op) {
+                                    all_n8_exact = false;
+                                }
+                                if b.supports_bf16_plane_a_draft(op) {
+                                    any_plane_a_draft = true;
+                                }
+                            }
+                        }
+                        MlpBlock::Gelu {
+                            up_proj, down_proj, ..
+                        } => {
+                            for op in [up_proj, down_proj] {
+                                if !b.supports_n8_exact_verify(op) {
+                                    all_n8_exact = false;
+                                }
+                                if b.supports_bf16_plane_a_draft(op) {
+                                    any_plane_a_draft = true;
+                                }
+                            }
+                        }
+                        MlpBlock::SparseMoe { .. } => {
+                            all_n8_exact = false;
+                        }
+                    }
+                }
+                all_n8_exact && any_plane_a_draft
+            };
+
         let ws = alloc_workspace(b, &cfg, max_seq_len, 64.max(max_seq_len.min(256)))?;
         let info = Lsi4ModelRunnerInfo {
             active_backend: b.backend_code(),
@@ -5048,6 +5223,7 @@ impl<B: BackendRunnerOps> ModelRunnerCore<B> {
             lm_head,
             vlm_frontend,
             audio_frontend,
+            can_bf16_self_spec,
             ws: Mutex::new(ws),
         })
     }
@@ -5086,6 +5262,32 @@ impl<B: BackendRunnerOps> ModelRunnerCore<B> {
         pos_override: u32,
         layer_range: std::ops::Range<usize>,
     ) -> Result<(), String> {
+        self.record_decoder_stack_range_ex(
+            b,
+            ws,
+            rec,
+            n_tokens,
+            is_decode_step,
+            pos_override,
+            layer_range,
+            false,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_decoder_stack_range_ex(
+        &self,
+        b: &B,
+        ws: &ModelWorkspace<B>,
+        rec: &mut B::Recorder,
+        n_tokens: u32,
+        is_decode_step: bool,
+        pos_override: u32,
+        layer_range: std::ops::Range<usize>,
+        causal_from_state_pos: bool,
+        draft_plane_a: bool,
+    ) -> Result<(), String> {
         let dt = self.cfg.act_dtype;
         let h = self.cfg.hidden_size as u32;
         let n_qh = self.cfg.num_attention_heads as u32;
@@ -5099,9 +5301,27 @@ impl<B: BackendRunnerOps> ModelRunnerCore<B> {
             | ((dt as u32) << 8)
             | ((dt as u32) << 16)
             | ((dt as u32) << 24);
-        // RoPE bit0: 0=read seq_pos_buf[0] (decode/graph), 1=use pos_override (prefill)
-        let rope_flags = if is_decode_step { 0u32 } else { 1u32 };
+        // RoPE bit0: 0=read seq_pos_buf[0] (decode/self-spec verify), 1=use pos_override (prefill)
+        let rope_flags = if is_decode_step || causal_from_state_pos {
+            0u32
+        } else {
+            1u32
+        };
+        // Batched causal StaticCache attention flags: bit0=causal, bit1=0 (StaticCache),
+        // bit2=0 read seq_pos_buf[0] (self-spec verify), bit2=1 use pos_override (prefill).
+        let attn_batch_flags = if causal_from_state_pos { 1u32 } else { 5u32 };
         let stage_rne = matches!(self.cfg.arch, ModelArch::Olmoe);
+        let run_lin = |rec: &mut B::Recorder,
+                       op: &B::LinearOp,
+                       x: BackboneBufSlice,
+                       y: BackboneBufSlice|
+         -> Result<(), String> {
+            if draft_plane_a {
+                b.record_linear_draft(&self.rt, rec, op, x, y, dt, dt, n_tokens)
+            } else {
+                b.record_linear(&self.rt, rec, op, x, y, dt, dt, n_tokens)
+            }
+        };
 
         let hidden_s = b.buf_slice(&ws.hidden_buf);
         let norm_s = b.buf_slice(&ws.norm_buf);
@@ -5169,9 +5389,9 @@ impl<B: BackendRunnerOps> ModelRunnerCore<B> {
                     q_norm,
                     k_norm,
                 } => {
-                    b.record_linear(&self.rt, rec, q_proj, norm_s, q_s, dt, dt, n_tokens)?;
-                    b.record_linear(&self.rt, rec, k_proj, norm_s, k_s, dt, dt, n_tokens)?;
-                    b.record_linear(&self.rt, rec, v_proj, norm_s, v_s, dt, dt, n_tokens)?;
+                    run_lin(rec, q_proj, norm_s, q_s)?;
+                    run_lin(rec, k_proj, norm_s, k_s)?;
+                    run_lin(rec, v_proj, norm_s, v_s)?;
                     b.record_barrier(rec);
 
                     if let Some(qn) = q_norm {
@@ -5265,7 +5485,7 @@ impl<B: BackendRunnerOps> ModelRunnerCore<B> {
                             0,
                         )?;
                     } else {
-                        // Causal StaticCache prefill: bit0=causal, bit1=0 (StaticCache), bit2=use pos_override
+                        // Causal StaticCache prefill or self-spec verify (`attn_batch_flags` = 5 or 1)
                         b.record_attn_batched(
                             rec,
                             q_rot_s,
@@ -5282,17 +5502,17 @@ impl<B: BackendRunnerOps> ModelRunnerCore<B> {
                             dt,
                             dt,
                             dt,
-                            5,
+                            attn_batch_flags,
                             attn_scale,
                             pos_override,
                         )?;
                     }
                     b.record_barrier(rec);
-                    b.record_linear(&self.rt, rec, o_proj, attn_s, proj_s, dt, dt, n_tokens)?;
+                    run_lin(rec, o_proj, attn_s, proj_s)?;
                     b.record_barrier(rec);
                 }
                 AttnBlock::FusedGptNeoX { qkv_proj, dense } => {
-                    b.record_linear(&self.rt, rec, qkv_proj, norm_s, qkv_s, dt, dt, n_tokens)?;
+                    run_lin(rec, qkv_proj, norm_s, qkv_s)?;
                     b.record_barrier(rec);
                     b.record_rope_gptneox_qkv_cache(
                         rec,
@@ -5350,13 +5570,13 @@ impl<B: BackendRunnerOps> ModelRunnerCore<B> {
                             dt,
                             dt,
                             dt,
-                            5,
+                            attn_batch_flags,
                             attn_scale,
                             pos_override,
                         )?;
                     }
                     b.record_barrier(rec);
-                    b.record_linear(&self.rt, rec, dense, attn_s, proj_s, dt, dt, n_tokens)?;
+                    run_lin(rec, dense, attn_s, proj_s)?;
                     b.record_barrier(rec);
                 }
             }
@@ -5443,8 +5663,8 @@ impl<B: BackendRunnerOps> ModelRunnerCore<B> {
                     down_proj,
                 } => {
                     let inter_w = self.cfg.intermediate_size as u32;
-                    b.record_linear(&self.rt, rec, gate_proj, mlp_norm_s, gate_s, dt, dt, n_tokens)?;
-                    b.record_linear(&self.rt, rec, up_proj, mlp_norm_s, up_s, dt, dt, n_tokens)?;
+                    run_lin(rec, gate_proj, mlp_norm_s, gate_s)?;
+                    run_lin(rec, up_proj, mlp_norm_s, up_s)?;
                     b.record_barrier(rec);
                     b.record_elem_swiglu_mul(
                         rec,
@@ -5460,7 +5680,7 @@ impl<B: BackendRunnerOps> ModelRunnerCore<B> {
                         0,
                     )?;
                     b.record_barrier(rec);
-                    b.record_linear(&self.rt, rec, down_proj, inter_s, mlp_out_s, dt, dt, n_tokens)?;
+                    run_lin(rec, down_proj, inter_s, mlp_out_s)?;
                     b.record_barrier(rec);
                     b.record_elem_residual_and_fusion(
                         rec,
@@ -5488,7 +5708,7 @@ impl<B: BackendRunnerOps> ModelRunnerCore<B> {
                     tanh_approx,
                 } => {
                     let inter_w = self.cfg.intermediate_size as u32;
-                    b.record_linear(&self.rt, rec, up_proj, mlp_norm_s, up_s, dt, dt, n_tokens)?;
+                    run_lin(rec, up_proj, mlp_norm_s, up_s)?;
                     b.record_barrier(rec);
                     b.record_elem_gelu(
                         rec,
@@ -5500,7 +5720,7 @@ impl<B: BackendRunnerOps> ModelRunnerCore<B> {
                         *tanh_approx,
                     )?;
                     b.record_barrier(rec);
-                    b.record_linear(&self.rt, rec, down_proj, inter_s, mlp_out_s, dt, dt, n_tokens)?;
+                    run_lin(rec, down_proj, inter_s, mlp_out_s)?;
                     b.record_barrier(rec);
                     if self.cfg.use_parallel_residual {
                         b.record_elem_residual_and_fusion(
@@ -6398,6 +6618,330 @@ impl<B: BackendRunnerOps> ModelRunnerCore<B> {
         Ok(())
     }
 
+    /// Record one complete zero-flip separated-mantissa self-speculative decode cycle:
+    /// `k_draft` `N = 1` `Plane-A`-only draft steps (`op_kind = 2`, rewinding `seq_pos` on GPU
+    /// on step `k_draft - 1`) followed by one batched `N = k_draft + 1` exact `Plane-A | Plane-B`
+    /// verification step (`op_kind = 3`, accepting `1..=k_draft + 1` exact greedy tokens matching
+    /// `N = 1` token-for-token with `0` flips and `0` host syncs inside the cycle).
+    fn record_spec_decode_cycle(
+        &self,
+        b: &B,
+        ws: &ModelWorkspace<B>,
+        rec: &mut B::Recorder,
+        k_draft: u32,
+        max_gen_tokens: u32,
+    ) -> Result<(), String> {
+        let dt = self.cfg.act_dtype;
+        let h = self.cfg.hidden_size as u32;
+        let rms_flags = if self.cfg.rmsnorm_cast_before_weight {
+            2u32
+        } else {
+            0u32
+        };
+
+        // Phase A: `k_draft` Plane-A-only N = 1 draft steps
+        for s in 0..k_draft {
+            b.record_embed(
+                &self.rt,
+                rec,
+                &self.embed,
+                b.buf_slice(&ws.cur_tok_buf),
+                LSI4_DTYPE_U32,
+                b.buf_slice(&ws.hidden_buf),
+                dt,
+                1,
+            )?;
+            b.record_barrier(rec);
+            self.record_decoder_stack_range_ex(
+                b,
+                ws,
+                rec,
+                1,
+                true,
+                0,
+                0..self.layers.len(),
+                false,
+                true,
+            )?;
+            if matches!(self.cfg.arch, ModelArch::GptNeoX) {
+                b.record_layernorm(
+                    rec,
+                    b.buf_slice(&ws.hidden_buf),
+                    b.buf_slice(&self.final_norm.weight),
+                    self.final_norm.bias.as_ref().map(|(bb, _)| b.buf_slice(bb)),
+                    b.buf_slice(&ws.last_hidden_buf),
+                    1,
+                    h,
+                    dt,
+                    self.final_norm.weight_dtype,
+                    dt,
+                    self.final_norm.bias.as_ref().map(|(_, d)| *d).unwrap_or(0),
+                    self.cfg.norm_eps,
+                    h,
+                )?;
+            } else {
+                b.record_rmsnorm(
+                    rec,
+                    b.buf_slice(&ws.hidden_buf),
+                    b.buf_slice(&self.final_norm.weight),
+                    b.buf_slice(&ws.last_hidden_buf),
+                    1,
+                    h,
+                    dt,
+                    self.final_norm.weight_dtype,
+                    dt,
+                    rms_flags,
+                    self.cfg.norm_eps,
+                    h,
+                )?;
+            }
+            b.record_barrier(rec);
+            b.record_linear_draft(
+                &self.rt,
+                rec,
+                &self.lm_head,
+                b.buf_slice(&ws.last_hidden_buf),
+                b.buf_slice(&ws.logits_buf),
+                dt,
+                dt,
+                1,
+            )?;
+            b.record_barrier(rec);
+            let draft_flags = if s + 1 == k_draft { 8u32 } else { 0u32 };
+            b.record_moe_router_or_argmax(
+                rec,
+                b.buf_slice(&ws.logits_buf),
+                b.buf_slice(&ws.cur_tok_buf),
+                b.buf_slice(&ws.spec_tokens_buf),
+                b.buf_slice(&ws.decode_state_buf),
+                2, // spec_draft_argmax_step
+                1,
+                self.cfg.vocab_size as u32,
+                s,
+                dt,
+                draft_flags,
+                0,
+                max_gen_tokens,
+            )?;
+            b.record_barrier(rec);
+        }
+
+        // Phase B: single batched `N = k_draft + 1` exact Plane-A | Plane-B verification pass
+        let n_ver = k_draft + 1;
+        b.record_embed(
+            &self.rt,
+            rec,
+            &self.embed,
+            b.buf_slice(&ws.spec_tokens_buf),
+            LSI4_DTYPE_U32,
+            b.buf_slice(&ws.hidden_buf),
+            dt,
+            n_ver,
+        )?;
+        b.record_barrier(rec);
+        self.record_decoder_stack_range_ex(
+            b,
+            ws,
+            rec,
+            n_ver,
+            false,
+            0,
+            0..self.layers.len(),
+            true,
+            false,
+        )?;
+        if matches!(self.cfg.arch, ModelArch::GptNeoX) {
+            b.record_layernorm(
+                rec,
+                b.buf_slice(&ws.hidden_buf),
+                b.buf_slice(&self.final_norm.weight),
+                self.final_norm.bias.as_ref().map(|(bb, _)| b.buf_slice(bb)),
+                b.buf_slice(&ws.last_hidden_buf),
+                n_ver,
+                h,
+                dt,
+                self.final_norm.weight_dtype,
+                dt,
+                self.final_norm.bias.as_ref().map(|(_, d)| *d).unwrap_or(0),
+                self.cfg.norm_eps,
+                h,
+            )?;
+        } else {
+            b.record_rmsnorm(
+                rec,
+                b.buf_slice(&ws.hidden_buf),
+                b.buf_slice(&self.final_norm.weight),
+                b.buf_slice(&ws.last_hidden_buf),
+                n_ver,
+                h,
+                dt,
+                self.final_norm.weight_dtype,
+                dt,
+                rms_flags,
+                self.cfg.norm_eps,
+                h,
+            )?;
+        }
+        b.record_barrier(rec);
+        b.record_linear(
+            &self.rt,
+            rec,
+            &self.lm_head,
+            b.buf_slice(&ws.last_hidden_buf),
+            b.buf_slice(&ws.logits_buf),
+            dt,
+            dt,
+            n_ver,
+        )?;
+        b.record_barrier(rec);
+        b.record_moe_router_or_argmax(
+            rec,
+            b.buf_slice(&ws.logits_buf),
+            b.buf_slice(&ws.cur_tok_buf),
+            b.buf_slice(&ws.gen_tokens_buf),
+            b.buf_slice(&ws.decode_state_buf),
+            3, // spec_verify_accept_step
+            n_ver,
+            self.cfg.vocab_size as u32,
+            1,
+            dt,
+            0,
+            0,
+            max_gen_tokens,
+        )?;
+        b.record_barrier(rec);
+        Ok(())
+    }
+
+    fn ensure_spec_decode_graphs(
+        &self,
+        b: &B,
+        ws: &mut ModelWorkspace<B>,
+        max_gen_tokens: u32,
+    ) -> Result<(), String> {
+        self.ensure_decode_graph(b, ws, max_gen_tokens)?;
+        if ws.spec_decode_graph.is_some() && ws.spec_tail_graph.is_some() {
+            return Ok(());
+        }
+        let saved_state_bytes = read_buf_vec(b, &ws.decode_state_buf, 0, 64)?;
+        let saved_tok_bytes = read_buf_vec(b, &ws.cur_tok_buf, 0, 4)?;
+        let saved_gen_step = read_u32_le(&saved_state_bytes, 1) as usize;
+        let gen_off = (saved_gen_step * 4) as u64;
+        let gen_save_len = ws
+            .max_seq_len
+            .saturating_sub(saved_gen_step)
+            .min(8)
+            * 4;
+        let saved_gen_bytes = if gen_save_len > 0 {
+            read_buf_vec(b, &ws.gen_tokens_buf, gen_off, gen_save_len)?
+        } else {
+            Vec::new()
+        };
+
+        if ws.spec_decode_graph.is_none() {
+            {
+                let mut rec = b.begin_eager()?;
+                self.record_spec_decode_cycle(b, ws, &mut rec, 4, max_gen_tokens)?;
+                b.submit_eager_and_wait(rec)?;
+            }
+            b.write_buf(&ws.decode_state_buf, 0, &saved_state_bytes)?;
+            b.write_buf(&ws.cur_tok_buf, 0, &saved_tok_bytes)?;
+            if !saved_gen_bytes.is_empty() {
+                b.write_buf(&ws.gen_tokens_buf, gen_off, &saved_gen_bytes)?;
+            }
+            let mut rec = b.begin_graph_capture()?;
+            if let Err(e) = self.record_spec_decode_cycle(b, ws, &mut rec, 4, max_gen_tokens) {
+                let _ = b.end_graph_capture(rec);
+                return Err(e);
+            }
+            ws.spec_decode_graph = Some(b.end_graph_capture(rec)?);
+        }
+        if ws.spec_tail_graph.is_none() {
+            {
+                let mut rec = b.begin_eager()?;
+                self.record_spec_decode_cycle(b, ws, &mut rec, 2, max_gen_tokens)?;
+                b.submit_eager_and_wait(rec)?;
+            }
+            b.write_buf(&ws.decode_state_buf, 0, &saved_state_bytes)?;
+            b.write_buf(&ws.cur_tok_buf, 0, &saved_tok_bytes)?;
+            if !saved_gen_bytes.is_empty() {
+                b.write_buf(&ws.gen_tokens_buf, gen_off, &saved_gen_bytes)?;
+            }
+            let mut rec = b.begin_graph_capture()?;
+            if let Err(e) = self.record_spec_decode_cycle(b, ws, &mut rec, 2, max_gen_tokens) {
+                let _ = b.end_graph_capture(rec);
+                return Err(e);
+            }
+            ws.spec_tail_graph = Some(b.end_graph_capture(rec)?);
+        }
+        Ok(())
+    }
+
+    fn run_spec_decode_until(
+        &self,
+        b: &B,
+        ws: &ModelWorkspace<B>,
+        start_gen: u32,
+        target_gen: u32,
+        max_gen_tokens: u32,
+        use_graph: bool,
+    ) -> Result<(), String> {
+        let mut cur_gen = start_gen;
+        while cur_gen < target_gen {
+            let rem = target_gen - cur_gen;
+            if rem >= 5 {
+                if use_graph {
+                    let g = ws.spec_decode_graph.as_ref().unwrap();
+                    b.replay_graph_steps(g, 1)?;
+                } else {
+                    let mut rec = b.begin_eager()?;
+                    self.record_spec_decode_cycle(b, ws, &mut rec, 4, max_gen_tokens)?;
+                    b.submit_eager_and_wait(rec)?;
+                }
+                let st = read_buf_vec(b, &ws.decode_state_buf, 0, 8)?;
+                let next_gen = read_u32_le(&st, 1);
+                if next_gen <= cur_gen {
+                    return Err(format!(
+                        "self-spec decode made no progress (cur_gen={}, next_gen={})",
+                        cur_gen, next_gen
+                    ));
+                }
+                cur_gen = next_gen;
+            } else if rem >= 3 {
+                if use_graph {
+                    let g = ws.spec_tail_graph.as_ref().unwrap();
+                    b.replay_graph_steps(g, 1)?;
+                } else {
+                    let mut rec = b.begin_eager()?;
+                    self.record_spec_decode_cycle(b, ws, &mut rec, 2, max_gen_tokens)?;
+                    b.submit_eager_and_wait(rec)?;
+                }
+                let st = read_buf_vec(b, &ws.decode_state_buf, 0, 8)?;
+                let next_gen = read_u32_le(&st, 1);
+                if next_gen <= cur_gen {
+                    return Err(format!(
+                        "self-spec tail decode made no progress (cur_gen={}, next_gen={})",
+                        cur_gen, next_gen
+                    ));
+                }
+                cur_gen = next_gen;
+            } else {
+                if use_graph {
+                    let g = ws.decode_graph.as_ref().unwrap();
+                    b.replay_graph_steps(g, rem)?;
+                } else {
+                    for _ in 0..rem {
+                        let mut rec = b.begin_eager()?;
+                        self.record_decode_step(b, ws, &mut rec, max_gen_tokens)?;
+                        b.submit_eager_and_wait(rec)?;
+                    }
+                }
+                cur_gen = target_gen;
+            }
+        }
+        Ok(())
+    }
+
     fn generate_greedy(
         &self,
         b: &B,
@@ -6415,6 +6959,11 @@ impl<B: BackendRunnerOps> ModelRunnerCore<B> {
             });
         }
         let mut ws = self.ws.lock().unwrap();
+        let spec_needed_seq = prompt_ids.len() + (max_new_tokens as usize) + 8;
+        if self.can_bf16_self_spec && spec_needed_seq > ws.max_seq_len {
+            let new_max_seq = (spec_needed_seq + 8).max(ws.max_seq_len);
+            *ws = alloc_workspace(b, &self.cfg, new_max_seq, ws.max_prefill_n)?;
+        }
         let max_gen = (ws.max_seq_len as u32).max(max_new_tokens);
         let prefill_ms = self.run_prefill(b, &mut ws, prompt_ids, max_gen)?;
 
@@ -6430,7 +6979,12 @@ impl<B: BackendRunnerOps> ModelRunnerCore<B> {
         let rem_steps = max_new_tokens.saturating_sub(1);
         let t_dec = Instant::now();
         if rem_steps > 0 {
-            if use_graph {
+            if self.can_bf16_self_spec && rem_steps >= 3 {
+                if use_graph {
+                    self.ensure_spec_decode_graphs(b, &mut ws, max_gen)?;
+                }
+                self.run_spec_decode_until(b, &ws, 1, max_new_tokens, max_gen, use_graph)?;
+            } else if use_graph {
                 self.ensure_decode_graph(b, &mut ws, max_gen)?;
                 let g = ws.decode_graph.as_ref().unwrap();
                 b.replay_graph_steps(g, rem_steps)?;
@@ -6469,18 +7023,31 @@ impl<B: BackendRunnerOps> ModelRunnerCore<B> {
         let steps = gen_tokens.max(1);
         let mut ws = self.ws.lock().unwrap();
         let p_len = prompt_ids.len() as u32;
-        if (p_len + steps + 2) as usize > ws.max_seq_len {
-            return Err(format!(
-                "benchmark prompt ({}) + gen_tokens ({}) exceeds max_seq_len ({})",
-                p_len, steps, ws.max_seq_len
-            ));
+        let use_self_spec = self.can_bf16_self_spec && steps >= 3;
+        let pad_seq = if use_self_spec { 10u32 } else { 2u32 };
+        if (p_len + steps + pad_seq) as usize > ws.max_seq_len {
+            if use_self_spec {
+                let new_max_seq = (p_len + steps + 16) as usize;
+                *ws = alloc_workspace(b, &self.cfg, new_max_seq, ws.max_prefill_n)?;
+            } else {
+                return Err(format!(
+                    "benchmark prompt ({}) + gen_tokens ({}) exceeds max_seq_len ({})",
+                    p_len, steps, ws.max_seq_len
+                ));
+            }
         }
         let max_gen = ws.max_seq_len as u32;
         let _ = self.run_prefill(b, &mut ws, prompt_ids, max_gen)?;
-        let saved_state_bytes = read_buf_vec(b, &ws.decode_state_buf, 0, 16)?;
+        let saved_state_bytes = read_buf_vec(b, &ws.decode_state_buf, 0, 64)?;
         let saved_tok_bytes = read_buf_vec(b, &ws.cur_tok_buf, 0, 4)?;
+        let start_gen = read_u32_le(&saved_state_bytes, 1);
+        let target_gen = start_gen + steps;
         if use_graph {
-            self.ensure_decode_graph(b, &mut ws, max_gen)?;
+            if use_self_spec {
+                self.ensure_spec_decode_graphs(b, &mut ws, max_gen)?;
+            } else {
+                self.ensure_decode_graph(b, &mut ws, max_gen)?;
+            }
         }
 
         // Symmetrical warmup (>= warmup_ms and >= 2 iterations)
@@ -6490,7 +7057,9 @@ impl<B: BackendRunnerOps> ModelRunnerCore<B> {
         while warm_cnt < 2 || t_warm.elapsed().as_secs_f64() * 1000.0 < warm_goal_ms {
             b.write_buf(&ws.decode_state_buf, 0, &saved_state_bytes)?;
             b.write_buf(&ws.cur_tok_buf, 0, &saved_tok_bytes)?;
-            if use_graph {
+            if use_self_spec {
+                self.run_spec_decode_until(b, &ws, start_gen, target_gen, max_gen, use_graph)?;
+            } else if use_graph {
                 let g = ws.decode_graph.as_ref().unwrap();
                 b.replay_graph_steps(g, steps)?;
             } else {
@@ -6516,7 +7085,9 @@ impl<B: BackendRunnerOps> ModelRunnerCore<B> {
             b.write_buf(&ws.decode_state_buf, 0, &saved_state_bytes)?;
             b.write_buf(&ws.cur_tok_buf, 0, &saved_tok_bytes)?;
             let t0 = Instant::now();
-            if use_graph {
+            if use_self_spec {
+                self.run_spec_decode_until(b, &ws, start_gen, target_gen, max_gen, use_graph)?;
+            } else if use_graph {
                 let g = ws.decode_graph.as_ref().unwrap();
                 b.replay_graph_steps(g, steps)?;
             } else {

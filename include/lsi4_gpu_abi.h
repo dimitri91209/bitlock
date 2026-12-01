@@ -274,6 +274,8 @@ enum Lsi4GpuTileSubformat LSI4_GPU_ENUM_U32 {
     LSI4_GPU_TILE_SUBFMT_PRELIM1_FP16_14B        = 23u,  /* Preliminary #1: FP16 8-octave 14 b/w (sm_hi8 + nib4 + de_hi2 + EXP8_16) -> 2x iu8 + iu4 WMMA */
     LSI4_GPU_TILE_SUBFMT_PRELIM1_FP32_27B        = 24u,  /* Preliminary #1: FP32 8-octave 27 b/w (sm_hi8 + m_mid8 + m_lo8 + de_lo2 + de_hi1 + EXP8_16) -> 4x iu8 WMMA */
     LSI4_GPU_TILE_SUBFMT_PRELIM1_FP8_7B          = 25u,  /* Preliminary #1: FP8 E4M3 8-octave 7 b/w (sm4 + de_lo2 + de_hi1 + EXP8_16) -> iu8 + iu4 WMMA */
+    LSI4_GPU_TILE_SUBFMT_BF16_SPLIT15_6P6        = 26u,  /* Separated-mantissa BF16 15-octave 6+6 b/w (Plane-A: sh4 + (sign,mant[6]) 768B; Plane-B: mant[5:0] 768B; EXP8_16 16B = 1,552B) */
+    LSI4_GPU_TILE_SUBFMT_BF16_SPLIT8_6P5         = 27u,  /* Separated-mantissa BF16 8-octave 6+5 b/w (Plane-A: (sign,de3) + mant[6:5] 768B; Plane-B: mant[4:0] 640B; EXP8_16 16B = 1,424B) */
     LSI4_GPU_TILE_SUBFMT_FALLBACK_BLOCK64        = 0xFFu /* Tile-directory sentinel routing to block-64 fallback decoder */
 };
 
@@ -471,7 +473,8 @@ enum Lsi4GpuMcCallFlags LSI4_GPU_ENUM_U32 {
     LSI4_MC_CALL_FAM_SUB64_COMP        = (1u << 14u),/* Matrix-Core dispatch family: dense sub-64 companion-scaled tiles */
     LSI4_MC_CALL_FAM_SUB64_CSP         = (1u << 15u),/* Matrix-Core dispatch family: sparse sub-64 companion-scaled tiles */
     LSI4_MC_CALL_FAM_MASK              = 0xFF00u,    /* Mask isolating Matrix-Core dispatch family bits [15:8] */
-    LSI4_MC_CALL_SPLITK_SHIFT          = 16u         /* Bits [30:16] encode Split-K partition factor (or N=1 pad128 when TORCH_STAGE_RNE & sk_ws==null) */
+    LSI4_MC_CALL_SPLITK_SHIFT          = 16u,        /* Bits [29:16] encode Split-K partition factor (or N=1 pad128 when TORCH_STAGE_RNE & sk_ws==null) */
+    LSI4_MC_CALL_PLANE_A_DRAFT         = (1u << 30u) /* Read Plane-A only (0 aux_region loads) for fast self-speculative BF16 draft step */
 #if defined(__cplusplus)
     , LSI4_MC_CALL_RAW_MODE            = (1u << 31u) /* Host dispatch marker selecting raw Matrix-Core kernel */
 #endif

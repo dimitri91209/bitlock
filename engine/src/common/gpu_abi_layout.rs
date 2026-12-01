@@ -324,6 +324,14 @@ pub const TILE_SUBFMT_PRELIM1_FP32_27B: u8 = 24;
 /// Preliminary #1: `FP8 E4M3` `8`-octave `7`-bit/weight (`912 B/tile` = `512` `sm4` + `256` `de_lo2` +
 /// `128` `de_hi1` + `16` `EXP8_16`), unpacked branchlessly into `iu8 + iu4` WMMA at `2^(e_top - 17)`.
 pub const TILE_SUBFMT_PRELIM1_FP8_7B: u8 = 25;
+/// Separated-mantissa `BF16` `15`-octave `8+4`-bit/weight (`1,552 B/tile` = `1,024 B` `Plane-A`
+/// `va_slices=4` `[sh4 (512 B) | (sign, mant[6:4]) (512 B)]` + `512 B` `Plane-B` `aux_stride_64=8`
+/// `mant[3:0]` + `16 B` `EXP8_16`; `0` extra bytes vs. `subfmt 21`, `100%` bit-exact).
+pub const TILE_SUBFMT_BF16_SPLIT15_6P6: u8 = 26;
+/// Separated-mantissa `BF16` `8`-octave `6+5`-bit/weight (`1,424 B/tile` = `768 B` `Plane-A`
+/// `va_slices=3` `((sign, de3), mant[6:5])` + `640 B` `Plane-B` `aux_stride_64=10` `mant[4:0]` +
+/// `16 B` `EXP8_16`; `0` extra bytes vs. `subfmt 22`, `0` CSR outliers, `100%` bit-exact).
+pub const TILE_SUBFMT_BF16_SPLIT8_6P5: u8 = 27;
 
 /// Per-tile scale table format codes (`0..=5`) stored in `SwizzledTilePlaneHeader.scale_fmt`,
 /// matching `include/lsi4_gpu_abi.h::Lsi4GpuTileScaleFormat`.
@@ -427,6 +435,9 @@ pub const MC_CALL_FAM_SUB64_COMP: u32 = 1 << 14;
 pub const MC_CALL_FAM_SUB64_CSP: u32 = 1 << 15;
 pub const MC_CALL_FAM_MASK: u32 = 0xFF00;
 pub const MC_CALL_SPLITK_SHIFT: u32 = 16;
+/// Read `Plane-A` only (`0` `aux_region` loads) on separated-mantissa `BF16` (`subfmt 26`/`27`) for fast self-speculative draft steps.
+pub const LSI4_MC_CALL_PLANE_A_DRAFT: u32 = 1 << 30;
+pub const MC_CALL_PLANE_A_DRAFT: u32 = LSI4_MC_CALL_PLANE_A_DRAFT;
 pub const MC_CALL_FLAG_RAW_MODE: u32 = 1 << 31;
 /// High-bit `sibling_tag` flag (`1 << 31`) opting `OlmoeForCausalLM` linear/router plans into `LSI4_MC_CALL_TORCH_STAGE_RNE`.
 pub const LSI4_SIBLING_TAG_TORCH_STAGE_RNE: u32 = 1 << 31;

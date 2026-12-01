@@ -200,6 +200,8 @@ const uint LSI4_GPU_TILE_SUBFMT_OCTAVE8_BF16_11B        = 22u;
 const uint LSI4_GPU_TILE_SUBFMT_OCTAVE8_FP16_14B        = 23u;
 const uint LSI4_GPU_TILE_SUBFMT_OCTAVE8_FP32_27B        = 24u;
 const uint LSI4_GPU_TILE_SUBFMT_OCTAVE8_FP8_7B          = 25u;
+const uint LSI4_GPU_TILE_SUBFMT_BF16_SPLIT15_6P6        = 26u;
+const uint LSI4_GPU_TILE_SUBFMT_BF16_SPLIT8_6P5         = 27u;
 const uint LSI4_GPU_TILE_SUBFMT_FALLBACK_BLOCK64        = 0xFFu;
 
 const uint LSI4_GPU_TILE_SCALE_NONE          = 0u;
@@ -291,6 +293,7 @@ const uint LSI4_MC_CALL_WRITE_SPLITK_PART    = (1u << 4u);
 const uint LSI4_MC_CALL_SPLITK_U128          = (1u << 5u);
 const uint LSI4_MC_CALL_NONTEMPORAL_WEIGHTS  = (1u << 6u);
 const uint LSI4_MC_CALL_TORCH_STAGE_RNE      = (1u << 7u);
+const uint LSI4_MC_CALL_PLANE_A_DRAFT        = (1u << 30u);
 
 const uint LSI4_POST_SCALE_FLAG_ZERO     = (1u << 0u);
 const uint LSI4_POST_SCALE_FLAG_NEGATIVE = (1u << 1u);

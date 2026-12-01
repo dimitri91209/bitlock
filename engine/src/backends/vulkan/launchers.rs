@@ -2065,8 +2065,10 @@ impl VulkanBackend {
         }
         let entrypoint = if n <= 1 {
             "gemv_bf16_fast_n1"
-        } else {
+        } else if n <= 4 {
             "gemv_bf16_fast_n4"
+        } else {
+            "gemv_bf16_fast_n8"
         };
         let has_csr = b_csr_ro.is_some() && b_csr_col.is_some() && b_csr_val.is_some();
         let aux_flags = u32::from(b_tile_dir.is_some())
@@ -2096,6 +2098,79 @@ impl VulkanBackend {
             b_out,
         ];
         let pipe = self.load_linear_pipeline(entrypoint, 9, 36, None)?;
+        graph.cmd_dispatch_compute(
+            &pipe,
+            &bindings,
+            bytemuck::cast_slice(&push_words),
+            1,
+            m.div_ceil(16),
+            1,
+        )
+    }
+
+    /// Record stripped 5-binding `1,088 B`-shmem uniform `BF16` `subfmt 26` (`8+4`) decode `GEMV`
+    /// (`N = 1` draft/exact or `N <= 5` verification) into `graph` (`0` host syncs).
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_gemv_bf16_sub26_fast(
+        &self,
+        graph: &mut VulkanCommandGraph,
+        pipe_override: Option<&VulkanComputePipeline>,
+        b_planes: (VkBuffer, u64, u64),
+        b_mc_plan: (VkBuffer, u64, u64),
+        b_x: (VkBuffer, u64, u64),
+        b_bias: Option<(VkBuffer, u64, u64)>,
+        b_out: (VkBuffer, u64, u64),
+        ps_sig32: u32,
+        ps_exp_flags: u32,
+        m: u32,
+        n: u32,
+        k: u32,
+        dtypes_packed: u32,
+        call_flags: u32,
+        out_row_stride: u32,
+        draft_plane_a: bool,
+    ) -> Result<(), String> {
+        if m == 0 || n == 0 || k == 0 {
+            return Ok(());
+        }
+        let entrypoint = if draft_plane_a && n <= 1 {
+            "gemv_bf16_sub26_draft_n1"
+        } else if n <= 1 {
+            "gemv_bf16_sub26_exact_n1"
+        } else {
+            "gemv_bf16_sub26_exact_n5"
+        };
+        let aux_flags = u32::from(b_bias.is_some()) << 2;
+        let push_words: [u32; 9] = [
+            ps_sig32,
+            ps_exp_flags,
+            m,
+            n,
+            k,
+            dtypes_packed,
+            call_flags,
+            out_row_stride,
+            aux_flags,
+        ];
+        let dummy = Self::buf_binding(&self.dummy_ro_buf);
+        let bindings = [
+            b_planes,
+            b_mc_plan,
+            b_x,
+            b_bias.unwrap_or(dummy),
+            b_out,
+        ];
+        if let Some(p) = pipe_override {
+            return graph.cmd_dispatch_compute(
+                p,
+                &bindings,
+                bytemuck::cast_slice(&push_words),
+                1,
+                m.div_ceil(16),
+                1,
+            );
+        }
+        let pipe = self.load_linear_pipeline(entrypoint, 5, 36, None)?;
         graph.cmd_dispatch_compute(
             &pipe,
             &bindings,

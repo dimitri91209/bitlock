@@ -128,6 +128,7 @@ NO_CONTRACTION_SHADERS = frozenset(
 # Fast compressed packed-float entrypoints requiring both scalar `OpNoContraction` and inline `pre_csr`
 PACKED_FLOAT_FAST_ENTRY_PREFIXES = (
     "gemv_bf16_fast_",
+    "gemv_bf16_sub26_",
     "gemv_fp16_fast_",
     "gemm_bf16_fast_",
     "gemm_fp16_fast_",
@@ -209,6 +210,10 @@ SHADER_VARIANTS: Dict[
     "gemv_bf16_fast.comp": (
         ("gemv_bf16_fast_n1", ("LSI4_VK_GEMV_BF16_MODE=0",), False, False, None),
         ("gemv_bf16_fast_n4", ("LSI4_VK_GEMV_BF16_MODE=1",), False, False, None),
+        ("gemv_bf16_fast_n8", ("LSI4_VK_GEMV_BF16_MODE=3",), False, False, None),
+        ("gemv_bf16_sub26_draft_n1", ("LSI4_VK_GEMV_BF16_MODE=4",), False, False, None),
+        ("gemv_bf16_sub26_exact_n1", ("LSI4_VK_GEMV_BF16_MODE=5",), False, False, None),
+        ("gemv_bf16_sub26_exact_n5", ("LSI4_VK_GEMV_BF16_MODE=6",), False, False, None),
         ("gemv_passthrough_native", ("LSI4_VK_GEMV_BF16_MODE=2",), False, False, None),
     ),
     "gemv_fp16_fast.comp": (

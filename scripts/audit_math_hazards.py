@@ -92,6 +92,7 @@ PACKED_FLOAT_FAST_PREFIXES = (
     "gemm_bf16_fast_",
     "gemm_fp16_fast_",
     "gemv_bf16_fast_",
+    "gemv_bf16_sub26_",
     "gemv_fp16_fast_",
     "moe_bf16_",
     "moe_fp16_",

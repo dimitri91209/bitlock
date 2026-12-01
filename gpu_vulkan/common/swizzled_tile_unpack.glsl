@@ -978,6 +978,30 @@ const uint LSI4_VK_MOE_CALL_HAS_H64       = (1u << 4u);
             _os_man = _sm4 & 0x7u; \
             _os_de = (((_hw >> (_os_g * 8u + _os_jb)) & 1u) << 2u) | ((_cw >> (_os_sg * 16u + _os_jb * 2u)) & 0x3u); \
             _os_z = _os_z || (_os_sgn == 0u && _os_man == 0u && _os_de == 7u); \
+        } else if (_os_sub == 26u) { \
+            uint _nw_sh = READ_U32_FN((_os_va + _os_gp * 256u + _os_tl * 8u + _os_sg * 4u) >> 2u); \
+            uint _nw_hi = READ_U32_FN((_os_va + 512u + _os_gp * 256u + _os_tl * 8u + _os_sg * 4u) >> 2u); \
+            uint _nw_lo = READ_U32_FN((_os_aux + _os_gp * 256u + _os_tl * 8u + _os_sg * 4u) >> 2u); \
+            uint _sh = (_nw_sh >> (_os_jb * 4u)) & 0xFu; \
+            uint _sm_hi4 = (_nw_hi >> (_os_jb * 4u)) & 0xFu; \
+            uint _m_lo4 = (_nw_lo >> (_os_jb * 4u)) & 0xFu; \
+            _os_sgn = (_sm_hi4 >> 3u) & 1u; \
+            _os_man = ((_sm_hi4 & 7u) << 4u) | _m_lo4; \
+            _os_de = _sh - 1u; \
+            _os_z = _os_z || (_sh == 0u); \
+        } else if (_os_sub == 27u) { \
+            uint _nw_sde = READ_U32_FN((_os_va + _os_gp * 256u + _os_tl * 8u + _os_sg * 4u) >> 2u); \
+            uint _cw_mh = READ_U32_FN((_os_va + 512u + _os_tl * 8u + _os_gp * 4u) >> 2u); \
+            uint _nw_lo = READ_U32_FN((_os_aux + _os_gp * 256u + _os_tl * 8u + _os_sg * 4u) >> 2u); \
+            uint _b4w = READ_U32_FN((_os_aux + 512u + _os_tl * 4u) >> 2u); \
+            uint _sde4 = (_nw_sde >> (_os_jb * 4u)) & 0xFu; \
+            uint _m_hi2 = (_cw_mh >> (_os_sg * 16u + _os_jb * 2u)) & 0x3u; \
+            uint _m_lo4 = (_nw_lo >> (_os_jb * 4u)) & 0xFu; \
+            uint _m_b4 = (_b4w >> (_os_g * 8u + _os_jb)) & 1u; \
+            _os_sgn = (_sde4 >> 3u) & 1u; \
+            _os_de = _sde4 & 0x7u; \
+            _os_man = (_m_hi2 << 5u) | (_m_b4 << 4u) | _m_lo4; \
+            _os_z = _os_z || (_os_sgn == 0u && _os_man == 0u && _os_de == 7u); \
         } else { \
             uint _sm_hi = LSI4_SWIZ_READ_BYTE_FROM_U32(READ_U32_FN, _os_va + _os_bo); \
             _os_sgn = (_sm_hi >> 7u) & 1u; \
@@ -1011,7 +1035,7 @@ const uint LSI4_VK_MOE_CALL_HAS_H64       = (1u << 4u);
         (is_zero_out) = _os_z; \
         if (_os_z) { \
             (raw_bits_out) = 0u; \
-            (neg_zero_out) = (_os_sub == 21u) ? _os_sgn : 0u; \
+            (neg_zero_out) = (_os_sub == 21u || _os_sub == 26u) ? _os_sgn : 0u; \
         } else { \
             (raw_bits_out) = (_os_sgn << (_os_p + _os_e)) \
                 | (((_os_et - _os_de) & ((1u << _os_e) - 1u)) << _os_p) \

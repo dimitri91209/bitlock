@@ -603,7 +603,7 @@ void main() {
         if (lid == 0u && (pc.flags & 4u) != 0u) {
             state_buf.data[0] = pc.N;
         }
-    } else {
+    } else if (pc.op_kind == 1u) {
         // op_kind == 1: argmax_step over logits[logits_offset_elems .. +dim) ->
         // writes next_tok_buf[0], gen_tokens_buf[gen_step], and increments state_buf[0..1].
         if (gl_WorkGroupID.x != 0u || pc.dim == 0u) {
@@ -634,6 +634,86 @@ void main() {
                 state_buf.data[0] = state_buf.data[0] + inc;
                 state_buf.data[1] = gen_step + 1u;
             }
+        }
+    } else if (pc.op_kind == 2u) {
+        // op_kind == 2: spec_draft_argmax_step (zero-sync Plane-A self-speculative draft step).
+        // binding 0 = logits_buf, binding 1 = cur_tok_buf, binding 2 = spec_tokens_buf,
+        // binding 3 = decode_state_buf ([0]=seq_pos, [1]=gen_step, [2]=saved_base_pos, [4..11]=drafts).
+        // pc.top_k = draft step index s in 0..K-1; pc.flags bit 3 (8u) = last draft step (rewind seq_pos).
+        if (gl_WorkGroupID.x != 0u || pc.dim == 0u) {
+            return;
+        }
+        float loc_v = ROUTER_NEG_INF;
+        uint loc_i = 0xFFFFFFFFu;
+        for (uint i = lid; i < pc.dim; i += uint(LSI4_VK_LOCAL_SIZE_X)) {
+            float lv = uintBitsToFloat(
+                LSI4_LOAD_ACT_F32_BITS(logits_buf.data, pc.logits_offset_elems + i, logits_dt)
+            );
+            if (lv > loc_v || (lv == loc_v && i < loc_i)) {
+                loc_v = lv;
+                loc_i = i;
+            }
+        }
+        float best_v;
+        uint best_i;
+        router_wg_argmax_f32(loc_v, loc_i, lid, best_v, best_i);
+        if (lid == 0u) {
+            if (pc.top_k == 0u) {
+                out_vals_or_gen_buf.data[0] = out_ids_buf.data[0];
+                state_buf.data[2] = state_buf.data[0];
+            }
+            out_vals_or_gen_buf.data[pc.top_k + 1u] = best_i;
+            state_buf.data[4u + pc.top_k] = best_i;
+            if ((pc.flags & 8u) == 0u) {
+                out_ids_buf.data[0] = best_i;
+                state_buf.data[0] = state_buf.data[0] + 1u;
+            } else {
+                state_buf.data[0] = state_buf.data[2];
+            }
+        }
+    } else {
+        // op_kind == 3: spec_verify_accept_step (exact 0-flip prefix acceptance over N = K + 1 rows).
+        // binding 0 = logits_buf[N * dim], binding 1 = cur_tok_buf, binding 2 = gen_tokens_buf,
+        // binding 3 = decode_state_buf. Emits 1..=N exact greedy tokens matching N=1 token-for-token.
+        if (gl_WorkGroupID.x != 0u || pc.dim == 0u || pc.N == 0u) {
+            return;
+        }
+        uint gen_base = state_buf.data[1];
+        uint accepted_cnt = 0u;
+        uint next_tok = 0u;
+        for (uint t = 0u; t < pc.N; ++t) {
+            uint row_off = pc.logits_offset_elems + t * pc.dim;
+            float loc_v = ROUTER_NEG_INF;
+            uint loc_i = 0xFFFFFFFFu;
+            for (uint i = lid; i < pc.dim; i += uint(LSI4_VK_LOCAL_SIZE_X)) {
+                float lv = uintBitsToFloat(
+                    LSI4_LOAD_ACT_F32_BITS(logits_buf.data, row_off + i, logits_dt)
+                );
+                if (lv > loc_v || (lv == loc_v && i < loc_i)) {
+                    loc_v = lv;
+                    loc_i = i;
+                }
+            }
+            float best_v;
+            uint best_i;
+            router_wg_argmax_f32(loc_v, loc_i, lid, best_v, best_i);
+            if (lid == 0u) {
+                if (gen_base + t < pc.max_gen_tokens) {
+                    out_vals_or_gen_buf.data[gen_base + t] = best_i;
+                }
+                accepted_cnt = t + 1u;
+                next_tok = best_i;
+            }
+            uint draft_tok = (t + 1u < pc.N) ? state_buf.data[4u + t] : 0xFFFFFFFFu;
+            if (t + 1u < pc.N && best_i != draft_tok) {
+                break;
+            }
+            barrier();
+        }
+        if (lid == 0u) {
+            out_ids_buf.data[0] = next_tok;
+            state_buf.data[0] = state_buf.data[0] + accepted_cnt;
+            state_buf.data[1] = gen_base + accepted_cnt;
         }
     }
 #endif
