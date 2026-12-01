@@ -4219,6 +4219,7 @@ impl BackendRunnerOps for HipBackend {
 struct NormWeights<B: GpuBackboneBackend> {
     weight: B::Buffer,
     weight_dtype: u8,
+    num_elems: usize,
     bias: Option<(B::Buffer, u8)>,
 }
 
@@ -4413,6 +4414,7 @@ fn load_norm_weights<B: GpuBackboneBackend>(
         .ok_or_else(|| format!("missing norm weight '{}'", wk))?;
     let wdt = safetensors_dtype_to_code(&wloc.meta.dtype);
     let wbytes = idx.read_bytes(&wk)?;
+    let num_elems = wbytes.len() / dtype_byte_len(wdt, 1).max(1);
     stats.weight_vram_bytes = stats.weight_vram_bytes.saturating_add(wbytes.len() as u64);
     let weight = b.upload_bytes_buf("norm_w", &wbytes)?;
     let bias = if with_bias {
@@ -4431,6 +4433,7 @@ fn load_norm_weights<B: GpuBackboneBackend>(
     Ok(NormWeights {
         weight,
         weight_dtype: wdt,
+        num_elems,
         bias,
     })
 }
@@ -5172,37 +5175,45 @@ impl<B: BackendRunnerOps> ModelRunnerCore<B> {
                     b.record_barrier(rec);
 
                     if let Some(qn) = q_norm {
-                        let qd = n_qh * hd;
+                        let (qn_rows, qn_cols) = if qn.num_elems == (hd as usize) {
+                            (n_tokens * n_qh, hd)
+                        } else {
+                            (n_tokens, n_qh * hd)
+                        };
                         b.record_rmsnorm(
                             rec,
                             q_s,
                             b.buf_slice(&qn.weight),
                             q_s,
-                            n_tokens,
-                            qd,
+                            qn_rows,
+                            qn_cols,
                             dt,
                             qn.weight_dtype,
                             dt,
                             rms_flags,
                             self.cfg.norm_eps,
-                            qd,
+                            qn_cols,
                         )?;
                     }
                     if let Some(kn) = k_norm {
-                        let kd = n_kvh * hd;
+                        let (kn_rows, kn_cols) = if kn.num_elems == (hd as usize) {
+                            (n_tokens * n_kvh, hd)
+                        } else {
+                            (n_tokens, n_kvh * hd)
+                        };
                         b.record_rmsnorm(
                             rec,
                             k_s,
                             b.buf_slice(&kn.weight),
                             k_s,
-                            n_tokens,
-                            kd,
+                            kn_rows,
+                            kn_cols,
                             dt,
                             kn.weight_dtype,
                             dt,
                             rms_flags,
                             self.cfg.norm_eps,
-                            kd,
+                            kn_cols,
                         )?;
                     }
                     if q_norm.is_some() || k_norm.is_some() {

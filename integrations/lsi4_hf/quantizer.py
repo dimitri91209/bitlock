@@ -57,6 +57,7 @@ from transformers.quantizers.base import HfQuantizer
 from transformers.quantizers.quantizers_utils import should_convert_module
 
 from .abi import (
+    DTYPE_BF16,
     DTYPE_NVFP4,
     DTYPE_U8,
     ROLE_EMBED_OR_TIED_LM_HEAD,
@@ -1116,12 +1117,18 @@ class Lsi4HfQuantizer(HfQuantizer):
                         child.sibling_tag = (gid << 4) | slot_idx
                         child._destroy_plan()
 
-        if is_olmoe_model(model):
-            for _, mod in model.named_modules():
-                if isinstance(mod, Lsi4MoeExperts):
-                    mod.torch_stage_rne = True
-                elif isinstance(mod, Lsi4Linear) and not bool(
-                    mod.use_exact_funnel or mod.is_lm_head or mod._desc_is_funnel
+        olmoe_stage = is_olmoe_model(model)
+        for _, mod in model.named_modules():
+            if isinstance(mod, Lsi4MoeExperts) and olmoe_stage:
+                mod.torch_stage_rne = True
+            elif isinstance(mod, Lsi4Linear) and not bool(
+                mod.use_exact_funnel or mod.is_lm_head or mod._desc_is_funnel
+            ):
+                hd = mod._get_host_desc()
+                if olmoe_stage or (
+                    hd is not None
+                    and int(hd.native_dtype) == DTYPE_BF16
+                    and int(mod.in_features) > 2048
                 ):
                     mod.sibling_tag = int(mod.sibling_tag) | SIBLING_TAG_TORCH_STAGE_RNE
                     mod._destroy_plan()
