@@ -3671,6 +3671,7 @@ pub(crate) fn decode_tapered9_mag(c8: u8) -> u32 {
 
 /// Inverse post-lift tapered `9`-bit magnitude encoder (`subfmt 29`), matching Lean
 /// `encodeTapered9Mag`.
+#[cfg(test)]
 #[inline]
 pub(crate) fn encode_tapered9_mag(q: u32) -> u8 {
     if q <= 1 {
@@ -3698,6 +3699,7 @@ pub(crate) fn decode_tapered10_mag(c9: u16) -> u32 {
 
 /// Inverse post-lift tapered `10`-bit magnitude encoder (`subfmt 28`), matching Lean
 /// `encodeTapered10Mag`.
+#[cfg(test)]
 #[inline]
 pub(crate) fn encode_tapered10_mag(q: u32) -> u16 {
     if q < 256 {
@@ -3706,22 +3708,6 @@ pub(crate) fn encode_tapered10_mag(q: u32) -> u16 {
         (128 + (q >> 1)) as u16
     } else {
         (256 + (q >> 2)) as u16
-    }
-}
-
-/// Pure-integer exact round-to-nearest-even of `num / 2^shift` (`shift >= 1`).
-#[inline]
-fn rne_shr_u32(num: u32, shift: u32) -> u32 {
-    if shift >= 32 {
-        return 0;
-    }
-    let q = num >> shift;
-    let half = 1u32 << (shift - 1);
-    let rem = num & ((1u32 << shift) - 1);
-    if rem > half || (rem == half && (q & 1) == 1) {
-        q + 1
-    } else {
-        q
     }
 }
 
@@ -3748,315 +3734,6 @@ pub(crate) fn tapered_q_to_bf16_u16(q_abs: u32, sgn: u8, e_top: u8, exp_bias: i3
         let mant7 = ((q_abs << sh) & 0x7F) as u16;
         sign_bit | mant7
     }
-}
-
-/// Quantize a `64`-element `BF16` row into `subfmt 29` (`9`-bit Tapered+Carry) codes `(c8, sgn)`
-/// and row exponent `e_top` (`exp_bias = 135`, `base_step = 2^(e_top - 135)`).
-#[inline]
-fn bf16_tapered9_quantize_row64(
-    raw_row: &[u64; 64],
-) -> (u8, [u8; 64], [u8; 64], f32) {
-    let mut me = 0u8;
-    for &raw in raw_row {
-        let raw16 = (raw & 0xFFFF) as u16;
-        let exp8 = ((raw16 >> 7) & 0xFF) as u8;
-        let mant7 = (raw16 & 0x7F) as u8;
-        if exp8 != 0 || mant7 != 0 {
-            me = me.max(exp8.max(1));
-        }
-    }
-    if me == 0 {
-        return (0, [0u8; 64], [0u8; 64], 0.0f32);
-    }
-    let e_top = me.max(2);
-    let max_q = if e_top == 254 { 508u32 } else { 512u32 };
-    let mut c_lo8 = [0u8; 64];
-    let mut sgn_arr = [0u8; 64];
-    let mut z_sum: i64 = 0;
-    for j in 0..64 {
-        let raw16 = (raw_row[j] & 0xFFFF) as u16;
-        let sgn = ((raw16 >> 15) & 1) as u8;
-        let exp8 = ((raw16 >> 7) & 0xFF) as u8;
-        let mant7 = (raw16 & 0x7F) as u8;
-        if exp8 == 0 && mant7 == 0 {
-            continue;
-        }
-        let sig = if exp8 > 0 { 128u32 + (mant7 as u32) } else { mant7 as u32 };
-        let eff_exp = if exp8 > 0 { exp8 } else { 1 };
-        let de = (e_top as u32) - (eff_exp as u32);
-        let mut q = if de == 0 {
-            rne_shr_u32(sig << 1, 2) << 2
-        } else if de == 1 {
-            if sig >= 128 {
-                rne_shr_u32(sig, 1) << 1
-            } else if sig <= 1 {
-                0
-            } else {
-                sig
-            }
-        } else {
-            let sh = de - 1;
-            if sh >= 9 {
-                0
-            } else if sig < (2u32 << sh) {
-                if sig > (1u32 << sh) {
-                    2
-                } else {
-                    0
-                }
-            } else {
-                rne_shr_u32(sig, sh)
-            }
-        };
-        if q > max_q {
-            q = max_q;
-        }
-        let code = encode_tapered9_mag(q);
-        let q_dec = decode_tapered9_mag(code);
-        c_lo8[j] = code;
-        if q_dec > 0 {
-            sgn_arr[j] = sgn;
-            z_sum += if sgn != 0 { -(q_dec as i64) } else { q_dec as i64 };
-        }
-    }
-    let row_w_sum = ((z_sum as f64) * 2.0_f64.powi((e_top as i32) - 135)) as f32;
-    (e_top, c_lo8, sgn_arr, row_w_sum)
-}
-
-/// Quantize a `64`-element `BF16` row into `subfmt 28` (`10`-bit Tapered) codes `(c_lo8, c_hi1, sgn)`
-/// and row exponent `e_top` (`exp_bias = 136`, `base_step = 2^(e_top - 136)`).
-#[inline]
-fn bf16_tapered10_quantize_row64(
-    raw_row: &[u64; 64],
-) -> (u8, [u8; 64], [u8; 64], [u8; 64], f32) {
-    let mut me = 0u8;
-    for &raw in raw_row {
-        let raw16 = (raw & 0xFFFF) as u16;
-        let exp8 = ((raw16 >> 7) & 0xFF) as u8;
-        let mant7 = (raw16 & 0x7F) as u8;
-        if exp8 != 0 || mant7 != 0 {
-            me = me.max(exp8.max(1));
-        }
-    }
-    if me == 0 {
-        return (0, [0u8; 64], [0u8; 64], [0u8; 64], 0.0f32);
-    }
-    let e_top = me.max(3);
-    let mut c_lo8 = [0u8; 64];
-    let mut c_hi1 = [0u8; 64];
-    let mut sgn_arr = [0u8; 64];
-    let mut z_sum: i64 = 0;
-    for j in 0..64 {
-        let raw16 = (raw_row[j] & 0xFFFF) as u16;
-        let sgn = ((raw16 >> 15) & 1) as u8;
-        let exp8 = ((raw16 >> 7) & 0xFF) as u8;
-        let mant7 = (raw16 & 0x7F) as u8;
-        if exp8 == 0 && mant7 == 0 {
-            continue;
-        }
-        let sig = if exp8 > 0 { 128u32 + (mant7 as u32) } else { mant7 as u32 };
-        let eff_exp = if exp8 > 0 { exp8 } else { 1 };
-        let de = (e_top as u32) - (eff_exp as u32);
-        let q = if de == 0 {
-            sig << 2
-        } else if de == 1 {
-            sig << 1
-        } else if de == 2 {
-            sig
-        } else {
-            let sh = de - 2;
-            if sh >= 9 {
-                0
-            } else {
-                rne_shr_u32(sig, sh)
-            }
-        }
-        .min(1020);
-        let code = encode_tapered10_mag(q);
-        let q_dec = decode_tapered10_mag(code);
-        c_lo8[j] = (code & 0xFF) as u8;
-        c_hi1[j] = ((code >> 8) & 1) as u8;
-        if q_dec > 0 {
-            sgn_arr[j] = sgn;
-            z_sum += if sgn != 0 { -(q_dec as i64) } else { q_dec as i64 };
-        }
-    }
-    let row_w_sum = ((z_sum as f64) * 2.0_f64.powi((e_top as i32) - 136)) as f32;
-    (e_top, c_lo8, c_hi1, sgn_arr, row_w_sum)
-}
-
-/// Encode a `[16 x 64]` finite `BF16` tile into `subfmt 29` (`1,168 B`: `1,024 B va` + `128 B aux`
-/// + `16 B EXP8_16`) or `subfmt 28` (`1,296 B`: `1,024 B va` + `256 B aux` + `16 B EXP8_16`).
-fn encode_tile_bf16_tapered(raw_16: &[[u64; 64]; 16], use_tapered9: bool) -> EncodedWave32Tile {
-    let mut e_top_u8 = [0u8; 16];
-    let mut c_lo8 = [[0u8; 64]; 16];
-    let mut c_hi1 = [[0u8; 64]; 16];
-    let mut sgn = [[0u8; 64]; 16];
-    let mut row_w_sums = [0.0f32; 16];
-
-    for r in 0..16 {
-        if use_tapered9 {
-            let (et, lo, sg, ws) = bf16_tapered9_quantize_row64(&raw_16[r]);
-            e_top_u8[r] = et;
-            c_lo8[r] = lo;
-            sgn[r] = sg;
-            row_w_sums[r] = ws;
-        } else {
-            let (et, lo, hi, sg, ws) = bf16_tapered10_quantize_row64(&raw_16[r]);
-            e_top_u8[r] = et;
-            c_lo8[r] = lo;
-            c_hi1[r] = hi;
-            sgn[r] = sg;
-            row_w_sums[r] = ws;
-        }
-    }
-
-    let va_bytes = pack_va_wmma_iu8_dense_tile(&c_lo8);
-    let aux_bytes = if use_tapered9 {
-        let mut aux = vec![0u8; 128];
-        for half in 0..2usize {
-            for r in 0..16usize {
-                let lane = (half << 4) | r;
-                let mut sw = 0u32;
-                for g in 0..4usize {
-                    let base_j = g * 16 + half * 8;
-                    for jb in 0..8usize {
-                        sw |= ((sgn[r][base_j + jb] as u32) & 1) << (g * 8 + jb);
-                    }
-                }
-                aux[lane * 4..lane * 4 + 4].copy_from_slice(&sw.to_le_bytes());
-            }
-        }
-        aux
-    } else {
-        let mut aux = vec![0u8; 256];
-        for half in 0..2usize {
-            for r in 0..16usize {
-                let lane = (half << 4) | r;
-                let mut sw = 0u32;
-                let mut hw = 0u32;
-                for g in 0..4usize {
-                    let base_j = g * 16 + half * 8;
-                    for jb in 0..8usize {
-                        let bit = g * 8 + jb;
-                        sw |= ((sgn[r][base_j + jb] as u32) & 1) << bit;
-                        hw |= ((c_hi1[r][base_j + jb] as u32) & 1) << bit;
-                    }
-                }
-                aux[lane * 8..lane * 8 + 4].copy_from_slice(&sw.to_le_bytes());
-                aux[lane * 8 + 4..lane * 8 + 8].copy_from_slice(&hw.to_le_bytes());
-            }
-        }
-        aux
-    };
-
-    EncodedWave32Tile {
-        tier: TopsTierV3::T5Bf16OrFp16,
-        encoding: ENC_SWIZZLED_INT8,
-        elem_dtype: DtypeCode::I8,
-        subfmt: if use_tapered9 {
-            TILE_SUBFMT_BF16_TAPERED9
-        } else {
-            TILE_SUBFMT_BF16_TAPERED10
-        },
-        scale_fmt: TILE_SCALE_EXP8_16,
-        va_slices: 4,
-        aux_stride_64: if use_tapered9 { 2 } else { 4 },
-        h64: false,
-        va_bytes,
-        aux_bytes,
-        scale_bytes: pack_exp8_16_scales(&e_top_u8),
-        nat_csr: Vec::new(),
-        h64_csr: Vec::new(),
-        row_w_sums,
-    }
-}
-
-/// Detect whether a TCAS v3 payload contains exclusively uniform `subfmt 28` (`10`-bit Tapered)
-/// or `subfmt 29` (`9`-bit Tapered+Carry) `BF16` tiles (`0` CSR planes), returning `Some(subfmt)`.
-///
-/// Used by: `crate::packaging::checkpoint_packager::verify_safetensors_shard`.
-/// Calls: `parse_v3_payload_directory_slice`, `v3_plane_slice`, `parse_swizzled_tile_plane_header`.
-pub(crate) fn uniform_bf16_tapered_subfmt(payload: &[u8]) -> Option<u8> {
-    use crate::common::gpu_abi_layout::{parse_v3_payload_directory_slice, v3_plane_slice};
-    let (_, ents) = parse_v3_payload_directory_slice(payload).ok()?;
-    let mut found: Option<u8> = None;
-    for e in ents {
-        if (e.plane_flags & PLANE_FLAG_CSR_PATCH) != 0 {
-            return None;
-        }
-        if (e.plane_flags & PLANE_FLAG_SWIZZLED_EV_OD) != 0 {
-            let sl = v3_plane_slice(payload, e).ok()?;
-            let sh = parse_swizzled_tile_plane_header(sl).ok()?;
-            if sh.subfmt != TILE_SUBFMT_BF16_TAPERED9 && sh.subfmt != TILE_SUBFMT_BF16_TAPERED10 {
-                return None;
-            }
-            if let Some(prev) = found {
-                if prev != sh.subfmt {
-                    return None;
-                }
-            } else {
-                found = Some(sh.subfmt);
-            }
-        }
-    }
-    found
-}
-
-/// Apply the exact Lean-proved `subfmt 28` (`10`-bit) or `subfmt 29` (`9`-bit) tapered integer
-/// projection to a row-major `BF16` byte buffer (`row_count * k_cols * 2` bytes) for
-/// `bitlock verify` compact outcome-exact verification.
-///
-/// Used by: `crate::packaging::checkpoint_packager::verify_safetensors_shard` and unit tests.
-/// Calls: `bf16_tapered9_quantize_row64`, `bf16_tapered10_quantize_row64`, `decode_tapered9_mag`,
-/// `decode_tapered10_mag`, `tapered_q_to_bf16_u16`.
-pub(crate) fn project_bf16_tapered_rows_bytes(
-    orig_bf16_le: &[u8],
-    k_cols: usize,
-    subfmt: u8,
-) -> Option<Vec<u8>> {
-    if (subfmt != TILE_SUBFMT_BF16_TAPERED9 && subfmt != TILE_SUBFMT_BF16_TAPERED10)
-        || k_cols == 0
-        || (k_cols % 64) != 0
-        || (orig_bf16_le.len() % (k_cols * 2)) != 0
-    {
-        return None;
-    }
-    let num_rows = orig_bf16_le.len() / (k_cols * 2);
-    let blks = k_cols / 64;
-    let use_tapered9 = subfmt == TILE_SUBFMT_BF16_TAPERED9;
-    let mut out = vec![0u8; orig_bf16_le.len()];
-    let mut raw_row = [0u64; 64];
-    for r in 0..num_rows {
-        let row_byte_base = r * k_cols * 2;
-        for b in 0..blks {
-            let blk_byte_base = row_byte_base + b * 128;
-            for j in 0..64 {
-                let off = blk_byte_base + j * 2;
-                let u = u16::from_le_bytes([orig_bf16_le[off], orig_bf16_le[off + 1]]);
-                raw_row[j] = u as u64;
-            }
-            if use_tapered9 {
-                let (et, lo, sg, _) = bf16_tapered9_quantize_row64(&raw_row);
-                for j in 0..64 {
-                    let q_abs = decode_tapered9_mag(lo[j]);
-                    let b16 = tapered_q_to_bf16_u16(q_abs, sg[j], et, 135);
-                    let off = blk_byte_base + j * 2;
-                    out[off..off + 2].copy_from_slice(&b16.to_le_bytes());
-                }
-            } else {
-                let (et, lo, hi, sg, _) = bf16_tapered10_quantize_row64(&raw_row);
-                for j in 0..64 {
-                    let c9 = (lo[j] as u16) | (((hi[j] as u16) & 1) << 8);
-                    let q_abs = decode_tapered10_mag(c9);
-                    let b16 = tapered_q_to_bf16_u16(q_abs, sg[j], et, 136);
-                    let off = blk_byte_base + j * 2;
-                    out[off..off + 2].copy_from_slice(&b16.to_le_bytes());
-                }
-            }
-        }
-    }
-    Some(out)
 }
 
 /// Encode an `[m_rows x k_cols]` (`m_rows >= 1`, `k_cols >= 1`) matrix into `256`-byte-aligned
@@ -4103,20 +3780,6 @@ pub(crate) fn encode_v3_swizzled_wave32_grid(
         && eff_mode != AccuracyMode::StrictBitwise
         && matches!(spec.role, TensorRole::LinearWeight2D)
         && spec.num_experts <= 1;
-    let use_bf16_tapered_compact = spec.allow_bf16_tapered_compact
-        && dtype == DtypeCode::BF16
-        && !spec.bitwise_strict
-        && eff_mode == AccuracyMode::OutputReferredBH7
-        && spec.disabled_dtypes.allows_bf16()
-        && spec.disabled_dtypes.allows_int8()
-        && matches!(spec.role, TensorRole::LinearWeight2D)
-        && spec.num_experts <= 1
-        && m_rows >= 16
-        && (m_rows % 16) == 0
-        && k_cols >= 64
-        && (k_cols % 64) == 0;
-    let use_bf16_tapered9 =
-        use_bf16_tapered_compact && k_cols >= 4096 && (m_rows >= 4096 || k_cols == 4096);
     let allow_companion_preswizzle = spec.allow_companion_preswizzle
         && eff_mode != AccuracyMode::StrictBitwise
         && total_tiles >= 16
@@ -4299,19 +3962,6 @@ pub(crate) fn encode_v3_swizzled_wave32_grid(
 
         if !all_finite_tile {
             return Ok(make_full_passthrough());
-        }
-
-        if use_bf16_tapered_compact {
-            let tenc = encode_tile_bf16_tapered(&raw_16, use_bf16_tapered9);
-            slots.push(SelectedTileSlot {
-                tile_id: tile_id as u32,
-                tile_m,
-                col_blk,
-                neg_zeros: Vec::new(),
-                chosen: Some(tenc),
-                demote_alt: None,
-            });
-            continue;
         }
 
         if all_zero_tile
@@ -9464,85 +9114,33 @@ mod tests {
     }
 
     #[test]
-    fn test_bf16_tapered9_and_tapered10_encode_decode_and_projection_parity() {
-        use crate::codec::cascade_selector::{decode_tcas_v3, encode_tcas_v3};
-        use crate::codec::descriptor_types::parse_v3_payload_directory;
-        use crate::common::gpu_abi_layout::v3_plane_slice;
-
-        // Verify Lean bijection & exact BF16 bit construction across all codes.
+    fn test_bf16_tapered9_and_tapered10_bijection_and_exact_bf16_bits() {
+        // Verify Lean Primary Theorem 6 bijections & pure-integer BF16 bit construction across all codes.
         for c8 in 0u8..=255u8 {
             let q = decode_tapered9_mag(c8);
             assert!(q <= 512);
             assert_eq!(encode_tapered9_mag(q), c8);
+            for et in [2u8, 3u8, 127u8, 253u8] {
+                let b16 = tapered_q_to_bf16_u16(q, 0, et, 135);
+                let got = raw_elem_to_f64(DtypeCode::BF16, b16 as u64);
+                let exp = (q as f64) * 2.0_f64.powi((et as i32) - 135);
+                assert_eq!(got, exp, "subfmt 29 exact BF16 mismatch c8={c8} et={et}");
+            }
         }
         for c9 in 0u16..512u16 {
             let q = decode_tapered10_mag(c9);
             assert!(q <= 1020);
             assert_eq!(encode_tapered10_mag(q), c9);
-        }
-
-        // Test both subfmt 28 (M=32, K=128) and subfmt 29 (M=16, K=4096) end-to-end.
-        for (m_rows, k_cols, expected_subfmt, expected_tile_bytes) in [
-            (32usize, 128usize, TILE_SUBFMT_BF16_TAPERED10, 1296usize),
-            (16usize, 4096usize, TILE_SUBFMT_BF16_TAPERED9, 1168usize),
-        ] {
-            let mut raw = Vec::with_capacity(m_rows * k_cols * 2);
-            let mut state = 0x9E37_79B9_7F4A_7C15u64 ^ ((m_rows as u64) << 16) ^ (k_cols as u64);
-            for r in 0..m_rows {
-                for c in 0..k_cols {
-                    state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-                    let bits: u16 = if r == 0 && c < 8 {
-                        // Exercise zero, subnormals, and extreme near-max finite BF16
-                        match c {
-                            0 => 0x0000,
-                            1 => 0x8000,
-                            2 => 0x0001,
-                            3 => 0x007F,
-                            4 => 0x0080,
-                            5 => 0x3F80,
-                            6 => 0x7F7F,
-                            _ => 0xFF7F,
-                        }
-                    } else if r == 1 {
-                        0x0000 // all-zero row stays in same uniform bucket
-                    } else {
-                        let sgn = ((state >> 63) as u16) << 15;
-                        let exp = (118u16 + (((state >> 48) as u16) % 14)) << 7;
-                        let mant = ((state >> 32) as u16) & 0x7F;
-                        sgn | exp | mant
-                    };
-                    raw.extend_from_slice(&bits.to_le_bytes());
-                }
+            for et in [3u8, 4u8, 127u8, 254u8] {
+                let b16 = tapered_q_to_bf16_u16(q, 1, et, 136);
+                let got = raw_elem_to_f64(DtypeCode::BF16, b16 as u64);
+                let exp = if q == 0 {
+                    0.0
+                } else {
+                    -(q as f64) * 2.0_f64.powi((et as i32) - 136)
+                };
+                assert_eq!(got, exp, "subfmt 28 exact BF16 mismatch c9={c9} et={et}");
             }
-            let spec = TcasV3EncodeSpec {
-                native_dtype: DtypeCode::BF16,
-                activation_dtype: 2,
-                role: TensorRole::LinearWeight2D,
-                m_rows: m_rows as u32,
-                k_cols: k_cols as u32,
-                accuracy_mode: AccuracyMode::OutputReferredBH7,
-                allow_bf16_tapered_compact: true,
-                ..Default::default()
-            };
-            let enc = encode_tcas_v3(&spec, &raw).unwrap();
-            assert_eq!(uniform_bf16_tapered_subfmt(&enc.payload), Some(expected_subfmt));
-            let (_, ents) = parse_v3_payload_directory(&enc.payload).unwrap();
-            let swiz: Vec<_> = ents
-                .iter()
-                .filter(|e| (e.plane_flags & PLANE_FLAG_SWIZZLED_EV_OD) != 0)
-                .collect();
-            assert_eq!(swiz.len(), 1);
-            let sh = parse_swizzled_tile_plane_header(v3_plane_slice(&enc.payload, swiz[0]).unwrap()).unwrap();
-            assert_eq!(sh.subfmt, expected_subfmt);
-            assert_eq!(sh.va_slices, 4);
-            let tile_bytes = (sh.va_slices as usize) * 256 + (sh.aux_stride_64 as usize) * 64 + 16;
-            assert_eq!(tile_bytes, expected_tile_bytes);
-            assert!(enc.payload.len() < raw.len());
-
-            let mut dec = Vec::new();
-            decode_tcas_v3(&enc.desc, &enc.payload, &mut dec).unwrap();
-            let proj = project_bf16_tapered_rows_bytes(&raw, k_cols, expected_subfmt).unwrap();
-            assert_eq!(dec, proj, "decoded bytes must match tapered projection bit-for-bit");
         }
     }
 }

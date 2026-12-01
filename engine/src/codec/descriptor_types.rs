@@ -1189,9 +1189,6 @@ pub struct TcasV3EncodeSpec {
     pub optional_group_size: u32,
     /// Opt in (multi-tensor shard packager only) to pre-swizzle equal-tile companion-scaled `2D` projections (`subfmt 1/2/7/8`).
     pub allow_companion_preswizzle: bool,
-    /// Opt in (pure dense `BF16` LLMs in `--accuracy-mode compact` only) to emit outcome-exact
-    /// post-lift tapered integer tiles (`subfmt 28` `10`-bit `1,296 B` / `subfmt 29` `9`-bit `1,168 B`).
-    pub allow_bf16_tapered_compact: bool,
 }
 
 impl Default for TcasV3EncodeSpec {
@@ -1226,7 +1223,6 @@ impl Default for TcasV3EncodeSpec {
             optional_g_idx_bytes: None,
             optional_group_size: 0,
             allow_companion_preswizzle: false,
-            allow_bf16_tapered_compact: false,
         }
     }
 }
