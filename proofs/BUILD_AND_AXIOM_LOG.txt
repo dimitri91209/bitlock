@@ -226,6 +226,12 @@
 'LosslessSparseInt4.bf16_opt_anchor8_separated_mantissa_lane_mask_patch_exact' depends on axioms: [propext,
  Classical.choice,
  Quot.sound]
+'LosslessSparseInt4.bf16_pure_integer_full16_cascade_plane_ab_and_batched_verify_exact' depends on axioms: [propext,
+ Classical.choice,
+ Quot.sound]
+'LosslessSparseInt4.bf16_modular_cache_staged_sub31_and_pure_int_passthrough_exact' depends on axioms: [propext,
+ Classical.choice,
+ Quot.sound]
 'LosslessSparseInt4.shiftLeft_or_eq_mul_add' depends on axioms: [propext, Quot.sound]
 'LosslessSparseInt4.forall_bitvec8_of_nibbles' depends on axioms: [propext, Quot.sound]
 'LosslessSparseInt4.forall_bitvec8_of_fin' depends on axioms: [propext]
@@ -816,3 +822,12 @@
 'LosslessSparseInt4.octad_hillis_steele_excl_scan8_exact' depends on axioms: [propext, Quot.sound]
 'LosslessSparseInt4.bf16_opt_anchor8_patch_roundtrip_exact' depends on axioms: [propext, Classical.choice, Quot.sound]
 'LosslessSparseInt4.lane_mask32_rank_strict_mono' depends on axioms: [propext, Quot.sound]
+'LosslessSparseInt4.bf16_int_peel_roundtrip_and_qa_bounds' depends on axioms: [propext, Classical.choice, Quot.sound]
+'LosslessSparseInt4.two_limb_int8_uint8_dot_exact' depends on axioms: [propext, Classical.choice, Quot.sound]
+'LosslessSparseInt4.bf16_int_peel_sub31_patch_word_bijection' depends on axioms: [propext, Classical.choice, Quot.sound]
+'LosslessSparseInt4.bf16_int_peel_two_stage_cache_split_and_n_chunk_exact' depends on axioms: [propext,
+ Classical.choice,
+ Quot.sound]
+'LosslessSparseInt4.raw_passthrough_bf16_fp16_pure_int_sticky_i64_bounds_and_i32_refutation' depends on axioms: [propext,
+ Classical.choice,
+ Quot.sound]

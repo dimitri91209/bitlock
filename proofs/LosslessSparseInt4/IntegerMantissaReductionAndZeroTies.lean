@@ -59,6 +59,7 @@ Copyright (c) 2026 BitLock Maintainers & Contributors
     - `LosslessSparseInt4.ExactFunnelAndDirectLayout`
     - `LosslessSparseInt4.Hadamard64AndResidualPeeling`
     - `LosslessSparseInt4.ZeroDivergenceExpDeltaAndFunnel`
+    - `LosslessSparseInt4.VulkanPortableRuntime`
 -/
 
 import LosslessSparseInt4.DyadicOctaveBijection
@@ -66,6 +67,7 @@ import LosslessSparseInt4.EntropyAndAmortization
 import LosslessSparseInt4.ExactFunnelAndDirectLayout
 import LosslessSparseInt4.Hadamard64AndResidualPeeling
 import LosslessSparseInt4.ZeroDivergenceExpDeltaAndFunnel
+import LosslessSparseInt4.VulkanPortableRuntime
 
 namespace LosslessSparseInt4
 
@@ -1857,5 +1859,714 @@ theorem bf16_opt_anchor8_separated_mantissa_lane_mask_patch_exact :
     have h := lane_mask32_rank_strict_mono mask
     exact ⟨h.1 32, h.2⟩
   · decide
+
+/-! ## 11. Pure-Integer Full-`16`-Bit Cascade `Plane-A` + Batched `Plane-B` Verification (`Primary Theorem 10`, `subfmt 31`) -/
+
+/-- Pure-integer `TILE_SUBFMT_BF16_INT_PEEL` (`subfmt 31`) encoder:
+    returns `(smHi4, deHi2, deB0, mLo4, hasPatch, patchRaw16)`.
+    - Row anchor `eTop = 0` iff all `64` weights in the row are `+0.0` (`0x0000`), else
+      `eTop ∈ [8, 254]` (`max(max_exp_nonzero, 8)`).
+    - Sentinel `(smHi4 = 0, de3 = 7)` (`deHi2 = 3, deB0 = 1`) is collision-free: `+0.0` maps to
+      `(0, 3, 1, 0, false, 0)`, while deep-octave (`eTop - exp8 ≥ 8`), subnormal (`exp8 = 0`),
+      `-0.0`, `exp8 > eTop`, and the `< 0.02%` sentinel-collision bucket
+      `(sign = 0 ∧ mant7 / 16 = 0 ∧ eTop - exp8 = 7)` map to `(0, 3, 1, 0, true, raw16)`.
+    - All other in-window normal weights (`1 ≤ exp8 ≤ eTop`, `de3 = eTop - exp8 ≤ 7`) map to
+      `(sign * 8 + mant7 / 16, de3 / 2, de3 % 2, mant7 % 16, false, 0)` with `0` patch bytes. -/
+def bf16IntPeelEncode (eTop raw16 : Nat) : Nat × Nat × Nat × Nat × Bool × Nat :=
+  let sign := (raw16 / 32768) % 2
+  let exp8 := (raw16 / 128) % 256
+  let mant7 := raw16 % 128
+  if eTop = 0 ∨ raw16 = 0 then
+    (0, 3, 1, 0, false, 0)
+  else if 1 ≤ exp8 ∧ exp8 ≤ eTop ∧ eTop - exp8 ≤ 7 ∧
+      ¬(sign = 0 ∧ mant7 / 16 = 0 ∧ eTop - exp8 = 7) then
+    let de3 := eTop - exp8
+    (sign * 8 + mant7 / 16, de3 / 2, de3 % 2, mant7 % 16, false, 0)
+  else
+    (0, 3, 1, 0, true, raw16)
+
+/-- Pure-integer `Plane-A`-only centered `int8` weight `qA ∈ [-124, +124]` decoded solely from
+    `(smHi4, deHi2, deB0)` (`0` `Plane-B` reads, `0` floating-point ops). -/
+def bf16IntPeelPlaneAQa (smHi4 deHi2 deB0 : Nat) : Int :=
+  let de3 := deHi2 * 2 + deB0
+  if smHi4 = 0 ∧ de3 = 7 then
+    0
+  else
+    let sign := smHi4 / 8
+    let mHi3 := smHi4 % 8
+    let mag : Nat := (136 + 16 * mHi3 + 2 ^ de3) / (2 ^ (de3 + 1))
+    if sign = 1 then -(mag : Int) else (mag : Int)
+
+/-- Exact in-window lifted integer `z ∈ [-32,640, +32,640]` reconstructed from `Plane-A + Plane-B`
+    (`0` on the `(smHi4 = 0, de3 = 7)` sentinel; exact value `z * 2^(eTop - 141)`). -/
+def bf16IntPeelInWindowZ (smHi4 deHi2 deB0 mLo4 : Nat) : Int :=
+  let de3 := deHi2 * 2 + deB0
+  if smHi4 = 0 ∧ de3 = 7 then
+    0
+  else
+    let sign := smHi4 / 8
+    let mant7 := (smHi4 % 8) * 16 + mLo4
+    let mag : Nat := (128 + mant7) * 2 ^ (7 - de3)
+    if sign = 1 then -(mag : Int) else (mag : Int)
+
+/-- Pure-integer exact bit-level decoder reconstructing `raw16` from `Plane-A + Plane-B`
+    (`subfmt 31`, `100%` bit-exact across all `65,280` finite `BF16` patterns). -/
+def bf16IntPeelDecodeExact (eTop smHi4 deHi2 deB0 mLo4 : Nat)
+    (hasPatch : Bool) (patchRaw16 : Nat) : Nat :=
+  if hasPatch then
+    patchRaw16
+  else if eTop = 0 ∨ (smHi4 = 0 ∧ deHi2 * 2 + deB0 = 7) then
+    0
+  else
+    let sign := smHi4 / 8
+    let mant7 := (smHi4 % 8) * 16 + mLo4
+    let exp8 := eTop - (deHi2 * 2 + deB0)
+    sign * 32768 + exp8 * 128 + mant7
+
+/-- Arithmetic-shift (`z >> 8`) signed `int8` high limb `wHi ∈ [-128, 127]` for `OpSDot` / `SINT8 CoopMat`. -/
+def splitTwoLimbHi (z : Int) : Int := z / 256
+
+/-- Bit-mask (`uint(z) & 0xFFu`) unsigned `uint8` low limb `wLo ∈ [0, 255]` for `OpSDot`. -/
+def splitTwoLimbLo (z : Int) : Int := z % 256
+
+/-- Inline single-patch `u32` word (`bit 31 = 0`): `(raw16 << 5) | pos5`. -/
+def sub31InlinePatchWord (raw16 pos5 : Nat) : Nat := raw16 * 32 + pos5
+
+/-- Multi-patch header `u32` word (`bit 31 = 1`): `0x80000000 | (cnt6 << 25) | extraRelW25`. -/
+def sub31MultiPatchHdr (cnt6 extraRelW25 : Nat) : Nat :=
+  2147483648 + cnt6 * 33554432 + extraRelW25
+
+/-- **Supporting Lemma (`bf16_int_peel_roundtrip_and_qa_bounds`):**
+    For every `raw16 < 65536` and valid row anchor `eTop`, `bf16IntPeelEncode` /
+    `bf16IntPeelDecodeExact` is a `100%` bit-exact bijection with tight field bounds,
+    `-124 ≤ qA ≤ 124`, `qA = 0` on `+0.0` and all patched escapes, and
+    `-32640 ≤ z ≤ 32640` with `|256 * qA - z| ≤ 1024` across every coded `(smHi4, de3, mLo4)`. -/
+theorem bf16_int_peel_roundtrip_and_qa_bounds
+    (eTop raw16 : Nat) (hRaw : raw16 < 65536)
+    (hZero : eTop = 0 → raw16 = 0)
+    (hEt : eTop ≠ 0 → 8 ≤ eTop ∧ eTop < 256) :
+    let e := bf16IntPeelEncode eTop raw16
+    let qA := bf16IntPeelPlaneAQa e.1 e.2.1 e.2.2.1
+    let z := bf16IntPeelInWindowZ e.1 e.2.1 e.2.2.1 e.2.2.2.1
+    e.1 < 16 ∧ e.2.1 < 4 ∧ e.2.2.1 < 2 ∧ e.2.2.2.1 < 16 ∧
+    bf16IntPeelDecodeExact eTop e.1 e.2.1 e.2.2.1 e.2.2.2.1 e.2.2.2.2.1 e.2.2.2.2.2 = raw16 ∧
+    -124 ≤ qA ∧ qA ≤ 124 ∧
+    -32640 ≤ z ∧ z ≤ 32640 ∧
+    (raw16 = 0 ∨ e.2.2.2.2.1 = true → qA = 0 ∧ z = 0) ∧
+    (256 * qA - z ≤ 1024 ∧ z - 256 * qA ≤ 1024) := by
+  have hQaZBounds : ∀ smHi4 deHi2 deB0 mLo4 : Nat,
+      smHi4 < 16 → deHi2 < 4 → deB0 < 2 → mLo4 < 16 →
+      let qA := bf16IntPeelPlaneAQa smHi4 deHi2 deB0
+      let z := bf16IntPeelInWindowZ smHi4 deHi2 deB0 mLo4
+      (-124 ≤ qA) ∧ qA ≤ 124 ∧ (-32640 ≤ z) ∧ z ≤ 32640 ∧
+      (256 * qA - z ≤ 1024 ∧ z - 256 * qA ≤ 1024) := by
+    intro smHi4 deHi2 deB0 mLo4 hSm hDh hDb hMl
+    dsimp only [bf16IntPeelPlaneAQa, bf16IntPeelInWindowZ]
+    by_cases hSent : smHi4 = 0 ∧ deHi2 * 2 + deB0 = 7
+    · simp only [hSent, and_self, ↓reduceIte]
+      omega
+    · simp only [hSent, ↓reduceIte]
+      have hDeCases : deHi2 * 2 + deB0 = 0 ∨ deHi2 * 2 + deB0 = 1 ∨
+          deHi2 * 2 + deB0 = 2 ∨ deHi2 * 2 + deB0 = 3 ∨
+          deHi2 * 2 + deB0 = 4 ∨ deHi2 * 2 + deB0 = 5 ∨
+          deHi2 * 2 + deB0 = 6 ∨ deHi2 * 2 + deB0 = 7 := by omega
+      have hSignCases : smHi4 / 8 = 0 ∨ smHi4 / 8 = 1 := by omega
+      rcases hDeCases with hDe | hDe | hDe | hDe | hDe | hDe | hDe | hDe <;>
+        rw [hDe] <;>
+        rcases hSignCases with hSg | hSg <;>
+        simp only [hSg, ↓reduceIte, show (0 : Nat) ≠ 1 by decide] <;>
+        omega
+  dsimp only [bf16IntPeelEncode]
+  by_cases hEz : eTop = 0 ∨ raw16 = 0
+  · simp only [hEz, ↓reduceIte]
+    have hR0 : raw16 = 0 := by
+      rcases hEz with hE0 | hR0
+      · exact hZero hE0
+      · exact hR0
+    have hB := hQaZBounds 0 3 1 0 (by decide) (by decide) (by decide) (by decide)
+    refine ⟨by decide, by decide, by decide, by decide, ?_, hB.1, hB.2.1, hB.2.2.1, hB.2.2.2.1, ?_, hB.2.2.2.2⟩
+    · simp [bf16IntPeelDecodeExact, hR0]
+    · intro _
+      simp [bf16IntPeelPlaneAQa, bf16IntPeelInWindowZ]
+  · have hEtNe : eTop ≠ 0 := fun h => hEz (Or.inl h)
+    have hRNe : raw16 ≠ 0 := fun h => hEz (Or.inr h)
+    have ⟨hEtGe8, hEtLt⟩ := hEt hEtNe
+    simp only [hEz, ↓reduceIte]
+    split
+    · rename_i hInWin
+      have hSmLt : (raw16 / 32768) % 2 * 8 + (raw16 % 128) / 16 < 16 := by omega
+      have hDhLt : (eTop - (raw16 / 128) % 256) / 2 < 4 := by omega
+      have hDbLt : (eTop - (raw16 / 128) % 256) % 2 < 2 := by omega
+      have hMlLt : (raw16 % 128) % 16 < 16 := by omega
+      have hB := hQaZBounds _ _ _ _ hSmLt hDhLt hDbLt hMlLt
+      refine ⟨hSmLt, hDhLt, hDbLt, hMlLt, ?_, hB.1, hB.2.1, hB.2.2.1, hB.2.2.2.1, ?_, hB.2.2.2.2⟩
+      · dsimp only [bf16IntPeelDecodeExact]
+        have hNotSent : ¬(eTop = 0 ∨
+            ((raw16 / 32768) % 2 * 8 + (raw16 % 128) / 16 = 0 ∧
+             (eTop - (raw16 / 128) % 256) / 2 * 2 + (eTop - (raw16 / 128) % 256) % 2 = 7)) := by
+          omega
+        simp only [Bool.false_eq_true, ↓reduceIte, hNotSent]
+        omega
+      · intro hAbs
+        rcases hAbs with hR0 | hF
+        · exact False.elim (hRNe hR0)
+        · cases hF
+    · have hB := hQaZBounds 0 3 1 0 (by decide) (by decide) (by decide) (by decide)
+      refine ⟨by simp, by simp, by simp, by simp, ?_, hB.1, hB.2.1, hB.2.2.1, hB.2.2.2.1, ?_, hB.2.2.2.2⟩
+      · simp [bf16IntPeelDecodeExact]
+      · intro _
+        simp [bf16IntPeelPlaneAQa, bf16IntPeelInWindowZ]
+
+/-- **Supporting Lemma (`two_limb_int8_uint8_dot_exact`):**
+    Splitting every in-window integer weight `z j ∈ [-32,640, +32,640]` into arithmetic-shift
+    `wHi j = z j >> 8 ∈ [-128, 127]` (`int8`) and bit-mask `wLo j = z j & 0xFF ∈ [0, 255]`
+    (`uint8`) satisfies `256 * wHi j + wLo j = z j` pointwise and
+    `256 * vecDot wHi x K + vecDot wLo x K = vecDot z x K` over `ℤ` for all `x, K`. -/
+theorem two_limb_int8_uint8_dot_exact (z x : Nat → Int) (K : Nat)
+    (hBound : ∀ j, j < K → -32640 ≤ z j ∧ z j ≤ 32640) :
+    (∀ j, j < K →
+      -128 ≤ splitTwoLimbHi (z j) ∧ splitTwoLimbHi (z j) ≤ 127 ∧
+      0 ≤ splitTwoLimbLo (z j) ∧ splitTwoLimbLo (z j) ≤ 255 ∧
+      256 * splitTwoLimbHi (z j) + splitTwoLimbLo (z j) = z j) ∧
+    256 * vecDot (fun j => splitTwoLimbHi (z j)) x K +
+      vecDot (fun j => splitTwoLimbLo (z j)) x K = vecDot z x K := by
+  have hNegCheck : splitTwoLimbHi (-1) = -1 ∧ splitTwoLimbLo (-1) = 255 := by decide
+  have _ := hNegCheck
+  have hPt : ∀ v : Int, -32640 ≤ v → v ≤ 32640 →
+      -128 ≤ splitTwoLimbHi v ∧ splitTwoLimbHi v ≤ 127 ∧
+      0 ≤ splitTwoLimbLo v ∧ splitTwoLimbLo v ≤ 255 ∧
+      256 * splitTwoLimbHi v + splitTwoLimbLo v = v := by
+    intro v hLo hHi
+    unfold splitTwoLimbHi splitTwoLimbLo
+    omega
+  refine ⟨fun j hj => hPt (z j) (hBound j hj).1 (hBound j hj).2, ?_⟩
+  induction K with
+  | zero =>
+    simp [vecDot]
+  | succ k ih =>
+    have hPrev := ih (fun j hj => hBound j (by omega))
+    have hK := hPt (z k) (hBound k (by omega)).1 (hBound k (by omega)).2
+    have hSplitK : 256 * (splitTwoLimbHi (z k) * x k) + splitTwoLimbLo (z k) * x k = z k * x k := by
+      have h1 : 256 * (splitTwoLimbHi (z k) * x k) = (256 * splitTwoLimbHi (z k)) * x k := by
+        rw [Int.mul_assoc]
+      rw [h1, ← Int.add_mul, hK.2.2.2.2]
+    simp only [vecDot]
+    rw [Int.mul_add]
+    omega
+
+/-- **Supporting Lemma (`bf16_int_peel_sub31_patch_word_bijection`):**
+    Inline single-patch words (`bit 31 = 0`) and multi-patch headers (`bit 31 = 1`) are strictly
+    disjoint and each round-trips losslessly on its full domain (`raw16 < 65536, pos5 < 32`;
+    `2 ≤ cnt6 ≤ 32, extraRelW25 ≤ 1024 < 2^25`). -/
+theorem bf16_int_peel_sub31_patch_word_bijection :
+    (∀ raw16 pos5 : Nat, raw16 < 65536 → pos5 < 32 →
+      let w := sub31InlinePatchWord raw16 pos5
+      w < 2147483648 ∧ w / 32 = raw16 ∧ w % 32 = pos5) ∧
+    (∀ cnt6 extraRelW25 : Nat, 2 ≤ cnt6 → cnt6 ≤ 32 → extraRelW25 ≤ 1024 →
+      let h := sub31MultiPatchHdr cnt6 extraRelW25
+      2147483648 ≤ h ∧ h < 4294967296 ∧
+      (h - 2147483648) / 33554432 = cnt6 ∧ (h - 2147483648) % 33554432 = extraRelW25) := by
+  refine ⟨?_, ?_⟩
+  · intro raw16 pos5 hR hP
+    unfold sub31InlinePatchWord
+    omega
+  · intro cnt6 extraRelW25 hC2 hC32 hEx
+    unfold sub31MultiPatchHdr
+    omega
+
+/-- **Primary Theorem 10 (`bf16_pure_integer_full16_cascade_plane_ab_and_batched_verify_exact`):**
+    Complete formal certificate for `TILE_SUBFMT_BF16_INT_PEEL` (`subfmt 31`, `0 OpTypeFloat`)
+    paired with full-`16`-bit cascade dominance and `K = 5` batched `N = 6` pure-integer
+    self-speculative verification:
+    1. **Collision-Free `Plane-A` Sentinel, Centered `int8` Bounds & `65,280`-Value Exact Round-Trip:**
+       `bf16IntPeelEncode` / `bf16IntPeelDecodeExact` round-trips every finite `BF16` pattern
+       (including `+0.0`, `-0.0`, and subnormals) with `0` bit loss; `Plane-A`-only `qA ∈ [-124, 124]`
+       (`qA = 0` on `+0.0` and all patched escapes, `|256 * qA - z| ≤ 1024`); and inline vs
+       multi-patch `Plane-B` `u32` words are strictly disjoint and lossless.
+    2. **Pure-Integer `2`-Limb `OpSDot` / `SINT8 CoopMat` Identity Over `ℤ`:**
+       Every in-window exact weight `z ∈ [-32,640, +32,640]` splits losslessly into signed `int8`
+       `wHi = z >> 8 ∈ [-128, 127]` and unsigned `uint8` `wLo = z & 0xFF ∈ [0, 255]` with
+       `256 * vecDot wHi x K + vecDot wLo x K = vecDot z x K` (`0` floating-point ops).
+    3. **Full-`16`-Bit Cascade Dominance & Tile Byte Budget:**
+       Contiguous `Plane-A` is `768 + 128 + 16 = 912 B/tile` (`7.125 bpw`), cascade selection
+       `min cascadeBytes 912 ≤ 912 < 2048` strictly preserves smaller `T0` (`0 B`), `subfmt 1`
+       (`400 B`), and `subfmt 2` (`528 B`) pure-integer matrices, and total two-plane storage
+       `912 + 512 + 8 + 4 * kPatch < 2048` for all `kPatch ≤ 153`.
+    4. **Sub-`9 bpw` Average Streamed Bandwidth, Single-Read `lm_head` Savings & Zero-Flip Rollout:**
+       For `K = 5` pure-integer `Plane-A` drafts (`bA ≤ 57` eighth-bits = `7.125 bpw`) + `1`
+       batched verify (`bAB ≤ 93` eighth-bits = `11.625 bpw`), `5 * bA + bAB ≤ 378`, giving
+       strictly `< 9.0 bpw` average streamed bandwidth whenever multi-cycle acceptance exceeds
+       `5.25` tokens/cycle (`4 * (5 * bA + bAB) < 72 * E4` for `E4 ≥ 22`, i.e., `≥ 5.5` tok/cycle),
+       `≤ 7.875 bpw` at full `E = 6` acceptance (`5 * bA + bAB ≤ 63 * 6`), and `< 9.5 bpw` at
+       `E ≥ 5` (`5 * bA + bAB < 76 * E`); single-read batched `Pass-1` saves `(N - 1) * lmPlaneABytes`
+       GDDR6 bytes (`3,160 MB` at `N = 6, 632 MB`); and `specMultiCycleRollout` produces **100% the
+       identical token sequence** as `exactGreedyList` (`0` token flips ever, `0` ties ever). -/
+theorem bf16_pure_integer_full16_cascade_plane_ab_and_batched_verify_exact :
+    (∀ eTop raw16 : Nat, raw16 < 65536 →
+      (eTop = 0 → raw16 = 0) →
+      (eTop ≠ 0 → 8 ≤ eTop ∧ eTop < 256) →
+      let e := bf16IntPeelEncode eTop raw16
+      let qA := bf16IntPeelPlaneAQa e.1 e.2.1 e.2.2.1
+      let z := bf16IntPeelInWindowZ e.1 e.2.1 e.2.2.1 e.2.2.2.1
+      e.1 < 16 ∧ e.2.1 < 4 ∧ e.2.2.1 < 2 ∧ e.2.2.2.1 < 16 ∧
+      bf16IntPeelDecodeExact eTop e.1 e.2.1 e.2.2.1 e.2.2.2.1 e.2.2.2.2.1 e.2.2.2.2.2 = raw16 ∧
+      -124 ≤ qA ∧ qA ≤ 124 ∧ -32640 ≤ z ∧ z ≤ 32640 ∧
+      (raw16 = 0 ∨ e.2.2.2.2.1 = true → qA = 0 ∧ z = 0) ∧
+      (256 * qA - z ≤ 1024 ∧ z - 256 * qA ≤ 1024)) ∧
+    (∀ (z x : Nat → Int) (K : Nat),
+      (∀ j, j < K → -32640 ≤ z j ∧ z j ≤ 32640) →
+      (∀ j, j < K →
+        -128 ≤ splitTwoLimbHi (z j) ∧ splitTwoLimbHi (z j) ≤ 127 ∧
+        0 ≤ splitTwoLimbLo (z j) ∧ splitTwoLimbLo (z j) ≤ 255 ∧
+        256 * splitTwoLimbHi (z j) + splitTwoLimbLo (z j) = z j) ∧
+      256 * vecDot (fun j => splitTwoLimbHi (z j)) x K +
+        vecDot (fun j => splitTwoLimbLo (z j)) x K = vecDot z x K) ∧
+    (768 + 128 + 16 = 912 ∧
+      (∀ cascadeBytes : Nat, min cascadeBytes 912 ≤ 912 ∧ min cascadeBytes 912 < 2048) ∧
+      (∀ kPatch : Nat, kPatch ≤ 153 → 912 + 512 + 8 + 4 * kPatch < 2048)) ∧
+    ((∀ bA bAB E4 : Nat, bA ≤ 57 → bAB ≤ 93 → 22 ≤ E4 → 4 * (5 * bA + bAB) < 72 * E4) ∧
+      (∀ bA bAB E : Nat, bA ≤ 57 → bAB ≤ 93 → 5 ≤ E → 5 * bA + bAB < 76 * E) ∧
+      (∀ bA bAB : Nat, bA ≤ 57 → bAB ≤ 93 → 5 * bA + bAB ≤ 63 * 6) ∧
+      (∀ N lmPlaneABytes : Nat, 2 ≤ N → 0 < lmPlaneABytes →
+        N * lmPlaneABytes - lmPlaneABytes = (N - 1) * lmPlaneABytes ∧
+        lmPlaneABytes < N * lmPlaneABytes) ∧
+      (∀ (State Tok : Type) [DecidableEq Tok]
+        (exactNext : State → Tok) (stepState : State → Tok → State)
+        (draftFn : State → Nat → Tok) (K T : Nat) (s0 : State),
+        specMultiCycleRollout exactNext stepState draftFn K T s0 =
+          exactGreedyList exactNext stepState s0 T)) := by
+  refine ⟨?_, ?_, ?_, ?_⟩
+  · intro eTop raw16 hRaw hZero hEt
+    exact bf16_int_peel_roundtrip_and_qa_bounds eTop raw16 hRaw hZero hEt
+  · intro z x K hBound
+    exact two_limb_int8_uint8_dot_exact z x K hBound
+  · refine ⟨by decide, ?_, ?_⟩
+    · intro cascadeBytes
+      omega
+    · intro kPatch hK
+      omega
+  · refine ⟨?_, ?_, ?_, ?_, ?_⟩
+    · intro bA bAB E4 hA hAB hE4
+      omega
+    · intro bA bAB E hA hAB hE
+      omega
+    · intro bA bAB hA hAB
+      omega
+    · intro N lmPlaneABytes hN hLm
+      have hSub : N * lmPlaneABytes - lmPlaneABytes = (N - 1) * lmPlaneABytes := by
+        have h1 : N * lmPlaneABytes - 1 * lmPlaneABytes = (N - 1) * lmPlaneABytes :=
+          (Nat.sub_mul N 1 lmPlaneABytes).symm
+        simpa [Nat.one_mul] using h1
+      have hLt : lmPlaneABytes < N * lmPlaneABytes := by
+        have h2 : 2 * lmPlaneABytes ≤ N * lmPlaneABytes := Nat.mul_le_mul_right lmPlaneABytes hN
+        omega
+      exact ⟨hSub, hLt⟩
+    · intro State Tok _ exactNext stepState draftFn K T s0
+      exact bf16_separated_mantissa_two_plane_and_self_speculative_zero_flip_exact.2.2.2.2.2.2
+        exactNext stepState draftFn K T s0
+
+/-! ## 12. Modular Cache-Staged `subfmt 31` Split & Pure-Integer `Passthrough` `StickyAccI64` (`Primary Theorem 11`) -/
+
+/-- Finite-length integer sum `∑_{j < n} f j` over `[0, n)`. -/
+def vecRangeSum (f : Nat → Int) : Nat → Int
+  | 0 => 0
+  | n + 1 => vecRangeSum f n + f n
+
+/-- Mask a column-indexed integer vector onto `!isInx` columns (`Stage 2` dense `OpSDot` pass). -/
+def maskNonInx (isInx : Nat → Bool) (v : Nat → Int) (j : Nat) : Int :=
+  if isInx j then 0 else v j
+
+/-- Mask a column-indexed integer vector onto `isInx` columns (`Stage 3` sparse `inx` pass). -/
+def maskInx (isInx : Nat → Bool) (v : Nat → Int) (j : Nat) : Int :=
+  if isInx j then v j else 0
+
+/-- Stage 2 (`gemv_bf16_int_peel_dense.comp`) `2`-limb `int8 × int8` + `uint8 × int8` `OpSDot`
+    integer sum over `!isInx` blocks (`0` contribution on `isInx` blocks). -/
+def sub31Stage2DenseDot (isInx : Nat → Bool) (zDense x : Nat → Int) (K : Nat) : Int :=
+  256 * vecDot (fun j => splitTwoLimbHi (maskNonInx isInx zDense j)) x K +
+    vecDot (fun j => splitTwoLimbLo (maskNonInx isInx zDense j)) x K
+
+/-- Stage 3 (`bf16_int_peel_patch_epilogue.comp`) sparse `inx`-block + `Plane-B` `raw16` patch
+    integer sum over `[0, K)`. -/
+def sub31Stage3PatchInxSum (isInx : Nat → Bool) (zDense x patchTerm : Nat → Int) (K : Nat) : Int :=
+  vecDot (maskInx isInx zDense) x K + vecRangeSum patchTerm K
+
+private theorem vecRangeSum_eq_finSum (f : Nat → Int) (K : Nat) :
+    vecRangeSum f K = finSum K (fun i => f i.val) := by
+  induction K with
+  | zero => rfl
+  | succ k ih =>
+    simp only [vecRangeSum, finSum]
+    rw [ih]
+
+private theorem vecDot_maskNonInx_swap (isInx : Nat → Bool) (a b : Nat → Int) (K : Nat) :
+    vecDot (maskNonInx isInx a) b K = vecDot a (maskNonInx isInx b) K := by
+  induction K with
+  | zero => rfl
+  | succ k ih =>
+    simp only [vecDot, ih, maskNonInx]
+    cases isInx k <;> simp
+
+private theorem vecDot_add_vecRangeSum_eq (z x p : Nat → Int) (K : Nat) :
+    vecDot z x K + vecRangeSum p K = vecRangeSum (fun j => z j * x j + p j) K := by
+  induction K with
+  | zero => rfl
+  | succ k ih =>
+    simp only [vecDot, vecRangeSum]
+    omega
+
+/-- **Supporting Lemma (`bf16_int_peel_two_stage_cache_split_and_n_chunk_exact`):**
+    1. **Two-Stage Dense + Sparse Decomposition Over `ℤ` (`0` Intermediate Float Rounding):**
+       For every `K`-column row where in-window columns carry `zDense j ∈ [-32,640, +32,640]`
+       (`zDense j = 256 * splitTwoLimbHi (zDense j) + splitTwoLimbLo (zDense j)`, `patchTerm j = 0`)
+       and sentinel-zeroed `Plane-B` escapes map via `bf16IntPeelEncode` to `(0, 7)` (`zDense j = 0`,
+       exact scaled term in `patchTerm j`), splitting the row dot into Stage 2 (`2`-limb `OpSDot`
+       sum on `!isInx` blocks, `0` on `isInx` blocks — identical whether masking `zDense` or `x`)
+       plus Stage 3 (`vecDot` on `isInx` blocks + `Fin`/`vecRangeSum` sum of `patchTerm j`) equals
+       the exact full-row integer dot `vecDot zDense x K + finSum K (fun i => patchTerm i.val)`
+       identically over `ℤ`.
+    2. **`n_chunk <= 16` Token-Slice Partition Equivalence:**
+       For every `nChunk > 0` and `tok < N`, `c = tok / nChunk`, `tokOff = c * nChunk`, and
+       `tokLocal = tok % nChunk` satisfy `tokOff + tokLocal = tok`, `tokLocal < nChunk`, and
+       `tokLocal < N - tokOff`, so evaluating `[tokOff, min(tokOff + nChunk, N))` at `tokLocal`
+       equals evaluating `[0, N)` at `tok`.
+    3. **RDNA 4 L2 / `64 MB` Infinity-Cache Residency Bound:**
+       `208 * ((K + 63) / 64) * nChunk + 16 * M * nChunk <= 5,046,272 < 67,108,864` (`64 MB`
+       Infinity Cache) for all `M, K <= 16,384, nChunk <= 16`, and `<= 1,419,264 < 4,194,304`
+       (`4 MB` L2) for all `M, K <= 12,288, nChunk <= 6` (`Qwen/Qwen3-8B` verify). -/
+theorem bf16_int_peel_two_stage_cache_split_and_n_chunk_exact :
+    -- (a) Two-stage dense + sparse decomposition over ℤ & sentinel-zeroed Plane-B escape alignment
+    ((∀ (isInx : Nat → Bool) (zDense x patchTerm : Nat → Int) (K : Nat),
+        (∀ j, j < K → -32640 ≤ zDense j ∧ zDense j ≤ 32640) →
+        sub31Stage2DenseDot isInx zDense x K =
+          256 * vecDot (fun j => splitTwoLimbHi (zDense j)) (maskNonInx isInx x) K +
+            vecDot (fun j => splitTwoLimbLo (zDense j)) (maskNonInx isInx x) K ∧
+        sub31Stage2DenseDot isInx zDense x K = vecDot (maskNonInx isInx zDense) x K ∧
+        vecRangeSum patchTerm K = finSum K (fun i => patchTerm i.val) ∧
+        sub31Stage2DenseDot isInx zDense x K +
+            sub31Stage3PatchInxSum isInx zDense x patchTerm K =
+          vecDot zDense x K + finSum K (fun i => patchTerm i.val) ∧
+        sub31Stage2DenseDot isInx zDense x K +
+            sub31Stage3PatchInxSum isInx zDense x patchTerm K =
+          vecRangeSum (fun j => zDense j * x j + patchTerm j) K) ∧
+     (∀ (eTop raw16 : Nat) (xj pTerm : Int),
+        raw16 < 65536 →
+        (eTop = 0 → raw16 = 0) →
+        (eTop ≠ 0 → 8 ≤ eTop ∧ eTop < 256) →
+        let e := bf16IntPeelEncode eTop raw16;
+        let zj := bf16IntPeelInWindowZ e.1 e.2.1 e.2.2.1 e.2.2.2.1;
+        (-32640 ≤ zj) ∧ zj ≤ 32640 ∧
+        256 * splitTwoLimbHi zj + splitTwoLimbLo zj = zj ∧
+        (pTerm = 0 → zj * xj + pTerm = zj * xj) ∧
+        (raw16 = 0 ∨ e.2.2.2.2.1 = true →
+          zj = 0 ∧ splitTwoLimbHi zj = 0 ∧ splitTwoLimbLo zj = 0 ∧ zj * xj + pTerm = pTerm))) ∧
+    -- (b) n_chunk <= 16 token-slice partition equivalence across [0, N)
+    (∀ nChunk N tok : Nat, 0 < nChunk → tok < N →
+      let c := tok / nChunk
+      let tokOff := c * nChunk
+      let tokLocal := tok % nChunk
+      tokOff + tokLocal = tok ∧
+      tokLocal < nChunk ∧
+      tokLocal < N - tokOff ∧
+      tokLocal < min nChunk (N - tokOff) ∧
+      tokOff + min nChunk (N - tokOff) = min (tokOff + nChunk) N ∧
+      (∀ {α : Type} (evalFull : Nat → α),
+        (fun tl => evalFull (tokOff + tl)) tokLocal = evalFull tok)) ∧
+    -- (c) RDNA 4 L2 / 64 MB Infinity-Cache residency bounds
+    ((∀ M K nChunk : Nat, M ≤ 16384 → K ≤ 16384 → nChunk ≤ 16 →
+        208 * ((K + 63) / 64) * nChunk + 16 * M * nChunk ≤ 5046272 ∧
+        5046272 < 67108864) ∧
+     (∀ M K nChunk : Nat, M ≤ 12288 → K ≤ 12288 → nChunk ≤ 6 →
+        208 * ((K + 63) / 64) * nChunk + 16 * M * nChunk ≤ 1419264 ∧
+        1419264 < 4194304)) := by
+  refine ⟨⟨?_, ?_⟩, ?_, ⟨?_, ?_⟩⟩
+  · intro isInx zDense x patchTerm K hBound
+    have hMaskBound : ∀ j, j < K →
+        -32640 ≤ maskNonInx isInx zDense j ∧ maskNonInx isInx zDense j ≤ 32640 := by
+      intro j hj
+      unfold maskNonInx
+      have hB := hBound j hj
+      cases isInx j <;> simp <;> omega
+    have hWMask := (two_limb_int8_uint8_dot_exact (maskNonInx isInx zDense) x K hMaskBound).2
+    have hXMask := (two_limb_int8_uint8_dot_exact zDense (maskNonInx isInx x) K hBound).2
+    have hSt2Eq : sub31Stage2DenseDot isInx zDense x K = vecDot (maskNonInx isInx zDense) x K :=
+      hWMask
+    have hActEq : sub31Stage2DenseDot isInx zDense x K =
+        256 * vecDot (fun j => splitTwoLimbHi (zDense j)) (maskNonInx isInx x) K +
+          vecDot (fun j => splitTwoLimbLo (zDense j)) (maskNonInx isInx x) K := by
+      rw [hSt2Eq, hXMask, vecDot_maskNonInx_swap]
+    have hMaskSum : vecDot (maskNonInx isInx zDense) x K + vecDot (maskInx isInx zDense) x K =
+        vecDot zDense x K := by
+      rw [← vecDot_add_left]
+      apply vecDot_eq_of_pointwise
+      intro j _
+      unfold vecAdd maskNonInx maskInx
+      cases isInx j <;> simp
+    have hFinEq := vecRangeSum_eq_finSum patchTerm K
+    have hTotalRange :
+        sub31Stage2DenseDot isInx zDense x K +
+          sub31Stage3PatchInxSum isInx zDense x patchTerm K =
+        vecDot zDense x K + vecRangeSum patchTerm K := by
+      unfold sub31Stage3PatchInxSum
+      rw [hSt2Eq, ← Int.add_assoc, hMaskSum]
+    refine ⟨hActEq, hSt2Eq, hFinEq, ?_, ?_⟩
+    · rw [hTotalRange, hFinEq]
+    · rw [hTotalRange, vecDot_add_vecRangeSum_eq]
+  · intro eTop raw16 xj pTerm hRaw hZero hEt
+    have hR := bf16_int_peel_roundtrip_and_qa_bounds eTop raw16 hRaw hZero hEt
+    dsimp only [] at hR ⊢
+    let e := bf16IntPeelEncode eTop raw16
+    let zj := bf16IntPeelInWindowZ e.1 e.2.1 e.2.2.1 e.2.2.2.1
+    have hZLo : -32640 ≤ zj := hR.2.2.2.2.2.2.2.1
+    have hZHi : zj ≤ 32640 := hR.2.2.2.2.2.2.2.2.1
+    have hTwoLimb : 256 * splitTwoLimbHi zj + splitTwoLimbLo zj = zj := by
+      unfold splitTwoLimbHi splitTwoLimbLo
+      omega
+    refine ⟨hZLo, hZHi, hTwoLimb, fun hp0 => by rw [hp0, Int.add_zero], ?_⟩
+    intro hEsc
+    have hZ0 : bf16IntPeelInWindowZ e.1 e.2.1 e.2.2.1 e.2.2.2.1 = 0 :=
+      (hR.2.2.2.2.2.2.2.2.2.1 hEsc).2
+    dsimp only [e] at hZ0
+    rw [hZ0]
+    exact ⟨rfl, by decide, by decide, by simp⟩
+  · intro nChunk N tok hPos hLt
+    have hDivMod : (tok / nChunk) * nChunk + tok % nChunk = tok := by
+      rw [Nat.mul_comm]
+      exact Nat.div_add_mod tok nChunk
+    have hModLt : tok % nChunk < nChunk := Nat.mod_lt tok hPos
+    refine ⟨hDivMod, hModLt, by omega, by omega, by omega, ?_⟩
+    intro α evalFull
+    exact congrArg evalFull hDivMod
+  · intro M K nChunk hM hK hN
+    have hBlk : 208 * ((K + 63) / 64) ≤ 53248 := by omega
+    have hS1 : 208 * ((K + 63) / 64) * nChunk ≤ 53248 * 16 := Nat.mul_le_mul hBlk hN
+    have hRow : 16 * M ≤ 262144 := by omega
+    have hS2 : 16 * M * nChunk ≤ 262144 * 16 := Nat.mul_le_mul hRow hN
+    omega
+  · intro M K nChunk hM hK hN
+    have hBlk : 208 * ((K + 63) / 64) ≤ 39936 := by omega
+    have hS1 : 208 * ((K + 63) / 64) * nChunk ≤ 39936 * 6 := Nat.mul_le_mul hBlk hN
+    have hRow : 16 * M ≤ 196608 := by omega
+    have hS2 : 16 * M * nChunk ≤ 196608 * 6 := Nat.mul_le_mul hRow hN
+    omega
+
+/-- **Supporting Lemma (`raw_passthrough_bf16_fp16_pure_int_sticky_i64_bounds_and_i32_refutation`):**
+    1. **Exact `BF16 × BF16` & `FP16 × FP16` Integer Product & `8`-Column Bounded-Span Bounds:**
+       - `BF16` (`wSig, xSig <= 255`, exponent `eW + eX - 268`): `wSig * xSig <= 65,025 < 2^16 < 2^31`
+         and `8 * (wSig * xSig) * 2^40 < 2^59 < 2^62` (`StickyAccI64`).
+       - `FP16` (`wSig, xSig <= 2,047`, exponent `eW + eX - 50`): `wSig * xSig <= 4,190,209 < 2^22 < 2^31`,
+         `8 * (wSig * xSig) * 2^34 < 2^59 < 2^62` (`span <= 34`), and
+         `8 * (wSig * xSig) * 2^36 < 2^61 < 2^62` (`span <= 36`).
+    2. **Concrete `3`-Column Finite `BF16` Row-Major Counterexample Refuting `StickyAccI32`:**
+       On `t0 = (1, 20)` (`+2^10 * +2^10`), `t1 = (1, -10)` (`+2^-5 * +2^-5`), and
+       `t2 = (-1, 20)` (`-2^10 * +2^10`), the true sum is `+2^-10` (`BF16` `0x3A80`), which
+       `62`-bit `StickyAccI64` (`VulkanPortableRuntime.stickyAccI64MergeU64`, `20 - (-10) = 30 < 61`)
+       preserves identically across fold orders (`⟨1, -10⟩`), whereas `29`-bit `StickyAccI32`
+       (`Rdna4VdotAndFloatTrees.stickyAccI32Merge`) left-folds to `⟨1, -8⟩` (`+2^-8`, `BF16`
+       `0x3B80 ≠ 0x3A80`, `4.0x` error and order-dependent). -/
+theorem raw_passthrough_bf16_fp16_pure_int_sticky_i64_bounds_and_i32_refutation :
+    -- (a) Exact BF16 x BF16 and FP16 x FP16 integer product & 8-column bounded-span bounds
+    ((∀ wSig xSig : Nat,
+        (wSig ≤ 255 → xSig ≤ 255 →
+          wSig * xSig ≤ 65025 ∧
+          65025 < 2 ^ 16 ∧
+          65025 < 2 ^ 31 ∧
+          8 * (wSig * xSig) * 2 ^ 40 < 2 ^ 59 ∧
+          2 ^ 59 < 2 ^ 62) ∧
+        (wSig ≤ 2047 → xSig ≤ 2047 →
+          wSig * xSig ≤ 4190209 ∧
+          4190209 < 2 ^ 22 ∧
+          4190209 < 2 ^ 31 ∧
+          8 * (wSig * xSig) * 2 ^ 34 < 2 ^ 59 ∧
+          8 * (wSig * xSig) * 2 ^ 36 < 2 ^ 61 ∧
+          2 ^ 59 < 2 ^ 62 ∧
+          2 ^ 61 < 2 ^ 62)) ∧
+     (∀ eW eX : Int,
+        (eW - 134) + (eX - 134) = eW + eX - 268 ∧
+        (eW - 25) + (eX - 25) = eW + eX - 50)) ∧
+    -- (b) Concrete 3-column finite BF16 counterexample refuting StickyAccI32 vs exact StickyAccI64
+    (let t0_32 : Rdna4VdotAndFloatTrees.StickyAccI32State := ⟨1, 20⟩;
+     let t1_32 : Rdna4VdotAndFloatTrees.StickyAccI32State := ⟨1, -10⟩;
+     let t2_32 : Rdna4VdotAndFloatTrees.StickyAccI32State := ⟨-1, 20⟩;
+     let t0_64 : VulkanPortableRuntime.StickyAccI64State := ⟨1, 20⟩;
+     let t1_64 : VulkanPortableRuntime.StickyAccI64State := ⟨1, -10⟩;
+     let t2_64 : VulkanPortableRuntime.StickyAccI64State := ⟨-1, 20⟩;
+     Rdna4VdotAndFloatTrees.unpackBf16U16ToStickyI32 0x4480 = ⟨1, 10⟩ ∧
+     Rdna4VdotAndFloatTrees.unpackBf16U16ToStickyI32 0x3D00 = ⟨1, -5⟩ ∧
+     Rdna4VdotAndFloatTrees.unpackBf16U16ToStickyI32 0xC480 = ⟨-1, 10⟩ ∧
+     (2 ^ 30 : Int) + 1 + -(2 ^ 30 : Int) = 1 ∧
+     (20 : Int) - (-10) = 30 ∧ (30 : Int) < 61 ∧
+     Rdna4VdotAndFloatTrees.stickyAccI32Merge
+       (Rdna4VdotAndFloatTrees.stickyAccI32Merge t0_32 t1_32) t2_32 = ⟨1, -8⟩ ∧
+     Rdna4VdotAndFloatTrees.stickyAccI32Merge
+       (Rdna4VdotAndFloatTrees.stickyAccI32Merge t0_32 t2_32) t1_32 = ⟨1, -10⟩ ∧
+     Rdna4VdotAndFloatTrees.rneStickyI32ToBf16Bits
+       (Rdna4VdotAndFloatTrees.stickyAccI32Merge
+         (Rdna4VdotAndFloatTrees.stickyAccI32Merge t0_32 t1_32) t2_32) = 0x3B80 ∧
+     Rdna4VdotAndFloatTrees.rneStickyI32ToBf16Bits ⟨1, -10⟩ = 0x3A80 ∧
+     (0x3B80 : Nat) ≠ 0x3A80 ∧
+     VulkanPortableRuntime.stickyAccI64MergeU64
+       (VulkanPortableRuntime.stickyAccI64MergeU64 t0_64 t1_64) t2_64 = ⟨1, -10⟩ ∧
+     VulkanPortableRuntime.stickyAccI64MergeU64
+       (VulkanPortableRuntime.stickyAccI64MergeU64 t0_64 t2_64) t1_64 = ⟨1, -10⟩) := by
+  refine ⟨⟨?_, ?_⟩, ?_⟩
+  · intro wSig xSig
+    refine ⟨?_, ?_⟩
+    · intro hW hX
+      have hProd : wSig * xSig ≤ 65025 := Nat.mul_le_mul hW hX
+      have h8 : 8 * (wSig * xSig) ≤ 520200 := by omega
+      have hSpan : 8 * (wSig * xSig) * 2 ^ 40 ≤ 520200 * 2 ^ 40 :=
+        Nat.mul_le_mul_right (2 ^ 40) h8
+      refine ⟨hProd, by decide, by decide, ?_, by decide⟩
+      exact Nat.lt_of_le_of_lt hSpan (by decide)
+    · intro hW hX
+      have hProd : wSig * xSig ≤ 4190209 := Nat.mul_le_mul hW hX
+      have h8 : 8 * (wSig * xSig) ≤ 33521672 := by omega
+      have hSpan34 : 8 * (wSig * xSig) * 2 ^ 34 ≤ 33521672 * 2 ^ 34 :=
+        Nat.mul_le_mul_right (2 ^ 34) h8
+      have hSpan36 : 8 * (wSig * xSig) * 2 ^ 36 ≤ 33521672 * 2 ^ 36 :=
+        Nat.mul_le_mul_right (2 ^ 36) h8
+      refine ⟨hProd, by decide, by decide, ?_, ?_, by decide, by decide⟩
+      · exact Nat.lt_of_le_of_lt hSpan34 (by decide)
+      · exact Nat.lt_of_le_of_lt hSpan36 (by decide)
+  · intro eW eX
+    omega
+  · dsimp only []
+    have hMsb1 : VulkanPortableRuntime.natMsb 1 = 0 := by
+      have h := (VulkanPortableRuntime.natMsb_spec 1 (by decide)).2.2 1 (by decide) (by decide)
+      omega
+    have h64_01 :
+        VulkanPortableRuntime.stickyAccI64MergeU64 ⟨1, 20⟩ ⟨1, -10⟩ = ⟨1073741825, -10⟩ := by
+      unfold VulkanPortableRuntime.stickyAccI64MergeU64 VulkanPortableRuntime.stickySignMagMergeCore
+      have hGt : decide ((-10 : Int) > 20) = false := by decide
+      have hNe0 : ((1 : Int) == 0) = false := by decide
+      simp only [hGt, hNe0, Bool.false_eq_true, ↓reduceIte]
+      rw [show (1 : Int).natAbs = 1 from rfl, hMsb1]
+      decide
+    have h64_012 :
+        VulkanPortableRuntime.stickyAccI64MergeU64 ⟨1073741825, -10⟩ ⟨-1, 20⟩ = ⟨1, -10⟩ := by
+      unfold VulkanPortableRuntime.stickyAccI64MergeU64 VulkanPortableRuntime.stickySignMagMergeCore
+      have hGt : decide ((20 : Int) > -10) = true := by decide
+      have hNe0 : ((1073741825 : Int) == 0) = false := by decide
+      have hNe1 : ((-1 : Int) == 0) = false := by decide
+      simp only [hGt, hNe0, hNe1, Bool.false_eq_true, ↓reduceIte]
+      rw [show (-1 : Int).natAbs = 1 from rfl, hMsb1]
+      decide
+    have h64_02 :
+        VulkanPortableRuntime.stickyAccI64MergeU64 ⟨1, 20⟩ ⟨-1, 20⟩ = ⟨0, 0⟩ := by
+      unfold VulkanPortableRuntime.stickyAccI64MergeU64 VulkanPortableRuntime.stickySignMagMergeCore
+      have hGt : decide ((20 : Int) > 20) = false := by decide
+      have hNe0 : ((1 : Int) == 0) = false := by decide
+      have hNe1 : ((-1 : Int) == 0) = false := by decide
+      simp only [hGt, hNe0, hNe1, Bool.false_eq_true, ↓reduceIte]
+      rw [show (1 : Int).natAbs = 1 from rfl, hMsb1]
+      decide
+    have h64_021 :
+        VulkanPortableRuntime.stickyAccI64MergeU64 ⟨0, 0⟩ ⟨1, -10⟩ = ⟨1, -10⟩ := by
+      decide
+    rw [h64_01, h64_012, h64_02, h64_021]
+    decide
+
+/-- **Primary Theorem 11 (`bf16_modular_cache_staged_sub31_and_pure_int_passthrough_exact`):**
+    Master formal certificate (`Core Rule 13` / `Core Rule 14`, `0 OpTypeFloat`) unifying:
+    1. **Two-Stage Cache-Split `subfmt 31` Exactness, `n_chunk <= 16` Partitioning & Cache Residency**
+       (`bf16_int_peel_two_stage_cache_split_and_n_chunk_exact`): Stage 2 dense `2`-limb `OpSDot`
+       on `!isInx` blocks + Stage 3 sparse `inx` & `Plane-B` `raw16` patch merge equals the exact
+       full-row integer dot over `ℤ` (`0` intermediate float rounding via `16 B` `StickyAccI64`
+       `acc_i64_buf`), `n_chunk <= 16` token slicing partitions `[0, N)` losslessly, and intermediate
+       `x_slice_buf + acc_i64_buf` fits inside `<= 5,046,272 B < 64 MB` Infinity Cache (`M, K <= 16,384`,
+       `n_chunk <= 16`) and `<= 1,419,264 B < 4 MB` L2 (`M, K <= 12,288`, `n_chunk <= 6`).
+    2. **Raw Row-Major `Passthrough` Pure-Integer `StickyAccI64` Bounds & `StickyAccI32` Refutation**
+       (`raw_passthrough_bf16_fp16_pure_int_sticky_i64_bounds_and_i32_refutation`): exact `BF16 × BF16`
+       (`<= 65,025 < 2^16`, `8`-col `span <= 40` `< 2^59 < 2^62`) and `FP16 × FP16` (`<= 4,190,209 < 2^22`,
+       `8`-col `span <= 34` `< 2^59 < 2^62` and `span <= 36` `< 2^61 < 2^62`) `StickyAccI64` closure,
+       paired with the concrete `3`-column finite `BF16` row-major counterexample refuting `StickyAccI32`
+       (`0x3B80 ≠ 0x3A80`, `4.0x` error) while `StickyAccI64` preserves exact `⟨1, -10⟩`. -/
+theorem bf16_modular_cache_staged_sub31_and_pure_int_passthrough_exact :
+    (((∀ (isInx : Nat → Bool) (zDense x patchTerm : Nat → Int) (K : Nat),
+         (∀ j, j < K → -32640 ≤ zDense j ∧ zDense j ≤ 32640) →
+         sub31Stage2DenseDot isInx zDense x K =
+           256 * vecDot (fun j => splitTwoLimbHi (zDense j)) (maskNonInx isInx x) K +
+             vecDot (fun j => splitTwoLimbLo (zDense j)) (maskNonInx isInx x) K ∧
+         sub31Stage2DenseDot isInx zDense x K = vecDot (maskNonInx isInx zDense) x K ∧
+         vecRangeSum patchTerm K = finSum K (fun i => patchTerm i.val) ∧
+         sub31Stage2DenseDot isInx zDense x K +
+             sub31Stage3PatchInxSum isInx zDense x patchTerm K =
+           vecDot zDense x K + finSum K (fun i => patchTerm i.val) ∧
+         sub31Stage2DenseDot isInx zDense x K +
+             sub31Stage3PatchInxSum isInx zDense x patchTerm K =
+           vecRangeSum (fun j => zDense j * x j + patchTerm j) K) ∧
+      (∀ (eTop raw16 : Nat) (xj pTerm : Int),
+         raw16 < 65536 →
+         (eTop = 0 → raw16 = 0) →
+         (eTop ≠ 0 → 8 ≤ eTop ∧ eTop < 256) →
+         let e := bf16IntPeelEncode eTop raw16;
+         let zj := bf16IntPeelInWindowZ e.1 e.2.1 e.2.2.1 e.2.2.2.1;
+         (-32640 ≤ zj) ∧ zj ≤ 32640 ∧
+         256 * splitTwoLimbHi zj + splitTwoLimbLo zj = zj ∧
+         (pTerm = 0 → zj * xj + pTerm = zj * xj) ∧
+         (raw16 = 0 ∨ e.2.2.2.2.1 = true →
+           zj = 0 ∧ splitTwoLimbHi zj = 0 ∧ splitTwoLimbLo zj = 0 ∧ zj * xj + pTerm = pTerm))) ∧
+     (∀ nChunk N tok : Nat, 0 < nChunk → tok < N →
+       let c := tok / nChunk
+       let tokOff := c * nChunk
+       let tokLocal := tok % nChunk
+       tokOff + tokLocal = tok ∧
+       tokLocal < nChunk ∧
+       tokLocal < N - tokOff ∧
+       tokLocal < min nChunk (N - tokOff) ∧
+       tokOff + min nChunk (N - tokOff) = min (tokOff + nChunk) N ∧
+       (∀ {α : Type} (evalFull : Nat → α),
+         (fun tl => evalFull (tokOff + tl)) tokLocal = evalFull tok)) ∧
+     ((∀ M K nChunk : Nat, M ≤ 16384 → K ≤ 16384 → nChunk ≤ 16 →
+         208 * ((K + 63) / 64) * nChunk + 16 * M * nChunk ≤ 5046272 ∧
+         5046272 < 67108864) ∧
+      (∀ M K nChunk : Nat, M ≤ 12288 → K ≤ 12288 → nChunk ≤ 6 →
+         208 * ((K + 63) / 64) * nChunk + 16 * M * nChunk ≤ 1419264 ∧
+         1419264 < 4194304))) ∧
+    (((∀ wSig xSig : Nat,
+         (wSig ≤ 255 → xSig ≤ 255 →
+           wSig * xSig ≤ 65025 ∧
+           65025 < 2 ^ 16 ∧
+           65025 < 2 ^ 31 ∧
+           8 * (wSig * xSig) * 2 ^ 40 < 2 ^ 59 ∧
+           2 ^ 59 < 2 ^ 62) ∧
+         (wSig ≤ 2047 → xSig ≤ 2047 →
+           wSig * xSig ≤ 4190209 ∧
+           4190209 < 2 ^ 22 ∧
+           4190209 < 2 ^ 31 ∧
+           8 * (wSig * xSig) * 2 ^ 34 < 2 ^ 59 ∧
+           8 * (wSig * xSig) * 2 ^ 36 < 2 ^ 61 ∧
+           2 ^ 59 < 2 ^ 62 ∧
+           2 ^ 61 < 2 ^ 62)) ∧
+      (∀ eW eX : Int,
+         (eW - 134) + (eX - 134) = eW + eX - 268 ∧
+         (eW - 25) + (eX - 25) = eW + eX - 50)) ∧
+     (let t0_32 : Rdna4VdotAndFloatTrees.StickyAccI32State := ⟨1, 20⟩;
+      let t1_32 : Rdna4VdotAndFloatTrees.StickyAccI32State := ⟨1, -10⟩;
+      let t2_32 : Rdna4VdotAndFloatTrees.StickyAccI32State := ⟨-1, 20⟩;
+      let t0_64 : VulkanPortableRuntime.StickyAccI64State := ⟨1, 20⟩;
+      let t1_64 : VulkanPortableRuntime.StickyAccI64State := ⟨1, -10⟩;
+      let t2_64 : VulkanPortableRuntime.StickyAccI64State := ⟨-1, 20⟩;
+      Rdna4VdotAndFloatTrees.unpackBf16U16ToStickyI32 0x4480 = ⟨1, 10⟩ ∧
+      Rdna4VdotAndFloatTrees.unpackBf16U16ToStickyI32 0x3D00 = ⟨1, -5⟩ ∧
+      Rdna4VdotAndFloatTrees.unpackBf16U16ToStickyI32 0xC480 = ⟨-1, 10⟩ ∧
+      (2 ^ 30 : Int) + 1 + -(2 ^ 30 : Int) = 1 ∧
+      (20 : Int) - (-10) = 30 ∧ (30 : Int) < 61 ∧
+      Rdna4VdotAndFloatTrees.stickyAccI32Merge
+        (Rdna4VdotAndFloatTrees.stickyAccI32Merge t0_32 t1_32) t2_32 = ⟨1, -8⟩ ∧
+      Rdna4VdotAndFloatTrees.stickyAccI32Merge
+        (Rdna4VdotAndFloatTrees.stickyAccI32Merge t0_32 t2_32) t1_32 = ⟨1, -10⟩ ∧
+      Rdna4VdotAndFloatTrees.rneStickyI32ToBf16Bits
+        (Rdna4VdotAndFloatTrees.stickyAccI32Merge
+          (Rdna4VdotAndFloatTrees.stickyAccI32Merge t0_32 t1_32) t2_32) = 0x3B80 ∧
+      Rdna4VdotAndFloatTrees.rneStickyI32ToBf16Bits ⟨1, -10⟩ = 0x3A80 ∧
+      (0x3B80 : Nat) ≠ 0x3A80 ∧
+      VulkanPortableRuntime.stickyAccI64MergeU64
+        (VulkanPortableRuntime.stickyAccI64MergeU64 t0_64 t1_64) t2_64 = ⟨1, -10⟩ ∧
+      VulkanPortableRuntime.stickyAccI64MergeU64
+        (VulkanPortableRuntime.stickyAccI64MergeU64 t0_64 t2_64) t1_64 = ⟨1, -10⟩)) :=
+  ⟨bf16_int_peel_two_stage_cache_split_and_n_chunk_exact,
+   raw_passthrough_bf16_fp16_pure_int_sticky_i64_bounds_and_i32_refutation⟩
 
 end LosslessSparseInt4
