@@ -1,0 +1,262 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 BitLock Maintainers & Contributors
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#if defined(LSI4_VK_USE_INT64) && (LSI4_VK_USE_INT64 == 1)
+#extension GL_ARB_gpu_shader_int64 : require
+#endif
+
+// gpu_vulkan/epilogue/bf16_int_peel_act_slice.comp — Standalone Pure-Integer Runtime BF16 -> BFP24
+// Activation Limb Slicer + Per-Column Tail Mask Encoder (Subformat 31 Stage 1, 52-Word / 208-Byte
+// Record per 64-Column Block, 0 OpTypeFloat, 0 u128, Universal Vulkan 1.3+ Across S in {8..128}).
+//
+// What this shader computes and why the math is exact:
+//   Slices `[n_chunk, K]` runtime BF16 activations once per shared-input sibling group into
+//   L2-resident block-major Structure-of-Arrays (`SoA`) `52`-word (`208 B`) records per `(blk64, t_loc)`
+//   at `blk_base_w = blk64 * pc.n_chunk * 52u` (`b2` at `+0*n_chunk + t_loc*16`, `b1` at
+//   `+16*n_chunk + t_loc*16`, `b0` at `+32*n_chunk + t_loc*16`, and `aux = [meta, tail_lo32,
+//   tail_hi32, 0u]` at `+48*n_chunk + t_loc*4`, giving `100%` unit-stride `512 B` `4`-cache-line
+//   GL0 coalescing across `32` CoopMat lanes):
+//     - Computes `emax` across the 64 finite BF16 elements of each block and sets `LSI4_PEEL_META_INX`
+//       strictly when any element is non-finite (`exp == 255`, `NaN`/`Inf` only).
+//     - For every finite nonzero block (`!inx && emax != 0`), partitions active columns into:
+//       (a) in-window head columns (`emax - e_eff <= 15`), sliced losslessly into 24-bit `BFP24`
+//           (`1x INT8 b2 + 2x UINT8 b1, b0`, setting `LSI4_PEEL_META_HB0` strictly when
+//           `7 < emax - e_eff <= 15`), and
+//       (b) wide-span tail columns (`emax - e_eff > 15`, e.g. SwiGLU zero-crossings), zeroed in
+//           `b2/b1/b0` (`x_head = 0`) and recorded in swizzled `half16` `32`-bit masks `[49, 50]`
+//           with `LSI4_PEEL_META_ACT_TAIL` (`1024u`) set in `meta` iff `(tail_lo32 | tail_hi32) != 0`
+//           so Stage 2 evaluates `w_dense * x_head` without whole-block skips and Stage 3 adds only
+//           exact nonzero tail columns (`Primary Theorem 12` Lemma 1).
+//     - Uses register-shuffle butterfly reductions + `subgroupBarrier()` on `gl_SubgroupSize in {32, 64, 128}`
+//       and shared-memory `atomicMax`/`atomicOr` (`1,120 B` Full / `560 B` Core13 `<= 2,048 B`) on
+//       `gl_SubgroupSize in {8, 16}` for bit-exact equivalence across all subgroup sizes.
+//
+// Lean 4.35.0 Formal Certificates:
+//   - proofs/LosslessSparseInt4/IntegerMantissaReductionAndZeroTies.lean::
+//     bf16_sub31_act_tail_mask64_and_wide_exact_sticky_i64_exact (Primary Theorem 12),
+//     bf16_sub31_three_way_act_tail_bilinear_split_exact,
+//     bf16_pure_integer_full16_cascade_plane_ab_and_batched_verify_exact (Primary Theorem 10),
+//     two_limb_int8_uint8_dot_exact
+//   - proofs/LosslessSparseInt4/Rdna4ConvIm2colEquivalence.lean::encode2D_decode2D_bijection
+//   - proofs/LosslessSparseInt4/VulkanPortableRuntime.lean::vulkan_subgroup_reduce_agnostic_exact.
+//
+// Used by:
+//   - Compiled by gpu_vulkan/build_and_audit.py with forbid_float = True (0 OpTypeFloat)
+//   - Dispatched by engine/src/backends/vulkan/launchers.rs::record_gemv_bf16_int_peel
+//
+// Calls:
+//   - gpu_vulkan/common/{storage_accessors, bf16_int_peel_unpack}.glsl.
+
+#include "storage_accessors.glsl"
+#include "bf16_int_peel_unpack.glsl"
+
+layout(local_size_x = LSI4_VK_LOCAL_SIZE_X, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly  buffer XBuf      { uint data[]; } x_buf;
+layout(set = 0, binding = 1, std430) writeonly buffer XSliceBuf { uint data[]; } x_slice_buf;
+
+layout(push_constant) uniform Bf16IntPeelActSlicePush {
+    uint n_chunk;
+    uint K;
+    uint tok_offset;
+    uint _pad0;
+} pc;
+
+const uint BLKS_PER_WG = uint(LSI4_VK_LOCAL_SIZE_X) >> 5u; // 8 on Full (256), 4 on Core13 (128)
+
+// Shared memory budget (used only on S in {8, 16}):
+//   s_xraw[BLKS_PER_WG][32] (1,024 / 512 B) + s_xmeta[BLKS_PER_WG] (32 / 16 B) +
+//   s_xtail[BLKS_PER_WG][2] (64 / 32 B) = 1,120 B (Full) / 560 B (Core13) <= 2,048 B.
+shared uint s_xraw[BLKS_PER_WG][32];
+shared uint s_xmeta[BLKS_PER_WG];
+shared uint s_xtail[BLKS_PER_WG][2];
+
+void main() {
+    uint t_loc = gl_WorkGroupID.y;
+    if (t_loc >= pc.n_chunk || pc.K == 0u) {
+        return;
+    }
+
+    uint lid = gl_LocalInvocationID.x;
+    uint k_slot = lid >> 5u;
+    uint lane32 = lid & 31u;
+    uint tok = pc.tok_offset + t_loc;
+    uint num_b64 = (pc.K + 63u) >> 6u;
+    uint blk64 = gl_WorkGroupID.x * BLKS_PER_WG + k_slot;
+    bool active_blk = (blk64 < num_b64);
+    bool is_sg32 = (gl_SubgroupSize >= 32u) && ((gl_SubgroupSize & 31u) == 0u);
+
+    uint xw = 0u;
+    if (active_blk) {
+        uint k_word = blk64 * 32u + lane32;
+        uint k_col = k_word * 2u;
+        uint elem0 = tok * pc.K + k_col;
+        if ((pc.K & 1u) == 0u) {
+            if (k_col + 1u < pc.K) {
+                xw = x_buf.data[elem0 >> 1u];
+            } else if (k_col < pc.K) {
+                xw = x_buf.data[elem0 >> 1u] & 0xFFFFu;
+            }
+        } else {
+            uint lo16 = (k_col < pc.K) ? LSI4_LOAD_U16_ELEM(x_buf.data, elem0) : 0u;
+            uint hi16 = (k_col + 1u < pc.K) ? LSI4_LOAD_U16_ELEM(x_buf.data, elem0 + 1u) : 0u;
+            xw = lo16 | (hi16 << 16u);
+        }
+    }
+
+    uint x0 = xw & 0xFFFFu;
+    uint x1 = xw >> 16u;
+    uint e0_raw = (x0 >> 7u) & 0xFFu;
+    uint e1_raw = (x1 >> 7u) & 0xFFu;
+    bool nf0 = active_blk && (e0_raw == 255u);
+    bool nf1 = active_blk && (e1_raw == 255u);
+    uint e0 = (!active_blk || (x0 & 0x7FFFu) == 0u || nf0) ? 0u : max(e0_raw, 1u);
+    uint e1 = (!active_blk || (x1 & 0x7FFFu) == 0u || nf1) ? 0u : max(e1_raw, 1u);
+    uint em = max(e0, e1);
+    uint b5_0 = ((lane32 >> 3u) << 3u) | ((lane32 & 3u) << 1u);
+
+    uint emax = 0u;
+    bool hb0 = false;
+    bool inx = false;
+    uint tail_lo32 = 0u;
+    uint tail_hi32 = 0u;
+    uint w_b2 = 0u;
+    uint w_b1 = 0u;
+    uint w_b0 = 0u;
+
+    if (is_sg32 && gl_SubgroupSize >= 32u) {
+        uint em_r = em;
+        em_r = max(em_r, subgroupShuffleXor(em_r, 1u));
+        em_r = max(em_r, subgroupShuffleXor(em_r, 2u));
+        em_r = max(em_r, subgroupShuffleXor(em_r, 4u));
+        em_r = max(em_r, subgroupShuffleXor(em_r, 8u));
+        em_r = max(em_r, subgroupShuffleXor(em_r, 16u));
+        emax = em_r;
+
+        bool wide0 = (emax != 0u) && (e0 != 0u) && ((emax - e0) > 15u);
+        bool wide1 = (emax != 0u) && (e1 != 0u) && ((emax - e1) > 15u);
+        bool b0_need = (emax != 0u) && (
+            (!wide0 && e0 != 0u && (emax - e0) > 7u) ||
+            (!wide1 && e1 != 0u && (emax - e1) > 7u)
+        );
+        uint fl = (uint(nf0 || nf1) & 1u) | (uint(b0_need) << 1u);
+        uint r_pair = (wide0 ? (1u << b5_0) : 0u) | (wide1 ? (1u << (b5_0 + 1u)) : 0u);
+        if (gl_SubgroupSize >= 32u) {
+            fl |= subgroupShuffleXor(fl, 1u);
+            fl |= subgroupShuffleXor(fl, 2u);
+            fl |= subgroupShuffleXor(fl, 4u);
+            fl |= subgroupShuffleXor(fl, 8u);
+            fl |= subgroupShuffleXor(fl, 16u);
+            r_pair |= subgroupShuffleXor(r_pair, 1u);
+            r_pair |= subgroupShuffleXor(r_pair, 2u);
+            r_pair |= subgroupShuffleXor(r_pair, 8u);
+            r_pair |= subgroupShuffleXor(r_pair, 16u);
+        }
+        inx = (fl & 1u) != 0u;
+        hb0 = !inx && ((fl & 2u) != 0u);
+        uint other_pair = (gl_SubgroupSize >= 32u) ? subgroupShuffleXor(r_pair, 4u) : 0u;
+        if (active_blk && emax != 0u && !inx) {
+            tail_lo32 = ((lane32 & 4u) == 0u) ? r_pair : other_pair;
+            tail_hi32 = ((lane32 & 4u) == 0u) ? other_pair : r_pair;
+            int q0 = slice_bf16_bfp24(x0, e0_raw, e0, emax);
+            int q1 = slice_bf16_bfp24(x1, e1_raw, e1, emax);
+            uint b2_p = (uint(q0 >> 16) & 0xFFu) | ((uint(q1 >> 16) & 0xFFu) << 8u);
+            uint b1_p = ((uint(q0) >> 8u) & 0xFFu) | (((uint(q1) >> 8u) & 0xFFu) << 8u);
+            uint b2_n = subgroupShuffleXor(b2_p, 1u);
+            uint b1_n = subgroupShuffleXor(b1_p, 1u);
+            w_b2 = b2_p | (b2_n << 16u);
+            w_b1 = b1_p | (b1_n << 16u);
+            if (hb0) {
+                uint b0_p = (uint(q0) & 0xFFu) | ((uint(q1) & 0xFFu) << 8u);
+                uint b0_n = subgroupShuffleXor(b0_p, 1u);
+                w_b0 = b0_p | (b0_n << 16u);
+            }
+        }
+        subgroupBarrier();
+    } else {
+        s_xraw[k_slot][lane32] = xw;
+        if (lane32 == 0u) {
+            s_xmeta[k_slot] = 0u;
+        }
+        if (lane32 < 2u) {
+            s_xtail[k_slot][lane32] = 0u;
+        }
+        barrier();
+        if (active_blk && em != 0u) {
+            atomicMax(s_xmeta[k_slot], em);
+        }
+        barrier();
+        emax = s_xmeta[k_slot] & LSI4_PEEL_META_EMAX_MASK;
+        if (active_blk) {
+            bool wide0 = (emax != 0u) && (e0 != 0u) && ((emax - e0) > 15u);
+            bool wide1 = (emax != 0u) && (e1 != 0u) && ((emax - e1) > 15u);
+            bool b0_need = (emax != 0u) && (
+                (!wide0 && e0 != 0u && (emax - e0) > 7u) ||
+                (!wide1 && e1 != 0u && (emax - e1) > 7u)
+            );
+            uint pair_bits = (wide0 ? (1u << b5_0) : 0u) | (wide1 ? (1u << (b5_0 + 1u)) : 0u);
+            if (pair_bits != 0u) {
+                atomicOr(s_xtail[k_slot][(lane32 >> 2u) & 1u], pair_bits);
+            }
+            uint fbits = (b0_need ? LSI4_PEEL_META_HB0 : 0u) | ((nf0 || nf1) ? LSI4_PEEL_META_INX : 0u);
+            if (fbits != 0u) {
+                atomicOr(s_xmeta[k_slot], fbits);
+            }
+        }
+        barrier();
+        uint xm = s_xmeta[k_slot];
+        inx = (xm & LSI4_PEEL_META_INX) != 0u;
+        hb0 = !inx && ((xm & LSI4_PEEL_META_HB0) != 0u);
+        if (active_blk && emax != 0u && !inx) {
+            tail_lo32 = s_xtail[k_slot][0];
+            tail_hi32 = s_xtail[k_slot][1];
+            if ((lane32 & 1u) == 0u) {
+                uint xw_hi = s_xraw[k_slot][lane32 + 1u];
+                uint x2 = xw_hi & 0xFFFFu;
+                uint x3 = xw_hi >> 16u;
+                uint e2_raw = (x2 >> 7u) & 0xFFu;
+                uint e3_raw = (x3 >> 7u) & 0xFFu;
+                uint e2 = ((x2 & 0x7FFFu) == 0u) ? 0u : max(e2_raw, 1u);
+                uint e3 = ((x3 & 0x7FFFu) == 0u) ? 0u : max(e3_raw, 1u);
+                int q0 = slice_bf16_bfp24(x0, e0_raw, e0, emax);
+                int q1 = slice_bf16_bfp24(x1, e1_raw, e1, emax);
+                int q2 = slice_bf16_bfp24(x2, e2_raw, e2, emax);
+                int q3 = slice_bf16_bfp24(x3, e3_raw, e3, emax);
+                w_b2 = (uint(q0 >> 16) & 0xFFu) | ((uint(q1 >> 16) & 0xFFu) << 8u)
+                     | ((uint(q2 >> 16) & 0xFFu) << 16u) | ((uint(q3 >> 16) & 0xFFu) << 24u);
+                w_b1 = ((uint(q0) >> 8u) & 0xFFu) | (((uint(q1) >> 8u) & 0xFFu) << 8u)
+                     | (((uint(q2) >> 8u) & 0xFFu) << 16u) | (((uint(q3) >> 8u) & 0xFFu) << 24u);
+                if (hb0) {
+                    w_b0 = (uint(q0) & 0xFFu) | ((uint(q1) & 0xFFu) << 8u)
+                         | ((uint(q2) & 0xFFu) << 16u) | ((uint(q3) & 0xFFu) << 24u);
+                }
+            }
+        }
+    }
+
+    if (active_blk) {
+        uint blk_base_w = blk64 * pc.n_chunk * LSI4_PEEL_ACT_WORDS_PER_BLK64;
+        uint half_lane = lane32 >> 1u;
+        if ((lane32 & 1u) == 0u) {
+            uint tok_w16 = t_loc * 16u + half_lane;
+            x_slice_buf.data[blk_base_w +                    tok_w16] = w_b2;
+            x_slice_buf.data[blk_base_w + 16u * pc.n_chunk + tok_w16] = w_b1;
+            x_slice_buf.data[blk_base_w + 32u * pc.n_chunk + tok_w16] = w_b0;
+        } else if (half_lane < 4u) {
+            bool has_tail = !inx && ((tail_lo32 | tail_hi32) != 0u);
+            uint meta = (emax == 0u && !inx)
+                ? 0u
+                : ((emax & LSI4_PEEL_META_EMAX_MASK)
+                    | (hb0 ? LSI4_PEEL_META_HB0 : 0u)
+                    | (inx ? LSI4_PEEL_META_INX : 0u)
+                    | (has_tail ? LSI4_PEEL_META_ACT_TAIL : 0u));
+            uint w_aux = (half_lane == 0u)
+                ? meta
+                : ((half_lane == 1u) ? tail_lo32 : ((half_lane == 2u) ? tail_hi32 : 0u));
+            x_slice_buf.data[blk_base_w + 48u * pc.n_chunk + t_loc * 4u + half_lane] = w_aux;
+        }
+    }
+}

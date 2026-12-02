@@ -149,6 +149,12 @@ SQRT_ALLOWED_SHADERS = frozenset(
 ZERO_FLOAT_SHADERS = frozenset(
     {
         "funnel_pass3_exact.comp",
+        "bf16_int_peel_act_slice.comp",
+        "bf16_int_peel_patch_epilogue.comp",
+        "gemv_bf16_int_peel_draft.comp",
+        "gemv_bf16_int_peel_dense.comp",
+        "gemm_bf16_int_peel_dense_coop.comp",
+        "gemv_passthrough_int.comp",
         "conv3d_im2col_b16.comp",
         "conv3d_im2col_b32.comp",
         "conv_nhwc_to_nchw_b16.comp",
@@ -220,7 +226,26 @@ SHADER_VARIANTS: Dict[
         ("gemv_bf16_tapered10_n1", ("LSI4_VK_GEMV_BF16_MODE=8",), False, False, None),
         ("gemv_bf16_sub30_exact_n1", ("LSI4_VK_GEMV_BF16_MODE=9",), False, False, None),
         ("gemv_bf16_sub30_exact_n5", ("LSI4_VK_GEMV_BF16_MODE=10",), False, False, None),
-        ("gemv_passthrough_native", ("LSI4_VK_GEMV_BF16_MODE=2",), False, False, None),
+    ),
+    "bf16_int_peel_act_slice.comp": (
+        ("bf16_int_peel_act_slice", (), True, False, None),
+    ),
+    "bf16_int_peel_patch_epilogue.comp": (
+        ("bf16_int_peel_patch_epilogue", (), True, False, None),
+    ),
+    "gemv_bf16_int_peel_draft.comp": (
+        ("gemv_bf16_int_peel_draft_tier_b", ("LSI4_VK_USE_INT_DOT=1",), True, False, None),
+        ("gemv_bf16_int_peel_draft_tier_c", ("LSI4_VK_USE_INT_DOT=0",), True, False, None),
+    ),
+    "gemv_bf16_int_peel_dense.comp": (
+        ("gemv_bf16_int_peel_dense_tier_b", ("LSI4_VK_USE_INT_DOT=1",), True, False, None),
+        ("gemv_bf16_int_peel_dense_tier_c", ("LSI4_VK_USE_INT_DOT=0",), True, False, None),
+    ),
+    "gemm_bf16_int_peel_dense_coop.comp": (
+        ("gemm_bf16_int_peel_dense_tier_a", ("LSI4_VK_USE_COOPMAT_INT8=1", "LSI4_VK_USE_INT_DOT=1", "LSI4_VK_LOCAL_SIZE_X=256"), True, False, ("desktop",)),
+    ),
+    "gemv_passthrough_int.comp": (
+        ("gemv_passthrough_native", (), True, False, None),
     ),
     "gemv_fp16_fast.comp": (
         ("gemv_fp16_fast_sub23_n1_tier_a", ("LSI4_VK_GEMV_FP16_MODE=2", "LSI4_VK_USE_COOPMAT_FP16=1", "LSI4_VK_LOCAL_SIZE_X=256"), False, False, ("desktop",)),
@@ -293,6 +318,8 @@ SHADER_VARIANTS: Dict[
         ("funnel_pass1_n1_tier_b", ("LSI4_VK_FUNNEL_P1_MODE=0", "LSI4_VK_USE_INT_DOT=1"), True, False, None),
         ("funnel_pass1_n1_tier_c", ("LSI4_VK_FUNNEL_P1_MODE=0", "LSI4_VK_USE_INT_DOT=0"), True, False, None),
         ("funnel_pass1_sub7_n1_tier_b", ("LSI4_VK_FUNNEL_P1_MODE=2", "LSI4_VK_USE_INT_DOT=1", "LSI4_VK_LOCAL_SIZE_X=256"), True, False, ("desktop",)),
+        ("funnel_pass1_sub7_batch_tier_b", ("LSI4_VK_FUNNEL_P1_MODE=3", "LSI4_VK_USE_INT_DOT=1"), True, False, None),
+        ("funnel_pass1_sub7_batch_tier_c", ("LSI4_VK_FUNNEL_P1_MODE=3", "LSI4_VK_USE_INT_DOT=0"), True, False, None),
         ("funnel_pass1_batched_tier_a", ("LSI4_VK_FUNNEL_P1_MODE=1", "LSI4_VK_USE_COOPMAT_INT8=1", "LSI4_VK_USE_INT_DOT=1", "LSI4_VK_LOCAL_SIZE_X=256"), True, False, ("desktop",)),
         ("funnel_pass1_batched_tier_b", ("LSI4_VK_FUNNEL_P1_MODE=1", "LSI4_VK_USE_COOPMAT_INT8=0", "LSI4_VK_USE_INT_DOT=1"), True, False, None),
         ("funnel_pass1_batched_tier_c", ("LSI4_VK_FUNNEL_P1_MODE=1", "LSI4_VK_USE_COOPMAT_INT8=0", "LSI4_VK_USE_INT_DOT=0"), True, False, None),

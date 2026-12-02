@@ -344,6 +344,14 @@ pub const TILE_SUBFMT_BF16_TAPERED9: u8 = 29;
 /// `s1(2b)` + `s2(2b)` + `s3(8b)`, `8 B`-padded before `scale_offset`) + `16 B` `EXP8_16`; `100%`
 /// `2^16` bit-exact `0.0`-ULP `BF16`).
 pub const TILE_SUBFMT_BF16_SH2_SPLIT: u8 = 30;
+/// Pure-integer two-plane `BF16` (`subfmt 31`, Lean `Primary Theorem 10`
+/// `bf16_pure_integer_full16_cascade_plane_ab_and_batched_verify_exact`):
+/// - Contiguous `Plane-A` (`912 B/tile` = `7.125 bpw`): `va_slices=3` `[sm_hi4 (512 B) | de_hi2 (256 B)]`
+///   + `aux` Section A1 `de_b0 (128 B)` + `EXP8_16` `e_top (16 B)` -> centered `int8` `qA ∈ [-124, 124]`.
+/// - Contiguous `Plane-B` (`~572 B/tile`): `aux` Section B1 `m_lo4 (512 B)` + Section B2 `(ck_rel_w, lane_mask32) (8 B)`
+///   + Section B3 `u32` `patch_pool` (`bit 31 = 0` inline `(raw16 << 5) | pos5`, `bit 31 = 1` multi-patch) ->
+///   exact `2`-limb `(w_hi: int8, w_lo: uint8)` + deep-patch `StickyAccI64` (`0 OpTypeFloat`, `100%` bit-exact).
+pub const TILE_SUBFMT_BF16_INT_PEEL: u8 = 31;
 
 /// Per-tile scale table format codes (`0..=5`) stored in `SwizzledTilePlaneHeader.scale_fmt`,
 /// matching `include/lsi4_gpu_abi.h::Lsi4GpuTileScaleFormat`.

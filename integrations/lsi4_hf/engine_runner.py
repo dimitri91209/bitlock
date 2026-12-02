@@ -227,6 +227,11 @@ def encode_prompt_ids(model_dir: str | Path, prompt: str) -> list[int]:
             ids = list(tok.encode(prompt).ids)
             if ids:
                 return [int(x) for x in ids]
+        except ImportError as exc:
+            raise RuntimeError(
+                f"tokenizer.json found at {tok_json}, but Python 'tokenizers' package is not installed in {sys.executable}; "
+                "run with the approved venv Python so BPE prompts are not silently degraded to <unk>"
+            ) from exc
         except Exception:
             pass
     # Fallback for custom/word-level synthetic fixture tokenizers without tokenizer.json

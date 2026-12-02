@@ -164,6 +164,15 @@ pub const VK_MOE_DOWN_DIRECT_WRITE_Y: u32 = 1u32 << 1;
 pub const VK_MOE_DOWN_HAS_DOWN_SCALE: u32 = 1u32 << 2;
 pub const VK_MOE_DOWN_OUT_F32_DIRECT: u32 = 1u32 << 3;
 
+/// Number of `u32` words (`52 * 4 = 208 B`) per `64`-column integer `BFP24` activation slice
+/// record (`[b2[16], b1[16], b0[16], emax | (hb0<<8) | (inx<<9), pad3]`) for `subfmt 31`
+/// (`TILE_SUBFMT_BF16_INT_PEEL`), matching `LSI4_PEEL_ACT_WORDS_PER_BLK64`.
+pub const VK_BF16_PEEL_ACT_WORDS_PER_BLK64: usize = 52;
+
+/// Maximum token chunk width (`n_chunk <= 16`) per cache-staged `subfmt 31` dispatch, keeping
+/// `(x_slice_buf + acc_i64_buf)` resident inside L2 / Infinity Cache.
+pub const VK_BF16_PEEL_MAX_N_CHUNK: u32 = 16;
+
 /// Compute shader family for Vulkan grouped `MoE` Launch 2 (`gate + up + SwiGLU`) and Launch 3 (`down`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VulkanMoeFamily {
@@ -378,6 +387,8 @@ pub struct VulkanBackend {
     hip_sem_ring: Mutex<VulkanHipSemaphoreRing>,
     queue_lock: Arc<Mutex<()>>,
     dummy_ro_buf: VulkanDeviceBuffer,
+    bf16_peel_slice_scratch: Mutex<(Option<(usize, VulkanDeviceBuffer)>, Vec<VulkanDeviceBuffer>)>,
+    bf16_peel_acc_scratch: Mutex<(Option<(usize, VulkanDeviceBuffer)>, Vec<VulkanDeviceBuffer>)>,
     dmabuf_cache: Arc<VulkanForeignBufferCache>,
     queue_submits: Arc<AtomicU64>,
     dmabuf_d2h_bytes: Arc<AtomicU64>,
@@ -454,6 +465,8 @@ impl VulkanBackend {
             hip_sem_ring: Mutex::new(hip_sem_ring),
             queue_lock: Arc::new(Mutex::new(())),
             dummy_ro_buf: dummy_staging,
+            bf16_peel_slice_scratch: Mutex::new((None, Vec::new())),
+            bf16_peel_acc_scratch: Mutex::new((None, Vec::new())),
             dmabuf_cache: Arc::new(VulkanForeignBufferCache::new()),
             queue_submits: Arc::new(AtomicU64::new(0)),
             dmabuf_d2h_bytes: Arc::new(AtomicU64::new(0)),
@@ -2238,6 +2251,294 @@ impl VulkanBackend {
             m.div_ceil(16),
             1,
         )
+    }
+
+    /// Ensure Graph-safe persistent L2/Infinity-Cache intermediate scratch buffers
+    /// (`bf16_peel_slice_scratch` holding `208 B` `BFP24` activation slices and a `4`-slot ring
+    /// `bf16_peel_acc_scratch` holding `16 B` `StickyAccI64` dense accumulators so sibling
+    /// `q/k/v` and `gate/up` projections overlap without inter-projection barriers) are sized to at
+    /// least the high-water mark for `(m, k, n_cap)` (`0` `vkCmdFillBuffer`, `0` host syncs, and
+    /// `0` allocations during `VulkanCommandGraph` capture/replay once pre-warmed at plan-bind time).
+    ///
+    /// Used by: `crate::runtime::plan_binder::Lsi4Runtime::try_build_vulkan_linear_plan_ex` and
+    /// `Self::record_gemv_bf16_int_peel`.
+    /// Calls: `Self::create_rw_uninit_buf` and `Self::buf_binding`.
+    #[allow(clippy::type_complexity)]
+    pub fn ensure_bf16_peel_scratch(
+        &self,
+        m: u32,
+        k: u32,
+        n_cap: u32,
+    ) -> Result<((VkBuffer, u64, u64), [(VkBuffer, u64, u64); 4]), String> {
+        const ACC_RING_SLOTS: usize = 4;
+        let align = (self.caps.min_storage_buffer_offset_alignment.max(256)) as usize;
+        let eff_n = (n_cap.clamp(1, VK_BF16_PEEL_MAX_N_CHUNK).max(8)) as usize;
+        let slice_bytes = eff_n
+            .saturating_mul((k.div_ceil(64) as usize).max(1))
+            .saturating_mul(VK_BF16_PEEL_ACT_WORDS_PER_BLK64 * 4)
+            .max(256);
+        let req_acc_bytes = eff_n
+            .saturating_mul((m as usize).max(1))
+            .saturating_mul(16)
+            .max(256);
+        let req_slot_stride = (req_acc_bytes + align - 1) & !(align - 1);
+        let slice_bind = {
+            let mut guard = self.bf16_peel_slice_scratch.lock().unwrap();
+            if guard.0.as_ref().is_none_or(|(cap, _)| *cap < slice_bytes) {
+                let buf = self.create_rw_uninit_buf("vk_bf16_peel_slice", slice_bytes)?;
+                if let Some((_, old_buf)) = guard.0.replace((slice_bytes, buf)) {
+                    guard.1.push(old_buf);
+                }
+            }
+            let (_, ref slice_buf) = *guard.0.as_ref().unwrap();
+            Self::buf_binding(slice_buf)
+        };
+        let acc_slots = {
+            let mut guard = self.bf16_peel_acc_scratch.lock().unwrap();
+            if guard.0.as_ref().is_none_or(|(stride, _)| *stride < req_slot_stride) {
+                let total_bytes = req_slot_stride.saturating_mul(ACC_RING_SLOTS);
+                let buf = self.create_rw_uninit_buf("vk_bf16_peel_acc", total_bytes)?;
+                if let Some((_, old_buf)) = guard.0.replace((req_slot_stride, buf)) {
+                    guard.1.push(old_buf);
+                }
+            }
+            let (slot_stride, ref acc_buf) = *guard.0.as_ref().unwrap();
+            let (raw, base_off, _) = Self::buf_binding(acc_buf);
+            let range = req_acc_bytes as u64;
+            [
+                (raw, base_off, range),
+                (raw, base_off + slot_stride as u64, range),
+                (raw, base_off + (slot_stride * 2) as u64, range),
+                (raw, base_off + (slot_stride * 3) as u64, range),
+            ]
+        };
+        Ok((slice_bind, acc_slots))
+    }
+
+    /// Record modular pure-integer (`0 OpTypeFloat`, `0 u128`) two-plane `BF16`
+    /// (`TILE_SUBFMT_BF16_INT_PEEL = 31`, Lean `Primary Theorem 10`–`Primary Theorem 13`)
+    /// compute dispatches into `graph`:
+    /// - `draft_plane_a && n <= 1`: single-pass `gemv_bf16_int_peel_draft_tier_{b,c}` (`7.125 bpw`,
+    ///   `0` `Plane-B` reads, `5` bindings, `32 B` push).
+    /// - Otherwise (`!draft_plane_a` or `n >= 2`): cache-staged `n_chunk <= 16` loop composing
+    ///   Stage 1 `bf16_int_peel_act_slice` (`208 B` L2-resident `BFP24` + `act_tail_mask64` records,
+    ///   deduplicated across back-to-back sibling projections `q/k/v` and `gate/up` sharing
+    ///   `(b_x, k, n_chunk)` in block-major SoA `blk64 * n_chunk * 52` layout) -> Stage 2
+    ///   (`gemm_bf16_int_peel_dense_tier_a` `BM = 16, N_TILE = 16`
+    ///   `SINT8` `CoopMat` when `n_chunk >= 2 && can_use_tier_a_int8()`, else
+    ///   `gemv_bf16_int_peel_dense_tier_{b,c}` `N_TILE = 8`, writing into a `4`-slot Infinity-Cache
+    ///   ring `bf16_peel_acc_scratch` so sibling projections overlap without inter-projection
+    ///   barriers) -> Stage 3 `bf16_int_peel_patch_epilogue` (`N_TILE = 8` sparse `Plane-B` `raw16`
+    ///   patch + `act_tail` / `inx` merge + single final integer `RNE`).
+    ///
+    /// Used by: `crate::runtime::plan_binder::VulkanLinearPlan::record_dispatch_strided`.
+    /// Calls: `Self::ensure_bf16_peel_scratch`, `Self::load_linear_pipeline`,
+    /// `VulkanCommandGraph::cmd_barrier_compute_rw_keep_peel_slice`, and
+    /// `VulkanCommandGraph::cmd_dispatch_compute`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_gemv_bf16_int_peel(
+        &self,
+        graph: &mut VulkanCommandGraph,
+        b_planes: (VkBuffer, u64, u64),
+        b_mc_plan: (VkBuffer, u64, u64),
+        b_x: (VkBuffer, u64, u64),
+        b_bias: Option<(VkBuffer, u64, u64)>,
+        b_out: (VkBuffer, u64, u64),
+        ps_sig32: u32,
+        ps_exp_flags: u32,
+        m: u32,
+        n: u32,
+        k: u32,
+        dtypes_packed: u32,
+        call_flags: u32,
+        out_row_stride: u32,
+        draft_plane_a: bool,
+    ) -> Result<(), String> {
+        if m == 0 || n == 0 || k == 0 {
+            return Ok(());
+        }
+        graph.invalidate_peel_slice_if_buf(b_out.0 as usize);
+        let tier_b = self.use_int_dot_decode();
+        let eff_call_flags = (call_flags & !8u32) | (u32::from(b_bias.is_some()) << 3);
+        let dummy = Self::buf_binding(&self.dummy_ro_buf);
+        if n <= 1 && draft_plane_a {
+            let entrypoint = if tier_b {
+                "gemv_bf16_int_peel_draft_tier_b"
+            } else {
+                "gemv_bf16_int_peel_draft_tier_c"
+            };
+            let push_words: [u32; 8] = [
+                ps_sig32,
+                ps_exp_flags,
+                m,
+                n,
+                k,
+                dtypes_packed,
+                eff_call_flags,
+                out_row_stride,
+            ];
+            let bindings = [
+                b_planes,
+                b_mc_plan,
+                b_x,
+                b_bias.unwrap_or(dummy),
+                b_out,
+            ];
+            let pipe = self.load_linear_pipeline(entrypoint, 5, 32, None)?;
+            return graph.cmd_dispatch_compute(
+                &pipe,
+                &bindings,
+                bytemuck::cast_slice(&push_words),
+                m.div_ceil(16),
+                1,
+                1,
+            );
+        }
+
+        let (b_slice, b_acc_slots) =
+            self.ensure_bf16_peel_scratch(m, k, n.min(VK_BF16_PEEL_MAX_N_CHUNK))?;
+        let blks_per_wg = if self.compiled_local_size_x() >= 256 {
+            8u32
+        } else {
+            4u32
+        };
+        let dense_ep = if tier_b {
+            "gemv_bf16_int_peel_dense_tier_b"
+        } else {
+            "gemv_bf16_int_peel_dense_tier_c"
+        };
+        let can_coop_dense = self.can_use_tier_a_int8();
+        let pipe_slice =
+            self.load_linear_pipeline_no_telemetry("bf16_int_peel_act_slice", 2, 16, None)?;
+        let pipe_dense_coop = if n >= 2 && can_coop_dense {
+            Some(self.load_linear_pipeline(
+                "gemm_bf16_int_peel_dense_tier_a",
+                4,
+                16,
+                self.profile.coop_int8_shape,
+            )?)
+        } else {
+            None
+        };
+        let rem_chunk = n % VK_BF16_PEEL_MAX_N_CHUNK;
+        let need_gemv_tail = pipe_dense_coop.is_none() || rem_chunk == 1;
+        let pipe_dense_gemv = if pipe_dense_coop.is_none() {
+            Some(self.load_linear_pipeline(dense_ep, 4, 16, None)?)
+        } else if need_gemv_tail {
+            Some(self.load_linear_pipeline_no_telemetry(dense_ep, 4, 16, None)?)
+        } else {
+            None
+        };
+        let pipe_patch =
+            self.load_linear_pipeline_no_telemetry("bf16_int_peel_patch_epilogue", 7, 36, None)?;
+
+        let grid_m = m.div_ceil(16);
+        let grid_slice_x = k.div_ceil(64).div_ceil(blks_per_wg);
+        let slice_bindings = [b_x, b_slice];
+        let can_dedup_slice = n <= VK_BF16_PEEL_MAX_N_CHUNK;
+
+        let mut tok_off = 0u32;
+        while tok_off < n {
+            let n_chunk = (n - tok_off).min(VK_BF16_PEEL_MAX_N_CHUNK);
+            let slice_key = (
+                b_x.0 as usize,
+                b_slice.0 as usize,
+                b_x.1,
+                k,
+                n_chunk,
+                tok_off,
+            );
+            let can_batch_sibling = can_dedup_slice
+                && graph.check_peel_slice_cached(slice_key)
+                && !graph.has_pending_peel_out_conflict(b_x, b_out)
+                && graph.peel_pending_count() < 4;
+
+            if !can_batch_sibling {
+                if graph.has_pending_peel_out_conflict(b_x, b_out) {
+                    graph.flush_pending_peel_patches();
+                    graph.cmd_barrier_compute_rw_keep_peel_slice();
+                } else {
+                    graph.flush_pending_peel_patches();
+                }
+                if !(can_dedup_slice && graph.check_peel_slice_cached(slice_key)) {
+                    graph.flush_peel_scratch_if_in_flight();
+                    let slice_push: [u32; 4] = [n_chunk, k, tok_off, 0];
+                    graph.cmd_dispatch_compute_peel_internal(
+                        &pipe_slice,
+                        &slice_bindings,
+                        bytemuck::cast_slice(&slice_push),
+                        grid_slice_x,
+                        n_chunk,
+                        1,
+                    )?;
+                    graph.cmd_barrier_compute_rw_keep_peel_slice();
+                    graph.set_peel_slice_cached(if can_dedup_slice {
+                        Some(slice_key)
+                    } else {
+                        None
+                    });
+                }
+            }
+
+            let acc_slot_idx = graph.alloc_peel_acc_ring_slot(b_acc_slots[0].0 as usize);
+            let b_acc = b_acc_slots[acc_slot_idx];
+            let dense_bindings = [b_planes, b_mc_plan, b_slice, b_acc];
+            let dense_push: [u32; 4] = [m, n_chunk, k, 0];
+            if let (true, Some(p_coop)) = (n_chunk >= 2, pipe_dense_coop.as_ref()) {
+                graph.cmd_dispatch_compute_peel_internal(
+                    p_coop,
+                    &dense_bindings,
+                    bytemuck::cast_slice(&dense_push),
+                    grid_m,
+                    n_chunk.div_ceil(16),
+                    1,
+                )?;
+            } else {
+                graph.cmd_dispatch_compute_peel_internal(
+                    pipe_dense_gemv.as_ref().unwrap(),
+                    &dense_bindings,
+                    bytemuck::cast_slice(&dense_push),
+                    grid_m,
+                    n_chunk.div_ceil(8),
+                    1,
+                )?;
+            }
+
+            let patch_bindings = [
+                b_planes,
+                b_mc_plan,
+                b_x,
+                b_slice,
+                b_acc,
+                b_bias.unwrap_or(dummy),
+                b_out,
+            ];
+            let patch_push: [u32; 9] = [
+                ps_sig32,
+                ps_exp_flags,
+                m,
+                n_chunk,
+                k,
+                dtypes_packed,
+                eff_call_flags,
+                out_row_stride,
+                tok_off,
+            ];
+            let mut patch_push_bytes = [0u8; 36];
+            patch_push_bytes.copy_from_slice(bytemuck::cast_slice(&patch_push));
+            graph.enqueue_peel_patch(
+                Arc::clone(&pipe_patch),
+                patch_bindings,
+                patch_push_bytes,
+                grid_m,
+                n_chunk.div_ceil(8),
+            )?;
+            if !can_dedup_slice {
+                graph.flush_pending_peel_patches();
+            }
+            tok_off += n_chunk;
+        }
+        Ok(())
     }
 
     /// Record stripped 5-binding `1,088 B`-shmem uniform post-lift tapered `BF16` (`subfmt 29`
@@ -4621,6 +4922,58 @@ impl VulkanBackend {
                 bytemuck::cast_slice(&push_words),
                 m.div_ceil(16),
                 1,
+                1,
+            )
+        }
+    }
+
+    /// Record universal Vulkan `1.3+` stripped 5-binding batched (`N <= 8` per tile) `ExactFunnel`
+    /// `Pass-1` `subfmt 7 + EXP8_16` single-read `Plane-A` screening (`funnel_pass1_sub7_batch_tier_{b,c}`,
+    /// `20 B` PC, `<= 10,368 B` shmem, `0` `OpTypeFloat`, works across `Full`/`Core13` and all subgroup sizes).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn record_funnel_pass1_sub7_batch(
+        &self,
+        graph: &mut VulkanCommandGraph,
+        pipe_opt: Option<&VulkanComputePipeline>,
+        b_planes: (VkBuffer, u64, u64),
+        b_mc_plan: (VkBuffer, u64, u64),
+        b_x: (VkBuffer, u64, u64),
+        b_scores: (VkBuffer, u64, u64),
+        b_out: (VkBuffer, u64, u64),
+        m: u32,
+        n: u32,
+        k: u32,
+        dtypes_packed: u32,
+        out_row_stride: u32,
+    ) -> Result<(), String> {
+        if m == 0 || n == 0 || k == 0 {
+            return Ok(());
+        }
+        let ep = if self.use_int_dot_decode() {
+            "funnel_pass1_sub7_batch_tier_b"
+        } else {
+            "funnel_pass1_sub7_batch_tier_c"
+        };
+        let push_words: [u32; 5] = [m, n, k, dtypes_packed, out_row_stride];
+        let bindings = [b_planes, b_mc_plan, b_x, b_scores, b_out];
+        if let Some(pipe) = pipe_opt {
+            self.record_compute_telemetry(ep);
+            graph.cmd_dispatch_compute(
+                pipe,
+                &bindings,
+                bytemuck::cast_slice(&push_words),
+                m.div_ceil(16),
+                n.div_ceil(8),
+                1,
+            )
+        } else {
+            let pipe = self.load_linear_pipeline(ep, 5, 20, None)?;
+            graph.cmd_dispatch_compute(
+                &pipe,
+                &bindings,
+                bytemuck::cast_slice(&push_words),
+                m.div_ceil(16),
+                n.div_ceil(8),
                 1,
             )
         }
@@ -10869,6 +11222,1008 @@ mod tests {
                 }
             }
         }
+
+        // 5. Subformat 31 (`TILE_SUBFMT_BF16_INT_PEEL = 31`) cross-tier/storage/subgroup + GQA
+        //    sibling (`q[128,256] -> k[64,256] -> v[64,256]`) `act_slice` dedup & 4-slot ring parity.
+        {
+            let k_p = 256u32;
+            let make_sub31_weights = |m_p: u32, seed: u64| -> Vec<u16> {
+                let mut rstate = seed;
+                let mut w = vec![0u16; (m_p * k_p) as usize];
+                for r in 0..m_p as usize {
+                    for c in 0..k_p as usize {
+                        let rv = splitmix64_next(&mut rstate);
+                        let s = ((rv >> 3) & 1) as u16;
+                        // Mix in-window octaves, sentinel (s=0, sm_hi4=0, de=7), and de >= 8 escapes
+                        // (forcing both inline and multi-patch overflow lanes).
+                        let v16 = if c % 29 == 0 {
+                            0u16
+                        } else if c % 13 == 1 {
+                            (s << 15) | (108u16 << 7) | ((rv as u16) & 0x7F)
+                        } else if c % 31 == 2 {
+                            (120u16 << 7) | ((rv as u16) & 0x0F)
+                        } else {
+                            let e = 124u16 + (((rv >> 8) as u16) % 4);
+                            (s << 15) | (e << 7) | (((rv >> 16) as u16) & 0x7F)
+                        };
+                        w[r * (k_p as usize) + c] = v16;
+                    }
+                }
+                w
+            };
+            let w_q = make_sub31_weights(128, 0x31A0_0001_CAFE_BEEFu64);
+            let w_k = make_sub31_weights(64, 0x31A0_0002_CAFE_BEEFu64);
+            let w_v = make_sub31_weights(64, 0x31A0_0003_CAFE_BEEFu64);
+
+            let build_sub31_mc = |m_p: u32,
+                                  w: &[u16]|
+             -> (
+                crate::common::gpu_abi_layout::TensorRuntimeDesc,
+                Vec<u8>,
+                Vec<u32>,
+            ) {
+                let spec = TcasV3EncodeSpec {
+                    native_dtype: DtypeCode::BF16,
+                    activation_dtype: DtypeCode::BF16 as u8,
+                    role: TensorRole::LinearWeight2D,
+                    accuracy_mode: AccuracyMode::OutputReferredBH7,
+                    m_rows: m_p,
+                    k_cols: k_p,
+                    num_experts: 1,
+                    disabled_dtypes: DisabledDtypesMask::default(),
+                    ..Default::default()
+                };
+                let enc = encode_tcas_v3(&spec, bytemuck::cast_slice(w)).expect("encode sub31");
+                let (_, entries) =
+                    parse_v3_payload_directory_slice(&enc.payload).expect("parse sub31");
+                let mut bkts = Vec::new();
+                let mut swiz_cnt = 0u32;
+                for e in entries {
+                    if e.tier_id == PLANE_ID_GPU_EXEC_META
+                        || e.tier_id == PLANE_TIER_ROW_ENVELOPE
+                        || e.tier_id == PLANE_TIER_BIAS
+                        || e.tier_id == PLANE_TIER_W_SUM
+                        || (e.plane_flags
+                            & (PLANE_FLAG_PLANE_B
+                                | PLANE_FLAG_H64
+                                | PLANE_FLAG_CSR_PATCH
+                                | PLANE_FLAG_SIDEBAND))
+                            != 0
+                    {
+                        continue;
+                    }
+                    if (e.plane_flags & PLANE_FLAG_SWIZZLED_EV_OD) != 0 {
+                        let pslice = v3_plane_slice(&enc.payload, e).expect("sub31 pslice");
+                        let shdr = parse_swizzled_tile_plane_header(pslice).expect("sub31 shdr");
+                        assert_eq!(shdr.subfmt, 31, "expected TILE_SUBFMT_BF16_INT_PEEL = 31");
+                        let cfg4 = (shdr.subfmt as u32)
+                            | ((shdr.scale_fmt as u32) << 8)
+                            | ((shdr.va_slices as u32) << 16)
+                            | ((shdr.aux_stride_64 as u32) << 24);
+                        let mut bkt = [0u32; MC_BUCKET_STRIDE_WORDS];
+                        bkt[MC_BUCKET_WORD_PLANE_OFFSET] = e.offset_u32;
+                        bkt[MC_BUCKET_WORD_VA_OFFSET] = shdr.va_offset;
+                        bkt[MC_BUCKET_WORD_SCALE_OFFSET] = shdr.scale_offset;
+                        bkt[MC_BUCKET_WORD_AUX_OFFSET] = shdr.aux_offset;
+                        bkt[MC_BUCKET_WORD_SUBFMT_CFG] = cfg4;
+                        bkt[MC_BUCKET_WORD_ELEM_H64_CFG] = e.elem_dtype as u32;
+                        bkt[MC_BUCKET_WORD_TILE_COUNT] = shdr.tile_count;
+                        bkts.extend_from_slice(&bkt);
+                        swiz_cnt += 1;
+                    }
+                }
+                assert_eq!(swiz_cnt, 1);
+                let mut mc_words = vec![0u32; MC_PLAN_HEADER_WORDS + bkts.len()];
+                mc_words[MC_WORD_PLANES_BYTE_LEN] = enc.payload.len() as u32;
+                mc_words[MC_WORD_NUM_BUCKETS] = swiz_cnt;
+                mc_words[MC_WORD_NATIVE_DTYPE] = LSI4_DTYPE_BF16 as u32;
+                mc_words[MC_PLAN_HEADER_WORDS..].copy_from_slice(&bkts);
+                (enc.desc, enc.payload, mc_words)
+            };
+
+            let (desc_q, pl_q, mc_q) = build_sub31_mc(128, &w_q);
+            let (desc_k, pl_k, mc_k) = build_sub31_mc(64, &w_k);
+            let (desc_v, pl_v, mc_v) = build_sub31_mc(64, &w_v);
+
+            let n_max = 19usize;
+            let mut xr = 0x9988_7766_5544_3322u64;
+            let mut x_peel = vec![0u16; n_max * (k_p as usize)];
+            for t in 0..n_max {
+                for c in 0..(k_p as usize) {
+                    let rv = splitmix64_next(&mut xr);
+                    let s = ((rv >> 5) & 1) as u16;
+                    // Inject SwiGLU-style 16..35-octave `LSI4_PEEL_META_ACT_TAIL` columns across
+                    // both half16=0 and half16=1, Plane-B patch columns (`c % 13 == 1`), subnormals,
+                    // second [4][8][16] pass (`t = 5, 7`), and second n_chunk (`t = 17`).
+                    if t == 3 && c == 68 {
+                        // Subnormal BF16 activation alongside O(1) peak in block 1.
+                        x_peel[t * (k_p as usize) + c] = (s << 15) | 0x003Du16;
+                        continue;
+                    }
+                    let e = if (t == 0 && (c == 1 || c == 14))
+                        || (t == 2 && c == 131)
+                        || (t == 3 && c == 66)
+                        || (t == 5 && (c == 195 || c == 205))
+                        || (t == 7 && (c == 14 || c == 27))
+                        || (t == 17 && c == 140)
+                    {
+                        // 16..35 octaves below block emax (~130..132).
+                        96u16 + (((rv >> 12) as u16) % 18)
+                    } else if (t == 0 && c == 3)
+                        || (t == 3 && c == 67)
+                        || (t == 5 && c == 196)
+                        || (t == 7 && c == 5)
+                    {
+                        132u16
+                    } else {
+                        121u16 + (((rv >> 10) as u16) % 10)
+                    };
+                    x_peel[t * (k_p as usize) + c] =
+                        (s << 15) | (e << 7) | (((rv >> 20) as u16) & 0x7F);
+                }
+            }
+
+            // Separate N=8 activation buffer containing true non-finite `LSI4_PEEL_META_INX`
+            // (+Inf on token 1 block 1, canonical qNaN on token 5 block 2) alongside ACT_TAIL tokens.
+            let mut x_peel_inx = x_peel[..(8 * k_p as usize)].to_vec();
+            x_peel_inx[1 * (k_p as usize) + 73] = 0x7F80u16; // +Inf
+            x_peel_inx[5 * (k_p as usize) + 142] = 0x7FC0u16; // canonical qNaN
+
+            // Compute pure-integer N=1 Native Passthrough (`StickyAccI64`) reference per token.
+            let compute_nat_ref_slice =
+                |base_desc: crate::common::gpu_abi_layout::TensorRuntimeDesc,
+                 m_p: u32,
+                 w: &[u16],
+                 x_src: &[u16],
+                 n_tok: usize|
+                 -> Vec<u8> {
+                    let mut d_raw = base_desc;
+                    d_raw.flags |= crate::common::gpu_abi_layout::DESC_FLAG_IS_PASSTHROUGH;
+                    d_raw.planes_byte_len = (w.len() * 2) as u64;
+                    let plan_nat = rt
+                        .create_linear_plan(
+                            &d_raw,
+                            w.as_ptr() as *const c_void,
+                            w.len() * 2,
+                            None,
+                            0,
+                            0,
+                        )
+                        .expect("sub31 nat plan");
+                    (0..n_tok)
+                        .flat_map(|t| {
+                            let mut y1 = vec![0u8; (m_p as usize) * 2];
+                            rt.exec_linear_plan_with_mem(
+                                &plan_nat,
+                                x_src[t * (k_p as usize)..(t + 1) * (k_p as usize)].as_ptr()
+                                    as *const c_void,
+                                y1.as_mut_ptr() as *mut c_void,
+                                LSI4_DTYPE_BF16,
+                                LSI4_DTYPE_BF16,
+                                1,
+                                0,
+                                std::ptr::null_mut(),
+                            )
+                            .expect("exec sub31 nat n1");
+                            y1
+                        })
+                        .collect()
+                };
+
+            let ref_q1 = compute_nat_ref_slice(desc_q, 128, &w_q, &x_peel, 1);
+            let ref_k1 = compute_nat_ref_slice(desc_k, 64, &w_k, &x_peel, 1);
+            let ref_v1 = compute_nat_ref_slice(desc_v, 64, &w_v, &x_peel, 1);
+            let ref_q2 = compute_nat_ref_slice(desc_q, 128, &w_q, &x_peel, 2);
+            let ref_k2 = compute_nat_ref_slice(desc_k, 64, &w_k, &x_peel, 2);
+            let ref_v2 = compute_nat_ref_slice(desc_v, 64, &w_v, &x_peel, 2);
+            let ref_q3 = compute_nat_ref_slice(desc_q, 128, &w_q, &x_peel, 3);
+            let ref_k3 = compute_nat_ref_slice(desc_k, 64, &w_k, &x_peel, 3);
+            let ref_v3 = compute_nat_ref_slice(desc_v, 64, &w_v, &x_peel, 3);
+            let ref_q4 = compute_nat_ref_slice(desc_q, 128, &w_q, &x_peel, 4);
+            let ref_k4 = compute_nat_ref_slice(desc_k, 64, &w_k, &x_peel, 4);
+            let ref_v4 = compute_nat_ref_slice(desc_v, 64, &w_v, &x_peel, 4);
+            let ref_q6 = compute_nat_ref_slice(desc_q, 128, &w_q, &x_peel, 6);
+            let ref_k6 = compute_nat_ref_slice(desc_k, 64, &w_k, &x_peel, 6);
+            let ref_v6 = compute_nat_ref_slice(desc_v, 64, &w_v, &x_peel, 6);
+            let ref_q8 = compute_nat_ref_slice(desc_q, 128, &w_q, &x_peel, 8);
+            let ref_k8 = compute_nat_ref_slice(desc_k, 64, &w_k, &x_peel, 8);
+            let ref_v8 = compute_nat_ref_slice(desc_v, 64, &w_v, &x_peel, 8);
+            let ref_q16 = compute_nat_ref_slice(desc_q, 128, &w_q, &x_peel, 16);
+            let ref_k16 = compute_nat_ref_slice(desc_k, 64, &w_k, &x_peel, 16);
+            let ref_v16 = compute_nat_ref_slice(desc_v, 64, &w_v, &x_peel, 16);
+            let ref_q19 = compute_nat_ref_slice(desc_q, 128, &w_q, &x_peel, 19);
+            let ref_q8_inx = compute_nat_ref_slice(desc_q, 128, &w_q, &x_peel_inx, 8);
+            let w_u80 = make_sub31_weights(80, 0x31A0_0080_CAFE_BEEFu64);
+            let (desc_u80, pl_u80, mc_u80) = build_sub31_mc(80, &w_u80);
+            let ref_u80_6 = compute_nat_ref_slice(desc_u80, 80, &w_u80, &x_peel, 6);
+            let mut stage2_acc_refs: [Option<Vec<u8>>; 8] =
+                std::array::from_fn(|_| None);
+
+            // Also build a subfmt 7 ExactFunnel Plane-A fixture to verify `funnel_pass1_sub7_batch`
+            // N=8 register-accumulator + [4][8][16] 2-pass parity across all 8 configs.
+            let m_f7 = 2048u32;
+            let k_f7 = 256u32;
+            let mut f7_rng = 0x7700_F123_ABCD_0008u64;
+            let w_f7: Vec<u16> = (0..(m_f7 * k_f7) as usize)
+                .map(|_| {
+                    let rv = splitmix64_next(&mut f7_rng);
+                    let s = ((rv >> 4) & 1) as u16;
+                    let e = 122u16 + (((rv >> 9) as u16) % 6);
+                    (s << 15) | (e << 7) | (((rv >> 17) as u16) & 0x7F)
+                })
+                .collect();
+            let f7_enc = encode_tcas_v3(
+                &TcasV3EncodeSpec {
+                    native_dtype: DtypeCode::BF16,
+                    activation_dtype: DtypeCode::BF16 as u8,
+                    role: TensorRole::EmbedOrTiedLmHead,
+                    accuracy_mode: AccuracyMode::OutputReferredBH7,
+                    m_rows: m_f7,
+                    k_cols: k_f7,
+                    num_experts: 1,
+                    disabled_dtypes: DisabledDtypesMask::default(),
+                    enable_exact_funnel: true,
+                    ..Default::default()
+                },
+                bytemuck::cast_slice(&w_f7),
+            )
+            .expect("encode funnel sub7");
+            let (_, f7_entries) =
+                parse_v3_payload_directory_slice(&f7_enc.payload).expect("parse funnel sub7");
+            let mut f7_bkts = Vec::new();
+            for e in f7_entries {
+                if (e.plane_flags & PLANE_FLAG_SWIZZLED_EV_OD) != 0
+                    && (e.plane_flags & PLANE_FLAG_PLANE_B) == 0
+                {
+                    let pslice = v3_plane_slice(&f7_enc.payload, e).expect("f7 pslice");
+                    let shdr = parse_swizzled_tile_plane_header(pslice).expect("f7 shdr");
+                    assert_eq!(shdr.subfmt, 7);
+                    let cfg4 = (shdr.subfmt as u32)
+                        | ((shdr.scale_fmt as u32) << 8)
+                        | ((shdr.va_slices as u32) << 16)
+                        | ((shdr.aux_stride_64 as u32) << 24);
+                    let mut bkt = [0u32; MC_BUCKET_STRIDE_WORDS];
+                    bkt[MC_BUCKET_WORD_PLANE_OFFSET] = e.offset_u32;
+                    bkt[MC_BUCKET_WORD_VA_OFFSET] = shdr.va_offset;
+                    bkt[MC_BUCKET_WORD_SCALE_OFFSET] = shdr.scale_offset;
+                    bkt[MC_BUCKET_WORD_AUX_OFFSET] = shdr.aux_offset;
+                    bkt[MC_BUCKET_WORD_SUBFMT_CFG] = cfg4;
+                    bkt[MC_BUCKET_WORD_ELEM_H64_CFG] = e.elem_dtype as u32;
+                    bkt[MC_BUCKET_WORD_TILE_COUNT] = shdr.tile_count;
+                    f7_bkts.extend_from_slice(&bkt);
+                }
+            }
+            let mut mc_f7 = vec![0u32; MC_PLAN_HEADER_WORDS + f7_bkts.len()];
+            mc_f7[MC_WORD_PLANES_BYTE_LEN] = f7_enc.payload.len() as u32;
+            mc_f7[MC_WORD_NUM_BUCKETS] = 1;
+            mc_f7[MC_WORD_NATIVE_DTYPE] = LSI4_DTYPE_BF16 as u32;
+            mc_f7[MC_PLAN_HEADER_WORDS..].copy_from_slice(&f7_bkts);
+            let mut f7_scores_ref: Option<Vec<u8>> = None;
+            let mut f7_out_ref: Option<Vec<u8>> = None;
+
+            let mut draft_ref: Option<Vec<u8>> = None;
+            let (ps_sig, ps_ef) = encode_runtime_int_post_scale_sig32(1.0, 1.0);
+            let dtypes_pk =
+                (LSI4_DTYPE_BF16 as u32) | ((LSI4_DTYPE_BF16 as u32) << 8) | ((LSI4_DTYPE_BF16 as u32) << 24);
+            let call_flags = 1u32 << 1;
+
+            for (cfg_label, ov) in &matrix_cfgs {
+                eprintln!("=== SUB31_CFG_BEGIN: {cfg_label} ===");
+                let Ok(vk) = VulkanBackend::new_with_overrides(*ov) else {
+                    continue;
+                };
+                let _ = vk.ensure_bf16_peel_scratch(128, k_p, 16).expect("scratch");
+                let d_pl_q = vk.create_ro_bytes_padded("sq_pl", &pl_q).unwrap();
+                let d_mc_q = vk.create_ro_bytes_padded("sq_mc", bytemuck::cast_slice(&mc_q)).unwrap();
+                let d_pl_k = vk.create_ro_bytes_padded("sk_pl", &pl_k).unwrap();
+                let d_mc_k = vk.create_ro_bytes_padded("sk_mc", bytemuck::cast_slice(&mc_k)).unwrap();
+                let d_pl_v = vk.create_ro_bytes_padded("sv_pl", &pl_v).unwrap();
+                let d_mc_v = vk.create_ro_bytes_padded("sv_mc", bytemuck::cast_slice(&mc_v)).unwrap();
+                let d_x = vk.create_ro_bytes_padded("sx", bytemuck::cast_slice(&x_peel)).unwrap();
+                let d_x_inx = vk
+                    .create_ro_bytes_padded("sx_inx", bytemuck::cast_slice(&x_peel_inx))
+                    .unwrap();
+
+                // (a) Draft Plane-A N=1 cross-tier/storage/subgroup 0-ULP parity
+                {
+                    let d_yd = vk.create_rw_zero_buf("syd", 128 * 2).unwrap();
+                    let mut g = vk.create_reusable_graph().unwrap();
+                    g.begin(false).unwrap();
+                    vk.record_gemv_bf16_int_peel(
+                        &mut g,
+                        VulkanBackend::buf_binding(&d_pl_q),
+                        VulkanBackend::buf_binding(&d_mc_q),
+                        VulkanBackend::buf_binding(&d_x),
+                        None,
+                        VulkanBackend::buf_binding(&d_yd),
+                        ps_sig,
+                        ps_ef,
+                        128,
+                        1,
+                        k_p,
+                        dtypes_pk,
+                        call_flags,
+                        128,
+                        true,
+                    )
+                    .unwrap();
+                    g.cmd_barrier_compute_rw();
+                    g.end().unwrap();
+                    vk.submit_graph_and_wait(&g).unwrap();
+                    let mut yd = vec![0u8; 128 * 2];
+                    vk.readback_into(&d_yd, &mut yd).unwrap();
+                    if let Some(ref d0) = draft_ref {
+                        assert_eq!(&yd, d0, "subfmt 31 draft mismatch on {cfg_label}");
+                    } else {
+                        draft_ref = Some(yd);
+                    }
+                }
+
+                // (b) Exact sibling q -> k -> v overlap (0 inter-proj barriers!) at N=1, 2, 3, 4, 6, 8 & 16
+                for &(n_tok, rq, rk, rv) in &[
+                    (1u32, &ref_q1, &ref_k1, &ref_v1),
+                    (2u32, &ref_q2, &ref_k2, &ref_v2),
+                    (3u32, &ref_q3, &ref_k3, &ref_v3),
+                    (4u32, &ref_q4, &ref_k4, &ref_v4),
+                    (6u32, &ref_q6, &ref_k6, &ref_v6),
+                    (8u32, &ref_q8, &ref_k8, &ref_v8),
+                    (16u32, &ref_q16, &ref_k16, &ref_v16),
+                ] {
+                    let d_yq = vk.create_rw_zero_buf("syq", (n_tok * 128 * 2) as usize).unwrap();
+                    let d_yk = vk.create_rw_zero_buf("syk", (n_tok * 64 * 2) as usize).unwrap();
+                    let d_yv = vk.create_rw_zero_buf("syv", (n_tok * 64 * 2) as usize).unwrap();
+                    let mut g = vk.create_reusable_graph().unwrap();
+                    g.begin(false).unwrap();
+                    g.cmd_barrier_compute_rw();
+                    vk.record_gemv_bf16_int_peel(
+                        &mut g,
+                        VulkanBackend::buf_binding(&d_pl_q),
+                        VulkanBackend::buf_binding(&d_mc_q),
+                        VulkanBackend::buf_binding(&d_x),
+                        None,
+                        VulkanBackend::buf_binding(&d_yq),
+                        ps_sig,
+                        ps_ef,
+                        128,
+                        n_tok,
+                        k_p,
+                        dtypes_pk,
+                        call_flags,
+                        128,
+                        false,
+                    )
+                    .unwrap();
+                    vk.record_gemv_bf16_int_peel(
+                        &mut g,
+                        VulkanBackend::buf_binding(&d_pl_k),
+                        VulkanBackend::buf_binding(&d_mc_k),
+                        VulkanBackend::buf_binding(&d_x),
+                        None,
+                        VulkanBackend::buf_binding(&d_yk),
+                        ps_sig,
+                        ps_ef,
+                        64,
+                        n_tok,
+                        k_p,
+                        dtypes_pk,
+                        call_flags,
+                        64,
+                        false,
+                    )
+                    .unwrap();
+                    vk.record_gemv_bf16_int_peel(
+                        &mut g,
+                        VulkanBackend::buf_binding(&d_pl_v),
+                        VulkanBackend::buf_binding(&d_mc_v),
+                        VulkanBackend::buf_binding(&d_x),
+                        None,
+                        VulkanBackend::buf_binding(&d_yv),
+                        ps_sig,
+                        ps_ef,
+                        64,
+                        n_tok,
+                        k_p,
+                        dtypes_pk,
+                        call_flags,
+                        64,
+                        false,
+                    )
+                    .unwrap();
+                    g.cmd_barrier_compute_rw();
+                    // Verify act_slice deduplication + deferred sibling patch flush:
+                    // 3 sibling projections = 1 slice + 3 dense + 3 patch = 7 dispatches!
+                    assert_eq!(
+                        g.recorded_dispatches(),
+                        7,
+                        "expected 7 dispatches (act_slice deduped across q/k/v) on {cfg_label} N={n_tok}"
+                    );
+                    g.end().unwrap();
+                    vk.submit_graph_and_wait(&g).unwrap();
+                    let mut yq = vec![0u8; rq.len()];
+                    let mut yk = vec![0u8; rk.len()];
+                    let mut yv = vec![0u8; rv.len()];
+                    vk.readback_into(&d_yq, &mut yq).unwrap();
+                    vk.readback_into(&d_yk, &mut yk).unwrap();
+                    vk.readback_into(&d_yv, &mut yv).unwrap();
+                    assert_eq!(&yq, rq, "subfmt 31 q mismatch on {cfg_label} N={n_tok}");
+                    assert_eq!(&yk, rk, "subfmt 31 k mismatch on {cfg_label} N={n_tok}");
+                    assert_eq!(&yv, rv, "subfmt 31 v mismatch on {cfg_label} N={n_tok}");
+                }
+
+                // (b2) Direct Stage 2 `acc_i64_buf` 0-ULP bit-for-bit parity (Tier A == Tier B == Tier C,
+                //      SG32 == SG64) across N={2, 3, 4, 6, 8, 16}, INX N=8, and odd-tile M=80 (80 % 32 == 16) N=6!
+                {
+                    let d_pl_u80 = vk.create_ro_bytes_padded("su80_pl", &pl_u80).unwrap();
+                    let d_mc_u80 = vk
+                        .create_ro_bytes_padded("su80_mc", bytemuck::cast_slice(&mc_u80))
+                        .unwrap();
+                    let d_yu80 = vk.create_rw_zero_buf("syu80", ref_u80_6.len()).unwrap();
+                    let mut gu80 = vk.create_reusable_graph().unwrap();
+                    gu80.begin(false).unwrap();
+                    vk.record_gemv_bf16_int_peel(
+                        &mut gu80,
+                        VulkanBackend::buf_binding(&d_pl_u80),
+                        VulkanBackend::buf_binding(&d_mc_u80),
+                        VulkanBackend::buf_binding(&d_x),
+                        None,
+                        VulkanBackend::buf_binding(&d_yu80),
+                        ps_sig,
+                        ps_ef,
+                        80,
+                        6,
+                        k_p,
+                        dtypes_pk,
+                        call_flags,
+                        80,
+                        false,
+                    )
+                    .unwrap();
+                    gu80.cmd_barrier_compute_rw();
+                    gu80.end().unwrap();
+                    vk.submit_graph_and_wait(&gu80).unwrap();
+                    let mut yu80 = vec![0u8; ref_u80_6.len()];
+                    vk.readback_into(&d_yu80, &mut yu80).unwrap();
+                    assert_eq!(yu80, ref_u80_6, "subfmt 31 M=80 N=6 mismatch on {cfg_label}");
+
+                    let blks_wg = if vk.compiled_local_size_x() >= 256 { 8u32 } else { 4u32 };
+                    let pipe_sl = vk
+                        .load_linear_pipeline_no_telemetry("bf16_int_peel_act_slice", 2, 16, None)
+                        .unwrap();
+                    let dense_ep = if vk.use_int_dot_decode() {
+                        "gemv_bf16_int_peel_dense_tier_b"
+                    } else {
+                        "gemv_bf16_int_peel_dense_tier_c"
+                    };
+                    let pipe_d = if vk.can_use_tier_a_int8() {
+                        vk.load_linear_pipeline_no_telemetry(
+                            "gemm_bf16_int_peel_dense_tier_a",
+                            4,
+                            16,
+                            vk.profile.coop_int8_shape,
+                        )
+                        .unwrap()
+                    } else {
+                        vk.load_linear_pipeline_no_telemetry(dense_ep, 4, 16, None)
+                            .unwrap()
+                    };
+                    let (b_sl_chk, _) = vk.ensure_bf16_peel_scratch(128, k_p, 16).unwrap();
+                    let acc_cases: [(usize, u32, u32, &VulkanDeviceBuffer, &VulkanDeviceBuffer, &VulkanDeviceBuffer); 8] = [
+                        (0, 128, 2, &d_pl_q, &d_mc_q, &d_x),
+                        (1, 128, 3, &d_pl_q, &d_mc_q, &d_x),
+                        (2, 128, 4, &d_pl_q, &d_mc_q, &d_x),
+                        (3, 128, 6, &d_pl_q, &d_mc_q, &d_x),
+                        (4, 128, 8, &d_pl_q, &d_mc_q, &d_x),
+                        (5, 128, 16, &d_pl_q, &d_mc_q, &d_x),
+                        (6, 128, 8, &d_pl_q, &d_mc_q, &d_x_inx),
+                        (7, 80, 6, &d_pl_u80, &d_mc_u80, &d_x),
+                    ];
+                    for (ci, m_c, n_c, b_pl_c, b_mc_c, b_x_c) in acc_cases {
+                        let acc_len = (n_c * m_c * 16) as usize;
+                        let d_acc_c = vk.create_rw_zero_buf("sacc_c", acc_len).unwrap();
+                        let mut ga = vk.create_reusable_graph().unwrap();
+                        ga.begin(false).unwrap();
+                        let sl_push: [u32; 4] = [n_c, k_p, 0, 0];
+                        ga.cmd_dispatch_compute_peel_internal(
+                            &pipe_sl,
+                            &[VulkanBackend::buf_binding(b_x_c), b_sl_chk],
+                            bytemuck::cast_slice(&sl_push),
+                            k_p.div_ceil(64).div_ceil(blks_wg),
+                            n_c,
+                            1,
+                        )
+                        .unwrap();
+                        ga.cmd_barrier_compute_rw_keep_peel_slice();
+                        let dn_push: [u32; 4] = [m_c, n_c, k_p, 0];
+                        let (gx_d, gy_d) = if vk.can_use_tier_a_int8() {
+                            (m_c.div_ceil(16), n_c.div_ceil(16))
+                        } else {
+                            (m_c.div_ceil(16), n_c.div_ceil(8))
+                        };
+                        ga.cmd_dispatch_compute_peel_internal(
+                            &pipe_d,
+                            &[
+                                VulkanBackend::buf_binding(b_pl_c),
+                                VulkanBackend::buf_binding(b_mc_c),
+                                b_sl_chk,
+                                VulkanBackend::buf_binding(&d_acc_c),
+                            ],
+                            bytemuck::cast_slice(&dn_push),
+                            gx_d,
+                            gy_d,
+                            1,
+                        )
+                        .unwrap();
+                        ga.cmd_barrier_compute_rw();
+                        ga.end().unwrap();
+                        vk.submit_graph_and_wait(&ga).unwrap();
+                        let mut acc_got = vec![0u8; acc_len];
+                        vk.readback_into(&d_acc_c, &mut acc_got).unwrap();
+                        if let Some(ref aref) = stage2_acc_refs[ci] {
+                            assert_eq!(
+                                &acc_got, aref,
+                                "Stage 2 acc_i64_buf bit-for-bit mismatch on {cfg_label} case={ci} M={m_c} N={n_c}"
+                            );
+                        } else {
+                            stage2_acc_refs[ci] = Some(acc_got);
+                        }
+                    }
+                }
+
+                // (c) Multi-chunk N=19 (> 16) + non-finite INX N=8 + funnel_pass1_sub7_batch N=8
+                {
+                    let d_yq19 = vk.create_rw_zero_buf("syq19", ref_q19.len()).unwrap();
+                    let d_yq_inx = vk.create_rw_zero_buf("syq_inx", ref_q8_inx.len()).unwrap();
+                    let d_f7_pl = vk.create_ro_bytes_padded("sf7_pl", &f7_enc.payload).unwrap();
+                    let d_f7_mc = vk
+                        .create_ro_bytes_padded("sf7_mc", bytemuck::cast_slice(&mc_f7))
+                        .unwrap();
+                    let d_f7_sc = vk
+                        .create_rw_zero_buf("sf7_sc", (8 * m_f7 * 4) as usize)
+                        .unwrap();
+                    let d_f7_out = vk
+                        .create_rw_zero_buf("sf7_out", (8 * m_f7 * 2) as usize)
+                        .unwrap();
+
+                    let mut g = vk.create_reusable_graph().unwrap();
+                    g.begin(false).unwrap();
+                    vk.record_gemv_bf16_int_peel(
+                        &mut g,
+                        VulkanBackend::buf_binding(&d_pl_q),
+                        VulkanBackend::buf_binding(&d_mc_q),
+                        VulkanBackend::buf_binding(&d_x),
+                        None,
+                        VulkanBackend::buf_binding(&d_yq19),
+                        ps_sig,
+                        ps_ef,
+                        128,
+                        19,
+                        k_p,
+                        dtypes_pk,
+                        call_flags,
+                        128,
+                        false,
+                    )
+                    .unwrap();
+                    g.cmd_barrier_compute_rw();
+                    vk.record_gemv_bf16_int_peel(
+                        &mut g,
+                        VulkanBackend::buf_binding(&d_pl_q),
+                        VulkanBackend::buf_binding(&d_mc_q),
+                        VulkanBackend::buf_binding(&d_x_inx),
+                        None,
+                        VulkanBackend::buf_binding(&d_yq_inx),
+                        ps_sig,
+                        ps_ef,
+                        128,
+                        8,
+                        k_p,
+                        dtypes_pk,
+                        call_flags,
+                        128,
+                        false,
+                    )
+                    .unwrap();
+                    g.cmd_barrier_compute_rw();
+                    let f7_dt = (LSI4_DTYPE_BF16 as u32) | ((LSI4_DTYPE_BF16 as u32) << 8);
+                    vk.record_funnel_pass1_sub7_batch(
+                        &mut g,
+                        None,
+                        VulkanBackend::buf_binding(&d_f7_pl),
+                        VulkanBackend::buf_binding(&d_f7_mc),
+                        VulkanBackend::buf_binding(&d_x),
+                        VulkanBackend::buf_binding(&d_f7_sc),
+                        VulkanBackend::buf_binding(&d_f7_out),
+                        m_f7,
+                        8,
+                        k_f7,
+                        f7_dt,
+                        m_f7,
+                    )
+                    .unwrap();
+                    g.cmd_barrier_compute_rw();
+                    g.end().unwrap();
+                    vk.submit_graph_and_wait(&g).unwrap();
+
+                    let mut yq19 = vec![0u8; ref_q19.len()];
+                    let mut yq_inx = vec![0u8; ref_q8_inx.len()];
+                    let mut f7_sc = vec![0u8; (8 * m_f7 * 4) as usize];
+                    let mut f7_out = vec![0u8; (8 * m_f7 * 2) as usize];
+                    vk.readback_into(&d_yq19, &mut yq19).unwrap();
+                    vk.readback_into(&d_yq_inx, &mut yq_inx).unwrap();
+                    vk.readback_into(&d_f7_sc, &mut f7_sc).unwrap();
+                    vk.readback_into(&d_f7_out, &mut f7_out).unwrap();
+                    assert_eq!(yq19, ref_q19, "subfmt 31 q N=19 mismatch on {cfg_label}");
+                    assert_eq!(yq_inx, ref_q8_inx, "subfmt 31 q INX N=8 mismatch on {cfg_label}");
+                    if let (Some(ref s0), Some(ref o0)) = (&f7_scores_ref, &f7_out_ref) {
+                        assert_eq!(&f7_sc, s0, "funnel_pass1_sub7_batch scores mismatch on {cfg_label}");
+                        assert_eq!(&f7_out, o0, "funnel_pass1_sub7_batch out mismatch on {cfg_label}");
+                    } else {
+                        f7_scores_ref = Some(f7_sc);
+                        f7_out_ref = Some(f7_out);
+                    }
+                }
+            }
+            eprintln!("Phase V.66 Wave 3D subfmt 31 (ACT_TAIL 16..35-oct, INX, N=1/2/3/4/6/8/16/19, GQA ring) + funnel_pass1_sub7_batch N=8 parity: PASS");
+        }
+    }
+
+    #[test]
+    fn test_vulkan_qwen3_swiglu_stage23_cold_timestamps() {
+        use crate::codec::{encode_tcas_v3, TcasV3EncodeSpec};
+        use crate::common::disable_flags::DisabledDtypesMask;
+        use crate::common::dtypes::{DtypeCode, LSI4_DTYPE_BF16};
+        use crate::common::gpu_abi_layout::{
+            parse_swizzled_tile_plane_header, parse_v3_payload_directory_slice, v3_plane_slice,
+            AccuracyMode, TensorRole, MC_BUCKET_STRIDE_WORDS, MC_BUCKET_WORD_AUX_OFFSET,
+            MC_BUCKET_WORD_ELEM_H64_CFG, MC_BUCKET_WORD_PLANE_OFFSET, MC_BUCKET_WORD_SCALE_OFFSET,
+            MC_BUCKET_WORD_SUBFMT_CFG, MC_BUCKET_WORD_TILE_COUNT, MC_BUCKET_WORD_VA_OFFSET,
+            MC_PLAN_HEADER_WORDS, MC_WORD_NATIVE_DTYPE, MC_WORD_NUM_BUCKETS,
+            MC_WORD_PLANES_BYTE_LEN, PLANE_FLAG_CSR_PATCH, PLANE_FLAG_H64, PLANE_FLAG_PLANE_B,
+            PLANE_FLAG_SIDEBAND, PLANE_FLAG_SWIZZLED_EV_OD, PLANE_ID_GPU_EXEC_META,
+            PLANE_TIER_BIAS, PLANE_TIER_ROW_ENVELOPE, PLANE_TIER_W_SUM,
+        };
+        use crate::common::prng::splitmix64_next;
+
+        if std::env::var("LSI4_RUN_QWEN3_S23_BENCH").ok().as_deref() != Some("1") {
+            return;
+        }
+        let vk = VulkanBackend::new().expect("VulkanBackend::new");
+        // Qwen3-8B `down_proj` shape: [4096, 12288], ~1.5% de>=8 patches (~37% active patch lanes)
+        // and SwiGLU inter_buf census: 95.9% HB0, 8.905% >15-octave ACT_TAIL blocks!
+        let m = 4096u32;
+        let k = 12288u32;
+        let mut wrng = 0x8B00_D077_2026_3131u64;
+        let mut w_raw = vec![0u16; (m * k) as usize];
+        for v in &mut w_raw {
+            let rv = splitmix64_next(&mut wrng);
+            let s = ((rv >> 3) & 1) as u16;
+            let u = (rv >> 8) % 1000;
+            let e = if u < 15 {
+                108u16 + ((rv >> 20) as u16 % 8) // ~1.5% deep escapes -> ~38% active lanes/tile
+            } else {
+                121u16 + ((rv >> 20) as u16 % 6)
+            };
+            *v = (s << 15) | (e << 7) | (((rv >> 32) as u16) & 0x7F);
+        }
+        let enc = encode_tcas_v3(
+            &TcasV3EncodeSpec {
+                native_dtype: DtypeCode::BF16,
+                activation_dtype: DtypeCode::BF16 as u8,
+                role: TensorRole::LinearWeight2D,
+                accuracy_mode: AccuracyMode::OutputReferredBH7,
+                m_rows: m,
+                k_cols: k,
+                num_experts: 1,
+                disabled_dtypes: DisabledDtypesMask::default(),
+                ..Default::default()
+            },
+            bytemuck::cast_slice(&w_raw),
+        )
+        .expect("encode Qwen3 down_proj mock");
+        drop(w_raw);
+
+        let (_, entries) = parse_v3_payload_directory_slice(&enc.payload).unwrap();
+        let mut bkts = Vec::new();
+        let mut plane_a_plus_mlo_bytes = 0usize;
+        let mut hdr_plus_patch_bytes = 0usize;
+        for e in entries {
+            if e.tier_id == PLANE_ID_GPU_EXEC_META
+                || e.tier_id == PLANE_TIER_ROW_ENVELOPE
+                || e.tier_id == PLANE_TIER_BIAS
+                || e.tier_id == PLANE_TIER_W_SUM
+                || (e.plane_flags
+                    & (PLANE_FLAG_PLANE_B
+                        | PLANE_FLAG_H64
+                        | PLANE_FLAG_CSR_PATCH
+                        | PLANE_FLAG_SIDEBAND))
+                    != 0
+            {
+                continue;
+            }
+            if (e.plane_flags & PLANE_FLAG_SWIZZLED_EV_OD) != 0 {
+                let pslice = v3_plane_slice(&enc.payload, e).unwrap();
+                let shdr = parse_swizzled_tile_plane_header(pslice).unwrap();
+                assert_eq!(shdr.subfmt, 31);
+                let tc = shdr.tile_count as usize;
+                plane_a_plus_mlo_bytes = tc * 1424;
+                hdr_plus_patch_bytes = enc.payload.len().saturating_sub(plane_a_plus_mlo_bytes);
+                let cfg4 = (shdr.subfmt as u32)
+                    | ((shdr.scale_fmt as u32) << 8)
+                    | ((shdr.va_slices as u32) << 16)
+                    | ((shdr.aux_stride_64 as u32) << 24);
+                let mut bkt = [0u32; MC_BUCKET_STRIDE_WORDS];
+                bkt[MC_BUCKET_WORD_PLANE_OFFSET] = e.offset_u32;
+                bkt[MC_BUCKET_WORD_VA_OFFSET] = shdr.va_offset;
+                bkt[MC_BUCKET_WORD_SCALE_OFFSET] = shdr.scale_offset;
+                bkt[MC_BUCKET_WORD_AUX_OFFSET] = shdr.aux_offset;
+                bkt[MC_BUCKET_WORD_SUBFMT_CFG] = cfg4;
+                bkt[MC_BUCKET_WORD_ELEM_H64_CFG] = e.elem_dtype as u32;
+                bkt[MC_BUCKET_WORD_TILE_COUNT] = shdr.tile_count;
+                bkts.extend_from_slice(&bkt);
+            }
+        }
+        let mut mc_words = vec![0u32; MC_PLAN_HEADER_WORDS + bkts.len()];
+        mc_words[MC_WORD_PLANES_BYTE_LEN] = enc.payload.len() as u32;
+        mc_words[MC_WORD_NUM_BUCKETS] = 1;
+        mc_words[MC_WORD_NATIVE_DTYPE] = LSI4_DTYPE_BF16 as u32;
+        mc_words[MC_PLAN_HEADER_WORDS..].copy_from_slice(&bkts);
+
+        // 4 distinct weight buffers (~4 x 75 MB = ~300 MB >> 64 MB Infinity Cache) -> Cold GDDR6!
+        let ring_pl: Vec<_> = (0..4)
+            .map(|i| {
+                vk.create_ro_bytes_padded(&format!("q3_pl_{i}"), &enc.payload)
+                    .unwrap()
+            })
+            .collect();
+        let d_mc = vk
+            .create_ro_bytes_padded("q3_mc", bytemuck::cast_slice(&mc_words))
+            .unwrap();
+
+        // Build [8, 12288] SwiGLU activations: 8.91% of 64-col blocks have 16..32-oct tail cols, 96% HB0.
+        let num_b64 = (k / 64) as usize;
+        let mut xrng = 0x5716_1000_CAFE_0089u64;
+        let mut x_swiglu = vec![0u16; 8 * (k as usize)];
+        for t in 0..8usize {
+            for b in 0..num_b64 {
+                let br = splitmix64_next(&mut xrng);
+                let is_tail_blk = (br % 1000) < 89; // 8.9% ACT_TAIL blocks!
+                let is_hb0_blk = (br % 1000) < 959; // 95.9% HB0 blocks!
+                for j in 0..64usize {
+                    let cr = splitmix64_next(&mut xrng);
+                    let s = ((cr >> 4) & 1) as u16;
+                    let e = if j == 0 {
+                        128u16
+                    } else if is_tail_blk && (j == 13 || (j == 41 && (cr & 1) == 0)) {
+                        96u16 + ((cr >> 12) as u16 % 16) // 17..32 octaves below 128
+                    } else if is_hb0_blk && j < 12 {
+                        116u16 + ((cr >> 12) as u16 % 5) // 8..12 octaves below 128 (HB0)
+                    } else {
+                        122u16 + ((cr >> 12) as u16 % 7)
+                    };
+                    x_swiglu[t * (k as usize) + b * 64 + j] =
+                        (s << 15) | (e << 7) | (((cr >> 24) as u16) & 0x7F);
+                }
+            }
+        }
+        let d_x = vk
+            .create_ro_bytes_padded("q3_x", bytemuck::cast_slice(&x_swiglu))
+            .unwrap();
+        let d_y = vk.create_rw_zero_buf("q3_y", (16 * m * 2) as usize).unwrap();
+        let (b_slice, b_acc_slots) = vk.ensure_bf16_peel_scratch(m, k, 16).unwrap();
+        let dummy = VulkanBackend::buf_binding(&vk.dummy_ro_buf);
+        let pipe_slice = vk
+            .load_linear_pipeline_no_telemetry("bf16_int_peel_act_slice", 2, 16, None)
+            .unwrap();
+        let pipe_dense_gemv = vk
+            .load_linear_pipeline_no_telemetry("gemv_bf16_int_peel_dense_tier_b", 4, 16, None)
+            .unwrap();
+        let pipe_dense_coop = vk.can_use_tier_a_int8().then(|| {
+            vk.load_linear_pipeline_no_telemetry(
+                "gemm_bf16_int_peel_dense_tier_a",
+                4,
+                16,
+                vk.profile.coop_int8_shape,
+            )
+            .unwrap()
+        });
+        let pipe_patch = vk
+            .load_linear_pipeline_no_telemetry("bf16_int_peel_patch_epilogue", 7, 36, None)
+            .unwrap();
+        let (ps_sig, ps_ef) = encode_runtime_int_post_scale_sig32(1.0, 1.0);
+        let dtypes_pk =
+            (LSI4_DTYPE_BF16 as u32) | ((LSI4_DTYPE_BF16 as u32) << 8) | ((LSI4_DTYPE_BF16 as u32) << 24);
+        let call_flags = 1u32 << 1;
+
+        // Ramp RDNA 4 SCLK & GDDR6 MCLK out of idle (~100 ms sustained load across 4-buffer cold ring)
+        // before recording `10 ns` VkQueryPool hardware timestamps!
+        {
+            let mut g_warm = vk.create_reusable_graph().unwrap();
+            g_warm.begin(false).unwrap();
+            for w_it in 0..32usize {
+                vk.record_gemv_bf16_int_peel(
+                    &mut g_warm,
+                    VulkanBackend::buf_binding(&ring_pl[w_it & 3]),
+                    VulkanBackend::buf_binding(&d_mc),
+                    VulkanBackend::buf_binding(&d_x),
+                    None,
+                    VulkanBackend::buf_binding(&d_y),
+                    ps_sig,
+                    ps_ef,
+                    m,
+                    8,
+                    k,
+                    dtypes_pk,
+                    call_flags,
+                    m,
+                    false,
+                )
+                .unwrap();
+                g_warm.cmd_barrier_compute_rw();
+            }
+            g_warm.end().unwrap();
+            for _ in 0..8 {
+                vk.submit_graph_and_wait(&g_warm).unwrap();
+            }
+        }
+
+        let mut bw_failures: Vec<String> = Vec::new();
+        for &n_tok in &[1u32, 4u32, 6u32, 7u32, 8u32] {
+            let iters = 32usize;
+            let ts_pool = vk.create_timestamp_pool((iters * 6) as u32).unwrap();
+            // Warmup 8 ring steps
+            {
+                let mut g = vk.create_reusable_graph().unwrap();
+                g.begin(false).unwrap();
+                for w_it in 0..8usize {
+                    vk.record_gemv_bf16_int_peel(
+                        &mut g,
+                        VulkanBackend::buf_binding(&ring_pl[w_it & 3]),
+                        VulkanBackend::buf_binding(&d_mc),
+                        VulkanBackend::buf_binding(&d_x),
+                        None,
+                        VulkanBackend::buf_binding(&d_y),
+                        ps_sig,
+                        ps_ef,
+                        m,
+                        n_tok,
+                        k,
+                        dtypes_pk,
+                        call_flags,
+                        m,
+                        false,
+                    )
+                    .unwrap();
+                    g.cmd_barrier_compute_rw();
+                }
+                g.end().unwrap();
+                vk.submit_graph_and_wait(&g).unwrap();
+            }
+
+            let use_coop = n_tok >= 4 && pipe_dense_coop.is_some();
+            let mut g = vk.create_reusable_graph().unwrap();
+            g.begin(false).unwrap();
+            g.cmd_reset_timestamps(&ts_pool, 0, (iters * 6) as u32);
+            for it in 0..iters {
+                let qbase = (it * 6) as u32;
+                let b_pl = VulkanBackend::buf_binding(&ring_pl[it & 3]);
+                let b_mc = VulkanBackend::buf_binding(&d_mc);
+                let b_x = VulkanBackend::buf_binding(&d_x);
+                let b_out = VulkanBackend::buf_binding(&d_y);
+                let b_acc = b_acc_slots[it & 3];
+
+                let slice_push: [u32; 4] = [n_tok, k, 0, 0];
+                g.cmd_memory_barrier2(
+                    VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                    VK_ACCESS_2_MEMORY_WRITE_BIT,
+                    VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                    VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
+                );
+                g.cmd_write_timestamp(&ts_pool, VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, qbase);
+                g.cmd_dispatch_compute_peel_internal(
+                    &pipe_slice,
+                    &[b_x, b_slice],
+                    bytemuck::cast_slice(&slice_push),
+                    k.div_ceil(64).div_ceil(8),
+                    n_tok,
+                    1,
+                )
+                .unwrap();
+                g.cmd_barrier_compute_rw_keep_peel_slice();
+                g.cmd_write_timestamp(&ts_pool, VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT, qbase + 1);
+                g.cmd_memory_barrier2(
+                    VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                    VK_ACCESS_2_MEMORY_WRITE_BIT,
+                    VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                    VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
+                );
+
+                let dense_push: [u32; 4] = [m, n_tok, k, 0];
+                g.cmd_write_timestamp(&ts_pool, VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, qbase + 2);
+                if use_coop {
+                    g.cmd_dispatch_compute_peel_internal(
+                        pipe_dense_coop.as_ref().unwrap(),
+                        &[b_pl, b_mc, b_slice, b_acc],
+                        bytemuck::cast_slice(&dense_push),
+                        m.div_ceil(16),
+                        n_tok.div_ceil(16),
+                        1,
+                    )
+                    .unwrap();
+                } else {
+                    g.cmd_dispatch_compute_peel_internal(
+                        &pipe_dense_gemv,
+                        &[b_pl, b_mc, b_slice, b_acc],
+                        bytemuck::cast_slice(&dense_push),
+                        m.div_ceil(16),
+                        n_tok.div_ceil(8),
+                        1,
+                    )
+                    .unwrap();
+                }
+                g.cmd_barrier_compute_rw_keep_peel_slice();
+                g.cmd_write_timestamp(&ts_pool, VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT, qbase + 3);
+                g.cmd_memory_barrier2(
+                    VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                    VK_ACCESS_2_MEMORY_WRITE_BIT,
+                    VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                    VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
+                );
+
+                let patch_push: [u32; 9] =
+                    [ps_sig, ps_ef, m, n_tok, k, dtypes_pk, call_flags, m, 0];
+                g.cmd_write_timestamp(&ts_pool, VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, qbase + 4);
+                g.cmd_dispatch_compute_peel_internal(
+                    &pipe_patch,
+                    &[b_pl, b_mc, b_x, b_slice, b_acc, dummy, b_out],
+                    bytemuck::cast_slice(&patch_push),
+                    m.div_ceil(16),
+                    n_tok.div_ceil(8),
+                    1,
+                )
+                .unwrap();
+                g.cmd_barrier_compute_rw();
+                g.cmd_write_timestamp(&ts_pool, VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT, qbase + 5);
+            }
+            g.end().unwrap();
+            vk.submit_graph_and_wait(&g).unwrap();
+
+            let mut s1_ms = 0.0f64;
+            let mut s2_ms = 0.0f64;
+            let mut s3_ms = 0.0f64;
+            for it in 0..iters {
+                let qb = (it * 6) as u32;
+                s1_ms += ts_pool.read_elapsed_ms(qb, qb + 1).unwrap();
+                s2_ms += ts_pool.read_elapsed_ms(qb + 2, qb + 3).unwrap();
+                s3_ms += ts_pool.read_elapsed_ms(qb + 4, qb + 5).unwrap();
+            }
+            s1_ms /= iters as f64;
+            s2_ms /= iters as f64;
+            s3_ms /= iters as f64;
+            let s2_gbps = (plane_a_plus_mlo_bytes as f64) / (s2_ms * 1e6);
+            let s3_36l_ms = s3_ms * 36.0;
+            let s2_36l_ms = s2_ms * 36.0;
+            eprintln!(
+                "[QWEN3_SWIGLU_COLD_BENCH] N={n_tok} [4096,12288] (8.9% ACT_TAIL, 95.9% HB0, s2_mode={}): \
+                 Stage1={:.4} ms | Stage2={:.4} ms ({:.1} GB/s, 36x down={:.2} ms) | \
+                 Stage3={:.4} ms (36x down={:.2} ms vs #1664 39.24 ms!) | hdr+patch={:.2} MB",
+                if use_coop { "TierA_CoopMat" } else { "TierB_VDot4" },
+                s1_ms,
+                s2_ms,
+                s2_gbps,
+                s2_36l_ms,
+                s3_ms,
+                s3_36l_ms,
+                (hdr_plus_patch_bytes as f64) / 1e6,
+            );
+            if use_coop && matches!(n_tok, 4 | 6..=8) && s2_gbps < 420.0 {
+                bw_failures.push(format!("N={n_tok}: {s2_gbps:.1} GB/s < 420.0 GB/s"));
+            }
+        }
+        assert!(
+            bw_failures.is_empty(),
+            "expected Stage 2 Tier A Cold-GDDR6 bandwidth >= 420.0 GB/s across N=4,6,7,8, failures: {}",
+            bw_failures.join(", ")
+        );
     }
 
     #[test]

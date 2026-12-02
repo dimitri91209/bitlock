@@ -1103,6 +1103,10 @@ trait BackendRunnerOps: GpuBackboneBackend + Sized {
         false
     }
 
+    fn prefers_bf16_self_spec_default(&self, _op: &Self::LinearOp) -> bool {
+        false
+    }
+
     fn supports_n8_exact_verify(&self, _op: &Self::LinearOp) -> bool {
         false
     }
@@ -2553,6 +2557,25 @@ impl BackendRunnerOps for VulkanBackend {
                         && vkmc.chunks.iter().all(|(_, _, item)| match item {
                             crate::runtime::plan_binder::VulkanLinearChunkItem::Linear(vkl) => {
                                 vkl.supports_bf16_plane_a_draft
+                            }
+                            _ => false,
+                        })
+                }
+                _ => false,
+            },
+            VkLinearOp::NativeRaw(_) => false,
+        }
+    }
+
+    fn prefers_bf16_self_spec_default(&self, op: &Self::LinearOp) -> bool {
+        match op {
+            VkLinearOp::BitLock(plan) => match &plan.fast {
+                PrecompiledLinearFast::VulkanLinear(vkl) => vkl.can_uni_sub31_int_peel,
+                PrecompiledLinearFast::VulkanMultiChunk(vkmc) => {
+                    !vkmc.chunks.is_empty()
+                        && vkmc.chunks.iter().all(|(_, _, item)| match item {
+                            crate::runtime::plan_binder::VulkanLinearChunkItem::Linear(vkl) => {
+                                vkl.can_uni_sub31_int_peel
                             }
                             _ => false,
                         })
@@ -4503,6 +4526,7 @@ struct ModelRunnerCore<B: BackendRunnerOps> {
     vlm_frontend: Option<VlmFrontend<B>>,
     audio_frontend: Option<AudioFrontend<B>>,
     can_bf16_self_spec: bool,
+    spec_k_draft: u32,
     ws: Mutex<ModelWorkspace<B>>,
 }
 
@@ -5128,14 +5152,21 @@ impl<B: BackendRunnerOps> ModelRunnerCore<B> {
         };
 
         let self_spec_env = std::env::var("LSI4_SELF_SPEC").ok();
+        let default_spec_k = if cfg.hidden_size >= 3072 { 7 } else { 6 };
+        let spec_k_draft = std::env::var("LSI4_SELF_SPEC_K")
+            .ok()
+            .and_then(|s| s.parse::<u32>().ok())
+            .unwrap_or(default_spec_k)
+            .clamp(3, 7);
         let can_bf16_self_spec = cfg.act_dtype == LSI4_DTYPE_BF16
             && vlm_frontend.is_none()
             && audio_frontend.is_none()
             && !layers.is_empty()
-            && self_spec_env.as_deref() == Some("1")
+            && self_spec_env.as_deref() != Some("0")
             && {
                 let mut all_n8_exact = true;
                 let mut any_plane_a_draft = false;
+                let mut any_sub31_default = false;
                 for l in &layers {
                     let attn_ops: [&B::LinearOp; 4];
                     let attn_slice: &[&B::LinearOp] = match &l.attn {
@@ -5161,6 +5192,9 @@ impl<B: BackendRunnerOps> ModelRunnerCore<B> {
                         if b.supports_bf16_plane_a_draft(op) {
                             any_plane_a_draft = true;
                         }
+                        if b.prefers_bf16_self_spec_default(op) {
+                            any_sub31_default = true;
+                        }
                     }
                     match &l.mlp {
                         MlpBlock::SwiGlu {
@@ -5175,6 +5209,9 @@ impl<B: BackendRunnerOps> ModelRunnerCore<B> {
                                 if b.supports_bf16_plane_a_draft(op) {
                                     any_plane_a_draft = true;
                                 }
+                                if b.prefers_bf16_self_spec_default(op) {
+                                    any_sub31_default = true;
+                                }
                             }
                         }
                         MlpBlock::Gelu {
@@ -5187,6 +5224,9 @@ impl<B: BackendRunnerOps> ModelRunnerCore<B> {
                                 if b.supports_bf16_plane_a_draft(op) {
                                     any_plane_a_draft = true;
                                 }
+                                if b.prefers_bf16_self_spec_default(op) {
+                                    any_sub31_default = true;
+                                }
                             }
                         }
                         MlpBlock::SparseMoe { .. } => {
@@ -5194,7 +5234,8 @@ impl<B: BackendRunnerOps> ModelRunnerCore<B> {
                         }
                     }
                 }
-                all_n8_exact && any_plane_a_draft
+                let env_enabled = any_sub31_default || self_spec_env.as_deref() == Some("1");
+                all_n8_exact && any_plane_a_draft && env_enabled
             };
 
         let ws = alloc_workspace(b, &cfg, max_seq_len, 64.max(max_seq_len.min(256)))?;
@@ -5224,6 +5265,7 @@ impl<B: BackendRunnerOps> ModelRunnerCore<B> {
             vlm_frontend,
             audio_frontend,
             can_bf16_self_spec,
+            spec_k_draft,
             ws: Mutex::new(ws),
         })
     }
@@ -6478,11 +6520,13 @@ impl<B: BackendRunnerOps> ModelRunnerCore<B> {
             self.run_multimodal_prefill_frontend(b, ws, prompt_ids[0], p_len as u32)?;
         }
 
-        // Step C: Decoder stack (chunked every 2 layers on multi-token FP32 or >= 512-token prompts
-        // so single Vulkan command buffers stay well below OS/driver ~2.0s TDR watchdogs) +
-        // last-token final norm + lm_head + GPU argmax.
+        // Step C: Decoder stack (chunked every 2 layers on multi-token FP32 or >= 512-token prompts,
+        // or every 8 layers on >= 28-layer models with > 8 tokens, so single Vulkan command buffers
+        // stay well below OS/driver ~2.0s TDR watchdogs) + last-token final norm + lm_head + GPU argmax.
         let chunk_layers = if (dt == LSI4_DTYPE_F32 && p_len > 8) || p_len >= 512 {
             2usize
+        } else if self.layers.len() >= 28 && p_len > 8 {
+            8usize
         } else {
             self.layers.len().max(1)
         };
@@ -6830,7 +6874,7 @@ impl<B: BackendRunnerOps> ModelRunnerCore<B> {
         let gen_save_len = ws
             .max_seq_len
             .saturating_sub(saved_gen_step)
-            .min(8)
+            .min(12)
             * 4;
         let saved_gen_bytes = if gen_save_len > 0 {
             read_buf_vec(b, &ws.gen_tokens_buf, gen_off, gen_save_len)?
@@ -6841,7 +6885,7 @@ impl<B: BackendRunnerOps> ModelRunnerCore<B> {
         if ws.spec_decode_graph.is_none() {
             {
                 let mut rec = b.begin_eager()?;
-                self.record_spec_decode_cycle(b, ws, &mut rec, 4, max_gen_tokens)?;
+                self.record_spec_decode_cycle(b, ws, &mut rec, self.spec_k_draft, max_gen_tokens)?;
                 b.submit_eager_and_wait(rec)?;
             }
             b.write_buf(&ws.decode_state_buf, 0, &saved_state_bytes)?;
@@ -6850,7 +6894,9 @@ impl<B: BackendRunnerOps> ModelRunnerCore<B> {
                 b.write_buf(&ws.gen_tokens_buf, gen_off, &saved_gen_bytes)?;
             }
             let mut rec = b.begin_graph_capture()?;
-            if let Err(e) = self.record_spec_decode_cycle(b, ws, &mut rec, 4, max_gen_tokens) {
+            if let Err(e) =
+                self.record_spec_decode_cycle(b, ws, &mut rec, self.spec_k_draft, max_gen_tokens)
+            {
                 let _ = b.end_graph_capture(rec);
                 return Err(e);
             }
@@ -6886,18 +6932,34 @@ impl<B: BackendRunnerOps> ModelRunnerCore<B> {
         max_gen_tokens: u32,
         use_graph: bool,
     ) -> Result<(), String> {
+        let n_ver = self.spec_k_draft + 1;
+        let print_stats =
+            std::env::var("LSI4_PRINT_SPEC_STATS").ok().as_deref() == Some("1");
+        let mut total_main_cycles = 0u32;
+        let mut total_tail_cycles = 0u32;
+        let mut total_n1_steps = 0u32;
         let mut cur_gen = start_gen;
         while cur_gen < target_gen {
             let rem = target_gen - cur_gen;
-            if rem >= 5 {
+            if rem >= n_ver {
+                let n_cyc = rem / n_ver;
                 if use_graph {
                     let g = ws.spec_decode_graph.as_ref().unwrap();
-                    b.replay_graph_steps(g, 1)?;
+                    b.replay_graph_steps(g, n_cyc)?;
                 } else {
-                    let mut rec = b.begin_eager()?;
-                    self.record_spec_decode_cycle(b, ws, &mut rec, 4, max_gen_tokens)?;
-                    b.submit_eager_and_wait(rec)?;
+                    for _ in 0..n_cyc {
+                        let mut rec = b.begin_eager()?;
+                        self.record_spec_decode_cycle(
+                            b,
+                            ws,
+                            &mut rec,
+                            self.spec_k_draft,
+                            max_gen_tokens,
+                        )?;
+                        b.submit_eager_and_wait(rec)?;
+                    }
                 }
+                total_main_cycles += n_cyc;
                 let st = read_buf_vec(b, &ws.decode_state_buf, 0, 8)?;
                 let next_gen = read_u32_le(&st, 1);
                 if next_gen <= cur_gen {
@@ -6916,6 +6978,7 @@ impl<B: BackendRunnerOps> ModelRunnerCore<B> {
                     self.record_spec_decode_cycle(b, ws, &mut rec, 2, max_gen_tokens)?;
                     b.submit_eager_and_wait(rec)?;
                 }
+                total_tail_cycles += 1;
                 let st = read_buf_vec(b, &ws.decode_state_buf, 0, 8)?;
                 let next_gen = read_u32_le(&st, 1);
                 if next_gen <= cur_gen {
@@ -6936,8 +6999,30 @@ impl<B: BackendRunnerOps> ModelRunnerCore<B> {
                         b.submit_eager_and_wait(rec)?;
                     }
                 }
+                total_n1_steps += rem;
                 cur_gen = target_gen;
             }
+        }
+        if print_stats {
+            let emitted = cur_gen.saturating_sub(start_gen);
+            let plane_b_loads = total_main_cycles + total_tail_cycles + total_n1_steps;
+            let draft_steps = total_main_cycles * self.spec_k_draft + total_tail_cycles * 2;
+            let avg_per_cyc = if plane_b_loads > 0 {
+                (emitted as f64) / (plane_b_loads as f64)
+            } else {
+                0.0
+            };
+            eprintln!(
+                "[LSI4_SPEC_STATS] k_draft={} emitted={} main_cyc={} tail_cyc={} n1={} draft_steps={} plane_b_loads={} avg_tok_per_plane_b={:.3}",
+                self.spec_k_draft,
+                emitted,
+                total_main_cycles,
+                total_tail_cycles,
+                total_n1_steps,
+                draft_steps,
+                plane_b_loads,
+                avg_per_cyc
+            );
         }
         Ok(())
     }
@@ -6959,7 +7044,7 @@ impl<B: BackendRunnerOps> ModelRunnerCore<B> {
             });
         }
         let mut ws = self.ws.lock().unwrap();
-        let spec_needed_seq = prompt_ids.len() + (max_new_tokens as usize) + 8;
+        let spec_needed_seq = prompt_ids.len() + (max_new_tokens as usize) + 12;
         if self.can_bf16_self_spec && spec_needed_seq > ws.max_seq_len {
             let new_max_seq = (spec_needed_seq + 8).max(ws.max_seq_len);
             *ws = alloc_workspace(b, &self.cfg, new_max_seq, ws.max_prefill_n)?;
@@ -7024,7 +7109,7 @@ impl<B: BackendRunnerOps> ModelRunnerCore<B> {
         let mut ws = self.ws.lock().unwrap();
         let p_len = prompt_ids.len() as u32;
         let use_self_spec = self.can_bf16_self_spec && steps >= 3;
-        let pad_seq = if use_self_spec { 10u32 } else { 2u32 };
+        let pad_seq = if use_self_spec { 14u32 } else { 2u32 };
         if (p_len + steps + pad_seq) as usize > ws.max_seq_len {
             if use_self_spec {
                 let new_max_seq = (p_len + steps + 16) as usize;

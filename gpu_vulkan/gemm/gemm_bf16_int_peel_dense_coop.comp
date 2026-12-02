@@ -1,0 +1,769 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 BitLock Maintainers & Contributors
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : enable
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#if defined(LSI4_VK_USE_INT64) && (LSI4_VK_USE_INT64 == 1)
+#extension GL_ARB_gpu_shader_int64 : require
+#endif
+#if defined(LSI4_VK_USE_INT_DOT) && (LSI4_VK_USE_INT_DOT == 1)
+#extension GL_EXT_integer_dot_product : require
+#endif
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+
+// gpu_vulkan/gemm/gemm_bf16_int_peel_dense_coop.comp — Standalone Pure-Integer Subformat 31 Stage 2
+// Tier A SINT8 Cooperative-Matrix Batched Verify GEMM Compute Shader (BM = 16, N_TILE_COOP = 16,
+// LOCAL_SIZE_X = 256 -> 8 Subgroups/WG on SG32 [120 VGPRs, 48 Waves/WGP] & 4 Subgroups/WG on SG64,
+// 4 Bindings, 16 B Push, 10,240 B <= 16,384 B Bank-Skewed Shared Memory, 0 OpTypeFloat, 0 u128,
+// 0 Function-Array Spills, 0 K-Loop Workgroup Barriers, Dynamic SPEC_CM_M/N/K).
+//
+// What this shader computes and why the math is exact:
+//   1. Launches `grid = (ceil(M / 16), ceil(n_chunk / 16), 1)` with `LSI4_VK_LOCAL_SIZE_X = 256`
+//      (`8` Wave32 subgroups `kw = 0..7` in `SLOT_PASSES = 1` on SG32 -> 2,048 waves on `M = 4,096`
+//      with `VGPRs = 120` and `LDS = 10,240 B` sustaining 48 concurrent waves/WGP; `4` Wave64
+//      subgroups x `2` passes on SG64), processing `eff_n <= 8` in 1 pass (`n_passes8 = 1`) and
+//      `9 <= eff_n <= 16` in 2 passes of 8 tokens (`0` `a4..a7` / `hi8` register bloat).
+//   2. Streams Plane-A + Plane-B `mlo4_b` once in an unbroken 7-load `s_clause 0x6` Cold-GDDR6 burst
+//      overlapped in parallel with unit-stride block-major SoA L2-resident `x_slice_u4_buf` fetches
+//      (`blk_u4 = blk64 * pc.n_chunk * 13u`: `512 B` = `4` contiguous `128 B` GL0 cache lines per
+//      limb + `1` `128 B` cache line for `meta`, `0` strided TA/GL0 replays), stages `w_hi` and
+//      `w_lo ^ 0x80` in VUID-08986 `+16 B` bank-skewed shared memory (`stride = 20 u32 = 80 B =
+//      5 x 16 B`, 0 bank conflicts) to hoist `mA_hi`/`mA_lo` into VGPRs (`2` `s_w` loads vs `6`),
+//      and stages `b2`, `b1 ^ 0x80`, `b0 ^ 0x80` in `ColumnMajor` (`0` transpose VALU).
+//   3. Packs `[b2 (cols 0..7) | b1 ^ 0x80 (cols 8..15)]` into a single 16-column `ColumnMajor`
+//      `CoopMat` pass (`16` `v_wmma_i32_16x16x16_iu8` ops total when `any_hb0_mask != 0`, `8` when
+//      `0`, vs `24` unfused — `-33%` to `-67%` Matrix-Core & `mB` LDS ops), applies hoisted
+//      `128 * (...)` row/column bias corrections (`Primary Theorem 13`), combines via two-half
+//      `int32 -> StickyAccI64`, and reduces `kw = 0..7` across all `sub_n <= 8` tokens in one
+//      5-barrier `((kw0+kw1)+(kw2+kw3))+((kw4+kw5)+(kw6+kw7))` pass for 0-ULP bit-for-bit parity.
+//
+// Lean 4.35.0 Formal Certificates:
+//   - proofs/LosslessSparseInt4/IntegerMantissaReductionAndZeroTies.lean::
+//     bf16_sub31_sint8_coopmat_centered_limb_equivalence_exact (Primary Theorem 13),
+//     centered_u8_xor80_sint8_coopmat_bias_hoist_exact,
+//     bf16_sub31_act_tail_mask64_and_wide_exact_sticky_i64_exact (Primary Theorem 12),
+//     bf16_modular_cache_staged_sub31_and_pure_int_passthrough_exact (Primary Theorem 11),
+//     bf16_pure_integer_full16_cascade_plane_ab_and_batched_verify_exact (Primary Theorem 10),
+//     two_limb_int8_uint8_dot_exact
+//   - proofs/LosslessSparseInt4/Rdna4ConvIm2colEquivalence.lean::encode2D_decode2D_bijection
+//   - proofs/LosslessSparseInt4/VulkanPortableRuntime.lean::{vulkan_coopmat_mnk_tiling_bijection,
+//     vulkan_opsdot_eq_vdot4_exact, vulkan_sticky_i64_and_u128_merge_no_overflow_exact}.
+//
+// Used by:
+//   - Compiled by gpu_vulkan/build_and_audit.py -> gpu_vulkan/bin/gemm_bf16_int_peel_dense_tier_a_full.spv
+//   - Dispatched by engine/src/backends/vulkan/launchers.rs::record_gemv_bf16_int_peel (Stage 2, n_chunk >= 4)
+//
+// Calls:
+//   - gpu_vulkan/common/{storage_accessors, dot_and_coopmat_ops, bf16_int_peel_unpack}.glsl.
+
+#include "storage_accessors.glsl"
+#include "dot_and_coopmat_ops.glsl"
+#include "bf16_int_peel_unpack.glsl"
+
+layout(constant_id = 0) const uint SPEC_CM_M = 16u;
+layout(constant_id = 1) const uint SPEC_CM_N = 16u;
+layout(constant_id = 2) const uint SPEC_CM_K = 32u;
+
+layout(local_size_x = LSI4_VK_LOCAL_SIZE_X, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly  buffer PlanesBuf    { uint  data[]; } planes_buf;
+layout(set = 0, binding = 0, std430) readonly  buffer PlanesBufU2  { uvec2 data[]; } planes_u2_buf;
+layout(set = 0, binding = 1, std430) readonly  buffer McPlanBuf    { uint  data[]; } mc_plan_buf;
+layout(set = 0, binding = 2, std430) readonly  buffer XSliceBufU4  { uvec4 data[]; } x_slice_u4_buf;
+layout(set = 0, binding = 3, std430) writeonly buffer AccI64Buf    { uvec4 data[]; } acc_i64_buf;
+
+layout(push_constant) uniform GemmBf16IntPeelDenseCoopPush {
+    uint M;
+    uint n_chunk;
+    uint K;
+    uint _pad0;
+} pc;
+
+const uint N_TILE_COOP = 16u;
+const uint SHM_ROW_U32 = 20u;        // 20 x u32 = 80 B = 5 x 16 B (VUID-08986 + 0 bank conflicts)
+const uint SHM_SG_STRIDE_U32 = 320u; // 16 rows x 20 u32 = 1,280 B per subgroup (`8 x 1,280 = 10,240 B`)
+
+shared uint s_shm[2560];
+
+int sum_s8x16_uvec4(uvec4 v) {
+    int s = vk_dot4_ss_i32(v.x, 0x01010101u, 0);
+    s = vk_dot4_ss_i32(v.y, 0x01010101u, s);
+    s = vk_dot4_ss_i32(v.z, 0x01010101u, s);
+    return vk_dot4_ss_i32(v.w, 0x01010101u, s);
+}
+
+int sum_u8x16_uvec4(uvec4 v) {
+    int s = vk_dot4_uu_i32(v.x, 0x01010101u, 0);
+    s = vk_dot4_uu_i32(v.y, 0x01010101u, s);
+    s = vk_dot4_uu_i32(v.z, 0x01010101u, s);
+    return vk_dot4_uu_i32(v.w, 0x01010101u, s);
+}
+
+int sum_s8x32_words(uint w0, uint w1, uint w2, uint w3, uint w4, uint w5, uint w6, uint w7) {
+    int s = vk_dot4_ss_i32(w0, 0x01010101u, 0);
+    s = vk_dot4_ss_i32(w1, 0x01010101u, s);
+    s = vk_dot4_ss_i32(w2, 0x01010101u, s);
+    s = vk_dot4_ss_i32(w3, 0x01010101u, s);
+    s = vk_dot4_ss_i32(w4, 0x01010101u, s);
+    s = vk_dot4_ss_i32(w5, 0x01010101u, s);
+    s = vk_dot4_ss_i32(w6, 0x01010101u, s);
+    return vk_dot4_ss_i32(w7, 0x01010101u, s);
+}
+
+StickyAccI64 merge_sticky_pair_or_zero(StickyAccI64 lhs, StickyAccI64 rhs) {
+    if (lsi4_i64_is_zero(rhs.acc)) return lhs;
+    if (lsi4_i64_is_zero(lhs.acc)) return rhs;
+    uint hi_l = lsi4_u64_hi32(lsi4_u64_abs_i64(lhs.acc));
+    uint hi_r = lsi4_u64_hi32(lsi4_u64_abs_i64(rhs.acc));
+    int diff = lhs.exp2 - rhs.exp2;
+    if (((hi_l | hi_r) >> 15u) == 0u && diff >= -14 && diff <= 14) {
+        Lsi4I64 sum64 = (diff >= 0)
+            ? lsi4_i64_add(lsi4_i64_shl_safe(lhs.acc, uint(diff)), rhs.acc)
+            : lsi4_i64_add(lhs.acc, lsi4_i64_shl_safe(rhs.acc, uint(-diff)));
+        int e_min = (diff >= 0) ? rhs.exp2 : lhs.exp2;
+        return sticky_acc_i64_canonicalize(StickyAccI64(sum64, e_min));
+    }
+    return sticky_acc_i64_merge(lhs, rhs);
+}
+
+StickyAccI64 load_shm_sticky(uint idx) {
+    return StickyAccI64(
+        lsi4_i64_from_uvec2(uvec2(s_shm[idx], s_shm[512u + idx])),
+        int(s_shm[1024u + idx])
+    );
+}
+
+void store_shm_sticky(uint idx, StickyAccI64 v) {
+    uvec2 au = lsi4_i64_to_uvec2(v.acc);
+    s_shm[idx]         = au.x;
+    s_shm[512u + idx]  = au.y;
+    s_shm[1024u + idx] = uint(v.exp2);
+}
+
+Lsi4I64 lsi4_i64_shl_lt32(Lsi4I64 a, uint s) {
+#if defined(LSI4_VK_USE_INT64) && (LSI4_VK_USE_INT64 == 1)
+    return int64_t(uint64_t(a) << s);
+#else
+    return uvec2_shl(a, s);
+#endif
+}
+
+// Fast exact 2-half int32 -> int64 limb combiner (`|raw2*256 + d1| < 2^29 < 2^31 - 1` and
+// `|d0*256 + dn1| <= 1,600,127,040 < 2^31 - 1` by `two_limb_int8_uint8_dot_exact`).
+bool compute_tok_blk_from_meta(
+    uint tok_j,
+    int raw2,
+    int raw1,
+    int raw0,
+    int rawn1,
+    uint emax_j,
+    int sb2,
+    int sb1,
+    int sb0,
+    int s_wh,
+    int s_wls,
+    uint et,
+    uint valid_tok_mask,
+    uint any_hb0_mask,
+    out Lsi4I64 blk_val,
+    out int blk_exp
+) {
+    if ((valid_tok_mask & (1u << tok_j)) == 0u) {
+        blk_val = lsi4_i64_zero();
+        blk_exp = 0;
+        return false;
+    }
+    bool hb0_j = (any_hb0_mask & (1u << tok_j)) != 0u;
+    int d1    = raw1 + ((s_wh + sb2) << 7);
+    int d0    = raw0 + ((s_wls + sb1 + (hb0_j ? s_wh : 0)) << 7);
+    int dn1   = hb0_j ? (rawn1 + ((s_wls + sb0) << 7)) : 0;
+    int top32 = hb0_j ? ((raw2 << 8) + d1) : raw2;
+    int bot32 = hb0_j ? ((d0 << 8) + dn1) : ((d1 << 8) + d0);
+    blk_val = lsi4_i64_add(
+        lsi4_i64_shl_lt32(lsi4_i64_from_i32(top32), 16u),
+        lsi4_i64_from_i32(bot32)
+    );
+    blk_exp = int(et) + int(emax_j) - (hb0_j ? 290 : 282);
+    return true;
+}
+
+bool try_fast_blk_accum_lt32(
+    inout StickyAccI64 cur,
+    inout uint sticky_dirty_mask,
+    uint t_bit,
+    Lsi4I64 blk_val,
+    int blk_exp
+) {
+    if (lsi4_i64_is_zero(blk_val)) {
+        return true;
+    }
+    if (lsi4_i64_is_zero(cur.acc)) {
+        cur = StickyAccI64(blk_val, blk_exp);
+        sticky_dirty_mask &= ~t_bit;
+        return true;
+    }
+    if ((sticky_dirty_mask & t_bit) == 0u) {
+        uint hi_abs = lsi4_u64_hi32(lsi4_u64_abs_i64(cur.acc));
+        int diff = blk_exp - cur.exp2;
+        if ((hi_abs >> 28u) == 0u && diff >= 0 && diff <= 16) {
+            cur.acc = lsi4_i64_add(cur.acc, lsi4_i64_shl_lt32(blk_val, uint(diff)));
+            return true;
+        }
+        if (diff >= -28 && diff < 0 && (hi_abs >> (28u - uint(-diff))) == 0u) {
+            cur.acc = lsi4_i64_add(lsi4_i64_shl_lt32(cur.acc, uint(-diff)), blk_val);
+            cur.exp2 = blk_exp;
+            return true;
+        }
+    }
+    return false;
+}
+
+void main() {
+    uint tile_m = gl_WorkGroupID.x;
+    uint tok_tile = gl_WorkGroupID.y * N_TILE_COOP;
+    uint eff_n = (tok_tile < pc.n_chunk) ? min(N_TILE_COOP, pc.n_chunk - tok_tile) : 0u;
+    if (eff_n == 0u || tile_m * 16u >= pc.M || pc.K == 0u) {
+        return;
+    }
+
+    uint lid = gl_LocalInvocationID.x;
+    uint sg_id = gl_SubgroupID;
+    uint sg_lane = gl_SubgroupInvocationID;
+    uint lane32 = sg_lane & 31u;
+    uint r_loc = lane32 & 15u;
+    uint half16 = lane32 >> 4u;
+    uint sg_base = sg_id * SHM_SG_STRIDE_U32;
+
+    uint num_b64 = (pc.K + 63u) >> 6u;
+    uint bbase = LSI4_MC_HEADER_WORDS;
+    uint p_off = mc_plan_buf.data[bbase + LSI4_MC_BKT_PLANE_OFF];
+    uint va_base_w = (p_off + mc_plan_buf.data[bbase + LSI4_MC_BKT_VA_REL_OFF]) >> 2u;
+    uint aux_base_w = (p_off + mc_plan_buf.data[bbase + LSI4_MC_BKT_AUX_REL_OFF]) >> 2u;
+    uint sc_base_w = (p_off + mc_plan_buf.data[bbase + LSI4_MC_BKT_SCALE_REL_OFF]) >> 2u;
+    uint tcount = (aux_base_w - va_base_w) / 192u;
+    uint mlo4_base_w = aux_base_w + tcount * 32u;
+
+    uint row = tile_m * 16u + r_loc;
+    bool valid_row = (sg_lane < 32u) && (row < pc.M);
+    uint x_tok0 = lane32 >> 2u;
+    uint x_u4 = lane32 & 3u;
+    uint w_dst = sg_base + r_loc * SHM_ROW_U32 + half16 * 2u;
+    uint x_dst0 = sg_base + x_tok0 * SHM_ROW_U32 + x_u4 * 4u;
+    uint c_row = sg_base + r_loc * SHM_ROW_U32 + half16;
+
+    bool eight_subgroups = (gl_NumSubgroups >= 8u);
+    uint sp_passes = eight_subgroups ? 1u : 2u;
+    uint num_kw_local = eight_subgroups ? 8u : 4u;
+    uint half_kw_local = num_kw_local >> 1u;
+    uint tail_stages = eight_subgroups ? 2u : 1u;
+    uint n_passes8 = (eff_n + 7u) >> 3u;
+
+    [[dont_unroll]] for (uint np = 0u; np < n_passes8; ++np) {
+        if (np > 0u) {
+            barrier();
+        }
+        uint sub_tok_base = tok_tile + np * 8u;
+        uint sub_n = min(8u, eff_n - np * 8u);
+        uint j_cnt = (sub_n + 1u) >> 1u;
+        uint tok_m = min(sg_lane, sub_n - 1u);
+        uint x_tok0_c = min(x_tok0, sub_n - 1u);
+        StickyAccI64 sv_sg64 = sticky_acc_i64_zero();
+
+        [[dont_unroll]] for (uint sp = 0u; sp < sp_passes; ++sp) {
+            if (sp > 0u) {
+                barrier();
+            }
+            uint kw = eight_subgroups ? sg_id : (sp * 4u + sg_id);
+
+            StickyAccI64 a0 = sticky_acc_i64_zero();
+            StickyAccI64 a1 = sticky_acc_i64_zero();
+            StickyAccI64 a2 = sticky_acc_i64_zero();
+            StickyAccI64 a3 = sticky_acc_i64_zero();
+            uint dirty_mask = 0u;
+            uint active_k_iters = (kw < num_b64) ? (((num_b64 - 1u - kw) >> 3u) + 1u) : 0u;
+
+            [[dont_unroll]] for (uint ki = 0u; ki < active_k_iters; ++ki) {
+                uint blk64 = ki * 8u + kw;
+                uint tid   = tile_m * num_b64 + blk64;
+                uint va_u2 = (va_base_w >> 1u) + tid * 96u + lane32;
+                uint ml_u2 = (mlo4_base_w >> 1u) + tid * 64u + lane32;
+                uint blk_u4    = blk64 * pc.n_chunk * 13u;
+                uint b_lane_u4 = blk_u4 + (sub_tok_base + x_tok0_c) * 4u + x_u4;
+
+                // 1. Parallel 7-load Cold-GDDR6 weight clause + unit-stride 512 B block-major SoA L2 `x_slice` fetch.
+                uvec2 v_sm01 = planes_u2_buf.data[va_u2 + 0u];
+                uvec2 v_sm23 = planes_u2_buf.data[va_u2 + 32u];
+                uvec2 v_dh   = planes_u2_buf.data[va_u2 + 64u];
+                uint  db0    = planes_buf.data[aux_base_w + tid * 32u + lane32];
+                uvec2 v_ml01 = planes_u2_buf.data[ml_u2 + 0u];
+                uvec2 v_ml23 = planes_u2_buf.data[ml_u2 + 32u];
+                uint  sc_raw = planes_buf.data[sc_base_w + tid * 4u + (r_loc >> 2u)];
+
+                uint  meta_raw = x_slice_u4_buf.data[blk_u4 + pc.n_chunk * 12u + sub_tok_base + tok_m].x;
+                uvec4 ld0_b2   = x_slice_u4_buf.data[b_lane_u4];
+                uvec4 ld0_b1   = x_slice_u4_buf.data[b_lane_u4 + pc.n_chunk * 4u];
+                uvec4 ld0_b0   = x_slice_u4_buf.data[b_lane_u4 + pc.n_chunk * 8u];
+
+                uint wh0l, wl0l, wh0h, wl0h, wh1l, wl1l, wh1h, wl1h;
+                uint wh2l, wl2l, wh2h, wl2h, wh3l, wl3l, wh3h, wl3h;
+                unpack_sub31_tile_weights_32col(
+                    v_sm01, v_sm23, v_ml01, v_ml23, v_dh, db0,
+                    wh0l, wl0l, wh0h, wl0h, wh1l, wl1l, wh1h, wl1h,
+                    wh2l, wl2l, wh2h, wl2h, wh3l, wl3l, wh3h, wl3h
+                );
+
+                uint et = (sc_raw >> ((r_loc & 3u) << 3u)) & 0xFFu;
+                bool valid_w = valid_row && (et != 0u);
+                uint meta_t = (sg_lane < sub_n) ? meta_raw : 0u;
+                bool valid_tok_lane = (sg_lane < sub_n)
+                    && (meta_t != 0u)
+                    && ((meta_t & LSI4_PEEL_META_INX) == 0u);
+                bool hb0_tok_lane = valid_tok_lane && ((meta_t & LSI4_PEEL_META_HB0) != 0u);
+                uint valid_tok_mask = subgroupBallot(valid_tok_lane).x & 0xFFu;
+                uint any_hb0_mask   = subgroupBallot(hb0_tok_lane).x & 0xFFu;
+                uint valid_w_mask   = subgroupBallot(valid_w).x;
+
+                bool ok0_v   = (sg_lane < 32u) && ((valid_tok_mask & (1u << x_tok0)) != 0u);
+                bool ok0_hb0 = (sg_lane < 32u) && ((any_hb0_mask   & (1u << x_tok0)) != 0u);
+                uvec4 v0_b2 = ok0_v   ? ld0_b2 : uvec4(0u);
+                uvec4 v0_b1 = ok0_v   ? ld0_b1 : uvec4(0u);
+                uvec4 v0_b0 = ok0_hb0 ? ld0_b0 : uvec4(0u);
+                int ps0_b2 = sum_s8x16_uvec4(v0_b2);
+                int ps0_b1 = sum_u8x16_uvec4(v0_b1);
+                int ps0_b0 = sum_u8x16_uvec4(v0_b0);
+                if (gl_SubgroupSize >= 4u) {
+                    ps0_b2 += subgroupShuffleXor(ps0_b2, 1u); ps0_b2 += subgroupShuffleXor(ps0_b2, 2u);
+                    ps0_b1 += subgroupShuffleXor(ps0_b1, 1u); ps0_b1 += subgroupShuffleXor(ps0_b1, 2u);
+                    ps0_b0 += subgroupShuffleXor(ps0_b0, 1u); ps0_b0 += subgroupShuffleXor(ps0_b0, 2u);
+                }
+
+                if (valid_tok_mask == 0u || valid_w_mask == 0u) {
+                    continue;
+                }
+
+                uint wls0l = center_u8x4_to_s8x4(wl0l);
+                uint wls0h = center_u8x4_to_s8x4(wl0h);
+                uint wls1l = center_u8x4_to_s8x4(wl1l);
+                uint wls1h = center_u8x4_to_s8x4(wl1h);
+                uint wls2l = center_u8x4_to_s8x4(wl2l);
+                uint wls2h = center_u8x4_to_s8x4(wl2h);
+                uint wls3l = center_u8x4_to_s8x4(wl3l);
+                uint wls3h = center_u8x4_to_s8x4(wl3h);
+
+                int s_wh  = sum_s8x32_words(wh0l, wh0h, wh1l, wh1h, wh2l, wh2h, wh3l, wh3h);
+                int s_wls = sum_s8x32_words(wls0l, wls0h, wls1l, wls1h, wls2l, wls2h, wls3l, wls3h);
+                if (gl_SubgroupSize >= 32u) {
+                    s_wh  += subgroupShuffleXor(s_wh, 16u);
+                    s_wls += subgroupShuffleXor(s_wls, 16u);
+                }
+
+                if (sg_lane < 32u) {
+                    s_shm[w_dst +  0u] = wh0l; s_shm[w_dst +  1u] = wh0h;
+                    s_shm[w_dst +  4u] = wh1l; s_shm[w_dst +  5u] = wh1h;
+                    s_shm[w_dst +  8u] = wh2l; s_shm[w_dst +  9u] = wh2h;
+                    s_shm[w_dst + 12u] = wh3l; s_shm[w_dst + 13u] = wh3h;
+                    if (sg_lane < 8u) {
+                        s_shm[sg_base + sg_lane * SHM_ROW_U32 + 16u] = meta_t & LSI4_PEEL_META_EMAX_MASK;
+                    }
+                    if (x_u4 == 0u) {
+                        uint m_tok0 = sg_base + x_tok0 * SHM_ROW_U32;
+                        s_shm[m_tok0 + 17u] = uint(ps0_b2);
+                        s_shm[m_tok0 + 18u] = uint(ps0_b1);
+                        s_shm[m_tok0 + 19u] = uint(ps0_b0);
+                    }
+                }
+                subgroupMemoryBarrierShared();
+                subgroupBarrier();
+
+                // 2. Specialized [16 x 16 x {16, 32, 64}] path (`120` VGPRs, `Occ = 12`) + dynamic fallback.
+                if (SPEC_CM_M == 16u && SPEC_CM_N == 16u && SPEC_CM_K >= 16u) {
+                    coopmat<int8_t, gl_ScopeSubgroup, SPEC_CM_M, SPEC_CM_K, gl_MatrixUseA> mA_hi0;
+                    coopmat<int8_t, gl_ScopeSubgroup, SPEC_CM_M, SPEC_CM_K, gl_MatrixUseA> mA_hi1;
+                    coopmat<int8_t, gl_ScopeSubgroup, SPEC_CM_M, SPEC_CM_K, gl_MatrixUseA> mA_hi2;
+                    coopmat<int8_t, gl_ScopeSubgroup, SPEC_CM_M, SPEC_CM_K, gl_MatrixUseA> mA_hi3;
+                    coopMatLoad(mA_hi0, s_shm, sg_base + 0u, SHM_ROW_U32, gl_CooperativeMatrixLayoutRowMajor);
+                    if (SPEC_CM_K <= 32u) {
+                        coopMatLoad(mA_hi1, s_shm, sg_base + (SPEC_CM_K >> 2u), SHM_ROW_U32, gl_CooperativeMatrixLayoutRowMajor);
+                    }
+                    if (SPEC_CM_K == 16u) {
+                        coopMatLoad(mA_hi2, s_shm, sg_base + 8u,  SHM_ROW_U32, gl_CooperativeMatrixLayoutRowMajor);
+                        coopMatLoad(mA_hi3, s_shm, sg_base + 12u, SHM_ROW_U32, gl_CooperativeMatrixLayoutRowMajor);
+                    }
+                    subgroupMemoryBarrierShared();
+                    subgroupBarrier();
+
+                    if (sg_lane < 32u) {
+                        s_shm[w_dst +  0u] = wls0l; s_shm[w_dst +  1u] = wls0h;
+                        s_shm[w_dst +  4u] = wls1l; s_shm[w_dst +  5u] = wls1h;
+                        s_shm[w_dst +  8u] = wls2l; s_shm[w_dst +  9u] = wls2h;
+                        s_shm[w_dst + 12u] = wls3l; s_shm[w_dst + 13u] = wls3h;
+                    }
+                    subgroupMemoryBarrierShared();
+                    subgroupBarrier();
+
+                    coopmat<int8_t, gl_ScopeSubgroup, SPEC_CM_M, SPEC_CM_K, gl_MatrixUseA> mA_lo0;
+                    coopmat<int8_t, gl_ScopeSubgroup, SPEC_CM_M, SPEC_CM_K, gl_MatrixUseA> mA_lo1;
+                    coopmat<int8_t, gl_ScopeSubgroup, SPEC_CM_M, SPEC_CM_K, gl_MatrixUseA> mA_lo2;
+                    coopmat<int8_t, gl_ScopeSubgroup, SPEC_CM_M, SPEC_CM_K, gl_MatrixUseA> mA_lo3;
+                    coopMatLoad(mA_lo0, s_shm, sg_base + 0u, SHM_ROW_U32, gl_CooperativeMatrixLayoutRowMajor);
+                    if (SPEC_CM_K <= 32u) {
+                        coopMatLoad(mA_lo1, s_shm, sg_base + (SPEC_CM_K >> 2u), SHM_ROW_U32, gl_CooperativeMatrixLayoutRowMajor);
+                    }
+                    if (SPEC_CM_K == 16u) {
+                        coopMatLoad(mA_lo2, s_shm, sg_base + 8u,  SHM_ROW_U32, gl_CooperativeMatrixLayoutRowMajor);
+                        coopMatLoad(mA_lo3, s_shm, sg_base + 12u, SHM_ROW_U32, gl_CooperativeMatrixLayoutRowMajor);
+                    }
+                    subgroupMemoryBarrierShared();
+                    subgroupBarrier();
+
+                    // Pass A (`[b2 (cols 0..7) | b1 ^ 0x80 (cols 8..15)]`): `v0_b2` & `v0_b1` BOTH die
+                    // immediately; 8 WMMAs compute `raw2` (`mA_hi*b2`), `raw1` (`mA_hi*b1c + mA_lo*b2`),
+                    // and `mA_lo*b1c` in one fused 16-column tile (`-33%` Matrix-Core & `mB` LDS ops!).
+                    if (sg_lane < 32u) {
+                        uvec4 st1_0 = ok0_v ? (v0_b1 ^ uvec4(0x80808080u)) : uvec4(0u);
+                        uint x_dst8 = x_dst0 + 8u * SHM_ROW_U32;
+                        s_shm[x_dst0 + 0u] = v0_b2.x; s_shm[x_dst0 + 1u] = v0_b2.y;
+                        s_shm[x_dst0 + 2u] = v0_b2.z; s_shm[x_dst0 + 3u] = v0_b2.w;
+                        s_shm[x_dst8 + 0u] = st1_0.x; s_shm[x_dst8 + 1u] = st1_0.y;
+                        s_shm[x_dst8 + 2u] = st1_0.z; s_shm[x_dst8 + 3u] = st1_0.w;
+                    }
+                    subgroupMemoryBarrierShared();
+                    subgroupBarrier();
+                    int raw2_0 = 0, raw2_1 = 0, raw2_2 = 0, raw2_3 = 0;
+                    int raw1_0 = 0, raw1_1 = 0, raw1_2 = 0, raw1_3 = 0;
+                    int raw0_0 = 0, raw0_1 = 0, raw0_2 = 0, raw0_3 = 0;
+                    int rawn1_0 = 0, rawn1_1 = 0, rawn1_2 = 0, rawn1_3 = 0;
+                    {
+                        coopmat<int, gl_ScopeSubgroup, SPEC_CM_M, SPEC_CM_N, gl_MatrixUseAccumulator> mC_hi =
+                            coopmat<int, gl_ScopeSubgroup, SPEC_CM_M, SPEC_CM_N, gl_MatrixUseAccumulator>(0);
+                        coopmat<int, gl_ScopeSubgroup, SPEC_CM_M, SPEC_CM_N, gl_MatrixUseAccumulator> mC_lo =
+                            coopmat<int, gl_ScopeSubgroup, SPEC_CM_M, SPEC_CM_N, gl_MatrixUseAccumulator>(0);
+                        coopmat<int8_t, gl_ScopeSubgroup, SPEC_CM_K, SPEC_CM_N, gl_MatrixUseB> mB;
+                        coopMatLoad(mB, s_shm, sg_base + 0u, SHM_ROW_U32, gl_CooperativeMatrixLayoutColumnMajor);
+                        mC_hi = coopMatMulAdd(mA_hi0, mB, mC_hi);
+                        mC_lo = coopMatMulAdd(mA_lo0, mB, mC_lo);
+                        if (SPEC_CM_K <= 32u) {
+                            coopMatLoad(mB, s_shm, sg_base + (SPEC_CM_K >> 2u), SHM_ROW_U32, gl_CooperativeMatrixLayoutColumnMajor);
+                            mC_hi = coopMatMulAdd(mA_hi1, mB, mC_hi);
+                            mC_lo = coopMatMulAdd(mA_lo1, mB, mC_lo);
+                        }
+                        if (SPEC_CM_K == 16u) {
+                            coopMatLoad(mB, s_shm, sg_base + 8u, SHM_ROW_U32, gl_CooperativeMatrixLayoutColumnMajor);
+                            mC_hi = coopMatMulAdd(mA_hi2, mB, mC_hi);
+                            mC_lo = coopMatMulAdd(mA_lo2, mB, mC_lo);
+                            coopMatLoad(mB, s_shm, sg_base + 12u, SHM_ROW_U32, gl_CooperativeMatrixLayoutColumnMajor);
+                            mC_hi = coopMatMulAdd(mA_hi3, mB, mC_hi);
+                            mC_lo = coopMatMulAdd(mA_lo3, mB, mC_lo);
+                        }
+                        subgroupMemoryBarrierShared();
+                        subgroupBarrier();
+                        coopMatStore(mC_hi, s_shm, sg_base, SHM_ROW_U32, gl_CooperativeMatrixLayoutRowMajor);
+                        subgroupMemoryBarrierShared();
+                        subgroupBarrier();
+                        if (valid_w) {
+                            raw2_0 = int(s_shm[c_row +  0u]); raw2_1 = int(s_shm[c_row +  2u]);
+                            raw2_2 = int(s_shm[c_row +  4u]); raw2_3 = int(s_shm[c_row +  6u]);
+                            raw1_0 = int(s_shm[c_row +  8u]); raw1_1 = int(s_shm[c_row + 10u]);
+                            raw1_2 = int(s_shm[c_row + 12u]); raw1_3 = int(s_shm[c_row + 14u]);
+                        }
+                        subgroupMemoryBarrierShared();
+                        subgroupBarrier();
+                        coopMatStore(mC_lo, s_shm, sg_base, SHM_ROW_U32, gl_CooperativeMatrixLayoutRowMajor);
+                        subgroupMemoryBarrierShared();
+                        subgroupBarrier();
+                        if (valid_w) {
+                            raw1_0 += int(s_shm[c_row +  0u]); raw1_1 += int(s_shm[c_row +  2u]);
+                            raw1_2 += int(s_shm[c_row +  4u]); raw1_3 += int(s_shm[c_row +  6u]);
+                            raw0_0  = int(s_shm[c_row +  8u]); raw0_1  = int(s_shm[c_row + 10u]);
+                            raw0_2  = int(s_shm[c_row + 12u]); raw0_3  = int(s_shm[c_row + 14u]);
+                        }
+                        subgroupMemoryBarrierShared();
+                        subgroupBarrier();
+                    }
+
+                    // Pass B (`b0 ^ 0x80` in cols 0..7 when `any_hb0_mask != 0`): `v0_b0` & `mA` die!
+                    if (any_hb0_mask != 0u) {
+                        if (sg_lane < 32u) {
+                            uvec4 st0_0 = ok0_hb0 ? (v0_b0 ^ uvec4(0x80808080u)) : uvec4(0u);
+                            s_shm[x_dst0 + 0u] = st0_0.x; s_shm[x_dst0 + 1u] = st0_0.y;
+                            s_shm[x_dst0 + 2u] = st0_0.z; s_shm[x_dst0 + 3u] = st0_0.w;
+                        }
+                        subgroupMemoryBarrierShared();
+                        subgroupBarrier();
+                        coopmat<int, gl_ScopeSubgroup, SPEC_CM_M, SPEC_CM_N, gl_MatrixUseAccumulator> mC_0b =
+                            coopmat<int, gl_ScopeSubgroup, SPEC_CM_M, SPEC_CM_N, gl_MatrixUseAccumulator>(0);
+                        coopmat<int, gl_ScopeSubgroup, SPEC_CM_M, SPEC_CM_N, gl_MatrixUseAccumulator> mC_neg1 =
+                            coopmat<int, gl_ScopeSubgroup, SPEC_CM_M, SPEC_CM_N, gl_MatrixUseAccumulator>(0);
+                        {
+                            coopmat<int8_t, gl_ScopeSubgroup, SPEC_CM_K, SPEC_CM_N, gl_MatrixUseB> mB;
+                            coopMatLoad(mB, s_shm, sg_base + 0u, SHM_ROW_U32, gl_CooperativeMatrixLayoutColumnMajor);
+                            mC_0b   = coopMatMulAdd(mA_hi0, mB, mC_0b);
+                            mC_neg1 = coopMatMulAdd(mA_lo0, mB, mC_neg1);
+                            if (SPEC_CM_K <= 32u) {
+                                coopMatLoad(mB, s_shm, sg_base + (SPEC_CM_K >> 2u), SHM_ROW_U32, gl_CooperativeMatrixLayoutColumnMajor);
+                                mC_0b   = coopMatMulAdd(mA_hi1, mB, mC_0b);
+                                mC_neg1 = coopMatMulAdd(mA_lo1, mB, mC_neg1);
+                            }
+                            if (SPEC_CM_K == 16u) {
+                                coopMatLoad(mB, s_shm, sg_base + 8u, SHM_ROW_U32, gl_CooperativeMatrixLayoutColumnMajor);
+                                mC_0b   = coopMatMulAdd(mA_hi2, mB, mC_0b);
+                                mC_neg1 = coopMatMulAdd(mA_lo2, mB, mC_neg1);
+                                coopMatLoad(mB, s_shm, sg_base + 12u, SHM_ROW_U32, gl_CooperativeMatrixLayoutColumnMajor);
+                                mC_0b   = coopMatMulAdd(mA_hi3, mB, mC_0b);
+                                mC_neg1 = coopMatMulAdd(mA_lo3, mB, mC_neg1);
+                            }
+                        }
+                        subgroupMemoryBarrierShared();
+                        subgroupBarrier();
+                        coopMatStore(mC_0b, s_shm, sg_base, SHM_ROW_U32, gl_CooperativeMatrixLayoutRowMajor);
+                        subgroupMemoryBarrierShared();
+                        subgroupBarrier();
+                        if (valid_w) {
+                            raw0_0 += int(s_shm[c_row + 0u]); raw0_1 += int(s_shm[c_row + 2u]);
+                            raw0_2 += int(s_shm[c_row + 4u]); raw0_3 += int(s_shm[c_row + 6u]);
+                        }
+                        subgroupMemoryBarrierShared();
+                        subgroupBarrier();
+                        coopMatStore(mC_neg1, s_shm, sg_base, SHM_ROW_U32, gl_CooperativeMatrixLayoutRowMajor);
+                        subgroupMemoryBarrierShared();
+                        subgroupBarrier();
+                        if (valid_w) {
+                            rawn1_0 = int(s_shm[c_row + 0u]); rawn1_1 = int(s_shm[c_row + 2u]);
+                            rawn1_2 = int(s_shm[c_row + 4u]); rawn1_3 = int(s_shm[c_row + 6u]);
+                        }
+                    }
+
+                    if (valid_w) {
+                        uint m_base = sg_base + half16 * SHM_ROW_U32 + 16u;
+                        uint slow_mask = 0u;
+                        Lsi4I64 bv0 = lsi4_i64_zero(), bv1 = lsi4_i64_zero(), bv2 = lsi4_i64_zero(), bv3 = lsi4_i64_zero();
+                        int be0 = 0, be1 = 0, be2 = 0, be3 = 0;
+
+                        uint em0 = s_shm[m_base + 0u];
+                        int sb20 = int(s_shm[m_base + 1u]), sb10 = int(s_shm[m_base + 2u]), sb00 = int(s_shm[m_base + 3u]);
+                        if (compute_tok_blk_from_meta(0u + half16, raw2_0, raw1_0, raw0_0, rawn1_0, em0, sb20, sb10, sb00, s_wh, s_wls, et, valid_tok_mask, any_hb0_mask, bv0, be0)) {
+                            if (!try_fast_blk_accum_lt32(a0, dirty_mask, 1u, bv0, be0)) slow_mask |= 1u;
+                        }
+                        if (j_cnt > 1u) {
+                            uint em1 = s_shm[m_base + 40u];
+                            int sb21 = int(s_shm[m_base + 41u]), sb11 = int(s_shm[m_base + 42u]), sb01 = int(s_shm[m_base + 43u]);
+                            if (compute_tok_blk_from_meta(2u + half16, raw2_1, raw1_1, raw0_1, rawn1_1, em1, sb21, sb11, sb01, s_wh, s_wls, et, valid_tok_mask, any_hb0_mask, bv1, be1)) {
+                                if (!try_fast_blk_accum_lt32(a1, dirty_mask, 2u, bv1, be1)) slow_mask |= 2u;
+                            }
+                        }
+                        if (j_cnt > 2u) {
+                            uint em2 = s_shm[m_base + 80u];
+                            int sb22 = int(s_shm[m_base + 81u]), sb12 = int(s_shm[m_base + 82u]), sb02 = int(s_shm[m_base + 83u]);
+                            if (compute_tok_blk_from_meta(4u + half16, raw2_2, raw1_2, raw0_2, rawn1_2, em2, sb22, sb12, sb02, s_wh, s_wls, et, valid_tok_mask, any_hb0_mask, bv2, be2)) {
+                                if (!try_fast_blk_accum_lt32(a2, dirty_mask, 4u, bv2, be2)) slow_mask |= 4u;
+                            }
+                        }
+                        if (j_cnt > 3u) {
+                            uint em3 = s_shm[m_base + 120u];
+                            int sb23 = int(s_shm[m_base + 121u]), sb13 = int(s_shm[m_base + 122u]), sb03 = int(s_shm[m_base + 123u]);
+                            if (compute_tok_blk_from_meta(6u + half16, raw2_3, raw1_3, raw0_3, rawn1_3, em3, sb23, sb13, sb03, s_wh, s_wls, et, valid_tok_mask, any_hb0_mask, bv3, be3)) {
+                                if (!try_fast_blk_accum_lt32(a3, dirty_mask, 8u, bv3, be3)) slow_mask |= 8u;
+                            }
+                        }
+
+                        if (slow_mask != 0u) {
+                            [[dont_unroll]] for (uint j = 0u; j < j_cnt; ++j) {
+                                uint j_bit = 1u << j;
+                                if ((slow_mask & j_bit) != 0u) {
+                                    Lsi4I64 bv = (j < 2u) ? ((j == 0u) ? bv0 : bv1) : ((j == 2u) ? bv2 : bv3);
+                                    int be     = (j < 2u) ? ((j == 0u) ? be0 : be1) : ((j == 2u) ? be2 : be3);
+                                    StickyAccI64 cur = (j < 2u) ? ((j == 0u) ? a0 : a1) : ((j == 2u) ? a2 : a3);
+                                    merge_exact_blk_into_sticky_i64(cur, dirty_mask, j_bit, bv, be);
+                                    if (j == 0u)      a0 = cur;
+                                    else if (j == 1u) a1 = cur;
+                                    else if (j == 2u) a2 = cur;
+                                    else              a3 = cur;
+                                }
+                            }
+                        }
+                    }
+                    subgroupMemoryBarrierShared();
+                    subgroupBarrier();
+                } else {
+                    // Generic dynamic `(SPEC_CM_M in {8,16}, SPEC_CM_N in {8,16}, SPEC_CM_K in {8,16,32,64})`
+                    // path certified by `vulkan_coopmat_mnk_tiling_bijection` (DCE'd on 16x16x{16,32,64}).
+                    uint m_tiles = 16u / SPEC_CM_M;
+                    uint n_tiles = 8u / min(SPEC_CM_N, 8u);
+                    uint k_tiles = 64u / SPEC_CM_K;
+                    Lsi4I64 s0 = lsi4_i64_zero(), s1 = lsi4_i64_zero(), s2 = lsi4_i64_zero(), s3 = lsi4_i64_zero();
+
+                    for (uint wp = 0u; wp < 2u; ++wp) {
+                        for (uint lp = 0u; lp < 3u; ++lp) {
+                            if (lp == 2u && any_hb0_mask == 0u) continue;
+                            uint act_m = (lp == 2u) ? any_hb0_mask : valid_tok_mask;
+                            for (uint mt = 0u; mt < m_tiles; ++mt) {
+                                uint m0_r = mt * SPEC_CM_M;
+                                for (uint nt = 0u; nt < n_tiles; ++nt) {
+                                    uint n0_c = nt * SPEC_CM_N;
+                                    coopmat<int, gl_ScopeSubgroup, SPEC_CM_M, SPEC_CM_N, gl_MatrixUseAccumulator> mC =
+                                        coopmat<int, gl_ScopeSubgroup, SPEC_CM_M, SPEC_CM_N, gl_MatrixUseAccumulator>(0);
+                                    for (uint kt = 0u; kt < k_tiles; ++kt) {
+                                        uint k_u32 = (kt * SPEC_CM_K) >> 2u;
+                                        if (sg_lane < 32u) {
+                                            s_shm[w_dst +  0u] = (wp == 0u) ? wh0l : wls0l;
+                                            s_shm[w_dst +  1u] = (wp == 0u) ? wh0h : wls0h;
+                                            s_shm[w_dst +  4u] = (wp == 0u) ? wh1l : wls1l;
+                                            s_shm[w_dst +  5u] = (wp == 0u) ? wh1h : wls1h;
+                                            s_shm[w_dst +  8u] = (wp == 0u) ? wh2l : wls2l;
+                                            s_shm[w_dst +  9u] = (wp == 0u) ? wh2h : wls2h;
+                                            s_shm[w_dst + 12u] = (wp == 0u) ? wh3l : wls3l;
+                                            s_shm[w_dst + 13u] = (wp == 0u) ? wh3h : wls3h;
+                                        }
+                                        subgroupMemoryBarrierShared();
+                                        subgroupBarrier();
+                                        coopmat<int8_t, gl_ScopeSubgroup, SPEC_CM_M, SPEC_CM_K, gl_MatrixUseA> mA;
+                                        coopMatLoad(mA, s_shm, sg_base + m0_r * SHM_ROW_U32 + k_u32, SHM_ROW_U32, gl_CooperativeMatrixLayoutRowMajor);
+                                        subgroupMemoryBarrierShared();
+                                        subgroupBarrier();
+                                        if (sg_lane < 32u) {
+                                            uvec4 v0_lp = (lp == 0u) ? v0_b2 : ((lp == 1u) ? (ok0_v ? (v0_b1 ^ uvec4(0x80808080u)) : uvec4(0u)) : (ok0_hb0 ? (v0_b0 ^ uvec4(0x80808080u)) : uvec4(0u)));
+                                            s_shm[x_dst0 + 0u] = v0_lp.x; s_shm[x_dst0 + 1u] = v0_lp.y;
+                                            s_shm[x_dst0 + 2u] = v0_lp.z; s_shm[x_dst0 + 3u] = v0_lp.w;
+                                        }
+                                        subgroupMemoryBarrierShared();
+                                        subgroupBarrier();
+                                        coopmat<int8_t, gl_ScopeSubgroup, SPEC_CM_K, SPEC_CM_N, gl_MatrixUseB> mB;
+                                        coopMatLoad(mB, s_shm, sg_base + n0_c * SHM_ROW_U32 + k_u32, SHM_ROW_U32, gl_CooperativeMatrixLayoutColumnMajor);
+                                        mC = coopMatMulAdd(mA, mB, mC);
+                                        subgroupMemoryBarrierShared();
+                                        subgroupBarrier();
+                                    }
+                                    coopMatStore(mC, s_shm, sg_base, SHM_ROW_U32, gl_CooperativeMatrixLayoutRowMajor);
+                                    subgroupMemoryBarrierShared();
+                                    subgroupBarrier();
+                                    if (valid_w && r_loc >= m0_r && r_loc < m0_r + SPEC_CM_M) {
+                                        for (uint j = 0u; j < j_cnt; ++j) {
+                                            uint tok_j = j * 2u + half16;
+                                            if (tok_j >= n0_c && tok_j < n0_c + SPEC_CM_N && (act_m & (1u << tok_j)) != 0u) {
+                                                int raw_v = int(s_shm[sg_base + (r_loc - m0_r) * SHM_ROW_U32 + (tok_j - n0_c)]);
+                                                int sb_v  = int(s_shm[sg_base + tok_j * SHM_ROW_U32 + 17u + lp]);
+                                                int corr = 0;
+                                                if (wp == 0u && lp > 0u) corr = s_wh << 7;
+                                                else if (wp == 1u && lp == 0u) corr = sb_v << 7;
+                                                else if (wp == 1u && lp > 0u) corr = (s_wls + sb_v) << 7;
+                                                bool hb0_j = (any_hb0_mask & (1u << tok_j)) != 0u;
+                                                uint sh_amt = ((wp == 0u) ? (2u - lp) : (1u - min(lp, 1u))) * 8u
+                                                            + ((hb0_j && !(wp == 1u && lp == 2u)) ? 8u : 0u);
+                                                if (wp == 1u && lp == 2u) sh_amt = 0u;
+                                                Lsi4I64 contrib = lsi4_i64_shl_safe(lsi4_i64_from_i32(raw_v + corr), sh_amt);
+                                                if (j == 0u)      s0 = lsi4_i64_add(s0, contrib);
+                                                else if (j == 1u) s1 = lsi4_i64_add(s1, contrib);
+                                                else if (j == 2u) s2 = lsi4_i64_add(s2, contrib);
+                                                else              s3 = lsi4_i64_add(s3, contrib);
+                                            }
+                                        }
+                                    }
+                                    subgroupMemoryBarrierShared();
+                                    subgroupBarrier();
+                                }
+                            }
+                        }
+                    }
+                    if (valid_w) {
+                        for (uint j = 0u; j < j_cnt; ++j) {
+                            uint tok_j = j * 2u + half16;
+                            if ((valid_tok_mask & (1u << tok_j)) != 0u) {
+                                bool hb0_j = (any_hb0_mask & (1u << tok_j)) != 0u;
+                                uint emax_j = s_shm[sg_base + tok_j * SHM_ROW_U32 + 16u];
+                                int blk_exp = int(et) + int(emax_j) - (hb0_j ? 290 : 282);
+                                Lsi4I64 blk_val = (j < 2u) ? ((j == 0u) ? s0 : s1) : ((j == 2u) ? s2 : s3);
+                                StickyAccI64 cur = (j < 2u) ? ((j == 0u) ? a0 : a1) : ((j == 2u) ? a2 : a3);
+                                merge_exact_blk_into_sticky_i64(cur, dirty_mask, 1u << j, blk_val, blk_exp);
+                                if (j == 0u)      a0 = cur;
+                                else if (j == 1u) a1 = cur;
+                                else if (j == 2u) a2 = cur;
+                                else              a3 = cur;
+                            }
+                        }
+                    }
+                    subgroupMemoryBarrierShared();
+                    subgroupBarrier();
+                }
+            }
+
+            // 3. Single-pass 8-token exact `((kw0+kw1)+(kw2+kw3))+((kw4+kw5)+(kw6+kw7))` reduction
+            //    in `s_shm[0..1535]` (`6,144 B <= 10,240 B`, 5 barriers vs 15, 100% 256-thread parallel).
+            barrier();
+
+            if (sg_id < num_kw_local && sg_lane < 32u && valid_row && (sg_id & 1u) == 1u) {
+                uint pair_id = sg_id >> 1u;
+                [[dont_unroll]] for (uint j = 0u; j < j_cnt; ++j) {
+                    uint tok = j * 2u + half16;
+                    if (tok < sub_n) {
+                        StickyAccI64 cur = (j < 2u) ? ((j == 0u) ? a0 : a1) : ((j == 2u) ? a2 : a3);
+                        if ((dirty_mask & (1u << j)) == 0u) {
+                            cur = sticky_acc_i64_canonicalize(cur);
+                        }
+                        store_shm_sticky((tok * half_kw_local + pair_id) * 16u + r_loc, cur);
+                    }
+                }
+            }
+            barrier();
+
+            if (sg_id < num_kw_local && sg_lane < 32u && valid_row && (sg_id & 1u) == 0u) {
+                uint pair_id = sg_id >> 1u;
+                [[dont_unroll]] for (uint j = 0u; j < j_cnt; ++j) {
+                    uint tok = j * 2u + half16;
+                    if (tok < sub_n) {
+                        StickyAccI64 cur = (j < 2u) ? ((j == 0u) ? a0 : a1) : ((j == 2u) ? a2 : a3);
+                        if ((dirty_mask & (1u << j)) == 0u) {
+                            cur = sticky_acc_i64_canonicalize(cur);
+                        }
+                        uint slot = (tok * half_kw_local + pair_id) * 16u + r_loc;
+                        StickyAccI64 rhs = load_shm_sticky(slot);
+                        store_shm_sticky(slot, merge_sticky_pair_or_zero(cur, rhs));
+                    }
+                }
+            }
+            barrier();
+
+            [[dont_unroll]] for (uint st = 0u; st < tail_stages; ++st) {
+                uint cur_ways = half_kw_local >> (st + 1u);
+                uint prev_ways = cur_ways << 1u;
+                uint tok = lid >> ((cur_ways == 2u) ? 5u : 4u);
+                uint w_idx = (lid >> 4u) & (cur_ways - 1u);
+                uint r = lid & 15u;
+                uint out_r = tile_m * 16u + r;
+                bool active_red = (tok < sub_n) && (out_r < pc.M);
+
+                StickyAccI64 m_val = sticky_acc_i64_zero();
+                if (active_red) {
+                    StickyAccI64 lhs = load_shm_sticky((tok * prev_ways + w_idx * 2u + 0u) * 16u + r);
+                    StickyAccI64 rhs = load_shm_sticky((tok * prev_ways + w_idx * 2u + 1u) * 16u + r);
+                    m_val = merge_sticky_pair_or_zero(lhs, rhs);
+                }
+
+                if (st + 1u < tail_stages) {
+                    barrier();
+                    if (active_red) {
+                        store_shm_sticky((tok * cur_ways + w_idx) * 16u + r, m_val);
+                    }
+                    barrier();
+                } else if (active_red && w_idx == 0u && lid < 128u) {
+                    if (eight_subgroups) {
+                        uvec2 au = lsi4_i64_to_uvec2(m_val.acc);
+                        acc_i64_buf.data[(sub_tok_base + tok) * pc.M + out_r] =
+                            uvec4(au.x, au.y, uint(m_val.exp2), 0u);
+                    } else if (sp == 0u) {
+                        sv_sg64 = m_val;
+                    } else {
+                        StickyAccI64 tot = merge_sticky_pair_or_zero(sv_sg64, m_val);
+                        uvec2 au = lsi4_i64_to_uvec2(tot.acc);
+                        acc_i64_buf.data[(sub_tok_base + tok) * pc.M + out_r] =
+                            uvec4(au.x, au.y, uint(tot.exp2), 0u);
+                    }
+                }
+            }
+        }
+    }
+}

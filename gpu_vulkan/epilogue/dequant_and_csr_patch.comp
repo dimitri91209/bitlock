@@ -31,7 +31,7 @@
 //
 // Calls:
 //   - gpu_vulkan/include/{integer_float_bijections, splitk_epilogue_common}.glsl,
-//     gpu_vulkan/common/{storage_accessors, packed_float_unpack}.glsl.
+//     gpu_vulkan/common/{storage_accessors, packed_float_unpack, bf16_int_peel_unpack}.glsl.
 
 #ifndef LSI4_VK_DEQUANT_MODE
 #define LSI4_VK_DEQUANT_MODE 0
@@ -41,6 +41,7 @@
 #include "storage_accessors.glsl"
 #if LSI4_VK_DEQUANT_MODE == 4
 #include "packed_float_unpack.glsl"
+#include "bf16_int_peel_unpack.glsl"
 #endif
 
 #if LSI4_VK_DEQUANT_MODE == 0
@@ -510,6 +511,60 @@ void main() {
     }
 
     uint bo_iu8 = (j >> 4u) * 256u + ((((j >> 3u) & 1u) << 4u) | r) * 8u + (j & 7u);
+    if (subfmt == LSI4_GPU_TILE_SUBFMT_BF16_INT_PEEL) {
+        uint g = j >> 4u;
+        uint g_pair = g >> 1u;
+        uint sub = g & 1u;
+        uint jb = j & 7u;
+        uint half16 = (j >> 3u) & 1u;
+        uint lane32 = (half16 << 4u) | r;
+        uint b5 = g * 8u + jb;
+        uint va_base_w = (p_off + va_rel) >> 2u;
+        uint aux_base_w = (p_off + aux_rel) >> 2u;
+        uint tcount = (aux_base_w - va_base_w) / 192u;
+        uint deb0_base_w = aux_base_w;
+        uint mlo4_base_w = aux_base_w + tcount * 32u;
+        uint hdr_base_w = aux_base_w + tcount * 160u;
+        uint patch_pool_w = hdr_base_w + tcount * 2u;
+
+        uint va_w = va_base_w + t_idx * 192u;
+        uint noff_w = g_pair * 64u + lane32 * 2u + sub;
+        uint nw_hi = planes_buf.data[va_w + noff_w];
+        uint nw_lo = planes_buf.data[mlo4_base_w + t_idx * 128u + noff_w];
+        uint dh_w = planes_buf.data[va_w + 128u + lane32 * 2u + g_pair];
+        uint db0_w = planes_buf.data[deb0_base_w + t_idx * 32u + lane32];
+
+        uint sm_hi4 = (nw_hi >> (jb * 4u)) & 0xFu;
+        uint m_lo4 = (nw_lo >> (jb * 4u)) & 0xFu;
+        uint hi2 = (dh_w >> ((b5 & 15u) * 2u)) & 3u;
+        uint b0 = (db0_w >> b5) & 1u;
+        uint de3 = (hi2 << 1u) | b0;
+        uint raw16 = decode_sub31_base_raw16(e_top_exp8, sm_hi4, m_lo4, de3);
+
+        uint ck_rel_w = planes_buf.data[hdr_base_w + t_idx * 2u + 0u];
+        uint lane_mask32 = planes_buf.data[hdr_base_w + t_idx * 2u + 1u];
+        if (((lane_mask32 >> lane32) & 1u) != 0u) {
+            uint rank = bitCount(lane_mask32 & ((1u << lane32) - 1u));
+            uint ck_base = patch_pool_w + ck_rel_w;
+            uint pw = planes_buf.data[ck_base + rank];
+            if ((pw & 0x80000000u) == 0u) {
+                if ((pw & 31u) == b5) {
+                    raw16 = (pw >> 5u) & 0xFFFFu;
+                }
+            } else {
+                uint cnt = (pw >> 25u) & 63u;
+                uint ex_rel = pw & 0x01FFFFFFu;
+                for (uint pi = 0u; pi < cnt; ++pi) {
+                    uint ew = planes_buf.data[ck_base + ex_rel + pi];
+                    if ((ew & 31u) == b5) {
+                        raw16 = (ew >> 5u) & 0xFFFFu;
+                    }
+                }
+            }
+        }
+        out_f32_buf.data[dst_idx] = raw16 << 16u;
+        return;
+    }
     if (subfmt == 21u || (subfmt >= 22u && subfmt <= 25u)) {
         uint g = j >> 4u;
         uint g_pair = g >> 1u;
