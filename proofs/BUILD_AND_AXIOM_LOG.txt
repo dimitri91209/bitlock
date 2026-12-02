@@ -235,6 +235,9 @@
 'LosslessSparseInt4.bf16_sub31_act_tail_mask64_and_wide_exact_sticky_i64_exact' depends on axioms: [propext,
  Classical.choice,
  Quot.sound]
+'LosslessSparseInt4.bf16_sub31_sint8_coopmat_centered_limb_equivalence_exact' depends on axioms: [propext,
+ Classical.choice,
+ Quot.sound]
 'LosslessSparseInt4.shiftLeft_or_eq_mul_add' depends on axioms: [propext, Quot.sound]
 'LosslessSparseInt4.forall_bitvec8_of_nibbles' depends on axioms: [propext, Quot.sound]
 'LosslessSparseInt4.forall_bitvec8_of_fin' depends on axioms: [propext]
@@ -836,3 +839,6 @@
  Quot.sound]
 'LosslessSparseInt4.bf16_sub31_three_way_act_tail_bilinear_split_exact' depends on axioms: [propext, Quot.sound]
 'LosslessSparseInt4.small_prod_61octave_exact_preaccum_no_overflow' depends on axioms: [propext, Quot.sound]
+'LosslessSparseInt4.centered_u8_xor80_sint8_coopmat_bias_hoist_exact' depends on axioms: [propext,
+ Classical.choice,
+ Quot.sound]

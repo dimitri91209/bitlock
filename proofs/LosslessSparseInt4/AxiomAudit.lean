@@ -5,7 +5,7 @@ Copyright (c) 2026 BitLock Maintainers & Contributors
 /-
   LosslessSparseInt4.AxiomAudit
   =============================
-  Comprehensive `#print axioms` audit over ALL `478` exported theorems (`126` Primary + `352` Supporting)
+  Comprehensive `#print axioms` audit over ALL `480` exported theorems (`127` Primary + `353` Supporting)
   across all ten `LosslessSparseInt4` proof modules (`DyadicOctaveBijection`,
   `Sparse2of4AndCoalescing`, `EntropyAndAmortization`, `ExactFunnelAndDirectLayout`,
   `Hadamard64AndResidualPeeling`, `ZeroDivergenceExpDeltaAndFunnel`,
@@ -180,7 +180,7 @@ import LosslessSparseInt4.IntegerMantissaReductionAndZeroTies
 #print axioms LosslessSparseInt4.vulkan_gddr6_multislice_vs_packed_float_roofline_law
 #print axioms LosslessSparseInt4.vulkan_perm_k_subfmt2_unscaled_gidx_bounded_span_and_scale_exact
 
--- Module 10: `LosslessSparseInt4.IntegerMantissaReductionAndZeroTies` (12 Primary Direct-Integer Mantissa Reduction, Separated-Mantissa BF16, Tapered Post-Lift BF16, Exact Min-BPW, Certified Plane-A/B Elimination, subfmt 30, subfmt 31 Pure-Integer, Modular Cache-Staged / Pure-Int Passthrough & Three-Way Tail-Mask / 61-Octave StickyAccI64 Guarantees)
+-- Module 10: `LosslessSparseInt4.IntegerMantissaReductionAndZeroTies` (13 Primary Direct-Integer Mantissa Reduction, Separated-Mantissa BF16, Tapered Post-Lift BF16, Exact Min-BPW, Certified Plane-A/B Elimination, subfmt 30, subfmt 31 Pure-Integer, Modular Cache-Staged / Pure-Int Passthrough, Three-Way Tail-Mask / 61-Octave StickyAccI64 & Tier-A SINT8 CoopMat Centered Limb Guarantees)
 #print axioms LosslessSparseInt4.dyadic_lift_centered_mantissa_peel_exact
 #print axioms LosslessSparseInt4.integer_dot_two_plane_and_hadamard64_exact
 #print axioms LosslessSparseInt4.integer_voronoi_zero_tie_iff_and_two_plane_rne_exact
@@ -193,6 +193,7 @@ import LosslessSparseInt4.IntegerMantissaReductionAndZeroTies
 #print axioms LosslessSparseInt4.bf16_pure_integer_full16_cascade_plane_ab_and_batched_verify_exact
 #print axioms LosslessSparseInt4.bf16_modular_cache_staged_sub31_and_pure_int_passthrough_exact
 #print axioms LosslessSparseInt4.bf16_sub31_act_tail_mask64_and_wide_exact_sticky_i64_exact
+#print axioms LosslessSparseInt4.bf16_sub31_sint8_coopmat_centered_limb_equivalence_exact
 
 /-! ## 2. Supporting Exported Lemmas & Helper Theorems (Complete Library Coverage) -/
 
@@ -542,7 +543,7 @@ import LosslessSparseInt4.IntegerMantissaReductionAndZeroTies
 #print axioms LosslessSparseInt4.VulkanPortableRuntime.rat10fsMax_lt_of_lt_of_lt
 #print axioms LosslessSparseInt4.VulkanPortableRuntime.gidxBoundedSpanSumAt_mul_scale_exact
 
--- Supporting theorems in `LosslessSparseInt4.IntegerMantissaReductionAndZeroTies` (30)
+-- Supporting theorems in `LosslessSparseInt4.IntegerMantissaReductionAndZeroTies` (31)
 #print axioms LosslessSparseInt4.pow2Nat_pos
 #print axioms LosslessSparseInt4.pow2Int_pos
 #print axioms LosslessSparseInt4.pow2Int_succ
@@ -573,3 +574,4 @@ import LosslessSparseInt4.IntegerMantissaReductionAndZeroTies
 #print axioms LosslessSparseInt4.raw_passthrough_bf16_fp16_pure_int_sticky_i64_bounds_and_i32_refutation
 #print axioms LosslessSparseInt4.bf16_sub31_three_way_act_tail_bilinear_split_exact
 #print axioms LosslessSparseInt4.small_prod_61octave_exact_preaccum_no_overflow
+#print axioms LosslessSparseInt4.centered_u8_xor80_sint8_coopmat_bias_hoist_exact

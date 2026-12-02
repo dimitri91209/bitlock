@@ -2918,4 +2918,532 @@ theorem bf16_sub31_act_tail_mask64_and_wide_exact_sticky_i64_exact :
     have hS2 : 16 * M * N ≤ 196608 * 8 := Nat.mul_le_mul hRow hN
     omega
 
+/-! ## 14. `Tier A` `SINT8` `CoopMat` Centered `^ 0x80` Bias Hoisting & `6`-Limb Matrix-Core Equivalence (`Primary Theorem 13`) -/
+
+private theorem sint8_dot64_s32_bound (a b : Fin 64 → Int)
+    (ha : ∀ c : Fin 64, (a c).natAbs ≤ 128)
+    (hb : ∀ c : Fin 64, (b c).natAbs ≤ 128) :
+    (finSum 64 (fun c => a c * b c)).natAbs ≤ 1048576 ∧
+    (bv32OfSigned (finSum 64 (fun c => a c * b c))).toInt =
+      finSum 64 (fun c => a c * b c) := by
+  have hBnd : (finSum 64 (fun c => a c * b c)).natAbs ≤ 1048576 :=
+    Rdna4VdotAndFloatTrees.dotN_natAbs_bound 64 a b 128 128 ha hb
+  exact ⟨hBnd, bv32OfSigned_toInt_exact _ (by omega) (by omega)⟩
+
+private theorem finSum64_eq_vecDot64 (a b : Fin 64 → Int) :
+    finSum 64 (fun c => a c * b c) =
+      vecDot (fun j => if hj : j < 64 then a ⟨j, hj⟩ else 0)
+             (fun j => if hj : j < 64 then b ⟨j, hj⟩ else 0) 64 := by
+  have hGen : ∀ (n : Nat) (hn : n ≤ 64),
+      finSum n (fun c : Fin n => a ⟨c.val, by omega⟩ * b ⟨c.val, by omega⟩) =
+        vecDot (fun j => if hj : j < 64 then a ⟨j, hj⟩ else 0)
+               (fun j => if hj : j < 64 then b ⟨j, hj⟩ else 0) n := by
+    intro n hn
+    induction n with
+    | zero => simp [finSum, vecDot]
+    | succ m ih =>
+      have hmLt : m < 64 := by omega
+      simp only [finSum, vecDot, hmLt, ↓reduceDIte]
+      rw [ih (by omega)]
+  exact hGen 64 (Nat.le_refl 64)
+
+/-- **Supporting Lemma (`centered_u8_xor80_sint8_coopmat_bias_hoist_exact`):**
+    Exact bit-level `u8 ^ 0x80` (and packed `4`-byte `u32 ^ 0x80808080`) signed-`int8` centering
+    bijection and `6`-limb `SINT8 × SINT8 -> SINT32` cooperative-matrix bias-hoisting identities
+    over `64`-column `[16 × 64]` `subfmt 31` tiles (`0` `UINT8` matrix-core operand type required):
+    1. **Bit-level `^ 0x80` & packed `^ 0x80808080` bijection:**
+       For every `u < 256`, `((BitVec.ofNat 8 u) ^^^ 0x80#8).toInt = (u : Int) - 128 ∈ [-128, 127]`,
+       and every byte `j : Fin 4` of `w32 ^^^ 0x80808080#32` extracts identically to
+       `(((w32 >>> (8 * j.val)).truncate 8) ^^^ 0x80#8)` with signed value `byte_j - 128`.
+    2. **Exact centered `SINT8 × SINT8 -> SINT32` limb identities & `SINT32` non-overflow:**
+       For `w_hi, b2 : Fin 64 → Int` (`|w_hi c| ≤ 128, |b2 c| ≤ 128`) and `w_lo, b1, b0 : Fin 64 → Nat`
+       (`w_lo c < 256, b1 c < 256, b0 c < 256`) with centered images `w_lo_s8 c = w_lo c - 128`,
+       `b1_s8 c = b1 c - 128`, `b0_s8 c = b0 c - 128`:
+       - `∑ w_hi * b2` requires `0` bias correction (`|dot| ≤ 64 * 128 * 128 = 1,048,576 < 2^31`);
+       - `∑ w_hi * b1 = (∑ w_hi * b1_s8) + 128 * (∑ w_hi)` (and identically for `b0`);
+       - `∑ w_lo * b2 = (∑ w_lo_s8 * b2) + 128 * (∑ b2)`;
+       - `∑ w_lo * b1 = (∑ w_lo_s8 * b1_s8) + 128 * ((∑ w_lo_s8) + (∑ b1))` (and identically for `b0`,
+         `0` `64 * 16384` constant needed because `128 * (b1_s8 + 128) = 128 * b1`),
+       with all `6` `SINT8 × SINT8` dots bounded by `≤ 1,048,576 < 2^31` (`BitVec 32` `toInt` exact). -/
+theorem centered_u8_xor80_sint8_coopmat_bias_hoist_exact :
+    -- (i) Bit-level `u8 ^ 0x80` and packed `4`-byte `u32 ^ 0x80808080` two's-complement bijection
+    ((∀ u : Nat, u < 256 →
+        ((BitVec.ofNat 8 u) ^^^ 0x80#8).toInt = (u : Int) - 128 ∧
+        -128 ≤ (u : Int) - 128 ∧ (u : Int) - 128 ≤ 127) ∧
+     (∀ (w32 : BitVec 32) (j : Fin 4),
+        (((w32 ^^^ 0x80808080#32) >>> (8 * j.val)).truncate 8) =
+          (((w32 >>> (8 * j.val)).truncate 8) ^^^ 0x80#8) ∧
+        (((w32 ^^^ 0x80808080#32) >>> (8 * j.val)).truncate 8).toInt =
+          (((w32 >>> (8 * j.val)).truncate 8).toNat : Int) - 128)) ∧
+    -- (ii) Centered `SINT8 × SINT8 -> SINT32` `64`-column limb identities & `< 2^31` non-overflow
+    (∀ (w_hi b2 : Fin 64 → Int) (w_lo b1 b0 : Fin 64 → Nat),
+      (∀ c : Fin 64, (w_hi c).natAbs ≤ 128) →
+      (∀ c : Fin 64, w_lo c < 256) →
+      (∀ c : Fin 64, (b2 c).natAbs ≤ 128) →
+      (∀ c : Fin 64, b1 c < 256) →
+      (∀ c : Fin 64, b0 c < 256) →
+      let w_lo_s8 : Fin 64 → Int := fun c => (w_lo c : Int) - 128
+      let b1_s8 : Fin 64 → Int := fun c => (b1 c : Int) - 128
+      let b0_s8 : Fin 64 → Int := fun c => (b0 c : Int) - 128
+      (∀ c : Fin 64,
+        -128 ≤ w_lo_s8 c ∧ w_lo_s8 c ≤ 127 ∧
+        -128 ≤ b1_s8 c ∧ b1_s8 c ≤ 127 ∧
+        -128 ≤ b0_s8 c ∧ b0_s8 c ≤ 127) ∧
+      ((finSum 64 (fun c => w_hi c * b2 c)).natAbs ≤ 1048576 ∧
+       (bv32OfSigned (finSum 64 (fun c => w_hi c * b2 c))).toInt =
+         finSum 64 (fun c => w_hi c * b2 c) ∧
+       1048576 < 2 ^ 31) ∧
+      (finSum 64 (fun c => w_hi c * (b1 c : Int)) =
+         finSum 64 (fun c => w_hi c * b1_s8 c) + 128 * finSum 64 w_hi ∧
+       (finSum 64 (fun c => w_hi c * b1_s8 c)).natAbs ≤ 1048576 ∧
+       (bv32OfSigned (finSum 64 (fun c => w_hi c * b1_s8 c))).toInt =
+         finSum 64 (fun c => w_hi c * b1_s8 c)) ∧
+      (finSum 64 (fun c => w_hi c * (b0 c : Int)) =
+         finSum 64 (fun c => w_hi c * b0_s8 c) + 128 * finSum 64 w_hi ∧
+       (finSum 64 (fun c => w_hi c * b0_s8 c)).natAbs ≤ 1048576 ∧
+       (bv32OfSigned (finSum 64 (fun c => w_hi c * b0_s8 c))).toInt =
+         finSum 64 (fun c => w_hi c * b0_s8 c)) ∧
+      (finSum 64 (fun c => (w_lo c : Int) * b2 c) =
+         finSum 64 (fun c => w_lo_s8 c * b2 c) + 128 * finSum 64 b2 ∧
+       (finSum 64 (fun c => w_lo_s8 c * b2 c)).natAbs ≤ 1048576 ∧
+       (bv32OfSigned (finSum 64 (fun c => w_lo_s8 c * b2 c))).toInt =
+         finSum 64 (fun c => w_lo_s8 c * b2 c)) ∧
+      (finSum 64 (fun c => (w_lo c : Int) * (b1 c : Int)) =
+         finSum 64 (fun c => w_lo_s8 c * b1_s8 c) +
+           128 * (finSum 64 w_lo_s8 + finSum 64 (fun c => (b1 c : Int))) ∧
+       (finSum 64 (fun c => w_lo_s8 c * b1_s8 c)).natAbs ≤ 1048576 ∧
+       (bv32OfSigned (finSum 64 (fun c => w_lo_s8 c * b1_s8 c))).toInt =
+         finSum 64 (fun c => w_lo_s8 c * b1_s8 c)) ∧
+      (finSum 64 (fun c => (w_lo c : Int) * (b0 c : Int)) =
+         finSum 64 (fun c => w_lo_s8 c * b0_s8 c) +
+           128 * (finSum 64 w_lo_s8 + finSum 64 (fun c => (b0 c : Int))) ∧
+       (finSum 64 (fun c => w_lo_s8 c * b0_s8 c)).natAbs ≤ 1048576 ∧
+       (bv32OfSigned (finSum 64 (fun c => w_lo_s8 c * b0_s8 c))).toInt =
+         finSum 64 (fun c => w_lo_s8 c * b0_s8 c))) := by
+  have hNib8 : ∀ hi lo : Fin 16,
+      let u := hi.val * 16 + lo.val
+      ((BitVec.ofNat 8 u) ^^^ 0x80#8).toInt = (u : Int) - 128 ∧
+      -128 ≤ (u : Int) - 128 ∧ (u : Int) - 128 ≤ 127 := by
+    decide
+  have hXor8 : ∀ u : Nat, u < 256 →
+      ((BitVec.ofNat 8 u) ^^^ 0x80#8).toInt = (u : Int) - 128 ∧
+      -128 ≤ (u : Int) - 128 ∧ (u : Int) - 128 ≤ 127 := by
+    intro u hu
+    have hDecomp : (u / 16) * 16 + u % 16 = u := by omega
+    have hInst := hNib8 ⟨u / 16, by omega⟩ ⟨u % 16, by omega⟩
+    dsimp only [] at hInst
+    rw [hDecomp] at hInst
+    exact hInst
+  have hMask32 : ∀ (j : Fin 4) (k : Fin 8),
+      (0x80808080#32).toNat.testBit (k.val + 8 * j.val) = (0x80#8).toNat.testBit k.val := by
+    decide
+  refine ⟨⟨hXor8, ?_⟩, ?_⟩
+  · intro w32 j
+    let b8 : BitVec 8 := (w32 >>> (8 * j.val)).truncate 8
+    have hEqBv : (((w32 ^^^ 0x80808080#32) >>> (8 * j.val)).truncate 8) = b8 ^^^ 0x80#8 := by
+      apply BitVec.eq_of_toNat_eq
+      rw [BitVec.toNat_setWidth, BitVec.toNat_ushiftRight, BitVec.toNat_xor,
+          ← Nat.mod_eq_of_lt (b8 ^^^ 0x80#8).isLt, BitVec.toNat_xor]
+      apply Nat.eq_of_testBit_eq
+      intro i
+      rw [Nat.testBit_mod_two_pow, Nat.testBit_mod_two_pow]
+      by_cases hi8 : i < 8
+      · have hDec : decide (i < 8) = true := decide_eq_true hi8
+        simp only [hDec, Bool.true_and]
+        have hb8Bit : b8.toNat.testBit i = w32.toNat.testBit (i + 8 * j.val) := by
+          dsimp only [b8]
+          rw [BitVec.toNat_setWidth, Nat.testBit_mod_two_pow, hDec, Bool.true_and,
+              BitVec.toNat_ushiftRight, Nat.shiftRight_eq_div_pow, ← Nat.testBit_add]
+        rw [Nat.shiftRight_eq_div_pow, ← Nat.testBit_add, Nat.testBit_xor, Nat.testBit_xor,
+            hb8Bit, hMask32 j ⟨i, hi8⟩]
+      · simp [hi8]
+    have hb8OfNat : BitVec.ofNat 8 b8.toNat = b8 := by
+      apply BitVec.eq_of_toNat_eq
+      rw [BitVec.toNat_ofNat, Nat.mod_eq_of_lt b8.isLt]
+    refine ⟨hEqBv, ?_⟩
+    rw [hEqBv, ← hb8OfNat]
+    exact (hXor8 b8.toNat b8.isLt).1
+  · intro w_hi b2 w_lo b1 b0 hwHi hwLo hb2 hb1 hb0
+    dsimp only []
+    let w_lo_s8 : Fin 64 → Int := fun c => (w_lo c : Int) - 128
+    let b1_s8 : Fin 64 → Int := fun c => (b1 c : Int) - 128
+    let b0_s8 : Fin 64 → Int := fun c => (b0 c : Int) - 128
+    have hwLoAbs : ∀ c : Fin 64, (w_lo_s8 c).natAbs ≤ 128 := by
+      intro c; have := hwLo c; dsimp only [w_lo_s8]; omega
+    have hb1Abs : ∀ c : Fin 64, (b1_s8 c).natAbs ≤ 128 := by
+      intro c; have := hb1 c; dsimp only [b1_s8]; omega
+    have hb0Abs : ∀ c : Fin 64, (b0_s8 c).natAbs ≤ 128 := by
+      intro c; have := hb0 c; dsimp only [b0_s8]; omega
+    have hSU : ∀ (s : Fin 64 → Int) (u : Fin 64 → Nat),
+        finSum 64 (fun c => s c * (u c : Int)) =
+          finSum 64 (fun c => s c * ((u c : Int) - 128)) + 128 * finSum 64 s := by
+      intro s u
+      have hPt : ∀ c : Fin 64,
+          s c * (u c : Int) = s c * ((u c : Int) - 128) + 128 * s c := by
+        intro c
+        rw [Int.mul_sub, Int.mul_comm (s c) 128]
+        omega
+      rw [finSum_congr hPt, finSum_add, finSum_mul_left]
+    have hUS : ∀ (u : Fin 64 → Nat) (s : Fin 64 → Int),
+        finSum 64 (fun c => (u c : Int) * s c) =
+          finSum 64 (fun c => ((u c : Int) - 128) * s c) + 128 * finSum 64 s := by
+      intro u s
+      have hPt : ∀ c : Fin 64,
+          (u c : Int) * s c = ((u c : Int) - 128) * s c + 128 * s c := by
+        intro c
+        rw [Int.sub_mul]
+        omega
+      rw [finSum_congr hPt, finSum_add, finSum_mul_left]
+    have hUU : ∀ (u v : Fin 64 → Nat),
+        finSum 64 (fun c => (u c : Int) * (v c : Int)) =
+          finSum 64 (fun c => ((u c : Int) - 128) * ((v c : Int) - 128)) +
+            128 * (finSum 64 (fun c => (u c : Int) - 128) + finSum 64 (fun c => (v c : Int))) := by
+      intro u v
+      have hPt : ∀ c : Fin 64,
+          (u c : Int) * (v c : Int) =
+            ((u c : Int) - 128) * ((v c : Int) - 128) +
+              (128 * ((u c : Int) - 128) + 128 * (v c : Int)) := by
+        intro c
+        rw [Int.sub_mul, Int.mul_sub (u c : Int), Int.mul_sub 128, Int.mul_comm (u c : Int) 128]
+        omega
+      rw [finSum_congr hPt, finSum_add, finSum_add, finSum_mul_left, finSum_mul_left, ← Int.mul_add]
+    have hB_h2 := sint8_dot64_s32_bound w_hi b2 hwHi hb2
+    have hB_h1 := sint8_dot64_s32_bound w_hi b1_s8 hwHi hb1Abs
+    have hB_h0 := sint8_dot64_s32_bound w_hi b0_s8 hwHi hb0Abs
+    have hB_l2 := sint8_dot64_s32_bound w_lo_s8 b2 hwLoAbs hb2
+    have hB_l1 := sint8_dot64_s32_bound w_lo_s8 b1_s8 hwLoAbs hb1Abs
+    have hB_l0 := sint8_dot64_s32_bound w_lo_s8 b0_s8 hwLoAbs hb0Abs
+    refine ⟨?_, ⟨hB_h2.1, hB_h2.2, by decide⟩,
+      ⟨hSU w_hi b1, hB_h1.1, hB_h1.2⟩,
+      ⟨hSU w_hi b0, hB_h0.1, hB_h0.2⟩,
+      ⟨hUS w_lo b2, hB_l2.1, hB_l2.2⟩,
+      ⟨hUU w_lo b1, hB_l1.1, hB_l1.2⟩,
+      ⟨hUU w_lo b0, hB_l0.1, hB_l0.2⟩⟩
+    intro c
+    have := hwLo c
+    have := hb1 c
+    have := hb0 c
+    omega
+
+/-- **Primary Theorem 13 (`bf16_sub31_sint8_coopmat_centered_limb_equivalence_exact`):**
+    Master formal certificate (`Core Rule 13` / `Core Rule 14`, `0 OpTypeFloat`, `0 u128`) unifying:
+    1. **Bit-Level `^ 0x80` / `^ 0x80808080` Centering & `SINT8 × SINT8 -> SINT32` Bias Hoisting
+       (`centered_u8_xor80_sint8_coopmat_bias_hoist_exact`):**
+       Reinterprets unsigned `w_lo, b1, b0 ∈ [0, 255]` as signed `int8` `[-128, 127]` via `^ 0x80`
+       (`0` `UINT8` matrix-core operand type required) with exact hoisted row/column sums (`0`
+       `64 * 16384` constant) and `≤ 1,048,576 < 2^31` `SINT32` non-overflow.
+    2. **Exact `6`-Limb `VK_KHR_cooperative_matrix` (`mc ∈ {8, 16}`, `kc ∈ {8, 16, 32, 64}`) Horner
+       Equivalence & `Tier A == Tier B == Tier C` Route Independence:**
+       Across all vendor cooperative-matrix shapes (`vulkan_coopmat_mnk_tiling_bijection`), combining
+       the `6` bias-corrected `coopMatTileDot mc kc` `SINT8 × SINT8` sub-tile sums via
+       `256^3 * d_h2 + 256^2 * (d_h1 + d_l2) + 256 * (d_h0 + d_l1) + d_l0` over `ℤ` equals the exact
+       two-plane `64`-column dot `∑ c, (256 * W_hi r c + W_lo r c) * (65536 * b2 c + 256 * b1 c + b0 c)`
+       (and `∑ c, z c * x_slice c` via `two_limb_int8_uint8_dot_exact`, with `< 2^45 < 2^48 < 2^62`
+       `StickyAccI64` block non-overflow and exact `4`-limb `b0 = 0` skip when `hb0 == 0`).
+    3. **Subgroup-Private `12,288 B ≤ 16,384 B` LDS Geometry, `N_TILE_COOP = 16` Single-Y-Tile
+       Coverage & RDNA 4 `765.5 TOPS` GDDR6 Compute-Hiding Bound:**
+       `4` subgroup slots × `(1,024 B s_w + 1,024 B s_x + 1,024 B s_c) = 12,288 B ≤ 16,384 B`
+       (`Profile_Full` & `Profile_Core13` `16 KiB` limit, disjoint `[sg * 1024, (sg + 1) * 1024)`
+       regions requiring `0` workgroup `barrier()`s in `for (ki)`), `4 * 2 = 2 * 4 = 8` `K`-split
+       slots, `(n_chunk + 15) / 16 = 1` for `1 ≤ n_chunk ≤ 16`, and `6`-limb `[16 × 16 × 64]` `SINT8`
+       `CoopMat` compute at `765.5 TOPS` (`25.68 ns`) is `> 10x` strictly hidden behind `1,424 B`
+       GDDR6 weight streaming at `540.0 GB/s` (`263.70 ns`, `T_roofline == T_mem` up to `N ≤ 142`). -/
+theorem bf16_sub31_sint8_coopmat_centered_limb_equivalence_exact :
+    -- (1) Bit-level `^ 0x80` / `^ 0x80808080` bijection & centered `SINT8 × SINT8 -> SINT32` bias hoist
+    (((∀ u : Nat, u < 256 →
+         ((BitVec.ofNat 8 u) ^^^ 0x80#8).toInt = (u : Int) - 128 ∧
+         -128 ≤ (u : Int) - 128 ∧ (u : Int) - 128 ≤ 127) ∧
+      (∀ (w32 : BitVec 32) (j : Fin 4),
+         (((w32 ^^^ 0x80808080#32) >>> (8 * j.val)).truncate 8) =
+           (((w32 >>> (8 * j.val)).truncate 8) ^^^ 0x80#8) ∧
+         (((w32 ^^^ 0x80808080#32) >>> (8 * j.val)).truncate 8).toInt =
+           (((w32 >>> (8 * j.val)).truncate 8).toNat : Int) - 128)) ∧
+     (∀ (w_hi b2 : Fin 64 → Int) (w_lo b1 b0 : Fin 64 → Nat),
+       (∀ c : Fin 64, (w_hi c).natAbs ≤ 128) →
+       (∀ c : Fin 64, w_lo c < 256) →
+       (∀ c : Fin 64, (b2 c).natAbs ≤ 128) →
+       (∀ c : Fin 64, b1 c < 256) →
+       (∀ c : Fin 64, b0 c < 256) →
+       let w_lo_s8 : Fin 64 → Int := fun c => (w_lo c : Int) - 128
+       let b1_s8 : Fin 64 → Int := fun c => (b1 c : Int) - 128
+       let b0_s8 : Fin 64 → Int := fun c => (b0 c : Int) - 128
+       (∀ c : Fin 64,
+         -128 ≤ w_lo_s8 c ∧ w_lo_s8 c ≤ 127 ∧
+         -128 ≤ b1_s8 c ∧ b1_s8 c ≤ 127 ∧
+         -128 ≤ b0_s8 c ∧ b0_s8 c ≤ 127) ∧
+       ((finSum 64 (fun c => w_hi c * b2 c)).natAbs ≤ 1048576 ∧
+        (bv32OfSigned (finSum 64 (fun c => w_hi c * b2 c))).toInt =
+          finSum 64 (fun c => w_hi c * b2 c) ∧
+        1048576 < 2 ^ 31) ∧
+       (finSum 64 (fun c => w_hi c * (b1 c : Int)) =
+          finSum 64 (fun c => w_hi c * b1_s8 c) + 128 * finSum 64 w_hi ∧
+        (finSum 64 (fun c => w_hi c * b1_s8 c)).natAbs ≤ 1048576 ∧
+        (bv32OfSigned (finSum 64 (fun c => w_hi c * b1_s8 c))).toInt =
+          finSum 64 (fun c => w_hi c * b1_s8 c)) ∧
+       (finSum 64 (fun c => w_hi c * (b0 c : Int)) =
+          finSum 64 (fun c => w_hi c * b0_s8 c) + 128 * finSum 64 w_hi ∧
+        (finSum 64 (fun c => w_hi c * b0_s8 c)).natAbs ≤ 1048576 ∧
+        (bv32OfSigned (finSum 64 (fun c => w_hi c * b0_s8 c))).toInt =
+          finSum 64 (fun c => w_hi c * b0_s8 c)) ∧
+       (finSum 64 (fun c => (w_lo c : Int) * b2 c) =
+          finSum 64 (fun c => w_lo_s8 c * b2 c) + 128 * finSum 64 b2 ∧
+        (finSum 64 (fun c => w_lo_s8 c * b2 c)).natAbs ≤ 1048576 ∧
+        (bv32OfSigned (finSum 64 (fun c => w_lo_s8 c * b2 c))).toInt =
+          finSum 64 (fun c => w_lo_s8 c * b2 c)) ∧
+       (finSum 64 (fun c => (w_lo c : Int) * (b1 c : Int)) =
+          finSum 64 (fun c => w_lo_s8 c * b1_s8 c) +
+            128 * (finSum 64 w_lo_s8 + finSum 64 (fun c => (b1 c : Int))) ∧
+        (finSum 64 (fun c => w_lo_s8 c * b1_s8 c)).natAbs ≤ 1048576 ∧
+        (bv32OfSigned (finSum 64 (fun c => w_lo_s8 c * b1_s8 c))).toInt =
+          finSum 64 (fun c => w_lo_s8 c * b1_s8 c)) ∧
+       (finSum 64 (fun c => (w_lo c : Int) * (b0 c : Int)) =
+          finSum 64 (fun c => w_lo_s8 c * b0_s8 c) +
+            128 * (finSum 64 w_lo_s8 + finSum 64 (fun c => (b0 c : Int))) ∧
+        (finSum 64 (fun c => w_lo_s8 c * b0_s8 c)).natAbs ≤ 1048576 ∧
+        (bv32OfSigned (finSum 64 (fun c => w_lo_s8 c * b0_s8 c))).toInt =
+          finSum 64 (fun c => w_lo_s8 c * b0_s8 c)))) ∧
+    -- (2) Exact 6-limb `coopMatTileDot mc kc` Horner combination & `Tier A == Tier B == Tier C` parity
+    ((∀ (mc kc : Nat) (hmc : VulkanPortableRuntime.ValidCoopMatM mc)
+        (hkc : VulkanPortableRuntime.ValidCoopMatK kc)
+        (W_hi : Fin 16 → Fin 64 → Int) (W_lo : Fin 16 → Fin 64 → Nat)
+        (b2 : Fin 64 → Int) (b1 b0 : Fin 64 → Nat)
+        (mTile : Fin (16 / mc)) (mLocal : Fin mc),
+        (∀ r c, (W_hi r c).natAbs ≤ 128) →
+        (∀ r c, W_lo r c < 256) →
+        (∀ c, (b2 c).natAbs ≤ 128) →
+        (∀ c, b1 c < 256) →
+        (∀ c, b0 c < 256) →
+        let hDiv := VulkanPortableRuntime.vulkan_coopmat_divides_v3lt mc kc hmc hkc
+        let row : Fin 16 := ⟨mTile.val * mc + mLocal.val, by
+          have hmT := mTile.isLt
+          have hmL := mLocal.isLt
+          rcases hmc with rfl | rfl <;> omega⟩
+        let W_lo_s8 : Fin 16 → Fin 64 → Int := fun r c => (W_lo r c : Int) - 128
+        let b1_s8 : Fin 64 → Int := fun c => (b1 c : Int) - 128
+        let b0_s8 : Fin 64 → Int := fun c => (b0 c : Int) - 128
+        let raw_h2 := VulkanPortableRuntime.coopMatTileDot mc kc hDiv.2.2.1 hDiv.2.2.2 W_hi b2 mTile mLocal
+        let raw_h1 := VulkanPortableRuntime.coopMatTileDot mc kc hDiv.2.2.1 hDiv.2.2.2 W_hi b1_s8 mTile mLocal
+        let raw_h0 := VulkanPortableRuntime.coopMatTileDot mc kc hDiv.2.2.1 hDiv.2.2.2 W_hi b0_s8 mTile mLocal
+        let raw_l2 := VulkanPortableRuntime.coopMatTileDot mc kc hDiv.2.2.1 hDiv.2.2.2 W_lo_s8 b2 mTile mLocal
+        let raw_l1 := VulkanPortableRuntime.coopMatTileDot mc kc hDiv.2.2.1 hDiv.2.2.2 W_lo_s8 b1_s8 mTile mLocal
+        let raw_l0 := VulkanPortableRuntime.coopMatTileDot mc kc hDiv.2.2.1 hDiv.2.2.2 W_lo_s8 b0_s8 mTile mLocal
+        let d_h2 := raw_h2
+        let d_h1 := raw_h1 + 128 * finSum 64 (W_hi row)
+        let d_h0 := raw_h0 + 128 * finSum 64 (W_hi row)
+        let d_l2 := raw_l2 + 128 * finSum 64 b2
+        let d_l1 := raw_l1 + 128 * (finSum 64 (W_lo_s8 row) + finSum 64 (fun c => (b1 c : Int)))
+        let d_l0 := raw_l0 + 128 * (finSum 64 (W_lo_s8 row) + finSum 64 (fun c => (b0 c : Int)))
+        (raw_h2.natAbs ≤ 1048576 ∧ raw_h1.natAbs ≤ 1048576 ∧ raw_h0.natAbs ≤ 1048576 ∧
+         raw_l2.natAbs ≤ 1048576 ∧ raw_l1.natAbs ≤ 1048576 ∧ raw_l0.natAbs ≤ 1048576) ∧
+        (256 ^ 3 : Int) * d_h2 + (256 ^ 2 : Int) * (d_h1 + d_l2) + 256 * (d_h0 + d_l1) + d_l0 =
+          finSum 64 (fun c =>
+            (256 * W_hi row c + (W_lo row c : Int)) *
+              (65536 * b2 c + 256 * (b1 c : Int) + (b0 c : Int))) ∧
+        ((finSum 64 (fun c =>
+            (256 * W_hi row c + (W_lo row c : Int)) *
+              (65536 * b2 c + 256 * (b1 c : Int) + (b0 c : Int)))).natAbs ≤ 17867797502592 ∧
+         17867797502592 < 2 ^ 45 ∧ 2 ^ 45 < 2 ^ 48 ∧ 2 ^ 48 < 2 ^ 62) ∧
+        ((∀ c : Fin 64, b0 c = 0) →
+          d_h0 = 0 ∧ d_l0 = 0 ∧
+          (256 ^ 3 : Int) * d_h2 + (256 ^ 2 : Int) * (d_h1 + d_l2) + 256 * d_l1 =
+            finSum 64 (fun c =>
+              (256 * W_hi row c + (W_lo row c : Int)) *
+                (65536 * b2 c + 256 * (b1 c : Int) + (b0 c : Int))))) ∧
+     (∀ (z x : Fin 64 → Int),
+        (∀ c : Fin 64, -32640 ≤ z c ∧ z c ≤ 32640) →
+        256 * finSum 64 (fun c => splitTwoLimbHi (z c) * x c) +
+          finSum 64 (fun c => splitTwoLimbLo (z c) * x c) =
+          finSum 64 (fun c => z c * x c))) ∧
+    -- (3) Subgroup-private `12,288 B <= 16,384 B` LDS geometry & RDNA 4 `765.5 TOPS` compute-hiding bound
+    ((16 * 64 = 1024 ∧
+      64 * 16 = 1024 ∧
+      16 * 16 * 4 = 1024 ∧
+      4 * (1024 + 1024 + 1024) = 12288 ∧
+      12288 ≤ 16384 ∧
+      16384 ≤ 32768 ∧
+      (∀ sg1 sg2 off1 off2 : Nat,
+        sg1 < 4 → sg2 < 4 → sg1 ≠ sg2 → off1 < 1024 → off2 < 1024 →
+        sg1 * 1024 + off1 ≠ sg2 * 1024 + off2) ∧
+      (128 / 32 = 4 ∧ 4 * 2 = 8 ∧ 128 / 64 = 2 ∧ 2 * 4 = 8) ∧
+      (∀ nChunk : Nat, 1 ≤ nChunk → nChunk ≤ 16 → (nChunk + 15) / 16 = 1)) ∧
+     (912 + 512 = 1424 ∧
+      6 * (2 * 16 * 16 * 64) = 196608 ∧
+      4 * (2 * 16 * 16 * 64) = 131072 ∧
+      VulkanPortableRuntime.rat10fsLt ⟨196608, 7655⟩
+        (VulkanPortableRuntime.gddr6TileMem10fs 1424 5400) ∧
+      10 * (196608 * 5400) < (1000 * 1424) * 7655 ∧
+      (∀ nTokens : Nat, nTokens ≤ 142 →
+        VulkanPortableRuntime.rat10fsEq
+          (VulkanPortableRuntime.rat10fsMax
+            (VulkanPortableRuntime.gddr6TileMem10fs 1424 5400)
+            ⟨6 * (2048 * nTokens), 7655⟩)
+          (VulkanPortableRuntime.gddr6TileMem10fs 1424 5400)))) := by
+  refine ⟨centered_u8_xor80_sint8_coopmat_bias_hoist_exact, ⟨?_, ?_⟩, ⟨?_, ?_⟩⟩
+  · intro mc kc hmc hkc W_hi W_lo b2 b1 b0 mTile mLocal hwHi hwLo hb2 hb1 hb0
+    dsimp only []
+    let hDiv := VulkanPortableRuntime.vulkan_coopmat_divides_v3lt mc kc hmc hkc
+    let row : Fin 16 := ⟨mTile.val * mc + mLocal.val, by
+      have hmT := mTile.isLt
+      have hmL := mLocal.isLt
+      rcases hmc with rfl | rfl <;> omega⟩
+    let W_lo_s8 : Fin 16 → Fin 64 → Int := fun r c => (W_lo r c : Int) - 128
+    let b1_s8 : Fin 64 → Int := fun c => (b1 c : Int) - 128
+    let b0_s8 : Fin 64 → Int := fun c => (b0 c : Int) - 128
+    have hCoop := vulkan_coopmat_mnk_tiling_bijection.2.2.1 mc kc hmc hkc
+    have hEq_h2 : VulkanPortableRuntime.coopMatTileDot mc kc hDiv.2.2.1 hDiv.2.2.2 W_hi b2 mTile mLocal =
+        finSum 64 (fun c => W_hi row c * b2 c) := hCoop W_hi b2 mTile mLocal
+    have hEq_h1 : VulkanPortableRuntime.coopMatTileDot mc kc hDiv.2.2.1 hDiv.2.2.2 W_hi b1_s8 mTile mLocal =
+        finSum 64 (fun c => W_hi row c * b1_s8 c) := hCoop W_hi b1_s8 mTile mLocal
+    have hEq_h0 : VulkanPortableRuntime.coopMatTileDot mc kc hDiv.2.2.1 hDiv.2.2.2 W_hi b0_s8 mTile mLocal =
+        finSum 64 (fun c => W_hi row c * b0_s8 c) := hCoop W_hi b0_s8 mTile mLocal
+    have hEq_l2 : VulkanPortableRuntime.coopMatTileDot mc kc hDiv.2.2.1 hDiv.2.2.2 W_lo_s8 b2 mTile mLocal =
+        finSum 64 (fun c => W_lo_s8 row c * b2 c) := hCoop W_lo_s8 b2 mTile mLocal
+    have hEq_l1 : VulkanPortableRuntime.coopMatTileDot mc kc hDiv.2.2.1 hDiv.2.2.2 W_lo_s8 b1_s8 mTile mLocal =
+        finSum 64 (fun c => W_lo_s8 row c * b1_s8 c) := hCoop W_lo_s8 b1_s8 mTile mLocal
+    have hEq_l0 : VulkanPortableRuntime.coopMatTileDot mc kc hDiv.2.2.1 hDiv.2.2.2 W_lo_s8 b0_s8 mTile mLocal =
+        finSum 64 (fun c => W_lo_s8 row c * b0_s8 c) := hCoop W_lo_s8 b0_s8 mTile mLocal
+    have hHoist := centered_u8_xor80_sint8_coopmat_bias_hoist_exact.2
+      (W_hi row) b2 (W_lo row) b1 b0 (hwHi row) (hwLo row) hb2 hb1 hb0
+    dsimp only [] at hHoist
+    rw [hEq_h2, hEq_h1, hEq_h0, hEq_l2, hEq_l1, hEq_l0]
+    have hd_h1 : finSum 64 (fun c => W_hi row c * b1_s8 c) + 128 * finSum 64 (W_hi row) =
+        finSum 64 (fun c => W_hi row c * (b1 c : Int)) := hHoist.2.2.1.1.symm
+    have hd_h0 : finSum 64 (fun c => W_hi row c * b0_s8 c) + 128 * finSum 64 (W_hi row) =
+        finSum 64 (fun c => W_hi row c * (b0 c : Int)) := hHoist.2.2.2.1.1.symm
+    have hd_l2 : finSum 64 (fun c => W_lo_s8 row c * b2 c) + 128 * finSum 64 b2 =
+        finSum 64 (fun c => (W_lo row c : Int) * b2 c) := hHoist.2.2.2.2.1.1.symm
+    have hd_l1 : finSum 64 (fun c => W_lo_s8 row c * b1_s8 c) +
+          128 * (finSum 64 (W_lo_s8 row) + finSum 64 (fun c => (b1 c : Int))) =
+        finSum 64 (fun c => (W_lo row c : Int) * (b1 c : Int)) := hHoist.2.2.2.2.2.1.1.symm
+    have hd_l0 : finSum 64 (fun c => W_lo_s8 row c * b0_s8 c) +
+          128 * (finSum 64 (W_lo_s8 row) + finSum 64 (fun c => (b0 c : Int))) =
+        finSum 64 (fun c => (W_lo row c : Int) * (b0 c : Int)) := hHoist.2.2.2.2.2.2.1.symm
+    have hHorner :
+        (256 ^ 3 : Int) * finSum 64 (fun c => W_hi row c * b2 c) +
+          (256 ^ 2 : Int) *
+            (finSum 64 (fun c => W_hi row c * (b1 c : Int)) +
+             finSum 64 (fun c => (W_lo row c : Int) * b2 c)) +
+          256 *
+            (finSum 64 (fun c => W_hi row c * (b0 c : Int)) +
+             finSum 64 (fun c => (W_lo row c : Int) * (b1 c : Int))) +
+          finSum 64 (fun c => (W_lo row c : Int) * (b0 c : Int)) =
+        finSum 64 (fun c =>
+          (256 * W_hi row c + (W_lo row c : Int)) *
+            (65536 * b2 c + 256 * (b1 c : Int) + (b0 c : Int))) := by
+      rw [← finSum_add, ← finSum_add, ← finSum_mul_left, ← finSum_mul_left, ← finSum_mul_left,
+          ← finSum_add, ← finSum_add, ← finSum_add]
+      apply finSum_congr
+      intro c
+      let wh := W_hi row c
+      let wl := (W_lo row c : Int)
+      let x2 := b2 c
+      let x1 := (b1 c : Int)
+      let x0 := (b0 c : Int)
+      have t_h2 : (256 * wh) * (65536 * x2) = 16777216 * (wh * x2) := by
+        calc
+          (256 * wh) * (65536 * x2) = 256 * (wh * (65536 * x2)) := Int.mul_assoc _ _ _
+          _ = 256 * (65536 * (wh * x2)) := by
+            rw [← Int.mul_assoc wh 65536, Int.mul_comm wh 65536, Int.mul_assoc]
+          _ = 16777216 * (wh * x2) := by rw [← Int.mul_assoc]; rfl
+      have t_h1 : (256 * wh) * (256 * x1) = 65536 * (wh * x1) := by
+        calc
+          (256 * wh) * (256 * x1) = 256 * (wh * (256 * x1)) := Int.mul_assoc _ _ _
+          _ = 256 * (256 * (wh * x1)) := by
+            rw [← Int.mul_assoc wh 256, Int.mul_comm wh 256, Int.mul_assoc]
+          _ = 65536 * (wh * x1) := by rw [← Int.mul_assoc]; rfl
+      have t_h0 : (256 * wh) * x0 = 256 * (wh * x0) := Int.mul_assoc 256 wh x0
+      have t_l2 : wl * (65536 * x2) = 65536 * (wl * x2) := by
+        rw [← Int.mul_assoc, Int.mul_comm wl 65536, Int.mul_assoc]
+      have t_l1 : wl * (256 * x1) = 256 * (wl * x1) := by
+        rw [← Int.mul_assoc, Int.mul_comm wl 256, Int.mul_assoc]
+      have hPow3 : (256 ^ 3 : Int) = 16777216 := rfl
+      have hPow2 : (256 ^ 2 : Int) = 65536 := rfl
+      change (256 ^ 3 : Int) * (wh * x2) + (256 ^ 2 : Int) * (wh * x1 + wl * x2) +
+          256 * (wh * x0 + wl * x1) + wl * x0 =
+        (256 * wh + wl) * (65536 * x2 + 256 * x1 + x0)
+      rw [hPow3, hPow2, Int.add_mul (256 * wh) wl,
+          Int.mul_add (256 * wh) (65536 * x2 + 256 * x1) x0,
+          Int.mul_add (256 * wh) (65536 * x2) (256 * x1),
+          Int.mul_add wl (65536 * x2 + 256 * x1) x0,
+          Int.mul_add wl (65536 * x2) (256 * x1),
+          t_h2, t_h1, t_h0, t_l2, t_l1, Int.mul_add 65536, Int.mul_add 256]
+      omega
+    have hBlkAbs :
+        (finSum 64 (fun c =>
+          (256 * W_hi row c + (W_lo row c : Int)) *
+            (65536 * b2 c + 256 * (b1 c : Int) + (b0 c : Int)))).natAbs ≤ 17867797502592 := by
+      have hWAbs : ∀ c : Fin 64, (256 * W_hi row c + (W_lo row c : Int)).natAbs ≤ 33023 := by
+        intro c
+        have := hwHi row c
+        have := hwLo row c
+        omega
+      have hXAbs : ∀ c : Fin 64, (65536 * b2 c + 256 * (b1 c : Int) + (b0 c : Int)).natAbs ≤ 8454143 := by
+        intro c
+        have := hb2 c
+        have := hb1 c
+        have := hb0 c
+        omega
+      have hB := Rdna4VdotAndFloatTrees.dotN_natAbs_bound 64
+        (fun c => 256 * W_hi row c + (W_lo row c : Int))
+        (fun c => 65536 * b2 c + 256 * (b1 c : Int) + (b0 c : Int))
+        33023 8454143 hWAbs hXAbs
+      dsimp only [dotN] at hB
+      exact Nat.le_trans hB (by decide)
+    refine ⟨⟨hHoist.2.1.1, hHoist.2.2.1.2.1, hHoist.2.2.2.1.2.1,
+             hHoist.2.2.2.2.1.2.1, hHoist.2.2.2.2.2.1.2.1, hHoist.2.2.2.2.2.2.2.1⟩,
+            by rw [hd_h1, hd_h0, hd_l2, hd_l1, hd_l0]; exact hHorner,
+            ⟨hBlkAbs, by decide, by decide, by decide⟩,
+            ?_⟩
+    intro hb0Zero
+    rw [hd_h1, hd_h0, hd_l2, hd_l1, hd_l0]
+    have hZeroH0 : finSum 64 (fun c => W_hi row c * (b0 c : Int)) = 0 := by
+      have hPt0 : (fun c : Fin 64 => W_hi row c * (b0 c : Int)) = (fun _ => 0) := by
+        funext c; rw [hb0Zero c]; simp
+      rw [hPt0, finSum_zero]
+    have hZeroL0 : finSum 64 (fun c => (W_lo row c : Int) * (b0 c : Int)) = 0 := by
+      have hPt0 : (fun c : Fin 64 => (W_lo row c : Int) * (b0 c : Int)) = (fun _ => 0) := by
+        funext c; rw [hb0Zero c]; simp
+      rw [hPt0, finSum_zero]
+    refine ⟨hZeroH0, hZeroL0, ?_⟩
+    rw [hZeroH0, hZeroL0, Int.zero_add, Int.add_zero] at hHorner
+    exact hHorner
+  · intro z x hz
+    let zNat : Nat → Int := fun j => if hj : j < 64 then z ⟨j, hj⟩ else 0
+    let xNat : Nat → Int := fun j => if hj : j < 64 then x ⟨j, hj⟩ else 0
+    have hTwo := (two_limb_int8_uint8_dot_exact zNat xNat 64 (fun j hj => by
+      dsimp only [zNat]; simp only [hj, ↓reduceDIte]; exact hz ⟨j, hj⟩)).2
+    have hHiEq : finSum 64 (fun c => splitTwoLimbHi (z c) * x c) =
+        vecDot (fun j => splitTwoLimbHi (zNat j)) xNat 64 := by
+      rw [finSum64_eq_vecDot64 (fun c => splitTwoLimbHi (z c)) x]
+      apply vecDot_eq_of_pointwise
+      intro j hj
+      dsimp only [zNat, xNat]
+      simp only [hj, ↓reduceDIte]
+    have hLoEq : finSum 64 (fun c => splitTwoLimbLo (z c) * x c) =
+        vecDot (fun j => splitTwoLimbLo (zNat j)) xNat 64 := by
+      rw [finSum64_eq_vecDot64 (fun c => splitTwoLimbLo (z c)) x]
+      apply vecDot_eq_of_pointwise
+      intro j hj
+      dsimp only [zNat, xNat]
+      simp only [hj, ↓reduceDIte]
+    have hFullEq : finSum 64 (fun c => z c * x c) = vecDot zNat xNat 64 :=
+      finSum64_eq_vecDot64 z x
+    rw [hHiEq, hLoEq, hFullEq]
+    exact hTwo
+  · refine ⟨by decide, by decide, by decide, by decide, by decide, by decide, ?_,
+            ⟨by decide, by decide, by decide, by decide⟩, ?_⟩
+    · intro sg1 sg2 off1 off2 _ _ hNe hOff1 hOff2 hEq
+      omega
+    · intro nChunk hLo hHi
+      omega
+  · refine ⟨by decide, by decide, by decide, ?_, by decide, ?_⟩
+    · unfold VulkanPortableRuntime.rat10fsLt VulkanPortableRuntime.gddr6TileMem10fs
+      decide
+    · intro nTokens hN
+      unfold VulkanPortableRuntime.rat10fsMax VulkanPortableRuntime.gddr6TileMem10fs
+        VulkanPortableRuntime.rat10fsEq
+      dsimp only []
+      have hNotLe : ¬ ((1000 * 1424) * 7655 ≤ (6 * (2048 * nTokens)) * 5400) := by omega
+      simp only [hNotLe, ↓reduceIte]
+
 end LosslessSparseInt4
