@@ -2569,4 +2569,353 @@ theorem bf16_modular_cache_staged_sub31_and_pure_int_passthrough_exact :
   ⟨bf16_int_peel_two_stage_cache_split_and_n_chunk_exact,
    raw_passthrough_bf16_fp16_pure_int_sticky_i64_bounds_and_i32_refutation⟩
 
+/-! ## 13. Three-Way Activation-Tail Mask Split, `N_TILE = 8` Batch Partition & `61`-Octave Exact Pre-Accumulation (`Primary Theorem 12`) -/
+
+private theorem pow2Int_add (a b : Nat) : pow2Int (a + b) = pow2Int a * pow2Int b := by
+  unfold pow2Int
+  rw [Nat.pow_add]
+  exact Int.natCast_mul (2 ^ a) (2 ^ b)
+
+private theorem int_mul_pow2Int_natAbs_le {x : Int} {B d D : Nat}
+    (hx : x.natAbs < B) (hd : d ≤ D) :
+    (x * pow2Int d).natAbs ≤ (B - 1) * 2 ^ D := by
+  have hxLe : x.natAbs ≤ B - 1 := by omega
+  have hdLe : 2 ^ d ≤ 2 ^ D := Nat.pow_le_pow_right (by decide : 0 < 2) hd
+  have hNat : x.natAbs * 2 ^ d ≤ (B - 1) * 2 ^ D := Nat.mul_le_mul hxLe hdLe
+  unfold pow2Int
+  rw [Int.natAbs_mul]
+  have hCast : Int.natAbs ((2 ^ d : Nat) : Int) = 2 ^ d := rfl
+  rw [hCast]
+  exact hNat
+
+/-- **Supporting Lemma (`bf16_sub31_three_way_act_tail_bilinear_split_exact`):**
+    1. **Three-Way `act_tail_mask64` Bilinear Decomposition Over `ℤ` & Zero Sentinel Overlap:**
+       For arbitrary `64`-column integer sequences `w_dense w_patch x : Fin 64 → Int` and tail
+       predicate `is_tail : Fin 64 → Bool` with `x_head c = if is_tail c then 0 else x c` and
+       `x_tail c = if is_tail c then x c else 0`, whenever `subfmt 31` sentinel orthogonality holds
+       (`∀ c, w_patch c ≠ 0 → w_dense c = 0`):
+       - `∑ c : Fin 64, (w_dense c + w_patch c) * x c` equals
+         `(∑ c : Fin 64, w_dense c * x_head c) + (∑ c : Fin 64, if is_tail c then w_dense c * x c else 0) + (∑ c : Fin 64, w_patch c * x c)`,
+       - the Stage-3 tail correction equals `∑ c : Fin 64, w_dense c * x_tail c` and restricts
+         identically to non-escaped columns `is_tail c && decide (w_patch c = 0)`, with zero
+         overlap on `is_tail c = true ∧ w_patch c ≠ 0` because `w_dense c = 0`.
+    2. **Exact `half16` `32 + 32` Column Partition & `64`-Bit `act_tail_mask64` Word Split:**
+       Every `64`-column sum splits into `lo32` (`0..31`) + `hi32` (`32..63`), and every
+       `mask64 < 2^64` splits into two `32`-bit words `(mask64 % 2^32, mask64 / 2^32)` matching
+       `testBit` on `0..31` and `32..63`.
+    3. **Exact `N_TILE = 8` `2`-Pass (`0..3` + `4..7`) Token-Batch Partition & `[4][8][16]` LDS Bound:**
+       Every `8`-token sum splits into `0..3` + `4..7`, every active token `t < effN ≤ 8` maps
+       bijectively to `(passIdx = t / 4 < 2, slotIdx = t % 4 < 4)` with identical evaluation, and
+       `[4][8][16]` `StickyAccI64` (`6,144 B`) + `[8][32]` `s_xblk` (`1,024 B`) totals
+       `7,168 B ≤ 9,216 B ≤ 16,384 B` (`Occ = 16`). -/
+theorem bf16_sub31_three_way_act_tail_bilinear_split_exact :
+    -- (a) Three-way bilinear split over ℤ with sentinel orthogonality & zero overlap
+    (∀ (w_dense w_patch x : Fin 64 → Int) (is_tail : Fin 64 → Bool),
+      (∀ c : Fin 64, w_patch c ≠ 0 → w_dense c = 0) →
+      let x_head : Fin 64 → Int := fun c => if is_tail c then 0 else x c
+      let x_tail : Fin 64 → Int := fun c => if is_tail c then x c else 0
+      finSum 64 (fun c => (w_dense c + w_patch c) * x c) =
+        finSum 64 (fun c => w_dense c * x_head c) +
+          finSum 64 (fun c => if is_tail c then w_dense c * x c else 0) +
+          finSum 64 (fun c => w_patch c * x c) ∧
+      finSum 64 (fun c => if is_tail c then w_dense c * x c else 0) =
+        finSum 64 (fun c => w_dense c * x_tail c) ∧
+      finSum 64 (fun c => if is_tail c then w_dense c * x c else 0) =
+        finSum 64 (fun c => if is_tail c && decide (w_patch c = 0) then w_dense c * x c else 0) ∧
+      (∀ c : Fin 64, is_tail c = true ∧ w_patch c ≠ 0 →
+        w_dense c = 0 ∧ w_dense c * x_head c = 0 ∧
+        (if is_tail c then w_dense c * x c else 0) = 0)) ∧
+    -- (b) Exact half16 32 + 32 column partition (lo32 0..31 + hi32 32..63) & u32[2] mask64 split
+    ((∀ f : Fin 64 → Int,
+        finSum 64 f =
+          finSum 32 (fun i => f ⟨i.val, by omega⟩) +
+            finSum 32 (fun i => f ⟨32 + i.val, by omega⟩)) ∧
+     (∀ mask64 : Nat, mask64 < 2 ^ 64 →
+        let lo32 := mask64 % 2 ^ 32
+        let hi32 := mask64 / 2 ^ 32
+        lo32 < 2 ^ 32 ∧
+        hi32 < 2 ^ 32 ∧
+        lo32 + 2 ^ 32 * hi32 = mask64 ∧
+        (∀ i : Fin 32,
+          mask64.testBit i.val = lo32.testBit i.val ∧
+          mask64.testBit (32 + i.val) = hi32.testBit i.val))) ∧
+    -- (c) Exact N_TILE = 8 2-pass (0..3 + 4..7) token-batch partition equivalence & LDS budget
+    ((∀ g : Fin 8 → Int,
+        finSum 8 g =
+          finSum 4 (fun t => g ⟨t.val, by omega⟩) +
+            finSum 4 (fun t => g ⟨4 + t.val, by omega⟩)) ∧
+     (∀ effN t : Nat, effN ≤ 8 → t < effN →
+        let passIdx := t / 4
+        let slotIdx := t % 4
+        passIdx < 2 ∧
+        slotIdx < 4 ∧
+        4 * passIdx + slotIdx = t ∧
+        (t < 4 → passIdx = 0 ∧ slotIdx = t) ∧
+        (4 ≤ t → passIdx = 1 ∧ slotIdx = t - 4 ∧ 4 + slotIdx = t) ∧
+        (∀ {α : Type} (evalTok : Nat → α),
+          (if t < 4 then evalTok slotIdx else evalTok (4 + slotIdx)) = evalTok t)) ∧
+     (4 * 8 * 16 * 12 = 6144 ∧
+      8 * 32 * 4 = 1024 ∧
+      6144 + 1024 = 7168 ∧
+      7168 ≤ 9216 ∧
+      9216 ≤ 16384)) := by
+  refine ⟨?_, ⟨?_, ?_⟩, ⟨?_, ?_, ?_⟩⟩
+  · intro w_dense w_patch x is_tail hOrth
+    dsimp only []
+    refine ⟨?_, ?_, ?_, ?_⟩
+    · have hPt :
+          (fun c : Fin 64 => (w_dense c + w_patch c) * x c) =
+          (fun c : Fin 64 =>
+            (w_dense c * (if is_tail c then 0 else x c) +
+              (if is_tail c then w_dense c * x c else 0)) +
+              w_patch c * x c) := by
+        funext c
+        rw [Int.add_mul]
+        cases is_tail c <;> simp
+      rw [hPt, finSum_add, finSum_add]
+    · apply finSum_congr
+      intro c
+      cases is_tail c <;> simp
+    · apply finSum_congr
+      intro c
+      by_cases hp : w_patch c = 0
+      · have hDec : decide (w_patch c = 0) = true := decide_eq_true hp
+        rw [hDec]
+        cases is_tail c <;> rfl
+      · have hDec : decide (w_patch c = 0) = false := decide_eq_false hp
+        have hd0 : w_dense c = 0 := hOrth c hp
+        rw [hDec, hd0]
+        cases is_tail c <;> simp
+    · intro c hBoth
+      have hd0 : w_dense c = 0 := hOrth c hBoth.2
+      rw [hd0, hBoth.1]
+      simp
+  · intro f
+    have h64 : 64 = 32 + 32 := rfl
+    rw [finSum_cast_eq h64 f, finSum_split_add 32 32]
+  · intro mask64 hMask
+    dsimp only []
+    have hLoLt : mask64 % 2 ^ 32 < 2 ^ 32 := Nat.mod_lt mask64 (by decide)
+    have hHiLt : mask64 / 2 ^ 32 < 2 ^ 32 := by omega
+    have hRecon : mask64 % 2 ^ 32 + 2 ^ 32 * (mask64 / 2 ^ 32) = mask64 := by omega
+    refine ⟨hLoLt, hHiLt, hRecon, ?_⟩
+    intro i
+    constructor
+    · have hDec : decide (i.val < 32) = true := decide_eq_true i.isLt
+      rw [Nat.testBit_mod_two_pow, hDec, Bool.true_and]
+    · have hComm : 32 + i.val = i.val + 32 := Nat.add_comm 32 i.val
+      rw [hComm, Nat.testBit_add]
+  · intro g
+    have h8 : 8 = 4 + 4 := rfl
+    rw [finSum_cast_eq h8 g, finSum_split_add 4 4]
+  · intro effN t hEff hLt
+    dsimp only []
+    refine ⟨by omega, by omega, by omega, fun _ => ⟨by omega, by omega⟩,
+      fun _ => ⟨by omega, by omega, by omega⟩, ?_⟩
+    intro α evalTok
+    by_cases ht4 : t < 4
+    · simp only [ht4, ↓reduceIte]
+      exact congrArg evalTok (by omega)
+    · simp only [ht4, ↓reduceIte]
+      exact congrArg evalTok (by omega)
+  · decide
+
+/-- **Supporting Lemma (`small_prod_61octave_exact_preaccum_no_overflow`):**
+    Exact `61`-octave (`[-24, +36]`) unrounded `i64` pre-accumulation bounds for small integer
+    products `|p| < 2^24` (covering both `BF16 × BF16` `255 * 255 = 65,025 < 2^16 < 2^24` and
+    `subfmt 31` `z × BF16` `32,640 * 255 = 8,323,200 < 2^24`) and exact accumulator `a : Int`:
+    1. If `|a| < 2^36` and `0 ≤ d ≤ 36`, then `|a + p * 2^d| < 2^61 < 2^62`;
+    2. If `|a| < 2^36` and `d ≤ 24` (`e_p = e_a - d`), then `|a * 2^d + p| < 2^61 < 2^62` and
+       `(a * 2^d + p) * 2^e_p = a * 2^(e_p + d) + p * 2^e_p` (and identically relative to any
+       common dyadic floor `eFloor ≤ e_p` when `e_p = e_a - d`);
+    3. If `|a| < 2^60` and `0 ≤ d ≤ 36`, then `|a + p * 2^d| < 2^61 < 2^62`. -/
+theorem small_prod_61octave_exact_preaccum_no_overflow :
+    -- Product magnitude coverage: BF16 x BF16 (<= 65,025 < 2^16 < 2^24) & subfmt 31 z x BF16 (<= 8,323,200 < 2^24)
+    ((∀ wSig xSig : Int, wSig.natAbs ≤ 255 → xSig.natAbs ≤ 255 →
+        (wSig * xSig).natAbs ≤ 65025 ∧ 65025 < 2 ^ 16 ∧ 2 ^ 16 < 2 ^ 24) ∧
+     (∀ z xSig : Int, z.natAbs ≤ 32640 → xSig.natAbs ≤ 255 →
+        (z * xSig).natAbs ≤ 8323200 ∧ 8323200 < 2 ^ 24)) ∧
+    -- (1) |a| < 2^36 and 0 <= d <= 36 -> |a + p * 2^d| < 2^61 < 2^62
+    (∀ (p a : Int) (d : Nat),
+      p.natAbs < 2 ^ 24 → a.natAbs < 2 ^ 36 → d ≤ 36 →
+      (a + p * pow2Int d).natAbs < 2 ^ 61 ∧
+      -(2 ^ 61 : Int) < a + p * pow2Int d ∧
+      a + p * pow2Int d < 2 ^ 61 ∧
+      (2 ^ 61 : Nat) < 2 ^ 62) ∧
+    -- (2) |a| < 2^36 and d <= 24 (e_p = e_a - d) -> |a * 2^d + p| < 2^61 < 2^62 & exact dyadic scaling
+    (∀ (p a : Int) (d : Nat),
+      p.natAbs < 2 ^ 24 → a.natAbs < 2 ^ 36 → d ≤ 24 →
+      (a * pow2Int d + p).natAbs < 2 ^ 61 ∧
+      -(2 ^ 61 : Int) < a * pow2Int d + p ∧
+      a * pow2Int d + p < 2 ^ 61 ∧
+      (2 ^ 61 : Nat) < 2 ^ 62 ∧
+      (∀ e_p : Nat,
+        (a * pow2Int d + p) * pow2Int e_p = a * pow2Int (e_p + d) + p * pow2Int e_p) ∧
+      (∀ e_a e_p eFloor : Int,
+        e_p = e_a - (d : Int) → eFloor ≤ e_p →
+        (a * pow2Int d + p) * pow2Int (e_p - eFloor).toNat =
+          a * pow2Int (e_a - eFloor).toNat + p * pow2Int (e_p - eFloor).toNat)) ∧
+    -- (3) |a| < 2^60 and 0 <= d <= 36 -> |a + p * 2^d| < 2^61 < 2^62
+    (∀ (p a : Int) (d : Nat),
+      p.natAbs < 2 ^ 24 → a.natAbs < 2 ^ 60 → d ≤ 36 →
+      (a + p * pow2Int d).natAbs < 2 ^ 61 ∧
+      -(2 ^ 61 : Int) < a + p * pow2Int d ∧
+      a + p * pow2Int d < 2 ^ 61 ∧
+      (2 ^ 61 : Nat) < 2 ^ 62) := by
+  refine ⟨⟨?_, ?_⟩, ?_, ?_, ?_⟩
+  · intro wSig xSig hw hx
+    rw [Int.natAbs_mul]
+    exact ⟨Nat.mul_le_mul hw hx, by decide, by decide⟩
+  · intro z xSig hz hx
+    rw [Int.natAbs_mul]
+    exact ⟨Nat.mul_le_mul hz hx, by decide⟩
+  · intro p a d hp ha hd
+    have hpShift : (p * pow2Int d).natAbs ≤ (2 ^ 24 - 1) * 2 ^ 36 :=
+      int_mul_pow2Int_natAbs_le hp hd
+    have hTri : (a + p * pow2Int d).natAbs ≤ a.natAbs + (p * pow2Int d).natAbs :=
+      Int.natAbs_add_le a (p * pow2Int d)
+    have hAbsLt : (a + p * pow2Int d).natAbs < 2 ^ 61 := by omega
+    exact ⟨hAbsLt, by omega, by omega, by decide⟩
+  · intro p a d hp ha hd
+    have haShift : (a * pow2Int d).natAbs ≤ (2 ^ 36 - 1) * 2 ^ 24 :=
+      int_mul_pow2Int_natAbs_le ha hd
+    have hTri : (a * pow2Int d + p).natAbs ≤ (a * pow2Int d).natAbs + p.natAbs :=
+      Int.natAbs_add_le (a * pow2Int d) p
+    have hAbsLt : (a * pow2Int d + p).natAbs < 2 ^ 61 := by omega
+    refine ⟨hAbsLt, by omega, by omega, by decide, ?_, ?_⟩
+    · intro e_p
+      rw [Int.add_mul, Int.mul_assoc, ← pow2Int_add d e_p, Nat.add_comm d e_p]
+    · intro e_a e_p eFloor hRel hFloor
+      have hShiftEq : (e_a - eFloor).toNat = (e_p - eFloor).toNat + d := by omega
+      rw [hShiftEq, Int.add_mul, Int.mul_assoc,
+          ← pow2Int_add d (e_p - eFloor).toNat, Nat.add_comm d (e_p - eFloor).toNat]
+  · intro p a d hp ha hd
+    have hpShift : (p * pow2Int d).natAbs ≤ (2 ^ 24 - 1) * 2 ^ 36 :=
+      int_mul_pow2Int_natAbs_le hp hd
+    have hTri : (a + p * pow2Int d).natAbs ≤ a.natAbs + (p * pow2Int d).natAbs :=
+      Int.natAbs_add_le a (p * pow2Int d)
+    have hAbsLt : (a + p * pow2Int d).natAbs < 2 ^ 61 := by omega
+    exact ⟨hAbsLt, by omega, by omega, by decide⟩
+
+/-- **Primary Theorem 12 (`bf16_sub31_act_tail_mask64_and_wide_exact_sticky_i64_exact`):**
+    Master formal certificate (`Core Rule 13` / `Core Rule 14`, `0 OpTypeFloat`) unifying:
+    1. **Three-Way `act_tail_mask64` Bilinear Split, `half16` `32 + 32` Partition & `N_TILE = 8`
+       `2`-Pass Batch Partition (`bf16_sub31_three_way_act_tail_bilinear_split_exact`):**
+       Stage 2 dense `OpSDot` on `x_head` + Stage 3 sparse `act_tail_mask64` tail sum + `Plane-B`
+       `w_patch` sum equals the exact `64`-column dot over `ℤ` with zero sentinel overlap, exact
+       `lo32`/`hi32` column & `u32[2]` mask splits, and `N_TILE = 8` `2`-pass (`0..3` + `4..7`)
+       equivalence within `7,168 B ≤ 9,216 B` LDS (`Occ = 16`).
+    2. **`61`-Octave Exact Unrounded `i64` Pre-Accumulation (`small_prod_61octave_exact_preaccum_no_overflow`):**
+       Overflow-free `< 2^61 < 2^62` integer pre-accumulation across `[-24, +36]` octaves for all
+       `|p| < 2^24` (`BF16 × BF16` `<= 65,025` and `subfmt 31` `z × BF16` `<= 8,323,200`).
+    3. **Zero-Overhead `52`-Word (`208 B`) `x_slice_buf` Layout & `4 MB` RDNA 4 L2 Residency:**
+       Packing `[0..47]` `b2/b1/b0` (`3 × 16` words), `[48]` `meta`, `[49..50]` `act_tail_mask64`,
+       and `[51]` `0` preserves the `52`-word (`208 B`) stride (`0` extra bytes), partitions `[0, 52)`
+       disjointly, and keeps `x_slice_buf` strictly inside `<= 425,984 B < 4,194,304 B` (`4 MB` L2)
+       for `N ≤ 8, num_b64 ≤ 256` (and `x_slice_buf + acc_i64_buf <= 1,892,352 B < 4,194,304 B` for
+       `M, K ≤ 12,288, N ≤ 8` on `Qwen/Qwen3-8B`). -/
+theorem bf16_sub31_act_tail_mask64_and_wide_exact_sticky_i64_exact :
+    -- (1) Three-way act_tail_mask64 split, half16 32+32 partition & N_TILE = 8 2-pass batch partition
+    ((∀ (w_dense w_patch x : Fin 64 → Int) (is_tail : Fin 64 → Bool),
+        (∀ c : Fin 64, w_patch c ≠ 0 → w_dense c = 0) →
+        let x_head : Fin 64 → Int := fun c => if is_tail c then 0 else x c
+        let x_tail : Fin 64 → Int := fun c => if is_tail c then x c else 0
+        finSum 64 (fun c => (w_dense c + w_patch c) * x c) =
+          finSum 64 (fun c => w_dense c * x_head c) +
+            finSum 64 (fun c => if is_tail c then w_dense c * x c else 0) +
+            finSum 64 (fun c => w_patch c * x c) ∧
+        finSum 64 (fun c => if is_tail c then w_dense c * x c else 0) =
+          finSum 64 (fun c => w_dense c * x_tail c) ∧
+        finSum 64 (fun c => if is_tail c then w_dense c * x c else 0) =
+          finSum 64 (fun c => if is_tail c && decide (w_patch c = 0) then w_dense c * x c else 0) ∧
+        (∀ c : Fin 64, is_tail c = true ∧ w_patch c ≠ 0 →
+          w_dense c = 0 ∧ w_dense c * x_head c = 0 ∧
+          (if is_tail c then w_dense c * x c else 0) = 0)) ∧
+     ((∀ f : Fin 64 → Int,
+         finSum 64 f =
+           finSum 32 (fun i => f ⟨i.val, by omega⟩) +
+             finSum 32 (fun i => f ⟨32 + i.val, by omega⟩)) ∧
+      (∀ mask64 : Nat, mask64 < 2 ^ 64 →
+         let lo32 := mask64 % 2 ^ 32
+         let hi32 := mask64 / 2 ^ 32
+         lo32 < 2 ^ 32 ∧
+         hi32 < 2 ^ 32 ∧
+         lo32 + 2 ^ 32 * hi32 = mask64 ∧
+         (∀ i : Fin 32,
+           mask64.testBit i.val = lo32.testBit i.val ∧
+           mask64.testBit (32 + i.val) = hi32.testBit i.val))) ∧
+     ((∀ g : Fin 8 → Int,
+         finSum 8 g =
+           finSum 4 (fun t => g ⟨t.val, by omega⟩) +
+             finSum 4 (fun t => g ⟨4 + t.val, by omega⟩)) ∧
+      (∀ effN t : Nat, effN ≤ 8 → t < effN →
+         let passIdx := t / 4
+         let slotIdx := t % 4
+         passIdx < 2 ∧
+         slotIdx < 4 ∧
+         4 * passIdx + slotIdx = t ∧
+         (t < 4 → passIdx = 0 ∧ slotIdx = t) ∧
+         (4 ≤ t → passIdx = 1 ∧ slotIdx = t - 4 ∧ 4 + slotIdx = t) ∧
+         (∀ {α : Type} (evalTok : Nat → α),
+           (if t < 4 then evalTok slotIdx else evalTok (4 + slotIdx)) = evalTok t)) ∧
+      (4 * 8 * 16 * 12 = 6144 ∧
+       8 * 32 * 4 = 1024 ∧
+       6144 + 1024 = 7168 ∧
+       7168 ≤ 9216 ∧
+       9216 ≤ 16384))) ∧
+    -- (2) 61-octave exact unrounded i64 pre-accumulation bounds (< 2^61 < 2^62)
+    (((∀ wSig xSig : Int, wSig.natAbs ≤ 255 → xSig.natAbs ≤ 255 →
+         (wSig * xSig).natAbs ≤ 65025 ∧ 65025 < 2 ^ 16 ∧ 2 ^ 16 < 2 ^ 24) ∧
+      (∀ z xSig : Int, z.natAbs ≤ 32640 → xSig.natAbs ≤ 255 →
+         (z * xSig).natAbs ≤ 8323200 ∧ 8323200 < 2 ^ 24)) ∧
+     (∀ (p a : Int) (d : Nat),
+       p.natAbs < 2 ^ 24 → a.natAbs < 2 ^ 36 → d ≤ 36 →
+       (a + p * pow2Int d).natAbs < 2 ^ 61 ∧
+       -(2 ^ 61 : Int) < a + p * pow2Int d ∧
+       a + p * pow2Int d < 2 ^ 61 ∧
+       (2 ^ 61 : Nat) < 2 ^ 62) ∧
+     (∀ (p a : Int) (d : Nat),
+       p.natAbs < 2 ^ 24 → a.natAbs < 2 ^ 36 → d ≤ 24 →
+       (a * pow2Int d + p).natAbs < 2 ^ 61 ∧
+       -(2 ^ 61 : Int) < a * pow2Int d + p ∧
+       a * pow2Int d + p < 2 ^ 61 ∧
+       (2 ^ 61 : Nat) < 2 ^ 62 ∧
+       (∀ e_p : Nat,
+         (a * pow2Int d + p) * pow2Int e_p = a * pow2Int (e_p + d) + p * pow2Int e_p) ∧
+       (∀ e_a e_p eFloor : Int,
+         e_p = e_a - (d : Int) → eFloor ≤ e_p →
+         (a * pow2Int d + p) * pow2Int (e_p - eFloor).toNat =
+           a * pow2Int (e_a - eFloor).toNat + p * pow2Int (e_p - eFloor).toNat)) ∧
+     (∀ (p a : Int) (d : Nat),
+       p.natAbs < 2 ^ 24 → a.natAbs < 2 ^ 60 → d ≤ 36 →
+       (a + p * pow2Int d).natAbs < 2 ^ 61 ∧
+       -(2 ^ 61 : Int) < a + p * pow2Int d ∧
+       a + p * pow2Int d < 2 ^ 61 ∧
+       (2 ^ 61 : Nat) < 2 ^ 62)) ∧
+    -- (3) Zero-overhead 52-word (208 B) x_slice_buf layout & 4 MB RDNA 4 L2 residency at N <= 8
+    ((16 + 16 + 16 + 1 + 2 + 1 = 52 ∧
+      52 * 4 = 208 ∧
+      (∀ w : Fin 52,
+        w.val < 16 ∨ (16 ≤ w.val ∧ w.val < 32) ∨ (32 ≤ w.val ∧ w.val < 48) ∨
+        w.val = 48 ∨ w.val = 49 ∨ w.val = 50 ∨ w.val = 51)) ∧
+     (∀ N numB64 : Nat, N ≤ 8 → numB64 ≤ 256 →
+       N * numB64 * 208 ≤ 425984 ∧ 425984 < 4194304) ∧
+     (∀ M K N : Nat, M ≤ 12288 → K ≤ 12288 → N ≤ 8 →
+       208 * ((K + 63) / 64) * N + 16 * M * N ≤ 1892352 ∧ 1892352 < 4194304)) := by
+  refine ⟨bf16_sub31_three_way_act_tail_bilinear_split_exact,
+    small_prod_61octave_exact_preaccum_no_overflow, ⟨?_, ?_, ?_⟩⟩
+  · refine ⟨by decide, by decide, ?_⟩
+    intro w
+    have hw := w.isLt
+    omega
+  · intro N numB64 hN hB
+    have hNB : N * numB64 ≤ 8 * 256 := Nat.mul_le_mul hN hB
+    omega
+  · intro M K N hM hK hN
+    have hBlk : 208 * ((K + 63) / 64) ≤ 39936 := by omega
+    have hS1 : 208 * ((K + 63) / 64) * N ≤ 39936 * 8 := Nat.mul_le_mul hBlk hN
+    have hRow : 16 * M ≤ 196608 := by omega
+    have hS2 : 16 * M * N ≤ 196608 * 8 := Nat.mul_le_mul hRow hN
+    omega
+
 end LosslessSparseInt4
