@@ -202,6 +202,9 @@
 'LosslessSparseInt4.VulkanPortableRuntime.vulkan_perm_k_subfmt2_unscaled_gidx_bounded_span_and_scale_exact' depends on axioms: [propext,
  Classical.choice,
  Quot.sound]
+'LosslessSparseInt4.VulkanPortableRuntime.vulkan_spec_const_dynamic_sizing_and_sub31_soa_exact' depends on axioms: [propext,
+ Classical.choice,
+ Quot.sound]
 'LosslessSparseInt4.dyadic_lift_centered_mantissa_peel_exact' depends on axioms: [propext, Quot.sound]
 'LosslessSparseInt4.integer_dot_two_plane_and_hadamard64_exact' depends on axioms: [propext,
  Classical.choice,
@@ -236,6 +239,12 @@
  Classical.choice,
  Quot.sound]
 'LosslessSparseInt4.bf16_sub31_sint8_coopmat_centered_limb_equivalence_exact' depends on axioms: [propext,
+ Classical.choice,
+ Quot.sound]
+'LosslessSparseInt4.bf16_post_lift_cascade_qa_and_clz_octave_trimmed_rb_exact' depends on axioms: [propext,
+ Classical.choice,
+ Quot.sound]
+'LosslessSparseInt4.sub31_bitpacked_rb_subev8_step1_and_u16_patch_bijection_exact' depends on axioms: [propext,
  Classical.choice,
  Quot.sound]
 'LosslessSparseInt4.shiftLeft_or_eq_mul_add' depends on axioms: [propext, Quot.sound]
@@ -803,6 +812,9 @@
 'LosslessSparseInt4.VulkanPortableRuntime.gidxBoundedSpanSumAt_mul_scale_exact' depends on axioms: [propext,
  Classical.choice,
  Quot.sound]
+'LosslessSparseInt4.VulkanPortableRuntime.vulkan_spec_const_dynamic_wg_and_k_split_invariance_exact' depends on axioms: [propext,
+ Classical.choice,
+ Quot.sound]
 'LosslessSparseInt4.pow2Nat_pos' depends on axioms: [propext, Quot.sound]
 'LosslessSparseInt4.pow2Int_pos' depends on axioms: [propext, Quot.sound]
 'LosslessSparseInt4.pow2Int_succ' depends on axioms: [propext, Quot.sound]
@@ -840,5 +852,21 @@
 'LosslessSparseInt4.bf16_sub31_three_way_act_tail_bilinear_split_exact' depends on axioms: [propext, Quot.sound]
 'LosslessSparseInt4.small_prod_61octave_exact_preaccum_no_overflow' depends on axioms: [propext, Quot.sound]
 'LosslessSparseInt4.centered_u8_xor80_sint8_coopmat_bias_hoist_exact' depends on axioms: [propext,
+ Classical.choice,
+ Quot.sound]
+'LosslessSparseInt4.bf16_post_lift_clz_octave_rb_bijection_and_cascade_qa_exact' depends on axioms: [propext,
+ Classical.choice,
+ Quot.sound]
+'LosslessSparseInt4.sub31_lane_rb_halfword_prefix_partition_exact' depends on axioms: [propext, Quot.sound]
+'LosslessSparseInt4.sub31_single_pass_fused_coopmat_verify_and_add2_rmsnorm_i32_exact' depends on axioms: [propext,
+ Classical.choice,
+ Quot.sound]
+'LosslessSparseInt4.sub31_bitpacked_lane_prefix_and_u32_word_offset_exact' depends on axioms: [propext,
+ Classical.choice,
+ Quot.sound]
+'LosslessSparseInt4.sub31_step1_subev8_in_window_bijection_exact' depends on axioms: [propext,
+ Classical.choice,
+ Quot.sound]
+'LosslessSparseInt4.sub31_u16_primary_and_pair30_patch_pool_exact' depends on axioms: [propext,
  Classical.choice,
  Quot.sound]

@@ -7,7 +7,7 @@ Copyright (c) 2026 BitLock Maintainers & Contributors
   ========================================
   Pure `Init`-only Lean `4.35.0` formal verification of the cross-vendor Vulkan `1.3+` /
   SPIR-V `1.6` portable compute runtime (`GENERAL_VULKAN_IMPLEMENTATION_PLAN.md` §8,
-  `Core Rule 13`), proving thirteen primary theorems before shader authoring:
+  `Core Rule 13`), proving fourteen primary theorems before shader authoring:
 
     1. **`vulkan_subgroup_reduce_agnostic_exact`:**
        For every power-of-two subgroup size `S ∈ {8, 16, 32, 64, 128}` and workgroup size
@@ -140,6 +140,25 @@ Copyright (c) 2026 BitLock Maintainers & Contributors
         (4) hoisted `8`-column `FP16`/`BF16` companion scale factorization (`B = 30, S = 27`)
             proving `sum8_u * sc_odd = gidxBoundedSpanSumAt (eBase + eSc) terms_sc` and bit-for-bit
             identical canonical `StickyAccI64` state (`gidxBoundedSpanSumAt_mul_scale_exact`).
+
+    14. **`vulkan_spec_const_dynamic_sizing_and_sub31_soa_exact`:**
+        Certifies universal dynamic `VulkanSpecConstants` (`constant_id = 0..5`) workgroup/subgroup
+        specialization sizing, block-major `SoA` `52`-word (`208 B`) `x_slice_buf` indexing, and
+        two-half `int32 -> int64` `CoopMat` limb assembly (`Phase V.67`, `Core Rule 13` & `Core Rule 16`):
+        (1) dynamic `(S, W)` specialization invariance (`vulkan_spec_const_dynamic_wg_and_k_split_invariance_exact`)
+            across all `S ∈ {8, 16, 32, 64, 128}`, `W ∈ {64, 128, 256}` with `S ∣ W`: `K_SPLITS = W / 32 ∈ {2, 4, 8}`,
+            `SLOT_PASSES = 8 / K_SPLITS ∈ {1, 2, 4}` (`K_SPLITS * SLOT_PASSES = 8`), exact bijection
+            `(sp, k_split) <-> kw = k_split + sp * K_SPLITS ∈ Fin 8`, `100%` identical `((r0+r1)+(r2+r3))+((r4+r5)+(r6+r7))`
+            `StickyAccI64` and `ℤ` reductions across all `(S, W)`, bijective `[0, eff_n)` partitioning under
+            `PASS_TOKENS = W / 32` (`outer_passes = ceil(eff_n / PASS_TOKENS)`), and monotonic shared-memory
+            sizing achieving worst-case `<= 16,384 B` at `W = 256`;
+        (2) block-major `SoA` `52`-word (`208 B`) `x_slice_buf` bijection
+            `(blk64, plane, tok, w) <-> blk64 * n_chunk * 52 + plane_off + tok * stride + w`
+            with `0` overlap across `b2`, `b1`, `b0`, and `aux` for all `0 <= tok < n_chunk`;
+        (3) exact two-half `int32 -> int64` limb assembly `(top32 << 16) + bot32 == 256^3*d2 + 256^2*d1 + 256*d0 + dn1`
+            with `|top32| <= 272,613,376 < 2^29 < 2^31` and `|bot32| <= 1,600,127,040 < 2^31` (`0` `SINT32` or
+            `BitVec 64` wraparound across centered `^ 0x80` `[b2 | b1 ^ 0x80]` `CoopMat` passes in both
+            `hb0 = true` and `hb0 = false` modes).
 
   Used by:
     - `LosslessSparseInt4` root library and `LosslessSparseInt4.AxiomAudit`
@@ -5114,6 +5133,1177 @@ theorem vulkan_perm_k_subfmt2_unscaled_gidx_bounded_span_and_scale_exact :
            by rw [hMulEq]; exact hSc.2.2.1,
            hCanEq, hCanOk⟩
 
+/-! ## 14. Dynamic `VulkanSpecConstants` Workgroup/Subgroup Sizing, Block-Major `SoA` `x_slice_buf` & Two-Half `int32 -> int64` Limb Assembly (`Phase V.67`) -/
+
+/-- Supported dynamic Vulkan `local_size_x` (`LSI4_VK_SPEC_LOCAL_SIZE_X`, `constant_id = 5`)
+    workgroup invocation counts across compact (`64`), Core-`1.3` (`128`), and desktop (`256`) GPUs. -/
+def ValidVulkanSpecWorkgroupSize (W : Nat) : Prop :=
+  W = 64 ∨ W = 128 ∨ W = 256
+
+/-- Map `(sp, kSplit)` (`sp < 8 / (W / 32)`, `kSplit < W / 32`) to `K`-wave index
+    `kw = kSplit + sp * (W / 32)`. -/
+def specKWaveIdx (W sp kSplit : Nat) : Nat :=
+  kSplit + sp * (W / 32)
+
+/-- Inverse `(sp, kSplit)` decode `(kw / (W / 32), kw % (W / 32))` for `kw < 8`. -/
+def specKWaveDecode (W kw : Nat) : Nat × Nat :=
+  (kw / (W / 32), kw % (W / 32))
+
+/-- Value staged into `s_acc[kw]` when a workgroup of dynamic size `W ∈ {64, 128, 256}` executes
+    slot pass `sp = kw / (W / 32)` and `32`-lane group `k_split = kw % (W / 32)`. -/
+def specStagedKWaveSlot {α : Type} (W : Nat) (hW : ValidVulkanSpecWorkgroupSize W)
+    (r : Fin 8 → α) (kw : Fin 8) : α :=
+  r ⟨specKWaveIdx W (specKWaveDecode W kw.val).1 (specKWaveDecode W kw.val).2, by
+    have hLt := kw.isLt
+    unfold specKWaveIdx specKWaveDecode
+    dsimp only []
+    rcases hW with rfl | rfl | rfl <;> omega⟩
+
+/-- Fixed balanced `8`-way reduction tree `((r0 + r1) + (r2 + r3)) + ((r4 + r5) + (r6 + r7))`
+    shared across all dynamic `(S, W)` specialization pairs. -/
+def reduceTree8 {α : Type} (op : α → α → α) (r : Fin 8 → α) : α :=
+  op (op (op (r ⟨0, by decide⟩) (r ⟨1, by decide⟩))
+         (op (r ⟨2, by decide⟩) (r ⟨3, by decide⟩)))
+     (op (op (r ⟨4, by decide⟩) (r ⟨5, by decide⟩))
+         (op (r ⟨6, by decide⟩) (r ⟨7, by decide⟩)))
+
+/-- Pass-then-outer `8`-wave reduction schedule parameterized by dynamic `W ∈ {64, 128, 256}`:
+    - `W = 256` (`K_SPLITS = 8, SLOT_PASSES = 1`): single `8`-way tree;
+    - `W = 128` (`K_SPLITS = 4, SLOT_PASSES = 2`): `op (tree4(kw 0..3)) (tree4(kw 4..7))`;
+    - `W = 64` (`K_SPLITS = 2, SLOT_PASSES = 4`): `op (op (kw0+kw1) (kw2+kw3)) (op (kw4+kw5) (kw6+kw7))`. -/
+def reduceKWaveByWorkgroup {α : Type} (op : α → α → α) (W : Nat) (r : Fin 8 → α) : α :=
+  if W == 256 then
+    reduceTree8 op r
+  else if W == 128 then
+    let pass4 (sp : Fin 2) : α :=
+      op (op (r ⟨0 + sp.val * 4, by have := sp.isLt; omega⟩)
+             (r ⟨1 + sp.val * 4, by have := sp.isLt; omega⟩))
+         (op (r ⟨2 + sp.val * 4, by have := sp.isLt; omega⟩)
+             (r ⟨3 + sp.val * 4, by have := sp.isLt; omega⟩))
+    op (pass4 ⟨0, by decide⟩) (pass4 ⟨1, by decide⟩)
+  else
+    let pass2 (sp : Fin 4) : α :=
+      op (r ⟨0 + sp.val * 2, by have := sp.isLt; omega⟩)
+         (r ⟨1 + sp.val * 2, by have := sp.isLt; omega⟩)
+    op (op (pass2 ⟨0, by decide⟩) (pass2 ⟨1, by decide⟩))
+       (op (pass2 ⟨2, by decide⟩) (pass2 ⟨3, by decide⟩))
+
+/-- Zero-skipping `StickyAccI64` merge operator (`merge_sticky_pair_or_zero` in Vulkan shaders). -/
+def stickyAccI64MergeOrZero (lhs rhs : StickyAccI64State) : StickyAccI64State :=
+  if rhs.acc == 0 then lhs
+  else if lhs.acc == 0 then rhs
+  else stickyAccI64MergeU64 lhs rhs
+
+/-- Per-`K`-wave `32`-lane integer reduction across subgroup sizes `S ∈ {8, 16, 32, 64, 128}`:
+    `half16` (`0..15` + `16..31`) shuffle fold when `32 ≤ S`, and two-level `s_hfold` subgroup sum otherwise. -/
+def specKWave32LaneSum (S : Nat) (f : Fin 32 → Int) : Int :=
+  if _h32 : 32 ≤ S then
+    finSum 16 (fun i => f ⟨i.val, by omega⟩) +
+      finSum 16 (fun i => f ⟨16 + i.val, by omega⟩)
+  else if hDiv : (32 / S) * S = 32 then
+    twoLevelFinSum S 32 hDiv f
+  else
+    finSum 32 f
+
+/-- Outer token pass count `ceil(effN / passTokens) = (effN + passTokens - 1) / passTokens`. -/
+def specOuterPasses (effN passTokens : Nat) : Nat :=
+  (effN + passTokens - 1) / passTokens
+
+/-- Active tokens processed in outer pass `op`: `min(passTokens, effN - op * passTokens)`. -/
+def specPassTokensActive (effN passTokens op : Nat) : Nat :=
+  min passTokens (effN - op * passTokens)
+
+/-- Dynamic workgroup shared-memory byte footprint `baseBytes + (W / 32) * perWaveBytes`. -/
+def specDynamicShmBytes (baseBytes perWaveBytes W : Nat) : Nat :=
+  baseBytes + (W / 32) * perWaveBytes
+
+/-- Block-major `SoA` `x_slice_buf` plane base offset in `u32` words within a `blk64` slice of `nChunk` tokens:
+    `0` (`b2`), `16 * nChunk` (`b1`), `32 * nChunk` (`b0`), `48 * nChunk` (`aux`). -/
+def xSliceSoAPlaneOff (nChunk : Nat) (plane : Fin 4) : Nat :=
+  if plane.val == 0 then 0
+  else if plane.val == 1 then 16 * nChunk
+  else if plane.val == 2 then 32 * nChunk
+  else 48 * nChunk
+
+/-- Per-token stride in `u32` words for `plane : Fin 4` (`16` for `b2`/`b1`/`b0`, `4` for `aux`). -/
+def xSliceSoAPlaneStride (plane : Fin 4) : Nat :=
+  if plane.val < 3 then 16 else 4
+
+/-- Block-major `SoA` `52`-word (`208 B`) `x_slice_buf` flat `u32`-word index
+    `blk64 * n_chunk * 52 + plane_off + tok * stride + w`. -/
+def xSliceSoAWordIdx (nChunk blk64 : Nat) (plane : Fin 4) (tok w : Nat) : Nat :=
+  blk64 * nChunk * 52 + xSliceSoAPlaneOff nChunk plane + tok * xSliceSoAPlaneStride plane + w
+
+/-- Inverse block-major `SoA` `x_slice_buf` coordinate decoder `(blk64, plane, tok, w)`. -/
+def xSliceSoADecode (nChunk flatIdx : Nat) : Nat × Fin 4 × Nat × Nat :=
+  let blkSpan := nChunk * 52
+  let blk64 := flatIdx / blkSpan
+  let rem := flatIdx % blkSpan
+  if rem < 16 * nChunk then
+    (blk64, ⟨0, by decide⟩, rem / 16, rem % 16)
+  else if rem < 32 * nChunk then
+    let r1 := rem - 16 * nChunk
+    (blk64, ⟨1, by decide⟩, r1 / 16, r1 % 16)
+  else if rem < 48 * nChunk then
+    let r2 := rem - 32 * nChunk
+    (blk64, ⟨2, by decide⟩, r2 / 16, r2 % 16)
+  else
+    let r3 := rem - 48 * nChunk
+    (blk64, ⟨3, by decide⟩, r3 / 4, r3 % 4)
+
+private theorem vulkan_spec_subgroup_divides_workgroup (S W : Nat)
+    (hS : ValidVulkanSubgroupSize S) (hW : ValidVulkanSpecWorkgroupSize W) (hDvd : S ∣ W) :
+    0 < S ∧ 1 ≤ W / S ∧ W / S ≤ 32 ∧ (W / S) * S = W := by
+  rcases hDvd with ⟨k, hk⟩
+  rcases hS with rfl | rfl | rfl | rfl | rfl <;>
+  rcases hW with rfl | rfl | rfl <;>
+  first | decide | omega
+
+private theorem specStagedKWaveSlot_eq {α : Type} (W : Nat) (hW : ValidVulkanSpecWorkgroupSize W)
+    (r : Fin 8 → α) :
+    specStagedKWaveSlot W hW r = r := by
+  funext kw
+  unfold specStagedKWaveSlot
+  congr 1
+  apply Fin.ext
+  have hLt := kw.isLt
+  unfold specKWaveIdx specKWaveDecode
+  dsimp only []
+  rcases hW with rfl | rfl | rfl <;> omega
+
+private theorem reduceKWaveByWorkgroup_eq_reduceTree8 {α : Type} (op : α → α → α)
+    (W : Nat) (hW : ValidVulkanSpecWorkgroupSize W) (r : Fin 8 → α) :
+    reduceKWaveByWorkgroup op W r = reduceTree8 op r := by
+  rcases hW with rfl | rfl | rfl <;> rfl
+
+private theorem reduceTree8_int_add_eq_finSum (r : Fin 8 → Int) :
+    reduceTree8 (· + ·) r = finSum 8 r := by
+  simp only [reduceTree8, finSum, Int.zero_add, Int.add_assoc]
+
+private theorem specKWave32LaneSum_eq (S : Nat) (f : Fin 32 → Int) :
+    specKWave32LaneSum S f = finSum 32 f := by
+  unfold specKWave32LaneSum
+  split
+  · have h32 : 32 = 16 + 16 := rfl
+    rw [finSum_cast_eq h32 f, finSum_split_add 16 16]
+  · split
+    · next _ hDiv => exact twoLevelFinSum_eq_flat S 32 hDiv f
+    · rfl
+
+private theorem stickyAccI64MergeOrZero_canonical (lhs rhs : StickyAccI64State)
+    (hL : StickyAccI64Canonical lhs) (hR : StickyAccI64Canonical rhs) :
+    StickyAccI64Canonical (stickyAccI64MergeOrZero lhs rhs) := by
+  unfold stickyAccI64MergeOrZero
+  by_cases hr0 : rhs.acc == 0
+  · simp [hr0, hL]
+  · simp only [hr0, Bool.false_eq_true, ↓reduceIte]
+    by_cases hl0 : lhs.acc == 0
+    · simp [hl0, hR]
+    · simp only [hl0, Bool.false_eq_true, ↓reduceIte]
+      exact (stickyAccI64MergeU64_spec lhs rhs hL.1 hR.1).1
+
+private theorem reduceTree8_stickyAccI64_canonical (r : Fin 8 → StickyAccI64State)
+    (hCan : ∀ kw : Fin 8, StickyAccI64Canonical (r kw)) :
+    StickyAccI64Canonical (reduceTree8 stickyAccI64MergeOrZero r) := by
+  unfold reduceTree8
+  exact stickyAccI64MergeOrZero_canonical _ _
+    (stickyAccI64MergeOrZero_canonical _ _
+      (stickyAccI64MergeOrZero_canonical _ _ (hCan _) (hCan _))
+      (stickyAccI64MergeOrZero_canonical _ _ (hCan _) (hCan _)))
+    (stickyAccI64MergeOrZero_canonical _ _
+      (stickyAccI64MergeOrZero_canonical _ _ (hCan _) (hCan _))
+      (stickyAccI64MergeOrZero_canonical _ _ (hCan _) (hCan _)))
+
+private theorem passTokens_bijection_of_consts (P effN : Nat)
+    (hP : P = 2 ∨ P = 4 ∨ P = 8) :
+    (∀ t : Nat, t < effN →
+      t / P < specOuterPasses effN P ∧
+      t % P < specPassTokensActive effN P (t / P) ∧
+      (t / P) * P + t % P = t) ∧
+    (∀ op tokLoc : Nat,
+      op < specOuterPasses effN P →
+      tokLoc < specPassTokensActive effN P op →
+      op * P + tokLoc < effN ∧
+      (op * P + tokLoc) / P = op ∧
+      (op * P + tokLoc) % P = tokLoc) := by
+  rcases hP with rfl | rfl | rfl
+  · constructor
+    · intro t ht
+      change t / 2 < (effN + 2 - 1) / 2 ∧
+        t % 2 < (if 2 ≤ effN - (t / 2) * 2 then 2 else effN - (t / 2) * 2) ∧
+        (t / 2) * 2 + t % 2 = t
+      refine ⟨by omega, ?_, by omega⟩
+      split <;> omega
+    · intro op tokLoc hop htk
+      change op < (effN + 2 - 1) / 2 at hop
+      change tokLoc < (if 2 ≤ effN - op * 2 then 2 else effN - op * 2) at htk
+      split at htk <;> exact ⟨by omega, by omega, by omega⟩
+  · constructor
+    · intro t ht
+      change t / 4 < (effN + 4 - 1) / 4 ∧
+        t % 4 < (if 4 ≤ effN - (t / 4) * 4 then 4 else effN - (t / 4) * 4) ∧
+        (t / 4) * 4 + t % 4 = t
+      refine ⟨by omega, ?_, by omega⟩
+      split <;> omega
+    · intro op tokLoc hop htk
+      change op < (effN + 4 - 1) / 4 at hop
+      change tokLoc < (if 4 ≤ effN - op * 4 then 4 else effN - op * 4) at htk
+      split at htk <;> exact ⟨by omega, by omega, by omega⟩
+  · constructor
+    · intro t ht
+      change t / 8 < (effN + 8 - 1) / 8 ∧
+        t % 8 < (if 8 ≤ effN - (t / 8) * 8 then 8 else effN - (t / 8) * 8) ∧
+        (t / 8) * 8 + t % 8 = t
+      refine ⟨by omega, ?_, by omega⟩
+      split <;> omega
+    · intro op tokLoc hop htk
+      change op < (effN + 8 - 1) / 8 at hop
+      change tokLoc < (if 8 ≤ effN - op * 8 then 8 else effN - op * 8) at htk
+      split at htk <;> exact ⟨by omega, by omega, by omega⟩
+
+/-- **Supporting Lemma (`vulkan_spec_const_dynamic_wg_and_k_split_invariance_exact`, `Phase V.67`):**
+    Formal verification of dynamic `VulkanSpecConstants` (`constant_id = 3, 5`) subgroup and workgroup
+    specialization sizing across all hardware-detected pairs `(S, W)` with `S ∈ {8, 16, 32, 64, 128}`,
+    `W ∈ {64, 128, 256}`, and `S ∣ W`:
+    1. **Subgroup & `K`-Wave Geometry:** `(sg, lane) <-> sg * S + lane` bijectively partitions `Fin W`
+       into `W / S ∈ [1, 32]` subgroups, while `K_SPLITS = W / 32 ∈ {2, 4, 8}` and
+       `SLOT_PASSES = 8 / K_SPLITS ∈ {1, 2, 4}` satisfy `K_SPLITS * SLOT_PASSES = 8` and `32 * K_SPLITS = W`,
+       mapping `(sp ∈ [0, SLOT_PASSES), k_split ∈ [0, K_SPLITS))` bijectively onto `Fin 8` via
+       `kw = k_split + sp * K_SPLITS` with inverse `(kw / K_SPLITS, kw % K_SPLITS)`.
+    2. **Exact `((r0+r1)+(r2+r3))+((r4+r5)+(r6+r7))` `StickyAccI64` & `ℤ` Tree Invariance Across All `(S, W)`:**
+       Staging `(sp, k_split)` partial sums and reducing in `((r0+r1)+(r2+r3))+((r4+r5)+(r6+r7))` tree order
+       (or two-level `reduceKWaveByWorkgroup` pass-then-outer order) yields `100%` bit-for-bit identical
+       results across all valid `(S1, W1)` and `(S2, W2)` for any operator `op` — specifically preserving
+       canonical `StickyAccI64State` under `stickyAccI64MergeOrZero`, `finSum 8` under `Int.add`, and
+       identical `32`-lane `specKWave32LaneSum` + `twoLevelFinSum` inner sums across all `S ∈ {8..128}`.
+    3. **Dynamic `PASS_TOKENS = W / 32` Bijective Token Partition & Monotonic `<= 16,384 B` Shared Memory:**
+       `outer_passes = ceil(eff_n / PASS_TOKENS)` with `pass_n = min(PASS_TOKENS, eff_n - op * PASS_TOKENS)`
+       partitions `[0, eff_n)` bijectively via `t = op * PASS_TOKENS + tok_loc`, and shared-memory usage
+       `baseBytes + (W / 32) * perWaveBytes` is monotonically non-decreasing in `W`, attaining its worst case
+       at `W = 256 <= 16,384 B` (`8,192 B` `dense`/`patch_epilogue`, `1,120 B` `act_slice`, `10,240 B` `coop`). -/
+theorem vulkan_spec_const_dynamic_wg_and_k_split_invariance_exact :
+    -- (1) Subgroup x lane bijection & `(sp, k_split) <-> kw ∈ Fin 8` `K`-wave bijection
+    (∀ S W : Nat, ValidVulkanSubgroupSize S → ValidVulkanSpecWorkgroupSize W → (S ∣ W) →
+      let kSplits := W / 32
+      let slotPasses := 8 / kSplits
+      0 < S ∧ 1 ≤ W / S ∧ W / S ≤ 32 ∧ (W / S) * S = W ∧
+      (∀ sg lane : Nat, sg < W / S → lane < S →
+        encode2D S sg lane < W ∧ decode2D S (encode2D S sg lane) = (sg, lane)) ∧
+      (∀ tid : Nat, tid < W →
+        (decode2D S tid).1 < W / S ∧ (decode2D S tid).2 < S ∧
+        encode2D S (decode2D S tid).1 (decode2D S tid).2 = tid) ∧
+      (kSplits = 2 ∨ kSplits = 4 ∨ kSplits = 8) ∧
+      (slotPasses = 1 ∨ slotPasses = 2 ∨ slotPasses = 4) ∧
+      kSplits * slotPasses = 8 ∧ 32 * kSplits = W ∧
+      (∀ sp kSplit : Nat, sp < slotPasses → kSplit < kSplits →
+        specKWaveIdx W sp kSplit < 8 ∧
+        specKWaveDecode W (specKWaveIdx W sp kSplit) = (sp, kSplit)) ∧
+      (∀ kw : Nat, kw < 8 →
+        (specKWaveDecode W kw).1 < slotPasses ∧
+        (specKWaveDecode W kw).2 < kSplits ∧
+        specKWaveIdx W (specKWaveDecode W kw).1 (specKWaveDecode W kw).2 = kw)) ∧
+    -- (2) Fixed `((r0+r1)+(r2+r3))+((r4+r5)+(r6+r7))` `StickyAccI64` & `ℤ` reduction invariance across `(S, W)`
+    ((∀ {α : Type} (op : α → α → α) (S1 W1 S2 W2 : Nat)
+        (_hS1 : ValidVulkanSubgroupSize S1) (hW1 : ValidVulkanSpecWorkgroupSize W1) (_hD1 : S1 ∣ W1)
+        (_hS2 : ValidVulkanSubgroupSize S2) (hW2 : ValidVulkanSpecWorkgroupSize W2) (_hD2 : S2 ∣ W2)
+        (r : Fin 8 → α),
+        reduceTree8 op (specStagedKWaveSlot W1 hW1 r) = reduceTree8 op r ∧
+        reduceKWaveByWorkgroup op W1 r = reduceTree8 op r ∧
+        reduceTree8 op (specStagedKWaveSlot W1 hW1 r) =
+          reduceTree8 op (specStagedKWaveSlot W2 hW2 r) ∧
+        reduceKWaveByWorkgroup op W1 r = reduceKWaveByWorkgroup op W2 r) ∧
+     (∀ (S1 W1 S2 W2 : Nat)
+        (_hS1 : ValidVulkanSubgroupSize S1) (hW1 : ValidVulkanSpecWorkgroupSize W1) (_hD1 : S1 ∣ W1)
+        (_hS2 : ValidVulkanSubgroupSize S2) (hW2 : ValidVulkanSpecWorkgroupSize W2) (_hD2 : S2 ∣ W2)
+        (r : Fin 8 → StickyAccI64State),
+        reduceTree8 stickyAccI64MergeOrZero (specStagedKWaveSlot W1 hW1 r) =
+          reduceTree8 stickyAccI64MergeOrZero (specStagedKWaveSlot W2 hW2 r) ∧
+        reduceKWaveByWorkgroup stickyAccI64MergeOrZero W1 r =
+          reduceTree8 stickyAccI64MergeOrZero r ∧
+        ((∀ kw : Fin 8, StickyAccI64Canonical (r kw)) →
+          StickyAccI64Canonical (reduceTree8 stickyAccI64MergeOrZero (specStagedKWaveSlot W1 hW1 r)))) ∧
+     (∀ (S1 W1 S2 W2 : Nat)
+        (hS1 : ValidVulkanSubgroupSize S1) (hW1 : ValidVulkanSpecWorkgroupSize W1) (hD1 : S1 ∣ W1)
+        (_hS2 : ValidVulkanSubgroupSize S2) (hW2 : ValidVulkanSpecWorkgroupSize W2) (_hD2 : S2 ∣ W2)
+        (lanes : Fin 8 → Fin 32 → Int) (wgVals : Fin W1 → Int),
+        reduceTree8 (· + ·) (specStagedKWaveSlot W1 hW1 (fun kw => specKWave32LaneSum S1 (lanes kw))) =
+          finSum 8 (fun kw => finSum 32 (lanes kw)) ∧
+        reduceTree8 (· + ·) (specStagedKWaveSlot W1 hW1 (fun kw => specKWave32LaneSum S1 (lanes kw))) =
+          reduceTree8 (· + ·) (specStagedKWaveSlot W2 hW2 (fun kw => specKWave32LaneSum S2 (lanes kw))) ∧
+        twoLevelFinSum S1 W1 (vulkan_spec_subgroup_divides_workgroup S1 W1 hS1 hW1 hD1).2.2.2 wgVals =
+          finSum W1 wgVals)) ∧
+    -- (3) `PASS_TOKENS = W / 32` bijective `[0, eff_n)` partition & monotonic `W <= 256 <= 16,384 B` shared memory
+    ((∀ (W effN : Nat), ValidVulkanSpecWorkgroupSize W →
+        let passTokens := W / 32
+        (∀ t : Nat, t < effN →
+          let op := t / passTokens
+          let tokLoc := t % passTokens
+          op < specOuterPasses effN passTokens ∧
+          tokLoc < specPassTokensActive effN passTokens op ∧
+          op * passTokens + tokLoc = t) ∧
+        (∀ op tokLoc : Nat,
+          op < specOuterPasses effN passTokens →
+          tokLoc < specPassTokensActive effN passTokens op →
+          let t := op * passTokens + tokLoc
+          t < effN ∧ t / passTokens = op ∧ t % passTokens = tokLoc)) ∧
+     (∀ baseBytes perWaveBytes W1 W2 : Nat, W1 ≤ W2 →
+        specDynamicShmBytes baseBytes perWaveBytes W1 ≤
+          specDynamicShmBytes baseBytes perWaveBytes W2) ∧
+     (∀ W : Nat, ValidVulkanSpecWorkgroupSize W →
+        W ≤ 256 ∧
+        (∀ baseBytes perWaveBytes : Nat,
+          specDynamicShmBytes baseBytes perWaveBytes 256 ≤ 16384 →
+          specDynamicShmBytes baseBytes perWaveBytes W ≤
+            specDynamicShmBytes baseBytes perWaveBytes 256 ∧
+          specDynamicShmBytes baseBytes perWaveBytes W ≤ 16384) ∧
+        specDynamicShmBytes 6144 256 W ≤ 8192 ∧ 8192 ≤ 16384 ∧
+        specDynamicShmBytes 0 140 W ≤ 1120 ∧ 1120 ≤ 16384 ∧
+        specDynamicShmBytes 0 1280 W ≤ 10240 ∧ 10240 ≤ 16384)) := by
+  refine ⟨?_, ⟨?_, ?_, ?_⟩, ⟨?_, ?_, ?_⟩⟩
+  · intro S W hS hW hDvd
+    have hDiv := vulkan_spec_subgroup_divides_workgroup S W hS hW hDvd
+    have hBij := encode2D_decode2D_bijection (W / S) S
+    refine ⟨hDiv.1, hDiv.2.1, hDiv.2.2.1, hDiv.2.2.2, ?_, ?_, ?_⟩
+    · intro sg lane hsg hlane
+      have h := hBij.1 sg lane hsg hlane
+      rw [hDiv.2.2.2] at h
+      exact h
+    · intro tid htid
+      exact hBij.2 tid (by rw [hDiv.2.2.2]; exact htid)
+    · dsimp only [specKWaveIdx, specKWaveDecode]
+      rcases hW with rfl | rfl | rfl
+      · refine ⟨by decide, by decide, by decide, by decide, ?_, ?_⟩
+        · intro sp kSplit hsp hks
+          exact ⟨by omega, Prod.ext (by omega) (by omega)⟩
+        · intro kw hkw
+          exact ⟨by omega, by omega, by omega⟩
+      · refine ⟨by decide, by decide, by decide, by decide, ?_, ?_⟩
+        · intro sp kSplit hsp hks
+          exact ⟨by omega, Prod.ext (by omega) (by omega)⟩
+        · intro kw hkw
+          exact ⟨by omega, by omega, by omega⟩
+      · refine ⟨by decide, by decide, by decide, by decide, ?_, ?_⟩
+        · intro sp kSplit hsp hks
+          exact ⟨by omega, Prod.ext (by omega) (by omega)⟩
+        · intro kw hkw
+          exact ⟨by omega, by omega, by omega⟩
+  · intro α op S1 W1 S2 W2 _ hW1 _ _ hW2 _ r
+    rw [specStagedKWaveSlot_eq W1 hW1 r, specStagedKWaveSlot_eq W2 hW2 r,
+        reduceKWaveByWorkgroup_eq_reduceTree8 op W1 hW1 r,
+        reduceKWaveByWorkgroup_eq_reduceTree8 op W2 hW2 r]
+    exact ⟨rfl, rfl, rfl, rfl⟩
+  · intro S1 W1 S2 W2 _ hW1 _ _ hW2 _ r
+    rw [specStagedKWaveSlot_eq W1 hW1 r, specStagedKWaveSlot_eq W2 hW2 r,
+        reduceKWaveByWorkgroup_eq_reduceTree8 stickyAccI64MergeOrZero W1 hW1 r]
+    exact ⟨rfl, rfl, reduceTree8_stickyAccI64_canonical r⟩
+  · intro S1 W1 S2 W2 hS1 hW1 hD1 _ hW2 _ lanes wgVals
+    rw [specStagedKWaveSlot_eq W1 hW1, specStagedKWaveSlot_eq W2 hW2,
+        reduceTree8_int_add_eq_finSum, reduceTree8_int_add_eq_finSum]
+    have hL1 : (fun kw : Fin 8 => specKWave32LaneSum S1 (lanes kw)) =
+        (fun kw : Fin 8 => finSum 32 (lanes kw)) := by
+      funext kw; exact specKWave32LaneSum_eq S1 (lanes kw)
+    have hL2 : (fun kw : Fin 8 => specKWave32LaneSum S2 (lanes kw)) =
+        (fun kw : Fin 8 => finSum 32 (lanes kw)) := by
+      funext kw; exact specKWave32LaneSum_eq S2 (lanes kw)
+    rw [hL1, hL2]
+    exact ⟨rfl, rfl,
+      twoLevelFinSum_eq_flat S1 W1
+        (vulkan_spec_subgroup_divides_workgroup S1 W1 hS1 hW1 hD1).2.2.2 wgVals⟩
+  · intro W effN hW
+    dsimp only []
+    have hP : W / 32 = 2 ∨ W / 32 = 4 ∨ W / 32 = 8 := by
+      rcases hW with rfl | rfl | rfl <;> decide
+    exact passTokens_bijection_of_consts (W / 32) effN hP
+  · intro baseBytes perWaveBytes W1 W2 hLe
+    unfold specDynamicShmBytes
+    have hDivLe : W1 / 32 ≤ W2 / 32 := by omega
+    exact Nat.add_le_add_left (Nat.mul_le_mul_right perWaveBytes hDivLe) baseBytes
+  · intro W hW
+    have hLe256 : W ≤ 256 := by rcases hW with rfl | rfl | rfl <;> omega
+    refine ⟨hLe256, ?_, ?_⟩
+    · intro baseBytes perWaveBytes hCap
+      have hMono : specDynamicShmBytes baseBytes perWaveBytes W ≤
+          specDynamicShmBytes baseBytes perWaveBytes 256 := by
+        unfold specDynamicShmBytes
+        exact Nat.add_le_add_left (Nat.mul_le_mul_right perWaveBytes (by omega : W / 32 ≤ 256 / 32)) baseBytes
+      exact ⟨hMono, Nat.le_trans hMono hCap⟩
+    · unfold specDynamicShmBytes
+      rcases hW with rfl | rfl | rfl <;> decide
+
+private def xSliceInnerIdx (nChunk : Nat) (plane : Fin 4) (tok w : Nat) : Nat :=
+  xSliceSoAPlaneOff nChunk plane + tok * xSliceSoAPlaneStride plane + w
+
+private def xSliceInnerDecode (nChunk rem : Nat) : Fin 4 × Nat × Nat :=
+  if rem < 16 * nChunk then
+    (⟨0, by decide⟩, rem / 16, rem % 16)
+  else if rem < 32 * nChunk then
+    let r1 := rem - 16 * nChunk
+    (⟨1, by decide⟩, r1 / 16, r1 % 16)
+  else if rem < 48 * nChunk then
+    let r2 := rem - 32 * nChunk
+    (⟨2, by decide⟩, r2 / 16, r2 % 16)
+  else
+    let r3 := rem - 48 * nChunk
+    (⟨3, by decide⟩, r3 / 4, r3 % 4)
+
+private theorem xSliceInner_bijection (nChunk : Nat) :
+    (∀ (plane : Fin 4) (tok w : Nat),
+      tok < nChunk → w < xSliceSoAPlaneStride plane →
+      xSliceInnerIdx nChunk plane tok w < nChunk * 52 ∧
+      xSliceInnerDecode nChunk (xSliceInnerIdx nChunk plane tok w) = (plane, tok, w)) ∧
+    (∀ rem : Nat, rem < nChunk * 52 →
+      let d := xSliceInnerDecode nChunk rem
+      d.2.1 < nChunk ∧ d.2.2 < xSliceSoAPlaneStride d.1 ∧
+      xSliceInnerIdx nChunk d.1 d.2.1 d.2.2 = rem) := by
+  constructor
+  · intro plane tok w hTok hW
+    rcases plane with ⟨p, hp⟩
+    have hpCases : p = 0 ∨ p = 1 ∨ p = 2 ∨ p = 3 := by omega
+    rcases hpCases with rfl | rfl | rfl | rfl
+    · change w < 16 at hW
+      change 0 + tok * 16 + w < nChunk * 52 ∧
+        xSliceInnerDecode nChunk (0 + tok * 16 + w) = (⟨0, hp⟩, tok, w)
+      have hLt16 : 0 + tok * 16 + w < 16 * nChunk := by omega
+      have hQ : (0 + tok * 16 + w) / 16 = tok := by omega
+      have hR : (0 + tok * 16 + w) % 16 = w := by omega
+      unfold xSliceInnerDecode
+      rw [ite_of_pos hLt16, hQ, hR]
+      exact ⟨by omega, rfl⟩
+    · change w < 16 at hW
+      change 16 * nChunk + tok * 16 + w < nChunk * 52 ∧
+        xSliceInnerDecode nChunk (16 * nChunk + tok * 16 + w) = (⟨1, hp⟩, tok, w)
+      have hNot0 : ¬ (16 * nChunk + tok * 16 + w < 16 * nChunk) := by omega
+      have hLt32 : 16 * nChunk + tok * 16 + w < 32 * nChunk := by omega
+      have hQ : (16 * nChunk + tok * 16 + w - 16 * nChunk) / 16 = tok := by omega
+      have hR : (16 * nChunk + tok * 16 + w - 16 * nChunk) % 16 = w := by omega
+      unfold xSliceInnerDecode
+      rw [ite_of_neg hNot0, ite_of_pos hLt32]
+      dsimp only []
+      rw [hQ, hR]
+      exact ⟨by omega, rfl⟩
+    · change w < 16 at hW
+      change 32 * nChunk + tok * 16 + w < nChunk * 52 ∧
+        xSliceInnerDecode nChunk (32 * nChunk + tok * 16 + w) = (⟨2, hp⟩, tok, w)
+      have hNot0 : ¬ (32 * nChunk + tok * 16 + w < 16 * nChunk) := by omega
+      have hNot1 : ¬ (32 * nChunk + tok * 16 + w < 32 * nChunk) := by omega
+      have hLt48 : 32 * nChunk + tok * 16 + w < 48 * nChunk := by omega
+      have hQ : (32 * nChunk + tok * 16 + w - 32 * nChunk) / 16 = tok := by omega
+      have hR : (32 * nChunk + tok * 16 + w - 32 * nChunk) % 16 = w := by omega
+      unfold xSliceInnerDecode
+      rw [ite_of_neg hNot0, ite_of_neg hNot1, ite_of_pos hLt48]
+      dsimp only []
+      rw [hQ, hR]
+      exact ⟨by omega, rfl⟩
+    · change w < 4 at hW
+      change 48 * nChunk + tok * 4 + w < nChunk * 52 ∧
+        xSliceInnerDecode nChunk (48 * nChunk + tok * 4 + w) = (⟨3, hp⟩, tok, w)
+      have hNot0 : ¬ (48 * nChunk + tok * 4 + w < 16 * nChunk) := by omega
+      have hNot1 : ¬ (48 * nChunk + tok * 4 + w < 32 * nChunk) := by omega
+      have hNot2 : ¬ (48 * nChunk + tok * 4 + w < 48 * nChunk) := by omega
+      have hQ : (48 * nChunk + tok * 4 + w - 48 * nChunk) / 4 = tok := by omega
+      have hR : (48 * nChunk + tok * 4 + w - 48 * nChunk) % 4 = w := by omega
+      unfold xSliceInnerDecode
+      rw [ite_of_neg hNot0, ite_of_neg hNot1, ite_of_neg hNot2]
+      dsimp only []
+      rw [hQ, hR]
+      exact ⟨by omega, rfl⟩
+  · intro rem hRem
+    dsimp only []
+    unfold xSliceInnerDecode
+    by_cases h0 : rem < 16 * nChunk
+    · rw [ite_of_pos h0]
+      change rem / 16 < nChunk ∧ rem % 16 < 16 ∧ 0 + (rem / 16) * 16 + rem % 16 = rem
+      exact ⟨by omega, by omega, by omega⟩
+    · rw [ite_of_neg h0]
+      by_cases h1 : rem < 32 * nChunk
+      · rw [ite_of_pos h1]
+        change (rem - 16 * nChunk) / 16 < nChunk ∧ (rem - 16 * nChunk) % 16 < 16 ∧
+          16 * nChunk + ((rem - 16 * nChunk) / 16) * 16 + (rem - 16 * nChunk) % 16 = rem
+        exact ⟨by omega, by omega, by omega⟩
+      · rw [ite_of_neg h1]
+        by_cases h2 : rem < 48 * nChunk
+        · rw [ite_of_pos h2]
+          change (rem - 32 * nChunk) / 16 < nChunk ∧ (rem - 32 * nChunk) % 16 < 16 ∧
+            32 * nChunk + ((rem - 32 * nChunk) / 16) * 16 + (rem - 32 * nChunk) % 16 = rem
+          exact ⟨by omega, by omega, by omega⟩
+        · rw [ite_of_neg h2]
+          change (rem - 48 * nChunk) / 4 < nChunk ∧ (rem - 48 * nChunk) % 4 < 4 ∧
+            48 * nChunk + ((rem - 48 * nChunk) / 4) * 4 + (rem - 48 * nChunk) % 4 = rem
+          exact ⟨by omega, by omega, by omega⟩
+
+private theorem xSliceSoA_bijection_exact :
+    (∀ nChunk : Nat,
+      xSliceSoAPlaneOff nChunk ⟨0, by decide⟩ = 0 ∧
+      xSliceSoAPlaneStride ⟨0, by decide⟩ = 16 ∧
+      xSliceSoAPlaneOff nChunk ⟨1, by decide⟩ = 16 * nChunk ∧
+      xSliceSoAPlaneStride ⟨1, by decide⟩ = 16 ∧
+      xSliceSoAPlaneOff nChunk ⟨2, by decide⟩ = 32 * nChunk ∧
+      xSliceSoAPlaneStride ⟨2, by decide⟩ = 16 ∧
+      xSliceSoAPlaneOff nChunk ⟨3, by decide⟩ = 48 * nChunk ∧
+      xSliceSoAPlaneStride ⟨3, by decide⟩ = 4 ∧
+      16 + 16 + 16 + 4 = 52 ∧ 52 * 4 = 208 ∧ 13 * 4 = 52) ∧
+    (∀ (numB64 nChunk blk64 : Nat) (plane : Fin 4) (tok w : Nat),
+      blk64 < numB64 → tok < nChunk → w < xSliceSoAPlaneStride plane →
+      xSliceSoAWordIdx nChunk blk64 plane tok w < numB64 * nChunk * 52 ∧
+      xSliceSoADecode nChunk (xSliceSoAWordIdx nChunk blk64 plane tok w) =
+        (blk64, plane, tok, w)) ∧
+    (∀ (numB64 nChunk flatIdx : Nat),
+      0 < nChunk → flatIdx < numB64 * nChunk * 52 →
+      let (blk64, plane, tok, w) := xSliceSoADecode nChunk flatIdx
+      blk64 < numB64 ∧ tok < nChunk ∧ w < xSliceSoAPlaneStride plane ∧
+      xSliceSoAWordIdx nChunk blk64 plane tok w = flatIdx) ∧
+    (∀ (nChunk blk1 blk2 : Nat) (plane1 plane2 : Fin 4) (tok1 w1 tok2 w2 : Nat),
+      tok1 < nChunk → w1 < xSliceSoAPlaneStride plane1 →
+      tok2 < nChunk → w2 < xSliceSoAPlaneStride plane2 →
+      (blk1, plane1, tok1, w1) ≠ (blk2, plane2, tok2, w2) →
+      xSliceSoAWordIdx nChunk blk1 plane1 tok1 w1 ≠
+        xSliceSoAWordIdx nChunk blk2 plane2 tok2 w2) := by
+  refine ⟨?_, ?_, ?_, ?_⟩
+  · intro nChunk
+    unfold xSliceSoAPlaneOff xSliceSoAPlaneStride
+    exact ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, by decide, by decide, by decide⟩
+  · intro numB64 nChunk blk64 plane tok w hBlk hTok hW
+    have hIn := (xSliceInner_bijection nChunk).1 plane tok w hTok hW
+    have hIdxEq : xSliceSoAWordIdx nChunk blk64 plane tok w =
+        encode2D (nChunk * 52) blk64 (xSliceInnerIdx nChunk plane tok w) := by
+      unfold xSliceSoAWordIdx xSliceInnerIdx encode2D
+      rw [Nat.mul_assoc blk64 nChunk 52]
+      omega
+    have h2D := (encode2D_decode2D_bijection numB64 (nChunk * 52)).1
+      blk64 (xSliceInnerIdx nChunk plane tok w) hBlk hIn.1
+    have hSpanEq : numB64 * (nChunk * 52) = numB64 * nChunk * 52 :=
+      (Nat.mul_assoc numB64 nChunk 52).symm
+    refine ⟨by rw [hIdxEq, ← hSpanEq]; exact h2D.1, ?_⟩
+    rw [hIdxEq]
+    have hDivMod : decode2D (nChunk * 52) (encode2D (nChunk * 52) blk64 (xSliceInnerIdx nChunk plane tok w)) =
+        (blk64, xSliceInnerIdx nChunk plane tok w) := h2D.2
+    unfold decode2D at hDivMod
+    have hQ : encode2D (nChunk * 52) blk64 (xSliceInnerIdx nChunk plane tok w) / (nChunk * 52) = blk64 :=
+      congrArg Prod.fst hDivMod
+    have hR : encode2D (nChunk * 52) blk64 (xSliceInnerIdx nChunk plane tok w) % (nChunk * 52) =
+        xSliceInnerIdx nChunk plane tok w :=
+      congrArg Prod.snd hDivMod
+    have hDecEq : ∀ (b rem : Nat),
+        (if rem < 16 * nChunk then (b, (⟨0, by decide⟩ : Fin 4), rem / 16, rem % 16)
+         else if rem < 32 * nChunk then (b, ⟨1, by decide⟩, (rem - 16 * nChunk) / 16, (rem - 16 * nChunk) % 16)
+         else if rem < 48 * nChunk then (b, ⟨2, by decide⟩, (rem - 32 * nChunk) / 16, (rem - 32 * nChunk) % 16)
+         else (b, ⟨3, by decide⟩, (rem - 48 * nChunk) / 4, (rem - 48 * nChunk) % 4)) =
+        (b, xSliceInnerDecode nChunk rem) := by
+      intro b rem
+      unfold xSliceInnerDecode
+      split <;> try rfl
+      split <;> try rfl
+      split <;> rfl
+    unfold xSliceSoADecode
+    dsimp only []
+    rw [hDecEq, hQ, hR, hIn.2]
+  · intro numB64 nChunk flatIdx _hNPos hFlatLt
+    have hSpanEq : numB64 * (nChunk * 52) = numB64 * nChunk * 52 :=
+      (Nat.mul_assoc numB64 nChunk 52).symm
+    have h2D := (encode2D_decode2D_bijection numB64 (nChunk * 52)).2
+      flatIdx (by rw [hSpanEq]; exact hFlatLt)
+    unfold decode2D at h2D
+    dsimp only [] at h2D
+    let blk64 := flatIdx / (nChunk * 52)
+    let rem := flatIdx % (nChunk * 52)
+    have hIn := (xSliceInner_bijection nChunk).2 rem h2D.2.1
+    dsimp only [] at hIn
+    have hDecEq : xSliceSoADecode nChunk flatIdx = (blk64, xSliceInnerDecode nChunk rem) := by
+      unfold xSliceSoADecode xSliceInnerDecode
+      dsimp only [blk64, rem]
+      split <;> try rfl
+      split <;> try rfl
+      split <;> rfl
+    rw [hDecEq]
+    dsimp only []
+    refine ⟨h2D.1, hIn.1, hIn.2.1, ?_⟩
+    have hIdxEq : xSliceSoAWordIdx nChunk blk64 (xSliceInnerDecode nChunk rem).1
+        (xSliceInnerDecode nChunk rem).2.1 (xSliceInnerDecode nChunk rem).2.2 =
+        encode2D (nChunk * 52) blk64 (xSliceInnerIdx nChunk (xSliceInnerDecode nChunk rem).1
+          (xSliceInnerDecode nChunk rem).2.1 (xSliceInnerDecode nChunk rem).2.2) := by
+      unfold xSliceSoAWordIdx xSliceInnerIdx encode2D
+      rw [Nat.mul_assoc blk64 nChunk 52]
+      omega
+    rw [hIdxEq, hIn.2.2]
+    exact h2D.2.2
+  · intro nChunk blk1 blk2 plane1 plane2 tok1 w1 tok2 w2 hT1 hW1 hT2 hW2 hNe hEqIdx
+    let numB64 := blk1 + blk2 + 1
+    have hIn1 := (xSliceInner_bijection nChunk).1 plane1 tok1 w1 hT1 hW1
+    have hIn2 := (xSliceInner_bijection nChunk).1 plane2 tok2 w2 hT2 hW2
+    have hE1 : xSliceSoAWordIdx nChunk blk1 plane1 tok1 w1 =
+        encode2D (nChunk * 52) blk1 (xSliceInnerIdx nChunk plane1 tok1 w1) := by
+      unfold xSliceSoAWordIdx xSliceInnerIdx encode2D; rw [Nat.mul_assoc blk1 nChunk 52]; omega
+    have hE2 : xSliceSoAWordIdx nChunk blk2 plane2 tok2 w2 =
+        encode2D (nChunk * 52) blk2 (xSliceInnerIdx nChunk plane2 tok2 w2) := by
+      unfold xSliceSoAWordIdx xSliceInnerIdx encode2D; rw [Nat.mul_assoc blk2 nChunk 52]; omega
+    have hDec1 := ((encode2D_decode2D_bijection numB64 (nChunk * 52)).1
+      blk1 (xSliceInnerIdx nChunk plane1 tok1 w1) (by dsimp only [numB64]; omega) hIn1.1).2
+    have hDec2 := ((encode2D_decode2D_bijection numB64 (nChunk * 52)).1
+      blk2 (xSliceInnerIdx nChunk plane2 tok2 w2) (by dsimp only [numB64]; omega) hIn2.1).2
+    rw [← hE1] at hDec1
+    rw [← hE2, ← hEqIdx] at hDec2
+    have hPairEq : (blk1, xSliceInnerIdx nChunk plane1 tok1 w1) =
+        (blk2, xSliceInnerIdx nChunk plane2 tok2 w2) := hDec1.symm.trans hDec2
+    have hBlkEq : blk1 = blk2 := congrArg Prod.fst hPairEq
+    have hRemEq : xSliceInnerIdx nChunk plane1 tok1 w1 = xSliceInnerIdx nChunk plane2 tok2 w2 :=
+      congrArg Prod.snd hPairEq
+    have hTupEq : (plane1, tok1, w1) = (plane2, tok2, w2) := by
+      rw [← hIn1.2, ← hIn2.2, hRemEq]
+    subst hBlkEq
+    exact hNe (congrArg (Prod.mk blk1) hTupEq)
+
+private theorem bv64_shl16_add_toInt_exact (top32 bot32 : Int)
+    (hTop : top32.natAbs < 2 ^ 29) (hBot : bot32.natAbs ≤ 1600127040) :
+    ((bv64OfSigned top32 <<< 16) + bv64OfSigned bot32).toInt = top32 * 65536 + bot32 := by
+  have hShlEq : bv64OfSigned top32 <<< 16 = bv64OfSigned (top32 * 65536) := by
+    have hMul65536 : bv64OfSigned top32 <<< 16 = bv64OfSigned top32 * bv64OfSigned 65536 := by
+      apply BitVec.eq_of_toNat_eq
+      rw [BitVec.toNat_shiftLeft, BitVec.toNat_mul, Nat.shiftLeft_eq]
+      have h65536 : (bv64OfSigned 65536).toNat = 2 ^ 16 := by decide
+      rw [h65536]
+    rw [hMul65536, Rdna4SubformatsAndFunnel.bv64OfSigned_mul_eq]
+  rw [hShlEq]
+  have hPow29 : (2 ^ 29 : Nat) = 536870912 := by decide
+  have hTopSigned : (bv64OfSigned (top32 * 65536)).toInt = top32 * 65536 :=
+    bv64OfSigned_toInt_exact (top32 * 65536) (by omega) (by omega)
+  have hBotSigned : (bv64OfSigned bot32).toInt = bot32 :=
+    bv64OfSigned_toInt_exact bot32 (by omega) (by omega)
+  have hAddExact := (bv64_add_sub_of_result_bounds (bv64OfSigned (top32 * 65536)) (bv64OfSigned bot32)).1
+    (by rw [hTopSigned, hBotSigned]; omega)
+    (by rw [hTopSigned, hBotSigned]; omega)
+  rw [hAddExact, hTopSigned, hBotSigned]
+
+private theorem two_half_limbs_from_bounds (d2 d1 d0 dn1 : Int)
+    (hd2Abs : d2.natAbs ≤ 1048576)
+    (hd1Bnd : -4177920 ≤ d1 ∧ d1 ≤ 4145280)
+    (hBotBnd : -534773760 ≤ 256 * d0 + dn1 ∧ 256 * d0 + dn1 ≤ 1600127040) :
+    (256 * d2 + d1).natAbs ≤ 272613376 ∧
+    (256 * d2 + d1).natAbs < 2 ^ 29 ∧
+    (2 ^ 29 : Nat) < 2 ^ 31 ∧
+    (256 * d0 + dn1).natAbs ≤ 1600127040 ∧
+    1600127040 < 2 ^ 31 ∧
+    (bv32OfSigned (256 * d2 + d1)).toInt = 256 * d2 + d1 ∧
+    (bv32OfSigned (256 * d0 + dn1)).toInt = 256 * d0 + dn1 ∧
+    (256 * d2 + d1) * 65536 + (256 * d0 + dn1) =
+      (256 ^ 3 : Int) * d2 + (256 ^ 2 : Int) * d1 + 256 * d0 + dn1 ∧
+    ((bv64OfSigned (256 * d2 + d1) <<< 16) + bv64OfSigned (256 * d0 + dn1)).toInt =
+      (256 ^ 3 : Int) * d2 + (256 ^ 2 : Int) * d1 + 256 * d0 + dn1 := by
+  have hPow29 : (2 ^ 29 : Nat) = 536870912 := by decide
+  have hPow31 : (2 ^ 31 : Nat) = 2147483648 := by decide
+  have hTopLe : (256 * d2 + d1).natAbs ≤ 272613376 := by omega
+  have hTopLt29 : (256 * d2 + d1).natAbs < 2 ^ 29 := by omega
+  have hBotLe : (256 * d0 + dn1).natAbs ≤ 1600127040 := by omega
+  have hAlg : (256 * d2 + d1) * 65536 + (256 * d0 + dn1) =
+      (256 ^ 3 : Int) * d2 + (256 ^ 2 : Int) * d1 + 256 * d0 + dn1 := by
+    have hp3 : (256 ^ 3 : Int) = 16777216 := rfl
+    have hp2 : (256 ^ 2 : Int) = 65536 := rfl
+    rw [hp3, hp2]
+    omega
+  have hBv64 : ((bv64OfSigned (256 * d2 + d1) <<< 16) + bv64OfSigned (256 * d0 + dn1)).toInt =
+      (256 ^ 3 : Int) * d2 + (256 ^ 2 : Int) * d1 + 256 * d0 + dn1 := by
+    rw [bv64_shl16_add_toInt_exact (256 * d2 + d1) (256 * d0 + dn1) hTopLt29 hBotLe, hAlg]
+  exact ⟨hTopLe, hTopLt29, by decide, hBotLe, by decide,
+         bv32OfSigned_toInt_exact (256 * d2 + d1) (by omega) (by omega),
+         bv32OfSigned_toInt_exact (256 * d0 + dn1) (by omega) (by omega),
+         hAlg, hBv64⟩
+
+private theorem two_half_limbs_no_b0_from_bounds (d2 d1 d0 dn1 : Int)
+    (hd2Abs : d2.natAbs ≤ 1048576)
+    (hd1Bnd : -4177920 ≤ d1 ∧ d1 ≤ 4145280)
+    (hd0Bnd : 0 ≤ d0 ∧ d0 ≤ 4161600)
+    (hdn1Zero : dn1 = 0) :
+    dn1 = 0 ∧
+    d2.natAbs < 2 ^ 29 ∧
+    (256 * d1 + d0).natAbs ≤ 1073709120 ∧
+    (256 * d1 + d0).natAbs ≤ 1600127040 ∧
+    (bv32OfSigned d2).toInt = d2 ∧
+    (bv32OfSigned (256 * d1 + d0)).toInt = 256 * d1 + d0 ∧
+    ((bv64OfSigned d2 <<< 16) + bv64OfSigned (256 * d1 + d0)).toInt =
+      (256 ^ 2 : Int) * d2 + 256 * d1 + d0 ∧
+    ((256 ^ 2 : Int) * d2 + 256 * d1 + d0) * 256 =
+      (256 ^ 3 : Int) * d2 + (256 ^ 2 : Int) * d1 + 256 * d0 + dn1 := by
+  have hPow29 : (2 ^ 29 : Nat) = 536870912 := by decide
+  have hd2Lt29 : d2.natAbs < 2 ^ 29 := by omega
+  have hBotLe : (256 * d1 + d0).natAbs ≤ 1073709120 := by omega
+  have hBotCap : (256 * d1 + d0).natAbs ≤ 1600127040 := by omega
+  have hBv64 : ((bv64OfSigned d2 <<< 16) + bv64OfSigned (256 * d1 + d0)).toInt =
+      (256 ^ 2 : Int) * d2 + 256 * d1 + d0 := by
+    rw [bv64_shl16_add_toInt_exact d2 (256 * d1 + d0) hd2Lt29 hBotCap]
+    have hp2 : (256 ^ 2 : Int) = 65536 := rfl
+    rw [hp2]; omega
+  refine ⟨hdn1Zero, hd2Lt29, hBotLe, hBotCap,
+          bv32OfSigned_toInt_exact d2 (by omega) (by omega),
+          bv32OfSigned_toInt_exact (256 * d1 + d0) (by omega) (by omega),
+          hBv64, ?_⟩
+  rw [hdn1Zero]
+  have hp3 : (256 ^ 3 : Int) = 16777216 := rfl
+  have hp2 : (256 ^ 2 : Int) = 65536 := rfl
+  rw [hp3, hp2]; omega
+
+private theorem sub31_two_half_limb_assembly_exact :
+    (∀ d2 d1 d0 dn1 : Int,
+      let top32 : Int := 256 * d2 + d1
+      let bot32 : Int := 256 * d0 + dn1
+      top32 * 65536 + bot32 = (256 ^ 3 : Int) * d2 + (256 ^ 2 : Int) * d1 + 256 * d0 + dn1 ∧
+      (top32.natAbs < 2 ^ 29 → bot32.natAbs ≤ 1600127040 →
+        top32.natAbs < 2 ^ 31 ∧
+        bot32.natAbs < 2 ^ 31 ∧
+        (bv32OfSigned top32).toInt = top32 ∧
+        (bv32OfSigned bot32).toInt = bot32 ∧
+        ((bv64OfSigned top32 <<< 16) + bv64OfSigned bot32).toInt =
+          (256 ^ 3 : Int) * d2 + (256 ^ 2 : Int) * d1 + 256 * d0 + dn1)) ∧
+    (∀ (w_hi b2 : Fin 64 → Int) (w_lo b1 b0 : Fin 64 → Nat),
+      (∀ c : Fin 64, -128 ≤ w_hi c ∧ w_hi c ≤ 127) →
+      (∀ c : Fin 64, w_lo c < 256) →
+      (∀ c : Fin 64, -128 ≤ b2 c ∧ b2 c ≤ 127) →
+      (∀ c : Fin 64, b1 c < 256) →
+      (∀ c : Fin 64, b0 c < 256) →
+      let w_lo_s8 : Fin 64 → Int := fun c => (w_lo c : Int) - 128
+      let b1_s8 : Fin 64 → Int := fun c => (b1 c : Int) - 128
+      let b0_s8 : Fin 64 → Int := fun c => (b0 c : Int) - 128
+      let d2 : Int := finSum 64 (fun c => w_hi c * b2 c)
+      let d1 : Int := finSum 64 (fun c => w_hi c * (b1 c : Int) + (w_lo c : Int) * b2 c)
+      let d0 : Int := finSum 64 (fun c => w_hi c * (b0 c : Int) + (w_lo c : Int) * (b1 c : Int))
+      let dn1 : Int := finSum 64 (fun c => (w_lo c : Int) * (b0 c : Int))
+      let top32 : Int := 256 * d2 + d1
+      let bot32 : Int := 256 * d0 + dn1
+      let raw2 : Int := finSum 64 (fun c => w_hi c * b2 c)
+      let raw1 : Int := finSum 64 (fun c => w_hi c * b1_s8 c) + finSum 64 (fun c => w_lo_s8 c * b2 c)
+      let raw0 : Int := finSum 64 (fun c => w_lo_s8 c * b1_s8 c) + finSum 64 (fun c => w_hi c * b0_s8 c)
+      let rawn1 : Int := finSum 64 (fun c => w_lo_s8 c * b0_s8 c)
+      let s_wh : Int := finSum 64 w_hi
+      let s_wls : Int := finSum 64 w_lo_s8
+      let sb2 : Int := finSum 64 b2
+      let sb1 : Int := finSum 64 (fun c => (b1 c : Int))
+      let sb0 : Int := finSum 64 (fun c => (b0 c : Int))
+      top32.natAbs ≤ 272613376 ∧
+      top32.natAbs < 2 ^ 29 ∧
+      (2 ^ 29 : Nat) < 2 ^ 31 ∧
+      bot32.natAbs ≤ 1600127040 ∧
+      1600127040 < 2 ^ 31 ∧
+      (bv32OfSigned top32).toInt = top32 ∧
+      (bv32OfSigned bot32).toInt = bot32 ∧
+      top32 * 65536 + bot32 = (256 ^ 3 : Int) * d2 + (256 ^ 2 : Int) * d1 + 256 * d0 + dn1 ∧
+      ((bv64OfSigned top32 <<< 16) + bv64OfSigned bot32).toInt =
+        (256 ^ 3 : Int) * d2 + (256 ^ 2 : Int) * d1 + 256 * d0 + dn1 ∧
+      (256 ^ 3 : Int) * d2 + (256 ^ 2 : Int) * d1 + 256 * d0 + dn1 =
+        finSum 64 (fun c =>
+          (256 * w_hi c + (w_lo c : Int)) *
+            (65536 * b2 c + 256 * (b1 c : Int) + (b0 c : Int))) ∧
+      raw2.natAbs ≤ 1048576 ∧ raw1.natAbs ≤ 2097152 ∧
+      raw0.natAbs ≤ 2097152 ∧ rawn1.natAbs ≤ 1048576 ∧
+      raw2 = d2 ∧
+      raw1 + 128 * (s_wh + sb2) = d1 ∧
+      raw0 + 128 * (s_wls + sb1 + s_wh) = d0 ∧
+      rawn1 + 128 * (s_wls + sb0) = dn1 ∧
+      ((∀ c : Fin 64, b0 c = 0) →
+        dn1 = 0 ∧
+        d2.natAbs < 2 ^ 29 ∧
+        (256 * d1 + d0).natAbs ≤ 1073709120 ∧
+        (256 * d1 + d0).natAbs ≤ 1600127040 ∧
+        (bv32OfSigned d2).toInt = d2 ∧
+        (bv32OfSigned (256 * d1 + d0)).toInt = 256 * d1 + d0 ∧
+        ((bv64OfSigned d2 <<< 16) + bv64OfSigned (256 * d1 + d0)).toInt =
+          (256 ^ 2 : Int) * d2 + 256 * d1 + d0 ∧
+        ((256 ^ 2 : Int) * d2 + 256 * d1 + d0) * 256 =
+          (256 ^ 3 : Int) * d2 + (256 ^ 2 : Int) * d1 + 256 * d0 + dn1)) := by
+  constructor
+  · intro d2 d1 d0 dn1
+    dsimp only []
+    have hPow29 : (2 ^ 29 : Nat) = 536870912 := by decide
+    have hPow31 : (2 ^ 31 : Nat) = 2147483648 := by decide
+    have hAlg : (256 * d2 + d1) * 65536 + (256 * d0 + dn1) =
+        (256 ^ 3 : Int) * d2 + (256 ^ 2 : Int) * d1 + 256 * d0 + dn1 := by
+      have hp3 : (256 ^ 3 : Int) = 16777216 := rfl
+      have hp2 : (256 ^ 2 : Int) = 65536 := rfl
+      rw [hp3, hp2]
+      omega
+    refine ⟨hAlg, ?_⟩
+    intro hTop hBot
+    have hBv64 := bv64_shl16_add_toInt_exact (256 * d2 + d1) (256 * d0 + dn1) hTop hBot
+    rw [hAlg] at hBv64
+    exact ⟨by omega, by omega,
+           bv32OfSigned_toInt_exact (256 * d2 + d1) (by omega) (by omega),
+           bv32OfSigned_toInt_exact (256 * d0 + dn1) (by omega) (by omega),
+           hBv64⟩
+  · intro w_hi b2 w_lo b1 b0 hwHi hwLo hb2 hb1 hb0
+    intro w_lo_s8 b1_s8 b0_s8 d2 d1 d0 dn1 top32 bot32 raw2 raw1 raw0 rawn1 s_wh s_wls sb2 sb1 sb0
+    have hwHiAbs : ∀ c : Fin 64, (w_hi c).natAbs ≤ 128 := fun c => by have := hwHi c; omega
+    have hb2Abs : ∀ c : Fin 64, (b2 c).natAbs ≤ 128 := fun c => by have := hb2 c; omega
+    have hwLoS8Abs : ∀ c : Fin 64, (w_lo_s8 c).natAbs ≤ 128 := fun c => by
+      dsimp only [w_lo_s8]; have := hwLo c; omega
+    have hb1S8Abs : ∀ c : Fin 64, (b1_s8 c).natAbs ≤ 128 := fun c => by
+      dsimp only [b1_s8]; have := hb1 c; omega
+    have hb0S8Abs : ∀ c : Fin 64, (b0_s8 c).natAbs ≤ 128 := fun c => by
+      dsimp only [b0_s8]; have := hb0 c; omega
+    have hd2Abs : d2.natAbs ≤ 1048576 :=
+      dotN_natAbs_bound 64 w_hi b2 128 128 hwHiAbs hb2Abs
+    have hd1Bnd : -4177920 ≤ d1 ∧ d1 ≤ 4145280 := by
+      have hB := finSum_bounds 64 (fun c => w_hi c * (b1 c : Int) + (w_lo c : Int) * b2 c) (-65280) 64770
+        (fun c => by
+          have h1 := Int.mul_le_mul_of_nonneg_right (hwHi c).1 (by omega : (0 : Int) ≤ (b1 c : Int))
+          have h2 : (-128 : Int) * 255 ≤ -128 * (b1 c : Int) := by have := hb1 c; omega
+          have h3 := Int.mul_le_mul_of_nonneg_left (hb2 c).1 (by omega : (0 : Int) ≤ (w_lo c : Int))
+          have h4 : (w_lo c : Int) * (-128) ≥ 255 * (-128) := by have := hwLo c; omega
+          omega)
+        (fun c => by
+          have h1 := Int.mul_le_mul_of_nonneg_right (hwHi c).2 (by omega : (0 : Int) ≤ (b1 c : Int))
+          have h2 : (127 : Int) * (b1 c : Int) ≤ 127 * 255 := by have := hb1 c; omega
+          have h3 := Int.mul_le_mul_of_nonneg_left (hb2 c).2 (by omega : (0 : Int) ≤ (w_lo c : Int))
+          have h4 : (w_lo c : Int) * 127 ≤ 255 * 127 := by have := hwLo c; omega
+          omega)
+      change -4177920 ≤ finSum 64 _ ∧ finSum 64 _ ≤ 4145280
+      exact ⟨by omega, by omega⟩
+    have hBotEqSum : 256 * d0 + dn1 =
+        finSum 64 (fun c =>
+          256 * (w_hi c * (b0 c : Int) + (w_lo c : Int) * (b1 c : Int)) +
+            (w_lo c : Int) * (b0 c : Int)) := by
+      dsimp only [d0, dn1]
+      rw [← finSum_mul_left, ← finSum_add]
+    have hBotBnd : -534773760 ≤ 256 * d0 + dn1 ∧ 256 * d0 + dn1 ≤ 1600127040 := by
+      have hB := finSum_bounds 64
+        (fun c => 256 * (w_hi c * (b0 c : Int) + (w_lo c : Int) * (b1 c : Int)) +
+          (w_lo c : Int) * (b0 c : Int))
+        (-8355840) 25001985
+        (fun c => by
+          have h1 := Int.mul_le_mul_of_nonneg_right (hwHi c).1 (by omega : (0 : Int) ≤ (b0 c : Int))
+          have h2 : (-128 : Int) * 255 ≤ -128 * (b0 c : Int) := by have := hb0 c; omega
+          have h3 : (0 : Int) ≤ (w_lo c : Int) * (b1 c : Int) := Int.mul_nonneg (by omega) (by omega)
+          have h4 : (0 : Int) ≤ (w_lo c : Int) * (b0 c : Int) := Int.mul_nonneg (by omega) (by omega)
+          omega)
+        (fun c => by
+          have h1 := Int.mul_le_mul_of_nonneg_right (hwHi c).2 (by omega : (0 : Int) ≤ (b0 c : Int))
+          have h2 : (127 : Int) * (b0 c : Int) ≤ 127 * 255 := by have := hb0 c; omega
+          have h3Nat : w_lo c * b1 c ≤ 255 * 255 := Nat.mul_le_mul (by have := hwLo c; omega) (by have := hb1 c; omega)
+          have h3 : (w_lo c : Int) * (b1 c : Int) ≤ 65025 := by
+            rw [← Int.natCast_mul]; omega
+          have h4Nat : w_lo c * b0 c ≤ 255 * 255 := Nat.mul_le_mul (by have := hwLo c; omega) (by have := hb0 c; omega)
+          have h4 : (w_lo c : Int) * (b0 c : Int) ≤ 65025 := by
+            rw [← Int.natCast_mul]; omega
+          omega)
+      rw [hBotEqSum]
+      exact ⟨by omega, by omega⟩
+    have hMainLimbs := two_half_limbs_from_bounds d2 d1 d0 dn1 hd2Abs hd1Bnd hBotBnd
+    have hDotEq : (256 ^ 3 : Int) * d2 + (256 ^ 2 : Int) * d1 + 256 * d0 + dn1 =
+        finSum 64 (fun c =>
+          (256 * w_hi c + (w_lo c : Int)) *
+            (65536 * b2 c + 256 * (b1 c : Int) + (b0 c : Int))) := by
+      dsimp only [d2, d1, d0, dn1]
+      rw [← finSum_mul_left, ← finSum_mul_left, ← finSum_mul_left,
+          ← finSum_add, ← finSum_add, ← finSum_add]
+      apply finSum_congr
+      intro c
+      let wh := w_hi c
+      let wl := (w_lo c : Int)
+      let x2 := b2 c
+      let x1 := (b1 c : Int)
+      let x0 := (b0 c : Int)
+      have t_h2 : (256 * wh) * (65536 * x2) = 16777216 * (wh * x2) := by
+        calc (256 * wh) * (65536 * x2) = 256 * (wh * (65536 * x2)) := Int.mul_assoc _ _ _
+          _ = 256 * (65536 * (wh * x2)) := by rw [← Int.mul_assoc wh 65536, Int.mul_comm wh 65536, Int.mul_assoc]
+          _ = 16777216 * (wh * x2) := by rw [← Int.mul_assoc]; rfl
+      have t_h1 : (256 * wh) * (256 * x1) = 65536 * (wh * x1) := by
+        calc (256 * wh) * (256 * x1) = 256 * (wh * (256 * x1)) := Int.mul_assoc _ _ _
+          _ = 256 * (256 * (wh * x1)) := by rw [← Int.mul_assoc wh 256, Int.mul_comm wh 256, Int.mul_assoc]
+          _ = 65536 * (wh * x1) := by rw [← Int.mul_assoc]; rfl
+      have t_h0 : (256 * wh) * x0 = 256 * (wh * x0) := Int.mul_assoc 256 wh x0
+      have t_l2 : wl * (65536 * x2) = 65536 * (wl * x2) := by
+        rw [← Int.mul_assoc, Int.mul_comm wl 65536, Int.mul_assoc]
+      have t_l1 : wl * (256 * x1) = 256 * (wl * x1) := by
+        rw [← Int.mul_assoc, Int.mul_comm wl 256, Int.mul_assoc]
+      change (256 ^ 3 : Int) * (wh * x2) + (256 ^ 2 : Int) * (wh * x1 + wl * x2) +
+          256 * (wh * x0 + wl * x1) + wl * x0 =
+        (256 * wh + wl) * (65536 * x2 + 256 * x1 + x0)
+      have hp3 : (256 ^ 3 : Int) = 16777216 := rfl
+      have hp2 : (256 ^ 2 : Int) = 65536 := rfl
+      rw [hp3, hp2, Int.add_mul (256 * wh) wl,
+          Int.mul_add (256 * wh) (65536 * x2 + 256 * x1) x0,
+          Int.mul_add (256 * wh) (65536 * x2) (256 * x1),
+          Int.mul_add wl (65536 * x2 + 256 * x1) x0,
+          Int.mul_add wl (65536 * x2) (256 * x1),
+          t_h2, t_h1, t_h0, t_l2, t_l1, Int.mul_add 65536, Int.mul_add 256]
+      omega
+    have hRaw1A : (finSum 64 (fun c => w_hi c * b1_s8 c)).natAbs ≤ 1048576 :=
+      dotN_natAbs_bound 64 w_hi b1_s8 128 128 hwHiAbs hb1S8Abs
+    have hRaw1B : (finSum 64 (fun c => w_lo_s8 c * b2 c)).natAbs ≤ 1048576 :=
+      dotN_natAbs_bound 64 w_lo_s8 b2 128 128 hwLoS8Abs hb2Abs
+    have hRaw0A : (finSum 64 (fun c => w_lo_s8 c * b1_s8 c)).natAbs ≤ 1048576 :=
+      dotN_natAbs_bound 64 w_lo_s8 b1_s8 128 128 hwLoS8Abs hb1S8Abs
+    have hRaw0B : (finSum 64 (fun c => w_hi c * b0_s8 c)).natAbs ≤ 1048576 :=
+      dotN_natAbs_bound 64 w_hi b0_s8 128 128 hwHiAbs hb0S8Abs
+    have hRawn1 : rawn1.natAbs ≤ 1048576 :=
+      dotN_natAbs_bound 64 w_lo_s8 b0_s8 128 128 hwLoS8Abs hb0S8Abs
+    have hRaw1Le : raw1.natAbs ≤ 2097152 :=
+      Nat.le_trans (Int.natAbs_add_le _ _) (Nat.add_le_add hRaw1A hRaw1B)
+    have hRaw0Le : raw0.natAbs ≤ 2097152 :=
+      Nat.le_trans (Int.natAbs_add_le _ _) (Nat.add_le_add hRaw0A hRaw0B)
+    have hHoistSU : ∀ (s : Fin 64 → Int) (u : Fin 64 → Nat),
+        finSum 64 (fun c => s c * ((u c : Int) - 128)) + 128 * finSum 64 s =
+          finSum 64 (fun c => s c * (u c : Int)) := by
+      intro s u
+      rw [← finSum_mul_left, ← finSum_add]
+      apply finSum_congr
+      intro c
+      rw [Int.mul_sub, Int.mul_comm (s c) 128]
+      omega
+    have hHoistUS : ∀ (u : Fin 64 → Nat) (s : Fin 64 → Int),
+        finSum 64 (fun c => ((u c : Int) - 128) * s c) + 128 * finSum 64 s =
+          finSum 64 (fun c => (u c : Int) * s c) := by
+      intro u s
+      rw [← finSum_mul_left, ← finSum_add]
+      apply finSum_congr
+      intro c
+      rw [Int.sub_mul]
+      omega
+    have hHoistUU : ∀ (u v : Fin 64 → Nat),
+        finSum 64 (fun c => ((u c : Int) - 128) * ((v c : Int) - 128)) +
+            128 * (finSum 64 (fun c => (u c : Int) - 128) + finSum 64 (fun c => (v c : Int))) =
+          finSum 64 (fun c => (u c : Int) * (v c : Int)) := by
+      intro u v
+      rw [Int.mul_add 128, ← finSum_mul_left, ← finSum_mul_left, ← finSum_add, ← finSum_add]
+      apply finSum_congr
+      intro c
+      rw [Int.sub_mul, Int.mul_sub (u c : Int), Int.mul_sub 128, Int.mul_comm (u c : Int) 128]
+      omega
+    have hd1Hoist : raw1 + 128 * (s_wh + sb2) = d1 := by
+      dsimp only [raw1, s_wh, sb2, d1, w_lo_s8, b1_s8]
+      rw [finSum_add]
+      have hA := hHoistSU w_hi b1
+      have hB := hHoistUS w_lo b2
+      omega
+    have hd0Hoist : raw0 + 128 * (s_wls + sb1 + s_wh) = d0 := by
+      dsimp only [raw0, s_wls, sb1, s_wh, d0, w_lo_s8, b1_s8, b0_s8]
+      rw [finSum_add]
+      have hA := hHoistUU w_lo b1
+      have hB := hHoistSU w_hi b0
+      omega
+    have hdn1Hoist : rawn1 + 128 * (s_wls + sb0) = dn1 := by
+      dsimp only [rawn1, s_wls, sb0, dn1, w_lo_s8, b0_s8]
+      exact hHoistUU w_lo b0
+    refine ⟨hMainLimbs.1, hMainLimbs.2.1, hMainLimbs.2.2.1, hMainLimbs.2.2.2.1, hMainLimbs.2.2.2.2.1,
+            hMainLimbs.2.2.2.2.2.1, hMainLimbs.2.2.2.2.2.2.1, hMainLimbs.2.2.2.2.2.2.2.1,
+            hMainLimbs.2.2.2.2.2.2.2.2, hDotEq,
+            hd2Abs, hRaw1Le, hRaw0Le, hRawn1,
+            rfl, hd1Hoist, hd0Hoist, hdn1Hoist, ?_⟩
+    intro hb0Zero
+    have hdn1Zero : dn1 = 0 := by
+      dsimp only [dn1]
+      have hPt : (fun c : Fin 64 => (w_lo c : Int) * (b0 c : Int)) = (fun _ => 0) := by
+        funext c; rw [hb0Zero c]; simp
+      rw [hPt, finSum_zero]
+    have hd0NoB0 : d0 = finSum 64 (fun c => (w_lo c : Int) * (b1 c : Int)) := by
+      dsimp only [d0]
+      apply finSum_congr
+      intro c
+      rw [hb0Zero c]
+      simp
+    have hd0NoB0Bnd : 0 ≤ d0 ∧ d0 ≤ 4161600 := by
+      have hB := finSum_bounds 64 (fun c => (w_lo c : Int) * (b1 c : Int)) 0 65025
+        (fun c => Int.mul_nonneg (by omega) (by omega))
+        (fun c => by
+          have hNat : w_lo c * b1 c ≤ 255 * 255 :=
+            Nat.mul_le_mul (by have := hwLo c; omega) (by have := hb1 c; omega)
+          rw [← Int.natCast_mul]; omega)
+      rw [hd0NoB0]
+      exact ⟨by omega, by omega⟩
+    exact two_half_limbs_no_b0_from_bounds d2 d1 d0 dn1 hd2Abs hd1Bnd hd0NoB0Bnd hdn1Zero
+
+/-- **Primary Theorem 14 (`vulkan_spec_const_dynamic_sizing_and_sub31_soa_exact`, `Phase V.67`):**
+    Master formal verification (`Core Rule 13` & `Core Rule 16`, `0 OpTypeFloat`, `0 u128`) unifying:
+    1. **Dynamic `VulkanSpecConstants` Workgroup/Subgroup Sizing & `K`-Split Invariance
+       (`vulkan_spec_const_dynamic_wg_and_k_split_invariance_exact`):**
+       Across all `S ∈ {8, 16, 32, 64, 128}`, `W ∈ {64, 128, 256}` with `S ∣ W`, `(sp, k_split)` maps
+       bijectively onto `Fin 8` via `kw = k_split + sp * (W / 32)`, `((r0+r1)+(r2+r3))+((r4+r5)+(r6+r7))`
+       `StickyAccI64` and `ℤ` reductions are `100%` invariant across `(S, W)`, `PASS_TOKENS = W / 32`
+       bijectively partitions `[0, eff_n)`, and shared memory attains its monotonic worst case at
+       `W = 256 <= 16,384 B`.
+    2. **Block-Major `SoA` `52`-Word (`208 B`) `x_slice_buf` Bijection (`0` Overlap Across `b2, b1, b0, aux`):**
+       Mapping `(blk64, plane, tok, w) -> blk64 * n_chunk * 52 + plane_off + tok * stride + w`
+       (`b2` at `+0, stride 16`, `b1` at `+16*n_chunk, stride 16`, `b0` at `+32*n_chunk, stride 16`,
+       `aux` at `+48*n_chunk, stride 4`) is an exact bijection onto `[0, num_b64 * n_chunk * 52)` with
+       `xSliceSoADecode` as two-sided inverse and `0` address overlap across distinct `(blk64, plane, tok, w)`.
+    3. **Exact Two-Half `int32 -> int64` Limb Assembly (`(top32 << 16) + bot32`) & Tight `SINT32` Bounds:**
+       For all `[16 x 64]` `subfmt 31` tiles (`-128 ≤ w_hi, b2 ≤ 127`, `0 ≤ w_lo, b1, b0 < 256`) and
+       centered `^ 0x80` `[b2 | b1 ^ 0x80]` `CoopMat` sums (`raw2, raw1, raw0, rawn1`), `top32 = 256 * d2 + d1`
+       satisfies `|top32| ≤ 272,613,376 < 2^29 < 2^31`, `bot32 = 256 * d0 + dn1` satisfies
+       `|bot32| ≤ 1,600,127,040 < 2^31`, both decode losslessly from `BitVec 32`, and
+       `((bv64OfSigned top32 <<< 16) + bv64OfSigned bot32).toInt = 256^3 * d2 + 256^2 * d1 + 256 * d0 + dn1`
+       equals the exact `64`-column two-plane dot (including the `hb0 = false` `3`-limb fast shift). -/
+theorem vulkan_spec_const_dynamic_sizing_and_sub31_soa_exact :
+    -- (1) Supporting Lemma (A): dynamic `(S, W)` specialization workgroup, `K`-split, `PASS_TOKENS` & shared-memory invariance
+    ((∀ S W : Nat, ValidVulkanSubgroupSize S → ValidVulkanSpecWorkgroupSize W → (S ∣ W) →
+        let kSplits := W / 32
+        let slotPasses := 8 / kSplits
+        0 < S ∧ 1 ≤ W / S ∧ W / S ≤ 32 ∧ (W / S) * S = W ∧
+        (∀ sg lane : Nat, sg < W / S → lane < S →
+          encode2D S sg lane < W ∧ decode2D S (encode2D S sg lane) = (sg, lane)) ∧
+        (∀ tid : Nat, tid < W →
+          (decode2D S tid).1 < W / S ∧ (decode2D S tid).2 < S ∧
+          encode2D S (decode2D S tid).1 (decode2D S tid).2 = tid) ∧
+        (kSplits = 2 ∨ kSplits = 4 ∨ kSplits = 8) ∧
+        (slotPasses = 1 ∨ slotPasses = 2 ∨ slotPasses = 4) ∧
+        kSplits * slotPasses = 8 ∧ 32 * kSplits = W ∧
+        (∀ sp kSplit : Nat, sp < slotPasses → kSplit < kSplits →
+          specKWaveIdx W sp kSplit < 8 ∧
+          specKWaveDecode W (specKWaveIdx W sp kSplit) = (sp, kSplit)) ∧
+        (∀ kw : Nat, kw < 8 →
+          (specKWaveDecode W kw).1 < slotPasses ∧
+          (specKWaveDecode W kw).2 < kSplits ∧
+          specKWaveIdx W (specKWaveDecode W kw).1 (specKWaveDecode W kw).2 = kw)) ∧
+     ((∀ {α : Type} (op : α → α → α) (S1 W1 S2 W2 : Nat)
+         (_hS1 : ValidVulkanSubgroupSize S1) (hW1 : ValidVulkanSpecWorkgroupSize W1) (_hD1 : S1 ∣ W1)
+         (_hS2 : ValidVulkanSubgroupSize S2) (hW2 : ValidVulkanSpecWorkgroupSize W2) (_hD2 : S2 ∣ W2)
+         (r : Fin 8 → α),
+         reduceTree8 op (specStagedKWaveSlot W1 hW1 r) = reduceTree8 op r ∧
+         reduceKWaveByWorkgroup op W1 r = reduceTree8 op r ∧
+         reduceTree8 op (specStagedKWaveSlot W1 hW1 r) =
+           reduceTree8 op (specStagedKWaveSlot W2 hW2 r) ∧
+         reduceKWaveByWorkgroup op W1 r = reduceKWaveByWorkgroup op W2 r) ∧
+      (∀ (S1 W1 S2 W2 : Nat)
+         (_hS1 : ValidVulkanSubgroupSize S1) (hW1 : ValidVulkanSpecWorkgroupSize W1) (_hD1 : S1 ∣ W1)
+         (_hS2 : ValidVulkanSubgroupSize S2) (hW2 : ValidVulkanSpecWorkgroupSize W2) (_hD2 : S2 ∣ W2)
+         (r : Fin 8 → StickyAccI64State),
+         reduceTree8 stickyAccI64MergeOrZero (specStagedKWaveSlot W1 hW1 r) =
+           reduceTree8 stickyAccI64MergeOrZero (specStagedKWaveSlot W2 hW2 r) ∧
+         reduceKWaveByWorkgroup stickyAccI64MergeOrZero W1 r =
+           reduceTree8 stickyAccI64MergeOrZero r ∧
+         ((∀ kw : Fin 8, StickyAccI64Canonical (r kw)) →
+           StickyAccI64Canonical (reduceTree8 stickyAccI64MergeOrZero (specStagedKWaveSlot W1 hW1 r)))) ∧
+      (∀ (S1 W1 S2 W2 : Nat)
+         (hS1 : ValidVulkanSubgroupSize S1) (hW1 : ValidVulkanSpecWorkgroupSize W1) (hD1 : S1 ∣ W1)
+         (_hS2 : ValidVulkanSubgroupSize S2) (hW2 : ValidVulkanSpecWorkgroupSize W2) (_hD2 : S2 ∣ W2)
+         (lanes : Fin 8 → Fin 32 → Int) (wgVals : Fin W1 → Int),
+         reduceTree8 (· + ·) (specStagedKWaveSlot W1 hW1 (fun kw => specKWave32LaneSum S1 (lanes kw))) =
+           finSum 8 (fun kw => finSum 32 (lanes kw)) ∧
+         reduceTree8 (· + ·) (specStagedKWaveSlot W1 hW1 (fun kw => specKWave32LaneSum S1 (lanes kw))) =
+           reduceTree8 (· + ·) (specStagedKWaveSlot W2 hW2 (fun kw => specKWave32LaneSum S2 (lanes kw))) ∧
+         twoLevelFinSum S1 W1 (vulkan_spec_subgroup_divides_workgroup S1 W1 hS1 hW1 hD1).2.2.2 wgVals =
+           finSum W1 wgVals)) ∧
+     ((∀ (W effN : Nat), ValidVulkanSpecWorkgroupSize W →
+         let passTokens := W / 32
+         (∀ t : Nat, t < effN →
+           let op := t / passTokens
+           let tokLoc := t % passTokens
+           op < specOuterPasses effN passTokens ∧
+           tokLoc < specPassTokensActive effN passTokens op ∧
+           op * passTokens + tokLoc = t) ∧
+         (∀ op tokLoc : Nat,
+           op < specOuterPasses effN passTokens →
+           tokLoc < specPassTokensActive effN passTokens op →
+           let t := op * passTokens + tokLoc
+           t < effN ∧ t / passTokens = op ∧ t % passTokens = tokLoc)) ∧
+      (∀ baseBytes perWaveBytes W1 W2 : Nat, W1 ≤ W2 →
+         specDynamicShmBytes baseBytes perWaveBytes W1 ≤
+           specDynamicShmBytes baseBytes perWaveBytes W2) ∧
+      (∀ W : Nat, ValidVulkanSpecWorkgroupSize W →
+         W ≤ 256 ∧
+         (∀ baseBytes perWaveBytes : Nat,
+           specDynamicShmBytes baseBytes perWaveBytes 256 ≤ 16384 →
+           specDynamicShmBytes baseBytes perWaveBytes W ≤
+             specDynamicShmBytes baseBytes perWaveBytes 256 ∧
+           specDynamicShmBytes baseBytes perWaveBytes W ≤ 16384) ∧
+         specDynamicShmBytes 6144 256 W ≤ 8192 ∧ 8192 ≤ 16384 ∧
+         specDynamicShmBytes 0 140 W ≤ 1120 ∧ 1120 ≤ 16384 ∧
+         specDynamicShmBytes 0 1280 W ≤ 10240 ∧ 10240 ≤ 16384))) ∧
+    -- (2) Block-major `SoA` `52`-word (`208 B`) `x_slice_buf` bijection & `0` plane/token overlap
+    ((∀ nChunk : Nat,
+        xSliceSoAPlaneOff nChunk ⟨0, by decide⟩ = 0 ∧
+        xSliceSoAPlaneStride ⟨0, by decide⟩ = 16 ∧
+        xSliceSoAPlaneOff nChunk ⟨1, by decide⟩ = 16 * nChunk ∧
+        xSliceSoAPlaneStride ⟨1, by decide⟩ = 16 ∧
+        xSliceSoAPlaneOff nChunk ⟨2, by decide⟩ = 32 * nChunk ∧
+        xSliceSoAPlaneStride ⟨2, by decide⟩ = 16 ∧
+        xSliceSoAPlaneOff nChunk ⟨3, by decide⟩ = 48 * nChunk ∧
+        xSliceSoAPlaneStride ⟨3, by decide⟩ = 4 ∧
+        16 + 16 + 16 + 4 = 52 ∧ 52 * 4 = 208 ∧ 13 * 4 = 52) ∧
+     (∀ (numB64 nChunk blk64 : Nat) (plane : Fin 4) (tok w : Nat),
+        blk64 < numB64 → tok < nChunk → w < xSliceSoAPlaneStride plane →
+        xSliceSoAWordIdx nChunk blk64 plane tok w < numB64 * nChunk * 52 ∧
+        xSliceSoADecode nChunk (xSliceSoAWordIdx nChunk blk64 plane tok w) =
+          (blk64, plane, tok, w)) ∧
+     (∀ (numB64 nChunk flatIdx : Nat),
+        0 < nChunk → flatIdx < numB64 * nChunk * 52 →
+        let (blk64, plane, tok, w) := xSliceSoADecode nChunk flatIdx
+        blk64 < numB64 ∧ tok < nChunk ∧ w < xSliceSoAPlaneStride plane ∧
+        xSliceSoAWordIdx nChunk blk64 plane tok w = flatIdx) ∧
+     (∀ (nChunk blk1 blk2 : Nat) (plane1 plane2 : Fin 4) (tok1 w1 tok2 w2 : Nat),
+        tok1 < nChunk → w1 < xSliceSoAPlaneStride plane1 →
+        tok2 < nChunk → w2 < xSliceSoAPlaneStride plane2 →
+        (blk1, plane1, tok1, w1) ≠ (blk2, plane2, tok2, w2) →
+        xSliceSoAWordIdx nChunk blk1 plane1 tok1 w1 ≠
+          xSliceSoAWordIdx nChunk blk2 plane2 tok2 w2)) ∧
+    -- (3) Two-half `int32 -> int64` limb assembly `(top32 << 16) + bot32 == 256^3*d2 + 256^2*d1 + 256*d0 + dn1`
+    --     (`|top32| < 2^29 < 2^31`, `|bot32| <= 1,600,127,040 < 2^31`) & `[b2 | b1 ^ 0x80]` bias-hoist parity
+    ((∀ d2 d1 d0 dn1 : Int,
+        let top32 : Int := 256 * d2 + d1
+        let bot32 : Int := 256 * d0 + dn1
+        top32 * 65536 + bot32 = (256 ^ 3 : Int) * d2 + (256 ^ 2 : Int) * d1 + 256 * d0 + dn1 ∧
+        (top32.natAbs < 2 ^ 29 → bot32.natAbs ≤ 1600127040 →
+          top32.natAbs < 2 ^ 31 ∧
+          bot32.natAbs < 2 ^ 31 ∧
+          (bv32OfSigned top32).toInt = top32 ∧
+          (bv32OfSigned bot32).toInt = bot32 ∧
+          ((bv64OfSigned top32 <<< 16) + bv64OfSigned bot32).toInt =
+            (256 ^ 3 : Int) * d2 + (256 ^ 2 : Int) * d1 + 256 * d0 + dn1)) ∧
+     (∀ (w_hi b2 : Fin 64 → Int) (w_lo b1 b0 : Fin 64 → Nat),
+        (∀ c : Fin 64, -128 ≤ w_hi c ∧ w_hi c ≤ 127) →
+        (∀ c : Fin 64, w_lo c < 256) →
+        (∀ c : Fin 64, -128 ≤ b2 c ∧ b2 c ≤ 127) →
+        (∀ c : Fin 64, b1 c < 256) →
+        (∀ c : Fin 64, b0 c < 256) →
+        let w_lo_s8 : Fin 64 → Int := fun c => (w_lo c : Int) - 128
+        let b1_s8 : Fin 64 → Int := fun c => (b1 c : Int) - 128
+        let b0_s8 : Fin 64 → Int := fun c => (b0 c : Int) - 128
+        let d2 : Int := finSum 64 (fun c => w_hi c * b2 c)
+        let d1 : Int := finSum 64 (fun c => w_hi c * (b1 c : Int) + (w_lo c : Int) * b2 c)
+        let d0 : Int := finSum 64 (fun c => w_hi c * (b0 c : Int) + (w_lo c : Int) * (b1 c : Int))
+        let dn1 : Int := finSum 64 (fun c => (w_lo c : Int) * (b0 c : Int))
+        let top32 : Int := 256 * d2 + d1
+        let bot32 : Int := 256 * d0 + dn1
+        let raw2 : Int := finSum 64 (fun c => w_hi c * b2 c)
+        let raw1 : Int := finSum 64 (fun c => w_hi c * b1_s8 c) + finSum 64 (fun c => w_lo_s8 c * b2 c)
+        let raw0 : Int := finSum 64 (fun c => w_lo_s8 c * b1_s8 c) + finSum 64 (fun c => w_hi c * b0_s8 c)
+        let rawn1 : Int := finSum 64 (fun c => w_lo_s8 c * b0_s8 c)
+        let s_wh : Int := finSum 64 w_hi
+        let s_wls : Int := finSum 64 w_lo_s8
+        let sb2 : Int := finSum 64 b2
+        let sb1 : Int := finSum 64 (fun c => (b1 c : Int))
+        let sb0 : Int := finSum 64 (fun c => (b0 c : Int))
+        top32.natAbs ≤ 272613376 ∧
+        top32.natAbs < 2 ^ 29 ∧
+        (2 ^ 29 : Nat) < 2 ^ 31 ∧
+        bot32.natAbs ≤ 1600127040 ∧
+        1600127040 < 2 ^ 31 ∧
+        (bv32OfSigned top32).toInt = top32 ∧
+        (bv32OfSigned bot32).toInt = bot32 ∧
+        top32 * 65536 + bot32 = (256 ^ 3 : Int) * d2 + (256 ^ 2 : Int) * d1 + 256 * d0 + dn1 ∧
+        ((bv64OfSigned top32 <<< 16) + bv64OfSigned bot32).toInt =
+          (256 ^ 3 : Int) * d2 + (256 ^ 2 : Int) * d1 + 256 * d0 + dn1 ∧
+        (256 ^ 3 : Int) * d2 + (256 ^ 2 : Int) * d1 + 256 * d0 + dn1 =
+          finSum 64 (fun c =>
+            (256 * w_hi c + (w_lo c : Int)) *
+              (65536 * b2 c + 256 * (b1 c : Int) + (b0 c : Int))) ∧
+        raw2.natAbs ≤ 1048576 ∧ raw1.natAbs ≤ 2097152 ∧
+        raw0.natAbs ≤ 2097152 ∧ rawn1.natAbs ≤ 1048576 ∧
+        raw2 = d2 ∧
+        raw1 + 128 * (s_wh + sb2) = d1 ∧
+        raw0 + 128 * (s_wls + sb1 + s_wh) = d0 ∧
+        rawn1 + 128 * (s_wls + sb0) = dn1 ∧
+        ((∀ c : Fin 64, b0 c = 0) →
+          dn1 = 0 ∧
+          d2.natAbs < 2 ^ 29 ∧
+          (256 * d1 + d0).natAbs ≤ 1073709120 ∧
+          (256 * d1 + d0).natAbs ≤ 1600127040 ∧
+          (bv32OfSigned d2).toInt = d2 ∧
+          (bv32OfSigned (256 * d1 + d0)).toInt = 256 * d1 + d0 ∧
+          ((bv64OfSigned d2 <<< 16) + bv64OfSigned (256 * d1 + d0)).toInt =
+            (256 ^ 2 : Int) * d2 + 256 * d1 + d0 ∧
+          ((256 ^ 2 : Int) * d2 + 256 * d1 + d0) * 256 =
+            (256 ^ 3 : Int) * d2 + (256 ^ 2 : Int) * d1 + 256 * d0 + dn1))) :=
+  ⟨vulkan_spec_const_dynamic_wg_and_k_split_invariance_exact,
+   xSliceSoA_bijection_exact,
+   sub31_two_half_limb_assembly_exact⟩
+
 end LosslessSparseInt4.VulkanPortableRuntime
 
 namespace LosslessSparseInt4
@@ -5133,6 +6323,7 @@ export VulkanPortableRuntime (
   vulkan_nvfp4_swar_qb_ballot_skip_exact
   vulkan_gddr6_multislice_vs_packed_float_roofline_law
   vulkan_perm_k_subfmt2_unscaled_gidx_bounded_span_and_scale_exact
+  vulkan_spec_const_dynamic_sizing_and_sub31_soa_exact
   vulkan_subgroup_divides_workgroup
   twoLevelFinSum_eq_flat
   stickyTreeOfFin_spec
@@ -5165,6 +6356,7 @@ export VulkanPortableRuntime (
   unpackBf16Fp16ToDyadicSig11_spec
   rat10fsMax_lt_of_lt_of_lt
   gidxBoundedSpanSumAt_mul_scale_exact
+  vulkan_spec_const_dynamic_wg_and_k_split_invariance_exact
 )
 
 end LosslessSparseInt4

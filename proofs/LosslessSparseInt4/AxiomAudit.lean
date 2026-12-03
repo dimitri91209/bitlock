@@ -5,7 +5,7 @@ Copyright (c) 2026 BitLock Maintainers & Contributors
 /-
   LosslessSparseInt4.AxiomAudit
   =============================
-  Comprehensive `#print axioms` audit over ALL `480` exported theorems (`127` Primary + `353` Supporting)
+  Comprehensive `#print axioms` audit over ALL `490` exported theorems (`130` Primary + `360` Supporting)
   across all ten `LosslessSparseInt4` proof modules (`DyadicOctaveBijection`,
   `Sparse2of4AndCoalescing`, `EntropyAndAmortization`, `ExactFunnelAndDirectLayout`,
   `Hadamard64AndResidualPeeling`, `ZeroDivergenceExpDeltaAndFunnel`,
@@ -165,7 +165,7 @@ import LosslessSparseInt4.IntegerMantissaReductionAndZeroTies
 #print axioms LosslessSparseInt4.conv3d_im2col_gemm_transpose_exact_equivalence
 #print axioms LosslessSparseInt4.conv3d_patch_embed_non_overlapping_in_bounds
 
--- Module 9: `LosslessSparseInt4.VulkanPortableRuntime` (13 Primary Phase V.0, Phase V.58, Phase V.62 & Core Rule 13 Vulkan 1.3+ / SPIR-V 1.6 Guarantees)
+-- Module 9: `LosslessSparseInt4.VulkanPortableRuntime` (14 Primary Phase V.0, Phase V.58, Phase V.62, Phase V.67 & Core Rule 13 Vulkan 1.3+ / SPIR-V 1.6 Guarantees)
 #print axioms LosslessSparseInt4.vulkan_subgroup_reduce_agnostic_exact
 #print axioms LosslessSparseInt4.vulkan_coopmat_mnk_tiling_bijection
 #print axioms LosslessSparseInt4.vulkan_uvec2_emulated_i64_sticky_exact
@@ -179,8 +179,9 @@ import LosslessSparseInt4.IntegerMantissaReductionAndZeroTies
 #print axioms LosslessSparseInt4.vulkan_nvfp4_swar_qb_ballot_skip_exact
 #print axioms LosslessSparseInt4.vulkan_gddr6_multislice_vs_packed_float_roofline_law
 #print axioms LosslessSparseInt4.vulkan_perm_k_subfmt2_unscaled_gidx_bounded_span_and_scale_exact
+#print axioms LosslessSparseInt4.vulkan_spec_const_dynamic_sizing_and_sub31_soa_exact
 
--- Module 10: `LosslessSparseInt4.IntegerMantissaReductionAndZeroTies` (13 Primary Direct-Integer Mantissa Reduction, Separated-Mantissa BF16, Tapered Post-Lift BF16, Exact Min-BPW, Certified Plane-A/B Elimination, subfmt 30, subfmt 31 Pure-Integer, Modular Cache-Staged / Pure-Int Passthrough, Three-Way Tail-Mask / 61-Octave StickyAccI64 & Tier-A SINT8 CoopMat Centered Limb Guarantees)
+-- Module 10: `LosslessSparseInt4.IntegerMantissaReductionAndZeroTies` (15 Primary Direct-Integer Mantissa Reduction, Separated-Mantissa BF16, Tapered Post-Lift BF16, Exact Min-BPW, Certified Plane-A/B Elimination, subfmt 30, subfmt 31 Pure-Integer, Modular Cache-Staged / Pure-Int Passthrough, Three-Way Tail-Mask / 61-Octave StickyAccI64, Tier-A SINT8 CoopMat Centered Limb, Post-Lift Cascade Plane-A / clz Octave-Trimmed Plane-B / Single-Pass CoopMat & Bit-Packed rB / SubEv8 / RowStep1 / u16 Patch Pool Runtime Guarantees)
 #print axioms LosslessSparseInt4.dyadic_lift_centered_mantissa_peel_exact
 #print axioms LosslessSparseInt4.integer_dot_two_plane_and_hadamard64_exact
 #print axioms LosslessSparseInt4.integer_voronoi_zero_tie_iff_and_two_plane_rne_exact
@@ -194,6 +195,8 @@ import LosslessSparseInt4.IntegerMantissaReductionAndZeroTies
 #print axioms LosslessSparseInt4.bf16_modular_cache_staged_sub31_and_pure_int_passthrough_exact
 #print axioms LosslessSparseInt4.bf16_sub31_act_tail_mask64_and_wide_exact_sticky_i64_exact
 #print axioms LosslessSparseInt4.bf16_sub31_sint8_coopmat_centered_limb_equivalence_exact
+#print axioms LosslessSparseInt4.bf16_post_lift_cascade_qa_and_clz_octave_trimmed_rb_exact
+#print axioms LosslessSparseInt4.sub31_bitpacked_rb_subev8_step1_and_u16_patch_bijection_exact
 
 /-! ## 2. Supporting Exported Lemmas & Helper Theorems (Complete Library Coverage) -/
 
@@ -509,7 +512,7 @@ import LosslessSparseInt4.IntegerMantissaReductionAndZeroTies
 #print axioms LosslessSparseInt4.Rdna4ConvIm2colEquivalence.conv3d_subsumes_conv2d_exact
 #print axioms LosslessSparseInt4.Rdna4ConvIm2colEquivalence.patchEmbedAxis_in_bounds_and_bijection
 
--- Supporting theorems in `LosslessSparseInt4.VulkanPortableRuntime` (32)
+-- Supporting theorems in `LosslessSparseInt4.VulkanPortableRuntime` (33)
 #print axioms LosslessSparseInt4.VulkanPortableRuntime.vulkan_subgroup_divides_workgroup
 #print axioms LosslessSparseInt4.VulkanPortableRuntime.twoLevelFinSum_eq_flat
 #print axioms LosslessSparseInt4.VulkanPortableRuntime.stickyTreeOfFin_spec
@@ -542,8 +545,9 @@ import LosslessSparseInt4.IntegerMantissaReductionAndZeroTies
 #print axioms LosslessSparseInt4.VulkanPortableRuntime.unpackBf16Fp16ToDyadicSig11_spec
 #print axioms LosslessSparseInt4.VulkanPortableRuntime.rat10fsMax_lt_of_lt_of_lt
 #print axioms LosslessSparseInt4.VulkanPortableRuntime.gidxBoundedSpanSumAt_mul_scale_exact
+#print axioms LosslessSparseInt4.VulkanPortableRuntime.vulkan_spec_const_dynamic_wg_and_k_split_invariance_exact
 
--- Supporting theorems in `LosslessSparseInt4.IntegerMantissaReductionAndZeroTies` (31)
+-- Supporting theorems in `LosslessSparseInt4.IntegerMantissaReductionAndZeroTies` (37)
 #print axioms LosslessSparseInt4.pow2Nat_pos
 #print axioms LosslessSparseInt4.pow2Int_pos
 #print axioms LosslessSparseInt4.pow2Int_succ
@@ -575,3 +579,9 @@ import LosslessSparseInt4.IntegerMantissaReductionAndZeroTies
 #print axioms LosslessSparseInt4.bf16_sub31_three_way_act_tail_bilinear_split_exact
 #print axioms LosslessSparseInt4.small_prod_61octave_exact_preaccum_no_overflow
 #print axioms LosslessSparseInt4.centered_u8_xor80_sint8_coopmat_bias_hoist_exact
+#print axioms LosslessSparseInt4.bf16_post_lift_clz_octave_rb_bijection_and_cascade_qa_exact
+#print axioms LosslessSparseInt4.sub31_lane_rb_halfword_prefix_partition_exact
+#print axioms LosslessSparseInt4.sub31_single_pass_fused_coopmat_verify_and_add2_rmsnorm_i32_exact
+#print axioms LosslessSparseInt4.sub31_bitpacked_lane_prefix_and_u32_word_offset_exact
+#print axioms LosslessSparseInt4.sub31_step1_subev8_in_window_bijection_exact
+#print axioms LosslessSparseInt4.sub31_u16_primary_and_pair30_patch_pool_exact

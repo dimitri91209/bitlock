@@ -6,8 +6,8 @@ Copyright (c) 2026 BitLock Maintainers & Contributors
   LosslessSparseInt4
   ==================
   Root module for the Lean 4.35.0 (`Init`-only, zero external dependencies)
-  formal verification suite accompanying BitLock (`455` exported theorems —
-  `119` Primary + `336` Supporting — across ten proof modules, including four
+  formal verification suite accompanying BitLock (`486` exported theorems —
+  `129` Primary + `357` Supporting — across ten proof modules, including four
   RDNA 4 runtime submodules, `VulkanPortableRuntime`, and
   `IntegerMantissaReductionAndZeroTies`, plus `AxiomAudit`).
 

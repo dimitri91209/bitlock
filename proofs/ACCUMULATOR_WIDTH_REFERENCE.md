@@ -2,9 +2,9 @@
 
 SPDX-License-Identifier: Apache-2.0 — Copyright (c) 2026 BitLock Maintainers & Contributors
 
-Authoritative reference for the Lean 4.35.0-verified 3-tier integer accumulator width law (`i32` / `StickyAccI32`, `i64` / `StickyAccI64`, and isolated `i128` / `StickySuperAccI128` for `FP32`/`FP64` weights, sub-`64` companion-scaled GEMM, and `FP32`-I/O `MoE`) across all `.safetensors` checkpoints, Rust runtime dispatchers, cross-vendor Vulkan `1.3+` / SPIR-V `1.6` shaders (`gpu_vulkan/include/sticky_{i32,i64,u128}.glsl`), and AMD RDNA 4 (`gfx1201` / `gfx1200`) HIP kernels.
+Authoritative reference for the Lean 4.35.0-verified 3-tier integer accumulator width law (`i32` / `StickyAccI32`, `i64` / `StickyAccI64`, and isolated `i128` / `StickySuperAccI128` for `FP32`/`FP64` weights, sub-`64` companion-scaled GEMM, and `FP32`-I/O `MoE`) across all `.safetensors` checkpoints, Rust runtime dispatchers, cross-vendor Vulkan `1.3+` / SPIR-V `1.6` shaders (`gpu_vulkan/include/sticky_int{32,64,128}_accumulator.glsl`), and AMD RDNA 4 (`gfx1201` / `gfx1200`) HIP kernels.
 
-All accumulation, wave-reduction, `Split-K`, `ExactFunnel`, and `MoE` combine paths accumulate in exact integer or dyadic arithmetic up to the single final Round-to-Nearest-Even (`RNE`) cast to the output dtype (`0` intra-step `FP32`/`BF16`/`FP16` rounding, `0` `exact -> FP32 -> BF16` double-rounding, `100%` order-independence across waves and `Split-K` partitions).
+Instead of a classical **`4,288`-bit (`4K+`-bit = `536 B`) Kulisch fixed-point superaccumulator** across the full `[-149, +127]` `FP32` exponent span (which requires `134` `32`-bit words per lane and collapses GPU register occupancy), BitLock's Sticky-LSB sliding windows (`32`, `64`, or `128` bits — **`33x–134x` smaller**) collapse shifted-out nonzero bits via bitwise `OR` into bit `0`, delivering `100%` bit-identical single-step IEEE-754 Round-to-Nearest-Even (`RNE`) casts (`0` intra-step `FP32`/`BF16`/`FP16` rounding, `0` `exact -> FP32 -> BF16` double-rounding, `100%` order-independence across dynamic `(subgroup_size, local_size_x)` waves and `Split-K` partitions).
 
 ---
 
@@ -129,13 +129,16 @@ The following five concrete counterexamples were machine-checked in `Init`-only 
 
 ## 5. Verification & Cross-Reference Index
 
-- **Lean 4.35.0 Formal Suite (`proofs/README.md`):** `361` audited theorems (`95` Primary + `266` Supporting), `Init`-only, `0` `sorryAx`, `{propext, Classical.choice, Quot.sound}` only:
+- **Lean 4.35.0 Formal Suite (`proofs/README.md`):** `490` audited theorems (`130` Primary + `360` Supporting), `Init`-only, `0` `sorryAx`, `{propext, Classical.choice, Quot.sound}` only:
   - `rdna4_sticky_acc_i32_no_overflow_and_single_final_rne_exact` — `proofs/LosslessSparseInt4/Rdna4VdotAndFloatTrees.lean:9464`
   - `noncontracted_pairwise_tree_schedule_deterministic_exact` — `proofs/LosslessSparseInt4/Rdna4VdotAndFloatTrees.lean:1124`
   - `sticky_i64_dtype_matched_rne_exact` — `proofs/LosslessSparseInt4/DirectMatrixCoreAndSuperacc.lean:1443`
   - `sticky_lsb_superacc_rne_exact` — `proofs/LosslessSparseInt4/DirectMatrixCoreAndSuperacc.lean:1807`
+  - `vulkan_spec_const_dynamic_sizing_and_sub31_soa_exact` — `proofs/LosslessSparseInt4/VulkanPortableRuntime.lean:6255`
+  - `bf16_post_lift_cascade_qa_and_clz_octave_trimmed_rb_exact` — `proofs/LosslessSparseInt4/IntegerMantissaReductionAndZeroTies.lean`
+  - `sub31_bitpacked_rb_subev8_step1_and_u16_patch_bijection_exact` — `proofs/LosslessSparseInt4/IntegerMantissaReductionAndZeroTies.lean`
   - `funnel_int8_clz_variable_residual_and_u8_block_tail_exact` — `proofs/LosslessSparseInt4/Rdna4SubformatsAndFunnel.lean:1649`
   - `rdna4_swar_packed_bf16_pair_unpack_exact` — `proofs/LosslessSparseInt4/Rdna4PackedFloatUnpack.lean:887`
   - `rdna4_swar_packed_fp16_pair_unpack_exact` — `proofs/LosslessSparseInt4/Rdna4PackedFloatUnpack.lean:1379`
-- **C++ / HIP Headers:** `gpu_amd/include/sticky_int32_accumulator.hpp`, `gpu_amd/include/sticky_int64_accumulator.hpp`, `gpu_amd/include/sticky_int128_accumulator.hpp`, `gpu_amd/rdna4/common/fp32_u128_epilogue.hpp`.
+- **Vulkan GLSL & C++ / HIP Headers:** `gpu_vulkan/include/sticky_int{32,64,128}_accumulator.glsl`, `gpu_vulkan/common/fp32_u128_epilogue.glsl`, `gpu_amd/include/sticky_int32_accumulator.hpp`, `gpu_amd/include/sticky_int64_accumulator.hpp`, `gpu_amd/include/sticky_int128_accumulator.hpp`, `gpu_amd/rdna4/common/fp32_u128_epilogue.hpp`.
 - **Rust ABI & Tier Selection:** `engine/src/common/gpu_abi_layout.rs` (`RuntimeIntPrecisionTier`, `TensorRuntimeDesc`, `SwizzledTilePlaneHeader`, `Lsi4GpuExecMeta`).
