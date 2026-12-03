@@ -49,7 +49,7 @@
 #include "storage_accessors.glsl"
 #include "subgroup_ops.glsl"
 
-layout(local_size_x = LSI4_VK_LOCAL_SIZE_X, local_size_y = 1, local_size_z = 1) in;
+LSI4_VK_DECLARE_LOCAL_SIZE_1D()
 
 layout(set = 0, binding = 0, std430) readonly buffer QBuf { uint data[]; } q_buf;
 layout(set = 0, binding = 1, std430) readonly buffer KBuf { uint data[]; } k_buf;
@@ -83,18 +83,18 @@ layout(push_constant) uniform AttnBatchedPush {
 } pc;
 #endif
 
-// Total shared memory = (256 + 256 + 256 + LOCAL_SIZE_X) * 4 B + 256 B (subgroup_ops) <= 4,352 B <= 16,384 B.
+// Total shared memory = (256 + 256 + 2 * SPEC_LOCAL_SIZE_X) * 4 B + subgroup_ops <= 4,352 B <= 16,384 B.
 shared float s_q[256];
-shared float s_scores[256];
+shared float s_scores[LSI4_VK_SPEC_LOCAL_SIZE_X];
 shared float s_out[256];
-shared float s_red_vw[LSI4_VK_LOCAL_SIZE_X];
+shared float s_red_vw[LSI4_VK_SPEC_LOCAL_SIZE_X];
 
 const float NEG_INF_F32 = -3.402823466e38;
 
 float attn_wg_max_f32(float val, uint lid) {
     float sg_m = subgroupMax(val);
     uint sg_id = gl_SubgroupID;
-    uint sg_cnt = gl_NumSubgroups;
+    uint sg_cnt = LSI4_VK_SPEC_NUM_SUBGROUPS;
     if (subgroupElect()) {
         s_sg_red_u32[sg_id] = floatBitsToUint(sg_m);
     }
@@ -112,8 +112,10 @@ float attn_wg_max_f32(float val, uint lid) {
 
 // Subgroup-size-agnostic (8/16/32/64/128) canonical 32-lane virtual-wave FP32 sum.
 float attn_wg_sum_f32(float val, uint lid) {
-    const uint N_VWAVES = uint(LSI4_VK_LOCAL_SIZE_X) >> 5u;
-    if (gl_SubgroupSize >= 32u && (gl_SubgroupSize & 31u) == 0u) {
+    const uint N_VWAVES = LSI4_VK_SPEC_K_SPLITS;
+    const bool is_sg32_or_wider = LSI4_VK_SPEC_IS_SG32
+        || (LSI4_VK_SPEC_SUBGROUP_SIZE >= 32u && (LSI4_VK_SPEC_SUBGROUP_SIZE & 31u) == 0u);
+    if (is_sg32_or_wider) {
         precise float s = val;
         for (uint sh = 1u; sh <= 16u; sh <<= 1u) {
             float partner = subgroupShuffleXor(s, sh);
@@ -196,7 +198,7 @@ void main() {
     uint h_kv = h_q / kv_group;
     uint q_base = (q_tok * pc.n_q_heads + h_q) * pc.head_dim;
 
-    for (uint d = lid; d < pc.head_dim; d += uint(LSI4_VK_LOCAL_SIZE_X)) {
+    for (uint d = lid; d < pc.head_dim; d += LSI4_VK_SPEC_LOCAL_SIZE_X) {
         s_q[d] = uintBitsToFloat(LSI4_LOAD_ACT_F32_BITS(q_buf.data, q_base + d, q_dt));
         s_out[d] = 0.0;
     }
@@ -204,7 +206,7 @@ void main() {
 
     float m_run = NEG_INF_F32;
     float l_run = 0.0;
-    uint tile_sz = uint(LSI4_VK_LOCAL_SIZE_X);
+    uint tile_sz = LSI4_VK_SPEC_LOCAL_SIZE_X;
 
     for (uint k0 = 0u; k0 < kv_len; k0 += tile_sz) {
         uint tile_cnt = min(tile_sz, kv_len - k0);

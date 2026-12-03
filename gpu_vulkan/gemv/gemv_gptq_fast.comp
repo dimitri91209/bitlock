@@ -43,7 +43,7 @@
 #include "swizzled_tile_unpack.glsl"
 #include "inline_outlier_strip.glsl"
 
-layout(local_size_x = LSI4_VK_LOCAL_SIZE_X, local_size_y = 1, local_size_z = 1) in;
+LSI4_VK_DECLARE_LOCAL_SIZE_1D()
 
 layout(set = 0, binding = 0, std430) readonly buffer PlanesBuf { uint data[]; } planes_buf;
 layout(set = 0, binding = 1, std430) readonly buffer McPlanBuf { uint data[]; } mc_plan_buf;
@@ -72,18 +72,37 @@ layout(push_constant) uniform GemvGptqSwizPush {
     uint aux_flags;      // bit0=tile_dir, bit1=scale, bit2=qzeros, bit3=g_idx, bit4=csr, bit5=bias, bit6=x_h64
 } pc;
 
-// Shared memory budget:
+uint vk_spec_k_splits() {
+    uint lx = LSI4_VK_SPEC_LOCAL_SIZE_X;
+    return lx >> 5u;
+}
+
+uint vk_spec_slot_passes() {
+    uint lx = LSI4_VK_SPEC_LOCAL_SIZE_X;
+    return ((lx & 64u) >> 4u) | ((lx & 128u) >> 6u) | ((lx & 256u) >> 8u);
+}
+
+bool vk_spec_is_sg32() {
+    uint sg = LSI4_VK_SPEC_SUBGROUP_SIZE;
+    return sg == 32u;
+}
+
+bool vk_spec_fast_sg_sync() {
+    uint sg = LSI4_VK_SPEC_SUBGROUP_SIZE;
+    return (sg >= 32u) && ((sg & 31u) == 0u);
+}
+
+// Shared memory budget (worst case at LSI4_VK_SPEC_LOCAL_SIZE_X = 256, LSI4_VK_SPEC_K_SPLITS = 8):
 //   s_red_lo[8][32] (1,024 B) + s_red_hi[8][32] (1,024 B) + s_red_exp[8][32] (1,024 B)
-//   + s_act_b2[8][4][4] (512 B) + s_act_b1[8][4][4] (512 B) + s_act_b0[8][4][4] (512 B)
-//   + s_act_meta[8][4][4] (512 B) + s_out16[16] (64 B)
-//   Total = 5,184 B << 16,384 B!
+//   + s_act_{b2,b1,b0,meta}[LSI4_VK_SPEC_K_SPLITS][4][4] (<= 2,048 B) + s_out16[16] (64 B)
+//   Total <= 5,184 B << 16,384 B (4,160 B at WG = 128; 3,648 B at WG = 64).
 shared uint s_red_lo[8][32];
 shared uint s_red_hi[8][32];
 shared int s_red_exp[8][32];
-shared uint s_act_b2[8][4][4];
-shared uint s_act_b1[8][4][4];
-shared uint s_act_b0[8][4][4];
-shared int s_act_meta[8][4][4]; // [0]=sx16_exp, [1]=sum16, [2]=flags(bit0=all_zero,bit1=has_b1,bit2=has_b0), [3]=unused
+shared uint s_act_b2[LSI4_VK_SPEC_K_SPLITS][4][4];
+shared uint s_act_b1[LSI4_VK_SPEC_K_SPLITS][4][4];
+shared uint s_act_b0[LSI4_VK_SPEC_K_SPLITS][4][4];
+shared int s_act_meta[LSI4_VK_SPEC_K_SPLITS][4][4]; // [0]=sx16_exp, [1]=sum16, [2]=flags(bit0=all_zero,bit1=has_b1,bit2=has_b0), [3]=unused
 shared uint s_out16[16];
 
 void write_h64_act64_lane_to_shared(
@@ -147,7 +166,7 @@ void slice_act64_to_shared(
     uint num_b64,
     bool has_perm_k
 ) {
-    if (gl_SubgroupSize >= 32u && (gl_SubgroupSize & 31u) == 0u) {
+    if (vk_spec_fast_sg_sync()) {
         uint h64_mode_mask = subgroupOr(use_h64_tile ? 1u : 2u);
         if (h64_mode_mask == 1u) {
             write_h64_act64_lane_to_shared(kw_slot, lane32, blk_active, tok_idx, blk64, num_b64);
@@ -162,7 +181,7 @@ void slice_act64_to_shared(
             && !direct_i8
             && (act_dt == LSI4_GPU_DTYPE_BF16 || act_dt == LSI4_GPU_DTYPE_F16)
             && ((tok_base & 1u) == 0u)
-            && (blk64_col + 64u <= K)) {
+            && (vk_spec_is_sg32() ? (blk64_col + 64u <= K) : (subgroupOr((blk_active && (blk64_col + 64u > K)) ? 1u : 0u) == 0u))) {
             uint g_s = lane32 >> 3u;
             uint sub8 = lane32 & 7u;
             uint xp = blk_active ? x_buf.data[(tok_base + blk64_col + lane32 * 2u) >> 1u] : 0u;
@@ -828,12 +847,10 @@ void main() {
     uint eff_n = min(pc.N, 4u);
     if (eff_n == 0u) return;
 
-#if LSI4_VK_LOCAL_SIZE_X == 256
-    const uint N_WAVES = 8u;
-#else
-    const uint N_WAVES = 4u;
-#endif
-    bool fast_sg_sync = (gl_SubgroupSize >= 32u && (gl_SubgroupSize & 31u) == 0u);
+    uint K_SPLITS = vk_spec_k_splits();
+    uint SLOT_PASSES = vk_spec_slot_passes();
+    bool is_sg32 = vk_spec_is_sg32();
+    bool fast_sg_sync = vk_spec_fast_sg_sync();
     SwizCompInfo ci = load_swiz_comp_info();
     bool blk64_shared_comp = ((pc.aux_flags & 8u) == 0u)
         && (ci.s_mode == LSI4_GPU_COMP_SCALE_GROUP_ROWMAJ || ci.s_mode == LSI4_GPU_COMP_SCALE_GROUP_KMAJ
@@ -884,12 +901,13 @@ void main() {
     }
 
     for (uint t = 0u; t < eff_n; ++t) {
-        StickyAccI64 row_acc = sticky_acc_i64_zero();
         uint tok_base = t * pc.K;
-
-        uint n_steps = (num_b64 + N_WAVES - 1u) / N_WAVES;
-        for (uint step = 0u; step < n_steps; ++step) {
-            uint blk64 = step * N_WAVES + kw_base;
+        uint n_steps = (num_b64 + 7u) >> 3u;
+        for (uint sp = 0u; sp < SLOT_PASSES; ++sp) {
+            uint kw = kw_base + sp * K_SPLITS;
+            StickyAccI64 row_acc = sticky_acc_i64_zero();
+            for (uint step = 0u; step < n_steps; ++step) {
+                uint blk64 = step * 8u + kw;
             bool blk_active = (blk64 < num_b64);
             bool tile_valid = blk_active;
             StickyAccI64 blk_acc = sticky_acc_i64_zero();
@@ -1026,10 +1044,10 @@ void main() {
             bool use_h64_tile = has_x_h64 && tile_is_h64;
             bool gidx_blk64_uni = false;
             if (can_check_g16_blk64 && need_act && (blk64 * 64u + 64u <= pc.K)) {
-                uint g16_0 = g_idx_buf.data[blk64 * 4u + 0u];
-                uint g16_1 = g_idx_buf.data[blk64 * 4u + 1u];
-                uint g16_2 = g_idx_buf.data[blk64 * 4u + 2u];
-                uint g16_3 = g_idx_buf.data[blk64 * 4u + 3u];
+                uint g16_0 = is_sg32 ? subgroupBroadcastFirst(g_idx_buf.data[blk64 * 4u + 0u]) : g_idx_buf.data[blk64 * 4u + 0u];
+                uint g16_1 = is_sg32 ? subgroupBroadcastFirst(g_idx_buf.data[blk64 * 4u + 1u]) : g_idx_buf.data[blk64 * 4u + 1u];
+                uint g16_2 = is_sg32 ? subgroupBroadcastFirst(g_idx_buf.data[blk64 * 4u + 2u]) : g_idx_buf.data[blk64 * 4u + 2u];
+                uint g16_3 = is_sg32 ? subgroupBroadcastFirst(g_idx_buf.data[blk64 * 4u + 3u]) : g_idx_buf.data[blk64 * 4u + 3u];
                 gidx_blk64_uni = (g16_0 == g16_1) && (g16_0 == g16_2) && (g16_0 == g16_3);
             }
             slice_act64_to_shared(
@@ -1308,14 +1326,13 @@ void main() {
             } else {
                 barrier();
             }
-        }
+            }
 
-        // Reduce across all N_WAVES virtual waves and both halves in exact StickyAccI64!
-        {
+            // Stage each of the 8 virtual waves across SLOT_PASSES = 8 / K_SPLITS in exact StickyAccI64!
             uvec2 u = lsi4_i64_to_uvec2(row_acc.acc);
-            s_red_lo[kw_base][lane32] = u.x;
-            s_red_hi[kw_base][lane32] = u.y;
-            s_red_exp[kw_base][lane32] = row_acc.exp2;
+            s_red_lo[kw][lane32] = u.x;
+            s_red_hi[kw][lane32] = u.y;
+            s_red_exp[kw][lane32] = row_acc.exp2;
         }
         barrier();
 
@@ -1327,7 +1344,7 @@ void main() {
 
         if (lid < 16u && rm < pc.M) {
             StickyAccI64 tot = sticky_acc_i64_zero();
-            for (uint w = 0u; w < N_WAVES; ++w) {
+            for (uint w = 0u; w < 8u; ++w) {
                 StickyAccI64 p0 = StickyAccI64(
                     lsi4_i64_from_uvec2(uvec2(s_red_lo[w][lid], s_red_hi[w][lid])),
                     s_red_exp[w][lid]

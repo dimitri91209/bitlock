@@ -4,6 +4,7 @@
 #extension GL_GOOGLE_include_directive : require
 #extension GL_EXT_control_flow_attributes : enable
 #extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
 #extension GL_KHR_shader_subgroup_shuffle : require
 #extension GL_KHR_shader_subgroup_ballot : require
 #if defined(LSI4_VK_USE_INT64) && (LSI4_VK_USE_INT64 == 1)
@@ -13,45 +14,40 @@
 #extension GL_EXT_integer_dot_product : require
 #endif
 
-// gpu_vulkan/gemv/gemv_bf16_int_peel_dense.comp — Standalone Pure-Integer Subformat 31 Stage 2
-// Dense Two-Limb INT8/UINT8 x BFP24 Batched GEMV Compute Shader (N_TILE = 8, 4 Bindings, 16 B Push,
-// <= 8,192 B Shared Memory, 0 OpTypeFloat, 0 u128, 0 Function-Array Spills, Universal Vulkan 1.3+).
+// gpu_vulkan/gemv/gemv_bf16_int_peel_dense.comp — Single-Pass Fused Pure-Integer Subformat 31
+// (Phase V.68 Post-Lift INT8 Plane-A + CLZ Octave-Trimmed u16 Plane-B + Non-Duplicating 2-Slot
+// Escape Pool) Tier B/C Two-Limb INT8/UINT8 x BFP24 Batched Verify / Exact Decode Shader
+// (BM = 16, N_TILE = 8, 6 Bindings, 36 B Push, 8,768 B <= 16,384 B Shared Memory, 0 OpTypeFloat,
+// 0 u128, 0 acc_i64_buf, Core Rule 16 Dynamic Spec Sizing Across S in {8..128} & W in {64,128,256}).
 //
 // What this shader computes and why the math is exact:
-//   1. Loads each [16 x 64] tile's Plane-A (`va_a`, `deb0_a`, `scale_a`) and Plane-B `mlo4_b`
-//      nibbles once per `64`-column block (`0` `hdr_b` or `patch_pool` reads) and unpacks the
-//      in-window two-limb integer weights `z = 256 * w_hi + w_lo` (`w_hi` INT8, `w_lo` UINT8;
-//      collision-free sentinel `(0, 7) -> 0`) once into 16 scalar registers reused across up to
-//      `N_TILE = 8` tokens in `n_chunk <= 16` (`1` Y-tile up to `K = 7 / N = 8`).
-//   2. Reads pre-sliced L2-resident 52-word (`208 B = 13 x uvec4`) block-major SoA runtime BFP24
-//      activation records from `x_slice_u4_buf` via 32-lane wave-uniform `uvec4` addresses
-//      (`blk_u4 = blk * n_chunk * 13u`, sequential `+64 B` / `+16 B` across `t = 0..pass_n-1`),
-//      compiling to scalar `SMEM` `s_buffer_load_b128`
-//      broadcasts on RDNA 4 (`0` VMEM activation loads, `VGPRs <= 96` -> `16/16` SIMD occupancy,
-//      `0` LDS writes/reads in `for (ki)`), skips zero and non-finite `LSI4_PEEL_META_INX` blocks
-//      while evaluating `LSI4_PEEL_META_ACT_TAIL` blocks on `x_head` (Primary Theorem 12 Lemma 1),
-//      combines limbs into `Lsi4I64`, and merges across K into scalar `StickyAccI64` accumulators.
-//   3. Reduces the 8 K-waves via a 2-pass `[4][8][16]` (`((r0+r1)+(r2+r3))+((r4+r5)+(r6+r7))`)
-//      `StickyAccI64` tree (`8,192 B` Full / `7,168 B` Core13 `<= 9,216 B`, `6,144 B` active `SG32`
-//      = `8` WGs / `64` waves = `100%` WGP occupancy) and writes canonical 16-byte
-//      `uvec4(lo, hi, uint(exp2), 0u)` partial sums into Infinity-Cache-resident `acc_i64_buf`.
+//   1. Launches `grid = (ceil(M / 16), ceil(n_chunk / 8), 1)` with dynamic `SpecId = 5` local
+//      workgroup size (`Core Rule 16`), unpacking each [16 x 64] tile's Plane-A `va` (`1,024 B`)
+//      + Section B1/B2 CLZ octave-trimmed `u16` halfwords once into 16 scalar registers reused
+//      across up to `N_TILE = 8` tokens (`a0..a3` = `12` VGPRs per lane via butterfly cross-half
+//      token pairing `tok = j * 2 + half16`).
+//   2. Fuses inline Section B3/B4 2-slot non-duplicating escape patches, `LSI4_PEEL_META_ACT_TAIL`
+//      (`> 15`-octave tail mask), and `LSI4_PEEL_META_INX` non-finite fallback (`Primary Theorem 15`
+//      & `Primary Theorem 12`), reduces `kw = 0..7` in `StickyAccI64`, applies `(ps_sig32, ps_exp_flags)`,
+//      optional `bias` (`call_flags & 8u`), and optional `ACCUMULATE` (`call_flags & 1u`), and writes
+//      single-step RNE outputs directly to `out_buf`.
 //
 // Lean 4.35.0 Formal Certificates:
 //   - proofs/LosslessSparseInt4/IntegerMantissaReductionAndZeroTies.lean::
+//     bf16_post_lift_cascade_qa_and_clz_octave_trimmed_rb_exact (Primary Theorem 15),
+//     sub31_lane_rb_halfword_prefix_partition_exact,
+//     sub31_single_pass_fused_coopmat_verify_and_add2_rmsnorm_i32_exact,
 //     bf16_sub31_act_tail_mask64_and_wide_exact_sticky_i64_exact (Primary Theorem 12),
-//     bf16_sub31_three_way_act_tail_bilinear_split_exact,
-//     bf16_modular_cache_staged_sub31_and_pure_int_passthrough_exact (Primary Theorem 11),
-//     bf16_pure_integer_full16_cascade_plane_ab_and_batched_verify_exact (Primary Theorem 10),
-//     bf16_int_peel_two_stage_cache_split_and_n_chunk_exact,
 //     two_limb_int8_uint8_dot_exact
-//   - proofs/LosslessSparseInt4/Rdna4ConvIm2colEquivalence.lean::encode2D_decode2D_bijection
+//   - proofs/LosslessSparseInt4/DirectMatrixCoreAndSuperacc.lean::sticky_i64_dtype_matched_rne_exact
 //   - proofs/LosslessSparseInt4/VulkanPortableRuntime.lean::{vulkan_subgroup_reduce_agnostic_exact,
 //     vulkan_opsdot_eq_vdot4_exact, vulkan_uvec2_emulated_i64_sticky_exact,
 //     vulkan_sticky_i64_and_u128_merge_no_overflow_exact}.
 //
 // Used by:
-//   - Compiled by gpu_vulkan/build_and_audit.py with forbid_float = True (0 OpTypeFloat)
-//   - Dispatched by engine/src/backends/vulkan/launchers.rs::record_gemv_bf16_int_peel (Stage 2)
+//   - Compiled by gpu_vulkan/build_and_audit.py ->
+//       gpu_vulkan/bin/gemv_bf16_int_peel_dense_tier_{b,c}_{full,core13}.spv
+//   - Dispatched by engine/src/backends/vulkan/launchers.rs::record_gemv_bf16_int_peel
 //
 // Calls:
 //   - gpu_vulkan/common/{storage_accessors, dot_and_coopmat_ops, bf16_int_peel_unpack}.glsl.
@@ -60,411 +56,826 @@
 #include "dot_and_coopmat_ops.glsl"
 #include "bf16_int_peel_unpack.glsl"
 
-layout(local_size_x = LSI4_VK_LOCAL_SIZE_X, local_size_y = 1, local_size_z = 1) in;
+LSI4_VK_DECLARE_LOCAL_SIZE_1D()
 
-layout(set = 0, binding = 0, std430) readonly  buffer PlanesBuf    { uint  data[]; } planes_buf;
-layout(set = 0, binding = 0, std430) readonly  buffer PlanesBufU2  { uvec2 data[]; } planes_u2_buf;
-layout(set = 0, binding = 1, std430) readonly  buffer McPlanBuf    { uint  data[]; } mc_plan_buf;
-layout(set = 0, binding = 2, std430) readonly  buffer XSliceBufU4  { uvec4 data[]; } x_slice_u4_buf;
-layout(set = 0, binding = 3, std430) writeonly buffer AccI64Buf    { uvec4 data[]; } acc_i64_buf;
+layout(set = 0, binding = 0, std430) readonly buffer PlanesBuf    { uint  data[]; } planes_buf;
+layout(set = 0, binding = 0, std430) readonly buffer PlanesBufU2  { uvec2 data[]; } planes_u2_buf;
+layout(set = 0, binding = 1, std430) readonly buffer McPlanBuf    { uint  data[]; } mc_plan_buf;
+layout(set = 0, binding = 2, std430) readonly buffer XBuf         { uint  data[]; } x_buf;
+layout(set = 0, binding = 3, std430) readonly buffer XSliceBufU4  { uvec4 data[]; } x_slice_u4_buf;
+layout(set = 0, binding = 4, std430) readonly buffer BiasBuf      { uint  data[]; } bias_buf;
+layout(set = 0, binding = 5, std430)          buffer OutBuf       { uint  data[]; } out_buf;
 
-layout(push_constant) uniform GemvBf16IntPeelDensePush {
+layout(push_constant) uniform Bf16IntPeelFusedVerifyPush {
+    uint ps_sig32;
+    uint ps_exp_flags;
     uint M;
     uint n_chunk;
     uint K;
-    uint _pad0;
+    uint tok_off;
+    uint dtypes_packed;  // [7:0]=act_dt (BF16), [15:8]=out_dt, [23:16]=bias_dt, [31:24]=native_dt
+    uint call_flags;     // bit0=LSI4_MC_CALL_ACCUMULATE (1u), bit3=has_bias (8u)
+    uint out_row_stride;
 } pc;
 
-const uint N_TILE = 8u;
-const uint K_SPLITS = uint(LSI4_VK_LOCAL_SIZE_X) >> 5u; // 8 on Full (256), 4 on Core13 (128)
-#if LSI4_VK_LOCAL_SIZE_X == 256
-const uint PASS_TOKENS = 8u;
-const uint SLOT_PASSES = 1u;
-#else
-const uint PASS_TOKENS = 4u;
-const uint SLOT_PASSES = 2u;
-#endif
+const uint N_TILE      = 8u;
+const uint K_SPLITS    = LSI4_VK_SPEC_K_SPLITS;    // 8 at W=256, 4 at W=128, 2 at W=64
+const uint KW_PER_SLOT = 8u / K_SPLITS;
+const bool FAST_SG32   =
+    LSI4_VK_SPEC_IS_SG32
+    || ((LSI4_VK_SPEC_SUBGROUP_SIZE >= 32u) && ((LSI4_VK_SPEC_SUBGROUP_SIZE & 31u) == 0u));
+const uint SLOT_STRIDE_U32 = 340u; // [0..255]=x_raw[8][32], [256..271]=tail_masks[8][2], [272..275]=meta, [276..339]=hfold
 
 // Shared memory budget:
-//   s_acc_lo/hi/exp[4][8][16] (6,144 B; sole active LDS on SG32/SG64 = 8 WGs / 64 waves per WGP!)
-//   + s_hfold[K_SPLITS][4][16] (2,048 B Full / 1,024 B Core13, SG8/SG16 only)
-//   = 8,192 B (Full) / 7,168 B (Core13) <= 9,216 B << 16,384 B.
-shared uint s_acc_lo[4][8][16];
-shared uint s_acc_hi[4][8][16];
-shared int  s_acc_exp[4][8][16];
-shared uint s_hfold[K_SPLITS][4][16];
+//   s_lds[2720] (8 * 340 = 2,720 u32 = 10,880 B; reused post-K for [8][4][16] StickyAccI64 = 1,536 u32)
+//   + s_nf_row[16] (64 B) + s_wg_sparse_any (4 B) = 10,948 B <= 16,384 B.
+shared uint s_lds[2720];
+shared uint s_nf_row[16];
+shared uint s_wg_sparse_any;
 
-// Evaluate one token's 64-column exact integer dot (`|sum64| < 2^44 < 2^45`) via wave-uniform
-// `uvec4` `SMEM` scalar broadcasts (`rec_u4 = (blk_c * n_chunk + tok_loc) * 13u`: sequential
-// `+208 B` across `t = 0..pass_n-1`, `0` `half16` address divergence -> `s_buffer_load_b128`
-// into SGPRs, `0` pre-load `meta` stall, `<= 4` temp VGPRs).
-void eval_dense_tok_term(
-    uint tok_loc,
+StickyAccI64 load_lds_sticky(uint idx) {
+    return StickyAccI64(
+        lsi4_i64_from_uvec2(uvec2(s_lds[idx], s_lds[512u + idx])),
+        int(s_lds[1024u + idx])
+    );
+}
+
+void store_lds_sticky(uint idx, StickyAccI64 v) {
+    uvec2 au = lsi4_i64_to_uvec2(v.acc);
+    s_lds[idx]         = au.x;
+    s_lds[512u + idx]  = au.y;
+    s_lds[1024u + idx] = uint(v.exp2);
+}
+
+uint reduce_or_slot32(uint v) {
+    v |= subgroupShuffleXor(v, 1u);
+    v |= subgroupShuffleXor(v, 2u);
+    v |= subgroupShuffleXor(v, 4u);
+    v |= subgroupShuffleXor(v, 8u);
+    v |= subgroupShuffleXor(v, 16u);
+    return v;
+}
+
+uint scan_excl_32_fast(uint hw, uint sg_base, uint lane32) {
+    if (LSI4_VK_SPEC_IS_SG32) {
+        return subgroupExclusiveAdd(hw);
+    }
+    uint inc = hw;
+    uint v1 = subgroupShuffle(inc, sg_base + ((lane32 >= 1u) ? (lane32 - 1u) : 0u));
+    if (lane32 >= 1u) inc += v1;
+    uint v2 = subgroupShuffle(inc, sg_base + ((lane32 >= 2u) ? (lane32 - 2u) : 0u));
+    if (lane32 >= 2u) inc += v2;
+    uint v4 = subgroupShuffle(inc, sg_base + ((lane32 >= 4u) ? (lane32 - 4u) : 0u));
+    if (lane32 >= 4u) inc += v4;
+    uint v8 = subgroupShuffle(inc, sg_base + ((lane32 >= 8u) ? (lane32 - 8u) : 0u));
+    if (lane32 >= 8u) inc += v8;
+    uint v16 = subgroupShuffle(inc, sg_base + ((lane32 >= 16u) ? (lane32 - 16u) : 0u));
+    if (lane32 >= 16u) inc += v16;
+    return inc - hw;
+}
+
+uint lane32_total_bits_loop(uvec2 p0, uvec2 p1, uvec2 p2, uvec2 p3) {
+    uint tot = 0u;
+    [[dont_unroll]] for (uint w8 = 0u; w8 < 8u; ++w8) {
+        uint g4 = w8 >> 1u;
+        uvec2 pg = (g4 < 2u) ? ((g4 == 0u) ? p0 : p1) : ((g4 == 2u) ? p2 : p3);
+        uint qa_w = ((w8 & 1u) == 0u) ? pg.x : pg.y;
+        [[dont_unroll]] for (uint j4 = 0u; j4 < 4u; ++j4) {
+            int qa = bitfieldExtract(int(qa_w), int(j4 << 3u), 8);
+            tot += sub31_clz_octave_bw(u32_abs_i32(qa));
+        }
+    }
+    return tot;
+}
+
+void accum_bf16_small_prod_exact_i64(
+    uint w16,
+    uint x16,
+    bool check_x_nf,
+    uint t_bit,
+    inout StickyAccI64 cur,
+    inout uint dirty_mask,
+    inout uint sp_nf
+) {
+    uint w_exp = (w16 >> 7u) & 0xFFu;
+    uint x_exp = (x16 >> 7u) & 0xFFu;
+    if (w_exp == 255u || (check_x_nf && x_exp == 255u)) {
+        sp_nf = merge_nf_bits(sp_nf, ieee_nonfin_mul_bits_int(w16 << 16u, x16 << 16u));
+        return;
+    }
+    if ((w16 & 0x7FFFu) == 0u || (x16 & 0x7FFFu) == 0u) {
+        return;
+    }
+    uint w_sig = (w_exp == 0u) ? (w16 & 0x7Fu) : (128u | (w16 & 0x7Fu));
+    uint x_sig = (x_exp == 0u) ? (x16 & 0x7Fu) : (128u | (x16 & 0x7Fu));
+    int w_eff = (w_exp == 0u) ? 1 : int(w_exp);
+    int x_eff = (x_exp == 0u) ? 1 : int(x_exp);
+    int prod = int(w_sig * x_sig);
+    if (((w16 ^ x16) & 0x8000u) != 0u) {
+        prod = -prod;
+    }
+    merge_small_prod_into_sticky_i64(cur, dirty_mask, t_bit, prod, w_eff + x_eff - 268);
+}
+
+void unpack_sub31_word4_stream(
+    uint qa_w,
+    uint base_u16,
+    inout uint bit_pos,
+    inout uint cur_w_idx,
+    inout uint cur_w0,
+    out uint wh_w,
+    out uint wl_w
+) {
+    wh_w = 0u;
+    wl_w = 0u;
+    [[dont_unroll]] for (uint j4 = 0u; j4 < 4u; ++j4) {
+        int qa = bitfieldExtract(int(qa_w), int(j4 << 3u), 8);
+        if (qa != 0) {
+            uint a = u32_abs_i32(qa);
+            uint sh = sub31_clz_octave_shift(a);
+            uint bw = (a == 127u) ? 2u : (8u - sh);
+            uint u = 0u;
+            if (bw != 0u) {
+                uint u16_idx = base_u16 + (bit_pos >> 4u);
+                uint w_idx = u16_idx >> 1u;
+                uint sh32 = ((u16_idx & 1u) << 4u) + (bit_pos & 15u);
+                if (w_idx != cur_w_idx) {
+                    cur_w0 = planes_buf.data[w_idx];
+                    cur_w_idx = w_idx;
+                }
+                uint raw_u = cur_w0 >> sh32;
+                if (sh32 + bw > 32u) {
+                    cur_w0 = planes_buf.data[w_idx + 1u];
+                    cur_w_idx = w_idx + 1u;
+                    raw_u |= (cur_w0 << (32u - sh32));
+                }
+                u = raw_u & ((1u << bw) - 1u);
+                bit_pos += bw;
+            }
+            int z = decode_sub31_in_window_z(qa, a, sh, u);
+            uint sh_out = j4 << 3u;
+            wh_w |= ((uint(z >> 8) & 0xFFu) << sh_out);
+            wl_w |= ((uint(z) & 0xFFu) << sh_out);
+        }
+    }
+}
+
+uint load_x_bf16_pair_clamped(uint tok_global, uint blk64, uint lane32, uint K) {
+    uint k_col = (blk64 * 32u + lane32) * 2u;
+    if (k_col >= K) {
+        return 0u;
+    }
+    uint elem0 = tok_global * K + k_col;
+    if ((K & 1u) == 0u) {
+        uint raw = x_buf.data[elem0 >> 1u];
+        return (k_col + 1u < K) ? raw : (raw & 0xFFFFu);
+    }
+    uint lo16 = LSI4_LOAD_U16_ELEM(x_buf.data, elem0);
+    uint hi16 = (k_col + 1u < K) ? LSI4_LOAD_U16_ELEM(x_buf.data, elem0 + 1u) : 0u;
+    return lo16 | (hi16 << 16u);
+}
+
+void eval_one_tok_half_limbs(
+    uint tok_chunk,
     uint n_chunk,
-    uint num_b64,
-    uint blk64,
-    bool active_blk,
+    uint blk_u4,
+    bool do_tok,
+    bool hb0,
     bool valid_w,
-    uint et,
-    uint k_split,
     uint half16,
-    uint r_loc,
-    bool is_sg32,
     uint wh0l, uint wl0l, uint wh0h, uint wl0h,
     uint wh1l, uint wl1l, uint wh1h, uint wl1h,
     uint wh2l, uint wl2l, uint wh2h, uint wl2h,
     uint wh3l, uint wl3l, uint wh3h, uint wl3h,
-    out Lsi4I64 out_sum64,
-    out int out_exp2
+    out int d_h2,
+    out int d_h1_l2,
+    out int d_h0_l1,
+    out int d_l0
 ) {
-    uint blk_c = min(blk64, num_b64 - 1u);
-    uint blk_u4 = blk_c * n_chunk * 13u;
-    if (gl_SubgroupSize == 32u) {
-        blk_u4 = subgroupBroadcastFirst(blk_u4);
+    d_h2 = 0; d_h1_l2 = 0; d_h0_l1 = 0; d_l0 = 0;
+    if (!do_tok || !valid_w) {
+        return;
     }
-    uint b2_u4 = blk_u4 + tok_loc * 4u;
+    uint b2_u4 = blk_u4 + tok_chunk * 4u;
     uint b1_u4 = b2_u4 + n_chunk * 4u;
     uint b0_u4 = b2_u4 + n_chunk * 8u;
-
-    // Single wave-uniform SMEM burst (`s_clause`: `meta` + `b2` + `b1` + `b0` into SGPRs;
-    // `b0_0..3` arrives completely hidden behind `b2/b1`'s 32 `v_dot4` cycles -> `0` second `s_wait_kmcnt`!).
-    uvec4 m_vec = x_slice_u4_buf.data[blk_u4 + n_chunk * 12u + tok_loc];
-    uvec4 b2_0  = x_slice_u4_buf.data[b2_u4 + 0u];
-    uvec4 b2_1  = x_slice_u4_buf.data[b2_u4 + 1u];
-    uvec4 b2_2  = x_slice_u4_buf.data[b2_u4 + 2u];
-    uvec4 b2_3  = x_slice_u4_buf.data[b2_u4 + 3u];
-    uvec4 b1_0  = x_slice_u4_buf.data[b1_u4 + 0u];
-    uvec4 b1_1  = x_slice_u4_buf.data[b1_u4 + 1u];
-    uvec4 b1_2  = x_slice_u4_buf.data[b1_u4 + 2u];
-    uvec4 b1_3  = x_slice_u4_buf.data[b1_u4 + 3u];
-    uvec4 b0_0  = x_slice_u4_buf.data[b0_u4 + 0u];
-    uvec4 b0_1  = x_slice_u4_buf.data[b0_u4 + 1u];
-    uvec4 b0_2  = x_slice_u4_buf.data[b0_u4 + 2u];
-    uvec4 b0_3  = x_slice_u4_buf.data[b0_u4 + 3u];
-
-    uint meta = active_blk ? m_vec.x : 0u;
-    uint emax = meta & LSI4_PEEL_META_EMAX_MASK;
-    bool hb0 = (meta & LSI4_PEEL_META_HB0) != 0u;
-    bool skip = (meta == 0u) || ((meta & LSI4_PEEL_META_INX) != 0u);
-
-    int d_h2 = 0, d_h1_l2 = 0, d_h0_l1 = 0, d_l0 = 0;
-    #define LSI4_DOT_XB21_U4(B2V, B1V, WHL, WLL, WHH, WLH) \
-    { \
-        uint x2l = (half16 == 0u) ? (B2V).x : (B2V).z; \
-        uint x2h = (half16 == 0u) ? (B2V).y : (B2V).w; \
-        uint x1l = (half16 == 0u) ? (B1V).x : (B1V).z; \
-        uint x1h = (half16 == 0u) ? (B1V).y : (B1V).w; \
-        d_h2    = vk_dot4_ss_i32(WHL, x2l, d_h2); \
-        d_h2    = vk_dot4_ss_i32(WHH, x2h, d_h2); \
-        d_h1_l2 = vk_dot4_su_i32(WHL, x1l, d_h1_l2); \
-        d_h1_l2 = vk_dot4_su_i32(WHH, x1h, d_h1_l2); \
-        d_h1_l2 = vk_dot4_us_i32(WLL, x2l, d_h1_l2); \
-        d_h1_l2 = vk_dot4_us_i32(WLH, x2h, d_h1_l2); \
-        d_h0_l1 = vk_dot4_uu_i32(WLL, x1l, d_h0_l1); \
-        d_h0_l1 = vk_dot4_uu_i32(WLH, x1h, d_h0_l1); \
-    }
-    LSI4_DOT_XB21_U4(b2_0, b1_0, wh0l, wl0l, wh0h, wl0h)
-    LSI4_DOT_XB21_U4(b2_1, b1_1, wh1l, wl1l, wh1h, wl1h)
-    LSI4_DOT_XB21_U4(b2_2, b1_2, wh2l, wl2l, wh2h, wl2h)
-    LSI4_DOT_XB21_U4(b2_3, b1_3, wh3l, wl3l, wh3h, wl3h)
-    #undef LSI4_DOT_XB21_U4
-
-    if (hb0 && valid_w && !skip) {
-        #define LSI4_DOT_XB0_U4(B0V, WHL, WLL, WHH, WLH) \
-        { \
-            uint x0l = (half16 == 0u) ? (B0V).x : (B0V).z; \
-            uint x0h = (half16 == 0u) ? (B0V).y : (B0V).w; \
-            d_h0_l1 = vk_dot4_su_i32(WHL, x0l, d_h0_l1); \
-            d_h0_l1 = vk_dot4_su_i32(WHH, x0h, d_h0_l1); \
-            d_l0    = vk_dot4_uu_i32(WLL, x0l, d_l0); \
-            d_l0    = vk_dot4_uu_i32(WLH, x0h, d_l0); \
+    [[dont_unroll]] for (uint g4 = 0u; g4 < 4u; ++g4) {
+        uint whl = (g4 < 2u) ? ((g4 == 0u) ? wh0l : wh1l) : ((g4 == 2u) ? wh2l : wh3l);
+        uint wll = (g4 < 2u) ? ((g4 == 0u) ? wl0l : wl1l) : ((g4 == 2u) ? wl2l : wl3l);
+        uint whh = (g4 < 2u) ? ((g4 == 0u) ? wh0h : wh1h) : ((g4 == 2u) ? wh2h : wh3h);
+        uint wlh = (g4 < 2u) ? ((g4 == 0u) ? wl0h : wl1h) : ((g4 == 2u) ? wl2h : wl3h);
+        uvec4 b2v = x_slice_u4_buf.data[b2_u4 + g4];
+        uvec4 b1v = x_slice_u4_buf.data[b1_u4 + g4];
+        uint x2l = (half16 == 0u) ? b2v.x : b2v.z;
+        uint x2h = (half16 == 0u) ? b2v.y : b2v.w;
+        uint x1l = (half16 == 0u) ? b1v.x : b1v.z;
+        uint x1h = (half16 == 0u) ? b1v.y : b1v.w;
+        d_h2    = vk_dot4_ss_i32(whh, x2h, vk_dot4_ss_i32(whl, x2l, d_h2));
+        d_h1_l2 = vk_dot4_su_i32(whh, x1h, vk_dot4_su_i32(whl, x1l, d_h1_l2));
+        d_h1_l2 = vk_dot4_us_i32(wlh, x2h, vk_dot4_us_i32(wll, x2l, d_h1_l2));
+        d_h0_l1 = vk_dot4_uu_i32(wlh, x1h, vk_dot4_uu_i32(wll, x1l, d_h0_l1));
+        if (hb0) {
+            uvec4 b0v = x_slice_u4_buf.data[b0_u4 + g4];
+            uint x0l = (half16 == 0u) ? b0v.x : b0v.z;
+            uint x0h = (half16 == 0u) ? b0v.y : b0v.w;
+            d_h0_l1 = vk_dot4_su_i32(whh, x0h, vk_dot4_su_i32(whl, x0l, d_h0_l1));
+            d_l0    = vk_dot4_uu_i32(wlh, x0h, vk_dot4_uu_i32(wll, x0l, d_l0));
         }
-        LSI4_DOT_XB0_U4(b0_0, wh0l, wl0l, wh0h, wl0h)
-        LSI4_DOT_XB0_U4(b0_1, wh1l, wl1l, wh1h, wl1h)
-        LSI4_DOT_XB0_U4(b0_2, wh2l, wl2l, wh2h, wl2h)
-        LSI4_DOT_XB0_U4(b0_3, wh3l, wl3l, wh3h, wl3h)
-        #undef LSI4_DOT_XB0_U4
-    }
-
-    int p_h2 = 0, p_h1_l2 = 0, p_h0_l1 = 0, p_l0 = 0;
-    if (is_sg32 && gl_SubgroupSize >= 32u) {
-        p_h2    = subgroupShuffleXor(d_h2, 16u);
-        p_h1_l2 = subgroupShuffleXor(d_h1_l2, 16u);
-        p_h0_l1 = subgroupShuffleXor(d_h0_l1, 16u);
-        p_l0    = subgroupShuffleXor(d_l0, 16u);
-    } else {
-        if (half16 == 1u) {
-            s_hfold[k_split][0][r_loc] = uint(d_h2);
-            s_hfold[k_split][1][r_loc] = uint(d_h1_l2);
-            s_hfold[k_split][2][r_loc] = uint(d_h0_l1);
-            s_hfold[k_split][3][r_loc] = uint(d_l0);
-        }
-        barrier();
-        if (half16 == 0u) {
-            p_h2    = int(s_hfold[k_split][0][r_loc]);
-            p_h1_l2 = int(s_hfold[k_split][1][r_loc]);
-            p_h0_l1 = int(s_hfold[k_split][2][r_loc]);
-            p_l0    = int(s_hfold[k_split][3][r_loc]);
-        }
-        barrier();
-    }
-
-    out_sum64 = lsi4_i64_zero();
-    out_exp2 = 0;
-    if (half16 == 0u && valid_w && !skip) {
-        out_sum64 = combine_limbs_to_i64(
-            d_h2 + p_h2, d_h1_l2 + p_h1_l2, d_h0_l1 + p_h0_l1, d_l0 + p_l0, hb0
-        );
-        out_exp2 = int(et) + int(emax) - (hb0 ? 290 : 282);
     }
 }
 
 void main() {
     uint tile_m = gl_WorkGroupID.x;
-    uint tok_tile = gl_WorkGroupID.y * N_TILE;
-    uint eff_n = (tok_tile < pc.n_chunk) ? min(N_TILE, pc.n_chunk - tok_tile) : 0u;
-    if (eff_n == 0u || tile_m * 16u >= pc.M) {
+    uint chunk_tok_base = gl_WorkGroupID.y * N_TILE;
+    uint eff_n = (chunk_tok_base < pc.n_chunk) ? min(N_TILE, pc.n_chunk - chunk_tok_base) : 0u;
+    if (eff_n == 0u || tile_m * 16u >= pc.M || pc.K == 0u) {
         return;
     }
 
     uint lid = gl_LocalInvocationID.x;
-    uint k_split = lid >> 5u;
-    if (gl_SubgroupSize == 32u) {
-        k_split = subgroupBroadcastFirst(k_split);
+    if (lid < 16u) {
+        s_nf_row[lid] = 0u;
     }
+    barrier();
+
+    uint k_split = LSI4_VK_SPEC_IS_SG32 ? subgroupBroadcastFirst(lid >> 5u) : (lid >> 5u);
+    uint sg_base = LSI4_VK_SPEC_IS_SG32 ? 0u : (gl_SubgroupInvocationID & ~31u);
     uint lane32 = lid & 31u;
     uint r_loc = lane32 & 15u;
     uint half16 = lane32 >> 4u;
-    bool is_sg32 = (gl_SubgroupSize >= 32u) && ((gl_SubgroupSize & 31u) == 0u);
+    uint slot_base = k_split * SLOT_STRIDE_U32;
 
     uint num_b64 = (pc.K + 63u) >> 6u;
     uint bbase = LSI4_MC_HEADER_WORDS;
     uint p_off = mc_plan_buf.data[bbase + LSI4_MC_BKT_PLANE_OFF];
-    uint va_base_w = (p_off + mc_plan_buf.data[bbase + LSI4_MC_BKT_VA_REL_OFF]) >> 2u;
-    uint aux_base_w = (p_off + mc_plan_buf.data[bbase + LSI4_MC_BKT_AUX_REL_OFF]) >> 2u;
-    uint sc_base_w = (p_off + mc_plan_buf.data[bbase + LSI4_MC_BKT_SCALE_REL_OFF]) >> 2u;
-    uint tcount = (aux_base_w - va_base_w) / 192u;
-    uint mlo4_base_w = aux_base_w + tcount * 32u;
+    uint va_rel_off = mc_plan_buf.data[bbase + LSI4_MC_BKT_VA_REL_OFF];
+    uint aux_rel_off = mc_plan_buf.data[bbase + LSI4_MC_BKT_AUX_REL_OFF];
+    uint sc_rel_off = mc_plan_buf.data[bbase + LSI4_MC_BKT_SCALE_REL_OFF];
+    uint tcount = (aux_rel_off - va_rel_off) >> 10u;
+    uint va_base_b = p_off + va_rel_off;
+    uint va_base_w = va_base_b >> 2u;
+    bool va_u2_aligned = ((va_base_b & 7u) == 0u);
+    uint aux_base_w = (p_off + aux_rel_off) >> 2u;
+    uint sc_base_b = p_off + sc_rel_off;
+    uint total_rb_u16 = (tcount > 0u) ? planes_buf.data[aux_base_w + tcount] : 0u;
+    uint sec_b2_base_w = aux_base_w + ((tcount + 2u) & ~1u);
+    uint sec_b2_u16_base = sec_b2_base_w << 1u;
+    uint sec_b3_base_w = sec_b2_base_w + (((total_rb_u16 + 3u) & ~3u) >> 1u);
+    uint patch_pool_base_w = sec_b3_base_w + tcount * 2u;
 
     uint row = tile_m * 16u + r_loc;
     bool valid_row = (row < pc.M);
+    uint j_cnt = (eff_n + 1u) >> 1u;
     uint num_k_iters = (num_b64 + 7u) >> 3u;
 
-#if LSI4_VK_LOCAL_SIZE_X == 256
-    uint outer_passes = 1u;
-#else
-    uint outer_passes = (eff_n + 3u) >> 2u;
-#endif
+    // Each thread holds 4 StickyAccI64 accumulators (`j = 0..3`, `tok = j * 2 + half16` -> `0..7`).
+    StickyAccI64 a0 = sticky_acc_i64_zero();
+    StickyAccI64 a1 = sticky_acc_i64_zero();
+    StickyAccI64 a2 = sticky_acc_i64_zero();
+    StickyAccI64 a3 = sticky_acc_i64_zero();
+    uint dirty_mask = 0u;
+    uint nf_pack8 = 0u;
 
-    [[dont_unroll]] for (uint op = 0u; op < outer_passes; ++op) {
-        if (op > 0u) {
-            barrier();
-        }
-        uint tok_pass_base = tok_tile + op * PASS_TOKENS;
-        uint pass_n = min(PASS_TOKENS, eff_n - op * PASS_TOKENS);
+    [[dont_unroll]] for (uint sp = 0u; sp < KW_PER_SLOT; ++sp) {
+        uint kw = k_split * KW_PER_SLOT + sp;
 
-        [[dont_unroll]] for (uint sp = 0u; sp < SLOT_PASSES; ++sp) {
-            uint kw = k_split + sp * 4u;
-            StickyAccI64 a0 = sticky_acc_i64_zero();
-            StickyAccI64 a1 = sticky_acc_i64_zero();
-            StickyAccI64 a2 = sticky_acc_i64_zero();
-            StickyAccI64 a3 = sticky_acc_i64_zero();
-#if LSI4_VK_LOCAL_SIZE_X == 256
-            StickyAccI64 a4 = sticky_acc_i64_zero();
-            StickyAccI64 a5 = sticky_acc_i64_zero();
-            StickyAccI64 a6 = sticky_acc_i64_zero();
-            StickyAccI64 a7 = sticky_acc_i64_zero();
-#endif
-            uint dirty_mask = 0u;
+        [[dont_unroll]] for (uint ki = 0u; ki < num_k_iters; ++ki) {
+            uint blk64 = ki * 8u + kw;
+            bool active_blk = (blk64 < num_b64);
+            uint blk_c = active_blk ? blk64 : 0u;
+            uint tid = tile_m * num_b64 + blk_c;
+            uint blk_u4 = blk_c * pc.n_chunk * 13u;
 
-            [[dont_unroll]] for (uint ki = 0u; ki < num_k_iters; ++ki) {
-                uint blk64 = ki * 8u + kw;
-                bool active_blk = (blk64 < num_b64);
-                uint tid = (active_blk && valid_row) ? (tile_m * num_b64 + blk64) : 0u;
-                uint va_u2 = (va_base_w >> 1u) + tid * 96u + lane32;
-                uint ml_u2 = (mlo4_base_w >> 1u) + tid * 64u + lane32;
+            uint valid_tok_mask8 = 0u;
+            uint hb0_tok_mask8   = 0u;
+            uint tail_tok_mask8  = 0u;
+            uint inx_tok_mask8   = 0u;
+            uvec4 aux_lane = uvec4(0u);
 
-                // Single 7-load GDDR6 clause (`0` `et != 0` branch before unpack -> `0` `nir_opt_sink`
-                // load serialization, `VGPRs <= 96`, `LDS = 6,144 B` -> 16/16 SIMD & 64/64 WGP waves).
-                uvec2 v_sm01 = planes_u2_buf.data[va_u2 + 0u];
-                uvec2 v_sm23 = planes_u2_buf.data[va_u2 + 32u];
-                uvec2 v_dh   = planes_u2_buf.data[va_u2 + 64u];
-                uint  db0    = planes_buf.data[aux_base_w + tid * 32u + lane32];
-                uvec2 v_ml01 = planes_u2_buf.data[ml_u2 + 0u];
-                uvec2 v_ml23 = planes_u2_buf.data[ml_u2 + 32u];
-                uint  sc_raw = planes_buf.data[sc_base_w + tid * 4u + (r_loc >> 2u)];
+            if (FAST_SG32) {
+                if (active_blk && lane32 < eff_n) {
+                    aux_lane = x_slice_u4_buf.data[blk_u4 + pc.n_chunk * 12u + chunk_tok_base + lane32];
+                }
+                uint meta_l = aux_lane.x;
+                bool is_inx = active_blk && (lane32 < eff_n) && ((meta_l & LSI4_PEEL_META_INX) != 0u);
+                bool is_val = active_blk && (lane32 < eff_n) && (meta_l != 0u) && !is_inx;
+                bool is_hb0 = is_val && ((meta_l & LSI4_PEEL_META_HB0) != 0u);
+                bool is_tail = is_val && ((meta_l & LSI4_PEEL_META_ACT_TAIL) != 0u);
+                valid_tok_mask8 = reduce_or_slot32(is_val  ? (1u << lane32) : 0u);
+                hb0_tok_mask8   = reduce_or_slot32(is_hb0  ? (1u << lane32) : 0u);
+                tail_tok_mask8  = reduce_or_slot32(is_tail ? (1u << lane32) : 0u);
+                inx_tok_mask8   = reduce_or_slot32(is_inx  ? (1u << lane32) : 0u);
+            } else {
+                if (lid == 0u) {
+                    s_wg_sparse_any = 0u;
+                }
+                if (lane32 == 0u) {
+                    uint vm = 0u, hm = 0u, tm = 0u, im = 0u;
+                    if (active_blk) {
+                        [[dont_unroll]] for (uint t = 0u; t < eff_n; ++t) {
+                            uvec4 av = x_slice_u4_buf.data[blk_u4 + pc.n_chunk * 12u + chunk_tok_base + t];
+                            s_lds[slot_base + 256u + t * 2u + 0u] = av.y;
+                            s_lds[slot_base + 256u + t * 2u + 1u] = av.z;
+                            uint ml = av.x;
+                            if ((ml & LSI4_PEEL_META_INX) != 0u) {
+                                im |= (1u << t);
+                            } else if (ml != 0u) {
+                                vm |= (1u << t);
+                                if ((ml & LSI4_PEEL_META_HB0) != 0u) hm |= (1u << t);
+                                if ((ml & LSI4_PEEL_META_ACT_TAIL) != 0u) tm |= (1u << t);
+                            }
+                        }
+                    }
+                    s_lds[slot_base + 272u] = vm;
+                    s_lds[slot_base + 273u] = hm;
+                    s_lds[slot_base + 274u] = tm;
+                    s_lds[slot_base + 275u] = im;
+                }
+                barrier();
+                valid_tok_mask8 = s_lds[slot_base + 272u];
+                hb0_tok_mask8   = s_lds[slot_base + 273u];
+                tail_tok_mask8  = s_lds[slot_base + 274u];
+                inx_tok_mask8   = s_lds[slot_base + 275u];
+            }
 
-                uint et = (sc_raw >> ((r_loc & 3u) << 3u)) & 0xFFu;
-                bool valid_w = active_blk && valid_row && (et != 0u);
+            bool blk_need_work = active_blk && ((valid_tok_mask8 | inx_tok_mask8) != 0u);
+            uvec2 p0 = uvec2(0u), p1 = uvec2(0u), p2 = uvec2(0u), p3 = uvec2(0u);
+            uint rb_u16_tile_off = 0u;
+            uint ck_rel_w = 0u;
+            uint lane_mask32 = 0u;
+            uint et = 0u;
+            if (blk_need_work) {
+                uint tile_va_w = va_base_w + tid * 256u;
+                if (va_u2_aligned) {
+                    uint u2b = (tile_va_w >> 1u) + lane32;
+                    p0 = planes_u2_buf.data[u2b +  0u];
+                    p1 = planes_u2_buf.data[u2b + 32u];
+                    p2 = planes_u2_buf.data[u2b + 64u];
+                    p3 = planes_u2_buf.data[u2b + 96u];
+                } else {
+                    uint wb = tile_va_w + lane32 * 2u;
+                    p0 = uvec2(planes_buf.data[wb +   0u], planes_buf.data[wb +   1u]);
+                    p1 = uvec2(planes_buf.data[wb +  64u], planes_buf.data[wb +  65u]);
+                    p2 = uvec2(planes_buf.data[wb + 128u], planes_buf.data[wb + 129u]);
+                    p3 = uvec2(planes_buf.data[wb + 192u], planes_buf.data[wb + 193u]);
+                }
+                rb_u16_tile_off = planes_buf.data[aux_base_w + tid];
+                ck_rel_w        = planes_buf.data[sec_b3_base_w + tid * 2u + 0u];
+                lane_mask32     = planes_buf.data[sec_b3_base_w + tid * 2u + 1u];
+                if (valid_row) {
+                    et = LSI4_LOAD_BYTE_UNCHECKED(planes_buf.data, sc_base_b + tid * 16u + r_loc);
+                }
+            }
 
-                uint wh0l, wl0l, wh0h, wl0h, wh1l, wl1l, wh1h, wl1h;
-                uint wh2l, wl2l, wh2h, wl2h, wh3l, wl3l, wh3h, wl3h;
-                unpack_sub31_tile_weights_32col(
-                    v_sm01, v_sm23, v_ml01, v_ml23, v_dh, db0,
-                    wh0l, wl0l, wh0h, wl0h, wh1l, wl1l, wh1h, wl1h,
-                    wh2l, wl2l, wh2h, wl2h, wh3l, wl3l, wh3h, wl3h
-                );
+            bool valid_w = blk_need_work && valid_row && (et != 0u);
+            bool lane_has_patch = blk_need_work && valid_row && (((lane_mask32 >> lane32) & 1u) != 0u);
+            uint hw = blk_need_work ? ((lane32_total_bits_loop(p0, p1, p2, p3) + 15u) >> 4u) : 0u;
+            uint excl_hw = 0u;
+            if (FAST_SG32) {
+                excl_hw = scan_excl_32_fast(hw, sg_base, lane32);
+            } else {
+                s_lds[slot_base + lane32] = hw;
+                bool slot_sparse = blk_need_work && (lane_mask32 != 0u || tail_tok_mask8 != 0u || inx_tok_mask8 != 0u);
+                if (lane32 == 0u && slot_sparse) {
+                    atomicOr(s_wg_sparse_any, 1u);
+                }
+                barrier();
+                [[dont_unroll]] for (uint l = 0u; l < lane32; ++l) {
+                    excl_hw += s_lds[slot_base + l];
+                }
+                barrier();
+            }
 
-                [[dont_unroll]] for (uint t = 0u; t < pass_n; ++t) {
-                    Lsi4I64 t_sum64;
-                    int t_exp2;
-                    eval_dense_tok_term(
-                        tok_pass_base + t, pc.n_chunk, num_b64, blk64, active_blk, valid_w, et,
-                        k_split, half16, r_loc, is_sg32,
+            uint wh0l = 0u, wl0l = 0u, wh0h = 0u, wl0h = 0u;
+            uint wh1l = 0u, wl1l = 0u, wh1h = 0u, wl1h = 0u;
+            uint wh2l = 0u, wl2l = 0u, wh2h = 0u, wl2h = 0u;
+            uint wh3l = 0u, wl3l = 0u, wh3h = 0u, wl3h = 0u;
+            if (valid_w) {
+                uint base_u16 = sec_b2_u16_base + rb_u16_tile_off + excl_hw;
+                uint bit_pos = 0u;
+                uint cur_w_idx = 0xFFFFFFFFu;
+                uint cur_w0 = 0u;
+                [[dont_unroll]] for (uint w8 = 0u; w8 < 8u; ++w8) {
+                    uint g4 = w8 >> 1u;
+                    uvec2 pg = (g4 < 2u) ? ((g4 == 0u) ? p0 : p1) : ((g4 == 2u) ? p2 : p3);
+                    uint qa_w = ((w8 & 1u) == 0u) ? pg.x : pg.y;
+                    uint wh_w = 0u, wl_w = 0u;
+                    unpack_sub31_word4_stream(qa_w, base_u16, bit_pos, cur_w_idx, cur_w0, wh_w, wl_w);
+                    if (w8 == 0u)      { wh0l = wh_w; wl0l = wl_w; }
+                    else if (w8 == 1u) { wh0h = wh_w; wl0h = wl_w; }
+                    else if (w8 == 2u) { wh1l = wh_w; wl1l = wl_w; }
+                    else if (w8 == 3u) { wh1h = wh_w; wl1h = wl_w; }
+                    else if (w8 == 4u) { wh2l = wh_w; wl2l = wl_w; }
+                    else if (w8 == 5u) { wh2h = wh_w; wl2h = wl_w; }
+                    else if (w8 == 6u) { wh3l = wh_w; wl3l = wl_w; }
+                    else               { wh3h = wh_w; wl3h = wl_w; }
+                }
+            }
+
+            bool slot_has_sparse = blk_need_work && (lane_mask32 != 0u || tail_tok_mask8 != 0u || inx_tok_mask8 != 0u);
+            bool run_sparse_block = FAST_SG32
+                ? (LSI4_VK_SPEC_IS_SG32 ? slot_has_sparse : (subgroupBallot(slot_has_sparse) != uvec4(0u)))
+                : (s_wg_sparse_any != 0u);
+
+            // Dense two-limb INT8/UINT8 x BFP24 dot FIRST across `j = 0 .. j_cnt - 1` (`1` call site to
+            // `eval_one_tok_half_limbs` and `1` call site to `merge_exact_blk_into_sticky_i64`; `dirty_mask` stays `0`
+            // on dense blocks, `0` barriers when `LSI4_VK_SPEC_SUBGROUP_SIZE >= 32u`).
+            [[dont_unroll]] for (uint j = 0u; j < j_cnt; ++j) {
+                uint t_e = j * 2u;
+                uint t_o = t_e + 1u;
+                bool ok_e = blk_need_work && (((valid_tok_mask8 >> t_e) & 1u) != 0u);
+                bool ok_o = blk_need_work && (t_o < eff_n) && (((valid_tok_mask8 >> t_o) & 1u) != 0u);
+                if (LSI4_VK_SPEC_IS_SG32 && !ok_e && !ok_o) {
+                    continue;
+                }
+
+                bool hb0_e = ((hb0_tok_mask8 >> t_e) & 1u) != 0u;
+                bool hb0_o = ((hb0_tok_mask8 >> t_o) & 1u) != 0u;
+                int d2_e = 0, d1_e = 0, d0_e = 0, dl_e = 0;
+                int d2_o = 0, d1_o = 0, d0_o = 0, dl_o = 0;
+                [[dont_unroll]] for (uint eo = 0u; eo < 2u; ++eo) {
+                    int d2_cur, d1_cur, d0_cur, dl_cur;
+                    eval_one_tok_half_limbs(
+                        chunk_tok_base + ((eo == 0u) ? t_e : min(t_o, eff_n - 1u)),
+                        pc.n_chunk,
+                        blk_u4,
+                        (eo == 0u) ? ok_e : ok_o,
+                        (eo == 0u) ? hb0_e : hb0_o,
+                        valid_w,
+                        half16,
                         wh0l, wl0l, wh0h, wl0h, wh1l, wl1l, wh1h, wl1h,
                         wh2l, wl2l, wh2h, wl2h, wh3l, wl3l, wh3h, wl3h,
-                        t_sum64, t_exp2
+                        d2_cur, d1_cur, d0_cur, dl_cur
                     );
-                    uint t_bit = 1u << t;
-                    bool fast_ok = true;
-                    if (t == 0u)      { if (half16 == 0u) fast_ok = try_fast_blk_accum_i64(a0, dirty_mask, t_bit, t_sum64, t_exp2); }
-                    else if (t == 1u) { if (half16 == 0u) fast_ok = try_fast_blk_accum_i64(a1, dirty_mask, t_bit, t_sum64, t_exp2); }
-                    else if (t == 2u) { if (half16 == 0u) fast_ok = try_fast_blk_accum_i64(a2, dirty_mask, t_bit, t_sum64, t_exp2); }
-#if LSI4_VK_LOCAL_SIZE_X == 256
-                    else if (t == 3u) { if (half16 == 0u) fast_ok = try_fast_blk_accum_i64(a3, dirty_mask, t_bit, t_sum64, t_exp2); }
-                    else if (t == 4u) { if (half16 == 0u) fast_ok = try_fast_blk_accum_i64(a4, dirty_mask, t_bit, t_sum64, t_exp2); }
-                    else if (t == 5u) { if (half16 == 0u) fast_ok = try_fast_blk_accum_i64(a5, dirty_mask, t_bit, t_sum64, t_exp2); }
-                    else if (t == 6u) { if (half16 == 0u) fast_ok = try_fast_blk_accum_i64(a6, dirty_mask, t_bit, t_sum64, t_exp2); }
-                    else              { if (half16 == 0u) fast_ok = try_fast_blk_accum_i64(a7, dirty_mask, t_bit, t_sum64, t_exp2); }
-#else
-                    else              { if (half16 == 0u) fast_ok = try_fast_blk_accum_i64(a3, dirty_mask, t_bit, t_sum64, t_exp2); }
-#endif
-                    if (!fast_ok) {
-#if LSI4_VK_LOCAL_SIZE_X == 256
-                        StickyAccI64 cur = (t < 4u)
-                            ? ((t < 2u) ? ((t == 0u) ? a0 : a1) : ((t == 2u) ? a2 : a3))
-                            : ((t < 6u) ? ((t == 4u) ? a4 : a5) : ((t == 6u) ? a6 : a7));
-#else
-                        StickyAccI64 cur = (t < 2u) ? ((t == 0u) ? a0 : a1) : ((t == 2u) ? a2 : a3);
-#endif
-                        merge_exact_blk_into_sticky_i64(cur, dirty_mask, t_bit, t_sum64, t_exp2);
-                        if (t == 0u)      { a0 = cur; }
-                        else if (t == 1u) { a1 = cur; }
-                        else if (t == 2u) { a2 = cur; }
-#if LSI4_VK_LOCAL_SIZE_X == 256
-                        else if (t == 3u) { a3 = cur; }
-                        else if (t == 4u) { a4 = cur; }
-                        else if (t == 5u) { a5 = cur; }
-                        else if (t == 6u) { a6 = cur; }
-                        else              { a7 = cur; }
-#else
-                        else              { a3 = cur; }
-#endif
+                    if (eo == 0u) {
+                        d2_e = d2_cur; d1_e = d1_cur; d0_e = d0_cur; dl_e = dl_cur;
+                    } else {
+                        d2_o = d2_cur; d1_o = d1_cur; d0_o = d0_cur; dl_o = dl_cur;
                     }
                 }
-            }
 
-#if LSI4_VK_LOCAL_SIZE_X == 256
-            uint num_red = (pass_n + 3u) >> 2u;
-            [[dont_unroll]] for (uint rp = 0u; rp < num_red; ++rp) {
-                if (rp > 0u) {
+                int tot_2, tot_1, tot_0, tot_l;
+                if (LSI4_VK_SPEC_SUBGROUP_SIZE >= 32u) {
+                    int s2 = subgroupShuffleXor((half16 == 0u) ? d2_o : d2_e, 16u);
+                    int s1 = subgroupShuffleXor((half16 == 0u) ? d1_o : d1_e, 16u);
+                    int s0 = subgroupShuffleXor((half16 == 0u) ? d0_o : d0_e, 16u);
+                    int sl = subgroupShuffleXor((half16 == 0u) ? dl_o : dl_e, 16u);
+                    tot_2 = ((half16 == 0u) ? d2_e : d2_o) + s2;
+                    tot_1 = ((half16 == 0u) ? d1_e : d1_o) + s1;
+                    tot_0 = ((half16 == 0u) ? d0_e : d0_o) + s0;
+                    tot_l = ((half16 == 0u) ? dl_e : dl_o) + sl;
+                } else {
+                    uint f_base = slot_base + half16 * 64u + r_loc * 4u;
+                    s_lds[f_base + 0u] = uint((half16 == 0u) ? d2_o : d2_e);
+                    s_lds[f_base + 1u] = uint((half16 == 0u) ? d1_o : d1_e);
+                    s_lds[f_base + 2u] = uint((half16 == 0u) ? d0_o : d0_e);
+                    s_lds[f_base + 3u] = uint((half16 == 0u) ? dl_o : dl_e);
+                    barrier();
+                    uint p_base = slot_base + (1u - half16) * 64u + r_loc * 4u;
+                    tot_2 = ((half16 == 0u) ? d2_e : d2_o) + int(s_lds[p_base + 0u]);
+                    tot_1 = ((half16 == 0u) ? d1_e : d1_o) + int(s_lds[p_base + 1u]);
+                    tot_0 = ((half16 == 0u) ? d0_e : d0_o) + int(s_lds[p_base + 2u]);
+                    tot_l = ((half16 == 0u) ? dl_e : dl_o) + int(s_lds[p_base + 3u]);
                     barrier();
                 }
-                uint r_base = rp * 4u;
-                uint sub_n = min(4u, pass_n - r_base);
-                if (half16 == 0u) {
-                    [[dont_unroll]] for (uint ts = 0u; ts < sub_n; ++ts) {
-                        uint t = r_base + ts;
-                        StickyAccI64 cur = (t < 4u)
-                            ? ((t < 2u) ? ((t == 0u) ? a0 : a1) : ((t == 2u) ? a2 : a3))
-                            : ((t < 6u) ? ((t == 4u) ? a4 : a5) : ((t == 6u) ? a6 : a7));
-                        if ((dirty_mask & (1u << t)) == 0u) {
-                            cur = sticky_acc_i64_canonicalize(cur);
-                        }
-                        uvec2 au = lsi4_i64_to_uvec2(cur.acc);
-                        s_acc_lo[ts][kw][r_loc] = au.x;
-                        s_acc_hi[ts][kw][r_loc] = au.y;
-                        s_acc_exp[ts][kw][r_loc] = cur.exp2;
-                    }
-                }
-                barrier();
 
-                if (lid < sub_n * 32u) {
-                    uint tr = lid >> 1u;
-                    uint pair = lid & 1u;
-                    uint ts = tr >> 4u;
-                    uint r = tr & 15u;
-                    if ((tile_m * 16u + r) < pc.M) {
-                        [[dont_unroll]] for (uint sub = 0u; sub < 2u; ++sub) {
-                            uint idx = (pair * 2u + sub) * 2u;
-                            StickyAccI64 lhs = StickyAccI64(lsi4_i64_from_uvec2(uvec2(s_acc_lo[ts][idx][r], s_acc_hi[ts][idx][r])), s_acc_exp[ts][idx][r]);
-                            StickyAccI64 rhs = StickyAccI64(lsi4_i64_from_uvec2(uvec2(s_acc_lo[ts][idx + 1u][r], s_acc_hi[ts][idx + 1u][r])), s_acc_exp[ts][idx + 1u][r]);
-                            StickyAccI64 m = lsi4_i64_is_zero(rhs.acc) ? lhs : (lsi4_i64_is_zero(lhs.acc) ? rhs : sticky_acc_i64_merge(lhs, rhs));
-                            uvec2 mu = lsi4_i64_to_uvec2(m.acc);
-                            s_acc_lo[ts][idx][r] = mu.x;
-                            s_acc_hi[ts][idx][r] = mu.y;
-                            s_acc_exp[ts][idx][r] = m.exp2;
-                        }
-                        uint idx2 = pair * 4u;
-                        StickyAccI64 l2 = StickyAccI64(lsi4_i64_from_uvec2(uvec2(s_acc_lo[ts][idx2][r], s_acc_hi[ts][idx2][r])), s_acc_exp[ts][idx2][r]);
-                        StickyAccI64 r2 = StickyAccI64(lsi4_i64_from_uvec2(uvec2(s_acc_lo[ts][idx2 + 2u][r], s_acc_hi[ts][idx2 + 2u][r])), s_acc_exp[ts][idx2 + 2u][r]);
-                        StickyAccI64 m2 = lsi4_i64_is_zero(r2.acc) ? l2 : (lsi4_i64_is_zero(l2.acc) ? r2 : sticky_acc_i64_merge(l2, r2));
-                        uvec2 mu2 = lsi4_i64_to_uvec2(m2.acc);
-                        s_acc_lo[ts][idx2][r] = mu2.x;
-                        s_acc_hi[ts][idx2][r] = mu2.y;
-                        s_acc_exp[ts][idx2][r] = m2.exp2;
-                    }
-                }
-                barrier();
-
-                if (lid < sub_n * 16u) {
-                    uint ts = lid >> 4u;
-                    uint r = lid & 15u;
-                    uint out_row = tile_m * 16u + r;
-                    if (out_row < pc.M) {
-                        StickyAccI64 lhs = StickyAccI64(lsi4_i64_from_uvec2(uvec2(s_acc_lo[ts][0][r], s_acc_hi[ts][0][r])), s_acc_exp[ts][0][r]);
-                        StickyAccI64 rhs = StickyAccI64(lsi4_i64_from_uvec2(uvec2(s_acc_lo[ts][4][r], s_acc_hi[ts][4][r])), s_acc_exp[ts][4][r]);
-                        StickyAccI64 tot = lsi4_i64_is_zero(rhs.acc) ? lhs : (lsi4_i64_is_zero(lhs.acc) ? rhs : sticky_acc_i64_merge(lhs, rhs));
-                        uvec2 au = lsi4_i64_to_uvec2(tot.acc);
-                        acc_i64_buf.data[(tok_pass_base + r_base + ts) * pc.M + out_row] = uvec4(au.x, au.y, uint(tot.exp2), 0u);
-                    }
+                uint tok_j = t_e + half16;
+                uint emax_sg = FAST_SG32
+                    ? subgroupShuffle(aux_lane.x & LSI4_PEEL_META_EMAX_MASK, sg_base + min(tok_j, eff_n - 1u))
+                    : 0u;
+                bool ok_j = (half16 == 0u) ? ok_e : ok_o;
+                bool hb0_j = (half16 == 0u) ? hb0_e : hb0_o;
+                if (valid_w && ok_j) {
+                    uint emax_j = FAST_SG32
+                        ? emax_sg
+                        : (x_slice_u4_buf.data[blk_u4 + pc.n_chunk * 12u + chunk_tok_base + tok_j].x & LSI4_PEEL_META_EMAX_MASK);
+                    Lsi4I64 sum64 = combine_limbs_to_i64(tot_2, tot_1, tot_0, tot_l, hb0_j);
+                    int blk_exp = int(et) + int(emax_j) - (hb0_j ? 290 : 282);
+                    uint j_bit = 1u << j;
+                    StickyAccI64 cur = (j < 2u) ? ((j == 0u) ? a0 : a1) : ((j == 2u) ? a2 : a3);
+                    merge_exact_blk_into_sticky_i64(cur, dirty_mask, j_bit, sum64, blk_exp);
+                    if (j == 0u)      a0 = cur;
+                    else if (j == 1u) a1 = cur;
+                    else if (j == 2u) a2 = cur;
+                    else              a3 = cur;
                 }
             }
-#else
-            if (half16 == 0u) {
-                [[dont_unroll]] for (uint ts = 0u; ts < pass_n; ++ts) {
-                    StickyAccI64 cur = (ts < 2u) ? ((ts == 0u) ? a0 : a1) : ((ts == 2u) ? a2 : a3);
-                    if ((dirty_mask & (1u << ts)) == 0u) {
+
+            // Inline Section B4 Escape Pool + `ACT_TAIL` + `INX` AFTER dense evaluation (`0` execution on pure dense blocks).
+            if (run_sparse_block) {
+                uint ck_base = patch_pool_base_w + ck_rel_w;
+                uint pw_lane = 0u;
+                uint ew0_lane = 0u;
+                uint extra_rel_w = 0u;
+                uint cnt_m1 = 0u;
+                if (slot_has_sparse && lane_has_patch) {
+                    uint rank = uint(bitCount(lane_mask32 & ((1u << lane32) - 1u)));
+                    pw_lane = planes_buf.data[ck_base + rank];
+                    if ((pw_lane & 0x80000000u) != 0u) {
+                        extra_rel_w = (pw_lane >> 21u) & 0x3FFu;
+                        ew0_lane = planes_buf.data[ck_base + extra_rel_w];
+                        cnt_m1 = (ew0_lane >> 21u) & 31u;
+                    }
+                }
+
+                if (slot_has_sparse) {
+                    [[dont_unroll]] for (uint t = 0u; t < eff_n; ++t) {
+                        uint tok_global = pc.tok_off + chunk_tok_base + t;
+                        s_lds[slot_base + t * 32u + lane32] =
+                            load_x_bf16_pair_clamped(tok_global, blk_c, lane32, pc.K);
+                    }
+                }
+                if (FAST_SG32) {
+                    uint src_tok = sg_base + (lane32 >> 1u);
+                    uint t_lo = subgroupShuffle(aux_lane.y, src_tok);
+                    uint t_hi = subgroupShuffle(aux_lane.z, src_tok);
+                    if (slot_has_sparse && lane32 < 16u) {
+                        s_lds[slot_base + 256u + lane32] = ((lane32 & 1u) == 0u) ? t_lo : t_hi;
+                    }
+                    subgroupMemoryBarrierShared();
+                    subgroupBarrier();
+                } else {
+                    barrier();
+                }
+
+                [[dont_unroll]] for (uint t = 0u; t < eff_n; ++t) {
+                    StickyAccI64 sp_half = sticky_acc_i64_zero();
+                    uint sp_dirty = 0u;
+                    uint sp_nf = 0u;
+
+                    if (slot_has_sparse && valid_row) {
+                        bool tok_is_inx  = ((inx_tok_mask8   >> t) & 1u) != 0u;
+                        bool tok_is_val  = ((valid_tok_mask8 >> t) & 1u) != 0u;
+                        bool tok_is_tail = ((tail_tok_mask8  >> t) & 1u) != 0u;
+                        uint patch_b_mask32 = 0u;
+                        uint x_row_lds = slot_base + t * 32u;
+
+                        uint total_p = (lane_has_patch && (tok_is_val || tok_is_inx))
+                            ? (((pw_lane & 0x80000000u) != 0u) ? (1u + max(cnt_m1, 1u)) : 1u)
+                            : 0u;
+                        uint col_mask = tok_is_inx
+                            ? (~patch_b_mask32)
+                            : 0u;
+                        [[dont_unroll]] for (uint pi = 0u; pi < total_p; ++pi) {
+                            uint entry = (pi == 0u)
+                                ? pw_lane
+                                : ((pi == 1u) ? ew0_lane : planes_buf.data[ck_base + extra_rel_w + (pi - 1u)]);
+                            uint bi = entry & 31u;
+                            uint rawi = (entry >> 5u) & 0xFFFFu;
+                            patch_b_mask32 |= (1u << bi);
+                            uint coli = ((bi >> 3u) << 4u) | (half16 << 3u) | (bi & 7u);
+                            if (blk_c * 64u + coli < pc.K) {
+                                uint xi = (s_lds[x_row_lds + (coli >> 1u)] >> ((bi & 1u) << 4u)) & 0xFFFFu;
+                                accum_bf16_small_prod_exact_i64(rawi, xi, tok_is_inx, 1u, sp_half, sp_dirty, sp_nf);
+                            }
+                        }
+
+                        col_mask = tok_is_inx
+                            ? (~patch_b_mask32)
+                            : ((valid_w && tok_is_tail) ? s_lds[slot_base + 256u + t * 2u + half16] : 0u);
+                        [[dont_unroll]] while (col_mask != 0u) {
+                            uint b5 = uint(findLSB(col_mask));
+                            col_mask &= (col_mask - 1u);
+                            uint col_b = ((b5 >> 3u) << 4u) | (half16 << 3u) | (b5 & 7u);
+                            if (blk_c * 64u + col_b < pc.K) {
+                                int z = valid_w
+                                    ? sub31_extract_zdense_from_two_limb(
+                                        b5,
+                                        wh0l, wl0l, wh0h, wl0h,
+                                        wh1l, wl1l, wh1h, wl1h,
+                                        wh2l, wl2l, wh2h, wl2h,
+                                        wh3l, wl3l, wh3h, wl3h
+                                    )
+                                    : 0;
+                                uint w16 = decode_sub31_zdense_to_raw16(et, z);
+                                uint x16 = (s_lds[x_row_lds + (col_b >> 1u)] >> ((b5 & 1u) << 4u)) & 0xFFFFu;
+                                accum_bf16_small_prod_exact_i64(w16, x16, tok_is_inx, 1u, sp_half, sp_dirty, sp_nf);
+                            }
+                        }
+
+                        if (sp_dirty == 0u) {
+                            sp_half = sticky_acc_i64_canonicalize(sp_half);
+                        }
+                    }
+
+                    uint owner_half = t & 1u;
+                    StickyAccI64 partner_acc = sticky_acc_i64_zero();
+                    uint partner_nf2 = 0u;
+                    uint my_nf2 = nf_bits_to_code2(sp_nf);
+
+                    if (LSI4_VK_SPEC_SUBGROUP_SIZE >= 32u) {
+                        uvec2 su = lsi4_i64_to_uvec2(sp_half.acc);
+                        uint plo = subgroupShuffleXor(su.x, 16u);
+                        uint phi = subgroupShuffleXor(su.y, 16u);
+                        int pex  = subgroupShuffleXor(sp_half.exp2, 16u);
+                        partner_nf2 = subgroupShuffleXor(my_nf2, 16u);
+                        partner_acc = StickyAccI64(lsi4_i64_from_uvec2(uvec2(plo, phi)), pex);
+                    } else {
+                        uvec2 su = lsi4_i64_to_uvec2(sp_half.acc);
+                        if (half16 != owner_half) {
+                            uint f_base = slot_base + 276u + r_loc * 4u;
+                            s_lds[f_base + 0u] = su.x;
+                            s_lds[f_base + 1u] = su.y;
+                            s_lds[f_base + 2u] = uint(sp_half.exp2);
+                            s_lds[f_base + 3u] = my_nf2;
+                        }
+                        barrier();
+                        if (half16 == owner_half) {
+                            uint f_base = slot_base + 276u + r_loc * 4u;
+                            partner_acc = StickyAccI64(
+                                lsi4_i64_from_uvec2(uvec2(s_lds[f_base + 0u], s_lds[f_base + 1u])),
+                                int(s_lds[f_base + 2u])
+                            );
+                            partner_nf2 = s_lds[f_base + 3u];
+                        }
+                        barrier();
+                    }
+
+                    if (slot_has_sparse && valid_row && half16 == owner_half) {
+                        uint tot_nf2 = my_nf2 | partner_nf2;
+                        if (tot_nf2 != 0u) {
+                            nf_pack8 |= (tot_nf2 << (t * 2u));
+                        }
+                        uint j = t >> 1u;
+                        uint j_bit = 1u << j;
+                        StickyAccI64 cur = (j < 2u) ? ((j == 0u) ? a0 : a1) : ((j == 2u) ? a2 : a3);
+                        StickyAccI64 sp_tot = sp_half;
+                        [[dont_unroll]] for (uint ms = 0u; ms < 2u; ++ms) {
+                            if (ms == 1u) {
+                                if (lsi4_i64_is_zero(sp_tot.acc)) break;
+                                if ((dirty_mask & j_bit) == 0u) {
+                                    cur = sticky_acc_i64_canonicalize(cur);
+                                }
+                                dirty_mask |= j_bit;
+                            }
+                            StickyAccI64 lhs_m = (ms == 0u) ? sp_half : cur;
+                            StickyAccI64 rhs_m = (ms == 0u) ? partner_acc : sp_tot;
+                            StickyAccI64 res_m = merge_sticky_pair_or_zero(lhs_m, rhs_m);
+                            if (ms == 0u) sp_tot = res_m; else cur = res_m;
+                        }
+                        if (j == 0u)      a0 = cur;
+                        else if (j == 1u) a1 = cur;
+                        else if (j == 2u) a2 = cur;
+                        else              a3 = cur;
+                    }
+                }
+                if (FAST_SG32) {
+                    subgroupMemoryBarrierShared();
+                    subgroupBarrier();
+                } else {
+                    barrier();
+                }
+            }
+        }
+    }
+
+    // Merge 2-bit non-finite lattice into `s_nf_row` (`a0..a3` canonicalized on-the-fly during staging).
+    if (valid_row && nf_pack8 != 0u) {
+        atomicOr(s_nf_row[r_loc], nf_pack8);
+    }
+    barrier();
+
+    // Single-barrier pairwise tree reduction across `K_SPLITS` in 4-token passes (`<= 512` slots = `1,536 u32 <= 2,720 u32`) + RNE output.
+    uint out_dt = (pc.dtypes_packed >> 8u) & 0xFFu;
+    uint bias_dt = (pc.dtypes_packed >> 16u) & 0xFFu;
+    bool accumulate = (pc.call_flags & LSI4_MC_CALL_ACCUMULATE) != 0u;
+    bool has_bias = ((pc.call_flags & 8u) != 0u) && (bias_dt != 0u);
+    uint row_stride = (pc.out_row_stride != 0u) ? pc.out_row_stride : pc.M;
+    bool tile_full16 = (tile_m * 16u + 16u <= pc.M);
+
+    uint num_red = (eff_n + 3u) >> 2u;
+    [[dont_unroll]] for (uint rp = 0u; rp < num_red; ++rp) {
+        if (rp > 0u) {
+            barrier();
+        }
+        uint rp_tok0 = rp * 4u;
+        uint rp_n = min(4u, eff_n - rp_tok0);
+        uint rp_j0 = rp * 2u;
+        uint rp_j_cnt = (rp_n + 1u) >> 1u;
+
+        if (valid_row) {
+            [[dont_unroll]] for (uint jl = 0u; jl < rp_j_cnt; ++jl) {
+                uint ts = jl * 2u + half16;
+                if (ts < rp_n) {
+                    uint jf = rp_j0 + jl;
+                    StickyAccI64 cur = (jf < 2u) ? ((jf == 0u) ? a0 : a1) : ((jf == 2u) ? a2 : a3);
+                    if ((dirty_mask & (1u << jf)) == 0u) {
                         cur = sticky_acc_i64_canonicalize(cur);
                     }
-                    uvec2 au = lsi4_i64_to_uvec2(cur.acc);
-                    s_acc_lo[ts][kw][r_loc] = au.x;
-                    s_acc_hi[ts][kw][r_loc] = au.y;
-                    s_acc_exp[ts][kw][r_loc] = cur.exp2;
+                    store_lds_sticky((ts * 8u + k_split) * 16u + r_loc, cur);
                 }
             }
-#endif
         }
-
-#if LSI4_VK_LOCAL_SIZE_X != 256
         barrier();
-        if (lid < pass_n * 16u) {
+
+        uint out_items = rp_n * 16u;
+        if (lid < out_items) {
             uint ts = lid >> 4u;
-            uint r = lid & 15u;
-            uint out_row = tile_m * 16u + r;
-            if (out_row < pc.M) {
-                [[dont_unroll]] for (uint stride = 1u; stride <= 4u; stride <<= 1u) {
-                    [[dont_unroll]] for (uint idx = 0u; idx < 8u; idx += (stride << 1u)) {
-                        StickyAccI64 lhs = StickyAccI64(
-                            lsi4_i64_from_uvec2(uvec2(s_acc_lo[ts][idx][r], s_acc_hi[ts][idx][r])),
-                            s_acc_exp[ts][idx][r]
-                        );
-                        StickyAccI64 rhs = StickyAccI64(
-                            lsi4_i64_from_uvec2(uvec2(s_acc_lo[ts][idx + stride][r], s_acc_hi[ts][idx + stride][r])),
-                            s_acc_exp[ts][idx + stride][r]
-                        );
-                        StickyAccI64 m = lsi4_i64_is_zero(rhs.acc) ? lhs : (lsi4_i64_is_zero(lhs.acc) ? rhs : sticky_acc_i64_merge(lhs, rhs));
-                        uvec2 mu = lsi4_i64_to_uvec2(m.acc);
-                        s_acc_lo[ts][idx][r] = mu.x;
-                        s_acc_hi[ts][idx][r] = mu.y;
-                        s_acc_exp[ts][idx][r] = m.exp2;
+            uint r_out = lid & 15u;
+            uint out_r = tile_m * 16u + r_out;
+            uint tok_sub = rp_tok0 + ts;
+            uint tok_global = pc.tok_off + chunk_tok_base + tok_sub;
+            uint out_base = tok_global * row_stride + tile_m * 16u;
+            bool packed_u16 = (out_dt != LSI4_GPU_DTYPE_F32) && !accumulate && tile_full16 && ((out_base & 1u) == 0u);
+            bool sg_pack = packed_u16 && (LSI4_VK_SPEC_SUBGROUP_SIZE >= 16u);
+
+            uint enc = 0u;
+            if (out_r < pc.M) {
+                uint nf_code = (s_nf_row[r_out] >> (tok_sub * 2u)) & 3u;
+                uint total_nf = nf_code2_to_bits(nf_code);
+                uint dst_idx = out_base + r_out;
+
+                StickyAccI64 t0 = load_lds_sticky((ts * 8u + 0u) * 16u + r_out);
+                StickyAccI64 t1 = sticky_acc_i64_zero();
+                StickyAccI64 t2 = sticky_acc_i64_zero();
+                StickyAccI64 t3 = sticky_acc_i64_zero();
+                uint nonfin_bits = 0u;
+                uint zero_neg = 0u;
+                [[dont_unroll]] for (uint lv = 0u; lv < 5u; ++lv) {
+                    uint pairs = (lv < 3u) ? ((K_SPLITS >> lv) >> 1u) : 0u;
+                    StickyAccI64 add_rhs = sticky_acc_i64_zero();
+                    if (lv == 3u) {
+                        uint ps_flags = (pc.ps_exp_flags >> 16u) & 0xFFFFu;
+                        int ps_exp2 = bitfieldExtract(int(pc.ps_exp_flags), 0, 16);
+                        bool unit_ps = (pc.ps_sig32 == 0x80000000u) && (ps_exp2 == 1) && ((ps_flags & ~LSI4_POST_SCALE_FLAG_POW2) == 0u);
+                        bool ps_is_zero = !unit_ps && ((ps_flags & LSI4_POST_SCALE_FLAG_ZERO) != 0u || pc.ps_sig32 == 0u);
+                        uint ps_neg = (!unit_ps && (ps_flags & LSI4_POST_SCALE_FLAG_NEGATIVE) != 0u) ? 1u : 0u;
+                        bool sum_zero = (total_nf == 0u) && lsi4_i64_is_zero(t0.acc);
+                        uint sum_neg = lsi4_i64_is_neg(t0.acc) ? 1u : 0u;
+                        if (!unit_ps) {
+                            t0 = apply_int_post_scale_sticky_i64(t0, pc.ps_sig32 >> 8u, ps_exp2, ps_flags);
+                        }
+                        if (total_nf != 0u) {
+                            uint rhs_nf = ps_is_zero ? (ps_neg << 31u) : ((ps_neg << 31u) | 0x3F800000u);
+                            nonfin_bits = ieee_nonfin_mul_bits_int(total_nf, rhs_nf);
+                            t0 = sticky_acc_i64_zero();
+                        } else if (sum_zero || ps_is_zero) {
+                            t0 = sticky_acc_i64_zero();
+                            zero_neg = (sum_neg ^ ps_neg) & 1u;
+                        }
+                    }
+                    if (lv >= 3u) {
+                        bool do_add = (lv == 3u) ? has_bias : accumulate;
+                        if (do_add) {
+                            uint add_dt = (lv == 3u) ? bias_dt : out_dt;
+                            uint add_idx = (lv == 3u) ? out_r : dst_idx;
+                            uint add_w_idx = (add_dt == LSI4_GPU_DTYPE_F32) ? add_idx : (add_idx >> 1u);
+                            uint raw_add = (lv == 3u) ? bias_buf.data[add_w_idx] : out_buf.data[add_w_idx];
+                            uint ab = load_float_word_f32_bits_int(raw_add, add_idx, add_dt);
+                            uint a_mag = ab & 0x7FFFFFFFu;
+                            if (nonfin_bits != 0u || a_mag >= 0x7F800000u) {
+                                uint lhs_nf = (nonfin_bits != 0u)
+                                    ? nonfin_bits
+                                    : (lsi4_i64_is_zero(t0.acc)
+                                        ? (zero_neg << 31u)
+                                        : (lsi4_i64_is_neg(t0.acc) ? 0xBF800000u : 0x3F800000u));
+                                nonfin_bits = ieee_nonfin_add_bits_int(lhs_nf, ab);
+                            } else if (a_mag == 0u) {
+                                if (lsi4_i64_is_zero(t0.acc)) {
+                                    zero_neg = zero_neg & (ab >> 31u);
+                                }
+                            } else {
+                                add_rhs = unpack_ieee_f32_bits_to_sticky_i64(ab);
+                                pairs = 1u;
+                            }
+                        }
+                    }
+                    [[dont_unroll]] for (uint k = 0u; k < pairs; ++k) {
+                        StickyAccI64 lhs = (lv == 0u)
+                            ? load_lds_sticky((ts * 8u + k * 2u + 0u) * 16u + r_out)
+                            : ((lv < 3u) ? ((k == 0u) ? t0 : t2) : t0);
+                        StickyAccI64 rhs = (lv == 0u)
+                            ? load_lds_sticky((ts * 8u + k * 2u + 1u) * 16u + r_out)
+                            : ((lv < 3u) ? ((k == 0u) ? t1 : t3) : add_rhs);
+                        StickyAccI64 m = merge_sticky_pair_or_zero(lhs, rhs);
+                        t0.acc = (k == 0u) ? m.acc : t0.acc; t0.exp2 = (k == 0u) ? m.exp2 : t0.exp2;
+                        t1.acc = (k == 1u) ? m.acc : t1.acc; t1.exp2 = (k == 1u) ? m.exp2 : t1.exp2;
+                        t2.acc = (k == 2u) ? m.acc : t2.acc; t2.exp2 = (k == 2u) ? m.exp2 : t2.exp2;
+                        t3.acc = (k == 3u) ? m.acc : t3.acc; t3.exp2 = (k == 3u) ? m.exp2 : t3.exp2;
+                    }
+                    if (lv >= 3u && pairs != 0u && lsi4_i64_is_zero(t0.acc)) {
+                        zero_neg = 0u;
                     }
                 }
-                acc_i64_buf.data[(tok_pass_base + ts) * pc.M + out_row] = uvec4(
-                    s_acc_lo[ts][0][r], s_acc_hi[ts][0][r], uint(s_acc_exp[ts][0][r]), 0u
-                );
+                enc = (nonfin_bits == 0u && lsi4_i64_is_zero(t0.acc))
+                    ? ((zero_neg != 0u) ? ((out_dt == LSI4_GPU_DTYPE_F32) ? 0x80000000u : 0x8000u) : 0u)
+                    : encode_sticky_i64_or_nonfin_to_dtype_int(t0, nonfin_bits, out_dt);
+            }
+
+            if (sg_pack) {
+                uint partner = subgroupShuffleXor(enc, 1u);
+                if ((r_out & 1u) == 0u) {
+                    out_buf.data[(out_base >> 1u) + (r_out >> 1u)] =
+                        (enc & 0xFFFFu) | ((partner & 0xFFFFu) << 16u);
+                }
+            } else if (out_r < pc.M) {
+                uint dst_idx = out_base + r_out;
+                if (out_dt == LSI4_GPU_DTYPE_F32) {
+                    out_buf.data[dst_idx] = enc;
+                } else {
+                    LSI4_ATOMIC_STORE_U16_SLOT(out_buf.data, dst_idx, enc);
+                }
             }
         }
-#endif
     }
 }

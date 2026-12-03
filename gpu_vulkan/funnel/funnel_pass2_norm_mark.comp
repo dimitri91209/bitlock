@@ -47,7 +47,7 @@
 #include "storage_accessors.glsl"
 #include "subgroup_ops.glsl"
 
-layout(local_size_x = LSI4_VK_LOCAL_SIZE_X, local_size_y = 1, local_size_z = 1) in;
+LSI4_VK_DECLARE_LOCAL_SIZE_1D()
 
 #if LSI4_VK_FUNNEL_P2_MODE == 0
 
@@ -70,10 +70,10 @@ layout(push_constant) uniform FunnelPass2NormMaxPush {
     uint inv_ps_abs_bits;  // |1 / post_scale| f32 bits if bias/scale affects row_err, else 0x3F800000u
 } pc;
 
-shared uint s_norm_lo[LSI4_VK_LOCAL_SIZE_X];
-shared uint s_norm_hi[LSI4_VK_LOCAL_SIZE_X];
-shared int  s_norm_exp[LSI4_VK_LOCAL_SIZE_X];
-shared uint s_norm_nf[LSI4_VK_LOCAL_SIZE_X];
+shared uint s_norm_lo[LSI4_VK_SPEC_LOCAL_SIZE_X];
+shared uint s_norm_hi[LSI4_VK_SPEC_LOCAL_SIZE_X];
+shared int  s_norm_exp[LSI4_VK_SPEC_LOCAL_SIZE_X];
+shared uint s_norm_nf[LSI4_VK_SPEC_LOCAL_SIZE_X];
 shared uint s_x_norm_bits;
 shared uint s_is_last_wg;
 
@@ -84,7 +84,7 @@ uint compute_certified_x_l2_norm_bits(uint tok, uint lid) {
     uint base_k = tok * pc.K;
 
     bool fast_x16 = (pc.act_dtype == LSI4_GPU_DTYPE_BF16 || pc.act_dtype == LSI4_GPU_DTYPE_F16);
-    for (uint c = lid; c < pc.K; c += uint(LSI4_VK_LOCAL_SIZE_X)) {
+    for (uint c = lid; c < pc.K; c += LSI4_VK_SPEC_LOCAL_SIZE_X) {
         uint idx_c = base_k + c;
         ActDyadicElem el = fast_x16
             ? unpack_word_to_dyadic_int(x_buf.data[idx_c >> 1u], idx_c, pc.act_dtype)
@@ -109,10 +109,13 @@ uint compute_certified_x_l2_norm_bits(uint tok, uint lid) {
     s_norm_nf[lid] = any_nf;
     barrier();
 
-    bool fast_sg32 = (gl_SubgroupSize >= 32u) && ((gl_SubgroupSize & 31u) == 0u);
-    uint min_lds_stride = fast_sg32 ? 32u : 1u;
+    bool is_sg32 = (LSI4_VK_SPEC_SUBGROUP_SIZE >= 32u) && ((LSI4_VK_SPEC_SUBGROUP_SIZE & 31u) == 0u);
+    uint min_lds_stride = 1u;
+    if (is_sg32) {
+        min_lds_stride = 32u;
+    }
     [[dont_unroll]]
-    for (uint stride = uint(LSI4_VK_LOCAL_SIZE_X) >> 1u; stride >= min_lds_stride; stride >>= 1u) {
+    for (uint stride = LSI4_VK_SPEC_LOCAL_SIZE_X >> 1u; stride >= min_lds_stride; stride >>= 1u) {
         if (lid < stride) {
             s_norm_nf[lid] |= s_norm_nf[lid + stride];
             Lsi4U64 ma = lsi4_u64_from_uvec2(uvec2(s_norm_lo[lid], s_norm_hi[lid]));
@@ -127,7 +130,7 @@ uint compute_certified_x_l2_norm_bits(uint tok, uint lid) {
         }
         barrier();
     }
-    if (fast_sg32) {
+    if (is_sg32) {
         if (lid < 32u) {
             uint nf32 = s_norm_nf[lid];
             uvec2 mu32 = uvec2(s_norm_lo[lid], s_norm_hi[lid]);
@@ -200,9 +203,9 @@ void main() {
     // Coalesced 4-element-per-thread pure-integer lower-bound scan.
     uint local_max = ieee_bits_to_ordered_u32_int(0xFF800000u);
     uint score_base = tok * pc.M;
-    uint stride_rows = grid_x * uint(LSI4_VK_LOCAL_SIZE_X) * 4u;
+    uint stride_rows = grid_x * LSI4_VK_SPEC_LOCAL_SIZE_X * 4u;
     bool aligned_scores = ((score_base & 3u) == 0u);
-    for (uint r0 = (wg_x * uint(LSI4_VK_LOCAL_SIZE_X) + lid) * 4u; r0 < pc.M; r0 += stride_rows) {
+    for (uint r0 = (wg_x * LSI4_VK_SPEC_LOCAL_SIZE_X + lid) * 4u; r0 < pc.M; r0 += stride_rows) {
         bool use_u4 = aligned_scores && (r0 + 4u <= pc.M);
         uvec4 sa4 = use_u4 ? scores_u4_buf.data[(score_base + r0) >> 2u] : uvec4(0u);
         uvec4 err4 = use_u4 ? row_err_u4_buf.data[r0 >> 2u] : uvec4(0u);
@@ -274,11 +277,11 @@ void main() {
     uint surv_base = tok * pc.surv_cap;
 
     // Uniform iteration count across all lanes in every subgroup so subgroupBallot is 100% uniform.
-    uint stride_rows = grid_x * uint(LSI4_VK_LOCAL_SIZE_X) * 4u;
+    uint stride_rows = grid_x * LSI4_VK_SPEC_LOCAL_SIZE_X * 4u;
     uint n_iters = (pc.M + stride_rows - 1u) / stride_rows;
     bool aligned_scores = ((score_base & 3u) == 0u);
     for (uint iter = 0u; iter < n_iters; ++iter) {
-        uint r0 = iter * stride_rows + (wg_x * uint(LSI4_VK_LOCAL_SIZE_X) + lid) * 4u;
+        uint r0 = iter * stride_rows + (wg_x * LSI4_VK_SPEC_LOCAL_SIZE_X + lid) * 4u;
         bool use_u4 = aligned_scores && (r0 + 4u <= pc.M);
         uvec4 sa4 = use_u4 ? scores_u4_buf.data[(score_base + r0) >> 2u] : uvec4(0u);
         uvec4 err4 = use_u4 ? row_err_u4_buf.data[r0 >> 2u] : uvec4(0u);

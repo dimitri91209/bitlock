@@ -31,7 +31,7 @@
 
 #include "common_types.glsl"
 
-layout(local_size_x = LSI4_VK_LOCAL_SIZE_X, local_size_y = 1, local_size_z = 1) in;
+LSI4_VK_DECLARE_LOCAL_SIZE_1D()
 
 layout(set = 0, binding = 0, std430) readonly buffer XBuf { uint data[]; } x_buf;
 layout(set = 0, binding = 1, std430) writeonly buffer ColBuf { uint data[]; } col_buf;
@@ -74,7 +74,7 @@ void main() {
     uint lid = gl_LocalInvocationID.x;
     uint lane = lid & 31u;
     uint row_sub = lid >> 5u;
-    uint rows_per_wg = uint(LSI4_VK_LOCAL_SIZE_X) >> 5u;
+    uint rows_per_wg = LSI4_VK_SPEC_K_SPLITS;
 
     uint k = gl_WorkGroupID.x * 32u + lane;
     uint bs = gl_WorkGroupID.y * rows_per_wg + row_sub;

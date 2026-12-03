@@ -68,7 +68,7 @@
 #define LSI4_EMBED_GI_READ(word_idx)     (g_idx_buf.data[(word_idx)])
 #endif
 
-layout(local_size_x = LSI4_VK_LOCAL_SIZE_X, local_size_y = 1, local_size_z = 1) in;
+LSI4_VK_DECLARE_LOCAL_SIZE_1D()
 
 #if LSI4_VK_EMBED_MODE == 0
 
@@ -198,7 +198,7 @@ void main() {
     bool valid_row = in_chunk;
     uint row = valid_row ? uint(rel_tid) : 0u;
 
-    uint gidx = gl_WorkGroupID.x * uint(LSI4_VK_LOCAL_SIZE_X) + gl_LocalInvocationID.x;
+    uint gidx = gl_WorkGroupID.x * LSI4_VK_SPEC_LOCAL_SIZE_X + gl_LocalInvocationID.x;
     bool aligned_pair = (out_dt != LSI4_GPU_DTYPE_F32)
         && ((pc.out_row_stride & 1u) == 0u)
         && ((pc.K & 1u) == 0u);
@@ -281,10 +281,10 @@ layout(push_constant) uniform EmbedV3Push {
     uint total_v_rows;
 } pc;
 
-const uint EMBED_BLKS_PER_WG = uint(LSI4_VK_LOCAL_SIZE_X) >> 6u;
-shared uint s_slot_bit_base[4];
-shared uint s_blk_byte_off[4];
-shared uint s_out16_pair[LSI4_VK_LOCAL_SIZE_X];
+const uint EMBED_BLKS_PER_WG = LSI4_VK_SPEC_LOCAL_SIZE_X >> 6u;
+shared uint s_slot_bit_base[EMBED_BLKS_PER_WG];
+shared uint s_blk_byte_off[EMBED_BLKS_PER_WG];
+shared uint s_out16_pair[LSI4_VK_SPEC_LOCAL_SIZE_X];
 
 int load_token_id_v3(uint tok, bool is_i64) {
     if (!is_i64) {
@@ -442,7 +442,7 @@ void main() {
         && ((pc.aux_flags & (4u | 8u | 64u)) == 0u)
         && is_unit_post_scale_swiz(pc.tot_sig32, pc.tot_exp_flags)
         && (out_dt == LSI4_GPU_DTYPE_BF16 || out_dt == LSI4_GPU_DTYPE_F16 || out_dt == LSI4_GPU_DTYPE_F32);
-    bool sg2_even = (gl_SubgroupSize >= 2u) && ((gl_SubgroupSize & 1u) == 0u);
+    bool sg2_even = (LSI4_VK_SPEC_SUBGROUP_SIZE >= 2u) && ((LSI4_VK_SPEC_SUBGROUP_SIZE & 1u) == 0u);
 
     // Subgroup-uniform O(1) direct 16/32-bit fast path for unit-scale `block64` (`OCTAVE_CLZ_KB1`,
     // `PASSTHROUGH`, `ZERO_SENTINEL`) embedding tables (`enc_9` on GPTQ/NVFP4/BF16/FP16/FP32 models,
@@ -627,7 +627,8 @@ void main() {
 
         uint m_rows = (pc.plane_b_byte_len >= 16u) ? plane_b_buf.data[1] : 0u;
         uint bpr = (pc.plane_b_byte_len >= 16u) ? plane_b_buf.data[2] : 0u;
-        if (gl_SubgroupSize >= 32u && (gl_SubgroupSize & 31u) == 0u) {
+        bool is_sg32 = (LSI4_VK_SPEC_SUBGROUP_SIZE >= 32u) && ((LSI4_VK_SPEC_SUBGROUP_SIZE & 31u) == 0u);
+        if (is_sg32) {
             if (lane64 < 32u) {
                 uint part_boff = 0u;
                 if (valid_row && cb_valid && row < m_rows && cb < bpr) {
@@ -735,7 +736,7 @@ void main() {
                 out_buf.data[tok * pc.out_row_stride + col] = enc;
             }
         } else if ((pc.out_row_stride & 1u) == 0u && (pc.K & 1u) == 0u) {
-            if (gl_SubgroupSize >= 2u && (gl_SubgroupSize & 1u) == 0u) {
+            if (sg2_even) {
                 uint hi = subgroupShuffleXor(enc, 1u);
                 if (col_valid && (lane64 & 1u) == 0u) {
                     out_buf.data[(tok * pc.out_row_stride + col) >> 1u] = pack_u16_pair(enc, hi);
@@ -866,7 +867,7 @@ void main() {
             out_buf.data[tok * pc.out_row_stride + col] = enc;
         }
     } else if ((pc.out_row_stride & 1u) == 0u && (pc.K & 1u) == 0u) {
-        if (gl_SubgroupSize >= 2u && (gl_SubgroupSize & 1u) == 0u) {
+        if (sg2_even) {
             uint hi = subgroupShuffleXor(enc, 1u);
             if (col_valid && (lane64 & 1u) == 0u) {
                 out_buf.data[(tok * pc.out_row_stride + col) >> 1u] = pack_u16_pair(enc, hi);
@@ -917,7 +918,7 @@ void main() {
     uint tok = gl_WorkGroupID.y;
     if (tok >= pc.N || pc.K == 0u) return;
     uint lid = gl_LocalInvocationID.x;
-    uint col = (gl_WorkGroupID.x * (uint(LSI4_VK_LOCAL_SIZE_X) >> 6u) + (lid >> 6u)) * 64u + (lid & 63u);
+    uint col = (gl_WorkGroupID.x * (LSI4_VK_SPEC_LOCAL_SIZE_X >> 6u) + (lid >> 6u)) * 64u + (lid & 63u);
     bool col_valid = (col < pc.K);
 
     uint native_dt = pc.dtypes_packed & 0xFFu;

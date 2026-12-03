@@ -19,8 +19,8 @@
 //
 // Why its math is exact:
 //   100% pure integer (0 OpTypeFloat, 0 u128). Every workgroup executes uniform barriers across
-//   LSI4_VK_LOCAL_SIZE_X / 64 independent 64-element blocks (4 blocks at LocalSize=256 on
-//   Profile_Full, 2 blocks at LocalSize=128 on Profile_Core13), producing 0-ULP bit-identical
+//   LSI4_VK_SPEC_LOCAL_SIZE_X / 64 independent 64-element blocks (4 blocks at LocalSize=256,
+//   2 blocks at LocalSize=128, 1 block at LocalSize=64), producing 0-ULP bit-identical
 //   results across all Vulkan subgroup sizes (8, 16, 32, 64, 128) and storage profiles
 //   (VulkanPortableRuntime.lean::vulkan_subgroup_reduce_agnostic_exact &
 //   vulkan_uvec2_emulated_i64_sticky_exact).
@@ -39,7 +39,7 @@
 #include "walsh_hadamard_integer.glsl"
 #include "storage_accessors.glsl"
 
-layout(local_size_x = LSI4_VK_LOCAL_SIZE_X, local_size_y = 1, local_size_z = 1) in;
+LSI4_VK_DECLARE_LOCAL_SIZE_1D()
 
 #if LSI4_VK_SLICER_MODE == 0
 
@@ -488,7 +488,7 @@ void main() {
     uint lid = gl_LocalInvocationID.x;
     uint blk_in_wg = lid >> 6u;
     uint lane64 = lid & 63u;
-    uint blks_per_wg = uint(LSI4_VK_LOCAL_SIZE_X) >> 6u;
+    uint blks_per_wg = LSI4_VK_SPEC_LOCAL_SIZE_X >> 6u;
     uint blk64 = gl_WorkGroupID.x * blks_per_wg + blk_in_wg;
     uint tok = gl_WorkGroupID.y;
     uint num_b64 = (pc.K + 63u) >> 6u;
@@ -602,7 +602,7 @@ void main() {
     uint lid = gl_LocalInvocationID.x;
     uint blk_in_wg = lid >> 6u;
     uint lane64 = lid & 63u;
-    uint blks_per_wg = uint(LSI4_VK_LOCAL_SIZE_X) >> 6u;
+    uint blks_per_wg = LSI4_VK_SPEC_LOCAL_SIZE_X >> 6u;
     uint blk64 = gl_WorkGroupID.x * blks_per_wg + blk_in_wg;
     uint tok = gl_WorkGroupID.y;
     uint k_idx = blk64 * 64u + lane64;

@@ -52,6 +52,10 @@
 #define LSI4_VK_USE_COOPMAT_FP16 0
 #endif
 
+#if LSI4_VK_USE_COOPMAT_FP16 == 1 && !defined(LSI4_VK_DEFAULT_LOCAL_SIZE_X)
+#define LSI4_VK_DEFAULT_LOCAL_SIZE_X 128
+#endif
+
 #include "storage_accessors.glsl"
 #include "packed_float_unpack.glsl"
 #include "inline_outlier_strip.glsl"
@@ -62,9 +66,10 @@
 layout(constant_id = 0) const uint SPEC_CM_M = 16u;
 layout(constant_id = 1) const uint SPEC_CM_N = 16u;
 layout(constant_id = 2) const uint SPEC_CM_K = 16u;
+LSI4_VK_DECLARE_FIXED_LOCAL_SIZE_1D(128)
+#else
+LSI4_VK_DECLARE_LOCAL_SIZE_1D()
 #endif
-
-layout(local_size_x = LSI4_VK_LOCAL_SIZE_X, local_size_y = 1, local_size_z = 1) in;
 
 #if LSI4_VK_GEMM_FP16_MODE == 0
 
@@ -123,10 +128,13 @@ shared uint s_x_u32[32u * 32u];
 #if LSI4_VK_GEMM_FP16_MODE == 0
 // Hoist a per-32-lane virtual wave uniform base word to scalar (subgroup-size-agnostic 8..128).
 uint vk_uniform_lane32_base(uint v) {
-    if (gl_SubgroupSize <= 32u) {
-        return subgroupBroadcastFirst(v);
+    uint res;
+    if (LSI4_VK_SPEC_SUBGROUP_SIZE <= 32u) {
+        res = subgroupBroadcastFirst(v);
+    } else {
+        res = subgroupShuffle(v, gl_SubgroupInvocationID & ~31u);
     }
-    return subgroupShuffle(v, gl_SubgroupInvocationID & ~31u);
+    return res;
 }
 
 struct Fp16UniBucket {
@@ -159,7 +167,7 @@ uint load_act_fp16_pair(uint tok_n, uint col_even, uint act_dt, bool fast_f16) {
     return f32_bits_to_f16_rne_int(b0) | (f32_bits_to_f16_rne_int(b1) << 16u);
 }
 
-const uint FP16_W_STEPS = 256u / uint(LSI4_VK_LOCAL_SIZE_X);
+const uint MAX_FP16_W_STEPS = 4u;
 
 void store_fp16_gemm_output(uint tok_n, uint rm, float acc_val, uint out_dt, uint bias_dt, uint act_dt, bool skip_csr) {
     StickyAccI64 csr_acc = sticky_acc_i64_zero();
@@ -226,7 +234,7 @@ void store_fp16_gemm_output(uint tok_n, uint rm, float acc_val, uint out_dt, uin
 #if LSI4_VK_GEMM_FP16_MODE == 1
 void stage_fp16_weights_blk64(uint lid, uint wg_m0, uint blk64, uint num_b64) {
     bool aligned_k = ((pc.K & 1u) == 0u);
-    for (uint idx = lid; idx < 1024u; idx += uint(LSI4_VK_LOCAL_SIZE_X)) {
+    for (uint idx = lid; idx < 1024u; idx += LSI4_VK_SPEC_LOCAL_SIZE_X) {
         uint r_loc = idx >> 5u;
         uint cp = idx & 31u;
         uint rm = wg_m0 + r_loc;
@@ -258,14 +266,15 @@ void stage_fp16_weights_blk64(
     uint num_b64,
     Fp16UniBucket ub,
     bool pre_csr_active,
-    inout uint csr_cur[FP16_W_STEPS],
-    uint csr_end[FP16_W_STEPS]
+    inout uint csr_cur[MAX_FP16_W_STEPS],
+    uint csr_end[MAX_FP16_W_STEPS]
 ) {
     bool has_tile_dir = (pc.aux_flags & 1u) != 0u;
     bool packed_csr = (pc.aux_flags & 8u) != 0u;
+    uint fp16_w_steps = 256u / LSI4_VK_SPEC_LOCAL_SIZE_X;
 
-    for (uint ws = 0u; ws < FP16_W_STEPS; ++ws) {
-        uint lid_v = lid + ws * uint(LSI4_VK_LOCAL_SIZE_X);
+    for (uint ws = 0u; ws < fp16_w_steps; ++ws) {
+        uint lid_v = lid + ws * LSI4_VK_SPEC_LOCAL_SIZE_X;
         uint sub_t = lid_v >> 7u;
         uint g = (lid_v >> 5u) & 3u;
         uint lane32 = lid_v & 31u;
@@ -447,7 +456,7 @@ void stage_fp16_weights_blk64(
 #endif
 
 void stage_fp16_acts_blk64(uint lid, uint wg_n0, uint blk64, uint act_dt, bool fast_f16) {
-    for (uint idx = lid; idx < 1024u; idx += uint(LSI4_VK_LOCAL_SIZE_X)) {
+    for (uint idx = lid; idx < 1024u; idx += LSI4_VK_SPEC_LOCAL_SIZE_X) {
         uint t_loc = idx >> 5u;
         uint cp = idx & 31u;
         uint tok = wg_n0 + t_loc;
@@ -517,10 +526,11 @@ void main() {
     bool pre_csr_active = ((pc.aux_flags & 2u) != 0u)
         && ((pc.call_flags & LSI4_MC_CALL_INLINE_CSR) != 0u)
         && (((pc.aux_flags & 8u) != 0u) || ((pc.call_flags & LSI4_MC_CALL_TORCH_STAGE_RNE) != 0u));
-    uint csr_cur[FP16_W_STEPS];
-    uint csr_end[FP16_W_STEPS];
-    for (uint ws = 0u; ws < FP16_W_STEPS; ++ws) {
-        uint lid_v = lid + ws * uint(LSI4_VK_LOCAL_SIZE_X);
+    uint fp16_w_steps = 256u / LSI4_VK_SPEC_LOCAL_SIZE_X;
+    uint csr_cur[MAX_FP16_W_STEPS];
+    uint csr_end[MAX_FP16_W_STEPS];
+    for (uint ws = 0u; ws < fp16_w_steps; ++ws) {
+        uint lid_v = lid + ws * LSI4_VK_SPEC_LOCAL_SIZE_X;
         uint rm_init = wg_m0 + (lid_v >> 7u) * 16u + (lid_v & 15u);
         if (pre_csr_active && rm_init < pc.M) {
             csr_cur[ws] = csr_ro_buf.data[rm_init];
@@ -540,7 +550,7 @@ void main() {
     uint k_tiles = 64u / SPEC_CM_K;
     uint total_out_tiles = m_tiles * n_tiles;
     uint sg_id = gl_SubgroupID;
-    uint sg_cnt = gl_NumSubgroups;
+    uint sg_cnt = LSI4_VK_SPEC_NUM_SUBGROUPS;
 
     coopmat<float, gl_ScopeSubgroup, SPEC_CM_M, SPEC_CM_N, gl_MatrixUseAccumulator> mAcc0 =
         coopmat<float, gl_ScopeSubgroup, SPEC_CM_M, SPEC_CM_N, gl_MatrixUseAccumulator>(0.0);
@@ -552,7 +562,7 @@ void main() {
         coopmat<float, gl_ScopeSubgroup, SPEC_CM_M, SPEC_CM_N, gl_MatrixUseAccumulator>(0.0);
     bool use_reg_acc = (total_out_tiles <= sg_cnt * 4u);
     if (!use_reg_acc) {
-        for (uint idx = lid; idx < 1024u; idx += uint(LSI4_VK_LOCAL_SIZE_X)) {
+        for (uint idx = lid; idx < 1024u; idx += LSI4_VK_SPEC_LOCAL_SIZE_X) {
             s_c[idx] = 0.0;
         }
         barrier();
@@ -634,7 +644,7 @@ void main() {
         barrier();
     }
 
-    for (uint idx = lid; idx < 1024u; idx += uint(LSI4_VK_LOCAL_SIZE_X)) {
+    for (uint idx = lid; idx < 1024u; idx += LSI4_VK_SPEC_LOCAL_SIZE_X) {
         uint r_loc = idx >> 5u;
         uint t_loc = idx & 31u;
         uint rm = wg_m0 + r_loc;
@@ -644,8 +654,9 @@ void main() {
         }
     }
 #else
-    const uint ELEMS_PER_THREAD = 1024u / uint(LSI4_VK_LOCAL_SIZE_X);
-    float acc[ELEMS_PER_THREAD];
+    const uint MAX_ELEMS_PER_THREAD = 16u;
+    uint ELEMS_PER_THREAD = 1024u / LSI4_VK_SPEC_LOCAL_SIZE_X;
+    float acc[MAX_ELEMS_PER_THREAD];
     for (uint e = 0u; e < ELEMS_PER_THREAD; ++e) {
         acc[e] = 0.0;
     }
@@ -660,7 +671,7 @@ void main() {
         barrier();
 
         for (uint e = 0u; e < ELEMS_PER_THREAD; ++e) {
-            uint idx = lid + e * uint(LSI4_VK_LOCAL_SIZE_X);
+            uint idx = lid + e * LSI4_VK_SPEC_LOCAL_SIZE_X;
             uint r_loc = idx >> 5u;
             uint t_loc = idx & 31u;
             if (wg_m0 + r_loc < pc.M && wg_n0 + t_loc < pc.N) {
@@ -683,7 +694,7 @@ void main() {
     }
 
     for (uint e = 0u; e < ELEMS_PER_THREAD; ++e) {
-        uint idx = lid + e * uint(LSI4_VK_LOCAL_SIZE_X);
+        uint idx = lid + e * LSI4_VK_SPEC_LOCAL_SIZE_X;
         uint r_loc = idx >> 5u;
         uint t_loc = idx & 31u;
         uint rm = wg_m0 + r_loc;

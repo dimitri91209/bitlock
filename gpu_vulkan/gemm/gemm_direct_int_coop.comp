@@ -71,7 +71,7 @@ layout(constant_id = 1) const uint SPEC_CM_N = 16u;
 layout(constant_id = 2) const uint SPEC_CM_K = 16u;
 #endif
 
-layout(local_size_x = LSI4_VK_LOCAL_SIZE_X, local_size_y = 1, local_size_z = 1) in;
+LSI4_VK_DECLARE_LOCAL_SIZE_1D()
 
 #if LSI4_VK_GEMM_INT_MODE == 0 || LSI4_VK_GEMM_INT_MODE == 1
 
@@ -156,10 +156,13 @@ shared int s_raw_gidx_lut[64][16]; // 4,096 B shared scale+qzero LUT on Tier B/C
 
 // Hoist a per-32-lane virtual wave uniform base word to scalar (subgroup-size-agnostic 8..128).
 uint vk_uniform_lane32_base(uint v) {
-    if (gl_SubgroupSize <= 32u) {
-        return subgroupBroadcastFirst(v);
+    uint res;
+    if (LSI4_VK_SPEC_SUBGROUP_SIZE <= 32u) {
+        res = subgroupBroadcastFirst(v);
+    } else {
+        res = subgroupShuffle(v, gl_SubgroupInvocationID & ~31u);
     }
-    return subgroupShuffle(v, gl_SubgroupInvocationID & ~31u);
+    return res;
 }
 
 struct GemmHoistedMeta {
@@ -678,8 +681,9 @@ GemmTileMeta load_tile_meta_blk64(
     } else if (eff_sub == LSI4_GPU_TILE_SUBFMT_T1_SWMMAC_IU4_2OF4) {
         uint aux_w = aux_off >> 2u;
         uint va_w = va_off >> 2u;
+        bool sg_mult32 = (uint(LSI4_VK_SPEC_SUBGROUP_SIZE >= 32u) & uint((LSI4_VK_SPEC_SUBGROUP_SIZE & 31u) == 0u)) != 0u;
         bool uni_sub1_fast = hm.is_uni && (wg_m0 + 32u <= pc.M)
-            && ((va_off & 3u) == 0u) && (gl_SubgroupSize >= 32u) && ((gl_SubgroupSize & 31u) == 0u);
+            && ((va_off & 3u) == 0u) && sg_mult32;
         if (uni_sub1_fast) {
             tm.pre0 = planes_buf.data[aux_w + l32];
             tm.pre1 = planes_buf.data[va_w + l32];
@@ -838,6 +842,7 @@ void stage_weights_16col(
             uint aux_off = tm.aux_off;
             uint va_w = va_off >> 2u;
 
+            bool split_w256 = (LSI4_VK_SPEC_LOCAL_SIZE_X >= 256u);
             if (eff_sub == LSI4_GPU_TILE_SUBFMT_T2_WMMA_IU4_DENSE
                 || eff_sub == LSI4_GPU_TILE_SUBFMT_T2_ASYM_AFFINE_IU4) {
                 uint lane_off = id16 * 2u + h;
@@ -848,11 +853,11 @@ void stage_weights_16col(
                         : ((g == 2u) ? tm.pre2 : planes_buf.data[va_w + 96u + lane_off]));
                 uvec2 dense4 = unpack_dense_s4x8_to_i8x8(wn);
                 hi_w0 = dense4.x;
-#if LSI4_VK_LOCAL_SIZE_X >= 256
-                sub25_split = true;
-#else
-                hi_w1 = dense4.y;
-#endif
+                if (split_w256) {
+                    sub25_split = true;
+                } else {
+                    hi_w1 = dense4.y;
+                }
             } else if (eff_sub == LSI4_GPU_TILE_SUBFMT_OCTAVE8_FP8_7B) {
                 uint g_pair = g >> 1u;
                 uint sub = g & 1u;
@@ -860,29 +865,30 @@ void stage_weights_16col(
                 uint cw = (g_pair == 0u) ? tm.pre1 : tm.pre2;
                 uint hi1_g = (tm.pre0 >> (g * 8u)) & 0xFFu;
                 uint cw_sub = (sub == 0u) ? cw : (cw >> 16u);
-#if LSI4_VK_LOCAL_SIZE_X >= 256
-                sub25_split = true;
-                for (uint jb = 0u; jb < 4u; ++jb) {
-                    uint sm4 = (nw >> (jb * 4u)) & 0xFu;
-                    uint de3 = (((hi1_g >> jb) & 1u) << 2u) | ((cw_sub >> (jb * 2u)) & 0x3u);
-                    int nz = int((sm4 | (de3 ^ 7u)) != 0u);
-                    int mag = int((8u | (sm4 & 7u)) << (7u - de3)) & (-nz);
-                    int q15 = ((sm4 & 8u) != 0u) ? -mag : mag;
-                    uint sh8 = jb * 8u;
-                    hi_w0 |= (uint(q15 >> 8) & 0xFFu) << sh8;
-                    lo_w0 |= (uint(q15) & 0xFFu) << sh8;
+                if (split_w256) {
+                    sub25_split = true;
+                    for (uint jb = 0u; jb < 4u; ++jb) {
+                        uint sm4 = (nw >> (jb * 4u)) & 0xFu;
+                        uint de3 = (((hi1_g >> jb) & 1u) << 2u) | ((cw_sub >> (jb * 2u)) & 0x3u);
+                        int nz = int((sm4 | (de3 ^ 7u)) != 0u);
+                        int mag = int((8u | (sm4 & 7u)) << (7u - de3)) & (-nz);
+                        int q15 = ((sm4 & 8u) != 0u) ? -mag : mag;
+                        uint sh8 = jb * 8u;
+                        hi_w0 |= (uint(q15 >> 8) & 0xFFu) << sh8;
+                        lo_w0 |= (uint(q15) & 0xFFu) << sh8;
+                    }
+                } else {
+                    uvec2 h25, l25;
+                    unpack_fp8_octave8_subfmt25_8col(nw, cw_sub, hi1_g, h25, l25);
+                    hi_w0 = h25.x; hi_w1 = h25.y;
+                    lo_w0 = l25.x; lo_w1 = l25.y;
                 }
-#else
-                uvec2 h25, l25;
-                unpack_fp8_octave8_subfmt25_8col(nw, cw_sub, hi1_g, h25, l25);
-                hi_w0 = h25.x; hi_w1 = h25.y;
-                lo_w0 = l25.x; lo_w1 = l25.y;
-#endif
             } else if (eff_sub == LSI4_GPU_TILE_SUBFMT_T1_SWMMAC_IU4_2OF4) {
                 uint tlane4 = ((g >> 1u) << 4u) | id16;
                 uint q0 = ((g & 1u) << 2u) | (h << 1u);
+                bool sg_mult32 = (uint(LSI4_VK_SPEC_SUBGROUP_SIZE >= 32u) & uint((LSI4_VK_SPEC_SUBGROUP_SIZE & 31u) == 0u)) != 0u;
                 bool uni_sub1_fast = hm.is_uni && (wg_m0 + 32u <= pc.M)
-                    && ((va_off & 3u) == 0u) && (gl_SubgroupSize >= 32u) && ((gl_SubgroupSize & 31u) == 0u);
+                    && ((va_off & 3u) == 0u) && sg_mult32;
                 uint vidx;
                 uint sb16;
                 if (uni_sub1_fast) {
@@ -896,24 +902,23 @@ void stage_weights_16col(
                         ? ((planes_buf.data[va_w + tlane4 * 2u + (g & 1u)] >> (h * 16u)) & 0xFFFFu)
                         : LSI4_LOAD_U16_ALIGNED(planes_buf.data, va_off + tlane4 * 8u + q0);
                 }
-#if LSI4_VK_LOCAL_SIZE_X >= 256
-                sub25_split = true;
-                uint sel0 = (vidx >> (4u * q0)) & 0xFu;
-                uint l0a = sel0 & 3u;
-                uint l0b = (sel0 >> 2u) & 3u;
-                if (l0a != l0b) {
-                    uint b0 = sb16 & 0xFFu;
-                    int v0a = (elem_dt == LSI4_GPU_DTYPE_NVFP4) ? decode_e2m1_twice_i32(b0 & 0xFu) : bitfieldExtract(int(b0), 0, 4);
-                    int v0b = (elem_dt == LSI4_GPU_DTYPE_NVFP4) ? decode_e2m1_twice_i32((b0 >> 4u) & 0xFu) : bitfieldExtract(int(b0), 4, 4);
-                    hi_w0 = ((uint(v0a) & 0xFFu) << (l0a * 8u)) | ((uint(v0b) & 0xFFu) << (l0b * 8u));
+                if (split_w256) {
+                    sub25_split = true;
+                    uint sel0 = (vidx >> (4u * q0)) & 0xFu;
+                    uint l0a = sel0 & 3u;
+                    uint l0b = (sel0 >> 2u) & 3u;
+                    if (l0a != l0b) {
+                        uint b0 = sb16 & 0xFFu;
+                        int v0a = (elem_dt == LSI4_GPU_DTYPE_NVFP4) ? decode_e2m1_twice_i32(b0 & 0xFu) : bitfieldExtract(int(b0), 0, 4);
+                        int v0b = (elem_dt == LSI4_GPU_DTYPE_NVFP4) ? decode_e2m1_twice_i32((b0 >> 4u) & 0xFu) : bitfieldExtract(int(b0), 4, 4);
+                        hi_w0 = ((uint(v0a) & 0xFFu) << (l0a * 8u)) | ((uint(v0b) & 0xFFu) << (l0b * 8u));
+                    }
+                } else {
+                    uvec2 sp4 = unpack_2of4_iu4_2quads_to_x8(sb16, vidx, q0, (elem_dt == LSI4_GPU_DTYPE_NVFP4) ? 1u : 0u);
+                    hi_w0 = sp4.x;
+                    hi_w1 = sp4.y;
                 }
-#else
-                uvec2 sp4 = unpack_2of4_iu4_2quads_to_x8(sb16, vidx, q0, (elem_dt == LSI4_GPU_DTYPE_NVFP4) ? 1u : 0u);
-                hi_w0 = sp4.x;
-                hi_w1 = sp4.y;
-#endif
-#if LSI4_VK_LOCAL_SIZE_X >= 256
-            } else if (eff_sub == LSI4_GPU_TILE_SUBFMT_T4_SWMMAC_IU8_2OF4) {
+            } else if (eff_sub == LSI4_GPU_TILE_SUBFMT_T4_SWMMAC_IU8_2OF4 && split_w256) {
                 sub25_split = true;
                 uint s = g >> 1u;
                 uint tlane_sp = ((g & 1u) << 4u) | id16;
@@ -926,7 +931,6 @@ void stage_weights_16col(
                 if (l0a != l0b) {
                     hi_w0 = ((vw & 0xFFu) << (l0a * 8u)) | (((vw >> 8u) & 0xFFu) << (l0b * 8u));
                 }
-#endif
             } else {
                 uvec2 u_hi, u_lo, u_lo0, u_lo00;
                 LSI4_UNPACK_SWIZZLED_TILE_8COL(
@@ -1019,7 +1023,6 @@ void stage_weights_16col(
 #endif
 }
 
-#if LSI4_VK_LOCAL_SIZE_X >= 256
 void stage_weights_subfmt25_part1(uint w_lid, uint g, GemmTileMeta tm) {
     // Waves 2..3 (lid 64..127) unpack jb = 4..7 of subfmt 25 in parallel with Waves 0..1 (jb = 0..3).
     uint sub_t = w_lid >> 5u;
@@ -1077,8 +1080,9 @@ void stage_weights_subfmt1_part1(uint w_lid, uint wg_m0, uint g, GemmTileMeta tm
     uint va_w = va_off >> 2u;
     uint tlane4 = ((g >> 1u) << 4u) | id16;
     uint q0 = ((g & 1u) << 2u) | (h << 1u);
+    bool sg_mult32 = (uint(LSI4_VK_SPEC_SUBGROUP_SIZE >= 32u) & uint((LSI4_VK_SPEC_SUBGROUP_SIZE & 31u) == 0u)) != 0u;
     bool uni_sub1_fast = hm.is_uni && (wg_m0 + 32u <= pc.M)
-        && ((va_off & 3u) == 0u) && (gl_SubgroupSize >= 32u) && ((gl_SubgroupSize & 31u) == 0u);
+        && ((va_off & 3u) == 0u) && sg_mult32;
     uint vidx;
     uint sb16;
     if (uni_sub1_fast) {
@@ -1181,7 +1185,6 @@ void stage_weights_subfmt5_part1(uint w_lid, uint wg_m0, uint kg16, uint g, Gemm
     s_w_u32[wbase + 1u] = hi_w1;
 #endif
 }
-#endif
 
 #if LSI4_VK_GEMM_INT_MODE == 0
 // Evaluate an 8-column raw AutoGPTQ (.g_idx) sub-chunk into canonical StickyAccI64 using the
@@ -1438,7 +1441,7 @@ void run_raw_per_col_gidx_gemm(
     if (tok >= pc.N) {
         return;
     }
-    const uint ELEMS_PER_THREAD = 1024u / uint(LSI4_VK_LOCAL_SIZE_X);
+    uint ELEMS_PER_THREAD = 1024u / LSI4_VK_SPEC_LOCAL_SIZE_X;
     Lsi4U64 comb_sig56;
     int comb_exp;
     uint neg_sc, is_zero_sc, nonfin_sc;
@@ -1448,7 +1451,7 @@ void run_raw_per_col_gidx_gemm(
     );
     bool do_csr = ((pc.aux_flags & 16u) != 0u) && ((pc.call_flags & LSI4_MC_CALL_INLINE_CSR) != 0u);
     for (uint e = 0u; e < ELEMS_PER_THREAD; ++e) {
-        uint idx = lid + e * uint(LSI4_VK_LOCAL_SIZE_X);
+        uint idx = lid + e * LSI4_VK_SPEC_LOCAL_SIZE_X;
         uint rm = wg_m0 + (idx >> 5u);
         if (rm >= pc.M) {
             break;
@@ -1534,7 +1537,7 @@ void run_raw_per_col_gidx_gemm(
     bool is_sc16_lut = (s_dt_lut == LSI4_GPU_DTYPE_BF16 || s_dt_lut == LSI4_GPU_DTYPE_F16);
     uint max_lut_grps = is_sc16_lut ? 64u : 32u;
     bool can_try_lut = (n_grp_gidx > 0u) && (n_grp_gidx <= max_lut_grps);
-    const uint HALF_ELEMS = 512u / uint(LSI4_VK_LOCAL_SIZE_X);
+    uint HALF_ELEMS = 512u / LSI4_VK_SPEC_LOCAL_SIZE_X;
 
     // Workgroup-uniform loop over the two 16-row halves of the 32-row tile (100% uniform barriers!).
     for (uint r_half = 0u; r_half < 2u; ++r_half) {
@@ -1550,7 +1553,7 @@ void run_raw_per_col_gidx_gemm(
             barrier();
             uint tot_lut = n_grp_gidx * 16u;
             uint lut_bad_loc = 0u;
-            for (uint l_idx = lid; l_idx < tot_lut; l_idx += uint(LSI4_VK_LOCAL_SIZE_X)) {
+            for (uint l_idx = lid; l_idx < tot_lut; l_idx += LSI4_VK_SPEC_LOCAL_SIZE_X) {
                 uint g_c = l_idx >> 4u;
                 uint r_loc = l_idx & 15u;
                 uint r_glob = r_half_m0 + r_loc;
@@ -1603,7 +1606,7 @@ void run_raw_per_col_gidx_gemm(
                 comb_sig56, comb_exp, neg_sc, is_zero_sc, nonfin_sc
             );
             for (uint e = 0u; e < HALF_ELEMS; ++e) {
-                uint idx = lid + e * uint(LSI4_VK_LOCAL_SIZE_X);
+                uint idx = lid + e * LSI4_VK_SPEC_LOCAL_SIZE_X;
                 uint r_loc16 = idx >> 5u;
                 uint rm = r_half_m0 + r_loc16;
                 if (rm >= pc.M) {
@@ -1740,13 +1743,14 @@ void main() {
     barrier();
 #endif
 
-    const uint ELEMS_PER_THREAD = 1024u / uint(LSI4_VK_LOCAL_SIZE_X);
+    const uint MAX_ELEMS_PER_THREAD = 16u;
+    uint ELEMS_PER_THREAD = 1024u / LSI4_VK_SPEC_LOCAL_SIZE_X;
 #if LSI4_VK_GEMM_INT_MODE == 1
-    StickySuperAccI128 acc[ELEMS_PER_THREAD];
+    StickySuperAccI128 acc[MAX_ELEMS_PER_THREAD];
     for (uint e = 0u; e < ELEMS_PER_THREAD; ++e) acc[e] = sticky_superacc_i128_zero();
 #else
-    StickyAccI64 acc[ELEMS_PER_THREAD];
-    uint chunk_f32_acc[ELEMS_PER_THREAD];
+    StickyAccI64 acc[MAX_ELEMS_PER_THREAD];
+    uint chunk_f32_acc[MAX_ELEMS_PER_THREAD];
     for (uint e = 0u; e < ELEMS_PER_THREAD; ++e) {
         acc[e] = sticky_acc_i64_zero();
         chunk_f32_acc[e] = 0u;
@@ -1772,8 +1776,8 @@ void main() {
     uint step_parity = 0u;
     for (uint blk64 = 0u; blk64 < num_b64; ++blk64) {
 #if LSI4_VK_GEMM_INT_MODE == 0 && LSI4_VK_USE_COOPMAT_INT8 == 1
-        Lsi4I64 blk_sum[ELEMS_PER_THREAD];
-        int blk_meta[ELEMS_PER_THREAD];
+        Lsi4I64 blk_sum[MAX_ELEMS_PER_THREAD];
+        int blk_meta[MAX_ELEMS_PER_THREAD];
         for (uint e = 0u; e < ELEMS_PER_THREAD; ++e) {
             blk_sum[e] = lsi4_i64_zero();
             blk_meta[e] = -0x7FFFFFFF;
@@ -1792,15 +1796,14 @@ void main() {
         tm.pre0 = 0u;
         tm.pre1 = 0u;
         tm.pre2 = 0u;
-#if LSI4_VK_LOCAL_SIZE_X >= 256
-        if (lid < 64u || (lid < 128u && need_part1_meta)) {
+        bool split_w256 = (LSI4_VK_SPEC_LOCAL_SIZE_X >= 256u);
+        bool load_meta = (lid < 64u);
+        if (!load_meta && lid < 128u && need_part1_meta && split_w256) {
+            load_meta = true;
+        }
+        if (load_meta) {
             tm = load_tile_meta_blk64(lid & 63u, wg_m0, blk64, num_b64, native_dt, hm);
         }
-#else
-        if (lid < 64u) {
-            tm = load_tile_meta_blk64(lid, wg_m0, blk64, num_b64, native_dt, hm);
-        }
-#endif
         bool sub0_h64 = has_x_h64 && (wg_m0 < pc.M) && query_swiz_tile_is_h64(wg_m0 >> 4u, blk64, num_b64, hm);
         bool sub1_h64 = has_x_h64
             ? ((wg_m0 + 16u < pc.M) ? query_swiz_tile_is_h64((wg_m0 >> 4u) + 1u, blk64, num_b64, hm) : sub0_h64)
@@ -1826,30 +1829,38 @@ void main() {
             step_parity += 1u;
             if (lid < 64u) {
                 stage_weights_16col(lid, wg_m0, blk64, g, native_dt, tm_cur, hm, xfl_slot);
-            }
-#if LSI4_VK_LOCAL_SIZE_X >= 256
-            else if (lid < 128u) {
-                if (!is_raw_mode && tm_cur.ok) {
-                    if (tm_cur.eff_sub == LSI4_GPU_TILE_SUBFMT_OCTAVE8_FP8_7B) {
-                        stage_weights_subfmt25_part1(lid & 63u, g, tm_cur);
-                    } else if (tm_cur.eff_sub == LSI4_GPU_TILE_SUBFMT_T1_SWMMAC_IU4_2OF4) {
-                        stage_weights_subfmt1_part1(lid & 63u, wg_m0, g, tm_cur, hm);
-                    } else if (tm_cur.eff_sub == LSI4_GPU_TILE_SUBFMT_T2_WMMA_IU4_DENSE
-                               || tm_cur.eff_sub == LSI4_GPU_TILE_SUBFMT_T2_ASYM_AFFINE_IU4) {
-                        stage_weights_subfmt2_part1(lid & 63u, wg_m0, kg16, g, tm_cur);
-                    } else if (tm_cur.eff_sub == LSI4_GPU_TILE_SUBFMT_T4_SWMMAC_IU8_2OF4) {
-                        stage_weights_subfmt5_part1(lid & 63u, wg_m0, kg16, g, tm_cur);
+                if (LSI4_VK_SPEC_LOCAL_SIZE_X < 128u) {
+                    for (uint pass = 0u; pass < 2u; ++pass) {
+                        uint a_lid = pass * 64u + lid;
+                        if (cur_h64) {
+                            stage_h64_acts_16col(a_lid, wg_n0, blk64, g, num_b64, xfl_slot);
+                        } else {
+                            stage_acts_16col(a_lid, wg_n0, kg16, act_dt, direct_i8, has_perm_k, xfl_slot);
+                        }
+                    }
+                }
+            } else if (split_w256) {
+                if (lid < 128u) {
+                    if (!is_raw_mode && tm_cur.ok) {
+                        if (tm_cur.eff_sub == LSI4_GPU_TILE_SUBFMT_OCTAVE8_FP8_7B) {
+                            stage_weights_subfmt25_part1(lid & 63u, g, tm_cur);
+                        } else if (tm_cur.eff_sub == LSI4_GPU_TILE_SUBFMT_T1_SWMMAC_IU4_2OF4) {
+                            stage_weights_subfmt1_part1(lid & 63u, wg_m0, g, tm_cur, hm);
+                        } else if (tm_cur.eff_sub == LSI4_GPU_TILE_SUBFMT_T2_WMMA_IU4_DENSE
+                                   || tm_cur.eff_sub == LSI4_GPU_TILE_SUBFMT_T2_ASYM_AFFINE_IU4) {
+                            stage_weights_subfmt2_part1(lid & 63u, wg_m0, kg16, g, tm_cur);
+                        } else if (tm_cur.eff_sub == LSI4_GPU_TILE_SUBFMT_T4_SWMMAC_IU8_2OF4) {
+                            stage_weights_subfmt5_part1(lid & 63u, wg_m0, kg16, g, tm_cur);
+                        }
+                    }
+                } else {
+                    if (cur_h64) {
+                        stage_h64_acts_16col(lid - 128u, wg_n0, blk64, g, num_b64, xfl_slot);
+                    } else {
+                        stage_acts_16col(lid - 128u, wg_n0, kg16, act_dt, direct_i8, has_perm_k, xfl_slot);
                     }
                 }
             } else {
-                if (cur_h64) {
-                    stage_h64_acts_16col(lid - 128u, wg_n0, blk64, g, num_b64, xfl_slot);
-                } else {
-                    stage_acts_16col(lid - 128u, wg_n0, kg16, act_dt, direct_i8, has_perm_k, xfl_slot);
-                }
-            }
-#else
-            else {
                 for (uint pass = 0u; pass < 2u; ++pass) {
                     uint a_lid = pass * 64u + (lid - 64u);
                     if (cur_h64) {
@@ -1859,17 +1870,17 @@ void main() {
                     }
                 }
             }
-#endif
             barrier();
 
 #if LSI4_VK_USE_COOPMAT_INT8 == 1
             // Tier A: Cooperative Matrix int8 x int8 -> int32 across all 3 activation limbs (b2, b1, b0)
             // and both hi/lo weight limbs using exact Z ring identities (vnni_bias_hoist_finSum_exact &
             // vnni_u8_u8_xor128_hoist_exact in DirectMatrixCoreAndSuperacc.lean:2507-2528), folding
-            // each limb in-place into sub[ELEMS_PER_THREAD] (-24 live VGPRs vs 9 separate reg arrays).
+            // each limb in-place into sub[MAX_ELEMS_PER_THREAD] (-24 live VGPRs vs 9 separate reg arrays).
             uint m_tiles = 32u / SPEC_CM_M;
             uint n_tiles = 32u / SPEC_CM_N;
-            uint k_steps = 16u / min(SPEC_CM_K, 16u);
+            uint eff_cm_k = min(SPEC_CM_K, 16u);
+            uint k_steps = 16u / eff_cm_k;
             uint total_ot = m_tiles * n_tiles;
             uint wg_xfl = s_wg_xfl[xfl_slot];
             if (lid == 0u) {
@@ -1877,13 +1888,13 @@ void main() {
             }
 
 #if LSI4_VK_GEMM_INT_MODE == 1
-            StickySuperAccI128 sub_arr[ELEMS_PER_THREAD];
+            StickySuperAccI128 sub_arr[MAX_ELEMS_PER_THREAD];
 #else
-            StickyAccI64 sub_arr[ELEMS_PER_THREAD];
+            StickyAccI64 sub_arr[MAX_ELEMS_PER_THREAD];
 #endif
             {
                 // Hi-weight limb x activation b2 (signed int8), optionally folded with b1 and b0
-                for (uint ot = gl_SubgroupID; ot < total_ot; ot += gl_NumSubgroups) {
+                for (uint ot = gl_SubgroupID; ot < total_ot; ot += LSI4_VK_SPEC_NUM_SUBGROUPS) {
                     uint mt = ot / n_tiles;
                     uint nt = ot - mt * n_tiles;
                     uint m0 = mt * SPEC_CM_M;
@@ -1891,7 +1902,7 @@ void main() {
                     coopmat<int, gl_ScopeSubgroup, SPEC_CM_M, SPEC_CM_N, gl_MatrixUseAccumulator> mC =
                         coopmat<int, gl_ScopeSubgroup, SPEC_CM_M, SPEC_CM_N, gl_MatrixUseAccumulator>(0);
                     for (uint kt = 0u; kt < k_steps; ++kt) {
-                        uint k0 = kt * min(SPEC_CM_K, 16u);
+                        uint k0 = kt * eff_cm_k;
                         coopmat<int8_t, gl_ScopeSubgroup, SPEC_CM_M, SPEC_CM_K, gl_MatrixUseA> mA;
                         coopmat<int8_t, gl_ScopeSubgroup, SPEC_CM_K, SPEC_CM_N, gl_MatrixUseB> mB;
                         coopMatLoad(mA, s_w, m0 * 16u + k0, 16u, gl_CooperativeMatrixLayoutRowMajor);
@@ -1901,14 +1912,14 @@ void main() {
                     coopMatStore(mC, s_c, m0 * 32u + n0, 32u, gl_CooperativeMatrixLayoutRowMajor);
                 }
                 barrier();
-                Lsi4I64 dot_hi[ELEMS_PER_THREAD];
+                Lsi4I64 dot_hi[MAX_ELEMS_PER_THREAD];
                 for (uint e = 0u; e < ELEMS_PER_THREAD; ++e) {
-                    dot_hi[e] = lsi4_i64_from_i32(s_c[lid + e * uint(LSI4_VK_LOCAL_SIZE_X)]);
+                    dot_hi[e] = lsi4_i64_from_i32(s_c[lid + e * LSI4_VK_SPEC_LOCAL_SIZE_X]);
                 }
 
                 if ((wg_xfl & 2u) != 0u) {
                     barrier();
-                    for (uint ot = gl_SubgroupID; ot < total_ot; ot += gl_NumSubgroups) {
+                    for (uint ot = gl_SubgroupID; ot < total_ot; ot += LSI4_VK_SPEC_NUM_SUBGROUPS) {
                         uint mt = ot / n_tiles;
                         uint nt = ot - mt * n_tiles;
                         uint m0 = mt * SPEC_CM_M;
@@ -1916,7 +1927,7 @@ void main() {
                         coopmat<int, gl_ScopeSubgroup, SPEC_CM_M, SPEC_CM_N, gl_MatrixUseAccumulator> mC =
                             coopmat<int, gl_ScopeSubgroup, SPEC_CM_M, SPEC_CM_N, gl_MatrixUseAccumulator>(0);
                         for (uint kt = 0u; kt < k_steps; ++kt) {
-                            uint k0 = kt * min(SPEC_CM_K, 16u);
+                            uint k0 = kt * eff_cm_k;
                             coopmat<int8_t, gl_ScopeSubgroup, SPEC_CM_M, SPEC_CM_K, gl_MatrixUseA> mA;
                             coopmat<int8_t, gl_ScopeSubgroup, SPEC_CM_K, SPEC_CM_N, gl_MatrixUseB> mB;
                             coopMatLoad(mA, s_w, m0 * 16u + k0, 16u, gl_CooperativeMatrixLayoutRowMajor);
@@ -1927,7 +1938,7 @@ void main() {
                     }
                     barrier();
                     for (uint e = 0u; e < ELEMS_PER_THREAD; ++e) {
-                        uint idx = lid + e * uint(LSI4_VK_LOCAL_SIZE_X);
+                        uint idx = lid + e * LSI4_VK_SPEC_LOCAL_SIZE_X;
                         uint t_loc = idx & 31u;
                         if ((s_x_flags[t_loc] & 2u) != 0u) {
                             uint r_loc = idx >> 5u;
@@ -1941,7 +1952,7 @@ void main() {
 
                 if ((wg_xfl & 4u) != 0u) {
                     barrier();
-                    for (uint ot = gl_SubgroupID; ot < total_ot; ot += gl_NumSubgroups) {
+                    for (uint ot = gl_SubgroupID; ot < total_ot; ot += LSI4_VK_SPEC_NUM_SUBGROUPS) {
                         uint mt = ot / n_tiles;
                         uint nt = ot - mt * n_tiles;
                         uint m0 = mt * SPEC_CM_M;
@@ -1949,7 +1960,7 @@ void main() {
                         coopmat<int, gl_ScopeSubgroup, SPEC_CM_M, SPEC_CM_N, gl_MatrixUseAccumulator> mC =
                             coopmat<int, gl_ScopeSubgroup, SPEC_CM_M, SPEC_CM_N, gl_MatrixUseAccumulator>(0);
                         for (uint kt = 0u; kt < k_steps; ++kt) {
-                            uint k0 = kt * min(SPEC_CM_K, 16u);
+                            uint k0 = kt * eff_cm_k;
                             coopmat<int8_t, gl_ScopeSubgroup, SPEC_CM_M, SPEC_CM_K, gl_MatrixUseA> mA;
                             coopmat<int8_t, gl_ScopeSubgroup, SPEC_CM_K, SPEC_CM_N, gl_MatrixUseB> mB;
                             coopMatLoad(mA, s_w, m0 * 16u + k0, 16u, gl_CooperativeMatrixLayoutRowMajor);
@@ -1960,7 +1971,7 @@ void main() {
                     }
                     barrier();
                     for (uint e = 0u; e < ELEMS_PER_THREAD; ++e) {
-                        uint idx = lid + e * uint(LSI4_VK_LOCAL_SIZE_X);
+                        uint idx = lid + e * LSI4_VK_SPEC_LOCAL_SIZE_X;
                         uint t_loc = idx & 31u;
                         uint xfl = s_x_flags[t_loc];
                         if ((xfl & 4u) != 0u) {
@@ -1977,7 +1988,7 @@ void main() {
 #if LSI4_VK_GEMM_INT_MODE == 0
                 if (fast_blk64_i64) {
                     for (uint e = 0u; e < ELEMS_PER_THREAD; ++e) {
-                        uint idx = lid + e * uint(LSI4_VK_LOCAL_SIZE_X);
+                        uint idx = lid + e * LSI4_VK_SPEC_LOCAL_SIZE_X;
                         uint r_loc = idx >> 5u;
                         uint t_loc = idx & 31u;
                         uint rm = wg_m0 + r_loc;
@@ -2016,7 +2027,7 @@ void main() {
                 } else
 #endif
                 for (uint e = 0u; e < ELEMS_PER_THREAD; ++e) {
-                    uint idx = lid + e * uint(LSI4_VK_LOCAL_SIZE_X);
+                    uint idx = lid + e * LSI4_VK_SPEC_LOCAL_SIZE_X;
                     uint r_loc = idx >> 5u;
                     uint t_loc = idx & 31u;
                     uint rm = wg_m0 + r_loc;
@@ -2050,7 +2061,7 @@ void main() {
             if ((wg_xfl & LSI4_W_LIMB_HAS_LO) != 0u) {
                 // Secondary weight limb (signed `lo_w` on subfmt 4/9/11 or unsigned `w_lo - 128` otherwise)
                 barrier();
-                for (uint ot = gl_SubgroupID; ot < total_ot; ot += gl_NumSubgroups) {
+                for (uint ot = gl_SubgroupID; ot < total_ot; ot += LSI4_VK_SPEC_NUM_SUBGROUPS) {
                     uint mt = ot / n_tiles;
                     uint nt = ot - mt * n_tiles;
                     uint m0 = mt * SPEC_CM_M;
@@ -2058,7 +2069,7 @@ void main() {
                     coopmat<int, gl_ScopeSubgroup, SPEC_CM_M, SPEC_CM_N, gl_MatrixUseAccumulator> mC =
                         coopmat<int, gl_ScopeSubgroup, SPEC_CM_M, SPEC_CM_N, gl_MatrixUseAccumulator>(0);
                     for (uint kt = 0u; kt < k_steps; ++kt) {
-                        uint k0 = kt * min(SPEC_CM_K, 16u);
+                        uint k0 = kt * eff_cm_k;
                         coopmat<int8_t, gl_ScopeSubgroup, SPEC_CM_M, SPEC_CM_K, gl_MatrixUseA> mA;
                         coopmat<int8_t, gl_ScopeSubgroup, SPEC_CM_K, SPEC_CM_N, gl_MatrixUseB> mB;
                         coopMatLoad(mA, s_w_lo_i8, m0 * 16u + k0, 16u, gl_CooperativeMatrixLayoutRowMajor);
@@ -2068,9 +2079,9 @@ void main() {
                     coopMatStore(mC, s_c, m0 * 32u + n0, 32u, gl_CooperativeMatrixLayoutRowMajor);
                 }
                 barrier();
-                Lsi4I64 dot_lo[ELEMS_PER_THREAD];
+                Lsi4I64 dot_lo[MAX_ELEMS_PER_THREAD];
                 for (uint e = 0u; e < ELEMS_PER_THREAD; ++e) {
-                    uint idx = lid + e * uint(LSI4_VK_LOCAL_SIZE_X);
+                    uint idx = lid + e * LSI4_VK_SPEC_LOCAL_SIZE_X;
                     uint r_loc = idx >> 5u;
                     uint t_loc = idx & 31u;
                     bool lo_signed = (s_w_has_lo[r_loc] & LSI4_W_LIMB_LO_SIGNED) != 0u;
@@ -2079,7 +2090,7 @@ void main() {
 
                 if ((wg_xfl & 2u) != 0u) {
                     barrier();
-                    for (uint ot = gl_SubgroupID; ot < total_ot; ot += gl_NumSubgroups) {
+                    for (uint ot = gl_SubgroupID; ot < total_ot; ot += LSI4_VK_SPEC_NUM_SUBGROUPS) {
                         uint mt = ot / n_tiles;
                         uint nt = ot - mt * n_tiles;
                         uint m0 = mt * SPEC_CM_M;
@@ -2087,7 +2098,7 @@ void main() {
                         coopmat<int, gl_ScopeSubgroup, SPEC_CM_M, SPEC_CM_N, gl_MatrixUseAccumulator> mC =
                             coopmat<int, gl_ScopeSubgroup, SPEC_CM_M, SPEC_CM_N, gl_MatrixUseAccumulator>(0);
                         for (uint kt = 0u; kt < k_steps; ++kt) {
-                            uint k0 = kt * min(SPEC_CM_K, 16u);
+                            uint k0 = kt * eff_cm_k;
                             coopmat<int8_t, gl_ScopeSubgroup, SPEC_CM_M, SPEC_CM_K, gl_MatrixUseA> mA;
                             coopmat<int8_t, gl_ScopeSubgroup, SPEC_CM_K, SPEC_CM_N, gl_MatrixUseB> mB;
                             coopMatLoad(mA, s_w_lo_i8, m0 * 16u + k0, 16u, gl_CooperativeMatrixLayoutRowMajor);
@@ -2098,7 +2109,7 @@ void main() {
                     }
                     barrier();
                     for (uint e = 0u; e < ELEMS_PER_THREAD; ++e) {
-                        uint idx = lid + e * uint(LSI4_VK_LOCAL_SIZE_X);
+                        uint idx = lid + e * LSI4_VK_SPEC_LOCAL_SIZE_X;
                         uint t_loc = idx & 31u;
                         if ((s_x_flags[t_loc] & 2u) != 0u) {
                             uint r_loc = idx >> 5u;
@@ -2113,7 +2124,7 @@ void main() {
 
                 if ((wg_xfl & 4u) != 0u) {
                     barrier();
-                    for (uint ot = gl_SubgroupID; ot < total_ot; ot += gl_NumSubgroups) {
+                    for (uint ot = gl_SubgroupID; ot < total_ot; ot += LSI4_VK_SPEC_NUM_SUBGROUPS) {
                         uint mt = ot / n_tiles;
                         uint nt = ot - mt * n_tiles;
                         uint m0 = mt * SPEC_CM_M;
@@ -2121,7 +2132,7 @@ void main() {
                         coopmat<int, gl_ScopeSubgroup, SPEC_CM_M, SPEC_CM_N, gl_MatrixUseAccumulator> mC =
                             coopmat<int, gl_ScopeSubgroup, SPEC_CM_M, SPEC_CM_N, gl_MatrixUseAccumulator>(0);
                         for (uint kt = 0u; kt < k_steps; ++kt) {
-                            uint k0 = kt * min(SPEC_CM_K, 16u);
+                            uint k0 = kt * eff_cm_k;
                             coopmat<int8_t, gl_ScopeSubgroup, SPEC_CM_M, SPEC_CM_K, gl_MatrixUseA> mA;
                             coopmat<int8_t, gl_ScopeSubgroup, SPEC_CM_K, SPEC_CM_N, gl_MatrixUseB> mB;
                             coopMatLoad(mA, s_w_lo_i8, m0 * 16u + k0, 16u, gl_CooperativeMatrixLayoutRowMajor);
@@ -2132,7 +2143,7 @@ void main() {
                     }
                     barrier();
                     for (uint e = 0u; e < ELEMS_PER_THREAD; ++e) {
-                        uint idx = lid + e * uint(LSI4_VK_LOCAL_SIZE_X);
+                        uint idx = lid + e * LSI4_VK_SPEC_LOCAL_SIZE_X;
                         uint t_loc = idx & 31u;
                         uint xfl = s_x_flags[t_loc];
                         if ((xfl & 4u) != 0u) {
@@ -2148,7 +2159,7 @@ void main() {
                 }
 
                 for (uint e = 0u; e < ELEMS_PER_THREAD; ++e) {
-                    uint idx = lid + e * uint(LSI4_VK_LOCAL_SIZE_X);
+                    uint idx = lid + e * LSI4_VK_SPEC_LOCAL_SIZE_X;
                     uint r_loc = idx >> 5u;
                     uint t_loc = idx & 31u;
                     uint rm = wg_m0 + r_loc;
@@ -2182,7 +2193,7 @@ void main() {
             if ((wg_xfl & 16u) != 0u) {
                 // Lo0-weight limb (w_lo0 - 128) for exact 3-limb raw FP8 E4M3 merged directly into sub_arr
                 barrier();
-                for (uint ot = gl_SubgroupID; ot < total_ot; ot += gl_NumSubgroups) {
+                for (uint ot = gl_SubgroupID; ot < total_ot; ot += LSI4_VK_SPEC_NUM_SUBGROUPS) {
                     uint mt = ot / n_tiles;
                     uint nt = ot - mt * n_tiles;
                     uint m0 = mt * SPEC_CM_M;
@@ -2190,7 +2201,7 @@ void main() {
                     coopmat<int, gl_ScopeSubgroup, SPEC_CM_M, SPEC_CM_N, gl_MatrixUseAccumulator> mC =
                         coopmat<int, gl_ScopeSubgroup, SPEC_CM_M, SPEC_CM_N, gl_MatrixUseAccumulator>(0);
                     for (uint kt = 0u; kt < k_steps; ++kt) {
-                        uint k0 = kt * min(SPEC_CM_K, 16u);
+                        uint k0 = kt * eff_cm_k;
                         coopmat<int8_t, gl_ScopeSubgroup, SPEC_CM_M, SPEC_CM_K, gl_MatrixUseA> mA;
                         coopmat<int8_t, gl_ScopeSubgroup, SPEC_CM_K, SPEC_CM_N, gl_MatrixUseB> mB;
                         coopMatLoad(mA, s_w_lo0_i8, m0 * 16u + k0, 16u, gl_CooperativeMatrixLayoutRowMajor);
@@ -2200,16 +2211,16 @@ void main() {
                     coopMatStore(mC, s_c, m0 * 32u + n0, 32u, gl_CooperativeMatrixLayoutRowMajor);
                 }
                 barrier();
-                Lsi4I64 dot_lo0[ELEMS_PER_THREAD];
+                Lsi4I64 dot_lo0[MAX_ELEMS_PER_THREAD];
                 for (uint e = 0u; e < ELEMS_PER_THREAD; ++e) {
-                    uint idx = lid + e * uint(LSI4_VK_LOCAL_SIZE_X);
+                    uint idx = lid + e * LSI4_VK_SPEC_LOCAL_SIZE_X;
                     uint t_loc = idx & 31u;
                     dot_lo0[e] = lsi4_i64_from_i32(s_c[idx] + (s_x_b2_sum[t_loc] << 7));
                 }
 
                 if ((wg_xfl & 2u) != 0u) {
                     barrier();
-                    for (uint ot = gl_SubgroupID; ot < total_ot; ot += gl_NumSubgroups) {
+                    for (uint ot = gl_SubgroupID; ot < total_ot; ot += LSI4_VK_SPEC_NUM_SUBGROUPS) {
                         uint mt = ot / n_tiles;
                         uint nt = ot - mt * n_tiles;
                         uint m0 = mt * SPEC_CM_M;
@@ -2217,7 +2228,7 @@ void main() {
                         coopmat<int, gl_ScopeSubgroup, SPEC_CM_M, SPEC_CM_N, gl_MatrixUseAccumulator> mC =
                             coopmat<int, gl_ScopeSubgroup, SPEC_CM_M, SPEC_CM_N, gl_MatrixUseAccumulator>(0);
                         for (uint kt = 0u; kt < k_steps; ++kt) {
-                            uint k0 = kt * min(SPEC_CM_K, 16u);
+                            uint k0 = kt * eff_cm_k;
                             coopmat<int8_t, gl_ScopeSubgroup, SPEC_CM_M, SPEC_CM_K, gl_MatrixUseA> mA;
                             coopmat<int8_t, gl_ScopeSubgroup, SPEC_CM_K, SPEC_CM_N, gl_MatrixUseB> mB;
                             coopMatLoad(mA, s_w_lo0_i8, m0 * 16u + k0, 16u, gl_CooperativeMatrixLayoutRowMajor);
@@ -2228,7 +2239,7 @@ void main() {
                     }
                     barrier();
                     for (uint e = 0u; e < ELEMS_PER_THREAD; ++e) {
-                        uint idx = lid + e * uint(LSI4_VK_LOCAL_SIZE_X);
+                        uint idx = lid + e * LSI4_VK_SPEC_LOCAL_SIZE_X;
                         uint t_loc = idx & 31u;
                         if ((s_x_flags[t_loc] & 2u) != 0u) {
                             uint r_loc = idx >> 5u;
@@ -2242,7 +2253,7 @@ void main() {
 
                 if ((wg_xfl & 4u) != 0u) {
                     barrier();
-                    for (uint ot = gl_SubgroupID; ot < total_ot; ot += gl_NumSubgroups) {
+                    for (uint ot = gl_SubgroupID; ot < total_ot; ot += LSI4_VK_SPEC_NUM_SUBGROUPS) {
                         uint mt = ot / n_tiles;
                         uint nt = ot - mt * n_tiles;
                         uint m0 = mt * SPEC_CM_M;
@@ -2250,7 +2261,7 @@ void main() {
                         coopmat<int, gl_ScopeSubgroup, SPEC_CM_M, SPEC_CM_N, gl_MatrixUseAccumulator> mC =
                             coopmat<int, gl_ScopeSubgroup, SPEC_CM_M, SPEC_CM_N, gl_MatrixUseAccumulator>(0);
                         for (uint kt = 0u; kt < k_steps; ++kt) {
-                            uint k0 = kt * min(SPEC_CM_K, 16u);
+                            uint k0 = kt * eff_cm_k;
                             coopmat<int8_t, gl_ScopeSubgroup, SPEC_CM_M, SPEC_CM_K, gl_MatrixUseA> mA;
                             coopmat<int8_t, gl_ScopeSubgroup, SPEC_CM_K, SPEC_CM_N, gl_MatrixUseB> mB;
                             coopMatLoad(mA, s_w_lo0_i8, m0 * 16u + k0, 16u, gl_CooperativeMatrixLayoutRowMajor);
@@ -2261,7 +2272,7 @@ void main() {
                     }
                     barrier();
                     for (uint e = 0u; e < ELEMS_PER_THREAD; ++e) {
-                        uint idx = lid + e * uint(LSI4_VK_LOCAL_SIZE_X);
+                        uint idx = lid + e * LSI4_VK_SPEC_LOCAL_SIZE_X;
                         uint t_loc = idx & 31u;
                         uint xfl = s_x_flags[t_loc];
                         if ((xfl & 4u) != 0u) {
@@ -2276,7 +2287,7 @@ void main() {
                 }
 
                 for (uint e = 0u; e < ELEMS_PER_THREAD; ++e) {
-                    uint idx = lid + e * uint(LSI4_VK_LOCAL_SIZE_X);
+                    uint idx = lid + e * LSI4_VK_SPEC_LOCAL_SIZE_X;
                     uint r_loc = idx >> 5u;
                     uint t_loc = idx & 31u;
                     uint rm = wg_m0 + r_loc;
@@ -2299,7 +2310,7 @@ void main() {
             if ((wg_xfl & LSI4_W_LIMB_HAS_LO00) != 0u) {
                 // Quaternary unsigned weight limb (`w_lo00 - 128` on subfmt 15/17) at -24 exponent shift
                 barrier();
-                for (uint ot = gl_SubgroupID; ot < total_ot; ot += gl_NumSubgroups) {
+                for (uint ot = gl_SubgroupID; ot < total_ot; ot += LSI4_VK_SPEC_NUM_SUBGROUPS) {
                     uint mt = ot / n_tiles;
                     uint nt = ot - mt * n_tiles;
                     uint m0 = mt * SPEC_CM_M;
@@ -2307,7 +2318,7 @@ void main() {
                     coopmat<int, gl_ScopeSubgroup, SPEC_CM_M, SPEC_CM_N, gl_MatrixUseAccumulator> mC =
                         coopmat<int, gl_ScopeSubgroup, SPEC_CM_M, SPEC_CM_N, gl_MatrixUseAccumulator>(0);
                     for (uint kt = 0u; kt < k_steps; ++kt) {
-                        uint k0 = kt * min(SPEC_CM_K, 16u);
+                        uint k0 = kt * eff_cm_k;
                         coopmat<int8_t, gl_ScopeSubgroup, SPEC_CM_M, SPEC_CM_K, gl_MatrixUseA> mA;
                         coopmat<int8_t, gl_ScopeSubgroup, SPEC_CM_K, SPEC_CM_N, gl_MatrixUseB> mB;
                         coopMatLoad(mA, s_w_lo00_i8, m0 * 16u + k0, 16u, gl_CooperativeMatrixLayoutRowMajor);
@@ -2317,16 +2328,16 @@ void main() {
                     coopMatStore(mC, s_c, m0 * 32u + n0, 32u, gl_CooperativeMatrixLayoutRowMajor);
                 }
                 barrier();
-                Lsi4I64 dot_lo00[ELEMS_PER_THREAD];
+                Lsi4I64 dot_lo00[MAX_ELEMS_PER_THREAD];
                 for (uint e = 0u; e < ELEMS_PER_THREAD; ++e) {
-                    uint idx = lid + e * uint(LSI4_VK_LOCAL_SIZE_X);
+                    uint idx = lid + e * LSI4_VK_SPEC_LOCAL_SIZE_X;
                     uint t_loc = idx & 31u;
                     dot_lo00[e] = lsi4_i64_from_i32(s_c[idx] + (s_x_b2_sum[t_loc] << 7));
                 }
 
                 if ((wg_xfl & 2u) != 0u) {
                     barrier();
-                    for (uint ot = gl_SubgroupID; ot < total_ot; ot += gl_NumSubgroups) {
+                    for (uint ot = gl_SubgroupID; ot < total_ot; ot += LSI4_VK_SPEC_NUM_SUBGROUPS) {
                         uint mt = ot / n_tiles;
                         uint nt = ot - mt * n_tiles;
                         uint m0 = mt * SPEC_CM_M;
@@ -2334,7 +2345,7 @@ void main() {
                         coopmat<int, gl_ScopeSubgroup, SPEC_CM_M, SPEC_CM_N, gl_MatrixUseAccumulator> mC =
                             coopmat<int, gl_ScopeSubgroup, SPEC_CM_M, SPEC_CM_N, gl_MatrixUseAccumulator>(0);
                         for (uint kt = 0u; kt < k_steps; ++kt) {
-                            uint k0 = kt * min(SPEC_CM_K, 16u);
+                            uint k0 = kt * eff_cm_k;
                             coopmat<int8_t, gl_ScopeSubgroup, SPEC_CM_M, SPEC_CM_K, gl_MatrixUseA> mA;
                             coopmat<int8_t, gl_ScopeSubgroup, SPEC_CM_K, SPEC_CM_N, gl_MatrixUseB> mB;
                             coopMatLoad(mA, s_w_lo00_i8, m0 * 16u + k0, 16u, gl_CooperativeMatrixLayoutRowMajor);
@@ -2345,7 +2356,7 @@ void main() {
                     }
                     barrier();
                     for (uint e = 0u; e < ELEMS_PER_THREAD; ++e) {
-                        uint idx = lid + e * uint(LSI4_VK_LOCAL_SIZE_X);
+                        uint idx = lid + e * LSI4_VK_SPEC_LOCAL_SIZE_X;
                         uint t_loc = idx & 31u;
                         if ((s_x_flags[t_loc] & 2u) != 0u) {
                             uint r_loc = idx >> 5u;
@@ -2359,7 +2370,7 @@ void main() {
 
                 if ((wg_xfl & 4u) != 0u) {
                     barrier();
-                    for (uint ot = gl_SubgroupID; ot < total_ot; ot += gl_NumSubgroups) {
+                    for (uint ot = gl_SubgroupID; ot < total_ot; ot += LSI4_VK_SPEC_NUM_SUBGROUPS) {
                         uint mt = ot / n_tiles;
                         uint nt = ot - mt * n_tiles;
                         uint m0 = mt * SPEC_CM_M;
@@ -2367,7 +2378,7 @@ void main() {
                         coopmat<int, gl_ScopeSubgroup, SPEC_CM_M, SPEC_CM_N, gl_MatrixUseAccumulator> mC =
                             coopmat<int, gl_ScopeSubgroup, SPEC_CM_M, SPEC_CM_N, gl_MatrixUseAccumulator>(0);
                         for (uint kt = 0u; kt < k_steps; ++kt) {
-                            uint k0 = kt * min(SPEC_CM_K, 16u);
+                            uint k0 = kt * eff_cm_k;
                             coopmat<int8_t, gl_ScopeSubgroup, SPEC_CM_M, SPEC_CM_K, gl_MatrixUseA> mA;
                             coopmat<int8_t, gl_ScopeSubgroup, SPEC_CM_K, SPEC_CM_N, gl_MatrixUseB> mB;
                             coopMatLoad(mA, s_w_lo00_i8, m0 * 16u + k0, 16u, gl_CooperativeMatrixLayoutRowMajor);
@@ -2378,7 +2389,7 @@ void main() {
                     }
                     barrier();
                     for (uint e = 0u; e < ELEMS_PER_THREAD; ++e) {
-                        uint idx = lid + e * uint(LSI4_VK_LOCAL_SIZE_X);
+                        uint idx = lid + e * LSI4_VK_SPEC_LOCAL_SIZE_X;
                         uint t_loc = idx & 31u;
                         uint xfl = s_x_flags[t_loc];
                         if ((xfl & 4u) != 0u) {
@@ -2393,7 +2404,7 @@ void main() {
                 }
 
                 for (uint e = 0u; e < ELEMS_PER_THREAD; ++e) {
-                    uint idx = lid + e * uint(LSI4_VK_LOCAL_SIZE_X);
+                    uint idx = lid + e * LSI4_VK_SPEC_LOCAL_SIZE_X;
                     uint r_loc = idx >> 5u;
                     uint t_loc = idx & 31u;
                     uint rm = wg_m0 + r_loc;
@@ -2418,7 +2429,7 @@ void main() {
             if (!fast_blk64_i64)
 #endif
             for (uint e = 0u; e < ELEMS_PER_THREAD; ++e) {
-                uint idx = lid + e * uint(LSI4_VK_LOCAL_SIZE_X);
+                uint idx = lid + e * LSI4_VK_SPEC_LOCAL_SIZE_X;
                 uint r_loc = idx >> 5u;
                 uint t_loc = idx & 31u;
                 uint rm = wg_m0 + r_loc;
@@ -2700,7 +2711,7 @@ void main() {
             bool do_csr_blk = ((pc.aux_flags & 16u) != 0u) && ((pc.call_flags & LSI4_MC_CALL_INLINE_CSR) != 0u);
             for (uint e = 0u; e < ELEMS_PER_THREAD; ++e) {
                 if (do_csr_blk) {
-                    uint idx = lid + e * uint(LSI4_VK_LOCAL_SIZE_X);
+                    uint idx = lid + e * LSI4_VK_SPEC_LOCAL_SIZE_X;
                     uint rm = wg_m0 + (idx >> 5u);
                     uint tok = wg_n0 + (idx & 31u);
                     if (rm < pc.M && tok < pc.N) {
@@ -2751,7 +2762,7 @@ void main() {
         && (((hm.comp_cfg0 >> 16u) & 0xFFu) != LSI4_GPU_COMP_SCALE_NONE);
 
     for (uint e = 0u; e < ELEMS_PER_THREAD; ++e) {
-        uint idx = lid + e * uint(LSI4_VK_LOCAL_SIZE_X);
+        uint idx = lid + e * LSI4_VK_SPEC_LOCAL_SIZE_X;
         uint r_loc = idx >> 5u;
         uint t_loc = idx & 31u;
         uint rm = wg_m0 + r_loc;
@@ -2871,7 +2882,7 @@ layout(push_constant) uniform VerifyGemmPush {
 } pc;
 
 void main() {
-    uint row = gl_WorkGroupID.y * uint(LSI4_VK_LOCAL_SIZE_X) + gl_LocalInvocationID.x;
+    uint row = gl_WorkGroupID.y * LSI4_VK_SPEC_LOCAL_SIZE_X + gl_LocalInvocationID.x;
     uint col = gl_WorkGroupID.x;
     if (row >= pc.M || col >= pc.N) {
         return;
@@ -3101,7 +3112,7 @@ void main() {
             uint pk1 = w_buf0.data[row_w_base + b * 2u + 1u];
             if (pc.op_kind == 4u) {
                 uint x_base = col * (pc.K >> 2u) + b * 4u;
-                bool uni_sg = ((gl_WorkGroupID.y + 1u) * uint(LSI4_VK_LOCAL_SIZE_X) <= pc.M);
+                bool uni_sg = ((gl_WorkGroupID.y + 1u) * LSI4_VK_SPEC_LOCAL_SIZE_X <= pc.M);
                 int dot_i32 = 0;
                 for (uint wj = 0u; wj < 2u; ++wj) {
                     uint pk = (wj == 0u) ? pk0 : pk1;

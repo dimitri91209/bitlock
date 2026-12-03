@@ -50,7 +50,7 @@
 #include "moe_common.glsl"
 #endif
 
-layout(local_size_x = LSI4_VK_LOCAL_SIZE_X, local_size_y = 1, local_size_z = 1) in;
+LSI4_VK_DECLARE_LOCAL_SIZE_1D()
 
 #if LSI4_VK_MOE_BUCKET_MODE == 0
 
@@ -69,14 +69,14 @@ layout(push_constant) uniform MoeBucketPush {
     uint recip_top_k;
 } pc;
 
-// 512*4 + 512*4 + 256*4 = 5,120 B << 16,384 B Vulkan 1.3 minimum shared-memory limit.
+// Worst-case at LSI4_VK_SPEC_LOCAL_SIZE_X = 256: 512*4 + 512*4 + 256*4 = 5,120 B << 16,384 B.
 shared uint s_counts[512];
 shared uint s_cursors[512];
-shared uint s_chunk_eid[LSI4_VK_LOCAL_SIZE_X];
+shared uint s_chunk_eid[LSI4_VK_SPEC_LOCAL_SIZE_X];
 
 void main() {
     uint lid = gl_LocalInvocationID.x;
-    uint wg_sz = uint(LSI4_VK_LOCAL_SIZE_X);
+    uint wg_sz = LSI4_VK_SPEC_LOCAL_SIZE_X;
     uint num_exp = pc.num_experts;
     uint total_r = pc.n_tokens * pc.top_k;
     bool use_lds_hist = (num_exp <= 512u);
@@ -241,7 +241,7 @@ void main() {
     uint route_start = wl.y;
     uint route_count = wl.z;
 
-    uint col = gl_WorkGroupID.x * uint(LSI4_VK_LOCAL_SIZE_X) + gl_LocalInvocationID.x;
+    uint col = gl_WorkGroupID.x * LSI4_VK_SPEC_LOCAL_SIZE_X + gl_LocalInvocationID.x;
     if (col >= pc.inter_dim) {
         return;
     }

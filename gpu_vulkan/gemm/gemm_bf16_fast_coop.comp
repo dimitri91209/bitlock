@@ -49,6 +49,10 @@
 #define LSI4_VK_USE_COOPMAT_BF16 0
 #endif
 
+#if LSI4_VK_USE_COOPMAT_BF16 == 1 && !defined(LSI4_VK_DEFAULT_LOCAL_SIZE_X)
+#define LSI4_VK_DEFAULT_LOCAL_SIZE_X 128
+#endif
+
 #include "storage_accessors.glsl"
 #define LSI4_VK_ENABLE_SUB30_UNPACK 1
 #include "packed_float_unpack.glsl"
@@ -60,9 +64,10 @@
 layout(constant_id = 0) const uint SPEC_CM_M = 16u;
 layout(constant_id = 1) const uint SPEC_CM_N = 16u;
 layout(constant_id = 2) const uint SPEC_CM_K = 16u;
+LSI4_VK_DECLARE_FIXED_LOCAL_SIZE_1D(128)
+#else
+LSI4_VK_DECLARE_LOCAL_SIZE_1D()
 #endif
-
-layout(local_size_x = LSI4_VK_LOCAL_SIZE_X, local_size_y = 1, local_size_z = 1) in;
 
 #if LSI4_VK_GEMM_BF16_MODE == 0
 
@@ -197,19 +202,13 @@ void store_bf16_gemm_output(uint tok_n, uint rm, float acc_val, uint out_dt, uin
     }
 }
 
-void stage_bf16_weights_blk64(
-    uint lid,
-    uint wg_m0,
-    uint blk64,
-    uint num_b64,
-    bool pre_csr_active,
-    inout uint csr_cur,
-    uint csr_end
-) {
+const uint MAX_BF16_W_STEPS = 2u;
+
 #if LSI4_VK_GEMM_BF16_MODE == 1
+void stage_bf16_weights_blk64(uint lid, uint wg_m0, uint blk64) {
     // Native T7 Passthrough BF16: 32 rows x 32 u32 pairs = 1,024 u32 words -> 1024 / WG_SIZE loads/thread.
     bool aligned_k = ((pc.K & 1u) == 0u);
-    for (uint idx = lid; idx < 1024u; idx += uint(LSI4_VK_LOCAL_SIZE_X)) {
+    for (uint idx = lid; idx < 1024u; idx += LSI4_VK_SPEC_LOCAL_SIZE_X) {
         uint r_loc = idx >> 5u;
         uint cp = idx & 31u;
         uint rm = wg_m0 + r_loc;
@@ -231,14 +230,29 @@ void stage_bf16_weights_blk64(
         s_w_u32[idx] = pair_u;
 #endif
     }
+}
 #else
-    // Compressed BF16 swizzled Wave32 tiles: 2 vertical [16 x 64] tiles x 2 g-pairs x 32 lanes = ALL 128 threads active!
+void stage_bf16_weights_blk64(
+    uint lid,
+    uint wg_m0,
+    uint blk64,
+    uint num_b64,
+    bool pre_csr_active,
+    inout uint csr_cur[MAX_BF16_W_STEPS],
+    uint csr_end[MAX_BF16_W_STEPS]
+) {
+    // Compressed BF16 swizzled Wave32 tiles: 2 vertical [16 x 64] tiles x 2 g-pairs x 32 lanes = 128 virtual lanes.
     bool has_tile_dir = (pc.aux_flags & 1u) != 0u;
     uint num_b_tot = mc_plan_buf.data[LSI4_MC_WORD_BUCKET_COUNT];
+    uint bf16_w_steps = (LSI4_VK_SPEC_LOCAL_SIZE_X < 128u)
+        ? (128u / LSI4_VK_SPEC_LOCAL_SIZE_X)
+        : 1u;
     if (lid < 128u) {
-        uint sub_t = lid >> 6u;
-        uint g_pair = (lid >> 5u) & 1u;
-        uint lane32 = lid & 31u;
+        for (uint ws = 0u; ws < bf16_w_steps; ++ws) {
+        uint lid_v = lid + ws * LSI4_VK_SPEC_LOCAL_SIZE_X;
+        uint sub_t = lid_v >> 6u;
+        uint g_pair = (lid_v >> 5u) & 1u;
+        uint lane32 = lid_v & 31u;
         uint id16 = lane32 & 15u;
         uint half16 = lane32 >> 4u;
         uint tile_m = (wg_m0 >> 4u) + sub_t;
@@ -277,7 +291,7 @@ void stage_bf16_weights_blk64(
         }
 
         uint g_start = g_pair * 2u;
-        if (!valid_tile && !(pre_csr_active && csr_cur < csr_end)) {
+        if (!valid_tile && !(pre_csr_active && csr_cur[ws] < csr_end[ws])) {
             if (g_pair == 0u && half16 == 0u) {
                 s_row_mul[r_loc] = 1.0;
             }
@@ -437,25 +451,28 @@ void stage_bf16_weights_blk64(
                 uint cp0 = g * 8u + half16 * 4u;
                 if (pre_csr_active) {
                     uint col8_lo = blk64 * 64u + cp0 * 2u;
-                    while (csr_cur < csr_end) {
-                        uint c_col = csr_ck_buf.data[csr_cur];
+                    uint cur = csr_cur[ws];
+                    uint end = csr_end[ws];
+                    while (cur < end) {
+                        uint c_col = csr_ck_buf.data[cur];
                         if (c_col < col8_lo) {
-                            csr_cur += 1u;
+                            cur += 1u;
                             continue;
                         }
                         if (c_col >= col8_lo + 8u) {
                             break;
                         }
                         if (c_col < pc.K) {
-                            uint cv = csr_cv_buf.data[csr_cur];
+                            uint cv = csr_cv_buf.data[cur];
                             if (row_ps && ((cv & 0x7F800000u) != 0u)) {
                                 cv += (8u << 23u);
                             }
                             uint rel = c_col - col8_lo;
                             patch_packed_u16_lane(p[rel >> 1u], rel & 1u, cv >> 16u);
                         }
-                        csr_cur += 1u;
+                        cur += 1u;
                     }
+                    csr_cur[ws] = cur;
                 }
                 for (uint k = 0u; k < 4u; ++k) {
                     uint col_e = blk64 * 64u + (cp0 + k) * 2u;
@@ -470,12 +487,13 @@ void stage_bf16_weights_blk64(
                 }
             }
         }
+        }
     }
-#endif
 }
+#endif
 
 void stage_bf16_acts_blk64(uint lid, uint wg_n0, uint blk64, uint act_dt, bool fast_bf16) {
-    for (uint idx = lid; idx < 1024u; idx += uint(LSI4_VK_LOCAL_SIZE_X)) {
+    for (uint idx = lid; idx < 1024u; idx += LSI4_VK_SPEC_LOCAL_SIZE_X) {
         uint t_loc = idx >> 5u;
         uint cp = idx & 31u;
         uint tok = wg_n0 + t_loc;
@@ -508,19 +526,24 @@ void main() {
     bool pre_csr_active = ((pc.aux_flags & 2u) != 0u)
         && ((pc.call_flags & LSI4_MC_CALL_INLINE_CSR) != 0u)
         && ((pc.call_flags & LSI4_MC_CALL_TORCH_STAGE_RNE) != 0u);
-    uint csr_cur = 0u;
-    uint csr_end = 0u;
-    if (pre_csr_active && lid < 128u) {
-        uint rm_init = wg_m0 + (lid >> 6u) * 16u + (lid & 15u);
-        if (rm_init < pc.M) {
-            csr_cur = csr_ro_buf.data[rm_init];
-            csr_end = csr_ro_buf.data[rm_init + 1u];
+    uint bf16_w_steps = (LSI4_VK_SPEC_LOCAL_SIZE_X < 128u)
+        ? (128u / LSI4_VK_SPEC_LOCAL_SIZE_X)
+        : 1u;
+    uint csr_cur[MAX_BF16_W_STEPS];
+    uint csr_end[MAX_BF16_W_STEPS];
+    for (uint ws = 0u; ws < bf16_w_steps; ++ws) {
+        uint lid_v = lid + ws * LSI4_VK_SPEC_LOCAL_SIZE_X;
+        uint rm_init = wg_m0 + (lid_v >> 6u) * 16u + (lid_v & 15u);
+        if (pre_csr_active && lid_v < 128u && rm_init < pc.M) {
+            csr_cur[ws] = csr_ro_buf.data[rm_init];
+            csr_end[ws] = csr_ro_buf.data[rm_init + 1u];
+        } else {
+            csr_cur[ws] = 0u;
+            csr_end[ws] = 0u;
         }
     }
 #else
     const bool pre_csr_active = false;
-    uint csr_cur = 0u;
-    const uint csr_end = 0u;
 #endif
 
 #if LSI4_VK_USE_COOPMAT_BF16 == 1
@@ -529,7 +552,7 @@ void main() {
     uint k_tiles = 64u / SPEC_CM_K;
     uint total_out_tiles = m_tiles * n_tiles;
     uint sg_id = gl_SubgroupID;
-    uint sg_cnt = gl_NumSubgroups;
+    uint sg_cnt = LSI4_VK_SPEC_NUM_SUBGROUPS;
 
     // Hold up to 4 subgroup cooperative-matrix accumulators in registers (zero s_c traffic in K-loop!).
     coopmat<float, gl_ScopeSubgroup, SPEC_CM_M, SPEC_CM_N, gl_MatrixUseAccumulator> mAcc0 =
@@ -542,14 +565,18 @@ void main() {
         coopmat<float, gl_ScopeSubgroup, SPEC_CM_M, SPEC_CM_N, gl_MatrixUseAccumulator>(0.0);
     bool use_reg_acc = (total_out_tiles <= sg_cnt * 4u);
     if (!use_reg_acc) {
-        for (uint idx = lid; idx < 1024u; idx += uint(LSI4_VK_LOCAL_SIZE_X)) {
+        for (uint idx = lid; idx < 1024u; idx += LSI4_VK_SPEC_LOCAL_SIZE_X) {
             s_c[idx] = 0.0;
         }
         barrier();
     }
 
     for (uint blk64 = 0u; blk64 < num_b64; ++blk64) {
+#if LSI4_VK_GEMM_BF16_MODE == 0
         stage_bf16_weights_blk64(lid, wg_m0, blk64, num_b64, pre_csr_active, csr_cur, csr_end);
+#else
+        stage_bf16_weights_blk64(lid, wg_m0, blk64);
+#endif
         stage_bf16_acts_blk64(lid, wg_n0, blk64, act_dt, fast_bf16);
         barrier();
 
@@ -629,12 +656,13 @@ void main() {
                 }
                 barrier();
             }
-            const uint STEP_ELEMS = 1024u / uint(LSI4_VK_LOCAL_SIZE_X);
+            const uint MAX_STEP_ELEMS = 16u;
+            uint STEP_ELEMS = 1024u / LSI4_VK_SPEC_LOCAL_SIZE_X;
             for (uint kt = 0u; kt < k_tiles; ++kt) {
                 uint k0 = kt * SPEC_CM_K;
-                float prev_c[STEP_ELEMS];
+                float prev_c[MAX_STEP_ELEMS];
                 for (uint e = 0u; e < STEP_ELEMS; ++e) {
-                    prev_c[e] = s_c[lid + e * uint(LSI4_VK_LOCAL_SIZE_X)];
+                    prev_c[e] = s_c[lid + e * LSI4_VK_SPEC_LOCAL_SIZE_X];
                 }
                 barrier();
                 for (uint ot = sg_id; ot < total_out_tiles; ot += sg_cnt) {
@@ -653,9 +681,9 @@ void main() {
                     coopMatStore(mD, s_c, m0 * 32u + n0, 32u, gl_CooperativeMatrixLayoutRowMajor);
                 }
                 barrier();
-                float d_step[STEP_ELEMS];
+                float d_step[MAX_STEP_ELEMS];
                 for (uint e = 0u; e < STEP_ELEMS; ++e) {
-                    uint idx = lid + e * uint(LSI4_VK_LOCAL_SIZE_X);
+                    uint idx = lid + e * LSI4_VK_SPEC_LOCAL_SIZE_X;
                     d_step[e] = s_c[idx];
                     s_c[idx] = prev_c[e];
                 }
@@ -677,7 +705,7 @@ void main() {
                 barrier();
 #if LSI4_VK_GEMM_BF16_MODE == 0
                 for (uint e = 0u; e < STEP_ELEMS; ++e) {
-                    uint idx = lid + e * uint(LSI4_VK_LOCAL_SIZE_X);
+                    uint idx = lid + e * LSI4_VK_SPEC_LOCAL_SIZE_X;
                     float r_scale = s_row_mul[idx >> 5u];
                     if (r_scale != 1.0) {
                         precise float step_s = d_step[e] * r_scale;
@@ -726,7 +754,7 @@ void main() {
         barrier();
     }
 
-    for (uint idx = lid; idx < 1024u; idx += uint(LSI4_VK_LOCAL_SIZE_X)) {
+    for (uint idx = lid; idx < 1024u; idx += LSI4_VK_SPEC_LOCAL_SIZE_X) {
         uint r_loc = idx >> 5u;
         uint t_loc = idx & 31u;
         uint rm = wg_m0 + r_loc;
@@ -736,20 +764,25 @@ void main() {
         }
     }
 #else
-    // Tier B/C Portable: 1024 outputs (32x32) distributed evenly across LSI4_VK_LOCAL_SIZE_X threads.
-    const uint ELEMS_PER_THREAD = 1024u / uint(LSI4_VK_LOCAL_SIZE_X);
-    float acc[ELEMS_PER_THREAD];
+    // Tier B/C Portable: 1024 outputs (32x32) distributed evenly across LSI4_VK_SPEC_LOCAL_SIZE_X threads.
+    const uint MAX_ELEMS_PER_THREAD = 16u;
+    uint ELEMS_PER_THREAD = 1024u / LSI4_VK_SPEC_LOCAL_SIZE_X;
+    float acc[MAX_ELEMS_PER_THREAD];
     for (uint e = 0u; e < ELEMS_PER_THREAD; ++e) {
         acc[e] = 0.0;
     }
 
     for (uint blk64 = 0u; blk64 < num_b64; ++blk64) {
+#if LSI4_VK_GEMM_BF16_MODE == 0
         stage_bf16_weights_blk64(lid, wg_m0, blk64, num_b64, pre_csr_active, csr_cur, csr_end);
+#else
+        stage_bf16_weights_blk64(lid, wg_m0, blk64);
+#endif
         stage_bf16_acts_blk64(lid, wg_n0, blk64, act_dt, fast_bf16);
         barrier();
 
         for (uint e = 0u; e < ELEMS_PER_THREAD; ++e) {
-            uint idx = lid + e * uint(LSI4_VK_LOCAL_SIZE_X);
+            uint idx = lid + e * LSI4_VK_SPEC_LOCAL_SIZE_X;
             uint r_loc = idx >> 5u;
             uint t_loc = idx & 31u;
             if (wg_m0 + r_loc < pc.M && wg_n0 + t_loc < pc.N) {
@@ -785,7 +818,7 @@ void main() {
     }
 
     for (uint e = 0u; e < ELEMS_PER_THREAD; ++e) {
-        uint idx = lid + e * uint(LSI4_VK_LOCAL_SIZE_X);
+        uint idx = lid + e * LSI4_VK_SPEC_LOCAL_SIZE_X;
         uint r_loc = idx >> 5u;
         uint t_loc = idx & 31u;
         uint rm = wg_m0 + r_loc;

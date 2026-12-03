@@ -63,7 +63,7 @@ layout(constant_id = 1) const uint SPEC_CM_N = 16u;
 layout(constant_id = 2) const uint SPEC_CM_K = 16u;
 #endif
 
-layout(local_size_x = LSI4_VK_LOCAL_SIZE_X, local_size_y = 1, local_size_z = 1) in;
+LSI4_VK_DECLARE_LOCAL_SIZE_1D()
 
 layout(set = 0, binding = 0, std430) readonly buffer ExpertTableBuf { uint data[]; } exp_table_buf;
 layout(set = 0, binding = 1, std430) readonly buffer WorklistBuf { uvec4 data[]; } worklist_buf;
@@ -840,6 +840,9 @@ void finalize_moe_int_proj_sticky(
     }
 }
 
+const uint MAX_MOE_INT_ELEMS = 4u;
+const uint MOE_INT_COOP_ELEMS_PER_THREAD = 256u / LSI4_VK_SPEC_LOCAL_SIZE_X;
+
 void run_batched_proj_16x16_int(
     uint pbase,
     uint tile_m,
@@ -848,13 +851,12 @@ void run_batched_proj_16x16_int(
     uint K,
     uint act_dt,
     uint lid,
-    out StickyAccI64 out_acc0,
-    out StickyAccI64 out_acc1
+    out StickyAccI64 out_acc[MAX_MOE_INT_ELEMS]
 ) {
-    out_acc0 = sticky_acc_i64_zero();
-    out_acc1 = sticky_acc_i64_zero();
+    for (uint p = 0u; p < MAX_MOE_INT_ELEMS; ++p) {
+        out_acc[p] = sticky_acc_i64_zero();
+    }
     uint num_b64 = (K + 63u) >> 6u;
-    uint passes = (uint(LSI4_VK_LOCAL_SIZE_X) == 128u) ? 2u : 1u;
 
 #if LSI4_VK_USE_COOPMAT_INT8 == 1
     uint sg_id = gl_SubgroupID;
@@ -924,8 +926,8 @@ void run_batched_proj_16x16_int(
             }
             barrier();
 
-            for (uint p = 0u; p < passes; ++p) {
-                uint idx = lid + p * 128u;
+            for (uint p = 0u; p < MOE_INT_COOP_ELEMS_PER_THREAD; ++p) {
+                uint idx = lid + p * LSI4_VK_SPEC_LOCAL_SIZE_X;
                 uint r_loc = idx >> 4u;
                 uint t_loc = idx & 15u;
                 if (t_loc < route_count) {
@@ -933,13 +935,12 @@ void run_batched_proj_16x16_int(
                     int ws128 = (s_w_sum[r_loc * 2u + 0u] + s_w_sum[r_loc * 2u + 1u]) * 128;
                     int d1 = ((wg_xfl & 2u) != 0u) ? (s_c_b1[idx] + ws128) : 0;
                     int d0 = ((wg_xfl & 4u) != 0u) ? (s_c_b0[idx] + ws128) : 0;
-                    if (p == 0u) out_acc0 = merge_16col_dot_into_sticky(out_acc0, r_loc, t_loc, d2, d1, d0);
-                    else         out_acc1 = merge_16col_dot_into_sticky(out_acc1, r_loc, t_loc, d2, d1, d0);
+                    out_acc[p] = merge_16col_dot_into_sticky(out_acc[p], r_loc, t_loc, d2, d1, d0);
                 }
             }
 #else
-            for (uint p = 0u; p < passes; ++p) {
-                uint idx = lid + p * 128u;
+            for (uint p = 0u; p < MOE_INT_COOP_ELEMS_PER_THREAD; ++p) {
+                uint idx = lid + p * LSI4_VK_SPEC_LOCAL_SIZE_X;
                 uint r_loc = idx >> 4u;
                 uint t_loc = idx & 15u;
                 if (t_loc < route_count) {
@@ -956,8 +957,7 @@ void run_batched_proj_16x16_int(
                             if (hb1) d1 = vk_dot4_su_i32(ww, s_x_b1_u32[t_loc * 4u + wi], d1);
                             if (hb0) d0 = vk_dot4_su_i32(ww, s_x_b0_u32[t_loc * 4u + wi], d0);
                         }
-                        if (p == 0u) out_acc0 = merge_16col_dot_into_sticky(out_acc0, r_loc, t_loc, d2, d1, d0);
-                        else         out_acc1 = merge_16col_dot_into_sticky(out_acc1, r_loc, t_loc, d2, d1, d0);
+                        out_acc[p] = merge_16col_dot_into_sticky(out_acc[p], r_loc, t_loc, d2, d1, d0);
                     }
                 }
             }
@@ -998,7 +998,6 @@ void main() {
     uint exp_base = eid * LSI4_VK_MOE_EXPERT_WORDS;
     uint act_dt = pc.act_dtype & 0xFFu;
     uint local_tile_m = gl_WorkGroupID.x;
-    uint passes = (uint(LSI4_VK_LOCAL_SIZE_X) == 128u) ? 2u : 1u;
 
 #if LSI4_VK_MOE_INT_MODE == 0
     for (uint gu = 0u; gu < 2u; ++gu) {
@@ -1006,16 +1005,16 @@ void main() {
         uint row_off = exp_table_buf.data[pbase + LSI4_VK_MOE_W_ROW_OFFSET];
         uint M_total = exp_table_buf.data[pbase + LSI4_VK_MOE_W_M_TOTAL_ROWS];
         uint tile_m = (row_off >> 4u) + local_tile_m;
-        StickyAccI64 a0, a1;
-        run_batched_proj_16x16_int(pbase, tile_m, route_count, M_total, pc.k_dim, act_dt, lid, a0, a1);
+        StickyAccI64 a_arr[MAX_MOE_INT_ELEMS];
+        run_batched_proj_16x16_int(pbase, tile_m, route_count, M_total, pc.k_dim, act_dt, lid, a_arr);
 
-        for (uint p = 0u; p < passes; ++p) {
-            uint idx = lid + p * 128u;
+        for (uint p = 0u; p < MOE_INT_COOP_ELEMS_PER_THREAD; ++p) {
+            uint idx = lid + p * LSI4_VK_SPEC_LOCAL_SIZE_X;
             uint r16 = idx >> 4u;
             uint loc = idx & 15u;
             uint rm_local = local_tile_m * 16u + r16;
             if (loc < route_count && rm_local < pc.out_dim) {
-                StickyAccI64 cur = (p == 0u) ? a0 : a1;
+                StickyAccI64 cur = a_arr[p];
                 uint nf = 0u;
                 finalize_moe_int_proj_sticky(pbase, rm_local, row_off + rm_local, s_route_row[loc], pc.k_dim, act_dt, cur, nf);
                 uint vb = encode_sticky_i64_or_nonfin_to_dtype_int(cur, nf, LSI4_GPU_DTYPE_F32);
@@ -1048,18 +1047,18 @@ void main() {
     uint row_off = exp_table_buf.data[pbase + LSI4_VK_MOE_W_ROW_OFFSET];
     uint M_total = exp_table_buf.data[pbase + LSI4_VK_MOE_W_M_TOTAL_ROWS];
     uint tile_m = (row_off >> 4u) + local_tile_m;
-    StickyAccI64 a0, a1;
-    run_batched_proj_16x16_int(pbase, tile_m, route_count, M_total, pc.k_dim, act_dt, lid, a0, a1);
+    StickyAccI64 a_arr[MAX_MOE_INT_ELEMS];
+    run_batched_proj_16x16_int(pbase, tile_m, route_count, M_total, pc.k_dim, act_dt, lid, a_arr);
 
     uint out_dt = pc.out_dtype_flags & 0xFFu;
     bool direct_y = (pc.call_flags & LSI4_VK_MOE_DOWN_DIRECT_WRITE_Y) != 0u;
-    for (uint p = 0u; p < passes; ++p) {
-        uint idx = lid + p * 128u;
+    for (uint p = 0u; p < MOE_INT_COOP_ELEMS_PER_THREAD; ++p) {
+        uint idx = lid + p * LSI4_VK_SPEC_LOCAL_SIZE_X;
         uint r16 = idx >> 4u;
         uint loc = idx & 15u;
         uint rm_local = local_tile_m * 16u + r16;
         if (loc < route_count && rm_local < pc.out_dim) {
-            StickyAccI64 cur = (p == 0u) ? a0 : a1;
+            StickyAccI64 cur = a_arr[p];
             uint nf = 0u;
             finalize_moe_int_proj_sticky(pbase, rm_local, row_off + rm_local, s_route_row[loc], pc.k_dim, act_dt, cur, nf);
             uint r_slot = sorted_routes_buf.data[(route_start + loc) * 2u + 1u];

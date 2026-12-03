@@ -50,7 +50,7 @@
 #include "fp32_u128_epilogue.glsl"
 #endif
 
-layout(local_size_x = LSI4_VK_LOCAL_SIZE_X, local_size_y = 1, local_size_z = 1) in;
+LSI4_VK_DECLARE_LOCAL_SIZE_1D()
 
 layout(set = 0, binding = 0, std430) readonly buffer PlanesBuf { uint data[]; } planes_buf;
 layout(set = 0, binding = 1, std430) readonly buffer McPlanBuf { uint data[]; } mc_plan_buf;
@@ -87,17 +87,17 @@ layout(push_constant) uniform GemmStrictPush {
     uint aux_flags;      // bit0=tile_dir, bit1=csr, bit2=bias, bit3=raw, bit4=scale, bit5=qzeros, bit6=g_idx, bit7=plane_b
 } pc;
 
-// Shared memory:
+// Shared memory (worst-case at LSI4_VK_SPEC_LOCAL_SIZE_X = 256):
 //   2,048 B (s_wht) + 4,096 B (s_w_*) + 1,024 B (s_x_nat_bits) + 4,096 B (s_xh64_*) = 11,264 B << 16,384 B.
 shared uint s_w_lo[256];
 shared uint s_w_hi[256];
 shared int s_w_exp[256];
 shared uint s_w_meta[256];
 shared uint s_x_nat_bits[256];
-shared uint s_xh64_lo[LSI4_VK_LOCAL_SIZE_X];
-shared uint s_xh64_hi[LSI4_VK_LOCAL_SIZE_X];
-shared int s_xh64_exp[LSI4_VK_LOCAL_SIZE_X];
-shared uint s_xh64_nf[LSI4_VK_LOCAL_SIZE_X];
+shared uint s_xh64_lo[LSI4_VK_SPEC_LOCAL_SIZE_X];
+shared uint s_xh64_hi[LSI4_VK_SPEC_LOCAL_SIZE_X];
+shared int s_xh64_exp[LSI4_VK_SPEC_LOCAL_SIZE_X];
+shared uint s_xh64_nf[LSI4_VK_SPEC_LOCAL_SIZE_X];
 
 #if LSI4_VK_GEMM_STRICT_MODE == 1
 void accum_pair_gemm(
@@ -179,21 +179,22 @@ void main() {
     }
     bool any_h64 = !is_raw && ((mc_flags & (LSI4_VK_MC_FLAG_ANY_H64 | LSI4_MC_STATIC_HAS_H64_CSR)) != 0u);
 
-    const uint ELEMS_PER_THREAD = 256u / uint(LSI4_VK_LOCAL_SIZE_X);
-    const uint TOK_STEP = uint(LSI4_VK_LOCAL_SIZE_X) >> 6u;
+    const uint MAX_ELEMS_PER_THREAD = 4u;
+    uint ELEMS_PER_THREAD = 256u / LSI4_VK_SPEC_LOCAL_SIZE_X;
+    uint TOK_STEP = LSI4_VK_SPEC_LOCAL_SIZE_X >> 6u;
 #if LSI4_VK_GEMM_STRICT_MODE == 1
-    StickySuperAccI128 acc[ELEMS_PER_THREAD];
+    StickySuperAccI128 acc[MAX_ELEMS_PER_THREAD];
     for (uint e = 0u; e < ELEMS_PER_THREAD; ++e) acc[e] = sticky_superacc_i128_zero();
 #else
-    StickyAccI64 acc[ELEMS_PER_THREAD];
+    StickyAccI64 acc[MAX_ELEMS_PER_THREAD];
     for (uint e = 0u; e < ELEMS_PER_THREAD; ++e) acc[e] = sticky_acc_i64_zero();
 #endif
-    uint nonfin[ELEMS_PER_THREAD];
+    uint nonfin[MAX_ELEMS_PER_THREAD];
     for (uint e = 0u; e < ELEMS_PER_THREAD; ++e) nonfin[e] = 0u;
 
     if (!any_h64) {
         for (uint k0 = 0u; k0 < pc.K; k0 += 16u) {
-            for (uint idx = lid; idx < 256u; idx += uint(LSI4_VK_LOCAL_SIZE_X)) {
+            for (uint idx = lid; idx < 256u; idx += LSI4_VK_SPEC_LOCAL_SIZE_X) {
                 uint r_loc = idx >> 4u;
                 uint c_loc = idx & 15u;
                 uint rm = wg_m0 + r_loc;
@@ -224,7 +225,7 @@ void main() {
 
             uint k_lim = min(16u, pc.K - k0);
             for (uint e = 0u; e < ELEMS_PER_THREAD; ++e) {
-                uint idx = lid + e * uint(LSI4_VK_LOCAL_SIZE_X);
+                uint idx = lid + e * LSI4_VK_SPEC_LOCAL_SIZE_X;
                 uint r_loc = idx >> 4u;
                 uint t_loc = idx & 15u;
                 if (wg_m0 + r_loc < pc.M && wg_n0 + t_loc < pc.N) {
@@ -252,10 +253,10 @@ void main() {
         uint h_cv = mc_plan_buf.data[LSI4_VK_MC_WORD_H64_CSR_CV_OFF];
         bool do_h64_csr = (h_ro != 0u && h_ck != 0u && h_cv != 0u)
             && ((pc.call_flags & LSI4_MC_CALL_INLINE_CSR) != 0u);
-        uint h_it[ELEMS_PER_THREAD];
-        uint h_end[ELEMS_PER_THREAD];
+        uint h_it[MAX_ELEMS_PER_THREAD];
+        uint h_end[MAX_ELEMS_PER_THREAD];
         for (uint e = 0u; e < ELEMS_PER_THREAD; ++e) {
-            uint idx = lid + e * uint(LSI4_VK_LOCAL_SIZE_X);
+            uint idx = lid + e * LSI4_VK_SPEC_LOCAL_SIZE_X;
             uint rm_e = wg_m0 + (idx >> 4u);
             h_it[e] = (do_h64_csr && rm_e < pc.M) ? mc_plan_buf.data[h_ro + rm_e] : 0u;
             h_end[e] = (do_h64_csr && rm_e < pc.M) ? mc_plan_buf.data[h_ro + rm_e + 1u] : 0u;
@@ -289,7 +290,7 @@ void main() {
 
                 if (do_h64_csr) {
                     for (uint e = 0u; e < ELEMS_PER_THREAD; ++e) {
-                        uint idx = lid + e * uint(LSI4_VK_LOCAL_SIZE_X);
+                        uint idx = lid + e * LSI4_VK_SPEC_LOCAL_SIZE_X;
                         uint r_loc = idx >> 4u;
                         uint t_loc = idx & 15u;
                         uint rm_e = wg_m0 + r_loc;
@@ -332,7 +333,7 @@ void main() {
                 for (uint g = 0u; g < 4u; ++g) {
                     uint k0 = k_blk + g * 16u;
                     if (k0 >= pc.K) break;
-                    for (uint idx = lid; idx < 256u; idx += uint(LSI4_VK_LOCAL_SIZE_X)) {
+                    for (uint idx = lid; idx < 256u; idx += LSI4_VK_SPEC_LOCAL_SIZE_X) {
                         uint r_loc = idx >> 4u;
                         uint c_loc = idx & 15u;
                         uint rm = wg_m0 + r_loc;
@@ -363,7 +364,7 @@ void main() {
 
                     uint k_lim = min(16u, pc.K - k0);
                     for (uint e = 0u; e < ELEMS_PER_THREAD; ++e) {
-                        uint idx = lid + e * uint(LSI4_VK_LOCAL_SIZE_X);
+                        uint idx = lid + e * LSI4_VK_SPEC_LOCAL_SIZE_X;
                         uint r_loc = idx >> 4u;
                         uint t_loc = idx & 15u;
                         if (wg_m0 + r_loc < pc.M && t_loc >= t_base && t_loc < min(t_base + TOK_STEP, tok_cnt_wg)) {
@@ -411,7 +412,7 @@ void main() {
     bool has_acc_prev = (pc.call_flags & LSI4_MC_CALL_ACCUMULATE) != 0u;
 
     for (uint e = 0u; e < ELEMS_PER_THREAD; ++e) {
-        uint idx = lid + e * uint(LSI4_VK_LOCAL_SIZE_X);
+        uint idx = lid + e * LSI4_VK_SPEC_LOCAL_SIZE_X;
         uint r_loc = idx >> 4u;
         uint t_loc = idx & 15u;
         uint rm = wg_m0 + r_loc;

@@ -49,7 +49,7 @@
 #include "storage_accessors.glsl"
 #include "splitk_epilogue_common.glsl"
 
-layout(local_size_x = LSI4_VK_LOCAL_SIZE_X, local_size_y = 1, local_size_z = 1) in;
+LSI4_VK_DECLARE_LOCAL_SIZE_1D()
 
 #if LSI4_VK_ROPE_MODE == 0
 
@@ -236,7 +236,7 @@ void main() {
 #if LSI4_VK_ROPE_MODE == 0
     if (head_wg < pc.n_q_heads) {
         uint q_base = (tok * pc.n_q_heads + head_wg) * pc.head_dim;
-        for (uint i = lid; i < half_rot; i += uint(LSI4_VK_LOCAL_SIZE_X)) {
+        for (uint i = lid; i < half_rot; i += LSI4_VK_SPEC_LOCAL_SIZE_X) {
             float inv_freq = exp(-log_theta * (float(2u * i) / float(rot_dim)));
             float angle = float(pos) * inv_freq * fscale;
             uint c_b = round_f32_bits_to_dtype_f32_bits_int(floatBitsToUint(cos(angle)), in_dt);
@@ -245,7 +245,7 @@ void main() {
             uint x2_b = LSI4_LOAD_ACT_F32_BITS(q_in_buf.data, q_base + i + half_rot, in_dt);
             BACKBONE_ROPE_PAIR_STORE(q_out_buf.data, q_base + i, q_base + i + half_rot, x1_b, x2_b, c_b, s_b, out_dt);
         }
-        for (uint d = rot_dim + lid; d < pc.head_dim; d += uint(LSI4_VK_LOCAL_SIZE_X)) {
+        for (uint d = rot_dim + lid; d < pc.head_dim; d += LSI4_VK_SPEC_LOCAL_SIZE_X) {
             float xv = uintBitsToFloat(LSI4_LOAD_ACT_F32_BITS(q_in_buf.data, q_base + d, in_dt));
             BACKBONE_STORE_TYPED(q_out_buf.data, q_base + d, xv, out_dt);
         }
@@ -256,7 +256,7 @@ void main() {
         }
         uint kv_in_base = (tok * pc.n_kv_heads + h_kv) * pc.head_dim;
         uint cache_base = (h_kv * pc.max_seq_len + pos) * pc.head_dim;
-        for (uint i = lid; i < half_rot; i += uint(LSI4_VK_LOCAL_SIZE_X)) {
+        for (uint i = lid; i < half_rot; i += LSI4_VK_SPEC_LOCAL_SIZE_X) {
             float inv_freq = exp(-log_theta * (float(2u * i) / float(rot_dim)));
             float angle = float(pos) * inv_freq * fscale;
             uint c_b = round_f32_bits_to_dtype_f32_bits_int(floatBitsToUint(cos(angle)), in_dt);
@@ -265,11 +265,11 @@ void main() {
             uint k2_b = LSI4_LOAD_ACT_F32_BITS(k_in_buf.data, kv_in_base + i + half_rot, in_dt);
             BACKBONE_ROPE_PAIR_STORE(k_cache_buf.data, cache_base + i, cache_base + i + half_rot, k1_b, k2_b, c_b, s_b, out_dt);
         }
-        for (uint d = rot_dim + lid; d < pc.head_dim; d += uint(LSI4_VK_LOCAL_SIZE_X)) {
+        for (uint d = rot_dim + lid; d < pc.head_dim; d += LSI4_VK_SPEC_LOCAL_SIZE_X) {
             float kv = uintBitsToFloat(LSI4_LOAD_ACT_F32_BITS(k_in_buf.data, kv_in_base + d, in_dt));
             BACKBONE_STORE_TYPED(k_cache_buf.data, cache_base + d, kv, out_dt);
         }
-        for (uint d = lid; d < pc.head_dim; d += uint(LSI4_VK_LOCAL_SIZE_X)) {
+        for (uint d = lid; d < pc.head_dim; d += LSI4_VK_SPEC_LOCAL_SIZE_X) {
             float vv = uintBitsToFloat(LSI4_LOAD_ACT_F32_BITS(v_in_buf.data, kv_in_base + d, in_dt));
             BACKBONE_STORE_TYPED(v_cache_buf.data, cache_base + d, vv, out_dt);
         }
@@ -286,7 +286,7 @@ void main() {
     uint q_out_base = (tok * pc.n_heads + head_wg) * pc.head_dim;
     uint cache_base = (head_wg * pc.max_seq_len + pos) * pc.head_dim;
 
-    for (uint i = lid; i < half_rot; i += uint(LSI4_VK_LOCAL_SIZE_X)) {
+    for (uint i = lid; i < half_rot; i += LSI4_VK_SPEC_LOCAL_SIZE_X) {
         float inv_freq = exp(-log_theta * (float(2u * i) / float(rot_dim)));
         float angle = float(pos) * inv_freq * fscale;
         uint c_b = round_f32_bits_to_dtype_f32_bits_int(floatBitsToUint(cos(angle)), in_dt);
@@ -300,13 +300,13 @@ void main() {
         uint k2_b = LSI4_LOAD_ACT_F32_BITS(qkv_in_buf.data, k_in_off + i + half_rot, in_dt);
         BACKBONE_ROPE_PAIR_STORE(k_cache_buf.data, cache_base + i, cache_base + i + half_rot, k1_b, k2_b, c_b, s_b, out_dt);
     }
-    for (uint d = rot_dim + lid; d < pc.head_dim; d += uint(LSI4_VK_LOCAL_SIZE_X)) {
+    for (uint d = rot_dim + lid; d < pc.head_dim; d += LSI4_VK_SPEC_LOCAL_SIZE_X) {
         float qv = uintBitsToFloat(LSI4_LOAD_ACT_F32_BITS(qkv_in_buf.data, q_in_off + d, in_dt));
         float kv = uintBitsToFloat(LSI4_LOAD_ACT_F32_BITS(qkv_in_buf.data, k_in_off + d, in_dt));
         BACKBONE_STORE_TYPED(q_out_buf.data, q_out_base + d, qv, out_dt);
         BACKBONE_STORE_TYPED(k_cache_buf.data, cache_base + d, kv, out_dt);
     }
-    for (uint d = lid; d < pc.head_dim; d += uint(LSI4_VK_LOCAL_SIZE_X)) {
+    for (uint d = lid; d < pc.head_dim; d += LSI4_VK_SPEC_LOCAL_SIZE_X) {
         float vv = uintBitsToFloat(LSI4_LOAD_ACT_F32_BITS(qkv_in_buf.data, v_in_off + d, in_dt));
         BACKBONE_STORE_TYPED(v_cache_buf.data, cache_base + d, vv, out_dt);
     }

@@ -43,16 +43,16 @@
 #define LSI4_VK_USE_BDA 0
 #endif
 
-#ifndef LSI4_VK_LOCAL_SIZE_X
-#if LSI4_VK_PROFILE_FULL == 1
-#define LSI4_VK_LOCAL_SIZE_X 256
+#ifndef LSI4_VK_DEFAULT_LOCAL_SIZE_X
+#if (LSI4_VK_PROFILE_FULL == 1) || (LSI4_VK_USE_INT64 == 1)
+#define LSI4_VK_DEFAULT_LOCAL_SIZE_X 256
 #else
-#define LSI4_VK_LOCAL_SIZE_X 128
+#define LSI4_VK_DEFAULT_LOCAL_SIZE_X 128
 #endif
 #endif
 
 // ============================================================================
-// 1. Specialization Constant IDs & Storage Capability Bitmask
+// 1. Specialization Constant IDs, Canonical Spec Constants & Storage Bitmask
 //    Matches engine/src/backends/vulkan/{pipeline_cache, device_caps}.rs bit-for-bit.
 // ============================================================================
 
@@ -62,6 +62,17 @@ const uint LSI4_VK_SPEC_ID_CM_K          = 2u;
 const uint LSI4_VK_SPEC_ID_SUBGROUP_SIZE = 3u;
 const uint LSI4_VK_SPEC_ID_STORAGE_FLAGS = 4u;
 const uint LSI4_VK_SPEC_ID_LOCAL_SIZE_X  = 5u;
+
+layout(constant_id = 3) const uint LSI4_VK_SPEC_SUBGROUP_SIZE = 32u;
+layout(constant_id = 4) const uint LSI4_VK_SPEC_STORAGE_FLAGS = 0u;
+layout(constant_id = 5) const uint LSI4_VK_SPEC_LOCAL_SIZE_X  = uint(LSI4_VK_DEFAULT_LOCAL_SIZE_X);
+
+const bool LSI4_VK_SPEC_IS_SG32       = (LSI4_VK_SPEC_SUBGROUP_SIZE == 32u);
+const uint LSI4_VK_SPEC_NUM_SUBGROUPS = LSI4_VK_SPEC_LOCAL_SIZE_X / LSI4_VK_SPEC_SUBGROUP_SIZE;
+const uint LSI4_VK_SPEC_K_SPLITS      = LSI4_VK_SPEC_LOCAL_SIZE_X >> 5u;
+
+#define LSI4_VK_DECLARE_LOCAL_SIZE_1D() layout(local_size_x = LSI4_VK_DEFAULT_LOCAL_SIZE_X, local_size_x_id = 5, local_size_y = 1, local_size_z = 1) in;
+#define LSI4_VK_DECLARE_FIXED_LOCAL_SIZE_1D(FIXED_X) layout(local_size_x = FIXED_X, local_size_x_id = 5, local_size_y = 1, local_size_z = 1) in;
 
 const uint LSI4_VK_STORAGE_FLAG_8BIT     = (1u << 0u);
 const uint LSI4_VK_STORAGE_FLAG_16BIT    = (1u << 1u);
@@ -259,6 +270,7 @@ const uint LSI4_MC_BKT_VA_REL_OFF              = 1u;
 const uint LSI4_MC_BKT_SCALE_REL_OFF           = 2u;
 const uint LSI4_MC_BKT_AUX_REL_OFF             = 3u;
 const uint LSI4_MC_BKT_CFG4                    = 4u;
+const uint LSI4_MC_BKT_SUBFMT_CFG              = 4u;
 const uint LSI4_MC_BKT_CFG5                    = 5u;
 const uint LSI4_MC_BKT_TILE_COUNT              = 6u;
 const uint LSI4_MC_BKT_RESERVED                = 7u;

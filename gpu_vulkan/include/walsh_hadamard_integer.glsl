@@ -35,8 +35,8 @@
 #include "sticky_int64_accumulator.glsl"
 #include "integer_float_bijections.glsl"
 
-shared int s_wht_i32[LSI4_VK_LOCAL_SIZE_X];
-shared uint s_wht_u32[LSI4_VK_LOCAL_SIZE_X];
+shared int s_wht_i32[LSI4_VK_SPEC_LOCAL_SIZE_X];
+shared uint s_wht_u32[LSI4_VK_SPEC_LOCAL_SIZE_X];
 
 // Stateless SplitMix64 per-column Rademacher sign bit (matching Rust & gpu_amd bit-for-bit).
 uint sign_flip_bit_from_seed(uvec2 sign_seed_u64, uint k_idx) {
@@ -157,7 +157,7 @@ void blk64_transform_sticky_i64_int(
         s_wht_u32[lid] = has_rem;
         barrier();
         uint any_wg = 0u;
-        for (uint d = uint(LSI4_VK_LOCAL_SIZE_X) >> 1u; d >= 1u; d >>= 1u) {
+        for (uint d = LSI4_VK_SPEC_LOCAL_SIZE_X >> 1u; d >= 1u; d >>= 1u) {
             if (lid < d) {
                 s_wht_u32[lid] |= s_wht_u32[lid + d];
             }

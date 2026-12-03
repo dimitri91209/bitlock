@@ -14,7 +14,7 @@
 #endif
 
 // gpu_vulkan/moe/moe_dyadic_strict_fallback.comp — Stage 2C Batched StrictBitwise, Block64,
-// Two-Plane ENC_SPLIT3_BF16, H_64, & Isolated FP32/Sub-64 Companion Grouped 2D/3D MoE Kernels
+// Two-Plane BF16, H_64, & Isolated FP32/Sub-64 Companion Grouped 2D/3D MoE Kernels
 // (Core Rule 14 Strict u128 Isolation: Mode 0/1 = 62-Bit StickyAccI64 with 0 u128 Includes/Symbols;
 // Mode 2/3 = Isolated 126-Bit StickySuperAccI128 for FP32, Sub-64 Companion & FP32-I/O MoE).
 //
@@ -51,7 +51,7 @@
 #include "block64_plane_unpack.glsl"
 #include "moe_common.glsl"
 
-layout(local_size_x = LSI4_VK_LOCAL_SIZE_X, local_size_y = 1, local_size_z = 1) in;
+LSI4_VK_DECLARE_LOCAL_SIZE_1D()
 
 layout(set = 0, binding = 0, std430) readonly buffer ExpertTableBuf { uint data[]; } exp_table_buf;
 layout(set = 0, binding = 1, std430) readonly buffer WorklistBuf { uvec4 data[]; } worklist_buf;
@@ -72,7 +72,7 @@ layout(push_constant) uniform MoeStrictPush {
     uint call_flags;
 } pc;
 
-// Shared memory:
+// Shared memory (worst-case at LSI4_VK_SPEC_LOCAL_SIZE_X = 256):
 //   64 B (s_route_row) + 1,024 B (s_gate_f32 on Modes 0/2) + 2,048 B (s_wht)
 //   + 4,096 B (s_w_*) + 1,024 B (s_x_nat_bits) + 4,096 B (s_xh64_*) <= 12,352 B << 16,384 B.
 shared uint s_route_row[16];
@@ -84,10 +84,10 @@ shared uint s_w_hi[256];
 shared int s_w_exp[256];
 shared uint s_w_meta[256];
 shared uint s_x_nat_bits[256];
-shared uint s_xh64_lo[LSI4_VK_LOCAL_SIZE_X];
-shared uint s_xh64_hi[LSI4_VK_LOCAL_SIZE_X];
-shared int s_xh64_exp[LSI4_VK_LOCAL_SIZE_X];
-shared uint s_xh64_nf[LSI4_VK_LOCAL_SIZE_X];
+shared uint s_xh64_lo[LSI4_VK_SPEC_LOCAL_SIZE_X];
+shared uint s_xh64_hi[LSI4_VK_SPEC_LOCAL_SIZE_X];
+shared int s_xh64_exp[LSI4_VK_SPEC_LOCAL_SIZE_X];
+shared uint s_xh64_nf[LSI4_VK_SPEC_LOCAL_SIZE_X];
 
 #define LSI4_MS_PLANES_READ(w) LSI4_MOE_READ(planes_ref, (w))
 #define LSI4_MS_MC_READ(w)     LSI4_MOE_READ(mc_ref, (w))
@@ -96,8 +96,9 @@ shared uint s_xh64_nf[LSI4_VK_LOCAL_SIZE_X];
 #define LSI4_MS_ZP_READ(w)     LSI4_MOE_READ(zp_ref, (w))
 #define LSI4_MS_GI_READ(w)     LSI4_MOE_READ(gi_ref, (w))
 
-const uint ELEMS_PER_THREAD = 256u / uint(LSI4_VK_LOCAL_SIZE_X);
-const uint TOK_STEP = uint(LSI4_VK_LOCAL_SIZE_X) >> 6u;
+const uint MAX_STRICT_ELEMS = 4u;
+const uint ELEMS_PER_THREAD = 256u / LSI4_VK_SPEC_LOCAL_SIZE_X;
+const uint TOK_STEP = LSI4_VK_SPEC_LOCAL_SIZE_X >> 6u;
 
 #if LSI4_VK_MOE_STRICT_MODE >= 2
 #define MoeStrictAccT StickySuperAccI128
@@ -157,11 +158,11 @@ void eval_strict_proj_tile_coop(
     uint local_tile_m,
     uint route_count,
     uint act_dt,
-    out MoeStrictAccT acc_out[ELEMS_PER_THREAD],
-    out uint nf_out[ELEMS_PER_THREAD]
+    out MoeStrictAccT acc_out[MAX_STRICT_ELEMS],
+    out uint nf_out[MAX_STRICT_ELEMS]
 ) {
     uint lid = gl_LocalInvocationID.x;
-    for (uint e = 0u; e < ELEMS_PER_THREAD; ++e) {
+    for (uint e = 0u; e < MAX_STRICT_ELEMS; ++e) {
         acc_out[e] = moe_strict_acc_zero();
         nf_out[e] = 0u;
     }
@@ -224,7 +225,7 @@ void eval_strict_proj_tile_coop(
 
     if (!any_h64) {
         for (uint k0 = 0u; k0 < K; k0 += 16u) {
-            for (uint idx = lid; idx < 256u; idx += uint(LSI4_VK_LOCAL_SIZE_X)) {
+            for (uint idx = lid; idx < 256u; idx += LSI4_VK_SPEC_LOCAL_SIZE_X) {
                 uint r_loc = idx >> 4u;
                 uint c_loc = idx & 15u;
                 uint rm_local = local_tile_m * 16u + r_loc;
@@ -257,7 +258,7 @@ void eval_strict_proj_tile_coop(
 
             uint k_lim = min(16u, K - k0);
             for (uint e = 0u; e < ELEMS_PER_THREAD; ++e) {
-                uint idx = lid + e * uint(LSI4_VK_LOCAL_SIZE_X);
+                uint idx = lid + e * LSI4_VK_SPEC_LOCAL_SIZE_X;
                 uint r_loc = idx >> 4u;
                 uint t_loc = idx & 15u;
                 uint rm_local = local_tile_m * 16u + r_loc;
@@ -286,10 +287,14 @@ void eval_strict_proj_tile_coop(
         uint h_ck = LSI4_MOE_READ(mc_ref, LSI4_VK_MC_WORD_H64_CSR_CK_OFF);
         uint h_cv = LSI4_MOE_READ(mc_ref, LSI4_VK_MC_WORD_H64_CSR_CV_OFF);
         bool do_h64_csr = (h_ro != 0u && h_ck != 0u && h_cv != 0u);
-        uint h_it[ELEMS_PER_THREAD];
-        uint h_end[ELEMS_PER_THREAD];
+        uint h_it[MAX_STRICT_ELEMS];
+        uint h_end[MAX_STRICT_ELEMS];
+        for (uint e = 0u; e < MAX_STRICT_ELEMS; ++e) {
+            h_it[e] = 0u;
+            h_end[e] = 0u;
+        }
         for (uint e = 0u; e < ELEMS_PER_THREAD; ++e) {
-            uint idx = lid + e * uint(LSI4_VK_LOCAL_SIZE_X);
+            uint idx = lid + e * LSI4_VK_SPEC_LOCAL_SIZE_X;
             uint r_loc = idx >> 4u;
             uint row_g = wg_m_base + r_loc;
             bool v_r = (local_tile_m * 16u + r_loc < pc.out_dim) && (row_g < M_total);
@@ -325,7 +330,7 @@ void eval_strict_proj_tile_coop(
 
                 if (do_h64_csr) {
                     for (uint e = 0u; e < ELEMS_PER_THREAD; ++e) {
-                        uint idx = lid + e * uint(LSI4_VK_LOCAL_SIZE_X);
+                        uint idx = lid + e * LSI4_VK_SPEC_LOCAL_SIZE_X;
                         uint r_loc = idx >> 4u;
                         uint t_loc = idx & 15u;
                         uint row_g = wg_m_base + r_loc;
@@ -371,7 +376,7 @@ void eval_strict_proj_tile_coop(
                 for (uint g = 0u; g < 4u; ++g) {
                     uint k0 = k_blk + g * 16u;
                     if (k0 >= K) break;
-                    for (uint idx = lid; idx < 256u; idx += uint(LSI4_VK_LOCAL_SIZE_X)) {
+                    for (uint idx = lid; idx < 256u; idx += LSI4_VK_SPEC_LOCAL_SIZE_X) {
                         uint r_loc = idx >> 4u;
                         uint c_loc = idx & 15u;
                         uint rm_local = local_tile_m * 16u + r_loc;
@@ -404,7 +409,7 @@ void eval_strict_proj_tile_coop(
 
                     uint k_lim = min(16u, K - k0);
                     for (uint e = 0u; e < ELEMS_PER_THREAD; ++e) {
-                        uint idx = lid + e * uint(LSI4_VK_LOCAL_SIZE_X);
+                        uint idx = lid + e * LSI4_VK_SPEC_LOCAL_SIZE_X;
                         uint r_loc = idx >> 4u;
                         uint t_loc = idx & 15u;
                         uint rm_local = local_tile_m * 16u + r_loc;
@@ -468,7 +473,7 @@ void eval_strict_proj_tile_coop(
     uint ps_ef = exp_table_buf.data[pbase + LSI4_VK_MOE_W_PS_EXP_FLAGS];
 
     for (uint e = 0u; e < ELEMS_PER_THREAD; ++e) {
-        uint idx = lid + e * uint(LSI4_VK_LOCAL_SIZE_X);
+        uint idx = lid + e * LSI4_VK_SPEC_LOCAL_SIZE_X;
         uint r_loc = idx >> 4u;
         uint t_loc = idx & 15u;
         uint rm_local = local_tile_m * 16u + r_loc;
@@ -580,11 +585,11 @@ void main() {
 #if (LSI4_VK_MOE_STRICT_MODE == 0 || LSI4_VK_MOE_STRICT_MODE == 2)
     for (uint gu = 0u; gu < 2u; ++gu) {
         uint pbase = exp_base + gu * LSI4_VK_MOE_PROJ_WORDS;
-        MoeStrictAccT acc_arr[ELEMS_PER_THREAD];
-        uint nf_arr[ELEMS_PER_THREAD];
+        MoeStrictAccT acc_arr[MAX_STRICT_ELEMS];
+        uint nf_arr[MAX_STRICT_ELEMS];
         eval_strict_proj_tile_coop(pbase, local_tile_m, route_count, act_dt, acc_arr, nf_arr);
         for (uint e = 0u; e < ELEMS_PER_THREAD; ++e) {
-            uint idx = lid + e * uint(LSI4_VK_LOCAL_SIZE_X);
+            uint idx = lid + e * LSI4_VK_SPEC_LOCAL_SIZE_X;
             uint r16 = idx >> 4u;
             uint loc = idx & 15u;
             uint rm_local = local_tile_m * 16u + r16;
@@ -618,11 +623,11 @@ void main() {
     uint pbase = exp_base + 2u * LSI4_VK_MOE_PROJ_WORDS;
     uint out_dt = pc.out_dtype_flags & 0xFFu;
     bool direct_y = (pc.call_flags & LSI4_VK_MOE_DOWN_DIRECT_WRITE_Y) != 0u;
-    MoeStrictAccT acc_arr[ELEMS_PER_THREAD];
-    uint nf_arr[ELEMS_PER_THREAD];
+    MoeStrictAccT acc_arr[MAX_STRICT_ELEMS];
+    uint nf_arr[MAX_STRICT_ELEMS];
     eval_strict_proj_tile_coop(pbase, local_tile_m, route_count, act_dt, acc_arr, nf_arr);
     for (uint e = 0u; e < ELEMS_PER_THREAD; ++e) {
-        uint idx = lid + e * uint(LSI4_VK_LOCAL_SIZE_X);
+        uint idx = lid + e * LSI4_VK_SPEC_LOCAL_SIZE_X;
         uint r16 = idx >> 4u;
         uint loc = idx & 15u;
         uint rm_local = local_tile_m * 16u + r16;

@@ -27,7 +27,7 @@
 
 #include "common_types.glsl"
 
-layout(local_size_x = LSI4_VK_LOCAL_SIZE_X, local_size_y = 1, local_size_z = 1) in;
+LSI4_VK_DECLARE_LOCAL_SIZE_1D()
 
 layout(set = 0, binding = 0, std430) readonly buffer SrcBuf { uint data[]; } src_buf;
 layout(set = 0, binding = 1, std430) writeonly buffer DstBuf { uint data[]; } dst_buf;
@@ -65,8 +65,7 @@ void main() {
     uint lid = gl_LocalInvocationID.x;
     uint tx = lid & 31u;
     uint ty = lid >> 5u;
-    uint rows_step = uint(LSI4_VK_LOCAL_SIZE_X) >> 5u; // 8 on desktop (256), 4 on core13 (128)
-    uint iters = 32u / rows_step;
+    const uint rows_step = LSI4_VK_SPEC_K_SPLITS; // 8 at W=256, 4 at W=128, 2 at W=64
 
     uint mg_base = gl_WorkGroupID.x * 32u;
     uint s_base = gl_WorkGroupID.y * 32u;
@@ -74,8 +73,7 @@ void main() {
     // Phase 1: Coalesced global reads along innermost M_g axis into padded [32][33] shared tile.
     uint mg_col = mg_base + tx;
     uint src_gb_base = (g_idx * pc.b + b_idx) * pc.s_out;
-    for (uint i = 0u; i < iters; ++i) {
-        uint s_local = ty + i * rows_step;
+    for (uint s_local = ty; s_local < 32u; s_local += rows_step) {
         uint s_idx = s_base + s_local;
         uint val32 = 0u;
         if (s_idx < pc.s_out && mg_col < pc.m_g) {
@@ -91,8 +89,7 @@ void main() {
     uint s_col = s_base + tx;
     uint c_out_total = pc.g * pc.m_g;
     uint dst_b_base = b_idx * c_out_total + g_idx * pc.m_g;
-    for (uint i = 0u; i < iters; ++i) {
-        uint mg_local = ty + i * rows_step;
+    for (uint mg_local = ty; mg_local < 32u; mg_local += rows_step) {
         uint mg_idx = mg_base + mg_local;
         uint val32 = s_tile[tx][mg_local];
         if (mg_idx < pc.m_g && s_col < pc.s_out) {

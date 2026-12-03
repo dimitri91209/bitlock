@@ -26,9 +26,16 @@
 
 #include "common_types.glsl"
 
-// Maximum subgroups per 256-thread workgroup when gl_SubgroupSize == 8 is 256 / 8 = 32.
-shared int s_sg_red_i32[32];
-shared uint s_sg_red_u32[32];
+// Upper bound on both specialized/unpinned subgroup count (LSI4_VK_SPEC_NUM_SUBGROUPS =
+// LSI4_VK_SPEC_LOCAL_SIZE_X / LSI4_VK_SPEC_SUBGROUP_SIZE for S in {8, 16, 32, 64, 128}) and
+// 32-lane virtual-wave slots (LSI4_VK_SPEC_K_SPLITS = LSI4_VK_SPEC_LOCAL_SIZE_X >> 5u);
+// evaluates to 32 at W = 256, 16 at W = 128, and 8 at W = 64 (Core Rule 16).
+const uint LSI4_VK_SPEC_SG_RED_SLOTS =
+    (LSI4_VK_SPEC_SUBGROUP_SIZE < 8u)
+        ? LSI4_VK_SPEC_NUM_SUBGROUPS
+        : (LSI4_VK_SPEC_LOCAL_SIZE_X >> 3u);
+shared int s_sg_red_i32[LSI4_VK_SPEC_SG_RED_SLOTS];
+shared uint s_sg_red_u32[LSI4_VK_SPEC_SG_RED_SLOTS];
 
 bool vk_subgroup_any(bool cond) {
     return any(notEqual(subgroupBallot(cond), uvec4(0u)));

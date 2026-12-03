@@ -54,7 +54,7 @@
 #include "packed_float_unpack.glsl"
 #include "splitk_epilogue_common.glsl"
 
-layout(local_size_x = LSI4_VK_LOCAL_SIZE_X, local_size_y = 1, local_size_z = 1) in;
+LSI4_VK_DECLARE_LOCAL_SIZE_1D()
 
 layout(set = 0, binding = 0, std430) readonly buffer PlanesBuf { uint data[]; } planes_buf;
 #if LSI4_VK_USE_COOPMAT_FP16 == 1 && LSI4_VK_GEMV_FP16_MODE == 2
@@ -915,58 +915,18 @@ void main() {
     uint out_dt = (pc.dtypes_packed >> 8u) & 0xFFu;
     uint bias_dt = (pc.dtypes_packed >> 16u) & 0xFFu;
     uint base_tid = tile_m * num_b64;
-    float acc = 0.0;
+    uint K_SPLITS = LSI4_VK_SPEC_K_SPLITS;
+    uint SLOT_PASSES = 8u / K_SPLITS;
 
 #if LSI4_VK_GEMV_FP16_MODE == 2
     uint b0_va_tile_w = (((pc.b0_cfg4 >> 16u) & 0xFFu) * 256u) >> 2u;
-    if (sg < num_b64) {
-        if (pre_csr_active) {
-            [[dont_unroll]]
-            for (uint blk64 = sg; blk64 < num_b64; blk64 += 8u) {
-                uint tile_id = base_tid + blk64;
-                uint xu4 = blk64 * 8u + half16;
-                uvec4 a0 = x_u4_buf.data[xu4 + 0u];
-                uvec4 a1 = x_u4_buf.data[xu4 + 2u];
-                uvec4 a2 = x_u4_buf.data[xu4 + 4u];
-                uvec4 a3 = x_u4_buf.data[xu4 + 6u];
-                uint s_va = subgroupBroadcastFirst(pc.b0_va_w + tile_id * b0_va_tile_w);
-                uint s_sc = subgroupBroadcastFirst(pc.b0_sc_w + tile_id * 4u);
-                acc = eval_fp16_sub23_fast_step_csr_tier_a(
-                    s_va, s_sc, tile_id, lane32, id16, a0, a1, a2, a3, acc
-                );
-            }
-        } else {
-            [[dont_unroll]]
-            for (uint blk64 = sg; blk64 < num_b64; blk64 += 8u) {
-                uint tile_id = base_tid + blk64;
-                uint xu4 = blk64 * 8u + half16;
-                uvec4 a0 = x_u4_buf.data[xu4 + 0u];
-                uvec4 a1 = x_u4_buf.data[xu4 + 2u];
-                uvec4 a2 = x_u4_buf.data[xu4 + 4u];
-                uvec4 a3 = x_u4_buf.data[xu4 + 6u];
-                uint s_va = subgroupBroadcastFirst(pc.b0_va_w + tile_id * b0_va_tile_w);
-                uint s_sc = subgroupBroadcastFirst(pc.b0_sc_w + tile_id * 4u);
-                acc = eval_fp16_sub23_fast_step_nocsr_tier_a(
-                    s_va, s_sc, lane32, id16, a0, a1, a2, a3, acc
-                );
-            }
-        }
-    }
-#else
-    bool tile_packed_csr = pre_csr_active && ((pc.aux_flags & 16u) != 0u);
-    bool row_packed_csr = pre_csr_active && !tile_packed_csr;
-    bool has_tile_dir = ((pc.aux_flags & 1u) != 0u);
-    bool use_pc_inline = ((pc.aux_flags & 0x100u) != 0u);
-    uint inline_b1_cnt = use_pc_inline ? ((pc.aux_flags >> 9u) & 0x1Fu) : 0u;
-
-    bool fast_uni_sub23 = use_pc_inline && (inline_b1_cnt == 0u) && !has_tile_dir && !row_packed_csr;
-
-    if (fast_uni_sub23) {
-        uint b0_va_tile_w = (((pc.b0_cfg4 >> 16u) & 0xFFu) * 256u) >> 2u;
-        if (sg < num_b64) {
-            if (tile_packed_csr) {
+    for (uint sp = 0u; sp < SLOT_PASSES; ++sp) {
+        uint slot_kw = sg + sp * K_SPLITS;
+        float acc = 0.0;
+        if (slot_kw < num_b64) {
+            if (pre_csr_active) {
                 [[dont_unroll]]
-                for (uint blk64 = sg; blk64 < num_b64; blk64 += 8u) {
+                for (uint blk64 = slot_kw; blk64 < num_b64; blk64 += 8u) {
                     uint tile_id = base_tid + blk64;
                     uint xu4 = blk64 * 8u + half16;
                     uvec4 a0 = x_u4_buf.data[xu4 + 0u];
@@ -981,7 +941,7 @@ void main() {
                 }
             } else {
                 [[dont_unroll]]
-                for (uint blk64 = sg; blk64 < num_b64; blk64 += 8u) {
+                for (uint blk64 = slot_kw; blk64 < num_b64; blk64 += 8u) {
                     uint tile_id = base_tid + blk64;
                     uint xu4 = blk64 * 8u + half16;
                     uvec4 a0 = x_u4_buf.data[xu4 + 0u];
@@ -996,16 +956,39 @@ void main() {
                 }
             }
         }
-    } else {
-        uint num_b_tot = use_pc_inline ? ((inline_b1_cnt > 0u) ? 2u : 1u) : mc_plan_buf.data[LSI4_MC_WORD_BUCKET_COUNT];
-        uint fast_b0_cfg4 = pc.b0_cfg4;
-        uint fast_b0_va_w = pc.b0_va_w;
-        uint fast_b0_sc_w = pc.b0_sc_w;
-        uint b0_aux_w = 0u;
-        uint plan_b1_cfg4 = pc.b1_cfg4;
-        uint plan_b1_va_w = pc.b1_va_w;
-        uint plan_b1_sc_w = pc.b1_sc_w;
-        uint plan_b1_aux_w = pc.b1_aux_w;
+        precise float row_acc = acc + subgroupShuffleXor(acc, 16u);
+        if (lane32 < 16u) {
+            s_red[slot_kw][lane32] = row_acc;
+        }
+    }
+#else
+    bool tile_packed_csr = pre_csr_active && ((pc.aux_flags & 16u) != 0u);
+    bool row_packed_csr = pre_csr_active && !tile_packed_csr;
+    bool has_tile_dir = ((pc.aux_flags & 1u) != 0u);
+    bool use_pc_inline = ((pc.aux_flags & 0x100u) != 0u);
+    uint inline_b1_cnt = use_pc_inline ? ((pc.aux_flags >> 9u) & 0x1Fu) : 0u;
+
+    bool fast_uni_sub23 = use_pc_inline && (inline_b1_cnt == 0u) && !has_tile_dir && !row_packed_csr;
+
+    uint num_b_tot = 0u;
+    uint fast_b0_cfg4 = pc.b0_cfg4;
+    uint fast_b0_va_w = pc.b0_va_w;
+    uint fast_b0_sc_w = pc.b0_sc_w;
+    uint b0_aux_w = 0u;
+    uint plan_b1_cfg4 = pc.b1_cfg4;
+    uint plan_b1_va_w = pc.b1_va_w;
+    uint plan_b1_sc_w = pc.b1_sc_w;
+    uint plan_b1_aux_w = pc.b1_aux_w;
+    uint b0_va_tile_w = (((fast_b0_cfg4 >> 16u) & 0xFFu) * 256u) >> 2u;
+    uint b0_sc_tile_w = 0u;
+    uint b0_aux_tile_w = 0u;
+    uint b1_va_tile_w = 0u;
+    uint b1_sc_tile_w = 0u;
+    uint b1_aux_tile_w = 0u;
+    uint init_csr = 0u, init_end_csr = 0u, init_pk = 0u, init_next_col = 0xFFFFFFFFu;
+
+    if (!fast_uni_sub23) {
+        num_b_tot = use_pc_inline ? ((inline_b1_cnt > 0u) ? 2u : 1u) : mc_plan_buf.data[LSI4_MC_WORD_BUCKET_COUNT];
         if (!use_pc_inline && num_b_tot >= 1u) {
             uint p0 = mc_plan_buf.data[LSI4_MC_HEADER_WORDS + LSI4_MC_BKT_PLANE_OFF];
             uint vo0 = p0 + mc_plan_buf.data[LSI4_MC_HEADER_WORDS + LSI4_MC_BKT_VA_REL_OFF];
@@ -1028,14 +1011,13 @@ void main() {
             }
         }
 
-        uint b0_va_tile_w = (((fast_b0_cfg4 >> 16u) & 0xFFu) * 256u) >> 2u;
-        uint b0_sc_tile_w = tile_scale_byte_stride((fast_b0_cfg4 >> 8u) & 0xFFu) >> 2u;
-        uint b0_aux_tile_w = (((fast_b0_cfg4 >> 24u) & 0xFFu) * 64u) >> 2u;
-        uint b1_va_tile_w = (((plan_b1_cfg4 >> 16u) & 0xFFu) * 256u) >> 2u;
-        uint b1_sc_tile_w = tile_scale_byte_stride((plan_b1_cfg4 >> 8u) & 0xFFu) >> 2u;
-        uint b1_aux_tile_w = (((plan_b1_cfg4 >> 24u) & 0xFFu) * 64u) >> 2u;
+        b0_va_tile_w = (((fast_b0_cfg4 >> 16u) & 0xFFu) * 256u) >> 2u;
+        b0_sc_tile_w = tile_scale_byte_stride((fast_b0_cfg4 >> 8u) & 0xFFu) >> 2u;
+        b0_aux_tile_w = (((fast_b0_cfg4 >> 24u) & 0xFFu) * 64u) >> 2u;
+        b1_va_tile_w = (((plan_b1_cfg4 >> 16u) & 0xFFu) * 256u) >> 2u;
+        b1_sc_tile_w = tile_scale_byte_stride((plan_b1_cfg4 >> 8u) & 0xFFu) >> 2u;
+        b1_aux_tile_w = (((plan_b1_cfg4 >> 24u) & 0xFFu) * 64u) >> 2u;
 
-        uint cur_csr = 0u, end_csr = 0u, cur_pk = 0u, next_col = 0xFFFFFFFFu;
         if (row_packed_csr) {
             uint r_lim = min(wg_r0 + 16u, pc.M);
             uint wg_csr_beg = csr_ro_buf.data[wg_r0];
@@ -1046,18 +1028,60 @@ void main() {
                     uint b0 = csr_ro_buf.data[rm0];
                     uint e0 = csr_ro_buf.data[rm0 + 1u];
                     if (b0 < e0) {
-                        cur_csr = b0;
-                        end_csr = e0;
-                        cur_pk = csr_ck_buf.data[b0];
-                        next_col = cur_pk & 0xFFFFu;
+                        init_csr = b0;
+                        init_end_csr = e0;
+                        init_pk = csr_ck_buf.data[b0];
+                        init_next_col = init_pk & 0xFFFFu;
                     }
                 }
             }
         }
+    }
 
-        if (sg < num_b64) {
+    for (uint sp = 0u; sp < SLOT_PASSES; ++sp) {
+        uint slot_kw = sg + sp * K_SPLITS;
+        float acc = 0.0;
+        if (fast_uni_sub23) {
+            if (slot_kw < num_b64) {
+                if (tile_packed_csr) {
+                    [[dont_unroll]]
+                    for (uint blk64 = slot_kw; blk64 < num_b64; blk64 += 8u) {
+                        uint tile_id = base_tid + blk64;
+                        uint xu4 = blk64 * 8u + half16;
+                        uvec4 a0 = x_u4_buf.data[xu4 + 0u];
+                        uvec4 a1 = x_u4_buf.data[xu4 + 2u];
+                        uvec4 a2 = x_u4_buf.data[xu4 + 4u];
+                        uvec4 a3 = x_u4_buf.data[xu4 + 6u];
+                        uint s_va = subgroupBroadcastFirst(pc.b0_va_w + tile_id * b0_va_tile_w);
+                        uint s_sc = subgroupBroadcastFirst(pc.b0_sc_w + tile_id * 4u);
+                        acc = eval_fp16_sub23_fast_step_csr_tier_a(
+                            s_va, s_sc, tile_id, lane32, id16, a0, a1, a2, a3, acc
+                        );
+                    }
+                } else {
+                    [[dont_unroll]]
+                    for (uint blk64 = slot_kw; blk64 < num_b64; blk64 += 8u) {
+                        uint tile_id = base_tid + blk64;
+                        uint xu4 = blk64 * 8u + half16;
+                        uvec4 a0 = x_u4_buf.data[xu4 + 0u];
+                        uvec4 a1 = x_u4_buf.data[xu4 + 2u];
+                        uvec4 a2 = x_u4_buf.data[xu4 + 4u];
+                        uvec4 a3 = x_u4_buf.data[xu4 + 6u];
+                        uint s_va = subgroupBroadcastFirst(pc.b0_va_w + tile_id * b0_va_tile_w);
+                        uint s_sc = subgroupBroadcastFirst(pc.b0_sc_w + tile_id * 4u);
+                        acc = eval_fp16_sub23_fast_step_nocsr_tier_a(
+                            s_va, s_sc, lane32, id16, a0, a1, a2, a3, acc
+                        );
+                    }
+                }
+            }
+        } else if (slot_kw < num_b64) {
+            uint cur_csr = init_csr;
+            uint end_csr = init_end_csr;
+            uint cur_pk = init_pk;
+            uint next_col = init_next_col;
             [[dont_unroll]]
-            for (uint blk64 = sg; blk64 < num_b64; blk64 += 8u) {
+            for (uint blk64 = slot_kw; blk64 < num_b64; blk64 += 8u) {
                 uint xu4 = blk64 * 8u + half16;
                 uvec4 a0 = x_u4_buf.data[xu4 + 0u];
                 uvec4 a1 = x_u4_buf.data[xu4 + 2u];
@@ -1129,14 +1153,13 @@ void main() {
                 }
             }
         }
+        // Fold half16=0 and half16=1 in registers per virtual Wave32 slot before single epilogue barrier.
+        precise float row_acc = acc + subgroupShuffleXor(acc, 16u);
+        if (lane32 < 16u) {
+            s_red[slot_kw][lane32] = row_acc;
+        }
     }
 #endif
-
-    // Fold half16=0 and half16=1 in registers per subgroup before single epilogue barrier.
-    precise float row_acc = acc + subgroupShuffleXor(acc, 16u);
-    if (lane32 < 16u) {
-        s_red[sg][lane32] = row_acc;
-    }
 
     barrier();
 
@@ -1220,7 +1243,7 @@ void load_fp16_act8_f32(
 
 // Hoist a per-32-lane virtual wave uniform base word to scalar (subgroup-size-agnostic 8..128).
 uint vk_uniform_lane32_base(uint v) {
-    if (gl_SubgroupSize <= 32u) {
+    if (LSI4_VK_SPEC_SUBGROUP_SIZE <= 32u) {
         return subgroupBroadcastFirst(v);
     }
     return subgroupShuffle(v, gl_SubgroupInvocationID & ~31u);
@@ -1441,46 +1464,45 @@ uvec4 merge_csr_part_uvec4(uvec4 a, uvec4 b) {
     return uvec4(u.x, u.y, uint(sm.exp2), nf);
 }
 
+float reduce_sred_row(uint lid) {
+    bool is_sg32 = (LSI4_VK_SPEC_SUBGROUP_SIZE >= 32u) && ((LSI4_VK_SPEC_SUBGROUP_SIZE & 31u) == 0u);
+    if (is_sg32) {
+        precise float s01 = s_red[0][lid] + s_red[1][lid];
+        precise float s23 = s_red[2][lid] + s_red[3][lid];
+        precise float s45 = s_red[4][lid] + s_red[5][lid];
+        precise float s67 = s_red[6][lid] + s_red[7][lid];
+        precise float s03 = s01 + s23;
+        precise float s47 = s45 + s67;
+        precise float tot = s03 + s47;
+        return tot;
+    }
+    return reduce_8_virtual_waves_row(lid);
+}
+
+void stage_slot_to_sred(uint slot_kw, uint lane32, float slot_val) {
+    bool is_sg32 = (LSI4_VK_SPEC_SUBGROUP_SIZE >= 32u) && ((LSI4_VK_SPEC_SUBGROUP_SIZE & 31u) == 0u);
+    if (is_sg32) {
+        precise float w_k = slot_val + subgroupShuffleXor(slot_val, 16u);
+        if (lane32 < 16u) {
+            s_red[slot_kw][lane32] = w_k;
+        }
+    } else {
+        s_red[slot_kw][lane32] = slot_val;
+    }
+}
+
 // Coalesced 16-lane-per-row NAT_CSR gather + 4-step parallel StickyAccI64 tree reduction
 // (1 merge_csr_part_uvec4 call site via [[dont_unroll]], float-only activation loader).
 void eval_csr_for_token(uint tile_m, uint tok_n, uint lid, uint act_dt) {
     uint tok_base = tok_n * pc.K;
     uint k_lane = lid & 15u;
     bool packed_csr = (pc.aux_flags & 8u) != 0u;
-#if LSI4_VK_LOCAL_SIZE_X == 256
-    uint r_loc = lid >> 4u;
-    uint rm = tile_m * 16u + r_loc;
-    StickyAccI64 acc = sticky_acc_i64_zero();
-    uint nonfin_bits = 0u;
-    if (rm < pc.M) {
-        uint beg = csr_ro_buf.data[rm];
-        uint end = csr_ro_buf.data[rm + 1u];
-        [[dont_unroll]]
-        for (uint it = beg + k_lane; it < end; it += 16u) {
-            uint raw_ck = csr_ck_buf.data[it];
-            uint col = packed_csr ? (raw_ck & 0xFFFFu) : raw_ck;
-            if (col < pc.K) {
-                uint wb = packed_csr ? f16_to_f32_bits_int(raw_ck >> 16u) : csr_cv_buf.data[it];
-                gemv_fp16_accum_csr_elem_fast_i64(wb, tok_base + col, act_dt, acc, nonfin_bits);
-            }
-        }
-    }
-    StickySplitKPartI64 pk = sticky_part_i64_pack(acc, nonfin_bits);
-    s_csr_lanes[lid] = uvec4(pk.acc_lo, pk.acc_hi, uint(pk.exp2), pk.nonfin_bits);
-    barrier();
+    uint csr_row_groups = LSI4_VK_SPEC_LOCAL_SIZE_X >> 4u;
+    uint csr_row_passes = 16u / csr_row_groups;
+    uint r_grp = lid >> 4u;
     [[dont_unroll]]
-    for (uint stride = 8u; stride > 0u; stride >>= 1u) {
-        if (k_lane < stride) {
-            uint slot = r_loc * 16u + k_lane;
-            s_csr_lanes[slot] = merge_csr_part_uvec4(s_csr_lanes[slot], s_csr_lanes[slot + stride]);
-        }
-        barrier();
-    }
-#else
-    uint r_pair = lid >> 4u;
-    [[dont_unroll]]
-    for (uint sub_r = 0u; sub_r < 2u; ++sub_r) {
-        uint r_loc = r_pair * 2u + sub_r;
+    for (uint sub_r = 0u; sub_r < csr_row_passes; ++sub_r) {
+        uint r_loc = r_grp * csr_row_passes + sub_r;
         uint rm = tile_m * 16u + r_loc;
         StickyAccI64 acc = sticky_acc_i64_zero();
         uint nonfin_bits = 0u;
@@ -1505,14 +1527,13 @@ void eval_csr_for_token(uint tile_m, uint tok_n, uint lid, uint act_dt) {
     for (uint stride = 8u; stride > 0u; stride >>= 1u) {
         if (k_lane < stride) {
             [[dont_unroll]]
-            for (uint sub_r = 0u; sub_r < 2u; ++sub_r) {
-                uint slot = (r_pair * 2u + sub_r) * 16u + k_lane;
+            for (uint sub_r = 0u; sub_r < csr_row_passes; ++sub_r) {
+                uint slot = (r_grp * csr_row_passes + sub_r) * 16u + k_lane;
                 s_csr_lanes[slot] = merge_csr_part_uvec4(s_csr_lanes[slot], s_csr_lanes[slot + stride]);
             }
         }
         barrier();
     }
-#endif
 }
 
 // Patch NAT_CSR FP16 outliers (packed_csr_f16 or 3-buffer `(ck, cv)`) into 8-element `p0..p3`
@@ -1608,11 +1629,8 @@ void main() {
             || (((b0_cfg4 & 0xFFu) == LSI4_GPU_TILE_SUBFMT_T5_DYADIC_EXPDELTA_IU8)
                 && (((b0_cfg4 >> 16u) & 0xFFu) == 7u)));
 
-#if LSI4_VK_LOCAL_SIZE_X == 256
-    const uint SLOT_PASSES = 1u;
-#else
-    const uint SLOT_PASSES = 2u;
-#endif
+    uint K_SPLITS = LSI4_VK_SPEC_K_SPLITS;
+    uint SLOT_PASSES = 8u / K_SPLITS;
 
 #if LSI4_VK_GEMV_FP16_MODE == 0
     const uint MAX_TOK = 1u;
@@ -1623,11 +1641,15 @@ void main() {
     if (eff_n == 0u) return;
 #endif
 
-    float acc_slots[SLOT_PASSES][MAX_TOK];
-    for (uint sp = 0u; sp < SLOT_PASSES; ++sp) {
-        for (uint t = 0u; t < MAX_TOK; ++t) {
-            acc_slots[sp][t] = 0.0;
-        }
+    float acc_s0[MAX_TOK];
+    float acc_s1[MAX_TOK];
+    float acc_s2[MAX_TOK];
+    float acc_s3[MAX_TOK];
+    [[unroll]] for (uint t = 0u; t < MAX_TOK; ++t) {
+        acc_s0[t] = 0.0;
+        acc_s1[t] = 0.0;
+        acc_s2[t] = 0.0;
+        acc_s3[t] = 0.0;
     }
 
     if (is_uni_sub23) {
@@ -1636,7 +1658,11 @@ void main() {
         uint sc_base0_w = b0_sc_off >> 2u;
 
         for (uint sp = 0u; sp < SLOT_PASSES; ++sp) {
-            uint slot_kw = kw_base + sp * 4u;
+            float acc_cur[MAX_TOK];
+            [[unroll]] for (uint t = 0u; t < MAX_TOK; ++t) {
+                acc_cur[t] = 0.0;
+            }
+            uint slot_kw = kw_base + sp * K_SPLITS;
 #if LSI4_VK_GEMV_FP16_MODE == 0
             if (fast_aligned_x && (k_start_off + slot_kw) < num_b64) {
                 float acc = 0.0;
@@ -1655,7 +1681,7 @@ void main() {
                     uint s_sc = vk_uniform_lane32_base(sc_base0_w + tid_b * 4u);
                     acc = eval_fp16_sub23_blk64_n1(s_va, s_sc, blk64, lane32, id16, half16, acc);
                 }
-                acc_slots[sp][0] = acc;
+                acc_cur[0] = acc;
             } else
 #endif
             {
@@ -1701,10 +1727,21 @@ void main() {
                             vec4 a0123, a4567;
                             load_fp16_act8_f32(t * pc.K, col_base, pc.K, act_dt, fast_aligned_x, a0123, a4567);
                             precise float dg = dot_fp16_pair_quad_precise(p0, p1, p2, p3, a0123, a4567);
-                            precise float next_acc = acc_slots[sp][t] + dg;
-                            acc_slots[sp][t] = next_acc;
+                            precise float next_acc = acc_cur[t] + dg;
+                            acc_cur[t] = next_acc;
                         }
                     }
+                }
+            }
+            [[unroll]] for (uint t = 0u; t < MAX_TOK; ++t) {
+                if (sp == 0u) {
+                    acc_s0[t] = acc_cur[t];
+                } else if (SLOT_PASSES > 1u && sp == 1u) {
+                    acc_s1[t] = acc_cur[t];
+                } else if (SLOT_PASSES > 2u && sp == 2u) {
+                    acc_s2[t] = acc_cur[t];
+                } else if (SLOT_PASSES > 2u) {
+                    acc_s3[t] = acc_cur[t];
                 }
             }
         }
@@ -1718,7 +1755,11 @@ void main() {
         uint aux_base0_w = b0_aux_off >> 2u;
 
         for (uint sp = 0u; sp < SLOT_PASSES; ++sp) {
-            uint slot_kw = kw_base + sp * 4u;
+            float acc_cur[MAX_TOK];
+            [[unroll]] for (uint t = 0u; t < MAX_TOK; ++t) {
+                acc_cur[t] = 0.0;
+            }
+            uint slot_kw = kw_base + sp * K_SPLITS;
             [[dont_unroll]]
             for (uint blk64 = k_start_off + slot_kw; blk64 < num_b64; blk64 += k_stride) {
                 uint tid_b = tile_m * num_b64 + blk64;
@@ -1791,9 +1832,20 @@ void main() {
                             load_fp16_act8_f32(t * pc.K, col_base, pc.K, act_dt, false, a0123, a4567);
                             dg = dot_fp16_pair_quad_precise(p0, p1, p2, p3, a0123, a4567);
                         }
-                        precise float next_acc = acc_slots[sp][t] + dg;
-                        acc_slots[sp][t] = next_acc;
+                        precise float next_acc = acc_cur[t] + dg;
+                        acc_cur[t] = next_acc;
                     }
+                }
+            }
+            [[unroll]] for (uint t = 0u; t < MAX_TOK; ++t) {
+                if (sp == 0u) {
+                    acc_s0[t] = acc_cur[t];
+                } else if (SLOT_PASSES > 1u && sp == 1u) {
+                    acc_s1[t] = acc_cur[t];
+                } else if (SLOT_PASSES > 2u && sp == 2u) {
+                    acc_s2[t] = acc_cur[t];
+                } else if (SLOT_PASSES > 2u) {
+                    acc_s3[t] = acc_cur[t];
                 }
             }
         }
@@ -1816,7 +1868,11 @@ void main() {
             b1_aux_stride = ((b1_cfg4 >> 24u) & 0xFFu) * 64u;
         }
         for (uint sp = 0u; sp < SLOT_PASSES; ++sp) {
-            uint slot_kw = kw_base + sp * 4u;
+            float acc_cur[MAX_TOK];
+            [[unroll]] for (uint t = 0u; t < MAX_TOK; ++t) {
+                acc_cur[t] = 0.0;
+            }
+            uint slot_kw = kw_base + sp * K_SPLITS;
             bool tile_pre_csr = false;
             uint csr_beg = 0u;
             uint csr_end = 0u;
@@ -1918,8 +1974,8 @@ void main() {
                     && scf_0 == LSI4_GPU_TILE_SCALE_EXP8_16) {
                     uint s_va = vk_uniform_lane32_base(va_w);
                     uint s_sc = vk_uniform_lane32_base(sc_w);
-                    acc_slots[sp][0] = eval_fp16_sub23_blk64_n1(
-                        s_va, s_sc, blk64, lane32, id16, half16, acc_slots[sp][0]);
+                    acc_cur[0] = eval_fp16_sub23_blk64_n1(
+                        s_va, s_sc, blk64, lane32, id16, half16, acc_cur[0]);
                     continue;
                 }
 #endif
@@ -2006,9 +2062,20 @@ void main() {
                             load_fp16_act8_f32(t * pc.K, col_base, pc.K, act_dt, false, a0123, a4567);
                             dg = dot_fp16_pair_quad_precise(p0, p1, p2, p3, a0123, a4567);
                         }
-                        precise float na = acc_slots[sp][t] + dg;
-                        acc_slots[sp][t] = na;
+                        precise float na = acc_cur[t] + dg;
+                        acc_cur[t] = na;
                     }
+                }
+            }
+            [[unroll]] for (uint t = 0u; t < MAX_TOK; ++t) {
+                if (sp == 0u) {
+                    acc_s0[t] = acc_cur[t];
+                } else if (SLOT_PASSES > 1u && sp == 1u) {
+                    acc_s1[t] = acc_cur[t];
+                } else if (SLOT_PASSES > 2u && sp == 2u) {
+                    acc_s2[t] = acc_cur[t];
+                } else if (SLOT_PASSES > 2u) {
+                    acc_s3[t] = acc_cur[t];
                 }
             }
         }
@@ -2016,13 +2083,42 @@ void main() {
 
     uint row_stride = (pc.out_row_stride != 0u) ? pc.out_row_stride : pc.M;
     bool full_16 = (tile_m * 16u + 16u <= pc.M);
+    bool is_sg16 = (LSI4_VK_SPEC_SUBGROUP_SIZE >= 16u);
     bool tile_has_csr = false;
     if (post_csr_enabled) {
         tile_has_csr = (csr_ro_buf.data[tile_m * 16u] != csr_ro_buf.data[min(tile_m * 16u + 16u, pc.M)]);
     }
     for (uint t = 0u; t < eff_n; ++t) {
-        for (uint sp = 0u; sp < SLOT_PASSES; ++sp) {
-            s_red[kw_base + sp * 4u][lane32] = acc_slots[sp][t];
+#if LSI4_VK_GEMV_FP16_MODE == 0
+        float slot0 = acc_s0[0];
+        float slot1 = acc_s1[0];
+        float slot2 = acc_s2[0];
+        float slot3 = acc_s3[0];
+#else
+        float slot0 = 0.0;
+        float slot1 = 0.0;
+        float slot2 = 0.0;
+        float slot3 = 0.0;
+        [[unroll]] for (uint ti = 0u; ti < MAX_TOK; ++ti) {
+            if (ti == t) {
+                slot0 = acc_s0[ti];
+                if (SLOT_PASSES > 1u) {
+                    slot1 = acc_s1[ti];
+                }
+                if (SLOT_PASSES > 2u) {
+                    slot2 = acc_s2[ti];
+                    slot3 = acc_s3[ti];
+                }
+            }
+        }
+#endif
+        stage_slot_to_sred(kw_base, lane32, slot0);
+        if (SLOT_PASSES > 1u) {
+            stage_slot_to_sred(kw_base + K_SPLITS, lane32, slot1);
+        }
+        if (SLOT_PASSES > 2u) {
+            stage_slot_to_sred(kw_base + 2u * K_SPLITS, lane32, slot2);
+            stage_slot_to_sred(kw_base + 3u * K_SPLITS, lane32, slot3);
         }
         if (tile_has_csr) {
             eval_csr_for_token(tile_m, t, lid, act_dt);
@@ -2033,11 +2129,11 @@ void main() {
             && ((pc.call_flags & LSI4_MC_CALL_ACCUMULATE) == 0u)
             && ((out_base & 1u) == 0u)
             && full_16;
-        bool subgroup_pack = packed_u16_out && (gl_SubgroupSize >= 16u);
+        bool subgroup_pack = packed_u16_out && is_sg16;
         if (lid < 16u) {
             uint rm = tile_m * 16u + lid;
             if (rm < pc.M) {
-                precise float row_sum = reduce_8_virtual_waves_row(lid);
+                precise float row_sum = reduce_sred_row(lid);
                 uvec4 csr_part = tile_has_csr ? s_csr_lanes[lid * 16u] : uvec4(0u);
                 uint enc = finalize_gemv_fp16_row_bits(
                     t, rm, row_sum, tile_has_csr, csr_part, out_dt, bias_dt);

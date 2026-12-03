@@ -48,7 +48,7 @@
 
 #define LSI4_MOE_PLANES_READ(word_idx)  LSI4_MOE_READ(planes_ref, (word_idx))
 
-layout(local_size_x = LSI4_VK_LOCAL_SIZE_X, local_size_y = 1, local_size_z = 1) in;
+LSI4_VK_DECLARE_LOCAL_SIZE_1D()
 
 layout(set = 0, binding = 0, std430) readonly buffer ExpertTableBuf { uint data[]; } exp_table_buf;
 layout(set = 0, binding = 1, std430) readonly buffer WorklistBuf { uvec4 data[]; } worklist_buf;
@@ -72,14 +72,14 @@ layout(push_constant) uniform MoeIntDotPush {
     uint call_flags;
 } pc;
 
-// 8 virtual 32-lane groups x 4 subblocks x (b2/b1/b0 + meta) + sticky reduction = 5,888 B << 16 KiB.
-shared uint s_act_b2[8][4][4];
-shared uint s_act_b1[8][4][4];
-shared uint s_act_b0[8][4][4];
-shared int  s_act_meta[8][4][3];
-shared uint s_red_lo[8][32];
-shared uint s_red_hi[8][32];
-shared int  s_red_exp[8][32];
+// Dynamic LSI4_VK_SPEC_K_SPLITS virtual 32-lane groups (worst-case 8 at WG=256: 5,120 B << 16 KiB):
+shared uint s_act_b2[LSI4_VK_SPEC_K_SPLITS][4][4];
+shared uint s_act_b1[LSI4_VK_SPEC_K_SPLITS][4][4];
+shared uint s_act_b0[LSI4_VK_SPEC_K_SPLITS][4][4];
+shared int  s_act_meta[LSI4_VK_SPEC_K_SPLITS][4][3];
+shared uint s_red_lo[LSI4_VK_SPEC_K_SPLITS][32];
+shared uint s_red_hi[LSI4_VK_SPEC_K_SPLITS][32];
+shared int  s_red_exp[LSI4_VK_SPEC_K_SPLITS][32];
 shared uint s_gate_n1[16];
 shared uint s_out_u16[16];
 
@@ -355,7 +355,7 @@ StickyAccI64 eval_n1_proj_16rows_int(
     uint act_dt,
     uint lid
 ) {
-    uint num_grps = uint(LSI4_VK_LOCAL_SIZE_X) >> 5u;
+    uint num_grps = LSI4_VK_SPEC_K_SPLITS;
     uint grp_id = lid >> 5u;
     uint lane32 = lid & 31u;
     uint id16 = lane32 & 15u;

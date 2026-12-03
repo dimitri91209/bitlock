@@ -10,15 +10,15 @@
 
 // gpu_vulkan/epilogue/bf16_int_peel_act_slice.comp — Standalone Pure-Integer Runtime BF16 -> BFP24
 // Activation Limb Slicer + Per-Column Tail Mask Encoder (Subformat 31 Stage 1, 52-Word / 208-Byte
-// Record per 64-Column Block, 0 OpTypeFloat, 0 u128, Universal Vulkan 1.3+ Across S in {8..128}).
+// Record per 64-Column Block, Core Rule 16 Dynamic Spec Sizing, 0 OpTypeFloat, 0 u128, Universal
+// Vulkan 1.3+ Across S in {8..128} and W in {64, 128, 256}).
 //
 // What this shader computes and why the math is exact:
-//   Slices `[n_chunk, K]` runtime BF16 activations once per shared-input sibling group into
-//   L2-resident block-major Structure-of-Arrays (`SoA`) `52`-word (`208 B`) records per `(blk64, t_loc)`
-//   at `blk_base_w = blk64 * pc.n_chunk * 52u` (`b2` at `+0*n_chunk + t_loc*16`, `b1` at
-//   `+16*n_chunk + t_loc*16`, `b0` at `+32*n_chunk + t_loc*16`, and `aux = [meta, tail_lo32,
-//   tail_hi32, 0u]` at `+48*n_chunk + t_loc*4`, giving `100%` unit-stride `512 B` `4`-cache-line
-//   GL0 coalescing across `32` CoopMat lanes):
+//   Slices `[n_chunk, K]` (`n_chunk <= 16`) runtime BF16 activations once per shared-input sibling
+//   group into L2-resident block-major Structure-of-Arrays (`SoA`) `52`-word (`208 B`) records per
+//   `(blk64, t_loc)` at `blk_base_w = blk64 * pc.n_chunk * 52u` (`b2` at `+0*n_chunk + t_loc*16`,
+//   `b1` at `+16*n_chunk + t_loc*16`, `b0` at `+32*n_chunk + t_loc*16`, and `aux = [meta, tail_lo32,
+//   tail_hi32, 0u]` at `+48*n_chunk + t_loc*4`, giving `100%` unit-stride GL0 coalescing):
 //     - Computes `emax` across the 64 finite BF16 elements of each block and sets `LSI4_PEEL_META_INX`
 //       strictly when any element is non-finite (`exp == 255`, `NaN`/`Inf` only).
 //     - For every finite nonzero block (`!inx && emax != 0`), partitions active columns into:
@@ -28,23 +28,21 @@
 //       (b) wide-span tail columns (`emax - e_eff > 15`, e.g. SwiGLU zero-crossings), zeroed in
 //           `b2/b1/b0` (`x_head = 0`) and recorded in swizzled `half16` `32`-bit masks `[49, 50]`
 //           with `LSI4_PEEL_META_ACT_TAIL` (`1024u`) set in `meta` iff `(tail_lo32 | tail_hi32) != 0`
-//           so Stage 2 evaluates `w_dense * x_head` without whole-block skips and Stage 3 adds only
-//           exact nonzero tail columns (`Primary Theorem 12` Lemma 1).
-//     - Uses register-shuffle butterfly reductions + `subgroupBarrier()` on `gl_SubgroupSize in {32, 64, 128}`
-//       and shared-memory `atomicMax`/`atomicOr` (`1,120 B` Full / `560 B` Core13 `<= 2,048 B`) on
-//       `gl_SubgroupSize in {8, 16}` for bit-exact equivalence across all subgroup sizes.
+//           so single-pass fused verify evaluates `zDense * x_head` + inline `zDense * x_tail`
+//           without whole-block skips (`Primary Theorem 12` & `Primary Theorem 15`).
+//     - Uses register-shuffle butterfly reductions + `subgroupBarrier()` on `S in {32, 64, 128}`
+//       and shared-memory `atomicMax`/`atomicOr` (`<= 1,120 B` at `W = 256` `<< 16,384 B`) on
+//       `S in {8, 16}` for bit-exact equivalence across all subgroup and workgroup sizes.
 //
 // Lean 4.35.0 Formal Certificates:
 //   - proofs/LosslessSparseInt4/IntegerMantissaReductionAndZeroTies.lean::
-//     bf16_sub31_act_tail_mask64_and_wide_exact_sticky_i64_exact (Primary Theorem 12),
-//     bf16_sub31_three_way_act_tail_bilinear_split_exact,
-//     bf16_pure_integer_full16_cascade_plane_ab_and_batched_verify_exact (Primary Theorem 10),
-//     two_limb_int8_uint8_dot_exact
-//   - proofs/LosslessSparseInt4/Rdna4ConvIm2colEquivalence.lean::encode2D_decode2D_bijection
+//     bf16_post_lift_cascade_qa_and_clz_octave_trimmed_rb_exact (Primary Theorem 15),
+//     sub31_single_pass_fused_coopmat_verify_and_add2_rmsnorm_i32_exact,
+//     bf16_sub31_act_tail_mask64_and_wide_exact_sticky_i64_exact (Primary Theorem 12)
 //   - proofs/LosslessSparseInt4/VulkanPortableRuntime.lean::vulkan_subgroup_reduce_agnostic_exact.
 //
 // Used by:
-//   - Compiled by gpu_vulkan/build_and_audit.py with forbid_float = True (0 OpTypeFloat)
+//   - Compiled by gpu_vulkan/build_and_audit.py with forbid_all_floats = True (0 OpTypeFloat)
 //   - Dispatched by engine/src/backends/vulkan/launchers.rs::record_gemv_bf16_int_peel
 //
 // Calls:
@@ -53,7 +51,7 @@
 #include "storage_accessors.glsl"
 #include "bf16_int_peel_unpack.glsl"
 
-layout(local_size_x = LSI4_VK_LOCAL_SIZE_X, local_size_y = 1, local_size_z = 1) in;
+LSI4_VK_DECLARE_LOCAL_SIZE_1D()
 
 layout(set = 0, binding = 0, std430) readonly  buffer XBuf      { uint data[]; } x_buf;
 layout(set = 0, binding = 1, std430) writeonly buffer XSliceBuf { uint data[]; } x_slice_buf;
@@ -65,11 +63,10 @@ layout(push_constant) uniform Bf16IntPeelActSlicePush {
     uint _pad0;
 } pc;
 
-const uint BLKS_PER_WG = uint(LSI4_VK_LOCAL_SIZE_X) >> 5u; // 8 on Full (256), 4 on Core13 (128)
+const uint BLKS_PER_WG = LSI4_VK_SPEC_K_SPLITS; // 8 at W=256, 4 at W=128, 2 at W=64
 
-// Shared memory budget (used only on S in {8, 16}):
-//   s_xraw[BLKS_PER_WG][32] (1,024 / 512 B) + s_xmeta[BLKS_PER_WG] (32 / 16 B) +
-//   s_xtail[BLKS_PER_WG][2] (64 / 32 B) = 1,120 B (Full) / 560 B (Core13) <= 2,048 B.
+// Shared memory budget (used only on S in {8, 16}; worst-case at W = 256 -> BLKS_PER_WG = 8):
+//   s_xraw[8][32] (1,024 B) + s_xmeta[8] (32 B) + s_xtail[8][2] (64 B) = 1,120 B << 16,384 B.
 shared uint s_xraw[BLKS_PER_WG][32];
 shared uint s_xmeta[BLKS_PER_WG];
 shared uint s_xtail[BLKS_PER_WG][2];
@@ -87,7 +84,8 @@ void main() {
     uint num_b64 = (pc.K + 63u) >> 6u;
     uint blk64 = gl_WorkGroupID.x * BLKS_PER_WG + k_slot;
     bool active_blk = (blk64 < num_b64);
-    bool is_sg32 = (gl_SubgroupSize >= 32u) && ((gl_SubgroupSize & 31u) == 0u);
+    bool is_sg32 = LSI4_VK_SPEC_IS_SG32
+        || ((LSI4_VK_SPEC_SUBGROUP_SIZE >= 32u) && ((LSI4_VK_SPEC_SUBGROUP_SIZE & 31u) == 0u));
 
     uint xw = 0u;
     if (active_blk) {
@@ -127,7 +125,7 @@ void main() {
     uint w_b1 = 0u;
     uint w_b0 = 0u;
 
-    if (is_sg32 && gl_SubgroupSize >= 32u) {
+    if (is_sg32) {
         uint em_r = em;
         em_r = max(em_r, subgroupShuffleXor(em_r, 1u));
         em_r = max(em_r, subgroupShuffleXor(em_r, 2u));
@@ -144,20 +142,18 @@ void main() {
         );
         uint fl = (uint(nf0 || nf1) & 1u) | (uint(b0_need) << 1u);
         uint r_pair = (wide0 ? (1u << b5_0) : 0u) | (wide1 ? (1u << (b5_0 + 1u)) : 0u);
-        if (gl_SubgroupSize >= 32u) {
-            fl |= subgroupShuffleXor(fl, 1u);
-            fl |= subgroupShuffleXor(fl, 2u);
-            fl |= subgroupShuffleXor(fl, 4u);
-            fl |= subgroupShuffleXor(fl, 8u);
-            fl |= subgroupShuffleXor(fl, 16u);
-            r_pair |= subgroupShuffleXor(r_pair, 1u);
-            r_pair |= subgroupShuffleXor(r_pair, 2u);
-            r_pair |= subgroupShuffleXor(r_pair, 8u);
-            r_pair |= subgroupShuffleXor(r_pair, 16u);
-        }
+        fl |= subgroupShuffleXor(fl, 1u);
+        fl |= subgroupShuffleXor(fl, 2u);
+        fl |= subgroupShuffleXor(fl, 4u);
+        fl |= subgroupShuffleXor(fl, 8u);
+        fl |= subgroupShuffleXor(fl, 16u);
+        r_pair |= subgroupShuffleXor(r_pair, 1u);
+        r_pair |= subgroupShuffleXor(r_pair, 2u);
+        r_pair |= subgroupShuffleXor(r_pair, 8u);
+        r_pair |= subgroupShuffleXor(r_pair, 16u);
         inx = (fl & 1u) != 0u;
         hb0 = !inx && ((fl & 2u) != 0u);
-        uint other_pair = (gl_SubgroupSize >= 32u) ? subgroupShuffleXor(r_pair, 4u) : 0u;
+        uint other_pair = subgroupShuffleXor(r_pair, 4u);
         if (active_blk && emax != 0u && !inx) {
             tail_lo32 = ((lane32 & 4u) == 0u) ? r_pair : other_pair;
             tail_hi32 = ((lane32 & 4u) == 0u) ? other_pair : r_pair;

@@ -18,23 +18,30 @@
 //   scales, zero-points, and column-group permutations) against [N, K] runtime activations for
 //   decode batch sizes N <= 4 using 100% pure-integer dyadic arithmetic in 62-bit StickyAccI64
 //   up to a single final Round-to-Nearest-Even output cast:
-//     1. Fast BF16 x BF16 and FP16 x FP16 paths evaluate exact integer mantissa products
-//        (<= 65,025 at e_w + e_x - 268 for BF16; <= 4,190,209 at e_w + e_x - 50 for FP16) and
-//        fold 8-column bounded-span windows (span <= 40 for BF16, span <= 34 for FP16; < 2^59
-//        < 2^62) into a single Lsi4I64 word before one StickyAccI64 merge per 8 columns.
+//     1. Fast unscaled BF16 x BF16 and FP16 x FP16 paths issue coalesced uvec4 (16-byte, 8-element)
+//        global bursts when K % 8 == 0 (with clean halfword boundary fallback when K % 8 != 0),
+//        evaluate exact integer mantissa products (|p| <= 65,025 < 2^24 at e_w + e_x - 268 for
+//        BF16; |p| <= 4,190,209 < 2^24 at e_w + e_x - 50 for FP16), and pre-accumulate directly
+//        into the Lean-certified 61-octave ([-24, +36]) unrounded i64 window (Primary Theorem 12
+//        small_prod_61octave_exact_preaccum_no_overflow), falling back to sticky_acc_i64_merge
+//        only on rare > 61-octave jumps or non-finite Inf/NaN lanes.
 //     2. General companion-scaled and mixed-dtype paths unpack discrete (INT4/UINT4/INT8/UINT8)
 //        and dyadic (NVFP4/NF4/FP8/BF16/FP16/FP32) elements into StickyAccI64 without intermediate
 //        floating-point rounding.
-//     3. Subgroup-agnostic 16-slot shared-memory staging (S in {8, 16, 32, 64, 128}) and balanced
-//        tree reduction (((h0+h1)+(h2+h3))+...) feed one final integer post-scale + optional
+//     3. Dynamic VulkanSpecConstants sizing (Core Rule 16, Primary Theorem 14: LSI4_VK_SPEC_K_SPLITS,
+//        LSI4_VK_SPEC_SUBGROUP_SIZE, LocalSizeId SpecId = 5) stages into 16 shared-memory slots
+//        across W in {64, 128, 256} and S in {8, 16, 32, 64, 128} and reduces via a balanced
+//        tree reduction (((h0+h1)+(h2+h3))+...) before one final integer post-scale + optional
 //        bias/accumulate merge + single RNE output encoding.
 //
 // Lean 4.35.0 Formal Certificates:
 //   - proofs/LosslessSparseInt4/IntegerMantissaReductionAndZeroTies.lean::
-//     bf16_modular_cache_staged_sub31_and_pure_int_passthrough_exact (Primary Theorem 11) and
-//     raw_passthrough_bf16_fp16_pure_int_sticky_i64_bounds_and_i32_refutation
+//     bf16_modular_cache_staged_sub31_and_pure_int_passthrough_exact (Primary Theorem 11),
+//     raw_passthrough_bf16_fp16_pure_int_sticky_i64_bounds_and_i32_refutation, and
+//     small_prod_61octave_exact_preaccum_no_overflow (Primary Theorem 12)
 //   - proofs/LosslessSparseInt4/DirectMatrixCoreAndSuperacc.lean::sticky_i64_dtype_matched_rne_exact
 //   - proofs/LosslessSparseInt4/VulkanPortableRuntime.lean::{vulkan_subgroup_reduce_agnostic_exact,
+//     vulkan_spec_const_dynamic_wg_and_k_split_invariance_exact (Primary Theorem 14),
 //     vulkan_uvec2_emulated_i64_sticky_exact, vulkan_sticky_i64_and_u128_merge_no_overflow_exact}.
 //
 // Used by:
@@ -50,13 +57,15 @@
 #include "storage_accessors.glsl"
 #include "splitk_epilogue_common.glsl"
 
-layout(local_size_x = LSI4_VK_LOCAL_SIZE_X, local_size_y = 1, local_size_z = 1) in;
+LSI4_VK_DECLARE_LOCAL_SIZE_1D()
 
 layout(set = 0, binding = 0, std430) readonly buffer WBuf      { uint data[]; } w_buf;
+layout(set = 0, binding = 0, std430) readonly buffer WBufU4    { uvec4 data[]; } w_u4_buf;
 layout(set = 0, binding = 1, std430) readonly buffer ScaleBuf  { uint data[]; } scale_buf;
 layout(set = 0, binding = 2, std430) readonly buffer QzerosBuf { uint data[]; } qzeros_buf;
 layout(set = 0, binding = 3, std430) readonly buffer GIdxBuf   { uint data[]; } g_idx_buf;
 layout(set = 0, binding = 4, std430) readonly buffer XBuf      { uint data[]; } x_buf;
+layout(set = 0, binding = 4, std430) readonly buffer XBufU4    { uvec4 data[]; } x_u4_buf;
 layout(set = 0, binding = 5, std430) readonly buffer BiasBuf   { uint data[]; } bias_buf;
 layout(set = 0, binding = 6, std430) buffer OutBuf             { uint data[]; } out_buf;
 
@@ -78,12 +87,6 @@ layout(push_constant) uniform GemvNativePush {
     uint bias_dtype;
     uint call_flags;
 } pc;
-
-#if LSI4_VK_LOCAL_SIZE_X == 256
-const uint SLOT_PASSES = 1u;
-#else
-const uint SLOT_PASSES = 2u;
-#endif
 
 // Shared memory budget:
 //   s_red_lo/hi/meta[16][16] (3,072 B) + s_out16[16] (64 B) = 3,136 B <= 16,384 B.
@@ -211,138 +214,203 @@ StickyAccI64 scale_i64_by_u32_pure_int(StickyAccI64 v, uint sig32_u, int exp_sc,
 }
 
 // ============================================================================
-// 2. Fast Pure-Integer BF16 x BF16 & FP16 x FP16 8-Column Bounded-Span Fold
-//    Certified by Primary Theorem 11 (raw_passthrough_bf16_fp16_pure_int_sticky_i64_bounds_and_i32_refutation):
-//      - BF16: w_sig, x_sig <= 255 -> prod <= 65,025 at e_w + e_x - 268, span <= 40 (< 2^59 < 2^62).
-//      - FP16: w_sig, x_sig <= 2047 -> prod <= 4,190,209 at e_w + e_x - 50, span <= 34 (< 2^59 < 2^62).
+// 2. Fast Pure-Integer BF16 x BF16 & FP16 x FP16 61-Octave uvec4 Pre-Accumulator
+//    Certified by Lean Primary Theorem 11 (raw_passthrough_bf16_fp16_pure_int_sticky_i64_bounds_and_i32_refutation),
+//    Primary Theorem 12 (small_prod_61octave_exact_preaccum_no_overflow), and
+//    VulkanPortableRuntime.lean::orderedMerge_at_base_exact (0 OpTypeFloat):
+//      - BF16: w_sig, x_sig <= 255 -> |p| <= 65,025 < 2^24 at e_w + e_x - 268.
+//      - FP16: w_sig, x_sig <= 2047 -> |p| <= 4,190,209 < 2^24 at e_w + e_x - 50.
+//      - 61-octave unrounded i64 window: |cur + p * 2^d| < 2^61 for 0 <= d <= 36 when |cur| < 2^60,
+//        and |cur * 2^d + p| < 2^61 for 1 <= d <= 24 (and d <= 28 when |cur| < 2^(60 - d)),
+//        including an 8-element straight-line shift-add fast path when |cur| < 2^56 and 0 <= d_i <= 31.
 // ============================================================================
 
-uint select_oct_half16(uint k2, uint u0, uint u1, uint u2, uint u3) {
-    uint w_idx = k2 >> 1u;
-    uint uw = (w_idx < 2u) ? ((w_idx == 0u) ? u0 : u1) : ((w_idx == 2u) ? u2 : u3);
-    return ((k2 & 1u) == 0u) ? (uw & 0xFFFFu) : (uw >> 16u);
-}
-
-void eval_half16_pair_finite_int(
+void decode_finite_half16_prod_int(
     bool is_f16,
     uint w16,
     uint x16,
     out int p_out,
     out int e_out
 ) {
-    p_out = 0;
-    e_out = 0;
-    if ((w16 & 0x7FFFu) == 0u || (x16 & 0x7FFFu) == 0u) {
-        return;
-    }
+    uint w_abs = w16 & 0x7FFFu;
+    uint x_abs = x16 & 0x7FFFu;
     uint exp_sh = is_f16 ? 10u : 7u;
-    uint exp_mask = is_f16 ? 31u : 0xFFu;
     uint m_mask = is_f16 ? 0x3FFu : 0x7Fu;
     uint imp_bit = is_f16 ? 1024u : 128u;
     int bias2 = is_f16 ? 50 : 268;
-    uint w_exp = (w16 >> exp_sh) & exp_mask;
-    uint x_exp = (x16 >> exp_sh) & exp_mask;
-    uint w_sig = (w_exp == 0u) ? (w16 & m_mask) : (imp_bit | (w16 & m_mask));
-    uint x_sig = (x_exp == 0u) ? (x16 & m_mask) : (imp_bit | (x16 & m_mask));
-    int w_eff = (w_exp == 0u) ? 1 : int(w_exp);
-    int x_eff = (x_exp == 0u) ? 1 : int(x_exp);
+    uint w_exp = w_abs >> exp_sh;
+    uint x_exp = x_abs >> exp_sh;
+    uint w_sig = (w_exp == 0u) ? w_abs : (imp_bit | (w_abs & m_mask));
+    uint x_sig = (x_exp == 0u) ? x_abs : (imp_bit | (x_abs & m_mask));
     int prod = int(w_sig * x_sig);
     p_out = (((w16 ^ x16) & 0x8000u) != 0u) ? -prod : prod;
-    e_out = w_eff + x_eff - bias2;
+    e_out = int(max(w_exp, 1u) + max(x_exp, 1u)) - bias2;
 }
 
-void eval_half16_pair_int(
+bool try_fast_small_prod_61oct_int(
+    inout StickyAccI64 cur,
+    inout uint sticky_dirty,
+    int prod_i32,
+    int prod_exp
+) {
+    if (prod_i32 == 0) {
+        return true;
+    }
+    if (lsi4_i64_is_zero(cur.acc)) {
+        cur = StickyAccI64(lsi4_i64_from_i32(prod_i32), prod_exp);
+        sticky_dirty = 0u;
+        return true;
+    }
+    if (sticky_dirty == 0u) {
+        uint hi_abs = lsi4_u64_hi32(lsi4_u64_abs_i64(cur.acc));
+        int diff = prod_exp - cur.exp2;
+        if ((hi_abs >> 28u) == 0u && diff >= 0 && diff <= 36) {
+            cur.acc = lsi4_i64_add(cur.acc, lsi4_i64_shl_safe(lsi4_i64_from_i32(prod_i32), uint(diff)));
+            return true;
+        }
+        if (diff >= -24 && diff < 0 && (hi_abs >> 4u) == 0u) {
+            cur.acc = lsi4_i64_add(lsi4_i64_shl_safe(cur.acc, uint(-diff)), lsi4_i64_from_i32(prod_i32));
+            cur.exp2 = prod_exp;
+            return true;
+        }
+        if (diff >= -28 && diff < 0 && (hi_abs >> (28u - uint(-diff))) == 0u) {
+            cur.acc = lsi4_i64_add(lsi4_i64_shl_safe(cur.acc, uint(-diff)), lsi4_i64_from_i32(prod_i32));
+            cur.exp2 = prod_exp;
+            return true;
+        }
+    }
+    return false;
+}
+
+void merge_small_prod_61oct_int(
+    inout StickyAccI64 cur,
+    inout uint sticky_dirty,
+    int prod_i32,
+    int prod_exp
+) {
+    if (prod_i32 == 0) {
+        return;
+    }
+    if (sticky_dirty == 0u && !lsi4_i64_is_zero(cur.acc)) {
+        int pre_diff = prod_exp - cur.exp2;
+        uint hi_abs = lsi4_u64_hi32(lsi4_u64_abs_i64(cur.acc));
+        uint sh_chk = (pre_diff < 0)
+            ? ((pre_diff >= -28) ? (28u - uint(-pre_diff)) : 0u)
+            : 28u;
+        if ((hi_abs >> sh_chk) != 0u) {
+            cur = sticky_acc_i64_canonicalize(cur);
+        }
+    }
+    if (try_fast_small_prod_61oct_int(cur, sticky_dirty, prod_i32, prod_exp)) {
+        return;
+    }
+    sticky_dirty = 1u;
+    cur = sticky_acc_i64_merge(cur, StickyAccI64(lsi4_i64_from_i32(prod_i32), prod_exp));
+}
+
+void accum_half16_elem_61oct_int(
     bool is_f16,
     uint w16,
     uint x16,
-    inout uint nf_t,
-    out int p_out,
-    out int e_out
+    inout StickyAccI64 acc_t,
+    inout uint sticky_dirty,
+    inout uint nf_t
 ) {
     uint exp_sh = is_f16 ? 10u : 7u;
     uint exp_mask = is_f16 ? 31u : 0xFFu;
     if (((w16 >> exp_sh) & exp_mask) == exp_mask || ((x16 >> exp_sh) & exp_mask) == exp_mask) {
-        p_out = 0;
-        e_out = 0;
         uint wb = is_f16 ? f16_to_f32_bits_int(w16) : (w16 << 16u);
         uint xb = is_f16 ? f16_to_f32_bits_int(x16) : (x16 << 16u);
         uint tnf = ieee_nonfin_mul_bits_int(wb, xb);
         nf_t = (nf_t == 0u) ? tnf : ieee_nonfin_add_bits_int(nf_t, tnf);
         return;
     }
-    eval_half16_pair_finite_int(is_f16, w16, x16, p_out, e_out);
+    if (nf_t != 0u || (w16 & 0x7FFFu) == 0u || (x16 & 0x7FFFu) == 0u) {
+        return;
+    }
+    int pi, ei;
+    decode_finite_half16_prod_int(is_f16, w16, x16, pi, ei);
+    merge_small_prod_61oct_int(acc_t, sticky_dirty, pi, ei);
 }
 
-void accum_half16_oct_int(
+uint select_quad_u32_word(uint idx4, uvec4 q) {
+    return (idx4 < 2u) ? ((idx4 == 0u) ? q.x : q.y) : ((idx4 == 2u) ? q.z : q.w);
+}
+
+void accum_half16_quad_u4_61oct_int(
     bool is_f16,
-    uint ww0, uint ww1, uint ww2, uint ww3,
-    uint xw0, uint xw1, uint xw2, uint xw3,
-    inout StickyAccI64 acc_t,
+    uvec4 wq,
+    uvec4 xq,
+    inout StickyAccI64 cur,
+    inout uint sticky_dirty,
     inout uint nf_t
 ) {
-    int e_max = -1024;
-    int e_min = 1024;
-    bool any_nz = false;
-    [[dont_unroll]] for (uint k2 = 0u; k2 < 8u; ++k2) {
-        int pi, ei;
-        eval_half16_pair_int(
-            is_f16,
-            select_oct_half16(k2, ww0, ww1, ww2, ww3),
-            select_oct_half16(k2, xw0, xw1, xw2, xw3),
-            nf_t,
-            pi,
-            ei
-        );
-        if (pi != 0) {
-            any_nz = true;
-            e_max = max(e_max, ei);
-            e_min = min(e_min, ei);
+    uint em_mask = is_f16 ? 0x7C007C00u : 0x7F807F80u;
+    uint em_step = is_f16 ? 0x04000400u : 0x00800080u;
+    uint nf_swar = (((wq.x & em_mask) + em_step)
+                  | ((wq.y & em_mask) + em_step)
+                  | ((wq.z & em_mask) + em_step)
+                  | ((wq.w & em_mask) + em_step)
+                  | ((xq.x & em_mask) + em_step)
+                  | ((xq.y & em_mask) + em_step)
+                  | ((xq.z & em_mask) + em_step)
+                  | ((xq.w & em_mask) + em_step)) & 0x80008000u;
+    if (nf_swar != 0u) {
+        [[dont_unroll]] for (uint k2 = 0u; k2 < 8u; ++k2) {
+            uint ww = select_quad_u32_word(k2 >> 1u, wq);
+            uint xw = select_quad_u32_word(k2 >> 1u, xq);
+            uint sh16 = (k2 & 1u) << 4u;
+            accum_half16_elem_61oct_int(is_f16, (ww >> sh16) & 0xFFFFu, (xw >> sh16) & 0xFFFFu, cur, sticky_dirty, nf_t);
         }
+        return;
     }
-    if (nf_t != 0u || !any_nz) {
+    if (nf_t != 0u) {
         return;
     }
 
-    int span_lim = is_f16 ? 34 : 40;
-    bool in_span = (e_max - e_min <= span_lim);
-    Lsi4I64 s8 = lsi4_i64_zero();
-    if (in_span) {
-        [[dont_unroll]] for (uint k2 = 0u; k2 < 8u; ++k2) {
-            int pi, ei;
-            eval_half16_pair_finite_int(
-                is_f16,
-                select_oct_half16(k2, ww0, ww1, ww2, ww3),
-                select_oct_half16(k2, xw0, xw1, xw2, xw3),
-                pi,
-                ei
-            );
-            if (pi != 0) {
-                s8 = lsi4_i64_add(s8, lsi4_i64_shl_safe(lsi4_i64_from_i32(pi), uint(span_lim - (e_max - ei))));
-            }
+    int p0, e0, p1, e1, p2, e2, p3, e3, p4, e4, p5, e5, p6, e6, p7, e7;
+    decode_finite_half16_prod_int(is_f16, wq.x & 0xFFFFu, xq.x & 0xFFFFu, p0, e0);
+    decode_finite_half16_prod_int(is_f16, wq.x >> 16u,    xq.x >> 16u,    p1, e1);
+    decode_finite_half16_prod_int(is_f16, wq.y & 0xFFFFu, xq.y & 0xFFFFu, p2, e2);
+    decode_finite_half16_prod_int(is_f16, wq.y >> 16u,    xq.y >> 16u,    p3, e3);
+    decode_finite_half16_prod_int(is_f16, wq.z & 0xFFFFu, xq.z & 0xFFFFu, p4, e4);
+    decode_finite_half16_prod_int(is_f16, wq.z >> 16u,    xq.z >> 16u,    p5, e5);
+    decode_finite_half16_prod_int(is_f16, wq.w & 0xFFFFu, xq.w & 0xFFFFu, p6, e6);
+    decode_finite_half16_prod_int(is_f16, wq.w >> 16u,    xq.w >> 16u,    p7, e7);
+
+    if (sticky_dirty == 0u && !lsi4_i64_is_zero(cur.acc)) {
+        uint hi_abs = lsi4_u64_hi32(lsi4_u64_abs_i64(cur.acc));
+        uint d0 = (p0 == 0) ? 0u : uint(e0 - cur.exp2);
+        uint d1 = (p1 == 0) ? 0u : uint(e1 - cur.exp2);
+        uint d2 = (p2 == 0) ? 0u : uint(e2 - cur.exp2);
+        uint d3 = (p3 == 0) ? 0u : uint(e3 - cur.exp2);
+        uint d4 = (p4 == 0) ? 0u : uint(e4 - cur.exp2);
+        uint d5 = (p5 == 0) ? 0u : uint(e5 - cur.exp2);
+        uint d6 = (p6 == 0) ? 0u : uint(e6 - cur.exp2);
+        uint d7 = (p7 == 0) ? 0u : uint(e7 - cur.exp2);
+        if ((hi_abs >> 24u) == 0u && (((d0 | d1 | d2 | d3 | d4 | d5 | d6 | d7) >> 5u) == 0u)) {
+            Lsi4I64 acc64 = cur.acc;
+            acc64 = lsi4_i64_add(acc64, lsi4_i64_shl_safe(lsi4_i64_from_i32(p0), d0));
+            acc64 = lsi4_i64_add(acc64, lsi4_i64_shl_safe(lsi4_i64_from_i32(p1), d1));
+            acc64 = lsi4_i64_add(acc64, lsi4_i64_shl_safe(lsi4_i64_from_i32(p2), d2));
+            acc64 = lsi4_i64_add(acc64, lsi4_i64_shl_safe(lsi4_i64_from_i32(p3), d3));
+            acc64 = lsi4_i64_add(acc64, lsi4_i64_shl_safe(lsi4_i64_from_i32(p4), d4));
+            acc64 = lsi4_i64_add(acc64, lsi4_i64_shl_safe(lsi4_i64_from_i32(p5), d5));
+            acc64 = lsi4_i64_add(acc64, lsi4_i64_shl_safe(lsi4_i64_from_i32(p6), d6));
+            acc64 = lsi4_i64_add(acc64, lsi4_i64_shl_safe(lsi4_i64_from_i32(p7), d7));
+            cur.acc = acc64;
+            return;
         }
     }
-    [[dont_unroll]] for (uint mi = 0u; mi < (in_span ? 1u : 8u); ++mi) {
-        StickyAccI64 term = sticky_acc_i64_zero();
-        if (in_span) {
-            if (!lsi4_i64_is_zero(s8)) {
-                term = sticky_acc_i64_from_i64(s8, e_max - span_lim);
-            }
-        } else {
-            int pi, ei;
-            eval_half16_pair_finite_int(
-                is_f16,
-                select_oct_half16(mi, ww0, ww1, ww2, ww3),
-                select_oct_half16(mi, xw0, xw1, xw2, xw3),
-                pi,
-                ei
-            );
-            if (pi != 0) {
-                term = sticky_acc_i64_from_i32(pi, ei);
-            }
-        }
-        if (!lsi4_i64_is_zero(term.acc)) {
-            acc_t = sticky_acc_i64_merge(acc_t, term);
-        }
+
+    [[dont_unroll]] for (uint k2 = 0u; k2 < 8u; ++k2) {
+        int pk = (k2 < 4u)
+            ? ((k2 < 2u) ? ((k2 == 0u) ? p0 : p1) : ((k2 == 2u) ? p2 : p3))
+            : ((k2 < 6u) ? ((k2 == 4u) ? p4 : p5) : ((k2 == 6u) ? p6 : p7));
+        int ek = (k2 < 4u)
+            ? ((k2 < 2u) ? ((k2 == 0u) ? e0 : e1) : ((k2 == 2u) ? e2 : e3))
+            : ((k2 < 6u) ? ((k2 == 4u) ? e4 : e5) : ((k2 == 6u) ? e6 : e7));
+        merge_small_prod_61oct_int(cur, sticky_dirty, pk, ek);
     }
 }
 
@@ -540,15 +608,19 @@ void main() {
     uint rm = tile_m * 16u + id16;
     uint num_b64 = (pc.K + 63u) >> 6u;
 
-    bool aligned64 = ((pc.K & 63u) == 0u) && (rm < pc.M);
+    uint K_SPLITS = LSI4_VK_SPEC_K_SPLITS;
+    uint SLOT_PASSES = 8u / K_SPLITS;
+    bool is_sg16 = (LSI4_VK_SPEC_SUBGROUP_SIZE >= 16u);
+    uint full_b64 = pc.K >> 6u;
+    bool aligned8_k = ((pc.K & 7u) == 0u);
     bool no_comp = ((pc.aux_flags & 7u) == 0u);
-    bool fast_bf16 = aligned64 && no_comp
+    bool unscaled_bf16 = no_comp
         && (pc.w_dtype == LSI4_GPU_DTYPE_BF16)
         && (pc.act_dtype == LSI4_GPU_DTYPE_BF16);
-    bool fast_f16 = aligned64 && no_comp
+    bool unscaled_f16 = no_comp
         && (pc.w_dtype == LSI4_GPU_DTYPE_F16)
         && (pc.act_dtype == LSI4_GPU_DTYPE_F16);
-    bool fast_half16 = fast_bf16 || fast_f16;
+    bool fast_half16 = unscaled_bf16 || unscaled_f16;
 
     bool has_bias = ((pc.aux_flags & 8u) != 0u) && (pc.bias_dtype != 0u);
     bool has_acc = ((pc.call_flags & LSI4_MC_CALL_ACCUMULATE) != 0u);
@@ -584,24 +656,61 @@ void main() {
         [[dont_unroll]] for (uint sp = 0u; sp < SLOT_PASSES; ++sp) {
             StickyAccI64 a_tok = sticky_acc_i64_zero();
             uint nf_tok = 0u;
-            uint slot_kw = kw_base + sp * 4u;
+            uint slot_kw = kw_base + sp * K_SPLITS;
             if (rm < pc.M) {
                 uint row_base = rm * pc.K;
                 if (fast_half16) {
-                    for (uint blk64 = slot_kw; blk64 < num_b64; blk64 += 8u) {
-                        [[dont_unroll]] for (uint g = 0u; g < 4u; ++g) {
-                            uint col_base = blk64 * 64u + g * 16u + half16 * 8u;
-                            uint w_idx = (row_base + col_base) >> 1u;
-                            uint x_idx = (t * pc.K + col_base) >> 1u;
-                            accum_half16_oct_int(
-                                fast_f16,
-                                w_buf.data[w_idx + 0u], w_buf.data[w_idx + 1u],
-                                w_buf.data[w_idx + 2u], w_buf.data[w_idx + 3u],
-                                x_buf.data[x_idx + 0u], x_buf.data[x_idx + 1u],
-                                x_buf.data[x_idx + 2u], x_buf.data[x_idx + 3u],
-                                a_tok, nf_tok
-                            );
+                    uint sticky_dirty = 0u;
+                    if (aligned8_k) {
+                        for (uint blk64 = slot_kw; blk64 < full_b64; blk64 += 8u) {
+                            uint wu4_base = (row_base + blk64 * 64u + half16 * 8u) >> 3u;
+                            uint xu4_base = (t * pc.K + blk64 * 64u + half16 * 8u) >> 3u;
+                            uvec4 w0 = w_u4_buf.data[wu4_base + 0u];
+                            uvec4 w1 = w_u4_buf.data[wu4_base + 2u];
+                            uvec4 w2 = w_u4_buf.data[wu4_base + 4u];
+                            uvec4 w3 = w_u4_buf.data[wu4_base + 6u];
+                            uvec4 x0 = x_u4_buf.data[xu4_base + 0u];
+                            uvec4 x1 = x_u4_buf.data[xu4_base + 2u];
+                            uvec4 x2 = x_u4_buf.data[xu4_base + 4u];
+                            uvec4 x3 = x_u4_buf.data[xu4_base + 6u];
+                            [[dont_unroll]] for (uint g = 0u; g < 4u; ++g) {
+                                uvec4 wq = (g < 2u) ? ((g == 0u) ? w0 : w1) : ((g == 2u) ? w2 : w3);
+                                uvec4 xq = (g < 2u) ? ((g == 0u) ? x0 : x1) : ((g == 2u) ? x2 : x3);
+                                accum_half16_quad_u4_61oct_int(unscaled_f16, wq, xq, a_tok, sticky_dirty, nf_tok);
+                            }
                         }
+                        if ((pc.K & 63u) != 0u && ((full_b64 & 7u) == slot_kw)) {
+                            [[dont_unroll]] for (uint g = 0u; g < 4u; ++g) {
+                                uint col_base = full_b64 * 64u + g * 16u + half16 * 8u;
+                                if (col_base < pc.K) {
+                                    uvec4 wq = w_u4_buf.data[(row_base + col_base) >> 3u];
+                                    uvec4 xq = x_u4_buf.data[(t * pc.K + col_base) >> 3u];
+                                    accum_half16_quad_u4_61oct_int(unscaled_f16, wq, xq, a_tok, sticky_dirty, nf_tok);
+                                }
+                            }
+                        }
+                    } else {
+                        for (uint blk64 = slot_kw; blk64 < num_b64; blk64 += 8u) {
+                            [[dont_unroll]] for (uint g = 0u; g < 4u; ++g) {
+                                uint col_base = blk64 * 64u + g * 16u + half16 * 8u;
+                                [[dont_unroll]] for (uint i = 0u; i < 8u; ++i) {
+                                    uint c = col_base + i;
+                                    if (c >= pc.K) {
+                                        break;
+                                    }
+                                    uint w_e = row_base + c;
+                                    uint x_e = t * pc.K + c;
+                                    uint w16 = (w_buf.data[w_e >> 1u] >> ((w_e & 1u) << 4u)) & 0xFFFFu;
+                                    uint x16 = (x_buf.data[x_e >> 1u] >> ((x_e & 1u) << 4u)) & 0xFFFFu;
+                                    accum_half16_elem_61oct_int(unscaled_f16, w16, x16, a_tok, sticky_dirty, nf_tok);
+                                }
+                            }
+                        }
+                    }
+                    if (nf_tok != 0u) {
+                        a_tok = sticky_acc_i64_zero();
+                    } else if (sticky_dirty == 0u) {
+                        a_tok = sticky_acc_i64_canonicalize(a_tok);
                     }
                 } else {
                     for (uint blk64 = slot_kw; blk64 < num_b64; blk64 += 8u) {
@@ -632,7 +741,7 @@ void main() {
             && !has_acc
             && ((out_base & 1u) == 0u)
             && full_16;
-        bool sg_pack = packed_u16_out && (gl_SubgroupSize >= 16u);
+        bool sg_pack = packed_u16_out && is_sg16;
 
         if (lid < 16u) {
             uint row_out = tile_m * 16u + lid;
@@ -702,7 +811,7 @@ void main() {
                 }
             }
 
-            if (sg_pack && gl_SubgroupSize >= 16u) {
+            if (sg_pack) {
                 uint partner = subgroupShuffleXor(enc, 1u);
                 if ((lid & 1u) == 0u) {
                     out_buf.data[(out_base >> 1u) + (lid >> 1u)] = pack_u16_pair(enc, partner);

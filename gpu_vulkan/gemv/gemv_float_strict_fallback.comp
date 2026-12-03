@@ -49,7 +49,7 @@
 #include "fp32_u128_epilogue.glsl"
 #endif
 
-layout(local_size_x = LSI4_VK_LOCAL_SIZE_X, local_size_y = 1, local_size_z = 1) in;
+LSI4_VK_DECLARE_LOCAL_SIZE_1D()
 
 layout(set = 0, binding = 0, std430) readonly buffer PlanesBuf { uint data[]; } planes_buf;
 layout(set = 0, binding = 1, std430) readonly buffer McPlanBuf { uint data[]; } mc_plan_buf;
@@ -106,10 +106,10 @@ shared uint s_red_lo[8][16];
 shared uint s_red_hi[8][16];
 shared int s_red_exp[8][16];
 shared uint s_red_nf[8][16];
-shared uint s_xh64_lo[LSI4_VK_LOCAL_SIZE_X];
-shared uint s_xh64_hi[LSI4_VK_LOCAL_SIZE_X];
-shared int s_xh64_exp[LSI4_VK_LOCAL_SIZE_X];
-shared uint s_xh64_nf[LSI4_VK_LOCAL_SIZE_X];
+shared uint s_xh64_lo[LSI4_VK_SPEC_LOCAL_SIZE_X];
+shared uint s_xh64_hi[LSI4_VK_SPEC_LOCAL_SIZE_X];
+shared int s_xh64_exp[LSI4_VK_SPEC_LOCAL_SIZE_X];
+shared uint s_xh64_nf[LSI4_VK_SPEC_LOCAL_SIZE_X];
 
 void accum_elem_pair_mode0(
     StickyAccI64 w_acc,
@@ -164,12 +164,9 @@ void main() {
     }
     bool any_h64 = !is_raw && ((mc_flags & (LSI4_VK_MC_FLAG_ANY_H64 | LSI4_MC_STATIC_HAS_H64_CSR)) != 0u);
 
-#if LSI4_VK_LOCAL_SIZE_X == 256
-    const uint N_GROUPS = 16u;
-#else
-    const uint N_GROUPS = 8u;
-#endif
-    const uint WG_COLS = uint(LSI4_VK_LOCAL_SIZE_X);
+    uint N_GROUPS = LSI4_VK_SPEC_LOCAL_SIZE_X >> 4u;
+    uint WG_COLS = LSI4_VK_SPEC_LOCAL_SIZE_X;
+    uint RED_SLOTS = min(N_GROUPS, 8u);
 
     for (uint t = 0u; t < eff_n; ++t) {
         StickyAccI64 acc = sticky_acc_i64_zero();
@@ -287,32 +284,32 @@ void main() {
             s_red_nf[kw][id16] = nonfin;
         }
         barrier();
-#if LSI4_VK_LOCAL_SIZE_X == 256
-        if (kw >= 8u) {
-            uint dst_w = kw - 8u;
-            StickyAccI64 p = StickyAccI64(
-                lsi4_i64_from_uvec2(uvec2(s_red_lo[dst_w][id16], s_red_hi[dst_w][id16])),
-                s_red_exp[dst_w][id16]
-            );
-            uint pnf = s_red_nf[dst_w][id16];
-            if (nonfin != 0u || pnf != 0u) {
-                nonfin = (pnf != 0u && nonfin != 0u) ? ieee_nonfin_add_bits_int(pnf, nonfin)
-                       : ((pnf != 0u) ? pnf : nonfin);
-            } else {
-                p = sticky_acc_i64_merge(p, acc);
+        if (N_GROUPS > 8u) {
+            if (kw >= 8u) {
+                uint dst_w = kw - 8u;
+                StickyAccI64 p = StickyAccI64(
+                    lsi4_i64_from_uvec2(uvec2(s_red_lo[dst_w][id16], s_red_hi[dst_w][id16])),
+                    s_red_exp[dst_w][id16]
+                );
+                uint pnf = s_red_nf[dst_w][id16];
+                if (nonfin != 0u || pnf != 0u) {
+                    nonfin = (pnf != 0u && nonfin != 0u) ? ieee_nonfin_add_bits_int(pnf, nonfin)
+                           : ((pnf != 0u) ? pnf : nonfin);
+                } else {
+                    p = sticky_acc_i64_merge(p, acc);
+                }
+                uvec2 u = lsi4_i64_to_uvec2(p.acc);
+                s_red_lo[dst_w][id16] = u.x;
+                s_red_hi[dst_w][id16] = u.y;
+                s_red_exp[dst_w][id16] = p.exp2;
+                s_red_nf[dst_w][id16] = nonfin;
             }
-            uvec2 u = lsi4_i64_to_uvec2(p.acc);
-            s_red_lo[dst_w][id16] = u.x;
-            s_red_hi[dst_w][id16] = u.y;
-            s_red_exp[dst_w][id16] = p.exp2;
-            s_red_nf[dst_w][id16] = nonfin;
+            barrier();
         }
-        barrier();
-#endif
         if (lid < 16u && rm < pc.M) {
             StickyAccI64 tot = sticky_acc_i64_zero();
             uint tot_nf = 0u;
-            for (uint w = 0u; w < 8u; ++w) {
+            for (uint w = 0u; w < RED_SLOTS; ++w) {
                 uint wnf = s_red_nf[w][lid];
                 if (tot_nf != 0u || wnf != 0u) {
                     tot_nf = (tot_nf != 0u && wnf != 0u) ? ieee_nonfin_add_bits_int(tot_nf, wnf)
@@ -393,7 +390,7 @@ shared int s_x_i32[8][64];
 shared uint s_x_sh[8][64];
 shared uint s_x_bits[8][64];
 shared int s_x_meta[8][4];
-shared uint s_xh64_nf1[LSI4_VK_LOCAL_SIZE_X];
+shared uint s_xh64_nf1[LSI4_VK_SPEC_LOCAL_SIZE_X];
 
 void accum_f32_bits_term_u128(
     uint wb_bits,
@@ -497,7 +494,8 @@ void prep_fp32_act64_to_shared(
     unpack_f32_act_exact_i32(xb0, xi0, ex0, nz0, nf0);
     unpack_f32_act_exact_i32(xb1, xi1, ex1, nz1, nf1);
 
-    if (gl_SubgroupSize == 32u) {
+    bool is_sg32 = LSI4_VK_SPEC_IS_SG32;
+    if (is_sg32) {
         int lmin = 100000;
         int lmax = -100000;
         if (nz0 != 0u) { lmin = min(lmin, ex0); lmax = max(lmax, ex0); }
@@ -579,14 +577,9 @@ void main() {
     uint eff_n = min(pc.N, 4u);
     if (eff_n == 0u) return;
 
-#if LSI4_VK_LOCAL_SIZE_X == 256
-    const uint N_WAVES = 8u;
-    const uint N_GROUPS = 16u;
-#else
-    const uint N_WAVES = 4u;
-    const uint N_GROUPS = 8u;
-#endif
-    const uint WG_COLS = uint(LSI4_VK_LOCAL_SIZE_X);
+    uint N_WAVES = LSI4_VK_SPEC_K_SPLITS;
+    uint N_GROUPS = LSI4_VK_SPEC_LOCAL_SIZE_X >> 4u;
+    uint WG_COLS = LSI4_VK_SPEC_LOCAL_SIZE_X;
 
     uint mc_flags = (!is_raw || has_sc || has_zp) ? mc_plan_buf.data[LSI4_MC_WORD_STATIC_FLAGS] : 0u;
     uint scale_cfg = (!is_raw || has_sc || has_zp) ? mc_plan_buf.data[LSI4_MC_WORD_COMP_CFG0] : 0u;
@@ -863,7 +856,8 @@ void main() {
                         }
                     }
                 }
-                if (gl_SubgroupSize != 32u) {
+                bool is_sg32 = LSI4_VK_SPEC_IS_SG32;
+                if (!is_sg32) {
                     barrier();
                 } else {
                     subgroupMemoryBarrierShared();

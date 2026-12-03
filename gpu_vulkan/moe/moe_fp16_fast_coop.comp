@@ -68,7 +68,7 @@ layout(constant_id = 1) const uint SPEC_CM_N = 16u;
 layout(constant_id = 2) const uint SPEC_CM_K = 16u;
 #endif
 
-layout(local_size_x = LSI4_VK_LOCAL_SIZE_X, local_size_y = 1, local_size_z = 1) in;
+LSI4_VK_DECLARE_LOCAL_SIZE_1D()
 
 layout(set = 0, binding = 0, std430) readonly buffer ExpertTableBuf { uint data[]; } exp_table_buf;
 layout(set = 0, binding = 1, std430) readonly buffer WorklistBuf { uvec4 data[]; } worklist_buf;
@@ -220,7 +220,7 @@ bool stage_fp16_weight_tile_16x64(
 
     if (is_pt) {
         bool fast_even_k = ((K & 1u) == 0u);
-        for (uint idx = lid; idx < 16u * 32u; idx += uint(LSI4_VK_LOCAL_SIZE_X)) {
+        for (uint idx = lid; idx < 16u * 32u; idx += LSI4_VK_SPEC_LOCAL_SIZE_X) {
             uint r16 = idx >> 5u;
             uint cp = idx & 31u;
             uint row = tile_m * 16u + r16;
@@ -301,7 +301,7 @@ bool stage_fp16_weight_tile_16x64(
         return false;
     }
 
-    for (uint work = lid; work < 128u; work += uint(LSI4_VK_LOCAL_SIZE_X)) {
+    for (uint work = lid; work < 128u; work += LSI4_VK_SPEC_LOCAL_SIZE_X) {
         uint g = work >> 5u;
         uint lane32 = work & 31u;
         uint id16 = lane32 & 15u;
@@ -362,6 +362,9 @@ bool stage_fp16_weight_tile_16x64(
     return true;
 }
 
+const uint MAX_MOE_FP16_ELEMS = 4u;
+const uint MOE_FP16_ELEMS_PER_THREAD = 256u / LSI4_VK_SPEC_LOCAL_SIZE_X;
+
 void run_batched_proj_16x16_fp16(
     uint pbase,
     uint tile_m,
@@ -372,9 +375,11 @@ void run_batched_proj_16x16_fp16(
     bool fast_fp16,
     bool pre_csr_active,
     uint lid,
-    out float my_acc0,
-    out float my_acc1
+    out float my_acc[MAX_MOE_FP16_ELEMS]
 ) {
+    for (uint e = 0u; e < MAX_MOE_FP16_ELEMS; ++e) {
+        my_acc[e] = 0.0;
+    }
     uint num_b64 = (K + 63u) >> 6u;
     LSI4_MOE_REF_T ck_ref = LSI4_MOE_MAKE_REF(0u, 0u);
     LSI4_MOE_REF_T cv_ref = LSI4_MOE_MAKE_REF(0u, 0u);
@@ -413,12 +418,12 @@ void run_batched_proj_16x16_fp16(
     coopmat<float, gl_ScopeSubgroup, SPEC_CM_M, SPEC_CM_N, gl_MatrixUseAccumulator> c_total =
         coopmat<float, gl_ScopeSubgroup, SPEC_CM_M, SPEC_CM_N, gl_MatrixUseAccumulator>(0.0);
 
-    for (uint idx = lid; idx < 256u; idx += uint(LSI4_VK_LOCAL_SIZE_X)) {
+    for (uint idx = lid; idx < 256u; idx += LSI4_VK_SPEC_LOCAL_SIZE_X) {
         s_c[idx] = 0.0;
     }
     barrier();
 
-    // Hoist uniform subfmt-23 swizzled Wave32 metadata ONCE outside the K-loop (0 mc_ref reloads!).
+    // Hoist uniform subfmt-23 swizzled Wave32 metadata ONCE outside the K-loop (0 mc_ref reloads).
     uint dtypes_pk_h = exp_table_buf.data[pbase + LSI4_VK_MOE_W_DTYPES_PK];
     uint aux_flags_h = (dtypes_pk_h >> 24u) & 0xFFu;
     bool is_pt_h = (aux_flags_h & LSI4_VK_MOE_AUX_PASSTHROUGH) != 0u;
@@ -453,12 +458,7 @@ void run_batched_proj_16x16_fp16(
             uint t_idx = tile_m * num_b64 + blk64;
             uint va_w = va_base_w_h + t_idx * va_stride_w_h;
             uint sc_w = sc_base_w_h + t_idx * 4u;
-#if LSI4_VK_LOCAL_SIZE_X >= 256
-            if (lid < 128u) {
-                uint work = lid;
-#else
-            for (uint work = lid; work < 128u; work += uint(LSI4_VK_LOCAL_SIZE_X)) {
-#endif
+            for (uint work = lid; work < 128u; work += LSI4_VK_SPEC_LOCAL_SIZE_X) {
                 uint g = work >> 5u;
                 uint lane32 = work & 31u;
                 uint id16 = lane32 & 15u;
@@ -505,15 +505,11 @@ void run_batched_proj_16x16_fp16(
                 s_w[sw_base + 5u] = float16_t(f2.y);
                 s_w[sw_base + 6u] = float16_t(f3.x);
                 s_w[sw_base + 7u] = float16_t(f3.y);
-#if LSI4_VK_LOCAL_SIZE_X >= 256
-            } else {
-                uint xlid = lid - 128u;
-                for (uint idx = xlid; idx < 16u * 32u; idx += 128u) {
-#else
             }
-            {
-                for (uint idx = lid; idx < 16u * 32u; idx += uint(LSI4_VK_LOCAL_SIZE_X)) {
-#endif
+            uint x_start = (LSI4_VK_SPEC_LOCAL_SIZE_X >= 256u) ? (lid - 128u) : lid;
+            uint x_step = (LSI4_VK_SPEC_LOCAL_SIZE_X >= 256u) ? 128u : LSI4_VK_SPEC_LOCAL_SIZE_X;
+            if (LSI4_VK_SPEC_LOCAL_SIZE_X < 256u || lid >= 128u) {
+                for (uint idx = x_start; idx < 16u * 32u; idx += x_step) {
                     uint loc = idx >> 5u;
                     uint cp = idx & 31u;
                     uint pair_u = (loc < route_count)
@@ -542,7 +538,7 @@ void run_batched_proj_16x16_fp16(
                 pbase, tile_m, blk64, num_b64, M_total, K, lid,
                 pre_csr_active, ck_ref, cv_ref, csr_cur, csr_end
             );
-            for (uint idx = lid; idx < 16u * 32u; idx += uint(LSI4_VK_LOCAL_SIZE_X)) {
+            for (uint idx = lid; idx < 16u * 32u; idx += LSI4_VK_SPEC_LOCAL_SIZE_X) {
                 uint loc = idx >> 5u;
                 uint cp = idx & 31u;
                 uint pair_u = (loc < route_count)
@@ -571,22 +567,16 @@ void run_batched_proj_16x16_fp16(
         coopMatStore(c_total, s_c, (cm_mi * SPEC_CM_M) * 16u + cm_ni * SPEC_CM_N, 16u, gl_CooperativeMatrixLayoutRowMajor);
     }
     barrier();
-    my_acc0 = s_c[lid];
-    my_acc1 = (uint(LSI4_VK_LOCAL_SIZE_X) == 128u) ? s_c[lid + 128u] : 0.0;
+    for (uint e = 0u; e < MOE_FP16_ELEMS_PER_THREAD; ++e) {
+        my_acc[e] = s_c[lid + e * LSI4_VK_SPEC_LOCAL_SIZE_X];
+    }
 #else
-    precise float acc0 = 0.0;
-    precise float acc1 = 0.0;
-    uint r0 = lid >> 4u;
-    uint t0 = lid & 15u;
-    uint r1 = (lid + 128u) >> 4u;
-    uint t1 = (lid + 128u) & 15u;
-
     for (uint blk64 = 0u; blk64 < num_b64; ++blk64) {
         bool tile_nz = stage_fp16_weight_tile_16x64(
             pbase, tile_m, blk64, num_b64, M_total, K, lid,
             pre_csr_active, ck_ref, cv_ref, csr_cur, csr_end
         );
-        for (uint idx = lid; idx < 16u * 32u; idx += uint(LSI4_VK_LOCAL_SIZE_X)) {
+        for (uint idx = lid; idx < 16u * 32u; idx += LSI4_VK_SPEC_LOCAL_SIZE_X) {
             uint loc = idx >> 5u;
             uint cp = idx & 31u;
             s_x_u32[idx] = (loc < route_count)
@@ -596,43 +586,30 @@ void run_batched_proj_16x16_fp16(
         barrier();
 
         if (tile_nz) {
-            if (t0 < route_count) {
-                precise float bsum = 0.0;
-                uint wbase = r0 * 32u;
-                uint xbase = t0 * 32u;
-                for (uint cp = 0u; cp < 32u; ++cp) {
-                    vec2 wf = unpackHalf2x16(s_w_u32[wbase + cp]);
-                    vec2 xf = unpackHalf2x16(s_x_u32[xbase + cp]);
-                    precise float p0 = wf.x * xf.x;
-                    precise float p1 = wf.y * xf.y;
-                    precise float b0 = bsum + p0;
-                    precise float b1 = b0 + p1;
-                    bsum = b1;
+            for (uint e = 0u; e < MOE_FP16_ELEMS_PER_THREAD; ++e) {
+                uint idx = lid + e * LSI4_VK_SPEC_LOCAL_SIZE_X;
+                uint r_e = idx >> 4u;
+                uint t_e = idx & 15u;
+                if (t_e < route_count) {
+                    precise float bsum = 0.0;
+                    uint wbase = r_e * 32u;
+                    uint xbase = t_e * 32u;
+                    for (uint cp = 0u; cp < 32u; ++cp) {
+                        vec2 wf = unpackHalf2x16(s_w_u32[wbase + cp]);
+                        vec2 xf = unpackHalf2x16(s_x_u32[xbase + cp]);
+                        precise float p0 = wf.x * xf.x;
+                        precise float p1 = wf.y * xf.y;
+                        precise float b0 = bsum + p0;
+                        precise float b1 = b0 + p1;
+                        bsum = b1;
+                    }
+                    precise float na = my_acc[e] + bsum;
+                    my_acc[e] = na;
                 }
-                precise float na0 = acc0 + bsum;
-                acc0 = na0;
-            }
-            if (uint(LSI4_VK_LOCAL_SIZE_X) == 128u && t1 < route_count) {
-                precise float bsum = 0.0;
-                uint wbase = r1 * 32u;
-                uint xbase = t1 * 32u;
-                for (uint cp = 0u; cp < 32u; ++cp) {
-                    vec2 wf = unpackHalf2x16(s_w_u32[wbase + cp]);
-                    vec2 xf = unpackHalf2x16(s_x_u32[xbase + cp]);
-                    precise float p0 = wf.x * xf.x;
-                    precise float p1 = wf.y * xf.y;
-                    precise float b0 = bsum + p0;
-                    precise float b1 = b0 + p1;
-                    bsum = b1;
-                }
-                precise float na1 = acc1 + bsum;
-                acc1 = na1;
             }
         }
         barrier();
     }
-    my_acc0 = acc0;
-    my_acc1 = acc1;
 #endif
 }
 
@@ -677,18 +654,16 @@ void main() {
         uint M_total = exp_table_buf.data[pbase + LSI4_VK_MOE_W_M_TOTAL_ROWS];
         uint tile_m = (row_off >> 4u) + local_tile_m;
         bool pre_csr = proj_tile_has_pre_csr_fp16(pbase, tile_m * 16u, M_total);
-        float a0 = 0.0;
-        float a1 = 0.0;
-        run_batched_proj_16x16_fp16(pbase, tile_m, route_count, M_total, pc.k_dim, act_dt, fast_fp16, pre_csr, lid, a0, a1);
+        float a_arr[MAX_MOE_FP16_ELEMS];
+        run_batched_proj_16x16_fp16(pbase, tile_m, route_count, M_total, pc.k_dim, act_dt, fast_fp16, pre_csr, lid, a_arr);
 
-        uint passes = (uint(LSI4_VK_LOCAL_SIZE_X) == 128u) ? 2u : 1u;
-        for (uint p = 0u; p < passes; ++p) {
-            uint idx = lid + p * 128u;
+        for (uint p = 0u; p < MOE_FP16_ELEMS_PER_THREAD; ++p) {
+            uint idx = lid + p * LSI4_VK_SPEC_LOCAL_SIZE_X;
             uint r16 = idx >> 4u;
             uint loc = idx & 15u;
             uint rm_local = local_tile_m * 16u + r16;
             if (loc < route_count && rm_local < pc.out_dim) {
-                float dot_v = (p == 0u) ? a0 : a1;
+                float dot_v = a_arr[p];
                 uint vb = eval_moe_gate_up_sticky_epilogue_f32_bits(
                     pbase, rm_local, row_off + rm_local, s_route_row[loc],
                     pc.k_dim, act_dt, floatBitsToUint(dot_v), pre_csr, pc.out_dtype_flags
@@ -723,20 +698,18 @@ void main() {
     uint M_total = exp_table_buf.data[pbase + LSI4_VK_MOE_W_M_TOTAL_ROWS];
     uint tile_m = (row_off >> 4u) + local_tile_m;
     bool pre_csr = proj_tile_has_pre_csr_fp16(pbase, tile_m * 16u, M_total);
-    float a0 = 0.0;
-    float a1 = 0.0;
-    run_batched_proj_16x16_fp16(pbase, tile_m, route_count, M_total, pc.k_dim, act_dt, fast_fp16, pre_csr, lid, a0, a1);
+    float a_arr[MAX_MOE_FP16_ELEMS];
+    run_batched_proj_16x16_fp16(pbase, tile_m, route_count, M_total, pc.k_dim, act_dt, fast_fp16, pre_csr, lid, a_arr);
 
     uint out_dt = pc.out_dtype_flags & 0xFFu;
     bool direct_y = (pc.call_flags & LSI4_VK_MOE_DOWN_DIRECT_WRITE_Y) != 0u;
-    uint passes = (uint(LSI4_VK_LOCAL_SIZE_X) == 128u) ? 2u : 1u;
-    for (uint p = 0u; p < passes; ++p) {
-        uint idx = lid + p * 128u;
+    for (uint p = 0u; p < MOE_FP16_ELEMS_PER_THREAD; ++p) {
+        uint idx = lid + p * LSI4_VK_SPEC_LOCAL_SIZE_X;
         uint r16 = idx >> 4u;
         uint loc = idx & 15u;
         uint rm_local = local_tile_m * 16u + r16;
         if (loc < route_count && rm_local < pc.out_dim) {
-            float dot_v = (p == 0u) ? a0 : a1;
+            float dot_v = a_arr[p];
             uint r_slot = sorted_routes_buf.data[(route_start + loc) * 2u + 1u];
             eval_and_store_moe_down_sticky_epilogue(
                 pbase, r_slot, rm_local, row_off + rm_local, s_route_row[loc],
@@ -749,15 +722,11 @@ void main() {
 
 #else // LSI4_VK_MOE_FP16_MODE == 2, 3, 4, or 5: Dedicated Stripped N=1 FP16 Dot Shaders
 
-#if LSI4_VK_LOCAL_SIZE_X == 256
-const uint LSI4_MOE_N1_SLOT_PASSES = 1u;
-#else
-const uint LSI4_MOE_N1_SLOT_PASSES = 2u;
-#endif
+const uint LSI4_MOE_N1_SLOT_PASSES = 8u / LSI4_VK_SPEC_K_SPLITS;
 
 // Promote a per-32-lane virtual-wave uniform value to an SGPR on Wave32 (subgroup-agnostic fallback otherwise).
 uint moe_promote_wave32_u32(uint v) {
-    if (gl_SubgroupSize == 32u) {
+    if (LSI4_VK_SPEC_IS_SG32 && gl_SubgroupSize == 32u) {
         return subgroupBroadcastFirst(v);
     }
     return v;
@@ -1174,14 +1143,14 @@ float eval_moe_fp16_sub23_unaligned_n1(
 #if LSI4_VK_MOE_FP16_MODE == 2
 
 float reduce_8_slots_fp16_g(uint lid) {
-    precise float w0 = (gl_SubgroupSize == 32u) ? s_red_g[0][lid] : (s_red_g[0][lid] + s_red_g[0][16u + lid]);
-    precise float w1 = (gl_SubgroupSize == 32u) ? s_red_g[1][lid] : (s_red_g[1][lid] + s_red_g[1][16u + lid]);
-    precise float w2 = (gl_SubgroupSize == 32u) ? s_red_g[2][lid] : (s_red_g[2][lid] + s_red_g[2][16u + lid]);
-    precise float w3 = (gl_SubgroupSize == 32u) ? s_red_g[3][lid] : (s_red_g[3][lid] + s_red_g[3][16u + lid]);
-    precise float w4 = (gl_SubgroupSize == 32u) ? s_red_g[4][lid] : (s_red_g[4][lid] + s_red_g[4][16u + lid]);
-    precise float w5 = (gl_SubgroupSize == 32u) ? s_red_g[5][lid] : (s_red_g[5][lid] + s_red_g[5][16u + lid]);
-    precise float w6 = (gl_SubgroupSize == 32u) ? s_red_g[6][lid] : (s_red_g[6][lid] + s_red_g[6][16u + lid]);
-    precise float w7 = (gl_SubgroupSize == 32u) ? s_red_g[7][lid] : (s_red_g[7][lid] + s_red_g[7][16u + lid]);
+    precise float w0 = (LSI4_VK_SPEC_IS_SG32 && gl_SubgroupSize == 32u) ? s_red_g[0][lid] : (s_red_g[0][lid] + s_red_g[0][16u + lid]);
+    precise float w1 = (LSI4_VK_SPEC_IS_SG32 && gl_SubgroupSize == 32u) ? s_red_g[1][lid] : (s_red_g[1][lid] + s_red_g[1][16u + lid]);
+    precise float w2 = (LSI4_VK_SPEC_IS_SG32 && gl_SubgroupSize == 32u) ? s_red_g[2][lid] : (s_red_g[2][lid] + s_red_g[2][16u + lid]);
+    precise float w3 = (LSI4_VK_SPEC_IS_SG32 && gl_SubgroupSize == 32u) ? s_red_g[3][lid] : (s_red_g[3][lid] + s_red_g[3][16u + lid]);
+    precise float w4 = (LSI4_VK_SPEC_IS_SG32 && gl_SubgroupSize == 32u) ? s_red_g[4][lid] : (s_red_g[4][lid] + s_red_g[4][16u + lid]);
+    precise float w5 = (LSI4_VK_SPEC_IS_SG32 && gl_SubgroupSize == 32u) ? s_red_g[5][lid] : (s_red_g[5][lid] + s_red_g[5][16u + lid]);
+    precise float w6 = (LSI4_VK_SPEC_IS_SG32 && gl_SubgroupSize == 32u) ? s_red_g[6][lid] : (s_red_g[6][lid] + s_red_g[6][16u + lid]);
+    precise float w7 = (LSI4_VK_SPEC_IS_SG32 && gl_SubgroupSize == 32u) ? s_red_g[7][lid] : (s_red_g[7][lid] + s_red_g[7][16u + lid]);
     precise float s01 = w0 + w1;
     precise float s23 = w2 + w3;
     precise float s45 = w4 + w5;
@@ -1193,14 +1162,14 @@ float reduce_8_slots_fp16_g(uint lid) {
 }
 
 float reduce_8_slots_fp16_u(uint lid) {
-    precise float w0 = (gl_SubgroupSize == 32u) ? s_red_u[0][lid] : (s_red_u[0][lid] + s_red_u[0][16u + lid]);
-    precise float w1 = (gl_SubgroupSize == 32u) ? s_red_u[1][lid] : (s_red_u[1][lid] + s_red_u[1][16u + lid]);
-    precise float w2 = (gl_SubgroupSize == 32u) ? s_red_u[2][lid] : (s_red_u[2][lid] + s_red_u[2][16u + lid]);
-    precise float w3 = (gl_SubgroupSize == 32u) ? s_red_u[3][lid] : (s_red_u[3][lid] + s_red_u[3][16u + lid]);
-    precise float w4 = (gl_SubgroupSize == 32u) ? s_red_u[4][lid] : (s_red_u[4][lid] + s_red_u[4][16u + lid]);
-    precise float w5 = (gl_SubgroupSize == 32u) ? s_red_u[5][lid] : (s_red_u[5][lid] + s_red_u[5][16u + lid]);
-    precise float w6 = (gl_SubgroupSize == 32u) ? s_red_u[6][lid] : (s_red_u[6][lid] + s_red_u[6][16u + lid]);
-    precise float w7 = (gl_SubgroupSize == 32u) ? s_red_u[7][lid] : (s_red_u[7][lid] + s_red_u[7][16u + lid]);
+    precise float w0 = (LSI4_VK_SPEC_IS_SG32 && gl_SubgroupSize == 32u) ? s_red_u[0][lid] : (s_red_u[0][lid] + s_red_u[0][16u + lid]);
+    precise float w1 = (LSI4_VK_SPEC_IS_SG32 && gl_SubgroupSize == 32u) ? s_red_u[1][lid] : (s_red_u[1][lid] + s_red_u[1][16u + lid]);
+    precise float w2 = (LSI4_VK_SPEC_IS_SG32 && gl_SubgroupSize == 32u) ? s_red_u[2][lid] : (s_red_u[2][lid] + s_red_u[2][16u + lid]);
+    precise float w3 = (LSI4_VK_SPEC_IS_SG32 && gl_SubgroupSize == 32u) ? s_red_u[3][lid] : (s_red_u[3][lid] + s_red_u[3][16u + lid]);
+    precise float w4 = (LSI4_VK_SPEC_IS_SG32 && gl_SubgroupSize == 32u) ? s_red_u[4][lid] : (s_red_u[4][lid] + s_red_u[4][16u + lid]);
+    precise float w5 = (LSI4_VK_SPEC_IS_SG32 && gl_SubgroupSize == 32u) ? s_red_u[5][lid] : (s_red_u[5][lid] + s_red_u[5][16u + lid]);
+    precise float w6 = (LSI4_VK_SPEC_IS_SG32 && gl_SubgroupSize == 32u) ? s_red_u[6][lid] : (s_red_u[6][lid] + s_red_u[6][16u + lid]);
+    precise float w7 = (LSI4_VK_SPEC_IS_SG32 && gl_SubgroupSize == 32u) ? s_red_u[7][lid] : (s_red_u[7][lid] + s_red_u[7][16u + lid]);
     precise float s01 = w0 + w1;
     precise float s23 = w2 + w3;
     precise float s45 = w4 + w5;
@@ -1275,7 +1244,7 @@ void main() {
         uint tok_base = act_row * pc.k_dim;
 
         for (uint sp = 0u; sp < LSI4_MOE_N1_SLOT_PASSES; ++sp) {
-            uint slot_kw = moe_promote_wave32_u32(lid >> 5u) + sp * 4u;
+            uint slot_kw = moe_promote_wave32_u32(lid >> 5u) + sp * LSI4_VK_SPEC_K_SPLITS;
             precise float acc_g = 0.0;
             precise float acc_u = 0.0;
 
@@ -1298,7 +1267,7 @@ void main() {
                     tile_m_u, tok_base, num_b64, slot_kw, lane32, id16, half32, act_dt
                 );
             }
-            if (gl_SubgroupSize == 32u) {
+            if (LSI4_VK_SPEC_IS_SG32 && gl_SubgroupSize == 32u) {
                 precise float row_g = acc_g + subgroupShuffleXor(acc_g, 16u);
                 precise float row_u = acc_u + subgroupShuffleXor(acc_u, 16u);
                 if (lane32 < 16u) {
@@ -1337,7 +1306,7 @@ void main() {
                 }
             }
             if (!write_f32) {
-                if (gl_SubgroupSize >= 16u) {
+                if (LSI4_VK_SPEC_SUBGROUP_SIZE >= 16u && gl_SubgroupSize >= 16u) {
                     uint partner = subgroupShuffleXor(h16_out, 1u);
                     if ((lid & 1u) == 0u) {
                         uint rm0 = local_tile_m * 16u + lid;
@@ -1358,7 +1327,7 @@ void main() {
                 }
             }
         }
-        if (!write_f32 && gl_SubgroupSize < 16u) {
+        if (!write_f32 && !(LSI4_VK_SPEC_SUBGROUP_SIZE >= 16u && gl_SubgroupSize >= 16u)) {
             barrier();
             if (lid < 8u) {
                 uint rm0 = local_tile_m * 16u + lid * 2u;
@@ -1384,14 +1353,14 @@ void main() {
 #else // Modes 3, 4, 5 share single s_red[8][32] 8-leaf binary tree
 
 float reduce_8_slots_fp16(uint lid) {
-    precise float w0 = (gl_SubgroupSize == 32u) ? s_red[0][lid] : (s_red[0][lid] + s_red[0][16u + lid]);
-    precise float w1 = (gl_SubgroupSize == 32u) ? s_red[1][lid] : (s_red[1][lid] + s_red[1][16u + lid]);
-    precise float w2 = (gl_SubgroupSize == 32u) ? s_red[2][lid] : (s_red[2][lid] + s_red[2][16u + lid]);
-    precise float w3 = (gl_SubgroupSize == 32u) ? s_red[3][lid] : (s_red[3][lid] + s_red[3][16u + lid]);
-    precise float w4 = (gl_SubgroupSize == 32u) ? s_red[4][lid] : (s_red[4][lid] + s_red[4][16u + lid]);
-    precise float w5 = (gl_SubgroupSize == 32u) ? s_red[5][lid] : (s_red[5][lid] + s_red[5][16u + lid]);
-    precise float w6 = (gl_SubgroupSize == 32u) ? s_red[6][lid] : (s_red[6][lid] + s_red[6][16u + lid]);
-    precise float w7 = (gl_SubgroupSize == 32u) ? s_red[7][lid] : (s_red[7][lid] + s_red[7][16u + lid]);
+    precise float w0 = (LSI4_VK_SPEC_IS_SG32 && gl_SubgroupSize == 32u) ? s_red[0][lid] : (s_red[0][lid] + s_red[0][16u + lid]);
+    precise float w1 = (LSI4_VK_SPEC_IS_SG32 && gl_SubgroupSize == 32u) ? s_red[1][lid] : (s_red[1][lid] + s_red[1][16u + lid]);
+    precise float w2 = (LSI4_VK_SPEC_IS_SG32 && gl_SubgroupSize == 32u) ? s_red[2][lid] : (s_red[2][lid] + s_red[2][16u + lid]);
+    precise float w3 = (LSI4_VK_SPEC_IS_SG32 && gl_SubgroupSize == 32u) ? s_red[3][lid] : (s_red[3][lid] + s_red[3][16u + lid]);
+    precise float w4 = (LSI4_VK_SPEC_IS_SG32 && gl_SubgroupSize == 32u) ? s_red[4][lid] : (s_red[4][lid] + s_red[4][16u + lid]);
+    precise float w5 = (LSI4_VK_SPEC_IS_SG32 && gl_SubgroupSize == 32u) ? s_red[5][lid] : (s_red[5][lid] + s_red[5][16u + lid]);
+    precise float w6 = (LSI4_VK_SPEC_IS_SG32 && gl_SubgroupSize == 32u) ? s_red[6][lid] : (s_red[6][lid] + s_red[6][16u + lid]);
+    precise float w7 = (LSI4_VK_SPEC_IS_SG32 && gl_SubgroupSize == 32u) ? s_red[7][lid] : (s_red[7][lid] + s_red[7][16u + lid]);
     precise float s01 = w0 + w1;
     precise float s23 = w2 + w3;
     precise float s45 = w4 + w5;
@@ -1450,7 +1419,7 @@ void main() {
         uint tok_base = act_row * pc.k_dim;
 
         for (uint sp = 0u; sp < LSI4_MOE_N1_SLOT_PASSES; ++sp) {
-            uint slot_kw = moe_promote_wave32_u32(lid >> 5u) + sp * 4u;
+            uint slot_kw = moe_promote_wave32_u32(lid >> 5u) + sp * LSI4_VK_SPEC_K_SPLITS;
             precise float acc = 0.0;
 
             if (fast_aligned_fp16) {
@@ -1465,7 +1434,7 @@ void main() {
                     tile_m_d, tok_base, num_b64, slot_kw, lane32, id16, half32, act_dt
                 );
             }
-            if (gl_SubgroupSize == 32u) {
+            if (LSI4_VK_SPEC_IS_SG32 && gl_SubgroupSize == 32u) {
                 precise float row_acc = acc + subgroupShuffleXor(acc, 16u);
                 if (lane32 < 16u) {
                     s_red[slot_kw][lane32] = row_acc;
@@ -1525,7 +1494,7 @@ float eval_n1_generic_proj_16rows_fp16(
     if (is_pt) {
         bool fast_k64 = ((K & 63u) == 0u);
         for (uint sp = 0u; sp < LSI4_MOE_N1_SLOT_PASSES; ++sp) {
-            uint slot_kw = moe_promote_wave32_u32(lid >> 5u) + sp * 4u;
+            uint slot_kw = moe_promote_wave32_u32(lid >> 5u) + sp * LSI4_VK_SPEC_K_SPLITS;
             precise float acc = 0.0;
             if (row_g < M_total) {
                 for (uint blk64 = slot_kw; blk64 < num_b64; blk64 += 8u) {
@@ -1566,7 +1535,7 @@ float eval_n1_generic_proj_16rows_fp16(
                     }
                 }
             }
-            if (gl_SubgroupSize == 32u) {
+            if (LSI4_VK_SPEC_IS_SG32 && gl_SubgroupSize == 32u) {
                 precise float row_acc = acc + subgroupShuffleXor(acc, 16u);
                 if (lane32 < 16u) {
                     s_red[slot_kw][lane32] = row_acc;
@@ -1608,7 +1577,7 @@ float eval_n1_generic_proj_16rows_fp16(
             }
         }
         for (uint sp = 0u; sp < LSI4_MOE_N1_SLOT_PASSES; ++sp) {
-            uint slot_kw = moe_promote_wave32_u32(lid >> 5u) + sp * 4u;
+            uint slot_kw = moe_promote_wave32_u32(lid >> 5u) + sp * LSI4_VK_SPEC_K_SPLITS;
             precise float acc = 0.0;
             uint csr_cur = csr_beg;
             [[dont_unroll]]
@@ -1710,7 +1679,7 @@ float eval_n1_generic_proj_16rows_fp16(
                     acc = na;
                 }
             }
-            if (gl_SubgroupSize == 32u) {
+            if (LSI4_VK_SPEC_IS_SG32 && gl_SubgroupSize == 32u) {
                 precise float row_acc = acc + subgroupShuffleXor(acc, 16u);
                 if (lane32 < 16u) {
                     s_red[slot_kw][lane32] = row_acc;

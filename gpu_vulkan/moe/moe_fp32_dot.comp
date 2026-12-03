@@ -45,7 +45,7 @@
 #include "fp32_u128_epilogue.glsl"
 #include "moe_common.glsl"
 
-layout(local_size_x = LSI4_VK_LOCAL_SIZE_X, local_size_y = 1, local_size_z = 1) in;
+LSI4_VK_DECLARE_LOCAL_SIZE_1D()
 
 layout(set = 0, binding = 0, std430) readonly buffer ExpertTableBuf { uint data[]; } exp_table_buf;
 layout(set = 0, binding = 1, std430) readonly buffer WorklistBuf { uvec4 data[]; } worklist_buf;
@@ -66,13 +66,9 @@ layout(push_constant) uniform MoeFp32DotPush {
     uint call_flags;
 } pc;
 
-// 16 groups (WG=256) or 8 groups (WG=128) x 16 rows StickySuperAccI128 reduction:
-//   16 * 16 * 6 * 4 B = 6,144 B + 64 B s_gate_n1 = 6,208 B << 16,384 B!
-#if LSI4_VK_LOCAL_SIZE_X == 256
-const uint N_FP32_GRPS = 16u;
-#else
-const uint N_FP32_GRPS = 8u;
-#endif
+// Dynamic K-group count (16 at WG=256, 8 at WG=128, 4 at WG=64) x 16 rows StickySuperAccI128
+// reduction (worst-case at WG=256: 16 * 16 * 6 * 4 B + 64 B = 6,208 B << 16,384 B):
+const uint N_FP32_GRPS = LSI4_VK_SPEC_LOCAL_SIZE_X >> 4u;
 
 shared uint s_u128_lo0[N_FP32_GRPS][16];
 shared uint s_u128_lo1[N_FP32_GRPS][16];

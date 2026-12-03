@@ -26,17 +26,19 @@ What this module computes and enforces:
        `sticky_int{32,64,128}_accumulator.glsl` each `#include` only `common_types.glsl`,
        and fast / non-`FP32` shaders contain `0` direct or transitive includes of
        `sticky_int128_accumulator.glsl` / `fp32_u128_epilogue.glsl` and `0` `u128` helper symbols.
-    5. Cross-vendor hardware limits and hygiene: workgroup `LocalSize` `<= 256` (desktop) /
-       `<= 128` (Core-1.3 minimum profile), push constants `<= 128 B`, workgroup shared memory
-       `<= 16,384 B` default (`<= 32,768 B` strictly on gated Tier A specializations), `0` unused
-       storage/uniform bindings, and `0` local filesystem paths in `OpString`/`OpSource` or
-       emitted `.spv` bytes.
+    5. Cross-vendor hardware limits, dynamic spec sizing (`Core Rule 16`), and hygiene:
+       `OpExecutionModeId ... LocalSizeId` (`SpecId = 5`, `<= 256` desktop / `<= 128` Core-1.3),
+       push constants `<= 128 B`, worst-case `OpSpecConstant` / `OpSpecConstantOp`-evaluated
+       workgroup shared memory `<= 16,384 B` default at `(SpecId 5 = 256, SpecId 3 = 32,
+       SpecId 0..2 = 16)` (`<= 32,768 B` strictly on gated Tier A specializations), `0`
+       `#if/#elif LSI4_VK_LOCAL_SIZE_X` preprocessor branches, `0` unused storage/uniform
+       bindings, and `0` local filesystem paths in `OpString`/`OpSource` or emitted `.spv` bytes.
 
 Why its audit is exact:
-  Parses SPIR-V disassembly SSA definitions (`OpType*`, `OpConstant`, `OpDecorate`,
-  `OpMemberDecorate`, `OpExecutionMode`, `OpVariable`, `OpString`, `OpSource`, and executable
-  function bodies) directly from `spirv-val`-certified `.spv` outputs alongside transitive
-  GLSL `#include` graphs.
+  Parses SPIR-V disassembly SSA definitions (`OpType*`, `OpConstant*`, `OpSpecConstant*`,
+  `OpSpecConstantOp`, `OpDecorate`, `OpMemberDecorate`, `OpExecutionMode`, `OpExecutionModeId`,
+  `OpVariable`, `OpString`, `OpSource`, and executable function bodies) directly from
+  `spirv-val`-certified `.spv` outputs alongside transitive GLSL `#include` graphs.
 
 Used by:
   - Phase V.0–V.6 Vulkan verification gates (`python3 -B gpu_vulkan/build_and_audit.py` and
@@ -78,6 +80,24 @@ MAX_DEFAULT_SHARED_BYTES = 16384
 MAX_TIER_A_SHARED_BYTES = 32768
 MAX_DESKTOP_LOCAL_SIZE = 256
 MAX_CORE13_LOCAL_SIZE = 128
+
+# Worst-case specialization constant overrides evaluated across OpSpecConstant / OpSpecConstantOp
+# DAGs so dynamic shared-memory arrays report their exact upper-bound byte footprint (Core Rule 16):
+#   SpecId 0..2 -> 16 (CM_M, CM_N, CM_K)
+#   SpecId 3    -> 32 (LSI4_VK_SPEC_SUBGROUP_SIZE)
+#   SpecId 5    -> 256 (LSI4_VK_SPEC_LOCAL_SIZE_X)
+WORST_CASE_SPEC_CONSTANTS: Dict[int, int] = {
+    0: 16,
+    1: 16,
+    2: 16,
+    3: 32,
+    5: 256,
+}
+
+PP_LOCAL_SIZE_BRANCH_RE = re.compile(
+    r"^\s*#\s*(?:if|ifdef|ifndef|elif)[^\n]*LSI4_VK_LOCAL_SIZE_X",
+    re.MULTILINE,
+)
 
 STICKY_ISOLATED_HEADERS = (
     "sticky_int32_accumulator.glsl",
@@ -150,8 +170,6 @@ ZERO_FLOAT_SHADERS = frozenset(
     {
         "funnel_pass3_exact.comp",
         "bf16_int_peel_act_slice.comp",
-        "bf16_int_peel_patch_epilogue.comp",
-        "gemv_bf16_int_peel_draft.comp",
         "gemv_bf16_int_peel_dense.comp",
         "gemm_bf16_int_peel_dense_coop.comp",
         "gemv_passthrough_int.comp",
@@ -230,26 +248,19 @@ SHADER_VARIANTS: Dict[
     "bf16_int_peel_act_slice.comp": (
         ("bf16_int_peel_act_slice", (), True, False, None),
     ),
-    "bf16_int_peel_patch_epilogue.comp": (
-        ("bf16_int_peel_patch_epilogue", (), True, False, None),
-    ),
-    "gemv_bf16_int_peel_draft.comp": (
-        ("gemv_bf16_int_peel_draft_tier_b", ("LSI4_VK_USE_INT_DOT=1",), True, False, None),
-        ("gemv_bf16_int_peel_draft_tier_c", ("LSI4_VK_USE_INT_DOT=0",), True, False, None),
-    ),
     "gemv_bf16_int_peel_dense.comp": (
         ("gemv_bf16_int_peel_dense_tier_b", ("LSI4_VK_USE_INT_DOT=1",), True, False, None),
         ("gemv_bf16_int_peel_dense_tier_c", ("LSI4_VK_USE_INT_DOT=0",), True, False, None),
     ),
     "gemm_bf16_int_peel_dense_coop.comp": (
-        ("gemm_bf16_int_peel_dense_tier_a", ("LSI4_VK_USE_COOPMAT_INT8=1", "LSI4_VK_USE_INT_DOT=1", "LSI4_VK_LOCAL_SIZE_X=256"), True, False, ("desktop",)),
+        ("gemm_bf16_int_peel_dense_tier_a", ("LSI4_VK_USE_COOPMAT_INT8=1", "LSI4_VK_USE_INT_DOT=1"), True, False, ("desktop",)),
     ),
     "gemv_passthrough_int.comp": (
         ("gemv_passthrough_native", (), True, False, None),
     ),
     "gemv_fp16_fast.comp": (
-        ("gemv_fp16_fast_sub23_n1_tier_a", ("LSI4_VK_GEMV_FP16_MODE=2", "LSI4_VK_USE_COOPMAT_FP16=1", "LSI4_VK_LOCAL_SIZE_X=256"), False, False, ("desktop",)),
-        ("gemv_fp16_fast_n1_tier_a", ("LSI4_VK_GEMV_FP16_MODE=0", "LSI4_VK_USE_COOPMAT_FP16=1", "LSI4_VK_LOCAL_SIZE_X=256"), False, False, ("desktop",)),
+        ("gemv_fp16_fast_sub23_n1_tier_a", ("LSI4_VK_GEMV_FP16_MODE=2", "LSI4_VK_USE_COOPMAT_FP16=1"), False, False, ("desktop",)),
+        ("gemv_fp16_fast_n1_tier_a", ("LSI4_VK_GEMV_FP16_MODE=0", "LSI4_VK_USE_COOPMAT_FP16=1"), False, False, ("desktop",)),
         ("gemv_fp16_fast_n1", ("LSI4_VK_GEMV_FP16_MODE=0", "LSI4_VK_USE_COOPMAT_FP16=0"), False, False, None),
         ("gemv_fp16_fast_n4", ("LSI4_VK_GEMV_FP16_MODE=1", "LSI4_VK_USE_COOPMAT_FP16=0"), False, False, None),
     ),
@@ -258,8 +269,10 @@ SHADER_VARIANTS: Dict[
         ("gemv_fp8_swiz_tier_c", ("LSI4_VK_USE_INT_DOT=0",), False, False, None),
     ),
     "gemv_int8_fast.comp": (
-        ("gemv_int8_swiz_tier_b", ("LSI4_VK_USE_INT_DOT=1",), False, False, None),
-        ("gemv_int8_swiz_tier_c", ("LSI4_VK_USE_INT_DOT=0",), False, False, None),
+        ("gemv_int8_swiz_tier_b", ("LSI4_VK_GEMV_INT8_MODE=0", "LSI4_VK_USE_INT_DOT=1"), False, False, None),
+        ("gemv_int8_swiz_tier_c", ("LSI4_VK_GEMV_INT8_MODE=0", "LSI4_VK_USE_INT_DOT=0"), False, False, None),
+        ("gemv_int8_sub7_n1_tier_b", ("LSI4_VK_GEMV_INT8_MODE=1", "LSI4_VK_USE_INT_DOT=1"), True, False, None),
+        ("gemv_int8_sub7_n1_tier_c", ("LSI4_VK_GEMV_INT8_MODE=1", "LSI4_VK_USE_INT_DOT=0"), True, False, None),
     ),
     "gemv_gptq_fast.comp": (
         ("gemv_gptq_swiz_tier_b", ("LSI4_VK_USE_INT_DOT=1",), False, False, None),
@@ -282,19 +295,19 @@ SHADER_VARIANTS: Dict[
     ),
     # Phase V.3 GEMM shaders (N >= 4 prefill across Tier A CoopMat, Tier B IntDot, Tier C Core13)
     "gemm_bf16_fast_coop.comp": (
-        ("gemm_bf16_fast_tier_a", ("LSI4_VK_GEMM_BF16_MODE=0", "LSI4_VK_USE_COOPMAT_BF16=1", "LSI4_VK_LOCAL_SIZE_X=128"), False, False, ("desktop",)),
+        ("gemm_bf16_fast_tier_a", ("LSI4_VK_GEMM_BF16_MODE=0", "LSI4_VK_USE_COOPMAT_BF16=1"), False, False, ("desktop",)),
         ("gemm_bf16_fast_portable", ("LSI4_VK_GEMM_BF16_MODE=0", "LSI4_VK_USE_COOPMAT_BF16=0"), False, False, None),
-        ("gemm_passthrough_bf16_tier_a", ("LSI4_VK_GEMM_BF16_MODE=1", "LSI4_VK_USE_COOPMAT_BF16=1", "LSI4_VK_LOCAL_SIZE_X=128"), False, False, ("desktop",)),
+        ("gemm_passthrough_bf16_tier_a", ("LSI4_VK_GEMM_BF16_MODE=1", "LSI4_VK_USE_COOPMAT_BF16=1"), False, False, ("desktop",)),
         ("gemm_passthrough_bf16_portable", ("LSI4_VK_GEMM_BF16_MODE=1", "LSI4_VK_USE_COOPMAT_BF16=0"), False, False, None),
     ),
     "gemm_fp16_fast_coop.comp": (
-        ("gemm_fp16_fast_tier_a", ("LSI4_VK_GEMM_FP16_MODE=0", "LSI4_VK_USE_COOPMAT_FP16=1", "LSI4_VK_LOCAL_SIZE_X=128"), False, False, ("desktop",)),
+        ("gemm_fp16_fast_tier_a", ("LSI4_VK_GEMM_FP16_MODE=0", "LSI4_VK_USE_COOPMAT_FP16=1"), False, False, ("desktop",)),
         ("gemm_fp16_fast_portable", ("LSI4_VK_GEMM_FP16_MODE=0", "LSI4_VK_USE_COOPMAT_FP16=0"), False, False, None),
-        ("gemm_passthrough_fp16_tier_a", ("LSI4_VK_GEMM_FP16_MODE=1", "LSI4_VK_USE_COOPMAT_FP16=1", "LSI4_VK_LOCAL_SIZE_X=128"), False, False, ("desktop",)),
+        ("gemm_passthrough_fp16_tier_a", ("LSI4_VK_GEMM_FP16_MODE=1", "LSI4_VK_USE_COOPMAT_FP16=1"), False, False, ("desktop",)),
         ("gemm_passthrough_fp16_portable", ("LSI4_VK_GEMM_FP16_MODE=1", "LSI4_VK_USE_COOPMAT_FP16=0"), False, False, None),
     ),
     "gemm_direct_int_coop.comp": (
-        ("gemm_direct_int_tier_a", ("LSI4_VK_GEMM_INT_MODE=0", "LSI4_VK_USE_COOPMAT_INT8=1", "LSI4_VK_USE_INT_DOT=1", "LSI4_VK_LOCAL_SIZE_X=256"), False, False, ("desktop",)),
+        ("gemm_direct_int_tier_a", ("LSI4_VK_GEMM_INT_MODE=0", "LSI4_VK_USE_COOPMAT_INT8=1", "LSI4_VK_USE_INT_DOT=1"), False, False, ("desktop",)),
         ("gemm_direct_int_tier_b", ("LSI4_VK_GEMM_INT_MODE=0", "LSI4_VK_USE_COOPMAT_INT8=0", "LSI4_VK_USE_INT_DOT=1"), False, False, None),
         ("gemm_direct_int_tier_c", ("LSI4_VK_GEMM_INT_MODE=0", "LSI4_VK_USE_COOPMAT_INT8=0", "LSI4_VK_USE_INT_DOT=0"), False, False, None),
         ("gemm_direct_int_u128", ("LSI4_VK_GEMM_INT_MODE=1", "LSI4_VK_USE_COOPMAT_INT8=0", "LSI4_VK_USE_INT_DOT=0"), True, True, None),
@@ -317,10 +330,11 @@ SHADER_VARIANTS: Dict[
     "funnel_pass1_dot_coop.comp": (
         ("funnel_pass1_n1_tier_b", ("LSI4_VK_FUNNEL_P1_MODE=0", "LSI4_VK_USE_INT_DOT=1"), True, False, None),
         ("funnel_pass1_n1_tier_c", ("LSI4_VK_FUNNEL_P1_MODE=0", "LSI4_VK_USE_INT_DOT=0"), True, False, None),
-        ("funnel_pass1_sub7_n1_tier_b", ("LSI4_VK_FUNNEL_P1_MODE=2", "LSI4_VK_USE_INT_DOT=1", "LSI4_VK_LOCAL_SIZE_X=256"), True, False, ("desktop",)),
-        ("funnel_pass1_sub7_batch_tier_b", ("LSI4_VK_FUNNEL_P1_MODE=3", "LSI4_VK_USE_INT_DOT=1"), True, False, None),
-        ("funnel_pass1_sub7_batch_tier_c", ("LSI4_VK_FUNNEL_P1_MODE=3", "LSI4_VK_USE_INT_DOT=0"), True, False, None),
-        ("funnel_pass1_batched_tier_a", ("LSI4_VK_FUNNEL_P1_MODE=1", "LSI4_VK_USE_COOPMAT_INT8=1", "LSI4_VK_USE_INT_DOT=1", "LSI4_VK_LOCAL_SIZE_X=256"), True, False, ("desktop",)),
+        ("funnel_pass1_sub7_n1_tier_b", ("LSI4_VK_FUNNEL_P1_MODE=2", "LSI4_VK_USE_INT_DOT=1"), True, False, ("desktop",)),
+        ("funnel_pass1_sub7_batch_tier_a", ("LSI4_VK_FUNNEL_P1_MODE=3", "LSI4_VK_USE_COOPMAT_INT8=1", "LSI4_VK_USE_INT_DOT=1"), True, False, ("desktop",)),
+        ("funnel_pass1_sub7_batch_tier_b", ("LSI4_VK_FUNNEL_P1_MODE=3", "LSI4_VK_USE_COOPMAT_INT8=0", "LSI4_VK_USE_INT_DOT=1"), True, False, None),
+        ("funnel_pass1_sub7_batch_tier_c", ("LSI4_VK_FUNNEL_P1_MODE=3", "LSI4_VK_USE_COOPMAT_INT8=0", "LSI4_VK_USE_INT_DOT=0"), True, False, None),
+        ("funnel_pass1_batched_tier_a", ("LSI4_VK_FUNNEL_P1_MODE=1", "LSI4_VK_USE_COOPMAT_INT8=1", "LSI4_VK_USE_INT_DOT=1"), True, False, ("desktop",)),
         ("funnel_pass1_batched_tier_b", ("LSI4_VK_FUNNEL_P1_MODE=1", "LSI4_VK_USE_COOPMAT_INT8=0", "LSI4_VK_USE_INT_DOT=1"), True, False, None),
         ("funnel_pass1_batched_tier_c", ("LSI4_VK_FUNNEL_P1_MODE=1", "LSI4_VK_USE_COOPMAT_INT8=0", "LSI4_VK_USE_INT_DOT=0"), True, False, None),
     ),
@@ -331,7 +345,7 @@ SHADER_VARIANTS: Dict[
     "funnel_pass3_exact.comp": (
         ("funnel_pass3_i64", ("LSI4_VK_FUNNEL_P3_FP32=0",), True, False, None),
         ("funnel_pass3_fp32_u128", ("LSI4_VK_FUNNEL_P3_FP32=1",), True, True, None),
-        ("funnel_pass3_sub7_w16_i64", ("LSI4_VK_FUNNEL_P3_FP32=2", "LSI4_VK_LOCAL_SIZE_X=256"), True, False, ("desktop",)),
+        ("funnel_pass3_sub7_w16_i64", ("LSI4_VK_FUNNEL_P3_FP32=2",), True, False, ("desktop",)),
     ),
     # Phase V.5 Grouped 2D/3D MoE shaders (8 files: dual BDA Full / Slab Core13, strict u128 isolation)
     "moe_bucket_and_swiglu_slice.comp": (
@@ -339,17 +353,17 @@ SHADER_VARIANTS: Dict[
         ("moe_swiglu_slice_i64", ("LSI4_VK_MOE_BUCKET_MODE=1",), False, False, None),
     ),
     "moe_int_coop.comp": (
-        ("moe_int_gate_up_tier_a", ("LSI4_VK_MOE_INT_MODE=0", "LSI4_VK_USE_COOPMAT_INT8=1", "LSI4_VK_USE_INT_DOT=1", "LSI4_VK_LOCAL_SIZE_X=256"), False, False, ("desktop",)),
+        ("moe_int_gate_up_tier_a", ("LSI4_VK_MOE_INT_MODE=0", "LSI4_VK_USE_COOPMAT_INT8=1", "LSI4_VK_USE_INT_DOT=1"), False, False, ("desktop",)),
         ("moe_int_gate_up_tier_b", ("LSI4_VK_MOE_INT_MODE=0", "LSI4_VK_USE_COOPMAT_INT8=0", "LSI4_VK_USE_INT_DOT=1"), False, False, None),
         ("moe_int_gate_up_tier_c", ("LSI4_VK_MOE_INT_MODE=0", "LSI4_VK_USE_COOPMAT_INT8=0", "LSI4_VK_USE_INT_DOT=0"), False, False, None),
-        ("moe_int_down_tier_a", ("LSI4_VK_MOE_INT_MODE=1", "LSI4_VK_USE_COOPMAT_INT8=1", "LSI4_VK_USE_INT_DOT=1", "LSI4_VK_LOCAL_SIZE_X=256"), False, False, ("desktop",)),
+        ("moe_int_down_tier_a", ("LSI4_VK_MOE_INT_MODE=1", "LSI4_VK_USE_COOPMAT_INT8=1", "LSI4_VK_USE_INT_DOT=1"), False, False, ("desktop",)),
         ("moe_int_down_tier_b", ("LSI4_VK_MOE_INT_MODE=1", "LSI4_VK_USE_COOPMAT_INT8=0", "LSI4_VK_USE_INT_DOT=1"), False, False, None),
         ("moe_int_down_tier_c", ("LSI4_VK_MOE_INT_MODE=1", "LSI4_VK_USE_COOPMAT_INT8=0", "LSI4_VK_USE_INT_DOT=0"), False, False, None),
     ),
     "moe_bf16_fast_coop.comp": (
-        ("moe_bf16_gate_up_tier_a", ("LSI4_VK_MOE_BF16_MODE=0", "LSI4_VK_USE_COOPMAT_BF16=1", "LSI4_VK_LOCAL_SIZE_X=256"), False, False, ("desktop",)),
+        ("moe_bf16_gate_up_tier_a", ("LSI4_VK_MOE_BF16_MODE=0", "LSI4_VK_USE_COOPMAT_BF16=1"), False, False, ("desktop",)),
         ("moe_bf16_gate_up_portable", ("LSI4_VK_MOE_BF16_MODE=0", "LSI4_VK_USE_COOPMAT_BF16=0"), False, False, None),
-        ("moe_bf16_down_tier_a", ("LSI4_VK_MOE_BF16_MODE=1", "LSI4_VK_USE_COOPMAT_BF16=1", "LSI4_VK_LOCAL_SIZE_X=256"), False, False, ("desktop",)),
+        ("moe_bf16_down_tier_a", ("LSI4_VK_MOE_BF16_MODE=1", "LSI4_VK_USE_COOPMAT_BF16=1"), False, False, ("desktop",)),
         ("moe_bf16_down_portable", ("LSI4_VK_MOE_BF16_MODE=1", "LSI4_VK_USE_COOPMAT_BF16=0"), False, False, None),
         ("moe_bf16_gate_up_n1", ("LSI4_VK_MOE_BF16_MODE=2", "LSI4_VK_USE_COOPMAT_BF16=0"), False, False, None),
         ("moe_bf16_down_n1", ("LSI4_VK_MOE_BF16_MODE=3", "LSI4_VK_USE_COOPMAT_BF16=0"), False, False, None),
@@ -357,9 +371,9 @@ SHADER_VARIANTS: Dict[
         ("moe_bf16_down_n1_generic", ("LSI4_VK_MOE_BF16_MODE=5", "LSI4_VK_USE_COOPMAT_BF16=0"), False, False, None),
     ),
     "moe_fp16_fast_coop.comp": (
-        ("moe_fp16_gate_up_tier_a", ("LSI4_VK_MOE_FP16_MODE=0", "LSI4_VK_USE_COOPMAT_FP16=1", "LSI4_VK_LOCAL_SIZE_X=256"), False, False, ("desktop",)),
+        ("moe_fp16_gate_up_tier_a", ("LSI4_VK_MOE_FP16_MODE=0", "LSI4_VK_USE_COOPMAT_FP16=1"), False, False, ("desktop",)),
         ("moe_fp16_gate_up_portable", ("LSI4_VK_MOE_FP16_MODE=0", "LSI4_VK_USE_COOPMAT_FP16=0"), False, False, None),
-        ("moe_fp16_down_tier_a", ("LSI4_VK_MOE_FP16_MODE=1", "LSI4_VK_USE_COOPMAT_FP16=1", "LSI4_VK_LOCAL_SIZE_X=256"), False, False, ("desktop",)),
+        ("moe_fp16_down_tier_a", ("LSI4_VK_MOE_FP16_MODE=1", "LSI4_VK_USE_COOPMAT_FP16=1"), False, False, ("desktop",)),
         ("moe_fp16_down_portable", ("LSI4_VK_MOE_FP16_MODE=1", "LSI4_VK_USE_COOPMAT_FP16=0"), False, False, None),
         ("moe_fp16_gate_up_n1", ("LSI4_VK_MOE_FP16_MODE=2", "LSI4_VK_USE_COOPMAT_FP16=0"), False, False, None),
         ("moe_fp16_down_n1", ("LSI4_VK_MOE_FP16_MODE=3", "LSI4_VK_USE_COOPMAT_FP16=0"), False, False, None),
@@ -398,10 +412,11 @@ SHADER_VARIANTS: Dict[
     "conv_nhwc_to_nchw_b32.comp": (
         ("conv_nhwc_to_nchw_b32", (), True, False, None),
     ),
-    # Phase V.55A Vendor-Neutral Vulkan 1.3 Backbone Shaders (4 files, 10 entrypoints x 2 profiles)
+    # Phase V.55A Vendor-Neutral Vulkan 1.3 Backbone Shaders (4 files, 11 entrypoints x 2 profiles)
     "norm_ops.comp": (
         ("backbone_rmsnorm", ("LSI4_VK_NORM_MODE=0",), False, False, None),
         ("backbone_layernorm", ("LSI4_VK_NORM_MODE=1",), False, False, None),
+        ("backbone_add2_rmsnorm", ("LSI4_VK_NORM_MODE=2",), False, False, None),
     ),
     "rope_and_kv_cache.comp": (
         ("rope_split_qkv_cache", ("LSI4_VK_ROPE_MODE=0",), False, False, None),
@@ -420,8 +435,8 @@ SHADER_VARIANTS: Dict[
 }
 
 PROFILE_COMPILE_DEFINES: Dict[str, Tuple[str, ...]] = {
-    "desktop": ("LSI4_VK_USE_INT64=1", "LSI4_VK_USE_BDA=1", "LSI4_VK_LOCAL_SIZE_X=256"),
-    "core13": ("LSI4_VK_USE_INT64=0", "LSI4_VK_USE_BDA=0", "LSI4_VK_LOCAL_SIZE_X=128"),
+    "desktop": ("LSI4_VK_USE_INT64=1", "LSI4_VK_USE_BDA=1"),
+    "core13": ("LSI4_VK_USE_INT64=0", "LSI4_VK_USE_BDA=0"),
 }
 
 PROFILE_SUFFIX: Dict[str, str] = {
@@ -470,6 +485,7 @@ class ShaderAuditPolicy:
     allow_tier_a_32k_shared: bool = False
     forbid_fma: bool = True
     allow_backbone_transcendentals: bool = False
+    enforce_spec_local_size: bool = True
 
 
 def _find_tool(env_key: str, default_name: str) -> str:
@@ -487,9 +503,48 @@ def _find_tool(env_key: str, default_name: str) -> str:
 
 
 def _strip_glsl_comments(src: str) -> str:
-    """Strip `//` and `/* ... */` comments before scanning `#include` directives and symbol tokens."""
-    no_block = re.sub(r"/\*.*?\*/", "", src, flags=re.DOTALL)
+    """Strip `//` and `/* ... */` comments (preserving line numbers) before scanning directives/tokens."""
+    no_block = re.sub(
+        r"/\*.*?\*/",
+        lambda m: "\n" * m.group(0).count("\n"),
+        src,
+        flags=re.DOTALL,
+    )
     return re.sub(r"//[^\n]*", "", no_block)
+
+
+def find_preprocessor_local_size_branches(
+    src_path: str,
+    search_dirs: Sequence[str],
+) -> List[str]:
+    """Scan `src_path` and all transitively included headers (pre-`glslc -E`)
+    for forbidden `#if`/`#ifdef`/`#ifndef`/`#elif` branches on `LSI4_VK_LOCAL_SIZE_X` (`Core Rule 16`).
+    """
+    visited: Set[str] = set()
+    hits: List[str] = []
+
+    def _visit(path: str) -> None:
+        real_p = os.path.realpath(path)
+        if real_p in visited or not os.path.isfile(path):
+            return
+        visited.add(real_p)
+        base = os.path.basename(path)
+        with open(path, "r", encoding="utf-8") as fh:
+            cleaned = _strip_glsl_comments(fh.read())
+        for lineno, line in enumerate(cleaned.splitlines(), start=1):
+            if PP_LOCAL_SIZE_BRANCH_RE.match(line):
+                hits.append(f"{base}:{lineno}: {line.strip()}")
+        cur_dir = os.path.dirname(path)
+        for m in INCLUDE_DIRECTIVE_RE.finditer(cleaned):
+            inc_rel = m.group(1)
+            for d in (cur_dir, *search_dirs):
+                cand = os.path.join(d, inc_rel)
+                if os.path.isfile(cand):
+                    _visit(cand)
+                    break
+
+    _visit(src_path)
+    return hits
 
 
 def audit_sticky_header_isolation(include_dir: str) -> List[str]:
@@ -667,6 +722,15 @@ def _align_up(val: int, align: int) -> int:
     return ((val + align - 1) // align) * align
 
 
+def _u32(val: int) -> int:
+    return val & 0xFFFFFFFF
+
+
+def _i32(val: int) -> int:
+    u = val & 0xFFFFFFFF
+    return (u - 0x100000000) if (u & 0x80000000) else u
+
+
 class SpirvDisasmAnalyzer:
     """Exact SSA parser over `spirv-dis` text to compute §5.1 metrics and detect hazards."""
 
@@ -675,18 +739,193 @@ class SpirvDisasmAnalyzer:
         self.lines = disasm.splitlines()
         self.types: Dict[str, Tuple[str, List[str]]] = {}
         self.constants: Dict[str, int] = {}
+        self.worst_case_constants: Dict[str, int] = {}
         self.decorations: Dict[str, List[Tuple[str, List[str]]]] = {}
         self.member_decorations: Dict[Tuple[str, int], Dict[str, List[str]]] = {}
         self.variables: Dict[str, Tuple[str, str]] = {}  # id -> (ptr_type_id, storage_class)
         self.local_size: Tuple[int, int, int] = (1, 1, 1)
+        self.has_local_size_id: bool = False
+        self.local_size_id_operands: Optional[Tuple[str, str, str]] = None
+        self.local_size_x_spec_id: Optional[int] = None
+        self.unresolved_workgroup_array_ids: List[str] = []
         self.no_contraction_ids: Set[str] = set()
         self.function_body_lines: List[str] = []
         self.op_strings: List[str] = []
         self.op_sources: List[str] = []
         self._parse()
 
+    def _coerce_typed_int(self, val: int, res_ty: str) -> int:
+        op, args = self.types.get(res_ty, ("", []))
+        if op == "OpTypeBool":
+            return 1 if val else 0
+        if op == "OpTypeInt" and len(args) >= 2:
+            bits, signed = int(args[0]), int(args[1])
+            if bits == 32:
+                return _i32(val) if signed == 1 else _u32(val)
+            mask = (1 << bits) - 1
+            u = val & mask
+            if signed == 1 and (u & (1 << (bits - 1))):
+                return u - (1 << bits)
+            return u
+        return val
+
+    def _eval_spec_op(
+        self,
+        res_ty: str,
+        sub_op: str,
+        operands: List[str],
+        cmap: Dict[str, int],
+        comp_map: Dict[str, List[int]],
+    ) -> Optional[int]:
+        if sub_op == "CompositeExtract":
+            if len(operands) >= 2 and operands[0] in comp_map:
+                seq = comp_map[operands[0]]
+                idx = int(operands[1], 0)
+                if 0 <= idx < len(seq):
+                    return seq[idx]
+            return None
+
+        vals: List[int] = []
+        for op_id in operands:
+            if op_id in cmap:
+                vals.append(cmap[op_id])
+            else:
+                try:
+                    vals.append(int(op_id, 0))
+                except ValueError:
+                    return None
+
+        if len(vals) == 1:
+            a = vals[0]
+            if sub_op == "SNegate":
+                return self._coerce_typed_int(-_i32(a), res_ty)
+            if sub_op == "Not":
+                return self._coerce_typed_int(~_u32(a), res_ty)
+            if sub_op == "LogicalNot":
+                return 0 if bool(a) else 1
+            if sub_op in ("UConvert", "SConvert", "Bitcast"):
+                return self._coerce_typed_int(a, res_ty)
+            return None
+
+        if len(vals) == 2:
+            a, b = vals[0], vals[1]
+            if sub_op == "IAdd":
+                return self._coerce_typed_int(_u32(a) + _u32(b), res_ty)
+            if sub_op == "ISub":
+                return self._coerce_typed_int(_u32(a) - _u32(b), res_ty)
+            if sub_op == "IMul":
+                return self._coerce_typed_int(_u32(a) * _u32(b), res_ty)
+            if sub_op == "UDiv":
+                ub = _u32(b)
+                return (_u32(a) // ub) if ub != 0 else 0
+            if sub_op == "SDiv":
+                ib = _i32(b)
+                return self._coerce_typed_int(int(_i32(a) / ib) if ib != 0 else 0, res_ty)
+            if sub_op == "UMod":
+                ub = _u32(b)
+                return (_u32(a) % ub) if ub != 0 else 0
+            if sub_op == "SRem":
+                ia, ib = _i32(a), _i32(b)
+                return self._coerce_typed_int((ia - int(ia / ib) * ib) if ib != 0 else 0, res_ty)
+            if sub_op == "SMod":
+                ib = _i32(b)
+                return self._coerce_typed_int((_i32(a) % ib) if ib != 0 else 0, res_ty)
+            if sub_op == "ShiftRightLogical":
+                return _u32(a) >> (_u32(b) & 31)
+            if sub_op == "ShiftRightArithmetic":
+                return self._coerce_typed_int(_i32(a) >> (_u32(b) & 31), res_ty)
+            if sub_op == "ShiftLeftLogical":
+                return self._coerce_typed_int(_u32(a) << (_u32(b) & 31), res_ty)
+            if sub_op == "BitwiseOr":
+                return self._coerce_typed_int(_u32(a) | _u32(b), res_ty)
+            if sub_op == "BitwiseXor":
+                return self._coerce_typed_int(_u32(a) ^ _u32(b), res_ty)
+            if sub_op == "BitwiseAnd":
+                return self._coerce_typed_int(_u32(a) & _u32(b), res_ty)
+            if sub_op == "LogicalEqual":
+                return 1 if (bool(a) == bool(b)) else 0
+            if sub_op == "LogicalNotEqual":
+                return 1 if (bool(a) != bool(b)) else 0
+            if sub_op == "LogicalOr":
+                return 1 if (bool(a) or bool(b)) else 0
+            if sub_op == "LogicalAnd":
+                return 1 if (bool(a) and bool(b)) else 0
+            if sub_op == "IEqual":
+                return 1 if (_u32(a) == _u32(b)) else 0
+            if sub_op == "INotEqual":
+                return 1 if (_u32(a) != _u32(b)) else 0
+            if sub_op == "ULessThan":
+                return 1 if (_u32(a) < _u32(b)) else 0
+            if sub_op == "ULessThanEqual":
+                return 1 if (_u32(a) <= _u32(b)) else 0
+            if sub_op == "UGreaterThan":
+                return 1 if (_u32(a) > _u32(b)) else 0
+            if sub_op == "UGreaterThanEqual":
+                return 1 if (_u32(a) >= _u32(b)) else 0
+            if sub_op == "SLessThan":
+                return 1 if (_i32(a) < _i32(b)) else 0
+            if sub_op == "SLessThanEqual":
+                return 1 if (_i32(a) <= _i32(b)) else 0
+            if sub_op == "SGreaterThan":
+                return 1 if (_i32(a) > _i32(b)) else 0
+            if sub_op == "SGreaterThanEqual":
+                return 1 if (_i32(a) >= _i32(b)) else 0
+            return None
+
+        if len(vals) == 3 and sub_op == "Select":
+            return vals[1] if bool(vals[0]) else vals[2]
+
+        return None
+
+    def _evaluate_constant_table(
+        self,
+        const_insts: Sequence[Tuple[str, str, str, List[str]]],
+        spec_overrides: Dict[int, int],
+    ) -> Tuple[Dict[str, int], Dict[str, List[int]]]:
+        cmap: Dict[str, int] = {}
+        comp_map: Dict[str, List[int]] = {}
+        for tid, op, res_ty, operands in const_insts:
+            spec_id = self._get_decoration_int(tid, "SpecId")
+            if op == "OpConstantTrue":
+                cmap[tid] = 1
+            elif op in ("OpConstantFalse", "OpConstantNull"):
+                cmap[tid] = 0
+            elif op == "OpConstant" and operands:
+                try:
+                    cmap[tid] = int(operands[0], 0)
+                except ValueError:
+                    pass
+            elif op == "OpSpecConstantTrue":
+                if spec_id is not None and spec_id in spec_overrides:
+                    cmap[tid] = 1 if spec_overrides[spec_id] != 0 else 0
+                else:
+                    cmap[tid] = 1
+            elif op == "OpSpecConstantFalse":
+                if spec_id is not None and spec_id in spec_overrides:
+                    cmap[tid] = 1 if spec_overrides[spec_id] != 0 else 0
+                else:
+                    cmap[tid] = 0
+            elif op == "OpSpecConstant" and operands:
+                if spec_id is not None and spec_id in spec_overrides:
+                    cmap[tid] = self._coerce_typed_int(spec_overrides[spec_id], res_ty)
+                else:
+                    try:
+                        cmap[tid] = int(operands[0], 0)
+                    except ValueError:
+                        pass
+            elif op in ("OpConstantComposite", "OpSpecConstantComposite"):
+                if all(o in cmap for o in operands):
+                    comp_map[tid] = [cmap[o] for o in operands]
+            elif op == "OpSpecConstantOp" and operands:
+                val = self._eval_spec_op(res_ty, operands[0], operands[1:], cmap, comp_map)
+                if val is not None:
+                    cmap[tid] = val
+        return cmap, comp_map
+
     def _parse(self) -> None:
         in_func = False
+        const_insts: List[Tuple[str, str, str, List[str]]] = []
+        raw_composites: Dict[str, List[str]] = {}
         for raw_line in self.lines:
             line = raw_line.strip()
             if not line or line.startswith(";"):
@@ -712,10 +951,22 @@ class SpirvDisasmAnalyzer:
                 self.op_sources.append(line)
                 continue
 
-            # Execution mode LocalSize
+            # Execution mode LocalSize / LocalSizeId (SPIR-V 1.6 specialization workgroup size)
             m_ls = re.match(r"^OpExecutionMode\s+%\S+\s+LocalSize\s+(\d+)\s+(\d+)\s+(\d+)$", line)
             if m_ls:
                 self.local_size = (int(m_ls.group(1)), int(m_ls.group(2)), int(m_ls.group(3)))
+                continue
+
+            m_ls_id = re.match(
+                r"^OpExecutionModeId\s+%\S+\s+LocalSizeId\s+(%\S+)\s+(%\S+)\s+(%\S+)$", line
+            )
+            if m_ls_id:
+                self.has_local_size_id = True
+                self.local_size_id_operands = (
+                    m_ls_id.group(1),
+                    m_ls_id.group(2),
+                    m_ls_id.group(3),
+                )
                 continue
 
             # Decorations
@@ -743,10 +994,17 @@ class SpirvDisasmAnalyzer:
                 self.types[tid] = (op, args)
                 continue
 
-            # Constants (including SpecConstant default values)
-            m_const = re.match(r"^(%\S+)\s*=\s*Op(?:Spec)?Constant\s+%\S+\s+(-?\d+)$", line)
-            if m_const:
-                self.constants[m_const.group(1)] = int(m_const.group(2))
+            # Constants & Specialization Constants (scalar, boolean, composite, and OpSpecConstantOp)
+            m_c = re.match(
+                r"^(%\S+)\s*=\s*(Op(?:Spec)?Constant(?:True|False|Null|Composite|Op)?)\s+(%\S+)(?:\s+(.*))?$",
+                line,
+            )
+            if m_c and not in_func:
+                tid, op, res_ty = m_c.group(1), m_c.group(2), m_c.group(3)
+                operands = m_c.group(4).split() if m_c.group(4) else []
+                const_insts.append((tid, op, res_ty, operands))
+                if op in ("OpConstantComposite", "OpSpecConstantComposite"):
+                    raw_composites[tid] = operands
                 continue
 
             # Module-scope variables
@@ -754,6 +1012,38 @@ class SpirvDisasmAnalyzer:
             if m_var and not in_func:
                 self.variables[m_var.group(1)] = (m_var.group(2), m_var.group(3))
                 continue
+
+        self.constants, _ = self._evaluate_constant_table(const_insts, {})
+        self.worst_case_constants, _ = self._evaluate_constant_table(
+            const_insts, WORST_CASE_SPEC_CONSTANTS
+        )
+
+        if self.local_size_id_operands is not None:
+            ix, iy, iz = self.local_size_id_operands
+            self.local_size = (
+                self.constants.get(ix, 1),
+                self.constants.get(iy, 1),
+                self.constants.get(iz, 1),
+            )
+            self.local_size_x_spec_id = self._get_decoration_int(ix, "SpecId")
+        else:
+            # Fallback check for pre-1.6 BuiltIn WorkgroupSize composite specialization
+            for tid, decs in self.decorations.items():
+                if any(dn == "BuiltIn" and da == ["WorkgroupSize"] for dn, da in decs):
+                    comp_ops = raw_composites.get(tid, [])
+                    if len(comp_ops) == 3:
+                        ix, iy, iz = comp_ops[0], comp_ops[1], comp_ops[2]
+                        sx = self._get_decoration_int(ix, "SpecId")
+                        if sx is not None:
+                            self.has_local_size_id = True
+                            self.local_size_id_operands = (ix, iy, iz)
+                            self.local_size_x_spec_id = sx
+                            self.local_size = (
+                                self.constants.get(ix, 1),
+                                self.constants.get(iy, 1),
+                                self.constants.get(iz, 1),
+                            )
+                    break
 
     def _get_decoration_int(self, tid: str, dec_name: str) -> Optional[int]:
         for name, args in self.decorations.get(tid, []):
@@ -764,8 +1054,14 @@ class SpirvDisasmAnalyzer:
                     return None
         return None
 
-    def sizeof_type(self, tid: str) -> Tuple[int, int]:
+    def sizeof_type(
+        self,
+        tid: str,
+        const_map: Optional[Dict[str, int]] = None,
+        track_unresolved_wg: bool = False,
+    ) -> Tuple[int, int]:
         """Return `(byte_size, natural_alignment)` for SPIR-V type `%tid`."""
+        cmap = const_map if const_map is not None else self.constants
         if tid not in self.types:
             return (4, 4)
         op, args = self.types[tid]
@@ -776,24 +1072,27 @@ class SpirvDisasmAnalyzer:
         if op == "OpTypeBool":
             return (4, 4)
         if op == "OpTypeVector":
-            elem_sz, _ = self.sizeof_type(args[0])
+            elem_sz, _ = self.sizeof_type(args[0], cmap, track_unresolved_wg)
             cnt = int(args[1])
             align = elem_sz * (4 if cnt == 3 else cnt)
             return (elem_sz * cnt, align)
         if op == "OpTypeMatrix":
-            col_sz, col_align = self.sizeof_type(args[0])
+            col_sz, col_align = self.sizeof_type(args[0], cmap, track_unresolved_wg)
             cols = int(args[1])
             return (col_sz * cols, col_align)
         if op == "OpTypeArray":
-            elem_sz, elem_align = self.sizeof_type(args[0])
+            elem_sz, elem_align = self.sizeof_type(args[0], cmap, track_unresolved_wg)
             stride = self._get_decoration_int(tid, "ArrayStride") or _align_up(elem_sz, elem_align)
-            length = self.constants.get(args[1], 1)
+            if args[1] not in cmap and track_unresolved_wg:
+                if args[1] not in self.unresolved_workgroup_array_ids:
+                    self.unresolved_workgroup_array_ids.append(args[1])
+            length = cmap.get(args[1], 1)
             return (stride * max(length, 0), elem_align)
         if op == "OpTypeStruct":
             max_align = 1
             cur_end = 0
             for idx, m_tid in enumerate(args):
-                m_sz, m_align = self.sizeof_type(m_tid)
+                m_sz, m_align = self.sizeof_type(m_tid, cmap, track_unresolved_wg)
                 max_align = max(max_align, m_align)
                 m_dec = self.member_decorations.get((tid, idx), {})
                 if "Offset" in m_dec:
@@ -815,7 +1114,7 @@ class SpirvDisasmAnalyzer:
                 continue
             if ptr_ty in self.types and self.types[ptr_ty][0] == "OpTypePointer":
                 pointee = self.types[ptr_ty][1][1]
-                sz, _ = self.sizeof_type(pointee)
+                sz, _ = self.sizeof_type(pointee, self.constants)
                 total += sz
         return total
 
@@ -826,8 +1125,11 @@ class SpirvDisasmAnalyzer:
                 continue
             if ptr_ty in self.types and self.types[ptr_ty][0] == "OpTypePointer":
                 pointee = self.types[ptr_ty][1][1]
-                sz, _ = self.sizeof_type(pointee)
-                total += sz
+                sz_def, _ = self.sizeof_type(pointee, self.constants, track_unresolved_wg=True)
+                sz_wc, _ = self.sizeof_type(
+                    pointee, self.worst_case_constants, track_unresolved_wg=True
+                )
+                total += max(sz_def, sz_wc)
         return total
 
     def binding_usage(self) -> Tuple[List[str], List[str]]:
@@ -864,12 +1166,13 @@ def audit_spirv_disassembly(
     policy: ShaderAuditPolicy,
     included_headers: Set[str],
     cleaned_source: str,
+    preproc_local_size_branches: Optional[Sequence[str]] = None,
 ) -> Tuple[Dict[str, object], List[str]]:
     """Run every §5.1 static gate over a compiled `.spv` + `spirv-dis` + GLSL `#include` closure."""
     analyzer = SpirvDisasmAnalyzer(disasm)
     violations: List[str] = []
 
-    # 1. Workgroup size limits
+    # 1. Workgroup size limits & Core Rule 16 LocalSizeId / preprocessor checks
     lx, ly, lz = analyzer.local_size
     wg_invocations = lx * ly * lz
     max_wg = MAX_CORE13_LOCAL_SIZE if policy.profile == "core13" else MAX_DESKTOP_LOCAL_SIZE
@@ -878,13 +1181,38 @@ def audit_spirv_disassembly(
             f"LocalSize limit exceeded: {lx}x{ly}x{lz} = {wg_invocations} > {max_wg} ({policy.profile} profile)."
         )
 
+    if preproc_local_size_branches is not None:
+        eff_pp_branches = list(preproc_local_size_branches)
+    else:
+        eff_pp_branches = [
+            m_pp.group(0).strip() for m_pp in PP_LOCAL_SIZE_BRANCH_RE.finditer(cleaned_source)
+        ]
+
+    if policy.enforce_spec_local_size:
+        if eff_pp_branches:
+            violations.append(
+                "Core Rule 16 violation: forbidden `#if`/`#ifdef`/`#elif` preprocessor branch on "
+                f"`LSI4_VK_LOCAL_SIZE_X` ({'; '.join(eff_pp_branches[:4])})."
+            )
+        if not analyzer.has_local_size_id or analyzer.local_size_x_spec_id != 5:
+            violations.append(
+                "Core Rule 16 violation: missing `OpExecutionModeId ... LocalSizeId` bound to "
+                f"`SpecId = 5` (got local_size_x_spec_id={analyzer.local_size_x_spec_id!r}); "
+                "use `LSI4_VK_DECLARE_LOCAL_SIZE_1D()` or `local_size_x_id = 5`."
+            )
+
     # 2. Push-constant size limit (<= 128 B)
     pc_bytes = analyzer.push_constant_bytes()
     if pc_bytes > MAX_PUSH_CONSTANT_BYTES:
         violations.append(f"PushConstant size exceeded: {pc_bytes} B > {MAX_PUSH_CONSTANT_BYTES} B.")
 
-    # 3. Shared-memory limit (<= 16,384 B default, <= 32,768 B gated Tier A)
+    # 3. Shared-memory limit (<= 16,384 B default, <= 32,768 B gated Tier A, worst-case SpecConst evaluated)
     shared_bytes = analyzer.shared_memory_bytes()
+    if analyzer.unresolved_workgroup_array_ids:
+        violations.append(
+            "Unresolved Workgroup shared-memory array length SSA IDs: "
+            f"{', '.join(analyzer.unresolved_workgroup_array_ids)}."
+        )
     max_shared = MAX_TIER_A_SHARED_BYTES if policy.allow_tier_a_32k_shared else MAX_DEFAULT_SHARED_BYTES
     if shared_bytes > max_shared:
         violations.append(f"Workgroup shared memory exceeded: {shared_bytes} B > {max_shared} B.")
@@ -988,6 +1316,7 @@ def audit_spirv_disassembly(
         "sha256": hashlib.sha256(spv_bytes).hexdigest(),
         "spv_bytes": len(spv_bytes),
         "local_size": [lx, ly, lz],
+        "local_size_x_spec_id": analyzer.local_size_x_spec_id,
         "workgroup_invocations": wg_invocations,
         "push_constant_bytes": pc_bytes,
         "shared_memory_bytes": shared_bytes,
@@ -1002,6 +1331,7 @@ def audit_spirv_disassembly(
             "Fma": fma_hits,
             "missing_OpNoContraction": len(missing_nc),
             "zero_float_violations": float_type_or_op_hits if policy.forbid_all_floats else 0,
+            "pp_local_size_branches": len(eff_pp_branches),
         },
         "status": "PASS" if not violations else "FAIL",
         "violations": violations,
@@ -1013,6 +1343,7 @@ def build_and_audit_tree(
     root_dir: str = ROOT_DIR,
     profile: str = "both",
     require_shaders: bool = False,
+    enforce_spec_local_size: bool = True,
 ) -> Dict[str, object]:
     """Compile and audit all `.comp` shaders under `root_dir`, writing manifest and audit JSON."""
     include_dir = os.path.join(root_dir, "include")
@@ -1048,6 +1379,9 @@ def build_and_audit_tree(
         base_name = os.path.basename(rel_p)
         stem = os.path.splitext(base_name)[0]
         variants = SHADER_VARIANTS.get(base_name, ((stem, (), None, None, None),))
+        pp_local_size_hits = find_preprocessor_local_size_branches(
+            abs_p, (include_dir, common_dir)
+        )
 
         for entry_name, variant_defs, forbid_floats_ov, allow_u128_ov, profs_ov in variants:
             eff_profiles = (
@@ -1072,6 +1406,7 @@ def build_and_audit_tree(
                         forbid_floats_ov if forbid_floats_ov is not None else policy.forbid_all_floats
                     ),
                     allow_u128=(allow_u128_ov if allow_u128_ov is not None else policy.allow_u128),
+                    enforce_spec_local_size=enforce_spec_local_size,
                 )
                 suffix = PROFILE_SUFFIX[prof]
                 key_name = f"{entry_name}_{suffix}"
@@ -1091,6 +1426,7 @@ def build_and_audit_tree(
                     policy=policy,
                     included_headers=inc_hdrs,
                     cleaned_source=cleaned_src,
+                    preproc_local_size_branches=pp_local_size_hits,
                 )
                 receipt["entrypoint"] = entry_name
                 receipt["manifest_key"] = key_name
@@ -1163,9 +1499,29 @@ def run_self_test(tmp_root: str) -> Dict[str, object]:
     os.makedirs(spv_dir, exist_ok=True)
 
     try:
-        # Synthetic clean headers testing per-width accumulator isolation
+        # Synthetic clean headers testing per-width accumulator isolation & Core Rule 16 spec constants
         with open(os.path.join(inc_dir, "common_types.glsl"), "w", encoding="utf-8") as fh:
-            fh.write("#define LSI4_TEST_OK 1\n")
+            fh.write(
+                "#define LSI4_TEST_OK 1\n"
+                "#ifndef LSI4_VK_USE_INT64\n"
+                "#define LSI4_VK_USE_INT64 0\n"
+                "#endif\n"
+                "#ifndef LSI4_VK_DEFAULT_LOCAL_SIZE_X\n"
+                "#if LSI4_VK_USE_INT64 == 1\n"
+                "#define LSI4_VK_DEFAULT_LOCAL_SIZE_X 256\n"
+                "#else\n"
+                "#define LSI4_VK_DEFAULT_LOCAL_SIZE_X 128\n"
+                "#endif\n"
+                "#endif\n"
+                "layout(constant_id = 3) const uint LSI4_VK_SPEC_SUBGROUP_SIZE = 32u;\n"
+                "layout(constant_id = 4) const uint LSI4_VK_SPEC_STORAGE_FLAGS = 0u;\n"
+                "layout(constant_id = 5) const uint LSI4_VK_SPEC_LOCAL_SIZE_X = uint(LSI4_VK_DEFAULT_LOCAL_SIZE_X);\n"
+                "const bool LSI4_VK_SPEC_IS_SG32 = (LSI4_VK_SPEC_SUBGROUP_SIZE == 32u);\n"
+                "const uint LSI4_VK_SPEC_NUM_SUBGROUPS = LSI4_VK_SPEC_LOCAL_SIZE_X / LSI4_VK_SPEC_SUBGROUP_SIZE;\n"
+                "const uint LSI4_VK_SPEC_K_SPLITS = LSI4_VK_SPEC_LOCAL_SIZE_X >> 5u;\n"
+                "#define LSI4_VK_DECLARE_LOCAL_SIZE_1D() layout(local_size_x = LSI4_VK_DEFAULT_LOCAL_SIZE_X, local_size_x_id = 5, local_size_y = 1, local_size_z = 1) in;\n"
+                "#define LSI4_VK_DECLARE_FIXED_LOCAL_SIZE_1D(FIXED_X) layout(local_size_x = FIXED_X, local_size_x_id = 5, local_size_y = 1, local_size_z = 1) in;\n"
+            )
         with open(os.path.join(inc_dir, "sticky_int32_accumulator.glsl"), "w", encoding="utf-8") as fh:
             fh.write('#include "common_types.glsl"\nstruct StickyAccI32 { int acc; int exp2; };\n')
         with open(os.path.join(inc_dir, "sticky_int64_accumulator.glsl"), "w", encoding="utf-8") as fh:
@@ -1175,8 +1531,8 @@ def run_self_test(tmp_root: str) -> Dict[str, object]:
         with open(os.path.join(com_dir, "ieee754_chunk_epilogue.glsl"), "w", encoding="utf-8") as fh:
             fh.write("float noncontracted_add(float a, float b) { precise float r = a + b; return r; }\n")
 
-        # 1. Verify clean header isolation passes
-        clean_hdr_viols = audit_sticky_header_isolation(inc_dir)
+        # 1. Verify clean header isolation passes (both synthetic and repository gpu_vulkan/include)
+        clean_hdr_viols = audit_sticky_header_isolation(inc_dir) + audit_sticky_header_isolation(INCLUDE_DIR)
         assert not clean_hdr_viols, f"Expected 0 clean header violations, got: {clean_hdr_viols}"
 
         # 2. Verify injected cross-width include in sticky_int32_accumulator.glsl fails
@@ -1190,17 +1546,17 @@ def run_self_test(tmp_root: str) -> Dict[str, object]:
         leaked_path = "/" + "home" + "/synthetic_leak/shader.comp"
 
         fixtures: List[Tuple[str, str, ShaderAuditPolicy, Sequence[str], Optional[str]]] = [
-            # Passing fixtures
+            # Passing fixtures (Core Rule 16 enforce_spec_local_size=True active on all self-tests)
             (
                 "clean_precise_gemv",
                 """#version 460
 #include "sticky_int32_accumulator.glsl"
 #include "ieee754_chunk_epilogue.glsl"
-layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+LSI4_VK_DECLARE_FIXED_LOCAL_SIZE_1D(256)
 layout(push_constant) uniform PushArgs { uint n; float scale; } pc;
 layout(set = 0, binding = 0) readonly buffer InBuf { float x[]; } in_buf;
 layout(set = 0, binding = 1) writeonly buffer OutBuf { float y[]; } out_buf;
-shared float s_buf[256];
+shared float s_buf[LSI4_VK_SPEC_LOCAL_SIZE_X];
 void main() {
     uint gid = gl_GlobalInvocationID.x;
     uint lid = gl_LocalInvocationID.x;
@@ -1214,14 +1570,16 @@ void main() {
 }
 """,
                 ShaderAuditPolicy("gemv_prequant_vdot.comp", "gemv/gemv_prequant_vdot.comp", "desktop",
-                                  require_no_contraction=True, allow_sqrt=False, forbid_all_floats=False, allow_u128=False),
+                                  require_no_contraction=True, allow_sqrt=False, forbid_all_floats=False,
+                                  allow_u128=False, enforce_spec_local_size=True),
                 (),
                 None,
             ),
             (
                 "clean_conv_pure_int",
                 """#version 460
-layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+#include "common_types.glsl"
+LSI4_VK_DECLARE_LOCAL_SIZE_1D();
 layout(push_constant) uniform ConvPush { uint n; uint d; uint recip_m; } pc;
 layout(set = 0, binding = 0) readonly buffer InBuf { uint x[]; } in_buf;
 layout(set = 0, binding = 1) writeonly buffer OutBuf { uint y[]; } out_buf;
@@ -1238,14 +1596,15 @@ void main() {
 }
 """,
                 ShaderAuditPolicy("conv3d_im2col_b32.comp", "conv/conv3d_im2col_b32.comp", "core13",
-                                  require_no_contraction=False, allow_sqrt=False, forbid_all_floats=True, allow_u128=False),
+                                  require_no_contraction=False, allow_sqrt=False, forbid_all_floats=True,
+                                  allow_u128=False, enforce_spec_local_size=True),
                 (),
                 None,
             ),
             (
                 "clean_funnel_pass2_sqrt",
                 """#version 460
-layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+layout(local_size_x = 128, local_size_x_id = 5, local_size_y = 1, local_size_z = 1) in;
 layout(set = 0, binding = 0) readonly buffer InBuf { float x[]; } in_buf;
 layout(set = 0, binding = 1) writeonly buffer OutBuf { float y[]; } out_buf;
 void main() {
@@ -1255,7 +1614,8 @@ void main() {
 }
 """,
                 ShaderAuditPolicy("funnel_pass2_norm_mark.comp", "funnel/funnel_pass2_norm_mark.comp", "core13",
-                                  require_no_contraction=True, allow_sqrt=True, forbid_all_floats=False, allow_u128=False),
+                                  require_no_contraction=True, allow_sqrt=True, forbid_all_floats=False,
+                                  allow_u128=False, enforce_spec_local_size=True),
                 (),
                 None,
             ),
@@ -1263,7 +1623,7 @@ void main() {
                 "clean_u128_fp32_allowed",
                 """#version 460
 #include "sticky_int128_accumulator.glsl"
-layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+LSI4_VK_DECLARE_LOCAL_SIZE_1D()
 layout(set = 0, binding = 0) readonly buffer InBuf { uint x[]; } in_buf;
 layout(set = 0, binding = 1) writeonly buffer OutBuf { uint y[]; } out_buf;
 void main() {
@@ -1275,14 +1635,16 @@ void main() {
 }
 """,
                 ShaderAuditPolicy("gemv_float_strict_fallback.comp", "gemv/gemv_float_strict_fallback.comp", "desktop",
-                                  require_no_contraction=False, allow_sqrt=False, forbid_all_floats=False, allow_u128=True),
+                                  require_no_contraction=False, allow_sqrt=False, forbid_all_floats=False,
+                                  allow_u128=True, enforce_spec_local_size=True),
                 (),
                 None,
             ),
             (
                 "clean_backbone_transcendentals",
                 """#version 460
-layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+#include "common_types.glsl"
+LSI4_VK_DECLARE_LOCAL_SIZE_1D()
 layout(push_constant) uniform BbPush { uint n; float eps; } pc;
 layout(set = 0, binding = 0) readonly buffer InBuf { float x[]; } in_buf;
 layout(set = 0, binding = 1) writeonly buffer OutBuf { float y[]; } out_buf;
@@ -1296,7 +1658,35 @@ void main() {
 """,
                 ShaderAuditPolicy("norm_ops.comp", "backbone/norm_ops.comp", "core13",
                                   require_no_contraction=False, allow_sqrt=False, forbid_all_floats=False,
-                                  allow_u128=False, allow_backbone_transcendentals=True),
+                                  allow_u128=False, allow_backbone_transcendentals=True,
+                                  enforce_spec_local_size=True),
+                (),
+                None,
+            ),
+            (
+                "clean_spec_const_op_shared_mem",
+                """#version 460
+#include "common_types.glsl"
+layout(constant_id = 0) const uint SPEC_CM_M = 8u;
+layout(constant_id = 6) const bool SPEC_FLAG_TRUE = true;
+LSI4_VK_DECLARE_LOCAL_SIZE_1D()
+layout(set = 0, binding = 0) readonly buffer InBuf { uint x[]; } in_buf;
+layout(set = 0, binding = 1) writeonly buffer OutBuf { uint y[]; } out_buf;
+const uint DYN_LEN = SPEC_FLAG_TRUE ? (LSI4_VK_SPEC_K_SPLITS * (SPEC_CM_M * 2u)) : 16u;
+shared uint s_dyn[DYN_LEN];
+void main() {
+    uint lid = gl_LocalInvocationID.x;
+    if (lid < DYN_LEN) {
+        s_dyn[lid] = in_buf.x[lid] + (LSI4_VK_SPEC_IS_SG32 ? LSI4_VK_SPEC_NUM_SUBGROUPS : 0u);
+    }
+    barrier();
+    if (lid == 0u) {
+        out_buf.y[0] = s_dyn[0];
+    }
+}
+""",
+                ShaderAuditPolicy("activation_integer_slicer.comp", "epilogue/activation_integer_slicer.comp", "core13",
+                                  forbid_all_floats=True, allow_u128=False, enforce_spec_local_size=True),
                 (),
                 None,
             ),
@@ -1304,7 +1694,7 @@ void main() {
                 "fail_backbone_u128_leak",
                 """#version 460
 #include "sticky_int128_accumulator.glsl"
-layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+LSI4_VK_DECLARE_LOCAL_SIZE_1D()
 layout(set = 0, binding = 0) readonly buffer InBuf { uint x[]; } in_buf;
 layout(set = 0, binding = 1) writeonly buffer OutBuf { uint y[]; } out_buf;
 void main() {
@@ -1313,7 +1703,8 @@ void main() {
 }
 """,
                 ShaderAuditPolicy("norm_ops.comp", "backbone/norm_ops.comp", "core13",
-                                  allow_u128=False, allow_backbone_transcendentals=True),
+                                  allow_u128=False, allow_backbone_transcendentals=True,
+                                  enforce_spec_local_size=True),
                 (),
                 "u128 header leak",
             ),
@@ -1321,7 +1712,7 @@ void main() {
             (
                 "fail_op_fdiv",
                 """#version 460
-layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+layout(local_size_x = 64, local_size_x_id = 5, local_size_y = 1, local_size_z = 1) in;
 layout(set = 0, binding = 0) readonly buffer InBuf { float x[]; } in_buf;
 layout(set = 0, binding = 1) writeonly buffer OutBuf { float y[]; } out_buf;
 void main() {
@@ -1329,14 +1720,15 @@ void main() {
     out_buf.y[gid] = in_buf.x[gid] / in_buf.x[gid + 1u];
 }
 """,
-                ShaderAuditPolicy("gemv_bf16_fast.comp", "gemv/gemv_bf16_fast.comp", "desktop"),
+                ShaderAuditPolicy("gemv_bf16_fast.comp", "gemv/gemv_bf16_fast.comp", "desktop",
+                                  enforce_spec_local_size=True),
                 (),
                 "OpFDiv",
             ),
             (
                 "fail_op_sqrt_non_pass2",
                 """#version 460
-layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+layout(local_size_x = 64, local_size_x_id = 5, local_size_y = 1, local_size_z = 1) in;
 layout(set = 0, binding = 0) readonly buffer InBuf { float x[]; } in_buf;
 layout(set = 0, binding = 1) writeonly buffer OutBuf { float y[]; } out_buf;
 void main() {
@@ -1344,14 +1736,15 @@ void main() {
     out_buf.y[gid] = sqrt(in_buf.x[gid]);
 }
 """,
-                ShaderAuditPolicy("gemv_bf16_fast.comp", "gemv/gemv_bf16_fast.comp", "desktop", allow_sqrt=False),
+                ShaderAuditPolicy("gemv_bf16_fast.comp", "gemv/gemv_bf16_fast.comp", "desktop",
+                                  allow_sqrt=False, enforce_spec_local_size=True),
                 (),
                 "Sqrt",
             ),
             (
                 "fail_op_fma",
                 """#version 460
-layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+layout(local_size_x = 64, local_size_x_id = 5, local_size_y = 1, local_size_z = 1) in;
 layout(set = 0, binding = 0) readonly buffer InBuf { float x[]; } in_buf;
 layout(set = 0, binding = 1) writeonly buffer OutBuf { float y[]; } out_buf;
 void main() {
@@ -1359,14 +1752,15 @@ void main() {
     out_buf.y[gid] = fma(in_buf.x[gid], in_buf.x[gid + 1u], in_buf.x[gid + 2u]);
 }
 """,
-                ShaderAuditPolicy("gemv_prequant_vdot.comp", "gemv/gemv_prequant_vdot.comp", "desktop", forbid_fma=True),
+                ShaderAuditPolicy("gemv_prequant_vdot.comp", "gemv/gemv_prequant_vdot.comp", "desktop",
+                                  forbid_fma=True, enforce_spec_local_size=True),
                 (),
                 "Fma",
             ),
             (
                 "fail_missing_no_contraction",
                 """#version 460
-layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+layout(local_size_x = 64, local_size_x_id = 5, local_size_y = 1, local_size_z = 1) in;
 layout(set = 0, binding = 0) readonly buffer InBuf { float x[]; } in_buf;
 layout(set = 0, binding = 1) writeonly buffer OutBuf { float y[]; } out_buf;
 void main() {
@@ -1375,14 +1769,14 @@ void main() {
 }
 """,
                 ShaderAuditPolicy("gemv_prequant_vdot.comp", "gemv/gemv_prequant_vdot.comp", "desktop",
-                                  require_no_contraction=True),
+                                  require_no_contraction=True, enforce_spec_local_size=True),
                 (),
                 "NoContraction",
             ),
             (
                 "fail_packed_fast_missing_pre_csr",
                 """#version 460
-layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+layout(local_size_x = 64, local_size_x_id = 5, local_size_y = 1, local_size_z = 1) in;
 layout(set = 0, binding = 0) readonly buffer CsrRo { uint data[]; } csr_ro_buf;
 layout(set = 0, binding = 1) writeonly buffer OutBuf { float y[]; } out_buf;
 void main() {
@@ -1391,14 +1785,15 @@ void main() {
     out_buf.y[gid] = v;
 }
 """,
-                ShaderAuditPolicy("gemv_fp16_fast_n1", "gemv/gemv_fp16_fast.comp", "desktop"),
+                ShaderAuditPolicy("gemv_fp16_fast_n1", "gemv/gemv_fp16_fast.comp", "desktop",
+                                  enforce_spec_local_size=True),
                 (),
                 "pre_csr",
             ),
             (
                 "fail_conv_op_type_float",
                 """#version 460
-layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+layout(local_size_x = 64, local_size_x_id = 5, local_size_y = 1, local_size_z = 1) in;
 layout(set = 0, binding = 0) readonly buffer InBuf { float x[]; } in_buf;
 layout(set = 0, binding = 1) writeonly buffer OutBuf { float y[]; } out_buf;
 void main() {
@@ -1407,7 +1802,7 @@ void main() {
 }
 """,
                 ShaderAuditPolicy("conv3d_im2col_b32.comp", "conv/conv3d_im2col_b32.comp", "desktop",
-                                  forbid_all_floats=True),
+                                  forbid_all_floats=True, enforce_spec_local_size=True),
                 (),
                 "OpTypeFloat",
             ),
@@ -1415,7 +1810,7 @@ void main() {
                 "fail_u128_include_leak",
                 """#version 460
 #include "sticky_int128_accumulator.glsl"
-layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+layout(local_size_x = 64, local_size_x_id = 5, local_size_y = 1, local_size_z = 1) in;
 layout(set = 0, binding = 0) readonly buffer InBuf { uint x[]; } in_buf;
 layout(set = 0, binding = 1) writeonly buffer OutBuf { uint y[]; } out_buf;
 void main() {
@@ -1423,14 +1818,15 @@ void main() {
     out_buf.y[gid] = in_buf.x[gid];
 }
 """,
-                ShaderAuditPolicy("gemv_bf16_fast.comp", "gemv/gemv_bf16_fast.comp", "desktop", allow_u128=False),
+                ShaderAuditPolicy("gemv_bf16_fast.comp", "gemv/gemv_bf16_fast.comp", "desktop",
+                                  allow_u128=False, enforce_spec_local_size=True),
                 (),
                 "u128 header leak",
             ),
             (
                 "fail_push_constant_gt_128",
                 """#version 460
-layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+layout(local_size_x = 64, local_size_x_id = 5, local_size_y = 1, local_size_z = 1) in;
 layout(push_constant) uniform BigPush { uvec4 data[9]; } pc;
 layout(set = 0, binding = 0) writeonly buffer OutBuf { uint y[]; } out_buf;
 void main() {
@@ -1438,14 +1834,15 @@ void main() {
     out_buf.y[gid] = pc.data[8].w;
 }
 """,
-                ShaderAuditPolicy("gemv_bf16_fast.comp", "gemv/gemv_bf16_fast.comp", "desktop"),
+                ShaderAuditPolicy("gemv_bf16_fast.comp", "gemv/gemv_bf16_fast.comp", "desktop",
+                                  enforce_spec_local_size=True),
                 (),
                 "PushConstant size exceeded",
             ),
             (
                 "fail_shared_mem_gt_16k",
                 """#version 460
-layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+layout(local_size_x = 64, local_size_x_id = 5, local_size_y = 1, local_size_z = 1) in;
 layout(set = 0, binding = 0) readonly buffer InBuf { uint x[]; } in_buf;
 layout(set = 0, binding = 1) writeonly buffer OutBuf { uint y[]; } out_buf;
 shared uint s_big[5120];
@@ -1458,14 +1855,14 @@ void main() {
 }
 """,
                 ShaderAuditPolicy("gemv_bf16_fast.comp", "gemv/gemv_bf16_fast.comp", "desktop",
-                                  allow_tier_a_32k_shared=False),
+                                  allow_tier_a_32k_shared=False, enforce_spec_local_size=True),
                 (),
                 "Workgroup shared memory exceeded",
             ),
             (
                 "fail_local_size_gt_128_core13",
                 """#version 460
-layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+layout(local_size_x = 256, local_size_x_id = 5, local_size_y = 1, local_size_z = 1) in;
 layout(set = 0, binding = 0) readonly buffer InBuf { uint x[]; } in_buf;
 layout(set = 0, binding = 1) writeonly buffer OutBuf { uint y[]; } out_buf;
 void main() {
@@ -1473,14 +1870,15 @@ void main() {
     out_buf.y[gid] = in_buf.x[gid];
 }
 """,
-                ShaderAuditPolicy("gemv_bf16_fast.comp", "gemv/gemv_bf16_fast.comp", "core13"),
+                ShaderAuditPolicy("gemv_bf16_fast.comp", "gemv/gemv_bf16_fast.comp", "core13",
+                                  enforce_spec_local_size=True),
                 (),
                 "LocalSize limit exceeded",
             ),
             (
                 "fail_unused_binding",
                 """#version 460
-layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+layout(local_size_x = 64, local_size_x_id = 5, local_size_y = 1, local_size_z = 1) in;
 layout(set = 0, binding = 0) readonly buffer InBuf { uint x[]; } in_buf;
 layout(set = 0, binding = 1) readonly buffer DeadBuf { uint dead[]; } dead_buf;
 layout(set = 0, binding = 2) writeonly buffer OutBuf { uint y[]; } out_buf;
@@ -1489,7 +1887,8 @@ void main() {
     out_buf.y[gid] = in_buf.x[gid];
 }
 """,
-                ShaderAuditPolicy("gemv_bf16_fast.comp", "gemv/gemv_bf16_fast.comp", "desktop"),
+                ShaderAuditPolicy("gemv_bf16_fast.comp", "gemv/gemv_bf16_fast.comp", "desktop",
+                                  enforce_spec_local_size=True),
                 (),
                 "Unused descriptor bindings",
             ),
@@ -1497,7 +1896,7 @@ void main() {
                 "fail_local_path_opstring",
                 f"""#version 460
 #line 1 "{leaked_path}"
-layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+layout(local_size_x = 64, local_size_x_id = 5, local_size_y = 1, local_size_z = 1) in;
 layout(set = 0, binding = 0) readonly buffer InBuf {{ uint x[]; }} in_buf;
 layout(set = 0, binding = 1) writeonly buffer OutBuf {{ uint y[]; }} out_buf;
 void main() {{
@@ -1505,9 +1904,70 @@ void main() {{
     out_buf.y[gid] = in_buf.x[gid];
 }}
 """,
-                ShaderAuditPolicy("gemv_bf16_fast.comp", "gemv/gemv_bf16_fast.comp", "desktop"),
+                ShaderAuditPolicy("gemv_bf16_fast.comp", "gemv/gemv_bf16_fast.comp", "desktop",
+                                  enforce_spec_local_size=True),
                 ("-g",),
                 "path leak",
+            ),
+            (
+                "fail_pp_local_size_x_branch",
+                """#version 460
+#include "common_types.glsl"
+LSI4_VK_DECLARE_LOCAL_SIZE_1D()
+layout(set = 0, binding = 0) readonly buffer InBuf { uint x[]; } in_buf;
+layout(set = 0, binding = 1) writeonly buffer OutBuf { uint y[]; } out_buf;
+void main() {
+    uint gid = gl_GlobalInvocationID.x;
+#if LSI4_VK_LOCAL_SIZE_X == 256
+    out_buf.y[gid] = in_buf.x[gid] + 1u;
+#else
+    out_buf.y[gid] = in_buf.x[gid];
+#endif
+}
+""",
+                ShaderAuditPolicy("gemv_bf16_fast.comp", "gemv/gemv_bf16_fast.comp", "desktop",
+                                  enforce_spec_local_size=True),
+                ("-DLSI4_VK_LOCAL_SIZE_X=256",),
+                "Core Rule 16 violation: forbidden `#if`",
+            ),
+            (
+                "fail_missing_local_size_id",
+                """#version 460
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+layout(set = 0, binding = 0) readonly buffer InBuf { uint x[]; } in_buf;
+layout(set = 0, binding = 1) writeonly buffer OutBuf { uint y[]; } out_buf;
+void main() {
+    uint gid = gl_GlobalInvocationID.x;
+    out_buf.y[gid] = in_buf.x[gid];
+}
+""",
+                ShaderAuditPolicy("gemv_bf16_fast.comp", "gemv/gemv_bf16_fast.comp", "desktop",
+                                  enforce_spec_local_size=True),
+                (),
+                "missing `OpExecutionModeId ... LocalSizeId`",
+            ),
+            (
+                "fail_spec_const_op_shared_mem_gt_16k",
+                """#version 460
+#include "common_types.glsl"
+LSI4_VK_DECLARE_LOCAL_SIZE_1D()
+layout(set = 0, binding = 0) readonly buffer InBuf { uint x[]; } in_buf;
+layout(set = 0, binding = 1) writeonly buffer OutBuf { uint y[]; } out_buf;
+// Default WG=128 -> (128 >> 5) * 640 * 4 = 10,240 B <= 16,384 B,
+// Worst-case SpecId 5 -> 256 -> (256 >> 5) * 640 * 4 = 20,480 B > 16,384 B!
+const uint BIG_SLOTS = LSI4_VK_SPEC_K_SPLITS * 640u;
+shared uint s_spec_big[BIG_SLOTS];
+void main() {
+    uint lid = gl_LocalInvocationID.x;
+    s_spec_big[lid] = in_buf.x[lid];
+    barrier();
+    out_buf.y[lid] = s_spec_big[lid ^ 1u];
+}
+""",
+                ShaderAuditPolicy("gemv_bf16_fast.comp", "gemv/gemv_bf16_fast.comp", "core13",
+                                  allow_tier_a_32k_shared=False, enforce_spec_local_size=True),
+                (),
+                "Workgroup shared memory exceeded",
             ),
         ]
 
@@ -1523,6 +1983,7 @@ void main() {{
             with open(src_path, "w", encoding="utf-8") as fh:
                 fh.write(glsl_src)
             inc_hdrs, cleaned_src = collect_transitive_includes(src_path, (inc_dir, com_dir))
+            pp_hits = find_preprocessor_local_size_branches(src_path, (inc_dir, com_dir))
             spv_bytes, disasm = compile_and_disassemble_shader(
                 src_path=src_path,
                 spv_out_path=spv_path,
@@ -1536,7 +1997,15 @@ void main() {{
                 policy=policy,
                 included_headers=inc_hdrs,
                 cleaned_source=cleaned_src,
+                preproc_local_size_branches=pp_hits,
             )
+            if name == "clean_spec_const_op_shared_mem":
+                # Worst-case: SpecId 5 -> 256 (K_SPLITS = 8), SpecId 0 -> 16 -> DYN_LEN = 8 * 32 = 256 -> 1,024 B
+                assert receipt["shared_memory_bytes"] == 1024, (
+                    f"[SELF-TEST FAIL] `{name}` expected worst-case shared_memory_bytes == 1024, "
+                    f"got {receipt['shared_memory_bytes']}"
+                )
+                assert receipt["local_size_x_spec_id"] == 5
             if expected_err is None:
                 if violations:
                     raise AssertionError(f"[SELF-TEST FAIL] `{name}` expected PASS, got violations: {violations}")
@@ -1565,6 +2034,80 @@ void main() {{
                         "matched_reason": joined,
                     }
                 )
+
+        # Also verify live repository common_types.glsl + walsh_hadamard_integer.glsl + subgroup_ops.glsl
+        real_hdr_src = os.path.join(src_dir, "clean_repo_spec_headers.comp")
+        real_hdr_spv = os.path.join(spv_dir, "clean_repo_spec_headers.spv")
+        with open(real_hdr_src, "w", encoding="utf-8") as fh:
+            fh.write(
+                """#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#include "walsh_hadamard_integer.glsl"
+#include "subgroup_ops.glsl"
+LSI4_VK_DECLARE_LOCAL_SIZE_1D()
+layout(set = 0, binding = 0) readonly buffer InBuf { int x[]; } in_buf;
+layout(set = 0, binding = 1) writeonly buffer OutBuf { int y[]; } out_buf;
+void main() {
+    uint lid = gl_LocalInvocationID.x;
+    int h = blk64_h64_lane_i32(in_buf.x[lid], lid);
+    int s = vk_wg_reduce_sum_i32(h, lid);
+    if (lid == 0u) {
+        out_buf.y[0] = s;
+    }
+}
+"""
+            )
+        real_inc_hdrs, real_cleaned = preprocess_shader_active_closure(
+            real_hdr_src,
+            (INCLUDE_DIR, COMMON_DIR),
+            defines=("LSI4_VK_USE_INT64=0",),
+            cwd=work_dir,
+        )
+        real_pp_hits = find_preprocessor_local_size_branches(real_hdr_src, (INCLUDE_DIR, COMMON_DIR))
+        real_spv_b, real_dis = compile_and_disassemble_shader(
+            src_path=real_hdr_src,
+            spv_out_path=real_hdr_spv,
+            include_dirs=(INCLUDE_DIR, COMMON_DIR),
+            defines=("LSI4_VK_USE_INT64=0",),
+            cwd=work_dir,
+        )
+        real_rcpt, real_viols = audit_spirv_disassembly(
+            spv_bytes=real_spv_b,
+            disasm=real_dis,
+            policy=ShaderAuditPolicy(
+                "clean_repo_spec_headers.comp",
+                "epilogue/clean_repo_spec_headers.comp",
+                "core13",
+                forbid_all_floats=True,
+                allow_u128=False,
+                enforce_spec_local_size=True,
+            ),
+            included_headers=real_inc_hdrs,
+            cleaned_source=real_cleaned,
+            preproc_local_size_branches=real_pp_hits,
+        )
+        if real_viols:
+            raise AssertionError(
+                f"[SELF-TEST FAIL] `clean_repo_spec_headers` expected PASS, got violations: {real_viols}"
+            )
+        # s_wht_i32[256] (1024 B) + s_sg_red_i32[32] (128 B) -> >= 1152 B worst-case (<= 16,384 B)
+        assert int(real_rcpt["shared_memory_bytes"]) >= 1152, (
+            f"Expected worst-case spec shared_memory_bytes >= 1152, got {real_rcpt['shared_memory_bytes']}"
+        )
+        results.append(
+            {
+                "case": "clean_repo_spec_headers",
+                "expected": "PASS",
+                "actual": "PASS",
+                "spv_bytes": real_rcpt["spv_bytes"],
+                "push_constant_bytes": real_rcpt["push_constant_bytes"],
+                "shared_memory_bytes": real_rcpt["shared_memory_bytes"],
+            }
+        )
 
         return {
             "status": "PASS",
@@ -1603,6 +2146,17 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         action="store_true",
         help="Fail if zero `.comp` shaders exist under `gpu_vulkan/`.",
     )
+    parser.add_argument(
+        "--root-dir",
+        default=ROOT_DIR,
+        help="Root `gpu_vulkan/` directory to compile and audit (defaults to repository `gpu_vulkan/`).",
+    )
+    parser.add_argument(
+        "--enforce-spec-local-size",
+        action="store_true",
+        default=True,
+        help="Enforce Core Rule 16 (`LocalSizeId` SpecId=5 and `0` `#if/#elif LSI4_VK_LOCAL_SIZE_X`) across all `.comp` shaders (enabled by default).",
+    )
     args = parser.parse_args(argv)
 
     if args.self_test:
@@ -1611,9 +2165,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return 0
 
     summary = build_and_audit_tree(
-        root_dir=ROOT_DIR,
+        root_dir=os.path.abspath(args.root_dir),
         profile=args.profile,
         require_shaders=args.require_shaders,
+        enforce_spec_local_size=args.enforce_spec_local_size,
     )
     audit_rc = 0
     audit_script = os.path.join(os.path.dirname(ROOT_DIR), "scripts", "audit_math_hazards.py")
@@ -1621,7 +2176,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         env = dict(os.environ)
         env["PYTHONDONTWRITEBYTECODE"] = "1"
         proc = subprocess.run(
-            [sys.executable, "-B", audit_script],
+            [
+                sys.executable,
+                "-B",
+                audit_script,
+                "--spv-dir",
+                os.path.join(os.path.abspath(args.root_dir), "bin"),
+            ],
             capture_output=True,
             text=True,
             env=env,

@@ -29,7 +29,7 @@
 
 #include "storage_accessors.glsl"
 
-layout(local_size_x = LSI4_VK_LOCAL_SIZE_X, local_size_y = 1, local_size_z = 1) in;
+LSI4_VK_DECLARE_LOCAL_SIZE_1D()
 
 layout(set = 0, binding = 0, std430) readonly buffer SrcBuf { uint data[]; } src_buf;
 layout(set = 0, binding = 1, std430) writeonly buffer DstBuf { uint data[]; } dst_buf;
@@ -47,7 +47,7 @@ void main() {
     uint padded_m = ((pc.M + 15u) >> 4u) * 16u;
     uint words_per_row64 = (64u * pc.elem_bytes) >> 2u; // 16 (1B), 32 (2B), or 64 (4B)
     uint total_words = (padded_m * padded_k * pc.elem_bytes) >> 2u;
-    uint gid = gl_WorkGroupID.x * uint(LSI4_VK_LOCAL_SIZE_X) + gl_LocalInvocationID.x;
+    uint gid = gl_WorkGroupID.x * LSI4_VK_SPEC_LOCAL_SIZE_X + gl_LocalInvocationID.x;
     if (gid >= total_words) {
         return;
     }

@@ -43,7 +43,7 @@
 #include "fp32_u128_epilogue.glsl"
 #endif
 
-layout(local_size_x = LSI4_VK_LOCAL_SIZE_X, local_size_y = 1, local_size_z = 1) in;
+LSI4_VK_DECLARE_LOCAL_SIZE_1D()
 
 #if LSI4_VK_SPLITK_MODE == 0 || LSI4_VK_SPLITK_MODE == 1
 
@@ -66,7 +66,7 @@ layout(push_constant) uniform PushConstants {
 } pc;
 
 void main() {
-    uint gid = gl_WorkGroupID.x * uint(LSI4_VK_LOCAL_SIZE_X) + gl_LocalInvocationID.x;
+    uint gid = gl_WorkGroupID.x * LSI4_VK_SPEC_LOCAL_SIZE_X + gl_LocalInvocationID.x;
     uint total_elems = pc.N * pc.M;
     uint out_dtype = (pc.dtypes_packed >> 8u) & 0xFFu;
     uint bias_dtype = (pc.dtypes_packed >> 16u) & 0xFFu;
@@ -272,7 +272,7 @@ layout(push_constant) uniform PushConstants {
 } pc;
 
 void main() {
-    uint gid = gl_WorkGroupID.x * uint(LSI4_VK_LOCAL_SIZE_X) + gl_LocalInvocationID.x;
+    uint gid = gl_WorkGroupID.x * LSI4_VK_SPEC_LOCAL_SIZE_X + gl_LocalInvocationID.x;
     uint total = pc.M * pc.N;
     bool c_row_maj = (pc.c_is_row_major & 1u) != 0u;
     bool c_is_i32 = (pc.c_is_row_major & 2u) != 0u;

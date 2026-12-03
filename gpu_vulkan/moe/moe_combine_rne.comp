@@ -44,7 +44,7 @@
 #include "splitk_epilogue_common.glsl"
 #include "moe_common.glsl"
 
-layout(local_size_x = LSI4_VK_LOCAL_SIZE_X, local_size_y = 1, local_size_z = 1) in;
+LSI4_VK_DECLARE_LOCAL_SIZE_1D()
 
 layout(set = 0, binding = 0, std430) readonly buffer ExpertIdsBuf { int data[]; } expert_ids_buf;
 layout(set = 0, binding = 1, std430) readonly buffer ExpertWeightsBuf { uint data[]; } expert_weights_buf;
@@ -72,7 +72,7 @@ void main() {
     bool use_i32_torch = torch_stage_rne && (pc.top_k <= 8u)
         && (dt_raw == LSI4_GPU_DTYPE_BF16 || dt_raw == LSI4_GPU_DTYPE_F16);
 
-    uint idx = gl_WorkGroupID.x * uint(LSI4_VK_LOCAL_SIZE_X) + gl_LocalInvocationID.x;
+    uint idx = gl_WorkGroupID.x * LSI4_VK_SPEC_LOCAL_SIZE_X + gl_LocalInvocationID.x;
     uint rm0 = is_f32_out ? idx : (idx * 2u);
     if (rm0 >= pc.out_dim) {
         return;
