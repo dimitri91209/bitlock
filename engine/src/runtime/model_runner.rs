@@ -1178,6 +1178,64 @@ trait BackendRunnerOps: GpuBackboneBackend + Sized {
         cols: u32,
         elem_bytes: u32,
     ) -> Result<(), String>;
+
+    /// Record in-place residual `add2` (`residual_inout += delta`) fused with `RMSNorm` into `out`
+    /// (`1` launch on Vulkan via `backbone_add2_rmsnorm`; `2`-launch fallback on HIP).
+    #[allow(clippy::too_many_arguments)]
+    fn record_add2_rmsnorm(
+        &self,
+        rec: &mut Self::Recorder,
+        residual_inout: BackboneBufSlice,
+        delta: BackboneBufSlice,
+        weight: BackboneBufSlice,
+        out: BackboneBufSlice,
+        n_rows: u32,
+        d_cols: u32,
+        in_dtype: u8,
+        w_dtype: u8,
+        out_dtype: u8,
+        flags: u32,
+        eps: f32,
+        row_stride: u32,
+    ) -> Result<(), String> {
+        let dt_pk4 = (in_dtype as u32)
+            | ((in_dtype as u32) << 8)
+            | ((in_dtype as u32) << 16)
+            | ((in_dtype as u32) << 24);
+        self.record_elem_residual_and_fusion(
+            rec,
+            residual_inout,
+            Some(delta),
+            None,
+            residual_inout,
+            0,
+            n_rows * d_cols,
+            0,
+            0,
+            0,
+            dt_pk4,
+            0,
+            0,
+            0,
+            1.0,
+            1.0,
+        )?;
+        self.record_barrier(rec);
+        self.record_rmsnorm(
+            rec,
+            residual_inout,
+            weight,
+            out,
+            n_rows,
+            d_cols,
+            in_dtype,
+            w_dtype,
+            out_dtype,
+            flags,
+            eps,
+            row_stride,
+        )
+    }
 }
 
 #[derive(Default)]
@@ -3074,6 +3132,39 @@ impl BackendRunnerOps for VulkanBackend {
             &tp,
         )
     }
+
+    fn record_add2_rmsnorm(
+        &self,
+        rec: &mut Self::Recorder,
+        residual_inout: BackboneBufSlice,
+        delta: BackboneBufSlice,
+        weight: BackboneBufSlice,
+        out: BackboneBufSlice,
+        n_rows: u32,
+        d_cols: u32,
+        in_dtype: u8,
+        w_dtype: u8,
+        out_dtype: u8,
+        flags: u32,
+        eps: f32,
+        row_stride: u32,
+    ) -> Result<(), String> {
+        self.record_backbone_add2_rmsnorm(
+            rec,
+            vk_slice_binding(residual_inout),
+            vk_slice_binding(delta),
+            vk_slice_binding(weight),
+            vk_slice_binding(out),
+            n_rows,
+            d_cols,
+            in_dtype,
+            w_dtype,
+            out_dtype,
+            flags,
+            eps,
+            row_stride,
+        )
+    }
 }
 
 // ============================================================================
@@ -4506,13 +4597,13 @@ struct ModelWorkspace<B: GpuBackboneBackend> {
     shared_inter_buf: B::Buffer,
     shared_out_buf: B::Buffer,
     shared_gate_buf: B::Buffer,
-    // Logits scratch (up to 8 rows for zero-flip self-speculative verification)
+    // Logits scratch (up to 16 rows for zero-flip K <= 15 self-speculative verification)
     last_hidden_buf: B::Buffer,
     logits_buf: B::Buffer,
-    // Reusable captured decode graphs (N=1, K=7 self-spec, K=3 tail self-spec)
+    // Reusable captured decode graphs (N=1, K_draft <= 15 self-spec, and K_tail in 2..=14)
     decode_graph: Option<B::Graph>,
     spec_decode_graph: Option<B::Graph>,
-    spec_tail_graph: Option<B::Graph>,
+    spec_tail_graphs: [Option<B::Graph>; 16],
 }
 
 struct ModelRunnerCore<B: BackendRunnerOps> {
@@ -4574,7 +4665,7 @@ fn alloc_workspace<B: GpuBackboneBackend>(
     max_prefill_n: usize,
 ) -> Result<ModelWorkspace<B>, String> {
     let eb = dtype_byte_len(cfg.act_dtype, 1);
-    let n_max = max_prefill_n.max(8);
+    let n_max = max_prefill_n.max(16);
     let h = cfg.hidden_size;
     let q_dim = cfg.num_attention_heads * cfg.head_dim;
     let kv_dim = cfg.num_key_value_heads * cfg.head_dim;
@@ -4599,9 +4690,9 @@ fn alloc_workspace<B: GpuBackboneBackend>(
         v_caches,
         prompt_ids_buf: b.alloc_zero_buf("prompt_ids", (n_max * 4).max(16))?,
         cur_tok_buf: b.alloc_zero_buf("cur_tok", 16)?,
-        spec_tokens_buf: b.alloc_zero_buf("spec_tokens", 64)?,
+        spec_tokens_buf: b.alloc_zero_buf("spec_tokens", 128)?,
         gen_tokens_buf: b.alloc_zero_buf("gen_tokens", (max_seq_len * 4).max(64))?,
-        decode_state_buf: b.alloc_zero_buf("decode_state", 64)?,
+        decode_state_buf: b.alloc_zero_buf("decode_state", 128)?,
         hidden_buf: b.alloc_zero_buf("hidden", (n_max * h * eb).max(16))?,
         norm_buf: b.alloc_zero_buf("norm", (n_max * h * eb).max(16))?,
         q_buf: b.alloc_zero_buf("q", (n_max * q_dim * eb).max(16))?,
@@ -4622,11 +4713,11 @@ fn alloc_workspace<B: GpuBackboneBackend>(
         shared_inter_buf: b.alloc_zero_buf("shared_inter", (n_max * inter * eb).max(16))?,
         shared_out_buf: b.alloc_zero_buf("shared_out", (n_max * h * eb).max(16))?,
         shared_gate_buf: b.alloc_zero_buf("shared_gate", (n_max * eb).max(16))?,
-        last_hidden_buf: b.alloc_zero_buf("last_hidden", (8 * h * eb).max(16))?,
-        logits_buf: b.alloc_zero_buf("logits", (8 * cfg.vocab_size * eb).max(16))?,
+        last_hidden_buf: b.alloc_zero_buf("last_hidden", (16 * h * eb).max(16))?,
+        logits_buf: b.alloc_zero_buf("logits", (16 * cfg.vocab_size * eb).max(16))?,
         decode_graph: None,
         spec_decode_graph: None,
-        spec_tail_graph: None,
+        spec_tail_graphs: std::array::from_fn(|_| None),
     })
 }
 
@@ -5152,12 +5243,12 @@ impl<B: BackendRunnerOps> ModelRunnerCore<B> {
         };
 
         let self_spec_env = std::env::var("LSI4_SELF_SPEC").ok();
-        let default_spec_k = if cfg.hidden_size >= 3072 { 7 } else { 6 };
+        let default_spec_k = 7u32;
         let spec_k_draft = std::env::var("LSI4_SELF_SPEC_K")
             .ok()
             .and_then(|s| s.parse::<u32>().ok())
             .unwrap_or(default_spec_k)
-            .clamp(3, 7);
+            .clamp(3, 15);
         let can_bf16_self_spec = cfg.act_dtype == LSI4_DTYPE_BF16
             && vlm_frontend.is_none()
             && audio_frontend.is_none()
@@ -5270,29 +5361,8 @@ impl<B: BackendRunnerOps> ModelRunnerCore<B> {
         })
     }
 
-    /// Record one complete decoder stack pass (`N >= 1` prefill or `N = 1` decode step) into `rec`
+    /// Record a decoder stack layer slice (`N >= 1` prefill or `N = 1..=16` decode/verify) into `rec`
     /// with `0` host syncs.
-    #[allow(clippy::too_many_arguments)]
-    fn record_decoder_stack(
-        &self,
-        b: &B,
-        ws: &ModelWorkspace<B>,
-        rec: &mut B::Recorder,
-        n_tokens: u32,
-        is_decode_step: bool,
-        pos_override: u32,
-    ) -> Result<(), String> {
-        self.record_decoder_stack_range(
-            b,
-            ws,
-            rec,
-            n_tokens,
-            is_decode_step,
-            pos_override,
-            0..self.layers.len(),
-        )
-    }
-
     #[allow(clippy::too_many_arguments)]
     fn record_decoder_stack_range(
         &self,
@@ -5304,7 +5374,7 @@ impl<B: BackendRunnerOps> ModelRunnerCore<B> {
         pos_override: u32,
         layer_range: std::ops::Range<usize>,
     ) -> Result<(), String> {
-        self.record_decoder_stack_range_ex(
+        let _ = self.record_decoder_stack_range_ex(
             b,
             ws,
             rec,
@@ -5314,7 +5384,9 @@ impl<B: BackendRunnerOps> ModelRunnerCore<B> {
             layer_range,
             false,
             false,
-        )
+            false,
+        )?;
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -5329,7 +5401,8 @@ impl<B: BackendRunnerOps> ModelRunnerCore<B> {
         layer_range: std::ops::Range<usize>,
         causal_from_state_pos: bool,
         draft_plane_a: bool,
-    ) -> Result<(), String> {
+        fuse_final_rmsnorm: bool,
+    ) -> Result<bool, String> {
         let dt = self.cfg.act_dtype;
         let h = self.cfg.hidden_size as u32;
         let n_qh = self.cfg.num_attention_heads as u32;
@@ -5339,6 +5412,8 @@ impl<B: BackendRunnerOps> ModelRunnerCore<B> {
         let max_seq = ws.max_seq_len as u32;
         let attn_scale = 1.0f32 / (hd as f32).sqrt();
         let rms_flags = if self.cfg.rmsnorm_cast_before_weight { 2u32 } else { 0u32 };
+        let can_fuse_add2_rms =
+            !self.cfg.use_parallel_residual && !matches!(self.cfg.arch, ModelArch::GptNeoX);
         let dt_pk4 = (dt as u32)
             | ((dt as u32) << 8)
             | ((dt as u32) << 16)
@@ -5380,46 +5455,55 @@ impl<B: BackendRunnerOps> ModelRunnerCore<B> {
         let inter_s = b.buf_slice(&ws.inter_buf);
         let mlp_out_s = b.buf_slice(&ws.mlp_out_buf);
         let state_s = b.buf_slice(&ws.decode_state_buf);
+        let last_hidden_s = b.buf_slice(&ws.last_hidden_buf);
+
+        let range_end = layer_range.end;
+        let total_layers = self.layers.len();
+        let mut norm_already_computed = false;
+        let mut did_fuse_final_norm = false;
 
         for li in layer_range {
             let layer = &self.layers[li];
             let kc_s = b.buf_slice(&ws.k_caches[li]);
             let vc_s = b.buf_slice(&ws.v_caches[li]);
 
-            // 1. Input norm
-            if matches!(self.cfg.arch, ModelArch::GptNeoX) {
-                b.record_layernorm(
-                    rec,
-                    hidden_s,
-                    b.buf_slice(&layer.input_norm.weight),
-                    layer.input_norm.bias.as_ref().map(|(bb, _)| b.buf_slice(bb)),
-                    norm_s,
-                    n_tokens,
-                    h,
-                    dt,
-                    layer.input_norm.weight_dtype,
-                    dt,
-                    layer.input_norm.bias.as_ref().map(|(_, d)| *d).unwrap_or(0),
-                    self.cfg.norm_eps,
-                    h,
-                )?;
-            } else {
-                b.record_rmsnorm(
-                    rec,
-                    hidden_s,
-                    b.buf_slice(&layer.input_norm.weight),
-                    norm_s,
-                    n_tokens,
-                    h,
-                    dt,
-                    layer.input_norm.weight_dtype,
-                    dt,
-                    rms_flags,
-                    self.cfg.norm_eps,
-                    h,
-                )?;
+            // 1. Input norm (skipped when already fused into layer `li - 1`'s post-MLP residual)
+            if !norm_already_computed {
+                if matches!(self.cfg.arch, ModelArch::GptNeoX) {
+                    b.record_layernorm(
+                        rec,
+                        hidden_s,
+                        b.buf_slice(&layer.input_norm.weight),
+                        layer.input_norm.bias.as_ref().map(|(bb, _)| b.buf_slice(bb)),
+                        norm_s,
+                        n_tokens,
+                        h,
+                        dt,
+                        layer.input_norm.weight_dtype,
+                        dt,
+                        layer.input_norm.bias.as_ref().map(|(_, d)| *d).unwrap_or(0),
+                        self.cfg.norm_eps,
+                        h,
+                    )?;
+                } else {
+                    b.record_rmsnorm(
+                        rec,
+                        hidden_s,
+                        b.buf_slice(&layer.input_norm.weight),
+                        norm_s,
+                        n_tokens,
+                        h,
+                        dt,
+                        layer.input_norm.weight_dtype,
+                        dt,
+                        rms_flags,
+                        self.cfg.norm_eps,
+                        h,
+                    )?;
+                }
+                b.record_barrier(rec);
             }
-            b.record_barrier(rec);
+            norm_already_computed = false;
 
             // 2. Attention QKV + RoPE + StaticCache update + Attention + O-proj
             match &layer.attn {
@@ -5642,6 +5726,23 @@ impl<B: BackendRunnerOps> ModelRunnerCore<B> {
                     h,
                 )?;
                 b.record_barrier(rec);
+            } else if can_fuse_add2_rms {
+                b.record_add2_rmsnorm(
+                    rec,
+                    hidden_s,
+                    proj_s,
+                    b.buf_slice(&layer.post_attn_norm.weight),
+                    mlp_norm_s,
+                    n_tokens,
+                    h,
+                    dt,
+                    layer.post_attn_norm.weight_dtype,
+                    dt,
+                    rms_flags,
+                    self.cfg.norm_eps,
+                    h,
+                )?;
+                b.record_barrier(rec);
             } else {
                 b.record_elem_residual_and_fusion(
                     rec,
@@ -5662,42 +5763,91 @@ impl<B: BackendRunnerOps> ModelRunnerCore<B> {
                     1.0,
                 )?;
                 b.record_barrier(rec);
-                if matches!(self.cfg.arch, ModelArch::GptNeoX) {
-                    b.record_layernorm(
+                b.record_layernorm(
+                    rec,
+                    hidden_s,
+                    b.buf_slice(&layer.post_attn_norm.weight),
+                    layer.post_attn_norm.bias.as_ref().map(|(bb, _)| b.buf_slice(bb)),
+                    mlp_norm_s,
+                    n_tokens,
+                    h,
+                    dt,
+                    layer.post_attn_norm.weight_dtype,
+                    dt,
+                    layer.post_attn_norm.bias.as_ref().map(|(_, d)| *d).unwrap_or(0),
+                    self.cfg.norm_eps,
+                    h,
+                )?;
+                b.record_barrier(rec);
+            }
+
+            // 4. MLP / MoE + Final Layer Residual (fused into next `input_norm` or `final_norm` when eligible)
+            let mut emit_mlp_add2_tail = |rec: &mut B::Recorder| -> Result<(), String> {
+                if can_fuse_add2_rms && li + 1 < range_end {
+                    let next_in_norm = &self.layers[li + 1].input_norm;
+                    b.record_add2_rmsnorm(
                         rec,
                         hidden_s,
-                        b.buf_slice(&layer.post_attn_norm.weight),
-                        layer.post_attn_norm.bias.as_ref().map(|(bb, _)| b.buf_slice(bb)),
-                        mlp_norm_s,
+                        mlp_out_s,
+                        b.buf_slice(&next_in_norm.weight),
+                        norm_s,
                         n_tokens,
                         h,
                         dt,
-                        layer.post_attn_norm.weight_dtype,
-                        dt,
-                        layer.post_attn_norm.bias.as_ref().map(|(_, d)| *d).unwrap_or(0),
-                        self.cfg.norm_eps,
-                        h,
-                    )?;
-                } else {
-                    b.record_rmsnorm(
-                        rec,
-                        hidden_s,
-                        b.buf_slice(&layer.post_attn_norm.weight),
-                        mlp_norm_s,
-                        n_tokens,
-                        h,
-                        dt,
-                        layer.post_attn_norm.weight_dtype,
+                        next_in_norm.weight_dtype,
                         dt,
                         rms_flags,
                         self.cfg.norm_eps,
                         h,
                     )?;
+                    b.record_barrier(rec);
+                    norm_already_computed = true;
+                } else if can_fuse_add2_rms
+                    && fuse_final_rmsnorm
+                    && li + 1 == total_layers
+                    && li + 1 == range_end
+                {
+                    b.record_add2_rmsnorm(
+                        rec,
+                        hidden_s,
+                        mlp_out_s,
+                        b.buf_slice(&self.final_norm.weight),
+                        last_hidden_s,
+                        n_tokens,
+                        h,
+                        dt,
+                        self.final_norm.weight_dtype,
+                        dt,
+                        rms_flags,
+                        self.cfg.norm_eps,
+                        h,
+                    )?;
+                    b.record_barrier(rec);
+                    did_fuse_final_norm = true;
+                } else {
+                    b.record_elem_residual_and_fusion(
+                        rec,
+                        hidden_s,
+                        Some(mlp_out_s),
+                        None,
+                        hidden_s,
+                        0,
+                        n_tokens * h,
+                        0,
+                        0,
+                        0,
+                        dt_pk4,
+                        0,
+                        0,
+                        0,
+                        1.0,
+                        1.0,
+                    )?;
+                    b.record_barrier(rec);
                 }
-                b.record_barrier(rec);
-            }
+                Ok(())
+            };
 
-            // 4. MLP / MoE + Final Layer Residual
             match &layer.mlp {
                 MlpBlock::SwiGlu {
                     gate_proj,
@@ -5724,25 +5874,7 @@ impl<B: BackendRunnerOps> ModelRunnerCore<B> {
                     b.record_barrier(rec);
                     run_lin(rec, down_proj, inter_s, mlp_out_s)?;
                     b.record_barrier(rec);
-                    b.record_elem_residual_and_fusion(
-                        rec,
-                        hidden_s,
-                        Some(mlp_out_s),
-                        None,
-                        hidden_s,
-                        0,
-                        n_tokens * h,
-                        0,
-                        0,
-                        0,
-                        dt_pk4,
-                        0,
-                        0,
-                        0,
-                        1.0,
-                        1.0,
-                    )?;
-                    b.record_barrier(rec);
+                    emit_mlp_add2_tail(rec)?;
                 }
                 MlpBlock::Gelu {
                     up_proj,
@@ -5783,27 +5915,10 @@ impl<B: BackendRunnerOps> ModelRunnerCore<B> {
                             1.0,
                             1.0,
                         )?;
+                        b.record_barrier(rec);
                     } else {
-                        b.record_elem_residual_and_fusion(
-                            rec,
-                            hidden_s,
-                            Some(mlp_out_s),
-                            None,
-                            hidden_s,
-                            0,
-                            n_tokens * h,
-                            0,
-                            0,
-                            0,
-                            dt_pk4,
-                            0,
-                            0,
-                            0,
-                            1.0,
-                            1.0,
-                        )?;
+                        emit_mlp_add2_tail(rec)?;
                     }
-                    b.record_barrier(rec);
                 }
                 MlpBlock::SparseMoe {
                     router_gate,
@@ -5911,30 +6026,12 @@ impl<B: BackendRunnerOps> ModelRunnerCore<B> {
                         )?;
                         b.record_barrier(rec);
                     } else {
-                        b.record_elem_residual_and_fusion(
-                            rec,
-                            hidden_s,
-                            Some(mlp_out_s),
-                            None,
-                            hidden_s,
-                            0,
-                            n_tokens * h,
-                            0,
-                            0,
-                            0,
-                            dt_pk4,
-                            0,
-                            0,
-                            0,
-                            1.0,
-                            1.0,
-                        )?;
-                        b.record_barrier(rec);
+                        emit_mlp_add2_tail(rec)?;
                     }
                 }
             }
         }
-        Ok(())
+        Ok(did_fuse_final_norm)
     }
 
     /// Execute optional deterministic `UniversalVlm` or `UniversalAudio` multimodal prefill frontend
@@ -6401,42 +6498,55 @@ impl<B: BackendRunnerOps> ModelRunnerCore<B> {
             1,
         )?;
         b.record_barrier(rec);
-        self.record_decoder_stack(b, ws, rec, 1, true, 0)?;
+        let fused_final = self.record_decoder_stack_range_ex(
+            b,
+            ws,
+            rec,
+            1,
+            true,
+            0,
+            0..self.layers.len(),
+            false,
+            false,
+            true,
+        )?;
 
-        // Final norm -> lm_head -> GPU argmax_step (updating cur_tok_buf[0], gen_tokens[gen_step], state[0..2])
-        if matches!(self.cfg.arch, ModelArch::GptNeoX) {
-            b.record_layernorm(
-                rec,
-                b.buf_slice(&ws.hidden_buf),
-                b.buf_slice(&self.final_norm.weight),
-                self.final_norm.bias.as_ref().map(|(bb, _)| b.buf_slice(bb)),
-                b.buf_slice(&ws.last_hidden_buf),
-                1,
-                h,
-                dt,
-                self.final_norm.weight_dtype,
-                dt,
-                self.final_norm.bias.as_ref().map(|(_, d)| *d).unwrap_or(0),
-                self.cfg.norm_eps,
-                h,
-            )?;
-        } else {
-            b.record_rmsnorm(
-                rec,
-                b.buf_slice(&ws.hidden_buf),
-                b.buf_slice(&self.final_norm.weight),
-                b.buf_slice(&ws.last_hidden_buf),
-                1,
-                h,
-                dt,
-                self.final_norm.weight_dtype,
-                dt,
-                rms_flags,
-                self.cfg.norm_eps,
-                h,
-            )?;
+        // Final norm (when not already fused into last layer post-MLP residual) -> lm_head -> GPU argmax_step
+        if !fused_final {
+            if matches!(self.cfg.arch, ModelArch::GptNeoX) {
+                b.record_layernorm(
+                    rec,
+                    b.buf_slice(&ws.hidden_buf),
+                    b.buf_slice(&self.final_norm.weight),
+                    self.final_norm.bias.as_ref().map(|(bb, _)| b.buf_slice(bb)),
+                    b.buf_slice(&ws.last_hidden_buf),
+                    1,
+                    h,
+                    dt,
+                    self.final_norm.weight_dtype,
+                    dt,
+                    self.final_norm.bias.as_ref().map(|(_, d)| *d).unwrap_or(0),
+                    self.cfg.norm_eps,
+                    h,
+                )?;
+            } else {
+                b.record_rmsnorm(
+                    rec,
+                    b.buf_slice(&ws.hidden_buf),
+                    b.buf_slice(&self.final_norm.weight),
+                    b.buf_slice(&ws.last_hidden_buf),
+                    1,
+                    h,
+                    dt,
+                    self.final_norm.weight_dtype,
+                    dt,
+                    rms_flags,
+                    self.cfg.norm_eps,
+                    h,
+                )?;
+            }
+            b.record_barrier(rec);
         }
-        b.record_barrier(rec);
         b.record_linear(
             &self.rt,
             rec,
@@ -6696,7 +6806,7 @@ impl<B: BackendRunnerOps> ModelRunnerCore<B> {
                 1,
             )?;
             b.record_barrier(rec);
-            self.record_decoder_stack_range_ex(
+            let fused_final_a = self.record_decoder_stack_range_ex(
                 b,
                 ws,
                 rec,
@@ -6706,40 +6816,43 @@ impl<B: BackendRunnerOps> ModelRunnerCore<B> {
                 0..self.layers.len(),
                 false,
                 true,
+                true,
             )?;
-            if matches!(self.cfg.arch, ModelArch::GptNeoX) {
-                b.record_layernorm(
-                    rec,
-                    b.buf_slice(&ws.hidden_buf),
-                    b.buf_slice(&self.final_norm.weight),
-                    self.final_norm.bias.as_ref().map(|(bb, _)| b.buf_slice(bb)),
-                    b.buf_slice(&ws.last_hidden_buf),
-                    1,
-                    h,
-                    dt,
-                    self.final_norm.weight_dtype,
-                    dt,
-                    self.final_norm.bias.as_ref().map(|(_, d)| *d).unwrap_or(0),
-                    self.cfg.norm_eps,
-                    h,
-                )?;
-            } else {
-                b.record_rmsnorm(
-                    rec,
-                    b.buf_slice(&ws.hidden_buf),
-                    b.buf_slice(&self.final_norm.weight),
-                    b.buf_slice(&ws.last_hidden_buf),
-                    1,
-                    h,
-                    dt,
-                    self.final_norm.weight_dtype,
-                    dt,
-                    rms_flags,
-                    self.cfg.norm_eps,
-                    h,
-                )?;
+            if !fused_final_a {
+                if matches!(self.cfg.arch, ModelArch::GptNeoX) {
+                    b.record_layernorm(
+                        rec,
+                        b.buf_slice(&ws.hidden_buf),
+                        b.buf_slice(&self.final_norm.weight),
+                        self.final_norm.bias.as_ref().map(|(bb, _)| b.buf_slice(bb)),
+                        b.buf_slice(&ws.last_hidden_buf),
+                        1,
+                        h,
+                        dt,
+                        self.final_norm.weight_dtype,
+                        dt,
+                        self.final_norm.bias.as_ref().map(|(_, d)| *d).unwrap_or(0),
+                        self.cfg.norm_eps,
+                        h,
+                    )?;
+                } else {
+                    b.record_rmsnorm(
+                        rec,
+                        b.buf_slice(&ws.hidden_buf),
+                        b.buf_slice(&self.final_norm.weight),
+                        b.buf_slice(&ws.last_hidden_buf),
+                        1,
+                        h,
+                        dt,
+                        self.final_norm.weight_dtype,
+                        dt,
+                        rms_flags,
+                        self.cfg.norm_eps,
+                        h,
+                    )?;
+                }
+                b.record_barrier(rec);
             }
-            b.record_barrier(rec);
             b.record_linear_draft(
                 &self.rt,
                 rec,
@@ -6783,7 +6896,7 @@ impl<B: BackendRunnerOps> ModelRunnerCore<B> {
             n_ver,
         )?;
         b.record_barrier(rec);
-        self.record_decoder_stack_range_ex(
+        let fused_final_b = self.record_decoder_stack_range_ex(
             b,
             ws,
             rec,
@@ -6793,40 +6906,43 @@ impl<B: BackendRunnerOps> ModelRunnerCore<B> {
             0..self.layers.len(),
             true,
             false,
+            true,
         )?;
-        if matches!(self.cfg.arch, ModelArch::GptNeoX) {
-            b.record_layernorm(
-                rec,
-                b.buf_slice(&ws.hidden_buf),
-                b.buf_slice(&self.final_norm.weight),
-                self.final_norm.bias.as_ref().map(|(bb, _)| b.buf_slice(bb)),
-                b.buf_slice(&ws.last_hidden_buf),
-                n_ver,
-                h,
-                dt,
-                self.final_norm.weight_dtype,
-                dt,
-                self.final_norm.bias.as_ref().map(|(_, d)| *d).unwrap_or(0),
-                self.cfg.norm_eps,
-                h,
-            )?;
-        } else {
-            b.record_rmsnorm(
-                rec,
-                b.buf_slice(&ws.hidden_buf),
-                b.buf_slice(&self.final_norm.weight),
-                b.buf_slice(&ws.last_hidden_buf),
-                n_ver,
-                h,
-                dt,
-                self.final_norm.weight_dtype,
-                dt,
-                rms_flags,
-                self.cfg.norm_eps,
-                h,
-            )?;
+        if !fused_final_b {
+            if matches!(self.cfg.arch, ModelArch::GptNeoX) {
+                b.record_layernorm(
+                    rec,
+                    b.buf_slice(&ws.hidden_buf),
+                    b.buf_slice(&self.final_norm.weight),
+                    self.final_norm.bias.as_ref().map(|(bb, _)| b.buf_slice(bb)),
+                    b.buf_slice(&ws.last_hidden_buf),
+                    n_ver,
+                    h,
+                    dt,
+                    self.final_norm.weight_dtype,
+                    dt,
+                    self.final_norm.bias.as_ref().map(|(_, d)| *d).unwrap_or(0),
+                    self.cfg.norm_eps,
+                    h,
+                )?;
+            } else {
+                b.record_rmsnorm(
+                    rec,
+                    b.buf_slice(&ws.hidden_buf),
+                    b.buf_slice(&self.final_norm.weight),
+                    b.buf_slice(&ws.last_hidden_buf),
+                    n_ver,
+                    h,
+                    dt,
+                    self.final_norm.weight_dtype,
+                    dt,
+                    rms_flags,
+                    self.cfg.norm_eps,
+                    h,
+                )?;
+            }
+            b.record_barrier(rec);
         }
-        b.record_barrier(rec);
         b.record_linear(
             &self.rt,
             rec,
@@ -6857,6 +6973,45 @@ impl<B: BackendRunnerOps> ModelRunnerCore<B> {
         Ok(())
     }
 
+    fn capture_spec_cycle_graph_restoring_state(
+        &self,
+        b: &B,
+        ws: &ModelWorkspace<B>,
+        k_draft: u32,
+        max_gen_tokens: u32,
+    ) -> Result<B::Graph, String> {
+        let saved_state_bytes = read_buf_vec(b, &ws.decode_state_buf, 0, 128)?;
+        let saved_tok_bytes = read_buf_vec(b, &ws.cur_tok_buf, 0, 4)?;
+        let saved_gen_step = read_u32_le(&saved_state_bytes, 1) as usize;
+        let gen_off = (saved_gen_step * 4) as u64;
+        let gen_save_len = ws
+            .max_seq_len
+            .saturating_sub(saved_gen_step)
+            .min(20)
+            * 4;
+        let saved_gen_bytes = if gen_save_len > 0 {
+            read_buf_vec(b, &ws.gen_tokens_buf, gen_off, gen_save_len)?
+        } else {
+            Vec::new()
+        };
+        {
+            let mut rec = b.begin_eager()?;
+            self.record_spec_decode_cycle(b, ws, &mut rec, k_draft, max_gen_tokens)?;
+            b.submit_eager_and_wait(rec)?;
+        }
+        b.write_buf(&ws.decode_state_buf, 0, &saved_state_bytes)?;
+        b.write_buf(&ws.cur_tok_buf, 0, &saved_tok_bytes)?;
+        if !saved_gen_bytes.is_empty() {
+            b.write_buf(&ws.gen_tokens_buf, gen_off, &saved_gen_bytes)?;
+        }
+        let mut rec = b.begin_graph_capture()?;
+        if let Err(e) = self.record_spec_decode_cycle(b, ws, &mut rec, k_draft, max_gen_tokens) {
+            let _ = b.end_graph_capture(rec);
+            return Err(e);
+        }
+        b.end_graph_capture(rec)
+    }
+
     fn ensure_spec_decode_graphs(
         &self,
         b: &B,
@@ -6864,61 +7019,33 @@ impl<B: BackendRunnerOps> ModelRunnerCore<B> {
         max_gen_tokens: u32,
     ) -> Result<(), String> {
         self.ensure_decode_graph(b, ws, max_gen_tokens)?;
-        if ws.spec_decode_graph.is_some() && ws.spec_tail_graph.is_some() {
+        let k_rem63 = (63 % (self.spec_k_draft + 1)).saturating_sub(1);
+        let need_rem63 = k_rem63 >= 2
+            && (k_rem63 as usize) < ws.spec_tail_graphs.len()
+            && ws.spec_tail_graphs[k_rem63 as usize].is_none();
+        if ws.spec_decode_graph.is_some()
+            && ws.spec_tail_graphs[2].is_some()
+            && !need_rem63
+        {
             return Ok(());
         }
-        let saved_state_bytes = read_buf_vec(b, &ws.decode_state_buf, 0, 64)?;
-        let saved_tok_bytes = read_buf_vec(b, &ws.cur_tok_buf, 0, 4)?;
-        let saved_gen_step = read_u32_le(&saved_state_bytes, 1) as usize;
-        let gen_off = (saved_gen_step * 4) as u64;
-        let gen_save_len = ws
-            .max_seq_len
-            .saturating_sub(saved_gen_step)
-            .min(12)
-            * 4;
-        let saved_gen_bytes = if gen_save_len > 0 {
-            read_buf_vec(b, &ws.gen_tokens_buf, gen_off, gen_save_len)?
-        } else {
-            Vec::new()
-        };
-
         if ws.spec_decode_graph.is_none() {
-            {
-                let mut rec = b.begin_eager()?;
-                self.record_spec_decode_cycle(b, ws, &mut rec, self.spec_k_draft, max_gen_tokens)?;
-                b.submit_eager_and_wait(rec)?;
-            }
-            b.write_buf(&ws.decode_state_buf, 0, &saved_state_bytes)?;
-            b.write_buf(&ws.cur_tok_buf, 0, &saved_tok_bytes)?;
-            if !saved_gen_bytes.is_empty() {
-                b.write_buf(&ws.gen_tokens_buf, gen_off, &saved_gen_bytes)?;
-            }
-            let mut rec = b.begin_graph_capture()?;
-            if let Err(e) =
-                self.record_spec_decode_cycle(b, ws, &mut rec, self.spec_k_draft, max_gen_tokens)
-            {
-                let _ = b.end_graph_capture(rec);
-                return Err(e);
-            }
-            ws.spec_decode_graph = Some(b.end_graph_capture(rec)?);
+            let g = self.capture_spec_cycle_graph_restoring_state(
+                b,
+                ws,
+                self.spec_k_draft,
+                max_gen_tokens,
+            )?;
+            ws.spec_decode_graph = Some(g);
         }
-        if ws.spec_tail_graph.is_none() {
-            {
-                let mut rec = b.begin_eager()?;
-                self.record_spec_decode_cycle(b, ws, &mut rec, 2, max_gen_tokens)?;
-                b.submit_eager_and_wait(rec)?;
-            }
-            b.write_buf(&ws.decode_state_buf, 0, &saved_state_bytes)?;
-            b.write_buf(&ws.cur_tok_buf, 0, &saved_tok_bytes)?;
-            if !saved_gen_bytes.is_empty() {
-                b.write_buf(&ws.gen_tokens_buf, gen_off, &saved_gen_bytes)?;
-            }
-            let mut rec = b.begin_graph_capture()?;
-            if let Err(e) = self.record_spec_decode_cycle(b, ws, &mut rec, 2, max_gen_tokens) {
-                let _ = b.end_graph_capture(rec);
-                return Err(e);
-            }
-            ws.spec_tail_graph = Some(b.end_graph_capture(rec)?);
+        if ws.spec_tail_graphs[2].is_none() {
+            let g = self.capture_spec_cycle_graph_restoring_state(b, ws, 2, max_gen_tokens)?;
+            ws.spec_tail_graphs[2] = Some(g);
+        }
+        if need_rem63 && ws.spec_tail_graphs[k_rem63 as usize].is_none() {
+            let g =
+                self.capture_spec_cycle_graph_restoring_state(b, ws, k_rem63, max_gen_tokens)?;
+            ws.spec_tail_graphs[k_rem63 as usize] = Some(g);
         }
         Ok(())
     }
@@ -6926,7 +7053,7 @@ impl<B: BackendRunnerOps> ModelRunnerCore<B> {
     fn run_spec_decode_until(
         &self,
         b: &B,
-        ws: &ModelWorkspace<B>,
+        ws: &mut ModelWorkspace<B>,
         start_gen: u32,
         target_gen: u32,
         max_gen_tokens: u32,
@@ -6937,6 +7064,7 @@ impl<B: BackendRunnerOps> ModelRunnerCore<B> {
             std::env::var("LSI4_PRINT_SPEC_STATS").ok().as_deref() == Some("1");
         let mut total_main_cycles = 0u32;
         let mut total_tail_cycles = 0u32;
+        let mut total_tail_draft_steps = 0u32;
         let mut total_n1_steps = 0u32;
         let mut cur_gen = start_gen;
         while cur_gen < target_gen {
@@ -6970,15 +7098,27 @@ impl<B: BackendRunnerOps> ModelRunnerCore<B> {
                 }
                 cur_gen = next_gen;
             } else if rem >= 3 {
+                let k_tail = (rem - 1).min(self.spec_k_draft);
                 if use_graph {
-                    let g = ws.spec_tail_graph.as_ref().unwrap();
+                    let tail_idx = k_tail as usize;
+                    if ws.spec_tail_graphs[tail_idx].is_none() {
+                        let g = self.capture_spec_cycle_graph_restoring_state(
+                            b,
+                            ws,
+                            k_tail,
+                            max_gen_tokens,
+                        )?;
+                        ws.spec_tail_graphs[tail_idx] = Some(g);
+                    }
+                    let g = ws.spec_tail_graphs[tail_idx].as_ref().unwrap();
                     b.replay_graph_steps(g, 1)?;
                 } else {
                     let mut rec = b.begin_eager()?;
-                    self.record_spec_decode_cycle(b, ws, &mut rec, 2, max_gen_tokens)?;
+                    self.record_spec_decode_cycle(b, ws, &mut rec, k_tail, max_gen_tokens)?;
                     b.submit_eager_and_wait(rec)?;
                 }
                 total_tail_cycles += 1;
+                total_tail_draft_steps += k_tail;
                 let st = read_buf_vec(b, &ws.decode_state_buf, 0, 8)?;
                 let next_gen = read_u32_le(&st, 1);
                 if next_gen <= cur_gen {
@@ -7006,7 +7146,8 @@ impl<B: BackendRunnerOps> ModelRunnerCore<B> {
         if print_stats {
             let emitted = cur_gen.saturating_sub(start_gen);
             let plane_b_loads = total_main_cycles + total_tail_cycles + total_n1_steps;
-            let draft_steps = total_main_cycles * self.spec_k_draft + total_tail_cycles * 2;
+            let draft_steps =
+                total_main_cycles * self.spec_k_draft + total_tail_draft_steps;
             let avg_per_cyc = if plane_b_loads > 0 {
                 (emitted as f64) / (plane_b_loads as f64)
             } else {
@@ -7044,7 +7185,7 @@ impl<B: BackendRunnerOps> ModelRunnerCore<B> {
             });
         }
         let mut ws = self.ws.lock().unwrap();
-        let spec_needed_seq = prompt_ids.len() + (max_new_tokens as usize) + 12;
+        let spec_needed_seq = prompt_ids.len() + (max_new_tokens as usize) + 20;
         if self.can_bf16_self_spec && spec_needed_seq > ws.max_seq_len {
             let new_max_seq = (spec_needed_seq + 8).max(ws.max_seq_len);
             *ws = alloc_workspace(b, &self.cfg, new_max_seq, ws.max_prefill_n)?;
@@ -7068,7 +7209,7 @@ impl<B: BackendRunnerOps> ModelRunnerCore<B> {
                 if use_graph {
                     self.ensure_spec_decode_graphs(b, &mut ws, max_gen)?;
                 }
-                self.run_spec_decode_until(b, &ws, 1, max_new_tokens, max_gen, use_graph)?;
+                self.run_spec_decode_until(b, &mut ws, 1, max_new_tokens, max_gen, use_graph)?;
             } else if use_graph {
                 self.ensure_decode_graph(b, &mut ws, max_gen)?;
                 let g = ws.decode_graph.as_ref().unwrap();
@@ -7109,10 +7250,10 @@ impl<B: BackendRunnerOps> ModelRunnerCore<B> {
         let mut ws = self.ws.lock().unwrap();
         let p_len = prompt_ids.len() as u32;
         let use_self_spec = self.can_bf16_self_spec && steps >= 3;
-        let pad_seq = if use_self_spec { 14u32 } else { 2u32 };
+        let pad_seq = if use_self_spec { 20u32 } else { 2u32 };
         if (p_len + steps + pad_seq) as usize > ws.max_seq_len {
             if use_self_spec {
-                let new_max_seq = (p_len + steps + 16) as usize;
+                let new_max_seq = (p_len + steps + 24) as usize;
                 *ws = alloc_workspace(b, &self.cfg, new_max_seq, ws.max_prefill_n)?;
             } else {
                 return Err(format!(
@@ -7123,7 +7264,7 @@ impl<B: BackendRunnerOps> ModelRunnerCore<B> {
         }
         let max_gen = ws.max_seq_len as u32;
         let _ = self.run_prefill(b, &mut ws, prompt_ids, max_gen)?;
-        let saved_state_bytes = read_buf_vec(b, &ws.decode_state_buf, 0, 64)?;
+        let saved_state_bytes = read_buf_vec(b, &ws.decode_state_buf, 0, 128)?;
         let saved_tok_bytes = read_buf_vec(b, &ws.cur_tok_buf, 0, 4)?;
         let start_gen = read_u32_le(&saved_state_bytes, 1);
         let target_gen = start_gen + steps;
@@ -7143,7 +7284,7 @@ impl<B: BackendRunnerOps> ModelRunnerCore<B> {
             b.write_buf(&ws.decode_state_buf, 0, &saved_state_bytes)?;
             b.write_buf(&ws.cur_tok_buf, 0, &saved_tok_bytes)?;
             if use_self_spec {
-                self.run_spec_decode_until(b, &ws, start_gen, target_gen, max_gen, use_graph)?;
+                self.run_spec_decode_until(b, &mut ws, start_gen, target_gen, max_gen, use_graph)?;
             } else if use_graph {
                 let g = ws.decode_graph.as_ref().unwrap();
                 b.replay_graph_steps(g, steps)?;
@@ -7171,7 +7312,7 @@ impl<B: BackendRunnerOps> ModelRunnerCore<B> {
             b.write_buf(&ws.cur_tok_buf, 0, &saved_tok_bytes)?;
             let t0 = Instant::now();
             if use_self_spec {
-                self.run_spec_decode_until(b, &ws, start_gen, target_gen, max_gen, use_graph)?;
+                self.run_spec_decode_until(b, &mut ws, start_gen, target_gen, max_gen, use_graph)?;
             } else if use_graph {
                 let g = ws.decode_graph.as_ref().unwrap();
                 b.replay_graph_steps(g, steps)?;
@@ -7333,8 +7474,8 @@ impl Lsi4ModelRunner {
 mod tests {
     use super::*;
 
-    fn run_backbone_10kernel_parity_on<B: GpuBackboneBackend>(b: &B, label: &str) {
-        // 1. RMSNorm (`F32` exact check)
+    fn run_backbone_10kernel_parity_on<B: BackendRunnerOps>(b: &B, label: &str) {
+        // 1. RMSNorm (`F32` exact check) + Fused `add2 + rmsnorm` (`BF16` 0-ULP check)
         let n_rows = 2u32;
         let d_cols = 64u32;
         let x: Vec<f32> = (0..(n_rows * d_cols))
@@ -7378,6 +7519,106 @@ mod tests {
             }
         }
         assert!(max_err < 1e-5, "{} rmsnorm max_err={}", label, max_err);
+
+        // 1b. Fused `add2 + rmsnorm` (`BF16` 0-ULP bit-for-bit parity vs standalone `add2` + `rmsnorm`)
+        {
+            let res_bf16: Vec<u16> = x
+                .iter()
+                .map(|&v| f32_to_bf16_bits_rne_nan_safe(v))
+                .collect();
+            let del_bf16: Vec<u16> = (0..(n_rows * d_cols))
+                .map(|i| f32_to_bf16_bits_rne_nan_safe(((i as f32) * 0.21 - 0.7) * 0.35))
+                .collect();
+            let w_bf16: Vec<u16> = w
+                .iter()
+                .map(|&v| f32_to_bf16_bits_rne_nan_safe(v))
+                .collect();
+            let b_res_ref = b
+                .alloc_zero_buf("t_a2r_res_ref", res_bf16.len() * 2)
+                .unwrap();
+            let b_res_fus = b
+                .alloc_zero_buf("t_a2r_res_fus", res_bf16.len() * 2)
+                .unwrap();
+            b.write_buf(&b_res_ref, 0, bytemuck::cast_slice(&res_bf16))
+                .unwrap();
+            b.write_buf(&b_res_fus, 0, bytemuck::cast_slice(&res_bf16))
+                .unwrap();
+            let b_del = b
+                .upload_bytes_buf("t_a2r_del", bytemuck::cast_slice(&del_bf16))
+                .unwrap();
+            let b_wb = b
+                .upload_bytes_buf("t_a2r_w", bytemuck::cast_slice(&w_bf16))
+                .unwrap();
+            let b_out_ref = b
+                .alloc_zero_buf("t_a2r_out_ref", res_bf16.len() * 2)
+                .unwrap();
+            let b_out_fus = b
+                .alloc_zero_buf("t_a2r_out_fus", res_bf16.len() * 2)
+                .unwrap();
+            let dt_bf16_pk4 = (LSI4_DTYPE_BF16 as u32)
+                | ((LSI4_DTYPE_BF16 as u32) << 8)
+                | ((LSI4_DTYPE_BF16 as u32) << 16)
+                | ((LSI4_DTYPE_BF16 as u32) << 24);
+            let mut rec = b.begin_eager().unwrap();
+            b.record_elem_residual_and_fusion(
+                &mut rec,
+                b.buf_slice(&b_res_ref),
+                Some(b.buf_slice(&b_del)),
+                None,
+                b.buf_slice(&b_res_ref),
+                0,
+                n_rows * d_cols,
+                0,
+                0,
+                0,
+                dt_bf16_pk4,
+                0,
+                0,
+                0,
+                1.0,
+                1.0,
+            )
+            .unwrap();
+            b.record_barrier(&mut rec);
+            b.record_rmsnorm(
+                &mut rec,
+                b.buf_slice(&b_res_ref),
+                b.buf_slice(&b_wb),
+                b.buf_slice(&b_out_ref),
+                n_rows,
+                d_cols,
+                LSI4_DTYPE_BF16,
+                LSI4_DTYPE_BF16,
+                LSI4_DTYPE_BF16,
+                0,
+                1e-6,
+                d_cols,
+            )
+            .unwrap();
+            b.record_add2_rmsnorm(
+                &mut rec,
+                b.buf_slice(&b_res_fus),
+                b.buf_slice(&b_del),
+                b.buf_slice(&b_wb),
+                b.buf_slice(&b_out_fus),
+                n_rows,
+                d_cols,
+                LSI4_DTYPE_BF16,
+                LSI4_DTYPE_BF16,
+                LSI4_DTYPE_BF16,
+                0,
+                1e-6,
+                d_cols,
+            )
+            .unwrap();
+            b.submit_eager_and_wait(rec).unwrap();
+            let ref_res_b = read_buf_vec(b, &b_res_ref, 0, res_bf16.len() * 2).unwrap();
+            let fus_res_b = read_buf_vec(b, &b_res_fus, 0, res_bf16.len() * 2).unwrap();
+            let ref_out_b = read_buf_vec(b, &b_out_ref, 0, res_bf16.len() * 2).unwrap();
+            let fus_out_b = read_buf_vec(b, &b_out_fus, 0, res_bf16.len() * 2).unwrap();
+            assert_eq!(fus_res_b, ref_res_b, "{} add2_rmsnorm residual 0-ULP mismatch", label);
+            assert_eq!(fus_out_b, ref_out_b, "{} add2_rmsnorm output 0-ULP mismatch", label);
+        }
 
         // 2. LayerNorm (`F32` with bias)
         let bias: Vec<f32> = (0..d_cols).map(|i| (i as f32) * 0.01 - 0.3).collect();

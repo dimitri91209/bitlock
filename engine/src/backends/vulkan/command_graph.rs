@@ -379,20 +379,6 @@ impl Drop for VulkanTimestampQueryPool {
 /// `BFP24` activation slice in `bf16_peel_slice_scratch` across back-to-back sibling projections.
 pub type PeelSliceCacheKey = (usize, usize, u64, u32, u32, u32);
 
-/// Deferred Stage 3 (`bf16_int_peel_patch_epilogue`) dispatch queued behind sibling Stage 2
-/// (`gemv_bf16_int_peel_dense`) dispatches sharing a `PeelSliceCacheKey` (`q/k/v` and `gate/up`),
-/// allowing all sibling Stage 2 dispatches to co-execute without inter-projection barriers and all
-/// sibling Stage 3 dispatches to co-execute after a single `dense -> patch` barrier.
-#[derive(Clone)]
-pub struct PendingPeelPatch {
-    pub pipeline: Arc<VulkanComputePipeline>,
-    pub bindings: [(VkBuffer, u64, u64); 7],
-    pub push_bytes: [u8; 36],
-    pub prealloc_set: Option<VkDescriptorSet>,
-    pub gx: u32,
-    pub gy: u32,
-}
-
 pub struct VulkanCommandGraph {
     device: Arc<VkDeviceTable>,
     command_pool: VkCommandPool,
@@ -401,12 +387,7 @@ pub struct VulkanCommandGraph {
     recorded_dispatches: u32,
     recorded_fill_buffers: u32,
     peel_slice_cache: Option<PeelSliceCacheKey>,
-    peel_pending_patches: [Option<PendingPeelPatch>; 4],
-    peel_pending_count: usize,
-    peel_patch_in_flight: bool,
-    peel_acc_buf_handle: usize,
-    peel_acc_ring_slot: u8,
-    peel_acc_ring_in_flight: u8,
+    peel_slice_in_use: bool,
 }
 
 unsafe impl Send for VulkanCommandGraph {}
@@ -467,12 +448,7 @@ impl VulkanCommandGraph {
             recorded_dispatches: 0,
             recorded_fill_buffers: 0,
             peel_slice_cache: None,
-            peel_pending_patches: [None, None, None, None],
-            peel_pending_count: 0,
-            peel_patch_in_flight: false,
-            peel_acc_buf_handle: 0,
-            peel_acc_ring_slot: 0,
-            peel_acc_ring_in_flight: 0,
+            peel_slice_in_use: false,
         })
     }
 
@@ -519,12 +495,7 @@ impl VulkanCommandGraph {
         self.recorded_dispatches = 0;
         self.recorded_fill_buffers = 0;
         self.peel_slice_cache = None;
-        self.peel_pending_patches = [None, None, None, None];
-        self.peel_pending_count = 0;
-        self.peel_patch_in_flight = false;
-        self.peel_acc_buf_handle = 0;
-        self.peel_acc_ring_slot = 0;
-        self.peel_acc_ring_in_flight = 0;
+        self.peel_slice_in_use = false;
 
         let begin_info = VkCommandBufferBeginInfo {
             s_type: VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
@@ -540,7 +511,6 @@ impl VulkanCommandGraph {
 
     /// Finish recording the command buffer.
     pub fn end(&mut self) -> Result<(), String> {
-        self.flush_pending_peel_patches();
         vk_check(
             unsafe { (self.device.end_command_buffer)(self.command_buffer) },
             "vkEndCommandBuffer",
@@ -559,7 +529,6 @@ impl VulkanCommandGraph {
         if size == 0 {
             return;
         }
-        self.flush_pending_peel_patches();
         let region = VkBufferCopy {
             src_offset,
             dst_offset,
@@ -581,7 +550,6 @@ impl VulkanCommandGraph {
         if regions.is_empty() {
             return;
         }
-        self.flush_pending_peel_patches();
         unsafe {
             (self.device.cmd_copy_buffer)(
                 self.command_buffer,
@@ -598,7 +566,6 @@ impl VulkanCommandGraph {
         if size == 0 {
             return;
         }
-        self.flush_pending_peel_patches();
         self.recorded_fill_buffers = self.recorded_fill_buffers.saturating_add(1);
         unsafe {
             (self.device.cmd_fill_buffer)(self.command_buffer, dst, offset, size, data);
@@ -638,18 +605,15 @@ impl VulkanCommandGraph {
     }
 
     /// Record a tight compute-shader write -> compute-shader read/write dependency barrier,
-    /// flushing any batched `subfmt 31` sibling `patch_epilogue` dispatches first, then invalidating
-    /// the cached activation slice and resetting scratch in-flight state.
+    /// invalidating the cached `subfmt 31` activation slice and resetting slice in-use state.
     pub fn cmd_barrier_compute_rw(&mut self) {
-        self.flush_pending_peel_patches();
         self.peel_slice_cache = None;
-        self.peel_patch_in_flight = false;
-        self.peel_acc_ring_in_flight = 0;
+        self.peel_slice_in_use = false;
         self.cmd_barrier_compute_rw_keep_peel_slice();
     }
 
-    /// Record an internal `subfmt 31` (`slice -> dense` or `dense -> patch`) compute barrier while
-    /// preserving the cached `bf16_int_peel_act_slice` key across back-to-back sibling projections.
+    /// Record an internal `subfmt 31` (`act_slice -> dense`) compute barrier while preserving the
+    /// cached `bf16_int_peel_act_slice` key across back-to-back sibling projections (`q/k/v` and `gate/up`).
     pub fn cmd_barrier_compute_rw_keep_peel_slice(&mut self) {
         self.cmd_memory_barrier2(
             VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
@@ -670,146 +634,26 @@ impl VulkanCommandGraph {
     }
 
     #[inline]
-    pub fn peel_pending_count(&self) -> usize {
-        self.peel_pending_count
+    pub fn peel_slice_in_use(&self) -> bool {
+        self.peel_slice_in_use
     }
 
     #[inline]
-    pub fn has_pending_peel_out_conflict(
-        &self,
-        b_x: (VkBuffer, u64, u64),
-        b_out: (VkBuffer, u64, u64),
-    ) -> bool {
-        for i in 0..self.peel_pending_count {
-            if let Some(ref p) = self.peel_pending_patches[i] {
-                let p_out = p.bindings[6];
-                if p_out.0 == b_out.0 || p_out.0 == b_x.0 {
-                    return true;
-                }
-            }
-        }
-        false
+    pub fn mark_peel_slice_in_use(&mut self) {
+        self.peel_slice_in_use = true;
     }
 
     #[inline]
     pub fn invalidate_peel_slice_if_buf(&mut self, buf_handle: usize) {
         if self.peel_slice_cache.is_some_and(|k| k.0 == buf_handle) {
-            self.flush_pending_peel_patches();
             self.peel_slice_cache = None;
         }
     }
 
-    #[inline]
-    pub fn flush_peel_scratch_if_in_flight(&mut self) {
-        self.flush_pending_peel_patches();
-        if self.peel_patch_in_flight {
-            self.cmd_barrier_compute_rw();
-        }
-    }
-
-    /// Flush all queued sibling Stage 3 (`bf16_int_peel_patch_epilogue`) dispatches behind a single
-    /// `dense -> patch` compute barrier with zero inter-projection barriers between siblings.
-    pub fn flush_pending_peel_patches(&mut self) {
-        if self.peel_pending_count == 0 {
-            return;
-        }
-        self.cmd_barrier_compute_rw_keep_peel_slice();
-        let n = self.peel_pending_count;
-        self.peel_pending_count = 0;
-        for i in 0..n {
-            if let Some(p) = self.peel_pending_patches[i].take() {
-                self.emit_prevalidated_dispatch(
-                    &p.pipeline,
-                    &p.bindings,
-                    p.prealloc_set,
-                    &p.push_bytes,
-                    p.gx,
-                    p.gy,
-                    1,
-                );
-            }
-        }
-        self.peel_patch_in_flight = true;
-    }
-
-    /// Enqueue a Stage 3 (`bf16_int_peel_patch_epilogue`) dispatch to execute in a barrier-free
-    /// sibling batch once all back-to-back Stage 2 (`dense`) projections sharing `PeelSliceCacheKey`
-    /// have been issued.
-    pub fn enqueue_peel_patch(
-        &mut self,
-        pipeline: Arc<VulkanComputePipeline>,
-        bindings: [(VkBuffer, u64, u64); 7],
-        push_bytes: [u8; 36],
-        gx: u32,
-        gy: u32,
-    ) -> Result<(), String> {
-        if pipeline.storage_binding_count != 7 {
-            return Err(format!(
-                "descriptor binding count mismatch: passed 7, pipeline expects {}",
-                pipeline.storage_binding_count
-            ));
-        }
-        if pipeline.push_constant_bytes != 36 {
-            return Err(format!(
-                "push_constant byte size mismatch: passed 36, pipeline expects {}",
-                pipeline.push_constant_bytes
-            ));
-        }
-        let prealloc_set = if pipeline.uses_push_descriptors {
-            if self.device.cmd_push_descriptor_set_khr.is_none() {
-                return Err("pipeline requires VK_KHR_push_descriptor but fn is missing".to_string());
-            }
-            None
-        } else {
-            let ring = self
-                .fallback_desc_ring
-                .as_ref()
-                .ok_or_else(|| "descriptor ring unavailable for non-push-descriptor pipeline".to_string())?;
-            Some(ring.allocate_and_update_storage_set(pipeline.descriptor_set_layout, &bindings)?)
-        };
-        if self.peel_pending_count >= 4 {
-            self.flush_pending_peel_patches();
-        }
-        let idx = self.peel_pending_count;
-        self.peel_pending_patches[idx] = Some(PendingPeelPatch {
-            pipeline,
-            bindings,
-            push_bytes,
-            prealloc_set,
-            gx,
-            gy,
-        });
-        self.peel_pending_count = idx + 1;
-        Ok(())
-    }
-
-    /// Acquire the next slot (`0..4`) in `bf16_peel_acc_scratch`, flushing pending patches and
-    /// emitting an internal compute barrier only when wrapping all 4 slots without a barrier.
-    pub fn alloc_peel_acc_ring_slot(&mut self, acc_buf_handle: usize) -> usize {
-        if self.peel_acc_buf_handle != acc_buf_handle && self.peel_acc_ring_in_flight > 0 {
-            self.flush_pending_peel_patches();
-            self.cmd_barrier_compute_rw_keep_peel_slice();
-            self.peel_patch_in_flight = false;
-            self.peel_acc_ring_slot = 0;
-            self.peel_acc_ring_in_flight = 0;
-        }
-        self.peel_acc_buf_handle = acc_buf_handle;
-        if self.peel_acc_ring_in_flight >= 4 {
-            self.flush_pending_peel_patches();
-            self.cmd_barrier_compute_rw_keep_peel_slice();
-            self.peel_patch_in_flight = false;
-            self.peel_acc_ring_in_flight = 0;
-        }
-        let slot = (self.peel_acc_ring_slot & 3) as usize;
-        self.peel_acc_ring_slot = (self.peel_acc_ring_slot + 1) & 3;
-        self.peel_acc_ring_in_flight += 1;
-        slot
-    }
-
     /// Record a transfer-write -> compute-read barrier.
     pub fn cmd_barrier_transfer_to_compute(&mut self) {
-        self.flush_pending_peel_patches();
         self.peel_slice_cache = None;
+        self.peel_slice_in_use = false;
         self.cmd_memory_barrier2(
             VK_PIPELINE_STAGE_2_TRANSFER_BIT,
             VK_ACCESS_2_TRANSFER_WRITE_BIT,
@@ -820,7 +664,6 @@ impl VulkanCommandGraph {
 
     /// Record a compute-write -> transfer-read barrier.
     pub fn cmd_barrier_compute_to_transfer(&mut self) {
-        self.flush_pending_peel_patches();
         self.cmd_memory_barrier2(
             VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
             VK_ACCESS_2_SHADER_WRITE_BIT,
@@ -841,7 +684,6 @@ impl VulkanCommandGraph {
         dst_stage: VkFlags64,
         dst_access: VkFlags64,
     ) {
-        self.flush_pending_peel_patches();
         let barrier = VkBufferMemoryBarrier2 {
             s_type: VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2,
             p_next: ptr::null(),
@@ -895,7 +737,6 @@ impl VulkanCommandGraph {
         stage_mask2: VkFlags64,
         query_idx: u32,
     ) {
-        self.flush_pending_peel_patches();
         unsafe {
             (self.device.cmd_write_timestamp2)(
                 self.command_buffer,
@@ -904,94 +745,6 @@ impl VulkanCommandGraph {
                 query_idx,
             );
         }
-    }
-
-    fn emit_prevalidated_dispatch(
-        &mut self,
-        pipeline: &VulkanComputePipeline,
-        buffers: &[(VkBuffer, u64, u64)],
-        prealloc_set: Option<VkDescriptorSet>,
-        push_constants: &[u8],
-        gx: u32,
-        gy: u32,
-        gz: u32,
-    ) {
-        unsafe {
-            (self.device.cmd_bind_pipeline)(
-                self.command_buffer,
-                VK_PIPELINE_BIND_POINT_COMPUTE,
-                pipeline.pipeline,
-            );
-        }
-        if !buffers.is_empty() {
-            if let Some(set) = prealloc_set {
-                unsafe {
-                    (self.device.cmd_bind_descriptor_sets)(
-                        self.command_buffer,
-                        VK_PIPELINE_BIND_POINT_COMPUTE,
-                        pipeline.pipeline_layout,
-                        0,
-                        1,
-                        &set,
-                        0,
-                        ptr::null(),
-                    );
-                }
-            } else if let Some(push_fn) = self.device.cmd_push_descriptor_set_khr {
-                let mut infos = [VkDescriptorBufferInfo {
-                    buffer: VK_NULL_HANDLE,
-                    offset: 0,
-                    range: 0,
-                }; 16];
-                let mut writes = [VkWriteDescriptorSet {
-                    s_type: VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
-                    p_next: ptr::null(),
-                    dst_set: VK_NULL_HANDLE,
-                    dst_binding: 0,
-                    dst_array_element: 0,
-                    descriptor_count: 1,
-                    descriptor_type: VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-                    p_image_info: ptr::null(),
-                    p_buffer_info: ptr::null(),
-                    p_texel_buffer_view: ptr::null(),
-                }; 16];
-                for (idx, &(buffer, offset, range)) in buffers.iter().enumerate() {
-                    infos[idx] = VkDescriptorBufferInfo {
-                        buffer,
-                        offset,
-                        range,
-                    };
-                    writes[idx].dst_binding = idx as u32;
-                    writes[idx].p_buffer_info = &infos[idx] as *const VkDescriptorBufferInfo;
-                }
-                unsafe {
-                    push_fn(
-                        self.command_buffer,
-                        VK_PIPELINE_BIND_POINT_COMPUTE,
-                        pipeline.pipeline_layout,
-                        0,
-                        buffers.len() as u32,
-                        writes.as_ptr(),
-                    );
-                }
-            }
-        }
-        if !push_constants.is_empty() {
-            unsafe {
-                (self.device.cmd_push_constants)(
-                    self.command_buffer,
-                    pipeline.pipeline_layout,
-                    VK_SHADER_STAGE_COMPUTE_BIT,
-                    0,
-                    push_constants.len() as u32,
-                    push_constants.as_ptr() as *const c_void,
-                );
-            }
-        }
-        unsafe {
-            (self.device.cmd_dispatch)(self.command_buffer, gx.max(1), gy.max(1), gz.max(1));
-        }
-        self.recorded_dispatches += 1;
     }
 
     /// Bind a compiled `VulkanComputePipeline`, storage buffers, and push constants, then dispatch `(gx, gy, gz)`.
@@ -1004,12 +757,11 @@ impl VulkanCommandGraph {
         gy: u32,
         gz: u32,
     ) -> Result<(), String> {
-        self.flush_pending_peel_patches();
         self.cmd_dispatch_compute_peel_internal(pipeline, buffers, push_constants, gx, gy, gz)
     }
 
-    /// Internal compute dispatch for `subfmt 31` Stage 1 (`act_slice`) and Stage 2 (`dense`) that
-    /// preserves queued sibling Stage 3 (`patch_epilogue`) dispatches across `q/k/v` and `gate/up`.
+    /// Internal compute dispatch shared by `cmd_dispatch_compute` and `subfmt 31` Stage 1
+    /// (`act_slice`) + single-pass fused Verify (`dense`) across sibling `q/k/v` and `gate/up` projections.
     pub fn cmd_dispatch_compute_peel_internal(
         &mut self,
         pipeline: &VulkanComputePipeline,

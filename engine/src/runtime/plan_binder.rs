@@ -2221,11 +2221,13 @@ pub(super) struct VulkanLinearPlan {
     pub(super) has_h64_csr: bool,
     pub(super) gidx_g16: bool,
     pub(super) use_u128_companion: bool,
+    pub(super) eff_is_strict: bool,
     pub(super) torch_stage_rne: bool,
     pub(super) supports_bf16_plane_a_draft: bool,
     pub(super) can_uni_sub26_fast: bool,
     pub(super) can_uni_sub30_fast: bool,
     pub(super) can_uni_sub31_int_peel: bool,
+    pub(super) can_uni_sub7_n1: bool,
     pub(super) uni_tapered_subfmt: u8,
     pub(super) fp16_inline_pc: Option<(u32, [u32; 13])>,
     pub(super) tile_packed_csr: bool,
@@ -2328,7 +2330,7 @@ impl VulkanLinearPlan {
             } else {
                 0
             }
-            | if self.torch_stage_rne {
+            | if self.torch_stage_rne && !(self.eff_is_strict && n_tokens <= 4) {
                 LSI4_MC_CALL_TORCH_STAGE_RNE
             } else {
                 0
@@ -2397,7 +2399,7 @@ impl VulkanLinearPlan {
                 } else if self.can_uni_sub30_fast
                     && act_d == LSI4_DTYPE_BF16
                     && !draft_plane_a
-                    && n_tokens <= 5
+                    && n_tokens <= 4
                 {
                     vk.record_gemv_bf16_sub30_fast(
                         graph,
@@ -2417,7 +2419,7 @@ impl VulkanLinearPlan {
                     )
                 } else if self.can_uni_sub26_fast
                     && act_d == LSI4_DTYPE_BF16
-                    && (n_tokens == 1 || (!draft_plane_a && n_tokens <= 5))
+                    && (n_tokens == 1 || (!draft_plane_a && n_tokens <= 4))
                 {
                     vk.record_gemv_bf16_sub26_fast(
                         graph,
@@ -2437,7 +2439,7 @@ impl VulkanLinearPlan {
                         out_row_stride,
                         draft_plane_a && n_tokens == 1,
                     )
-                } else if n_tokens <= 5 {
+                } else if n_tokens <= 4 || (self.supports_bf16_plane_a_draft && n_tokens <= 5) {
                     vk.record_gemv_bf16_fast(
                         graph, p_bind, mc, td_bind, x_bind, csr_ro, csr_ck, csr_v, b_bind, y_bind,
                         ps_sig32, ps_ef, m, n_tokens, k, dtypes_packed, call_flags, out_row_stride,
@@ -2528,7 +2530,24 @@ impl VulkanLinearPlan {
                 } else {
                     (None, None)
                 };
-                if n_tokens <= 4 {
+                if n_tokens == 1 && self.can_uni_sub7_n1 && act_d == LSI4_DTYPE_BF16 {
+                    vk.record_gemv_int8_sub7_n1(
+                        graph,
+                        p_bind,
+                        mc,
+                        x_bind,
+                        b_bind,
+                        y_bind,
+                        ps_sig32,
+                        ps_ef,
+                        m,
+                        n_tokens,
+                        k,
+                        dtypes_packed,
+                        call_flags,
+                        out_row_stride,
+                    )
+                } else if n_tokens <= 4 {
                     match self.native_dtype {
                         LSI4_DTYPE_F8_E4M3 => vk.record_gemv_fp8_fast_ex(
                             graph, p_bind, mc, td_bind, x_bind, x_gemv_act_bind, sc_bind,
@@ -2984,6 +3003,7 @@ pub(super) struct VulkanFunnelPlan {
     pub(super) k: u32,
     pub(super) is_vocab_head: bool,
     pub(super) pipe_p1_sub7_n1: Option<Arc<VulkanComputePipeline>>,
+    pub(super) pipe_p1_sub7_batch_tier_a: Option<Arc<VulkanComputePipeline>>,
     pub(super) pipe_p1_sub7_batch: Option<Arc<VulkanComputePipeline>>,
     pub(super) pipe_p1_n1: Option<Arc<VulkanComputePipeline>>,
     pub(super) pipe_p2_norm_max: Option<Arc<VulkanComputePipeline>>,
@@ -3221,15 +3241,20 @@ impl VulkanFunnelPlan {
                     out_row_stride,
                 )?;
             }
-        } else if (2..=8).contains(&n_tokens)
+        } else if (2..=16).contains(&n_tokens)
             && self.sub7_p1_batch_ok
             && matches!(act_d, LSI4_DTYPE_BF16 | LSI4_DTYPE_F16)
             && matches!(out_d, LSI4_DTYPE_BF16 | LSI4_DTYPE_F16)
             && (out_row_stride % 2) == 0
         {
+            let p1_batch_pipe = if n_tokens >= 4 && vk.can_use_tier_a_int8() {
+                self.pipe_p1_sub7_batch_tier_a.as_deref()
+            } else {
+                self.pipe_p1_sub7_batch.as_deref()
+            };
             vk.record_funnel_pass1_sub7_batch(
                 graph,
-                self.pipe_p1_sub7_batch.as_deref(),
+                p1_batch_pipe,
                 b_planes,
                 b_mc_plan,
                 b_x,
@@ -11793,11 +11818,13 @@ impl Lsi4Runtime {
                 has_h64_csr: false,
                 gidx_g16: raw_gidx_g16,
                 use_u128_companion: use_u128_raw,
+                eff_is_strict,
                 torch_stage_rne: false,
                 supports_bf16_plane_a_draft: false,
                 can_uni_sub26_fast: false,
                 can_uni_sub30_fast: false,
                 can_uni_sub31_int_peel: false,
+                can_uni_sub7_n1: false,
                 uni_tapered_subfmt: 0,
                 fp16_inline_pc: None,
                 tile_packed_csr: false,
@@ -12103,7 +12130,7 @@ impl Lsi4Runtime {
                 (vb & 0xFFFF) == 0 && ((vb >> 23) & 0xFF) <= 246
             }))
             || (matches!(family, VulkanLinearFamily::Fp16Fast) && all_f16_exact_csr);
-        let supports_bf16_plane_a_draft = matches!(family, VulkanLinearFamily::Bf16Fast)
+        let supports_bf16_plane_a_draft = (matches!(family, VulkanLinearFamily::Bf16Fast)
             && !parsed.parsed_swiz.is_empty()
             && parsed.parsed_swiz.iter().all(|&(_, shdr)| {
                 matches!(
@@ -12112,7 +12139,16 @@ impl Lsi4Runtime {
                         | TILE_SUBFMT_BF16_SPLIT8_6P5
                         | TILE_SUBFMT_BF16_INT_PEEL
                 ) && matches!(shdr.scale_fmt, 0 | TILE_SCALE_EXP8_16)
-            });
+            }))
+            || (d == LSI4_DTYPE_BF16
+                && matches!(family, VulkanLinearFamily::PrequantInt)
+                && !parsed.parsed_swiz.is_empty()
+                && csr_ro_buf.is_none()
+                && !parsed.has_h64_csr
+                && !parsed.has_plane_b
+                && scale_buf.is_none()
+                && qzeros_buf.is_none()
+                && g_idx_buf.is_none());
         let can_uni_sub26_fast = matches!(family, VulkanLinearFamily::Bf16Fast)
             && tile_dir_buf.is_none()
             && csr_ro_buf.is_none()
@@ -12155,10 +12191,29 @@ impl Lsi4Runtime {
                 let (e0, s0) = parsed.parsed_swiz[0];
                 s0.subfmt == TILE_SUBFMT_BF16_INT_PEEL
                     && s0.scale_fmt == TILE_SCALE_EXP8_16
-                    && s0.va_slices == 3
+                    && s0.va_slices == 4
                     && s0.aux_stride_64 == 0
                     && (e0.offset_u32.wrapping_add(s0.va_offset) & 7) == 0
                     && (e0.offset_u32.wrapping_add(s0.aux_offset) & 7) == 0
+            };
+        let can_uni_sub7_n1 = matches!(family, VulkanLinearFamily::PrequantInt)
+            && !any_h64_swiz
+            && !parsed.has_h64_csr
+            && tile_dir_buf.is_none()
+            && csr_ro_buf.is_none()
+            && scale_buf.is_none()
+            && qzeros_buf.is_none()
+            && g_idx_buf.is_none()
+            && (k % 64) == 0
+            && parsed.parsed_swiz.len() == 1
+            && {
+                let (e0, s0) = parsed.parsed_swiz[0];
+                s0.subfmt == 7
+                    && s0.scale_fmt == TILE_SCALE_EXP8_16
+                    && s0.va_slices == 4
+                    && s0.aux_stride_64 == 0
+                    && (e0.offset_u32.wrapping_add(s0.va_offset) & 7) == 0
+                    && (e0.offset_u32.wrapping_add(s0.scale_offset) & 3) == 0
             };
         let uni_tapered_subfmt: u8 = if matches!(family, VulkanLinearFamily::Bf16Fast)
             && tile_dir_buf.is_none()
@@ -12336,11 +12391,13 @@ impl Lsi4Runtime {
             has_h64_csr: parsed.has_h64_csr,
             gidx_g16: parsed.gidx_per_g16,
             use_u128_companion: parsed.sub64_comp,
+            eff_is_strict,
             torch_stage_rne,
             supports_bf16_plane_a_draft,
             can_uni_sub26_fast,
             can_uni_sub30_fast,
             can_uni_sub31_int_peel,
+            can_uni_sub7_n1,
             uni_tapered_subfmt,
             fp16_inline_pc,
             tile_packed_csr,
@@ -14099,7 +14156,7 @@ impl Lsi4Runtime {
         };
         let surv_cap = (m as u32).min(4096).max(64);
         let init_scratch = if is_vocab_head {
-            VulkanFunnelScratch::allocate(vk, m as u32, 8, surv_cap)?
+            VulkanFunnelScratch::allocate(vk, m as u32, 16, surv_cap)?
         } else {
             VulkanFunnelScratch::allocate(vk, 16, 1, 64)?
         };
@@ -14157,6 +14214,16 @@ impl Lsi4Runtime {
             && bias_buf.is_none();
         let pipe_p1_sub7_n1 = if sub7_p1_n1_ok {
             Some(vk.load_linear_pipeline_no_telemetry("funnel_pass1_sub7_n1_tier_b", 5, 16, None)?)
+        } else {
+            None
+        };
+        let pipe_p1_sub7_batch_tier_a = if sub7_p1_batch_ok && vk.can_use_tier_a_int8() {
+            Some(vk.load_linear_pipeline_no_telemetry(
+                "funnel_pass1_sub7_batch_tier_a",
+                5,
+                20,
+                vk.profile().coop_int8_shape,
+            )?)
         } else {
             None
         };
@@ -14237,6 +14304,7 @@ impl Lsi4Runtime {
             k: k as u32,
             is_vocab_head,
             pipe_p1_sub7_n1,
+            pipe_p1_sub7_batch_tier_a,
             pipe_p1_sub7_batch,
             pipe_p1_n1,
             pipe_p2_norm_max,

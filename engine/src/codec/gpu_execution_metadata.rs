@@ -26,12 +26,12 @@ use crate::common::gpu_abi_layout::{
 };
 use crate::codec::descriptor_types::{
     assemble_v3_payload, parse_swizzled_tile_plane_header, parse_v3_payload_directory,
-    tile_scale_stride_bytes, unpack_indexed_tier_plane, v3_plane_slice, Bf16WordSlice, DtypeCode,
+    unpack_indexed_tier_plane, v3_plane_slice, Bf16WordSlice, DtypeCode,
     FloatFormat, PlaneBuild, RuntimeIntPrecisionTier, TensorRuntimeDesc, V3PlaneEntry,
     ENC_GPU_EXEC_META, ENC_PASSTHROUGH, ENC_TCAS_V2_COMPAT, LSI4_DYADIC_OUTLIER_STRIP_BYTES,
     LSI4_DYADIC_OUTLIER_STRIP_LANES, LSI4_EXEC_META_FLAG_HAS_BLK_DIR_A,
     LSI4_EXEC_META_FLAG_HAS_BLK_DIR_B, LSI4_EXEC_META_FLAG_HAS_CANON_COMP,
-    LSI4_EXEC_META_FLAG_HAS_DYADIC_STRIPS, LSI4_EXEC_META_FLAG_HAS_EMAX_EXP8,
+    LSI4_EXEC_META_FLAG_HAS_DYADIC_STRIPS,
     LSI4_EXEC_META_FLAG_HAS_FLAT_OUTLIERS, LSI4_EXEC_META_FLAG_HAS_MC_BUCKETS,
     LSI4_EXEC_META_FLAG_HAS_ROW_ERR_NEXTUP,
     LSI4_EXEC_META_FLAG_HAS_SIGN_MASK, LSI4_EXEC_META_FLAG_HAS_TILE_DIR,
@@ -1339,7 +1339,7 @@ pub fn compute_scale_folded_row_err_next_up(
 /// Extract `1`-byte `e_max[16]` (`u8` IEEE-754 biased exponent per row, `0` = exact zero row) from a
 /// swizzled plane's scale region whenever row scales are power-of-two or `TILE_SCALE_EXP8_16` / `TILE_SCALE_NONE`.
 ///
-/// Used by: `try_attach_gpu_exec_meta_to_payload`.
+/// Used by: Offline scale inspection helpers and codec unit tests.
 /// Calls: `usize::checked_mul`, `u32::from_le_bytes`, `u16::from_le_bytes`.
 pub fn extract_swizzled_plane_emax_exp8(
     scale_fmt: u8,
@@ -1752,7 +1752,7 @@ pub fn strip_gpu_exec_meta_from_payload(payload: &[u8]) -> Result<Vec<u8>, Strin
 /// Used by: `crate::codec::{swizzled_matrix_tiles, exact_funnel_planes, cascade_selector}` and
 /// `crate::packaging::safetensors_io`.
 /// Calls: `parse_v3_payload_directory`, `v3_plane_slice`, `parse_swizzled_tile_plane_header`,
-/// `runtime_dispatch_subfmt`, `extract_swizzled_plane_emax_exp8`, `combine_scales_to_int_post_scale`,
+/// `runtime_dispatch_subfmt`, `combine_scales_to_int_post_scale`,
 /// `crc32c`, `assemble_v3_payload`.
 #[allow(clippy::too_many_arguments)]
 pub fn try_attach_gpu_exec_meta_to_payload(
@@ -1827,17 +1827,6 @@ pub fn try_attach_gpu_exec_meta_to_payload(
     {
         return Ok(None);
     }
-
-    let compute_total_with_tail_b = |meta_unpadded_len: usize| -> usize {
-        let mut off = meta_plane_off + meta_unpadded_len + pad8(meta_unpadded_len);
-        for (be, bsl) in tail_b_entries.iter().zip(tail_b_slices.iter()) {
-            if (be.plane_flags & PLANE_FLAG_SWIZZLED_EV_OD) != 0 {
-                off += pad256(off);
-            }
-            off += bsl.len() + pad8(bsl.len());
-        }
-        off
-    };
 
     let m = m_rows.max(1);
     let k = k_cols.max(1);
@@ -1914,11 +1903,9 @@ pub fn try_attach_gpu_exec_meta_to_payload(
     let need_blk_dir_b = !(block64_b.is_empty()
         || (block64_b.len() == 1 && (block64_b[0].1.plane_flags & PLANE_FLAG_INDEXED_BLOCKS) == 0));
 
-    // 2. Build `mc_buckets`, `tile_dir`, and `1`-byte `emax_exp8` across all swizzled Plane-A buckets.
+    // 2. Build `mc_buckets` and `tile_dir` across all swizzled Plane-A buckets.
     let mut mc_bucket_words: Vec<u32> = Vec::new();
     let mut tile_dir_words: Option<Vec<u32>> = None;
-    let mut emax_exp8_bytes: Vec<u8> = Vec::new();
-    let mut all_emax_ok = !swizzled_a.is_empty();
     let mut mc_call_flags = 0u32;
 
     if !swizzled_a.is_empty() && swizzled_a.len() <= 254 && !has_nat_csr && !has_h64_csr {
@@ -2012,24 +1999,6 @@ pub fn try_attach_gpu_exec_meta_to_payload(
                 }
             }
 
-            if all_emax_ok {
-                let sc_off = shdr.scale_offset as usize;
-                let sc_len = tcount * tile_scale_stride_bytes(shdr.scale_fmt);
-                if sc_off + sc_len <= sl.len() {
-                    if let Some(em) = extract_swizzled_plane_emax_exp8(
-                        shdr.scale_fmt,
-                        &sl[sc_off..sc_off + sc_len],
-                        tcount,
-                    ) {
-                        emax_exp8_bytes.extend_from_slice(&em);
-                    } else {
-                        all_emax_ok = false;
-                    }
-                } else {
-                    all_emax_ok = false;
-                }
-            }
-
             mc_bucket_words.push(fe.offset_u32);
             mc_bucket_words.push(shdr.va_offset);
             mc_bucket_words.push(shdr.scale_offset);
@@ -2063,14 +2032,14 @@ pub fn try_attach_gpu_exec_meta_to_payload(
             }
         } else {
             mc_bucket_words.clear();
-            emax_exp8_bytes.clear();
-            all_emax_ok = false;
         }
-    } else {
-        if swizzled_a.is_empty() && block64_a.is_empty() && block64_b.is_empty() && !has_nat_csr && !has_h64_csr {
-            mc_call_flags |= LSI4_EXEC_META_MC_ALL_SWIZZLED | LSI4_EXEC_META_MC_ANY_T0_TILE;
-        }
-        all_emax_ok = false;
+    } else if swizzled_a.is_empty()
+        && block64_a.is_empty()
+        && block64_b.is_empty()
+        && !has_nat_csr
+        && !has_h64_csr
+    {
+        mc_call_flags |= LSI4_EXEC_META_MC_ALL_SWIZZLED | LSI4_EXEC_META_MC_ANY_T0_TILE;
     }
 
     // 3. Explicit sign-mask words if `PLANE_TIER_SIGN_MASK` carries > 8 bytes.
@@ -2250,32 +2219,8 @@ pub fn try_attach_gpu_exec_meta_to_payload(
             meta.meta_flags_u32 |= LSI4_EXEC_META_FLAG_HAS_DYADIC_STRIPS;
         }
     }
-    if all_emax_ok && !emax_exp8_bytes.is_empty() {
-        let aligned_before_emax = {
-            let rem = meta_buf.len() % 16;
-            if rem == 0 {
-                meta_buf.len()
-            } else {
-                meta_buf.len() + (16 - rem)
-            }
-        };
-        let qz_extra_est = extra
-            .canon_qzeros_p1
-            .filter(|q| !q.is_empty())
-            .map_or(0usize, |q| q.len() + 8);
-        let cand_meta_len_emax = {
-            let raw_end = aligned_before_emax + emax_exp8_bytes.len() + qz_extra_est;
-            raw_end + pad8(raw_end)
-        };
-        let can_fit_with_emax =
-            require_meta || compute_total_with_tail_b(cand_meta_len_emax) < max_payload_bytes;
-        let has_flat_self_emax = (meta.meta_flags_u32 & LSI4_EXEC_META_FLAG_HAS_FLAT_OUTLIERS) != 0;
-        if can_fit_with_emax && !has_flat_self_emax {
-            meta.emax_exp8_off_u32 = append_aligned(&mut meta_buf, &emax_exp8_bytes, 16);
-            meta.emax_exp8_bytes_u32 = emax_exp8_bytes.len() as u32;
-            meta.meta_flags_u32 |= LSI4_EXEC_META_FLAG_HAS_EMAX_EXP8;
-        }
-    }
+    meta.emax_exp8_off_u32 = 0;
+    meta.emax_exp8_bytes_u32 = 0;
     if let Some(qzp1) = extra.canon_qzeros_p1 {
         if !qzp1.is_empty() {
             meta.canon_qzeros_p1_off_u32 = append_aligned(&mut meta_buf, qzp1, 8);

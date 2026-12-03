@@ -3945,33 +3945,70 @@ fn encode_tile_bf16_sh2_split(raw_16: &[[u64; 64]; 16]) -> EncodedWave32Tile {
     }
 }
 
+/// Compute branchless `clz`-guided residual shift `sh` (`0..=7`) and bit-width `bw` (`0..=8`)
+/// for `a = |qA| ∈ 0..=127`, matching Lean `sub31ClzOctaveShift` and `sub31ClzOctaveBwHw`
+/// (`proofs/LosslessSparseInt4/IntegerMantissaReductionAndZeroTies.lean`).
+///
+/// Used by: `encode_tile_bf16_int_peel` and `decode_swizzled_tile_rows_f64`.
+/// Calls: `u32::leading_zeros`.
+#[inline]
+pub(crate) const fn sub31_clz_octave_sh_bw(a: u32) -> (u32, u32) {
+    if a == 0 {
+        (0, 0)
+    } else {
+        let sh = if a == 1 {
+            0
+        } else {
+            32 - (a - 1).leading_zeros()
+        };
+        let bw = if a == 127 { 2 } else { 8 - sh };
+        (sh, bw)
+    }
+}
+
+/// Compute exact serialized `aux` byte length (`8 B`-aligned) for a `TILE_SUBFMT_BF16_INT_PEEL`
+/// (`subfmt 31`) bucket of `tcount` tiles with `total_rb_u16` `u16` residual halfwords and
+/// `total_patch_words` `u32` patch pool words across Sections `B1..B4`.
+///
+/// Used by: `encode_v3_swizzled_wave32_grid` (`exact_serialized_info` and `build_serialized`).
+/// Calls: None.
+#[inline]
+const fn sub31_bucket_aux_len(
+    tcount: usize,
+    total_rb_u16: usize,
+    total_patch_words: usize,
+) -> usize {
+    let sec_b1_bytes = ((tcount + 2) & !1) * 4;
+    let sec_b2_bytes = (total_rb_u16 * 2 + 7) & !7;
+    let sec_b3_bytes = tcount * 8;
+    let sec_b4_bytes = (total_patch_words * 4 + 7) & !7;
+    sec_b1_bytes + sec_b2_bytes + sec_b3_bytes + sec_b4_bytes
+}
+
 /// Encode a `[16 x 64]` finite `BF16` tile into `TILE_SUBFMT_BF16_INT_PEEL` (`subfmt 31`, Lean
-/// `Primary Theorem 10` `bf16_pure_integer_full16_cascade_plane_ab_and_batched_verify_exact`):
-/// - Contiguous `Plane-A` (`912 B/tile` = `7.125 bpw`, `0` touches to `Plane-B` during draft):
-///   - `va_bytes` (`768 B`, `va_slices = 3`): `[sm_hi4 (512 B) | de_hi2 (256 B)]`.
-///   - `aux` Section A1 (`128 B`): `de_b0` (`32 u32/tile`).
-///   - `scale_bytes` (`16 B` `EXP8_16`): `e_top = 0` iff all `64` `raw16 == 0`, else `max(max_exp, 8)`.
-/// - Contiguous `Plane-B` (`~572 B/tile`, loaded only on batched exact verification):
-///   - `aux` Section B1 (`512 B`): `m_lo4` (`pack_va_dyadic_nibble_slices`).
-///   - `aux` Section B2 (`8 B`): `(ck_rel_w, lane_mask32)`.
-///   - `aux` Section B3 (`4 B`-aligned): active-lane `u32` patch pool (`bit 31 = 0`: inline
-///     `(raw16 << 5) | pos5`; `bit 31 = 1`: `0x8000_0000 | (cnt6 << 25) | extra_rel_w25` pointing
-///     to `cnt` consecutive `(raw16 << 5) | pos5` words).
+/// `Primary Theorem 15` `bf16_post_lift_cascade_qa_and_clz_octave_trimmed_rb_exact`, `100%` integer):
+/// - Contiguous `Plane-A` (`1,040 B/tile` = `8.125 bpw`, `0` touches to `Plane-B` during `N = 1` draft):
+///   - `va_bytes` (`1,024 B`, `va_slices = 4`): `pack_va_wmma_iu8_dense_tile(&qa_u8)` (`subfmt 7`-identical).
+///   - `scale_bytes` (`16 B` `EXP8_16`): optimal `e_top[r]` (`0` iff all `64` `raw16 == 0`, else selected
+///     over `cand_e ∈ [max_exp.saturating_sub(5).max(8) ..= max_exp.max(8)]` using exact `u128`/`i128`
+///     dyadic squared-error / squared-norm arithmetic `row_err2 * 10000 <= 25 * row_nrm2`, `exp_bias = 133`
+///     for `Plane-A` `qA` and `141` for `z`).
+/// - Contiguous `Plane-B` (`aux`, `aux_stride_64 = 0`, assembled across `tcount` tiles into Sections `B1..B4`):
+///   - Section B1: `u32 rb_tile_u16_offs[tcount + 1]` (`0u32`-padded to even word count).
+///   - Section B2: `clz`-octave `u16` `rB` bit-stream (`u == 3` at `|qA| == 127` signals high-escape `zDense = 0`).
+///   - Section B3: `tcount` `(ck_rel_w, lane_mask32)` `u32` pairs (`8 B/tile`).
+///   - Section B4: non-duplicating `u32` patch pool (`cnt == 1` inline `1` word; `cnt >= 2` `cnt` words total).
 ///
 /// Used by: `encode_v3_swizzled_wave32_grid` (`--compact` `BF16` `LinearWeight2D`) and unit tests.
-/// Calls: `pack_va_dyadic_nibble_slices`, `pack_va_dyadic_crumb_slice`, `pack_exp8_16_scales`,
-/// `raw_elem_to_f64`.
+/// Calls: `sub31_clz_octave_sh_bw`, `pack_va_wmma_iu8_dense_tile`, `pack_exp8_16_scales`.
 fn encode_tile_bf16_int_peel(raw_16: &[[u64; 64]; 16]) -> EncodedWave32Tile {
     let mut e_top_u8 = [0u8; 16];
-    let mut sm_hi4 = [[0u8; 64]; 16];
-    let mut m_lo4 = [[0u8; 64]; 16];
-    let mut de_hi2 = [[0u8; 64]; 16];
-    let mut row_w_sums = [0.0f32; 16];
+    let mut qa_u8 = [[0u8; 64]; 16];
+    let row_w_sums = [0.0f32; 16];
 
     for r in 0..16 {
         let mut any_nz_raw = false;
         let mut max_exp = 0u8;
-        let mut rsum = 0.0f64;
         for j in 0..64 {
             let raw16 = (raw_16[r][j] & 0xFFFF) as u16;
             if raw16 != 0 {
@@ -3980,64 +4017,179 @@ fn encode_tile_bf16_int_peel(raw_16: &[[u64; 64]; 16]) -> EncodedWave32Tile {
                 if exp8 < 255 && exp8 > max_exp {
                     max_exp = exp8;
                 }
-                rsum += raw_elem_to_f64(DtypeCode::BF16, raw16 as u64);
             }
         }
-        row_w_sums[r] = rsum as f32;
-        e_top_u8[r] = if !any_nz_raw { 0 } else { max_exp.max(8) };
+        if !any_nz_raw {
+            e_top_u8[r] = 0;
+            continue;
+        }
+
+        let hi_e = max_exp.max(8);
+        let lo_e = max_exp.saturating_sub(5).max(8);
+        let ref_e = hi_e as u32;
+
+        // Exact `u128`/`i128` dyadic integer row norm relative to quantum `Q = 2^(ref_e - 179)` (`0` float ops):
+        // normal `|w| = (128 + mant7) * 2^(exp8 - 134)` -> shift `45 - (ref_e - exp8)`;
+        // `Plane-A` `|w_A| = |qA| * 2^(cand_e - 133)` -> shift `46 - (ref_e - cand_e)`.
+        let mut w_signed = [0i128; 64];
+        let mut below_quantum_nz = [false; 64];
+        let mut row_nrm2_u128 = 0u128;
+        for j in 0..64 {
+            let raw16 = (raw_16[r][j] & 0xFFFF) as u16;
+            if (raw16 & 0x7FFF) == 0 {
+                continue;
+            }
+            let sign = (raw16 >> 15) & 1;
+            let exp8 = ((raw16 >> 7) & 0xFF) as u32;
+            let mant7 = (raw16 & 0x7F) as u128;
+            if exp8 >= 1 && exp8 < 255 && (ref_e - exp8) <= 45 {
+                let w_u128 = (128u128 + mant7) << (45 - (ref_e - exp8));
+                row_nrm2_u128 += w_u128 * w_u128;
+                w_signed[j] = if sign != 0 {
+                    -(w_u128 as i128)
+                } else {
+                    w_u128 as i128
+                };
+            } else if exp8 == 0 && ref_e <= 46 {
+                let w_u128 = mant7 << (45 - (ref_e - 1));
+                row_nrm2_u128 += w_u128 * w_u128;
+                w_signed[j] = if sign != 0 {
+                    -(w_u128 as i128)
+                } else {
+                    w_u128 as i128
+                };
+            } else if exp8 < 255 {
+                below_quantum_nz[j] = true;
+            }
+        }
+
+        let mut best_e = hi_e;
+        let mut best_bits = usize::MAX;
+        for cand_e in (lo_e..=hi_e).rev() {
+            let mut lane0_bits = 0usize;
+            let mut lane1_bits = 0usize;
+            let mut row_patch_cnt = 0usize;
+            let mut row_err2_u128 = 0u128;
+            let qa_shift = 46 - (ref_e - (cand_e as u32));
+
+            for half in 0..2usize {
+                for g in 0..4usize {
+                    for jb in 0..8usize {
+                        let j = g * 16 + half * 8 + jb;
+                        let raw16 = (raw_16[r][j] & 0xFFFF) as u16;
+                        let (qa_i8, bw, is_patch) = if raw16 == 0 {
+                            (0i8, 0u32, false)
+                        } else {
+                            let sign = (raw16 >> 15) & 1;
+                            let exp8 = ((raw16 >> 7) & 0xFF) as u8;
+                            let mant7 = (raw16 & 0x7F) as u32;
+                            if exp8 >= 1 && exp8 <= cand_e && (cand_e - exp8) <= 7 {
+                                let de = (cand_e - exp8) as u32;
+                                let mag = (128u32 + mant7) << (7 - de);
+                                let a = ((mag + 128) >> 8).min(127);
+                                let qa = if sign != 0 { -(a as i8) } else { a as i8 };
+                                let (_sh, bw) = sub31_clz_octave_sh_bw(a);
+                                (qa, bw, false)
+                            } else if exp8 > cand_e && exp8 < 255 {
+                                let qa = if sign != 0 { -127i8 } else { 127i8 };
+                                (qa, 2u32, true)
+                            } else {
+                                (0i8, 0u32, true)
+                            }
+                        };
+                        if half == 0 {
+                            lane0_bits += bw as usize;
+                        } else {
+                            lane1_bits += bw as usize;
+                        }
+                        if is_patch {
+                            row_patch_cnt += 1;
+                        }
+                        if below_quantum_nz[j] {
+                            // Non-zero low escape below `Q = 2^(ref_e - 179)` has `|w / Q| < 128` -> `(w / Q)^2 < 16384`.
+                            row_err2_u128 += 16_384u128;
+                        } else {
+                            let qa_u128 = (qa_i8.unsigned_abs() as u128) << qa_shift;
+                            let qa_signed = if qa_i8 < 0 {
+                                -(qa_u128 as i128)
+                            } else {
+                                qa_u128 as i128
+                            };
+                            let err_abs = (w_signed[j] - qa_signed).unsigned_abs();
+                            row_err2_u128 += err_abs * err_abs;
+                        }
+                    }
+                }
+            }
+
+            if cand_e == hi_e || row_err2_u128 * 10_000u128 <= 25u128 * row_nrm2_u128 {
+                let cand_bits =
+                    ((lane0_bits + 15) / 16 + (lane1_bits + 15) / 16) * 16 + 32 * row_patch_cnt;
+                if cand_bits < best_bits {
+                    best_bits = cand_bits;
+                    best_e = cand_e;
+                }
+            }
+        }
+        e_top_u8[r] = best_e;
     }
 
     let mut lane_mask32 = 0u32;
-    let mut lane_patches: [Vec<u32>; 32] = std::array::from_fn(|_| Vec::new());
-    let mut de_b0_words = [0u32; 32];
+    let mut all_rb_hws: Vec<u16> = Vec::with_capacity(256);
+    let mut lane_patches: [Vec<(u16, u32)>; 32] = std::array::from_fn(|_| Vec::new());
 
     for lane in 0..32usize {
         let r = lane & 15;
         let half = lane >> 4;
         let et = e_top_u8[r];
-        let mut b0_word = 0u32;
+        let mut lane_hws = [0u16; 16];
+        let mut bit_pos = 0usize;
+
         for b in 0..32usize {
             let g = b >> 3;
             let jb = b & 7;
             let j = g * 16 + half * 8 + jb;
             let raw16 = (raw_16[r][j] & 0xFFFF) as u16;
             if et == 0 || raw16 == 0 {
-                // Collision-free sentinel `(sm_hi4 = 0, de3 = 7, m_lo4 = 0)` -> `qA = 0`, `z = 0`.
-                sm_hi4[r][j] = 0;
-                m_lo4[r][j] = 0;
-                de_hi2[r][j] = 3;
-                b0_word |= 1u32 << b;
+                qa_u8[r][j] = 0;
                 continue;
             }
-            let sign = ((raw16 >> 15) & 1) as u8;
+            let sign = (raw16 >> 15) & 1;
             let exp8 = ((raw16 >> 7) & 0xFF) as u8;
-            let mant7 = (raw16 & 0x7F) as u8;
-            let m_hi3 = mant7 >> 4;
-            let in_window = exp8 >= 1
-                && exp8 < 255
-                && exp8 <= et
-                && {
-                    let de = et - exp8;
-                    de <= 7 && !(sign == 0 && m_hi3 == 0 && de == 7)
-                };
-            if in_window {
-                let de = et - exp8;
-                sm_hi4[r][j] = (sign << 3) | m_hi3;
-                m_lo4[r][j] = mant7 & 0xF;
-                de_hi2[r][j] = (de >> 1) & 3;
-                b0_word |= ((de & 1) as u32) << b;
+            let mant7 = (raw16 & 0x7F) as u32;
+            let (qa_i8, bw, u_val) = if exp8 >= 1 && exp8 <= et && (et - exp8) <= 7 {
+                let de = (et - exp8) as u32;
+                let mag = (128u32 + mant7) << (7 - de);
+                let a = ((mag + 128) >> 8).min(127);
+                let qa = if sign != 0 { -(a as i8) } else { a as i8 };
+                let (sh, bw) = sub31_clz_octave_sh_bw(a);
+                let u = (mag - ((a << 8) - 128)) >> sh;
+                debug_assert!(u < (1u32 << bw));
+                debug_assert!(!(a == 127 && u == 3));
+                (qa, bw as usize, u)
+            } else if exp8 > et && exp8 < 255 {
+                let qa = if sign != 0 { -127i8 } else { 127i8 };
+                lane_patches[lane].push((raw16, b as u32));
+                (qa, 2usize, 3u32)
             } else {
-                // Deep-octave (`de >= 8`), subnormal, `-0.0`, or sentinel-collision bucket:
-                // store `(sm_hi4 = 0, de3 = 7, m_lo4 = 0)` (`qA = 0` in Plane-A, `0` draft load)
-                // and emit exact `raw16` patch `(raw16 << 5) | b` into Plane-B.
-                sm_hi4[r][j] = 0;
-                m_lo4[r][j] = 0;
-                de_hi2[r][j] = 3;
-                b0_word |= 1u32 << b;
-                lane_patches[lane].push(((raw16 as u32) << 5) | (b as u32));
+                lane_patches[lane].push((raw16, b as u32));
+                (0i8, 0usize, 0u32)
+            };
+            qa_u8[r][j] = qa_i8 as u8;
+            if bw > 0 {
+                let hw_idx = bit_pos >> 4;
+                let bit_in_hw = bit_pos & 15;
+                lane_hws[hw_idx] |= ((u_val << bit_in_hw) & 0xFFFF) as u16;
+                if bit_in_hw + bw > 16 {
+                    lane_hws[hw_idx + 1] |= (u_val >> (16 - bit_in_hw)) as u16;
+                }
+                bit_pos += bw;
             }
         }
-        de_b0_words[lane] = b0_word;
+
+        let hw_cnt = (bit_pos + 15) / 16;
+        debug_assert!(hw_cnt <= 16);
+        all_rb_hws.extend_from_slice(&lane_hws[..hw_cnt]);
         if !lane_patches[lane].is_empty() {
             lane_mask32 |= 1u32 << lane;
         }
@@ -4051,29 +4203,41 @@ fn encode_tile_bf16_int_peel(raw_16: &[[u64; 64]; 16]) -> EncodedWave32Tile {
         match patches.len() {
             0 => {}
             1 => {
-                debug_assert!((patches[0] & 0x8000_0000) == 0);
-                primary_words.push(patches[0]);
+                let (r0, p0) = patches[0];
+                let pw = ((r0 as u32) << 5) | (p0 & 31);
+                debug_assert!((pw & 0x8000_0000) == 0);
+                primary_words.push(pw);
             }
             cnt => {
                 debug_assert!((2..=32).contains(&cnt));
                 let extra_rel_w = active_lanes + overflow_words.len();
-                debug_assert!(extra_rel_w <= 1024);
-                overflow_words.extend_from_slice(patches);
-                let hdr_w = 0x8000_0000u32 | ((cnt as u32) << 25) | (extra_rel_w as u32);
-                primary_words.push(hdr_w);
+                debug_assert!(extra_rel_w < 1024);
+                let (r0, p0) = patches[0];
+                let pw = 0x8000_0000u32
+                    | ((extra_rel_w as u32) << 21)
+                    | ((r0 as u32) << 5)
+                    | (p0 & 31);
+                primary_words.push(pw);
+                let (r1, p1) = patches[1];
+                overflow_words
+                    .push((((cnt - 1) as u32) << 21) | ((r1 as u32) << 5) | (p1 & 31));
+                for &(rk, pk) in &patches[2..] {
+                    overflow_words.push(((rk as u32) << 5) | (pk & 31));
+                }
             }
         }
     }
 
-    let m_lo4_packed = pack_va_dyadic_nibble_slices(&m_lo4);
-    debug_assert_eq!(m_lo4_packed.len(), 512);
-    let mut aux_bytes = Vec::with_capacity(648 + (primary_words.len() + overflow_words.len()) * 4);
-    for &w in &de_b0_words {
-        aux_bytes.extend_from_slice(&w.to_le_bytes());
-    }
-    aux_bytes.extend_from_slice(&m_lo4_packed);
-    aux_bytes.extend_from_slice(&0u32.to_le_bytes()); // placeholder for ck_rel_w
+    let tile_rb_u16 = all_rb_hws.len();
+    let tile_patch_words = primary_words.len() + overflow_words.len();
+    debug_assert!(tile_rb_u16 <= 512 && tile_patch_words <= 1024);
+    let mut aux_bytes = Vec::with_capacity(8 + tile_rb_u16 * 2 + tile_patch_words * 4);
     aux_bytes.extend_from_slice(&lane_mask32.to_le_bytes());
+    aux_bytes.extend_from_slice(&(tile_rb_u16 as u16).to_le_bytes());
+    aux_bytes.extend_from_slice(&(tile_patch_words as u16).to_le_bytes());
+    for &hw in &all_rb_hws {
+        aux_bytes.extend_from_slice(&hw.to_le_bytes());
+    }
     for &w in &primary_words {
         aux_bytes.extend_from_slice(&w.to_le_bytes());
     }
@@ -4081,20 +4245,16 @@ fn encode_tile_bf16_int_peel(raw_16: &[[u64; 64]; 16]) -> EncodedWave32Tile {
         aux_bytes.extend_from_slice(&w.to_le_bytes());
     }
 
-    let mut va_bytes = Vec::with_capacity(768);
-    va_bytes.extend_from_slice(&pack_va_dyadic_nibble_slices(&sm_hi4));
-    va_bytes.extend_from_slice(&pack_va_dyadic_crumb_slice(&de_hi2));
-
     EncodedWave32Tile {
         tier: TopsTierV3::T4H64DualInt4Or8Bit,
         encoding: ENC_SWIZZLED_INT8,
         elem_dtype: DtypeCode::I8,
         subfmt: TILE_SUBFMT_BF16_INT_PEEL,
         scale_fmt: TILE_SCALE_EXP8_16,
-        va_slices: 3,
+        va_slices: 4,
         aux_stride_64: 0,
         h64: false,
-        va_bytes,
+        va_bytes: pack_va_wmma_iu8_dense_tile(&qa_u8),
         aux_bytes,
         scale_bytes: pack_exp8_16_scales(&e_top_u8),
         nat_csr: Vec::new(),
@@ -5078,9 +5238,23 @@ pub(crate) fn encode_v3_swizzled_wave32_grid(
             let aux_offset = va_offset + va_len;
             let is_var_aux_sub30 = key.subfmt == TILE_SUBFMT_BF16_SH2_SPLIT;
             let is_var_aux_sub31 = key.subfmt == TILE_SUBFMT_BF16_INT_PEEL;
-            let aux_len = if is_var_aux_sub30 || is_var_aux_sub31 {
+            let (sub31_total_rb_u16, sub31_total_patch_w) = if is_var_aux_sub31 {
+                let mut rb_sum = 0usize;
+                let mut pw_sum = 0usize;
+                for t in tiles {
+                    debug_assert!(t.aux_bytes.len() >= 8);
+                    rb_sum += u16::from_le_bytes([t.aux_bytes[4], t.aux_bytes[5]]) as usize;
+                    pw_sum += u16::from_le_bytes([t.aux_bytes[6], t.aux_bytes[7]]) as usize;
+                }
+                (rb_sum, pw_sum)
+            } else {
+                (0usize, 0usize)
+            };
+            let aux_len = if is_var_aux_sub30 {
                 let raw_var: usize = tiles.iter().map(|t| t.aux_bytes.len()).sum();
                 (raw_var + 7) & !7
+            } else if is_var_aux_sub31 {
+                sub31_bucket_aux_len(tcount, sub31_total_rb_u16, sub31_total_patch_w)
             } else {
                 tcount * (key.aux_stride_64 as usize) * 64
             };
@@ -5143,29 +5317,53 @@ pub(crate) fn encode_v3_swizzled_wave32_grid(
                     pdata.push(0u8);
                 }
             } else if is_var_aux_sub31 {
-                // Section A1 (`Plane-A`, `tcount * 128 B`): contiguous fixed `de_b0` (`32 u32/tile`).
+                let sec_b1_bytes = ((tcount + 2) & !1) * 4;
+                let sec_b2_bytes = (sub31_total_rb_u16 * 2 + 7) & !7;
+                // Section B1 (`((tcount + 2) & !1) * 4 B`): `u32 rb_tile_u16_offs[tcount + 1]` (`0u32`-padded to even words).
+                let mut rb_u16_cur = 0u32;
                 for t in tiles {
-                    debug_assert!(t.aux_bytes.len() >= 648 && t.aux_bytes.len() % 4 == 0);
-                    pdata.extend_from_slice(&t.aux_bytes[0..128]);
+                    pdata.extend_from_slice(&rb_u16_cur.to_le_bytes());
+                    let tile_rb = u16::from_le_bytes([t.aux_bytes[4], t.aux_bytes[5]]) as u32;
+                    rb_u16_cur = rb_u16_cur
+                        .checked_add(tile_rb)
+                        .expect("subfmt 31 rb_tile_u16_offs overflow");
                 }
-                // Section B1 (`Plane-B`, `tcount * 512 B`): contiguous fixed `m_lo4` (`128 u32/tile`).
+                debug_assert_eq!(rb_u16_cur as usize, sub31_total_rb_u16);
+                pdata.extend_from_slice(&rb_u16_cur.to_le_bytes());
+                if ((tcount + 1) & 1) != 0 {
+                    pdata.extend_from_slice(&0u32.to_le_bytes());
+                }
+                debug_assert_eq!(pdata.len(), aux_offset + sec_b1_bytes);
+
+                // Section B2 (`((total_rb_u16 * 2 + 7) & !7) B`): contiguous `u16` `rB` halfwords.
                 for t in tiles {
-                    pdata.extend_from_slice(&t.aux_bytes[128..640]);
+                    let rb_bytes =
+                        (u16::from_le_bytes([t.aux_bytes[4], t.aux_bytes[5]]) as usize) * 2;
+                    pdata.extend_from_slice(&t.aux_bytes[8..8 + rb_bytes]);
                 }
-                // Section B2 (`Plane-B`, `tcount * 8 B`): contiguous `(ck_rel_w, lane_mask32)`.
+                let sec_b3_target = aux_offset + sec_b1_bytes + sec_b2_bytes;
+                while pdata.len() < sec_b3_target {
+                    pdata.push(0u8);
+                }
+                debug_assert_eq!(pdata.len(), sec_b3_target);
+
+                // Section B3 (`tcount * 8 B`): contiguous `(ck_rel_w, lane_mask32)` `u32` pairs.
                 let mut ck_rel_w = 0u32;
                 for t in tiles {
-                    let lane_mask = u32::from_le_bytes(t.aux_bytes[644..648].try_into().unwrap());
+                    let lane_mask = u32::from_le_bytes(t.aux_bytes[0..4].try_into().unwrap());
+                    let pw = u16::from_le_bytes([t.aux_bytes[6], t.aux_bytes[7]]) as u32;
                     pdata.extend_from_slice(&ck_rel_w.to_le_bytes());
                     pdata.extend_from_slice(&lane_mask.to_le_bytes());
-                    let pw = ((t.aux_bytes.len() - 648) / 4) as u32;
                     ck_rel_w = ck_rel_w
                         .checked_add(pw)
                         .expect("subfmt 31 patch pool word offset overflow");
                 }
-                // Section B3 (`Plane-B`): contiguous active-lane `u32` patch pool (`8 B`-padded).
+
+                // Section B4 (`8 B`-padded up to `scale_offset`): non-duplicating `u32` patch pool.
                 for t in tiles {
-                    pdata.extend_from_slice(&t.aux_bytes[648..]);
+                    let rb_bytes =
+                        (u16::from_le_bytes([t.aux_bytes[4], t.aux_bytes[5]]) as usize) * 2;
+                    pdata.extend_from_slice(&t.aux_bytes[8 + rb_bytes..]);
                 }
                 while pdata.len() < scale_offset {
                     pdata.push(0u8);
@@ -5483,7 +5681,7 @@ pub(crate) fn encode_v3_swizzled_wave32_grid(
     let subfmt_mc_fam_bit = |subfmt: u8, va_slices: u8| -> u32 {
         match subfmt {
             1 | 2 | 3 | 4 | 6 => 1u32 << 0,
-            5 | 7 | 8 | 9 | 11 => 1u32 << 1,
+            5 | 7 | 8 | 9 | 11 | 31 => 1u32 << 1,
             10 | 12 | 14 | 20 => 1u32 << 2,
             13 | 15 | 17 => 1u32 << 3,
             16 if va_slices == 14 => 1u32 << 4,
@@ -5510,12 +5708,12 @@ pub(crate) fn encode_v3_swizzled_wave32_grid(
     // and Matrix-Core kernel-family distribution in `O(total_tiles)` without copying plane bytes.
     let exact_serialized_info = |slots_ref: &[SelectedTileSlot], emit_csr_plane: bool|
      -> (usize, usize, usize, bool, usize, u32, usize, usize, bool, bool) {
-        let mut bucket_counts: Vec<(TileBucketKey, usize, usize)> = Vec::with_capacity(8);
+        let mut bucket_counts: Vec<(TileBucketKey, usize, usize, usize, usize)> =
+            Vec::with_capacity(8);
         let mut all_nat_csr_len = 0usize;
         let mut all_h64_csr_len = 0usize;
         let mut any_h64 = false;
         let mut any_t0 = false;
-        let mut active_tiles = 0usize;
         let mut outlier_tile_count = 0usize;
         let mut any_val_outlier = false;
         let mut any_promoted = false;
@@ -5528,7 +5726,6 @@ pub(crate) fn encode_v3_swizzled_wave32_grid(
                 any_t0 = true;
                 continue;
             };
-            active_tiles += 1;
             let raw_tbytes = tenc.va_bytes.len() + tenc.aux_bytes.len() + tenc.scale_bytes.len();
             if raw_tbytes > native_tile_bytes {
                 any_promoted = true;
@@ -5583,31 +5780,37 @@ pub(crate) fn encode_v3_swizzled_wave32_grid(
                 aux_stride_64: tenc.aux_stride_64,
                 h64: tenc.h64,
             };
-            let var_aux_b = if matches!(
-                tenc.subfmt,
-                TILE_SUBFMT_BF16_SH2_SPLIT | TILE_SUBFMT_BF16_INT_PEEL
-            ) {
+            let var_aux_b = if tenc.subfmt == TILE_SUBFMT_BF16_SH2_SPLIT {
                 tenc.aux_bytes.len()
             } else {
                 0usize
             };
+            let (s31_rb, s31_pw) = if tenc.subfmt == TILE_SUBFMT_BF16_INT_PEEL {
+                (
+                    u16::from_le_bytes([tenc.aux_bytes[4], tenc.aux_bytes[5]]) as usize,
+                    u16::from_le_bytes([tenc.aux_bytes[6], tenc.aux_bytes[7]]) as usize,
+                )
+            } else {
+                (0usize, 0usize)
+            };
             if let Some(b) = bucket_counts.iter_mut().find(|x| x.0 == key) {
                 b.1 += 1;
                 b.2 += var_aux_b;
+                b.3 += s31_rb;
+                b.4 += s31_pw;
             } else {
-                bucket_counts.push((key, 1, var_aux_b));
+                bucket_counts.push((key, 1, var_aux_b, s31_rb, s31_pw));
             }
         }
 
         let mut plane_specs: Vec<(bool, usize)> = Vec::with_capacity(bucket_counts.len() + 5);
-        for &(key, tcount, var_aux_sum) in &bucket_counts {
+        for &(key, tcount, var_aux_sum, s31_rb_sum, s31_pw_sum) in &bucket_counts {
             let indexed = tcount < total_tiles;
             let va_len = tcount * (key.va_slices as usize) * 256;
-            let aux_len = if matches!(
-                key.subfmt,
-                TILE_SUBFMT_BF16_SH2_SPLIT | TILE_SUBFMT_BF16_INT_PEEL
-            ) {
+            let aux_len = if key.subfmt == TILE_SUBFMT_BF16_SH2_SPLIT {
                 (var_aux_sum + 7) & !7
+            } else if key.subfmt == TILE_SUBFMT_BF16_INT_PEEL {
+                sub31_bucket_aux_len(tcount, s31_rb_sum, s31_pw_sum)
             } else {
                 tcount * (key.aux_stride_64 as usize) * 64
             };
@@ -5653,7 +5856,7 @@ pub(crate) fn encode_v3_swizzled_wave32_grid(
         }
 
         let uses_prelim1_flat = (total_tiles >= 64 && dtype != DtypeCode::F64)
-            || bucket_counts.iter().any(|&(k, _, _)| {
+            || bucket_counts.iter().any(|&(k, _, _, _, _)| {
                 matches!(
                     k.subfmt,
                     TILE_SUBFMT_PRELIM1_BF16_11B
@@ -5685,13 +5888,6 @@ pub(crate) fn encode_v3_swizzled_wave32_grid(
             } else {
                 0
             };
-            let all_scale_none = !bucket_counts.is_empty()
-                && bucket_counts.iter().all(|&(k, _, _)| k.scale_fmt == TILE_SCALE_NONE);
-            let emax_bytes = if uses_prelim1_flat || all_scale_none {
-                0
-            } else {
-                16 + active_tiles * 16
-            };
             let qz_bytes = spec
                 .optional_qzeros_bytes
                 .as_ref()
@@ -5702,7 +5898,6 @@ pub(crate) fn encode_v3_swizzled_wave32_grid(
                 + bucket_counts.len() * 32
                 + tile_dir_bytes
                 + outlier_bytes
-                + emax_bytes
                 + qz_bytes
                 + sign_bytes
         };
@@ -6252,71 +6447,104 @@ pub(crate) fn encode_v3_swizzled_wave32_grid(
         }
     }
 
-    // Uniform `TILE_SUBFMT_BF16_INT_PEEL` (`subfmt 31`, Phase V.66, Lean Primary Theorem 10)
+    // Uniform `TILE_SUBFMT_BF16_INT_PEEL` (`subfmt 31`, Phase V.68, Lean Primary Theorem 15)
     // competition (`--compact` `BF16` `LinearWeight2D`, `0 OpTypeFloat`):
-    // - Full-16-bit cascade runs FIRST: if the cascade produced a single-bucket pure-integer
-    //   matrix (`T0`, `subfmt 1` 2:4 INT4, `subfmt 2` INT4, `subfmt 4`, `subfmt 9`) with `0`
-    //   CSR outliers that is strictly smaller than `subfmt 31` (`cur_eff < eff31`), keep it!
-    // - Otherwise, adopt uniform `subfmt 31` (`Plane-A = 912 B/tile = 7.125 bpw`, `Plane-B =
-    //   ~572 B/tile`, `~7.9–8.4 bpw` average streamed at `382.8 TOPS` `OpSDot`).
+    // - Step A (`rB == 0` pure-integer cascade): ANY `0`-CSR, `0`-packed-float pure-integer
+    //   swizzled cascade (`T0`, `subfmt 1, 2, 3, 4, 5, 6, 7, 9, 10` — natural or `H_64`, single-
+    //   or multi-bucket) with `cur_eff < meta_cap` (and passing tensor roofline) wins directly (`0` `Plane-B`).
+    // - Step B (`subfmt 31`): Otherwise, adopt uniform `subfmt 31` (`Plane-A = 1,040 B/tile = 8.125 bpw`,
+    //   `clz`-octave `Plane-B`, `100%` `2^16` bit-exact).
     if use_bf16_int_peel && total_tiles >= 16 {
         let cur_info = exact_serialized_info(&slots, emit_legacy_f64_csr);
         let cur_eff = effective_len(cur_info.0, cur_info.1, cur_info.8, cur_info.9);
-        let has_bf16_packed_float = slots.iter().any(|s| {
-            s.chosen.as_ref().is_some_and(|t| {
-                matches!(
-                    t.subfmt,
-                    TILE_SUBFMT_T5_MEMSAVER_SM8_SH4
-                        | TILE_SUBFMT_PRELIM1_BF16_11B
-                        | TILE_SUBFMT_BF16_SPLIT15_6P6
-                        | TILE_SUBFMT_BF16_SPLIT8_6P5
-                        | TILE_SUBFMT_BF16_SH2_SPLIT
-                        | TILE_SUBFMT_T5_DYADIC_EXPDELTA_IU8
-                )
-            })
-        });
-        let any_sub31 = slots.iter().any(|s| {
-            s.chosen
-                .as_ref()
-                .is_some_and(|t| t.subfmt == TILE_SUBFMT_BF16_INT_PEEL)
-        });
-        let mut slots_31: Vec<SelectedTileSlot> = Vec::with_capacity(total_tiles);
-        for tile_id in 0..total_tiles {
-            let tile_m = tile_id / blks_per_row;
-            let col_blk = tile_id % blks_per_row;
-            let mut raw_16 = [[0u64; 64]; 16];
-            for row_m in 0..16 {
-                let row = tile_m * 16 + row_m;
-                let valid_k = if row < m_rows {
-                    k_cols.saturating_sub(col_blk * 64).min(64)
-                } else {
-                    0
-                };
-                let base = row * k_cols + col_blk * 64;
-                for j in 0..valid_k {
-                    raw_16[row_m][j] = read_raw_elem_u64(dtype, work_buf, base + j);
+        let all_pure_int_zero_csr = cur_info.4 == 0
+            && !cur_info.8
+            && slots.iter().all(|s| match s.chosen.as_ref() {
+                None => true,
+                Some(t) => {
+                    t.nat_csr.is_empty()
+                        && t.h64_csr.is_empty()
+                        && matches!(
+                            t.subfmt,
+                            TILE_SUBFMT_T1_SWMMAC_IU4_2OF4
+                                | TILE_SUBFMT_T2_WMMA_IU4_DENSE
+                                | TILE_SUBFMT_T2_SWMMAC_EVOD_DENSE
+                                | TILE_SUBFMT_T3_SPARSE_FINE_IU4
+                                | TILE_SUBFMT_T4_SWMMAC_IU8_2OF4
+                                | TILE_SUBFMT_T4_DUAL_S4U4_SWMMAC
+                                | TILE_SUBFMT_T4_WMMA_IU8_DENSE
+                                | TILE_SUBFMT_T5_HYBRID_12B_IU8_SP4
+                                | TILE_SUBFMT_T5_HYBRID_12B_IU8_DN4
+                        )
+                }
+            });
+        let pure_int_roofline_ok = if all_pure_int_zero_csr
+            && cur_eff < meta_cap
+            && cur_info.0 < companion_preswizzle_cap
+            && total_tiles >= 64
+            && spec.role.is_matrix_core_2d3d()
+        {
+            let mut st_tmp = TopsTierV3Stats::default();
+            for s in &slots {
+                match s.chosen.as_ref() {
+                    None => st_tmp.record_block(TopsTierV3::T0Zero, 1024, 0, false),
+                    Some(t) => st_tmp.record_block(t.tier, 1024, 0, t.h64),
                 }
             }
-            let t31 = encode_tile_bf16_int_peel(&raw_16);
-            slots_31.push(SelectedTileSlot {
-                tile_id: tile_id as u32,
-                tile_m,
-                col_blk,
-                neg_zeros: Vec::new(),
-                chosen: Some(t31),
-                demote_alt: None,
-            });
-        }
-        let info31 = exact_serialized_info(&slots_31, false);
-        let eff31 = effective_len(info31.0, info31.1, info31.8, info31.9);
-        let pure_int_cascade_won = !has_bf16_packed_float
-            && !any_sub31
-            && cur_info.2 <= 1
-            && !cur_info.8
-            && cur_eff < eff31;
-        if !pure_int_cascade_won && eff31 < meta_cap && info31.0 < companion_preswizzle_cap {
-            slots = slots_31;
-            cur_payload_len = info31.0;
+            let any_h64_cur = slots.iter().any(|s| s.chosen.as_ref().is_some_and(|t| t.h64));
+            estimate_tensor_swizzled_roofline_beats_native(
+                dtype,
+                native_bytes,
+                cur_eff,
+                total_tiles,
+                k_cols,
+                st_tmp.weighted_effective_tops().max(1.0),
+                0,
+                any_h64_cur,
+                cur_info.5.count_ones(),
+                cur_info.2,
+                cur_info.5,
+            )
+        } else {
+            cur_eff < meta_cap && cur_info.0 < companion_preswizzle_cap
+        };
+        let pure_int_cascade_won = all_pure_int_zero_csr && pure_int_roofline_ok;
+        if !pure_int_cascade_won {
+            let mut slots_31: Vec<SelectedTileSlot> = Vec::with_capacity(total_tiles);
+            for tile_id in 0..total_tiles {
+                let tile_m = tile_id / blks_per_row;
+                let col_blk = tile_id % blks_per_row;
+                let mut raw_16 = [[0u64; 64]; 16];
+                for row_m in 0..16 {
+                    let row = tile_m * 16 + row_m;
+                    let valid_k = if row < m_rows {
+                        k_cols.saturating_sub(col_blk * 64).min(64)
+                    } else {
+                        0
+                    };
+                    let base = row * k_cols + col_blk * 64;
+                    for j in 0..valid_k {
+                        raw_16[row_m][j] = read_raw_elem_u64(dtype, work_buf, base + j);
+                    }
+                }
+                let t31 = encode_tile_bf16_int_peel(&raw_16);
+                slots_31.push(SelectedTileSlot {
+                    tile_id: tile_id as u32,
+                    tile_m,
+                    col_blk,
+                    neg_zeros: Vec::new(),
+                    chosen: Some(t31),
+                    demote_alt: None,
+                });
+            }
+            let info31 = exact_serialized_info(&slots_31, false);
+            let eff31 = effective_len(info31.0, info31.1, info31.8, info31.9);
+            if eff31 < meta_cap && info31.0 < companion_preswizzle_cap {
+                slots = slots_31;
+                cur_payload_len = info31.0;
+                cur_num_buckets = info31.2;
+                cur_fam_mask = info31.5;
+            }
         }
     }
 
@@ -7573,7 +7801,7 @@ pub fn decode_swizzled_tile_rows_f64(
             }
         }
         TILE_SUBFMT_BF16_INT_PEEL => {
-            if hdr.va_slices != 3 || va.len() < 768 || hdr.scale_fmt != TILE_SCALE_EXP8_16 {
+            if hdr.va_slices != 4 || va.len() < 1024 || hdr.scale_fmt != TILE_SCALE_EXP8_16 {
                 return Err(format!(
                     "invalid subfmt 31 layout (va_slices={}, va_len={}, scale_fmt={})",
                     hdr.va_slices,
@@ -7583,15 +7811,27 @@ pub fn decode_swizzled_tile_rows_f64(
             }
             let tcount = hdr.tile_count as usize;
             let aux_base = hdr.aux_offset as usize;
-            let de_b0_off = aux_base + t_idx * 128;
-            let m_lo4_off = aux_base + tcount * 128 + t_idx * 512;
-            let hdr_off = aux_base + tcount * 640 + t_idx * 8;
-            let patch_pool_base = aux_base + tcount * 648;
-            if de_b0_off + 128 > pslice.len()
-                || m_lo4_off + 512 > pslice.len()
-                || hdr_off + 8 > pslice.len()
-            {
-                return Err("subfmt 31 aux section out of bounds".to_string());
+            let sec_b1_bytes = ((tcount + 2) & !1) * 4;
+            if aux_base + sec_b1_bytes > pslice.len() || t_idx >= tcount {
+                return Err("subfmt 31 Section B1 out of bounds".to_string());
+            }
+            let rb_u16_tile_off = u32::from_le_bytes(
+                pslice[aux_base + t_idx * 4..aux_base + t_idx * 4 + 4]
+                    .try_into()
+                    .unwrap(),
+            ) as usize;
+            let total_rb_u16 = u32::from_le_bytes(
+                pslice[aux_base + tcount * 4..aux_base + tcount * 4 + 4]
+                    .try_into()
+                    .unwrap(),
+            ) as usize;
+            let sec_b2_off = aux_base + sec_b1_bytes;
+            let sec_b2_bytes = (total_rb_u16 * 2 + 7) & !7;
+            let sec_b3_off = sec_b2_off + sec_b2_bytes;
+            let hdr_off = sec_b3_off + t_idx * 8;
+            let patch_pool_base = sec_b3_off + tcount * 8;
+            if hdr_off + 8 > pslice.len() || patch_pool_base > pslice.len() {
+                return Err("subfmt 31 Section B2/B3 out of bounds".to_string());
             }
             let ck_rel_w =
                 u32::from_le_bytes(pslice[hdr_off..hdr_off + 4].try_into().unwrap()) as usize;
@@ -7607,48 +7847,81 @@ pub fn decode_swizzled_tile_rows_f64(
             };
 
             let mut tile_u16 = [[0u16; 64]; 16];
+            let mut cur_lane_u16_off = rb_u16_tile_off;
             for lane in 0..32usize {
                 let r = lane & 15;
                 let half = lane >> 4;
                 let et = sc_raw[r];
-                let de_hi_lo = u32::from_le_bytes(
-                    va[512 + lane * 8..512 + lane * 8 + 4].try_into().unwrap(),
-                );
-                let de_hi_hi = u32::from_le_bytes(
-                    va[512 + lane * 8 + 4..512 + lane * 8 + 8].try_into().unwrap(),
-                );
-                let de_b0_w = u32::from_le_bytes(
-                    pslice[de_b0_off + lane * 4..de_b0_off + lane * 4 + 4]
-                        .try_into()
-                        .unwrap(),
-                );
+                let mut qa_lane = [0i8; 32];
+                let mut sh_lane = [0u32; 32];
+                let mut bw_lane = [0usize; 32];
+                let mut lane_bits = 0usize;
                 for b in 0..32usize {
                     let g = b >> 3;
-                    let g_pair = g >> 1;
-                    let sub = g & 1;
+                    let jb = b & 7;
+                    let qa = va[g * 256 + lane * 8 + jb] as i8;
+                    qa_lane[b] = qa;
+                    let (sh, bw) = sub31_clz_octave_sh_bw(qa.unsigned_abs() as u32);
+                    sh_lane[b] = sh;
+                    bw_lane[b] = bw as usize;
+                    lane_bits += bw as usize;
+                }
+                let hw_cnt = (lane_bits + 15) / 16;
+                if cur_lane_u16_off + hw_cnt > total_rb_u16
+                    || sec_b2_off + (cur_lane_u16_off + hw_cnt) * 2 > pslice.len()
+                {
+                    return Err("subfmt 31 lane rB halfword slice out of bounds".to_string());
+                }
+                let lane_rb_bytes =
+                    &pslice[sec_b2_off + cur_lane_u16_off * 2..sec_b2_off + (cur_lane_u16_off + hw_cnt) * 2];
+                cur_lane_u16_off += hw_cnt;
+
+                let mut bit_pos = 0usize;
+                for b in 0..32usize {
+                    let g = b >> 3;
                     let jb = b & 7;
                     let j = g * 16 + half * 8 + jb;
-                    let noff = g_pair * 256 + lane * 8 + sub * 4;
-                    let nw_hi = u32::from_le_bytes(va[noff..noff + 4].try_into().unwrap());
-                    let nw_lo = u32::from_le_bytes(
-                        pslice[m_lo4_off + noff..m_lo4_off + noff + 4]
-                            .try_into()
-                            .unwrap(),
-                    );
-                    let sm_hi4 = ((nw_hi >> (jb * 4)) & 0xF) as u16;
-                    let m_lo4 = ((nw_lo >> (jb * 4)) & 0xF) as u16;
-                    let hi2_w = if b < 16 { de_hi_lo } else { de_hi_hi };
-                    let hi2 = ((hi2_w >> ((b & 15) * 2)) & 3) as u8;
-                    let b0 = ((de_b0_w >> b) & 1) as u8;
-                    let de3 = (hi2 << 1) | b0;
-                    tile_u16[r][j] = if et == 0 || (sm_hi4 == 0 && de3 == 7) {
-                        0u16
+                    let qa = qa_lane[b];
+                    let bw = bw_lane[b];
+                    let u_val = if bw == 0 {
+                        0u32
                     } else {
-                        let sign = (sm_hi4 >> 3) & 1;
-                        let mant7 = ((sm_hi4 & 7) << 4) | m_lo4;
-                        let exp8 = et.wrapping_sub(de3) as u16;
-                        (sign << 15) | (exp8 << 7) | mant7
+                        let hw_idx = bit_pos >> 4;
+                        let bit_in_hw = bit_pos & 15;
+                        let lo16 = u16::from_le_bytes([
+                            lane_rb_bytes[hw_idx * 2],
+                            lane_rb_bytes[hw_idx * 2 + 1],
+                        ]) as u32;
+                        let hi16 = if bit_in_hw + bw > 16 {
+                            u16::from_le_bytes([
+                                lane_rb_bytes[(hw_idx + 1) * 2],
+                                lane_rb_bytes[(hw_idx + 1) * 2 + 1],
+                            ]) as u32
+                        } else {
+                            0u32
+                        };
+                        bit_pos += bw;
+                        ((lo16 | (hi16 << 16)) >> bit_in_hw) & ((1u32 << bw) - 1)
                     };
+
+                    if et == 0 || qa == 0 {
+                        tile_u16[r][j] = 0u16;
+                    } else {
+                        let a = qa.unsigned_abs() as u32;
+                        if a == 127 && u_val == 3 {
+                            // High-escape sentinel (`zDense = 0`); exact `raw16` applied from Section B4.
+                            tile_u16[r][j] = 0u16;
+                        } else {
+                            let mag = ((a << 8) - 128) + (u_val << sh_lane[b]);
+                            let msb = 31 - mag.leading_zeros();
+                            let de = 14u32.saturating_sub(msb);
+                            let exp8 = (et as u32).wrapping_sub(de) & 0xFF;
+                            let mant7 = ((mag >> (7 - de)) - 128) & 0x7F;
+                            let sign = if qa < 0 { 1u16 } else { 0u16 };
+                            tile_u16[r][j] =
+                                (sign << 15) | ((exp8 as u16) << 7) | (mant7 as u16);
+                        }
+                    }
                 }
 
                 if ((lane_mask32 >> lane) & 1) != 0 {
@@ -7662,12 +7935,16 @@ pub fn decode_swizzled_tile_rows_f64(
                         let j = g * 16 + half * 8 + jb;
                         grid[r][j] = raw16;
                     };
-                    if (pw & 0x8000_0000) == 0 {
-                        apply_patch(pw, &mut tile_u16);
-                    } else {
-                        let cnt = ((pw >> 25) & 0x3F) as usize;
-                        let extra_rel_w = (pw & 0x01FF_FFFF) as usize;
-                        for wi in 0..cnt {
+                    apply_patch(pw, &mut tile_u16);
+                    if (pw & 0x8000_0000) != 0 {
+                        let extra_rel_w = ((pw >> 21) & 0x3FF) as usize;
+                        let ew0 = read_pool_u32(extra_rel_w)?;
+                        let cnt_m1 = ((ew0 >> 21) & 0x1F) as usize;
+                        if cnt_m1 == 0 {
+                            return Err("subfmt 31 overflow patch cnt_m1 == 0".to_string());
+                        }
+                        apply_patch(ew0, &mut tile_u16);
+                        for wi in 1..cnt_m1 {
                             let ew = read_pool_u32(extra_rel_w + wi)?;
                             apply_patch(ew, &mut tile_u16);
                         }
@@ -9470,7 +9747,8 @@ mod tests {
         }
 
         // 2b. `BF16` `[128 x 512]` (`64` tiles >= 64): verify `subfmt 9` (`1,424 B`, `306.2 TOPS`)
-        // wins the `1,424 B == 1,424 B` tie over `subfmt 22` (`191.4 TFLOPS` + SWAR).
+        // wins the `1,424 B == 1,424 B` tie over `subfmt 22` (`191.4 TFLOPS` + SWAR) AND stays in
+        // single-plane `subfmt 9` (`rB == 0` Step A) on `LinearWeight2D` `--compact`.
         let mut raw_bf16_sub9 = vec![0u8; m_lg * k_lg * 2];
         for r in 0..m_lg {
             for c in 0..k_lg {
@@ -10094,10 +10372,23 @@ mod tests {
 
     #[test]
     fn test_subfmt31_bf16_int_peel_full_65280_and_cascade_roundtrip() {
-        // 1. Exhaustive round-trip across ALL 65,280 finite BF16 bit patterns (exp8 < 255),
-        //    including +0.0 (0x0000), -0.0 (0x8000), all 254 subnormals, and every normal pattern.
-        //    Pack into [1024 x 64] = 65,536 elements (64 tiles) with finite patterns in [0..65280).
-        let m = 1024usize;
+        use crate::codec::gpu_execution_metadata::parse_gpu_exec_meta_from_payload;
+        use crate::stream::{parse_v3_payload_directory, v3_plane_slice};
+
+        // 1. Exhaustive 65,536-pattern BF16 CPU round-trip:
+        //    - Rows 0..1020 (`65,280` elements) hold EVERY finite BF16 pattern (`0x0000..=0x7F7F`
+        //      and `0x8000..=0xFF7F`, including `+0.0`, `-0.0`, all 254 subnormals, and all normals).
+        //    - Rows 1020..1040 (`1,280` elements, making `65` tiles = odd `tcount == 65` so Section B1
+        //      exercises `((tcount + 2) & !1)` `0u32` alignment padding!) exercise:
+        //      * Row 1020: all `+0.0` (`e_top == 0`, `0` halfwords, `0` patches).
+        //      * Row 1021: all `-0.0` `0x8000` (`e_top == 8`, `cnt == 32` patches/lane).
+        //      * Row 1022: all subnormals (`0x0001..0x0020`, `0x8001..0x8020`, `cnt == 32` patches/lane).
+        //      * Row 1023: optimal anchor drop (`cand_e = 127 < max_exp = 128`) with high escape
+        //        (`exp8 = 128 > et = 127` -> `|qA| == 127, u == 3`), in-window `a == 127` with
+        //        `u in {0, 1, 2}` (`mant7 in {125, 126, 127}`), negative `mag == 128` (`qA == -1`),
+        //        and `cnt in {1, 2, 3}` patches across lanes.
+        //      * Rows 1024..1040: mixed deep-octave + negative high-escape + subnormal stress rows.
+        let m = 1040usize; // 65 tiles (odd tcount >= 64)
         let k = 64usize;
         let mut raw_bytes = vec![0u8; m * k * 2];
         let mut idx = 0usize;
@@ -10110,6 +10401,69 @@ mod tests {
             }
         }
         assert_eq!(idx, 65280);
+
+        let mut set_elem = |r: usize, c: usize, u: u16| {
+            let o = (r * k + c) * 2;
+            raw_bytes[o..o + 2].copy_from_slice(&u.to_le_bytes());
+        };
+        // Row 1020: all +0.0 (already 0x0000).
+        // Row 1021: all -0.0 (0x8000 -> 32 patches in lane0 and 32 patches in lane1).
+        for c in 0..64usize {
+            set_elem(1021, c, 0x8000u16);
+        }
+        // Row 1022: all non-zero subnormals.
+        for c in 0..64usize {
+            let sign = ((c as u16) & 1) << 15;
+            let mant = (((c as u16) * 3 + 1) & 0x7F).max(1);
+            set_elem(1022, c, sign | mant);
+        }
+        // Row 1023: 61 weights at exp8=126 mant7=64 (0.75), 1 high-escape at exp8=128 mant7=0 (2.0),
+        // plus mant7 in {125, 126, 127} at exp8=127 (`a == 127, u in {0,1,2}`), and negative mag=128 (`qA == -1`).
+        for c in 0..64usize {
+            let u: u16 = match c {
+                0 => 128u16 << 7,                    // +2.0 -> high escape when best_e == 127 (`qA = +127, u = 3`)
+                1 => 0x8000u16 | (127u16 << 7) | 125, // a = 127, u = 0 (`qA = -127`)
+                2 => (127u16 << 7) | 126,            // a = 127, u = 1 (`qA = +127`)
+                3 => 0x8000u16 | (127u16 << 7) | 127, // a = 127, u = 2 (`qA = -127`)
+                4 => 0x8000u16 | (120u16 << 7),      // de = 7 at et = 127, mag = 128 -> `qA = -1` (never 0!)
+                8 => (105u16 << 7) | 17,             // lane1 patch 0 (`cnt = 3` in lane1: c = 8, 9, 10)
+                9 => 0x8000u16,                      // lane1 patch 1 (`-0.0`)
+                10 => 0x0042u16,                     // lane1 patch 2 (subnormal)
+                _ => (126u16 << 7) | 64,             // +0.75 (`de = 1` at et = 127 -> `a = 48, bw = 2`)
+            };
+            set_elem(1023, c, u);
+        }
+        for r in 1024..1040usize {
+            for c in 0..64usize {
+                let u: u16 = if c == 0 {
+                    0x8000u16 | (132u16 << 7) | 3 // negative high escape
+                } else if c == 1 && (r & 1) == 0 {
+                    (90u16 << 7) | 55 // deep octave escape (`cnt = 2` in lane0)
+                } else {
+                    let sign = (((r + c) & 1) as u16) << 15;
+                    let de = ((c * 5 + r) % 6) as u16;
+                    let mant = ((r * 17 + c * 11) & 0x7F) as u16;
+                    sign | ((131u16 - de) << 7) | mant
+                };
+                set_elem(r, c, u);
+            }
+        }
+
+        // Verify Row 1023 selects optimal `e_top = 127 < max_exp = 128` and preserves `qA = -1` at `c = 4`!
+        let mut tile63_raw = [[0u64; 64]; 16];
+        for rr in 0..16usize {
+            for cc in 0..64usize {
+                let o = ((1008 + rr) * k + cc) * 2;
+                tile63_raw[rr][cc] = u16::from_le_bytes([raw_bytes[o], raw_bytes[o + 1]]) as u64;
+            }
+        }
+        let t63 = encode_tile_bf16_int_peel(&tile63_raw);
+        assert_eq!(t63.va_slices, 4);
+        assert_eq!(t63.scale_bytes[15], 127, "row 1023 must drop anchor from 128 to 127");
+        let r15_qa = unpack_va_wmma_iu8_dense_row_i8(&t63.va_bytes, 15);
+        assert_eq!(r15_qa[0], 127, "high escape +2.0 must saturate Plane-A qA to +127");
+        assert_eq!(r15_qa[4], -1, "negative mag=128 must encode centered qA = -1, never 0");
+
         let spec_c = TcasV3EncodeSpec {
             native_dtype: DtypeCode::BF16,
             activation_dtype: DtypeCode::BF16 as u8,
@@ -10131,29 +10485,95 @@ mod tests {
         .unwrap();
         assert!(!enc_c.passthrough_preferred);
         assert!(enc_c.payload.len() < raw_bytes.len());
+        let (_, meta_c, _) = parse_gpu_exec_meta_from_payload(&enc_c.payload)
+            .unwrap()
+            .expect("PLANE_ID_GPU_EXEC_META must be present");
+        assert_eq!(meta_c.emax_exp8_off_u32, 0, "duplicate emax_exp8_bytes must be 0");
+        assert_eq!(meta_c.emax_exp8_bytes_u32, 0, "duplicate emax_exp8_bytes must be 0");
+
+        let (_, ents_c) = parse_v3_payload_directory(&enc_c.payload).unwrap();
+        let swiz_c = ents_c
+            .iter()
+            .find(|e| (e.plane_flags & PLANE_FLAG_SWIZZLED_EV_OD) != 0)
+            .unwrap();
+        let sh_c =
+            parse_swizzled_tile_plane_header(v3_plane_slice(&enc_c.payload, swiz_c).unwrap())
+                .unwrap();
+        assert_eq!(sh_c.subfmt, TILE_SUBFMT_BF16_INT_PEEL);
+        assert_eq!(sh_c.va_slices, 4);
+        assert_eq!(sh_c.scale_fmt, TILE_SCALE_EXP8_16);
+        assert_eq!(sh_c.aux_stride_64, 0);
+        assert_eq!(sh_c.tile_count, 65);
+
         let mut dec_c = Vec::new();
         decode_tcas_v3(&enc_c.desc, &enc_c.payload, &mut dec_c).unwrap();
         assert_eq!(dec_c.len(), raw_bytes.len());
-        for i in 0..65280usize {
+        for i in 0..(m * k) {
             let orig_u = u16::from_le_bytes([raw_bytes[i * 2], raw_bytes[i * 2 + 1]]);
             let got_u = u16::from_le_bytes([dec_c[i * 2], dec_c[i * 2 + 1]]);
             assert_eq!(
                 got_u, orig_u,
-                "subfmt 31 exhaustive finite BF16 mismatch at i={i}: got=0x{got_u:04x} orig=0x{orig_u:04x}"
+                "subfmt 31 0-bit mismatch failure at i={i} (row={}, col={}): got=0x{got_u:04x} orig=0x{orig_u:04x}",
+                i / k,
+                i % k
             );
         }
 
-        // 2. Cascade dominance check: a pure 2:4 sparse INT4-valued BF16 matrix (`400 B/tile < 912 B`)
-        //    must stay in its smaller cascade tier (NOT inflated to subfmt 31).
+        // Verify the remaining 256 non-finite u16 patterns (exp8 == 255: Inf/NaN) round-trip
+        // bit-for-bit via passthrough, completing all 65,536 u16 patterns (`0x0000..=0xFFFF`).
+        let mut nf_bytes = vec![0u8; 16 * 64 * 2];
+        let mut nf_cnt = 0usize;
+        for raw16 in 0u32..65536u32 {
+            if ((raw16 >> 7) & 0xFF) == 255 {
+                nf_bytes[nf_cnt * 2..nf_cnt * 2 + 2].copy_from_slice(&(raw16 as u16).to_le_bytes());
+                nf_cnt += 1;
+            }
+        }
+        assert_eq!(nf_cnt, 256);
+        let spec_nf = TcasV3EncodeSpec {
+            native_dtype: DtypeCode::BF16,
+            activation_dtype: DtypeCode::BF16 as u8,
+            role: TensorRole::LinearWeight2D,
+            accuracy_mode: AccuracyMode::OutputReferredBH7,
+            bitwise_strict: false,
+            m_rows: 16,
+            k_cols: 64,
+            ..Default::default()
+        };
+        let enc_nf = encode_v3_swizzled_wave32_grid(
+            &spec_nf,
+            AccuracyMode::OutputReferredBH7,
+            &nf_bytes,
+            &nf_bytes,
+            16,
+            64,
+        )
+        .unwrap();
+        let mut dec_nf = Vec::new();
+        decode_tcas_v3(&enc_nf.desc, &enc_nf.payload, &mut dec_nf).unwrap();
+        assert_eq!(dec_nf, nf_bytes);
+
+        // 2. Step A pure-integer cascade dominance:
+        //    (a) Single-bucket 2:4 sparse INT4-valued BF16 (`448 B/tile < 1,040 B`) stays in subfmt 1.
+        //    (b) Multi-bucket pure-integer cascade (`T0` + `subfmt 1` + `subfmt 2` + `subfmt 7`, `0` CSR,
+        //        `cur_eff < eff31`) ALSO wins Step A directly without inflating to subfmt 31!
         let ms = 64usize;
         let ks = 256usize;
         let mut sp_bytes = vec![0u8; ms * ks * 2];
         for r in 0..ms {
             for c in 0..ks {
                 let u: u16 = if (c & 3) < 2 {
-                    let v = (((r + c) % 7) as f32) + 1.0;
-                    let bits = v.to_bits();
-                    (bits >> 16) as u16
+                    let v = (((r + c) % 7) as i32) + 1;
+                    // Exact BF16 integer in [1..=7] via integer bit table (`0` float ops)
+                    match v {
+                        1 => 0x3F80,
+                        2 => 0x4000,
+                        3 => 0x4040,
+                        4 => 0x4080,
+                        5 => 0x40A0,
+                        6 => 0x40C0,
+                        _ => 0x40E0,
+                    }
                 } else {
                     0u16
                 };
@@ -10182,11 +10602,60 @@ mod tests {
         .unwrap();
         assert!(!enc_sp.passthrough_preferred);
         assert!(
-            enc_sp.payload.len() < (ms / 16) * (ks / 64) * 912,
+            enc_sp.payload.len() < (ms / 16) * (ks / 64) * 1040,
             "sparse INT4 cascade matrix should stay strictly smaller than subfmt 31 Plane-A"
         );
         let mut dec_sp = Vec::new();
         decode_tcas_v3(&enc_sp.desc, &enc_sp.payload, &mut dec_sp).unwrap();
         assert_eq!(dec_sp, sp_bytes);
+
+        // Multi-bucket Step A test: tiles 0..4 are T0 (`0 B`), tiles 4..12 are `subfmt 1` (`448 B`),
+        // tiles 12..16 are dense INT4 `subfmt 2` (`576 B`) -> 2 swizzled buckets + T0 (`cur_info.2 == 2`),
+        // `cur_eff` (~8 KB) << `eff31` (~17 KB).
+        let mut mb_bytes = vec![0u8; ms * ks * 2];
+        for r in 16..ms {
+            let dense_i4 = r >= 48;
+            for c in 0..ks {
+                let u: u16 = if dense_i4 || (c & 3) < 2 {
+                    match ((r + c) % 7) + 1 {
+                        1 => 0x3F80,
+                        2 => 0x4000,
+                        3 => 0x4040,
+                        4 => 0x4080,
+                        5 => 0x40A0,
+                        6 => 0x40C0,
+                        _ => 0x40E0,
+                    }
+                } else {
+                    0u16
+                };
+                let i = r * ks + c;
+                mb_bytes[i * 2..i * 2 + 2].copy_from_slice(&u.to_le_bytes());
+            }
+        }
+        let enc_mb = encode_v3_swizzled_wave32_grid(
+            &spec_sp,
+            AccuracyMode::OutputReferredBH7,
+            &mb_bytes,
+            &mb_bytes,
+            ms,
+            ks,
+        )
+        .unwrap();
+        assert!(!enc_mb.passthrough_preferred);
+        let (_, ents_mb) = parse_v3_payload_directory(&enc_mb.payload).unwrap();
+        let swiz_mb: Vec<_> = ents_mb
+            .iter()
+            .filter(|e| (e.plane_flags & PLANE_FLAG_SWIZZLED_EV_OD) != 0)
+            .collect();
+        assert_eq!(swiz_mb.len(), 2, "multi-bucket Step A pure-int cascade must win directly");
+        for e in &swiz_mb {
+            let sh = parse_swizzled_tile_plane_header(v3_plane_slice(&enc_mb.payload, e).unwrap())
+                .unwrap();
+            assert_ne!(sh.subfmt, TILE_SUBFMT_BF16_INT_PEEL);
+        }
+        let mut dec_mb = Vec::new();
+        decode_tcas_v3(&enc_mb.desc, &enc_mb.payload, &mut dec_mb).unwrap();
+        assert_eq!(dec_mb, mb_bytes);
     }
 }

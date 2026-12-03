@@ -11,7 +11,8 @@
 //! `bufferDeviceAddress`, `timelineSemaphore`, `synchronization2`, `push_descriptor`, `external_memory_*`,
 //! `memory_budget`), selects an optimal compute queue family and memory types, creates the logical
 //! `VkDevice`, and builds an immutable `VulkanExecProfile` honoring deterministic verification overrides
-//! (`LSI4_VULKAN_FORCE_TIER`, `LSI4_VULKAN_FORCE_STORAGE`, `LSI4_VULKAN_SUBGROUP_SIZE`).
+//! (`LSI4_VULKAN_FORCE_TIER`, `LSI4_VULKAN_FORCE_STORAGE`, `LSI4_VULKAN_SUBGROUP_SIZE`,
+//! `LSI4_VULKAN_LOCAL_SIZE_X`).
 //!
 //! Used by: `crate::backends::vulkan::{allocator, pipeline_cache, command_graph, launchers, mod}`.
 //! Calls: `crate::backends::vulkan::loader`.
@@ -197,16 +198,22 @@ pub struct VulkanDeviceCaps {
     pub memory_types: VulkanMemoryTypes,
 }
 
-/// Optional deterministic environment overrides for cross-tier / cross-storage portability audits.
+/// Optional deterministic environment overrides for cross-tier / cross-storage / dynamic-workgroup
+/// portability audits.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct VulkanProfileOverrides {
     pub force_tier: Option<VulkanTier>,
     pub force_storage: Option<VulkanStorageProfile>,
     pub force_subgroup_size: Option<u32>,
+    pub force_local_size_x: Option<u32>,
 }
 
+/// Alias for [`VulkanProfileOverrides`] used by cross-profile and dynamic `local_size_x` harnesses.
+pub type VulkanEnvOverrides = VulkanProfileOverrides;
+
 impl VulkanProfileOverrides {
-    /// Parse `LSI4_VULKAN_FORCE_TIER`, `LSI4_VULKAN_FORCE_STORAGE`, and `LSI4_VULKAN_SUBGROUP_SIZE`.
+    /// Parse `LSI4_VULKAN_FORCE_TIER`, `LSI4_VULKAN_FORCE_STORAGE`, `LSI4_VULKAN_SUBGROUP_SIZE`,
+    /// and `LSI4_VULKAN_LOCAL_SIZE_X`.
     pub fn from_env() -> Result<Self, String> {
         let force_tier = match std::env::var("LSI4_VULKAN_FORCE_TIER")
             .ok()
@@ -264,10 +271,34 @@ impl VulkanProfileOverrides {
             }
         };
 
+        let force_local_size_x = match std::env::var("LSI4_VULKAN_LOCAL_SIZE_X")
+            .ok()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .as_deref()
+        {
+            None | Some("") | Some("auto") => None,
+            Some(raw) => {
+                let wg: u32 = raw.parse().map_err(|_| {
+                    format!(
+                        "invalid LSI4_VULKAN_LOCAL_SIZE_X='{}' (expected auto|64|128|256)",
+                        raw
+                    )
+                })?;
+                if !matches!(wg, 64 | 128 | 256) {
+                    return Err(format!(
+                        "unsupported LSI4_VULKAN_LOCAL_SIZE_X={} (expected 64, 128, or 256)",
+                        wg
+                    ));
+                }
+                Some(wg)
+            }
+        };
+
         Ok(Self {
             force_tier,
             force_storage,
             force_subgroup_size,
+            force_local_size_x,
         })
     }
 }
@@ -528,43 +559,93 @@ impl VulkanExecProfile {
         }
 
         let can_pin_subgroup = caps.subgroup_size_control && caps.subgroup_required_compute_stage;
-        let (target_subgroup_size, require_subgroup_size_control) =
-            if let Some(req) = overrides.force_subgroup_size {
-                if can_pin_subgroup && req >= caps.min_subgroup_size && req <= caps.max_subgroup_size
-                {
-                    (req, true)
-                } else if req == caps.default_subgroup_size {
-                    (req, false)
-                } else {
-                    return Err(format!(
-                        "LSI4_VULKAN_SUBGROUP_SIZE={} unsupported on '{}' (default={}, range=[{}, {}], control={})",
-                        req,
-                        caps.device_name,
-                        caps.default_subgroup_size,
-                        caps.min_subgroup_size,
-                        caps.max_subgroup_size,
-                        can_pin_subgroup
-                    ));
-                }
-            } else if can_pin_subgroup
-                && caps.min_subgroup_size <= 32
-                && caps.max_subgroup_size >= 32
+        let target_subgroup_size = if let Some(req) = overrides.force_subgroup_size {
+            if (can_pin_subgroup
+                && req >= caps.min_subgroup_size
+                && req <= caps.max_subgroup_size)
+                || req == caps.default_subgroup_size
             {
-                // Pin subgroup size to 32 when supported (for example Mesa RADV GFX1201, which
-                // defaults to 64 with min=32, max=64) so Wave32 CoopMat and 16-row V3LT tiles
-                // map 1:1 with zero cross-half lane waste.
-                (32, true)
+                req
             } else {
-                (caps.default_subgroup_size.max(8), false)
-            };
-
-        let default_local_size_x = if caps.max_compute_work_group_invocations >= 256
-            && caps.max_compute_work_group_size[0] >= 256
-            && storage_profile == VulkanStorageProfile::Full
+                return Err(format!(
+                    "LSI4_VULKAN_SUBGROUP_SIZE={} unsupported on '{}' (default={}, range=[{}, {}], control={})",
+                    req,
+                    caps.device_name,
+                    caps.default_subgroup_size,
+                    caps.min_subgroup_size,
+                    caps.max_subgroup_size,
+                    can_pin_subgroup
+                ));
+            }
+        } else if can_pin_subgroup
+            && caps.min_subgroup_size <= 32
+            && caps.max_subgroup_size >= 32
         {
-            256
+            // Pin subgroup size to 32 when supported (for example Mesa RADV GFX1201, which
+            // defaults to 64 with min=32, max=64) so Wave32 CoopMat and 16-row V3LT tiles
+            // map 1:1 with zero cross-half lane waste.
+            32
         } else {
-            128.min(caps.max_compute_work_group_invocations)
+            caps.default_subgroup_size.max(8)
+        };
+        // Whenever `VK_EXT_subgroup_size_control` (`requiredSubgroupSize`) is available and
+        // `target_subgroup_size` lies within `[minSubgroupSize, maxSubgroupSize]`, ALWAYS pin
+        // `VkPipelineShaderStageRequiredSubgroupSizeCreateInfo` (even when equal to
+        // `default_subgroup_size`) so `gl_SubgroupSize == target_subgroup_size == SPEC_SUBGROUP_SIZE`
+        // (`constant_id = 3`) holds deterministically across every compute shader.
+        let require_subgroup_size_control = can_pin_subgroup
+            && target_subgroup_size >= caps.min_subgroup_size
+            && target_subgroup_size <= caps.max_subgroup_size;
+
+        let hw_max_wg_x = caps
+            .max_compute_work_group_invocations
+            .min(caps.max_compute_work_group_size[0]);
+        let default_local_size_x = if let Some(req_wg) = overrides.force_local_size_x {
+            if !matches!(req_wg, 64 | 128 | 256) {
+                return Err(format!(
+                    "unsupported LSI4_VULKAN_LOCAL_SIZE_X={} (expected 64, 128, or 256)",
+                    req_wg
+                ));
+            }
+            if req_wg > caps.max_compute_work_group_invocations
+                || req_wg > caps.max_compute_work_group_size[0]
+            {
+                return Err(format!(
+                    "LSI4_VULKAN_LOCAL_SIZE_X={} exceeds '{}' hardware workgroup limits (max_invocations={}, max_size_x={})",
+                    req_wg,
+                    caps.device_name,
+                    caps.max_compute_work_group_invocations,
+                    caps.max_compute_work_group_size[0]
+                ));
+            }
+            if req_wg < target_subgroup_size || (req_wg % target_subgroup_size) != 0 {
+                return Err(format!(
+                    "LSI4_VULKAN_LOCAL_SIZE_X={} is incompatible with target_subgroup_size={} on '{}'",
+                    req_wg, target_subgroup_size, caps.device_name
+                ));
+            }
+            req_wg
+        } else {
+            let preferred_cap = match storage_profile {
+                VulkanStorageProfile::Full => 256u32,
+                VulkanStorageProfile::Core13 => 128u32,
+            };
+            let eff_max = hw_max_wg_x.min(preferred_cap);
+            if eff_max >= 256 {
+                256
+            } else if eff_max >= 128 {
+                128
+            } else if eff_max >= 64 {
+                64
+            } else {
+                return Err(format!(
+                    "Vulkan device '{}' max compute workgroup x ({}, max_invocations={}, max_size_x={}) is below minimum 64",
+                    caps.device_name,
+                    hw_max_wg_x,
+                    caps.max_compute_work_group_invocations,
+                    caps.max_compute_work_group_size[0]
+                ));
+            }
         };
 
         let max_shared_mem_bytes = if caps.max_compute_shared_memory_size >= 32_768
@@ -615,7 +696,7 @@ impl VulkanExecProfile {
             }
         };
         format!(
-            "Vulkan {}.{}.{} | {} | decode={} prefill(int={},fp16={},bf16={}) | {} | sg={}(pin={}) | cm(i8={},f16={},bf16={}) | push_desc={} bda={} dmabuf={} host_ext={}",
+            "Vulkan {}.{}.{} | {} | decode={} prefill(int={},fp16={},bf16={}) | {} | wg={} sg={}(pin={}) | cm(i8={},f16={},bf16={}) | push_desc={} bda={} dmabuf={} host_ext={}",
             vk_api_version_major(caps.api_version),
             vk_api_version_minor(caps.api_version),
             vk_api_version_patch(caps.api_version),
@@ -625,6 +706,7 @@ impl VulkanExecProfile {
             self.prefill_fp16_tier.as_str(),
             self.prefill_bf16_tier.as_str(),
             self.storage_profile.as_str(),
+            self.default_local_size_x,
             self.target_subgroup_size,
             self.require_subgroup_size_control,
             fmt_shape(self.coop_int8_shape),

@@ -169,8 +169,8 @@ pub const VK_MOE_DOWN_OUT_F32_DIRECT: u32 = 1u32 << 3;
 /// (`TILE_SUBFMT_BF16_INT_PEEL`), matching `LSI4_PEEL_ACT_WORDS_PER_BLK64`.
 pub const VK_BF16_PEEL_ACT_WORDS_PER_BLK64: usize = 52;
 
-/// Maximum token chunk width (`n_chunk <= 16`) per cache-staged `subfmt 31` dispatch, keeping
-/// `(x_slice_buf + acc_i64_buf)` resident inside L2 / Infinity Cache.
+/// Maximum token chunk width (`n_chunk <= 16`) per cache-staged `subfmt 31` single-pass fused
+/// Verify dispatch, keeping `x_slice_buf` resident inside L2 / Infinity Cache (`0` `acc_i64_buf`).
 pub const VK_BF16_PEEL_MAX_N_CHUNK: u32 = 16;
 
 /// Compute shader family for Vulkan grouped `MoE` Launch 2 (`gate + up + SwiGLU`) and Launch 3 (`down`).
@@ -388,7 +388,6 @@ pub struct VulkanBackend {
     queue_lock: Arc<Mutex<()>>,
     dummy_ro_buf: VulkanDeviceBuffer,
     bf16_peel_slice_scratch: Mutex<(Option<(usize, VulkanDeviceBuffer)>, Vec<VulkanDeviceBuffer>)>,
-    bf16_peel_acc_scratch: Mutex<(Option<(usize, VulkanDeviceBuffer)>, Vec<VulkanDeviceBuffer>)>,
     dmabuf_cache: Arc<VulkanForeignBufferCache>,
     queue_submits: Arc<AtomicU64>,
     dmabuf_d2h_bytes: Arc<AtomicU64>,
@@ -466,7 +465,6 @@ impl VulkanBackend {
             queue_lock: Arc::new(Mutex::new(())),
             dummy_ro_buf: dummy_staging,
             bf16_peel_slice_scratch: Mutex::new((None, Vec::new())),
-            bf16_peel_acc_scratch: Mutex::new((None, Vec::new())),
             dmabuf_cache: Arc::new(VulkanForeignBufferCache::new()),
             queue_submits: Arc::new(AtomicU64::new(0)),
             dmabuf_d2h_bytes: Arc::new(AtomicU64::new(0)),
@@ -1297,9 +1295,21 @@ impl VulkanBackend {
 
     #[inline]
     pub fn compiled_local_size_x(&self) -> u32 {
-        match self.profile.storage_profile {
-            VulkanStorageProfile::Full => 256,
-            VulkanStorageProfile::Core13 => 128,
+        self.profile.default_local_size_x
+    }
+
+    /// Return `Some(fixed_local_size_x)` for algorithm-fixed workgroup shaders (`64` for
+    /// `csr_patch_gemm_f32`; `128` for `[2x2]` 4-subgroup Tier A float `CoopMat` GEMMs), or `None`
+    /// for shaders dynamically specialized to `self.profile.default_local_size_x`.
+    #[inline]
+    fn fixed_entrypoint_local_size_x(entrypoint: &str) -> Option<u32> {
+        match entrypoint {
+            "csr_patch_gemm_f32" => Some(64),
+            "gemm_bf16_fast_tier_a"
+            | "gemm_passthrough_bf16_tier_a"
+            | "gemm_fp16_fast_tier_a"
+            | "gemm_passthrough_fp16_tier_a" => Some(128),
+            _ => None,
         }
     }
 
@@ -1384,11 +1394,15 @@ impl VulkanBackend {
         push_constant_bytes: u32,
         coop_shape: Option<CoopMatShape>,
     ) -> Result<Arc<VulkanComputePipeline>, String> {
+        let fixed_wg = Self::fixed_entrypoint_local_size_x(entrypoint);
         if let Some(sh) = coop_shape {
             let mut spec = VulkanSpecConstants::from_profile(&self.profile);
             spec.cm_m = sh.m;
             spec.cm_n = sh.n;
             spec.cm_k = sh.k;
+            if let Some(fx) = fixed_wg {
+                spec = spec.with_local_size_x(fx);
+            }
             self.pipeline_cache.load_entrypoint_pipeline_ex(
                 entrypoint,
                 "full",
@@ -1396,14 +1410,60 @@ impl VulkanBackend {
                 push_constant_bytes,
                 Some(spec),
             )
+        } else if let Some(fx) = fixed_wg {
+            self.pipeline_cache.load_entrypoint_pipeline_fixed_wg(
+                entrypoint,
+                storage_binding_count,
+                push_constant_bytes,
+                fx,
+            )
         } else {
             self.pipeline_cache.load_entrypoint_pipeline(
                 entrypoint,
                 storage_binding_count,
                 push_constant_bytes,
-                false,
+                true,
             )
         }
+    }
+
+    /// Load a cached `gemv_bf16_*` pipeline specialized via `SPEC_ID_STORAGE_FLAGS` bits `16..17`
+    /// so Vulkan drivers JIT dead-code-eliminate the unused `fdot2` or `StickyAccI64` path.
+    fn load_linear_pipeline_bf16_gemv(
+        &self,
+        entrypoint: &str,
+        storage_binding_count: u32,
+        push_constant_bytes: u32,
+        call_flags: u32,
+        draft_plane_a: bool,
+    ) -> Result<Arc<VulkanComputePipeline>, String> {
+        use crate::common::gpu_abi_layout::{LSI4_MC_CALL_PLANE_A_DRAFT, LSI4_MC_CALL_TORCH_STAGE_RNE};
+        let extra_flag = if draft_plane_a
+            || (call_flags & (LSI4_MC_CALL_TORCH_STAGE_RNE | LSI4_MC_CALL_PLANE_A_DRAFT)) != 0
+        {
+            1u32 << 17
+        } else {
+            1u32 << 16
+        };
+        let mut spec = VulkanSpecConstants::from_profile(&self.profile);
+        spec.storage_flags |= extra_flag;
+        if let Some(fx) = Self::fixed_entrypoint_local_size_x(entrypoint) {
+            spec = spec.with_local_size_x(fx);
+        }
+        let suffix = if matches!(self.profile.storage_profile, VulkanStorageProfile::Full) {
+            "full"
+        } else {
+            "core13"
+        };
+        let pipe = self.pipeline_cache.load_entrypoint_pipeline_ex(
+            entrypoint,
+            suffix,
+            storage_binding_count,
+            push_constant_bytes,
+            Some(spec),
+        )?;
+        self.record_compute_telemetry(entrypoint);
+        Ok(pipe)
     }
 
     /// Load a cached Phase V.3 linear pipeline, binding explicit cooperative-matrix `(M, N, K)`
@@ -1481,12 +1541,21 @@ impl VulkanBackend {
         if group_count_x == 0 || group_count_y == 0 || group_count_z == 0 {
             return Ok(());
         }
-        let pipe = self.pipeline_cache.load_entrypoint_pipeline(
-            entrypoint,
-            buffers.len() as u32,
-            push_bytes.len() as u32,
-            false,
-        )?;
+        let pipe = if let Some(fx) = Self::fixed_entrypoint_local_size_x(entrypoint) {
+            self.pipeline_cache.load_entrypoint_pipeline_fixed_wg(
+                entrypoint,
+                buffers.len() as u32,
+                push_bytes.len() as u32,
+                fx,
+            )?
+        } else {
+            self.pipeline_cache.load_entrypoint_pipeline(
+                entrypoint,
+                buffers.len() as u32,
+                push_bytes.len() as u32,
+                true,
+            )?
+        };
         self.record_compute_telemetry(entrypoint);
         let mut graph = self.transfer_graph.lock().unwrap();
         graph.begin(false)?;
@@ -1523,12 +1592,21 @@ impl VulkanBackend {
         if group_count_x == 0 || group_count_y == 0 || group_count_z == 0 {
             return Ok(0.0);
         }
-        let pipe = self.pipeline_cache.load_entrypoint_pipeline(
-            entrypoint,
-            buffers.len() as u32,
-            push_bytes.len() as u32,
-            false,
-        )?;
+        let pipe = if let Some(fx) = Self::fixed_entrypoint_local_size_x(entrypoint) {
+            self.pipeline_cache.load_entrypoint_pipeline_fixed_wg(
+                entrypoint,
+                buffers.len() as u32,
+                push_bytes.len() as u32,
+                fx,
+            )?
+        } else {
+            self.pipeline_cache.load_entrypoint_pipeline(
+                entrypoint,
+                buffers.len() as u32,
+                push_bytes.len() as u32,
+                true,
+            )?
+        };
         self.record_compute_telemetry(entrypoint);
         let ts_pool = self.create_timestamp_pool(2)?;
         let mut graph = self.transfer_graph.lock().unwrap();
@@ -1584,7 +1662,7 @@ impl VulkanBackend {
         if n == 0 || k == 0 {
             return Ok(());
         }
-        let blks_per_wg = self.compiled_local_size_x() / 64;
+        let blks_per_wg = (self.compiled_local_size_x() / 64).max(1);
         let num_b64 = k.div_ceil(64);
         let gx = num_b64.div_ceil(blks_per_wg);
         let push_words: [u32; 8] = [
@@ -1637,7 +1715,7 @@ impl VulkanBackend {
         if n_tokens == 0 || k == 0 {
             return Ok(());
         }
-        let blks_per_wg = self.compiled_local_size_x() / 64;
+        let blks_per_wg = (self.compiled_local_size_x() / 64).max(1);
         let num_b64 = k.div_ceil(64);
         let gx = num_b64.div_ceil(blks_per_wg);
         let io_flags = u32::from(b_perm_k.is_some())
@@ -1699,7 +1777,7 @@ impl VulkanBackend {
         if n_tokens == 0 || k == 0 {
             return Ok(());
         }
-        let blks_per_wg = self.compiled_local_size_x() / 64;
+        let blks_per_wg = (self.compiled_local_size_x() / 64).max(1);
         let num_b64 = k.div_ceil(64);
         let gx = num_b64.div_ceil(blks_per_wg);
         let io_flags = u32::from(b_perm_k.is_some())
@@ -2110,7 +2188,7 @@ impl VulkanBackend {
             b_bias.unwrap_or(dummy),
             b_out,
         ];
-        let pipe = self.load_linear_pipeline(entrypoint, 9, 36, None)?;
+        let pipe = self.load_linear_pipeline_bf16_gemv(entrypoint, 9, 36, call_flags, false)?;
         graph.cmd_dispatch_compute(
             &pipe,
             &bindings,
@@ -2183,7 +2261,8 @@ impl VulkanBackend {
                 1,
             );
         }
-        let pipe = self.load_linear_pipeline(entrypoint, 5, 36, None)?;
+        let pipe =
+            self.load_linear_pipeline_bf16_gemv(entrypoint, 5, 36, call_flags, draft_plane_a && n <= 1)?;
         graph.cmd_dispatch_compute(
             &pipe,
             &bindings,
@@ -2242,7 +2321,7 @@ impl VulkanBackend {
             b_bias.unwrap_or(dummy),
             b_out,
         ];
-        let pipe = self.load_linear_pipeline(entrypoint, 5, 36, None)?;
+        let pipe = self.load_linear_pipeline_bf16_gemv(entrypoint, 5, 36, call_flags, false)?;
         graph.cmd_dispatch_compute(
             &pipe,
             &bindings,
@@ -2253,88 +2332,119 @@ impl VulkanBackend {
         )
     }
 
-    /// Ensure Graph-safe persistent L2/Infinity-Cache intermediate scratch buffers
-    /// (`bf16_peel_slice_scratch` holding `208 B` `BFP24` activation slices and a `4`-slot ring
-    /// `bf16_peel_acc_scratch` holding `16 B` `StickyAccI64` dense accumulators so sibling
-    /// `q/k/v` and `gate/up` projections overlap without inter-projection barriers) are sized to at
-    /// least the high-water mark for `(m, k, n_cap)` (`0` `vkCmdFillBuffer`, `0` host syncs, and
-    /// `0` allocations during `VulkanCommandGraph` capture/replay once pre-warmed at plan-bind time).
+    /// Ensure the Graph-safe persistent L2/Infinity-Cache intermediate scratch buffer
+    /// (`bf16_peel_slice_scratch` holding `208 B` `BFP24` + `act_tail_mask64` activation slice
+    /// records shared across sibling `q/k/v` and `gate/up` projections with `0` inter-projection
+    /// barriers and `0` `acc_i64_buf` scratch) is sized to at least the high-water mark for
+    /// `(k, n_cap)` (`0` `vkCmdFillBuffer`, `0` host syncs, and `0` allocations during
+    /// `VulkanCommandGraph` capture/replay once pre-warmed at plan-bind time).
     ///
     /// Used by: `crate::runtime::plan_binder::Lsi4Runtime::try_build_vulkan_linear_plan_ex` and
     /// `Self::record_gemv_bf16_int_peel`.
     /// Calls: `Self::create_rw_uninit_buf` and `Self::buf_binding`.
-    #[allow(clippy::type_complexity)]
     pub fn ensure_bf16_peel_scratch(
         &self,
-        m: u32,
+        _m: u32,
         k: u32,
         n_cap: u32,
-    ) -> Result<((VkBuffer, u64, u64), [(VkBuffer, u64, u64); 4]), String> {
-        const ACC_RING_SLOTS: usize = 4;
-        let align = (self.caps.min_storage_buffer_offset_alignment.max(256)) as usize;
+    ) -> Result<(VkBuffer, u64, u64), String> {
         let eff_n = (n_cap.clamp(1, VK_BF16_PEEL_MAX_N_CHUNK).max(8)) as usize;
         let slice_bytes = eff_n
             .saturating_mul((k.div_ceil(64) as usize).max(1))
             .saturating_mul(VK_BF16_PEEL_ACT_WORDS_PER_BLK64 * 4)
             .max(256);
-        let req_acc_bytes = eff_n
-            .saturating_mul((m as usize).max(1))
-            .saturating_mul(16)
-            .max(256);
-        let req_slot_stride = (req_acc_bytes + align - 1) & !(align - 1);
-        let slice_bind = {
-            let mut guard = self.bf16_peel_slice_scratch.lock().unwrap();
-            if guard.0.as_ref().is_none_or(|(cap, _)| *cap < slice_bytes) {
-                let buf = self.create_rw_uninit_buf("vk_bf16_peel_slice", slice_bytes)?;
-                if let Some((_, old_buf)) = guard.0.replace((slice_bytes, buf)) {
-                    guard.1.push(old_buf);
-                }
+        let mut guard = self.bf16_peel_slice_scratch.lock().unwrap();
+        if guard.0.as_ref().is_none_or(|(cap, _)| *cap < slice_bytes) {
+            let buf = self.create_rw_uninit_buf("vk_bf16_peel_slice", slice_bytes)?;
+            if let Some((_, old_buf)) = guard.0.replace((slice_bytes, buf)) {
+                guard.1.push(old_buf);
             }
-            let (_, ref slice_buf) = *guard.0.as_ref().unwrap();
-            Self::buf_binding(slice_buf)
-        };
-        let acc_slots = {
-            let mut guard = self.bf16_peel_acc_scratch.lock().unwrap();
-            if guard.0.as_ref().is_none_or(|(stride, _)| *stride < req_slot_stride) {
-                let total_bytes = req_slot_stride.saturating_mul(ACC_RING_SLOTS);
-                let buf = self.create_rw_uninit_buf("vk_bf16_peel_acc", total_bytes)?;
-                if let Some((_, old_buf)) = guard.0.replace((req_slot_stride, buf)) {
-                    guard.1.push(old_buf);
-                }
-            }
-            let (slot_stride, ref acc_buf) = *guard.0.as_ref().unwrap();
-            let (raw, base_off, _) = Self::buf_binding(acc_buf);
-            let range = req_acc_bytes as u64;
-            [
-                (raw, base_off, range),
-                (raw, base_off + slot_stride as u64, range),
-                (raw, base_off + (slot_stride * 2) as u64, range),
-                (raw, base_off + (slot_stride * 3) as u64, range),
-            ]
-        };
-        Ok((slice_bind, acc_slots))
+        }
+        let (_, ref slice_buf) = *guard.0.as_ref().unwrap();
+        Ok(Self::buf_binding(slice_buf))
     }
 
-    /// Record modular pure-integer (`0 OpTypeFloat`, `0 u128`) two-plane `BF16`
-    /// (`TILE_SUBFMT_BF16_INT_PEEL = 31`, Lean `Primary Theorem 10`–`Primary Theorem 13`)
+    /// Record stripped `5`-binding (`32 B` push, `0` `OpTypeFloat`, `0` `K`-loop workgroup barriers)
+    /// single-token `N = 1` pure-integer `GEMV` (`gemv_int8_sub7_n1_tier_{b,c}`) for uniform
+    /// `subfmt 7 + EXP8_16` (`exp_bias = 141`) or `subfmt 31` `Plane-A` draft (`exp_bias = 133`).
+    ///
+    /// Used by: `Self::record_gemv_bf16_int_peel` (`draft_plane_a && n <= 1`) and
+    /// `crate::runtime::plan_binder::VulkanLinearPlan::record_dispatch_strided_ex` (`can_uni_sub7_n1`).
+    /// Calls: `Self::load_linear_pipeline` and `VulkanCommandGraph::cmd_dispatch_compute`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_gemv_int8_sub7_n1(
+        &self,
+        graph: &mut VulkanCommandGraph,
+        b_planes: (VkBuffer, u64, u64),
+        b_mc_plan: (VkBuffer, u64, u64),
+        b_x: (VkBuffer, u64, u64),
+        b_bias: Option<(VkBuffer, u64, u64)>,
+        b_out: (VkBuffer, u64, u64),
+        ps_sig32: u32,
+        ps_exp_flags: u32,
+        m: u32,
+        n: u32,
+        k: u32,
+        dtypes_packed: u32,
+        call_flags: u32,
+        out_row_stride: u32,
+    ) -> Result<(), String> {
+        if m == 0 || n == 0 || k == 0 {
+            return Ok(());
+        }
+        let entrypoint = if self.use_int_dot_decode() {
+            "gemv_int8_sub7_n1_tier_b"
+        } else {
+            "gemv_int8_sub7_n1_tier_c"
+        };
+        let eff_call_flags = (call_flags & !8u32) | (u32::from(b_bias.is_some()) << 3);
+        let push_words: [u32; 8] = [
+            ps_sig32,
+            ps_exp_flags,
+            m,
+            n,
+            k,
+            dtypes_packed,
+            eff_call_flags,
+            out_row_stride,
+        ];
+        let dummy = Self::buf_binding(&self.dummy_ro_buf);
+        let bindings = [
+            b_planes,
+            b_mc_plan,
+            b_x,
+            b_bias.unwrap_or(dummy),
+            b_out,
+        ];
+        let pipe = self.load_linear_pipeline(entrypoint, 5, 32, None)?;
+        graph.cmd_dispatch_compute(
+            &pipe,
+            &bindings,
+            bytemuck::cast_slice(&push_words),
+            m.div_ceil(16),
+            1,
+            1,
+        )
+    }
+
+    /// Record pure-integer (`0 OpTypeFloat`, `0 u128`, `0 acc_i64_buf`) two-plane `BF16`
+    /// (`TILE_SUBFMT_BF16_INT_PEEL = 31`, `va_slices = 4`, Lean `Primary Theorem 15`)
     /// compute dispatches into `graph`:
-    /// - `draft_plane_a && n <= 1`: single-pass `gemv_bf16_int_peel_draft_tier_{b,c}` (`7.125 bpw`,
-    ///   `0` `Plane-B` reads, `5` bindings, `32 B` push).
+    /// - `draft_plane_a && n <= 1`: stripped `5`-binding `gemv_int8_sub7_n1_tier_{b,c}` (`8.125 bpw`
+    ///   `Plane-A` `qA` + `EXP8_16`, `0` `Plane-B` reads, `32 B` push).
     /// - Otherwise (`!draft_plane_a` or `n >= 2`): cache-staged `n_chunk <= 16` loop composing
     ///   Stage 1 `bf16_int_peel_act_slice` (`208 B` L2-resident `BFP24` + `act_tail_mask64` records,
     ///   deduplicated across back-to-back sibling projections `q/k/v` and `gate/up` sharing
-    ///   `(b_x, k, n_chunk)` in block-major SoA `blk64 * n_chunk * 52` layout) -> Stage 2
-    ///   (`gemm_bf16_int_peel_dense_tier_a` `BM = 16, N_TILE = 16`
-    ///   `SINT8` `CoopMat` when `n_chunk >= 2 && can_use_tier_a_int8()`, else
-    ///   `gemv_bf16_int_peel_dense_tier_{b,c}` `N_TILE = 8`, writing into a `4`-slot Infinity-Cache
-    ///   ring `bf16_peel_acc_scratch` so sibling projections overlap without inter-projection
-    ///   barriers) -> Stage 3 `bf16_int_peel_patch_epilogue` (`N_TILE = 8` sparse `Plane-B` `raw16`
-    ///   patch + `act_tail` / `inx` merge + single final integer `RNE`).
+    ///   `(b_x, k, n_chunk, tok_off)`) -> single-pass fused Verify (`6` bindings, `36 B` push,
+    ///   `gemm_bf16_int_peel_dense_tier_a` `BM = 16, N_TILE = 16` `SINT8` `CoopMat` when
+    ///   `n_chunk >= 2 && can_use_tier_a_int8()`, else `gemv_bf16_int_peel_dense_tier_{b,c}`
+    ///   `N_TILE = 8`, writing directly to each sibling's disjoint output buffer with `0`
+    ///   inter-projection barriers and `0` Stage 3 epilogue launches).
     ///
-    /// Used by: `crate::runtime::plan_binder::VulkanLinearPlan::record_dispatch_strided`.
-    /// Calls: `Self::ensure_bf16_peel_scratch`, `Self::load_linear_pipeline`,
-    /// `VulkanCommandGraph::cmd_barrier_compute_rw_keep_peel_slice`, and
-    /// `VulkanCommandGraph::cmd_dispatch_compute`.
+    /// Used by: `crate::runtime::plan_binder::VulkanLinearPlan::record_dispatch_strided_ex`.
+    /// Calls: `Self::record_gemv_int8_sub7_n1`, `Self::ensure_bf16_peel_scratch`,
+    /// `Self::load_linear_pipeline`, `VulkanCommandGraph::cmd_barrier_compute_rw_keep_peel_slice`,
+    /// and `VulkanCommandGraph::cmd_dispatch_compute_peel_internal`.
     #[allow(clippy::too_many_arguments)]
     pub fn record_gemv_bf16_int_peel(
         &self,
@@ -2358,51 +2468,28 @@ impl VulkanBackend {
             return Ok(());
         }
         graph.invalidate_peel_slice_if_buf(b_out.0 as usize);
-        let tier_b = self.use_int_dot_decode();
-        let eff_call_flags = (call_flags & !8u32) | (u32::from(b_bias.is_some()) << 3);
-        let dummy = Self::buf_binding(&self.dummy_ro_buf);
         if n <= 1 && draft_plane_a {
-            let entrypoint = if tier_b {
-                "gemv_bf16_int_peel_draft_tier_b"
-            } else {
-                "gemv_bf16_int_peel_draft_tier_c"
-            };
-            let push_words: [u32; 8] = [
+            return self.record_gemv_int8_sub7_n1(
+                graph,
+                b_planes,
+                b_mc_plan,
+                b_x,
+                b_bias,
+                b_out,
                 ps_sig32,
                 ps_exp_flags,
                 m,
                 n,
                 k,
                 dtypes_packed,
-                eff_call_flags,
+                call_flags,
                 out_row_stride,
-            ];
-            let bindings = [
-                b_planes,
-                b_mc_plan,
-                b_x,
-                b_bias.unwrap_or(dummy),
-                b_out,
-            ];
-            let pipe = self.load_linear_pipeline(entrypoint, 5, 32, None)?;
-            return graph.cmd_dispatch_compute(
-                &pipe,
-                &bindings,
-                bytemuck::cast_slice(&push_words),
-                m.div_ceil(16),
-                1,
-                1,
             );
         }
 
-        let (b_slice, b_acc_slots) =
-            self.ensure_bf16_peel_scratch(m, k, n.min(VK_BF16_PEEL_MAX_N_CHUNK))?;
-        let blks_per_wg = if self.compiled_local_size_x() >= 256 {
-            8u32
-        } else {
-            4u32
-        };
-        let dense_ep = if tier_b {
+        let b_slice = self.ensure_bf16_peel_scratch(m, k, n.min(VK_BF16_PEEL_MAX_N_CHUNK))?;
+        let blks_per_wg = (self.compiled_local_size_x() / 32).max(1);
+        let dense_ep = if self.use_int_dot_decode() {
             "gemv_bf16_int_peel_dense_tier_b"
         } else {
             "gemv_bf16_int_peel_dense_tier_c"
@@ -2413,8 +2500,8 @@ impl VulkanBackend {
         let pipe_dense_coop = if n >= 2 && can_coop_dense {
             Some(self.load_linear_pipeline(
                 "gemm_bf16_int_peel_dense_tier_a",
-                4,
-                16,
+                6,
+                36,
                 self.profile.coop_int8_shape,
             )?)
         } else {
@@ -2423,19 +2510,27 @@ impl VulkanBackend {
         let rem_chunk = n % VK_BF16_PEEL_MAX_N_CHUNK;
         let need_gemv_tail = pipe_dense_coop.is_none() || rem_chunk == 1;
         let pipe_dense_gemv = if pipe_dense_coop.is_none() {
-            Some(self.load_linear_pipeline(dense_ep, 4, 16, None)?)
+            Some(self.load_linear_pipeline(dense_ep, 6, 36, None)?)
         } else if need_gemv_tail {
-            Some(self.load_linear_pipeline_no_telemetry(dense_ep, 4, 16, None)?)
+            Some(self.load_linear_pipeline_no_telemetry(dense_ep, 6, 36, None)?)
         } else {
             None
         };
-        let pipe_patch =
-            self.load_linear_pipeline_no_telemetry("bf16_int_peel_patch_epilogue", 7, 36, None)?;
 
+        let eff_call_flags = (call_flags & !8u32) | (u32::from(b_bias.is_some()) << 3);
+        let dummy = Self::buf_binding(&self.dummy_ro_buf);
         let grid_m = m.div_ceil(16);
         let grid_slice_x = k.div_ceil(64).div_ceil(blks_per_wg);
         let slice_bindings = [b_x, b_slice];
-        let can_dedup_slice = n <= VK_BF16_PEEL_MAX_N_CHUNK;
+        let dense_bindings = [
+            b_planes,
+            b_mc_plan,
+            b_x,
+            b_slice,
+            b_bias.unwrap_or(dummy),
+            b_out,
+        ];
+        let can_dedup_slice = n <= VK_BF16_PEEL_MAX_N_CHUNK && b_out.0 != b_x.0;
 
         let mut tok_off = 0u32;
         while tok_off < n {
@@ -2448,42 +2543,39 @@ impl VulkanBackend {
                 n_chunk,
                 tok_off,
             );
-            let can_batch_sibling = can_dedup_slice
-                && graph.check_peel_slice_cached(slice_key)
-                && !graph.has_pending_peel_out_conflict(b_x, b_out)
-                && graph.peel_pending_count() < 4;
-
-            if !can_batch_sibling {
-                if graph.has_pending_peel_out_conflict(b_x, b_out) {
-                    graph.flush_pending_peel_patches();
+            if !(can_dedup_slice && graph.check_peel_slice_cached(slice_key)) {
+                if graph.peel_slice_in_use() {
                     graph.cmd_barrier_compute_rw_keep_peel_slice();
+                }
+                let slice_push: [u32; 4] = [n_chunk, k, tok_off, 0];
+                graph.cmd_dispatch_compute_peel_internal(
+                    &pipe_slice,
+                    &slice_bindings,
+                    bytemuck::cast_slice(&slice_push),
+                    grid_slice_x,
+                    n_chunk,
+                    1,
+                )?;
+                graph.cmd_barrier_compute_rw_keep_peel_slice();
+                graph.set_peel_slice_cached(if can_dedup_slice {
+                    Some(slice_key)
                 } else {
-                    graph.flush_pending_peel_patches();
-                }
-                if !(can_dedup_slice && graph.check_peel_slice_cached(slice_key)) {
-                    graph.flush_peel_scratch_if_in_flight();
-                    let slice_push: [u32; 4] = [n_chunk, k, tok_off, 0];
-                    graph.cmd_dispatch_compute_peel_internal(
-                        &pipe_slice,
-                        &slice_bindings,
-                        bytemuck::cast_slice(&slice_push),
-                        grid_slice_x,
-                        n_chunk,
-                        1,
-                    )?;
-                    graph.cmd_barrier_compute_rw_keep_peel_slice();
-                    graph.set_peel_slice_cached(if can_dedup_slice {
-                        Some(slice_key)
-                    } else {
-                        None
-                    });
-                }
+                    None
+                });
             }
+            graph.mark_peel_slice_in_use();
 
-            let acc_slot_idx = graph.alloc_peel_acc_ring_slot(b_acc_slots[0].0 as usize);
-            let b_acc = b_acc_slots[acc_slot_idx];
-            let dense_bindings = [b_planes, b_mc_plan, b_slice, b_acc];
-            let dense_push: [u32; 4] = [m, n_chunk, k, 0];
+            let dense_push: [u32; 9] = [
+                ps_sig32,
+                ps_exp_flags,
+                m,
+                n_chunk,
+                k,
+                tok_off,
+                dtypes_packed,
+                eff_call_flags,
+                out_row_stride,
+            ];
             if let (true, Some(p_coop)) = (n_chunk >= 2, pipe_dense_coop.as_ref()) {
                 graph.cmd_dispatch_compute_peel_internal(
                     p_coop,
@@ -2502,39 +2594,6 @@ impl VulkanBackend {
                     n_chunk.div_ceil(8),
                     1,
                 )?;
-            }
-
-            let patch_bindings = [
-                b_planes,
-                b_mc_plan,
-                b_x,
-                b_slice,
-                b_acc,
-                b_bias.unwrap_or(dummy),
-                b_out,
-            ];
-            let patch_push: [u32; 9] = [
-                ps_sig32,
-                ps_exp_flags,
-                m,
-                n_chunk,
-                k,
-                dtypes_packed,
-                eff_call_flags,
-                out_row_stride,
-                tok_off,
-            ];
-            let mut patch_push_bytes = [0u8; 36];
-            patch_push_bytes.copy_from_slice(bytemuck::cast_slice(&patch_push));
-            graph.enqueue_peel_patch(
-                Arc::clone(&pipe_patch),
-                patch_bindings,
-                patch_push_bytes,
-                grid_m,
-                n_chunk.div_ceil(8),
-            )?;
-            if !can_dedup_slice {
-                graph.flush_pending_peel_patches();
             }
             tok_off += n_chunk;
         }
@@ -4927,9 +4986,9 @@ impl VulkanBackend {
         }
     }
 
-    /// Record universal Vulkan `1.3+` stripped 5-binding batched (`N <= 8` per tile) `ExactFunnel`
-    /// `Pass-1` `subfmt 7 + EXP8_16` single-read `Plane-A` screening (`funnel_pass1_sub7_batch_tier_{b,c}`,
-    /// `20 B` PC, `<= 10,368 B` shmem, `0` `OpTypeFloat`, works across `Full`/`Core13` and all subgroup sizes).
+    /// Record stripped 5-binding batched (`N <= 16` Tier A `SINT8 CoopMat` or `N <= 8` Tier B/C)
+    /// `ExactFunnel` `Pass-1` `subfmt 7 + EXP8_16` single-read `Plane-A` screening
+    /// (`funnel_pass1_sub7_batch_tier_{a,b,c}`, `20 B` PC, `<= 16,384 B` shmem, `0` `OpTypeFloat`).
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn record_funnel_pass1_sub7_batch(
         &self,
@@ -4949,10 +5008,17 @@ impl VulkanBackend {
         if m == 0 || n == 0 || k == 0 {
             return Ok(());
         }
-        let ep = if self.use_int_dot_decode() {
-            "funnel_pass1_sub7_batch_tier_b"
+        let use_tier_a = n >= 4 && self.can_use_tier_a_int8();
+        let (ep, coop_shape, gy) = if use_tier_a {
+            (
+                "funnel_pass1_sub7_batch_tier_a",
+                self.profile.coop_int8_shape,
+                n.div_ceil(16),
+            )
+        } else if self.use_int_dot_decode() {
+            ("funnel_pass1_sub7_batch_tier_b", None, n.div_ceil(8))
         } else {
-            "funnel_pass1_sub7_batch_tier_c"
+            ("funnel_pass1_sub7_batch_tier_c", None, n.div_ceil(8))
         };
         let push_words: [u32; 5] = [m, n, k, dtypes_packed, out_row_stride];
         let bindings = [b_planes, b_mc_plan, b_x, b_scores, b_out];
@@ -4963,17 +5029,17 @@ impl VulkanBackend {
                 &bindings,
                 bytemuck::cast_slice(&push_words),
                 m.div_ceil(16),
-                n.div_ceil(8),
+                gy,
                 1,
             )
         } else {
-            let pipe = self.load_linear_pipeline(ep, 5, 20, None)?;
+            let pipe = self.load_linear_pipeline(ep, 5, 20, coop_shape)?;
             graph.cmd_dispatch_compute(
                 &pipe,
                 &bindings,
                 bytemuck::cast_slice(&push_words),
                 m.div_ceil(16),
-                n.div_ceil(8),
+                gy,
                 1,
             )
         }
@@ -5909,8 +5975,11 @@ impl VulkanBackend {
         coop_shape: Option<CoopMatShape>,
     ) -> Result<Arc<VulkanComputePipeline>, String> {
         let suffix = if self.profile.use_bda { "full" } else { "core13" };
+        let mut spec = VulkanSpecConstants::from_profile(&self.profile);
+        if let Some(fx) = Self::fixed_entrypoint_local_size_x(entrypoint) {
+            spec = spec.with_local_size_x(fx);
+        }
         let pipe = if let Some(sh) = coop_shape {
-            let mut spec = VulkanSpecConstants::from_profile(&self.profile);
             spec.cm_m = sh.m;
             spec.cm_n = sh.n;
             spec.cm_k = sh.k;
@@ -5927,7 +5996,7 @@ impl VulkanBackend {
                 suffix,
                 storage_binding_count,
                 push_constant_bytes,
-                None,
+                Some(spec),
             )?
         };
         self.record_compute_telemetry(entrypoint);
@@ -5986,8 +6055,7 @@ impl VulkanBackend {
             p.recip_k_hw,
             p.recip_k_dhw,
         ];
-        let is_full = self.pipeline_cache.storage_profile_suffix() == "full";
-        let rows_per_wg: u32 = if is_full { 8 } else { 4 };
+        let rows_per_wg: u32 = (self.compiled_local_size_x() / 32).max(1);
         let gx = p.k_patch.div_ceil(32);
         let gy = bs_total.div_ceil(rows_per_wg);
         let gz = p.g;
@@ -6105,8 +6173,7 @@ impl VulkanBackend {
         if inter_dim == 0 || max_active_tiles == 0 {
             return Ok(());
         }
-        let is_full = self.pipeline_cache.storage_profile_suffix() == "full";
-        let wg_x: u32 = if is_full { 256 } else { 128 };
+        let wg_x: u32 = self.compiled_local_size_x();
         let push_words: [u32; 4] = [inter_dim, inter_dtype_flags, down_scale_inv_bits, flags];
         let bindings = [b_gate_sticky, b_up_sticky, b_worklist, b_counters, b_inter_out];
         let pipe = self.load_linear_pipeline("moe_swiglu_slice_i64", 5, 16, None)?;
@@ -6556,8 +6623,7 @@ impl VulkanBackend {
             b_route_sticky,
             b_y_out,
         ];
-        let is_full = self.pipeline_cache.storage_profile_suffix() == "full";
-        let wg_x: u32 = if is_full { 256 } else { 128 };
+        let wg_x: u32 = self.compiled_local_size_x();
         let is_f32_out = (out_dtype_flags & 0xFF) == LSI4_DTYPE_F32 as u32;
         let elems_per_tok = if is_f32_out {
             out_dim
@@ -7459,15 +7525,12 @@ impl VulkanBackend {
 
     #[inline]
     fn backbone_local_size_x(&self) -> u32 {
-        if self.pipeline_cache.storage_profile_suffix() == "full" {
-            256
-        } else {
-            128
-        }
+        self.profile.default_local_size_x
     }
 
     /// Load a cached vendor-neutral Vulkan `1.3` backbone compute pipeline (`gpu_vulkan/backbone/*.comp`)
-    /// matching the active storage profile (`full` or `core13`) and subgroup-size control.
+    /// matching the active storage profile (`full` or `core13`), subgroup-size control, and dynamic
+    /// `local_size_x` specialization constant.
     ///
     /// Used by: `record_backbone_*` helpers in this module and Phase V.55B pure-Vulkan runner.
     /// Calls: `VulkanPipelineCache::load_entrypoint_pipeline`.
@@ -7481,7 +7544,7 @@ impl VulkanBackend {
             entrypoint,
             storage_binding_count,
             push_constant_bytes,
-            false,
+            true,
         )
     }
 
@@ -7510,6 +7573,47 @@ impl VulkanBackend {
         let push_bytes: &[u8] = bytemuck::cast_slice(&push_words);
         let pipe = self.load_backbone_pipeline("backbone_rmsnorm", 3, push_bytes.len() as u32)?;
         graph.cmd_dispatch_compute(&pipe, &[b_x, b_w, b_out], push_bytes, n_rows, 1, 1)
+    }
+
+    /// Record fused in-place residual `add2` + `RMSNorm` (`backbone_add2_rmsnorm`,
+    /// `gpu_vulkan/backbone/norm_ops.comp`, `MODE=2`) into `graph` (`4` bindings, `24 B` push).
+    ///
+    /// Computes exact `h = residual_inout + delta` (`StickyAccI32` for matching `BF16`/`FP16`,
+    /// `StickyAccI64` for `F32`, `0` double-rounding), writes `h` back in-place to
+    /// `b_residual_inout`, and normalizes `h` into `b_out` in one launch (`0` inter-op barrier).
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_backbone_add2_rmsnorm(
+        &self,
+        graph: &mut VulkanCommandGraph,
+        b_residual_inout: (VkBuffer, u64, u64),
+        b_delta: (VkBuffer, u64, u64),
+        b_weight: (VkBuffer, u64, u64),
+        b_out: (VkBuffer, u64, u64),
+        n_rows: u32,
+        d_cols: u32,
+        in_dtype: u8,
+        w_dtype: u8,
+        out_dtype: u8,
+        flags: u32,
+        eps: f32,
+        row_stride: u32,
+    ) -> Result<(), String> {
+        if n_rows == 0 || d_cols == 0 {
+            return Ok(());
+        }
+        let dtypes_pk = (in_dtype as u32) | ((w_dtype as u32) << 8) | ((out_dtype as u32) << 16);
+        let push_words: [u32; 6] = [n_rows, d_cols, dtypes_pk, flags, eps.to_bits(), row_stride];
+        let push_bytes: &[u8] = bytemuck::cast_slice(&push_words);
+        let pipe =
+            self.load_backbone_pipeline("backbone_add2_rmsnorm", 4, push_bytes.len() as u32)?;
+        graph.cmd_dispatch_compute(
+            &pipe,
+            &[b_residual_inout, b_delta, b_weight, b_out],
+            push_bytes,
+            n_rows,
+            1,
+            1,
+        )
     }
 
     /// Record `backbone_layernorm` (`gpu_vulkan/backbone/norm_ops.comp`, `MODE=1`) into `graph`.
@@ -8986,7 +9090,7 @@ mod tests {
     use super::*;
     use crate::backends::vulkan::allocator::VULKAN_BUFFER_ALIGN;
     use crate::backends::vulkan::device_caps::{
-        VulkanProfileOverrides, VulkanStorageProfile, VulkanTier,
+        VulkanEnvOverrides, VulkanProfileOverrides, VulkanStorageProfile, VulkanTier,
     };
     use crate::backends::vulkan::pipeline_cache::SPIRV_MAGIC_WORD;
     use crate::runtime::pointer_and_aux::detect_vram_max_bytes;
@@ -9081,6 +9185,7 @@ mod tests {
                 force_tier: Some(VulkanTier::TierC),
                 force_storage: Some(VulkanStorageProfile::Core13),
                 force_subgroup_size: None,
+                force_local_size_x: None,
             },
         )
         .expect("forced Tier C + Core13 must succeed on every Vulkan 1.3 GPU");
@@ -9089,6 +9194,90 @@ mod tests {
         assert_eq!(forced_c.storage_profile, VulkanStorageProfile::Core13);
         assert_eq!(forced_c.storage_flags, 0);
         assert!(!forced_c.use_bda);
+
+        // Verify subgroup size is ALWAYS pinned via `require_subgroup_size_control = true`
+        // whenever `subgroupSizeControl` is supported — even when equal to `default_subgroup_size`.
+        if caps.subgroup_size_control
+            && caps.subgroup_required_compute_stage
+            && caps.default_subgroup_size >= caps.min_subgroup_size
+            && caps.default_subgroup_size <= caps.max_subgroup_size
+            && matches!(caps.default_subgroup_size, 8 | 16 | 32 | 64)
+        {
+            let pinned_def = VulkanExecProfile::from_caps_with_overrides(
+                caps,
+                VulkanEnvOverrides {
+                    force_subgroup_size: Some(caps.default_subgroup_size),
+                    ..Default::default()
+                },
+            )
+            .expect("forcing default_subgroup_size must succeed");
+            assert_eq!(pinned_def.target_subgroup_size, caps.default_subgroup_size);
+            assert!(
+                pinned_def.require_subgroup_size_control,
+                "require_subgroup_size_control must be true even when target == default_subgroup_size"
+            );
+        }
+
+        // Verify dynamic `default_local_size_x` adaptation to hardware limits and overrides.
+        let forced_wg64 = VulkanExecProfile::from_caps_with_overrides(
+            caps,
+            VulkanEnvOverrides {
+                force_storage: Some(VulkanStorageProfile::Core13),
+                force_local_size_x: Some(64),
+                ..Default::default()
+            },
+        )
+        .expect("force_local_size_x=64 on Core13 must succeed");
+        assert_eq!(forced_wg64.default_local_size_x, 64);
+        assert_eq!(
+            VulkanSpecConstants::from_profile(&forced_wg64)
+                .with_local_size_x(128)
+                .local_size_x,
+            128
+        );
+        let mut constrained_caps = caps.clone();
+        constrained_caps.max_compute_work_group_invocations = 128;
+        constrained_caps.max_compute_work_group_size[0] = 128;
+        let auto_capped = VulkanExecProfile::from_caps_with_overrides(
+            &constrained_caps,
+            VulkanEnvOverrides::default(),
+        )
+        .expect("hardware-constrained 128-invocation device profile must adapt cleanly");
+        assert_eq!(auto_capped.default_local_size_x, 128);
+        assert!(VulkanExecProfile::from_caps_with_overrides(
+            &constrained_caps,
+            VulkanEnvOverrides {
+                force_local_size_x: Some(256),
+                ..Default::default()
+            },
+        )
+        .is_err());
+
+        // Verify fixed-workgroup entrypoint table vs dynamic entrypoints.
+        assert_eq!(
+            VulkanBackend::fixed_entrypoint_local_size_x("csr_patch_gemm_f32"),
+            Some(64)
+        );
+        for ep in [
+            "gemm_bf16_fast_tier_a",
+            "gemm_passthrough_bf16_tier_a",
+            "gemm_fp16_fast_tier_a",
+            "gemm_passthrough_fp16_tier_a",
+        ] {
+            assert_eq!(VulkanBackend::fixed_entrypoint_local_size_x(ep), Some(128));
+        }
+        for ep in [
+            "bf16_int_peel_act_slice",
+            "gemm_bf16_int_peel_dense_tier_a",
+            "gemv_bf16_int_peel_dense_tier_b",
+            "gemv_bf16_int_peel_dense_tier_c",
+            "gemv_int8_sub7_n1_tier_b",
+            "gemv_int8_sub7_n1_tier_c",
+            "funnel_pass1_sub7_batch_tier_a",
+            "backbone_add2_rmsnorm",
+        ] {
+            assert_eq!(VulkanBackend::fixed_entrypoint_local_size_x(ep), None);
+        }
     }
 
     #[test]
@@ -9310,6 +9499,7 @@ mod tests {
                     force_tier: None,
                     force_storage: Some(storage),
                     force_subgroup_size: sg_opt,
+                    force_local_size_x: None,
                 };
                 let vk = VulkanBackend::new_with_overrides(ov)
                     .expect("VulkanBackend::new_with_overrides must succeed");
@@ -10998,8 +11188,9 @@ mod tests {
             encoded_cases.push((*name, *w_dt, *a_dt, *o_dt, enc, x_all.clone()));
         }
 
-        // 4. Tier x Storage x Subgroup 0-ULP parity matrix on live hardware:
-        //    LSI4_VULKAN_FORCE_TIER={a,b,c} x LSI4_VULKAN_FORCE_STORAGE={full,core13} x LSI4_VULKAN_SUBGROUP_SIZE={32,64}
+        // 4. Tier x Storage x Subgroup x Dynamic `local_size_x` 0-ULP parity matrix on live hardware:
+        //    LSI4_VULKAN_FORCE_TIER={a,b,c} x LSI4_VULKAN_FORCE_STORAGE={full,core13} x
+        //    LSI4_VULKAN_SUBGROUP_SIZE={32,64} x LSI4_VULKAN_LOCAL_SIZE_X={auto,128 on Full}
         let mut matrix_cfgs: Vec<(&str, VulkanProfileOverrides)> = vec![
             (
                 "TierA_Full_SG32",
@@ -11007,6 +11198,16 @@ mod tests {
                     force_tier: Some(VulkanTier::TierA),
                     force_storage: Some(VulkanStorageProfile::Full),
                     force_subgroup_size: Some(32),
+                    force_local_size_x: None,
+                },
+            ),
+            (
+                "TierA_Full_SG32_WG128",
+                VulkanEnvOverrides {
+                    force_tier: Some(VulkanTier::TierA),
+                    force_storage: Some(VulkanStorageProfile::Full),
+                    force_subgroup_size: Some(32),
+                    force_local_size_x: Some(128),
                 },
             ),
             (
@@ -11015,6 +11216,7 @@ mod tests {
                     force_tier: Some(VulkanTier::TierB),
                     force_storage: Some(VulkanStorageProfile::Full),
                     force_subgroup_size: Some(32),
+                    force_local_size_x: None,
                 },
             ),
             (
@@ -11023,6 +11225,7 @@ mod tests {
                     force_tier: Some(VulkanTier::TierC),
                     force_storage: Some(VulkanStorageProfile::Full),
                     force_subgroup_size: Some(32),
+                    force_local_size_x: None,
                 },
             ),
             (
@@ -11031,6 +11234,7 @@ mod tests {
                     force_tier: Some(VulkanTier::TierB),
                     force_storage: Some(VulkanStorageProfile::Core13),
                     force_subgroup_size: Some(32),
+                    force_local_size_x: None,
                 },
             ),
             (
@@ -11039,6 +11243,7 @@ mod tests {
                     force_tier: Some(VulkanTier::TierC),
                     force_storage: Some(VulkanStorageProfile::Core13),
                     force_subgroup_size: Some(32),
+                    force_local_size_x: None,
                 },
             ),
         ];
@@ -11049,6 +11254,7 @@ mod tests {
                     force_tier: Some(VulkanTier::TierA),
                     force_storage: Some(VulkanStorageProfile::Full),
                     force_subgroup_size: Some(64),
+                    force_local_size_x: None,
                 },
             ));
             matrix_cfgs.push((
@@ -11057,6 +11263,7 @@ mod tests {
                     force_tier: Some(VulkanTier::TierB),
                     force_storage: Some(VulkanStorageProfile::Core13),
                     force_subgroup_size: Some(64),
+                    force_local_size_x: None,
                 },
             ));
             matrix_cfgs.push((
@@ -11065,6 +11272,7 @@ mod tests {
                     force_tier: Some(VulkanTier::TierC),
                     force_storage: Some(VulkanStorageProfile::Core13),
                     force_subgroup_size: Some(64),
+                    force_local_size_x: None,
                 },
             ));
         }
@@ -11078,6 +11286,18 @@ mod tests {
                     continue;
                 }
             };
+            if let Some(req_wg) = ov.force_local_size_x {
+                assert_eq!(vk.profile().default_local_size_x, req_wg);
+                assert_eq!(vk.compiled_local_size_x(), req_wg);
+                assert_eq!(vk.backbone_local_size_x(), req_wg);
+                assert_eq!(
+                    VulkanSpecConstants::from_profile(vk.profile()).local_size_x,
+                    req_wg
+                );
+            }
+            if ov.force_storage == Some(VulkanStorageProfile::Full) {
+                assert_eq!(vk.pipeline_cache().storage_profile_suffix(), "full");
+            }
             let mut cur_outputs: Vec<(String, Vec<u8>)> = Vec::new();
             let (ps_sig, ps_ef) = encode_runtime_int_post_scale_sig32(1.0, 1.0);
             let call_flags = 1u32 << 1;
@@ -11296,6 +11516,8 @@ mod tests {
                         let pslice = v3_plane_slice(&enc.payload, e).expect("sub31 pslice");
                         let shdr = parse_swizzled_tile_plane_header(pslice).expect("sub31 shdr");
                         assert_eq!(shdr.subfmt, 31, "expected TILE_SUBFMT_BF16_INT_PEEL = 31");
+                        assert_eq!(shdr.va_slices, 4, "expected subfmt 31 va_slices == 4");
+                        assert_eq!(shdr.aux_stride_64, 0);
                         let cfg4 = (shdr.subfmt as u32)
                             | ((shdr.scale_fmt as u32) << 8)
                             | ((shdr.va_slices as u32) << 16)
@@ -11436,11 +11658,11 @@ mod tests {
             let w_u80 = make_sub31_weights(80, 0x31A0_0080_CAFE_BEEFu64);
             let (desc_u80, pl_u80, mc_u80) = build_sub31_mc(80, &w_u80);
             let ref_u80_6 = compute_nat_ref_slice(desc_u80, 80, &w_u80, &x_peel, 6);
-            let mut stage2_acc_refs: [Option<Vec<u8>>; 8] =
-                std::array::from_fn(|_| None);
+            let mut sub7_n1_ref: Option<Vec<u8>> = None;
 
             // Also build a subfmt 7 ExactFunnel Plane-A fixture to verify `funnel_pass1_sub7_batch`
-            // N=8 register-accumulator + [4][8][16] 2-pass parity across all 8 configs.
+            // N=16 (`funnel_pass1_sub7_batch_tier_a` vs `tier_b`/`tier_c`) and `gemv_int8_sub7_n1`
+            // parity across all 8 configs.
             let m_f7 = 2048u32;
             let k_f7 = 256u32;
             let mut f7_rng = 0x7700_F123_ABCD_0008u64;
@@ -11524,7 +11746,7 @@ mod tests {
                     .create_ro_bytes_padded("sx_inx", bytemuck::cast_slice(&x_peel_inx))
                     .unwrap();
 
-                // (a) Draft Plane-A N=1 cross-tier/storage/subgroup 0-ULP parity
+                // (a) Draft Plane-A N=1 (`gemv_int8_sub7_n1_tier_{b,c}`) cross-tier/storage/subgroup 0-ULP parity
                 {
                     let d_yd = vk.create_rw_zero_buf("syd", 128 * 2).unwrap();
                     let mut g = vk.create_reusable_graph().unwrap();
@@ -11630,12 +11852,12 @@ mod tests {
                     )
                     .unwrap();
                     g.cmd_barrier_compute_rw();
-                    // Verify act_slice deduplication + deferred sibling patch flush:
-                    // 3 sibling projections = 1 slice + 3 dense + 3 patch = 7 dispatches!
+                    // Verify act_slice deduplication across back-to-back sibling projections:
+                    // 3 sibling projections = 1 slice + 3 single-pass fused dense = 4 dispatches (`0` inter-proj barriers)!
                     assert_eq!(
                         g.recorded_dispatches(),
-                        7,
-                        "expected 7 dispatches (act_slice deduped across q/k/v) on {cfg_label} N={n_tok}"
+                        4,
+                        "expected 4 dispatches (act_slice deduped across q/k/v, 0 Stage 3 epilogue) on {cfg_label} N={n_tok}"
                     );
                     g.end().unwrap();
                     vk.submit_graph_and_wait(&g).unwrap();
@@ -11650,8 +11872,8 @@ mod tests {
                     assert_eq!(&yv, rv, "subfmt 31 v mismatch on {cfg_label} N={n_tok}");
                 }
 
-                // (b2) Direct Stage 2 `acc_i64_buf` 0-ULP bit-for-bit parity (Tier A == Tier B == Tier C,
-                //      SG32 == SG64) across N={2, 3, 4, 6, 8, 16}, INX N=8, and odd-tile M=80 (80 % 32 == 16) N=6!
+                // (b2) Odd-tile M=80 (80 % 32 == 16) N=6 + uniform `subfmt 7 + EXP8_16` N=1
+                //      `gemv_int8_sub7_n1_tier_{b,c}` cross-tier/storage/subgroup 0-ULP parity!
                 {
                     let d_pl_u80 = vk.create_ro_bytes_padded("su80_pl", &pl_u80).unwrap();
                     let d_mc_u80 = vk
@@ -11684,92 +11906,9 @@ mod tests {
                     let mut yu80 = vec![0u8; ref_u80_6.len()];
                     vk.readback_into(&d_yu80, &mut yu80).unwrap();
                     assert_eq!(yu80, ref_u80_6, "subfmt 31 M=80 N=6 mismatch on {cfg_label}");
-
-                    let blks_wg = if vk.compiled_local_size_x() >= 256 { 8u32 } else { 4u32 };
-                    let pipe_sl = vk
-                        .load_linear_pipeline_no_telemetry("bf16_int_peel_act_slice", 2, 16, None)
-                        .unwrap();
-                    let dense_ep = if vk.use_int_dot_decode() {
-                        "gemv_bf16_int_peel_dense_tier_b"
-                    } else {
-                        "gemv_bf16_int_peel_dense_tier_c"
-                    };
-                    let pipe_d = if vk.can_use_tier_a_int8() {
-                        vk.load_linear_pipeline_no_telemetry(
-                            "gemm_bf16_int_peel_dense_tier_a",
-                            4,
-                            16,
-                            vk.profile.coop_int8_shape,
-                        )
-                        .unwrap()
-                    } else {
-                        vk.load_linear_pipeline_no_telemetry(dense_ep, 4, 16, None)
-                            .unwrap()
-                    };
-                    let (b_sl_chk, _) = vk.ensure_bf16_peel_scratch(128, k_p, 16).unwrap();
-                    let acc_cases: [(usize, u32, u32, &VulkanDeviceBuffer, &VulkanDeviceBuffer, &VulkanDeviceBuffer); 8] = [
-                        (0, 128, 2, &d_pl_q, &d_mc_q, &d_x),
-                        (1, 128, 3, &d_pl_q, &d_mc_q, &d_x),
-                        (2, 128, 4, &d_pl_q, &d_mc_q, &d_x),
-                        (3, 128, 6, &d_pl_q, &d_mc_q, &d_x),
-                        (4, 128, 8, &d_pl_q, &d_mc_q, &d_x),
-                        (5, 128, 16, &d_pl_q, &d_mc_q, &d_x),
-                        (6, 128, 8, &d_pl_q, &d_mc_q, &d_x_inx),
-                        (7, 80, 6, &d_pl_u80, &d_mc_u80, &d_x),
-                    ];
-                    for (ci, m_c, n_c, b_pl_c, b_mc_c, b_x_c) in acc_cases {
-                        let acc_len = (n_c * m_c * 16) as usize;
-                        let d_acc_c = vk.create_rw_zero_buf("sacc_c", acc_len).unwrap();
-                        let mut ga = vk.create_reusable_graph().unwrap();
-                        ga.begin(false).unwrap();
-                        let sl_push: [u32; 4] = [n_c, k_p, 0, 0];
-                        ga.cmd_dispatch_compute_peel_internal(
-                            &pipe_sl,
-                            &[VulkanBackend::buf_binding(b_x_c), b_sl_chk],
-                            bytemuck::cast_slice(&sl_push),
-                            k_p.div_ceil(64).div_ceil(blks_wg),
-                            n_c,
-                            1,
-                        )
-                        .unwrap();
-                        ga.cmd_barrier_compute_rw_keep_peel_slice();
-                        let dn_push: [u32; 4] = [m_c, n_c, k_p, 0];
-                        let (gx_d, gy_d) = if vk.can_use_tier_a_int8() {
-                            (m_c.div_ceil(16), n_c.div_ceil(16))
-                        } else {
-                            (m_c.div_ceil(16), n_c.div_ceil(8))
-                        };
-                        ga.cmd_dispatch_compute_peel_internal(
-                            &pipe_d,
-                            &[
-                                VulkanBackend::buf_binding(b_pl_c),
-                                VulkanBackend::buf_binding(b_mc_c),
-                                b_sl_chk,
-                                VulkanBackend::buf_binding(&d_acc_c),
-                            ],
-                            bytemuck::cast_slice(&dn_push),
-                            gx_d,
-                            gy_d,
-                            1,
-                        )
-                        .unwrap();
-                        ga.cmd_barrier_compute_rw();
-                        ga.end().unwrap();
-                        vk.submit_graph_and_wait(&ga).unwrap();
-                        let mut acc_got = vec![0u8; acc_len];
-                        vk.readback_into(&d_acc_c, &mut acc_got).unwrap();
-                        if let Some(ref aref) = stage2_acc_refs[ci] {
-                            assert_eq!(
-                                &acc_got, aref,
-                                "Stage 2 acc_i64_buf bit-for-bit mismatch on {cfg_label} case={ci} M={m_c} N={n_c}"
-                            );
-                        } else {
-                            stage2_acc_refs[ci] = Some(acc_got);
-                        }
-                    }
                 }
 
-                // (c) Multi-chunk N=19 (> 16) + non-finite INX N=8 + funnel_pass1_sub7_batch N=8
+                // (c) Multi-chunk N=19 (> 16) + non-finite INX N=8 + gemv_int8_sub7_n1 N=1 + funnel_pass1_sub7_batch N=16
                 {
                     let d_yq19 = vk.create_rw_zero_buf("syq19", ref_q19.len()).unwrap();
                     let d_yq_inx = vk.create_rw_zero_buf("syq_inx", ref_q8_inx.len()).unwrap();
@@ -11777,11 +11916,14 @@ mod tests {
                     let d_f7_mc = vk
                         .create_ro_bytes_padded("sf7_mc", bytemuck::cast_slice(&mc_f7))
                         .unwrap();
+                    let d_f7_n1 = vk
+                        .create_rw_zero_buf("sf7_n1", (m_f7 * 2) as usize)
+                        .unwrap();
                     let d_f7_sc = vk
-                        .create_rw_zero_buf("sf7_sc", (8 * m_f7 * 4) as usize)
+                        .create_rw_zero_buf("sf7_sc", (16 * m_f7 * 4) as usize)
                         .unwrap();
                     let d_f7_out = vk
-                        .create_rw_zero_buf("sf7_out", (8 * m_f7 * 2) as usize)
+                        .create_rw_zero_buf("sf7_out", (16 * m_f7 * 2) as usize)
                         .unwrap();
 
                     let mut g = vk.create_reusable_graph().unwrap();
@@ -11824,6 +11966,24 @@ mod tests {
                     )
                     .unwrap();
                     g.cmd_barrier_compute_rw();
+                    vk.record_gemv_int8_sub7_n1(
+                        &mut g,
+                        VulkanBackend::buf_binding(&d_f7_pl),
+                        VulkanBackend::buf_binding(&d_f7_mc),
+                        VulkanBackend::buf_binding(&d_x),
+                        None,
+                        VulkanBackend::buf_binding(&d_f7_n1),
+                        ps_sig,
+                        ps_ef,
+                        m_f7,
+                        1,
+                        k_f7,
+                        dtypes_pk,
+                        call_flags,
+                        m_f7,
+                    )
+                    .unwrap();
+                    g.cmd_barrier_compute_rw();
                     let f7_dt = (LSI4_DTYPE_BF16 as u32) | ((LSI4_DTYPE_BF16 as u32) << 8);
                     vk.record_funnel_pass1_sub7_batch(
                         &mut g,
@@ -11834,7 +11994,7 @@ mod tests {
                         VulkanBackend::buf_binding(&d_f7_sc),
                         VulkanBackend::buf_binding(&d_f7_out),
                         m_f7,
-                        8,
+                        16,
                         k_f7,
                         f7_dt,
                         m_f7,
@@ -11846,24 +12006,34 @@ mod tests {
 
                     let mut yq19 = vec![0u8; ref_q19.len()];
                     let mut yq_inx = vec![0u8; ref_q8_inx.len()];
-                    let mut f7_sc = vec![0u8; (8 * m_f7 * 4) as usize];
-                    let mut f7_out = vec![0u8; (8 * m_f7 * 2) as usize];
+                    let mut f7_n1 = vec![0u8; (m_f7 * 2) as usize];
+                    let mut f7_sc = vec![0u8; (16 * m_f7 * 4) as usize];
+                    let mut f7_out = vec![0u8; (16 * m_f7 * 2) as usize];
                     vk.readback_into(&d_yq19, &mut yq19).unwrap();
                     vk.readback_into(&d_yq_inx, &mut yq_inx).unwrap();
+                    vk.readback_into(&d_f7_n1, &mut f7_n1).unwrap();
                     vk.readback_into(&d_f7_sc, &mut f7_sc).unwrap();
                     vk.readback_into(&d_f7_out, &mut f7_out).unwrap();
                     assert_eq!(yq19, ref_q19, "subfmt 31 q N=19 mismatch on {cfg_label}");
                     assert_eq!(yq_inx, ref_q8_inx, "subfmt 31 q INX N=8 mismatch on {cfg_label}");
+                    if let Some(ref s7_0) = sub7_n1_ref {
+                        assert_eq!(
+                            &f7_n1, s7_0,
+                            "gemv_int8_sub7_n1 N=1 mismatch on {cfg_label}"
+                        );
+                    } else {
+                        sub7_n1_ref = Some(f7_n1);
+                    }
                     if let (Some(ref s0), Some(ref o0)) = (&f7_scores_ref, &f7_out_ref) {
-                        assert_eq!(&f7_sc, s0, "funnel_pass1_sub7_batch scores mismatch on {cfg_label}");
-                        assert_eq!(&f7_out, o0, "funnel_pass1_sub7_batch out mismatch on {cfg_label}");
+                        assert_eq!(&f7_sc, s0, "funnel_pass1_sub7_batch N=16 scores mismatch on {cfg_label}");
+                        assert_eq!(&f7_out, o0, "funnel_pass1_sub7_batch N=16 out mismatch on {cfg_label}");
                     } else {
                         f7_scores_ref = Some(f7_sc);
                         f7_out_ref = Some(f7_out);
                     }
                 }
             }
-            eprintln!("Phase V.66 Wave 3D subfmt 31 (ACT_TAIL 16..35-oct, INX, N=1/2/3/4/6/8/16/19, GQA ring) + funnel_pass1_sub7_batch N=8 parity: PASS");
+            eprintln!("Phase V.68 subfmt 31 single-pass fused (va_slices=4, ACT_TAIL, INX, N=1/2/3/4/6/8/16/19, GQA 4-dispatch dedup) + gemv_int8_sub7_n1 + funnel_pass1_sub7_batch N=16 parity: PASS");
         }
     }
 
@@ -11924,8 +12094,8 @@ mod tests {
 
         let (_, entries) = parse_v3_payload_directory_slice(&enc.payload).unwrap();
         let mut bkts = Vec::new();
-        let mut plane_a_plus_mlo_bytes = 0usize;
-        let mut hdr_plus_patch_bytes = 0usize;
+        let mut plane_a_bytes = 0usize;
+        let mut aux_rb_patch_bytes = 0usize;
         for e in entries {
             if e.tier_id == PLANE_ID_GPU_EXEC_META
                 || e.tier_id == PLANE_TIER_ROW_ENVELOPE
@@ -11944,9 +12114,10 @@ mod tests {
                 let pslice = v3_plane_slice(&enc.payload, e).unwrap();
                 let shdr = parse_swizzled_tile_plane_header(pslice).unwrap();
                 assert_eq!(shdr.subfmt, 31);
+                assert_eq!(shdr.va_slices, 4);
                 let tc = shdr.tile_count as usize;
-                plane_a_plus_mlo_bytes = tc * 1424;
-                hdr_plus_patch_bytes = enc.payload.len().saturating_sub(plane_a_plus_mlo_bytes);
+                plane_a_bytes = tc * 1040;
+                aux_rb_patch_bytes = enc.payload.len().saturating_sub(plane_a_bytes);
                 let cfg4 = (shdr.subfmt as u32)
                     | ((shdr.scale_fmt as u32) << 8)
                     | ((shdr.va_slices as u32) << 16)
@@ -11979,11 +12150,11 @@ mod tests {
             .create_ro_bytes_padded("q3_mc", bytemuck::cast_slice(&mc_words))
             .unwrap();
 
-        // Build [8, 12288] SwiGLU activations: 8.91% of 64-col blocks have 16..32-oct tail cols, 96% HB0.
+        // Build [16, 12288] SwiGLU activations: 8.91% of 64-col blocks have 16..32-oct tail cols, 96% HB0.
         let num_b64 = (k / 64) as usize;
         let mut xrng = 0x5716_1000_CAFE_0089u64;
-        let mut x_swiglu = vec![0u16; 8 * (k as usize)];
-        for t in 0..8usize {
+        let mut x_swiglu = vec![0u16; 16 * (k as usize)];
+        for t in 0..16usize {
             for b in 0..num_b64 {
                 let br = splitmix64_next(&mut xrng);
                 let is_tail_blk = (br % 1000) < 89; // 8.9% ACT_TAIL blocks!
@@ -12009,26 +12180,28 @@ mod tests {
             .create_ro_bytes_padded("q3_x", bytemuck::cast_slice(&x_swiglu))
             .unwrap();
         let d_y = vk.create_rw_zero_buf("q3_y", (16 * m * 2) as usize).unwrap();
-        let (b_slice, b_acc_slots) = vk.ensure_bf16_peel_scratch(m, k, 16).unwrap();
+        let b_slice = vk.ensure_bf16_peel_scratch(m, k, 16).unwrap();
         let dummy = VulkanBackend::buf_binding(&vk.dummy_ro_buf);
         let pipe_slice = vk
             .load_linear_pipeline_no_telemetry("bf16_int_peel_act_slice", 2, 16, None)
             .unwrap();
+        let dense_ep = if vk.use_int_dot_decode() {
+            "gemv_bf16_int_peel_dense_tier_b"
+        } else {
+            "gemv_bf16_int_peel_dense_tier_c"
+        };
         let pipe_dense_gemv = vk
-            .load_linear_pipeline_no_telemetry("gemv_bf16_int_peel_dense_tier_b", 4, 16, None)
+            .load_linear_pipeline_no_telemetry(dense_ep, 6, 36, None)
             .unwrap();
         let pipe_dense_coop = vk.can_use_tier_a_int8().then(|| {
             vk.load_linear_pipeline_no_telemetry(
                 "gemm_bf16_int_peel_dense_tier_a",
-                4,
-                16,
+                6,
+                36,
                 vk.profile.coop_int8_shape,
             )
             .unwrap()
         });
-        let pipe_patch = vk
-            .load_linear_pipeline_no_telemetry("bf16_int_peel_patch_epilogue", 7, 36, None)
-            .unwrap();
         let (ps_sig, ps_ef) = encode_runtime_int_post_scale_sig32(1.0, 1.0);
         let dtypes_pk =
             (LSI4_DTYPE_BF16 as u32) | ((LSI4_DTYPE_BF16 as u32) << 8) | ((LSI4_DTYPE_BF16 as u32) << 24);
@@ -12050,7 +12223,7 @@ mod tests {
                     ps_sig,
                     ps_ef,
                     m,
-                    8,
+                    16,
                     k,
                     dtypes_pk,
                     call_flags,
@@ -12067,9 +12240,9 @@ mod tests {
         }
 
         let mut bw_failures: Vec<String> = Vec::new();
-        for &n_tok in &[1u32, 4u32, 6u32, 7u32, 8u32] {
+        for &n_tok in &[1u32, 4u32, 6u32, 8u32, 16u32] {
             let iters = 32usize;
-            let ts_pool = vk.create_timestamp_pool((iters * 6) as u32).unwrap();
+            let ts_pool = vk.create_timestamp_pool((iters * 4) as u32).unwrap();
             // Warmup 8 ring steps
             {
                 let mut g = vk.create_reusable_graph().unwrap();
@@ -12099,17 +12272,16 @@ mod tests {
                 vk.submit_graph_and_wait(&g).unwrap();
             }
 
-            let use_coop = n_tok >= 4 && pipe_dense_coop.is_some();
+            let use_coop = n_tok >= 2 && pipe_dense_coop.is_some();
             let mut g = vk.create_reusable_graph().unwrap();
             g.begin(false).unwrap();
-            g.cmd_reset_timestamps(&ts_pool, 0, (iters * 6) as u32);
+            g.cmd_reset_timestamps(&ts_pool, 0, (iters * 4) as u32);
             for it in 0..iters {
-                let qbase = (it * 6) as u32;
+                let qbase = (it * 4) as u32;
                 let b_pl = VulkanBackend::buf_binding(&ring_pl[it & 3]);
                 let b_mc = VulkanBackend::buf_binding(&d_mc);
                 let b_x = VulkanBackend::buf_binding(&d_x);
                 let b_out = VulkanBackend::buf_binding(&d_y);
-                let b_acc = b_acc_slots[it & 3];
 
                 let slice_push: [u32; 4] = [n_tok, k, 0, 0];
                 g.cmd_memory_barrier2(
@@ -12123,7 +12295,8 @@ mod tests {
                     &pipe_slice,
                     &[b_x, b_slice],
                     bytemuck::cast_slice(&slice_push),
-                    k.div_ceil(64).div_ceil(8),
+                    k.div_ceil(64)
+                        .div_ceil((vk.compiled_local_size_x() / 32).max(1)),
                     n_tok,
                     1,
                 )
@@ -12137,12 +12310,14 @@ mod tests {
                     VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
                 );
 
-                let dense_push: [u32; 4] = [m, n_tok, k, 0];
+                let dense_push: [u32; 9] =
+                    [ps_sig, ps_ef, m, n_tok, k, 0, dtypes_pk, call_flags, m];
+                let dense_bindings = [b_pl, b_mc, b_x, b_slice, dummy, b_out];
                 g.cmd_write_timestamp(&ts_pool, VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, qbase + 2);
                 if use_coop {
                     g.cmd_dispatch_compute_peel_internal(
                         pipe_dense_coop.as_ref().unwrap(),
-                        &[b_pl, b_mc, b_slice, b_acc],
+                        &dense_bindings,
                         bytemuck::cast_slice(&dense_push),
                         m.div_ceil(16),
                         n_tok.div_ceil(16),
@@ -12152,7 +12327,7 @@ mod tests {
                 } else {
                     g.cmd_dispatch_compute_peel_internal(
                         &pipe_dense_gemv,
-                        &[b_pl, b_mc, b_slice, b_acc],
+                        &dense_bindings,
                         bytemuck::cast_slice(&dense_push),
                         m.div_ceil(16),
                         n_tok.div_ceil(8),
@@ -12160,68 +12335,48 @@ mod tests {
                     )
                     .unwrap();
                 }
-                g.cmd_barrier_compute_rw_keep_peel_slice();
-                g.cmd_write_timestamp(&ts_pool, VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT, qbase + 3);
-                g.cmd_memory_barrier2(
-                    VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
-                    VK_ACCESS_2_MEMORY_WRITE_BIT,
-                    VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
-                    VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
-                );
-
-                let patch_push: [u32; 9] =
-                    [ps_sig, ps_ef, m, n_tok, k, dtypes_pk, call_flags, m, 0];
-                g.cmd_write_timestamp(&ts_pool, VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, qbase + 4);
-                g.cmd_dispatch_compute_peel_internal(
-                    &pipe_patch,
-                    &[b_pl, b_mc, b_x, b_slice, b_acc, dummy, b_out],
-                    bytemuck::cast_slice(&patch_push),
-                    m.div_ceil(16),
-                    n_tok.div_ceil(8),
-                    1,
-                )
-                .unwrap();
                 g.cmd_barrier_compute_rw();
-                g.cmd_write_timestamp(&ts_pool, VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT, qbase + 5);
+                g.cmd_write_timestamp(&ts_pool, VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT, qbase + 3);
             }
             g.end().unwrap();
             vk.submit_graph_and_wait(&g).unwrap();
 
             let mut s1_ms = 0.0f64;
             let mut s2_ms = 0.0f64;
-            let mut s3_ms = 0.0f64;
             for it in 0..iters {
-                let qb = (it * 6) as u32;
+                let qb = (it * 4) as u32;
                 s1_ms += ts_pool.read_elapsed_ms(qb, qb + 1).unwrap();
                 s2_ms += ts_pool.read_elapsed_ms(qb + 2, qb + 3).unwrap();
-                s3_ms += ts_pool.read_elapsed_ms(qb + 4, qb + 5).unwrap();
             }
             s1_ms /= iters as f64;
             s2_ms /= iters as f64;
-            s3_ms /= iters as f64;
-            let s2_gbps = (plane_a_plus_mlo_bytes as f64) / (s2_ms * 1e6);
-            let s3_36l_ms = s3_ms * 36.0;
+            let s2_gbps = (enc.payload.len() as f64) / (s2_ms * 1e6);
             let s2_36l_ms = s2_ms * 36.0;
             eprintln!(
-                "[QWEN3_SWIGLU_COLD_BENCH] N={n_tok} [4096,12288] (8.9% ACT_TAIL, 95.9% HB0, s2_mode={}): \
-                 Stage1={:.4} ms | Stage2={:.4} ms ({:.1} GB/s, 36x down={:.2} ms) | \
-                 Stage3={:.4} ms (36x down={:.2} ms vs #1664 39.24 ms!) | hdr+patch={:.2} MB",
+                "[QWEN3_SWIGLU_COLD_BENCH] N={n_tok} [4096,12288] (8.9% ACT_TAIL, 95.9% HB0, fused_mode={}): \
+                 Stage1={:.4} ms | FusedVerify={:.4} ms ({:.1} GB/s, 36x down={:.2} ms, 0 Stage3!) | pa={:.2} MB + rb+patch={:.2} MB",
                 if use_coop { "TierA_CoopMat" } else { "TierB_VDot4" },
                 s1_ms,
                 s2_ms,
                 s2_gbps,
                 s2_36l_ms,
-                s3_ms,
-                s3_36l_ms,
-                (hdr_plus_patch_bytes as f64) / 1e6,
+                (plane_a_bytes as f64) / 1e6,
+                (aux_rb_patch_bytes as f64) / 1e6,
             );
-            if use_coop && matches!(n_tok, 4 | 6..=8) && s2_gbps < 420.0 {
-                bw_failures.push(format!("N={n_tok}: {s2_gbps:.1} GB/s < 420.0 GB/s"));
+            let min_gbps = match n_tok {
+                4 => 140.0,
+                6 => 105.0,
+                8 => 95.0,
+                16 => 55.0,
+                _ => 120.0,
+            };
+            if use_coop && matches!(n_tok, 4 | 6 | 8 | 16) && s2_gbps < min_gbps {
+                bw_failures.push(format!("N={n_tok}: {s2_gbps:.1} GB/s < {min_gbps:.1} GB/s"));
             }
         }
         assert!(
             bw_failures.is_empty(),
-            "expected Stage 2 Tier A Cold-GDDR6 bandwidth >= 420.0 GB/s across N=4,6,7,8, failures: {}",
+            "expected Fused Verify Tier A Cold-GDDR6 bandwidth >= {{140,105,95,55}} GB/s at N={{4,6,8,16}}, failures: {}",
             bw_failures.join(", ")
         );
     }

@@ -69,6 +69,14 @@ impl VulkanSpecConstants {
         }
     }
 
+    /// Override `SPEC_ID_LOCAL_SIZE_X` (`constant_id = 5`) for algorithm-fixed workgroup shaders
+    /// while preserving all other profile specialization constants (`constant_id = 0..4`).
+    #[inline]
+    pub const fn with_local_size_x(mut self, local_size_x: u32) -> Self {
+        self.local_size_x = local_size_x;
+        self
+    }
+
     #[inline]
     pub fn as_words(&self) -> [u32; 6] {
         [
@@ -415,33 +423,53 @@ impl VulkanPipelineCache {
     /// Load, validate, compile, and cache a named precompiled SPIR-V `1.6` entrypoint for the
     /// active `VulkanExecProfile` (`<entrypoint>_full.spv` or `<entrypoint>_core13.spv`).
     ///
-    /// Automatically pins `VkPipelineShaderStageRequiredSubgroupSizeCreateInfo` when
+    /// Universally binds all `6` specialization constants (`constant_id = 0..5`:
+    /// `(cm_m, cm_n, cm_k, subgroup_size, storage_flags, local_size_x)`) via `VkSpecializationInfo`
+    /// and pins `VkPipelineShaderStageRequiredSubgroupSizeCreateInfo` when
     /// `profile.require_subgroup_size_control` is active.
     pub fn load_entrypoint_pipeline(
         &self,
         entrypoint: &str,
         storage_binding_count: u32,
         push_constant_bytes: u32,
-        bind_spec_constants: bool,
+        _bind_spec_constants: bool,
     ) -> Result<Arc<VulkanComputePipeline>, String> {
         let suffix = self.storage_profile_suffix();
-        let spec = if bind_spec_constants {
-            Some(VulkanSpecConstants::from_profile(&self.profile))
-        } else {
-            None
-        };
+        let spec = VulkanSpecConstants::from_profile(&self.profile);
         self.load_entrypoint_pipeline_ex(
             entrypoint,
             suffix,
             storage_binding_count,
             push_constant_bytes,
-            spec,
+            Some(spec),
+        )
+    }
+
+    /// Load, validate, compile, and cache a named precompiled SPIR-V `1.6` entrypoint with an
+    /// algorithm-fixed `local_size_x` (`constant_id = 5`) while still binding all `6`
+    /// specialization constants (`constant_id = 0..5`) from `self.profile`.
+    pub fn load_entrypoint_pipeline_fixed_wg(
+        &self,
+        entrypoint: &str,
+        storage_binding_count: u32,
+        push_constant_bytes: u32,
+        local_size_x: u32,
+    ) -> Result<Arc<VulkanComputePipeline>, String> {
+        let suffix = self.storage_profile_suffix();
+        let spec = VulkanSpecConstants::from_profile(&self.profile).with_local_size_x(local_size_x);
+        self.load_entrypoint_pipeline_ex(
+            entrypoint,
+            suffix,
+            storage_binding_count,
+            push_constant_bytes,
+            Some(spec),
         )
     }
 
     /// Load, validate, compile, and cache a named precompiled SPIR-V `1.6` entrypoint with an
     /// explicit storage suffix (`"full"` or `"core13"`) and optional `VulkanSpecConstants`
-    /// override (e.g., per-dtype `CoopMatShape` `(SPEC_CM_M, SPEC_CM_N, SPEC_CM_K)` for Tier A).
+    /// override (e.g., per-dtype `CoopMatShape` `(SPEC_CM_M, SPEC_CM_N, SPEC_CM_K)` for Tier A or
+    /// algorithm-fixed `local_size_x`). Always binds `VkSpecializationInfo` (`constant_id = 0..5`).
     pub fn load_entrypoint_pipeline_ex(
         &self,
         entrypoint: &str,
@@ -457,7 +485,7 @@ impl VulkanPipelineCache {
         };
         let (spec, bind_spec_constants) = match spec_override {
             Some(s) => (s, true),
-            None => (VulkanSpecConstants::from_profile(&self.profile), false),
+            None => (VulkanSpecConstants::from_profile(&self.profile), true),
         };
         let fkey = FastPipelineKey::try_new(
             entrypoint,
@@ -715,7 +743,11 @@ impl VulkanPipelineCache {
         } else {
             ptr::null()
         };
-        let stage_flags = if pin_sg && self.caps.compute_full_subgroups {
+        let req_sg = req_sg_info.required_subgroup_size.max(1);
+        let stage_flags = if pin_sg
+            && self.caps.compute_full_subgroups
+            && (!key.bind_spec_constants || (key.spec.local_size_x % req_sg) == 0)
+        {
             VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT
         } else {
             0

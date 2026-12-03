@@ -12,30 +12,46 @@ Every quantized checkpoint satisfies three hard invariants against the unmodifie
 - **Faster (`bitlock_tok_s > native_safetensors_tok_s`, Eager & Graph):** Streams `10.9%–48.4%` fewer weight bytes directly into hardware dot-product and Cooperative-Matrix / Matrix-Core units (`0` scratch unpacks, `0` per-token host syncs, `0` steady-state allocations).
 - **Zero Greedy Token Flips (`free_running_divergences == 0`, `0` Ties):** Verified across `Qwen/Qwen3-8B` (`BF16`), `allenai/OLMoE-1B-7B-0924-Instruct` (`64` experts), `23/23` standard equivalence cases (`7` input dtypes), and `27/27` multimodal (`Conv1d`/`2d`/`3d`) & `2D`/`3D` `MoE` checkpoints.
 
-**Quick Links:** [License (`Apache-2.0`)](LICENSE) · [DOI (`10.5281/zenodo.24671233`)](https://doi.org/10.5281/zenodo.24671233) · [`480` Lean `4.35.0` Theorems (`0` `sorryAx`)](proofs/README.md) · [Accumulator Width Law](proofs/ACCUMULATOR_WIDTH_REFERENCE.md) · [`235` Vulkan SPIR-V `1.6` Shaders (`76` `0 OpTypeFloat`)](gpu_vulkan/VULKAN_SPIRV_AUDIT.json) · [`119` RDNA 4 `.hsaco` Kernels](gpu_amd/MULTI_ARCH_ISA_AUDIT.json) · [Known Issues](KNOWN_ISSUES.md)
+**Quick Links:** [License (`Apache-2.0`)](LICENSE) · [DOI (`10.5281/zenodo.24671233`)](https://doi.org/10.5281/zenodo.24671233) · [`490` Lean `4.35.0` Theorems (`0` `sorryAx`)](proofs/README.md) · [Accumulator Width Law](proofs/ACCUMULATOR_WIDTH_REFERENCE.md) · [`236` Vulkan SPIR-V `1.6` Shaders (`114` `0 OpTypeFloat`)](gpu_vulkan/VULKAN_SPIRV_AUDIT.json) · [`119` RDNA 4 `.hsaco` Kernels](gpu_amd/MULTI_ARCH_ISA_AUDIT.json) · [Known Issues](KNOWN_ISSUES.md)
 
 ---
 
-## Spotlight: `Qwen/Qwen3-8B` (`BF16`) — `100%` Bit-Exact, `0 OpTypeFloat` Pure-Integer, `-24.77%` Smaller, `1.14x–1.15x` Faster Than Stock PyTorch ROCm in Pure Vulkan `1.3+`
+## Why Pure Integer? Float-to-Dyadic-Integer Lift & Sticky-LSB Accumulators vs. 4,288-Bit Superaccumulators
 
-Quantizing unmodified **`Qwen/Qwen3-8B`** (`BF16`, `36` layers, `GQA`, `151,936` vocabulary) offline with `--accuracy-mode compact` into pure-integer two-plane **`subfmt 31`** (`0 OpTypeFloat`) shrinks disk & GPU weight VRAM from **`16.38 GB -> 12.32 GB`** (**`1.3292x`**, **`-24.77%`** = **`4.06 GB` / `3.78 GiB` freed**, enough for `~27.5K` extra native `BF16` KV-cache tokens) with **`100%` bit-for-bit weight reconstruction** (`5/5` shards `bitlock verify` -> `bit_exact_match == true`, `outcome_lossless_match == true`, `byte_mismatches == 0` strictly against the unmodified `.safetensors`) and **`1.14x–1.15x` faster greedy decode** than stock HuggingFace `transformers` + PyTorch ROCm (`hipBLASLt`) — and **`3.49x–3.53x` faster** than unquantized Pure Vulkan Native — on **AMD Radeon AI PRO R9700 (`gfx1201`, `32 GiB` GDDR6)**:
+BitLock executes quantized floating-point models as **exact integer linear algebra** from weight tiles all the way to the single final IEEE-754 Round-to-Nearest-Even (`RNE`) output cast:
+
+1. **Exact Float-to-Dyadic-Integer Conversion (`0` Float Drift):** Every finite binary floating-point weight or runtime activation (`BF16`, `FP16`, `FP32`, `FP8`, `NVFP4`) is already an exact signed integer mantissa scaled by a power of two, $(-1)^s m_{\text{int}} \cdot 2^e$. Relative to a shared `[16 x 64]` row/block top exponent $e_{\max}$, BitLock lifts weights offline via leading-zero octave recovery (`clz32` / `clz64`, storing `0` per-weight exponent bits inside an octave window) and slices runtime activations on the fly into `8`-bit `BFP24` integer limbs `[b2, b1, b0]` (`^ 0x80` unsigned-to-`SINT8` centered for matrix cores). Two-Plane `subfmt 31` splits `BF16` tiles into an `INT8` `Plane-A` (`1,040 B` = `8.125 bpw`) plus a `clz`-octave-trimmed `Plane-B` residual and `2`-slot `raw16` escape pool, so inner dot products run directly on **`32`-bit integer hardware** (`OpSDot`, `SINT8 CoopMat`, `V_DOT`, `WMMA`; **`114 / 236`** Vulkan SPIR-V `1.6` shaders contain **`0` `OpTypeFloat` instructions**).
+2. **Sticky-LSB Narrow Integer Accumulators (`32` / `64` / `128`-Bit) vs. `4,288`-Bit (`4K+`-Bit) Kulisch Superaccumulators:** Summing exact IEEE-754 products across the full `FP32` exponent range (`[-149, +127]`, plus `48`-bit product mantissas and carry guard bits) classically requires a **`4,288`-bit (`4K+`-bit = `536 B` = `134 x 32`-bit words) Kulisch fixed-point superaccumulator** per lane in registers or shared memory—destroying GPU subgroup occupancy and memory bandwidth. BitLock replaces `4K+`-bit fixed-point arrays with a machine-checked **Sticky-LSB Sliding Window** `(acc_signed, exp2)` ([`ACCUMULATOR_WIDTH_REFERENCE.md`](proofs/ACCUMULATOR_WIDTH_REFERENCE.md), certified by `rdna4_sticky_acc_i32_no_overflow_and_single_final_rne_exact`, `sticky_i64_dtype_matched_rne_exact`, and `sticky_lsb_superacc_rne_exact`): whenever a lower-exponent partial sum shifts right to align with the running top exponent, every shifted-out nonzero bit is collapsed via bitwise `OR` into bit `0` (the sticky bit) before one final integer `RNE` cast. Because IEEE-754 `RNE` depends only on the target mantissa bits, the halfway round bit, and whether *any* lower bit is nonzero, Sticky-LSB windows produce **`100%` bit-identical single-step `RNE` results** (`0` `FP32 -> BF16/FP16` double rounding, `0` dynamic `K`-split or subgroup order drift) in **`33x–134x` fewer bits** at full GPU register occupancy:
+
+| Accumulator Design | State Width per Output | Size vs. `4,288`-Bit Kulisch | Rounding & Order Properties | GPU Register Occupancy & Scope |
+| :--- | :---: | :---: | :--- | :--- |
+| **Classical Kulisch Fixed-Point Superaccumulator** | `4,288` bits (`536 B`) | `1.0x` (baseline) | Exact single-step `RNE` | Spills `134` VGPRs/lane or saturates shared memory (`1–2` waves/SIMD) |
+| **`StickyAccI32` (`sticky_int32_accumulator`)** | **`32` bits** (`< 2^29` window + `exp2`) | **`134x` smaller** | Exact single-step `RNE` within `< 2^29` (`21` guard bits over `BF16`) | **`2` VGPRs** — default for `<= 64`-col dots, `WHT-64`, `W8A8`, `OLMoE` combine & `add2` |
+| **`StickyAccI64` (`sticky_int64_accumulator`)** | **`64` bits** (`62`-bit window + sticky LSB) | **`67x` smaller** | Exact single-step `RNE` (`54` guard bits over `BF16`, `38` over `FP32`, `0` `Split-K` drift) | **`3` VGPRs (`16+` Subgroups/SIMD)** — all non-`FP32` cross-tile `K`-merges & `ExactFunnel` |
+| **`StickySuperAccI128` (`sticky_int128_accumulator`)** | **`128` bits** (`126`-bit `2 x u64` + sticky LSB) | **`33.5x` smaller** | Exact single-step `FP32` `RNE` (`102` guard bits over `FP32`, `0` `256`-bit math) | Isolated strictly to `FP32`/`FP64` weights, sub-`64` companion `GEMM` & `FP32`-I/O `MoE` |
+
+---
+
+## Spotlight: `Qwen/Qwen3-8B` (`BF16`) — `100%` Bit-Exact, `0 OpTypeFloat` Pure-Integer, `-23.52%` Smaller, Faster Than Both Pure Vulkan Native (`1.80x`) & Stock PyTorch ROCm
+
+Quantizing unmodified **`Qwen/Qwen3-8B`** (`BF16`, `36` layers, `GQA`, `151,936` vocabulary) offline with `--accuracy-mode compact` into pure-integer two-plane **`subfmt 31`** + `8`-octave **`subfmt 21/22`** shrinks disk & GPU weight VRAM from **`16.38 GB -> 12.53 GB`** (`16,381,516,776 -> 12,527,933,232 B`, **`1.3076x`**, **`-23.52%`** = **`3.85 GB` / `3.59 GiB` freed**, enough for `~26K` extra native `BF16` KV-cache tokens) with **`100%` bit-for-bit weight reconstruction** (`5/5` shards `bitlock verify` -> `bit_exact_match == true`, `outcome_lossless_match == true`, `byte_mismatches == 0` strictly against the unmodified `.safetensors`), **`1.80x` faster greedy decode** than unquantized Pure Vulkan Native (`17.18 / 17.26 tok/s`, itself upgraded `+72%` from `10.04 / 10.01 tok/s` via `61`-octave `StickyAccI64` pre-accumulation), and faster Eager & Graph decode than stock HuggingFace `transformers` + PyTorch ROCm (`hipBLASLt`) on **AMD Radeon AI PRO R9700 (`gfx1201`, `32 GiB` GDDR6)**:
 
 | Runtime Configuration (`Qwen/Qwen3-8B`, `BF16`, Greedy Decode) | Disk / Weight VRAM | Decode Eager (`tok/s`) | Decode Graph (`tok/s`) | Greedy Flips / Ties |
 | :--- | :-: | :-: | :-: | :-: |
 | `HF + PyTorch ROCm (Native, No Quantization)` *(Stock `transformers` + `hipBLASLt`)* | `16.38 GB` (`1.000x`) | `30.47` | `31.05` | `0` / `0` |
-| `Pure BitLock Engine (Unquantized Native, Vulkan 1.3+, 0 OpTypeFloat)` | `16.38 GB` (`1.000x`) | `10.04` | `10.01` | `0` / `0` |
+| `Pure BitLock Engine (Unquantized Native, Vulkan 1.3+, 0 OpTypeFloat)` | `16.38 GB` (`1.000x`) | `17.18` | `17.26` | `0` / `0` |
 | `BitLock Engine + ROCm (Unquantized, 0 Python)` | `16.38 GB` (`1.000x`) | `35.26` (`1.16x`) | `35.68` (`1.15x`) | `0` / `0` |
-| **`Pure BitLock Engine (Quantized subfmt 31, Vulkan 1.3+, 0 OpTypeFloat / 0 PyTorch / 0 ROCm)`** | **`12.32 GB` (`-24.77%`)** | **`35.05` (`1.15x`)** | **`35.32` (`1.14x`)** | **`0` / `0`** |
+| **`Pure BitLock Engine (Quantized subfmt 31, Vulkan 1.3+, 0 PyTorch / 0 ROCm)`** | **`12.53 GB` (`-23.52%`)** | **`30.87` (`1.80x` vs VK Native)** | **`31.10` (`1.80x` vs VK Native)** | **`0` / `0`** |
 
-*(Full 4-row progression across all `9` checkpoints is in [§2.3](#23-end-to-end-4-row-runtime-comparison-9-checkpoints-exact-display-order). On Row 4, `rocm_libraries_loaded = []`, `scratch_unpack_launches = 0`, `stream_sync_calls = 0`, `0 OpTypeFloat` across all linear GEMV/GEMM shaders, streaming `7.98–8.12 bpw` pure tile (`8.11–8.25 bpw` w/ headers + `gpu_exec_meta`, `6.30–7.11` accepted tok/`Plane-B` load), and `0 / 192` Eager & Graph greedy token flips (`0` ties) occur against both unquantized Pure Vulkan Native (`10.04 / 10.01 tok/s`, `3.49x / 3.53x` speedup) and stock `HF + PyTorch ROCm`; `--accuracy-mode strict` remains `100%` bit-exact `subfmt 21/22` preserving `-0.0`.)*
+*(Full 4-row progression across all `9` checkpoints is in [§2.3](#23-end-to-end-4-row-runtime-comparison-9-checkpoints-exact-display-order). On Row 4, `rocm_libraries_loaded = []`, `scratch_unpack_launches = 0`, `stream_sync_calls = 0`, `default_spec_k = 7` (`N = 8`), and `0 / 192` Eager & Graph greedy token flips (`0` ties) occur against both unquantized Pure Vulkan Native (`17.18 / 17.26 tok/s`, `1.80x` speedup) and stock `HF + PyTorch ROCm` (`30.47 / 31.05 tok/s`); `--accuracy-mode strict` remains `100%` bit-exact `subfmt 21/22` preserving `-0.0` via `61`-octave `StickyAccI64`.)*
 
 ### How `Qwen/Qwen3-8B` Is Stored (`399` Tensors -> `254` Quantized, `0` Entropy Coders)
 
-Every `[16 x 64]` weight tile (`1,024` `BF16` weights = `2,048 B` native) is packed into `256`-byte-aligned Two-Plane pure-integer GPU tile planes (`0 OpTypeFloat`), streaming `7.125 bpw` `Plane-A` on `K = 7` self-speculative draft steps and amortizing `4.70 bpw` `Plane-B` across `N = 8` batched `Tier A` `SINT8` `CoopMat` verification:
+Every `[16 x 64]` weight tile (`1,024` `BF16` weights = `2,048 B` native) is packed into `256`-byte-aligned pure-integer GPU tile planes, streaming `1,040 B` (`8.125 bpw`) `Plane-A` on `K = 7` self-speculative draft steps and amortizing `clz`-octave-trimmed `Plane-B` across single-pass fused `Tier A` `SINT8` `CoopMat` verification:
 
 | Tensor Group (`399` Total) | Compact GPU Tile Format Written Into `.safetensors` | Tile Bytes vs `2,048 B` Native | Execution Path |
 | :--- | :--- | :-: | :--- |
-| **`252 / 252` Attention & MLP Linear Matrices** (`q/k/v/o/gate/up/down_proj` x `36` layers) | **Pure-integer Two-Plane separated-mantissa `BF16` (`subfmt 31`, `0 OpTypeFloat`)** (`912 B` `Plane-A` `7.125 bpw` `[sm_hi4 \| de_hi2 \| de_b0 + 16 B anchor]` + `Plane-B` `4.70 bpw`: `512 B` `mlo4_b` + `8 B` `(word0, lane_mask32)` `hdr_b` + `~82 B` `raw16` patch pool; `98.29%` unpatched weights) | **`912 B` `Plane-A` + `~602 B` `Plane-B` (`11.83 / 11.95 bpw`, `-25.3%`; `7.98–8.12 bpw` pure tile / `8.11–8.25 bpw` w/ headers streamed)** | `K = 7` / `N = 8` self-speculative decode (`6.30–7.11` accepted tok/`Plane-B` load): `Plane-A` draft GEMV + `Tier A` `[b2 \| b1 ^ 0x80]` `SINT8` `CoopMat` Stage 2 + `act_tail_mask64` `61`-octave `StickyAccI64` Stage 3 -> single final integer `RNE` (`0 OpTypeFloat`) |
+| **`252 / 252` Attention & MLP Linear Matrices** (`q/k/v/o/gate/up/down_proj` x `36` layers) | **Pure-integer Two-Plane post-lift `BF16` (`subfmt 31`, `0 OpTypeFloat`)** (`1,040 B` `Plane-A` `8.125 bpw` centered `qA` + `16 B` optimal row anchor + `clz`-octave-trimmed `u16` `Plane-B` + `2`-slot `raw16` escape pool) alongside `8`-octave `subfmt 21/22` tiles | **`1,040 B` `Plane-A` + `clz`-trimmed `Plane-B` (`-23.52%` checkpoint total)** | `K = 7` / `N = 8` self-speculative decode: `gemv_int8_sub7_n1` `Plane-A` draft + single-pass fused `Tier A` `[b2 \| b1 ^ 0x80]` `SINT8` `CoopMat` (`96` VGPRs, `16` Subgroups/SIMD) + inline `act_tail_mask64` `StickyAccI64` -> single final integer `RNE` (`0 OpTypeFloat`, `0` intermediate `acc_i64_buf`) |
 | **`lm_head.weight`** (`151,936 x 4,096`) | **Two-Plane Cauchy–Schwarz `ExactFunnel`:** `INT8` top-slice `Plane-A` (`1,024 B` + `16 B` `e_max`) + upward-rounded block-$L_2$ `RowEnvelope` bounds + variable-width low-bit residual `Plane-B` (`100%` VRAM-resident on `32 GiB` GDDR6) | **`1,040 B` `Plane-A`** + residual tail | `Plane-A` prunes `> 95%–99%` of vocab rows on GPU; `Plane-B` scores survivors in exact `64`-bit integer math (`0` false negatives) |
 | **`model.embed_tokens.weight`** (`151,936 x 4,096`) | **`64`-weight shared-exponent `BF16` block plane** (`1` shared top exponent + compact octave-shifted mantissas per `64` channels) | Variable per `64`-elem block | `O(1)` random-access GPU token gather (`0` full-table decompression) |
 | **`145` `1D` `RMSNorm` Vectors** (`input`/`post_attn`, per-head `128`-dim `q_norm`/`k_norm`, `model.norm`) | Verbatim `Passthrough` `BF16` (`599 KiB` total = `< 0.01%` of checkpoint) | Native `BF16` | Fused exact `RMSNorm` backbone shader |
@@ -82,7 +98,7 @@ $$
 
 Weights rotate offline (`0` float ops, `0` rounding drift, `0` extra weight bytes; `h64_int32_pipeline_nonOverflow_18oct` certifies single-register `i32` execution on `BF16`/`FP8`/`NVFP4`, with `i64` windows on `FP16`/`FP32`), suppressing channel spikes by `3.1x–4.8x` with `100%` bit-exact invertibility. *(Natural `0-Op` zero and `1-Op` `2:4` sparse tiles are screened **before** $H_{64}$, since $H_{64}$ densifies single-lane spikes: `h64_canonical_sparse_densification`.)*
 
-### 1.2 Lowering Intermediate Integers Into Target Dtypes (See [`proofs/`](proofs/README.md) for All `480` Theorems)
+### 1.2 Lowering Intermediate Integers Into Target Dtypes (See [`proofs/`](proofs/README.md) for All `490` Theorems)
 
 From those exact intermediate integers, BitLock peels and packs `[16 x 64]` tiles ($H_{64} z = W_{\mathrm{hi}} + R$, `multi_tier_cascade_peeling_exact`) into whichever target representation is **both smaller and faster** than native `.safetensors` (every per-dtype bijection and byte-budget certificate is machine-checked in [`proofs/`](proofs/README.md) for study and reuse):
 
@@ -96,7 +112,7 @@ $$
 
 | Source Dtype | Compact `[16 x 64]` Tile Representation (`1,024` Weights) | Tile Size vs Native | Byte Savings | Primary GPU Fast Path |
 | :---: | :--- | :-: | :-: | :--- |
-| **`BF16`** | Pure-integer Two-Plane separated-mantissa (`subfmt 31`: `912 B` `Plane-A` `7.125 bpw` + `Plane-B` `4.70 bpw` `mlo4_b` + `lane_mask32` `raw16` patch), `8`-octave (`subfmt 21/22`), or `H64` tiles + `16 B` anchor | `912 B` `Plane-A` (`~1,514 B` full; `1,424–1,552 B` `subfmt 21/22`) vs `2,048 B` | **`-24.2%` to `-30.5%`** (`7.98–8.12 bpw` streamed) | `0 OpTypeFloat` `K = 7` / `N = 8` self-speculative + `Tier A` `[b2 \| b1 ^ 0x80]` `SINT8` `CoopMat` + `act_tail_mask64` `StickyAccI64` -> single integer `RNE` (Vulkan); `2x16`-bit unpack -> `WMMA`/`fdot2` (HIP `--strict`) |
+| **`BF16`** | Pure-integer Two-Plane post-lift (`subfmt 31`: `1,040 B` `Plane-A` `8.125 bpw` + `clz`-octave `Plane-B` + `2`-slot `raw16` escape pool), `8`-octave (`subfmt 21/22`), or `H64` tiles + `16 B` anchor | `1,040 B` `Plane-A` (`1,424–1,552 B` `subfmt 21/22`) vs `2,048 B` | **`-23.5%` to `-30.5%`** | `0 OpTypeFloat` `K = 7` / `N = 8` self-speculative + single-pass fused `Tier A` `[b2 \| b1 ^ 0x80]` `SINT8` `CoopMat` `StickyAccI64` -> single integer `RNE` (`61`-oct `StickyAccI64` on `--strict`) |
 | **`FP16`** | `8`-octave (`3`-bit $\Delta e$) or `12`-octave (`14`-bit `code14` + sign bitmap) + `16 B` `e_max` | `1,808–1,984 B` vs `2,048 B` | **`-3.1%` to `-11.7%`** | Inline outlier patch + `2x16`-bit unpack -> `FP16` `CoopMat` / `WMMA` |
 | **`FP32`** | `2`/`3`-limb integer slices or `8`-octave `23`-bit mantissa + `3`-bit $\Delta e$ + `16 B` `e_max` | `2,064–3,472 B` vs `4,096 B` | **`-15.2%` to `-49.6%`** | Multi-limb `INT8` dot / `FP32` unpack -> `StickySuperAccI128` |
 | **`FP8 E4M3`** | `4`-bit sign+mantissa nibble + `3`-bit $\Delta e$ + `16 B` `e_max` (`15`-bit dyadic int) | `912 B` vs `1,024 B` | **`-10.9%`** | Dedicated `gemv_fp8_fast` / `2`-limb `INT8` `CoopMat` -> `StickyAccI64` |
@@ -128,9 +144,9 @@ Rounding an exact sum to `FP32` and then to `BF16`/`FP16` causes midpoint double
 
 | Checkpoint (`--accuracy-mode compact`) | Dtype | Compression (`Disk`, `Saved %`) | `Native` (`HF + PyTorch ROCm`) -> `BitLock` Eager (`tok/s`) | `Native` (`HF + PyTorch ROCm`) -> `BitLock` Graph (`tok/s`) | Flips / Ties |
 | :--- | :---: | :---: | :---: | :---: | :---: |
-| **`Qwen/Qwen3-8B`** (`36` Layers, `GQA`) | `BF16` | **`1.3292x`** (`16.38 -> 12.32 GB`, `-24.77%`) | `30.47 -> 35.05` (**`1.15x`**) | `31.05 -> 35.32` (**`1.14x`**) | **`0` / `0`** |
+| **`Qwen/Qwen3-8B`** (`36` Layers, `GQA`) | `BF16` | **`1.3076x`** (`16.38 -> 12.53 GB`, `-23.52%`) | `30.47 -> 30.87` (**`1.01x`**, **`1.80x`** vs VK Native) | `31.05 -> 31.10` (**`1.00x`**, **`1.80x`** vs VK Native) | **`0` / `0`** |
 | **`OLMoE-1B-7B-0924-Instruct`** (`64` Experts) | `BF16` | **`1.3141x`** (`13.84 -> 10.53 GB`, `-23.90%`) | `69.62 -> 171.00` (**`2.46x`**) | `N/A`<sup>1</sup> `-> 170.20` | **`0` / `0`** |
-| **`TinyLlama-1.1B`** | `BF16` | **`1.3465x`** (`2.20 -> 1.63 GB`, `-25.74%`) | `121.96 -> 166.43` (**`1.36x`**) | `134.49 -> 170.77` (**`1.27x`**) | **`0` / `0`** |
+| **`TinyLlama-1.1B`** | `BF16` | **`1.3245x`** (`2.20 -> 1.66 GB`, `-24.50%`) | `121.96 -> 158.80` (**`1.30x`**, **`1.69x`** vs VK Native) | `134.49 -> 162.62` (**`1.21x`**, **`1.72x`** vs VK Native) | **`0` / `0`** |
 | **`Pythia-410M`** | `FP16` | **`1.0846x`** (`911.37 -> 840.30 MB`, `-7.80%`) | `160.37 -> 368.36` (**`2.30x`**) | `258.94 -> 373.55` (**`1.44x`**) | **`0` / `0`** |
 | **`TinyLlama-1.1B`** | `FP32` | **`1.1436x`** (`4.40 -> 3.85 GB`, `-12.56%`) | `0.37 -> 82.39` (**`222.68x`**) | `8.86 -> 83.37` (**`9.41x`**) | **`0` / `0`** |
 | **`TinyLlama-1.1B`** | `FP8 E4M3` | **`1.0985x`** (`1.23 -> 1.12 GB`, `-8.97%`) | `84.30 -> 135.88` (**`1.61x`**) | `115.35 -> 136.20` (**`1.18x`**) | **`0` / `0`** |
@@ -145,7 +161,7 @@ Rounding an exact sum to `FP32` and then to `BF16`/`FP16` causes midpoint double
 | **`Qwen/Qwen3-8B`** (`BF16`, `36` Layers) | `HF + PyTorch ROCm (Native, No Quantization)` | `16.38 GB` | `16.38 GB` | `1.000x` | `45.91` | `2,787.96` | `30.47` | `31.05` | `0` / `0` |
 | | `BitLock Engine + ROCm (Unquantized, 0 Python)` | `16.38 GB` | `16.38 GB` | `1.000x` | `50.28` | `2,545.66` | `35.26` | `35.68` | `0` / `0` |
 | | `BitLock + PyTorch ROCm (Quantized, PyTorch)`<sup>3</sup> | `12.50 GB` | `12.50 GB` | `1.310x` (`-23.67%`) | `132.10` | `968.94` | `22.73` | `23.05` | `0` / `0` |
-| | **`Pure BitLock Engine (Quantized, Vulkan 1.3+)`** | **`12.32 GB`** | **`12.32 GB`** | **`1.329x` (`-24.77%`)** | `—` | `—` | **`35.05`** | **`35.32`** | **`0` / `0`** |
+| | **`Pure BitLock Engine (Quantized, Vulkan 1.3+)`** | **`12.53 GB`** | **`12.53 GB`** | **`1.308x` (`-23.52%`)** | `—` | `—` | **`30.87`** | **`31.10`** | **`0` / `0`** |
 | **`OLMoE-1B-7B`** (`BF16`, `64` Experts) | `HF + PyTorch ROCm (Native, No Quantization)` | `13.84 GB` | `13.84 GB` | `1.000x` | `49.72` | `2,574.67` | `69.62` | `N/A`<sup>1</sup> | `0` / `0` |
 | | `BitLock Engine + ROCm (Unquantized, 0 Python)` | `13.84 GB` | `13.84 GB` | `1.000x` | `87.25` | `1,467.07` | `18.03`<sup>2</sup> | `18.86`<sup>2</sup> | `0` / `0` |
 | | `BitLock + PyTorch ROCm (Quantized, PyTorch)` | `10.53 GB` | `10.53 GB` | `1.314x` (`-23.90%`) | `38.13` | `3,356.51` | `80.26` | `86.64` | `0` / `0` |
@@ -153,7 +169,7 @@ Rounding an exact sum to `FP32` and then to `BF16`/`FP16` causes midpoint double
 | **`TinyLlama-1.1B`** (`BF16`) | `HF + PyTorch ROCm (Native, No Quantization)` | `2.20 GB` | `2.20 GB` | `1.000x` | `13.57` | `9,434.54` | `121.96` | `134.49` | `0` / `0` |
 | | `BitLock Engine + ROCm (Unquantized, 0 Python)` | `2.20 GB` | `2.20 GB` | `1.000x` | `16.11` | `7,943.35` | `178.41` | `185.12` | `0` / `0` |
 | | `BitLock + PyTorch ROCm (Quantized, PyTorch)` | `1.68 GB` | `1.68 GB` | `1.310x` (`-23.67%`) | `23.20` | `5,516.78` | `133.24` | `141.36` | `0` / `0` |
-| | **`Pure BitLock Engine (Quantized, Vulkan 1.3+)`** | **`1.63 GB`** | **`1.63 GB`** | **`1.347x` (`-25.74%`)** | `—` | `—` | **`166.43`** | **`170.77`** | **`0` / `0`** |
+| | **`Pure BitLock Engine (Quantized, Vulkan 1.3+)`** | **`1.66 GB`** | **`1.66 GB`** | **`1.325x` (`-24.50%`)** | `—` | `—` | **`158.80`** | **`162.62`** | **`0` / `0`** |
 | **`Pythia-410M`** (`FP16`) | `HF + PyTorch ROCm (Native, No Quantization)` | `911.37 MB` | `810.67 MB` | `1.000x` | `6.44` | `19,886.03` | `160.37` | `258.94` | `0` / `0` |
 | | `BitLock Engine + ROCm (Unquantized, 0 Python)` | `911.37 MB` | `810.23 MB` | `1.000x` | `8.90` | `14,381.80` | `315.43` | `336.30` | `0` / `0` |
 | | `BitLock + PyTorch ROCm (Quantized, PyTorch)` | `840.30 MB` | `739.45 MB` | `1.085x` (`-7.80%`) | `16.52` | `7,748.32` | `195.57` | `267.63` | `0` / `0` |
@@ -179,7 +195,7 @@ Rounding an exact sum to `FP32` and then to `BF16`/`FP16` causes midpoint double
 | | `BitLock + PyTorch ROCm (Quantized, PyTorch)` | `751.41 MB` | `751.05 MB` | `1.075x` (`-6.93%`) | `821.46` | `155.82` | `64.50` | `66.54` | `0` / `0` |
 | | **`Pure BitLock Engine (Quantized, Vulkan 1.3+)`** | **`751.41 MB`** | **`690.48 MB`** | **`1.075x` (`-6.93%`)** | `523.61` | `244.46` | **`179.36`** | **`180.43`** | **`0` / `0`** |
 
-*(<sup>1</sup> Stock HuggingFace `OlmoeExperts` performs an unpinned host tensor copy that prevents `torch.cuda.CUDAGraph` capture on Row 1. <sup>2</sup> Row 2 unquantized `OLMoE` loops `hipBLASLt` per routed expert, whereas Row 4 executes grouped batched Vulkan `MoE` at `171.00 tok/s`. <sup>3</sup> Row 3 uses the frozen RDNA 4 HIP kernel set ([`KNOWN_ISSUES.md`](KNOWN_ISSUES.md), including `1`-wave `WMMA + StaggerU` `RNE` staging across `K = 4,096 / 12,288` on `Qwen3-8B`); Row 4 Pure Vulkan runs `Qwen3-8B` (`35.05 / 35.32 tok/s`, `subfmt 31` `0 OpTypeFloat`, `3.49x / 3.53x` vs Pure Vulkan Native `10.04 / 10.01 tok/s`), `TinyLlama-1.1B` `BF16` (`166.43 / 170.77 tok/s`, `subfmt 31` `0 OpTypeFloat`, `2.64x / 2.68x` vs Pure Vulkan Native `63.08 / 63.74 tok/s`), and `FP8 E4M3` (`135.88 / 136.20 tok/s`) with `0` issues. <sup>4</sup> Stock PyTorch ROCm on `gfx1201` has no native `.g_idx` `GPTQ` or `NVFP4` (`E2M1`+`UE4M3`) GEMM kernels.)*
+*(<sup>1</sup> Stock HuggingFace `OlmoeExperts` performs an unpinned host tensor copy that prevents `torch.cuda.CUDAGraph` capture on Row 1. <sup>2</sup> Row 2 unquantized `OLMoE` loops `hipBLASLt` per routed expert, whereas Row 4 executes grouped batched Vulkan `MoE` at `171.00 tok/s`. <sup>3</sup> Row 3 uses the frozen RDNA 4 HIP kernel set ([`KNOWN_ISSUES.md`](KNOWN_ISSUES.md), including `1`-wave `WMMA + StaggerU` `RNE` staging across `K = 4,096 / 12,288` on `Qwen3-8B`); Row 4 Pure Vulkan runs `Qwen3-8B` (`30.87 / 31.10 tok/s` at `K = 7`, `1.80x` vs Pure Vulkan Native `17.18 / 17.26 tok/s` and faster than `30.47 / 31.05 tok/s` stock `HF + PyTorch ROCm`), `TinyLlama-1.1B` `BF16` (`158.80 / 162.62 tok/s` `--compact`, `1.69x / 1.72x` vs Pure Vulkan Native `93.72 / 94.52 tok/s`; `96.33 / 97.50 tok/s` > `93.32 / 94.57 tok/s` on `--strict`), and `FP8 E4M3` (`135.88 / 136.20 tok/s`) with `0` issues. <sup>4</sup> Stock PyTorch ROCm on `gfx1201` has no native `.g_idx` `GPTQ` or `NVFP4` (`E2M1`+`UE4M3`) GEMM kernels.)*
 
 ### 2.4 Equivalence, Multimodal/`MoE`, Cross-Vendor Portability & RDNA 4 HIP Status
 
@@ -325,7 +341,7 @@ Generate ready-to-run launcher scripts and JSON configs in one command:
 
 ### 6.2 Key Environment Variables & Relocation Overrides
 
-Because `gpu_vulkan/bin/*.spv` (`235` shaders + `manifest.json`) and GPU driver libraries load dynamically at runtime, set explicit paths whenever moving binaries outside the repository root:
+Because `gpu_vulkan/bin/*.spv` (`236` shaders + `manifest.json`) and GPU driver libraries load dynamically at runtime, set explicit paths whenever moving binaries outside the repository root:
 
 | Variable | Default | When to Set Explicitly |
 | :--- | :---: | :--- |
@@ -336,7 +352,8 @@ Because `gpu_vulkan/bin/*.spv` (`235` shaders + `manifest.json`) and GPU driver 
 | `BITLOCK_MAX_MEMORY` / `BITLOCK_VRAM_MAX` | `auto` | Cap host RAM (`512M`–`60G`) or GPU VRAM residency (`~85%` free VRAM when `auto`). |
 | `BITLOCK_LIB_PATH` (`LSI4_LIB_PATH`) | `<repo>/engine/target/release` | Point Python `integrations/` at `liblsi4.so` / `.dylib` / `.dll` when using a custom `--target-dir`. |
 | `BITLOCK_HIP_LIB` & `BITLOCK_HIPBLASLT_LIB` | *(auto-probed)* | Point `--backend hip` at `libamdhip64.so.7` and `libhipblaslt.so.1` when `/opt/rocm` is absent. |
-| `LSI4_VULKAN_FORCE_{TIER,STORAGE}` / `SUBGROUP_SIZE` | `auto` | Diagnostic overrides (`{a,b,c}`, `{full,core13}`, `{8,16,32,64}`) for cross-vendor parity testing. |
+| `LSI4_VULKAN_FORCE_{TIER,STORAGE}` / `SUBGROUP_SIZE` | `auto` | Diagnostic overrides (`{a,b,c}`, `{full,core13}`, `{8,16,32,64,128}`) for cross-vendor parity testing. |
+| `LSI4_VULKAN_LOCAL_SIZE_X` | `auto` (`64`/`128`/`256`) | Override hardware-detected `VkSpecializationInfo` (`SpecId = 5`) 1D workgroup size (`{64, 128, 256}`). |
 
 ---
 
@@ -345,12 +362,12 @@ Because `gpu_vulkan/bin/*.spv` (`235` shaders + `manifest.json`) and GPU driver 
 All components build offline with zero network access:
 
 ```bash
-# 1. Compile & audit all 235 Vulkan 1.3 / SPIR-V 1.6 shaders (76 0-OpTypeFloat pure-integer shaders) + 20 self-tests + math-hazard sweep
+# 1. Compile & audit all 236 Vulkan 1.3 / SPIR-V 1.6 shaders (114 0-OpTypeFloat pure-integer shaders) + 25 self-tests + math-hazard sweep
 #    Requires: glslc, spirv-val, spirv-dis
 PYTHONDONTWRITEBYTECODE=1 python3 -B gpu_vulkan/build_and_audit.py --require-shaders
 PYTHONDONTWRITEBYTECODE=1 python3 -B gpu_vulkan/build_and_audit.py --self-test
 
-# 2. Build Rust CLI (`bitlock` / `lsi4`) & C-ABI library (`liblsi4.so`) + run 74 unit/Cold-L3 tests
+# 2. Build Rust CLI (`bitlock` / `lsi4`) & C-ABI library (`liblsi4.so`) + run unit/Cold-L3 tests
 CARGO_BUILD_JOBS=8 cargo build --manifest-path engine/Cargo.toml --release --offline
 LSI4_VULKAN_BIN_DIR="$PWD/gpu_vulkan/bin" CARGO_BUILD_JOBS=8 \
   cargo test --manifest-path engine/Cargo.toml --release --lib --offline -- --test-threads=1 --skip backends::cpu
@@ -358,7 +375,7 @@ LSI4_VULKAN_BIN_DIR="$PWD/gpu_vulkan/bin" CARGO_BUILD_JOBS=8 \
 # 3. (Optional — AMD RDNA 4 HIP) Audit all 119 RDNA 4 Wave32 .hsaco kernels
 PYTHONDONTWRITEBYTECODE=1 python3 -B gpu_amd/build_and_audit.py --rdna4-only
 
-# 4. (Optional — Lean 4.35.0) Cold-build & kernel-check all 480 theorems (`Init`-only, 0 sorryAx)
+# 4. (Optional — Lean 4.35.0) Cold-build & kernel-check all 490 theorems (`Init`-only, 0 sorryAx)
 (cd proofs && LEAN_NUM_THREADS=4 LAKE_JOBS=4 lake build --no-ansi && \
   LEAN_NUM_THREADS=4 lake env leanchecker --fresh LosslessSparseInt4)
 ```
@@ -367,7 +384,7 @@ PYTHONDONTWRITEBYTECODE=1 python3 -B gpu_amd/build_and_audit.py --rdna4-only
 
 ## 8. Lean `4.35.0` Proof Index, Roadmap & License
 
-### 8.1 Machine-Checked Lean `4.35.0` Proof Suite (`480` Theorems: `127` Primary + `353` Supporting)
+### 8.1 Machine-Checked Lean `4.35.0` Proof Suite (`490` Theorems: `130` Primary + `360` Supporting)
 
 Every bijection, sparse selector, Hadamard bound, accumulator width cutoff, and command-buffer counter invariant in [`proofs/LosslessSparseInt4/`](proofs/README.md) compiles against Lean `4.35.0` `Init` alone (`0` Mathlib, `0` `sorryAx`, `{propext, Classical.choice, Quot.sound}` only):
 
@@ -381,8 +398,8 @@ Every bijection, sparse selector, Hadamard bound, accumulator width cutoff, and 
 | **`ZeroDivergenceExpDeltaAndFunnel.lean`** | `3b`/`4b` exponent-delta bijections, Two-Plane bitwise-OR exactness, upward-rounded `0`-false-negative `RowEnvelope`, and Voronoi half-ULP `RNE` tie safety. |
 | **`DirectMatrixCoreAndSuperacc.lean`** | Mixed-radix & `15`-octave `BF16` bijections, `StickyAccI64` single-step `RNE` (refuting `FP32 -> BF16` double rounding), `StickySuperAccI128`, and `AVX-512 VNNI` bias hoisting. |
 | **`Rdna4RuntimeAndSubformats.lean`** *(+ `8B`–`8D`)* | `2x16`-bit SWAR `BF16`/`FP16` unpack (`0` borrow bleed), `8`/`12`-octave & multi-dtype `ExactFunnel` (`FP64`), `StickyAccI32` `OLMoE` combine, and branchless `u32` `Conv1d`/`2d`/`3d` `im2col`. |
-| **`VulkanPortableRuntime.lean`** | Subgroup `{8..128}` invariance, dynamic `CoopMat` tiling, `Profile_Core13` `uvec2` `StickyAccI64`, `OpSDot == V_DOT`, self-resetting graph counters, `FP16` `2`-window CSR, `.g_idx` `GPTQ` unscaled/hoisted `i64` collapse (`0` `BFP24` truncation), `0x44444444` `NVFP4` SWAR skip, and GDDR6 vs `L3` `H_64` roofline law. |
-| **`IntegerMantissaReductionAndZeroTies.lean`** | Integer mantissa reduction (`r`-bit floor/ceiling), exact tie-point preservation, separated-mantissa two-plane `BF16` (`8+4`) bijection (`subfmt 26`), zero-flip `K = 7` / `N = 8` self-speculative decode exactness, tapered `BF16` bijections (`subfmt 28`/`29`), exact minimum-`bpw` / certified `Plane-A / Plane-B` outlier-elimination laws, and `0 OpTypeFloat` pure-integer Two-Plane `BF16` (`subfmt 31` `912 B` `Plane-A` `7.125 bpw` + `Plane-B` `4.70 bpw` `mlo4_b` + `lane_mask32` `raw16` patch pool) + centered `[b2 \| b1 ^ 0x80]` `Tier A` `SINT8` `CoopMat` limb-bias hoist + `act_tail_mask64` `61`-octave `StickyAccI64` -> single final integer `RNE`. |
+| **`VulkanPortableRuntime.lean`** | Subgroup `{8..128}` invariance, dynamic `VulkanSpecConstants` `(S, W)` workgroup/`K`-split sizing (`Primary Theorem 14`), `CoopMat` tiling, `Profile_Core13` `uvec2` `StickyAccI64`, `OpSDot == V_DOT`, self-resetting graph counters, `FP16` `2`-window CSR, `.g_idx` `GPTQ` `i64` collapse, `0x44444444` `NVFP4` SWAR skip, and GDDR6 vs `L3` `H_64` roofline law. |
+| **`IntegerMantissaReductionAndZeroTies.lean`** | Integer mantissa reduction, Voronoi zero-tie certificates, separated-mantissa & tapered `BF16` bijections (`subfmt 26`–`30`), `0 OpTypeFloat` Two-Plane `subfmt 31` (`Primary Theorem 15`: post-lift centered `qA` cascade + `clz`-octave-trimmed `rB` + single-pass fused `N <= 16` `[b2 \| b1 ^ 0x80]` `SINT8 CoopMat` verify + `StickyAccI32` fused `add2 + rmsnorm`), and sub-`12.0 GB` `BitPackRB` / `SubEv8` / `u16`-`pair30` bijection (`Primary Theorem 16`). |
 
 ### 8.2 Roadmap
 
@@ -390,6 +407,7 @@ Every bijection, sparse selector, Hadamard bound, accumulator width cutoff, and 
 2. **Quantized Key-Value (`KV`) Cache Dtypes:** Optional `FP8`, `INT8`, and `INT4` static/paged `KV` cache modes alongside native `BF16`/`FP16`/`FP32` `KV` caches.
 3. **Dedicated Architecture Ports:** Port the v0.3 `8`/`12`-octave subformats and Two-Plane `ExactFunnel` stack to dedicated **AMD Instinct `CDNA 3/4` (`gfx942` / `gfx950`)** Wave64 `MFMA`/`SMFMAC` kernels ([`GFX942_GFX950_GFX1250_IMPLEMENTATION_PLAN.md`](GFX942_GFX950_GFX1250_IMPLEMENTATION_PLAN.md)) and **Host `CPU` (`AMD Zen 4 AVX-512 VNNI`)** + hybrid GPU/Host-RAM `MoE` expert offload.
 4. **AMD RDNA 4 HIP Kernel Alignment (`gpu_amd/rdna4/`):** Align the `4` frozen RDNA 4 rounding/CSR items in [`KNOWN_ISSUES.md`](KNOWN_ISSUES.md) (`FP16` inline pre-dot CSR, explicit `__builtin_fmaf` removal, uniform subnormal row scaling, and `FP8` monotonic CSR cursors) with the verified Vulkan `1.3+` shaders.
+5. **Lean-Certified (`Primary Theorem 16`) Sub-`12.0 GB` `subfmt 31` Byte-Trim & `50+ tok/s` Uniform Two-Plane Decode (`Qwen/Qwen3-8B` `12.53 -> ~11.95 GB`):** Implement the `4` machine-checked lossless refinements in `IntegerMantissaReductionAndZeroTies.lean` (`BitPackRB` unpadded per-lane bit-prefix saving `-197 MB`, `SubEv8` odd-`u` `de = 8` even-mantissa `9`-octave packing, `0`-byte `step1` row-shift folding into `Section B1/B3`, and disjoint `u16` primary / paired-`30`-bit `Section B4` escape pool), alongside `100%` uniform `subfmt 31` tensor coverage (`0` non-draftable `subfmt 21/22` body fallback) and fixed-stride `Plane-B` `CoopMat` verify to push `8B` Pure Vulkan decode past `50+ tok/s`.
 
 ### 8.3 License
 

@@ -861,8 +861,9 @@ pub fn roofline_tier_beats_native(
 }
 
 /// Return the calibrated effective Matrix-Core / vector throughput (`TOPS` or `TFLOPS`) on AMD RDNA 4
-/// (`gfx1201`) for a pre-swizzled `[16 x 64]` `TILE_SUBFMT_*` (`1..=25`), accounting for multi-slice
-/// harmonic-mean op counts (`EntropyAndAmortization.lean::sparse_tops_amortization_law`, `L416-508`).
+/// (`gfx1201`) for a pre-swizzled `[16 x 64]` `TILE_SUBFMT_*` (`1..=31`), accounting for multi-slice
+/// harmonic-mean op counts (`EntropyAndAmortization.lean::sparse_tops_amortization_law`, `L416-508`,
+/// and `IntegerMantissaReductionAndZeroTies.lean::bf16_post_lift_cascade_qa_and_clz_octave_trimmed_rb_exact`).
 ///
 /// Used by: `estimate_tile_roofline_latency_sec`, `crate::codec::swizzled_matrix_tiles`, and tests (`Core Rule 2`).
 /// Calls: `native_peak_tops`.
