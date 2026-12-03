@@ -32,7 +32,5 @@ bitlock.local.yaml
 /gpu_amd/GFX1201_LIVE_SILICON_REPORT.json
 /gpu_amd/MULTI_ARCH_ISA_AUDIT.json
 
-# Local Antigravity AGENTS.md hierarchy & PreToolUse hooks (contain local machine paths)
-/AGENTS.md
-/**/AGENTS.md
+# Local Antigravity PreToolUse hooks
 /.agents/

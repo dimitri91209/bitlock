@@ -68,6 +68,7 @@ PURE_INTEGER_PREFIXES = (
     "gemm_direct_int_u128",
     "gemm_dyadic_strict_",
     "gemv_bf16_int_peel_",
+    "gemv_int8_sub7_n1_",
     "gemv_passthrough_native",
     "gemv_strict_",
     "moe_bucket_routes",
@@ -109,6 +110,7 @@ BACKBONE_STAT_SHADERS = frozenset(
     {
         "attn_batched_gqa_or_bi",
         "attn_decode_n1_gqa",
+        "backbone_add2_rmsnorm",
         "backbone_layernorm",
         "backbone_rmsnorm",
         "elem_gelu",
@@ -206,8 +208,9 @@ def parse_spirv_disasm(disasm: str) -> Dict[str, object]:
     }
 
 
-def audit_vulkan_spirv(findings: List[Finding]) -> Dict[str, int]:
-    spvs = sorted(glob.glob(os.path.join(REPO_ROOT, "gpu_vulkan", "bin", "**", "*.spv"), recursive=True))
+def audit_vulkan_spirv(findings: List[Finding], spv_dir: str = "") -> Dict[str, int]:
+    spv_root = os.path.abspath(spv_dir) if spv_dir else os.path.join(REPO_ROOT, "gpu_vulkan", "bin")
+    spvs = sorted(glob.glob(os.path.join(spv_root, "**", "*.spv"), recursive=True))
     counts = defaultdict(int)
     for spv in spvs:
         base = os.path.basename(spv)
@@ -429,6 +432,7 @@ def audit_vulkan_glsl_sources(findings: List[Finding]) -> None:
         if "sticky_int32_accumulator.glsl" in text and rp not in (
             "gpu_vulkan/moe/moe_combine_rne.comp",
             "gpu_vulkan/backbone/elementwise_and_router.comp",
+            "gpu_vulkan/backbone/norm_ops.comp",
             "gpu_vulkan/include/walsh_hadamard_integer.glsl",
             "gpu_vulkan/include/sticky_int32_accumulator.glsl",
         ):
@@ -479,6 +483,8 @@ def audit_vulkan_glsl_sources(findings: List[Finding]) -> None:
                     or ("fast_sg_sync" in local_ctx)
                     or ("vk_uniform_lane32_base" in local_ctx)
                     or ("LSI4_VK_USE_COOPMAT_" in local_ctx)
+                    or ("LSI4_VK_SPEC_IS_SG32" in local_ctx)
+                    or ("LSI4_VK_SPEC_SUBGROUP_SIZE" in local_ctx)
                 )
                 if not has_guard and re.search(r",\s*(?:16|31|32|64)u?\b", s):
                     findings.append(Finding(
@@ -660,6 +666,7 @@ def audit_rdna4_readonly(findings: List[Finding]) -> None:
 def main() -> int:
     parser = argparse.ArgumentParser(description="Theorem-conformance math hazard sweep (read-only audit).")
     parser.add_argument("--json-out", default="", help="Optional repo-relative JSON output path.")
+    parser.add_argument("--spv-dir", default="", help="Optional alternate SPIR-V directory to audit instead of `gpu_vulkan/bin`.")
     parser.add_argument(
         "--report-only",
         action="store_true",
@@ -668,7 +675,7 @@ def main() -> int:
     args = parser.parse_args()
 
     findings: List[Finding] = []
-    counts = audit_vulkan_spirv(findings)
+    counts = audit_vulkan_spirv(findings, spv_dir=args.spv_dir)
     audit_vulkan_glsl_sources(findings)
     audit_rust_runtime(findings)
     audit_rdna4_readonly(findings)
