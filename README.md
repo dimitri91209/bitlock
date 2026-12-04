@@ -2,8 +2,6 @@
 
 DISCLAIMER: THIS ENTIRE REPO IS IN A PRE-ALPHA STATE. RUNTIME, SHADERS/KERNELS SUPPORTED ARCHITECTURES, SUPPORTED MODEL TYPES, ETC. MAY CHANGE AT ANY TIME. I CANNOT GUARANTEE THAT A GIT CLONE OF THIS REPO WILL WORK. IF YOU CHECK THE RELEASES, THEY ARE GENERALLY PUSHED AT STABLE-ISH POINTS BUT WILL LIKELY PERFORM POORLY COMPARED TO MAIN. IF YOU'D LIKE TO CONTRIBUTE TO THE REPO PLEASE ENSURE YOUR PR BODY / ISSUE IS WELL WRITTEN. I AM CERTAINLY OPEN TO CONTRIBUTIONS. IF YOU'D LIKE TO SUBMIT PERFORMANCE DATA PLEASE OPEN AN ISSUE WITH YOUR RESULTS. 
 
-**Authors:** dimitri91209 (First Author), with Gemini Argon, Gemini Hydrogen, and Gemini Carbon (Co-Authors)
-
 **BitLock** (`bitlock` / `lsi4` v0.3) is a data-free, `100%` bit-exact quantization compiler and zero-decompression GPU runtime for `.safetensors` models across **`FP32`**, **`FP16`**, **`BF16`**, **`FP8`** (`E4M3` / `E5M2`), **`INT8`**, **`GPTQ` / `AWQ` `INT4`**, and **`NVFP4`** (`E2M1` + `UE4M3`).
 
 Instead of rounding weights or wrapping shards in slow entropy coders (`0` `zstd`, `LZ4`, `ANS`, or Huffman), BitLock strips redundant exponent, sign, and zero bits offline into `256`-byte-aligned `[16 x 64]` hardware tiles and executes them **directly from GPU VRAM** with zero dense weight unpacking.
