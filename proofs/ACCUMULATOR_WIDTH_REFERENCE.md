@@ -129,7 +129,7 @@ The following five concrete counterexamples were machine-checked in `Init`-only 
 
 ## 5. Verification & Cross-Reference Index
 
-- **Lean 4.35.0 Formal Suite (`proofs/README.md`):** `490` audited theorems (`130` Primary + `360` Supporting), `Init`-only, `0` `sorryAx`, `{propext, Classical.choice, Quot.sound}` only:
+- **Lean 4.35.0 Formal Suite (`proofs/README.md`):** `500` audited theorems (`134` Primary + `366` Supporting), `Init`-only, `0` `sorryAx`, `{propext, Classical.choice, Quot.sound}` only:
   - `rdna4_sticky_acc_i32_no_overflow_and_single_final_rne_exact` — `proofs/LosslessSparseInt4/Rdna4VdotAndFloatTrees.lean:9464`
   - `noncontracted_pairwise_tree_schedule_deterministic_exact` — `proofs/LosslessSparseInt4/Rdna4VdotAndFloatTrees.lean:1124`
   - `sticky_i64_dtype_matched_rne_exact` — `proofs/LosslessSparseInt4/DirectMatrixCoreAndSuperacc.lean:1443`
@@ -137,6 +137,11 @@ The following five concrete counterexamples were machine-checked in `Init`-only 
   - `vulkan_spec_const_dynamic_sizing_and_sub31_soa_exact` — `proofs/LosslessSparseInt4/VulkanPortableRuntime.lean:6255`
   - `bf16_post_lift_cascade_qa_and_clz_octave_trimmed_rb_exact` — `proofs/LosslessSparseInt4/IntegerMantissaReductionAndZeroTies.lean`
   - `sub31_bitpacked_rb_subev8_step1_and_u16_patch_bijection_exact` — `proofs/LosslessSparseInt4/IntegerMantissaReductionAndZeroTies.lean`
+  - `sub31_v70_split6p2_qa_bw2_and_swar_bijection_exact` — `proofs/LosslessSparseInt4/IntegerMantissaReductionAndZeroTies.lean`
+  - `sub31_bundle2_bfp48_6limb_and_flat_row_csr_bijection_exact` — `proofs/LosslessSparseInt4/IntegerMantissaReductionAndZeroTies.lean`
+  - `sub31_offline_int8_qa_half64_rb_and_row_csr_spill_exact` — `proofs/LosslessSparseInt4/IntegerMantissaReductionAndZeroTies.lean`
+  - `sub31_fixed_8p3_bitplanar_rb384_and_row_csr_exact` — `proofs/LosslessSparseInt4/IntegerMantissaReductionAndZeroTies.lean`
+  - `sub31_split_n8_n16_stage23_coalesced_escape_and_fp16_span34_exact` — `proofs/LosslessSparseInt4/IntegerMantissaReductionAndZeroTies.lean`
   - `funnel_int8_clz_variable_residual_and_u8_block_tail_exact` — `proofs/LosslessSparseInt4/Rdna4SubformatsAndFunnel.lean:1649`
   - `rdna4_swar_packed_bf16_pair_unpack_exact` — `proofs/LosslessSparseInt4/Rdna4PackedFloatUnpack.lean:887`
   - `rdna4_swar_packed_fp16_pair_unpack_exact` — `proofs/LosslessSparseInt4/Rdna4PackedFloatUnpack.lean:1379`

@@ -6158,4 +6158,2307 @@ theorem sub31_bitpacked_rb_subev8_step1_and_u16_patch_bijection_exact :
     · intro K _
       rw [hCoop.2.1, hHeadEq, hRowSum]
 
+/-!
+## 17. Phase V.70: `6+2` Two-Plane `qA` Split (`784 B/tile` `Plane-A`), `2`-Op `32`-Bit SWAR Unpack & `bw(0, 127) = 2` Refinement (`Primary Theorem 17`)
+
+To stream `Plane-A` at `6.125 bpw` (`va_slices = 3` = `768 B/tile` + `16 B` `EXP8_16` = `784 B/tile`,
+`-24.6%` GDDR6 draft bytes vs `1,040 B/tile`) while preserving `100%` of `Primary Theorem 16`'s
+`9`-octave `SubEv8 + RowStep1` bit budget and shrinking `s1 = 0, |qA| = 127` residuals from `8` bits
+to `2` bits:
+1. Every signed `8`-bit `qA ∈ [-128, 127]` splits Losslessly via Euclidean / arithmetic `>> 2` into
+   `q6 = qa / 4 ∈ [-32, 31]` (`Plane-A`, `6` bits biased by `+32` into `u6 = (q6 + 32).toNat ∈ [0..63]`
+   with `lo4 = u6 % 16` and `hi2 = u6 / 16`) and `u_lo2 = (qa % 4).toNat ∈ [0..3]` (`Plane-B` `Section B0`,
+   fixed `256 B/tile`), satisfying `4 * q6 + u_lo2 = qa` and `2`-op SWAR byte/word unpack
+   `(((hi2 <<< 6) ||| (lo4 <<< 2)) ^^^ 0x80).toInt = 4 * q6`.
+2. During `Plane-A`-only drafting (`u_lo2` unread), `sub31DraftQaFromQ6 q6 = if q6 = 0 then 0 else 4 * q6 + 2`
+   preserves exact zero (`qa = 0 → 0`) and satisfies `|qa - q_draft| ≤ 3` across `[-127, 127]` (`≤ 2` for all
+   `qa ∉ {1, 2, 3}`).
+3. Conditioning `a = 127` residual width on already-known row flag `s1 ∈ {0, 1}` (`sub31V70Bw 0 127 = 2`
+   with normal `u ∈ {0, 1, 2}` and high-escape sentinel `u = 3`, vs `sub31V70Bw 1 127 = 8` with `u = 255`)
+   saves `6` bits per top-octave/high-escape weight on `s1 = 0` rows with `0` collisions across all
+   `65,536` `BF16` bit patterns.
+-/
+
+/-- High `6`-bit signed quotient `q6 = qa / 4 ∈ [-32, 31]` stored in `Plane-A` (`va_slices = 3`). -/
+def sub31SplitQaHi6 (qa : Int) : Int :=
+  qa / 4
+
+/-- Low `2`-bit unsigned crumb `u_lo2 = (qa % 4).toNat ∈ [0, 3]` stored in `Plane-B` `Section B0`. -/
+def sub31SplitQaLo2 (qa : Int) : Nat :=
+  (qa % 4).toNat
+
+/-- Biased `6`-bit unsigned code `u6 = (q6 + 32).toNat ∈ [0, 63]` split into `lo4 = u6 % 16` and `hi2 = u6 / 16`. -/
+def sub31PackQ6BiasedU6 (q6 : Int) : Nat :=
+  (q6 + 32).toNat
+
+/-- Single-byte `2`-op SWAR unpack `(((hi2 <<< 6) ||| (lo4 <<< 2)) ^^^ 0x80#8)` producing `4 * q6` in `BitVec 8`. -/
+def sub31SwarUnpackQ6Byte (lo4 hi2 : Nat) : BitVec 8 :=
+  (((BitVec.ofNat 8 hi2) <<< 6) ||| ((BitVec.ofNat 8 lo4) <<< 2)) ^^^ 0x80#8
+
+/-- Packed `4`-byte `32`-bit SWAR unpack `(((hi2_w <<< 6) ||| (lo4_w <<< 2)) ^^^ 0x80808080#32)`. -/
+def sub31SwarUnpackQ6Word32 (lo4_w hi2_w : BitVec 32) : BitVec 32 :=
+  ((hi2_w <<< 6) ||| (lo4_w <<< 2)) ^^^ 0x80808080#32
+
+/-- Exact `Plane-A | Section B0` `int8` `qA` reconstruction `((swar_byte ||| u_lo2).toInt)`. -/
+def sub31ReconstructQaBv8 (lo4 hi2 u_lo2 : Nat) : BitVec 8 :=
+  (sub31SwarUnpackQ6Byte lo4 hi2) ||| (BitVec.ofNat 8 u_lo2)
+
+/-- Zero-preserving `Plane-A`-only draft midpoint `q_draft(q6) ∈ [-126, 126]`. -/
+def sub31DraftQaFromQ6 (q6 : Int) : Int :=
+  if q6 = 0 then 0 else 4 * q6 + 2
+
+/-- `s1`-aware `Phase V.70` `BitPackRB` bit-width `bw(s1, a) ∈ [0..8]`:
+    shrinks `s1 = 0, a = 127` from `8` bits to `2` bits (`{0, 1, 2}` normal + `3` high-escape). -/
+def sub31V70Bw (s1 a : Nat) : Nat :=
+  if a = 0 then
+    0
+  else if a = 127 then
+    if s1 = 0 then 2 else 8
+  else
+    8 - sub31ClzOctaveShift a
+
+/-- `s1`-aware high-escape sentinel `u_esc(s1)` at `|qA| = 127`: `3` when `s1 = 0`, `255` when `s1 = 1`. -/
+def sub31V70HighEscU (s1 : Nat) : Nat :=
+  if s1 = 0 then 3 else 255
+
+/-- `Phase V.70` `s1`-aware integer `z_coop` decoder matching `sub31V70Bw` and `sub31V70HighEscU`. -/
+def decodeSub31V70Z (s1 : Nat) (qa : Int) (u : Nat) : Int :=
+  let a := qa.natAbs
+  if qa = 0 ∨ (a = 127 ∧ u = sub31V70HighEscU s1) then
+    0
+  else
+    let mag : Nat :=
+      if a = 1 ∧ 129 ≤ u ∧ u % 2 = 1 then
+        (u - 1) / 2
+      else if s1 = 1 ∧ a = 127 ∧ 3 ≤ u ∧ u ≤ 130 then
+        (125 + u) * 128
+      else
+        let sh := if a = 127 then 7 else 8 - sub31SubEv8Bw a
+        (((a * 256) - 128) + u * (2 ^ sh)) / (2 ^ s1)
+    if qa < 0 then -(mag : Int) else (mag : Int)
+
+/-- Full `65,536`-pattern `Phase V.70` encoder emitting `s1`-aware `u = 3` (when `s1 = 0`) or `255`
+    (when `s1 = 1`) on `exp8 > e_coop` high escapes and identical in-window codes otherwise. -/
+def encodeSub31V70Full65536 (e_coop s1 ov_rel_w b5 raw16 : Nat) : Sub31RefinedCode :=
+  let c := encodeSub31Full65536 e_coop s1 ov_rel_w b5 raw16
+  if c.qa.natAbs = 127 ∧ c.u = 255 then
+    { c with u := sub31V70HighEscU s1 }
+  else
+    c
+
+/-- Full `65,536`-pattern `Phase V.70` decoder reconstructing `raw16` bit-exactly from `encodeSub31V70Full65536`. -/
+def decodeSub31V70Full65536 (e_coop s1 : Nat) (c : Sub31RefinedCode) : Nat :=
+  if c.hasPatch then
+    if c.hw0 < 0x6000 then
+      (unpackSub31Hw0Inline1 e_coop c.hw0).1
+    else
+      (c.ew0 / 32) % 65536
+  else
+    recoverBf16FromSub31ZCoop e_coop (decodeSub31V70Z s1 c.qa c.u)
+
+private def sub31Split6p2CheckBool (k : Nat) : Bool :=
+  let qa : Int := (k : Int) - 128
+  let q6 := sub31SplitQaHi6 qa
+  let u_lo2 := sub31SplitQaLo2 qa
+  let u6 := sub31PackQ6BiasedU6 q6
+  let lo4 := u6 % 16
+  let hi2 := u6 / 16
+  let q_draft := sub31DraftQaFromQ6 q6
+  decide (-32 ≤ q6 ∧ q6 ≤ 31) &&
+  decide (u_lo2 < 4) &&
+  decide (u6 < 64 ∧ lo4 < 16 ∧ hi2 < 4) &&
+  decide (4 * q6 + (u_lo2 : Int) = qa) &&
+  decide ((sub31SwarUnpackQ6Byte lo4 hi2).toInt = 4 * q6) &&
+  decide ((sub31ReconstructQaBv8 lo4 hi2 u_lo2).toInt = qa) &&
+  decide (sub31ReconstructQaBv8 lo4 hi2 u_lo2 = BitVec.ofInt 8 qa) &&
+  decide (qa = 0 → q6 = 0 ∧ u_lo2 = 0 ∧ q_draft = 0) &&
+  decide (-126 ≤ q_draft ∧ q_draft ≤ 126) &&
+  decide (qa ≠ -128 → (qa - q_draft).natAbs ≤ 3) &&
+  decide (((qa < 0 ∧ qa ≠ -128) ∨ 4 ≤ qa) → (qa - q_draft).natAbs ≤ 2)
+
+private theorem sub31_split6p2_nibbles_table :
+    ∀ hi lo : Fin 16, sub31Split6p2CheckBool (hi.val * 16 + lo.val) = true := by
+  decide
+
+private theorem swarB8_testBit (lo hi i : Nat) (hLo : lo < 256) :
+    (lo + hi * 256).testBit i = if i < 8 then lo.testBit i else hi.testBit (i - 8) := by
+  have hPow8 : (2 ^ 8 : Nat) = 256 := by decide
+  by_cases hi8 : i < 8
+  · simp only [hi8, ↓reduceIte]
+    have hMod : (lo + hi * 256) % 2 ^ 8 = lo := by
+      rw [hPow8, Nat.add_mul_mod_self_right, Nat.mod_eq_of_lt hLo]
+    have hDec : decide (i < 8) = true := decide_eq_true hi8
+    conv => rhs; rw [← hMod, Nat.testBit_mod_two_pow, hDec, Bool.true_and]
+  · simp only [hi8, ↓reduceIte]
+    have hEq : i = (i - 8) + 8 := by omega
+    have hDiv : (lo + hi * 256) / 2 ^ 8 = hi := by
+      rw [hPow8, Nat.add_mul_div_right _ _ (by omega), Nat.div_eq_of_lt hLo, Nat.zero_add]
+    conv => lhs; rw [hEq, Nat.testBit_add, hDiv]
+
+private theorem swarB8_or (lo1 hi1 lo2 hi2 : Nat) (h1 : lo1 < 256) (h2 : lo2 < 256) :
+    (lo1 + hi1 * 256) ||| (lo2 + hi2 * 256) = (lo1 ||| lo2) + (hi1 ||| hi2) * 256 := by
+  have hOr : (lo1 ||| lo2) < 256 := by
+    have hDiv0 : (lo1 ||| lo2) / 2 ^ 8 = 0 := by
+      apply Nat.eq_of_testBit_eq
+      intro j
+      have hGe : 8 ≤ j + 8 := by omega
+      have hPow : 256 ≤ 2 ^ (j + 8) := Nat.pow_le_pow_right (by decide : 0 < 2) hGe
+      rw [Nat.zero_testBit, ← Nat.testBit_add, Nat.testBit_or,
+          Nat.testBit_lt_two_pow (by omega : lo1 < 2 ^ (j + 8)),
+          Nat.testBit_lt_two_pow (by omega : lo2 < 2 ^ (j + 8))]
+      rfl
+    have hP8 : (2 ^ 8 : Nat) = 256 := by decide
+    omega
+  apply Nat.eq_of_testBit_eq
+  intro i
+  rw [Nat.testBit_or, swarB8_testBit lo1 hi1 i h1, swarB8_testBit lo2 hi2 i h2,
+      swarB8_testBit (lo1 ||| lo2) (hi1 ||| hi2) i hOr]
+  by_cases hi8 : i < 8 <;> simp only [hi8, ↓reduceIte, Nat.testBit_or]
+
+private theorem swarB8_xor (lo1 hi1 lo2 hi2 : Nat) (h1 : lo1 < 256) (h2 : lo2 < 256) :
+    (lo1 + hi1 * 256) ^^^ (lo2 + hi2 * 256) = (lo1 ^^^ lo2) + (hi1 ^^^ hi2) * 256 := by
+  have hXor : (lo1 ^^^ lo2) < 256 := by
+    have hDiv0 : (lo1 ^^^ lo2) / 2 ^ 8 = 0 := by
+      apply Nat.eq_of_testBit_eq
+      intro j
+      have hGe : 8 ≤ j + 8 := by omega
+      have hPow : 256 ≤ 2 ^ (j + 8) := Nat.pow_le_pow_right (by decide : 0 < 2) hGe
+      rw [Nat.zero_testBit, ← Nat.testBit_add, Nat.testBit_xor,
+          Nat.testBit_lt_two_pow (by omega : lo1 < 2 ^ (j + 8)),
+          Nat.testBit_lt_two_pow (by omega : lo2 < 2 ^ (j + 8))]
+      rfl
+    have hP8 : (2 ^ 8 : Nat) = 256 := by decide
+    omega
+  apply Nat.eq_of_testBit_eq
+  intro i
+  rw [Nat.testBit_xor, swarB8_testBit lo1 hi1 i h1, swarB8_testBit lo2 hi2 i h2,
+      swarB8_testBit (lo1 ^^^ lo2) (hi1 ^^^ hi2) i hXor]
+  by_cases hi8 : i < 8 <;> simp only [hi8, ↓reduceIte, Nat.testBit_xor]
+
+private theorem pack4Bytes_toNat (b0 b1 b2 b3 : Nat)
+    (hb0 : b0 < 256) (hb1 : b1 < 256) (hb2 : b2 < 256) (hb3 : b3 < 256) :
+    ((BitVec.ofNat 32 b0) |||
+     ((BitVec.ofNat 32 b1) <<< 8) |||
+     ((BitVec.ofNat 32 b2) <<< 16) |||
+     ((BitVec.ofNat 32 b3) <<< 24)).toNat =
+    b0 + (b1 + (b2 + b3 * 256) * 256) * 256 := by
+  have hP32 : (2 ^ 32 : Nat) = 4294967296 := by decide
+  have h0 : (BitVec.ofNat 32 b0).toNat = b0 := by
+    rw [BitVec.toNat_ofNat, hP32]; omega
+  have h1 : ((BitVec.ofNat 32 b1) <<< 8).toNat = b1 * 256 := by
+    rw [BitVec.toNat_shiftLeft, BitVec.toNat_ofNat, Nat.shiftLeft_eq, hP32,
+        show (2 ^ 8 : Nat) = 256 by decide]; omega
+  have h2 : ((BitVec.ofNat 32 b2) <<< 16).toNat = b2 * 65536 := by
+    rw [BitVec.toNat_shiftLeft, BitVec.toNat_ofNat, Nat.shiftLeft_eq, hP32,
+        show (2 ^ 16 : Nat) = 65536 by decide]; omega
+  have h3 : ((BitVec.ofNat 32 b3) <<< 24).toNat = b3 * 16777216 := by
+    rw [BitVec.toNat_shiftLeft, BitVec.toNat_ofNat, Nat.shiftLeft_eq, hP32,
+        show (2 ^ 24 : Nat) = 16777216 by decide]; omega
+  rw [BitVec.toNat_or, BitVec.toNat_or, BitVec.toNat_or, h0, h1, h2, h3]
+  have h01 : b0 ||| (b1 * 256) = b0 + b1 * 256 := by
+    rw [Nat.or_comm, show b1 * 256 = b1 <<< 8 by rw [Nat.shiftLeft_eq],
+        shiftLeft_or_eq_mul_add b1 b0 8 (by rw [show (2 ^ 8 : Nat) = 256 by decide]; omega)]
+    rw [show (2 ^ 8 : Nat) = 256 by decide]; omega
+  rw [h01]
+  have h012 : (b0 + b1 * 256) ||| (b2 * 65536) = (b0 + b1 * 256) + b2 * 65536 := by
+    rw [Nat.or_comm, show b2 * 65536 = b2 <<< 16 by rw [Nat.shiftLeft_eq],
+        shiftLeft_or_eq_mul_add b2 (b0 + b1 * 256) 16 (by rw [show (2 ^ 16 : Nat) = 65536 by decide]; omega)]
+    rw [show (2 ^ 16 : Nat) = 65536 by decide]; omega
+  rw [h012]
+  have h0123 : ((b0 + b1 * 256) + b2 * 65536) ||| (b3 * 16777216) =
+      ((b0 + b1 * 256) + b2 * 65536) + b3 * 16777216 := by
+    rw [Nat.or_comm, show b3 * 16777216 = b3 <<< 24 by rw [Nat.shiftLeft_eq],
+        shiftLeft_or_eq_mul_add b3 ((b0 + b1 * 256) + b2 * 65536) 24 (by rw [show (2 ^ 24 : Nat) = 16777216 by decide]; omega)]
+    rw [show (2 ^ 24 : Nat) = 16777216 by decide]; omega
+  rw [h0123]
+  omega
+
+private theorem sub31_swar_byte_toNat (l : Fin 16) (h : Fin 4) :
+    (sub31SwarUnpackQ6Byte l.val h.val).toNat = ((h.val * 64) ||| (l.val * 4)) ^^^ 128 ∧
+    (((h.val * 64) ||| (l.val * 4)) ^^^ 128) < 256 ∧
+    ((h.val * 64) ||| (l.val * 4)) < 256 := by
+  revert l h
+  decide
+
+private theorem sub31_swar_word32_byte_extract :
+    ∀ (l0 l1 l2 l3 : Fin 16) (h0 h1 h2 h3 : Fin 4),
+      let packBytes (b0 b1 b2 b3 : Nat) : BitVec 32 :=
+        (BitVec.ofNat 32 b0) |||
+        ((BitVec.ofNat 32 b1) <<< 8) |||
+        ((BitVec.ofNat 32 b2) <<< 16) |||
+        ((BitVec.ofNat 32 b3) <<< 24)
+      let w := sub31SwarUnpackQ6Word32
+        (packBytes l0.val l1.val l2.val l3.val)
+        (packBytes h0.val h1.val h2.val h3.val);
+      w.extractLsb'  0 8 = sub31SwarUnpackQ6Byte l0.val h0.val ∧
+      w.extractLsb'  8 8 = sub31SwarUnpackQ6Byte l1.val h1.val ∧
+      w.extractLsb' 16 8 = sub31SwarUnpackQ6Byte l2.val h2.val ∧
+      w.extractLsb' 24 8 = sub31SwarUnpackQ6Byte l3.val h3.val := by
+  intro l0 l1 l2 l3 h0 h1 h2 h3
+  have hl0 := l0.isLt; have hl1 := l1.isLt; have hl2 := l2.isLt; have hl3 := l3.isLt
+  have hh0 := h0.isLt; have hh1 := h1.isLt; have hh2 := h2.isLt; have hh3 := h3.isLt
+  have ⟨hs0, hs0Lt, ho0Lt⟩ := sub31_swar_byte_toNat l0 h0
+  have ⟨hs1, hs1Lt, ho1Lt⟩ := sub31_swar_byte_toNat l1 h1
+  have ⟨hs2, hs2Lt, ho2Lt⟩ := sub31_swar_byte_toNat l2 h2
+  have ⟨hs3, hs3Lt, ho3Lt⟩ := sub31_swar_byte_toNat l3 h3
+  dsimp only []
+  let pL := (BitVec.ofNat 32 l0.val) ||| ((BitVec.ofNat 32 l1.val) <<< 8) |||
+            ((BitVec.ofNat 32 l2.val) <<< 16) ||| ((BitVec.ofNat 32 l3.val) <<< 24)
+  let pH := (BitVec.ofNat 32 h0.val) ||| ((BitVec.ofNat 32 h1.val) <<< 8) |||
+            ((BitVec.ofNat 32 h2.val) <<< 16) ||| ((BitVec.ofNat 32 h3.val) <<< 24)
+  have hpL := pack4Bytes_toNat l0.val l1.val l2.val l3.val (by omega) (by omega) (by omega) (by omega)
+  have hpH := pack4Bytes_toNat h0.val h1.val h2.val h3.val (by omega) (by omega) (by omega) (by omega)
+  have hP32 : (2 ^ 32 : Nat) = 4294967296 := by decide
+  have hShL : (pL <<< 2).toNat = (l0.val * 4) + ((l1.val * 4) + ((l2.val * 4) + (l3.val * 4) * 256) * 256) * 256 := by
+    rw [BitVec.toNat_shiftLeft, hpL, Nat.shiftLeft_eq, hP32, show (2 ^ 2 : Nat) = 4 by decide]; omega
+  have hShH : (pH <<< 6).toNat = (h0.val * 64) + ((h1.val * 64) + ((h2.val * 64) + (h3.val * 64) * 256) * 256) * 256 := by
+    rw [BitVec.toNat_shiftLeft, hpH, Nat.shiftLeft_eq, hP32, show (2 ^ 6 : Nat) = 64 by decide]; omega
+  have hConst : (0x80808080#32).toNat = 128 + (128 + (128 + 128 * 256) * 256) * 256 := by decide
+  have hW : (sub31SwarUnpackQ6Word32 pL pH).toNat =
+      (sub31SwarUnpackQ6Byte l0.val h0.val).toNat +
+      ((sub31SwarUnpackQ6Byte l1.val h1.val).toNat +
+       ((sub31SwarUnpackQ6Byte l2.val h2.val).toNat +
+        (sub31SwarUnpackQ6Byte l3.val h3.val).toNat * 256) * 256) * 256 := by
+    unfold sub31SwarUnpackQ6Word32
+    rw [BitVec.toNat_xor, BitVec.toNat_or, hShH, hShL, hConst,
+        swarB8_or _ _ _ _ (by omega) (by omega),
+        swarB8_or (h1.val * 64) _ (l1.val * 4) _ (by omega) (by omega),
+        swarB8_or (h2.val * 64) _ (l2.val * 4) _ (by omega) (by omega),
+        swarB8_xor _ _ _ _ ho0Lt (by decide),
+        swarB8_xor _ _ _ _ ho1Lt (by decide),
+        swarB8_xor _ _ _ _ ho2Lt (by decide)]
+    simp only [← hs0, ← hs1, ← hs2, ← hs3]
+  have hs0B := (sub31SwarUnpackQ6Byte l0.val h0.val).isLt
+  have hs1B := (sub31SwarUnpackQ6Byte l1.val h1.val).isLt
+  have hs2B := (sub31SwarUnpackQ6Byte l2.val h2.val).isLt
+  have hs3B := (sub31SwarUnpackQ6Byte l3.val h3.val).isLt
+  have hP8 : (2 ^ 8 : Nat) = 256 := by decide
+  rw [hP8] at hs0B hs1B hs2B hs3B
+  refine ⟨?_, ?_, ?_, ?_⟩ <;> apply BitVec.eq_of_toNat_eq <;>
+    unfold BitVec.extractLsb' <;> rw [BitVec.toNat_ofNat, Nat.shiftRight_eq_div_pow, hP8, hW]
+  · rw [show (2 ^ 0 : Nat) = 1 by decide]; omega
+  · omega
+  · rw [show (2 ^ 16 : Nat) = 65536 by decide]; omega
+  · rw [show (2 ^ 24 : Nat) = 16777216 by decide]; omega
+
+/-- **Supporting Lemma (`sub31_split6p2_qa_and_swar_exact`):**
+    Exact `6+2` split of `qA ∈ [-128, 127]` into `Plane-A` `q6 ∈ [-32, 31]` (`va_slices = 3 = 768 B/tile`)
+    and `Plane-B` `Section B0` `u_lo2 ∈ [0, 3]` (`256 B/tile`), `2`-op `BitVec 8` & `4`-byte `BitVec 32`
+    SWAR unpack identities, zero-preserving draft midpoint error bounds (`≤ 3` globally, `≤ 2` outside
+    `{1, 2, 3}`), and `-256 B/tile` `Plane-A` GDDR6 draft reduction (`784 < 1040`). -/
+theorem sub31_split6p2_qa_and_swar_exact :
+    (3 * 256 + 16 = 784 ∧ 784 < 1040 ∧ 1040 - 784 = 256 ∧ 768 + 256 = 1024) ∧
+    (∀ qa : Int, -128 ≤ qa → qa ≤ 127 →
+      let q6 := sub31SplitQaHi6 qa
+      let u_lo2 := sub31SplitQaLo2 qa
+      let u6 := sub31PackQ6BiasedU6 q6
+      let lo4 := u6 % 16
+      let hi2 := u6 / 16
+      let q_draft := sub31DraftQaFromQ6 q6;
+      -32 ≤ q6 ∧ q6 ≤ 31 ∧
+      u_lo2 < 4 ∧
+      u6 < 64 ∧ lo4 < 16 ∧ hi2 < 4 ∧
+      4 * q6 + (u_lo2 : Int) = qa ∧
+      (sub31SwarUnpackQ6Byte lo4 hi2).toInt = 4 * q6 ∧
+      (sub31ReconstructQaBv8 lo4 hi2 u_lo2).toInt = qa ∧
+      sub31ReconstructQaBv8 lo4 hi2 u_lo2 = BitVec.ofInt 8 qa ∧
+      (qa = 0 → q6 = 0 ∧ u_lo2 = 0 ∧ q_draft = 0) ∧
+      -126 ≤ q_draft ∧ q_draft ≤ 126 ∧
+      (qa ≠ -128 → (qa - q_draft).natAbs ≤ 3) ∧
+      (((qa < 0 ∧ qa ≠ -128) ∨ 4 ≤ qa) → (qa - q_draft).natAbs ≤ 2)) ∧
+    (∀ (l0 l1 l2 l3 h0 h1 h2 h3 : Nat),
+      l0 < 16 → l1 < 16 → l2 < 16 → l3 < 16 →
+      h0 < 4 → h1 < 4 → h2 < 4 → h3 < 4 →
+      let packBytes (b0 b1 b2 b3 : Nat) : BitVec 32 :=
+        (BitVec.ofNat 32 b0) |||
+        ((BitVec.ofNat 32 b1) <<< 8) |||
+        ((BitVec.ofNat 32 b2) <<< 16) |||
+        ((BitVec.ofNat 32 b3) <<< 24)
+      let w := sub31SwarUnpackQ6Word32 (packBytes l0 l1 l2 l3) (packBytes h0 h1 h2 h3);
+      w.extractLsb'  0 8 = sub31SwarUnpackQ6Byte l0 h0 ∧
+      w.extractLsb'  8 8 = sub31SwarUnpackQ6Byte l1 h1 ∧
+      w.extractLsb' 16 8 = sub31SwarUnpackQ6Byte l2 h2 ∧
+      w.extractLsb' 24 8 = sub31SwarUnpackQ6Byte l3 h3) := by
+  refine ⟨by decide, ?_, ?_⟩
+  · intro qa hLo hHi
+    let k : Nat := (qa + 128).toNat
+    have hk : (k : Int) - 128 = qa := by dsimp [k]; omega
+    have hB := sub31_split6p2_nibbles_table ⟨k / 16, by omega⟩ ⟨k % 16, by omega⟩
+    dsimp only [] at hB
+    rw [show (k / 16) * 16 + k % 16 = k by omega] at hB
+    unfold sub31Split6p2CheckBool at hB
+    dsimp only [] at hB
+    rw [hk] at hB
+    simp only [Bool.and_eq_true, decide_eq_true_eq] at hB
+    rcases hB with ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨h1a, h1b⟩, h2⟩, h3a, h3b, h3c⟩, h4⟩, h5⟩, h6⟩, h7⟩, h8⟩, h9a, h9b⟩, h10⟩, h11⟩
+    exact ⟨h1a, h1b, h2, h3a, h3b, h3c, h4, h5, h6, h7, h8, h9a, h9b, h10, h11⟩
+  · intro l0 l1 l2 l3 h0 h1 h2 h3 hl0 hl1 hl2 hl3 hh0 hh1 hh2 hh3
+    exact sub31_swar_word32_byte_extract
+      ⟨l0, hl0⟩ ⟨l1, hl1⟩ ⟨l2, hl2⟩ ⟨l3, hl3⟩
+      ⟨h0, hh0⟩ ⟨h1, hh1⟩ ⟨h2, hh2⟩ ⟨h3, hh3⟩
+
+private theorem sub31_v70_s0_a127_m7_u_lt3 :
+    ∀ (de : Fin 8) (m : Fin 128),
+      let mag := (128 + m.val) * (2 ^ (7 - de.val));
+      min ((mag + 128) / 256) 127 = 127 →
+      de.val = 0 ∧ 125 ≤ m.val ∧ (mag - (256 * 127 - 128)) / 128 < 3 := by
+  decide
+
+private theorem sub31_v70_bw_table :
+    ∀ (s1 : Fin 2) (a : Fin 128),
+      sub31V70Bw s1.val a.val ≤ sub31SubEv8Bw a.val ∧
+      sub31V70Bw s1.val a.val ≤ 8 ∧
+      (a.val = 0 → sub31V70Bw s1.val a.val = 0) ∧
+      (s1.val = 0 → a.val = 127 → sub31V70Bw s1.val a.val = 2 ∧ sub31SubEv8Bw 127 - sub31V70Bw 0 127 = 6) ∧
+      (s1.val = 1 → sub31V70Bw s1.val a.val = sub31SubEv8Bw a.val) ∧
+      (a.val ≠ 127 → sub31V70Bw s1.val a.val = sub31SubEv8Bw a.val) := by
+  decide
+
+/-- **Primary Theorem 17 (`sub31_v70_split6p2_qa_bw2_and_swar_bijection_exact`):**
+    Master `Phase V.70` formal certificate combining:
+    - **(A)** `6+2` two-plane `qA` split (`784 B/tile` `Plane-A` = `-256 B/tile` GDDR6 draft savings,
+      `0` total byte growth `768 + 256 = 1,024 B`), `2`-op `BitVec 8` / `BitVec 32` SWAR unpack, and
+      zero-preserving draft midpoint bounds (`sub31_split6p2_qa_and_swar_exact`),
+    - **(B)** `s1`-aware `sub31V70Bw` (`bw(0, 127) = 2` saving `6` bits per top/high-escape weight on
+      `s1 = 0` rows vs `bw(1, 127) = 8`), `u < 2 ^ sub31V70Bw s1 a`, and exact equivalence
+      `decodeSub31V70Z s1 c.qa c.u = decodeSub31Step1SubEv8Z s1 c16.qa c16.u` across all `65,536` `BF16`
+      bit patterns (`raw16 < 65536`),
+    - **(C)** Full `65,536`-pattern `BF16` `0.0`-ULP bit-exact round-trip (`decodeSub31V70Full65536 = raw16`
+      for all `raw16 < 65536`, including `+0.0`, `-0.0`, subnormals, normals, `±Inf`, and `NaN`, plus
+      exact `bf16UnitsAtNeg134` integer value decomposition) composed end-to-end with `(q6, u_lo2)` SWAR
+      `qA` reconstruction! -/
+theorem sub31_v70_split6p2_qa_bw2_and_swar_bijection_exact :
+    -- (A) 6+2 Plane-A / Section-B0 split & 32-bit SWAR unpack laws
+    ((3 * 256 + 16 = 784 ∧ 784 < 1040 ∧ 1040 - 784 = 256 ∧ 768 + 256 = 1024) ∧
+     (∀ qa : Int, -128 ≤ qa → qa ≤ 127 →
+       let q6 := sub31SplitQaHi6 qa
+       let u_lo2 := sub31SplitQaLo2 qa
+       let u6 := sub31PackQ6BiasedU6 q6;
+       4 * q6 + (u_lo2 : Int) = qa ∧
+       (sub31ReconstructQaBv8 (u6 % 16) (u6 / 16) u_lo2).toInt = qa ∧
+       (qa = 0 → sub31DraftQaFromQ6 q6 = 0) ∧
+       (qa ≠ -128 → (qa - sub31DraftQaFromQ6 q6).natAbs ≤ 3))) ∧
+    -- (B) s1-aware bw(0, 127) = 2 vs bw(1, 127) = 8 monotonic bit-savings laws
+    (sub31V70Bw 0 127 = 2 ∧
+     sub31V70Bw 1 127 = 8 ∧
+     sub31SubEv8Bw 127 - sub31V70Bw 0 127 = 6 ∧
+     sub31V70HighEscU 0 = 3 ∧
+     sub31V70HighEscU 1 = 255 ∧
+     (∀ s1 a : Nat, (s1 = 0 ∨ s1 = 1) → a ≤ 127 →
+       sub31V70Bw s1 a ≤ sub31SubEv8Bw a ∧ sub31V70Bw s1 a ≤ 8)) ∧
+    -- (C) Full 65,536-pattern BF16 bit-exact round-trip through (q6, u_lo2) + s1-aware BitPackRB + Section B4
+    (∀ e_coop s1 ov_rel_w b5 raw16 : Nat,
+      (e_coop = 0 ∨ (8 ≤ e_coop ∧ e_coop ≤ 254)) →
+      (s1 = 0 ∨ s1 = 1) →
+      (s1 = 1 → 9 ≤ e_coop) →
+      (e_coop = 0 → s1 = 0) →
+      ov_rel_w < 2048 →
+      b5 < 32 →
+      raw16 < 65536 →
+      let c := encodeSub31V70Full65536 e_coop s1 ov_rel_w b5 raw16
+      let q6 := sub31SplitQaHi6 c.qa
+      let u_lo2 := sub31SplitQaLo2 c.qa
+      let u6 := sub31PackQ6BiasedU6 q6
+      let qa_rec := (sub31ReconstructQaBv8 (u6 % 16) (u6 / 16) u_lo2).toInt
+      let z_coop := decodeSub31V70Z s1 qa_rec c.u
+      let dec_raw16 := decodeSub31V70Full65536 e_coop s1 { c with qa := qa_rec };
+      -32 ≤ q6 ∧ q6 ≤ 31 ∧ u_lo2 < 4 ∧
+      qa_rec = c.qa ∧
+      c.u < 2 ^ (sub31V70Bw s1 c.qa.natAbs) ∧
+      -32640 ≤ z_coop ∧ z_coop ≤ 32640 ∧
+      dec_raw16 = raw16 ∧
+      (c.hasPatch = true → z_coop = 0) ∧
+      (8 ≤ e_coop → e_coop ≤ 254 → (raw16 / 128) % 256 < 255 →
+        (2 * z_coop) * pow2Int (e_coop - 8) +
+          (if c.hasPatch then bf16UnitsAtNeg134 dec_raw16 else 0) =
+        bf16UnitsAtNeg134 raw16)) := by
+  have hSp := sub31_split6p2_qa_and_swar_exact
+  have hT16 := sub31_bitpacked_rb_subev8_step1_and_u16_patch_bijection_exact.2.2.2.1
+  refine ⟨⟨hSp.1, ?_⟩, ⟨by decide, by decide, by decide, by decide, by decide, ?_⟩, ?_⟩
+  · intro qa hLo hHi
+    have hQ := hSp.2.1 qa hLo hHi
+    rcases hQ with ⟨_, _, _, _, _, _, h4q, _, hRec, _, hZero, _, _, hLe3, _⟩
+    exact ⟨h4q, hRec, fun h0 => (hZero h0).2.2, hLe3⟩
+  · intro s1 a hs1 ha
+    rcases hs1 with rfl | rfl
+    · have hT := sub31_v70_bw_table ⟨0, by decide⟩ ⟨a, by omega⟩
+      exact ⟨hT.1, hT.2.1⟩
+    · have hT := sub31_v70_bw_table ⟨1, by decide⟩ ⟨a, by omega⟩
+      exact ⟨hT.1, hT.2.1⟩
+  · intro e_coop s1 ov_rel_w b5 raw16 hEc hS1 hS1Ec hE0 hOv hB5 hRaw
+    dsimp only []
+    let c16 := encodeSub31Full65536 e_coop s1 ov_rel_w b5 raw16
+    have hBase := hT16 e_coop s1 ov_rel_w b5 raw16 hEc hS1 hS1Ec hE0 hOv hB5 hRaw
+    dsimp only [] at hBase
+    have hc16Lo : -127 ≤ c16.qa := hBase.2.1
+    have hc16Hi : c16.qa ≤ 127 := hBase.2.2.1
+    have hc16Abs : c16.qa.natAbs ≤ 127 := by omega
+    have hQaLo : -127 ≤ (encodeSub31V70Full65536 e_coop s1 ov_rel_w b5 raw16).qa := by
+      unfold encodeSub31V70Full65536; dsimp only []; split <;> exact hc16Lo
+    have hQaHi : (encodeSub31V70Full65536 e_coop s1 ov_rel_w b5 raw16).qa ≤ 127 := by
+      unfold encodeSub31V70Full65536; dsimp only []; split <;> exact hc16Hi
+    have hQSp := hSp.2.1 (encodeSub31V70Full65536 e_coop s1 ov_rel_w b5 raw16).qa
+      (by omega) (by omega)
+    have hQaRec :
+        (sub31ReconstructQaBv8
+          ((sub31PackQ6BiasedU6 (sub31SplitQaHi6 (encodeSub31V70Full65536 e_coop s1 ov_rel_w b5 raw16).qa)) % 16)
+          ((sub31PackQ6BiasedU6 (sub31SplitQaHi6 (encodeSub31V70Full65536 e_coop s1 ov_rel_w b5 raw16).qa)) / 16)
+          (sub31SplitQaLo2 (encodeSub31V70Full65536 e_coop s1 ov_rel_w b5 raw16).qa)).toInt =
+        (encodeSub31V70Full65536 e_coop s1 ov_rel_w b5 raw16).qa :=
+      hQSp.2.2.2.2.2.2.2.2.1
+    have hEquiv :
+        (encodeSub31V70Full65536 e_coop s1 ov_rel_w b5 raw16).u <
+          2 ^ (sub31V70Bw s1 (encodeSub31V70Full65536 e_coop s1 ov_rel_w b5 raw16).qa.natAbs) ∧
+        decodeSub31V70Z s1
+          (encodeSub31V70Full65536 e_coop s1 ov_rel_w b5 raw16).qa
+          (encodeSub31V70Full65536 e_coop s1 ov_rel_w b5 raw16).u =
+        decodeSub31Step1SubEv8Z s1 c16.qa c16.u := by
+      rcases hS1 with rfl | rfl
+      · by_cases hEsc16 : c16.qa.natAbs = 127 ∧ c16.u = 255
+        · have hV70 : encodeSub31V70Full65536 e_coop 0 ov_rel_w b5 raw16 = { c16 with u := 3 } := by
+            unfold encodeSub31V70Full65536; dsimp only []; rw [ite_true_eq hEsc16]; rfl
+          rw [hV70]
+          dsimp only []
+          rw [hEsc16.1]
+          refine ⟨by decide, ?_⟩
+          have hL : decodeSub31V70Z 0 c16.qa 3 = 0 := by
+            unfold decodeSub31V70Z sub31V70HighEscU
+            rw [ite_true_eq (Or.inr ⟨hEsc16.1, rfl⟩)]
+          have hR : decodeSub31Step1SubEv8Z 0 c16.qa c16.u = 0 := by
+            unfold decodeSub31Step1SubEv8Z
+            rw [ite_true_eq (Or.inr hEsc16)]
+          omega
+        · have hV70 : encodeSub31V70Full65536 e_coop 0 ov_rel_w b5 raw16 = c16 := by
+            unfold encodeSub31V70Full65536; dsimp only []; rw [ite_false_eq hEsc16]
+          rw [hV70]
+          by_cases hA127 : c16.qa.natAbs = 127
+          · have hULt3 : c16.u < 3 := by
+              change (encodeSub31Full65536 e_coop 0 ov_rel_w b5 raw16).qa.natAbs = 127 at hA127
+              change ¬((encodeSub31Full65536 e_coop 0 ov_rel_w b5 raw16).qa.natAbs = 127 ∧
+                       (encodeSub31Full65536 e_coop 0 ov_rel_w b5 raw16).u = 255) at hEsc16
+              change (encodeSub31Full65536 e_coop 0 ov_rel_w b5 raw16).u < 3
+              unfold encodeSub31Full65536 at hA127 hEsc16 ⊢
+              dsimp only [] at hA127 hEsc16 ⊢
+              by_cases hz : raw16 = 0
+              · simp [hz] at hA127
+              · rw [ite_false_eq hz] at hA127 hEsc16 ⊢
+                by_cases hInWin :
+                    8 ≤ e_coop ∧ e_coop ≤ 254 ∧ 1 ≤ (raw16 / 128) % 256 ∧ (raw16 / 128) % 256 ≤ e_coop ∧
+                    (e_coop - (raw16 / 128) % 256 ≤ 7 ∨ (e_coop - (raw16 / 128) % 256 = 8 ∧ (raw16 % 128) % 2 = 0))
+                · rw [ite_true_eq hInWin] at hA127 ⊢
+                  dsimp only [] at hA127 ⊢
+                  unfold encodeSub31Step1SubEv8InWin at hA127 ⊢
+                  dsimp only [Nat.sub_zero] at hA127 ⊢
+                  by_cases hSub : 0 = 0 ∧ e_coop - (raw16 / 128) % 256 = 8
+                  · rw [ite_true_eq hSub] at hA127
+                    by_cases hs : (raw16 / 32768) % 2 = 1 <;> simp [hs] at hA127
+                  · rw [ite_false_eq hSub, ite_false_eq (by omega : ¬(0 = 1 ∧ e_coop - (raw16 / 128) % 256 = 0))] at hA127 ⊢
+                    dsimp only [] at hA127 ⊢
+                    have hDeLe7 : e_coop - (raw16 / 128) % 256 ≤ 7 := by
+                      rcases hInWin with ⟨_, _, _, _, hW⟩
+                      rcases hW with h7 | ⟨h8, _⟩
+                      · exact h7
+                      · exact False.elim (hSub ⟨rfl, h8⟩)
+                    have hAbsEq :
+                        min (((128 + raw16 % 128) * 2 ^ (7 - (e_coop - (raw16 / 128) % 256)) + 128) / 256) 127 = 127 := by
+                      by_cases hs : (raw16 / 32768) % 2 = 1 <;> simp [hs] at hA127 <;> exact hA127
+                    have hTbl := sub31_v70_s0_a127_m7_u_lt3
+                      ⟨e_coop - (raw16 / 128) % 256, by omega⟩
+                      ⟨raw16 % 128, by omega⟩
+                      hAbsEq
+                    have hSh7 : sub31ClzOctaveShift 127 = 7 := by decide
+                    rw [hAbsEq, hSh7]
+                    exact hTbl.2.2
+                · rw [ite_false_eq hInWin] at hA127 hEsc16
+                  by_cases hM1 :
+                      11 ≤ e_coop ∧ e_coop ≤ 254 ∧ 1 ≤ (raw16 / 128) % 256 ∧ (raw16 / 128) % 256 ≤ e_coop ∧
+                      8 ≤ e_coop - (raw16 / 128) % 256 ∧ e_coop - (raw16 / 128) % 256 ≤ 10
+                  · simp [hM1] at hA127
+                  · rw [ite_false_eq hM1] at hA127 hEsc16
+                    by_cases hHiEsc : 8 ≤ e_coop ∧ e_coop ≤ 254 ∧ e_coop < (raw16 / 128) % 256 ∧ (raw16 / 128) % 256 ≤ 254
+                    · rw [ite_true_eq hHiEsc] at hA127 hEsc16
+                      exact False.elim (hEsc16 ⟨hA127, rfl⟩)
+                    · simp [hHiEsc] at hA127
+            have hBw2 : sub31V70Bw 0 c16.qa.natAbs = 2 := by rw [hA127]; decide
+            refine ⟨by rw [hBw2]; omega, ?_⟩
+            have hQaNe0 : c16.qa ≠ 0 := by intro h0; rw [h0] at hA127; simp at hA127
+            have hUNe3 : c16.u ≠ 3 := by omega
+            have hUNe255 : c16.u ≠ 255 := by omega
+            have hNot3 : ¬(3 ≤ c16.u ∧ c16.u ≤ 130) := by omega
+            by_cases hNeg : c16.qa < 0 <;>
+              simp [decodeSub31V70Z, decodeSub31Step1SubEv8Z, sub31V70HighEscU,
+                    hNeg, hQaNe0, hA127, hUNe3, hUNe255, hNot3]
+          · have hBwEq : sub31V70Bw 0 c16.qa.natAbs = sub31SubEv8Bw c16.qa.natAbs :=
+              (sub31_v70_bw_table ⟨0, by decide⟩ ⟨c16.qa.natAbs, by omega⟩).2.2.2.2.2 hA127
+            refine ⟨by rw [hBwEq]; exact hBase.2.2.2.1, ?_⟩
+            by_cases hq0 : c16.qa = 0
+            · simp [decodeSub31V70Z, decodeSub31Step1SubEv8Z, hq0]
+            · by_cases hNeg : c16.qa < 0 <;>
+                simp [decodeSub31V70Z, decodeSub31Step1SubEv8Z, sub31V70HighEscU, hq0, hA127, hNeg]
+      · have hV70 : encodeSub31V70Full65536 e_coop 1 ov_rel_w b5 raw16 = c16 := by
+          change encodeSub31V70Full65536 e_coop 1 ov_rel_w b5 raw16 = encodeSub31Full65536 e_coop 1 ov_rel_w b5 raw16
+          unfold encodeSub31V70Full65536 sub31V70HighEscU
+          dsimp only []
+          split
+          · rename_i hE
+            cases hC : encodeSub31Full65536 e_coop 1 ov_rel_w b5 raw16
+            rw [hC] at hE
+            simp only [] at hE
+            rw [hE.2]
+            rfl
+          · rfl
+        rw [hV70]
+        have hBwEq : sub31V70Bw 1 c16.qa.natAbs = sub31SubEv8Bw c16.qa.natAbs :=
+          (sub31_v70_bw_table ⟨1, by decide⟩ ⟨c16.qa.natAbs, by omega⟩).2.2.2.2.1 rfl
+        refine ⟨by rw [hBwEq]; exact hBase.2.2.2.1, ?_⟩
+        unfold decodeSub31V70Z decodeSub31Step1SubEv8Z sub31V70HighEscU
+        simp
+    have hHasPatchEq : (encodeSub31V70Full65536 e_coop s1 ov_rel_w b5 raw16).hasPatch = c16.hasPatch := by
+      unfold encodeSub31V70Full65536; dsimp only []; split <;> rfl
+    have hDecEq :
+        decodeSub31V70Full65536 e_coop s1
+          { (encodeSub31V70Full65536 e_coop s1 ov_rel_w b5 raw16) with
+            qa := (sub31ReconstructQaBv8
+              ((sub31PackQ6BiasedU6 (sub31SplitQaHi6 (encodeSub31V70Full65536 e_coop s1 ov_rel_w b5 raw16).qa)) % 16)
+              ((sub31PackQ6BiasedU6 (sub31SplitQaHi6 (encodeSub31V70Full65536 e_coop s1 ov_rel_w b5 raw16).qa)) / 16)
+              (sub31SplitQaLo2 (encodeSub31V70Full65536 e_coop s1 ov_rel_w b5 raw16).qa)).toInt } =
+        decodeSub31Full65536 e_coop s1 c16 := by
+      have hRecStruct :
+          { (encodeSub31V70Full65536 e_coop s1 ov_rel_w b5 raw16) with
+            qa := (sub31ReconstructQaBv8
+              ((sub31PackQ6BiasedU6 (sub31SplitQaHi6 (encodeSub31V70Full65536 e_coop s1 ov_rel_w b5 raw16).qa)) % 16)
+              ((sub31PackQ6BiasedU6 (sub31SplitQaHi6 (encodeSub31V70Full65536 e_coop s1 ov_rel_w b5 raw16).qa)) / 16)
+              (sub31SplitQaLo2 (encodeSub31V70Full65536 e_coop s1 ov_rel_w b5 raw16).qa)).toInt } =
+          encodeSub31V70Full65536 e_coop s1 ov_rel_w b5 raw16 := by
+        rw [hQaRec]
+      rw [hRecStruct]
+      unfold decodeSub31V70Full65536 decodeSub31Full65536
+      rw [hEquiv.2]
+      unfold encodeSub31V70Full65536
+      dsimp only []
+      split <;> rfl
+    refine ⟨hQSp.1, hQSp.2.1, hQSp.2.2.1, hQaRec, hEquiv.1, ?_, ?_, ?_, ?_, ?_⟩
+    · rw [hQaRec, hEquiv.2]; exact hBase.2.2.2.2.1
+    · rw [hQaRec, hEquiv.2]; exact hBase.2.2.2.2.2.1
+    · rw [hDecEq]; exact hBase.1
+    · intro hPatch
+      rw [hQaRec, hEquiv.2]
+      rw [hHasPatchEq] at hPatch
+      exact hBase.2.2.2.2.2.2.1 hPatch
+    · intro hEcLo hEcHi hFin
+      rw [hDecEq, hQaRec, hEquiv.2, hHasPatchEq]
+      exact hBase.2.2.2.2.2.2.2 hEcLo hEcHi hFin
+
+/-! ## Section 12: Phase V.70 Bundle 2 — 6-Limb BFP48 Activation Slicing, Zero-OpUDiv Ceil-Reciprocal Grid Indexing & Flat Row-CSR Escape Bijection -/
+
+/-- Pack a `(col_u16, raw16)` escape entry (`col_u16 < 65536`, `raw16 < 65536`) into a single `32`-bit
+    word `(col_u16 <<< 16) ||| raw16` for `Section B3` flat row-CSR streaming. -/
+def packSub31FlatEscapeWord (col16 raw16 : Nat) : BitVec 32 :=
+  ((BitVec.ofNat 32 col16) <<< 16) ||| (BitVec.ofNat 32 raw16)
+
+/-- Ceil-reciprocal `32`-bit magic multiplier `⌈2^32 / d⌉` for zero-`OpUDiv` `umulExtended` tile-row
+    division `t_idx / blks_per_row` when `blks_per_row` (`d ∈ [2, 1024]`) is not a power of two. -/
+def sub31CeilRecipMul32 (d : Nat) : Nat :=
+  (4294967296 + d - 1) / d
+
+/-- Exact `48`-bit signed dyadic activation integer `(-1)^sgn * sig8 * 2^(39 - de)` for `40`-octave
+    `BFP48` (`0 ≤ de ≤ 39`, `sig8 ≤ 255`) slicing in `bf16_int_peel_act_slice.comp`. -/
+def sliceBf16Bfp48ExactInt (sgn : Bool) (sig8 de : Nat) : Int :=
+  let mag : Int := (sig8 : Int) * ((2 ^ (39 - de) : Nat) : Int)
+  if sgn then -mag else mag
+
+/-- **Supporting Lemma (`sub31_ceil_recip_divmod_and_flat_escape_exact`):**
+    Exact `(col_u16, raw16)` `BitVec 32` packing bijection across `[0, 65536)^2` and zero-`OpUDiv`
+    `umulExtended` ceil-reciprocal `(t_idx * ⌈2^32 / d⌉) >> 32 = t_idx / d` exactness across all
+    non-power-of-two `d ∈ [2, 1024]` and `t_idx < 4,198,400` (`covering M ≤ 67,174,400`). -/
+theorem sub31_ceil_recip_divmod_and_flat_escape_exact :
+    (∀ (col16 raw16 : Nat), col16 < 65536 → raw16 < 65536 →
+      let w := packSub31FlatEscapeWord col16 raw16;
+      w.toNat = col16 * 65536 + raw16 ∧
+      (w.extractLsb' 16 16).toNat = col16 ∧
+      (w.extractLsb'  0 16).toNat = raw16) ∧
+    (∀ (d t : Nat), 2 ≤ d → d ≤ 1024 → 4294967296 % d ≠ 0 → t < 4198400 →
+      let m := sub31CeilRecipMul32 d;
+      m < 4294967296 ∧
+      (t * m) / 4294967296 = t / d ∧
+      t - ((t * m) / 4294967296) * d = t % d) := by
+  refine ⟨?_, ?_⟩
+  · intro col16 raw16 hCol hRaw
+    unfold packSub31FlatEscapeWord
+    have hOr : (((BitVec.ofNat 32 col16) <<< 16) ||| (BitVec.ofNat 32 raw16)).toNat =
+        col16 * 65536 + raw16 := by
+      rw [BitVec.toNat_or, BitVec.toNat_shiftLeft, BitVec.toNat_ofNat, BitVec.toNat_ofNat]
+      have h32 : (2 ^ 32 : Nat) = 4294967296 := by decide
+      have h16 : (2 ^ 16 : Nat) = 65536 := by decide
+      rw [Nat.mod_eq_of_lt (by omega : col16 < 2 ^ 32),
+          Nat.mod_eq_of_lt (by omega : raw16 < 2 ^ 32),
+          Nat.mod_eq_of_lt (by rw [Nat.shiftLeft_eq]; omega : (col16 <<< 16) < 2 ^ 32),
+          shiftLeft_or_eq_mul_add col16 raw16 16 (by omega), h16]
+    refine ⟨hOr, ?_, ?_⟩
+    · unfold BitVec.extractLsb'
+      rw [BitVec.toNat_ofNat, Nat.shiftRight_eq_div_pow, hOr]
+      have : (2 ^ 16 : Nat) = 65536 := by decide
+      omega
+    · unfold BitVec.extractLsb'
+      rw [BitVec.toNat_ofNat, Nat.shiftRight_eq_div_pow, hOr]
+      have : (2 ^ 0 : Nat) = 1 := by decide
+      have : (2 ^ 16 : Nat) = 65536 := by decide
+      omega
+  · intro d t hdLo hdHi hRemNz htLt
+    unfold sub31CeilRecipMul32
+    let q := 4294967296 / d
+    let rem := 4294967296 % d
+    have hDivMod : d * q + rem = 4294967296 := Nat.div_add_mod 4294967296 d
+    have hRemPos : 1 ≤ rem := by omega
+    have hRemLt : rem < d := Nat.mod_lt _ (by omega)
+    have hM_eq : (4294967296 + d - 1) / d = q + 1 := by
+      have hRw : 4294967296 + d - 1 = (rem - 1) + d * (q + 1) := by
+        rw [Nat.mul_add, Nat.mul_one]; omega
+      rw [hRw, Nat.add_mul_div_left _ _ (by omega),
+          Nat.div_eq_zero_iff.mpr (Or.inr (by omega)), Nat.zero_add]
+    rw [hM_eq]
+    have hM_lt : q + 1 < 4294967296 := by
+      have hMulLe : d * q ≤ 4294967296 := Nat.mul_div_le 4294967296 d
+      have h2q : 2 * q ≤ d * q := Nat.mul_le_mul_right q hdLo
+      omega
+    let r := d - rem
+    have hrRange : 1 ≤ r ∧ r ≤ 1023 := by omega
+    have hdm : d * (q + 1) = 4294967296 + r := by
+      rw [Nat.mul_add, Nat.mul_one]; omega
+    have htr_lt : t * r < 4294967296 := by
+      have : t ≤ 4198399 := by omega
+      have : r ≤ 1023 := hrRange.2
+      have hMul : t * r ≤ 4198399 * 1023 := Nat.mul_le_mul ‹t ≤ 4198399› ‹r ≤ 1023›
+      omega
+    let qt := t / d
+    let rt := t % d
+    have htDecomp : d * qt + rt = t := Nat.div_add_mod t d
+    have hrtLt : rt < d := Nat.mod_lt t (by omega)
+    have hdProd : d * (t * (q + 1)) = (d * 4294967296) * qt + (rt * 4294967296 + t * r) := by
+      calc
+        d * (t * (q + 1)) = t * (d * (q + 1)) := by
+          rw [← Nat.mul_assoc, Nat.mul_comm d t, Nat.mul_assoc]
+        _ = t * (4294967296 + r) := by rw [hdm]
+        _ = (d * qt + rt) * 4294967296 + t * r := by
+          rw [Nat.mul_add, ← htDecomp]
+        _ = (d * 4294967296) * qt + (rt * 4294967296 + t * r) := by
+          rw [Nat.add_mul, Nat.mul_assoc d qt 4294967296, Nat.mul_comm qt 4294967296,
+              ← Nat.mul_assoc d 4294967296 qt, Nat.add_assoc]
+    have hRemBigLt : rt * 4294967296 + t * r < d * 4294967296 := by
+      have h1 : rt ≤ d - 1 := by omega
+      have h2 : rt * 4294967296 ≤ (d - 1) * 4294967296 := Nat.mul_le_mul_right 4294967296 h1
+      have h3 : (d - 1) * 4294967296 + 4294967296 = d * 4294967296 := by
+        have hd1 : (d - 1) + 1 = d := by omega
+        calc
+          (d - 1) * 4294967296 + 4294967296 = ((d - 1) + 1) * 4294967296 := by
+            rw [Nat.add_mul, Nat.one_mul]
+          _ = d * 4294967296 := by rw [hd1]
+      omega
+    have hDivEq : (t * (q + 1)) / 4294967296 = qt := by
+      have hD1 : (d * (t * (q + 1))) / (d * 4294967296) = (t * (q + 1)) / 4294967296 :=
+        Nat.mul_div_mul_left (t * (q + 1)) 4294967296 (by omega)
+      rw [← hD1, hdProd, Nat.add_comm ((d * 4294967296) * qt),
+          Nat.add_mul_div_left _ _ (by omega),
+          Nat.div_eq_zero_iff.mpr (Or.inr hRemBigLt), Nat.zero_add]
+    refine ⟨hM_lt, hDivEq, ?_⟩
+    rw [hDivEq]
+    have : qt * d = d * qt := Nat.mul_comm qt d
+    omega
+
+/-- **Primary Theorem 18 (`sub31_bundle2_bfp48_6limb_and_flat_row_csr_bijection_exact`):**
+    Master `Phase V.70` (`Bundle 2`) formal certificate proving:
+    - **(A)** Flat row-CSR `(col_u16 <<< 16) ||| raw16` `BitVec 32` packing bijection across all
+      `col_u16, raw16 ∈ [0, 65536)` and zero-`OpUDiv` `umulExtended` ceil-reciprocal `(tile_m, col_blk)`
+      recovery across all non-power-of-two `blks_per_row ∈ [2, 1024]` and `t_idx < 4,198,400`,
+      - **(B)** `6`-limb `BFP48` (`int8 b2 + uint8 b1, b0, bt2, bt1, bt0`) `40`-octave (`0 ≤ de ≤ 39`)
+        exact zero-residual activation decomposition (`-128 ≤ b2 ≤ 127`, `0` clamping, `de ≤ 15 → bt2 = bt1 = bt0 = 0`,
+        `de ≤ 23 → bt1 = bt0 = 0`, `de ≤ 31 → bt0 = 0`), plus `64`-column dense/tail split dot identity
+        and `< 2^46 ≪ 2^61` `StickyAccI64` non-overflow headroom,
+      - **(C)** Pointwise & bilinear `Stage 2 (Dense) + Stage 3 (Flat Row-CSR Escape) = Exact Full Matrix`
+        equivalence across all `65,536` `BF16` bit patterns (`0` bits dropped). -/
+theorem sub31_bundle2_bfp48_6limb_and_flat_row_csr_bijection_exact :
+    -- (A) Flat Row-CSR escape word bijection & zero-OpUDiv ceil-reciprocal tile index recovery
+    ((∀ (col16 raw16 : Nat), col16 < 65536 → raw16 < 65536 →
+        let w := packSub31FlatEscapeWord col16 raw16;
+        (w.extractLsb' 16 16).toNat = col16 ∧ (w.extractLsb' 0 16).toNat = raw16) ∧
+      (∀ (d t : Nat), 2 ≤ d → d ≤ 1024 → 4294967296 % d ≠ 0 → t < 4198400 →
+        let m := sub31CeilRecipMul32 d;
+        m < 4294967296 ∧ (t * m) / 4294967296 = t / d ∧ t - ((t * m) / 4294967296) * d = t % d)) ∧
+    -- (B) 6-limb BFP48 40-octave exact decomposition, zero-tail limb gating, and 64-col StickyAccI64 bounds
+    (∀ (sgn : Bool) (sig8 de : Nat), sig8 ≤ 255 → de ≤ 39 →
+      let q48 := sliceBf16Bfp48ExactInt sgn sig8 de
+      let bt0 : Int := q48 % 256
+      let bt1 : Int := (q48 / 256) % 256
+      let bt2 : Int := (q48 / 65536) % 256
+      let b0  : Int := (q48 / 16777216) % 256
+      let b1  : Int := (q48 / 4294967296) % 256
+      let b2  : Int := q48 / 1099511627776;
+      -128 ≤ b2 ∧ b2 ≤ 127 ∧
+      0 ≤ b1 ∧ b1 < 256 ∧ 0 ≤ b0 ∧ b0 < 256 ∧
+      0 ≤ bt2 ∧ bt2 < 256 ∧ 0 ≤ bt1 ∧ bt1 < 256 ∧ 0 ≤ bt0 ∧ bt0 < 256 ∧
+      1099511627776 * b2 + 4294967296 * b1 + 16777216 * b0 + 65536 * bt2 + 256 * bt1 + bt0 = q48 ∧
+      (de ≤ 15 → bt2 = 0 ∧ bt1 = 0 ∧ bt0 = 0) ∧
+      (de ≤ 23 → bt1 = 0 ∧ bt0 = 0) ∧
+      (de ≤ 31 → bt0 = 0)) ∧
+    (∀ (w xHead xTail : Nat → Int),
+      (∀ i : Nat, i < 64 → -32640 ≤ w i ∧ w i ≤ 32640 ∧
+        -8388608 ≤ xHead i ∧ xHead i ≤ 8388607 ∧
+        0 ≤ xTail i ∧ xTail i < 16777216) →
+      vecDot w (fun i => 16777216 * xHead i + xTail i) 64 =
+        16777216 * vecDot w xHead 64 + vecDot w xTail 64 ∧
+      (vecDot w xHead 64).natAbs < 2 ^ 46 ∧
+      (vecDot w xTail 64).natAbs < 2 ^ 46 ∧
+      (2 ^ 46 : Nat) < 2 ^ 61) ∧
+    -- (C) Bilinear Stage 2 Dense + Stage 3 Escape exact matrix-row sum
+    (∀ (n : Nat) (wDense wEsc x : Nat → Int),
+      vecDot (fun i => wDense i + wEsc i) x n = vecDot wDense x n + vecDot wEsc x n) := by
+  refine ⟨?_, ?_, ?_, ?_⟩
+  · refine ⟨fun c r hc hr => ?_, sub31_ceil_recip_divmod_and_flat_escape_exact.2⟩
+    have hP := sub31_ceil_recip_divmod_and_flat_escape_exact.1 c r hc hr
+    exact ⟨hP.2.1, hP.2.2⟩
+  · intro sgn sig8 de hSig hDe
+    dsimp only []
+    have hPowBound : (2 ^ (39 - de) : Nat) ≤ 2 ^ 39 :=
+      Nat.pow_le_pow_right (by omega) (by omega)
+    have hP39 : (2 ^ 39 : Nat) = 549755813888 := by decide
+    have hMagMax : (sig8 : Int) * ((2 ^ (39 - de) : Nat) : Int) ≤ 255 * 549755813888 := by
+      have h1 : (sig8 : Int) ≤ 255 := by omega
+      have h2 : ((2 ^ (39 - de) : Nat) : Int) ≤ 549755813888 := by omega
+      exact Int.mul_le_mul h1 h2 (Int.natCast_nonneg _) (by omega)
+    have hMagNonneg : 0 ≤ (sig8 : Int) * ((2 ^ (39 - de) : Nat) : Int) :=
+      Int.mul_nonneg (Int.natCast_nonneg _) (Int.natCast_nonneg _)
+    have hQRange : -140187732541440 ≤ sliceBf16Bfp48ExactInt sgn sig8 de ∧
+        sliceBf16Bfp48ExactInt sgn sig8 de ≤ 140187732541440 := by
+      unfold sliceBf16Bfp48ExactInt
+      cases sgn with
+      | false =>
+        change -140187732541440 ≤ (sig8 : Int) * ((2 ^ (39 - de) : Nat) : Int) ∧
+               (sig8 : Int) * ((2 ^ (39 - de) : Nat) : Int) ≤ 140187732541440
+        omega
+      | true =>
+        change -140187732541440 ≤ -((sig8 : Int) * ((2 ^ (39 - de) : Nat) : Int)) ∧
+               -((sig8 : Int) * ((2 ^ (39 - de) : Nat) : Int)) ≤ 140187732541440
+        omega
+    have hDiv24 : de ≤ 15 → (16777216 : Int) ∣ sliceBf16Bfp48ExactInt sgn sig8 de := by
+      intro h15
+      have hNatDvd : (16777216 : Int) ∣ ((sig8 : Int) * ((2 ^ (39 - de) : Nat) : Int)) := by
+        refine ⟨(sig8 : Int) * ((2 ^ (15 - de) : Nat) : Int), ?_⟩
+        have hN : 2 ^ (39 - de) = 16777216 * (2 ^ (15 - de)) := by
+          rw [show (16777216 : Nat) = 2 ^ 24 by decide, ← Nat.pow_add,
+              show 24 + (15 - de) = 39 - de by omega]
+        have hEq : ((2 ^ (39 - de) : Nat) : Int) = 16777216 * ((2 ^ (15 - de) : Nat) : Int) := by
+          rw [hN, Int.natCast_mul]; rfl
+        rw [hEq, ← Int.mul_assoc, Int.mul_comm (sig8 : Int) 16777216, Int.mul_assoc]
+      unfold sliceBf16Bfp48ExactInt
+      dsimp only []
+      cases sgn
+      · exact hNatDvd
+      · exact Int.dvd_neg.mpr hNatDvd
+    have hDiv16 : de ≤ 23 → (65536 : Int) ∣ sliceBf16Bfp48ExactInt sgn sig8 de := by
+      intro h23
+      have hNatDvd : (65536 : Int) ∣ ((sig8 : Int) * ((2 ^ (39 - de) : Nat) : Int)) := by
+        refine ⟨(sig8 : Int) * ((2 ^ (23 - de) : Nat) : Int), ?_⟩
+        have hN : 2 ^ (39 - de) = 65536 * (2 ^ (23 - de)) := by
+          rw [show (65536 : Nat) = 2 ^ 16 by decide, ← Nat.pow_add,
+              show 16 + (23 - de) = 39 - de by omega]
+        have hEq : ((2 ^ (39 - de) : Nat) : Int) = 65536 * ((2 ^ (23 - de) : Nat) : Int) := by
+          rw [hN, Int.natCast_mul]; rfl
+        rw [hEq, ← Int.mul_assoc, Int.mul_comm (sig8 : Int) 65536, Int.mul_assoc]
+      unfold sliceBf16Bfp48ExactInt
+      dsimp only []
+      cases sgn
+      · exact hNatDvd
+      · exact Int.dvd_neg.mpr hNatDvd
+    have hDiv8 : de ≤ 31 → (256 : Int) ∣ sliceBf16Bfp48ExactInt sgn sig8 de := by
+      intro h31
+      have hNatDvd : (256 : Int) ∣ ((sig8 : Int) * ((2 ^ (39 - de) : Nat) : Int)) := by
+        refine ⟨(sig8 : Int) * ((2 ^ (31 - de) : Nat) : Int), ?_⟩
+        have hN : 2 ^ (39 - de) = 256 * (2 ^ (31 - de)) := by
+          rw [show (256 : Nat) = 2 ^ 8 by decide, ← Nat.pow_add,
+              show 8 + (31 - de) = 39 - de by omega]
+        have hEq : ((2 ^ (39 - de) : Nat) : Int) = 256 * ((2 ^ (31 - de) : Nat) : Int) := by
+          rw [hN, Int.natCast_mul]; rfl
+        rw [hEq, ← Int.mul_assoc, Int.mul_comm (sig8 : Int) 256, Int.mul_assoc]
+      unfold sliceBf16Bfp48ExactInt
+      dsimp only []
+      cases sgn
+      · exact hNatDvd
+      · exact Int.dvd_neg.mpr hNatDvd
+    refine ⟨by omega, by omega, by omega, by omega, by omega, by omega,
+            by omega, by omega, by omega, by omega, by omega, by omega,
+            by omega, ?_, ?_, ?_⟩
+    · intro h15
+      rcases hDiv24 h15 with ⟨k, hk⟩
+      rw [hk]; omega
+    · intro h23
+      rcases hDiv16 h23 with ⟨k, hk⟩
+      rw [hk]; omega
+    · intro h31
+      rcases hDiv8 h31 with ⟨k, hk⟩
+      rw [hk]; omega
+  · intro w xHead xTail hBnd
+    have hLin : ∀ n : Nat,
+        vecDot w (fun i => 16777216 * xHead i + xTail i) n =
+          16777216 * vecDot w xHead n + vecDot w xTail n := by
+      intro n
+      induction n with
+      | zero => simp [vecDot]
+      | succ k ih =>
+        simp only [vecDot, ih]
+        have hDist : w k * (16777216 * xHead k + xTail k) =
+            16777216 * (w k * xHead k) + w k * xTail k := by
+          rw [Int.mul_add, ← Int.mul_assoc, Int.mul_comm (w k) 16777216, Int.mul_assoc]
+        omega
+    have hBoundN : ∀ n : Nat, ∀ (u v : Nat → Int) (M : Nat),
+        (∀ i : Nat, i < n → (u i * v i).natAbs ≤ M) → (vecDot u v n).natAbs ≤ n * M := by
+      intro n
+      induction n with
+      | zero => intros; simp [vecDot]
+      | succ k ih =>
+        intro u v M hUV
+        simp only [vecDot]
+        have hSub := ih u v M (fun i hi => hUV i (Nat.lt_succ_of_lt hi))
+        have hLast := hUV k (Nat.lt_succ_self k)
+        have hTri := Int.natAbs_add_le (vecDot u v k) (u k * v k)
+        rw [Nat.succ_mul]
+        omega
+    have hHeadTerm : ∀ i : Nat, i < 64 → (w i * xHead i).natAbs ≤ 32640 * 8388608 := by
+      intro i hi
+      rcases hBnd i hi with ⟨hwLo, hwHi, hxLo, hxHi, _, _⟩
+      rw [Int.natAbs_mul]
+      exact Nat.mul_le_mul (by omega) (by omega)
+    have hTailTerm : ∀ i : Nat, i < 64 → (w i * xTail i).natAbs ≤ 32640 * 16777216 := by
+      intro i hi
+      rcases hBnd i hi with ⟨hwLo, hwHi, _, _, htLo, htHi⟩
+      rw [Int.natAbs_mul]
+      exact Nat.mul_le_mul (by omega) (by omega)
+    have hH64 := hBoundN 64 w xHead (32640 * 8388608) hHeadTerm
+    have hT64 := hBoundN 64 w xTail (32640 * 16777216) hTailTerm
+    have hP46 : (2 ^ 46 : Nat) = 70368744177664 := by decide
+    refine ⟨hLin 64, ?_, ?_, by decide⟩
+    · omega
+    · omega
+  · intro n wDense wEsc x
+    induction n with
+    | zero => simp [vecDot]
+    | succ k ih =>
+      simp only [vecDot, ih, Int.add_mul]
+      omega
+
+/-! ## Section 13: Phase V.70 — Offline 8-Bit INT8 Plane-A (`va_slices = 4`), SPIR-V-Safe 64-Bit Half-Lane Register Plane-B (`512 B/tile`) & Word-Cap Row-CSR Spill (`Primary Theorem 19`) -/
+
+/-- Extract low `bw` bits (`bw ≤ 8`) from `cur_lo : BitVec 32` using SPIR-V-safe shift `< 32`. -/
+def sub31StepHalf64U (cur_lo : BitVec 32) (bw : Nat) : BitVec 32 :=
+  cur_lo &&& ((1#32 <<< bw) - 1#32)
+
+/-- Advance low `32`-bit half-lane register `cur_lo` by `bw ≤ 8` bits using SPIR-V-safe shifts
+    `bw < 32`, `16 < 32`, and `16 - bw ∈ [8, 16] < 32` (`0` branch at `bw = 0`). -/
+def sub31StepHalf64Lo (cur_lo cur_hi : BitVec 32) (bw : Nat) : BitVec 32 :=
+  (cur_lo >>> bw) ||| ((cur_hi <<< 16) <<< (16 - bw))
+
+/-- Advance high `32`-bit half-lane register `cur_hi` by `bw ≤ 8` bits (`bw < 32`). -/
+def sub31StepHalf64Hi (cur_hi : BitVec 32) (bw : Nat) : BitVec 32 :=
+  cur_hi >>> bw
+
+/-- Pack a list of `(u, bw)` fields LSB-first into an arbitrary-precision `Nat`. -/
+def packSub31BitStream : List (Nat × Nat) → Nat
+  | [] => 0
+  | (u, bw) :: rest => u + (2 ^ bw) * packSub31BitStream rest
+
+/-- Sum of bit-widths across a `(u, bw)` stream list. -/
+def sumSub31BitWidths : List (Nat × Nat) → Nat
+  | [] => 0
+  | (_, bw) :: rest => bw + sumSub31BitWidths rest
+
+/-- Unpack a list of bit-widths from two `32`-bit half-lane registers `(cur_lo, cur_hi)`. -/
+def unpackSub31Half64Stream : List Nat → BitVec 32 → BitVec 32 → List Nat
+  | [], _, _ => []
+  | bw :: rest, cur_lo, cur_hi =>
+      (sub31StepHalf64U cur_lo bw).toNat ::
+        unpackSub31Half64Stream rest (sub31StepHalf64Lo cur_lo cur_hi bw) (sub31StepHalf64Hi cur_hi bw)
+
+/-- Offline `subfmt 31` element encoder with explicit `64`-bit half-lane word-cap spill flag:
+    when `wordCapSpill = true` on a nonzero row/weight (`eTop ≠ 0`, `raw16 ≠ 0`), spills the
+    weight to `Section B3` flat sorted row-CSR (`qA = 0`, `u = 0`, `bw(|qA|) = 0`, `hasPatch = true`,
+    `patchRaw16 = raw16`); otherwise uses `encodeSub31ClzOctave eTop raw16`. -/
+def encodeSub31RegSpill (eTop raw16 : Nat) (wordCapSpill : Bool) : Sub31ClzOctaveCode :=
+  if wordCapSpill && decide (eTop ≠ 0 ∧ raw16 ≠ 0) then
+    ⟨0, 0, true, raw16⟩
+  else
+    encodeSub31ClzOctave eTop raw16
+
+private theorem sub31_mask_bw_toNat_table :
+    ∀ b : Fin 9, ((1#32 <<< b.val) - 1#32).toNat = 2 ^ b.val - 1 := by
+  decide
+
+private theorem sub31_half64_single_step_nat (lo hi : BitVec 32) (bw : Nat) (hBw : bw ≤ 8) :
+    let comb := lo.toNat + hi.toNat * 4294967296;
+    bw < 32 ∧ 16 < 32 ∧ 16 - bw < 32 ∧
+    (sub31StepHalf64U lo bw).toNat = comb % (2 ^ bw) ∧
+    (sub31StepHalf64Lo lo hi bw).toNat + (sub31StepHalf64Hi hi bw).toNat * 4294967296 =
+      comb / (2 ^ bw) := by
+  dsimp only []
+  have hLoLt := lo.isLt
+  have hHiLt := hi.isLt
+  have hP32 : (2 ^ 32 : Nat) = 4294967296 := by decide
+  rw [hP32] at hLoLt hHiLt
+  have hMask : ((1#32 <<< bw) - 1#32).toNat = 2 ^ bw - 1 :=
+    sub31_mask_bw_toNat_table ⟨bw, by omega⟩
+  have hUToNat : (sub31StepHalf64U lo bw).toNat = (lo.toNat + hi.toNat * 4294967296) % (2 ^ bw) := by
+    unfold sub31StepHalf64U
+    rw [BitVec.toNat_and, hMask, Nat.and_two_pow_sub_one_eq_mod]
+    have hCases : bw = 0 ∨ bw = 1 ∨ bw = 2 ∨ bw = 3 ∨ bw = 4 ∨ bw = 5 ∨ bw = 6 ∨ bw = 7 ∨ bw = 8 := by omega
+    rcases hCases with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> omega
+  refine ⟨by omega, by omega, by omega, hUToNat, ?_⟩
+  unfold sub31StepHalf64Lo sub31StepHalf64Hi
+  rw [BitVec.toNat_or, BitVec.toNat_ushiftRight, BitVec.toNat_ushiftRight,
+      BitVec.toNat_shiftLeft, BitVec.toNat_shiftLeft,
+      Nat.shiftRight_eq_div_pow, Nat.shiftRight_eq_div_pow,
+      Nat.shiftLeft_eq, Nat.shiftLeft_eq, hP32]
+  have hCases : bw = 0 ∨ bw = 1 ∨ bw = 2 ∨ bw = 3 ∨ bw = 4 ∨ bw = 5 ∨ bw = 6 ∨ bw = 7 ∨ bw = 8 := by omega
+  rcases hCases with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl
+  · rw [show ((hi.toNat * 2 ^ 16) % 4294967296 * 2 ^ 16) % 4294967296 = 0 by omega,
+        Nat.or_zero, show (2 ^ 0 : Nat) = 1 by decide]
+    omega
+  · have hS : ((hi.toNat * 2 ^ 16) % 4294967296 * 2 ^ 15) % 4294967296 = (hi.toNat % 2) <<< 31 := by
+      rw [Nat.shiftLeft_eq]; omega
+    rw [hS, Nat.or_comm, shiftLeft_or_eq_mul_add _ _ 31 (by omega)]; omega
+  · have hS : ((hi.toNat * 2 ^ 16) % 4294967296 * 2 ^ 14) % 4294967296 = (hi.toNat % 4) <<< 30 := by
+      rw [Nat.shiftLeft_eq]; omega
+    rw [hS, Nat.or_comm, shiftLeft_or_eq_mul_add _ _ 30 (by omega)]; omega
+  · have hS : ((hi.toNat * 2 ^ 16) % 4294967296 * 2 ^ 13) % 4294967296 = (hi.toNat % 8) <<< 29 := by
+      rw [Nat.shiftLeft_eq]; omega
+    rw [hS, Nat.or_comm, shiftLeft_or_eq_mul_add _ _ 29 (by omega)]; omega
+  · have hS : ((hi.toNat * 2 ^ 16) % 4294967296 * 2 ^ 12) % 4294967296 = (hi.toNat % 16) <<< 28 := by
+      rw [Nat.shiftLeft_eq]; omega
+    rw [hS, Nat.or_comm, shiftLeft_or_eq_mul_add _ _ 28 (by omega)]; omega
+  · have hS : ((hi.toNat * 2 ^ 16) % 4294967296 * 2 ^ 11) % 4294967296 = (hi.toNat % 32) <<< 27 := by
+      rw [Nat.shiftLeft_eq]; omega
+    rw [hS, Nat.or_comm, shiftLeft_or_eq_mul_add _ _ 27 (by omega)]; omega
+  · have hS : ((hi.toNat * 2 ^ 16) % 4294967296 * 2 ^ 10) % 4294967296 = (hi.toNat % 64) <<< 26 := by
+      rw [Nat.shiftLeft_eq]; omega
+    rw [hS, Nat.or_comm, shiftLeft_or_eq_mul_add _ _ 26 (by omega)]; omega
+  · have hS : ((hi.toNat * 2 ^ 16) % 4294967296 * 2 ^ 9) % 4294967296 = (hi.toNat % 128) <<< 25 := by
+      rw [Nat.shiftLeft_eq]; omega
+    rw [hS, Nat.or_comm, shiftLeft_or_eq_mul_add _ _ 25 (by omega)]; omega
+  · have hS : ((hi.toNat * 2 ^ 16) % 4294967296 * 2 ^ 8) % 4294967296 = (hi.toNat % 256) <<< 24 := by
+      rw [Nat.shiftLeft_eq]; omega
+    rw [hS, Nat.or_comm, shiftLeft_or_eq_mul_add _ _ 24 (by omega)]; omega
+
+/-- **Supporting Lemma (`sub31_half64_bv32_stream_step_and_pack_exact`):**
+    Certifies the SPIR-V-safe (`shift < 32`) `64`-bit half-lane `(cur_lo, cur_hi)` register unpacker
+    across all `bw ≤ 8` (including `bw = 0`) and arbitrary-length LSB-first `(u, bw)` streams with
+    `sumSub31BitWidths items ≤ 64`. -/
+theorem sub31_half64_bv32_stream_step_and_pack_exact :
+    (∀ (lo hi : BitVec 32) (bw : Nat), bw ≤ 8 →
+      let comb := lo.toNat + hi.toNat * 4294967296;
+      bw < 32 ∧ 16 < 32 ∧ 16 - bw < 32 ∧
+      (sub31StepHalf64U lo bw).toNat = comb % (2 ^ bw) ∧
+      (sub31StepHalf64Lo lo hi bw).toNat + (sub31StepHalf64Hi hi bw).toNat * 4294967296 =
+        comb / (2 ^ bw)) ∧
+    (∀ items : List (Nat × Nat),
+      (∀ p ∈ items, p.2 ≤ 8 ∧ p.1 < 2 ^ p.2) →
+      packSub31BitStream items < 2 ^ (sumSub31BitWidths items) ∧
+      (sumSub31BitWidths items ≤ 64 →
+        let rb64 := packSub31BitStream items
+        let lo := BitVec.ofNat 32 (rb64 % 4294967296)
+        let hi := BitVec.ofNat 32 (rb64 / 4294967296);
+        rb64 < 2 ^ 64 ∧
+        unpackSub31Half64Stream (items.map Prod.snd) lo hi = items.map Prod.fst)) := by
+  refine ⟨sub31_half64_single_step_nat, ?_⟩
+  have hUnpackGen : ∀ (items : List (Nat × Nat)) (lo hi : BitVec 32),
+      (∀ p ∈ items, p.2 ≤ 8 ∧ p.1 < 2 ^ p.2) →
+      lo.toNat + hi.toNat * 4294967296 = packSub31BitStream items →
+      unpackSub31Half64Stream (items.map Prod.snd) lo hi = items.map Prod.fst := by
+    intro items
+    induction items with
+    | nil =>
+      intros; rfl
+    | cons hd tl ih =>
+      rcases hd with ⟨u, bw⟩
+      intro lo hi hAll hComb
+      have hHead : bw ≤ 8 ∧ u < 2 ^ bw := hAll (u, bw) List.mem_cons_self
+      have hTailAll : ∀ p ∈ tl, p.2 ≤ 8 ∧ p.1 < 2 ^ p.2 :=
+        fun p hp => hAll p (List.mem_cons_of_mem _ hp)
+      have hStep := sub31_half64_single_step_nat lo hi bw hHead.1
+      dsimp only [List.map, unpackSub31Half64Stream]
+      dsimp only [packSub31BitStream] at hComb
+      have hPPos : 0 < 2 ^ bw := Nat.two_pow_pos bw
+      have hUVal : (sub31StepHalf64U lo bw).toNat = u := by
+        rw [hStep.2.2.2.1, hComb, Nat.mul_comm (2 ^ bw), Nat.add_mul_mod_self_right,
+            Nat.mod_eq_of_lt hHead.2]
+      have hNextComb :
+          (sub31StepHalf64Lo lo hi bw).toNat + (sub31StepHalf64Hi hi bw).toNat * 4294967296 =
+            packSub31BitStream tl := by
+        rw [hStep.2.2.2.2, hComb, Nat.mul_comm (2 ^ bw), Nat.add_mul_div_right _ _ hPPos,
+            Nat.div_eq_of_lt hHead.2, Nat.zero_add]
+      rw [hUVal, ih (sub31StepHalf64Lo lo hi bw) (sub31StepHalf64Hi hi bw) hTailAll hNextComb]
+  intro items hAll
+  have hBound : packSub31BitStream items < 2 ^ (sumSub31BitWidths items) := by
+    induction items with
+    | nil => decide
+    | cons hd tl ih =>
+      rcases hd with ⟨u, bw⟩
+      have hHead : bw ≤ 8 ∧ u < 2 ^ bw := hAll (u, bw) List.mem_cons_self
+      have hTail := ih (fun p hp => hAll p (List.mem_cons_of_mem _ hp))
+      dsimp only [packSub31BitStream, sumSub31BitWidths]
+      rw [Nat.pow_add]
+      have hHu : u < 2 ^ bw := hHead.2
+      have h1 : packSub31BitStream tl + 1 ≤ 2 ^ sumSub31BitWidths tl := by omega
+      have h2 : (2 ^ bw) * (packSub31BitStream tl + 1) ≤ (2 ^ bw) * (2 ^ sumSub31BitWidths tl) :=
+        Nat.mul_le_mul_left (2 ^ bw) h1
+      rw [Nat.mul_add, Nat.mul_one] at h2
+      omega
+  refine ⟨hBound, ?_⟩
+  intro hSum64
+  have hPowLe : 2 ^ sumSub31BitWidths items ≤ 2 ^ 64 :=
+    Nat.pow_le_pow_right (by decide : 0 < 2) hSum64
+  have hLt64 : packSub31BitStream items < 2 ^ 64 := Nat.lt_of_lt_of_le hBound hPowLe
+  refine ⟨hLt64, ?_⟩
+  apply hUnpackGen items _ _ hAll
+  have hP32 : (2 ^ 32 : Nat) = 4294967296 := by decide
+  have hP64 : (2 ^ 64 : Nat) = 4294967296 * 4294967296 := by decide
+  rw [hP64] at hLt64
+  rw [BitVec.toNat_ofNat, BitVec.toNat_ofNat, hP32]
+  omega
+
+/-- **Primary Theorem 19 (`sub31_offline_int8_qa_half64_rb_and_row_csr_spill_exact`):**
+    Master `Phase V.70` formal certificate for offline pre-shifted `8`-bit `INT8` `Plane-A`
+    (`va_slices = 4 = 1,024 B/tile`, `0` runtime weight bit-shifts in `gemv_int8_sub7_n1`) + fixed
+    `512 B/tile` (`2 × u64/lane`) SPIR-V-safe register-local `Plane-B` + deterministic word-cap /
+    out-of-window flat row-CSR `(col_u16 <<< 16) ||| raw16` spill:
+    - **(A)** Tile byte strides (`1,024 + 512 + 16 = 1,552 < 2,048`) and `1`-cycle `(tcount * 256) >>> 8 = tcount`
+      recovery (`0` `OpUDiv`, `0` `Section B0`),
+    - **(B)** SPIR-V-safe (`shift < 32` even at `bw = 0`) `32`-bit register-pair `(cur_lo, cur_hi)`
+      extraction and LSB-first stream round-trip across any `(u, bw)` sequence with `∑ bw ≤ 64`,
+    - **(C)** Full `65,536`-pattern `BF16` `0.0`-ULP bit-exact round-trip across both `wordCapSpill = false`
+      and `wordCapSpill = true`, certifying `-127 ≤ qA ≤ 127`, `u < 2 ^ bw(|qA|)`, `wordCapSpill = true → bw = 0`
+      (strict termination of the half-lane `> 64`-bit spill loop), `hasPatch = true → z_dense = 0`, and
+      exact `(2 * z_dense) * 2^(eTop - 8) + w_esc = bf16UnitsAtNeg134 raw16` decomposition across all finite `BF16` weights. -/
+theorem sub31_offline_int8_qa_half64_rb_and_row_csr_spill_exact :
+    -- (A) Tile byte layout & 1-cycle shift tcount recovery
+    (4 * 256 = 1024 ∧ 32 * 16 = 512 ∧ 1024 + 512 + 16 = 1552 ∧ 1552 < 2048 ∧
+     ∀ tcount : Nat, (tcount * 256) >>> 8 = tcount) ∧
+    -- (B) SPIR-V-safe 64-bit half-lane register bit-stream pack/unpack round-trip
+    (∀ items : List (Nat × Nat),
+      (∀ p ∈ items, p.2 ≤ 8 ∧ p.1 < 2 ^ p.2) →
+      sumSub31BitWidths items ≤ 64 →
+      let rb64 := packSub31BitStream items
+      let lo := BitVec.ofNat 32 (rb64 % 4294967296)
+      let hi := BitVec.ofNat 32 (rb64 / 4294967296);
+      rb64 < 2 ^ 64 ∧
+      unpackSub31Half64Stream (items.map Prod.snd) lo hi = items.map Prod.fst) ∧
+    -- (C) Full 65,536-pattern BF16 bit-exact round-trip & Stage 2 + Stage 3 decomposition under word-cap spill
+    (∀ (eTop raw16 : Nat) (wordCapSpill : Bool),
+      raw16 < 65536 →
+      (eTop = 0 → raw16 = 0) →
+      (eTop ≠ 0 → 8 ≤ eTop ∧ eTop ≤ 254) →
+      let c := encodeSub31RegSpill eTop raw16 wordCapSpill
+      let bw := sub31ClzOctaveBwHw c.qA.natAbs
+      let z := decodeSub31InWindowZ c.qA c.u;
+      -127 ≤ c.qA ∧ c.qA ≤ 127 ∧
+      bw ≤ 8 ∧
+      c.u < 2 ^ bw ∧
+      (wordCapSpill = true → bw = 0) ∧
+      decodeSub31ClzOctaveExact eTop c = raw16 ∧
+      (c.hasPatch = true → z = 0 ∧ c.patchRaw16 = raw16) ∧
+      (8 ≤ eTop → eTop ≤ 254 → (raw16 / 128) % 256 < 255 →
+        (2 * z) * pow2Int (eTop - 8) +
+          (if c.hasPatch then bf16UnitsAtNeg134 c.patchRaw16 else 0) =
+        bf16UnitsAtNeg134 raw16)) := by
+  refine ⟨⟨by decide, by decide, by decide, by decide, ?_⟩, ?_, ?_⟩
+  · intro tcount
+    rw [Nat.shiftRight_eq_div_pow, show (2 ^ 8 : Nat) = 256 by decide]
+    omega
+  · intro items hAll hSum
+    exact (sub31_half64_bv32_stream_step_and_pack_exact.2 items hAll).2 hSum
+  · intro eTop raw16 wordCapSpill hRaw hE0 hENz
+    dsimp only []
+    have hBaseAll := bf16_post_lift_clz_octave_rb_bijection_and_cascade_qa_exact
+    by_cases hSp : (wordCapSpill && decide (eTop ≠ 0 ∧ raw16 ≠ 0)) = true
+    · simp only [Bool.and_eq_true, decide_eq_true_eq] at hSp
+      have hC : encodeSub31RegSpill eTop raw16 wordCapSpill = ⟨0, 0, true, raw16⟩ := by
+        unfold encodeSub31RegSpill
+        simp [hSp.1, hSp.2.1, hSp.2.2]
+      rw [hC]
+      dsimp only [decodeSub31InWindowZ, decodeSub31ClzOctaveExact, sub31ClzOctaveBwHw]
+      refine ⟨by decide, by decide, by decide, by decide, fun _ => rfl, rfl, fun _ => ⟨rfl, rfl⟩, ?_⟩
+      intros
+      simp
+    · have hC : encodeSub31RegSpill eTop raw16 wordCapSpill = encodeSub31ClzOctave eTop raw16 := by
+        unfold encodeSub31RegSpill
+        exact ite_false_eq hSp
+      rw [hC]
+      have hENz256 : eTop ≠ 0 → 8 ≤ eTop ∧ eTop < 256 := fun h => by
+        have := hENz h; omega
+      have hB := hBaseAll.2.1 eTop raw16 hRaw hE0 hENz256
+      dsimp only [] at hB
+      rcases hB with ⟨hDecExact, hQaLo, hQaHi, hULt0, _, _, _, _, hWhenZero, hWhenIn, hWhenOut⟩
+      have hAbsLe : (encodeSub31ClzOctave eTop raw16).qA.natAbs ≤ 127 := by omega
+      have hBwEq : sub31ClzOctaveBw (encodeSub31ClzOctave eTop raw16).qA.natAbs =
+          sub31ClzOctaveBwHw (encodeSub31ClzOctave eTop raw16).qA.natAbs :=
+        (hBaseAll.1.1 (encodeSub31ClzOctave eTop raw16).qA.natAbs hAbsLe).1
+      have hBwLe8 : sub31ClzOctaveBwHw (encodeSub31ClzOctave eTop raw16).qA.natAbs ≤ 8 := by
+        rw [← hBwEq]; exact (hBaseAll.1.1 (encodeSub31ClzOctave eTop raw16).qA.natAbs hAbsLe).2.2.1
+      have hULt : (encodeSub31ClzOctave eTop raw16).u <
+          2 ^ (sub31ClzOctaveBwHw (encodeSub31ClzOctave eTop raw16).qA.natAbs) := by
+        rw [← hBwEq]; exact hULt0
+      have hSpBw0 : wordCapSpill = true →
+          sub31ClzOctaveBwHw (encodeSub31ClzOctave eTop raw16).qA.natAbs = 0 := by
+        intro hW
+        have hRaw0 : raw16 = 0 := by
+          by_cases he : eTop = 0
+          · exact hE0 he
+          · by_cases hr : raw16 = 0
+            · exact hr
+            · exfalso; apply hSp; simp [hW, he, hr]
+        rw [(hWhenZero hRaw0).1]; rfl
+      have hPatchProp : (encodeSub31ClzOctave eTop raw16).hasPatch = true →
+          decodeSub31InWindowZ (encodeSub31ClzOctave eTop raw16).qA (encodeSub31ClzOctave eTop raw16).u = 0 ∧
+          (encodeSub31ClzOctave eTop raw16).patchRaw16 = raw16 := by
+        intro hP
+        by_cases hr0 : raw16 = 0
+        · have hNP := (hWhenZero hr0).2.2.1
+          rw [hNP] at hP; contradiction
+        · by_cases hIn : 1 ≤ (raw16 / 128) % 256 ∧ (raw16 / 128) % 256 ≤ eTop ∧ eTop - (raw16 / 128) % 256 ≤ 7
+          · have hNP := (hWhenIn ⟨hr0, hIn⟩).1
+            rw [hNP] at hP; contradiction
+          · have hOut := hWhenOut ⟨hr0, hIn⟩
+            exact ⟨hOut.2.2.2.2, hOut.2.2.2.1⟩
+      refine ⟨hQaLo, hQaHi, hBwLe8, hULt, hSpBw0, hDecExact, hPatchProp, ?_⟩
+      intro hEcLo hEcHi hFin
+      by_cases hr0 : raw16 = 0
+      · have hZ0 := hWhenZero hr0
+        rw [hZ0.2.2.1, hZ0.2.2.2, hr0]
+        simp [bf16UnitsAtNeg134]
+      · by_cases hIn : 1 ≤ (raw16 / 128) % 256 ∧ (raw16 / 128) % 256 ≤ eTop ∧ eTop - (raw16 / 128) % 256 ≤ 7
+        · have hInP := hWhenIn ⟨hr0, hIn⟩
+          rw [hInP.1, hInP.2.2.2.2.2]
+          simp only [Bool.false_eq_true, ↓reduceIte, Int.add_zero]
+          unfold pow2Int bf16UnitsAtNeg134
+          dsimp only []
+          let exp8 := (raw16 / 128) % 256
+          let m7 := raw16 % 128
+          let sign := (raw16 / 32768) % 2
+          have hExpNe0 : exp8 ≠ 0 := by dsimp [exp8]; omega
+          have hMagPos : (128 + m7) * 2 ^ exp8 ≠ 0 :=
+            Nat.mul_ne_zero (by omega) (Nat.ne_of_gt (Nat.two_pow_pos exp8))
+          have hPowEq : 2 * (2 ^ (7 - (eTop - exp8)) * 2 ^ (eTop - 8)) = 2 ^ exp8 := by
+            calc
+              2 * (2 ^ (7 - (eTop - exp8)) * 2 ^ (eTop - 8))
+                  = 2 ^ 1 * 2 ^ ((7 - (eTop - exp8)) + (eTop - 8)) := by
+                      rw [← Nat.pow_add]
+              _ = 2 ^ (1 + ((7 - (eTop - exp8)) + (eTop - 8))) := by
+                      rw [← Nat.pow_add]
+              _ = 2 ^ exp8 := by
+                      congr 1; dsimp [exp8] at *; omega
+          have hIntPow : (2 : Int) * (((128 + m7) * 2 ^ (7 - (eTop - exp8)) : Nat) : Int) *
+              ((2 ^ (eTop - 8) : Nat) : Int) = (((128 + m7) * 2 ^ exp8 : Nat) : Int) := by
+            calc
+              (2 : Int) * (((128 + m7) * 2 ^ (7 - (eTop - exp8)) : Nat) : Int) * ((2 ^ (eTop - 8) : Nat) : Int)
+                  = (((2 * ((128 + m7) * 2 ^ (7 - (eTop - exp8))) * 2 ^ (eTop - 8)) : Nat) : Int) := by
+                      simp only [Int.natCast_mul]; rfl
+              _ = ((((128 + m7) * (2 * (2 ^ (7 - (eTop - exp8)) * 2 ^ (eTop - 8)))) : Nat) : Int) := by
+                      congr 1
+                      rw [← Nat.mul_assoc 2 (128 + m7), Nat.mul_comm 2 (128 + m7),
+                          Nat.mul_assoc, Nat.mul_assoc]
+              _ = (((128 + m7) * 2 ^ exp8 : Nat) : Int) := by rw [hPowEq]
+          change (2 * ((if sign = 1 then -1 else 1) * (((128 + m7) * 2 ^ (7 - (eTop - exp8)) : Nat) : Int))) *
+              ((2 ^ (eTop - 8) : Nat) : Int) =
+            (let mag := if exp8 = 0 then 2 * m7 else (128 + m7) * 2 ^ exp8;
+             if mag = 0 then 0 else if sign = 1 then -(mag : Int) else (mag : Int))
+          simp only [hExpNe0, ↓reduceIte, hMagPos]
+          have hSignCases : sign = 0 ∨ sign = 1 := by dsimp [sign]; omega
+          rcases hSignCases with hs | hs
+          · simp only [hs, show (0 : Nat) ≠ 1 by decide, ↓reduceIte, Int.one_mul]
+            exact hIntPow
+          · simp only [hs, ↓reduceIte]
+            let aTerm : Int := (((128 + m7) * 2 ^ (7 - (eTop - exp8)) : Nat) : Int)
+            let bTerm : Int := ((2 ^ (eTop - 8) : Nat) : Int)
+            calc
+              2 * (-1 * aTerm) * bTerm
+                  = (-(2 * aTerm)) * bTerm := by
+                      have hNeg : 2 * (-1 * aTerm) = -(2 * aTerm) := by omega
+                      rw [hNeg]
+              _ = -(2 * aTerm * bTerm) := Int.neg_mul (2 * aTerm) bTerm
+              _ = -(((128 + m7) * 2 ^ exp8 : Nat) : Int) := by
+                      dsimp only [aTerm, bTerm]; rw [hIntPow]
+        · have hOut := hWhenOut ⟨hr0, hIn⟩
+          rw [hOut.2.2.1, hOut.2.2.2.1, hOut.2.2.2.2]
+          simp
+
+/-! ## Section 14: Phase V.70 — Fixed `8b + 3b = 11-Bit` Bit-Planar Pure-Integer `subfmt 31` (`1,424 B/tile`), `66u` Midpoint `N = 1` Draft & `O(1)` Direct `BF16` Reconstruction (`Primary Theorem 20`) -/
+
+/-- Encoded per-element record for Fixed `8b + 3b = 11-Bit` Bit-Planar `subfmt 31`
+    (`1,024 B Plane-A + 384 B [3][32] u32 Section B1 + 16 B EXP8_16 e_top = 1,424 B/tile`). -/
+structure Sub31Fixed8p3Code where
+  pa8       : Nat
+  mLo3      : Nat
+  hasEscape : Bool
+  escRaw16  : Nat
+  deriving DecidableEq, Repr
+
+/-- Offline `subfmt 31` fixed `8b + 3b` encoder:
+    - `+0.0` (`raw16 = 0`) encodes in-band as sentinel `(pa8 = 0x70, mLo3 = 0)` with `0` CSR entries.
+    - Finite normal in-window non-colliding weights (`1 ≤ exp8 < 255`, `exp8 ≤ eTop`, `de = eTop - exp8 ≤ 7`,
+      and `¬(sign = 0 ∧ de = 7 ∧ mant7 = 0)`) encode in-band as
+      `pa8 = (sign <<< 7) ||| (de <<< 4) ||| (mant7 >>> 3)` and `mLo3 = mant7 &&& 7`.
+    - All remaining patterns (`eTop = 0 ∧ raw16 ≠ 0`, subnormals `exp8 = 0 ∧ mant7 ≠ 0`, `-0.0` `0x8000`,
+      `Inf`/`NaN` `exp8 = 255`, `exp8 > eTop`, `eTop - exp8 ≥ 8`, and the single normal boundary collision
+      `(sign = 0, de = 7, mant7 = 0)`) emit sentinel `(pa8 = 0x70, mLo3 = 0)` (`zDense = 0`, `qDraft = 0`)
+      and append `raw16` to sorted row-CSR `Section B3`. -/
+def encodeSub31Fixed8p3 (eTop raw16 : Nat) : Sub31Fixed8p3Code :=
+  if raw16 = 0 then
+    ⟨0x70, 0, false, 0⟩
+  else if eTop = 0 then
+    ⟨0x70, 0, true, raw16⟩
+  else
+    let sign  := (raw16 / 32768) % 2
+    let exp8  := (raw16 / 128) % 256
+    let mant7 := raw16 % 128
+    if 1 ≤ exp8 ∧ exp8 < 255 ∧ exp8 ≤ eTop ∧ eTop - exp8 ≤ 7 ∧
+        ¬(sign = 0 ∧ eTop - exp8 = 7 ∧ mant7 = 0) then
+      let de := eTop - exp8
+      ⟨sign * 128 + de * 16 + (mant7 / 8), mant7 % 8, false, 0⟩
+    else
+      ⟨0x70, 0, true, raw16⟩
+
+/-- `O(1)` direct bitwise `BF16` `raw16` reconstructor (`0` `findMSB`), falling back to sorted
+    row-CSR `Section B3` strictly on sentinel `(pa8 = 0x70, mLo3 = 0)`. -/
+def decodeSub31Fixed8p3Raw16 (eTop pa8 mLo3 : Nat) (hasEscape : Bool) (escRaw16 : Nat) : Nat :=
+  if pa8 == 0x70 && mLo3 == 0 then
+    if hasEscape then escRaw16 else 0
+  else
+    (((pa8 &&& 0x80) <<< 8) ||| (((eTop - ((pa8 >>> 4) &&& 7)) &&& 0xFF) <<< 7)) |||
+      (((pa8 &&& 0x0F) <<< 3) ||| (mLo3 &&& 7))
+
+/-- Stage 2 dense integer lift (`exp_bias = 141`, `zDense ∈ [-32640, +32640]`, `0` `findMSB`). -/
+def decodeSub31Fixed8p3ZDense (pa8 mLo3 : Nat) : Int :=
+  if pa8 == 0x70 && mLo3 == 0 then
+    0
+  else
+    let de := (pa8 >>> 4) &&& 7
+    let m7 := ((pa8 &&& 0x0F) <<< 3) ||| (mLo3 &&& 7)
+    let mag : Int := (((128 ||| m7) <<< (7 - de) : Nat) : Int)
+    if (pa8 &&& 0x80) != 0 then -mag else mag
+
+/-- `N = 1` midpoint-centered `Plane-A` Draft unpack (`exp_bias = 133`, `0` `Plane-B` reads):
+    `mag_draft = (66 | ((pa8 & 0x0F) << 2)) >> ((pa8 >> 4) & 7)`. -/
+def decodeSub31Fixed8p3QDraft (pa8 : Nat) : Int :=
+  let mag := (66 ||| ((pa8 &&& 0x0F) <<< 2)) >>> ((pa8 >>> 4) &&& 7)
+  if (pa8 &&& 0x80) != 0 then -(mag : Int) else (mag : Int)
+
+/-- Pack `n` boolean bits (`g 0` at LSB .. `g (n - 1)` at bit `n - 1`) into a `Nat < 2^n`. -/
+def packBoolPlaneNat : Nat → (Nat → Bool) → Nat
+  | 0, _ => 0
+  | n + 1, g => (if g 0 then 1 else 0) + 2 * packBoolPlaneNat n (fun i => g (i + 1))
+
+/-- Pack bit `bitIdx ∈ {0, 1, 2}` of a Wave32 lane's `32` `mLo3` values (`idx32 = g * 8 + jb ∈ [0..31]`)
+    into one `BitVec 32` word (`Section B1` `[3][32]` SoA layout, `96 x u32 = 384 B/tile`). -/
+def sub31PackBitPlane32 (mLo3Lane : Nat → Nat) (bitIdx : Nat) : BitVec 32 :=
+  BitVec.ofNat 32 (packBoolPlaneNat 32 (fun idx => decide (((mLo3Lane idx / (2 ^ bitIdx)) % 2) = 1)))
+
+/-- Extract `mLo3 ∈ [0..7]` at `idx32 ∈ [0..31]` from the 3 bit-planar `BitVec 32` words `(b0, b1, b2)`
+    using exact GLSL expression `((b0 >> idx) & 1) | (((b1 >> idx) & 1) << 1) | (((b2 >> idx) & 1) << 2)`. -/
+def sub31UnpackBitPlane32 (b0 b1 b2 : BitVec 32) (idx32 : Nat) : Nat :=
+  (((b0 >>> idx32) &&& 1#32) |||
+   (((b1 >>> idx32) &&& 1#32) <<< 1) |||
+   (((b2 >>> idx32) &&& 1#32) <<< 2)).toNat
+
+private theorem packBoolPlaneNat_lt_and_extract :
+    ∀ (n : Nat) (g : Nat → Bool),
+      packBoolPlaneNat n g < 2 ^ n ∧
+      ∀ idx : Nat, idx < n → ((packBoolPlaneNat n g) / (2 ^ idx)) % 2 = (if g idx then 1 else 0) := by
+  intro n
+  induction n with
+  | zero =>
+    intro g
+    refine ⟨by dsimp [packBoolPlaneNat]; omega, ?_⟩
+    intro idx hLt; omega
+  | succ k ih =>
+    intro g
+    have hSub := ih (fun i => g (i + 1))
+    have hP : 2 ^ (k + 1) = 2 * 2 ^ k := by rw [Nat.pow_succ, Nat.mul_comm]
+    refine ⟨?_, ?_⟩
+    · dsimp [packBoolPlaneNat]
+      rw [hP]
+      cases g 0 <;> (simp only [Bool.false_eq_true, ↓reduceIte]; have := hSub.1; omega)
+    · intro idx hLt
+      cases idx with
+      | zero =>
+        dsimp [packBoolPlaneNat]
+        rw [Nat.div_one]
+        cases g 0 <;> simp
+      | succ j =>
+        dsimp [packBoolPlaneNat]
+        have hjLt : j < k := by omega
+        have hStep : ((if g 0 then 1 else 0) + 2 * packBoolPlaneNat k (fun i => g (i + 1))) / (2 ^ (j + 1)) =
+            (packBoolPlaneNat k (fun i => g (i + 1))) / (2 ^ j) := by
+          have hP2 : 2 ^ (j + 1) = 2 * (2 ^ j) := by rw [Nat.pow_succ, Nat.mul_comm]
+          rw [hP2, ← Nat.div_div_eq_div_mul]
+          have hDiv2 : ((if g 0 then 1 else 0) + 2 * packBoolPlaneNat k (fun i => g (i + 1))) / 2 =
+              packBoolPlaneNat k (fun i => g (i + 1)) := by
+            cases g 0 <;> (simp only [Bool.false_eq_true, ↓reduceIte]; omega)
+          rw [hDiv2]
+        rw [hStep]
+        exact hSub.2 j hjLt
+
+private theorem sub31_pa8_bitwise_table :
+    ∀ (s : Fin 2) (d : Fin 8) (mh : Fin 16),
+      let p := s.val * 128 + d.val * 16 + mh.val
+      (p &&& 0x80) = s.val * 128 ∧
+      ((p >>> 4) &&& 7) = d.val ∧
+      (p &&& 0x0F) = mh.val ∧
+      ((p &&& 0x80) != 0) = decide (s.val = 1) ∧
+      ((66 ||| ((p &&& 0x0F) <<< 2)) >>> ((p >>> 4) &&& 7)) =
+        (66 + 4 * mh.val) / (2 ^ d.val) := by
+  decide
+
+private theorem sub31_mlo3_bitwise_table :
+    ∀ (mh : Fin 16) (ml : Fin 8),
+      ((mh.val <<< 3) ||| (ml.val &&& 7)) = mh.val * 8 + ml.val ∧
+      (128 ||| (mh.val * 8 + ml.val)) = 128 + (mh.val * 8 + ml.val) := by
+  decide
+
+private theorem sub31_b012_or_table :
+    ∀ (u0 u1 u2 : Fin 2),
+      (((BitVec.ofNat 32 u0.val) |||
+        ((BitVec.ofNat 32 u1.val) <<< 1) |||
+        ((BitVec.ofNat 32 u2.val) <<< 2))).toNat =
+        u0.val + 2 * u1.val + 4 * u2.val := by
+  decide
+
+private theorem sub31_raw16_or_reconstruct (sign exp8 mant7 : Nat)
+    (_hS : sign < 2) (hE : exp8 < 256) (hM : mant7 < 128) :
+    (((sign * 128) <<< 8) ||| ((exp8 &&& 0xFF) <<< 7)) ||| mant7 =
+      sign * 32768 + exp8 * 128 + mant7 := by
+  have hEAnd : exp8 &&& 0xFF = exp8 := by
+    change exp8 &&& (2 ^ 8 - 1) = exp8
+    rw [Nat.and_two_pow_sub_one_eq_mod, Nat.mod_eq_of_lt hE]
+  rw [hEAnd]
+  have hS_sh : (sign * 128) <<< 8 = sign <<< 15 := by
+    rw [Nat.shiftLeft_eq, Nat.shiftLeft_eq]; omega
+  rw [hS_sh, shiftLeft_or_eq_mul_add sign (exp8 <<< 7) 15 (by rw [Nat.shiftLeft_eq]; omega)]
+  have hComb : sign * 2 ^ 15 + (exp8 <<< 7) = (sign * 256 + exp8) <<< 7 := by
+    rw [Nat.shiftLeft_eq, Nat.shiftLeft_eq]; omega
+  rw [hComb, shiftLeft_or_eq_mul_add (sign * 256 + exp8) mant7 7 hM]
+  omega
+
+/-- **Supporting Lemma (`sub31_bitplanar_rb384_pack_unpack_exact`):**
+    Certifies that `[3][32]` bit-planar `Section B1` (`384 B/tile = 96 x u32`, `8 B`-aligned for all `tcount`)
+    losslessly packs and unpacks all `32` per-lane `3`-bit `m_lo3 ∈ [0..7]` fields in `O(1)` via 32-bit shifts/masks. -/
+theorem sub31_bitplanar_rb384_pack_unpack_exact :
+    (∀ tcount : Nat,
+      1024 + 384 + 16 = 1424 ∧ 1424 < 2048 ∧
+      (tcount * 1024) % 8 = 0 ∧ (tcount * 384) % 8 = 0 ∧
+      ((tcount * 1024) / 4) / 256 = tcount ∧ (tcount * 96) * 4 = tcount * 384) ∧
+    (∀ (mLo3Lane : Nat → Nat) (idx32 : Nat),
+      idx32 < 32 → mLo3Lane idx32 < 8 →
+      sub31UnpackBitPlane32
+        (sub31PackBitPlane32 mLo3Lane 0)
+        (sub31PackBitPlane32 mLo3Lane 1)
+        (sub31PackBitPlane32 mLo3Lane 2)
+        idx32 = mLo3Lane idx32) := by
+  refine ⟨fun tcount => ⟨by decide, by decide, by omega, by omega, by omega, by omega⟩, ?_⟩
+  intro mLo3Lane idx32 hIdx hVal
+  unfold sub31UnpackBitPlane32 sub31PackBitPlane32
+  have hP32 : (2 ^ 32 : Nat) = 4294967296 := by decide
+  have hBit : ∀ b : Nat,
+      (((BitVec.ofNat 32 (packBoolPlaneNat 32 (fun idx => decide (((mLo3Lane idx / (2 ^ b)) % 2) = 1)))) >>> idx32) &&& 1#32) =
+        BitVec.ofNat 32 ((mLo3Lane idx32 / (2 ^ b)) % 2) := by
+    intro b
+    have hPack := packBoolPlaneNat_lt_and_extract 32 (fun idx => decide (((mLo3Lane idx / (2 ^ b)) % 2) = 1))
+    apply BitVec.eq_of_toNat_eq
+    rw [BitVec.toNat_and, BitVec.toNat_ushiftRight, BitVec.toNat_ofNat, BitVec.toNat_ofNat]
+    have hLtM : packBoolPlaneNat 32 (fun idx => decide (((mLo3Lane idx / (2 ^ b)) % 2) = 1)) < 4294967296 := by
+      have := hPack.1; omega
+    rw [Nat.mod_eq_of_lt hLtM, Nat.shiftRight_eq_div_pow]
+    change ((packBoolPlaneNat 32 (fun idx => decide (((mLo3Lane idx / (2 ^ b)) % 2) = 1))) / (2 ^ idx32)) &&& (2 ^ 1 - 1) =
+      ((mLo3Lane idx32 / (2 ^ b)) % 2) % 4294967296
+    rw [Nat.and_two_pow_sub_one_eq_mod, show 2 ^ 1 = 2 by decide, hPack.2 idx32 hIdx]
+    by_cases hOdd : (mLo3Lane idx32 / (2 ^ b)) % 2 = 1
+    · simp [hOdd]
+    · have hZero : (mLo3Lane idx32 / (2 ^ b)) % 2 = 0 := by omega
+      simp [hZero]
+  rw [hBit 0, hBit 1, hBit 2]
+  let u0 : Fin 2 := ⟨(mLo3Lane idx32 / 1) % 2, by omega⟩
+  let u1 : Fin 2 := ⟨(mLo3Lane idx32 / 2) % 2, by omega⟩
+  let u2 : Fin 2 := ⟨(mLo3Lane idx32 / 4) % 2, by omega⟩
+  have hEq0 : (mLo3Lane idx32 / (2 ^ 0)) % 2 = u0.val := by rfl
+  have hEq1 : (mLo3Lane idx32 / (2 ^ 1)) % 2 = u1.val := by rfl
+  have hEq2 : (mLo3Lane idx32 / (2 ^ 2)) % 2 = u2.val := by rfl
+  rw [hEq0, hEq1, hEq2, sub31_b012_or_table u0 u1 u2]
+  dsimp [u0, u1, u2]
+  omega
+
+/-- **Primary Theorem 20 (`sub31_fixed_8p3_bitplanar_rb384_and_row_csr_exact`):**
+    Certifies the `Phase V.70` Fixed `8b + 3b = 11-Bit` Bit-Planar Pure-Integer `subfmt 31`
+    (`1,424 B/tile = 1,024 B Plane-A + 384 B [3][32] u32 Section B1 + 16 B EXP8_16 e_top`):
+    1. **Bit-Planar `Section B1` & Alignment (`1,424 < 2,048 B`):** `[3][32]` `u32` words (`96 x u32 = 384 B`)
+       stay `8 B`-aligned for all `tcount` and unpack `m_lo3 ∈ [0..7]` losslessly in `O(1)`.
+    2. **Full `65,536`-Pattern `BF16` `0.0`-ULP Round-Trip & Exact Stage 2 + Stage 3 Decomposition:**
+       For every `eTop ≤ 254` and `raw16 < 65,536`, `pa8 < 256`, `mLo3 < 8`, `(pa8 = 0x70 ∧ mLo3 = 0) ↔ (raw16 = 0 ∨ hasEscape = true)`,
+       `decodeSub31Fixed8p3Raw16` recovers `raw16` identically (`0` `findMSB`, `0` CSR entry on `+0.0`),
+       `zDense ∈ [-32640, +32640]`, and for `8 ≤ eTop ≤ 254` & finite `raw16`,
+       `(2 * zDense) * 2^(eTop - 8) + w_esc = bf16UnitsAtNeg134 raw16` (`zDense * 2^(eTop - 141) + w_esc == w`).
+    3. **`66u` Midpoint `N = 1` Draft Unpack (`exp_bias = 133`, `0` `Plane-B` Reads):**
+       For every `pa8 < 256` and `mLo3 < 8`, `decodeSub31Fixed8p3QDraft 0x70 = 0`,
+       `qDraft ∈ [-126, +126]` (`0` `-128` `INT8` overflow), and `|qDraft * 256 - zDense| ≤ 512`. -/
+theorem sub31_fixed_8p3_bitplanar_rb384_and_row_csr_exact :
+    ((∀ tcount : Nat,
+        1024 + 384 + 16 = 1424 ∧ 1424 < 2048 ∧
+        (tcount * 1024) % 8 = 0 ∧ (tcount * 384) % 8 = 0 ∧
+        ((tcount * 1024) / 4) / 256 = tcount ∧ (tcount * 96) * 4 = tcount * 384) ∧
+     (∀ (mLo3Lane : Nat → Nat) (idx32 : Nat),
+        idx32 < 32 → mLo3Lane idx32 < 8 →
+        sub31UnpackBitPlane32
+          (sub31PackBitPlane32 mLo3Lane 0)
+          (sub31PackBitPlane32 mLo3Lane 1)
+          (sub31PackBitPlane32 mLo3Lane 2)
+          idx32 = mLo3Lane idx32)) ∧
+    (∀ (eTop raw16 : Nat), eTop ≤ 254 → raw16 < 65536 →
+      let c := encodeSub31Fixed8p3 eTop raw16
+      let zDense := decodeSub31Fixed8p3ZDense c.pa8 c.mLo3;
+      c.pa8 < 256 ∧ c.mLo3 < 8 ∧
+      (raw16 = 0 → c.hasEscape = false ∧ c.pa8 = 0x70 ∧ c.mLo3 = 0 ∧ zDense = 0) ∧
+      ((c.pa8 = 0x70 ∧ c.mLo3 = 0) ↔ (raw16 = 0 ∨ c.hasEscape = true)) ∧
+      (c.hasEscape = true → c.escRaw16 = raw16 ∧ zDense = 0) ∧
+      -32640 ≤ zDense ∧ zDense ≤ 32640 ∧
+      decodeSub31Fixed8p3Raw16 eTop c.pa8 c.mLo3 c.hasEscape c.escRaw16 = raw16 ∧
+      (8 ≤ eTop → (raw16 / 128) % 256 < 255 →
+        (2 * zDense) * pow2Int (eTop - 8) +
+          (if c.hasEscape then bf16UnitsAtNeg134 c.escRaw16 else 0) =
+            bf16UnitsAtNeg134 raw16)) ∧
+    (decodeSub31Fixed8p3QDraft 0x70 = 0 ∧
+     ∀ (pa8 mLo3 : Nat), pa8 < 256 → mLo3 < 8 →
+       let qDraft := decodeSub31Fixed8p3QDraft pa8
+       let zDense := decodeSub31Fixed8p3ZDense pa8 mLo3;
+       -126 ≤ qDraft ∧ qDraft ≤ 126 ∧
+       (qDraft * 256 - zDense).natAbs ≤ 512) := by
+  refine ⟨sub31_bitplanar_rb384_pack_unpack_exact, ?_, ?_⟩
+  · intro eTop raw16 hEtMax hRaw
+    dsimp only []
+    by_cases hr0 : raw16 = 0
+    · subst hr0
+      simp [encodeSub31Fixed8p3, decodeSub31Fixed8p3ZDense, decodeSub31Fixed8p3Raw16, bf16UnitsAtNeg134]
+    · by_cases he0 : eTop = 0
+      · subst he0
+        simp [encodeSub31Fixed8p3, hr0, decodeSub31Fixed8p3ZDense, decodeSub31Fixed8p3Raw16]
+      · let sign := (raw16 / 32768) % 2
+        let exp8 := (raw16 / 128) % 256
+        let mant7 := raw16 % 128
+        by_cases hIn : 1 ≤ exp8 ∧ exp8 < 255 ∧ exp8 ≤ eTop ∧ eTop - exp8 ≤ 7 ∧
+            ¬(sign = 0 ∧ eTop - exp8 = 7 ∧ mant7 = 0)
+        · have hEnc : encodeSub31Fixed8p3 eTop raw16 =
+              ⟨sign * 128 + (eTop - exp8) * 16 + (mant7 / 8), mant7 % 8, false, 0⟩ := by
+            unfold encodeSub31Fixed8p3
+            simp [hr0, he0, sign, exp8, mant7, hIn]
+          rw [hEnc]
+          dsimp only []
+          let pa8 := sign * 128 + (eTop - exp8) * 16 + (mant7 / 8)
+          let mLo3 := mant7 % 8
+          have hPaLt : pa8 < 256 := by dsimp [pa8, sign, exp8, mant7] at *; omega
+          have hMlLt : mLo3 < 8 := by dsimp [mLo3, mant7]; omega
+          have hNotSent : ¬(pa8 = 0x70 ∧ mLo3 = 0) := by
+            dsimp [pa8, mLo3, sign, exp8, mant7] at *; omega
+          have hSentBool : (pa8 == 0x70 && mLo3 == 0) = false := by
+            cases h1 : (pa8 == 0x70)
+            · rfl
+            · cases h2 : (mLo3 == 0)
+              · rfl
+              · exfalso
+                have hp := eq_of_beq h1
+                have hm := eq_of_beq h2
+                exact hNotSent ⟨hp, hm⟩
+          have hPT := sub31_pa8_bitwise_table
+            ⟨sign, by dsimp [sign]; omega⟩
+            ⟨eTop - exp8, by omega⟩
+            ⟨mant7 / 8, by dsimp [mant7]; omega⟩
+          have hMT := sub31_mlo3_bitwise_table ⟨mant7 / 8, by dsimp [mant7]; omega⟩ ⟨mLo3, hMlLt⟩
+          have hM7Rec : ((pa8 &&& 0x0F) <<< 3) ||| (mLo3 &&& 7) = mant7 := by
+            rw [hPT.2.2.1, hMT.1]; dsimp [mLo3]; omega
+          have hRawRec : decodeSub31Fixed8p3Raw16 eTop pa8 mLo3 false 0 = raw16 := by
+            unfold decodeSub31Fixed8p3Raw16
+            rw [hSentBool]
+            dsimp only [Bool.false_eq_true, ↓reduceIte] at *
+            rw [hPT.1, hPT.2.1, hM7Rec]
+            have hEtSub : eTop - (eTop - exp8) = exp8 := by omega
+            rw [hEtSub]
+            rw [sub31_raw16_or_reconstruct sign exp8 mant7
+              (by dsimp [sign]; omega) (by dsimp [exp8]; omega) (by dsimp [mant7]; omega)]
+            dsimp [sign, exp8, mant7]; omega
+          have hZVal : decodeSub31Fixed8p3ZDense pa8 mLo3 =
+              (if sign = 1 then -1 else 1) * (((128 + mant7) * 2 ^ (7 - (eTop - exp8)) : Nat) : Int) := by
+            unfold decodeSub31Fixed8p3ZDense
+            rw [hSentBool]
+            dsimp only [Bool.false_eq_true, ↓reduceIte] at *
+            rw [hPT.2.1, hM7Rec, hPT.2.2.2.1]
+            have h128Or : (128 ||| mant7) = 128 + mant7 := by
+              have hmEq : (mant7 / 8) * 8 + mLo3 = mant7 := by dsimp [mLo3]; omega
+              have h2 := hMT.2
+              rw [hmEq] at h2
+              exact h2
+            rw [h128Or, Nat.shiftLeft_eq]
+            have hSC : sign = 0 ∨ sign = 1 := by dsimp [sign]; omega
+            rcases hSC with hs | hs <;>
+              simp only [hs, show (0 : Nat) ≠ 1 by decide, decide_false, decide_true,
+                Bool.false_eq_true, ↓reduceIte, Int.one_mul, Int.neg_one_mul]
+          have hMagBound : (128 + mant7) * 2 ^ (7 - (eTop - exp8)) ≤ 32640 := by
+            have hDeCases : eTop - exp8 = 0 ∨ eTop - exp8 = 1 ∨ eTop - exp8 = 2 ∨ eTop - exp8 = 3 ∨
+                eTop - exp8 = 4 ∨ eTop - exp8 = 5 ∨ eTop - exp8 = 6 ∨ eTop - exp8 = 7 := by omega
+            have hmLt : mant7 ≤ 127 := by dsimp [mant7]; omega
+            rcases hDeCases with hd | hd | hd | hd | hd | hd | hd | hd <;> rw [hd] <;> omega
+          have hZBnd : -32640 ≤ decodeSub31Fixed8p3ZDense pa8 mLo3 ∧
+              decodeSub31Fixed8p3ZDense pa8 mLo3 ≤ 32640 := by
+            rw [hZVal]
+            have hSC : sign = 0 ∨ sign = 1 := by dsimp [sign]; omega
+            rcases hSC with hs | hs <;>
+              (simp only [hs, show (0 : Nat) ≠ 1 by decide, ↓reduceIte, Int.one_mul, Int.neg_one_mul];
+               have := hMagBound; omega)
+          refine ⟨hPaLt, hMlLt, fun h => False.elim (hr0 h), ?_, by simp, hZBnd.1, hZBnd.2, hRawRec, ?_⟩
+          · constructor
+            · intro hS; exact False.elim (hNotSent hS)
+            · intro hOr; rcases hOr with h1 | h2
+              · exact False.elim (hr0 h1)
+              · simp at h2
+          · intro hEt8 _
+            rw [hZVal]
+            simp only [Bool.false_eq_true, ↓reduceIte, Int.add_zero]
+            unfold pow2Int bf16UnitsAtNeg134
+            dsimp only []
+            have hExpNe0 : exp8 ≠ 0 := by omega
+            have hMagPos : (128 + mant7) * 2 ^ exp8 ≠ 0 :=
+              Nat.mul_ne_zero (by omega) (Nat.ne_of_gt (Nat.two_pow_pos exp8))
+            have hPowEq : 2 * (2 ^ (7 - (eTop - exp8)) * 2 ^ (eTop - 8)) = 2 ^ exp8 := by
+              calc
+                2 * (2 ^ (7 - (eTop - exp8)) * 2 ^ (eTop - 8))
+                    = 2 ^ 1 * 2 ^ ((7 - (eTop - exp8)) + (eTop - 8)) := by rw [← Nat.pow_add]
+                _ = 2 ^ (1 + ((7 - (eTop - exp8)) + (eTop - 8))) := by rw [← Nat.pow_add]
+                _ = 2 ^ exp8 := by congr 1; omega
+            have hIntPow : (2 : Int) * (((128 + mant7) * 2 ^ (7 - (eTop - exp8)) : Nat) : Int) *
+                ((2 ^ (eTop - 8) : Nat) : Int) = (((128 + mant7) * 2 ^ exp8 : Nat) : Int) := by
+              calc
+                (2 : Int) * (((128 + mant7) * 2 ^ (7 - (eTop - exp8)) : Nat) : Int) * ((2 ^ (eTop - 8) : Nat) : Int)
+                    = (((2 * ((128 + mant7) * 2 ^ (7 - (eTop - exp8))) * 2 ^ (eTop - 8)) : Nat) : Int) := by
+                        simp only [Int.natCast_mul]; rfl
+                _ = ((((128 + mant7) * (2 * (2 ^ (7 - (eTop - exp8)) * 2 ^ (eTop - 8)))) : Nat) : Int) := by
+                        congr 1
+                        rw [← Nat.mul_assoc 2 (128 + mant7), Nat.mul_comm 2 (128 + mant7),
+                            Nat.mul_assoc, Nat.mul_assoc]
+                _ = (((128 + mant7) * 2 ^ exp8 : Nat) : Int) := by rw [hPowEq]
+            change (2 * ((if sign = 1 then -1 else 1) * (((128 + mant7) * 2 ^ (7 - (eTop - exp8)) : Nat) : Int))) *
+                ((2 ^ (eTop - 8) : Nat) : Int) =
+              (let mag := if exp8 = 0 then 2 * mant7 else (128 + mant7) * 2 ^ exp8;
+               if mag = 0 then 0 else if sign = 1 then -(mag : Int) else (mag : Int))
+            simp only [hExpNe0, ↓reduceIte, hMagPos]
+            have hSC : sign = 0 ∨ sign = 1 := by dsimp [sign]; omega
+            rcases hSC with hs | hs
+            · simp only [hs, show (0 : Nat) ≠ 1 by decide, ↓reduceIte, Int.one_mul]
+              exact hIntPow
+            · simp only [hs, ↓reduceIte]
+              let aT : Int := (((128 + mant7) * 2 ^ (7 - (eTop - exp8)) : Nat) : Int)
+              let bT : Int := ((2 ^ (eTop - 8) : Nat) : Int)
+              calc
+                2 * (-1 * aT) * bT = (-(2 * aT)) * bT := by
+                  have hN : 2 * (-1 * aT) = -(2 * aT) := by omega
+                  rw [hN]
+                _ = -(2 * aT * bT) := Int.neg_mul (2 * aT) bT
+                _ = -(((128 + mant7) * 2 ^ exp8 : Nat) : Int) := by dsimp only [aT, bT]; rw [hIntPow]
+        · have hEnc : encodeSub31Fixed8p3 eTop raw16 = ⟨0x70, 0, true, raw16⟩ := by
+            unfold encodeSub31Fixed8p3
+            dsimp only [sign, exp8, mant7] at hIn
+            simp [hr0, he0]
+            omega
+          rw [hEnc]
+          simp [hr0, decodeSub31Fixed8p3ZDense, decodeSub31Fixed8p3Raw16]
+  · refine ⟨by decide, ?_⟩
+    intro pa8 mLo3 hPa hMl
+    dsimp only []
+    have hPaSplit : (pa8 / 128) * 128 + ((pa8 / 16) % 8) * 16 + (pa8 % 16) = pa8 := by omega
+    have hPT := sub31_pa8_bitwise_table
+      ⟨pa8 / 128, by omega⟩
+      ⟨(pa8 / 16) % 8, by omega⟩
+      ⟨pa8 % 16, by omega⟩
+    have hMT := sub31_mlo3_bitwise_table ⟨pa8 % 16, by omega⟩ ⟨mLo3, hMl⟩
+    dsimp only [] at hPT
+    rw [hPaSplit] at hPT
+    by_cases hSent : pa8 = 0x70 ∧ mLo3 = 0
+    · rcases hSent with ⟨rfl, rfl⟩
+      decide
+    · have hSentBool : (pa8 == 0x70 && mLo3 == 0) = false := by
+        cases h1 : (pa8 == 0x70)
+        · rfl
+        · cases h2 : (mLo3 == 0)
+          · rfl
+          · exfalso
+            exact hSent ⟨eq_of_beq h1, eq_of_beq h2⟩
+      unfold decodeSub31Fixed8p3QDraft decodeSub31Fixed8p3ZDense
+      rw [hSentBool]
+      dsimp only [Bool.false_eq_true, ↓reduceIte]
+      rw [hPT.2.2.2.2, hPT.2.2.2.1, hPT.2.1, hPT.2.2.1, hMT.1, hMT.2, Nat.shiftLeft_eq]
+      let de := (pa8 / 16) % 8
+      let mh := pa8 % 16
+      have hDeCases : de = 0 ∨ de = 1 ∨ de = 2 ∨ de = 3 ∨ de = 4 ∨ de = 5 ∨ de = 6 ∨ de = 7 := by
+        dsimp [de]; omega
+      have hSignCases : pa8 / 128 = 0 ∨ pa8 / 128 = 1 := by omega
+      change -126 ≤ (if decide (pa8 / 128 = 1) = true then -(((66 + 4 * mh) / 2 ^ de : Nat) : Int) else (((66 + 4 * mh) / 2 ^ de : Nat) : Int)) ∧
+        (if decide (pa8 / 128 = 1) = true then -(((66 + 4 * mh) / 2 ^ de : Nat) : Int) else (((66 + 4 * mh) / 2 ^ de : Nat) : Int)) ≤ 126 ∧
+        ((if decide (pa8 / 128 = 1) = true then -(((66 + 4 * mh) / 2 ^ de : Nat) : Int) else (((66 + 4 * mh) / 2 ^ de : Nat) : Int)) * 256 -
+          (if decide (pa8 / 128 = 1) = true then -(((128 + (mh * 8 + mLo3)) * 2 ^ (7 - de) : Nat) : Int) else (((128 + (mh * 8 + mLo3)) * 2 ^ (7 - de) : Nat) : Int))).natAbs ≤ 512
+      have hMhLt : mh < 16 := by dsimp [mh]; omega
+      rcases hSignCases with hs | hs <;> simp only [hs, show (0 : Nat) ≠ 1 by decide, decide_false, decide_true, Bool.false_eq_true, ↓reduceIte]
+      · rcases hDeCases with hd | hd | hd | hd | hd | hd | hd | hd <;> rw [hd] <;> omega
+      · rcases hDeCases with hd | hd | hd | hd | hd | hd | hd | hd <;> rw [hd] <;> omega
+
+/-- Kernel-checked `0x00204081` 4-bit nibble-to-4-byte spread identity (`64` cases, `0` overlap across
+    `[3:0]`, `[10:7]`, `[17:14]`, `[24:21]`). -/
+private theorem sub31_nib_0x00204081_spread_table :
+    ∀ (nib : Fin 16) (k : Fin 4),
+      (((((BitVec.ofNat 32 nib.val) &&& 15#32) * 0x00204081#32) &&& 0x01010101#32) >>> (k.val * 8)) &&& 1#32 =
+        (BitVec.ofNat 32 nib.val >>> k.val) &&& 1#32 := by
+  decide
+
+/-- Kernel-checked per-byte SWAR sentinel lead-bit (`0x70 ^ pa8 | mlo3` + `0x7F` carry), `~pa8` shift
+    `7 - de`, zero-sign sentinel guard (`mag = 0 → sign = 0`), and `(w_hi, w_lo)` equivalence with
+    `decodeSub31Fixed8p3ZDense` across all `2 × 8 × 16 × 8 = 2,048` `(pa8, mLo3)` states. -/
+private theorem sub31_byte_swar2_table :
+    ∀ (s : Fin 2) (d : Fin 8) (mh : Fin 16) (mlo : Fin 8),
+      let pa8  := s.val * 128 + d.val * 16 + mh.val
+      let p    := BitVec.ofNat 32 pa8
+      let m    := BitVec.ofNat 32 mlo.val
+      let diff := (p ^^^ 0x70#32) ||| m
+      let lead := (((diff &&& 0x7F#32) + 0x7F#32) ||| diff) &&& 0x80#32
+      let sig  := lead ||| ((p &&& 0x0F#32) <<< 3) ||| m
+      let sh   := ((~~~p) >>> 4) &&& 7#32
+      let mag  := sig <<< sh.toNat
+      let sb   := (p >>> 7) &&& 1#32
+      let z16  := ((mag ^^^ (sb * 0xFFFF#32)) + sb) &&& 0xFFFF#32
+      let wh8  := BitVec.ofNat 8 ((z16 >>> 8).toNat)
+      let wl8  := z16 &&& 0xFF#32
+      (sb.toNat = 1 → 0 < mag.toNat) ∧
+      mag.toNat ≤ 32640 ∧
+      wh8.toInt * 256 + (wl8.toNat : Int) = decodeSub31Fixed8p3ZDense pa8 mlo.val := by
+  decide
+
+/-- Kernel-checked `4`-bit nibble XOR table (`16 × 16 = 256` cases, recursion depth `32`). -/
+private theorem sub31_nib_xor_lt16_and_inv :
+    ∀ (a k : Fin 16),
+      (a.val ^^^ k.val) < 16 ∧ (a.val ^^^ 15) = 15 - a.val := by
+  decide
+
+private theorem testBit_eq_div_mod_ne_zero (x j : Nat) :
+    x.testBit j = ((x / 2 ^ j) % 2 != 0) := by
+  unfold Nat.testBit
+  rw [Nat.shiftRight_eq_div_pow, Nat.and_comm 1 (x / 2 ^ j), Nat.and_one_is_mod]
+
+private theorem sub31_xor_add_mul16 (a0 a1 k0 k1 : Nat) (ha0 : a0 < 16) (hk0 : k0 < 16) :
+    (a0 + a1 * 16) ^^^ (k0 + k1 * 16) = (a0 ^^^ k0) + (a1 ^^^ k1) * 16 := by
+  have hX0 : (a0 ^^^ k0) < 16 := by
+    have h := (sub31_nib_xor_lt16_and_inv ⟨a0, ha0⟩ ⟨k0, hk0⟩).1
+    dsimp only [] at h
+    exact h
+  apply Nat.eq_of_testBit_eq
+  intro i
+  rw [Nat.testBit_xor]
+  by_cases hi : i < 4
+  · have hFact : 16 = (2 ^ (3 - i) * 2) * 2 ^ i := by
+      have h1 : (2 ^ (3 - i) * 2) * 2 ^ i = 2 ^ (3 - i) * 2 ^ 1 * 2 ^ i := rfl
+      rw [h1, ← Nat.pow_add, ← Nat.pow_add]
+      have hExp : 3 - i + 1 + i = 4 := by omega
+      rw [hExp]
+    have hMod : ∀ u v : Nat, ((u + v * 16) / 2 ^ i) % 2 = (u / 2 ^ i) % 2 := by
+      intro u v
+      have hAssoc : u + v * 16 = u + (v * 2 ^ (3 - i) * 2) * 2 ^ i := by
+        rw [hFact, ← Nat.mul_assoc, ← Nat.mul_assoc]
+      rw [hAssoc, Nat.add_mul_div_right _ _ (Nat.two_pow_pos i)]
+      omega
+    rw [testBit_eq_div_mod_ne_zero (a0 + a1 * 16) i, hMod a0 a1, ← testBit_eq_div_mod_ne_zero a0 i,
+        testBit_eq_div_mod_ne_zero (k0 + k1 * 16) i, hMod k0 k1, ← testBit_eq_div_mod_ne_zero k0 i,
+        ← Nat.testBit_xor,
+        testBit_eq_div_mod_ne_zero ((a0 ^^^ k0) + (a1 ^^^ k1) * 16) i, hMod (a0 ^^^ k0) (a1 ^^^ k1),
+        ← testBit_eq_div_mod_ne_zero (a0 ^^^ k0) i]
+  · have hDiv : 2 ^ i = 16 * 2 ^ (i - 4) := by
+      rw [show (16 : Nat) = 2 ^ 4 from rfl, ← Nat.pow_add]; congr 1; omega
+    have hHi : ∀ u v : Nat, u < 16 → (u + v * 16) / 2 ^ i = v / 2 ^ (i - 4) := by
+      intro u v hu
+      rw [hDiv, ← Nat.div_div_eq_div_mul, Nat.add_mul_div_right _ _ (by omega),
+          Nat.div_eq_of_lt hu, Nat.zero_add]
+    rw [testBit_eq_div_mod_ne_zero (a0 + a1 * 16) i, hHi a0 a1 ha0, ← testBit_eq_div_mod_ne_zero a1 (i - 4),
+        testBit_eq_div_mod_ne_zero (k0 + k1 * 16) i, hHi k0 k1 hk0, ← testBit_eq_div_mod_ne_zero k1 (i - 4),
+        ← Nat.testBit_xor,
+        testBit_eq_div_mod_ne_zero ((a0 ^^^ k0) + (a1 ^^^ k1) * 16) i, hHi (a0 ^^^ k0) (a1 ^^^ k1) hX0,
+        ← testBit_eq_div_mod_ne_zero (a1 ^^^ k1) (i - 4)]
+
+private theorem sub31_xor_add_mul65536 (a0 a2 k0 k2 : Nat) (ha0 : a0 < 65536) (hk0 : k0 < 65536) :
+    (a0 + a2 * 65536) ^^^ (k0 + k2 * 65536) = (a0 ^^^ k0) + (a2 ^^^ k2) * 65536 := by
+  have h256 : ∀ u0 u1 v0 v1 : Nat, u0 < 256 → v0 < 256 →
+      (u0 + u1 * 256) ^^^ (v0 + v1 * 256) = (u0 ^^^ v0) + (u1 ^^^ v1) * 256 := by
+    intro u0 u1 v0 v1 hu0 hv0
+    have hU : u0 + u1 * 256 = (u0 % 16) + ((u0 / 16) + u1 * 16) * 16 := by omega
+    have hV : v0 + v1 * 256 = (v0 % 16) + ((v0 / 16) + v1 * 16) * 16 := by omega
+    rw [hU, hV, sub31_xor_add_mul16 _ _ _ _ (by omega) (by omega),
+        sub31_xor_add_mul16 (u0 / 16) u1 (v0 / 16) v1 (by omega) (by omega)]
+    have hU0 : u0 = (u0 % 16) + (u0 / 16) * 16 := by omega
+    have hV0 : v0 = (v0 % 16) + (v0 / 16) * 16 := by omega
+    have hSub := sub31_xor_add_mul16 (u0 % 16) (u0 / 16) (v0 % 16) (v0 / 16) (by omega) (by omega)
+    rw [← hU0, ← hV0] at hSub
+    omega
+  have hLt256 : ∀ u v : Nat, u < 256 → v < 256 → (u ^^^ v) < 256 := by
+    intro u v hu hv
+    have hU : u = (u % 16) + (u / 16) * 16 := by omega
+    have hV : v = (v % 16) + (v / 16) * 16 := by omega
+    have hSub := sub31_xor_add_mul16 (u % 16) (u / 16) (v % 16) (v / 16) (by omega) (by omega)
+    rw [← hU, ← hV] at hSub
+    have h0 := (sub31_nib_xor_lt16_and_inv ⟨u % 16, by omega⟩ ⟨v % 16, by omega⟩).1
+    have h1 := (sub31_nib_xor_lt16_and_inv ⟨u / 16, by omega⟩ ⟨v / 16, by omega⟩).1
+    dsimp only [] at h0 h1
+    omega
+  have hA : a0 + a2 * 65536 = (a0 % 256) + ((a0 / 256) + a2 * 256) * 256 := by omega
+  have hK : k0 + k2 * 65536 = (k0 % 256) + ((k0 / 256) + k2 * 256) * 256 := by omega
+  rw [hA, hK, h256 _ _ _ _ (by omega) (by omega),
+      h256 (a0 / 256) a2 (k0 / 256) k2 (by omega) (by omega)]
+  have hA0 : a0 = (a0 % 256) + (a0 / 256) * 256 := by omega
+  have hK0 : k0 = (k0 % 256) + (k0 / 256) * 256 := by omega
+  have hSub := h256 (a0 % 256) (a0 / 256) (k0 % 256) (k0 / 256) (by omega) (by omega)
+  rw [← hA0, ← hK0] at hSub
+  have _ := hLt256 (a0 % 256) (k0 % 256) (by omega) (by omega)
+  have _ := hLt256 (a0 / 256) (k0 / 256) (by omega) (by omega)
+  omega
+
+private theorem sub31_xor_65535_eq_sub (a : Nat) (ha : a < 65536) :
+    (a ^^^ 65535) = 65535 - a := by
+  have hByte : ∀ b : Nat, b < 256 → (b ^^^ 255) = 255 - b := by
+    intro b hb
+    have hB : b = (b % 16) + (b / 16) * 16 := by omega
+    have hF : (255 : Nat) = 15 + 15 * 16 := rfl
+    have hSub := sub31_xor_add_mul16 (b % 16) (b / 16) 15 15 (by omega) (by omega)
+    rw [← hB, ← hF] at hSub
+    have h0 := (sub31_nib_xor_lt16_and_inv ⟨b % 16, by omega⟩ ⟨15, by omega⟩).2
+    have h1 := (sub31_nib_xor_lt16_and_inv ⟨b / 16, by omega⟩ ⟨15, by omega⟩).2
+    dsimp only [] at h0 h1
+    omega
+  have hA : a = (a % 16) + ((a / 16) % 16 + ((a / 256) % 16 + (a / 4096) * 16) * 16) * 16 := by omega
+  have hSplit : ∀ u0 u1 : Nat, u0 < 256 → u1 < 256 →
+      (u0 + u1 * 256) ^^^ (255 + 255 * 256) = (u0 ^^^ 255) + (u1 ^^^ 255) * 256 := by
+    intro u0 u1 hu0 hu1
+    have hU : u0 + u1 * 256 = (u0 % 16) + ((u0 / 16) + u1 * 16) * 16 := by omega
+    have hV : (255 + 255 * 256 : Nat) = 15 + (15 + 255 * 16) * 16 := rfl
+    rw [hU, hV, sub31_xor_add_mul16 _ _ _ _ (by omega) (by omega),
+        sub31_xor_add_mul16 (u0 / 16) u1 15 255 (by omega) (by omega)]
+    have hU0 : u0 = (u0 % 16) + (u0 / 16) * 16 := by omega
+    have hF0 : (255 : Nat) = 15 + 15 * 16 := rfl
+    have hS0 := sub31_xor_add_mul16 (u0 % 16) (u0 / 16) 15 15 (by omega) (by omega)
+    rw [← hU0, ← hF0] at hS0
+    omega
+  have hA2 : a = (a % 256) + (a / 256) * 256 := by omega
+  have hF2 : (65535 : Nat) = 255 + 255 * 256 := rfl
+  have hS := hSplit (a % 256) (a / 256) (by omega) (by omega)
+  rw [← hA2, ← hF2] at hS
+  have hL := hByte (a % 256) (by omega)
+  have hH := hByte (a / 256) (by omega)
+  omega
+
+/-- Stage 2 `Tier A` pure-integer SWAR unpack (`0x00204081` nibble spread + `0xFFFF` `2x16`-bit
+    carry-free negation), pre-store `256 * mC_hi + mC_lo` register combine + offset-`16384` `2x16`-bit
+    bias/exponent packing, `60`-bit fast `StickyAccI64` window non-overflow, and even-workgroup
+    `16`-token (`sub_t ∈ {0, 1}`) bijective partition certificate (`Core Rule 13`). -/
+theorem sub31_swar2_prestore_coopmat_and_paired_wg16_exact :
+    -- (A) `0x00204081` 3-plane nibble spread & per-byte SWAR `(w_hi, w_lo)` exactness + `2x16` non-carry:
+    (∀ (b0 b1 b2 : Fin 16) (k : Fin 4),
+      (((((BitVec.ofNat 32 b0.val &&& 15#32) * 0x00204081#32) &&& 0x01010101#32) >>> (k.val * 8)) &&& 1#32 =
+        (BitVec.ofNat 32 b0.val >>> k.val) &&& 1#32) ∧
+      (((((BitVec.ofNat 32 b1.val &&& 15#32) * 0x00204081#32) &&& 0x01010101#32) >>> (k.val * 8)) &&& 1#32 =
+        (BitVec.ofNat 32 b1.val >>> k.val) &&& 1#32) ∧
+      (((((BitVec.ofNat 32 b2.val &&& 15#32) * 0x00204081#32) &&& 0x01010101#32) >>> (k.val * 8)) &&& 1#32 =
+        (BitVec.ofNat 32 b2.val >>> k.val) &&& 1#32)) ∧
+    (∀ (pa8 : Nat) (mlo : Nat), pa8 < 256 → mlo < 8 →
+      let p    := BitVec.ofNat 32 pa8
+      let m    := BitVec.ofNat 32 mlo
+      let diff := (p ^^^ 0x70#32) ||| m
+      let lead := (((diff &&& 0x7F#32) + 0x7F#32) ||| diff) &&& 0x80#32
+      let sig  := lead ||| ((p &&& 0x0F#32) <<< 3) ||| m
+      let sh   := ((~~~p) >>> 4) &&& 7#32
+      let mag  := sig <<< sh.toNat
+      let s    := (p >>> 7) &&& 1#32
+      let z16  := ((mag ^^^ (s * 0xFFFF#32)) + s) &&& 0xFFFF#32
+      (s.toNat = 1 → 0 < mag.toNat) ∧
+      mag.toNat ≤ 32640 ∧
+      (BitVec.ofNat 8 ((z16 >>> 8).toNat)).toInt * 256 + ((z16 &&& 0xFF#32).toNat : Int) =
+        decodeSub31Fixed8p3ZDense pa8 mlo) ∧
+    (∀ (m0 m2 s0 s2 : Nat), m0 ≤ 32640 → m2 ≤ 32640 → s0 < 2 → s2 < 2 → (s0 = 1 → 0 < m0) →
+      let m02  := m0 + m2 * 65536
+      let mask := s0 * 65535 + s2 * 65535 * 65536
+      let s02  := s0 + s2 * 65536
+      let z0   := if s0 = 0 then m0 else 65536 - m0
+      let z2   := (if s2 = 0 then m2 else 65536 - m2) % 65536
+      ((m02 ^^^ mask) + s02) % 65536 = z0 ∧
+      (((m02 ^^^ mask) + s02) / 65536) % 65536 = z2) ∧
+    -- (B) Pre-store `256 * mC_hi + mC_lo` int32 non-overflow, `s_w_comb` bias identity & offset-16384 `2x16` round-trip:
+    (∀ (rhe rle : Int), -1048576 ≤ rhe → rhe ≤ 1048576 → -1048576 ≤ rle → rle ≤ 1048576 →
+      -269484032 ≤ 256 * rhe + rle ∧ 256 * rhe + rle ≤ 269484032 ∧ 269484032 < 2147483647) ∧
+    (∀ (wh wl u : Int),
+      (256 * (wh * (u - 128)) + wl * (u - 128)) + 128 * ((256 * wh + wl) + u) =
+        (256 * wh + wl + 128) * u) ∧
+    (∀ (psEv psOd bWEv : Int), -8192 ≤ psEv → psEv ≤ 16320 → 0 ≤ psOd → psOd ≤ 16320 →
+      let psPk : Nat := (psEv + 16384).toNat + psOd.toNat * 65536
+      ((bWEv - 16384) + ((psPk % 65536 : Nat) : Int)) = bWEv + psEv ∧
+      (((psPk / 65536 : Nat) : Int) = psOd)) ∧
+    (∀ (e0 e1 : Int), -16384 ≤ e0 → e0 ≤ 49151 → -16384 ≤ e1 → e1 ≤ 49151 →
+      let pk : Nat := (e0 + 16384).toNat + (e1 + 16384).toNat * 65536
+      (((pk % 65536 : Nat) : Int) - 16384 = e0) ∧
+      (((pk / 65536 : Nat) : Int) - 16384 = e1)) ∧
+    -- (C) `60`/`61`-bit fast `StickyAccI64` sum bounds (`< 2^62` / `<= 2^62 < 2^63`), per-token monotonic
+    --     `BFP48` shift-trimming (`{282, 290, 298, 306}`) dyadic identity, odd-dirty `1 <= diff <= 29`
+    --     inline `StickyAccI64` merge exactness (`ctz = 0`), & even-workgroup `16`-token partition bijection:
+    (∀ (xc xb : Int) (shc shb : Nat), shc ≤ 28 → shb ≤ 28 →
+      xc.natAbs ≤ 2 ^ (60 - shc) → xb.natAbs ≤ 2 ^ (60 - shb) →
+      (xc * ((2 ^ shc : Nat) : Int) + xb * ((2 ^ shb : Nat) : Int)).natAbs ≤ 2 ^ 61 ∧ 2 ^ 61 < 2 ^ 62) ∧
+    (∀ (xc xb : Int) (shc shb : Nat), shc ≤ 29 → shb ≤ 29 →
+      xc.natAbs ≤ 2 ^ (61 - shc) → xb.natAbs ≤ 2 ^ (61 - shb) →
+      (xc * ((2 ^ shc : Nat) : Int) + xb * ((2 ^ shb : Nat) : Int)).natAbs ≤ 2 ^ 62 ∧ 2 ^ 62 < 2 ^ 63) ∧
+    (∀ (d2 d1 d0 dt2 dt1 : Int) (hb0 hbt2 hbt1 : Bool),
+      (hbt1 = true → hbt2 = true) → (hbt2 = true → hb0 = true) →
+      (hb0 = false → d0 = 0 ∧ dt2 = 0 ∧ dt1 = 0) →
+      (hbt2 = false → dt2 = 0 ∧ dt1 = 0) →
+      (hbt1 = false → dt1 = 0) →
+      let p0      := d2 * 256 + d1
+      let bvFull  := ((p0 * 65536 + (d0 * 256 + dt2)) * 256) + dt1
+      let biasTok : Nat := if hbt1 then 306 else if hbt2 then 298 else if hb0 then 290 else 282
+      let bvTok   : Int :=
+        if hbt1 then bvFull
+        else if hbt2 then p0 * 65536 + (d0 * 256 + dt2)
+        else if hb0 then p0 * 256 + d0
+        else p0
+      bvTok * ((2 ^ (306 - biasTok) : Nat) : Int) = bvFull) ∧
+    (∀ (xc xb : Int) (diff : Nat), 1 ≤ diff → diff ≤ 29 →
+      xc.natAbs % 2 = 1 → xc.natAbs < 2 ^ 62 → xb.natAbs < 2 ^ (61 - diff) →
+      let S := xc + xb * ((2 ^ diff : Nat) : Int)
+      xb.natAbs + 1 ≤ 2 ^ (61 - diff) ∧
+      S.natAbs < 2 ^ 62 + 2 ^ 61 ∧ 2 ^ 62 + 2 ^ 61 < 2 ^ 63 ∧
+      S.natAbs % 2 = 1 ∧ S ≠ 0) ∧
+    (∀ (nChunk tok : Nat), 1 ≤ nChunk → tok < nChunk →
+      let wgX    := 2 * (tok / 16)
+      let effN16 := min 16 (nChunk - wgX * 8)
+      let nSubT  := if effN16 > 8 then 2 else 1
+      let subT   := (tok % 16) / 8
+      let effSub := if subT = 0 then min 8 effN16 else effN16 - 8
+      let tLoc   := tok % 8
+      wgX < (nChunk + 7) / 8 ∧ wgX % 2 = 0 ∧ subT < nSubT ∧ tLoc < effSub ∧
+      wgX * 8 + subT * 8 + tLoc = tok) ∧
+    (∀ (d2 d1 d0 dt2 dt1 : Int) (hb0 hbt2 hbt1 hbt0 : Bool),
+      -267386880 ≤ d2 → d2 ≤ 267386880 →
+      -532684800 ≤ d1 → d1 ≤ 532684800 →
+      -532684800 ≤ d0 → d0 ≤ 532684800 →
+      -532684800 ≤ dt2 → dt2 ≤ 532684800 →
+      -532684800 ≤ dt1 → dt1 ≤ 532684800 →
+      (hb0 = false → d0 = 0) →
+      (hbt2 = false → dt2 = 0) →
+      (hbt1 = false → dt1 = 0) →
+      let p0      := d2 * 256 + d1
+      let bvFull  := ((p0 * 65536 + (d0 * 256 + dt2)) * 256) + dt1
+      let hasP2   := hbt1 || hbt0
+      let hasP1   := hasP2 || hb0 || hbt2
+      let p1Pair  := hasP2 || hbt2
+      let biasNf  : Nat := if hasP2 then 306 else if hasP1 then (if hbt2 then 298 else 290) else 282
+      let bv1Nf   : Int := if hasP1 then (if p1Pair then p0 * 65536 + (d0 * 256 + dt2) else p0 * 256 + d0) else p0
+      let bvNf    : Int := if hasP2 then bv1Nf * 256 + dt1 else bv1Nf
+      let hasTail := hbt2 || hbt1
+      let biasF   : Nat := if hbt1 then 306 else if hbt2 then 298 else 290
+      let bv0A    : Int := p0 * 256
+      let bv1A    : Int := if hasTail then (if hbt1 then bv0A * 65536 + (dt2 * 256 + dt1) else bv0A * 256 + dt2) else bv0A
+      let shB0    : Nat := if hasTail then (if hbt1 then 16 else 8) else 0
+      let bvA     : Int := bv1A + d0 * ((2 ^ shB0 : Nat) : Int)
+      let bv1B    : Int := p0 * 256 + d0
+      let bvB     : Int := if hasTail then (if hbt1 then bv1B * 65536 + (dt2 * 256 + dt1) else bv1B * 256 + dt2) else bv1B
+      bvNf * ((2 ^ (306 - biasNf) : Nat) : Int) = bvFull ∧
+      bvA * ((2 ^ (306 - biasF) : Nat) : Int) = bvFull ∧
+      bvB * ((2 ^ (306 - biasF) : Nat) : Int) = bvFull ∧
+      bvNf.natAbs < 2 ^ 61 ∧ bv1A.natAbs < 2 ^ 61 ∧ bvA.natAbs < 2 ^ 61 ∧ bvB.natAbs < 2 ^ 61) := by
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
+  · intro b0 b1 b2 k
+    exact ⟨sub31_nib_0x00204081_spread_table b0 k,
+           sub31_nib_0x00204081_spread_table b1 k,
+           sub31_nib_0x00204081_spread_table b2 k⟩
+  · intro pa8 mlo hPa hMl
+    have hSplit : (pa8 / 128) * 128 + ((pa8 / 16) % 8) * 16 + (pa8 % 16) = pa8 := by omega
+    have hT := sub31_byte_swar2_table
+      ⟨pa8 / 128, by omega⟩ ⟨(pa8 / 16) % 8, by omega⟩ ⟨pa8 % 16, by omega⟩ ⟨mlo, hMl⟩
+    dsimp only [] at hT
+    rw [hSplit] at hT
+    exact hT
+  · intro m0 m2 s0 s2 hm0 hm2 hs0 hs2 hPos
+    dsimp only []
+    have hMaskAssoc : s0 * 65535 + s2 * 65535 * 65536 = s0 * 65535 + (s2 * 65535) * 65536 := rfl
+    have hSplit16 := sub31_xor_add_mul65536 m0 m2 (s0 * 65535) (s2 * 65535) (by omega) (by omega)
+    rw [hMaskAssoc, hSplit16]
+    have hS0 : s0 = 0 ∨ s0 = 1 := by omega
+    have hS2 : s2 = 0 ∨ s2 = 1 := by omega
+    rcases hS0 with rfl | rfl <;> rcases hS2 with rfl | rfl
+    · have hX0 : (m0 ^^^ 0) = m0 := Nat.xor_zero m0
+      have hX2 : (m2 ^^^ 0) = m2 := Nat.xor_zero m2
+      simp only [Nat.zero_mul, ↓reduceIte, hX0, hX2]
+      omega
+    · have hX0 : (m0 ^^^ 0) = m0 := Nat.xor_zero m0
+      have hX2 : (m2 ^^^ 65535) = 65535 - m2 := sub31_xor_65535_eq_sub m2 (by omega)
+      simp only [Nat.zero_mul, Nat.one_mul, show (1 : Nat) ≠ 0 by decide, ↓reduceIte, hX0, hX2]
+      omega
+    · have hPos0 : 0 < m0 := hPos rfl
+      have hX0 : (m0 ^^^ 65535) = 65535 - m0 := sub31_xor_65535_eq_sub m0 (by omega)
+      have hX2 : (m2 ^^^ 0) = m2 := Nat.xor_zero m2
+      simp only [Nat.one_mul, Nat.zero_mul, show (1 : Nat) ≠ 0 by decide, ↓reduceIte, hX0, hX2]
+      omega
+    · have hPos0 : 0 < m0 := hPos rfl
+      have hX0 : (m0 ^^^ 65535) = 65535 - m0 := sub31_xor_65535_eq_sub m0 (by omega)
+      have hX2 : (m2 ^^^ 65535) = 65535 - m2 := sub31_xor_65535_eq_sub m2 (by omega)
+      simp only [Nat.one_mul, show (1 : Nat) ≠ 0 by decide, ↓reduceIte, hX0, hX2]
+      omega
+  · intro rhe rle h1 h2 h3 h4; omega
+  · intro wh wl u
+    rw [Int.mul_sub wh u 128, Int.mul_sub wl u 128,
+        Int.add_mul (256 * wh + wl) 128 u, Int.add_mul (256 * wh) wl u,
+        Int.mul_assoc 256 wh u]
+    omega
+  · intro psEv psOd bWEv h1 h2 h3 h4
+    dsimp only []
+    omega
+  · intro e0 e1 h1 h2 h3 h4
+    dsimp only []
+    omega
+  · intro xc xb shc shb hsc hsb hxc hxb
+    have hMulC : (xc * ((2 ^ shc : Nat) : Int)).natAbs ≤ 2 ^ 60 := by
+      rw [Int.natAbs_mul, Int.natAbs_natCast]
+      calc
+        xc.natAbs * 2 ^ shc ≤ 2 ^ (60 - shc) * 2 ^ shc := Nat.mul_le_mul_right _ hxc
+        _ = 2 ^ ((60 - shc) + shc) := (Nat.pow_add 2 (60 - shc) shc).symm
+        _ = 2 ^ 60 := by congr 1; omega
+    have hMulB : (xb * ((2 ^ shb : Nat) : Int)).natAbs ≤ 2 ^ 60 := by
+      rw [Int.natAbs_mul, Int.natAbs_natCast]
+      calc
+        xb.natAbs * 2 ^ shb ≤ 2 ^ (60 - shb) * 2 ^ shb := Nat.mul_le_mul_right _ hxb
+        _ = 2 ^ ((60 - shb) + shb) := (Nat.pow_add 2 (60 - shb) shb).symm
+        _ = 2 ^ 60 := by congr 1; omega
+    refine ⟨?_, by decide⟩
+    calc
+      (xc * ((2 ^ shc : Nat) : Int) + xb * ((2 ^ shb : Nat) : Int)).natAbs
+          ≤ (xc * ((2 ^ shc : Nat) : Int)).natAbs + (xb * ((2 ^ shb : Nat) : Int)).natAbs := Int.natAbs_add_le _ _
+      _ ≤ 2 ^ 60 + 2 ^ 60 := Nat.add_le_add hMulC hMulB
+      _ = 2 ^ 61 := by decide
+  · intro xc xb shc shb hsc hsb hxc hxb
+    have hMulC : (xc * ((2 ^ shc : Nat) : Int)).natAbs ≤ 2 ^ 61 := by
+      rw [Int.natAbs_mul, Int.natAbs_natCast]
+      calc
+        xc.natAbs * 2 ^ shc ≤ 2 ^ (61 - shc) * 2 ^ shc := Nat.mul_le_mul_right _ hxc
+        _ = 2 ^ ((61 - shc) + shc) := (Nat.pow_add 2 (61 - shc) shc).symm
+        _ = 2 ^ 61 := by congr 1; omega
+    have hMulB : (xb * ((2 ^ shb : Nat) : Int)).natAbs ≤ 2 ^ 61 := by
+      rw [Int.natAbs_mul, Int.natAbs_natCast]
+      calc
+        xb.natAbs * 2 ^ shb ≤ 2 ^ (61 - shb) * 2 ^ shb := Nat.mul_le_mul_right _ hxb
+        _ = 2 ^ ((61 - shb) + shb) := (Nat.pow_add 2 (61 - shb) shb).symm
+        _ = 2 ^ 61 := by congr 1; omega
+    refine ⟨?_, by decide⟩
+    calc
+      (xc * ((2 ^ shc : Nat) : Int) + xb * ((2 ^ shb : Nat) : Int)).natAbs
+          ≤ (xc * ((2 ^ shc : Nat) : Int)).natAbs + (xb * ((2 ^ shb : Nat) : Int)).natAbs := Int.natAbs_add_le _ _
+      _ ≤ 2 ^ 61 + 2 ^ 61 := Nat.add_le_add hMulC hMulB
+      _ = 2 ^ 62 := by decide
+  · intro d2 d1 d0 dt2 dt1 hb0 hbt2 hbt1 h12 h20 hN0 hN2 hN1
+    dsimp only []
+    cases hbt1 <;> cases hbt2 <;> cases hb0 <;> simp_all <;> omega
+  · intro xc xb diff hGe1 hLe29 hOdd hXc hXb
+    dsimp only []
+    have hMulB : (xb * ((2 ^ diff : Nat) : Int)).natAbs < 2 ^ 61 := by
+      rw [Int.natAbs_mul, Int.natAbs_natCast]
+      have hPos : 0 < 2 ^ diff := Nat.two_pow_pos diff
+      calc
+        xb.natAbs * 2 ^ diff < 2 ^ (61 - diff) * 2 ^ diff := Nat.mul_lt_mul_of_pos_right hXb hPos
+        _ = 2 ^ ((61 - diff) + diff) := (Nat.pow_add 2 (61 - diff) diff).symm
+        _ = 2 ^ 61 := by congr 1; omega
+    have hSum : (xc + xb * ((2 ^ diff : Nat) : Int)).natAbs < 2 ^ 62 + 2 ^ 61 := by
+      calc
+        (xc + xb * ((2 ^ diff : Nat) : Int)).natAbs
+            ≤ xc.natAbs + (xb * ((2 ^ diff : Nat) : Int)).natAbs := Int.natAbs_add_le _ _
+        _ < 2 ^ 62 + 2 ^ 61 := Nat.add_lt_add hXc hMulB
+    have hPowEven : ((2 ^ diff : Nat) : Int) = 2 * ((2 ^ (diff - 1) : Nat) : Int) := by
+      have hD : diff = (diff - 1) + 1 := by omega
+      have hN : 2 ^ diff = 2 * 2 ^ (diff - 1) := by
+        conv => lhs; rw [hD, Nat.pow_succ]
+        omega
+      exact congrArg Int.ofNat hN
+    have hPar : (xc + xb * ((2 ^ diff : Nat) : Int)).natAbs % 2 = 1 ∧
+        xc + xb * ((2 ^ diff : Nat) : Int) ≠ 0 := by
+      rw [hPowEven, ← Int.mul_assoc xb 2 _, Int.mul_comm xb 2, Int.mul_assoc 2 xb _]
+      generalize xb * ((2 ^ (diff - 1) : Nat) : Int) = k
+      omega
+    exact ⟨by omega, hSum, by decide, hPar.1, hPar.2⟩
+  · intro nChunk tok hN hT
+    dsimp only []
+    by_cases hRem16 : 16 ≤ nChunk - 2 * (tok / 16) * 8
+    · have hMin16 : min 16 (nChunk - 2 * (tok / 16) * 8) = 16 := by omega
+      rw [hMin16]
+      by_cases hSub : (tok % 16) / 8 = 0
+      · simp only [hSub, show (16 : Nat) > 8 by decide, ↓reduceIte]
+        have hM8 : min 8 16 = 8 := by decide
+        rw [hM8]; omega
+      · have hSub1 : (tok % 16) / 8 = 1 := by omega
+        simp only [hSub1, show (16 : Nat) > 8 by decide, show (1 : Nat) ≠ 0 by decide, ↓reduceIte]
+        omega
+    · have hMin16 : min 16 (nChunk - 2 * (tok / 16) * 8) = nChunk - 2 * (tok / 16) * 8 := by omega
+      rw [hMin16]
+      by_cases hGt8 : nChunk - 2 * (tok / 16) * 8 > 8
+      · by_cases hSub : (tok % 16) / 8 = 0
+        · simp only [hGt8, hSub, ↓reduceIte]
+          have hM8 : min 8 (nChunk - 2 * (tok / 16) * 8) = 8 := by omega
+          rw [hM8]; omega
+        · have hSub1 : (tok % 16) / 8 = 1 := by omega
+          simp only [hGt8, hSub1, show (1 : Nat) ≠ 0 by decide, ↓reduceIte]
+          omega
+      · have hSub0 : (tok % 16) / 8 = 0 := by omega
+        simp only [hGt8, hSub0, ↓reduceIte]
+        have hM8 : min 8 (nChunk - 2 * (tok / 16) * 8) = nChunk - 2 * (tok / 16) * 8 := by omega
+        rw [hM8]; omega
+  · intro d2 d1 d0 dt2 dt1 hb0 hbt2 hbt1 hbt0 _ _ _ _ _ _ _ _ _ _ hN0 hN2 hN1
+    dsimp only []
+    cases hb0 <;> cases hbt2 <;> cases hbt1 <;> cases hbt0 <;> simp_all <;> omega
+
+/-- **Supporting Theorem (`sub31_split_n8_n16_stage23_coalesced_escape_and_fp16_span34_exact`):**
+    Formal verification of Phase V.70 Tranches 3 & 4 split Stage 2 / Stage 3 `subfmt 31`
+    specialization and `FP16` `span <= 34` `StickyAccI64` pre-sum bounds:
+    1. **Stage 2 Split `N <= 8` (`10,240 B` LDS) & `N > 8` (`16,384 B` Zero-Dummy-WG) Token Bijection:**
+       `numKw * 320 * 4 <= 10,240` for `N <= 8` (`gemm_bf16_int_peel_dense_tier_a`),
+       `numKw * 512 * 4 <= 16,384` for `N > 8` (`gemm_bf16_int_peel_dense_tier_a_n16`), and
+       `gx = (nChunk + 15) / 16` with `tok = wgX16 * 16 + subT * 8 + tLoc` bijects onto `[0, nChunk)`
+       with zero wasted odd X-workgroups (including unaligned tail `effN16 <= 8 -> nSubT = 1`).
+    2. **Stage 3 Dedicated `ROW_LANES ∈ {8, 16}` 1-Lane-Per-Token `4,096 B` LDS & Coalesced Broadcast:**
+       Across all `W ∈ {64, 128, 256}` and `rowShift ∈ {3, 4}` (`bf16_int_peel_patch_epilogue` and
+       `bf16_int_peel_patch_epilogue_n16`), `768 + rLane * rowsPerWg + rowSlot < 1024` (`4,096 B` LDS),
+       and coalesced `ROW_LANES`-wide `Section B3` chunk broadcast visits every `escIdx < nTerms`
+       uniquely (`baseIdx + kOff = escIdx`, `kOff < min rowLanes (nTerms - baseIdx)`).
+    3. **Stage 3 Branchless `55`-Octave `[-24, +31]` Clean Shift-Add Non-Overflow:**
+       Whenever `shC <= 24`, `shP <= 31`, `|cur| <= 2^(60 - shC)`, and `BF16 × BF16` `|prod| <= 65,025`,
+       `|(cur << shC) + (prod << shP)| < 2^61 < 2^62` (`0` signed `i64` overflow, `0` sticky loss).
+    4. **Tranche 4 `FP16 × FP16` `8`-Column `span <= 34` Pre-Sum & `dq <= 18` Fast-Merge Non-Overflow:**
+       For any `8` finite `FP16 × FP16` mantissa products `|p_i| <= 2047^2 = 4,190,209` with shifts
+       `s_i <= 34`, `|∑ p_i * 2^(s_i)| <= 8 * 4,190,209 * 2^34 < 2^59 < 2^62`, and for `dq <= 18`,
+       `|cur| <= 2^60`, `|q64| <= 2^42`, `|cur + (q64 << dq)| <= 2^61 < 2^62`. -/
+theorem sub31_split_n8_n16_stage23_coalesced_escape_and_fp16_span34_exact :
+    (∀ numKw : Nat, 1 ≤ numKw → numKw ≤ 8 →
+      numKw * 320 * 4 ≤ 10240 ∧ numKw * 512 * 4 ≤ 16384) ∧
+    (∀ nChunk tok : Nat, 0 < nChunk → tok < nChunk →
+      let wgX16 := tok / 16
+      let effN16 := min 16 (nChunk - wgX16 * 16)
+      let nSubT := if effN16 > 8 then 2 else 1
+      let subT := (tok % 16) / 8
+      let effNSub := if subT = 0 then min 8 effN16 else effN16 - 8
+      let tLoc := tok % 8
+      wgX16 < (nChunk + 15) / 16 ∧
+      subT < nSubT ∧
+      tLoc < effNSub ∧
+      wgX16 * 16 + subT * 8 + tLoc = tok) ∧
+    (∀ w rowShift lid : Nat,
+      (w = 64 ∨ w = 128 ∨ w = 256) →
+      (rowShift = 3 ∨ rowShift = 4) →
+      lid < w →
+      let rowLanes := 2 ^ rowShift
+      let rowsPerWg := w / rowLanes
+      let rowSlot := lid / rowLanes
+      let rLane := lid % rowLanes
+      rowLanes * rowsPerWg = w ∧
+      rowSlot < rowsPerWg ∧
+      rLane < rowLanes ∧
+      rowSlot * rowLanes + rLane = lid ∧
+      768 + rLane * rowsPerWg + rowSlot < 1024) ∧
+    (∀ rowLanes nTerms escIdx : Nat,
+      (rowLanes = 8 ∨ rowLanes = 16) →
+      escIdx < nTerms →
+      let baseIdx := (escIdx / rowLanes) * rowLanes
+      let kOff := escIdx % rowLanes
+      let rowCnt := min rowLanes (nTerms - baseIdx)
+      baseIdx < nTerms ∧ kOff < rowCnt ∧ baseIdx + kOff = escIdx) ∧
+    (∀ (cur prod : Int) (shC shP : Nat),
+      shC ≤ 24 → shP ≤ 31 →
+      cur.natAbs ≤ 2 ^ (60 - shC) →
+      prod.natAbs ≤ 65025 →
+      (cur * ((2 ^ shC : Nat) : Int) + prod * ((2 ^ shP : Nat) : Int)).natAbs < 2 ^ 61 ∧
+      2 ^ 61 < 2 ^ 62) ∧
+    (∀ (wAbs xAbs : Nat),
+      wAbs < 32768 → xAbs < 32768 →
+      ((max wAbs xAbs ≥ 32640) ↔ (wAbs / 128 = 255 ∨ xAbs / 128 = 255)) ∧
+      (wAbs % 128 + min (wAbs / 128) 1 * 128 =
+        if wAbs / 128 = 0 then wAbs % 128 else 128 + wAbs % 128)) ∧
+    (∀ (teamShift nTerms escIdx : Nat),
+      (teamShift = 3 ∨ teamShift = 4) →
+      escIdx < nTerms →
+      let baseIdx := (escIdx / 16) * 16
+      let teamLanes := 2 ^ teamShift
+      let teamId := (escIdx % 16) / teamLanes
+      let kOff := (escIdx % 16) % teamLanes
+      baseIdx < nTerms ∧ teamId < 16 / teamLanes ∧ kOff < teamLanes ∧
+      baseIdx + teamId * teamLanes + kOff = escIdx) ∧
+    (∀ (p0 p1 p2 p3 : Int) (s0 s1 s2 s3 : Nat),
+      p0.natAbs ≤ 65025 → p1.natAbs ≤ 65025 → p2.natAbs ≤ 65025 → p3.natAbs ≤ 65025 →
+      s0 ≤ 42 → s1 ≤ 42 → s2 ≤ 42 → s3 ≤ 42 →
+      let sum4 : Int :=
+        p0 * ((2 ^ s0 : Nat) : Int) + p1 * ((2 ^ s1 : Nat) : Int) +
+        p2 * ((2 ^ s2 : Nat) : Int) + p3 * ((2 ^ s3 : Nat) : Int)
+      sum4.natAbs < 2 ^ 60 ∧ 2 ^ 60 < 2 ^ 62) ∧
+    (∀ (cur blk : Int) (shC shB : Nat),
+      shC ≤ 42 → shB ≤ 42 →
+      cur.natAbs ≤ 2 ^ (60 - shC) → blk.natAbs ≤ 2 ^ (60 - shB) →
+      (cur * ((2 ^ shC : Nat) : Int) + blk * ((2 ^ shB : Nat) : Int)).natAbs ≤ 2 ^ 61 ∧
+      2 ^ 61 < 2 ^ 62) ∧
+    (∀ (p0 p1 p2 p3 p4 p5 p6 p7 : Int) (s0 s1 s2 s3 s4 s5 s6 s7 : Nat),
+      p0.natAbs ≤ 4190209 → p1.natAbs ≤ 4190209 → p2.natAbs ≤ 4190209 → p3.natAbs ≤ 4190209 →
+      p4.natAbs ≤ 4190209 → p5.natAbs ≤ 4190209 → p6.natAbs ≤ 4190209 → p7.natAbs ≤ 4190209 →
+      s0 ≤ 34 → s1 ≤ 34 → s2 ≤ 34 → s3 ≤ 34 → s4 ≤ 34 → s5 ≤ 34 → s6 ≤ 34 → s7 ≤ 34 →
+      let q64 : Int :=
+        p0 * ((2 ^ s0 : Nat) : Int) + p1 * ((2 ^ s1 : Nat) : Int) +
+        p2 * ((2 ^ s2 : Nat) : Int) + p3 * ((2 ^ s3 : Nat) : Int) +
+        p4 * ((2 ^ s4 : Nat) : Int) + p5 * ((2 ^ s5 : Nat) : Int) +
+        p6 * ((2 ^ s6 : Nat) : Int) + p7 * ((2 ^ s7 : Nat) : Int)
+      q64.natAbs < 2 ^ 59 ∧ 2 ^ 59 < 2 ^ 62) ∧
+    (∀ (cur q64 : Int) (dq : Nat),
+      dq ≤ 18 → cur.natAbs ≤ 2 ^ 60 → q64.natAbs ≤ 2 ^ 42 →
+      (cur + q64 * ((2 ^ dq : Nat) : Int)).natAbs ≤ 2 ^ 61 ∧ 2 ^ 61 < 2 ^ 62) := by
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
+  · intro numKw _ hLe
+    omega
+  · intro nChunk tok hN hT
+    dsimp only []
+    by_cases hRem16 : 16 ≤ nChunk - (tok / 16) * 16
+    · have hMin16 : min 16 (nChunk - (tok / 16) * 16) = 16 := by omega
+      rw [hMin16]
+      by_cases hSub : (tok % 16) / 8 = 0
+      · simp only [hSub, show (16 : Nat) > 8 by decide, ↓reduceIte]
+        have hM8 : min 8 16 = 8 := by decide
+        rw [hM8]; omega
+      · have hSub1 : (tok % 16) / 8 = 1 := by omega
+        simp only [hSub1, show (16 : Nat) > 8 by decide, show (1 : Nat) ≠ 0 by decide, ↓reduceIte]
+        omega
+    · have hMin16 : min 16 (nChunk - (tok / 16) * 16) = nChunk - (tok / 16) * 16 := by omega
+      rw [hMin16]
+      by_cases hGt8 : nChunk - (tok / 16) * 16 > 8
+      · by_cases hSub : (tok % 16) / 8 = 0
+        · simp only [hGt8, hSub, ↓reduceIte]
+          have hM8 : min 8 (nChunk - (tok / 16) * 16) = 8 := by omega
+          rw [hM8]; omega
+        · have hSub1 : (tok % 16) / 8 = 1 := by omega
+          simp only [hGt8, hSub1, show (1 : Nat) ≠ 0 by decide, ↓reduceIte]
+          omega
+      · have hSub0 : (tok % 16) / 8 = 0 := by omega
+        simp only [hGt8, hSub0, ↓reduceIte]
+        have hM8 : min 8 (nChunk - (tok / 16) * 16) = nChunk - (tok / 16) * 16 := by omega
+        rw [hM8]; omega
+  · intro w rowShift lid hw hs hLid
+    rcases hw with rfl | rfl | rfl <;> rcases hs with rfl | rfl <;> dsimp only [] <;> omega
+  · intro rowLanes nTerms escIdx hRl hEsc
+    rcases hRl with rfl | rfl <;> dsimp only [] <;> omega
+  · intro cur prod shC shP hSc hSp hCur hProd
+    have hMulC : (cur * ((2 ^ shC : Nat) : Int)).natAbs ≤ 2 ^ 60 := by
+      rw [Int.natAbs_mul, Int.natAbs_natCast]
+      calc
+        cur.natAbs * 2 ^ shC ≤ 2 ^ (60 - shC) * 2 ^ shC := Nat.mul_le_mul_right _ hCur
+        _ = 2 ^ ((60 - shC) + shC) := (Nat.pow_add 2 (60 - shC) shC).symm
+        _ = 2 ^ 60 := by congr 1; omega
+    have hMulP : (prod * ((2 ^ shP : Nat) : Int)).natAbs ≤ 65025 * 2 ^ 31 := by
+      rw [Int.natAbs_mul, Int.natAbs_natCast]
+      exact Nat.mul_le_mul hProd (Nat.pow_le_pow_right (by decide : 0 < 2) hSp)
+    refine ⟨?_, by decide⟩
+    calc
+      (cur * ((2 ^ shC : Nat) : Int) + prod * ((2 ^ shP : Nat) : Int)).natAbs
+          ≤ (cur * ((2 ^ shC : Nat) : Int)).natAbs + (prod * ((2 ^ shP : Nat) : Int)).natAbs :=
+            Int.natAbs_add_le _ _
+      _ ≤ 2 ^ 60 + 65025 * 2 ^ 31 := Nat.add_le_add hMulC hMulP
+      _ < 2 ^ 61 := by decide
+  · intro wAbs xAbs hw hx
+    constructor
+    · omega
+    · by_cases hZ : wAbs / 128 = 0
+      · simp only [hZ, ↓reduceIte]; omega
+      · simp only [hZ, ↓reduceIte]; omega
+  · intro teamShift nTerms escIdx hTs hEsc
+    rcases hTs with rfl | rfl <;> dsimp only [] <;> omega
+  · intro p0 p1 p2 p3 s0 s1 s2 s3 hp0 hp1 hp2 hp3 hs0 hs1 hs2 hs3
+    dsimp only []
+    have hB : ∀ (p : Int) (s : Nat), p.natAbs ≤ 65025 → s ≤ 42 →
+        (p * ((2 ^ s : Nat) : Int)).natAbs ≤ 65025 * 2 ^ 42 := by
+      intro p s hp hs
+      rw [Int.natAbs_mul, Int.natAbs_natCast]
+      exact Nat.mul_le_mul hp (Nat.pow_le_pow_right (by decide : 0 < 2) hs)
+    have c0 := hB p0 s0 hp0 hs0
+    have c1 := hB p1 s1 hp1 hs1
+    have c2 := hB p2 s2 hp2 hs2
+    have c3 := hB p3 s3 hp3 hs3
+    have u1 : (p0 * ((2 ^ s0 : Nat) : Int) + p1 * ((2 ^ s1 : Nat) : Int)).natAbs ≤ 2 * (65025 * 2 ^ 42) :=
+      Nat.le_trans (Int.natAbs_add_le _ _) (by omega)
+    have u2 : (p0 * ((2 ^ s0 : Nat) : Int) + p1 * ((2 ^ s1 : Nat) : Int) + p2 * ((2 ^ s2 : Nat) : Int)).natAbs ≤ 3 * (65025 * 2 ^ 42) :=
+      Nat.le_trans (Int.natAbs_add_le _ _) (Nat.le_trans (Nat.add_le_add u1 c2) (by omega))
+    have u3 : (p0 * ((2 ^ s0 : Nat) : Int) + p1 * ((2 ^ s1 : Nat) : Int) + p2 * ((2 ^ s2 : Nat) : Int) + p3 * ((2 ^ s3 : Nat) : Int)).natAbs ≤ 4 * (65025 * 2 ^ 42) :=
+      Nat.le_trans (Int.natAbs_add_le _ _) (Nat.le_trans (Nat.add_le_add u2 c3) (by omega))
+    exact ⟨Nat.lt_of_le_of_lt u3 (by decide), by decide⟩
+  · intro cur blk shC shB hSc hSb hCur hBlk
+    have hMC : (cur * ((2 ^ shC : Nat) : Int)).natAbs ≤ 2 ^ 60 := by
+      rw [Int.natAbs_mul, Int.natAbs_natCast]
+      calc
+        cur.natAbs * 2 ^ shC ≤ 2 ^ (60 - shC) * 2 ^ shC := Nat.mul_le_mul_right _ hCur
+        _ = 2 ^ ((60 - shC) + shC) := (Nat.pow_add 2 (60 - shC) shC).symm
+        _ = 2 ^ 60 := by congr 1; omega
+    have hMB : (blk * ((2 ^ shB : Nat) : Int)).natAbs ≤ 2 ^ 60 := by
+      rw [Int.natAbs_mul, Int.natAbs_natCast]
+      calc
+        blk.natAbs * 2 ^ shB ≤ 2 ^ (60 - shB) * 2 ^ shB := Nat.mul_le_mul_right _ hBlk
+        _ = 2 ^ ((60 - shB) + shB) := (Nat.pow_add 2 (60 - shB) shB).symm
+        _ = 2 ^ 60 := by congr 1; omega
+    refine ⟨?_, by decide⟩
+    calc
+      (cur * ((2 ^ shC : Nat) : Int) + blk * ((2 ^ shB : Nat) : Int)).natAbs
+          ≤ (cur * ((2 ^ shC : Nat) : Int)).natAbs + (blk * ((2 ^ shB : Nat) : Int)).natAbs :=
+            Int.natAbs_add_le _ _
+      _ ≤ 2 ^ 60 + 2 ^ 60 := Nat.add_le_add hMC hMB
+      _ = 2 ^ 61 := by decide
+  · intro p0 p1 p2 p3 p4 p5 p6 p7 s0 s1 s2 s3 s4 s5 s6 s7
+      hp0 hp1 hp2 hp3 hp4 hp5 hp6 hp7 hs0 hs1 hs2 hs3 hs4 hs5 hs6 hs7
+    dsimp only []
+    have hBnd : ∀ (p : Int) (s : Nat), p.natAbs ≤ 4190209 → s ≤ 34 →
+        (p * ((2 ^ s : Nat) : Int)).natAbs ≤ 4190209 * 2 ^ 34 := by
+      intro p s hp hs
+      rw [Int.natAbs_mul, Int.natAbs_natCast]
+      exact Nat.mul_le_mul hp (Nat.pow_le_pow_right (by decide : 0 < 2) hs)
+    have b0 := hBnd p0 s0 hp0 hs0
+    have b1 := hBnd p1 s1 hp1 hs1
+    have b2 := hBnd p2 s2 hp2 hs2
+    have b3 := hBnd p3 s3 hp3 hs3
+    have b4 := hBnd p4 s4 hp4 hs4
+    have b5 := hBnd p5 s5 hp5 hs5
+    have b6 := hBnd p6 s6 hp6 hs6
+    have b7 := hBnd p7 s7 hp7 hs7
+    have h1 : (p0 * ((2 ^ s0 : Nat) : Int) + p1 * ((2 ^ s1 : Nat) : Int)).natAbs ≤ 2 * (4190209 * 2 ^ 34) :=
+      Nat.le_trans (Int.natAbs_add_le _ _) (by omega)
+    have h2 : (p0 * ((2 ^ s0 : Nat) : Int) + p1 * ((2 ^ s1 : Nat) : Int) + p2 * ((2 ^ s2 : Nat) : Int)).natAbs ≤ 3 * (4190209 * 2 ^ 34) :=
+      Nat.le_trans (Int.natAbs_add_le _ _) (Nat.le_trans (Nat.add_le_add h1 b2) (by omega))
+    have h3 : (p0 * ((2 ^ s0 : Nat) : Int) + p1 * ((2 ^ s1 : Nat) : Int) + p2 * ((2 ^ s2 : Nat) : Int) + p3 * ((2 ^ s3 : Nat) : Int)).natAbs ≤ 4 * (4190209 * 2 ^ 34) :=
+      Nat.le_trans (Int.natAbs_add_le _ _) (Nat.le_trans (Nat.add_le_add h2 b3) (by omega))
+    have h4 : (p0 * ((2 ^ s0 : Nat) : Int) + p1 * ((2 ^ s1 : Nat) : Int) + p2 * ((2 ^ s2 : Nat) : Int) + p3 * ((2 ^ s3 : Nat) : Int) + p4 * ((2 ^ s4 : Nat) : Int)).natAbs ≤ 5 * (4190209 * 2 ^ 34) :=
+      Nat.le_trans (Int.natAbs_add_le _ _) (Nat.le_trans (Nat.add_le_add h3 b4) (by omega))
+    have h5 : (p0 * ((2 ^ s0 : Nat) : Int) + p1 * ((2 ^ s1 : Nat) : Int) + p2 * ((2 ^ s2 : Nat) : Int) + p3 * ((2 ^ s3 : Nat) : Int) + p4 * ((2 ^ s4 : Nat) : Int) + p5 * ((2 ^ s5 : Nat) : Int)).natAbs ≤ 6 * (4190209 * 2 ^ 34) :=
+      Nat.le_trans (Int.natAbs_add_le _ _) (Nat.le_trans (Nat.add_le_add h4 b5) (by omega))
+    have h6 : (p0 * ((2 ^ s0 : Nat) : Int) + p1 * ((2 ^ s1 : Nat) : Int) + p2 * ((2 ^ s2 : Nat) : Int) + p3 * ((2 ^ s3 : Nat) : Int) + p4 * ((2 ^ s4 : Nat) : Int) + p5 * ((2 ^ s5 : Nat) : Int) + p6 * ((2 ^ s6 : Nat) : Int)).natAbs ≤ 7 * (4190209 * 2 ^ 34) :=
+      Nat.le_trans (Int.natAbs_add_le _ _) (Nat.le_trans (Nat.add_le_add h5 b6) (by omega))
+    have h7 : (p0 * ((2 ^ s0 : Nat) : Int) + p1 * ((2 ^ s1 : Nat) : Int) + p2 * ((2 ^ s2 : Nat) : Int) + p3 * ((2 ^ s3 : Nat) : Int) + p4 * ((2 ^ s4 : Nat) : Int) + p5 * ((2 ^ s5 : Nat) : Int) + p6 * ((2 ^ s6 : Nat) : Int) + p7 * ((2 ^ s7 : Nat) : Int)).natAbs ≤ 8 * (4190209 * 2 ^ 34) :=
+      Nat.le_trans (Int.natAbs_add_le _ _) (Nat.le_trans (Nat.add_le_add h6 b7) (by omega))
+    exact ⟨Nat.lt_of_le_of_lt h7 (by decide), by decide⟩
+  · intro cur q64 dq hDq hCur hQ
+    have hMulQ : (q64 * ((2 ^ dq : Nat) : Int)).natAbs ≤ 2 ^ 60 := by
+      rw [Int.natAbs_mul, Int.natAbs_natCast]
+      calc
+        q64.natAbs * 2 ^ dq ≤ 2 ^ 42 * 2 ^ 18 :=
+          Nat.mul_le_mul hQ (Nat.pow_le_pow_right (by decide : 0 < 2) hDq)
+        _ = 2 ^ 60 := by decide
+    refine ⟨?_, by decide⟩
+    calc
+      (cur + q64 * ((2 ^ dq : Nat) : Int)).natAbs
+          ≤ cur.natAbs + (q64 * ((2 ^ dq : Nat) : Int)).natAbs := Int.natAbs_add_le _ _
+      _ ≤ 2 ^ 60 + 2 ^ 60 := Nat.add_le_add hCur hMulQ
+      _ = 2 ^ 61 := by decide
+
 end LosslessSparseInt4

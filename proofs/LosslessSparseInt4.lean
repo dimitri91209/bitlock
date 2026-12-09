@@ -6,10 +6,11 @@ Copyright (c) 2026 BitLock Maintainers & Contributors
   LosslessSparseInt4
   ==================
   Root module for the Lean 4.35.0 (`Init`-only, zero external dependencies)
-  formal verification suite accompanying BitLock (`486` exported theorems —
-  `129` Primary + `357` Supporting — across ten proof modules, including four
-  RDNA 4 runtime submodules, `VulkanPortableRuntime`, and
-  `IntegerMantissaReductionAndZeroTies`, plus `AxiomAudit`).
+  formal verification suite accompanying BitLock (`658` exported theorems —
+  `147` Primary + `511` Supporting — across twelve proof modules, including four
+  RDNA 4 runtime submodules, `VulkanPortableRuntime`,
+  `IntegerMantissaReductionAndZeroTies`, `UniversalBf16DisjointTwoPlaneFormat`,
+  and zero-import standalone `UniversalVulkanRuntimeComplexity`, plus `AxiomAudit`).
 
   Used by:
     - `lake build` default library target `LosslessSparseInt4`
@@ -26,6 +27,8 @@ Copyright (c) 2026 BitLock Maintainers & Contributors
     - `LosslessSparseInt4.Rdna4RuntimeAndSubformats`
     - `LosslessSparseInt4.VulkanPortableRuntime`
     - `LosslessSparseInt4.IntegerMantissaReductionAndZeroTies`
+    - `LosslessSparseInt4.UniversalBf16DisjointTwoPlaneFormat`
+    - `LosslessSparseInt4.UniversalVulkanRuntimeComplexity`
     - `LosslessSparseInt4.AxiomAudit`
 -/
 
@@ -39,4 +42,6 @@ import LosslessSparseInt4.DirectMatrixCoreAndSuperacc
 import LosslessSparseInt4.Rdna4RuntimeAndSubformats
 import LosslessSparseInt4.VulkanPortableRuntime
 import LosslessSparseInt4.IntegerMantissaReductionAndZeroTies
+import LosslessSparseInt4.UniversalBf16DisjointTwoPlaneFormat
+import LosslessSparseInt4.UniversalVulkanRuntimeComplexity
 import LosslessSparseInt4.AxiomAudit
