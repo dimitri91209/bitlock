@@ -683,6 +683,20 @@ def _build_engine_equivalence_cases(
     return cases
 
 
+def load_hf_reference(ref_dir: str, model_key: str) -> dict[str, Any] | None:
+    """
+    Load the stock-HuggingFace reference JSON written by
+    `scripts/verify_model_equivalence.py --export-hf-reference` for `model_key`
+    (`prompt_ids`, greedy `tokens`, `ttft_prompt_ids`, `bench_prompt_ids`, timings), or `None`.
+    """
+    if not ref_dir:
+        return None
+    p = Path(ref_dir) / f"{model_key}.json"
+    if not p.is_file():
+        return None
+    return json.loads(p.read_text(encoding="utf-8"))
+
+
 def run_model_equivalence_engine_cli(argv: list[str]) -> None:
     """Zero-PyTorch `verify_model_equivalence.py` entrypoint for `--backend vulkan` & `--engine-runner`."""
     from lsi4_hf.engine_runner import (
@@ -710,6 +724,11 @@ def run_model_equivalence_engine_cli(argv: list[str]) -> None:
     p.add_argument("--keep-quantized", action="store_true")
     p.add_argument("--report-out", default="")
     p.add_argument("--work-dir", default="")
+    p.add_argument("--reps", type=int, default=1, help="Independent timing repetitions per row (median/min/max reported).")
+    p.add_argument("--hf-reference-dir", default="", help="Directory of stock-HF reference JSONs (<model_key>.json).")
+    p.add_argument("--measure-no-spec", action="store_true", help="Add a BitLock row with LSI4_SELF_SPEC=0.")
+    p.add_argument("--record-only", action="store_true", help="Record failed checks instead of aborting.")
+    p.add_argument("--max-seq-len", type=int, default=512)
     args, _unknown = p.parse_known_args(argv)
 
     backend = args.backend.strip().lower()
@@ -729,12 +748,24 @@ def run_model_equivalence_engine_cli(argv: list[str]) -> None:
     )
 
     results: list[dict[str, Any]] = []
+    native_row_cache: dict[str, Any] = {}
     try:
         for case_idx, (mkey, case_flags, eff_case_mask, case_mem_max, allow_primary_cache) in enumerate(
             cases, start=1
         ):
             t0 = time.perf_counter()
             src_dir = TEST_MODELS_DIR / mkey
+            case_failures: list[str] = []
+
+            def _check(cond: Any, msg: Any) -> None:
+                if cond:
+                    return
+                if args.record_only:
+                    case_failures.append(str(msg))
+                    return
+                raise AssertionError(msg)
+
+            hf_ref = load_hf_reference(args.hf_reference_dir, mkey)
             if not src_dir.is_dir():
                 raise FileNotFoundError(f"Source model directory not found: {src_dir}")
             expect_multi_chunk = case_mem_max.strip().upper() == "512M"
@@ -770,20 +801,20 @@ def run_model_equivalence_engine_cli(argv: list[str]) -> None:
 
             try:
                 verify_res = verify_via_bitlock_cli(dst_dir, src_dir, mem_max=case_mem_max)
-                assert bool(verify_res.get("outcome_lossless_match")) is True
+                _check(bool(verify_res.get("outcome_lossless_match")) is True, 'bool(verify_res.get("outcome_lossless_match")) is True')
 
                 num_tensors_quantized = _read_num_tensors_quantized(dst_dir)
                 require_q = num_tensors_quantized > 0
                 orig_bytes = total_safetensors_bytes_pure(src_dir)
                 quant_bytes = total_safetensors_bytes_pure(dst_dir)
                 if require_q:
-                    assert quant_bytes < orig_bytes, (
+                    _check(quant_bytes < orig_bytes, (
                         f"{mkey} ({case_flags}): quantized_bytes ({quant_bytes}) >= original_bytes ({orig_bytes})"
-                    )
+                    ))
                 else:
-                    assert quant_bytes <= orig_bytes, (
+                    _check(quant_bytes <= orig_bytes, (
                         f"{mkey} ({case_flags}): full-passthrough quantized_bytes ({quant_bytes}) > original_bytes ({orig_bytes})"
-                    )
+                    ))
 
                 plane_audit = _audit_planes_and_descs_pure(
                     dst_dir,
@@ -792,66 +823,98 @@ def run_model_equivalence_engine_cli(argv: list[str]) -> None:
                     expect_multi_chunk=(expect_multi_chunk and require_q),
                 )
                 if require_q and model_body_dtype_enabled(mkey, eff_case_mask, case_flags):
-                    assert plane_audit["body_layers_quantized"] > 0, (
+                    _check(plane_audit["body_layers_quantized"] > 0, (
                         f"{mkey} ({case_flags}): body_layers_quantized == 0 under mask 0x{eff_case_mask:x} "
                         f"(only head/embed quantized)"
-                    )
+                    ))
 
-                cmp_res = compare_native_vs_bitlock_engine(
-                    src_dir,
-                    dst_dir,
-                    ENGINE_DEFAULT_PROMPTS,
-                    backend=backend,
-                    max_new_tokens=int(args.max_new_tokens),
-                    bench_tokens=int(args.bench_tokens),
-                    min_iters=int(args.bench_iters),
-                )
-                if backend == "vulkan":
-                    assert_zero_rocm_loaded(strict_no_torch=True)
-
-                tel = cmp_res["telemetry"]
-                assert cmp_res["free_running_divergences"] == 0, (
-                    f"{mkey} ({case_flags}, {backend}): eager free_running_divergences={cmp_res['free_running_divergences']}"
-                )
-                assert cmp_res["graph_free_running_divergences"] == 0, (
-                    f"{mkey} ({case_flags}, {backend}): graph free_running_divergences={cmp_res['graph_free_running_divergences']}"
-                )
-                assert tel["scratch_unpack_launches"] == 0, (
-                    f"{mkey} ({case_flags}, {backend}): scratch_unpack_launches={tel['scratch_unpack_launches']}"
-                )
-                assert tel["stream_sync_calls"] == 0, (
-                    f"{mkey} ({case_flags}, {backend}): stream_sync_calls={tel['stream_sync_calls']}"
-                )
                 is_primary_gpu_case = (
                     case_flags
                     in (
                         ["--accuracy-mode", "compact"],
+                        ["--accuracy-mode", "strict"],
                         ["--accuracy-mode", "compact", "--fp4=true"],
                         ["--accuracy-mode", "compact", "--mem-max", "512M"],
                         ["--disable-fp4", "--accuracy-mode", "compact"],
                     )
                     and eff_case_mask in (0, DISABLE_BIT_FP4)
                 )
+                explicit_max_new = any(a == "--max-new-tokens" or a.startswith("--max-new-tokens=") for a in argv)
+                eff_max_new_tokens = (
+                    int(args.max_new_tokens)
+                    if (explicit_max_new or not hf_ref or not hf_ref.get("max_new_tokens"))
+                    else int(hf_ref["max_new_tokens"])
+                )
+
+                cmp_res = compare_native_vs_bitlock_engine(
+                    src_dir,
+                    dst_dir,
+                    hf_ref["prompt_ids"] if hf_ref else ENGINE_DEFAULT_PROMPTS,
+                    backend=backend,
+                    max_new_tokens=eff_max_new_tokens,
+                    bench_tokens=int(args.bench_tokens),
+                    min_iters=int(args.bench_iters),
+                    max_seq_len=int(args.max_seq_len),
+                    reps=int(args.reps),
+                    ttft_prompt_ids=hf_ref.get("ttft_prompt_ids") if hf_ref else None,
+                    bench_prompt_ids=hf_ref.get("bench_prompt_ids") if hf_ref else None,
+                    reference_tokens=hf_ref["tokens"] if hf_ref else None,
+                    measure_no_spec=bool(args.measure_no_spec),
+                    native_row=None if is_primary_gpu_case else native_row_cache.get(mkey),
+                )
+                native_row_cache[mkey] = cmp_res.pop("native_row_cache")
+                if backend == "vulkan":
+                    assert_zero_rocm_loaded(strict_no_torch=True)
+
+                tel = cmp_res["telemetry"]
+                _check(cmp_res["free_running_divergences"] == 0, (
+                    f"{mkey} ({case_flags}, {backend}): eager free_running_divergences={cmp_res['free_running_divergences']}"
+                ))
+                _check(cmp_res["graph_free_running_divergences"] == 0, (
+                    f"{mkey} ({case_flags}, {backend}): graph free_running_divergences={cmp_res['graph_free_running_divergences']}"
+                ))
+                vs_hf = (cmp_res.get("divergence_vs_hf_reference") or {}).get("engine_bitlock")
+                if vs_hf is not None:
+                    _check(vs_hf["eager"]["diff_positions"] == 0, (
+                        f"{mkey} ({case_flags}, {backend}): eager divergence_vs_hf_reference={vs_hf['eager']['diff_positions']}"
+                    ))
+                    _check(vs_hf["graph"]["diff_positions"] == 0, (
+                        f"{mkey} ({case_flags}, {backend}): graph divergence_vs_hf_reference={vs_hf['graph']['diff_positions']}"
+                    ))
+                no_spec_div = cmp_res.get("no_spec_divergence_vs_engine_native")
+                if no_spec_div is not None:
+                    _check(no_spec_div["eager"]["diff_positions"] == 0, (
+                        f"{mkey} ({case_flags}, {backend}): no_spec eager divergences={no_spec_div['eager']['diff_positions']}"
+                    ))
+                    _check(no_spec_div["graph"]["diff_positions"] == 0, (
+                        f"{mkey} ({case_flags}, {backend}): no_spec graph divergences={no_spec_div['graph']['diff_positions']}"
+                    ))
+                _check(tel["scratch_unpack_launches"] == 0, (
+                    f"{mkey} ({case_flags}, {backend}): scratch_unpack_launches={tel['scratch_unpack_launches']}"
+                ))
+                _check(tel["stream_sync_calls"] == 0, (
+                    f"{mkey} ({case_flags}, {backend}): stream_sync_calls={tel['stream_sync_calls']}"
+                ))
                 if require_q:
-                    assert cmp_res["bitlock_info"]["bitlock_plan_count"] > 0, (
+                    _check(cmp_res["bitlock_info"]["bitlock_plan_count"] > 0, (
                         f"{mkey} ({case_flags}, {backend}): expected bitlock_plan_count > 0 when num_tensors_quantized={num_tensors_quantized}"
-                    )
-                    assert tel["matrix_core_launches"] > 0, (
+                    ))
+                    _check(tel["matrix_core_launches"] > 0, (
                         f"{mkey} ({case_flags}, {backend}): expected matrix_core_launches > 0"
-                    )
+                    ))
                     if is_primary_gpu_case and backend in ("vulkan", "hip"):
-                        assert cmp_res["decode_tok_s"] > cmp_res["native_decode_tok_s"], (
+                        _check(cmp_res["decode_tok_s"] > cmp_res["native_decode_tok_s"], (
                             f"{mkey} ({case_flags}, {backend}): eager decode_tok_s ({cmp_res['decode_tok_s']:.2f}) <= "
                             f"native ({cmp_res['native_decode_tok_s']:.2f})"
-                        )
-                        assert cmp_res["graphed_decode_tok_s"] > cmp_res["native_graphed_decode_tok_s"], (
+                        ))
+                        _check(cmp_res["graphed_decode_tok_s"] > cmp_res["native_graphed_decode_tok_s"], (
                             f"{mkey} ({case_flags}, {backend}): graph decode_tok_s ({cmp_res['graphed_decode_tok_s']:.2f}) <= "
                             f"native ({cmp_res['native_graphed_decode_tok_s']:.2f})"
-                        )
+                        ))
                 else:
-                    assert cmp_res["bitlock_info"]["bitlock_plan_count"] == 0, (
+                    _check(cmp_res["bitlock_info"]["bitlock_plan_count"] == 0, (
                         f"{mkey} ({case_flags}, {backend}): expected bitlock_plan_count == 0 on full-passthrough"
-                    )
+                    ))
 
                 eager_spdup = cmp_res["decode_tok_s"] / max(cmp_res["native_decode_tok_s"], 1e-9)
                 graph_spdup = cmp_res["graphed_decode_tok_s"] / max(
@@ -865,8 +928,17 @@ def run_model_equivalence_engine_cli(argv: list[str]) -> None:
                     "mem_max": case_mem_max,
                     "backend": backend,
                     "engine_runner": True,
-                    "passed": True,
-                    "outcome_lossless_match": True,
+                    "passed": not case_failures,
+                    "check_failures": case_failures,
+                    "is_primary_case": bool(is_primary_gpu_case),
+                    "outcome_lossless_match": bool(verify_res.get("outcome_lossless_match")),
+                    "bit_exact_match": bool(verify_res.get("bit_exact_match")),
+                    "reps": int(args.reps),
+                    "rows": cmp_res["rows"],
+                    "divergence_vs_engine_native": cmp_res["divergence_vs_engine_native"],
+                    "divergence_vs_hf_reference": cmp_res["divergence_vs_hf_reference"],
+                    "no_spec_divergence_vs_engine_native": cmp_res.get("no_spec_divergence_vs_engine_native"),
+                    "hf_reference_present": hf_ref is not None,
                     "num_tensors_quantized": num_tensors_quantized,
                     "body_layers_quantized": plane_audit["body_layers_quantized"],
                     "original_bytes": orig_bytes,
@@ -895,7 +967,7 @@ def run_model_equivalence_engine_cli(argv: list[str]) -> None:
                 }
                 results.append(rec)
                 print(
-                    f"[PASS {case_idx}/{len(cases)}] [engine:{backend}] {mkey} {' '.join(case_flags)}: "
+                    f"[{'PASS' if not case_failures else 'FAIL'} {case_idx}/{len(cases)}] [engine:{backend}] {mkey} {' '.join(case_flags)}: "
                     f"q_n={num_tensors_quantized}, body_q={plane_audit['body_layers_quantized']}, mask=0x{eff_case_mask:x}, ratio={rec['size_ratio']:.4f}x, "
                     f"free_div=0/{rec['total_tokens']} (ties=0), "
                     f"eager={rec['decode_tok_s']:.2f} vs {rec['native_decode_tok_s']:.2f} tok/s ({eager_spdup:.2f}x), "
@@ -903,6 +975,20 @@ def run_model_equivalence_engine_cli(argv: list[str]) -> None:
                     f"rocm_libs={len(rec['rocm_libraries_loaded'])}, t={rec['elapsed_sec']:.1f}s",
                     flush=True,
                 )
+            except Exception as exc:  # noqa: BLE001
+                if not args.record_only:
+                    raise
+                results.append(
+                    {
+                        "case_index": case_idx,
+                        "model": mkey,
+                        "flags": case_flags,
+                        "backend": backend,
+                        "passed": False,
+                        "check_failures": case_failures + [f"exception: {type(exc).__name__}: {exc}"],
+                    }
+                )
+                print(f"[ERROR {case_idx}/{len(cases)}] {mkey} {' '.join(case_flags)}: {exc}", flush=True)
             finally:
                 if created_tmp and dst_dir.exists():
                     shutil.rmtree(dst_dir, ignore_errors=True)
@@ -911,7 +997,7 @@ def run_model_equivalence_engine_cli(argv: list[str]) -> None:
             shutil.rmtree(ephemeral_base, ignore_errors=True)
 
     payload = {
-        "passed": True,
+        "passed": all(bool(r.get("passed")) for r in results),
         "backend": backend,
         "engine_runner": True,
         "num_cases": len(results),
@@ -923,7 +1009,10 @@ def run_model_equivalence_engine_cli(argv: list[str]) -> None:
         out_p = Path(args.report_out)
         out_p.parent.mkdir(parents=True, exist_ok=True)
         out_p.write_text(text, encoding="utf-8")
-    print(f"ALL {len(results)} ENGINE-RUNNER EQUIVALENCE CASES PASSED ({backend}).", flush=True)
+    n_pass = sum(1 for r in results if r.get("passed"))
+    print(f"{n_pass}/{len(results)} ENGINE-RUNNER EQUIVALENCE CASES PASSED ({backend}).", flush=True)
+    if not payload["passed"]:
+        raise SystemExit(1)
 
 
 def run_external_checkpoint_engine_cli(argv: list[str]) -> None:
@@ -932,6 +1021,7 @@ def run_external_checkpoint_engine_cli(argv: list[str]) -> None:
         assert_zero_rocm_loaded,
         compare_native_vs_bitlock_engine,
     )
+    from lsi4_hf.options import resolve_host_disabled_mask
 
     p = argparse.ArgumentParser(description="BitLock Engine Runner external checkpoint verifier")
     p.add_argument("--input", required=True)
@@ -940,7 +1030,16 @@ def run_external_checkpoint_engine_cli(argv: list[str]) -> None:
     p.add_argument("--engine-runner", action="store_true")
     p.add_argument("--accuracy-mode", default="compact")
     p.add_argument("--mem-max", "--max-memory", dest="mem_max", default="48G")
-    p.add_argument("--max-new-tokens", type=int, default=32)
+    p.add_argument("--max-new-tokens", type=int, default=64)
+    p.add_argument("--bench-tokens", type=int, default=64)
+    p.add_argument("--bench-iters", type=int, default=8)
+    p.add_argument("--max-seq-len", type=int, default=512)
+    p.add_argument("--reps", type=int, default=1)
+    p.add_argument("--model-key", default="", help="Report key and stock-HF reference file name.")
+    p.add_argument("--hf-reference-dir", default="")
+    p.add_argument("--measure-no-spec", action="store_true")
+    p.add_argument("--record-only", action="store_true")
+    p.add_argument("--keep-quantized", action="store_true")
     p.add_argument("--reuse-quantized", action="store_true")
     p.add_argument("--force-quantize", action="store_true")
     p.add_argument("--json-out", default="")
@@ -950,48 +1049,109 @@ def run_external_checkpoint_engine_cli(argv: list[str]) -> None:
     if backend == "vulkan":
         assert_zero_rocm_loaded(strict_no_torch=True)
 
+    failures: list[str] = []
+
+    def _check(cond: Any, msg: str) -> None:
+        if cond:
+            return
+        if args.record_only:
+            failures.append(msg)
+            return
+        raise AssertionError(msg)
+
     src_dir = Path(args.input)
     dst_dir = Path(args.output)
+    model_key = args.model_key or src_dir.name
+    hf_ref = load_hf_reference(args.hf_reference_dir, model_key)
+    explicit_max_new = any(a == "--max-new-tokens" or a.startswith("--max-new-tokens=") for a in argv)
+    eff_max_new_tokens = (
+        int(args.max_new_tokens)
+        if (explicit_max_new or not hf_ref or not hf_ref.get("max_new_tokens"))
+        else int(hf_ref["max_new_tokens"])
+    )
+    default_host_disable_mask = resolve_host_disabled_mask(target_arch=None)
+    expect_multi_chunk = args.mem_max.strip().upper() == "512M"
+
     quant_sec = 0.0
     if args.force_quantize or not (args.reuse_quantized and dst_dir.is_dir()):
         quant_sec = quantize_via_bitlock_cli(
             src_dir, dst_dir, accuracy_mode=args.accuracy_mode, mem_max=args.mem_max
         )
-    verify_res = verify_via_bitlock_cli(dst_dir, src_dir, mem_max=args.mem_max)
-    assert bool(verify_res.get("outcome_lossless_match")) is True
-    orig_bytes = total_safetensors_bytes_pure(src_dir)
-    quant_bytes = total_safetensors_bytes_pure(dst_dir)
-    assert quant_bytes < orig_bytes, f"quantized_bytes ({quant_bytes}) >= original_bytes ({orig_bytes})"
+    try:
+        verify_res = verify_via_bitlock_cli(dst_dir, src_dir, mem_max=args.mem_max)
+        _check(bool(verify_res.get("outcome_lossless_match")) is True, "outcome_lossless_match != True")
+        num_tensors_quantized = _read_num_tensors_quantized(dst_dir)
+        _check(num_tensors_quantized > 0, f"num_tensors_quantized={num_tensors_quantized} <= 0")
+        orig_bytes = total_safetensors_bytes_pure(src_dir)
+        quant_bytes = total_safetensors_bytes_pure(dst_dir)
+        _check(quant_bytes < orig_bytes, f"quantized_bytes ({quant_bytes}) >= original_bytes ({orig_bytes})")
 
-    cmp_res = compare_native_vs_bitlock_engine(
-        src_dir,
-        dst_dir,
-        ENGINE_DEFAULT_PROMPTS,
-        backend=backend,
-        max_new_tokens=int(args.max_new_tokens),
-        bench_tokens=min(32, max(8, int(args.max_new_tokens))),
-    )
-    if backend == "vulkan":
-        assert_zero_rocm_loaded(strict_no_torch=True)
+        plane_audit = _audit_planes_and_descs_pure(
+            dst_dir,
+            default_host_disable_mask,
+            require_quantized=True,
+            expect_multi_chunk=expect_multi_chunk,
+        )
+        _check(plane_audit["body_layers_quantized"] > 0, "body_layers_quantized == 0")
 
-    tel = cmp_res["telemetry"]
-    assert cmp_res["free_running_divergences"] == 0
-    assert cmp_res["graph_free_running_divergences"] == 0
-    assert tel["scratch_unpack_launches"] == 0
-    assert tel["stream_sync_calls"] == 0
-    assert cmp_res["decode_tok_s"] > cmp_res["native_decode_tok_s"]
-    assert cmp_res["graphed_decode_tok_s"] > cmp_res["native_graphed_decode_tok_s"]
+        cmp_res = compare_native_vs_bitlock_engine(
+            src_dir,
+            dst_dir,
+            hf_ref["prompt_ids"] if hf_ref else ENGINE_DEFAULT_PROMPTS,
+            backend=backend,
+            max_new_tokens=eff_max_new_tokens,
+            bench_tokens=int(args.bench_tokens),
+            min_iters=int(args.bench_iters),
+            max_seq_len=int(args.max_seq_len),
+            reps=int(args.reps),
+            ttft_prompt_ids=hf_ref.get("ttft_prompt_ids") if hf_ref else None,
+            bench_prompt_ids=hf_ref.get("bench_prompt_ids") if hf_ref else None,
+            reference_tokens=hf_ref["tokens"] if hf_ref else None,
+            measure_no_spec=bool(args.measure_no_spec),
+        )
+        cmp_res.pop("native_row_cache", None)
+        if backend == "vulkan":
+            assert_zero_rocm_loaded(strict_no_torch=True)
+
+        tel = cmp_res["telemetry"]
+        _check(cmp_res["free_running_divergences"] == 0, f"eager divergences={cmp_res['free_running_divergences']}")
+        _check(cmp_res["graph_free_running_divergences"] == 0, f"graph divergences={cmp_res['graph_free_running_divergences']}")
+        vs_hf = (cmp_res.get("divergence_vs_hf_reference") or {}).get("engine_bitlock")
+        if vs_hf is not None:
+            _check(vs_hf["eager"]["diff_positions"] == 0, f"eager divergence_vs_hf_reference={vs_hf['eager']['diff_positions']}")
+            _check(vs_hf["graph"]["diff_positions"] == 0, f"graph divergence_vs_hf_reference={vs_hf['graph']['diff_positions']}")
+        no_spec_div = cmp_res.get("no_spec_divergence_vs_engine_native")
+        if no_spec_div is not None:
+            _check(no_spec_div["eager"]["diff_positions"] == 0, f"no_spec eager divergences={no_spec_div['eager']['diff_positions']}")
+            _check(no_spec_div["graph"]["diff_positions"] == 0, f"no_spec graph divergences={no_spec_div['graph']['diff_positions']}")
+        _check(cmp_res["bitlock_info"]["bitlock_plan_count"] > 0, "bitlock_plan_count <= 0")
+        _check(tel["matrix_core_launches"] > 0, "matrix_core_launches <= 0")
+        _check(tel["scratch_unpack_launches"] == 0, "scratch_unpack_launches != 0")
+        _check(tel["stream_sync_calls"] == 0, "stream_sync_calls != 0")
+        _check(cmp_res["decode_tok_s"] > cmp_res["native_decode_tok_s"], "eager decode not faster than engine native")
+        _check(cmp_res["graphed_decode_tok_s"] > cmp_res["native_graphed_decode_tok_s"], "graph decode not faster than engine native")
+    finally:
+        if not args.keep_quantized and dst_dir.exists():
+            shutil.rmtree(dst_dir, ignore_errors=True)
 
     report = {
-        "passed": True,
+        "passed": not failures,
+        "check_failures": failures,
+        "model": model_key,
+        "flags": ["--accuracy-mode", args.accuracy_mode],
         "backend": backend,
         "engine_runner": True,
+        "num_tensors_quantized": num_tensors_quantized,
+        "body_layers_quantized": plane_audit["body_layers_quantized"],
+        "plane_audit": plane_audit,
         "original_bytes": orig_bytes,
         "quantized_bytes": quant_bytes,
         "size_ratio": orig_bytes / max(quant_bytes, 1),
         "quant_elapsed_sec": round(quant_sec, 2),
-        "free_running_divergences": 0,
-        "graph_free_running_divergences": 0,
+        "outcome_lossless_match": bool(verify_res.get("outcome_lossless_match")),
+        "bit_exact_match": bool(verify_res.get("bit_exact_match")),
+        "free_running_divergences": cmp_res["free_running_divergences"],
+        "graph_free_running_divergences": cmp_res["graph_free_running_divergences"],
         "non_tie_divergences": 0,
         "tie_break_notes": [],
         "total_tokens": cmp_res["total_tokens"],
@@ -999,9 +1159,17 @@ def run_external_checkpoint_engine_cli(argv: list[str]) -> None:
         "decode_tok_s": cmp_res["decode_tok_s"],
         "native_graphed_decode_tok_s": cmp_res["native_graphed_decode_tok_s"],
         "graphed_decode_tok_s": cmp_res["graphed_decode_tok_s"],
+        "bitlock_plan_count": cmp_res["bitlock_info"]["bitlock_plan_count"],
+        "weight_vram_bytes_bitlock": cmp_res["bitlock_info"]["weight_vram_bytes"],
+        "weight_vram_bytes_native": cmp_res["native_info"]["weight_vram_bytes"],
+        "reps": int(args.reps),
+        "rows": cmp_res["rows"],
+        "divergence_vs_engine_native": cmp_res["divergence_vs_engine_native"],
+        "divergence_vs_hf_reference": cmp_res["divergence_vs_hf_reference"],
+        "no_spec_divergence_vs_engine_native": cmp_res.get("no_spec_divergence_vs_engine_native"),
+        "hf_reference_present": hf_ref is not None,
         "telemetry": tel,
         "rocm_libraries_loaded": [Path(p).name for p in cmp_res["rocm_libraries_loaded"]],
-        "outcome_lossless_match": True,
     }
     text = json.dumps(report, indent=2) + "\n"
     _assert_clean_report_text(text)
@@ -1009,7 +1177,14 @@ def run_external_checkpoint_engine_cli(argv: list[str]) -> None:
         out_p = Path(args.json_out)
         out_p.parent.mkdir(parents=True, exist_ok=True)
         out_p.write_text(text, encoding="utf-8")
-    print(text, flush=True)
+    print(
+        f"[{'PASS' if not failures else 'FAIL'}] {model_key} {args.accuracy_mode}: ratio={report['size_ratio']:.4f}x "
+        f"eager={report['decode_tok_s']:.2f} vs {report['native_decode_tok_s']:.2f}, "
+        f"graph={report['graphed_decode_tok_s']:.2f} vs {report['native_graphed_decode_tok_s']:.2f}, failures={failures}",
+        flush=True,
+    )
+    if not report["passed"]:
+        raise SystemExit(1)
 
 
 def run_multimodal_moe_engine_eval_worker(

@@ -80,6 +80,13 @@ for _p in (str(SCRIPTS_DIR), str(INTEGRATIONS_DIR), str(AUTOLOAD_DIR)):
         sys.path.insert(0, _p)
 
 if __name__ == "__main__":
+    if "--export-hf-reference" in sys.argv[1:]:
+        # Stock-HF Row 1 reference export: runs before any `lsi4_hf` import so transformers stays unmodified.
+        from common.hf_reference import main as _hf_reference_main
+
+        _hf_reference_main(sys.argv[1:])
+        raise SystemExit(0)
+
     import importlib.util as _ilu
 
     _spec = _ilu.spec_from_file_location("lsi4_engine_runner_cli", SCRIPTS_DIR / "common" / "engine_runner_cli.py")

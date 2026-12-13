@@ -1080,12 +1080,27 @@ def _run_pure_gpu_vllm_check(vllm_dir: Path, backend: str = "hip") -> dict[str, 
     verify_checkpoint_via_cli(lsi4_bin, out_dir, in_dir, mem_max="2G")
 
     with safe_open(str(out_dir / "model.safetensors"), framework="pt", device="cpu") as f:
+        out_keys = set(f.keys())
         lin_desc = f.get_tensor("model.layers.0.self_attn.q_proj.lsi4_desc")
         lin_planes = f.get_tensor("model.layers.0.self_attn.q_proj.lsi4_planes")
         lm_desc = f.get_tensor("lm_head.lsi4_desc")
         lm_planes = f.get_tensor("lm_head.lsi4_planes")
-        r_desc = f.get_tensor("model.layers.0.mlp.gate.lsi4_desc")
-        r_planes = f.get_tensor("model.layers.0.mlp.gate.lsi4_planes")
+        if "model.layers.0.mlp.gate.lsi4_desc" in out_keys:
+            r_desc = f.get_tensor("model.layers.0.mlp.gate.lsi4_desc")
+            r_planes = f.get_tensor("model.layers.0.mlp.gate.lsi4_planes")
+            r_passthrough_w = None
+        else:
+            # Sub-threshold (`< 16` tiles, e.g. `16x256` = `4` tiles) BF16 routers are intentionally
+            # preserved verbatim `Passthrough` under `Rule #1`'s `bf16_non_d2p` firewall.
+            assert "model.layers.0.mlp.gate.weight" in out_keys, (
+                "model.layers.0.mlp.gate missing both lsi4_desc and verbatim Passthrough weight"
+            )
+            r_desc = None
+            r_planes = None
+            r_passthrough_w = f.get_tensor("model.layers.0.mlp.gate.weight")
+            assert torch.equal(r_passthrough_w.view(torch.uint16), w_router.view(torch.uint16)), (
+                "verbatim Passthrough router weight did not round-trip bit-exact"
+            )
         st_g_desc = f.get_tensor("model.layers.0.mlp.stacked_experts.gate_proj.lsi4_desc")
         st_g_planes = f.get_tensor("model.layers.0.mlp.stacked_experts.gate_proj.lsi4_planes")
         st_u_desc = f.get_tensor("model.layers.0.mlp.stacked_experts.up_proj.lsi4_desc")
@@ -1194,22 +1209,24 @@ def _run_pure_gpu_vllm_check(vllm_dir: Path, backend: str = "hip") -> dict[str, 
     lm_method.process_weights_after_loading(lm_layer)
     lm_layer = lm_layer.to("cuda")
 
-    router_layer = nn.Module()
+    router_layer = None
     router_method = vllm_cfg.get_quant_method(nn.Linear(hidden_dim, num_experts, bias=False), "model.layers.0.mlp.gate")
     assert isinstance(router_method, Lsi4VllmLinearMethod) and router_method.is_router_gate
-    router_method.create_weights(
-        router_layer,
-        input_size_per_partition=hidden_dim,
-        output_partition_sizes=[num_experts],
-        input_size=hidden_dim,
-        output_size=num_experts,
-        params_dtype=torch.bfloat16,
-        planes_byte_len=r_planes.numel(),
-    )
-    router_layer.lsi4_desc.data.copy_(r_desc)
-    router_layer.lsi4_planes.data.copy_(r_planes)
-    router_layer = router_layer.to("cuda")
-    router_method.process_weights_after_loading(router_layer)
+    if r_desc is not None and r_planes is not None:
+        router_layer = nn.Module()
+        router_method.create_weights(
+            router_layer,
+            input_size_per_partition=hidden_dim,
+            output_partition_sizes=[num_experts],
+            input_size=hidden_dim,
+            output_size=num_experts,
+            params_dtype=torch.bfloat16,
+            planes_byte_len=r_planes.numel(),
+        )
+        router_layer.lsi4_desc.data.copy_(r_desc)
+        router_layer.lsi4_planes.data.copy_(r_planes)
+        router_layer = router_layer.to("cuda")
+        router_method.process_weights_after_loading(router_layer)
 
     # 2. Pure-GPU `Lsi4VllmMoeMethod` (stacked 3D, per-expert 2D, and single-projection grouped).
     vllm_moe_st = nn.Module()
@@ -1294,7 +1311,13 @@ def _run_pure_gpu_vllm_check(vllm_dir: Path, backend: str = "hip") -> dict[str, 
     y_lm_ref = F.linear(x_gpu[:1].to(torch.float32), w_lm_head.to("cuda", dtype=torch.float32)).to(torch.bfloat16)
     assert int(y_lm.argmax(dim=-1).item()) == int(y_lm_ref.argmax(dim=-1).item())
 
-    r_logits = router_method.apply(router_layer, x_gpu)
+    r_passthrough_w_gpu = (
+        r_passthrough_w.to("cuda", dtype=torch.float32) if r_passthrough_w is not None else None
+    )
+    if router_layer is not None:
+        r_logits = router_method.apply(router_layer, x_gpu)
+    else:
+        r_logits = F.linear(x_gpu.to(torch.float32), r_passthrough_w_gpu).to(torch.bfloat16)
     r_ref = F.linear(x_gpu.to(torch.float32), w_router.to("cuda", dtype=torch.float32)).to(torch.bfloat16)
     assert torch.equal(r_logits.view(torch.uint16), r_ref.view(torch.uint16))
 
@@ -1361,7 +1384,11 @@ def _run_pure_gpu_vllm_check(vllm_dir: Path, backend: str = "hip") -> dict[str, 
         for _ in range(3):
             _ = lin_method.apply(lin_layer, x_gpu, bias=b_gpu)
             _ = lm_method.apply(lm_layer, x_gpu[:1])
-            rl = router_method.apply(router_layer, x_gpu)
+            rl = (
+                router_method.apply(router_layer, x_gpu)
+                if router_layer is not None
+                else F.linear(x_gpu.to(torch.float32), r_passthrough_w_gpu).to(torch.bfloat16)
+            )
             tw, ti = compute_lossless_topk_routing(rl, top_k=top_k)
             _ = moe_method.apply(vllm_moe_st, x_gpu, tw, ti)
             _ = moe_method.apply(vllm_moe_pe, x_gpu, router_logits=rl, top_k=top_k)
@@ -1383,7 +1410,8 @@ def _run_pure_gpu_vllm_check(vllm_dir: Path, backend: str = "hip") -> dict[str, 
     bl_moe_st.close()
     _destroy_vllm_plan(lin_layer)
     _destroy_vllm_plan(lm_layer)
-    _destroy_vllm_plan(router_layer)
+    if router_layer is not None:
+        _destroy_vllm_plan(router_layer)
     _destroy_vllm_moe_plan(vllm_moe_st)
     _destroy_vllm_moe_plan(vllm_moe_pe)
     _destroy_vllm_moe_plan(vllm_moe_grp)
@@ -1507,7 +1535,7 @@ def main() -> None:
             )
         finally:
             shutil.rmtree(vllm_work_dir, ignore_errors=True)
-            if ephemeral_dir == DEFAULT_EPHEMERAL_DIR:
+            if ephemeral_dir == DEFAULT_EPHEMERAL_DIR and args.worker_result_json is None:
                 shutil.rmtree(ephemeral_dir, ignore_errors=True)
         return
 

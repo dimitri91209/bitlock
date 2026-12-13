@@ -446,6 +446,152 @@ class BitLockEngineRunner:
             pass
 
 
+def _sample_stats(samples: Sequence[float]) -> dict[str, Any]:
+    """Return `{median, min, max, samples}` for timing samples (sorted-order median, no float sums)."""
+    vals = sorted(float(v) for v in samples)
+    if not vals:
+        return {"median": 0.0, "min": 0.0, "max": 0.0, "samples": []}
+    return {"median": vals[len(vals) // 2], "min": vals[0], "max": vals[-1], "samples": [float(v) for v in samples]}
+
+
+def count_token_divergences(
+    reference: Sequence[Sequence[int]],
+    candidate: Sequence[Sequence[int]],
+) -> dict[str, Any]:
+    """
+    Compare free-running greedy token lists prompt by prompt over the reference length.
+    A reference that stopped early at EOS (`len(ref) < len(cand)`) is compared up to `len(ref)`;
+    a truncated candidate (`len(cand) < len(ref)`) counts all missing tokens (`len(ref) - len(cand)`)
+    as divergences so truncated/empty outputs never pass silently.
+    """
+    diff_positions = 0
+    diverged_prompts = 0
+    total = 0
+    first_idx: list[int | None] = []
+    n_prompts = max(len(reference), len(candidate))
+    for p_idx in range(n_prompts):
+        if p_idx >= len(reference) or p_idx >= len(candidate):
+            rem = len(reference[p_idx]) if p_idx < len(reference) else max(1, len(candidate[p_idx]))
+            diff_positions += rem
+            total += rem
+            diverged_prompts += 1
+            first_idx.append(0)
+            continue
+        ref = reference[p_idx]
+        cand = candidate[p_idx]
+        n_common = min(len(ref), len(cand))
+        first: int | None = None
+        for i in range(n_common):
+            total += 1
+            if int(ref[i]) != int(cand[i]):
+                diff_positions += 1
+                if first is None:
+                    first = i
+        if len(cand) < len(ref):
+            missing = len(ref) - len(cand)
+            total += missing
+            diff_positions += missing
+            if first is None:
+                first = n_common
+        if first is not None:
+            diverged_prompts += 1
+        first_idx.append(first)
+    return {
+        "diff_positions": diff_positions,
+        "diverged_prompts": diverged_prompts,
+        "compared_tokens": total,
+        "first_divergence_index": first_idx,
+    }
+
+
+def _build_ttft_dict(r: BitLockEngineRunner, ttft_prompt_ids: Sequence[int] | None, reps: int) -> dict[str, Any] | None:
+    """Measure TTFT (`ms`) and prefill throughput (`tok/s`) on `ttft_prompt_ids` after 1 warmup pass."""
+    if not ttft_prompt_ids:
+        return None
+    tp = [int(x) for x in ttft_prompt_ids]
+    r.generate_greedy(tp, max_new_tokens=1)
+    ttft_ms = [r.generate_greedy(tp, max_new_tokens=1)["prefill_ms"] for _ in range(max(1, int(reps)))]
+    st = _sample_stats(ttft_ms)
+    return {
+        "prompt_tokens": len(tp),
+        "ttft_ms": st,
+        "prefill_tok_s_median": (float(len(tp)) * 1000.0 / st["median"]) if st["median"] > 0 else 0.0,
+    }
+
+
+def measure_engine_row(
+    model_dir: str | Path,
+    prompt_id_lists: Sequence[Sequence[int]],
+    *,
+    backend: str = "vulkan",
+    max_new_tokens: int = 32,
+    bench_prompt: Sequence[int] | None = None,
+    bench_tokens: int = 32,
+    warmup_ms: int = 150,
+    min_iters: int = 8,
+    max_seq_len: int = 256,
+    reps: int = 1,
+    ttft_prompt_ids: Sequence[int] | None = None,
+    env_overrides: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    """
+    Measure one benchmark row on `BitLockEngineRunner`: free-running greedy tokens (eager and
+    graph), `reps` independent decode timings (each the runner's own median over `min_iters`),
+    and optional TTFT / prefill throughput on `ttft_prompt_ids`.
+
+    `env_overrides` (for example `{"LSI4_SELF_SPEC": "0"}`) is applied before the runner is
+    created, because the Rust runtime reads these variables once at model construction, and is
+    restored afterwards.
+    """
+    saved_env: dict[str, str | None] = {}
+    for k, v in (env_overrides or {}).items():
+        saved_env[k] = os.environ.get(k)
+        os.environ[k] = v
+    try:
+        with BitLockEngineRunner(model_dir, backend=backend, max_seq_len=max_seq_len) as r:
+            info = r.info()
+            r.reset_telemetry()
+            toks_eager, first_logits = r.eval_greedy_prompts(
+                prompt_id_lists, max_new_tokens=max_new_tokens, use_graph=False, return_first_logits=True
+            )
+            toks_graph, _ = r.eval_greedy_prompts(
+                prompt_id_lists, max_new_tokens=max_new_tokens, use_graph=True, return_first_logits=False
+            )
+            tel = r.get_telemetry()
+            bp = [int(x) for x in bench_prompt] if bench_prompt is not None else list(prompt_id_lists[0])
+            eager_s: list[float] = []
+            graph_s: list[float] = []
+            for _ in range(max(1, int(reps))):
+                eager_s.append(
+                    r.measure_decode_tok_s(
+                        bp, gen_tokens=bench_tokens, warmup_ms=warmup_ms, min_iters=min_iters, use_graph=False
+                    )["tok_per_sec"]
+                )
+                graph_s.append(
+                    r.measure_decode_tok_s(
+                        bp, gen_tokens=bench_tokens, warmup_ms=warmup_ms, min_iters=min_iters, use_graph=True
+                    )["tok_per_sec"]
+                )
+            ttft = _build_ttft_dict(r, ttft_prompt_ids, reps)
+    finally:
+        for k, old in saved_env.items():
+            if old is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = old
+    return {
+        "info": info,
+        "telemetry": tel,
+        "tokens_eager": toks_eager,
+        "tokens_graph": toks_graph,
+        "first_logits": first_logits,
+        "decode_eager": _sample_stats(eager_s),
+        "decode_graph": _sample_stats(graph_s),
+        "ttft": ttft,
+        "env_overrides": dict(env_overrides or {}),
+    }
+
+
 def compare_native_vs_bitlock_engine(
     native_dir: str | Path,
     quant_dir: str | Path,
@@ -456,177 +602,193 @@ def compare_native_vs_bitlock_engine(
     warmup_ms: int = 150,
     min_iters: int = 8,
     max_seq_len: int = 256,
+    reps: int = 1,
+    ttft_prompt_ids: Sequence[int] | None = None,
+    bench_prompt_ids: Sequence[int] | None = None,
+    reference_tokens: Sequence[Sequence[int]] | None = None,
+    measure_no_spec: bool = False,
+    native_row: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """
-    Execute an unmodified native `.safetensors` baseline and a compressed BitLock checkpoint
-    sequentially through `BitLockEngineRunner` on the exact same GPU backend (`vulkan` or `hip`),
-    measuring free-running greedy token parity (0 ties/teacher-forced) and Eager + Graph `tok/s`.
+    Benchmark an unmodified native `.safetensors` checkpoint and a quantized BitLock checkpoint
+    on `BitLockEngineRunner`:
+      - When `native_row is None` and combined weights fit in `<= 8 GiB` on 32 GiB RDNA 4, hold
+        both runners co-resident and interleave `nat_eager -> bl_eager -> nat_graph -> bl_graph`
+        repetition by repetition at identical GPU thermal / SMU boost state.
+      - For large checkpoints (`> 8 GiB` combined) or when `native_row` is supplied on diagnostic
+        `--disable-*` cases, run one runner at a time so VRAM never holds both.
+      - Optionally measure a BitLock ablation row with `LSI4_SELF_SPEC=0` (`measure_no_spec`).
     """
     prompt_id_lists: list[list[int]] = [
         encode_prompt_ids(native_dir, p) if isinstance(p, str) else [int(x) for x in p]
         for p in prompts_or_ids
     ]
-    bench_prompt = prompt_id_lists[0]
+    bp = [int(x) for x in bench_prompt_ids] if bench_prompt_ids is not None else list(prompt_id_lists[0])
+    common = dict(
+        backend=backend,
+        max_new_tokens=max_new_tokens,
+        bench_prompt=bp,
+        bench_tokens=bench_tokens,
+        warmup_ms=warmup_ms,
+        min_iters=min_iters,
+        max_seq_len=max_seq_len,
+        reps=reps,
+        ttft_prompt_ids=ttft_prompt_ids,
+    )
 
-    # Measure decode throughput under symmetric GPU thermal/boost state when combined weights fit
-    # comfortably in VRAM (<= 8 GiB on 32 GiB RDNA 4); fall back to sequential runs for large models.
-    nat_disk = sum(p.stat().st_size for p in Path(native_dir).glob("*.safetensors"))
-    bl_disk = sum(p.stat().st_size for p in Path(quant_dir).glob("*.safetensors"))
-    paired_steady_state = (nat_disk + bl_disk) <= (8 * 1024 * 1024 * 1024)
+    nat_disk = sum(int(p.stat().st_size) for p in Path(native_dir).glob("*.safetensors"))
+    bl_disk = sum(int(p.stat().st_size) for p in Path(quant_dir).glob("*.safetensors"))
+    paired_steady_state = (native_row is None) and ((nat_disk + bl_disk) <= (8 * 1024 * 1024 * 1024))
 
     if paired_steady_state:
-        with BitLockEngineRunner(native_dir, backend=backend, max_seq_len=max_seq_len) as nat, \
-             BitLockEngineRunner(quant_dir, backend=backend, max_seq_len=max_seq_len) as bl:
-            nat_info = nat.info()
+        with BitLockEngineRunner(native_dir, backend=backend, max_seq_len=max_seq_len) as nat_r, \
+             BitLockEngineRunner(quant_dir, backend=backend, max_seq_len=max_seq_len) as bl_r:
+            nat_info = nat_r.info()
             assert not nat_info["is_bitlock_checkpoint"], (
                 f"Native baseline '{native_dir}' must be unmodified .safetensors, not BitLock"
             )
-            bl_info = bl.info()
+            bl_info = bl_r.info()
             assert bl_info["is_bitlock_checkpoint"], (
                 f"BitLock checkpoint '{quant_dir}' did not bind compressed BitLock plans"
             )
-            nat_tokens_eager, nat_logits = nat.eval_greedy_prompts(
-                prompt_id_lists,
-                max_new_tokens=max_new_tokens,
-                use_graph=False,
-                return_first_logits=True,
+            nat_r.reset_telemetry()
+            nat_toks_e, nat_logits = nat_r.eval_greedy_prompts(
+                prompt_id_lists, max_new_tokens=max_new_tokens, use_graph=False, return_first_logits=True
             )
-            bl.reset_telemetry()
-            bl_tokens_eager, bl_logits = bl.eval_greedy_prompts(
-                prompt_id_lists,
-                max_new_tokens=max_new_tokens,
-                use_graph=False,
-                return_first_logits=True,
+            nat_toks_g, _ = nat_r.eval_greedy_prompts(
+                prompt_id_lists, max_new_tokens=max_new_tokens, use_graph=True, return_first_logits=False
             )
-            bl_tokens_graph, _ = bl.eval_greedy_prompts(
-                prompt_id_lists,
-                max_new_tokens=max_new_tokens,
-                use_graph=True,
-                return_first_logits=False,
+            nat_tel = nat_r.get_telemetry()
+
+            bl_r.reset_telemetry()
+            bl_toks_e, bl_logits = bl_r.eval_greedy_prompts(
+                prompt_id_lists, max_new_tokens=max_new_tokens, use_graph=False, return_first_logits=True
             )
-            bl_tel = bl.get_telemetry()
-            nat_eager = nat.measure_decode_tok_s(
-                bench_prompt,
-                gen_tokens=bench_tokens,
-                warmup_ms=warmup_ms,
-                min_iters=min_iters,
-                use_graph=False,
+            bl_toks_g, _ = bl_r.eval_greedy_prompts(
+                prompt_id_lists, max_new_tokens=max_new_tokens, use_graph=True, return_first_logits=False
             )
-            bl_eager = bl.measure_decode_tok_s(
-                bench_prompt,
-                gen_tokens=bench_tokens,
-                warmup_ms=warmup_ms,
-                min_iters=min_iters,
-                use_graph=False,
-            )
-            nat_graph = nat.measure_decode_tok_s(
-                bench_prompt,
-                gen_tokens=bench_tokens,
-                warmup_ms=warmup_ms,
-                min_iters=min_iters,
-                use_graph=True,
-            )
-            bl_graph = bl.measure_decode_tok_s(
-                bench_prompt,
-                gen_tokens=bench_tokens,
-                warmup_ms=warmup_ms,
-                min_iters=min_iters,
-                use_graph=True,
-            )
+            bl_tel = bl_r.get_telemetry()
+
+            nat_eager_s: list[float] = []
+            bl_eager_s: list[float] = []
+            nat_graph_s: list[float] = []
+            bl_graph_s: list[float] = []
+            for _ in range(max(1, int(reps))):
+                nat_eager_s.append(
+                    nat_r.measure_decode_tok_s(
+                        bp, gen_tokens=bench_tokens, warmup_ms=warmup_ms, min_iters=min_iters, use_graph=False
+                    )["tok_per_sec"]
+                )
+                bl_eager_s.append(
+                    bl_r.measure_decode_tok_s(
+                        bp, gen_tokens=bench_tokens, warmup_ms=warmup_ms, min_iters=min_iters, use_graph=False
+                    )["tok_per_sec"]
+                )
+                nat_graph_s.append(
+                    nat_r.measure_decode_tok_s(
+                        bp, gen_tokens=bench_tokens, warmup_ms=warmup_ms, min_iters=min_iters, use_graph=True
+                    )["tok_per_sec"]
+                )
+                bl_graph_s.append(
+                    bl_r.measure_decode_tok_s(
+                        bp, gen_tokens=bench_tokens, warmup_ms=warmup_ms, min_iters=min_iters, use_graph=True
+                    )["tok_per_sec"]
+                )
+            nat_ttft = _build_ttft_dict(nat_r, ttft_prompt_ids, reps)
+            bl_ttft = _build_ttft_dict(bl_r, ttft_prompt_ids, reps)
+
+        nat = {
+            "info": nat_info,
+            "telemetry": nat_tel,
+            "tokens_eager": nat_toks_e,
+            "tokens_graph": nat_toks_g,
+            "first_logits": nat_logits,
+            "decode_eager": _sample_stats(nat_eager_s),
+            "decode_graph": _sample_stats(nat_graph_s),
+            "ttft": nat_ttft,
+            "env_overrides": {},
+        }
+        bl = {
+            "info": bl_info,
+            "telemetry": bl_tel,
+            "tokens_eager": bl_toks_e,
+            "tokens_graph": bl_toks_g,
+            "first_logits": bl_logits,
+            "decode_eager": _sample_stats(bl_eager_s),
+            "decode_graph": _sample_stats(bl_graph_s),
+            "ttft": bl_ttft,
+            "env_overrides": {},
+        }
     else:
-        with BitLockEngineRunner(native_dir, backend=backend, max_seq_len=max_seq_len) as nat:
-            nat_info = nat.info()
-            assert not nat_info["is_bitlock_checkpoint"], (
-                f"Native baseline '{native_dir}' must be unmodified .safetensors, not BitLock"
-            )
-            nat_tokens_eager, nat_logits = nat.eval_greedy_prompts(
-                prompt_id_lists,
-                max_new_tokens=max_new_tokens,
-                use_graph=False,
-                return_first_logits=True,
-            )
-            nat_eager = nat.measure_decode_tok_s(
-                bench_prompt,
-                gen_tokens=bench_tokens,
-                warmup_ms=warmup_ms,
-                min_iters=min_iters,
-                use_graph=False,
-            )
-            nat_graph = nat.measure_decode_tok_s(
-                bench_prompt,
-                gen_tokens=bench_tokens,
-                warmup_ms=warmup_ms,
-                min_iters=min_iters,
-                use_graph=True,
-            )
+        nat = native_row if native_row is not None else measure_engine_row(native_dir, prompt_id_lists, **common)
+        assert not nat["info"]["is_bitlock_checkpoint"], (
+            f"Native baseline '{native_dir}' must be unmodified .safetensors, not BitLock"
+        )
+        bl = measure_engine_row(quant_dir, prompt_id_lists, **common)
+        assert bl["info"]["is_bitlock_checkpoint"], (
+            f"BitLock checkpoint '{quant_dir}' did not bind compressed BitLock plans"
+        )
 
-        with BitLockEngineRunner(quant_dir, backend=backend, max_seq_len=max_seq_len) as bl:
-            bl_info = bl.info()
-            assert bl_info["is_bitlock_checkpoint"], (
-                f"BitLock checkpoint '{quant_dir}' did not bind compressed BitLock plans"
-            )
-            bl.reset_telemetry()
-            bl_tokens_eager, bl_logits = bl.eval_greedy_prompts(
-                prompt_id_lists,
-                max_new_tokens=max_new_tokens,
-                use_graph=False,
-                return_first_logits=True,
-            )
-            bl_tokens_graph, _ = bl.eval_greedy_prompts(
-                prompt_id_lists,
-                max_new_tokens=max_new_tokens,
-                use_graph=True,
-                return_first_logits=False,
-            )
-            bl_tel = bl.get_telemetry()
-            bl_eager = bl.measure_decode_tok_s(
-                bench_prompt,
-                gen_tokens=bench_tokens,
-                warmup_ms=warmup_ms,
-                min_iters=min_iters,
-                use_graph=False,
-            )
-            bl_graph = bl.measure_decode_tok_s(
-                bench_prompt,
-                gen_tokens=bench_tokens,
-                warmup_ms=warmup_ms,
-                min_iters=min_iters,
-                use_graph=True,
-            )
+    no_spec = (
+        measure_engine_row(quant_dir, prompt_id_lists, env_overrides={"LSI4_SELF_SPEC": "0"}, **common)
+        if measure_no_spec
+        else None
+    )
 
-    divs_eager = 0
-    divs_graph = 0
-    total_tokens = 0
-    for nt, bt_e, bt_g in zip(nat_tokens_eager, bl_tokens_eager, bl_tokens_graph):
-        for a, b_e, b_g in zip(nt, bt_e, bt_g):
-            total_tokens += 1
-            if a != b_e:
-                divs_eager += 1
-            if a != b_g:
-                divs_graph += 1
+    vs_native_eager = count_token_divergences(nat["tokens_eager"], bl["tokens_eager"])
+    vs_native_graph = count_token_divergences(nat["tokens_eager"], bl["tokens_graph"])
 
     max_logit_diff = 0.0
-    for nl, bl_l in zip(nat_logits, bl_logits):
+    nat_first_logits = nat.get("first_logits") or []
+    bl_first_logits = bl.get("first_logits") or []
+    for nl, bl_l in zip(nat_first_logits, bl_first_logits):
         for a, b in zip(nl, bl_l):
             d = abs(a - b)
             if d > max_logit_diff:
                 max_logit_diff = d
 
-    return {
+    def _vs_ref(row: dict[str, Any] | None) -> dict[str, Any] | None:
+        if row is None or reference_tokens is None:
+            return None
+        return {
+            "eager": count_token_divergences(reference_tokens, row["tokens_eager"]),
+            "graph": count_token_divergences(reference_tokens, row["tokens_graph"]),
+        }
+
+    def _slim(row: dict[str, Any] | None) -> dict[str, Any] | None:
+        if row is None:
+            return None
+        return {k: v for k, v in row.items() if k not in ("first_logits",)}
+
+    out: dict[str, Any] = {
         "backend": backend,
-        "free_running_divergences": divs_eager,
-        "graph_free_running_divergences": divs_graph,
-        "total_tokens": total_tokens,
+        "free_running_divergences": vs_native_eager["diff_positions"],
+        "graph_free_running_divergences": vs_native_graph["diff_positions"],
+        "total_tokens": vs_native_eager["compared_tokens"],
         "max_first_logit_abs_diff": max_logit_diff,
-        "native_decode_tok_s": nat_eager["tok_per_sec"],
-        "decode_tok_s": bl_eager["tok_per_sec"],
-        "native_graphed_decode_tok_s": nat_graph["tok_per_sec"],
-        "graphed_decode_tok_s": bl_graph["tok_per_sec"],
-        "native_info": nat_info,
-        "bitlock_info": bl_info,
-        "telemetry": bl_tel,
+        "native_decode_tok_s": nat["decode_eager"]["median"],
+        "decode_tok_s": bl["decode_eager"]["median"],
+        "native_graphed_decode_tok_s": nat["decode_graph"]["median"],
+        "graphed_decode_tok_s": bl["decode_graph"]["median"],
+        "native_info": nat["info"],
+        "bitlock_info": bl["info"],
+        "telemetry": bl["telemetry"],
         "rocm_libraries_loaded": scan_loaded_rocm_libraries(),
+        "rows": {"engine_native": _slim(nat), "engine_bitlock": _slim(bl), "engine_bitlock_no_spec": _slim(no_spec)},
+        "divergence_vs_engine_native": {"eager": vs_native_eager, "graph": vs_native_graph},
+        "divergence_vs_hf_reference": {
+            "engine_native": _vs_ref(nat),
+            "engine_bitlock": _vs_ref(bl),
+            "engine_bitlock_no_spec": _vs_ref(no_spec),
+        },
+        "native_row_cache": nat,
     }
+    if no_spec is not None:
+        out["no_spec_divergence_vs_engine_native"] = {
+            "eager": count_token_divergences(nat["tokens_eager"], no_spec["tokens_eager"]),
+            "graph": count_token_divergences(nat["tokens_eager"], no_spec["tokens_graph"]),
+        }
+    return out
 
 
 __all__ = [
@@ -637,6 +799,8 @@ __all__ = [
     "Lsi4RuntimeTelemetryC",
     "assert_zero_rocm_loaded",
     "compare_native_vs_bitlock_engine",
+    "count_token_divergences",
     "encode_prompt_ids",
+    "measure_engine_row",
     "scan_loaded_rocm_libraries",
 ]
