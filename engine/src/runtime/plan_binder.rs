@@ -15140,6 +15140,14 @@ impl Lsi4Runtime {
             let row_offs_words_tot = num_chunks_64k * m_pad16_tot + 1;
             let scale_offset = (aux_offset + row_offs_words_tot * 4 + 255) & !255;
 
+            let read_u32_at_byte = |slice: &[u8], byte_off: usize| -> u32 {
+                u32::from_le_bytes([
+                    slice[byte_off],
+                    slice[byte_off + 1],
+                    slice[byte_off + 2],
+                    slice[byte_off + 3],
+                ])
+            };
             let mut total_csr_nnz = 0usize;
             for c in &parsed_chunks {
                 let m_pad16_c = c.chunk_rows.div_ceil(16) * 16;
@@ -15147,7 +15155,7 @@ impl Lsi4Runtime {
                 if end_bo + 4 > c.pslice.len() {
                     return Ok(None);
                 }
-                total_csr_nnz += read_u32_le(c.pslice, end_bo) as usize;
+                total_csr_nnz += read_u32_at_byte(c.pslice, end_bo) as usize;
             }
             let csr_bytes_padded = ((total_csr_nnz * 4).max(16) + 15) & !15;
             let mut merged_pdata = vec![0u8; scale_offset + csr_bytes_padded];
@@ -15191,8 +15199,8 @@ impl Lsi4Runtime {
                     if ch_end_bo + 4 > c.pslice.len() {
                         return Ok(None);
                     }
-                    let beg_c_ch = read_u32_le(c.pslice, ch_beg_bo);
-                    let end_c_ch = read_u32_le(c.pslice, ch_end_bo);
+                    let beg_c_ch = read_u32_at_byte(c.pslice, ch_beg_bo);
+                    let end_c_ch = read_u32_at_byte(c.pslice, ch_end_bo);
                     let nnz_c_ch = end_c_ch.saturating_sub(beg_c_ch) as usize;
                     let rows_copy_c = if c_idx + 1 == parsed_chunks.len() {
                         m_pad16_c
@@ -15200,7 +15208,7 @@ impl Lsi4Runtime {
                         c.chunk_rows
                     };
                     for r in 0..rows_copy_c {
-                        let ro_c = read_u32_le(
+                        let ro_c = read_u32_at_byte(
                             c.pslice,
                             (c.hdr.aux_offset as usize) + (ch * m_pad16_c + r) * 4,
                         );
@@ -17413,6 +17421,80 @@ mod tests {
                     "L3MC embed mismatch id_dt={id_dt} ti={ti}"
                 );
             }
+        }
+
+        // L3MC 16-row-aligned 2-chunk Embed (`fast_concat_ok == true` with CSR outliers in both chunks).
+        let aligned_m0 = 64usize;
+        let aligned_m1 = 64usize;
+        let aligned_m_tot = aligned_m0 + aligned_m1;
+        let aligned_k = 256usize;
+        let w_aligned_u16 = make_synthetic_bf16_matrix_u16(aligned_m_tot, aligned_k, 0xA116_0001, true);
+        let enc_al0 = encode_tcas_v3(
+            &TcasV3EncodeSpec {
+                native_dtype: DtypeCode::BF16,
+                activation_dtype: DtypeCode::BF16 as u8,
+                role: TensorRole::EmbedOrTiedLmHead,
+                accuracy_mode: AccuracyMode::OutputReferredBH7,
+                m_rows: aligned_m0 as u32,
+                k_cols: aligned_k as u32,
+                ..Default::default()
+            },
+            bytemuck::cast_slice(&w_aligned_u16[..aligned_m0 * aligned_k]),
+        )
+        .unwrap();
+        let enc_al1 = encode_tcas_v3(
+            &TcasV3EncodeSpec {
+                native_dtype: DtypeCode::BF16,
+                activation_dtype: DtypeCode::BF16 as u8,
+                role: TensorRole::EmbedOrTiedLmHead,
+                accuracy_mode: AccuracyMode::OutputReferredBH7,
+                m_rows: aligned_m1 as u32,
+                k_cols: aligned_k as u32,
+                ..Default::default()
+            },
+            bytemuck::cast_slice(&w_aligned_u16[aligned_m0 * aligned_k..]),
+        )
+        .unwrap();
+        assert!(!enc_al0.passthrough_preferred);
+        assert!(!enc_al1.passthrough_preferred);
+        let l3mc_al_bytes = pack_multi_chunk_v3(vec![
+            (aligned_m0 as u32, enc_al0.payload),
+            (aligned_m1 as u32, enc_al1.payload),
+        ]);
+        let mut l3mc_al_desc = enc_al0.desc;
+        l3mc_al_desc.m_rows = aligned_m_tot as u32;
+        l3mc_al_desc.flags |= DESC_FLAG_IS_MULTI_CHUNK_PLANES;
+        l3mc_al_desc.planes_byte_len = l3mc_al_bytes.len() as u64;
+        let al_emb_plan = rt
+            .create_embed_plan(
+                &l3mc_al_desc,
+                l3mc_al_bytes.as_ptr() as *const c_void,
+                l3mc_al_bytes.len(),
+                None,
+                LSI4_MEM_ALL_HOST,
+            )
+            .unwrap();
+        assert!(matches!(al_emb_plan.fast, PrecompiledEmbedFast::VulkanMultiChunkEmbed(_)));
+        let al_ids = [0usize, 1, 63, 64, 65, 127];
+        let al_ids_i32: Vec<i32> = al_ids.iter().map(|&v| v as i32).collect();
+        let mut y_al_emb = vec![0u16; al_ids.len() * aligned_k];
+        rt.exec_embed_plan(
+            &al_emb_plan,
+            al_ids_i32.as_ptr() as *const c_void,
+            LSI4_DTYPE_I32,
+            y_al_emb.as_mut_ptr() as *mut c_void,
+            LSI4_DTYPE_BF16,
+            al_ids.len() as u32,
+            LSI4_MEM_ALL_HOST,
+            std::ptr::null_mut(),
+        )
+        .unwrap();
+        for (ti, &row_id) in al_ids.iter().enumerate() {
+            assert_eq!(
+                &y_al_emb[ti * aligned_k..(ti + 1) * aligned_k],
+                &w_aligned_u16[row_id * aligned_k..(row_id + 1) * aligned_k],
+                "L3MC 16-row-aligned embed CSR mismatch ti={ti} row_id={row_id}"
+            );
         }
 
         // 5. dequant_desc on subfmt 32 (including Inf/NaN/-0.0 + Row-CSR escapes) verifying 0 bit mismatches.
