@@ -8,11 +8,11 @@
 > **Pre-Alpha Software:** Runtime APIs, shader sets, tile layouts, and supported model architectures may change at any time. GitHub Releases are cut at periodic checkpoints and generally lag behind `main`. Hardware performance reports from non-RDNA-4 GPUs (NVIDIA, Intel Arc, Apple Silicon, AMD RDNA 2/3, mobile) are very welcome via GitHub Issues.
 
 > [!NOTE]
-> **`BF16` Status (`main` vs. `v0.3.2` Release):** Pure-integer `U-D2P-BF16(4)` (`subfmt 32`) is now implemented and active on `main`. If you are running the older `v0.3.2` release tag where `BF16` `--compact` mode had issues, pass `--strict` or `--disable-bf16`, or build directly from `main`.
+> **`BF16` Status (`v0.4.0` / `main`):** Pure-integer `U-D2P-BF16(4)` (`subfmt 32`) is active and end-to-end verified on Vulkan `1.3+` across all `BF16` models (`Qwen3-8B`, `OLMoE-1B-7B`, `TinyLlama-1.1B`, and `27/27` multimodal/MoE cases) with `0 / 192` flips vs. unquantized pure-integer Vulkan Native. (If you are still on `v0.3.2`, upgrade to `v0.4.0` / `main` and re-quantize `BF16` checkpoints with `--accuracy-mode compact`.)
 
-**BitLock** (`bitlock` / `lsi4` v0.3) is a **data-free, bit-exact weight compressor and zero-decompression Vulkan `1.3+` GPU runtime** for `.safetensors` models across **`FP32`**, **`FP16`**, **`BF16`**, **`FP8`** (`E4M3` / `E5M2`), **`INT8`**, **`GPTQ` / `AWQ` `INT4`**, and **`NVFP4`**.
+**BitLock** `v0.4.0` (`bitlock` / `lsi4` v0.3 container) is a **data-free, bit-exact weight compressor and zero-decompression Vulkan `1.3+` GPU runtime** for `.safetensors` models across **`FP32`**, **`FP16`**, **`BF16`**, **`FP8`** (`E4M3` / `E5M2`), **`INT8`**, **`GPTQ` / `AWQ` `INT4`**, and **`NVFP4`**.
 
-**Docs & Proofs:** [Architecture & Math](docs/ARCHITECTURE.md) · [Benchmarks](docs/BENCHMARKS.md) · [CLI & Serving](docs/CLI_AND_SERVING.md) · [`620` Lean `4.35.0` Theorems (`0` `sorryAx`)](proofs/README.md) · [Accumulator Law](proofs/ACCUMULATOR_WIDTH_REFERENCE.md) · [`275` Vulkan SPIR-V Shaders (`114` `0 OpTypeFloat`)](gpu_vulkan/VULKAN_SPIRV_AUDIT.json) · [Known Issues](KNOWN_ISSUES.md) · [DOI](https://doi.org/10.5281/zenodo.24671233) · [Apache-2.0](LICENSE)
+**Docs & Proofs:** [Architecture & Math](docs/ARCHITECTURE.md) · [Benchmarks](docs/BENCHMARKS.md) · [CLI & Serving](docs/CLI_AND_SERVING.md) · [Disabling Dtypes & Passthrough](docs/CLI_AND_SERVING.md#5-disabling-dtypes--passthrough-behavior) · [`633` Lean `4.35.0` Theorems (`0` `sorryAx`)](proofs/README.md) · [Accumulator Law](proofs/ACCUMULATOR_WIDTH_REFERENCE.md) · [`275` Vulkan SPIR-V Shaders (`126` enforced / `153` actual `0 OpTypeFloat`)](gpu_vulkan/VULKAN_SPIRV_AUDIT.json) · [Known Issues](KNOWN_ISSUES.md) · [DOI](https://doi.org/10.5281/zenodo.24671233) · [Apache-2.0](LICENSE)
 
 ---
 
@@ -22,9 +22,9 @@ BitLock has **two distinct jobs** that are designed around each other:
 
 ### Purpose of BitLock Quantization (Offline, CPU, Data-Free)
 - **Shrink weights without losing a single bit:** Instead of rounding weights to lower precision (lossy quantization) or wrapping shards in variable-length bitstreams (`zstd`, `LZ4`, Huffman, `ANS`), BitLock lifts finite floating-point weights into exact dyadic integers (`clz` octave windows + optional lossless `H_64` Walsh–Hadamard rotation over $\mathbb{Z}$) and packs redundant exponent, sign, and zero bits into fixed `256`-byte-aligned `[16 x 64]` GPU tiles.
-- **Zero calibration data & strict safety gate:** Compression depends only on the weights themselves. Every tensor is checked offline: if a compressed format cannot simultaneously **reduce bytes** and **beat native GPU latency**, the tensor stays verbatim `Passthrough`.
+- **Zero calibration data & strict safety gate:** Compression depends only on the weights themselves. Every tensor is checked offline: if a compressed format cannot simultaneously **reduce bytes** and **beat native GPU latency**, the tensor stays verbatim [`Passthrough`](docs/CLI_AND_SERVING.md#5-disabling-dtypes--passthrough-behavior).
 - **Reversible & stackable:** `bitlock verify` / `dequantize` reconstructs the unmodified `.safetensors` weights bit-for-bit (`0` weight error), and BitLock can compress already-quantized `FP8`, `INT8`, `GPTQ INT4`, and `NVFP4` checkpoints further without re-quantizing them.
-- **Automatic RAM-safe CPU multithreading:** Offline `quantize-model`, `verify`, and `dequantize` probe live available RAM natively across Linux/Android (`/proc/meminfo` + `cgroup v2`), macOS (Mach `host_statistics64`), and Windows (`GlobalMemoryStatusEx`) and run a scoped `rayon` pool capped at `<= 80%` of CPU threads and strictly within `--max-memory` (with `100%` byte-identical `1`-thread == `N`-thread output; override with `--threads` / `BITLOCK_THREADS`).
+- **Automatic RAM-safe CPU multithreading:** Offline `quantize-model`, `quantize`, `verify`, and `dequantize` probe live available RAM natively across Linux/Android (`/proc/meminfo` + `cgroup v2`), macOS (Mach `host_statistics64`), and Windows (`GlobalMemoryStatusEx`) and run a scoped `rayon` pool capped at `<= 80%` of CPU threads and strictly within `--max-memory` (with `100%` byte-identical `1`-thread == `N`-thread output; override with `--threads` / `BITLOCK_THREADS`).
 
 ### Purpose of the BitLock Runtime (GPU Execution, Vulkan `1.3+`)
 - **Execute compressed tiles directly from VRAM:** GPUs stream the smaller `[16 x 64]` integer tiles directly into hardware integer dot-product (`OpSDot`) and Cooperative Matrix (`SINT8` `CoopMat`) units with **zero dense weight unpacking**, zero per-token host syncs, and zero steady-state allocations.
@@ -58,7 +58,7 @@ BitLock has **two distinct jobs** that are designed around each other:
 BitLock avoids blanket `"zero flips everywhere"` claims. Here is the exact arithmetic boundary on `main`:
 
 - **Weight storage & round-trip (`bitlock verify` / `dequantize`):** **Mathematically `100%` bit-exact** across all `7` supported input dtypes (`0` byte mismatches vs. unmodified `.safetensors`).
-- **Quantized `BF16` matmuls (`U-D2P-BF16(4)` `subfmt 32`), `ExactFunnel`, `ConvND` `im2col`, `MoE` Top-`k` combine, & residual adds:** **`100%` pure integer (`0 OpTypeFloat`, `114 / 275` SPIR-V shaders)** up to one final integer `RNE` cast — bit-identical to unquantized pure-integer `Passthrough`.
+- **Quantized `BF16` matmuls (`U-D2P-BF16(4)` `subfmt 32`), `ExactFunnel`, `ConvND` `im2col`, `MoE` Top-`k` combine, & residual adds:** **`100%` pure integer (`0 OpTypeFloat`, `126` statically enforced / `153` actual out of `275` SPIR-V shaders)** up to one final integer `RNE` cast — bit-identical to unquantized pure-integer `Passthrough`.
 - **Non-matmul activation backbone (`gpu_vulkan/backbone/`):** **`RMSNorm`, `LayerNorm`, `RoPE`, `Softmax` / tiled online-softmax Attention, `SiLU` / `SwiGLU`, and `GELU` still execute on `FP32` float reductions and SPIR-V hardware transcendentals today.** Because `FP32` accumulation rounds at intermediate steps (causing `FP32 -> BF16/FP16` double-rounding) and SPIR-V transcendentals (`rsqrt`, `exp`, `sin`/`cos`, `erf`, `tanh`) allow `1–4` ULP vendor tolerances, **full cross-vendor end-to-end bitwise determinism is not yet complete** until Roadmap Item `#6` moves the backbone to strict integer math.
 - **Token parity vs. PyTorch / `hipBLASLt`:** Standard PyTorch/BLAS matmuls use order-dependent `FP32` accumulation trees, whereas BitLock matmuls use single-RNE integer accumulation. Matching `0` greedy token flips against PyTorch on our test suites is an **empirical verification result**, not a mathematical impossibility of divergence on arbitrary prompts or hardware.
 
@@ -70,18 +70,18 @@ Fresh `main` measurements (`3` reps, `0` PyTorch/ROCm libs, `0` stream syncs, `1
 
 | Model (`Dtype`) | Disk (`Saved`) | Vulkan Decode (`Eager / Graph`) | vs. VK Native |
 | :--- | :---: | :---: | :---: |
-| **`Qwen3-8B`** (`BF16`) | `16.4 -> 11.9 GB` (`-27.3%`) | **`23.6 / 23.8 tok/s`** | **`1.91x`** |
-| **`OLMoE-1B-7B`** (`BF16`, `64` exp) | `13.8 -> 10.0 GB` (`-27.9%`) | **`111.2 / 113.8 tok/s`** | **`3.75x`** |
-| **`TinyLlama-1.1B`** (`BF16`) | `2.20 -> 1.59 GB` (`-27.9%`) | **`129.3 / 132.7 tok/s`** | **`1.91x`** |
-| **`Pythia-410M`** (`FP16`) | `911 -> 846 MB` (`-7.1%`) | **`237.9 / 247.7 tok/s`** | **`2.05x`** |
-| **`TinyLlama-1.1B`** (`FP32`) | `4.40 -> 3.85 GB` (`-12.6%`) | **`72.5 / 73.2 tok/s`** | **`2.10x`** |
-| **`TinyLlama-1.1B`** (`FP8 E4M3`) | `1.23 -> 1.10 GB` (`-10.3%`) | **`116.5 / 118.4 tok/s`** | **`1.17x`** |
-| **`TinyLlama-1.1B`** (`W8A8 INT8`) | `1.23 -> 1.16 GB` (`-5.9%`) | **`108.9 / 110.7 tok/s`** | **`1.27x`** |
-| **`TinyLlama-1.1B`** (`GPTQ INT4`) | `768 -> 696 MB` (`-9.4%`) | **`127.0 / 130.2 tok/s`** | **`1.53x`** |
-| **`TinyLlama-1.1B`** (`NVFP4`) | `807 -> 735 MB` (`-9.0%`) | **`146.5 / 150.0 tok/s`** | **`1.50x`** |
+| **`Qwen3-8B`** (`BF16`) | `16.4 -> 11.9 GB` (`-27.3%`) | **`23.5 / 23.7 tok/s`** | **`1.91x`** |
+| **`OLMoE-1B-7B`** (`BF16`, `64` exp) | `13.8 -> 10.0 GB` (`-27.9%`) | **`110.5 / 113.4 tok/s`** | **`3.73x`** |
+| **`TinyLlama-1.1B`** (`BF16`) | `2.20 -> 1.59 GB` (`-27.9%`) | **`128.0 / 131.4 tok/s`** | **`1.91x`** |
+| **`Pythia-410M`** (`FP16`) | `911 -> 846 MB` (`-7.1%`) | **`237.4 / 247.2 tok/s`** | **`2.05x`** |
+| **`TinyLlama-1.1B`** (`FP32`) | `4.40 -> 3.85 GB` (`-12.6%`) | **`72.3 / 73.1 tok/s`** | **`2.11x`** |
+| **`TinyLlama-1.1B`** (`FP8 E4M3`) | `1.23 -> 1.10 GB` (`-10.3%`) | **`115.6 / 117.4 tok/s`** | **`1.17x`** |
+| **`TinyLlama-1.1B`** (`W8A8 INT8`) | `1.23 -> 1.16 GB` (`-5.9%`) | **`107.8 / 110.0 tok/s`** | **`1.27x`** |
+| **`TinyLlama-1.1B`** (`GPTQ INT4`) | `768 -> 696 MB` (`-9.4%`) | **`126.9 / 130.1 tok/s`** | **`1.54x`** |
+| **`TinyLlama-1.1B`** (`NVFP4`) | `807 -> 735 MB` (`-9.0%`) | **`146.1 / 149.3 tok/s`** | **`1.50x`** |
 
-- **Parity:** All **`9 / 9`** checkpoints matched unquantized Vulkan Native **`0 / 192` flips** (Eager & Graph, `0` ties; `Qwen3-8B`, `Pythia-410M`, `FP32`, `W8A8`, and `GPTQ` also matched stock PyTorch Ref `0` flips).
-- **Static Gates:** `620` Lean `4.35.0` theorems (`0` `sorryAx`), `275` Vulkan SPIR-V shaders (`114` `0 OpTypeFloat`), `27/27` self-tests, `0` unlocked math-hazard findings.
+- **Parity:** All **`9 / 9`** checkpoints (`23/23` standard cases incl. `512M` multi-chunk + `OLMoE-1B-7B` + `Qwen3-8B`) matched unquantized Vulkan Native **`0 / 192` flips** (Eager & Graph, `0` ties; `Qwen3-8B`, `Pythia-410M`, `FP32`, `W8A8`, and `GPTQ` also matched stock PyTorch Ref `0` flips), and **`27 / 27`** universal multimodal, diverse MoE, and pure-GPU `lsi4_vllm` cases passed with `0` divergences.
+- **Static Gates:** `633` Lean `4.35.0` theorems (`0` `sorryAx`), `275` Vulkan SPIR-V shaders (`126` enforced / `153` actual `0 OpTypeFloat`), `27/27` self-tests, `0` unlocked math-hazard findings.
 
 ---
 

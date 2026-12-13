@@ -39,7 +39,7 @@ Weights rotate offline with zero float ops and zero rounding drift, suppressing 
 
 ### 1.3 Deterministic RAM-Bounded Offline Multithreading
 
-Offline `quantize-model`, `verify`, and `dequantize` resolve live host memory natively across Linux/Android (`/proc/meminfo` + `cgroup v2`), macOS (Mach `host_statistics64` / `sysctlbyname`), and Windows (`GlobalMemoryStatusEx`) in `engine/src/common/size_parser.rs`. Using exact integer arithmetic in `engine/src/packaging/memory_budget.rs`, the worker count is capped at both `<= 80%` of logical CPUs (`max(floor(4 * cpus / 5), 1)`) and the conservative RAM-safe ceiling (`max(floor(min(live_avail_ram, max_memory) / 256 MiB), 1)`). All parallel tile-row and tensor-batch encoding/decoding runs inside a scoped `rayon::ThreadPool` (`0` global pool mutation, `0` OS `fork`) and commits outputs in strict original tensor/tile order so `N`-thread checkpoints match `1`-thread checkpoints bit-for-bit (`SHA-256` identical).
+Offline `quantize-model`, `quantize`, `verify`, and `dequantize` resolve live host memory natively across Linux/Android (`/proc/meminfo` + `cgroup v2`), macOS (Mach `host_statistics64` / `sysctlbyname`), and Windows (`GlobalMemoryStatusEx`) in `engine/src/common/size_parser.rs`. Using exact integer arithmetic in `engine/src/packaging/memory_budget.rs`, the worker count is capped at both `<= 80%` of logical CPUs (`max(floor(4 * cpus / 5), 1)`) and the conservative RAM-safe ceiling (`max(floor(min(live_avail_ram, max_memory) / 256 MiB), 1)`). All parallel tile-row and tensor-batch encoding/decoding runs inside a scoped `rayon::ThreadPool` (`0` global pool mutation, `0` OS `fork`) and commits outputs in strict original tensor/tile order so `N`-thread checkpoints match `1`-thread checkpoints bit-for-bit (`SHA-256` identical).
 
 ---
 
@@ -86,12 +86,12 @@ Each width lives in its own standalone header (`sticky_int32`, `sticky_int64`, `
 
 ## 4. Current `0 OpTypeFloat` Boundary
 
-- **Pure Integer Today (`114 / 275` SPIR-V `1.6` shaders, `0 OpTypeFloat`):** All `U-D2P-BF16(4)` (`subfmt 32`) weight matmuls, `BF16` `Passthrough`, `ExactFunnel`, `Conv1d`/`2d`/`3d` `im2col`, `MoE` Top-`k` combine, and residual fusions (`add2`, `add3`, `scale_add`, `mean_pool_seq`, `depthwise_conv1d`).
+- **Pure Integer Today (`275` audited SPIR-V `1.6` shaders: `126` statically enforced `0 OpTypeFloat`, `153` total `0 OpTypeFloat` via `spirv-dis`):** All `U-D2P-BF16(4)` (`subfmt 32`) weight matmuls, `BF16` `Passthrough`, `ExactFunnel`, `Conv1d`/`2d`/`3d` `im2col`, `MoE` Top-`k` combine, and residual fusions (`add2`, `add3`, `scale_add`, `mean_pool_seq`, `depthwise_conv1d`).
 - **Still `FP32` Float Today (`gpu_vulkan/backbone/`):** Non-matmul activation ops (**`RMSNorm`**, **`LayerNorm`**, **`RoPE`**, **`Softmax`** / online-softmax **Attention**, **`SiLU`/`SwiGLU`**, and **`GELU`**) still use `FP32` reductions and hardware SPIR-V transcendentals (`rsqrt`, `exp`, `sin`/`cos`, `erf`, `tanh`). Moving these to Lean-certified pure-integer math is **Roadmap Item #6**.
 
 ---
 
-## 5. Lean `4.35.0` Formal Verification Suite (`620` Audited Theorems)
+## 5. Lean `4.35.0` Formal Verification Suite (`633` Audited Theorems)
 
 All proofs in [`proofs/LosslessSparseInt4/`](../proofs/README.md) compile against Lean `4.35.0` `Init` alone (`0` Mathlib, `0` `sorryAx`, strictly `{propext, Classical.choice, Quot.sound}` axioms) and pass independent `leanchecker --fresh LosslessSparseInt4` verification:
 
@@ -108,4 +108,4 @@ All proofs in [`proofs/LosslessSparseInt4/`](../proofs/README.md) compile agains
 - **`UniversalBf16DisjointTwoPlaneFormat.lean`** — Standalone `U-D2P-BF16(4)` (`subfmt 32`) format bijection and `1,424 B` tile disk-shrink proof.
 - **`UniversalVulkanRuntimeComplexity.lean`** — `13`-shader modular pure-integer `BF16` runtime blueprint, `16 KiB` LDS bounds, `64K`-chunked `Row-CSR`, indirect `uvec2` cold path, and `PROTO_V1–V5b` proofs.
 - **`D2pPrefillAndMoeCoopMat.lean`** — `PROTO_V6–V8` CoopMat prefill, grouped-route MoE CoopMat worklist & `WG_NCOLS=16` LDS, and `32`-octave `deep_win` slow-remainder bounds.
-- **`AxiomAudit.lean`** — Exhaustive `#print axioms` audit across all `620` exported theorems ([`proofs/BUILD_AND_AXIOM_LOG.txt`](../proofs/BUILD_AND_AXIOM_LOG.txt)).
+- **`AxiomAudit.lean`** — Exhaustive `#print axioms` audit across all `633` exported theorems (`137` Primary + `496` Supporting; [`proofs/BUILD_AND_AXIOM_LOG.txt`](../proofs/BUILD_AND_AXIOM_LOG.txt)).

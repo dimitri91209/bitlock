@@ -27,13 +27,19 @@ max_memory: "60G"
 # (for example `"8G"`, `"24G"`, or `"auto"` for ~85% of free GPU video memory).
 vram_max: "auto"
 
+# Offline CPU worker threads for `quantize-model`, `quantize`, `verify`, and `dequantize`
+# (`"auto"` uses <= 80% of logical CPUs capped strictly within the RAM budget, or set an integer).
+threads: "auto"
+
 # Lossless quantization mode (`0.0`-ULP exactness across `BF16`, `FP16`, `FP32`, `FP8`, `NVFP4`,
 # `INT8`, `INT4`, `GPTQ`, and `AWQ` checkpoints):
-#   compact : Default lossless mode (command-line equivalent `--accuracy-mode bh7`). Uses lossless
-#             multi-slice `32`-bit integer Matrix-Core tiles on speed-winning `2D`/`3D` projections,
-#             Two-Plane Exact-Funnel (`Plane-A` + `RowEnvelope` + `Plane-B`) on language-model
-#             vocabulary output heads, negative-zero `-0.0 -> +0.0` canonicalization, and canonical
-#             `NaN` payloads, leaving any speed-losing or disabled tensors in their native dtype.
+#   compact : Recommended lossless mode (command-line `--accuracy-mode compact`, alias `bh7`;
+#             raw CLI without `--config` or `--accuracy-mode` defaults to `strict`). Uses lossless
+#             multi-slice `32`-bit integer Matrix-Core tiles on speed-winning `2D`/`3D` projections
+#             (`U-D2P-BF16(4)` `subfmt 32` for `BF16`), Two-Plane Exact-Funnel (`Plane-A` +
+#             `RowEnvelope` + `Plane-B`) on language-model vocabulary output heads, negative-zero
+#             `-0.0 -> +0.0` canonicalization, and canonical `NaN` payloads, leaving any
+#             speed-losing or disabled tensors in their native dtype.
 #   strict  : Bitwise-identical lossless round-trip across every tensor (`--accuracy-mode strict`),
 #             preserving verbatim `-0.0` and distinct `NaN` bit payloads without Two-Plane
 #             Exact-Funnel splitting.
@@ -77,6 +83,7 @@ disable:
   bf16: false         # `BF16` output planes
   fp16: false         # `FP16` output planes
   fp32: false         # `FP32` output planes
+  f64: false          # `FP64` output planes
 
 # Optional OpenAI-compatible HTTP serving parameters consumed by `bitlock emit-configs --config bitlock.yaml`.
 serve:

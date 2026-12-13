@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "bitlock"
-version = "0.3.0"
+version = "0.4.0"
 description = "BitLock: Universal lossless & greedy-exact safetensors quantizer and GPU/CPU runtime"
 readme = "README.md"
 license = { text = "Apache-2.0" }

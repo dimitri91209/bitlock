@@ -1,8 +1,8 @@
-# `LosslessSparseInt4` — Lean 4.35.0 Formal Verification Suite (BitLock v0.3)
+# `LosslessSparseInt4` — Lean 4.35.0 Formal Verification Suite (BitLock v0.4.0 / `lsi4` v0.3)
 
 SPDX-License-Identifier: Apache-2.0 — Copyright (c) 2026 BitLock Maintainers & Contributors
 
-Self-contained machine-checked proofs for **Bit-Exact Lossless Floating-Point Inference & Storage via TOPS-Tiered `H_64` Residual Peeling, Zero-Divergence Exponent-Delta / Two-Plane `ExactFunnel`, Direct `32`-Bit Integer Matrix-Core Tiles (`subfmt 20`/`21`/`31`), Sticky-LSB Accumulators, & Zen 4 `AVX-512 VNNI` Unsigned Bias Hoisting** in **Lean 4.35.0** (`leanprover/lean4:v4.35.0`, `Init`-only, zero Mathlib / external package dependencies, zero `sorry`, zero `admit`, zero compiler-trusted tactics, zero kernel-bypass options, and strictly `{propext, Classical.choice, Quot.sound}` foundational axioms).
+Self-contained machine-checked proofs for **Bit-Exact Lossless Floating-Point Inference & Storage via TOPS-Tiered `H_64` Residual Peeling, Zero-Divergence Exponent-Delta / Two-Plane `ExactFunnel`, Direct `32`-Bit Integer Matrix-Core Tiles (`subfmt 20`/`21`/`32`), Sticky-LSB Accumulators, & Zen 4 `AVX-512 VNNI` Unsigned Bias Hoisting** in **Lean 4.35.0** (`leanprover/lean4:v4.35.0`, `Init`-only, zero Mathlib / external package dependencies, zero `sorry`, zero `admit`, zero compiler-trusted tactics, zero kernel-bypass options, and strictly `{propext, Classical.choice, Quot.sound}` foundational axioms).
 
 ## Core Mathematical Foundations: Float-to-Dyadic-Integer Lifting & Narrow Sticky-LSB Accumulators vs. 4,288-Bit Superaccumulators
 
@@ -34,7 +34,7 @@ Full cold-build compiler output, `#print axioms` verification across all `633` e
 
 ## Module & Primary Theorem Index (`633` Audited Theorems Across `13` Proof Modules — `17` Module Files + `AxiomAudit`)
 
-| Module | Primary Theorem | Formalized Result (`SPEC.md` & BitLock v0.3 Contracts) |
+| Module | Primary Theorem | Formalized Result (BitLock v0.4.0 / `lsi4` v0.3 Contracts) |
 |---|---|---|
 | `LosslessSparseInt4/DyadicOctaveBijection.lean` | `baost4_canonical_formats_wellFormed`, `fmtF64_wellFormed64` | Parameterized dyadic-octave floating-point layouts `(P, E_bits, bias)` across `FP8` `E5M2` (`P=2, S=2`), `FP8` `E4M3` (`P=3, S=2`), `BF16` (`P=7, S=3`), `FP16` (`P=10, S=4`), `FP32` (`P=23, S=7`), and `FP64` (`P=52, S=15`) (§2.1) |
 | `LosslessSparseInt4/DyadicOctaveBijection.lean` | `baost4_three_way_partition` | Disjoint exhaustive partition into `+0.0`, escape (`-0.0`, subnormals, `Inf`/`NaN`), and normal floats (§2.1) |
