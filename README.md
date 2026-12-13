@@ -24,6 +24,7 @@ BitLock has **two distinct jobs** that are designed around each other:
 - **Shrink weights without losing a single bit:** Instead of rounding weights to lower precision (lossy quantization) or wrapping shards in variable-length bitstreams (`zstd`, `LZ4`, Huffman, `ANS`), BitLock lifts finite floating-point weights into exact dyadic integers (`clz` octave windows + optional lossless `H_64` Walsh–Hadamard rotation over $\mathbb{Z}$) and packs redundant exponent, sign, and zero bits into fixed `256`-byte-aligned `[16 x 64]` GPU tiles.
 - **Zero calibration data & strict safety gate:** Compression depends only on the weights themselves. Every tensor is checked offline: if a compressed format cannot simultaneously **reduce bytes** and **beat native GPU latency**, the tensor stays verbatim `Passthrough`.
 - **Reversible & stackable:** `bitlock verify` / `dequantize` reconstructs the unmodified `.safetensors` weights bit-for-bit (`0` weight error), and BitLock can compress already-quantized `FP8`, `INT8`, `GPTQ INT4`, and `NVFP4` checkpoints further without re-quantizing them.
+- **Automatic RAM-safe CPU multithreading:** Offline `quantize-model`, `verify`, and `dequantize` probe live available RAM natively across Linux/Android (`/proc/meminfo` + `cgroup v2`), macOS (Mach `host_statistics64`), and Windows (`GlobalMemoryStatusEx`) and run a scoped `rayon` pool capped at `<= 80%` of CPU threads and strictly within `--max-memory` (with `100%` byte-identical `1`-thread == `N`-thread output; override with `--threads` / `BITLOCK_THREADS`).
 
 ### Purpose of the BitLock Runtime (GPU Execution, Vulkan `1.3+`)
 - **Execute compressed tiles directly from VRAM:** GPUs stream the smaller `[16 x 64]` integer tiles directly into hardware integer dot-product (`OpSDot`) and Cooperative Matrix (`SINT8` `CoopMat`) units with **zero dense weight unpacking**, zero per-token host syncs, and zero steady-state allocations.
@@ -63,14 +64,24 @@ BitLock avoids blanket `"zero flips everywhere"` claims. Here is the exact arith
 
 ---
 
-## 4. Benchmarks
+## 4. Benchmarks (`AMD Radeon AI PRO R9700`, `Vulkan 1.3+`)
 
-> [!NOTE]
-> **Fresh `main` (`U-D2P-BF16(4)`) Benchmark Sweep Queued Next:** Stale `subfmt 31` tables have been removed rather than left out of date. Full methodology, hardware specs, and refreshed end-to-end `4`-row tables (`HF + PyTorch ROCm` vs. `Pure BitLock Vulkan 1.3+`) live in **[`docs/BENCHMARKS.md`](docs/BENCHMARKS.md)**.
+Fresh `main` measurements (`3` reps, `0` PyTorch/ROCm libs, `0` stream syncs, `100%` bit-exact `bitlock verify` on every checkpoint). Full prefill (`TTFT@128`), `HF + PyTorch ROCm` comparison, and exact parity breakdown live in **[`docs/BENCHMARKS.md`](docs/BENCHMARKS.md)**:
 
-Current static & structural verification gates on `main`:
-- **Lean `4.35.0` Proofs:** `620` audited theorems (`Init`-only, `0` `sorryAx`, `leanchecker --fresh` PASS).
-- **Vulkan SPIR-V `1.6` Audit:** `275` audited shaders (`114` `0 OpTypeFloat`), `27/27` self-tests PASS, `0` unlocked Vulkan/Rust math-hazard findings.
+| Model (`Dtype`) | Disk (`Saved`) | Vulkan Decode (`Eager / Graph`) | vs. VK Native |
+| :--- | :---: | :---: | :---: |
+| **`Qwen3-8B`** (`BF16`) | `16.4 -> 11.9 GB` (`-27.3%`) | **`23.6 / 23.8 tok/s`** | **`1.91x`** |
+| **`OLMoE-1B-7B`** (`BF16`, `64` exp) | `13.8 -> 10.0 GB` (`-27.9%`) | **`111.4 / 114.1 tok/s`** | **`1.24x`** |
+| **`TinyLlama-1.1B`** (`BF16`) | `2.20 -> 1.59 GB` (`-27.9%`) | **`129.3 / 132.7 tok/s`** | **`1.91x`** |
+| **`Pythia-410M`** (`FP16`) | `911 -> 846 MB` (`-7.1%`) | **`237.9 / 247.7 tok/s`** | **`2.05x`** |
+| **`TinyLlama-1.1B`** (`FP32`) | `4.40 -> 3.85 GB` (`-12.6%`) | **`72.5 / 73.2 tok/s`** | **`2.10x`** |
+| **`TinyLlama-1.1B`** (`FP8 E4M3`) | `1.23 -> 1.10 GB` (`-10.3%`) | **`116.5 / 118.4 tok/s`** | **`1.17x`** |
+| **`TinyLlama-1.1B`** (`W8A8 INT8`) | `1.23 -> 1.16 GB` (`-5.9%`) | **`108.9 / 110.7 tok/s`** | **`1.27x`** |
+| **`TinyLlama-1.1B`** (`GPTQ INT4`) | `768 -> 696 MB` (`-9.4%`) | **`127.0 / 130.2 tok/s`** | **`1.53x`** |
+| **`TinyLlama-1.1B`** (`NVFP4`) | `807 -> 735 MB` (`-9.0%`) | **`146.5 / 150.0 tok/s`** | **`1.50x`** |
+
+- **Parity:** `8/8` integer-native checkpoints matched unquantized Vulkan Native **`0 / 192` flips** (`OLMoE` `Tier A` vs. `Tier B` pure-integer MoE matched `0 / 96`; `Qwen3-8B` also matched stock `HF + PyTorch ROCm` `0 / 192`).
+- **Static Gates:** `620` Lean `4.35.0` theorems (`0` `sorryAx`), `275` Vulkan SPIR-V shaders (`114` `0 OpTypeFloat`), `27/27` self-tests, `0` unlocked math-hazard findings.
 
 ---
 
@@ -119,7 +130,7 @@ One quantized `.safetensors` directory runs unmodified across all targets (`0` f
 | **Mobile — Adreno & Arm Mali / Immortalis** | `vulkan` | Supported (`Vulkan 1.3+`) |
 | **CPU-Only / Headless CI — Mesa `lavapipe`** | `vulkan` | Software ICD |
 
-*(Offline `quantize-model`, `verify`, `inspect`, and `dequantize` run natively on `x86_64` / `aarch64` CPUs. Dedicated `Zen 4 AVX-512 VNNI` and `CDNA 3/4` Wave64 inference ports are on the roadmap.)*
+*(Offline `quantize-model`, `verify`, `inspect`, and `dequantize` run natively on `x86_64` / `aarch64` CPUs across Linux, Android, macOS, and Windows with automatic `<= 80%` CPU / RAM-capped multithreading. Dedicated `Zen 4 AVX-512 VNNI` and `CDNA 3/4` Wave64 inference ports are on the roadmap.)*
 
 ---
 

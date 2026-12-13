@@ -110,10 +110,10 @@ $$
 
 Precedence order: `BITLOCK_*` env vars `<` `--config bitlock.yaml` `<` CLI flags.
 
-- **`quantize-model`** — Quantize a `.safetensors` directory or file (`--input`, `--output`, `--accuracy-mode compact|strict`, `--max-memory`, `--roofline-passthrough`).
-- **`verify`** — Bit-for-bit lossless verification against the unmodified original `.safetensors` (`--input`, `--original`, `--with-inspect`).
+- **`quantize-model`** — Quantize a `.safetensors` directory or file (`--input`, `--output`, `--accuracy-mode compact|strict`, `--max-memory`, `--threads`, `--roofline-passthrough`).
+- **`verify`** — Bit-for-bit lossless verification against the unmodified original `.safetensors` (`--input`, `--original`, `--with-inspect`, `--max-memory`, `--threads`).
 - **`inspect`** — Emit JSON breakdown of per-tensor formats, `Plane-A`/`Plane-B` sizes, and compression ratios.
-- **`dequantize`** — Reconstruct bit-exact native `.safetensors` shards from a quantized checkpoint.
+- **`dequantize`** — Reconstruct bit-exact native `.safetensors` shards from a quantized checkpoint (`--max-memory`, `--threads`).
 - **`gpu-verify`** — Run built-in hardware dequant, `ExactFunnel`, `NVFP4`, and parity self-tests (`--backend vulkan|hip|both`).
 - **`model-bench`** — Pure-Rust `Lsi4ModelRunner` greedy generation and throughput benchmark (`--model`, `--backend vulkan`, `--graph`).
 - **`emit-configs`** — Generate `vLLM`, `Transformers Serve`, `OpenCode`, and `Lemonade` configs.
@@ -123,6 +123,11 @@ Precedence order: `BITLOCK_*` env vars `<` `--config bitlock.yaml` `<` CLI flags
 - **`--accuracy-mode compact` (default):** Multi-slice integer tiles (`U-D2P-BF16(4)` `subfmt 32` for `BF16`), `-0.0 -> +0.0` dot-invariant canonicalization, and Two-Plane `ExactFunnel` on `lm_head`.
 - **`--accuracy-mode strict` (`--bitwise-strict`):** Preserves `-0.0`, subnormals, `±Inf`, and distinct `NaN` bit payloads everywhere.
 - **`--fp4` & `--disable-*`:** `FP4` (`E2M1`) output planes default off on GPUs without native `FP4` cores (`--fp4=true` enables them; existing `NVFP4` checkpoints always run losslessly). Lock out individual tiers with `--disable-{fp4,int4,sparse-int4,dense-int4,fp8,int8,bf16,fp16,fp32,f64}`.
+
+### Automatic CPU & RAM-Capped Multithreading (`--threads` / `--max-memory`)
+- **Cross-platform live RAM detection (`0` extra crates):** Queries native OS available RAM on Linux/Android (`/proc/meminfo` `MemAvailable` + `cgroup v2` `memory.max`), macOS (Mach `host_statistics64` / `sysctlbyname`), and Windows (`kernel32::GlobalMemoryStatusEx`), falling back safely when unavailable.
+- **Exact integer worker cap:** By default (`--threads auto`), BitLock builds a scoped `rayon` thread pool sized to `min(max(floor(4 * cpus / 5), 1), max(floor(effective_ram_budget / 256 MiB), 1))` — utilizing up to `80%` of logical CPU threads while keeping peak RSS strictly within `min(live_avail_ram, --max-memory)` and leaving Rayon's global pool untouched.
+- **Explicit override & determinism:** Pass `--threads <N>`, `BITLOCK_THREADS=<N>`, or `threads: <N>` in `bitlock.yaml` to request a specific worker count (still clamped to `>= 1` and the RAM-safe ceiling `ram_cap`). All output `.safetensors` / `.lsi4` files are written in deterministic tensor/tile order so `N`-thread output matches `1`-thread output byte-for-byte (`resolved_threads` is reported in JSON summaries).
 
 ---
 
@@ -135,6 +140,7 @@ Set relocation paths explicitly whenever moving binaries outside the repository 
 - **`LSI4_VULKAN_LIB`** *(default: system `libvulkan`)* — Custom `libvulkan.so.1` / `vulkan-1.dll` / `libMoltenVK.dylib` path.
 - **`BITLOCK_BACKEND` (`LSI4_BACKEND`)** *(default: `auto`)* — Force `vulkan` or `hip`.
 - **`BITLOCK_MAX_MEMORY` / `BITLOCK_VRAM_MAX`** *(default: `auto`)* — Cap host RAM (`512M`–`60G`) or GPU VRAM residency (`~85%` free VRAM when `auto`).
+- **`BITLOCK_THREADS` (`LSI4_THREADS`)** *(default: `auto`)* — Override offline CPU worker count for `quantize-model`, `quantize`, `verify`, and `dequantize` (`auto` caps at `<= 80%` of CPU threads and strictly within the RAM budget).
 - **`BITLOCK_LIB_PATH` (`LSI4_LIB_PATH`)** *(default: `<repo>/engine/target/release`)* — Locate `liblsi4.so` / `.dylib` / `.dll` for Python integrations.
 - **`BITLOCK_HIP_LIB` / `BITLOCK_HIPBLASLT_LIB`** *(default: auto-probed)* — Explicit `libamdhip64.so.7` / `libhipblaslt.so.1` paths when `/opt/rocm` is absent.
 - **`LSI4_VULKAN_FORCE_{TIER,STORAGE}` / `SUBGROUP_SIZE` / `LOCAL_SIZE_X`** *(default: `auto`)* — Diagnostic overrides (`{a,b,c}`, `{full,core13}`, subgroup `{8..128}`, workgroup `{64,128,256}`) for cross-vendor testing.

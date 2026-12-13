@@ -37,6 +37,10 @@ $$
 
 Weights rotate offline with zero float ops and zero rounding drift, suppressing channel outliers by `3.1x–4.8x`. Natural zero and `2:4` sparse tiles are screened *before* $H_{64}$ because $H_{64}$ densifies single-lane spikes (`h64_canonical_sparse_densification`).
 
+### 1.3 Deterministic RAM-Bounded Offline Multithreading
+
+Offline `quantize-model`, `verify`, and `dequantize` resolve live host memory natively across Linux/Android (`/proc/meminfo` + `cgroup v2`), macOS (Mach `host_statistics64` / `sysctlbyname`), and Windows (`GlobalMemoryStatusEx`) in `engine/src/common/size_parser.rs`. Using exact integer arithmetic in `engine/src/packaging/memory_budget.rs`, the worker count is capped at both `<= 80%` of logical CPUs (`max(floor(4 * cpus / 5), 1)`) and the conservative RAM-safe ceiling (`max(floor(min(live_avail_ram, max_memory) / 256 MiB), 1)`). All parallel tile-row and tensor-batch encoding/decoding runs inside a scoped `rayon::ThreadPool` (`0` global pool mutation, `0` OS `fork`) and commits outputs in strict original tensor/tile order so `N`-thread checkpoints match `1`-thread checkpoints bit-for-bit (`SHA-256` identical).
+
 ---
 
 ## 2. Per-Dtype `[16 x 64]` Tile Formats (`1,024` Weights / Tile)
