@@ -63,7 +63,8 @@ use crate::runtime::conv_executor::{derive_runtime_conv_params, Lsi4ConvPlan};
 use crate::runtime::linear_executor::MEM_FLAG_HIP_N1_FAST_K2048;
 use crate::runtime::moe_executor::{
     combine_vulkan_moe_families, select_raw_vulkan_moe_family, vulkan_moe_family_id,
-    Lsi4MoeExpertTriplet, Lsi4MoeExpertsPlan, Lsi4MoeProjInput, VulkanMoeScratch,
+    D2pMoeExpertEntry, D2pMoeProjWeight, Lsi4MoeExpertTriplet, Lsi4MoeExpertsPlan,
+    Lsi4MoeProjInput, VulkanD2pMoeExpertsPlan, VulkanMoeScratch,
 };
 use crate::runtime::plan_binder::{
     Lsi4EmbedPlan, Lsi4LinearPlan, Lsi4Runtime, Lsi4RuntimeTelemetry, PrecompiledLinearFast,
@@ -1606,6 +1607,7 @@ struct NativeRawVkMoe {
 
 enum VkMoeOp {
     BitLock(Arc<Lsi4MoeExpertsPlan>),
+    NativeD2pBf16(VulkanD2pMoeExpertsPlan),
     NativeRaw(NativeRawVkMoe),
 }
 
@@ -2073,6 +2075,226 @@ fn load_bitlock_moe_plan(
 
 /// Helper to build a raw (non-BitLock) Vulkan `VulkanMoeExpertEntry` table directly from unmodified
 /// `.safetensors` expert tensors (`0` BitLock `Passthrough` container wrapper).
+/// Try to load an unquantized `BF16` Mixture-of-Experts layer directly onto the pure-integer
+/// `0 OpTypeFloat` `VulkanD2pMoeExpertsPlan` (`D2pMoeProjWeight::Bf16Passthrough` ->
+/// `gemv_gemm_bf16_passthrough_int.comp` + `moe_topk_route_combine.comp`, `StickyAccI64` ->
+/// single final RNE). Returns `Ok(None)` if any expert is non-`BF16` or has quantization scales.
+#[allow(clippy::too_many_arguments)]
+fn try_load_native_bf16_d2p_moe(
+    vk: &VulkanBackend,
+    idx: &SafetensorsCheckpointIndex,
+    experts_prefix: &str,
+    arch: ModelArch,
+    num_experts: usize,
+    inter_dim: usize,
+    hidden_dim: usize,
+    stats: &mut LoadStats,
+) -> Result<Option<VulkanD2pMoeExpertsPlan>, String> {
+    let gu_k = format!("{}.gate_up_proj", experts_prefix);
+    let dn_k = format!("{}.down_proj", experts_prefix);
+    let g_k = format!("{}.gate_proj", experts_prefix);
+    let u_k = format!("{}.up_proj", experts_prefix);
+
+    let mut experts: Vec<D2pMoeExpertEntry> = Vec::with_capacity(num_experts);
+    let mut added_vram: u64 = 0;
+
+    if idx.has_tensor(&gu_k) && idx.has_tensor(&dn_k) {
+        let gu_dt = safetensors_dtype_to_code(&idx.get_loc(&gu_k).unwrap().meta.dtype);
+        let dn_dt = safetensors_dtype_to_code(&idx.get_loc(&dn_k).unwrap().meta.dtype);
+        if gu_dt != LSI4_DTYPE_BF16 || dn_dt != LSI4_DTYPE_BF16 {
+            return Ok(None);
+        }
+        let gu_bytes = idx.read_bytes(&gu_k)?;
+        let dn_bytes = idx.read_bytes(&dn_k)?;
+        let gu_exp_elems = 2usize.saturating_mul(inter_dim).saturating_mul(hidden_dim);
+        let dn_exp_elems = hidden_dim.saturating_mul(inter_dim);
+        if gu_bytes.len() < num_experts.saturating_mul(gu_exp_elems).saturating_mul(2)
+            || dn_bytes.len() < num_experts.saturating_mul(dn_exp_elems).saturating_mul(2)
+        {
+            return Ok(None);
+        }
+        added_vram = added_vram
+            .saturating_add(gu_bytes.len() as u64)
+            .saturating_add(dn_bytes.len() as u64);
+        let gu_buf = Arc::new(vk.create_ro_bytes_padded("vk_nat_d2p_moe_gu", &gu_bytes)?);
+        let dn_buf = Arc::new(vk.create_ro_bytes_padded("vk_nat_d2p_moe_dn", &dn_bytes)?);
+        let gu_bind = VulkanBackend::buf_binding(&gu_buf);
+        let dn_bind = VulkanBackend::buf_binding(&dn_buf);
+        let gu_half_elems = inter_dim.saturating_mul(hidden_dim);
+        for e in 0..num_experts {
+            let g_off = e.saturating_mul(gu_exp_elems) as u32;
+            let u_off = g_off.saturating_add(gu_half_elems as u32);
+            let d_off = e.saturating_mul(dn_exp_elems) as u32;
+            experts.push(D2pMoeExpertEntry {
+                gate: D2pMoeProjWeight::Bf16Passthrough {
+                    _backing_buf: Some(Arc::clone(&gu_buf)),
+                    _backing_dma: None,
+                    raw_bind: gu_bind,
+                    lhs_offset_elems: g_off,
+                    bias_buf: None,
+                    bias_dtype: 0,
+                    m: inter_dim as u32,
+                    k: hidden_dim as u32,
+                    post_scale: 1.0f32,
+                },
+                up: D2pMoeProjWeight::Bf16Passthrough {
+                    _backing_buf: Some(Arc::clone(&gu_buf)),
+                    _backing_dma: None,
+                    raw_bind: gu_bind,
+                    lhs_offset_elems: u_off,
+                    bias_buf: None,
+                    bias_dtype: 0,
+                    m: inter_dim as u32,
+                    k: hidden_dim as u32,
+                    post_scale: 1.0f32,
+                },
+                down: D2pMoeProjWeight::Bf16Passthrough {
+                    _backing_buf: Some(Arc::clone(&dn_buf)),
+                    _backing_dma: None,
+                    raw_bind: dn_bind,
+                    lhs_offset_elems: d_off,
+                    bias_buf: None,
+                    bias_dtype: 0,
+                    m: hidden_dim as u32,
+                    k: inter_dim as u32,
+                    post_scale: 1.0f32,
+                },
+            });
+        }
+    } else if idx.has_tensor(&g_k) && idx.has_tensor(&u_k) && idx.has_tensor(&dn_k) {
+        let g_dt = safetensors_dtype_to_code(&idx.get_loc(&g_k).unwrap().meta.dtype);
+        let u_dt = safetensors_dtype_to_code(&idx.get_loc(&u_k).unwrap().meta.dtype);
+        let d_dt = safetensors_dtype_to_code(&idx.get_loc(&dn_k).unwrap().meta.dtype);
+        if g_dt != LSI4_DTYPE_BF16 || u_dt != LSI4_DTYPE_BF16 || d_dt != LSI4_DTYPE_BF16 {
+            return Ok(None);
+        }
+        let g_bytes = idx.read_bytes(&g_k)?;
+        let u_bytes = idx.read_bytes(&u_k)?;
+        let d_bytes = idx.read_bytes(&dn_k)?;
+        let gu_elems = inter_dim.saturating_mul(hidden_dim);
+        let dn_elems = hidden_dim.saturating_mul(inter_dim);
+        if g_bytes.len() < num_experts.saturating_mul(gu_elems).saturating_mul(2)
+            || u_bytes.len() < num_experts.saturating_mul(gu_elems).saturating_mul(2)
+            || d_bytes.len() < num_experts.saturating_mul(dn_elems).saturating_mul(2)
+        {
+            return Ok(None);
+        }
+        added_vram = added_vram
+            .saturating_add(g_bytes.len() as u64)
+            .saturating_add(u_bytes.len() as u64)
+            .saturating_add(d_bytes.len() as u64);
+        let g_buf = Arc::new(vk.create_ro_bytes_padded("vk_nat_d2p_moe_g", &g_bytes)?);
+        let u_buf = Arc::new(vk.create_ro_bytes_padded("vk_nat_d2p_moe_u", &u_bytes)?);
+        let d_buf = Arc::new(vk.create_ro_bytes_padded("vk_nat_d2p_moe_d", &d_bytes)?);
+        let g_bind = VulkanBackend::buf_binding(&g_buf);
+        let u_bind = VulkanBackend::buf_binding(&u_buf);
+        let d_bind = VulkanBackend::buf_binding(&d_buf);
+        for e in 0..num_experts {
+            experts.push(D2pMoeExpertEntry {
+                gate: D2pMoeProjWeight::Bf16Passthrough {
+                    _backing_buf: Some(Arc::clone(&g_buf)),
+                    _backing_dma: None,
+                    raw_bind: g_bind,
+                    lhs_offset_elems: e.saturating_mul(gu_elems) as u32,
+                    bias_buf: None,
+                    bias_dtype: 0,
+                    m: inter_dim as u32,
+                    k: hidden_dim as u32,
+                    post_scale: 1.0f32,
+                },
+                up: D2pMoeProjWeight::Bf16Passthrough {
+                    _backing_buf: Some(Arc::clone(&u_buf)),
+                    _backing_dma: None,
+                    raw_bind: u_bind,
+                    lhs_offset_elems: e.saturating_mul(gu_elems) as u32,
+                    bias_buf: None,
+                    bias_dtype: 0,
+                    m: inter_dim as u32,
+                    k: hidden_dim as u32,
+                    post_scale: 1.0f32,
+                },
+                down: D2pMoeProjWeight::Bf16Passthrough {
+                    _backing_buf: Some(Arc::clone(&d_buf)),
+                    _backing_dma: None,
+                    raw_bind: d_bind,
+                    lhs_offset_elems: e.saturating_mul(dn_elems) as u32,
+                    bias_buf: None,
+                    bias_dtype: 0,
+                    m: hidden_dim as u32,
+                    k: inter_dim as u32,
+                    post_scale: 1.0f32,
+                },
+            });
+        }
+    } else {
+        let (gn, un, dn) =
+            if matches!(arch, ModelArch::UniversalDiverseMoe(MoeLayout::PerExpert2d)) {
+                ("w1", "w3", "w2")
+            } else {
+                ("gate_proj", "up_proj", "down_proj")
+            };
+        // Pre-screen metadata cheaply before uploading any buffers.
+        for e in 0..num_experts {
+            for sub in [gn, un, dn] {
+                let pfx = format!("{}.{}.{}", experts_prefix, e, sub);
+                let (w_name, m, k, dt, gptq_km) = resolve_raw_linear_meta(idx, &pfx)?;
+                if dt != LSI4_DTYPE_BF16 || gptq_km {
+                    return Ok(None);
+                }
+                let aux = LoadedHostAux::from_index(idx, &w_name, &pfx, m, k, dt, false)?;
+                if aux.scale_bytes.is_some()
+                    || aux.qzeros_bytes.is_some()
+                    || aux.g_idx_bytes.is_some()
+                    || aux.tensor_scale_s2.to_bits() != 1.0f32.to_bits()
+                {
+                    return Ok(None);
+                }
+            }
+        }
+        for e in 0..num_experts {
+            let mut load_one = |sub: &str, m_exp: usize, k_exp: usize| -> Result<D2pMoeProjWeight, String> {
+                let pfx = format!("{}.{}.{}", experts_prefix, e, sub);
+                let (w_name, m, k, dt, _) = resolve_raw_linear_meta(idx, &pfx)?;
+                let raw = idx.read_bytes(&w_name)?;
+                let aux = LoadedHostAux::from_index(idx, &w_name, &pfx, m, k, dt, false)?;
+                added_vram = added_vram.saturating_add(raw.len() as u64);
+                let buf = Arc::new(vk.create_ro_bytes_padded("vk_nat_d2p_moe_2d_w", &raw)?);
+                let raw_bind = VulkanBackend::buf_binding(&buf);
+                let bias_buf = match aux.bias_bytes {
+                    Some(ref b) => Some(Arc::new(vk.create_ro_bytes_padded("vk_nat_d2p_moe_2d_bi", b)?)),
+                    None => None,
+                };
+                Ok(D2pMoeProjWeight::Bf16Passthrough {
+                    _backing_buf: Some(buf),
+                    _backing_dma: None,
+                    raw_bind,
+                    lhs_offset_elems: 0,
+                    bias_buf,
+                    bias_dtype: aux.bias_dtype,
+                    m: m_exp as u32,
+                    k: k_exp as u32,
+                    post_scale: 1.0f32,
+                })
+            };
+            let gate = load_one(gn, inter_dim, hidden_dim)?;
+            let up = load_one(un, inter_dim, hidden_dim)?;
+            let down = load_one(dn, hidden_dim, inter_dim)?;
+            experts.push(D2pMoeExpertEntry { gate, up, down });
+        }
+    }
+
+    let plan = VulkanD2pMoeExpertsPlan::new_with_preinit(
+        vk,
+        experts,
+        num_experts as u32,
+        inter_dim as u32,
+        hidden_dim as u32,
+    )?;
+    stats.weight_vram_bytes = stats.weight_vram_bytes.saturating_add(added_vram);
+    stats.native_raw_ops += 1;
+    Ok(Some(plan))
+}
+
 fn load_native_raw_vk_moe(
     vk: &VulkanBackend,
     idx: &SafetensorsCheckpointIndex,
@@ -2577,6 +2799,18 @@ impl BackendRunnerOps for VulkanBackend {
             stats,
         )? {
             return Ok(VkMoeOp::BitLock(plan));
+        }
+        if let Some(plan) = try_load_native_bf16_d2p_moe(
+            self,
+            idx,
+            experts_prefix,
+            arch,
+            num_experts,
+            inter_dim,
+            hidden_dim,
+            stats,
+        )? {
+            return Ok(VkMoeOp::NativeD2pBf16(plan));
         }
         Ok(VkMoeOp::NativeRaw(load_native_raw_vk_moe(
             self,
@@ -3188,6 +3422,18 @@ impl BackendRunnerOps for VulkanBackend {
                     torch_stage_rne,
                 )
             }
+            VkMoeOp::NativeD2pBf16(plan) => plan.record_into_graph(
+                self,
+                rec,
+                bx,
+                bi,
+                bw,
+                by,
+                act_dtype,
+                out_dtype,
+                n_tokens,
+                top_k,
+            ),
             VkMoeOp::NativeRaw(raw) => {
                 let total_routes = (n_tokens as usize) * (top_k as usize);
                 let stage_flag = if torch_stage_rne {

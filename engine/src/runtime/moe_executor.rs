@@ -880,7 +880,7 @@ impl VulkanD2pMoeExpertsPlan {
         Ok(VulkanBackend::buf_binding(&cache.last().unwrap().1))
     }
 
-    fn new_with_preinit(
+    pub(super) fn new_with_preinit(
         vk: &VulkanBackend,
         mut experts: Vec<D2pMoeExpertEntry>,
         num_experts: u32,

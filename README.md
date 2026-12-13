@@ -71,7 +71,7 @@ Fresh `main` measurements (`3` reps, `0` PyTorch/ROCm libs, `0` stream syncs, `1
 | Model (`Dtype`) | Disk (`Saved`) | Vulkan Decode (`Eager / Graph`) | vs. VK Native |
 | :--- | :---: | :---: | :---: |
 | **`Qwen3-8B`** (`BF16`) | `16.4 -> 11.9 GB` (`-27.3%`) | **`23.6 / 23.8 tok/s`** | **`1.91x`** |
-| **`OLMoE-1B-7B`** (`BF16`, `64` exp) | `13.8 -> 10.0 GB` (`-27.9%`) | **`111.4 / 114.1 tok/s`** | **`1.24x`** |
+| **`OLMoE-1B-7B`** (`BF16`, `64` exp) | `13.8 -> 10.0 GB` (`-27.9%`) | **`111.2 / 113.8 tok/s`** | **`3.75x`** |
 | **`TinyLlama-1.1B`** (`BF16`) | `2.20 -> 1.59 GB` (`-27.9%`) | **`129.3 / 132.7 tok/s`** | **`1.91x`** |
 | **`Pythia-410M`** (`FP16`) | `911 -> 846 MB` (`-7.1%`) | **`237.9 / 247.7 tok/s`** | **`2.05x`** |
 | **`TinyLlama-1.1B`** (`FP32`) | `4.40 -> 3.85 GB` (`-12.6%`) | **`72.5 / 73.2 tok/s`** | **`2.10x`** |
@@ -80,7 +80,7 @@ Fresh `main` measurements (`3` reps, `0` PyTorch/ROCm libs, `0` stream syncs, `1
 | **`TinyLlama-1.1B`** (`GPTQ INT4`) | `768 -> 696 MB` (`-9.4%`) | **`127.0 / 130.2 tok/s`** | **`1.53x`** |
 | **`TinyLlama-1.1B`** (`NVFP4`) | `807 -> 735 MB` (`-9.0%`) | **`146.5 / 150.0 tok/s`** | **`1.50x`** |
 
-- **Parity:** `8/8` integer-native checkpoints matched unquantized Vulkan Native **`0 / 192` flips** (`OLMoE` `Tier A` vs. `Tier B` pure-integer MoE matched `0 / 96`; `Qwen3-8B` also matched stock `HF + PyTorch ROCm` `0 / 192`).
+- **Parity:** All **`9 / 9`** checkpoints matched unquantized Vulkan Native **`0 / 192` flips** (Eager & Graph, `0` ties; `Qwen3-8B`, `Pythia-410M`, `FP32`, `W8A8`, and `GPTQ` also matched stock PyTorch Ref `0` flips).
 - **Static Gates:** `620` Lean `4.35.0` theorems (`0` `sorryAx`), `275` Vulkan SPIR-V shaders (`114` `0 OpTypeFloat`), `27/27` self-tests, `0` unlocked math-hazard findings.
 
 ---

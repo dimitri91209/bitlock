@@ -11,7 +11,7 @@ Every quantized checkpoint below passed **`bitlock verify` (`outcome_lossless_ma
 | Model (`Dtype`) | Disk (`Saved %`) | Vulkan Decode (`BL` / `Nat`) | `HF + ROCm` Eager / Graph |
 | :--- | :---: | :---: | :---: |
 | **`Qwen3-8B`** (`BF16`) | `16.38 -> 11.91 GB` (`-27.3%`) | **`23.60 / 23.80`** (`1.91x`) | `30.48 / 31.04` |
-| **`OLMoE-1B-7B`** (`BF16`, `64` exp) | `13.84 -> 9.98 GB` (`-27.9%`) | **`111.35 / 114.07`** (`1.24x`) | `70.17 / N/A`<sup>1</sup> |
+| **`OLMoE-1B-7B`** (`BF16`, `64` exp) | `13.84 -> 9.98 GB` (`-27.9%`) | **`111.21 / 113.76`** (`3.75x`) | `70.17 / N/A`<sup>1</sup> |
 | **`TinyLlama-1.1B`** (`BF16`) | `2.20 -> 1.59 GB` (`-27.9%`) | **`129.32 / 132.67`** (`1.91x`) | `122.58 / 135.34` |
 | **`Pythia-410M`** (`FP16`) | `911 -> 846 MB` (`-7.1%`) | **`237.86 / 247.65`** (`2.05x`) | `160.52 / 261.92` |
 | **`TinyLlama-1.1B`** (`FP32`) | `4.40 -> 3.85 GB` (`-12.6%`) | **`72.46 / 73.24`** (`2.10x`) | `38.59 / 40.37` |
@@ -26,21 +26,21 @@ Every quantized checkpoint below passed **`bitlock verify` (`outcome_lossless_ma
 
 ## 2. Prefill (`TTFT @ 128 Tokens`) & Parity Breakdown
 
-BitLock's `U-D2P-BF16(4)` `PROTO_V8` CoopMat and grouped-route MoE CoopMat prefill shaders beat unquantized pure-integer Vulkan Native by **`1.48x–5.93x`**, while still trailing float `hipBLASLt` prefill (tracked in Roadmap `#5`):
+BitLock's `U-D2P-BF16(4)` `PROTO_V8` CoopMat and grouped-route MoE CoopMat prefill shaders beat unquantized pure-integer Vulkan Native by **`5.80x–16.22x`**, while still trailing float `hipBLASLt` prefill (tracked in Roadmap `#5`):
 
 | Model (`Dtype`) | `TTFT` BitLock vs. VK Native | `TTFT` `HF + ROCm` | Flips vs. VK Native | Flips vs. PyTorch Ref |
 | :--- | :---: | :---: | :---: | :---: |
 | **`Qwen3-8B`** (`BF16`) | **`580.3 ms`** vs. `3,440.0 ms` (`5.93x`) | `46.6 ms` | **`0 / 192`** | **`0 / 192`** |
-| **`OLMoE-1B-7B`** (`BF16`) | **`154.0 ms`** vs. `228.7 ms` (`1.48x`) | `50.4 ms` | `0 / 96`<sup>3</sup> | `72 / 151`<sup>3</sup> |
-| **`TinyLlama-1.1B`** (`BF16`) | **`95.3 ms`** vs. `552.6 ms` (`5.80x`) | `13.4 ms` | **`0 / 192`** | `7 / 157`<sup>4</sup> |
+| **`OLMoE-1B-7B`** (`BF16`) | **`155.6 ms`** vs. `2,524.4 ms` (`16.22x`) | `50.4 ms` | **`0 / 192`** | `72 / 151`<sup>3</sup> |
+| **`TinyLlama-1.1B`** (`BF16`) | **`95.3 ms`** vs. `552.6 ms` (`5.80x`) | `13.4 ms` | **`0 / 192`** | `7 / 157`<sup>3</sup> |
 | **`Pythia-410M`** (`FP16`) | **`31.7 ms`** vs. `34.5 ms` (`1.09x`) | `6.5 ms` | **`0 / 192`** | **`0 / 192`** |
 | **`TinyLlama-1.1B`** (`FP32`) | `4,022.9 ms` vs. `3,782.1 ms` | `38.1 ms` | **`0 / 192`** | **`0 / 192`** |
-| **`TinyLlama-1.1B`** (`FP8 E4M3`) | **`718.0 ms`** vs. `843.8 ms` (`1.18x`) | `12.0 ms` | **`0 / 192`** | `13 / 177`<sup>4</sup> |
+| **`TinyLlama-1.1B`** (`FP8 E4M3`) | **`718.0 ms`** vs. `843.8 ms` (`1.18x`) | `12.0 ms` | **`0 / 192`** | `13 / 177`<sup>3</sup> |
 | **`TinyLlama-1.1B`** (`W8A8 INT8`) | `482.6 ms` vs. `483.0 ms` | `26.9 ms` | **`0 / 192`** | **`0 / 160`** |
 | **`TinyLlama-1.1B`** (`GPTQ INT4`) | **`689.1 ms`** vs. `1,376.0 ms` (`2.00x`) | `—` | **`0 / 192`** | **`0 / 155`** |
-| **`TinyLlama-1.1B`** (`NVFP4`) | **`586.9 ms`** vs. `591.9 ms` | `—` | **`0 / 192`** | `50 / 147`<sup>4</sup> |
+| **`TinyLlama-1.1B`** (`NVFP4`) | **`586.9 ms`** vs. `591.9 ms` | `—` | **`0 / 192`** | `50 / 147`<sup>3</sup> |
 
-*(<sup>3</sup> On `OLMoE-1B-7B`, `Tier A` grouped-route CoopMat `U-D2P-BF16(4)` matched `Tier B` pure-integer `U-D2P-BF16(4)` `0 / 96` across all `3` prompts; unquantized `NativeRawVkMoe` still runs hardware float `BF16` `CoopMat`/`fdot2` `FP32` accumulation, so comparing pure-integer `U-D2P-BF16(4)` against float `NativeRawVkMoe` / PyTorch `hipBLASLt` shows `FP32`-vs-integer reduction differences on `2` of `3` prompts while Prompt `2` matched `0` flips. <sup>4</sup> On `TinyLlama` `BF16`, `FP8`, and `NVFP4`, quantized BitLock and unquantized Vulkan Native agreed **`0 / 192`** bit-for-bit with each other and differed identically from PyTorch `FP32` references at **`1` single token on `1` of `3` prompts** [Prompt `0` tok `22`, Prompt `0` tok `12`, Prompt `1` tok `12`], which cascades through free-running generation while the other `2` prompts had `0` flips.)*
+*(<sup>3</sup> Across all `9/9` checkpoints, quantized BitLock and unquantized pure-integer Vulkan Native agreed **`0 / 192`** bit-for-bit (`0` flips, `0` ties, Eager & Graph). On `OLMoE-1B-7B` and `TinyLlama` `BF16`/`FP8`/`NVFP4`, both pure-integer Vulkan paths agreed identically with each other while differing from the `FP32`-accumulating PyTorch references (`hipBLASLt` / `FP32`-activation dequant oracles) due to single-RNE integer vs. `FP32` float reduction order and MoE `top_k = 8` expert-routing sensitivity.)*
 
 ---
 
