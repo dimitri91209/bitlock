@@ -1309,7 +1309,6 @@ struct NativeRawVkLinear {
     group_size_pk: u32,
     scale_cols: u32,
     use_u128_companion: bool,
-    is_bitlock_passthrough: bool,
 }
 
 impl NativeRawVkLinear {
@@ -1358,9 +1357,14 @@ impl NativeRawVkLinear {
             && qz_bind.is_none()
             && gi_bind.is_none();
 
-        if self.is_bitlock_passthrough
-            && d == LSI4_DTYPE_BF16
+        // Route unscaled BF16 -> BF16 Passthrough prefill (`n_tokens > 4`) through the
+        // Lean-certified 0-OpTypeFloat dual-BFP16 SINT8 CoopMat path
+        // (`gemv_gemm_bf16_passthrough_int.comp`, `StickyAccI64` -> single final RNE) instead of
+        // hardware float BF16 CoopMat, while keeping fast `StickyAccI64` `gemv_passthrough_native`
+        // for `n_tokens <= 4` decode.
+        if d == LSI4_DTYPE_BF16
             && unscaled_half16
+            && n_tokens > 4
             && self.tensor_scale_s2.to_bits() == 1.0f32.to_bits()
             && act_d == LSI4_DTYPE_BF16
             && out_d == LSI4_DTYPE_BF16
@@ -1739,7 +1743,6 @@ fn build_native_raw_vk_linear_from_bytes(
     k: usize,
     native_dtype: u8,
     host_aux: &LoadedHostAux,
-    is_bitlock_passthrough: bool,
     stats: &mut LoadStats,
 ) -> Result<NativeRawVkLinear, String> {
     let mut eff_dtype = native_dtype;
@@ -1797,7 +1800,6 @@ fn build_native_raw_vk_linear_from_bytes(
         group_size_pk,
         scale_cols,
         use_u128_companion,
-        is_bitlock_passthrough,
     })
 }
 
@@ -1817,7 +1819,6 @@ fn load_native_raw_vk_linear(
         k,
         native_dtype,
         &host_aux,
-        idx.is_bitlock,
         stats,
     )
 }
@@ -2663,7 +2664,6 @@ impl BackendRunnerOps for VulkanBackend {
                 k_patch,
                 dt,
                 &g_aux,
-                idx.is_bitlock,
                 stats,
             )?);
         }

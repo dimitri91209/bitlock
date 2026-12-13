@@ -63,6 +63,8 @@ use crate::codec::orthogonal_transforms::{
     block64_rademacher_signs, forward_h64_block_exact, inverse_h64_block_exact,
 };
 use crate::common::binary_io::{pad256, pad8};
+use crate::common::size_parser::in_scoped_parallel_pool;
+use rayon::prelude::*;
 use std::mem::size_of;
 
 /// Internal encoded representation of a single `[16 x 64]` Wave32 Matrix-Core tile prior to
@@ -4241,9 +4243,21 @@ pub(crate) fn encode_matrix_bf16_d2p_pm4(
     write_swizzled_plane_logical_dims(&mut pdata, m_rows as u32, k_cols as u32);
 
     // Initialize every `pa8` byte in every `[16 x 64]` tile to the exact `+0.0` sentinel `0x70`.
-    for tile_idx in 0..total_tiles {
-        let pa8_beg = va_offset + tile_idx * D2P_PM4_TILE_BYTES + 16;
-        pdata[pa8_beg..pa8_beg + 1024].fill(0x70u8);
+    let row_tile_bytes = blks_per_row * D2P_PM4_TILE_BYTES;
+    if in_scoped_parallel_pool() && tiles_m >= 2 && row_tile_bytes > 0 {
+        pdata[va_offset..va_offset + tiles_bytes]
+            .par_chunks_mut(row_tile_bytes)
+            .for_each(|tile_row_slice| {
+                for col_blk in 0..blks_per_row {
+                    let pa8_beg = col_blk * D2P_PM4_TILE_BYTES + 16;
+                    tile_row_slice[pa8_beg..pa8_beg + 1024].fill(0x70u8);
+                }
+            });
+    } else {
+        for tile_idx in 0..total_tiles {
+            let pa8_beg = va_offset + tile_idx * D2P_PM4_TILE_BYTES + 16;
+            pdata[pa8_beg..pa8_beg + 1024].fill(0x70u8);
+        }
     }
 
     let mut row_csr_words: Vec<u32> = Vec::new();
@@ -4257,118 +4271,176 @@ pub(crate) fn encode_matrix_bf16_d2p_pm4(
     } else {
         Vec::new()
     };
-    let mut leaves = [(0u64, 0i32); 64];
+
+    let run_tile_row = |tile_m: usize,
+                        col_blk_start: usize,
+                        col_blk_end: usize,
+                        tile_row_slice: &mut [u8],
+                        prev_err: &[(u64, i32)],
+                        prev_nonfin: &[bool]|
+     -> ([Vec<u32>; 16], [(u64, i32); 16], [bool; 16]) {
+        let mut local_csr: [Vec<u32>; 16] = std::array::from_fn(|_| Vec::new());
+        let mut local_err = [(0u64, 0i32); 16];
+        let mut local_nonfin = [false; 16];
+        let mut leaves = [(0u64, 0i32); 64];
+
+        for r_loc in 0..16usize {
+            let row = tile_m * 16 + r_loc;
+            if row >= m_rows || k_cols == 0 {
+                continue;
+            }
+            if compute_row_err {
+                local_err[r_loc] = prev_err[row];
+                local_nonfin[r_loc] = prev_nonfin[row];
+            }
+            let row_byte_base = row * k_cols * 2;
+            for col_blk in col_blk_start..col_blk_end {
+                let col_base = col_blk * 64;
+                let valid_k = k_cols.saturating_sub(col_base).min(64);
+                if valid_k == 0 {
+                    continue;
+                }
+                let mut e_top = 0u8;
+                for c_loc in 0..valid_k {
+                    let bo = row_byte_base + (col_base + c_loc) * 2;
+                    let raw16 = u16::from_le_bytes([raw_bytes[bo], raw_bytes[bo + 1]]);
+                    let exp8 = ((raw16 >> 7) & 0xFF) as u8;
+                    if exp8 >= 1 && exp8 < 255 && exp8 > e_top {
+                        e_top = exp8;
+                    }
+                }
+
+                let tile_bo = col_blk * D2P_PM4_TILE_BYTES;
+                tile_row_slice[tile_bo + r_loc] = e_top;
+
+                let mut b0_lo = 0u32;
+                let mut b1_lo = 0u32;
+                let mut b2_lo = 0u32;
+                let mut b0_hi = 0u32;
+                let mut b1_hi = 0u32;
+                let mut b2_hi = 0u32;
+                let pa8_row_bo = tile_bo + 16 + (r_loc << 6);
+
+                for c_loc in 0..valid_k {
+                    let col = col_base + c_loc;
+                    let bo = row_byte_base + col * 2;
+                    let raw16 = u16::from_le_bytes([raw_bytes[bo], raw_bytes[bo + 1]]);
+                    let exp8 = ((raw16 >> 7) & 0xFF) as u8;
+
+                    if compute_row_err && !local_nonfin[r_loc] {
+                        if exp8 == 255 {
+                            local_nonfin[r_loc] = true;
+                        } else {
+                            leaves[c_loc] = d2p_row_res_sq_leaf(e_top, raw16);
+                        }
+                    }
+
+                    if raw16 == 0 {
+                        continue;
+                    }
+                    if d2p_is_in_window_bf16(e_top, raw16) {
+                        let sign = ((raw16 >> 15) & 1) as u8;
+                        let mant7 = (raw16 & 0x7F) as u8;
+                        let de = e_top - exp8;
+                        let sde4 = (sign << 3) | de;
+                        let m_hi4 = mant7 >> 3;
+                        let m_lo3 = (mant7 & 7) as u32;
+                        let pa8 = (sde4 << 4) | m_hi4;
+                        debug_assert!(!(pa8 == 0x70 && m_lo3 == 0));
+                        tile_row_slice[pa8_row_bo + c_loc] = pa8;
+                        if c_loc < 32 {
+                            let sh = c_loc as u32;
+                            b0_lo |= (m_lo3 & 1) << sh;
+                            b1_lo |= ((m_lo3 >> 1) & 1) << sh;
+                            b2_lo |= ((m_lo3 >> 2) & 1) << sh;
+                        } else {
+                            let sh = (c_loc - 32) as u32;
+                            b0_hi |= (m_lo3 & 1) << sh;
+                            b1_hi |= ((m_lo3 >> 1) & 1) << sh;
+                            b2_hi |= ((m_lo3 >> 2) & 1) << sh;
+                        }
+                    } else {
+                        let esc_raw16 = if exp8 == 255 && (raw16 & 0x7F) != 0 && !bitwise_strict {
+                            0x7FC0u16
+                        } else {
+                            raw16
+                        };
+                        let csr_word = (((col as u32) & 0xFFFF) << 16) | (esc_raw16 as u32);
+                        local_csr[r_loc].push(csr_word);
+                    }
+                }
+
+                if compute_row_err && !local_nonfin[r_loc] {
+                    let blk_err = d2p_pairwise_reduce_add_up(&mut leaves[..valid_k]);
+                    local_err[r_loc] = d2p_add_up_nonneg_i64(local_err[r_loc], blk_err);
+                }
+
+                let w_lo = r_loc * 2;
+                let w_hi = w_lo + 1;
+                tile_row_slice[tile_bo + 1040 + w_lo * 4..tile_bo + 1040 + w_lo * 4 + 4]
+                    .copy_from_slice(&b0_lo.to_le_bytes());
+                tile_row_slice[tile_bo + 1040 + w_hi * 4..tile_bo + 1040 + w_hi * 4 + 4]
+                    .copy_from_slice(&b0_hi.to_le_bytes());
+                tile_row_slice[tile_bo + 1168 + w_lo * 4..tile_bo + 1168 + w_lo * 4 + 4]
+                    .copy_from_slice(&b1_lo.to_le_bytes());
+                tile_row_slice[tile_bo + 1168 + w_hi * 4..tile_bo + 1168 + w_hi * 4 + 4]
+                    .copy_from_slice(&b1_hi.to_le_bytes());
+                tile_row_slice[tile_bo + 1296 + w_lo * 4..tile_bo + 1296 + w_lo * 4 + 4]
+                    .copy_from_slice(&b2_lo.to_le_bytes());
+                tile_row_slice[tile_bo + 1296 + w_hi * 4..tile_bo + 1296 + w_hi * 4 + 4]
+                    .copy_from_slice(&b2_hi.to_le_bytes());
+            }
+        }
+        (local_csr, local_err, local_nonfin)
+    };
 
     for ch in 0..num_chunks_64k {
         let col_blk_start = ch * 1024;
         let col_blk_end = ((ch + 1) * 1024).min(blks_per_row);
-        for tile_m in 0..tiles_m {
+        let tile_row_results: Vec<([Vec<u32>; 16], [(u64, i32); 16], [bool; 16])> =
+            if in_scoped_parallel_pool() && tiles_m >= 2 && row_tile_bytes > 0 {
+                pdata[va_offset..va_offset + tiles_bytes]
+                    .par_chunks_mut(row_tile_bytes)
+                    .enumerate()
+                    .map(|(tile_m, tile_row_slice)| {
+                        run_tile_row(
+                            tile_m,
+                            col_blk_start,
+                            col_blk_end,
+                            tile_row_slice,
+                            &row_err_acc,
+                            &row_nonfin,
+                        )
+                    })
+                    .collect()
+            } else {
+                pdata[va_offset..va_offset + tiles_bytes]
+                    .chunks_mut(row_tile_bytes)
+                    .enumerate()
+                    .map(|(tile_m, tile_row_slice)| {
+                        run_tile_row(
+                            tile_m,
+                            col_blk_start,
+                            col_blk_end,
+                            tile_row_slice,
+                            &row_err_acc,
+                            &row_nonfin,
+                        )
+                    })
+                    .collect()
+            };
+
+        for (tile_m, (local_csr, local_err, local_nonfin)) in tile_row_results.into_iter().enumerate() {
             for r_loc in 0..16usize {
                 let row = tile_m * 16 + r_loc;
                 let off_idx = ch * m_pad16 + row;
                 let off_bo = aux_offset + off_idx * 4;
-                pdata[off_bo..off_bo + 4].copy_from_slice(&(row_csr_words.len() as u32).to_le_bytes());
-
-                if row >= m_rows || k_cols == 0 {
-                    continue;
-                }
-                let row_byte_base = row * k_cols * 2;
-                for col_blk in col_blk_start..col_blk_end {
-                    let col_base = col_blk * 64;
-                    let valid_k = k_cols.saturating_sub(col_base).min(64);
-                    if valid_k == 0 {
-                        continue;
-                    }
-                    let mut e_top = 0u8;
-                    for c_loc in 0..valid_k {
-                        let bo = row_byte_base + (col_base + c_loc) * 2;
-                        let raw16 = u16::from_le_bytes([raw_bytes[bo], raw_bytes[bo + 1]]);
-                        let exp8 = ((raw16 >> 7) & 0xFF) as u8;
-                        if exp8 >= 1 && exp8 < 255 && exp8 > e_top {
-                            e_top = exp8;
-                        }
-                    }
-
-                    let tile_idx = tile_m * blks_per_row + col_blk;
-                    let tile_bo = va_offset + tile_idx * D2P_PM4_TILE_BYTES;
-                    pdata[tile_bo + r_loc] = e_top;
-
-                    let mut b0_lo = 0u32;
-                    let mut b1_lo = 0u32;
-                    let mut b2_lo = 0u32;
-                    let mut b0_hi = 0u32;
-                    let mut b1_hi = 0u32;
-                    let mut b2_hi = 0u32;
-                    let pa8_row_bo = tile_bo + 16 + (r_loc << 6);
-
-                    for c_loc in 0..valid_k {
-                        let col = col_base + c_loc;
-                        let bo = row_byte_base + col * 2;
-                        let raw16 = u16::from_le_bytes([raw_bytes[bo], raw_bytes[bo + 1]]);
-                        let exp8 = ((raw16 >> 7) & 0xFF) as u8;
-
-                        if compute_row_err && !row_nonfin[row] {
-                            if exp8 == 255 {
-                                row_nonfin[row] = true;
-                            } else {
-                                leaves[c_loc] = d2p_row_res_sq_leaf(e_top, raw16);
-                            }
-                        }
-
-                        if raw16 == 0 {
-                            continue;
-                        }
-                        if d2p_is_in_window_bf16(e_top, raw16) {
-                            let sign = ((raw16 >> 15) & 1) as u8;
-                            let mant7 = (raw16 & 0x7F) as u8;
-                            let de = e_top - exp8;
-                            let sde4 = (sign << 3) | de;
-                            let m_hi4 = mant7 >> 3;
-                            let m_lo3 = (mant7 & 7) as u32;
-                            let pa8 = (sde4 << 4) | m_hi4;
-                            debug_assert!(!(pa8 == 0x70 && m_lo3 == 0));
-                            pdata[pa8_row_bo + c_loc] = pa8;
-                            if c_loc < 32 {
-                                let sh = c_loc as u32;
-                                b0_lo |= (m_lo3 & 1) << sh;
-                                b1_lo |= ((m_lo3 >> 1) & 1) << sh;
-                                b2_lo |= ((m_lo3 >> 2) & 1) << sh;
-                            } else {
-                                let sh = (c_loc - 32) as u32;
-                                b0_hi |= (m_lo3 & 1) << sh;
-                                b1_hi |= ((m_lo3 >> 1) & 1) << sh;
-                                b2_hi |= ((m_lo3 >> 2) & 1) << sh;
-                            }
-                        } else {
-                            let esc_raw16 = if exp8 == 255 && (raw16 & 0x7F) != 0 && !bitwise_strict {
-                                0x7FC0u16
-                            } else {
-                                raw16
-                            };
-                            let csr_word = (((col as u32) & 0xFFFF) << 16) | (esc_raw16 as u32);
-                            row_csr_words.push(csr_word);
-                        }
-                    }
-
-                    if compute_row_err && !row_nonfin[row] {
-                        let blk_err = d2p_pairwise_reduce_add_up(&mut leaves[..valid_k]);
-                        row_err_acc[row] = d2p_add_up_nonneg_i64(row_err_acc[row], blk_err);
-                    }
-
-                    let w_lo = r_loc * 2;
-                    let w_hi = w_lo + 1;
-                    pdata[tile_bo + 1040 + w_lo * 4..tile_bo + 1040 + w_lo * 4 + 4]
-                        .copy_from_slice(&b0_lo.to_le_bytes());
-                    pdata[tile_bo + 1040 + w_hi * 4..tile_bo + 1040 + w_hi * 4 + 4]
-                        .copy_from_slice(&b0_hi.to_le_bytes());
-                    pdata[tile_bo + 1168 + w_lo * 4..tile_bo + 1168 + w_lo * 4 + 4]
-                        .copy_from_slice(&b1_lo.to_le_bytes());
-                    pdata[tile_bo + 1168 + w_hi * 4..tile_bo + 1168 + w_hi * 4 + 4]
-                        .copy_from_slice(&b1_hi.to_le_bytes());
-                    pdata[tile_bo + 1296 + w_lo * 4..tile_bo + 1296 + w_lo * 4 + 4]
-                        .copy_from_slice(&b2_lo.to_le_bytes());
-                    pdata[tile_bo + 1296 + w_hi * 4..tile_bo + 1296 + w_hi * 4 + 4]
-                        .copy_from_slice(&b2_hi.to_le_bytes());
+                pdata[off_bo..off_bo + 4]
+                    .copy_from_slice(&(row_csr_words.len() as u32).to_le_bytes());
+                row_csr_words.extend_from_slice(&local_csr[r_loc]);
+                if compute_row_err && row < m_rows {
+                    row_err_acc[row] = local_err[r_loc];
+                    row_nonfin[row] = local_nonfin[r_loc];
                 }
             }
         }
@@ -4902,27 +4974,40 @@ fn encode_v3_swizzled_wave32_grid_impl(
     });
     let mut mixed_cascade_complete = !is_untied_embed_2d;
 
-    for tile_id in 0..total_tiles {
+    enum TileEvalOutcome {
+        Passthrough,
+        FallbackSh2Split,
+        Slot(SelectedTileSlot),
+    }
+
+    let check_tile_finite_only = |tile_id: usize| -> bool {
         let tile_m = tile_id / blks_per_row;
         let col_blk = tile_id % blks_per_row;
-        if !mixed_cascade_complete && dtype == DtypeCode::BF16 {
-            for row_m in 0..16 {
-                let row = tile_m * 16 + row_m;
-                let valid_k = if row < m_rows {
-                    k_cols.saturating_sub(col_blk * 64).min(64)
-                } else {
-                    0
-                };
-                let base = row * k_cols + col_blk * 64;
-                for j in 0..valid_k {
-                    let r = read_raw_elem_u64(dtype, work_buf, base + j);
+        for row_m in 0..16 {
+            let row = tile_m * 16 + row_m;
+            let valid_k = if row < m_rows {
+                k_cols.saturating_sub(col_blk * 64).min(64)
+            } else {
+                0
+            };
+            let base = row * k_cols + col_blk * 64;
+            for j in 0..valid_k {
+                let r = read_raw_elem_u64(dtype, work_buf, base + j);
+                if dtype == DtypeCode::BF16 {
                     if ((r >> 7) & 0xFF) == 0xFF {
-                        return Ok(make_full_passthrough());
+                        return false;
                     }
+                } else if !raw_elem_to_f64(dtype, r).is_finite() {
+                    return false;
                 }
             }
-            continue;
         }
+        true
+    };
+
+    let eval_single_tile = |tile_id: usize| -> TileEvalOutcome {
+        let tile_m = tile_id / blks_per_row;
+        let col_blk = tile_id % blks_per_row;
         let mut raw_16 = [[0u64; 64]; 16];
         let mut vals_16 = [[0.0f64; 64]; 16];
         let mut l2_16 = [0.0f64; 16];
@@ -4961,17 +5046,14 @@ fn encode_v3_swizzled_wave32_grid_impl(
         }
 
         if !all_finite_tile {
-            return Ok(make_full_passthrough());
-        }
-        if !mixed_cascade_complete {
-            continue;
+            return TileEvalOutcome::Passthrough;
         }
 
         if all_zero_tile
             && tile_neg_zeros.is_empty()
             && (spec.companion_flags & DESC_FLAG_HAS_QZEROS) == 0
         {
-            slots.push(SelectedTileSlot {
+            return TileEvalOutcome::Slot(SelectedTileSlot {
                 tile_id: tile_id as u32,
                 tile_m,
                 col_blk,
@@ -4979,7 +5061,6 @@ fn encode_v3_swizzled_wave32_grid_impl(
                 chosen: None,
                 demote_alt: None,
             });
-            continue;
         }
 
         let mut chosen: Option<EncodedWave32Tile> = None;
@@ -5587,20 +5668,70 @@ fn encode_v3_swizzled_wave32_grid_impl(
 
         let Some(tenc) = chosen else {
             if use_bf16_sh2_split {
-                mixed_cascade_complete = false;
-                slots.clear();
-                continue;
+                return TileEvalOutcome::FallbackSh2Split;
             }
-            return Ok(make_full_passthrough());
+            return TileEvalOutcome::Passthrough;
         };
-        slots.push(SelectedTileSlot {
+        TileEvalOutcome::Slot(SelectedTileSlot {
             tile_id: tile_id as u32,
             tile_m,
             col_blk,
             neg_zeros: tile_neg_zeros,
             chosen: Some(tenc),
             demote_alt,
-        });
+        })
+    };
+
+    if !mixed_cascade_complete {
+        let all_finite = if in_scoped_parallel_pool() && total_tiles >= 4 {
+            (0..total_tiles).into_par_iter().all(check_tile_finite_only)
+        } else {
+            (0..total_tiles).all(check_tile_finite_only)
+        };
+        if !all_finite {
+            return Ok(make_full_passthrough());
+        }
+    } else if in_scoped_parallel_pool() && total_tiles >= 4 {
+        let outcomes: Vec<TileEvalOutcome> = (0..total_tiles)
+            .into_par_iter()
+            .map(eval_single_tile)
+            .collect();
+        if outcomes
+            .iter()
+            .any(|o| matches!(o, TileEvalOutcome::Passthrough))
+        {
+            return Ok(make_full_passthrough());
+        }
+        if outcomes
+            .iter()
+            .any(|o| matches!(o, TileEvalOutcome::FallbackSh2Split))
+        {
+            mixed_cascade_complete = false;
+            slots.clear();
+        } else {
+            for o in outcomes {
+                if let TileEvalOutcome::Slot(s) = o {
+                    slots.push(s);
+                }
+            }
+        }
+    } else {
+        for tile_id in 0..total_tiles {
+            if !mixed_cascade_complete {
+                if !check_tile_finite_only(tile_id) {
+                    return Ok(make_full_passthrough());
+                }
+                continue;
+            }
+            match eval_single_tile(tile_id) {
+                TileEvalOutcome::Passthrough => return Ok(make_full_passthrough()),
+                TileEvalOutcome::FallbackSh2Split => {
+                    mixed_cascade_complete = false;
+                    slots.clear();
+                }
+                TileEvalOutcome::Slot(s) => slots.push(s),
+            }
+        }
     }
 
     // Build payload helper so we can greedily demote promoted tiles (`subfmt 12/13/17 -> subfmt 21/16`)
@@ -8401,6 +8532,42 @@ pub(crate) fn decode_swizzled_tile_plane_blocks(
     if hdr.subfmt == TILE_SUBFMT_BF16_D2P_PM4 {
         let (m_logical, k_logical) = read_swizzled_plane_logical_dims(pslice, hdr.va_offset)
             .unwrap_or(((tcount / bpr) * 16, bpr * 64));
+        let tiles_m = m_logical.div_ceil(16);
+        let row_bytes_out = k_logical.saturating_mul(2);
+        let total_logical_bytes = m_logical.saturating_mul(row_bytes_out);
+        if in_scoped_parallel_pool()
+            && !_out_bytes.is_empty()
+            && !indexed
+            && tiles_m >= 2
+            && k_logical > 0
+            && tcount == tiles_m * bpr
+            && total_logical_bytes <= _out_bytes.len()
+            && m_logical.saturating_mul(bpr) <= num_blocks
+        {
+            let band_bytes = 16usize.saturating_mul(row_bytes_out);
+            _out_bytes[..total_logical_bytes]
+                .par_chunks_mut(band_bytes)
+                .enumerate()
+                .try_for_each(|(tile_m, band_out)| -> Result<(), String> {
+                    let valid_rows = m_logical.saturating_sub(tile_m * 16).min(16);
+                    for col_blk in 0..bpr {
+                        let t_idx = tile_m * bpr + col_blk;
+                        let tile_u16 = decode_d2p_pm4_tile_u16(pslice, &hdr, t_idx)?;
+                        let col_base = col_blk * 64;
+                        let valid_k = k_logical.saturating_sub(col_base).min(64);
+                        for r in 0..valid_rows {
+                            let row_off = r * row_bytes_out + col_base * 2;
+                            for j in 0..valid_k {
+                                let off = row_off + j * 2;
+                                band_out[off..off + 2]
+                                    .copy_from_slice(&tile_u16[r][j].to_le_bytes());
+                            }
+                        }
+                    }
+                    Ok(())
+                })?;
+            return Ok(bpr);
+        }
         for t_idx in 0..tcount {
             let tile_id = if indexed {
                 let io = (hdr.idx_offset as usize) + t_idx * 4;
@@ -8450,6 +8617,61 @@ pub(crate) fn decode_swizzled_tile_plane_blocks(
                     }
                 }
             }
+        }
+        return Ok(bpr);
+    }
+
+    if in_scoped_parallel_pool() && tcount >= 8 {
+        let batch_tiles = (rayon::current_num_threads().saturating_mul(32)).max(64);
+        let mut t_start = 0usize;
+        while t_start < tcount {
+            let t_end = (t_start + batch_tiles).min(tcount);
+            let decoded_batch: Vec<(usize, [[f64; 64]; 16])> = (t_start..t_end)
+                .into_par_iter()
+                .map(|t_idx| {
+                    let tile_id = if indexed {
+                        let io = (hdr.idx_offset as usize) + t_idx * 4;
+                        u32::from_le_bytes(pslice[io..io + 4].try_into().unwrap()) as usize
+                    } else {
+                        t_idx
+                    };
+                    let rows_f64 = decode_swizzled_tile_rows_f64(
+                        pslice,
+                        &hdr,
+                        t_idx,
+                        native_dtype,
+                        elem_dtype,
+                    )?;
+                    Ok((tile_id, rows_f64))
+                })
+                .collect::<Result<Vec<_>, String>>()?;
+            for (tile_id, rows_f64) in decoded_batch {
+                let tile_m = tile_id / bpr;
+                let col_blk = tile_id % bpr;
+                for r in 0..16 {
+                    let blk_id = (tile_m * 16 + r) * bpr + col_blk;
+                    if blk_id >= num_blocks {
+                        return Err("V3 swizzled tile blk_id out of bounds".to_string());
+                    }
+                    if is_h64 {
+                        for j in 0..64 {
+                            h64_buf[blk_id][j] += rows_f64[r][j];
+                        }
+                        h64_used[blk_id] = true;
+                    } else {
+                        let base = blk_id * 64;
+                        if !nat_f64_written[blk_id] {
+                            nat_f64[base..base + 64].copy_from_slice(&rows_f64[r]);
+                            nat_f64_written[blk_id] = true;
+                        } else {
+                            for j in 0..64 {
+                                nat_f64[base + j] += rows_f64[r][j];
+                            }
+                        }
+                    }
+                }
+            }
+            t_start = t_end;
         }
         return Ok(bpr);
     }

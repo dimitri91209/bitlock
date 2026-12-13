@@ -1,14 +1,17 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 BitLock Maintainers & Contributors
-//! Human-readable byte-size parsers and Linux `/proc/meminfo` + cgroup v2 memory-budget detectors.
+//! Human-readable byte-size parsers, cross-platform native available-RAM detectors
+//! (Linux/Android `/proc/meminfo` + cgroup v2, macOS Mach `host_statistics64` / `sysctlbyname`,
+//! Windows `GlobalMemoryStatusEx`), and scoped-pool parallelism guard.
 //!
 //! Centralizes parsing of CLI/YAML/environment memory caps (`--mem-max`, `--max-memory`, `--vram-max`,
-//! `"512M"`, `"60G"`, `"auto"`) and live host memory-ceiling detection across `/proc/meminfo`
-//! (`MemAvailable`) and Linux control group v2 (`memory.max`) hierarchies.
+//! `"512M"`, `"60G"`, `"auto"`) and live host memory-ceiling detection without adding external crates.
 //!
-//! Used by: Streaming checkpoint packagers, runtime memory budgeters, CLI flags, and ABI tests.
-//! Calls: Standard library `std::fs`, `std::env`, and `std::path`.
+//! Used by: Streaming checkpoint packagers, codec tile encoders/decoders, runtime memory budgeters,
+//! CLI flags, and ABI tests.
+//! Calls: Standard library `std::fs`, `std::env`, `std::path`, `libc` (Unix/macOS), `kernel32` (Windows), and `rayon`.
 
+#[cfg(any(target_os = "linux", target_os = "android"))]
 use std::path::Path;
 
 /// Parse an integer byte-size specification string (`"512M"`, `"60G"`, `"16GiB"`, `"auto"`) using binary `1024^k` units.
@@ -95,12 +98,22 @@ pub fn parse_size_arg(raw: &str) -> Result<Option<u64>, String> {
     Ok(Some((val * mult) as u64))
 }
 
-/// Query `/proc/meminfo` for `MemAvailable` in bytes on Linux, returning `None` if unavailable.
+/// Query live host available physical RAM in bytes using native OS interfaces (`0` external crates):
+/// - Linux / Android: `/proc/meminfo` (`MemAvailable`, fallback `MemFree`).
+/// - macOS: Mach `host_statistics64` (`HOST_VM_INFO64` `free_count + inactive_count`) scaled by
+///   hardware page size and clamped to `sysctlbyname("hw.memsize")`.
+/// - Windows: `kernel32::GlobalMemoryStatusEx` (`ullAvailPhys`).
+/// - Other platforms: `None` (caller falls back to `--max-memory` or conservative defaults).
+///
+/// Exactness: Uses integer saturating multiplication (`u64::saturating_mul`) with `0` float rounding.
 ///
 /// Used by: `detect_mem_max_bytes` and streaming `MemBudget` auto-sizing.
-/// Calls: `std::fs::read_to_string`.
+/// Calls: `std::fs::read_to_string` (Linux/Android), `libc::{host_statistics64, mach_host_self, sysconf, sysctlbyname}` (macOS),
+/// or `kernel32::GlobalMemoryStatusEx` (Windows).
+#[cfg(any(target_os = "linux", target_os = "android"))]
 pub fn detect_mem_available_bytes() -> Option<u64> {
     let txt = std::fs::read_to_string("/proc/meminfo").ok()?;
+    let mut mem_free_bytes: Option<u64> = None;
     for line in txt.lines() {
         if let Some(rest) = line.strip_prefix("MemAvailable:") {
             if let Some(tok) = rest.split_whitespace().next() {
@@ -108,16 +121,128 @@ pub fn detect_mem_available_bytes() -> Option<u64> {
                     return Some(kib.saturating_mul(1024));
                 }
             }
+        } else if let Some(rest) = line.strip_prefix("MemFree:") {
+            if let Some(tok) = rest.split_whitespace().next() {
+                if let Ok(kib) = tok.parse::<u64>() {
+                    mem_free_bytes = Some(kib.saturating_mul(1024));
+                }
+            }
         }
     }
+    mem_free_bytes
+}
+
+#[cfg(target_os = "macos")]
+fn macos_sysctl_u64(name_nul: &[u8]) -> Option<u64> {
+    let mut val: u64 = 0;
+    let mut len: libc::size_t = std::mem::size_of::<u64>();
+    let rc = unsafe {
+        libc::sysctlbyname(
+            name_nul.as_ptr() as *const libc::c_char,
+            (&mut val as *mut u64) as *mut libc::c_void,
+            &mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if rc == 0 && len == std::mem::size_of::<u64>() {
+        Some(val)
+    } else {
+        None
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub fn detect_mem_available_bytes() -> Option<u64> {
+    let total_bytes = macos_sysctl_u64(b"hw.memsize\0").filter(|&b| b > 0);
+    let page_size: u64 = {
+        let sc = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        if sc > 0 {
+            sc as u64
+        } else {
+            macos_sysctl_u64(b"hw.pagesize\0").filter(|&p| p > 0)?
+        }
+    };
+    let mut vm_stats: libc::vm_statistics64 = unsafe { std::mem::zeroed() };
+    let mut count: libc::mach_msg_type_number_t = libc::HOST_VM_INFO64_COUNT;
+    let kr = unsafe {
+        libc::host_statistics64(
+            libc::mach_host_self(),
+            libc::HOST_VM_INFO64,
+            (&mut vm_stats as *mut libc::vm_statistics64) as libc::host_info64_t,
+            &mut count,
+        )
+    };
+    if kr == libc::KERN_SUCCESS {
+        // On XNU Mach, `free_count` already includes `speculative_count`; adding `inactive_count`
+        // gives conservative immediately-reclaimable + free physical RAM without double-counting.
+        let free_pages = vm_stats.free_count as u64;
+        let inactive_pages = vm_stats.inactive_count as u64;
+        let avail_pages = free_pages.saturating_add(inactive_pages);
+        let mut avail_bytes = avail_pages.saturating_mul(page_size);
+        if let Some(tot) = total_bytes {
+            avail_bytes = avail_bytes.min(tot);
+        }
+        if avail_bytes > 0 {
+            return Some(avail_bytes);
+        }
+    }
+    total_bytes
+}
+
+#[cfg(target_os = "windows")]
+pub fn detect_mem_available_bytes() -> Option<u64> {
+    #[repr(C)]
+    struct MemoryStatusEx {
+        dw_length: u32,
+        dw_memory_load: u32,
+        ull_total_phys: u64,
+        ull_avail_phys: u64,
+        ull_total_page_file: u64,
+        ull_avail_page_file: u64,
+        ull_total_virtual: u64,
+        ull_avail_virtual: u64,
+        ull_avail_extended_virtual: u64,
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GlobalMemoryStatusEx(lp_buffer: *mut MemoryStatusEx) -> i32;
+    }
+    let mut status = MemoryStatusEx {
+        dw_length: std::mem::size_of::<MemoryStatusEx>() as u32,
+        dw_memory_load: 0,
+        ull_total_phys: 0,
+        ull_avail_phys: 0,
+        ull_total_page_file: 0,
+        ull_avail_page_file: 0,
+        ull_total_virtual: 0,
+        ull_avail_virtual: 0,
+        ull_avail_extended_virtual: 0,
+    };
+    let ok = unsafe { GlobalMemoryStatusEx(&mut status) };
+    if ok != 0 && status.ull_avail_phys > 0 {
+        Some(status.ull_avail_phys)
+    } else {
+        None
+    }
+}
+
+#[cfg(not(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "macos",
+    target_os = "windows"
+)))]
+pub fn detect_mem_available_bytes() -> Option<u64> {
     None
 }
 
-/// Walk the Linux cgroup v2 ancestor chain of the current process (`/proc/self/cgroup` -> `/sys/fs/cgroup/.../memory.max`)
-/// and return the tightest finite `memory.max` byte ceiling, or `None` when unconstrained (`"max"`).
+/// Walk the Linux/Android cgroup v2 ancestor chain of the current process (`/proc/self/cgroup` -> `/sys/fs/cgroup/.../memory.max`)
+/// and return the tightest finite `memory.max` byte ceiling, or `None` when unconstrained (`"max"`) or on non-Linux hosts.
 ///
 /// Used by: `detect_mem_max_bytes` and `systemd-run -p MemoryMax=...` bounded streaming runs.
-/// Calls: `std::fs::read_to_string`, `Path::pop`.
+/// Calls: `std::fs::read_to_string`, `Path::pop` (Linux/Android).
+#[cfg(any(target_os = "linux", target_os = "android"))]
 pub fn detect_cgroup_memory_max_bytes() -> Option<u64> {
     let mut min_limit: Option<u64> = None;
     if let Ok(cg) = std::fs::read_to_string("/proc/self/cgroup") {
@@ -149,6 +274,25 @@ pub fn detect_cgroup_memory_max_bytes() -> Option<u64> {
         }
     }
     min_limit
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+pub fn detect_cgroup_memory_max_bytes() -> Option<u64> {
+    None
+}
+
+/// Return `true` only when the calling thread is already executing inside a scoped `rayon` thread
+/// pool configured with more than one worker thread.
+///
+/// Exactness: Guarding nested parallel iterators with this predicate prevents offline codec and
+/// packager helpers from ever lazily spawning Rayon's unbounded global thread pool when invoked
+/// sequentially (`--threads 1` or standalone unit tests).
+///
+/// Used by: `crate::codec::swizzled_matrix_tiles` and `crate::packaging::{checkpoint_packager, lsi4_container, memory_budget}`.
+/// Calls: `rayon::current_thread_index`, `rayon::current_num_threads`.
+#[inline]
+pub fn in_scoped_parallel_pool() -> bool {
+    rayon::current_thread_index().is_some() && rayon::current_num_threads() > 1
 }
 
 /// Resolve the effective host memory ceiling in bytes from an explicit `user_mem` override (`> 0`),
@@ -194,5 +338,33 @@ mod tests {
         assert_eq!(parse_size_spec("60G").unwrap(), Some(60 * 1024 * 1024 * 1024));
         assert_eq!(parse_size_arg("auto").unwrap(), None);
         assert_eq!(parse_size_arg("8G").unwrap(), Some(8 * 1024 * 1024 * 1024));
+    }
+
+    #[test]
+    fn test_cross_platform_ram_detection_and_scoped_pool_guard() {
+        #[cfg(target_os = "linux")]
+        {
+            let avail = detect_mem_available_bytes()
+                .expect("Linux /proc/meminfo must report MemAvailable");
+            assert!(
+                avail >= 64 * 1024 * 1024,
+                "expected >= 64 MiB live available RAM, got {}",
+                avail
+            );
+        }
+        assert!(
+            !in_scoped_parallel_pool(),
+            "ordinary test thread must not report being inside a scoped parallel pool"
+        );
+        let pool1 = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .expect("1-thread pool");
+        assert!(!pool1.install(in_scoped_parallel_pool));
+        let pool2 = rayon::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .build()
+            .expect("2-thread pool");
+        assert!(pool2.install(in_scoped_parallel_pool));
     }
 }

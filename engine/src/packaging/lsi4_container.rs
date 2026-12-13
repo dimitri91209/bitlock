@@ -60,6 +60,7 @@ use crate::packaging::tensor_role_policy::{
     align_chunk_rows_for_role, can_quantize_safetensors_tensor, classify_tensor_role,
     detect_tie_word_embeddings, is_tied_embed_source_tensor, resolve_matrix_geometry_for_role,
 };
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -870,6 +871,7 @@ pub struct QuantizeSummary {
     pub elapsed_sec: f64,
     pub throughput_mib_s: f64,
     pub peak_rss_kib: u64,
+    pub resolved_threads: usize,
 }
 
 /// JSON summary emitted by streaming `.lsi4 -> .safetensors` dequantization.
@@ -891,6 +893,7 @@ pub struct DequantizeSummary {
     pub elapsed_sec: f64,
     pub throughput_mib_s: f64,
     pub peak_rss_kib: u64,
+    pub resolved_threads: usize,
 }
 
 /// Per-tier element and byte accounting record inside `InspectReport`.
@@ -974,6 +977,7 @@ pub struct VerifyReport {
     pub elapsed_sec: f64,
     pub throughput_mib_s: f64,
     pub peak_rss_kib: u64,
+    pub resolved_threads: usize,
     pub inspect: Option<InspectReport>,
 }
 
@@ -1432,6 +1436,7 @@ pub fn quantize_safetensors_streaming(
         elapsed_sec: elapsed,
         throughput_mib_s: (in_bytes as f64 / (1024.0 * 1024.0)) / elapsed.max(1e-9),
         peak_rss_kib: hwm_kib,
+        resolved_threads: 1,
     })
 }
 
@@ -1624,15 +1629,41 @@ pub fn quantize_safetensors_streaming_v3(
     output_path: &str,
     opts: &Lsi4V3StreamOpts,
 ) -> Result<QuantizeSummary, String> {
+    quantize_safetensors_streaming_v3_with_threads(input_path, output_path, opts, None)
+}
+
+/// Out-of-core `.safetensors -> .lsi4` version 0.3 streaming quantizer with an optional explicit
+/// worker-thread override (`--threads <N>`), executing inside a scoped RAM- and CPU-bounded `rayon`
+/// thread pool (`<= 80%` CPU threads and strictly within `MemBudget`).
+///
+/// Used by: `quantize_safetensors_streaming_v3`, `quantize_model_streaming_with_options`, and `run_quantize`.
+/// Calls: `MemBudget::resolve_with_threads`, `MemBudget::install_in_pool`.
+pub fn quantize_safetensors_streaming_v3_with_threads(
+    input_path: &str,
+    output_path: &str,
+    opts: &Lsi4V3StreamOpts,
+    threads_override: Option<usize>,
+) -> Result<QuantizeSummary, String> {
     if !opts.bitwise_strict && AccuracyMode::from_u8(opts.accuracy_mode).is_none() {
         return Err(format!(
             "unsupported accuracy_mode {} (only lossless modes 0=strict and 1=bh7/compact are supported)",
             opts.accuracy_mode
         ));
     }
-    let t0 = Instant::now();
     let _ = ensure_rlimit_nofile_4096();
-    let budget = MemBudget::resolve(&opts.mem_max)?;
+    let budget = MemBudget::resolve_with_threads(&opts.mem_max, threads_override)?;
+    budget.install_in_pool(|| {
+        quantize_safetensors_streaming_v3_inner(input_path, output_path, opts, &budget)
+    })?
+}
+
+pub(crate) fn quantize_safetensors_streaming_v3_inner(
+    input_path: &str,
+    output_path: &str,
+    opts: &Lsi4V3StreamOpts,
+    budget: &MemBudget,
+) -> Result<QuantizeSummary, String> {
+    let t0 = Instant::now();
 
     let mut in_file = File::open(input_path)
         .map_err(|e| format!("failed to open input '{}': {}", input_path, e))?;
@@ -2364,6 +2395,7 @@ pub fn quantize_safetensors_streaming_v3(
                 elapsed_sec: elapsed,
                 throughput_mib_s: (in_bytes as f64 / (1024.0 * 1024.0)) / elapsed.max(1e-9),
                 peak_rss_kib: hwm_kib,
+                resolved_threads: budget.resolved_threads,
             });
         }
     }
@@ -2410,6 +2442,7 @@ pub fn quantize_safetensors_streaming_v3(
         elapsed_sec: elapsed,
         throughput_mib_s: (in_bytes as f64 / (1024.0 * 1024.0)) / elapsed.max(1e-9),
         peak_rss_kib: hwm_kib,
+        resolved_threads: budget.resolved_threads,
     })
 }
 
@@ -2877,6 +2910,31 @@ pub fn dequantize_lsi4_streaming(
     input_path: &str,
     output_path: &str,
 ) -> Result<DequantizeSummary, String> {
+    dequantize_lsi4_streaming_with_budget(input_path, output_path, "auto", None)
+}
+
+/// Streaming `.lsi4 -> .safetensors` dequantizer using an explicit `mem_max` and optional worker-thread
+/// count (`--threads <N>`), decoding RAM-bounded chunk batches deterministically inside a scoped `rayon` pool.
+///
+/// Used by: `dequantize_lsi4_streaming` and `dequantize_auto_with_budget`.
+/// Calls: `MemBudget::resolve_with_threads`, `MemBudget::install_in_pool`, `decode_chunk_payload_any`.
+pub fn dequantize_lsi4_streaming_with_budget(
+    input_path: &str,
+    output_path: &str,
+    mem_max: &str,
+    threads_override: Option<usize>,
+) -> Result<DequantizeSummary, String> {
+    let budget = MemBudget::resolve_with_threads(mem_max, threads_override)?;
+    budget.install_in_pool(|| {
+        dequantize_lsi4_streaming_inner(input_path, output_path, &budget)
+    })?
+}
+
+pub(crate) fn dequantize_lsi4_streaming_inner(
+    input_path: &str,
+    output_path: &str,
+    budget: &MemBudget,
+) -> Result<DequantizeSummary, String> {
     let t0 = Instant::now();
     let mut stdin_holder = None;
     let mut lsi4 = Lsi4StreamReader::open(input_path, &mut stdin_holder)?;
@@ -2891,28 +2949,92 @@ pub fn dequantize_lsi4_streaming(
     sink.write_bytes(&lsi4.hdr_json)?;
     hasher.update(&lsi4.hdr_json);
 
-    let mut decoded_buf = Vec::new();
     let mut chunks_seen = 0u64;
 
-    while let Some((chdr, payload, orig_raw_len)) = lsi4.next_chunk()? {
-        decode_chunk_payload_any(&chdr.base, orig_raw_len, &payload, &mut decoded_buf)?;
-        if let Some(tm) = hdr_tensors.get(chdr.base.tensor_id as usize) {
-            denormalize_lsi4_packed_chunk_if_needed(
-                chdr.base.mode_flags,
-                &tm.shape,
-                &mut decoded_buf,
-            );
+    if budget.resolved_threads > 1 {
+        let batch_ram_cap = budget.batch_ram_cap_bytes();
+        let max_batch_len = budget.resolved_threads.saturating_mul(2).max(2);
+        let mut pending: Vec<(ChunkHeaderV3, Vec<u8>, usize)> = Vec::with_capacity(max_batch_len);
+        let mut pending_bytes = 0usize;
+
+        let flush_batch = |batch: &mut Vec<(ChunkHeaderV3, Vec<u8>, usize)>,
+                           sink: &mut OutSink,
+                           hasher: &mut Sha256,
+                           chunks_seen: &mut u64|
+         -> Result<(), String> {
+            if batch.is_empty() {
+                return Ok(());
+            }
+            let decoded_vec: Vec<Vec<u8>> = batch
+                .par_iter()
+                .map(|(chdr, payload, orig_raw_len)| {
+                    let mut out = Vec::new();
+                    decode_chunk_payload_any(&chdr.base, *orig_raw_len, payload, &mut out)?;
+                    if let Some(tm) = hdr_tensors.get(chdr.base.tensor_id as usize) {
+                        denormalize_lsi4_packed_chunk_if_needed(
+                            chdr.base.mode_flags,
+                            &tm.shape,
+                            &mut out,
+                        );
+                    }
+                    if out.len() != *orig_raw_len {
+                        return Err(format!(
+                            "chunk decoded len mismatch: got {}, expected {}",
+                            out.len(),
+                            orig_raw_len
+                        ));
+                    }
+                    Ok(out)
+                })
+                .collect::<Result<Vec<_>, String>>()?;
+            for decoded_buf in &decoded_vec {
+                sink.write_bytes(decoded_buf)?;
+                hasher.update(decoded_buf);
+                *chunks_seen += 1;
+            }
+            batch.clear();
+            Ok(())
+        };
+
+        while let Some((chdr, payload, orig_raw_len)) = lsi4.next_chunk()? {
+            let est_bytes = payload.len().saturating_add(orig_raw_len.saturating_mul(2));
+            if !pending.is_empty()
+                && (pending.len() >= max_batch_len
+                    || pending_bytes.saturating_add(est_bytes) > batch_ram_cap)
+            {
+                flush_batch(&mut pending, &mut sink, &mut hasher, &mut chunks_seen)?;
+                pending_bytes = 0;
+            }
+            pending_bytes = pending_bytes.saturating_add(est_bytes);
+            pending.push((chdr, payload, orig_raw_len));
+            if pending.len() >= max_batch_len || pending_bytes >= batch_ram_cap {
+                flush_batch(&mut pending, &mut sink, &mut hasher, &mut chunks_seen)?;
+                pending_bytes = 0;
+            }
         }
-        if decoded_buf.len() != orig_raw_len {
-            return Err(format!(
-                "chunk decoded len mismatch: got {}, expected {}",
-                decoded_buf.len(),
-                orig_raw_len
-            ));
+        flush_batch(&mut pending, &mut sink, &mut hasher, &mut chunks_seen)?;
+    } else {
+        let mut decoded_buf = Vec::new();
+        while let Some((chdr, payload, orig_raw_len)) = lsi4.next_chunk()? {
+            decode_chunk_payload_any(&chdr.base, orig_raw_len, &payload, &mut decoded_buf)?;
+            if let Some(tm) = hdr_tensors.get(chdr.base.tensor_id as usize) {
+                denormalize_lsi4_packed_chunk_if_needed(
+                    chdr.base.mode_flags,
+                    &tm.shape,
+                    &mut decoded_buf,
+                );
+            }
+            if decoded_buf.len() != orig_raw_len {
+                return Err(format!(
+                    "chunk decoded len mismatch: got {}, expected {}",
+                    decoded_buf.len(),
+                    orig_raw_len
+                ));
+            }
+            sink.write_bytes(&decoded_buf)?;
+            hasher.update(&decoded_buf);
+            chunks_seen += 1;
         }
-        sink.write_bytes(&decoded_buf)?;
-        hasher.update(&decoded_buf);
-        chunks_seen += 1;
     }
 
     let (footer_chunks, orig_sha, recon_expected_sha, _) = lsi4.finish_footer()?;
@@ -2958,6 +3080,7 @@ pub fn dequantize_lsi4_streaming(
         elapsed_sec: elapsed,
         throughput_mib_s: (total_out_bytes as f64 / (1024.0 * 1024.0)) / elapsed.max(1e-9),
         peak_rss_kib: hwm_kib,
+        resolved_threads: budget.resolved_threads,
     })
 }
 
@@ -3489,6 +3612,45 @@ pub fn verify_lsi4_against_safetensors(
     orig_safetensors_path: &str,
     compute_inspect: bool,
 ) -> Result<VerifyReport, String> {
+    verify_lsi4_against_safetensors_with_budget(
+        lsi4_input,
+        orig_safetensors_path,
+        compute_inspect,
+        "auto",
+        None,
+    )
+}
+
+/// Streaming `.lsi4` vs original `.safetensors` verifier using an explicit `mem_max` and optional
+/// worker-thread count (`--threads <N>`), verifying RAM-bounded chunk batches deterministically
+/// inside a scoped `rayon` thread pool.
+///
+/// Used by: `verify_lsi4_against_safetensors` and `verify_auto_with_budget`.
+/// Calls: `MemBudget::resolve_with_threads`, `MemBudget::install_in_pool`, `decode_chunk_payload_any`.
+pub fn verify_lsi4_against_safetensors_with_budget(
+    lsi4_input: &str,
+    orig_safetensors_path: &str,
+    compute_inspect: bool,
+    mem_max: &str,
+    threads_override: Option<usize>,
+) -> Result<VerifyReport, String> {
+    let budget = MemBudget::resolve_with_threads(mem_max, threads_override)?;
+    budget.install_in_pool(|| {
+        verify_lsi4_against_safetensors_inner(
+            lsi4_input,
+            orig_safetensors_path,
+            compute_inspect,
+            &budget,
+        )
+    })?
+}
+
+pub(crate) fn verify_lsi4_against_safetensors_inner(
+    lsi4_input: &str,
+    orig_safetensors_path: &str,
+    compute_inspect: bool,
+    budget: &MemBudget,
+) -> Result<VerifyReport, String> {
     let t0 = Instant::now();
     let mut stdin_holder = None;
     let mut lsi4 = Lsi4StreamReader::open(lsi4_input, &mut stdin_holder)?;
@@ -3537,95 +3699,319 @@ pub fn verify_lsi4_against_safetensors(
     let mut fallback_pa = 0u64;
     let mut fallback_pb = 0u64;
 
-    let mut decoded_buf = Vec::new();
-    let mut orig_cmp_buf = Vec::new();
     let mut chunks_seen = 0u64;
     let mut orig_data_cursor = (8 + orig_hlen) as u64;
 
-    while let Some((chdr, payload, orig_raw_len)) = lsi4.next_chunk()? {
-        if lsi4.is_v3 && lsi4.disabled_dtypes_mask != 0 {
-            if chdr.base.codec == CODEC_TCAS_V3 {
-                validate_v3_payload_disabled_dtypes(
-                    &payload,
-                    chdr.base.dtype_code,
-                    lsi4.disabled_dtypes_mask,
-                )?;
-            } else if chdr.base.codec == CODEC_DIRECT_NVFP4
-                && !DisabledDtypesMask(lsi4.disabled_dtypes_mask).allows_fp4()
+    if budget.resolved_threads > 1 {
+        struct VerifyChunkTask {
+            chdr: ChunkHeaderV3,
+            payload: Vec<u8>,
+            orig_raw_len: usize,
+            orig_bytes: Vec<u8>,
+        }
+        struct VerifyChunkDone {
+            chdr: ChunkHeaderV3,
+            payload: Vec<u8>,
+            decoded: Vec<u8>,
+            chunk_mismatches: u64,
+            chunk_outcome_mismatches: u64,
+            fallback_pa: u64,
+            fallback_pb: u64,
+            chunk_tiers: TopsTierStats,
+        }
+
+        let is_v3 = lsi4.is_v3;
+        let disabled_mask = lsi4.disabled_dtypes_mask;
+        let batch_ram_cap = budget.batch_ram_cap_bytes();
+        let max_batch_len = budget.resolved_threads.saturating_mul(2).max(2);
+        let mut pending: Vec<VerifyChunkTask> = Vec::with_capacity(max_batch_len);
+        let mut pending_bytes = 0usize;
+
+        let flush_verify_batch = |batch: &mut Vec<VerifyChunkTask>,
+                                  recon_hasher: &mut Sha256,
+                                  byte_mismatches: &mut u64,
+                                  outcome_mismatches: &mut u64,
+                                  verified_bytes: &mut u64,
+                                  inspector: &mut Option<RunningInspector>,
+                                  fallback_tiers: &mut TopsTierStats,
+                                  fallback_pa: &mut u64,
+                                  fallback_pb: &mut u64,
+                                  chunks_seen: &mut u64|
+         -> Result<(), String> {
+            if batch.is_empty() {
+                return Ok(());
+            }
+            let want_inspect = inspector.is_some();
+            let drained = std::mem::take(batch);
+            let done_vec: Vec<VerifyChunkDone> = drained
+                .into_par_iter()
+                .map(|task| {
+                    if is_v3 && disabled_mask != 0 {
+                        if task.chdr.base.codec == CODEC_TCAS_V3 {
+                            validate_v3_payload_disabled_dtypes(
+                                &task.payload,
+                                task.chdr.base.dtype_code,
+                                disabled_mask,
+                            )?;
+                        } else if task.chdr.base.codec == CODEC_DIRECT_NVFP4
+                            && !DisabledDtypesMask(disabled_mask).allows_fp4()
+                        {
+                            return Err(format!(
+                                "disabled dtype violation: CODEC_DIRECT_NVFP4 emitted under mask 0x{:x}",
+                                disabled_mask
+                            ));
+                        }
+                    }
+                    let mut decoded = Vec::new();
+                    decode_chunk_payload_any(
+                        &task.chdr.base,
+                        task.orig_raw_len,
+                        &task.payload,
+                        &mut decoded,
+                    )?;
+                    if let Some(tm) = tensors.get(task.chdr.base.tensor_id as usize) {
+                        denormalize_lsi4_packed_chunk_if_needed(
+                            task.chdr.base.mode_flags,
+                            &tm.shape,
+                            &mut decoded,
+                        );
+                    }
+                    if decoded.len() != task.orig_raw_len {
+                        return Err(format!(
+                            "chunk decoded len mismatch: decoded {}, header expected {}",
+                            decoded.len(),
+                            task.orig_raw_len
+                        ));
+                    }
+                    let mut chunk_mismatches = 0u64;
+                    for (&a, &b) in decoded.iter().zip(task.orig_bytes.iter()) {
+                        if a != b {
+                            chunk_mismatches += 1;
+                        }
+                    }
+                    let chunk_outcome_mismatches = if chunk_mismatches > 0 {
+                        count_outcome_mismatches(
+                            task.chdr.base.dtype_code,
+                            &task.orig_bytes,
+                            &decoded,
+                        )
+                    } else {
+                        0
+                    };
+                    let mut local_pa = 0u64;
+                    let mut local_pb = 0u64;
+                    let mut local_tiers = TopsTierStats::default();
+                    if !want_inspect {
+                        if task.chdr.base.codec == CODEC_TCAS_V3 {
+                            if let Some((pa, pb)) = v3_payload_plane_a_and_b_bytes(&task.payload) {
+                                local_pa = pa;
+                                local_pb = pb;
+                            } else {
+                                local_pa = task.payload.len() as u64;
+                            }
+                        } else {
+                            let is_nvfp4 = task.chdr.base.dtype_code == DTYPE_CODE_NVFP4;
+                            let float_fmt = if is_nvfp4 {
+                                None
+                            } else {
+                                FloatFormat::from_dtype_code(task.chdr.base.dtype_code)
+                            };
+                            local_pa = estimate_vram_plane_a_chunk_bytes(
+                                is_nvfp4,
+                                float_fmt,
+                                task.chdr.base.num_elems as usize,
+                                decoded.len(),
+                            );
+                            local_pb = task.payload.len() as u64;
+                        }
+                        observe_tcas_payload_tiers(
+                            &task.chdr.base,
+                            &task.payload,
+                            &decoded,
+                            &mut local_tiers,
+                        )?;
+                    }
+                    Ok(VerifyChunkDone {
+                        chdr: task.chdr,
+                        payload: task.payload,
+                        decoded,
+                        chunk_mismatches,
+                        chunk_outcome_mismatches,
+                        fallback_pa: local_pa,
+                        fallback_pb: local_pb,
+                        chunk_tiers: local_tiers,
+                    })
+                })
+                .collect::<Result<Vec<_>, String>>()?;
+
+            for done in done_vec {
+                recon_hasher.update(&done.decoded);
+                *byte_mismatches += done.chunk_mismatches;
+                *outcome_mismatches += done.chunk_outcome_mismatches;
+                *verified_bytes += done.decoded.len() as u64;
+                if let Some(ref mut insp) = inspector {
+                    insp.observe_chunk(&done.chdr.base, &done.payload, &done.decoded)?;
+                } else {
+                    *fallback_pa += done.fallback_pa;
+                    *fallback_pb += done.fallback_pb;
+                    fallback_tiers.merge(&done.chunk_tiers);
+                }
+                *chunks_seen += 1;
+            }
+            Ok(())
+        };
+
+        while let Some((chdr, payload, orig_raw_len)) = lsi4.next_chunk()? {
+            let mut orig_bytes = vec![0u8; orig_raw_len];
+            if orig_raw_len > 0 {
+                orig_file
+                    .read_exact(&mut orig_bytes)
+                    .map_err(|e| format!("orig read error: {}", e))?;
+                fadvise_dontneed_range(&orig_file, orig_data_cursor, orig_raw_len as u64);
+                orig_data_cursor += orig_raw_len as u64;
+            }
+            let est_bytes = payload.len().saturating_add(orig_raw_len.saturating_mul(3));
+            if !pending.is_empty()
+                && (pending.len() >= max_batch_len
+                    || pending_bytes.saturating_add(est_bytes) > batch_ram_cap)
             {
+                flush_verify_batch(
+                    &mut pending,
+                    &mut recon_hasher,
+                    &mut byte_mismatches,
+                    &mut outcome_mismatches,
+                    &mut verified_bytes,
+                    &mut inspector,
+                    &mut fallback_tiers,
+                    &mut fallback_pa,
+                    &mut fallback_pb,
+                    &mut chunks_seen,
+                )?;
+                pending_bytes = 0;
+            }
+            pending_bytes = pending_bytes.saturating_add(est_bytes);
+            pending.push(VerifyChunkTask {
+                chdr,
+                payload,
+                orig_raw_len,
+                orig_bytes,
+            });
+            if pending.len() >= max_batch_len || pending_bytes >= batch_ram_cap {
+                flush_verify_batch(
+                    &mut pending,
+                    &mut recon_hasher,
+                    &mut byte_mismatches,
+                    &mut outcome_mismatches,
+                    &mut verified_bytes,
+                    &mut inspector,
+                    &mut fallback_tiers,
+                    &mut fallback_pa,
+                    &mut fallback_pb,
+                    &mut chunks_seen,
+                )?;
+                pending_bytes = 0;
+            }
+        }
+        flush_verify_batch(
+            &mut pending,
+            &mut recon_hasher,
+            &mut byte_mismatches,
+            &mut outcome_mismatches,
+            &mut verified_bytes,
+            &mut inspector,
+            &mut fallback_tiers,
+            &mut fallback_pa,
+            &mut fallback_pb,
+            &mut chunks_seen,
+        )?;
+    } else {
+        let mut decoded_buf = Vec::new();
+        let mut orig_cmp_buf = Vec::new();
+        while let Some((chdr, payload, orig_raw_len)) = lsi4.next_chunk()? {
+            if lsi4.is_v3 && lsi4.disabled_dtypes_mask != 0 {
+                if chdr.base.codec == CODEC_TCAS_V3 {
+                    validate_v3_payload_disabled_dtypes(
+                        &payload,
+                        chdr.base.dtype_code,
+                        lsi4.disabled_dtypes_mask,
+                    )?;
+                } else if chdr.base.codec == CODEC_DIRECT_NVFP4
+                    && !DisabledDtypesMask(lsi4.disabled_dtypes_mask).allows_fp4()
+                {
+                    return Err(format!(
+                        "disabled dtype violation: CODEC_DIRECT_NVFP4 emitted under mask 0x{:x}",
+                        lsi4.disabled_dtypes_mask
+                    ));
+                }
+            }
+            decode_chunk_payload_any(&chdr.base, orig_raw_len, &payload, &mut decoded_buf)?;
+            if let Some(tm) = tensors.get(chdr.base.tensor_id as usize) {
+                denormalize_lsi4_packed_chunk_if_needed(
+                    chdr.base.mode_flags,
+                    &tm.shape,
+                    &mut decoded_buf,
+                );
+            }
+            if decoded_buf.len() != orig_raw_len {
                 return Err(format!(
-                    "disabled dtype violation: CODEC_DIRECT_NVFP4 emitted under mask 0x{:x}",
-                    lsi4.disabled_dtypes_mask
+                    "chunk decoded len mismatch: decoded {}, header expected {}",
+                    decoded_buf.len(),
+                    orig_raw_len
                 ));
             }
-        }
-        decode_chunk_payload_any(&chdr.base, orig_raw_len, &payload, &mut decoded_buf)?;
-        if let Some(tm) = tensors.get(chdr.base.tensor_id as usize) {
-            denormalize_lsi4_packed_chunk_if_needed(
-                chdr.base.mode_flags,
-                &tm.shape,
-                &mut decoded_buf,
-            );
-        }
-        if decoded_buf.len() != orig_raw_len {
-            return Err(format!(
-                "chunk decoded len mismatch: decoded {}, header expected {}",
-                decoded_buf.len(),
-                orig_raw_len
-            ));
-        }
-        recon_hasher.update(&decoded_buf);
+            recon_hasher.update(&decoded_buf);
 
-        orig_cmp_buf.resize(decoded_buf.len(), 0u8);
-        if !decoded_buf.is_empty() {
-            orig_file
-                .read_exact(&mut orig_cmp_buf)
-                .map_err(|e| format!("orig read error: {}", e))?;
-            fadvise_dontneed_range(&orig_file, orig_data_cursor, decoded_buf.len() as u64);
-            orig_data_cursor += decoded_buf.len() as u64;
-        }
-
-        let mut chunk_mismatches = 0u64;
-        for (&a, &b) in decoded_buf.iter().zip(orig_cmp_buf.iter()) {
-            if a != b {
-                chunk_mismatches += 1;
+            orig_cmp_buf.resize(decoded_buf.len(), 0u8);
+            if !decoded_buf.is_empty() {
+                orig_file
+                    .read_exact(&mut orig_cmp_buf)
+                    .map_err(|e| format!("orig read error: {}", e))?;
+                fadvise_dontneed_range(&orig_file, orig_data_cursor, decoded_buf.len() as u64);
+                orig_data_cursor += decoded_buf.len() as u64;
             }
-        }
-        if chunk_mismatches > 0 {
-            byte_mismatches += chunk_mismatches;
-            outcome_mismatches +=
-                count_outcome_mismatches(chdr.base.dtype_code, &orig_cmp_buf, &decoded_buf);
-        }
-        verified_bytes += decoded_buf.len() as u64;
 
-        if let Some(ref mut insp) = inspector {
-            insp.observe_chunk(&chdr.base, &payload, &decoded_buf)?;
-        } else {
-            if chdr.base.codec == CODEC_TCAS_V3 {
-                if let Some((pa, pb)) = v3_payload_plane_a_and_b_bytes(&payload) {
-                    fallback_pa += pa;
-                    fallback_pb += pb;
-                } else {
-                    fallback_pa += payload.len() as u64;
+            let mut chunk_mismatches = 0u64;
+            for (&a, &b) in decoded_buf.iter().zip(orig_cmp_buf.iter()) {
+                if a != b {
+                    chunk_mismatches += 1;
                 }
-            } else {
-                let is_nvfp4 = chdr.base.dtype_code == DTYPE_CODE_NVFP4;
-                let float_fmt = if is_nvfp4 {
-                    None
-                } else {
-                    FloatFormat::from_dtype_code(chdr.base.dtype_code)
-                };
-                fallback_pa += estimate_vram_plane_a_chunk_bytes(
-                    is_nvfp4,
-                    float_fmt,
-                    chdr.base.num_elems as usize,
-                    decoded_buf.len(),
-                );
-                fallback_pb += payload.len() as u64;
             }
-            observe_tcas_payload_tiers(&chdr.base, &payload, &decoded_buf, &mut fallback_tiers)?;
+            if chunk_mismatches > 0 {
+                byte_mismatches += chunk_mismatches;
+                outcome_mismatches +=
+                    count_outcome_mismatches(chdr.base.dtype_code, &orig_cmp_buf, &decoded_buf);
+            }
+            verified_bytes += decoded_buf.len() as u64;
+
+            if let Some(ref mut insp) = inspector {
+                insp.observe_chunk(&chdr.base, &payload, &decoded_buf)?;
+            } else {
+                if chdr.base.codec == CODEC_TCAS_V3 {
+                    if let Some((pa, pb)) = v3_payload_plane_a_and_b_bytes(&payload) {
+                        fallback_pa += pa;
+                        fallback_pb += pb;
+                    } else {
+                        fallback_pa += payload.len() as u64;
+                    }
+                } else {
+                    let is_nvfp4 = chdr.base.dtype_code == DTYPE_CODE_NVFP4;
+                    let float_fmt = if is_nvfp4 {
+                        None
+                    } else {
+                        FloatFormat::from_dtype_code(chdr.base.dtype_code)
+                    };
+                    fallback_pa += estimate_vram_plane_a_chunk_bytes(
+                        is_nvfp4,
+                        float_fmt,
+                        chdr.base.num_elems as usize,
+                        decoded_buf.len(),
+                    );
+                    fallback_pb += payload.len() as u64;
+                }
+                observe_tcas_payload_tiers(&chdr.base, &payload, &decoded_buf, &mut fallback_tiers)?;
+            }
+            chunks_seen += 1;
         }
-        chunks_seen += 1;
     }
 
     let (footer_chunks, orig_sha, recon_expected_sha, _) = lsi4.finish_footer()?;
@@ -3684,6 +4070,7 @@ pub fn verify_lsi4_against_safetensors(
         elapsed_sec: elapsed,
         throughput_mib_s: (verified_bytes as f64 / (1024.0 * 1024.0)) / elapsed.max(1e-9),
         peak_rss_kib: hwm_kib,
+        resolved_threads: budget.resolved_threads,
         inspect: inspect_rep,
     })
 }

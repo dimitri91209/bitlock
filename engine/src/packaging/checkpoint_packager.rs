@@ -39,10 +39,10 @@ use crate::common::safetensors_header::{
     is_companion_tensor_name, read_safetensors_header_from_file, strip_weight_suffix, TensorMeta,
 };
 use crate::packaging::lsi4_container::{
-    count_outcome_mismatches, dequantize_lsi4_streaming, inspect_lsi4_streaming,
-    observe_tcas_payload_tiers, quantize_safetensors_streaming_v3, verify_lsi4_against_safetensors,
-    ChunkHeader, Lsi4V3StreamOpts, RunningInspector, CODEC_PASSTHROUGH, LSI4_MAGIC, LSI4_V3_MAGIC,
-    MULTI_CHUNK_MAGIC,
+    count_outcome_mismatches, dequantize_lsi4_streaming_inner, inspect_lsi4_streaming,
+    observe_tcas_payload_tiers, quantize_safetensors_streaming_v3_inner,
+    verify_lsi4_against_safetensors_inner, ChunkHeader, Lsi4V3StreamOpts, RunningInspector,
+    CODEC_PASSTHROUGH, LSI4_MAGIC, LSI4_V3_MAGIC, MULTI_CHUNK_MAGIC,
 };
 use crate::packaging::memory_budget::MemBudget;
 use crate::packaging::safetensors_io::{
@@ -50,8 +50,8 @@ use crate::packaging::safetensors_io::{
     compute_checkpoint_downstream_alphas, decode_tcas_v3_chunk_adapter,
     dequantize_safetensors_shard, detect_all_companions, detect_checkpoint_activation_dtype,
     detect_pack_layout, encode_for_safetensors_planes_ex, read_normalized_rows,
-    resolve_companion_scalars, shift_file_payload_in_place, stream_copy_raw_range,
-    stream_hash_tensor_for_recon, v3_payload_plane_a_and_b_bytes,
+    resolve_companion_scalars, safetensors_tensor_byte_len, shift_file_payload_in_place,
+    stream_copy_raw_range, stream_hash_tensor_for_recon, v3_payload_plane_a_and_b_bytes,
     validate_v3_payload_disabled_dtypes, CompanionInfo, OutSink, PackLayout,
     SafetensorsShardReader, TensorSpecRecord,
 };
@@ -59,6 +59,7 @@ use crate::packaging::tensor_role_policy::{
     align_chunk_rows_for_role, can_quantize_safetensors_tensor, classify_tensor_role,
     detect_tie_word_embeddings, is_tied_embed_source_tensor, resolve_matrix_geometry_for_role,
 };
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -197,6 +198,8 @@ pub struct QuantizeModelSummary {
     pub vram_max: String,
     pub resolved_mem_budget_bytes: u64,
     pub target_chunk_bytes: usize,
+    pub available_cpus: usize,
+    pub resolved_threads: usize,
     pub disabled_dtypes: Vec<String>,
     pub disabled_dtypes_mask: u32,
     pub bitwise_strict: bool,
@@ -698,7 +701,535 @@ fn quantize_shard_to_safetensors(
     recon_hasher.update(&(recon_canon_hdr_bytes.len() as u64).to_le_bytes());
     recon_hasher.update(&recon_canon_hdr_bytes);
 
-    for (orig_idx, t) in tensors.iter().enumerate() {
+    let hash_step = budget.target_chunk_bytes.min(16 * 1024 * 1024);
+    let batch_ram_cap = budget.batch_ram_cap_bytes();
+    let max_batch_len = budget.resolved_threads.saturating_mul(2).max(2);
+
+    struct SingleChunkEncodeTask {
+        orig_idx: usize,
+        role: TensorRole,
+        layout: PackLayout,
+        is_nvfp4: bool,
+        dtype_code: u8,
+        float_fmt: Option<FloatFormat>,
+        num_experts: u32,
+        m_rows: u32,
+        k_cols: u32,
+        total_rows: usize,
+        prefix: String,
+        est_json_delta: usize,
+        orig_bytes: usize,
+        tied_embed: bool,
+        comp_flags: u16,
+        allow_h64: bool,
+        tensor_scale_s2: f32,
+        input_scale_f32: f32,
+        tensor_downstream_alpha: f32,
+        allow_comp_preswizzle: bool,
+        did_gidx_canon_perm: bool,
+        raw_buf: Vec<u8>,
+    }
+
+    struct SingleChunkEncodeDone {
+        orig_idx: usize,
+        role: TensorRole,
+        layout: PackLayout,
+        is_nvfp4: bool,
+        dtype_code: u8,
+        float_fmt: Option<FloatFormat>,
+        num_experts: u32,
+        m_rows: u32,
+        k_cols: u32,
+        prefix: String,
+        orig_bytes: usize,
+        tensor_downstream_alpha: f32,
+        accepted: bool,
+        planes_bytes: Vec<u8>,
+        tops: TopsTierStats,
+        tier_mask: u8,
+        basis_flags: u8,
+        chunk_desc: TensorRuntimeDesc,
+        tensor_pa: u64,
+        tensor_pb: u64,
+        decoded_canon: Option<Vec<u8>>,
+    }
+
+    let mut orig_idx = 0usize;
+    while orig_idx < tensors.len() {
+        if budget.resolved_threads > 1 && can_quantize[orig_idx] {
+            let mut batch_indices: Vec<usize> = Vec::new();
+            let mut batch_est_bytes = 0usize;
+            let mut probe = orig_idx;
+            while probe < tensors.len() && batch_indices.len() < max_batch_len {
+                if !can_quantize[probe] {
+                    break;
+                }
+                let pt = &tensors[probe];
+                let pcomp = global_companions.get(&pt.name);
+                let prole = roles[probe];
+                let playout = pack_layouts[probe];
+                let p_nvfp4 = pcomp.map_or(false, |c| c.is_nvfp4);
+                let p_i4 = pcomp.map_or(false, |c| c.is_packed_int4);
+                let p_dcode = if p_nvfp4 {
+                    DTYPE_CODE_NVFP4
+                } else if p_i4 {
+                    if pcomp.map_or(false, |c| c.is_unsigned_int4) {
+                        DTYPE_CODE_U4_PACKED
+                    } else {
+                        DTYPE_CODE_I4_PACKED
+                    }
+                } else {
+                    safetensors_dtype_to_code(&pt.dtype)
+                };
+                let p_ff = if p_nvfp4 || p_i4 {
+                    None
+                } else {
+                    FloatFormat::from_dtype_code(p_dcode)
+                };
+                let p_ew = if p_nvfp4 {
+                    1usize
+                } else if let Some(ff) = p_ff {
+                    ff.spec().byte_width
+                } else {
+                    passthrough_elem_width(&pt.dtype)
+                };
+                let p_geom = resolve_matrix_geometry_for_role(
+                    prole,
+                    &pt.shape,
+                    pt.byte_len() as usize,
+                    p_ew,
+                    playout,
+                    p_nvfp4,
+                    p_i4,
+                );
+                let p_raw_cr = if p_geom.total_rows >= 16 && pt.shape.len() >= 2 {
+                    budget
+                        .chunk_rows_for_shape(p_geom.total_rows, p_geom.row_bytes)
+                        .max(1)
+                } else {
+                    let cap_rows = (budget.target_chunk_bytes / p_geom.row_bytes.max(1)).max(16);
+                    cap_rows.min(p_geom.total_rows.max(1))
+                };
+                let p_cr = align_chunk_rows_for_role(
+                    prole,
+                    p_geom.m_rows as usize,
+                    p_geom.total_rows,
+                    p_raw_cr,
+                );
+                let p_chunks = p_geom.total_rows.max(1).div_ceil(p_cr.max(1));
+                if p_chunks > 1 {
+                    break;
+                }
+                let est_work = (pt.byte_len() as usize)
+                    .saturating_mul(5)
+                    .saturating_add(4 * 1024 * 1024);
+                if !batch_indices.is_empty()
+                    && batch_est_bytes.saturating_add(est_work) > batch_ram_cap
+                {
+                    break;
+                }
+                batch_est_bytes = batch_est_bytes.saturating_add(est_work);
+                batch_indices.push(probe);
+                probe += 1;
+            }
+
+            if batch_indices.len() >= 2 {
+                let mut tasks: Vec<SingleChunkEncodeTask> = Vec::with_capacity(batch_indices.len());
+                for &b_idx in &batch_indices {
+                    let bt = &tensors[b_idx];
+                    let bcomp = global_companions.get(&bt.name);
+                    let brole = roles[b_idx];
+                    let blayout = pack_layouts[b_idx];
+                    let b_nvfp4 = bcomp.map_or(false, |c| c.is_nvfp4);
+                    let b_i4 = bcomp.map_or(false, |c| c.is_packed_int4);
+                    let b_dcode = if b_nvfp4 {
+                        DTYPE_CODE_NVFP4
+                    } else if b_i4 {
+                        if bcomp.map_or(false, |c| c.is_unsigned_int4) {
+                            DTYPE_CODE_U4_PACKED
+                        } else {
+                            DTYPE_CODE_I4_PACKED
+                        }
+                    } else {
+                        safetensors_dtype_to_code(&bt.dtype)
+                    };
+                    let b_ff = if b_nvfp4 || b_i4 {
+                        None
+                    } else {
+                        FloatFormat::from_dtype_code(b_dcode)
+                    };
+
+                    {
+                        in_file
+                            .seek(SeekFrom::Start(data_base + bt.data_start))
+                            .map_err(|e| format!("seek hash failed: {}", e))?;
+                        let mut rem = bt.byte_len();
+                        let mut cur = data_base + bt.data_start;
+                        while rem > 0 {
+                            let take = (rem as usize).min(hash_step);
+                            raw_buf.resize(take, 0u8);
+                            in_file
+                                .read_exact(&mut raw_buf[..take])
+                                .map_err(|e| format!("read hash failed: {}", e))?;
+                            orig_hasher.update(&raw_buf[..take]);
+                            fadvise_dontneed_range(&in_file, cur, take as u64);
+                            cur += take as u64;
+                            rem -= take as u64;
+                        }
+                    }
+
+                    let b_ew = if b_nvfp4 {
+                        1usize
+                    } else if let Some(ff) = b_ff {
+                        ff.spec().byte_width
+                    } else {
+                        passthrough_elem_width(&bt.dtype)
+                    };
+                    let b_geom = resolve_matrix_geometry_for_role(
+                        brole,
+                        &bt.shape,
+                        bt.byte_len() as usize,
+                        b_ew,
+                        blayout,
+                        b_nvfp4,
+                        b_i4,
+                    );
+                    let b_prefix = strip_weight_suffix(&bt.name).to_string();
+                    let b_est_json_delta = 140 + b_prefix.len() * 2;
+                    let b_tied_embed = tie_word_embeddings
+                        && brole == TensorRole::EmbedOrTiedLmHead
+                        && is_tied_embed_source_tensor(&bt.name);
+                    let b_comp_flags = bcomp.map_or(0, |c| c.desc_flags);
+                    let b_k_var = bcomp.map_or(false, |c| {
+                        c.qzeros_name.is_some()
+                            || c.g_idx_name.is_some()
+                            || c.weight_scale_inv_name.is_some()
+                            || c.weight_scale_name
+                                .as_ref()
+                                .and_then(|sn| global_tensors.get(sn))
+                                .map_or(false, |st| {
+                                    st.shape.len() >= 2 && st.shape[st.shape.len() - 1] > 1
+                                })
+                    });
+                    let b_allow_h64 = !b_k_var && !b_nvfp4 && !b_i4;
+                    let (b_scale_s2, b_in_scale) = resolve_companion_scalars(
+                        &shard.in_path,
+                        data_base,
+                        global_tensors,
+                        global_tensor_shards,
+                        bcomp,
+                    );
+                    let b_alpha = downstream_alphas.get(&bt.name).copied().unwrap_or(1.0f32);
+                    let b_allow_preswizzle = has_float_savings_headroom
+                        && brole == TensorRole::LinearWeight2D
+                        && (b_comp_flags & (DESC_FLAG_HAS_SCALE | DESC_FLAG_HAS_QZEROS)) != 0
+                        && matches!(
+                            b_dcode,
+                            DTYPE_CODE_U4_PACKED
+                                | DTYPE_CODE_I4_PACKED
+                                | DTYPE_CODE_NVFP4
+                                | DTYPE_CODE_I8
+                        );
+                    let b_gidx_order = if !opts.bitwise_strict
+                        && opts.accuracy_mode != 0
+                        && brole == TensorRole::LinearWeight2D
+                        && b_dcode == DTYPE_CODE_U4_PACKED
+                        && b_geom.m_rows >= 16
+                        && (b_geom.m_rows % 16) == 0
+                        && b_geom.k_cols >= 64
+                        && (b_geom.k_cols % 64) == 0
+                    {
+                        try_load_canon_gidx_perm(
+                            &shard.in_path,
+                            &mut in_file,
+                            global_tensors,
+                            global_tensor_shards,
+                            bcomp,
+                            b_geom.k_cols as usize,
+                        )?
+                    } else {
+                        None
+                    };
+                    let b_did_gidx = b_gidx_order.is_some();
+                    let mut task_raw = Vec::new();
+                    read_normalized_rows(
+                        &mut in_file,
+                        data_base + bt.data_start,
+                        bt,
+                        blayout,
+                        0,
+                        b_geom.total_rows,
+                        &mut task_raw,
+                    )?;
+                    if let Some(ref order) = b_gidx_order {
+                        permute_u4_rows_by_order(
+                            &mut task_raw,
+                            b_geom.total_rows,
+                            b_geom.k_cols as usize,
+                            order,
+                            &mut canon_buf,
+                        );
+                    }
+                    tasks.push(SingleChunkEncodeTask {
+                        orig_idx: b_idx,
+                        role: brole,
+                        layout: blayout,
+                        is_nvfp4: b_nvfp4,
+                        dtype_code: b_dcode,
+                        float_fmt: b_ff,
+                        num_experts: b_geom.num_experts,
+                        m_rows: b_geom.m_rows,
+                        k_cols: b_geom.k_cols,
+                        total_rows: b_geom.total_rows,
+                        prefix: b_prefix,
+                        est_json_delta: b_est_json_delta,
+                        orig_bytes: bt.byte_len() as usize,
+                        tied_embed: b_tied_embed,
+                        comp_flags: b_comp_flags,
+                        allow_h64: b_allow_h64,
+                        tensor_scale_s2: b_scale_s2,
+                        input_scale_f32: b_in_scale,
+                        tensor_downstream_alpha: b_alpha,
+                        allow_comp_preswizzle: b_allow_preswizzle,
+                        did_gidx_canon_perm: b_did_gidx,
+                        raw_buf: task_raw,
+                    });
+                }
+
+                let encoded_batch: Vec<SingleChunkEncodeDone> = tasks
+                    .into_par_iter()
+                    .map(|task| {
+                        let t_ref = &tensors[task.orig_idx];
+                        let (mut planes_bytes, st, c_tmask, c_basis, chunk_desc, is_pt) =
+                            encode_for_safetensors_planes_ex(
+                                &t_ref.name,
+                                task.dtype_code,
+                                activation_dtype,
+                                task.role,
+                                &task.raw_buf,
+                                task.total_rows as u32,
+                                task.k_cols,
+                                opts.accuracy_mode,
+                                opts.bitwise_strict,
+                                opts.disabled_dtypes_mask,
+                                task.comp_flags,
+                                task.allow_h64,
+                                task.tied_embed,
+                                task.tensor_scale_s2,
+                                1.0,
+                                task.input_scale_f32,
+                                task.tensor_downstream_alpha,
+                                task.allow_comp_preswizzle,
+                            )?;
+                        if task.did_gidx_canon_perm && !is_pt {
+                            stamp_gidx_canon_sorted_flag(&mut planes_bytes);
+                        }
+                        let (pa_meas, pb_meas) = v3_payload_plane_a_and_b_bytes(&planes_bytes)
+                            .unwrap_or((planes_bytes.len() as u64, 0));
+                        let accept_cap = if task.allow_comp_preswizzle {
+                            task.orig_bytes.saturating_add(4096)
+                        } else {
+                            task.orig_bytes
+                        };
+                        let accepted =
+                            !(is_pt || (64 + planes_bytes.len() + task.est_json_delta) >= accept_cap);
+                        let decoded_canon = if accepted
+                            && !opts.bitwise_strict
+                            && opts.accuracy_mode != 0
+                            && task.layout == PackLayout::Row
+                            && !task.did_gidx_canon_perm
+                        {
+                            let dcode =
+                                DtypeCode::from_u8(task.dtype_code).unwrap_or(DtypeCode::Other);
+                            let ne = if dcode.is_packed_4bit() {
+                                task.raw_buf.len() * 2
+                            } else {
+                                task.raw_buf.len() / dcode.elem_byte_width().max(1)
+                            };
+                            let mut dec = Vec::new();
+                            decode_tcas_v3_chunk_adapter(
+                                task.dtype_code,
+                                ne,
+                                task.raw_buf.len(),
+                                chunk_desc.sign_seed_u64,
+                                &planes_bytes,
+                                &mut dec,
+                            )?;
+                            Some(dec)
+                        } else {
+                            None
+                        };
+                        Ok(SingleChunkEncodeDone {
+                            orig_idx: task.orig_idx,
+                            role: task.role,
+                            layout: task.layout,
+                            is_nvfp4: task.is_nvfp4,
+                            dtype_code: task.dtype_code,
+                            float_fmt: task.float_fmt,
+                            num_experts: task.num_experts,
+                            m_rows: task.m_rows,
+                            k_cols: task.k_cols,
+                            prefix: task.prefix,
+                            orig_bytes: task.orig_bytes,
+                            tensor_downstream_alpha: task.tensor_downstream_alpha,
+                            accepted,
+                            planes_bytes: if accepted { planes_bytes } else { Vec::new() },
+                            tops: st,
+                            tier_mask: c_tmask,
+                            basis_flags: c_basis,
+                            chunk_desc,
+                            tensor_pa: pa_meas,
+                            tensor_pb: pb_meas,
+                            decoded_canon,
+                        })
+                    })
+                    .collect::<Result<Vec<_>, String>>()?;
+
+                for done in encoded_batch {
+                    let t = &tensors[done.orig_idx];
+                    let comp = global_companions.get(&t.name);
+                    let tensor_start_file_pos = sink.pos();
+                    debug_assert_eq!(tensor_start_file_pos % 8, 0);
+                    let planes_data_start_rel =
+                        tensor_start_file_pos - (8 + reserved_hdr_len as u64);
+
+                    if !done.accepted {
+                        if (done.orig_bytes % 8) == 0 {
+                            stream_copy_raw_range(
+                                &mut in_file,
+                                data_base + t.data_start,
+                                t.byte_len(),
+                                &mut sink,
+                                &mut copy_buf,
+                            )?;
+                            let rel_end = sink.pos() - (8 + reserved_hdr_len as u64);
+                            pending_group_a.push(PendingEntry {
+                                name: t.name.clone(),
+                                dtype: t.dtype.clone(),
+                                shape: t.shape.clone(),
+                                data_start: planes_data_start_rel,
+                                data_end: rel_end,
+                            });
+                        } else {
+                            deferred_unaligned.push(done.orig_idx);
+                        }
+                        num_passthrough += 1;
+                        passthrough_names.push(t.name.clone());
+                        stream_hash_tensor_for_recon(
+                            &mut recon_hasher,
+                            &mut in_file,
+                            data_base + t.data_start,
+                            t.byte_len(),
+                            false,
+                            done.is_nvfp4,
+                            done.float_fmt,
+                            &mut raw_buf,
+                            &mut canon_buf,
+                            hash_step,
+                        )?;
+                        continue;
+                    }
+
+                    let total_planes_len = done.planes_bytes.len();
+                    let mut desc = build_tensor_runtime_desc(
+                        t,
+                        &shard.in_path,
+                        data_base,
+                        global_tensors,
+                        global_tensor_shards,
+                        comp,
+                        done.role,
+                        done.dtype_code,
+                        activation_dtype,
+                        done.m_rows,
+                        done.k_cols,
+                        done.num_experts,
+                        done.tier_mask,
+                        done.basis_flags,
+                        opts,
+                        tie_word_embeddings,
+                        false,
+                        total_planes_len as u64,
+                        done.tensor_downstream_alpha,
+                    );
+                    desc.transform_kind = done.chunk_desc.transform_kind;
+                    desc.encoding_variant = done.chunk_desc.encoding_variant;
+                    desc.accuracy_mode = done.chunk_desc.accuracy_mode;
+                    desc.sign_seed_u64 = done.chunk_desc.sign_seed_u64;
+                    if done.chunk_desc.residency_hint != 0
+                        && done.role != TensorRole::MoeExpert3D
+                    {
+                        desc.residency_hint = done.chunk_desc.residency_hint;
+                    }
+                    desc.flags |= done.chunk_desc.flags;
+
+                    if let Some(ref dec) = done.decoded_canon {
+                        recon_hasher.update(dec);
+                    } else {
+                        stream_hash_tensor_for_recon(
+                            &mut recon_hasher,
+                            &mut in_file,
+                            data_base + t.data_start,
+                            t.byte_len(),
+                            !opts.bitwise_strict,
+                            done.is_nvfp4,
+                            done.float_fmt,
+                            &mut raw_buf,
+                            &mut canon_buf,
+                            hash_step,
+                        )?;
+                    }
+                    sink.write_bytes(&desc.to_bytes())?;
+                    sink.write_bytes(&done.planes_bytes)?;
+                    let rel_desc_start = planes_data_start_rel;
+                    let rel_planes_start = rel_desc_start + 64;
+                    let rel_planes_end = rel_planes_start + (total_planes_len as u64);
+                    pending_group_a.push(PendingEntry {
+                        name: format!("{}.lsi4_desc", done.prefix),
+                        dtype: "U8".to_string(),
+                        shape: vec![64],
+                        data_start: rel_desc_start,
+                        data_end: rel_planes_start,
+                    });
+                    pending_group_a.push(PendingEntry {
+                        name: format!("{}.lsi4_planes", done.prefix),
+                        dtype: "U8".to_string(),
+                        shape: vec![total_planes_len],
+                        data_start: rel_planes_start,
+                        data_end: rel_planes_end,
+                    });
+                    tensor_descs_json.push(desc_to_json_summary(&done.prefix, &desc));
+
+                    num_quantized += 1;
+                    converted_prefixes.push(done.prefix.clone());
+                    tensor_specs.insert(
+                        done.prefix.clone(),
+                        TensorSpecRecord {
+                            orig_name: t.name.clone(),
+                            orig_dtype: t.dtype.clone(),
+                            orig_shape: t.shape.clone(),
+                            orig_idx: done.orig_idx,
+                            pack_layout: done.layout,
+                        },
+                    );
+                    if let Some(c) = comp {
+                        companion_bindings.insert(done.prefix, companion_binding_json(c, done.layout));
+                    }
+                    tops_tiers.merge(&done.tops);
+                    if done.role == TensorRole::MoeExpert3D {
+                        cpu_cold_moe_bytes += total_planes_len as u64;
+                        host_plane_b_bytes += total_planes_len as u64;
+                    } else {
+                        vram_plane_a_bytes += done.tensor_pa;
+                        host_plane_b_bytes += done.tensor_pb;
+                    }
+                }
+                orig_idx = probe;
+                continue;
+            }
+        }
+
+        let t = &tensors[orig_idx];
         let comp = global_companions.get(&t.name);
         let role = roles[orig_idx];
         let layout = pack_layouts[orig_idx];
@@ -722,7 +1253,6 @@ fn quantize_shard_to_safetensors(
             FloatFormat::from_dtype_code(dtype_code)
         };
 
-        let hash_step = budget.target_chunk_bytes.min(16 * 1024 * 1024);
         {
             in_file
                 .seek(SeekFrom::Start(data_base + t.data_start))
@@ -753,6 +1283,7 @@ fn quantize_shard_to_safetensors(
             }
             num_passthrough += 1;
             passthrough_names.push(t.name.clone());
+            orig_idx += 1;
             continue;
         }
 
@@ -966,6 +1497,7 @@ fn quantize_shard_to_safetensors(
                     &mut canon_buf,
                     hash_step,
                 )?;
+                orig_idx += 1;
                 continue;
             }
 
@@ -1195,6 +1727,7 @@ fn quantize_shard_to_safetensors(
                     &mut canon_buf,
                     hash_step,
                 )?;
+                orig_idx += 1;
                 continue;
             }
 
@@ -1301,6 +1834,7 @@ fn quantize_shard_to_safetensors(
             vram_plane_a_bytes += tensor_pa;
             host_plane_b_bytes += tensor_pb;
         }
+        orig_idx += 1;
     }
 
     for idx in deferred_always_native_aligned {
@@ -1719,7 +2253,7 @@ fn discover_shards_and_sidecars(
 /// `read_safetensors_header_from_file`, `detect_all_companions`, `quantize_shard_to_safetensors`,
 /// `quantize_safetensors_streaming_v3`, `disabled_dtypes_names`, `compute_dir_model_hashes`, `read_proc_self_rss_kib`.
 pub fn quantize_model_streaming(opts: &QuantizeModelOpts) -> Result<QuantizeModelSummary, String> {
-    quantize_model_streaming_with_roofline(opts, false)
+    quantize_model_streaming_with_options(opts, false, None)
 }
 
 /// Out-of-core checkpoint packager with optional offline roofline `Passthrough` (`--roofline-passthrough`).
@@ -1730,10 +2264,26 @@ pub fn quantize_model_streaming(opts: &QuantizeModelOpts) -> Result<QuantizeMode
 /// strictly smaller and faster than native `FP32` across both HIP and Vulkan backends.
 ///
 /// Used by: `quantize_model_streaming`, `crate::cli::commands_quantize::run_quantize_model`.
-/// Calls: `quantize_shard_to_safetensors`, `quantize_safetensors_streaming_v3`.
+/// Calls: `quantize_model_streaming_with_options`.
 pub fn quantize_model_streaming_with_roofline(
     opts: &QuantizeModelOpts,
     roofline_passthrough: bool,
+) -> Result<QuantizeModelSummary, String> {
+    quantize_model_streaming_with_options(opts, roofline_passthrough, None)
+}
+
+/// Out-of-core checkpoint packager with explicit offline roofline `Passthrough` and optional
+/// worker-thread override (`--threads <N>`), executing inside a scoped RAM- and CPU-bounded `rayon`
+/// thread pool (`<= 80%` CPU threads and strictly within `MemBudget`).
+///
+/// Used by: `quantize_model_streaming`, `quantize_model_streaming_with_roofline`,
+/// `crate::cli::commands_quantize::run_quantize_model`, and determinism unit tests.
+/// Calls: `MemBudget::resolve_with_threads`, `MemBudget::install_in_pool`,
+/// `quantize_shard_to_safetensors`, `quantize_safetensors_streaming_v3_inner`.
+pub fn quantize_model_streaming_with_options(
+    opts: &QuantizeModelOpts,
+    roofline_passthrough: bool,
+    threads_override: Option<usize>,
 ) -> Result<QuantizeModelSummary, String> {
     if !opts.bitwise_strict && AccuracyMode::from_u8(opts.accuracy_mode).is_none() {
         return Err(format!(
@@ -1743,7 +2293,19 @@ pub fn quantize_model_streaming_with_roofline(
     }
     let t0 = Instant::now();
     let rlimit_nofile = ensure_rlimit_nofile_4096();
-    let budget = MemBudget::resolve(&opts.mem_max)?;
+    let budget = MemBudget::resolve_with_threads(&opts.mem_max, threads_override)?;
+    budget.install_in_pool(|| {
+        quantize_model_streaming_inner(opts, roofline_passthrough, &budget, rlimit_nofile, t0)
+    })?
+}
+
+fn quantize_model_streaming_inner(
+    opts: &QuantizeModelOpts,
+    roofline_passthrough: bool,
+    budget: &MemBudget,
+    rlimit_nofile: u64,
+    t0: Instant,
+) -> Result<QuantizeModelSummary, String> {
 
     let in_path = Path::new(&opts.input);
     let out_path = Path::new(&opts.output);
@@ -1892,7 +2454,7 @@ pub fn quantize_model_streaming_with_roofline(
                 max_tensors: opts.max_tensors,
             };
             let lsi4_str = lsi4_out.to_str().ok_or("invalid output lsi4 path")?;
-            let qsum = quantize_safetensors_streaming_v3(in_str, lsi4_str, &v3_opts)?;
+            let qsum = quantize_safetensors_streaming_v3_inner(in_str, lsi4_str, &v3_opts, budget)?;
             let orig_sz = fs::metadata(&s.in_path)
                 .map(|m| m.len())
                 .unwrap_or(qsum.input_safetensors_bytes);
@@ -2130,6 +2692,8 @@ pub fn quantize_model_streaming_with_roofline(
         vram_max: opts.vram_max.clone(),
         resolved_mem_budget_bytes: budget.limit_bytes,
         target_chunk_bytes: budget.target_chunk_bytes,
+        available_cpus: budget.available_cpus,
+        resolved_threads: budget.resolved_threads,
         disabled_dtypes: disabled_list,
         disabled_dtypes_mask: opts.disabled_dtypes_mask,
         bitwise_strict: opts.bitwise_strict,
@@ -2288,6 +2852,7 @@ fn verify_safetensors_shard(
     in_path: &Path,
     orig_path: &Path,
     with_inspect: bool,
+    budget: &MemBudget,
 ) -> Result<Value, String> {
     let t0 = Instant::now();
     let in_len = fs::metadata(in_path).map(|m| m.len()).unwrap_or(0);
@@ -2323,75 +2888,390 @@ fn verify_safetensors_shard(
     let mut orig_cmp_buf = Vec::new();
     let mut gptq_buf = Vec::new();
 
-    for (prefix, spec) in &specs_cloned {
-        covered_orig_names.insert(spec.orig_name.clone());
-        let orig_t = orig_by_name
-            .get(&spec.orig_name)
-            .ok_or_else(|| format!("original missing '{}'", spec.orig_name))?
-            .clone();
+    if budget.resolved_threads > 1 {
+        struct VerifyTensorTask {
+            orig_name: String,
+            orig_dtype: String,
+            orig_idx: usize,
+            orig_raw_len: usize,
+            desc: TensorRuntimeDesc,
+            pl: Vec<u8>,
+            orig_rows: Vec<u8>,
+        }
+        struct VerifyTensorDone {
+            bm: u64,
+            cm: u64,
+            decoded_len: u64,
+            chunk_tops: TopsTierStats,
+        }
 
-        reader.decode_or_stream_tensor(prefix, spec, |row_start, row_count, pl, decoded, desc| {
-            read_normalized_rows(
-                &mut orig_file,
-                orig_data_base + orig_t.data_start,
-                &orig_t,
-                spec.pack_layout,
-                row_start,
-                row_count,
-                &mut gptq_buf,
-            )?;
-            if gptq_buf.len() != decoded.len() {
-                return Err(format!("decoded length mismatch on '{}'", spec.orig_name));
+        let batch_ram_cap = budget.batch_ram_cap_bytes();
+        let max_batch_len = budget.resolved_threads.saturating_mul(2).max(2);
+        let mut pending: Vec<VerifyTensorTask> = Vec::with_capacity(max_batch_len);
+        let mut pending_bytes = 0usize;
+
+        let flush_verify_tensors = |batch: &mut Vec<VerifyTensorTask>,
+                                    byte_mismatches: &mut u64,
+                                    outcome_mismatches: &mut u64,
+                                    verified_bytes: &mut u64,
+                                    chunks_seen: &mut u64,
+                                    tops: &mut TopsTierStats|
+         -> Result<(), String> {
+            if batch.is_empty() {
+                return Ok(());
             }
-            validate_v3_payload_disabled_dtypes(pl, desc.native_dtype, disabled_mask)?;
-            let mut bm = 0u64;
-            for (&a, &b) in decoded.iter().zip(gptq_buf.iter()) {
-                if a != b {
-                    bm += 1;
-                }
+            let drained = std::mem::take(batch);
+            let base_chunk_idx = *chunks_seen;
+            let done_vec: Vec<VerifyTensorDone> = drained
+                .into_par_iter()
+                .enumerate()
+                .map(|(local_i, task)| {
+                    let elem_w = if matches!(
+                        task.desc.native_dtype,
+                        DTYPE_CODE_NVFP4 | DTYPE_CODE_I4_PACKED | DTYPE_CODE_U4_PACKED
+                    ) {
+                        1
+                    } else if let Some(ff) = FloatFormat::from_dtype_code(task.desc.native_dtype) {
+                        ff.spec().byte_width
+                    } else {
+                        passthrough_elem_width(&task.orig_dtype)
+                    };
+                    let n_elems = task.orig_raw_len / elem_w.max(1);
+                    let mut decoded = Vec::new();
+                    decode_tcas_v3_chunk_adapter(
+                        task.desc.native_dtype,
+                        n_elems,
+                        task.orig_raw_len,
+                        task.desc.sign_seed_u64,
+                        &task.pl,
+                        &mut decoded,
+                    )?;
+                    if task.orig_rows.len() != decoded.len() {
+                        return Err(format!("decoded length mismatch on '{}'", task.orig_name));
+                    }
+                    validate_v3_payload_disabled_dtypes(
+                        &task.pl,
+                        task.desc.native_dtype,
+                        disabled_mask,
+                    )?;
+                    let mut bm = 0u64;
+                    for (&a, &b) in decoded.iter().zip(task.orig_rows.iter()) {
+                        if a != b {
+                            bm += 1;
+                        }
+                    }
+                    let mut cm = 0u64;
+                    if bm > 0 {
+                        cm = count_outcome_mismatches(
+                            task.desc.native_dtype,
+                            &task.orig_rows,
+                            &decoded,
+                        );
+                        let tensor_acc = AccuracyMode::from_u8(task.desc.accuracy_mode)
+                            .unwrap_or(AccuracyMode::StrictBitwise);
+                        if cm > 0 {
+                            return Err(format!(
+                                "lossless tensor '{}' (accuracy_mode={}) had {} outcome mismatches",
+                                task.orig_name,
+                                tensor_acc.as_str(),
+                                cm
+                            ));
+                        }
+                    }
+                    let chdr = ChunkHeader {
+                        tensor_id: task.orig_idx as u32,
+                        chunk_idx: (base_chunk_idx + local_i as u64) as u32,
+                        elem_offset: 0,
+                        num_elems: (decoded.len() / elem_w.max(1)) as u32,
+                        codec: CODEC_TCAS_V3,
+                        mode_flags: if bitwise_strict { 1 } else { 0 },
+                        n_slices: 0,
+                        dtype_code: task.desc.native_dtype,
+                    };
+                    let mut chunk_tops = TopsTierStats::default();
+                    observe_tcas_payload_tiers(&chdr, &task.pl, &decoded, &mut chunk_tops)?;
+                    Ok(VerifyTensorDone {
+                        bm,
+                        cm,
+                        decoded_len: decoded.len() as u64,
+                        chunk_tops,
+                    })
+                })
+                .collect::<Result<Vec<_>, String>>()?;
+
+            for done in done_vec {
+                *byte_mismatches += done.bm;
+                *outcome_mismatches += done.cm;
+                *verified_bytes += done.decoded_len;
+                tops.merge(&done.chunk_tops);
+                *chunks_seen += 1;
             }
-            if bm > 0 {
-                byte_mismatches += bm;
-                let cm = count_outcome_mismatches(desc.native_dtype, &gptq_buf, decoded);
-                let tensor_acc =
-                    AccuracyMode::from_u8(desc.accuracy_mode).unwrap_or(AccuracyMode::StrictBitwise);
-                if cm > 0 {
-                    return Err(format!(
-                        "lossless tensor '{}' (accuracy_mode={}) had {} outcome mismatches",
-                        spec.orig_name,
-                        tensor_acc.as_str(),
-                        cm
-                    ));
-                }
-                outcome_mismatches += cm;
-            }
-            verified_bytes += decoded.len() as u64;
-            let elem_w = if matches!(
-                desc.native_dtype,
-                DTYPE_CODE_NVFP4 | DTYPE_CODE_I4_PACKED | DTYPE_CODE_U4_PACKED
-            ) {
-                1
-            } else if let Some(ff) = FloatFormat::from_dtype_code(desc.native_dtype) {
-                ff.spec().byte_width
-            } else {
-                passthrough_elem_width(&spec.orig_dtype)
-            };
-            let chdr = ChunkHeader {
-                tensor_id: spec.orig_idx as u32,
-                chunk_idx: chunks_seen as u32,
-                elem_offset: 0,
-                num_elems: (decoded.len() / elem_w.max(1)) as u32,
-                codec: CODEC_TCAS_V3,
-                mode_flags: if bitwise_strict { 1 } else { 0 },
-                n_slices: 0,
-                dtype_code: desc.native_dtype,
-            };
-            let mut chunk_tops = TopsTierStats::default();
-            observe_tcas_payload_tiers(&chdr, pl, decoded, &mut chunk_tops)?;
-            tops.merge(&chunk_tops);
-            chunks_seen += 1;
             Ok(())
-        })?;
+        };
+
+        for (prefix, spec) in &specs_cloned {
+            covered_orig_names.insert(spec.orig_name.clone());
+            let orig_t = orig_by_name
+                .get(&spec.orig_name)
+                .ok_or_else(|| format!("original missing '{}'", spec.orig_name))?
+                .clone();
+
+            let desc_name = format!("{}.lsi4_desc", prefix);
+            let planes_name = format!("{}.lsi4_planes", prefix);
+            let maybe_single = reader
+                .tensors_by_name
+                .get(&desc_name)
+                .cloned()
+                .zip(reader.tensors_by_name.get(&planes_name).cloned());
+
+            let mut handled_in_batch = false;
+            if let Some((desc_meta, planes_meta)) = maybe_single {
+                let mut desc_buf = [0u8; 64];
+                reader
+                    .in_file
+                    .seek(SeekFrom::Start(reader.data_base + desc_meta.data_start))
+                    .map_err(|e| e.to_string())?;
+                reader
+                    .in_file
+                    .read_exact(&mut desc_buf)
+                    .map_err(|e| e.to_string())?;
+                let desc = TensorRuntimeDesc::from_bytes(&desc_buf)?;
+
+                if (desc.flags & DESC_FLAG_IS_MULTI_CHUNK_PLANES) == 0 {
+                    let planes_abs = reader.data_base + planes_meta.data_start;
+                    let mut pl = vec![0u8; planes_meta.byte_len() as usize];
+                    reader
+                        .in_file
+                        .seek(SeekFrom::Start(planes_abs))
+                        .map_err(|e| e.to_string())?;
+                    reader
+                        .in_file
+                        .read_exact(&mut pl)
+                        .map_err(|e| e.to_string())?;
+                    fadvise_dontneed_range(&reader.in_file, planes_abs, pl.len() as u64);
+
+                    let is_sorted = crate::common::gpu_abi_layout::parse_v3_payload_directory_slice(&pl)
+                        .map(|(_, entries)| {
+                            entries.iter().any(|e| {
+                                e.tier_id > 0
+                                    && e.tier_id < 0x80
+                                    && (e.plane_flags & PLANE_FLAG_SIDEBAND) == 0
+                                    && (e.plane_flags & PLANE_FLAG_PLANE_B) == 0
+                                    && (e.plane_flags & PLANE_FLAG_CSR_PATCH) == 0
+                                    && (e.plane_flags & PLANE_FLAG_GIDX_CANON_SORTED) != 0
+                            })
+                        })
+                        .unwrap_or(false);
+
+                    if !is_sorted {
+                        let total_logical_rows = (desc.num_experts.max(1) as usize)
+                            .saturating_mul(desc.m_rows.max(1) as usize);
+                        let orig_raw_len =
+                            safetensors_tensor_byte_len(&spec.orig_dtype, &spec.orig_shape);
+                        let est_bytes = pl.len().saturating_add(orig_raw_len.saturating_mul(3));
+                        if !pending.is_empty()
+                            && (pending.len() >= max_batch_len
+                                || pending_bytes.saturating_add(est_bytes) > batch_ram_cap)
+                        {
+                            flush_verify_tensors(
+                                &mut pending,
+                                &mut byte_mismatches,
+                                &mut outcome_mismatches,
+                                &mut verified_bytes,
+                                &mut chunks_seen,
+                                &mut tops,
+                            )?;
+                            pending_bytes = 0;
+                        }
+                        let mut orig_rows = Vec::new();
+                        read_normalized_rows(
+                            &mut orig_file,
+                            orig_data_base + orig_t.data_start,
+                            &orig_t,
+                            spec.pack_layout,
+                            0,
+                            total_logical_rows,
+                            &mut orig_rows,
+                        )?;
+                        pending_bytes = pending_bytes.saturating_add(est_bytes);
+                        pending.push(VerifyTensorTask {
+                            orig_name: spec.orig_name.clone(),
+                            orig_dtype: spec.orig_dtype.clone(),
+                            orig_idx: spec.orig_idx,
+                            orig_raw_len,
+                            desc,
+                            pl,
+                            orig_rows,
+                        });
+                        if pending.len() >= max_batch_len || pending_bytes >= batch_ram_cap {
+                            flush_verify_tensors(
+                                &mut pending,
+                                &mut byte_mismatches,
+                                &mut outcome_mismatches,
+                                &mut verified_bytes,
+                                &mut chunks_seen,
+                                &mut tops,
+                            )?;
+                            pending_bytes = 0;
+                        }
+                        handled_in_batch = true;
+                    }
+                }
+            }
+
+            if !handled_in_batch {
+                flush_verify_tensors(
+                    &mut pending,
+                    &mut byte_mismatches,
+                    &mut outcome_mismatches,
+                    &mut verified_bytes,
+                    &mut chunks_seen,
+                    &mut tops,
+                )?;
+                pending_bytes = 0;
+                reader.decode_or_stream_tensor(prefix, spec, |row_start, row_count, pl, decoded, desc| {
+                    read_normalized_rows(
+                        &mut orig_file,
+                        orig_data_base + orig_t.data_start,
+                        &orig_t,
+                        spec.pack_layout,
+                        row_start,
+                        row_count,
+                        &mut gptq_buf,
+                    )?;
+                    if gptq_buf.len() != decoded.len() {
+                        return Err(format!("decoded length mismatch on '{}'", spec.orig_name));
+                    }
+                    validate_v3_payload_disabled_dtypes(pl, desc.native_dtype, disabled_mask)?;
+                    let mut bm = 0u64;
+                    for (&a, &b) in decoded.iter().zip(gptq_buf.iter()) {
+                        if a != b {
+                            bm += 1;
+                        }
+                    }
+                    if bm > 0 {
+                        byte_mismatches += bm;
+                        let cm = count_outcome_mismatches(desc.native_dtype, &gptq_buf, decoded);
+                        let tensor_acc =
+                            AccuracyMode::from_u8(desc.accuracy_mode).unwrap_or(AccuracyMode::StrictBitwise);
+                        if cm > 0 {
+                            return Err(format!(
+                                "lossless tensor '{}' (accuracy_mode={}) had {} outcome mismatches",
+                                spec.orig_name,
+                                tensor_acc.as_str(),
+                                cm
+                            ));
+                        }
+                        outcome_mismatches += cm;
+                    }
+                    verified_bytes += decoded.len() as u64;
+                    let elem_w = if matches!(
+                        desc.native_dtype,
+                        DTYPE_CODE_NVFP4 | DTYPE_CODE_I4_PACKED | DTYPE_CODE_U4_PACKED
+                    ) {
+                        1
+                    } else if let Some(ff) = FloatFormat::from_dtype_code(desc.native_dtype) {
+                        ff.spec().byte_width
+                    } else {
+                        passthrough_elem_width(&spec.orig_dtype)
+                    };
+                    let chdr = ChunkHeader {
+                        tensor_id: spec.orig_idx as u32,
+                        chunk_idx: chunks_seen as u32,
+                        elem_offset: 0,
+                        num_elems: (decoded.len() / elem_w.max(1)) as u32,
+                        codec: CODEC_TCAS_V3,
+                        mode_flags: if bitwise_strict { 1 } else { 0 },
+                        n_slices: 0,
+                        dtype_code: desc.native_dtype,
+                    };
+                    let mut chunk_tops = TopsTierStats::default();
+                    observe_tcas_payload_tiers(&chdr, pl, decoded, &mut chunk_tops)?;
+                    tops.merge(&chunk_tops);
+                    chunks_seen += 1;
+                    Ok(())
+                })?;
+            }
+        }
+        flush_verify_tensors(
+            &mut pending,
+            &mut byte_mismatches,
+            &mut outcome_mismatches,
+            &mut verified_bytes,
+            &mut chunks_seen,
+            &mut tops,
+        )?;
+    } else {
+        for (prefix, spec) in &specs_cloned {
+            covered_orig_names.insert(spec.orig_name.clone());
+            let orig_t = orig_by_name
+                .get(&spec.orig_name)
+                .ok_or_else(|| format!("original missing '{}'", spec.orig_name))?
+                .clone();
+
+            reader.decode_or_stream_tensor(prefix, spec, |row_start, row_count, pl, decoded, desc| {
+                read_normalized_rows(
+                    &mut orig_file,
+                    orig_data_base + orig_t.data_start,
+                    &orig_t,
+                    spec.pack_layout,
+                    row_start,
+                    row_count,
+                    &mut gptq_buf,
+                )?;
+                if gptq_buf.len() != decoded.len() {
+                    return Err(format!("decoded length mismatch on '{}'", spec.orig_name));
+                }
+                validate_v3_payload_disabled_dtypes(pl, desc.native_dtype, disabled_mask)?;
+                let mut bm = 0u64;
+                for (&a, &b) in decoded.iter().zip(gptq_buf.iter()) {
+                    if a != b {
+                        bm += 1;
+                    }
+                }
+                if bm > 0 {
+                    byte_mismatches += bm;
+                    let cm = count_outcome_mismatches(desc.native_dtype, &gptq_buf, decoded);
+                    let tensor_acc =
+                        AccuracyMode::from_u8(desc.accuracy_mode).unwrap_or(AccuracyMode::StrictBitwise);
+                    if cm > 0 {
+                        return Err(format!(
+                            "lossless tensor '{}' (accuracy_mode={}) had {} outcome mismatches",
+                            spec.orig_name,
+                            tensor_acc.as_str(),
+                            cm
+                        ));
+                    }
+                    outcome_mismatches += cm;
+                }
+                verified_bytes += decoded.len() as u64;
+                let elem_w = if matches!(
+                    desc.native_dtype,
+                    DTYPE_CODE_NVFP4 | DTYPE_CODE_I4_PACKED | DTYPE_CODE_U4_PACKED
+                ) {
+                    1
+                } else if let Some(ff) = FloatFormat::from_dtype_code(desc.native_dtype) {
+                    ff.spec().byte_width
+                } else {
+                    passthrough_elem_width(&spec.orig_dtype)
+                };
+                let chdr = ChunkHeader {
+                    tensor_id: spec.orig_idx as u32,
+                    chunk_idx: chunks_seen as u32,
+                    elem_offset: 0,
+                    num_elems: (decoded.len() / elem_w.max(1)) as u32,
+                    codec: CODEC_TCAS_V3,
+                    mode_flags: if bitwise_strict { 1 } else { 0 },
+                    n_slices: 0,
+                    dtype_code: desc.native_dtype,
+                };
+                let mut chunk_tops = TopsTierStats::default();
+                observe_tcas_payload_tiers(&chdr, pl, decoded, &mut chunk_tops)?;
+                tops.merge(&chunk_tops);
+                chunks_seen += 1;
+                Ok(())
+            })?;
+        }
     }
 
     for t in &reader.tensors {
@@ -2486,6 +3366,9 @@ fn verify_safetensors_shard(
         "tops_tiers": tops,
         "elapsed_sec": t0.elapsed().as_secs_f64(),
         "peak_rss_kib": hwm_kib,
+        "available_cpus": budget.available_cpus,
+        "resolved_threads": budget.resolved_threads,
+        "resolved_mem_budget_bytes": budget.limit_bytes,
         "inspect": insp,
     }))
 }
@@ -2494,180 +3377,247 @@ fn verify_safetensors_shard(
 /// BitLock `.safetensors` (`quant_method: "lsi4"`), or multi-shard checkpoint directories.
 ///
 /// Used by: `crate::cli::commands_quantize::run_dequantize`, `crate::model_packager`, and tests.
-/// Calls: `ensure_rlimit_nofile_4096`, `dequantize_safetensors_shard`, `dequantize_lsi4_streaming`, `is_lsi4_magic_file`.
+/// Calls: `dequantize_auto_with_budget`.
 pub fn dequantize_auto(input_path: &str, output_path: &str) -> Result<Value, String> {
+    dequantize_auto_with_budget(input_path, output_path, "auto", None)
+}
+
+/// Format-agnostic `dequantize` dispatcher using an explicit `mem_max` and optional worker-thread
+/// count (`--threads <N>`), executing inside a scoped RAM- and CPU-bounded `rayon` thread pool.
+///
+/// Used by: `dequantize_auto` and `crate::cli::commands_quantize::run_dequantize`.
+/// Calls: `ensure_rlimit_nofile_4096`, `MemBudget::resolve_with_threads`, `MemBudget::install_in_pool`,
+/// `dequantize_safetensors_shard`, `dequantize_lsi4_streaming_inner`, `is_lsi4_magic_file`.
+pub fn dequantize_auto_with_budget(
+    input_path: &str,
+    output_path: &str,
+    mem_max: &str,
+    threads_override: Option<usize>,
+) -> Result<Value, String> {
     let _ = ensure_rlimit_nofile_4096();
-    let in_p = Path::new(input_path);
-    if in_p.is_dir() {
-        if output_path == "-" {
-            return Err(format!(
-                "cannot dequantize multi-file directory '{}' to stdout '-'",
-                input_path
-            ));
-        }
-        let out_p = Path::new(output_path);
-        fs::create_dir_all(out_p).map_err(|e| e.to_string())?;
-        let idx_p = in_p.join("model.lsi4.index.json");
-        let idx_val: Value = serde_json::from_str(
-            &fs::read_to_string(&idx_p)
-                .map_err(|e| format!("failed reading model.lsi4.index.json: {}", e))?,
-        )
-        .map_err(|e| e.to_string())?;
-        for ent in fs::read_dir(in_p).map_err(|e| e.to_string())?.flatten() {
-            let p = ent.path();
-            let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
-            if p.is_file()
-                && !name.ends_with(".safetensors")
-                && !name.ends_with(".lsi4")
-                && name != "config.json"
-                && name != "model.safetensors.index.json"
-                && name != "model.lsi4.index.json"
-            {
-                let _ = fs::copy(&p, out_p.join(name));
+    let budget = MemBudget::resolve_with_threads(mem_max, threads_override)?;
+    budget.install_in_pool(|| -> Result<Value, String> {
+        let in_p = Path::new(input_path);
+        if in_p.is_dir() {
+            if output_path == "-" {
+                return Err(format!(
+                    "cannot dequantize multi-file directory '{}' to stdout '-'",
+                    input_path
+                ));
             }
-        }
-        if let Some(orig_cfg) = idx_val.get("orig_config_json").filter(|v| !v.is_null()) {
-            fs::write(
-                out_p.join("config.json"),
-                serde_json::to_string_pretty(orig_cfg).unwrap(),
+            let out_p = Path::new(output_path);
+            fs::create_dir_all(out_p).map_err(|e| e.to_string())?;
+            let idx_p = in_p.join("model.lsi4.index.json");
+            let idx_val: Value = serde_json::from_str(
+                &fs::read_to_string(&idx_p)
+                    .map_err(|e| format!("failed reading model.lsi4.index.json: {}", e))?,
             )
             .map_err(|e| e.to_string())?;
-        }
-        if let Some(orig_idx) = idx_val
-            .get("orig_safetensors_index_json")
-            .filter(|v| !v.is_null())
-        {
-            fs::write(
-                out_p.join("model.safetensors.index.json"),
-                serde_json::to_string_pretty(orig_idx).unwrap(),
-            )
-            .map_err(|e| e.to_string())?;
-        }
-        let mut shard_reports = Vec::new();
-        if let Some(arr) = idx_val.get("shards").and_then(|v| v.as_array()) {
-            for s in arr {
-                let orig_name = s
-                    .get("input_shard")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("model.safetensors");
-                let dst = out_p.join(orig_name);
-                if let Some(st_rel) = s.get("output_safetensors").and_then(|v| v.as_str()) {
-                    let src_name = Path::new(st_rel).file_name().unwrap_or_default();
-                    let src = in_p.join(src_name);
-                    if src.is_file() {
-                        shard_reports.push(dequantize_safetensors_shard(&src, &dst)?);
-                        continue;
+            for ent in fs::read_dir(in_p).map_err(|e| e.to_string())?.flatten() {
+                let p = ent.path();
+                let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+                if p.is_file()
+                    && !name.ends_with(".safetensors")
+                    && !name.ends_with(".lsi4")
+                    && name != "config.json"
+                    && name != "model.safetensors.index.json"
+                    && name != "model.lsi4.index.json"
+                {
+                    let _ = fs::copy(&p, out_p.join(name));
+                }
+            }
+            if let Some(orig_cfg) = idx_val.get("orig_config_json").filter(|v| !v.is_null()) {
+                fs::write(
+                    out_p.join("config.json"),
+                    serde_json::to_string_pretty(orig_cfg).unwrap(),
+                )
+                .map_err(|e| e.to_string())?;
+            }
+            if let Some(orig_idx) = idx_val
+                .get("orig_safetensors_index_json")
+                .filter(|v| !v.is_null())
+            {
+                fs::write(
+                    out_p.join("model.safetensors.index.json"),
+                    serde_json::to_string_pretty(orig_idx).unwrap(),
+                )
+                .map_err(|e| e.to_string())?;
+            }
+            let mut shard_reports = Vec::new();
+            if let Some(arr) = idx_val.get("shards").and_then(|v| v.as_array()) {
+                for s in arr {
+                    let orig_name = s
+                        .get("input_shard")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("model.safetensors");
+                    let dst = out_p.join(orig_name);
+                    if let Some(st_rel) = s.get("output_safetensors").and_then(|v| v.as_str()) {
+                        let src_name = Path::new(st_rel).file_name().unwrap_or_default();
+                        let src = in_p.join(src_name);
+                        if src.is_file() {
+                            let mut rep = dequantize_safetensors_shard(&src, &dst)?;
+                            if let Value::Object(ref mut m) = rep {
+                                m.insert(
+                                    "resolved_threads".to_string(),
+                                    Value::Number((budget.resolved_threads as u64).into()),
+                                );
+                            }
+                            shard_reports.push(rep);
+                            continue;
+                        }
+                    }
+                    if let Some(lsi_rel) = s.get("output_lsi4").and_then(|v| v.as_str()) {
+                        let src_name = Path::new(lsi_rel).file_name().unwrap_or_default();
+                        let src = in_p.join(src_name);
+                        let rep = dequantize_lsi4_streaming_inner(
+                            src.to_str().unwrap(),
+                            dst.to_str().unwrap(),
+                            &budget,
+                        )?;
+                        shard_reports.push(serde_json::to_value(rep).unwrap());
                     }
                 }
-                if let Some(lsi_rel) = s.get("output_lsi4").and_then(|v| v.as_str()) {
-                    let src_name = Path::new(lsi_rel).file_name().unwrap_or_default();
-                    let src = in_p.join(src_name);
-                    let rep =
-                        dequantize_lsi4_streaming(src.to_str().unwrap(), dst.to_str().unwrap())?;
-                    shard_reports.push(serde_json::to_value(rep).unwrap());
-                }
             }
+            let all_sha_ok = shard_reports
+                .iter()
+                .all(|r| r.get("sha256_verified").and_then(|v| v.as_bool()).unwrap_or(false));
+            let all_bit_exact = shard_reports
+                .iter()
+                .all(|r| r.get("bit_exact_match").and_then(|v| v.as_bool()).unwrap_or(false));
+            let all_outcome_ok = shard_reports.iter().all(|r| {
+                r.get("outcome_lossless_match")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false)
+            });
+            return Ok(json!({
+                "format": "directory",
+                "sha256_verified": all_sha_ok,
+                "bit_exact_match": all_bit_exact,
+                "outcome_lossless_match": all_outcome_ok,
+                "available_cpus": budget.available_cpus,
+                "resolved_threads": budget.resolved_threads,
+                "resolved_mem_budget_bytes": budget.limit_bytes,
+                "shards": shard_reports,
+            }));
         }
-        let all_sha_ok = shard_reports
-            .iter()
-            .all(|r| r.get("sha256_verified").and_then(|v| v.as_bool()).unwrap_or(false));
-        let all_bit_exact = shard_reports
-            .iter()
-            .all(|r| r.get("bit_exact_match").and_then(|v| v.as_bool()).unwrap_or(false));
-        let all_outcome_ok = shard_reports.iter().all(|r| {
-            r.get("outcome_lossless_match")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false)
-        });
-        return Ok(json!({
-            "format": "directory",
-            "sha256_verified": all_sha_ok,
-            "bit_exact_match": all_bit_exact,
-            "outcome_lossless_match": all_outcome_ok,
-            "shards": shard_reports,
-        }));
-    }
 
-    if is_lsi4_magic_file(input_path)? {
-        let rep = dequantize_lsi4_streaming(input_path, output_path)?;
-        Ok(serde_json::to_value(rep).unwrap())
-    } else {
-        dequantize_safetensors_shard(in_p, Path::new(output_path))
-    }
+        if is_lsi4_magic_file(input_path)? {
+            let rep = dequantize_lsi4_streaming_inner(input_path, output_path, &budget)?;
+            Ok(serde_json::to_value(rep).unwrap())
+        } else {
+            let mut rep = dequantize_safetensors_shard(in_p, Path::new(output_path))?;
+            if let Value::Object(ref mut m) = rep {
+                m.insert(
+                    "resolved_threads".to_string(),
+                    Value::Number((budget.resolved_threads as u64).into()),
+                );
+            }
+            Ok(rep)
+        }
+    })?
 }
 
 /// Format-agnostic `verify` dispatcher comparing `.lsi4`, BitLock `.safetensors`, or multi-shard
 /// checkpoint directories against their original `.safetensors` reference.
 ///
 /// Used by: `crate::cli::commands_verify_inspect::run_verify`, `crate::model_packager`, and tests.
-/// Calls: `ensure_rlimit_nofile_4096`, `verify_safetensors_shard`, `verify_lsi4_against_safetensors`, `is_lsi4_magic_file`.
+/// Calls: `verify_auto_with_budget`.
 pub fn verify_auto(input_path: &str, orig_path: &str, with_inspect: bool) -> Result<Value, String> {
+    verify_auto_with_budget(input_path, orig_path, with_inspect, "auto", None)
+}
+
+/// Format-agnostic `verify` dispatcher using an explicit `mem_max` and optional worker-thread
+/// count (`--threads <N>`), executing inside a scoped RAM- and CPU-bounded `rayon` thread pool.
+///
+/// Used by: `verify_auto`, `crate::cli::commands_verify_inspect::run_verify`, and determinism unit tests.
+/// Calls: `ensure_rlimit_nofile_4096`, `MemBudget::resolve_with_threads`, `MemBudget::install_in_pool`,
+/// `verify_safetensors_shard`, `verify_lsi4_against_safetensors_inner`, `is_lsi4_magic_file`.
+pub fn verify_auto_with_budget(
+    input_path: &str,
+    orig_path: &str,
+    with_inspect: bool,
+    mem_max: &str,
+    threads_override: Option<usize>,
+) -> Result<Value, String> {
     let _ = ensure_rlimit_nofile_4096();
-    let in_p = Path::new(input_path);
-    let orig_p = Path::new(orig_path);
-    if in_p.is_dir() {
-        let idx_p = in_p.join("model.lsi4.index.json");
-        let idx_val: Value = serde_json::from_str(
-            &fs::read_to_string(&idx_p)
-                .map_err(|e| format!("failed reading model.lsi4.index.json: {}", e))?,
-        )
-        .map_err(|e| e.to_string())?;
-        let mut shard_reports = Vec::new();
-        if let Some(arr) = idx_val.get("shards").and_then(|v| v.as_array()) {
-            for s in arr {
-                let orig_name = s
-                    .get("input_shard")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("model.safetensors");
-                let o_shard = if orig_p.is_dir() {
-                    orig_p.join(orig_name)
-                } else {
-                    orig_p.to_path_buf()
-                };
-                if let Some(st_rel) = s.get("output_safetensors").and_then(|v| v.as_str()) {
-                    let src_name = Path::new(st_rel).file_name().unwrap_or_default();
-                    let src = in_p.join(src_name);
-                    if src.is_file() {
-                        shard_reports.push(verify_safetensors_shard(&src, &o_shard, with_inspect)?);
+    let budget = MemBudget::resolve_with_threads(mem_max, threads_override)?;
+    budget.install_in_pool(|| -> Result<Value, String> {
+        let in_p = Path::new(input_path);
+        let orig_p = Path::new(orig_path);
+        if in_p.is_dir() {
+            let idx_p = in_p.join("model.lsi4.index.json");
+            let idx_val: Value = serde_json::from_str(
+                &fs::read_to_string(&idx_p)
+                    .map_err(|e| format!("failed reading model.lsi4.index.json: {}", e))?,
+            )
+            .map_err(|e| e.to_string())?;
+            let mut shard_reports = Vec::new();
+            if let Some(arr) = idx_val.get("shards").and_then(|v| v.as_array()) {
+                for s in arr {
+                    let orig_name = s
+                        .get("input_shard")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("model.safetensors");
+                    let o_shard = if orig_p.is_dir() {
+                        orig_p.join(orig_name)
+                    } else {
+                        orig_p.to_path_buf()
+                    };
+                    if let Some(st_rel) = s.get("output_safetensors").and_then(|v| v.as_str()) {
+                        let src_name = Path::new(st_rel).file_name().unwrap_or_default();
+                        let src = in_p.join(src_name);
+                        if src.is_file() {
+                            shard_reports.push(verify_safetensors_shard(
+                                &src,
+                                &o_shard,
+                                with_inspect,
+                                &budget,
+                            )?);
+                        }
                     }
-                }
-                if let Some(lsi_rel) = s.get("output_lsi4").and_then(|v| v.as_str()) {
-                    let src_name = Path::new(lsi_rel).file_name().unwrap_or_default();
-                    let src = in_p.join(src_name);
-                    if src.is_file() {
-                        let rep = verify_lsi4_against_safetensors(
-                            src.to_str().unwrap(),
-                            o_shard.to_str().unwrap(),
-                            with_inspect,
-                        )?;
-                        shard_reports.push(serde_json::to_value(rep).unwrap());
+                    if let Some(lsi_rel) = s.get("output_lsi4").and_then(|v| v.as_str()) {
+                        let src_name = Path::new(lsi_rel).file_name().unwrap_or_default();
+                        let src = in_p.join(src_name);
+                        if src.is_file() {
+                            let rep = verify_lsi4_against_safetensors_inner(
+                                src.to_str().unwrap(),
+                                o_shard.to_str().unwrap(),
+                                with_inspect,
+                                &budget,
+                            )?;
+                            shard_reports.push(serde_json::to_value(rep).unwrap());
+                        }
                     }
                 }
             }
+            let all_bit_exact = shard_reports
+                .iter()
+                .all(|r| r.get("bit_exact_match").and_then(|v| v.as_bool()).unwrap_or(false));
+            let all_outcome_ok = shard_reports.iter().all(|r| {
+                r.get("outcome_lossless_match")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false)
+            });
+            return Ok(json!({
+                "format": "directory",
+                "bit_exact_match": all_bit_exact,
+                "outcome_lossless_match": all_outcome_ok,
+                "num_shards_verified": shard_reports.len(),
+                "available_cpus": budget.available_cpus,
+                "resolved_threads": budget.resolved_threads,
+                "resolved_mem_budget_bytes": budget.limit_bytes,
+                "shards": shard_reports,
+            }));
         }
-        let all_bit_exact = shard_reports
-            .iter()
-            .all(|r| r.get("bit_exact_match").and_then(|v| v.as_bool()).unwrap_or(false));
-        let all_outcome_ok = shard_reports.iter().all(|r| {
-            r.get("outcome_lossless_match")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false)
-        });
-        return Ok(json!({
-            "format": "directory",
-            "bit_exact_match": all_bit_exact,
-            "outcome_lossless_match": all_outcome_ok,
-            "num_shards_verified": shard_reports.len(),
-            "shards": shard_reports,
-        }));
-    }
 
-    if is_lsi4_magic_file(input_path)? {
-        let rep = verify_lsi4_against_safetensors(input_path, orig_path, with_inspect)?;
-        Ok(serde_json::to_value(rep).unwrap())
-    } else {
-        verify_safetensors_shard(in_p, orig_p, with_inspect)
-    }
+        if is_lsi4_magic_file(input_path)? {
+            let rep =
+                verify_lsi4_against_safetensors_inner(input_path, orig_path, with_inspect, &budget)?;
+            Ok(serde_json::to_value(rep).unwrap())
+        } else {
+            verify_safetensors_shard(in_p, orig_p, with_inspect, &budget)
+        }
+    })?
 }
 
 /// Format-agnostic `inspect` dispatcher accepting `.lsi4`, `"-"` (stdin), BitLock `.safetensors`,
@@ -2828,5 +3778,325 @@ mod tests {
         );
         let vrep = verify_auto(out_st.to_str().unwrap(), in_st.to_str().unwrap(), false).unwrap();
         assert_eq!(vrep["outcome_lossless_match"], Value::Bool(true));
+    }
+
+    #[test]
+    fn test_multithread_quantize_verify_dequantize_determinism() {
+        struct EphemeralGuard(PathBuf);
+        impl Drop for EphemeralGuard {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let eph = EphemeralGuard(PathBuf::from(format!(
+            "/dev/shm/lsi4_ephemeral_mt_test_{}",
+            std::process::id()
+        )));
+        fs::create_dir_all(&eph.0).unwrap();
+
+        // Build a synthetic multi-tensor BF16 + FP16 + FP32 safetensors shard with enough rows/tiles
+        // to exercise both tensor-batch parallelism and intra-tensor tile-row/tile parallelism.
+        let mut payload = Vec::new();
+        let mut hdr_map = serde_json::Map::new();
+
+        // Two BF16 matrices (256 x 256 each -> 16 tile-rows x 4 col-blocks = 64 tiles each).
+        for layer in 0..2usize {
+            let (m, k) = (256usize, 256usize);
+            let start = payload.len();
+            for r in 0..m {
+                for c in 0..k {
+                    let idx = (layer * 7919 + r * 257 + c * 13) % 61;
+                    let q = (idx as i32) - 30;
+                    // Exact dyadic BF16 bit pattern via integer exponent/mantissa construction (0 float rounding).
+                    let bf16_u16: u16 = if q == 0 {
+                        0u16
+                    } else {
+                        let sign: u16 = if q < 0 { 0x8000 } else { 0 };
+                        let mag = q.unsigned_abs();
+                        let msb = 31 - mag.leading_zeros();
+                        let exp = (127u32 - 5u32 + msb) as u16;
+                        let mant = ((mag << (7 - msb)) & 0x7F) as u16;
+                        sign | (exp << 7) | mant
+                    };
+                    payload.extend_from_slice(&bf16_u16.to_le_bytes());
+                }
+            }
+            let end = payload.len();
+            hdr_map.insert(
+                format!("model.layers.{}.self_attn.q_proj.weight", layer),
+                json!({
+                    "dtype": "BF16",
+                    "shape": [m, k],
+                    "data_offsets": [start, end]
+                }),
+            );
+        }
+
+        // Two FP16 matrices (128 x 256 each -> 8 tile-rows x 4 col-blocks = 32 tiles each).
+        for layer in 0..2usize {
+            let (m, k) = (128usize, 256usize);
+            let start = payload.len();
+            for r in 0..m {
+                for c in 0..k {
+                    let idx = (layer * 3571 + r * 131 + c * 7) % 31;
+                    let q = (idx as i32) - 15;
+                    let fp16_u16: u16 = if q == 0 {
+                        0u16
+                    } else {
+                        let sign: u16 = if q < 0 { 0x8000 } else { 0 };
+                        let mag = q.unsigned_abs();
+                        let msb = 31 - mag.leading_zeros();
+                        let exp = (15u32 - 4u32 + msb) as u16;
+                        let mant = ((mag << (10 - msb)) & 0x3FF) as u16;
+                        sign | (exp << 10) | mant
+                    };
+                    payload.extend_from_slice(&fp16_u16.to_le_bytes());
+                }
+            }
+            let end = payload.len();
+            hdr_map.insert(
+                format!("model.layers.{}.self_attn.k_proj.weight", layer),
+                json!({
+                    "dtype": "F16",
+                    "shape": [m, k],
+                    "data_offsets": [start, end]
+                }),
+            );
+        }
+
+        // Two FP32 matrices (64 x 128 each -> 4 tile-rows x 2 col-blocks = 8 tiles each).
+        for layer in 0..2usize {
+            let (m, k) = (64usize, 128usize);
+            let start = payload.len();
+            for r in 0..m {
+                for c in 0..k {
+                    let idx = (layer * 1237 + r * 97 + c * 5) % 23;
+                    let q = (idx as i32) - 11;
+                    let fp32_u32: u32 = if q == 0 {
+                        0u32
+                    } else {
+                        let sign: u32 = if q < 0 { 0x8000_0000 } else { 0 };
+                        let mag = q.unsigned_abs();
+                        let msb = 31 - mag.leading_zeros();
+                        let exp = 127u32 - 4u32 + msb;
+                        let mant = (mag << (23 - msb)) & 0x7F_FFFF;
+                        sign | (exp << 23) | mant
+                    };
+                    payload.extend_from_slice(&fp32_u32.to_le_bytes());
+                }
+            }
+            let end = payload.len();
+            hdr_map.insert(
+                format!("model.layers.{}.mlp.up_proj.weight", layer),
+                json!({
+                    "dtype": "F32",
+                    "shape": [m, k],
+                    "data_offsets": [start, end]
+                }),
+            );
+        }
+
+        let mut hdr_bytes = serde_json::to_vec(&Value::Object(hdr_map)).unwrap();
+        while hdr_bytes.len() % 8 != 0 {
+            hdr_bytes.push(b' ');
+        }
+        let in_st = eph.0.join("orig.safetensors");
+        let mut st_full = Vec::with_capacity(8 + hdr_bytes.len() + payload.len());
+        st_full.extend_from_slice(&(hdr_bytes.len() as u64).to_le_bytes());
+        st_full.extend_from_slice(&hdr_bytes);
+        st_full.extend_from_slice(&payload);
+        fs::write(&in_st, &st_full).unwrap();
+
+        let file_sha256 = |p: &Path| -> String {
+            let b = fs::read(p).unwrap();
+            let mut h = Sha256::new();
+            h.update(&b);
+            hex_encode(&h.finalize())
+        };
+
+        // 1. Safetensors format: 1-thread vs 4-thread vs tight 512M RAM-capped run.
+        let out_st_1t = eph.0.join("quant_1t.safetensors");
+        let out_st_4t = eph.0.join("quant_4t.safetensors");
+        let out_st_512m = eph.0.join("quant_512m.safetensors");
+
+        let make_opts = |out: &Path, fmt: ModelOutputFormat, mem: &str| QuantizeModelOpts {
+            input: in_st.to_string_lossy().to_string(),
+            output: out.to_string_lossy().to_string(),
+            format: fmt,
+            mem_max: mem.to_string(),
+            vram_max: "auto".to_string(),
+            bitwise_strict: true,
+            accuracy_mode: 0,
+            disabled_dtypes_mask: 0,
+            max_tensors: None,
+        };
+
+        let rep_1t = quantize_model_streaming_with_options(
+            &make_opts(&out_st_1t, ModelOutputFormat::Safetensors, "2G"),
+            false,
+            Some(1),
+        )
+        .unwrap();
+        let rep_4t = quantize_model_streaming_with_options(
+            &make_opts(&out_st_4t, ModelOutputFormat::Safetensors, "2G"),
+            false,
+            Some(4),
+        )
+        .unwrap();
+        let rep_512m = quantize_model_streaming_with_options(
+            &make_opts(&out_st_512m, ModelOutputFormat::Safetensors, "512M"),
+            false,
+            Some(8),
+        )
+        .unwrap();
+
+        assert_eq!(rep_1t.resolved_threads, 1);
+        assert_eq!(rep_4t.resolved_threads, 4);
+        assert!(
+            rep_512m.resolved_threads <= 2,
+            "512M budget must clamp threads to <= 2, got {}",
+            rep_512m.resolved_threads
+        );
+        assert!(rep_1t.num_tensors_quantized >= 4);
+
+        let sha_st_1t = file_sha256(&out_st_1t);
+        let sha_st_4t = file_sha256(&out_st_4t);
+        let sha_st_512m = file_sha256(&out_st_512m);
+        assert_eq!(
+            sha_st_1t, sha_st_4t,
+            "safetensors 1-thread vs 4-thread SHA-256 must match bit-for-bit"
+        );
+        assert_eq!(
+            sha_st_1t, sha_st_512m,
+            "safetensors 1-thread vs 512M RAM-capped SHA-256 must match bit-for-bit"
+        );
+        assert_eq!(fs::read(&out_st_1t).unwrap(), fs::read(&out_st_4t).unwrap());
+
+        // Verify with 1 thread and 4 threads.
+        let v_1t = verify_auto_with_budget(
+            out_st_4t.to_str().unwrap(),
+            in_st.to_str().unwrap(),
+            false,
+            "2G",
+            Some(1),
+        )
+        .unwrap();
+        let v_4t = verify_auto_with_budget(
+            out_st_4t.to_str().unwrap(),
+            in_st.to_str().unwrap(),
+            false,
+            "2G",
+            Some(4),
+        )
+        .unwrap();
+        assert_eq!(v_1t["resolved_threads"], json!(1));
+        assert_eq!(v_4t["resolved_threads"], json!(4));
+        assert_eq!(v_1t["bit_exact_match"], Value::Bool(true));
+        assert_eq!(v_4t["bit_exact_match"], Value::Bool(true));
+        assert_eq!(v_1t["outcome_lossless_match"], Value::Bool(true));
+        assert_eq!(v_4t["outcome_lossless_match"], Value::Bool(true));
+
+        // Dequantize with 1 thread and 4 threads and assert bit-exact original reconstruction.
+        let deq_1t = eph.0.join("deq_1t.safetensors");
+        let deq_4t = eph.0.join("deq_4t.safetensors");
+        let d_1t = dequantize_auto_with_budget(
+            out_st_4t.to_str().unwrap(),
+            deq_1t.to_str().unwrap(),
+            "2G",
+            Some(1),
+        )
+        .unwrap();
+        let d_4t = dequantize_auto_with_budget(
+            out_st_4t.to_str().unwrap(),
+            deq_4t.to_str().unwrap(),
+            "2G",
+            Some(4),
+        )
+        .unwrap();
+        assert_eq!(d_1t["resolved_threads"], json!(1));
+        assert_eq!(d_4t["resolved_threads"], json!(4));
+        assert_eq!(file_sha256(&in_st), file_sha256(&deq_1t));
+        assert_eq!(file_sha256(&in_st), file_sha256(&deq_4t));
+
+        // 2. LSI4v3 container format: 1-thread vs 4-thread determinism + parallel verify & dequantize.
+        let out_lsi4_1t = eph.0.join("quant_1t.lsi4");
+        let out_lsi4_4t = eph.0.join("quant_4t.lsi4");
+        let l_1t = quantize_model_streaming_with_options(
+            &make_opts(&out_lsi4_1t, ModelOutputFormat::Lsi4, "2G"),
+            false,
+            Some(1),
+        )
+        .unwrap();
+        let l_4t = quantize_model_streaming_with_options(
+            &make_opts(&out_lsi4_4t, ModelOutputFormat::Lsi4, "2G"),
+            false,
+            Some(4),
+        )
+        .unwrap();
+        assert_eq!(l_1t.resolved_threads, 1);
+        assert_eq!(l_4t.resolved_threads, 4);
+        assert_eq!(
+            file_sha256(&out_lsi4_1t),
+            file_sha256(&out_lsi4_4t),
+            "LSI4v3 1-thread vs 4-thread SHA-256 must match bit-for-bit"
+        );
+        let vl_4t = verify_auto_with_budget(
+            out_lsi4_4t.to_str().unwrap(),
+            in_st.to_str().unwrap(),
+            false,
+            "2G",
+            Some(4),
+        )
+        .unwrap();
+        assert_eq!(vl_4t["resolved_threads"], json!(4));
+        assert_eq!(vl_4t["bit_exact_match"], Value::Bool(true));
+
+        let deq_lsi4_4t = eph.0.join("deq_lsi4_4t.safetensors");
+        let dl_4t = dequantize_auto_with_budget(
+            out_lsi4_4t.to_str().unwrap(),
+            deq_lsi4_4t.to_str().unwrap(),
+            "2G",
+            Some(4),
+        )
+        .unwrap();
+        assert_eq!(dl_4t["resolved_threads"], json!(4));
+        assert_eq!(file_sha256(&in_st), file_sha256(&deq_lsi4_4t));
+
+        // 3. Compact mode (`accuracy_mode = 1`, `bitwise_strict = false`): exercises `U-D2P-BF16(4)`
+        // tile-row parallelism + `H_64` cascade + parallel `decoded_canon` hashing.
+        let out_compact_1t = eph.0.join("quant_compact_1t.safetensors");
+        let out_compact_4t = eph.0.join("quant_compact_4t.safetensors");
+        let make_compact_opts = |out: &Path| QuantizeModelOpts {
+            input: in_st.to_string_lossy().to_string(),
+            output: out.to_string_lossy().to_string(),
+            format: ModelOutputFormat::Safetensors,
+            mem_max: "2G".to_string(),
+            vram_max: "auto".to_string(),
+            bitwise_strict: false,
+            accuracy_mode: 1,
+            disabled_dtypes_mask: 0,
+            max_tensors: None,
+        };
+        let c_1t = quantize_model_streaming_with_options(&make_compact_opts(&out_compact_1t), false, Some(1))
+            .unwrap();
+        let c_4t = quantize_model_streaming_with_options(&make_compact_opts(&out_compact_4t), false, Some(4))
+            .unwrap();
+        assert_eq!(c_1t.resolved_threads, 1);
+        assert_eq!(c_4t.resolved_threads, 4);
+        assert_eq!(
+            file_sha256(&out_compact_1t),
+            file_sha256(&out_compact_4t),
+            "compact safetensors 1-thread vs 4-thread SHA-256 must match bit-for-bit"
+        );
+        let vc_4t = verify_auto_with_budget(
+            out_compact_4t.to_str().unwrap(),
+            in_st.to_str().unwrap(),
+            false,
+            "2G",
+            Some(4),
+        )
+        .unwrap();
+        assert_eq!(vc_4t["resolved_threads"], json!(4));
+        assert_eq!(vc_4t["outcome_lossless_match"], Value::Bool(true));
     }
 }

@@ -12,9 +12,10 @@
 use crate::cli::args::{emit_json, load_optional_config, print_usage, CommonFlags};
 use crate::common::binary_io::read_proc_self_rss_kib;
 use crate::packaging::{
-    dequantize_auto, quantize_model_streaming_with_roofline, quantize_safetensors_streaming,
-    quantize_safetensors_streaming_v3, slice_safetensors_streaming, Lsi4V3StreamOpts,
-    ModelOutputFormat, QuantizeModelOpts, DEFAULT_CHUNK_ELEMS,
+    dequantize_auto_with_budget, quantize_model_streaming_with_options,
+    quantize_safetensors_streaming, quantize_safetensors_streaming_v3_with_threads,
+    slice_safetensors_streaming, Lsi4V3StreamOpts, ModelOutputFormat, QuantizeModelOpts,
+    DEFAULT_CHUNK_ELEMS,
 };
 use serde_json::json;
 
@@ -106,7 +107,11 @@ pub fn run_quantize_model(rest: &[String]) -> Result<(), String> {
         disabled_dtypes_mask: disabled_mask,
         max_tensors,
     };
-    let summary = quantize_model_streaming_with_roofline(&opts, common.roofline_passthrough)?;
+    let summary = quantize_model_streaming_with_options(
+        &opts,
+        common.roofline_passthrough,
+        common.threads,
+    )?;
     emit_json(&summary, &common.report_out, out_p == "-")
 }
 
@@ -226,7 +231,8 @@ pub fn run_quantize(rest: &[String]) -> Result<(), String> {
             disabled_dtypes_mask: disabled_mask,
             max_tensors,
         };
-        let summary = quantize_safetensors_streaming_v3(&in_p, &out_p, &opts)?;
+        let summary =
+            quantize_safetensors_streaming_v3_with_threads(&in_p, &out_p, &opts, common.threads)?;
         emit_json(&summary, &common.report_out, out_p == "-")
     } else {
         Err(format!(
@@ -286,7 +292,7 @@ pub fn run_dequantize(rest: &[String]) -> Result<(), String> {
     let out_p = output.ok_or("dequantize requires --output <out.safetensors|out_dir|->")?;
     let mask = common.resolve_disabled_mask()?;
     common.propagate_runtime_env(mask);
-    let summary = dequantize_auto(&in_p, &out_p)?;
+    let summary = dequantize_auto_with_budget(&in_p, &out_p, &common.mem_max, common.threads)?;
     emit_json(&summary, &common.report_out, out_p == "-")
 }
 

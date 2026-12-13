@@ -10,7 +10,7 @@
 //! `crate::packaging::checkpoint_packager::{inspect_auto, verify_auto}`.
 
 use crate::cli::args::{emit_json, load_optional_config, print_usage, CommonFlags};
-use crate::packaging::checkpoint_packager::{inspect_auto, verify_auto};
+use crate::packaging::checkpoint_packager::{inspect_auto, verify_auto_with_budget};
 
 /// Execute `bitlock verify` to compare a quantized file or directory against an original `.safetensors` checkpoint.
 ///
@@ -67,7 +67,7 @@ pub fn run_verify(rest: &[String]) -> Result<(), String> {
     let orig_p = orig.ok_or("verify requires --original <orig.safetensors|orig_dir>")?;
     let mask = common.resolve_disabled_mask()?;
     common.propagate_runtime_env(mask);
-    let rep = verify_auto(&in_p, &orig_p, with_inspect)?;
+    let rep = verify_auto_with_budget(&in_p, &orig_p, with_inspect, &common.mem_max, common.threads)?;
     emit_json(&rep, &common.report_out, false)
 }
 

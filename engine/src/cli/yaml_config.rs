@@ -39,6 +39,7 @@ pub struct BitLockYamlConfig {
     pub output: Option<String>,
     pub max_memory: Option<String>,
     pub vram_max: Option<String>,
+    pub threads: Option<usize>,
     pub target_arch: Option<String>,
     pub mode: Option<String>,
     pub bitwise_strict: Option<bool>,
@@ -300,6 +301,14 @@ pub fn parse_yaml_str(content: &str) -> Result<BitLockYamlConfig, String> {
             "output" | "out_dir" => cfg.output = unquote_scalar(val_raw),
             "max_memory" | "mem_max" => cfg.max_memory = unquote_scalar(val_raw),
             "vram_max" => cfg.vram_max = unquote_scalar(val_raw),
+            "threads" => {
+                if let Some(s) = unquote_scalar(val_raw) {
+                    cfg.threads = crate::packaging::memory_budget::parse_threads_spec(&s)
+                        .map_err(|e| format!("line {}: {}", line_no + 1, e))?;
+                } else {
+                    cfg.threads = None;
+                }
+            }
             "target_arch" | "arch" => cfg.target_arch = unquote_scalar(val_raw),
             "mode" | "accuracy_mode" => {
                 if let Some(s) = unquote_scalar(val_raw) {
@@ -423,5 +432,11 @@ serve:
         assert!(top_fp4_true.enable.fp4 && !top_fp4_true.disable.fp4);
         let top_fp4_false = parse_yaml_str("fp4: false\n").expect("top-level fp4: false");
         assert!(top_fp4_false.disable.fp4 && !top_fp4_false.enable.fp4);
+
+        let threads_cfg = parse_yaml_str("threads: 6\n").expect("parse threads: 6");
+        assert_eq!(threads_cfg.threads, Some(6));
+        let threads_auto = parse_yaml_str("threads: auto\n").expect("parse threads: auto");
+        assert_eq!(threads_auto.threads, None);
+        assert!(parse_yaml_str("threads: 0\n").is_err());
     }
 }

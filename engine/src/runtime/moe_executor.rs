@@ -1040,6 +1040,9 @@ impl VulkanD2pMoeExpertsPlan {
                 3 * (num_experts as usize),
                 cold_ind_stride,
             )?;
+            // Pre-allocate zeroed grouped-route bucket counters at load time (`Core Rule 1`)
+            // so the first `N > 6` prefill never triggers a runtime host-wait fill (`stream_sync_calls = 0`).
+            sc.bucket_counters_buf = Some(vk.create_rw_zero_buf("vk_d2p_moe_bkt_cnt", 16)?);
         }
         Ok(Self {
             experts,
