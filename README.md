@@ -223,7 +223,7 @@ One quantized `.safetensors` directory runs unmodified across every target (`0` 
 
 > [!NOTE]
 > **Dedicated `CPU` (`Zen 4 AVX-512 VNNI`) & `AMD Instinct CDNA 3/4` (`gfx942` / `gfx950`) Ports:**
-> Offline quantization (`quantize-model`), bit-exact `verify`, `inspect`, and `dequantize` run natively on any `x86_64` / `aarch64` CPU today. Until the dedicated `AVX-512 VNNI` and Wave64 `CDNA 3/4` ([`GFX942_GFX950_GFX1250_IMPLEMENTATION_PLAN.md`](GFX942_GFX950_GFX1250_IMPLEMENTATION_PLAN.md)) v0.3 runtime ports land, use **`--backend vulkan`** (via `RADV`/`AMDVLK` on Instinct GPUs or Mesa `lavapipe` on CPU-only hosts).
+> Offline quantization (`quantize-model`), bit-exact `verify`, `inspect`, and `dequantize` run natively on any `x86_64` / `aarch64` CPU today. Until the dedicated `AVX-512 VNNI` and Wave64 `CDNA 3/4` v0.3 runtime ports land, use **`--backend vulkan`** (via `RADV`/`AMDVLK` on Instinct GPUs or Mesa `lavapipe` on CPU-only hosts).
 
 ---
 
@@ -407,7 +407,7 @@ Every bijection, sparse selector, Hadamard bound, accumulator width cutoff, and 
 
 1. **Native Rust OpenAI-Compatible HTTP Server (`bitlock serve`):** Zero-Python `/v1/chat/completions` & `/v1/completions` server with streaming SSE and continuous batching built directly into `bitlock`.
 2. **Quantized Key-Value (`KV`) Cache Dtypes:** Optional `FP8`, `INT8`, and `INT4` static/paged `KV` cache modes alongside native `BF16`/`FP16`/`FP32` `KV` caches.
-3. **Dedicated Architecture Ports:** Port the v0.3 `8`/`12`-octave subformats and Two-Plane `ExactFunnel` stack to dedicated **AMD Instinct `CDNA 3/4` (`gfx942` / `gfx950`)** Wave64 `MFMA`/`SMFMAC` kernels ([`GFX942_GFX950_GFX1250_IMPLEMENTATION_PLAN.md`](GFX942_GFX950_GFX1250_IMPLEMENTATION_PLAN.md)) and **Host `CPU` (`AMD Zen 4 AVX-512 VNNI`)** + hybrid GPU/Host-RAM `MoE` expert offload.
+3. **Dedicated Architecture Ports:** Port the v0.3 `8`/`12`-octave subformats and Two-Plane `ExactFunnel` stack to dedicated **AMD Instinct `CDNA 3/4` (`gfx942` / `gfx950`)** Wave64 `MFMA`/`SMFMAC` kernels and **Host `CPU` (`AMD Zen 4 AVX-512 VNNI`)** + hybrid GPU/Host-RAM `MoE` expert offload.
 4. **AMD RDNA 4 HIP Kernel Alignment (`gpu_amd/rdna4/`):** Align the `4` frozen RDNA 4 rounding/CSR items in [`KNOWN_ISSUES.md`](KNOWN_ISSUES.md) (`FP16` inline pre-dot CSR, explicit `__builtin_fmaf` removal, uniform subnormal row scaling, and `FP8` monotonic CSR cursors) with the verified Vulkan `1.3+` shaders.
 5. **Lean-Certified (`Primary Theorem 16`) Sub-`12.0 GB` `subfmt 31` Byte-Trim & `50+ tok/s` Uniform Two-Plane Decode (`Qwen/Qwen3-8B` `12.53 -> ~11.95 GB`):** Implement the `4` machine-checked lossless refinements in `IntegerMantissaReductionAndZeroTies.lean` (`BitPackRB` unpadded per-lane bit-prefix saving `-197 MB`, `SubEv8` odd-`u` `de = 8` even-mantissa `9`-octave packing, `0`-byte `step1` row-shift folding into `Section B1/B3`, and disjoint `u16` primary / paired-`30`-bit `Section B4` escape pool), alongside `100%` uniform `subfmt 31` tensor coverage (`0` non-draftable `subfmt 21/22` body fallback) and fixed-stride `Plane-B` `CoopMat` verify to push `8B` Pure Vulkan decode past `50+ tok/s`.
 

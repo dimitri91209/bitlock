@@ -32,5 +32,11 @@ bitlock.local.yaml
 /gpu_amd/GFX1201_LIVE_SILICON_REPORT.json
 /gpu_amd/MULTI_ARCH_ISA_AUDIT.json
 
-# Local Antigravity PreToolUse hooks
+# Local Antigravity PreToolUse hooks & internal agent config
 /.agents/
+
+# Internal implementation plans, session state logs & model reviews
+*_IMPLEMENTATION_PLAN.md
+*_STATE.md
+*_Adversarial_Review.md
+*_REVIEW.md
