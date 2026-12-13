@@ -73,6 +73,9 @@ struct VulkanConvScratch {
     grp_tmp_buf: Option<VulkanDeviceBuffer>,
     col_g_tmp_buf: Option<VulkanDeviceBuffer>,
     g_ids_buf: Option<(u32, u32, VulkanDeviceBuffer)>,
+    nd_desc_words: Option<[u32; 30]>,
+    nd_desc_buf: Option<VulkanDeviceBuffer>,
+    retired_nd_desc_bufs: Vec<VulkanDeviceBuffer>,
 }
 
 impl VulkanConvScratch {
@@ -83,7 +86,26 @@ impl VulkanConvScratch {
             grp_tmp_buf: None,
             col_g_tmp_buf: None,
             g_ids_buf: None,
+            nd_desc_words: None,
+            nd_desc_buf: None,
+            retired_nd_desc_bufs: Vec::new(),
         }
+    }
+
+    fn ensure_nd_desc(
+        &mut self,
+        vk: &VulkanBackend,
+        words: &[u32; 30],
+    ) -> Result<(VkBuffer, u64, u64), String> {
+        if self.nd_desc_words.as_ref() != Some(words) || self.nd_desc_buf.is_none() {
+            let buf =
+                vk.create_host_visible_ro_bytes_padded("vk_conv_nd_desc", bytemuck::cast_slice(words))?;
+            if let Some(old) = self.nd_desc_buf.replace(buf) {
+                self.retired_nd_desc_bufs.push(old);
+            }
+            self.nd_desc_words = Some(*words);
+        }
+        Ok(VulkanBackend::buf_binding(self.nd_desc_buf.as_ref().unwrap()))
     }
 
     fn ensure_col_and_nhwc(
@@ -202,16 +224,39 @@ impl Lsi4ConvPlan {
         let g = st.groups;
         let act_eb = dtype_byte_len(act_d, 1);
         let out_eb = dtype_byte_len(out_d, 1);
-        let col_bytes = ((g as usize) * (bs as usize) * (st.k_patch as usize) * act_eb).max(16);
-        let nhwc_bytes = ((bs as usize) * (st.out_channels as usize) * out_eb).max(16);
-        let use_grouped = g > 1 && vk_gp_opt.is_some();
+        let col_bytes =
+            (((g as usize) * (bs as usize) * (st.k_patch as usize) * act_eb) + 3) & !3;
+        let nhwc_bytes = (((bs as usize) * (st.out_channels as usize) * out_eb) + 3) & !3;
+        let is_bf16_d2p = act_d == LSI4_DTYPE_BF16;
+        let use_grouped = !is_bf16_d2p && g > 1 && vk_gp_opt.is_some();
 
         let mut sc = vk_state.scratch.lock().unwrap();
-        sc.ensure_col_and_nhwc(vk, col_bytes, nhwc_bytes)?;
+        sc.ensure_col_and_nhwc(vk, col_bytes.max(16), nhwc_bytes.max(16))?;
         let col_buf_bind = VulkanBackend::buf_binding(sc.col_buf.as_ref().unwrap());
         let nhwc_buf_bind = VulkanBackend::buf_binding(sc.nhwc_buf.as_ref().unwrap());
 
-        vk.record_conv3d_im2col(graph, act_d == LSI4_DTYPE_F32, b_x, col_buf_bind, &conv_params)?;
+        if is_bf16_d2p {
+            let nd_words = VulkanBackend::build_conv3d_d2p_nd_desc_words(&conv_params);
+            let nd_desc_bind = sc.ensure_nd_desc(vk, &nd_words)?;
+            let n_patches = g
+                .checked_mul(bs)
+                .ok_or_else(|| "record_vulkan_into_graph: g * bs overflow".to_string())?;
+            vk.record_conv_nd_im2col_gather_d2p(
+                graph,
+                b_x,
+                nd_desc_bind,
+                col_buf_bind,
+                n_patches,
+                st.k_patch,
+                st.k_patch,
+                0,
+                st.in_channels.saturating_mul(conv_params.in_dhw),
+                st.c_in_g,
+                0,
+            )?;
+        } else {
+            vk.record_conv3d_im2col(graph, act_d == LSI4_DTYPE_F32, b_x, col_buf_bind, &conv_params)?;
+        }
         graph.cmd_barrier_compute_rw();
 
         if g == 1 {
@@ -249,24 +294,45 @@ impl Lsi4ConvPlan {
                 .caps()
                 .min_storage_buffer_offset_alignment
                 .max(VULKAN_BUFFER_ALIGN) as usize;
+            let b_cnt = conv_params.batch_size as usize;
+            let s_out = conv_params.s_out as usize;
+            let slice_bytes = s_out * (st.k_patch as usize) * act_eb;
             let col_slice_aligned = (col_group_bytes % align) == 0;
-            let mut regions = Vec::with_capacity(bs as usize);
+            let mut regions = Vec::with_capacity(bs.max(conv_params.batch_size) as usize);
 
             for grp in 0..(g as usize) {
-                let col_off = col_buf_bind.1 + (grp * col_group_bytes) as u64;
-                let b_col_g = if col_slice_aligned {
-                    (col_buf_bind.0, col_off, col_group_bytes as u64)
-                } else {
+                let b_col_g = if is_bf16_d2p && b_cnt > 1 {
+                    // `conv_nd_im2col_gather.comp` writes `col_buf` in `[B, G, S_out, K_patch]` order,
+                    // so gather all `B` slices for group `grp` into contiguous `[bs, k_patch]`.
                     graph.cmd_barrier_compute_to_transfer();
-                    graph.cmd_copy_buffer(
-                        col_buf_bind.0,
-                        col_g_tmp_bind.0,
-                        col_off,
-                        col_g_tmp_bind.1,
-                        col_group_bytes as u64,
-                    );
+                    regions.clear();
+                    for b_idx in 0..b_cnt {
+                        regions.push(VkBufferCopy {
+                            src_offset: col_buf_bind.1
+                                + ((b_idx * (g as usize) + grp) * slice_bytes) as u64,
+                            dst_offset: col_g_tmp_bind.1 + (b_idx * slice_bytes) as u64,
+                            size: slice_bytes as u64,
+                        });
+                    }
+                    graph.cmd_copy_buffer_regions(col_buf_bind.0, col_g_tmp_bind.0, &regions);
                     graph.cmd_barrier_transfer_to_compute();
                     col_g_tmp_bind
+                } else {
+                    let col_off = col_buf_bind.1 + (grp * col_group_bytes) as u64;
+                    if col_slice_aligned {
+                        (col_buf_bind.0, col_off, col_group_bytes as u64)
+                    } else {
+                        graph.cmd_barrier_compute_to_transfer();
+                        graph.cmd_copy_buffer(
+                            col_buf_bind.0,
+                            col_g_tmp_bind.0,
+                            col_off,
+                            col_g_tmp_bind.1,
+                            col_group_bytes as u64,
+                        );
+                        graph.cmd_barrier_transfer_to_compute();
+                        col_g_tmp_bind
+                    }
                 };
                 vk_lin.record_dispatch(vk, graph, b_col_g, grp_tmp_bind, act_d, out_d, bs)?;
                 graph.cmd_barrier_compute_to_transfer();
@@ -878,29 +944,21 @@ impl Lsi4Runtime {
             .ok_or_else(|| "exec_conv_plan: output byte length overflow".to_string())?;
 
         if self.active_backend == LSI4_BACKEND_VULKAN {
-            if let (Some(ref vk), Some(ref vk_state), Some(vk_lin)) = (
-                &self.vulkan,
-                &plan.vk_state,
-                plan.linear_plan.vk_linear_plan(),
-            ) {
-                if vk.has_moe_and_conv_shaders() {
+            if let (Some(ref vk), Some(ref vk_state)) = (&self.vulkan, &plan.vk_state) {
+                if plan.linear_plan.vk_linear_plan().is_some() && vk.has_moe_and_conv_shaders() {
                     return self.exec_vulkan_conv_plan(
                         vk,
+                        plan,
                         vk_state,
-                        vk_lin,
-                        plan.grouped_plan
-                            .as_ref()
-                            .and_then(|gp| gp.vk_plan.as_ref()),
                         x_ptr,
                         y_ptr,
                         act_d,
                         out_d,
-                        &st,
-                        &conv_params,
-                        &transpose_params,
-                        bs,
+                        batch_size,
+                        d_in,
+                        h_in,
+                        w_in,
                         x_bytes,
-                        col_bytes,
                         nhwc_bytes,
                         mem_flags,
                         hip_stream,
@@ -1387,19 +1445,17 @@ impl Lsi4Runtime {
     fn exec_vulkan_conv_plan(
         &self,
         vk: &VulkanBackend,
+        plan: &Lsi4ConvPlan,
         vk_state: &VulkanConvState,
-        vk_lin: &crate::runtime::plan_binder::VulkanLinearPlan,
-        vk_gp_opt: Option<&crate::runtime::moe_executor::VulkanMoeGroupedPlan>,
         x_ptr: *const c_void,
         y_ptr: *mut c_void,
         act_d: u8,
         out_d: u8,
-        st: &ValidatedStaticConvShape,
-        conv_params: &Lsi4Conv3dParams,
-        transpose_params: &Lsi4ConvTransposeParams,
-        bs: u32,
+        batch_size: u32,
+        d_in: u32,
+        h_in: u32,
+        w_in: u32,
         x_bytes: usize,
-        col_bytes: usize,
         nhwc_bytes: usize,
         mem_flags: u32,
         hip_stream: *mut c_void,
@@ -1407,111 +1463,13 @@ impl Lsi4Runtime {
         let hip_ref = self.hip.as_ref();
         let x_loc = classify_ptr_safe_with_vk(x_ptr, mem_flags, hip_ref, Some(vk));
         let y_loc = classify_ptr_safe_with_vk(y_ptr, mem_flags, hip_ref, Some(vk));
-        let g = st.groups;
-        let act_eb = dtype_byte_len(act_d, 1);
-        let out_eb = dtype_byte_len(out_d, 1);
-        let use_grouped = g > 1 && vk_gp_opt.is_some();
 
         let record_conv_graph = |graph: &mut VulkanCommandGraph,
                                  b_x: (VkBuffer, u64, u64),
                                  b_y: (VkBuffer, u64, u64)|
          -> Result<(), String> {
-            let mut sc = vk_state.scratch.lock().unwrap();
-            sc.ensure_col_and_nhwc(vk, col_bytes, nhwc_bytes)?;
-            let col_buf_bind = VulkanBackend::buf_binding(sc.col_buf.as_ref().unwrap());
-            let nhwc_buf_bind = VulkanBackend::buf_binding(sc.nhwc_buf.as_ref().unwrap());
-
-            // Stage 1: Pure-integer zero-float Conv1d/2d/3d im2col (`0` OpTypeFloat).
-            vk.record_conv3d_im2col(
-                graph,
-                act_d == LSI4_DTYPE_F32,
-                b_x,
-                col_buf_bind,
-                conv_params,
-            )?;
-            graph.cmd_barrier_compute_rw();
-
-            // Stage 2: Zero-unpack Matrix-Core GEMM (`groups == 1`, `groups > 1` grouped MoE, or
-            // per-group fallback + 2D row-slice copy for `m_g % 16 != 0` / depthwise Passthrough).
-            if g == 1 {
-                vk_lin.record_dispatch(vk, graph, col_buf_bind, nhwc_buf_bind, act_d, out_d, bs)?;
-            } else if use_grouped {
-                sc.ensure_group_ids(vk, g, bs)?;
-                let b_gids = VulkanBackend::buf_binding(&sc.g_ids_buf.as_ref().unwrap().2);
-                let n_grouped_tokens = g
-                    .checked_mul(bs)
-                    .ok_or_else(|| "exec_vulkan_conv_plan: g * bs overflow".to_string())?;
-                vk_gp_opt.unwrap().record_into_graph(
-                    vk,
-                    graph,
-                    col_buf_bind,
-                    b_gids,
-                    None,
-                    nhwc_buf_bind,
-                    act_d,
-                    out_d as u32,
-                    n_grouped_tokens,
-                    1,
-                    bs <= 4,
-                    true,
-                )?;
-            } else {
-                let col_group_bytes = (bs as usize) * (st.k_patch as usize) * act_eb;
-                let out_row_pitch = (st.out_channels as usize) * out_eb;
-                let mg_width_bytes = (st.m_g as usize) * out_eb;
-                let nhwc_group_bytes = (bs as usize) * mg_width_bytes;
-                let grp_tmp_bytes = (bs as usize) * out_row_pitch;
-                sc.ensure_group_tmps(vk, grp_tmp_bytes, col_group_bytes)?;
-                let grp_tmp_bind = VulkanBackend::buf_binding(sc.grp_tmp_buf.as_ref().unwrap());
-                let col_g_tmp_bind = VulkanBackend::buf_binding(sc.col_g_tmp_buf.as_ref().unwrap());
-                let align = vk
-                    .caps()
-                    .min_storage_buffer_offset_alignment
-                    .max(VULKAN_BUFFER_ALIGN) as usize;
-                let col_slice_aligned = (col_group_bytes % align) == 0;
-                let mut regions = Vec::with_capacity(bs as usize);
-
-                for grp in 0..(g as usize) {
-                    let col_off = col_buf_bind.1 + (grp * col_group_bytes) as u64;
-                    let b_col_g = if col_slice_aligned {
-                        (col_buf_bind.0, col_off, col_group_bytes as u64)
-                    } else {
-                        graph.cmd_barrier_compute_to_transfer();
-                        graph.cmd_copy_buffer(
-                            col_buf_bind.0,
-                            col_g_tmp_bind.0,
-                            col_off,
-                            col_g_tmp_bind.1,
-                            col_group_bytes as u64,
-                        );
-                        graph.cmd_barrier_transfer_to_compute();
-                        col_g_tmp_bind
-                    };
-                    vk_lin.record_dispatch(vk, graph, b_col_g, grp_tmp_bind, act_d, out_d, bs)?;
-                    graph.cmd_barrier_compute_to_transfer();
-                    regions.clear();
-                    for row in 0..(bs as usize) {
-                        regions.push(VkBufferCopy {
-                            src_offset: grp_tmp_bind.1
-                                + (row * out_row_pitch + grp * mg_width_bytes) as u64,
-                            dst_offset: nhwc_buf_bind.1
-                                + (grp * nhwc_group_bytes + row * mg_width_bytes) as u64,
-                            size: mg_width_bytes as u64,
-                        });
-                    }
-                    graph.cmd_copy_buffer_regions(grp_tmp_bind.0, nhwc_buf_bind.0, &regions);
-                    graph.cmd_barrier_transfer_to_compute();
-                }
-            }
-            graph.cmd_barrier_compute_rw();
-
-            // Stage 3: Pure-integer bank-conflict-free [32][33] NHWC -> NCHW transpose (`0` OpTypeFloat).
-            vk.record_conv_nhwc_to_nchw(
-                graph,
-                out_d == LSI4_DTYPE_F32,
-                nhwc_buf_bind,
-                b_y,
-                transpose_params,
+            plan.record_vulkan_into_graph(
+                vk, graph, b_x, b_y, act_d, out_d, batch_size, d_in, h_in, w_in,
             )?;
             graph.cmd_barrier_compute_rw();
             Ok(())
@@ -1558,7 +1516,7 @@ impl Lsi4Runtime {
         // Host / mixed staging path through the exact same fused Vulkan Conv graph.
         let x_h = read_ptr_to_host_with_vk(x_ptr, x_bytes, x_loc, hip_ref, Some(vk), hip_stream)?;
         let x_buf = vk.create_ro_bytes_padded("vk_conv_x", &x_h)?;
-        let y_buf = vk.create_rw_zero_buf("vk_conv_y", nhwc_bytes.max(16))?;
+        let y_buf = vk.create_rw_zero_buf("vk_conv_y", ((nhwc_bytes + 3) & !3).max(16))?;
         {
             let mut ring = vk_state.exec_ring.lock().unwrap();
             let slot = ring.acquire_slot()?;

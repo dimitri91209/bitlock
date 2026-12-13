@@ -1169,7 +1169,7 @@ impl Lsi4Runtime {
                         } else if matches!(ids_loc, PtrLocation::Null) {
                             return Err("null token_ids_ptr".to_string());
                         }
-                        return self.exec_vulkan_embed_plan_with_loc(
+                        self.exec_vulkan_embed_plan_with_loc(
                             vk,
                             vk_embed,
                             token_ids_ptr,
@@ -1180,7 +1180,9 @@ impl Lsi4Runtime {
                             y_loc,
                             n_tokens,
                             hip_stream,
-                        );
+                        )?;
+                        plan.gpu_launched.store(true, Relaxed);
+                        return Ok(());
                     }
                     PrecompiledEmbedFast::VulkanMultiChunkEmbed(ref vk_mc_embed) => {
                         if matches!(ids_loc, PtrLocation::Host) {
@@ -1199,7 +1201,7 @@ impl Lsi4Runtime {
                         } else if matches!(ids_loc, PtrLocation::Null) {
                             return Err("null token_ids_ptr".to_string());
                         }
-                        return self.exec_vulkan_multi_chunk_embed_plan_with_loc(
+                        self.exec_vulkan_multi_chunk_embed_plan_with_loc(
                             vk,
                             vk_mc_embed,
                             token_ids_ptr,
@@ -1210,7 +1212,9 @@ impl Lsi4Runtime {
                             y_loc,
                             n_tokens,
                             hip_stream,
-                        );
+                        )?;
+                        plan.gpu_launched.store(true, Relaxed);
+                        return Ok(());
                     }
                     _ => {}
                 }
@@ -1446,6 +1450,7 @@ impl Lsi4Runtime {
         }
 
         let mut owned_ids: Option<VulkanDeviceBuffer> = None;
+        let mut eff_id_d = id_d;
         let b_ids = match ids_loc {
             PtrLocation::HipDevice(dp) => {
                 let imp = vk.import_hip_device_ptr(dp, ids_bytes)?;
@@ -1455,7 +1460,21 @@ impl Lsi4Runtime {
             }
             PtrLocation::Host => {
                 let s = unsafe { std::slice::from_raw_parts(token_ids_ptr as *const u8, ids_bytes) };
-                let buf = vk.create_ro_bytes_padded("vk_embed_ids", s)?;
+                let buf = if vk_embed.is_d2p_subfmt32 && id_d == LSI4_DTYPE_I64 {
+                    let mut narrowed = Vec::<u32>::with_capacity(n as usize);
+                    for tok in 0..(n as usize) {
+                        let tid = read_token_id_i64(s, tok, id_d)?;
+                        if tid < 0 || (tid as usize) >= (vk_embed.v_rows as usize) {
+                            narrowed.push(u32::MAX);
+                        } else {
+                            narrowed.push(tid as u32);
+                        }
+                    }
+                    eff_id_d = LSI4_DTYPE_U32;
+                    vk.create_ro_bytes_padded("vk_embed_ids_u32", bytemuck::cast_slice(&narrowed))?
+                } else {
+                    vk.create_ro_bytes_padded("vk_embed_ids", s)?
+                };
                 let bind = VulkanBackend::buf_binding(&buf);
                 owned_ids = Some(buf);
                 bind
@@ -1486,7 +1505,7 @@ impl Lsi4Runtime {
         if both_hip_dev && vk.hip_stream_is_capturing(hip_stream) {
             let mut graph = vk.create_reusable_graph()?;
             graph.begin(true)?;
-            vk_embed.record_into_graph(vk, &mut graph, b_ids, id_d, b_y, out_d, n)?;
+            vk_embed.record_into_graph(vk, &mut graph, b_ids, eff_id_d, b_y, out_d, n)?;
             graph.cmd_barrier_compute_rw();
             graph.end()?;
             let node = vk.enqueue_captured_graph_on_hip_stream(
@@ -1502,7 +1521,7 @@ impl Lsi4Runtime {
         let pending = ring.pending_handle();
         let slot = ring.acquire_slot()?;
         slot.graph.begin(false)?;
-        vk_embed.record_into_graph(vk, &mut slot.graph, b_ids, id_d, b_y, out_d, n)?;
+        vk_embed.record_into_graph(vk, &mut slot.graph, b_ids, eff_id_d, b_y, out_d, n)?;
         slot.graph.cmd_barrier_compute_rw();
         slot.graph.end()?;
 
@@ -1539,6 +1558,21 @@ impl Lsi4Runtime {
         n_tokens: u32,
         hip_stream: *mut c_void,
     ) -> Result<(), String> {
+        if let Some(ref merged) = vk_mc_embed.merged_d2p_embed {
+            return self.exec_vulkan_embed_plan_with_loc(
+                vk,
+                merged,
+                token_ids_ptr,
+                id_d,
+                y_ptr,
+                out_d,
+                ids_loc,
+                y_loc,
+                n_tokens,
+                hip_stream,
+            );
+        }
+
         let n = n_tokens;
         let k = vk_mc_embed.k;
         let ids_bytes = dtype_byte_len(id_d, n as usize).max(4);
@@ -1549,6 +1583,157 @@ impl Lsi4Runtime {
             if let Some(ref pdma) = cplan.planes_dmabuf {
                 retained_dmabufs.push(Arc::clone(pdma));
             }
+        }
+
+        let any_d2p_sub32 = vk_mc_embed.chunks.iter().any(|(_, c)| c.is_d2p_subfmt32);
+        if any_d2p_sub32 && matches!(ids_loc, PtrLocation::Host) {
+            let s = unsafe { std::slice::from_raw_parts(token_ids_ptr as *const u8, ids_bytes) };
+            let mut tids_i64 = Vec::<i64>::with_capacity(n as usize);
+            for tok in 0..(n as usize) {
+                tids_i64.push(read_token_id_i64(s, tok, id_d)?);
+            }
+            let mut chunk_id_bufs = Vec::<VulkanDeviceBuffer>::with_capacity(vk_mc_embed.chunks.len());
+            for &(row_off, _) in &vk_mc_embed.chunks {
+                let mut cids = Vec::<u32>::with_capacity(n as usize);
+                for &tid in &tids_i64 {
+                    if tid < 0 || (tid as u64) >= (vk_mc_embed.total_v_rows as u64) {
+                        cids.push(u32::MAX);
+                    } else {
+                        cids.push((tid as u32).wrapping_sub(row_off));
+                    }
+                }
+                chunk_id_bufs.push(vk.create_ro_bytes_padded(
+                    "vk_mc_embed_chunk_ids_u32",
+                    bytemuck::cast_slice(&cids),
+                )?);
+            }
+            let mut owned_y: Option<VulkanDeviceBuffer> = None;
+            let b_y = match y_loc {
+                PtrLocation::HipDevice(dp) => {
+                    let imp = vk.import_hip_device_ptr(dp as *const c_void, y_bytes)?;
+                    let bind = VulkanBackend::dmabuf_binding(&imp);
+                    retained_dmabufs.push(imp);
+                    bind
+                }
+                PtrLocation::Host => {
+                    let buf = vk.create_rw_zero_buf("vk_mc_embed_y", y_bytes)?;
+                    let bind = VulkanBackend::buf_binding(&buf);
+                    owned_y = Some(buf);
+                    bind
+                }
+                PtrLocation::Null => return Err("null y_ptr in VulkanMultiChunkEmbedPlan".to_string()),
+            };
+            let bf16_bytes = ((n as usize) * (k as usize) * 2).max(16);
+            let mut accum_bf16_buf: Option<VulkanDeviceBuffer> = None;
+            let accum_bf16_bind = if out_d == LSI4_DTYPE_BF16 {
+                b_y
+            } else {
+                let buf = vk.create_rw_uninit_buf("vk_mc_embed_accum_bf16", bf16_bytes)?;
+                let bind = VulkanBackend::buf_binding(&buf);
+                accum_bf16_buf = Some(buf);
+                bind
+            };
+            let mut chunk_bf16_buf: Option<VulkanDeviceBuffer> = None;
+            let chunk_bf16_bind = if vk_mc_embed.chunks.len() > 1 {
+                let buf = vk.create_rw_uninit_buf("vk_mc_embed_chunk_bf16", bf16_bytes)?;
+                let bind = VulkanBackend::buf_binding(&buf);
+                chunk_bf16_buf = Some(buf);
+                Some(bind)
+            } else {
+                None
+            };
+            {
+                let mut ring = vk_mc_embed.exec_ring.lock().unwrap();
+                let slot = ring.acquire_slot()?;
+                slot.graph.begin(false)?;
+                for (idx, ((_, ref cplan), ref cid_buf)) in
+                    vk_mc_embed.chunks.iter().zip(chunk_id_bufs.iter()).enumerate()
+                {
+                    let cid_bind = VulkanBackend::buf_binding(cid_buf);
+                    if idx == 0 {
+                        cplan.record_into_graph(
+                            vk,
+                            &mut slot.graph,
+                            cid_bind,
+                            LSI4_DTYPE_U32,
+                            accum_bf16_bind,
+                            LSI4_DTYPE_BF16,
+                            n,
+                        )?;
+                        slot.graph.cmd_barrier_compute_rw();
+                    } else {
+                        let cb = chunk_bf16_bind.unwrap();
+                        cplan.record_into_graph(
+                            vk,
+                            &mut slot.graph,
+                            cid_bind,
+                            LSI4_DTYPE_U32,
+                            cb,
+                            LSI4_DTYPE_BF16,
+                            n,
+                        )?;
+                        slot.graph.cmd_barrier_compute_rw();
+                        let dtypes_pk = (LSI4_DTYPE_BF16 as u32)
+                            | ((LSI4_DTYPE_BF16 as u32) << 8)
+                            | ((LSI4_DTYPE_BF16 as u32) << 24);
+                        vk.record_backbone_elem_residual_and_fusion(
+                            &mut slot.graph,
+                            accum_bf16_bind,
+                            Some(cb),
+                            None,
+                            accum_bf16_bind,
+                            0,
+                            n * k,
+                            0,
+                            0,
+                            0,
+                            dtypes_pk,
+                            0,
+                            0,
+                            0,
+                            1.0,
+                            1.0,
+                        )?;
+                        slot.graph.cmd_barrier_compute_rw();
+                    }
+                }
+                if out_d != LSI4_DTYPE_BF16 {
+                    let dtypes_pk = (LSI4_DTYPE_BF16 as u32)
+                        | ((LSI4_DTYPE_F32 as u32) << 8)
+                        | ((out_d as u32) << 24);
+                    vk.record_backbone_elem_residual_and_fusion(
+                        &mut slot.graph,
+                        accum_bf16_bind,
+                        None,
+                        None,
+                        b_y,
+                        2,
+                        n * k,
+                        0,
+                        1,
+                        0,
+                        dtypes_pk,
+                        1,
+                        0,
+                        0,
+                        1.0,
+                        0.0,
+                    )?;
+                    slot.graph.cmd_barrier_compute_rw();
+                }
+                slot.graph.end()?;
+                let val = vk.submit_graph_and_wait(&slot.graph)?;
+                slot.mark_submitted(val, Vec::new());
+            }
+            drop(chunk_bf16_buf);
+            drop(accum_bf16_buf);
+            drop(chunk_id_bufs);
+            drop(retained_dmabufs);
+            if let Some(yb) = owned_y.as_ref() {
+                let out_s = unsafe { std::slice::from_raw_parts_mut(y_ptr as *mut u8, y_bytes) };
+                vk.readback_into(yb, out_s)?;
+            }
+            return Ok(());
         }
 
         let mut owned_ids: Option<VulkanDeviceBuffer> = None;

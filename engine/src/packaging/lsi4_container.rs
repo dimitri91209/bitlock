@@ -52,7 +52,8 @@ use crate::packaging::safetensors_io::{
     compute_checkpoint_downstream_alphas, decode_compact_st_header, decode_tcas_v3_chunk_adapter,
     denormalize_lsi4_packed_chunk_if_needed, detect_all_companions,
     detect_checkpoint_activation_dtype, detect_nvfp4_tensor_names, encode_compact_st_header,
-    neg_zero_canonicalize_slice, read_scalar_f32_from_file, resolve_tensor_encode_policy,
+    neg_zero_canonicalize_slice, read_scalar_f32_from_file, resolve_tcas_v3_encode_role,
+    resolve_tensor_encode_policy,
     v3_payload_plane_a_and_b_bytes, validate_v3_payload_disabled_dtypes, OutSink, PackLayout,
 };
 use crate::packaging::tensor_role_policy::{
@@ -1556,7 +1557,7 @@ pub(crate) fn encode_tcas_v3_chunk_spec(
     let spec = TcasV3EncodeSpec {
         native_dtype: dcode,
         activation_dtype,
-        role,
+        role: resolve_tcas_v3_encode_role(tensor_name, role, dcode),
         m_rows: m_rows.max(1),
         k_cols,
         num_experts: 1,
@@ -1585,19 +1586,21 @@ pub(crate) fn encode_tcas_v3_chunk_spec(
         && !encoded.payload.is_empty()
         && encoded.payload.len() < take_bytes
     {
+        let mut out_desc = encoded.desc;
+        out_desc.role = role as u8;
         let mut st = encoded.legacy_tier_stats;
         st.native_bytes = take_bytes as u64;
         st.stored_bytes = encoded.payload.len() as u64;
-        let uniform = encoded.desc.tier_mask.count_ones() <= 1;
+        let uniform = out_desc.tier_mask.count_ones() <= 1;
         let mflags = mflags_base | if uniform { 2 } else { 0 };
         Ok((
             CODEC_TCAS_V3,
             encoded.payload,
             st,
             mflags,
-            encoded.desc.tier_mask,
-            encoded.desc.basis_flags,
-            encoded.desc,
+            out_desc.tier_mask,
+            out_desc.basis_flags,
+            out_desc,
         ))
     } else {
         Ok(make_passthrough())

@@ -344,15 +344,20 @@ pub const TILE_SUBFMT_BF16_TAPERED9: u8 = 29;
 /// `s1(2b)` + `s2(2b)` + `s3(8b)`, `8 B`-padded before `scale_offset`) + `16 B` `EXP8_16`; `100%`
 /// `2^16` bit-exact `0.0`-ULP `BF16`).
 pub const TILE_SUBFMT_BF16_SH2_SPLIT: u8 = 30;
-/// Pure-integer two-plane `BF16` (`subfmt 31`, Lean `Primary Theorem 15`
-/// `bf16_post_lift_cascade_qa_and_clz_octave_trimmed_rb_exact`):
-/// - Contiguous `Plane-A` (`1,040 B/tile` = `8.125 bpw`): `va_slices=4` (`1,024 B`, `subfmt 7`-identical
-///   swizzled `INT8` `qA ∈ [-127, 127]`) + `EXP8_16` `e_top (16 B, exp_bias = 133 for qA, 141 for z)`.
-/// - Contiguous `Plane-B` (`aux`, `aux_stride_64=0`, `8 B`-padded before `scale_offset`):
-///   Section B1 `u32 rb_tile_u16_offs[tcount + 1]` + Section B2 `clz`-octave `u16` `rB` bit-stream
-///   + Section B3 `(ck_rel_w, lane_mask32) (8 B/tile)` + Section B4 non-duplicating `u32` `patch_pool`
-///   (`0 OpTypeFloat`, `100%` `2^16` bit-exact).
-pub const TILE_SUBFMT_BF16_INT_PEEL: u8 = 31;
+// 31 retired (legacy subfmt 31 removed; superseded by U-D2P-BF16(4) = 32)
+/// Universal Vulkan `1.3+` pure-integer `U-D2P-BF16(4)` (`subfmt 32`, Lean `4.35.0`
+/// `d2p_pm4_operational_tile_1424b_bijection_exact`): `1,424 B/tile` (`356 × u32`: `eTop[4]` +
+/// byte-aligned `pa8[256]` + bit-planar `m_lo3[3 × 32]`) + `64K`-chunked flat `Row-CSR` (`0 OpTypeFloat`,
+/// `100%` `2^16` bit-exact).
+pub const TILE_SUBFMT_BF16_D2P_PM4: u8 = 32;
+/// Exact `u32` word count (`356`) per `U-D2P-BF16(4)` `[16 x 64]` operational tile (`4 + 256 + 96`).
+pub const D2P_PM4_TILE_WORDS: usize = 356;
+/// Exact byte size (`1,424 B`) per `U-D2P-BF16(4)` `[16 x 64]` operational tile (`356 × 4`).
+pub const D2P_PM4_TILE_BYTES: usize = 1424;
+/// Exact byte size (`144 B`) per `64`-column `BF16` activation slice emitted by `d2p_act_slice.comp`.
+pub const D2P_ACT_SLICE_BLK64_BYTES: usize = 144;
+/// Exact byte size (`16 B`) per Stage-2 dirty-sticky record emitted to `acc_dirty_buf` / `draft_dirty_buf`.
+pub const D2P_DIRTY_RECORD_BYTES: usize = 16;
 
 /// Per-tile scale table format codes (`0..=5`) stored in `SwizzledTilePlaneHeader.scale_fmt`,
 /// matching `include/lsi4_gpu_abi.h::Lsi4GpuTileScaleFormat`.
@@ -2351,5 +2356,29 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn test_d2p_bf16_subfmt32_abi_constants() {
+        use crate::common::disable_flags::DisabledDtypesMask;
+        use crate::common::dtypes::LSI4_DTYPE_I8;
+
+        assert_eq!(TILE_SUBFMT_BF16_D2P_PM4, 32);
+        assert_eq!(D2P_PM4_TILE_WORDS, 356);
+        assert_eq!(D2P_PM4_TILE_BYTES, 1424);
+        assert_eq!(D2P_PM4_TILE_WORDS * 4, D2P_PM4_TILE_BYTES);
+        assert_eq!(D2P_ACT_SLICE_BLK64_BYTES, 144);
+        assert_eq!(D2P_DIRTY_RECORD_BYTES, 16);
+
+        assert!(DisabledDtypesMask::NONE.allows_swizzled_subfmt(TILE_SUBFMT_BF16_D2P_PM4, LSI4_DTYPE_I8));
+        assert!(!DisabledDtypesMask::NONE
+            .with_flag(DisabledDtypesMask::INT8)
+            .allows_swizzled_subfmt(TILE_SUBFMT_BF16_D2P_PM4, LSI4_DTYPE_I8));
+        assert!(DisabledDtypesMask::NONE
+            .with_flag(DisabledDtypesMask::BF16)
+            .allows_swizzled_subfmt(TILE_SUBFMT_BF16_D2P_PM4, LSI4_DTYPE_I8));
+        assert!(DisabledDtypesMask::NONE
+            .with_flag(DisabledDtypesMask::INT4)
+            .allows_swizzled_subfmt(TILE_SUBFMT_BF16_D2P_PM4, LSI4_DTYPE_I8));
     }
 }

@@ -47,9 +47,13 @@ use crate::backends::vulkan::{
     VK_MOE_W_ROW_OFFSET, VK_MOE_W_S2_BITS, VK_MOE_W_SCALE_CFG, VK_MOE_W_SCALE_COLS,
     VK_MOE_W_SCALE_LO, VK_MOE_W_TILE_DIR_LO,
 };
+use crate::codec::descriptor_types::DtypeCode;
 use crate::codec::gpu_execution_metadata::{
     combine_scales_to_int_post_scale, decompose_f32_to_int_post_scale,
     encode_runtime_int_post_scale_sig32,
+};
+use crate::codec::swizzled_matrix_tiles::{
+    decode_swizzled_tile_plane_blocks, encode_matrix_bf16_d2p_pm4,
 };
 use crate::common::binary_io::{read_f32_le, read_u32_le};
 use crate::common::dtypes::{
@@ -57,31 +61,35 @@ use crate::common::dtypes::{
     LSI4_DTYPE_F8_E4M3, LSI4_DTYPE_F8_E5M2, LSI4_DTYPE_I8, LSI4_DTYPE_NVFP4,
 };
 use crate::common::gpu_abi_layout::{
-    Lsi4AuxTensors, Lsi4MoeExpertPtrs, Lsi4MoeProjDesc, Lsi4MoeTileWorkItem, TensorRole,
-    TensorRuntimeDesc, COMP_SCALE_BLOCK2D_INV, DESC_FLAG_IS_MULTI_CHUNK_PLANES,
-    DESC_FLAG_IS_PASSTHROUGH, DESC_FLAG_STRICT, LSI4_BACKEND_HIP, LSI4_BACKEND_VULKAN,
-    LSI4_MEM_ALL_HOST, LSI4_MEM_AUTO, LSI4_MEM_FLAG_MOE_TORCH_STAGE_RNE, LSI4_MOE_DOWN_TORCH_N1,
-    LSI4_MOE_DOWN_TORCH_STAGE_RNE, LSI4_MOE_DTYPE_FLAG_TORCH_N1,
-    LSI4_MOE_DTYPE_FLAG_TORCH_STAGE_RNE, LSI4_MOE_EXPERT_FLAG_ACTIVE,
+    parse_swizzled_tile_plane_header, parse_v3_payload_directory_slice, D2P_PM4_TILE_BYTES,
+    Lsi4AuxTensors, Lsi4MoeExpertPtrs, Lsi4MoeProjDesc, Lsi4MoeTileWorkItem,
+    SwizzledTilePlaneHeader, TensorRole, TensorRuntimeDesc, V3PayloadHeader, V3PlaneEntry,
+    COMP_SCALE_BLOCK2D_INV, DESC_FLAG_IS_MULTI_CHUNK_PLANES, DESC_FLAG_IS_PASSTHROUGH,
+    DESC_FLAG_STRICT, LSI4_BACKEND_HIP, LSI4_BACKEND_VULKAN, LSI4_MEM_ALL_HOST, LSI4_MEM_AUTO,
+    LSI4_MEM_FLAG_MOE_TORCH_STAGE_RNE, LSI4_MOE_DOWN_TORCH_N1, LSI4_MOE_DOWN_TORCH_STAGE_RNE,
+    LSI4_MOE_DTYPE_FLAG_TORCH_N1, LSI4_MOE_DTYPE_FLAG_TORCH_STAGE_RNE, LSI4_MOE_EXPERT_FLAG_ACTIVE,
     LSI4_MOE_EXPERT_FLAG_HAS_UP_SWIGLU, LSI4_MOE_EXPERT_FLAG_INTER_NEEDS_H64,
     LSI4_MOE_EXPERT_FLAG_INTER_NEEDS_NAT, LSI4_MOE_EXPERT_FLAG_NATIVE_HIPBLASLT,
     MC_BUCKET_STRIDE_WORDS, MC_BUCKET_WORD_SUBFMT_CFG, MC_PLAN_HEADER_WORDS, MC_WORD_NUM_BUCKETS,
     MOE_EXP_DOWN_BIAS_DTYPE_SHIFT, MOE_EXP_GATE_BIAS_DTYPE_SHIFT, MOE_EXP_UP_BIAS_DTYPE_SHIFT,
-    MOE_SWIGLU_SAVE_INTER_F32, TILE_SCALE_EXP8_16, TILE_SUBFMT_PRELIM1_BF16_11B,
-    TILE_SUBFMT_PRELIM1_FP16_14B,
+    MOE_SWIGLU_SAVE_INTER_F32, PLANE_FLAG_CSR_PATCH, PLANE_FLAG_H64, PLANE_FLAG_PLANE_B,
+    PLANE_FLAG_SIDEBAND, PLANE_FLAG_SWIZZLED_EV_OD, PLANE_TIER_BIAS, PLANE_TIER_ROW_ENVELOPE,
+    TILE_SCALE_EXP8_16, TILE_SUBFMT_PRELIM1_BF16_11B, TILE_SUBFMT_PRELIM1_FP16_14B,
+    V3_TILE_PLANE_MAGIC,
 };
 use crate::runtime::linear_executor::{
     build_cpu_vnni_companion_spec, exec_v3_payload_direct_f64,
 };
 use crate::runtime::plan_binder::{
-    encode_act_quant_transform_kind, fast_sample_hash64, ClearDmabufCacheOnDrop, Lsi4Runtime,
+    bind_d2p_sub32_buffers, encode_act_quant_transform_kind, fast_sample_hash64,
+    is_valid_d2p_sub32_header, ClearDmabufCacheOnDrop, D2pSub32Buffers, Lsi4Runtime,
     ACT_QUANT_BFP24_PROMOTE_BITS, ACT_QUANT_K16_ANCHOR_BIT, ACT_VIEW_IU8, ACT_VIEW_NONE,
     CDNA_ACT_TILE_STRIDE_WORDS, RDNA4_ACT_TILE_STRIDE_WORDS,
 };
 use crate::runtime::pointer_and_aux::{
     classify_ptr_safe, classify_ptr_safe_with_vk, parse_multi_chunk_dir, read_ptr_to_host_with_vk,
-    slice_aux_for_row_chunk, write_elem_from_f64, write_host_to_ptr_with_vk, AuxCompanionHost,
-    PtrLocation, ResolvedAux,
+    slice_aux_for_row_chunk, swizzled_subfmt_allowed_under_mask, write_elem_from_f64,
+    write_host_to_ptr_with_vk, AuxCompanionHost, PtrLocation, ResolvedAux,
 };
 use std::any::Any;
 use std::collections::{BTreeMap, HashMap};
@@ -417,6 +425,2637 @@ impl VulkanMoeGroupedPlan {
     }
 }
 
+pub(super) enum D2pMoeProjWeight {
+    Sub32 {
+        _backing_buf: Option<Arc<VulkanDeviceBuffer>>,
+        _backing_dma: Option<Arc<VulkanImportedDmabuf>>,
+        sub32: D2pSub32Buffers,
+        bias_buf: Option<Arc<VulkanDeviceBuffer>>,
+        bias_dtype: u8,
+        m: u32,
+        k: u32,
+        post_scale: f32,
+    },
+    Bf16Passthrough {
+        _backing_buf: Option<Arc<VulkanDeviceBuffer>>,
+        _backing_dma: Option<Arc<VulkanImportedDmabuf>>,
+        raw_bind: (VkBuffer, u64, u64),
+        lhs_offset_elems: u32,
+        bias_buf: Option<Arc<VulkanDeviceBuffer>>,
+        bias_dtype: u8,
+        m: u32,
+        k: u32,
+        post_scale: f32,
+    },
+}
+
+impl D2pMoeProjWeight {
+    #[inline]
+    fn dims_and_meta(&self) -> (u32, u32, f32, Option<(VkBuffer, u64, u64)>, u8) {
+        match self {
+            Self::Sub32 {
+                bias_buf,
+                bias_dtype,
+                m,
+                k,
+                post_scale,
+                ..
+            } => (
+                *m,
+                *k,
+                *post_scale,
+                bias_buf.as_deref().map(VulkanBackend::buf_binding),
+                *bias_dtype,
+            ),
+            Self::Bf16Passthrough {
+                bias_buf,
+                bias_dtype,
+                m,
+                k,
+                post_scale,
+                ..
+            } => (
+                *m,
+                *k,
+                *post_scale,
+                bias_buf.as_deref().map(VulkanBackend::buf_binding),
+                *bias_dtype,
+            ),
+        }
+    }
+
+    #[inline]
+    fn is_sub32(&self) -> bool {
+        matches!(self, Self::Sub32 { .. })
+    }
+
+    #[inline]
+    fn resolve_sub32(
+        &self,
+    ) -> Option<((VkBuffer, u64, u64), (VkBuffer, u64, u64), (VkBuffer, u64, u64))> {
+        match self {
+            Self::Sub32 {
+                _backing_buf,
+                _backing_dma,
+                sub32,
+                ..
+            } => {
+                let p_bind = if let Some(b) = _backing_buf.as_deref() {
+                    VulkanBackend::buf_binding(b)
+                } else if let Some(d) = _backing_dma.as_deref() {
+                    VulkanBackend::dmabuf_binding(d)
+                } else {
+                    (0, 0, 0)
+                };
+                Some(sub32.resolve_bindings(p_bind))
+            }
+            Self::Bf16Passthrough { .. } => None,
+        }
+    }
+
+    #[inline]
+    fn aligned_passthrough_raw(&self, align: u64) -> Option<((VkBuffer, u64, u64), u32)> {
+        match self {
+            Self::Bf16Passthrough {
+                raw_bind,
+                lhs_offset_elems,
+                ..
+            } => {
+                if (raw_bind.1 % 2) != 0 {
+                    return None;
+                }
+                let aligned_off = (raw_bind.1 / align) * align;
+                let delta = raw_bind.1 - aligned_off;
+                let adj_range = if raw_bind.2 == u64::MAX {
+                    u64::MAX
+                } else {
+                    raw_bind.2.saturating_add(delta)
+                };
+                Some((
+                    (raw_bind.0, aligned_off, adj_range),
+                    lhs_offset_elems.saturating_add((delta / 2) as u32),
+                ))
+            }
+            Self::Sub32 { .. } => None,
+        }
+    }
+}
+
+pub(super) struct D2pMoeExpertEntry {
+    pub(super) gate: D2pMoeProjWeight,
+    pub(super) up: D2pMoeProjWeight,
+    pub(super) down: D2pMoeProjWeight,
+}
+
+#[derive(Default)]
+pub(super) struct VulkanD2pMoeScratch {
+    x_bf16_buf: Option<(usize, VulkanDeviceBuffer)>,
+    gate_buf: Option<(usize, VulkanDeviceBuffer)>,
+    up_buf: Option<(usize, VulkanDeviceBuffer)>,
+    inter_buf: Option<(usize, VulkanDeviceBuffer)>,
+    expert_outs_buf: Option<(usize, VulkanDeviceBuffer)>,
+    gate_w_bf16_buf: Option<(usize, VulkanDeviceBuffer)>,
+    y_bf16_buf: Option<(usize, VulkanDeviceBuffer)>,
+    post_scale_tmp: Option<(usize, VulkanDeviceBuffer)>,
+    // Segment 11 0-D2H parallel active-only indirect MoE scratch (reused across calls & graph replays).
+    tmpl_cache: Vec<(u32, VulkanDeviceBuffer)>,
+    active_indirect_buf: Option<(usize, VulkanDeviceBuffer)>,
+    x_slice_gu_buf: Option<(usize, VulkanDeviceBuffer)>,
+    x_nonfin_gu_buf: Option<(usize, VulkanDeviceBuffer)>,
+    gu_acc_buf: Option<(usize, VulkanDeviceBuffer)>,
+    gu_cold_pairs_buf: Option<(usize, VulkanDeviceBuffer)>,
+    dn_slice_buf: Option<(usize, VulkanDeviceBuffer)>,
+    dn_nonfin_buf: Option<(usize, VulkanDeviceBuffer)>,
+    dn_acc_buf: Option<(usize, VulkanDeviceBuffer)>,
+    dn_cold_pairs_buf: Option<(usize, VulkanDeviceBuffer)>,
+    dn_out_buf: Option<(usize, VulkanDeviceBuffer)>,
+    cold_indirect_buf: Option<(usize, usize, VulkanDeviceBuffer)>,
+    // Segment 20 compact grouped-route Tier A CoopMat MoE bucket scratch (0 D2H, self-resetting).
+    bucket_counts_buf: Option<(usize, VulkanDeviceBuffer)>,
+    bucket_sorted_buf: Option<(usize, VulkanDeviceBuffer)>,
+    bucket_worklist_buf: Option<(usize, VulkanDeviceBuffer)>,
+    bucket_counters_buf: Option<VulkanDeviceBuffer>,
+}
+
+/// Packed single-slab `U-D2P-BF16(4)` expert table enabling 8-dispatch batched MoE execution
+/// (`1` `gate+up` launch + `1` `down` launch covering all active `top_k` routes with `0` extra
+/// steady-state VRAM and `0` per-expert indirect command overhead).
+struct D2pMoeSlabPack {
+    slab_buf: Arc<VulkanDeviceBuffer>,
+    desc_buf: VulkanDeviceBuffer,
+}
+
+/// Clean-room `U-D2P-BF16(4)` (`subfmt 32` + `BF16` `Passthrough`) Vulkan `MoE` experts plan
+/// routing `100%` of `gate`/`up`/`down` through `record_linear_d2p_bf16` /
+/// `record_gemv_gemm_bf16_passthrough_d2p` (or single-launch slab-batched `gemv_d2p_bf16_fused_moe`)
+/// and weighted combine exclusively through `record_moe_topk_route_combine_d2p` (`0` legacy `moe_*`
+/// shaders, `0` D2H route readbacks).
+pub(super) struct VulkanD2pMoeExpertsPlan {
+    experts: Vec<D2pMoeExpertEntry>,
+    slab: Option<D2pMoeSlabPack>,
+    num_experts: u32,
+    inter_dim: u32,
+    hidden_dim: u32,
+    scratch: Mutex<VulkanD2pMoeScratch>,
+}
+
+impl VulkanD2pMoeExpertsPlan {
+    fn ensure_buf(
+        slot: &mut Option<(usize, VulkanDeviceBuffer)>,
+        vk: &VulkanBackend,
+        label: &str,
+        bytes: usize,
+    ) -> Result<(VkBuffer, u64, u64), String> {
+        let need = bytes.max(16);
+        if slot.as_ref().is_none_or(|(cap, _)| *cap < need) {
+            *slot = Some((need, vk.create_rw_uninit_buf(label, need)?));
+        }
+        Ok(VulkanBackend::buf_binding(&slot.as_ref().unwrap().1))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_proj(
+        vk: &VulkanBackend,
+        graph: &mut VulkanCommandGraph,
+        proj: &D2pMoeProjWeight,
+        b_x: (VkBuffer, u64, u64),
+        b_y: (VkBuffer, u64, u64),
+        n_tokens: u32,
+        out_row_stride: u32,
+        post_scale_tmp: &mut Option<(usize, VulkanDeviceBuffer)>,
+    ) -> Result<(), String> {
+        let (m, k, post_scale, bias_opt, bias_dtype) = match proj {
+            D2pMoeProjWeight::Sub32 {
+                bias_buf,
+                bias_dtype,
+                m,
+                k,
+                post_scale,
+                ..
+            } => (
+                *m,
+                *k,
+                *post_scale,
+                bias_buf.as_deref().map(VulkanBackend::buf_binding),
+                *bias_dtype,
+            ),
+            D2pMoeProjWeight::Bf16Passthrough {
+                bias_buf,
+                bias_dtype,
+                m,
+                k,
+                post_scale,
+                ..
+            } => (
+                *m,
+                *k,
+                *post_scale,
+                bias_buf.as_deref().map(VulkanBackend::buf_binding),
+                *bias_dtype,
+            ),
+        };
+        let unit_ps = post_scale == 1.0f32;
+        let dispatch_bf16 = |g: &mut VulkanCommandGraph,
+                             target_y: (VkBuffer, u64, u64),
+                             pass_bias: Option<(VkBuffer, u64, u64)>,
+                             pass_bdt: u8,
+                             stride: u32|
+         -> Result<(), String> {
+            match proj {
+                D2pMoeProjWeight::Sub32 {
+                    _backing_buf,
+                    _backing_dma,
+                    sub32,
+                    ..
+                } => {
+                    let p_bind = if let Some(b) = _backing_buf.as_deref() {
+                        VulkanBackend::buf_binding(b)
+                    } else if let Some(d) = _backing_dma.as_deref() {
+                        VulkanBackend::dmabuf_binding(d)
+                    } else {
+                        (0, 0, 0)
+                    };
+                    let (b_tiles, b_row_offs, b_row_csr) = sub32.resolve_bindings(p_bind);
+                    vk.record_linear_d2p_bf16(
+                        g,
+                        b_tiles,
+                        b_row_offs,
+                        b_row_csr,
+                        b_x,
+                        pass_bias,
+                        target_y,
+                        m,
+                        n_tokens,
+                        k,
+                        pass_bdt,
+                        stride,
+                    )
+                }
+                D2pMoeProjWeight::Bf16Passthrough {
+                    raw_bind,
+                    lhs_offset_elems,
+                    ..
+                } => vk.record_gemv_gemm_bf16_passthrough_d2p(
+                    g,
+                    *raw_bind,
+                    b_x,
+                    pass_bias,
+                    target_y,
+                    m,
+                    n_tokens,
+                    k,
+                    *lhs_offset_elems,
+                    0,
+                    0,
+                    pass_bdt,
+                    stride,
+                ),
+            }
+        };
+
+        if unit_ps {
+            return dispatch_bf16(graph, b_y, bias_opt, bias_dtype, out_row_stride);
+        }
+
+        let tmp_bytes = ((n_tokens as usize) * (m as usize) * 2).max(16);
+        let b_tmp = Self::ensure_buf(post_scale_tmp, vk, "vk_d2p_moe_ps_tmp", tmp_bytes)?;
+        dispatch_bf16(graph, b_tmp, None, 0, m)?;
+        graph.cmd_barrier_compute_rw();
+
+        let (add_b, add_bdt, beta) = if let Some(bb) = bias_opt.filter(|_| bias_dtype != 0) {
+            (Some(bb), bias_dtype, 1.0f32)
+        } else {
+            (None, LSI4_DTYPE_F32, 0.0f32)
+        };
+        let dtypes_pk = (LSI4_DTYPE_BF16 as u32)
+            | ((add_bdt as u32) << 8)
+            | ((LSI4_DTYPE_BF16 as u32) << 24);
+        let eff_stride = if out_row_stride == 0 { m } else { out_row_stride };
+        if eff_stride == m {
+            vk.record_backbone_elem_residual_and_fusion(
+                graph,
+                b_tmp,
+                add_b,
+                None,
+                b_y,
+                2,
+                n_tokens * m,
+                n_tokens,
+                m,
+                0,
+                dtypes_pk,
+                1,
+                0,
+                0,
+                post_scale,
+                beta,
+            )
+        } else {
+            vk.record_backbone_elem_residual_and_fusion(
+                graph,
+                b_tmp,
+                add_b,
+                None,
+                b_tmp,
+                2,
+                n_tokens * m,
+                n_tokens,
+                m,
+                0,
+                dtypes_pk,
+                1,
+                0,
+                0,
+                post_scale,
+                beta,
+            )?;
+            graph.cmd_barrier_compute_to_transfer();
+            let row_bytes = (m as u64) * 2;
+            let stride_bytes = (eff_stride as u64) * 2;
+            let mut regions = Vec::with_capacity(n_tokens as usize);
+            for tok in 0..(n_tokens as u64) {
+                regions.push(crate::backends::vulkan::loader::VkBufferCopy {
+                    src_offset: b_tmp.1 + tok * row_bytes,
+                    dst_offset: b_y.1 + tok * stride_bytes,
+                    size: row_bytes,
+                });
+            }
+            graph.cmd_copy_buffer_regions(b_tmp.0, b_y.0, &regions);
+            graph.cmd_barrier_transfer_to_compute();
+            Ok(())
+        }
+    }
+
+    fn ensure_indirect_buf(
+        slot: &mut Option<(usize, VulkanDeviceBuffer)>,
+        vk: &VulkanBackend,
+        label: &str,
+        bytes: usize,
+    ) -> Result<(VkBuffer, u64, u64), String> {
+        let need = bytes.max(16);
+        if slot.as_ref().is_none_or(|(cap, _)| *cap < need) {
+            *slot = Some((need, vk.create_indirect_rw_uninit_buf(label, need)?));
+        }
+        Ok(VulkanBackend::buf_binding(&slot.as_ref().unwrap().1))
+    }
+
+    fn ensure_cold_indirect_buf(
+        slot: &mut Option<(usize, usize, VulkanDeviceBuffer)>,
+        vk: &VulkanBackend,
+        count: usize,
+        stride_bytes: usize,
+    ) -> Result<(VkBuffer, u64, u64), String> {
+        let need_cnt = count.max(1);
+        if slot
+            .as_ref()
+            .is_none_or(|(cap, st, _)| *cap < need_cnt || *st != stride_bytes)
+        {
+            let words_per_slot = stride_bytes / 4;
+            let mut init_words = vec![0u32; need_cnt * words_per_slot];
+            for idx in 0..need_cnt {
+                let base = idx * words_per_slot;
+                init_words[base] = 0;
+                init_words[base + 1] = 1;
+                init_words[base + 2] = 1;
+                init_words[base + 3] = 0;
+            }
+            let buf = vk.create_indirect_rw_init_u32("vk_d2p_moe_cold_ind", &init_words)?;
+            *slot = Some((need_cnt, stride_bytes, buf));
+        }
+        Ok(VulkanBackend::buf_binding(&slot.as_ref().unwrap().2))
+    }
+
+    fn ensure_tmpl_buf(
+        cache: &mut Vec<(u32, VulkanDeviceBuffer)>,
+        vk: &VulkanBackend,
+        n_tokens: u32,
+        inter_dim: u32,
+        hidden_dim: u32,
+        use_fused_d2p: bool,
+    ) -> Result<(VkBuffer, u64, u64), String> {
+        if let Some((_, buf)) = cache.iter().find(|(n, _)| *n == n_tokens) {
+            return Ok(VulkanBackend::buf_binding(buf));
+        }
+        let (gu_s2_gx, gu_s2_gy) = if use_fused_d2p {
+            vk.d2p_fused_dispatch_grid(inter_dim, n_tokens)
+        } else {
+            vk.d2p_stage2_dispatch_grid(inter_dim, n_tokens)
+        };
+        let (gu_epi_gx, gu_epi_gy) = if use_fused_d2p {
+            // Slot 1 reused for Passthrough gate/up when Sub32 runs fused Stage-2+3.
+            vk.d2p_stage2_dispatch_grid(inter_dim, n_tokens)
+        } else {
+            vk.d2p_epilogue_dispatch_grid(inter_dim, n_tokens)
+        };
+        let swiglu_gx = vk.backbone_elem_dispatch_gx(n_tokens * inter_dim);
+        let (dn_s1_gx, dn_s1_gy) = vk.d2p_act_slice_dispatch_grid(inter_dim, n_tokens);
+        let (dn_s2_gx, dn_s2_gy) = if use_fused_d2p {
+            vk.d2p_fused_dispatch_grid(hidden_dim, n_tokens)
+        } else {
+            vk.d2p_stage2_dispatch_grid(hidden_dim, n_tokens)
+        };
+        let (dn_epi_gx, dn_epi_gy) = if use_fused_d2p {
+            // Slot 5 reused for Passthrough down when Sub32 runs fused Stage-2+3.
+            vk.d2p_stage2_dispatch_grid(hidden_dim, n_tokens)
+        } else {
+            vk.d2p_epilogue_dispatch_grid(hidden_dim, n_tokens)
+        };
+        let gu_bias_gx = vk.backbone_elem_dispatch_gx(n_tokens * inter_dim);
+        let dn_bias_gx = vk.backbone_elem_dispatch_gx(n_tokens * hidden_dim);
+        let words: [u32; 32] = [
+            gu_s2_gx, gu_s2_gy, 1, 0, // slot 0: gate/up Stage-2 (or Fused Stage-2+3)
+            gu_epi_gx, gu_epi_gy, 1, 0, // slot 1: gate/up Stage-3 Hot (or Passthrough when fused)
+            swiglu_gx, 1, 1, 0, // slot 2: elem_swiglu_mul
+            dn_s1_gx, dn_s1_gy, 1, 0, // slot 3: down Stage-1 d2p_act_slice
+            dn_s2_gx, dn_s2_gy, 1, 0, // slot 4: down Stage-2 (or Fused Stage-2+3)
+            dn_epi_gx, dn_epi_gy, 1, 0, // slot 5: down Stage-3 Hot (or Passthrough when fused)
+            gu_bias_gx, 1, 1, 0, // slot 6: gate/up optional bias
+            dn_bias_gx, 1, 1, 0, // slot 7: down optional bias
+        ];
+        let buf = vk.create_host_visible_ro_bytes_padded(
+            "vk_d2p_moe_ind_tmpl",
+            bytemuck::cast_slice(&words),
+        )?;
+        cache.push((n_tokens, buf));
+        Ok(VulkanBackend::buf_binding(&cache.last().unwrap().1))
+    }
+
+    fn new_with_preinit(
+        vk: &VulkanBackend,
+        mut experts: Vec<D2pMoeExpertEntry>,
+        num_experts: u32,
+        inter_dim: u32,
+        hidden_dim: u32,
+    ) -> Result<Self, String> {
+        let mut sc = VulkanD2pMoeScratch::default();
+        let align_u64 = vk.caps().min_storage_buffer_offset_alignment.max(16);
+        let align = align_u64 as usize;
+
+        // Pack all homogeneous bias-free Sub32 experts into ONE single VRAM slab (`0` extra
+        // steady-state VRAM because per-expert buffers are immediately replaced with slab slices),
+        // cutting OLMoE 64-expert MoE from 512 dispatches/layer down to 8 dispatches/layer!
+        let can_pack_slab = !experts.is_empty()
+            && experts.len() == (num_experts as usize)
+            && experts.iter().all(|e| {
+                let (gm, gk, gps, gb, gdt) = e.gate.dims_and_meta();
+                let (um, uk, ups, ub, udt) = e.up.dims_and_meta();
+                let (dm, dk, dps, db, ddt) = e.down.dims_and_meta();
+                e.gate.is_sub32()
+                    && e.up.is_sub32()
+                    && e.down.is_sub32()
+                    && gm == inter_dim
+                    && gk == hidden_dim
+                    && gps == 1.0f32
+                    && (gb.is_none() || gdt == 0)
+                    && um == inter_dim
+                    && uk == hidden_dim
+                    && ups == 1.0f32
+                    && (ub.is_none() || udt == 0)
+                    && dm == hidden_dim
+                    && dk == inter_dim
+                    && dps == 1.0f32
+                    && (db.is_none() || ddt == 0)
+            });
+
+        let mut slab_pack: Option<D2pMoeSlabPack> = None;
+        if can_pack_slab {
+            // Plan aligned byte offsets for all `3 * num_experts` projections inside one slab.
+            const MAX_D2P_SLAB_BYTES: u64 = 1536 * 1024 * 1024; // 1.5 GiB safe under 2 GiB/4 GiB SSBO cap
+            let mut cursor = 0u64;
+            let mut layout: Vec<(u64, u64, u64, u64, u64, u64)> =
+                Vec::with_capacity(experts.len() * 3);
+            let mut copies: Vec<(VkBuffer, u64, u64, u64)> =
+                Vec::with_capacity(experts.len() * 9);
+            let mut fits = true;
+
+            let mut push_proj = |proj: &D2pMoeProjWeight| -> bool {
+                let Some((b_t, b_ro, b_rc)) = proj.resolve_sub32() else {
+                    return false;
+                };
+                let (t_len, ro_len, rc_len) = match proj {
+                    D2pMoeProjWeight::Sub32 { sub32, .. } => (
+                        sub32.tiles_len.min(b_t.2),
+                        sub32.row_offs_len.min(b_ro.2),
+                        sub32.row_csr_len.min(b_rc.2),
+                    ),
+                    _ => return false,
+                };
+                let t_off = cursor.div_ceil(align_u64) * align_u64;
+                cursor = t_off.saturating_add(t_len.max(16));
+                let ro_off = cursor.div_ceil(align_u64) * align_u64;
+                cursor = ro_off.saturating_add(ro_len.max(16));
+                let rc_off = cursor.div_ceil(align_u64) * align_u64;
+                cursor = rc_off.saturating_add(rc_len.max(16));
+                if cursor > MAX_D2P_SLAB_BYTES {
+                    return false;
+                }
+                layout.push((t_off, t_len, ro_off, ro_len, rc_off, rc_len));
+                if t_len > 0 {
+                    copies.push((b_t.0, b_t.1, t_off, t_len));
+                }
+                if ro_len > 0 {
+                    copies.push((b_ro.0, b_ro.1, ro_off, ro_len));
+                }
+                if rc_len > 0 {
+                    copies.push((b_rc.0, b_rc.1, rc_off, rc_len));
+                }
+                true
+            };
+
+            for exp in &experts {
+                if !push_proj(&exp.gate) || !push_proj(&exp.up) || !push_proj(&exp.down) {
+                    fits = false;
+                    break;
+                }
+            }
+
+            if fits && cursor > 0 {
+                let slab_buf =
+                    Arc::new(vk.create_rw_uninit_buf("vk_d2p_moe_slab", cursor as usize)?);
+                let mut g = vk.create_reusable_graph()?;
+                g.begin(false)?;
+                let dst_raw = slab_buf.raw_buffer();
+                for &(src_raw, src_off, dst_off, len) in &copies {
+                    g.cmd_copy_buffer(src_raw, dst_raw, src_off, dst_off, len);
+                }
+                g.cmd_barrier_transfer_to_compute();
+                g.end()?;
+                let _ = vk.submit_graph_and_wait(&g)?;
+
+                let mut desc_words = Vec::with_capacity(layout.len() * 4);
+                for (idx, &(t_off, t_len, ro_off, ro_len, rc_off, rc_len)) in
+                    layout.iter().enumerate()
+                {
+                    desc_words.push((t_off >> 4) as u32);
+                    desc_words.push((ro_off >> 2) as u32);
+                    desc_words.push((rc_off >> 2) as u32);
+                    desc_words.push(0u32);
+
+                    let eid = idx / 3;
+                    let kind = idx % 3;
+                    let proj = match kind {
+                        0 => &mut experts[eid].gate,
+                        1 => &mut experts[eid].up,
+                        _ => &mut experts[eid].down,
+                    };
+                    if let D2pMoeProjWeight::Sub32 {
+                        _backing_buf,
+                        _backing_dma,
+                        sub32,
+                        ..
+                    } = proj
+                    {
+                        // Immediately release old per-expert buffers and alias the packed slab!
+                        *_backing_buf = Some(Arc::clone(&slab_buf));
+                        *_backing_dma = None;
+                        *sub32 = D2pSub32Buffers {
+                            tiles_slice: None,
+                            row_offs_slice: None,
+                            row_csr_slice: None,
+                            tiles_rel: t_off,
+                            tiles_len: t_len.max(16),
+                            row_offs_rel: ro_off,
+                            row_offs_len: ro_len.max(16),
+                            row_csr_rel: rc_off,
+                            row_csr_len: rc_len.max(16),
+                        };
+                    }
+                }
+                let desc_buf = vk.create_ro_bytes_padded(
+                    "vk_d2p_moe_slab_desc",
+                    bytemuck::cast_slice(&desc_words),
+                )?;
+                slab_pack = Some(D2pMoeSlabPack { slab_buf, desc_buf });
+            }
+        }
+
+        let has_sub32 = experts
+            .iter()
+            .any(|e| e.gate.is_sub32() || e.up.is_sub32() || e.down.is_sub32());
+        if has_sub32 && num_experts > 0 {
+            let cold_ind_stride = Self::align_up(16, align);
+            let _ = Self::ensure_cold_indirect_buf(
+                &mut sc.cold_indirect_buf,
+                vk,
+                3 * (num_experts as usize),
+                cold_ind_stride,
+            )?;
+        }
+        Ok(Self {
+            experts,
+            slab: slab_pack,
+            num_experts,
+            inter_dim,
+            hidden_dim,
+            scratch: Mutex::new(sc),
+        })
+    }
+
+    #[inline]
+    fn align_up(val: usize, align: usize) -> usize {
+        val.max(16).div_ceil(align) * align
+    }
+
+    #[inline]
+    fn sub_bind(base: (VkBuffer, u64, u64), idx: usize, stride: usize) -> (VkBuffer, u64, u64) {
+        (base.0, base.1 + (idx * stride) as u64, stride as u64)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn record_into_graph(
+        &self,
+        vk: &VulkanBackend,
+        graph: &mut VulkanCommandGraph,
+        b_x: (VkBuffer, u64, u64),
+        b_eids: (VkBuffer, u64, u64),
+        b_ew: Option<(VkBuffer, u64, u64)>,
+        b_y: (VkBuffer, u64, u64),
+        act_d: u8,
+        out_d: u8,
+        n_tokens: u32,
+        top_k: u32,
+    ) -> Result<(), String> {
+        if n_tokens == 0
+            || top_k == 0
+            || self.num_experts == 0
+            || self.inter_dim == 0
+            || self.hidden_dim == 0
+        {
+            return Ok(());
+        }
+        let mut sc = self.scratch.lock().unwrap();
+        let align_u64 = vk.caps().min_storage_buffer_offset_alignment.max(16);
+        let align = align_u64 as usize;
+        let x_bf16_bytes = (n_tokens as usize) * (self.hidden_dim as usize) * 2;
+        let inter_bytes = (n_tokens as usize) * (self.inter_dim as usize) * 2;
+        let gw_bytes = (((n_tokens as usize) * (top_k as usize) * 2) + 3) & !3;
+
+        let eff_x = if act_d != LSI4_DTYPE_BF16 {
+            let x_bf16 = Self::ensure_buf(&mut sc.x_bf16_buf, vk, "vk_d2p_moe_x", x_bf16_bytes)?;
+            let dtypes_pk = (act_d as u32)
+                | ((LSI4_DTYPE_F32 as u32) << 8)
+                | ((LSI4_DTYPE_BF16 as u32) << 24);
+            vk.record_backbone_elem_residual_and_fusion(
+                graph,
+                b_x,
+                None,
+                None,
+                x_bf16,
+                2,
+                n_tokens * self.hidden_dim,
+                0,
+                1,
+                0,
+                dtypes_pk,
+                1,
+                0,
+                0,
+                1.0,
+                0.0,
+            )?;
+            graph.cmd_barrier_compute_rw();
+            x_bf16
+        } else if (b_x.1 % align_u64) != 0 {
+            let x_bf16 = Self::ensure_buf(&mut sc.x_bf16_buf, vk, "vk_d2p_moe_x", x_bf16_bytes)?;
+            graph.cmd_barrier_compute_to_transfer();
+            graph.cmd_copy_buffer(b_x.0, x_bf16.0, b_x.1, x_bf16.1, x_bf16_bytes as u64);
+            graph.cmd_barrier_transfer_to_compute();
+            x_bf16
+        } else {
+            b_x
+        };
+
+        let n_routes = n_tokens.saturating_mul(top_k);
+        let gu_half_bytes = (n_routes as usize).saturating_mul(self.inter_dim as usize).saturating_mul(2);
+        let can_slab_fused = self.slab.is_some()
+            && vk.d2p_use_fused_path(n_tokens)
+            && n_tokens <= crate::backends::vulkan::D2P_MAX_N_CHUNK
+            && n_routes > 0
+            && (gu_half_bytes % align) == 0;
+        let can_slab_grouped_coop = self.slab.is_some()
+            && !can_slab_fused
+            && vk.profile().can_use_d2p_tier_a_sint8()
+            && n_tokens <= crate::backends::vulkan::D2P_MAX_N_CHUNK
+            && n_routes > 0
+            && n_routes <= 65_535
+            && top_k.saturating_mul(2) <= 65_535
+            && (gu_half_bytes % align) == 0;
+
+        let eo_bytes = if can_slab_fused || can_slab_grouped_coop {
+            (((n_routes as usize) * (self.hidden_dim as usize) * 2) + 3) & !3
+        } else {
+            (((n_tokens as usize) * (self.num_experts as usize) * (self.hidden_dim as usize) * 2)
+                + 3)
+                & !3
+        };
+        let eo_bind = Self::ensure_buf(&mut sc.expert_outs_buf, vk, "vk_d2p_moe_eo", eo_bytes)?;
+        let gw_bind = Self::ensure_buf(&mut sc.gate_w_bf16_buf, vk, "vk_d2p_moe_gw", gw_bytes)?;
+        let y_bf16_bind = if out_d != LSI4_DTYPE_BF16 {
+            Some(Self::ensure_buf(
+                &mut sc.y_bf16_buf,
+                vk,
+                "vk_d2p_moe_y_bf16",
+                ((x_bf16_bytes) + 3) & !3,
+            )?)
+        } else {
+            None
+        };
+
+        let mut combine_weights_are_dense = 2u32;
+
+        if can_slab_fused {
+            // Segment 16 Single-Launch Slab-Batched MoE fast path (`8` total dispatches/layer
+            // instead of `512` per-expert indirect dispatches on 64-expert OLMoE!):
+            //   1. `1x` `d2p_act_slice(eff_x, emit_norm = 0)` + `gw_bind` cast/fill in parallel.
+            //   2. `1x` `gemv_d2p_bf16_fused_moe(mode = 0)` (`gz = 2 * top_k`) + `1x` cold_moe.
+            //   3. `1x` `elem_swiglu_mul(n_routes * inter_dim)`.
+            //   4. `1x` `d2p_act_slice(inter, n_rows = n_routes, emit_norm = 0)`.
+            //   5. `1x` `gemv_d2p_bf16_fused_moe(mode = 1)` (`gz = top_k`) + `1x` cold_moe -> compact `eo_bind`.
+            //   6. `1x` `moe_strict_down_d2p_topk_combine(phase_mode = 1, weights_are_dense = 0)`.
+            let slab = self.slab.as_ref().unwrap();
+            let b_slab = VulkanBackend::buf_binding(&slab.slab_buf);
+            let b_desc = VulkanBackend::buf_binding(&slab.desc_buf);
+            let cold_ind_stride = Self::align_up(16, align);
+            let ci_base = Self::ensure_cold_indirect_buf(
+                &mut sc.cold_indirect_buf,
+                vk,
+                2,
+                cold_ind_stride,
+            )?;
+            let ci_gu_raw = Self::sub_bind(ci_base, 0, cold_ind_stride);
+            let ci_dn_raw = Self::sub_bind(ci_base, 1, cold_ind_stride);
+            let ci_gu = (ci_gu_raw.0, ci_gu_raw.1, 16u64);
+            let ci_dn = (ci_dn_raw.0, ci_dn_raw.1, 16u64);
+
+            let gu_out_bind =
+                Self::ensure_buf(&mut sc.gate_buf, vk, "vk_d2p_moe_gu_slab", 2 * gu_half_bytes)?;
+            let gate_slice = (gu_out_bind.0, gu_out_bind.1, gu_half_bytes as u64);
+            let up_slice = (
+                gu_out_bind.0,
+                gu_out_bind.1 + (gu_half_bytes as u64),
+                gu_half_bytes as u64,
+            );
+            let inter_bind =
+                Self::ensure_buf(&mut sc.inter_buf, vk, "vk_d2p_moe_inter_slab", gu_half_bytes)?;
+            let x_slice_gu_bytes =
+                (self.hidden_dim.div_ceil(64) as usize) * (n_tokens as usize) * 144;
+            let x_slice_gu_bind = Self::ensure_buf(
+                &mut sc.x_slice_gu_buf,
+                vk,
+                "vk_d2p_moe_x_slice_gu",
+                x_slice_gu_bytes,
+            )?;
+            let dn_slice_bytes =
+                (self.inter_dim.div_ceil(64) as usize) * (n_routes as usize) * 144;
+            let dn_slice_bind = Self::ensure_buf(
+                &mut sc.dn_slice_buf,
+                vk,
+                "vk_d2p_moe_dn_slice_slab",
+                dn_slice_bytes,
+            )?;
+            let gu_cp_bytes = (2usize
+                .saturating_mul(n_routes as usize)
+                .saturating_mul(self.inter_dim as usize))
+            .min(65_535)
+            .saturating_mul(8)
+            .max(16);
+            let gu_cp_bind = Self::ensure_buf(
+                &mut sc.gu_cold_pairs_buf,
+                vk,
+                "vk_d2p_moe_gu_cp_slab",
+                gu_cp_bytes,
+            )?;
+            let dn_cp_bytes = ((n_routes as usize).saturating_mul(self.hidden_dim as usize))
+                .min(65_535)
+                .saturating_mul(8)
+                .max(16);
+            let dn_cp_bind = Self::ensure_buf(
+                &mut sc.dn_cold_pairs_buf,
+                vk,
+                "vk_d2p_moe_dn_cp_slab",
+                dn_cp_bytes,
+            )?;
+
+            // Step 1: Slice eff_x + prepare BF16 router weights in parallel.
+            if let Some(bw) = b_ew {
+                let dtypes_pk = (LSI4_DTYPE_F32 as u32)
+                    | ((LSI4_DTYPE_F32 as u32) << 8)
+                    | ((LSI4_DTYPE_BF16 as u32) << 24);
+                vk.record_backbone_elem_residual_and_fusion(
+                    graph,
+                    bw,
+                    None,
+                    None,
+                    gw_bind,
+                    2,
+                    n_routes,
+                    n_tokens,
+                    1,
+                    0,
+                    dtypes_pk,
+                    1,
+                    0,
+                    0,
+                    1.0,
+                    0.0,
+                )?;
+            } else {
+                let gw_fill_bytes = (((n_routes as u64) * 2) + 3) & !3;
+                graph.cmd_barrier_compute_to_transfer();
+                graph.cmd_fill_buffer_u32(
+                    gw_bind.0,
+                    gw_bind.1,
+                    gw_fill_bytes.max(4),
+                    0x3F80_3F80u32,
+                );
+            }
+            vk.record_d2p_act_slice_no_norm_dispatch(
+                graph,
+                eff_x,
+                x_slice_gu_bind,
+                n_tokens,
+                self.hidden_dim,
+                0,
+                None,
+            )?;
+            if b_ew.is_some() {
+                graph.cmd_barrier_compute_rw();
+            } else {
+                graph.cmd_barrier_transfer_and_compute_to_compute_and_indirect();
+            }
+
+            // Step 2: Single-launch fused Gate + Up (`gz = 2 * top_k`) + indirect cold fallback.
+            vk.record_d2p_fused_moe_dispatch(
+                graph,
+                b_slab,
+                x_slice_gu_bind,
+                eff_x,
+                b_desc,
+                b_eids,
+                gu_out_bind,
+                ci_gu,
+                gu_cp_bind,
+                self.inter_dim,
+                self.hidden_dim,
+                n_tokens,
+                top_k,
+                self.num_experts,
+                0,
+                0,
+            )?;
+            graph.cmd_barrier_compute_to_indirect();
+            vk.record_d2p_cold_moe_dispatch_indirect(
+                graph,
+                b_slab,
+                b_desc,
+                b_eids,
+                eff_x,
+                gu_cp_bind,
+                ci_gu,
+                gu_out_bind,
+                self.inter_dim,
+                self.hidden_dim,
+                n_tokens,
+                top_k,
+                self.num_experts,
+                0,
+                0,
+            )?;
+            graph.cmd_barrier_compute_and_indirect_to_compute();
+
+            // Step 3: Single-launch SwiGLU across all `n_routes * inter_dim`.
+            vk.record_backbone_elem_swiglu_mul(
+                graph,
+                gate_slice,
+                up_slice,
+                None,
+                inter_bind,
+                n_routes * self.inter_dim,
+                self.inter_dim,
+                LSI4_DTYPE_BF16,
+                LSI4_DTYPE_BF16,
+                0,
+            )?;
+            graph.cmd_barrier_compute_rw();
+
+            // Step 4: Single-launch Stage-1 activation slice on all `n_routes` SwiGLU intermediates.
+            vk.record_d2p_act_slice_no_norm_dispatch(
+                graph,
+                inter_bind,
+                dn_slice_bind,
+                n_routes,
+                self.inter_dim,
+                0,
+                None,
+            )?;
+            graph.cmd_barrier_compute_rw();
+
+            // Step 5: Single-launch fused Down (`gz = top_k`) + indirect cold fallback -> compact `eo_bind`.
+            vk.record_d2p_fused_moe_dispatch(
+                graph,
+                b_slab,
+                dn_slice_bind,
+                inter_bind,
+                b_desc,
+                b_eids,
+                eo_bind,
+                ci_dn,
+                dn_cp_bind,
+                self.hidden_dim,
+                self.inter_dim,
+                n_tokens,
+                top_k,
+                self.num_experts,
+                1,
+                0,
+            )?;
+            graph.cmd_barrier_compute_to_indirect();
+            vk.record_d2p_cold_moe_dispatch_indirect(
+                graph,
+                b_slab,
+                b_desc,
+                b_eids,
+                inter_bind,
+                dn_cp_bind,
+                ci_dn,
+                eo_bind,
+                self.hidden_dim,
+                self.inter_dim,
+                n_tokens,
+                top_k,
+                self.num_experts,
+                1,
+                0,
+            )?;
+            graph.cmd_barrier_compute_and_indirect_to_compute();
+            combine_weights_are_dense = 0;
+        } else if can_slab_grouped_coop {
+            // Segment 20 Compact Grouped-Route Tier A SINT8 CoopMat MoE prefill path (`9` total
+            // dispatches/layer, `8x` less compute and `8x` smaller `eo_bind`, `0` host syncs):
+            //   1. `moe_bucket_routes(has_weights=0)` + `gw_bind` cast/fill + zero `x_nonfin_{gu,dn}`.
+            //   2. `1x` `d2p_act_slice(eff_x, emit_norm = 6)`.
+            //   3. `1x` `gemm_d2p_bf16_sint8_coop_moe(mode = 0, gz = 2)` (`gate+up`) + `1x` cold_moe.
+            //   4. `1x` `elem_swiglu_mul(n_routes * inter_dim)`.
+            //   5. `1x` `d2p_act_slice(inter_bind, n_rows = n_routes, emit_norm = 6)`.
+            //   6. `1x` `gemm_d2p_bf16_sint8_coop_moe(mode = 1, gz = 1)` (`down`) + `1x` cold_moe -> compact `eo_bind`.
+            //   7. `1x` `moe_strict_down_d2p_topk_combine(phase_mode = 1, weights_are_dense = 0)`.
+            let slab = self.slab.as_ref().unwrap();
+            let b_slab = VulkanBackend::buf_binding(&slab.slab_buf);
+            let b_desc = VulkanBackend::buf_binding(&slab.desc_buf);
+            let cold_ind_stride = Self::align_up(16, align);
+            let ci_base = Self::ensure_cold_indirect_buf(
+                &mut sc.cold_indirect_buf,
+                vk,
+                2,
+                cold_ind_stride,
+            )?;
+            let ci_gu_raw = Self::sub_bind(ci_base, 0, cold_ind_stride);
+            let ci_dn_raw = Self::sub_bind(ci_base, 1, cold_ind_stride);
+            let ci_gu = (ci_gu_raw.0, ci_gu_raw.1, 16u64);
+            let ci_dn = (ci_dn_raw.0, ci_dn_raw.1, 16u64);
+
+            let max_work_tiles = n_routes.min(self.num_experts.saturating_add(n_routes / 16)).max(1);
+            let b_counts = Self::ensure_buf(
+                &mut sc.bucket_counts_buf,
+                vk,
+                "vk_d2p_moe_bkt_counts",
+                (self.num_experts as usize).saturating_mul(8).max(16),
+            )?;
+            let b_sorted = Self::ensure_buf(
+                &mut sc.bucket_sorted_buf,
+                vk,
+                "vk_d2p_moe_bkt_sorted",
+                (n_routes as usize).saturating_mul(8).max(16),
+            )?;
+            let b_worklist = Self::ensure_buf(
+                &mut sc.bucket_worklist_buf,
+                vk,
+                "vk_d2p_moe_bkt_wl",
+                (max_work_tiles as usize).saturating_mul(16).max(16),
+            )?;
+            if sc.bucket_counters_buf.is_none() {
+                sc.bucket_counters_buf = Some(vk.create_rw_zero_buf("vk_d2p_moe_bkt_cnt", 16)?);
+            }
+            let b_counters = VulkanBackend::buf_binding(sc.bucket_counters_buf.as_ref().unwrap());
+
+            let gu_out_bind =
+                Self::ensure_buf(&mut sc.gate_buf, vk, "vk_d2p_moe_gu_coop", 2 * gu_half_bytes)?;
+            let gate_slice = (gu_out_bind.0, gu_out_bind.1, gu_half_bytes as u64);
+            let up_slice = (
+                gu_out_bind.0,
+                gu_out_bind.1 + (gu_half_bytes as u64),
+                gu_half_bytes as u64,
+            );
+            let inter_bind =
+                Self::ensure_buf(&mut sc.inter_buf, vk, "vk_d2p_moe_inter_coop", gu_half_bytes)?;
+
+            let x_slice_gu_bytes = (self.hidden_dim.div_ceil(64) as usize)
+                .saturating_mul(n_tokens as usize)
+                .saturating_mul(288)
+                .saturating_add(
+                    (n_tokens.div_ceil(16) as usize)
+                        .saturating_mul(16)
+                        .saturating_mul(self.hidden_dim as usize)
+                        .saturating_mul(4),
+                );
+            let x_slice_gu_bind = Self::ensure_buf(
+                &mut sc.x_slice_gu_buf,
+                vk,
+                "vk_d2p_moe_x_slice_gu_coop",
+                x_slice_gu_bytes,
+            )?;
+            let x_nonfin_gu_bind = Self::ensure_buf(
+                &mut sc.x_nonfin_gu_buf,
+                vk,
+                "vk_d2p_moe_x_nf_gu_coop",
+                (n_tokens as usize).saturating_mul(4).max(16),
+            )?;
+
+            let dn_slice_bytes = (self.inter_dim.div_ceil(64) as usize)
+                .saturating_mul(n_routes as usize)
+                .saturating_mul(288)
+                .saturating_add(
+                    (n_routes.div_ceil(16) as usize)
+                        .saturating_mul(16)
+                        .saturating_mul(self.inter_dim as usize)
+                        .saturating_mul(4),
+                );
+            let dn_slice_bind = Self::ensure_buf(
+                &mut sc.dn_slice_buf,
+                vk,
+                "vk_d2p_moe_dn_slice_coop",
+                dn_slice_bytes,
+            )?;
+            let dn_nonfin_bind = Self::ensure_buf(
+                &mut sc.dn_nonfin_buf,
+                vk,
+                "vk_d2p_moe_dn_nf_coop",
+                (n_routes as usize).saturating_mul(4).max(16),
+            )?;
+
+            let gu_cp_bytes = (2usize
+                .saturating_mul(n_routes as usize)
+                .saturating_mul(self.inter_dim as usize))
+            .min(65_535)
+            .saturating_mul(8)
+            .max(16);
+            let gu_cp_bind = Self::ensure_buf(
+                &mut sc.gu_cold_pairs_buf,
+                vk,
+                "vk_d2p_moe_gu_cp_coop",
+                gu_cp_bytes,
+            )?;
+            let dn_cp_bytes = ((n_routes as usize).saturating_mul(self.hidden_dim as usize))
+                .min(65_535)
+                .saturating_mul(8)
+                .max(16);
+            let dn_cp_bind = Self::ensure_buf(
+                &mut sc.dn_cold_pairs_buf,
+                vk,
+                "vk_d2p_moe_dn_cp_coop",
+                dn_cp_bytes,
+            )?;
+
+            // Step 1: Zero both nonfin flags (+ gw fill if None), bucket routes, and prepare BF16 router weights.
+            graph.cmd_barrier_compute_to_transfer();
+            graph.cmd_fill_buffer_u32(
+                x_nonfin_gu_bind.0,
+                x_nonfin_gu_bind.1,
+                ((n_tokens as u64) * 4).max(4),
+                0,
+            );
+            graph.cmd_fill_buffer_u32(
+                dn_nonfin_bind.0,
+                dn_nonfin_bind.1,
+                ((n_routes as u64) * 4).max(4),
+                0,
+            );
+            if b_ew.is_none() {
+                let gw_fill_bytes = (((n_routes as u64) * 2) + 3) & !3;
+                graph.cmd_fill_buffer_u32(
+                    gw_bind.0,
+                    gw_bind.1,
+                    gw_fill_bytes.max(4),
+                    0x3F80_3F80u32,
+                );
+            }
+            graph.cmd_barrier_transfer_to_compute();
+
+            vk.record_moe_bucket_routes(
+                graph,
+                b_eids,
+                None,
+                b_counts,
+                b_sorted,
+                b_worklist,
+                b_counters,
+                self.num_experts,
+                n_tokens,
+                top_k,
+            )?;
+            if let Some(bw) = b_ew {
+                let dtypes_pk = (LSI4_DTYPE_F32 as u32)
+                    | ((LSI4_DTYPE_F32 as u32) << 8)
+                    | ((LSI4_DTYPE_BF16 as u32) << 24);
+                vk.record_backbone_elem_residual_and_fusion(
+                    graph,
+                    bw,
+                    None,
+                    None,
+                    gw_bind,
+                    2,
+                    n_routes,
+                    n_tokens,
+                    1,
+                    0,
+                    dtypes_pk,
+                    1,
+                    0,
+                    0,
+                    1.0,
+                    0.0,
+                )?;
+            }
+            // Step 2: Pre-slice eff_x (`emit_norm = 6`: B0 + B1 + rem0/1/2 + x_T + x_nonfin) in parallel with bucketing!
+            vk.record_d2p_act_slice_coop_dispatch(
+                graph,
+                eff_x,
+                x_slice_gu_bind,
+                x_nonfin_gu_bind,
+                n_tokens,
+                self.hidden_dim,
+                0,
+            )?;
+            graph.cmd_barrier_compute_rw();
+
+            // Step 3: Grouped-route Tier A CoopMat Gate + Up (`mode = 0`, `gz = 2`) + indirect cold fallback.
+            vk.record_d2p_moe_coop_dispatch(
+                graph,
+                b_slab,
+                x_slice_gu_bind,
+                eff_x,
+                b_desc,
+                b_worklist,
+                b_sorted,
+                b_counters,
+                x_nonfin_gu_bind,
+                gu_out_bind,
+                ci_gu,
+                gu_cp_bind,
+                self.inter_dim,
+                self.hidden_dim,
+                n_tokens,
+                top_k,
+                self.num_experts,
+                0,
+                0,
+            )?;
+            graph.cmd_barrier_compute_to_indirect();
+            vk.record_d2p_cold_moe_dispatch_indirect(
+                graph,
+                b_slab,
+                b_desc,
+                b_eids,
+                eff_x,
+                gu_cp_bind,
+                ci_gu,
+                gu_out_bind,
+                self.inter_dim,
+                self.hidden_dim,
+                n_tokens,
+                top_k,
+                self.num_experts,
+                0,
+                0,
+            )?;
+            graph.cmd_barrier_compute_and_indirect_to_compute();
+
+            // Step 4: Single-launch SwiGLU across compact `n_routes * inter_dim`.
+            vk.record_backbone_elem_swiglu_mul(
+                graph,
+                gate_slice,
+                up_slice,
+                None,
+                inter_bind,
+                n_routes * self.inter_dim,
+                self.inter_dim,
+                LSI4_DTYPE_BF16,
+                LSI4_DTYPE_BF16,
+                0,
+            )?;
+            graph.cmd_barrier_compute_rw();
+
+            // Step 5: Pre-slice compact `n_routes` SwiGLU intermediates (`emit_norm = 6`).
+            vk.record_d2p_act_slice_coop_dispatch(
+                graph,
+                inter_bind,
+                dn_slice_bind,
+                dn_nonfin_bind,
+                n_routes,
+                self.inter_dim,
+                0,
+            )?;
+            graph.cmd_barrier_compute_rw();
+
+            // Step 6: Grouped-route Tier A CoopMat Down (`mode = 1`, `gz = 1`) + indirect cold fallback -> compact `eo_bind`.
+            vk.record_d2p_moe_coop_dispatch(
+                graph,
+                b_slab,
+                dn_slice_bind,
+                inter_bind,
+                b_desc,
+                b_worklist,
+                b_sorted,
+                b_counters,
+                dn_nonfin_bind,
+                eo_bind,
+                ci_dn,
+                dn_cp_bind,
+                self.hidden_dim,
+                self.inter_dim,
+                n_tokens,
+                top_k,
+                self.num_experts,
+                1,
+                0,
+            )?;
+            graph.cmd_barrier_compute_to_indirect();
+            vk.record_d2p_cold_moe_dispatch_indirect(
+                graph,
+                b_slab,
+                b_desc,
+                b_eids,
+                inter_bind,
+                dn_cp_bind,
+                ci_dn,
+                eo_bind,
+                self.hidden_dim,
+                self.inter_dim,
+                n_tokens,
+                top_k,
+                self.num_experts,
+                1,
+                0,
+            )?;
+            graph.cmd_barrier_compute_and_indirect_to_compute();
+            combine_weights_are_dense = 0;
+        } else {
+        let can_fast_indirect = n_tokens <= crate::backends::vulkan::D2P_MAX_N_CHUNK
+            && self.experts.len() == (self.num_experts as usize)
+            && self.experts.iter().all(|exp| {
+                let (gm, gk, gps, _, _) = exp.gate.dims_and_meta();
+                let (um, uk, ups, _, _) = exp.up.dims_and_meta();
+                let (dm, dk, dps, _, _) = exp.down.dims_and_meta();
+                let g_ok = gm == self.inter_dim
+                    && gk == self.hidden_dim
+                    && gps == 1.0f32
+                    && (exp.gate.is_sub32() || exp.gate.aligned_passthrough_raw(align_u64).is_some());
+                let u_ok = um == self.inter_dim
+                    && uk == self.hidden_dim
+                    && ups == 1.0f32
+                    && (exp.up.is_sub32() || exp.up.aligned_passthrough_raw(align_u64).is_some());
+                let d_ok = dm == self.hidden_dim
+                    && dk == self.inter_dim
+                    && dps == 1.0f32
+                    && (exp.down.is_sub32() || exp.down.aligned_passthrough_raw(align_u64).is_some());
+                g_ok && u_ok && d_ok
+            });
+
+        if can_fast_indirect {
+            // Segment 11 0-D2H parallel active-only indirect MoE execution:
+            //   1. Build per-expert active VkDispatchIndirectCommand table on GPU (`phase_mode = 3`,
+            //      1 WG, 0 D2H syncs): inactive experts receive `{0, 1, 1}` -> 0 WGs launched.
+            //   2. Run Stage-1 `d2p_act_slice(eff_x)` ONCE (`1x` instead of `2 * num_experts`).
+            //   3. Execute all active experts in parallel waves (`<= 24 MiB` scratch; `1` wave and
+            //      `<= 10` total barriers for `OLMoE` `N = 1..3`) with direct `eo_bind` writes at `N = 1`.
+            let n_exp = self.num_experts as usize;
+            let use_fused_d2p = vk.d2p_use_fused_path(n_tokens);
+            let use_coop_fused_d2p = !use_fused_d2p && vk.d2p_can_use_coop_path(n_tokens);
+            let need_stage2_acc = !use_fused_d2p && !use_coop_fused_d2p;
+            let has_gu_sub32 = self
+                .experts
+                .iter()
+                .any(|e| e.gate.is_sub32() || e.up.is_sub32());
+            let has_dn_sub32 = self.experts.iter().any(|e| e.down.is_sub32());
+            let has_gu_bias = self.experts.iter().any(|e| {
+                let (_, _, _, gb, gdt) = e.gate.dims_and_meta();
+                let (_, _, _, ub, udt) = e.up.dims_and_meta();
+                (gb.is_some() && gdt != 0) || (ub.is_some() && udt != 0)
+            });
+            let has_dn_bias = self.experts.iter().any(|e| {
+                let (_, _, _, db, ddt) = e.down.dims_and_meta();
+                db.is_some() && ddt != 0
+            });
+
+            let h_row_bytes = (self.hidden_dim as u64) * 2;
+            let direct_eo_write = n_tokens == 1
+                && (h_row_bytes % align_u64) == 0
+                && (eo_bind.1 % align_u64) == 0;
+
+            let gu_out_stride = Self::align_up(inter_bytes, align);
+            let gu_acc_stride = Self::align_up((n_tokens as usize) * (self.inter_dim as usize) * 16, align);
+            let gu_cp_stride = Self::align_up((n_tokens as usize) * (self.inter_dim as usize) * 8, align);
+            let x_slice_blk_bytes = if use_coop_fused_d2p { 288usize } else { 144usize };
+            let xt_tok_pad = (n_tokens as usize).div_ceil(16) * 16;
+            let dn_xt_bytes = if use_coop_fused_d2p {
+                xt_tok_pad * (self.inter_dim as usize) * 4
+            } else {
+                0usize
+            };
+            let dn_slice_stride = Self::align_up(
+                (self.inter_dim.div_ceil(64) as usize) * (n_tokens as usize) * x_slice_blk_bytes
+                    + dn_xt_bytes,
+                align,
+            );
+            let dn_nf_stride = Self::align_up((n_tokens as usize) * 4, align);
+            let dn_acc_stride = Self::align_up((n_tokens as usize) * (self.hidden_dim as usize) * 16, align);
+            let dn_cp_stride = Self::align_up((n_tokens as usize) * (self.hidden_dim as usize) * 8, align);
+            let dn_out_stride = Self::align_up((n_tokens as usize) * (self.hidden_dim as usize) * 2, align);
+            let cold_ind_stride = Self::align_up(16, align);
+
+            let per_exp_bytes = 3 * gu_out_stride
+                + if has_gu_sub32 {
+                    (if need_stage2_acc { 2 * gu_acc_stride } else { 0 })
+                        + 2 * gu_cp_stride
+                        + 2 * cold_ind_stride
+                } else {
+                    0
+                }
+                + if has_dn_sub32 {
+                    dn_slice_stride
+                        + (if use_fused_d2p { 0 } else { dn_nf_stride })
+                        + (if need_stage2_acc { dn_acc_stride } else { 0 })
+                        + dn_cp_stride
+                        + cold_ind_stride
+                } else {
+                    0
+                }
+                + if direct_eo_write { 0 } else { dn_out_stride };
+            const MAX_PARALLEL_SCRATCH_BYTES: usize = 24 * 1024 * 1024;
+            let wave_experts = (MAX_PARALLEL_SCRATCH_BYTES / per_exp_bytes.max(1)).clamp(1, n_exp);
+
+            let tmpl_bind = Self::ensure_tmpl_buf(
+                &mut sc.tmpl_cache,
+                vk,
+                n_tokens,
+                self.inter_dim,
+                self.hidden_dim,
+                use_fused_d2p,
+            )?;
+            let active_ind_bind = Self::ensure_indirect_buf(
+                &mut sc.active_indirect_buf,
+                vk,
+                "vk_d2p_moe_active_ind",
+                n_exp * 8 * 16,
+            )?;
+            let gate_base = Self::ensure_buf(
+                &mut sc.gate_buf,
+                vk,
+                "vk_d2p_moe_gate_par",
+                wave_experts * gu_out_stride,
+            )?;
+            let up_base = Self::ensure_buf(
+                &mut sc.up_buf,
+                vk,
+                "vk_d2p_moe_up_par",
+                wave_experts * gu_out_stride,
+            )?;
+            let inter_base = Self::ensure_buf(
+                &mut sc.inter_buf,
+                vk,
+                "vk_d2p_moe_inter_par",
+                wave_experts * gu_out_stride,
+            )?;
+
+            let x_slice_gu_bind = if has_gu_sub32 {
+                let gu_xt_bytes = if use_coop_fused_d2p {
+                    xt_tok_pad * (self.hidden_dim as usize) * 4
+                } else {
+                    0usize
+                };
+                let bytes = (self.hidden_dim.div_ceil(64) as usize)
+                    * (n_tokens as usize)
+                    * x_slice_blk_bytes
+                    + gu_xt_bytes;
+                Some(Self::ensure_buf(
+                    &mut sc.x_slice_gu_buf,
+                    vk,
+                    "vk_d2p_moe_x_slice_gu",
+                    bytes,
+                )?)
+            } else {
+                None
+            };
+            let x_nonfin_gu_bind = if has_gu_sub32 && !use_fused_d2p {
+                Some(Self::ensure_buf(
+                    &mut sc.x_nonfin_gu_buf,
+                    vk,
+                    "vk_d2p_moe_x_nf_gu",
+                    (n_tokens as usize) * 4,
+                )?)
+            } else {
+                None
+            };
+            let gu_acc_base = if has_gu_sub32 && need_stage2_acc {
+                Some(Self::ensure_buf(
+                    &mut sc.gu_acc_buf,
+                    vk,
+                    "vk_d2p_moe_gu_acc",
+                    2 * wave_experts * gu_acc_stride,
+                )?)
+            } else {
+                None
+            };
+            let gu_cp_base = if has_gu_sub32 {
+                Some(Self::ensure_buf(
+                    &mut sc.gu_cold_pairs_buf,
+                    vk,
+                    "vk_d2p_moe_gu_cp",
+                    2 * wave_experts * gu_cp_stride,
+                )?)
+            } else {
+                None
+            };
+            let dn_slice_base = if has_dn_sub32 {
+                Some(Self::ensure_buf(
+                    &mut sc.dn_slice_buf,
+                    vk,
+                    "vk_d2p_moe_dn_slice",
+                    wave_experts * dn_slice_stride,
+                )?)
+            } else {
+                None
+            };
+            let dn_nf_base = if has_dn_sub32 && !use_fused_d2p {
+                Some(Self::ensure_buf(
+                    &mut sc.dn_nonfin_buf,
+                    vk,
+                    "vk_d2p_moe_dn_nf",
+                    wave_experts * dn_nf_stride,
+                )?)
+            } else {
+                None
+            };
+            let dn_acc_base = if has_dn_sub32 && need_stage2_acc {
+                Some(Self::ensure_buf(
+                    &mut sc.dn_acc_buf,
+                    vk,
+                    "vk_d2p_moe_dn_acc",
+                    wave_experts * dn_acc_stride,
+                )?)
+            } else {
+                None
+            };
+            let dn_cp_base = if has_dn_sub32 {
+                Some(Self::ensure_buf(
+                    &mut sc.dn_cold_pairs_buf,
+                    vk,
+                    "vk_d2p_moe_dn_cp",
+                    wave_experts * dn_cp_stride,
+                )?)
+            } else {
+                None
+            };
+            let cold_ind_base = if has_gu_sub32 || has_dn_sub32 {
+                Some(Self::ensure_cold_indirect_buf(
+                    &mut sc.cold_indirect_buf,
+                    vk,
+                    3 * wave_experts,
+                    cold_ind_stride,
+                )?)
+            } else {
+                None
+            };
+            let dn_out_base = if direct_eo_write {
+                None
+            } else {
+                Some(Self::ensure_buf(
+                    &mut sc.dn_out_buf,
+                    vk,
+                    "vk_d2p_moe_dn_out",
+                    wave_experts * dn_out_stride,
+                )?)
+            };
+
+            // Step A: Replay-safe prep barrier -> zero nonfin flags, build active indirect table,
+            // and prepare router BF16 weights (`gw_bind`) all in parallel!
+            graph.cmd_barrier_replay_to_transfer_and_compute();
+            if let Some(nf_gu) = x_nonfin_gu_bind {
+                graph.cmd_fill_buffer_u32(nf_gu.0, nf_gu.1, ((n_tokens as u64) * 4).max(4), 0);
+            }
+            if let Some(nf_dn) = dn_nf_base {
+                graph.cmd_fill_buffer_u32(
+                    nf_dn.0,
+                    nf_dn.1,
+                    ((wave_experts * dn_nf_stride) as u64).max(4),
+                    0,
+                );
+            }
+            if let Some(bw) = b_ew {
+                let dtypes_pk = (LSI4_DTYPE_F32 as u32)
+                    | ((LSI4_DTYPE_F32 as u32) << 8)
+                    | ((LSI4_DTYPE_BF16 as u32) << 24);
+                vk.record_backbone_elem_residual_and_fusion(
+                    graph,
+                    bw,
+                    None,
+                    None,
+                    gw_bind,
+                    2,
+                    n_tokens * top_k,
+                    n_tokens,
+                    1,
+                    0,
+                    dtypes_pk,
+                    1,
+                    0,
+                    0,
+                    1.0,
+                    0.0,
+                )?;
+            } else {
+                let gw_fill_bytes = (((n_tokens as u64) * (top_k as u64) * 2) + 3) & !3;
+                graph.cmd_fill_buffer_u32(
+                    gw_bind.0,
+                    gw_bind.1,
+                    gw_fill_bytes.max(4),
+                    0x3F80_3F80u32,
+                );
+            }
+            vk.record_moe_build_active_indirect_d2p(
+                graph,
+                tmpl_bind,
+                b_eids,
+                active_ind_bind,
+                n_tokens,
+                self.num_experts,
+                top_k,
+                8,
+            )?;
+            graph.cmd_barrier_transfer_and_compute_to_compute_and_indirect();
+
+            // Step B: Shared Stage-1 `d2p_act_slice(eff_x)` executed ONCE across ALL experts!
+            if let Some(x_sl) = x_slice_gu_bind {
+                if use_fused_d2p {
+                    vk.record_d2p_act_slice_no_norm_dispatch(
+                        graph,
+                        eff_x,
+                        x_sl,
+                        n_tokens,
+                        self.hidden_dim,
+                        0,
+                        None,
+                    )?;
+                } else {
+                    vk.record_d2p_act_slice_trunk_dispatch(
+                        graph,
+                        eff_x,
+                        x_sl,
+                        x_nonfin_gu_bind.unwrap(),
+                        n_tokens,
+                        self.hidden_dim,
+                        0,
+                        None,
+                    )?;
+                }
+                graph.cmd_barrier_compute_rw();
+            }
+
+            let ind_buf = active_ind_bind.0;
+            let ind_base_off = active_ind_bind.1;
+
+            let mut wave_start = 0usize;
+            while wave_start < n_exp {
+                let wave_len = (n_exp - wave_start).min(wave_experts);
+                if wave_start > 0 {
+                    if let Some(nf_dn) = dn_nf_base {
+                        graph.cmd_barrier_replay_to_transfer_and_compute();
+                        graph.cmd_fill_buffer_u32(
+                            nf_dn.0,
+                            nf_dn.1,
+                            ((wave_len * dn_nf_stride) as u64).max(4),
+                            0,
+                        );
+                        graph.cmd_barrier_transfer_to_compute();
+                    }
+                }
+
+                // Phase 1 (+ fused Phase 2 Hot on `use_fused_d2p`): Parallel Gate + Up indirect.
+                if use_fused_d2p {
+                    let ci_base = cold_ind_base;
+                    let cp_base = gu_cp_base;
+                    for slot in 0..wave_len {
+                        let eid = wave_start + slot;
+                        let exp = &self.experts[eid];
+                        let gu_fused_off = ind_base_off + ((eid * 8) * 16) as u64;
+                        let gu_pt_off = ind_base_off + ((eid * 8 + 1) * 16) as u64;
+                        let g_out = Self::sub_bind(gate_base, slot, gu_out_stride);
+                        let u_out = Self::sub_bind(up_base, slot, gu_out_stride);
+                        if let Some((b_tiles, b_ro, b_rc)) = exp.gate.resolve_sub32() {
+                            let ci_g = Self::sub_bind(ci_base.unwrap(), 3 * slot, cold_ind_stride);
+                            vk.record_d2p_fused_dispatch_indirect(
+                                graph,
+                                b_tiles,
+                                x_slice_gu_bind.unwrap(),
+                                eff_x,
+                                b_ro,
+                                b_rc,
+                                g_out,
+                                (ci_g.0, ci_g.1, 16),
+                                Self::sub_bind(cp_base.unwrap(), 2 * slot, gu_cp_stride),
+                                self.inter_dim,
+                                self.hidden_dim,
+                                n_tokens,
+                                0,
+                                ind_buf,
+                                gu_fused_off,
+                            )?;
+                        } else if let Some((raw_b, lhs_off)) =
+                            exp.gate.aligned_passthrough_raw(align_u64)
+                        {
+                            vk.record_d2p_passthrough_dispatch_indirect(
+                                graph,
+                                raw_b,
+                                eff_x,
+                                g_out,
+                                self.inter_dim,
+                                self.hidden_dim,
+                                n_tokens,
+                                lhs_off,
+                                0,
+                                0,
+                                ind_buf,
+                                gu_pt_off,
+                            )?;
+                        }
+                        if let Some((b_tiles, b_ro, b_rc)) = exp.up.resolve_sub32() {
+                            let ci_u =
+                                Self::sub_bind(ci_base.unwrap(), 3 * slot + 1, cold_ind_stride);
+                            vk.record_d2p_fused_dispatch_indirect(
+                                graph,
+                                b_tiles,
+                                x_slice_gu_bind.unwrap(),
+                                eff_x,
+                                b_ro,
+                                b_rc,
+                                u_out,
+                                (ci_u.0, ci_u.1, 16),
+                                Self::sub_bind(cp_base.unwrap(), 2 * slot + 1, gu_cp_stride),
+                                self.inter_dim,
+                                self.hidden_dim,
+                                n_tokens,
+                                0,
+                                ind_buf,
+                                gu_fused_off,
+                            )?;
+                        } else if let Some((raw_b, lhs_off)) =
+                            exp.up.aligned_passthrough_raw(align_u64)
+                        {
+                            vk.record_d2p_passthrough_dispatch_indirect(
+                                graph,
+                                raw_b,
+                                eff_x,
+                                u_out,
+                                self.inter_dim,
+                                self.hidden_dim,
+                                n_tokens,
+                                lhs_off,
+                                0,
+                                0,
+                                ind_buf,
+                                gu_pt_off,
+                            )?;
+                        }
+                    }
+                    if has_gu_sub32 {
+                        let ci_base = cold_ind_base.unwrap();
+                        let cp_base = gu_cp_base.unwrap();
+                        graph.cmd_barrier_compute_to_indirect();
+                        for slot in 0..wave_len {
+                            let eid = wave_start + slot;
+                            let exp = &self.experts[eid];
+                            if let Some((b_tiles, b_ro, b_rc)) = exp.gate.resolve_sub32() {
+                                let ci_g = Self::sub_bind(ci_base, 3 * slot, cold_ind_stride);
+                                vk.record_d2p_stage3_cold_dispatch_indirect(
+                                    graph,
+                                    b_tiles,
+                                    b_ro,
+                                    b_rc,
+                                    eff_x,
+                                    Self::sub_bind(cp_base, 2 * slot, gu_cp_stride),
+                                    (ci_g.0, ci_g.1, 16),
+                                    Self::sub_bind(gate_base, slot, gu_out_stride),
+                                    self.inter_dim,
+                                    self.hidden_dim,
+                                    0,
+                                )?;
+                            }
+                            if let Some((b_tiles, b_ro, b_rc)) = exp.up.resolve_sub32() {
+                                let ci_u = Self::sub_bind(ci_base, 3 * slot + 1, cold_ind_stride);
+                                vk.record_d2p_stage3_cold_dispatch_indirect(
+                                    graph,
+                                    b_tiles,
+                                    b_ro,
+                                    b_rc,
+                                    eff_x,
+                                    Self::sub_bind(cp_base, 2 * slot + 1, gu_cp_stride),
+                                    (ci_u.0, ci_u.1, 16),
+                                    Self::sub_bind(up_base, slot, gu_out_stride),
+                                    self.inter_dim,
+                                    self.hidden_dim,
+                                    0,
+                                )?;
+                            }
+                        }
+                        graph.cmd_barrier_compute_and_indirect_to_compute();
+                    } else {
+                        graph.cmd_barrier_compute_rw();
+                    }
+                } else if use_coop_fused_d2p {
+                    let x_nf = x_nonfin_gu_bind;
+                    let ci_base = cold_ind_base;
+                    let cp_base = gu_cp_base;
+                    for slot in 0..wave_len {
+                        let eid = wave_start + slot;
+                        let exp = &self.experts[eid];
+                        let gu_s2_off = ind_base_off + ((eid * 8) * 16) as u64;
+                        let g_out = Self::sub_bind(gate_base, slot, gu_out_stride);
+                        let u_out = Self::sub_bind(up_base, slot, gu_out_stride);
+                        if let Some((b_tiles, b_ro, b_rc)) = exp.gate.resolve_sub32() {
+                            let ci_g = Self::sub_bind(ci_base.unwrap(), 3 * slot, cold_ind_stride);
+                            vk.record_d2p_coop_fused_dispatch_indirect(
+                                graph,
+                                b_tiles,
+                                x_slice_gu_bind.unwrap(),
+                                eff_x,
+                                b_ro,
+                                b_rc,
+                                x_nf.unwrap(),
+                                g_out,
+                                (ci_g.0, ci_g.1, 16),
+                                Self::sub_bind(cp_base.unwrap(), 2 * slot, gu_cp_stride),
+                                self.inter_dim,
+                                self.hidden_dim,
+                                n_tokens,
+                                0,
+                                ind_buf,
+                                gu_s2_off,
+                            )?;
+                        } else if let Some((raw_b, lhs_off)) =
+                            exp.gate.aligned_passthrough_raw(align_u64)
+                        {
+                            vk.record_d2p_passthrough_dispatch_indirect(
+                                graph,
+                                raw_b,
+                                eff_x,
+                                g_out,
+                                self.inter_dim,
+                                self.hidden_dim,
+                                n_tokens,
+                                lhs_off,
+                                0,
+                                0,
+                                ind_buf,
+                                gu_s2_off,
+                            )?;
+                        }
+                        if let Some((b_tiles, b_ro, b_rc)) = exp.up.resolve_sub32() {
+                            let ci_u =
+                                Self::sub_bind(ci_base.unwrap(), 3 * slot + 1, cold_ind_stride);
+                            vk.record_d2p_coop_fused_dispatch_indirect(
+                                graph,
+                                b_tiles,
+                                x_slice_gu_bind.unwrap(),
+                                eff_x,
+                                b_ro,
+                                b_rc,
+                                x_nf.unwrap(),
+                                u_out,
+                                (ci_u.0, ci_u.1, 16),
+                                Self::sub_bind(cp_base.unwrap(), 2 * slot + 1, gu_cp_stride),
+                                self.inter_dim,
+                                self.hidden_dim,
+                                n_tokens,
+                                0,
+                                ind_buf,
+                                gu_s2_off,
+                            )?;
+                        } else if let Some((raw_b, lhs_off)) =
+                            exp.up.aligned_passthrough_raw(align_u64)
+                        {
+                            vk.record_d2p_passthrough_dispatch_indirect(
+                                graph,
+                                raw_b,
+                                eff_x,
+                                u_out,
+                                self.inter_dim,
+                                self.hidden_dim,
+                                n_tokens,
+                                lhs_off,
+                                0,
+                                0,
+                                ind_buf,
+                                gu_s2_off,
+                            )?;
+                        }
+                    }
+                    if has_gu_sub32 {
+                        graph.cmd_barrier_compute_to_indirect();
+                        let ci_b = ci_base.unwrap();
+                        let cp_b = cp_base.unwrap();
+                        for slot in 0..wave_len {
+                            let eid = wave_start + slot;
+                            let exp = &self.experts[eid];
+                            if let Some((b_tiles, b_ro, b_rc)) = exp.gate.resolve_sub32() {
+                                let ci_g = Self::sub_bind(ci_b, 3 * slot, cold_ind_stride);
+                                vk.record_d2p_stage3_cold_dispatch_indirect(
+                                    graph,
+                                    b_tiles,
+                                    b_ro,
+                                    b_rc,
+                                    eff_x,
+                                    Self::sub_bind(cp_b, 2 * slot, gu_cp_stride),
+                                    (ci_g.0, ci_g.1, 16),
+                                    Self::sub_bind(gate_base, slot, gu_out_stride),
+                                    self.inter_dim,
+                                    self.hidden_dim,
+                                    0,
+                                )?;
+                            }
+                            if let Some((b_tiles, b_ro, b_rc)) = exp.up.resolve_sub32() {
+                                let ci_u = Self::sub_bind(ci_b, 3 * slot + 1, cold_ind_stride);
+                                vk.record_d2p_stage3_cold_dispatch_indirect(
+                                    graph,
+                                    b_tiles,
+                                    b_ro,
+                                    b_rc,
+                                    eff_x,
+                                    Self::sub_bind(cp_b, 2 * slot + 1, gu_cp_stride),
+                                    (ci_u.0, ci_u.1, 16),
+                                    Self::sub_bind(up_base, slot, gu_out_stride),
+                                    self.inter_dim,
+                                    self.hidden_dim,
+                                    0,
+                                )?;
+                            }
+                        }
+                        graph.cmd_barrier_compute_and_indirect_to_compute();
+                    } else {
+                        graph.cmd_barrier_compute_rw();
+                    }
+                } else {
+                    for slot in 0..wave_len {
+                        let eid = wave_start + slot;
+                        let exp = &self.experts[eid];
+                        let gu_s2_off = ind_base_off + ((eid * 8) * 16) as u64;
+                        let g_out = Self::sub_bind(gate_base, slot, gu_out_stride);
+                        let u_out = Self::sub_bind(up_base, slot, gu_out_stride);
+                        if let Some((b_tiles, _, _)) = exp.gate.resolve_sub32() {
+                            vk.record_d2p_stage2_dispatch_indirect(
+                                graph,
+                                b_tiles,
+                                x_slice_gu_bind.unwrap(),
+                                eff_x,
+                                Self::sub_bind(gu_acc_base.unwrap(), 2 * slot, gu_acc_stride),
+                                self.inter_dim,
+                                self.hidden_dim,
+                                n_tokens,
+                                0,
+                                ind_buf,
+                                gu_s2_off,
+                            )?;
+                        } else if let Some((raw_b, lhs_off)) =
+                            exp.gate.aligned_passthrough_raw(align_u64)
+                        {
+                            vk.record_d2p_passthrough_dispatch_indirect(
+                                graph,
+                                raw_b,
+                                eff_x,
+                                g_out,
+                                self.inter_dim,
+                                self.hidden_dim,
+                                n_tokens,
+                                lhs_off,
+                                0,
+                                0,
+                                ind_buf,
+                                gu_s2_off,
+                            )?;
+                        }
+                        if let Some((b_tiles, _, _)) = exp.up.resolve_sub32() {
+                            vk.record_d2p_stage2_dispatch_indirect(
+                                graph,
+                                b_tiles,
+                                x_slice_gu_bind.unwrap(),
+                                eff_x,
+                                Self::sub_bind(gu_acc_base.unwrap(), 2 * slot + 1, gu_acc_stride),
+                                self.inter_dim,
+                                self.hidden_dim,
+                                n_tokens,
+                                0,
+                                ind_buf,
+                                gu_s2_off,
+                            )?;
+                        } else if let Some((raw_b, lhs_off)) =
+                            exp.up.aligned_passthrough_raw(align_u64)
+                        {
+                            vk.record_d2p_passthrough_dispatch_indirect(
+                                graph,
+                                raw_b,
+                                eff_x,
+                                u_out,
+                                self.inter_dim,
+                                self.hidden_dim,
+                                n_tokens,
+                                lhs_off,
+                                0,
+                                0,
+                                ind_buf,
+                                gu_s2_off,
+                            )?;
+                        }
+                    }
+                    graph.cmd_barrier_compute_rw();
+
+                    // Phase 2: Gate + Up Stage-3 Hot + Indirect Cold (Sub32 experts only).
+                    if has_gu_sub32 {
+                        let x_nf = x_nonfin_gu_bind.unwrap();
+                        let ci_base = cold_ind_base.unwrap();
+                        let cp_base = gu_cp_base.unwrap();
+                        let acc_base = gu_acc_base.unwrap();
+                        for slot in 0..wave_len {
+                            let eid = wave_start + slot;
+                            let exp = &self.experts[eid];
+                            let gu_epi_off = ind_base_off + ((eid * 8 + 1) * 16) as u64;
+                            if let Some((_, b_ro, b_rc)) = exp.gate.resolve_sub32() {
+                                let ci_g = Self::sub_bind(ci_base, 3 * slot, cold_ind_stride);
+                                vk.record_d2p_stage3_hot_dispatch_indirect(
+                                    graph,
+                                    Self::sub_bind(acc_base, 2 * slot, gu_acc_stride),
+                                    b_ro,
+                                    b_rc,
+                                    eff_x,
+                                    x_nf,
+                                    Self::sub_bind(gate_base, slot, gu_out_stride),
+                                    (ci_g.0, ci_g.1, 16),
+                                    Self::sub_bind(cp_base, 2 * slot, gu_cp_stride),
+                                    self.inter_dim,
+                                    self.hidden_dim,
+                                    n_tokens,
+                                    0,
+                                    ind_buf,
+                                    gu_epi_off,
+                                )?;
+                            }
+                            if let Some((_, b_ro, b_rc)) = exp.up.resolve_sub32() {
+                                let ci_u = Self::sub_bind(ci_base, 3 * slot + 1, cold_ind_stride);
+                                vk.record_d2p_stage3_hot_dispatch_indirect(
+                                    graph,
+                                    Self::sub_bind(acc_base, 2 * slot + 1, gu_acc_stride),
+                                    b_ro,
+                                    b_rc,
+                                    eff_x,
+                                    x_nf,
+                                    Self::sub_bind(up_base, slot, gu_out_stride),
+                                    (ci_u.0, ci_u.1, 16),
+                                    Self::sub_bind(cp_base, 2 * slot + 1, gu_cp_stride),
+                                    self.inter_dim,
+                                    self.hidden_dim,
+                                    n_tokens,
+                                    0,
+                                    ind_buf,
+                                    gu_epi_off,
+                                )?;
+                            }
+                        }
+                        graph.cmd_barrier_compute_to_indirect();
+                        for slot in 0..wave_len {
+                            let eid = wave_start + slot;
+                            let exp = &self.experts[eid];
+                            if let Some((b_tiles, b_ro, b_rc)) = exp.gate.resolve_sub32() {
+                                let ci_g = Self::sub_bind(ci_base, 3 * slot, cold_ind_stride);
+                                vk.record_d2p_stage3_cold_dispatch_indirect(
+                                    graph,
+                                    b_tiles,
+                                    b_ro,
+                                    b_rc,
+                                    eff_x,
+                                    Self::sub_bind(cp_base, 2 * slot, gu_cp_stride),
+                                    (ci_g.0, ci_g.1, 16),
+                                    Self::sub_bind(gate_base, slot, gu_out_stride),
+                                    self.inter_dim,
+                                    self.hidden_dim,
+                                    0,
+                                )?;
+                            }
+                            if let Some((b_tiles, b_ro, b_rc)) = exp.up.resolve_sub32() {
+                                let ci_u = Self::sub_bind(ci_base, 3 * slot + 1, cold_ind_stride);
+                                vk.record_d2p_stage3_cold_dispatch_indirect(
+                                    graph,
+                                    b_tiles,
+                                    b_ro,
+                                    b_rc,
+                                    eff_x,
+                                    Self::sub_bind(cp_base, 2 * slot + 1, gu_cp_stride),
+                                    (ci_u.0, ci_u.1, 16),
+                                    Self::sub_bind(up_base, slot, gu_out_stride),
+                                    self.inter_dim,
+                                    self.hidden_dim,
+                                    0,
+                                )?;
+                            }
+                        }
+                        graph.cmd_barrier_compute_and_indirect_to_compute();
+                    }
+                }
+
+                // Phase 2b: Optional Gate + Up 1D bias add indirect.
+                if has_gu_bias {
+                    for slot in 0..wave_len {
+                        let eid = wave_start + slot;
+                        let exp = &self.experts[eid];
+                        let gu_bias_off = ind_base_off + ((eid * 8 + 6) * 16) as u64;
+                        let (_, _, _, gb, gdt) = exp.gate.dims_and_meta();
+                        if let Some(bb) = gb.filter(|_| gdt != 0) {
+                            let g_out = Self::sub_bind(gate_base, slot, gu_out_stride);
+                            let dtypes_pk = (LSI4_DTYPE_BF16 as u32)
+                                | ((gdt as u32) << 8)
+                                | ((LSI4_DTYPE_BF16 as u32) << 24);
+                            vk.record_backbone_elem_residual_and_fusion_indirect(
+                                graph,
+                                g_out,
+                                Some(bb),
+                                None,
+                                g_out,
+                                2,
+                                n_tokens * self.inter_dim,
+                                n_tokens,
+                                self.inter_dim,
+                                0,
+                                dtypes_pk,
+                                1,
+                                0,
+                                0,
+                                1.0,
+                                1.0,
+                                ind_buf,
+                                gu_bias_off,
+                            )?;
+                        }
+                        let (_, _, _, ub, udt) = exp.up.dims_and_meta();
+                        if let Some(bb) = ub.filter(|_| udt != 0) {
+                            let u_out = Self::sub_bind(up_base, slot, gu_out_stride);
+                            let dtypes_pk = (LSI4_DTYPE_BF16 as u32)
+                                | ((udt as u32) << 8)
+                                | ((LSI4_DTYPE_BF16 as u32) << 24);
+                            vk.record_backbone_elem_residual_and_fusion_indirect(
+                                graph,
+                                u_out,
+                                Some(bb),
+                                None,
+                                u_out,
+                                2,
+                                n_tokens * self.inter_dim,
+                                n_tokens,
+                                self.inter_dim,
+                                0,
+                                dtypes_pk,
+                                1,
+                                0,
+                                0,
+                                1.0,
+                                1.0,
+                                ind_buf,
+                                gu_bias_off,
+                            )?;
+                        }
+                    }
+                    graph.cmd_barrier_compute_rw();
+                }
+
+                // Phase 3: Parallel SwiGLU indirect across active experts.
+                for slot in 0..wave_len {
+                    let eid = wave_start + slot;
+                    let swiglu_off = ind_base_off + ((eid * 8 + 2) * 16) as u64;
+                    vk.record_backbone_elem_swiglu_mul_indirect(
+                        graph,
+                        Self::sub_bind(gate_base, slot, gu_out_stride),
+                        Self::sub_bind(up_base, slot, gu_out_stride),
+                        Self::sub_bind(inter_base, slot, gu_out_stride),
+                        n_tokens * self.inter_dim,
+                        self.inter_dim,
+                        LSI4_DTYPE_BF16,
+                        LSI4_DTYPE_BF16,
+                        ind_buf,
+                        swiglu_off,
+                    )?;
+                }
+                graph.cmd_barrier_compute_rw();
+
+                // Phase 4: Parallel Down Stage-1 `d2p_act_slice` indirect (Sub32 down experts).
+                if has_dn_sub32 {
+                    let sl_base = dn_slice_base.unwrap();
+                    for slot in 0..wave_len {
+                        let eid = wave_start + slot;
+                        if self.experts[eid].down.is_sub32() {
+                            let dn_s1_off = ind_base_off + ((eid * 8 + 3) * 16) as u64;
+                            if use_fused_d2p {
+                                vk.record_d2p_act_slice_no_norm_dispatch(
+                                    graph,
+                                    Self::sub_bind(inter_base, slot, gu_out_stride),
+                                    Self::sub_bind(sl_base, slot, dn_slice_stride),
+                                    n_tokens,
+                                    self.inter_dim,
+                                    0,
+                                    Some((ind_buf, dn_s1_off)),
+                                )?;
+                            } else {
+                                let nf_base = dn_nf_base.unwrap();
+                                vk.record_d2p_act_slice_trunk_dispatch(
+                                    graph,
+                                    Self::sub_bind(inter_base, slot, gu_out_stride),
+                                    Self::sub_bind(sl_base, slot, dn_slice_stride),
+                                    Self::sub_bind(nf_base, slot, dn_nf_stride),
+                                    n_tokens,
+                                    self.inter_dim,
+                                    0,
+                                    Some((ind_buf, dn_s1_off)),
+                                )?;
+                            }
+                        }
+                    }
+                    graph.cmd_barrier_compute_rw();
+                }
+
+                let dn_target_for = |slot: usize, eid: usize| -> (VkBuffer, u64, u64) {
+                    if direct_eo_write {
+                        (
+                            eo_bind.0,
+                            eo_bind.1 + (eid as u64) * h_row_bytes,
+                            h_row_bytes,
+                        )
+                    } else {
+                        Self::sub_bind(dn_out_base.unwrap(), slot, dn_out_stride)
+                    }
+                };
+
+                // Phase 5 (+ fused Phase 6 Hot on `use_fused_d2p`): Parallel Down indirect.
+                if use_fused_d2p {
+                    let ci_base = cold_ind_base;
+                    let cp_base = dn_cp_base;
+                    for slot in 0..wave_len {
+                        let eid = wave_start + slot;
+                        let exp = &self.experts[eid];
+                        let dn_fused_off = ind_base_off + ((eid * 8 + 4) * 16) as u64;
+                        let dn_pt_off = ind_base_off + ((eid * 8 + 5) * 16) as u64;
+                        let in_b = Self::sub_bind(inter_base, slot, gu_out_stride);
+                        if let Some((b_tiles, b_ro, b_rc)) = exp.down.resolve_sub32() {
+                            let ci_d =
+                                Self::sub_bind(ci_base.unwrap(), 3 * slot + 2, cold_ind_stride);
+                            vk.record_d2p_fused_dispatch_indirect(
+                                graph,
+                                b_tiles,
+                                Self::sub_bind(dn_slice_base.unwrap(), slot, dn_slice_stride),
+                                in_b,
+                                b_ro,
+                                b_rc,
+                                dn_target_for(slot, eid),
+                                (ci_d.0, ci_d.1, 16),
+                                Self::sub_bind(cp_base.unwrap(), slot, dn_cp_stride),
+                                self.hidden_dim,
+                                self.inter_dim,
+                                n_tokens,
+                                0,
+                                ind_buf,
+                                dn_fused_off,
+                            )?;
+                        } else if let Some((raw_b, lhs_off)) =
+                            exp.down.aligned_passthrough_raw(align_u64)
+                        {
+                            vk.record_d2p_passthrough_dispatch_indirect(
+                                graph,
+                                raw_b,
+                                in_b,
+                                dn_target_for(slot, eid),
+                                self.hidden_dim,
+                                self.inter_dim,
+                                n_tokens,
+                                lhs_off,
+                                0,
+                                0,
+                                ind_buf,
+                                dn_pt_off,
+                            )?;
+                        }
+                    }
+                    if has_dn_sub32 {
+                        let ci_base = cold_ind_base.unwrap();
+                        let cp_base = dn_cp_base.unwrap();
+                        graph.cmd_barrier_compute_to_indirect();
+                        for slot in 0..wave_len {
+                            let eid = wave_start + slot;
+                            let exp = &self.experts[eid];
+                            if let Some((b_tiles, b_ro, b_rc)) = exp.down.resolve_sub32() {
+                                let ci_d = Self::sub_bind(ci_base, 3 * slot + 2, cold_ind_stride);
+                                vk.record_d2p_stage3_cold_dispatch_indirect(
+                                    graph,
+                                    b_tiles,
+                                    b_ro,
+                                    b_rc,
+                                    Self::sub_bind(inter_base, slot, gu_out_stride),
+                                    Self::sub_bind(cp_base, slot, dn_cp_stride),
+                                    (ci_d.0, ci_d.1, 16),
+                                    dn_target_for(slot, eid),
+                                    self.hidden_dim,
+                                    self.inter_dim,
+                                    0,
+                                )?;
+                            }
+                        }
+                        graph.cmd_barrier_compute_and_indirect_to_compute();
+                    } else {
+                        graph.cmd_barrier_compute_rw();
+                    }
+                } else if use_coop_fused_d2p {
+                    let ci_base = cold_ind_base;
+                    let cp_base = dn_cp_base;
+                    let nf_base = dn_nf_base;
+                    for slot in 0..wave_len {
+                        let eid = wave_start + slot;
+                        let exp = &self.experts[eid];
+                        let dn_s2_off = ind_base_off + ((eid * 8 + 4) * 16) as u64;
+                        let in_b = Self::sub_bind(inter_base, slot, gu_out_stride);
+                        if let Some((b_tiles, b_ro, b_rc)) = exp.down.resolve_sub32() {
+                            let ci_d =
+                                Self::sub_bind(ci_base.unwrap(), 3 * slot + 2, cold_ind_stride);
+                            vk.record_d2p_coop_fused_dispatch_indirect(
+                                graph,
+                                b_tiles,
+                                Self::sub_bind(dn_slice_base.unwrap(), slot, dn_slice_stride),
+                                in_b,
+                                b_ro,
+                                b_rc,
+                                Self::sub_bind(nf_base.unwrap(), slot, dn_nf_stride),
+                                dn_target_for(slot, eid),
+                                (ci_d.0, ci_d.1, 16),
+                                Self::sub_bind(cp_base.unwrap(), slot, dn_cp_stride),
+                                self.hidden_dim,
+                                self.inter_dim,
+                                n_tokens,
+                                0,
+                                ind_buf,
+                                dn_s2_off,
+                            )?;
+                        } else if let Some((raw_b, lhs_off)) =
+                            exp.down.aligned_passthrough_raw(align_u64)
+                        {
+                            vk.record_d2p_passthrough_dispatch_indirect(
+                                graph,
+                                raw_b,
+                                in_b,
+                                dn_target_for(slot, eid),
+                                self.hidden_dim,
+                                self.inter_dim,
+                                n_tokens,
+                                lhs_off,
+                                0,
+                                0,
+                                ind_buf,
+                                dn_s2_off,
+                            )?;
+                        }
+                    }
+                    if has_dn_sub32 {
+                        graph.cmd_barrier_compute_to_indirect();
+                        let ci_b = ci_base.unwrap();
+                        let cp_b = cp_base.unwrap();
+                        for slot in 0..wave_len {
+                            let eid = wave_start + slot;
+                            let exp = &self.experts[eid];
+                            if let Some((b_tiles, b_ro, b_rc)) = exp.down.resolve_sub32() {
+                                let ci_d = Self::sub_bind(ci_b, 3 * slot + 2, cold_ind_stride);
+                                vk.record_d2p_stage3_cold_dispatch_indirect(
+                                    graph,
+                                    b_tiles,
+                                    b_ro,
+                                    b_rc,
+                                    Self::sub_bind(inter_base, slot, gu_out_stride),
+                                    Self::sub_bind(cp_b, slot, dn_cp_stride),
+                                    (ci_d.0, ci_d.1, 16),
+                                    dn_target_for(slot, eid),
+                                    self.hidden_dim,
+                                    self.inter_dim,
+                                    0,
+                                )?;
+                            }
+                        }
+                        graph.cmd_barrier_compute_and_indirect_to_compute();
+                    } else {
+                        graph.cmd_barrier_compute_rw();
+                    }
+                } else {
+                    for slot in 0..wave_len {
+                        let eid = wave_start + slot;
+                        let exp = &self.experts[eid];
+                        let dn_s2_off = ind_base_off + ((eid * 8 + 4) * 16) as u64;
+                        let in_b = Self::sub_bind(inter_base, slot, gu_out_stride);
+                        if let Some((b_tiles, _, _)) = exp.down.resolve_sub32() {
+                            vk.record_d2p_stage2_dispatch_indirect(
+                                graph,
+                                b_tiles,
+                                Self::sub_bind(dn_slice_base.unwrap(), slot, dn_slice_stride),
+                                in_b,
+                                Self::sub_bind(dn_acc_base.unwrap(), slot, dn_acc_stride),
+                                self.hidden_dim,
+                                self.inter_dim,
+                                n_tokens,
+                                0,
+                                ind_buf,
+                                dn_s2_off,
+                            )?;
+                        } else if let Some((raw_b, lhs_off)) =
+                            exp.down.aligned_passthrough_raw(align_u64)
+                        {
+                            vk.record_d2p_passthrough_dispatch_indirect(
+                                graph,
+                                raw_b,
+                                in_b,
+                                dn_target_for(slot, eid),
+                                self.hidden_dim,
+                                self.inter_dim,
+                                n_tokens,
+                                lhs_off,
+                                0,
+                                0,
+                                ind_buf,
+                                dn_s2_off,
+                            )?;
+                        }
+                    }
+                    graph.cmd_barrier_compute_rw();
+
+                    // Phase 6: Parallel Down Stage-3 Hot + Indirect Cold (Sub32 down experts).
+                    if has_dn_sub32 {
+                        let ci_base = cold_ind_base.unwrap();
+                        let cp_base = dn_cp_base.unwrap();
+                        let acc_base = dn_acc_base.unwrap();
+                        let nf_base = dn_nf_base.unwrap();
+                        for slot in 0..wave_len {
+                            let eid = wave_start + slot;
+                            let exp = &self.experts[eid];
+                            if let Some((_, b_ro, b_rc)) = exp.down.resolve_sub32() {
+                                let dn_epi_off = ind_base_off + ((eid * 8 + 5) * 16) as u64;
+                                let ci_d = Self::sub_bind(ci_base, 3 * slot + 2, cold_ind_stride);
+                                vk.record_d2p_stage3_hot_dispatch_indirect(
+                                    graph,
+                                    Self::sub_bind(acc_base, slot, dn_acc_stride),
+                                    b_ro,
+                                    b_rc,
+                                    Self::sub_bind(inter_base, slot, gu_out_stride),
+                                    Self::sub_bind(nf_base, slot, dn_nf_stride),
+                                    dn_target_for(slot, eid),
+                                    (ci_d.0, ci_d.1, 16),
+                                    Self::sub_bind(cp_base, slot, dn_cp_stride),
+                                    self.hidden_dim,
+                                    self.inter_dim,
+                                    n_tokens,
+                                    0,
+                                    ind_buf,
+                                    dn_epi_off,
+                                )?;
+                            }
+                        }
+                        graph.cmd_barrier_compute_to_indirect();
+                        for slot in 0..wave_len {
+                            let eid = wave_start + slot;
+                            let exp = &self.experts[eid];
+                            if let Some((b_tiles, b_ro, b_rc)) = exp.down.resolve_sub32() {
+                                let ci_d = Self::sub_bind(ci_base, 3 * slot + 2, cold_ind_stride);
+                                vk.record_d2p_stage3_cold_dispatch_indirect(
+                                    graph,
+                                    b_tiles,
+                                    b_ro,
+                                    b_rc,
+                                    Self::sub_bind(inter_base, slot, gu_out_stride),
+                                    Self::sub_bind(cp_base, slot, dn_cp_stride),
+                                    (ci_d.0, ci_d.1, 16),
+                                    dn_target_for(slot, eid),
+                                    self.hidden_dim,
+                                    self.inter_dim,
+                                    0,
+                                )?;
+                            }
+                        }
+                        graph.cmd_barrier_compute_and_indirect_to_compute();
+                    }
+                }
+
+                // Phase 6b: Optional Down 1D bias add indirect.
+                if has_dn_bias {
+                    for slot in 0..wave_len {
+                        let eid = wave_start + slot;
+                        let (_, _, _, db, ddt) = self.experts[eid].down.dims_and_meta();
+                        if let Some(bb) = db.filter(|_| ddt != 0) {
+                            let dn_bias_off = ind_base_off + ((eid * 8 + 7) * 16) as u64;
+                            let d_out = dn_target_for(slot, eid);
+                            let dtypes_pk = (LSI4_DTYPE_BF16 as u32)
+                                | ((ddt as u32) << 8)
+                                | ((LSI4_DTYPE_BF16 as u32) << 24);
+                            vk.record_backbone_elem_residual_and_fusion_indirect(
+                                graph,
+                                d_out,
+                                Some(bb),
+                                None,
+                                d_out,
+                                2,
+                                n_tokens * self.hidden_dim,
+                                n_tokens,
+                                self.hidden_dim,
+                                0,
+                                dtypes_pk,
+                                1,
+                                0,
+                                0,
+                                1.0,
+                                1.0,
+                                ind_buf,
+                                dn_bias_off,
+                            )?;
+                        }
+                    }
+                    graph.cmd_barrier_compute_rw();
+                }
+
+                // Phase 6c: When `n_tokens > 1` or `hidden_dim * 2` is not offset-aligned, scatter
+                // wave outputs into `[n_tokens, num_experts, hidden_dim]` in one batched copy.
+                if !direct_eo_write {
+                    let dn_src = dn_out_base.unwrap();
+                    graph.cmd_barrier_compute_to_transfer();
+                    let mut regions = Vec::with_capacity(wave_len * (n_tokens as usize));
+                    for slot in 0..wave_len {
+                        let eid = wave_start + slot;
+                        let slot_base = dn_src.1 + (slot * dn_out_stride) as u64;
+                        for tok in 0..(n_tokens as usize) {
+                            regions.push(crate::backends::vulkan::loader::VkBufferCopy {
+                                src_offset: slot_base + (tok as u64) * h_row_bytes,
+                                dst_offset: eo_bind.1
+                                    + ((tok * n_exp + eid) as u64) * h_row_bytes,
+                                size: h_row_bytes,
+                            });
+                        }
+                    }
+                    graph.cmd_copy_buffer_regions(dn_src.0, eo_bind.0, &regions);
+                    graph.cmd_barrier_transfer_to_compute();
+                }
+
+                wave_start += wave_len;
+            }
+        } else {
+            // Fallback path for `n_tokens > D2P_MAX_N_CHUNK`, non-unit `post_scale`, or heterogeneous shapes.
+            let gate_bind = Self::ensure_buf(&mut sc.gate_buf, vk, "vk_d2p_moe_gate", inter_bytes)?;
+            let up_bind = Self::ensure_buf(&mut sc.up_buf, vk, "vk_d2p_moe_up", inter_bytes)?;
+            let inter_bind =
+                Self::ensure_buf(&mut sc.inter_buf, vk, "vk_d2p_moe_inter", inter_bytes)?;
+            let eo_stride = self.num_experts * self.hidden_dim;
+            for (eid, exp) in self.experts.iter().enumerate() {
+                Self::record_proj(
+                    vk,
+                    graph,
+                    &exp.gate,
+                    eff_x,
+                    gate_bind,
+                    n_tokens,
+                    self.inter_dim,
+                    &mut sc.post_scale_tmp,
+                )?;
+                graph.cmd_barrier_compute_rw();
+
+                Self::record_proj(
+                    vk,
+                    graph,
+                    &exp.up,
+                    eff_x,
+                    up_bind,
+                    n_tokens,
+                    self.inter_dim,
+                    &mut sc.post_scale_tmp,
+                )?;
+                graph.cmd_barrier_compute_rw();
+
+                vk.record_backbone_elem_swiglu_mul(
+                    graph,
+                    gate_bind,
+                    up_bind,
+                    None,
+                    inter_bind,
+                    n_tokens * self.inter_dim,
+                    self.inter_dim,
+                    LSI4_DTYPE_BF16,
+                    LSI4_DTYPE_BF16,
+                    0,
+                )?;
+                graph.cmd_barrier_compute_rw();
+
+                let eid_byte_off = (eid as u64) * (self.hidden_dim as u64) * 2;
+                let b_eo_eid = (
+                    eo_bind.0,
+                    eo_bind.1 + eid_byte_off,
+                    eo_bind.2.saturating_sub(eid_byte_off).max(16),
+                );
+                Self::record_proj(
+                    vk,
+                    graph,
+                    &exp.down,
+                    inter_bind,
+                    b_eo_eid,
+                    n_tokens,
+                    eo_stride,
+                    &mut sc.post_scale_tmp,
+                )?;
+                graph.cmd_barrier_compute_rw();
+            }
+
+            if let Some(bw) = b_ew {
+                let dtypes_pk = (LSI4_DTYPE_F32 as u32)
+                    | ((LSI4_DTYPE_F32 as u32) << 8)
+                    | ((LSI4_DTYPE_BF16 as u32) << 24);
+                vk.record_backbone_elem_residual_and_fusion(
+                    graph,
+                    bw,
+                    None,
+                    None,
+                    gw_bind,
+                    2,
+                    n_tokens * top_k,
+                    n_tokens,
+                    1,
+                    0,
+                    dtypes_pk,
+                    1,
+                    0,
+                    0,
+                    1.0,
+                    0.0,
+                )?;
+                graph.cmd_barrier_compute_rw();
+            } else {
+                let gw_fill_bytes = (((n_tokens as u64) * (top_k as u64) * 2) + 3) & !3;
+                graph.cmd_barrier_compute_to_transfer();
+                graph.cmd_fill_buffer_u32(
+                    gw_bind.0,
+                    gw_bind.1,
+                    gw_fill_bytes.max(4),
+                    0x3F80_3F80u32,
+                );
+                graph.cmd_barrier_transfer_to_compute();
+            }
+        }
+        }
+
+        let target_y_bf16 = y_bf16_bind.unwrap_or(b_y);
+        vk.record_moe_topk_route_combine_d2p(
+            graph,
+            None,
+            Some(gw_bind),
+            Some(eo_bind),
+            b_eids,
+            target_y_bf16,
+            n_tokens,
+            self.num_experts,
+            top_k,
+            self.hidden_dim,
+            1,
+            combine_weights_are_dense,
+        )?;
+
+        if let Some(y_bf16) = y_bf16_bind {
+            graph.cmd_barrier_compute_rw();
+            let dtypes_pk = (LSI4_DTYPE_BF16 as u32)
+                | ((LSI4_DTYPE_F32 as u32) << 8)
+                | ((out_d as u32) << 24);
+            vk.record_backbone_elem_residual_and_fusion(
+                graph,
+                y_bf16,
+                None,
+                None,
+                b_y,
+                2,
+                n_tokens * self.hidden_dim,
+                0,
+                1,
+                0,
+                dtypes_pk,
+                1,
+                0,
+                0,
+                1.0,
+                0.0,
+            )?;
+        }
+        Ok(())
+    }
+}
+
 /// Pre-bound device-resident 4-launch Vulkan `MoE` `SwiGLU` plan (`gate + up + SwiGLU + down +
 /// combine`), supporting `2D` per-expert, `shared_expert`, fused `3D` `gate_up_proj` (`0` duplicate
 /// VRAM uploads), and separate `3D` experts across both `Profile_Full` (BDA) and `Profile_Core13` (slab).
@@ -425,8 +3064,9 @@ impl VulkanMoeGroupedPlan {
 pub(super) struct VulkanMoeExpertsPlan {
     pub(super) exec_ring: Mutex<VulkanCommandGraphRing>,
     pub(super) captured_nodes: Mutex<Vec<Arc<VulkanCapturedHostNode>>>,
-    pub(super) scratch: Mutex<VulkanMoeScratch>,
-    pub(super) expert_table_buf: VulkanDeviceBuffer,
+    pub(super) scratch: Option<Mutex<VulkanMoeScratch>>,
+    pub(super) expert_table_buf: Option<VulkanDeviceBuffer>,
+    pub(super) d2p_plan: Option<VulkanD2pMoeExpertsPlan>,
     pub(super) slab_buf: Option<VulkanDeviceBuffer>,
     pub(super) gu_h64_cfg: Option<VulkanMoeH64Cfg>,
     pub(super) down_h64_cfg: Option<VulkanMoeH64Cfg>,
@@ -463,6 +3103,11 @@ impl VulkanMoeExpertsPlan {
         top_k: u32,
         torch_stage_rne: bool,
     ) -> Result<(), String> {
+        if let Some(ref d2p) = self.d2p_plan {
+            return d2p.record_into_graph(
+                vk, graph, b_x, b_eids, b_ew, b_y, act_d, out_d, n_tokens, top_k,
+            );
+        }
         let total_routes = (n_tokens as usize) * (top_k as usize);
         let stage_flag = if torch_stage_rne {
             VK_MOE_DTYPE_TORCH_STAGE_RNE
@@ -478,7 +3123,12 @@ impl VulkanMoeExpertsPlan {
         let out_dtype_flags = (out_d as u32) | stage_flag | n1_flag;
         let use_n1 = n_tokens <= 4;
         let down_scale_bits = self.down_input_scale_inv.to_bits();
-        let mut sc = self.scratch.lock().unwrap();
+        let mut sc = self
+            .scratch
+            .as_ref()
+            .ok_or_else(|| "missing legacy VulkanMoeScratch".to_string())?
+            .lock()
+            .unwrap();
         sc.ensure_capacity(
             vk,
             self.num_experts as usize,
@@ -513,6 +3163,10 @@ impl VulkanMoeExpertsPlan {
                 cfg.transform_kind,
             )
         });
+        let expert_table_buf = self
+            .expert_table_buf
+            .as_ref()
+            .ok_or_else(|| "missing expert_table_buf".to_string())?;
         vk.record_moe_4launch_pipeline_ex(
             graph,
             self.gu_family,
@@ -520,7 +3174,7 @@ impl VulkanMoeExpertsPlan {
             use_n1,
             self.gu_uni_fast,
             self.down_uni_fast,
-            VulkanBackend::buf_binding(&self.expert_table_buf),
+            VulkanBackend::buf_binding(expert_table_buf),
             self.slab_buf.as_ref().map(VulkanBackend::buf_binding),
             b_eids,
             b_ew,
@@ -762,7 +3416,10 @@ impl Lsi4MoeExpertsPlan {
             .vk_plan
             .as_ref()
             .ok_or_else(|| "no VulkanMoeExpertsPlan bound".to_string())?;
-        let sc = vkp.scratch.lock().unwrap();
+        let Some(ref sc_lock) = vkp.scratch else {
+            return Ok([0u32; 4]);
+        };
+        let sc = sc_lock.lock().unwrap();
         let mut out = [0u32; 4];
         vk.readback_into(&sc.counters, &mut out)?;
         Ok(out)
@@ -5699,6 +8356,85 @@ pub(crate) fn select_raw_vulkan_moe_family(
     }
 }
 
+/// Return `true` iff `(subfmt, va_slices)` is natively decoded by `moe_bf16_fast_coop.comp`
+/// (`subfmt 0, 21, 22`, or `16` with `va_slices == 6`; never `subfmt 26..=31`).
+///
+/// Used by: `select_v3_vulkan_moe_family` and `moe_executor` unit tests.
+/// Calls: None.
+#[inline]
+fn is_vulkan_moe_bf16_fast_subfmt_ok(subfmt: u8, va_slices: u8) -> bool {
+    matches!(subfmt, 0 | 21 | 22) || (subfmt == 16 && va_slices == 6)
+}
+
+/// Select the canonical `VulkanMoeFamily` for a parsed compressed `MoE` projection, routing exact
+/// non-rotated `BF16` tiles (`subfmt 0, 16 (va_slices == 6), 21, 22`, `!any_h64`, and exact `BF16`
+/// inline outliers when `eff_is_strict`) onto `VulkanMoeFamily::Bf16Fast` (`moe_bf16_fast_coop.comp`,
+/// matching native raw `BF16` `MoE` and `plan_binder.rs` `allow_bf16_strict_fast`), while routing
+/// `subfmt 26..=31`, `any_h64`, or non-`BF16` outliers cleanly to `VulkanMoeFamily::StrictI64`.
+///
+/// Used by: `Lsi4Runtime::bind_vulkan_moe_proj_template` and `moe_executor` unit tests.
+/// Calls: `RuntimeIntPrecisionTier::select`, `is_vulkan_moe_bf16_fast_subfmt_ok`.
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn select_v3_vulkan_moe_family(
+    d: u8,
+    eff_is_strict: bool,
+    allow_bf16_strict_fast: bool,
+    has_block64_a: bool,
+    has_plane_b: bool,
+    any_h64: bool,
+    has_h64_csr: bool,
+    all_bf16_fast: bool,
+    parsed_swiz: &[(
+        crate::common::gpu_abi_layout::V3PlaneEntry,
+        crate::common::gpu_abi_layout::SwizzledTilePlaneHeader,
+    )],
+    all_fp16_fast: bool,
+    all_swiz_int_unpack: bool,
+) -> VulkanMoeFamily {
+    let uses_u128_tier = matches!(d, LSI4_DTYPE_F32 | LSI4_DTYPE_F64)
+        || crate::common::gpu_abi_layout::RuntimeIntPrecisionTier::select(d, d).uses_bfp24();
+    if uses_u128_tier {
+        if d == LSI4_DTYPE_F64 || has_block64_a || has_plane_b || any_h64 || has_h64_csr {
+            VulkanMoeFamily::StrictU128
+        } else {
+            VulkanMoeFamily::Fp32U128
+        }
+    } else if has_block64_a || has_plane_b || has_h64_csr {
+        VulkanMoeFamily::StrictI64
+    } else if all_bf16_fast
+        && !any_h64
+        && (!eff_is_strict || allow_bf16_strict_fast)
+        && !parsed_swiz.is_empty()
+        && parsed_swiz
+            .iter()
+            .all(|&(_, shdr)| is_vulkan_moe_bf16_fast_subfmt_ok(shdr.subfmt, shdr.va_slices))
+    {
+        VulkanMoeFamily::Bf16Fast
+    } else if eff_is_strict && (matches!(d, LSI4_DTYPE_BF16 | LSI4_DTYPE_F16) || any_h64) {
+        VulkanMoeFamily::StrictI64
+    } else if all_fp16_fast {
+        VulkanMoeFamily::Fp16Fast
+    } else if all_swiz_int_unpack {
+        VulkanMoeFamily::IntQuant
+    } else {
+        VulkanMoeFamily::StrictI64
+    }
+}
+
+/// Return `true` when `VK_MOE_AUX_STRICT` should be set on a compressed `VulkanMoeProjDesc`.
+///
+/// `VulkanMoeFamily::Bf16Fast` (`moe_bf16_fast_coop.comp`) must keep `VK_MOE_AUX_STRICT == 0` so
+/// `proj_tile_has_pre_csr` patches `BF16` sparse outliers inline into the `[16 x 64]` weight tile
+/// before the hardware `BF16` dot product (`0` zero-holes + post-dot residual merge).
+///
+/// Used by: `Lsi4Runtime::bind_vulkan_moe_proj_template` and `moe_executor` unit tests.
+/// Calls: None.
+#[inline]
+fn should_set_vulkan_moe_strict_aux_flag(eff_is_strict: bool, fam: VulkanMoeFamily) -> bool {
+    eff_is_strict && !matches!(fam, VulkanMoeFamily::Bf16Fast)
+}
+
 type VulkanMoeBoundProjTemplate = (
     VulkanMoeProjDesc,
     VulkanMoeFamily,
@@ -5926,34 +8662,23 @@ impl Lsi4Runtime {
             ((0, 0), 0)
         };
 
-        let uses_u128_tier = matches!(d, LSI4_DTYPE_F32 | LSI4_DTYPE_F64)
-            || crate::common::gpu_abi_layout::RuntimeIntPrecisionTier::select(d, d).uses_bfp24();
-        let fam = if uses_u128_tier {
-            if d == LSI4_DTYPE_F64
-                || parsed.has_block64_a
-                || parsed.has_plane_b
-                || parsed.any_h64
-                || parsed.has_h64_csr
-            {
-                VulkanMoeFamily::StrictU128
-            } else {
-                VulkanMoeFamily::Fp32U128
-            }
-        } else if parsed.has_block64_a || parsed.has_plane_b || parsed.has_h64_csr {
-            VulkanMoeFamily::StrictI64
-        } else if eff_is_strict
-            && (matches!(d, LSI4_DTYPE_BF16 | LSI4_DTYPE_F16) || parsed.any_h64)
-        {
-            VulkanMoeFamily::StrictI64
-        } else if parsed.all_bf16_fast {
-            VulkanMoeFamily::Bf16Fast
-        } else if parsed.all_fp16_fast {
-            VulkanMoeFamily::Fp16Fast
-        } else if parsed.all_swiz_int_unpack {
-            VulkanMoeFamily::IntQuant
-        } else {
-            VulkanMoeFamily::StrictI64
-        };
+        let allow_bf16_strict_fast = parsed.csr_outliers.iter().all(|&(_, _, v)| {
+            let vb = v.to_bits();
+            (vb & 0xFFFF) == 0 && ((vb >> 23) & 0xFF) <= 246
+        });
+        let fam = select_v3_vulkan_moe_family(
+            d,
+            eff_is_strict,
+            allow_bf16_strict_fast,
+            parsed.has_block64_a,
+            parsed.has_plane_b,
+            parsed.any_h64,
+            parsed.has_h64_csr,
+            parsed.all_bf16_fast,
+            &parsed.parsed_swiz,
+            parsed.all_fp16_fast,
+            parsed.all_swiz_int_unpack,
+        );
 
         let mut aux_flags = 0u32;
         if tdir_ref != (0, 0) {
@@ -5974,7 +8699,7 @@ impl Lsi4Runtime {
         if bias_ref != (0, 0) && bias_dt != 0 {
             aux_flags |= VK_MOE_AUX_BIAS;
         }
-        if eff_is_strict {
+        if should_set_vulkan_moe_strict_aux_flag(eff_is_strict, fam) {
             aux_flags |= VK_MOE_AUX_STRICT;
         }
 
@@ -6104,6 +8829,657 @@ impl Lsi4Runtime {
         }))
     }
 
+    /// Extract `slices.len()` row ranges `[(row_start, slice_m)]` from a `BF16` `subfmt 32` or
+    /// `BF16` `Passthrough` projection into clean-room `D2pMoeProjWeight` handles.
+    fn extract_d2p_moe_proj_slices(
+        &self,
+        vk: &VulkanBackend,
+        inp: Lsi4MoeProjInput<'_>,
+        total_rows: usize,
+        k_cols: usize,
+        slices: &[(usize, usize)],
+    ) -> Result<Option<(Vec<D2pMoeProjWeight>, usize)>, String> {
+        if inp.desc.native_dtype != LSI4_DTYPE_BF16
+            || total_rows == 0
+            || k_cols == 0
+            || inp.planes_ptr.is_null()
+            || inp.planes_len == 0
+            || slices.is_empty()
+        {
+            return Ok(None);
+        }
+        let mut flat_desc = *inp.desc;
+        flat_desc.num_experts = 1;
+        flat_desc.m_rows = total_rows as u32;
+        flat_desc.k_cols = k_cols as u32;
+
+        let hip_ref = self.hip.as_ref();
+        let aux = self.resolve_aux_bundle(&flat_desc, inp.aux, inp.mem_flags, ptr::null_mut())?;
+        if aux.gptq_k_major || !aux.scale_ptr.is_null() || !aux.qzeros_ptr.is_null() {
+            return Ok(None);
+        }
+        let post_scale = aux.tensor_scale_s2 * aux.post_scale_f32;
+        let planes_loc =
+            classify_ptr_safe_with_vk(inp.planes_ptr, inp.mem_flags, hip_ref, Some(vk));
+
+        let mut bias_full: Option<(Vec<u8>, u8)> = None;
+        if !aux.bias_ptr.is_null() && aux.bias_dtype != 0 {
+            let need = dtype_byte_len(aux.bias_dtype, total_rows);
+            let bytes = read_ptr_to_host_with_vk(
+                aux.bias_ptr,
+                aux.bias_len_bytes.min(need).max(need),
+                aux.bias_loc,
+                hip_ref,
+                Some(vk),
+                ptr::null_mut(),
+            )?;
+            bias_full = Some((bytes.into_owned(), aux.bias_dtype));
+        }
+
+        let slice_bias = |bias_opt: &Option<(Vec<u8>, u8)>,
+                          row_start: usize,
+                          slice_m: usize|
+         -> Result<(Option<Arc<VulkanDeviceBuffer>>, u8), String> {
+            let Some((ref bytes, dt)) = *bias_opt else {
+                return Ok((None, 0));
+            };
+            let eb = dtype_byte_len(dt, 1);
+            let s = row_start.saturating_mul(eb);
+            let e = (row_start + slice_m).saturating_mul(eb);
+            if e > bytes.len() {
+                return Ok((None, 0));
+            }
+            let buf = vk.create_ro_bytes_padded("vk_d2p_moe_bias", &bytes[s..e])?;
+            Ok((Some(Arc::new(buf)), dt))
+        };
+
+        // 1. Direct T7 BF16 Passthrough (`ENC_PASSTHROUGH`), skipping `DESC_FLAG_STRICT` so
+        //    explicitly strict raw-BF16 plans keep legacy `StrictI64` (`torch_stage_rne` honored).
+        if (inp.desc.flags & DESC_FLAG_STRICT) == 0 {
+            if let Some((raw_ptr, raw_len, raw_loc)) = self.try_unwrap_direct_passthrough(
+                &flat_desc,
+                inp.planes_ptr,
+                inp.planes_len,
+                planes_loc,
+                aux.gptq_k_major,
+                hip_ref,
+                ptr::null_mut(),
+            )? {
+                let (backing_buf, backing_dma, raw_bind) = match raw_loc {
+                    PtrLocation::HipDevice(dp) => {
+                        let dma = vk.import_hip_device_ptr_fresh(dp, raw_len)?;
+                        let bind = VulkanBackend::dmabuf_binding(&dma);
+                        (None, Some(dma), bind)
+                    }
+                    PtrLocation::Host => {
+                        let s = unsafe { std::slice::from_raw_parts(raw_ptr as *const u8, raw_len) };
+                        let buf = Arc::new(vk.create_ro_bytes_padded("vk_d2p_moe_raw", s)?);
+                        let bind = VulkanBackend::buf_binding(&buf);
+                        (Some(buf), None, bind)
+                    }
+                    PtrLocation::Null => return Ok(None),
+                };
+                let mut out = Vec::with_capacity(slices.len());
+                for &(row_start, slice_m) in slices {
+                    let (bias_buf, bias_dtype) = slice_bias(&bias_full, row_start, slice_m)?;
+                    out.push(D2pMoeProjWeight::Bf16Passthrough {
+                        _backing_buf: backing_buf.clone(),
+                        _backing_dma: backing_dma.clone(),
+                        raw_bind,
+                        lhs_offset_elems: (row_start * k_cols) as u32,
+                        bias_buf,
+                        bias_dtype,
+                        m: slice_m as u32,
+                        k: k_cols as u32,
+                        post_scale,
+                    });
+                }
+                return Ok(Some((out, 1)));
+            }
+        }
+
+        // 2. Uniform `TILE_SUBFMT_BF16_D2P_PM4` (`subfmt 32`).
+        let expected_raw = dtype_byte_len(LSI4_DTYPE_BF16, total_rows * k_cols);
+        let mut planes_dmabuf: Option<Arc<VulkanImportedDmabuf>> = None;
+        let mut host_slice_opt: Option<&[u8]> = None;
+        let (hdr, entries): (V3PayloadHeader, Vec<V3PlaneEntry>) = match planes_loc {
+            PtrLocation::Host => {
+                let s =
+                    unsafe { std::slice::from_raw_parts(inp.planes_ptr as *const u8, inp.planes_len) };
+                if crate::common::gpu_abi_layout::is_raw_passthrough_payload_bytes(
+                    &flat_desc,
+                    s,
+                    expected_raw,
+                ) {
+                    return Ok(None);
+                }
+                let Ok((h, es)) = parse_v3_payload_directory_slice(s) else {
+                    return Ok(None);
+                };
+                host_slice_opt = Some(s);
+                (h, es.to_vec())
+            }
+            PtrLocation::HipDevice(dp) => {
+                let dma = vk.import_hip_device_ptr_fresh(dp, inp.planes_len)?;
+                let Some((h, es)) =
+                    Self::read_v3_directory_from_dmabuf(vk, &dma, inp.planes_len)?
+                else {
+                    return Ok(None);
+                };
+                if inp.planes_len == expected_raw
+                    && ((flat_desc.flags & DESC_FLAG_IS_PASSTHROUGH) != 0
+                        || (h.num_planes == 0 && ((flat_desc.tier_mask & 1) == 0 || expected_raw > 8))
+                        || (h.num_planes > 0 && !matches!(h.block_size, 16 | 64)))
+                {
+                    return Ok(None);
+                }
+                planes_dmabuf = Some(dma);
+                (h, es)
+            }
+            PtrLocation::Null => return Ok(None),
+        };
+
+        if hdr.block_size != 64 {
+            return Ok(None);
+        }
+        let mut swiz_entries: Vec<V3PlaneEntry> = Vec::new();
+        let mut bias_entry: Option<V3PlaneEntry> = None;
+        for &e in &entries {
+            if e.tier_id == PLANE_TIER_BIAS {
+                bias_entry = Some(e);
+                continue;
+            }
+            if e.tier_id == crate::common::gpu_abi_layout::PLANE_ID_GPU_EXEC_META
+                || e.tier_id == PLANE_TIER_ROW_ENVELOPE
+                || e.tier_id == crate::common::gpu_abi_layout::PLANE_TIER_W_SUM
+                || (e.plane_flags & PLANE_FLAG_SIDEBAND) != 0
+            {
+                continue;
+            }
+            if (e.plane_flags & PLANE_FLAG_PLANE_B) != 0
+                || (e.plane_flags & PLANE_FLAG_CSR_PATCH) != 0
+                || (e.plane_flags & PLANE_FLAG_H64) != 0
+                || (e.plane_flags & PLANE_FLAG_SWIZZLED_EV_OD) == 0
+            {
+                return Ok(None);
+            }
+            swiz_entries.push(e);
+        }
+        if swiz_entries.len() != 1 {
+            return Ok(None);
+        }
+        let e0 = swiz_entries[0];
+        if (e0.offset_u32 as usize).saturating_add(e0.byte_len_u32 as usize) > inp.planes_len
+            || (e0.byte_len_u32 as usize) < 32
+        {
+            return Ok(None);
+        }
+        let read_slice_bytes = |off: usize, len: usize| -> Result<Vec<u8>, String> {
+            let end = off
+                .checked_add(len)
+                .ok_or_else(|| "d2p moe slice offset overflow".to_string())?;
+            if end > inp.planes_len {
+                return Err("d2p moe slice out of bounds".to_string());
+            }
+            if let Some(ref dma) = planes_dmabuf {
+                let mut out = vec![0u8; len];
+                vk.read_dmabuf_slice(dma, off, &mut out)?;
+                Ok(out)
+            } else {
+                Ok(host_slice_opt.unwrap()[off..end].to_vec())
+            }
+        };
+        let shdr_bytes = read_slice_bytes(e0.offset_u32 as usize, 32)?;
+        let s0: SwizzledTilePlaneHeader = bytemuck::pod_read_unaligned(&shdr_bytes[..32]);
+        let mask = self.effective_mask_for_desc(&flat_desc);
+        if s0.magic != V3_TILE_PLANE_MAGIC
+            || !is_valid_d2p_sub32_header(&e0, &s0, total_rows, k_cols)
+            || !swizzled_subfmt_allowed_under_mask(s0.subfmt, e0.elem_dtype, mask)
+        {
+            return Ok(None);
+        }
+
+        if bias_full.is_none() {
+            if let Some(be) = bias_entry {
+                let blen = be.byte_len_u32 as usize;
+                if blen >= dtype_byte_len(be.elem_dtype, total_rows) {
+                    bias_full = Some((read_slice_bytes(be.offset_u32 as usize, blen)?, be.elem_dtype));
+                }
+            }
+        }
+
+        // Fast zero-reencode path for single `[M, K]` plane (`2D` per-expert).
+        if slices.len() == 1 && slices[0] == (0, total_rows) {
+            let backing_buf = host_slice_opt
+                .map(|hs| vk.create_ro_bytes_padded("vk_d2p_moe_planes", hs))
+                .transpose()?
+                .map(Arc::new);
+            let sub32 = bind_d2p_sub32_buffers(
+                vk,
+                backing_buf.as_deref(),
+                planes_dmabuf.as_ref(),
+                host_slice_opt,
+                &e0,
+                &s0,
+            )?;
+            let (bias_buf, bias_dtype) = slice_bias(&bias_full, 0, total_rows)?;
+            return Ok(Some((
+                vec![D2pMoeProjWeight::Sub32 {
+                    _backing_buf: backing_buf,
+                    _backing_dma: planes_dmabuf,
+                    sub32,
+                    bias_buf,
+                    bias_dtype,
+                    m: total_rows as u32,
+                    k: k_cols as u32,
+                    post_scale,
+                }],
+                1,
+            )));
+        }
+
+        let all_tile_aligned = slices.iter().all(|&(rs, sm)| (rs % 16) == 0 && (sm % 16) == 0);
+        if all_tile_aligned {
+            let bpr = k_cols.div_ceil(64);
+            let num_chunks_64k = k_cols.div_ceil(65_536).max(1);
+            let m_pad16_total = total_rows.div_ceil(16) * 16;
+            let plane_off = e0.offset_u32 as usize;
+            let tiles_abs_off = plane_off + (s0.va_offset as usize);
+            let tiles_raw_len = (s0.aux_offset - s0.va_offset) as usize;
+            let ro_abs_off = plane_off + (s0.aux_offset as usize);
+            let ro_raw_len = (s0.scale_offset - s0.aux_offset) as usize;
+            let csr_abs_off = plane_off + (s0.scale_offset as usize);
+            let csr_raw_len = (e0.byte_len_u32 - s0.scale_offset) as usize;
+
+            let ro_bytes = read_slice_bytes(ro_abs_off, ro_raw_len)?;
+            let csr_bytes = if csr_raw_len > 0 {
+                read_slice_bytes(csr_abs_off, csr_raw_len)?
+            } else {
+                Vec::new()
+            };
+            let row_offs_u32: &[u32] =
+                bytemuck::cast_slice(&ro_bytes[..(num_chunks_64k * m_pad16_total + 1) * 4]);
+            let row_csr_u32: &[u32] = bytemuck::cast_slice(&csr_bytes[..(csr_bytes.len() & !3)]);
+
+            let (shared_tiles_buf, shared_tiles_dma, tiles_base_rel) =
+                if let Some(hs) = host_slice_opt {
+                    let tb = vk.create_ro_bytes_padded(
+                        "vk_d2p_moe_shared_tiles",
+                        &hs[tiles_abs_off..tiles_abs_off + tiles_raw_len],
+                    )?;
+                    (Some(Arc::new(tb)), None, 0u64)
+                } else {
+                    (None, planes_dmabuf.clone(), tiles_abs_off as u64)
+                };
+            let base_off = shared_tiles_dma
+                .as_ref()
+                .map(|d| d.byte_offset())
+                .unwrap_or(0);
+            let align = vk.caps().min_storage_buffer_offset_alignment.max(4);
+            let src_raw_buf = shared_tiles_buf
+                .as_deref()
+                .map(|b| b.raw_buffer())
+                .or_else(|| shared_tiles_dma.as_ref().map(|d| d.raw_buffer()))
+                .unwrap();
+
+            let mut out = Vec::with_capacity(slices.len());
+            for &(row_start, slice_m) in slices {
+                let tile_m0 = row_start / 16;
+                let tile_m1 = (row_start + slice_m) / 16;
+                let t_off = tile_m0 * bpr * D2P_PM4_TILE_BYTES;
+                let t_len = (tile_m1 - tile_m0) * bpr * D2P_PM4_TILE_BYTES;
+                let rel = tiles_base_rel + (t_off as u64);
+                let (t_slice, t_rel, t_backing_buf, t_backing_dma) =
+                    if ((base_off + rel) % align) == 0 {
+                        (
+                            None,
+                            rel,
+                            shared_tiles_buf.clone(),
+                            shared_tiles_dma.clone(),
+                        )
+                    } else if let Some(hs) = host_slice_opt {
+                        let s = tiles_abs_off + t_off;
+                        let tb = vk.create_ro_bytes_padded(
+                            "vk_d2p_moe_exp_tiles",
+                            &hs[s..s + t_len],
+                        )?;
+                        (Some(tb), 0, None, None)
+                    } else {
+                        let dst = vk.create_rw_zero_buf("vk_d2p_moe_exp_tiles", t_len.max(16))?;
+                        if t_len > 0 {
+                            let mut g = vk.create_reusable_graph()?;
+                            g.begin(false)?;
+                            g.cmd_copy_buffer(src_raw_buf, dst.raw_buffer(), rel, 0, t_len as u64);
+                            g.cmd_barrier_transfer_to_compute();
+                            g.end()?;
+                            let _ = vk.submit_graph_and_wait(&g)?;
+                        }
+                        (Some(dst), 0, None, None)
+                    };
+
+                let mut exp_ro = Vec::with_capacity(num_chunks_64k * slice_m + 1);
+                let mut exp_csr = Vec::new();
+                for ch in 0..num_chunks_64k {
+                    for r_loc in 0..slice_m {
+                        let r_glob = row_start + r_loc;
+                        let idx = ch * m_pad16_total + r_glob;
+                        let cs = row_offs_u32[idx] as usize;
+                        let ce = row_offs_u32[idx + 1] as usize;
+                        exp_ro.push(exp_csr.len() as u32);
+                        exp_csr.extend_from_slice(&row_csr_u32[cs..ce]);
+                    }
+                }
+                exp_ro.push(exp_csr.len() as u32);
+                let ro_buf = vk.create_ro_bytes_padded(
+                    "vk_d2p_moe_exp_ro",
+                    bytemuck::cast_slice(&exp_ro),
+                )?;
+                let csr_len = (exp_csr.len() * 4).max(16) as u64;
+                let csr_buf = if exp_csr.is_empty() {
+                    vk.create_rw_zero_buf("vk_d2p_moe_exp_csr", 16)?
+                } else {
+                    vk.create_ro_bytes_padded(
+                        "vk_d2p_moe_exp_csr",
+                        bytemuck::cast_slice(&exp_csr),
+                    )?
+                };
+                let sub32 = D2pSub32Buffers {
+                    tiles_slice: t_slice,
+                    row_offs_slice: Some(ro_buf),
+                    row_csr_slice: Some(csr_buf),
+                    tiles_rel: t_rel,
+                    tiles_len: (t_len as u64).max(16),
+                    row_offs_rel: 0,
+                    row_offs_len: ((exp_ro.len() * 4) as u64).max(16),
+                    row_csr_rel: 0,
+                    row_csr_len: csr_len,
+                };
+                let (bias_buf, bias_dtype) = slice_bias(&bias_full, row_start, slice_m)?;
+                out.push(D2pMoeProjWeight::Sub32 {
+                    _backing_buf: t_backing_buf,
+                    _backing_dma: t_backing_dma,
+                    sub32,
+                    bias_buf,
+                    bias_dtype,
+                    m: slice_m as u32,
+                    k: k_cols as u32,
+                    post_scale,
+                });
+            }
+            return Ok(Some((out, 1)));
+        }
+
+        // Non-16-aligned 3D stacked fallback (e.g. odd `inter_dim` on `is_fused_gate_up`):
+        // decode once bit-exact via `decode_swizzled_tile_plane_blocks` and re-encode each slice
+        // losslessly via `encode_matrix_bf16_d2p_pm4`.
+        let pslice = read_slice_bytes(e0.offset_u32 as usize, e0.byte_len_u32 as usize)?;
+        let bpr = k_cols.div_ceil(64);
+        let mut raw_bytes = vec![0u8; total_rows * k_cols * 2];
+        let _ = decode_swizzled_tile_plane_blocks(
+            &pslice,
+            &e0,
+            DtypeCode::BF16,
+            DtypeCode::BF16,
+            false,
+            total_rows.div_ceil(16) * 16 * bpr,
+            &mut [],
+            &mut [],
+            &mut [],
+            &mut [],
+            &mut raw_bytes,
+        )?;
+        let mut out = Vec::with_capacity(slices.len());
+        for &(row_start, slice_m) in slices {
+            let s_b = row_start * k_cols * 2;
+            let e_b = (row_start + slice_m) * k_cols * 2;
+            let (pdata, _, _) =
+                encode_matrix_bf16_d2p_pm4(&raw_bytes[s_b..e_b], slice_m, k_cols, false, false);
+            let s_e = parse_swizzled_tile_plane_header(&pdata)?;
+            let e_e = V3PlaneEntry {
+                tier_id: 4,
+                plane_flags: PLANE_FLAG_SWIZZLED_EV_OD,
+                elem_dtype: DtypeCode::I8 as u8,
+                encoding: crate::common::gpu_abi_layout::ENC_SWIZZLED_INT8,
+                offset_u32: 0,
+                byte_len_u32: pdata.len() as u32,
+                elem_count: (slice_m * k_cols) as u32,
+            };
+            let backing = Arc::new(vk.create_ro_bytes_padded("vk_d2p_moe_reenc", &pdata)?);
+            let sub32 = bind_d2p_sub32_buffers(
+                vk,
+                Some(&backing),
+                None,
+                Some(&pdata),
+                &e_e,
+                &s_e,
+            )?;
+            let (bias_buf, bias_dtype) = slice_bias(&bias_full, row_start, slice_m)?;
+            out.push(D2pMoeProjWeight::Sub32 {
+                _backing_buf: Some(backing),
+                _backing_dma: None,
+                sub32,
+                bias_buf,
+                bias_dtype,
+                m: slice_m as u32,
+                k: k_cols as u32,
+                post_scale,
+            });
+        }
+        Ok(Some((out, 1)))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_build_vulkan_d2p_moe_experts_plan_stacked(
+        &self,
+        vk: &VulkanBackend,
+        gate: Lsi4MoeProjInput<'_>,
+        up: Lsi4MoeProjInput<'_>,
+        down: Lsi4MoeProjInput<'_>,
+        is_fused_gate_up: bool,
+        num_experts: usize,
+        inter_dim: usize,
+        hidden_dim: usize,
+    ) -> Result<Option<VulkanMoeExpertsPlan>, String> {
+        if gate.desc.native_dtype != LSI4_DTYPE_BF16
+            || up.desc.native_dtype != LSI4_DTYPE_BF16
+            || down.desc.native_dtype != LSI4_DTYPE_BF16
+            || !vk.has_v03_linear_shaders()
+        {
+            return Ok(None);
+        }
+        let mut unique_uploads = 0usize;
+        let (gates_vec, ups_vec) = if is_fused_gate_up {
+            let mut gu_slices = Vec::with_capacity(num_experts * 2);
+            for eid in 0..num_experts {
+                gu_slices.push((eid * 2 * inter_dim, inter_dim));
+                gu_slices.push((eid * 2 * inter_dim + inter_dim, inter_dim));
+            }
+            let Some((both, ups)) = self.extract_d2p_moe_proj_slices(
+                vk,
+                gate,
+                num_experts * 2 * inter_dim,
+                hidden_dim,
+                &gu_slices,
+            )?
+            else {
+                return Ok(None);
+            };
+            unique_uploads += ups;
+            let mut gs = Vec::with_capacity(num_experts);
+            let mut us = Vec::with_capacity(num_experts);
+            let mut it = both.into_iter();
+            while let (Some(g), Some(u)) = (it.next(), it.next()) {
+                gs.push(g);
+                us.push(u);
+            }
+            (gs, us)
+        } else {
+            let sep_slices: Vec<(usize, usize)> =
+                (0..num_experts).map(|eid| (eid * inter_dim, inter_dim)).collect();
+            let Some((gs, g_ups)) = self.extract_d2p_moe_proj_slices(
+                vk,
+                gate,
+                num_experts * inter_dim,
+                hidden_dim,
+                &sep_slices,
+            )?
+            else {
+                return Ok(None);
+            };
+            let Some((us, u_ups)) = self.extract_d2p_moe_proj_slices(
+                vk,
+                up,
+                num_experts * inter_dim,
+                hidden_dim,
+                &sep_slices,
+            )?
+            else {
+                return Ok(None);
+            };
+            unique_uploads += g_ups + u_ups;
+            (gs, us)
+        };
+
+        let down_slices: Vec<(usize, usize)> = (0..num_experts)
+            .map(|eid| (eid * hidden_dim, hidden_dim))
+            .collect();
+        let Some((downs_vec, d_ups)) = self.extract_d2p_moe_proj_slices(
+            vk,
+            down,
+            num_experts * hidden_dim,
+            inter_dim,
+            &down_slices,
+        )?
+        else {
+            return Ok(None);
+        };
+        unique_uploads += d_ups;
+
+        let mut entries = Vec::with_capacity(num_experts);
+        for ((g, u), d) in gates_vec
+            .into_iter()
+            .zip(ups_vec.into_iter())
+            .zip(downs_vec.into_iter())
+        {
+            entries.push(D2pMoeExpertEntry {
+                gate: g,
+                up: u,
+                down: d,
+            });
+        }
+        let exec_ring = vk.create_command_graph_ring(8)?;
+        Ok(Some(VulkanMoeExpertsPlan {
+            exec_ring: Mutex::new(exec_ring),
+            captured_nodes: Mutex::new(Vec::new()),
+            scratch: None,
+            expert_table_buf: None,
+            d2p_plan: Some(VulkanD2pMoeExpertsPlan::new_with_preinit(
+                vk,
+                entries,
+                num_experts as u32,
+                inter_dim as u32,
+                hidden_dim as u32,
+            )?),
+            slab_buf: None,
+            gu_h64_cfg: None,
+            down_h64_cfg: None,
+            gu_family: VulkanMoeFamily::Bf16Fast,
+            down_family: VulkanMoeFamily::Bf16Fast,
+            gu_uni_fast: false,
+            down_uni_fast: false,
+            num_experts: num_experts as u32,
+            inter_dim: inter_dim as u32,
+            hidden_dim: hidden_dim as u32,
+            down_input_scale_inv: 1.0,
+            unique_plane_uploads: unique_uploads,
+            _owned_bufs: Vec::new(),
+            _owned_dmabufs: Vec::new(),
+            _dmabuf_cache_guard: ClearDmabufCacheOnDrop(vk.dmabuf_cache_arc()),
+        }))
+    }
+
+    fn try_build_vulkan_d2p_moe_experts_plan_per_expert(
+        &self,
+        vk: &VulkanBackend,
+        experts: &[Lsi4MoeExpertTriplet<'_>],
+        inter_dim: usize,
+        hidden_dim: usize,
+    ) -> Result<Option<VulkanMoeExpertsPlan>, String> {
+        if experts.is_empty() || !vk.has_v03_linear_shaders() {
+            return Ok(None);
+        }
+        let num_experts = experts.len();
+        let mut entries = Vec::with_capacity(num_experts);
+        let mut unique_uploads = 0usize;
+        for e in experts {
+            let Some((mut g_vec, g_ups)) = self.extract_d2p_moe_proj_slices(
+                vk,
+                e.gate,
+                inter_dim,
+                hidden_dim,
+                &[(0, inter_dim)],
+            )?
+            else {
+                return Ok(None);
+            };
+            let Some((mut u_vec, u_ups)) = self.extract_d2p_moe_proj_slices(
+                vk,
+                e.up,
+                inter_dim,
+                hidden_dim,
+                &[(0, inter_dim)],
+            )?
+            else {
+                return Ok(None);
+            };
+            let Some((mut d_vec, d_ups)) = self.extract_d2p_moe_proj_slices(
+                vk,
+                e.down,
+                hidden_dim,
+                inter_dim,
+                &[(0, hidden_dim)],
+            )?
+            else {
+                return Ok(None);
+            };
+            unique_uploads += g_ups + u_ups + d_ups;
+            entries.push(D2pMoeExpertEntry {
+                gate: g_vec.pop().unwrap(),
+                up: u_vec.pop().unwrap(),
+                down: d_vec.pop().unwrap(),
+            });
+        }
+        let exec_ring = vk.create_command_graph_ring(8)?;
+        Ok(Some(VulkanMoeExpertsPlan {
+            exec_ring: Mutex::new(exec_ring),
+            captured_nodes: Mutex::new(Vec::new()),
+            scratch: None,
+            expert_table_buf: None,
+            d2p_plan: Some(VulkanD2pMoeExpertsPlan::new_with_preinit(
+                vk,
+                entries,
+                num_experts as u32,
+                inter_dim as u32,
+                hidden_dim as u32,
+            )?),
+            slab_buf: None,
+            gu_h64_cfg: None,
+            down_h64_cfg: None,
+            gu_family: VulkanMoeFamily::Bf16Fast,
+            down_family: VulkanMoeFamily::Bf16Fast,
+            gu_uni_fast: false,
+            down_uni_fast: false,
+            num_experts: num_experts as u32,
+            inter_dim: inter_dim as u32,
+            hidden_dim: hidden_dim as u32,
+            down_input_scale_inv: 1.0,
+            unique_plane_uploads: unique_uploads,
+            _owned_bufs: Vec::new(),
+            _owned_dmabufs: Vec::new(),
+            _dmabuf_cache_guard: ClearDmabufCacheOnDrop(vk.dmabuf_cache_arc()),
+        }))
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn try_build_vulkan_moe_experts_plan_stacked(
         &self,
@@ -6116,6 +9492,18 @@ impl Lsi4Runtime {
         inter_dim: usize,
         hidden_dim: usize,
     ) -> Result<Option<VulkanMoeExpertsPlan>, String> {
+        if let Some(d2p_plan) = self.try_build_vulkan_d2p_moe_experts_plan_stacked(
+            vk,
+            gate,
+            up,
+            down,
+            is_fused_gate_up,
+            num_experts,
+            inter_dim,
+            hidden_dim,
+        )? {
+            return Ok(Some(d2p_plan));
+        }
         if (num_experts > 1 || is_fused_gate_up) && ((inter_dim % 16) != 0 || (hidden_dim % 16) != 0)
         {
             return Ok(None);
@@ -6251,8 +9639,9 @@ impl Lsi4Runtime {
         Ok(Some(VulkanMoeExpertsPlan {
             exec_ring: Mutex::new(exec_ring),
             captured_nodes: Mutex::new(Vec::new()),
-            scratch: Mutex::new(scratch),
-            expert_table_buf,
+            scratch: Some(Mutex::new(scratch)),
+            expert_table_buf: Some(expert_table_buf),
+            d2p_plan: None,
             slab_buf,
             gu_h64_cfg,
             down_h64_cfg,
@@ -6278,6 +9667,11 @@ impl Lsi4Runtime {
         inter_dim: usize,
         hidden_dim: usize,
     ) -> Result<Option<VulkanMoeExpertsPlan>, String> {
+        if let Some(d2p_plan) = self.try_build_vulkan_d2p_moe_experts_plan_per_expert(
+            vk, experts, inter_dim, hidden_dim,
+        )? {
+            return Ok(Some(d2p_plan));
+        }
         let num_experts = experts.len();
         let mut ctx = VulkanMoeBindCtx::new(vk.profile().use_bda);
         let mut entries = Vec::with_capacity(num_experts);
@@ -6390,8 +9784,9 @@ impl Lsi4Runtime {
         Ok(Some(VulkanMoeExpertsPlan {
             exec_ring: Mutex::new(exec_ring),
             captured_nodes: Mutex::new(Vec::new()),
-            scratch: Mutex::new(scratch),
-            expert_table_buf,
+            scratch: Some(Mutex::new(scratch)),
+            expert_table_buf: Some(expert_table_buf),
+            d2p_plan: None,
             slab_buf,
             gu_h64_cfg,
             down_h64_cfg,
@@ -6555,7 +9950,7 @@ impl Lsi4Runtime {
         };
         let x_buf = vk.create_ro_bytes_padded("vk_moe_x", &x_h)?;
         let e_buf = vk.create_ro_bytes_padded("vk_moe_eids", &e_h)?;
-        let y_buf = vk.create_rw_zero_buf("vk_moe_y", y_bytes.max(16))?;
+        let y_buf = vk.create_rw_zero_buf("vk_moe_y", ((y_bytes + 3) & !3).max(16))?;
         {
             let mut ring = vkp.exec_ring.lock().unwrap();
             let slot = ring.acquire_slot()?;
@@ -6719,7 +10114,7 @@ impl Lsi4Runtime {
         };
         let x_buf = vk.create_ro_bytes_padded("vk_moe_x", &x_h)?;
         let e_buf = vk.create_ro_bytes_padded("vk_moe_eids", &e_h)?;
-        let y_buf = vk.create_rw_zero_buf("vk_moe_y", y_bytes.max(16))?;
+        let y_buf = vk.create_rw_zero_buf("vk_moe_y", ((y_bytes + 3) & !3).max(16))?;
         {
             let mut ring = vkp.exec_ring.lock().unwrap();
             let slot = ring.acquire_slot()?;
@@ -6746,5 +10141,214 @@ impl Lsi4Runtime {
         let mut y_h = vec![0u8; y_bytes];
         vk.readback_into(&y_buf, &mut y_h)?;
         write_host_to_ptr_with_vk(y_ptr, &y_h, y_loc, hip_ref, Some(vk), hip_stream)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::common::gpu_abi_layout::{
+        SwizzledTilePlaneHeader, V3PlaneEntry,
+        TILE_SUBFMT_BF16_SH2_SPLIT, TILE_SUBFMT_BF16_SPLIT15_6P6, TILE_SUBFMT_BF16_SPLIT8_6P5,
+        TILE_SUBFMT_BF16_TAPERED10, TILE_SUBFMT_BF16_TAPERED9, V3_TILE_PLANE_MAGIC,
+    };
+    use crate::runtime::plan_binder::is_vulkan_swiz_int_unpack_subfmt;
+
+    fn dummy_bf16_swiz_vec(
+        subfmts: &[(u8, u8)],
+    ) -> (Vec<(V3PlaneEntry, SwizzledTilePlaneHeader)>, bool) {
+        let mut parsed_swiz = Vec::with_capacity(subfmts.len());
+        let mut all_swiz_int_unpack = !subfmts.is_empty();
+        for &(subfmt, va_slices) in subfmts {
+            if !is_vulkan_swiz_int_unpack_subfmt(subfmt) {
+                all_swiz_int_unpack = false;
+            }
+            let e = V3PlaneEntry {
+                tier_id: 1,
+                encoding: 0,
+                elem_dtype: LSI4_DTYPE_BF16,
+                plane_flags: 0,
+                offset_u32: 256,
+                byte_len_u32: 4096,
+                elem_count: 0,
+            };
+            let shdr = SwizzledTilePlaneHeader {
+                magic: V3_TILE_PLANE_MAGIC,
+                subfmt,
+                scale_fmt: TILE_SCALE_EXP8_16,
+                va_slices,
+                aux_stride_64: 0,
+                tile_count: 4,
+                blks_per_row: 1,
+                va_offset: 32,
+                scale_offset: 2080,
+                aux_offset: 2144,
+                idx_offset: 0,
+            };
+            parsed_swiz.push((e, shdr));
+        }
+        (parsed_swiz, all_swiz_int_unpack)
+    }
+
+    #[test]
+    fn vulkan_moe_bf16_fast_accepts_only_0_16_21_22_and_routes_26_31_or_h64_to_strict_i64() {
+        for strict in [false, true] {
+            for &(sf, vas) in &[(0u8, 0u8), (16, 6), (21, 5), (22, 5)] {
+                let (swiz, int_ok) = dummy_bf16_swiz_vec(&[(sf, vas)]);
+                let fam = select_v3_vulkan_moe_family(
+                    LSI4_DTYPE_BF16,
+                    strict,
+                    true,
+                    false,
+                    false,
+                    false,
+                    false,
+                    true,
+                    &swiz,
+                    false,
+                    int_ok,
+                );
+                assert_eq!(
+                    fam,
+                    VulkanMoeFamily::Bf16Fast,
+                    "expected Bf16Fast for strict={} subfmt={} va_slices={}",
+                    strict,
+                    sf,
+                    vas
+                );
+                assert!(
+                    !should_set_vulkan_moe_strict_aux_flag(strict, fam),
+                    "Bf16Fast must keep VK_MOE_AUX_STRICT cleared so inline pre-dot CSR stays active"
+                );
+            }
+
+            // Any H_64-rotated BF16 MoE projection (even with subfmt 21/22) must never enter Bf16Fast.
+            for &(sf, vas) in &[(21u8, 5u8), (22, 5)] {
+                let (swiz_h64, int_h64) = dummy_bf16_swiz_vec(&[(sf, vas)]);
+                let fam_h64 = select_v3_vulkan_moe_family(
+                    LSI4_DTYPE_BF16,
+                    strict,
+                    true,
+                    false,
+                    false,
+                    true,
+                    false,
+                    true,
+                    &swiz_h64,
+                    false,
+                    int_h64,
+                );
+                if strict {
+                    assert_eq!(
+                        fam_h64,
+                        VulkanMoeFamily::StrictI64,
+                        "strict any_h64 subfmt={} must route to StrictI64",
+                        sf
+                    );
+                    assert!(should_set_vulkan_moe_strict_aux_flag(true, fam_h64));
+                } else {
+                    assert_ne!(
+                        fam_h64,
+                        VulkanMoeFamily::Bf16Fast,
+                        "any_h64 subfmt={} must never route to Bf16Fast",
+                        sf
+                    );
+                }
+            }
+        }
+
+        // Strict BF16 with non-BF16 FP32 sparse outlier (`allow_bf16_strict_fast == false`)
+        // must route to StrictI64.
+        let (swiz_22, int_22) = dummy_bf16_swiz_vec(&[(22, 5)]);
+        assert_eq!(
+            select_v3_vulkan_moe_family(
+                LSI4_DTYPE_BF16,
+                true,
+                false,
+                false,
+                false,
+                false,
+                false,
+                true,
+                &swiz_22,
+                false,
+                int_22,
+            ),
+            VulkanMoeFamily::StrictI64
+        );
+
+        // Reject subfmt 16 with non-BF16 va_slices (e.g. FP16 va_slices == 7)
+        let (swiz_bad16, int_bad16) = dummy_bf16_swiz_vec(&[(16, 7)]);
+        for strict in [false, true] {
+            assert_eq!(
+                select_v3_vulkan_moe_family(
+                    LSI4_DTYPE_BF16,
+                    strict,
+                    true,
+                    false,
+                    false,
+                    false,
+                    false,
+                    true,
+                    &swiz_bad16,
+                    false,
+                    int_bad16,
+                ),
+                VulkanMoeFamily::StrictI64
+            );
+        }
+
+        // Every split/tapered BF16 subformat (26..=30), standalone or mixed with 22,
+        // must route to StrictI64 in both compact and strict modes and never enter moe_bf16_fast_coop.comp.
+        for strict in [false, true] {
+            for sf in [
+                TILE_SUBFMT_BF16_SPLIT15_6P6,
+                TILE_SUBFMT_BF16_SPLIT8_6P5,
+                TILE_SUBFMT_BF16_TAPERED10,
+                TILE_SUBFMT_BF16_TAPERED9,
+                TILE_SUBFMT_BF16_SH2_SPLIT,
+            ] {
+                let (swiz_single, int_single) = dummy_bf16_swiz_vec(&[(sf, 4)]);
+                assert_eq!(
+                    select_v3_vulkan_moe_family(
+                        LSI4_DTYPE_BF16,
+                        strict,
+                        true,
+                        false,
+                        false,
+                        false,
+                        false,
+                        true,
+                        &swiz_single,
+                        false,
+                        int_single,
+                    ),
+                    VulkanMoeFamily::StrictI64,
+                    "strict={} subfmt={} must route to StrictI64",
+                    strict,
+                    sf
+                );
+                let (swiz_mixed, int_mixed) = dummy_bf16_swiz_vec(&[(22, 5), (sf, 4)]);
+                assert_eq!(
+                    select_v3_vulkan_moe_family(
+                        LSI4_DTYPE_BF16,
+                        strict,
+                        true,
+                        false,
+                        false,
+                        false,
+                        false,
+                        true,
+                        &swiz_mixed,
+                        false,
+                        int_mixed,
+                    ),
+                    VulkanMoeFamily::StrictI64,
+                    "strict={} mixed [22, {}] must route to StrictI64",
+                    strict,
+                    sf
+                );
+            }
+        }
     }
 }

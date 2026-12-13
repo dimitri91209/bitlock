@@ -45,7 +45,8 @@ use crate::codec::descriptor_types::{
     ENC_STATIC_W_SUM, ENC_TCAS_V2_COMPAT, ENC_UNSIGNED_MID_RISER, LSI4_DESC_MAGIC_V3,
     PLANE_FLAG_CSR_PATCH, PLANE_FLAG_H64, PLANE_FLAG_INDEXED_BLOCKS, PLANE_FLAG_NATIVE_REMAINDER,
     PLANE_FLAG_PLANE_B, PLANE_FLAG_SIDEBAND, PLANE_FLAG_SWIZZLED_EV_OD, PLANE_TIER_ROW_ENVELOPE,
-    PLANE_TIER_SCALE, PLANE_TIER_SIGN_MASK, PLANE_TIER_W_SUM, TILE_SUBFMT_T4_WMMA_IU8_DENSE,
+    PLANE_TIER_SCALE, PLANE_TIER_SIGN_MASK, PLANE_TIER_W_SUM, TILE_SUBFMT_BF16_D2P_PM4,
+    TILE_SUBFMT_T4_WMMA_IU8_DENSE,
 };
 use crate::codec::gpu_execution_metadata::{
     parse_gpu_exec_meta_from_payload, try_attach_gpu_exec_meta_to_payload,
@@ -3514,6 +3515,40 @@ pub fn encode_tcas_v3(spec: &TcasV3EncodeSpec, raw_bytes: &[u8]) -> Result<TcasV
         && total_elems == m_rows * k_cols
         && total_elems >= 64;
 
+    if spec.role == TensorRole::EmbedOrTiedLmHead
+        && !can_grid64
+        && dtype == DtypeCode::BF16
+        && ((!spec.bitwise_strict && eff_mode != AccuracyMode::StrictBitwise)
+            || spec.prefer_d2p_funnel)
+        && m_rows >= 16
+        && k_cols >= 1
+        && total_elems == m_rows * k_cols
+        && m_rows.div_ceil(16) * k_cols.div_ceil(64) >= 16
+        && spec.disabled_dtypes.allows_bf16()
+        && spec.disabled_dtypes.allows_int8()
+    {
+        let swiz_res = enforce_tensor_boundary_shrink_gate(
+            encode_v3_swizzled_wave32_grid(
+                spec,
+                eff_mode,
+                &work_buf,
+                raw_bytes,
+                m_rows,
+                k_cols,
+            )?,
+            spec,
+            eff_mode,
+            &work_buf,
+            native_bytes,
+            total_elems,
+        );
+        if (!swiz_res.passthrough_preferred && swiz_res.payload.len() < native_bytes)
+            || spec.prefer_d2p_funnel
+        {
+            return Ok(swiz_res);
+        }
+    }
+
     if spec.role == TensorRole::EmbedOrTiedLmHead && can_grid64 {
         let res = enforce_tensor_boundary_shrink_gate(
             encode_v3_h64_grid(spec, eff_mode, &work_buf, raw_bytes, m_rows, k_cols, true)?,
@@ -3554,7 +3589,8 @@ pub fn encode_tcas_v3(spec: &TcasV3EncodeSpec, raw_bytes: &[u8]) -> Result<TcasV
     }
 
     let explicit_k16 = matches!(spec.transform_kind, Some(TransformKind::Kronecker16C4xC4));
-    let can_linear_funnel_grid64 = spec.role == TensorRole::LinearWeight2D
+    let can_linear_funnel_grid64 = !spec.prefer_d2p_funnel
+        && spec.role == TensorRole::LinearWeight2D
         && spec.enable_exact_funnel
         && eff_mode != AccuracyMode::StrictBitwise
         && ((spec.companion_flags
@@ -3772,7 +3808,8 @@ pub(crate) fn encode_v3_h64_grid(
         && (spec.disabled_dtypes.allows_int8()
             || spec.disabled_dtypes.allows_dense_int4()
             || spec.disabled_dtypes.allows_sparse_int4());
-    let want_funnel = spec.role == TensorRole::EmbedOrTiedLmHead
+    let want_funnel = !spec.prefer_d2p_funnel
+        && spec.role == TensorRole::EmbedOrTiedLmHead
         && spec.enable_exact_funnel
         && m_rows >= 2
         && (!spec.tied_embed_lm_head || m_rows < 1024 || dtype == DtypeCode::F64)
@@ -3839,12 +3876,70 @@ pub(crate) fn encode_v3_h64_grid(
         )
         && spec.disabled_dtypes.allows_dtype_code(dtype);
     if want_direct_o1_embed {
-        if let Some(embed_enc) =
-            try_encode_v3_direct_o1_embed_grid(spec, eff_mode, work_buf, m_rows, k_cols)?
-        {
-            if embed_enc.payload.len() < native_bytes {
-                return Ok(embed_enc);
+        let can_try_swiz_embed = allow_swizzled
+            && dtype == DtypeCode::BF16
+            && ((!spec.bitwise_strict && eff_mode != AccuracyMode::StrictBitwise)
+                || spec.prefer_d2p_funnel)
+            && m_rows >= 16
+            && ((m_rows % 16) == 0 || m_rows.div_ceil(16) * (k_cols / 64) >= 16)
+            && (k_cols % 64) == 0
+            && spec.num_experts <= 1
+            && spec.disabled_dtypes.allows_bf16()
+            && spec.disabled_dtypes.allows_int8()
+            && (spec.companion_flags
+                & (DESC_FLAG_HAS_SCALE | DESC_FLAG_HAS_QZEROS | DESC_FLAG_HAS_WEIGHT_SCALE_INV))
+                == 0;
+        if can_try_swiz_embed {
+            let cand = enforce_tensor_boundary_shrink_gate(
+                encode_v3_swizzled_wave32_grid(
+                    spec,
+                    eff_mode,
+                    work_buf,
+                    orig_raw_bytes,
+                    m_rows,
+                    k_cols,
+                )?,
+                spec,
+                eff_mode,
+                work_buf,
+                native_bytes,
+                total_elems,
+            );
+            let cand_is_d2p_pm4 = !cand.passthrough_preferred
+                && parse_v3_payload_directory(&cand.payload)
+                    .ok()
+                    .is_some_and(|(_, ents)| {
+                        ents.iter().any(|e| {
+                            (e.plane_flags & PLANE_FLAG_SWIZZLED_EV_OD) != 0
+                                && v3_plane_slice(&cand.payload, e)
+                                    .ok()
+                                    .and_then(|s| parse_swizzled_tile_plane_header(s).ok())
+                                    .is_some_and(|sh| sh.subfmt == TILE_SUBFMT_BF16_D2P_PM4)
+                        })
+                    });
+            if !cand.passthrough_preferred
+                && (cand_is_d2p_pm4
+                    || cand.payload.len().saturating_mul(100) < native_bytes.saturating_mul(78))
+            {
+                return Ok(cand);
             }
+            let direct_cand =
+                try_encode_v3_direct_o1_embed_grid(spec, eff_mode, work_buf, m_rows, k_cols)?
+                    .filter(|e| e.payload.len() < native_bytes);
+            if !cand.passthrough_preferred && cand.payload.len() < native_bytes {
+                return Ok(match direct_cand {
+                    Some(dir) if dir.payload.len() < cand.payload.len() => dir,
+                    _ => cand,
+                });
+            }
+            if let Some(dir) = direct_cand {
+                return Ok(dir);
+            }
+        } else if let Some(dir) =
+            try_encode_v3_direct_o1_embed_grid(spec, eff_mode, work_buf, m_rows, k_cols)?
+                .filter(|e| e.payload.len() < native_bytes)
+        {
+            return Ok(dir);
         }
     }
 

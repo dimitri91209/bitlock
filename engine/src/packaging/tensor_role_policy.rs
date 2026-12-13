@@ -9,19 +9,20 @@
 //!    (`is_tied_embed_source_tensor`) predicates across top-level and nested multimodal checkpoints.
 //! 2. Standalone non-linear raw parameter predicate (`is_standalone_non_linear_param_name`) keeping
 //!    learned positional/query tokens, class embeddings, logit scales, and unsplit `in_proj_weight`
-//!    parameters in their native `.safetensors` dtype.
+//!    parameters in their native `.safetensors` dtype, plus `2D` per-expert Mixture-of-Experts
+//!    projection detection (`is_2d_moe_expert_tensor_name`, `resolve_tcas_v3_encode_role`).
 //! 3. Tensor-role router (`classify_tensor_role`), `.safetensors` quantization eligibility gate
 //!    (`can_quantize_safetensors_tensor`), nested HuggingFace `tie_word_embeddings` resolver
 //!    (`detect_tie_word_embeddings`), and expert-aligned multi-chunk row rounder (`align_chunk_rows_for_role`).
 //!
 //! Used by: `crate::packaging::{safetensors_io, checkpoint_packager, lsi4_container}`, `crate::stream`,
 //! `crate::model_packager`, and unit/integration tests.
-//! Calls: `crate::common::dtypes::{FloatFormat, safetensors_dtype_to_code, safetensors_tensor_byte_len}`,
+//! Calls: `crate::common::dtypes::{DtypeCode, FloatFormat, safetensors_dtype_to_code, safetensors_tensor_byte_len}`,
 //! `crate::common::gpu_abi_layout::TensorRole`, and
 //! `crate::common::safetensors_header::{is_companion_tensor_name, strip_weight_suffix}`.
 
 use crate::common::dtypes::{
-    safetensors_dtype_to_code, safetensors_tensor_byte_len, FloatFormat,
+    safetensors_dtype_to_code, safetensors_tensor_byte_len, DtypeCode, FloatFormat,
 };
 use crate::common::gpu_abi_layout::TensorRole;
 use crate::common::safetensors_header::{is_companion_tensor_name, strip_weight_suffix};
@@ -129,6 +130,76 @@ pub fn is_standalone_non_linear_param_name(name: &str) -> bool {
             | "latents"
             | "temporal_pos_embed"
     )
+}
+
+/// Return `true` when `name` designates a `2D` per-expert Mixture-of-Experts projection weight
+/// (`experts.*.{gate,up,down}_proj.weight`, `block_sparse_moe.experts.*.{w1,w2,w3}.weight`,
+/// `.expert.*`, or `.moe.*`), excluding `1D` companion/normalization tensors, router gates, and
+/// dense `shared_expert` `LinearOp` projections.
+///
+/// Exactness: Identifies routed per-expert `2D` tensors (`OLMoE`, `Mixtral`, `Qwen-MoE`) executed
+/// by `moe_executor` while preserving router gates (`MoeRouterGate`), `1D` vectors, and dense
+/// `shared_expert` linear projections.
+///
+/// Used by: `resolve_tcas_v3_encode_role`, `safetensors_io`, `lsi4_container`, and unit tests.
+/// Calls: `is_companion_tensor_name`, `is_standalone_non_linear_param_name`, `strip_weight_suffix`.
+#[inline]
+pub fn is_2d_moe_expert_tensor_name(name: &str) -> bool {
+    if is_companion_tensor_name(name) || is_standalone_non_linear_param_name(name) {
+        return false;
+    }
+    let lower = name.to_ascii_lowercase();
+    let base = strip_weight_suffix(&lower);
+    if lower.contains("layernorm")
+        || lower.contains("rmsnorm")
+        || lower.contains(".norm.")
+        || lower.contains("q_norm")
+        || lower.contains("k_norm")
+        || lower.contains("inv_freq")
+        || base.contains("shared_expert")
+        || lower.contains(".mlp.gate.")
+        || lower.contains(".router.")
+        || lower.contains("block_sparse_moe.gate.")
+        || base == "gate"
+        || base.ends_with(".gate")
+        || base.ends_with(".router")
+    {
+        return false;
+    }
+    base.starts_with("experts.")
+        || base.contains(".experts.")
+        || base.starts_with("expert.")
+        || base.contains(".expert.")
+        || base.starts_with("moe.")
+        || base.contains(".moe.")
+        || base.contains("block_sparse_moe")
+}
+
+/// Resolve the internal `TcasV3EncodeSpec::role` passed to `encode_tcas_v3`.
+///
+/// Exactness: Routes `2D` per-expert `BF16` Mixture-of-Experts weights (`LinearWeight2D` matching
+/// `is_2d_moe_expert_tensor_name`) as `TensorRole::MoeExpert3D` (`num_experts = 1`) during tile
+/// selection so `swizzled_matrix_tiles` selects clean-room `U-D2P-BF16(4)` (`subfmt 32`) on `BF16`
+/// `2D`/`3D` experts while preserving `LinearWeight2D` `companion_preswizzle_cap` on quantized
+/// `I8`/`NVFP4`/`U4`/`I4` `2D` experts.
+///
+/// Used by: `encode_for_safetensors_planes_ex` in `safetensors_io` and `encode_tcas_v3_chunk_spec`
+/// in `lsi4_container`.
+/// Calls: `is_2d_moe_expert_tensor_name`.
+#[inline]
+pub fn resolve_tcas_v3_encode_role(
+    tensor_name: &str,
+    role: TensorRole,
+    dcode: DtypeCode,
+) -> TensorRole {
+    if role == TensorRole::LinearWeight2D
+        && dcode == DtypeCode::BF16
+        && is_2d_moe_expert_tensor_name(tensor_name)
+    {
+        TensorRole::MoeExpert3D
+    } else {
+        role
+    }
 }
 
 /// Classify a checkpoint tensor's runtime `TensorRole` from its parameter name, shape, and companion status.
@@ -758,5 +829,57 @@ mod tests {
             align_chunk_rows_for_role(TensorRole::LinearWeight2D, 256, 256, 64),
             64
         );
+    }
+
+    #[test]
+    fn test_is_2d_moe_expert_tensor_name_and_encode_role() {
+        for exp_w in [
+            "model.layers.0.mlp.experts.0.gate_proj.weight",
+            "model.layers.0.mlp.experts.0.up_proj.weight",
+            "model.layers.0.mlp.experts.0.down_proj.weight",
+            "language_model.model.layers.15.mlp.experts.63.down_proj.weight",
+            "model.layers.0.block_sparse_moe.experts.7.w1.weight",
+            "model.layers.0.block_sparse_moe.experts.7.w2.weight",
+            "model.layers.0.block_sparse_moe.experts.7.w3.weight",
+            "model.layers.0.ffn.expert.2.gate_proj.weight",
+            "model.layers.0.moe.0.up_proj.weight",
+            "experts.0.gate_proj.qweight",
+        ] {
+            assert!(
+                is_2d_moe_expert_tensor_name(exp_w),
+                "expected 2D MoE expert match for {exp_w}"
+            );
+            assert_eq!(
+                resolve_tcas_v3_encode_role(exp_w, TensorRole::LinearWeight2D, DtypeCode::BF16),
+                TensorRole::MoeExpert3D
+            );
+            assert_eq!(
+                resolve_tcas_v3_encode_role(exp_w, TensorRole::LinearWeight2D, DtypeCode::I8),
+                TensorRole::LinearWeight2D
+            );
+        }
+
+        for non_exp in [
+            "model.layers.0.mlp.gate.weight",
+            "model.layers.0.block_sparse_moe.gate.weight",
+            "model.layers.0.mlp.router.weight",
+            "model.layers.0.mlp.shared_expert_gate.weight",
+            "model.layers.0.mlp.shared_expert.gate_proj.weight",
+            "model.layers.0.mlp.experts.0.gate_proj.bias",
+            "model.layers.0.mlp.experts.0.gate_proj.weight_scale",
+            "model.layers.0.mlp.experts.0.norm.weight",
+            "model.layers.0.mlp.gate_proj.weight",
+            "model.layers.0.self_attn.q_proj.weight",
+            "lm_head.weight",
+        ] {
+            assert!(
+                !is_2d_moe_expert_tensor_name(non_exp),
+                "expected non-expert rejection for {non_exp}"
+            );
+            assert_eq!(
+                resolve_tcas_v3_encode_role(non_exp, TensorRole::LinearWeight2D, DtypeCode::BF16),
+                TensorRole::LinearWeight2D
+            );
+        }
     }
 }

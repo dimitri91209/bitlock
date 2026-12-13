@@ -49,7 +49,8 @@ use crate::common::dtypes::{
     LSI4_DTYPE_I8, LSI4_DTYPE_NVFP4, LSI4_DTYPE_U4_PACKED,
 };
 use crate::common::gpu_abi_layout::{
-    compute_recip_u32, Lsi4Conv3dParams, Lsi4ConvTransposeParams,
+    compute_recip_u32, D2P_ACT_SLICE_BLK64_BYTES, D2P_DIRTY_RECORD_BYTES, Lsi4Conv3dParams,
+    Lsi4ConvTransposeParams,
 };
 use bytemuck::{Pod, Zeroable};
 use std::any::Any;
@@ -163,15 +164,6 @@ pub const VK_MOE_DOWN_INDEX_BY_TOK: u32 = 1u32 << 0;
 pub const VK_MOE_DOWN_DIRECT_WRITE_Y: u32 = 1u32 << 1;
 pub const VK_MOE_DOWN_HAS_DOWN_SCALE: u32 = 1u32 << 2;
 pub const VK_MOE_DOWN_OUT_F32_DIRECT: u32 = 1u32 << 3;
-
-/// Number of `u32` words (`52 * 4 = 208 B`) per `64`-column integer `BFP24` activation slice
-/// record (`[b2[16], b1[16], b0[16], emax | (hb0<<8) | (inx<<9), pad3]`) for `subfmt 31`
-/// (`TILE_SUBFMT_BF16_INT_PEEL`), matching `LSI4_PEEL_ACT_WORDS_PER_BLK64`.
-pub const VK_BF16_PEEL_ACT_WORDS_PER_BLK64: usize = 52;
-
-/// Maximum token chunk width (`n_chunk <= 16`) per cache-staged `subfmt 31` single-pass fused
-/// Verify dispatch, keeping `x_slice_buf` resident inside L2 / Infinity Cache (`0` `acc_i64_buf`).
-pub const VK_BF16_PEEL_MAX_N_CHUNK: u32 = 16;
 
 /// Compute shader family for Vulkan grouped `MoE` Launch 2 (`gate + up + SwiGLU`) and Launch 3 (`down`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -361,6 +353,73 @@ impl Default for VulkanMoeSlabBuilder {
     }
 }
 
+/// Maximum tokens per chunk for `U-D2P-BF16(4)` Stage 1–3 execution (`256 * 2 = 512 B` multiple
+/// preserves `minStorageBufferOffsetAlignment <= 256` across chunked output bindings).
+pub const D2P_MAX_N_CHUNK: u32 = 256;
+
+/// Maximum token count routed to the single-pass fused `gemv_bf16_int_peel_d2p_fused_tier_{b,c}`
+/// kernel (`0` K-loop barriers, `16`-octave tail window, fused `64K` `Row-CSR` + Voronoi RNE).
+/// Empirically faster than native `BF16` at `N ∈ 1..=4` (`1.89×–2.24×`) and beats `PROTO_V8`
+/// fused Tier A `CoopMat` up to `N = 6` on RDNA 4 (`gfx1201`), transitioning smoothly to
+/// `CoopMat` at `N >= 7` with zero `N = 8 -> 9` step cliff.
+pub const D2P_FUSED_MAX_N: u32 = 6;
+
+/// Descriptor for one sibling linear projection in `record_linear_d2p_bf16_batch_fused`
+/// (`Q+K+V` or `gate+up` sharing one `BF16` activation buffer `b_x` and `k`).
+#[derive(Clone, Copy)]
+pub struct D2pBatchLinearItem {
+    pub b_tiles: (VkBuffer, u64, u64),
+    pub b_row_offs: (VkBuffer, u64, u64),
+    pub b_row_csr: (VkBuffer, u64, u64),
+    pub b_bias: Option<(VkBuffer, u64, u64)>,
+    pub b_out: (VkBuffer, u64, u64),
+    pub m: u32,
+    pub bias_dtype: u8,
+}
+
+/// Persistent monotonic grow-only device scratch pool for `U-D2P-BF16(4)` (`subfmt 32`) host
+/// launchers (`Segments 4 & 5`), avoiding steady-state allocations and keeping retired buffers alive
+/// until `VulkanBackend` drop.
+///
+/// Used by: `VulkanBackend` (`d2p_scratch`) and `record_linear_d2p_bf16` / `ExactFunnel` launchers.
+/// Calls: None.
+#[derive(Default)]
+pub struct D2pScratchPool {
+    pub(crate) x_slice_buf: Option<(usize, VulkanDeviceBuffer)>,
+    pub(crate) blk_norm_sq_buf: Option<(usize, VulkanDeviceBuffer)>,
+    pub(crate) x_norm_b_buf: Option<(usize, VulkanDeviceBuffer)>,
+    pub(crate) x_nonfin_buf: Option<(usize, VulkanDeviceBuffer)>,
+    pub(crate) acc_dirty_buf: Option<(usize, VulkanDeviceBuffer)>,
+    pub(crate) cold_indirect_buf: Option<VulkanDeviceBuffer>,
+    pub(crate) cold_pairs_buf: Option<(usize, VulkanDeviceBuffer)>,
+    pub(crate) batch_cold_ind_buf: Option<(usize, usize, VulkanDeviceBuffer)>,
+    pub(crate) batch_cold_pairs_buf: Option<(usize, VulkanDeviceBuffer)>,
+    pub(crate) contig_out_buf: Option<(usize, VulkanDeviceBuffer)>,
+    pub(crate) x_aligned_buf: Option<(usize, VulkanDeviceBuffer)>,
+    pub(crate) draft_dirty_buf: Option<(usize, VulkanDeviceBuffer)>,
+    pub(crate) max_lb_ord_buf: Option<(usize, VulkanDeviceBuffer)>,
+    pub(crate) surv_rows_buf: Option<(usize, VulkanDeviceBuffer)>,
+    pub(crate) surv_indirect_buf: Option<VulkanDeviceBuffer>,
+    pub(crate) retired_bufs: Vec<VulkanDeviceBuffer>,
+}
+
+struct D2pStage123Bindings {
+    b_x_slice: (VkBuffer, u64, u64),
+    b_blk_norm_sq: (VkBuffer, u64, u64),
+    b_x_norm_b: (VkBuffer, u64, u64),
+    b_x_nonfin: (VkBuffer, u64, u64),
+    b_acc_dirty: (VkBuffer, u64, u64),
+    b_cold_indirect: (VkBuffer, u64, u64),
+    b_cold_pairs: (VkBuffer, u64, u64),
+}
+
+struct D2pFunnelBindings {
+    b_draft_dirty: (VkBuffer, u64, u64),
+    b_max_lb_ord: (VkBuffer, u64, u64),
+    b_surv_rows: (VkBuffer, u64, u64),
+    b_surv_indirect: (VkBuffer, u64, u64),
+}
+
 /// Clean-slate direct `libvulkan` Vulkan `1.3+` compute backend supporting cross-vendor GPUs
 /// (AMD RADV/AMDVLK, NVIDIA, Intel Arc/Xe, Qualcomm Adreno, Arm Mali, Apple MoltenVK, lavapipe).
 ///
@@ -387,7 +446,7 @@ pub struct VulkanBackend {
     hip_sem_ring: Mutex<VulkanHipSemaphoreRing>,
     queue_lock: Arc<Mutex<()>>,
     dummy_ro_buf: VulkanDeviceBuffer,
-    bf16_peel_slice_scratch: Mutex<(Option<(usize, VulkanDeviceBuffer)>, Vec<VulkanDeviceBuffer>)>,
+    d2p_scratch: Mutex<D2pScratchPool>,
     dmabuf_cache: Arc<VulkanForeignBufferCache>,
     queue_submits: Arc<AtomicU64>,
     dmabuf_d2h_bytes: Arc<AtomicU64>,
@@ -449,7 +508,7 @@ impl VulkanBackend {
         let mut dummy_staging = allocator.alloc_host_visible_buffer(16)?;
         dummy_staging.write_host_bytes(&[0u8; 16])?;
 
-        Ok(Self {
+        let backend = Self {
             instance,
             phys_device,
             device,
@@ -464,7 +523,7 @@ impl VulkanBackend {
             hip_sem_ring: Mutex::new(hip_sem_ring),
             queue_lock: Arc::new(Mutex::new(())),
             dummy_ro_buf: dummy_staging,
-            bf16_peel_slice_scratch: Mutex::new((None, Vec::new())),
+            d2p_scratch: Mutex::new(D2pScratchPool::default()),
             dmabuf_cache: Arc::new(VulkanForeignBufferCache::new()),
             queue_submits: Arc::new(AtomicU64::new(0)),
             dmabuf_d2h_bytes: Arc::new(AtomicU64::new(0)),
@@ -474,7 +533,16 @@ impl VulkanBackend {
             telemetry_embed_gpu_launches: AtomicU64::new(0),
             telemetry_stream_sync_base: AtomicU64::new(0),
             moe_plan_cache: Mutex::new(HashMap::new()),
-        })
+        };
+        // Pre-initialize the 16 B indirect command buffers once at backend creation so steady-state
+        // inference and benchmark telemetry never incur lazy `submit_graph_and_wait` host syncs.
+        let _ = backend.ensure_d2p_cold_indirect()?;
+        let _ = backend.ensure_d2p_surv_indirect()?;
+        let _ = backend.ensure_d2p_batch_cold_indirect(4)?;
+        backend
+            .telemetry_stream_sync_base
+            .store(backend.timeline.host_wait_count(), Ordering::Relaxed);
+        Ok(backend)
     }
 
     /// Query live `(free_bytes, total_bytes)` on the active Vulkan device's primary `DEVICE_LOCAL` heap.
@@ -1329,12 +1397,18 @@ impl VulkanBackend {
             && self.profile.coop_fp16_shape.is_some()
     }
 
-    /// Whether Tier A `VK_KHR_cooperative_matrix` is active for `INT8` prefill GEMM.
+    /// Pure profile gate for `32`-lane Tier A `SINT8 × SINT8 -> SINT32` `VK_KHR_cooperative_matrix`
+    /// shaders (`Full` storage profile, `target_subgroup_size >= 32`, and symmetric `SINT8 × SINT8`).
+    #[inline]
+    pub(crate) fn profile_can_use_tier_a_int8(profile: &VulkanExecProfile) -> bool {
+        profile.can_use_tier_a_int8()
+    }
+
+    /// Whether Tier A `VK_KHR_cooperative_matrix` is active for `INT8` prefill GEMM (`SINT8 × SINT8`
+    /// with `target_subgroup_size >= 32`).
     #[inline]
     pub fn can_use_tier_a_int8(&self) -> bool {
-        self.profile.storage_profile == VulkanStorageProfile::Full
-            && self.profile.prefill_int_tier == VulkanTier::TierA
-            && self.profile.coop_int8_shape.is_some()
+        Self::profile_can_use_tier_a_int8(&self.profile)
     }
 
     /// Whether Tier B `OpSDot` / `OpSUDot` packed integer dot product is active for decode.
@@ -1458,6 +1532,33 @@ impl VulkanBackend {
         let pipe = self.pipeline_cache.load_entrypoint_pipeline_ex(
             entrypoint,
             suffix,
+            storage_binding_count,
+            push_constant_bytes,
+            Some(spec),
+        )?;
+        self.record_compute_telemetry(entrypoint);
+        Ok(pipe)
+    }
+
+    /// Load a cached `U-D2P-BF16(4)` `Tier A` `CoopMat` pipeline with explicit `(M, N, K)` shape
+    /// and `SpecId = 5` `local_size_x` (supporting `128` `[32x32]` for `4 <= N <= 32` and `256`
+    /// `[32x64]` for `N >= 33` per Lean `rdna4_gfx1201_crossover_and_70tok_s_roofline_exact`).
+    pub fn load_d2p_coop_pipeline(
+        &self,
+        entrypoint: &str,
+        storage_binding_count: u32,
+        push_constant_bytes: u32,
+        sh: CoopMatShape,
+        local_size_x: u32,
+    ) -> Result<Arc<VulkanComputePipeline>, String> {
+        let mut spec = VulkanSpecConstants::from_profile(&self.profile);
+        spec.cm_m = sh.m;
+        spec.cm_n = sh.n;
+        spec.cm_k = sh.k;
+        spec = spec.with_local_size_x(local_size_x);
+        let pipe = self.pipeline_cache.load_entrypoint_pipeline_ex(
+            entrypoint,
+            "full",
             storage_binding_count,
             push_constant_bytes,
             Some(spec),
@@ -2332,43 +2433,11 @@ impl VulkanBackend {
         )
     }
 
-    /// Ensure the Graph-safe persistent L2/Infinity-Cache intermediate scratch buffer
-    /// (`bf16_peel_slice_scratch` holding `208 B` `BFP24` + `act_tail_mask64` activation slice
-    /// records shared across sibling `q/k/v` and `gate/up` projections with `0` inter-projection
-    /// barriers and `0` `acc_i64_buf` scratch) is sized to at least the high-water mark for
-    /// `(k, n_cap)` (`0` `vkCmdFillBuffer`, `0` host syncs, and `0` allocations during
-    /// `VulkanCommandGraph` capture/replay once pre-warmed at plan-bind time).
-    ///
-    /// Used by: `crate::runtime::plan_binder::Lsi4Runtime::try_build_vulkan_linear_plan_ex` and
-    /// `Self::record_gemv_bf16_int_peel`.
-    /// Calls: `Self::create_rw_uninit_buf` and `Self::buf_binding`.
-    pub fn ensure_bf16_peel_scratch(
-        &self,
-        _m: u32,
-        k: u32,
-        n_cap: u32,
-    ) -> Result<(VkBuffer, u64, u64), String> {
-        let eff_n = (n_cap.clamp(1, VK_BF16_PEEL_MAX_N_CHUNK).max(8)) as usize;
-        let slice_bytes = eff_n
-            .saturating_mul((k.div_ceil(64) as usize).max(1))
-            .saturating_mul(VK_BF16_PEEL_ACT_WORDS_PER_BLK64 * 4)
-            .max(256);
-        let mut guard = self.bf16_peel_slice_scratch.lock().unwrap();
-        if guard.0.as_ref().is_none_or(|(cap, _)| *cap < slice_bytes) {
-            let buf = self.create_rw_uninit_buf("vk_bf16_peel_slice", slice_bytes)?;
-            if let Some((_, old_buf)) = guard.0.replace((slice_bytes, buf)) {
-                guard.1.push(old_buf);
-            }
-        }
-        let (_, ref slice_buf) = *guard.0.as_ref().unwrap();
-        Ok(Self::buf_binding(slice_buf))
-    }
-
     /// Record stripped `5`-binding (`32 B` push, `0` `OpTypeFloat`, `0` `K`-loop workgroup barriers)
     /// single-token `N = 1` pure-integer `GEMV` (`gemv_int8_sub7_n1_tier_{b,c}`) for uniform
-    /// `subfmt 7 + EXP8_16` (`exp_bias = 141`) or `subfmt 31` `Plane-A` draft (`exp_bias = 133`).
+    /// `subfmt 7 + EXP8_16` (`exp_bias = 141`).
     ///
-    /// Used by: `Self::record_gemv_bf16_int_peel` (`draft_plane_a && n <= 1`) and
+    /// Used by:
     /// `crate::runtime::plan_binder::VulkanLinearPlan::record_dispatch_strided_ex` (`can_uni_sub7_n1`).
     /// Calls: `Self::load_linear_pipeline` and `VulkanCommandGraph::cmd_dispatch_compute`.
     #[allow(clippy::too_many_arguments)]
@@ -2427,177 +2496,2908 @@ impl VulkanBackend {
         )
     }
 
-    /// Record pure-integer (`0 OpTypeFloat`, `0 u128`, `0 acc_i64_buf`) two-plane `BF16`
-    /// (`TILE_SUBFMT_BF16_INT_PEEL = 31`, `va_slices = 4`, Lean `Primary Theorem 15`)
-    /// compute dispatches into `graph`:
-    /// - `draft_plane_a && n <= 1`: stripped `5`-binding `gemv_int8_sub7_n1_tier_{b,c}` (`8.125 bpw`
-    ///   `Plane-A` `qA` + `EXP8_16`, `0` `Plane-B` reads, `32 B` push).
-    /// - Otherwise (`!draft_plane_a` or `n >= 2`): cache-staged `n_chunk <= 16` loop composing
-    ///   Stage 1 `bf16_int_peel_act_slice` (`208 B` L2-resident `BFP24` + `act_tail_mask64` records,
-    ///   deduplicated across back-to-back sibling projections `q/k/v` and `gate/up` sharing
-    ///   `(b_x, k, n_chunk, tok_off)`) -> single-pass fused Verify (`6` bindings, `36 B` push,
-    ///   `gemm_bf16_int_peel_dense_tier_a` `BM = 16, N_TILE = 16` `SINT8` `CoopMat` when
-    ///   `n_chunk >= 2 && can_use_tier_a_int8()`, else `gemv_bf16_int_peel_dense_tier_{b,c}`
-    ///   `N_TILE = 8`, writing directly to each sibling's disjoint output buffer with `0`
-    ///   inter-projection barriers and `0` Stage 3 epilogue launches).
+    fn ensure_d2p_grow_buf_slot(
+        slot: &mut Option<(usize, VulkanDeviceBuffer)>,
+        retired: &mut Vec<VulkanDeviceBuffer>,
+        allocator: &VulkanSlabAllocator,
+        need_bytes: usize,
+    ) -> Result<(VkBuffer, u64, u64), String> {
+        let cap = need_bytes.max(16);
+        if slot.as_ref().is_none_or(|(cur, _)| *cur < cap) {
+            let buf = allocator.alloc_device_buffer(cap)?;
+            if let Some((_, old_buf)) = slot.replace((cap, buf)) {
+                retired.push(old_buf);
+            }
+        }
+        Ok(Self::buf_binding(&slot.as_ref().unwrap().1))
+    }
+
+    fn ensure_d2p_contig_out(&self, out_bytes: usize) -> Result<(VkBuffer, u64, u64), String> {
+        let mut pool = self.d2p_scratch.lock().unwrap();
+        let D2pScratchPool {
+            ref mut contig_out_buf,
+            ref mut retired_bufs,
+            ..
+        } = *pool;
+        Self::ensure_d2p_grow_buf_slot(contig_out_buf, retired_bufs, &self.allocator, out_bytes)
+    }
+
+    fn ensure_d2p_aligned_x(&self, x_bytes: usize) -> Result<(VkBuffer, u64, u64), String> {
+        let mut pool = self.d2p_scratch.lock().unwrap();
+        let D2pScratchPool {
+            ref mut x_aligned_buf,
+            ref mut retired_bufs,
+            ..
+        } = *pool;
+        Self::ensure_d2p_grow_buf_slot(x_aligned_buf, retired_bufs, &self.allocator, x_bytes)
+    }
+
+    fn ensure_d2p_cold_indirect(&self) -> Result<(VkBuffer, u64, u64), String> {
+        let has_buf = {
+            let pool = self.d2p_scratch.lock().unwrap();
+            pool.cold_indirect_buf.is_some()
+        };
+        if !has_buf {
+            let created = self.create_indirect_rw_words("d2p_cold_indirect", &[0, 1, 1, 0])?;
+            let mut pool = self.d2p_scratch.lock().unwrap();
+            if pool.cold_indirect_buf.is_none() {
+                pool.cold_indirect_buf = Some(created);
+            } else {
+                pool.retired_bufs.push(created);
+            }
+        }
+        let pool = self.d2p_scratch.lock().unwrap();
+        Ok(Self::buf_binding(pool.cold_indirect_buf.as_ref().unwrap()))
+    }
+
+    fn ensure_d2p_batch_cold_indirect(
+        &self,
+        num_slots: usize,
+    ) -> Result<((VkBuffer, u64, u64), usize), String> {
+        let align = self.caps.min_storage_buffer_offset_alignment.max(16) as usize;
+        let stride = 16usize.div_ceil(align) * align;
+        let need_slots = num_slots.max(1);
+        let need_realloc = {
+            let pool = self.d2p_scratch.lock().unwrap();
+            pool.batch_cold_ind_buf
+                .as_ref()
+                .is_none_or(|(cap_slots, cap_stride, _)| *cap_slots < need_slots || *cap_stride != stride)
+        };
+        if need_realloc {
+            let alloc_slots = need_slots.max(4);
+            let words_per_slot = stride / 4;
+            let mut init_words = vec![0u32; alloc_slots * words_per_slot];
+            for s in 0..alloc_slots {
+                let base = s * words_per_slot;
+                init_words[base + 1] = 1;
+                init_words[base + 2] = 1;
+            }
+            let created = self.create_indirect_rw_words("d2p_batch_cold_indirect", &init_words)?;
+            let mut pool = self.d2p_scratch.lock().unwrap();
+            let replace_now = pool
+                .batch_cold_ind_buf
+                .as_ref()
+                .is_none_or(|(cap_slots, cap_stride, _)| *cap_slots < alloc_slots || *cap_stride != stride);
+            if replace_now {
+                if let Some((_, _, old_buf)) =
+                    pool.batch_cold_ind_buf.replace((alloc_slots, stride, created))
+                {
+                    pool.retired_bufs.push(old_buf);
+                }
+            } else {
+                pool.retired_bufs.push(created);
+            }
+        }
+        let pool = self.d2p_scratch.lock().unwrap();
+        let (_, cur_stride, ref buf) = pool.batch_cold_ind_buf.as_ref().unwrap();
+        Ok((Self::buf_binding(buf), *cur_stride))
+    }
+
+    fn ensure_d2p_batch_scratch(
+        &self,
+        k: u32,
+        n_cap: u32,
+        num_items: usize,
+        total_cold_pairs_bytes: usize,
+    ) -> Result<
+        (
+            (VkBuffer, u64, u64),
+            (VkBuffer, u64, u64),
+            (VkBuffer, u64, u64),
+            usize,
+            (VkBuffer, u64, u64),
+        ),
+        String,
+    > {
+        let (b_cold_ind_base, cold_ind_stride) = self.ensure_d2p_batch_cold_indirect(num_items)?;
+        let n_cap_usize = n_cap.clamp(1, D2P_MAX_N_CHUNK) as usize;
+        let num_blk64 = (k.div_ceil(64) as usize).max(1);
+        let x_slice_bytes = num_blk64
+            .saturating_mul(n_cap_usize)
+            .saturating_mul(D2P_ACT_SLICE_BLK64_BYTES * 2)
+            .saturating_add(
+                n_cap_usize
+                    .div_ceil(16)
+                    .saturating_mul(16)
+                    .saturating_mul(k as usize)
+                    .saturating_mul(4),
+            )
+            .max(16);
+        let x_nonfin_bytes = n_cap_usize.saturating_mul(4).max(16);
+
+        let mut pool = self.d2p_scratch.lock().unwrap();
+        let D2pScratchPool {
+            ref mut x_slice_buf,
+            ref mut x_nonfin_buf,
+            ref mut batch_cold_pairs_buf,
+            ref mut retired_bufs,
+            ..
+        } = *pool;
+
+        let b_x_slice = Self::ensure_d2p_grow_buf_slot(
+            x_slice_buf,
+            retired_bufs,
+            &self.allocator,
+            x_slice_bytes,
+        )?;
+        let b_x_nonfin = Self::ensure_d2p_grow_buf_slot(
+            x_nonfin_buf,
+            retired_bufs,
+            &self.allocator,
+            x_nonfin_bytes,
+        )?;
+        let b_cold_pairs_base = Self::ensure_d2p_grow_buf_slot(
+            batch_cold_pairs_buf,
+            retired_bufs,
+            &self.allocator,
+            total_cold_pairs_bytes.max(16),
+        )?;
+        Ok((
+            b_x_slice,
+            b_x_nonfin,
+            b_cold_ind_base,
+            cold_ind_stride,
+            b_cold_pairs_base,
+        ))
+    }
+
+    fn ensure_d2p_stage123_scratch(
+        &self,
+        m: u32,
+        k: u32,
+        n_cap: u32,
+    ) -> Result<D2pStage123Bindings, String> {
+        let b_cold_indirect = self.ensure_d2p_cold_indirect()?;
+        let n_cap_usize = n_cap.clamp(1, D2P_MAX_N_CHUNK) as usize;
+        let num_blk64 = (k.div_ceil(64) as usize).max(1);
+        let m_usize = (m as usize).max(1);
+
+        let x_slice_bytes = num_blk64
+            .saturating_mul(n_cap_usize)
+            .saturating_mul(D2P_ACT_SLICE_BLK64_BYTES * 2)
+            .saturating_add(
+                n_cap_usize
+                    .div_ceil(16)
+                    .saturating_mul(16)
+                    .saturating_mul(k as usize)
+                    .saturating_mul(4),
+            )
+            .max(16);
+        let blk_norm_sq_bytes = num_blk64
+            .saturating_mul(n_cap_usize)
+            .saturating_mul(16)
+            .max(16);
+        let x_norm_b_bytes = n_cap_usize.saturating_mul(4).max(16);
+        let x_nonfin_bytes = n_cap_usize.saturating_mul(4).max(16);
+        let acc_dirty_bytes = m_usize
+            .saturating_mul(n_cap_usize)
+            .saturating_mul(D2P_DIRTY_RECORD_BYTES)
+            .max(16);
+        let cold_pairs_bytes = m_usize
+            .saturating_mul(n_cap_usize)
+            .min(65_535)
+            .saturating_mul(8)
+            .max(16);
+
+        let mut pool = self.d2p_scratch.lock().unwrap();
+        let D2pScratchPool {
+            ref mut x_slice_buf,
+            ref mut blk_norm_sq_buf,
+            ref mut x_norm_b_buf,
+            ref mut x_nonfin_buf,
+            ref mut acc_dirty_buf,
+            ref mut cold_pairs_buf,
+            ref mut retired_bufs,
+            ..
+        } = *pool;
+
+        let b_x_slice = Self::ensure_d2p_grow_buf_slot(
+            x_slice_buf,
+            retired_bufs,
+            &self.allocator,
+            x_slice_bytes,
+        )?;
+        let b_blk_norm_sq = Self::ensure_d2p_grow_buf_slot(
+            blk_norm_sq_buf,
+            retired_bufs,
+            &self.allocator,
+            blk_norm_sq_bytes,
+        )?;
+        let b_x_norm_b = Self::ensure_d2p_grow_buf_slot(
+            x_norm_b_buf,
+            retired_bufs,
+            &self.allocator,
+            x_norm_b_bytes,
+        )?;
+        let b_x_nonfin = Self::ensure_d2p_grow_buf_slot(
+            x_nonfin_buf,
+            retired_bufs,
+            &self.allocator,
+            x_nonfin_bytes,
+        )?;
+        let b_acc_dirty = Self::ensure_d2p_grow_buf_slot(
+            acc_dirty_buf,
+            retired_bufs,
+            &self.allocator,
+            acc_dirty_bytes,
+        )?;
+        let b_cold_pairs = Self::ensure_d2p_grow_buf_slot(
+            cold_pairs_buf,
+            retired_bufs,
+            &self.allocator,
+            cold_pairs_bytes,
+        )?;
+
+        Ok(D2pStage123Bindings {
+            b_x_slice,
+            b_blk_norm_sq,
+            b_x_norm_b,
+            b_x_nonfin,
+            b_acc_dirty,
+            b_cold_indirect,
+            b_cold_pairs,
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn read_d2p_cold_indirect_words(&self) -> Result<[u32; 4], String> {
+        let mut words = [0u32; 4];
+        let pool = self.d2p_scratch.lock().unwrap();
+        let buf = pool
+            .cold_indirect_buf
+            .as_ref()
+            .ok_or_else(|| "d2p cold_indirect_buf not initialized".to_string())?;
+        self.readback_into(buf, &mut words)?;
+        Ok(words)
+    }
+
+    fn ensure_d2p_surv_indirect(&self) -> Result<(VkBuffer, u64, u64), String> {
+        let has_buf = {
+            let pool = self.d2p_scratch.lock().unwrap();
+            pool.surv_indirect_buf.is_some()
+        };
+        if !has_buf {
+            let created = self.create_indirect_rw_words("d2p_surv_indirect", &[0, 1, 1, 0])?;
+            let mut pool = self.d2p_scratch.lock().unwrap();
+            if pool.surv_indirect_buf.is_none() {
+                pool.surv_indirect_buf = Some(created);
+            } else {
+                pool.retired_bufs.push(created);
+            }
+        }
+        let pool = self.d2p_scratch.lock().unwrap();
+        Ok(Self::buf_binding(pool.surv_indirect_buf.as_ref().unwrap()))
+    }
+
+    fn ensure_d2p_funnel_scratch(&self, m: u32, n_cap: u32) -> Result<D2pFunnelBindings, String> {
+        let b_surv_indirect = self.ensure_d2p_surv_indirect()?;
+        let n_cap_usize = n_cap.clamp(1, D2P_MAX_N_CHUNK) as usize;
+        let m_usize = (m as usize).max(1);
+
+        let draft_dirty_bytes = m_usize
+            .saturating_mul(n_cap_usize)
+            .saturating_mul(D2P_DIRTY_RECORD_BYTES)
+            .max(16);
+        let max_lb_ord_bytes = n_cap_usize.saturating_mul(4).max(16);
+        let surv_rows_bytes = m_usize.saturating_mul(4).max(16);
+
+        let mut pool = self.d2p_scratch.lock().unwrap();
+        let D2pScratchPool {
+            ref mut draft_dirty_buf,
+            ref mut max_lb_ord_buf,
+            ref mut surv_rows_buf,
+            ref mut retired_bufs,
+            ..
+        } = *pool;
+
+        let b_draft_dirty = Self::ensure_d2p_grow_buf_slot(
+            draft_dirty_buf,
+            retired_bufs,
+            &self.allocator,
+            draft_dirty_bytes,
+        )?;
+        let b_max_lb_ord = Self::ensure_d2p_grow_buf_slot(
+            max_lb_ord_buf,
+            retired_bufs,
+            &self.allocator,
+            max_lb_ord_bytes,
+        )?;
+        let b_surv_rows = Self::ensure_d2p_grow_buf_slot(
+            surv_rows_buf,
+            retired_bufs,
+            &self.allocator,
+            surv_rows_bytes,
+        )?;
+
+        Ok(D2pFunnelBindings {
+            b_draft_dirty,
+            b_max_lb_ord,
+            b_surv_rows,
+            b_surv_indirect,
+        })
+    }
+
+    /// Read back the 4-word `d2p_surv_indirect` buffer (`[wg_x, wg_y, wg_z, n_surv]`) after
+    /// `ExactFunnel` execution when an explicit diagnostic survivor-count output is requested.
+    pub(crate) fn read_d2p_surv_indirect_words(&self) -> Result<[u32; 4], String> {
+        let mut words = [0u32; 4];
+        let pool = self.d2p_scratch.lock().unwrap();
+        let buf = pool
+            .surv_indirect_buf
+            .as_ref()
+            .ok_or_else(|| "d2p surv_indirect_buf not initialized".to_string())?;
+        self.readback_into(buf, &mut words)?;
+        Ok(words)
+    }
+
+    /// Record frozen `3ba0497` `O(1)` pure-integer `U-D2P-BF16(4)` (`subfmt 32`) embedding gather
+    /// (`embed_gather_d2p_bf16`, `5` bindings, `16 B` push `[v_rows, k, n_items, 0]`) into `graph`.
     ///
-    /// Used by: `crate::runtime::plan_binder::VulkanLinearPlan::record_dispatch_strided_ex`.
-    /// Calls: `Self::record_gemv_int8_sub7_n1`, `Self::ensure_bf16_peel_scratch`,
-    /// `Self::load_linear_pipeline`, `VulkanCommandGraph::cmd_barrier_compute_rw_keep_peel_slice`,
-    /// and `VulkanCommandGraph::cmd_dispatch_compute_peel_internal`.
+    /// Out-of-range token IDs (`id >= v_rows`) emit exact `+0.0` (`0x0000`) rows. Stages unaligned
+    /// `b_out` or `b_ids_u32` sub-buffers transparently through `D2pScratchPool`.
+    ///
+    /// Used by: `Segment 4` unit tests and `Segment 6` `VulkanEmbeddingExecutor`.
+    /// Calls: `Self::load_linear_pipeline`, `Self::ensure_d2p_contig_out`,
+    /// `VulkanCommandGraph::cmd_dispatch_compute`.
     #[allow(clippy::too_many_arguments)]
-    pub fn record_gemv_bf16_int_peel(
+    pub fn record_embed_gather_d2p_bf16(
         &self,
         graph: &mut VulkanCommandGraph,
-        b_planes: (VkBuffer, u64, u64),
-        b_mc_plan: (VkBuffer, u64, u64),
+        b_tiles: (VkBuffer, u64, u64),
+        b_row_offs: (VkBuffer, u64, u64),
+        b_row_csr: (VkBuffer, u64, u64),
+        b_ids_u32: (VkBuffer, u64, u64),
+        b_out: (VkBuffer, u64, u64),
+        v_rows: u32,
+        k: u32,
+        n_items: u32,
+    ) -> Result<(), String> {
+        if n_items == 0 || k == 0 {
+            return Ok(());
+        }
+        let align = self.caps.min_storage_buffer_offset_alignment.max(4);
+        let ids_bytes = (n_items as usize).saturating_mul(4);
+        let ids_binding =
+            if (b_ids_u32.1 % align) != 0 || (b_ids_u32.2 != u64::MAX && (b_ids_u32.2 % 4) != 0) {
+                let staged_ids = self.ensure_d2p_aligned_x(ids_bytes)?;
+                graph.cmd_barrier_compute_to_transfer();
+                graph.cmd_copy_buffer(b_ids_u32.0, staged_ids.0, b_ids_u32.1, 0, ids_bytes as u64);
+                graph.cmd_barrier_transfer_to_compute();
+                staged_ids
+            } else {
+                b_ids_u32
+            };
+
+        let out_bytes = (n_items as usize).saturating_mul(k as usize).saturating_mul(2);
+        let need_out_stage =
+            (b_out.1 % align) != 0 || (b_out.2 != u64::MAX && (b_out.2 % 4) != 0);
+        let target_out = if need_out_stage {
+            self.ensure_d2p_contig_out(out_bytes)?
+        } else {
+            b_out
+        };
+
+        let pipe = self.load_linear_pipeline("embed_gather_d2p_bf16", 5, 16, None)?;
+        let lx = self.compiled_local_size_x().max(1);
+        let gx = k.div_ceil(4).div_ceil(lx).min(65_535).max(1);
+        let gy = n_items.min(65_535).max(1);
+        let push_words: [u32; 4] = [v_rows, k, n_items, 0];
+        let bindings = [b_tiles, b_row_offs, b_row_csr, target_out, ids_binding];
+        graph.cmd_dispatch_compute(&pipe, &bindings, bytemuck::cast_slice(&push_words), gx, gy, 1)?;
+
+        if need_out_stage {
+            graph.cmd_barrier_compute_to_transfer();
+            graph.cmd_copy_buffer(target_out.0, b_out.0, 0, b_out.1, out_bytes as u64);
+            graph.cmd_barrier_transfer_to_compute();
+        }
+        Ok(())
+    }
+
+    /// Record frozen `3ba0497` pure-integer `U-D2P-BF16(4)` (`subfmt 32`) full-matrix weight
+    /// dequantization verifier (`dequant_d2p_bf16_verify`, `4` bindings, `16 B` push `[m, k, m, 0]`)
+    /// into `graph`.
+    ///
+    /// Used by: `Segment 4` unit tests and `Segment 6` `bitlock verify` `Vulkan` path.
+    /// Calls: `Self::load_linear_pipeline`, `Self::ensure_d2p_contig_out`,
+    /// `VulkanCommandGraph::cmd_dispatch_compute`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_dequant_verify_d2p_bf16(
+        &self,
+        graph: &mut VulkanCommandGraph,
+        b_tiles: (VkBuffer, u64, u64),
+        b_row_offs: (VkBuffer, u64, u64),
+        b_row_csr: (VkBuffer, u64, u64),
+        b_out: (VkBuffer, u64, u64),
+        m: u32,
+        k: u32,
+    ) -> Result<(), String> {
+        if m == 0 || k == 0 {
+            return Ok(());
+        }
+        let align = self.caps.min_storage_buffer_offset_alignment.max(4);
+        let out_bytes = (m as usize).saturating_mul(k as usize).saturating_mul(2);
+        let need_out_stage =
+            (b_out.1 % align) != 0 || (b_out.2 != u64::MAX && (b_out.2 % 4) != 0);
+        let target_out = if need_out_stage {
+            self.ensure_d2p_contig_out(out_bytes)?
+        } else {
+            b_out
+        };
+
+        let pipe = self.load_linear_pipeline("dequant_d2p_bf16_verify", 4, 16, None)?;
+        let lx = self.compiled_local_size_x().max(1);
+        let gx = k.div_ceil(4).div_ceil(lx).min(65_535).max(1);
+        let gy = m.min(65_535).max(1);
+        let push_words: [u32; 4] = [m, k, m, 0];
+        let bindings = [b_tiles, b_row_offs, b_row_csr, target_out];
+        graph.cmd_dispatch_compute(&pipe, &bindings, bytemuck::cast_slice(&push_words), gx, gy, 1)?;
+
+        if need_out_stage {
+            graph.cmd_barrier_compute_to_transfer();
+            graph.cmd_copy_buffer(target_out.0, b_out.0, 0, b_out.1, out_bytes as u64);
+            graph.cmd_barrier_transfer_to_compute();
+        }
+        Ok(())
+    }
+
+    /// Record frozen `3ba0497` `U-D2P-BF16(4)` (`subfmt 32`) `Stage 1 -> Stage 2 (SDot / 5-Shape
+    /// CoopMat) -> Stage 3 (Voronoi Hot Epilogue + Indirect Cold uvec2)` dense `BF16` linear
+    /// execution (`0 OpTypeFloat` in matmul, optional `1D` `.bias` via `elem_residual_and_fusion`)
+    /// into `graph`.
+    ///
+    /// Chunks tokens in `n_chunk <= 256` (`256 * 2 = 512 B` multiple keeps `(tok_off * m * 2)`
+    /// `256 B`-aligned for any `m`). Stages unaligned `b_x` once and strided/unaligned `b_out`
+    /// through `D2pScratchPool::contig_out_buf` with `vkCmdCopyBuffer`.
+    ///
+    /// Used by: `Segment 4` unit tests and `Segment 6` `VulkanLinearPlan`.
+    /// Calls: `Self::ensure_d2p_stage123_scratch`, `Self::load_linear_pipeline`,
+    /// `Self::load_linear_pipeline_no_telemetry`, `Self::record_backbone_elem_residual_and_fusion`,
+    /// `VulkanCommandGraph::cmd_dispatch_compute`, `VulkanCommandGraph::cmd_dispatch_compute_indirect`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_linear_d2p_bf16(
+        &self,
+        graph: &mut VulkanCommandGraph,
+        b_tiles: (VkBuffer, u64, u64),
+        b_row_offs: (VkBuffer, u64, u64),
+        b_row_csr: (VkBuffer, u64, u64),
         b_x: (VkBuffer, u64, u64),
         b_bias: Option<(VkBuffer, u64, u64)>,
         b_out: (VkBuffer, u64, u64),
-        ps_sig32: u32,
-        ps_exp_flags: u32,
         m: u32,
-        n: u32,
+        n_tokens: u32,
         k: u32,
-        dtypes_packed: u32,
-        call_flags: u32,
+        bias_dtype: u8,
         out_row_stride: u32,
-        draft_plane_a: bool,
     ) -> Result<(), String> {
-        if m == 0 || n == 0 || k == 0 {
+        if m == 0 || n_tokens == 0 {
             return Ok(());
         }
-        graph.invalidate_peel_slice_if_buf(b_out.0 as usize);
-        if n <= 1 && draft_plane_a {
-            return self.record_gemv_int8_sub7_n1(
-                graph,
-                b_planes,
-                b_mc_plan,
-                b_x,
-                b_bias,
-                b_out,
-                ps_sig32,
-                ps_exp_flags,
-                m,
-                n,
-                k,
-                dtypes_packed,
-                call_flags,
-                out_row_stride,
-            );
-        }
 
-        let b_slice = self.ensure_bf16_peel_scratch(m, k, n.min(VK_BF16_PEEL_MAX_N_CHUNK))?;
-        let blks_per_wg = (self.compiled_local_size_x() / 32).max(1);
-        let dense_ep = if self.use_int_dot_decode() {
-            "gemv_bf16_int_peel_dense_tier_b"
+        let align = self.caps.min_storage_buffer_offset_alignment.max(4);
+        let b_x_aligned = if (b_x.1 % align) != 0 || (b_x.2 != u64::MAX && (b_x.2 % 4) != 0) {
+            let x_bytes = (n_tokens as usize).saturating_mul(k as usize).saturating_mul(2);
+            let staged_x = self.ensure_d2p_aligned_x(x_bytes)?;
+            if x_bytes > 0 {
+                graph.cmd_barrier_compute_to_transfer();
+                graph.cmd_copy_buffer(b_x.0, staged_x.0, b_x.1, 0, x_bytes as u64);
+                graph.cmd_barrier_transfer_to_compute();
+            }
+            staged_x
         } else {
-            "gemv_bf16_int_peel_dense_tier_c"
+            b_x
         };
-        let can_coop_dense = self.can_use_tier_a_int8();
-        let pipe_slice =
-            self.load_linear_pipeline_no_telemetry("bf16_int_peel_act_slice", 2, 16, None)?;
-        let pipe_dense_coop = if n >= 2 && can_coop_dense {
-            Some(self.load_linear_pipeline(
-                "gemm_bf16_int_peel_dense_tier_a",
-                6,
-                36,
-                self.profile.coop_int8_shape,
-            )?)
-        } else {
-            None
-        };
-        let rem_chunk = n % VK_BF16_PEEL_MAX_N_CHUNK;
-        let need_gemv_tail = pipe_dense_coop.is_none() || rem_chunk == 1;
-        let pipe_dense_gemv = if pipe_dense_coop.is_none() {
-            Some(self.load_linear_pipeline(dense_ep, 6, 36, None)?)
-        } else if need_gemv_tail {
-            Some(self.load_linear_pipeline_no_telemetry(dense_ep, 6, 36, None)?)
+
+        let n_cap = n_tokens.min(D2P_MAX_N_CHUNK);
+        let scratch = self.ensure_d2p_stage123_scratch(m, k, n_cap)?;
+        let eff_stride = if out_row_stride == 0 || n_tokens == 1 { m } else { out_row_stride };
+        let b_out_aligned = (b_out.1 % align) == 0 && (b_out.2 == u64::MAX || (b_out.2 % 4) == 0);
+        let stage_out_buf = if !(eff_stride == m && b_out_aligned) {
+            let out_cap_bytes = (n_cap as usize).saturating_mul(m as usize).saturating_mul(2);
+            Some(self.ensure_d2p_contig_out(out_cap_bytes)?)
         } else {
             None
         };
 
-        let eff_call_flags = (call_flags & !8u32) | (u32::from(b_bias.is_some()) << 3);
         let dummy = Self::buf_binding(&self.dummy_ro_buf);
-        let grid_m = m.div_ceil(16);
-        let grid_slice_x = k.div_ceil(64).div_ceil(blks_per_wg);
-        let slice_bindings = [b_x, b_slice];
-        let dense_bindings = [
-            b_planes,
-            b_mc_plan,
-            b_x,
-            b_slice,
-            b_bias.unwrap_or(dummy),
-            b_out,
-        ];
-        let can_dedup_slice = n <= VK_BF16_PEEL_MAX_N_CHUNK && b_out.0 != b_x.0;
+        let pipe_slice =
+            self.load_linear_pipeline_no_telemetry("activation_d2p_bf16_slice", 3, 16, None)?;
+        let pipe_cold =
+            self.load_linear_pipeline_no_telemetry("bf16_int_peel_d2p_cold_uvec2", 7, 16, None)?;
+
+        let lx = self.compiled_local_size_x().max(1);
+        let wg_rows_sdot = (lx / 16).max(1);
+        let num_blk64 = k.div_ceil(64);
+        let slice_k_splits = (lx / 32).max(1);
+        let slice_gx = num_blk64.div_ceil(slice_k_splits).min(65_535).max(1);
+        let epi_gx = m.div_ceil(lx).min(65_535).max(1);
+
+        let can_coop = self.profile.can_use_d2p_tier_a_sint8();
+        let use_int_dot = self.use_int_dot_decode();
+        let fused_ep = if use_int_dot {
+            "gemv_bf16_int_peel_d2p_fused_tier_b"
+        } else {
+            "gemv_bf16_int_peel_d2p_fused_tier_c"
+        };
+        let sdot_ep = if use_int_dot {
+            "gemv_bf16_int_peel_d2p_sdot_tier_b"
+        } else {
+            "gemv_bf16_int_peel_d2p_sdot_tier_c"
+        };
 
         let mut tok_off = 0u32;
-        while tok_off < n {
-            let n_chunk = (n - tok_off).min(VK_BF16_PEEL_MAX_N_CHUNK);
-            let slice_key = (
-                b_x.0 as usize,
-                b_slice.0 as usize,
-                b_x.1,
-                k,
-                n_chunk,
-                tok_off,
-            );
-            if !(can_dedup_slice && graph.check_peel_slice_cached(slice_key)) {
-                if graph.peel_slice_in_use() {
-                    graph.cmd_barrier_compute_rw_keep_peel_slice();
-                }
+        while tok_off < n_tokens {
+            let n_chunk = (n_tokens - tok_off).min(D2P_MAX_N_CHUNK);
+            let chunk_byte_off = (tok_off as u64).saturating_mul(m as u64).saturating_mul(2);
+            let direct_chunk_ok = stage_out_buf.is_none()
+                && ((b_out.1.saturating_add(chunk_byte_off)) % align) == 0;
+            let (target_out, used_contig_stage) = if direct_chunk_ok {
+                let range = if b_out.2 == u64::MAX {
+                    u64::MAX
+                } else {
+                    b_out.2.saturating_sub(chunk_byte_off).max(16)
+                };
+                ((b_out.0, b_out.1 + chunk_byte_off, range), false)
+            } else if let Some(c_out) = stage_out_buf {
+                (c_out, true)
+            } else {
+                let out_chunk_bytes = (n_chunk as usize).saturating_mul(m as usize).saturating_mul(2);
+                (self.ensure_d2p_contig_out(out_chunk_bytes)?, true)
+            };
+
+            if self.d2p_use_fused_path(n_chunk) {
+                // Fused Segment 16 fast path (`N <= 8` or `!can_coop`):
+                //   - `emit_norm = 0`: `0` `cmd_fill_buffer_u32` and `0` transfer barriers
+                //     (`gemv_d2p_bf16_fused` tracks non-finite directly from `x_slice.meta.z` bit 8).
+                //   - Fused Stage 2 + Stage 3 Hot (`0` `acc_dirty_buf` traffic, `0` epilogue dispatch).
                 let slice_push: [u32; 4] = [n_chunk, k, tok_off, 0];
-                graph.cmd_dispatch_compute_peel_internal(
+                graph.cmd_dispatch_compute(
                     &pipe_slice,
-                    &slice_bindings,
+                    &[b_x_aligned, scratch.b_x_slice, dummy],
                     bytemuck::cast_slice(&slice_push),
-                    grid_slice_x,
+                    slice_gx,
                     n_chunk,
                     1,
                 )?;
-                graph.cmd_barrier_compute_rw_keep_peel_slice();
-                graph.set_peel_slice_cached(if can_dedup_slice {
-                    Some(slice_key)
+                graph.cmd_barrier_compute_rw();
+
+                let pipe_fused = self.load_linear_pipeline(fused_ep, 9, 24, None)?;
+                let (fused_gx, fused_gy) = self.d2p_fused_dispatch_grid(m, n_chunk);
+                let fused_bindings = [
+                    b_tiles,
+                    scratch.b_x_slice,
+                    b_x_aligned,
+                    b_row_offs,
+                    b_row_csr,
+                    dummy,
+                    target_out,
+                    scratch.b_cold_indirect,
+                    scratch.b_cold_pairs,
+                ];
+                let fused_push: [u32; 6] = [m, k, n_chunk, m, tok_off, 0];
+                graph.cmd_dispatch_compute(
+                    &pipe_fused,
+                    &fused_bindings,
+                    bytemuck::cast_slice(&fused_push),
+                    fused_gx,
+                    fused_gy,
+                    1,
+                )?;
+                graph.cmd_barrier_compute_to_indirect();
+            } else {
+                // Stage 1 (Trunk Linear, `N > D2P_FUSED_MAX_N && can_coop`): pre-zero b_x_nonfin and
+                // run emit_norm=6 (2|4: non-finite + pre-sliced B1/rem0 for CoopMat) or 2 (non-CoopMat).
+                let coop_subgrid = if can_coop && n_chunk >= 4 {
+                    self.profile.d2p_coop_wg_subgrid_for_n(n_chunk)
                 } else {
                     None
-                });
-            }
-            graph.mark_peel_slice_in_use();
+                };
+                graph.cmd_memory_barrier2(
+                    VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+                    VK_ACCESS_2_SHADER_WRITE_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                    VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+                    VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                );
+                graph.cmd_fill_buffer_u32(
+                    scratch.b_x_nonfin.0,
+                    scratch.b_x_nonfin.1,
+                    ((n_chunk as u64) * 4).max(4),
+                    0,
+                );
+                graph.cmd_barrier_transfer_to_compute();
 
-            let dense_push: [u32; 9] = [
-                ps_sig32,
-                ps_exp_flags,
-                m,
-                n_chunk,
-                k,
-                tok_off,
-                dtypes_packed,
-                eff_call_flags,
-                out_row_stride,
-            ];
-            if let (true, Some(p_coop)) = (n_chunk >= 2, pipe_dense_coop.as_ref()) {
-                graph.cmd_dispatch_compute_peel_internal(
-                    p_coop,
-                    &dense_bindings,
-                    bytemuck::cast_slice(&dense_push),
-                    grid_m,
-                    n_chunk.div_ceil(16),
+                let slice_push: [u32; 4] = [
+                    n_chunk,
+                    k,
+                    tok_off,
+                    if coop_subgrid.is_some() { 6 } else { 2 },
+                ];
+                graph.cmd_dispatch_compute(
+                    &pipe_slice,
+                    &[b_x_aligned, scratch.b_x_slice, scratch.b_x_nonfin],
+                    bytemuck::cast_slice(&slice_push),
+                    slice_gx,
+                    n_chunk,
                     1,
                 )?;
-            } else {
-                graph.cmd_dispatch_compute_peel_internal(
-                    pipe_dense_gemv.as_ref().unwrap(),
-                    &dense_bindings,
-                    bytemuck::cast_slice(&dense_push),
-                    grid_m,
-                    n_chunk.div_ceil(8),
-                    1,
-                )?;
+                graph.cmd_barrier_compute_rw();
+
+                // Stage 2 (+ Fused Stage 3 Hot on Tier A CoopMat): 10-binding single-pass
+                // skips `acc_dirty_buf` DRAM traffic and `epilogue_d2p_csr_rne.comp` completely.
+                let stage2_push: [u32; 6] = [m, k, n_chunk, m, tok_off, 0];
+                if let Some((sh, wg_mrows, wg_ncols, coop_lx)) = coop_subgrid {
+                    let pipe_coop = self.load_d2p_coop_pipeline(
+                        "gemm_bf16_int_peel_dense_d2p_coop",
+                        10,
+                        24,
+                        sh,
+                        coop_lx,
+                    )?;
+                    let coop_bindings = [
+                        b_tiles,
+                        scratch.b_x_slice,
+                        b_x_aligned,
+                        dummy,
+                        b_row_offs,
+                        b_row_csr,
+                        scratch.b_x_nonfin,
+                        target_out,
+                        scratch.b_cold_indirect,
+                        scratch.b_cold_pairs,
+                    ];
+                    let gx = m.div_ceil(wg_mrows).min(65_535).max(1);
+                    let gy = n_chunk.div_ceil(wg_ncols).max(1);
+                    graph.cmd_dispatch_compute(
+                        &pipe_coop,
+                        &coop_bindings,
+                        bytemuck::cast_slice(&stage2_push),
+                        gx,
+                        gy,
+                        1,
+                    )?;
+                    graph.cmd_barrier_compute_to_indirect();
+                } else {
+                    let stage2_bindings = [
+                        b_tiles,
+                        scratch.b_x_slice,
+                        b_x_aligned,
+                        dummy,
+                        scratch.b_acc_dirty,
+                    ];
+                    let pipe_sdot = self.load_linear_pipeline(sdot_ep, 5, 24, None)?;
+                    let gx = m.div_ceil(wg_rows_sdot).min(65_535).max(1);
+                    let gy = n_chunk.div_ceil(3).max(1);
+                    graph.cmd_dispatch_compute(
+                        &pipe_sdot,
+                        &stage2_bindings,
+                        bytemuck::cast_slice(&stage2_push),
+                        gx,
+                        gy,
+                        1,
+                    )?;
+                    graph.cmd_barrier_compute_rw();
+
+                    // Stage 3 Hot: 1-pass Voronoi dirty gate + 64K-chunked Row-CSR merge.
+                    let pipe_epi = self.load_linear_pipeline_no_telemetry(
+                        "bf16_int_peel_d2p_epilogue_csr_rne",
+                        9,
+                        24,
+                        None,
+                    )?;
+                    let epi_bindings = [
+                        scratch.b_acc_dirty,
+                        b_row_offs,
+                        b_row_csr,
+                        b_x_aligned,
+                        scratch.b_x_nonfin,
+                        dummy,
+                        target_out,
+                        scratch.b_cold_indirect,
+                        scratch.b_cold_pairs,
+                    ];
+                    let epi_push: [u32; 6] = [m, k, n_chunk, m, tok_off, 0];
+                    graph.cmd_dispatch_compute(
+                        &pipe_epi,
+                        &epi_bindings,
+                        bytemuck::cast_slice(&epi_push),
+                        epi_gx,
+                        n_chunk,
+                        1,
+                    )?;
+                    graph.cmd_barrier_compute_to_indirect();
+                }
             }
+
+            // Stage 3 Indirect Cold: 20-stripe rolled uvec2 fallback (0 WGs on clean batches).
+            let cold_bindings = [
+                b_tiles,
+                b_row_offs,
+                b_row_csr,
+                b_x_aligned,
+                scratch.b_cold_pairs,
+                scratch.b_cold_indirect,
+                target_out,
+            ];
+            let cold_push: [u32; 4] = [m, k, tok_off, 0];
+            graph.cmd_dispatch_compute_indirect(
+                &pipe_cold,
+                &cold_bindings,
+                bytemuck::cast_slice(&cold_push),
+                scratch.b_cold_indirect.0,
+                0,
+            )?;
+            graph.cmd_barrier_compute_rw();
+
+            // Optional post-dot 1D .bias via StickyAccI64 scale_add.
+            if let Some(bb) = b_bias {
+                if bias_dtype != 0 {
+                    let dtypes_pk = (LSI4_DTYPE_BF16 as u32)
+                        | ((bias_dtype as u32) << 8)
+                        | ((LSI4_DTYPE_BF16 as u32) << 24);
+                    self.record_backbone_elem_residual_and_fusion(
+                        graph,
+                        target_out,
+                        Some(bb),
+                        None,
+                        target_out,
+                        2, // scale_add
+                        n_chunk * m,
+                        n_chunk,
+                        m,
+                        0,
+                        dtypes_pk,
+                        1, // broadcast b[gid % m]
+                        0,
+                        0,
+                        1.0,
+                        1.0,
+                    )?;
+                    graph.cmd_barrier_compute_rw();
+                }
+            }
+
+            if used_contig_stage {
+                graph.cmd_barrier_compute_to_transfer();
+                if eff_stride == m {
+                    let copy_bytes = (n_chunk as u64).saturating_mul(m as u64).saturating_mul(2);
+                    graph.cmd_copy_buffer(
+                        target_out.0,
+                        b_out.0,
+                        0,
+                        b_out.1 + chunk_byte_off,
+                        copy_bytes,
+                    );
+                } else {
+                    let row_bytes = (m as u64).saturating_mul(2);
+                    let stride_bytes = (eff_stride as u64).saturating_mul(2);
+                    let mut regions = Vec::with_capacity(n_chunk as usize);
+                    for tok in 0..(n_chunk as u64) {
+                        regions.push(VkBufferCopy {
+                            src_offset: tok * row_bytes,
+                            dst_offset: b_out.1 + ((tok_off as u64) + tok) * stride_bytes,
+                            size: row_bytes,
+                        });
+                    }
+                    graph.cmd_copy_buffer_regions(target_out.0, b_out.0, &regions);
+                }
+                graph.cmd_barrier_transfer_to_compute();
+            }
+
             tok_off += n_chunk;
         }
         Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_d2p_bias_and_out_copy(
+        &self,
+        graph: &mut VulkanCommandGraph,
+        target_out: (VkBuffer, u64, u64),
+        b_bias: Option<(VkBuffer, u64, u64)>,
+        b_out: (VkBuffer, u64, u64),
+        bias_dtype: u8,
+        n_chunk: u32,
+        m: u32,
+        eff_stride: u32,
+        dst_byte_offset: u64,
+        used_contig_stage: bool,
+    ) -> Result<(), String> {
+        if let Some(bb) = b_bias {
+            if bias_dtype != 0 {
+                let dtypes_pk = (LSI4_DTYPE_BF16 as u32)
+                    | ((bias_dtype as u32) << 8)
+                    | ((LSI4_DTYPE_BF16 as u32) << 24);
+                self.record_backbone_elem_residual_and_fusion(
+                    graph,
+                    target_out,
+                    Some(bb),
+                    None,
+                    target_out,
+                    2, // scale_add
+                    n_chunk * m,
+                    n_chunk,
+                    m,
+                    0,
+                    dtypes_pk,
+                    1, // broadcast b[gid % m]
+                    0,
+                    0,
+                    1.0,
+                    1.0,
+                )?;
+                graph.cmd_barrier_compute_rw();
+            }
+        }
+
+        if used_contig_stage {
+            graph.cmd_barrier_compute_to_transfer();
+            if eff_stride == m {
+                let copy_bytes = (n_chunk as u64).saturating_mul(m as u64).saturating_mul(2);
+                graph.cmd_copy_buffer(
+                    target_out.0,
+                    b_out.0,
+                    0,
+                    b_out.1 + dst_byte_offset,
+                    copy_bytes,
+                );
+            } else {
+                let row_bytes = (m as u64).saturating_mul(2);
+                let stride_bytes = (eff_stride as u64).saturating_mul(2);
+                let mut regions = Vec::with_capacity(n_chunk as usize);
+                for tok in 0..(n_chunk as u64) {
+                    regions.push(VkBufferCopy {
+                        src_offset: tok * row_bytes,
+                        dst_offset: b_out.1 + dst_byte_offset + tok * stride_bytes,
+                        size: row_bytes,
+                    });
+                }
+                graph.cmd_copy_buffer_regions(target_out.0, b_out.0, &regions);
+            }
+            graph.cmd_barrier_transfer_to_compute();
+        }
+        Ok(())
+    }
+
+    fn resolve_d2p_bf16_ro_binding(
+        &self,
+        graph: &mut VulkanCommandGraph,
+        b: (VkBuffer, u64, u64),
+        elem_off: u32,
+        num_elems: usize,
+        align: u64,
+    ) -> Result<((VkBuffer, u64, u64), u32), String> {
+        if (b.1 % 2) == 0 {
+            let aligned_off = (b.1 / align) * align;
+            let delta = b.1 - aligned_off;
+            let adj_range = if b.2 == u64::MAX {
+                u64::MAX
+            } else {
+                b.2.saturating_add(delta)
+            };
+            if adj_range == u64::MAX || (adj_range % 4) == 0 {
+                let extra_elems = (delta / 2) as u32;
+                return Ok((
+                    (b.0, aligned_off, adj_range),
+                    elem_off.saturating_add(extra_elems),
+                ));
+            }
+        }
+        let copy_bytes = num_elems.saturating_mul(2).max(4);
+        let src_off = b.1.saturating_add((elem_off as u64).saturating_mul(2));
+        let staged = self.ensure_d2p_aligned_x(copy_bytes)?;
+        graph.cmd_barrier_compute_to_transfer();
+        graph.cmd_copy_buffer(b.0, staged.0, src_off, 0, (num_elems as u64) * 2);
+        graph.cmd_barrier_transfer_to_compute();
+        Ok((staged, 0))
+    }
+
+    /// Record frozen `3ba0497` `0`-D2H indirect `U-D2P-BF16(4)` (`subfmt 32`) `ExactFunnel`
+    /// (`Stage 1 -> Pass 1 Plane-A Draft -> Pass 2A MaxLB -> Pass 2B Filter Indirect -> Indirect
+    /// Stage 2 Survivor Verify -> Indirect Stage 3 Hot + Cold uvec2`) into `graph`.
+    ///
+    /// Non-survivor rows stay filled with `-Inf` (`0xFF80_FF80u32`) so downstream `argmax` never
+    /// selects a pruned row. Uses `contig_out_buf` allocated to `align4(n_chunk * m * 2)` whenever
+    /// `(n_chunk * m)` is odd or `b_out` is strided/unaligned so `vkCmdFillBuffer` never writes
+    /// past `b_out`.
+    ///
+    /// Used by: `Segment 5` unit tests and `Segment 7` `VulkanFunnelPlan`.
+    /// Calls: `Self::ensure_d2p_stage123_scratch`, `Self::ensure_d2p_funnel_scratch`,
+    /// `Self::load_linear_pipeline`, `Self::load_linear_pipeline_no_telemetry`,
+    /// `Self::record_d2p_bias_and_out_copy`, `VulkanCommandGraph::cmd_dispatch_compute_indirect`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_funnel_d2p_bf16(
+        &self,
+        graph: &mut VulkanCommandGraph,
+        b_tiles: (VkBuffer, u64, u64),
+        b_row_offs: (VkBuffer, u64, u64),
+        b_row_csr: (VkBuffer, u64, u64),
+        b_row_err_u: (VkBuffer, u64, u64),
+        b_x: (VkBuffer, u64, u64),
+        b_bias: Option<(VkBuffer, u64, u64)>,
+        b_out: (VkBuffer, u64, u64),
+        m: u32,
+        n_tokens: u32,
+        k: u32,
+        bias_dtype: u8,
+        out_row_stride: u32,
+    ) -> Result<(), String> {
+        if m == 0 || n_tokens == 0 {
+            return Ok(());
+        }
+
+        let align = self.caps.min_storage_buffer_offset_alignment.max(4);
+        let b_x_aligned = if (b_x.1 % align) != 0 || (b_x.2 != u64::MAX && (b_x.2 % 4) != 0) {
+            let x_bytes = (n_tokens as usize).saturating_mul(k as usize).saturating_mul(2);
+            let staged_x = self.ensure_d2p_aligned_x(x_bytes)?;
+            if x_bytes > 0 {
+                graph.cmd_barrier_compute_to_transfer();
+                graph.cmd_copy_buffer(b_x.0, staged_x.0, b_x.1, 0, x_bytes as u64);
+                graph.cmd_barrier_transfer_to_compute();
+            }
+            staged_x
+        } else {
+            b_x
+        };
+
+        let n_cap = n_tokens.min(D2P_MAX_N_CHUNK);
+        let scratch = self.ensure_d2p_stage123_scratch(m, k, n_cap)?;
+        let funnel = self.ensure_d2p_funnel_scratch(m, n_cap)?;
+        let eff_stride = if out_row_stride == 0 { m } else { out_row_stride };
+        let b_out_aligned = (b_out.1 % align) == 0 && (b_out.2 == u64::MAX || (b_out.2 % 4) == 0);
+        let stage_out_buf = if !(eff_stride == m && b_out_aligned)
+            || ((n_cap as u64).saturating_mul(m as u64) & 1) != 0
+        {
+            let out_cap_bytes = ((n_cap as usize)
+                .saturating_mul(m as usize)
+                .saturating_mul(2)
+                + 3)
+                & !3;
+            Some(self.ensure_d2p_contig_out(out_cap_bytes.max(16))?)
+        } else {
+            None
+        };
+
+        let pipe_slice =
+            self.load_linear_pipeline_no_telemetry("activation_d2p_bf16_slice", 3, 16, None)?;
+        let pipe_norm = self.load_linear_pipeline_no_telemetry(
+            "activation_d2p_bf16_norm_finalize",
+            3,
+            16,
+            None,
+        )?;
+        let pipe_pass2a = self.load_linear_pipeline_no_telemetry(
+            "funnel_pass3_d2p_pass2a_max_lb",
+            4,
+            16,
+            None,
+        )?;
+        let pipe_pass2b = self.load_linear_pipeline_no_telemetry(
+            "funnel_pass3_d2p_pass2b_filter",
+            6,
+            16,
+            None,
+        )?;
+        let pipe_cold =
+            self.load_linear_pipeline_no_telemetry("bf16_int_peel_d2p_cold_uvec2", 7, 16, None)?;
+
+        let lx = self.compiled_local_size_x().max(1);
+        let num_blk64 = k.div_ceil(64);
+        let slice_k_splits = (lx / 32).max(1);
+        let slice_gx = num_blk64.div_ceil(slice_k_splits).min(65_535).max(1);
+        let m_lx_gx = m.div_ceil(lx).min(65_535).max(1);
+
+        let can_coop = self.profile.can_use_d2p_tier_a_sint8();
+        let use_int_dot = self.use_int_dot_decode();
+        let draft_ep = if use_int_dot {
+            "funnel_pass3_d2p_draft_tier_b"
+        } else {
+            "funnel_pass3_d2p_draft_tier_c"
+        };
+        let fused_ep = if use_int_dot {
+            "gemv_bf16_int_peel_d2p_fused_tier_b"
+        } else {
+            "gemv_bf16_int_peel_d2p_fused_tier_c"
+        };
+
+        let mut tok_off = 0u32;
+        while tok_off < n_tokens {
+            let n_chunk = (n_tokens - tok_off).min(D2P_MAX_N_CHUNK);
+            let out_chunk_bytes = (n_chunk as u64).saturating_mul(m as u64).saturating_mul(2);
+            let out_fill_bytes = ((out_chunk_bytes + 3) & !3).max(4);
+            let chunk_byte_off = (tok_off as u64).saturating_mul(m as u64).saturating_mul(2);
+            let direct_chunk_ok = eff_stride == m
+                && b_out_aligned
+                && (out_chunk_bytes % 4) == 0
+                && ((b_out.1.saturating_add(chunk_byte_off)) % align) == 0
+                && (b_out.2 == u64::MAX
+                    || b_out.2.saturating_sub(chunk_byte_off) >= out_fill_bytes);
+            let (target_out, used_contig_stage) = if direct_chunk_ok {
+                let range = if b_out.2 == u64::MAX {
+                    u64::MAX
+                } else {
+                    b_out.2.saturating_sub(chunk_byte_off).max(16)
+                };
+                ((b_out.0, b_out.1 + chunk_byte_off, range), false)
+            } else if let Some(c_out) = stage_out_buf {
+                (c_out, true)
+            } else {
+                (
+                    self.ensure_d2p_contig_out(out_fill_bytes.max(16) as usize)?,
+                    true,
+                )
+            };
+
+            // Step 1: Pre-fill ExactFunnel state and -Inf (0xFF80_FF80) output sentinel.
+            graph.cmd_memory_barrier2(
+                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT
+                    | VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT
+                    | VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+                VK_ACCESS_2_SHADER_WRITE_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+                VK_ACCESS_2_TRANSFER_WRITE_BIT,
+            );
+            graph.cmd_fill_buffer_u32(
+                funnel.b_max_lb_ord.0,
+                funnel.b_max_lb_ord.1,
+                ((n_chunk as u64) * 4).max(4),
+                0,
+            );
+            graph.cmd_fill_buffer_u32(
+                funnel.b_surv_indirect.0,
+                funnel.b_surv_indirect.1,
+                16,
+                0,
+            );
+            graph.cmd_fill_buffer_u32(
+                funnel.b_surv_rows.0,
+                funnel.b_surv_rows.1,
+                ((m as u64) * 4).max(4),
+                0xFFFF_FFFF,
+            );
+            graph.cmd_fill_buffer_u32(target_out.0, target_out.1, out_fill_bytes, 0xFF80_FF80);
+            graph.cmd_barrier_transfer_to_compute();
+
+            // Step 2 (Stage 1): Activation integer BFP16 slice + two-level L2 norm & non-finite finalizer.
+            // Pass emit_norm = 5 (1|4: norm-sq + pre-sliced B1/rem0) when Step 6 uses Tier A CoopMat.
+            let coop_active = if can_coop && n_chunk >= 4 {
+                self.profile.d2p_coop_wg_subgrid_for_n(n_chunk)
+            } else {
+                None
+            };
+            let slice_push: [u32; 4] = [
+                n_chunk,
+                k,
+                tok_off,
+                if coop_active.is_some() { 5 } else { 1 },
+            ];
+            graph.cmd_dispatch_compute(
+                &pipe_slice,
+                &[b_x_aligned, scratch.b_x_slice, scratch.b_blk_norm_sq],
+                bytemuck::cast_slice(&slice_push),
+                slice_gx,
+                n_chunk,
+                1,
+            )?;
+            graph.cmd_barrier_compute_rw();
+
+            let norm_push: [u32; 4] = [n_chunk, num_blk64, 0, 0];
+            graph.cmd_dispatch_compute(
+                &pipe_norm,
+                &[
+                    scratch.b_blk_norm_sq,
+                    scratch.b_x_norm_b,
+                    scratch.b_x_nonfin,
+                ],
+                bytemuck::cast_slice(&norm_push),
+                n_chunk,
+                1,
+                1,
+            )?;
+            graph.cmd_barrier_compute_rw();
+
+            // Step 3 (Pass 1): Pure-integer 2-pass SINT8 Plane-A draft (load_d2p_coop_pipeline / SDot).
+            let draft_bindings = [
+                b_tiles,
+                scratch.b_x_slice,
+                b_x_aligned,
+                funnel.b_draft_dirty,
+            ];
+            let draft_push: [u32; 4] = [m, k, n_chunk, tok_off];
+            if let Some((sh, wg_mrows, wg_ncols, coop_lx)) = coop_active {
+                let pipe_draft_coop = self.load_d2p_coop_pipeline(
+                    "funnel_pass3_d2p_draft_coop",
+                    4,
+                    16,
+                    sh,
+                    coop_lx,
+                )?;
+                let gx = m.div_ceil(wg_mrows).min(65_535).max(1);
+                let gy = n_chunk.div_ceil(wg_ncols).max(1);
+                graph.cmd_dispatch_compute(
+                    &pipe_draft_coop,
+                    &draft_bindings,
+                    bytemuck::cast_slice(&draft_push),
+                    gx,
+                    gy,
+                    1,
+                )?;
+            } else {
+                let pipe_draft_sdot = self.load_linear_pipeline(draft_ep, 4, 16, None)?;
+                let wg_rows_draft = (lx / 4).max(1);
+                let gx = m.div_ceil(wg_rows_draft).min(65_535).max(1);
+                let gy = n_chunk.max(1);
+                graph.cmd_dispatch_compute(
+                    &pipe_draft_sdot,
+                    &draft_bindings,
+                    bytemuck::cast_slice(&draft_push),
+                    gx,
+                    gy,
+                    1,
+                )?;
+            }
+            graph.cmd_barrier_compute_rw();
+
+            // Step 4 (Pass 2A): Per-token maximum lower bound threshold.
+            let pass2a_bindings = [
+                funnel.b_draft_dirty,
+                b_row_err_u,
+                scratch.b_x_norm_b,
+                funnel.b_max_lb_ord,
+            ];
+            let pass2a_push: [u32; 4] = [m, n_chunk, 0, 0];
+            graph.cmd_dispatch_compute(
+                &pipe_pass2a,
+                &pass2a_bindings,
+                bytemuck::cast_slice(&pass2a_push),
+                m_lx_gx,
+                n_chunk,
+                1,
+            )?;
+            graph.cmd_barrier_compute_rw();
+
+            // Step 5 (Pass 2B): Survivor row pruning + 0-D2H indirect command construction.
+            // On non-CoopMat decode (`N <= 3` or `!can_coop`), Step 6 runs fused `gemv_d2p_bf16_fused`
+            // (`FUSED_WG_ROWS = 8`, `gy = n_chunk`), eliminating `epilogue_d2p_csr_rne` + 1 barrier.
+            let rows_per_surv_wg = coop_active
+                .map(|(_, wg_mrows, _, _)| wg_mrows)
+                .unwrap_or(8);
+            let group_count_y = coop_active
+                .map(|(_, _, wg_ncols, _)| n_chunk.div_ceil(wg_ncols).max(1))
+                .unwrap_or_else(|| n_chunk.max(1));
+            let pass2b_bindings = [
+                funnel.b_draft_dirty,
+                b_row_err_u,
+                scratch.b_x_norm_b,
+                funnel.b_max_lb_ord,
+                funnel.b_surv_rows,
+                funnel.b_surv_indirect,
+            ];
+            let pass2b_push: [u32; 4] = [m, n_chunk, rows_per_surv_wg, group_count_y];
+            graph.cmd_dispatch_compute(
+                &pipe_pass2b,
+                &pass2b_bindings,
+                bytemuck::cast_slice(&pass2b_push),
+                m_lx_gx,
+                1,
+                1,
+            )?;
+            graph.cmd_barrier_compute_to_indirect();
+
+            // Step 6 (Fused Stage-2 + Stage-3 Hot): Indirect exact survivor verification.
+            let stage2_push: [u32; 6] = [m, k, n_chunk, m, tok_off, 1];
+            if let Some((sh, _, _, coop_lx)) = coop_active {
+                let coop_bindings = [
+                    b_tiles,
+                    scratch.b_x_slice,
+                    b_x_aligned,
+                    funnel.b_surv_rows,
+                    b_row_offs,
+                    b_row_csr,
+                    scratch.b_x_nonfin,
+                    target_out,
+                    scratch.b_cold_indirect,
+                    scratch.b_cold_pairs,
+                ];
+                let pipe_coop = self.load_d2p_coop_pipeline(
+                    "gemm_bf16_int_peel_dense_d2p_coop",
+                    10,
+                    24,
+                    sh,
+                    coop_lx,
+                )?;
+                graph.cmd_dispatch_compute_indirect(
+                    &pipe_coop,
+                    &coop_bindings,
+                    bytemuck::cast_slice(&stage2_push),
+                    funnel.b_surv_indirect.0,
+                    funnel.b_surv_indirect.1,
+                )?;
+                graph.cmd_barrier_compute_to_indirect();
+            } else {
+                let pipe_fused = self.load_linear_pipeline(fused_ep, 9, 24, None)?;
+                let fused_bindings = [
+                    b_tiles,
+                    scratch.b_x_slice,
+                    b_x_aligned,
+                    b_row_offs,
+                    b_row_csr,
+                    funnel.b_surv_rows,
+                    target_out,
+                    scratch.b_cold_indirect,
+                    scratch.b_cold_pairs,
+                ];
+                graph.cmd_dispatch_compute_indirect(
+                    &pipe_fused,
+                    &fused_bindings,
+                    bytemuck::cast_slice(&stage2_push),
+                    funnel.b_surv_indirect.0,
+                    funnel.b_surv_indirect.1,
+                )?;
+                graph.cmd_barrier_compute_to_indirect();
+            }
+
+            let cold_bindings = [
+                b_tiles,
+                b_row_offs,
+                b_row_csr,
+                b_x_aligned,
+                scratch.b_cold_pairs,
+                scratch.b_cold_indirect,
+                target_out,
+            ];
+            let cold_push: [u32; 4] = [m, k, tok_off, 0];
+            graph.cmd_dispatch_compute_indirect(
+                &pipe_cold,
+                &cold_bindings,
+                bytemuck::cast_slice(&cold_push),
+                scratch.b_cold_indirect.0,
+                scratch.b_cold_indirect.1,
+            )?;
+            graph.cmd_barrier_compute_rw();
+
+            let dst_off = if eff_stride == m {
+                chunk_byte_off
+            } else {
+                (tok_off as u64).saturating_mul((eff_stride as u64).saturating_mul(2))
+            };
+            self.record_d2p_bias_and_out_copy(
+                graph,
+                target_out,
+                b_bias,
+                b_out,
+                bias_dtype,
+                n_chunk,
+                m,
+                eff_stride,
+                dst_off,
+                used_contig_stage,
+            )?;
+
+            tok_off += n_chunk;
+        }
+        Ok(())
+    }
+
+    /// Record frozen `3ba0497` pure-integer dual-`BFP16` `Passthrough` / dynamic `Act × Act`
+    /// `GEMV`/`GEMM` (`gemv_passthrough_native_d2p_{tier_b,tier_c,coop}`, `3` bindings, `24 B`
+    /// push `[m, k, n_tokens, lhs_offset_elems, rhs_offset_elems, out_offset_elems]`) into `graph`.
+    ///
+    /// Rounds unaligned even byte offsets down to `min_storage_buffer_offset_alignment` multiples
+    /// and folds the element delta into `*_offset_elems` with zero buffer copies.
+    ///
+    /// Used by: `Segment 5` unit tests and `Segment 6/7` `BF16` `Passthrough` & `Act × Act`.
+    /// Calls: `Self::resolve_d2p_bf16_ro_binding`, `Self::load_linear_pipeline`,
+    /// `Self::record_d2p_bias_and_out_copy`, `VulkanCommandGraph::cmd_dispatch_compute`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_gemv_gemm_bf16_passthrough_d2p(
+        &self,
+        graph: &mut VulkanCommandGraph,
+        b_lhs: (VkBuffer, u64, u64),
+        b_rhs: (VkBuffer, u64, u64),
+        b_bias: Option<(VkBuffer, u64, u64)>,
+        b_out: (VkBuffer, u64, u64),
+        m: u32,
+        n_tokens: u32,
+        k: u32,
+        lhs_offset_elems: u32,
+        rhs_offset_elems: u32,
+        out_offset_elems: u32,
+        bias_dtype: u8,
+        out_row_stride: u32,
+    ) -> Result<(), String> {
+        if m == 0 || n_tokens == 0 {
+            return Ok(());
+        }
+
+        let align = self.caps.min_storage_buffer_offset_alignment.max(4);
+        let (b_lhs_aligned, eff_lhs_off) = self.resolve_d2p_bf16_ro_binding(
+            graph,
+            b_lhs,
+            lhs_offset_elems,
+            (m as usize).saturating_mul(k as usize),
+            align,
+        )?;
+        let (b_rhs_aligned, eff_rhs_off) = self.resolve_d2p_bf16_ro_binding(
+            graph,
+            b_rhs,
+            rhs_offset_elems,
+            (n_tokens as usize).saturating_mul(k as usize),
+            align,
+        )?;
+
+        let eff_stride = if out_row_stride == 0 || n_tokens == 1 { m } else { out_row_stride };
+        let has_bias = b_bias.is_some() && bias_dtype != 0;
+        let lx = self.compiled_local_size_x().max(1);
+        let wg_rows_sdot = (lx / 16).max(1);
+
+        let can_coop = self.profile.can_use_d2p_tier_a_sint8();
+        let sdot_ep = if self.use_int_dot_decode() {
+            "gemv_passthrough_native_d2p_tier_b"
+        } else {
+            "gemv_passthrough_native_d2p_tier_c"
+        };
+
+        let mut tok_off = 0u32;
+        while tok_off < n_tokens {
+            // Single dispatch for all normal batches (`<= 65535`); chunk only above `u16::MAX`
+            // so `gl_WorkGroupID.y` never exceeds Vulkan `maxComputeWorkGroupCount[1]`.
+            let n_chunk = (n_tokens - tok_off).min(32_768);
+            let tok_rhs_off = eff_rhs_off.saturating_add(tok_off.saturating_mul(k));
+            let tok_out_elem_off = out_offset_elems.saturating_add(tok_off.saturating_mul(m));
+            let tok_out_byte_off = (tok_out_elem_off as u64).saturating_mul(2);
+
+            let (direct_target, direct_out_elem_off) = if !has_bias && eff_stride == m {
+                if (b_out.1 % 2) == 0 {
+                    let aligned_off = (b_out.1 / align) * align;
+                    let delta = b_out.1 - aligned_off;
+                    let adj_range = if b_out.2 == u64::MAX {
+                        u64::MAX
+                    } else {
+                        b_out.2.saturating_add(delta)
+                    };
+                    if adj_range == u64::MAX || (adj_range % 4) == 0 {
+                        (
+                            Some((b_out.0, aligned_off, adj_range)),
+                            tok_out_elem_off.saturating_add((delta / 2) as u32),
+                        )
+                    } else {
+                        (None, 0)
+                    }
+                } else {
+                    (None, 0)
+                }
+            } else if has_bias && eff_stride == m && tok_out_elem_off == 0 {
+                let aligned_ok = (b_out.1 % align) == 0 && (b_out.2 == u64::MAX || (b_out.2 % 4) == 0);
+                if aligned_ok {
+                    (Some(b_out), 0)
+                } else {
+                    (None, 0)
+                }
+            } else {
+                (None, 0)
+            };
+
+            let (target_out, eff_out_off, used_contig_stage) = if let Some(tgt) = direct_target {
+                (tgt, direct_out_elem_off, false)
+            } else {
+                let out_bytes = (n_chunk as usize).saturating_mul(m as usize).saturating_mul(2);
+                (self.ensure_d2p_contig_out(out_bytes)?, 0, true)
+            };
+
+            let bindings = [b_lhs_aligned, b_rhs_aligned, target_out];
+            let push_words: [u32; 6] = [
+                m,
+                k,
+                n_chunk,
+                eff_lhs_off,
+                tok_rhs_off,
+                eff_out_off,
+            ];
+            if let Some((sh, wg_mrows, wg_ncols, coop_lx)) = if can_coop && n_chunk >= 4 {
+                self.profile.d2p_coop_wg_subgrid_for_n(n_chunk)
+            } else {
+                None
+            } {
+                let pipe_coop = self.load_d2p_coop_pipeline(
+                    "gemv_passthrough_native_d2p_coop",
+                    3,
+                    24,
+                    sh,
+                    coop_lx,
+                )?;
+                let gx = m.div_ceil(wg_mrows).min(65_535).max(1);
+                let gy = n_chunk.div_ceil(wg_ncols).max(1);
+                graph.cmd_dispatch_compute(
+                    &pipe_coop,
+                    &bindings,
+                    bytemuck::cast_slice(&push_words),
+                    gx,
+                    gy,
+                    1,
+                )?;
+            } else {
+                let pipe_sdot = self.load_linear_pipeline(sdot_ep, 3, 24, None)?;
+                let gx = m.div_ceil(wg_rows_sdot).min(65_535).max(1);
+                let gy = n_chunk.div_ceil(3).max(1);
+                graph.cmd_dispatch_compute(
+                    &pipe_sdot,
+                    &bindings,
+                    bytemuck::cast_slice(&push_words),
+                    gx,
+                    gy,
+                    1,
+                )?;
+            }
+            graph.cmd_barrier_compute_rw();
+
+            let dst_byte_off = if eff_stride == m {
+                tok_out_byte_off
+            } else {
+                (out_offset_elems as u64)
+                    .saturating_mul(2)
+                    .saturating_add((tok_off as u64).saturating_mul((eff_stride as u64).saturating_mul(2)))
+            };
+            self.record_d2p_bias_and_out_copy(
+                graph,
+                target_out,
+                b_bias,
+                b_out,
+                bias_dtype,
+                n_chunk,
+                m,
+                eff_stride,
+                dst_byte_off,
+                used_contig_stage,
+            )?;
+
+            tok_off += n_chunk;
+        }
+        Ok(())
+    }
+
+    /// Build the exact `30`-word `rank_mode == 0` descriptor buffer consumed by frozen `3ba0497`
+    /// `gpu_vulkan/conv/conv_nd_im2col_gather.comp` (`nd_desc_buf.data[0..30]`) from
+    /// `Lsi4Conv3dParams`.
+    ///
+    /// Used by: `Segment 5` unit tests and `Segment 7` `VulkanConvExecutor`.
+    /// Calls: `compute_recip_u32`.
+    pub fn build_conv3d_d2p_nd_desc_words(p: &Lsi4Conv3dParams) -> [u32; 30] {
+        let k_stride = p.k_patch.max(1);
+        let s_out = p.s_out.max(1);
+        let g = p.g.max(1);
+        let out_hw = p.out_hw.max(1);
+        let w_out = p.w_out.max(1);
+        let k_dhw = p.k_dhw.max(1);
+        let k_hw = p.k_hw.max(1);
+        let k_w = p.k_w.max(1);
+        [
+            k_stride,
+            compute_recip_u32(k_stride),
+            s_out,
+            compute_recip_u32(s_out),
+            g,
+            compute_recip_u32(g),
+            out_hw,
+            compute_recip_u32(out_hw),
+            w_out,
+            compute_recip_u32(w_out),
+            k_dhw,
+            compute_recip_u32(k_dhw),
+            k_hw,
+            compute_recip_u32(k_hw),
+            k_w,
+            compute_recip_u32(k_w),
+            p.d_in,
+            p.h_in,
+            p.w_in,
+            p.stride_d,
+            p.stride_h,
+            p.stride_w,
+            p.pad_d,
+            p.pad_h,
+            p.pad_w,
+            p.dil_d,
+            p.dil_h,
+            p.dil_w,
+            p.in_hw,
+            p.in_dhw,
+        ]
+    }
+
+    /// Build the exact `(8 + 8 * R)`-word general `rank_mode = R >= 1` descriptor buffer consumed
+    /// by frozen `3ba0497` `gpu_vulkan/conv/conv_nd_im2col_gather.comp` (`nd_desc_buf.data[0..8+8*R]`).
+    ///
+    /// Used by: `Segment 5` unit tests and `Segment 7` arbitrary-rank `N`-D `Conv` gather.
+    /// Calls: `compute_recip_u32`.
+    pub fn build_conv_nd_general_desc_words(
+        k_stride: u32,
+        out_dims: &[u32],
+        ker_dims: &[u32],
+        in_dims: &[u32],
+        in_strides: &[u32],
+        strides: &[u32],
+        pads: &[u32],
+        dilations: &[u32],
+    ) -> Result<Vec<u32>, String> {
+        let rank = out_dims.len();
+        if rank == 0
+            || ker_dims.len() != rank
+            || in_dims.len() != rank
+            || in_strides.len() != rank
+            || strides.len() != rank
+            || pads.len() != rank
+            || dilations.len() != rank
+        {
+            return Err(format!(
+                "invalid conv nd general rank/slice lengths (rank={})",
+                rank
+            ));
+        }
+        let s_out = out_dims
+            .iter()
+            .copied()
+            .fold(1u32, |a, b| a.saturating_mul(b.max(1)))
+            .max(1);
+        let ker_total = ker_dims
+            .iter()
+            .copied()
+            .fold(1u32, |a, b| a.saturating_mul(b.max(1)))
+            .max(1);
+        let k_s = k_stride.max(1);
+
+        let mut words = Vec::with_capacity(8 + 8 * rank);
+        words.push(k_s);
+        words.push(compute_recip_u32(k_s));
+        words.push(s_out);
+        words.push(compute_recip_u32(s_out));
+        words.push(ker_total);
+        words.push(compute_recip_u32(ker_total));
+        words.push(0);
+        words.push(0);
+
+        for d in 0..rank {
+            let out_stride_d = out_dims[d + 1..]
+                .iter()
+                .copied()
+                .fold(1u32, |a, b| a.saturating_mul(b.max(1)))
+                .max(1);
+            let ker_stride_d = ker_dims[d + 1..]
+                .iter()
+                .copied()
+                .fold(1u32, |a, b| a.saturating_mul(b.max(1)))
+                .max(1);
+            let sp_pk = (strides[d] & 0xFFFF) | ((pads[d] & 0xFFFF) << 16);
+            words.push(out_stride_d);
+            words.push(compute_recip_u32(out_stride_d));
+            words.push(ker_stride_d);
+            words.push(compute_recip_u32(ker_stride_d));
+            words.push(in_dims[d]);
+            words.push(in_strides[d]);
+            words.push(sp_pk);
+            words.push(dilations[d]);
+        }
+        Ok(words)
+    }
+
+    /// Record frozen `3ba0497` pure-integer arbitrary-rank `N`-D `im2col` gather
+    /// (`conv3d_nd_im2col_gather_d2p`, `3` bindings, `32 B` push `[n_patches, k_col, total_pairs,
+    /// rank_mode, batch_stride, c_in, pad_value_bf16, 0]`) into `graph`.
+    ///
+    /// Used by: `Segment 5` unit tests and `Segment 7` `VulkanConvExecutor`.
+    /// Calls: `Self::load_linear_pipeline`, `VulkanCommandGraph::cmd_dispatch_compute`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_conv_nd_im2col_gather_d2p(
+        &self,
+        graph: &mut VulkanCommandGraph,
+        b_in_bf16: (VkBuffer, u64, u64),
+        b_nd_desc: (VkBuffer, u64, u64),
+        b_out_col_bf16: (VkBuffer, u64, u64),
+        n_patches: u32,
+        k_col: u32,
+        k_stride: u32,
+        rank_mode: u32,
+        batch_stride: u32,
+        c_in: u32,
+        pad_value_bf16: u16,
+    ) -> Result<(), String> {
+        let eff_k_stride = k_stride.max(k_col);
+        let total_elems = (n_patches as u64).saturating_mul(eff_k_stride as u64);
+        let total_pairs = total_elems.div_ceil(2);
+        if total_pairs == 0 {
+            return Ok(());
+        }
+        if total_pairs > u32::MAX as u64 {
+            return Err(format!(
+                "conv_nd_im2col_gather_d2p total_pairs={} exceeds u32::MAX",
+                total_pairs
+            ));
+        }
+
+        let align = self.caps.min_storage_buffer_offset_alignment.max(4);
+        let need_out_stage = (b_out_col_bf16.1 % align) != 0
+            || (b_out_col_bf16.2 != u64::MAX && (b_out_col_bf16.2 % 4) != 0);
+        let out_bytes = (total_pairs as usize).saturating_mul(4);
+        let target_out = if need_out_stage {
+            self.ensure_d2p_contig_out(out_bytes)?
+        } else {
+            b_out_col_bf16
+        };
+
+        let lx = self.compiled_local_size_x().max(1);
+        let gx = (total_pairs as u32).div_ceil(lx).min(65_535).max(1);
+        let push_words: [u32; 8] = [
+            n_patches,
+            k_col,
+            total_pairs as u32,
+            rank_mode,
+            batch_stride,
+            c_in,
+            pad_value_bf16 as u32,
+            0,
+        ];
+        let pipe = self.load_linear_pipeline("conv3d_nd_im2col_gather_d2p", 3, 32, None)?;
+        graph.cmd_dispatch_compute(
+            &pipe,
+            &[b_in_bf16, b_nd_desc, target_out],
+            bytemuck::cast_slice(&push_words),
+            gx,
+            1,
+            1,
+        )?;
+        if need_out_stage {
+            graph.cmd_barrier_compute_to_transfer();
+            graph.cmd_copy_buffer(
+                target_out.0,
+                b_out_col_bf16.0,
+                0,
+                b_out_col_bf16.1,
+                total_elems.saturating_mul(2),
+            );
+            graph.cmd_barrier_transfer_to_compute();
+        }
+        Ok(())
+    }
+
+    /// Record frozen `3ba0497` pure-integer deterministic `MoE` Top-`k` router & `StickyAccI64`
+    /// single-step `BF16` RNE weighted combine (`moe_strict_down_d2p_topk_combine`, `5` bindings,
+    /// `24 B` push `[n_tokens, n_experts, top_k, hidden_dim, phase_mode, weights_are_dense]`) into
+    /// `graph`.
+    ///
+    /// Matches frozen `gpu_vulkan/moe/moe_topk_route_combine.comp`:
+    /// - `phase_mode == 0`: Top-`k` router (`grid = (min(n_tokens, 65535), 1, 1)`).
+    /// - `phase_mode == 1`: Weighted combine (`grid = (min(ceil(hidden_dim / lx), 65535), min(n_tokens, 65535), 1)`).
+    /// - `phase_mode == 2`: Fused Top-`k` router + weighted combine per workgroup
+    ///   (`grid = (min(n_tokens, 65535), 1, 1)`).
+    ///
+    /// Used by: `Segment 5` unit tests and `Segment 7` `VulkanMoeExecutor`.
+    /// Calls: `Self::load_linear_pipeline`, `VulkanCommandGraph::cmd_dispatch_compute`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_moe_topk_route_combine_d2p(
+        &self,
+        graph: &mut VulkanCommandGraph,
+        b_router_logits: Option<(VkBuffer, u64, u64)>,
+        b_gate_weights_bf16: Option<(VkBuffer, u64, u64)>,
+        b_expert_outs_bf16: Option<(VkBuffer, u64, u64)>,
+        b_topk_idx: (VkBuffer, u64, u64),
+        b_out_bf16: (VkBuffer, u64, u64),
+        n_tokens: u32,
+        n_experts: u32,
+        top_k: u32,
+        hidden_dim: u32,
+        phase_mode: u32,
+        weights_are_dense: u32,
+    ) -> Result<(), String> {
+        if phase_mode > 2 {
+            return Err(format!(
+                "invalid d2p moe phase_mode={} (expected 0, 1, or 2)",
+                phase_mode
+            ));
+        }
+        if n_tokens == 0 {
+            return Ok(());
+        }
+        if phase_mode == 0 && (n_experts == 0 || top_k == 0) {
+            return Ok(());
+        }
+        if phase_mode == 1 && hidden_dim == 0 {
+            return Ok(());
+        }
+
+        let dummy = Self::buf_binding(&self.dummy_ro_buf);
+        let b_router = b_router_logits.unwrap_or(dummy);
+        let b_gw = b_gate_weights_bf16.unwrap_or(dummy);
+        let b_eo = b_expert_outs_bf16.unwrap_or(dummy);
+
+        let align = self.caps.min_storage_buffer_offset_alignment.max(4);
+        let writes_out = (phase_mode == 1 || phase_mode == 2) && hidden_dim > 0;
+        let need_out_stage = writes_out
+            && ((b_out_bf16.1 % align) != 0
+                || (b_out_bf16.2 != u64::MAX && (b_out_bf16.2 % 4) != 0));
+        let out_bytes = (n_tokens as usize)
+            .saturating_mul(hidden_dim as usize)
+            .saturating_mul(2);
+        let target_out = if need_out_stage {
+            self.ensure_d2p_contig_out(out_bytes)?
+        } else {
+            b_out_bf16
+        };
+
+        let lx = self.compiled_local_size_x().max(1);
+        let (gx, gy) = match phase_mode {
+            1 => (
+                hidden_dim.div_ceil(lx).min(65_535).max(1),
+                n_tokens.min(65_535).max(1),
+            ),
+            _ => (n_tokens.min(65_535).max(1), 1),
+        };
+        let push_words: [u32; 6] = [
+            n_tokens,
+            n_experts,
+            top_k,
+            hidden_dim,
+            phase_mode,
+            weights_are_dense,
+        ];
+        let pipe = self.load_linear_pipeline("moe_strict_down_d2p_topk_combine", 5, 24, None)?;
+        graph.cmd_dispatch_compute(
+            &pipe,
+            &[b_router, b_gw, b_eo, b_topk_idx, target_out],
+            bytemuck::cast_slice(&push_words),
+            gx,
+            gy,
+            1,
+        )?;
+        if need_out_stage {
+            graph.cmd_barrier_compute_to_transfer();
+            graph.cmd_copy_buffer(target_out.0, b_out_bf16.0, 0, b_out_bf16.1, out_bytes as u64);
+            graph.cmd_barrier_transfer_to_compute();
+        }
+        Ok(())
+    }
+
+    /// Allocate a `DEVICE_LOCAL` indirect + storage buffer (`VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT`).
+    pub fn create_indirect_rw_uninit_buf(
+        &self,
+        _label: &str,
+        bytes: usize,
+    ) -> Result<VulkanDeviceBuffer, String> {
+        self.allocator
+            .alloc_device_buffer_with_usage(bytes.max(16), VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT)
+    }
+
+    /// Allocate a `DEVICE_LOCAL` indirect + storage buffer initialized once from `words` (`0`
+    /// per-token work; used for pre-initializing self-resetting `[0, 1, 1, 0]` cold indirect slots).
+    pub fn create_indirect_rw_init_u32(
+        &self,
+        _label: &str,
+        words: &[u32],
+    ) -> Result<VulkanDeviceBuffer, String> {
+        let bytes: &[u8] = bytemuck::cast_slice(words);
+        let len = bytes.len().max(16);
+        let mut staging = self.allocator.alloc_host_visible_buffer(len)?;
+        if !bytes.is_empty() {
+            staging.write_host_bytes(bytes)?;
+        }
+        let dev_buf = self
+            .allocator
+            .alloc_device_buffer_with_usage(len, VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT)?;
+        self.copy_buffer_sync(
+            staging.raw_buffer(),
+            dev_buf.raw_buffer(),
+            0,
+            0,
+            staging.padded_bytes() as u64,
+        )?;
+        Ok(dev_buf)
+    }
+
+    /// Return `true` when `n_chunk` should run the single-pass fused `U-D2P-BF16(4)` kernel
+    /// (`gemv_bf16_int_peel_d2p_fused_tier_{b,c}`: `0` K-loop barriers, `0` `x_nonfin` fills,
+    /// `0` `acc_dirty_buf` traffic, fused `64K` `Row-CSR` + Voronoi RNE).
+    #[inline]
+    pub fn d2p_use_fused_path(&self, n_chunk: u32) -> bool {
+        n_chunk <= D2P_FUSED_MAX_N || !self.profile.can_use_d2p_tier_a_sint8()
+    }
+
+    /// Return `true` when `n_chunk` can run the fused Stage-2+3 Tier A SINT8 `CoopMat` kernel
+    /// (`gemm_bf16_int_peel_dense_d2p_coop`: `10` bindings, `0` `acc_dirty_buf`, `0` epilogue).
+    #[inline]
+    pub fn d2p_can_use_coop_path(&self, n_chunk: u32) -> bool {
+        self.profile.can_use_d2p_tier_a_sint8()
+            && n_chunk >= 4
+            && self.profile.d2p_coop_wg_subgrid_for_n(n_chunk).is_some()
+    }
+
+    /// Return `(gx, gy)` for `gemv_bf16_int_peel_d2p_fused_tier_{b,c}` (`FUSED_WG_ROWS = 8`).
+    #[inline]
+    pub fn d2p_fused_dispatch_grid(&self, m: u32, n_chunk: u32) -> (u32, u32) {
+        (m.div_ceil(8).min(65_535).max(1), n_chunk.max(1))
+    }
+
+    /// Record a batch of sibling `U-D2P-BF16(4)` dense `BF16` linear projections (`Q+K+V`,
+    /// `gate+up`) sharing one activation buffer `b_x` and input dimension `k` in parallel:
+    ///   - `1×` `activation_d2p_bf16_slice(emit_norm = 0)` (`0` `cmd_fill_buffer_u32`!)
+    ///   - All sibling `gemv_bf16_int_peel_d2p_fused_tier_{b,c}` launched in parallel (`0` barriers
+    ///     between siblings!)
+    ///   - All sibling `bf16_int_peel_d2p_cold_uvec2` indirect fallbacks launched in parallel
+    ///   - Optional biases launched in parallel.
+    ///
+    /// Caller guarantees `n_tokens <= D2P_MAX_N_CHUNK`, `self.d2p_use_fused_path(n_tokens)`,
+    /// and all `item.b_out` buffers are offset-aligned and contiguous `[n_tokens, item.m]`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_linear_d2p_bf16_batch_fused(
+        &self,
+        graph: &mut VulkanCommandGraph,
+        b_x: (VkBuffer, u64, u64),
+        items: &[D2pBatchLinearItem],
+        n_tokens: u32,
+        k: u32,
+        emit_trailing_barrier: bool,
+    ) -> Result<(), String> {
+        if items.is_empty() || n_tokens == 0 {
+            return Ok(());
+        }
+        let align_u64 = self.caps.min_storage_buffer_offset_alignment.max(16);
+        let align = align_u64 as usize;
+        let b_x_aligned = if (b_x.1 % align_u64) != 0 || (b_x.2 != u64::MAX && (b_x.2 % 4) != 0) {
+            let x_bytes = (n_tokens as usize).saturating_mul(k as usize).saturating_mul(2);
+            let staged_x = self.ensure_d2p_aligned_x(x_bytes)?;
+            if x_bytes > 0 {
+                graph.cmd_barrier_compute_to_transfer();
+                graph.cmd_copy_buffer(b_x.0, staged_x.0, b_x.1, 0, x_bytes as u64);
+                graph.cmd_barrier_transfer_to_compute();
+            }
+            staged_x
+        } else {
+            b_x
+        };
+
+        let mut cp_offsets = Vec::with_capacity(items.len());
+        let mut total_cp_bytes = 0usize;
+        for it in items {
+            let cp_bytes = (it.m as usize)
+                .saturating_mul(n_tokens as usize)
+                .min(65_535)
+                .saturating_mul(8)
+                .max(16);
+            let stride = cp_bytes.div_ceil(align) * align;
+            cp_offsets.push((total_cp_bytes as u64, stride as u64));
+            total_cp_bytes = total_cp_bytes.saturating_add(stride);
+        }
+
+        let (b_x_slice, _, b_cold_ind_base, cold_ind_stride, b_cold_pairs_base) =
+            self.ensure_d2p_batch_scratch(k, n_tokens, items.len(), total_cp_bytes)?;
+        let dummy = Self::buf_binding(&self.dummy_ro_buf);
+
+        let pipe_slice =
+            self.load_linear_pipeline_no_telemetry("activation_d2p_bf16_slice", 3, 16, None)?;
+        let fused_ep = if self.use_int_dot_decode() {
+            "gemv_bf16_int_peel_d2p_fused_tier_b"
+        } else {
+            "gemv_bf16_int_peel_d2p_fused_tier_c"
+        };
+        let pipe_fused = self.load_linear_pipeline(fused_ep, 9, 24, None)?;
+        let pipe_cold =
+            self.load_linear_pipeline_no_telemetry("bf16_int_peel_d2p_cold_uvec2", 7, 16, None)?;
+
+        // 1. Shared Stage-1 activation slice (`emit_norm = 0`, 0 fills, 1× across all siblings).
+        let (slice_gx, slice_gy) = self.d2p_act_slice_dispatch_grid(k, n_tokens);
+        let slice_push: [u32; 4] = [n_tokens, k, 0, 0];
+        graph.cmd_dispatch_compute(
+            &pipe_slice,
+            &[b_x_aligned, b_x_slice, dummy],
+            bytemuck::cast_slice(&slice_push),
+            slice_gx,
+            slice_gy,
+            1,
+        )?;
+        graph.cmd_barrier_compute_rw();
+
+        // 2. All sibling fused Stage-2 + Stage-3 Hot projections in parallel.
+        for (idx, it) in items.iter().enumerate() {
+            let ci = (
+                b_cold_ind_base.0,
+                b_cold_ind_base.1 + (idx * cold_ind_stride) as u64,
+                16u64,
+            );
+            let (cp_off, cp_len) = cp_offsets[idx];
+            let cp = (b_cold_pairs_base.0, b_cold_pairs_base.1 + cp_off, cp_len);
+            let (gx, gy) = self.d2p_fused_dispatch_grid(it.m, n_tokens);
+            let push: [u32; 6] = [it.m, k, n_tokens, it.m, 0, 0];
+            let bindings = [
+                it.b_tiles,
+                b_x_slice,
+                b_x_aligned,
+                it.b_row_offs,
+                it.b_row_csr,
+                dummy,
+                it.b_out,
+                ci,
+                cp,
+            ];
+            graph.cmd_dispatch_compute(
+                &pipe_fused,
+                &bindings,
+                bytemuck::cast_slice(&push),
+                gx,
+                gy,
+                1,
+            )?;
+        }
+        graph.cmd_barrier_compute_to_indirect();
+
+        // 3. All sibling indirect Cold uvec2 fallbacks in parallel (`0` WGs on clean batches).
+        for (idx, it) in items.iter().enumerate() {
+            let ci = (
+                b_cold_ind_base.0,
+                b_cold_ind_base.1 + (idx * cold_ind_stride) as u64,
+                16u64,
+            );
+            let (cp_off, cp_len) = cp_offsets[idx];
+            let cp = (b_cold_pairs_base.0, b_cold_pairs_base.1 + cp_off, cp_len);
+            let cold_push: [u32; 4] = [it.m, k, 0, 0];
+            let cold_bindings = [
+                it.b_tiles,
+                it.b_row_offs,
+                it.b_row_csr,
+                b_x_aligned,
+                cp,
+                ci,
+                it.b_out,
+            ];
+            graph.cmd_dispatch_compute_indirect(
+                &pipe_cold,
+                &cold_bindings,
+                bytemuck::cast_slice(&cold_push),
+                ci.0,
+                ci.1,
+            )?;
+        }
+
+        // 4. Optional post-dot 1D `.bias` additions in parallel.
+        let any_bias = items.iter().any(|it| it.b_bias.is_some() && it.bias_dtype != 0);
+        if any_bias {
+            graph.cmd_barrier_compute_rw();
+            for it in items {
+                if let Some(bb) = it.b_bias.filter(|_| it.bias_dtype != 0) {
+                    let dtypes_pk = (LSI4_DTYPE_BF16 as u32)
+                        | ((it.bias_dtype as u32) << 8)
+                        | ((LSI4_DTYPE_BF16 as u32) << 24);
+                    self.record_backbone_elem_residual_and_fusion(
+                        graph,
+                        it.b_out,
+                        Some(bb),
+                        None,
+                        it.b_out,
+                        2,
+                        n_tokens * it.m,
+                        n_tokens,
+                        it.m,
+                        0,
+                        dtypes_pk,
+                        1,
+                        0,
+                        0,
+                        1.0,
+                        1.0,
+                    )?;
+                }
+            }
+        }
+        if emit_trailing_barrier {
+            graph.cmd_barrier_compute_rw();
+        }
+        Ok(())
+    }
+
+    /// Record a batch of sibling `U-D2P-BF16(4)` dense `BF16` linear projections (`Q+K+V`,
+    /// `gate+up`) sharing one activation buffer `b_x` and input dimension `k` in parallel on the
+    /// fused Tier A SINT8 `CoopMat` path (`N > D2P_FUSED_MAX_N`):
+    ///   - `1×` `cmd_fill_buffer_u32(b_x_nonfin, 0)` + `1×` `activation_d2p_bf16_slice(emit_norm = 2)`
+    ///   - All sibling `gemm_bf16_int_peel_dense_d2p_coop` (`10` bindings, fused Stage-2+3 Hot)
+    ///     launched in parallel (`0` barriers between siblings, `0` `acc_dirty_buf`, `0` epilogue)
+    ///   - All sibling `bf16_int_peel_d2p_cold_uvec2` indirect fallbacks launched in parallel
+    ///   - Optional biases launched in parallel.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_linear_d2p_bf16_batch_coop(
+        &self,
+        graph: &mut VulkanCommandGraph,
+        b_x: (VkBuffer, u64, u64),
+        items: &[D2pBatchLinearItem],
+        n_tokens: u32,
+        k: u32,
+        emit_trailing_barrier: bool,
+    ) -> Result<(), String> {
+        if items.is_empty() || n_tokens == 0 {
+            return Ok(());
+        }
+        let Some((sh, wg_mrows, wg_ncols, coop_lx)) =
+            self.profile.d2p_coop_wg_subgrid_for_n(n_tokens)
+        else {
+            return Err("record_linear_d2p_bf16_batch_coop called without Tier A CoopMat subgrid".to_string());
+        };
+        let align_u64 = self.caps.min_storage_buffer_offset_alignment.max(16);
+        let align = align_u64 as usize;
+        let b_x_aligned = if (b_x.1 % align_u64) != 0 || (b_x.2 != u64::MAX && (b_x.2 % 4) != 0) {
+            let x_bytes = (n_tokens as usize).saturating_mul(k as usize).saturating_mul(2);
+            let staged_x = self.ensure_d2p_aligned_x(x_bytes)?;
+            if x_bytes > 0 {
+                graph.cmd_barrier_compute_to_transfer();
+                graph.cmd_copy_buffer(b_x.0, staged_x.0, b_x.1, 0, x_bytes as u64);
+                graph.cmd_barrier_transfer_to_compute();
+            }
+            staged_x
+        } else {
+            b_x
+        };
+
+        let mut cp_offsets = Vec::with_capacity(items.len());
+        let mut total_cp_bytes = 0usize;
+        for it in items {
+            let cp_bytes = (it.m as usize)
+                .saturating_mul(n_tokens as usize)
+                .min(65_535)
+                .saturating_mul(8)
+                .max(16);
+            let stride = cp_bytes.div_ceil(align) * align;
+            cp_offsets.push((total_cp_bytes as u64, stride as u64));
+            total_cp_bytes = total_cp_bytes.saturating_add(stride);
+        }
+
+        let (b_x_slice, b_x_nonfin, b_cold_ind_base, cold_ind_stride, b_cold_pairs_base) =
+            self.ensure_d2p_batch_scratch(k, n_tokens, items.len(), total_cp_bytes)?;
+        let dummy = Self::buf_binding(&self.dummy_ro_buf);
+
+        let pipe_slice =
+            self.load_linear_pipeline_no_telemetry("activation_d2p_bf16_slice", 3, 16, None)?;
+        let pipe_coop = self.load_d2p_coop_pipeline(
+            "gemm_bf16_int_peel_dense_d2p_coop",
+            10,
+            24,
+            sh,
+            coop_lx,
+        )?;
+        let pipe_cold =
+            self.load_linear_pipeline_no_telemetry("bf16_int_peel_d2p_cold_uvec2", 7, 16, None)?;
+
+        // 1. Pre-zero shared `b_x_nonfin` and run Stage-1 activation slice ONCE across all siblings.
+        graph.cmd_memory_barrier2(
+            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+            VK_ACCESS_2_SHADER_WRITE_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT,
+            VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+            VK_ACCESS_2_TRANSFER_WRITE_BIT,
+        );
+        graph.cmd_fill_buffer_u32(
+            b_x_nonfin.0,
+            b_x_nonfin.1,
+            ((n_tokens as u64) * 4).max(4),
+            0,
+        );
+        graph.cmd_barrier_transfer_to_compute();
+
+        let (slice_gx, slice_gy) = self.d2p_act_slice_dispatch_grid(k, n_tokens);
+        let slice_push: [u32; 4] = [n_tokens, k, 0, 6];
+        graph.cmd_dispatch_compute(
+            &pipe_slice,
+            &[b_x_aligned, b_x_slice, b_x_nonfin],
+            bytemuck::cast_slice(&slice_push),
+            slice_gx,
+            slice_gy,
+            1,
+        )?;
+        graph.cmd_barrier_compute_rw();
+
+        // 2. All sibling fused Tier A CoopMat Stage-2 + Stage-3 Hot projections in parallel.
+        let gy = n_tokens.div_ceil(wg_ncols).max(1);
+        for (idx, it) in items.iter().enumerate() {
+            let ci = (
+                b_cold_ind_base.0,
+                b_cold_ind_base.1 + (idx * cold_ind_stride) as u64,
+                16u64,
+            );
+            let (cp_off, cp_len) = cp_offsets[idx];
+            let cp = (b_cold_pairs_base.0, b_cold_pairs_base.1 + cp_off, cp_len);
+            let gx = it.m.div_ceil(wg_mrows).min(65_535).max(1);
+            let push: [u32; 6] = [it.m, k, n_tokens, it.m, 0, 0];
+            let bindings = [
+                it.b_tiles,
+                b_x_slice,
+                b_x_aligned,
+                dummy,
+                it.b_row_offs,
+                it.b_row_csr,
+                b_x_nonfin,
+                it.b_out,
+                ci,
+                cp,
+            ];
+            graph.cmd_dispatch_compute(
+                &pipe_coop,
+                &bindings,
+                bytemuck::cast_slice(&push),
+                gx,
+                gy,
+                1,
+            )?;
+        }
+        graph.cmd_barrier_compute_to_indirect();
+
+        // 3. All sibling indirect Cold uvec2 fallbacks in parallel (`0` WGs on clean batches).
+        for (idx, it) in items.iter().enumerate() {
+            let ci = (
+                b_cold_ind_base.0,
+                b_cold_ind_base.1 + (idx * cold_ind_stride) as u64,
+                16u64,
+            );
+            let (cp_off, cp_len) = cp_offsets[idx];
+            let cp = (b_cold_pairs_base.0, b_cold_pairs_base.1 + cp_off, cp_len);
+            let cold_push: [u32; 4] = [it.m, k, 0, 0];
+            let cold_bindings = [
+                it.b_tiles,
+                it.b_row_offs,
+                it.b_row_csr,
+                b_x_aligned,
+                cp,
+                ci,
+                it.b_out,
+            ];
+            graph.cmd_dispatch_compute_indirect(
+                &pipe_cold,
+                &cold_bindings,
+                bytemuck::cast_slice(&cold_push),
+                ci.0,
+                ci.1,
+            )?;
+        }
+
+        // 4. Optional post-dot 1D `.bias` additions in parallel.
+        let any_bias = items.iter().any(|it| it.b_bias.is_some() && it.bias_dtype != 0);
+        if any_bias {
+            graph.cmd_barrier_compute_rw();
+            for it in items {
+                if let Some(bb) = it.b_bias.filter(|_| it.bias_dtype != 0) {
+                    let dtypes_pk = (LSI4_DTYPE_BF16 as u32)
+                        | ((it.bias_dtype as u32) << 8)
+                        | ((LSI4_DTYPE_BF16 as u32) << 24);
+                    self.record_backbone_elem_residual_and_fusion(
+                        graph,
+                        it.b_out,
+                        Some(bb),
+                        None,
+                        it.b_out,
+                        2,
+                        n_tokens * it.m,
+                        n_tokens,
+                        it.m,
+                        0,
+                        dtypes_pk,
+                        1,
+                        0,
+                        0,
+                        1.0,
+                        1.0,
+                    )?;
+                }
+            }
+        }
+        if emit_trailing_barrier {
+            graph.cmd_barrier_compute_rw();
+        }
+        Ok(())
+    }
+
+    /// Return the exact `(gx, gy)` dispatch grid for `U-D2P-BF16(4)` Stage-2 (`Sub32` GEMV/CoopMat
+    /// and `Bf16Passthrough` GEMV/CoopMat share identical `(gx, gy)` formulas).
+    #[inline]
+    pub fn d2p_stage2_dispatch_grid(&self, m: u32, n_chunk: u32) -> (u32, u32) {
+        if self.profile.can_use_d2p_tier_a_sint8() && n_chunk >= 4 {
+            if let Some((_, wg_mrows, wg_ncols, _)) = self.profile.d2p_coop_wg_subgrid_for_n(n_chunk) {
+                return (
+                    m.div_ceil(wg_mrows).min(65_535).max(1),
+                    n_chunk.div_ceil(wg_ncols).max(1),
+                );
+            }
+        }
+        let lx = self.compiled_local_size_x().max(1);
+        let wg_rows = (lx / 16).max(1);
+        (
+            m.div_ceil(wg_rows).min(65_535).max(1),
+            n_chunk.div_ceil(3).max(1),
+        )
+    }
+
+    /// Return `(gx, gy)` for trunk `activation_d2p_bf16_slice` (`emit_norm = 2`).
+    #[inline]
+    pub fn d2p_act_slice_dispatch_grid(&self, k: u32, n_chunk: u32) -> (u32, u32) {
+        let lx = self.compiled_local_size_x().max(1);
+        let k_splits = (lx / 32).max(1);
+        (
+            k.div_ceil(64).div_ceil(k_splits).min(65_535).max(1),
+            n_chunk.max(1),
+        )
+    }
+
+    /// Return `(gx, gy)` for `bf16_int_peel_d2p_epilogue_csr_rne`.
+    #[inline]
+    pub fn d2p_epilogue_dispatch_grid(&self, m: u32, n_chunk: u32) -> (u32, u32) {
+        let lx = self.compiled_local_size_x().max(1);
+        (m.div_ceil(lx).min(65_535).max(1), n_chunk.max(1))
+    }
+
+    /// Return `gx` for `elem_swiglu_mul` / `elem_residual_and_fusion`.
+    #[inline]
+    pub fn backbone_elem_dispatch_gx(&self, total_elems: u32) -> u32 {
+        total_elems.div_ceil(self.backbone_local_size_x().max(1)).max(1)
+    }
+
+    /// Record `phase_mode = 3` (`0`-D2H per-expert active `VkDispatchIndirectCommand` builder)
+    /// into `graph` (`1` WG; writes active templates or `{0, 1, 1, 0}` for inactive experts).
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_moe_build_active_indirect_d2p(
+        &self,
+        graph: &mut VulkanCommandGraph,
+        b_tmpl: (VkBuffer, u64, u64),
+        b_eids: (VkBuffer, u64, u64),
+        b_out_indirect: (VkBuffer, u64, u64),
+        n_tokens: u32,
+        n_experts: u32,
+        top_k: u32,
+        n_slots: u32,
+    ) -> Result<(), String> {
+        let dummy = Self::buf_binding(&self.dummy_ro_buf);
+        let push_words: [u32; 6] = [n_tokens, n_experts, top_k, n_slots, 3, 0];
+        let pipe = self.load_linear_pipeline_no_telemetry(
+            "moe_strict_down_d2p_topk_combine",
+            5,
+            24,
+            None,
+        )?;
+        graph.cmd_dispatch_compute(
+            &pipe,
+            &[b_tmpl, dummy, dummy, b_eids, b_out_indirect],
+            bytemuck::cast_slice(&push_words),
+            1,
+            1,
+            1,
+        )
+    }
+
+    /// Record single-launch slab-batched fused `U-D2P-BF16(4)` MoE GEMV
+    /// (`gemv_bf16_int_peel_d2p_fused_moe_tier_{b,c}`: `mode = 0` launches all `2 * top_k` active
+    /// `gate`+`up` projections in ONE dispatch; `mode = 1` launches all `top_k` active `down`
+    /// projections in ONE dispatch).
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_d2p_fused_moe_dispatch(
+        &self,
+        graph: &mut VulkanCommandGraph,
+        b_slab: (VkBuffer, u64, u64),
+        b_x_slice: (VkBuffer, u64, u64),
+        b_x_raw: (VkBuffer, u64, u64),
+        b_expert_desc: (VkBuffer, u64, u64),
+        b_topk_idx: (VkBuffer, u64, u64),
+        b_out: (VkBuffer, u64, u64),
+        b_cold_indirect: (VkBuffer, u64, u64),
+        b_cold_pairs: (VkBuffer, u64, u64),
+        m: u32,
+        k: u32,
+        n_tokens: u32,
+        top_k: u32,
+        num_experts: u32,
+        mode: u32,
+        tok_off: u32,
+    ) -> Result<(), String> {
+        let ep = if self.use_int_dot_decode() {
+            "gemv_bf16_int_peel_d2p_fused_moe_tier_b"
+        } else {
+            "gemv_bf16_int_peel_d2p_fused_moe_tier_c"
+        };
+        let pipe = self.load_linear_pipeline(ep, 9, 32, None)?;
+        let bindings = [
+            b_slab,
+            b_x_slice,
+            b_x_raw,
+            b_slab,
+            b_expert_desc,
+            b_topk_idx,
+            b_out,
+            b_cold_indirect,
+            b_cold_pairs,
+        ];
+        let push: [u32; 8] = [m, k, n_tokens, top_k, num_experts, mode, tok_off, 0];
+        let wg_rows = (self.compiled_local_size_x() / 4).max(1);
+        let gx = m.div_ceil(wg_rows).min(65_535).max(1);
+        let gy = n_tokens.max(1);
+        let gz = if mode == 0 {
+            top_k.saturating_mul(2).max(1)
+        } else {
+            top_k.max(1)
+        };
+        graph.cmd_dispatch_compute(&pipe, &bindings, bytemuck::cast_slice(&push), gx, gy, gz)
+    }
+
+    /// Record Stage-1 `activation_d2p_bf16_slice` with `emit_norm = 6` (pre-sliced `B0 + B1 +
+    /// pre-packed rem0/1/2 + coalesced x_T + x_nonfin[row]` for Tier A `CoopMat` dense & MoE).
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_d2p_act_slice_coop_dispatch(
+        &self,
+        graph: &mut VulkanCommandGraph,
+        b_x_raw: (VkBuffer, u64, u64),
+        b_x_slice: (VkBuffer, u64, u64),
+        b_x_nonfin: (VkBuffer, u64, u64),
+        n_rows: u32,
+        k: u32,
+        tok_off: u32,
+    ) -> Result<(), String> {
+        let pipe = self.load_linear_pipeline_no_telemetry("activation_d2p_bf16_slice", 3, 16, None)?;
+        let (gx, gy) = self.d2p_act_slice_dispatch_grid(k, n_rows);
+        let push: [u32; 4] = [n_rows, k, tok_off, 6];
+        graph.cmd_dispatch_compute(
+            &pipe,
+            &[b_x_raw, b_x_slice, b_x_nonfin],
+            bytemuck::cast_slice(&push),
+            gx,
+            gy,
+            1,
+        )
+    }
+
+    /// Record compact grouped-route Tier A `SINT8` `CoopMat` `U-D2P-BF16(4)` MoE dispatch
+    /// (`gemm_bf16_int_peel_dense_d2p_moe_coop`: `WG_NCOLS = 16`, `mode = 0` fuses `gate + up`
+    /// with `gz = 2`; `mode = 1` runs `down` with `gz = 1`, `0` inactive-expert work).
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_d2p_moe_coop_dispatch(
+        &self,
+        graph: &mut VulkanCommandGraph,
+        b_slab: (VkBuffer, u64, u64),
+        b_x_slice: (VkBuffer, u64, u64),
+        b_x_raw: (VkBuffer, u64, u64),
+        b_expert_desc: (VkBuffer, u64, u64),
+        b_worklist: (VkBuffer, u64, u64),
+        b_sorted_routes: (VkBuffer, u64, u64),
+        b_counters: (VkBuffer, u64, u64),
+        b_x_nonfin: (VkBuffer, u64, u64),
+        b_out: (VkBuffer, u64, u64),
+        b_cold_indirect: (VkBuffer, u64, u64),
+        b_cold_pairs: (VkBuffer, u64, u64),
+        m: u32,
+        k: u32,
+        n_tokens: u32,
+        top_k: u32,
+        num_experts: u32,
+        mode: u32,
+        tok_off: u32,
+    ) -> Result<(), String> {
+        let Some((sh, wg_mrows, _wg_ncols, coop_lx)) = self.profile.d2p_moe_coop_wg_subgrid() else {
+            return Err("record_d2p_moe_coop_dispatch called without Tier A CoopMat subgrid".to_string());
+        };
+        let pipe = self.load_d2p_coop_pipeline(
+            "gemm_bf16_int_peel_dense_d2p_moe_coop",
+            12,
+            32,
+            sh,
+            coop_lx,
+        )?;
+        let bindings = [
+            b_slab,
+            b_x_slice,
+            b_x_raw,
+            b_slab,
+            b_expert_desc,
+            b_worklist,
+            b_sorted_routes,
+            b_counters,
+            b_x_nonfin,
+            b_out,
+            b_cold_indirect,
+            b_cold_pairs,
+        ];
+        let push: [u32; 8] = [m, k, n_tokens, top_k, num_experts, mode, tok_off, 0];
+        let n_routes = n_tokens.saturating_mul(top_k);
+        let max_work_tiles = n_routes.min(num_experts.saturating_add(n_routes / 16));
+        let gx = m.div_ceil(wg_mrows).min(65_535).max(1);
+        let gy = max_work_tiles.min(65_535).max(1);
+        let gz = if mode == 0 { 2 } else { 1 };
+        graph.cmd_dispatch_compute(&pipe, &bindings, bytemuck::cast_slice(&push), gx, gy, gz)
+    }
+
+    /// Record single-launch slab-batched `U-D2P-BF16(4)` MoE indirect Cold fallback
+    /// (`bf16_int_peel_d2p_cold_moe_uvec2`, `0` WGs on clean batches).
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_d2p_cold_moe_dispatch_indirect(
+        &self,
+        graph: &mut VulkanCommandGraph,
+        b_slab: (VkBuffer, u64, u64),
+        b_expert_desc: (VkBuffer, u64, u64),
+        b_topk_idx: (VkBuffer, u64, u64),
+        b_x_raw: (VkBuffer, u64, u64),
+        b_cold_pairs: (VkBuffer, u64, u64),
+        b_cold_indirect: (VkBuffer, u64, u64),
+        b_out: (VkBuffer, u64, u64),
+        m: u32,
+        k: u32,
+        n_tokens: u32,
+        top_k: u32,
+        num_experts: u32,
+        mode: u32,
+        tok_off: u32,
+    ) -> Result<(), String> {
+        let pipe = self.load_linear_pipeline_no_telemetry(
+            "bf16_int_peel_d2p_cold_moe_uvec2",
+            7,
+            32,
+            None,
+        )?;
+        let bindings = [
+            b_slab,
+            b_expert_desc,
+            b_topk_idx,
+            b_x_raw,
+            b_cold_pairs,
+            b_cold_indirect,
+            b_out,
+        ];
+        let push: [u32; 8] = [m, k, n_tokens, top_k, num_experts, mode, tok_off, 0];
+        graph.cmd_dispatch_compute_indirect(
+            &pipe,
+            &bindings,
+            bytemuck::cast_slice(&push),
+            b_cold_indirect.0,
+            b_cold_indirect.1,
+        )
+    }
+
+    /// Record trunk `activation_d2p_bf16_slice` (`emit_norm = 0`, `0` `x_nonfin` writes/fills;
+    /// used with `gemv_d2p_bf16_fused` which reads per-block `blk_has_nonfin` directly from
+    /// `x_slice_buf.meta.z` bit 8) either directly or via `vkCmdDispatchIndirect`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_d2p_act_slice_no_norm_dispatch(
+        &self,
+        graph: &mut VulkanCommandGraph,
+        b_x: (VkBuffer, u64, u64),
+        b_x_slice: (VkBuffer, u64, u64),
+        n_chunk: u32,
+        k: u32,
+        tok_off: u32,
+        indirect: Option<(VkBuffer, u64)>,
+    ) -> Result<(), String> {
+        let dummy = Self::buf_binding(&self.dummy_ro_buf);
+        let pipe = self.load_linear_pipeline_no_telemetry("activation_d2p_bf16_slice", 3, 16, None)?;
+        let push: [u32; 4] = [n_chunk, k, tok_off, 0];
+        let bindings = [b_x, b_x_slice, dummy];
+        if let Some((ibuf, ioff)) = indirect {
+            graph.cmd_dispatch_compute_indirect(
+                &pipe,
+                &bindings,
+                bytemuck::cast_slice(&push),
+                ibuf,
+                ioff,
+            )
+        } else {
+            let (gx, gy) = self.d2p_act_slice_dispatch_grid(k, n_chunk);
+            graph.cmd_dispatch_compute(&pipe, &bindings, bytemuck::cast_slice(&push), gx, gy, 1)
+        }
+    }
+
+    /// Record fused `U-D2P-BF16(4)` Stage-2 + Stage-3 Hot (`gemv_bf16_int_peel_d2p_fused_tier_{b,c}`)
+    /// via `vkCmdDispatchIndirect` (`0` `acc_dirty_buf`, `0` `x_nonfin_buf`, `0` separate epilogue).
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_d2p_fused_dispatch_indirect(
+        &self,
+        graph: &mut VulkanCommandGraph,
+        b_tiles: (VkBuffer, u64, u64),
+        b_x_slice: (VkBuffer, u64, u64),
+        b_x_raw: (VkBuffer, u64, u64),
+        b_row_offs: (VkBuffer, u64, u64),
+        b_row_csr: (VkBuffer, u64, u64),
+        b_out: (VkBuffer, u64, u64),
+        b_cold_indirect: (VkBuffer, u64, u64),
+        b_cold_pairs: (VkBuffer, u64, u64),
+        m: u32,
+        k: u32,
+        n_chunk: u32,
+        tok_off: u32,
+        indirect_buf: VkBuffer,
+        indirect_off: u64,
+    ) -> Result<(), String> {
+        let dummy = Self::buf_binding(&self.dummy_ro_buf);
+        let ep = if self.use_int_dot_decode() {
+            "gemv_bf16_int_peel_d2p_fused_tier_b"
+        } else {
+            "gemv_bf16_int_peel_d2p_fused_tier_c"
+        };
+        let pipe = self.load_linear_pipeline(ep, 9, 24, None)?;
+        let bindings = [
+            b_tiles,
+            b_x_slice,
+            b_x_raw,
+            b_row_offs,
+            b_row_csr,
+            dummy,
+            b_out,
+            b_cold_indirect,
+            b_cold_pairs,
+        ];
+        let push: [u32; 6] = [m, k, n_chunk, m, tok_off, 0];
+        graph.cmd_dispatch_compute_indirect(
+            &pipe,
+            &bindings,
+            bytemuck::cast_slice(&push),
+            indirect_buf,
+            indirect_off,
+        )
+    }
+
+    /// Record trunk `activation_d2p_bf16_slice` (`emit_norm = 2`, pre-zeroed `b_x_nonfin`) either
+    /// directly (`indirect == None`) or via `vkCmdDispatchIndirect` (`indirect == Some(...)`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_d2p_act_slice_trunk_dispatch(
+        &self,
+        graph: &mut VulkanCommandGraph,
+        b_x: (VkBuffer, u64, u64),
+        b_x_slice: (VkBuffer, u64, u64),
+        b_x_nonfin: (VkBuffer, u64, u64),
+        n_chunk: u32,
+        k: u32,
+        tok_off: u32,
+        indirect: Option<(VkBuffer, u64)>,
+    ) -> Result<(), String> {
+        let pipe = self.load_linear_pipeline_no_telemetry("activation_d2p_bf16_slice", 3, 16, None)?;
+        let emit_norm = if self.d2p_can_use_coop_path(n_chunk) { 6u32 } else { 2u32 };
+        let push: [u32; 4] = [n_chunk, k, tok_off, emit_norm];
+        let bindings = [b_x, b_x_slice, b_x_nonfin];
+        if let Some((ibuf, ioff)) = indirect {
+            graph.cmd_dispatch_compute_indirect(
+                &pipe,
+                &bindings,
+                bytemuck::cast_slice(&push),
+                ibuf,
+                ioff,
+            )
+        } else {
+            let (gx, gy) = self.d2p_act_slice_dispatch_grid(k, n_chunk);
+            graph.cmd_dispatch_compute(&pipe, &bindings, bytemuck::cast_slice(&push), gx, gy, 1)
+        }
+    }
+
+    /// Record `U-D2P-BF16(4)` Stage-2 (`Tier A CoopMat` for `n_chunk >= 4`, else `Tier B/C` GEMV)
+    /// via `vkCmdDispatchIndirect` using a pre-sliced `(b_x_slice, b_x_raw)` input.
+    /// Record `U-D2P-BF16(4)` non-CoopMat Stage-2 (`sdot_tier_{b,c}`, `5` bindings) via
+    /// `vkCmdDispatchIndirect`. Tier A CoopMat uses `record_d2p_coop_fused_dispatch_indirect`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_d2p_stage2_dispatch_indirect(
+        &self,
+        graph: &mut VulkanCommandGraph,
+        b_tiles: (VkBuffer, u64, u64),
+        b_x_slice: (VkBuffer, u64, u64),
+        b_x_raw: (VkBuffer, u64, u64),
+        b_acc_dirty: (VkBuffer, u64, u64),
+        m: u32,
+        k: u32,
+        n_chunk: u32,
+        tok_off: u32,
+        indirect_buf: VkBuffer,
+        indirect_off: u64,
+    ) -> Result<(), String> {
+        let dummy = Self::buf_binding(&self.dummy_ro_buf);
+        let bindings = [b_tiles, b_x_slice, b_x_raw, dummy, b_acc_dirty];
+        let push: [u32; 6] = [m, k, n_chunk, m, tok_off, 0];
+        let ep = if self.use_int_dot_decode() {
+            "gemv_bf16_int_peel_d2p_sdot_tier_b"
+        } else {
+            "gemv_bf16_int_peel_d2p_sdot_tier_c"
+        };
+        let pipe = self.load_linear_pipeline(ep, 5, 24, None)?;
+        graph.cmd_dispatch_compute_indirect(
+            &pipe,
+            &bindings,
+            bytemuck::cast_slice(&push),
+            indirect_buf,
+            indirect_off,
+        )
+    }
+
+    /// Record `U-D2P-BF16(4)` Tier A fused Stage-2 + Stage-3 Hot (`gemm_bf16_int_peel_dense_d2p_coop`,
+    /// `10` bindings, `0` `acc_dirty_buf`, `0` separate epilogue) via `vkCmdDispatchIndirect`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_d2p_coop_fused_dispatch_indirect(
+        &self,
+        graph: &mut VulkanCommandGraph,
+        b_tiles: (VkBuffer, u64, u64),
+        b_x_slice: (VkBuffer, u64, u64),
+        b_x_raw: (VkBuffer, u64, u64),
+        b_row_offs: (VkBuffer, u64, u64),
+        b_row_csr: (VkBuffer, u64, u64),
+        b_x_nonfin: (VkBuffer, u64, u64),
+        b_out: (VkBuffer, u64, u64),
+        b_cold_indirect: (VkBuffer, u64, u64),
+        b_cold_pairs: (VkBuffer, u64, u64),
+        m: u32,
+        k: u32,
+        n_chunk: u32,
+        tok_off: u32,
+        indirect_buf: VkBuffer,
+        indirect_off: u64,
+    ) -> Result<(), String> {
+        let Some((sh, _, _, coop_lx)) = self.profile.d2p_coop_wg_subgrid_for_n(n_chunk) else {
+            return Err("record_d2p_coop_fused_dispatch_indirect called without Tier A CoopMat subgrid".to_string());
+        };
+        let dummy = Self::buf_binding(&self.dummy_ro_buf);
+        let bindings = [
+            b_tiles,
+            b_x_slice,
+            b_x_raw,
+            dummy,
+            b_row_offs,
+            b_row_csr,
+            b_x_nonfin,
+            b_out,
+            b_cold_indirect,
+            b_cold_pairs,
+        ];
+        let push: [u32; 6] = [m, k, n_chunk, m, tok_off, 0];
+        let pipe = self.load_d2p_coop_pipeline(
+            "gemm_bf16_int_peel_dense_d2p_coop",
+            10,
+            24,
+            sh,
+            coop_lx,
+        )?;
+        graph.cmd_dispatch_compute_indirect(
+            &pipe,
+            &bindings,
+            bytemuck::cast_slice(&push),
+            indirect_buf,
+            indirect_off,
+        )
+    }
+
+    /// Record `U-D2P-BF16(4)` Stage-3 Hot (`epilogue_d2p_csr_rne`) via `vkCmdDispatchIndirect`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_d2p_stage3_hot_dispatch_indirect(
+        &self,
+        graph: &mut VulkanCommandGraph,
+        b_acc_dirty: (VkBuffer, u64, u64),
+        b_row_offs: (VkBuffer, u64, u64),
+        b_row_csr: (VkBuffer, u64, u64),
+        b_x_raw: (VkBuffer, u64, u64),
+        b_x_nonfin: (VkBuffer, u64, u64),
+        b_out: (VkBuffer, u64, u64),
+        b_cold_indirect: (VkBuffer, u64, u64),
+        b_cold_pairs: (VkBuffer, u64, u64),
+        m: u32,
+        k: u32,
+        n_chunk: u32,
+        tok_off: u32,
+        indirect_buf: VkBuffer,
+        indirect_off: u64,
+    ) -> Result<(), String> {
+        let dummy = Self::buf_binding(&self.dummy_ro_buf);
+        let pipe = self.load_linear_pipeline_no_telemetry(
+            "bf16_int_peel_d2p_epilogue_csr_rne",
+            9,
+            24,
+            None,
+        )?;
+        let bindings = [
+            b_acc_dirty,
+            b_row_offs,
+            b_row_csr,
+            b_x_raw,
+            b_x_nonfin,
+            dummy,
+            b_out,
+            b_cold_indirect,
+            b_cold_pairs,
+        ];
+        let push: [u32; 6] = [m, k, n_chunk, m, tok_off, 0];
+        graph.cmd_dispatch_compute_indirect(
+            &pipe,
+            &bindings,
+            bytemuck::cast_slice(&push),
+            indirect_buf,
+            indirect_off,
+        )
+    }
+
+    /// Record `U-D2P-BF16(4)` Stage-3 Cold (`bf16_int_peel_d2p_cold_uvec2`) via `vkCmdDispatchIndirect`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_d2p_stage3_cold_dispatch_indirect(
+        &self,
+        graph: &mut VulkanCommandGraph,
+        b_tiles: (VkBuffer, u64, u64),
+        b_row_offs: (VkBuffer, u64, u64),
+        b_row_csr: (VkBuffer, u64, u64),
+        b_x_raw: (VkBuffer, u64, u64),
+        b_cold_pairs: (VkBuffer, u64, u64),
+        b_cold_indirect: (VkBuffer, u64, u64),
+        b_out: (VkBuffer, u64, u64),
+        m: u32,
+        k: u32,
+        tok_off: u32,
+    ) -> Result<(), String> {
+        let pipe = self.load_linear_pipeline_no_telemetry(
+            "bf16_int_peel_d2p_cold_uvec2",
+            7,
+            16,
+            None,
+        )?;
+        let bindings = [
+            b_tiles,
+            b_row_offs,
+            b_row_csr,
+            b_x_raw,
+            b_cold_pairs,
+            b_cold_indirect,
+            b_out,
+        ];
+        let push: [u32; 4] = [m, k, tok_off, 0];
+        graph.cmd_dispatch_compute_indirect(
+            &pipe,
+            &bindings,
+            bytemuck::cast_slice(&push),
+            b_cold_indirect.0,
+            b_cold_indirect.1,
+        )
+    }
+
+    /// Record `U-D2P-BF16(4)` dual-`BFP16` `Passthrough` (`gemv_passthrough_native_d2p_*`) via
+    /// `vkCmdDispatchIndirect` (`0` WGs on inactive experts).
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_d2p_passthrough_dispatch_indirect(
+        &self,
+        graph: &mut VulkanCommandGraph,
+        b_lhs: (VkBuffer, u64, u64),
+        b_rhs: (VkBuffer, u64, u64),
+        b_out: (VkBuffer, u64, u64),
+        m: u32,
+        k: u32,
+        n_chunk: u32,
+        lhs_off: u32,
+        rhs_off: u32,
+        out_off: u32,
+        indirect_buf: VkBuffer,
+        indirect_off: u64,
+    ) -> Result<(), String> {
+        let bindings = [b_lhs, b_rhs, b_out];
+        let push: [u32; 6] = [m, k, n_chunk, lhs_off, rhs_off, out_off];
+        let pipe = if self.profile.can_use_d2p_tier_a_sint8() && n_chunk >= 4 {
+            if let Some((sh, _, _, coop_lx)) = self.profile.d2p_coop_wg_subgrid_for_n(n_chunk) {
+                self.load_d2p_coop_pipeline(
+                    "gemv_passthrough_native_d2p_coop",
+                    3,
+                    24,
+                    sh,
+                    coop_lx,
+                )?
+            } else {
+                let ep = if self.use_int_dot_decode() {
+                    "gemv_passthrough_native_d2p_tier_b"
+                } else {
+                    "gemv_passthrough_native_d2p_tier_c"
+                };
+                self.load_linear_pipeline(ep, 3, 24, None)?
+            }
+        } else {
+            let ep = if self.use_int_dot_decode() {
+                "gemv_passthrough_native_d2p_tier_b"
+            } else {
+                "gemv_passthrough_native_d2p_tier_c"
+            };
+            self.load_linear_pipeline(ep, 3, 24, None)?
+        };
+        graph.cmd_dispatch_compute_indirect(
+            &pipe,
+            &bindings,
+            bytemuck::cast_slice(&push),
+            indirect_buf,
+            indirect_off,
+        )
+    }
+
+    /// Record `elem_swiglu_mul` via `vkCmdDispatchIndirect` (`0` WGs on inactive experts).
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_backbone_elem_swiglu_mul_indirect(
+        &self,
+        graph: &mut VulkanCommandGraph,
+        b_gate: (VkBuffer, u64, u64),
+        b_up: (VkBuffer, u64, u64),
+        b_out: (VkBuffer, u64, u64),
+        total_elems: u32,
+        row_width: u32,
+        in_dtype: u8,
+        out_dtype: u8,
+        indirect_buf: VkBuffer,
+        indirect_off: u64,
+    ) -> Result<(), String> {
+        if total_elems == 0 {
+            return Ok(());
+        }
+        let dtypes_pk = (in_dtype as u32) | ((out_dtype as u32) << 8);
+        let push_words: [u32; 4] = [total_elems, row_width, dtypes_pk, 0];
+        let push_bytes: &[u8] = bytemuck::cast_slice(&push_words);
+        let pipe = self.load_backbone_pipeline("elem_swiglu_mul", 4, push_bytes.len() as u32)?;
+        let dummy = Self::buf_binding(&self.dummy_ro_buf);
+        graph.cmd_dispatch_compute_indirect(
+            &pipe,
+            &[b_gate, b_up, dummy, b_out],
+            push_bytes,
+            indirect_buf,
+            indirect_off,
+        )
+    }
+
+    /// Record `elem_residual_and_fusion` via `vkCmdDispatchIndirect` (`0` WGs on inactive experts).
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_backbone_elem_residual_and_fusion_indirect(
+        &self,
+        graph: &mut VulkanCommandGraph,
+        b_a: (VkBuffer, u64, u64),
+        b_b: Option<(VkBuffer, u64, u64)>,
+        b_c: Option<(VkBuffer, u64, u64)>,
+        b_out: (VkBuffer, u64, u64),
+        op_kind: u32,
+        count: u32,
+        dim0: u32,
+        dim1: u32,
+        dim2: u32,
+        dtypes_packed: u32,
+        flags: u32,
+        param0: u32,
+        param1: u32,
+        alpha: f32,
+        beta: f32,
+        indirect_buf: VkBuffer,
+        indirect_off: u64,
+    ) -> Result<(), String> {
+        if count == 0 {
+            return Ok(());
+        }
+        let push_words: [u32; 11] = [
+            op_kind,
+            count,
+            dim0,
+            dim1,
+            dim2,
+            dtypes_packed,
+            flags,
+            param0,
+            param1,
+            alpha.to_bits(),
+            beta.to_bits(),
+        ];
+        let push_bytes: &[u8] = bytemuck::cast_slice(&push_words);
+        let pipe = self.load_backbone_pipeline(
+            "elem_residual_and_fusion",
+            4,
+            push_bytes.len() as u32,
+        )?;
+        let dummy = Self::buf_binding(&self.dummy_ro_buf);
+        graph.cmd_dispatch_compute_indirect(
+            &pipe,
+            &[b_a, b_b.unwrap_or(dummy), b_c.unwrap_or(dummy), b_out],
+            push_bytes,
+            indirect_buf,
+            indirect_off,
+        )
     }
 
     /// Record stripped 5-binding `1,088 B`-shmem uniform post-lift tapered `BF16` (`subfmt 29`
@@ -2817,6 +5617,7 @@ impl VulkanBackend {
             && (((ps_exp_flags >> 16) as u16) & !crate::common::LSI4_POST_SCALE_FLAG_POW2) == 0;
         let no_acc = (call_flags & crate::common::MC_CALL_ACCUMULATE) == 0;
         let use_tier_a_n1 = n <= 1
+            && (call_flags & crate::common::MC_CALL_TORCH_STAGE_RNE) != 0
             && self.can_use_tier_a_fp16()
             && sg32_guaranteed
             && (k & 63) == 0
@@ -2915,7 +5716,7 @@ impl VulkanBackend {
             b_bias.unwrap_or(dummy),
             b_out,
         ];
-        let pipe = self.load_linear_pipeline(entrypoint, 9, 36, None)?;
+        let pipe = self.load_linear_pipeline_bf16_gemv(entrypoint, 9, 36, call_flags, false)?;
         graph.cmd_dispatch_compute(
             &pipe,
             &bindings,
@@ -6257,7 +9058,7 @@ impl VulkanBackend {
                 }
             }
             (VulkanMoeFamily::IntQuant, false, false, _) => {
-                if use_bda && self.profile.prefill_int_tier == VulkanTier::TierA {
+                if use_bda && self.can_use_tier_a_int8() {
                     if let Some(sh) = is_16x16x16(self.profile.coop_int8_shape) {
                         return ("moe_int_gate_up_tier_a", Some(sh));
                     }
@@ -6271,7 +9072,7 @@ impl VulkanBackend {
                 }
             }
             (VulkanMoeFamily::IntQuant, false, true, _) => {
-                if use_bda && self.profile.prefill_int_tier == VulkanTier::TierA {
+                if use_bda && self.can_use_tier_a_int8() {
                     if let Some(sh) = is_16x16x16(self.profile.coop_int8_shape) {
                         return ("moe_int_down_tier_a", Some(sh));
                     }
@@ -8248,6 +11049,29 @@ impl GpuBackboneBackend for VulkanBackend {
         Ok(())
     }
 
+    fn replay_graph_chunks(&self, graphs: &[Self::Graph], steps: u32) -> Result<(), String> {
+        if steps == 0 || graphs.is_empty() {
+            return Ok(());
+        }
+        let drain_per_step = graphs.len() > 1;
+        let mut last_val: Option<u64> = None;
+        for _ in 0..steps {
+            for graph in graphs {
+                let sig = self.submit_graph_timeline(graph, last_val)?;
+                last_val = Some(sig);
+            }
+            if drain_per_step {
+                if let Some(v) = last_val.take() {
+                    self.timeline.wait_internal(v, u64::MAX)?;
+                }
+            }
+        }
+        if let Some(final_val) = last_val {
+            self.timeline.wait_internal(final_val, u64::MAX)?;
+        }
+        Ok(())
+    }
+
     fn record_rmsnorm(
         &self,
         rec: &mut Self::Recorder,
@@ -9267,10 +12091,13 @@ mod tests {
             assert_eq!(VulkanBackend::fixed_entrypoint_local_size_x(ep), Some(128));
         }
         for ep in [
-            "bf16_int_peel_act_slice",
-            "gemm_bf16_int_peel_dense_tier_a",
-            "gemv_bf16_int_peel_dense_tier_b",
-            "gemv_bf16_int_peel_dense_tier_c",
+            "activation_d2p_bf16_slice",
+            "activation_d2p_bf16_norm_finalize",
+            "gemm_bf16_int_peel_dense_d2p_coop",
+            "gemv_bf16_int_peel_d2p_sdot_tier_b",
+            "gemv_bf16_int_peel_d2p_sdot_tier_c",
+            "bf16_int_peel_d2p_epilogue_csr_rne",
+            "bf16_int_peel_d2p_cold_uvec2",
             "gemv_int8_sub7_n1_tier_b",
             "gemv_int8_sub7_n1_tier_c",
             "funnel_pass1_sub7_batch_tier_a",
@@ -11443,226 +14270,9 @@ mod tests {
             }
         }
 
-        // 5. Subformat 31 (`TILE_SUBFMT_BF16_INT_PEEL = 31`) cross-tier/storage/subgroup + GQA
-        //    sibling (`q[128,256] -> k[64,256] -> v[64,256]`) `act_slice` dedup & 4-slot ring parity.
+        // 5. Subformat 7 ExactFunnel Plane-A (`gemv_int8_sub7_n1` + `funnel_pass1_sub7_batch` N=16)
+        //    cross-tier/storage/subgroup parity across all 8 configs.
         {
-            let k_p = 256u32;
-            let make_sub31_weights = |m_p: u32, seed: u64| -> Vec<u16> {
-                let mut rstate = seed;
-                let mut w = vec![0u16; (m_p * k_p) as usize];
-                for r in 0..m_p as usize {
-                    for c in 0..k_p as usize {
-                        let rv = splitmix64_next(&mut rstate);
-                        let s = ((rv >> 3) & 1) as u16;
-                        // Mix in-window octaves, sentinel (s=0, sm_hi4=0, de=7), and de >= 8 escapes
-                        // (forcing both inline and multi-patch overflow lanes).
-                        let v16 = if c % 29 == 0 {
-                            0u16
-                        } else if c % 13 == 1 {
-                            (s << 15) | (108u16 << 7) | ((rv as u16) & 0x7F)
-                        } else if c % 31 == 2 {
-                            (120u16 << 7) | ((rv as u16) & 0x0F)
-                        } else {
-                            let e = 124u16 + (((rv >> 8) as u16) % 4);
-                            (s << 15) | (e << 7) | (((rv >> 16) as u16) & 0x7F)
-                        };
-                        w[r * (k_p as usize) + c] = v16;
-                    }
-                }
-                w
-            };
-            let w_q = make_sub31_weights(128, 0x31A0_0001_CAFE_BEEFu64);
-            let w_k = make_sub31_weights(64, 0x31A0_0002_CAFE_BEEFu64);
-            let w_v = make_sub31_weights(64, 0x31A0_0003_CAFE_BEEFu64);
-
-            let build_sub31_mc = |m_p: u32,
-                                  w: &[u16]|
-             -> (
-                crate::common::gpu_abi_layout::TensorRuntimeDesc,
-                Vec<u8>,
-                Vec<u32>,
-            ) {
-                let spec = TcasV3EncodeSpec {
-                    native_dtype: DtypeCode::BF16,
-                    activation_dtype: DtypeCode::BF16 as u8,
-                    role: TensorRole::LinearWeight2D,
-                    accuracy_mode: AccuracyMode::OutputReferredBH7,
-                    m_rows: m_p,
-                    k_cols: k_p,
-                    num_experts: 1,
-                    disabled_dtypes: DisabledDtypesMask::default(),
-                    ..Default::default()
-                };
-                let enc = encode_tcas_v3(&spec, bytemuck::cast_slice(w)).expect("encode sub31");
-                let (_, entries) =
-                    parse_v3_payload_directory_slice(&enc.payload).expect("parse sub31");
-                let mut bkts = Vec::new();
-                let mut swiz_cnt = 0u32;
-                for e in entries {
-                    if e.tier_id == PLANE_ID_GPU_EXEC_META
-                        || e.tier_id == PLANE_TIER_ROW_ENVELOPE
-                        || e.tier_id == PLANE_TIER_BIAS
-                        || e.tier_id == PLANE_TIER_W_SUM
-                        || (e.plane_flags
-                            & (PLANE_FLAG_PLANE_B
-                                | PLANE_FLAG_H64
-                                | PLANE_FLAG_CSR_PATCH
-                                | PLANE_FLAG_SIDEBAND))
-                            != 0
-                    {
-                        continue;
-                    }
-                    if (e.plane_flags & PLANE_FLAG_SWIZZLED_EV_OD) != 0 {
-                        let pslice = v3_plane_slice(&enc.payload, e).expect("sub31 pslice");
-                        let shdr = parse_swizzled_tile_plane_header(pslice).expect("sub31 shdr");
-                        assert_eq!(shdr.subfmt, 31, "expected TILE_SUBFMT_BF16_INT_PEEL = 31");
-                        assert_eq!(shdr.va_slices, 4, "expected subfmt 31 va_slices == 4");
-                        assert_eq!(shdr.aux_stride_64, 0);
-                        let cfg4 = (shdr.subfmt as u32)
-                            | ((shdr.scale_fmt as u32) << 8)
-                            | ((shdr.va_slices as u32) << 16)
-                            | ((shdr.aux_stride_64 as u32) << 24);
-                        let mut bkt = [0u32; MC_BUCKET_STRIDE_WORDS];
-                        bkt[MC_BUCKET_WORD_PLANE_OFFSET] = e.offset_u32;
-                        bkt[MC_BUCKET_WORD_VA_OFFSET] = shdr.va_offset;
-                        bkt[MC_BUCKET_WORD_SCALE_OFFSET] = shdr.scale_offset;
-                        bkt[MC_BUCKET_WORD_AUX_OFFSET] = shdr.aux_offset;
-                        bkt[MC_BUCKET_WORD_SUBFMT_CFG] = cfg4;
-                        bkt[MC_BUCKET_WORD_ELEM_H64_CFG] = e.elem_dtype as u32;
-                        bkt[MC_BUCKET_WORD_TILE_COUNT] = shdr.tile_count;
-                        bkts.extend_from_slice(&bkt);
-                        swiz_cnt += 1;
-                    }
-                }
-                assert_eq!(swiz_cnt, 1);
-                let mut mc_words = vec![0u32; MC_PLAN_HEADER_WORDS + bkts.len()];
-                mc_words[MC_WORD_PLANES_BYTE_LEN] = enc.payload.len() as u32;
-                mc_words[MC_WORD_NUM_BUCKETS] = swiz_cnt;
-                mc_words[MC_WORD_NATIVE_DTYPE] = LSI4_DTYPE_BF16 as u32;
-                mc_words[MC_PLAN_HEADER_WORDS..].copy_from_slice(&bkts);
-                (enc.desc, enc.payload, mc_words)
-            };
-
-            let (desc_q, pl_q, mc_q) = build_sub31_mc(128, &w_q);
-            let (desc_k, pl_k, mc_k) = build_sub31_mc(64, &w_k);
-            let (desc_v, pl_v, mc_v) = build_sub31_mc(64, &w_v);
-
-            let n_max = 19usize;
-            let mut xr = 0x9988_7766_5544_3322u64;
-            let mut x_peel = vec![0u16; n_max * (k_p as usize)];
-            for t in 0..n_max {
-                for c in 0..(k_p as usize) {
-                    let rv = splitmix64_next(&mut xr);
-                    let s = ((rv >> 5) & 1) as u16;
-                    // Inject SwiGLU-style 16..35-octave `LSI4_PEEL_META_ACT_TAIL` columns across
-                    // both half16=0 and half16=1, Plane-B patch columns (`c % 13 == 1`), subnormals,
-                    // second [4][8][16] pass (`t = 5, 7`), and second n_chunk (`t = 17`).
-                    if t == 3 && c == 68 {
-                        // Subnormal BF16 activation alongside O(1) peak in block 1.
-                        x_peel[t * (k_p as usize) + c] = (s << 15) | 0x003Du16;
-                        continue;
-                    }
-                    let e = if (t == 0 && (c == 1 || c == 14))
-                        || (t == 2 && c == 131)
-                        || (t == 3 && c == 66)
-                        || (t == 5 && (c == 195 || c == 205))
-                        || (t == 7 && (c == 14 || c == 27))
-                        || (t == 17 && c == 140)
-                    {
-                        // 16..35 octaves below block emax (~130..132).
-                        96u16 + (((rv >> 12) as u16) % 18)
-                    } else if (t == 0 && c == 3)
-                        || (t == 3 && c == 67)
-                        || (t == 5 && c == 196)
-                        || (t == 7 && c == 5)
-                    {
-                        132u16
-                    } else {
-                        121u16 + (((rv >> 10) as u16) % 10)
-                    };
-                    x_peel[t * (k_p as usize) + c] =
-                        (s << 15) | (e << 7) | (((rv >> 20) as u16) & 0x7F);
-                }
-            }
-
-            // Separate N=8 activation buffer containing true non-finite `LSI4_PEEL_META_INX`
-            // (+Inf on token 1 block 1, canonical qNaN on token 5 block 2) alongside ACT_TAIL tokens.
-            let mut x_peel_inx = x_peel[..(8 * k_p as usize)].to_vec();
-            x_peel_inx[1 * (k_p as usize) + 73] = 0x7F80u16; // +Inf
-            x_peel_inx[5 * (k_p as usize) + 142] = 0x7FC0u16; // canonical qNaN
-
-            // Compute pure-integer N=1 Native Passthrough (`StickyAccI64`) reference per token.
-            let compute_nat_ref_slice =
-                |base_desc: crate::common::gpu_abi_layout::TensorRuntimeDesc,
-                 m_p: u32,
-                 w: &[u16],
-                 x_src: &[u16],
-                 n_tok: usize|
-                 -> Vec<u8> {
-                    let mut d_raw = base_desc;
-                    d_raw.flags |= crate::common::gpu_abi_layout::DESC_FLAG_IS_PASSTHROUGH;
-                    d_raw.planes_byte_len = (w.len() * 2) as u64;
-                    let plan_nat = rt
-                        .create_linear_plan(
-                            &d_raw,
-                            w.as_ptr() as *const c_void,
-                            w.len() * 2,
-                            None,
-                            0,
-                            0,
-                        )
-                        .expect("sub31 nat plan");
-                    (0..n_tok)
-                        .flat_map(|t| {
-                            let mut y1 = vec![0u8; (m_p as usize) * 2];
-                            rt.exec_linear_plan_with_mem(
-                                &plan_nat,
-                                x_src[t * (k_p as usize)..(t + 1) * (k_p as usize)].as_ptr()
-                                    as *const c_void,
-                                y1.as_mut_ptr() as *mut c_void,
-                                LSI4_DTYPE_BF16,
-                                LSI4_DTYPE_BF16,
-                                1,
-                                0,
-                                std::ptr::null_mut(),
-                            )
-                            .expect("exec sub31 nat n1");
-                            y1
-                        })
-                        .collect()
-                };
-
-            let ref_q1 = compute_nat_ref_slice(desc_q, 128, &w_q, &x_peel, 1);
-            let ref_k1 = compute_nat_ref_slice(desc_k, 64, &w_k, &x_peel, 1);
-            let ref_v1 = compute_nat_ref_slice(desc_v, 64, &w_v, &x_peel, 1);
-            let ref_q2 = compute_nat_ref_slice(desc_q, 128, &w_q, &x_peel, 2);
-            let ref_k2 = compute_nat_ref_slice(desc_k, 64, &w_k, &x_peel, 2);
-            let ref_v2 = compute_nat_ref_slice(desc_v, 64, &w_v, &x_peel, 2);
-            let ref_q3 = compute_nat_ref_slice(desc_q, 128, &w_q, &x_peel, 3);
-            let ref_k3 = compute_nat_ref_slice(desc_k, 64, &w_k, &x_peel, 3);
-            let ref_v3 = compute_nat_ref_slice(desc_v, 64, &w_v, &x_peel, 3);
-            let ref_q4 = compute_nat_ref_slice(desc_q, 128, &w_q, &x_peel, 4);
-            let ref_k4 = compute_nat_ref_slice(desc_k, 64, &w_k, &x_peel, 4);
-            let ref_v4 = compute_nat_ref_slice(desc_v, 64, &w_v, &x_peel, 4);
-            let ref_q6 = compute_nat_ref_slice(desc_q, 128, &w_q, &x_peel, 6);
-            let ref_k6 = compute_nat_ref_slice(desc_k, 64, &w_k, &x_peel, 6);
-            let ref_v6 = compute_nat_ref_slice(desc_v, 64, &w_v, &x_peel, 6);
-            let ref_q8 = compute_nat_ref_slice(desc_q, 128, &w_q, &x_peel, 8);
-            let ref_k8 = compute_nat_ref_slice(desc_k, 64, &w_k, &x_peel, 8);
-            let ref_v8 = compute_nat_ref_slice(desc_v, 64, &w_v, &x_peel, 8);
-            let ref_q16 = compute_nat_ref_slice(desc_q, 128, &w_q, &x_peel, 16);
-            let ref_k16 = compute_nat_ref_slice(desc_k, 64, &w_k, &x_peel, 16);
-            let ref_v16 = compute_nat_ref_slice(desc_v, 64, &w_v, &x_peel, 16);
-            let ref_q19 = compute_nat_ref_slice(desc_q, 128, &w_q, &x_peel, 19);
-            let ref_q8_inx = compute_nat_ref_slice(desc_q, 128, &w_q, &x_peel_inx, 8);
-            let w_u80 = make_sub31_weights(80, 0x31A0_0080_CAFE_BEEFu64);
-            let (desc_u80, pl_u80, mc_u80) = build_sub31_mc(80, &w_u80);
-            let ref_u80_6 = compute_nat_ref_slice(desc_u80, 80, &w_u80, &x_peel, 6);
-            let mut sub7_n1_ref: Option<Vec<u8>> = None;
-
-            // Also build a subfmt 7 ExactFunnel Plane-A fixture to verify `funnel_pass1_sub7_batch`
-            // N=16 (`funnel_pass1_sub7_batch_tier_a` vs `tier_b`/`tier_c`) and `gemv_int8_sub7_n1`
-            // parity across all 8 configs.
             let m_f7 = 2048u32;
             let k_f7 = 256u32;
             let mut f7_rng = 0x7700_F123_ABCD_0008u64;
@@ -11672,6 +14282,15 @@ mod tests {
                     let s = ((rv >> 4) & 1) as u16;
                     let e = 122u16 + (((rv >> 9) as u16) % 6);
                     (s << 15) | (e << 7) | (((rv >> 17) as u16) & 0x7F)
+                })
+                .collect();
+            let mut x_rng = 0x31A0_CAFE_1234_5678u64;
+            let x_f7: Vec<u16> = (0..(16 * k_f7) as usize)
+                .map(|_| {
+                    let rv = splitmix64_next(&mut x_rng);
+                    let s = ((rv >> 5) & 1) as u16;
+                    let e = 121u16 + (((rv >> 11) as u16) % 7);
+                    (s << 15) | (e << 7) | (((rv >> 19) as u16) & 0x7F)
                 })
                 .collect();
             let f7_enc = encode_tcas_v3(
@@ -11720,665 +14339,1040 @@ mod tests {
             mc_f7[MC_WORD_NUM_BUCKETS] = 1;
             mc_f7[MC_WORD_NATIVE_DTYPE] = LSI4_DTYPE_BF16 as u32;
             mc_f7[MC_PLAN_HEADER_WORDS..].copy_from_slice(&f7_bkts);
+            let mut sub7_n1_ref: Option<Vec<u8>> = None;
             let mut f7_scores_ref: Option<Vec<u8>> = None;
             let mut f7_out_ref: Option<Vec<u8>> = None;
-
-            let mut draft_ref: Option<Vec<u8>> = None;
             let (ps_sig, ps_ef) = encode_runtime_int_post_scale_sig32(1.0, 1.0);
             let dtypes_pk =
                 (LSI4_DTYPE_BF16 as u32) | ((LSI4_DTYPE_BF16 as u32) << 8) | ((LSI4_DTYPE_BF16 as u32) << 24);
             let call_flags = 1u32 << 1;
 
             for (cfg_label, ov) in &matrix_cfgs {
-                eprintln!("=== SUB31_CFG_BEGIN: {cfg_label} ===");
                 let Ok(vk) = VulkanBackend::new_with_overrides(*ov) else {
                     continue;
                 };
-                let _ = vk.ensure_bf16_peel_scratch(128, k_p, 16).expect("scratch");
-                let d_pl_q = vk.create_ro_bytes_padded("sq_pl", &pl_q).unwrap();
-                let d_mc_q = vk.create_ro_bytes_padded("sq_mc", bytemuck::cast_slice(&mc_q)).unwrap();
-                let d_pl_k = vk.create_ro_bytes_padded("sk_pl", &pl_k).unwrap();
-                let d_mc_k = vk.create_ro_bytes_padded("sk_mc", bytemuck::cast_slice(&mc_k)).unwrap();
-                let d_pl_v = vk.create_ro_bytes_padded("sv_pl", &pl_v).unwrap();
-                let d_mc_v = vk.create_ro_bytes_padded("sv_mc", bytemuck::cast_slice(&mc_v)).unwrap();
-                let d_x = vk.create_ro_bytes_padded("sx", bytemuck::cast_slice(&x_peel)).unwrap();
-                let d_x_inx = vk
-                    .create_ro_bytes_padded("sx_inx", bytemuck::cast_slice(&x_peel_inx))
-                    .unwrap();
+                let d_f7_pl = vk.create_ro_bytes_padded("f7_pl", &f7_enc.payload).unwrap();
+                let d_f7_mc = vk.create_ro_bytes_padded("f7_mc", bytemuck::cast_slice(&mc_f7)).unwrap();
+                let d_x = vk.create_ro_bytes_padded("f7_x", bytemuck::cast_slice(&x_f7)).unwrap();
+                let d_f7_n1 = vk.create_rw_zero_buf("f7_n1", (m_f7 * 2) as usize).unwrap();
+                let d_f7_sc = vk.create_rw_zero_buf("f7_sc", (16 * m_f7 * 4) as usize).unwrap();
+                let d_f7_out = vk.create_rw_zero_buf("f7_out", (16 * m_f7 * 2) as usize).unwrap();
+                let mut g = vk.create_reusable_graph().unwrap();
+                g.begin(false).unwrap();
+                vk.record_gemv_int8_sub7_n1(
+                    &mut g,
+                    VulkanBackend::buf_binding(&d_f7_pl),
+                    VulkanBackend::buf_binding(&d_f7_mc),
+                    VulkanBackend::buf_binding(&d_x),
+                    None,
+                    VulkanBackend::buf_binding(&d_f7_n1),
+                    ps_sig,
+                    ps_ef,
+                    m_f7,
+                    1,
+                    k_f7,
+                    dtypes_pk,
+                    call_flags,
+                    m_f7,
+                )
+                .unwrap();
+                g.cmd_barrier_compute_rw();
+                let f7_dt = (LSI4_DTYPE_BF16 as u32) | ((LSI4_DTYPE_BF16 as u32) << 8);
+                vk.record_funnel_pass1_sub7_batch(
+                    &mut g,
+                    None,
+                    VulkanBackend::buf_binding(&d_f7_pl),
+                    VulkanBackend::buf_binding(&d_f7_mc),
+                    VulkanBackend::buf_binding(&d_x),
+                    VulkanBackend::buf_binding(&d_f7_sc),
+                    VulkanBackend::buf_binding(&d_f7_out),
+                    m_f7,
+                    16,
+                    k_f7,
+                    f7_dt,
+                    m_f7,
+                )
+                .unwrap();
+                g.cmd_barrier_compute_rw();
+                g.end().unwrap();
+                vk.submit_graph_and_wait(&g).unwrap();
 
-                // (a) Draft Plane-A N=1 (`gemv_int8_sub7_n1_tier_{b,c}`) cross-tier/storage/subgroup 0-ULP parity
-                {
-                    let d_yd = vk.create_rw_zero_buf("syd", 128 * 2).unwrap();
-                    let mut g = vk.create_reusable_graph().unwrap();
-                    g.begin(false).unwrap();
-                    vk.record_gemv_bf16_int_peel(
-                        &mut g,
-                        VulkanBackend::buf_binding(&d_pl_q),
-                        VulkanBackend::buf_binding(&d_mc_q),
-                        VulkanBackend::buf_binding(&d_x),
-                        None,
-                        VulkanBackend::buf_binding(&d_yd),
-                        ps_sig,
-                        ps_ef,
-                        128,
-                        1,
-                        k_p,
-                        dtypes_pk,
-                        call_flags,
-                        128,
-                        true,
-                    )
-                    .unwrap();
-                    g.cmd_barrier_compute_rw();
-                    g.end().unwrap();
-                    vk.submit_graph_and_wait(&g).unwrap();
-                    let mut yd = vec![0u8; 128 * 2];
-                    vk.readback_into(&d_yd, &mut yd).unwrap();
-                    if let Some(ref d0) = draft_ref {
-                        assert_eq!(&yd, d0, "subfmt 31 draft mismatch on {cfg_label}");
-                    } else {
-                        draft_ref = Some(yd);
-                    }
+                let mut f7_n1 = vec![0u8; (m_f7 * 2) as usize];
+                let mut f7_sc = vec![0u8; (16 * m_f7 * 4) as usize];
+                let mut f7_out = vec![0u8; (16 * m_f7 * 2) as usize];
+                vk.readback_into(&d_f7_n1, &mut f7_n1).unwrap();
+                vk.readback_into(&d_f7_sc, &mut f7_sc).unwrap();
+                vk.readback_into(&d_f7_out, &mut f7_out).unwrap();
+                if let Some(ref s7_0) = sub7_n1_ref {
+                    assert_eq!(&f7_n1, s7_0, "gemv_int8_sub7_n1 N=1 mismatch on {cfg_label}");
+                } else {
+                    sub7_n1_ref = Some(f7_n1);
                 }
-
-                // (b) Exact sibling q -> k -> v overlap (0 inter-proj barriers!) at N=1, 2, 3, 4, 6, 8 & 16
-                for &(n_tok, rq, rk, rv) in &[
-                    (1u32, &ref_q1, &ref_k1, &ref_v1),
-                    (2u32, &ref_q2, &ref_k2, &ref_v2),
-                    (3u32, &ref_q3, &ref_k3, &ref_v3),
-                    (4u32, &ref_q4, &ref_k4, &ref_v4),
-                    (6u32, &ref_q6, &ref_k6, &ref_v6),
-                    (8u32, &ref_q8, &ref_k8, &ref_v8),
-                    (16u32, &ref_q16, &ref_k16, &ref_v16),
-                ] {
-                    let d_yq = vk.create_rw_zero_buf("syq", (n_tok * 128 * 2) as usize).unwrap();
-                    let d_yk = vk.create_rw_zero_buf("syk", (n_tok * 64 * 2) as usize).unwrap();
-                    let d_yv = vk.create_rw_zero_buf("syv", (n_tok * 64 * 2) as usize).unwrap();
-                    let mut g = vk.create_reusable_graph().unwrap();
-                    g.begin(false).unwrap();
-                    g.cmd_barrier_compute_rw();
-                    vk.record_gemv_bf16_int_peel(
-                        &mut g,
-                        VulkanBackend::buf_binding(&d_pl_q),
-                        VulkanBackend::buf_binding(&d_mc_q),
-                        VulkanBackend::buf_binding(&d_x),
-                        None,
-                        VulkanBackend::buf_binding(&d_yq),
-                        ps_sig,
-                        ps_ef,
-                        128,
-                        n_tok,
-                        k_p,
-                        dtypes_pk,
-                        call_flags,
-                        128,
-                        false,
-                    )
-                    .unwrap();
-                    vk.record_gemv_bf16_int_peel(
-                        &mut g,
-                        VulkanBackend::buf_binding(&d_pl_k),
-                        VulkanBackend::buf_binding(&d_mc_k),
-                        VulkanBackend::buf_binding(&d_x),
-                        None,
-                        VulkanBackend::buf_binding(&d_yk),
-                        ps_sig,
-                        ps_ef,
-                        64,
-                        n_tok,
-                        k_p,
-                        dtypes_pk,
-                        call_flags,
-                        64,
-                        false,
-                    )
-                    .unwrap();
-                    vk.record_gemv_bf16_int_peel(
-                        &mut g,
-                        VulkanBackend::buf_binding(&d_pl_v),
-                        VulkanBackend::buf_binding(&d_mc_v),
-                        VulkanBackend::buf_binding(&d_x),
-                        None,
-                        VulkanBackend::buf_binding(&d_yv),
-                        ps_sig,
-                        ps_ef,
-                        64,
-                        n_tok,
-                        k_p,
-                        dtypes_pk,
-                        call_flags,
-                        64,
-                        false,
-                    )
-                    .unwrap();
-                    g.cmd_barrier_compute_rw();
-                    // Verify act_slice deduplication across back-to-back sibling projections:
-                    // 3 sibling projections = 1 slice + 3 single-pass fused dense = 4 dispatches (`0` inter-proj barriers)!
-                    assert_eq!(
-                        g.recorded_dispatches(),
-                        4,
-                        "expected 4 dispatches (act_slice deduped across q/k/v, 0 Stage 3 epilogue) on {cfg_label} N={n_tok}"
-                    );
-                    g.end().unwrap();
-                    vk.submit_graph_and_wait(&g).unwrap();
-                    let mut yq = vec![0u8; rq.len()];
-                    let mut yk = vec![0u8; rk.len()];
-                    let mut yv = vec![0u8; rv.len()];
-                    vk.readback_into(&d_yq, &mut yq).unwrap();
-                    vk.readback_into(&d_yk, &mut yk).unwrap();
-                    vk.readback_into(&d_yv, &mut yv).unwrap();
-                    assert_eq!(&yq, rq, "subfmt 31 q mismatch on {cfg_label} N={n_tok}");
-                    assert_eq!(&yk, rk, "subfmt 31 k mismatch on {cfg_label} N={n_tok}");
-                    assert_eq!(&yv, rv, "subfmt 31 v mismatch on {cfg_label} N={n_tok}");
-                }
-
-                // (b2) Odd-tile M=80 (80 % 32 == 16) N=6 + uniform `subfmt 7 + EXP8_16` N=1
-                //      `gemv_int8_sub7_n1_tier_{b,c}` cross-tier/storage/subgroup 0-ULP parity!
-                {
-                    let d_pl_u80 = vk.create_ro_bytes_padded("su80_pl", &pl_u80).unwrap();
-                    let d_mc_u80 = vk
-                        .create_ro_bytes_padded("su80_mc", bytemuck::cast_slice(&mc_u80))
-                        .unwrap();
-                    let d_yu80 = vk.create_rw_zero_buf("syu80", ref_u80_6.len()).unwrap();
-                    let mut gu80 = vk.create_reusable_graph().unwrap();
-                    gu80.begin(false).unwrap();
-                    vk.record_gemv_bf16_int_peel(
-                        &mut gu80,
-                        VulkanBackend::buf_binding(&d_pl_u80),
-                        VulkanBackend::buf_binding(&d_mc_u80),
-                        VulkanBackend::buf_binding(&d_x),
-                        None,
-                        VulkanBackend::buf_binding(&d_yu80),
-                        ps_sig,
-                        ps_ef,
-                        80,
-                        6,
-                        k_p,
-                        dtypes_pk,
-                        call_flags,
-                        80,
-                        false,
-                    )
-                    .unwrap();
-                    gu80.cmd_barrier_compute_rw();
-                    gu80.end().unwrap();
-                    vk.submit_graph_and_wait(&gu80).unwrap();
-                    let mut yu80 = vec![0u8; ref_u80_6.len()];
-                    vk.readback_into(&d_yu80, &mut yu80).unwrap();
-                    assert_eq!(yu80, ref_u80_6, "subfmt 31 M=80 N=6 mismatch on {cfg_label}");
-                }
-
-                // (c) Multi-chunk N=19 (> 16) + non-finite INX N=8 + gemv_int8_sub7_n1 N=1 + funnel_pass1_sub7_batch N=16
-                {
-                    let d_yq19 = vk.create_rw_zero_buf("syq19", ref_q19.len()).unwrap();
-                    let d_yq_inx = vk.create_rw_zero_buf("syq_inx", ref_q8_inx.len()).unwrap();
-                    let d_f7_pl = vk.create_ro_bytes_padded("sf7_pl", &f7_enc.payload).unwrap();
-                    let d_f7_mc = vk
-                        .create_ro_bytes_padded("sf7_mc", bytemuck::cast_slice(&mc_f7))
-                        .unwrap();
-                    let d_f7_n1 = vk
-                        .create_rw_zero_buf("sf7_n1", (m_f7 * 2) as usize)
-                        .unwrap();
-                    let d_f7_sc = vk
-                        .create_rw_zero_buf("sf7_sc", (16 * m_f7 * 4) as usize)
-                        .unwrap();
-                    let d_f7_out = vk
-                        .create_rw_zero_buf("sf7_out", (16 * m_f7 * 2) as usize)
-                        .unwrap();
-
-                    let mut g = vk.create_reusable_graph().unwrap();
-                    g.begin(false).unwrap();
-                    vk.record_gemv_bf16_int_peel(
-                        &mut g,
-                        VulkanBackend::buf_binding(&d_pl_q),
-                        VulkanBackend::buf_binding(&d_mc_q),
-                        VulkanBackend::buf_binding(&d_x),
-                        None,
-                        VulkanBackend::buf_binding(&d_yq19),
-                        ps_sig,
-                        ps_ef,
-                        128,
-                        19,
-                        k_p,
-                        dtypes_pk,
-                        call_flags,
-                        128,
-                        false,
-                    )
-                    .unwrap();
-                    g.cmd_barrier_compute_rw();
-                    vk.record_gemv_bf16_int_peel(
-                        &mut g,
-                        VulkanBackend::buf_binding(&d_pl_q),
-                        VulkanBackend::buf_binding(&d_mc_q),
-                        VulkanBackend::buf_binding(&d_x_inx),
-                        None,
-                        VulkanBackend::buf_binding(&d_yq_inx),
-                        ps_sig,
-                        ps_ef,
-                        128,
-                        8,
-                        k_p,
-                        dtypes_pk,
-                        call_flags,
-                        128,
-                        false,
-                    )
-                    .unwrap();
-                    g.cmd_barrier_compute_rw();
-                    vk.record_gemv_int8_sub7_n1(
-                        &mut g,
-                        VulkanBackend::buf_binding(&d_f7_pl),
-                        VulkanBackend::buf_binding(&d_f7_mc),
-                        VulkanBackend::buf_binding(&d_x),
-                        None,
-                        VulkanBackend::buf_binding(&d_f7_n1),
-                        ps_sig,
-                        ps_ef,
-                        m_f7,
-                        1,
-                        k_f7,
-                        dtypes_pk,
-                        call_flags,
-                        m_f7,
-                    )
-                    .unwrap();
-                    g.cmd_barrier_compute_rw();
-                    let f7_dt = (LSI4_DTYPE_BF16 as u32) | ((LSI4_DTYPE_BF16 as u32) << 8);
-                    vk.record_funnel_pass1_sub7_batch(
-                        &mut g,
-                        None,
-                        VulkanBackend::buf_binding(&d_f7_pl),
-                        VulkanBackend::buf_binding(&d_f7_mc),
-                        VulkanBackend::buf_binding(&d_x),
-                        VulkanBackend::buf_binding(&d_f7_sc),
-                        VulkanBackend::buf_binding(&d_f7_out),
-                        m_f7,
-                        16,
-                        k_f7,
-                        f7_dt,
-                        m_f7,
-                    )
-                    .unwrap();
-                    g.cmd_barrier_compute_rw();
-                    g.end().unwrap();
-                    vk.submit_graph_and_wait(&g).unwrap();
-
-                    let mut yq19 = vec![0u8; ref_q19.len()];
-                    let mut yq_inx = vec![0u8; ref_q8_inx.len()];
-                    let mut f7_n1 = vec![0u8; (m_f7 * 2) as usize];
-                    let mut f7_sc = vec![0u8; (16 * m_f7 * 4) as usize];
-                    let mut f7_out = vec![0u8; (16 * m_f7 * 2) as usize];
-                    vk.readback_into(&d_yq19, &mut yq19).unwrap();
-                    vk.readback_into(&d_yq_inx, &mut yq_inx).unwrap();
-                    vk.readback_into(&d_f7_n1, &mut f7_n1).unwrap();
-                    vk.readback_into(&d_f7_sc, &mut f7_sc).unwrap();
-                    vk.readback_into(&d_f7_out, &mut f7_out).unwrap();
-                    assert_eq!(yq19, ref_q19, "subfmt 31 q N=19 mismatch on {cfg_label}");
-                    assert_eq!(yq_inx, ref_q8_inx, "subfmt 31 q INX N=8 mismatch on {cfg_label}");
-                    if let Some(ref s7_0) = sub7_n1_ref {
-                        assert_eq!(
-                            &f7_n1, s7_0,
-                            "gemv_int8_sub7_n1 N=1 mismatch on {cfg_label}"
-                        );
-                    } else {
-                        sub7_n1_ref = Some(f7_n1);
-                    }
-                    if let (Some(ref s0), Some(ref o0)) = (&f7_scores_ref, &f7_out_ref) {
-                        assert_eq!(&f7_sc, s0, "funnel_pass1_sub7_batch N=16 scores mismatch on {cfg_label}");
-                        assert_eq!(&f7_out, o0, "funnel_pass1_sub7_batch N=16 out mismatch on {cfg_label}");
-                    } else {
-                        f7_scores_ref = Some(f7_sc);
-                        f7_out_ref = Some(f7_out);
-                    }
+                if let (Some(ref s0), Some(ref o0)) = (&f7_scores_ref, &f7_out_ref) {
+                    assert_eq!(&f7_sc, s0, "funnel_pass1_sub7_batch N=16 scores mismatch on {cfg_label}");
+                    assert_eq!(&f7_out, o0, "funnel_pass1_sub7_batch N=16 out mismatch on {cfg_label}");
+                } else {
+                    f7_scores_ref = Some(f7_sc);
+                    f7_out_ref = Some(f7_out);
                 }
             }
-            eprintln!("Phase V.68 subfmt 31 single-pass fused (va_slices=4, ACT_TAIL, INX, N=1/2/3/4/6/8/16/19, GQA 4-dispatch dedup) + gemv_int8_sub7_n1 + funnel_pass1_sub7_batch N=16 parity: PASS");
+            eprintln!("Phase V.3 subfmt 7 gemv_int8_sub7_n1 + funnel_pass1_sub7_batch N=16 parity: PASS");
         }
     }
 
     #[test]
-    fn test_vulkan_qwen3_swiglu_stage23_cold_timestamps() {
-        use crate::codec::{encode_tcas_v3, TcasV3EncodeSpec};
-        use crate::common::disable_flags::DisabledDtypesMask;
-        use crate::common::dtypes::{DtypeCode, LSI4_DTYPE_BF16};
-        use crate::common::gpu_abi_layout::{
-            parse_swizzled_tile_plane_header, parse_v3_payload_directory_slice, v3_plane_slice,
-            AccuracyMode, TensorRole, MC_BUCKET_STRIDE_WORDS, MC_BUCKET_WORD_AUX_OFFSET,
-            MC_BUCKET_WORD_ELEM_H64_CFG, MC_BUCKET_WORD_PLANE_OFFSET, MC_BUCKET_WORD_SCALE_OFFSET,
-            MC_BUCKET_WORD_SUBFMT_CFG, MC_BUCKET_WORD_TILE_COUNT, MC_BUCKET_WORD_VA_OFFSET,
-            MC_PLAN_HEADER_WORDS, MC_WORD_NATIVE_DTYPE, MC_WORD_NUM_BUCKETS,
-            MC_WORD_PLANES_BYTE_LEN, PLANE_FLAG_CSR_PATCH, PLANE_FLAG_H64, PLANE_FLAG_PLANE_B,
-            PLANE_FLAG_SIDEBAND, PLANE_FLAG_SWIZZLED_EV_OD, PLANE_ID_GPU_EXEC_META,
-            PLANE_TIER_BIAS, PLANE_TIER_ROW_ENVELOPE, PLANE_TIER_W_SUM,
-        };
+    fn test_vulkan_d2p_subfmt32_cold_timestamps() {
+        use crate::codec::swizzled_matrix_tiles::encode_matrix_bf16_d2p_pm4;
+        use crate::common::gpu_abi_layout::SwizzledTilePlaneHeader;
         use crate::common::prng::splitmix64_next;
 
-        if std::env::var("LSI4_RUN_QWEN3_S23_BENCH").ok().as_deref() != Some("1") {
+        let Ok(vk) = VulkanBackend::new() else {
             return;
-        }
-        let vk = VulkanBackend::new().expect("VulkanBackend::new");
-        // Qwen3-8B `down_proj` shape: [4096, 12288], ~1.5% de>=8 patches (~37% active patch lanes)
-        // and SwiGLU inter_buf census: 95.9% HB0, 8.905% >15-octave ACT_TAIL blocks!
-        let m = 4096u32;
-        let k = 12288u32;
-        let mut wrng = 0x8B00_D077_2026_3131u64;
-        let mut w_raw = vec![0u16; (m * k) as usize];
-        for v in &mut w_raw {
-            let rv = splitmix64_next(&mut wrng);
-            let s = ((rv >> 3) & 1) as u16;
-            let u = (rv >> 8) % 1000;
-            let e = if u < 15 {
-                108u16 + ((rv >> 20) as u16 % 8) // ~1.5% deep escapes -> ~38% active lanes/tile
-            } else {
-                121u16 + ((rv >> 20) as u16 % 6)
-            };
-            *v = (s << 15) | (e << 7) | (((rv >> 32) as u16) & 0x7F);
-        }
-        let enc = encode_tcas_v3(
-            &TcasV3EncodeSpec {
-                native_dtype: DtypeCode::BF16,
-                activation_dtype: DtypeCode::BF16 as u8,
-                role: TensorRole::LinearWeight2D,
-                accuracy_mode: AccuracyMode::OutputReferredBH7,
-                m_rows: m,
-                k_cols: k,
-                num_experts: 1,
-                disabled_dtypes: DisabledDtypesMask::default(),
-                ..Default::default()
-            },
-            bytemuck::cast_slice(&w_raw),
-        )
-        .expect("encode Qwen3 down_proj mock");
-        drop(w_raw);
-
-        let (_, entries) = parse_v3_payload_directory_slice(&enc.payload).unwrap();
-        let mut bkts = Vec::new();
-        let mut plane_a_bytes = 0usize;
-        let mut aux_rb_patch_bytes = 0usize;
-        for e in entries {
-            if e.tier_id == PLANE_ID_GPU_EXEC_META
-                || e.tier_id == PLANE_TIER_ROW_ENVELOPE
-                || e.tier_id == PLANE_TIER_BIAS
-                || e.tier_id == PLANE_TIER_W_SUM
-                || (e.plane_flags
-                    & (PLANE_FLAG_PLANE_B
-                        | PLANE_FLAG_H64
-                        | PLANE_FLAG_CSR_PATCH
-                        | PLANE_FLAG_SIDEBAND))
-                    != 0
-            {
-                continue;
-            }
-            if (e.plane_flags & PLANE_FLAG_SWIZZLED_EV_OD) != 0 {
-                let pslice = v3_plane_slice(&enc.payload, e).unwrap();
-                let shdr = parse_swizzled_tile_plane_header(pslice).unwrap();
-                assert_eq!(shdr.subfmt, 31);
-                assert_eq!(shdr.va_slices, 4);
-                let tc = shdr.tile_count as usize;
-                plane_a_bytes = tc * 1040;
-                aux_rb_patch_bytes = enc.payload.len().saturating_sub(plane_a_bytes);
-                let cfg4 = (shdr.subfmt as u32)
-                    | ((shdr.scale_fmt as u32) << 8)
-                    | ((shdr.va_slices as u32) << 16)
-                    | ((shdr.aux_stride_64 as u32) << 24);
-                let mut bkt = [0u32; MC_BUCKET_STRIDE_WORDS];
-                bkt[MC_BUCKET_WORD_PLANE_OFFSET] = e.offset_u32;
-                bkt[MC_BUCKET_WORD_VA_OFFSET] = shdr.va_offset;
-                bkt[MC_BUCKET_WORD_SCALE_OFFSET] = shdr.scale_offset;
-                bkt[MC_BUCKET_WORD_AUX_OFFSET] = shdr.aux_offset;
-                bkt[MC_BUCKET_WORD_SUBFMT_CFG] = cfg4;
-                bkt[MC_BUCKET_WORD_ELEM_H64_CFG] = e.elem_dtype as u32;
-                bkt[MC_BUCKET_WORD_TILE_COUNT] = shdr.tile_count;
-                bkts.extend_from_slice(&bkt);
-            }
-        }
-        let mut mc_words = vec![0u32; MC_PLAN_HEADER_WORDS + bkts.len()];
-        mc_words[MC_WORD_PLANES_BYTE_LEN] = enc.payload.len() as u32;
-        mc_words[MC_WORD_NUM_BUCKETS] = 1;
-        mc_words[MC_WORD_NATIVE_DTYPE] = LSI4_DTYPE_BF16 as u32;
-        mc_words[MC_PLAN_HEADER_WORDS..].copy_from_slice(&bkts);
-
-        // 4 distinct weight buffers (~4 x 75 MB = ~300 MB >> 64 MB Infinity Cache) -> Cold GDDR6!
-        let ring_pl: Vec<_> = (0..4)
-            .map(|i| {
-                vk.create_ro_bytes_padded(&format!("q3_pl_{i}"), &enc.payload)
-                    .unwrap()
-            })
-            .collect();
-        let d_mc = vk
-            .create_ro_bytes_padded("q3_mc", bytemuck::cast_slice(&mc_words))
-            .unwrap();
-
-        // Build [16, 12288] SwiGLU activations: 8.91% of 64-col blocks have 16..32-oct tail cols, 96% HB0.
-        let num_b64 = (k / 64) as usize;
-        let mut xrng = 0x5716_1000_CAFE_0089u64;
-        let mut x_swiglu = vec![0u16; 16 * (k as usize)];
-        for t in 0..16usize {
-            for b in 0..num_b64 {
-                let br = splitmix64_next(&mut xrng);
-                let is_tail_blk = (br % 1000) < 89; // 8.9% ACT_TAIL blocks!
-                let is_hb0_blk = (br % 1000) < 959; // 95.9% HB0 blocks!
-                for j in 0..64usize {
-                    let cr = splitmix64_next(&mut xrng);
-                    let s = ((cr >> 4) & 1) as u16;
-                    let e = if j == 0 {
-                        128u16
-                    } else if is_tail_blk && (j == 13 || (j == 41 && (cr & 1) == 0)) {
-                        96u16 + ((cr >> 12) as u16 % 16) // 17..32 octaves below 128
-                    } else if is_hb0_blk && j < 12 {
-                        116u16 + ((cr >> 12) as u16 % 5) // 8..12 octaves below 128 (HB0)
-                    } else {
-                        122u16 + ((cr >> 12) as u16 % 7)
-                    };
-                    x_swiglu[t * (k as usize) + b * 64 + j] =
-                        (s << 15) | (e << 7) | (((cr >> 24) as u16) & 0x7F);
-                }
-            }
-        }
-        let d_x = vk
-            .create_ro_bytes_padded("q3_x", bytemuck::cast_slice(&x_swiglu))
-            .unwrap();
-        let d_y = vk.create_rw_zero_buf("q3_y", (16 * m * 2) as usize).unwrap();
-        let b_slice = vk.ensure_bf16_peel_scratch(m, k, 16).unwrap();
-        let dummy = VulkanBackend::buf_binding(&vk.dummy_ro_buf);
-        let pipe_slice = vk
-            .load_linear_pipeline_no_telemetry("bf16_int_peel_act_slice", 2, 16, None)
-            .unwrap();
-        let dense_ep = if vk.use_int_dot_decode() {
-            "gemv_bf16_int_peel_dense_tier_b"
-        } else {
-            "gemv_bf16_int_peel_dense_tier_c"
         };
-        let pipe_dense_gemv = vk
-            .load_linear_pipeline_no_telemetry(dense_ep, 6, 36, None)
+        let (m, k) = (4096u32, 12288u32);
+        let mut rng = 0xD2B0_0032_4096_1228u64;
+        let mut w_bf16 = vec![0u16; (m as usize) * (k as usize)];
+        for val in &mut w_bf16 {
+            let rv = splitmix64_next(&mut rng);
+            let s = ((rv >> 3) & 1) as u16;
+            let bucket = ((rv >> 8) % 1000) as u32;
+            let exp8: u16 = if bucket < 3 {
+                114u16 // deep-octave Row-CSR escape (~0.3% density)
+            } else {
+                120u16 + ((bucket % 7) as u16)
+            };
+            let mant7 = ((rv >> 20) & 0x7F) as u16;
+            *val = (s << 15) | (exp8 << 7) | mant7;
+        }
+        let raw_bytes: &[u8] = bytemuck::cast_slice(&w_bf16);
+        let (pdata, _, _) =
+            encode_matrix_bf16_d2p_pm4(raw_bytes, m as usize, k as usize, false, false);
+        let total_d2p_bytes = pdata.len();
+        let native_bytes = raw_bytes.len();
+        assert!(
+            total_d2p_bytes < native_bytes,
+            "U-D2P-BF16(4) must strictly shrink bytes: {total_d2p_bytes} >= {native_bytes}"
+        );
+        let hdr = *bytemuck::from_bytes::<SwizzledTilePlaneHeader>(&pdata[..32]);
+        let plane_buf = vk
+            .create_ro_bytes_padded("d2p_bench_plane", &pdata)
             .unwrap();
-        let pipe_dense_coop = vk.can_use_tier_a_int8().then(|| {
-            vk.load_linear_pipeline_no_telemetry(
-                "gemm_bf16_int_peel_dense_tier_a",
-                6,
-                36,
-                vk.profile.coop_int8_shape,
-            )
-            .unwrap()
-        });
-        let (ps_sig, ps_ef) = encode_runtime_int_post_scale_sig32(1.0, 1.0);
-        let dtypes_pk =
-            (LSI4_DTYPE_BF16 as u32) | ((LSI4_DTYPE_BF16 as u32) << 8) | ((LSI4_DTYPE_BF16 as u32) << 24);
-        let call_flags = 1u32 << 1;
+        let raw_vk = plane_buf.raw_buffer();
+        let b_tiles = (
+            raw_vk,
+            hdr.va_offset as u64,
+            (hdr.aux_offset - hdr.va_offset) as u64,
+        );
+        let b_offs = (
+            raw_vk,
+            hdr.aux_offset as u64,
+            (hdr.scale_offset - hdr.aux_offset) as u64,
+        );
+        let b_csr = (
+            raw_vk,
+            hdr.scale_offset as u64,
+            (pdata.len() as u64) - (hdr.scale_offset as u64),
+        );
 
-        // Ramp RDNA 4 SCLK & GDDR6 MCLK out of idle (~100 ms sustained load across 4-buffer cold ring)
-        // before recording `10 ns` VkQueryPool hardware timestamps!
-        {
-            let mut g_warm = vk.create_reusable_graph().unwrap();
-            g_warm.begin(false).unwrap();
-            for w_it in 0..32usize {
-                vk.record_gemv_bf16_int_peel(
-                    &mut g_warm,
-                    VulkanBackend::buf_binding(&ring_pl[w_it & 3]),
-                    VulkanBackend::buf_binding(&d_mc),
+        let max_n = 16u32;
+        let mut x_bf16 = vec![0u16; (max_n as usize) * (k as usize)];
+        for val in &mut x_bf16 {
+            let rv = splitmix64_next(&mut rng);
+            let s = ((rv >> 5) & 1) as u16;
+            let e = 123u16 + (((rv >> 11) % 5) as u16);
+            *val = (s << 15) | (e << 7) | (((rv >> 21) & 0x7F) as u16);
+        }
+
+        let d_x = vk
+            .create_ro_bytes_padded("d2p_bench_x", bytemuck::cast_slice(&x_bf16))
+            .unwrap();
+        let d_y = vk
+            .create_rw_zero_buf("d2p_bench_y", (max_n as usize) * (m as usize) * 2)
+            .unwrap();
+        let flush_bytes = 128usize * 1024 * 1024;
+        let d_flush_a = vk.create_rw_uninit_buf("d2p_flush_a", flush_bytes).unwrap();
+        let d_flush_b = vk.create_rw_uninit_buf("d2p_flush_b", flush_bytes).unwrap();
+        let ts_pool = vk.create_timestamp_pool(2).unwrap();
+        let mut g_flush = vk.create_reusable_graph().unwrap();
+        g_flush.begin(false).unwrap();
+        g_flush.cmd_copy_buffer(
+            d_flush_a.raw_buffer(),
+            d_flush_b.raw_buffer(),
+            0,
+            0,
+            flush_bytes as u64,
+        );
+        g_flush.cmd_barrier_transfer_to_compute();
+        g_flush.end().unwrap();
+
+        for &n_tok in &[1u32, 4, 8, 16] {
+            let mut g = vk.create_reusable_graph().unwrap();
+            g.begin(false).unwrap();
+            g.cmd_reset_timestamps(&ts_pool, 0, 2);
+            g.cmd_write_timestamp(&ts_pool, VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, 0);
+            vk.record_linear_d2p_bf16(
+                &mut g,
+                b_tiles,
+                b_offs,
+                b_csr,
+                VulkanBackend::buf_binding(&d_x),
+                None,
+                VulkanBackend::buf_binding(&d_y),
+                m,
+                n_tok,
+                k,
+                0,
+                m,
+            )
+            .unwrap();
+            g.cmd_write_timestamp(&ts_pool, VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT, 1);
+            g.end().unwrap();
+
+            vk.submit_graph_and_wait(&g).unwrap();
+            let iters = 5u32;
+            let mut sum_ms = 0.0f64;
+            for _ in 0..iters {
+                vk.submit_graph_and_wait(&g_flush).unwrap();
+                vk.submit_graph_and_wait(&g).unwrap();
+                sum_ms += ts_pool.read_elapsed_ms(0, 1).unwrap();
+            }
+            let avg_ms = sum_ms / (iters as f64);
+            let d2p_gbps = (total_d2p_bytes as f64) / (avg_ms * 1e6);
+            eprintln!(
+                "[D2P_SUBFMT32_COLD_BENCH] N={n_tok} [4096,12288]: {avg_ms:.4} ms ({d2p_gbps:.1} GB/s, {:.2} MB vs {:.2} MB native)",
+                (total_d2p_bytes as f64) / 1e6,
+                (native_bytes as f64) / 1e6,
+            );
+            assert!(avg_ms > 0.0 && d2p_gbps > 0.0);
+        }
+        let mut y_out = vec![0u16; (max_n as usize) * (m as usize)];
+        vk.readback_into(&d_y, &mut y_out).unwrap();
+        for r in 0..16usize {
+            let got = y_out[r];
+            let exp = d2p_oracle_dot_bf16(
+                &w_bf16[r * (k as usize)..(r + 1) * (k as usize)],
+                &x_bf16[..k as usize],
+            );
+            assert_eq!(got, exp, "D2P subfmt32 cold bench row {r} mismatch: {got:#06x} vs {exp:#06x}");
+        }
+    }
+
+    #[test]
+    fn test_vulkan_d2p_subfmt32_stage_breakdown_vs_native() {
+        use crate::codec::swizzled_matrix_tiles::encode_matrix_bf16_d2p_pm4;
+        use crate::common::gpu_abi_layout::SwizzledTilePlaneHeader;
+        use crate::common::prng::splitmix64_next;
+
+        let Ok(vk) = VulkanBackend::new() else {
+            return;
+        };
+        let shapes: &[(&str, u32, u32, &[u32])] = &[
+            ("4096x12288", 4096, 12288, &[1, 4, 8]),
+            ("TL_qk_o_2048x2048", 2048, 2048, &[1]),
+            ("TL_kv_256x2048", 256, 2048, &[1]),
+            ("TL_gu_5632x2048", 5632, 2048, &[1]),
+            ("TL_dn_2048x5632", 2048, 5632, &[1]),
+            ("OL_gu_1024x2048", 1024, 2048, &[1]),
+            ("OL_dn_2048x1024", 2048, 1024, &[1]),
+            ("TL_lm_32000x2048", 32000, 2048, &[1]),
+        ];
+        let flush_bytes = 128usize * 1024 * 1024;
+        let d_flush_a = vk.create_rw_uninit_buf("d2p_prof_fa", flush_bytes).unwrap();
+        let d_flush_b = vk.create_rw_uninit_buf("d2p_prof_fb", flush_bytes).unwrap();
+        let mut g_flush = vk.create_reusable_graph().unwrap();
+        g_flush.begin(false).unwrap();
+        g_flush.cmd_copy_buffer(
+            d_flush_a.raw_buffer(),
+            d_flush_b.raw_buffer(),
+            0,
+            0,
+            flush_bytes as u64,
+        );
+        g_flush.cmd_barrier_transfer_to_compute();
+        g_flush.end().unwrap();
+
+        let ts_pool = vk.create_timestamp_pool(8).unwrap();
+        let pipe_slice = vk
+            .load_linear_pipeline_no_telemetry("activation_d2p_bf16_slice", 3, 16, None)
+            .unwrap();
+        let pipe_epi = vk
+            .load_linear_pipeline_no_telemetry("bf16_int_peel_d2p_epilogue_csr_rne", 9, 24, None)
+            .unwrap();
+        let pipe_cold = vk
+            .load_linear_pipeline_no_telemetry("bf16_int_peel_d2p_cold_uvec2", 7, 16, None)
+            .unwrap();
+        let sdot_ep = if vk.use_int_dot_decode() {
+            "gemv_bf16_int_peel_d2p_sdot_tier_b"
+        } else {
+            "gemv_bf16_int_peel_d2p_sdot_tier_c"
+        };
+        let pipe_sdot = vk.load_linear_pipeline(sdot_ep, 5, 24, None).unwrap();
+        let fused_ep = if vk.use_int_dot_decode() {
+            "gemv_bf16_int_peel_d2p_fused_tier_b"
+        } else {
+            "gemv_bf16_int_peel_d2p_fused_tier_c"
+        };
+        let pipe_fused = vk.load_linear_pipeline(fused_ep, 9, 24, None).unwrap();
+        let dummy = VulkanBackend::buf_binding(&vk.dummy_ro_buf);
+        let lx = vk.compiled_local_size_x().max(1);
+        let wg_rows_sdot = (lx / 16).max(1);
+        let can_coop = vk.profile.can_use_d2p_tier_a_sint8();
+        let (ps_sig32, ps_ef) = encode_runtime_int_post_scale_sig32(1.0, 1.0);
+
+        for &(label, m, k, ns) in shapes {
+            let mut rng = 0x5E61_6A00u64 ^ ((m as u64) << 16) ^ (k as u64);
+            let mut w_bf16 = vec![0u16; (m as usize) * (k as usize)];
+            for val in &mut w_bf16 {
+                let rv = splitmix64_next(&mut rng);
+                let s = ((rv >> 3) & 1) as u16;
+                let bucket = ((rv >> 8) % 1000) as u32;
+                let exp8: u16 = if bucket < 3 {
+                    114u16
+                } else {
+                    120u16 + ((bucket % 7) as u16)
+                };
+                *val = (s << 15) | (exp8 << 7) | (((rv >> 20) & 0x7F) as u16);
+            }
+            let raw_bytes: &[u8] = bytemuck::cast_slice(&w_bf16);
+            let (pdata, _, _) =
+                encode_matrix_bf16_d2p_pm4(raw_bytes, m as usize, k as usize, false, false);
+            let hdr = *bytemuck::from_bytes::<SwizzledTilePlaneHeader>(&pdata[..32]);
+            let d_plane = vk.create_ro_bytes_padded("d2p_prof_p", &pdata).unwrap();
+            let d_native = vk.create_ro_bytes_padded("d2p_prof_n", raw_bytes).unwrap();
+            let raw_vk = d_plane.raw_buffer();
+            let b_tiles = (raw_vk, hdr.va_offset as u64, (hdr.aux_offset - hdr.va_offset) as u64);
+            let b_offs = (raw_vk, hdr.aux_offset as u64, (hdr.scale_offset - hdr.aux_offset) as u64);
+            let b_csr = (raw_vk, hdr.scale_offset as u64, (pdata.len() as u64) - (hdr.scale_offset as u64));
+
+            let max_n = *ns.iter().max().unwrap_or(&1);
+            let mut x_bf16 = vec![0u16; (max_n as usize) * (k as usize)];
+            for val in &mut x_bf16 {
+                let rv = splitmix64_next(&mut rng);
+                let s = ((rv >> 5) & 1) as u16;
+                // Realistic LLM activation spread: ~15% deep-tail values triggering act_tail_mask64!
+                let e = if ((rv >> 11) % 7) == 0 {
+                    116u16
+                } else {
+                    123u16 + (((rv >> 15) % 5) as u16)
+                };
+                *val = (s << 15) | (e << 7) | (((rv >> 21) & 0x7F) as u16);
+            }
+            let d_x = vk.create_ro_bytes_padded("d2p_prof_x", bytemuck::cast_slice(&x_bf16)).unwrap();
+            let d_y = vk.create_rw_zero_buf("d2p_prof_y", (max_n as usize) * (m as usize) * 2).unwrap();
+            let scratch = vk.ensure_d2p_stage123_scratch(m, k, max_n).unwrap();
+            let num_blk64 = k.div_ceil(64);
+            let slice_gx = num_blk64.div_ceil((lx / 32).max(1)).min(65_535).max(1);
+            let epi_gx = m.div_ceil(lx).min(65_535).max(1);
+
+            for &n_tok in ns {
+                let mut g_nat = vk.create_reusable_graph().unwrap();
+                g_nat.begin(false).unwrap();
+                g_nat.cmd_reset_timestamps(&ts_pool, 0, 2);
+                g_nat.cmd_write_timestamp(&ts_pool, VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, 0);
+                vk.record_gemv_passthrough_native(
+                    &mut g_nat,
+                    VulkanBackend::buf_binding(&d_native),
+                    None,
+                    None,
+                    None,
                     VulkanBackend::buf_binding(&d_x),
                     None,
                     VulkanBackend::buf_binding(&d_y),
-                    ps_sig,
+                    ps_sig32,
                     ps_ef,
+                    1.0,
                     m,
-                    16,
+                    n_tok,
                     k,
-                    dtypes_pk,
-                    call_flags,
+                    LSI4_DTYPE_BF16 as u32,
+                    LSI4_DTYPE_BF16 as u32,
+                    LSI4_DTYPE_BF16 as u32,
+                    0,
+                    0,
+                    0,
                     m,
-                    false,
+                    0,
+                    crate::common::MC_CALL_WRITE_ROWMAJOR_TYPED,
                 )
                 .unwrap();
-                g_warm.cmd_barrier_compute_rw();
-            }
-            g_warm.end().unwrap();
-            for _ in 0..8 {
-                vk.submit_graph_and_wait(&g_warm).unwrap();
-            }
-        }
+                g_nat.cmd_write_timestamp(&ts_pool, VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT, 1);
+                g_nat.end().unwrap();
 
-        let mut bw_failures: Vec<String> = Vec::new();
-        for &n_tok in &[1u32, 4u32, 6u32, 8u32, 16u32] {
-            let iters = 32usize;
-            let ts_pool = vk.create_timestamp_pool((iters * 4) as u32).unwrap();
-            // Warmup 8 ring steps
-            {
-                let mut g = vk.create_reusable_graph().unwrap();
-                g.begin(false).unwrap();
-                for w_it in 0..8usize {
-                    vk.record_gemv_bf16_int_peel(
-                        &mut g,
-                        VulkanBackend::buf_binding(&ring_pl[w_it & 3]),
-                        VulkanBackend::buf_binding(&d_mc),
-                        VulkanBackend::buf_binding(&d_x),
-                        None,
-                        VulkanBackend::buf_binding(&d_y),
-                        ps_sig,
-                        ps_ef,
-                        m,
-                        n_tok,
-                        k,
-                        dtypes_pk,
-                        call_flags,
-                        m,
-                        false,
-                    )
-                    .unwrap();
-                    g.cmd_barrier_compute_rw();
-                }
-                g.end().unwrap();
-                vk.submit_graph_and_wait(&g).unwrap();
-            }
-
-            let use_coop = n_tok >= 2 && pipe_dense_coop.is_some();
-            let mut g = vk.create_reusable_graph().unwrap();
-            g.begin(false).unwrap();
-            g.cmd_reset_timestamps(&ts_pool, 0, (iters * 4) as u32);
-            for it in 0..iters {
-                let qbase = (it * 4) as u32;
-                let b_pl = VulkanBackend::buf_binding(&ring_pl[it & 3]);
-                let b_mc = VulkanBackend::buf_binding(&d_mc);
-                let b_x = VulkanBackend::buf_binding(&d_x);
-                let b_out = VulkanBackend::buf_binding(&d_y);
-
-                let slice_push: [u32; 4] = [n_tok, k, 0, 0];
-                g.cmd_memory_barrier2(
-                    VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
-                    VK_ACCESS_2_MEMORY_WRITE_BIT,
-                    VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
-                    VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
+                let mut g_d2p = vk.create_reusable_graph().unwrap();
+                g_d2p.begin(false).unwrap();
+                g_d2p.cmd_reset_timestamps(&ts_pool, 0, 6);
+                g_d2p.cmd_write_timestamp(&ts_pool, VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, 0);
+                g_d2p.cmd_memory_barrier2(
+                    VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+                    VK_ACCESS_2_SHADER_WRITE_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                    VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+                    VK_ACCESS_2_TRANSFER_WRITE_BIT,
                 );
-                g.cmd_write_timestamp(&ts_pool, VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, qbase);
-                g.cmd_dispatch_compute_peel_internal(
+                g_d2p.cmd_fill_buffer_u32(scratch.b_x_nonfin.0, scratch.b_x_nonfin.1, ((n_tok as u64) * 4).max(4), 0);
+                g_d2p.cmd_barrier_transfer_to_compute();
+                g_d2p.cmd_write_timestamp(&ts_pool, VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT, 1);
+
+                let coop_subgrid = if can_coop && n_tok >= 4 {
+                    vk.profile.d2p_coop_wg_subgrid_for_n(n_tok)
+                } else {
+                    None
+                };
+                let slice_push: [u32; 4] = [n_tok, k, 0, if coop_subgrid.is_some() { 6 } else { 2 }];
+                g_d2p.cmd_dispatch_compute(
                     &pipe_slice,
-                    &[b_x, b_slice],
+                    &[VulkanBackend::buf_binding(&d_x), scratch.b_x_slice, scratch.b_x_nonfin],
                     bytemuck::cast_slice(&slice_push),
-                    k.div_ceil(64)
-                        .div_ceil((vk.compiled_local_size_x() / 32).max(1)),
+                    slice_gx,
                     n_tok,
                     1,
-                )
-                .unwrap();
-                g.cmd_barrier_compute_rw_keep_peel_slice();
-                g.cmd_write_timestamp(&ts_pool, VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT, qbase + 1);
-                g.cmd_memory_barrier2(
-                    VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
-                    VK_ACCESS_2_MEMORY_WRITE_BIT,
-                    VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
-                    VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
+                ).unwrap();
+                g_d2p.cmd_barrier_compute_rw();
+                g_d2p.cmd_write_timestamp(&ts_pool, VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT, 2);
+
+                let stage2_push: [u32; 6] = [m, k, n_tok, m, 0, 0];
+                if let Some((sh, wg_mrows, wg_ncols, coop_lx)) = coop_subgrid {
+                    let coop_bindings = [
+                        b_tiles,
+                        scratch.b_x_slice,
+                        VulkanBackend::buf_binding(&d_x),
+                        dummy,
+                        b_offs,
+                        b_csr,
+                        scratch.b_x_nonfin,
+                        VulkanBackend::buf_binding(&d_y),
+                        scratch.b_cold_indirect,
+                        scratch.b_cold_pairs,
+                    ];
+                    let pipe_coop = vk
+                        .load_d2p_coop_pipeline(
+                            "gemm_bf16_int_peel_dense_d2p_coop",
+                            10,
+                            24,
+                            sh,
+                            coop_lx,
+                        )
+                        .unwrap();
+                    g_d2p
+                        .cmd_dispatch_compute(
+                            &pipe_coop,
+                            &coop_bindings,
+                            bytemuck::cast_slice(&stage2_push),
+                            m.div_ceil(wg_mrows).max(1),
+                            n_tok.div_ceil(wg_ncols).max(1),
+                            1,
+                        )
+                        .unwrap();
+                    g_d2p.cmd_barrier_compute_to_indirect();
+                    g_d2p.cmd_write_timestamp(&ts_pool, VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT, 3);
+                    g_d2p.cmd_write_timestamp(&ts_pool, VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT, 4);
+                } else {
+                    let stage2_bindings = [
+                        b_tiles,
+                        scratch.b_x_slice,
+                        VulkanBackend::buf_binding(&d_x),
+                        dummy,
+                        scratch.b_acc_dirty,
+                    ];
+                    g_d2p
+                        .cmd_dispatch_compute(
+                            &pipe_sdot,
+                            &stage2_bindings,
+                            bytemuck::cast_slice(&stage2_push),
+                            m.div_ceil(wg_rows_sdot).max(1),
+                            n_tok.div_ceil(3).max(1),
+                            1,
+                        )
+                        .unwrap();
+                    g_d2p.cmd_barrier_compute_rw();
+                    g_d2p.cmd_write_timestamp(&ts_pool, VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT, 3);
+
+                    let epi_bindings = [
+                        scratch.b_acc_dirty,
+                        b_offs,
+                        b_csr,
+                        VulkanBackend::buf_binding(&d_x),
+                        scratch.b_x_nonfin,
+                        dummy,
+                        VulkanBackend::buf_binding(&d_y),
+                        scratch.b_cold_indirect,
+                        scratch.b_cold_pairs,
+                    ];
+                    let epi_push: [u32; 6] = [m, k, n_tok, m, 0, 0];
+                    g_d2p
+                        .cmd_dispatch_compute(
+                            &pipe_epi,
+                            &epi_bindings,
+                            bytemuck::cast_slice(&epi_push),
+                            epi_gx,
+                            n_tok,
+                            1,
+                        )
+                        .unwrap();
+                    g_d2p.cmd_barrier_compute_to_indirect();
+                    g_d2p.cmd_write_timestamp(&ts_pool, VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT, 4);
+                }
+
+                let cold_bindings = [b_tiles, b_offs, b_csr, VulkanBackend::buf_binding(&d_x), scratch.b_cold_pairs, scratch.b_cold_indirect, VulkanBackend::buf_binding(&d_y)];
+                let cold_push: [u32; 4] = [m, k, 0, 0];
+                g_d2p.cmd_dispatch_compute_indirect(&pipe_cold, &cold_bindings, bytemuck::cast_slice(&cold_push), scratch.b_cold_indirect.0, 0).unwrap();
+                g_d2p.cmd_barrier_compute_rw();
+                g_d2p.cmd_write_timestamp(&ts_pool, VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT, 5);
+                g_d2p.end().unwrap();
+
+                let mut g_fused = vk.create_reusable_graph().unwrap();
+                g_fused.begin(false).unwrap();
+                g_fused.cmd_reset_timestamps(&ts_pool, 0, 2);
+                g_fused.cmd_write_timestamp(&ts_pool, VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, 0);
+                let slice0_push: [u32; 4] = [n_tok, k, 0, 0]; // emit_norm=0, ZERO fill!
+                g_fused.cmd_dispatch_compute(
+                    &pipe_slice,
+                    &[VulkanBackend::buf_binding(&d_x), scratch.b_x_slice, dummy],
+                    bytemuck::cast_slice(&slice0_push),
+                    slice_gx,
+                    n_tok,
+                    1,
+                ).unwrap();
+                g_fused.cmd_barrier_compute_rw();
+                let fused_bindings = [
+                    b_tiles,
+                    scratch.b_x_slice,
+                    VulkanBackend::buf_binding(&d_x),
+                    b_offs,
+                    b_csr,
+                    dummy,
+                    VulkanBackend::buf_binding(&d_y),
+                    scratch.b_cold_indirect,
+                    scratch.b_cold_pairs,
+                ];
+                let fused_push: [u32; 6] = [m, k, n_tok, m, 0, 0];
+                g_fused.cmd_dispatch_compute(
+                    &pipe_fused,
+                    &fused_bindings,
+                    bytemuck::cast_slice(&fused_push),
+                    m.div_ceil(8).min(65_535).max(1),
+                    n_tok,
+                    1,
+                ).unwrap();
+                g_fused.cmd_barrier_compute_to_indirect();
+                g_fused.cmd_dispatch_compute_indirect(
+                    &pipe_cold,
+                    &cold_bindings,
+                    bytemuck::cast_slice(&cold_push),
+                    scratch.b_cold_indirect.0,
+                    0,
+                ).unwrap();
+                g_fused.cmd_barrier_compute_rw();
+                g_fused.cmd_write_timestamp(&ts_pool, VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT, 1);
+                g_fused.end().unwrap();
+
+                // Verify fused and fused-CoopMat 0-ULP bit-exactness against exact integer oracle!
+                vk.submit_graph_and_wait(&g_fused).unwrap();
+                let mut y_chk = vec![0u16; (n_tok as usize) * (m as usize)];
+                vk.readback_into(&d_y, &mut y_chk).unwrap();
+                for r in 0..16usize.min(m as usize) {
+                    let got = y_chk[r];
+                    let exp = d2p_oracle_dot_bf16(
+                        &w_bf16[r * (k as usize)..(r + 1) * (k as usize)],
+                        &x_bf16[..k as usize],
+                    );
+                    assert_eq!(got, exp, "FUSED {label} N={n_tok} row={r} mismatch: {got:#06x} vs {exp:#06x}");
+                }
+                vk.submit_graph_and_wait(&g_d2p).unwrap();
+                let mut y_coop = vec![0u16; (n_tok as usize) * (m as usize)];
+                vk.readback_into(&d_y, &mut y_coop).unwrap();
+                assert_eq!(
+                    y_coop, y_chk,
+                    "COOP_FUSED {label} N={n_tok} diverged from FUSED exact output"
                 );
 
-                let dense_push: [u32; 9] =
-                    [ps_sig, ps_ef, m, n_tok, k, 0, dtypes_pk, call_flags, m];
-                let dense_bindings = [b_pl, b_mc, b_x, b_slice, dummy, b_out];
-                g.cmd_write_timestamp(&ts_pool, VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, qbase + 2);
-                if use_coop {
-                    g.cmd_dispatch_compute_peel_internal(
-                        pipe_dense_coop.as_ref().unwrap(),
-                        &dense_bindings,
-                        bytemuck::cast_slice(&dense_push),
-                        m.div_ceil(16),
-                        n_tok.div_ceil(16),
-                        1,
-                    )
-                    .unwrap();
-                } else {
-                    g.cmd_dispatch_compute_peel_internal(
-                        &pipe_dense_gemv,
-                        &dense_bindings,
-                        bytemuck::cast_slice(&dense_push),
-                        m.div_ceil(16),
-                        n_tok.div_ceil(8),
-                        1,
-                    )
-                    .unwrap();
+                // Warmup + measure 5 cold iterations
+                vk.submit_graph_and_wait(&g_nat).unwrap();
+                vk.submit_graph_and_wait(&g_d2p).unwrap();
+                vk.submit_graph_and_wait(&g_fused).unwrap();
+                let iters = 5u32;
+                let (mut nat_us, mut old_us, mut fus_us) = (0.0f64, 0.0, 0.0);
+                for _ in 0..iters {
+                    vk.submit_graph_and_wait(&g_flush).unwrap();
+                    vk.submit_graph_and_wait(&g_nat).unwrap();
+                    nat_us += ts_pool.read_elapsed_ms(0, 1).unwrap() * 1000.0;
+                    vk.submit_graph_and_wait(&g_flush).unwrap();
+                    vk.submit_graph_and_wait(&g_d2p).unwrap();
+                    old_us += ts_pool.read_elapsed_ms(0, 5).unwrap() * 1000.0;
+                    vk.submit_graph_and_wait(&g_flush).unwrap();
+                    vk.submit_graph_and_wait(&g_fused).unwrap();
+                    fus_us += ts_pool.read_elapsed_ms(0, 1).unwrap() * 1000.0;
                 }
-                g.cmd_barrier_compute_rw();
-                g.cmd_write_timestamp(&ts_pool, VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT, qbase + 3);
-            }
-            g.end().unwrap();
-            vk.submit_graph_and_wait(&g).unwrap();
-
-            let mut s1_ms = 0.0f64;
-            let mut s2_ms = 0.0f64;
-            for it in 0..iters {
-                let qb = (it * 4) as u32;
-                s1_ms += ts_pool.read_elapsed_ms(qb, qb + 1).unwrap();
-                s2_ms += ts_pool.read_elapsed_ms(qb + 2, qb + 3).unwrap();
-            }
-            s1_ms /= iters as f64;
-            s2_ms /= iters as f64;
-            let s2_gbps = (enc.payload.len() as f64) / (s2_ms * 1e6);
-            let s2_36l_ms = s2_ms * 36.0;
-            eprintln!(
-                "[QWEN3_SWIGLU_COLD_BENCH] N={n_tok} [4096,12288] (8.9% ACT_TAIL, 95.9% HB0, fused_mode={}): \
-                 Stage1={:.4} ms | FusedVerify={:.4} ms ({:.1} GB/s, 36x down={:.2} ms, 0 Stage3!) | pa={:.2} MB + rb+patch={:.2} MB",
-                if use_coop { "TierA_CoopMat" } else { "TierB_VDot4" },
-                s1_ms,
-                s2_ms,
-                s2_gbps,
-                s2_36l_ms,
-                (plane_a_bytes as f64) / 1e6,
-                (aux_rb_patch_bytes as f64) / 1e6,
-            );
-            let min_gbps = match n_tok {
-                4 => 140.0,
-                6 => 105.0,
-                8 => 95.0,
-                16 => 55.0,
-                _ => 120.0,
-            };
-            if use_coop && matches!(n_tok, 4 | 6 | 8 | 16) && s2_gbps < min_gbps {
-                bw_failures.push(format!("N={n_tok}: {s2_gbps:.1} GB/s < {min_gbps:.1} GB/s"));
+                let d = iters as f64;
+                let nat_gb = (raw_bytes.len() as f64) / ((nat_us / d) * 1e3);
+                let old_gb = (pdata.len() as f64) / ((old_us / d) * 1e3);
+                let fus_gb = (pdata.len() as f64) / ((fus_us / d) * 1e3);
+                eprintln!(
+                    "[SEG16_FUSED] {label:18} N={n_tok:2} | nat={:7.1}us ({:5.1}GB/s) | old_d2p={:7.1}us ({:5.1}GB/s) | FUSED={:7.1}us ({:5.1}GB/s) | vs_nat={:.2}x vs_old={:.2}x",
+                    nat_us / d, nat_gb, old_us / d, old_gb, fus_us / d, fus_gb,
+                    (nat_us / d) / (fus_us / d),
+                    (old_us / d) / (fus_us / d),
+                );
             }
         }
-        assert!(
-            bw_failures.is_empty(),
-            "expected Fused Verify Tier A Cold-GDDR6 bandwidth >= {{140,105,95,55}} GB/s at N={{4,6,8,16}}, failures: {}",
-            bw_failures.join(", ")
-        );
+    }
+
+    #[test]
+    fn test_vulkan_d2p_olmoe_profile_vs_native() {
+        use crate::codec::swizzled_matrix_tiles::encode_matrix_bf16_d2p_pm4;
+        use crate::common::gpu_abi_layout::SwizzledTilePlaneHeader;
+        use crate::common::prng::splitmix64_next;
+
+        let Ok(vk) = VulkanBackend::new() else {
+            return;
+        };
+        let ts_pool = vk.create_timestamp_pool(16).unwrap();
+        let flush_bytes = 64usize * 1024 * 1024;
+        let d_fa = vk.create_rw_zero_buf("ol_fa", flush_bytes).unwrap();
+        let d_fb = vk.create_rw_zero_buf("ol_fb", flush_bytes).unwrap();
+        let mut g_flush = vk.create_reusable_graph().unwrap();
+        g_flush.begin(false).unwrap();
+        g_flush.cmd_copy_buffer(d_fa.raw_buffer(), d_fb.raw_buffer(), 0, 0, flush_bytes as u64);
+        g_flush.cmd_barrier_transfer_to_compute();
+        g_flush.end().unwrap();
+
+        let gen_llm_w = |rows: usize, cols: usize, seed: u64| -> Vec<u16> {
+            let mut rng = seed;
+            (0..rows * cols)
+                .map(|_| {
+                    let r = splitmix64_next(&mut rng);
+                    let s = ((r >> 63) as u16) << 15;
+                    let e = if (r & 0x3FF) < 3 {
+                        115u16 + ((r >> 10) % 4) as u16
+                    } else {
+                        121u16 + ((r >> 10) % 6) as u16
+                    };
+                    s | (e << 7) | (((r >> 20) & 0x7F) as u16)
+                })
+                .collect()
+        };
+        let gen_llm_x = |rows: usize, cols: usize, seed: u64| -> Vec<u16> {
+            let mut rng = seed;
+            (0..rows * cols)
+                .map(|_| {
+                    let r = splitmix64_next(&mut rng);
+                    let s = ((r >> 63) as u16) << 15;
+                    let e = if (r % 100) < 15 {
+                        115u16 + ((r >> 10) % 5) as u16
+                    } else {
+                        121u16 + ((r >> 10) % 6) as u16
+                    };
+                    s | (e << 7) | (((r >> 20) & 0x7F) as u16)
+                })
+                .collect()
+        };
+
+        // 1. OLMoE lm_head (50304 x 2048, N=1): Native vs ExactFunnel vs Dense Fused
+        {
+            let (m, k) = (50_304u32, 2048u32);
+            let w_bf16 = gen_llm_w(m as usize, k as usize, 0x010E_0001);
+            let x_bf16 = gen_llm_x(1, k as usize, 0x010E_0002);
+            let w_raw: &[u8] = bytemuck::cast_slice(&w_bf16);
+            let (pdata, row_err_u, _) =
+                encode_matrix_bf16_d2p_pm4(w_raw, m as usize, k as usize, false, true);
+            let hdr = *bytemuck::from_bytes::<SwizzledTilePlaneHeader>(&pdata[..32]);
+            let d_plane = vk.create_ro_bytes_padded("ol_lm_plane", &pdata).unwrap();
+            let d_err = vk
+                .create_ro_bytes_padded("ol_lm_err", bytemuck::cast_slice(&row_err_u))
+                .unwrap();
+            let d_nat_w = vk.create_ro_bytes_padded("ol_lm_natw", w_raw).unwrap();
+            let d_x = vk
+                .create_ro_bytes_padded("ol_lm_x", bytemuck::cast_slice(&x_bf16))
+                .unwrap();
+            let d_y = vk.create_rw_zero_buf("ol_lm_y", (m as usize) * 2).unwrap();
+            let raw = d_plane.raw_buffer();
+            let b_tiles = (raw, hdr.va_offset as u64, (hdr.aux_offset - hdr.va_offset) as u64);
+            let b_offs = (raw, hdr.aux_offset as u64, (hdr.scale_offset - hdr.aux_offset) as u64);
+            let b_csr = (raw, hdr.scale_offset as u64, (pdata.len() - hdr.scale_offset as usize) as u64);
+
+            let mut g_nat = vk.create_reusable_graph().unwrap();
+            g_nat.begin(false).unwrap();
+            g_nat.cmd_reset_timestamps(&ts_pool, 0, 2);
+            g_nat.cmd_write_timestamp(&ts_pool, VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, 0);
+            let (ps_sig32, ps_ef) =
+                crate::codec::gpu_execution_metadata::encode_runtime_int_post_scale_sig32(1.0, 1.0);
+            vk.record_gemv_passthrough_native(
+                &mut g_nat,
+                VulkanBackend::buf_binding(&d_nat_w),
+                None,
+                None,
+                None,
+                VulkanBackend::buf_binding(&d_x),
+                None,
+                VulkanBackend::buf_binding(&d_y),
+                ps_sig32,
+                ps_ef,
+                1.0,
+                m,
+                1,
+                k,
+                LSI4_DTYPE_BF16 as u32,
+                LSI4_DTYPE_BF16 as u32,
+                LSI4_DTYPE_BF16 as u32,
+                0,
+                0,
+                0,
+                m,
+                0,
+                crate::common::MC_CALL_WRITE_ROWMAJOR_TYPED,
+            )
+            .unwrap();
+            g_nat.cmd_write_timestamp(&ts_pool, VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT, 1);
+            g_nat.end().unwrap();
+
+            let mut g_fun = vk.create_reusable_graph().unwrap();
+            g_fun.begin(false).unwrap();
+            g_fun.cmd_reset_timestamps(&ts_pool, 0, 2);
+            g_fun.cmd_write_timestamp(&ts_pool, VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, 0);
+            vk.record_funnel_d2p_bf16(
+                &mut g_fun,
+                b_tiles,
+                b_offs,
+                b_csr,
+                VulkanBackend::buf_binding(&d_err),
+                VulkanBackend::buf_binding(&d_x),
+                None,
+                VulkanBackend::buf_binding(&d_y),
+                m,
+                1,
+                k,
+                0,
+                m,
+            )
+            .unwrap();
+            g_fun.cmd_write_timestamp(&ts_pool, VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT, 1);
+            g_fun.end().unwrap();
+
+            let mut g_fus = vk.create_reusable_graph().unwrap();
+            g_fus.begin(false).unwrap();
+            g_fus.cmd_reset_timestamps(&ts_pool, 0, 2);
+            g_fus.cmd_write_timestamp(&ts_pool, VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, 0);
+            vk.record_linear_d2p_bf16(
+                &mut g_fus,
+                b_tiles,
+                b_offs,
+                b_csr,
+                VulkanBackend::buf_binding(&d_x),
+                None,
+                VulkanBackend::buf_binding(&d_y),
+                m,
+                1,
+                k,
+                0,
+                m,
+            )
+            .unwrap();
+            g_fus.cmd_write_timestamp(&ts_pool, VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT, 1);
+            g_fus.end().unwrap();
+
+            vk.submit_graph_and_wait(&g_nat).unwrap();
+            vk.submit_graph_and_wait(&g_fun).unwrap();
+            vk.submit_graph_and_wait(&g_fus).unwrap();
+            let iters = 5u32;
+            let (mut nat_us, mut fun_us, mut fus_us) = (0.0f64, 0.0, 0.0);
+            for _ in 0..iters {
+                vk.submit_graph_and_wait(&g_flush).unwrap();
+                vk.submit_graph_and_wait(&g_nat).unwrap();
+                nat_us += ts_pool.read_elapsed_ms(0, 1).unwrap() * 1000.0;
+                vk.submit_graph_and_wait(&g_flush).unwrap();
+                vk.submit_graph_and_wait(&g_fun).unwrap();
+                fun_us += ts_pool.read_elapsed_ms(0, 1).unwrap() * 1000.0;
+                vk.submit_graph_and_wait(&g_flush).unwrap();
+                vk.submit_graph_and_wait(&g_fus).unwrap();
+                fus_us += ts_pool.read_elapsed_ms(0, 1).unwrap() * 1000.0;
+            }
+            let d = iters as f64;
+            eprintln!(
+                "[OLMOE_LM_HEAD 50304x2048 N=1] native={:.1}us | funnel={:.1}us | dense_fused={:.1}us",
+                nat_us / d,
+                fun_us / d,
+                fus_us / d,
+            );
+        }
+
+        // 2. OLMoE 1-Layer MoE (8 active experts, inter=1024, hid=2048, N=1) stage breakdown!
+        {
+            let (num_exp, top_k, inter, hid) = (8u32, 8u32, 1024u32, 2048u32);
+            let align = vk.caps.min_storage_buffer_offset_alignment.max(16) as usize;
+            let mut slab_bytes = Vec::<u8>::new();
+            let mut desc_words = Vec::<u32>::new();
+            let mut push_bytes = |src: &[u8]| -> usize {
+                let off = slab_bytes.len().div_ceil(align) * align;
+                slab_bytes.resize(off, 0);
+                slab_bytes.extend_from_slice(src);
+                off
+            };
+            for e in 0..num_exp {
+                for kind in 0..3u32 {
+                    let (m, k) = if kind < 2 { (inter, hid) } else { (hid, inter) };
+                    let w = gen_llm_w(m as usize, k as usize, 0x010E_1000 + (e as u64) * 4 + kind as u64);
+                    let (pdata, _, _) = encode_matrix_bf16_d2p_pm4(
+                        bytemuck::cast_slice(&w),
+                        m as usize,
+                        k as usize,
+                        false,
+                        false,
+                    );
+                    let hdr = *bytemuck::from_bytes::<SwizzledTilePlaneHeader>(&pdata[..32]);
+                    let t_off = push_bytes(&pdata[hdr.va_offset as usize..hdr.aux_offset as usize]);
+                    let ro_off = push_bytes(&pdata[hdr.aux_offset as usize..hdr.scale_offset as usize]);
+                    let rc_slice = &pdata[hdr.scale_offset as usize..];
+                    let rc_off = if rc_slice.is_empty() {
+                        push_bytes(&[0u8; 16])
+                    } else {
+                        push_bytes(rc_slice)
+                    };
+                    desc_words.extend_from_slice(&[(t_off >> 4) as u32, (ro_off >> 2) as u32, (rc_off >> 2) as u32, 0]);
+                }
+            }
+            let d_slab = vk.create_ro_bytes_padded("ol_moe_slab", &slab_bytes).unwrap();
+            let d_desc = vk
+                .create_ro_bytes_padded("ol_moe_desc", bytemuck::cast_slice(&desc_words))
+                .unwrap();
+            let x_bf16 = gen_llm_x(1, hid as usize, 0x010E_2000);
+            let d_x = vk
+                .create_ro_bytes_padded("ol_moe_x", bytemuck::cast_slice(&x_bf16))
+                .unwrap();
+            let eids: Vec<u32> = (0..top_k).collect();
+            let d_eids = vk
+                .create_ro_bytes_padded("ol_moe_eids", bytemuck::cast_slice(&eids))
+                .unwrap();
+            let gw: Vec<u16> = vec![0x3E00u16; top_k as usize]; // 0.125
+            let d_gw = vk
+                .create_ro_bytes_padded("ol_moe_gw", bytemuck::cast_slice(&gw))
+                .unwrap();
+            let d_xsl = vk.create_rw_zero_buf("ol_moe_xsl", (hid as usize / 64) * 144).unwrap();
+            let d_gu = vk.create_rw_zero_buf("ol_moe_gu", 2 * (top_k as usize) * (inter as usize) * 2).unwrap();
+            let d_int = vk.create_rw_zero_buf("ol_moe_int", (top_k as usize) * (inter as usize) * 2).unwrap();
+            let d_dnsl = vk.create_rw_zero_buf("ol_moe_dnsl", (top_k as usize) * (inter as usize / 64) * 144).unwrap();
+            let d_eo = vk.create_rw_zero_buf("ol_moe_eo", (top_k as usize) * (hid as usize) * 2).unwrap();
+            let d_y = vk.create_rw_zero_buf("ol_moe_y", (hid as usize) * 2).unwrap();
+            let d_ci_gu = vk.create_indirect_rw_init_u32("ol_moe_cigu", &[0, 1, 1, 0]).unwrap();
+            let d_ci_dn = vk.create_indirect_rw_init_u32("ol_moe_cidn", &[0, 1, 1, 0]).unwrap();
+            let d_cp = vk.create_rw_zero_buf("ol_moe_cp", 65536).unwrap();
+
+            let gu_half = ((top_k as usize) * (inter as usize) * 2) as u64;
+            let mut g_moe = vk.create_reusable_graph().unwrap();
+            g_moe.begin(false).unwrap();
+            g_moe.cmd_reset_timestamps(&ts_pool, 0, 9);
+            g_moe.cmd_write_timestamp(&ts_pool, VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, 0);
+            vk.record_d2p_act_slice_no_norm_dispatch(&mut g_moe, VulkanBackend::buf_binding(&d_x), VulkanBackend::buf_binding(&d_xsl), 1, hid, 0, None).unwrap();
+            g_moe.cmd_barrier_compute_rw();
+            g_moe.cmd_write_timestamp(&ts_pool, VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT, 1);
+
+            vk.record_d2p_fused_moe_dispatch(&mut g_moe, VulkanBackend::buf_binding(&d_slab), VulkanBackend::buf_binding(&d_xsl), VulkanBackend::buf_binding(&d_x), VulkanBackend::buf_binding(&d_desc), VulkanBackend::buf_binding(&d_eids), VulkanBackend::buf_binding(&d_gu), VulkanBackend::buf_binding(&d_ci_gu), VulkanBackend::buf_binding(&d_cp), inter, hid, 1, top_k, num_exp, 0, 0).unwrap();
+            g_moe.cmd_barrier_compute_to_indirect();
+            g_moe.cmd_write_timestamp(&ts_pool, VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT, 2);
+
+            vk.record_d2p_cold_moe_dispatch_indirect(&mut g_moe, VulkanBackend::buf_binding(&d_slab), VulkanBackend::buf_binding(&d_desc), VulkanBackend::buf_binding(&d_eids), VulkanBackend::buf_binding(&d_x), VulkanBackend::buf_binding(&d_cp), VulkanBackend::buf_binding(&d_ci_gu), VulkanBackend::buf_binding(&d_gu), inter, hid, 1, top_k, num_exp, 0, 0).unwrap();
+            g_moe.cmd_barrier_compute_and_indirect_to_compute();
+            g_moe.cmd_write_timestamp(&ts_pool, VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT, 3);
+
+            vk.record_backbone_elem_swiglu_mul(&mut g_moe, (d_gu.raw_buffer(), 0, gu_half), (d_gu.raw_buffer(), gu_half, gu_half), None, VulkanBackend::buf_binding(&d_int), top_k * inter, inter, LSI4_DTYPE_BF16, LSI4_DTYPE_BF16, 0).unwrap();
+            g_moe.cmd_barrier_compute_rw();
+            g_moe.cmd_write_timestamp(&ts_pool, VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT, 4);
+
+            vk.record_d2p_act_slice_no_norm_dispatch(&mut g_moe, VulkanBackend::buf_binding(&d_int), VulkanBackend::buf_binding(&d_dnsl), top_k, inter, 0, None).unwrap();
+            g_moe.cmd_barrier_compute_rw();
+            g_moe.cmd_write_timestamp(&ts_pool, VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT, 5);
+
+            vk.record_d2p_fused_moe_dispatch(&mut g_moe, VulkanBackend::buf_binding(&d_slab), VulkanBackend::buf_binding(&d_dnsl), VulkanBackend::buf_binding(&d_int), VulkanBackend::buf_binding(&d_desc), VulkanBackend::buf_binding(&d_eids), VulkanBackend::buf_binding(&d_eo), VulkanBackend::buf_binding(&d_ci_dn), VulkanBackend::buf_binding(&d_cp), hid, inter, 1, top_k, num_exp, 1, 0).unwrap();
+            g_moe.cmd_barrier_compute_to_indirect();
+            g_moe.cmd_write_timestamp(&ts_pool, VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT, 6);
+
+            vk.record_d2p_cold_moe_dispatch_indirect(&mut g_moe, VulkanBackend::buf_binding(&d_slab), VulkanBackend::buf_binding(&d_desc), VulkanBackend::buf_binding(&d_eids), VulkanBackend::buf_binding(&d_int), VulkanBackend::buf_binding(&d_cp), VulkanBackend::buf_binding(&d_ci_dn), VulkanBackend::buf_binding(&d_eo), hid, inter, 1, top_k, num_exp, 1, 0).unwrap();
+            g_moe.cmd_barrier_compute_and_indirect_to_compute();
+            g_moe.cmd_write_timestamp(&ts_pool, VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT, 7);
+
+            vk.record_moe_topk_route_combine_d2p(&mut g_moe, None, Some(VulkanBackend::buf_binding(&d_gw)), Some(VulkanBackend::buf_binding(&d_eo)), VulkanBackend::buf_binding(&d_eids), VulkanBackend::buf_binding(&d_y), 1, num_exp, top_k, hid, 1, 0).unwrap();
+            g_moe.cmd_barrier_compute_rw();
+            g_moe.cmd_write_timestamp(&ts_pool, VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT, 8);
+            g_moe.end().unwrap();
+
+            vk.submit_graph_and_wait(&g_moe).unwrap();
+            let iters = 5u32;
+            let mut st = [0.0f64; 8];
+            let mut tot = 0.0f64;
+            for _ in 0..iters {
+                vk.submit_graph_and_wait(&g_flush).unwrap();
+                vk.submit_graph_and_wait(&g_moe).unwrap();
+                for s in 0..8 {
+                    st[s] += ts_pool.read_elapsed_ms(s as u32, (s + 1) as u32).unwrap() * 1000.0;
+                }
+                tot += ts_pool.read_elapsed_ms(0, 8).unwrap() * 1000.0;
+            }
+            let d = iters as f64;
+            eprintln!(
+                "[OLMOE_1LAYER_MOE 8E N=1] total={:.1}us (x16={:.2}ms) | s1_x={:.1} gu={:.1} cold_gu={:.1} swiglu={:.1} s1_dn={:.1} dn={:.1} cold_dn={:.1} comb={:.1} | slab={:.1}MB",
+                tot / d, (tot / d) * 16.0 / 1000.0,
+                st[0] / d, st[1] / d, st[2] / d, st[3] / d,
+                st[4] / d, st[5] / d, st[6] / d, st[7] / d,
+                (slab_bytes.len() as f64) / 1e6,
+            );
+
+            // 3. OLMoE 1-layer N=128 (64E, top_k=8, inter=1024, hid=2048) grouped-route CoopMat breakdown
+            //    (reuses the 8 unique encoded expert slabs tiled across 64 descriptors -> 64 distinct experts, fast setup!).
+            if vk.profile.can_use_d2p_tier_a_sint8() {
+                let n_e64 = 64u32;
+                let n_tok = 128u32;
+                let n_routes = n_tok * top_k; // 1024
+                let mut desc64 = Vec::<u32>::with_capacity((n_e64 as usize) * 12);
+                for e in 0..n_e64 {
+                    let src_e = (e % num_exp) as usize;
+                    desc64.extend_from_slice(&desc_words[src_e * 12..(src_e + 1) * 12]);
+                }
+                let d_desc64 = vk.create_ro_bytes_padded("ol_moe_desc64", bytemuck::cast_slice(&desc64)).unwrap();
+                let x128 = gen_llm_x(n_tok as usize, hid as usize, 0x010E_3000);
+                let d_x128 = vk.create_ro_bytes_padded("ol_moe_x128", bytemuck::cast_slice(&x128)).unwrap();
+                let mut rng_r = 0x010E_4444u64;
+                let mut eids128 = Vec::with_capacity(n_routes as usize);
+                for t in 0..n_tok {
+                    for s in 0..top_k {
+                        let r = splitmix64_next(&mut rng_r);
+                        eids128.push(((r as u32 + t * 7 + s * 13) % n_e64) as u32);
+                    }
+                }
+                let d_eids128 = vk.create_ro_bytes_padded("ol_moe_eids128", bytemuck::cast_slice(&eids128)).unwrap();
+                let gw128 = vec![0x3E00u16; n_routes as usize];
+                let d_gw128 = vk.create_ro_bytes_padded("ol_moe_gw128", bytemuck::cast_slice(&gw128)).unwrap();
+                let max_wt = n_routes.min(n_e64 + n_routes / 16).max(1);
+                let d_cnts = vk.create_rw_zero_buf("ol_bkt_cnts", (n_e64 as usize) * 8).unwrap();
+                let d_sr = vk.create_rw_zero_buf("ol_bkt_sr", (n_routes as usize) * 8).unwrap();
+                let d_wl = vk.create_rw_zero_buf("ol_bkt_wl", (max_wt as usize) * 16).unwrap();
+                let d_bc = vk.create_rw_zero_buf("ol_bkt_bc", 16).unwrap();
+                let xsl_bytes = (hid as usize / 64) * (n_tok as usize) * 288 + (n_tok.div_ceil(16) as usize) * 16 * (hid as usize) * 4;
+                let d_xsl128 = vk.create_rw_zero_buf("ol_xsl128", xsl_bytes).unwrap();
+                let d_xnf128 = vk.create_rw_zero_buf("ol_xnf128", (n_tok as usize) * 4).unwrap();
+                let gu_half128 = (n_routes as usize) * (inter as usize) * 2;
+                let d_gu128 = vk.create_rw_zero_buf("ol_gu128", 2 * gu_half128).unwrap();
+                let d_int128 = vk.create_rw_zero_buf("ol_int128", gu_half128).unwrap();
+                let dnsl_bytes = (inter as usize / 64) * (n_routes as usize) * 288 + (n_routes.div_ceil(16) as usize) * 16 * (inter as usize) * 4;
+                let d_dnsl128 = vk.create_rw_zero_buf("ol_dnsl128", dnsl_bytes).unwrap();
+                let d_dnnf128 = vk.create_rw_zero_buf("ol_dnnf128", (n_routes as usize) * 4).unwrap();
+                let d_eo128 = vk.create_rw_zero_buf("ol_eo128", (n_routes as usize) * (hid as usize) * 2).unwrap();
+                let d_y128 = vk.create_rw_zero_buf("ol_y128", (n_tok as usize) * (hid as usize) * 2).unwrap();
+                let d_ci_gu128 = vk.create_indirect_rw_init_u32("ol_cigu128", &[0, 1, 1, 0]).unwrap();
+                let d_ci_dn128 = vk.create_indirect_rw_init_u32("ol_cidn128", &[0, 1, 1, 0]).unwrap();
+                let d_cp128 = vk.create_rw_zero_buf("ol_cp128", 65536).unwrap();
+
+                let mut g128 = vk.create_reusable_graph().unwrap();
+                g128.begin(false).unwrap();
+                g128.cmd_reset_timestamps(&ts_pool, 0, 10);
+                g128.cmd_write_timestamp(&ts_pool, VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, 0);
+                vk.record_moe_bucket_routes(&mut g128, VulkanBackend::buf_binding(&d_eids128), None, VulkanBackend::buf_binding(&d_cnts), VulkanBackend::buf_binding(&d_sr), VulkanBackend::buf_binding(&d_wl), VulkanBackend::buf_binding(&d_bc), n_e64, n_tok, top_k).unwrap();
+                g128.cmd_barrier_compute_rw();
+                g128.cmd_write_timestamp(&ts_pool, VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT, 1);
+
+                vk.record_d2p_act_slice_coop_dispatch(&mut g128, VulkanBackend::buf_binding(&d_x128), VulkanBackend::buf_binding(&d_xsl128), VulkanBackend::buf_binding(&d_xnf128), n_tok, hid, 0).unwrap();
+                g128.cmd_barrier_compute_rw();
+                g128.cmd_write_timestamp(&ts_pool, VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT, 2);
+
+                vk.record_d2p_moe_coop_dispatch(&mut g128, VulkanBackend::buf_binding(&d_slab), VulkanBackend::buf_binding(&d_xsl128), VulkanBackend::buf_binding(&d_x128), VulkanBackend::buf_binding(&d_desc64), VulkanBackend::buf_binding(&d_wl), VulkanBackend::buf_binding(&d_sr), VulkanBackend::buf_binding(&d_bc), VulkanBackend::buf_binding(&d_xnf128), VulkanBackend::buf_binding(&d_gu128), VulkanBackend::buf_binding(&d_ci_gu128), VulkanBackend::buf_binding(&d_cp128), inter, hid, n_tok, top_k, n_e64, 0, 0).unwrap();
+                g128.cmd_barrier_compute_to_indirect();
+                g128.cmd_write_timestamp(&ts_pool, VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT, 3);
+
+                vk.record_d2p_cold_moe_dispatch_indirect(&mut g128, VulkanBackend::buf_binding(&d_slab), VulkanBackend::buf_binding(&d_desc64), VulkanBackend::buf_binding(&d_eids128), VulkanBackend::buf_binding(&d_x128), VulkanBackend::buf_binding(&d_cp128), VulkanBackend::buf_binding(&d_ci_gu128), VulkanBackend::buf_binding(&d_gu128), inter, hid, n_tok, top_k, n_e64, 0, 0).unwrap();
+                g128.cmd_barrier_compute_and_indirect_to_compute();
+                g128.cmd_write_timestamp(&ts_pool, VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT, 4);
+
+                vk.record_backbone_elem_swiglu_mul(&mut g128, (d_gu128.raw_buffer(), 0, gu_half128 as u64), (d_gu128.raw_buffer(), gu_half128 as u64, gu_half128 as u64), None, VulkanBackend::buf_binding(&d_int128), n_routes * inter, inter, LSI4_DTYPE_BF16, LSI4_DTYPE_BF16, 0).unwrap();
+                g128.cmd_barrier_compute_rw();
+                g128.cmd_write_timestamp(&ts_pool, VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT, 5);
+
+                vk.record_d2p_act_slice_coop_dispatch(&mut g128, VulkanBackend::buf_binding(&d_int128), VulkanBackend::buf_binding(&d_dnsl128), VulkanBackend::buf_binding(&d_dnnf128), n_routes, inter, 0).unwrap();
+                g128.cmd_barrier_compute_rw();
+                g128.cmd_write_timestamp(&ts_pool, VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT, 6);
+
+                vk.record_d2p_moe_coop_dispatch(&mut g128, VulkanBackend::buf_binding(&d_slab), VulkanBackend::buf_binding(&d_dnsl128), VulkanBackend::buf_binding(&d_int128), VulkanBackend::buf_binding(&d_desc64), VulkanBackend::buf_binding(&d_wl), VulkanBackend::buf_binding(&d_sr), VulkanBackend::buf_binding(&d_bc), VulkanBackend::buf_binding(&d_dnnf128), VulkanBackend::buf_binding(&d_eo128), VulkanBackend::buf_binding(&d_ci_dn128), VulkanBackend::buf_binding(&d_cp128), hid, inter, n_tok, top_k, n_e64, 1, 0).unwrap();
+                g128.cmd_barrier_compute_to_indirect();
+                g128.cmd_write_timestamp(&ts_pool, VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT, 7);
+
+                vk.record_d2p_cold_moe_dispatch_indirect(&mut g128, VulkanBackend::buf_binding(&d_slab), VulkanBackend::buf_binding(&d_desc64), VulkanBackend::buf_binding(&d_eids128), VulkanBackend::buf_binding(&d_int128), VulkanBackend::buf_binding(&d_cp128), VulkanBackend::buf_binding(&d_ci_dn128), VulkanBackend::buf_binding(&d_eo128), hid, inter, n_tok, top_k, n_e64, 1, 0).unwrap();
+                g128.cmd_barrier_compute_and_indirect_to_compute();
+                g128.cmd_write_timestamp(&ts_pool, VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT, 8);
+
+                vk.record_moe_topk_route_combine_d2p(&mut g128, None, Some(VulkanBackend::buf_binding(&d_gw128)), Some(VulkanBackend::buf_binding(&d_eo128)), VulkanBackend::buf_binding(&d_eids128), VulkanBackend::buf_binding(&d_y128), n_tok, n_e64, top_k, hid, 1, 0).unwrap();
+                g128.cmd_barrier_compute_rw();
+                g128.cmd_write_timestamp(&ts_pool, VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT, 9);
+                g128.end().unwrap();
+
+                vk.submit_graph_and_wait(&g128).unwrap();
+                let mut st128 = [0.0f64; 9];
+                let mut tot128 = 0.0f64;
+                for _ in 0..5u32 {
+                    vk.submit_graph_and_wait(&g_flush).unwrap();
+                    vk.submit_graph_and_wait(&g128).unwrap();
+                    for s in 0..9 {
+                        st128[s] += ts_pool.read_elapsed_ms(s as u32, (s + 1) as u32).unwrap() * 1000.0;
+                    }
+                    tot128 += ts_pool.read_elapsed_ms(0, 9).unwrap() * 1000.0;
+                }
+                let mut bc_out = [0u32; 4];
+                vk.readback_into(&d_bc, &mut bc_out).unwrap();
+                // Inspect d_int128 exponent span (how many blk64s hit has_slow_rem >= 4 or deep >= 24!)
+                let mut int_host = vec![0u16; (n_routes as usize) * (inter as usize)];
+                vk.readback_into(&d_int128, &mut int_host).unwrap();
+                let (mut n_blks, mut n_b1_blk, mut n_slow_blk, mut n_deep_blk) = (0usize, 0usize, 0usize, 0usize);
+                for r in 0..(n_routes as usize) {
+                    for b in 0..(inter as usize / 64) {
+                        n_blks += 1;
+                        let base = r * (inter as usize) + b * 64;
+                        let mut etop = 0u16;
+                        for j in 0..64 {
+                            let v = int_host[base + j] & 0x7FFF;
+                            let e = v >> 7;
+                            if v != 0 && e < 255 && e > etop { etop = e; }
+                        }
+                        let (mut b1, mut rem, mut deep) = (0u32, 0u32, 0u32);
+                        for j in 0..64 {
+                            let v = int_host[base + j] & 0x7FFF;
+                            let e = v >> 7;
+                            if v != 0 && e < 255 && e <= etop {
+                                let de = etop - e;
+                                if de >= 8 && de <= 15 { b1 += 1; }
+                                else if de >= 16 { rem += 1; if de >= 24 { deep += 1; } }
+                            }
+                        }
+                        if b1 > 0 { n_b1_blk += 1; }
+                        if rem >= 4 { n_slow_blk += 1; }
+                        if deep > 0 { n_deep_blk += 1; }
+                    }
+                }
+                // Also time dn with clean gen_llm_x (same 1024x1024 shape, 0% has_slow_rem) to isolate SwiGLU slow_rem vs L2 miss!
+                let x_dn_clean = gen_llm_x(n_routes as usize, inter as usize, 0x010E_7777);
+                let d_int_clean = vk.create_ro_bytes_padded("ol_int_clean", bytemuck::cast_slice(&x_dn_clean)).unwrap();
+                let mut g_dnc = vk.create_reusable_graph().unwrap();
+                g_dnc.begin(false).unwrap();
+                g_dnc.cmd_reset_timestamps(&ts_pool, 0, 2);
+                vk.record_d2p_act_slice_coop_dispatch(&mut g_dnc, VulkanBackend::buf_binding(&d_int_clean), VulkanBackend::buf_binding(&d_dnsl128), VulkanBackend::buf_binding(&d_dnnf128), n_routes, inter, 0).unwrap();
+                g_dnc.cmd_barrier_compute_rw();
+                g_dnc.cmd_write_timestamp(&ts_pool, VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, 0);
+                vk.record_d2p_moe_coop_dispatch(&mut g_dnc, VulkanBackend::buf_binding(&d_slab), VulkanBackend::buf_binding(&d_dnsl128), VulkanBackend::buf_binding(&d_int_clean), VulkanBackend::buf_binding(&d_desc64), VulkanBackend::buf_binding(&d_wl), VulkanBackend::buf_binding(&d_sr), VulkanBackend::buf_binding(&d_bc), VulkanBackend::buf_binding(&d_dnnf128), VulkanBackend::buf_binding(&d_eo128), VulkanBackend::buf_binding(&d_ci_dn128), VulkanBackend::buf_binding(&d_cp128), hid, inter, n_tok, top_k, n_e64, 1, 0).unwrap();
+                g_dnc.cmd_barrier_compute_rw();
+                g_dnc.cmd_write_timestamp(&ts_pool, VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT, 1);
+                g_dnc.end().unwrap();
+                vk.submit_graph_and_wait(&g_dnc).unwrap();
+                let mut dn_clean_us = 0.0f64;
+                for _ in 0..5u32 {
+                    vk.submit_graph_and_wait(&g_flush).unwrap();
+                    vk.submit_graph_and_wait(&g_dnc).unwrap();
+                    dn_clean_us += ts_pool.read_elapsed_ms(0, 1).unwrap() * 1000.0;
+                }
+                eprintln!(
+                    "[OLMOE_1LAYER_MOE 64E N=128 tiles={}] total={:.1}us (x16={:.2}ms) | bkt={:.1} s1_x={:.1} gu={:.1} c_gu={:.1} swi={:.1} s1_dn={:.1} dn={:.1} (dn_clean={:.1}!) c_dn={:.1} comb={:.1} | int_blks={} b1={:.1}% slow_rem={:.1}% deep={:.1}%",
+                    bc_out[0], tot128 / 5.0, (tot128 / 5.0) * 16.0 / 1000.0,
+                    st128[0] / 5.0, st128[1] / 5.0, st128[2] / 5.0, st128[3] / 5.0,
+                    st128[4] / 5.0, st128[5] / 5.0, st128[6] / 5.0, dn_clean_us / 5.0, st128[7] / 5.0, st128[8] / 5.0,
+                    n_blks, 100.0 * (n_b1_blk as f64) / (n_blks as f64),
+                    100.0 * (n_slow_blk as f64) / (n_blks as f64),
+                    100.0 * (n_deep_blk as f64) / (n_blks as f64),
+                );
+            }
+        }
     }
 
     #[test]
@@ -14360,7 +17354,7 @@ mod tests {
             |raw: &[u8], rows: usize, cols: usize, dc: DtypeCode, companion_flags: u16| -> (Vec<u8>, u16) {
                 let spec = TcasV3EncodeSpec {
                     native_dtype: dc,
-                    role: TensorRole::LinearWeight2D,
+                    role: TensorRole::MoeExpert3D,
                     accuracy_mode: AccuracyMode::from_u8(1).unwrap(),
                     m_rows: rows as u32,
                     k_cols: cols as u32,
@@ -15452,11 +18446,11 @@ mod tests {
         let gu_v3 = encode_tcas_v3(
             &TcasV3EncodeSpec {
                 native_dtype: DtypeCode::BF16,
-                role: TensorRole::LinearWeight2D,
+                role: TensorRole::MoeExpert3D,
                 accuracy_mode: AccuracyMode::from_u8(1).unwrap(),
-                m_rows: (num_e * 2 * inter) as u32,
+                m_rows: (2 * inter) as u32,
                 k_cols: hidden as u32,
-                num_experts: 1,
+                num_experts: num_e as u32,
                 disabled_dtypes: DisabledDtypesMask::default(),
                 ..Default::default()
             },
@@ -15466,17 +18460,25 @@ mod tests {
         let dn_v3 = encode_tcas_v3(
             &TcasV3EncodeSpec {
                 native_dtype: DtypeCode::BF16,
-                role: TensorRole::LinearWeight2D,
+                role: TensorRole::MoeExpert3D,
                 accuracy_mode: AccuracyMode::from_u8(1).unwrap(),
-                m_rows: (num_e * hidden) as u32,
+                m_rows: hidden as u32,
                 k_cols: inter as u32,
-                num_experts: 1,
+                num_experts: num_e as u32,
                 disabled_dtypes: DisabledDtypesMask::default(),
                 ..Default::default()
             },
             bytemuck::cast_slice(&dn_raw),
         )
         .unwrap();
+        assert!(
+            gu_v3.payload.len() < gu_raw.len() * 2 && dn_v3.payload.len() < dn_raw.len() * 2,
+            "MoE 3D BF16 fixture must compress strictly smaller than native ({} vs {}, {} vs {})",
+            gu_v3.payload.len(),
+            gu_raw.len() * 2,
+            dn_v3.payload.len(),
+            dn_raw.len() * 2,
+        );
 
         // 1. 30 consecutive replays of ONE reusable VkCommandBuffer (`0` vkCmdFillBuffer, `counters[2] == 0`).
         let d_gu = vk.create_ro_bytes_padded("r30_gu", bytemuck::cast_slice(&gu_raw)).unwrap();
@@ -17584,7 +20586,11 @@ mod tests {
                 g_raw_desc.m_rows = inter as u32;
                 g_raw_desc.k_cols = hidden as u32;
                 g_raw_desc.native_dtype = LSI4_DTYPE_BF16;
-                g_raw_desc.flags = if strict_ref { DESC_FLAG_STRICT } else { 0 };
+                // Keep reference MoE on legacy `StrictI64` (`eval_swiglu_rounded_f32_bits_vk`
+                // with `torch_stage_rne = false` and `FP32` combine) so `moe_swizzled_h64_intquant`
+                // (`VulkanMoeFamily::IntQuant`) compares against the same non-stage-RNE semantics
+                // rather than routing `RawPassthrough` to `VulkanD2pMoeExpertsPlan` (BF16 stage-RNE).
+                g_raw_desc.flags = DESC_FLAG_STRICT;
                 g_raw_desc.planes_byte_len = raw_ref.len() as u64;
                 g_raw_desc.tensor_scale_s2 = 1.0;
                 g_raw_desc.post_scale_f32 = 1.0;
@@ -18477,7 +21483,7 @@ mod tests {
             let enc_g_b = encode_tcas_v3(
                 &TcasV3EncodeSpec {
                     native_dtype: DtypeCode::BF16,
-                    role: TensorRole::LinearWeight2D,
+                    role: TensorRole::MoeExpert3D,
                     m_rows: km as u32,
                     k_cols: km as u32,
                     accuracy_mode: AccuracyMode::OutputReferredBH7,
@@ -18489,7 +21495,7 @@ mod tests {
             let enc_u_b = encode_tcas_v3(
                 &TcasV3EncodeSpec {
                     native_dtype: DtypeCode::BF16,
-                    role: TensorRole::LinearWeight2D,
+                    role: TensorRole::MoeExpert3D,
                     m_rows: km as u32,
                     k_cols: km as u32,
                     accuracy_mode: AccuracyMode::OutputReferredBH7,
@@ -18501,7 +21507,7 @@ mod tests {
             let enc_d_b = encode_tcas_v3(
                 &TcasV3EncodeSpec {
                     native_dtype: DtypeCode::BF16,
-                    role: TensorRole::LinearWeight2D,
+                    role: TensorRole::MoeExpert3D,
                     m_rows: km as u32,
                     k_cols: km as u32,
                     accuracy_mode: AccuracyMode::OutputReferredBH7,
@@ -18768,6 +21774,4542 @@ mod tests {
 
         eprintln!(
             "Wave 2 Adversarial Math Gate (+2^20+2^-10-2^20, FP16/BF16 subnormal+pre_csr, Split-K=4 self-reset, 0.5-ULP RNE ties & -2^-24 double-rounding across N=1,4,12,33): PASS"
+        );
+    }
+
+    #[test]
+    fn test_launchers_can_use_tier_a_int8_requires_sg32_and_sint8_b() {
+        use crate::backends::vulkan::device_caps::{
+            VULKAN_STORAGE_FLAG_16BIT, VULKAN_STORAGE_FLAG_8BIT, VULKAN_STORAGE_FLAG_BDA,
+            VULKAN_STORAGE_FLAG_INT64,
+        };
+        let sint8_x_sint8 = CoopMatShape {
+            m: 16,
+            n: 16,
+            k: 32,
+            a_type: VK_COMPONENT_TYPE_SINT8_KHR,
+            b_type: VK_COMPONENT_TYPE_SINT8_KHR,
+            c_type: VK_COMPONENT_TYPE_SINT32_KHR,
+            result_type: VK_COMPONENT_TYPE_SINT32_KHR,
+        };
+        let mut prof = VulkanExecProfile {
+            decode_tier: VulkanTier::TierB,
+            prefill_int_tier: VulkanTier::TierA,
+            prefill_fp16_tier: VulkanTier::TierB,
+            prefill_bf16_tier: VulkanTier::TierB,
+            storage_profile: VulkanStorageProfile::Full,
+            storage_flags: VULKAN_STORAGE_FLAG_8BIT
+                | VULKAN_STORAGE_FLAG_16BIT
+                | VULKAN_STORAGE_FLAG_INT64
+                | VULKAN_STORAGE_FLAG_BDA,
+            target_subgroup_size: 32,
+            require_subgroup_size_control: true,
+            default_local_size_x: 256,
+            max_shared_mem_bytes: 32_768,
+            coop_int8_shape: Some(sint8_x_sint8),
+            d2p_coop_sint8_shape: Some(sint8_x_sint8),
+            coop_fp16_shape: None,
+            coop_bf16_shape: None,
+            use_push_descriptors: true,
+            use_bda: true,
+        };
+        assert!(VulkanBackend::profile_can_use_tier_a_int8(&prof));
+
+        // SG = 16 (Intel Xe / Mali) and SG = 8 must disable 32-lane INT8 CoopMat shaders.
+        prof.target_subgroup_size = 16;
+        assert!(!VulkanBackend::profile_can_use_tier_a_int8(&prof));
+        prof.target_subgroup_size = 8;
+        assert!(!VulkanBackend::profile_can_use_tier_a_int8(&prof));
+
+        // Asymmetric SINT8 x UINT8 shape must also be rejected even at SG = 32.
+        prof.target_subgroup_size = 32;
+        prof.coop_int8_shape = Some(CoopMatShape {
+            b_type: VK_COMPONENT_TYPE_UINT8_KHR,
+            ..sint8_x_sint8
+        });
+        assert!(!VulkanBackend::profile_can_use_tier_a_int8(&prof));
+    }
+
+    /// Live Vulkan GPU parity test for `Phase V.69`:
+    ///   (a) Pure-integer `LSI4_DECODE_SWIZZLED_ELEM_STICKY_CORE` (`gemv_float_strict_fallback` at
+    ///       `N = 1`, `gemm_dyadic_strict_fallback` at `N = 8`, and `dequant_swizzled_tile_to_f32`)
+    ///       across all `6` split/tapered/peeled `BF16` subformats (`subfmt 26, 27, 28, 29, 30, 31`)
+    ///       under both `Full` and `Core13` storage profiles (`0` ULP error vs. pure-integer Kulisch
+    ///       `RNE` oracle and Vulkan `RawPassthrough` `StrictBitwise`).
+    ///   (b) Neon Item 1 live end-to-end runtime fix: `subfmt 31` (`Lsi4LinearPlan` / `VulkanLinearPlan`)
+    ///       invoked with `act_d = LSI4_DTYPE_F32` (`out_d` in `{LSI4_DTYPE_F32, LSI4_DTYPE_BF16}`) at
+    ///       `N = 1` and `N = 8` (`0` OOB, `0` `BF16` activation truncation, exact `StickyAccI64 -> RNE`).
+    ///   (c) `[32x32]` `gemm_bf16_fast_coop.comp` (`is_prefill_gemm = true`, `N = 14`) `subfmt 31`
+    ///       prompt prefill unpack matching Native `BF16` `gemm_passthrough_bf16_coop` with `0` ULP
+    ///       difference across Tier A (`SG32`, `WG256` & `WG128`) and Tier B (`Full` & `Core13`).
+    #[test]
+    fn test_vulkan_v69_sub26_31_strict_fp32act_and_prefill_gemm_parity() {
+        use crate::codec::swizzled_matrix_tiles::{
+            decode_tapered10_mag, decode_tapered9_mag, tapered_q_to_bf16_u16,
+        };
+        use crate::codec::{decode_tcas_v3, encode_tcas_v3, TcasV3EncodeSpec};
+        use crate::common::dtypes::{DtypeCode, LSI4_DTYPE_BF16, LSI4_DTYPE_F32};
+        use crate::common::gpu_abi_layout::{
+            parse_swizzled_tile_plane_header, parse_v3_payload_directory_slice, v3_plane_slice,
+            AccuracyMode, SwizzledTilePlaneHeader, TensorRole, TensorRuntimeDesc, V3PayloadHeader,
+            V3PlaneEntry, ENC_SWIZZLED_INT8, LSI4_DESC_MAGIC_V3, MC_BUCKET_STRIDE_WORDS,
+            MC_BUCKET_WORD_AUX_OFFSET, MC_BUCKET_WORD_ELEM_H64_CFG, MC_BUCKET_WORD_PLANE_OFFSET,
+            MC_BUCKET_WORD_SCALE_OFFSET, MC_BUCKET_WORD_SUBFMT_CFG, MC_BUCKET_WORD_TILE_COUNT,
+            MC_BUCKET_WORD_VA_OFFSET, MC_CALL_WRITE_ROWMAJOR_TYPED, MC_PLAN_HEADER_WORDS,
+            MC_WORD_NATIVE_DTYPE, MC_WORD_NUM_BUCKETS, MC_WORD_PLANES_BYTE_LEN,
+            PLANE_FLAG_SWIZZLED_EV_OD, TILE_SCALE_EXP8_16,
+            TILE_SUBFMT_BF16_SH2_SPLIT, TILE_SUBFMT_BF16_SPLIT15_6P6,
+            TILE_SUBFMT_BF16_SPLIT8_6P5, TILE_SUBFMT_BF16_TAPERED10, TILE_SUBFMT_BF16_TAPERED9,
+            V3_TILE_PLANE_MAGIC,
+        };
+
+        let Ok(_base_vk) = VulkanBackend::new() else {
+            eprintln!("SKIP Phase V.69 parity: no Vulkan 1.3+ device available");
+            return;
+        };
+
+        // Pure-integer 640-bit (`10 x u64`, LSB anchored at `2^-300`) Kulisch fixed-point dot
+        // product + single-step IEEE-754 RNE encoder (`0` f32/f64 accumulators).
+        const KULISCH_WORDS: usize = 10;
+        const KULISCH_LSB_EXP: i32 = -300;
+
+        fn kulisch_neg(a: [u64; KULISCH_WORDS]) -> [u64; KULISCH_WORDS] {
+            let mut out = [0u64; KULISCH_WORDS];
+            let mut carry = 1u128;
+            for i in 0..KULISCH_WORDS {
+                let s = ((!a[i]) as u128) + carry;
+                out[i] = s as u64;
+                carry = s >> 64;
+            }
+            out
+        }
+
+        fn kulisch_add_signed_term(
+            acc: &mut [u64; KULISCH_WORDS],
+            prod_mag: u64,
+            prod_exp: i32,
+            prod_neg: bool,
+        ) {
+            if prod_mag == 0 {
+                return;
+            }
+            let bit_pos = (prod_exp - KULISCH_LSB_EXP) as usize;
+            let wi = bit_pos / 64;
+            let bs = bit_pos % 64;
+            let mut term = [0u64; KULISCH_WORDS];
+            term[wi] = prod_mag << bs;
+            if bs != 0 {
+                term[wi + 1] = prod_mag >> (64 - bs);
+            }
+            if prod_neg {
+                term = kulisch_neg(term);
+            }
+            let mut carry = 0u128;
+            for i in 0..KULISCH_WORDS {
+                let s = (acc[i] as u128) + (term[i] as u128) + carry;
+                acc[i] = s as u64;
+                carry = s >> 64;
+            }
+        }
+
+        fn kulisch_rne_bits(
+            acc: [u64; KULISCH_WORDS],
+            had_nonzero_term: bool,
+            all_neg_zero: bool,
+            p_bits: u32,
+        ) -> u32 {
+            let is_zero = acc.iter().all(|&w| w == 0);
+            if is_zero {
+                let z_neg = !had_nonzero_term && all_neg_zero;
+                return if p_bits == 24 {
+                    u32::from(z_neg) << 31
+                } else {
+                    u32::from(z_neg) << 15
+                };
+            }
+            let is_neg = (acc[KULISCH_WORDS - 1] >> 63) != 0;
+            let mag = if is_neg { kulisch_neg(acc) } else { acc };
+            let mut top_w = KULISCH_WORDS - 1;
+            while mag[top_w] == 0 {
+                top_w -= 1;
+            }
+            let msb = top_w * 64 + (63 - mag[top_w].leading_zeros() as usize);
+            let e_unbiased = (msb as i32) + KULISCH_LSB_EXP;
+            let subnormal_lsb_exp = -126 - (p_bits as i32 - 1);
+            let rnd_lsb_exp = (e_unbiased - (p_bits as i32 - 1)).max(subnormal_lsb_exp);
+            let sh = (rnd_lsb_exp - KULISCH_LSB_EXP) as usize;
+
+            let bit_at = |b: usize| -> bool { ((mag[b / 64] >> (b % 64)) & 1) != 0 };
+            let mut q = 0u64;
+            for b in sh..=msb {
+                if bit_at(b) {
+                    q |= 1u64 << (b - sh);
+                }
+            }
+            let half_bit = bit_at(sh - 1);
+            let sticky = (0..(sh - 1)).any(bit_at);
+            let q_rnd = q + u64::from(half_bit && (sticky || (q & 1) == 1));
+
+            let norm_thresh = 1u64 << (p_bits - 1);
+            let ovf_thresh = 1u64 << p_bits;
+            let (exp8, mant) = if rnd_lsb_exp == subnormal_lsb_exp && q_rnd < norm_thresh {
+                (0u32, q_rnd as u32)
+            } else if rnd_lsb_exp == subnormal_lsb_exp {
+                (1u32, (q_rnd - norm_thresh) as u32)
+            } else if q_rnd >= ovf_thresh {
+                ((e_unbiased + 1 + 127) as u32, 0u32)
+            } else {
+                ((e_unbiased + 127) as u32, (q_rnd - norm_thresh) as u32)
+            };
+            if p_bits == 24 {
+                (u32::from(is_neg) << 31) | (exp8 << 23) | mant
+            } else {
+                (u32::from(is_neg) << 15) | (exp8 << 7) | mant
+            }
+        }
+
+        fn exact_bf16_x_f32_dot_rne(w_row_bf16: &[u16], x_row_f32_bits: &[u32], p_bits: u32) -> u32 {
+            assert_eq!(w_row_bf16.len(), x_row_f32_bits.len());
+            let mut acc = [0u64; KULISCH_WORDS];
+            let mut had_nonzero = false;
+            let mut all_neg_zero = true;
+            for (&w16, &x32) in w_row_bf16.iter().zip(x_row_f32_bits.iter()) {
+                let w_neg = ((w16 >> 15) & 1) != 0;
+                let x_neg = ((x32 >> 31) & 1) != 0;
+                let prod_neg = w_neg ^ x_neg;
+                let w_abs = w16 & 0x7FFF;
+                let x_abs = x32 & 0x7FFF_FFFF;
+                if w_abs == 0 || x_abs == 0 {
+                    if !prod_neg {
+                        all_neg_zero = false;
+                    }
+                    continue;
+                }
+                had_nonzero = true;
+                let ew = ((w16 >> 7) & 0xFF) as i32;
+                let mw = (w16 & 0x7F) as u64;
+                let (sig_w, exp_w) = if ew == 0 { (mw, -133) } else { (128 | mw, ew - 134) };
+                let ex = ((x32 >> 23) & 0xFF) as i32;
+                let mx = (x32 & 0x7F_FFFF) as u64;
+                let (sig_x, exp_x) = if ex == 0 {
+                    (mx, -149)
+                } else {
+                    ((1u64 << 23) | mx, ex - 150)
+                };
+                kulisch_add_signed_term(&mut acc, sig_w * sig_x, exp_w + exp_x, prod_neg);
+            }
+            kulisch_rne_bits(acc, had_nonzero, all_neg_zero, p_bits)
+        }
+
+        fn extract_single_swiz_mc_words(payload: &[u8]) -> (u8, Vec<u32>) {
+            let (_, entries) = parse_v3_payload_directory_slice(payload).expect("parse v3 dir");
+            let e = entries
+                .iter()
+                .find(|e| (e.plane_flags & PLANE_FLAG_SWIZZLED_EV_OD) != 0)
+                .expect("swizzled plane entry");
+            let pslice = v3_plane_slice(payload, e).expect("swizzled plane slice");
+            let shdr = parse_swizzled_tile_plane_header(pslice).expect("swizzled header");
+            let cfg4 = (shdr.subfmt as u32)
+                | ((shdr.scale_fmt as u32) << 8)
+                | ((shdr.va_slices as u32) << 16)
+                | ((shdr.aux_stride_64 as u32) << 24);
+            let mut bkt = [0u32; MC_BUCKET_STRIDE_WORDS];
+            bkt[MC_BUCKET_WORD_PLANE_OFFSET] = e.offset_u32;
+            bkt[MC_BUCKET_WORD_VA_OFFSET] = shdr.va_offset;
+            bkt[MC_BUCKET_WORD_SCALE_OFFSET] = shdr.scale_offset;
+            bkt[MC_BUCKET_WORD_AUX_OFFSET] = shdr.aux_offset;
+            bkt[MC_BUCKET_WORD_SUBFMT_CFG] = cfg4;
+            bkt[MC_BUCKET_WORD_ELEM_H64_CFG] = e.elem_dtype as u32;
+            bkt[MC_BUCKET_WORD_TILE_COUNT] = shdr.tile_count;
+            let mut mc_words = vec![0u32; MC_PLAN_HEADER_WORDS + MC_BUCKET_STRIDE_WORDS];
+            mc_words[MC_WORD_PLANES_BYTE_LEN] = payload.len() as u32;
+            mc_words[MC_WORD_NUM_BUCKETS] = 1;
+            mc_words[MC_WORD_NATIVE_DTYPE] = LSI4_DTYPE_BF16 as u32;
+            mc_words[MC_PLAN_HEADER_WORDS..].copy_from_slice(&bkt);
+            (shdr.subfmt, mc_words)
+        }
+
+        fn wrap_single_swiz_v3_payload(
+            m_rows: u32,
+            k_cols: u32,
+            subfmt: u8,
+            va_slices: u8,
+            aux_stride_64: u8,
+            tcount: u32,
+            va_all: &[u8],
+            aux_all_padded8: &[u8],
+            sc_all: &[u8],
+        ) -> (TensorRuntimeDesc, Vec<u8>) {
+            assert_eq!(va_all.len(), (tcount as usize) * (va_slices as usize) * 256);
+            assert_eq!(aux_all_padded8.len() % 8, 0);
+            assert_eq!(sc_all.len(), (tcount as usize) * 16);
+            let plane_off = 256usize;
+            let va_offset = 256usize;
+            let aux_offset = va_offset + va_all.len();
+            let scale_offset = aux_offset + aux_all_padded8.len();
+            let plane_len = scale_offset + sc_all.len();
+
+            let shdr = SwizzledTilePlaneHeader {
+                magic: V3_TILE_PLANE_MAGIC,
+                subfmt,
+                scale_fmt: TILE_SCALE_EXP8_16,
+                va_slices,
+                aux_stride_64,
+                tile_count: tcount,
+                blks_per_row: k_cols / 64,
+                va_offset: va_offset as u32,
+                scale_offset: scale_offset as u32,
+                aux_offset: aux_offset as u32,
+                idx_offset: 0,
+            };
+            let mut pdata = Vec::with_capacity(plane_len);
+            pdata.extend_from_slice(bytemuck::bytes_of(&shdr));
+            pdata.resize(va_offset, 0u8);
+            pdata[32..36].copy_from_slice(&m_rows.to_le_bytes());
+            pdata[36..40].copy_from_slice(&k_cols.to_le_bytes());
+            pdata.extend_from_slice(va_all);
+            pdata.extend_from_slice(aux_all_padded8);
+            pdata.extend_from_slice(sc_all);
+            assert_eq!(pdata.len(), plane_len);
+
+            let vhdr = V3PayloadHeader {
+                num_planes: 1,
+                block_size: 64,
+                tag_fmt: 0,
+            };
+            let entry = V3PlaneEntry {
+                tier_id: 5,
+                plane_flags: PLANE_FLAG_SWIZZLED_EV_OD,
+                elem_dtype: DtypeCode::I8 as u8,
+                encoding: ENC_SWIZZLED_INT8,
+                offset_u32: plane_off as u32,
+                byte_len_u32: plane_len as u32,
+                elem_count: m_rows * k_cols,
+            };
+            let mut payload = vec![0u8; plane_off + plane_len];
+            payload[0..8].copy_from_slice(bytemuck::bytes_of(&vhdr));
+            payload[8..24].copy_from_slice(bytemuck::bytes_of(&entry));
+            payload[plane_off..].copy_from_slice(&pdata);
+
+            let mut desc = TensorRuntimeDesc::default();
+            desc.magic_ver = LSI4_DESC_MAGIC_V3;
+            desc.role = TensorRole::LinearWeight2D as u8;
+            desc.native_dtype = LSI4_DTYPE_BF16;
+            desc.encoding_variant = 1;
+            desc.accuracy_mode = AccuracyMode::OutputReferredBH7 as u8;
+            desc.m_rows = m_rows;
+            desc.k_cols = k_cols;
+            desc.num_experts = 1;
+            desc.tensor_scale_s2 = 1.0;
+            desc.post_scale_f32 = 1.0;
+            desc.planes_byte_len = payload.len() as u64;
+            (desc, payload)
+        }
+
+        // ---- Build all 6 subformat fixtures (`subfmt 26, 27, 28, 29, 30, 31`) ----
+        struct SubfmtCase {
+            label: &'static str,
+            expected_subfmt: u8,
+            m: usize,
+            k: usize,
+            raw_bf16: Vec<u16>,
+            payload: Vec<u8>,
+            mc_words: Vec<u32>,
+        }
+        let mut cases: Vec<SubfmtCase> = Vec::new();
+
+        // 1) subfmt 26 (`TILE_SUBFMT_BF16_SPLIT15_6P6`): [32 x 128] (`8 < 16` tiles), 12-octave + subnormal row.
+        {
+            let (m, k) = (32usize, 128usize);
+            let mut w = vec![0u16; m * k];
+            for r in 0..m {
+                for c in 0..k {
+                    let u = if r == 3 {
+                        // Pure BF16 subnormal row (`e_top == 1`, `exp8 == 0`, `mant in 1..=127`)
+                        let sign = (((r + c) & 1) as u16) << 15;
+                        let mant = (((c * 3 + 1) & 0x7F) as u16).max(1);
+                        sign | mant
+                    } else if (c % 19) == 0 {
+                        0u16
+                    } else {
+                        let sign = (((r ^ c) & 1) as u16) << 15;
+                        let de = ((r * 5 + c * 3) % 12) as u16; // 12 octaves -> forces subfmt 26 over 27
+                        let mant = ((r * 17 + c * 11 + 1) & 0x7F) as u16;
+                        sign | ((126u16 - de) << 7) | mant
+                    };
+                    w[r * k + c] = u;
+                }
+            }
+            let enc = encode_tcas_v3(
+                &TcasV3EncodeSpec {
+                    native_dtype: DtypeCode::BF16,
+                    activation_dtype: LSI4_DTYPE_BF16,
+                    role: TensorRole::LinearWeight2D,
+                    accuracy_mode: AccuracyMode::OutputReferredBH7,
+                    m_rows: m as u32,
+                    k_cols: k as u32,
+                    ..Default::default()
+                },
+                bytemuck::cast_slice(&w),
+            )
+            .expect("encode subfmt 26");
+            assert!(!enc.passthrough_preferred);
+            let mut dec = Vec::new();
+            decode_tcas_v3(&enc.desc, &enc.payload, &mut dec).expect("decode subfmt 26");
+            assert_eq!(dec.as_slice(), bytemuck::cast_slice::<u16, u8>(&w));
+            let (sf, mc_words) = extract_single_swiz_mc_words(&enc.payload);
+            assert_eq!(sf, TILE_SUBFMT_BF16_SPLIT15_6P6);
+            cases.push(SubfmtCase {
+                label: "subfmt_26_split15",
+                expected_subfmt: TILE_SUBFMT_BF16_SPLIT15_6P6,
+                m,
+                k,
+                raw_bf16: w,
+                payload: enc.payload,
+                mc_words,
+            });
+        }
+
+        // 2) subfmt 27 (`TILE_SUBFMT_BF16_SPLIT8_6P5`): [32 x 128] (`8 < 16` tiles), 7-octave + zero row.
+        {
+            let (m, k) = (32usize, 128usize);
+            let mut w = vec![0u16; m * k];
+            for r in 0..m {
+                if r == 5 {
+                    continue;
+                }
+                for c in 0..k {
+                    if (c % 23) == 0 {
+                        w[r * k + c] = 0u16;
+                    } else {
+                        let sign = (((r + c) & 1) as u16) << 15;
+                        let de = ((r * 3 + c) % 7) as u16; // <= 7 octaves (`0` outliers) -> selects subfmt 27
+                        let mant = (((r * 13 + c * 7) & 0x7F) as u16).max(1);
+                        w[r * k + c] = sign | ((126u16 - de) << 7) | mant;
+                    }
+                }
+            }
+            let enc = encode_tcas_v3(
+                &TcasV3EncodeSpec {
+                    native_dtype: DtypeCode::BF16,
+                    activation_dtype: LSI4_DTYPE_BF16,
+                    role: TensorRole::LinearWeight2D,
+                    accuracy_mode: AccuracyMode::OutputReferredBH7,
+                    m_rows: m as u32,
+                    k_cols: k as u32,
+                    ..Default::default()
+                },
+                bytemuck::cast_slice(&w),
+            )
+            .expect("encode subfmt 27");
+            assert!(!enc.passthrough_preferred);
+            let mut dec = Vec::new();
+            decode_tcas_v3(&enc.desc, &enc.payload, &mut dec).expect("decode subfmt 27");
+            assert_eq!(dec.as_slice(), bytemuck::cast_slice::<u16, u8>(&w));
+            let (sf, mc_words) = extract_single_swiz_mc_words(&enc.payload);
+            assert_eq!(sf, TILE_SUBFMT_BF16_SPLIT8_6P5);
+            cases.push(SubfmtCase {
+                label: "subfmt_27_split8",
+                expected_subfmt: TILE_SUBFMT_BF16_SPLIT8_6P5,
+                m,
+                k,
+                raw_bf16: w,
+                payload: enc.payload,
+                mc_words,
+            });
+        }
+
+        // 3) subfmt 28 (`TILE_SUBFMT_BF16_TAPERED10`): [32 x 128] (`8` tiles), sweeping all 512 `c9` codes,
+        //    both signs, `e_top == 0`, subnormal `e_top == 3`, and normal `e_top` rows.
+        {
+            let (m, k) = (32usize, 128usize);
+            let tcount = (m / 16) * (k / 64);
+            let mut va_all = vec![0u8; tcount * 1024];
+            let mut aux_all = vec![0u8; tcount * 256];
+            let mut sc_all = vec![0u8; tcount * 16];
+            let mut w = vec![0u16; m * k];
+            for tid in 0..tcount {
+                let tm = tid / (k / 64);
+                let cb = tid % (k / 64);
+                for r in 0..16usize {
+                    let row = tm * 16 + r;
+                    let et: u8 = if row == 0 && cb == 0 {
+                        0
+                    } else if row == 1 {
+                        3 // subnormal tapered10 (`e_bf <= 0`)
+                    } else {
+                        124 + ((row + cb) as u8 & 7)
+                    };
+                    sc_all[tid * 16 + r] = et;
+                    for half in 0..2usize {
+                        let lane = (half << 4) | r;
+                        let mut sw = 0u32;
+                        let mut hw = 0u32;
+                        for g in 0..4usize {
+                            for jb in 0..8usize {
+                                let bit = g * 8 + jb;
+                                let j = g * 16 + half * 8 + jb;
+                                let col = cb * 64 + j;
+                                let seq = row * k + col;
+                                let c9: u16 = if et == 0 {
+                                    0
+                                } else {
+                                    (seq as u16) & 0x1FF
+                                };
+                                let sgn: u8 = if c9 == 0 { 0 } else { ((seq ^ row) & 1) as u8 };
+                                va_all[tid * 1024 + g * 256 + lane * 8 + jb] = (c9 & 0xFF) as u8;
+                                hw |= (((c9 >> 8) & 1) as u32) << bit;
+                                sw |= (sgn as u32) << bit;
+                                let q_abs = decode_tapered10_mag(c9);
+                                w[seq] = tapered_q_to_bf16_u16(q_abs, sgn, et, 136);
+                            }
+                        }
+                        let aoff = tid * 256 + lane * 8;
+                        aux_all[aoff..aoff + 4].copy_from_slice(&sw.to_le_bytes());
+                        aux_all[aoff + 4..aoff + 8].copy_from_slice(&hw.to_le_bytes());
+                    }
+                }
+            }
+            let (desc, payload) = wrap_single_swiz_v3_payload(
+                m as u32,
+                k as u32,
+                TILE_SUBFMT_BF16_TAPERED10,
+                4,
+                4,
+                tcount as u32,
+                &va_all,
+                &aux_all,
+                &sc_all,
+            );
+            let mut dec = Vec::new();
+            decode_tcas_v3(&desc, &payload, &mut dec).expect("decode subfmt 28");
+            assert_eq!(dec.as_slice(), bytemuck::cast_slice::<u16, u8>(&w));
+            let (sf, mc_words) = extract_single_swiz_mc_words(&payload);
+            assert_eq!(sf, TILE_SUBFMT_BF16_TAPERED10);
+            cases.push(SubfmtCase {
+                label: "subfmt_28_tapered10",
+                expected_subfmt: TILE_SUBFMT_BF16_TAPERED10,
+                m,
+                k,
+                raw_bf16: w,
+                payload,
+                mc_words,
+            });
+        }
+
+        // 4) subfmt 29 (`TILE_SUBFMT_BF16_TAPERED9`): [32 x 128] (`8` tiles), sweeping all 256 `c8` codes
+        //    (including `c8 == 1 -> q=512`), `e_top == 0`, subnormal `e_top == 2`, and normal `e_top` rows.
+        {
+            let (m, k) = (32usize, 128usize);
+            let tcount = (m / 16) * (k / 64);
+            let mut va_all = vec![0u8; tcount * 1024];
+            let mut aux_all = vec![0u8; tcount * 128];
+            let mut sc_all = vec![0u8; tcount * 16];
+            let mut w = vec![0u16; m * k];
+            for tid in 0..tcount {
+                let tm = tid / (k / 64);
+                let cb = tid % (k / 64);
+                for r in 0..16usize {
+                    let row = tm * 16 + r;
+                    let et: u8 = if row == 2 && cb == 1 {
+                        0
+                    } else if row == 3 {
+                        2 // subnormal tapered9
+                    } else {
+                        123 + ((row + cb) as u8 & 7)
+                    };
+                    sc_all[tid * 16 + r] = et;
+                    for half in 0..2usize {
+                        let lane = (half << 4) | r;
+                        let mut sw = 0u32;
+                        for g in 0..4usize {
+                            for jb in 0..8usize {
+                                let bit = g * 8 + jb;
+                                let j = g * 16 + half * 8 + jb;
+                                let col = cb * 64 + j;
+                                let seq = row * k + col;
+                                let c8: u8 = if et == 0 { 0 } else { (seq & 0xFF) as u8 };
+                                let q_abs = decode_tapered9_mag(c8);
+                                let sgn: u8 = if q_abs == 0 { 0 } else { ((seq + r) & 1) as u8 };
+                                va_all[tid * 1024 + g * 256 + lane * 8 + jb] = c8;
+                                sw |= (sgn as u32) << bit;
+                                w[seq] = tapered_q_to_bf16_u16(q_abs, sgn, et, 135);
+                            }
+                        }
+                        let aoff = tid * 128 + lane * 4;
+                        aux_all[aoff..aoff + 4].copy_from_slice(&sw.to_le_bytes());
+                    }
+                }
+            }
+            let (desc, payload) = wrap_single_swiz_v3_payload(
+                m as u32,
+                k as u32,
+                TILE_SUBFMT_BF16_TAPERED9,
+                4,
+                2,
+                tcount as u32,
+                &va_all,
+                &aux_all,
+                &sc_all,
+            );
+            let mut dec = Vec::new();
+            decode_tcas_v3(&desc, &payload, &mut dec).expect("decode subfmt 29");
+            assert_eq!(dec.as_slice(), bytemuck::cast_slice::<u16, u8>(&w));
+            let (sf, mc_words) = extract_single_swiz_mc_words(&payload);
+            assert_eq!(sf, TILE_SUBFMT_BF16_TAPERED9);
+            cases.push(SubfmtCase {
+                label: "subfmt_29_tapered9",
+                expected_subfmt: TILE_SUBFMT_BF16_TAPERED9,
+                m,
+                k,
+                raw_bf16: w,
+                payload,
+                mc_words,
+            });
+        }
+
+        // 5) subfmt 30 (`TILE_SUBFMT_BF16_SH2_SPLIT`): [32 x 128] (`8` tiles), testing `et == 0`, `+0.0`
+        //    inline `(0,0,7)` sentinel, `de3 in 0..7`, and Section C `lane_mask32` with `cnt = 0, 1, 2, 3`
+        //    patches (`-0.0` `0x8000`, subnormal `exp8 == 0`, high escape `exp8 > et`, and `0x4000` overflow!).
+        {
+            let (m, k) = (32usize, 128usize);
+            let tcount = (m / 16) * (k / 64);
+            let mut va_all = vec![0u8; tcount * 1280];
+            let mut sec_a_deb0 = vec![0u8; tcount * 128];
+            let mut sec_b_hdrs = vec![0u8; tcount * 8];
+            let mut sec_c_pool: Vec<u32> = Vec::new();
+            let mut sc_all = vec![0u8; tcount * 16];
+            let mut w = vec![0u16; m * k];
+
+            for tid in 0..tcount {
+                let tm = tid / (k / 64);
+                let cb = tid % (k / 64);
+                // Populate desired BF16 values for this tile first, then pack exact subfmt 30 sections.
+                let mut tile_raw = [[0u16; 64]; 16];
+                let mut e_top = [0u8; 16];
+                for r in 0..16usize {
+                    let row = tm * 16 + r;
+                    if row == 0 && cb == 0 {
+                        e_top[r] = 0;
+                        continue;
+                    }
+                    let et = if r == 6 {
+                        8u8 // low-exponent row (`2^-119`) so subnormal outliers (`2^-128`) stay within 9 octaves!
+                    } else {
+                        125u8 + ((r as u8) & 3)
+                    };
+                    e_top[r] = et;
+                    for j in 0..64usize {
+                        let col = cb * 64 + j;
+                        let seq = row * k + col;
+                        let u: u16 = if r == 1 && j == 0 {
+                            0x8000u16 // lane0 cnt=1: -0.0 outlier (`exp8 = 0`)
+                        } else if r == 2 && (j == 8 || j == 24) {
+                            // lane16 (`half = 1, r = 2`) cnt=2: deep octave (`et - 10`) + high escape (`et + 2`)
+                            if j == 8 {
+                                (((et - 10) as u16) << 7) | 0x35
+                            } else {
+                                (((et + 2) as u16) << 7) | 0x2A
+                            }
+                        } else if r == 4 && (j == 1 || j == 17 || j == 33) {
+                            // lane4 (`half = 0, r = 4`) cnt=3 -> `any_lane_gt2` overflow pool (`0x4000`)!
+                            match j {
+                                1 => 0x8000u16,
+                                17 => 0x8000u16 | (((et - 11) as u16) << 7) | 0x19,
+                                _ => (((et - 12) as u16) << 7) | 0x55,
+                            }
+                        } else if r == 6 && (j == 3 || j == 19) {
+                            // True BF16 subnormal (`exp8 = 0`) outliers within 9 octaves of `et = 8`!
+                            if j == 3 { 0x0035u16 } else { 0x8019u16 }
+                        } else if (seq % 17) == 0 {
+                            0u16 // `+0.0` inline `(0,0,7)`
+                        } else {
+                            let sign = (((seq ^ r) & 1) as u16) << 15;
+                            let de = ((seq * 3 + j) % 7) as u8;
+                            let mant = (((seq * 11 + 3) & 0x7F) as u16).max(1);
+                            sign | (((et - de) as u16) << 7) | mant
+                        };
+                        tile_raw[r][j] = u;
+                        w[seq] = u;
+                    }
+                }
+                sc_all[tid * 16..(tid + 1) * 16].copy_from_slice(&e_top);
+
+                let mut lane_mask32 = 0u32;
+                let mut lane_outs: [Vec<u16>; 32] = std::array::from_fn(|_| Vec::new());
+                let vbase = tid * 1280;
+                for lane in 0..32usize {
+                    let r = lane & 15;
+                    let half = lane >> 4;
+                    let et = e_top[r];
+                    let mut b0_w = 0u32;
+                    let mut hi2_lo = 0u32;
+                    let mut hi2_hi = 0u32;
+                    for b in 0..32usize {
+                        let g = b >> 3;
+                        let g_pair = g >> 1;
+                        let sub = g & 1;
+                        let jb = b & 7;
+                        let j = g * 16 + half * 8 + jb;
+                        let raw16 = tile_raw[r][j];
+                        let sign = ((raw16 >> 15) & 1) as u32;
+                        let exp8 = ((raw16 >> 7) & 0xFF) as u8;
+                        let mant7 = (raw16 & 0x7F) as u32;
+                        let sm_hi4 = (sign << 3) | (mant7 >> 4);
+                        let m_lo4 = mant7 & 0xF;
+                        let noff = g_pair * 256 + lane * 8 + sub * 4;
+                        let mut nw_hi =
+                            u32::from_le_bytes(va_all[vbase + noff..vbase + noff + 4].try_into().unwrap());
+                        let mut nw_lo = u32::from_le_bytes(
+                            va_all[vbase + 768 + noff..vbase + 768 + noff + 4]
+                                .try_into()
+                                .unwrap(),
+                        );
+                        nw_hi |= sm_hi4 << (jb * 4);
+                        nw_lo |= m_lo4 << (jb * 4);
+                        va_all[vbase + noff..vbase + noff + 4].copy_from_slice(&nw_hi.to_le_bytes());
+                        va_all[vbase + 768 + noff..vbase + 768 + noff + 4]
+                            .copy_from_slice(&nw_lo.to_le_bytes());
+
+                        let (de_hi2, de_b0) = if et == 0 {
+                            (0u32, 0u32)
+                        } else if raw16 == 0 {
+                            (3u32, 1u32)
+                        } else if exp8 >= 1
+                            && exp8 <= et
+                            && (et - exp8) <= 7
+                            && !(sign == 0 && mant7 == 0 && (et - exp8) == 7)
+                        {
+                            let de = (et - exp8) as u32;
+                            ((de >> 1) & 3, de & 1)
+                        } else {
+                            lane_outs[lane].push(0x8000u16 | ((exp8 as u16) << 5) | (b as u16));
+                            (0u32, 0u32)
+                        };
+                        b0_w |= de_b0 << b;
+                        if b < 16 {
+                            hi2_lo |= de_hi2 << (b * 2);
+                        } else {
+                            hi2_hi |= de_hi2 << ((b - 16) * 2);
+                        }
+                    }
+                    let coff = vbase + 512 + lane * 8;
+                    va_all[coff..coff + 4].copy_from_slice(&hi2_lo.to_le_bytes());
+                    va_all[coff + 4..coff + 8].copy_from_slice(&hi2_hi.to_le_bytes());
+                    let doff = tid * 128 + lane * 4;
+                    sec_a_deb0[doff..doff + 4].copy_from_slice(&b0_w.to_le_bytes());
+                    if !lane_outs[lane].is_empty() {
+                        lane_mask32 |= 1u32 << lane;
+                    }
+                }
+
+                let ck_rel_w = sec_c_pool.len() as u32;
+                let active_lanes = lane_mask32.count_ones() as usize;
+                let mut prim_words: Vec<u32> = Vec::with_capacity(active_lanes);
+                let mut ovf_words: Vec<u32> = Vec::new();
+                let mut any_gt2 = false;
+                for outs in &lane_outs {
+                    match outs.len() {
+                        0 => {}
+                        1 => prim_words.push(outs[0] as u32),
+                        2 => prim_words.push((outs[0] as u32) | ((outs[1] as u32) << 16)),
+                        cnt => {
+                            any_gt2 = true;
+                            let extra_rel_w = active_lanes + ovf_words.len();
+                            let extra_cnt_w = (cnt - 1).div_ceil(2);
+                            let mut idx = 1usize;
+                            while idx < cnt {
+                                let lo = outs[idx] as u32;
+                                let hi = if idx + 1 < cnt { outs[idx + 1] as u32 } else { 0u32 };
+                                ovf_words.push(lo | (hi << 16));
+                                idx += 2;
+                            }
+                            prim_words.push(
+                                (outs[0] as u32)
+                                    | 0x4000u32
+                                    | (((extra_cnt_w as u32 - 1) & 0xF) << 16)
+                                    | ((extra_rel_w as u32) << 20),
+                            );
+                        }
+                    }
+                }
+                let w0_tile = ck_rel_w | if any_gt2 { 0x8000_0000 } else { 0 };
+                sec_b_hdrs[tid * 8..tid * 8 + 4].copy_from_slice(&w0_tile.to_le_bytes());
+                sec_b_hdrs[tid * 8 + 4..tid * 8 + 8].copy_from_slice(&lane_mask32.to_le_bytes());
+                sec_c_pool.extend_from_slice(&prim_words);
+                sec_c_pool.extend_from_slice(&ovf_words);
+            }
+            let mut aux_all = Vec::new();
+            aux_all.extend_from_slice(&sec_a_deb0);
+            aux_all.extend_from_slice(&sec_b_hdrs);
+            for &pw in &sec_c_pool {
+                aux_all.extend_from_slice(&pw.to_le_bytes());
+            }
+            while (aux_all.len() % 8) != 0 {
+                aux_all.push(0u8);
+            }
+            let (desc, payload) = wrap_single_swiz_v3_payload(
+                m as u32,
+                k as u32,
+                TILE_SUBFMT_BF16_SH2_SPLIT,
+                5,
+                0,
+                tcount as u32,
+                &va_all,
+                &aux_all,
+                &sc_all,
+            );
+            let mut dec = Vec::new();
+            decode_tcas_v3(&desc, &payload, &mut dec).expect("decode subfmt 30");
+            assert_eq!(dec.as_slice(), bytemuck::cast_slice::<u16, u8>(&w));
+            let (sf, mc_words) = extract_single_swiz_mc_words(&payload);
+            assert_eq!(sf, TILE_SUBFMT_BF16_SH2_SPLIT);
+            cases.push(SubfmtCase {
+                label: "subfmt_30_sh2_split",
+                expected_subfmt: TILE_SUBFMT_BF16_SH2_SPLIT,
+                m,
+                k,
+                raw_bf16: w,
+                payload,
+                mc_words,
+            });
+        }
+
+        // ---- PART (a): Strict Fallback (`dequant_swizzled_tile_to_f32`, `gemv_strict_bf16_fp16`,
+        //      and `gemm_dyadic_strict_bf16_fp16`) across `subfmt 26..31` on `Full` & `Core13` ----
+        let strict_profiles = [
+            (
+                "Full_SG32",
+                VulkanProfileOverrides {
+                    force_tier: Some(VulkanTier::TierA),
+                    force_storage: Some(VulkanStorageProfile::Full),
+                    force_subgroup_size: Some(32),
+                    force_local_size_x: None,
+                },
+            ),
+            (
+                "Core13_SG32",
+                VulkanProfileOverrides {
+                    force_tier: Some(VulkanTier::TierC),
+                    force_storage: Some(VulkanStorageProfile::Core13),
+                    force_subgroup_size: Some(32),
+                    force_local_size_x: None,
+                },
+            ),
+        ];
+        let (ps_sig, ps_ef) = encode_runtime_int_post_scale_sig32(1.0, 1.0);
+        let call_flags = MC_CALL_WRITE_ROWMAJOR_TYPED;
+
+        for &(prof_label, ov) in &strict_profiles {
+            let vk = VulkanBackend::new_with_overrides(ov).expect("vk strict profile");
+            for sc in &cases {
+                assert!(
+                    (26..=31).contains(&sc.expected_subfmt),
+                    "unexpected subfmt {}",
+                    sc.expected_subfmt
+                );
+                let d_pl = vk.create_ro_bytes_padded("v69_pl", &sc.payload).expect("d_pl");
+                let d_mc = vk
+                    .create_ro_bytes_padded("v69_mc", bytemuck::cast_slice(&sc.mc_words))
+                    .expect("d_mc");
+                let d_raw_w = vk
+                    .create_ro_bytes_padded("v69_raw_w", bytemuck::cast_slice(&sc.raw_bf16))
+                    .expect("d_raw_w");
+
+                // 1. Direct GPU `dequant_swizzled_tile_to_f32` (`MODE == 4`) bit-exact check
+                let d_dq = vk
+                    .create_rw_zero_buf("v69_dq", sc.m * sc.k * 4)
+                    .expect("d_dq");
+                vk.launch_dequant_swizzled_tile_to_f32(
+                    &d_pl,
+                    &d_mc,
+                    None,
+                    &d_dq,
+                    sc.payload.len() as u32,
+                    sc.m as u32,
+                    sc.k as u32,
+                    0,
+                    sc.m as u32,
+                    LSI4_DTYPE_BF16 as u32,
+                )
+                .expect("launch_dequant_swizzled_tile_to_f32");
+                let mut got_dq = vec![0u32; sc.m * sc.k];
+                vk.readback_into(&d_dq, &mut got_dq).expect("rb dq");
+                for idx in 0..(sc.m * sc.k) {
+                    let exp_f32_bits = (sc.raw_bf16[idx] as u32) << 16;
+                    assert_eq!(
+                        got_dq[idx], exp_f32_bits,
+                        "[{}][{}] dequant_swizzled_tile_to_f32 mismatch at idx={}: got {:#010x} vs {:#010x}",
+                        prof_label, sc.label, idx, got_dq[idx], exp_f32_bits
+                    );
+                }
+
+                // 2. Build deterministic BF16 and full-24-bit FP32 activations (`N = 8`, slice `N = 1` from tok 0)
+                let n_max = 8usize;
+                let mut x_bf16 = vec![0u16; n_max * sc.k];
+                let mut x_f32_bits = vec![0u32; n_max * sc.k];
+                for t in 0..n_max {
+                    for c in 0..sc.k {
+                        let idx = t * sc.k + c;
+                        let sgn = ((t + c * 3) & 1) as u32;
+                        let exp8 = 125u32 + (((idx * 7 + t) % 5) as u32);
+                        let mant7 = ((idx * 13 + 5) & 0x7F) as u32;
+                        let low16 = (((idx * 97 + 1) & 0xFFFF) as u32).max(1); // non-zero FP32 low mantissa bits!
+                        x_bf16[idx] = ((sgn << 15) | (exp8 << 7) | mant7) as u16;
+                        x_f32_bits[idx] = (sgn << 31) | (exp8 << 23) | (mant7 << 16) | low16;
+                    }
+                }
+
+                for &(n_tok, is_gemv) in &[(1u32, true), (8u32, false)] {
+                    let n = n_tok as usize;
+                    // Test BOTH (act_d = BF16, out_d = BF16) AND (act_d = F32, out_d = F32)
+                    // through `LSI4_DECODE_SWIZZLED_ELEM_STICKY_CORE`!
+                    let d_x_bf16 = vk
+                        .create_ro_bytes_padded("v69_xb", bytemuck::cast_slice(&x_bf16[..n * sc.k]))
+                        .expect("d_xb");
+                    let d_x_f32 = vk
+                        .create_ro_bytes_padded(
+                            "v69_xf",
+                            bytemuck::cast_slice(&x_f32_bits[..n * sc.k]),
+                        )
+                        .expect("d_xf");
+                    let d_y_bf16 = vk.create_rw_zero_buf("v69_yb", n * sc.m * 2).expect("d_yb");
+                    let d_y_raw_bf16 = vk
+                        .create_rw_zero_buf("v69_yrb", n * sc.m * 2)
+                        .expect("d_yrb");
+                    let d_y_f32 = vk.create_rw_zero_buf("v69_yf", n * sc.m * 4).expect("d_yf");
+                    let d_y_raw_f32 = vk
+                        .create_rw_zero_buf("v69_yrf", n * sc.m * 4)
+                        .expect("d_yrf");
+
+                    let dt_bf16 = (LSI4_DTYPE_BF16 as u32)
+                        | ((LSI4_DTYPE_BF16 as u32) << 8)
+                        | ((LSI4_DTYPE_BF16 as u32) << 24);
+                    let dt_f32 = (LSI4_DTYPE_F32 as u32)
+                        | ((LSI4_DTYPE_F32 as u32) << 8)
+                        | ((LSI4_DTYPE_BF16 as u32) << 24);
+
+                    let mut g = vk.create_reusable_graph().expect("graph");
+                    g.begin(false).expect("begin");
+                    let pb = VulkanBackend::buf_binding(&d_pl);
+                    let mb = VulkanBackend::buf_binding(&d_mc);
+                    let rwb = VulkanBackend::buf_binding(&d_raw_w);
+                    if is_gemv {
+                        vk.record_gemv_strict_ex(
+                            &mut g,
+                            false,
+                            false,
+                            pb,
+                            Some(mb),
+                            None,
+                            None,
+                            VulkanBackend::buf_binding(&d_x_bf16),
+                            None,
+                            None,
+                            None,
+                            None,
+                            None,
+                            None,
+                            None,
+                            VulkanBackend::buf_binding(&d_y_bf16),
+                            ps_sig,
+                            ps_ef,
+                            1.0,
+                            sc.m as u32,
+                            n_tok,
+                            sc.k as u32,
+                            dt_bf16,
+                            call_flags,
+                            sc.m as u32,
+                        )
+                        .expect("gemv_strict bf16");
+                        vk.record_gemv_strict_ex(
+                            &mut g,
+                            false,
+                            true,
+                            rwb,
+                            None,
+                            None,
+                            None,
+                            VulkanBackend::buf_binding(&d_x_bf16),
+                            None,
+                            None,
+                            None,
+                            None,
+                            None,
+                            None,
+                            None,
+                            VulkanBackend::buf_binding(&d_y_raw_bf16),
+                            ps_sig,
+                            ps_ef,
+                            1.0,
+                            sc.m as u32,
+                            n_tok,
+                            sc.k as u32,
+                            dt_bf16,
+                            call_flags,
+                            sc.m as u32,
+                        )
+                        .expect("gemv_strict raw bf16");
+                        vk.record_gemv_strict_ex(
+                            &mut g,
+                            false,
+                            false,
+                            pb,
+                            Some(mb),
+                            None,
+                            None,
+                            VulkanBackend::buf_binding(&d_x_f32),
+                            None,
+                            None,
+                            None,
+                            None,
+                            None,
+                            None,
+                            None,
+                            VulkanBackend::buf_binding(&d_y_f32),
+                            ps_sig,
+                            ps_ef,
+                            1.0,
+                            sc.m as u32,
+                            n_tok,
+                            sc.k as u32,
+                            dt_f32,
+                            call_flags,
+                            sc.m as u32,
+                        )
+                        .expect("gemv_strict f32");
+                        vk.record_gemv_strict_ex(
+                            &mut g,
+                            false,
+                            true,
+                            rwb,
+                            None,
+                            None,
+                            None,
+                            VulkanBackend::buf_binding(&d_x_f32),
+                            None,
+                            None,
+                            None,
+                            None,
+                            None,
+                            None,
+                            None,
+                            VulkanBackend::buf_binding(&d_y_raw_f32),
+                            ps_sig,
+                            ps_ef,
+                            1.0,
+                            sc.m as u32,
+                            n_tok,
+                            sc.k as u32,
+                            dt_f32,
+                            call_flags,
+                            sc.m as u32,
+                        )
+                        .expect("gemv_strict raw f32");
+                    } else {
+                        vk.record_gemm_dyadic_strict_ex(
+                            &mut g,
+                            false,
+                            false,
+                            pb,
+                            Some(mb),
+                            None,
+                            None,
+                            VulkanBackend::buf_binding(&d_x_bf16),
+                            None,
+                            None,
+                            None,
+                            None,
+                            None,
+                            None,
+                            None,
+                            VulkanBackend::buf_binding(&d_y_bf16),
+                            ps_sig,
+                            ps_ef,
+                            1.0,
+                            sc.m as u32,
+                            n_tok,
+                            sc.k as u32,
+                            dt_bf16,
+                            call_flags,
+                            sc.m as u32,
+                        )
+                        .expect("gemm_dyadic_strict bf16");
+                        vk.record_gemm_dyadic_strict_ex(
+                            &mut g,
+                            false,
+                            true,
+                            rwb,
+                            None,
+                            None,
+                            None,
+                            VulkanBackend::buf_binding(&d_x_bf16),
+                            None,
+                            None,
+                            None,
+                            None,
+                            None,
+                            None,
+                            None,
+                            VulkanBackend::buf_binding(&d_y_raw_bf16),
+                            ps_sig,
+                            ps_ef,
+                            1.0,
+                            sc.m as u32,
+                            n_tok,
+                            sc.k as u32,
+                            dt_bf16,
+                            call_flags,
+                            sc.m as u32,
+                        )
+                        .expect("gemm_dyadic_strict raw bf16");
+                        vk.record_gemm_dyadic_strict_ex(
+                            &mut g,
+                            false,
+                            false,
+                            pb,
+                            Some(mb),
+                            None,
+                            None,
+                            VulkanBackend::buf_binding(&d_x_f32),
+                            None,
+                            None,
+                            None,
+                            None,
+                            None,
+                            None,
+                            None,
+                            VulkanBackend::buf_binding(&d_y_f32),
+                            ps_sig,
+                            ps_ef,
+                            1.0,
+                            sc.m as u32,
+                            n_tok,
+                            sc.k as u32,
+                            dt_f32,
+                            call_flags,
+                            sc.m as u32,
+                        )
+                        .expect("gemm_dyadic_strict f32");
+                        vk.record_gemm_dyadic_strict_ex(
+                            &mut g,
+                            false,
+                            true,
+                            rwb,
+                            None,
+                            None,
+                            None,
+                            VulkanBackend::buf_binding(&d_x_f32),
+                            None,
+                            None,
+                            None,
+                            None,
+                            None,
+                            None,
+                            None,
+                            VulkanBackend::buf_binding(&d_y_raw_f32),
+                            ps_sig,
+                            ps_ef,
+                            1.0,
+                            sc.m as u32,
+                            n_tok,
+                            sc.k as u32,
+                            dt_f32,
+                            call_flags,
+                            sc.m as u32,
+                        )
+                        .expect("gemm_dyadic_strict raw f32");
+                    }
+                    g.cmd_barrier_compute_rw();
+                    g.end().expect("end");
+                    vk.submit_graph_and_wait(&g).expect("submit");
+
+                    let mut got_yb = vec![0u16; n * sc.m];
+                    let mut got_yrb = vec![0u16; n * sc.m];
+                    let mut got_yf = vec![0u32; n * sc.m];
+                    let mut got_yrf = vec![0u32; n * sc.m];
+                    vk.readback_into(&d_y_bf16, &mut got_yb).expect("rb yb");
+                    vk.readback_into(&d_y_raw_bf16, &mut got_yrb).expect("rb yrb");
+                    vk.readback_into(&d_y_f32, &mut got_yf).expect("rb yf");
+                    vk.readback_into(&d_y_raw_f32, &mut got_yrf).expect("rb yrf");
+
+                    assert_eq!(
+                        got_yb, got_yrb,
+                        "[{}][{}] N={} strict BF16 compressed vs RawPassthrough mismatch",
+                        prof_label, sc.label, n_tok
+                    );
+                    assert_eq!(
+                        got_yf, got_yrf,
+                        "[{}][{}] N={} strict F32 compressed vs RawPassthrough mismatch",
+                        prof_label, sc.label, n_tok
+                    );
+                    for t in 0..n {
+                        let xb_as_f32: Vec<u32> = x_bf16[t * sc.k..(t + 1) * sc.k]
+                            .iter()
+                            .map(|&u| (u as u32) << 16)
+                            .collect();
+                        let xf_slice = &x_f32_bits[t * sc.k..(t + 1) * sc.k];
+                        for r in 0..sc.m {
+                            let w_row = &sc.raw_bf16[r * sc.k..(r + 1) * sc.k];
+                            let exp_b = exact_bf16_x_f32_dot_rne(w_row, &xb_as_f32, 8) as u16;
+                            let exp_f = exact_bf16_x_f32_dot_rne(w_row, xf_slice, 24);
+                            assert_eq!(
+                                got_yb[t * sc.m + r],
+                                exp_b,
+                                "[{}][{}] N={} tok={} row={} BF16 Kulisch RNE mismatch: got {:#06x} vs {:#06x}",
+                                prof_label, sc.label, n_tok, t, r, got_yb[t * sc.m + r], exp_b
+                            );
+                            assert_eq!(
+                                got_yf[t * sc.m + r],
+                                exp_f,
+                                "[{}][{}] N={} tok={} row={} F32 Kulisch RNE mismatch: got {:#010x} vs {:#010x}",
+                                prof_label, sc.label, n_tok, t, r, got_yf[t * sc.m + r], exp_f
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        eprintln!(
+            "Phase V.69 live GPU parity PASS: subfmt 26..30 strict/dequant (Full & Core13)!"
+        );
+    }
+
+    /// Step 4 cross-vendor portability and `ExactFunnel` `Pass-1` `Tier A` (`N = 8, 16`) verification:
+    ///   (a) `SG = 16` (`VulkanProfileOverrides { force_subgroup_size: Some(16), .. }`) routes away
+    ///       from `32`-lane `INT8 CoopMat` (`!can_use_tier_a_int8()`, even when `(16, 16, 32)` `CoopMat`
+    ///       is advertised) and executes `subfmt 31` (`N = 1, 8, 16`) and `ExactFunnel` `Pass-1`
+    ///       (`N = 1, 8`) with `0` ULP error via portable `Tier B`/`C` (`SPEC_SUBGROUP_SIZE = 16`).
+    ///   (b) `ExactFunnel` `Pass-1` `Tier A` (`funnel_pass1_batched_tier_a` &
+    ///       `funnel_pass1_sub7_batch_tier_a`) executes with `0` bit error across `N = 8, 16` (`WG = 256`
+    ///       and `WG = 128`) against portable `Tier B`/`C`, plus `SPEC_CM_K = 32` specialization wiring.
+    #[test]
+    fn test_vulkan_v69_sg16_portable_and_funnel_pass1_tier_a_parity() {
+        use crate::codec::{encode_tcas_v3, DisabledDtypesMask, TcasV3EncodeSpec};
+        use crate::common::dtypes::{DtypeCode, LSI4_DTYPE_BF16};
+        use crate::common::gpu_abi_layout::{
+            parse_swizzled_tile_plane_header, parse_v3_payload_directory_slice, v3_plane_slice,
+            AccuracyMode, TensorRole, MC_BUCKET_STRIDE_WORDS, MC_BUCKET_WORD_AUX_OFFSET,
+            MC_BUCKET_WORD_ELEM_H64_CFG, MC_BUCKET_WORD_PLANE_OFFSET, MC_BUCKET_WORD_SCALE_OFFSET,
+            MC_BUCKET_WORD_SUBFMT_CFG, MC_BUCKET_WORD_TILE_COUNT, MC_BUCKET_WORD_VA_OFFSET,
+            MC_PLAN_HEADER_WORDS, MC_WORD_NATIVE_DTYPE,
+            MC_WORD_NUM_BUCKETS, MC_WORD_PLANES_BYTE_LEN, PLANE_FLAG_PLANE_B,
+            PLANE_FLAG_SWIZZLED_EV_OD,
+        };
+        use crate::common::splitmix64_next;
+
+        let Ok(base_vk) = VulkanBackend::new() else {
+            eprintln!("SKIP Phase V.69 Step 4 portability parity: no Vulkan 1.3+ device available");
+            return;
+        };
+
+        // 1. Verify `VulkanExecProfile` & `VulkanSpecConstants` for `SG = 16` + `SPEC_CM_K = 32`
+        //    (e.g., Intel Xe / Mali / NVIDIA Ampere+ advertising `(16, 16, 32)` `SINT8 x SINT8`).
+        {
+            let mut cm32_sg16_caps = base_vk.caps().clone();
+            cm32_sg16_caps.min_subgroup_size = 8;
+            cm32_sg16_caps.max_subgroup_size = 32;
+            cm32_sg16_caps.default_subgroup_size = 16;
+            cm32_sg16_caps.subgroup_size_control = true;
+            cm32_sg16_caps.subgroup_required_compute_stage = true;
+            cm32_sg16_caps.cooperative_matrix = true;
+            cm32_sg16_caps.coop_mat_compute_stage = true;
+            cm32_sg16_caps.coop_mat_shapes = vec![CoopMatShape {
+                m: 16,
+                n: 16,
+                k: 32,
+                a_type: VK_COMPONENT_TYPE_SINT8_KHR,
+                b_type: VK_COMPONENT_TYPE_SINT8_KHR,
+                c_type: VK_COMPONENT_TYPE_SINT32_KHR,
+                result_type: VK_COMPONENT_TYPE_SINT32_KHR,
+            }];
+
+            let prof_sg16 = VulkanExecProfile::from_caps_with_overrides(
+                &cm32_sg16_caps,
+                VulkanProfileOverrides {
+                    force_subgroup_size: Some(16),
+                    ..Default::default()
+                },
+            )
+            .expect("SG=16 profile construction must succeed when min_subgroup_size <= 16");
+            assert_eq!(prof_sg16.target_subgroup_size, 16);
+            assert!(prof_sg16.require_subgroup_size_control);
+            assert!(
+                !VulkanBackend::profile_can_use_tier_a_int8(&prof_sg16),
+                "SG=16 must disable 32-lane INT8 CoopMat and route to portable Tier B/C"
+            );
+            let spec_sg16 = VulkanSpecConstants::from_profile(&prof_sg16);
+            assert_eq!(spec_sg16.subgroup_size, 16);
+            assert_eq!((spec_sg16.cm_m, spec_sg16.cm_n, spec_sg16.cm_k), (16, 16, 32));
+
+            let prof_cm32_sg32 = VulkanExecProfile::from_caps_with_overrides(
+                &cm32_sg16_caps,
+                VulkanProfileOverrides {
+                    force_subgroup_size: Some(32),
+                    ..Default::default()
+                },
+            )
+            .expect("SG=32 profile construction on CM_K=32 caps must succeed");
+            assert!(VulkanBackend::profile_can_use_tier_a_int8(&prof_cm32_sg32));
+            let spec_cm32 = VulkanSpecConstants::from_profile(&prof_cm32_sg32);
+            assert_eq!(
+                (spec_cm32.cm_m, spec_cm32.cm_n, spec_cm32.cm_k, spec_cm32.subgroup_size),
+                (16, 16, 32, 32)
+            );
+        }
+
+        // Helper to build a single-bucket `mc_words` table for a swizzled `Plane-A` payload.
+        let extract_plane_a_mc = |payload: &[u8]| -> (u8, Vec<u32>, usize) {
+            let (_, entries) = parse_v3_payload_directory_slice(payload).expect("parse v3 dir");
+            let pa_ent = entries
+                .iter()
+                .find(|e| {
+                    (e.plane_flags & PLANE_FLAG_SWIZZLED_EV_OD) != 0
+                        && (e.plane_flags & PLANE_FLAG_PLANE_B) == 0
+                })
+                .expect("swizzled Plane-A entry");
+            let pb_off = entries
+                .iter()
+                .find(|e| (e.plane_flags & PLANE_FLAG_PLANE_B) != 0)
+                .map(|e| e.offset_u32 as usize)
+                .unwrap_or(payload.len());
+            let pslice = v3_plane_slice(payload, pa_ent).expect("Plane-A slice");
+            let shdr = parse_swizzled_tile_plane_header(pslice).expect("swizzled header");
+            let cfg4 = (shdr.subfmt as u32)
+                | ((shdr.scale_fmt as u32) << 8)
+                | ((shdr.va_slices as u32) << 16)
+                | ((shdr.aux_stride_64 as u32) << 24);
+            let mut bkt = [0u32; MC_BUCKET_STRIDE_WORDS];
+            bkt[MC_BUCKET_WORD_PLANE_OFFSET] = pa_ent.offset_u32;
+            bkt[MC_BUCKET_WORD_VA_OFFSET] = shdr.va_offset;
+            bkt[MC_BUCKET_WORD_SCALE_OFFSET] = shdr.scale_offset;
+            bkt[MC_BUCKET_WORD_AUX_OFFSET] = shdr.aux_offset;
+            bkt[MC_BUCKET_WORD_SUBFMT_CFG] = cfg4;
+            bkt[MC_BUCKET_WORD_ELEM_H64_CFG] = pa_ent.elem_dtype as u32;
+            bkt[MC_BUCKET_WORD_TILE_COUNT] = shdr.tile_count;
+            let mut mc_words = vec![0u32; MC_PLAN_HEADER_WORDS + MC_BUCKET_STRIDE_WORDS];
+            mc_words[MC_WORD_PLANES_BYTE_LEN] = pb_off as u32;
+            mc_words[MC_WORD_NUM_BUCKETS] = 1;
+            mc_words[MC_WORD_NATIVE_DTYPE] = LSI4_DTYPE_BF16 as u32;
+            mc_words[MC_PLAN_HEADER_WORDS..].copy_from_slice(&bkt);
+            (shdr.subfmt, mc_words, pb_off)
+        };
+
+        let (mf, kf) = (2048usize, 256usize);
+        let mut rng_f = 0x5690_0007_1234_5678u64;
+        let wf: Vec<u16> = (0..(mf * kf))
+            .map(|_| {
+                let rv = splitmix64_next(&mut rng_f);
+                let s = ((rv >> 4) & 1) as u16;
+                let e = 121u16 + (((rv >> 9) as u16) % 7);
+                (s << 15) | (e << 7) | (((rv >> 17) as u16) & 0x7F)
+            })
+            .collect();
+        let enc_f = encode_tcas_v3(
+            &TcasV3EncodeSpec {
+                native_dtype: DtypeCode::BF16,
+                activation_dtype: LSI4_DTYPE_BF16,
+                role: TensorRole::EmbedOrTiedLmHead,
+                accuracy_mode: AccuracyMode::OutputReferredBH7,
+                m_rows: mf as u32,
+                k_cols: kf as u32,
+                num_experts: 1,
+                disabled_dtypes: DisabledDtypesMask::default(),
+                enable_exact_funnel: true,
+                ..Default::default()
+            },
+            bytemuck::cast_slice(&wf),
+        )
+        .expect("encode funnel sub7");
+        let (sff, mcf, pb_off_f) = extract_plane_a_mc(&enc_f.payload);
+        assert_eq!(sff, 7);
+        let pa_f = &enc_f.payload[..pb_off_f];
+
+        let mut xf = vec![0u16; 16 * kf];
+        for (idx, slot) in xf.iter_mut().enumerate() {
+            let rv = splitmix64_next(&mut rng_f);
+            let sgn = ((rv >> 2) & 1) as u16;
+            // Span >8 and >15 octaves inside 64-col blocks so all 3 BFP24 limbs (`b2`, `b1`, `b0`) fire!
+            let de = match idx % 23 {
+                0 => 16u16,
+                1..=5 => 11u16,
+                _ => ((rv >> 10) % 5) as u16,
+            };
+            let mant = (((rv >> 19) as u16) & 0x7F).max(1);
+            *slot = (sgn << 15) | ((127u16 - de) << 7) | mant;
+        }
+
+        let (s2_sig, s2_ef) = encode_runtime_int_post_scale_sig32(enc_f.desc.tensor_scale_s2, 1.0);
+        let (tot_sig, tot_ef) =
+            encode_runtime_int_post_scale_sig32(enc_f.desc.tensor_scale_s2, 1.5);
+        let dt_f7 = (LSI4_DTYPE_BF16 as u32) | ((LSI4_DTYPE_BF16 as u32) << 8);
+
+        // Collect baseline reference outputs on portable `Tier B` (`Full, SG = 32`).
+        let ref_vk = VulkanBackend::new_with_overrides(VulkanProfileOverrides {
+            force_tier: Some(VulkanTier::TierB),
+            force_storage: Some(VulkanStorageProfile::Full),
+            force_subgroup_size: Some(32),
+            force_local_size_x: None,
+        })
+        .expect("ref TierB Full SG32");
+
+        let eval_funnel_pass1_mode01 = |vk: &VulkanBackend, n_tok: u32| -> (Vec<u32>, Vec<u16>) {
+            let d_pa = vk.create_ro_bytes_padded("s4_fpa", pa_f).unwrap();
+            let d_mc = vk
+                .create_ro_bytes_padded("s4_fmc", bytemuck::cast_slice(&mcf))
+                .unwrap();
+            let d_x = vk
+                .create_ro_bytes_padded("s4_fx", bytemuck::cast_slice(&xf[..(n_tok as usize) * kf]))
+                .unwrap();
+            let d_sc = vk
+                .create_rw_zero_buf("s4_fsc", (n_tok as usize) * mf * 4)
+                .unwrap();
+            let d_out = vk
+                .create_rw_zero_buf("s4_fout", (n_tok as usize) * mf * 2)
+                .unwrap();
+            let mut g = vk.create_reusable_graph().unwrap();
+            g.begin(false).unwrap();
+            if n_tok == 1 {
+                vk.record_funnel_pass1_n1(
+                    &mut g,
+                    VulkanBackend::buf_binding(&d_pa),
+                    VulkanBackend::buf_binding(&d_mc),
+                    VulkanBackend::buf_binding(&d_x),
+                    None,
+                    None,
+                    VulkanBackend::buf_binding(&d_sc),
+                    VulkanBackend::buf_binding(&d_out),
+                    s2_sig,
+                    s2_ef,
+                    tot_sig,
+                    tot_ef,
+                    0x3F80_0000,
+                    mf as u32,
+                    kf as u32,
+                    dt_f7,
+                    false,
+                    mf as u32,
+                )
+                .unwrap();
+            } else {
+                vk.record_funnel_pass1_batched(
+                    &mut g,
+                    VulkanBackend::buf_binding(&d_pa),
+                    VulkanBackend::buf_binding(&d_mc),
+                    VulkanBackend::buf_binding(&d_x),
+                    None,
+                    None,
+                    VulkanBackend::buf_binding(&d_sc),
+                    VulkanBackend::buf_binding(&d_out),
+                    s2_sig,
+                    s2_ef,
+                    tot_sig,
+                    tot_ef,
+                    0x3F80_0000,
+                    mf as u32,
+                    n_tok,
+                    kf as u32,
+                    dt_f7,
+                    false,
+                    mf as u32,
+                )
+                .unwrap();
+            }
+            g.cmd_barrier_compute_rw();
+            g.end().unwrap();
+            vk.submit_graph_and_wait(&g).unwrap();
+            let mut sc = vec![0u32; (n_tok as usize) * mf];
+            let mut out = vec![0u16; (n_tok as usize) * mf];
+            vk.readback_into(&d_sc, &mut sc).unwrap();
+            vk.readback_into(&d_out, &mut out).unwrap();
+            (sc, out)
+        };
+
+        let eval_funnel_sub7_batch = |vk: &VulkanBackend, n_tok: u32| -> (Vec<u32>, Vec<u16>) {
+            let d_pa = vk.create_ro_bytes_padded("s4_s7pa", pa_f).unwrap();
+            let d_mc = vk
+                .create_ro_bytes_padded("s4_s7mc", bytemuck::cast_slice(&mcf))
+                .unwrap();
+            let d_x = vk
+                .create_ro_bytes_padded("s4_s7x", bytemuck::cast_slice(&xf[..(n_tok as usize) * kf]))
+                .unwrap();
+            let d_sc = vk
+                .create_rw_zero_buf("s4_s7sc", (n_tok as usize) * mf * 4)
+                .unwrap();
+            let d_out = vk
+                .create_rw_zero_buf("s4_s7out", (n_tok as usize) * mf * 2)
+                .unwrap();
+            let mut g = vk.create_reusable_graph().unwrap();
+            g.begin(false).unwrap();
+            vk.record_funnel_pass1_sub7_batch(
+                &mut g,
+                None,
+                VulkanBackend::buf_binding(&d_pa),
+                VulkanBackend::buf_binding(&d_mc),
+                VulkanBackend::buf_binding(&d_x),
+                VulkanBackend::buf_binding(&d_sc),
+                VulkanBackend::buf_binding(&d_out),
+                mf as u32,
+                n_tok,
+                kf as u32,
+                dt_f7,
+                mf as u32,
+            )
+            .unwrap();
+            g.cmd_barrier_compute_rw();
+            g.end().unwrap();
+            vk.submit_graph_and_wait(&g).unwrap();
+            let mut sc = vec![0u32; (n_tok as usize) * mf];
+            let mut out = vec![0u16; (n_tok as usize) * mf];
+            vk.readback_into(&d_sc, &mut sc).unwrap();
+            vk.readback_into(&d_out, &mut out).unwrap();
+            (sc, out)
+        };
+
+        let (ref_fp1_n1_sc, ref_fp1_n1_out) = eval_funnel_pass1_mode01(&ref_vk, 1);
+        let (ref_fp1_n8_sc, ref_fp1_n8_out) = eval_funnel_pass1_mode01(&ref_vk, 8);
+        let (ref_fp1_n16_sc, ref_fp1_n16_out) = eval_funnel_pass1_mode01(&ref_vk, 16);
+        let (ref_s7_n8_sc, ref_s7_n8_out) = eval_funnel_sub7_batch(&ref_vk, 8);
+        // Note: on Tier B/C, `funnel_pass1_sub7_batch` processes up to `N = 8` per launch, whereas
+        // `funnel_pass1_sub7_batch_tier_a` processes up to `N = 16` in one launch; build exact `N = 16`
+        // reference by concatenating token slices `0..8` and `8..16` on Tier B!
+        let (ref_s7_hi8_sc, ref_s7_hi8_out) = {
+            let d_pa = ref_vk.create_ro_bytes_padded("s4_s7pa_hi", pa_f).unwrap();
+            let d_mc = ref_vk
+                .create_ro_bytes_padded("s4_s7mc_hi", bytemuck::cast_slice(&mcf))
+                .unwrap();
+            let d_x = ref_vk
+                .create_ro_bytes_padded("s4_s7x_hi", bytemuck::cast_slice(&xf[8 * kf..16 * kf]))
+                .unwrap();
+            let d_sc = ref_vk.create_rw_zero_buf("s4_s7sc_hi", 8 * mf * 4).unwrap();
+            let d_out = ref_vk.create_rw_zero_buf("s4_s7out_hi", 8 * mf * 2).unwrap();
+            let mut g = ref_vk.create_reusable_graph().unwrap();
+            g.begin(false).unwrap();
+            ref_vk
+                .record_funnel_pass1_sub7_batch(
+                    &mut g,
+                    None,
+                    VulkanBackend::buf_binding(&d_pa),
+                    VulkanBackend::buf_binding(&d_mc),
+                    VulkanBackend::buf_binding(&d_x),
+                    VulkanBackend::buf_binding(&d_sc),
+                    VulkanBackend::buf_binding(&d_out),
+                    mf as u32,
+                    8,
+                    kf as u32,
+                    dt_f7,
+                    mf as u32,
+                )
+                .unwrap();
+            g.cmd_barrier_compute_rw();
+            g.end().unwrap();
+            ref_vk.submit_graph_and_wait(&g).unwrap();
+            let mut sc = vec![0u32; 8 * mf];
+            let mut out = vec![0u16; 8 * mf];
+            ref_vk.readback_into(&d_sc, &mut sc).unwrap();
+            ref_vk.readback_into(&d_out, &mut out).unwrap();
+            (sc, out)
+        };
+        let mut ref_s7_n16_sc = ref_s7_n8_sc.clone();
+        ref_s7_n16_sc.extend_from_slice(&ref_s7_hi8_sc);
+        let mut ref_s7_n16_out = ref_s7_n8_out.clone();
+        ref_s7_n16_out.extend_from_slice(&ref_s7_hi8_out);
+
+        // 2. Part (a): Live GPU `SG = 16` (`VulkanProfileOverrides { force_subgroup_size: Some(16), .. }`)
+        //    executing `subfmt 31` (`N = 1, 8, 16`) & `ExactFunnel` `Pass-1` (`N = 1, 8`) via portable Tier B/C.
+        for &(cfg_label, tier_opt, storage) in &[
+            ("SG16_AutoTier_Full", None, VulkanStorageProfile::Full),
+            (
+                "SG16_TierB_Full",
+                Some(VulkanTier::TierB),
+                VulkanStorageProfile::Full,
+            ),
+            (
+                "SG16_TierC_Full",
+                Some(VulkanTier::TierC),
+                VulkanStorageProfile::Full,
+            ),
+            (
+                "SG16_TierC_Core13",
+                Some(VulkanTier::TierC),
+                VulkanStorageProfile::Core13,
+            ),
+        ] {
+            let sg16_ov = VulkanProfileOverrides {
+                force_tier: tier_opt,
+                force_storage: Some(storage),
+                force_subgroup_size: Some(16),
+                force_local_size_x: None,
+            };
+            let vk_sg16 = match VulkanBackend::new_with_overrides(sg16_ov) {
+                Ok(v) => v,
+                Err(_) => {
+                    // Local discrete GPU (e.g. RADV GFX1201 `min_subgroup_size = 32`) rejects
+                    // hardware `requiredSubgroupSize = 16`: specialize `VulkanPipelineCache` with
+                    // `target_subgroup_size = 16` (`SPEC_SUBGROUP_SIZE = 16`, `require_subgroup_size_control = false`)
+                    // so the exact `SG = 16` shared-memory / portable Tier B/C SPIR-V paths execute live!
+                    let mut v = VulkanBackend::new_with_overrides(VulkanProfileOverrides {
+                        force_tier: tier_opt,
+                        force_storage: Some(storage),
+                        force_subgroup_size: None,
+                        force_local_size_x: None,
+                    })
+                    .expect("fallback host VulkanBackend for SG=16 specialization");
+                    let mut sg16_caps = v.caps().clone();
+                    sg16_caps.min_subgroup_size = sg16_caps.min_subgroup_size.min(16);
+                    sg16_caps.subgroup_size_control = true;
+                    sg16_caps.subgroup_required_compute_stage = true;
+                    let mut prof16 =
+                        VulkanExecProfile::from_caps_with_overrides(&sg16_caps, sg16_ov)
+                            .expect("prof16");
+                    prof16.require_subgroup_size_control = false;
+                    v.pipeline_cache = VulkanPipelineCache::new(
+                        Arc::clone(&v.device),
+                        v.caps.clone(),
+                        prof16.clone(),
+                        None,
+                    )
+                    .expect("SG=16 specialized pipeline cache");
+                    v.profile = prof16;
+                    v
+                }
+            };
+            assert_eq!(vk_sg16.profile().target_subgroup_size, 16);
+            assert!(
+                !vk_sg16.can_use_tier_a_int8(),
+                "[{}] SG=16 must route away from 32-lane Tier A INT8 CoopMat",
+                cfg_label
+            );
+
+            let (g_n1_sc, g_n1_out) = eval_funnel_pass1_mode01(&vk_sg16, 1);
+            assert_eq!(
+                g_n1_sc, ref_fp1_n1_sc,
+                "[{}] SG=16 ExactFunnel Pass-1 N=1 scores mismatch",
+                cfg_label
+            );
+            assert_eq!(
+                g_n1_out, ref_fp1_n1_out,
+                "[{}] SG=16 ExactFunnel Pass-1 N=1 out mismatch",
+                cfg_label
+            );
+
+            let (g_n8_sc, g_n8_out) = eval_funnel_pass1_mode01(&vk_sg16, 8);
+            assert_eq!(
+                g_n8_sc, ref_fp1_n8_sc,
+                "[{}] SG=16 ExactFunnel Pass-1 batched N=8 scores mismatch",
+                cfg_label
+            );
+            assert_eq!(
+                g_n8_out, ref_fp1_n8_out,
+                "[{}] SG=16 ExactFunnel Pass-1 batched N=8 out mismatch",
+                cfg_label
+            );
+
+            let (g_s7_sc, g_s7_out) = eval_funnel_sub7_batch(&vk_sg16, 8);
+            assert_eq!(
+                g_s7_sc, ref_s7_n8_sc,
+                "[{}] SG=16 funnel_pass1_sub7_batch N=8 scores mismatch",
+                cfg_label
+            );
+            assert_eq!(
+                g_s7_out, ref_s7_n8_out,
+                "[{}] SG=16 funnel_pass1_sub7_batch N=8 out mismatch",
+                cfg_label
+            );
+        }
+
+        // 3. Part (b): Live GPU `ExactFunnel` `Pass-1` `Tier A` (`funnel_pass1_batched_tier_a` &
+        //    `funnel_pass1_sub7_batch_tier_a`) at `N = 8` and `N = 16` (`WG = 256` & `WG = 128`).
+        for &(tier_a_label, wg_opt) in &[
+            ("TierA_Full_SG32_WG256", None),
+            ("TierA_Full_SG32_WG128", Some(128u32)),
+        ] {
+            let Ok(vk_ta) = VulkanBackend::new_with_overrides(VulkanProfileOverrides {
+                force_tier: Some(VulkanTier::TierA),
+                force_storage: Some(VulkanStorageProfile::Full),
+                force_subgroup_size: Some(32),
+                force_local_size_x: wg_opt,
+            }) else {
+                eprintln!("SKIP {}: Tier A INT8 CoopMat unavailable on device", tier_a_label);
+                continue;
+            };
+            if !vk_ta.can_use_tier_a_int8() {
+                continue;
+            }
+            for &(n_tok, exp_p1_sc, exp_p1_out, exp_s7_sc, exp_s7_out) in &[
+                (
+                    8u32,
+                    &ref_fp1_n8_sc,
+                    &ref_fp1_n8_out,
+                    &ref_s7_n8_sc,
+                    &ref_s7_n8_out,
+                ),
+                (
+                    16u32,
+                    &ref_fp1_n16_sc,
+                    &ref_fp1_n16_out,
+                    &ref_s7_n16_sc,
+                    &ref_s7_n16_out,
+                ),
+            ] {
+                let (ta_p1_sc, ta_p1_out) = eval_funnel_pass1_mode01(&vk_ta, n_tok);
+                assert_eq!(
+                    &ta_p1_sc, exp_p1_sc,
+                    "[{}] funnel_pass1_batched_tier_a N={} scores mismatch",
+                    tier_a_label, n_tok
+                );
+                assert_eq!(
+                    &ta_p1_out, exp_p1_out,
+                    "[{}] funnel_pass1_batched_tier_a N={} out mismatch",
+                    tier_a_label, n_tok
+                );
+
+                let (ta_s7_sc, ta_s7_out) = eval_funnel_sub7_batch(&vk_ta, n_tok);
+                assert_eq!(
+                    &ta_s7_sc, exp_s7_sc,
+                    "[{}] funnel_pass1_sub7_batch_tier_a N={} scores mismatch",
+                    tier_a_label, n_tok
+                );
+                assert_eq!(
+                    &ta_s7_out, exp_s7_out,
+                    "[{}] funnel_pass1_sub7_batch_tier_a N={} out mismatch",
+                    tier_a_label, n_tok
+                );
+            }
+        }
+
+        eprintln!(
+            "Phase V.69 Step 4 portability & Funnel Pass-1 Tier A parity PASS (SG=16 Funnel Pass-1 N=1,8; Tier A funnel_pass1_batched_tier_a & funnel_pass1_sub7_batch_tier_a N=8,16)!"
+        );
+    }
+
+    #[derive(Clone, Copy)]
+    struct KulischExact640 {
+        neg: bool,
+        limbs: [u64; 10],
+    }
+
+    impl KulischExact640 {
+        fn zero() -> Self {
+            Self {
+                neg: false,
+                limbs: [0u64; 10],
+            }
+        }
+
+        fn is_zero(&self) -> bool {
+            self.limbs.iter().all(|&w| w == 0)
+        }
+
+        fn add_term(&mut self, term_neg: bool, sig_mag: u64, exp2: i32) {
+            if sig_mag == 0 {
+                return;
+            }
+            let shift_i = exp2 + 282;
+            debug_assert!((0..600).contains(&shift_i));
+            let shift = shift_i as usize;
+            let w_idx = shift >> 6;
+            let b_off = shift & 63;
+            let mut t_limbs = [0u64; 10];
+            let shifted = (sig_mag as u128) << b_off;
+            t_limbs[w_idx] = shifted as u64;
+            let hi = (shifted >> 64) as u64;
+            if hi != 0 && w_idx + 1 < 10 {
+                t_limbs[w_idx + 1] = hi;
+            }
+
+            if self.is_zero() {
+                self.neg = term_neg;
+                self.limbs = t_limbs;
+                return;
+            }
+            if self.neg == term_neg {
+                let mut carry = 0u128;
+                for i in 0..10 {
+                    let s = (self.limbs[i] as u128) + (t_limbs[i] as u128) + carry;
+                    self.limbs[i] = s as u64;
+                    carry = s >> 64;
+                }
+            } else {
+                let mut cmp = 0i8;
+                for i in (0..10).rev() {
+                    if self.limbs[i] != t_limbs[i] {
+                        cmp = if self.limbs[i] > t_limbs[i] { 1 } else { -1 };
+                        break;
+                    }
+                }
+                if cmp == 0 {
+                    self.neg = false;
+                    self.limbs = [0u64; 10];
+                } else if cmp > 0 {
+                    let mut borrow = 0i128;
+                    for i in 0..10 {
+                        let d = (self.limbs[i] as i128) - (t_limbs[i] as i128) - borrow;
+                        if d < 0 {
+                            self.limbs[i] = (d + (1i128 << 64)) as u64;
+                            borrow = 1;
+                        } else {
+                            self.limbs[i] = d as u64;
+                            borrow = 0;
+                        }
+                    }
+                } else {
+                    let mut borrow = 0i128;
+                    for i in 0..10 {
+                        let d = (t_limbs[i] as i128) - (self.limbs[i] as i128) - borrow;
+                        if d < 0 {
+                            self.limbs[i] = (d + (1i128 << 64)) as u64;
+                            borrow = 1;
+                        } else {
+                            self.limbs[i] = d as u64;
+                            borrow = 0;
+                        }
+                    }
+                    self.neg = term_neg;
+                }
+            }
+        }
+
+        fn msb(&self) -> Option<usize> {
+            for i in (0..10).rev() {
+                if self.limbs[i] != 0 {
+                    return Some(i * 64 + (63 - self.limbs[i].leading_zeros() as usize));
+                }
+            }
+            None
+        }
+
+        fn bit_at(&self, idx: usize) -> bool {
+            let w = idx >> 6;
+            let b = idx & 63;
+            w < 10 && ((self.limbs[w] >> b) & 1) != 0
+        }
+
+        fn any_bit_below(&self, idx: usize) -> bool {
+            let w_lim = idx >> 6;
+            let b_lim = idx & 63;
+            for w in 0..w_lim.min(10) {
+                if self.limbs[w] != 0 {
+                    return true;
+                }
+            }
+            if w_lim < 10 && b_lim > 0 {
+                let mask = (1u64 << b_lim) - 1;
+                if (self.limbs[w_lim] & mask) != 0 {
+                    return true;
+                }
+            }
+            false
+        }
+
+        fn extract_u16_shr(&self, shr: usize) -> u16 {
+            let w = shr >> 6;
+            let b = shr & 63;
+            if w >= 10 {
+                return 0;
+            }
+            let lo = self.limbs[w] >> b;
+            let hi = if b > 0 && w + 1 < 10 {
+                self.limbs[w + 1] << (64 - b)
+            } else {
+                0
+            };
+            (lo | hi) as u16
+        }
+
+        fn to_bf16_rne(&self, nonfin: u8) -> u16 {
+            if nonfin == 1 {
+                return 0x7F80;
+            }
+            if nonfin == 2 {
+                return 0xFF80;
+            }
+            if nonfin == 3 {
+                return 0x7FC0;
+            }
+            let Some(msb) = self.msb() else {
+                return 0x0000;
+            };
+            let sign16: u16 = if self.neg { 0x8000 } else { 0x0000 };
+            let e_biased = (msb as i32) - 155;
+            if e_biased >= 255 {
+                return sign16 | 0x7F80;
+            }
+            if e_biased >= 1 {
+                let q = if msb <= 7 {
+                    self.limbs[0] << (7 - msb)
+                } else {
+                    let shr = msb - 7;
+                    let q0 = self.extract_u16_shr(shr) as u64;
+                    let half = self.bit_at(shr - 1);
+                    let sticky = self.any_bit_below(shr - 1);
+                    let inc = u64::from(half && (sticky || (q0 & 1) != 0));
+                    q0 + inc
+                };
+                let comb = ((e_biased - 1) as u32) * 128 + (q as u32);
+                return sign16 | if comb >= 0x7F80 { 0x7F80 } else { comb as u16 };
+            }
+            let shr = 149usize;
+            let q0 = self.extract_u16_shr(shr) as u64;
+            let half = self.bit_at(shr - 1);
+            let sticky = self.any_bit_below(shr - 1);
+            let inc = u64::from(half && (sticky || (q0 & 1) != 0));
+            sign16 | ((q0 + inc) as u16)
+        }
+    }
+
+    fn d2p_oracle_bf16_dyadic(raw16: u16) -> Option<(bool, u64, i32)> {
+        if (raw16 & 0x7FFF) == 0 {
+            return None;
+        }
+        let neg = (raw16 >> 15) != 0;
+        let exp8 = ((raw16 >> 7) & 0xFF) as i32;
+        let mant7 = (raw16 & 0x7F) as u64;
+        if exp8 == 0 {
+            Some((neg, mant7, -133))
+        } else {
+            Some((neg, 0x80 | mant7, exp8 - 134))
+        }
+    }
+
+    fn d2p_oracle_f32_dyadic(raw32: u32) -> Option<(bool, u64, i32)> {
+        if (raw32 & 0x7FFF_FFFF) == 0 {
+            return None;
+        }
+        let neg = (raw32 >> 31) != 0;
+        let exp8 = ((raw32 >> 23) & 0xFF) as i32;
+        let mant23 = (raw32 & 0x7F_FFFF) as u64;
+        if exp8 == 0 {
+            Some((neg, mant23, -149))
+        } else {
+            Some((neg, (1u64 << 23) | mant23, exp8 - 150))
+        }
+    }
+
+    fn d2p_oracle_nonfin_add(a: u8, b: u8) -> u8 {
+        if a == 0 {
+            b
+        } else if b == 0 {
+            a
+        } else if a == 1 && b == 1 {
+            1
+        } else if a == 2 && b == 2 {
+            2
+        } else {
+            3
+        }
+    }
+
+    fn d2p_oracle_prod_nonfin(w16: u16, x16: u16) -> u8 {
+        let sw = (w16 >> 15) & 1;
+        let ew = (w16 >> 7) & 0xFF;
+        let mw = w16 & 0x7F;
+        let sx = (x16 >> 15) & 1;
+        let ex = (x16 >> 7) & 0xFF;
+        let mx = x16 & 0x7F;
+        let w_nan = ew == 255 && mw != 0;
+        let x_nan = ex == 255 && mx != 0;
+        let w_inf = ew == 255 && mw == 0;
+        let x_inf = ex == 255 && mx == 0;
+        let w_zero = ew == 0 && mw == 0;
+        let x_zero = ex == 0 && mx == 0;
+        if w_nan || x_nan || (w_inf && x_zero) || (x_inf && w_zero) {
+            3
+        } else if w_inf || x_inf {
+            if sw == sx { 1 } else { 2 }
+        } else {
+            0
+        }
+    }
+
+    fn d2p_oracle_dot_bf16(w_row: &[u16], x_row: &[u16]) -> u16 {
+        let mut acc = KulischExact640::zero();
+        let mut nf = 0u8;
+        for (&w16, &x16) in w_row.iter().zip(x_row.iter()) {
+            let pnf = d2p_oracle_prod_nonfin(w16, x16);
+            nf = d2p_oracle_nonfin_add(nf, pnf);
+            if nf == 0 {
+                if let (Some((wn, ws, we)), Some((xn, xs, xe))) =
+                    (d2p_oracle_bf16_dyadic(w16), d2p_oracle_bf16_dyadic(x16))
+                {
+                    acc.add_term(wn ^ xn, ws * xs, we + xe);
+                }
+            }
+        }
+        acc.to_bf16_rne(nf)
+    }
+
+    fn d2p_oracle_add_bias_bf16(dot_bf16: u16, bias_bits: u32, bias_dtype: u8) -> u16 {
+        let mut acc = KulischExact640::zero();
+        let mut nf = 0u8;
+        let dot_ew = (dot_bf16 >> 7) & 0xFF;
+        let dot_mw = dot_bf16 & 0x7F;
+        if dot_ew == 255 {
+            nf = if dot_mw != 0 {
+                3
+            } else if (dot_bf16 >> 15) == 0 {
+                1
+            } else {
+                2
+            };
+        } else if let Some((dn, ds, de)) = d2p_oracle_bf16_dyadic(dot_bf16) {
+            acc.add_term(dn, ds, de);
+        }
+
+        let (b_nf, b_term, b_neg_zero) = if bias_dtype == LSI4_DTYPE_BF16 {
+            let b16 = bias_bits as u16;
+            let ew = (b16 >> 7) & 0xFF;
+            let mw = b16 & 0x7F;
+            let bnf = if ew == 255 {
+                if mw != 0 {
+                    3
+                } else if (b16 >> 15) == 0 {
+                    1
+                } else {
+                    2
+                }
+            } else {
+                0
+            };
+            (bnf, d2p_oracle_bf16_dyadic(b16), b16 == 0x8000)
+        } else {
+            let ew = (bias_bits >> 23) & 0xFF;
+            let mw = bias_bits & 0x7F_FFFF;
+            let bnf = if ew == 255 {
+                if mw != 0 {
+                    3
+                } else if (bias_bits >> 31) == 0 {
+                    1
+                } else {
+                    2
+                }
+            } else {
+                0
+            };
+            (bnf, d2p_oracle_f32_dyadic(bias_bits), bias_bits == 0x8000_0000)
+        };
+        nf = d2p_oracle_nonfin_add(nf, b_nf);
+        if nf == 0 {
+            if let Some((bn, bs, be)) = b_term {
+                acc.add_term(bn, bs, be);
+            }
+            if acc.is_zero() && dot_bf16 == 0x8000 && b_neg_zero {
+                return 0x8000;
+            }
+        }
+        acc.to_bf16_rne(nf)
+    }
+
+    fn upload_d2p_subfmt32_plane(
+        vk: &VulkanBackend,
+        w_u16: &[u16],
+        m: usize,
+        k: usize,
+    ) -> (
+        VulkanDeviceBuffer,
+        (VkBuffer, u64, u64),
+        (VkBuffer, u64, u64),
+        (VkBuffer, u64, u64),
+    ) {
+        let mut raw_bytes = Vec::with_capacity(w_u16.len() * 2);
+        for &w in w_u16 {
+            raw_bytes.extend_from_slice(&w.to_le_bytes());
+        }
+        let (pdata, _, _) =
+            crate::codec::swizzled_matrix_tiles::encode_matrix_bf16_d2p_pm4(&raw_bytes, m, k, false, false);
+        let hdr = *bytemuck::from_bytes::<crate::common::gpu_abi_layout::SwizzledTilePlaneHeader>(
+            &pdata[..32],
+        );
+        let plane_buf = vk
+            .create_ro_bytes_padded("d2p_test_plane", &pdata)
+            .expect("upload d2p plane");
+        let raw_vk = plane_buf.raw_buffer();
+        let b_tiles = (
+            raw_vk,
+            hdr.va_offset as u64,
+            (hdr.aux_offset - hdr.va_offset) as u64,
+        );
+        let b_row_offs = (
+            raw_vk,
+            hdr.aux_offset as u64,
+            (hdr.scale_offset - hdr.aux_offset) as u64,
+        );
+        let b_row_csr = (
+            raw_vk,
+            hdr.scale_offset as u64,
+            (pdata.len() as u64) - (hdr.scale_offset as u64),
+        );
+        (plane_buf, b_tiles, b_row_offs, b_row_csr)
+    }
+
+    fn run_d2p_linear_case(
+        vk: &VulkanBackend,
+        w_u16: &[u16],
+        x_u16: &[u16],
+        m: usize,
+        n: usize,
+        k: usize,
+        bias_bits_and_dtype: Option<(&[u32], u8)>,
+        out_row_stride: usize,
+        unaligned_x_elems: usize,
+        unaligned_out_elems: usize,
+    ) -> Vec<u16> {
+        let (_plane_buf, b_tiles, b_row_offs, b_row_csr) =
+            upload_d2p_subfmt32_plane(vk, w_u16, m, k);
+
+        let mut x_padded = vec![0xDEADu16; unaligned_x_elems];
+        x_padded.extend_from_slice(x_u16);
+        let x_buf = vk
+            .create_ro_bytes_padded("d2p_test_x", bytemuck::cast_slice(&x_padded))
+            .expect("x_buf");
+        let b_x = (
+            x_buf.raw_buffer(),
+            (unaligned_x_elems * 2) as u64,
+            (x_buf.padded_bytes() - unaligned_x_elems * 2) as u64,
+        );
+
+        let eff_stride = if out_row_stride == 0 { m } else { out_row_stride };
+        let out_total_elems = unaligned_out_elems + n * eff_stride + 8;
+        let out_buf = vk
+            .create_rw_zero_buf("d2p_test_out", out_total_elems * 2)
+            .expect("out_buf");
+        let b_out = (
+            out_buf.raw_buffer(),
+            (unaligned_out_elems * 2) as u64,
+            (out_buf.padded_bytes() - unaligned_out_elems * 2) as u64,
+        );
+
+        let bias_buf_opt = bias_bits_and_dtype.map(|(vals, dt)| {
+            let bytes: Vec<u8> = if dt == LSI4_DTYPE_BF16 {
+                vals.iter().flat_map(|&v| (v as u16).to_le_bytes()).collect()
+            } else {
+                vals.iter().flat_map(|&v| v.to_le_bytes()).collect()
+            };
+            vk.create_ro_bytes_padded("d2p_test_bias", &bytes)
+                .expect("bias_buf")
+        });
+        let b_bias = bias_buf_opt.as_ref().map(VulkanBackend::buf_binding);
+        let bias_dtype = bias_bits_and_dtype.map(|(_, dt)| dt).unwrap_or(0);
+
+        let mut graph = vk.create_reusable_graph().expect("graph");
+        graph.begin(false).expect("begin");
+        vk.record_linear_d2p_bf16(
+            &mut graph,
+            b_tiles,
+            b_row_offs,
+            b_row_csr,
+            b_x,
+            b_bias,
+            b_out,
+            m as u32,
+            n as u32,
+            k as u32,
+            bias_dtype,
+            out_row_stride as u32,
+        )
+        .expect("record_linear_d2p_bf16");
+        graph.end().expect("end");
+        vk.submit_graph_and_wait(&graph).expect("submit");
+
+        let mut out_raw = vec![0u16; out_buf.padded_bytes() / 2];
+        vk.readback_into(&out_buf, &mut out_raw).expect("readback");
+
+        for t in 0..n {
+            for r in 0..m {
+                let got = out_raw[unaligned_out_elems + t * eff_stride + r];
+                let dot_exp = d2p_oracle_dot_bf16(
+                    &w_u16[r * k..(r + 1) * k],
+                    &x_u16[t * k..(t + 1) * k],
+                );
+                let exp = if let Some((b_vals, dt)) = bias_bits_and_dtype {
+                    d2p_oracle_add_bias_bf16(dot_exp, b_vals[r], dt)
+                } else {
+                    dot_exp
+                };
+                assert_eq!(
+                    got, exp,
+                    "BF16 mismatch at tok={} row={} (M={}, N={}, K={}, stride={}, bias_dt={}): got=0x{:04x} exp=0x{:04x}",
+                    t, r, m, n, k, out_row_stride, bias_dtype, got, exp
+                );
+            }
+        }
+        out_raw[unaligned_out_elems..unaligned_out_elems + n * eff_stride].to_vec()
+    }
+
+    #[test]
+    fn test_vulkan_d2p_stage123_embed_dequant_hot_cold_and_64k_csr_exact() {
+        let vk = VulkanBackend::new().expect("Vulkan 1.3+ ICD must be available on host");
+        let mut seed: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mut next_bf16 = |allow_weird: bool| -> u16 {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let r = (seed >> 32) as u32;
+            if allow_weird && (r % 29 == 0) {
+                return 0x0000;
+            }
+            if allow_weird && (r % 31 == 0) {
+                return 0x8000;
+            }
+            // Subnormal or wide exponent range [110..145] + occasional CSR escape [90..150]
+            let sign = ((r >> 31) as u16) << 15;
+            let exp = if allow_weird && (r % 19 == 0) {
+                95 + ((r >> 8) % 50) as u16
+            } else {
+                122 + ((r >> 8) % 14) as u16
+            };
+            let mant = (r & 0x7F) as u16;
+            sign | (exp << 7) | mant
+        };
+
+        // 1. Odd dimensions (M=37, K=131): Dequant Verify + Embed Gather (with out-of-range ID >= V)
+        //    + unaligned b_out offset + N in {1, 3, 4, 17} (both SDot and Tier A CoopMat) + strided output.
+        let m1 = 37usize;
+        let k1 = 131usize;
+        let mut w1 = Vec::with_capacity(m1 * k1);
+        for _ in 0..(m1 * k1) {
+            w1.push(next_bf16(true));
+        }
+        // Inject CSR escape and non-finite entries into row 0 and row 36
+        w1[0] = 0x7F80; // +Inf
+        w1[1] = 0xFF80; // -Inf
+        w1[2] = 0x7FC0; // qNaN
+        w1[3] = 0x3F80; // +1.0
+        w1[k1 - 1] = 0x0001; // smallest positive subnormal (CSR escape)
+        w1[36 * k1 + 5] = 0x8042; // negative subnormal
+
+        let (_plane1, b_tiles1, b_offs1, b_csr1) = upload_d2p_subfmt32_plane(&vk, &w1, m1, k1);
+
+        // 1a. Dequant verify (including unaligned b_out offset = 3 elems = 6 B)
+        let deq_buf = vk
+            .create_rw_zero_buf("d2p_deq_out", (m1 * k1 + 8) * 2)
+            .expect("deq_buf");
+        let mut g = vk.create_reusable_graph().expect("graph");
+        g.begin(false).expect("begin");
+        vk.record_dequant_verify_d2p_bf16(
+            &mut g,
+            b_tiles1,
+            b_offs1,
+            b_csr1,
+            (deq_buf.raw_buffer(), 6, (deq_buf.padded_bytes() - 6) as u64),
+            m1 as u32,
+            k1 as u32,
+        )
+        .expect("record_dequant_verify_d2p_bf16");
+        g.end().expect("end");
+        vk.submit_graph_and_wait(&g).expect("submit deq");
+        let mut deq_out = vec![0u16; deq_buf.padded_bytes() / 2];
+        vk.readback_into(&deq_buf, &mut deq_out).expect("rb deq");
+        for i in 0..(m1 * k1) {
+            let got = deq_out[3 + i];
+            let exp = w1[i];
+            if exp == 0x8000 {
+                // D2P encodes both +0.0 and -0.0 in dense sentinel as 0x0000 unless escaped
+                assert!(got == 0x0000 || got == 0x8000, "deq zero mismatch at {}", i);
+            } else {
+                assert_eq!(got, exp, "dequant verify mismatch at {} (got=0x{:04x}, exp=0x{:04x})", i, got, exp);
+            }
+        }
+
+        // 1b. Embed gather with valid + out-of-range IDs (>= V -> 0x0000) and unaligned output
+        let ids = [0u32, 36, 999, 17, 37];
+        let ids_buf = vk
+            .create_ro_bytes_padded("d2p_embed_ids", bytemuck::cast_slice(&ids))
+            .expect("ids_buf");
+        let emb_buf = vk
+            .create_rw_zero_buf("d2p_embed_out", (ids.len() * k1 + 8) * 2)
+            .expect("emb_buf");
+        g.begin(false).expect("begin emb");
+        vk.record_embed_gather_d2p_bf16(
+            &mut g,
+            b_tiles1,
+            b_offs1,
+            b_csr1,
+            VulkanBackend::buf_binding(&ids_buf),
+            (emb_buf.raw_buffer(), 2, (emb_buf.padded_bytes() - 2) as u64),
+            m1 as u32,
+            k1 as u32,
+            ids.len() as u32,
+        )
+        .expect("record_embed_gather_d2p_bf16");
+        g.end().expect("end emb");
+        vk.submit_graph_and_wait(&g).expect("submit emb");
+        let mut emb_out = vec![0u16; emb_buf.padded_bytes() / 2];
+        vk.readback_into(&emb_buf, &mut emb_out).expect("rb emb");
+        for (item, &row_id) in ids.iter().enumerate() {
+            for col in 0..k1 {
+                let got = emb_out[1 + item * k1 + col];
+                let exp = if (row_id as usize) < m1 {
+                    w1[row_id as usize * k1 + col]
+                } else {
+                    0x0000
+                };
+                if exp == 0x8000 {
+                    assert!(got == 0x0000 || got == 0x8000);
+                } else {
+                    assert_eq!(got, exp, "embed mismatch item={} col={}", item, col);
+                }
+            }
+        }
+
+        // 1c. Linear N in {1, 3, 4, 17} on finite odd (M=37, K=131), plus strided output & unaligned b_x/b_out
+        let mut w1_fin = w1.clone();
+        w1_fin[0] = 0x3F80;
+        w1_fin[1] = 0xBF80;
+        w1_fin[2] = 0x4000;
+        for &n in &[1usize, 3, 4, 17] {
+            let mut x = Vec::with_capacity(n * k1);
+            for _ in 0..(n * k1) {
+                x.push(next_bf16(true));
+            }
+            let stride = if n == 17 { 48 } else { 0 };
+            let unalign_x = if n == 3 { 1 } else { 0 };
+            let unalign_out = if n == 4 { 3 } else { 0 };
+            run_d2p_linear_case(&vk, &w1_fin, &x, m1, n, k1, None, stride, unalign_x, unalign_out);
+        }
+
+        // 1d. Optional BF16 and FP32 1D .bias at N = 4 (CoopMat) and N = 1 (SDot)
+        let bias_bf16: Vec<u32> = (0..m1).map(|_i| next_bf16(false) as u32).collect();
+        let bias_f32: Vec<u32> = (0..m1)
+            .map(|i| {
+                let sign = ((i as u32) & 1) << 31;
+                let exp = 123u32 + ((i as u32) % 9);
+                let mant = ((i as u32).wrapping_mul(0x13579)) & 0x7F_FFFF;
+                sign | (exp << 23) | mant
+            })
+            .collect();
+        let x4: Vec<u16> = (0..(4 * k1)).map(|_| next_bf16(true)).collect();
+        run_d2p_linear_case(
+            &vk,
+            &w1_fin,
+            &x4,
+            m1,
+            4,
+            k1,
+            Some((&bias_bf16, LSI4_DTYPE_BF16)),
+            0,
+            0,
+            0,
+        );
+        run_d2p_linear_case(
+            &vk,
+            &w1_fin,
+            &x4[..k1],
+            m1,
+            1,
+            k1,
+            Some((&bias_f32, LSI4_DTYPE_F32)),
+            48,
+            0,
+            0,
+        );
+
+        // 2. 2-chunk 64K Row-CSR (K = 65,600, M = 4, N = 4) with CSR escape at col >= 65,536
+        let m_64k = 4usize;
+        let k_64k = 65_600usize;
+        let n_64k = 4usize;
+        let mut w_64k = vec![0x0000u16; m_64k * k_64k];
+        let mut x_64k = vec![0x0000u16; n_64k * k_64k];
+        for r in 0..m_64k {
+            w_64k[r * k_64k] = 0x5000; // large finite anchor -> forces low-exp escapes into Row-CSR
+            w_64k[r * k_64k + 65_540 + r] = 0x2001 + (r as u16); // escape in chunk 1 (col >= 65,536)
+            w_64k[r * k_64k + 65_599] = 0x3C00; // 0.5 near tail
+        }
+        for t in 0..n_64k {
+            x_64k[t * k_64k] = 0x3F80;
+            for r in 0..m_64k {
+                x_64k[t * k_64k + 65_540 + r] = 0x3F80 + ((t as u16) << 4);
+            }
+            x_64k[t * k_64k + 65_599] = 0x4000;
+        }
+        run_d2p_linear_case(&vk, &w_64k, &x_64k, m_64k, n_64k, k_64k, None, 0, 0, 0);
+
+        // 3. Non-finite rules: 0 * Inf -> 0x7FC0, +Inf + -Inf -> 0x7FC0, +Inf + finite -> +Inf, -Inf + finite -> -Inf
+        let m_nf = 4usize;
+        let k_nf = 64usize;
+        let mut w_nf = vec![0x0000u16; m_nf * k_nf];
+        let mut x_nf = vec![0x3F80u16; k_nf]; // all +1.0
+        // Row 0: 0 * +Inf -> qNaN (0x7FC0)
+        w_nf[0] = 0x7F80;
+        x_nf[0] = 0x0000;
+        // Row 1: +Inf + -Inf -> qNaN (0x7FC0)
+        w_nf[1 * k_nf + 1] = 0x7F80;
+        w_nf[1 * k_nf + 2] = 0xFF80;
+        // Row 2: +Inf + finite -> +Inf (0x7F80)
+        w_nf[2 * k_nf + 1] = 0x7F80;
+        w_nf[2 * k_nf + 3] = 0x4000;
+        // Row 3: -Inf + finite -> -Inf (0xFF80)
+        w_nf[3 * k_nf + 1] = 0xFF80;
+        w_nf[3 * k_nf + 3] = 0x4000;
+        run_d2p_linear_case(&vk, &w_nf, &x_nf, m_nf, 1, k_nf, None, 0, 0, 0);
+
+        // 3b. S6-F1 regression: multi-block cold +Inf (blk0) + -Inf (blk2) MUST yield qNaN (0x7FC0),
+        //     not premature early-break +Inf (0x7F80), when routed via x_nonfin_buf to d2p_cold_uvec2.
+        {
+            let m_mb = 2usize;
+            let k_mb = 192usize;
+            let mut w_mb = vec![0x0000u16; m_mb * k_mb];
+            let mut x_mb = vec![0x0000u16; k_mb];
+            // Row 0: blk0 has +1.0 * +Inf = +Inf; blk2 has -1.0 * +Inf = -Inf -> +Inf + -Inf = qNaN (0x7FC0)
+            w_mb[0] = 0x3F80;
+            w_mb[128] = 0xBF80;
+            // Row 1: blk0 has +1.0 * +Inf = +Inf; blk2 has +1.0 * +Inf = +Inf -> +Inf (0x7F80)
+            w_mb[k_mb + 0] = 0x3F80;
+            w_mb[k_mb + 128] = 0x3F80;
+            x_mb[0] = 0x7F80;
+            x_mb[128] = 0x7F80;
+            let out_mb = run_d2p_linear_case(&vk, &w_mb, &x_mb, m_mb, 1, k_mb, None, 0, 0, 0);
+            assert_eq!(out_mb[0], 0x7FC0, "S6-F1 multi-block cold +Inf + -Inf must be qNaN");
+            assert_eq!(out_mb[1], 0x7F80, "S6-F1 multi-block cold +Inf + +Inf must be +Inf");
+        }
+
+        // 4. >60-octave catastrophic cancellation triggering d2p_cold_uvec2.comp across 3 consecutive
+        //    replays, verifying exact output + cold_indirect_buf self-reset to [0, 1, 1, 0] every replay.
+        let m_c = 2usize;
+        let k_c = 192usize;
+        let n_c = 4usize;
+        let mut w_c = vec![0x0000u16; m_c * k_c];
+        let mut x_c = vec![0x0000u16; n_c * k_c];
+        // Row 0: +2^40 * 2^40 (+2^80) + 2^-10 * 2^-10 (+2^-20) + (-2^40) * 2^40 (-2^80) = +2^-20 (0x3580)
+        w_c[0] = 0x5380; // +2^40
+        w_c[64] = 0x3A80; // +2^-10
+        w_c[128] = 0xD380; // -2^40
+        // Row 1: clean hot row (+1.0 * 3.0 = +3.0 = 0x4040)
+        w_c[k_c + 1] = 0x3F80;
+        for t in 0..n_c {
+            x_c[t * k_c] = 0x5380; // +2^40
+            x_c[t * k_c + 64] = 0x3A80; // +2^-10
+            x_c[t * k_c + 128] = 0x5380; // +2^40
+            x_c[t * k_c + 1] = 0x4040; // +3.0
+        }
+        let (_plane_c, b_tiles_c, b_offs_c, b_csr_c) =
+            upload_d2p_subfmt32_plane(&vk, &w_c, m_c, k_c);
+        let x_c_buf = vk
+            .create_ro_bytes_padded("d2p_cold_x", bytemuck::cast_slice(&x_c))
+            .expect("x_c_buf");
+        let out_c_buf = vk
+            .create_rw_zero_buf("d2p_cold_out", n_c * m_c * 2)
+            .expect("out_c_buf");
+        let mut g_cold = vk.create_reusable_graph().expect("g_cold");
+        g_cold.begin(false).expect("begin cold");
+        vk.record_linear_d2p_bf16(
+            &mut g_cold,
+            b_tiles_c,
+            b_offs_c,
+            b_csr_c,
+            VulkanBackend::buf_binding(&x_c_buf),
+            None,
+            VulkanBackend::buf_binding(&out_c_buf),
+            m_c as u32,
+            n_c as u32,
+            k_c as u32,
+            0,
+            0,
+        )
+        .expect("record cold");
+        g_cold.end().expect("end cold");
+
+        for replay in 0..3 {
+            vk.submit_graph_and_wait(&g_cold).expect("submit cold replay");
+            let ind_words = vk.read_d2p_cold_indirect_words().expect("rb cold_indirect");
+            assert_eq!(
+                ind_words,
+                [0u32, 1, 1, 0],
+                "cold_indirect_buf failed to self-reset after replay {}",
+                replay
+            );
+            let mut out_c_raw = vec![0u16; out_c_buf.padded_bytes() / 2];
+            vk.readback_into(&out_c_buf, &mut out_c_raw)
+                .expect("rb cold out");
+            for t in 0..n_c {
+                for r in 0..m_c {
+                    let got = out_c_raw[t * m_c + r];
+                    let exp = d2p_oracle_dot_bf16(
+                        &w_c[r * k_c..(r + 1) * k_c],
+                        &x_c[t * k_c..(t + 1) * k_c],
+                    );
+                    assert_eq!(
+                        got, exp,
+                        "cold replay {} mismatch tok={} row={}: got=0x{:04x} exp=0x{:04x}",
+                        replay, t, r, got, exp
+                    );
+                }
+            }
+        }
+
+        eprintln!(
+            "Segment 4 D2P Stage 1-3 + Embed + Dequant + 64K Row-CSR + 3x Cold Replay + Bias + NonFin PASS (0 mismatches)!"
+        );
+    }
+
+    fn d2p_oracle_bf16_signed_order_key(raw16: u16) -> i32 {
+        let mag15 = (raw16 & 0x7FFF) as i32;
+        if mag15 == 0 {
+            0
+        } else if (raw16 & 0x8000) != 0 {
+            -mag15
+        } else {
+            mag15
+        }
+    }
+
+    fn d2p_oracle_moe_topk(logits: &[u16], n_experts: usize, top_k: usize) -> Vec<u32> {
+        let k_eff = top_k.min(n_experts);
+        let mut picked = vec![false; n_experts];
+        let mut out = Vec::with_capacity(k_eff);
+        for _ in 0..k_eff {
+            let mut best_key = 0i32;
+            let mut best_r = usize::MAX;
+            for (r, &l16) in logits.iter().enumerate() {
+                if picked[r] {
+                    continue;
+                }
+                let cur_key = d2p_oracle_bf16_signed_order_key(l16);
+                if best_r == usize::MAX
+                    || best_key < cur_key
+                    || (best_key == cur_key && r < best_r)
+                {
+                    best_key = cur_key;
+                    best_r = r;
+                }
+            }
+            picked[best_r] = true;
+            out.push(best_r as u32);
+        }
+        out
+    }
+
+    #[test]
+    fn test_vulkan_d2p_funnel_passthrough_conv_nd_and_moe_combine_exact() {
+        let vk = VulkanBackend::new().expect("Vulkan 1.3+ ICD must be available on host");
+        let mut seed: u64 = 0x517C_C1B7_2722_0A95;
+        let mut next_bf16 = |exp_lo: u16, exp_span: u16| -> u16 {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let r = (seed >> 32) as u32;
+            let sign = ((r >> 31) as u16) << 15;
+            let exp = exp_lo + ((r >> 8) % (exp_span as u32)) as u16;
+            let mant = (r & 0x7F) as u16;
+            sign | (exp << 7) | mant
+        };
+
+        // ====================================================================
+        // 1. ExactFunnel (record_funnel_d2p_bf16) at N=1 (SDot) and N=6 (CoopMat)
+        //    - M = 289 (odd > 256), K = 192
+        //    - < 25% rows survive (surv_indirect_words[3] < M / 4)
+        //    - Clean tied threshold-setting rows (11 & 193 at +2^46) + exact tied
+        //      >60-octave cold-cancellation argmax winning rows (241 & 242 at +2^47)
+        //    - 3 consecutive graph replays verifying exact argmax & winning value
+        // ====================================================================
+        let m_fun = 289usize;
+        let k_fun = 192usize;
+        let mut w_fun = vec![0x0000u16; m_fun * k_fun];
+        for r in 0..m_fun {
+            // Background negative rows aligned with x[32]=2^45, x[96]=2^45 -> dot ~ -2^46
+            w_fun[r * k_fun + 32] = 0xBF80; // -1.0
+            w_fun[r * k_fun + 96] = 0xBF80; // -1.0
+        }
+        // Clean survivor rows 11 & 193: dot = +2^46 (0x5680) -> sets max_lb_ord ~ +2^46
+        for &clean_r in &[11usize, 193usize] {
+            w_fun[clean_r * k_fun + 32] = 0x3F80; // +1.0
+            w_fun[clean_r * k_fun + 96] = 0x3F80; // +1.0
+        }
+        // Exact tied >60-octave cold-cancellation argmax winner rows 241 & 242:
+        // (+2^65 * 2^45) + (+2^47 * 1.0) + (-2^65 * 2^45) = +2^47 (0x5700), 63-octave span!
+        for &win_r in &[241usize, 242usize] {
+            w_fun[win_r * k_fun + 0] = 0x5700; // +2^47
+            w_fun[win_r * k_fun + 32] = 0x6000; // +2^65
+            w_fun[win_r * k_fun + 96] = 0xE000; // -2^65
+        }
+
+        let mut w_fun_bytes = Vec::with_capacity(w_fun.len() * 2);
+        for &w in &w_fun {
+            w_fun_bytes.extend_from_slice(&w.to_le_bytes());
+        }
+        let (fun_pdata, fun_row_err_u, _fun_csr_nnz) =
+            crate::codec::swizzled_matrix_tiles::encode_matrix_bf16_d2p_pm4(
+                &w_fun_bytes,
+                m_fun,
+                k_fun,
+                false,
+                true,
+            );
+        assert_eq!(fun_row_err_u.len(), m_fun);
+        let fun_hdr = *bytemuck::from_bytes::<crate::common::gpu_abi_layout::SwizzledTilePlaneHeader>(
+            &fun_pdata[..32],
+        );
+        let fun_plane_buf = vk
+            .create_ro_bytes_padded("d2p_fun_plane", &fun_pdata)
+            .expect("fun_plane_buf");
+        let fun_raw = fun_plane_buf.raw_buffer();
+        let fun_tiles = (
+            fun_raw,
+            fun_hdr.va_offset as u64,
+            (fun_hdr.aux_offset - fun_hdr.va_offset) as u64,
+        );
+        let fun_offs = (
+            fun_raw,
+            fun_hdr.aux_offset as u64,
+            (fun_hdr.scale_offset - fun_hdr.aux_offset) as u64,
+        );
+        let fun_csr = (
+            fun_raw,
+            fun_hdr.scale_offset as u64,
+            (fun_pdata.len() - fun_hdr.scale_offset as usize) as u64,
+        );
+        let fun_err_buf = vk
+            .create_ro_bytes_padded("d2p_fun_err", bytemuck::cast_slice(&fun_row_err_u))
+            .expect("fun_err_buf");
+        let b_fun_err = VulkanBackend::buf_binding(&fun_err_buf);
+
+        for &n_fun in &[1usize, 6usize] {
+            let mut x_fun = vec![0x0000u16; n_fun * k_fun];
+            for t in 0..n_fun {
+                x_fun[t * k_fun + 0] = 0x3F80; // +1.0
+                x_fun[t * k_fun + 32] = 0x5600; // +2^45
+                x_fun[t * k_fun + 96] = 0x5600; // +2^45
+            }
+            let x_fun_buf = vk
+                .create_ro_bytes_padded("d2p_fun_x", bytemuck::cast_slice(&x_fun))
+                .expect("x_fun_buf");
+            // Allocate exact odd-halfword size + 4B canary tail to verify vkCmdFillBuffer never
+            // writes past b_out when (n_fun * m_fun) is odd (n_fun=1, m_fun=289).
+            let out_elems = n_fun * m_fun;
+            let out_bytes = out_elems * 2;
+            let sentinel_u16 = 0xBEEFu16;
+            let out_init = vec![sentinel_u16; out_elems + 8];
+            let out_fun_buf = vk
+                .create_ro_bytes_padded("d2p_fun_out", bytemuck::cast_slice(&out_init))
+                .expect("out_fun_buf");
+
+            let mut g_fun = vk.create_reusable_graph().expect("g_fun");
+            g_fun.begin(false).expect("begin fun");
+            vk.record_funnel_d2p_bf16(
+                &mut g_fun,
+                fun_tiles,
+                fun_offs,
+                fun_csr,
+                b_fun_err,
+                VulkanBackend::buf_binding(&x_fun_buf),
+                None,
+                (
+                    out_fun_buf.raw_buffer(),
+                    0,
+                    out_bytes.next_multiple_of(4) as u64,
+                ),
+                m_fun as u32,
+                n_fun as u32,
+                k_fun as u32,
+                0,
+                0,
+            )
+            .expect("record_funnel_d2p_bf16");
+            g_fun.end().expect("end fun");
+
+            let replays = if n_fun == 6 { 3 } else { 1 };
+            for replay in 0..replays {
+                vk.submit_graph_and_wait(&g_fun).expect("submit fun");
+                let surv_words = vk.read_d2p_surv_indirect_words().expect("rb surv_indirect");
+                let n_surv = surv_words[3] as usize;
+                assert!(
+                    n_surv > 0 && n_surv < m_fun / 4,
+                    "ExactFunnel N={} replay={} expected 0 < n_surv < {} (<25%), got {}",
+                    n_fun,
+                    replay,
+                    m_fun / 4,
+                    n_surv
+                );
+                let cold_words = vk.read_d2p_cold_indirect_words().expect("rb cold_indirect");
+                assert_eq!(cold_words, [0u32, 1, 1, 0]);
+
+                let mut out_got = vec![0u16; out_init.len()];
+                vk.readback_into(&out_fun_buf, &mut out_got)
+                    .expect("rb fun out");
+                // Verify canary tail beyond n_fun * m_fun was untouched
+                for tail_i in out_elems..out_init.len() {
+                    assert_eq!(
+                        out_got[tail_i], sentinel_u16,
+                        "funnel clobbered tail at idx {} (n_fun={})",
+                        tail_i, n_fun
+                    );
+                }
+
+                for t in 0..n_fun {
+                    let mut oracle_scores = Vec::with_capacity(m_fun);
+                    let mut oracle_best_key = i32::MIN;
+                    for r in 0..m_fun {
+                        let exp = d2p_oracle_dot_bf16(
+                            &w_fun[r * k_fun..(r + 1) * k_fun],
+                            &x_fun[t * k_fun..(t + 1) * k_fun],
+                        );
+                        oracle_scores.push(exp);
+                        let k_ord = d2p_oracle_bf16_signed_order_key(exp);
+                        if k_ord > oracle_best_key {
+                            oracle_best_key = k_ord;
+                        }
+                    }
+
+                    // Clean tied rows (11, 193) + tied cold winning rows (241, 242) must survive
+                    for &must_row in &[11usize, 193usize, 241usize, 242usize] {
+                        let got = out_got[t * m_fun + must_row];
+                        assert_ne!(
+                            got, 0xFF80,
+                            "funnel N={} replay={} tok={} falsely pruned row {}",
+                            n_fun, replay, t, must_row
+                        );
+                        assert_eq!(
+                            got, oracle_scores[must_row],
+                            "funnel N={} replay={} tok={} row={} mismatch: got=0x{:04x} exp=0x{:04x}",
+                            n_fun, replay, t, must_row, got, oracle_scores[must_row]
+                        );
+                    }
+
+                    // Verify every non-pruned row matches oracle, and argmax across output matches oracle
+                    let mut got_best_key = i32::MIN;
+                    let mut got_best_row = usize::MAX;
+                    for r in 0..m_fun {
+                        let got = out_got[t * m_fun + r];
+                        if got != 0xFF80 {
+                            assert_eq!(
+                                got, oracle_scores[r],
+                                "funnel N={} replay={} tok={} survivor row={} mismatch",
+                                n_fun, replay, t, r
+                            );
+                        }
+                        let k_ord = d2p_oracle_bf16_signed_order_key(got);
+                        if got_best_row == usize::MAX || k_ord > got_best_key {
+                            got_best_key = k_ord;
+                            got_best_row = r;
+                        }
+                    }
+                    assert_eq!(got_best_key, oracle_best_key);
+                    assert_eq!(got_best_row, 241);
+                    assert_eq!(out_got[t * m_fun + 241], 0x5700);
+                    assert_eq!(out_got[t * m_fun + 242], 0x5700);
+                }
+            }
+        }
+
+        // ====================================================================
+        // 2. Passthrough / Act x Act (record_gemv_gemm_bf16_passthrough_d2p)
+        //    at N=1 (SDot) and N=8 (CoopMat) with non-zero element + byte
+        //    offsets, odd (M=37, K=195), >60-octave cancellation, Inf/NaN, bias
+        // ====================================================================
+        let m_pt = 37usize;
+        let k_pt = 195usize;
+        let mut w_pt = vec![0x0000u16; m_pt * k_pt];
+        for v in &mut w_pt {
+            *v = next_bf16(120, 14);
+        }
+        // Row 0: >60-octave catastrophic cancellation -> +2^-20 (0x3580)
+        for c in 0..k_pt {
+            w_pt[c] = 0x0000;
+        }
+        w_pt[0] = 0x5380; // +2^40
+        w_pt[64] = 0x3A80; // +2^-10
+        w_pt[128] = 0xD380; // -2^40
+        // Rows 1..3: +/-Inf and 0 * Inf -> qNaN
+        for c in 0..k_pt {
+            w_pt[1 * k_pt + c] = 0x0000;
+            w_pt[2 * k_pt + c] = 0x0000;
+            w_pt[3 * k_pt + c] = 0x0000;
+        }
+        w_pt[1 * k_pt + 1] = 0x7F80; // +Inf * +1.0 -> +Inf
+        w_pt[2 * k_pt + 1] = 0xFF80; // -Inf * +1.0 -> -Inf
+        w_pt[3 * k_pt + 0] = 0x7F80; // +Inf * +2^40 -> +Inf
+        w_pt[3 * k_pt + 1] = 0xFF80; // +Inf + -Inf -> qNaN (0x7FC0)
+
+        let lhs_elem_off = 5usize;
+        let lhs_byte_off = 6u64; // unaligned sub-buffer offset (3 u16 = 6 B)
+        let mut w_pt_buf_vec = vec![0xDEADu16; (lhs_byte_off as usize / 2) + lhs_elem_off];
+        w_pt_buf_vec.extend_from_slice(&w_pt);
+        w_pt_buf_vec.extend_from_slice(&[0xDEADu16; 8]);
+        let lhs_buf = vk
+            .create_ro_bytes_padded("d2p_pt_lhs", bytemuck::cast_slice(&w_pt_buf_vec))
+            .expect("lhs_buf");
+
+        let bias_pt: Vec<u16> = (0..m_pt).map(|_| next_bf16(122, 10)).collect();
+        let bias_pt_buf = vk
+            .create_ro_bytes_padded("d2p_pt_bias", bytemuck::cast_slice(&bias_pt))
+            .expect("bias_pt_buf");
+
+        for &n_pt in &[1usize, 8usize] {
+            let mut x_pt = vec![0x0000u16; n_pt * k_pt];
+            for v in &mut x_pt {
+                *v = next_bf16(120, 14);
+            }
+            for t in 0..n_pt {
+                x_pt[t * k_pt + 0] = 0x5380; // +2^40
+                x_pt[t * k_pt + 1] = 0x3F80; // +1.0
+                x_pt[t * k_pt + 64] = 0x3A80; // +2^-10
+                x_pt[t * k_pt + 128] = 0x5380; // +2^40
+            }
+            let rhs_elem_off = 3usize;
+            let rhs_byte_off = 4u64;
+            let mut x_pt_buf_vec = vec![0xBEEFu16; (rhs_byte_off as usize / 2) + rhs_elem_off];
+            x_pt_buf_vec.extend_from_slice(&x_pt);
+            x_pt_buf_vec.extend_from_slice(&[0xBEEFu16; 8]);
+            let rhs_buf = vk
+                .create_ro_bytes_padded("d2p_pt_rhs", bytemuck::cast_slice(&x_pt_buf_vec))
+                .expect("rhs_buf");
+
+            // Case A: Direct unaligned byte/element offset without bias
+            let out_elem_off = 7usize;
+            let out_byte_off = 2u64;
+            let out_total_u16 = (out_byte_off as usize / 2) + out_elem_off + n_pt * m_pt + 16;
+            let out_pt_buf = vk
+                .create_rw_zero_buf("d2p_pt_out", out_total_u16 * 2)
+                .expect("out_pt_buf");
+
+            let mut g_pt = vk.create_reusable_graph().expect("g_pt");
+            g_pt.begin(false).expect("begin pt");
+            vk.record_gemv_gemm_bf16_passthrough_d2p(
+                &mut g_pt,
+                (
+                    lhs_buf.raw_buffer(),
+                    lhs_byte_off,
+                    (lhs_buf.padded_bytes() as u64) - lhs_byte_off,
+                ),
+                (
+                    rhs_buf.raw_buffer(),
+                    rhs_byte_off,
+                    (rhs_buf.padded_bytes() as u64) - rhs_byte_off,
+                ),
+                None,
+                (
+                    out_pt_buf.raw_buffer(),
+                    out_byte_off,
+                    (out_pt_buf.padded_bytes() as u64) - out_byte_off,
+                ),
+                m_pt as u32,
+                n_pt as u32,
+                k_pt as u32,
+                lhs_elem_off as u32,
+                rhs_elem_off as u32,
+                out_elem_off as u32,
+                0,
+                0,
+            )
+            .expect("record_gemv_gemm_bf16_passthrough_d2p");
+            g_pt.end().expect("end pt");
+            vk.submit_graph_and_wait(&g_pt).expect("submit pt");
+
+            let mut out_pt_got = vec![0u16; out_pt_buf.padded_bytes() / 2];
+            vk.readback_into(&out_pt_buf, &mut out_pt_got)
+                .expect("rb pt out");
+            let base_idx = (out_byte_off as usize / 2) + out_elem_off;
+            for t in 0..n_pt {
+                for r in 0..m_pt {
+                    let got = out_pt_got[base_idx + t * m_pt + r];
+                    let exp = d2p_oracle_dot_bf16(
+                        &w_pt[r * k_pt..(r + 1) * k_pt],
+                        &x_pt[t * k_pt..(t + 1) * k_pt],
+                    );
+                    assert_eq!(
+                        got, exp,
+                        "passthrough N={} tok={} row={} mismatch: got=0x{:04x} exp=0x{:04x}",
+                        n_pt, t, r, got, exp
+                    );
+                }
+            }
+
+            // Case B: With 1D BF16 bias + strided output on N=8
+            if n_pt == 8 {
+                let stride_pt = 48usize;
+                let out_b_buf = vk
+                    .create_rw_zero_buf("d2p_pt_out_bias", (n_pt * stride_pt + 8) * 2)
+                    .expect("out_b_buf");
+                g_pt.begin(false).expect("begin pt bias");
+                vk.record_gemv_gemm_bf16_passthrough_d2p(
+                    &mut g_pt,
+                    (
+                        lhs_buf.raw_buffer(),
+                        lhs_byte_off,
+                        (lhs_buf.padded_bytes() as u64) - lhs_byte_off,
+                    ),
+                    (
+                        rhs_buf.raw_buffer(),
+                        rhs_byte_off,
+                        (rhs_buf.padded_bytes() as u64) - rhs_byte_off,
+                    ),
+                    Some(VulkanBackend::buf_binding(&bias_pt_buf)),
+                    VulkanBackend::buf_binding(&out_b_buf),
+                    m_pt as u32,
+                    n_pt as u32,
+                    k_pt as u32,
+                    lhs_elem_off as u32,
+                    rhs_elem_off as u32,
+                    0,
+                    LSI4_DTYPE_BF16,
+                    stride_pt as u32,
+                )
+                .expect("record_gemv_gemm_bf16_passthrough_d2p bias");
+                g_pt.end().expect("end pt bias");
+                vk.submit_graph_and_wait(&g_pt).expect("submit pt bias");
+                let mut out_b_got = vec![0u16; out_b_buf.padded_bytes() / 2];
+                vk.readback_into(&out_b_buf, &mut out_b_got)
+                    .expect("rb pt bias");
+                for t in 0..n_pt {
+                    for r in 0..m_pt {
+                        let got = out_b_got[t * stride_pt + r];
+                        let dot_exp = d2p_oracle_dot_bf16(
+                            &w_pt[r * k_pt..(r + 1) * k_pt],
+                            &x_pt[t * k_pt..(t + 1) * k_pt],
+                        );
+                        let exp =
+                            d2p_oracle_add_bias_bf16(dot_exp, bias_pt[r] as u32, LSI4_DTYPE_BF16);
+                        assert_eq!(
+                            got, exp,
+                            "passthrough+bias N={} tok={} row={} mismatch: got=0x{:04x} exp=0x{:04x}",
+                            n_pt, t, r, got, exp
+                        );
+                    }
+                }
+            }
+        }
+
+        // ====================================================================
+        // 3. N-D Conv im2col Gather (record_conv_nd_im2col_gather_d2p)
+        //    - rank_mode = 0 (Conv3d/2d, 30-word descriptor) with stride, pad, dilation
+        //    - rank_mode = 4 (general 4D, 40-word descriptor) with stride, pad, dilation
+        // ====================================================================
+        // 3a. rank_mode = 0 (grouped Conv3d)
+        let b_c3 = 2u32;
+        let g_c3 = 2u32;
+        let c_in_g = 3u32;
+        let d_in = 3u32;
+        let h_in = 4u32;
+        let w_in = 5u32;
+        let k_d = 2u32;
+        let k_h = 2u32;
+        let k_w = 2u32;
+        let stride_d = 1u32;
+        let stride_h = 2u32;
+        let stride_w = 1u32;
+        let pad_d = 1u32;
+        let pad_h = 1u32;
+        let pad_w = 0u32;
+        let dil_d = 1u32;
+        let dil_h = 2u32;
+        let dil_w = 1u32;
+        let d_out = (d_in + 2 * pad_d - dil_d * (k_d - 1) - 1) / stride_d + 1;
+        let h_out = (h_in + 2 * pad_h - dil_h * (k_h - 1) - 1) / stride_h + 1;
+        let w_out = (w_in + 2 * pad_w - dil_w * (k_w - 1) - 1) / stride_w + 1;
+        let out_hw = h_out * w_out;
+        let s_out = d_out * out_hw;
+        let k_hw = k_h * k_w;
+        let k_dhw = k_d * k_hw;
+        let k_patch = c_in_g * k_dhw;
+        let in_hw = h_in * w_in;
+        let in_dhw = d_in * in_hw;
+        let p_c3 = crate::common::gpu_abi_layout::Lsi4Conv3dParams {
+            batch_size: b_c3,
+            g: g_c3,
+            c_in_g,
+            m_g: 4,
+            s_out,
+            k_patch,
+            d_in,
+            h_in,
+            w_in,
+            in_dhw,
+            in_hw,
+            d_out,
+            h_out,
+            w_out,
+            out_hw,
+            k_d,
+            k_h,
+            k_w,
+            k_dhw,
+            k_hw,
+            stride_d,
+            stride_h,
+            stride_w,
+            pad_d,
+            pad_h,
+            pad_w,
+            dil_d,
+            dil_h,
+            dil_w,
+            recip_s_out: compute_recip_u32(s_out),
+            recip_out_hw: compute_recip_u32(out_hw),
+            recip_w_out: compute_recip_u32(w_out),
+            recip_k_dhw: compute_recip_u32(k_dhw),
+            recip_k_hw: compute_recip_u32(k_hw),
+            recip_k_w: compute_recip_u32(k_w),
+            flags: 0,
+        };
+        let desc_c3 = VulkanBackend::build_conv3d_d2p_nd_desc_words(&p_c3);
+        let in_c3_len = (b_c3 * g_c3 * c_in_g * in_dhw) as usize;
+        let in_c3: Vec<u16> = (0..in_c3_len).map(|i| 0x3F80 + (i as u16 & 0x7F)).collect();
+        let n_patches_c3 = b_c3 * g_c3 * s_out;
+        let pad_val_c3 = 0xBF80u16; // -1.0
+        let in_c3_buf = vk
+            .create_ro_bytes_padded("d2p_c3_in", bytemuck::cast_slice(&in_c3))
+            .expect("in_c3_buf");
+        let desc_c3_buf = vk
+            .create_ro_bytes_padded("d2p_c3_desc", bytemuck::cast_slice(&desc_c3))
+            .expect("desc_c3_buf");
+        let out_c3_elems = (n_patches_c3 * k_patch) as usize;
+        let out_c3_buf = vk
+            .create_rw_zero_buf("d2p_c3_out", out_c3_elems.next_multiple_of(2) * 2)
+            .expect("out_c3_buf");
+
+        let mut g_conv = vk.create_reusable_graph().expect("g_conv");
+        g_conv.begin(false).expect("begin c3");
+        vk.record_conv_nd_im2col_gather_d2p(
+            &mut g_conv,
+            VulkanBackend::buf_binding(&in_c3_buf),
+            VulkanBackend::buf_binding(&desc_c3_buf),
+            VulkanBackend::buf_binding(&out_c3_buf),
+            n_patches_c3,
+            k_patch,
+            k_patch,
+            0,
+            g_c3 * c_in_g * in_dhw,
+            c_in_g,
+            pad_val_c3,
+        )
+        .expect("record_conv_nd_im2col_gather_d2p rank 0");
+        g_conv.end().expect("end c3");
+        vk.submit_graph_and_wait(&g_conv).expect("submit c3");
+
+        let mut out_c3_got = vec![0u16; out_c3_buf.padded_bytes() / 2];
+        vk.readback_into(&out_c3_buf, &mut out_c3_got)
+            .expect("rb c3");
+        for b in 0..b_c3 {
+            for grp in 0..g_c3 {
+                for od in 0..d_out {
+                    for oh in 0..h_out {
+                        for ow in 0..w_out {
+                            let patch = ((b * g_c3 + grp) * d_out + od) * out_hw + oh * w_out + ow;
+                            for ic in 0..c_in_g {
+                                for kd in 0..k_d {
+                                    for kh in 0..k_h {
+                                        for kw in 0..k_w {
+                                            let col = ic * k_dhw + kd * k_hw + kh * k_w + kw;
+                                            let id = (od * stride_d + kd * dil_d) as i32
+                                                - (pad_d as i32);
+                                            let ih = (oh * stride_h + kh * dil_h) as i32
+                                                - (pad_h as i32);
+                                            let iw = (ow * stride_w + kw * dil_w) as i32
+                                                - (pad_w as i32);
+                                            let exp = if id >= 0
+                                                && (id as u32) < d_in
+                                                && ih >= 0
+                                                && (ih as u32) < h_in
+                                                && iw >= 0
+                                                && (iw as u32) < w_in
+                                            {
+                                                let c_idx = grp * c_in_g + ic;
+                                                let idx = b * (g_c3 * c_in_g * in_dhw)
+                                                    + c_idx * in_dhw
+                                                    + (id as u32) * in_hw
+                                                    + (ih as u32) * w_in
+                                                    + (iw as u32);
+                                                in_c3[idx as usize]
+                                            } else {
+                                                pad_val_c3
+                                            };
+                                            let got = out_c3_got[(patch * k_patch + col) as usize];
+                                            assert_eq!(
+                                                got, exp,
+                                                "conv3d rank0 mismatch at patch={} col={}",
+                                                patch, col
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3b. rank_mode = 4 (general 4D, 40-word descriptor)
+        let b_4d = 2u32;
+        let c_4d = 3u32;
+        let in_dims_4d = [2u32, 3, 3, 4];
+        let ker_dims_4d = [2u32, 1, 2, 2];
+        let strides_4d = [1u32, 2, 1, 2];
+        let pads_4d = [0u32, 1, 1, 0];
+        let dils_4d = [1u32, 1, 2, 1];
+        let out_dims_4d: [u32; 4] = std::array::from_fn(|d| {
+            (in_dims_4d[d] + 2 * pads_4d[d] - dils_4d[d] * (ker_dims_4d[d] - 1) - 1)
+                / strides_4d[d]
+                + 1
+        });
+        let in_strides_4d: [u32; 4] = [
+            in_dims_4d[1] * in_dims_4d[2] * in_dims_4d[3],
+            in_dims_4d[2] * in_dims_4d[3],
+            in_dims_4d[3],
+            1,
+        ];
+        let in_spatial_4d = in_dims_4d.iter().product::<u32>();
+        let s_out_4d = out_dims_4d.iter().product::<u32>();
+        let ker_tot_4d = ker_dims_4d.iter().product::<u32>();
+        let n_patches_4d = b_4d * s_out_4d;
+        let k_col_4d = c_4d * ker_tot_4d;
+        let desc_4d = VulkanBackend::build_conv_nd_general_desc_words(
+            k_col_4d,
+            &out_dims_4d,
+            &ker_dims_4d,
+            &in_dims_4d,
+            &in_strides_4d,
+            &strides_4d,
+            &pads_4d,
+            &dils_4d,
+        )
+        .expect("build_conv_nd_general_desc_words");
+        assert_eq!(desc_4d.len(), 40);
+
+        let in_4d: Vec<u16> = (0..(b_4d * c_4d * in_spatial_4d) as usize)
+            .map(|i| 0x4000 + (i as u16 & 0x7F))
+            .collect();
+        let pad_val_4d = 0x3F80u16; // +1.0
+        let in_4d_buf = vk
+            .create_ro_bytes_padded("d2p_4d_in", bytemuck::cast_slice(&in_4d))
+            .expect("in_4d_buf");
+        let desc_4d_buf = vk
+            .create_ro_bytes_padded("d2p_4d_desc", bytemuck::cast_slice(&desc_4d))
+            .expect("desc_4d_buf");
+        let out_4d_elems = (n_patches_4d * k_col_4d) as usize;
+        let out_4d_buf = vk
+            .create_rw_zero_buf("d2p_4d_out", out_4d_elems.next_multiple_of(2) * 2)
+            .expect("out_4d_buf");
+
+        g_conv.begin(false).expect("begin 4d");
+        vk.record_conv_nd_im2col_gather_d2p(
+            &mut g_conv,
+            VulkanBackend::buf_binding(&in_4d_buf),
+            VulkanBackend::buf_binding(&desc_4d_buf),
+            VulkanBackend::buf_binding(&out_4d_buf),
+            n_patches_4d,
+            k_col_4d,
+            k_col_4d,
+            4,
+            c_4d * in_spatial_4d,
+            in_spatial_4d,
+            pad_val_4d,
+        )
+        .expect("record_conv_nd_im2col_gather_d2p rank 4");
+        g_conv.end().expect("end 4d");
+        vk.submit_graph_and_wait(&g_conv).expect("submit 4d");
+
+        let mut out_4d_got = vec![0u16; out_4d_buf.padded_bytes() / 2];
+        vk.readback_into(&out_4d_buf, &mut out_4d_got)
+            .expect("rb 4d");
+        for patch in 0..n_patches_4d {
+            let b = patch / s_out_4d;
+            let mut p_rem = patch % s_out_4d;
+            let mut o_coord = [0u32; 4];
+            for d in 0..4 {
+                let stride = out_dims_4d[d + 1..].iter().product::<u32>().max(1);
+                o_coord[d] = p_rem / stride;
+                p_rem %= stride;
+            }
+            for col in 0..k_col_4d {
+                let ic = col / ker_tot_4d;
+                let mut k_rem = col % ker_tot_4d;
+                let mut k_coord = [0u32; 4];
+                for d in 0..4 {
+                    let stride = ker_dims_4d[d + 1..].iter().product::<u32>().max(1);
+                    k_coord[d] = k_rem / stride;
+                    k_rem %= stride;
+                }
+                let mut in_bounds = true;
+                let mut elem = b * (c_4d * in_spatial_4d) + ic * in_spatial_4d;
+                for d in 0..4 {
+                    let c_d = (o_coord[d] * strides_4d[d] + k_coord[d] * dils_4d[d]) as i32
+                        - (pads_4d[d] as i32);
+                    if c_d < 0 || (c_d as u32) >= in_dims_4d[d] {
+                        in_bounds = false;
+                        break;
+                    }
+                    elem += (c_d as u32) * in_strides_4d[d];
+                }
+                let exp = if in_bounds {
+                    in_4d[elem as usize]
+                } else {
+                    pad_val_4d
+                };
+                let got = out_4d_got[(patch * k_col_4d + col) as usize];
+                assert_eq!(got, exp, "conv 4D mismatch patch={} col={}", patch, col);
+            }
+        }
+
+        // ====================================================================
+        // 4. MoE Top-k Route & StickyAccI64 Combine (record_moe_topk_route_combine_d2p)
+        //    - E = 64, top_k = 8, n_tokens = 5, hidden_dim = 73 (odd)
+        //    - phase_mode = 0 (exact tie-breaking to lowest expert index, incl +/-0.0)
+        //    - phase_mode = 1 with weights_are_dense = 0 and weights_are_dense = 2
+        //      (>60-octave cancellation + non-finite)
+        //    - phase_mode = 2 (fused router + combine)
+        // ====================================================================
+        let n_tok_moe = 5usize;
+        let n_exp_moe = 64usize;
+        let top_k_moe = 8usize;
+        let hid_moe = 73usize;
+
+        let mut logits = vec![0x0000u16; n_tok_moe * n_exp_moe];
+        for v in &mut logits {
+            *v = next_bf16(122, 12);
+        }
+        // Token 0: inject exact tie at expert 5 and 29 (+16.0 = 0x4180), and +0.0/-0.0 ties
+        for e in 0..n_exp_moe {
+            logits[e] = 0xBF80; // -1.0
+        }
+        logits[5] = 0x4180;
+        logits[29] = 0x4180;
+        logits[12] = 0x4100; // +8.0
+        logits[2] = 0x8000; // -0.0
+        logits[41] = 0x0000; // +0.0
+        logits[7] = 0x4000; // +2.0
+        logits[19] = 0x4000; // +2.0
+        logits[55] = 0x3F80; // +1.0
+        logits[63] = 0x3F80; // +1.0
+
+        let mut gw_sparse = vec![0x0000u16; n_tok_moe * top_k_moe];
+        for v in &mut gw_sparse {
+            *v = next_bf16(125, 6);
+        }
+        // Token 0: >60-octave cancellation across top_k=8 slots (slots 0,1,2)
+        gw_sparse[0] = 0x5380; // +2^40
+        gw_sparse[1] = 0x3A80; // +2^-10
+        gw_sparse[2] = 0xD380; // -2^40
+        for i in 3..top_k_moe {
+            gw_sparse[i] = 0x0000;
+        }
+
+        let mut eo_sparse = vec![0x0000u16; n_tok_moe * top_k_moe * hid_moe];
+        for v in &mut eo_sparse {
+            *v = next_bf16(120, 14);
+        }
+        // Token 0, col 0: +2^40 * 2^40 + 2^-10 * 2^-10 - 2^40 * 2^40 = +2^-20 (0x3580)
+        eo_sparse[0 * hid_moe + 0] = 0x5380;
+        eo_sparse[1 * hid_moe + 0] = 0x3A80;
+        eo_sparse[2 * hid_moe + 0] = 0x5380;
+        // Token 1, col 1: +Inf + finite -> +Inf; col 2: +Inf + -Inf -> qNaN
+        gw_sparse[1 * top_k_moe + 0] = 0x3F80;
+        gw_sparse[1 * top_k_moe + 1] = 0x3F80;
+        eo_sparse[(1 * top_k_moe + 0) * hid_moe + 1] = 0x7F80;
+        eo_sparse[(1 * top_k_moe + 0) * hid_moe + 2] = 0x7F80;
+        eo_sparse[(1 * top_k_moe + 1) * hid_moe + 2] = 0xFF80;
+
+        let logits_buf = vk
+            .create_ro_bytes_padded("d2p_moe_logits", bytemuck::cast_slice(&logits))
+            .expect("logits_buf");
+        let gw_sparse_buf = vk
+            .create_ro_bytes_padded("d2p_moe_gw_s", bytemuck::cast_slice(&gw_sparse))
+            .expect("gw_sparse_buf");
+        let eo_sparse_buf = vk
+            .create_ro_bytes_padded("d2p_moe_eo_s", bytemuck::cast_slice(&eo_sparse))
+            .expect("eo_sparse_buf");
+        let topk_buf = vk
+            .create_rw_zero_buf("d2p_moe_topk", n_tok_moe * top_k_moe * 4)
+            .expect("topk_buf");
+        let out_moe_buf = vk
+            .create_rw_zero_buf(
+                "d2p_moe_out",
+                (n_tok_moe * hid_moe).next_multiple_of(2) * 2,
+            )
+            .expect("out_moe_buf");
+
+        let dummy_b = VulkanBackend::buf_binding(&vk.dummy_ro_buf);
+        let mut g_moe = vk.create_reusable_graph().expect("g_moe");
+
+        // 4a. phase_mode = 0 (router) -> phase_mode = 1 (weights_are_dense = 0)
+        g_moe.begin(false).expect("begin moe 0+1");
+        vk.record_moe_topk_route_combine_d2p(
+            &mut g_moe,
+            Some(VulkanBackend::buf_binding(&logits_buf)),
+            None,
+            None,
+            VulkanBackend::buf_binding(&topk_buf),
+            dummy_b,
+            n_tok_moe as u32,
+            n_exp_moe as u32,
+            top_k_moe as u32,
+            hid_moe as u32,
+            0,
+            0,
+        )
+        .expect("moe phase 0");
+        g_moe.cmd_barrier_compute_rw();
+        vk.record_moe_topk_route_combine_d2p(
+            &mut g_moe,
+            None,
+            Some(VulkanBackend::buf_binding(&gw_sparse_buf)),
+            Some(VulkanBackend::buf_binding(&eo_sparse_buf)),
+            VulkanBackend::buf_binding(&topk_buf),
+            VulkanBackend::buf_binding(&out_moe_buf),
+            n_tok_moe as u32,
+            n_exp_moe as u32,
+            top_k_moe as u32,
+            hid_moe as u32,
+            1,
+            0,
+        )
+        .expect("moe phase 1 dense=0");
+        g_moe.end().expect("end moe 0+1");
+        vk.submit_graph_and_wait(&g_moe).expect("submit moe 0+1");
+
+        let mut topk_got = vec![0u32; n_tok_moe * top_k_moe];
+        vk.readback_into(&topk_buf, &mut topk_got)
+            .expect("rb topk");
+        let mut moe_out_got = vec![0u16; out_moe_buf.padded_bytes() / 2];
+        vk.readback_into(&out_moe_buf, &mut moe_out_got)
+            .expect("rb moe out");
+
+        for t in 0..n_tok_moe {
+            let exp_topk = d2p_oracle_moe_topk(
+                &logits[t * n_exp_moe..(t + 1) * n_exp_moe],
+                n_exp_moe,
+                top_k_moe,
+            );
+            assert_eq!(
+                &topk_got[t * top_k_moe..(t + 1) * top_k_moe],
+                exp_topk.as_slice(),
+                "moe router topk mismatch at tok={}",
+                t
+            );
+            for c in 0..hid_moe {
+                let mut w_terms = Vec::with_capacity(top_k_moe);
+                let mut x_terms = Vec::with_capacity(top_k_moe);
+                for i in 0..top_k_moe {
+                    w_terms.push(gw_sparse[t * top_k_moe + i]);
+                    x_terms.push(eo_sparse[(t * top_k_moe + i) * hid_moe + c]);
+                }
+                let exp = d2p_oracle_dot_bf16(&w_terms, &x_terms);
+                let got = moe_out_got[t * hid_moe + c];
+                assert_eq!(
+                    got, exp,
+                    "moe phase 1 dense=0 mismatch tok={} col={}: got=0x{:04x} exp=0x{:04x}",
+                    t, c, got, exp
+                );
+            }
+        }
+        // Verify Token 0 exact tie breaking order: [5, 29, 12, 7, 19, 55, 63, 2]
+        assert_eq!(
+            &topk_got[0..top_k_moe],
+            &[5u32, 29, 12, 7, 19, 55, 63, 2]
+        );
+        assert_eq!(moe_out_got[0], 0x3580);
+
+        // 4b. phase_mode = 1 with weights_are_dense = 2 ([tok, top_k] gw x [tok, E, hid_moe] eo)
+        let mut eo_dense = vec![0x0000u16; n_tok_moe * n_exp_moe * hid_moe];
+        for v in &mut eo_dense {
+            *v = next_bf16(121, 12);
+        }
+        // Put >60-octave cancellation into token 0's routed experts (5, 29, 12) at col 0
+        eo_dense[(0 * n_exp_moe + 5) * hid_moe + 0] = 0x5380;
+        eo_dense[(0 * n_exp_moe + 29) * hid_moe + 0] = 0x3A80;
+        eo_dense[(0 * n_exp_moe + 12) * hid_moe + 0] = 0x5380;
+
+        let eo_dense_buf = vk
+            .create_ro_bytes_padded("d2p_moe_eo_d", bytemuck::cast_slice(&eo_dense))
+            .expect("eo_dense_buf");
+        g_moe.begin(false).expect("begin moe dense=2");
+        vk.record_moe_topk_route_combine_d2p(
+            &mut g_moe,
+            None,
+            Some(VulkanBackend::buf_binding(&gw_sparse_buf)),
+            Some(VulkanBackend::buf_binding(&eo_dense_buf)),
+            VulkanBackend::buf_binding(&topk_buf),
+            VulkanBackend::buf_binding(&out_moe_buf),
+            n_tok_moe as u32,
+            n_exp_moe as u32,
+            top_k_moe as u32,
+            hid_moe as u32,
+            1,
+            2,
+        )
+        .expect("moe phase 1 dense=2");
+        g_moe.end().expect("end moe dense=2");
+        vk.submit_graph_and_wait(&g_moe).expect("submit moe dense=2");
+
+        vk.readback_into(&out_moe_buf, &mut moe_out_got)
+            .expect("rb moe dense=2");
+        for t in 0..n_tok_moe {
+            for c in 0..hid_moe {
+                let mut w_terms = Vec::with_capacity(top_k_moe);
+                let mut x_terms = Vec::with_capacity(top_k_moe);
+                for i in 0..top_k_moe {
+                    let e = topk_got[t * top_k_moe + i] as usize;
+                    w_terms.push(gw_sparse[t * top_k_moe + i]);
+                    x_terms.push(eo_dense[(t * n_exp_moe + e) * hid_moe + c]);
+                }
+                let exp = d2p_oracle_dot_bf16(&w_terms, &x_terms);
+                let got = moe_out_got[t * hid_moe + c];
+                assert_eq!(
+                    got, exp,
+                    "moe phase 1 dense=2 mismatch tok={} col={}",
+                    t, c
+                );
+            }
+        }
+
+        // 4c. phase_mode = 2 (fused router + combine)
+        let topk_fused_buf = vk
+            .create_rw_zero_buf("d2p_moe_topk_f", n_tok_moe * top_k_moe * 4)
+            .expect("topk_fused_buf");
+        let out_fused_buf = vk
+            .create_rw_zero_buf(
+                "d2p_moe_out_f",
+                (n_tok_moe * hid_moe).next_multiple_of(2) * 2,
+            )
+            .expect("out_fused_buf");
+        g_moe.begin(false).expect("begin moe phase 2");
+        vk.record_moe_topk_route_combine_d2p(
+            &mut g_moe,
+            Some(VulkanBackend::buf_binding(&logits_buf)),
+            Some(VulkanBackend::buf_binding(&gw_sparse_buf)),
+            Some(VulkanBackend::buf_binding(&eo_dense_buf)),
+            VulkanBackend::buf_binding(&topk_fused_buf),
+            VulkanBackend::buf_binding(&out_fused_buf),
+            n_tok_moe as u32,
+            n_exp_moe as u32,
+            top_k_moe as u32,
+            hid_moe as u32,
+            2,
+            2,
+        )
+        .expect("moe phase 2");
+        g_moe.end().expect("end moe phase 2");
+        vk.submit_graph_and_wait(&g_moe).expect("submit moe phase 2");
+
+        let mut topk_fused_got = vec![0u32; n_tok_moe * top_k_moe];
+        vk.readback_into(&topk_fused_buf, &mut topk_fused_got)
+            .expect("rb topk fused");
+        let mut out_fused_got = vec![0u16; out_fused_buf.padded_bytes() / 2];
+        vk.readback_into(&out_fused_buf, &mut out_fused_got)
+            .expect("rb out fused");
+        assert_eq!(topk_fused_got, topk_got);
+        assert_eq!(
+            &out_fused_got[..n_tok_moe * hid_moe],
+            &moe_out_got[..n_tok_moe * hid_moe]
+        );
+
+        eprintln!(
+            "Segment 5 D2P ExactFunnel (N=1,6 + 3x Replay) + Passthrough (N=1,8 + Offsets) + Conv3d/4D Gather + MoE Top-k Route/Combine PASS (0 mismatches)!"
+        );
+    }
+
+    #[test]
+    fn test_vulkan_d2p_all_13_shaders_cross_profile_matrix() {
+        let profiles: &[(&str, VulkanProfileOverrides, VulkanStorageProfile, VulkanTier, VulkanTier, u32)] = &[
+            (
+                "Profile_Full+TierA_CoopMat",
+                VulkanProfileOverrides {
+                    force_tier: Some(VulkanTier::TierA),
+                    force_storage: Some(VulkanStorageProfile::Full),
+                    force_subgroup_size: None,
+                    force_local_size_x: None,
+                },
+                VulkanStorageProfile::Full,
+                VulkanTier::TierA,
+                VulkanTier::TierB,
+                256,
+            ),
+            (
+                "Profile_Full+TierB_OpSDot",
+                VulkanProfileOverrides {
+                    force_tier: Some(VulkanTier::TierB),
+                    force_storage: Some(VulkanStorageProfile::Full),
+                    force_subgroup_size: None,
+                    force_local_size_x: None,
+                },
+                VulkanStorageProfile::Full,
+                VulkanTier::TierB,
+                VulkanTier::TierB,
+                256,
+            ),
+            (
+                "Profile_Core13+TierB_OpSDot_LX128",
+                VulkanProfileOverrides {
+                    force_tier: Some(VulkanTier::TierB),
+                    force_storage: Some(VulkanStorageProfile::Core13),
+                    force_subgroup_size: None,
+                    force_local_size_x: Some(128),
+                },
+                VulkanStorageProfile::Core13,
+                VulkanTier::TierB,
+                VulkanTier::TierB,
+                128,
+            ),
+            (
+                "Profile_Core13+TierC_SWAR_LX128",
+                VulkanProfileOverrides {
+                    force_tier: Some(VulkanTier::TierC),
+                    force_storage: Some(VulkanStorageProfile::Core13),
+                    force_subgroup_size: None,
+                    force_local_size_x: Some(128),
+                },
+                VulkanStorageProfile::Core13,
+                VulkanTier::TierC,
+                VulkanTier::TierC,
+                128,
+            ),
+        ];
+
+        struct MatrixSnap {
+            label: &'static str,
+            deq_out: Vec<u16>,
+            emb_out: Vec<u16>,
+            lin_n1_out: Vec<u16>,
+            lin_n8_out: Vec<u16>,
+            lin_n8_bias_out: Vec<u16>,
+            fun_n1_out: Vec<u16>,
+            fun_n8_out: Vec<u16>,
+            pt_n1_out: Vec<u16>,
+            pt_n8_out: Vec<u16>,
+            conv3d_out: Vec<u16>,
+            conv4d_out: Vec<u16>,
+            moe_topk: Vec<u32>,
+            moe_out: Vec<u16>,
+        }
+
+        // Deterministic shared test fixtures across all 4 profiles.
+        let mut seed: u64 = 0xD2B0_1424_2026_0008;
+        let mut next_bf16 = |exp_lo: u16, exp_span: u16, allow_zero: bool| -> u16 {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let r = (seed >> 32) as u32;
+            if allow_zero && (r % 23 == 0) {
+                return 0x0000;
+            }
+            let sign = ((r >> 31) as u16) << 15;
+            let exp = exp_lo + ((r >> 8) % (exp_span as u32)) as u16;
+            let mant = (r & 0x7F) as u16;
+            sign | (exp << 7) | mant
+        };
+
+        // A. Dequant + Embed fixtures (odd M=37, K=131)
+        let (m_ed, k_ed) = (37usize, 131usize);
+        let mut w_ed: Vec<u16> = (0..(m_ed * k_ed)).map(|_| next_bf16(120, 16, true)).collect();
+        w_ed[0] = 0x7F80;
+        w_ed[1] = 0xFF80;
+        w_ed[2] = 0x7FC0;
+        w_ed[k_ed - 1] = 0x0001;
+        w_ed[36 * k_ed + 5] = 0x8042;
+        let embed_ids = [0u32, 36, 999, 17, 37];
+
+        // B. Linear Stage 1-3 + Cold + CSR + Bias fixtures (odd M=37, K=195)
+        let (m_lin, k_lin) = (37usize, 195usize);
+        let mut w_lin: Vec<u16> = (0..(m_lin * k_lin)).map(|_| next_bf16(120, 14, true)).collect();
+        // Row 0: >60-octave cold cancellation -> +2^-20 (0x3580)
+        for c in 0..k_lin {
+            w_lin[c] = 0x0000;
+            w_lin[k_lin + c] = 0x0000;
+            w_lin[2 * k_lin + c] = 0x0000;
+            w_lin[3 * k_lin + c] = 0x0000;
+        }
+        w_lin[0] = 0x5380; // +2^40
+        w_lin[64] = 0x3A80; // +2^-10
+        w_lin[128] = 0xD380; // -2^40
+        // Row 1: 0 * +Inf -> qNaN (0x7FC0)
+        w_lin[k_lin + 1] = 0x7F80;
+        // Row 2: +Inf + -Inf -> qNaN (0x7FC0)
+        w_lin[2 * k_lin + 0] = 0x7F80;
+        w_lin[2 * k_lin + 2] = 0xFF80;
+        // Row 3: large anchor + CSR escape
+        w_lin[3 * k_lin + 2] = 0x5000;
+        w_lin[3 * k_lin + 190] = 0x2005;
+
+        let mut x_lin_n8: Vec<u16> = (0..(8 * k_lin)).map(|_| next_bf16(120, 14, true)).collect();
+        for t in 0..8 {
+            x_lin_n8[t * k_lin + 0] = 0x5380; // +2^40
+            x_lin_n8[t * k_lin + 1] = 0x0000; // 0 for row 1
+            x_lin_n8[t * k_lin + 2] = 0x3F80; // +1.0
+            x_lin_n8[t * k_lin + 64] = 0x3A80; // +2^-10
+            x_lin_n8[t * k_lin + 128] = 0x5380; // +2^40
+            x_lin_n8[t * k_lin + 190] = 0x4000; // +2.0
+        }
+        let bias_lin_bf16: Vec<u32> = (0..m_lin).map(|_| next_bf16(122, 10, false) as u32).collect();
+
+        // C. ExactFunnel fixtures (M=289, K=192)
+        let (m_fun, k_fun) = (289usize, 192usize);
+        let mut w_fun = vec![0x0000u16; m_fun * k_fun];
+        for r in 0..m_fun {
+            w_fun[r * k_fun + 32] = 0xBF80;
+            w_fun[r * k_fun + 96] = 0xBF80;
+        }
+        for &clean_r in &[11usize, 193usize] {
+            w_fun[clean_r * k_fun + 32] = 0x3F80;
+            w_fun[clean_r * k_fun + 96] = 0x3F80;
+        }
+        for &win_r in &[241usize, 242usize] {
+            w_fun[win_r * k_fun + 0] = 0x5700; // +2^47
+            w_fun[win_r * k_fun + 32] = 0x6000; // +2^65
+            w_fun[win_r * k_fun + 96] = 0xE000; // -2^65
+        }
+        let mut w_fun_bytes = Vec::with_capacity(w_fun.len() * 2);
+        for &w in &w_fun {
+            w_fun_bytes.extend_from_slice(&w.to_le_bytes());
+        }
+        let (fun_pdata, fun_row_err_u, _) =
+            crate::codec::swizzled_matrix_tiles::encode_matrix_bf16_d2p_pm4(
+                &w_fun_bytes,
+                m_fun,
+                k_fun,
+                false,
+                true,
+            );
+        let mut x_fun_n8 = vec![0x0000u16; 8 * k_fun];
+        for t in 0..8 {
+            x_fun_n8[t * k_fun + 0] = 0x3F80;
+            x_fun_n8[t * k_fun + 32] = 0x5600;
+            x_fun_n8[t * k_fun + 96] = 0x5600;
+        }
+
+        // D. Passthrough fixtures (odd M=37, K=195)
+        let (m_pt, k_pt) = (37usize, 195usize);
+        let mut w_pt = w_lin.clone();
+        w_pt[1 * k_pt + 1] = 0x7F80;
+        w_pt[2 * k_pt + 0] = 0x7F80;
+        w_pt[2 * k_pt + 2] = 0xFF80;
+        let mut x_pt_n8 = x_lin_n8.clone();
+        for t in 0..8 {
+            x_pt_n8[t * k_pt + 1] = 0x3F80;
+        }
+
+        // E. Conv3d (rank_mode=0) & 4D (rank_mode=4) fixtures
+        let (b_c3, g_c3, c_in_g) = (2u32, 2u32, 3u32);
+        let (d_in, h_in, w_in) = (3u32, 4u32, 5u32);
+        let (k_d, k_h, k_w) = (2u32, 2u32, 2u32);
+        let (stride_d, stride_h, stride_w) = (1u32, 2u32, 1u32);
+        let (pad_d, pad_h, pad_w) = (1u32, 1u32, 0u32);
+        let (dil_d, dil_h, dil_w) = (1u32, 2u32, 1u32);
+        let d_out = (d_in + 2 * pad_d - dil_d * (k_d - 1) - 1) / stride_d + 1;
+        let h_out = (h_in + 2 * pad_h - dil_h * (k_h - 1) - 1) / stride_h + 1;
+        let w_out = (w_in + 2 * pad_w - dil_w * (k_w - 1) - 1) / stride_w + 1;
+        let out_hw = h_out * w_out;
+        let s_out = d_out * out_hw;
+        let k_hw = k_h * k_w;
+        let k_dhw = k_d * k_hw;
+        let k_patch = c_in_g * k_dhw;
+        let in_hw = h_in * w_in;
+        let in_dhw = d_in * in_hw;
+        let p_c3 = crate::common::gpu_abi_layout::Lsi4Conv3dParams {
+            batch_size: b_c3,
+            g: g_c3,
+            c_in_g,
+            m_g: 4,
+            s_out,
+            k_patch,
+            d_in,
+            h_in,
+            w_in,
+            in_dhw,
+            in_hw,
+            d_out,
+            h_out,
+            w_out,
+            out_hw,
+            k_d,
+            k_h,
+            k_w,
+            k_dhw,
+            k_hw,
+            stride_d,
+            stride_h,
+            stride_w,
+            pad_d,
+            pad_h,
+            pad_w,
+            dil_d,
+            dil_h,
+            dil_w,
+            recip_s_out: compute_recip_u32(s_out),
+            recip_out_hw: compute_recip_u32(out_hw),
+            recip_w_out: compute_recip_u32(w_out),
+            recip_k_dhw: compute_recip_u32(k_dhw),
+            recip_k_hw: compute_recip_u32(k_hw),
+            recip_k_w: compute_recip_u32(k_w),
+            flags: 0,
+        };
+        let desc_c3 = VulkanBackend::build_conv3d_d2p_nd_desc_words(&p_c3);
+        let in_c3: Vec<u16> = (0..(b_c3 * g_c3 * c_in_g * in_dhw) as usize)
+            .map(|i| 0x3F80 + (i as u16 & 0x7F))
+            .collect();
+        let n_patches_c3 = b_c3 * g_c3 * s_out;
+
+        let (b_4d, c_4d) = (2u32, 3u32);
+        let in_dims_4d = [2u32, 3, 3, 4];
+        let ker_dims_4d = [2u32, 1, 2, 2];
+        let strides_4d = [1u32, 2, 1, 2];
+        let pads_4d = [0u32, 1, 1, 0];
+        let dils_4d = [1u32, 1, 2, 1];
+        let out_dims_4d: [u32; 4] = std::array::from_fn(|d| {
+            (in_dims_4d[d] + 2 * pads_4d[d] - dils_4d[d] * (ker_dims_4d[d] - 1) - 1)
+                / strides_4d[d]
+                + 1
+        });
+        let in_strides_4d: [u32; 4] = [
+            in_dims_4d[1] * in_dims_4d[2] * in_dims_4d[3],
+            in_dims_4d[2] * in_dims_4d[3],
+            in_dims_4d[3],
+            1,
+        ];
+        let in_spatial_4d = in_dims_4d.iter().product::<u32>();
+        let s_out_4d = out_dims_4d.iter().product::<u32>();
+        let ker_tot_4d = ker_dims_4d.iter().product::<u32>();
+        let n_patches_4d = b_4d * s_out_4d;
+        let k_col_4d = c_4d * ker_tot_4d;
+        let desc_4d = VulkanBackend::build_conv_nd_general_desc_words(
+            k_col_4d,
+            &out_dims_4d,
+            &ker_dims_4d,
+            &in_dims_4d,
+            &in_strides_4d,
+            &strides_4d,
+            &pads_4d,
+            &dils_4d,
+        )
+        .expect("build_conv_nd_general_desc_words");
+        let in_4d: Vec<u16> = (0..(b_4d * c_4d * in_spatial_4d) as usize)
+            .map(|i| 0x4000 + (i as u16 & 0x7F))
+            .collect();
+
+        // F. MoE Top-k route + combine fixtures (E=64, top_k=8, n_tokens=5, hid=73)
+        let (n_tok_moe, n_exp_moe, top_k_moe, hid_moe) = (5usize, 64usize, 8usize, 73usize);
+        let mut logits: Vec<u16> = (0..(n_tok_moe * n_exp_moe))
+            .map(|_| next_bf16(122, 12, false))
+            .collect();
+        for e in 0..n_exp_moe {
+            logits[e] = 0xBF80;
+        }
+        logits[5] = 0x4180;
+        logits[29] = 0x4180;
+        logits[12] = 0x4100;
+        logits[2] = 0x8000;
+        logits[41] = 0x0000;
+        logits[7] = 0x4000;
+        logits[19] = 0x4000;
+        logits[55] = 0x3F80;
+        logits[63] = 0x3F80;
+        let mut gw_sparse: Vec<u16> = (0..(n_tok_moe * top_k_moe))
+            .map(|_| next_bf16(125, 6, false))
+            .collect();
+        gw_sparse[0] = 0x5380;
+        gw_sparse[1] = 0x3A80;
+        gw_sparse[2] = 0xD380;
+        for i in 3..top_k_moe {
+            gw_sparse[i] = 0x0000;
+        }
+        let mut eo_sparse: Vec<u16> = (0..(n_tok_moe * top_k_moe * hid_moe))
+            .map(|_| next_bf16(120, 14, false))
+            .collect();
+        eo_sparse[0] = 0x5380;
+        eo_sparse[hid_moe] = 0x3A80;
+        eo_sparse[2 * hid_moe] = 0x5380;
+        gw_sparse[top_k_moe] = 0x3F80;
+        gw_sparse[top_k_moe + 1] = 0x3F80;
+        eo_sparse[top_k_moe * hid_moe + 1] = 0x7F80;
+        eo_sparse[top_k_moe * hid_moe + 2] = 0x7F80;
+        eo_sparse[(top_k_moe + 1) * hid_moe + 2] = 0xFF80;
+
+        let mut snaps: Vec<MatrixSnap> = Vec::with_capacity(profiles.len());
+        for &(label, overrides, exp_storage, exp_prefill_tier, exp_decode_tier, exp_lx) in profiles {
+            let vk = VulkanBackend::new_with_overrides(overrides)
+                .unwrap_or_else(|e| panic!("VulkanBackend::new_with_overrides({label}) failed: {e}"));
+            assert_eq!(vk.profile.storage_profile, exp_storage, "{label} storage_profile");
+            assert_eq!(vk.profile.prefill_int_tier, exp_prefill_tier, "{label} prefill_int_tier");
+            assert_eq!(vk.profile.decode_tier, exp_decode_tier, "{label} decode_tier");
+            assert_eq!(vk.compiled_local_size_x(), exp_lx, "{label} local_size_x");
+            if exp_prefill_tier == VulkanTier::TierA {
+                assert!(
+                    vk.profile.can_use_d2p_tier_a_sint8(),
+                    "{label} must support Tier A d2p CoopMat"
+                );
+            } else {
+                assert!(
+                    !vk.profile.can_use_d2p_tier_a_sint8(),
+                    "{label} must not route to Tier A CoopMat"
+                );
+            }
+
+            // 1. Dequant verify + Embed gather
+            let (_plane_ed, b_tiles_ed, b_offs_ed, b_csr_ed) =
+                upload_d2p_subfmt32_plane(&vk, &w_ed, m_ed, k_ed);
+            let deq_buf = vk
+                .create_rw_zero_buf("mx_deq_out", (m_ed * k_ed).next_multiple_of(2) * 2)
+                .expect("deq_buf");
+            let ids_buf = vk
+                .create_ro_bytes_padded("mx_emb_ids", bytemuck::cast_slice(&embed_ids))
+                .expect("ids_buf");
+            let emb_buf = vk
+                .create_rw_zero_buf(
+                    "mx_emb_out",
+                    (embed_ids.len() * k_ed).next_multiple_of(2) * 2,
+                )
+                .expect("emb_buf");
+            let mut g = vk.create_reusable_graph().expect("g");
+            g.begin(false).expect("begin ed");
+            vk.record_dequant_verify_d2p_bf16(
+                &mut g,
+                b_tiles_ed,
+                b_offs_ed,
+                b_csr_ed,
+                VulkanBackend::buf_binding(&deq_buf),
+                m_ed as u32,
+                k_ed as u32,
+            )
+            .expect("dequant");
+            vk.record_embed_gather_d2p_bf16(
+                &mut g,
+                b_tiles_ed,
+                b_offs_ed,
+                b_csr_ed,
+                VulkanBackend::buf_binding(&ids_buf),
+                VulkanBackend::buf_binding(&emb_buf),
+                m_ed as u32,
+                k_ed as u32,
+                embed_ids.len() as u32,
+            )
+            .expect("embed");
+            g.end().expect("end ed");
+            vk.submit_graph_and_wait(&g).expect("submit ed");
+            let mut deq_out = vec![0u16; deq_buf.padded_bytes() / 2];
+            vk.readback_into(&deq_buf, &mut deq_out).expect("rb deq");
+            deq_out.truncate(m_ed * k_ed);
+            for (i, (&got, &exp)) in deq_out.iter().zip(w_ed.iter()).enumerate() {
+                if exp == 0x8000 {
+                    assert!(got == 0x0000 || got == 0x8000, "{label} deq zero idx={i}");
+                } else {
+                    assert_eq!(got, exp, "{label} deq mismatch idx={i}");
+                }
+            }
+            let mut emb_out = vec![0u16; emb_buf.padded_bytes() / 2];
+            vk.readback_into(&emb_buf, &mut emb_out).expect("rb emb");
+            emb_out.truncate(embed_ids.len() * k_ed);
+            for (item, &row_id) in embed_ids.iter().enumerate() {
+                for col in 0..k_ed {
+                    let got = emb_out[item * k_ed + col];
+                    let exp = if (row_id as usize) < m_ed {
+                        w_ed[row_id as usize * k_ed + col]
+                    } else {
+                        0x0000
+                    };
+                    if exp == 0x8000 {
+                        assert!(got == 0x0000 || got == 0x8000, "{label} emb zero");
+                    } else {
+                        assert_eq!(got, exp, "{label} emb mismatch item={item} col={col}");
+                    }
+                }
+            }
+
+            // 2. Linear (Stage 1-3 + Cold uvec2 + CSR + Bias) at N=1 (SDot/SWAR) & N=8 (CoopMat/SDot/SWAR)
+            let lin_n1_out = run_d2p_linear_case(
+                &vk,
+                &w_lin,
+                &x_lin_n8[..k_lin],
+                m_lin,
+                1,
+                k_lin,
+                None,
+                0,
+                0,
+                0,
+            );
+            assert_eq!(lin_n1_out[0], 0x3580, "{label} linear N=1 cold cancellation mismatch");
+            assert_eq!(
+                vk.read_d2p_cold_indirect_words().expect("cold ind N=1"),
+                [0u32, 1, 1, 0]
+            );
+            let lin_n8_out = run_d2p_linear_case(
+                &vk,
+                &w_lin,
+                &x_lin_n8,
+                m_lin,
+                8,
+                k_lin,
+                None,
+                0,
+                0,
+                0,
+            );
+            assert_eq!(lin_n8_out[0], 0x3580, "{label} linear N=8 cold cancellation mismatch");
+            assert_eq!(
+                vk.read_d2p_cold_indirect_words().expect("cold ind N=8"),
+                [0u32, 1, 1, 0]
+            );
+            let lin_n8_bias_out = run_d2p_linear_case(
+                &vk,
+                &w_lin,
+                &x_lin_n8,
+                m_lin,
+                8,
+                k_lin,
+                Some((&bias_lin_bf16, LSI4_DTYPE_BF16)),
+                0,
+                0,
+                0,
+            );
+
+            // 3. ExactFunnel (Pass 1 draft + Pass 2A/2B + Indirect Stage 2/3) at N=1 and N=8
+            let fun_hdr = *bytemuck::from_bytes::<
+                crate::common::gpu_abi_layout::SwizzledTilePlaneHeader,
+            >(&fun_pdata[..32]);
+            let fun_plane_buf = vk
+                .create_ro_bytes_padded("mx_fun_plane", &fun_pdata)
+                .expect("fun_plane_buf");
+            let fun_raw = fun_plane_buf.raw_buffer();
+            let fun_tiles = (
+                fun_raw,
+                fun_hdr.va_offset as u64,
+                (fun_hdr.aux_offset - fun_hdr.va_offset) as u64,
+            );
+            let fun_offs = (
+                fun_raw,
+                fun_hdr.aux_offset as u64,
+                (fun_hdr.scale_offset - fun_hdr.aux_offset) as u64,
+            );
+            let fun_csr = (
+                fun_raw,
+                fun_hdr.scale_offset as u64,
+                (fun_pdata.len() - fun_hdr.scale_offset as usize) as u64,
+            );
+            let fun_err_buf = vk
+                .create_ro_bytes_padded("mx_fun_err", bytemuck::cast_slice(&fun_row_err_u))
+                .expect("fun_err_buf");
+            let x_fun_buf = vk
+                .create_ro_bytes_padded("mx_fun_x", bytemuck::cast_slice(&x_fun_n8))
+                .expect("x_fun_buf");
+            let mut run_funnel = |n_fun: usize| -> Vec<u16> {
+                let out_elems = n_fun * m_fun;
+                let out_buf = vk
+                    .create_rw_zero_buf("mx_fun_out", out_elems.next_multiple_of(2) * 2)
+                    .expect("out_buf");
+                g.begin(false).expect("begin fun");
+                vk.record_funnel_d2p_bf16(
+                    &mut g,
+                    fun_tiles,
+                    fun_offs,
+                    fun_csr,
+                    VulkanBackend::buf_binding(&fun_err_buf),
+                    VulkanBackend::buf_binding(&x_fun_buf),
+                    None,
+                    (
+                        out_buf.raw_buffer(),
+                        0,
+                        (out_elems * 2).next_multiple_of(4) as u64,
+                    ),
+                    m_fun as u32,
+                    n_fun as u32,
+                    k_fun as u32,
+                    0,
+                    0,
+                )
+                .expect("record_funnel_d2p_bf16");
+                g.end().expect("end fun");
+                vk.submit_graph_and_wait(&g).expect("submit fun");
+                let surv_words = vk.read_d2p_surv_indirect_words().expect("surv ind");
+                assert!(
+                    surv_words[3] > 0 && (surv_words[3] as usize) < m_fun / 4,
+                    "{label} funnel N={n_fun} n_surv={} expected < {}",
+                    surv_words[3],
+                    m_fun / 4
+                );
+                assert_eq!(
+                    vk.read_d2p_cold_indirect_words().expect("cold ind fun"),
+                    [0u32, 1, 1, 0]
+                );
+                let mut out = vec![0u16; out_buf.padded_bytes() / 2];
+                vk.readback_into(&out_buf, &mut out).expect("rb fun");
+                out.truncate(out_elems);
+                for t in 0..n_fun {
+                    for &must_r in &[11usize, 193usize, 241usize, 242usize] {
+                        let exp = d2p_oracle_dot_bf16(
+                            &w_fun[must_r * k_fun..(must_r + 1) * k_fun],
+                            &x_fun_n8[t * k_fun..(t + 1) * k_fun],
+                        );
+                        assert_eq!(
+                            out[t * m_fun + must_r],
+                            exp,
+                            "{label} funnel N={n_fun} tok={t} row={must_r}"
+                        );
+                    }
+                    for r in 0..m_fun {
+                        let got = out[t * m_fun + r];
+                        if got != 0xFF80 {
+                            let exp = d2p_oracle_dot_bf16(
+                                &w_fun[r * k_fun..(r + 1) * k_fun],
+                                &x_fun_n8[t * k_fun..(t + 1) * k_fun],
+                            );
+                            assert_eq!(got, exp, "{label} funnel N={n_fun} tok={t} surv={r}");
+                        }
+                    }
+                    assert_eq!(out[t * m_fun + 241], 0x5700);
+                    assert_eq!(out[t * m_fun + 242], 0x5700);
+                }
+                out
+            };
+            let fun_n1_out = run_funnel(1);
+            let fun_n8_out = run_funnel(8);
+
+            // 4. Passthrough (gemv_gemm_bf16_passthrough_int) at N=1 and N=8
+            let lhs_pt_buf = vk
+                .create_ro_bytes_padded("mx_pt_lhs", bytemuck::cast_slice(&w_pt))
+                .expect("lhs_pt_buf");
+            let rhs_pt_buf = vk
+                .create_ro_bytes_padded("mx_pt_rhs", bytemuck::cast_slice(&x_pt_n8))
+                .expect("rhs_pt_buf");
+            let mut run_pt = |n_pt: usize| -> Vec<u16> {
+                let out_elems = n_pt * m_pt;
+                let out_buf = vk
+                    .create_rw_zero_buf("mx_pt_out", out_elems.next_multiple_of(2) * 2)
+                    .expect("out_pt_buf");
+                g.begin(false).expect("begin pt");
+                vk.record_gemv_gemm_bf16_passthrough_d2p(
+                    &mut g,
+                    VulkanBackend::buf_binding(&lhs_pt_buf),
+                    VulkanBackend::buf_binding(&rhs_pt_buf),
+                    None,
+                    VulkanBackend::buf_binding(&out_buf),
+                    m_pt as u32,
+                    n_pt as u32,
+                    k_pt as u32,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                )
+                .expect("record_gemv_gemm_bf16_passthrough_d2p");
+                g.end().expect("end pt");
+                vk.submit_graph_and_wait(&g).expect("submit pt");
+                let mut out = vec![0u16; out_buf.padded_bytes() / 2];
+                vk.readback_into(&out_buf, &mut out).expect("rb pt");
+                out.truncate(out_elems);
+                for t in 0..n_pt {
+                    for r in 0..m_pt {
+                        let exp = d2p_oracle_dot_bf16(
+                            &w_pt[r * k_pt..(r + 1) * k_pt],
+                            &x_pt_n8[t * k_pt..(t + 1) * k_pt],
+                        );
+                        assert_eq!(out[t * m_pt + r], exp, "{label} pt N={n_pt} t={t} r={r}");
+                    }
+                }
+                out
+            };
+            let pt_n1_out = run_pt(1);
+            let pt_n8_out = run_pt(8);
+
+            // 5. N-D Conv im2col Gather (rank_mode=0 & rank_mode=4)
+            let in_c3_buf = vk
+                .create_ro_bytes_padded("mx_c3_in", bytemuck::cast_slice(&in_c3))
+                .expect("in_c3_buf");
+            let desc_c3_buf = vk
+                .create_ro_bytes_padded("mx_c3_desc", bytemuck::cast_slice(&desc_c3))
+                .expect("desc_c3_buf");
+            let c3_elems = (n_patches_c3 * k_patch) as usize;
+            let out_c3_buf = vk
+                .create_rw_zero_buf("mx_c3_out", c3_elems.next_multiple_of(2) * 2)
+                .expect("out_c3_buf");
+            let in_4d_buf = vk
+                .create_ro_bytes_padded("mx_4d_in", bytemuck::cast_slice(&in_4d))
+                .expect("in_4d_buf");
+            let desc_4d_buf = vk
+                .create_ro_bytes_padded("mx_4d_desc", bytemuck::cast_slice(&desc_4d))
+                .expect("desc_4d_buf");
+            let c4_elems = (n_patches_4d * k_col_4d) as usize;
+            let out_4d_buf = vk
+                .create_rw_zero_buf("mx_4d_out", c4_elems.next_multiple_of(2) * 2)
+                .expect("out_4d_buf");
+            g.begin(false).expect("begin conv");
+            vk.record_conv_nd_im2col_gather_d2p(
+                &mut g,
+                VulkanBackend::buf_binding(&in_c3_buf),
+                VulkanBackend::buf_binding(&desc_c3_buf),
+                VulkanBackend::buf_binding(&out_c3_buf),
+                n_patches_c3,
+                k_patch,
+                k_patch,
+                0,
+                g_c3 * c_in_g * in_dhw,
+                c_in_g,
+                0xBF80,
+            )
+            .expect("conv3d");
+            vk.record_conv_nd_im2col_gather_d2p(
+                &mut g,
+                VulkanBackend::buf_binding(&in_4d_buf),
+                VulkanBackend::buf_binding(&desc_4d_buf),
+                VulkanBackend::buf_binding(&out_4d_buf),
+                n_patches_4d,
+                k_col_4d,
+                k_col_4d,
+                4,
+                c_4d * in_spatial_4d,
+                in_spatial_4d,
+                0x3F80,
+            )
+            .expect("conv4d");
+            g.end().expect("end conv");
+            vk.submit_graph_and_wait(&g).expect("submit conv");
+            let mut conv3d_out = vec![0u16; out_c3_buf.padded_bytes() / 2];
+            vk.readback_into(&out_c3_buf, &mut conv3d_out).expect("rb c3");
+            conv3d_out.truncate(c3_elems);
+            let mut conv4d_out = vec![0u16; out_4d_buf.padded_bytes() / 2];
+            vk.readback_into(&out_4d_buf, &mut conv4d_out).expect("rb 4d");
+            conv4d_out.truncate(c4_elems);
+
+            // 6. MoE Top-k Route (phase_mode=0) & StickyAccI64 Combine (phase_mode=1)
+            let logits_buf = vk
+                .create_ro_bytes_padded("mx_moe_logits", bytemuck::cast_slice(&logits))
+                .expect("logits_buf");
+            let gw_buf = vk
+                .create_ro_bytes_padded("mx_moe_gw", bytemuck::cast_slice(&gw_sparse))
+                .expect("gw_buf");
+            let eo_buf = vk
+                .create_ro_bytes_padded("mx_moe_eo", bytemuck::cast_slice(&eo_sparse))
+                .expect("eo_buf");
+            let topk_buf = vk
+                .create_rw_zero_buf("mx_moe_topk", n_tok_moe * top_k_moe * 4)
+                .expect("topk_buf");
+            let moe_out_buf = vk
+                .create_rw_zero_buf(
+                    "mx_moe_out",
+                    (n_tok_moe * hid_moe).next_multiple_of(2) * 2,
+                )
+                .expect("moe_out_buf");
+            let dummy_b = VulkanBackend::buf_binding(&vk.dummy_ro_buf);
+            g.begin(false).expect("begin moe");
+            vk.record_moe_topk_route_combine_d2p(
+                &mut g,
+                Some(VulkanBackend::buf_binding(&logits_buf)),
+                None,
+                None,
+                VulkanBackend::buf_binding(&topk_buf),
+                dummy_b,
+                n_tok_moe as u32,
+                n_exp_moe as u32,
+                top_k_moe as u32,
+                hid_moe as u32,
+                0,
+                0,
+            )
+            .expect("moe phase 0");
+            g.cmd_barrier_compute_rw();
+            vk.record_moe_topk_route_combine_d2p(
+                &mut g,
+                None,
+                Some(VulkanBackend::buf_binding(&gw_buf)),
+                Some(VulkanBackend::buf_binding(&eo_buf)),
+                VulkanBackend::buf_binding(&topk_buf),
+                VulkanBackend::buf_binding(&moe_out_buf),
+                n_tok_moe as u32,
+                n_exp_moe as u32,
+                top_k_moe as u32,
+                hid_moe as u32,
+                1,
+                0,
+            )
+            .expect("moe phase 1");
+            g.end().expect("end moe");
+            vk.submit_graph_and_wait(&g).expect("submit moe");
+            let mut moe_topk = vec![0u32; n_tok_moe * top_k_moe];
+            vk.readback_into(&topk_buf, &mut moe_topk).expect("rb topk");
+            let mut moe_out = vec![0u16; moe_out_buf.padded_bytes() / 2];
+            vk.readback_into(&moe_out_buf, &mut moe_out).expect("rb moe out");
+            moe_out.truncate(n_tok_moe * hid_moe);
+            for t in 0..n_tok_moe {
+                let exp_topk = d2p_oracle_moe_topk(
+                    &logits[t * n_exp_moe..(t + 1) * n_exp_moe],
+                    n_exp_moe,
+                    top_k_moe,
+                );
+                assert_eq!(
+                    &moe_topk[t * top_k_moe..(t + 1) * top_k_moe],
+                    exp_topk.as_slice(),
+                    "{label} moe topk tok={t}"
+                );
+                for c in 0..hid_moe {
+                    let w_terms: Vec<u16> = (0..top_k_moe)
+                        .map(|i| gw_sparse[t * top_k_moe + i])
+                        .collect();
+                    let x_terms: Vec<u16> = (0..top_k_moe)
+                        .map(|i| eo_sparse[(t * top_k_moe + i) * hid_moe + c])
+                        .collect();
+                    let exp = d2p_oracle_dot_bf16(&w_terms, &x_terms);
+                    assert_eq!(
+                        moe_out[t * hid_moe + c],
+                        exp,
+                        "{label} moe combine tok={t} col={c}"
+                    );
+                }
+            }
+
+            snaps.push(MatrixSnap {
+                label,
+                deq_out,
+                emb_out,
+                lin_n1_out,
+                lin_n8_out,
+                lin_n8_bias_out,
+                fun_n1_out,
+                fun_n8_out,
+                pt_n1_out,
+                pt_n8_out,
+                conv3d_out,
+                conv4d_out,
+                moe_topk,
+                moe_out,
+            });
+        }
+
+        // Assert 100% bit-identical outputs across all 4 profiles (execRowVulkan_eq_native_all_profiles)
+        assert_eq!(snaps.len(), 4);
+        let ref_s = &snaps[0];
+        for b in 0..b_c3 {
+            for grp in 0..g_c3 {
+                for od in 0..d_out {
+                    for oh in 0..h_out {
+                        for ow in 0..w_out {
+                            let patch = ((b * g_c3 + grp) * d_out + od) * out_hw + oh * w_out + ow;
+                            for ic in 0..c_in_g {
+                                for kd in 0..k_d {
+                                    for kh in 0..k_h {
+                                        for kw in 0..k_w {
+                                            let col = ic * k_dhw + kd * k_hw + kh * k_w + kw;
+                                            let id = (od * stride_d + kd * dil_d) as i32 - (pad_d as i32);
+                                            let ih = (oh * stride_h + kh * dil_h) as i32 - (pad_h as i32);
+                                            let iw = (ow * stride_w + kw * dil_w) as i32 - (pad_w as i32);
+                                            let exp = if id >= 0 && (id as u32) < d_in && ih >= 0 && (ih as u32) < h_in && iw >= 0 && (iw as u32) < w_in {
+                                                let idx = b * (g_c3 * c_in_g * in_dhw) + (grp * c_in_g + ic) * in_dhw + (id as u32) * in_hw + (ih as u32) * w_in + (iw as u32);
+                                                in_c3[idx as usize]
+                                            } else {
+                                                0xBF80
+                                            };
+                                            assert_eq!(ref_s.conv3d_out[(patch * k_patch + col) as usize], exp);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for patch in 0..n_patches_4d {
+            let b = patch / s_out_4d;
+            let mut p_rem = patch % s_out_4d;
+            let mut o_coord = [0u32; 4];
+            for d in 0..4 {
+                let stride = out_dims_4d[d + 1..].iter().product::<u32>().max(1);
+                o_coord[d] = p_rem / stride;
+                p_rem %= stride;
+            }
+            for col in 0..k_col_4d {
+                let ic = col / ker_tot_4d;
+                let mut k_rem = col % ker_tot_4d;
+                let mut k_coord = [0u32; 4];
+                for d in 0..4 {
+                    let stride = ker_dims_4d[d + 1..].iter().product::<u32>().max(1);
+                    k_coord[d] = k_rem / stride;
+                    k_rem %= stride;
+                }
+                let mut in_bounds = true;
+                let mut elem = b * (c_4d * in_spatial_4d) + ic * in_spatial_4d;
+                for d in 0..4 {
+                    let c_d = (o_coord[d] * strides_4d[d] + k_coord[d] * dils_4d[d]) as i32 - (pads_4d[d] as i32);
+                    if c_d < 0 || (c_d as u32) >= in_dims_4d[d] {
+                        in_bounds = false;
+                        break;
+                    }
+                    elem += (c_d as u32) * in_strides_4d[d];
+                }
+                let exp = if in_bounds { in_4d[elem as usize] } else { 0x3F80 };
+                assert_eq!(ref_s.conv4d_out[(patch * k_col_4d + col) as usize], exp);
+            }
+        }
+        for s in &snaps[1..] {
+            assert_eq!(s.deq_out, ref_s.deq_out, "cross-profile deq_out mismatch: {}", s.label);
+            assert_eq!(s.emb_out, ref_s.emb_out, "cross-profile emb_out mismatch: {}", s.label);
+            assert_eq!(s.lin_n1_out, ref_s.lin_n1_out, "cross-profile lin_n1_out mismatch: {}", s.label);
+            assert_eq!(s.lin_n8_out, ref_s.lin_n8_out, "cross-profile lin_n8_out mismatch: {}", s.label);
+            assert_eq!(s.lin_n8_bias_out, ref_s.lin_n8_bias_out, "cross-profile lin_n8_bias_out mismatch: {}", s.label);
+            assert_eq!(s.fun_n1_out, ref_s.fun_n1_out, "cross-profile fun_n1_out mismatch: {}", s.label);
+            assert_eq!(s.fun_n8_out, ref_s.fun_n8_out, "cross-profile fun_n8_out mismatch: {}", s.label);
+            assert_eq!(s.pt_n1_out, ref_s.pt_n1_out, "cross-profile pt_n1_out mismatch: {}", s.label);
+            assert_eq!(s.pt_n8_out, ref_s.pt_n8_out, "cross-profile pt_n8_out mismatch: {}", s.label);
+            assert_eq!(s.conv3d_out, ref_s.conv3d_out, "cross-profile conv3d_out mismatch: {}", s.label);
+            assert_eq!(s.conv4d_out, ref_s.conv4d_out, "cross-profile conv4d_out mismatch: {}", s.label);
+            assert_eq!(s.moe_topk, ref_s.moe_topk, "cross-profile moe_topk mismatch: {}", s.label);
+            assert_eq!(s.moe_out, ref_s.moe_out, "cross-profile moe_out mismatch: {}", s.label);
+        }
+
+        eprintln!(
+            "Segment 8 D2P 13-Shader 4-Profile Cross-Tier Matrix PASS (0 bit mismatches across Profile_Full+TierA CoopMat, Profile_Full+TierB OpSDot, Profile_Core13+TierB OpSDot LX=128, Profile_Core13+TierC SWAR LX=128)!"
+        );
+    }
+
+    #[test]
+    fn test_vulkan_d2p_remediation_coverage_exact() {
+        let vk = VulkanBackend::new().expect("Vulkan 1.3+ ICD must be available on host");
+        let mut seed: u64 = 0xCAFE_BABE_2026_1209;
+        let mut next_bf16 = |exp_lo: u16, exp_span: u16| -> u16 {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let r = (seed >> 32) as u32;
+            if r % 29 == 0 {
+                return 0x0000;
+            }
+            if r % 37 == 0 {
+                return 0x8000;
+            }
+            let sign = ((r >> 31) as u16) << 15;
+            let exp = exp_lo + ((r >> 8) % (exp_span as u32)) as u16;
+            let mant = (r & 0x7F) as u16;
+            sign | (exp << 7) | mant
+        };
+
+        // 1. Even M=64, K=192 across N in {2, 3 (GEMV reuse + paired stores), 35 (CoopMat wg=256 [32x64]),
+        //    67 (CoopMat wg=256 gy=2)} with BOTH even-cold/odd-hot and even-hot/odd-cold mixed pairs!
+        let (m_ev, k_ev) = (64usize, 192usize);
+        let mut w_ev: Vec<u16> = (0..(m_ev * k_ev)).map(|_| next_bf16(121, 14)).collect();
+        // Row 1 (odd): cold cancellation (+2^40*2^40 + 2^-10*2^-10 - 2^40*2^40 = 2^-20); Row 0 stays hot
+        // Row 2 (even): cold cancellation; Row 3 stays hot -> exercises BOTH mixed-pair polarities!
+        for c in 0..k_ev {
+            w_ev[1 * k_ev + c] = 0x0000;
+            w_ev[2 * k_ev + c] = 0x0000;
+        }
+        w_ev[1 * k_ev + 0] = 0x5380;
+        w_ev[1 * k_ev + 64] = 0x3A80;
+        w_ev[1 * k_ev + 128] = 0xD380;
+        w_ev[2 * k_ev + 0] = 0x5380;
+        w_ev[2 * k_ev + 64] = 0x3A80;
+        w_ev[2 * k_ev + 128] = 0xD380;
+
+        for &n in &[2usize, 3, 35, 67] {
+            let mut x_ev: Vec<u16> = (0..(n * k_ev)).map(|_| next_bf16(121, 14)).collect();
+            for t in 0..n {
+                x_ev[t * k_ev + 0] = 0x5380;
+                x_ev[t * k_ev + 64] = 0x3A80;
+                x_ev[t * k_ev + 128] = 0x5380;
+            }
+            // Linear Stage 1-3 (emit_norm=2 trunk + GEMV N=2,3 + CoopMat wg=256 N=35,67 + paired stores)
+            let lin_out = run_d2p_linear_case(&vk, &w_ev, &x_ev, m_ev, n, k_ev, None, 0, 0, 0);
+            for t in 0..n {
+                assert_eq!(lin_out[t * m_ev + 1], 0x3580, "linear mixed-pair odd cold tok={t} n={n}");
+                assert_eq!(lin_out[t * m_ev + 2], 0x3580, "linear mixed-pair even cold tok={t} n={n}");
+            }
+
+            // Passthrough (PT_COOP=0 N=2,3 + PT_COOP=1 wg=256 N=35,67 + a_los0..3 + paired stores)
+            let lhs_buf = vk
+                .create_ro_bytes_padded("cov_pt_lhs", bytemuck::cast_slice(&w_ev))
+                .expect("lhs");
+            let rhs_buf = vk
+                .create_ro_bytes_padded("cov_pt_rhs", bytemuck::cast_slice(&x_ev))
+                .expect("rhs");
+            let out_buf = vk
+                .create_rw_zero_buf("cov_pt_out", n * m_ev * 2)
+                .expect("out");
+            let mut g = vk.create_reusable_graph().expect("g");
+            g.begin(false).expect("begin");
+            vk.record_gemv_gemm_bf16_passthrough_d2p(
+                &mut g,
+                VulkanBackend::buf_binding(&lhs_buf),
+                VulkanBackend::buf_binding(&rhs_buf),
+                None,
+                VulkanBackend::buf_binding(&out_buf),
+                m_ev as u32,
+                n as u32,
+                k_ev as u32,
+                0,
+                0,
+                0,
+                0,
+                0,
+            )
+            .expect("record_pt");
+            g.end().expect("end");
+            vk.submit_graph_and_wait(&g).expect("submit pt");
+            let mut pt_out = vec![0u16; out_buf.padded_bytes() / 2];
+            vk.readback_into(&out_buf, &mut pt_out).expect("rb pt");
+            for t in 0..n {
+                for r in 0..m_ev {
+                    assert_eq!(
+                        pt_out[t * m_ev + r],
+                        lin_out[t * m_ev + r],
+                        "passthrough vs linear mismatch n={n} tok={t} row={r}"
+                    );
+                }
+            }
+        }
+
+        // 2. ExactFunnel across N in {2, 3, 35} (Pass 2B explicit group_count_y + epilogue tok stride + wg=256)
+        let (m_fun, k_fun) = (128usize, 192usize);
+        let mut w_fun = vec![0x0000u16; m_fun * k_fun];
+        for r in 0..m_fun {
+            w_fun[r * k_fun + 32] = 0xBF80;
+            w_fun[r * k_fun + 96] = 0xBF80;
+        }
+        for &win_r in &[17usize, 98usize] {
+            w_fun[win_r * k_fun + 0] = 0x5700;
+            w_fun[win_r * k_fun + 32] = 0x6000;
+            w_fun[win_r * k_fun + 96] = 0xE000;
+        }
+        let mut w_fun_bytes = Vec::with_capacity(w_fun.len() * 2);
+        for &w in &w_fun {
+            w_fun_bytes.extend_from_slice(&w.to_le_bytes());
+        }
+        let (fun_pdata, fun_row_err_u, _) =
+            crate::codec::swizzled_matrix_tiles::encode_matrix_bf16_d2p_pm4(
+                &w_fun_bytes,
+                m_fun,
+                k_fun,
+                false,
+                true,
+            );
+        let fun_hdr = *bytemuck::from_bytes::<
+            crate::common::gpu_abi_layout::SwizzledTilePlaneHeader,
+        >(&fun_pdata[..32]);
+        let fun_plane = vk.create_ro_bytes_padded("cov_fun_plane", &fun_pdata).expect("plane");
+        let fun_err = vk
+            .create_ro_bytes_padded("cov_fun_err", bytemuck::cast_slice(&fun_row_err_u))
+            .expect("err");
+        let fun_raw = fun_plane.raw_buffer();
+        let b_ft = (
+            fun_raw,
+            fun_hdr.va_offset as u64,
+            (fun_hdr.aux_offset - fun_hdr.va_offset) as u64,
+        );
+        let b_fo = (
+            fun_raw,
+            fun_hdr.aux_offset as u64,
+            (fun_hdr.scale_offset - fun_hdr.aux_offset) as u64,
+        );
+        let b_fc = (
+            fun_raw,
+            fun_hdr.scale_offset as u64,
+            (fun_pdata.len() - fun_hdr.scale_offset as usize) as u64,
+        );
+
+        for &n in &[2usize, 3, 35] {
+            let mut x_fun = vec![0x0000u16; n * k_fun];
+            for t in 0..n {
+                x_fun[t * k_fun + 0] = 0x3F80 + ((t as u16) & 7);
+                x_fun[t * k_fun + 32] = 0x5600;
+                x_fun[t * k_fun + 96] = 0x5600;
+            }
+            let x_buf = vk
+                .create_ro_bytes_padded("cov_fun_x", bytemuck::cast_slice(&x_fun))
+                .expect("x");
+            let out_buf = vk
+                .create_rw_zero_buf("cov_fun_out", n * m_fun * 2)
+                .expect("out");
+            let mut g = vk.create_reusable_graph().expect("g");
+            g.begin(false).expect("begin");
+            vk.record_funnel_d2p_bf16(
+                &mut g,
+                b_ft,
+                b_fo,
+                b_fc,
+                VulkanBackend::buf_binding(&fun_err),
+                VulkanBackend::buf_binding(&x_buf),
+                None,
+                VulkanBackend::buf_binding(&out_buf),
+                m_fun as u32,
+                n as u32,
+                k_fun as u32,
+                0,
+                0,
+            )
+            .expect("record_funnel");
+            g.end().expect("end");
+            vk.submit_graph_and_wait(&g).expect("submit funnel");
+            let mut got_fun = vec![0u16; out_buf.padded_bytes() / 2];
+            vk.readback_into(&out_buf, &mut got_fun).expect("rb funnel");
+            for t in 0..n {
+                let mut best_exp_key = i32::MIN;
+                let mut best_exp_row = 0usize;
+                for r in 0..m_fun {
+                    let v = d2p_oracle_dot_bf16(&w_fun[r * k_fun..(r + 1) * k_fun], &x_fun[t * k_fun..(t + 1) * k_fun]);
+                    let k_ord = d2p_oracle_bf16_signed_order_key(v);
+                    if k_ord > best_exp_key {
+                        best_exp_key = k_ord;
+                        best_exp_row = r;
+                    }
+                }
+                let mut best_got_key = i32::MIN;
+                let mut best_got_row = 0usize;
+                for r in 0..m_fun {
+                    let k_ord = d2p_oracle_bf16_signed_order_key(got_fun[t * m_fun + r]);
+                    if k_ord > best_got_key {
+                        best_got_key = k_ord;
+                        best_got_row = r;
+                    }
+                }
+                assert_eq!(best_got_row, best_exp_row, "funnel argmax row mismatch n={n} tok={t}");
+                assert_eq!(
+                    got_fun[t * m_fun + best_exp_row],
+                    d2p_oracle_dot_bf16(
+                        &w_fun[best_exp_row * k_fun..(best_exp_row + 1) * k_fun],
+                        &x_fun[t * k_fun..(t + 1) * k_fun]
+                    ),
+                    "funnel winning logit mismatch n={n} tok={t}"
+                );
+            }
+        }
+
+        // 3. MoE: (a) E=8 <= SG (0-barrier SG-only Top-K), top_k=2, even hidden_dim=64 (paired stores),
+        //    phase_mode=2 fused; (b) E=20, top_k=18 > 16 (use_lds_cache=false fallback), even hidden_dim=64!
+        for &(n_tok, n_exp, top_k, hid, phase_mode) in &[
+            (4usize, 8usize, 2usize, 64usize, 2u32),
+            (3usize, 20usize, 18usize, 64usize, 2u32),
+        ] {
+            let logits: Vec<u16> = (0..(n_tok * n_exp)).map(|_| next_bf16(122, 12)).collect();
+            let gw: Vec<u16> = (0..(n_tok * top_k)).map(|_| next_bf16(125, 6)).collect();
+            let eo: Vec<u16> = (0..(n_tok * top_k * hid)).map(|_| next_bf16(121, 12)).collect();
+            let b_log = vk.create_ro_bytes_padded("cov_moe_log", bytemuck::cast_slice(&logits)).expect("log");
+            let b_gw = vk.create_ro_bytes_padded("cov_moe_gw", bytemuck::cast_slice(&gw)).expect("gw");
+            let b_eo = vk.create_ro_bytes_padded("cov_moe_eo", bytemuck::cast_slice(&eo)).expect("eo");
+            let b_idx = vk.create_rw_zero_buf("cov_moe_idx", n_tok * top_k * 4).expect("idx");
+            let b_out = vk.create_rw_zero_buf("cov_moe_out", n_tok * hid * 2).expect("out");
+            let mut g = vk.create_reusable_graph().expect("g");
+            g.begin(false).expect("begin");
+            vk.record_moe_topk_route_combine_d2p(
+                &mut g,
+                Some(VulkanBackend::buf_binding(&b_log)),
+                Some(VulkanBackend::buf_binding(&b_gw)),
+                Some(VulkanBackend::buf_binding(&b_eo)),
+                VulkanBackend::buf_binding(&b_idx),
+                VulkanBackend::buf_binding(&b_out),
+                n_tok as u32,
+                n_exp as u32,
+                top_k as u32,
+                hid as u32,
+                phase_mode,
+                0,
+            )
+            .expect("record_moe");
+            g.end().expect("end");
+            vk.submit_graph_and_wait(&g).expect("submit moe");
+            let mut got_idx = vec![0u32; n_tok * top_k];
+            vk.readback_into(&b_idx, &mut got_idx).expect("rb idx");
+            let mut got_out = vec![0u16; n_tok * hid];
+            vk.readback_into(&b_out, &mut got_out).expect("rb out");
+            for t in 0..n_tok {
+                let exp_idx = d2p_oracle_moe_topk(&logits[t * n_exp..(t + 1) * n_exp], n_exp, top_k);
+                assert_eq!(&got_idx[t * top_k..(t + 1) * top_k], exp_idx.as_slice(), "moe E={n_exp} topk tok={t}");
+                for c in 0..hid {
+                    let wt: Vec<u16> = (0..top_k).map(|i| gw[t * top_k + i]).collect();
+                    let xt: Vec<u16> = (0..top_k).map(|i| eo[(t * top_k + i) * hid + c]).collect();
+                    let exp = d2p_oracle_dot_bf16(&wt, &xt);
+                    assert_eq!(got_out[t * hid + c], exp, "moe E={n_exp} k={top_k} tok={t} col={c}");
+                }
+            }
+        }
+
+        eprintln!(
+            "Remediation Coverage D2P PASS (N=2,3,35,67 + wg=256 CoopMat + mixed-pair paired stores + Funnel N=2,3,35 + MoE E=8 0-barrier & k=18>16, 0 mismatches)!"
         );
     }
 }

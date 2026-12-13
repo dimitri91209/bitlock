@@ -1949,6 +1949,7 @@ impl Lsi4Runtime {
         {
             if let Some(vk) = self.vulkan.as_ref() {
                 if let PrecompiledLinearFast::ExactFunnelVulkan(ref vk_funnel) = plan.fast {
+                    plan.gpu_launched.store(true, Relaxed);
                     return self.exec_vulkan_funnel_plan_with_loc(
                         vk,
                         vk_funnel,
@@ -1964,6 +1965,7 @@ impl Lsi4Runtime {
                     );
                 }
                 if let PrecompiledLinearFast::VulkanMultiChunk(ref vk_mc) = plan.fast {
+                    plan.gpu_launched.store(true, Relaxed);
                     if let Some(ns) = out_n_surv_opt {
                         *ns = (m * n) as u64;
                     }
@@ -1981,6 +1983,7 @@ impl Lsi4Runtime {
                     );
                 }
                 if matches!(plan.fast, PrecompiledLinearFast::VulkanLinear(_)) {
+                    plan.gpu_launched.store(true, Relaxed);
                     if let Some(ns) = out_n_surv_opt {
                         *ns = (m * n) as u64;
                     }
@@ -2428,16 +2431,24 @@ impl Lsi4Runtime {
             vk.readback_into(yb, out_s)?;
         }
         if let Some(ns_out) = out_n_surv_opt {
-            let mut cnts = vec![0u32; n as usize];
-            if !vk_funnel.is_vocab_head || n <= vk_funnel.init_scratch.max_n {
-                vk.readback_into(&vk_funnel.init_scratch.n_surv_buf, &mut cnts)?;
+            if vk_funnel.d2p_sub32.is_some() {
+                *ns_out = vk.read_d2p_surv_indirect_words()?[3] as u64;
             } else {
-                let ov = vk_funnel.overflow_scratch.lock().unwrap();
-                let sc = ov.as_ref().expect("overflow_scratch missing after record");
-                vk.readback_into(&sc.n_surv_buf, &mut cnts)?;
+                let mut cnts = vec![0u32; n as usize];
+                let init_sc = vk_funnel
+                    .init_scratch
+                    .as_ref()
+                    .ok_or_else(|| "missing init_scratch in legacy VulkanFunnelPlan".to_string())?;
+                if !vk_funnel.is_vocab_head || n <= init_sc.max_n {
+                    vk.readback_into(&init_sc.n_surv_buf, &mut cnts)?;
+                } else {
+                    let ov = vk_funnel.overflow_scratch.lock().unwrap();
+                    let sc = ov.as_ref().expect("overflow_scratch missing after record");
+                    vk.readback_into(&sc.n_surv_buf, &mut cnts)?;
+                }
+                let total: u64 = cnts.iter().map(|&c| (c as u64).min(m as u64)).sum();
+                *ns_out = total;
             }
-            let total: u64 = cnts.iter().map(|&c| (c as u64).min(m as u64)).sum();
-            *ns_out = total;
         }
         Ok(())
     }

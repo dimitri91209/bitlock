@@ -272,6 +272,7 @@ pub const VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT: VkFlags = 0x0000_0002;
 pub const VK_BUFFER_USAGE_TRANSFER_SRC_BIT: VkFlags = 0x0000_0001;
 pub const VK_BUFFER_USAGE_TRANSFER_DST_BIT: VkFlags = 0x0000_0002;
 pub const VK_BUFFER_USAGE_STORAGE_BUFFER_BIT: VkFlags = 0x0000_0020;
+pub const VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT: VkFlags = 0x0000_0100;
 pub const VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT: VkFlags = 0x0002_0000;
 
 pub const VK_SHARING_MODE_EXCLUSIVE: u32 = 0;
@@ -300,6 +301,7 @@ pub const VK_QUERY_RESULT_WAIT_BIT: VkFlags = 0x0000_0002;
 // Synchronization2 pipeline stages & access masks (64-bit)
 pub const VK_PIPELINE_STAGE_2_NONE: VkFlags64 = 0;
 pub const VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT: VkFlags64 = 0x0000_0001;
+pub const VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT: VkFlags64 = 0x0000_0002;
 pub const VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT: VkFlags64 = 0x0000_0800;
 pub const VK_PIPELINE_STAGE_2_TRANSFER_BIT: VkFlags64 = 0x0000_1000;
 pub const VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT: VkFlags64 = 0x0000_2000;
@@ -307,6 +309,7 @@ pub const VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT: VkFlags64 = 0x0001_0000;
 pub const VK_PIPELINE_STAGE_2_COPY_BIT: VkFlags64 = 0x0001_0000_0000;
 
 pub const VK_ACCESS_2_NONE: VkFlags64 = 0;
+pub const VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT: VkFlags64 = 0x0000_0001;
 pub const VK_ACCESS_2_SHADER_READ_BIT: VkFlags64 = 0x0000_0020;
 pub const VK_ACCESS_2_SHADER_WRITE_BIT: VkFlags64 = 0x0000_0040;
 pub const VK_ACCESS_2_TRANSFER_READ_BIT: VkFlags64 = 0x0000_0800;
@@ -1460,6 +1463,14 @@ pub struct VkBufferCopy {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct VkDispatchIndirectCommand {
+    pub x: u32,
+    pub y: u32,
+    pub z: u32,
+}
+
+#[repr(C)]
 #[derive(Clone, Copy)]
 pub struct VkMemoryBarrier2 {
     pub s_type: VkStructureType,
@@ -1750,6 +1761,7 @@ pub type PfnVkCmdBindDescriptorSets = unsafe extern "C" fn(
 pub type PfnVkCmdPushConstants =
     unsafe extern "C" fn(VkCommandBuffer, VkPipelineLayout, VkFlags, u32, u32, *const c_void);
 pub type PfnVkCmdDispatch = unsafe extern "C" fn(VkCommandBuffer, u32, u32, u32);
+pub type PfnVkCmdDispatchIndirect = unsafe extern "C" fn(VkCommandBuffer, VkBuffer, VkDeviceSize);
 pub type PfnVkCmdResetQueryPool = unsafe extern "C" fn(VkCommandBuffer, VkQueryPool, u32, u32);
 pub type PfnVkCmdWriteTimestamp2 =
     unsafe extern "C" fn(VkCommandBuffer, VkFlags64, VkQueryPool, u32);
@@ -2314,6 +2326,7 @@ pub struct VkDeviceTable {
     pub cmd_bind_descriptor_sets: PfnVkCmdBindDescriptorSets,
     pub cmd_push_constants: PfnVkCmdPushConstants,
     pub cmd_dispatch: PfnVkCmdDispatch,
+    pub cmd_dispatch_indirect: PfnVkCmdDispatchIndirect,
     pub cmd_reset_query_pool: PfnVkCmdResetQueryPool,
     pub cmd_write_timestamp2: PfnVkCmdWriteTimestamp2,
     pub create_fence: PfnVkCreateFence,
@@ -2427,6 +2440,11 @@ impl VkDeviceTable {
                     )?,
                     cmd_push_constants: load_device_proc(gdpa, device, "vkCmdPushConstants")?,
                     cmd_dispatch: load_device_proc(gdpa, device, "vkCmdDispatch")?,
+                    cmd_dispatch_indirect: load_device_proc(
+                        gdpa,
+                        device,
+                        "vkCmdDispatchIndirect",
+                    )?,
                     cmd_reset_query_pool: load_device_proc(gdpa, device, "vkCmdResetQueryPool")?,
                     cmd_write_timestamp2: load_device_proc(gdpa, device, "vkCmdWriteTimestamp2")?,
                     create_fence: load_device_proc(gdpa, device, "vkCreateFence")?,

@@ -81,6 +81,9 @@ pub struct CoopMatShape {
     pub result_type: i32,
 }
 
+/// Canonical alias for [`CoopMatShape`] used by `U-D2P-BF16(4)` capability routing.
+pub type VulkanCoopMatShape = CoopMatShape;
+
 /// Resolved Vulkan memory-type indices and primary `DEVICE_LOCAL` heap geometry.
 #[derive(Clone, Copy, Debug)]
 pub struct VulkanMemoryTypes {
@@ -324,6 +327,7 @@ pub struct VulkanExecProfile {
     pub default_local_size_x: u32,
     pub max_shared_mem_bytes: u32,
     pub coop_int8_shape: Option<CoopMatShape>,
+    pub d2p_coop_sint8_shape: Option<VulkanCoopMatShape>,
     pub coop_fp16_shape: Option<CoopMatShape>,
     pub coop_bf16_shape: Option<CoopMatShape>,
     pub use_push_descriptors: bool,
@@ -385,16 +389,6 @@ impl VulkanExecProfile {
                 VK_COMPONENT_TYPE_SINT32_KHR,
                 VK_COMPONENT_TYPE_SINT32_KHR,
             )
-            .or_else(|| {
-                select_preferred_coop_shape(
-                    &caps.coop_mat_shapes,
-                    INT8_PRIORITY,
-                    VK_COMPONENT_TYPE_SINT8_KHR,
-                    VK_COMPONENT_TYPE_UINT8_KHR,
-                    VK_COMPONENT_TYPE_SINT32_KHR,
-                    VK_COMPONENT_TYPE_SINT32_KHR,
-                )
-            })
         } else {
             None
         };
@@ -412,6 +406,7 @@ impl VulkanExecProfile {
         };
         let hw_coop_bf16 = if caps.cooperative_matrix
             && caps.coop_mat_compute_stage
+            && caps.shader_bfloat16_type
             && caps.shader_bfloat16_coop_mat
         {
             select_preferred_coop_shape(
@@ -553,7 +548,7 @@ impl VulkanExecProfile {
             if caps.shader_float16 {
                 storage_flags |= VULKAN_STORAGE_FLAG_FLOAT16;
             }
-            if caps.shader_bfloat16_type || caps.shader_bfloat16_coop_mat {
+            if caps.shader_bfloat16_type {
                 storage_flags |= VULKAN_STORAGE_FLAG_BFLOAT16;
             }
         }
@@ -656,6 +651,28 @@ impl VulkanExecProfile {
             16_384.min(caps.max_compute_shared_memory_size)
         };
 
+        let d2p_coop_sint8_shape = if storage_profile == VulkanStorageProfile::Full
+            && prefill_int_tier == VulkanTier::TierA
+            && caps.cooperative_matrix
+            && caps.coop_mat_compute_stage
+            && target_subgroup_size >= 16
+        {
+            INT8_PRIORITY.iter().find_map(|&(m, n, k)| {
+                caps.coop_mat_shapes.iter().copied().find(|s| {
+                    s.m == m
+                        && s.n == n
+                        && s.k == k
+                        && s.a_type == VK_COMPONENT_TYPE_SINT8_KHR
+                        && s.b_type == VK_COMPONENT_TYPE_SINT8_KHR
+                        && s.c_type == VK_COMPONENT_TYPE_SINT32_KHR
+                        && s.result_type == VK_COMPONENT_TYPE_SINT32_KHR
+                        && s.m.saturating_mul(s.n) <= 8 * target_subgroup_size
+                })
+            })
+        } else {
+            None
+        };
+
         Ok(Self {
             decode_tier,
             prefill_int_tier,
@@ -672,6 +689,7 @@ impl VulkanExecProfile {
             } else {
                 None
             },
+            d2p_coop_sint8_shape,
             coop_fp16_shape: if prefill_fp16_tier == VulkanTier::TierA {
                 hw_coop_fp16
             } else {
@@ -717,6 +735,122 @@ impl VulkanExecProfile {
             caps.external_memory_dma_buf && caps.external_memory_fd,
             caps.external_memory_host,
         )
+    }
+
+    /// Return `true` when `Tier A` `SINT8 × SINT8 -> SINT32` `VK_KHR_cooperative_matrix` shaders
+    /// may execute (`Full` storage profile, `target_subgroup_size >= 32` for `32`-lane subgroup
+    /// `CoopMat` staging/shuffles, and symmetric `SINT8 × SINT8` matrix operands).
+    ///
+    /// Used by: `VulkanBackend::profile_can_use_tier_a_int8` and `VulkanBackend::can_use_tier_a_int8`.
+    /// Calls: None.
+    #[inline]
+    pub fn can_use_tier_a_int8(&self) -> bool {
+        self.storage_profile == VulkanStorageProfile::Full
+            && self.prefill_int_tier == VulkanTier::TierA
+            && self.target_subgroup_size >= 32
+            && self.coop_int8_shape.is_some_and(|sh| {
+                sh.a_type == VK_COMPONENT_TYPE_SINT8_KHR
+                    && sh.b_type == VK_COMPONENT_TYPE_SINT8_KHR
+            })
+    }
+
+    /// Return `true` when `U-D2P-BF16(4)` `Tier A` `SINT8 × SINT8 + SINT32 -> SINT32`
+    /// `VK_KHR_cooperative_matrix` shaders may execute (`Profile_Full`, `target_subgroup_size >= 16`,
+    /// `max_shared_mem_bytes >= 16_384`, and `sh.m * sh.n <= 8 * target_subgroup_size`).
+    ///
+    /// Used by: `VulkanExecProfile::d2p_coop_wg_subgrid` and `U-D2P-BF16(4)` `Tier A` launchers.
+    /// Calls: None.
+    #[inline]
+    pub fn can_use_d2p_tier_a_sint8(&self) -> bool {
+        self.storage_profile == VulkanStorageProfile::Full
+            && self.prefill_int_tier == VulkanTier::TierA
+            && self.target_subgroup_size >= 16
+            && self.max_shared_mem_bytes >= 16_384
+            && self.d2p_coop_sint8_shape.is_some_and(|sh| {
+                sh.a_type == VK_COMPONENT_TYPE_SINT8_KHR
+                    && sh.b_type == VK_COMPONENT_TYPE_SINT8_KHR
+                    && sh.c_type == VK_COMPONENT_TYPE_SINT32_KHR
+                    && sh.result_type == VK_COMPONENT_TYPE_SINT32_KHR
+                    && sh.m.saturating_mul(sh.n) <= 8 * self.target_subgroup_size
+            })
+    }
+
+    /// Return `(shape, wg_mrows, wg_ncols)` matching frozen `gpu_vulkan/gemm/gemm_d2p_bf16_sint8_coop.comp`
+    /// lines `82–86` (`WG_MSUB`, `WG_NSUB`) when `can_use_d2p_tier_a_sint8()` holds.
+    ///
+    /// Used by: `U-D2P-BF16(4)` `Tier A` `CoopMat` launchers (`gemm_bf16_int_peel_dense_d2p_coop`,
+    /// `funnel_pass3_d2p_draft_coop`, `gemv_passthrough_native_d2p_coop`).
+    /// Calls: `Self::can_use_d2p_tier_a_sint8`.
+    #[inline]
+    pub fn d2p_coop_wg_subgrid(&self) -> Option<(VulkanCoopMatShape, u32, u32)> {
+        if !self.can_use_d2p_tier_a_sint8() {
+            return None;
+        }
+        let sh = self.d2p_coop_sint8_shape?;
+        let nsg = (self.default_local_size_x / self.target_subgroup_size.max(1)).max(1);
+        let wg_msub = if nsg == 16 {
+            4
+        } else if nsg >= 4 {
+            2
+        } else {
+            1
+        };
+        let wg_nsub = if nsg == 16 || nsg == 8 {
+            4
+        } else if nsg >= 2 {
+            2
+        } else {
+            1
+        };
+        Some((sh, wg_msub * sh.m, wg_nsub * sh.n))
+    }
+
+    /// Return `(shape, wg_mrows, wg_ncols, local_size_x)` matching Lean
+    /// `rdna4_gfx1201_crossover_and_70tok_s_roofline_exact` (`L12598`): selects `local_size_x = 128`
+    /// (`[32 x 32]` `2x2` subgrid, `9,728 B` SPIR-V LDS) for small batches `4 <= n_tokens <= 32`
+    /// on `SG == 32` `16x16` shapes to avoid `50%` idle subgroups, and `default_local_size_x`
+    /// (`256`, `[32 x 64]` `2x4` subgrid) for `n_tokens >= 33`.
+    ///
+    /// Used by: `U-D2P-BF16(4)` `Tier A` `CoopMat` launchers in `launchers.rs`.
+    /// Calls: `Self::can_use_d2p_tier_a_sint8`, `Self::d2p_coop_wg_subgrid`.
+    #[inline]
+    pub fn d2p_coop_wg_subgrid_for_n(&self, n_tokens: u32) -> Option<(VulkanCoopMatShape, u32, u32, u32)> {
+        let (sh, wg_mrows, wg_ncols) = self.d2p_coop_wg_subgrid()?;
+        if n_tokens <= 32
+            && self.default_local_size_x == 256
+            && self.target_subgroup_size == 32
+            && sh.m == 16
+            && sh.n == 16
+        {
+            // NSG = 128 / 32 = 4 -> WG_MSUB = 2, WG_NSUB = 2 -> (32, 32)
+            Some((sh, 2 * sh.m, 2 * sh.n, 128))
+        } else {
+            Some((sh, wg_mrows, wg_ncols, self.default_local_size_x))
+        }
+    }
+
+    /// Return `(shape, wg_mrows, wg_ncols, local_size_x)` for `gemm_d2p_bf16_sint8_coop_moe.comp`
+    /// (`WG_NCOLS = 16` matching `moe_bucket_routes` `16`-route work tiles 1:1 across all `5` HW
+    /// SINT8 shapes, `WG_MROWS <= 64`, `LDS <= 14,784 B <= 16,384 B`, certified in
+    /// `D2pPrefillAndMoeCoopMat.lean::d2p_moe_grouped_coopmat_worklist_lds_cold_and_roofline_exact`).
+    #[inline]
+    pub fn d2p_moe_coop_wg_subgrid(&self) -> Option<(VulkanCoopMatShape, u32, u32, u32)> {
+        if !self.can_use_d2p_tier_a_sint8() {
+            return None;
+        }
+        let sh = self.d2p_coop_sint8_shape?;
+        let sg = self.target_subgroup_size.max(1);
+        let wg_nsub = if sh.n == 16 { 1u32 } else { 2u32 };
+        let max_msub = if sh.m == 16 { 4u32 } else { 8u32 };
+        let max_active_threads = (max_msub * wg_nsub).saturating_mul(sg);
+        let coop_lx = self
+            .default_local_size_x
+            .min(max_active_threads)
+            .max(sg.saturating_mul(wg_nsub));
+        let nsg = (coop_lx / sg).max(1);
+        let raw_msub = nsg / wg_nsub;
+        let wg_msub = raw_msub.min(max_msub).max(1);
+        Some((sh, wg_msub * sh.m, wg_nsub * sh.n, coop_lx))
     }
 }
 
@@ -1506,4 +1640,163 @@ pub fn query_mem_info(
         total.saturating_sub(heap_usage)
     };
     Ok((free as usize, total as usize))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn synthetic_full_caps() -> VulkanDeviceCaps {
+        VulkanDeviceCaps {
+            device_index: 0,
+            device_name: "Synthetic Vulkan 1.3 GPU".to_string(),
+            vendor_id: 0x1002,
+            device_id: 0x7550,
+            device_type: VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU,
+            api_version: (1u32 << 22) | (3u32 << 12),
+            driver_version: 1,
+            compute_queue_family_index: 0,
+            compute_queue_dedicated: true,
+            timestamp_valid_bits: 64,
+            timestamp_period_ns: 10.0,
+            max_push_constants_size: 128,
+            max_compute_shared_memory_size: 65_536,
+            max_compute_work_group_invocations: 1024,
+            max_compute_work_group_size: [1024, 1024, 64],
+            max_compute_work_group_count: [65_535, 65_535, 65_535],
+            min_storage_buffer_offset_alignment: 16,
+            default_subgroup_size: 32,
+            min_subgroup_size: 32,
+            max_subgroup_size: 64,
+            subgroup_size_control: true,
+            compute_full_subgroups: true,
+            subgroup_required_compute_stage: true,
+            shader_int8: true,
+            shader_int16: true,
+            shader_int64: true,
+            shader_float16: true,
+            storage_8bit: true,
+            storage_16bit: true,
+            buffer_device_address: true,
+            timeline_semaphore: true,
+            synchronization2: true,
+            push_descriptor: true,
+            max_push_descriptors: 32,
+            integer_dot_product: true,
+            dot_4x8_signed_accel: true,
+            dot_4x8_mixed_accel: true,
+            dot_4x8_unsigned_accel: true,
+            cooperative_matrix: true,
+            coop_mat_compute_stage: true,
+            coop_mat_shapes: Vec::new(),
+            shader_bfloat16_type: false,
+            shader_bfloat16_dot: false,
+            shader_bfloat16_coop_mat: false,
+            memory_budget: true,
+            external_memory_host: false,
+            min_imported_host_pointer_alignment: 4096,
+            external_memory_dma_buf: false,
+            external_memory_fd: false,
+            external_semaphore_fd: false,
+            portability_subset: false,
+            enabled_extensions: Vec::new(),
+            memory_types: VulkanMemoryTypes {
+                device_local_type_index: 0,
+                host_visible_coherent_type_index: 1,
+                host_upload_type_index: 1,
+                device_local_is_host_visible: false,
+                device_local_heap_index: 0,
+                device_local_heap_bytes: 16 * 1024 * 1024 * 1024,
+                memory_type_count: 2,
+                memory_types: [VkMemoryType::default(); VK_MAX_MEMORY_TYPES],
+                memory_heap_count: 1,
+                memory_heaps: [VkMemoryHeap::default(); VK_MAX_MEMORY_HEAPS],
+            },
+        }
+    }
+
+    #[test]
+    fn test_coop_bf16_requires_shader_bfloat16_type() {
+        let mut caps = synthetic_full_caps();
+        caps.coop_mat_shapes.push(CoopMatShape {
+            m: 16,
+            n: 16,
+            k: 16,
+            a_type: VK_COMPONENT_TYPE_BFLOAT16_KHR,
+            b_type: VK_COMPONENT_TYPE_BFLOAT16_KHR,
+            c_type: VK_COMPONENT_TYPE_FLOAT32_KHR,
+            result_type: VK_COMPONENT_TYPE_FLOAT32_KHR,
+        });
+        caps.shader_bfloat16_coop_mat = true;
+        caps.shader_bfloat16_type = false;
+
+        let prof_no_type =
+            VulkanExecProfile::from_caps_with_overrides(&caps, VulkanProfileOverrides::default())
+                .expect("profile must build without shader_bfloat16_type");
+        assert_eq!(prof_no_type.coop_bf16_shape, None);
+        assert_eq!(prof_no_type.prefill_bf16_tier, VulkanTier::TierB);
+        assert_eq!(prof_no_type.storage_flags & VULKAN_STORAGE_FLAG_BFLOAT16, 0);
+
+        caps.shader_bfloat16_type = true;
+        let prof_with_type =
+            VulkanExecProfile::from_caps_with_overrides(&caps, VulkanProfileOverrides::default())
+                .expect("profile must build with shader_bfloat16_type");
+        assert!(prof_with_type.coop_bf16_shape.is_some());
+        assert_eq!(prof_with_type.prefill_bf16_tier, VulkanTier::TierA);
+        assert_ne!(
+            prof_with_type.storage_flags & VULKAN_STORAGE_FLAG_BFLOAT16,
+            0
+        );
+    }
+
+    #[test]
+    fn test_coop_int8_rejects_sint8_uint8_only_and_subgroup_under_32() {
+        let mut caps_mixed_only = synthetic_full_caps();
+        caps_mixed_only.coop_mat_shapes.push(CoopMatShape {
+            m: 16,
+            n: 16,
+            k: 32,
+            a_type: VK_COMPONENT_TYPE_SINT8_KHR,
+            b_type: VK_COMPONENT_TYPE_UINT8_KHR,
+            c_type: VK_COMPONENT_TYPE_SINT32_KHR,
+            result_type: VK_COMPONENT_TYPE_SINT32_KHR,
+        });
+        let prof_mixed = VulkanExecProfile::from_caps_with_overrides(
+            &caps_mixed_only,
+            VulkanProfileOverrides::default(),
+        )
+        .expect("SINT8 x UINT8-only device must fall back cleanly to Tier B");
+        assert_eq!(prof_mixed.coop_int8_shape, None);
+        assert_eq!(prof_mixed.prefill_int_tier, VulkanTier::TierB);
+        assert!(!prof_mixed.can_use_tier_a_int8());
+
+        // Symmetric SINT8 x SINT8 with SG = 16 (e.g. Intel Xe / Mali) disables 32-lane Tier A INT8 CoopMat.
+        let mut caps_sg16 = synthetic_full_caps();
+        caps_sg16.default_subgroup_size = 16;
+        caps_sg16.min_subgroup_size = 8;
+        caps_sg16.max_subgroup_size = 16;
+        caps_sg16.coop_mat_shapes.push(CoopMatShape {
+            m: 8,
+            n: 16,
+            k: 32,
+            a_type: VK_COMPONENT_TYPE_SINT8_KHR,
+            b_type: VK_COMPONENT_TYPE_SINT8_KHR,
+            c_type: VK_COMPONENT_TYPE_SINT32_KHR,
+            result_type: VK_COMPONENT_TYPE_SINT32_KHR,
+        });
+        let prof_sg16 =
+            VulkanExecProfile::from_caps_with_overrides(&caps_sg16, VulkanProfileOverrides::default())
+                .expect("SG=16 profile must build");
+        assert_eq!(prof_sg16.target_subgroup_size, 16);
+        assert!(prof_sg16.coop_int8_shape.is_some());
+        assert!(!prof_sg16.can_use_tier_a_int8());
+
+        // Same SINT8 x SINT8 shape when SG = 32 is supported enables Tier A INT8 CoopMat.
+        caps_sg16.max_subgroup_size = 32;
+        let prof_sg32 =
+            VulkanExecProfile::from_caps_with_overrides(&caps_sg16, VulkanProfileOverrides::default())
+                .expect("SG=32 profile must build");
+        assert_eq!(prof_sg32.target_subgroup_size, 32);
+        assert!(prof_sg32.can_use_tier_a_int8());
+    }
 }

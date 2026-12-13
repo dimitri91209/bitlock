@@ -375,10 +375,6 @@ impl Drop for VulkanTimestampQueryPool {
 /// Exactness: Recorded without `VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT` in reusable mode so
 /// static-shape decode graphs execute `R >= 1` replays with zero CPU command re-recording and
 /// zero `vkCmdFillBuffer` counter clears (relying on Lean-proved self-resetting atomic counters).
-/// Cache key `(x_buf, slice_buf, x_offset, k, n_chunk, tok_off)` identifying a live `subfmt 31`
-/// `BFP24` activation slice in `bf16_peel_slice_scratch` across back-to-back sibling projections.
-pub type PeelSliceCacheKey = (usize, usize, u64, u32, u32, u32);
-
 pub struct VulkanCommandGraph {
     device: Arc<VkDeviceTable>,
     command_pool: VkCommandPool,
@@ -386,8 +382,6 @@ pub struct VulkanCommandGraph {
     fallback_desc_ring: Option<VulkanDescriptorRing>,
     recorded_dispatches: u32,
     recorded_fill_buffers: u32,
-    peel_slice_cache: Option<PeelSliceCacheKey>,
-    peel_slice_in_use: bool,
 }
 
 unsafe impl Send for VulkanCommandGraph {}
@@ -447,8 +441,6 @@ impl VulkanCommandGraph {
             fallback_desc_ring,
             recorded_dispatches: 0,
             recorded_fill_buffers: 0,
-            peel_slice_cache: None,
-            peel_slice_in_use: false,
         })
     }
 
@@ -494,8 +486,6 @@ impl VulkanCommandGraph {
         }
         self.recorded_dispatches = 0;
         self.recorded_fill_buffers = 0;
-        self.peel_slice_cache = None;
-        self.peel_slice_in_use = false;
 
         let begin_info = VkCommandBufferBeginInfo {
             s_type: VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
@@ -572,6 +562,18 @@ impl VulkanCommandGraph {
         }
     }
 
+    /// Record a `vkCmdFillBuffer` 32-bit word fill over `[dst_offset .. dst_offset + byte_size)`.
+    #[inline]
+    pub fn cmd_fill_buffer_u32(
+        &mut self,
+        dst_buf: VkBuffer,
+        dst_offset: u64,
+        byte_size: u64,
+        data: u32,
+    ) {
+        self.cmd_fill_buffer(dst_buf, dst_offset, byte_size, data);
+    }
+
     /// Record a `VK_KHR_synchronization2` global memory barrier via `vkCmdPipelineBarrier2`.
     pub fn cmd_memory_barrier2(
         &mut self,
@@ -604,17 +606,8 @@ impl VulkanCommandGraph {
         }
     }
 
-    /// Record a tight compute-shader write -> compute-shader read/write dependency barrier,
-    /// invalidating the cached `subfmt 31` activation slice and resetting slice in-use state.
+    /// Record a tight compute-shader write -> compute-shader read/write dependency barrier.
     pub fn cmd_barrier_compute_rw(&mut self) {
-        self.peel_slice_cache = None;
-        self.peel_slice_in_use = false;
-        self.cmd_barrier_compute_rw_keep_peel_slice();
-    }
-
-    /// Record an internal `subfmt 31` (`act_slice -> dense`) compute barrier while preserving the
-    /// cached `bf16_int_peel_act_slice` key across back-to-back sibling projections (`q/k/v` and `gate/up`).
-    pub fn cmd_barrier_compute_rw_keep_peel_slice(&mut self) {
         self.cmd_memory_barrier2(
             VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
             VK_ACCESS_2_SHADER_WRITE_BIT,
@@ -623,37 +616,8 @@ impl VulkanCommandGraph {
         );
     }
 
-    #[inline]
-    pub fn check_peel_slice_cached(&self, key: PeelSliceCacheKey) -> bool {
-        self.peel_slice_cache == Some(key)
-    }
-
-    #[inline]
-    pub fn set_peel_slice_cached(&mut self, key: Option<PeelSliceCacheKey>) {
-        self.peel_slice_cache = key;
-    }
-
-    #[inline]
-    pub fn peel_slice_in_use(&self) -> bool {
-        self.peel_slice_in_use
-    }
-
-    #[inline]
-    pub fn mark_peel_slice_in_use(&mut self) {
-        self.peel_slice_in_use = true;
-    }
-
-    #[inline]
-    pub fn invalidate_peel_slice_if_buf(&mut self, buf_handle: usize) {
-        if self.peel_slice_cache.is_some_and(|k| k.0 == buf_handle) {
-            self.peel_slice_cache = None;
-        }
-    }
-
     /// Record a transfer-write -> compute-read barrier.
     pub fn cmd_barrier_transfer_to_compute(&mut self) {
-        self.peel_slice_cache = None;
-        self.peel_slice_in_use = false;
         self.cmd_memory_barrier2(
             VK_PIPELINE_STAGE_2_TRANSFER_BIT,
             VK_ACCESS_2_TRANSFER_WRITE_BIT,
@@ -669,6 +633,59 @@ impl VulkanCommandGraph {
             VK_ACCESS_2_SHADER_WRITE_BIT,
             VK_PIPELINE_STAGE_2_TRANSFER_BIT,
             VK_ACCESS_2_TRANSFER_READ_BIT,
+        );
+    }
+
+    /// Record a compute-shader write -> draw-indirect read + compute-shader read/write barrier.
+    pub fn cmd_barrier_compute_to_indirect(&mut self) {
+        self.cmd_memory_barrier2(
+            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+            VK_ACCESS_2_SHADER_WRITE_BIT,
+            VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+            VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT
+                | VK_ACCESS_2_SHADER_READ_BIT
+                | VK_ACCESS_2_SHADER_WRITE_BIT,
+        );
+    }
+
+    /// Record a graph-replay-safe compute/indirect/transfer -> transfer-write + compute-rw barrier
+    /// before pre-zeroing scratch and rebuilding per-expert indirect dispatch tables.
+    pub fn cmd_barrier_replay_to_transfer_and_compute(&mut self) {
+        self.cmd_memory_barrier2(
+            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT
+                | VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT
+                | VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+            VK_ACCESS_2_SHADER_READ_BIT
+                | VK_ACCESS_2_SHADER_WRITE_BIT
+                | VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT
+                | VK_ACCESS_2_TRANSFER_WRITE_BIT,
+            VK_PIPELINE_STAGE_2_TRANSFER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+            VK_ACCESS_2_TRANSFER_WRITE_BIT
+                | VK_ACCESS_2_SHADER_READ_BIT
+                | VK_ACCESS_2_SHADER_WRITE_BIT,
+        );
+    }
+
+    /// Record a transfer-write + compute-write -> compute-rw + draw-indirect-read barrier.
+    pub fn cmd_barrier_transfer_and_compute_to_compute_and_indirect(&mut self) {
+        self.cmd_memory_barrier2(
+            VK_PIPELINE_STAGE_2_TRANSFER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+            VK_ACCESS_2_TRANSFER_WRITE_BIT | VK_ACCESS_2_SHADER_WRITE_BIT,
+            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT,
+            VK_ACCESS_2_SHADER_READ_BIT
+                | VK_ACCESS_2_SHADER_WRITE_BIT
+                | VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT,
+        );
+    }
+
+    /// Record a compute-write + draw-indirect-read -> compute-rw barrier (safe before reusing
+    /// self-reset indirect counters across waves or replays).
+    pub fn cmd_barrier_compute_and_indirect_to_compute(&mut self) {
+        self.cmd_memory_barrier2(
+            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT,
+            VK_ACCESS_2_SHADER_WRITE_BIT | VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT,
+            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+            VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT,
         );
     }
 
@@ -757,19 +774,19 @@ impl VulkanCommandGraph {
         gy: u32,
         gz: u32,
     ) -> Result<(), String> {
-        self.cmd_dispatch_compute_peel_internal(pipeline, buffers, push_constants, gx, gy, gz)
+        self.record_compute_bind_state(pipeline, buffers, push_constants)?;
+        unsafe {
+            (self.device.cmd_dispatch)(self.command_buffer, gx.max(1), gy.max(1), gz.max(1));
+        }
+        self.recorded_dispatches += 1;
+        Ok(())
     }
 
-    /// Internal compute dispatch shared by `cmd_dispatch_compute` and `subfmt 31` Stage 1
-    /// (`act_slice`) + single-pass fused Verify (`dense`) across sibling `q/k/v` and `gate/up` projections.
-    pub fn cmd_dispatch_compute_peel_internal(
+    fn record_compute_bind_state(
         &mut self,
         pipeline: &VulkanComputePipeline,
         buffers: &[(VkBuffer, u64, u64)],
         push_constants: &[u8],
-        gx: u32,
-        gy: u32,
-        gz: u32,
     ) -> Result<(), String> {
         if buffers.len() != pipeline.storage_binding_count as usize {
             return Err(format!(
@@ -909,9 +926,26 @@ impl VulkanCommandGraph {
                 );
             }
         }
+        Ok(())
+    }
 
+    /// Bind a compiled `VulkanComputePipeline`, storage buffers, and push constants, then issue
+    /// `vkCmdDispatchIndirect(indirect_buf, indirect_offset)` (`0`-WG safe).
+    pub fn cmd_dispatch_compute_indirect(
+        &mut self,
+        pipeline: &Arc<VulkanComputePipeline>,
+        buffers: &[(VkBuffer, u64, u64)],
+        push_constants: &[u8],
+        indirect_buf: VkBuffer,
+        indirect_offset: u64,
+    ) -> Result<(), String> {
+        self.record_compute_bind_state(pipeline, buffers, push_constants)?;
         unsafe {
-            (self.device.cmd_dispatch)(self.command_buffer, gx.max(1), gy.max(1), gz.max(1));
+            (self.device.cmd_dispatch_indirect)(
+                self.command_buffer,
+                indirect_buf,
+                indirect_offset,
+            );
         }
         self.recorded_dispatches += 1;
         Ok(())

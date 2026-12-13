@@ -1076,7 +1076,11 @@ pub fn run_vulkan_cold_l3_29_shape_gate(
         let spec = TcasV3EncodeSpec {
             native_dtype: dtype_code,
             role: TensorRole::LinearWeight2D,
-            accuracy_mode: AccuracyMode::from_u8(1).unwrap(),
+            accuracy_mode: if matches!(case.kind, ShapeKind::Bf16Sub22 | ShapeKind::Bf16Sub21) {
+                AccuracyMode::StrictBitwise
+            } else {
+                AccuracyMode::from_u8(1).unwrap()
+            },
             m_rows: case.m,
             k_cols: case.k,
             num_experts: 1,
@@ -1682,7 +1686,8 @@ pub fn run_vulkan_cold_l3_lm_head_gate(
     for (idx, case) in cases.iter().enumerate() {
         let m = case.m as usize;
         let k = case.k as usize;
-        let mut rng = 0x5EED_CAFE_0000_0000u64 ^ ((idx as u64 + 1) * 0x9E37_79B9_7F4A_7C15u64);
+        let mut rng =
+            0x5EED_CAFE_0000_0000u64 ^ (idx as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15u64);
         let winner_row = ((idx * 3571 + 137) % m) as usize;
 
         let (dtype_code, native_dt_u8, act_dt_u8, out_dt_u8, raw_bytes): (
@@ -2770,7 +2775,8 @@ pub fn run_vulkan_cold_l3_moe_and_conv_gate(
     let encode_v3lt_and_mc = |raw: &[u8],
                               rows: usize,
                               cols: usize,
-                              is_fp16: bool|
+                              is_fp16: bool,
+                              role: TensorRole|
      -> Result<(Vec<u8>, Vec<u32>), String> {
         let dc = if is_fp16 {
             DtypeCode::F16
@@ -2784,15 +2790,28 @@ pub fn run_vulkan_cold_l3_moe_and_conv_gate(
         };
         let spec = TcasV3EncodeSpec {
             native_dtype: dc,
-            role: TensorRole::LinearWeight2D,
+            role,
             accuracy_mode: AccuracyMode::from_u8(1).unwrap(),
             m_rows: rows as u32,
             k_cols: cols as u32,
             num_experts: 1,
+            // Legacy `Bf16Fast` (`record_moe_4launch_pipeline` / `record_gemm_bf16_fast`) consumes
+            // `TILE_SUBFMT_PRELIM1_BF16_11B` (`subfmt 22`) rather than `subfmt 32`.
             disabled_dtypes: DisabledDtypesMask::default(),
             ..Default::default()
         };
-        let enc = encode_tcas_v3(&spec, raw)?;
+        let enc = if is_fp16 {
+            encode_tcas_v3(&spec, raw)?
+        } else {
+            crate::codec::swizzled_matrix_tiles::encode_v3_swizzled_wave32_grid_no_d2p(
+                &spec,
+                AccuracyMode::from_u8(1).unwrap(),
+                raw,
+                raw,
+                rows,
+                cols,
+            )?
+        };
         let (_hdr, entries) = parse_v3_payload_directory_slice(&enc.payload)?;
         let mut bkts = Vec::new();
         let mut n_bkt = 0u32;
@@ -2862,8 +2881,20 @@ pub fn run_vulkan_cold_l3_moe_and_conv_gate(
             is_fp16,
             0xB200_0002u64 + (c_idx as u64) * 17,
         );
-        let (gu_v3, gu_mc) = encode_v3lt_and_mc(&gu_raw, num_e * 2 * inter, hidden, is_fp16)?;
-        let (dn_v3, dn_mc) = encode_v3lt_and_mc(&dn_raw, num_e * hidden, inter, is_fp16)?;
+        let (gu_v3, gu_mc) = encode_v3lt_and_mc(
+            &gu_raw,
+            num_e * 2 * inter,
+            hidden,
+            is_fp16,
+            TensorRole::MoeExpert3D,
+        )?;
+        let (dn_v3, dn_mc) = encode_v3lt_and_mc(
+            &dn_raw,
+            num_e * hidden,
+            inter,
+            is_fp16,
+            TensorRole::MoeExpert3D,
+        )?;
 
         let native_bytes = gu_raw.len() + dn_raw.len();
         let stored_bytes = gu_v3.len() + dn_v3.len() + (gu_mc.len() + dn_mc.len()) * 4;
@@ -3066,6 +3097,16 @@ pub fn run_vulkan_cold_l3_moe_and_conv_gate(
         g_nat.cmd_write_timestamp(&qpool, VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT, 3);
         g_nat.end()?;
 
+        // Symmetric untimed warmup re-stabilizing GFXCLK/UCLK after CPU encode + H2D ring upload.
+        let case_warm_t0 = std::time::Instant::now();
+        loop {
+            vk.submit_graph_and_wait(&g_bl)?;
+            vk.submit_graph_and_wait(&g_nat)?;
+            if case_warm_t0.elapsed().as_millis() >= 25 {
+                break;
+            }
+        }
+
         let mut bl_us_samples = Vec::with_capacity(paired_windows);
         let mut nat_us_samples = Vec::with_capacity(paired_windows);
         for w in 0..paired_windows {
@@ -3141,7 +3182,8 @@ pub fn run_vulkan_cold_l3_moe_and_conv_gate(
         let s_out = h_out * w_out; // 16
         let bs = s_out;
         let w_raw = make_llm_u16_weights(c_out * k_patch, false, 0xD400_0004u64);
-        let (w_v3, w_mc) = encode_v3lt_and_mc(&w_raw, c_out, k_patch, false)?;
+        let (w_v3, w_mc) =
+            encode_v3lt_and_mc(&w_raw, c_out, k_patch, false, TensorRole::Conv1dWeight)?;
         let native_bytes = w_raw.len();
         let stored_bytes = w_v3.len() + w_mc.len() * 4;
         let bytes_saving_pct = (1.0 - (stored_bytes as f64) / (native_bytes as f64)) * 100.0;
@@ -3301,6 +3343,16 @@ pub fn run_vulkan_cold_l3_moe_and_conv_gate(
         g_nat.cmd_write_timestamp(&qpool, VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT, 3);
         g_nat.end()?;
 
+        // Symmetric untimed warmup re-stabilizing GFXCLK/UCLK after CPU encode + H2D ring upload.
+        let case_warm_t0 = std::time::Instant::now();
+        loop {
+            vk.submit_graph_and_wait(&g_bl)?;
+            vk.submit_graph_and_wait(&g_nat)?;
+            if case_warm_t0.elapsed().as_millis() >= 25 {
+                break;
+            }
+        }
+
         let mut bl_us_samples = Vec::with_capacity(paired_windows);
         let mut nat_us_samples = Vec::with_capacity(paired_windows);
         for w in 0..paired_windows {
@@ -3366,7 +3418,8 @@ pub fn run_vulkan_cold_l3_moe_and_conv_gate(
         let w_out = 16u32;
         let bs = w_out;
         let w_raw = make_llm_u16_weights(c_out * k_patch, false, 0xE500_0006u64);
-        let (w_v3, w_mc) = encode_v3lt_and_mc(&w_raw, c_out, k_patch, false)?;
+        let (w_v3, w_mc) =
+            encode_v3lt_and_mc(&w_raw, c_out, k_patch, false, TensorRole::Conv1dWeight)?;
         let native_bytes = w_raw.len();
         let stored_bytes = w_v3.len() + w_mc.len() * 4;
         let bytes_saving_pct = (1.0 - (stored_bytes as f64) / (native_bytes as f64)) * 100.0;
@@ -3588,6 +3641,16 @@ pub fn run_vulkan_cold_l3_moe_and_conv_gate(
         }
         g_nat.cmd_write_timestamp(&qpool, VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT, 3);
         g_nat.end()?;
+
+        // Symmetric untimed warmup re-stabilizing GFXCLK/UCLK after CPU encode + H2D ring upload.
+        let case_warm_t0 = std::time::Instant::now();
+        loop {
+            vk.submit_graph_and_wait(&g_bl)?;
+            vk.submit_graph_and_wait(&g_nat)?;
+            if case_warm_t0.elapsed().as_millis() >= 25 {
+                break;
+            }
+        }
 
         let mut bl_us_samples = Vec::with_capacity(paired_windows);
         let mut nat_us_samples = Vec::with_capacity(paired_windows);

@@ -922,6 +922,17 @@ pub trait GpuBackboneBackend {
     /// after the final step (`0` inter-token host syncs).
     fn replay_graph_steps(&self, graph: &Self::Graph, steps: u32) -> Result<(), String>;
 
+    /// Replay a sequence of per-step decode graph chunks `steps` times back-to-back on GPU and
+    /// wait strictly once after the final step (`0` inter-chunk/inter-token host syncs).
+    fn replay_graph_chunks(&self, graphs: &[Self::Graph], steps: u32) -> Result<(), String> {
+        for _ in 0..steps {
+            for g in graphs {
+                self.replay_graph_steps(g, 1)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Record `RMSNorm([n_rows, d_cols])` (`flags`: bit 0 = Gemma `+1`, bit 1 = cast-before-weight).
     #[allow(clippy::too_many_arguments)]
     fn record_rmsnorm(

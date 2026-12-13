@@ -30,7 +30,7 @@ use crate::backends::hip::{
     MC_CALL_SPLITK_U128, MC_CALL_WRITE_SPLITK_PART,
 };
 use crate::backends::vulkan::loader::VkBuffer;
-use crate::backends::vulkan::VulkanBackend;
+use crate::backends::vulkan::{VulkanBackend, VulkanDeviceBuffer, VulkanImportedDmabuf};
 use crate::codec::cascade_selector::{decode_v3_single_block_to_f64, stream_v2_compat_blocks_f64};
 use crate::codec::exact_funnel_planes::{
     decode_exp_delta_split_block64_f64, is_supported_lpb7_plane_a_subfmt,
@@ -7599,7 +7599,7 @@ impl Lsi4Runtime {
             if let Some(vk) = self.vulkan.as_ref() {
                 match &plan.fast {
                     PrecompiledLinearFast::VulkanLinear(ref vk_plan) => {
-                        return self.exec_vulkan_linear_plan_with_loc(
+                        self.exec_vulkan_linear_plan_with_loc(
                             vk,
                             vk_plan,
                             x_ptr,
@@ -7610,24 +7610,28 @@ impl Lsi4Runtime {
                             out_d,
                             n_tokens,
                             hip_stream,
-                        );
+                        )?;
+                        plan.gpu_launched.store(true, Relaxed);
+                        return Ok(());
                     }
                     PrecompiledLinearFast::VulkanMultiChunk(ref vk_mc) => {
-                        return self.exec_vulkan_multi_chunk_plan_with_loc(
+                        self.exec_vulkan_multi_chunk_plan_with_loc(
                             vk,
                             vk_mc,
                             x_ptr,
                             y_ptr,
                             x_loc,
                             y_loc,
-                             act_d,
-                             out_d,
-                             n_tokens,
-                             hip_stream,
-                         );
-                     }
-                     _ => {}
-                 }
+                            act_d,
+                            out_d,
+                            n_tokens,
+                            hip_stream,
+                        )?;
+                        plan.gpu_launched.store(true, Relaxed);
+                        return Ok(());
+                    }
+                    _ => {}
+                }
              }
          }
 
@@ -8381,6 +8385,142 @@ impl Lsi4Runtime {
         let aux = self.resolve_aux_bundle(desc, aux_opt, mem_flags, hip_stream)?;
         let planes_loc = classify_ptr_safe_with_vk(planes_ptr, mem_flags, hip_ref, vk_ref);
         let out_loc = classify_ptr_safe_with_vk(out_ptr, mem_flags, hip_ref, vk_ref);
+
+        if self.active_backend == LSI4_BACKEND_VULKAN
+            && (desc.flags & DESC_FLAG_IS_MULTI_CHUNK_PLANES) == 0
+            && desc.num_experts <= 1
+            && desc.native_dtype == LSI4_DTYPE_BF16
+            && matches!(target_d, LSI4_DTYPE_BF16 | LSI4_DTYPE_F16 | LSI4_DTYPE_F32)
+            && aux.scale_ptr.is_null()
+            && aux.qzeros_ptr.is_null()
+            && aux.g_idx_ptr.is_null()
+            && aux.tensor_scale_s2 == 1.0f32
+            && aux.post_scale_f32 == 1.0f32
+        {
+            if let Some(vk) = vk_ref {
+                if let Some((planes_buf, planes_dmabuf, sub32)) = self
+                    .try_bind_vulkan_d2p_sub32_from_planes(
+                        desc,
+                        planes_ptr,
+                        planes_len,
+                        planes_loc,
+                        vk,
+                    )?
+                {
+                    let m = desc.m_rows.max(1) as usize;
+                    let k = desc.k_cols.max(1) as usize;
+                    let bf16_bytes = (m * k * 2).max(16);
+                    let out_bytes = dtype_byte_len(target_d, total_elems);
+                    let p_bind = if let Some(ref pb) = planes_buf {
+                        VulkanBackend::buf_binding(pb)
+                    } else {
+                        VulkanBackend::dmabuf_binding(planes_dmabuf.as_ref().unwrap())
+                    };
+                    let (b_tiles, b_row_offs, b_row_csr) = sub32.resolve_bindings(p_bind);
+                    let mut retained_dmabufs: Vec<Arc<VulkanImportedDmabuf>> = Vec::new();
+                    if let Some(pdma) = planes_dmabuf {
+                        retained_dmabufs.push(pdma);
+                    }
+                    let mut owned_out: Option<VulkanDeviceBuffer> = None;
+                    let b_out = match out_loc {
+                        PtrLocation::HipDevice(dp) => {
+                            if let Ok(imp) = vk.import_hip_device_ptr(dp as *const c_void, out_bytes) {
+                                let bind = VulkanBackend::dmabuf_binding(&imp);
+                                retained_dmabufs.push(imp);
+                                bind
+                            } else {
+                                let buf = vk.create_rw_zero_buf("vk_dq_out", out_bytes.max(16))?;
+                                let bind = VulkanBackend::buf_binding(&buf);
+                                owned_out = Some(buf);
+                                bind
+                            }
+                        }
+                        PtrLocation::Host => {
+                            let buf = vk.create_rw_zero_buf("vk_dq_out", out_bytes.max(16))?;
+                            let bind = VulkanBackend::buf_binding(&buf);
+                            owned_out = Some(buf);
+                            bind
+                        }
+                        PtrLocation::Null => {
+                            return Err("null out_ptr in lsi4_dequant_desc".to_string())
+                        }
+                    };
+                    let mut scratch_bf16: Option<VulkanDeviceBuffer> = None;
+                    let target_bf16 = if target_d == LSI4_DTYPE_BF16 {
+                        b_out
+                    } else {
+                        let buf = vk.create_rw_uninit_buf("vk_dq_d2p_bf16", bf16_bytes)?;
+                        let bind = VulkanBackend::buf_binding(&buf);
+                        scratch_bf16 = Some(buf);
+                        bind
+                    };
+                    let mut g = vk.create_reusable_graph()?;
+                    g.begin(false)?;
+                    vk.record_dequant_verify_d2p_bf16(
+                        &mut g,
+                        b_tiles,
+                        b_row_offs,
+                        b_row_csr,
+                        target_bf16,
+                        m as u32,
+                        k as u32,
+                    )?;
+                    if target_d != LSI4_DTYPE_BF16 {
+                        g.cmd_barrier_compute_rw();
+                        let dtypes_pk = (LSI4_DTYPE_BF16 as u32)
+                            | ((LSI4_DTYPE_F32 as u32) << 8)
+                            | ((target_d as u32) << 24);
+                        vk.record_backbone_elem_residual_and_fusion(
+                            &mut g,
+                            target_bf16,
+                            None,
+                            None,
+                            b_out,
+                            2,
+                            (m * k) as u32,
+                            0,
+                            1,
+                            0,
+                            dtypes_pk,
+                            1,
+                            0,
+                            0,
+                            1.0,
+                            0.0,
+                        )?;
+                    }
+                    g.cmd_barrier_compute_rw();
+                    g.end()?;
+                    let _ = vk.submit_graph_and_wait(&g)?;
+                    drop(scratch_bf16);
+                    drop(retained_dmabufs);
+                    if let Some(ob) = owned_out.as_ref() {
+                        match out_loc {
+                            PtrLocation::Host => {
+                                let out_s = unsafe {
+                                    std::slice::from_raw_parts_mut(out_ptr as *mut u8, out_bytes)
+                                };
+                                vk.readback_into(ob, out_s)?;
+                            }
+                            PtrLocation::HipDevice(_) => {
+                                let mut out_h = vec![0u8; out_bytes];
+                                vk.readback_into(ob, &mut out_h)?;
+                                write_host_to_ptr_with_vk(
+                                    out_ptr,
+                                    &out_h,
+                                    out_loc,
+                                    hip_ref,
+                                    Some(vk),
+                                    hip_stream,
+                                )?;
+                            }
+                            PtrLocation::Null => unreachable!(),
+                        }
+                    }
+                    return Ok(());
+                }
+            }
+        }
 
         if self.active_backend == LSI4_BACKEND_HIP
             && matches!(out_loc, PtrLocation::HipDevice(_))

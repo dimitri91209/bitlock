@@ -452,6 +452,16 @@ impl VulkanSlabAllocator {
         self.alloc_internal(logical_bytes, 0, false)
     }
 
+    /// Allocate a `DEVICE_LOCAL` storage buffer (`256`-byte aligned) with extra `usage` flags
+    /// (e.g., `VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT`).
+    pub fn alloc_device_buffer_with_usage(
+        &self,
+        logical_bytes: usize,
+        usage: VkFlags,
+    ) -> Result<VulkanDeviceBuffer, String> {
+        self.alloc_internal(logical_bytes, usage, false)
+    }
+
     /// Allocate a persistently mapped `HOST_VISIBLE | HOST_COHERENT` storage/staging buffer.
     pub fn alloc_host_visible_buffer(
         &self,

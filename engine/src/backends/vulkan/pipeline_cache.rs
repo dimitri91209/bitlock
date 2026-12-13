@@ -159,6 +159,9 @@ pub struct VulkanComputePipeline {
     pub uses_push_descriptors: bool,
 }
 
+/// Canonical alias for [`VulkanComputePipeline`] used in indirect-dispatch signatures.
+pub type CachedComputePipeline = VulkanComputePipeline;
+
 unsafe impl Send for VulkanComputePipeline {}
 unsafe impl Sync for VulkanComputePipeline {}
 

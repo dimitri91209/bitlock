@@ -45,7 +45,7 @@ use crate::codec::descriptor_types::{
     PLANE_TIER_ROW_ENVELOPE, PLANE_TIER_SIGN_MASK, TILE_SCALE_BF16_16, TILE_SCALE_EXP8_16,
     TILE_SCALE_F32_16, TILE_SCALE_NONE, TILE_SUBFMT_BF16_SPLIT15_6P6, TILE_SUBFMT_BF16_SPLIT8_6P5,
     TILE_SUBFMT_BF16_TAPERED10, TILE_SUBFMT_BF16_TAPERED9, TILE_SUBFMT_BF16_SH2_SPLIT,
-    TILE_SUBFMT_BF16_INT_PEEL,
+    TILE_SUBFMT_BF16_D2P_PM4,
     TILE_SUBFMT_PRELIM1_BF16_11B,
     TILE_SUBFMT_PRELIM1_FP16_14B, TILE_SUBFMT_PRELIM1_FP32_27B, TILE_SUBFMT_PRELIM1_FP8_7B,
     TILE_SUBFMT_T1_SWMMAC_IU4_2OF4,
@@ -1472,7 +1472,7 @@ pub const fn is_supported_gpu_mc_subfmt(subfmt: u8) -> bool {
             | TILE_SUBFMT_BF16_TAPERED10
             | TILE_SUBFMT_BF16_TAPERED9
             | TILE_SUBFMT_BF16_SH2_SPLIT
-            | TILE_SUBFMT_BF16_INT_PEEL
+            | TILE_SUBFMT_BF16_D2P_PM4
             | TILE_SUBFMT_PRELIM1_FP16_14B
             | TILE_SUBFMT_PRELIM1_FP32_27B
             | TILE_SUBFMT_PRELIM1_FP8_7B
@@ -2189,7 +2189,7 @@ pub fn try_attach_gpu_exec_meta_to_payload(
         meta.meta_flags_u32 |= LSI4_EXEC_META_FLAG_HAS_SIGN_MASK;
     }
     if let Some(ref re) = row_err_f32 {
-        meta.row_err_off_u32 = append_aligned(&mut meta_buf, bytemuck::cast_slice(re), 8);
+        meta.row_err_off_u32 = append_aligned(&mut meta_buf, bytemuck::cast_slice(re), 256);
         meta.row_err_count_u32 = re.len() as u32;
         meta.meta_flags_u32 |= LSI4_EXEC_META_FLAG_HAS_ROW_ERR_NEXTUP;
     }

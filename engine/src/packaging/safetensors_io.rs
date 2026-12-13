@@ -39,11 +39,13 @@ use crate::common::dtypes::{
 };
 use crate::common::float_formats::canonical_neg_zero_flush as common_canonical_neg_zero_flush;
 use crate::common::gpu_abi_layout::{
-    parse_v3_payload_directory_slice, AccuracyMode, ResidencyHint, RuntimeIntPrecisionTier,
-    TensorRole, TensorRuntimeDesc, TransformKind, DESC_FLAG_HAS_BIAS, DESC_FLAG_HAS_INPUT_SCALE,
-    DESC_FLAG_HAS_QZEROS, DESC_FLAG_HAS_SCALE, DESC_FLAG_HAS_SCALE2, DESC_FLAG_HAS_WEIGHT_SCALE_INV,
+    parse_swizzled_tile_plane_header, parse_v3_payload_directory_slice, v3_plane_slice,
+    AccuracyMode, ResidencyHint, RuntimeIntPrecisionTier, TensorRole, TensorRuntimeDesc,
+    TransformKind, DESC_FLAG_HAS_BIAS, DESC_FLAG_HAS_INPUT_SCALE, DESC_FLAG_HAS_QZEROS,
+    DESC_FLAG_HAS_SCALE, DESC_FLAG_HAS_SCALE2, DESC_FLAG_HAS_WEIGHT_SCALE_INV,
     DESC_FLAG_IS_MULTI_CHUNK_PLANES, DESC_FLAG_USE_24_XLO, LSI4_MULTI_CHUNK_MAGIC,
-    PLANE_FLAG_PLANE_B,
+    PLANE_FLAG_H64, PLANE_FLAG_PLANE_B, PLANE_FLAG_SIDEBAND, PLANE_FLAG_SWIZZLED_EV_OD,
+    TILE_SUBFMT_BF16_D2P_PM4,
 };
 pub use crate::common::safetensors_header::{
     build_safetensors_header_json as build_sliced_header_json, build_safetensors_header_json,
@@ -2288,7 +2290,37 @@ pub(crate) fn resolve_tensor_encode_policy(
 /// quantized planes; otherwise flags `is_pt = true` so the caller stores exact native passthrough bytes.
 ///
 /// Used by: `quantize_shard_to_safetensors` in `checkpoint_packager` and `encode_for_safetensors_planes`.
-/// Calls: `DtypeCode::from_u8`, `resolve_tensor_encode_policy`, `RuntimeIntPrecisionTier::select`, `encode_tcas_v3`, `pad8`.
+/// Calls: `DtypeCode::from_u8`, `resolve_tensor_encode_policy`, `resolve_tcas_v3_encode_role`, `RuntimeIntPrecisionTier::select`, `encode_tcas_v3`, `pad8`.
+/// Clean-room `BF16` payload firewall: verifies `payload` is a non-`H64`, non-`Plane-B`
+/// V3 payload whose swizzled weight planes are exclusively `TILE_SUBFMT_BF16_D2P_PM4` (`subfmt 32`).
+///
+/// Used by: `encode_for_safetensors_planes_ex`.
+/// Calls: `parse_v3_payload_directory_slice`, `v3_plane_slice`, `parse_swizzled_tile_plane_header`.
+fn is_clean_d2p_subfmt32_v3_payload(payload: &[u8]) -> bool {
+    let Ok((_hdr, entries)) = parse_v3_payload_directory_slice(payload) else {
+        return false;
+    };
+    let mut saw_swizzled = false;
+    for e in entries {
+        if (e.plane_flags & (PLANE_FLAG_H64 | PLANE_FLAG_PLANE_B)) != 0 {
+            return false;
+        }
+        if (e.plane_flags & PLANE_FLAG_SWIZZLED_EV_OD) != 0 {
+            let is_subfmt32 = v3_plane_slice(payload, e)
+                .ok()
+                .and_then(|s| parse_swizzled_tile_plane_header(s).ok())
+                .is_some_and(|sh| sh.subfmt == TILE_SUBFMT_BF16_D2P_PM4);
+            if !is_subfmt32 {
+                return false;
+            }
+            saw_swizzled = true;
+        } else if e.tier_id < 0x80 && (e.plane_flags & PLANE_FLAG_SIDEBAND) == 0 {
+            return false;
+        }
+    }
+    saw_swizzled
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn encode_for_safetensors_planes_ex(
     tensor_name: &str,
@@ -2347,10 +2379,11 @@ pub(crate) fn encode_for_safetensors_planes_ex(
             dcode,
             DtypeCode::U4 | DtypeCode::I4 | DtypeCode::Nvfp4 | DtypeCode::I8
         );
+    let prefer_d2p_funnel = dcode == DtypeCode::BF16;
     let spec = TcasV3EncodeSpec {
         native_dtype: dcode,
         activation_dtype,
-        role,
+        role: resolve_tcas_v3_encode_role(tensor_name, role, dcode),
         m_rows: chunk_rows.max(1),
         k_cols,
         num_experts: 1,
@@ -2368,10 +2401,13 @@ pub(crate) fn encode_for_safetensors_planes_ex(
         tied_embed_lm_head,
         companion_flags,
         allow_companion_preswizzle: companion_slack_eligible,
+        prefer_d2p_funnel,
         ..Default::default()
     };
 
     let encoded = encode_tcas_v3(&spec, raw_bytes)?;
+    let mut out_desc = encoded.desc;
+    out_desc.role = role as u8;
     let mut padded = encoded.payload;
     let p = pad8(padded.len());
     if p > 0 {
@@ -2379,6 +2415,11 @@ pub(crate) fn encode_for_safetensors_planes_ex(
     }
     let conv_non_mc = role == TensorRole::Conv1dWeight
         && parse_v3_payload_directory_slice(&padded).map_or(true, |(h, _)| h.block_size != 64);
+    let bf16_non_d2p = dcode == DtypeCode::BF16
+        && (companion_flags
+            & (DESC_FLAG_HAS_SCALE | DESC_FLAG_HAS_QZEROS | DESC_FLAG_HAS_WEIGHT_SCALE_INV))
+            == 0
+        && !is_clean_d2p_subfmt32_v3_payload(&padded);
     let max_len = if companion_slack_eligible {
         raw_bytes.len().saturating_add(4096)
     } else {
@@ -2387,7 +2428,8 @@ pub(crate) fn encode_for_safetensors_planes_ex(
     let is_pt = encoded.passthrough_preferred
         || padded.is_empty()
         || padded.len() >= max_len
-        || conv_non_mc;
+        || conv_non_mc
+        || bf16_non_d2p;
     let mut st = encoded.legacy_tier_stats;
     st.native_bytes = raw_bytes.len() as u64;
     st.stored_bytes = if is_pt {
@@ -2398,9 +2440,9 @@ pub(crate) fn encode_for_safetensors_planes_ex(
     Ok((
         padded,
         st,
-        encoded.desc.tier_mask,
-        encoded.desc.basis_flags,
-        encoded.desc,
+        out_desc.tier_mask,
+        out_desc.basis_flags,
+        out_desc,
         is_pt,
     ))
 }
