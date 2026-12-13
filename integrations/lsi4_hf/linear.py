@@ -52,9 +52,11 @@ from .abi import (
     TORCH_TO_DTYPE_CODE,
     TensorRuntimeDesc,
     code_to_torch_dtype,
+    current_hip_stream,
     desc_from_tensor,
     ensure_torch_custom_ops_registered,
     get_runtime_context,
+    is_rocm_hip_tensor,
     linear_desc_exec,
     linear_plan_create,
     linear_plan_destroy,
@@ -183,7 +185,7 @@ class Lsi4Linear(nn.Module):
         )
         planes_u8 = planes_tensor.contiguous().view(torch.uint8)
         want_exact_funnel = bool(self.use_exact_funnel or self.is_lm_head or self._desc_is_funnel)
-        if want_exact_funnel and not planes_u8.is_cuda and planes_u8.numel() > 0:
+        if want_exact_funnel and planes_u8.device.type == "cpu" and planes_u8.numel() > 0:
             lib, ctx = get_runtime_context(
                 disabled_dtypes_mask=int(self.runtime_opts.get("disabled_dtypes_mask", 0)),
                 backend_pref=int(self.runtime_opts.get("backend_pref", 0)),
@@ -257,7 +259,7 @@ class Lsi4Linear(nn.Module):
         if p_buf is None or d_buf is None or p_buf.numel() == 0 or p_buf.device.type == "meta":
             return False
         target_dev = torch.device(device) if device is not None else p_buf.device
-        if target_dev.type != "cuda" or not p_buf.is_cuda:
+        if target_dev.type != "cuda" or not is_rocm_hip_tensor(p_buf):
             return False
         hd = self._get_host_desc()
         act_dt: torch.dtype | None = None
@@ -326,7 +328,7 @@ class Lsi4Linear(nn.Module):
                 act_code,
             )
 
-        if self._plan_ptr != 0 and x.is_cuda:
+        if self._plan_ptr != 0 and is_rocm_hip_tensor(x):
             want_funnel_fast = bool(self.use_exact_funnel or self.is_lm_head or self._desc_is_funnel)
             p_buf = self._buffers.get("lsi4_planes")
             cur_bias_ptr = (
@@ -349,7 +351,7 @@ class Lsi4Linear(nn.Module):
                         return torch.empty((*orig_shape[:-1], self.out_features), dtype=x_c.dtype, device=x_c.device)
                     act_code = torch_dtype_to_code(x_c.dtype)
                     y = torch.empty((*orig_shape[:-1], self.out_features), dtype=x_c.dtype, device=x_c.device)
-                    stream_ptr = torch.cuda.current_stream(x_c.device).cuda_stream
+                    stream_ptr = current_hip_stream(x_c.device)
                     linear_plan_exec(
                         self._cached_ctx,
                         self._plan_ptr,
@@ -491,6 +493,19 @@ class Lsi4Linear(nn.Module):
             planes_cuda = False
             mem_flags, stream_ptr, device_id, x_cuda, planes_cuda = resolve_exec_placement(x_2d, planes)
 
+        # Non-ROCm PyTorch accelerators (NVIDIA CUDA, Apple MPS, Intel XPU) cannot share raw
+        # device pointers with HIP/HSA; stage via host/Vulkan buffers and copy output back.
+        orig_x_device = x_2d.device
+        stage_x_host = orig_x_device.type != "cpu" and not x_cuda
+        if planes.device.type != "cpu" and not planes_cuda:
+            planes = planes.detach().to("cpu").contiguous()
+        if stage_x_host:
+            x_exec = x_2d.detach().to("cpu").contiguous()
+            y_exec = torch.empty((n_tokens, self.out_features), dtype=x_exec.dtype, device="cpu")
+        else:
+            x_exec = x_2d
+            y_exec = y_2d
+
         fb_key = (device_id, planes_cuda, int(planes.data_ptr()), int(planes.numel()), bias_ptr)
         if self._fallback_aux_key != fb_key or self._fallback_lib is None or self._fallback_ctx is None:
             ensure_precomputed_companions(self, force=True)
@@ -522,8 +537,8 @@ class Lsi4Linear(nn.Module):
             planes_ptr=int(planes.data_ptr()),
             planes_len=int(planes.numel()),
             aux_opt=self._cached_aux,
-            x_ptr=int(x_2d.data_ptr()),
-            y_ptr=int(y_2d.data_ptr()),
+            x_ptr=int(x_exec.data_ptr()),
+            y_ptr=int(y_exec.data_ptr()),
             act_dtype=act_code,
             out_dtype=act_code,
             n_tokens=n_tokens,
@@ -533,7 +548,8 @@ class Lsi4Linear(nn.Module):
             lib=self._fallback_lib,
             layer_name=self.layer_name,
         )
-        return y_2d.view(*orig_shape[:-1], self.out_features)
+        y_final = y_exec.to(orig_x_device) if stage_x_host else y_exec
+        return y_final.view(*orig_shape[:-1], self.out_features)
 
     def _destroy_plan(self) -> None:
         """

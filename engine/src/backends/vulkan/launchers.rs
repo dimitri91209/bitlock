@@ -498,10 +498,12 @@ impl VulkanBackend {
             None,
         )?;
         let timeline = VulkanTimelineSemaphore::new(Arc::clone(&device), 0)?;
+        let need_fallback_desc_ring =
+            !profile.use_push_descriptors || caps.max_push_descriptors < 16;
         let transfer_graph = VulkanCommandGraph::new(
             Arc::clone(&device),
             caps.compute_queue_family_index,
-            !profile.use_push_descriptors,
+            need_fallback_desc_ring,
         )?;
         let hip_sem_ring =
             VulkanHipSemaphoreRing::new(Arc::clone(&device), Arc::clone(&timeline), 16);
@@ -821,21 +823,25 @@ impl VulkanBackend {
 
     /// Allocate a new reusable `VulkanCommandGraph` on this backend's compute queue family.
     pub fn create_reusable_graph(&self) -> Result<VulkanCommandGraph, String> {
+        let need_fallback_desc_ring =
+            !self.profile.use_push_descriptors || self.caps.max_push_descriptors < 16;
         VulkanCommandGraph::new(
             Arc::clone(&self.device),
             self.caps.compute_queue_family_index,
-            !self.profile.use_push_descriptors,
+            need_fallback_desc_ring,
         )
     }
 
     /// Allocate a lazily growing `VulkanCommandGraphRing` (up to `max_slots` in-flight command
     /// buffers) on this backend's compute queue family for zero-host-wait pipelined execution.
     pub fn create_command_graph_ring(&self, max_slots: usize) -> Result<VulkanCommandGraphRing, String> {
+        let need_fallback_desc_ring =
+            !self.profile.use_push_descriptors || self.caps.max_push_descriptors < 16;
         VulkanCommandGraphRing::new(
             Arc::clone(&self.device),
             Arc::clone(&self.timeline),
             self.caps.compute_queue_family_index,
-            !self.profile.use_push_descriptors,
+            need_fallback_desc_ring,
             max_slots,
         )
     }
@@ -1709,11 +1715,18 @@ impl VulkanBackend {
             )?
         };
         self.record_compute_telemetry(entrypoint);
-        let ts_pool = self.create_timestamp_pool(2)?;
+        let use_hw_ts = self.caps.timestamp_valid_bits > 0 && self.caps.timestamp_period_ns > 0.0;
+        let ts_pool = if use_hw_ts {
+            Some(self.create_timestamp_pool(2)?)
+        } else {
+            None
+        };
         let mut graph = self.transfer_graph.lock().unwrap();
         graph.begin(false)?;
-        graph.cmd_reset_timestamps(&ts_pool, 0, 2);
-        graph.cmd_write_timestamp(&ts_pool, VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, 0);
+        if let Some(ref pool) = ts_pool {
+            graph.cmd_reset_timestamps(pool, 0, 2);
+            graph.cmd_write_timestamp(pool, VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, 0);
+        }
         graph.cmd_dispatch_compute(
             &pipe,
             buffers,
@@ -1723,15 +1736,22 @@ impl VulkanBackend {
             group_count_z,
         )?;
         graph.cmd_barrier_compute_rw();
-        graph.cmd_write_timestamp(&ts_pool, VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT, 1);
+        if let Some(ref pool) = ts_pool {
+            graph.cmd_write_timestamp(pool, VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT, 1);
+        }
         graph.end()?;
+        let t_cpu = std::time::Instant::now();
         let _qguard = self.queue_lock.lock().unwrap();
         let val = graph.submit_timeline(self.compute_queue, &self.timeline, None)?;
         self.queue_submits.fetch_add(1, Ordering::Relaxed);
         drop(_qguard);
         drop(graph);
         self.timeline.wait(val, u64::MAX)?;
-        ts_pool.read_elapsed_ms(0, 1)
+        if let Some(ref pool) = ts_pool {
+            pool.read_elapsed_ms(0, 1)
+        } else {
+            Ok(t_cpu.elapsed().as_secs_f64() * 1_000.0)
+        }
     }
 
     fn shader_pending_err(&self, stage: &str) -> String {

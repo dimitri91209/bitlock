@@ -350,13 +350,23 @@ impl MemBudget {
     /// Calls: `usize::max`, `usize::clamp`.
     #[inline]
     pub fn compute_target_chunk_bytes(limit_bytes: u64) -> usize {
-        if limit_bytes <= 64 * 1024 * 1024 {
-            ((limit_bytes / 16) as usize).max(1024 * 1024)
-        } else if limit_bytes <= 4 * 1024 * 1024 * 1024 {
-            ((limit_bytes / 16) as usize).clamp(4 * 1024 * 1024, 512 * 1024 * 1024)
+        const SIXTY_FOUR_MIB: u64 = 64 * 1024 * 1024;
+        const FOUR_GIB: u64 = 4 * 1024 * 1024 * 1024;
+        const SIXTEEN_GIB: u64 = 16 * 1024 * 1024 * 1024;
+        const MAX_CHUNK_U64: u64 = if (usize::MAX as u64) < SIXTEEN_GIB {
+            usize::MAX as u64
         } else {
-            let scaled = (limit_bytes / 4).min(16 * 1024 * 1024 * 1024) as usize;
-            scaled.clamp(512 * 1024 * 1024, 16 * 1024 * 1024 * 1024)
+            SIXTEEN_GIB
+        };
+        if limit_bytes <= SIXTY_FOUR_MIB {
+            (limit_bytes / 16).max(1024 * 1024).min(MAX_CHUNK_U64) as usize
+        } else if limit_bytes <= FOUR_GIB {
+            (limit_bytes / 16)
+                .clamp(4 * 1024 * 1024, 512 * 1024 * 1024)
+                .min(MAX_CHUNK_U64) as usize
+        } else {
+            (limit_bytes / 4)
+                .clamp(512 * 1024 * 1024, MAX_CHUNK_U64) as usize
         }
     }
 

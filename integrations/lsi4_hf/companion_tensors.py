@@ -52,6 +52,7 @@ from .abi import (
     SCALE_KIND_PER_ROW,
     SCALE_KIND_SCALAR,
     current_hip_stream,
+    is_rocm_hip_tensor,
     torch_dtype_to_code,
 )
 
@@ -295,9 +296,14 @@ def build_aux_struct(
         """
         if t is None:
             return 0
-        tc = t if t.is_contiguous() else t.contiguous()
+        # Non-ROCm GPU tensors (NVIDIA CUDA, Apple MPS, Intel XPU) cannot be read directly by
+        # liblsi4's HIP/HSA DMA-BUF path; stage them onto contiguous host CPU memory cleanly.
+        if t.device.type != "cpu" and not is_rocm_hip_tensor(t):
+            tc = t.detach().to("cpu").contiguous()
+        else:
+            tc = t if t.is_contiguous() else t.contiguous()
         keep_refs.append(tc)
-        aux_devices_cuda.add(bool(tc.is_cuda))
+        aux_devices_cuda.add(is_rocm_hip_tensor(tc))
         return int(tc.data_ptr())
 
     ws_inv = getattr(module, "weight_scale_inv", None)
@@ -461,8 +467,8 @@ def resolve_exec_placement(
     Calls:
       - `integrations/lsi4_hf/abi.py:current_hip_stream`
     """
-    planes_cuda = bool(planes_tensor.is_cuda)
-    input_cuda = bool(input_tensor.is_cuda)
+    planes_cuda = is_rocm_hip_tensor(planes_tensor)
+    input_cuda = is_rocm_hip_tensor(input_tensor)
     if input_cuda and planes_cuda:
         mem_flags = MEM_FLAG_HIP_DATA_HOST_DESC
         stream_ptr = current_hip_stream(input_tensor.device)

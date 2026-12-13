@@ -522,6 +522,7 @@ pub(crate) fn scan_proc_self_maps_and_venv_rocm(
     }
 }
 
+#[cfg(not(target_os = "windows"))]
 const HIP_REL_LIB_NAMES: &[&str] = &[
     "libamdhip64.so.7",
     "libamdhip64.so",
@@ -529,6 +530,16 @@ const HIP_REL_LIB_NAMES: &[&str] = &[
     "lib/libamdhip64.so",
     "lib64/libamdhip64.so.7",
     "lib64/libamdhip64.so",
+];
+
+#[cfg(target_os = "windows")]
+const HIP_REL_LIB_NAMES: &[&str] = &[
+    "amdhip64_7.dll",
+    "amdhip64_6.dll",
+    "amdhip64.dll",
+    "bin/amdhip64_7.dll",
+    "bin/amdhip64_6.dll",
+    "bin/amdhip64.dll",
 ];
 
 impl HipApi {
@@ -550,7 +561,8 @@ impl HipApi {
             }
         }
         scan_proc_self_maps_and_venv_rocm(&mut candidates, "libamdhip64.so", HIP_REL_LIB_NAMES, false);
-        for sys_cand in [
+        #[cfg(not(target_os = "windows"))]
+        let sys_cands: &[&str] = &[
             "/opt/rocm/lib/libamdhip64.so.7",
             "/opt/rocm/lib/libamdhip64.so",
             "/usr/lib/x86_64-linux-gnu/libamdhip64.so.7",
@@ -558,7 +570,10 @@ impl HipApi {
             "/usr/lib64/libamdhip64.so.7",
             "libamdhip64.so.7",
             "libamdhip64.so",
-        ] {
+        ];
+        #[cfg(target_os = "windows")]
+        let sys_cands: &[&str] = &["amdhip64_7.dll", "amdhip64_6.dll", "amdhip64.dll"];
+        for sys_cand in sys_cands {
             push_unique_path(&mut candidates, PathBuf::from(sys_cand));
         }
 

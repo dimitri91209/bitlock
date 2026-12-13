@@ -283,6 +283,48 @@ fi
     );
     write_executable_script(&serve_script, &serve_sh)?;
 
+    let serve_ps1_script = out_root.join("run_transformers_lsi4_serve.ps1");
+    let serve_ps1 = format!(
+        "$ErrorActionPreference = 'Stop'
+$env:PYTHONDONTWRITEBYTECODE = '1'
+$env:PYTHONPATH = if ($env:PYTHONPATH) {{ \"{autoload};$($env:PYTHONPATH)\" }} else {{ \"{autoload}\" }}
+if (-not $env:HF_HOME) {{ $env:HF_HOME = \"{out_root}\\hf_cache\" }}
+if (-not $env:HF_HUB_OFFLINE) {{ $env:HF_HUB_OFFLINE = '1' }}
+if (-not $env:TRANSFORMERS_OFFLINE) {{ $env:TRANSFORMERS_OFFLINE = '1' }}
+$env:HF_HUB_DISABLE_TELEMETRY = '1'
+New-Item -ItemType Directory -Force -Path $env:HF_HOME | Out-Null
+if (-not $env:LSI4_SERVE_MODEL_ID) {{ $env:LSI4_SERVE_MODEL_ID = \"{model_id}\" }}
+if ($env:BITLOCK_MAX_MEMORY -and -not $env:LSI4_MAX_MEMORY) {{ $env:LSI4_MAX_MEMORY = $env:BITLOCK_MAX_MEMORY }}
+if ($env:BITLOCK_VRAM_MAX -and -not $env:LSI4_VRAM_MAX) {{ $env:LSI4_VRAM_MAX = $env:BITLOCK_VRAM_MAX }}
+if ($env:BITLOCK_BACKEND -and -not $env:LSI4_BACKEND) {{ $env:LSI4_BACKEND = $env:BITLOCK_BACKEND }}
+if (-not $env:LSI4_MAX_MEMORY) {{ $env:LSI4_MAX_MEMORY = \"{mem_max}\" }}
+if (-not $env:LSI4_MEM_MAX) {{ $env:LSI4_MEM_MAX = $env:LSI4_MAX_MEMORY }}
+if (-not $env:LSI4_VRAM_MAX) {{ $env:LSI4_VRAM_MAX = \"{vram_max}\" }}
+if (-not $env:LSI4_BACKEND) {{ $env:LSI4_BACKEND = \"{backend}\" }}
+if (\"{disable_csv}\" -and -not $env:LSI4_DISABLE_DTYPES) {{ $env:LSI4_DISABLE_DTYPES = \"{disable_csv}\" }}
+$hostArg = if ($env:LSI4_HOST) {{ $env:LSI4_HOST }} else {{ \"{host}\" }}
+$portArg = if ($env:LSI4_PORT) {{ $env:LSI4_PORT }} else {{ \"{port}\" }}
+$deviceArg = if ($env:LSI4_DEVICE) {{ $env:LSI4_DEVICE }} else {{ \"{device}\" }}
+$dtypeArg = if ($env:LSI4_DTYPE) {{ $env:LSI4_DTYPE }} else {{ \"{dtype}\" }}
+$py = if ($env:PYTHON_BIN) {{ $env:PYTHON_BIN }} else {{ 'python' }}
+& $py -m transformers.cli.transformers serve \"{model_path}\" --host $hostArg --port $portArg --device $deviceArg --dtype $dtypeArg @args
+",
+        autoload = autoload_dir.display(),
+        out_root = out_root.display(),
+        model_id = resolved_id,
+        mem_max = common.mem_max,
+        vram_max = common.vram_max,
+        backend = backend,
+        disable_csv = disable_env_str,
+        model_path = model_str,
+        host = host,
+        port = port,
+        device = device,
+        dtype = dtype,
+    );
+    fs::write(&serve_ps1_script, serve_ps1)
+        .map_err(|e| format!("failed writing {}: {}", serve_ps1_script.display(), e))?;
+
     let opencode_json_path = xdg_opencode_dir.join("opencode.json");
     let opencode_json = json!({
         "$schema": "https://opencode.ai/config.json",
@@ -402,6 +444,7 @@ fi
         "vram_max": common.vram_max,
         "files": {
             "transformers_serve_script": serve_script.to_string_lossy(),
+            "transformers_serve_ps1_script": serve_ps1_script.to_string_lossy(),
             "opencode_config": opencode_json_path.to_string_lossy(),
             "opencode_script": opencode_script.to_string_lossy(),
             "lemonade_script": lemonade_script.to_string_lossy(),

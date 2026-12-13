@@ -53,9 +53,11 @@ from .abi import (
     MEM_FLAG_HIP_DATA_HOST_DESC,
     TORCH_TO_DTYPE_CODE,
     TensorRuntimeDesc,
+    current_hip_stream,
     desc_from_tensor,
     ensure_torch_custom_ops_registered,
     get_runtime_context,
+    is_rocm_hip_tensor,
     torch_dtype_to_code,
 )
 from .companion_tensors import (
@@ -240,10 +242,11 @@ class Lsi4Embedding(nn.Module):
             if ids_c.dtype not in (torch.int64, torch.int32):
                 ids_c = ids_c.to(torch.int64)
                 id_code = DTYPE_I64
+            ids_is_hip = is_rocm_hip_tensor(ids_c)
             exec_mem_flags = (
                 MEM_FLAG_HIP_DATA_HOST_DESC
-                if (ids_c.is_cuda and self._fast_planes_cuda)
-                else (MEM_FLAG_ALL_HOST if (not ids_c.is_cuda and not self._fast_planes_cuda) else MEM_FLAG_AUTO)
+                if (ids_is_hip and self._fast_planes_cuda)
+                else (MEM_FLAG_ALL_HOST if (not ids_is_hip and not self._fast_planes_cuda) else MEM_FLAG_AUTO)
             )
             out_code = TORCH_TO_DTYPE_CODE[self.embed_dtype]
             return torch.ops.lsi4.exec_embed_plan(
@@ -276,47 +279,49 @@ class Lsi4Embedding(nn.Module):
         if self._plan_ptr != 0:
             p_buf = self._buffers.get("lsi4_planes")
             if p_buf is not None and p_buf.data_ptr() == self._fast_planes_ptr:
-                ids_cuda = bool(ids_flat.is_cuda)
+                ids_cuda = is_rocm_hip_tensor(ids_flat)
                 planes_cuda = self._fast_planes_cuda
-                dev_idx = (
-                    (ids_flat.device.index or 0)
-                    if ids_cuda
-                    else (self._fast_planes_dev_idx if planes_cuda else 0)
-                )
-                if dev_idx == self._fast_dev_idx:
-                    if ids_cuda and planes_cuda:
-                        exec_mem_flags = MEM_FLAG_HIP_DATA_HOST_DESC
-                        stream_ptr = torch.cuda.current_stream(ids_flat.device).cuda_stream
-                    elif not ids_cuda and not planes_cuda:
-                        exec_mem_flags = MEM_FLAG_ALL_HOST
-                        stream_ptr = 0
-                    else:
-                        exec_mem_flags = MEM_FLAG_AUTO
-                        stream_dev = ids_flat.device if ids_cuda else p_buf.device
-                        stream_ptr = torch.cuda.current_stream(stream_dev).cuda_stream
-                    out = torch.empty(
-                        (*orig_shape, self.embedding_dim),
-                        dtype=self.embed_dtype,
-                        device=ids_flat.device,
+                # Only use the direct pointer fast path when ids_flat is either CPU or ROCm HIP
+                if ids_cuda or ids_flat.device.type == "cpu":
+                    dev_idx = (
+                        (ids_flat.device.index or 0)
+                        if ids_cuda
+                        else (self._fast_planes_dev_idx if planes_cuda else 0)
                     )
-                    out_code = torch_dtype_to_code(self.embed_dtype)
-                    rc = self._fast_exec_fn(
-                        self._cached_ctx,
-                        self._plan_ptr,
-                        ids_flat.data_ptr(),
-                        id_code,
-                        out.data_ptr(),
-                        out_code,
-                        n_tokens,
-                        exec_mem_flags,
-                        stream_ptr,
-                    )
-                    if rc != 0:
-                        raise RuntimeError(
-                            f"liblsi4 exec_embed_plan failed on {self.layer_name} (rc={rc}): "
-                            f"{self._cached_lib.last_error()}"
+                    if dev_idx == self._fast_dev_idx:
+                        if ids_cuda and planes_cuda:
+                            exec_mem_flags = MEM_FLAG_HIP_DATA_HOST_DESC
+                            stream_ptr = current_hip_stream(ids_flat.device)
+                        elif not ids_cuda and not planes_cuda:
+                            exec_mem_flags = MEM_FLAG_ALL_HOST
+                            stream_ptr = 0
+                        else:
+                            exec_mem_flags = MEM_FLAG_AUTO
+                            stream_dev = ids_flat.device if ids_cuda else p_buf.device
+                            stream_ptr = current_hip_stream(stream_dev)
+                        out = torch.empty(
+                            (*orig_shape, self.embedding_dim),
+                            dtype=self.embed_dtype,
+                            device=ids_flat.device,
                         )
-                    return out
+                        out_code = torch_dtype_to_code(self.embed_dtype)
+                        rc = self._fast_exec_fn(
+                            self._cached_ctx,
+                            self._plan_ptr,
+                            ids_flat.data_ptr(),
+                            id_code,
+                            out.data_ptr(),
+                            out_code,
+                            n_tokens,
+                            exec_mem_flags,
+                            stream_ptr,
+                        )
+                        if rc != 0:
+                            raise RuntimeError(
+                                f"liblsi4 exec_embed_plan failed on {self.layer_name} (rc={rc}): "
+                                f"{self._cached_lib.last_error()}"
+                            )
+                        return out
 
         if self.lsi4_planes is None or self.lsi4_desc is None:
             raise RuntimeError(f"Lsi4Embedding({self.layer_name}) uninitialized lsi4_planes.")
@@ -325,10 +330,18 @@ class Lsi4Embedding(nn.Module):
         if not self.lsi4_planes.is_contiguous():
             self.lsi4_planes = self.lsi4_planes.contiguous()
         planes = self.lsi4_planes
-        out_2d = torch.empty((n_tokens, self.embedding_dim), dtype=self.embed_dtype, device=ids_flat.device)
+        orig_ids_device = ids_flat.device
+        mem_flags, stream_ptr, device_id, ids_cuda, planes_cuda = resolve_exec_placement(ids_flat, planes)
+        stage_ids_host = orig_ids_device.type != "cpu" and not ids_cuda
+        if planes.device.type != "cpu" and not planes_cuda:
+            planes = planes.detach().to("cpu").contiguous()
+        ids_exec = ids_flat.detach().to("cpu").contiguous() if stage_ids_host else ids_flat
+        out_2d = torch.empty(
+            (n_tokens, self.embedding_dim),
+            dtype=self.embed_dtype,
+            device="cpu" if stage_ids_host else orig_ids_device,
+        )
         out_code = torch_dtype_to_code(self.embed_dtype)
-
-        mem_flags, stream_ptr, device_id, _ids_cuda, planes_cuda = resolve_exec_placement(ids_flat, planes)
         ckey = (device_id, planes_cuda, int(planes.data_ptr()), int(planes.numel()))
         if self._embed_cache_key != ckey or self._cached_lib is None or self._cached_ctx is None:
             self._destroy_plan()
@@ -373,7 +386,7 @@ class Lsi4Embedding(nn.Module):
             rc = self._fast_exec_fn(
                 self._cached_ctx,
                 self._plan_ptr,
-                ids_flat.data_ptr(),
+                ids_exec.data_ptr(),
                 id_code,
                 out_2d.data_ptr(),
                 out_code,
@@ -385,7 +398,8 @@ class Lsi4Embedding(nn.Module):
                 raise RuntimeError(
                     f"liblsi4 exec_embed_plan failed on {self.layer_name} (rc={rc}): {self._cached_lib.last_error()}"
                 )
-            return out_2d.view(*orig_shape, self.embedding_dim)
+            out_final = out_2d.to(orig_ids_device) if stage_ids_host else out_2d
+            return out_final.view(*orig_shape, self.embedding_dim)
 
         aux_ptr = ctypes.byref(self._cached_aux) if self._cached_aux is not None else None
         rc = self._cached_lib.lib.lsi4_exec_embed_desc(
@@ -394,7 +408,7 @@ class Lsi4Embedding(nn.Module):
             ctypes.c_void_p(planes.data_ptr()),
             planes.numel(),
             aux_ptr,
-            ctypes.c_void_p(ids_flat.data_ptr()),
+            ctypes.c_void_p(ids_exec.data_ptr()),
             id_code,
             ctypes.c_void_p(out_2d.data_ptr()),
             out_code,
@@ -406,7 +420,8 @@ class Lsi4Embedding(nn.Module):
             raise RuntimeError(
                 f"liblsi4 embed failed on {self.layer_name} (rc={rc}): {self._cached_lib.last_error()}"
             )
-        return out_2d.view(*orig_shape, self.embedding_dim)
+        out_final = out_2d.to(orig_ids_device) if stage_ids_host else out_2d
+        return out_final.view(*orig_shape, self.embedding_dim)
 
     def _destroy_plan(self) -> None:
         """

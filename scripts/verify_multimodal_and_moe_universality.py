@@ -51,6 +51,7 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 from typing import Any
@@ -182,7 +183,9 @@ from common import (
 )
 from common.benchmark_timer import graphed_greedy_generate
 
-DEFAULT_EPHEMERAL_DIR = Path("/dev/shm") / "lsi4_ephemeral_phase65-verify-e2e"
+DEFAULT_EPHEMERAL_DIR = (
+    Path("/dev/shm") if Path("/dev/shm").is_dir() else Path(tempfile.gettempdir())
+) / "lsi4_ephemeral_phase65-verify-e2e"
 DEFAULT_REPORT_OUT = REPO_ROOT / "test_models" / "verify_multimodal_and_moe_universality_report.json"
 
 _FORBIDDEN_SUBSTRINGS: tuple[str, ...] = (

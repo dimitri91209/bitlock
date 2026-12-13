@@ -189,23 +189,26 @@ impl Drop for VulkanComputePipeline {
     }
 }
 
-/// Ring-pooled `VkDescriptorPool` for devices without `VK_KHR_push_descriptor` (e.g., Core13 / MoltenVK).
+/// Growable ring of `VkDescriptorPool`s for devices without `VK_KHR_push_descriptor`
+/// (e.g., Core13 / MoltenVK / Adreno / Mali) or pipelines whose binding count exceeds
+/// `max_push_descriptors`. Automatically chains additional pools if a single graph exceeds
+/// `max_sets` dispatches (`VK_ERROR_OUT_OF_POOL_MEMORY` / `VK_ERROR_FRAGMENTED_POOL`).
 pub struct VulkanDescriptorRing {
     device: Arc<VkDeviceTable>,
-    pool: VkDescriptorPool,
+    pools: Mutex<Vec<VkDescriptorPool>>,
     max_sets: u32,
+    storage_descriptors_per_set: u32,
 }
 
 unsafe impl Send for VulkanDescriptorRing {}
 unsafe impl Sync for VulkanDescriptorRing {}
 
 impl VulkanDescriptorRing {
-    /// Allocate a descriptor pool capable of serving `max_sets` storage-buffer descriptor sets.
-    pub fn new(
-        device: Arc<VkDeviceTable>,
+    fn create_pool(
+        device: &VkDeviceTable,
         max_sets: u32,
         storage_descriptors_per_set: u32,
-    ) -> Result<Self, String> {
+    ) -> Result<VkDescriptorPool, String> {
         let pool_size = VkDescriptorPoolSize {
             descriptor_type: VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
             descriptor_count: max_sets.saturating_mul(storage_descriptors_per_set.max(1)),
@@ -223,31 +226,71 @@ impl VulkanDescriptorRing {
             unsafe { (device.create_descriptor_pool)(device.device, &info, ptr::null(), &mut pool) },
             "vkCreateDescriptorPool",
         )?;
+        Ok(pool)
+    }
+
+    /// Allocate an initial descriptor pool capable of serving `max_sets` storage-buffer descriptor sets.
+    pub fn new(
+        device: Arc<VkDeviceTable>,
+        max_sets: u32,
+        storage_descriptors_per_set: u32,
+    ) -> Result<Self, String> {
+        let storage_descriptors_per_set = storage_descriptors_per_set.max(1);
+        let max_sets = max_sets.max(1);
+        let pool = Self::create_pool(&device, max_sets, storage_descriptors_per_set)?;
         Ok(Self {
             device,
-            pool,
+            pools: Mutex::new(vec![pool]),
             max_sets,
+            storage_descriptors_per_set,
         })
     }
 
     /// Allocate one `VkDescriptorSet` matching `layout` and update all storage-buffer bindings.
+    /// Chains a fresh `VkDescriptorPool` automatically if the active pool is exhausted.
     pub fn allocate_and_update_storage_set(
         &self,
         layout: VkDescriptorSetLayout,
         buffers: &[(VkBuffer, u64, u64)],
     ) -> Result<VkDescriptorSet, String> {
-        let alloc_info = VkDescriptorSetAllocateInfo {
-            s_type: VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
-            p_next: ptr::null(),
-            descriptor_pool: self.pool,
-            descriptor_set_count: 1,
-            p_set_layouts: &layout,
+        let set = {
+            let mut pools = self.pools.lock().unwrap();
+            let active_pool = *pools
+                .last()
+                .ok_or_else(|| "VulkanDescriptorRing has no active descriptor pool".to_string())?;
+            let mut alloc_info = VkDescriptorSetAllocateInfo {
+                s_type: VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+                p_next: ptr::null(),
+                descriptor_pool: active_pool,
+                descriptor_set_count: 1,
+                p_set_layouts: &layout,
+            };
+            let mut set: VkDescriptorSet = VK_NULL_HANDLE;
+            let rc = unsafe {
+                (self.device.allocate_descriptor_sets)(self.device.device, &alloc_info, &mut set)
+            };
+            if rc == VK_ERROR_OUT_OF_POOL_MEMORY || rc == VK_ERROR_FRAGMENTED_POOL {
+                let per_set = self
+                    .storage_descriptors_per_set
+                    .max(buffers.len().max(1) as u32);
+                let new_pool = Self::create_pool(&self.device, self.max_sets, per_set)?;
+                pools.push(new_pool);
+                alloc_info.descriptor_pool = new_pool;
+                vk_check(
+                    unsafe {
+                        (self.device.allocate_descriptor_sets)(
+                            self.device.device,
+                            &alloc_info,
+                            &mut set,
+                        )
+                    },
+                    "vkAllocateDescriptorSets(overflow_pool)",
+                )?;
+            } else {
+                vk_check(rc, "vkAllocateDescriptorSets")?;
+            }
+            set
         };
-        let mut set: VkDescriptorSet = VK_NULL_HANDLE;
-        vk_check(
-            unsafe { (self.device.allocate_descriptor_sets)(self.device.device, &alloc_info, &mut set) },
-            "vkAllocateDescriptorSets",
-        )?;
 
         if !buffers.is_empty() {
             let infos: Vec<VkDescriptorBufferInfo> = buffers
@@ -287,12 +330,31 @@ impl VulkanDescriptorRing {
         Ok(set)
     }
 
-    /// Reset all descriptor sets in this pool once prior GPU submissions have completed.
+    /// Reset all chained descriptor pools once prior GPU submissions have completed.
     pub fn reset(&self) -> Result<(), String> {
-        vk_check(
-            unsafe { (self.device.reset_descriptor_pool)(self.device.device, self.pool, 0) },
-            "vkResetDescriptorPool",
-        )
+        let mut pools = self.pools.lock().unwrap();
+        for &pool in pools.iter() {
+            vk_check(
+                unsafe { (self.device.reset_descriptor_pool)(self.device.device, pool, 0) },
+                "vkResetDescriptorPool",
+            )?;
+        }
+        // Keep only the first pool active for next graph recording (destroying overflow pools
+        // avoids unbounded retention after an unusually long prefill while keeping 1st pool warm).
+        while pools.len() > 1 {
+            if let Some(extra) = pools.pop() {
+                if extra != VK_NULL_HANDLE {
+                    unsafe {
+                        (self.device.destroy_descriptor_pool)(
+                            self.device.device,
+                            extra,
+                            ptr::null(),
+                        );
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     pub fn max_sets(&self) -> u32 {
@@ -302,10 +364,19 @@ impl VulkanDescriptorRing {
 
 impl Drop for VulkanDescriptorRing {
     fn drop(&mut self) {
-        if self.pool != VK_NULL_HANDLE {
-            unsafe {
-                (self.device.destroy_descriptor_pool)(self.device.device, self.pool, ptr::null());
+        if let Ok(pools) = self.pools.get_mut() {
+            for &pool in pools.iter() {
+                if pool != VK_NULL_HANDLE {
+                    unsafe {
+                        (self.device.destroy_descriptor_pool)(
+                            self.device.device,
+                            pool,
+                            ptr::null(),
+                        );
+                    }
+                }
             }
+            pools.clear();
         }
     }
 }
@@ -392,13 +463,39 @@ impl VulkanPipelineCache {
 
     /// Resolve the `gpu_vulkan/bin/` directory containing precompiled SPIR-V `1.6` binaries.
     ///
-    /// Checks `LSI4_VULKAN_BIN_DIR`, then `<repo_root>/gpu_vulkan/bin` relative to `CARGO_MANIFEST_DIR`,
-    /// then `./gpu_vulkan/bin` relative to the current working directory (zero hardcoded local paths).
+    /// Checks `LSI4_VULKAN_BIN_DIR`, then executable-relative paths (`<exe_dir>/gpu_vulkan/bin`,
+    /// `<exe_dir>/../gpu_vulkan/bin`, `<exe_dir>/../share/bitlock/gpu_vulkan/bin`,
+    /// `<exe_dir>/../../gpu_vulkan/bin`), then `<repo_root>/gpu_vulkan/bin` relative to
+    /// `CARGO_MANIFEST_DIR`, then `./gpu_vulkan/bin` relative to the current working directory.
     pub fn resolve_vulkan_bin_dir() -> Result<PathBuf, String> {
         if let Ok(env_dir) = std::env::var("LSI4_VULKAN_BIN_DIR") {
-            let p = PathBuf::from(env_dir);
+            let p = PathBuf::from(env_dir.trim());
             if p.is_dir() {
                 return Ok(p);
+            }
+        }
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(exe_dir) = exe.parent() {
+                for rel in [
+                    PathBuf::from("gpu_vulkan").join("bin"),
+                    PathBuf::from("..").join("gpu_vulkan").join("bin"),
+                    PathBuf::from("..")
+                        .join("share")
+                        .join("bitlock")
+                        .join("gpu_vulkan")
+                        .join("bin"),
+                    PathBuf::from("..").join("..").join("gpu_vulkan").join("bin"),
+                    PathBuf::from("..")
+                        .join("..")
+                        .join("..")
+                        .join("gpu_vulkan")
+                        .join("bin"),
+                ] {
+                    let cand = exe_dir.join(rel);
+                    if cand.is_dir() {
+                        return Ok(cand);
+                    }
+                }
             }
         }
         if let Some(repo_root) = Path::new(env!("CARGO_MANIFEST_DIR")).parent() {
@@ -411,7 +508,7 @@ impl VulkanPipelineCache {
         if cwd_p.is_dir() {
             return Ok(cwd_p);
         }
-        Err("could not locate gpu_vulkan/bin directory (run gpu_vulkan/build_and_audit.py)".to_string())
+        Err("could not locate gpu_vulkan/bin directory (set LSI4_VULKAN_BIN_DIR or run gpu_vulkan/build_and_audit.py)".to_string())
     }
 
     /// Return the active storage-profile suffix (`"full"` or `"core13"`) matching `manifest.json`.

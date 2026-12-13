@@ -166,6 +166,8 @@ pub struct VulkanDeviceCaps {
     pub default_subgroup_size: u32,
     pub min_subgroup_size: u32,
     pub max_subgroup_size: u32,
+    pub subgroup_supported_stages: u32,
+    pub subgroup_supported_operations: u32,
     pub subgroup_size_control: bool,
     pub compute_full_subgroups: bool,
     pub subgroup_required_compute_stage: bool,
@@ -260,13 +262,13 @@ impl VulkanProfileOverrides {
             Some(raw) => {
                 let sz: u32 = raw.parse().map_err(|_| {
                     format!(
-                        "invalid LSI4_VULKAN_SUBGROUP_SIZE='{}' (expected auto|8|16|32|64)",
+                        "invalid LSI4_VULKAN_SUBGROUP_SIZE='{}' (expected auto|8|16|32|64|128)",
                         raw
                     )
                 })?;
-                if !matches!(sz, 8 | 16 | 32 | 64) {
+                if !matches!(sz, 8 | 16 | 32 | 64 | 128) {
                     return Err(format!(
-                        "unsupported LSI4_VULKAN_SUBGROUP_SIZE={} (expected 8, 16, 32, or 64)",
+                        "unsupported LSI4_VULKAN_SUBGROUP_SIZE={} (expected 8, 16, 32, 64, or 128)",
                         sz
                     ));
                 }
@@ -553,6 +555,21 @@ impl VulkanExecProfile {
             }
         }
 
+        // Verify required compute-stage subgroup operations (`Basic | Arithmetic | Ballot | Shuffle`)
+        // before launching SPIR-V shaders that rely on `OpGroupNonUniform*`.
+        if (caps.subgroup_supported_stages & VK_SHADER_STAGE_COMPUTE_BIT) == 0
+            || (caps.subgroup_supported_operations & VK_SUBGROUP_REQUIRED_OPS_MASK)
+                != VK_SUBGROUP_REQUIRED_OPS_MASK
+        {
+            return Err(format!(
+                "Vulkan device '{}' lacks required compute subgroup operations (stages=0x{:x}, ops=0x{:x}, need_ops=0x{:x})",
+                caps.device_name,
+                caps.subgroup_supported_stages,
+                caps.subgroup_supported_operations,
+                VK_SUBGROUP_REQUIRED_OPS_MASK
+            ));
+        }
+
         let can_pin_subgroup = caps.subgroup_size_control && caps.subgroup_required_compute_stage;
         let target_subgroup_size = if let Some(req) = overrides.force_subgroup_size {
             if (can_pin_subgroup
@@ -580,8 +597,21 @@ impl VulkanExecProfile {
             // defaults to 64 with min=32, max=64) so Wave32 CoopMat and 16-row V3LT tiles
             // map 1:1 with zero cross-half lane waste.
             32
+        } else if caps.default_subgroup_size >= 8 {
+            caps.default_subgroup_size
+        } else if can_pin_subgroup && caps.max_subgroup_size >= 8 {
+            // Raise sub-8-lane default (e.g., 4-lane Mali/lavapipe) to >= 8 only when the ICD
+            // explicitly supports pinning `requiredSubgroupSize >= 8`.
+            8u32.max(caps.min_subgroup_size)
         } else {
-            caps.default_subgroup_size.max(8)
+            return Err(format!(
+                "Vulkan device '{}' has subgroup_size={} (< 8) and cannot pin subgroup_size >= 8 (min={}, max={}, control={}); BitLock shaders require subgroup_size >= 8",
+                caps.device_name,
+                caps.default_subgroup_size,
+                caps.min_subgroup_size,
+                caps.max_subgroup_size,
+                can_pin_subgroup
+            ));
         };
         // Whenever `VK_EXT_subgroup_size_control` (`requiredSubgroupSize`) is available and
         // `target_subgroup_size` lies within `[minSubgroupSize, maxSubgroupSize]`, ALWAYS pin
@@ -656,6 +686,7 @@ impl VulkanExecProfile {
             && caps.cooperative_matrix
             && caps.coop_mat_compute_stage
             && target_subgroup_size >= 16
+            && target_subgroup_size <= 64
         {
             INT8_PRIORITY.iter().find_map(|&(m, n, k)| {
                 caps.coop_mat_shapes.iter().copied().find(|s| {
@@ -1252,6 +1283,8 @@ pub fn probe_physical_device_caps(
         } else {
             subgroup_props.subgroup_size.max(1)
         },
+        subgroup_supported_stages: subgroup_props.supported_stages,
+        subgroup_supported_operations: subgroup_props.supported_operations,
         subgroup_size_control: f_sg_ctrl.subgroup_size_control != 0,
         compute_full_subgroups: f_sg_ctrl.compute_full_subgroups != 0,
         subgroup_required_compute_stage: (sg_ctrl_props.required_subgroup_size_stages
@@ -1668,6 +1701,8 @@ mod tests {
             default_subgroup_size: 32,
             min_subgroup_size: 32,
             max_subgroup_size: 64,
+            subgroup_supported_stages: VK_SHADER_STAGE_COMPUTE_BIT,
+            subgroup_supported_operations: VK_SUBGROUP_REQUIRED_OPS_MASK,
             subgroup_size_control: true,
             compute_full_subgroups: true,
             subgroup_required_compute_stage: true,
@@ -1798,5 +1833,73 @@ mod tests {
                 .expect("SG=32 profile must build");
         assert_eq!(prof_sg32.target_subgroup_size, 32);
         assert!(prof_sg32.can_use_tier_a_int8());
+    }
+
+    #[test]
+    fn test_subgroup_under_8_rejected_or_pinned_and_ops_validated() {
+        // Unpinnable SG=4 device (e.g., Mali Bifrost or SSE2 lavapipe) must fail cleanly instead of clamping.
+        let mut caps_sg4 = synthetic_full_caps();
+        caps_sg4.default_subgroup_size = 4;
+        caps_sg4.min_subgroup_size = 4;
+        caps_sg4.max_subgroup_size = 4;
+        caps_sg4.subgroup_size_control = false;
+        let err = VulkanExecProfile::from_caps_with_overrides(
+            &caps_sg4,
+            VulkanProfileOverrides::default(),
+        )
+        .expect_err("SG=4 without subgroupSizeControl >= 8 must be rejected");
+        assert!(err.contains("subgroup_size >= 8"), "unexpected error: {}", err);
+
+        // When subgroupSizeControl can pin >= 8, raise cleanly to 8.
+        let mut caps_sg4_pinnable = caps_sg4.clone();
+        caps_sg4_pinnable.subgroup_size_control = true;
+        caps_sg4_pinnable.subgroup_required_compute_stage = true;
+        caps_sg4_pinnable.max_subgroup_size = 8;
+        let prof_sg8 = VulkanExecProfile::from_caps_with_overrides(
+            &caps_sg4_pinnable,
+            VulkanProfileOverrides::default(),
+        )
+        .expect("SG=4 with subgroupSizeControl max=8 should pin to 8");
+        assert_eq!(prof_sg8.target_subgroup_size, 8);
+        assert!(prof_sg8.require_subgroup_size_control);
+
+        // Missing compute-stage subgroup shuffle operation must be rejected cleanly.
+        let mut caps_no_shuffle = synthetic_full_caps();
+        caps_no_shuffle.subgroup_supported_operations &= !VK_SUBGROUP_FEATURE_SHUFFLE_BIT;
+        let err_ops = VulkanExecProfile::from_caps_with_overrides(
+            &caps_no_shuffle,
+            VulkanProfileOverrides::default(),
+        )
+        .expect_err("device missing SHUFFLE subgroup ops must be rejected");
+        assert!(
+            err_ops.contains("required compute subgroup operations"),
+            "unexpected error: {}",
+            err_ops
+        );
+
+        // SG=128 override (e.g. Qualcomm Adreno) is accepted and disables D2P CoopMat (requires <= 64).
+        let mut caps_sg128 = synthetic_full_caps();
+        caps_sg128.default_subgroup_size = 128;
+        caps_sg128.min_subgroup_size = 64;
+        caps_sg128.max_subgroup_size = 128;
+        caps_sg128.coop_mat_shapes.push(CoopMatShape {
+            m: 16,
+            n: 16,
+            k: 32,
+            a_type: VK_COMPONENT_TYPE_SINT8_KHR,
+            b_type: VK_COMPONENT_TYPE_SINT8_KHR,
+            c_type: VK_COMPONENT_TYPE_SINT32_KHR,
+            result_type: VK_COMPONENT_TYPE_SINT32_KHR,
+        });
+        let prof_sg128 = VulkanExecProfile::from_caps_with_overrides(
+            &caps_sg128,
+            VulkanProfileOverrides {
+                force_subgroup_size: Some(128),
+                ..VulkanProfileOverrides::default()
+            },
+        )
+        .expect("SG=128 override should be accepted");
+        assert_eq!(prof_sg128.target_subgroup_size, 128);
+        assert_eq!(prof_sg128.d2p_coop_sint8_shape, None);
     }
 }

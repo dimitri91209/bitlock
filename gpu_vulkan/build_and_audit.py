@@ -65,6 +65,7 @@ import os
 import re
 import shutil
 import subprocess
+import tempfile
 from typing import Dict, List, Optional, Sequence, Set, Tuple
 
 ROOT_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -2360,10 +2361,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         action="store_true",
         help="Run synthetic passing and injected-failure SPIR-V audit fixtures in an ephemeral RAM directory.",
     )
+    default_tmp = (
+        "/dev/shm/lsi4_ephemeral_spirv_selftest"
+        if os.path.isdir("/dev/shm")
+        else os.path.join(tempfile.gettempdir(), "lsi4_ephemeral_spirv_selftest")
+    )
     parser.add_argument(
         "--tmp-dir",
-        default="/dev/shm/lsi4_ephemeral_spirv_selftest",
-        help="Ephemeral RAM directory used during `--self-test` (removed automatically on exit).",
+        default=default_tmp,
+        help="Ephemeral RAM/temp directory used during `--self-test` (removed automatically on exit).",
     )
     parser.add_argument(
         "--profile",

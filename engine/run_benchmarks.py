@@ -46,6 +46,7 @@ import shutil
 import struct
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 from typing import Any
@@ -94,7 +95,8 @@ GPU_VERIFY_REPORT_OUT = os.path.join(ENGINE_DIR, "gpu_verify_report.json")
 REPORT_OUT = os.path.join(REPO_ROOT, "BENCHMARK_AND_PARITY_REPORT.json")
 ENGINE_REPORT_MIRROR = os.path.join(ENGINE_DIR, "BENCHMARK_AND_PARITY_REPORT.json")
 
-SHM_LIMIT_BYTES = 2 * 1024 * 1024 * 1024  # 2.0 GiB ceiling for /dev/shm transient files
+SHM_ROOT = "/dev/shm" if os.path.isdir("/dev/shm") else tempfile.gettempdir()
+SHM_LIMIT_BYTES = 2 * 1024 * 1024 * 1024  # 2.0 GiB ceiling for ephemeral transient files
 MEMORY_MAX_KIB = 256 * 1024  # 256 MiB resident-set-size / control-group limit
 LSI4_V2_MAGIC_PREFIX = b"LSI4\x02"
 
@@ -456,7 +458,7 @@ def run_pipe_stream_benchmark(
       - `prefault_shm_file`, `dir_bytes`, `run_in_256m_cgroup`, `load_json_file`, `extract_validation_summary`
     """
     mode_tag = "strict" if bitwise_strict else "tcas"
-    eph_dir = f"/dev/shm/lsi4_ephemeral_{tag}_{mode_tag}_pipe"
+    eph_dir = os.path.join(SHM_ROOT, f"lsi4_ephemeral_{tag}_{mode_tag}_pipe")
     shutil.rmtree(eph_dir, ignore_errors=True)
     os.makedirs(eph_dir, exist_ok=True)
     peak_shm_bytes = 0
@@ -569,7 +571,7 @@ def run_disk_lsi4_benchmark(
         `extract_validation_summary`
     """
     mode_tag = "strict" if bitwise_strict else "tcas"
-    eph_dir = f"/dev/shm/lsi4_ephemeral_{tag}_{mode_tag}_disk"
+    eph_dir = os.path.join(SHM_ROOT, f"lsi4_ephemeral_{tag}_{mode_tag}_disk")
     shutil.rmtree(eph_dir, ignore_errors=True)
     os.makedirs(eph_dir, exist_ok=True)
     peak_shm_bytes = 0
@@ -745,7 +747,7 @@ def run_sliced_roundtrip_benchmark(
         `extract_validation_summary`
     """
     mode_tag = "strict" if bitwise_strict else "tcas"
-    eph_dir = f"/dev/shm/lsi4_ephemeral_{tag}_t{max_tensors}_{mode_tag}"
+    eph_dir = os.path.join(SHM_ROOT, f"lsi4_ephemeral_{tag}_t{max_tensors}_{mode_tag}")
     shutil.rmtree(eph_dir, ignore_errors=True)
     os.makedirs(eph_dir, exist_ok=True)
     peak_shm_bytes = 0
@@ -1062,7 +1064,7 @@ def benchmark_ephemeral_mixed_fp64(use_cgroup: bool) -> dict[str, Any]:
     Calls:
       - `generate_ephemeral_mixed_fp64_safetensors`, `run_disk_lsi4_benchmark`
     """
-    eph_dir = "/dev/shm/lsi4_ephemeral_fp64_mixed_128mb"
+    eph_dir = os.path.join(SHM_ROOT, "lsi4_ephemeral_fp64_mixed_128mb")
     shutil.rmtree(eph_dir, ignore_errors=True)
     os.makedirs(eph_dir, exist_ok=True)
     peak_shm_bytes = 0
@@ -1141,7 +1143,7 @@ def run_cpu_benchmark(use_cgroup: bool) -> dict[str, Any]:
       - `prefault_shm_file`, `run_in_256m_cgroup`, `load_json_file`, `extract_greedy_divergence`,
         `extract_timing_and_speedup_summary` (`common.benchmark_timer`)
     """
-    eph_dir = "/dev/shm/lsi4_ephemeral_cpu_bench"
+    eph_dir = os.path.join(SHM_ROOT, "lsi4_ephemeral_cpu_bench")
     shutil.rmtree(eph_dir, ignore_errors=True)
     os.makedirs(eph_dir, exist_ok=True)
     try:
@@ -1283,8 +1285,8 @@ def main() -> int:
         f"Missing or non-executable binary: {LSI4_BIN}"
     )
 
-    pre_leftover = [d for d in os.listdir("/dev/shm") if d.startswith("lsi4_ephemeral")]
-    assert len(pre_leftover) == 0, f"Pre-existing ephemeral dirs in /dev/shm: {pre_leftover}"
+    pre_leftover = [d for d in os.listdir(SHM_ROOT) if d.startswith("lsi4_ephemeral")]
+    assert len(pre_leftover) == 0, f"Pre-existing ephemeral dirs in {SHM_ROOT}: {pre_leftover}"
 
     use_cgroup = detect_systemd_cgroup_256m()
     cgroup_desc = (
@@ -1384,8 +1386,8 @@ def main() -> int:
 
     results["total_harness_wall_sec"] = time.time() - t_start
 
-    leftover = [d for d in os.listdir("/dev/shm") if d.startswith("lsi4_ephemeral")]
-    assert len(leftover) == 0, f"Leftover ephemeral dirs in /dev/shm: {leftover}"
+    leftover = [d for d in os.listdir(SHM_ROOT) if d.startswith("lsi4_ephemeral")]
+    assert len(leftover) == 0, f"Leftover ephemeral dirs in {SHM_ROOT}: {leftover}"
     results["ephemeral_shm_clean_verified"] = True
 
     with open(REPORT_OUT, "w", encoding="utf-8") as f:

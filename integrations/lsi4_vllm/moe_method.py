@@ -53,9 +53,11 @@ from lsi4_hf.abi import (
     Lsi4MoeExpertTripletC,
     MEM_FLAG_ALL_HOST,
     MEM_FLAG_HIP_DATA_HOST_DESC,
+    current_hip_stream,
     desc_from_tensor,
     exec_moe_experts,
     get_runtime_context,
+    is_rocm_hip_tensor,
     moe_experts_plan_create_per_expert,
     moe_experts_plan_create_stacked,
     moe_experts_plan_exec,
@@ -510,7 +512,9 @@ class Lsi4VllmMoeMethod(_VllmFusedMoEMethodBase):
         layer._lsi4_out_features = int(host_desc.m_rows)
 
         ensure_precomputed_companions(layer, force=True)
-        planes_cuda = bool(planes.is_cuda)
+        planes_cuda = is_rocm_hip_tensor(planes)
+        if planes.device.type != "cpu" and not planes_cuda:
+            planes = planes.detach().to("cpu").contiguous()
         device_id = int(planes.device.index or 0) if planes_cuda else 0
         want_vk = int(self.quant_config.backend_pref) == 3
         backend_pref = int(self.quant_config.backend_pref) if (planes_cuda or want_vk) else 1
@@ -671,9 +675,9 @@ class Lsi4VllmMoeMethod(_VllmFusedMoEMethodBase):
         is_experts = bool(layer._lsi4_moe_is_experts_plan)
         oneshot = bool(use_oneshot or getattr(layer, "_lsi4_use_oneshot_moe", False))
 
-        if layer._lsi4_moe_on_gpu and x_2d.is_cuda and (x_2d.device.index or 0) == layer._lsi4_moe_dev_idx:
+        if layer._lsi4_moe_on_gpu and is_rocm_hip_tensor(x_2d) and (x_2d.device.index or 0) == layer._lsi4_moe_dev_idx:
             y_2d = torch.empty((n_tokens, out_features), dtype=x_2d.dtype, device=x_2d.device)
-            stream_ptr = int(torch.cuda.current_stream(x_2d.device).cuda_stream)
+            stream_ptr = current_hip_stream(x_2d.device)
             if oneshot and is_experts and layer._lsi4_moe_triplets is not None:
                 exec_moe_experts(
                     ctx=layer._lsi4_moe_cached_ctx,
@@ -713,9 +717,9 @@ class Lsi4VllmMoeMethod(_VllmFusedMoEMethodBase):
                     )
             return y_2d if len(orig_shape) == 2 else y_2d.view(*orig_shape[:-1], out_features)
 
-        x_cpu = x_2d if not x_2d.is_cuda else x_2d.to("cpu")
-        ids_cpu = ids_i32 if not ids_i32.is_cuda else ids_i32.to("cpu")
-        w_cpu = None if w_f32 is None else (w_f32 if not w_f32.is_cuda else w_f32.to("cpu"))
+        x_cpu = x_2d if x_2d.device.type == "cpu" else x_2d.to("cpu")
+        ids_cpu = ids_i32 if ids_i32.device.type == "cpu" else ids_i32.to("cpu")
+        w_cpu = None if w_f32 is None else (w_f32 if w_f32.device.type == "cpu" else w_f32.to("cpu"))
         y_cpu = torch.empty((n_tokens, out_features), dtype=x_cpu.dtype, device="cpu")
         ew_ptr_cpu = int(w_cpu.data_ptr()) if w_cpu is not None else 0
 
@@ -769,7 +773,7 @@ class Lsi4VllmMoeMethod(_VllmFusedMoEMethodBase):
                 lib=layer._lsi4_moe_cached_lib,
             )
 
-        y_out = y_cpu if not x_2d.is_cuda else y_cpu.to(x_2d.device, non_blocking=True)
+        y_out = y_cpu if x_2d.device.type == "cpu" else y_cpu.to(x_2d.device, non_blocking=True)
         return y_out if len(orig_shape) == 2 else y_out.view(*orig_shape[:-1], out_features)
 
 

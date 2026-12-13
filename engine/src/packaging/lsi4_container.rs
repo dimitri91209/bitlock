@@ -27,7 +27,8 @@ use crate::codec::descriptor_types::{
     TopsTierV3,
 };
 use crate::common::binary_io::{
-    ensure_rlimit_nofile_4096, fadvise_dontneed_range, hex_encode, pad8, read_proc_self_rss_kib,
+    ensure_rlimit_nofile_4096, fadvise_dontneed_range, hex_encode, host_page_size, pad8,
+    read_proc_self_rss_kib,
 };
 use crate::common::checksum::{crc32c, crc32c_update};
 use crate::common::disable_flags::DisabledDtypesMask;
@@ -66,7 +67,10 @@ use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
+#[cfg(unix)]
 use std::os::unix::io::AsRawFd;
+#[cfg(target_os = "windows")]
+use std::os::windows::io::AsRawHandle;
 use std::ptr::NonNull;
 use std::time::Instant;
 
@@ -371,6 +375,10 @@ pub struct FooterChunkEntry {
 pub struct MmapLsi4File {
     ptr: NonNull<u8>,
     len: usize,
+    #[cfg(target_os = "windows")]
+    win_map_handle: *mut std::ffi::c_void,
+    #[cfg(not(any(unix, target_os = "windows")))]
+    _owned_backing: Vec<u8>,
     is_v3: bool,
     bitwise_strict: bool,
     is_passthrough_shard: bool,
@@ -393,31 +401,97 @@ impl MmapLsi4File {
         let meta = f
             .metadata()
             .map_err(|e| format!("failed to stat '{}' for mmap: {}", path, e))?;
-        let len = meta.len() as usize;
+        let len = usize::try_from(meta.len())
+            .map_err(|_| format!("file '{}' exceeds platform usize address space", path))?;
         if len < 32 {
             return Err("file too small to be a valid .lsi4 container".to_string());
         }
-        let raw_ptr = unsafe {
-            libc::mmap(
-                std::ptr::null_mut(),
-                len,
-                libc::PROT_READ,
-                libc::MAP_PRIVATE,
-                f.as_raw_fd(),
-                0,
-            )
+        #[cfg(unix)]
+        let ptr = {
+            let raw_ptr = unsafe {
+                libc::mmap(
+                    std::ptr::null_mut(),
+                    len,
+                    libc::PROT_READ,
+                    libc::MAP_PRIVATE,
+                    f.as_raw_fd(),
+                    0,
+                )
+            };
+            if raw_ptr == libc::MAP_FAILED {
+                return Err(format!("libc::mmap failed for '{}'", path));
+            }
+            unsafe {
+                let _ = libc::madvise(raw_ptr, len, libc::MADV_SEQUENTIAL);
+            }
+            NonNull::new(raw_ptr as *mut u8)
+                .ok_or_else(|| "libc::mmap returned null pointer".to_string())?
         };
-        if raw_ptr == libc::MAP_FAILED {
-            return Err(format!("libc::mmap failed for '{}'", path));
-        }
-        unsafe {
-            let _ = libc::madvise(raw_ptr, len, libc::MADV_SEQUENTIAL);
-        }
-        let ptr = NonNull::new(raw_ptr as *mut u8)
-            .ok_or_else(|| "libc::mmap returned null pointer".to_string())?;
+        #[cfg(target_os = "windows")]
+        let (ptr, win_map_handle) = {
+            const PAGE_READONLY: u32 = 0x02;
+            const FILE_MAP_READ: u32 = 0x0004;
+            #[link(name = "kernel32")]
+            extern "system" {
+                fn CreateFileMappingW(
+                    h_file: *mut std::ffi::c_void,
+                    lp_attrs: *mut std::ffi::c_void,
+                    fl_protect: u32,
+                    dw_max_size_high: u32,
+                    dw_max_size_low: u32,
+                    lp_name: *const u16,
+                ) -> *mut std::ffi::c_void;
+                fn MapViewOfFile(
+                    h_file_mapping_object: *mut std::ffi::c_void,
+                    dw_desired_access: u32,
+                    dw_file_offset_high: u32,
+                    dw_file_offset_low: u32,
+                    dw_number_of_bytes_to_map: usize,
+                ) -> *mut std::ffi::c_void;
+                fn CloseHandle(h_object: *mut std::ffi::c_void) -> i32;
+            }
+            let h_map = unsafe {
+                CreateFileMappingW(
+                    f.as_raw_handle() as *mut std::ffi::c_void,
+                    std::ptr::null_mut(),
+                    PAGE_READONLY,
+                    0,
+                    0,
+                    std::ptr::null(),
+                )
+            };
+            if h_map.is_null() {
+                return Err(format!("Win32 CreateFileMappingW failed for '{}'", path));
+            }
+            let raw_ptr = unsafe { MapViewOfFile(h_map, FILE_MAP_READ, 0, 0, len) };
+            if raw_ptr.is_null() {
+                unsafe {
+                    let _ = CloseHandle(h_map);
+                }
+                return Err(format!("Win32 MapViewOfFile failed for '{}'", path));
+            }
+            let ptr = NonNull::new(raw_ptr as *mut u8)
+                .ok_or_else(|| "Win32 MapViewOfFile returned null pointer".to_string())?;
+            (ptr, h_map)
+        };
+        #[cfg(not(any(unix, target_os = "windows")))]
+        let (ptr, mut _owned_backing) = {
+            let mut buf = Vec::with_capacity(len);
+            let mut f_read = f;
+            f_read
+                .read_to_end(&mut buf)
+                .map_err(|e| format!("failed reading '{}' for fallback mmap: {}", path, e))?;
+            let ptr = NonNull::new(buf.as_mut_ptr())
+                .ok_or_else(|| "fallback mmap buffer was null".to_string())?;
+            (ptr, buf)
+        };
         let mut obj = Self {
             ptr,
             len,
+            #[cfg(target_os = "windows")]
+            win_map_handle,
+            #[cfg(not(any(unix, target_os = "windows")))]
+            _owned_backing,
             is_v3: false,
             bitwise_strict: false,
             is_passthrough_shard: false,
@@ -805,28 +879,48 @@ impl MmapLsi4File {
         if len == 0 || offset >= self.len {
             return;
         }
-        let page = 4096usize;
-        let aligned_off = (offset / page) * page;
-        let end = (offset + len).min(self.len);
-        if end > aligned_off {
-            unsafe {
-                let _ = libc::madvise(
-                    self.ptr.as_ptr().add(aligned_off) as *mut libc::c_void,
-                    end - aligned_off,
-                    libc::MADV_DONTNEED,
-                );
+        #[cfg(unix)]
+        {
+            let page = host_page_size();
+            let aligned_off = (offset / page) * page;
+            let end = offset.saturating_add(len).min(self.len);
+            if end > aligned_off {
+                unsafe {
+                    let _ = libc::madvise(
+                        self.ptr.as_ptr().add(aligned_off) as *mut libc::c_void,
+                        end - aligned_off,
+                        libc::MADV_DONTNEED,
+                    );
+                }
             }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (offset, len);
         }
     }
 }
 
 impl Drop for MmapLsi4File {
-    /// Unmap the POSIX `mmap` region on drop.
+    /// Unmap the memory-mapped region on drop (POSIX `munmap` or Win32 `UnmapViewOfFile` + `CloseHandle`).
     /// Used by: Rust drop glue when `MmapLsi4File` leaves scope.
-    /// Calls: `libc::munmap`.
+    /// Calls: `libc::munmap` (Unix) or Win32 `UnmapViewOfFile`/`CloseHandle` (Windows).
     fn drop(&mut self) {
+        #[cfg(unix)]
         unsafe {
             let _ = libc::munmap(self.ptr.as_ptr() as *mut libc::c_void, self.len);
+        }
+        #[cfg(target_os = "windows")]
+        unsafe {
+            #[link(name = "kernel32")]
+            extern "system" {
+                fn UnmapViewOfFile(lp_base_address: *const std::ffi::c_void) -> i32;
+                fn CloseHandle(h_object: *mut std::ffi::c_void) -> i32;
+            }
+            let _ = UnmapViewOfFile(self.ptr.as_ptr() as *const std::ffi::c_void);
+            if !self.win_map_handle.is_null() {
+                let _ = CloseHandle(self.win_map_handle);
+            }
         }
     }
 }

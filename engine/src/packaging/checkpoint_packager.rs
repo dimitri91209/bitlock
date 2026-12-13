@@ -3724,19 +3724,9 @@ mod tests {
         // 2. Verify `quantize_model_streaming` runs `FP32` `LinearWeight2D` through the TOPS-Cascade +
         // roofline gate (`stored_bytes < native_bytes`, `0` blanket `roofline_f32_passthrough` bypass)
         // and round-trips 100% bit-for-bit losslessly (`outcome_lossless_match == true`).
-        struct EphemeralGuard(PathBuf);
-        impl Drop for EphemeralGuard {
-            fn drop(&mut self) {
-                let _ = fs::remove_dir_all(&self.0);
-            }
-        }
-        let eph = EphemeralGuard(PathBuf::from(format!(
-            "/dev/shm/lsi4_ephemeral_fp32_pkg_{}",
-            std::process::id()
-        )));
-        fs::create_dir_all(&eph.0).unwrap();
-        let in_st = eph.0.join("in_fp32.safetensors");
-        let out_st = eph.0.join("out_fp32.safetensors");
+        let eph = crate::common::binary_io::EphemeralTestDir::new("fp32_pkg");
+        let in_st = eph.join("in_fp32.safetensors");
+        let out_st = eph.join("out_fp32.safetensors");
 
         let (m, k) = (64usize, 128usize);
         let mut raw_f32 = Vec::with_capacity(m * k * 4);
@@ -3782,17 +3772,7 @@ mod tests {
 
     #[test]
     fn test_multithread_quantize_verify_dequantize_determinism() {
-        struct EphemeralGuard(PathBuf);
-        impl Drop for EphemeralGuard {
-            fn drop(&mut self) {
-                let _ = fs::remove_dir_all(&self.0);
-            }
-        }
-        let eph = EphemeralGuard(PathBuf::from(format!(
-            "/dev/shm/lsi4_ephemeral_mt_test_{}",
-            std::process::id()
-        )));
-        fs::create_dir_all(&eph.0).unwrap();
+        let eph = crate::common::binary_io::EphemeralTestDir::new("mt_test");
 
         // Build a synthetic multi-tensor BF16 + FP16 + FP32 safetensors shard with enough rows/tiles
         // to exercise both tensor-batch parallelism and intra-tensor tile-row/tile parallelism.
@@ -3900,7 +3880,7 @@ mod tests {
         while hdr_bytes.len() % 8 != 0 {
             hdr_bytes.push(b' ');
         }
-        let in_st = eph.0.join("orig.safetensors");
+        let in_st = eph.join("orig.safetensors");
         let mut st_full = Vec::with_capacity(8 + hdr_bytes.len() + payload.len());
         st_full.extend_from_slice(&(hdr_bytes.len() as u64).to_le_bytes());
         st_full.extend_from_slice(&hdr_bytes);
@@ -3915,9 +3895,9 @@ mod tests {
         };
 
         // 1. Safetensors format: 1-thread vs 4-thread vs tight 512M RAM-capped run.
-        let out_st_1t = eph.0.join("quant_1t.safetensors");
-        let out_st_4t = eph.0.join("quant_4t.safetensors");
-        let out_st_512m = eph.0.join("quant_512m.safetensors");
+        let out_st_1t = eph.join("quant_1t.safetensors");
+        let out_st_4t = eph.join("quant_4t.safetensors");
+        let out_st_512m = eph.join("quant_512m.safetensors");
 
         let make_opts = |out: &Path, fmt: ModelOutputFormat, mem: &str| QuantizeModelOpts {
             input: in_st.to_string_lossy().to_string(),
@@ -3997,8 +3977,8 @@ mod tests {
         assert_eq!(v_4t["outcome_lossless_match"], Value::Bool(true));
 
         // Dequantize with 1 thread and 4 threads and assert bit-exact original reconstruction.
-        let deq_1t = eph.0.join("deq_1t.safetensors");
-        let deq_4t = eph.0.join("deq_4t.safetensors");
+        let deq_1t = eph.join("deq_1t.safetensors");
+        let deq_4t = eph.join("deq_4t.safetensors");
         let d_1t = dequantize_auto_with_budget(
             out_st_4t.to_str().unwrap(),
             deq_1t.to_str().unwrap(),
@@ -4019,8 +3999,8 @@ mod tests {
         assert_eq!(file_sha256(&in_st), file_sha256(&deq_4t));
 
         // 2. LSI4v3 container format: 1-thread vs 4-thread determinism + parallel verify & dequantize.
-        let out_lsi4_1t = eph.0.join("quant_1t.lsi4");
-        let out_lsi4_4t = eph.0.join("quant_4t.lsi4");
+        let out_lsi4_1t = eph.join("quant_1t.lsi4");
+        let out_lsi4_4t = eph.join("quant_4t.lsi4");
         let l_1t = quantize_model_streaming_with_options(
             &make_opts(&out_lsi4_1t, ModelOutputFormat::Lsi4, "2G"),
             false,
@@ -4051,7 +4031,7 @@ mod tests {
         assert_eq!(vl_4t["resolved_threads"], json!(4));
         assert_eq!(vl_4t["bit_exact_match"], Value::Bool(true));
 
-        let deq_lsi4_4t = eph.0.join("deq_lsi4_4t.safetensors");
+        let deq_lsi4_4t = eph.join("deq_lsi4_4t.safetensors");
         let dl_4t = dequantize_auto_with_budget(
             out_lsi4_4t.to_str().unwrap(),
             deq_lsi4_4t.to_str().unwrap(),
@@ -4064,8 +4044,8 @@ mod tests {
 
         // 3. Compact mode (`accuracy_mode = 1`, `bitwise_strict = false`): exercises `U-D2P-BF16(4)`
         // tile-row parallelism + `H_64` cascade + parallel `decoded_canon` hashing.
-        let out_compact_1t = eph.0.join("quant_compact_1t.safetensors");
-        let out_compact_4t = eph.0.join("quant_compact_4t.safetensors");
+        let out_compact_1t = eph.join("quant_compact_1t.safetensors");
+        let out_compact_4t = eph.join("quant_compact_4t.safetensors");
         let make_compact_opts = |out: &Path| QuantizeModelOpts {
             input: in_st.to_string_lossy().to_string(),
             output: out.to_string_lossy().to_string(),

@@ -232,28 +232,153 @@ pub fn hex_encode(bytes: &[u8]) -> String {
 }
 
 /// Read the current process peak high-water mark (`VmHWM`) and live resident set size (`VmRSS`) in kibibytes
-/// from `/proc/self/status` on Linux (returning `(0, 0)` on non-Linux platforms).
+/// Return the host OS virtual-memory page size in bytes (cached once via `OnceLock`).
+///
+/// Queries `sysconf(_SC_PAGESIZE)` on Unix (handling `4 KiB`, `16 KiB` Apple Silicon / Android 15,
+/// and `64 KiB` ARM64 kernels) and `GetSystemInfo` on Windows, falling back to `4096`.
+///
+/// Used by: `madvise_cold_slice` and `crate::packaging::lsi4_container::MmapLsi4File::dontneed_range`.
+/// Calls: `libc::sysconf` (Unix) or Win32 `GetSystemInfo` (Windows).
+#[inline]
+pub fn host_page_size() -> usize {
+    static PAGE_SIZE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *PAGE_SIZE.get_or_init(|| {
+        #[cfg(unix)]
+        {
+            let ps = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+            if ps > 0 && (ps as usize).is_power_of_two() {
+                return ps as usize;
+            }
+            4096
+        }
+        #[cfg(target_os = "windows")]
+        {
+            #[repr(C)]
+            struct SystemInfo {
+                w_processor_architecture: u16,
+                w_reserved: u16,
+                dw_page_size: u32,
+                lp_min_app_addr: *mut std::ffi::c_void,
+                lp_max_app_addr: *mut std::ffi::c_void,
+                dw_active_processor_mask: usize,
+                dw_number_of_processors: u32,
+                dw_processor_type: u32,
+                dw_allocation_granularity: u32,
+                w_processor_level: u16,
+                w_processor_revision: u16,
+            }
+            extern "system" {
+                fn GetSystemInfo(lp_system_info: *mut SystemInfo);
+            }
+            let mut si = std::mem::MaybeUninit::<SystemInfo>::zeroed();
+            unsafe {
+                GetSystemInfo(si.as_mut_ptr());
+                let ps = si.assume_init().dw_page_size as usize;
+                if ps > 0 && ps.is_power_of_two() {
+                    return ps;
+                }
+            }
+            4096
+        }
+        #[cfg(not(any(unix, target_os = "windows")))]
+        {
+            4096
+        }
+    })
+}
+
+/// Read `(peak_rss_kib, current_rss_kib)` (`VmHWM`, `VmRSS`) for the current process natively across
+/// Linux/Android (`/proc/self/status`), macOS (`mach_task_basic_info`), and Windows (`K32GetProcessMemoryInfo`).
 ///
 /// Used by: `crate::cli::commands_quantize::run_slice_safetensors`, `crate::cli::commands_bench::run_cpu_bench`,
 /// and streaming packager telemetry.
-/// Calls: `std::fs::read_to_string`.
+/// Calls: `std::fs::read_to_string` (Linux/Android), Mach `task_info` (macOS), or `K32GetProcessMemoryInfo` (Windows).
 pub fn read_proc_self_rss_kib() -> (u64, u64) {
-    let mut hwm = 0u64;
-    let mut rss = 0u64;
-    if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
-        for line in status.lines() {
-            if let Some(rest) = line.strip_prefix("VmHWM:") {
-                if let Some(tok) = rest.split_whitespace().next() {
-                    hwm = tok.parse().unwrap_or(0);
-                }
-            } else if let Some(rest) = line.strip_prefix("VmRSS:") {
-                if let Some(tok) = rest.split_whitespace().next() {
-                    rss = tok.parse().unwrap_or(0);
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        let mut hwm = 0u64;
+        let mut rss = 0u64;
+        if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
+            for line in status.lines() {
+                if let Some(rest) = line.strip_prefix("VmHWM:") {
+                    if let Some(tok) = rest.split_whitespace().next() {
+                        hwm = tok.parse().unwrap_or(0);
+                    }
+                } else if let Some(rest) = line.strip_prefix("VmRSS:") {
+                    if let Some(tok) = rest.split_whitespace().next() {
+                        rss = tok.parse().unwrap_or(0);
+                    }
                 }
             }
         }
+        (hwm, rss)
     }
-    (hwm, rss)
+    #[cfg(target_os = "macos")]
+    {
+        let mut info: libc::mach_task_basic_info = unsafe { std::mem::zeroed() };
+        let mut count = (std::mem::size_of::<libc::mach_task_basic_info>()
+            / std::mem::size_of::<libc::natural_t>()) as libc::mach_msg_type_number_t;
+        let kr = unsafe {
+            libc::task_info(
+                libc::mach_task_self(),
+                libc::MACH_TASK_BASIC_INFO,
+                (&mut info as *mut libc::mach_task_basic_info) as libc::task_info_t,
+                &mut count,
+            )
+        };
+        if kr == libc::KERN_SUCCESS {
+            let cur_kib = (info.resident_size as u64) / 1024;
+            let peak_kib = (info.resident_size_max as u64) / 1024;
+            (peak_kib.max(cur_kib), cur_kib)
+        } else {
+            (0, 0)
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        #[repr(C)]
+        struct ProcessMemoryCounters {
+            cb: u32,
+            page_fault_count: u32,
+            peak_working_set_size: usize,
+            working_set_size: usize,
+            quota_peak_paged_pool_usage: usize,
+            quota_paged_pool_usage: usize,
+            quota_peak_non_paged_pool_usage: usize,
+            quota_non_paged_pool_usage: usize,
+            pagefile_usage: usize,
+            peak_pagefile_usage: usize,
+        }
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetCurrentProcess() -> *mut std::ffi::c_void;
+            fn K32GetProcessMemoryInfo(
+                process: *mut std::ffi::c_void,
+                ppsmem_counters: *mut ProcessMemoryCounters,
+                cb: u32,
+            ) -> i32;
+        }
+        let mut pmc = std::mem::MaybeUninit::<ProcessMemoryCounters>::zeroed();
+        let cb = std::mem::size_of::<ProcessMemoryCounters>() as u32;
+        let ok = unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), pmc.as_mut_ptr(), cb) };
+        if ok != 0 {
+            let pmc = unsafe { pmc.assume_init() };
+            let peak_kib = (pmc.peak_working_set_size as u64) / 1024;
+            let cur_kib = (pmc.working_set_size as u64) / 1024;
+            (peak_kib.max(cur_kib), cur_kib)
+        } else {
+            (0, 0)
+        }
+    }
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "windows"
+    )))]
+    {
+        (0, 0)
+    }
 }
 
 /// Raise the process open-file-descriptor soft limit (`RLIMIT_NOFILE`) to at least `4096` (clamped by
@@ -288,7 +413,7 @@ pub fn ensure_rlimit_nofile_4096() -> u64 {
     }
 }
 
-/// Advise the Linux kernel page cache via `POSIX_FADV_DONTNEED` that `[offset, offset + len)` in `file`
+/// Advise the kernel page cache via `POSIX_FADV_DONTNEED` that `[offset, offset + len)` in `file`
 /// is no longer needed, preventing multi-gigabyte streaming reads/writes from evicting active heap memory.
 ///
 /// Used by: Bounded-memory `.safetensors` / `.lsi4` streaming readers and runtime shard loaders.
@@ -298,7 +423,7 @@ pub fn fadvise_dontneed_range(file: &File, offset: u64, len: u64) {
     if len == 0 {
         return;
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     unsafe {
         use std::os::unix::io::AsRawFd;
         let _ = libc::posix_fadvise(
@@ -308,27 +433,29 @@ pub fn fadvise_dontneed_range(file: &File, offset: u64, len: u64) {
             libc::POSIX_FADV_DONTNEED,
         );
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
     {
         let _ = (file, offset);
     }
 }
 
-/// Mark full interior 4096-byte pages of `buf` cold via Linux `MADV_COLD` without zeroing anonymous heap memory.
+/// Mark full interior host-page-aligned pages of `buf` cold via Linux/Android `MADV_COLD` without
+/// zeroing anonymous heap memory (querying `host_page_size()` so `16 KiB` / `64 KiB` kernels never `EINVAL`).
 ///
 /// Safety & exactness: Unlike `MADV_DONTNEED` (which destructively zeroes anonymous private pages on Linux),
 /// `MADV_COLD` is purely a non-destructive reclaim hint safe for caller-owned and memory-mapped slices.
 ///
 /// Used by: Streaming runtime tensor readers.
-/// Calls: `libc::madvise`.
+/// Calls: `host_page_size`, `libc::madvise`.
 #[inline]
 pub fn madvise_cold_slice(buf: &[u8]) {
-    if buf.len() < 4096 {
+    let page = host_page_size();
+    if buf.len() < page {
         return;
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     unsafe {
-        let page_mask = 4095usize;
+        let page_mask = page - 1;
         let start = (buf.as_ptr() as usize + page_mask) & !page_mask;
         let end = (buf.as_ptr() as usize + buf.len()) & !page_mask;
         if end > start {
@@ -511,5 +638,16 @@ mod tests {
         }
         assert_eq!(hex_encode(&[0x00, 0xAB, 0xFF]), "00abff");
         assert_eq!(pack_4bit_nibbles(&[0x3, 0xA, 0x7]), vec![0xA3, 0x07]);
+    }
+
+    #[test]
+    fn test_host_page_size_and_rss_reporting() {
+        let ps = host_page_size();
+        assert!(ps >= 4096, "page size must be >= 4096, got {}", ps);
+        assert!(ps.is_power_of_two(), "page size must be power of two, got {}", ps);
+        let (peak_kib, cur_kib) = read_proc_self_rss_kib();
+        assert!(peak_kib >= cur_kib, "peak RSS ({}) < current RSS ({})", peak_kib, cur_kib);
+        #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos", target_os = "windows"))]
+        assert!(cur_kib > 0, "expected non-zero current RSS on supported OS");
     }
 }

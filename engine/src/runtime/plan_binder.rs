@@ -5293,8 +5293,10 @@ impl Lsi4Runtime {
             effective_disabled_dtypes_mask(opts.disabled_dtypes_mask, opts.honor_env != 0);
         let cpu_caps = CpuCaps::detect();
 
-        let env_backend = std::env::var("LSI4_BACKEND")
+        let env_backend = std::env::var("BITLOCK_BACKEND")
             .ok()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| std::env::var("LSI4_BACKEND").ok())
             .map(|s| match s.trim().to_ascii_lowercase().as_str() {
                 "cpu" => LSI4_BACKEND_CPU,
                 "hip" => LSI4_BACKEND_HIP,

@@ -47,6 +47,7 @@ from __future__ import annotations
 import atexit
 import ctypes
 import os
+import sys
 import threading
 from pathlib import Path
 from typing import Any
@@ -581,11 +582,20 @@ def code_to_torch_dtype(code: int) -> "torch.dtype":
 # --- Stage 4: Shared Library Discovery, FFI Symbol Binding & Context Lifecycle ---
 
 
+def _platform_shared_lib_names() -> tuple[str, ...]:
+    """Return candidate BitLock/LSI4 shared library filenames for the active OS."""
+    if sys.platform == "win32":
+        return ("bitlock.dll", "lsi4.dll")
+    if sys.platform == "darwin":
+        return ("libbitlock.dylib", "liblsi4.dylib")
+    return ("libbitlock.so", "liblsi4.so")
+
+
 def _find_liblsi4_path() -> str:
     """
-    Locate the compiled `liblsi4.so` / `libbitlock.so` shared library from explicit environment
-    overrides (`BITLOCK_LIB_PATH`, `LSI4_LIB_PATH`, `LIBLSI4_PATH`) or the newest build artifact
-    under `engine/{target/release, bin, target/debug}/`.
+    Locate the compiled BitLock/LSI4 shared library (`libbitlock`/`liblsi4` `.so`/`.dylib`/`.dll`)
+    from explicit environment overrides (`BITLOCK_LIB_PATH`, `LSI4_LIB_PATH`, `LIBLSI4_PATH`),
+    package-local directories, or the newest build artifact under `engine/{target/release, bin, target/debug}/`.
 
     Used by:
       - `get_lib` in this module.
@@ -599,23 +609,28 @@ def _find_liblsi4_path() -> str:
     )
     if env_p and Path(env_p).is_file():
         return env_p
-    repo_root = Path(__file__).resolve().parent.parent.parent
+    pkg_dir = Path(__file__).resolve().parent
+    repo_root = pkg_dir.parent.parent
+    lib_names = _platform_shared_lib_names()
+    search_dirs = (
+        pkg_dir,
+        repo_root / "engine" / "target" / "release",
+        repo_root / "engine" / "bin",
+        repo_root / "engine" / "target" / "debug",
+    )
     cands = [
-        p
-        for p in (
-            repo_root / "engine" / "target" / "release" / "libbitlock.so",
-            repo_root / "engine" / "target" / "release" / "liblsi4.so",
-            repo_root / "engine" / "bin" / "libbitlock.so",
-            repo_root / "engine" / "bin" / "liblsi4.so",
-            repo_root / "engine" / "target" / "debug" / "liblsi4.so",
-        )
-        if p.is_file()
+        d / name
+        for d in search_dirs
+        for name in lib_names
+        if (d / name).is_file()
     ]
     if cands:
         newest = max(cands, key=lambda p: p.stat().st_mtime_ns)
         return str(newest)
+    names_fmt = "/".join(lib_names)
     raise FileNotFoundError(
-        "liblsi4.so not found (checked BITLOCK_LIB_PATH/LSI4_LIB_PATH/LIBLSI4_PATH and engine/{bin,target/release,target/debug}/liblsi4.so). "
+        f"{names_fmt} not found (checked BITLOCK_LIB_PATH/LSI4_LIB_PATH/LIBLSI4_PATH, "
+        f"package dir, and engine/{{target/release,bin,target/debug}}). "
         "Build with `cargo build --release` inside engine/."
     )
 
@@ -1158,7 +1173,7 @@ def ensure_torch_custom_ops_registered() -> bool:
             y = torch.empty((*orig_shape[:-1], int(out_features)), dtype=out_dtype, device=x_c.device)
             if n_tokens == 0:
                 return y
-            stream_ptr = int(torch.cuda.current_stream(x_c.device).cuda_stream) if x_c.is_cuda else 0
+            stream_ptr = current_hip_stream(x_c.device) if is_rocm_hip_tensor(x_c) else 0
             linear_plan_exec(
                 ctypes.c_void_p(int(ctx_ptr)),
                 int(plan_ptr),
@@ -1201,7 +1216,7 @@ def ensure_torch_custom_ops_registered() -> bool:
             y = torch.empty((*orig_shape[:-1], int(out_features)), dtype=out_dtype, device=x_c.device)
             if n_tokens == 0:
                 return y
-            stream_ptr = int(torch.cuda.current_stream(x_c.device).cuda_stream) if x_c.is_cuda else 0
+            stream_ptr = current_hip_stream(x_c.device) if is_rocm_hip_tensor(x_c) else 0
             linear_plan_exec(
                 ctypes.c_void_p(int(ctx_ptr)),
                 int(plan_ptr),
@@ -1246,9 +1261,13 @@ def ensure_torch_custom_ops_registered() -> bool:
             out = torch.empty((*orig_shape, int(embedding_dim)), dtype=out_dtype, device=ids_flat.device)
             if n_tokens == 0:
                 return out
-            if ids_flat.is_cuda:
-                stream_ptr = int(torch.cuda.current_stream(ids_flat.device).cuda_stream)
-            elif int(exec_mem_flags) != MEM_FLAG_ALL_HOST and torch.cuda.is_available():
+            if is_rocm_hip_tensor(ids_flat):
+                stream_ptr = current_hip_stream(ids_flat.device)
+            elif (
+                int(exec_mem_flags) != MEM_FLAG_ALL_HOST
+                and getattr(torch.version, "hip", None) is not None
+                and torch.cuda.is_available()
+            ):
                 stream_ptr = int(torch.cuda.current_stream().cuda_stream)
             else:
                 stream_ptr = 0
@@ -1306,8 +1325,9 @@ def ensure_torch_custom_ops_registered() -> bool:
             )
             if batch_size == 0:
                 return y_5d
-            mem_flags = MEM_FLAG_HIP_DATA_HOST_DESC if x_c.is_cuda else MEM_FLAG_ALL_HOST
-            stream_ptr = int(torch.cuda.current_stream(x_c.device).cuda_stream) if x_c.is_cuda else 0
+            is_hip = is_rocm_hip_tensor(x_c)
+            mem_flags = MEM_FLAG_HIP_DATA_HOST_DESC if is_hip else MEM_FLAG_ALL_HOST
+            stream_ptr = current_hip_stream(x_c.device) if is_hip else 0
             conv_plan_exec(
                 ctypes.c_void_p(int(ctx_ptr)),
                 int(plan_ptr),
@@ -1488,17 +1508,41 @@ def desc_from_tensor(t: "torch.Tensor") -> TensorRuntimeDesc:
     return desc
 
 
+def is_rocm_hip_tensor(tensor: "torch.Tensor | None") -> bool:
+    """
+    Return `True` only when `tensor` resides on an AMD ROCm/HIP PyTorch CUDA device
+    (`tensor.is_cuda` and `torch.version.hip is not None`).
+
+    Non-ROCm GPU tensors (NVIDIA CUDA, Apple MPS, Intel XPU) cannot be passed directly to
+    `liblsi4`'s HIP/HSA DMA-BUF path (`MEM_FLAG_HIP_DATA_HOST_DESC`); callers stage them cleanly
+    through host/Vulkan buffers instead of passing foreign device pointers to HSA.
+
+    Used by:
+      - `integrations/lsi4_hf/{companion_tensors.py, linear.py, embedding.py, conv.py, moe_experts.py, weight_conversions.py}`
+      - `integrations/lsi4_vllm/{linear_method.py, moe_method.py}`
+    Calls:
+      - `torch.version.hip`
+    """
+    if tensor is None or torch is None:
+        return False
+    return bool(tensor.is_cuda) and getattr(torch.version, "hip", None) is not None
+
+
 def current_hip_stream(device: "torch.device") -> int:
     """
     Return the raw integer pointer of PyTorch's active GPU stream (`hipStream_t` on ROCm/HIP)
-    when `device.type == "cuda"`, or `0` for host CPU execution.
+    when `device.type == "cuda"` on a ROCm PyTorch build, or `0` for host/non-ROCm execution.
 
     Used by:
-      - `integrations/lsi4_hf/{companion_tensors.py, quantizer.py}`
+      - `integrations/lsi4_hf/{companion_tensors.py, quantizer.py, linear.py, embedding.py, conv.py, moe_experts.py}`
     Calls:
       - `torch.cuda.current_stream`
     """
-    if device.type == "cuda":
+    if (
+        torch is not None
+        and device.type == "cuda"
+        and getattr(torch.version, "hip", None) is not None
+    ):
         return int(torch.cuda.current_stream(device).cuda_stream)
     return 0
 
@@ -1520,7 +1564,7 @@ def query_v3_plane_b_split(
     Calls:
       - `get_lib`, `liblsi4.so:lsi4_query_v3_plane_b_split`
     """
-    if planes_u8.is_cuda or planes_u8.numel() == 0:
+    if planes_u8.device.type != "cpu" or planes_u8.numel() == 0:
         return planes_u8, None, 0
     h = lib if lib is not None else get_lib()
     query_fn = getattr(h.lib, "lsi4_query_v3_plane_b_split", None)
@@ -2430,6 +2474,7 @@ __all__ = [
     "get_lib",
     "get_runtime_context",
     "get_telemetry",
+    "is_rocm_hip_tensor",
     "linear_desc_exec",
     "linear_plan_create",
     "linear_plan_destroy",

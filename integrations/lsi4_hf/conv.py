@@ -67,6 +67,7 @@ from .abi import (
     ensure_torch_custom_ops_registered,
     exec_conv3d_desc,
     get_runtime_context,
+    is_rocm_hip_tensor,
     torch_dtype_to_code,
 )
 from .companion_tensors import (
@@ -620,7 +621,7 @@ class _Lsi4ConvNdBase(nn.Module):
         if p_buf is None or d_buf is None or p_buf.numel() == 0 or p_buf.device.type == "meta":
             return False
         target_dev = torch.device(device) if device is not None else p_buf.device
-        if target_dev.type != "cuda" or not p_buf.is_cuda:
+        if target_dev.type != "cuda" or not is_rocm_hip_tensor(p_buf):
             return False
         if not p_buf.is_contiguous():
             p_buf = p_buf.contiguous()
@@ -733,7 +734,7 @@ class _Lsi4ConvNdBase(nn.Module):
             return self._reshape_output_from_5d(y_5d, batch_size, d_out, h_out, w_out)
 
         # Fast GPU execution path using precompiled Lsi4ConvPlan.
-        if self._plan_ptr != 0 and x_5d.is_cuda:
+        if self._plan_ptr != 0 and is_rocm_hip_tensor(x_5d):
             p_buf = self._buffers.get("lsi4_planes")
             cur_bias_ptr = (
                 0
@@ -786,8 +787,13 @@ class _Lsi4ConvNdBase(nn.Module):
                 self.bias.data = self.bias.data.contiguous()
             bias_ptr = int(self.bias.data_ptr())
 
-        x_cuda = bool(x_5d.is_cuda)
-        planes_cuda = bool(planes.is_cuda)
+        orig_x_device = x_5d.device
+        x_cuda = is_rocm_hip_tensor(x_5d)
+        planes_cuda = is_rocm_hip_tensor(planes)
+        stage_x_host = orig_x_device.type != "cpu" and not x_cuda
+        if planes.device.type != "cpu" and not planes_cuda:
+            planes = planes.detach().to("cpu").contiguous()
+        x_exec = x_5d.detach().to("cpu").contiguous() if stage_x_host else x_5d
         device_id = (
             int(x_5d.device.index or 0)
             if x_cuda
@@ -798,11 +804,11 @@ class _Lsi4ConvNdBase(nn.Module):
             current_hip_stream(planes.device) if planes_cuda else 0
         )
 
-        act_code = torch_dtype_to_code(x_5d.dtype)
+        act_code = torch_dtype_to_code(x_exec.dtype)
         y_5d = torch.empty(
             (batch_size, self.out_channels, d_out, h_out, w_out),
-            dtype=x_5d.dtype,
-            device=x_5d.device,
+            dtype=x_exec.dtype,
+            device="cpu" if stage_x_host else orig_x_device,
         )
 
         compiled = self._compile_plan(
@@ -816,7 +822,7 @@ class _Lsi4ConvNdBase(nn.Module):
             conv_plan_exec(
                 ctx=self._cached_ctx,
                 plan_ptr=self._plan_ptr,
-                x_ptr=x_5d.data_ptr(),
+                x_ptr=x_exec.data_ptr(),
                 y_ptr=y_5d.data_ptr(),
                 act_dtype=act_code,
                 out_dtype=act_code,
@@ -830,7 +836,8 @@ class _Lsi4ConvNdBase(nn.Module):
                 lib=self._cached_lib,
                 layer_name=self.layer_name,
             )
-            return self._reshape_output_from_5d(y_5d, batch_size, d_out, h_out, w_out)
+            y_out = y_5d.to(orig_x_device) if stage_x_host else y_5d
+            return self._reshape_output_from_5d(y_out, batch_size, d_out, h_out, w_out)
 
         # Descriptor execution path for pure-host CPU contexts without an active GPU plan binder.
         host_desc = self._get_host_desc()
@@ -867,7 +874,7 @@ class _Lsi4ConvNdBase(nn.Module):
             planes_len=int(planes.numel()),
             aux_opt=self._cached_aux,
             shape=shape_c,
-            x_ptr=int(x_5d.data_ptr()),
+            x_ptr=int(x_exec.data_ptr()),
             y_ptr=int(y_5d.data_ptr()),
             act_dtype=act_code,
             out_dtype=act_code,
@@ -876,7 +883,8 @@ class _Lsi4ConvNdBase(nn.Module):
             lib=self._fallback_lib,
             layer_name=self.layer_name,
         )
-        return self._reshape_output_from_5d(y_5d, batch_size, d_out, h_out, w_out)
+        y_out = y_5d.to(orig_x_device) if stage_x_host else y_5d
+        return self._reshape_output_from_5d(y_out, batch_size, d_out, h_out, w_out)
 
     def _destroy_plan(self) -> None:
         """

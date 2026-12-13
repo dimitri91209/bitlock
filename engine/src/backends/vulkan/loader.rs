@@ -64,6 +64,20 @@ pub const VK_MAX_EXTENSION_NAME_SIZE: usize = 256;
 pub const VK_MAX_MEMORY_TYPES: usize = 32;
 pub const VK_MAX_MEMORY_HEAPS: usize = 16;
 
+// Vulkan subgroup feature capability bits (`VkSubgroupFeatureFlagBits`).
+pub const VK_SUBGROUP_FEATURE_BASIC_BIT: VkFlags = 0x0000_0001;
+pub const VK_SUBGROUP_FEATURE_ARITHMETIC_BIT: VkFlags = 0x0000_0004;
+pub const VK_SUBGROUP_FEATURE_BALLOT_BIT: VkFlags = 0x0000_0008;
+pub const VK_SUBGROUP_FEATURE_SHUFFLE_BIT: VkFlags = 0x0000_0010;
+pub const VK_SUBGROUP_REQUIRED_OPS_MASK: VkFlags = VK_SUBGROUP_FEATURE_BASIC_BIT
+    | VK_SUBGROUP_FEATURE_ARITHMETIC_BIT
+    | VK_SUBGROUP_FEATURE_BALLOT_BIT
+    | VK_SUBGROUP_FEATURE_SHUFFLE_BIT;
+
+// Descriptor pool exhaustion result codes.
+pub const VK_ERROR_FRAGMENTED_POOL: VkResult = -12;
+pub const VK_ERROR_OUT_OF_POOL_MEMORY: VkResult = -1000069000;
+
 /// Encode a Vulkan API version word `(variant, major, minor, patch)`.
 ///
 /// Used by: `VkInstanceTable::create` and `device_caps` API version checks.
@@ -1910,6 +1924,10 @@ fn vulkan_library_candidates() -> &'static [&'static str] {
             "libvulkan.1.dylib",
             "libvulkan.dylib",
             "libMoltenVK.dylib",
+            "/opt/homebrew/lib/libvulkan.1.dylib",
+            "/opt/homebrew/lib/libMoltenVK.dylib",
+            "/usr/local/lib/libvulkan.1.dylib",
+            "/usr/local/lib/libMoltenVK.dylib",
         ]
     }
     #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
@@ -2002,10 +2020,25 @@ impl VkEntryTable {
         }
 
         if loaded.is_none() {
-            for &cand in vulkan_library_candidates() {
+            #[allow(unused_mut)]
+            let mut dyn_candidates: Vec<String> = vulkan_library_candidates()
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect();
+            #[cfg(target_os = "macos")]
+            if let Ok(sdk) = std::env::var("VULKAN_SDK") {
+                let sdk = sdk.trim();
+                if !sdk.is_empty() {
+                    dyn_candidates.push(format!("{}/macOS/lib/libvulkan.1.dylib", sdk));
+                    dyn_candidates.push(format!("{}/macOS/lib/libMoltenVK.dylib", sdk));
+                    dyn_candidates.push(format!("{}/lib/libvulkan.1.dylib", sdk));
+                    dyn_candidates.push(format!("{}/lib/libMoltenVK.dylib", sdk));
+                }
+            }
+            for cand in &dyn_candidates {
                 match unsafe { Library::new(cand) } {
                     Ok(lib) => {
-                        loaded = Some((lib, cand.to_string()));
+                        loaded = Some((lib, cand.clone()));
                         break;
                     }
                     Err(e) => {

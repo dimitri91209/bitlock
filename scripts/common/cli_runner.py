@@ -35,7 +35,10 @@ from __future__ import annotations
 
 import json
 import os
-import resource
+try:
+    import resource
+except ImportError:  # Windows has no POSIX `resource` module
+    resource = None  # type: ignore[assignment]
 import shutil
 import subprocess
 import sys
@@ -70,20 +73,23 @@ def find_lsi4_bin(repo_root: Path | None = None) -> Path:
         return Path(env_bin)
 
     root = Path(repo_root) if repo_root is not None else REPO_ROOT
+    exe_names = ("bitlock.exe", "lsi4.exe") if sys.platform == "win32" else ("bitlock", "lsi4")
+    search_dirs = (
+        root / "engine" / "target" / "release",
+        root / "engine" / "bin",
+        root / "engine" / "target" / "debug",
+    )
     cands = [
-        p
-        for p in (
-            root / "engine" / "target" / "release" / "bitlock",
-            root / "engine" / "target" / "release" / "lsi4",
-            root / "engine" / "bin" / "bitlock",
-            root / "engine" / "bin" / "lsi4",
-            root / "engine" / "target" / "debug" / "lsi4",
-        )
-        if p.is_file()
+        d / name
+        for d in search_dirs
+        for name in exe_names
+        if (d / name).is_file()
     ]
     if cands:
         return max(cands, key=lambda p: p.stat().st_mtime_ns)
-    raise FileNotFoundError("bitlock/lsi4 binary not found in engine/{bin,target/release,target/debug}.")
+    raise FileNotFoundError(
+        f"{'/'.join(exe_names)} binary not found in engine/{{target/release,bin,target/debug}}."
+    )
 
 
 def collect_cli_quantize_flags(
@@ -316,8 +322,11 @@ def run_in_memory_max_cgroup(
         wrapped = cmd_args
 
     proc = subprocess.run(wrapped, capture_output=True, text=True)
-    ru = resource.getrusage(resource.RUSAGE_CHILDREN)
-    ru_maxrss_kib = int(ru.ru_maxrss)
+    if resource is not None:
+        ru = resource.getrusage(resource.RUSAGE_CHILDREN)
+        ru_maxrss_kib = int(ru.ru_maxrss)
+    else:
+        ru_maxrss_kib = 0
     if proc.returncode != 0:
         raise RuntimeError(
             f"Command failed (rc={proc.returncode}): {' '.join(wrapped)}\n"

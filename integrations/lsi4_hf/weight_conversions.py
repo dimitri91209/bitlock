@@ -57,6 +57,7 @@ from .abi import (
     current_hip_stream,
     desc_from_tensor,
     get_runtime_context,
+    is_rocm_hip_tensor,
     torch_dtype_to_code,
 )
 from .companion_tensors import COMPANION_ATTRS, build_aux_struct_from_mapping
@@ -309,9 +310,16 @@ def _dequantize_lsi4_payload(
     k_cols = int(host_desc.k_cols)
     total_rows = num_exp * m_rows
     out_code = torch_dtype_to_code(out_dt)
-    out_tensor = torch.empty((total_rows, k_cols), dtype=out_dt, device=planes_t.device)
+    orig_planes_device = planes_t.device
+    planes_cuda = is_rocm_hip_tensor(planes_t)
+    stage_host = orig_planes_device.type != "cpu" and not planes_cuda
+    planes_exec = planes_t.detach().to("cpu").contiguous() if stage_host else planes_t
+    out_tensor = torch.empty(
+        (total_rows, k_cols),
+        dtype=out_dt,
+        device="cpu" if stage_host else orig_planes_device,
+    )
 
-    planes_cuda = bool(planes_t.is_cuda)
     mem_flags = MEM_FLAG_HIP_DATA_HOST_DESC if planes_cuda else MEM_FLAG_ALL_HOST
     stream_ptr = current_hip_stream(planes_t.device) if planes_cuda else 0
     device_id = (planes_t.device.index or 0) if planes_cuda else 0
@@ -339,8 +347,8 @@ def _dequantize_lsi4_payload(
     rc = lib.lib.lsi4_dequant_desc(
         ctx,
         ctypes.byref(host_desc),
-        ctypes.c_void_p(planes_t.data_ptr()),
-        planes_t.numel(),
+        ctypes.c_void_p(planes_exec.data_ptr()),
+        planes_exec.numel(),
         aux_ptr,
         ctypes.c_void_p(out_tensor.data_ptr()),
         out_code,
@@ -349,6 +357,8 @@ def _dequantize_lsi4_payload(
     )
     if rc != 0:
         raise RuntimeError(f"lsi4_dequant_desc failed on {target_key} (rc={rc}): {lib.last_error()}")
+    if stage_host:
+        out_tensor = out_tensor.to(orig_planes_device)
 
     eff_shape = (
         ref_shape

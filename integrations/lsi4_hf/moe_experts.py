@@ -76,9 +76,11 @@ from .abi import (
     ROLE_MOE_EXPERT_3D,
     ROLE_MOE_ROUTER_GATE,
     TensorRuntimeDesc,
+    current_hip_stream,
     desc_from_tensor,
     exec_moe_experts,
     get_runtime_context,
+    is_rocm_hip_tensor,
     moe_experts_plan_create_per_expert,
     moe_experts_plan_create_stacked,
     moe_experts_plan_exec,
@@ -329,10 +331,18 @@ def build_moe_proj_input_from_buffers(
         raise RuntimeError("Uninitialized meta or empty Mixture-of-Experts planes buffer.")
 
     host_desc = desc_from_tensor(desc_tensor)
-    planes_c = planes_tensor if planes_tensor.is_contiguous() else planes_tensor.contiguous()
-    planes_cuda = bool(planes_c.is_cuda)
+    planes_cuda = is_rocm_hip_tensor(planes_tensor)
+    if planes_tensor.device.type != "cpu" and not planes_cuda:
+        planes_c = planes_tensor.detach().to("cpu").contiguous()
+    else:
+        planes_c = planes_tensor if planes_tensor.is_contiguous() else planes_tensor.contiguous()
     device_id = int(planes_c.device.index or 0) if planes_cuda else 0
-    bias_c = None if bias_tensor is None else (bias_tensor if bias_tensor.is_contiguous() else bias_tensor.contiguous())
+    if bias_tensor is None:
+        bias_c = None
+    elif bias_tensor.device.type != "cpu" and not is_rocm_hip_tensor(bias_tensor):
+        bias_c = bias_tensor.detach().to("cpu").contiguous()
+    else:
+        bias_c = bias_tensor if bias_tensor.is_contiguous() else bias_tensor.contiguous()
 
     total_rows = int(host_desc.num_experts if host_desc.num_experts > 1 else 1) * int(host_desc.m_rows)
     in_cols = int(host_desc.k_cols)
@@ -435,14 +445,19 @@ def build_moe_proj_input(
         if not w.is_contiguous():
             w.data = w.data.contiguous()
             w = proj_mod.weight
-        w_cuda = bool(w.is_cuda)
+        w_cuda = is_rocm_hip_tensor(w)
+        if w.device.type != "cpu" and not w_cuda:
+            w = w.detach().to("cpu").contiguous()
         device_id = int(w.device.index or 0) if w_cuda else 0
         bias_t = proj_mod.bias
         bias_c: torch.Tensor | None = None
         if isinstance(bias_t, torch.Tensor):
-            if not bias_t.is_contiguous():
-                bias_t.data = bias_t.data.contiguous()
-            bias_c = proj_mod.bias
+            if bias_t.device.type != "cpu" and not is_rocm_hip_tensor(bias_t):
+                bias_c = bias_t.detach().to("cpu").contiguous()
+            else:
+                if not bias_t.is_contiguous():
+                    bias_t.data = bias_t.data.contiguous()
+                bias_c = proj_mod.bias
 
         host_desc = TensorRuntimeDesc()
         host_desc.magic_ver = LSI4_DESC_MAGIC_V3
@@ -473,7 +488,7 @@ def build_moe_proj_input(
             aux.size_bytes = ctypes.sizeof(Lsi4AuxTensors)
             aux.bias_ptr = int(bias_c.data_ptr())
             aux.bias_dtype = torch_dtype_to_code(bias_c.dtype)
-            aux.aux_mem_flags = AUX_MEM_HIP_DEVICE if bias_c.is_cuda else AUX_MEM_HOST
+            aux.aux_mem_flags = AUX_MEM_HIP_DEVICE if is_rocm_hip_tensor(bias_c) else AUX_MEM_HOST
 
         mem_flags = MEM_FLAG_HIP_DATA_HOST_DESC if w_cuda else MEM_FLAG_ALL_HOST
         proj_c = Lsi4MoeProjInputC()
@@ -622,7 +637,9 @@ class Lsi4MoeGroupedLinear(nn.Module):
             self._host_desc = desc_from_tensor(self.lsi4_desc)
         host_desc = self._host_desc
         planes = self.lsi4_planes
-        planes_cuda = bool(planes.is_cuda)
+        planes_cuda = is_rocm_hip_tensor(planes)
+        if planes.device.type != "cpu" and not planes_cuda:
+            planes = planes.detach().to("cpu").contiguous()
         device_id = int(planes.device.index or 0) if planes_cuda else 0
         plan_key = (planes_cuda, device_id, int(planes.data_ptr()), int(planes.numel()))
         if self._plan_ptr != 0 and self._plan_key == plan_key:
@@ -727,9 +744,9 @@ class Lsi4MoeGroupedLinear(nn.Module):
             )
         act_code = torch_dtype_to_code(x_2d.dtype)
 
-        if self._plan_on_gpu and x_2d.is_cuda and (x_2d.device.index or 0) == self._fast_dev_idx:
+        if self._plan_on_gpu and is_rocm_hip_tensor(x_2d) and (x_2d.device.index or 0) == self._fast_dev_idx:
             y_2d = torch.empty((n_tokens, self.out_features), dtype=x_2d.dtype, device=x_2d.device)
-            stream_ptr = torch.cuda.current_stream(x_2d.device).cuda_stream
+            stream_ptr = current_hip_stream(x_2d.device)
             ew_ptr = w_f32.data_ptr() if w_f32 is not None else None
             rc = self._fast_exec_fn(
                 self._cached_ctx,
@@ -752,9 +769,9 @@ class Lsi4MoeGroupedLinear(nn.Module):
                 )
             return y_2d if len(orig_shape) == 2 else y_2d.view(*orig_shape[:-1], self.out_features)
 
-        x_cpu = x_2d if not x_2d.is_cuda else x_2d.to("cpu")
-        ids_cpu = ids_i32 if not ids_i32.is_cuda else ids_i32.to("cpu")
-        w_cpu = None if w_f32 is None else (w_f32 if not w_f32.is_cuda else w_f32.to("cpu"))
+        x_cpu = x_2d if x_2d.device.type == "cpu" else x_2d.to("cpu")
+        ids_cpu = ids_i32 if ids_i32.device.type == "cpu" else ids_i32.to("cpu")
+        w_cpu = None if w_f32 is None else (w_f32 if w_f32.device.type == "cpu" else w_f32.to("cpu"))
         y_cpu = torch.empty((n_tokens, self.out_features), dtype=x_cpu.dtype, device="cpu")
         moe_grouped_plan_exec(
             ctx=self._cached_ctx,
@@ -771,7 +788,7 @@ class Lsi4MoeGroupedLinear(nn.Module):
             hip_stream=0,
             lib=self._cached_lib,
         )
-        y_out = y_cpu if not x_2d.is_cuda else y_cpu.to(x_2d.device, non_blocking=True)
+        y_out = y_cpu if x_2d.device.type == "cpu" else y_cpu.to(x_2d.device, non_blocking=True)
         return y_out if len(orig_shape) == 2 else y_out.view(*orig_shape[:-1], self.out_features)
 
     def close(self) -> None:
@@ -1629,9 +1646,9 @@ class Lsi4MoeExperts(nn.Module):
             )
         act_code = torch_dtype_to_code(x_2d.dtype)
 
-        if self._plan_on_gpu and x_2d.is_cuda:
+        if self._plan_on_gpu and is_rocm_hip_tensor(x_2d):
             y_2d = torch.empty((n_tokens, self.hidden_dim), dtype=x_2d.dtype, device=x_2d.device)
-            stream_ptr = int(torch.cuda.current_stream(x_2d.device).cuda_stream)
+            stream_ptr = current_hip_stream(x_2d.device)
             exec_moe_experts(
                 ctx=self._cached_ctx,
                 triplets=self._cached_triplets,
@@ -1651,9 +1668,9 @@ class Lsi4MoeExperts(nn.Module):
             )
             return y_2d if len(orig_shape) == 2 else y_2d.view(*orig_shape[:-1], self.hidden_dim)
 
-        x_cpu = x_2d if not x_2d.is_cuda else x_2d.to("cpu")
-        ids_cpu = ids_i32 if not ids_i32.is_cuda else ids_i32.to("cpu")
-        w_cpu = None if w_f32 is None else (w_f32 if not w_f32.is_cuda else w_f32.to("cpu"))
+        x_cpu = x_2d if x_2d.device.type == "cpu" else x_2d.to("cpu")
+        ids_cpu = ids_i32 if ids_i32.device.type == "cpu" else ids_i32.to("cpu")
+        w_cpu = None if w_f32 is None else (w_f32 if w_f32.device.type == "cpu" else w_f32.to("cpu"))
         y_cpu = torch.empty((n_tokens, self.hidden_dim), dtype=x_cpu.dtype, device="cpu")
         exec_moe_experts(
             ctx=self._cached_ctx,
@@ -1671,7 +1688,7 @@ class Lsi4MoeExperts(nn.Module):
             hip_stream=0,
             lib=self._cached_lib,
         )
-        y_out = y_cpu if not x_2d.is_cuda else y_cpu.to(x_2d.device, non_blocking=True)
+        y_out = y_cpu if x_2d.device.type == "cpu" else y_cpu.to(x_2d.device, non_blocking=True)
         return y_out if len(orig_shape) == 2 else y_out.view(*orig_shape[:-1], self.hidden_dim)
 
     def forward(
@@ -1701,7 +1718,7 @@ class Lsi4MoeExperts(nn.Module):
         if (
             self._plan_ptr != 0
             and self._plan_on_gpu
-            and hidden_states.is_cuda
+            and is_rocm_hip_tensor(hidden_states)
             and (hidden_states.device.index or 0) == self._fast_dev_idx
             and self._anchor_data_ptr() == self._fast_anchor_ptr
         ):
@@ -1742,7 +1759,7 @@ class Lsi4MoeExperts(nn.Module):
                     ew_ptr = w_f32.data_ptr()
                 act_code = torch_dtype_to_code(x_2d.dtype)
                 y_2d = torch.empty((n_tokens, self.hidden_dim), dtype=x_2d.dtype, device=x_2d.device)
-                stream_ptr = torch.cuda.current_stream(x_2d.device).cuda_stream
+                stream_ptr = current_hip_stream(x_2d.device)
                 rc = self._fast_exec_fn(
                     self._cached_ctx,
                     self._plan_ptr,
@@ -1804,9 +1821,9 @@ class Lsi4MoeExperts(nn.Module):
                 )
             act_code = torch_dtype_to_code(x_2d.dtype)
 
-            if self._plan_on_gpu and x_2d.is_cuda:
+            if self._plan_on_gpu and is_rocm_hip_tensor(x_2d):
                 y_2d = torch.empty((n_tokens, self.hidden_dim), dtype=x_2d.dtype, device=x_2d.device)
-                stream_ptr = int(torch.cuda.current_stream(x_2d.device).cuda_stream)
+                stream_ptr = current_hip_stream(x_2d.device)
                 moe_experts_plan_exec(
                     ctx=self._cached_ctx,
                     plan_ptr=self._plan_ptr,
@@ -1825,10 +1842,10 @@ class Lsi4MoeExperts(nn.Module):
                 )
                 return y_2d if len(orig_shape) == 2 else y_2d.view(*orig_shape[:-1], self.hidden_dim)
 
-            # Host CPU (`--verify-cpu`) or hybrid cold-expert offload (`x` on GPU, cold experts in Host RAM).
-            x_cpu = x_2d if not x_2d.is_cuda else x_2d.to("cpu")
-            ids_cpu = ids_i32 if not ids_i32.is_cuda else ids_i32.to("cpu")
-            w_cpu = None if w_f32 is None else (w_f32 if not w_f32.is_cuda else w_f32.to("cpu"))
+            # Host CPU (`--verify-cpu`), non-ROCm accelerators, or hybrid cold-expert offload.
+            x_cpu = x_2d if x_2d.device.type == "cpu" else x_2d.to("cpu")
+            ids_cpu = ids_i32 if ids_i32.device.type == "cpu" else ids_i32.to("cpu")
+            w_cpu = None if w_f32 is None else (w_f32 if w_f32.device.type == "cpu" else w_f32.to("cpu"))
             y_cpu = torch.empty((n_tokens, self.hidden_dim), dtype=x_cpu.dtype, device="cpu")
             moe_experts_plan_exec(
                 ctx=self._cached_ctx,
@@ -1845,7 +1862,7 @@ class Lsi4MoeExperts(nn.Module):
                 hip_stream=0,
                 lib=self._cached_lib,
             )
-            y_out = y_cpu if not x_2d.is_cuda else y_cpu.to(x_2d.device, non_blocking=True)
+            y_out = y_cpu if x_2d.device.type == "cpu" else y_cpu.to(x_2d.device, non_blocking=True)
             return y_out if len(orig_shape) == 2 else y_out.view(*orig_shape[:-1], self.hidden_dim)
 
         # Fallback solely for non-SiLU custom activation callables (sync-free tensor masking, 0 .nonzero()/.item()).

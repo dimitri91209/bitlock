@@ -26,30 +26,39 @@ use std::ptr;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, MutexGuard, OnceLock};
 
+#[cfg(unix)]
 type HipStreamIsCapturingFn = unsafe extern "C" fn(*mut c_void, *mut libc::c_int) -> libc::c_int;
 
-/// Query `hipStreamIsCapturing(stream)` via `RTLD_DEFAULT` (cached once) so `hipBLASLt` never
-/// mutates shared cached descriptors (`HIPBLASLT_MATMUL_DESC_BIAS_POINTER`) mid-`hipGraph` capture.
+/// Query `hipStreamIsCapturing(stream)` via `RTLD_DEFAULT` (cached once on Unix) so `hipBLASLt`
+/// never mutates shared cached descriptors (`HIPBLASLT_MATMUL_DESC_BIAS_POINTER`) mid-`hipGraph` capture.
 fn hip_stream_is_capturing(stream: *mut c_void) -> bool {
-    static FN: OnceLock<Option<HipStreamIsCapturingFn>> = OnceLock::new();
-    let Some(f) = *FN.get_or_init(|| unsafe {
-        let sym = libc::dlsym(
-            libc::RTLD_DEFAULT,
-            b"hipStreamIsCapturing\0".as_ptr() as *const libc::c_char,
-        );
-        if sym.is_null() {
-            None
-        } else {
-            Some(std::mem::transmute::<*mut c_void, HipStreamIsCapturingFn>(
-                sym,
-            ))
-        }
-    }) else {
-        return false;
-    };
-    let mut status: libc::c_int = 0;
-    let rc = unsafe { f(stream, &mut status) };
-    rc == 0 && status != 0
+    #[cfg(unix)]
+    {
+        static FN: OnceLock<Option<HipStreamIsCapturingFn>> = OnceLock::new();
+        let Some(f) = *FN.get_or_init(|| unsafe {
+            let sym = libc::dlsym(
+                libc::RTLD_DEFAULT,
+                b"hipStreamIsCapturing\0".as_ptr() as *const libc::c_char,
+            );
+            if sym.is_null() {
+                None
+            } else {
+                Some(std::mem::transmute::<*mut c_void, HipStreamIsCapturingFn>(
+                    sym,
+                ))
+            }
+        }) else {
+            return false;
+        };
+        let mut status: libc::c_int = 0;
+        let rc = unsafe { f(stream, &mut status) };
+        rc == 0 && status != 0
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = stream;
+        false
+    }
 }
 
 /// `hipblasStatus_t` success status code (`0`).
@@ -191,6 +200,7 @@ pub struct HipBlasLtApi {
 unsafe impl Send for HipBlasLtApi {}
 unsafe impl Sync for HipBlasLtApi {}
 
+#[cfg(not(target_os = "windows"))]
 const HIPBLASLT_REL_LIB_NAMES: &[&str] = &[
     "libhipblaslt.so.1",
     "libhipblaslt.so",
@@ -198,6 +208,13 @@ const HIPBLASLT_REL_LIB_NAMES: &[&str] = &[
     "lib/libhipblaslt.so",
     "lib64/libhipblaslt.so.1",
     "lib64/libhipblaslt.so",
+];
+
+#[cfg(target_os = "windows")]
+const HIPBLASLT_REL_LIB_NAMES: &[&str] = &[
+    "hipblaslt.dll",
+    "bin/hipblaslt.dll",
+    "lib/hipblaslt.dll",
 ];
 
 impl HipBlasLtApi {
@@ -232,7 +249,8 @@ impl HipBlasLtApi {
                 }
             }
         }
-        for sys_cand in [
+        #[cfg(not(target_os = "windows"))]
+        let sys_cands: &[&str] = &[
             "/opt/rocm/lib/libhipblaslt.so.1",
             "/opt/rocm/lib/libhipblaslt.so",
             "/usr/lib/x86_64-linux-gnu/libhipblaslt.so.1",
@@ -240,7 +258,10 @@ impl HipBlasLtApi {
             "/usr/lib64/libhipblaslt.so.1",
             "libhipblaslt.so.1",
             "libhipblaslt.so",
-        ] {
+        ];
+        #[cfg(target_os = "windows")]
+        let sys_cands: &[&str] = &["hipblaslt.dll"];
+        for sys_cand in sys_cands {
             push_unique_path(&mut candidates, PathBuf::from(sys_cand));
         }
 

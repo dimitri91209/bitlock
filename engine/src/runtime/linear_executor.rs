@@ -6972,7 +6972,7 @@ impl Lsi4Runtime {
 
         if self.active_backend == LSI4_BACKEND_HIP
             && desc.num_experts <= 1
-            && (m * k) <= 1_000_000_000
+            && (m as u64).saturating_mul(k as u64) <= 1_000_000_000u64
         {
             if let Some(hip) = self.hip.as_ref() {
                 if hip.has_matrix_core_kernels()
@@ -7012,7 +7012,7 @@ impl Lsi4Runtime {
         if self.active_backend == LSI4_BACKEND_HIP
             && desc.transform_kind == 0
             && desc.num_experts <= 1
-            && (m * k) <= 1_000_000_000
+            && (m as u64).saturating_mul(k as u64) <= 1_000_000_000u64
             && (passthrough_unwrapped.is_some() || allow_hipblaslt_v3_unpack)
         {
             if let Some(hip) = self.hip.as_ref() {
@@ -7044,7 +7044,9 @@ impl Lsi4Runtime {
             }
         }
 
-        if self.active_backend == LSI4_BACKEND_VULKAN && (m * k) <= 1_000_000_000 {
+        if self.active_backend == LSI4_BACKEND_VULKAN
+            && (m as u64).saturating_mul(k as u64) <= 1_000_000_000u64
+        {
             if let Some(vk) = self.vulkan.as_ref() {
                 if self.try_exec_direct_vulkan(
                     desc,

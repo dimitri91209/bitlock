@@ -50,8 +50,10 @@ from lsi4_hf.abi import (
     ROLE_EMBED_OR_TIED_LM_HEAD,
     ROLE_MOE_ROUTER_GATE,
     TensorRuntimeDesc,
+    current_hip_stream,
     desc_from_tensor,
     get_runtime_context,
+    is_rocm_hip_tensor,
     linear_desc_exec,
     linear_plan_create,
     linear_plan_destroy,
@@ -367,10 +369,10 @@ class Lsi4VllmLinearMethod(_VllmLinearMethodBase):
                 planes = layer.lsi4_planes
         ensure_precomputed_companions(layer, force=True)
 
-        if host_desc is not None and isinstance(planes, torch.Tensor) and planes.is_cuda and planes.numel() > 0:
+        if host_desc is not None and isinstance(planes, torch.Tensor) and is_rocm_hip_tensor(planes) and planes.numel() > 0:
             layer_bias = getattr(layer, "bias", None)
             bias_c: torch.Tensor | None = None
-            if isinstance(layer_bias, torch.Tensor) and layer_bias.is_cuda:
+            if isinstance(layer_bias, torch.Tensor) and is_rocm_hip_tensor(layer_bias):
                 if not layer_bias.is_contiguous():
                     layer_bias.data = layer_bias.data.contiguous()
                 bias_c = layer_bias
@@ -406,7 +408,7 @@ class Lsi4VllmLinearMethod(_VllmLinearMethodBase):
         """
         planes = getattr(layer, "lsi4_planes", None)
         plan_ptr = getattr(layer, "_lsi4_plan_ptr", 0)
-        if plan_ptr != 0 and x.is_cuda and planes is not None and planes.is_cuda:
+        if plan_ptr != 0 and is_rocm_hip_tensor(x) and planes is not None and is_rocm_hip_tensor(planes):
             cur_bias_ptr = (
                 0
                 if bias is None
@@ -435,7 +437,7 @@ class Lsi4VllmLinearMethod(_VllmLinearMethodBase):
                         return torch.empty((*orig_shape[:-1], out_f), dtype=x_c.dtype, device=x_c.device)
                     act_code = torch_dtype_to_code(x_c.dtype)
                     y = torch.empty((*orig_shape[:-1], out_f), dtype=x_c.dtype, device=x_c.device)
-                    stream_ptr = torch.cuda.current_stream(x_c.device).cuda_stream
+                    stream_ptr = current_hip_stream(x_c.device)
                     linear_plan_exec(
                         layer._lsi4_cached_ctx,
                         plan_ptr,
@@ -535,6 +537,17 @@ class Lsi4VllmLinearMethod(_VllmLinearMethodBase):
             planes_cuda = False
             mem_flags, stream_ptr, device_id, x_cuda, planes_cuda = resolve_exec_placement(x_2d, planes)
 
+        orig_x_device = x_2d.device
+        stage_x_host = orig_x_device.type != "cpu" and not x_cuda
+        if planes.device.type != "cpu" and not planes_cuda:
+            planes = planes.detach().to("cpu").contiguous()
+        if stage_x_host:
+            x_exec = x_2d.detach().to("cpu").contiguous()
+            y_exec = torch.empty((n_tokens, out_features), dtype=x_exec.dtype, device="cpu")
+        else:
+            x_exec = x_2d
+            y_exec = y_2d
+
         fb_key = (device_id, planes_cuda, int(planes.data_ptr()), int(planes.numel()), bias_ptr)
         if (
             getattr(layer, "_lsi4_fallback_aux_key", None) != fb_key
@@ -569,8 +582,8 @@ class Lsi4VllmLinearMethod(_VllmLinearMethodBase):
             planes_ptr=int(planes.data_ptr()),
             planes_len=int(planes.numel()),
             aux_opt=getattr(layer, "_lsi4_cached_aux", None),
-            x_ptr=int(x_2d.data_ptr()),
-            y_ptr=int(y_2d.data_ptr()),
+            x_ptr=int(x_exec.data_ptr()),
+            y_ptr=int(y_exec.data_ptr()),
             act_dtype=act_code,
             out_dtype=act_code,
             n_tokens=n_tokens,
@@ -579,7 +592,8 @@ class Lsi4VllmLinearMethod(_VllmLinearMethodBase):
             is_funnel=want_funnel,
             lib=layer._lsi4_fallback_lib,
         )
-        return y_2d.view(*orig_shape[:-1], out_features)
+        y_final = y_exec.to(orig_x_device) if stage_x_host else y_exec
+        return y_final.view(*orig_shape[:-1], out_features)
 
 
 __all__ = ["Lsi4VllmLinearMethod", "_destroy_vllm_plan"]

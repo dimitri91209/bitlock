@@ -94,21 +94,44 @@ assert ctypes.sizeof(Lsi4RuntimeTelemetryC) == 56
 _RUNNER_LIB_CACHE: ctypes.CDLL | None = None
 
 
+def _platform_shared_lib_names() -> tuple[str, ...]:
+    if sys.platform == "win32":
+        return ("bitlock.dll", "lsi4.dll")
+    if sys.platform == "darwin":
+        return ("libbitlock.dylib", "liblsi4.dylib")
+    return ("libbitlock.so", "liblsi4.so")
+
+
 def _find_liblsi4_so() -> Path:
-    env_p = os.environ.get("LSI4_LIB_PATH") or os.environ.get("BITLOCK_LIB_PATH")
+    env_p = (
+        os.environ.get("BITLOCK_LIB_PATH")
+        or os.environ.get("LSI4_LIB_PATH")
+        or os.environ.get("LIBLSI4_PATH")
+    )
     if env_p:
         p = Path(env_p)
         if p.is_file():
             return p
-    repo_root = Path(__file__).resolve().parents[2]
-    for cand in (
-        repo_root / "engine" / "target" / "release" / "liblsi4.so",
-        repo_root / "engine" / "target" / "debug" / "liblsi4.so",
-    ):
-        if cand.is_file():
-            return cand
+    pkg_dir = Path(__file__).resolve().parent
+    repo_root = pkg_dir.parents[1]
+    lib_names = _platform_shared_lib_names()
+    search_dirs = (
+        pkg_dir,
+        repo_root / "engine" / "target" / "release",
+        repo_root / "engine" / "bin",
+        repo_root / "engine" / "target" / "debug",
+    )
+    cands = [
+        d / name
+        for d in search_dirs
+        for name in lib_names
+        if (d / name).is_file()
+    ]
+    if cands:
+        return max(cands, key=lambda p: p.stat().st_mtime_ns)
+    names_fmt = "/".join(lib_names)
     raise FileNotFoundError(
-        "liblsi4.so not found; build engine/target/release/liblsi4.so with cargo build --release --offline"
+        f"{names_fmt} not found; build with `cargo build --release --offline` inside engine/"
     )
 
 

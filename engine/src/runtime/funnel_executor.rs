@@ -1417,7 +1417,7 @@ impl Lsi4Runtime {
         let y_byte_len = dtype_byte_len(out_d, n * m);
 
         if self.active_backend == LSI4_BACKEND_VULKAN
-            && (m * k) <= 1_000_000_000
+            && (m as u64).saturating_mul(k as u64) <= 1_000_000_000u64
             && desc.transform_kind == 0
             && (desc.flags & DESC_FLAG_IS_MULTI_CHUNK_PLANES) == 0
             && matches!(act_d, LSI4_DTYPE_BF16 | LSI4_DTYPE_F16 | LSI4_DTYPE_F32)
@@ -1449,7 +1449,9 @@ impl Lsi4Runtime {
             }
         }
 
-        if self.active_backend == LSI4_BACKEND_HIP && (m * k) <= 4_000_000_000 {
+        if self.active_backend == LSI4_BACKEND_HIP
+            && (m as u64).saturating_mul(k as u64) <= 4_000_000_000u64
+        {
             if desc.transform_kind == 0 {
                 if let Some(hip) = self.hip.as_ref() {
                     let mut surv_val = 0u64;
