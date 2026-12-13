@@ -81,15 +81,18 @@ Copyright (c) 2026 BitLock Maintainers & Contributors
        & sequential VGPR bounds (`<= 72 <= 96` physical VGPRs on `CoopMat` leaving `>= 24` VGPRs for `ACO` pre-sched
        load hoisting, `<= 32` on scalar GEMV), `<= 8 bpw` decode `↔` law, and full-accounting `36`-op/weight +
        byte-verified `2%`-escape RDNA 4 `gfx1201` roofline (`1 <= N <= 49` `[32x64]` / `1 <= N <= 32` `[32x32]`
-       memory-bound speedup, `N_cross = 86` `2x` `INT8/BF16` MAC ceiling routed via `Core Rule 1`, `> 76-291 tok/s`
-       at `N = 1` for `<= 5.2B` active dense/MoE `BF16`, `> 49 tok/s` vs `35 tok/s` `1.41x` at `N = 1` `0`-draft
-       `8.0B` `11,330 MB`, and `> 74-98 tok/s` at `1 + α >= 3/2` / `N >= 2` multi-token verify on `8.0B`)!
+       memory-bound speedup, canonical `hardware_specs.rs` `382.8 TOPS` dense `INT8` / `191.4 TFLOPS` `BF16` /
+       `48.0 TFLOPS` `FP32` VALU / `540.0 GB/s` sustained GDDR6 giving `N_cross = 178` `2x` `INT8/BF16` MAC ceiling
+       routed via `Core Rule 1`, `> 73-281 tok/s` at `N = 1` for `<= 5.2B` active dense/MoE `BF16`, `> 47 tok/s` vs
+       `33 tok/s` `1.41x` at `N = 1` `0`-draft `8.0B` `11,330 MB`, and `> 71-95 tok/s` at `1 + α >= 3/2` / `N >= 2`
+       multi-token verify on `8.0B`)!
 
   ==============================================================================
   1:1 Modular Vulkan 1.3+ / SPIR-V 1.6 Shader-to-Theorem Dispatch Blueprint
   (`device_caps.rs` -> `VkSpecializationInfo` `constant_id = 0..5`:
-   `0=cmM, 1=cmN, 2=cmK, 3=sg, 4=storageFlags, 5=localSizeX`; `13` single-purpose
-   `.comp` entrypoints, `0` mono-kernels, `0 OpTypeFloat`, `< 10-18 KB` ISA each,
+   `0=cmM, 1=cmN, 2=cmK, 3=sg, 4=storageFlags, 5=localSizeX`; single-purpose
+   `.comp` entrypoints — `13` core + `4` fused/MoE D2P shaders under `gpu_vulkan/`,
+   `0` mono-kernels, `0 OpTypeFloat`, `< 10-18 KB` ISA each,
    explicit `vkCmdPipelineBarrier` inter-WG boundaries; portable `.spv` binaries
    emit pure `32`-bit `UVec2` `storageCore13` so `OpCapability Int64` is never
    required on `shaderInt64 = VK_FALSE` GPUs!)
@@ -99,9 +102,10 @@ Copyright (c) 2026 BitLock Maintainers & Contributors
   | `d2p_act_slice.comp` | `computeBlockActETop`, `sliceBfp16ActLane`, `buildActTailMask64UVec2`, `d2pActBlockNormSq`, `d2pActBlockHasNonFin` | `computeBlockActETop_spec`, `sliceBfp16ActLane_exact`, `actTailMask64_findLsb_stage3a_exact`, `d2pTokNormSqTwoLevel_spec` |
   | `d2p_act_norm_finalize.comp` | `d2pTokNormSqTwoLevel`, `d2pXNormB32TwoLevel`, `d2pRowHasNonFinTwoLevel`, `isqrtCeilUVec2`, `ceilStickyI64ToPosF32Bits` | `d2pTokNormSqTwoLevel_spec`, `isqrtCeilUVec2_spec`, `ceilStickyI64ToPosF32Bits_spec` |
   | `gemv_d2p_bf16_sdot.comp` | `unpackPa8x4Mlo3ToSint8Limbs32`, `sdot4x8Packed32`, `core13Sdot4x8Fallback32`, `combineCoopMat4PassHorner32`, `actTailActiveColsUVec2`, `packStage2DirtyRecord16B` | `unpackPa8x4Mlo3ToSint8Limbs32_spec`, `core13Sdot4x8Fallback32_spec`, `combineCoopMat4PassHorner32_spec`, `actTailMask64_findLsb_stage3a_exact` |
-  | `gemm_d2p_bf16_sint8_coop.comp` | `coopMatWgSubgrid`, `unpackPa8x4Mlo3ToSint8Limbs32`, `evalCoopMat4PassTiledShape`, `evalCoopMat4PassMultiNTile`, `combineCoopMat4PassHorner32`, `actTailActiveColsUVec2`, `d2pCoopMatUnclobberedWSharedBytes` | `coopMat4PassTile_all_hw_shapes`, `evalCoopMat4PassMultiNTile_exact`, `combineCoopMat4PassHorner32_spec`, `d2p_union_lds_and_vgpr_bounds_exact` |
+  | `gemv_d2p_bf16_fused.comp` / `gemv_d2p_bf16_fused_moe.comp` | `d2pFastMergeRaw`, `decodePa8Mlo3ZDenseFast32`, `unpackChunkedRowCsr32`, `voronoiDirtyGateCore13`, `stickyAccI64ToBf16RneCore13_32` | `d2p_fast_merge_raw_and_fused_stage23_exact`, `d2p_fast_pa8_xor80_unpack_and_16oct_tail_window_exact`, `voronoiDirtyGateCore13_sound_of_dirtyInv` |
+  | `gemm_d2p_bf16_sint8_coop.comp` / `gemm_d2p_bf16_sint8_coop_moe.comp` | `coopMatWgSubgrid`, `unpackPa8x4Mlo3ToSint8Limbs32`, `evalCoopMat4PassTiledShape`, `evalCoopMat4PassMultiNTile`, `combineCoopMat4PassHorner32`, `d2pCoopMatUnclobberedWSharedBytes` | `coopMat4PassTile_all_hw_shapes`, `evalCoopMat4PassMultiNTile_exact`, `combineCoopMat4PassHorner32_spec`, `d2p_union_lds_and_vgpr_bounds_exact` (extended in `D2pPrefillAndMoeCoopMat.lean`) |
   | `epilogue_d2p_csr_rne.comp` | `unpackStage2DirtyRecord16B`, `uvec2StickyMergeTrackDirty32`, `unpackChunkedRowCsr32`, `foldCsrNonFin`, `voronoiDirtyGateCore13`, `stickyAccI64ToBf16RneCore13_32`, `execBatchEpilogueWithIndirectColdVulkan` | `packStage2DirtyRecord16B_roundtrip`, `voronoiDirtyGateCore13_sound`, `epilogue_hot_and_indirect_cold_uvec2_split_exact`, `epilogue_batch_cold_pairs_and_1pass_block_patch_exact` |
-  | `d2p_cold_uvec2.comp` | `coldBlock64StagedW16`, `decodePa8Mlo3ToBf16_32`, `applyCsrWordsToBlock64`, `rowNonFinFlag`, `leafStripeUVec2Core13`, `execRowColdUVec2`, `execColdShaderRowVulkan` | `epilogue_batch_cold_pairs_and_1pass_block_patch_exact`, `leafStripeUVec2Core13_spec`, `epilogue_hot_and_indirect_cold_uvec2_split_exact`, `coldSlidingI64_224octave_cancellation_exact_witness` |
+  | `d2p_cold_uvec2.comp` / `d2p_cold_moe_uvec2.comp` | `coldBlock64StagedW16`, `decodePa8Mlo3ToBf16_32`, `applyCsrWordsToBlock64`, `rowNonFinFlag`, `leafStripeUVec2Core13`, `execRowColdUVec2`, `execColdShaderRowVulkan` | `epilogue_batch_cold_pairs_and_1pass_block_patch_exact`, `leafStripeUVec2Core13_spec`, `epilogue_hot_and_indirect_cold_uvec2_split_exact`, `coldSlidingI64_224octave_cancellation_exact_witness` |
   | `embed_dequant_d2p_bf16.comp` | `decodePa8Mlo3ToBf16_32`, `unpackPa8x4Mlo3ToBf16x2_32`, `unpackChunkedRowCsr32`, `decodeBf16FromPlanesAndChunkedCsr` | `unpackPa8x4Mlo3ToBf16x2_32_spec`, `decodeBf16FromPlanesAndChunkedCsr_eq_raw16` |
   | `funnel_d2p_pass1_draft.comp` | `unpackPa8x4ToSint8Draft32`, `actTailActiveColsUVec2`, `d2pDraftBlock64Bfp16Units`, `d2pDraftRowRecord` | `unpackPa8x4ToSint8Draft32_spec`, `d2p_2pass_sint8_draft_dot_exact`, `d2pDraftBlock64Bfp16_eq_d2pDraftUnits` |
   | `funnel_d2p_pass2a_max_lb.comp` | `d2pPrecomputedRowErrU32`, `d2pFunnelErrProd`, `d2pFunnelRowLbOrdDirty`, `d2pFunnelMaxLbOrdDirty` | `standalone_l2_cauchy_schwarz_exact_funnel_zero_false_neg_and_pruning_exact`, `execExactFunnelVulkan_eq_native` |
@@ -194,9 +198,10 @@ theorem vecDot_cauchy_schwarz_int (a b : Nat → Int) (m : Nat) : vecDot a b m *
       have hTerm2Ge : 0 ≤ Saa * (bk * bk) + Sbb * (ak * ak) - 2 * (Sab * (ak * bk)) := Classical.byContradiction fun hNeg => (by have := Int.mul_neg_of_pos_of_neg hSbbPos (by omega : Saa * (bk * bk) + Sbb * (ak * ak) - 2 * (Sab * (ak * bk)) < 0); omega)
       simp only [Int.add_mul, Int.mul_add]; rw [hEnd, Int.mul_comm (ak * ak) Sbb, Int.mul_comm (ak * bk) Sab]; omega
 
-/-- Ceiling alignment to `16` rows and `64` columns for `[16 × 64]` tiles. -/
+/-- Ceiling alignment to `16` rows, `64` columns (`[16 × 64]` tiles), and `256`-byte plane sections. -/
 def ceilAlign16 (M : Nat) : Nat := ((M + 15) / 16) * 16
 def ceilAlign64 (K : Nat) : Nat := ((K + 63) / 64) * 64
+def ceilAlign256 (n : Nat) : Nat := ((n + 255) / 256) * 256
 
 /-- Exact `2^-141` signed integer dyadic value of ANY finite `16`-bit `BF16` pattern:
     - Normal (`1 ≤ exp8 ≤ 254`): `(-1)^s * (128 + mant7) * 2^(exp8 - 134) = (-1)^s * (128 + mant7) * 2^(exp8 + 7) * 2^-141`.
@@ -3534,13 +3539,18 @@ theorem d2pRowOffsBufferBytes_eq_single_chunk_of_le_64K (M K : Nat) (hLe : K ≤
   have h1 : d2pNumColChunks64K K = 1 := by unfold d2pNumColChunks64K; omega
   exact ⟨h1, by unfold d2pRowOffsBufferBytes; rw [h1, Nat.mul_one]⟩
 
-/-- Exact persisted bytes for ANY `2D` `[M × K]` `U-D2P-BF16` tensor INCLUDING separate `16 B` `uvec4`
-    buffer alignment padding across `Plane-A`, `Plane-B`, `Row-CSR` (`ceilAlign16 (4 * totalEsc)`),
-    `64K`-chunked `row_offs` (`ceilAlign16 (4 * (ceilAlign16 M * max 1 (ceil(K / 65536)) + 1))`,
-    identical to `4 * (ceilAlign16 M + 1)` whenever `K <= 65,536`), and `320 B` descriptor/exec metadata. -/
+/-- Exact persisted bytes for ANY `2D` `[M × K]` `U-D2P-BF16(4)` tensor matching
+    `engine/src/codec/swizzled_matrix_tiles.rs::encode_d2p_pm4_bf16`:
+    `va_offset = 256 B` header, `1,424 B` tiles, `256 B`-aligned `aux_offset`, `64K`-chunked
+    `4 * (ceilAlign16 M * max 1 (ceil(K / 65536)) + 1)` `row_offs`, `256 B`-aligned `scale_offset`,
+    `max(16, ceilAlign16(4 * totalEsc))` Row-CSR payload, plus `320 B` descriptor/exec metadata. -/
 def d2pTensorDiskBytes (M K totalEsc : Nat) : Nat :=
-  let nTiles := (ceilAlign16 M / 16) * (ceilAlign64 K / 64)
-  nTiles * 1424 + d2pRowCsrBufferBytes totalEsc + d2pRowOffsBufferBytes M K + ceilAlign16 320
+  let nTiles      := (ceilAlign16 M / 16) * (ceilAlign64 K / 64)
+  let auxOffset   := ceilAlign256 (256 + nTiles * 1424)
+  let rowOffsB    := 4 * (ceilAlign16 M * d2pNumColChunks64K K + 1)
+  let scaleOffset := ceilAlign256 (auxOffset + rowOffsB)
+  let csrPaddedB  := max 16 (d2pRowCsrBufferBytes totalEsc)
+  scaleOffset + csrPaddedB + ceilAlign16 320
 
 theorem d2p_planes_uvec4_aligned (pm nTiles : Nat) (hPm : pm ≤ 4) :
     d2pPlaneABufferBytes pm nTiles = nTiles * d2pPlaneABytes pm ∧
@@ -3618,7 +3628,7 @@ def unpackPa8Sde4 (pa8 : Nat) : Nat := (pa8 >>> 4) &&& 15
 def unpackPa8MHi4 (pa8 : Nat) : Nat := pa8 &&& 15
 
 /-- Operational `[16 × 64]` (`1,024`-lane) `pm = 4` (`8b + 3b = 1,424 B/tile`) VRAM tile buffer
-    matching `gpu_vulkan/common/bf16_int_peel_unpack.glsl` bit-for-bit (`356 × u32 = 1,424 B`):
+    matching `gpu_vulkan/common/d2p_bf16_common.glsl` bit-for-bit (`356 × u32 = 1,424 B`):
     - `eTopWords`   (`4 × u32 = 16 B`): `16` `uint8_t` row anchors `eTop[0..15]`,
     - `pa4Words`    (`256 × u32 = 1,024 B`): `1,024` byte-aligned `pa8` lanes (`4` bytes per `u32`),
     - `mLo3B0Words` (`32 × u32 = 128 B`): bit `0` of `m_lo3` across `1,024` lanes (`32` bits per `u32`),
@@ -4013,16 +4023,17 @@ theorem standalone_u_d2p_bf16_format_bijection_and_disk_shrink_exact :
 
 /-- Supporting theorem (`d2p_tensor_disk_shrink_with_row_offs_exact`):
     Proves strict `> 24%` full-tensor disk shrink (`d2pTensorDiskBytes M K totalEsc * 100 < 76 * (M * K * 2)`)
-    **INCLUDING** `4 * (ceilAlign16 M + 1)` `row_offs` AND the `320 B` descriptor header:
-    1. At `totalEsc ≤ 32 * nTiles` (`3.125%` escapes), holds for ALL aligned `[M × K]` tensors with `M ≥ 1024, K ≥ 1024`.
-    2. At `totalEsc ≤ 31 * nTiles` (`3.027%` escapes), holds for ALL aligned `[M × K]` tensors with `M ≥ 80, K ≥ 1024`! -/
+    **INCLUDING** `va_offset = 256 B`, `256 B`-aligned `aux_offset` & `scale_offset`, `64K`-chunked `row_offs`,
+    `max(16, ceilAlign16(4 * totalEsc))` Row-CSR, AND the `320 B` descriptor/exec metadata:
+    1. At `totalEsc ≤ 32 * nTiles` (`3.125%` escapes), holds for ALL aligned `[M × K]` tensors with `M ≥ 1024, K ≥ 4096`.
+    2. At `totalEsc ≤ 31 * nTiles` (`3.027%` escapes), holds for ALL aligned `[M × K]` tensors with `M ≥ 256, K ≥ 1024`! -/
 theorem d2p_tensor_disk_shrink_with_row_offs_exact (mB kB totalEsc : Nat) :
     let M := 16 * mB
     let K := 64 * kB
     let nTiles := mB * kB
-    (64 ≤ mB → 16 ≤ kB → totalEsc ≤ 32 * nTiles →
+    (64 ≤ mB → 64 ≤ kB → totalEsc ≤ 32 * nTiles →
       d2pTensorDiskBytes M K totalEsc * 100 < 76 * (M * K * 2)) ∧
-    (5 ≤ mB → 16 ≤ kB → totalEsc ≤ 31 * nTiles →
+    (16 ≤ mB → 16 ≤ kB → totalEsc ≤ 31 * nTiles →
       d2pTensorDiskBytes M K totalEsc * 100 < 76 * (M * K * 2)) := by
   have hCeil16 : ceilAlign16 (16 * mB) = 16 * mB := by unfold ceilAlign16; omega
   have hCeil64 : ceilAlign64 (64 * kB) = 64 * kB := by unfold ceilAlign64; omega
@@ -4032,28 +4043,35 @@ theorem d2p_tensor_disk_shrink_with_row_offs_exact (mB kB totalEsc : Nat) :
     have e1 : 16 * mB * (64 * kB) = (16 * 64) * (mB * kB) := by
       rw [Nat.mul_assoc 16 mB (64 * kB), Nat.mul_left_comm mB 64 kB, ← Nat.mul_assoc 16 64 (mB * kB)]
     rw [e1, Nat.mul_comm _ 2, ← Nat.mul_assoc]
-  have hCsrLe : d2pRowCsrBufferBytes totalEsc ≤ 4 * totalEsc + 15 := by
+  have hCeil256Le : ∀ n : Nat, ceilAlign256 n ≤ n + 255 := fun n => by unfold ceilAlign256; omega
+  have hCsrLe : max 16 (d2pRowCsrBufferBytes totalEsc) ≤ 4 * totalEsc + 16 := by
     unfold d2pRowCsrBufferBytes ceilAlign16; omega
-  have hOffsLe : 16 ≤ kB → d2pRowOffsBufferBytes (16 * mB) (64 * kB) ≤ 4 * (mB * kB) + 19 := fun hk => by
+  have hOffsLe : 16 ≤ kB → 4 * (16 * mB * d2pNumColChunks64K (64 * kB) + 1) ≤ 4 * (mB * kB) + 4 := fun hk => by
     have hCh16 : 16 * d2pNumColChunks64K (64 * kB) ≤ kB := by unfold d2pNumColChunks64K; omega
     have hMul : mB * (16 * d2pNumColChunks64K (64 * kB)) ≤ mB * kB := Nat.mul_le_mul_left mB hCh16
     have hRew : 16 * mB * d2pNumColChunks64K (64 * kB) = mB * (16 * d2pNumColChunks64K (64 * kB)) := by
       rw [Nat.mul_assoc, Nat.mul_left_comm 16 mB]
-    unfold d2pRowOffsBufferBytes; rw [hCeil16, hRew]; unfold ceilAlign16; omega
+    rw [hRew]; omega
   have hHdrEq : ceilAlign16 320 = 320 := by decide
   constructor
   · intro hm hk hEsc
-    have hO := hOffsLe hk
-    have hTilesGe : 1024 ≤ mB * kB := Nat.mul_le_mul hm hk
+    have hO := hOffsLe (by omega)
+    have hTilesGe : 4096 ≤ mB * kB := Nat.mul_le_mul hm hk
     unfold d2pTensorDiskBytes
     rw [hCeil16, hCeil64, hDiv16, hDiv64, hNatEq, hHdrEq]
-    dsimp only []; omega
+    dsimp only []
+    have hA1 := hCeil256Le (256 + mB * kB * 1424)
+    have hA2 := hCeil256Le (ceilAlign256 (256 + mB * kB * 1424) + 4 * (16 * mB * d2pNumColChunks64K (64 * kB) + 1))
+    omega
   · intro hm hk hEsc
     have hO := hOffsLe hk
-    have hTilesGe : 80 ≤ mB * kB := Nat.mul_le_mul hm hk
+    have hTilesGe : 256 ≤ mB * kB := Nat.mul_le_mul hm hk
     unfold d2pTensorDiskBytes
     rw [hCeil16, hCeil64, hDiv16, hDiv64, hNatEq, hHdrEq]
-    dsimp only []; omega
+    dsimp only []
+    have hA1 := hCeil256Le (256 + mB * kB * 1424)
+    have hA2 := hCeil256Le (ceilAlign256 (256 + mB * kB * 1424) + 4 * (16 * mB * d2pNumColChunks64K (64 * kB) + 1))
+    omega
 
 /-! ## 2. Exhaustive `16`-Type `BF16` Tensor Taxonomy & Multi-Tensor Reverse Checkpoint Inverse -/
 
@@ -9480,84 +9498,114 @@ theorem evalTreeTrackDirtyCore13_eq_full (t : StickyI64Tree) (nf : Fin 4) (hW : 
     have hWL := evalStickyI64TreeFull_window_closed l hW.1; have hWR := evalStickyI64TreeFull_window_closed r hW.2; unfold evalTreeTrackDirtyCore13 evalTreeTrackDirtyFull uvec2StickyMergeTrackDirty32 stickyMergeTrackDirtyFull
     rw [ihl hW.1, ihr hW.2, (evalTreeTrackDirtyFull_fields l nf).1, (evalTreeTrackDirtyFull_fields r nf).1, stickyAccI64MergeCore13_eq_full _ _ (Nat.lt_trans hWL (by unfold i64WindowLimit; decide)) (Nat.lt_trans hWR (by unfold i64WindowLimit; decide))]
 
-private theorem evalTreeTrackDirtyFull_dirty_bound (eBase : Int) (t : StickyI64Tree) (nf : Fin 4) (hValid : I64TreeLeavesValidAt eBase t) :
-    let rec16 := evalTreeTrackDirtyFull t nf; rec16.st.acc.natAbs < i64WindowLimit ∧ (rec16.st.acc ≠ 0 → eBase ≤ rec16.st.exp2) ∧
-    (if rec16.hasDirty = false then i64DyadicValAt eBase rec16.st = i64TreeDyadicSumAt eBase t else eBase ≤ rec16.eDirtyMax ∧ (i64TreeDyadicSumAt eBase t - i64DyadicValAt eBase rec16.st).natAbs < rec16.mergeCount * 2 ^ (rec16.eDirtyMax - eBase).toNat) := by
+/-- Generalized dirty-record error envelope at exponent floor `eBase` against exact dyadic sum `S`
+    (holds for arbitrary reduction schedules: tree merges, `4`-`blk64` register batching,
+    `K_SPLITS=8` quad-parallel `Row-CSR` merges, and `d2pFastMergeRaw`). -/
+def DirtyRecInv (eBase S : Int) (r : Stage2DirtyRecord) : Prop :=
+  r.st.acc.natAbs < i64WindowLimit ∧ (r.st.acc ≠ 0 → eBase ≤ r.st.exp2) ∧
+  (if r.hasDirty = false then i64DyadicValAt eBase r.st = S
+   else eBase ≤ r.eDirtyMax ∧ (S - i64DyadicValAt eBase r.st).natAbs < r.mergeCount * 2 ^ (r.eDirtyMax - eBase).toNat)
+
+private theorem dirtyRecInv_mono_scale (eBase eFloor0 S : Int) (r : Stage2DirtyRecord)
+    (hLe : eBase ≤ eFloor0) (hInv : DirtyRecInv eFloor0 S r) :
+    DirtyRecInv eBase (S * ((2 ^ (eFloor0 - eBase).toNat : Nat) : Int)) r := by
+  rcases hInv with ⟨hAcc, hExp, hD⟩
+  have hValS : i64DyadicValAt eBase r.st = i64DyadicValAt eFloor0 r.st * ((2 ^ (eFloor0 - eBase).toNat : Nat) : Int) := by
+    unfold i64DyadicValAt; by_cases h0 : r.st.acc = 0
+    · simp [h0]
+    · have hGe := hExp h0; simp only [beq_false_of_ne h0, Bool.false_eq_true, ↓reduceIte]
+      rw [show (r.st.exp2 - eBase).toNat = (r.st.exp2 - eFloor0).toNat + (eFloor0 - eBase).toNat by omega, Nat.pow_add, Int.natCast_mul, Int.mul_assoc]
+  refine ⟨hAcc, fun h0 => Int.le_trans hLe (hExp h0), ?_⟩
+  cases hHas : r.hasDirty <;> rw [hHas] at hD <;> simp only [Bool.true_eq_false, ↓reduceIte] at hD ⊢
+  · rw [hValS, hD]
+  · refine ⟨Int.le_trans hLe hD.1, ?_⟩
+    rw [hValS, ← Int.sub_mul, Int.natAbs_mul, Int.natAbs_natCast, show (r.eDirtyMax - eBase).toNat = (r.eDirtyMax - eFloor0).toNat + (eFloor0 - eBase).toNat by have := hD.1; omega, Nat.pow_add, ← Nat.mul_assoc]
+    exact Nat.mul_lt_mul_of_pos_right hD.2 (Nat.two_pow_pos _)
+
+/-- `stickyMergeTrackDirtyFull` preserves `DirtyRecInv` across ANY two dirty records (certifying
+    `4`-`blk64` register-batched dirty merges AND `K_SPLITS=8` / `4`-lane quad parallel `Row-CSR` reduction). -/
+theorem stickyMergeTrackDirtyFull_preserves_dirtyInv (eBase SL SR : Int) (rL rR : Stage2DirtyRecord)
+    (hL : DirtyRecInv eBase SL rL) (hR : DirtyRecInv eBase SR rR) :
+    DirtyRecInv eBase (SL + SR) (stickyMergeTrackDirtyFull rL rR) := by
   have hComb : ∀ (d1 : Bool) (e1 : Int) (d2 : Bool) (e2 : Int), let c := combineDirtyPair d1 e1 d2 e2; (c.1 = (d1 || d2)) ∧ (d1 = true → e1 ≤ c.2) ∧ (d2 = true → e2 ≤ c.2) ∧ (c.1 = true → (d1 = true → eBase ≤ e1) → (d2 = true → eBase ≤ e2) → eBase ≤ c.2) :=
     fun d1 e1 d2 e2 => by cases d1 <;> cases d2 <;> simp [combineDirtyPair] <;> omega
+  let sd := stepDirtyCore13 rL.st rR.st
+  have hStep : let m := stickyAccI64MergeFull rL.st rR.st; m.acc.natAbs < i64WindowLimit ∧ (m.acc ≠ 0 → eBase ≤ m.exp2) ∧
+      (if sd.1 = false then i64DyadicValAt eBase m = i64DyadicValAt eBase rL.st + i64DyadicValAt eBase rR.st else eBase ≤ sd.2 ∧ (i64DyadicValAt eBase rL.st + i64DyadicValAt eBase rR.st - i64DyadicValAt eBase m).natAbs < 2 ^ (sd.2 - eBase).toNat) := by
+    have hSp := stickyAccI64MergeFull_norm_spec rL.st rR.st hL.1 hR.1
+    by_cases hL0 : rL.st.acc = 0
+    · have hSd0 : sd.1 = false := (by dsimp [sd, stepDirtyCore13]; simp [hL0]); have hCR := canonicalizeCore13_zero_spec rR.st eBase hR.1 hR.2.1
+      rw [stickyAccI64CanonicalizeCore13_eq_full rR.st (Nat.lt_trans hR.1 (by unfold i64WindowLimit; decide))] at hCR; rw [hSd0, (hSp.2.1 hL0).1]; simp only [↓reduceIte]; exact ⟨hCR.1, hCR.2.1, by rw [hCR.2.2.1, show i64DyadicValAt eBase rL.st = 0 by (unfold i64DyadicValAt; simp [hL0]), Int.zero_add]⟩
+    · by_cases hR0 : rR.st.acc = 0
+      · have hSd0 : sd.1 = false := (by dsimp [sd, stepDirtyCore13]; simp [hR0]); have hCL := canonicalizeCore13_zero_spec rL.st eBase hL.1 hL.2.1
+        rw [stickyAccI64CanonicalizeCore13_eq_full rL.st (Nat.lt_trans hL.1 (by unfold i64WindowLimit; decide))] at hCL; rw [hSd0, (hSp.2.2.1 hR0).1]; simp only [↓reduceIte]; exact ⟨hCL.1, hCL.2.1, by rw [hCL.2.2.1, show i64DyadicValAt eBase rR.st = 0 by (unfold i64DyadicValAt; simp [hR0]), Int.add_zero]⟩
+      · rcases hSp.2.2.2 hL0 hR0 with ⟨hEOutEq, hLoEOut, _, hNormSigned, hZiff, _, hResBack, _⟩; have hN := mergeDirectedCore13Norm_eq rL.st rR.st hL.1 hR.1; dsimp only [] at hN
+        let swap := decide (rR.st.exp2 > rL.st.exp2); let hi := if swap then rR.st else rL.st; let lo := if swap then rL.st else rR.st; let d := (hi.exp2 - lo.exp2).toNat; let msbH := natMsb64 hi.acc.natAbs; let head := if msbH < 60 then 60 - msbH else 0
+        let fits := decide (d ≤ head); let shHi := if fits then d else head + 1; let hiF : BitVec 64 := BitVec.ofNat 64 hi.acc.natAbs <<< shHi; let loF : BitVec 64 := if fits then BitVec.ofNat 64 lo.acc.natAbs else u64StickyShr (d - shHi) (BitVec.ofNat 64 lo.acc.natAbs)
+        let absF : BitVec 64 := if decide (hi.acc < 0) == decide (lo.acc < 0) then hiF + loF else if loF.toNat ≤ hiF.toNat then hiF - loF else loF - hiF; let shrOvf := if absF.toNat ≥ 2 ^ 63 then 2 else if absF.toNat ≥ 2 ^ 62 then 1 else 0
+        let s := d - shHi + shrOvf; let Y := hi.acc * ((2 ^ d : Nat) : Int) + lo.acc; let eOut := lo.exp2 + (s : Int); let stN := mergeDirectedCore13Norm rL.st rR.st
+        have hFloorLo : eBase ≤ lo.exp2 := (by dsimp [lo, swap]; split <;> first | exact hL.2.1 hL0 | exact hR.2.1 hR0)
+        have hSdEq : sd = (decide (0 < s) && ((stN.2.2.1.1 &&& 1#32) != 0#32), eOut) := (by dsimp [sd, stepDirtyCore13, stN]; simp only [beq_false_of_ne hL0, beq_false_of_ne hR0, Bool.or_self, Bool.false_eq_true, ↓reduceIte]; rw [hN.2.1, hN.2.2.2.1, hEOutEq])
+        have hValRes : i64DyadicValAt eBase (stickyAccI64MergeFull rL.st rR.st) = stickyShr s Y * ((2 ^ (eOut - eBase).toNat : Nat) : Int) := (by
+          by_cases hZ : stickyShr s Y = 0; (next => unfold i64DyadicValAt; simp only [hZiff.mp hZ, beq_self_eq_true, ↓reduceIte]; rw [hZ, Int.zero_mul]);
+          (next => have hRN : (stickyAccI64MergeFull rL.st rR.st).acc ≠ 0 := fun h => hZ (hZiff.mpr h); have hBk := hResBack hRN; unfold i64DyadicValAt; simp only [beq_false_of_ne hRN, Bool.false_eq_true, ↓reduceIte]; rw [toNat_sub_add_sub _ eOut eBase (Int.le_trans hFloorLo hLoEOut) hBk.1, Nat.pow_add, Int.natCast_mul, ← Int.mul_assoc, hBk.2]))
+        have hValSum : i64DyadicValAt eBase rL.st + i64DyadicValAt eBase rR.st = Y * ((2 ^ (lo.exp2 - eBase).toNat : Nat) : Int) := (by
+          have hLoLeHi : lo.exp2 ≤ hi.exp2 := (by dsimp [hi, lo, swap]; by_cases h : rR.st.exp2 > rL.st.exp2 <;> simp [h] <;> omega)
+          have hPM : ((2 ^ d : Nat) : Int) * ((2 ^ (lo.exp2 - eBase).toNat : Nat) : Int) = ((2 ^ (hi.exp2 - eBase).toNat : Nat) : Int) := (by rw [← Int.natCast_mul, ← Nat.pow_add, show d + (lo.exp2 - eBase).toNat = (hi.exp2 - eBase).toNat by (dsimp [d]; omega)])
+          unfold i64DyadicValAt; simp only [beq_false_of_ne hL0, beq_false_of_ne hR0, Bool.false_eq_true, ↓reduceIte]
+          (by_cases hSw : rR.st.exp2 > rL.st.exp2 <;> dsimp [Y, hi, lo, swap] at hPM ⊢); (next => simp only [decide_eq_true hSw, ↓reduceIte] at hPM ⊢; rw [Int.add_mul, Int.mul_assoc, hPM, Int.add_comm]); (next => simp only [decide_eq_false hSw, Bool.false_eq_true, ↓reduceIte] at hPM ⊢; rw [Int.add_mul, Int.mul_assoc, hPM]))
+        have hSpS : (eOut - eBase).toNat = s + (lo.exp2 - eBase).toNat := (by dsimp [eOut]; omega)
+        refine ⟨hSp.1, fun hRN => Int.le_trans hFloorLo (Int.le_trans hLoEOut (hResBack hRN).1), ?_⟩; rw [hSdEq]; dsimp only []
+        by_cases hD1 : (decide (0 < s) && ((stN.2.2.1.1 &&& 1#32) != 0#32)) = false
+        · simp only [hD1, ↓reduceIte]; rw [hValRes, hValSum, hSpS, Nat.pow_add, Int.natCast_mul, ← Int.mul_assoc]
+          have hCE : stickyShr s Y * ((2 ^ s : Nat) : Int) = Y := by
+            by_cases hs0 : s = 0
+            · rw [hs0]; exact Int.sub_eq_zero.mp ((stickyShr_err_bound 0 Y).1 rfl)
+            · have hsP : 0 < s := (by omega); simp only [decide_eq_true hsP, Bool.true_and, bne_eq_false_iff_eq] at hD1
+              have hEv : (stickyShr s Y).natAbs % 2 = 0 := (by
+                have hNA : (uvec2ToU64 stN.2.2.1).toNat = (stickyShr s Y).natAbs := (by rw [hN.2.2.1, ← hNormSigned, epilogue_natAbs_signMag])
+                have hAnd : (stN.2.2.1.1 &&& 1#32).toNat = stN.2.2.1.1.toNat % 2 := (by rw [BitVec.toNat_and, show (1#32 : BitVec 32).toNat = 2 ^ 1 - 1 by decide, Nat.and_two_pow_sub_one_eq_mod _ 1])
+                rw [← hNA, uvec2ToU64_toNat]; have h032 : stN.2.2.1.1.toNat % 2 = 0 := (by rw [← hAnd, hD1]; rfl); omega)
+              let P1 : Int := ((2 ^ (s + 1) : Nat) : Int); have hDm := Int.ediv_mul_add_emod Y P1
+              by_cases hr0 : Y % P1 = 0
+              · rw [stickyShr_eq_div_two_pow_succ s Y]; simp only [show Y % ((2 ^ (s + 1) : Nat) : Int) = 0 from hr0, beq_self_eq_true, ↓reduceIte, Int.add_zero]; rw [hr0, Int.add_zero] at hDm
+                have hP1Eq : (2 : Int) * ((2 ^ s : Nat) : Int) = P1 := (by change (2 : Int) * ((2 ^ s : Nat) : Int) = ((2 ^ (s + 1) : Nat) : Int); rw [Nat.pow_add 2 s 1, Int.natCast_mul]; omega)
+                rw [Int.mul_right_comm 2 (Y / P1) ((2 ^ s : Nat) : Int), hP1Eq, Int.mul_comm P1 (Y / P1), hDm]
+              · exfalso; have hOdd := int_two_mul_add_one_natAbs_mod_two (Y / P1); rw [stickyShr_eq_div_two_pow_succ s Y, beq_false_of_ne (show Y % ((2 ^ (s + 1) : Nat) : Int) ≠ 0 from hr0)] at hEv; simp only [Bool.false_eq_true, ↓reduceIte] at hEv; rw [hEv] at hOdd; cases hOdd
+          rw [hCE]
+        · have hDT : (decide (0 < s) && ((stN.2.2.1.1 &&& 1#32) != 0#32)) = true := (by cases h : (decide (0 < s) && ((stN.2.2.1.1 &&& 1#32) != 0#32)); (next => exact False.elim (hD1 h)); (next => rfl))
+          simp only [hDT, Bool.true_eq_false, ↓reduceIte]; have hsP : 0 < s := of_decide_eq_true (Bool.and_eq_true_iff.mp hDT).1
+          refine ⟨Int.le_trans hFloorLo hLoEOut, ?_⟩; rw [hValSum, hValRes, hSpS, Nat.pow_add 2 s, Int.natCast_mul, ← Int.mul_assoc, ← Int.sub_mul, Int.natAbs_mul, Int.natAbs_natCast]
+          exact Nat.mul_lt_mul_of_pos_right (by rw [show Y - stickyShr s Y * ((2 ^ s : Nat) : Int) = -(stickyShr s Y * ((2 ^ s : Nat) : Int) - Y) by omega, Int.natAbs_neg]; exact (stickyShr_err_bound s Y).2 hsP) (Nat.two_pow_pos _)
+  unfold DirtyRecInv stickyMergeTrackDirtyFull; dsimp only []
+  let lr := combineDirtyPair rL.hasDirty rL.eDirtyMax rR.hasDirty rR.eDirtyMax; let dm := combineDirtyPair lr.1 lr.2 sd.1 sd.2
+  refine ⟨hStep.1, hStep.2.1, ?_⟩; change (if dm.1 = false then _ else eBase ≤ dm.2 ∧ _ < (1 + rL.mergeCount + rR.mergeCount) * 2 ^ (dm.2 - eBase).toNat)
+  have c1 := hComb rL.hasDirty rL.eDirtyMax rR.hasDirty rR.eDirtyMax; have c2 := hComb lr.1 lr.2 sd.1 sd.2; dsimp only [] at c1 c2
+  by_cases hDmF : dm.1 = false
+  · simp only [hDmF, ↓reduceIte]; have hLrF : lr.1 = false := (by cases h1 : lr.1; (next => rfl); (next => rw [c2.1, h1] at hDmF; cases hDmF)); have hSdF : sd.1 = false := (by cases h1 : sd.1; (next => rfl); (next => rw [c2.1, h1, Bool.or_true] at hDmF; cases hDmF))
+    have hLF : rL.hasDirty = false := (by cases h1 : rL.hasDirty; (next => rfl); (next => rw [c1.1, h1] at hLrF; cases hLrF)); have hRF : rR.hasDirty = false := (by cases h1 : rR.hasDirty; (next => rfl); (next => rw [c1.1, h1, Bool.or_true] at hLrF; cases hLrF))
+    have eL := hL.2.2; rw [hLF] at eL; have eR := hR.2.2; rw [hRF] at eR; have eS := hStep.2.2; rw [hSdF] at eS; simp only [↓reduceIte] at eL eR eS; rw [eS, eL, eR]
+  · have hDmT : dm.1 = true := (by cases h : dm.1; (next => exact False.elim (hDmF h)); (next => rfl)); simp only [hDmT, Bool.true_eq_false, ↓reduceIte]
+    have hLrGe : lr.1 = true → eBase ≤ lr.2 := fun hLrT => c1.2.2.2 hLrT (fun hT => by have e := hL.2.2; rw [hT] at e; exact e.1) (fun hT => by have e := hR.2.2; rw [hT] at e; exact e.1)
+    have hDmGe : eBase ≤ dm.2 := c2.2.2.2 hDmT hLrGe (fun hT => by have e := hStep.2.2; rw [hT] at e; exact e.1); let P := 2 ^ (dm.2 - eBase).toNat
+    have hSubB : ∀ (d : Bool) (e : Int) (m : Nat) (A B : Int), (if d = false then B = A else eBase ≤ e ∧ (A - B).natAbs < m * 2 ^ (e - eBase).toNat) → (d = true → e ≤ dm.2) → (A - B).natAbs + (if d then 1 else 0) ≤ m * P :=
+      fun d e m A B hI hLe => by (cases hd : d <;> rw [hd] at hI <;> simp only [Bool.true_eq_false, ↓reduceIte] at hI ⊢); (next => rw [hI]; simp); (next => have hExpLe : (e - eBase).toNat ≤ (dm.2 - eBase).toNat := (by have := hI.1; have := hLe hd; omega); have := Nat.lt_of_lt_of_le hI.2 (Nat.mul_le_mul_left _ (Nat.pow_le_pow_right (by decide) hExpLe)); dsimp only [P]; omega)
+    have bL := hSubB rL.hasDirty rL.eDirtyMax rL.mergeCount SL (i64DyadicValAt eBase rL.st) hL.2.2 (fun h => Int.le_trans (c1.2.1 h) (c2.2.1 (by rw [c1.1, h]; rfl)))
+    have bR := hSubB rR.hasDirty rR.eDirtyMax rR.mergeCount SR (i64DyadicValAt eBase rR.st) hR.2.2 (fun h => Int.le_trans (c1.2.2.1 h) (c2.2.1 (by rw [c1.1, h, Bool.or_true])))
+    have bS := hSubB sd.1 sd.2 1 (i64DyadicValAt eBase rL.st + i64DyadicValAt eBase rR.st) (i64DyadicValAt eBase (stickyAccI64MergeFull rL.st rR.st)) (by simpa using hStep.2.2) c2.2.2.1
+    have hTri : (SL + SR - i64DyadicValAt eBase (stickyAccI64MergeFull rL.st rR.st)).natAbs ≤ (SL - i64DyadicValAt eBase rL.st).natAbs + (SR - i64DyadicValAt eBase rR.st).natAbs + (i64DyadicValAt eBase rL.st + i64DyadicValAt eBase rR.st - i64DyadicValAt eBase (stickyAccI64MergeFull rL.st rR.st)).natAbs :=
+      (by rw [show SL + SR - i64DyadicValAt eBase (stickyAccI64MergeFull rL.st rR.st) = ((SL - i64DyadicValAt eBase rL.st) + (SR - i64DyadicValAt eBase rR.st)) + (i64DyadicValAt eBase rL.st + i64DyadicValAt eBase rR.st - i64DyadicValAt eBase (stickyAccI64MergeFull rL.st rR.st)) by omega]; exact Nat.le_trans (Int.natAbs_add_le _ _) (Nat.add_le_add_right (Int.natAbs_add_le _ _) _))
+    have hPosD : 1 ≤ (if rL.hasDirty then 1 else 0) + (if rR.hasDirty then 1 else 0) + (if sd.1 then 1 else 0) :=
+      (by rw [c2.1, c1.1] at hDmT; generalize rL.hasDirty = dL at hDmT ⊢; generalize rR.hasDirty = dR at hDmT ⊢; generalize sd.1 = dS at hDmT ⊢; cases dL <;> cases dR <;> cases dS <;> simp at hDmT ⊢)
+    dsimp only [P, dm, lr, sd] at bL bR bS hTri hPosD ⊢; exact ⟨hDmGe, by rw [Nat.add_mul, Nat.add_mul, Nat.one_mul]; omega⟩
+
+private theorem evalTreeTrackDirtyFull_dirty_bound (eBase : Int) (t : StickyI64Tree) (nf : Fin 4) (hValid : I64TreeLeavesValidAt eBase t) :
+    DirtyRecInv eBase (i64TreeDyadicSumAt eBase t) (evalTreeTrackDirtyFull t nf) := by
   induction t with
   | leaf a e =>
     rcases hValid with ⟨hALt, hGe⟩; have hC := canonicalizeCore13_zero_spec ⟨a, e⟩ eBase hALt hGe; rw [stickyAccI64CanonicalizeCore13_eq_full ⟨a, e⟩ (Nat.lt_trans hALt (by unfold i64WindowLimit; decide))] at hC
-    unfold evalTreeTrackDirtyFull i64TreeDyadicSumAt; dsimp only [↓reduceIte]; exact ⟨hC.1, hC.2.1, hC.2.2.1⟩
-  | node l r ihl ihr =>
-    rcases hValid with ⟨hVl, hVr⟩; have hL := ihl hVl; have hR := ihr hVr; dsimp only [] at hL hR; let rL := evalTreeTrackDirtyFull l nf; let rR := evalTreeTrackDirtyFull r nf; let sd := stepDirtyCore13 rL.st rR.st
-    have hStep : let m := stickyAccI64MergeFull rL.st rR.st; m.acc.natAbs < i64WindowLimit ∧ (m.acc ≠ 0 → eBase ≤ m.exp2) ∧
-        (if sd.1 = false then i64DyadicValAt eBase m = i64DyadicValAt eBase rL.st + i64DyadicValAt eBase rR.st else eBase ≤ sd.2 ∧ (i64DyadicValAt eBase rL.st + i64DyadicValAt eBase rR.st - i64DyadicValAt eBase m).natAbs < 2 ^ (sd.2 - eBase).toNat) := by
-      have hSp := stickyAccI64MergeFull_norm_spec rL.st rR.st hL.1 hR.1
-      by_cases hL0 : rL.st.acc = 0
-      · have hSd0 : sd.1 = false := (by dsimp [sd, stepDirtyCore13]; simp [hL0]); have hCR := canonicalizeCore13_zero_spec rR.st eBase hR.1 hR.2.1
-        rw [stickyAccI64CanonicalizeCore13_eq_full rR.st (Nat.lt_trans hR.1 (by unfold i64WindowLimit; decide))] at hCR; rw [hSd0, (hSp.2.1 hL0).1]; simp only [↓reduceIte]; exact ⟨hCR.1, hCR.2.1, by rw [hCR.2.2.1, show i64DyadicValAt eBase rL.st = 0 by (unfold i64DyadicValAt; simp [hL0]), Int.zero_add]⟩
-      · by_cases hR0 : rR.st.acc = 0
-        · have hSd0 : sd.1 = false := (by dsimp [sd, stepDirtyCore13]; simp [hR0]); have hCL := canonicalizeCore13_zero_spec rL.st eBase hL.1 hL.2.1
-          rw [stickyAccI64CanonicalizeCore13_eq_full rL.st (Nat.lt_trans hL.1 (by unfold i64WindowLimit; decide))] at hCL; rw [hSd0, (hSp.2.2.1 hR0).1]; simp only [↓reduceIte]; exact ⟨hCL.1, hCL.2.1, by rw [hCL.2.2.1, show i64DyadicValAt eBase rR.st = 0 by (unfold i64DyadicValAt; simp [hR0]), Int.add_zero]⟩
-        · rcases hSp.2.2.2 hL0 hR0 with ⟨hEOutEq, hLoEOut, _, hNormSigned, hZiff, _, hResBack, _⟩; have hN := mergeDirectedCore13Norm_eq rL.st rR.st hL.1 hR.1; dsimp only [] at hN
-          let swap := decide (rR.st.exp2 > rL.st.exp2); let hi := if swap then rR.st else rL.st; let lo := if swap then rL.st else rR.st; let d := (hi.exp2 - lo.exp2).toNat; let msbH := natMsb64 hi.acc.natAbs; let head := if msbH < 60 then 60 - msbH else 0
-          let fits := decide (d ≤ head); let shHi := if fits then d else head + 1; let hiF : BitVec 64 := BitVec.ofNat 64 hi.acc.natAbs <<< shHi; let loF : BitVec 64 := if fits then BitVec.ofNat 64 lo.acc.natAbs else u64StickyShr (d - shHi) (BitVec.ofNat 64 lo.acc.natAbs)
-          let absF : BitVec 64 := if decide (hi.acc < 0) == decide (lo.acc < 0) then hiF + loF else if loF.toNat ≤ hiF.toNat then hiF - loF else loF - hiF; let shrOvf := if absF.toNat ≥ 2 ^ 63 then 2 else if absF.toNat ≥ 2 ^ 62 then 1 else 0
-          let s := d - shHi + shrOvf; let Y := hi.acc * ((2 ^ d : Nat) : Int) + lo.acc; let eOut := lo.exp2 + (s : Int); let stN := mergeDirectedCore13Norm rL.st rR.st
-          have hFloorLo : eBase ≤ lo.exp2 := (by dsimp [lo, swap]; split <;> first | exact hL.2.1 hL0 | exact hR.2.1 hR0)
-          have hSdEq : sd = (decide (0 < s) && ((stN.2.2.1.1 &&& 1#32) != 0#32), eOut) := (by dsimp [sd, stepDirtyCore13, stN]; simp only [beq_false_of_ne hL0, beq_false_of_ne hR0, Bool.or_self, Bool.false_eq_true, ↓reduceIte]; rw [hN.2.1, hN.2.2.2.1, hEOutEq])
-          have hValRes : i64DyadicValAt eBase (stickyAccI64MergeFull rL.st rR.st) = stickyShr s Y * ((2 ^ (eOut - eBase).toNat : Nat) : Int) := (by
-            by_cases hZ : stickyShr s Y = 0; (next => unfold i64DyadicValAt; simp only [hZiff.mp hZ, beq_self_eq_true, ↓reduceIte]; rw [hZ, Int.zero_mul]);
-            (next => have hRN : (stickyAccI64MergeFull rL.st rR.st).acc ≠ 0 := fun h => hZ (hZiff.mpr h); have hBk := hResBack hRN; unfold i64DyadicValAt; simp only [beq_false_of_ne hRN, Bool.false_eq_true, ↓reduceIte]; rw [toNat_sub_add_sub _ eOut eBase (Int.le_trans hFloorLo hLoEOut) hBk.1, Nat.pow_add, Int.natCast_mul, ← Int.mul_assoc, hBk.2]))
-          have hValSum : i64DyadicValAt eBase rL.st + i64DyadicValAt eBase rR.st = Y * ((2 ^ (lo.exp2 - eBase).toNat : Nat) : Int) := (by
-            have hLoLeHi : lo.exp2 ≤ hi.exp2 := (by dsimp [hi, lo, swap]; by_cases h : rR.st.exp2 > rL.st.exp2 <;> simp [h] <;> omega)
-            have hPM : ((2 ^ d : Nat) : Int) * ((2 ^ (lo.exp2 - eBase).toNat : Nat) : Int) = ((2 ^ (hi.exp2 - eBase).toNat : Nat) : Int) := (by rw [← Int.natCast_mul, ← Nat.pow_add, show d + (lo.exp2 - eBase).toNat = (hi.exp2 - eBase).toNat by (dsimp [d]; omega)])
-            unfold i64DyadicValAt; simp only [beq_false_of_ne hL0, beq_false_of_ne hR0, Bool.false_eq_true, ↓reduceIte]
-            (by_cases hSw : rR.st.exp2 > rL.st.exp2 <;> dsimp [Y, hi, lo, swap] at hPM ⊢); (next => simp only [decide_eq_true hSw, ↓reduceIte] at hPM ⊢; rw [Int.add_mul, Int.mul_assoc, hPM, Int.add_comm]); (next => simp only [decide_eq_false hSw, Bool.false_eq_true, ↓reduceIte] at hPM ⊢; rw [Int.add_mul, Int.mul_assoc, hPM]))
-          have hSpS : (eOut - eBase).toNat = s + (lo.exp2 - eBase).toNat := (by dsimp [eOut]; omega)
-          refine ⟨hSp.1, fun hRN => Int.le_trans hFloorLo (Int.le_trans hLoEOut (hResBack hRN).1), ?_⟩; rw [hSdEq]; dsimp only []
-          by_cases hD1 : (decide (0 < s) && ((stN.2.2.1.1 &&& 1#32) != 0#32)) = false
-          · simp only [hD1, ↓reduceIte]; rw [hValRes, hValSum, hSpS, Nat.pow_add, Int.natCast_mul, ← Int.mul_assoc]
-            have hCE : stickyShr s Y * ((2 ^ s : Nat) : Int) = Y := by
-              by_cases hs0 : s = 0
-              · rw [hs0]; exact Int.sub_eq_zero.mp ((stickyShr_err_bound 0 Y).1 rfl)
-              · have hsP : 0 < s := (by omega); simp only [decide_eq_true hsP, Bool.true_and, bne_eq_false_iff_eq] at hD1
-                have hEv : (stickyShr s Y).natAbs % 2 = 0 := (by
-                  have hNA : (uvec2ToU64 stN.2.2.1).toNat = (stickyShr s Y).natAbs := (by rw [hN.2.2.1, ← hNormSigned, epilogue_natAbs_signMag])
-                  have hAnd : (stN.2.2.1.1 &&& 1#32).toNat = stN.2.2.1.1.toNat % 2 := (by rw [BitVec.toNat_and, show (1#32 : BitVec 32).toNat = 2 ^ 1 - 1 by decide, Nat.and_two_pow_sub_one_eq_mod _ 1])
-                  rw [← hNA, uvec2ToU64_toNat]; have h032 : stN.2.2.1.1.toNat % 2 = 0 := (by rw [← hAnd, hD1]; rfl); omega)
-                let P1 : Int := ((2 ^ (s + 1) : Nat) : Int); have hDm := Int.ediv_mul_add_emod Y P1
-                by_cases hr0 : Y % P1 = 0
-                · rw [stickyShr_eq_div_two_pow_succ s Y]; simp only [show Y % ((2 ^ (s + 1) : Nat) : Int) = 0 from hr0, beq_self_eq_true, ↓reduceIte, Int.add_zero]; rw [hr0, Int.add_zero] at hDm
-                  have hP1Eq : (2 : Int) * ((2 ^ s : Nat) : Int) = P1 := (by change (2 : Int) * ((2 ^ s : Nat) : Int) = ((2 ^ (s + 1) : Nat) : Int); rw [Nat.pow_add 2 s 1, Int.natCast_mul]; omega)
-                  rw [Int.mul_right_comm 2 (Y / P1) ((2 ^ s : Nat) : Int), hP1Eq, Int.mul_comm P1 (Y / P1), hDm]
-                · exfalso; have hOdd := int_two_mul_add_one_natAbs_mod_two (Y / P1); rw [stickyShr_eq_div_two_pow_succ s Y, beq_false_of_ne (show Y % ((2 ^ (s + 1) : Nat) : Int) ≠ 0 from hr0)] at hEv; simp only [Bool.false_eq_true, ↓reduceIte] at hEv; rw [hEv] at hOdd; cases hOdd
-            rw [hCE]
-          · have hDT : (decide (0 < s) && ((stN.2.2.1.1 &&& 1#32) != 0#32)) = true := (by cases h : (decide (0 < s) && ((stN.2.2.1.1 &&& 1#32) != 0#32)); (next => exact False.elim (hD1 h)); (next => rfl))
-            simp only [hDT, Bool.true_eq_false, ↓reduceIte]; have hsP : 0 < s := of_decide_eq_true (Bool.and_eq_true_iff.mp hDT).1
-            refine ⟨Int.le_trans hFloorLo hLoEOut, ?_⟩; rw [hValSum, hValRes, hSpS, Nat.pow_add 2 s, Int.natCast_mul, ← Int.mul_assoc, ← Int.sub_mul, Int.natAbs_mul, Int.natAbs_natCast]
-            exact Nat.mul_lt_mul_of_pos_right (by rw [show Y - stickyShr s Y * ((2 ^ s : Nat) : Int) = -(stickyShr s Y * ((2 ^ s : Nat) : Int) - Y) by omega, Int.natAbs_neg]; exact (stickyShr_err_bound s Y).2 hsP) (Nat.two_pow_pos _)
-    dsimp only [evalTreeTrackDirtyFull, stickyMergeTrackDirtyFull, i64TreeDyadicSumAt]; let lr := combineDirtyPair rL.hasDirty rL.eDirtyMax rR.hasDirty rR.eDirtyMax; let dm := combineDirtyPair lr.1 lr.2 sd.1 sd.2
-    refine ⟨hStep.1, hStep.2.1, ?_⟩; change (if dm.1 = false then _ else eBase ≤ dm.2 ∧ _ < (1 + rL.mergeCount + rR.mergeCount) * 2 ^ (dm.2 - eBase).toNat)
-    have c1 := hComb rL.hasDirty rL.eDirtyMax rR.hasDirty rR.eDirtyMax; have c2 := hComb lr.1 lr.2 sd.1 sd.2; dsimp only [] at c1 c2
-    by_cases hDmF : dm.1 = false
-    · simp only [hDmF, ↓reduceIte]; have hLrF : lr.1 = false := (by cases h1 : lr.1; (next => rfl); (next => rw [c2.1, h1] at hDmF; cases hDmF)); have hSdF : sd.1 = false := (by cases h1 : sd.1; (next => rfl); (next => rw [c2.1, h1, Bool.or_true] at hDmF; cases hDmF))
-      have hLF : rL.hasDirty = false := (by cases h1 : rL.hasDirty; (next => rfl); (next => rw [c1.1, h1] at hLrF; cases hLrF)); have hRF : rR.hasDirty = false := (by cases h1 : rR.hasDirty; (next => rfl); (next => rw [c1.1, h1, Bool.or_true] at hLrF; cases hLrF))
-      have eL := hL.2.2; rw [hLF] at eL; have eR := hR.2.2; rw [hRF] at eR; have eS := hStep.2.2; rw [hSdF] at eS; simp only [↓reduceIte] at eL eR eS; rw [eS, eL, eR]
-    · have hDmT : dm.1 = true := (by cases h : dm.1; (next => exact False.elim (hDmF h)); (next => rfl)); simp only [hDmT, Bool.true_eq_false, ↓reduceIte]
-      have hLrGe : lr.1 = true → eBase ≤ lr.2 := fun hLrT => c1.2.2.2 hLrT (fun hT => by have e := hL.2.2; rw [hT] at e; exact e.1) (fun hT => by have e := hR.2.2; rw [hT] at e; exact e.1)
-      have hDmGe : eBase ≤ dm.2 := c2.2.2.2 hDmT hLrGe (fun hT => by have e := hStep.2.2; rw [hT] at e; exact e.1); let P := 2 ^ (dm.2 - eBase).toNat
-      have hSubB : ∀ (d : Bool) (e : Int) (m : Nat) (A B : Int), (if d = false then B = A else eBase ≤ e ∧ (A - B).natAbs < m * 2 ^ (e - eBase).toNat) → (d = true → e ≤ dm.2) → (A - B).natAbs + (if d then 1 else 0) ≤ m * P :=
-        fun d e m A B hI hLe => by (cases hd : d <;> rw [hd] at hI <;> simp only [Bool.true_eq_false, ↓reduceIte] at hI ⊢); (next => rw [hI]; simp); (next => have hExpLe : (e - eBase).toNat ≤ (dm.2 - eBase).toNat := (by have := hI.1; have := hLe hd; omega); have := Nat.lt_of_lt_of_le hI.2 (Nat.mul_le_mul_left _ (Nat.pow_le_pow_right (by decide) hExpLe)); dsimp only [P]; omega)
-      have bL := hSubB rL.hasDirty rL.eDirtyMax rL.mergeCount (i64TreeDyadicSumAt eBase l) (i64DyadicValAt eBase rL.st) hL.2.2 (fun h => Int.le_trans (c1.2.1 h) (c2.2.1 (by rw [c1.1, h]; rfl)))
-      have bR := hSubB rR.hasDirty rR.eDirtyMax rR.mergeCount (i64TreeDyadicSumAt eBase r) (i64DyadicValAt eBase rR.st) hR.2.2 (fun h => Int.le_trans (c1.2.2.1 h) (c2.2.1 (by rw [c1.1, h, Bool.or_true])))
-      have bS := hSubB sd.1 sd.2 1 (i64DyadicValAt eBase rL.st + i64DyadicValAt eBase rR.st) (i64DyadicValAt eBase (stickyAccI64MergeFull rL.st rR.st)) (by simpa using hStep.2.2) c2.2.2.1
-      have hTri : (i64TreeDyadicSumAt eBase l + i64TreeDyadicSumAt eBase r - i64DyadicValAt eBase (stickyAccI64MergeFull rL.st rR.st)).natAbs ≤ (i64TreeDyadicSumAt eBase l - i64DyadicValAt eBase rL.st).natAbs + (i64TreeDyadicSumAt eBase r - i64DyadicValAt eBase rR.st).natAbs + (i64DyadicValAt eBase rL.st + i64DyadicValAt eBase rR.st - i64DyadicValAt eBase (stickyAccI64MergeFull rL.st rR.st)).natAbs :=
-        (by rw [show i64TreeDyadicSumAt eBase l + i64TreeDyadicSumAt eBase r - i64DyadicValAt eBase (stickyAccI64MergeFull rL.st rR.st) = ((i64TreeDyadicSumAt eBase l - i64DyadicValAt eBase rL.st) + (i64TreeDyadicSumAt eBase r - i64DyadicValAt eBase rR.st)) + (i64DyadicValAt eBase rL.st + i64DyadicValAt eBase rR.st - i64DyadicValAt eBase (stickyAccI64MergeFull rL.st rR.st)) by omega]; exact Nat.le_trans (Int.natAbs_add_le _ _) (Nat.add_le_add_right (Int.natAbs_add_le _ _) _))
-      have hPosD : 1 ≤ (if rL.hasDirty then 1 else 0) + (if rR.hasDirty then 1 else 0) + (if sd.1 then 1 else 0) :=
-        (by rw [c2.1, c1.1] at hDmT; generalize rL.hasDirty = dL at hDmT ⊢; generalize rR.hasDirty = dR at hDmT ⊢; generalize sd.1 = dS at hDmT ⊢; cases dL <;> cases dR <;> cases dS <;> simp at hDmT ⊢)
-      dsimp only [P, rL, rR, dm, lr, sd] at bL bR bS hTri hPosD ⊢; exact ⟨hDmGe, by rw [Nat.add_mul, Nat.add_mul, Nat.one_mul]; omega⟩
+    unfold DirtyRecInv evalTreeTrackDirtyFull i64TreeDyadicSumAt; dsimp only [↓reduceIte]; exact ⟨hC.1, hC.2.1, hC.2.2.1⟩
+  | node l r ihl ihr => exact stickyMergeTrackDirtyFull_preserves_dirtyInv eBase _ _ _ _ (ihl hValid.1) (ihr hValid.2)
 
 /-- Pure `32`-bit (`epilogue_d2p_csr_rne.comp`) Voronoi Dirty-Sticky `1`-Pass Exactness Gate (`0` `64`-bit `/` or `%`, `0` `shaderInt64`). -/
 def voronoiDirtyGateCore13 (rec : Stage2DirtyRecord) : Bool :=
@@ -9616,32 +9664,46 @@ private theorem voronoiRadHi32_mul_le (q rem22 lo32 : Nat) (hLo : lo32 < 2 ^ 32)
   · by_cases h256 : q + 1 = 256; (next => simp only [beq_iff_eq.mpr h256, ↓reduceIte]; omega); (next => simp only [beq_false_of_ne h256, Bool.false_eq_true, ↓reduceIte]; omega)
   · by_cases h128 : q = 128; (next => simp only [beq_iff_eq.mpr h128, ↓reduceIte]; omega); (next => simp only [beq_false_of_ne h128, Bool.false_eq_true, ↓reduceIte]; omega)
 
-theorem voronoiDirtyGateCore13_sound (eFloor0 : Int) (mode : VulkanStorage) (t : StickyI64Tree) (nf : Fin 4)
-    (hValid : I64TreeLeavesValidAt eFloor0 t) (hGate : voronoiDirtyGateCore13 (evalTreeTrackDirtyByStorage mode t nf) = true) :
-    let rec16 := evalTreeTrackDirtyByStorage mode t nf; stickyAccI64ToBf16RneCore13 rec16.st = dyadicToBf16RneExact (i64TreeDyadicSumAt eFloor0 t) eFloor0 ∧ stickyAccI64ToBf16Rne64 rec16.st = dyadicToBf16RneExact (i64TreeDyadicSumAt eFloor0 t) eFloor0 := by
-  have hModeEq : evalTreeTrackDirtyByStorage mode t nf = evalTreeTrackDirtyFull t nf := (by cases mode; (next => rfl); (next => exact evalTreeTrackDirtyCore13_eq_full t nf (i64TreeLeavesValidAt_window eFloor0 t hValid)))
-  dsimp only []; rw [hModeEq] at hGate ⊢; let rec16 := evalTreeTrackDirtyFull t nf; have hBnd0 := evalTreeTrackDirtyFull_dirty_bound eFloor0 t nf hValid; dsimp only [] at hBnd0; have hLt64 : rec16.st.acc.natAbs < 2 ^ 64 := Nat.lt_trans hBnd0.1 (by unfold i64WindowLimit; decide)
-  suffices hMain : dyadicToBf16RneExact rec16.st.acc rec16.st.exp2 = dyadicToBf16RneExact (i64TreeDyadicSumAt eFloor0 t) eFloor0 by rw [stickyAccI64ToBf16RneCore13_eq_64 rec16.st hLt64, stickyAccI64ToBf16Rne64_eq_exact rec16.st hLt64, hMain]; exact ⟨rfl, rfl⟩
-  cases hD : rec16.hasDirty
-  · have hValEq := hBnd0.2.2; rw [hD] at hValEq; simp only [↓reduceIte] at hValEq; rw [← hValEq]; unfold i64DyadicValAt
-    by_cases h0 : rec16.st.acc = 0; (next => rw [show (evalTreeTrackDirtyFull t nf).st.acc = 0 from h0]; rfl); (next => have hGe := hBnd0.2.1 h0; have h0' : (evalTreeTrackDirtyFull t nf).st.acc ≠ 0 := h0; simp only [beq_false_of_ne h0', Bool.false_eq_true, ↓reduceIte]; have hT := dyadicToBf16RneExact_mul_two_pow rec16.st.acc rec16.st.exp2 (rec16.st.exp2 - eFloor0).toNat; rw [show rec16.st.exp2 - ((rec16.st.exp2 - eFloor0).toNat : Int) = eFloor0 by (dsimp only [rec16]; omega)] at hT; exact hT.symm)
-  · unfold voronoiDirtyGateCore13 at hGate; dsimp only [rec16] at hD hGate; rw [hD] at hGate; simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte] at hGate; let mag := rec16.st.acc.natAbs; let uv := natToUVec2 mag
-    by_cases hZOrMc : (uvec2IsZero uv || decide (rec16.mergeCount ≥ 2 ^ 29)) = true
+/-- Generalized Voronoi gate soundness for ANY `Stage2DirtyRecord` satisfying `DirtyRecInv`
+    (does NOT require `r.st.acc` oddness or a fixed binary tree — certifies single-pass fused
+    Stage-2+3, `4`-`blk64` register batching, `K_SPLITS=8` quad-parallel `Row-CSR`, and `d2pFastMergeRaw`). -/
+theorem voronoiDirtyGateCore13_sound_of_dirtyInv (eFloor0 S : Int) (r : Stage2DirtyRecord)
+    (hInv : DirtyRecInv eFloor0 S r) (hGate : voronoiDirtyGateCore13 r = true) :
+    stickyAccI64ToBf16RneCore13 r.st = dyadicToBf16RneExact S eFloor0 ∧
+    stickyAccI64ToBf16Rne64 r.st = dyadicToBf16RneExact S eFloor0 := by
+  have hLt64 : r.st.acc.natAbs < 2 ^ 64 := Nat.lt_trans hInv.1 (by unfold i64WindowLimit; decide)
+  suffices hMain : dyadicToBf16RneExact r.st.acc r.st.exp2 = dyadicToBf16RneExact S eFloor0 by
+    rw [stickyAccI64ToBf16RneCore13_eq_64 r.st hLt64, stickyAccI64ToBf16Rne64_eq_exact r.st hLt64, hMain]; exact ⟨rfl, rfl⟩
+  cases hD : r.hasDirty
+  · have hValEq := hInv.2.2; rw [hD] at hValEq; simp only [↓reduceIte] at hValEq; rw [← hValEq]; unfold i64DyadicValAt
+    by_cases h0 : r.st.acc = 0
+    · rw [h0]; rfl
+    · have hGe := hInv.2.1 h0; simp only [beq_false_of_ne h0, Bool.false_eq_true, ↓reduceIte]
+      have hT := dyadicToBf16RneExact_mul_two_pow r.st.acc r.st.exp2 (r.st.exp2 - eFloor0).toNat
+      rw [show r.st.exp2 - ((r.st.exp2 - eFloor0).toNat : Int) = eFloor0 by omega] at hT; exact hT.symm
+  · unfold voronoiDirtyGateCore13 at hGate; rw [hD] at hGate; simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte] at hGate
+    let mag := r.st.acc.natAbs; let uv := natToUVec2 mag
+    by_cases hZOrMc : (uvec2IsZero uv || decide (r.mergeCount ≥ 2 ^ 29)) = true
     · rw [hZOrMc] at hGate; simp at hGate
     · rw [Bool.eq_false_iff.mpr hZOrMc] at hGate; simp only [Bool.false_eq_true, ↓reduceIte] at hGate
-      have hUvNe : uvec2IsZero uv = false := (by cases h : uvec2IsZero uv; (next => rfl); (next => exfalso; apply hZOrMc; simp [h])); have hMcLt : rec16.mergeCount < 2 ^ 29 := (by by_cases h : rec16.mergeCount ≥ 2 ^ 29; (next => exfalso; apply hZOrMc; simp [h]); (next => omega))
-      have hAccNe : rec16.st.acc ≠ 0 := fun h0 => (by have : uvec2IsZero uv = true := (by dsimp [uv, mag]; rw [h0]; rfl); rw [this] at hUvNe; cases hUvNe); have hMagPos : 0 < mag := Int.natAbs_pos.mpr hAccNe; have hMagLt62 : mag < 2 ^ 62 := hBnd0.1; let msb := uvec2Msb uv
+      have hUvNe : uvec2IsZero uv = false := (by cases h : uvec2IsZero uv; (next => rfl); (next => exfalso; apply hZOrMc; simp [h]))
+      have hMcLt : r.mergeCount < 2 ^ 29 := (by by_cases h : r.mergeCount ≥ 2 ^ 29; (next => exfalso; apply hZOrMc; simp [h]); (next => omega))
+      have hAccNe : r.st.acc ≠ 0 := fun h0 => (by have : uvec2IsZero uv = true := (by dsimp [uv, mag]; rw [h0]; rfl); rw [this] at hUvNe; cases hUvNe)
+      have hMagPos : 0 < mag := Int.natAbs_pos.mpr hAccNe; have hMagLt62 : mag < 2 ^ 62 := hInv.1; let msb := uvec2Msb uv
       have hMsbLog : msb = Nat.log2 mag := (by dsimp [msb, uv]; rw [uvec2Msb_eq_natMsb64 mag hLt64]; exact natMsb64_eq_log2 mag hMagPos hLt64)
       have hMsbLe : msb ≤ 61 := Classical.byContradiction fun hGt => (by have : 2 ^ 62 ≤ mag := Nat.le_trans (Nat.pow_le_pow_right (by decide) (by omega : 62 ≤ msb)) (by rw [hMsbLog]; exact Nat.log2_self_le (by omega)); omega)
-      let mag61U := uvec2Shl (61 - msb) uv; let e61 : Int := rec16.st.exp2 - ((61 - msb : Nat) : Int); let eBiased : Int := e61 + 61 + 127
-      have hHiM : mag < 2 ^ (msb + 1) := (by rw [hMsbLog]; exact Nat.lt_log2_self); have hP62 : mag * 2 ^ (61 - msb) < 2 ^ 62 := (by have h1 := Nat.mul_lt_mul_of_pos_right hHiM (Nat.two_pow_pos (61 - msb)); rw [← Nat.pow_add, show msb + 1 + (61 - msb) = 62 by omega] at h1; exact h1)
+      let mag61U := uvec2Shl (61 - msb) uv; let e61 : Int := r.st.exp2 - ((61 - msb : Nat) : Int); let eBiased : Int := e61 + 61 + 127
+      have hHiM : mag < 2 ^ (msb + 1) := (by rw [hMsbLog]; exact Nat.lt_log2_self)
+      have hP62 : mag * 2 ^ (61 - msb) < 2 ^ 62 := (by have h1 := Nat.mul_lt_mul_of_pos_right hHiM (Nat.two_pow_pos (61 - msb)); rw [← Nat.pow_add, show msb + 1 + (61 - msb) = 62 by omega] at h1; exact h1)
       have hMag61Nat : uvec2ToNat mag61U = mag * 2 ^ (61 - msb) := (by unfold uvec2ToNat; rw [← uvec2ToU64_toNat, uvec2Shl_eq_u64, natToUVec2_eq_u64, BitVec.toNat_shiftLeft, BitVec.toNat_ofNat, Nat.mod_eq_of_lt hLt64, Nat.shiftLeft_eq]; exact Nat.mod_eq_of_lt (Nat.lt_trans hP62 (by decide)))
-      have hMag61Lo : 2 ^ 61 ≤ uvec2ToNat mag61U := (by rw [hMag61Nat, show (2 ^ 61 : Nat) = 2 ^ msb * 2 ^ (61 - msb) by (rw [← Nat.pow_add]; congr 1; omega)]; exact Nat.mul_le_mul_right _ (by rw [hMsbLog]; exact Nat.log2_self_le (by omega))); have hMag61Hi : uvec2ToNat mag61U < 2 ^ 62 := (by rw [hMag61Nat]; exact hP62)
-      by_cases hBadE : (decide (rec16.eDirtyMax > e61 + 30) || decide (eBiased < 1) || decide (eBiased > 254)) = true
-      · change (if (decide (rec16.eDirtyMax > e61 + 30) || decide (eBiased < 1) || decide (eBiased > 254)) then _ else _) = true at hGate; rw [hBadE] at hGate; simp at hGate
-      · change (if (decide (rec16.eDirtyMax > e61 + 30) || decide (eBiased < 1) || decide (eBiased > 254)) then _ else _) = true at hGate; rw [Bool.eq_false_iff.mpr hBadE] at hGate; simp only [Bool.false_eq_true, ↓reduceIte] at hGate
-        have hEDLe30 : rec16.eDirtyMax ≤ e61 + 30 := (by by_cases h : rec16.eDirtyMax > e61 + 30; (next => exfalso; apply hBadE; simp [h]); (next => omega))
-        have hEB1 : 1 ≤ eBiased := (by by_cases h : eBiased < 1; (next => exfalso; apply hBadE; simp [h]); (next => omega)); have hEB254 : eBiased ≤ 254 := (by by_cases h : eBiased > 254; (next => exfalso; apply hBadE; simp [h]); (next => omega))
+      have hMag61Lo : 2 ^ 61 ≤ uvec2ToNat mag61U := (by rw [hMag61Nat, show (2 ^ 61 : Nat) = 2 ^ msb * 2 ^ (61 - msb) by (rw [← Nat.pow_add]; congr 1; omega)]; exact Nat.mul_le_mul_right _ (by rw [hMsbLog]; exact Nat.log2_self_le (by omega)))
+      have hMag61Hi : uvec2ToNat mag61U < 2 ^ 62 := (by rw [hMag61Nat]; exact hP62)
+      by_cases hBadE : (decide (r.eDirtyMax > e61 + 30) || decide (eBiased < 1) || decide (eBiased > 254)) = true
+      · change (if (decide (r.eDirtyMax > e61 + 30) || decide (eBiased < 1) || decide (eBiased > 254)) then _ else _) = true at hGate; rw [hBadE] at hGate; simp at hGate
+      · change (if (decide (r.eDirtyMax > e61 + 30) || decide (eBiased < 1) || decide (eBiased > 254)) then _ else _) = true at hGate; rw [Bool.eq_false_iff.mpr hBadE] at hGate; simp only [Bool.false_eq_true, ↓reduceIte] at hGate
+        have hEDLe30 : r.eDirtyMax ≤ e61 + 30 := (by by_cases h : r.eDirtyMax > e61 + 30; (next => exfalso; apply hBadE; simp [h]); (next => omega))
+        have hEB1 : 1 ≤ eBiased := (by by_cases h : eBiased < 1; (next => exfalso; apply hBadE; simp [h]); (next => omega))
+        have hEB254 : eBiased ≤ 254 := (by by_cases h : eBiased > 254; (next => exfalso; apply hBadE; simp [h]); (next => omega))
         let q : Nat := (mag61U.2 >>> 22).toNat; let rem22 : Nat := (mag61U.2 &&& 4194303#32).toNat
         have hShQ : q = mag61U.2.toNat / 2 ^ 22 := (by change mag61U.2.toNat >>> 22 = mag61U.2.toNat / 2 ^ 22; exact Nat.shiftRight_eq_div_pow _ _)
         have hAnR : rem22 = mag61U.2.toNat % 2 ^ 22 := (by change mag61U.2.toNat &&& (2 ^ 22 - 1) = mag61U.2.toNat % 2 ^ 22; exact Nat.and_two_pow_sub_one_eq_mod _ 22)
@@ -9657,8 +9719,8 @@ theorem voronoiDirtyGateCore13_sound (eFloor0 : Int) (mode : VulkanStorage) (t :
           · change (if decide (eBiased = 254 ∧ qOut ≥ 256) then _ else _) = true at hGate; rw [hOv254] at hGate; simp at hGate
           · change (if decide (eBiased = 254 ∧ qOut ≥ 256) then _ else _) = true at hGate; rw [Bool.eq_false_iff.mpr hOv254] at hGate; simp only [Bool.false_eq_true, ↓reduceIte] at hGate
             have hEBHi : eBiased ≤ 253 ∨ (eBiased = 254 ∧ qOut < 256) := (by by_cases h254 : eBiased = 254; (next => right; exact ⟨h254, by by_cases hQ256 : qOut ≥ 256; (next => exact False.elim (hOv254 (decide_eq_true ⟨h254, hQ256⟩))); (next => omega)⟩); (next => left; omega))
-            have hV61Abs0 : (rec16.st.acc * ((2 ^ (61 - msb) : Nat) : Int)).natAbs = uvec2ToNat mag61U := (by change (rec16.st.acc * Nat.cast (2 ^ (61 - msb))).natAbs = uvec2ToNat mag61U; rw [Int.natAbs_mul, Int.natAbs_natCast, hMag61Nat])
-            generalize hV61Def : rec16.st.acc * ((2 ^ (61 - msb) : Nat) : Int) = V61
+            have hV61Abs0 : (r.st.acc * ((2 ^ (61 - msb) : Nat) : Int)).natAbs = uvec2ToNat mag61U := (by change (r.st.acc * Nat.cast (2 ^ (61 - msb))).natAbs = uvec2ToNat mag61U; rw [Int.natAbs_mul, Int.natAbs_natCast, hMag61Nat])
+            generalize hV61Def : r.st.acc * ((2 ^ (61 - msb) : Nat) : Int) = V61
             have hV61Abs : V61.natAbs = uvec2ToNat mag61U := (by rw [← hV61Def]; exact hV61Abs0)
             have hLog61 : Nat.log2 V61.natAbs = 61 := (by rw [hV61Abs]; have c1 := (Nat.le_log2 (by omega)).mpr hMag61Lo; have c2 := (Nat.log2_lt (by omega)).mpr hMag61Hi; omega)
             have hQOutEq : qOut = (if V61.natAbs % 2 ^ 54 > 2 ^ 53 then V61.natAbs / 2 ^ 54 + 1 else V61.natAbs / 2 ^ 54) :=
@@ -9671,20 +9733,29 @@ theorem voronoiDirtyGateCore13_sound (eFloor0 : Int) (mode : VulkanStorage) (t :
               by_cases hG : rem22 > 2097152
               · simp only [decide_eq_true hG, hGtIff.mpr hG, beq_false_of_ne (by omega : q + 1 ≠ 128), Bool.false_eq_true, ↓reduceIte]; rw [hMag61Decomp]; exact (voronoiRadHi32_mul_le q rem22 mag61U.1.toNat h1Lt hRem22Lt hQRange).1 hG
               · simp only [decide_eq_false hG, show ¬(uvec2ToNat mag61U % 2 ^ 54 > 2 ^ 53) from fun h => hG (hGtIff.mp h), beq_false_of_ne (by omega : q ≠ 256), Bool.false_eq_true, ↓reduceIte]; rw [hMag61Decomp]; exact (voronoiRadHi32_mul_le q rem22 mag61U.1.toNat h1Lt hRem22Lt hQRange).2 hG)
-            let shDirty : Nat := if rec16.eDirtyMax ≤ e61 then 0 else (rec16.eDirtyMax - e61).toNat; let err61U : UVec2 := uvec2Shl shDirty (BitVec.ofNat 32 rec16.mergeCount, 0#32); have hShLe30 : shDirty ≤ 30 := (by dsimp [shDirty]; split <;> omega)
-            have hErrNat : uvec2ToNat err61U = rec16.mergeCount * 2 ^ shDirty := (by unfold uvec2ToNat; rw [← uvec2ToU64_toNat, uvec2Shl_eq_u64, BitVec.toNat_shiftLeft, uvec2ToU64_toNat, BitVec.toNat_ofNat, Nat.mod_eq_of_lt (Nat.lt_trans hMcLt (by decide)), show (0#32 : BitVec 32).toNat * 2 ^ 32 = 0 by rfl, Nat.add_zero, Nat.shiftLeft_eq]; exact Nat.mod_eq_of_lt (Nat.lt_trans (Nat.lt_of_lt_of_le (Nat.mul_lt_mul_of_pos_right hMcLt (Nat.two_pow_pos _)) (Nat.mul_le_mul_left _ (Nat.pow_le_pow_right (by decide) hShLe30))) (by decide)))
+            let shDirty : Nat := if r.eDirtyMax ≤ e61 then 0 else (r.eDirtyMax - e61).toNat; let err61U : UVec2 := uvec2Shl shDirty (BitVec.ofNat 32 r.mergeCount, 0#32); have hShLe30 : shDirty ≤ 30 := (by dsimp [shDirty]; split <;> omega)
+            have hErrNat : uvec2ToNat err61U = r.mergeCount * 2 ^ shDirty := (by unfold uvec2ToNat; rw [← uvec2ToU64_toNat, uvec2Shl_eq_u64, BitVec.toNat_shiftLeft, uvec2ToU64_toNat, BitVec.toNat_ofNat, Nat.mod_eq_of_lt (Nat.lt_trans hMcLt (by decide)), show (0#32 : BitVec 32).toNat * 2 ^ 32 = 0 by rfl, Nat.add_zero, Nat.shiftLeft_eq]; exact Nat.mod_eq_of_lt (Nat.lt_trans (Nat.lt_of_lt_of_le (Nat.mul_lt_mul_of_pos_right hMcLt (Nat.two_pow_pos _)) (Nat.mul_le_mul_left _ (Nat.pow_le_pow_right (by decide) hShLe30))) (by decide)))
             change decide (err61U.2.toNat < radHi32) = true at hGate; have hErrHiLt : err61U.2.toNat < radHi32 := of_decide_eq_true hGate
-            have hErrLeRad : rec16.mergeCount * 2 ^ shDirty ≤ bf16OpenVoronoiRadius V61 e61 := (by have e1 : uvec2ToNat err61U = err61U.1.toNat + err61U.2.toNat * 2 ^ 32 := rfl; have e2 := err61U.1.isLt; omega)
-            let eBase : Int := min eFloor0 (min e61 rec16.eDirtyMax); have hBaseFloor : eBase ≤ eFloor0 := Int.min_le_left _ _; have hBase61 : eBase ≤ e61 := Int.le_trans (Int.min_le_right _ _) (Int.min_le_left _ _); have hBaseED : eBase ≤ rec16.eDirtyMax := Int.le_trans (Int.min_le_right _ _) (Int.min_le_right _ _)
-            have hMono := i64TreeLeavesValidAt_mono_scale eBase eFloor0 t hBaseFloor hValid; have hDBase := (evalTreeTrackDirtyFull_dirty_bound eBase t nf hMono.1).2.2; change (if rec16.hasDirty = false then _ else _) at hDBase; rw [hD] at hDBase; simp only [Bool.true_eq_false, ↓reduceIte] at hDBase
+            have hErrLeRad : r.mergeCount * 2 ^ shDirty ≤ bf16OpenVoronoiRadius V61 e61 := (by have e1 : uvec2ToNat err61U = err61U.1.toNat + err61U.2.toNat * 2 ^ 32 := rfl; have e2 := err61U.1.isLt; omega)
+            let eBase : Int := min eFloor0 (min e61 r.eDirtyMax); have hBaseFloor : eBase ≤ eFloor0 := Int.min_le_left _ _; have hBase61 : eBase ≤ e61 := Int.le_trans (Int.min_le_right _ _) (Int.min_le_left _ _); have hBaseED : eBase ≤ r.eDirtyMax := Int.le_trans (Int.min_le_right _ _) (Int.min_le_right _ _)
+            have hDBase := (dirtyRecInv_mono_scale eBase eFloor0 S r hBaseFloor hInv).2.2; rw [hD] at hDBase; simp only [Bool.true_eq_false, ↓reduceIte] at hDBase
             let L : Nat := (e61 - eBase).toNat; have hSubE61 : e61 - (L : Int) = eBase := (by dsimp [L]; omega)
-            have hValBase : i64DyadicValAt eBase rec16.st = V61 * ((2 ^ L : Nat) : Int) := (by rw [← hV61Def]; unfold i64DyadicValAt; simp only [beq_false_of_ne hAccNe, Bool.false_eq_true, ↓reduceIte]; change rec16.st.acc * Nat.cast (2 ^ (rec16.st.exp2 - eBase).toNat) = (rec16.st.acc * Nat.cast (2 ^ (61 - msb))) * Nat.cast (2 ^ L); rw [Int.mul_assoc, ← Int.natCast_mul, ← Nat.pow_add]; congr 2; congr 1; dsimp [L, e61]; omega)
+            have hValBase : i64DyadicValAt eBase r.st = V61 * ((2 ^ L : Nat) : Int) := (by rw [← hV61Def]; unfold i64DyadicValAt; simp only [beq_false_of_ne hAccNe, Bool.false_eq_true, ↓reduceIte]; change r.st.acc * Nat.cast (2 ^ (r.st.exp2 - eBase).toNat) = (r.st.acc * Nat.cast (2 ^ (61 - msb))) * Nat.cast (2 ^ L); rw [Int.mul_assoc, ← Int.natCast_mul, ← Nat.pow_add]; congr 2; congr 1; dsimp [L, e61]; omega)
             have hScaleV := bf16Voronoi_scale61_two_pow V61 e61 L (by rw [hV61Abs]; exact hMag61Lo) (by rw [hV61Abs]; exact hMag61Hi) hElig61; rw [hSubE61] at hScaleV
-            have h1 : rec16.mergeCount * 2 ^ (rec16.eDirtyMax - eBase).toNat ≤ (rec16.mergeCount * 2 ^ shDirty) * 2 ^ L := (by rw [Nat.mul_assoc, ← Nat.pow_add]; exact Nat.mul_le_mul_left _ (Nat.pow_le_pow_right (by decide) (by dsimp [shDirty, L]; split <;> omega)))
-            have hNear : (i64TreeDyadicSumAt eBase t - V61 * ((2 ^ L : Nat) : Int)).natAbs < bf16OpenVoronoiRadius (V61 * ((2 ^ L : Nat) : Int)) eBase := (by rw [hScaleV.2, ← hValBase]; exact Nat.lt_of_lt_of_le hDBase.2 (Nat.le_trans h1 (Nat.mul_le_mul_right _ hErrLeRad)))
-            have hSafe := bf16VoronoiCellSafe_exact (V61 * ((2 ^ L : Nat) : Int)) (i64TreeDyadicSumAt eBase t) eBase hScaleV.1 hNear; have t1 := dyadicToBf16RneExact_mul_two_pow V61 e61 L; rw [hSubE61] at t1
-            have t2 := dyadicToBf16RneExact_mul_two_pow rec16.st.acc rec16.st.exp2 (61 - msb); rw [hV61Def] at t2; have t3 := dyadicToBf16RneExact_mul_two_pow (i64TreeDyadicSumAt eFloor0 t) eFloor0 (eFloor0 - eBase).toNat
-            rw [show eFloor0 - ((eFloor0 - eBase).toNat : Int) = eBase by omega] at t3; rw [← t2, ← t1, ← hSafe, hMono.2, t3]
+            have h1 : r.mergeCount * 2 ^ (r.eDirtyMax - eBase).toNat ≤ (r.mergeCount * 2 ^ shDirty) * 2 ^ L := (by rw [Nat.mul_assoc, ← Nat.pow_add]; exact Nat.mul_le_mul_left _ (Nat.pow_le_pow_right (by decide) (by dsimp [shDirty, L]; split <;> omega)))
+            have hNear : (S * ((2 ^ (eFloor0 - eBase).toNat : Nat) : Int) - V61 * ((2 ^ L : Nat) : Int)).natAbs < bf16OpenVoronoiRadius (V61 * ((2 ^ L : Nat) : Int)) eBase := (by rw [hScaleV.2, ← hValBase]; exact Nat.lt_of_lt_of_le hDBase.2 (Nat.le_trans h1 (Nat.mul_le_mul_right _ hErrLeRad)))
+            have hSafe := bf16VoronoiCellSafe_exact (V61 * ((2 ^ L : Nat) : Int)) (S * ((2 ^ (eFloor0 - eBase).toNat : Nat) : Int)) eBase hScaleV.1 hNear
+            have t1 := dyadicToBf16RneExact_mul_two_pow V61 e61 L; rw [hSubE61] at t1
+            have t2 := dyadicToBf16RneExact_mul_two_pow r.st.acc r.st.exp2 (61 - msb); rw [hV61Def] at t2
+            have t3 := dyadicToBf16RneExact_mul_two_pow S eFloor0 (eFloor0 - eBase).toNat; rw [show eFloor0 - ((eFloor0 - eBase).toNat : Int) = eBase by omega] at t3
+            rw [← t2, ← t1, ← hSafe, t3]
+
+theorem voronoiDirtyGateCore13_sound (eFloor0 : Int) (mode : VulkanStorage) (t : StickyI64Tree) (nf : Fin 4)
+    (hValid : I64TreeLeavesValidAt eFloor0 t) (hGate : voronoiDirtyGateCore13 (evalTreeTrackDirtyByStorage mode t nf) = true) :
+    let rec16 := evalTreeTrackDirtyByStorage mode t nf; stickyAccI64ToBf16RneCore13 rec16.st = dyadicToBf16RneExact (i64TreeDyadicSumAt eFloor0 t) eFloor0 ∧ stickyAccI64ToBf16Rne64 rec16.st = dyadicToBf16RneExact (i64TreeDyadicSumAt eFloor0 t) eFloor0 := by
+  have hModeEq : evalTreeTrackDirtyByStorage mode t nf = evalTreeTrackDirtyFull t nf := (by cases mode; (next => rfl); (next => exact evalTreeTrackDirtyCore13_eq_full t nf (i64TreeLeavesValidAt_window eFloor0 t hValid)))
+  dsimp only []; rw [hModeEq] at hGate ⊢
+  exact voronoiDirtyGateCore13_sound_of_dirtyInv eFloor0 (i64TreeDyadicSumAt eFloor0 t) (evalTreeTrackDirtyFull t nf) (evalTreeTrackDirtyFull_dirty_bound eFloor0 t nf hValid) hGate
 
 theorem voronoiDirtyGateCore13_separation_witnesses :
     let nf0 : Fin 4 := ⟨0, by decide⟩; let t16 : StickyI64Tree := .node (.leaf 1 0) (.leaf 1 (-16)); let t100 : StickyI64Tree := .node (.leaf 1 0) (.leaf 1 (-100)); let tCancel100 : StickyI64Tree := .node (.node (.leaf 1 100) (.leaf 1 0)) (.leaf (-1) 100); let tCancel224 : StickyI64Tree := .node (.leaf (-1) 224) (.node (.leaf 1 224) (.leaf 1 0));
@@ -10326,12 +10397,17 @@ def d2pFunnelErrBufferBytes (tt : UniversalBf16TensorType) (M : Nat) : Nat := if
 def d2pFunnelTensorDiskBytes (tt : UniversalBf16TensorType) (M K totalEsc : Nat) : Nat := d2pTensorDiskBytes M K totalEsc + d2pFunnelErrBufferBytes tt M
 theorem d2p_funnel_disk_shrink_strict_gt_24pct :
     (∀ tt M K totalEsc, tt ≠ .outputLmHead → tt ≠ .tiedEmbedLmHead → d2pFunnelTensorDiskBytes tt M K totalEsc = d2pTensorDiskBytes M K totalEsc) ∧
-    (∀ tt mB kB totalEsc, tt ≠ .outputLmHead → tt ≠ .tiedEmbedLmHead → 7 ≤ mB → 1 ≤ kB → 256 * totalEsc ≤ (16 * mB) * (64 * kB) → d2pFunnelTensorDiskBytes tt (16 * mB) (64 * kB) totalEsc * 100 < 76 * (16 * mB * (64 * kB) * 2)) ∧
-    (∀ tt mB kB totalEsc, (tt = .outputLmHead ∨ tt = .tiedEmbedLmHead) → 7 ≤ mB → 2 ≤ kB → 256 * totalEsc ≤ (16 * mB) * (64 * kB) → d2pFunnelTensorDiskBytes tt (16 * mB) (64 * kB) totalEsc * 100 < 76 * (16 * mB * (64 * kB) * 2)) := by
-  have hPrep : ∀ mB kB totalEsc : Nat, 256 * totalEsc ≤ (16 * mB) * (64 * kB) → d2pTensorDiskBytes (16 * mB) (64 * kB) totalEsc ≤ 1440 * (mB * kB) + 64 * (mB * d2pNumColChunks64K (64 * kB)) + 354 := fun mB kB totalEsc hA => by
+    (∀ tt mB kB totalEsc, tt ≠ .outputLmHead → tt ≠ .tiedEmbedLmHead → 22 ≤ mB → 1 ≤ kB → 256 * totalEsc ≤ (16 * mB) * (64 * kB) → d2pFunnelTensorDiskBytes tt (16 * mB) (64 * kB) totalEsc * 100 < 76 * (16 * mB * (64 * kB) * 2)) ∧
+    (∀ tt mB kB totalEsc, (tt = .outputLmHead ∨ tt = .tiedEmbedLmHead) → 11 ≤ mB → 2 ≤ kB → 256 * totalEsc ≤ (16 * mB) * (64 * kB) → d2pFunnelTensorDiskBytes tt (16 * mB) (64 * kB) totalEsc * 100 < 76 * (16 * mB * (64 * kB) * 2)) := by
+  have hPrep : ∀ mB kB totalEsc : Nat, 256 * totalEsc ≤ (16 * mB) * (64 * kB) → d2pTensorDiskBytes (16 * mB) (64 * kB) totalEsc ≤ 1440 * (mB * kB) + 64 * (mB * d2pNumColChunks64K (64 * kB)) + 1106 := fun mB kB totalEsc hA => by
     have h16 : ceilAlign16 (16 * mB) = 16 * mB := (by unfold ceilAlign16; omega); have h64 : ceilAlign64 (64 * kB) = 64 * kB := (by unfold ceilAlign64; omega); have hE4 : totalEsc ≤ 4 * (mB * kB) := (by have : (16 * mB) * (64 * kB) = 256 * (4 * (mB * kB)) := (by rw [Nat.mul_assoc 16 mB, Nat.mul_left_comm mB 64 kB, ← Nat.mul_assoc 16 64]; omega); omega)
-    have hC : d2pRowCsrBufferBytes totalEsc ≤ 16 * (mB * kB) + 15 := (by unfold d2pRowCsrBufferBytes ceilAlign16; omega); have hO : d2pRowOffsBufferBytes (16 * mB) (64 * kB) ≤ 64 * (mB * d2pNumColChunks64K (64 * kB)) + 19 := (by unfold d2pRowOffsBufferBytes; rw [h16, Nat.mul_assoc 16 mB]; unfold ceilAlign16; omega)
-    unfold d2pTensorDiskBytes; dsimp only []; rw [h16, h64, show (16 * mB) / 16 = mB by omega, show (64 * kB) / 64 = kB by omega, show ceilAlign16 320 = 320 by decide]; omega
+    have hCeil256Le : ∀ n : Nat, ceilAlign256 n ≤ n + 255 := fun n => by unfold ceilAlign256; omega
+    have hC : max 16 (d2pRowCsrBufferBytes totalEsc) ≤ 16 * (mB * kB) + 16 := (by unfold d2pRowCsrBufferBytes ceilAlign16; omega)
+    have hRew : 16 * mB * d2pNumColChunks64K (64 * kB) = 16 * (mB * d2pNumColChunks64K (64 * kB)) := Nat.mul_assoc 16 mB _
+    unfold d2pTensorDiskBytes; dsimp only []; rw [h16, h64, show (16 * mB) / 16 = mB by omega, show (64 * kB) / 64 = kB by omega, show ceilAlign16 320 = 320 by decide, hRew]
+    have hA1 := hCeil256Le (256 + mB * kB * 1424)
+    have hA2 := hCeil256Le (ceilAlign256 (256 + mB * kB * 1424) + 4 * (16 * (mB * d2pNumColChunks64K (64 * kB)) + 1))
+    omega
   have hNat : ∀ mB kB : Nat, 16 * mB * (64 * kB) * 2 = 2048 * (mB * kB) := fun mB kB => by rw [Nat.mul_assoc 16 mB (64 * kB), Nat.mul_left_comm mB 64 kB, ← Nat.mul_assoc 16 64 (mB * kB), Nat.mul_comm _ 2, ← Nat.mul_assoc]
   refine ⟨fun tt M K totalEsc h1 h2 => by unfold d2pFunnelTensorDiskBytes d2pFunnelErrBufferBytes; simp [beq_false_of_ne h1, beq_false_of_ne h2],
     fun tt mB kB totalEsc h1 h2 hm hk hA => by unfold d2pFunnelTensorDiskBytes d2pFunnelErrBufferBytes; simp [beq_false_of_ne h1, beq_false_of_ne h2]; have := hPrep mB kB totalEsc hA; have := Nat.mul_le_mul_left mB (by unfold d2pNumColChunks64K; omega : d2pNumColChunks64K (64 * kB) ≤ kB); have := Nat.mul_le_mul hm hk; rw [hNat]; omega,
@@ -10545,7 +10621,7 @@ private theorem funnel_k4096_pruning_witness :
     (fun c hc => by have hQ := quantizeBf16Tensor_tile_lookup false (fun _ _ => 127) T 1 c (fun _ _ => by decide) hTV; have hP : paddedTensorRaw16 T 1 c = 49025 := (by unfold paddedTensorRaw16; simp [T, hc]); rw [hP] at hQ; exact hQ)
 theorem standalone_l2_cauchy_schwarz_exact_funnel_zero_false_neg_and_pruning_exact :
     (∀ tt M K totalEsc, tt ≠ .outputLmHead → tt ≠ .tiedEmbedLmHead → d2pFunnelTensorDiskBytes tt M K totalEsc = d2pTensorDiskBytes M K totalEsc) ∧
-    (∀ tt mB kB totalEsc, (tt = .outputLmHead ∨ tt = .tiedEmbedLmHead) → 7 ≤ mB → 2 ≤ kB → 256 * totalEsc ≤ (16 * mB) * (64 * kB) → d2pFunnelTensorDiskBytes tt (16 * mB) (64 * kB) totalEsc * 100 < 76 * (16 * mB * (64 * kB) * 2)) ∧
+    (∀ tt mB kB totalEsc, (tt = .outputLmHead ∨ tt = .tiedEmbedLmHead) → 11 ≤ mB → 2 ≤ kB → 256 * totalEsc ≤ (16 * mB) * (64 * kB) → d2pFunnelTensorDiskBytes tt (16 * mB) (64 * kB) totalEsc * 100 < 76 * (16 * mB * (64 * kB) * 2)) ∧
     (∀ (rowErr xNorm maxLbOrd : BitVec 32) (ds : StickyAccI64State), posF32BitsIsNonFin rowErr = true ∨ posF32BitsIsNonFin xNorm = true → d2pFunnelRowLbOrd rowErr xNorm ds = 0#32 ∧ d2pFunnelRowKeep rowErr xNorm maxLbOrd ds = true) ∧
     (∀ (eTop : Nat → Nat → Nat) (T : Bf16InputTensor) (sg wg : Nat) (x : Nat → Nat),
       0 < T.M → (∀ row b, eTop row b ≤ 254) → T.valid → (∀ c, c < T.K → x c < 65536) → let Q := quantizeBf16Tensor false eTop T
@@ -11108,7 +11184,8 @@ def execWorkloadNativeBf16Rounded (ckpt : Bf16Checkpoint) : List Bf16ComputeOp �
   | op :: rest, x => execWorkloadNativeBf16Rounded ckpt rest (execOpNativeBf16Rounded ckpt op x)
 
 /-- Offline-stored `4 B/row` `L2` residual ceiling (`row_err_u[r]`, `0` oracle access to `T`) + dirty-aware
-    Pass-1/Pass-2 `ExactFunnel` (`funnel_d2p_pass1_draft.comp` + `funnel_d2p_pass2_l2.comp` + `vkCmdDispatchIndirect`
+    Pass-1/Pass-2 `ExactFunnel` (`funnel_d2p_pass1_draft.comp` + `funnel_d2p_pass2a_max_lb.comp` +
+    `funnel_d2p_pass2b_filter_indirect.comp` + `vkCmdDispatchIndirect`
     `0`-D2H indirect survivor dispatch, unconditionally exact even on `> 60`-octave draft cancellation!). -/
 def d2pPrecomputedRowErrU32 (Q : QuantizedBf16Tensor) (r : Nat) : BitVec 32 := d2pRowErrU32 (Q.tileETop r) ((dequantizeBf16Tensor Q).raw16 r) Q.K
 def d2pDraftRowRecord (p : VulkanProfile) (Q : QuantizedBf16Tensor) (r : Nat) (x : Nat → Nat) : Stage2DirtyRecord := evalTreeTrackDirtyByStorage p.storage (buildWgReductionTree p.sg.toNat p.wg.toNat (d2pDraftLeaves Q r x)) ⟨0, by decide⟩
@@ -11515,7 +11592,7 @@ theorem execExactFunnelVulkan_eq_native (p : VulkanProfile) (isPt : Bool) (eTop 
         let tr := buildWgReductionTree p.sg.toNat p.wg.toNat (d2pDraftLeaves Q j x); have hTrV : I64TreeLeavesValidAt (-266) tr := (buildWgReductionTree_leaf_props (-266) p.sg.toNat p.wg.toNat _ hLV).1
         have hRecEq : recOf j = evalTreeTrackDirtyFull tr ⟨0, by decide⟩ := by dsimp [recOf, d2pDraftRowRecord]; cases p.storage; (next => rfl); (next => exact evalTreeTrackDirtyCore13_eq_full tr _ (i64TreeLeavesValidAt_window (-266) tr hTrV))
         have hStEq : (recOf j).st = d2pDraftRowState p.sg.toNat p.wg.toNat Q j x := by rw [hRecEq, (evalTreeTrackDirtyFull_fields tr _).1]; exact (evalStickyI64TreeCore13_eq_full tr (i64TreeLeavesValidAt_window (-266) tr hTrV)).symm
-        refine ⟨hStEq, fun hDF => ⟨-266, hTrV, ?_⟩⟩; have hDB := evalTreeTrackDirtyFull_dirty_bound (-266) tr ⟨0, by decide⟩ hTrV; dsimp only [] at hDB; rw [hRecEq] at hDF; rw [hDF] at hDB; simp only [↓reduceIte] at hDB; rw [← hStEq, hRecEq]; exact ⟨hDB.1, hDB.2.1, hDB.2.2⟩
+        refine ⟨hStEq, fun hDF => ⟨-266, hTrV, ?_⟩⟩; have hDB := evalTreeTrackDirtyFull_dirty_bound (-266) tr ⟨0, by decide⟩ hTrV; unfold DirtyRecInv at hDB; rw [hRecEq] at hDF; rw [hDF] at hDB; simp only [↓reduceIte] at hDB; rw [← hStEq, hRecEq]; exact ⟨hDB.1, hDB.2.1, hDB.2.2⟩
       have hLbBound : ∀ k, k < T.M → BitVec.ule (d2pFunnelRowLbOrdDirty (reOf k) xn (recOf k)) (bf16ToOrderedU32 (logits k)) = true := fun k hk => by
         unfold d2pFunnelRowLbOrdDirty; cases hD : (recOf k).hasDirty; (next =>
           simp only [Bool.false_eq_true, ↓reduceIte]; dsimp only [reOf]; rw [hReEq k hk]; by_cases hXF : rowHasNonFinW x T.K = false;
@@ -12570,22 +12647,24 @@ private theorem vulkan_symbolic_roofline_law (g : AbstractVulkanDeviceParams) (w
        `4 ≤ N ≤ 32` `wg = 128` `[32 × 32]` `2`-`N`-tile `CoopMat` (`((N + 31) / 32)` unpacks of `36 * 1024` VALU ops), AND
        `4 ≤ N ≤ 49` `wg = 256` `[32 × 64]` `4`-`N`-tile `CoopMat` (`((N + 63) / 64)` unpacks of `36 * 1024` VALU ops +
        `2 * 1024 * N` Stage-1/combine/Stage-3 ops, `82 B` escapes + `13*N` B record/`x_slice_buf`): `100%` memory-bound
-       (`tValu < tMem`, `tMem < tNatMem`, `tI8 < tNatMem`), with `1 ≤ N ≤ 85` `INT8` MAC headroom and `N_cross = 86`
-       `2×` `INT8/BF16` compute ceiling routed via `Core Rule 1` / batch dispatch,
-    2. Byte-verified `2%`-escape + `1%`-`lm_head`-survivor `N = 1` single-stream `0`-draft sustained `560 GB/s` GDDR6 throughput:
-       - `≤ 5.2B` active-param `BF16` checkpoints (`7,340 MB` `5.2B` `4.5B` trunk + `0.7B` `lm_head` -> `> 76 tok/s`;
-         `5,890 MB` `4.0B` all-dense -> `> 95 tok/s`; `1,920 MB` `OLMoE-1B-7B` `1.3B` active -> `> 291 tok/s`) exceed **`70+ tok/s` at `N = 1`**,
+       (`tValu < tMem`, `tMem < tNatMem`, `tI8 < tNatMem`) under canonical `engine/src/common/hardware_specs.rs`
+       RDNA 4 (`gfx1201`) parameters (`540.0 GB/s` sustained GDDR6 `RDNA4_DRAM_BW_EFF_GBPS`, `382.8 TOPS` dense `INT8`,
+       `191.4 TFLOPS` dense `BF16`/`FP16`, `48.0 TFLOPS` `FP32` VALU), with `1 ≤ N ≤ 177` `INT8` MAC headroom and
+       `N_cross = 178` (`2×` `INT8/BF16` compute ceiling routed via `Core Rule 1` / batch dispatch),
+    2. Byte-verified `2%`-escape + `1%`-`lm_head`-survivor `N = 1` single-stream `0`-draft sustained `540 GB/s` GDDR6 throughput:
+       - `≤ 5.2B` active-param `BF16` checkpoints (`7,340 MB` `5.2B` `4.5B` trunk + `0.7B` `lm_head` -> `> 73 tok/s`;
+         `5,890 MB` `4.0B` all-dense -> `> 91 tok/s`; `1,920 MB` `OLMoE-1B-7B` `1.3B` active -> `> 281 tok/s`) exceed **`70+ tok/s` at `N = 1`**,
        - `8.0B` dense `BF16` (`7.0B` trunk + `1.0B` `ExactFunnel` `lm_head` + `1%` survivors = `11,330 MB` vs `16,000 MB` native):
-         **`> 49 tok/s` (`49.4 tok/s` sustained / `56.4 tok/s` peak) vs `35 tok/s` native `BF16` (`1.41×` strict speedup)**
+         **`> 47 tok/s` (`47.6 tok/s` sustained) vs `33 tok/s` (`33.75 tok/s`) native `BF16` (`1.41×` strict speedup)**
          at `N = 1` `0`-draft (bounded by `subfmt31_impossibility_bound` for `> 8 bpw` self-speculation),
-    3. Full `8.0B` dense `BF16` **`> 70 tok/s` (`> 74 tok/s` at `1 + α = 3/2`, `> 98 tok/s` at `N = 2` batch)**
-       at `560 GB/s` sustained GDDR6 (`2%` escapes + `1%` `lm_head` survivors included)! -/
+    3. Full `8.0B` dense `BF16` **`> 70 tok/s` (`> 71 tok/s` at `1 + α = 3/2`, `> 95 tok/s` at `N = 2` batch)**
+       at `540 GB/s` sustained GDDR6 (`2%` escapes + `1%` `lm_head` survivors included)! -/
 def rdna4Gfx1201PeakParams1e8 : AbstractVulkanDeviceParams :=
-  { bwBytesPerSec := 6400, rInt8OpsPerSec := 2200000, rValuOpsPerSec := 480000, rBf16OpsPerSec := 1100000 }
+  { bwBytesPerSec := 5400, rInt8OpsPerSec := 3828000, rValuOpsPerSec := 480000, rBf16OpsPerSec := 1914000 }
 
 theorem rdna4_gfx1201_crossover_and_70tok_s_roofline_exact :
     let g := rdna4Gfx1201PeakParams1e8;
-    ((∀ N : Nat, 1 ≤ N → N ≤ 85 → 8 * 1024 * N * g.bwBytesPerSec < g.rInt8OpsPerSec * 2048) ∧
+    ((∀ N : Nat, 1 ≤ N → N ≤ 177 → 8 * 1024 * N * g.bwBytesPerSec < g.rInt8OpsPerSec * 2048) ∧
      (∀ N : Nat, 1 ≤ N → N ≤ 3 →
        1424 + 82 + 34 * N < 2048 + 4 * N ∧
        (36 * 1024 + 2 * 1024 * N) * g.bwBytesPerSec < (1424 + 82 + 34 * N) * g.rValuOpsPerSec ∧
@@ -12605,19 +12684,19 @@ theorem rdna4_gfx1201_crossover_and_70tok_s_roofline_exact :
        1424 + 82 + 13 * N < 2048 + 2 * N ∧
        (nWg64 * 36 * 1024 + 2 * 1024 * N) * g.bwBytesPerSec < (1424 + 82 + 13 * N) * g.rValuOpsPerSec ∧
        8 * 1024 * N * g.bwBytesPerSec < g.rInt8OpsPerSec * (2048 + 2 * N))) ∧
-    (g.rInt8OpsPerSec * 2048 < 8 * 1024 * 86 * g.bwBytesPerSec ∧ g.rInt8OpsPerSec = 2 * g.rBf16OpsPerSec) ∧
+    (g.rInt8OpsPerSec * 2048 < 8 * 1024 * 178 * g.bwBytesPerSec ∧ g.rInt8OpsPerSec = 2 * g.rBf16OpsPerSec) ∧
     (7000 * 1506 + 1000 * 1040 + 11 * 1506 < 11330 * 1024 ∧
      4500 * 1506 + 700 * 1040 + 7 * 1506 < 7340 * 1024 ∧
      4000 * 1506 < 5890 * 1024 ∧ 1300 * 1506 < 1920 * 1024) ∧
-    (let bwSustMB := 560000; let nat8B_MB := 16000; let d2p8B_2pct_MB := 11330; let d2p5p2B_2pct_MB := 7340; let d2p4B_2pct_MB := 5890; let moe1B7B_2pct_MB := 1920;
-      bwSustMB / nat8B_MB = 35 ∧ 49 * d2p8B_2pct_MB < bwSustMB ∧
-      76 * d2p5p2B_2pct_MB < bwSustMB ∧ 95 * d2p4B_2pct_MB < bwSustMB ∧ 291 * moe1B7B_2pct_MB < bwSustMB ∧
-      74 * (2 * d2p8B_2pct_MB) < 3 * bwSustMB ∧ 98 * d2p8B_2pct_MB < 2 * bwSustMB) := by
-  have h85 : ∀ N : Nat, 1 ≤ N → N ≤ 85 → 8 * 1024 * N * rdna4Gfx1201PeakParams1e8.bwBytesPerSec < rdna4Gfx1201PeakParams1e8.rInt8OpsPerSec * 2048 := fun _ _ _ => by unfold rdna4Gfx1201PeakParams1e8; dsimp only []; omega
-  have hG1 : ∀ N : Nat, 1 ≤ N → N ≤ 3 → 1424 + 82 + 34 * N < 2048 + 4 * N ∧ (36 * 1024 + 2 * 1024 * N) * 6400 < (1424 + 82 + 34 * N) * 480000 ∧ 8 * 1024 * N * 6400 < 2200000 * (2048 + 4 * N) := fun _ _ _ => by omega
-  have hG2 : ∀ N : Nat, 4 ≤ N → N ≤ 32 → let nWg32 := (N + 31) / 32; 1424 + 82 + 13 * N < 2048 + 2 * N ∧ (nWg32 * 36 * 1024 + 2 * 1024 * N) * 6400 < (1424 + 82 + 13 * N) * 480000 ∧ 8 * 1024 * N * 6400 < 2200000 * (2048 + 2 * N) := fun _ _ _ => by omega
-  have hG3 : ∀ N : Nat, 4 ≤ N → N ≤ 49 → let nWg64 := (N + 63) / 64; 1424 + 82 + 13 * N < 2048 + 2 * N ∧ (nWg64 * 36 * 1024 + 2 * 1024 * N) * 6400 < (1424 + 82 + 13 * N) * 480000 ∧ 8 * 1024 * N * 6400 < 2200000 * (2048 + 2 * N) := fun _ _ _ => by omega
-  refine ⟨⟨h85, fun N hLo hHi => ?_, fun N hLo hHi => hG2 N hLo hHi, fun N hLo hHi => hG3 N hLo hHi⟩, by unfold rdna4Gfx1201PeakParams1e8; dsimp only []; omega, by decide, by omega⟩
+    (let bwSustMB := 540000; let nat8B_MB := 16000; let d2p8B_2pct_MB := 11330; let d2p5p2B_2pct_MB := 7340; let d2p4B_2pct_MB := 5890; let moe1B7B_2pct_MB := 1920;
+      bwSustMB / nat8B_MB = 33 ∧ 47 * d2p8B_2pct_MB < bwSustMB ∧
+      73 * d2p5p2B_2pct_MB < bwSustMB ∧ 91 * d2p4B_2pct_MB < bwSustMB ∧ 281 * moe1B7B_2pct_MB < bwSustMB ∧
+      71 * (2 * d2p8B_2pct_MB) < 3 * bwSustMB ∧ 95 * d2p8B_2pct_MB < 2 * bwSustMB) := by
+  have h177 : ∀ N : Nat, 1 ≤ N → N ≤ 177 → 8 * 1024 * N * rdna4Gfx1201PeakParams1e8.bwBytesPerSec < rdna4Gfx1201PeakParams1e8.rInt8OpsPerSec * 2048 := fun _ _ _ => by unfold rdna4Gfx1201PeakParams1e8; dsimp only []; omega
+  have hG1 : ∀ N : Nat, 1 ≤ N → N ≤ 3 → 1424 + 82 + 34 * N < 2048 + 4 * N ∧ (36 * 1024 + 2 * 1024 * N) * 5400 < (1424 + 82 + 34 * N) * 480000 ∧ 8 * 1024 * N * 5400 < 3828000 * (2048 + 4 * N) := fun _ _ _ => by omega
+  have hG2 : ∀ N : Nat, 4 ≤ N → N ≤ 32 → let nWg32 := (N + 31) / 32; 1424 + 82 + 13 * N < 2048 + 2 * N ∧ (nWg32 * 36 * 1024 + 2 * 1024 * N) * 5400 < (1424 + 82 + 13 * N) * 480000 ∧ 8 * 1024 * N * 5400 < 3828000 * (2048 + 2 * N) := fun _ _ _ => by omega
+  have hG3 : ∀ N : Nat, 4 ≤ N → N ≤ 49 → let nWg64 := (N + 63) / 64; 1424 + 82 + 13 * N < 2048 + 2 * N ∧ (nWg64 * 36 * 1024 + 2 * 1024 * N) * 5400 < (1424 + 82 + 13 * N) * 480000 ∧ 8 * 1024 * N * 5400 < 3828000 * (2048 + 2 * N) := fun _ _ _ => by omega
+  refine ⟨⟨h177, fun N hLo hHi => ?_, fun N hLo hHi => hG2 N hLo hHi, fun N hLo hHi => hG3 N hLo hHi⟩, by unfold rdna4Gfx1201PeakParams1e8; dsimp only []; omega, by decide, by omega⟩
   have hB := hG1 N hLo hHi
   have hLaw := vulkan_symbolic_roofline_law rdna4Gfx1201PeakParams1e8 1024 (1424 + 82) (34 * N) (2048 + 4 * N) 36 2 0 N
     (by decide) (by decide) (by decide) (by decide) (by decide) hLo hB.1 hB.2.2 hB.2.1
@@ -12640,13 +12719,1553 @@ theorem standalone_vulkan13_direct_ops_limits_sub8_bpw_and_roofline_exact :
      (∀ hasTail : Nat → Bool, actTailActiveColsUVec2 64 (buildActTailMask64UVec2 hasTail) = (List.range 64).filter hasTail)) ∧
     ((∀ d : AbstractDecodeParams, 0 < decodeTotalParams d → 0 < d.rhoDen → 0 < d.alphaDen → DecodeEffectiveBpwLe8 d → DecodeBeatsNativeBf16 d) ∧
      (∀ K alNum alDen abNum : Nat, 1 ≤ K → 0 < alDen → alNum ≤ K * alDen → 160 < abNum → 320 * (alDen + alNum) < alDen * (5 * K * 65 + 2 * abNum)) ∧
-     (∀ N : Nat, 1 ≤ N → N ≤ 85 → 8 * 1024 * N * rdna4Gfx1201PeakParams1e8.bwBytesPerSec < rdna4Gfx1201PeakParams1e8.rInt8OpsPerSec * 2048)) :=
+     (∀ N : Nat, 1 ≤ N → N ≤ 177 → 8 * 1024 * N * rdna4Gfx1201PeakParams1e8.bwBytesPerSec < rdna4Gfx1201PeakParams1e8.rInt8OpsPerSec * 2048)) :=
   ⟨⟨fun wg => ⟨d2p_union_lds_and_vgpr_bounds_exact.1 wg, (d2p_lds_wg_clean wg).1, (d2p_lds_wg_clean wg).2⟩,
     d2p_plane_coalescing_clean, vulkanProfile_isValid_wg_mod_sg, by decide, by decide⟩,
    ⟨fun w x a => ⟨(core13Sdot4x8Fallback32_spec w x a).1, (core13Sdot4x8Fallback32_spec w x a).2, sdot4x8PackedVal_natAbs_le w.toNat x.toNat⟩,
     sdot4x8PackedVal_packS8x4,
     fun ht => (actTailMask64_findLsb_stage3a_exact .tierB 0 0 (fun _ => ⟨7, 0, 0⟩) (fun _ => 0) ht).1⟩,
    ⟨decode_le8_beats_native_bf16, subfmt31_impossibility_bound,
-    fun N h1 h85 => rdna4_gfx1201_crossover_and_70tok_s_roofline_exact.1.1 N h1 h85⟩⟩
+    fun N h1 h177 => rdna4_gfx1201_crossover_and_70tok_s_roofline_exact.1.1 N h1 h177⟩⟩
+
+/-- Branchless `pa8 ^ 0x70` zero-sentinel decode and `^ 0x80808080` packed low-limb helper
+    for the fused `N <= 3` `U-D2P-BF16(4)` decode kernel. -/
+def decodePa8Mlo3ZDenseFast32 (pa8 mLo3 : BitVec 32) : BitVec 32 :=
+  let pa8b := pa8 &&& 0xFF#32; let m3 := mLo3 &&& 0x7#32
+  let mant7 := ((pa8b &&& 0xF#32) <<< 3) ||| m3
+  let imp := if ((pa8b ^^^ 0x70#32) ||| m3) != 0#32 then 0x80#32 else 0#32
+  let mag := (imp ||| mant7) <<< (7 - ((pa8b >>> 4) &&& 0x7#32).toNat)
+  if (pa8b &&& 0x80#32) != 0#32 then -mag else mag
+
+def d2pTailWindow16Sum (eActTop : Nat) (items : List (Int × Int × Nat)) : Int :=
+  items.foldl (fun acc it => acc + (it.1 * it.2.1) * ((2 ^ (it.2.2 - (eActTop - 23)) : Nat) : Int)) 0
+
+/-- **Supporting Theorem (`d2p_fast_pa8_xor80_unpack_and_16oct_tail_window_exact` — `Core Rule 13`):**
+    Certifies (1) branchless `pa8 ^ 0x70` decode equals `decodePa8Mlo3ZDense32` for every byte/3-bit
+    pair, (2) packed `(lo_bytes) ^ 0x80808080` equals `(z + 0x80) & 0xFF` lane-by-lane, and
+    (3) folding up to `64` normal `act_tail_mask64` lanes in `[eActTop - 23, eActTop - 7]` into
+    `(denseVal * 2^16 + tailSum)` at `exp2 = eTop + eActTop - 298` is bit-exact and strictly `< 2^62`. -/
+theorem d2p_fast_pa8_xor80_unpack_and_16oct_tail_window_exact :
+    (∀ pa8 mLo3 : BitVec 32,
+      decodePa8Mlo3ZDenseFast32 pa8 mLo3 = decodePa8Mlo3ZDense32 (pa8 &&& 0xFF#32) (mLo3 &&& 0x7#32)) ∧
+    (∀ z0 z1 z2 z3 : BitVec 32,
+      (((z0 &&& 0xFF#32) ||| ((z1 &&& 0xFF#32) <<< 8) ||| ((z2 &&& 0xFF#32) <<< 16) ||| ((z3 &&& 0xFF#32) <<< 24)) ^^^ 0x80808080#32) =
+      (((z0 + 0x80#32) &&& 0xFF#32) ||| (((z1 + 0x80#32) &&& 0xFF#32) <<< 8) ||| (((z2 + 0x80#32) &&& 0xFF#32) <<< 16) ||| (((z3 + 0x80#32) &&& 0xFF#32) <<< 24))) ∧
+    (∀ (eTop eActTop : Nat) (denseVal : Int) (items : List (Int × Int × Nat)),
+      24 ≤ eActTop → denseVal.natAbs ≤ 68183654400 → items.length ≤ 64 →
+      (∀ it ∈ items, it.1.natAbs ≤ 32640 ∧ it.2.1.natAbs ≤ 255 ∧ eActTop - 23 ≤ it.2.2 ∧ it.2.2 ≤ eActTop - 7) →
+      let eTail : Int := (eTop : Int) + (eActTop : Int) - 298
+      let comb : Int := denseVal * 65536 + d2pTailWindow16Sum eActTop items
+      comb.natAbs < i64WindowLimit ∧
+      comb = denseVal * ((2 ^ ((((eTop : Int) + (eActTop : Int) - 282) - eTail).toNat) : Nat) : Int) +
+        items.foldl (fun acc it => acc + (it.1 * it.2.1) * ((2 ^ ((((eTop : Int) - 141 + ((it.2.2 : Int) - 134)) - eTail).toNat) : Nat) : Int)) 0) := by
+  have hDec : ∀ pa8 mLo3 : BitVec 32,
+      decodePa8Mlo3ZDenseFast32 pa8 mLo3 = decodePa8Mlo3ZDense32 (pa8 &&& 0xFF#32) (mLo3 &&& 0x7#32) := by
+    intro pa8 mLo3
+    let pb := pa8 &&& 0xFF#32
+    let m3 := mLo3 &&& 0x7#32
+    have hP : pb.toNat < 256 := by
+      show (pa8 &&& 0xFF#32).toNat < 256
+      rw [BitVec.toNat_and, show (0xFF#32 : BitVec 32).toNat = 2 ^ 8 - 1 from rfl, Nat.and_two_pow_sub_one_eq_mod]
+      exact Nat.mod_lt _ (by decide)
+    have hSpec1 : ((pb >>> 4) &&& 0xF#32 &&& 0x7#32) = ((pb >>> 4) &&& 0x7#32) := by
+      apply BitVec.eq_of_toNat_eq
+      rw [BitVec.toNat_and, BitVec.toNat_and, BitVec.toNat_and, BitVec.toNat_ushiftRight, Nat.shiftRight_eq_div_pow]
+      rw [show (0xF#32 : BitVec 32).toNat = 2 ^ 4 - 1 from rfl, show (0x7#32 : BitVec 32).toNat = 2 ^ 3 - 1 from rfl]
+      rw [Nat.and_two_pow_sub_one_eq_mod, Nat.and_two_pow_sub_one_eq_mod, Nat.and_two_pow_sub_one_eq_mod]; omega
+    have hSpec2 : ((((pb >>> 4) &&& 0xF#32 &&& 0x8#32) != 0#32) = ((pb &&& 0x80#32) != 0#32)) := by
+      have hGe1 : (((pb >>> 4) &&& 0xF#32 &&& 0x8#32) != 0#32) = decide (128 ≤ pb.toNat) := by
+        have hBit : (((pb >>> 4) &&& 0xF#32 &&& 0x8#32).toNat = 0) ↔ pb.toNat < 128 := by
+          rw [BitVec.toNat_and, BitVec.toNat_and, BitVec.toNat_ushiftRight, Nat.shiftRight_eq_div_pow]
+          rw [show (0xF#32 : BitVec 32).toNat = 2 ^ 4 - 1 from rfl, Nat.and_two_pow_sub_one_eq_mod]
+          rw [show (0x8#32 : BitVec 32).toNat = 8 from rfl]
+          have hq : pb.toNat / 16 < 16 := by omega
+          have hm : pb.toNat / 16 % 16 = pb.toNat / 16 := Nat.mod_eq_of_lt hq
+          rw [hm]
+          have h16 : ∀ q : Fin 16, (q.val &&& 8 = 0) ↔ q.val < 8 := by decide
+          have hRes := h16 ⟨pb.toNat / 16, hq⟩; dsimp only [] at hRes; omega
+        by_cases h : pb.toNat < 128
+        · rw [decide_eq_false (by omega)]; exact Bool.eq_false_iff.mpr fun hT => (bne_iff_ne.mp hT) (BitVec.eq_of_toNat_eq (hBit.mpr h))
+        · rw [decide_eq_true (by omega)]; exact bne_iff_ne.mpr fun hE => h (hBit.mp (congrArg BitVec.toNat hE))
+      have hGe2 : ((pb &&& 0x80#32) != 0#32) = decide (128 ≤ pb.toNat) := by
+        have hBit : ((pb &&& 0x80#32) = 0#32) ↔ pb.toNat < 128 := by
+          have hT7 : (pb.getLsbD 7 = false) ↔ pb.toNat < 128 := by
+            rw [BitVec.getLsbD, Nat.testBit_eq_decide_div_mod_eq, show 2 ^ 7 = 128 from rfl]
+            simp only [decide_eq_false_iff_not]; omega
+          constructor
+          · intro h0
+            have h7 := congrArg (fun v => v.getLsbD 7) h0
+            simp only [BitVec.getLsbD_and, show (0x80#32 : BitVec 32).getLsbD 7 = true from rfl, Bool.and_true, BitVec.getLsbD_zero] at h7
+            exact hT7.mp h7
+          · intro hLt
+            have h7 := hT7.mpr hLt
+            apply BitVec.eq_of_getLsbD_eq; intro k hk
+            rw [BitVec.getLsbD_and, BitVec.getLsbD_zero]
+            by_cases hk7 : k = 7
+            · rw [hk7, h7]; rfl
+            · have hNot7 : (0x80#32 : BitVec 32).getLsbD k = false := by
+                have hFin : ∀ j : Fin 32, j.val ≠ 7 → (0x80#32 : BitVec 32).getLsbD j.val = false := by decide
+                exact hFin ⟨k, hk⟩ hk7
+              rw [hNot7, Bool.and_false]
+        by_cases h : pb.toNat < 128
+        · rw [decide_eq_false (by omega)]; exact Bool.eq_false_iff.mpr fun hT => (bne_iff_ne.mp hT) (hBit.mpr h)
+        · rw [decide_eq_true (by omega)]; exact bne_iff_ne.mpr fun hE => h (hBit.mp hE)
+      rw [hGe1, hGe2]
+    have hSpec3 : (((pb >>> 4) &&& 0xF#32 == 7#32) && ((pb &&& 0xF#32) == 0#32)) = (pb == 0x70#32) := by
+      have h1 : (((pb >>> 4) &&& 0xF#32).toNat = 7 ∧ (pb &&& 0xF#32).toNat = 0) ↔ pb.toNat = 112 := by
+        rw [BitVec.toNat_and, BitVec.toNat_and, BitVec.toNat_ushiftRight, Nat.shiftRight_eq_div_pow]
+        rw [show (0xF#32 : BitVec 32).toNat = 2 ^ 4 - 1 from rfl, Nat.and_two_pow_sub_one_eq_mod, Nat.and_two_pow_sub_one_eq_mod]; omega
+      by_cases h70 : pb = 0x70#32
+      · rw [beq_iff_eq.mpr h70]; have hp := h1.mpr (congrArg BitVec.toNat h70)
+        rw [beq_iff_eq.mpr (BitVec.eq_of_toNat_eq hp.1), beq_iff_eq.mpr (BitVec.eq_of_toNat_eq hp.2)]; rfl
+      · rw [beq_false_of_ne h70]
+        by_cases hA : (pb >>> 4) &&& 0xF#32 = 7#32
+        · by_cases hB : pb &&& 0xF#32 = 0#32
+          · exfalso; apply h70; apply BitVec.eq_of_toNat_eq; exact h1.mp ⟨congrArg BitVec.toNat hA, congrArg BitVec.toNat hB⟩
+          · simp [beq_false_of_ne hB]
+        · simp [beq_false_of_ne hA]
+    have hSpec4 : ((pb ^^^ 0x70#32) == 0#32) = (pb == 0x70#32) := by
+      by_cases h70 : pb = 0x70#32
+      · simp [h70]
+      · rw [beq_false_of_ne h70]; apply beq_false_of_ne; intro h0
+        apply h70; apply BitVec.eq_of_getLsbD_eq; intro i hi
+        have hgi := congrArg (fun v => v.getLsbD i) h0
+        simp [BitVec.getLsbD_xor] at hgi; exact hgi
+    unfold decodePa8Mlo3ZDenseFast32 decodePa8Mlo3ZDense32
+    have hm2 : m3 &&& 0x7#32 = m3 := by
+      apply BitVec.eq_of_toNat_eq
+      show ((mLo3 &&& 0x7#32) &&& 0x7#32).toNat = (mLo3 &&& 0x7#32).toNat
+      simp [BitVec.toNat_and, Nat.and_assoc]
+    change (let pa8b := pb; let m3' := m3; let mant7 := ((pa8b &&& 0xF#32) <<< 3) ||| m3'; let imp := if ((pa8b ^^^ 0x70#32) ||| m3') != 0#32 then 0x80#32 else 0#32; let mag := (imp ||| mant7) <<< (7 - ((pa8b >>> 4) &&& 0x7#32).toNat); if (pa8b &&& 0x80#32) != 0#32 then -mag else mag) =
+           (let sde4 := (pb >>> 4) &&& 0xF#32; let mant7 := ((pb &&& 0xF#32) <<< 3) ||| (m3 &&& 0x7#32); if sde4 == 7#32 && mant7 == 0#32 then 0#32 else let mag := (0x80#32 ||| mant7) <<< (7 - (sde4 &&& 0x7#32).toNat); if (sde4 &&& 0x8#32) != 0#32 then -mag else mag)
+    rw [hm2]
+    dsimp only []
+    have hOrZero : ∀ x y : BitVec 32, ((x ||| y) == 0#32) = ((x == 0#32) && (y == 0#32)) := by
+      intro x y
+      by_cases hx : x = 0#32 <;> by_cases hy : y = 0#32
+      · simp [hx]
+      · simp [hx]
+      · simp [hy]
+      · simp only [beq_false_of_ne hx, beq_false_of_ne hy, Bool.false_and]
+        apply beq_false_of_ne; intro h0
+        apply hx; apply BitVec.eq_of_getLsbD_eq; intro i hi
+        have hgi := congrArg (fun v => v.getLsbD i) h0
+        simp [BitVec.getLsbD_or] at hgi; simp [hgi.1]
+    have hShlZero : (((pb &&& 0xF#32) <<< 3) == 0#32) = ((pb &&& 0xF#32) == 0#32) := by
+      have hL4 : (pb &&& 0xF#32).toNat < 16 := by
+        rw [BitVec.toNat_and, show (0xF#32 : BitVec 32).toNat = 2 ^ 4 - 1 from rfl, Nat.and_two_pow_sub_one_eq_mod]
+        exact Nat.mod_lt _ (by decide)
+      by_cases h0 : pb &&& 0xF#32 = 0#32
+      · simp [h0]
+      · rw [beq_false_of_ne h0]; apply beq_false_of_ne; intro hEq
+        apply h0; apply BitVec.eq_of_toNat_eq
+        have ht := congrArg BitVec.toNat hEq
+        rw [BitVec.toNat_shiftLeft, Nat.shiftLeft_eq, Nat.mod_eq_of_lt (by omega : (pb &&& 0xF#32).toNat * 2 ^ 3 < 2 ^ 32)] at ht
+        simp at ht ⊢; omega
+    have hSentEq : (((pb ^^^ 0x70#32) ||| m3) == 0#32) = (((pb >>> 4) &&& 0xF#32 == 7#32) && ((((pb &&& 0xF#32) <<< 3) ||| m3) == 0#32)) := by
+      rw [hOrZero, hOrZero, hShlZero, hSpec4, ← Bool.and_assoc, hSpec3]
+    by_cases hSent : ((pb ^^^ 0x70#32) ||| m3) = 0#32
+    · have hB : (((pb ^^^ 0x70#32) ||| m3) == 0#32) = true := beq_iff_eq.mpr hSent
+      have hR : (((pb >>> 4) &&& 0xF#32 == 7#32) && ((((pb &&& 0xF#32) <<< 3) ||| m3) == 0#32)) = true := by rw [← hSentEq]; exact hB
+      have hParts : ((pb ^^^ 0x70#32) == 0#32) = true ∧ (m3 == 0#32) = true := by
+        rw [hOrZero] at hB; exact (Bool.and_eq_true _ _).mp hB
+      have hPb70 : pb = 0x70#32 := by rw [hSpec4] at hParts; exact beq_iff_eq.mp hParts.1
+      have hM0 : m3 = 0#32 := beq_iff_eq.mp hParts.2
+      rw [hSent, hR, hPb70, hM0]; decide
+    · have hNe : (((pb ^^^ 0x70#32) ||| m3) != 0#32) = true := bne_iff_ne.mpr hSent
+      have hF : (((pb ^^^ 0x70#32) ||| m3) == 0#32) = false := beq_false_of_ne hSent
+      have hR : (((pb >>> 4) &&& 0xF#32 == 7#32) && ((((pb &&& 0xF#32) <<< 3) ||| m3) == 0#32)) = false := by rw [← hSentEq]; exact hF
+      simp only [hNe, hR, ↓reduceIte, Bool.false_eq_true, hSpec1, hSpec2]
+  have hXor : ∀ z0 z1 z2 z3 : BitVec 32,
+      (((z0 &&& 0xFF#32) ||| ((z1 &&& 0xFF#32) <<< 8) ||| ((z2 &&& 0xFF#32) <<< 16) ||| ((z3 &&& 0xFF#32) <<< 24)) ^^^ 0x80808080#32) =
+      (((z0 + 0x80#32) &&& 0xFF#32) ||| (((z1 + 0x80#32) &&& 0xFF#32) <<< 8) ||| (((z2 + 0x80#32) &&& 0xFF#32) <<< 16) ||| (((z3 + 0x80#32) &&& 0xFF#32) <<< 24)) := by
+    intro z0 z1 z2 z3
+    have hByte : ∀ b : BitVec 8, (b ^^^ 0x80#8) = b + 0x80#8 := by decide
+    have hLane : ∀ (z : BitVec 32), ((z &&& 0xFF#32) ^^^ 0x80#32) = ((z + 0x80#32) &&& 0xFF#32) := by
+      intro z
+      have h8 := congrArg BitVec.toNat (hByte (BitVec.ofNat 8 z.toNat))
+      simp only [BitVec.toNat_xor, BitVec.toNat_add, BitVec.toNat_ofNat] at h8
+      apply BitVec.eq_of_toNat_eq
+      rw [BitVec.toNat_xor, BitVec.toNat_and, BitVec.toNat_and, BitVec.toNat_add]
+      rw [show (0xFF#32 : BitVec 32).toNat = 2 ^ 8 - 1 from rfl, show (0x80#32 : BitVec 32).toNat = 128 from rfl]
+      rw [Nat.and_two_pow_sub_one_eq_mod, Nat.and_two_pow_sub_one_eq_mod]
+      have hMod : (z.toNat + 128) % 2 ^ 32 % 2 ^ 8 = (z.toNat % 2 ^ 8 + 128) % 2 ^ 8 := by omega
+      rw [hMod]; exact h8
+    have hFF8 : ∀ k : Nat, 8 ≤ k → (0xFF#32 : BitVec 32).getLsbD k = false := by
+      intro k hk; rw [BitVec.getLsbD_ofNat]; simp [Nat.testBit, Nat.shiftRight_eq_div_pow]
+      have hDiv : 255 / 2 ^ k = 0 := Nat.div_eq_of_lt (Nat.lt_of_lt_of_le (by decide : 255 < 2 ^ 8) (Nat.pow_le_pow_right (by decide) hk))
+      rw [hDiv]; intro _; rfl
+    have hX8 : ∀ k : Fin 32, (0x80808080#32 : BitVec 32).getLsbD k.val = (0x80#32 : BitVec 32).getLsbD (k.val % 8) := by decide
+    apply BitVec.eq_of_getLsbD_eq; intro i hi
+    have h0 := congrArg (fun x => x.getLsbD (i % 8)) (hLane z0)
+    have h1 := congrArg (fun x => x.getLsbD (i % 8)) (hLane z1)
+    have h2 := congrArg (fun x => x.getLsbD (i % 8)) (hLane z2)
+    have h3 := congrArg (fun x => x.getLsbD (i % 8)) (hLane z3)
+    have hXi : (0x80808080#32 : BitVec 32).getLsbD i = (0x80#32 : BitVec 32).getLsbD (i % 8) := hX8 ⟨i, hi⟩
+    by_cases c0 : i < 8
+    · have hm : i % 8 = i := Nat.mod_eq_of_lt c0
+      rw [hm] at h0 hXi
+      simp only [BitVec.getLsbD_xor, BitVec.getLsbD_or, BitVec.getLsbD_shiftLeft, show i < 8 from c0, show i < 16 by omega, show i < 24 by omega, decide_eq_true, Bool.not_true, Bool.and_false, Bool.false_and, Bool.or_false, hXi]
+      simp only [BitVec.getLsbD_xor] at h0; exact h0
+    · by_cases c1 : i < 16
+      · have hm : i % 8 = i - 8 := (by omega)
+        rw [hm] at h1 hXi
+        simp only [BitVec.getLsbD_xor, BitVec.getLsbD_or, BitVec.getLsbD_shiftLeft, BitVec.getLsbD_and, show ¬(i < 8) from c0, show i < 16 from c1, show i < 24 by omega, hi, decide_eq_true, Bool.not_true, Bool.and_false, Bool.false_and, Bool.true_and, hFF8 i (by omega), Bool.false_or, Bool.or_false, hXi]
+        simp only [BitVec.getLsbD_xor, BitVec.getLsbD_and] at h1; exact h1
+      · by_cases c2 : i < 24
+        · have hm : i % 8 = i - 16 := (by omega)
+          rw [hm] at h2 hXi
+          simp only [BitVec.getLsbD_xor, BitVec.getLsbD_or, BitVec.getLsbD_shiftLeft, BitVec.getLsbD_and, show ¬(i < 8) from c0, show ¬(i < 16) from c1, show i < 24 from c2, hi, decide_eq_true, Bool.not_true, Bool.and_false, Bool.false_and, Bool.true_and, hFF8 i (by omega), hFF8 (i - 8) (by omega), Bool.false_or, Bool.or_false, hXi]
+          simp only [BitVec.getLsbD_xor, BitVec.getLsbD_and] at h2; exact h2
+        · have hm : i % 8 = i - 24 := (by omega)
+          rw [hm] at h3 hXi
+          simp only [BitVec.getLsbD_xor, BitVec.getLsbD_or, BitVec.getLsbD_shiftLeft, BitVec.getLsbD_and, show ¬(i < 8) from c0, show ¬(i < 16) from c1, show ¬(i < 24) from c2, hi, decide_eq_true, Bool.and_false, Bool.true_and, hFF8 i (by omega), hFF8 (i - 8) (by omega), hFF8 (i - 16) (by omega), Bool.false_or, Bool.or_false, hXi]
+          simp only [BitVec.getLsbD_xor, BitVec.getLsbD_and] at h3; exact h3
+  refine ⟨hDec, hXor, ?_⟩
+  intro eTop eActTop denseVal items hE24 hDense hLen hItems
+  dsimp only []
+  have hFold : ∀ (xs : List (Int × Int × Nat)) (acc : Int),
+      (∀ it ∈ xs, it.1.natAbs ≤ 32640 ∧ it.2.1.natAbs ≤ 255 ∧ eActTop - 23 ≤ it.2.2 ∧ it.2.2 ≤ eActTop - 7) →
+      (xs.foldl (fun a it => a + (it.1 * it.2.1) * ((2 ^ (it.2.2 - (eActTop - 23)) : Nat) : Int)) acc).natAbs ≤
+        acc.natAbs + xs.length * 545469235200 ∧
+      xs.foldl (fun a it => a + (it.1 * it.2.1) * ((2 ^ (it.2.2 - (eActTop - 23)) : Nat) : Int)) acc =
+        xs.foldl (fun a it => a + (it.1 * it.2.1) * ((2 ^ ((((eTop : Int) - 141 + ((it.2.2 : Int) - 134)) - ((eTop : Int) + (eActTop : Int) - 298)).toNat) : Nat) : Int)) acc := by
+    intro xs
+    induction xs with
+    | nil => intro acc _; exact ⟨by simp, rfl⟩
+    | cons hd tl ih =>
+      intro acc hAll
+      have hHd := hAll hd (List.Mem.head tl)
+      have hSh : hd.2.2 - (eActTop - 23) ≤ 16 := by omega
+      have hPow : 2 ^ (hd.2.2 - (eActTop - 23)) ≤ 65536 := Nat.le_trans (Nat.pow_le_pow_right (by decide) hSh) (by decide)
+      have hTerm : ((hd.1 * hd.2.1) * ((2 ^ (hd.2.2 - (eActTop - 23)) : Nat) : Int)).natAbs ≤ 545469235200 := by
+        rw [Int.natAbs_mul, Int.natAbs_mul, Int.natAbs_natCast]
+        exact Nat.le_trans (Nat.mul_le_mul (Nat.mul_le_mul hHd.1 hHd.2.1) hPow) (by decide)
+      have hExpEq : (((eTop : Int) - 141 + ((hd.2.2 : Int) - 134)) - ((eTop : Int) + (eActTop : Int) - 298)).toNat = hd.2.2 - (eActTop - 23) := by omega
+      have hRec := ih (acc + (hd.1 * hd.2.1) * ((2 ^ (hd.2.2 - (eActTop - 23)) : Nat) : Int)) (fun it hIn => hAll it (List.Mem.tail hd hIn))
+      refine ⟨?_, ?_⟩
+      · simp only [List.foldl_cons, List.length_cons]
+        have hTri : (acc + (hd.1 * hd.2.1) * ((2 ^ (hd.2.2 - (eActTop - 23)) : Nat) : Int)).natAbs ≤ acc.natAbs + 545469235200 :=
+          Nat.le_trans (Int.natAbs_add_le _ _) (Nat.add_le_add_left hTerm _)
+        omega
+      · simp only [List.foldl_cons, hExpEq]; exact hRec.2
+  have hF := hFold items 0 hItems
+  have hTailBnd : (d2pTailWindow16Sum eActTop items).natAbs ≤ 64 * 545469235200 := by
+    unfold d2pTailWindow16Sum; have h1 := hF.1; simp at h1; exact Nat.le_trans h1 (Nat.mul_le_mul_right _ hLen)
+  have hD65 : (denseVal * 65536).natAbs ≤ 68183654400 * 65536 := by
+    rw [Int.natAbs_mul, show (65536 : Int).natAbs = 65536 from rfl]; exact Nat.mul_le_mul_right _ hDense
+  have hComb : (denseVal * 65536 + d2pTailWindow16Sum eActTop items).natAbs < i64WindowLimit := by
+    have hTri := Int.natAbs_add_le (denseVal * 65536) (d2pTailWindow16Sum eActTop items)
+    unfold i64WindowLimit; omega
+  have hE16 : ((((eTop : Int) + (eActTop : Int) - 282) - ((eTop : Int) + (eActTop : Int) - 298)).toNat) = 16 := by omega
+  refine ⟨hComb, ?_⟩
+  rw [hE16, show ((2 ^ 16 : Nat) : Int) = 65536 from rfl]; unfold d2pTailWindow16Sum; rw [hF.2]
+
+/-- Pure-VALU branchless `pa8` + `mLo3` decode (`v_min_u32` implicit bit + `v_bfe_i32`
+    two's-complement sign mask, `0` `v_cmp`, `0` `v_cndmask`, `0` `s_wait_alu 0xf1ff`). -/
+def decodePa8Mlo3ZDenseValu32 (pa8 mLo3 : BitVec 32) : BitVec 32 :=
+  let pa8b := pa8 &&& 0xFF#32; let m3 := mLo3 &&& 0x7#32
+  let mant7 := ((pa8b &&& 0xF#32) <<< 3) ||| m3
+  let imp := BitVec.ofNat 32 (min ((pa8b ^^^ 0x70#32) ||| m3).toNat 1)
+  let mag := ((imp <<< 7) ||| mant7) <<< (7 - ((pa8b >>> 4) &&& 0x7#32).toNat)
+  let sgn := (pa8b <<< 24).sshiftRight 31
+  (mag ^^^ sgn) - sgn
+
+/-- **Supporting Theorem (`d2p_valu_branchless_pa8_and_mlo3_unpack_exact` — `Core Rule 13`):**
+    Certifies (1) pure-VALU `min((pa8 ^ 0x70) | m3, 1) << 7` + `(mag ^ sgn) - sgn` with
+    `sgn = bitfieldExtract(int(pa8), 7, 1)` equals `decodePa8Mlo3ZDense32` for every byte/3-bit
+    pair, (2) identical `bitfieldExtract(int(x16), 15, 1)` sign negation for `BF16` activations,
+    and (3) shifted 4-lane bit-planar `mLo3` extraction equals `extractMlo3At32` for `k = 0..3`. -/
+theorem d2p_valu_branchless_pa8_and_mlo3_unpack_exact :
+    (∀ pa8 mLo3 : BitVec 32,
+      decodePa8Mlo3ZDenseValu32 pa8 mLo3 = decodePa8Mlo3ZDense32 (pa8 &&& 0xFF#32) (mLo3 &&& 0x7#32)) ∧
+    (∀ x16 mag : BitVec 32,
+      let sgn := ((x16 &&& 0xFFFF#32) <<< 16).sshiftRight 31
+      (mag ^^^ sgn) - sgn = if (x16 &&& 0x8000#32) != 0#32 then -mag else mag) ∧
+    (∀ b0 b1 b2 : BitVec 32,
+      ((b0 &&& 1#32) ||| ((b1 &&& 1#32) <<< 1) ||| ((b2 &&& 1#32) <<< 2)) = extractMlo3At32 b0 b1 b2 0 ∧
+      (((b0 >>> 1) &&& 1#32) ||| (b1 &&& 2#32) ||| ((b2 &&& 2#32) <<< 1)) = extractMlo3At32 b0 b1 b2 1 ∧
+      (((b0 >>> 2) &&& 1#32) ||| ((b1 >>> 1) &&& 2#32) ||| (b2 &&& 4#32)) = extractMlo3At32 b0 b1 b2 2 ∧
+      (((b0 >>> 3) &&& 1#32) ||| ((b1 >>> 2) &&& 2#32) ||| ((b2 >>> 1) &&& 4#32)) = extractMlo3At32 b0 b1 b2 3) := by
+  have hTwosNeg : ∀ mag : BitVec 32, (mag ^^^ 0xFFFFFFFF#32) - 0xFFFFFFFF#32 = -mag := by
+    intro mag
+    have hNot : mag ^^^ 0xFFFFFFFF#32 = ~~~mag := by
+      apply BitVec.eq_of_getLsbD_eq; intro i hi
+      have hAll1 : (0xFFFFFFFF#32 : BitVec 32).getLsbD i = true := by
+        have hF : ∀ j : Fin 32, (0xFFFFFFFF#32 : BitVec 32).getLsbD j.val = true := by decide
+        exact hF ⟨i, hi⟩
+      rw [BitVec.getLsbD_xor, BitVec.getLsbD_not, hAll1, decide_eq_true hi, Bool.true_and, Bool.xor_true]
+    rw [hNot]
+    apply BitVec.eq_of_toNat_eq
+    have hSub : (~~~mag - 0xFFFFFFFF#32).toNat = (~~~mag + 1#32).toNat := by
+      rw [BitVec.toNat_sub, BitVec.toNat_add, show (0xFFFFFFFF#32 : BitVec 32).toNat = 2 ^ 32 - 1 from rfl, show (1#32 : BitVec 32).toNat = 1 from rfl]
+      omega
+    rw [hSub, BitVec.toNat_add, BitVec.toNat_not, BitVec.toNat_neg, show (1#32 : BitVec 32).toNat = 1 from rfl]
+    omega
+  have hSgnMask : ∀ (v : BitVec 32) (bitPos : Nat) (hB : bitPos < 32),
+      ((v <<< (31 - bitPos)).sshiftRight 31) = if v.getLsbD bitPos then 0xFFFFFFFF#32 else 0#32 := by
+    intro v bitPos hB
+    apply BitVec.eq_of_getLsbD_eq; intro i hi
+    rw [BitVec.getLsbD_sshiftRight]
+    have hMsb : (v <<< (31 - bitPos)).msb = v.getLsbD bitPos := by
+      rw [BitVec.msb_eq_getLsbD_last, show 32 - 1 = 31 from rfl, BitVec.getLsbD_shiftLeft]
+      have h1 : ¬(31 < 31 - bitPos) := by omega
+      have h2 : 31 - (31 - bitPos) = bitPos := by omega
+      simp [h1, h2]
+    have hNotGe : ¬(32 ≤ i) := by omega
+    by_cases hT : v.getLsbD bitPos = true
+    · rw [hT]; simp only [↓reduceIte]
+      have hAll1 : (0xFFFFFFFF#32 : BitVec 32).getLsbD i = true := by
+        have hF : ∀ j : Fin 32, (0xFFFFFFFF#32 : BitVec 32).getLsbD j.val = true := by decide
+        exact hF ⟨i, hi⟩
+      rw [hAll1]
+      by_cases h0 : i = 0
+      · subst h0
+        simp only [Nat.add_zero, show (31 < 32) from by decide, ↓reduceIte, BitVec.getLsbD_shiftLeft, show ¬(31 < 31 - bitPos) by omega, show 31 - (31 - bitPos) = bitPos by omega, hT, hNotGe, Bool.and_true]
+        decide
+      · simp only [show ¬(31 + i < 32) by omega, ↓reduceIte, hMsb, hT, hNotGe, Bool.and_true]
+        decide
+    · have hF : v.getLsbD bitPos = false := Bool.eq_false_iff.mpr hT
+      rw [hF]; simp only [Bool.false_eq_true, ↓reduceIte, BitVec.getLsbD_zero]
+      by_cases h0 : i = 0
+      · subst h0
+        simp only [Nat.add_zero, show (31 < 32) from by decide, ↓reduceIte, BitVec.getLsbD_shiftLeft, show ¬(31 < 31 - bitPos) by omega, show 31 - (31 - bitPos) = bitPos by omega, hF, Bool.and_false]
+      · simp only [show ¬(31 + i < 32) by omega, ↓reduceIte, hMsb, hF, Bool.and_false]
+  have hBitEq : ∀ (v : BitVec 32) (bitPos : Nat) (hB : bitPos < 32),
+      ((v &&& (1#32 <<< bitPos)) != 0#32) = v.getLsbD bitPos := by
+    intro v bitPos hB
+    have hMaskBit : ∀ k : Nat, k < 32 → ((1#32 <<< bitPos : BitVec 32).getLsbD k = decide (k = bitPos)) := by
+      intro k hk
+      rw [BitVec.getLsbD_shiftLeft]
+      by_cases hlt : k < bitPos
+      · simp [hlt, show k ≠ bitPos by omega]
+      · by_cases heq : k = bitPos
+        · subst heq; simp [hk]
+        · simp [hlt, heq, BitVec.getLsbD_one, show k - bitPos ≠ 0 by omega]
+    by_cases hT : v.getLsbD bitPos = true
+    · rw [hT]; apply bne_iff_ne.mpr; intro hZ
+      have hg := congrArg (fun x => x.getLsbD bitPos) hZ
+      simp [BitVec.getLsbD_and, hMaskBit bitPos hB, hT] at hg
+    · have hF : v.getLsbD bitPos = false := Bool.eq_false_iff.mpr hT
+      rw [hF]; apply Bool.eq_false_iff.mpr; intro hNe
+      apply (bne_iff_ne.mp hNe); apply BitVec.eq_of_getLsbD_eq; intro k hk
+      rw [BitVec.getLsbD_and, BitVec.getLsbD_zero, hMaskBit k hk]
+      by_cases heq : k = bitPos
+      · subst heq; simp [hF]
+      · simp [heq]
+  have hMinImp : ∀ x : BitVec 32, (BitVec.ofNat 32 (min x.toNat 1) <<< 7) = if x != 0#32 then 0x80#32 else 0#32 := by
+    intro x
+    by_cases hx : x = 0#32
+    · rw [hx]; decide
+    · have hPos : 1 ≤ x.toNat := by
+        have hNe : x.toNat ≠ 0 := fun h0 => hx (BitVec.eq_of_toNat_eq h0)
+        omega
+      rw [bne_iff_ne.mpr hx]; simp only [↓reduceIte, Nat.min_eq_right hPos]; decide
+  have hDec : ∀ pa8 mLo3 : BitVec 32,
+      decodePa8Mlo3ZDenseValu32 pa8 mLo3 = decodePa8Mlo3ZDense32 (pa8 &&& 0xFF#32) (mLo3 &&& 0x7#32) := by
+    intro pa8 mLo3
+    rw [← d2p_fast_pa8_xor80_unpack_and_16oct_tail_window_exact.1 pa8 mLo3]
+    unfold decodePa8Mlo3ZDenseValu32 decodePa8Mlo3ZDenseFast32
+    dsimp only []
+    rw [hMinImp ((pa8 &&& 0xFF#32 ^^^ 0x70#32) ||| (mLo3 &&& 0x7#32))]
+    have hSgn7 := hSgnMask (pa8 &&& 0xFF#32) 7 (by decide)
+    have hB7 := hBitEq (pa8 &&& 0xFF#32) 7 (by decide)
+    rw [show (1#32 <<< 7 : BitVec 32) = 0x80#32 from rfl] at hB7
+    rw [show 31 - 7 = 24 from rfl] at hSgn7
+    rw [hSgn7, hB7]
+    by_cases hb : (pa8 &&& 0xFF#32).getLsbD 7 = true
+    · rw [hb]; simp only [↓reduceIte]; exact hTwosNeg _
+    · have hf : (pa8 &&& 0xFF#32).getLsbD 7 = false := Bool.eq_false_iff.mpr hb
+      rw [hf]; simp only [Bool.false_eq_true, ↓reduceIte, BitVec.xor_zero, BitVec.sub_zero]
+  have hX16 : ∀ x16 mag : BitVec 32,
+      let sgn := ((x16 &&& 0xFFFF#32) <<< 16).sshiftRight 31
+      (mag ^^^ sgn) - sgn = if (x16 &&& 0x8000#32) != 0#32 then -mag else mag := by
+    intro x16 mag
+    dsimp only []
+    have hSgn15 := hSgnMask (x16 &&& 0xFFFF#32) 15 (by decide)
+    have hB15 := hBitEq x16 15 (by decide)
+    rw [show (1#32 <<< 15 : BitVec 32) = 0x8000#32 from rfl] at hB15
+    rw [show 31 - 15 = 16 from rfl] at hSgn15
+    have hMask15 : (x16 &&& 0xFFFF#32).getLsbD 15 = x16.getLsbD 15 := by
+      rw [BitVec.getLsbD_and, show (0xFFFF#32 : BitVec 32).getLsbD 15 = true from rfl, Bool.and_true]
+    rw [hSgn15, hMask15, hB15]
+    by_cases hb : x16.getLsbD 15 = true
+    · rw [hb]; simp only [↓reduceIte]; exact hTwosNeg mag
+    · have hf : x16.getLsbD 15 = false := Bool.eq_false_iff.mpr hb
+      rw [hf]; simp only [Bool.false_eq_true, ↓reduceIte, BitVec.xor_zero, BitVec.sub_zero]
+  have hMlo : ∀ b0 b1 b2 : BitVec 32,
+      ((b0 &&& 1#32) ||| ((b1 &&& 1#32) <<< 1) ||| ((b2 &&& 1#32) <<< 2)) = extractMlo3At32 b0 b1 b2 0 ∧
+      (((b0 >>> 1) &&& 1#32) ||| (b1 &&& 2#32) ||| ((b2 &&& 2#32) <<< 1)) = extractMlo3At32 b0 b1 b2 1 ∧
+      (((b0 >>> 2) &&& 1#32) ||| ((b1 >>> 1) &&& 2#32) ||| (b2 &&& 4#32)) = extractMlo3At32 b0 b1 b2 2 ∧
+      (((b0 >>> 3) &&& 1#32) ||| ((b1 >>> 2) &&& 2#32) ||| ((b2 >>> 1) &&& 4#32)) = extractMlo3At32 b0 b1 b2 3 := by
+    intro b0 b1 b2
+    have hSh1 : ∀ (x : BitVec 32) (s : Nat), ((x >>> (s + 1)) &&& 1#32) <<< 1 = (x >>> s) &&& 2#32 := by
+      intro x s; apply BitVec.eq_of_getLsbD_eq; intro i hi
+      have h1 : (1#32 : BitVec 32).getLsbD (i - 1) = decide (i - 1 = 0) := by
+        rw [BitVec.getLsbD_one]; simp
+      have h2 : (2#32 : BitVec 32).getLsbD i = decide (i = 1) := by
+        have hF : ∀ j : Fin 32, (2#32 : BitVec 32).getLsbD j.val = decide (j.val = 1) := by decide
+        exact hF ⟨i, hi⟩
+      rw [BitVec.getLsbD_shiftLeft, BitVec.getLsbD_and, BitVec.getLsbD_and, BitVec.getLsbD_ushiftRight, BitVec.getLsbD_ushiftRight, h1, h2]
+      by_cases hi1 : i = 1
+      · subst hi1; simp [Nat.add_comm]
+      · by_cases hi0 : i = 0
+        · subst hi0; simp
+        · simp [show ¬(i < 1) by omega, show i - 1 ≠ 0 by omega, hi1]
+    have hSh2 : ∀ (x : BitVec 32) (s : Nat), ((x >>> (s + 2)) &&& 1#32) <<< 2 = (x >>> s) &&& 4#32 := by
+      intro x s; apply BitVec.eq_of_getLsbD_eq; intro i hi
+      have h1 : (1#32 : BitVec 32).getLsbD (i - 2) = decide (i - 2 = 0) := by
+        rw [BitVec.getLsbD_one]; simp
+      have h4 : (4#32 : BitVec 32).getLsbD i = decide (i = 2) := by
+        have hF : ∀ j : Fin 32, (4#32 : BitVec 32).getLsbD j.val = decide (j.val = 2) := by decide
+        exact hF ⟨i, hi⟩
+      rw [BitVec.getLsbD_shiftLeft, BitVec.getLsbD_and, BitVec.getLsbD_and, BitVec.getLsbD_ushiftRight, BitVec.getLsbD_ushiftRight, h1, h4]
+      by_cases hi2 : i = 2
+      · subst hi2; simp [Nat.add_comm]
+      · by_cases hlt : i < 2
+        · simp [hlt, hi2]
+        · simp [hlt, show i - 2 ≠ 0 by omega, hi2]
+    have hSh21 : ∀ (x : BitVec 32), ((x >>> 1) &&& 1#32) <<< 2 = (x &&& 2#32) <<< 1 := by
+      intro x; apply BitVec.eq_of_getLsbD_eq; intro i hi
+      have h1 : (1#32 : BitVec 32).getLsbD (i - 2) = decide (i - 2 = 0) := by rw [BitVec.getLsbD_one]; simp
+      have h2 : (2#32 : BitVec 32).getLsbD (i - 1) = decide (i - 1 = 1) := by
+        have hF : ∀ j : Fin 32, (2#32 : BitVec 32).getLsbD j.val = decide (j.val = 1) := by decide
+        exact hF ⟨i - 1, by omega⟩
+      rw [BitVec.getLsbD_shiftLeft, BitVec.getLsbD_shiftLeft, BitVec.getLsbD_and, BitVec.getLsbD_and, BitVec.getLsbD_ushiftRight, h1, h2]
+      by_cases hi2 : i = 2
+      · subst hi2; simp
+      · by_cases hlt : i < 2
+        · by_cases hi0 : i = 0
+          · subst hi0; simp
+          · have hi1 : i = 1 := by omega
+            subst hi1; simp
+        · simp [hlt, show ¬(i < 1) by omega, show i - 2 ≠ 0 by omega, show i - 1 ≠ 1 by omega]
+    refine ⟨?_, ?_, ?_, ?_⟩
+    · unfold extractMlo3At32; simp
+    · unfold extractMlo3At32; rw [hSh1 b1 0, hSh21 b2]; simp
+    · unfold extractMlo3At32; rw [hSh1 b1 1, hSh2 b2 0]; simp
+    · unfold extractMlo3At32; rw [hSh1 b1 2, hSh2 b2 1]
+  exact ⟨hDec, hX16, hMlo⟩
+
+/-! ### 8C. Segment 16 & Segment 19 (`PROTO_V2f`) — Exact Zero-Loss `d2pFastMergeRaw`, Fused Stage-2+3/Quad-CSR/Batch-4, Early-Fold `CoopMat`, Simultaneous `<= 16 KiB` LDS, `s_lds` Transpose Paired Store & `D2pMoeSlabPack` Bijections -/
+
+/-- Exact zero-loss two's-complement `BitVec 64` fast merge (`d2p_fast_merge_raw` in `PROTO_V2f`
+    `gemm_d2p_bf16_sint8_coop.comp`), falling back to `stickyMergeTrackDirtyFull` whenever
+    `|diff| > 24` or the `|x| <= 2^61` guard fails (`0` signed overflow UB, `0` precision loss!). -/
+def inSigned61Range64 (x : BitVec 64) : Bool :=
+  decide ((x + BitVec.ofNat 64 (2 ^ 61)).toNat < 2 ^ 62)
+
+def d2pFastMergeRaw (r : Stage2DirtyRecord) (val eItem : Int) (nf : Fin 4) : Stage2DirtyRecord :=
+  if val == 0 then r
+  else
+    let bvVal := BitVec.ofInt 64 val
+    let bvA := BitVec.ofInt 64 r.st.acc
+    let fallback := stickyMergeTrackDirtyFull r { st := stickyAccI64Canonicalize ⟨val, eItem⟩, hasDirty := false, eDirtyMax := 0, nonFin := nf, mergeCount := 0 }
+    if r.st.acc == 0 then
+      if inSigned61Range64 bvVal then { r with st := ⟨val, eItem⟩, nonFin := ieeeNonFinAddCode2 r.nonFin nf }
+      else fallback
+    else if decide (0 ≤ eItem - r.st.exp2 ∧ eItem - r.st.exp2 ≤ 24) then
+      let sh := (eItem - r.st.exp2).toNat
+      let bvSv := bvVal <<< sh
+      let bvSum := bvA + bvSv
+      if (bvSv.sshiftRight sh == bvVal) && inSigned61Range64 bvSv && inSigned61Range64 bvSum then
+        { r with st := ⟨bvSum.toInt, r.st.exp2⟩, nonFin := ieeeNonFinAddCode2 r.nonFin nf }
+      else fallback
+    else if decide (0 < r.st.exp2 - eItem ∧ r.st.exp2 - eItem ≤ 24) then
+      let sh := (r.st.exp2 - eItem).toNat
+      let bvSa := bvA <<< sh
+      let bvSum := bvSa + bvVal
+      if (bvSa.sshiftRight sh == bvA) && inSigned61Range64 bvSa && inSigned61Range64 bvSum then
+        { r with st := ⟨bvSum.toInt, eItem⟩, nonFin := ieeeNonFinAddCode2 r.nonFin nf }
+      else fallback
+    else fallback
+
+private theorem bv64_inSigned61_bounds (x : BitVec 64) (h : inSigned61Range64 x = true) :
+    -(2 ^ 61 : Int) ≤ x.toInt ∧ x.toInt < (2 ^ 61 : Int) ∧ x.toInt.natAbs < i64WindowLimit := by
+  unfold inSigned61Range64 at h; have hLt := of_decide_eq_true h
+  rw [BitVec.toNat_add, BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by decide : 2 ^ 61 < 2 ^ 64)] at hLt
+  have hx := x.isLt; rw [BitVec.toInt_eq_toNat_cond]; unfold i64WindowLimit; split <;> omega
+
+private theorem bv64_toInt_ofInt_window (v : Int) (hv : v.natAbs < i64WindowLimit) :
+    (BitVec.ofInt 64 v).toInt = v := by
+  unfold i64WindowLimit at hv; rw [BitVec.toInt_ofInt]
+  have h1 : v + (2 ^ 63 : Int) = ((v + 2 ^ 63).toNat : Int) := by omega
+  have h2 : (v + 2 ^ 63).toNat < 2 ^ 64 := by omega
+  rw [Int.bmod]; omega
+
+private theorem bv64_shl_asr_exact (a : BitVec 64) (sh : Nat) (hSh : sh < 64)
+    (hRt : (a <<< sh).sshiftRight sh = a) :
+    (a <<< sh).toInt = a.toInt * ((2 ^ sh : Nat) : Int) := by
+  have hMod : (a <<< sh).toNat % 2 ^ sh = 0 := by
+    rw [BitVec.toNat_shiftLeft, Nat.shiftLeft_eq]
+    have hD : 2 ^ sh ∣ 2 ^ 64 := Nat.pow_dvd_pow 2 (by omega)
+    rcases hD with ⟨q, hq⟩
+    have hMod2 : (a.toNat * 2 ^ sh) % (2 ^ sh * q) % 2 ^ sh = (a.toNat * 2 ^ sh) % 2 ^ sh := Nat.mod_mul_right_mod _ _ _
+    rw [← hq] at hMod2; rw [hMod2, Nat.mul_mod_left]
+  have hSsr : ((a <<< sh).sshiftRight sh).toInt = (a <<< sh).toInt / ((2 ^ sh : Nat) : Int) := by
+    rw [BitVec.toInt_sshiftRight, Int.shiftRight_eq_div_pow]
+  have hEq : a.toInt = (a <<< sh).toInt / ((2 ^ sh : Nat) : Int) := by rw [← hSsr, hRt]
+  have hDiv : ((a <<< sh).toInt / ((2 ^ sh : Nat) : Int)) * ((2 ^ sh : Nat) : Int) = (a <<< sh).toInt := by
+    have hP : 0 < 2 ^ sh := Nat.two_pow_pos sh
+    have h64 : 2 ^ sh ∣ 2 ^ 64 := Nat.pow_dvd_pow 2 (by omega)
+    rcases h64 with ⟨q, hq⟩
+    have hB := (a <<< sh).isLt
+    rw [BitVec.toInt_eq_toNat_cond]; split
+    · have hDm := Nat.div_add_mod (a <<< sh).toNat (2 ^ sh); rw [hMod, Nat.add_zero] at hDm
+      change (((a <<< sh).toNat / 2 ^ sh : Nat) : Int) * ((2 ^ sh : Nat) : Int) = ((a <<< sh).toNat : Int)
+      rw [← Int.natCast_mul, Nat.mul_comm, hDm]
+    · have hDm := Nat.div_add_mod (a <<< sh).toNat (2 ^ sh); rw [hMod, Nat.add_zero] at hDm
+      have hSub : ((a <<< sh).toNat : Int) - ((2 ^ 64 : Nat) : Int) = ((((a <<< sh).toNat / 2 ^ sh : Nat) : Int) - (q : Int)) * ((2 ^ sh : Nat) : Int) := by
+        rw [Int.sub_mul, ← Int.natCast_mul, ← Int.natCast_mul, Nat.mul_comm _ (2 ^ sh), hDm, Nat.mul_comm q (2 ^ sh), ← hq]
+      rw [hSub, Int.mul_ediv_cancel _ (by omega : ((2 ^ sh : Nat) : Int) ≠ 0)]
+  rw [hEq, hDiv]
+
+private theorem bv64_add_toInt_exact (a b : BitVec 64)
+    (ha : a.toInt.natAbs < i64WindowLimit) (hb : -(2 ^ 61 : Int) ≤ b.toInt ∧ b.toInt < (2 ^ 61 : Int)) :
+    (a + b).toInt = a.toInt + b.toInt := by
+  unfold i64WindowLimit at ha
+  have hA := a.isLt; have hB := b.isLt
+  have hAi := BitVec.toInt_eq_toNat_cond a; have hBi := BitVec.toInt_eq_toNat_cond b
+  have hABi := BitVec.toInt_eq_toNat_cond (a + b); rw [BitVec.toNat_add] at hABi
+  split at hAi <;> split at hBi <;> split at hABi <;> omega
+
+/-- **Supporting Theorem (`d2p_fast_merge_raw_and_fused_stage23_exact` — `Core Rule 13`):**
+    Certifies (1) `d2pFastMergeRaw` preserves `DirtyRecInv` with zero signed overflow and zero
+    bit loss on the fast path (`hasDirty`/`eDirtyMax`/`mergeCount` unchanged), (2) arbitrary
+    batch-4 / quad-parallel `Row-CSR` merge schedules preserve `DirtyRecInv`, and (3) single-pass
+    fused Stage-2 + `Row-CSR` + `voronoiDirtyGateCore13` + indirect `d2p_cold_uvec2` fallback
+    (skipping `acc_dirty_buf`) equals `nativeBf16RowOutputExact`. -/
+theorem d2p_fast_merge_raw_and_fused_stage23_exact :
+    (∀ (eBase S val eItem : Int) (r : Stage2DirtyRecord) (nf : Fin 4),
+      DirtyRecInv eBase S r → val.natAbs < i64WindowLimit → (val ≠ 0 → eBase ≤ eItem) →
+      DirtyRecInv eBase (S + i64DyadicValAt eBase ⟨val, eItem⟩) (d2pFastMergeRaw r val eItem nf)) ∧
+    (∀ (eBase SL SR : Int) (rL rR : Stage2DirtyRecord),
+      DirtyRecInv eBase SL rL → DirtyRecInv eBase SR rR →
+      DirtyRecInv eBase (SL + SR) (stickyMergeTrackDirtyFull rL rR)) ∧
+    (∀ (p : VulkanProfile) (isPt : Bool) (eTop : Nat → Nat → Nat) (T : Bf16InputTensor) (x : Nat → Nat) (row : Nat) (r : Stage2DirtyRecord),
+      (∀ rw b, eTop rw b ≤ 254) → T.valid → (∀ c, c < T.K → x c < 65536) → T.K < 2 ^ 24 → row < T.M →
+      let Q := quantizeBf16Tensor isPt eTop T;
+      (Q.isPassthrough = false → rowHasNonFinW x Q.K = false →
+        (foldCsrNonFin x Q.K (unpackChunkedRowCsrList Q.K (Q.rowCsrChunks row))).val = 0 →
+        DirtyRecInv (-282) (nativeBf16ExactDotUnits (T.raw16 row) x T.K) r →
+        (if voronoiDirtyGateCore13 r then stickyAccI64ToBf16RneCore13 r.st else execColdShaderRowVulkan p Q row x) = nativeBf16RowOutputExact T row x)) := by
+  refine ⟨?_, stickyMergeTrackDirtyFull_preserves_dirtyInv, ?_⟩
+  · intro eBase S val eItem r nf hInv hValW hValE
+    have hLeafInv : DirtyRecInv eBase (i64DyadicValAt eBase ⟨val, eItem⟩)
+        { st := stickyAccI64Canonicalize ⟨val, eItem⟩, hasDirty := false, eDirtyMax := 0, nonFin := nf, mergeCount := 0 } := by
+      have hC := canonicalizeCore13_zero_spec ⟨val, eItem⟩ eBase hValW hValE
+      rw [stickyAccI64CanonicalizeCore13_eq_full ⟨val, eItem⟩ (Nat.lt_trans hValW (by unfold i64WindowLimit; decide))] at hC
+      exact ⟨hC.1, hC.2.1, hC.2.2.1⟩
+    have hFb := stickyMergeTrackDirtyFull_preserves_dirtyInv eBase S (i64DyadicValAt eBase ⟨val, eItem⟩) r _ hInv hLeafInv
+    unfold d2pFastMergeRaw; dsimp only []
+    by_cases hV0 : val = 0
+    · simp only [hV0, beq_self_eq_true, ↓reduceIte, i64DyadicValAt, Int.add_zero]; exact hInv
+    · rw [beq_false_of_ne hV0]; simp only [Bool.false_eq_true, ↓reduceIte]
+      have hValGe : eBase ≤ eItem := hValE hV0
+      have hValToInt : (BitVec.ofInt 64 val).toInt = val := bv64_toInt_ofInt_window val hValW
+      have hAToInt : (BitVec.ofInt 64 r.st.acc).toInt = r.st.acc := bv64_toInt_ofInt_window r.st.acc hInv.1
+      by_cases hA0 : r.st.acc = 0
+      · simp only [hA0, beq_self_eq_true, ↓reduceIte]
+        by_cases hIn : inSigned61Range64 (BitVec.ofInt 64 val) = true
+        · simp only [hIn, ↓reduceIte]; unfold DirtyRecInv; dsimp only []
+          refine ⟨hValW, hValE, ?_⟩
+          have hOld0 : i64DyadicValAt eBase r.st = 0 := by unfold i64DyadicValAt; simp [hA0]
+          have hD := hInv.2.2; rw [hOld0] at hD
+          cases hHas : r.hasDirty <;> rw [hHas] at hD <;> simp only [Bool.true_eq_false, ↓reduceIte] at hD ⊢
+          · rw [← hD, Int.zero_add]
+          · refine ⟨hD.1, ?_⟩; rw [show S + i64DyadicValAt eBase ⟨val, eItem⟩ - i64DyadicValAt eBase ⟨val, eItem⟩ = S - 0 by omega]; exact hD.2
+        · simp only [Bool.eq_false_iff.mpr hIn, Bool.false_eq_true, ↓reduceIte]; exact hFb
+      · rw [beq_false_of_ne hA0]; simp only [Bool.false_eq_true, ↓reduceIte]
+        have hAGe : eBase ≤ r.st.exp2 := hInv.2.1 hA0
+        by_cases hCase2 : 0 ≤ eItem - r.st.exp2 ∧ eItem - r.st.exp2 ≤ 24
+        · simp only [decide_eq_true hCase2, ↓reduceIte]
+          let sh := (eItem - r.st.exp2).toNat
+          let bvSv := BitVec.ofInt 64 val <<< sh; let bvSum := BitVec.ofInt 64 r.st.acc + bvSv
+          change DirtyRecInv eBase (S + i64DyadicValAt eBase ⟨val, eItem⟩)
+            (if ((bvSv.sshiftRight sh == BitVec.ofInt 64 val) && inSigned61Range64 bvSv && inSigned61Range64 bvSum) then
+              { r with st := ⟨bvSum.toInt, r.st.exp2⟩, nonFin := ieeeNonFinAddCode2 r.nonFin nf } else _)
+          by_cases hOk : ((bvSv.sshiftRight sh == BitVec.ofInt 64 val) && inSigned61Range64 bvSv && inSigned61Range64 bvSum) = true
+          · simp only [hOk, ↓reduceIte]
+            rcases Bool.and_eq_true_iff.mp hOk with ⟨h12, hSum61⟩; rcases Bool.and_eq_true_iff.mp h12 with ⟨hRtB, hSv61⟩
+            have hSvB := bv64_inSigned61_bounds bvSv hSv61; have hSumB := bv64_inSigned61_bounds bvSum hSum61
+            have hSvInt : bvSv.toInt = val * ((2 ^ sh : Nat) : Int) := by
+              rw [← hValToInt]; exact bv64_shl_asr_exact (BitVec.ofInt 64 val) sh (by dsimp [sh]; omega) (beq_iff_eq.mp hRtB)
+            have hSumInt : bvSum.toInt = r.st.acc + val * ((2 ^ sh : Nat) : Int) := by
+              rw [bv64_add_toInt_exact (BitVec.ofInt 64 r.st.acc) bvSv (by rw [hAToInt]; exact hInv.1) ⟨hSvB.1, hSvB.2.1⟩, hAToInt, hSvInt]
+            have hDyadEq : i64DyadicValAt eBase ⟨bvSum.toInt, r.st.exp2⟩ = i64DyadicValAt eBase r.st + i64DyadicValAt eBase ⟨val, eItem⟩ := by
+              unfold i64DyadicValAt; simp only [beq_false_of_ne hA0, beq_false_of_ne hV0, Bool.false_eq_true, ↓reduceIte]
+              have hP : ((2 ^ (eItem - eBase).toNat : Nat) : Int) = ((2 ^ sh : Nat) : Int) * ((2 ^ (r.st.exp2 - eBase).toNat : Nat) : Int) := by
+                have hExp : (eItem - eBase).toNat = sh + (r.st.exp2 - eBase).toNat := by dsimp [sh]; omega
+                rw [← Int.natCast_mul, ← Nat.pow_add, hExp]
+              by_cases hS0 : bvSum.toInt = 0
+              · simp only [hS0, beq_self_eq_true, ↓reduceIte]; rw [hS0] at hSumInt; rw [hP, ← Int.mul_assoc, ← Int.add_mul, ← hSumInt, Int.zero_mul]
+              · simp only [beq_false_of_ne hS0, Bool.false_eq_true, ↓reduceIte]; rw [hSumInt, hP, ← Int.mul_assoc, ← Int.add_mul]
+            unfold DirtyRecInv; refine ⟨hSumB.2.2, fun _ => hAGe, ?_⟩
+            have hD := hInv.2.2; cases hHas : r.hasDirty <;> rw [hHas] at hD <;> simp only [Bool.true_eq_false, ↓reduceIte] at hD ⊢
+            · rw [hDyadEq, hD]
+            · refine ⟨hD.1, ?_⟩; rw [hDyadEq, show S + i64DyadicValAt eBase ⟨val, eItem⟩ - (i64DyadicValAt eBase r.st + i64DyadicValAt eBase ⟨val, eItem⟩) = S - i64DyadicValAt eBase r.st by omega]; exact hD.2
+          · simp only [Bool.eq_false_iff.mpr hOk, Bool.false_eq_true, ↓reduceIte]; exact hFb
+        · simp only [decide_eq_false hCase2, Bool.false_eq_true, ↓reduceIte]
+          by_cases hCase3 : 0 < r.st.exp2 - eItem ∧ r.st.exp2 - eItem ≤ 24
+          · simp only [decide_eq_true hCase3, ↓reduceIte]
+            let sh := (r.st.exp2 - eItem).toNat
+            let bvSa := BitVec.ofInt 64 r.st.acc <<< sh; let bvSum := bvSa + BitVec.ofInt 64 val
+            change DirtyRecInv eBase (S + i64DyadicValAt eBase ⟨val, eItem⟩)
+              (if ((bvSa.sshiftRight sh == BitVec.ofInt 64 r.st.acc) && inSigned61Range64 bvSa && inSigned61Range64 bvSum) then
+                { r with st := ⟨bvSum.toInt, eItem⟩, nonFin := ieeeNonFinAddCode2 r.nonFin nf } else _)
+            by_cases hOk : ((bvSa.sshiftRight sh == BitVec.ofInt 64 r.st.acc) && inSigned61Range64 bvSa && inSigned61Range64 bvSum) = true
+            · simp only [hOk, ↓reduceIte]
+              rcases Bool.and_eq_true_iff.mp hOk with ⟨h12, hSum61⟩; rcases Bool.and_eq_true_iff.mp h12 with ⟨hRtB, hSa61⟩
+              have hSaB := bv64_inSigned61_bounds bvSa hSa61; have hSumB := bv64_inSigned61_bounds bvSum hSum61
+              have hSaInt : bvSa.toInt = r.st.acc * ((2 ^ sh : Nat) : Int) := by
+                rw [← hAToInt]; exact bv64_shl_asr_exact (BitVec.ofInt 64 r.st.acc) sh (by dsimp [sh]; omega) (beq_iff_eq.mp hRtB)
+              have hSumInt : bvSum.toInt = r.st.acc * ((2 ^ sh : Nat) : Int) + val := by
+                dsimp only [bvSum]
+                rw [BitVec.add_comm, bv64_add_toInt_exact (BitVec.ofInt 64 val) bvSa (by rw [hValToInt]; exact hValW) ⟨hSaB.1, hSaB.2.1⟩, hValToInt, hSaInt]; omega
+              have hDyadEq : i64DyadicValAt eBase ⟨bvSum.toInt, eItem⟩ = i64DyadicValAt eBase r.st + i64DyadicValAt eBase ⟨val, eItem⟩ := by
+                unfold i64DyadicValAt; simp only [beq_false_of_ne hA0, beq_false_of_ne hV0, Bool.false_eq_true, ↓reduceIte]
+                have hP : ((2 ^ (r.st.exp2 - eBase).toNat : Nat) : Int) = ((2 ^ sh : Nat) : Int) * ((2 ^ (eItem - eBase).toNat : Nat) : Int) := by
+                  have hExp : (r.st.exp2 - eBase).toNat = sh + (eItem - eBase).toNat := by dsimp [sh]; omega
+                  rw [← Int.natCast_mul, ← Nat.pow_add, hExp]
+                by_cases hS0 : bvSum.toInt = 0
+                · simp only [hS0, beq_self_eq_true, ↓reduceIte]; rw [hS0] at hSumInt; rw [hP, ← Int.mul_assoc, ← Int.add_mul, ← hSumInt, Int.zero_mul]
+                · simp only [beq_false_of_ne hS0, Bool.false_eq_true, ↓reduceIte]; rw [hSumInt, hP, ← Int.mul_assoc, ← Int.add_mul]
+              unfold DirtyRecInv; refine ⟨hSumB.2.2, fun _ => hValGe, ?_⟩
+              have hD := hInv.2.2; cases hHas : r.hasDirty <;> rw [hHas] at hD <;> simp only [Bool.true_eq_false, ↓reduceIte] at hD ⊢
+              · rw [hDyadEq, hD]
+              · refine ⟨hD.1, ?_⟩; rw [hDyadEq, show S + i64DyadicValAt eBase ⟨val, eItem⟩ - (i64DyadicValAt eBase r.st + i64DyadicValAt eBase ⟨val, eItem⟩) = S - i64DyadicValAt eBase r.st by omega]; exact hD.2
+            · simp only [Bool.eq_false_iff.mpr hOk, Bool.false_eq_true, ↓reduceIte]; exact hFb
+          · simp only [decide_eq_false hCase3, Bool.false_eq_true, ↓reduceIte]; exact hFb
+  · intro p isPt eTop T x row r hEt hVal hX hK hRow
+    dsimp only []
+    intro hPtF hXFin hCsrNf0 hInv
+    have hSplit := epilogue_hot_and_indirect_cold_uvec2_split_exact p isPt eTop (fun _ => 0) T x row hEt (fun _ => by decide) hVal hX hK hRow
+    by_cases hG : voronoiDirtyGateCore13 r = true
+    · simp only [hG, ↓reduceIte]
+      have hVor := (voronoiDirtyGateCore13_sound_of_dirtyInv (-282) (nativeBf16ExactDotUnits (T.raw16 row) x T.K) r hInv hG).1
+      have hCsrZero : foldCsrNonFin x (quantizeBf16Tensor isPt eTop T).K (unpackChunkedRowCsrList (quantizeBf16Tensor isPt eTop T).K ((quantizeBf16Tensor isPt eTop T).rowCsrChunks row)) = ⟨0, by decide⟩ := Fin.ext hCsrNf0
+      have hNfEq := (hSplit.1 hPtF hXFin).trans hCsrZero
+      have hNatNf := (vulkan_runtime_row_nonfin_eq_native isPt eTop T x row hEt hVal hRow).symm.trans hNfEq
+      unfold nativeBf16RowOutputExact dyadicToBf16WithNonFin; rw [hNatNf]; exact hVor
+    · simp only [Bool.eq_false_iff.mpr hG, Bool.false_eq_true, ↓reduceIte]; exact hSplit.2.1
+
+/-- Early in-register fold (`mC_mid += 256 * mC_hh` BEFORE Pass 2+3), simultaneous `aHi`+`aLoS`
+    `<= 16 KiB` LDS layout (`0` extra bytes for `s_lds` transpose), `packI16x2` padding bijection,
+    `0x10000u` cold-sentinel paired store, and Segment `16` `D2pMoeSlabPack` + `d2p_cold_moe_uvec2`. -/
+def combineCoopMat4PassEarlyFold32 (cHH cMid cLL sumWHi sumAHi sumWLoS sumALoS : BitVec 32) : BitVec 32 × BitVec 32 :=
+  let foldedTop := cHH * 256#32 + cMid
+  (foldedTop + (sumWHi + sumAHi) * 128#32, cLL + (sumWLoS + sumALoS) * 128#32 + 1048576#32)
+
+def coopMatEarlyFoldAccVgprsPerLane (cmM cmN sg : Nat) : Nat := 2 * ((cmM * cmN) / sg)
+
+def d2pCoopMatSimultaneousSharedBytes (sg : VulkanSubgroupSize) (wg : VulkanWorkgroupSize) (cmM cmN padCols : Nat) : Nat :=
+  let nSg := wg.toNat / sg.toNat; let (mSub, nSub) := coopMatWgSubgrid nSg; let mRows := mSub * cmM; let nCols := nSub * cmN;
+  2 * mRows * (64 + padCols) + max (2 * nCols * (64 + padCols)) (nSg * (cmM * cmN * 4)) + 16 * nCols
+
+def packI16x2_32 (lo hi : Int) : BitVec 32 :=
+  (BitVec.ofInt 32 lo &&& 0xFFFF#32) ||| ((BitVec.ofInt 32 hi &&& 0xFFFF#32) <<< 16)
+
+def unpackI16Lo32 (w : BitVec 32) : Int := ((w <<< 16).sshiftRight 16).toInt
+def unpackI16Hi32 (w : BitVec 32) : Int := (w.sshiftRight 16).toInt
+
+def packColdMoeMeta32 (z tok : Nat) : BitVec 32 := (BitVec.ofNat 32 z <<< 16) ||| (BitVec.ofNat 32 tok &&& 0xFFFF#32)
+
+/-- **Supporting Theorem (`d2p_coopmat_proto_v2f_lds_early_fold_transpose_and_moe_slab_exact` — `Core Rule 13`):**
+    Certifies (1) early fold `foldedTop = 256 * cHH + cMid` fits `int32` (`<= 270,532,608 < 2^29`)
+    and matches `combineCoopMat4PassHorner32` while cutting peak `mC` VGPRs from `24 -> 16`,
+    (2) simultaneous `aHi`+`aLoS` + aliased `lds_C` + `LDS_META_A` + post-loop `s_lds` transpose
+    fits `<= 16,384 B` with even `mRows` (`HALF_M_SHIFT`, `0 OpUDiv`) across all `5` HW `CoopMat`
+    shapes and valid `(sg, wg)`, (3) `packI16x2_32` roundtrips `|sum| <= 8192` in `lds_W` padding,
+    (4) `0x10000` cold-sentinel paired `32`-bit store preserves hot pairs and never clobbers cold lanes,
+    and (5) `d2p_cold_moe_uvec2` `(z << 16) | tok` + `D2pMoeSlabPack` slice indirection bijections. -/
+theorem d2p_coopmat_proto_v2f_lds_early_fold_transpose_and_moe_slab_exact :
+    (∀ cHH cMid cLL sumWHi sumAHi sumWLoS sumALoS : Int,
+      cHH.natAbs ≤ 1048576 → cMid.natAbs ≤ 2097152 →
+      let bHH := BitVec.ofInt 32 cHH; let bMid := BitVec.ofInt 32 cMid
+      (bHH * 256#32 + bMid).toInt = 256 * cHH + cMid ∧ (bHH * 256#32 + bMid).toInt.natAbs ≤ 270532608 ∧
+      combineCoopMat4PassEarlyFold32 bHH bMid (BitVec.ofInt 32 cLL) (BitVec.ofInt 32 sumWHi) (BitVec.ofInt 32 sumAHi) (BitVec.ofInt 32 sumWLoS) (BitVec.ofInt 32 sumALoS) =
+      combineCoopMat4PassHorner32 bHH bMid (BitVec.ofInt 32 cLL) (BitVec.ofInt 32 sumWHi) (BitVec.ofInt 32 sumAHi) (BitVec.ofInt 32 sumWLoS) (BitVec.ofInt 32 sumALoS)) ∧
+    (∀ (sg : VulkanSubgroupSize) (wg : VulkanWorkgroupSize) (cmM cmN cmK : Nat),
+      coopMatShapeValidForSg sg cmM cmN cmK = true → sg.toNat ≤ wg.toNat →
+      let nSg := wg.toNat / sg.toNat; let (mSub, nSub) := coopMatWgSubgrid nSg; let mRows := mSub * cmM; let nCols := nSub * cmN;
+      d2pCoopMatSimultaneousSharedBytes sg wg cmM cmN d2pTilePadCols ≤ vk13MinSharedMemBytes ∧
+      mRows * nCols * 4 ≤ d2pCoopMatSimultaneousSharedBytes sg wg cmM cmN d2pTilePadCols ∧
+      mRows % 2 = 0 ∧ coopMatEarlyFoldAccVgprsPerLane cmM cmN sg.toNat ≤ 16) ∧
+    (∀ lo hi : Int, lo.natAbs ≤ 8192 → hi.natAbs ≤ 8192 →
+      unpackI16Lo32 (packI16x2_32 lo hi) = lo ∧ unpackI16Hi32 (packI16x2_32 lo hi) = hi) ∧
+    (∀ v0 v1 : Nat, v0 ≤ 65536 → v1 ≤ 65536 →
+      (((v0 ||| v1) &&& 65536) = 0 ↔ (v0 < 65536 ∧ v1 < 65536)) ∧
+      (v0 < 65536 → v1 < 65536 →
+        let packed := BitVec.ofNat 32 v0 ||| (BitVec.ofNat 32 v1 <<< 16);
+        (packed &&& 0xFFFF#32).toNat = v0 ∧ (packed >>> 16).toNat = v1)) ∧
+    (∀ z tok : Nat, z < 65536 → tok < 65536 →
+      ((packColdMoeMeta32 z tok >>> 16).toNat = z ∧ (packColdMoeMeta32 z tok &&& 0xFFFF#32).toNat = tok)) ∧
+    (∀ (slab : Nat → BitVec 32) (baseOf : Nat → Nat → Nat) (e p off : Nat),
+      (fun idx => slab (baseOf e p + idx)) off = slab (baseOf e p + off)) := by
+  refine ⟨?_, ?_, ?_, ?_, ?_, fun _ _ _ _ _ => rfl⟩
+  · intro cHH cMid cLL sumWHi sumAHi sumWLoS sumALoS hHH hMid
+    dsimp only []
+    have hFold : (BitVec.ofInt 32 cHH * 256#32 + BitVec.ofInt 32 cMid).toInt = 256 * cHH + cMid := by
+      rw [show (256#32 : BitVec 32) = BitVec.ofInt 32 256 from rfl, ← BitVec.ofInt_mul, ← BitVec.ofInt_add]
+      rw [bv32_toInt_ofInt_signed _ (by unfold InSigned32; omega)]; omega
+    refine ⟨hFold, by omega, ?_⟩
+    unfold combineCoopMat4PassEarlyFold32 combineCoopMat4PassHorner32; dsimp only []
+    rw [BitVec.add_assoc]
+  · intro sg wg cmM cmN cmK hV hLe
+    have hMem : (cmM, cmN, cmK) ∈ validHwCoopMatShapes := List.contains_iff_mem.mp (Bool.and_eq_true_iff.mp hV).1
+    simp only [validHwCoopMatShapes, List.mem_cons, List.not_mem_nil, or_false] at hMem
+    rcases hMem with h | h | h | h | h <;> (injection h with h1 h2; injection h2 with h3 h4; subst h1 h3 h4; cases sg <;> cases wg <;> revert hV hLe <;> decide)
+  · intro lo hi hLo hHi
+    have hLoN : (BitVec.ofInt 32 lo &&& 0xFFFF#32).toNat = (lo + 65536).toNat % 65536 := by
+      rw [BitVec.toNat_and, BitVec.toNat_ofInt, show (0xFFFF#32 : BitVec 32).toNat = 2 ^ 16 - 1 by decide, Nat.and_two_pow_sub_one_eq_mod _ 16]
+      have h1 : (lo % (2 ^ 32 : Int)).toNat % 65536 = (lo + 65536).toNat % 65536 := by omega
+      exact h1
+    have hHiN : (BitVec.ofInt 32 hi &&& 0xFFFF#32).toNat = (hi + 65536).toNat % 65536 := by
+      rw [BitVec.toNat_and, BitVec.toNat_ofInt, show (0xFFFF#32 : BitVec 32).toNat = 2 ^ 16 - 1 by decide, Nat.and_two_pow_sub_one_eq_mod _ 16]
+      have h1 : (hi % (2 ^ 32 : Int)).toNat % 65536 = (hi + 65536).toNat % 65536 := by omega
+      exact h1
+    have hPack : (packI16x2_32 lo hi).toNat = ((hi + 65536).toNat % 65536) * 65536 + ((lo + 65536).toNat % 65536) := by
+      unfold packI16x2_32
+      have hLtL : (BitVec.ofInt 32 lo &&& 0xFFFF#32).toNat < 2 ^ 16 := by rw [hLoN]; exact Nat.mod_lt _ (by decide)
+      have hLtH : (BitVec.ofInt 32 hi &&& 0xFFFF#32).toNat < 2 ^ 16 := by rw [hHiN]; exact Nat.mod_lt _ (by decide)
+      rw [BitVec.toNat_or, BitVec.toNat_shiftLeft, Nat.shiftLeft_eq, Nat.mod_eq_of_lt (by omega : (BitVec.ofInt 32 hi &&& 0xFFFF#32).toNat * 2 ^ 16 < 2 ^ 32)]
+      rw [Nat.or_comm]; have hS := shiftLeft_or_eq_mul_add (BitVec.ofInt 32 hi &&& 0xFFFF#32).toNat (BitVec.ofInt 32 lo &&& 0xFFFF#32).toNat 16 hLtL
+      rw [Nat.shiftLeft_eq] at hS; rw [hS, hLoN, hHiN]
+    constructor
+    · unfold unpackI16Lo32; rw [BitVec.toInt_sshiftRight, Int.shiftRight_eq_div_pow, BitVec.toInt_eq_toNat_cond, BitVec.toNat_shiftLeft, hPack, Nat.shiftLeft_eq]
+      have hMod32 : ((((hi + 65536).toNat % 65536) * 65536 + (lo + 65536).toNat % 65536) * 65536) % 2 ^ 32 = ((lo + 65536).toNat % 65536) * 65536 := by
+        have h1 : (((hi + 65536).toNat % 65536) * 65536 + (lo + 65536).toNat % 65536) * 65536 = ((lo + 65536).toNat % 65536) * 65536 + ((hi + 65536).toNat % 65536) * 2 ^ 32 := by omega
+        rw [h1, Nat.add_mul_mod_self_right, Nat.mod_eq_of_lt (by have := Nat.mod_lt (lo + 65536).toNat (by decide : 0 < 65536); omega)]
+      rw [show (2 ^ 16 : Nat) = 65536 by decide, hMod32]; split <;> omega
+    · unfold unpackI16Hi32; rw [BitVec.toInt_sshiftRight, Int.shiftRight_eq_div_pow, BitVec.toInt_eq_toNat_cond, hPack]
+      have hLtL := Nat.mod_lt (lo + 65536).toNat (by decide : 0 < 65536)
+      have hLtH := Nat.mod_lt (hi + 65536).toNat (by decide : 0 < 65536)
+      split <;> omega
+  · intro v0 v1 h0 h1
+    constructor
+    · have hAnd : ((v0 ||| v1) &&& 65536) = (v0 &&& 65536) ||| (v1 &&& 65536) := by
+        apply Nat.eq_of_testBit_eq; intro i; simp only [Nat.testBit_and, Nat.testBit_or]
+        cases v0.testBit i <;> cases v1.testBit i <;> cases Nat.testBit 65536 i <;> rfl
+      have hBit : ∀ x ≤ 65536, (x &&& 65536 = 0 ↔ x < 65536) := fun x hx => by
+        rcases Nat.lt_or_eq_of_le hx with hLt | rfl
+        · have hZ : x &&& 65536 = 0 := by
+            have hT : ∀ i, (x &&& 65536).testBit i = false := fun i => by
+              rw [Nat.testBit_and]; by_cases hi : i = 16
+              · subst hi; rw [Nat.testBit_lt_two_pow hLt]; rfl
+              · have h65 : (65536 : Nat).testBit i = false := by
+                  rw [show (65536 : Nat) = 2 ^ 16 by decide, Nat.testBit_two_pow]; simp [Ne.symm hi]
+                rw [h65, Bool.and_false]
+            exact Nat.eq_of_testBit_eq fun i => by rw [hT i, Nat.zero_testBit]
+          exact ⟨fun _ => hLt, fun _ => hZ⟩
+        · exact ⟨fun h => absurd h (by decide), fun h => by omega⟩
+      have hOrZ : ∀ a b : Nat, a ||| b = 0 → a = 0 ∧ b = 0 := fun a b h =>
+        ⟨Nat.eq_of_testBit_eq fun i => by have ht := congrArg (·.testBit i) h; simp only [Nat.testBit_or, Nat.zero_testBit, Bool.or_eq_false_iff] at ht ⊢; exact ht.1,
+         Nat.eq_of_testBit_eq fun i => by have ht := congrArg (·.testBit i) h; simp only [Nat.testBit_or, Nat.zero_testBit, Bool.or_eq_false_iff] at ht ⊢; exact ht.2⟩
+      rw [hAnd]; constructor
+      · intro hZ; exact ⟨(hBit v0 h0).mp (hOrZ _ _ hZ).1, (hBit v1 h1).mp (hOrZ _ _ hZ).2⟩
+      · intro ⟨hL0, hL1⟩; rw [(hBit v0 h0).mpr hL0, (hBit v1 h1).mpr hL1]; rfl
+    · intro hL0 hL1; dsimp only []
+      have hS := shiftLeft_or_eq_mul_add v1 v0 16 hL0
+      have hP : (BitVec.ofNat 32 v0 ||| (BitVec.ofNat 32 v1 <<< 16)).toNat = v1 * 65536 + v0 := by
+        rw [BitVec.toNat_or, BitVec.toNat_shiftLeft, BitVec.toNat_ofNat, BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by omega), Nat.mod_eq_of_lt (by omega), Nat.shiftLeft_eq, Nat.mod_eq_of_lt (by omega), Nat.or_comm]
+        rw [Nat.shiftLeft_eq] at hS; exact hS
+      exact ⟨by rw [BitVec.toNat_and, hP, show (0xFFFF#32 : BitVec 32).toNat = 2 ^ 16 - 1 by decide, Nat.and_two_pow_sub_one_eq_mod _ 16]; omega,
+        by rw [BitVec.toNat_ushiftRight, Nat.shiftRight_eq_div_pow, hP]; omega⟩
+  · intro z tok hZ hT
+    have hS := shiftLeft_or_eq_mul_add z tok 16 hT
+    have hP : (packColdMoeMeta32 z tok).toNat = z * 65536 + tok := by
+      unfold packColdMoeMeta32
+      rw [BitVec.toNat_or, BitVec.toNat_shiftLeft, BitVec.toNat_and, BitVec.toNat_ofNat, BitVec.toNat_ofNat,
+        Nat.mod_eq_of_lt (by omega), Nat.mod_eq_of_lt (by omega), show (0xFFFF#32 : BitVec 32).toNat = 2 ^ 16 - 1 by decide,
+        Nat.and_two_pow_sub_one_eq_mod _ 16, Nat.mod_eq_of_lt (by omega : tok < 2 ^ 32), Nat.mod_eq_of_lt (by omega : tok < 2 ^ 16)]
+      exact hS
+    exact ⟨by rw [BitVec.toNat_ushiftRight, Nat.shiftRight_eq_div_pow, hP]; omega,
+      by rw [BitVec.toNat_and, hP, show (0xFFFF#32 : BitVec 32).toNat = 2 ^ 16 - 1 by decide, Nat.and_two_pow_sub_one_eq_mod _ 16]; omega⟩
+
+/-- **Segment `19D` (`PROTO_V3b`) Dual-Window `B1` (`de ∈ [8..15]`) `BF16` Activation Slicer & Double
+    In-Register Horner-Fold `CoopMat` Combiner (`0` Extra `coopmat` VGPRs, `0` Extra LDS Bytes):**
+    Captures activation tail lanes with `de = eActTop - exp8 ∈ [8..15]` at `2^(-8) × B0` scale (`q1 ∈ [-32640, 32640]`),
+    folding `mC_mid = 256 * c0HH + c0Mid + c1HH` and `mC_ll = 256 * (c0LL + c1Mid) + c1LL` in signed `int32`
+    with `int64` `bot64 = c_last + bias_bot` and `dense64 = (top32 << 16) + bot64 == 256 * S_0 + S_1`. -/
+def sliceBfp16ActB1Lane (eActTop x16 : Nat) : Bfp16ActLane :=
+  let s := x16 / 32768
+  let e := (x16 / 128) % 256
+  let m := x16 % 128
+  if eActTop ≥ 8 ∧ 1 ≤ e ∧ e ≤ 254 ∧ e ≤ eActTop - 8 ∧ eActTop - e ≤ 15 then
+    let sh1 := 15 - (eActTop - e)
+    let mag : Int := (((128 + m) * (2 ^ sh1) : Nat) : Int)
+    { aDense := if s = 1 then -mag else mag, hasTail := false, tailRaw16 := 0 }
+  else
+    { aDense := 0, hasTail := true, tailRaw16 := x16 }
+
+def combineCoopMatDualWindowV3b (c0HH c0Mid c0LL c1HH c1Mid c1LL sumWHi sumWLoS sumAHi sumALoS sumTHi sumTLoS : Int) :
+    BitVec 32 × BitVec 32 × BitVec 32 × BitVec 32 × BitVec 64 × BitVec 64 :=
+  let mCMid := BitVec.ofInt 32 c0HH * 256#32 + BitVec.ofInt 32 c0Mid + BitVec.ofInt 32 c1HH
+  let mCLL := (BitVec.ofInt 32 c0LL + BitVec.ofInt 32 c1Mid) * 256#32 + BitVec.ofInt 32 c1LL
+  let top32 := mCMid + (BitVec.ofInt 32 sumWHi + BitVec.ofInt 32 sumAHi) * 128#32
+  let biasMid := (BitVec.ofInt 32 sumWLoS + BitVec.ofInt 32 sumALoS + BitVec.ofInt 32 sumWHi + BitVec.ofInt 32 sumTHi) * 128#32 + 1048576#32
+  let biasLo := (BitVec.ofInt 32 sumWLoS + BitVec.ofInt 32 sumTLoS) * 128#32 + 1048576#32
+  let biasBot := (biasMid <<< 8) + biasLo
+  let bot64 := BitVec.ofInt 64 mCLL.toInt + BitVec.ofInt 64 biasBot.toInt
+  let dense64 := (BitVec.ofInt 64 top32.toInt <<< 16) + bot64
+  (mCMid, mCLL, top32, biasBot, bot64, dense64)
+
+/-- **Supporting Theorem (`d2p_coopmat_proto_v3b_dual_window_b1_horner_fold_exact` — `Core Rule 13`):**
+    Certifies all `PROTO_V3b` mathematical invariants:
+    1. `sliceBfp16ActB1Lane` captures `de ∈ [8..15]` into `[-32640, 32640]` with exact `2^(-8)` dyadic partition
+       (`a0 + b1/256 + rem == x16`), exact `(qp >> 8) - 128 = d2pSplitWHi q`, `(qp & 0xFF) - 128 = d2pSplitLoSigned q`
+       (`0x80 ^ byte` packing + `sum_tlos` `-128 + (qp & 0xFF)` delta).
+    2. Double in-register Horner fold (`mCMid`, `mCLL`), `top32`, and `biasBot` never overflow signed `int32`
+       (`|mCMid| ≤ 271,581,184`, `|mCLL| ≤ 806,354,944`, `|top32| ≤ 273,678,336`, `|biasBot| ≤ 1,345,323,008`),
+       `bot64` & `dense64` equal exact `256 * S_0 + S_1` in signed `int64` (`|dense64| < 2^45`), and folding
+       `tailWin` (`|tailWin| ≤ 64 * 32768 * 255 * 65536`) at `wsh = 8` stays strictly `< 2^54 < 2^61`.
+    3. Zero-extra-LDS `wLoS` padding slot bound `nCols ≤ 4 * mRows` (`t_wg / 4 < mRows`) holds across all `5`
+       hardware `CoopMat` shapes and all valid `(sg, wg)` with `d2pCoopMatSimultaneousSharedBytes ≤ 16,384 B`. -/
+theorem d2p_coopmat_proto_v3b_dual_window_b1_horner_fold_exact :
+    (∀ eActTop x16 : Nat, eActTop ≤ 254 → x16 < 65536 →
+      let a0 := sliceBfp16ActLane eActTop x16;
+      let b1 := sliceBfp16ActB1Lane eActTop x16;
+      -32640 ≤ b1.aDense ∧ b1.aDense ≤ 32640 ∧
+      (b1.hasTail = true → b1.aDense = 0 ∧ b1.tailRaw16 = x16) ∧
+      (((b1.aDense + 32768).toNat / 256 : Nat) : Int) - 128 = d2pSplitWHi b1.aDense ∧
+      (((b1.aDense + 32768).toNat % 256 : Nat) : Int) - 128 = d2pSplitLoSigned b1.aDense ∧
+      ((x16 / 128) % 256 < 255 →
+        256 * (a0.aDense * ((2 ^ eActTop : Nat) : Int)) +
+          (if a0.hasTail then b1.aDense * ((2 ^ eActTop : Nat) : Int) +
+            (if b1.hasTail then 256 * bf16UnitsAtNeg141 b1.tailRaw16 else 0) else 0) =
+        256 * bf16UnitsAtNeg141 x16)) ∧
+    (∀ c0HH c0Mid c0LL c1HH c1Mid c1LL sumWHi sumWLoS sumAHi sumALoS sumTHi sumTLoS tailWin : Int,
+      c0HH.natAbs ≤ 1048576 → c0Mid.natAbs ≤ 2097152 → c0LL.natAbs ≤ 1048576 →
+      c1HH.natAbs ≤ 1048576 → c1Mid.natAbs ≤ 2097152 → c1LL.natAbs ≤ 1048576 →
+      sumWHi.natAbs ≤ 8192 → sumWLoS.natAbs ≤ 8192 → sumAHi.natAbs ≤ 8192 →
+      sumALoS.natAbs ≤ 8192 → sumTHi.natAbs ≤ 8192 → sumTLoS.natAbs ≤ 8192 →
+      tailWin.natAbs ≤ 64 * 32768 * 255 * 65536 →
+      let (mCMid, mCLL, top32, biasBot, _bot64, dense64) :=
+        combineCoopMatDualWindowV3b c0HH c0Mid c0LL c1HH c1Mid c1LL sumWHi sumWLoS sumAHi sumALoS sumTHi sumTLoS;
+      let s0 := 65536 * c0HH + 256 * (c0Mid + 128 * (sumWHi + sumAHi)) + (c0LL + 128 * (sumWLoS + sumALoS) + 1048576);
+      let s1 := 65536 * c1HH + 256 * (c1Mid + 128 * (sumWHi + sumTHi)) + (c1LL + 128 * (sumWLoS + sumTLoS) + 1048576);
+      mCMid.toInt.natAbs ≤ 271581184 ∧ mCLL.toInt.natAbs ≤ 806354944 ∧
+      top32.toInt.natAbs ≤ 273678336 ∧ biasBot.toInt.natAbs ≤ 1345323008 ∧
+      dense64.toInt = 256 * s0 + s1 ∧
+      dense64.toInt.natAbs < 2 ^ 45 ∧
+      (256 * dense64.toInt + tailWin).natAbs < 2 ^ 54) ∧
+    (∀ (sg : VulkanSubgroupSize) (wg : VulkanWorkgroupSize) (cmM cmN cmK : Nat),
+      coopMatShapeValidForSg sg cmM cmN cmK = true → sg.toNat ≤ wg.toNat →
+      let nSg := wg.toNat / sg.toNat; let (mSub, nSub) := coopMatWgSubgrid nSg;
+      nSub * cmN ≤ 4 * (mSub * cmM) ∧
+      d2pCoopMatSimultaneousSharedBytes sg wg cmM cmN d2pTilePadCols ≤ vk13MinSharedMemBytes) := by
+  refine ⟨?_, ?_, ?_⟩
+  · intro eActTop x16 hEt hX
+    have hA0 := sliceBfp16ActLane_exact eActTop x16 hEt hX
+    let s := x16 / 32768; let e := (x16 / 128) % 256; let m := x16 % 128
+    have hSplitEq : ∀ q : Int, -32640 ≤ q → q ≤ 32640 →
+        ((((q + 32768).toNat / 256 : Nat) : Int) - 128 = d2pSplitWHi q) ∧
+        ((((q + 32768).toNat % 256 : Nat) : Int) - 128 = d2pSplitLoSigned q) := by
+      intro q hLo hHi; unfold d2pSplitWHi d2pSplitLoSigned d2pSplitWLo; omega
+    by_cases hIn : eActTop ≥ 8 ∧ 1 ≤ e ∧ e ≤ 254 ∧ e ≤ eActTop - 8 ∧ eActTop - e ≤ 15
+    · let mag : Int := (((128 + m) * 2 ^ (15 - (eActTop - e)) : Nat) : Int)
+      let q : Int := if s = 1 then -mag else mag
+      have hB1 : sliceBfp16ActB1Lane eActTop x16 = { aDense := q, hasTail := false, tailRaw16 := 0 } := by
+        unfold sliceBfp16ActB1Lane; dsimp only [q, mag, s, e, m]
+        split
+        · rfl
+        · contradiction
+      dsimp only []; rw [hB1]; dsimp only []
+      have hSh : 15 - (eActTop - e) ≤ 7 := by dsimp only [e]; omega
+      have hPowLe : 2 ^ (15 - (eActTop - e)) ≤ 128 := by
+        have := Nat.pow_le_pow_right (by decide : 0 < 2) hSh; exact Nat.le_trans this (by decide)
+      have hMagLe : (128 + m) * 2 ^ (15 - (eActTop - e)) ≤ 32640 := by
+        have h1 : 128 + m ≤ 255 := by dsimp only [m]; omega
+        exact Nat.le_trans (Nat.mul_le_mul h1 hPowLe) (by decide)
+      have hQBounds : -32640 ≤ q ∧ q ≤ 32640 := by
+        dsimp only [q, mag]; split <;> omega
+      have hSp := hSplitEq q hQBounds.1 hQBounds.2
+      refine ⟨hQBounds.1, hQBounds.2, (fun h => absurd h (by decide)), hSp.1, hSp.2, ?_⟩
+      intro hFin
+      have hB1Eq : q * ((2 ^ eActTop : Nat) : Int) = 256 * bf16UnitsAtNeg141 x16 := by
+        have hPowEq : (2 ^ (15 - (eActTop - e)) : Nat) * 2 ^ eActTop = 256 * 2 ^ (e + 7) := by
+          rw [← Nat.pow_add, show (256 : Nat) = 2 ^ 8 by decide, ← Nat.pow_add]; congr 1; dsimp only [e]; omega
+        have hNatMul : (128 + m) * 2 ^ (15 - (eActTop - e)) * 2 ^ eActTop = 256 * ((128 + m) * 2 ^ (e + 7)) := by
+          rw [Nat.mul_assoc, hPowEq, Nat.mul_left_comm]
+        have hIntMul : mag * ((2 ^ eActTop : Nat) : Int) = 256 * (((128 + m) * 2 ^ (e + 7) : Nat) : Int) := by
+          dsimp only [mag]; rw [show (256 : Int) = ((256 : Nat) : Int) from rfl, ← Int.natCast_mul, ← Int.natCast_mul, hNatMul]
+        unfold bf16UnitsAtNeg141
+        have hE0 : (x16 / 128) % 256 ≠ 0 := by dsimp only [e] at hIn; omega
+        have hSMod : (x16 / 32768) % 2 = s := by dsimp only [s]; omega
+        simp only [beq_false_of_ne hE0, Bool.false_eq_true, ↓reduceIte, hSMod]
+        change q * ((2 ^ eActTop : Nat) : Int) =
+          256 * (if (s == 1) = true then -(((128 + m) * 2 ^ (e + 7) : Nat) : Int) else (((128 + m) * 2 ^ (e + 7) : Nat) : Int))
+        dsimp only [q]
+        by_cases hs : s = 1
+        · simp only [hs, beq_self_eq_true, ↓reduceIte]; rw [Int.neg_mul, Int.mul_neg, hIntMul]
+        · simp only [hs, beq_false_of_ne hs, Bool.false_eq_true, ↓reduceIte]; exact hIntMul
+      have hA0Fin := hA0.2.2.2 hFin
+      cases hT : (sliceBfp16ActLane eActTop x16).hasTail
+      · simp only [hT, Bool.false_eq_true, ↓reduceIte, Int.add_zero] at hA0Fin ⊢; omega
+      · simp only [hT, ↓reduceIte, Bool.false_eq_true, Int.add_zero] at hA0Fin ⊢
+        have hZ := (hA0.2.2.1 hT).1; rw [hZ, Int.zero_mul, Int.mul_zero, Int.zero_add]; exact hB1Eq
+    · have hB1 : sliceBfp16ActB1Lane eActTop x16 = { aDense := 0, hasTail := true, tailRaw16 := x16 } := by
+        unfold sliceBfp16ActB1Lane; dsimp only []; dsimp only [e] at hIn
+        split
+        · contradiction
+        · rfl
+      dsimp only []; rw [hB1]; dsimp only []
+      have hSp := hSplitEq 0 (by omega) (by omega)
+      refine ⟨by omega, by omega, fun _ => ⟨rfl, rfl⟩, hSp.1, hSp.2, ?_⟩
+      intro hFin; have hA0Fin := hA0.2.2.2 hFin
+      cases hT : (sliceBfp16ActLane eActTop x16).hasTail
+      · simp only [hT, Bool.false_eq_true, ↓reduceIte, Int.add_zero] at hA0Fin ⊢; omega
+      · simp only [hT, ↓reduceIte, Int.zero_mul, Int.zero_add] at hA0Fin ⊢
+        rw [(hA0.2.2.1 hT).2] at hA0Fin; omega
+  · intro c0HH c0Mid c0LL c1HH c1Mid c1LL sumWHi sumWLoS sumAHi sumALoS sumTHi sumTLoS tailWin
+      h0HH h0Mid h0LL h1HH h1Mid h1LL hWH hWL hAH hAL hTH hTL hTW
+    have hAbs : ∀ (x : Int) (B : Nat), x.natAbs ≤ B → -(B : Int) ≤ x ∧ x ≤ (B : Int) := fun x B h => by omega
+    have ⟨h0HH_l, h0HH_u⟩ := hAbs _ _ h0HH; clear h0HH
+    have ⟨h0Mid_l, h0Mid_u⟩ := hAbs _ _ h0Mid; clear h0Mid
+    have ⟨h0LL_l, h0LL_u⟩ := hAbs _ _ h0LL; clear h0LL
+    have ⟨h1HH_l, h1HH_u⟩ := hAbs _ _ h1HH; clear h1HH
+    have ⟨h1Mid_l, h1Mid_u⟩ := hAbs _ _ h1Mid; clear h1Mid
+    have ⟨h1LL_l, h1LL_u⟩ := hAbs _ _ h1LL; clear h1LL
+    have ⟨hWH_l, hWH_u⟩ := hAbs _ _ hWH; clear hWH
+    have ⟨hWL_l, hWL_u⟩ := hAbs _ _ hWL; clear hWL
+    have ⟨hAH_l, hAH_u⟩ := hAbs _ _ hAH; clear hAH
+    have ⟨hAL_l, hAL_u⟩ := hAbs _ _ hAL; clear hAL
+    have ⟨hTH_l, hTH_u⟩ := hAbs _ _ hTH; clear hTH
+    have ⟨hTL_l, hTL_u⟩ := hAbs _ _ hTL; clear hTL
+    have ⟨hTW_l, hTW_u⟩ := hAbs _ _ hTW; clear hTW; clear hAbs
+    unfold combineCoopMatDualWindowV3b; dsimp only []
+    have h256 : (256#32 : BitVec 32) = BitVec.ofInt 32 256 := by decide
+    have h128 : (128#32 : BitVec 32) = BitVec.ofInt 32 128 := by decide
+    have h1M : (1048576#32 : BitVec 32) = BitVec.ofInt 32 1048576 := by decide
+    have h64K : (65536#64 : BitVec 64) = BitVec.ofInt 64 65536 := by decide
+    have hSh8 : ∀ x : BitVec 32, x <<< 8 = x * 256#32 := fun x => by
+      apply BitVec.eq_of_toNat_eq; rw [BitVec.toNat_shiftLeft, BitVec.toNat_mul, Nat.shiftLeft_eq]
+      have : (256#32 : BitVec 32).toNat = 2 ^ 8 := by decide
+      rw [this]
+    have hSh16 : ∀ x : BitVec 64, x <<< 16 = x * 65536#64 := fun x => by
+      apply BitVec.eq_of_toNat_eq; rw [BitVec.toNat_shiftLeft, BitVec.toNat_mul, Nat.shiftLeft_eq]
+      have : (65536#64 : BitVec 64).toNat = 2 ^ 16 := by decide
+      rw [this]
+    have hMM : (BitVec.ofInt 32 c0HH * 256#32 + BitVec.ofInt 32 c0Mid + BitVec.ofInt 32 c1HH).toInt = 256 * c0HH + c0Mid + c1HH := by
+      rw [h256, ← BitVec.ofInt_mul, ← BitVec.ofInt_add, ← BitVec.ofInt_add]
+      rw [bv32_toInt_ofInt_signed _ (by unfold InSigned32; omega)]; omega
+    have hML : ((BitVec.ofInt 32 c0LL + BitVec.ofInt 32 c1Mid) * 256#32 + BitVec.ofInt 32 c1LL).toInt = 256 * (c0LL + c1Mid) + c1LL := by
+      rw [h256, ← BitVec.ofInt_add, ← BitVec.ofInt_mul, ← BitVec.ofInt_add]
+      rw [bv32_toInt_ofInt_signed _ (by unfold InSigned32; omega)]; omega
+    have hTop : (BitVec.ofInt 32 c0HH * 256#32 + BitVec.ofInt 32 c0Mid + BitVec.ofInt 32 c1HH + (BitVec.ofInt 32 sumWHi + BitVec.ofInt 32 sumAHi) * 128#32).toInt =
+        256 * c0HH + c0Mid + c1HH + 128 * (sumWHi + sumAHi) := by
+      rw [h256, h128, ← BitVec.ofInt_mul, ← BitVec.ofInt_add, ← BitVec.ofInt_add, ← BitVec.ofInt_add, ← BitVec.ofInt_mul, ← BitVec.ofInt_add]
+      rw [bv32_toInt_ofInt_signed _ (by unfold InSigned32; omega)]; omega
+    have hBB : (((BitVec.ofInt 32 sumWLoS + BitVec.ofInt 32 sumALoS + BitVec.ofInt 32 sumWHi + BitVec.ofInt 32 sumTHi) * 128#32 + 1048576#32) <<< 8 +
+        ((BitVec.ofInt 32 sumWLoS + BitVec.ofInt 32 sumTLoS) * 128#32 + 1048576#32)).toInt =
+        256 * ((sumWLoS + sumALoS + sumWHi + sumTHi) * 128 + 1048576) + ((sumWLoS + sumTLoS) * 128 + 1048576) := by
+      rw [hSh8, h256, h128, h1M]
+      repeat rw [← BitVec.ofInt_add]
+      repeat rw [← BitVec.ofInt_mul]
+      repeat rw [← BitVec.ofInt_add]
+      repeat rw [← BitVec.ofInt_mul]
+      repeat rw [← BitVec.ofInt_add]
+      rw [bv32_toInt_ofInt_signed _ (by unfold InSigned32; omega)]; omega
+    have hD64 : ((BitVec.ofInt 64 (BitVec.ofInt 32 c0HH * 256#32 + BitVec.ofInt 32 c0Mid + BitVec.ofInt 32 c1HH + (BitVec.ofInt 32 sumWHi + BitVec.ofInt 32 sumAHi) * 128#32).toInt <<< 16) +
+        (BitVec.ofInt 64 ((BitVec.ofInt 32 c0LL + BitVec.ofInt 32 c1Mid) * 256#32 + BitVec.ofInt 32 c1LL).toInt +
+         BitVec.ofInt 64 (((BitVec.ofInt 32 sumWLoS + BitVec.ofInt 32 sumALoS + BitVec.ofInt 32 sumWHi + BitVec.ofInt 32 sumTHi) * 128#32 + 1048576#32) <<< 8 +
+          ((BitVec.ofInt 32 sumWLoS + BitVec.ofInt 32 sumTLoS) * 128#32 + 1048576#32)).toInt)).toInt =
+        65536 * (256 * c0HH + c0Mid + c1HH + 128 * (sumWHi + sumAHi)) +
+        (256 * (c0LL + c1Mid) + c1LL + 256 * ((sumWLoS + sumALoS + sumWHi + sumTHi) * 128 + 1048576) + ((sumWLoS + sumTLoS) * 128 + 1048576)) := by
+      rw [hTop, hML, hBB, hSh16, h64K, ← BitVec.ofInt_mul, ← BitVec.ofInt_add, ← BitVec.ofInt_add]
+      rw [bv64_toInt_ofInt_window _ (by unfold i64WindowLimit; omega)]; omega
+    rw [hD64, hMM, hML, hTop, hBB]
+    clear hMM hML hTop hBB hD64 hSh8 hSh16 h256 h128 h1M h64K
+    refine ⟨by omega, by omega, by omega, by omega, by omega, by omega, by omega⟩
+  · intro sg wg cmM cmN cmK hV hLe
+    have hMem : (cmM, cmN, cmK) ∈ validHwCoopMatShapes := List.contains_iff_mem.mp (Bool.and_eq_true_iff.mp hV).1
+    simp only [validHwCoopMatShapes, List.mem_cons, List.not_mem_nil, or_false] at hMem
+    rcases hMem with h | h | h | h | h <;> (injection h with h1 h2; injection h2 with h3 h4; subst h1 h3 h4; cases sg <;> cases wg <;> revert hV hLe <;> decide)
+
+/-- `PROTO_V4` zero-extra-LDS `ma0` bit-packing of `(eActTop, hasRem0, colL0, hasB1, x16)`
+    into `[7:0] | [8] | [14:9] | [15] | [31:16]` (`8 + 1 + 6 + 1 + 16 = 32` bits). -/
+def packActMeta0Rem0V4 (eActTop hasRem0 colL0 hasB1 x16 : Nat) : BitVec 32 :=
+  (BitVec.ofNat 32 eActTop &&& 0xFF#32) |||
+  ((BitVec.ofNat 32 hasRem0 &&& 1#32) <<< 8) |||
+  ((BitVec.ofNat 32 colL0 &&& 63#32) <<< 9) |||
+  ((BitVec.ofNat 32 hasB1 &&& 1#32) <<< 15) |||
+  ((BitVec.ofNat 32 x16 &&& 0xFFFF#32) <<< 16)
+
+/-- `PROTO_V4` inline unpacked two's-complement fast-add (`d2p_try_fast_add_unpacked`):
+    returns `some (acc', exp2')` iff lossless in-place merge succeeds within `[-2^61, 2^61)`,
+    otherwise `none` (defers to the single-site `slow_mask` `d2pFastMergeRaw` fallback). -/
+def d2pTryFastAddUnpacked (acc exp2 val eItem : Int) : Option (Int × Int) :=
+  if val == 0 then some (acc, exp2)
+  else
+    let bvVal := BitVec.ofInt 64 val
+    let bvA := BitVec.ofInt 64 acc
+    if acc == 0 then
+      if inSigned61Range64 bvVal then some (val, eItem) else none
+    else if decide (0 ≤ eItem - exp2 ∧ eItem - exp2 ≤ 24) then
+      let sh := (eItem - exp2).toNat
+      let bvSv := bvVal <<< sh
+      let bvSum := bvA + bvSv
+      if (bvSv.sshiftRight sh == bvVal) && inSigned61Range64 bvSv && inSigned61Range64 bvSum then
+        some (bvSum.toInt, exp2)
+      else none
+    else if decide (0 < exp2 - eItem ∧ exp2 - eItem ≤ 24) then
+      let sh := (exp2 - eItem).toNat
+      let bvSa := bvA <<< sh
+      let bvSum := bvSa + bvVal
+      if (bvSa.sshiftRight sh == bvA) && inSigned61Range64 bvSa && inSigned61Range64 bvSum then
+        some (bvSum.toInt, eItem)
+      else none
+    else none
+
+/-- `PROTO_V4` Phase E `32`-octave exact integer `Row-CSR` window accumulator. -/
+def d2pCsrWin32Accum (csrBase : Int) (items : List (Int × Int)) : Int :=
+  items.foldl (fun acc it => acc + it.1 * ((2 ^ (it.2 - csrBase).toNat : Nat) : Int)) 0
+
+/-- **Supporting Theorem (`d2p_coopmat_proto_v4_presliced_b1_rem0_unpacked_and_csr_win32_exact` — `Core Rule 13`):**
+    Certifies all `PROTO_V4` (`d2p_act_slice.comp` `emit_norm & 4` + `gemm_d2p_bf16_sint8_coop.comp`) invariants:
+    1. Zero-extra-LDS `packActMeta0Rem0V4` `32`-bit field bijection (`eActTop`, `hasRem0`, `colL0`, `hasB1`, `x16`)
+       and disjoint `64`-bit remainder mask partition (`{colL0} ⊔ remRest`).
+    2. Across all `5` HW `CoopMat` shapes and valid `(sg, wg)`, `sg % cmN = 0` (so `t_wg_lane` is `100%` constant
+       across all `e ∈ [0..ELEMS_PER_LANE-1]` — hoisting `rem0` + metadata once per `blk64` is exact!) AND
+       Phase E `CSR_CHUNK = (mRows == 64 ? 32 : 64)` satisfies `(4 * mRows + mRows * CSR_CHUNK) * 4 ≤ LDS ≤ 16,384 B`
+       (`0` extra LDS, `0 OpUDiv`).
+    3. `d2pTryFastAddUnpacked` returning `some (acc', exp2')` agrees `100%` identically with `d2pFastMergeRaw r val eItem 0`
+       (`DirtyRecInv` preserved, `hasDirty`/`eDirtyMax`/`mergeCount` untouched), and deferring `none` / `need_extra_tail`
+       via `slow_mask` merges every valid cell exactly once (`0` double-counting).
+    4. Phase E `32`-octave `int64_t` `d2pCsrWin32Accum` over `≤ 16,384` finite `BF16` CSR products (`|ps| ≤ 65,025`,
+       `pe ∈ [csrBase, csrBase + 31]`) stays strictly inside `[-2^61, 2^61)` (`0` signed overflow) and equals the exact
+       dyadic sum of all items, so merging `csrWin` once via `d2pFastMergeRaw` preserves `DirtyRecInv`. -/
+theorem d2p_coopmat_proto_v4_presliced_b1_rem0_unpacked_and_csr_win32_exact :
+    (∀ eActTop hasRem0 colL0 hasB1 x16 : Nat,
+      eActTop < 256 → hasRem0 < 2 → colL0 < 64 → hasB1 < 2 → x16 < 65536 →
+      let w := packActMeta0Rem0V4 eActTop hasRem0 colL0 hasB1 x16
+      (w &&& 0xFF#32).toNat = eActTop ∧
+      ((w >>> 8) &&& 1#32).toNat = hasRem0 ∧
+      ((w >>> 9) &&& 63#32).toNat = colL0 ∧
+      ((w >>> 15) &&& 1#32).toNat = hasB1 ∧
+      (w >>> 16).toNat = x16) ∧
+    (∀ (mask : BitVec 64) (colL0 : Nat), colL0 < 64 → mask.getLsbD colL0 = true →
+      let rest := mask &&& ~~~(1#64 <<< colL0)
+      rest.getLsbD colL0 = false ∧
+      (∀ c : Nat, c < 64 → c ≠ colL0 → rest.getLsbD c = mask.getLsbD c) ∧
+      (rest ||| (1#64 <<< colL0)) = mask) ∧
+    (∀ (sg : VulkanSubgroupSize) (wg : VulkanWorkgroupSize) (cmM cmN cmK : Nat),
+      coopMatShapeValidForSg sg cmM cmN cmK = true → sg.toNat ≤ wg.toNat →
+      let nSg := wg.toNat / sg.toNat; let (mSub, _nSub) := coopMatWgSubgrid nSg; let mRows := mSub * cmM
+      let csrChunk := if mRows = 64 then 32 else 64
+      sg.toNat % cmN = 0 ∧
+      (∀ e sgInv : Nat, (e * sg.toNat + sgInv) % cmN = sgInv % cmN) ∧
+      (4 * mRows + mRows * csrChunk) * 4 ≤ d2pCoopMatSimultaneousSharedBytes sg wg cmM cmN d2pTilePadCols ∧
+      d2pCoopMatSimultaneousSharedBytes sg wg cmM cmN d2pTilePadCols ≤ vk13MinSharedMemBytes) ∧
+    (∀ (r : Stage2DirtyRecord) (val eItem acc' exp2' : Int),
+      d2pTryFastAddUnpacked r.st.acc r.st.exp2 val eItem = some (acc', exp2') →
+      { r with st := ⟨acc', exp2'⟩ } = d2pFastMergeRaw r val eItem 0) ∧
+    (∀ (eBase csrBase : Int) (items : List (Int × Int)),
+      eBase ≤ csrBase → items.length ≤ 16384 →
+      (∀ it ∈ items, it.1.natAbs ≤ 65025 ∧ csrBase ≤ it.2 ∧ it.2 ≤ csrBase + 31) →
+      let cw := d2pCsrWin32Accum csrBase items
+      cw.natAbs ≤ items.length * 65025 * 2 ^ 31 ∧
+      cw.natAbs < 2 ^ 61 ∧
+      cw.natAbs < i64WindowLimit ∧
+      i64DyadicValAt eBase ⟨cw, csrBase⟩ =
+        items.foldl (fun s it => s + i64DyadicValAt eBase ⟨it.1, it.2⟩) 0) := by
+  refine ⟨?_, ?_, ?_, ?_, ?_⟩
+  · intro eActTop hasRem0 colL0 hasB1 x16 hE hHR hC hHB hX
+    unfold packActMeta0Rem0V4
+    have hVal : ((BitVec.ofNat 32 eActTop &&& 0xFF#32) |||
+        ((BitVec.ofNat 32 hasRem0 &&& 1#32) <<< 8) |||
+        ((BitVec.ofNat 32 colL0 &&& 63#32) <<< 9) |||
+        ((BitVec.ofNat 32 hasB1 &&& 1#32) <<< 15) |||
+        ((BitVec.ofNat 32 x16 &&& 0xFFFF#32) <<< 16)).toNat =
+        eActTop + 256 * hasRem0 + 512 * colL0 + 32768 * hasB1 + 65536 * x16 := by
+      have h0 : (BitVec.ofNat 32 eActTop &&& 0xFF#32).toNat = eActTop := by
+        rw [BitVec.toNat_and, BitVec.toNat_ofNat, show (0xFF#32 : BitVec 32).toNat = 2 ^ 8 - 1 by decide, Nat.and_two_pow_sub_one_eq_mod]; omega
+      have h1 : (BitVec.ofNat 32 hasRem0 &&& 1#32).toNat = hasRem0 := by
+        rw [BitVec.toNat_and, BitVec.toNat_ofNat, show (1#32 : BitVec 32).toNat = 2 ^ 1 - 1 by decide, Nat.and_two_pow_sub_one_eq_mod]; omega
+      have h2 : (BitVec.ofNat 32 colL0 &&& 63#32).toNat = colL0 := by
+        rw [BitVec.toNat_and, BitVec.toNat_ofNat, show (63#32 : BitVec 32).toNat = 2 ^ 6 - 1 by decide, Nat.and_two_pow_sub_one_eq_mod]; omega
+      have h3 : (BitVec.ofNat 32 hasB1 &&& 1#32).toNat = hasB1 := by
+        rw [BitVec.toNat_and, BitVec.toNat_ofNat, show (1#32 : BitVec 32).toNat = 2 ^ 1 - 1 by decide, Nat.and_two_pow_sub_one_eq_mod]; omega
+      have h4 : (BitVec.ofNat 32 x16 &&& 0xFFFF#32).toNat = x16 := by
+        rw [BitVec.toNat_and, BitVec.toNat_ofNat, show (0xFFFF#32 : BitVec 32).toNat = 2 ^ 16 - 1 by decide, Nat.and_two_pow_sub_one_eq_mod]; omega
+      simp only [BitVec.toNat_or, BitVec.toNat_shiftLeft, h0, h1, h2, h3, h4, Nat.shiftLeft_eq]
+      rw [Nat.mod_eq_of_lt (by omega : hasRem0 * 2 ^ 8 < 2 ^ 32),
+          Nat.mod_eq_of_lt (by omega : colL0 * 2 ^ 9 < 2 ^ 32),
+          Nat.mod_eq_of_lt (by omega : hasB1 * 2 ^ 15 < 2 ^ 32),
+          Nat.mod_eq_of_lt (by omega : x16 * 2 ^ 16 < 2 ^ 32)]
+      have s1 := shiftLeft_or_eq_mul_add hasRem0 eActTop 8 hE
+      rw [Nat.shiftLeft_eq, Nat.or_comm] at s1; rw [s1]
+      have s2 := shiftLeft_or_eq_mul_add colL0 (hasRem0 * 2 ^ 8 + eActTop) 9 (by omega)
+      rw [Nat.shiftLeft_eq, Nat.or_comm] at s2; rw [s2]
+      have s3 := shiftLeft_or_eq_mul_add hasB1 (colL0 * 2 ^ 9 + (hasRem0 * 2 ^ 8 + eActTop)) 15 (by omega)
+      rw [Nat.shiftLeft_eq, Nat.or_comm] at s3; rw [s3]
+      have s4 := shiftLeft_or_eq_mul_add x16 (hasB1 * 2 ^ 15 + (colL0 * 2 ^ 9 + (hasRem0 * 2 ^ 8 + eActTop))) 16 (by omega)
+      rw [Nat.shiftLeft_eq, Nat.or_comm] at s4; rw [s4]; omega
+    refine ⟨?_, ?_, ?_, ?_, ?_⟩
+    · rw [BitVec.toNat_and, hVal, show (0xFF#32 : BitVec 32).toNat = 2 ^ 8 - 1 by decide, Nat.and_two_pow_sub_one_eq_mod]; omega
+    · rw [BitVec.toNat_and, BitVec.toNat_ushiftRight, hVal, Nat.shiftRight_eq_div_pow, show (1#32 : BitVec 32).toNat = 2 ^ 1 - 1 by decide, Nat.and_two_pow_sub_one_eq_mod]; omega
+    · rw [BitVec.toNat_and, BitVec.toNat_ushiftRight, hVal, Nat.shiftRight_eq_div_pow, show (63#32 : BitVec 32).toNat = 2 ^ 6 - 1 by decide, Nat.and_two_pow_sub_one_eq_mod]; omega
+    · rw [BitVec.toNat_and, BitVec.toNat_ushiftRight, hVal, Nat.shiftRight_eq_div_pow, show (1#32 : BitVec 32).toNat = 2 ^ 1 - 1 by decide, Nat.and_two_pow_sub_one_eq_mod]; omega
+    · rw [BitVec.toNat_ushiftRight, hVal, Nat.shiftRight_eq_div_pow]; omega
+  · intro mask colL0 hC hBit
+    have hSh : ∀ i : Nat, i < 64 → (1#64 <<< colL0).getLsbD i = decide (i = colL0) := by
+      intro i hi; rw [BitVec.getLsbD_shiftLeft]
+      by_cases hEq : i = colL0
+      · subst hEq; simp [hi]
+      · by_cases hLe : colL0 ≤ i
+        · have hPos : i - colL0 ≠ 0 := by omega
+          have hG : (1#64 : BitVec 64).getLsbD (i - colL0) = false := by
+            rw [BitVec.getLsbD_ofNat]; simp only [Nat.testBit, Nat.shiftRight_eq_div_pow]
+            have : 1 / 2 ^ (i - colL0) = 0 := Nat.div_eq_of_lt (Nat.one_lt_two_pow hPos)
+            simp [this]
+          simp [hi, hEq, hG]
+        · simp [hi, hLe, hEq]
+    refine ⟨?_, ?_, ?_⟩
+    · simp only [BitVec.getLsbD_and, BitVec.getLsbD_not, hC, decide_true, hSh colL0 hC, Bool.not_true, Bool.and_false]
+    · intro c hc hne
+      simp only [BitVec.getLsbD_and, BitVec.getLsbD_not, hc, decide_true, hSh c hc, decide_eq_false hne, Bool.not_false, Bool.and_true]
+    · apply BitVec.eq_of_getLsbD_eq; intro i hi
+      simp only [BitVec.getLsbD_or, BitVec.getLsbD_and, BitVec.getLsbD_not, hi, decide_true, hSh i hi]
+      by_cases hEq : i = colL0
+      · subst hEq; simp [hBit]
+      · simp [hEq]
+  · intro sg wg cmM cmN cmK hV hLe
+    have hMem : (cmM, cmN, cmK) ∈ validHwCoopMatShapes := List.contains_iff_mem.mp (Bool.and_eq_true_iff.mp hV).1
+    have hAll : sg.toNat % cmN = 0 ∧
+        (4 * ((coopMatWgSubgrid (wg.toNat / sg.toNat)).1 * cmM) +
+          ((coopMatWgSubgrid (wg.toNat / sg.toNat)).1 * cmM) *
+            (if (coopMatWgSubgrid (wg.toNat / sg.toNat)).1 * cmM = 64 then 32 else 64)) * 4 ≤
+          d2pCoopMatSimultaneousSharedBytes sg wg cmM cmN d2pTilePadCols ∧
+        d2pCoopMatSimultaneousSharedBytes sg wg cmM cmN d2pTilePadCols ≤ vk13MinSharedMemBytes := by
+      simp only [validHwCoopMatShapes, List.mem_cons, List.not_mem_nil, or_false] at hMem
+      rcases hMem with h | h | h | h | h <;> (injection h with h1 h2; injection h2 with h3 h4; subst h1 h3 h4; cases sg <;> cases wg <;> revert hV hLe <;> decide)
+    refine ⟨hAll.1, fun e sgInv => ?_, hAll.2.1, hAll.2.2⟩
+    have hMod : (e * sg.toNat) % cmN = 0 := by rw [Nat.mul_mod, hAll.1, Nat.mul_zero, Nat.zero_mod]
+    rw [Nat.add_mod, hMod, Nat.zero_add, Nat.mod_mod]
+  · intro r val eItem acc' exp2' hSome
+    rcases r with ⟨⟨acc, exp2⟩, hd, ed, nf, mc⟩
+    unfold d2pTryFastAddUnpacked at hSome; unfold d2pFastMergeRaw
+    dsimp only [] at hSome ⊢
+    have hNf0 : ieeeNonFinAddCode2 nf 0 = nf := by
+      cases nf with
+      | mk v hv =>
+        match v, hv with
+        | 0, _ | 1, _ | 2, _ | 3, _ => rfl
+    split at hSome
+    · rename_i h1; split
+      · have ⟨hA, hE⟩ := Prod.mk.inj (Option.some.inj hSome); rw [← hA, ← hE]
+      · rename_i h1'; exact absurd h1 h1'
+    · rename_i h1; split
+      · rename_i h1'; exact absurd h1' h1
+      · split at hSome
+        · rename_i h2; split
+          · split at hSome
+            · rename_i h3; split
+              · have ⟨hA, hE⟩ := Prod.mk.inj (Option.some.inj hSome); rw [← hA, ← hE, hNf0]
+              · rename_i h3'; exact absurd h3 h3'
+            · cases hSome
+          · rename_i h2'; exact absurd h2 h2'
+        · rename_i h2; split
+          · rename_i h2'; exact absurd h2' h2
+          · split at hSome
+            · rename_i h3; split
+              · split at hSome
+                · rename_i h4; split
+                  · have ⟨hA, hE⟩ := Prod.mk.inj (Option.some.inj hSome); rw [← hA, ← hE, hNf0]
+                  · rename_i h4'; exact absurd h4 h4'
+                · cases hSome
+              · rename_i h3'; exact absurd h3 h3'
+            · rename_i h3; split
+              · rename_i h3'; exact absurd h3' h3
+              · split at hSome
+                · rename_i h4; split
+                  · split at hSome
+                    · rename_i h5; split
+                      · have ⟨hA, hE⟩ := Prod.mk.inj (Option.some.inj hSome); rw [← hA, ← hE, hNf0]
+                      · rename_i h5'; exact absurd h5 h5'
+                    · cases hSome
+                  · rename_i h4'; exact absurd h4 h4'
+                · cases hSome
+  · intro eBase csrBase items hBase hLen hItems
+    have hGen : ∀ (ls : List (Int × Int)) (acc0 s0 : Int),
+        (∀ it ∈ ls, it.1.natAbs ≤ 65025 ∧ csrBase ≤ it.2 ∧ it.2 ≤ csrBase + 31) →
+        (ls.foldl (fun acc it => acc + it.1 * ((2 ^ (it.2 - csrBase).toNat : Nat) : Int)) acc0).natAbs ≤
+          acc0.natAbs + ls.length * (65025 * 2 ^ 31) ∧
+        (i64DyadicValAt eBase ⟨acc0, csrBase⟩ = s0 →
+          i64DyadicValAt eBase ⟨ls.foldl (fun acc it => acc + it.1 * ((2 ^ (it.2 - csrBase).toNat : Nat) : Int)) acc0, csrBase⟩ =
+          ls.foldl (fun s it => s + i64DyadicValAt eBase ⟨it.1, it.2⟩) s0) := by
+      intro ls
+      induction ls with
+      | nil => intro acc0 s0 _; exact ⟨by simp, fun h => h⟩
+      | cons hd tl ih =>
+        intro acc0 s0 hAll
+        have hHd := hAll hd (List.Mem.head tl)
+        have hTl : ∀ it ∈ tl, it.1.natAbs ≤ 65025 ∧ csrBase ≤ it.2 ∧ it.2 ≤ csrBase + 31 := fun it hi => hAll it (List.Mem.tail hd hi)
+        have hShLe : (hd.2 - csrBase).toNat ≤ 31 := by omega
+        have hPowLe : 2 ^ (hd.2 - csrBase).toNat ≤ 2 ^ 31 := Nat.pow_le_pow_right (by omega) hShLe
+        have hTermAbs : (hd.1 * ((2 ^ (hd.2 - csrBase).toNat : Nat) : Int)).natAbs ≤ 65025 * 2 ^ 31 := by
+          rw [Int.natAbs_mul, Int.natAbs_natCast]; exact Nat.mul_le_mul hHd.1 hPowLe
+        have hStepAbs : (acc0 + hd.1 * ((2 ^ (hd.2 - csrBase).toNat : Nat) : Int)).natAbs ≤ acc0.natAbs + 65025 * 2 ^ 31 := by
+          have := Int.natAbs_add_le acc0 (hd.1 * ((2 ^ (hd.2 - csrBase).toNat : Nat) : Int)); omega
+        have hDyad : ∀ (a e : Int), i64DyadicValAt eBase ⟨a, e⟩ = a * ((2 ^ (e - eBase).toNat : Nat) : Int) := by
+          intro a e; unfold i64DyadicValAt; dsimp only []
+          by_cases ha : (a == 0) = true
+          · have h0 : a = 0 := beq_iff_eq.mp ha
+            simp [h0]
+          · simp [ha]
+        have hStepVal : i64DyadicValAt eBase ⟨acc0 + hd.1 * ((2 ^ (hd.2 - csrBase).toNat : Nat) : Int), csrBase⟩ =
+            i64DyadicValAt eBase ⟨acc0, csrBase⟩ + i64DyadicValAt eBase ⟨hd.1, hd.2⟩ := by
+          rw [hDyad, hDyad, hDyad]
+          have hExp : (hd.2 - eBase).toNat = (hd.2 - csrBase).toNat + (csrBase - eBase).toNat := by omega
+          rw [Int.add_mul, Int.mul_assoc, ← Int.natCast_mul, ← Nat.pow_add, ← hExp]
+        have hRec := ih (acc0 + hd.1 * ((2 ^ (hd.2 - csrBase).toNat : Nat) : Int)) (s0 + i64DyadicValAt eBase ⟨hd.1, hd.2⟩) hTl
+        refine ⟨?_, ?_⟩
+        · simp only [List.foldl_cons, List.length_cons]
+          have h1 := hRec.1; omega
+        · intro h0; simp only [List.foldl_cons]; apply hRec.2; rw [hStepVal, h0]
+    have hRes := hGen items 0 0 hItems
+    have hZero : i64DyadicValAt eBase ⟨0, csrBase⟩ = 0 := by unfold i64DyadicValAt; simp
+    have hAbs1 : (d2pCsrWin32Accum csrBase items).natAbs ≤ items.length * 65025 * 2 ^ 31 := by
+      unfold d2pCsrWin32Accum; have h1 := hRes.1; simp only [Int.natAbs_zero, Nat.zero_add] at h1
+      rw [Nat.mul_assoc]; exact h1
+    have hLim : items.length * 65025 * 2 ^ 31 ≤ 16384 * 65025 * 2 ^ 31 :=
+      Nat.mul_le_mul_right _ (Nat.mul_le_mul_right _ hLen)
+    refine ⟨hAbs1, by omega, by unfold i64WindowLimit; omega, hRes.2 hZero⟩
+
+/-- `PROTO_V5` finite `BF16` pre-decoded dyadic `u32` packing (`d2p_pack_bf16_dyadic_u32`):
+    returns `0` for `±0.0` or non-finite (`exp8 = 255`), otherwise `(xSig : i16) <<< 16 ||| (xExp2 + 256)`. -/
+def d2pPackBf16DyadicU32 (x16 : Nat) : BitVec 32 :=
+  let mag := x16 % 32768
+  let e8 := mag / 128
+  if mag == 0 || e8 == 255 then 0#32
+  else
+    let m : Int := if e8 != 0 then ((128 + mag % 128 : Nat) : Int) else ((mag % 128 : Nat) : Int)
+    let xSig : Int := if (x16 / 32768) % 2 == 1 then -m else m
+    let xEBias : Nat := if e8 != 0 then e8 + 122 else 123
+    (BitVec.ofInt 32 xSig <<< 16) ||| BitVec.ofNat 32 xEBias
+
+/-- `PROTO_V5` coalesced `[tok >> 4, K, 16]` `x_T` `u32` word index after `B0` + `B1` in `x_slice_buf`. -/
+def d2pXtWordIndex (nTokens K tok col : Nat) : Nat :=
+  let numBlk64 := (K + 63) / 64
+  numBlk64 * nTokens * 72 + (tok / 16) * K * 16 + col * 16 + (tok % 16)
+
+/-- `PROTO_V5` `rem0/1/2` packed `u32` tail-window record (`[0]=1 | [6:1]=colL | [11:7]=sh | [31:16]=xSig`). -/
+def d2pPackRemWindowV5 (colL sh : Nat) (xPk : BitVec 32) : BitVec 32 :=
+  1#32 ||| ((BitVec.ofNat 32 colL &&& 63#32) <<< 1) ||| ((BitVec.ofNat 32 sh &&& 31#32) <<< 7) ||| (xPk &&& 0xFFFF0000#32)
+
+/-- `PROTO_V5` Phase E fast non-finite weight × finite `x_pk` 2-bit flag (`d2p_csr_try_win_fast`). -/
+def d2pCsrNonFinFastV5 (w16 : Nat) (xPk : BitVec 32) : Fin 4 :=
+  let wMag := w16 % 32768
+  let wE8 := wMag / 128
+  if wE8 == 255 then
+    let xNeg : Nat := if xPk.toInt < 0 then 1 else 0
+    if wMag % 128 != 0 || xPk == 0#32 then ⟨3, by decide⟩
+    else if ((w16 / 32768) % 2) != xNeg then ⟨2, by decide⟩
+    else ⟨1, by decide⟩
+  else ⟨0, by decide⟩
+
+/-- `PROTO_V5` Phase E fast finite weight × `x_pk` product `(ps, pe)` (`d2p_csr_try_win_fast`). -/
+def d2pCsrProdFastV5 (w16 : Nat) (xPk : BitVec 32) : Int × Int :=
+  let wMag := w16 % 32768
+  let wE8 := wMag / 128
+  let wm : Int := if wE8 != 0 then ((128 + wMag % 128 : Nat) : Int) else ((wMag % 128 : Nat) : Int)
+  let wSig : Int := if (w16 / 32768) % 2 == 1 then -wm else wm
+  let wE : Int := if wE8 != 0 then (wE8 : Int) - 390 else -389
+  let xSig : Int := (xPk.sshiftRight 16).toInt
+  let pe : Int := wE + ((xPk &&& 0xFFFF#32).toNat : Int)
+  (wSig * xSig, pe)
+
+private theorem d2pPackBf16DyadicU32_toNat (x16 : Nat) (_hX : x16 < 65536)
+    (hNz : x16 % 32768 ≠ 0) (hFin : (x16 % 32768) / 128 ≠ 255) :
+    let p := bf16ToDyadicPair x16
+    let xPk := d2pPackBf16DyadicU32 x16
+    xPk ≠ 0#32 ∧
+    (xPk.sshiftRight 16).toInt = p.1 ∧
+    ((xPk &&& 0xFFFF#32).toNat : Int) - 256 = p.2 ∧
+    (decide (xPk.toInt < 0) = decide ((x16 / 32768) % 2 = 1)) := by
+  have hE8Eq : (x16 / 128) % 256 = (x16 % 32768) / 128 := by omega
+  have hMEq : x16 % 128 = (x16 % 32768) % 128 := by omega
+  have hE8Lt : (x16 % 32768) / 128 < 255 := by omega
+  have hMLt : (x16 % 32768) % 128 < 128 := Nat.mod_lt _ (by decide)
+  have hCond : (x16 % 32768 == 0 || (x16 % 32768) / 128 == 255) = false := by
+    simp [hNz, hFin]
+  dsimp only []
+  unfold d2pPackBf16DyadicU32 bf16ToDyadicPair
+  dsimp only []
+  simp only [hE8Eq, hMEq, hCond, Bool.false_eq_true, ↓reduceIte]
+  let e8 := (x16 % 32768) / 128
+  let m7 := (x16 % 32768) % 128
+  let sgn := (x16 / 32768) % 2
+  let magNat : Nat := if e8 != 0 then 128 + m7 else m7
+  let xSig : Int := if sgn == 1 then -(magNat : Int) else (magNat : Int)
+  let xEBias : Nat := if e8 != 0 then e8 + 122 else 123
+  have hMagPos : 1 ≤ magNat ∧ magNat ≤ 255 := by
+    by_cases he : e8 = 0 <;> simp [magNat, he] <;> omega
+  have hBiasBnd : 123 ≤ xEBias ∧ xEBias ≤ 376 := by
+    by_cases he : e8 = 0 <;> simp [xEBias, he] <;> omega
+  have hSigEq : xSig = (if e8 == 0 then (if sgn == 1 then -(m7 : Int) else (m7 : Int))
+      else (if sgn == 1 then -((128 + m7 : Nat) : Int) else ((128 + m7 : Nat) : Int))) := by
+    by_cases he : e8 = 0 <;> simp [xSig, magNat, he]
+  have hExpEq : (xEBias : Int) - 256 = (if e8 == 0 then (-133 : Int) else (e8 : Int) - 134) := by
+    by_cases he : e8 = 0 <;> simp [xEBias, he] <;> omega
+  have hSigGoal : ((if e8 == 0 then ((if sgn == 1 then -(m7 : Int) else (m7 : Int)), (-133 : Int))
+      else ((if sgn == 1 then -((128 + m7 : Nat) : Int) else ((128 + m7 : Nat) : Int)), (e8 : Int) - 134)).1) = xSig := by
+    rw [hSigEq]; by_cases he : e8 = 0 <;> simp [he]
+  have hExpGoal : ((if e8 == 0 then ((if sgn == 1 then -(m7 : Int) else (m7 : Int)), (-133 : Int))
+      else ((if sgn == 1 then -((128 + m7 : Nat) : Int) else ((128 + m7 : Nat) : Int)), (e8 : Int) - 134)).2) = (xEBias : Int) - 256 := by
+    rw [hExpEq]; by_cases he : e8 = 0 <;> simp [he]
+  have hBVal : ((BitVec.ofInt 32 xSig <<< 16) ||| BitVec.ofNat 32 xEBias).toNat =
+      (if sgn == 1 then (65536 - magNat) * 65536 + xEBias else magNat * 65536 + xEBias) := by
+    have hOfInt : (BitVec.ofInt 32 xSig).toNat = if sgn == 1 then 4294967296 - magNat else magNat := by
+      by_cases hs : sgn = 1
+      · simp [xSig, hs, BitVec.toNat_ofInt]; omega
+      · have hs0 : sgn = 0 := by omega
+        simp [xSig, hs0]; omega
+    have hShift : (BitVec.ofInt 32 xSig <<< 16).toNat =
+        (if sgn == 1 then (65536 - magNat) * 65536 else magNat * 65536) := by
+      rw [BitVec.toNat_shiftLeft, hOfInt]
+      by_cases hs : sgn = 1 <;> simp [hs, Nat.shiftLeft_eq] <;> omega
+    rw [BitVec.toNat_or, hShift, BitVec.toNat_ofNat]
+    have hMod : xEBias % 2 ^ 32 = xEBias := Nat.mod_eq_of_lt (by omega)
+    rw [hMod]
+    by_cases hs : sgn = 1 <;> simp only [hs, beq_self_eq_true, beq_iff_eq, ↓reduceIte]
+    · have s1 := shiftLeft_or_eq_mul_add (65536 - magNat) xEBias 16 (by omega)
+      rw [Nat.shiftLeft_eq] at s1; exact s1
+    · have s1 := shiftLeft_or_eq_mul_add magNat xEBias 16 (by omega)
+      rw [Nat.shiftLeft_eq] at s1; exact s1
+  have hPkToInt : ((BitVec.ofInt 32 xSig <<< 16) ||| BitVec.ofNat 32 xEBias).toInt = xSig * 65536 + (xEBias : Int) := by
+    rw [BitVec.toInt_eq_toNat_cond, hBVal]
+    by_cases hs : sgn = 1 <;> simp [xSig, hs] <;> omega
+  have hAndLo : (((BitVec.ofInt 32 xSig <<< 16) ||| BitVec.ofNat 32 xEBias) &&& 0xFFFF#32).toNat = xEBias := by
+    rw [BitVec.toNat_and, hBVal, show (0xFFFF#32 : BitVec 32).toNat = 2 ^ 16 - 1 by decide, Nat.and_two_pow_sub_one_eq_mod]
+    by_cases hs : sgn = 1 <;> simp [hs] <;> omega
+  have hSshr : (((BitVec.ofInt 32 xSig <<< 16) ||| BitVec.ofNat 32 xEBias).sshiftRight 16).toInt = xSig := by
+    rw [BitVec.toInt_sshiftRight, hPkToInt, Int.shiftRight_eq_div_pow]
+    by_cases hs : sgn = 1 <;> simp [xSig, hs] <;> omega
+  have hEqMain : ((BitVec.ofInt 32 (if sgn == 1 then -(if e8 != 0 then ((128 + m7 : Nat) : Int) else (m7 : Int))
+        else (if e8 != 0 then ((128 + m7 : Nat) : Int) else (m7 : Int))) <<< 16) ||| BitVec.ofNat 32 xEBias) =
+      ((BitVec.ofInt 32 xSig <<< 16) ||| BitVec.ofNat 32 xEBias) := by
+    by_cases he : e8 = 0 <;> by_cases hs : sgn = 1 <;> simp [xSig, magNat, he, hs]
+  rw [hEqMain, hSigGoal, hExpGoal]
+  refine ⟨?_, hSshr, by rw [hAndLo], ?_⟩
+  · intro hZ; have hN := congrArg BitVec.toNat hZ; rw [hBVal] at hN; simp at hN
+    by_cases hs : sgn = 1 <;> simp [hs] at hN <;> omega
+  · rw [hPkToInt]; by_cases hs : sgn = 1 <;> simp [xSig, hs] <;> omega
+
+/-- **Supporting Theorem (`d2p_coopmat_proto_v5_coalesced_xt_rem12_and_fast_csr_exact` — `Core Rule 13`):**
+    Certifies all `PROTO_V5b` (`d2p_act_slice.comp` `emit_norm & 4` `x_T` writer + `gemm_d2p_bf16_sint8_coop.comp`
+    `rem0/1/2` inline window + `2`-wide coalesced `x_T` `d2p_csr_try_win_fast` + single-site Phase E merge) invariants:
+    1. `d2pPackBf16DyadicU32` is `0` iff `x16` is `±0.0` or non-finite, and for every finite non-zero `BF16`
+       (normal AND subnormal) recovers exact `bf16ToDyadicPair x16` (`(xSig, xExp2)`) and exact sign bit (`xPk < 0`).
+    2. Transposed `[tok >> 4, K, 16]` `x_T` layout (`d2pXtWordIndex`) is `100%` disjoint from `B0 + B1`
+       (`≥ numBlk64 * nTokens * 72`), fits within `((nTokens + 15) / 16) * 16 * K` trailing `u32` words, is injective
+       on `tok < nTokens ∧ col < K`, and maps each `16`-token tile's column load to `16` contiguous `u32` words (`64 B`).
+    3. `d2pPackRemWindowV5` round-trips `(colL, sh, xSig)` bit-exact for `sh ∈ [0..16]`; for any finite non-zero `BF16`
+       (normal OR subnormal) with `sh = xExp2 - eActTop + 157 ∈ [0..16]`, `(wDense * xSig * 2^sh) * 2^(eTop + eActTop - 298)`
+       equals the exact product `(wDense * xSig) * 2^(eTop - 141 + xExp2)`; and combining `dense64` with `≤ 3` packed
+       remainders (`rem0, rem1, rem2`) stays strictly inside `[-2^53, 2^53) ⊂ [-2^61, 2^61)` (`0` signed `i64` overflow).
+    4. For every `(w16, x16) < 65536` with finite `x16`, `d2pCsrNonFinFastV5` equals `bf16ProdNonFinFlag w16 x16` exactly,
+       and when both are finite non-zero `d2pCsrProdFastV5` equals `bf16ProdLeaf w16 x16` exactly (`0` drift). -/
+theorem d2p_coopmat_proto_v5_coalesced_xt_rem12_and_fast_csr_exact :
+    (∀ x16 : Nat, x16 < 65536 →
+      let xPk := d2pPackBf16DyadicU32 x16
+      (xPk = 0#32 ↔ (x16 % 32768 = 0 ∨ (x16 / 128) % 256 = 255)) ∧
+      (x16 % 32768 ≠ 0 → (x16 / 128) % 256 < 255 →
+        (xPk.sshiftRight 16).toInt = (bf16ToDyadicPair x16).1 ∧
+        ((xPk &&& 0xFFFF#32).toNat : Int) - 256 = (bf16ToDyadicPair x16).2 ∧
+        decide (xPk.toInt < 0) = decide ((x16 / 32768) % 2 = 1))) ∧
+    (∀ nTokens K tok col : Nat, tok < nTokens → col < K →
+      let b01U32 := ((K + 63) / 64) * nTokens * 72
+      b01U32 ≤ d2pXtWordIndex nTokens K tok col ∧
+      d2pXtWordIndex nTokens K tok col < b01U32 + ((nTokens + 15) / 16) * 16 * K) ∧
+    (∀ nTokens K t1 c1 t2 c2 : Nat, t1 < nTokens → t2 < nTokens → c1 < K → c2 < K →
+      d2pXtWordIndex nTokens K t1 c1 = d2pXtWordIndex nTokens K t2 c2 → t1 = t2 ∧ c1 = c2) ∧
+    (∀ (colL sh : Nat) (x16 : Nat), colL < 64 → sh ≤ 16 → x16 < 65536 →
+      x16 % 32768 ≠ 0 → (x16 / 128) % 256 < 255 →
+      let xPk := d2pPackBf16DyadicU32 x16
+      let pk := d2pPackRemWindowV5 colL sh xPk
+      ((pk &&& 1#32).toNat = 1) ∧
+      (((pk >>> 1) &&& 63#32).toNat = colL) ∧
+      (((pk >>> 7) &&& 31#32).toNat = sh) ∧
+      ((pk.sshiftRight 16).toInt = (bf16ToDyadicPair x16).1)) ∧
+    (∀ (eTop eActTop : Nat) (xSig xExp2 wDense : Int),
+      let sh : Int := xExp2 - (eActTop : Int) + 157
+      0 ≤ sh → sh ≤ 16 →
+      ((eTop : Int) + (eActTop : Int) - 298) + sh = (eTop : Int) - 141 + xExp2) ∧
+    (∀ (hasB1 : Bool) (dense64 r0 r1 r2 : Int),
+      (if hasB1 then dense64.natAbs ≤ 2 ^ 44 else dense64.natAbs ≤ 2 ^ 36) →
+      r0.natAbs < 2 ^ 39 → r1.natAbs < 2 ^ 39 → r2.natAbs < 2 ^ 39 →
+      let wsh : Nat := if hasB1 then 8 else 16
+      (dense64 * ((2 ^ wsh : Nat) : Int) + (r0 + r1 + r2)).natAbs < 2 ^ 53 ∧
+      (dense64 * ((2 ^ wsh : Nat) : Int) + (r0 + r1 + r2)).natAbs < 2 ^ 61) ∧
+    (∀ w16 x16 : Nat, w16 < 65536 → x16 < 65536 → (x16 / 128) % 256 < 255 →
+      let xPk := d2pPackBf16DyadicU32 x16
+      d2pCsrNonFinFastV5 w16 xPk = bf16ProdNonFinFlag w16 x16 ∧
+      ((w16 / 128) % 256 < 255 → x16 % 32768 ≠ 0 →
+        d2pCsrProdFastV5 w16 xPk = bf16ProdLeaf w16 x16)) := by
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
+  · intro x16 hX
+    have hE8 : (x16 / 128) % 256 = (x16 % 32768) / 128 := by omega
+    refine ⟨?_, ?_⟩
+    · constructor
+      · intro hZ
+        by_cases h0 : x16 % 32768 = 0
+        · exact Or.inl h0
+        · by_cases h255 : (x16 / 128) % 256 = 255
+          · exact Or.inr h255
+          · exfalso
+            have hFin : (x16 % 32768) / 128 ≠ 255 := by omega
+            exact (d2pPackBf16DyadicU32_toNat x16 hX h0 hFin).1 hZ
+      · intro hOr; unfold d2pPackBf16DyadicU32
+        rcases hOr with h0 | h255
+        · simp [h0]
+        · have h255' : (x16 % 32768) / 128 = 255 := by omega
+          simp [h255']
+    · intro hNz hFin
+      have hFin' : (x16 % 32768) / 128 ≠ 255 := by omega
+      have hL := d2pPackBf16DyadicU32_toNat x16 hX hNz hFin'
+      exact ⟨hL.2.1, hL.2.2.1, hL.2.2.2⟩
+  · intro nTokens K tok col hT hC
+    unfold d2pXtWordIndex; dsimp only []
+    have hTile : tok / 16 < (nTokens + 15) / 16 := by omega
+    have hRem : tok % 16 < 16 := Nat.mod_lt _ (by decide)
+    have hStep : (tok / 16) * K * 16 + col * 16 + tok % 16 < ((tok / 16) + 1) * K * 16 := by
+      have : (tok / 16 + 1) * K * 16 = (tok / 16) * K * 16 + K * 16 := by
+        rw [Nat.add_mul, Nat.one_mul, Nat.add_mul]
+      rw [this]
+      have hCol : col * 16 + 16 ≤ K * 16 := by
+        have h1 : col + 1 ≤ K := hC
+        have h2 := Nat.mul_le_mul_right 16 h1
+        rw [Nat.add_mul, Nat.one_mul] at h2; exact h2
+      omega
+    have hTileMul : ((tok / 16) + 1) * K * 16 ≤ ((nTokens + 15) / 16) * 16 * K := by
+      have h1 : tok / 16 + 1 ≤ (nTokens + 15) / 16 := hTile
+      have h2 := Nat.mul_le_mul_right (K * 16) h1
+      simpa [Nat.mul_assoc, Nat.mul_comm, Nat.mul_left_comm] using h2
+    omega
+  · intro nTokens K t1 c1 t2 c2 hT1 hT2 hC1 hC2 hEq
+    unfold d2pXtWordIndex at hEq; dsimp only [] at hEq
+    have hSub : (t1 / 16) * K * 16 + c1 * 16 + t1 % 16 = (t2 / 16) * K * 16 + c2 * 16 + t2 % 16 := by omega
+    have hMod16 : t1 % 16 = t2 % 16 := by omega
+    have hDiv16 : (t1 / 16) * K + c1 = (t2 / 16) * K + c2 := by omega
+    have hKpos : 0 < K := by omega
+    have hQ1 : ((t1 / 16) * K + c1) / K = t1 / 16 := by
+      rw [Nat.mul_comm, Nat.mul_add_div hKpos, Nat.div_eq_of_lt hC1, Nat.add_zero]
+    have hQ2 : ((t2 / 16) * K + c2) / K = t2 / 16 := by
+      rw [Nat.mul_comm, Nat.mul_add_div hKpos, Nat.div_eq_of_lt hC2, Nat.add_zero]
+    have hTileEq : t1 / 16 = t2 / 16 := by rw [← hQ1, hDiv16, hQ2]
+    have hColEq : c1 = c2 := by
+      rw [hTileEq] at hDiv16; omega
+    exact ⟨by omega, hColEq⟩
+  · intro colL sh x16 hCol hSh hX hNz hFin
+    have hFin' : (x16 % 32768) / 128 ≠ 255 := by omega
+    have hL := d2pPackBf16DyadicU32_toNat x16 hX hNz hFin'
+    let xPk := d2pPackBf16DyadicU32 x16
+    let hi16 := xPk.toNat / 65536
+    have hHiLt : hi16 < 65536 := by have := xPk.isLt; omega
+    have hMaskHi : (xPk &&& 0xFFFF0000#32).toNat = hi16 * 65536 := by
+      have hBv : xPk &&& 0xFFFF0000#32 = (xPk >>> 16) <<< 16 := by
+        apply BitVec.eq_of_getLsbD_eq; intro i hi
+        rw [BitVec.getLsbD_and, BitVec.getLsbD_shiftLeft, BitVec.getLsbD_ushiftRight]
+        by_cases h16 : i < 16
+        · have hLoAll : ∀ k : Fin 16, (0xFFFF0000#32 : BitVec 32).getLsbD k.val = false := by decide
+          simp [hLoAll ⟨i, h16⟩, show ¬(16 ≤ i) by omega]
+        · have hHiAll : ∀ k : Fin 16, (0xFFFF0000#32 : BitVec 32).getLsbD (16 + k.val) = true := by decide
+          have hHiBit : (0xFFFF0000#32 : BitVec 32).getLsbD i = true := by
+            simpa [show 16 + (i - 16) = i by omega] using hHiAll ⟨i - 16, by omega⟩
+          rw [hHiBit]
+          simp [h16, hi, show 16 + (i - 16) = i by omega]
+      rw [hBv, BitVec.toNat_shiftLeft, BitVec.toNat_ushiftRight, Nat.shiftLeft_eq, Nat.shiftRight_eq_div_pow]
+      have hMod : (xPk.toNat / 2 ^ 16) * 2 ^ 16 % 2 ^ 32 = (xPk.toNat / 65536) * 65536 := by
+        have := xPk.isLt; omega
+      exact hMod
+    have hPkNat : (d2pPackRemWindowV5 colL sh xPk).toNat = 1 + 2 * colL + 128 * sh + hi16 * 65536 := by
+      unfold d2pPackRemWindowV5
+      have hC : (BitVec.ofNat 32 colL &&& 63#32).toNat = colL := by
+        rw [BitVec.toNat_and, BitVec.toNat_ofNat, show (63#32 : BitVec 32).toNat = 2 ^ 6 - 1 by decide, Nat.and_two_pow_sub_one_eq_mod]; omega
+      have hS : (BitVec.ofNat 32 sh &&& 31#32).toNat = sh := by
+        rw [BitVec.toNat_and, BitVec.toNat_ofNat, show (31#32 : BitVec 32).toNat = 2 ^ 5 - 1 by decide, Nat.and_two_pow_sub_one_eq_mod]; omega
+      simp only [BitVec.toNat_or, BitVec.toNat_shiftLeft, hC, hS, hMaskHi, Nat.shiftLeft_eq, show (1#32 : BitVec 32).toNat = 1 by decide]
+      rw [Nat.mod_eq_of_lt (by omega : colL * 2 ^ 1 < 2 ^ 32), Nat.mod_eq_of_lt (by omega : sh * 2 ^ 7 < 2 ^ 32)]
+      have s1 := shiftLeft_or_eq_mul_add colL 1 1 (by decide)
+      rw [Nat.shiftLeft_eq, Nat.or_comm] at s1; rw [s1]
+      have s2 := shiftLeft_or_eq_mul_add sh (colL * 2 ^ 1 + 1) 7 (by omega)
+      rw [Nat.shiftLeft_eq, Nat.or_comm] at s2; rw [s2]
+      have s3 := shiftLeft_or_eq_mul_add hi16 (sh * 2 ^ 7 + (colL * 2 ^ 1 + 1)) 16 (by omega)
+      rw [Nat.shiftLeft_eq, Nat.or_comm] at s3
+      rw [show hi16 * 65536 = hi16 * 2 ^ 16 by omega, s3]; omega
+    refine ⟨?_, ?_, ?_, ?_⟩
+    · rw [BitVec.toNat_and, hPkNat, show (1#32 : BitVec 32).toNat = 2 ^ 1 - 1 by decide, Nat.and_two_pow_sub_one_eq_mod]; omega
+    · rw [BitVec.toNat_and, BitVec.toNat_ushiftRight, hPkNat, Nat.shiftRight_eq_div_pow, show (63#32 : BitVec 32).toNat = 2 ^ 6 - 1 by decide, Nat.and_two_pow_sub_one_eq_mod]; omega
+    · rw [BitVec.toNat_and, BitVec.toNat_ushiftRight, hPkNat, Nat.shiftRight_eq_div_pow, show (31#32 : BitVec 32).toNat = 2 ^ 5 - 1 by decide, Nat.and_two_pow_sub_one_eq_mod]; omega
+    · have hSshrEq : (d2pPackRemWindowV5 colL sh xPk).sshiftRight 16 = xPk.sshiftRight 16 := by
+        apply BitVec.eq_of_toInt_eq
+        rw [BitVec.toInt_sshiftRight, BitVec.toInt_sshiftRight, BitVec.toInt_eq_toNat_cond, BitVec.toInt_eq_toNat_cond, hPkNat]
+        rw [Int.shiftRight_eq_div_pow, Int.shiftRight_eq_div_pow]
+        have hXNat : xPk.toNat = hi16 * 65536 + xPk.toNat % 65536 := by omega
+        have hModLt : xPk.toNat % 65536 < 65536 := Nat.mod_lt _ (by decide)
+        by_cases hSign : hi16 < 32768
+        · simp only [show 2 * (1 + 2 * colL + 128 * sh + hi16 * 65536) < 2 ^ 32 by omega,
+            show 2 * xPk.toNat < 2 ^ 32 by omega, ↓reduceIte]; omega
+        · simp only [show ¬(2 * (1 + 2 * colL + 128 * sh + hi16 * 65536) < 2 ^ 32) by omega,
+            show ¬(2 * xPk.toNat < 2 ^ 32) by omega, ↓reduceIte]; omega
+      rw [hSshrEq]; exact hL.2.1
+  · intro eTop eActTop xSig xExp2 wDense sh h0 h16
+    omega
+  · intro hasB1 dense64 r0 r1 r2 hD h0 h1 h2
+    cases hasB1 <;> simp only [Bool.false_eq_true, ↓reduceIte] at hD ⊢ <;> omega
+  · intro w16 x16 hW hX hXFin
+    have hWE8 : (w16 / 128) % 256 = (w16 % 32768) / 128 := by omega
+    have hWMEq : w16 % 128 = (w16 % 32768) % 128 := by omega
+    have hXE8 : (x16 / 128) % 256 = (x16 % 32768) / 128 := by omega
+    refine ⟨?_, ?_⟩
+    · unfold d2pCsrNonFinFastV5 bf16ProdNonFinFlag
+      simp only [hWE8, hWMEq]
+      by_cases hW255 : (w16 % 32768) / 128 = 255
+      · simp only [hW255, beq_self_eq_true, ↓reduceIte]
+        have hXNaN : ((x16 / 128) % 256 == 255 && (x16 % 128 != 0)) = false := by simp [show (x16 / 128) % 256 ≠ 255 by omega]
+        have hXInf : ((x16 / 128) % 256 == 255 && (x16 % 128 == 0)) = false := by simp [show (x16 / 128) % 256 ≠ 255 by omega]
+        rw [hXNaN, hXInf]
+        by_cases hWM0 : (w16 % 32768) % 128 = 0
+        · simp only [hWM0, bne_self_eq_false, Bool.false_or, Bool.and_false, Bool.and_true, beq_self_eq_true, Bool.or_false]
+          by_cases hX0 : x16 % 32768 = 0
+          · have hXZero : ((x16 / 128) % 256 == 0 && (x16 % 128 == 0)) = true := by simp; omega
+            have hPk0 : d2pPackBf16DyadicU32 x16 = 0#32 := by unfold d2pPackBf16DyadicU32; simp [hX0]
+            simp [hXZero, hPk0]
+          · have hXZero : ((x16 / 128) % 256 == 0 && (x16 % 128 == 0)) = false := by simp; omega
+            have hL := d2pPackBf16DyadicU32_toNat x16 hX hX0 (by omega)
+            have hPkNe : (d2pPackBf16DyadicU32 x16 == 0#32) = false := beq_false_of_ne hL.1
+            have hSgn := hL.2.2.2
+            simp only [hXZero, hPkNe, Bool.false_eq_true, ↓reduceIte]
+            by_cases hXn : (d2pPackBf16DyadicU32 x16).toInt < 0
+            · have hXs : (x16 / 32768) % 2 = 1 := by simp [hXn] at hSgn; exact hSgn
+              simp only [hXn, ↓reduceIte, hXs]
+              by_cases hWs : (w16 / 32768) % 2 = 1 <;> simp [hWs]
+            · have hXs : (x16 / 32768) % 2 = 0 := by simp [hXn] at hSgn; omega
+              simp only [hXn, ↓reduceIte, hXs]
+              by_cases hWs : (w16 / 32768) % 2 = 0 <;> simp [hWs]
+        · have hWMNe : w16 % 128 ≠ 0 := by omega
+          simp [hWMNe]
+      · have hWNe : (w16 % 32768) / 128 ≠ 255 := hW255
+        have hXNe : (x16 / 128) % 256 ≠ 255 := by omega
+        simp [hWNe, hXNe]
+    · intro hWFin hXNz
+      have hL := d2pPackBf16DyadicU32_toNat x16 hX hXNz (by omega)
+      have hXExp : (((d2pPackBf16DyadicU32 x16) &&& 0xFFFF#32).toNat : Int) = (bf16ToDyadicPair x16).2 + 256 := by
+        have := hL.2.2.1; omega
+      unfold d2pCsrProdFastV5 bf16ProdLeaf
+      dsimp only []
+      rw [hL.2.1, hXExp]
+      have hWUnf : bf16ToDyadicPair w16 =
+          if (w16 % 32768) / 128 == 0 then
+            (if (w16 / 32768) % 2 == 1 then -(((w16 % 32768) % 128 : Nat) : Int) else (((w16 % 32768) % 128 : Nat) : Int), -133)
+          else
+            (if (w16 / 32768) % 2 == 1 then -((128 + (w16 % 32768) % 128 : Nat) : Int)
+             else ((128 + (w16 % 32768) % 128 : Nat) : Int), (((w16 % 32768) / 128 : Nat) : Int) - 134) := by
+        unfold bf16ToDyadicPair; simp only [hWE8, hWMEq]
+      rw [hWUnf]
+      by_cases hW0 : (w16 % 32768) / 128 = 0
+      · simp [hW0]; omega
+      · simp [hW0]; omega
 
 end LosslessSparseInt4.UniversalVulkanRuntimeComplexity

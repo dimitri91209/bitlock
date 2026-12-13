@@ -6,8 +6,8 @@ Copyright (c) 2026 BitLock Maintainers & Contributors
   LosslessSparseInt4.Rdna4RuntimeAndSubformats
   ============================================
   Pure `Init`-only Lean `4.35.0` integration module unifying the four RDNA 4
-  (`gfx1201`) runtime and subformat verification submodules (`195` exported theorems:
-  `20` Primary + `175` Supporting):
+  (`gfx1201`) runtime and subformat verification submodules (`183` exported theorems:
+  `19` Primary + `164` Supporting):
 
     1. `LosslessSparseInt4.Rdna4PackedFloatUnpack` (`4` Primary + `17` Supporting):
        Packed `2x16`-bit SWAR `BF16` / `FP16` vector unpacking (`subfmt 22`/`23`),
@@ -23,9 +23,9 @@ Copyright (c) 2026 BitLock Maintainers & Contributors
        and generalized multi-dtype `Plane-A` (`maxM in {2, 6}`, unified `EXP8_16`
        `exp_bias = 141`) + `FP64` `u8` `-257` block-length bijection + `StickySuperAccI128`
        `64 x 64 -> 128` `Pass-3` product exactness (`funnel_multidtype_plane_a_and_fp64_lpb7_exact`).
-    3. `LosslessSparseInt4.Rdna4VdotAndFloatTrees` (`8` Primary + `122` Supporting):
+    3. `LosslessSparseInt4.Rdna4VdotAndFloatTrees` (`7` Primary + `111` Supporting):
        Exact `FP32` pre-quantized products (`BF16 x {INT8, UINT8, GPTQ, NVFP4 E2M1}`),
-       non-contracted IEEE-754 pairwise and `p8_seq32_w4seq` reduction trees (`0` FMA /
+       non-contracted IEEE-754 pairwise reduction trees (`0` FMA /
        reassociation divergence), Wave32 `V_DOT + permlanex16 == 16x16 WMMA` and
        half-wave `8`-column `V_DOT` / masked-`WMMA` column-`0` equivalence,
        `OlmoeExperts` per-stage `BF16` RNE equivalence with self-resetting HIP-Graph
@@ -42,7 +42,7 @@ Copyright (c) 2026 BitLock Maintainers & Contributors
        `List.ofFn` reduction order for non-associative floats), and non-overlapping
        `patch_embed` strict in-bounds `1:1` spatial partition (`conv3d_patch_embed_non_overlapping_in_bounds`).
 
-  Imports all four submodule namespaces (`20` primary theorems + `175` supporting
+  Imports all four submodule namespaces (`19` primary theorems + `164` supporting
   theorems) and re-exports core primary and supporting theorems under `LosslessSparseInt4`.
 
   Used by:
@@ -100,7 +100,6 @@ export Rdna4VdotAndFloatTrees (
   rdna4_wave32_vdot_permlanex16_eq_wmma_col0_exact
   moe_stage_bf16_rne_and_self_resetting_counter_exact
   rdna4_halfwave_8col_vdot_eq_masked_wmma_col0
-  p8_seq32_w4seq_schedule_deterministic_exact
   rdna4_cyclic_staggeru_prewmma_csr_and_moe_fp32_combine_exact
   rdna4_sticky_acc_i32_no_overflow_and_single_final_rne_exact
   encodeExactFp32FromInt_exact

@@ -5,15 +5,15 @@ Copyright (c) 2026 BitLock Maintainers & Contributors
 /-
   LosslessSparseInt4.AxiomAudit
   =============================
-  Comprehensive `#print axioms` audit over ALL `658` exported theorems (`147` Primary + `511` Supporting)
-  across all twelve `LosslessSparseInt4` proof modules (`DyadicOctaveBijection`,
+  Comprehensive `#print axioms` audit over ALL `633` exported theorems (`137` Primary + `496` Supporting)
+  across all thirteen `LosslessSparseInt4` proof modules (`DyadicOctaveBijection`,
   `Sparse2of4AndCoalescing`, `EntropyAndAmortization`, `ExactFunnelAndDirectLayout`,
   `Hadamard64AndResidualPeeling`, `ZeroDivergenceExpDeltaAndFunnel`,
   `DirectMatrixCoreAndSuperacc`, `Rdna4RuntimeAndSubformats` unifying
   `Rdna4PackedFloatUnpack`, `Rdna4SubformatsAndFunnel`, `Rdna4VdotAndFloatTrees`,
   and `Rdna4ConvIm2colEquivalence`, `VulkanPortableRuntime`,
-  `IntegerMantissaReductionAndZeroTies`, `UniversalBf16DisjointTwoPlaneFormat`, and
-  `UniversalVulkanRuntimeComplexity`),
+  `IntegerMantissaReductionAndZeroTies`, `UniversalBf16DisjointTwoPlaneFormat`,
+  `UniversalVulkanRuntimeComplexity`, and `D2pPrefillAndMoeCoopMat`),
   certifying `0` `sorryAx`, `0` custom `axiom` declarations, `0` compiler-trusted tactics,
   and `0` kernel-bypass options.
 
@@ -50,6 +50,7 @@ import LosslessSparseInt4.VulkanPortableRuntime
 import LosslessSparseInt4.IntegerMantissaReductionAndZeroTies
 import LosslessSparseInt4.UniversalBf16DisjointTwoPlaneFormat
 import LosslessSparseInt4.UniversalVulkanRuntimeComplexity
+import LosslessSparseInt4.D2pPrefillAndMoeCoopMat
 
 /-! ## 1. Primary Deliverable Theorems (`SPEC.md` & `lsi4` v0.3 Contracts) -/
 
@@ -162,7 +163,6 @@ import LosslessSparseInt4.UniversalVulkanRuntimeComplexity
 #print axioms LosslessSparseInt4.rdna4_wave32_vdot_permlanex16_eq_wmma_col0_exact
 #print axioms LosslessSparseInt4.moe_stage_bf16_rne_and_self_resetting_counter_exact
 #print axioms LosslessSparseInt4.Rdna4VdotAndFloatTrees.rdna4_halfwave_8col_vdot_eq_masked_wmma_col0
-#print axioms LosslessSparseInt4.Rdna4VdotAndFloatTrees.p8_seq32_w4seq_schedule_deterministic_exact
 #print axioms LosslessSparseInt4.rdna4_cyclic_staggeru_prewmma_csr_and_moe_fp32_combine_exact
 #print axioms LosslessSparseInt4.rdna4_sticky_acc_i32_no_overflow_and_single_final_rne_exact
 #print axioms LosslessSparseInt4.divmod_u32_mul_hi_one_step_exact
@@ -186,7 +186,7 @@ import LosslessSparseInt4.UniversalVulkanRuntimeComplexity
 #print axioms LosslessSparseInt4.vulkan_perm_k_subfmt2_unscaled_gidx_bounded_span_and_scale_exact
 #print axioms LosslessSparseInt4.vulkan_spec_const_dynamic_sizing_and_sub31_soa_exact
 
--- Module 10: `LosslessSparseInt4.IntegerMantissaReductionAndZeroTies` (19 Primary Direct-Integer Mantissa Reduction, Separated-Mantissa BF16, Tapered Post-Lift BF16, Exact Min-BPW, Certified Plane-A/B Elimination, subfmt 30, subfmt 31 Pure-Integer, Modular Cache-Staged / Pure-Int Passthrough, Three-Way Tail-Mask / 61-Octave StickyAccI64, Tier-A SINT8 CoopMat Centered Limb, Post-Lift Cascade Plane-A / clz Octave-Trimmed Plane-B / Single-Pass CoopMat, Bit-Packed rB / SubEv8 / RowStep1 / u16 Patch Pool, Phase V.70 6+2 Plane-A/B Split / SWAR / bw(0,127)=2, Bundle 2 6-Limb BFP48 / Flat Row-CSR Bijection, Offline 8-Bit INT8 Plane-A + Half-Lane Register Plane-B + Word-Cap Spill & Fixed 8b+3b Bit-Planar 1,424 B/tile subfmt 31 + 66u Midpoint Draft Guarantees)
+-- Module 10: `LosslessSparseInt4.IntegerMantissaReductionAndZeroTies` (10 Primary Direct-Integer Mantissa Reduction, Separated-Mantissa BF16, Tapered Post-Lift BF16, Exact Min-BPW, Certified Plane-A/B Elimination, subfmt 30, & FP16 Span-34 StickyAccI64 Pre-Sum Guarantees)
 #print axioms LosslessSparseInt4.dyadic_lift_centered_mantissa_peel_exact
 #print axioms LosslessSparseInt4.integer_dot_two_plane_and_hadamard64_exact
 #print axioms LosslessSparseInt4.integer_voronoi_zero_tie_iff_and_two_plane_rne_exact
@@ -196,16 +196,7 @@ import LosslessSparseInt4.UniversalVulkanRuntimeComplexity
 #print axioms LosslessSparseInt4.checkpoint_exact_min_bpw_and_certified_plane_ab_elimination
 #print axioms LosslessSparseInt4.bf16_sh2_tiered_escape_bijection_and_valu_roofline_exact
 #print axioms LosslessSparseInt4.bf16_opt_anchor8_separated_mantissa_lane_mask_patch_exact
-#print axioms LosslessSparseInt4.bf16_pure_integer_full16_cascade_plane_ab_and_batched_verify_exact
-#print axioms LosslessSparseInt4.bf16_modular_cache_staged_sub31_and_pure_int_passthrough_exact
-#print axioms LosslessSparseInt4.bf16_sub31_act_tail_mask64_and_wide_exact_sticky_i64_exact
-#print axioms LosslessSparseInt4.bf16_sub31_sint8_coopmat_centered_limb_equivalence_exact
-#print axioms LosslessSparseInt4.bf16_post_lift_cascade_qa_and_clz_octave_trimmed_rb_exact
-#print axioms LosslessSparseInt4.sub31_bitpacked_rb_subev8_step1_and_u16_patch_bijection_exact
-#print axioms LosslessSparseInt4.sub31_v70_split6p2_qa_bw2_and_swar_bijection_exact
-#print axioms LosslessSparseInt4.sub31_bundle2_bfp48_6limb_and_flat_row_csr_bijection_exact
-#print axioms LosslessSparseInt4.sub31_offline_int8_qa_half64_rb_and_row_csr_spill_exact
-#print axioms LosslessSparseInt4.sub31_fixed_8p3_bitplanar_rb384_and_row_csr_exact
+#print axioms LosslessSparseInt4.fp16_span34_sticky_i64_presum_exact
 
 -- Module 11: `LosslessSparseInt4.UniversalBf16DisjointTwoPlaneFormat` (6 Primary Pure Format Theory & Audit Closure Guarantees)
 #print axioms LosslessSparseInt4.UniversalBf16DisjointTwoPlaneFormat.d2p_bf16_full_65536_bijection_and_all_etop_dyadic_exact
@@ -460,17 +451,6 @@ import LosslessSparseInt4.UniversalVulkanRuntimeComplexity
 #print axioms LosslessSparseInt4.Rdna4VdotAndFloatTrees.ieeeF32AddBits_left_right_id_of_valid
 #print axioms LosslessSparseInt4.Rdna4VdotAndFloatTrees.ieeeF32AddBits_preserves_valid
 #print axioms LosslessSparseInt4.Rdna4VdotAndFloatTrees.foldl_ieeeF32AddBits_preserves_valid
-#print axioms LosslessSparseInt4.Rdna4VdotAndFloatTrees.p8Seq32Chunk_eq_foldl1OrZero
-#print axioms LosslessSparseInt4.Rdna4VdotAndFloatTrees.stride4IndicesGo_succ
-#print axioms LosslessSparseInt4.Rdna4VdotAndFloatTrees.stride4Indices_succ
-#print axioms LosslessSparseInt4.Rdna4VdotAndFloatTrees.foldl_w4seqUpdateMod4_range_eq
-#print axioms LosslessSparseInt4.Rdna4VdotAndFloatTrees.w4seqFoldBatchLds_eq_stride4
-#print axioms LosslessSparseInt4.Rdna4VdotAndFloatTrees.wave32_stride8_disjoint_ownership
-#print axioms LosslessSparseInt4.Rdna4VdotAndFloatTrees.w4seqFoldBatchLds_shift_offset
-#print axioms LosslessSparseInt4.Rdna4VdotAndFloatTrees.splitIntoGroupsOf_nonempty
-#print axioms LosslessSparseInt4.Rdna4VdotAndFloatTrees.w4seqGpuExec_eq_ref
-#print axioms LosslessSparseInt4.Rdna4VdotAndFloatTrees.w4seqRef_eq_foldl1
-#print axioms LosslessSparseInt4.Rdna4VdotAndFloatTrees.w4seqCombine_eq_uncond_of_right_id
 #print axioms LosslessSparseInt4.Rdna4VdotAndFloatTrees.ieeeF32AddBits_of_sum_range
 #print axioms LosslessSparseInt4.Rdna4VdotAndFloatTrees.wrapBlk64_lt
 #print axioms LosslessSparseInt4.Rdna4VdotAndFloatTrees.unWrapBlk64_lt
@@ -597,26 +577,8 @@ import LosslessSparseInt4.UniversalVulkanRuntimeComplexity
 #print axioms LosslessSparseInt4.octad_hillis_steele_excl_scan8_exact
 #print axioms LosslessSparseInt4.bf16_opt_anchor8_patch_roundtrip_exact
 #print axioms LosslessSparseInt4.lane_mask32_rank_strict_mono
-#print axioms LosslessSparseInt4.bf16_int_peel_roundtrip_and_qa_bounds
-#print axioms LosslessSparseInt4.two_limb_int8_uint8_dot_exact
-#print axioms LosslessSparseInt4.bf16_int_peel_sub31_patch_word_bijection
-#print axioms LosslessSparseInt4.bf16_int_peel_two_stage_cache_split_and_n_chunk_exact
 #print axioms LosslessSparseInt4.raw_passthrough_bf16_fp16_pure_int_sticky_i64_bounds_and_i32_refutation
-#print axioms LosslessSparseInt4.bf16_sub31_three_way_act_tail_bilinear_split_exact
 #print axioms LosslessSparseInt4.small_prod_61octave_exact_preaccum_no_overflow
-#print axioms LosslessSparseInt4.centered_u8_xor80_sint8_coopmat_bias_hoist_exact
-#print axioms LosslessSparseInt4.bf16_post_lift_clz_octave_rb_bijection_and_cascade_qa_exact
-#print axioms LosslessSparseInt4.sub31_lane_rb_halfword_prefix_partition_exact
-#print axioms LosslessSparseInt4.sub31_single_pass_fused_coopmat_verify_and_add2_rmsnorm_i32_exact
-#print axioms LosslessSparseInt4.sub31_bitpacked_lane_prefix_and_u32_word_offset_exact
-#print axioms LosslessSparseInt4.sub31_step1_subev8_in_window_bijection_exact
-#print axioms LosslessSparseInt4.sub31_u16_primary_and_pair30_patch_pool_exact
-#print axioms LosslessSparseInt4.sub31_split6p2_qa_and_swar_exact
-#print axioms LosslessSparseInt4.sub31_ceil_recip_divmod_and_flat_escape_exact
-#print axioms LosslessSparseInt4.sub31_half64_bv32_stream_step_and_pack_exact
-#print axioms LosslessSparseInt4.sub31_bitplanar_rb384_pack_unpack_exact
-#print axioms LosslessSparseInt4.sub31_swar2_prestore_coopmat_and_paired_wg16_exact
-#print axioms LosslessSparseInt4.sub31_split_n8_n16_stage23_coalesced_escape_and_fp16_span34_exact
 
 -- Supporting theorems in `LosslessSparseInt4.UniversalBf16DisjointTwoPlaneFormat` (6)
 #print axioms LosslessSparseInt4.UniversalBf16DisjointTwoPlaneFormat.d2p_subword_mant7_pack_unpack_exact
@@ -626,7 +588,7 @@ import LosslessSparseInt4.UniversalVulkanRuntimeComplexity
 #print axioms LosslessSparseInt4.UniversalBf16DisjointTwoPlaneFormat.d2p_holder_row_dot_error_bound
 #print axioms LosslessSparseInt4.UniversalBf16DisjointTwoPlaneFormat.vecDot_zero_padded_eq
 
--- Supporting theorems in `LosslessSparseInt4.UniversalVulkanRuntimeComplexity` (139 — Zero-Import Standalone)
+-- Supporting theorems in `LosslessSparseInt4.UniversalVulkanRuntimeComplexity` (145 — Zero-Import Standalone)
 #print axioms LosslessSparseInt4.UniversalVulkanRuntimeComplexity.shiftLeft_or_eq_mul_add
 #print axioms LosslessSparseInt4.UniversalVulkanRuntimeComplexity.vecDot_natAbs_le_of_bounds
 #print axioms LosslessSparseInt4.UniversalVulkanRuntimeComplexity.vecSumSq_nonneg
@@ -766,3 +728,17 @@ import LosslessSparseInt4.UniversalVulkanRuntimeComplexity
 #print axioms LosslessSparseInt4.UniversalVulkanRuntimeComplexity.moeSelectAndCombineStickyI64_exact
 #print axioms LosslessSparseInt4.UniversalVulkanRuntimeComplexity.d2pDraftBlock64Bfp16_eq_d2pDraftUnits
 #print axioms LosslessSparseInt4.UniversalVulkanRuntimeComplexity.bf16_dual_bfp16_passthrough_block64_exact
+#print axioms LosslessSparseInt4.UniversalVulkanRuntimeComplexity.d2p_fast_pa8_xor80_unpack_and_16oct_tail_window_exact
+#print axioms LosslessSparseInt4.UniversalVulkanRuntimeComplexity.d2p_valu_branchless_pa8_and_mlo3_unpack_exact
+#print axioms LosslessSparseInt4.UniversalVulkanRuntimeComplexity.stickyMergeTrackDirtyFull_preserves_dirtyInv
+#print axioms LosslessSparseInt4.UniversalVulkanRuntimeComplexity.voronoiDirtyGateCore13_sound_of_dirtyInv
+#print axioms LosslessSparseInt4.UniversalVulkanRuntimeComplexity.d2p_fast_merge_raw_and_fused_stage23_exact
+#print axioms LosslessSparseInt4.UniversalVulkanRuntimeComplexity.d2p_coopmat_proto_v2f_lds_early_fold_transpose_and_moe_slab_exact
+#print axioms LosslessSparseInt4.UniversalVulkanRuntimeComplexity.d2p_coopmat_proto_v3b_dual_window_b1_horner_fold_exact
+#print axioms LosslessSparseInt4.UniversalVulkanRuntimeComplexity.d2p_coopmat_proto_v4_presliced_b1_rem0_unpacked_and_csr_win32_exact
+#print axioms LosslessSparseInt4.UniversalVulkanRuntimeComplexity.d2p_coopmat_proto_v5_coalesced_xt_rem12_and_fast_csr_exact
+#print axioms LosslessSparseInt4.D2pPrefillAndMoeCoopMat.d2p_coopmat_proto_v6_prepacked_rem01_and_branchless_csr4_exact
+#print axioms LosslessSparseInt4.D2pPrefillAndMoeCoopMat.d2p_coopmat_proto_v7_rem2_tw64_and_csr_base_exact
+#print axioms LosslessSparseInt4.D2pPrefillAndMoeCoopMat.d2p_coopmat_proto_v8_branchless_fast_add_and_fl0_pack_exact
+#print axioms LosslessSparseInt4.D2pPrefillAndMoeCoopMat.d2p_moe_grouped_coopmat_worklist_lds_cold_and_roofline_exact
+#print axioms LosslessSparseInt4.D2pPrefillAndMoeCoopMat.d2p_coopmat_deep_win32_slow_rem_exact

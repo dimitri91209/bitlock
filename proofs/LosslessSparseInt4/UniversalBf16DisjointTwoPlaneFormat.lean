@@ -896,11 +896,22 @@ theorem d2p_bf16_all_tensor_roles_and_unaligned_tiling_bijection_exact :
 /-- Exact persisted bytes for a `[16 x 64]` `U-D2P-BF16` tile with `nEsc` Row-CSR escapes (`4 B` each). -/
 def d2pTileTotalBytes (nEsc : Nat) : Nat := 1424 + 4 * nEsc
 
-/-- Exact persisted bytes for a `2D` `[M x K]` `U-D2P-BF16` tensor including `1,424 B` tiles,
-    `4 B` per Row-CSR escape, `4 * (mPad + 1)` `row_offs`, and `320 B` (`64 B` desc + `256 B` exec meta). -/
+/-- Ceiling alignment to `256` bytes matching `encode_d2p_pm4_bf16` (`va_offset`, `aux_offset`, `scale_offset`). -/
+def ceilAlign256 (n : Nat) : Nat := ((n + 255) / 256) * 256
+
+/-- Exact persisted bytes for a `2D` `[M x K]` `U-D2P-BF16(4)` tensor matching
+    `engine/src/codec/swizzled_matrix_tiles.rs::encode_d2p_pm4_bf16`:
+    `va_offset = 256 B` header, `1,424 B` tiles, `256 B`-aligned `aux_offset`, `64K`-chunked
+    `4 * (mPad * chunks + 1)` `row_offs`, `256 B`-aligned `scale_offset`,
+    `max(16, ceilAlign16(4 * totalEsc))` Row-CSR payload, plus `320 B` (`64 B` desc + `256 B` exec meta). -/
 def d2pTensorDiskBytes (M K totalEsc : Nat) : Nat :=
-  let nTiles := (ceilAlign16 M / 16) * (ceilAlign64 K / 64)
-  nTiles * 1424 + 4 * totalEsc + 4 * (ceilAlign16 M + 1) + 320
+  let nTiles      := (ceilAlign16 M / 16) * (ceilAlign64 K / 64)
+  let chunks64k   := max 1 ((K + 65535) / 65536)
+  let auxOffset   := ceilAlign256 (256 + nTiles * 1424)
+  let rowOffsB    := 4 * (ceilAlign16 M * chunks64k + 1)
+  let scaleOffset := ceilAlign256 (auxOffset + rowOffsB)
+  let csrPaddedB  := max 16 (ceilAlign16 (4 * totalEsc))
+  scaleOffset + csrPaddedB + 320
 
 /-- Strict Rule-#1 selector: promotes compressed tensor ONLY when BOTH `candBytes < nativeBytes`
     (strict `<`, closing Gap 3's `≤` defect!) AND `candTime < nativeTime`, else keeps verbatim `Passthrough`. -/
@@ -918,9 +929,10 @@ def selectStrictShrinkAndSpeed (candBytes nativeBytes candTime nativeTime : Nat)
     3. **Universal Multi-Tensor Checkpoint `> 24%` Law:** Explicit integer condition guaranteeing
        `totalQuant * 100 < 76 * totalNative` across any mix of compressed + passthrough tensors.
     4. **Concrete `Qwen/Qwen3-8B` (`8,190,733,824` `BF16` Params) Full-Checkpoint Certificate:**
-       Including all `145` passthrough `1D` norms (`613,376 B`), `254` tensor metadata headers
-       (`81,280 B`), `row_offs`, and up to `2.5%` Row-CSR escapes across all `8.19B` weights,
-       strictly achieves **`> 25.4%` (`> 24%`)** disk reduction (`12,218 MB` vs `16,381 MB`). -/
+       Including all `145` passthrough `1D` norms (`613,376 B`), `254` tensor metadata headers +
+       worst-case `256 B` section alignments (`254 × 1,102 B = 279,908 B`), `lm_head` `row_err`
+       (`151,936 × 4 B = 607,744 B`), `row_offs`, and up to `2.5%` Row-CSR escapes across all
+       `8.19B` weights, strictly achieves **`> 25.4%` (`> 24%`)** disk reduction (`12,217 MB` vs `16,381 MB`). -/
 theorem d2p_bf16_strict_over_24pct_disk_reduction_and_passthrough_exact :
     -- (1) Exact per-tile > 24% threshold (nEsc <= 33 out of 1,024 weights = 3.22%)
     (∀ nEsc : Nat,
@@ -946,9 +958,9 @@ theorem d2p_bf16_strict_over_24pct_disk_reduction_and_passthrough_exact :
      let passthruBytes : Nat := pNorms * 2
      let compEsc25 : Nat := (pComp * 25) / 1000 -- 2.5% Row-CSR escapes!
      let compRowOffs : Nat := (36 * (4096 + 1024 + 1024 + 4096 + 12288 + 12288 + 4096) + 2 * 151936 + 254) * 4
-     let compHdrBytes : Nat := 254 * 320
+     let compHdrAlignBytes : Nat := 254 * (320 + 256 + 255 + 255 + 16) + 151936 * 4
      let nativeBytes := compTiles * 2048 + passthruBytes
-     let quantBytes  := compTiles * 1424 + 4 * compEsc25 + compRowOffs + compHdrBytes + passthruBytes
+     let quantBytes  := compTiles * 1424 + 4 * compEsc25 + compRowOffs + compHdrAlignBytes + passthruBytes
      compTiles * 1024 = pComp ∧
      nativeBytes = 16381467648 ∧
      quantBytes * 100 < 76 * nativeBytes ∧
@@ -1011,7 +1023,7 @@ def ieeeNonFinAddCode2 (a b : Fin 4) : Fin 4 :=
        complement pair `complementPairOfFin6 k` partition `{0, 1, 2, 3}` disjointly, and dropping
        the `2` fine-slice coordinates cuts worst-case `L1` error by `17x` (`16 * M` vs `272 * M`)
        and worst-case `L2^2` error by **`289x`** (`128` vs `36,992`, since `136 = 17 * 8` and `17^2 = 289`) over EVERY `k : Fin 6`!
-    3. **Closes `bf16_int_peel_unpack.glsl:123` Unproved Non-Finite 2-Bit OR Lattice (`Gap 11`):**
+    3. **Closes `d2p_bf16_common.glsl` Non-Finite 2-Bit OR Lattice (`Gap 11`):**
        Proves `(a.val ||| b.val) = (ieeeNonFinAddCode2 a b).val` across all `16` pairs, plus
        commutativity, associativity, idempotence, and identity `0`. -/
 theorem audit_closures_non_tautological_2of4_and_nonfinite_or_lattice_exact :

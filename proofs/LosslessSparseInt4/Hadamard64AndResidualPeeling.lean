@@ -669,7 +669,7 @@ def rdna4V03TenthTops : TierId → Nat
   | .t2DenseInt4 => 7655         -- 765.5 TOPS (`m=2` dense 1-slice INT4 / `2*E2M1`)
   | .t3FineSlice2of4 => 5103    -- 510.3 TOPS (`m=3` FineSlice 3-Op; `382.8` at `m=4`)
   | .t4DualInt4Or8Bit => 3828   -- 382.8 TOPS (`m=4` Dual-INT4 / INT8 / FP8)
-  | .t5Bf16OrFp16 => 1914        -- 191.4 TFLOPS (BF16 WMMA; 96.0 FP16)
+  | .t5Bf16OrFp16 => 1914        -- 191.4 TFLOPS (BF16 & FP16 WMMA, per hardware_specs.rs)
   | .t6Fp32 => 480               -- 48.0 TFLOPS (FP32 VALU / Block-CSR)
   | .t7Fp64OrPassthrough => 30   -- 3.0 TFLOPS (FP64 / native passthrough floor)
 
