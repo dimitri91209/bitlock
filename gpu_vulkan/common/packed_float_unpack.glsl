@@ -16,6 +16,7 @@
 //     3. Canonical EXP8_16 exponent bias lookup across all subformats (20..25).
 //
 // Used by:
+//   - gpu_vulkan/common/{swizzled_tile_unpack, block64_plane_unpack}.glsl
 //   - gpu_vulkan/{gemv,gemm,moe,epilogue}/*.comp
 //
 // Calls:
@@ -1084,7 +1085,31 @@ void patch_quad_sub30_h16(uint h16, uint g, inout uvec4 q) {
     }
 }
 
-#ifdef LSI4_VK_ENABLE_SUB30_UNPACK
+// Exact un-prescaled IEEE-754 BF16 `raw16` reconstructor for `subfmt 26` (`BF16_SPLIT15_6P6`),
+// matching Rust `subfmt21_decode_raw(e_top, (sm_hi4 << 4) | m_lo4, sh_nib)` across `+0.0`,
+// `-0.0` (`0x8000`), `15`-octave normals (`1 <= sh_nib <= e_top`), and IEEE-754 BF16 subnormals
+// (`sh_nib == e_top + 1` -> `exp8 == 0`, `1 <= e_top <= 14`).
+uint unpack_bf16_subfmt26_raw16_elem(uint e_top, uint sh_nib, uint sm_hi4, uint m_lo4) {
+    uint sgn15 = (sm_hi4 & 8u) << 12u;
+    if (e_top == 0u || sh_nib == 0u || sh_nib > e_top + 1u) {
+        return sgn15;
+    }
+    uint exp8 = (e_top + 1u - sh_nib) & 0xFFu;
+    uint mant7 = ((sm_hi4 & 7u) << 4u) | (m_lo4 & 0xFu);
+    return sgn15 | (exp8 << 7u) | mant7;
+}
+
+// Single-element `h16 = [valid1(15) | exp8(12:5) | b5(4:0)]` exponent patch for `subfmt 30`.
+void patch_elem_sub30_h16(uint h16, uint b5, inout uint raw16) {
+    if ((h16 & 0x801Fu) == (0x8000u | b5)) {
+        raw16 = (raw16 & 0x807Fu) | (((h16 >> 5u) & 0xFFu) << 7u);
+    }
+}
+
+#endif // LSI4_GPU_VULKAN_PACKED_FLOAT_UNPACK_GLSL
+
+#if defined(LSI4_VK_ENABLE_SUB30_UNPACK) && !defined(LSI4_GPU_VULKAN_PACKED_FLOAT_SUB30_DEFINED)
+#define LSI4_GPU_VULKAN_PACKED_FLOAT_SUB30_DEFINED
 // Inline `0`-loop patch for `1..2` outliers (`98.3%–99.3%` of lanes) plus tile-gated overflow for `>= 3`.
 #define LSI4_PATCH_BF16_SUB30_QUAD_FROM_PK(PLANES_DATA, ck_base_w, w0_tile, raw_pk, g_idx, q_vec) \
 { \
@@ -1127,6 +1152,107 @@ void patch_quad_sub30_h16(uint h16, uint g, inout uvec4 q) {
         LSI4_PATCH_BF16_SUB30_QUAD_FROM_PK(PLANES_DATA, _ck_b, _w0_t, _rpk, 3u, q3); \
     } \
 }
-#endif
 
-#endif // LSI4_GPU_VULKAN_PACKED_FLOAT_UNPACK_GLSL
+// Canonical `READ_PLANES(word_idx)`-parameterized single-element `BF16` `raw16` reconstructor
+// across `subfmt 26, 27, 28, 29, 30` (`Core Rule 2`: reuses `unpack_bf16_subfmt26_raw16_elem`,
+// `unpack_bf16_subfmt27_exact_pair_swar_u32`, `unpack_bf16_tapered10_pair_u32`,
+// `unpack_bf16_tapered9_pair_u32`, `unpack_bf16_subfmt30_base8_pair_swar_u32`, and
+// `patch_elem_sub30_h16` with `0` duplicated bit math across SSBO and BDA/Slab callers).
+#define LSI4_DECODE_BF16_SUB26_TO_30_ELEM_RAW16( \
+    READ_PLANES, subfmt_val, va_base_w, va_tile_w, aux_base_w, aux_tile_w, \
+    t_idx_val, et_val, r16_val, j64_val, raw16_out \
+) \
+    do { \
+        uint _s26 = (subfmt_val); \
+        uint _vab_26 = (va_base_w); \
+        uint _vat_26 = (va_tile_w); \
+        uint _axb_26 = (aux_base_w); \
+        uint _axt_26 = (aux_tile_w); \
+        uint _tid_26 = (t_idx_val); \
+        uint _et_26  = (et_val); \
+        uint _r_26   = (r16_val) & 15u; \
+        uint _j_26   = (j64_val) & 63u; \
+        uint _g_26   = _j_26 >> 4u; \
+        uint _gp_26  = _g_26 >> 1u; \
+        uint _sg_26  = _g_26 & 1u; \
+        uint _jb_26  = _j_26 & 7u; \
+        uint _kp_26  = _jb_26 >> 1u; \
+        uint _hi_26  = _jb_26 & 1u; \
+        uint _l32_26 = (((_j_26 >> 3u) & 1u) << 4u) | _r_26; \
+        uint _nw_off = _gp_26 * 64u + _l32_26 * 2u + _sg_26; \
+        (raw16_out) = 0u; \
+        if (_s26 == LSI4_GPU_TILE_SUBFMT_BF16_SPLIT15_6P6) { \
+            uint _nw_sh = READ_PLANES(_vat_26 + _nw_off); \
+            uint _nw_hi = READ_PLANES(_vat_26 + 128u + _nw_off); \
+            uint _nw_lo = READ_PLANES(_axt_26 + _nw_off); \
+            uint _nsh4 = _jb_26 * 4u; \
+            (raw16_out) = unpack_bf16_subfmt26_raw16_elem( \
+                _et_26, (_nw_sh >> _nsh4) & 0xFu, (_nw_hi >> _nsh4) & 0xFu, (_nw_lo >> _nsh4) & 0xFu \
+            ); \
+        } else if (_s26 == LSI4_GPU_TILE_SUBFMT_BF16_SPLIT8_6P5) { \
+            uint _nw_sde = READ_PLANES(_vat_26 + _nw_off); \
+            uint _cr_u   = READ_PLANES(_vat_26 + 128u + _l32_26 * 2u + _gp_26); \
+            uint _cr16   = (_cr_u >> (_sg_26 * 16u)) & 0xFFFFu; \
+            uint _nw_lo  = READ_PLANES(_axt_26 + _nw_off); \
+            uint _b4_8   = (READ_PLANES(_axt_26 + 128u + _l32_26) >> (_g_26 * 8u)) & 0xFFu; \
+            uint _et_g2  = ((_et_26 & 0xFFu) * 0x00010001u) | 0x01000100u; \
+            uint _et_nz  = (_et_26 == 0u) ? 0u : 0xFFFFFFFFu; \
+            uint _pu27 = unpack_bf16_subfmt27_exact_pair_swar_u32( \
+                _et_g2, _et_nz, _nw_sde >> (_kp_26 * 8u), _cr16 >> (_kp_26 * 4u), \
+                _nw_lo >> (_kp_26 * 8u), _b4_8 >> (_kp_26 * 2u) \
+            ); \
+            (raw16_out) = (_pu27 >> (_hi_26 * 16u)) & 0xFFFFu; \
+        } else if (_s26 == LSI4_GPU_TILE_SUBFMT_BF16_TAPERED10) { \
+            uvec2 _w0_p = uvec2( \
+                READ_PLANES(_vat_26 + _g_26 * 64u + _l32_26 * 2u + 0u), \
+                READ_PLANES(_vat_26 + _g_26 * 64u + _l32_26 * 2u + 1u) \
+            ); \
+            uint _sw8 = (READ_PLANES(_axt_26 + _l32_26 * 2u + 0u) >> (_g_26 * 8u)) & 0xFFu; \
+            uint _hw8 = (READ_PLANES(_axt_26 + _l32_26 * 2u + 1u) >> (_g_26 * 8u)) & 0xFFu; \
+            uint _pu28 = unpack_bf16_tapered10_pair_u32(_et_26, _w0_p, _sw8, _hw8, _kp_26); \
+            (raw16_out) = (_pu28 >> (_hi_26 * 16u)) & 0xFFFFu; \
+        } else if (_s26 == LSI4_GPU_TILE_SUBFMT_BF16_TAPERED9) { \
+            uvec2 _w0_p = uvec2( \
+                READ_PLANES(_vat_26 + _g_26 * 64u + _l32_26 * 2u + 0u), \
+                READ_PLANES(_vat_26 + _g_26 * 64u + _l32_26 * 2u + 1u) \
+            ); \
+            uint _sw8 = (READ_PLANES(_axt_26 + _l32_26) >> (_g_26 * 8u)) & 0xFFu; \
+            uint _pu29 = unpack_bf16_tapered9_pair_u32(_et_26, _w0_p, _sw8, _kp_26); \
+            (raw16_out) = (_pu29 >> (_hi_26 * 16u)) & 0xFFFFu; \
+        } else if (_s26 == LSI4_GPU_TILE_SUBFMT_BF16_SH2_SPLIT) { \
+            uint _tcnt30 = (_axb_26 - _vab_26) / 320u; \
+            uint _nw_hi  = READ_PLANES(_vat_26 + _nw_off); \
+            uint _de_hi16 = (READ_PLANES(_vat_26 + 128u + _l32_26 * 2u + _gp_26) >> (_sg_26 * 16u)) & 0xFFFFu; \
+            uint _nw_lo  = READ_PLANES(_vat_26 + 192u + _nw_off); \
+            uint _deb0_8 = (READ_PLANES(_axb_26 + _tid_26 * 32u + _l32_26) >> (_g_26 * 8u)) & 0xFFu; \
+            uint _et_g2  = ((_et_26 & 0xFFu) * 0x00010001u) | 0x01000100u; \
+            uint _et_nz  = (_et_26 == 0u) ? 0u : 0xFFFFFFFFu; \
+            uint _pu30 = unpack_bf16_subfmt30_base8_pair_swar_u32( \
+                _et_g2, _et_nz, _nw_hi >> (_kp_26 * 8u), _nw_lo >> (_kp_26 * 8u), \
+                _de_hi16 >> (_kp_26 * 4u), _deb0_8 >> (_kp_26 * 2u) \
+            ); \
+            (raw16_out) = (_pu30 >> (_hi_26 * 16u)) & 0xFFFFu; \
+            uint _hdr_b30 = _axb_26 + _tcnt30 * 32u + _tid_26 * 2u; \
+            uint _w0_30   = READ_PLANES(_hdr_b30); \
+            uint _lm_30   = READ_PLANES(_hdr_b30 + 1u); \
+            if (((_lm_30 >> _l32_26) & 1u) != 0u) { \
+                uint _b5_30 = _g_26 * 8u + _jb_26; \
+                uint _ck_30 = _axb_26 + _tcnt30 * 34u + (_w0_30 & 0x7FFFFFFFu); \
+                uint _rk_30 = uint(bitCount(_lm_30 & ((1u << _l32_26) - 1u))); \
+                uint _rpk30 = READ_PLANES(_ck_30 + _rk_30); \
+                patch_elem_sub30_h16(_rpk30 & 0xBFFFu, _b5_30, (raw16_out)); \
+                if ((_rpk30 & 0x4000u) == 0u) { \
+                    patch_elem_sub30_h16(_rpk30 >> 16u, _b5_30, (raw16_out)); \
+                } else if ((_w0_30 & 0x80000000u) != 0u) { \
+                    uint _ebeg30 = _ck_30 + (_rpk30 >> 20u); \
+                    uint _eend30 = _ebeg30 + ((_rpk30 >> 16u) & 0xFu) + 1u; \
+                    for (uint _ei30 = _ebeg30; _ei30 < _eend30; ++_ei30) { \
+                        uint _ew30 = READ_PLANES(_ei30); \
+                        patch_elem_sub30_h16(_ew30 & 0xFFFFu, _b5_30, (raw16_out)); \
+                        patch_elem_sub30_h16(_ew30 >> 16u, _b5_30, (raw16_out)); \
+                    } \
+                } \
+            } \
+        } \
+    } while (false)
+#endif // LSI4_VK_ENABLE_SUB30_UNPACK

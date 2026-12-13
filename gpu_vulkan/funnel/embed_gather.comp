@@ -556,14 +556,16 @@ void main() {
             if (valid_row && col_valid) {
                 if (sub0 != 0u) {
                     uint p_off0 = mc_plan_buf.data[bbase0 + LSI4_MC_BKT_PLANE_OFF];
-                    uint va_slices0 = (cfg4_0 >> 16u) & 0xFFu;
-                    uint aux_stride0 = ((cfg4_0 >> 24u) & 0xFFu) * 64u;
-                    uint id16_0 = row & 15u;
-                    uint va_off0 = p_off0 + mc_plan_buf.data[bbase0 + LSI4_MC_BKT_VA_REL_OFF] + t_idx0 * va_slices0 * 256u;
+                    uint va_rel0 = mc_plan_buf.data[bbase0 + LSI4_MC_BKT_VA_REL_OFF];
+                    uint aux_rel0 = mc_plan_buf.data[bbase0 + LSI4_MC_BKT_AUX_REL_OFF];
                     uint sc_off0 = p_off0 + mc_plan_buf.data[bbase0 + LSI4_MC_BKT_SCALE_REL_OFF] + t_idx0 * 16u;
-                    uint aux_off0 = p_off0 + mc_plan_buf.data[bbase0 + LSI4_MC_BKT_AUX_REL_OFF] + t_idx0 * aux_stride0;
+                    uint id16_0 = row & 15u;
                     uint e_top0 = LSI4_LOAD_BYTE_UNCHECKED(planes_buf.data, sc_off0 + id16_0);
                     bool iz_fast = false;
+                    uint va_slices0 = (cfg4_0 >> 16u) & 0xFFu;
+                    uint aux_stride0 = ((cfg4_0 >> 24u) & 0xFFu) * 64u;
+                    uint va_off0 = p_off0 + va_rel0 + t_idx0 * va_slices0 * 256u;
+                    uint aux_off0 = p_off0 + aux_rel0 + t_idx0 * aux_stride0;
                     uint nz_fast = 0u;
                     LSI4_UNPACK_OCTAVE8_SWIZ_RAW_BITS(
                         LSI4_EMBED_PLANES_READ, sub0, va_off0, aux_off0, e_top0,

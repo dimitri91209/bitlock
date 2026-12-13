@@ -1,5 +1,69 @@
 {
   "entrypoints": {
+    "activation_d2p_bf16_norm_finalize_core13": {
+      "entrypoint": "activation_d2p_bf16_norm_finalize",
+      "local_size": [
+        128,
+        1,
+        1
+      ],
+      "profile": "core13",
+      "push_constant_bytes": 16,
+      "rel_source": "epilogue/d2p_act_norm_finalize.comp",
+      "sha256": "4a000dd54dec4037aeb742e8bd43579d262b683adf9a870c01824a4acd7eff9c",
+      "shared_memory_bytes": 512,
+      "spv": "activation_d2p_bf16_norm_finalize_core13.spv",
+      "spv_bytes": 29548,
+      "storage_profile": "core13"
+    },
+    "activation_d2p_bf16_norm_finalize_full": {
+      "entrypoint": "activation_d2p_bf16_norm_finalize",
+      "local_size": [
+        256,
+        1,
+        1
+      ],
+      "profile": "desktop",
+      "push_constant_bytes": 16,
+      "rel_source": "epilogue/d2p_act_norm_finalize.comp",
+      "sha256": "97f4ccb8f3350e9fd82fbac76062eaf36169f8a728454624d278031206815701",
+      "shared_memory_bytes": 512,
+      "spv": "activation_d2p_bf16_norm_finalize_full.spv",
+      "spv_bytes": 21584,
+      "storage_profile": "full"
+    },
+    "activation_d2p_bf16_slice_core13": {
+      "entrypoint": "activation_d2p_bf16_slice",
+      "local_size": [
+        128,
+        1,
+        1
+      ],
+      "profile": "core13",
+      "push_constant_bytes": 16,
+      "rel_source": "epilogue/d2p_act_slice.comp",
+      "sha256": "9e1096267dab1ab83c8cd43088f82b7f0ef24b7d0ab1ba0d927f550ef73dc967",
+      "shared_memory_bytes": 512,
+      "spv": "activation_d2p_bf16_slice_core13.spv",
+      "spv_bytes": 49776,
+      "storage_profile": "core13"
+    },
+    "activation_d2p_bf16_slice_full": {
+      "entrypoint": "activation_d2p_bf16_slice",
+      "local_size": [
+        256,
+        1,
+        1
+      ],
+      "profile": "desktop",
+      "push_constant_bytes": 16,
+      "rel_source": "epilogue/d2p_act_slice.comp",
+      "sha256": "1a9acff6e1ccf8e9a4693cc0caccbf03d0f0649c29540951cf509123d1173468",
+      "shared_memory_bytes": 512,
+      "spv": "activation_d2p_bf16_slice_full.spv",
+      "spv_bytes": 44488,
+      "storage_profile": "full"
+    },
     "activation_integer_slicer_core13": {
       "entrypoint": "activation_integer_slicer",
       "local_size": [
@@ -10,7 +74,7 @@
       "profile": "core13",
       "push_constant_bytes": 32,
       "rel_source": "epilogue/activation_integer_slicer.comp",
-      "sha256": "1a76d62995e30ed7bf52e00b59c7bfe3cae8e904aa7e7d5e0a72f4e2e79ad128",
+      "sha256": "4e90bad03343c478068520216e845e35f9efd793dd35f47250b1485cf57fee04",
       "shared_memory_bytes": 2048,
       "spv": "activation_integer_slicer_core13.spv",
       "spv_bytes": 113652,
@@ -26,7 +90,7 @@
       "profile": "desktop",
       "push_constant_bytes": 32,
       "rel_source": "epilogue/activation_integer_slicer.comp",
-      "sha256": "f8775e1df16e44dacf3e06d9dd874b44c2c279521a655e0ed28e45e7f3f0fbb0",
+      "sha256": "c9e90c88a3e940e917b1e76af32f75c6519c661e30ca0c64f6ca702e4d5cb419",
       "shared_memory_bytes": 2048,
       "spv": "activation_integer_slicer_full.spv",
       "spv_bytes": 98120,
@@ -42,7 +106,7 @@
       "profile": "core13",
       "push_constant_bytes": 32,
       "rel_source": "epilogue/activation_integer_slicer.comp",
-      "sha256": "0b0ee3b7d2a12d4c532a6389bdd016ab40c05445b9e46e04f3568e1f11e511c3",
+      "sha256": "fbb0a0e923f8054d2922c33aa4868a10c8e7ff9f62eb4d9ce22eecfd796963a1",
       "shared_memory_bytes": 2048,
       "spv": "activation_transform_f32_core13.spv",
       "spv_bytes": 50280,
@@ -58,7 +122,7 @@
       "profile": "desktop",
       "push_constant_bytes": 32,
       "rel_source": "epilogue/activation_integer_slicer.comp",
-      "sha256": "16403a20218bc6ed5c6ba4cfa3d982bfaeed1679ef23a0ca4b2e9b86d721152a",
+      "sha256": "1618a3da617d7d192a8db6da10f57340ca697a3105cb082809f6929f28fc4c8a",
       "shared_memory_bytes": 2048,
       "spv": "activation_transform_f32_full.spv",
       "spv_bytes": 39744,
@@ -74,10 +138,10 @@
       "profile": "core13",
       "push_constant_bytes": 40,
       "rel_source": "backbone/attention_ops.comp",
-      "sha256": "a4ebb22a127f9e9fba5166d5c1c6a25148fb925d999b1704a6bd4cbef57b1ef3",
-      "shared_memory_bytes": 4224,
+      "sha256": "6c63006558643eb4081beb53f24b42e2ce68d0420bf6217d875feaffdde57903",
+      "shared_memory_bytes": 6272,
       "spv": "attn_batched_gqa_or_bi_core13.spv",
-      "spv_bytes": 33052,
+      "spv_bytes": 115832,
       "storage_profile": "core13"
     },
     "attn_batched_gqa_or_bi_full": {
@@ -90,10 +154,10 @@
       "profile": "desktop",
       "push_constant_bytes": 40,
       "rel_source": "backbone/attention_ops.comp",
-      "sha256": "ee813b6d7e752da1d87f9590aa505b5437b610e757bf0694d52b3bc75cfef312",
-      "shared_memory_bytes": 4224,
+      "sha256": "0ee10fedb30a251dee73dddbd382646b6483a0e5c1c38ad8bb2e3f8dae32b2d3",
+      "shared_memory_bytes": 6272,
       "spv": "attn_batched_gqa_or_bi_full.spv",
-      "spv_bytes": 33052,
+      "spv_bytes": 92188,
       "storage_profile": "full"
     },
     "attn_decode_n1_gqa_core13": {
@@ -106,10 +170,10 @@
       "profile": "core13",
       "push_constant_bytes": 32,
       "rel_source": "backbone/attention_ops.comp",
-      "sha256": "b92488698d81fa1ba274975d9e4a528a055fcc8966e2b1ce61aa0a954a33bb69",
-      "shared_memory_bytes": 4224,
+      "sha256": "2201b1c69da82447d6fb2ba265b719fbee3823b6eff25ec5b67293a860fddcbc",
+      "shared_memory_bytes": 6272,
       "spv": "attn_decode_n1_gqa_core13.spv",
-      "spv_bytes": 32092,
+      "spv_bytes": 114860,
       "storage_profile": "core13"
     },
     "attn_decode_n1_gqa_full": {
@@ -122,10 +186,10 @@
       "profile": "desktop",
       "push_constant_bytes": 32,
       "rel_source": "backbone/attention_ops.comp",
-      "sha256": "5821e18fb272f287499ef1f888dc13796a8a9f566016e1b1e76120359498e5bf",
-      "shared_memory_bytes": 4224,
+      "sha256": "c08cd08f72457ba82d40c9923c77d6530f332c411e8c49cea59266821cdb0de5",
+      "shared_memory_bytes": 6272,
       "spv": "attn_decode_n1_gqa_full.spv",
-      "spv_bytes": 32092,
+      "spv_bytes": 91216,
       "storage_profile": "full"
     },
     "backbone_add2_rmsnorm_core13": {
@@ -138,10 +202,10 @@
       "profile": "core13",
       "push_constant_bytes": 24,
       "rel_source": "backbone/norm_ops.comp",
-      "sha256": "276ce4d9a9c88bb184aa1847a9d9a2d735eb2da852d3a54bc3b8782f477de0a8",
-      "shared_memory_bytes": 1152,
+      "sha256": "4ce70b47e78d80618d98dc00cdba2e7289047a35f44fc62d6d2353c9b1ee47d9",
+      "shared_memory_bytes": 512,
       "spv": "backbone_add2_rmsnorm_core13.spv",
-      "spv_bytes": 99552,
+      "spv_bytes": 130452,
       "storage_profile": "core13"
     },
     "backbone_add2_rmsnorm_full": {
@@ -154,10 +218,10 @@
       "profile": "desktop",
       "push_constant_bytes": 24,
       "rel_source": "backbone/norm_ops.comp",
-      "sha256": "e04fe1e7e09d970d7d1c6977d4fcbc8dcac0092ffb899476299188efca66c7fd",
-      "shared_memory_bytes": 1152,
+      "sha256": "75a77d7f4a1ed3833cc240a1fd934a62ceb7001930c497f578de2715c957a242",
+      "shared_memory_bytes": 512,
       "spv": "backbone_add2_rmsnorm_full.spv",
-      "spv_bytes": 98676,
+      "spv_bytes": 108724,
       "storage_profile": "full"
     },
     "backbone_layernorm_core13": {
@@ -170,10 +234,10 @@
       "profile": "core13",
       "push_constant_bytes": 24,
       "rel_source": "backbone/norm_ops.comp",
-      "sha256": "14cebdfc791d98c7c8377e944f7288459eb232ef3e2ac2eccf3d57e3179ffcb4",
-      "shared_memory_bytes": 1152,
+      "sha256": "da08b5162f6ea2d7c37c7a974d67794bc0b424593d4a6aecde4a58d5bc6994b5",
+      "shared_memory_bytes": 512,
       "spv": "backbone_layernorm_core13.spv",
-      "spv_bytes": 66396,
+      "spv_bytes": 101764,
       "storage_profile": "core13"
     },
     "backbone_layernorm_full": {
@@ -186,10 +250,10 @@
       "profile": "desktop",
       "push_constant_bytes": 24,
       "rel_source": "backbone/norm_ops.comp",
-      "sha256": "d85ff2e74641bb67f9f07144b83bcfc07cd68741fa5afa0967f643d264ee9188",
-      "shared_memory_bytes": 1152,
+      "sha256": "3b1ab4475af9face143da4f14364bc6f92d64bdceee6a023bf14ec96551ca4bb",
+      "shared_memory_bytes": 512,
       "spv": "backbone_layernorm_full.spv",
-      "spv_bytes": 65520,
+      "spv_bytes": 82580,
       "storage_profile": "full"
     },
     "backbone_rmsnorm_core13": {
@@ -202,10 +266,10 @@
       "profile": "core13",
       "push_constant_bytes": 24,
       "rel_source": "backbone/norm_ops.comp",
-      "sha256": "de8c3918b0cb9cbfc07d3038fe11c98af1bd3beb35b04b09d3d96837bbcc8acd",
-      "shared_memory_bytes": 1152,
+      "sha256": "87776ab49bede754b274772de53fd653f6d7312817784a2b93cb1813611b25d5",
+      "shared_memory_bytes": 512,
       "spv": "backbone_rmsnorm_core13.spv",
-      "spv_bytes": 31092,
+      "spv_bytes": 83476,
       "storage_profile": "core13"
     },
     "backbone_rmsnorm_full": {
@@ -218,14 +282,46 @@
       "profile": "desktop",
       "push_constant_bytes": 24,
       "rel_source": "backbone/norm_ops.comp",
-      "sha256": "29c72dd9a6d422c00bbad0dbe17f58217aa8d7910085b0b142d7adf41aa35c62",
-      "shared_memory_bytes": 1152,
+      "sha256": "b72a159a83901cf7819683154e3c25f58fcf93e407701b4fcbcd593ea188d33a",
+      "shared_memory_bytes": 512,
       "spv": "backbone_rmsnorm_full.spv",
-      "spv_bytes": 31092,
+      "spv_bytes": 68268,
       "storage_profile": "full"
     },
-    "bf16_int_peel_act_slice_core13": {
-      "entrypoint": "bf16_int_peel_act_slice",
+    "bf16_int_peel_d2p_cold_moe_uvec2_core13": {
+      "entrypoint": "bf16_int_peel_d2p_cold_moe_uvec2",
+      "local_size": [
+        128,
+        1,
+        1
+      ],
+      "profile": "core13",
+      "push_constant_bytes": 32,
+      "rel_source": "moe/d2p_cold_moe_uvec2.comp",
+      "sha256": "f882ab882dae6166e87bb8af8f3e66a9568f6452388f009d761acb026ece9732",
+      "shared_memory_bytes": 560,
+      "spv": "bf16_int_peel_d2p_cold_moe_uvec2_core13.spv",
+      "spv_bytes": 33224,
+      "storage_profile": "core13"
+    },
+    "bf16_int_peel_d2p_cold_moe_uvec2_full": {
+      "entrypoint": "bf16_int_peel_d2p_cold_moe_uvec2",
+      "local_size": [
+        256,
+        1,
+        1
+      ],
+      "profile": "desktop",
+      "push_constant_bytes": 32,
+      "rel_source": "moe/d2p_cold_moe_uvec2.comp",
+      "sha256": "62214a90f759534670be436bd2feae4df66b60ef30e0bd5029ae4b3f678a8f70",
+      "shared_memory_bytes": 560,
+      "spv": "bf16_int_peel_d2p_cold_moe_uvec2_full.spv",
+      "spv_bytes": 31080,
+      "storage_profile": "full"
+    },
+    "bf16_int_peel_d2p_cold_uvec2_core13": {
+      "entrypoint": "bf16_int_peel_d2p_cold_uvec2",
       "local_size": [
         128,
         1,
@@ -233,15 +329,15 @@
       ],
       "profile": "core13",
       "push_constant_bytes": 16,
-      "rel_source": "epilogue/bf16_int_peel_act_slice.comp",
-      "sha256": "a977f8f7d0aa09f1c6bfa810e9935a15c5281611dc87e54ac3e5b3add7c1c56c",
-      "shared_memory_bytes": 1120,
-      "spv": "bf16_int_peel_act_slice_core13.spv",
-      "spv_bytes": 17860,
+      "rel_source": "epilogue/d2p_cold_uvec2.comp",
+      "sha256": "49dfffd3a86ea768d16faffa115b583b05c20a1cbd7c6e0f783dfd75c14df839",
+      "shared_memory_bytes": 560,
+      "spv": "bf16_int_peel_d2p_cold_uvec2_core13.spv",
+      "spv_bytes": 31752,
       "storage_profile": "core13"
     },
-    "bf16_int_peel_act_slice_full": {
-      "entrypoint": "bf16_int_peel_act_slice",
+    "bf16_int_peel_d2p_cold_uvec2_full": {
+      "entrypoint": "bf16_int_peel_d2p_cold_uvec2",
       "local_size": [
         256,
         1,
@@ -249,11 +345,43 @@
       ],
       "profile": "desktop",
       "push_constant_bytes": 16,
-      "rel_source": "epilogue/bf16_int_peel_act_slice.comp",
-      "sha256": "fc877b10253eac3cfca792a6c99bb3b49ba9615b4cde03df2b9feab2093a5a17",
-      "shared_memory_bytes": 1120,
-      "spv": "bf16_int_peel_act_slice_full.spv",
-      "spv_bytes": 17860,
+      "rel_source": "epilogue/d2p_cold_uvec2.comp",
+      "sha256": "1818b642fbe0e6173a05e9637f7d0e1397785c0f7496097ed15f22c16262891c",
+      "shared_memory_bytes": 560,
+      "spv": "bf16_int_peel_d2p_cold_uvec2_full.spv",
+      "spv_bytes": 29608,
+      "storage_profile": "full"
+    },
+    "bf16_int_peel_d2p_epilogue_csr_rne_core13": {
+      "entrypoint": "bf16_int_peel_d2p_epilogue_csr_rne",
+      "local_size": [
+        128,
+        1,
+        1
+      ],
+      "profile": "core13",
+      "push_constant_bytes": 24,
+      "rel_source": "epilogue/epilogue_d2p_csr_rne.comp",
+      "sha256": "91a3c16c26f91178d9cce81301097d0f49c646308b4e81a87de6c643e9a39c38",
+      "shared_memory_bytes": 0,
+      "spv": "bf16_int_peel_d2p_epilogue_csr_rne_core13.spv",
+      "spv_bytes": 37932,
+      "storage_profile": "core13"
+    },
+    "bf16_int_peel_d2p_epilogue_csr_rne_full": {
+      "entrypoint": "bf16_int_peel_d2p_epilogue_csr_rne",
+      "local_size": [
+        256,
+        1,
+        1
+      ],
+      "profile": "desktop",
+      "push_constant_bytes": 24,
+      "rel_source": "epilogue/epilogue_d2p_csr_rne.comp",
+      "sha256": "4588c04bae84108189cfcaa29ae5b085d0783e3e81a55b0c8b9a1d4cece53a92",
+      "shared_memory_bytes": 0,
+      "spv": "bf16_int_peel_d2p_epilogue_csr_rne_full.spv",
+      "spv_bytes": 29920,
       "storage_profile": "full"
     },
     "conv3d_im2col_b16_core13": {
@@ -266,7 +394,7 @@
       "profile": "core13",
       "push_constant_bytes": 120,
       "rel_source": "conv/conv3d_im2col_b16.comp",
-      "sha256": "69aa86f0f7e50107798ab8edb2c30ec4d54ae09d2097cd07db09aa30b65535ca",
+      "sha256": "1cbcdbbc293144a9cb5974911e751fe804dc2c625e8fa8e4281703e5bb60c322",
       "shared_memory_bytes": 1024,
       "spv": "conv3d_im2col_b16_core13.spv",
       "spv_bytes": 7100,
@@ -282,7 +410,7 @@
       "profile": "desktop",
       "push_constant_bytes": 120,
       "rel_source": "conv/conv3d_im2col_b16.comp",
-      "sha256": "6cbe58247bf9287c1b02f4d400f2c308d46a03cffb0498b06a2ab849a856012c",
+      "sha256": "76da1680e8869c0b87c883dcfe1974728bba7b9481dbd22c6d4b3c94475050e0",
       "shared_memory_bytes": 1024,
       "spv": "conv3d_im2col_b16_full.spv",
       "spv_bytes": 7100,
@@ -298,7 +426,7 @@
       "profile": "core13",
       "push_constant_bytes": 120,
       "rel_source": "conv/conv3d_im2col_b32.comp",
-      "sha256": "d44384b1d395fa0a782659c6088189bd4e4c121168cb58b539d18afd846f093f",
+      "sha256": "47665d720551fb274f0902af049e921aa8b7749fdc668c5c7097a9a93ec6eba6",
       "shared_memory_bytes": 0,
       "spv": "conv3d_im2col_b32_core13.spv",
       "spv_bytes": 5880,
@@ -314,10 +442,42 @@
       "profile": "desktop",
       "push_constant_bytes": 120,
       "rel_source": "conv/conv3d_im2col_b32.comp",
-      "sha256": "e0f31b550c73c11087b1d49d07dac11eefe556e468ca04b13eb0e38887402799",
+      "sha256": "cd56b2c5f2d1cc7bef217760c3b78a7763eda7be0bd37e48064df3aa187abc3b",
       "shared_memory_bytes": 0,
       "spv": "conv3d_im2col_b32_full.spv",
       "spv_bytes": 5880,
+      "storage_profile": "full"
+    },
+    "conv3d_nd_im2col_gather_d2p_core13": {
+      "entrypoint": "conv3d_nd_im2col_gather_d2p",
+      "local_size": [
+        128,
+        1,
+        1
+      ],
+      "profile": "core13",
+      "push_constant_bytes": 32,
+      "rel_source": "conv/conv_nd_im2col_gather.comp",
+      "sha256": "df0477de3ee42592d06626fd5ec2f369f40d4fc0cb76510b5d542266e41bef92",
+      "shared_memory_bytes": 0,
+      "spv": "conv3d_nd_im2col_gather_d2p_core13.spv",
+      "spv_bytes": 10588,
+      "storage_profile": "core13"
+    },
+    "conv3d_nd_im2col_gather_d2p_full": {
+      "entrypoint": "conv3d_nd_im2col_gather_d2p",
+      "local_size": [
+        256,
+        1,
+        1
+      ],
+      "profile": "desktop",
+      "push_constant_bytes": 32,
+      "rel_source": "conv/conv_nd_im2col_gather.comp",
+      "sha256": "2021ddb33b56b60a923f54391a94ee26775361ff1f1276ee87441f9977d84252",
+      "shared_memory_bytes": 0,
+      "spv": "conv3d_nd_im2col_gather_d2p_full.spv",
+      "spv_bytes": 10588,
       "storage_profile": "full"
     },
     "conv_nhwc_to_nchw_b16_core13": {
@@ -330,7 +490,7 @@
       "profile": "core13",
       "push_constant_bytes": 20,
       "rel_source": "conv/conv_nhwc_to_nchw_b16.comp",
-      "sha256": "8adaa951cf887b7bb2effdb45b310785e7e576d4ecf732c8d9655fbdef340d10",
+      "sha256": "e6b79eb7032a8c8de31bb4cd60bfcab2dd46566b75550e69ed80449aa7a00316",
       "shared_memory_bytes": 4224,
       "spv": "conv_nhwc_to_nchw_b16_core13.spv",
       "spv_bytes": 5212,
@@ -346,7 +506,7 @@
       "profile": "desktop",
       "push_constant_bytes": 20,
       "rel_source": "conv/conv_nhwc_to_nchw_b16.comp",
-      "sha256": "0140b506da7b28ac5ba87382d7740c0b5bd408db237d5430e7f0369643a9a927",
+      "sha256": "dd7bbda33c27ea85d263c74539ca18d95aad80a3735b63f305dcc425df0d1175",
       "shared_memory_bytes": 4224,
       "spv": "conv_nhwc_to_nchw_b16_full.spv",
       "spv_bytes": 5212,
@@ -362,7 +522,7 @@
       "profile": "core13",
       "push_constant_bytes": 20,
       "rel_source": "conv/conv_nhwc_to_nchw_b32.comp",
-      "sha256": "6ec1c8cf37612b1d4f5630fde1a535c8b5eba8741238501e8d13b0be932b8c55",
+      "sha256": "a5af9b84e87c5b976271ed228a14855541b9f0389e854b078f92996f17879027",
       "shared_memory_bytes": 4224,
       "spv": "conv_nhwc_to_nchw_b32_core13.spv",
       "spv_bytes": 3848,
@@ -378,7 +538,7 @@
       "profile": "desktop",
       "push_constant_bytes": 20,
       "rel_source": "conv/conv_nhwc_to_nchw_b32.comp",
-      "sha256": "f50ad67483b962ffed0784efafb1ec928e38c58be5bd63b9f109087bf1cf17e2",
+      "sha256": "d4f9eba4c0a89cca1a800f8f9c1f4199b5ce8c1ddc6115fb419f6ac37234df16",
       "shared_memory_bytes": 4224,
       "spv": "conv_nhwc_to_nchw_b32_full.spv",
       "spv_bytes": 3848,
@@ -394,7 +554,7 @@
       "profile": "core13",
       "push_constant_bytes": 16,
       "rel_source": "epilogue/dequant_and_csr_patch.comp",
-      "sha256": "b755f9c3e0b5965fd4b13d66a9ba2ec6849278791d608f63f972f3576ea6b138",
+      "sha256": "6fd77363c4dc1e6c496adb9087810b465cff02b622a62ac03d81ebeb9bcd6828",
       "shared_memory_bytes": 256,
       "spv": "csr_patch_gemm_f32_core13.spv",
       "spv_bytes": 26672,
@@ -410,7 +570,7 @@
       "profile": "desktop",
       "push_constant_bytes": 16,
       "rel_source": "epilogue/dequant_and_csr_patch.comp",
-      "sha256": "b755f9c3e0b5965fd4b13d66a9ba2ec6849278791d608f63f972f3576ea6b138",
+      "sha256": "6fd77363c4dc1e6c496adb9087810b465cff02b622a62ac03d81ebeb9bcd6828",
       "shared_memory_bytes": 256,
       "spv": "csr_patch_gemm_f32_full.spv",
       "spv_bytes": 26672,
@@ -426,7 +586,7 @@
       "profile": "core13",
       "push_constant_bytes": 4,
       "rel_source": "epilogue/dequant_and_csr_patch.comp",
-      "sha256": "f9ae7ac4e7722b0765fc808ebe53f30ff370dd348e79ac0a0f34b044ef648005",
+      "sha256": "8692fa3fe36566c62749ddf74de5862367e6652a220ee7ecc608f4e7ea421bf7",
       "shared_memory_bytes": 0,
       "spv": "dequant_clz_bf16_core13.spv",
       "spv_bytes": 8380,
@@ -442,7 +602,7 @@
       "profile": "desktop",
       "push_constant_bytes": 4,
       "rel_source": "epilogue/dequant_and_csr_patch.comp",
-      "sha256": "d0c7ee04aa7d482276f2065da222b6d311890f7ad552817bde0b7909f6c05fd4",
+      "sha256": "5dcda9379439a7b3b81aba912d7e576172afdfca0fd04d47bb8bd28b20bf419c",
       "shared_memory_bytes": 0,
       "spv": "dequant_clz_bf16_full.spv",
       "spv_bytes": 8380,
@@ -458,7 +618,7 @@
       "profile": "core13",
       "push_constant_bytes": 4,
       "rel_source": "epilogue/dequant_and_csr_patch.comp",
-      "sha256": "3fdf25e859efdac41a40539786a77fa0ec2e95657d877e03bcca9418100d3631",
+      "sha256": "b75825532dc6fb0ca0a23c3d593750d5da37194387cc4e884d5ffe1728b0f1e0",
       "shared_memory_bytes": 0,
       "spv": "dequant_clz_f32_core13.spv",
       "spv_bytes": 5848,
@@ -474,10 +634,42 @@
       "profile": "desktop",
       "push_constant_bytes": 4,
       "rel_source": "epilogue/dequant_and_csr_patch.comp",
-      "sha256": "b39bee14e3a30e6fa6f91a96edfd96b5e4602a97cc47e901327c714ba5b6ea25",
+      "sha256": "bc8e65f90c602ecd2c90a7bab855d597c6ade2f85c3405d8ba3c7b6dc3286bfc",
       "shared_memory_bytes": 0,
       "spv": "dequant_clz_f32_full.spv",
       "spv_bytes": 5848,
+      "storage_profile": "full"
+    },
+    "dequant_d2p_bf16_verify_core13": {
+      "entrypoint": "dequant_d2p_bf16_verify",
+      "local_size": [
+        128,
+        1,
+        1
+      ],
+      "profile": "core13",
+      "push_constant_bytes": 16,
+      "rel_source": "funnel/embed_dequant_d2p_bf16.comp",
+      "sha256": "6bf6e06ff05996651e6b831fe2ee7ef796ce98f143827cf3355b731747f4604f",
+      "shared_memory_bytes": 0,
+      "spv": "dequant_d2p_bf16_verify_core13.spv",
+      "spv_bytes": 9276,
+      "storage_profile": "core13"
+    },
+    "dequant_d2p_bf16_verify_full": {
+      "entrypoint": "dequant_d2p_bf16_verify",
+      "local_size": [
+        256,
+        1,
+        1
+      ],
+      "profile": "desktop",
+      "push_constant_bytes": 16,
+      "rel_source": "funnel/embed_dequant_d2p_bf16.comp",
+      "sha256": "4c3a56afd30935c0fff28f580e0eaa5dbe3019463b81371afa971f17a979b382",
+      "shared_memory_bytes": 0,
+      "spv": "dequant_d2p_bf16_verify_full.spv",
+      "spv_bytes": 9276,
       "storage_profile": "full"
     },
     "dequant_raw_to_f32_core13": {
@@ -490,7 +682,7 @@
       "profile": "core13",
       "push_constant_bytes": 40,
       "rel_source": "epilogue/dequant_and_csr_patch.comp",
-      "sha256": "6b85e5aab4e9a495bab5e7881e87e92f643c8451dc07a05f7f81ac02cf32bf49",
+      "sha256": "496518c7ac17a1c3465cc2fe1b8f26dedb5445667b552965328fadeb7d52a53d",
       "shared_memory_bytes": 0,
       "spv": "dequant_raw_to_f32_core13.spv",
       "spv_bytes": 53548,
@@ -506,7 +698,7 @@
       "profile": "desktop",
       "push_constant_bytes": 40,
       "rel_source": "epilogue/dequant_and_csr_patch.comp",
-      "sha256": "922e89f268a34138eef16f7a5167bdcf6a73f48d7fd31134541aa0a1b6992d5c",
+      "sha256": "9d2e197ca3578596086d38223299b3cc6b4487fe2ffd4b831dc3ad134dd4ef0c",
       "shared_memory_bytes": 0,
       "spv": "dequant_raw_to_f32_full.spv",
       "spv_bytes": 53548,
@@ -522,10 +714,10 @@
       "profile": "core13",
       "push_constant_bytes": 32,
       "rel_source": "epilogue/dequant_and_csr_patch.comp",
-      "sha256": "a8dc5edbf248eccdcc8f5a8e5c7d2bab812344314f9a0e66b5fab348c8d363e1",
+      "sha256": "1d6ce33f8efb47e29efe2b0486ceec326288b299d16986ad3f184a4941f8ddbc",
       "shared_memory_bytes": 0,
       "spv": "dequant_swizzled_tile_to_f32_core13.spv",
-      "spv_bytes": 57180,
+      "spv_bytes": 59552,
       "storage_profile": "core13"
     },
     "dequant_swizzled_tile_to_f32_full": {
@@ -538,10 +730,10 @@
       "profile": "desktop",
       "push_constant_bytes": 32,
       "rel_source": "epilogue/dequant_and_csr_patch.comp",
-      "sha256": "0a525742f41a49a1921ae7d215edfa021e8b1f73e90c3612e35b6ef005da6fea",
+      "sha256": "91a4fdf110f81b3819798f4efa6a5f680cb71081d07969b6857da98051d6f1ea",
       "shared_memory_bytes": 0,
       "spv": "dequant_swizzled_tile_to_f32_full.spv",
-      "spv_bytes": 57180,
+      "spv_bytes": 59552,
       "storage_profile": "full"
     },
     "elem_gelu_core13": {
@@ -672,6 +864,38 @@
       "spv_bytes": 25328,
       "storage_profile": "full"
     },
+    "embed_gather_d2p_bf16_core13": {
+      "entrypoint": "embed_gather_d2p_bf16",
+      "local_size": [
+        128,
+        1,
+        1
+      ],
+      "profile": "core13",
+      "push_constant_bytes": 16,
+      "rel_source": "funnel/embed_dequant_d2p_bf16.comp",
+      "sha256": "567394bedcdc029da7c808f56f440004fe45f543cd8202cfd8555d71b94dd339",
+      "shared_memory_bytes": 0,
+      "spv": "embed_gather_d2p_bf16_core13.spv",
+      "spv_bytes": 9664,
+      "storage_profile": "core13"
+    },
+    "embed_gather_d2p_bf16_full": {
+      "entrypoint": "embed_gather_d2p_bf16",
+      "local_size": [
+        256,
+        1,
+        1
+      ],
+      "profile": "desktop",
+      "push_constant_bytes": 16,
+      "rel_source": "funnel/embed_dequant_d2p_bf16.comp",
+      "sha256": "3e6c821191fdce84258f92cab42dc4c0cae1805f3a28cdb318ae235ce3f4ffa1",
+      "shared_memory_bytes": 0,
+      "spv": "embed_gather_d2p_bf16_full.spv",
+      "spv_bytes": 9664,
+      "storage_profile": "full"
+    },
     "embed_gather_raw_core13": {
       "entrypoint": "embed_gather_raw",
       "local_size": [
@@ -682,10 +906,10 @@
       "profile": "core13",
       "push_constant_bytes": 52,
       "rel_source": "funnel/embed_gather.comp",
-      "sha256": "5ca3ba42fb764ad755803fc1c6c7a29613364099b72dce0b701667bd71f435bc",
+      "sha256": "717c4e55a9e66312afceb2c1d37f5e82872a674d1fb8d50c329ee01618b9ceb5",
       "shared_memory_bytes": 0,
       "spv": "embed_gather_raw_core13.spv",
-      "spv_bytes": 77400,
+      "spv_bytes": 77628,
       "storage_profile": "core13"
     },
     "embed_gather_raw_full": {
@@ -698,10 +922,10 @@
       "profile": "desktop",
       "push_constant_bytes": 52,
       "rel_source": "funnel/embed_gather.comp",
-      "sha256": "124cd5e0cb266ff35165827ddcb383725b409ea0336ddb1a0c7d945f5ee18ec4",
+      "sha256": "70da302271c7af85eb2c55181db40cc6719b45a0ed136a52a83e927f35cd8d41",
       "shared_memory_bytes": 0,
       "spv": "embed_gather_raw_full.spv",
-      "spv_bytes": 67108,
+      "spv_bytes": 67336,
       "storage_profile": "full"
     },
     "embed_gather_v3_core13": {
@@ -714,10 +938,10 @@
       "profile": "core13",
       "push_constant_bytes": 68,
       "rel_source": "funnel/embed_gather.comp",
-      "sha256": "84422c2882e65a65d1620c963b40c2bd7fdd4c2aeb523cc7649100e281e2f839",
+      "sha256": "52a0fc256d1ba83685a76b49defadcb6970927cc292f17b7a1ed384beaade740",
       "shared_memory_bytes": 3232,
       "spv": "embed_gather_v3_core13.spv",
-      "spv_bytes": 591752,
+      "spv_bytes": 606776,
       "storage_profile": "core13"
     },
     "embed_gather_v3_full": {
@@ -730,10 +954,10 @@
       "profile": "desktop",
       "push_constant_bytes": 68,
       "rel_source": "funnel/embed_gather.comp",
-      "sha256": "573b10c5bc71ece95a466c6d23afafe85dc9285b36b598f1cb5df70ead1b8217",
+      "sha256": "824a2ed03fca11c5cd48b8ff9c0b39ac474632e1d4680365c1c583b9111c83ac",
       "shared_memory_bytes": 3232,
       "spv": "embed_gather_v3_full.spv",
-      "spv_bytes": 504640,
+      "spv_bytes": 519612,
       "storage_profile": "full"
     },
     "epilogue_f32_to_out_core13": {
@@ -746,7 +970,7 @@
       "profile": "core13",
       "push_constant_bytes": 24,
       "rel_source": "epilogue/splitk_integer_epilogue.comp",
-      "sha256": "025ca1fdbb3ca464f98f7bc21f42815147a6504de882fead979d78ca9250931c",
+      "sha256": "605651e146f1e85a381190aba5fb835cc07a38ea793bcf9671ac671eba92128b",
       "shared_memory_bytes": 0,
       "spv": "epilogue_f32_to_out_core13.spv",
       "spv_bytes": 41624,
@@ -762,7 +986,7 @@
       "profile": "desktop",
       "push_constant_bytes": 24,
       "rel_source": "epilogue/splitk_integer_epilogue.comp",
-      "sha256": "bba6b8fab46e7318a8481c894c9fcee7f22fef5f54e470b8066e9ff385efb158",
+      "sha256": "d90abbea13a72b04d54f90584c63c1ae23b3a0c92f02e73163aeba9310703f78",
       "shared_memory_bytes": 0,
       "spv": "epilogue_f32_to_out_full.spv",
       "spv_bytes": 33256,
@@ -778,10 +1002,10 @@
       "profile": "desktop",
       "push_constant_bytes": 44,
       "rel_source": "funnel/funnel_pass1_dot_coop.comp",
-      "sha256": "c6fc6d29d74504095f823ca65d20c17991dd35dd8e9db6df292fe313ac29f8e3",
-      "shared_memory_bytes": 7432,
+      "sha256": "a9607203bb6fcd48df7749ff12ecb079737fc3a55aaa126e3d9444d370d5d793",
+      "shared_memory_bytes": 9992,
       "spv": "funnel_pass1_batched_tier_a_full.spv",
-      "spv_bytes": 144388,
+      "spv_bytes": 135700,
       "storage_profile": "full"
     },
     "funnel_pass1_batched_tier_b_core13": {
@@ -794,10 +1018,10 @@
       "profile": "core13",
       "push_constant_bytes": 44,
       "rel_source": "funnel/funnel_pass1_dot_coop.comp",
-      "sha256": "671bbb67cd09b95e75ac899523682272f5c17c38a0f7137d456beb8ae4ec51ae",
+      "sha256": "a71050d553170a510d172c8991c2549f0cac9ab44bf7d6e580a9fe551e9cfd2b",
       "shared_memory_bytes": 3072,
       "spv": "funnel_pass1_batched_tier_b_core13.spv",
-      "spv_bytes": 176904,
+      "spv_bytes": 164372,
       "storage_profile": "core13"
     },
     "funnel_pass1_batched_tier_b_full": {
@@ -810,10 +1034,10 @@
       "profile": "desktop",
       "push_constant_bytes": 44,
       "rel_source": "funnel/funnel_pass1_dot_coop.comp",
-      "sha256": "76431f0f611192e8bf88b9f8a81d6a628520f89948357cdf1ffdef8b20cd077f",
+      "sha256": "4e14eb7c22a105a50e894f20edeb20ab90c61dd6b9bedd1abe2fcf1e842f19e9",
       "shared_memory_bytes": 3072,
       "spv": "funnel_pass1_batched_tier_b_full.spv",
-      "spv_bytes": 140384,
+      "spv_bytes": 131828,
       "storage_profile": "full"
     },
     "funnel_pass1_batched_tier_c_core13": {
@@ -826,10 +1050,10 @@
       "profile": "core13",
       "push_constant_bytes": 44,
       "rel_source": "funnel/funnel_pass1_dot_coop.comp",
-      "sha256": "60e1ca2e4283d9347ae8f14950801328fc8613cc17c7b47592fb64e85af1443f",
+      "sha256": "e02da1399dcdb70458c66dced00ca85a5da31e94aeb12ccbc36898bcdc7a773c",
       "shared_memory_bytes": 3072,
       "spv": "funnel_pass1_batched_tier_c_core13.spv",
-      "spv_bytes": 184440,
+      "spv_bytes": 171908,
       "storage_profile": "core13"
     },
     "funnel_pass1_batched_tier_c_full": {
@@ -842,10 +1066,10 @@
       "profile": "desktop",
       "push_constant_bytes": 44,
       "rel_source": "funnel/funnel_pass1_dot_coop.comp",
-      "sha256": "a4355c2bc0103dcc16e29c07789c9b4efb37c77e243b8f4261298ec53afde260",
+      "sha256": "869b2c003cc79a9c7b64b6a969debc7ca9cf845cc4a90b9f7e808c9ee99abf1c",
       "shared_memory_bytes": 3072,
       "spv": "funnel_pass1_batched_tier_c_full.spv",
-      "spv_bytes": 147920,
+      "spv_bytes": 139364,
       "storage_profile": "full"
     },
     "funnel_pass1_n1_tier_b_core13": {
@@ -858,10 +1082,10 @@
       "profile": "core13",
       "push_constant_bytes": 44,
       "rel_source": "funnel/funnel_pass1_dot_coop.comp",
-      "sha256": "7088e656d172009988031d0ef7e89d4805c15df30c64e2bee471b06c9bff9a90",
+      "sha256": "50694d69a307a0286aa87e37f6edcac0027e34e2540b84259fb51762f52cd67e",
       "shared_memory_bytes": 5056,
       "spv": "funnel_pass1_n1_tier_b_core13.spv",
-      "spv_bytes": 306624,
+      "spv_bytes": 294092,
       "storage_profile": "core13"
     },
     "funnel_pass1_n1_tier_b_full": {
@@ -874,10 +1098,10 @@
       "profile": "desktop",
       "push_constant_bytes": 44,
       "rel_source": "funnel/funnel_pass1_dot_coop.comp",
-      "sha256": "d2c63ac256abebb6e432903edd099e86af6420f53182baa81288aa498a29af1a",
+      "sha256": "ac2be035a93ccdf1491c102590ec1173d16a0ff0cc9a054ce2e370456ccdaf66",
       "shared_memory_bytes": 5056,
       "spv": "funnel_pass1_n1_tier_b_full.spv",
-      "spv_bytes": 242812,
+      "spv_bytes": 234256,
       "storage_profile": "full"
     },
     "funnel_pass1_n1_tier_c_core13": {
@@ -890,10 +1114,10 @@
       "profile": "core13",
       "push_constant_bytes": 44,
       "rel_source": "funnel/funnel_pass1_dot_coop.comp",
-      "sha256": "5656f1d445cff3b60e356f5ee4f517406418fa2168c7b5b87b6d25258d5939fc",
+      "sha256": "967bdfeef0f283a13d59e040a322703cc1b931f5026963a398afc1333dff9adb",
       "shared_memory_bytes": 5056,
       "spv": "funnel_pass1_n1_tier_c_core13.spv",
-      "spv_bytes": 312072,
+      "spv_bytes": 299540,
       "storage_profile": "core13"
     },
     "funnel_pass1_n1_tier_c_full": {
@@ -906,10 +1130,10 @@
       "profile": "desktop",
       "push_constant_bytes": 44,
       "rel_source": "funnel/funnel_pass1_dot_coop.comp",
-      "sha256": "f5b02a8ba0a6a65162e5b85e1938a35fb1dcc32eb8d0971f4f557cbf09e034e8",
+      "sha256": "151a2de9ad0489b689fa59b91f7ac71a65cab7cae431d87de611fb477ea41161",
       "shared_memory_bytes": 5056,
       "spv": "funnel_pass1_n1_tier_c_full.spv",
-      "spv_bytes": 248260,
+      "spv_bytes": 239704,
       "storage_profile": "full"
     },
     "funnel_pass1_sub7_batch_tier_a_full": {
@@ -922,7 +1146,7 @@
       "profile": "desktop",
       "push_constant_bytes": 20,
       "rel_source": "funnel/funnel_pass1_dot_coop.comp",
-      "sha256": "3d3610f39c3be4b4fe4e62f2dc52d9b24cd467b0017fb2da056eb14d2dbdf926",
+      "sha256": "5641f90f2dbb27d94ea03e3205c3953bbdef50bcbf0a0efaa7ee88b1802fab05",
       "shared_memory_bytes": 10272,
       "spv": "funnel_pass1_sub7_batch_tier_a_full.spv",
       "spv_bytes": 118756,
@@ -938,7 +1162,7 @@
       "profile": "core13",
       "push_constant_bytes": 20,
       "rel_source": "funnel/funnel_pass1_dot_coop.comp",
-      "sha256": "f90cd361a2928a9b8e9c61207b1c66c6645abfd79fefc32e41c18a9935637fd8",
+      "sha256": "86cd10b9eafe59e981f5c3dacaf1995cff2d1ecc89dd1e97439a450f5dd10e0a",
       "shared_memory_bytes": 10368,
       "spv": "funnel_pass1_sub7_batch_tier_b_core13.spv",
       "spv_bytes": 196000,
@@ -954,7 +1178,7 @@
       "profile": "desktop",
       "push_constant_bytes": 20,
       "rel_source": "funnel/funnel_pass1_dot_coop.comp",
-      "sha256": "132ccac566b44e4ff00ffce5b7590819e76bb3c65f6d2f4bb23175418cc280ca",
+      "sha256": "4b8794afc1aba8c2015d5a7210a9b87caddfe33061fe0019c2225c735691c362",
       "shared_memory_bytes": 10368,
       "spv": "funnel_pass1_sub7_batch_tier_b_full.spv",
       "spv_bytes": 149200,
@@ -970,7 +1194,7 @@
       "profile": "core13",
       "push_constant_bytes": 20,
       "rel_source": "funnel/funnel_pass1_dot_coop.comp",
-      "sha256": "fb046770b68e67c960adee17617439ffb34ef975d4e5e71b7b9c2ff5f96eb557",
+      "sha256": "306a53c3f5dc6622dbb98715bc7f0ba8dee4df80b93421df15d5f3bd645ae047",
       "shared_memory_bytes": 10368,
       "spv": "funnel_pass1_sub7_batch_tier_c_core13.spv",
       "spv_bytes": 199776,
@@ -986,7 +1210,7 @@
       "profile": "desktop",
       "push_constant_bytes": 20,
       "rel_source": "funnel/funnel_pass1_dot_coop.comp",
-      "sha256": "30a5388ce73a5428ecf09b4f5d1114637f45b96d185f38ac0162e2cf72178828",
+      "sha256": "d684906d11fdb003a54edd2411a257d78b603938264549d77ddb0763c96065ec",
       "shared_memory_bytes": 10368,
       "spv": "funnel_pass1_sub7_batch_tier_c_full.spv",
       "spv_bytes": 152976,
@@ -1002,7 +1226,7 @@
       "profile": "desktop",
       "push_constant_bytes": 16,
       "rel_source": "funnel/funnel_pass1_dot_coop.comp",
-      "sha256": "be7dd62228824bd17dfe9996faba6e1d542e2c60a52089b2dcf22f92f8fdbae1",
+      "sha256": "2eb8a207286851b180b4967500dfbdd717af86d3b04d37ef6ab8b7b441990cf5",
       "shared_memory_bytes": 1568,
       "spv": "funnel_pass1_sub7_n1_tier_b_full.spv",
       "spv_bytes": 105840,
@@ -1072,6 +1296,150 @@
       "spv_bytes": 60860,
       "storage_profile": "full"
     },
+    "funnel_pass3_d2p_draft_coop_full": {
+      "entrypoint": "funnel_pass3_d2p_draft_coop",
+      "local_size": [
+        256,
+        1,
+        1
+      ],
+      "profile": "desktop",
+      "push_constant_bytes": 16,
+      "rel_source": "funnel/funnel_d2p_pass1_draft.comp",
+      "sha256": "44f51bed45cb9e4162fd6f05d4e180325276eafbc4440138f3ae140171b9600b",
+      "shared_memory_bytes": 11520,
+      "spv": "funnel_pass3_d2p_draft_coop_full.spv",
+      "spv_bytes": 33600,
+      "storage_profile": "full"
+    },
+    "funnel_pass3_d2p_draft_tier_b_core13": {
+      "entrypoint": "funnel_pass3_d2p_draft_tier_b",
+      "local_size": [
+        128,
+        1,
+        1
+      ],
+      "profile": "core13",
+      "push_constant_bytes": 16,
+      "rel_source": "funnel/funnel_d2p_pass1_draft.comp",
+      "sha256": "8ccfa00bdb879661dc150b78a4b1a96e09b4eccf7e42d4b65d311e6854effa60",
+      "shared_memory_bytes": 0,
+      "spv": "funnel_pass3_d2p_draft_tier_b_core13.spv",
+      "spv_bytes": 46924,
+      "storage_profile": "core13"
+    },
+    "funnel_pass3_d2p_draft_tier_b_full": {
+      "entrypoint": "funnel_pass3_d2p_draft_tier_b",
+      "local_size": [
+        256,
+        1,
+        1
+      ],
+      "profile": "desktop",
+      "push_constant_bytes": 16,
+      "rel_source": "funnel/funnel_d2p_pass1_draft.comp",
+      "sha256": "daf41ac145791f8222081c27bc17f4144c6985ef87eb7c28df90dd8cbae63a2f",
+      "shared_memory_bytes": 0,
+      "spv": "funnel_pass3_d2p_draft_tier_b_full.spv",
+      "spv_bytes": 36232,
+      "storage_profile": "full"
+    },
+    "funnel_pass3_d2p_draft_tier_c_core13": {
+      "entrypoint": "funnel_pass3_d2p_draft_tier_c",
+      "local_size": [
+        128,
+        1,
+        1
+      ],
+      "profile": "core13",
+      "push_constant_bytes": 16,
+      "rel_source": "funnel/funnel_d2p_pass1_draft.comp",
+      "sha256": "eee701ef1f8634e0d08c0b64add55ab765ea4398f36e339f7bbe5d9adbd7641f",
+      "shared_memory_bytes": 0,
+      "spv": "funnel_pass3_d2p_draft_tier_c_core13.spv",
+      "spv_bytes": 47640,
+      "storage_profile": "core13"
+    },
+    "funnel_pass3_d2p_draft_tier_c_full": {
+      "entrypoint": "funnel_pass3_d2p_draft_tier_c",
+      "local_size": [
+        256,
+        1,
+        1
+      ],
+      "profile": "desktop",
+      "push_constant_bytes": 16,
+      "rel_source": "funnel/funnel_d2p_pass1_draft.comp",
+      "sha256": "caceba49bb6aff67ff9e4cc95a892e1afa705042f0ae76813fb4ae8ea822327c",
+      "shared_memory_bytes": 0,
+      "spv": "funnel_pass3_d2p_draft_tier_c_full.spv",
+      "spv_bytes": 36948,
+      "storage_profile": "full"
+    },
+    "funnel_pass3_d2p_pass2a_max_lb_core13": {
+      "entrypoint": "funnel_pass3_d2p_pass2a_max_lb",
+      "local_size": [
+        128,
+        1,
+        1
+      ],
+      "profile": "core13",
+      "push_constant_bytes": 16,
+      "rel_source": "funnel/funnel_d2p_pass2a_max_lb.comp",
+      "sha256": "a055b335d7102648e4f92397a324e2c11238b7e376496d52cd19082f5b124208",
+      "shared_memory_bytes": 0,
+      "spv": "funnel_pass3_d2p_pass2a_max_lb_core13.spv",
+      "spv_bytes": 35268,
+      "storage_profile": "core13"
+    },
+    "funnel_pass3_d2p_pass2a_max_lb_full": {
+      "entrypoint": "funnel_pass3_d2p_pass2a_max_lb",
+      "local_size": [
+        256,
+        1,
+        1
+      ],
+      "profile": "desktop",
+      "push_constant_bytes": 16,
+      "rel_source": "funnel/funnel_d2p_pass2a_max_lb.comp",
+      "sha256": "b1d553be64e6d2b8945dd49a8ca82f1ba779e60fa65e638a0a8ff4b2691e161d",
+      "shared_memory_bytes": 0,
+      "spv": "funnel_pass3_d2p_pass2a_max_lb_full.spv",
+      "spv_bytes": 35268,
+      "storage_profile": "full"
+    },
+    "funnel_pass3_d2p_pass2b_filter_core13": {
+      "entrypoint": "funnel_pass3_d2p_pass2b_filter",
+      "local_size": [
+        128,
+        1,
+        1
+      ],
+      "profile": "core13",
+      "push_constant_bytes": 16,
+      "rel_source": "funnel/funnel_d2p_pass2b_filter_indirect.comp",
+      "sha256": "596a884403e1c7cc9424d7064237438c5e582cc8bc487ed9c48bab7c3634132b",
+      "shared_memory_bytes": 0,
+      "spv": "funnel_pass3_d2p_pass2b_filter_core13.spv",
+      "spv_bytes": 36476,
+      "storage_profile": "core13"
+    },
+    "funnel_pass3_d2p_pass2b_filter_full": {
+      "entrypoint": "funnel_pass3_d2p_pass2b_filter",
+      "local_size": [
+        256,
+        1,
+        1
+      ],
+      "profile": "desktop",
+      "push_constant_bytes": 16,
+      "rel_source": "funnel/funnel_d2p_pass2b_filter_indirect.comp",
+      "sha256": "08facbb3eda6e814421919037dc247fc0a3e96d564db723c7d18cf742e1f91e0",
+      "shared_memory_bytes": 0,
+      "spv": "funnel_pass3_d2p_pass2b_filter_full.spv",
+      "spv_bytes": 36476,
+      "storage_profile": "full"
+    },
     "funnel_pass3_fp32_u128_core13": {
       "entrypoint": "funnel_pass3_fp32_u128",
       "local_size": [
@@ -1082,10 +1450,10 @@
       "profile": "core13",
       "push_constant_bytes": 40,
       "rel_source": "funnel/funnel_pass3_exact.comp",
-      "sha256": "12fa04a251bd29ebf2a7472392427b888590361fd805526a32f2270df11e2ef8",
+      "sha256": "816c0d49506c4c30dbafe9fa4fd175d25b1c9bd245542311a8a7f83d59090b91",
       "shared_memory_bytes": 7316,
       "spv": "funnel_pass3_fp32_u128_core13.spv",
-      "spv_bytes": 234032,
+      "spv_bytes": 221272,
       "storage_profile": "core13"
     },
     "funnel_pass3_fp32_u128_full": {
@@ -1098,10 +1466,10 @@
       "profile": "desktop",
       "push_constant_bytes": 40,
       "rel_source": "funnel/funnel_pass3_exact.comp",
-      "sha256": "2e0aec62e89f56d6831e1d53b79c126a0af4d376621592cd54439df4b3d6c962",
+      "sha256": "898c86ee8227a8fdf96dfff978ea044645a5282c704c3c64c4faaa346d167ab8",
       "shared_memory_bytes": 7316,
       "spv": "funnel_pass3_fp32_u128_full.spv",
-      "spv_bytes": 183668,
+      "spv_bytes": 174884,
       "storage_profile": "full"
     },
     "funnel_pass3_i64_core13": {
@@ -1114,10 +1482,10 @@
       "profile": "core13",
       "push_constant_bytes": 40,
       "rel_source": "funnel/funnel_pass3_exact.comp",
-      "sha256": "b8caf2978cc9098224be85d77b87c98b0a8ed18fb2f4cea421f56fbea12413b5",
+      "sha256": "4afc9b2be21d4cdc888b400404fa7356f9229470bcdf185e3abcb1c7a6eb37da",
       "shared_memory_bytes": 6388,
       "spv": "funnel_pass3_i64_core13.spv",
-      "spv_bytes": 288884,
+      "spv_bytes": 276124,
       "storage_profile": "core13"
     },
     "funnel_pass3_i64_full": {
@@ -1130,10 +1498,10 @@
       "profile": "desktop",
       "push_constant_bytes": 40,
       "rel_source": "funnel/funnel_pass3_exact.comp",
-      "sha256": "f70983c03e60b052c881c145cd9e3066bd22b7e1bb4f1090aec0562367939185",
+      "sha256": "7ac4760973359bd1a77cb71efd9aa9c146ac4178e648717c560e7d2f80656098",
       "shared_memory_bytes": 6388,
       "spv": "funnel_pass3_i64_full.spv",
-      "spv_bytes": 248960,
+      "spv_bytes": 240176,
       "storage_profile": "full"
     },
     "funnel_pass3_sub7_w16_i64_full": {
@@ -1162,10 +1530,10 @@
       "profile": "core13",
       "push_constant_bytes": 36,
       "rel_source": "gemm/gemm_bf16_fast_coop.comp",
-      "sha256": "1472b83a3f388c1b5098b520015ced61fc30d4ddf5dff6beb4db53ad76fb9344",
+      "sha256": "2d5d648ec26da3b72482931a9fcd8e8f45ef47c044157e62cc9b146e08eba92b",
       "shared_memory_bytes": 8320,
       "spv": "gemm_bf16_fast_portable_core13.spv",
-      "spv_bytes": 209432,
+      "spv_bytes": 196672,
       "storage_profile": "core13"
     },
     "gemm_bf16_fast_portable_full": {
@@ -1178,10 +1546,10 @@
       "profile": "desktop",
       "push_constant_bytes": 36,
       "rel_source": "gemm/gemm_bf16_fast_coop.comp",
-      "sha256": "0d79f3d1c9b75fc2bb8b69e0819fb40fb3cae9d778804ec8a13ba41a100688d8",
+      "sha256": "0216960a617cb747bd545491ebceca20b01d564ff77a4d79c911ec5f9332d10b",
       "shared_memory_bytes": 8320,
       "spv": "gemm_bf16_fast_portable_full.spv",
-      "spv_bytes": 187548,
+      "spv_bytes": 178764,
       "storage_profile": "full"
     },
     "gemm_bf16_fast_tier_a_full": {
@@ -1194,26 +1562,42 @@
       "profile": "desktop",
       "push_constant_bytes": 36,
       "rel_source": "gemm/gemm_bf16_fast_coop.comp",
-      "sha256": "af31381bf44a2cadab1f07d7482f585b925d7dd378e5a20d55ca43f4711d1355",
+      "sha256": "48c8be765228f9bf64889d674156c999d412ae8fdb92789859ece20165c52f14",
       "shared_memory_bytes": 12416,
       "spv": "gemm_bf16_fast_tier_a_full.spv",
-      "spv_bytes": 326136,
+      "spv_bytes": 308992,
       "storage_profile": "full"
     },
-    "gemm_bf16_int_peel_dense_tier_a_full": {
-      "entrypoint": "gemm_bf16_int_peel_dense_tier_a",
+    "gemm_bf16_int_peel_dense_d2p_coop_full": {
+      "entrypoint": "gemm_bf16_int_peel_dense_d2p_coop",
       "local_size": [
         256,
         1,
         1
       ],
       "profile": "desktop",
-      "push_constant_bytes": 36,
-      "rel_source": "gemm/gemm_bf16_int_peel_dense_coop.comp",
-      "sha256": "fa595895443f54103009d31d682f444d7db4b96c1db181b6b999815eec88f63d",
-      "shared_memory_bytes": 15936,
-      "spv": "gemm_bf16_int_peel_dense_tier_a_full.spv",
-      "spv_bytes": 138116,
+      "push_constant_bytes": 24,
+      "rel_source": "gemm/gemm_d2p_bf16_sint8_coop.comp",
+      "sha256": "c4e8bb43402530ab4f91377cda981562c4f8bd98037a7465fa4601c011b4b15c",
+      "shared_memory_bytes": 16384,
+      "spv": "gemm_bf16_int_peel_dense_d2p_coop_full.spv",
+      "spv_bytes": 108712,
+      "storage_profile": "full"
+    },
+    "gemm_bf16_int_peel_dense_d2p_moe_coop_full": {
+      "entrypoint": "gemm_bf16_int_peel_dense_d2p_moe_coop",
+      "local_size": [
+        256,
+        1,
+        1
+      ],
+      "profile": "desktop",
+      "push_constant_bytes": 32,
+      "rel_source": "moe/gemm_d2p_bf16_sint8_coop_moe.comp",
+      "sha256": "cbf3e7096e13e068db05df1b2f2d561b48e21e3ae28d8f75f505836df2245ff2",
+      "shared_memory_bytes": 14784,
+      "spv": "gemm_bf16_int_peel_dense_d2p_moe_coop_full.spv",
+      "spv_bytes": 111268,
       "storage_profile": "full"
     },
     "gemm_direct_int_tier_a_full": {
@@ -1226,10 +1610,10 @@
       "profile": "desktop",
       "push_constant_bytes": 52,
       "rel_source": "gemm/gemm_direct_int_coop.comp",
-      "sha256": "a399c8742f505797e1bc03997e40aeb57173f6d90e6f3b421e8370cd0cda8b4a",
+      "sha256": "4537d0aee158996cd0026c651d4135bd829dd57a5d03c89ce34682feda66c27b",
       "shared_memory_bytes": 11272,
       "spv": "gemm_direct_int_tier_a_full.spv",
-      "spv_bytes": 626208,
+      "spv_bytes": 608640,
       "storage_profile": "full"
     },
     "gemm_direct_int_tier_b_core13": {
@@ -1242,10 +1626,10 @@
       "profile": "core13",
       "push_constant_bytes": 52,
       "rel_source": "gemm/gemm_direct_int_coop.comp",
-      "sha256": "245fef36dc62663555d1b67fcd99952e13668b09bf4ddd351340bb4e77402a45",
+      "sha256": "4a077d45eb390398a1ca8b94967810b15a6bb3eb2676191f2feb414be0c66e1a",
       "shared_memory_bytes": 8832,
       "spv": "gemm_direct_int_tier_b_core13.spv",
-      "spv_bytes": 676156,
+      "spv_bytes": 650636,
       "storage_profile": "core13"
     },
     "gemm_direct_int_tier_b_full": {
@@ -1258,10 +1642,10 @@
       "profile": "desktop",
       "push_constant_bytes": 52,
       "rel_source": "gemm/gemm_direct_int_coop.comp",
-      "sha256": "4be7fd7890203edff487bbbbcff94887de7a30a76c0a1f92b2a8dadcffa5865c",
+      "sha256": "79ee6cb98ab35c68fc4ea305a471537596e410b4f8d075e3d198f9303c282f60",
       "shared_memory_bytes": 8832,
       "spv": "gemm_direct_int_tier_b_full.spv",
-      "spv_bytes": 567424,
+      "spv_bytes": 549856,
       "storage_profile": "full"
     },
     "gemm_direct_int_tier_c_core13": {
@@ -1274,10 +1658,10 @@
       "profile": "core13",
       "push_constant_bytes": 52,
       "rel_source": "gemm/gemm_direct_int_coop.comp",
-      "sha256": "50daac431604eea5613d3e242e04ff3dde78378bb4820a25c598c50d22c89632",
+      "sha256": "e65a17d806d72cbd2571fc895a19ac1cad048d2bc78360191dff844746b9affb",
       "shared_memory_bytes": 8832,
       "spv": "gemm_direct_int_tier_c_core13.spv",
-      "spv_bytes": 682012,
+      "spv_bytes": 656492,
       "storage_profile": "core13"
     },
     "gemm_direct_int_tier_c_full": {
@@ -1290,10 +1674,10 @@
       "profile": "desktop",
       "push_constant_bytes": 52,
       "rel_source": "gemm/gemm_direct_int_coop.comp",
-      "sha256": "a267d68e1baea1b531ad5c6b631ee6b0f6e02ae69fea9adf193e8c69dfad80ff",
+      "sha256": "f4d36e8ad85d9c7c2de80ab15a20121c3ec4fd26ce3384537f9169630384bdc4",
       "shared_memory_bytes": 8832,
       "spv": "gemm_direct_int_tier_c_full.spv",
-      "spv_bytes": 573280,
+      "spv_bytes": 555712,
       "storage_profile": "full"
     },
     "gemm_direct_int_u128_core13": {
@@ -1306,10 +1690,10 @@
       "profile": "core13",
       "push_constant_bytes": 52,
       "rel_source": "gemm/gemm_direct_int_coop.comp",
-      "sha256": "3e30e31e1f551a05492acdad185da5f6b2128774b0395acada62bd4f57bb7ece",
+      "sha256": "ba15a7835400a848602bac679e1cfc2a37bba40a1c58daad935b057d36aaa5b7",
       "shared_memory_bytes": 4736,
       "spv": "gemm_direct_int_u128_core13.spv",
-      "spv_bytes": 699296,
+      "spv_bytes": 673776,
       "storage_profile": "core13"
     },
     "gemm_direct_int_u128_full": {
@@ -1322,10 +1706,10 @@
       "profile": "desktop",
       "push_constant_bytes": 52,
       "rel_source": "gemm/gemm_direct_int_coop.comp",
-      "sha256": "9d5f990cfdc2aec68792d7c8d15f61ce8d8b2dc63d9084ad8976a997021101ca",
+      "sha256": "03e2c2c9ad4ba43a76a604b038ca029944626834f9beb9a28ba2554c7c7878bc",
       "shared_memory_bytes": 4736,
       "spv": "gemm_direct_int_u128_full.spv",
-      "spv_bytes": 538816,
+      "spv_bytes": 521248,
       "storage_profile": "full"
     },
     "gemm_dyadic_strict_bf16_fp16_core13": {
@@ -1338,10 +1722,10 @@
       "profile": "core13",
       "push_constant_bytes": 40,
       "rel_source": "gemm/gemm_dyadic_strict_fallback.comp",
-      "sha256": "d8277993dbec16cd473537e082ba74347f9c02ba4d8d4d46e15e6137da15c0e5",
+      "sha256": "ce3a9a05fe0e67591b0971f42670a04df7a82fe8c2d96b4d2d5d024c2d8dcaeb",
       "shared_memory_bytes": 11264,
       "spv": "gemm_dyadic_strict_bf16_fp16_core13.spv",
-      "spv_bytes": 1066664,
+      "spv_bytes": 1083336,
       "storage_profile": "core13"
     },
     "gemm_dyadic_strict_bf16_fp16_full": {
@@ -1354,10 +1738,10 @@
       "profile": "desktop",
       "push_constant_bytes": 40,
       "rel_source": "gemm/gemm_dyadic_strict_fallback.comp",
-      "sha256": "610627131ef687825f0dc00abbc7760b2fa2694ee0a4d0f24e543df11709a6c4",
+      "sha256": "9f9e22e4c1986631e2519a04d8313b1b4d3a0cae583e5b28b132ac92f06969dd",
       "shared_memory_bytes": 11264,
       "spv": "gemm_dyadic_strict_bf16_fp16_full.spv",
-      "spv_bytes": 895152,
+      "spv_bytes": 915696,
       "storage_profile": "full"
     },
     "gemm_dyadic_strict_fp32_u128_core13": {
@@ -1370,10 +1754,10 @@
       "profile": "core13",
       "push_constant_bytes": 40,
       "rel_source": "gemm/gemm_dyadic_strict_fallback.comp",
-      "sha256": "bfdd00a12d700e85406bc84d101c4d8583514a1923a2df7848d5b9d63a19839d",
+      "sha256": "1e5701832f93982ff6d2595ebf3343ede11cc016f2020777ff92af9ca7bf9fee",
       "shared_memory_bytes": 11264,
       "spv": "gemm_dyadic_strict_fp32_u128_core13.spv",
-      "spv_bytes": 1103968,
+      "spv_bytes": 1120640,
       "storage_profile": "core13"
     },
     "gemm_dyadic_strict_fp32_u128_full": {
@@ -1386,10 +1770,10 @@
       "profile": "desktop",
       "push_constant_bytes": 40,
       "rel_source": "gemm/gemm_dyadic_strict_fallback.comp",
-      "sha256": "297a98a8b403154e85b1495e462cbb43135c604e31ace5086cb43a26155caca7",
+      "sha256": "45bcad3ef90c42af9e4d013356930a438d3e0faa890d912be7fe9d56832c4650",
       "shared_memory_bytes": 11264,
       "spv": "gemm_dyadic_strict_fp32_u128_full.spv",
-      "spv_bytes": 906588,
+      "spv_bytes": 927132,
       "storage_profile": "full"
     },
     "gemm_fp16_fast_portable_core13": {
@@ -1402,10 +1786,10 @@
       "profile": "core13",
       "push_constant_bytes": 36,
       "rel_source": "gemm/gemm_fp16_fast_coop.comp",
-      "sha256": "52bfc0de46fd83d779aaa282083765dda9f4070013abdef6b12788b582c52389",
+      "sha256": "58afe7b753fb91ddf4dc031afa214ea51b3dc6fb91896b0cb582c6fe5a499891",
       "shared_memory_bytes": 8192,
       "spv": "gemm_fp16_fast_portable_core13.spv",
-      "spv_bytes": 146196,
+      "spv_bytes": 133436,
       "storage_profile": "core13"
     },
     "gemm_fp16_fast_portable_full": {
@@ -1418,10 +1802,10 @@
       "profile": "desktop",
       "push_constant_bytes": 36,
       "rel_source": "gemm/gemm_fp16_fast_coop.comp",
-      "sha256": "cebebddb7f1f47175c4c1b2d61371813f2a8102adb72c5b07ffbf4d07a46de8d",
+      "sha256": "4d1e3810eee9a2c7d6572d02921b024dccaaec26cf6fa641d42c27a0057842c4",
       "shared_memory_bytes": 8192,
       "spv": "gemm_fp16_fast_portable_full.spv",
-      "spv_bytes": 124328,
+      "spv_bytes": 115544,
       "storage_profile": "full"
     },
     "gemm_fp16_fast_tier_a_full": {
@@ -1434,10 +1818,10 @@
       "profile": "desktop",
       "push_constant_bytes": 36,
       "rel_source": "gemm/gemm_fp16_fast_coop.comp",
-      "sha256": "f2812012c3a9064964c8a234c002f72e64bbd8e601709b74e5d39d7449171a72",
+      "sha256": "f54fb734e2da2c3d78425457992e485a14a1a3575d9fd6369a2fef47e02b9706",
       "shared_memory_bytes": 12800,
       "spv": "gemm_fp16_fast_tier_a_full.spv",
-      "spv_bytes": 128020,
+      "spv_bytes": 119236,
       "storage_profile": "full"
     },
     "gemm_passthrough_bf16_portable_core13": {
@@ -1450,10 +1834,10 @@
       "profile": "core13",
       "push_constant_bytes": 36,
       "rel_source": "gemm/gemm_bf16_fast_coop.comp",
-      "sha256": "6b6ffc8c4c840231d0ccb91ab9fd58fe165a65c75a0f4ac9ec7c653716ff10d5",
+      "sha256": "e8a88fdb49274b1ef8dfff79544d6e799ae34547a2643fca88d7b3237c18c644",
       "shared_memory_bytes": 8192,
       "spv": "gemm_passthrough_bf16_portable_core13.spv",
-      "spv_bytes": 82264,
+      "spv_bytes": 69504,
       "storage_profile": "core13"
     },
     "gemm_passthrough_bf16_portable_full": {
@@ -1466,10 +1850,10 @@
       "profile": "desktop",
       "push_constant_bytes": 36,
       "rel_source": "gemm/gemm_bf16_fast_coop.comp",
-      "sha256": "63f1a26f8e5e42a9236e9d67d6efc9c5924ebbaa1b3ebfb54ebf40ad65acd1bf",
+      "sha256": "b921a604049ee9ecf42f2e58233162c5a6dd0f8c572ce569bea6d3fe7d7b3dd1",
       "shared_memory_bytes": 8192,
       "spv": "gemm_passthrough_bf16_portable_full.spv",
-      "spv_bytes": 69228,
+      "spv_bytes": 60444,
       "storage_profile": "full"
     },
     "gemm_passthrough_bf16_tier_a_full": {
@@ -1482,10 +1866,10 @@
       "profile": "desktop",
       "push_constant_bytes": 36,
       "rel_source": "gemm/gemm_bf16_fast_coop.comp",
-      "sha256": "5f604bf5857458fc9a66bce9286f36af7b5104930598e3547016bc84d2320a23",
+      "sha256": "8ba70628532c012b1baac4a7c834a866ce757519af0db961280b90f6a7609506",
       "shared_memory_bytes": 12288,
       "spv": "gemm_passthrough_bf16_tier_a_full.spv",
-      "spv_bytes": 129228,
+      "spv_bytes": 112084,
       "storage_profile": "full"
     },
     "gemm_passthrough_fp16_portable_core13": {
@@ -1498,10 +1882,10 @@
       "profile": "core13",
       "push_constant_bytes": 36,
       "rel_source": "gemm/gemm_fp16_fast_coop.comp",
-      "sha256": "3de18c402d9170ed77641654743481e4bfb4e60ae670c2fd4e50cfc7a2f85be6",
+      "sha256": "bc744fda2c045c0ff772efeb8ee88072de3baa90f4fd97cd32cdb2de3f9686c0",
       "shared_memory_bytes": 8192,
       "spv": "gemm_passthrough_fp16_portable_core13.spv",
-      "spv_bytes": 83456,
+      "spv_bytes": 70696,
       "storage_profile": "core13"
     },
     "gemm_passthrough_fp16_portable_full": {
@@ -1514,10 +1898,10 @@
       "profile": "desktop",
       "push_constant_bytes": 36,
       "rel_source": "gemm/gemm_fp16_fast_coop.comp",
-      "sha256": "9a7a7d651420d61b6e760318a9a8cf4e88fb955eafbac90d0178bc561439d051",
+      "sha256": "e90abe776ce0419ae57ee9ba4e3702e89d92b0d914b638f6017c2687d1b665ac",
       "shared_memory_bytes": 8192,
       "spv": "gemm_passthrough_fp16_portable_full.spv",
-      "spv_bytes": 70420,
+      "spv_bytes": 61636,
       "storage_profile": "full"
     },
     "gemm_passthrough_fp16_tier_a_full": {
@@ -1530,10 +1914,10 @@
       "profile": "desktop",
       "push_constant_bytes": 36,
       "rel_source": "gemm/gemm_fp16_fast_coop.comp",
-      "sha256": "5a3a8b9762f88515b0acec2ef112ef89790dc1b607cd562a1872c611d5d1b7c3",
+      "sha256": "68ae7edff330b3d61c6fe3ebc3f47186927b7fa7302ffa59179905c9d43405d5",
       "shared_memory_bytes": 12800,
       "spv": "gemm_passthrough_fp16_tier_a_full.spv",
-      "spv_bytes": 73596,
+      "spv_bytes": 64812,
       "storage_profile": "full"
     },
     "gemm_verify_suite_tier_b_core13": {
@@ -1546,7 +1930,7 @@
       "profile": "core13",
       "push_constant_bytes": 44,
       "rel_source": "gemm/gemm_direct_int_coop.comp",
-      "sha256": "bf325408332a6d6ac66fc6d4078a08167e4a6578994c85b94f08c2361e58d39d",
+      "sha256": "19f15adc9606dc01ecd6cb516689f07900e7080205cbecddd7a8349a5a23b111",
       "shared_memory_bytes": 0,
       "spv": "gemm_verify_suite_tier_b_core13.spv",
       "spv_bytes": 24920,
@@ -1562,7 +1946,7 @@
       "profile": "desktop",
       "push_constant_bytes": 44,
       "rel_source": "gemm/gemm_direct_int_coop.comp",
-      "sha256": "461a9cb4b1309ed41b380626238dbfe0de492bf892f71eac81694521beb6ce6c",
+      "sha256": "3873f4b7a83545fdbec897a91737a15d0b1e33a993de7502ba7cef66752b594b",
       "shared_memory_bytes": 0,
       "spv": "gemm_verify_suite_tier_b_full.spv",
       "spv_bytes": 24920,
@@ -1578,7 +1962,7 @@
       "profile": "core13",
       "push_constant_bytes": 44,
       "rel_source": "gemm/gemm_direct_int_coop.comp",
-      "sha256": "06c36be5004f01638270d57121991115bf83dd904d859cae758cfa03cbef2483",
+      "sha256": "bfbb2138a995649290e71089a656edba50958c76375cff38fee91ec724590fa7",
       "shared_memory_bytes": 0,
       "spv": "gemm_verify_suite_tier_c_core13.spv",
       "spv_bytes": 26220,
@@ -1594,7 +1978,7 @@
       "profile": "desktop",
       "push_constant_bytes": 44,
       "rel_source": "gemm/gemm_direct_int_coop.comp",
-      "sha256": "9eb1ab643b10a564f4380891d0da0f499a6f7282e34650640ba8f53ebc796a40",
+      "sha256": "fbf9398faac777702193c674455308fd268b16294661c93d63fa08b442e161dc",
       "shared_memory_bytes": 0,
       "spv": "gemm_verify_suite_tier_c_full.spv",
       "spv_bytes": 26220,
@@ -1610,10 +1994,10 @@
       "profile": "core13",
       "push_constant_bytes": 36,
       "rel_source": "gemv/gemv_bf16_fast.comp",
-      "sha256": "edea95da8a92ba99132918721c2174111c21047a7c6be00d5576a78a40425fea",
+      "sha256": "6283eee9deca8a337e35ba1e627b2748fb8e88468510946fd529215970e95f58",
       "shared_memory_bytes": 5184,
       "spv": "gemv_bf16_fast_n1_core13.spv",
-      "spv_bytes": 1775280,
+      "spv_bytes": 656592,
       "storage_profile": "core13"
     },
     "gemv_bf16_fast_n1_full": {
@@ -1626,10 +2010,10 @@
       "profile": "desktop",
       "push_constant_bytes": 36,
       "rel_source": "gemv/gemv_bf16_fast.comp",
-      "sha256": "87ddd3197e9f793ddf1f6e18aa3efac408292ca5fc023cebb3812e4bfbfbae7e",
+      "sha256": "650e501dbbf9833b37e77764835d7942416bd58899900032a4c74193f0d1e8e4",
       "shared_memory_bytes": 5184,
       "spv": "gemv_bf16_fast_n1_full.spv",
-      "spv_bytes": 1308104,
+      "spv_bytes": 555380,
       "storage_profile": "full"
     },
     "gemv_bf16_fast_n4_core13": {
@@ -1642,10 +2026,10 @@
       "profile": "core13",
       "push_constant_bytes": 36,
       "rel_source": "gemv/gemv_bf16_fast.comp",
-      "sha256": "2e2cfe23909273a3e511cf252375fc7ac776b24cefc98171d95dfe3d81908a50",
+      "sha256": "6967c4c05079d3ba00483fb51a9dd66274bebc611527ea85af9bf07ac72f09da",
       "shared_memory_bytes": 5184,
       "spv": "gemv_bf16_fast_n4_core13.spv",
-      "spv_bytes": 1750716,
+      "spv_bytes": 632028,
       "storage_profile": "core13"
     },
     "gemv_bf16_fast_n4_full": {
@@ -1658,10 +2042,10 @@
       "profile": "desktop",
       "push_constant_bytes": 36,
       "rel_source": "gemv/gemv_bf16_fast.comp",
-      "sha256": "5655b0eaf363eb422161777b1a36d910bc29659a19167f69c45fd4f493d82e1b",
+      "sha256": "32c57a959a4e6087a823a4ad298fd23d52d4c0cb2bf6eda5eef92f5f0ec6c632",
       "shared_memory_bytes": 5184,
       "spv": "gemv_bf16_fast_n4_full.spv",
-      "spv_bytes": 1283540,
+      "spv_bytes": 530816,
       "storage_profile": "full"
     },
     "gemv_bf16_fast_n8_core13": {
@@ -1674,10 +2058,10 @@
       "profile": "core13",
       "push_constant_bytes": 36,
       "rel_source": "gemv/gemv_bf16_fast.comp",
-      "sha256": "22ccf5bde425b00fb0d01affc5d5276914738751d0ad81c168e9b5891e5a424d",
+      "sha256": "24481b2f29165d04b8ffce8dfe32a2c46741e79a5eb8343b81e79918c12581eb",
       "shared_memory_bytes": 5184,
       "spv": "gemv_bf16_fast_n8_core13.spv",
-      "spv_bytes": 1760856,
+      "spv_bytes": 642168,
       "storage_profile": "core13"
     },
     "gemv_bf16_fast_n8_full": {
@@ -1690,74 +2074,202 @@
       "profile": "desktop",
       "push_constant_bytes": 36,
       "rel_source": "gemv/gemv_bf16_fast.comp",
-      "sha256": "c9851d2740c5187441c4898669a738608b1f5e79e568f5a48319e6bb647d4d1c",
+      "sha256": "9db41a2531362744eaaea24d10754c6cea59de3ef922cf0ef554b77cd2ba9dfa",
       "shared_memory_bytes": 5184,
       "spv": "gemv_bf16_fast_n8_full.spv",
-      "spv_bytes": 1293680,
+      "spv_bytes": 540956,
       "storage_profile": "full"
     },
-    "gemv_bf16_int_peel_dense_tier_b_core13": {
-      "entrypoint": "gemv_bf16_int_peel_dense_tier_b",
+    "gemv_bf16_int_peel_d2p_fused_moe_tier_b_core13": {
+      "entrypoint": "gemv_bf16_int_peel_d2p_fused_moe_tier_b",
       "local_size": [
         128,
         1,
         1
       ],
       "profile": "core13",
-      "push_constant_bytes": 36,
-      "rel_source": "gemv/gemv_bf16_int_peel_dense.comp",
-      "sha256": "d95eebf59e64c7aea481f9e97e6e5b558acf7e558d9ef68876719a1a1e89a32d",
-      "shared_memory_bytes": 10948,
-      "spv": "gemv_bf16_int_peel_dense_tier_b_core13.spv",
-      "spv_bytes": 155444,
+      "push_constant_bytes": 32,
+      "rel_source": "moe/gemv_d2p_bf16_fused_moe.comp",
+      "sha256": "8a6c8b6a882f460a8d1769f8128ca9db4b2f86ad0a87e51a5bb3ae00a88f7f66",
+      "shared_memory_bytes": 0,
+      "spv": "gemv_bf16_int_peel_d2p_fused_moe_tier_b_core13.spv",
+      "spv_bytes": 85424,
       "storage_profile": "core13"
     },
-    "gemv_bf16_int_peel_dense_tier_b_full": {
-      "entrypoint": "gemv_bf16_int_peel_dense_tier_b",
+    "gemv_bf16_int_peel_d2p_fused_moe_tier_b_full": {
+      "entrypoint": "gemv_bf16_int_peel_d2p_fused_moe_tier_b",
       "local_size": [
         256,
         1,
         1
       ],
       "profile": "desktop",
-      "push_constant_bytes": 36,
-      "rel_source": "gemv/gemv_bf16_int_peel_dense.comp",
-      "sha256": "824e2cc8abefba40da473833deadfe63d45ac6c655dc5f63afdd5ef978d1048a",
-      "shared_memory_bytes": 10948,
-      "spv": "gemv_bf16_int_peel_dense_tier_b_full.spv",
-      "spv_bytes": 123596,
+      "push_constant_bytes": 32,
+      "rel_source": "moe/gemv_d2p_bf16_fused_moe.comp",
+      "sha256": "de36e4a3c7c17df8112cb6aef7a1c166ec1976ffecabe5a5605a7d1affeac86f",
+      "shared_memory_bytes": 0,
+      "spv": "gemv_bf16_int_peel_d2p_fused_moe_tier_b_full.spv",
+      "spv_bytes": 66576,
       "storage_profile": "full"
     },
-    "gemv_bf16_int_peel_dense_tier_c_core13": {
-      "entrypoint": "gemv_bf16_int_peel_dense_tier_c",
+    "gemv_bf16_int_peel_d2p_fused_moe_tier_c_core13": {
+      "entrypoint": "gemv_bf16_int_peel_d2p_fused_moe_tier_c",
       "local_size": [
         128,
         1,
         1
       ],
       "profile": "core13",
-      "push_constant_bytes": 36,
-      "rel_source": "gemv/gemv_bf16_int_peel_dense.comp",
-      "sha256": "5d0dc1af780942f407b8f7a6243c298e68d33d229730c709a87b07a663e86b37",
-      "shared_memory_bytes": 10948,
-      "spv": "gemv_bf16_int_peel_dense_tier_c_core13.spv",
-      "spv_bytes": 158412,
+      "push_constant_bytes": 32,
+      "rel_source": "moe/gemv_d2p_bf16_fused_moe.comp",
+      "sha256": "0ac4f06bde4db1898cf5db74e67e2199626e70c0bdd06b189c277574efdf6989",
+      "shared_memory_bytes": 0,
+      "spv": "gemv_bf16_int_peel_d2p_fused_moe_tier_c_core13.spv",
+      "spv_bytes": 86552,
       "storage_profile": "core13"
     },
-    "gemv_bf16_int_peel_dense_tier_c_full": {
-      "entrypoint": "gemv_bf16_int_peel_dense_tier_c",
+    "gemv_bf16_int_peel_d2p_fused_moe_tier_c_full": {
+      "entrypoint": "gemv_bf16_int_peel_d2p_fused_moe_tier_c",
       "local_size": [
         256,
         1,
         1
       ],
       "profile": "desktop",
-      "push_constant_bytes": 36,
-      "rel_source": "gemv/gemv_bf16_int_peel_dense.comp",
-      "sha256": "e6708710c880066f2fa84ed07cb07c85fe23aa5a06b382968937497b16629a9d",
-      "shared_memory_bytes": 10948,
-      "spv": "gemv_bf16_int_peel_dense_tier_c_full.spv",
-      "spv_bytes": 126564,
+      "push_constant_bytes": 32,
+      "rel_source": "moe/gemv_d2p_bf16_fused_moe.comp",
+      "sha256": "e2aa9e56287f3c26e7c2eaceda74059ca27386566cef1b29a5353ccdaf3e58bc",
+      "shared_memory_bytes": 0,
+      "spv": "gemv_bf16_int_peel_d2p_fused_moe_tier_c_full.spv",
+      "spv_bytes": 67704,
+      "storage_profile": "full"
+    },
+    "gemv_bf16_int_peel_d2p_fused_tier_b_core13": {
+      "entrypoint": "gemv_bf16_int_peel_d2p_fused_tier_b",
+      "local_size": [
+        128,
+        1,
+        1
+      ],
+      "profile": "core13",
+      "push_constant_bytes": 24,
+      "rel_source": "gemv/gemv_d2p_bf16_fused.comp",
+      "sha256": "a0be0f8e21a59aeba7fa28422089d228ae70b382eb091c1f8bc277b3ff21bd13",
+      "shared_memory_bytes": 1056,
+      "spv": "gemv_bf16_int_peel_d2p_fused_tier_b_core13.spv",
+      "spv_bytes": 101412,
+      "storage_profile": "core13"
+    },
+    "gemv_bf16_int_peel_d2p_fused_tier_b_full": {
+      "entrypoint": "gemv_bf16_int_peel_d2p_fused_tier_b",
+      "local_size": [
+        256,
+        1,
+        1
+      ],
+      "profile": "desktop",
+      "push_constant_bytes": 24,
+      "rel_source": "gemv/gemv_d2p_bf16_fused.comp",
+      "sha256": "4e7789cd3c710beff7e49f42ca222fa5c8bd7cf81107bc2e575fb9a5974c3f12",
+      "shared_memory_bytes": 1056,
+      "spv": "gemv_bf16_int_peel_d2p_fused_tier_b_full.spv",
+      "spv_bytes": 77956,
+      "storage_profile": "full"
+    },
+    "gemv_bf16_int_peel_d2p_fused_tier_c_core13": {
+      "entrypoint": "gemv_bf16_int_peel_d2p_fused_tier_c",
+      "local_size": [
+        128,
+        1,
+        1
+      ],
+      "profile": "core13",
+      "push_constant_bytes": 24,
+      "rel_source": "gemv/gemv_d2p_bf16_fused.comp",
+      "sha256": "049e27f90f9a067a7d1e04ef172446a7905ea2451bd87cb940081328af219050",
+      "shared_memory_bytes": 1056,
+      "spv": "gemv_bf16_int_peel_d2p_fused_tier_c_core13.spv",
+      "spv_bytes": 102540,
+      "storage_profile": "core13"
+    },
+    "gemv_bf16_int_peel_d2p_fused_tier_c_full": {
+      "entrypoint": "gemv_bf16_int_peel_d2p_fused_tier_c",
+      "local_size": [
+        256,
+        1,
+        1
+      ],
+      "profile": "desktop",
+      "push_constant_bytes": 24,
+      "rel_source": "gemv/gemv_d2p_bf16_fused.comp",
+      "sha256": "d4b24f01861365074f1ea74f434f8fb97b22772ebc9d044247ec374e9ac90c3b",
+      "shared_memory_bytes": 1056,
+      "spv": "gemv_bf16_int_peel_d2p_fused_tier_c_full.spv",
+      "spv_bytes": 79084,
+      "storage_profile": "full"
+    },
+    "gemv_bf16_int_peel_d2p_sdot_tier_b_core13": {
+      "entrypoint": "gemv_bf16_int_peel_d2p_sdot_tier_b",
+      "local_size": [
+        128,
+        1,
+        1
+      ],
+      "profile": "core13",
+      "push_constant_bytes": 24,
+      "rel_source": "gemv/gemv_d2p_bf16_sdot.comp",
+      "sha256": "7f5acb87be6522d779fb67fb06fc963280e1690e7c5ad743b72d93d085a2a943",
+      "shared_memory_bytes": 1824,
+      "spv": "gemv_bf16_int_peel_d2p_sdot_tier_b_core13.spv",
+      "spv_bytes": 37400,
+      "storage_profile": "core13"
+    },
+    "gemv_bf16_int_peel_d2p_sdot_tier_b_full": {
+      "entrypoint": "gemv_bf16_int_peel_d2p_sdot_tier_b",
+      "local_size": [
+        256,
+        1,
+        1
+      ],
+      "profile": "desktop",
+      "push_constant_bytes": 24,
+      "rel_source": "gemv/gemv_d2p_bf16_sdot.comp",
+      "sha256": "0d89bd17fb6f22a70e0bbbab88a98163973ab619d9f0d3b74598cce3155079f6",
+      "shared_memory_bytes": 1824,
+      "spv": "gemv_bf16_int_peel_d2p_sdot_tier_b_full.spv",
+      "spv_bytes": 31440,
+      "storage_profile": "full"
+    },
+    "gemv_bf16_int_peel_d2p_sdot_tier_c_core13": {
+      "entrypoint": "gemv_bf16_int_peel_d2p_sdot_tier_c",
+      "local_size": [
+        128,
+        1,
+        1
+      ],
+      "profile": "core13",
+      "push_constant_bytes": 24,
+      "rel_source": "gemv/gemv_d2p_bf16_sdot.comp",
+      "sha256": "77784c04eea9e7a48d610c8df55db46ba99a2e4646d231eb249fc6d266de0abe",
+      "shared_memory_bytes": 1824,
+      "spv": "gemv_bf16_int_peel_d2p_sdot_tier_c_core13.spv",
+      "spv_bytes": 38720,
+      "storage_profile": "core13"
+    },
+    "gemv_bf16_int_peel_d2p_sdot_tier_c_full": {
+      "entrypoint": "gemv_bf16_int_peel_d2p_sdot_tier_c",
+      "local_size": [
+        256,
+        1,
+        1
+      ],
+      "profile": "desktop",
+      "push_constant_bytes": 24,
+      "rel_source": "gemv/gemv_d2p_bf16_sdot.comp",
+      "sha256": "f6f78858a9039f1c67f23588d4bb27366de0c28c05724ca2094972d9e8de30ac",
+      "shared_memory_bytes": 1824,
+      "spv": "gemv_bf16_int_peel_d2p_sdot_tier_c_full.spv",
+      "spv_bytes": 32760,
       "storage_profile": "full"
     },
     "gemv_bf16_sub26_draft_n1_core13": {
@@ -1770,10 +2282,10 @@
       "profile": "core13",
       "push_constant_bytes": 36,
       "rel_source": "gemv/gemv_bf16_fast.comp",
-      "sha256": "195d920074743b791d5309efc870a2c6d874c8b88fa87f6070db653500433070",
+      "sha256": "07de4d625dfc657276bdacb6912d7a77bd10c79a71a3c052df882be3fa12e368",
       "shared_memory_bytes": 1088,
       "spv": "gemv_bf16_sub26_draft_n1_core13.spv",
-      "spv_bytes": 83060,
+      "spv_bytes": 70300,
       "storage_profile": "core13"
     },
     "gemv_bf16_sub26_draft_n1_full": {
@@ -1786,10 +2298,10 @@
       "profile": "desktop",
       "push_constant_bytes": 36,
       "rel_source": "gemv/gemv_bf16_fast.comp",
-      "sha256": "61a6c8634d5945790a6aa68fd1cbb91c98ddcc71fb44a9df2ef0a256a923c646",
+      "sha256": "004a1ce9e5ea254dea4aabe89da96489d43a3bbe3127a1b1d1f66a258ea79700",
       "shared_memory_bytes": 1088,
       "spv": "gemv_bf16_sub26_draft_n1_full.spv",
-      "spv_bytes": 70040,
+      "spv_bytes": 61256,
       "storage_profile": "full"
     },
     "gemv_bf16_sub26_exact_n1_core13": {
@@ -1802,10 +2314,10 @@
       "profile": "core13",
       "push_constant_bytes": 36,
       "rel_source": "gemv/gemv_bf16_fast.comp",
-      "sha256": "f46d64e842e33270738a2bc14570786657522a99daefbeaac886c973b4725ab0",
+      "sha256": "39a9fc72a76b28f8270590f5521394e775dfe57ee93873287a2ca42767d2b18d",
       "shared_memory_bytes": 5184,
       "spv": "gemv_bf16_sub26_exact_n1_core13.spv",
-      "spv_bytes": 248040,
+      "spv_bytes": 222520,
       "storage_profile": "core13"
     },
     "gemv_bf16_sub26_exact_n1_full": {
@@ -1818,10 +2330,10 @@
       "profile": "desktop",
       "push_constant_bytes": 36,
       "rel_source": "gemv/gemv_bf16_fast.comp",
-      "sha256": "2a989c3241e1aea3fa58e05f1c3d180f38caed8286d38f9c9d43bab9a548e6e4",
+      "sha256": "7ca88ffa92c0fb7dd49af763371606b3b44779cd7467b4a4108bd18d842b2f10",
       "shared_memory_bytes": 5184,
       "spv": "gemv_bf16_sub26_exact_n1_full.spv",
-      "spv_bytes": 186744,
+      "spv_bytes": 169176,
       "storage_profile": "full"
     },
     "gemv_bf16_sub26_exact_n5_core13": {
@@ -1834,10 +2346,10 @@
       "profile": "core13",
       "push_constant_bytes": 36,
       "rel_source": "gemv/gemv_bf16_fast.comp",
-      "sha256": "d795378c42c34af4b0c01b3a811e43b833ef748d8f003e38115580871bcea072",
+      "sha256": "c3e21aea88691c0948a945844072f017b7fc31792796600b95d0dfd1a532b327",
       "shared_memory_bytes": 5184,
       "spv": "gemv_bf16_sub26_exact_n5_core13.spv",
-      "spv_bytes": 251132,
+      "spv_bytes": 225612,
       "storage_profile": "core13"
     },
     "gemv_bf16_sub26_exact_n5_full": {
@@ -1850,10 +2362,10 @@
       "profile": "desktop",
       "push_constant_bytes": 36,
       "rel_source": "gemv/gemv_bf16_fast.comp",
-      "sha256": "a34a84892b77e3c64c396d5e918b5cbb374785585045cf22cdc43f5749c2eec0",
+      "sha256": "3c9a860727ff7255e9c75ff0067f9814afb3c14cd75b41d24d5f41c6fa9b00fa",
       "shared_memory_bytes": 5184,
       "spv": "gemv_bf16_sub26_exact_n5_full.spv",
-      "spv_bytes": 189836,
+      "spv_bytes": 172268,
       "storage_profile": "full"
     },
     "gemv_bf16_sub30_exact_n1_core13": {
@@ -1866,10 +2378,10 @@
       "profile": "core13",
       "push_constant_bytes": 36,
       "rel_source": "gemv/gemv_bf16_fast.comp",
-      "sha256": "c7a41bb17913e744322b11750c48313710cb5d2adc2b69a5bbdef91f2c86b20d",
+      "sha256": "40b37a5c2d1b9d9fcab205bf23b40cc41a09226d0b3bfe1be71ec658ea57737c",
       "shared_memory_bytes": 5184,
       "spv": "gemv_bf16_sub30_exact_n1_core13.spv",
-      "spv_bytes": 532572,
+      "spv_bytes": 507052,
       "storage_profile": "core13"
     },
     "gemv_bf16_sub30_exact_n1_full": {
@@ -1882,10 +2394,10 @@
       "profile": "desktop",
       "push_constant_bytes": 36,
       "rel_source": "gemv/gemv_bf16_fast.comp",
-      "sha256": "79f291623045fb462ca7350baa3374274d9b5be090f2dff6a618c08067c3ac7e",
+      "sha256": "1149fb99f5c795f7fd9fc8e325f4d149b082dd743fa774f40b508f3e94994321",
       "shared_memory_bytes": 5184,
       "spv": "gemv_bf16_sub30_exact_n1_full.spv",
-      "spv_bytes": 384860,
+      "spv_bytes": 367292,
       "storage_profile": "full"
     },
     "gemv_bf16_sub30_exact_n5_core13": {
@@ -1898,10 +2410,10 @@
       "profile": "core13",
       "push_constant_bytes": 36,
       "rel_source": "gemv/gemv_bf16_fast.comp",
-      "sha256": "2fbba10fa196044172dbfdd3f98dde661e84f8d2d27d0a2255c494862a330b74",
+      "sha256": "81569c93c1ab1460295d036ba5f0fb88f6d69798396e57c9ad88b1467afb5d3b",
       "shared_memory_bytes": 5184,
       "spv": "gemv_bf16_sub30_exact_n5_core13.spv",
-      "spv_bytes": 553356,
+      "spv_bytes": 527836,
       "storage_profile": "core13"
     },
     "gemv_bf16_sub30_exact_n5_full": {
@@ -1914,10 +2426,10 @@
       "profile": "desktop",
       "push_constant_bytes": 36,
       "rel_source": "gemv/gemv_bf16_fast.comp",
-      "sha256": "b509b39a46944604346ba49942c9c65d4dd5d681b0843ba1f9eaad9df597ab63",
+      "sha256": "5495627519f80d111c2ab38c881bacbb0c48e26d21be4e55586038a2b5a9b2e1",
       "shared_memory_bytes": 5184,
       "spv": "gemv_bf16_sub30_exact_n5_full.spv",
-      "spv_bytes": 405644,
+      "spv_bytes": 388076,
       "storage_profile": "full"
     },
     "gemv_bf16_tapered10_n1_core13": {
@@ -1930,10 +2442,10 @@
       "profile": "core13",
       "push_constant_bytes": 36,
       "rel_source": "gemv/gemv_bf16_fast.comp",
-      "sha256": "1dbe42821088bf186918181492967b30a4310c8f91b0128f3bf861e82ce1460b",
+      "sha256": "400e19285e60fea81079b6f1f4ae2bd8511e78c09c51b256b70ca36061905a33",
       "shared_memory_bytes": 5184,
       "spv": "gemv_bf16_tapered10_n1_core13.spv",
-      "spv_bytes": 244156,
+      "spv_bytes": 218636,
       "storage_profile": "core13"
     },
     "gemv_bf16_tapered10_n1_full": {
@@ -1946,10 +2458,10 @@
       "profile": "desktop",
       "push_constant_bytes": 36,
       "rel_source": "gemv/gemv_bf16_fast.comp",
-      "sha256": "317688424a3ec60a32e60f895897257e828096843d0931d976e79a36a4934c55",
+      "sha256": "94445739e3e76136d8d059536b76a067151c285be8561fb8a9ac93d806950257",
       "shared_memory_bytes": 5184,
       "spv": "gemv_bf16_tapered10_n1_full.spv",
-      "spv_bytes": 182844,
+      "spv_bytes": 165276,
       "storage_profile": "full"
     },
     "gemv_bf16_tapered9_n1_core13": {
@@ -1962,10 +2474,10 @@
       "profile": "core13",
       "push_constant_bytes": 36,
       "rel_source": "gemv/gemv_bf16_fast.comp",
-      "sha256": "220df33e59bbe8a75b11e5462384b57a24148dc19d8dd0c6d5d87b8ae250b25c",
+      "sha256": "e06b2358583586c2c21f52778615c896ad067899ac549c25cf8e0c229d176508",
       "shared_memory_bytes": 5184,
       "spv": "gemv_bf16_tapered9_n1_core13.spv",
-      "spv_bytes": 241880,
+      "spv_bytes": 216360,
       "storage_profile": "core13"
     },
     "gemv_bf16_tapered9_n1_full": {
@@ -1978,10 +2490,10 @@
       "profile": "desktop",
       "push_constant_bytes": 36,
       "rel_source": "gemv/gemv_bf16_fast.comp",
-      "sha256": "61750d1843ac11923b2a852a10acc9a6abed7acd4bdf3dff5f152c614562f888",
+      "sha256": "2eebe09757f4b054738ff776ea71ad180e3acf76f2389adb8dc29ae19611ba84",
       "shared_memory_bytes": 5184,
       "spv": "gemv_bf16_tapered9_n1_full.spv",
-      "spv_bytes": 180568,
+      "spv_bytes": 163000,
       "storage_profile": "full"
     },
     "gemv_fp16_fast_n1_core13": {
@@ -1994,10 +2506,10 @@
       "profile": "core13",
       "push_constant_bytes": 36,
       "rel_source": "gemv/gemv_fp16_fast.comp",
-      "sha256": "e50f2c5dd19df8c6e41e8e1bc82ea16f5bf5b46b7a727010e00970e42f0cea1e",
+      "sha256": "fa35ccf0342b4744d29b6330950e5c396040f12f1631c40369b71f0180858959",
       "shared_memory_bytes": 5184,
       "spv": "gemv_fp16_fast_n1_core13.spv",
-      "spv_bytes": 220600,
+      "spv_bytes": 356532,
       "storage_profile": "core13"
     },
     "gemv_fp16_fast_n1_full": {
@@ -2010,10 +2522,10 @@
       "profile": "desktop",
       "push_constant_bytes": 36,
       "rel_source": "gemv/gemv_fp16_fast.comp",
-      "sha256": "892981a0114debfdb9ff6e3379422fe6be5ff0e06912d6e5df6ae3b1b1a6f69c",
+      "sha256": "c6fffc39669bce7653ea8adac5bbad572c42b0eff0e33819023a04408418b65b",
       "shared_memory_bytes": 5184,
       "spv": "gemv_fp16_fast_n1_full.spv",
-      "spv_bytes": 191720,
+      "spv_bytes": 294808,
       "storage_profile": "full"
     },
     "gemv_fp16_fast_n1_tier_a_full": {
@@ -2026,10 +2538,10 @@
       "profile": "desktop",
       "push_constant_bytes": 88,
       "rel_source": "gemv/gemv_fp16_fast.comp",
-      "sha256": "e41b01769afa62b1b2083e2f11c6f92209106358bd8547cbbf51addb52cc6452",
+      "sha256": "32b6365570cefd3f4ec45e193a4e7c05edef6a2e6e72c421c4471421d5a2979e",
       "shared_memory_bytes": 512,
       "spv": "gemv_fp16_fast_n1_tier_a_full.spv",
-      "spv_bytes": 152548,
+      "spv_bytes": 152776,
       "storage_profile": "full"
     },
     "gemv_fp16_fast_n4_core13": {
@@ -2042,10 +2554,10 @@
       "profile": "core13",
       "push_constant_bytes": 36,
       "rel_source": "gemv/gemv_fp16_fast.comp",
-      "sha256": "983a5f2bba8dbebd43657c7a650870e8f1aa70d3ea6bae488b6739c7c23ab06e",
+      "sha256": "301200be5d75a816aa48cca17d53aa69ac2a3c0256683a447f437b08f1aa8c74",
       "shared_memory_bytes": 5184,
       "spv": "gemv_fp16_fast_n4_core13.spv",
-      "spv_bytes": 190660,
+      "spv_bytes": 326592,
       "storage_profile": "core13"
     },
     "gemv_fp16_fast_n4_full": {
@@ -2058,10 +2570,10 @@
       "profile": "desktop",
       "push_constant_bytes": 36,
       "rel_source": "gemv/gemv_fp16_fast.comp",
-      "sha256": "ea34e548ca655c287d7b814254c042e43c9c005bef008fc0f8932ba9233a84e7",
+      "sha256": "e509237ab9bf0a6373b3b7717a6a5a5ebd95b0253cdc0bac2e36ca535eb4080a",
       "shared_memory_bytes": 5184,
       "spv": "gemv_fp16_fast_n4_full.spv",
-      "spv_bytes": 161780,
+      "spv_bytes": 264868,
       "storage_profile": "full"
     },
     "gemv_fp16_fast_sub23_n1_tier_a_full": {
@@ -2074,10 +2586,10 @@
       "profile": "desktop",
       "push_constant_bytes": 48,
       "rel_source": "gemv/gemv_fp16_fast.comp",
-      "sha256": "a26c2df3a0e5b611e80afebf998a3ef16af9dbf174ad934771d5eba6bc945900",
+      "sha256": "775db86600901f42aef2853c982ee687fcfee9647bab3488002fdcd363ec4192",
       "shared_memory_bytes": 512,
       "spv": "gemv_fp16_fast_sub23_n1_tier_a_full.spv",
-      "spv_bytes": 71604,
+      "spv_bytes": 71832,
       "storage_profile": "full"
     },
     "gemv_fp8_swiz_tier_b_core13": {
@@ -2090,7 +2602,7 @@
       "profile": "core13",
       "push_constant_bytes": 40,
       "rel_source": "gemv/gemv_fp8_fast.comp",
-      "sha256": "4f23f2ea6d2aa255c844ecf1b92612699fe0735baefc92c17868a39c96654839",
+      "sha256": "5d788e3f1c6bc0ab142fe5ec933171a687eb817bf52c4afb4dd806f47759dc4f",
       "shared_memory_bytes": 5184,
       "spv": "gemv_fp8_swiz_tier_b_core13.spv",
       "spv_bytes": 400044,
@@ -2106,7 +2618,7 @@
       "profile": "desktop",
       "push_constant_bytes": 40,
       "rel_source": "gemv/gemv_fp8_fast.comp",
-      "sha256": "0e47b84859b0f5ce734759f42fd8d227b3a5744dacaa890c1a75e9d9eea03b1a",
+      "sha256": "e91a466b8cc855752f87ec47fe73354b00d00ac4195dddadf31b26a8af3dac16",
       "shared_memory_bytes": 5184,
       "spv": "gemv_fp8_swiz_tier_b_full.spv",
       "spv_bytes": 332144,
@@ -2122,7 +2634,7 @@
       "profile": "core13",
       "push_constant_bytes": 40,
       "rel_source": "gemv/gemv_fp8_fast.comp",
-      "sha256": "460243e5c32a385aa5ad3a08d0ab95eb65e4759993dfb075f6bd92876b12b444",
+      "sha256": "82ef9e6be20fad1b7e5504018f14b0846d8cc7304a3b067d670d7613d03a54c5",
       "shared_memory_bytes": 5184,
       "spv": "gemv_fp8_swiz_tier_c_core13.spv",
       "spv_bytes": 409876,
@@ -2138,7 +2650,7 @@
       "profile": "desktop",
       "push_constant_bytes": 40,
       "rel_source": "gemv/gemv_fp8_fast.comp",
-      "sha256": "163f906d06c29b60c6f7bd77da14dfb03dff35255bbc54be25288706fcc5ed48",
+      "sha256": "aade4fd60ebc82b18f7c473fe82b652377db695105a1d61f85ce6808cdead10e",
       "shared_memory_bytes": 5184,
       "spv": "gemv_fp8_swiz_tier_c_full.spv",
       "spv_bytes": 341976,
@@ -2154,10 +2666,10 @@
       "profile": "core13",
       "push_constant_bytes": 40,
       "rel_source": "gemv/gemv_gptq_fast.comp",
-      "sha256": "0dcd395a698807c8c69694a252f0e74a87f0e52c764cedf8c8875af9766eee82",
+      "sha256": "a551ac9b2367ab539c1bf97848b00e6a43d08a2684190f2bab23555e05dbb7a7",
       "shared_memory_bytes": 5184,
       "spv": "gemv_gptq_swiz_tier_b_core13.spv",
-      "spv_bytes": 662484,
+      "spv_bytes": 649724,
       "storage_profile": "core13"
     },
     "gemv_gptq_swiz_tier_b_full": {
@@ -2170,10 +2682,10 @@
       "profile": "desktop",
       "push_constant_bytes": 40,
       "rel_source": "gemv/gemv_gptq_fast.comp",
-      "sha256": "dbe4d8de3669346b96fbff4979de9cf932565734aa18d617cfa9673551a81683",
+      "sha256": "e6f826afbeb61bf981ee1fce472bc14b738ee2f21fd50f576bce67d08b8ccdef",
       "shared_memory_bytes": 5184,
       "spv": "gemv_gptq_swiz_tier_b_full.spv",
-      "spv_bytes": 543636,
+      "spv_bytes": 534852,
       "storage_profile": "full"
     },
     "gemv_gptq_swiz_tier_c_core13": {
@@ -2186,10 +2698,10 @@
       "profile": "core13",
       "push_constant_bytes": 40,
       "rel_source": "gemv/gemv_gptq_fast.comp",
-      "sha256": "a1569f33eb7e6f58cb1b39f5c11f4f9fe5d545deba3da3a31fa75c85b07c7326",
+      "sha256": "417d2fdb7069e9f31aebcf7b68d7201b96eed682b75271477945e7a8b97bf25b",
       "shared_memory_bytes": 5184,
       "spv": "gemv_gptq_swiz_tier_c_core13.spv",
-      "spv_bytes": 673828,
+      "spv_bytes": 661068,
       "storage_profile": "core13"
     },
     "gemv_gptq_swiz_tier_c_full": {
@@ -2202,10 +2714,10 @@
       "profile": "desktop",
       "push_constant_bytes": 40,
       "rel_source": "gemv/gemv_gptq_fast.comp",
-      "sha256": "ab144d36e0dbed431b64fd7e70da5682b4e319bde94efdb1f78e8cffa718a76c",
+      "sha256": "82ee294d99841dc30b4aa0767f693afe159612bad5c5da3f1d41d485a54372da",
       "shared_memory_bytes": 5184,
       "spv": "gemv_gptq_swiz_tier_c_full.spv",
-      "spv_bytes": 554980,
+      "spv_bytes": 546196,
       "storage_profile": "full"
     },
     "gemv_int8_sub7_n1_tier_b_core13": {
@@ -2218,10 +2730,10 @@
       "profile": "core13",
       "push_constant_bytes": 32,
       "rel_source": "gemv/gemv_int8_fast.comp",
-      "sha256": "09c64227047bdeeae6afa0dd9b2c0da031f04cfec582eceb4ceceaf075bdbdc8",
+      "sha256": "be45ed92c5267231821327551aa806c949227e3354cc3c0f23db901bc323a107",
       "shared_memory_bytes": 3648,
       "spv": "gemv_int8_sub7_n1_tier_b_core13.spv",
-      "spv_bytes": 146416,
+      "spv_bytes": 143136,
       "storage_profile": "core13"
     },
     "gemv_int8_sub7_n1_tier_b_full": {
@@ -2234,10 +2746,10 @@
       "profile": "desktop",
       "push_constant_bytes": 32,
       "rel_source": "gemv/gemv_int8_fast.comp",
-      "sha256": "bbb75b64a6c97ceadb170a38371a27a3370371e3728f2a4beed800523a26358d",
+      "sha256": "2cc1cd1b9bc75f030aa1ea49b9213d825f45787cd92e0ba689634bac7a1a9649",
       "shared_memory_bytes": 3648,
       "spv": "gemv_int8_sub7_n1_tier_b_full.spv",
-      "spv_bytes": 121644,
+      "spv_bytes": 115836,
       "storage_profile": "full"
     },
     "gemv_int8_sub7_n1_tier_c_core13": {
@@ -2250,10 +2762,10 @@
       "profile": "core13",
       "push_constant_bytes": 32,
       "rel_source": "gemv/gemv_int8_fast.comp",
-      "sha256": "c698d1dcd83fcceb0d2b8e2a8a65f6756a3870366d6a3a4d47163aa45361938c",
+      "sha256": "6791bf7b3697c3a8e73486a1a3ec41bfe8732ea7ed3aeab687b301168b2cf872",
       "shared_memory_bytes": 3648,
       "spv": "gemv_int8_sub7_n1_tier_c_core13.spv",
-      "spv_bytes": 150176,
+      "spv_bytes": 152584,
       "storage_profile": "core13"
     },
     "gemv_int8_sub7_n1_tier_c_full": {
@@ -2266,10 +2778,10 @@
       "profile": "desktop",
       "push_constant_bytes": 32,
       "rel_source": "gemv/gemv_int8_fast.comp",
-      "sha256": "1fcc9357bde46e406f9af66506a5c671218b119d464f3a9bfaac5ec6c17e2ee8",
+      "sha256": "38b6bb163444fe296fab3a9f454449d48e42e809f7bb4e40f6ee309ad9fb3f31",
       "shared_memory_bytes": 3648,
       "spv": "gemv_int8_sub7_n1_tier_c_full.spv",
-      "spv_bytes": 125404,
+      "spv_bytes": 125284,
       "storage_profile": "full"
     },
     "gemv_int8_swiz_tier_b_core13": {
@@ -2282,10 +2794,10 @@
       "profile": "core13",
       "push_constant_bytes": 40,
       "rel_source": "gemv/gemv_int8_fast.comp",
-      "sha256": "36ccd36122a12200ebe1aebb4c456f6a72033bd8111e04c3980e56fdab59c671",
+      "sha256": "3fc3263f73be53792e137fc46923942278d1422073d21604bb88593514d6f145",
       "shared_memory_bytes": 5184,
       "spv": "gemv_int8_swiz_tier_b_core13.spv",
-      "spv_bytes": 551244,
+      "spv_bytes": 538328,
       "storage_profile": "core13"
     },
     "gemv_int8_swiz_tier_b_full": {
@@ -2298,10 +2810,10 @@
       "profile": "desktop",
       "push_constant_bytes": 40,
       "rel_source": "gemv/gemv_int8_fast.comp",
-      "sha256": "d674a15b0b8d54002c037781db137a6f3c2ffbd90d311080ecb8dcacb123aef5",
+      "sha256": "88f241094b0b8eedf0e6df23a8438c9bb1a8cc7d919790d5eb449a4a43178949",
       "shared_memory_bytes": 5184,
       "spv": "gemv_int8_swiz_tier_b_full.spv",
-      "spv_bytes": 454308,
+      "spv_bytes": 445368,
       "storage_profile": "full"
     },
     "gemv_int8_swiz_tier_c_core13": {
@@ -2314,10 +2826,10 @@
       "profile": "core13",
       "push_constant_bytes": 40,
       "rel_source": "gemv/gemv_int8_fast.comp",
-      "sha256": "7eaf4c8bf1c9306298b6e901369330f3c100488355a0e5930be6ca22d2206266",
+      "sha256": "611be18192d654165b29cfcd8a05c0eb73882ba587ae9a292cee7e7d70fd65fc",
       "shared_memory_bytes": 5184,
       "spv": "gemv_int8_swiz_tier_c_core13.spv",
-      "spv_bytes": 562588,
+      "spv_bytes": 549672,
       "storage_profile": "core13"
     },
     "gemv_int8_swiz_tier_c_full": {
@@ -2330,10 +2842,10 @@
       "profile": "desktop",
       "push_constant_bytes": 40,
       "rel_source": "gemv/gemv_int8_fast.comp",
-      "sha256": "abb7e9bf026cbe54172f47ec0ffd23ee6314a377d393f482b4260262a175dbab",
+      "sha256": "73a05b2c8fb8ed1e3230af7aba9cb0b8022679fc2ae3cad5e3d6540b4f2e1f6d",
       "shared_memory_bytes": 5184,
       "spv": "gemv_int8_swiz_tier_c_full.spv",
-      "spv_bytes": 465652,
+      "spv_bytes": 456712,
       "storage_profile": "full"
     },
     "gemv_nvfp4_swiz_tier_b_core13": {
@@ -2346,10 +2858,10 @@
       "profile": "core13",
       "push_constant_bytes": 40,
       "rel_source": "gemv/gemv_nvfp4_fast.comp",
-      "sha256": "21498f368477e27be1afe142cc62d777e07217e6bf60f085cd7b98184d87dd54",
+      "sha256": "0fcb86add5a7ce6986729f10863c3165f587cb0ab132fc2cb6487a3556fb2daf",
       "shared_memory_bytes": 5184,
       "spv": "gemv_nvfp4_swiz_tier_b_core13.spv",
-      "spv_bytes": 468712,
+      "spv_bytes": 455952,
       "storage_profile": "core13"
     },
     "gemv_nvfp4_swiz_tier_b_full": {
@@ -2362,10 +2874,10 @@
       "profile": "desktop",
       "push_constant_bytes": 40,
       "rel_source": "gemv/gemv_nvfp4_fast.comp",
-      "sha256": "1a7d4da99481cbc3b9e4beb98e7f8ab175ee37649c5be2090bbfdc431a633e94",
+      "sha256": "5d18fcde672f6e367ac02bce8e742853a568622631e1fec0a1455be3443b0a95",
       "shared_memory_bytes": 5184,
       "spv": "gemv_nvfp4_swiz_tier_b_full.spv",
-      "spv_bytes": 394228,
+      "spv_bytes": 385444,
       "storage_profile": "full"
     },
     "gemv_nvfp4_swiz_tier_c_core13": {
@@ -2378,10 +2890,10 @@
       "profile": "core13",
       "push_constant_bytes": 40,
       "rel_source": "gemv/gemv_nvfp4_fast.comp",
-      "sha256": "73ea9177702778b9ad835b4971bf2be9add2712471332dc50cd4ebdad4666a9a",
+      "sha256": "ad51fac538b7cc829b6b3c459276e53cd88af1744d4bb8cb69653cc5e439eb20",
       "shared_memory_bytes": 5184,
       "spv": "gemv_nvfp4_swiz_tier_c_core13.spv",
-      "spv_bytes": 480056,
+      "spv_bytes": 467296,
       "storage_profile": "core13"
     },
     "gemv_nvfp4_swiz_tier_c_full": {
@@ -2394,10 +2906,10 @@
       "profile": "desktop",
       "push_constant_bytes": 40,
       "rel_source": "gemv/gemv_nvfp4_fast.comp",
-      "sha256": "e879cb522d4da4cc4c0e7184844df8a1097aa9f1d6063d1ed4b9d88f8b670d49",
+      "sha256": "32a680702fde5b2d9662c7266dac449e6f6a772d279b4948d377134d5f59c813",
       "shared_memory_bytes": 5184,
       "spv": "gemv_nvfp4_swiz_tier_c_full.spv",
-      "spv_bytes": 405572,
+      "spv_bytes": 396788,
       "storage_profile": "full"
     },
     "gemv_passthrough_native_core13": {
@@ -2410,11 +2922,91 @@
       "profile": "core13",
       "push_constant_bytes": 64,
       "rel_source": "gemv/gemv_passthrough_int.comp",
-      "sha256": "e5267d31db6000178c4c893f36fcb5c42fd7c8fdda483d3451fc47f12c035452",
+      "sha256": "9cdc99a82c5c32a605a548ad3f9d42ada18a90d5c434863f6533717cefab9b10",
       "shared_memory_bytes": 3136,
       "spv": "gemv_passthrough_native_core13.spv",
-      "spv_bytes": 253928,
+      "spv_bytes": 405772,
       "storage_profile": "core13"
+    },
+    "gemv_passthrough_native_d2p_coop_full": {
+      "entrypoint": "gemv_passthrough_native_d2p_coop",
+      "local_size": [
+        256,
+        1,
+        1
+      ],
+      "profile": "desktop",
+      "push_constant_bytes": 24,
+      "rel_source": "gemv/gemv_gemm_bf16_passthrough_int.comp",
+      "sha256": "dd7e7e33b01363e6cc94a9c8d1e412b8b754eb4c2b9326854904ec6338e5deb6",
+      "shared_memory_bytes": 14336,
+      "spv": "gemv_passthrough_native_d2p_coop_full.spv",
+      "spv_bytes": 73556,
+      "storage_profile": "full"
+    },
+    "gemv_passthrough_native_d2p_tier_b_core13": {
+      "entrypoint": "gemv_passthrough_native_d2p_tier_b",
+      "local_size": [
+        128,
+        1,
+        1
+      ],
+      "profile": "core13",
+      "push_constant_bytes": 24,
+      "rel_source": "gemv/gemv_gemm_bf16_passthrough_int.comp",
+      "sha256": "352d49d55d867aa9fa4ba6a6047da1d0ba5afb7b817fe423a85b7d3e41182580",
+      "shared_memory_bytes": 1888,
+      "spv": "gemv_passthrough_native_d2p_tier_b_core13.spv",
+      "spv_bytes": 74012,
+      "storage_profile": "core13"
+    },
+    "gemv_passthrough_native_d2p_tier_b_full": {
+      "entrypoint": "gemv_passthrough_native_d2p_tier_b",
+      "local_size": [
+        256,
+        1,
+        1
+      ],
+      "profile": "desktop",
+      "push_constant_bytes": 24,
+      "rel_source": "gemv/gemv_gemm_bf16_passthrough_int.comp",
+      "sha256": "b3324057539d8ba3294077feea00da87d73de764d53f14731e70b90bc87b5de8",
+      "shared_memory_bytes": 1888,
+      "spv": "gemv_passthrough_native_d2p_tier_b_full.spv",
+      "spv_bytes": 64080,
+      "storage_profile": "full"
+    },
+    "gemv_passthrough_native_d2p_tier_c_core13": {
+      "entrypoint": "gemv_passthrough_native_d2p_tier_c",
+      "local_size": [
+        128,
+        1,
+        1
+      ],
+      "profile": "core13",
+      "push_constant_bytes": 24,
+      "rel_source": "gemv/gemv_gemm_bf16_passthrough_int.comp",
+      "sha256": "9447a1485c08180a0f0fe4b95c84d0bb84f8690ed3fc3b33b2d666b97c567bfa",
+      "shared_memory_bytes": 1888,
+      "spv": "gemv_passthrough_native_d2p_tier_c_core13.spv",
+      "spv_bytes": 75676,
+      "storage_profile": "core13"
+    },
+    "gemv_passthrough_native_d2p_tier_c_full": {
+      "entrypoint": "gemv_passthrough_native_d2p_tier_c",
+      "local_size": [
+        256,
+        1,
+        1
+      ],
+      "profile": "desktop",
+      "push_constant_bytes": 24,
+      "rel_source": "gemv/gemv_gemm_bf16_passthrough_int.comp",
+      "sha256": "c7fa40fb2236cb1a1473b9f2909bfb5f12a2771ea7e792f0fdc5d93ef9560abc",
+      "shared_memory_bytes": 1888,
+      "spv": "gemv_passthrough_native_d2p_tier_c_full.spv",
+      "spv_bytes": 65744,
+      "storage_profile": "full"
     },
     "gemv_passthrough_native_full": {
       "entrypoint": "gemv_passthrough_native",
@@ -2426,10 +3018,10 @@
       "profile": "desktop",
       "push_constant_bytes": 64,
       "rel_source": "gemv/gemv_passthrough_int.comp",
-      "sha256": "9f8fe0d9d1dfca7a9cf4e264ad0082c37b5d1b3283a0c3c487576ea5dc3bc06f",
+      "sha256": "c667d93850fc69ff308ab16980e5d3f6192e11b61e029939dd9974adc1d24c31",
       "shared_memory_bytes": 3136,
       "spv": "gemv_passthrough_native_full.spv",
-      "spv_bytes": 189132,
+      "spv_bytes": 297080,
       "storage_profile": "full"
     },
     "gemv_prequant_raw_tier_b_core13": {
@@ -2442,10 +3034,10 @@
       "profile": "core13",
       "push_constant_bytes": 64,
       "rel_source": "gemv/gemv_prequant_vdot.comp",
-      "sha256": "c1b229bed24508711b0636e85136b6511356b4aebe9a788bef3bba57375a6aac",
+      "sha256": "aa316a8d0e99b3439b447ccdeb7ecc700b80f83acb828afed1d2daf60be3945d",
       "shared_memory_bytes": 7680,
       "spv": "gemv_prequant_raw_tier_b_core13.spv",
-      "spv_bytes": 714052,
+      "spv_bytes": 701292,
       "storage_profile": "core13"
     },
     "gemv_prequant_raw_tier_b_full": {
@@ -2458,10 +3050,10 @@
       "profile": "desktop",
       "push_constant_bytes": 64,
       "rel_source": "gemv/gemv_prequant_vdot.comp",
-      "sha256": "e4a64ce121c6dedfe28c4de6eecaf93ac6f67c853fe5a0b12db27bb6cafb3706",
+      "sha256": "05482c923c3dfb17289ff7f0f598af87c05bfe8d7e4acd8b68ef22e0168913d5",
       "shared_memory_bytes": 7680,
       "spv": "gemv_prequant_raw_tier_b_full.spv",
-      "spv_bytes": 589664,
+      "spv_bytes": 580880,
       "storage_profile": "full"
     },
     "gemv_prequant_raw_tier_c_core13": {
@@ -2474,10 +3066,10 @@
       "profile": "core13",
       "push_constant_bytes": 64,
       "rel_source": "gemv/gemv_prequant_vdot.comp",
-      "sha256": "7428051943b2a20c5d8ec2eeb2ae9123f41d877167c1dca1dbd385cd0a6b0e98",
+      "sha256": "b2e525d37363156d02fd4faf469b78530207837ce232076b98130db568d3036d",
       "shared_memory_bytes": 7680,
       "spv": "gemv_prequant_raw_tier_c_core13.spv",
-      "spv_bytes": 733940,
+      "spv_bytes": 721180,
       "storage_profile": "core13"
     },
     "gemv_prequant_raw_tier_c_full": {
@@ -2490,10 +3082,10 @@
       "profile": "desktop",
       "push_constant_bytes": 64,
       "rel_source": "gemv/gemv_prequant_vdot.comp",
-      "sha256": "e740faee261c8f39f50d97a5bea3c16f8dfe6d58448a87025177f96218c4d734",
+      "sha256": "feb514e9c2e129deb89bf2f5bc6d9d8dc391cd59a496db10c19df1b58f67597c",
       "shared_memory_bytes": 7680,
       "spv": "gemv_prequant_raw_tier_c_full.spv",
-      "spv_bytes": 609552,
+      "spv_bytes": 600768,
       "storage_profile": "full"
     },
     "gemv_strict_bf16_fp16_core13": {
@@ -2506,10 +3098,10 @@
       "profile": "core13",
       "push_constant_bytes": 40,
       "rel_source": "gemv/gemv_float_strict_fallback.comp",
-      "sha256": "b9c91d4bd311015f6f85cc5d5dc280a87ce663e985ac2cd5dbeac3ec6c91f24b",
+      "sha256": "0b3003547a7ff6e9eb2335e5fd36d31b444d1d6333f3d292faa20b2b3fdcdc76",
       "shared_memory_bytes": 8192,
       "spv": "gemv_strict_bf16_fp16_core13.spv",
-      "spv_bytes": 1083872,
+      "spv_bytes": 1100544,
       "storage_profile": "core13"
     },
     "gemv_strict_bf16_fp16_full": {
@@ -2522,10 +3114,10 @@
       "profile": "desktop",
       "push_constant_bytes": 40,
       "rel_source": "gemv/gemv_float_strict_fallback.comp",
-      "sha256": "9af6486c48ad71fc5edd7010082ff8dee6c850e94700c917b868ab484e06198a",
+      "sha256": "bb2ffad5e51953dea2713288573816faa6899c731d210b126911fb2be34e8ce8",
       "shared_memory_bytes": 8192,
       "spv": "gemv_strict_bf16_fp16_full.spv",
-      "spv_bytes": 904832,
+      "spv_bytes": 925376,
       "storage_profile": "full"
     },
     "gemv_strict_fp32_u128_core13": {
@@ -2538,10 +3130,10 @@
       "profile": "core13",
       "push_constant_bytes": 40,
       "rel_source": "gemv/gemv_float_strict_fallback.comp",
-      "sha256": "b5b418e9eedfb5e69a0dd4b0cc38f01997b4c1498d5189fdd8cea8893283be6b",
+      "sha256": "83f3f9e532cc765468d74cf493a958495069c1cdaaf2937d09b88edbb036bfc9",
       "shared_memory_bytes": 12416,
       "spv": "gemv_strict_fp32_u128_core13.spv",
-      "spv_bytes": 1687628,
+      "spv_bytes": 1718920,
       "storage_profile": "core13"
     },
     "gemv_strict_fp32_u128_full": {
@@ -2554,10 +3146,10 @@
       "profile": "desktop",
       "push_constant_bytes": 40,
       "rel_source": "gemv/gemv_float_strict_fallback.comp",
-      "sha256": "789839149afa93c6501f6b1bb78a1158365b7e822c66c975060cab90a0ea8be7",
+      "sha256": "3c8cb0c57826ea07a8f1a54080fcd58a8a4f0e7fac4f32213e844b967d58c034",
       "shared_memory_bytes": 12416,
       "spv": "gemv_strict_fp32_u128_full.spv",
-      "spv_bytes": 1359800,
+      "spv_bytes": 1394912,
       "storage_profile": "full"
     },
     "moe_bf16_down_n1_core13": {
@@ -2570,7 +3162,7 @@
       "profile": "core13",
       "push_constant_bytes": 24,
       "rel_source": "moe/moe_bf16_fast_coop.comp",
-      "sha256": "ed8dcaaff793cd1ef3316c995b3f11e4089657ec4669bdf9d9422c3da77f8961",
+      "sha256": "c795d8a297855432f24e6d992dcf9519f93ccd02852a6d6a49c107b6adaca5f1",
       "shared_memory_bytes": 1024,
       "spv": "moe_bf16_down_n1_core13.spv",
       "spv_bytes": 147996,
@@ -2586,7 +3178,7 @@
       "profile": "desktop",
       "push_constant_bytes": 24,
       "rel_source": "moe/moe_bf16_fast_coop.comp",
-      "sha256": "593177eea435c1fe147f1f6e57e2a54bc2cb37109494595e5e9bfde0687cf5c5",
+      "sha256": "cb5afeb0b92fe47fb458a718a871af89ad0f24b8e41c9e857203e9cd27927f35",
       "shared_memory_bytes": 1024,
       "spv": "moe_bf16_down_n1_full.spv",
       "spv_bytes": 120708,
@@ -2602,7 +3194,7 @@
       "profile": "core13",
       "push_constant_bytes": 24,
       "rel_source": "moe/moe_bf16_fast_coop.comp",
-      "sha256": "d2d58fe937f2dd493f1ff167cf88fa80162e2235f985150ec51e7ec3336a514b",
+      "sha256": "bdf6351de47a5d5ab1943f5305735965f7525f838322b7e77d976c36ec863c39",
       "shared_memory_bytes": 1024,
       "spv": "moe_bf16_down_n1_generic_core13.spv",
       "spv_bytes": 172748,
@@ -2618,7 +3210,7 @@
       "profile": "desktop",
       "push_constant_bytes": 24,
       "rel_source": "moe/moe_bf16_fast_coop.comp",
-      "sha256": "47eb17ff8d71d63ac0454f8c0dba29fdb2567119d61d439f893202fe337594e1",
+      "sha256": "63f8a46cce3b1e8bba2c632b310c8d4ba662ea4efd4dfddbd61a6b20ac591b77",
       "shared_memory_bytes": 1024,
       "spv": "moe_bf16_down_n1_generic_full.spv",
       "spv_bytes": 145508,
@@ -2634,7 +3226,7 @@
       "profile": "core13",
       "push_constant_bytes": 24,
       "rel_source": "moe/moe_bf16_fast_coop.comp",
-      "sha256": "45b52bfb48c7108c5673db76edbbd9cb3146a08c1f3916b7d9e31267688680d9",
+      "sha256": "db70fb0aee4b76064272ef385c2083c86fff9fc9bb07b117ecae11a505f8ff37",
       "shared_memory_bytes": 4224,
       "spv": "moe_bf16_down_portable_core13.spv",
       "spv_bytes": 168276,
@@ -2650,7 +3242,7 @@
       "profile": "desktop",
       "push_constant_bytes": 24,
       "rel_source": "moe/moe_bf16_fast_coop.comp",
-      "sha256": "2cc94f332eeb061f6fa65353f52ec58cb520e3416b50ec62883f6bb3b1ed7b6f",
+      "sha256": "dcd121ced769347edcd9f61aa17e0e79012de4412d1e7a20866eb791a4f098c9",
       "shared_memory_bytes": 4224,
       "spv": "moe_bf16_down_portable_full.spv",
       "spv_bytes": 141064,
@@ -2666,10 +3258,10 @@
       "profile": "desktop",
       "push_constant_bytes": 24,
       "rel_source": "moe/moe_bf16_fast_coop.comp",
-      "sha256": "4989bc96278f5c4c784ee2758f94a0ac8be536c1f82ecc607ddc3192e1c2dccb",
+      "sha256": "0caeb568fb74d09ab86ab1c3df671c82159339b5dd3164406043848a7d55e9f7",
       "shared_memory_bytes": 5248,
       "spv": "moe_bf16_down_tier_a_full.spv",
-      "spv_bytes": 287716,
+      "spv_bytes": 287792,
       "storage_profile": "full"
     },
     "moe_bf16_gate_up_n1_core13": {
@@ -2682,7 +3274,7 @@
       "profile": "core13",
       "push_constant_bytes": 24,
       "rel_source": "moe/moe_bf16_fast_coop.comp",
-      "sha256": "1da902839486904847e2f4e83b747fbf80a73fecd7f7232c8257f9452b18fe92",
+      "sha256": "801f764c3ab92f6bf8aa0c8d878f9806b74d2a65955e6652df17756f392604a4",
       "shared_memory_bytes": 2112,
       "spv": "moe_bf16_gate_up_n1_core13.spv",
       "spv_bytes": 222764,
@@ -2698,7 +3290,7 @@
       "profile": "desktop",
       "push_constant_bytes": 24,
       "rel_source": "moe/moe_bf16_fast_coop.comp",
-      "sha256": "851fb86ac9972674fa16ab9ac2e70baa9d7a4a044014a61a0281053d499ad4c7",
+      "sha256": "51559fa580dc837fc01f402ac72393aa9194ceaa022542fc1b8dd1e5fc529c16",
       "shared_memory_bytes": 2112,
       "spv": "moe_bf16_gate_up_n1_full.spv",
       "spv_bytes": 188836,
@@ -2714,7 +3306,7 @@
       "profile": "core13",
       "push_constant_bytes": 24,
       "rel_source": "moe/moe_bf16_fast_coop.comp",
-      "sha256": "010fa08f97270629533073b1fbec96e20598369cab1a8de270bfae1e457c48cf",
+      "sha256": "d82cab6b2c310bdad127fd001df02df404be07aabd48c0bd06e09d385333ee4c",
       "shared_memory_bytes": 1152,
       "spv": "moe_bf16_gate_up_n1_generic_core13.spv",
       "spv_bytes": 239208,
@@ -2730,7 +3322,7 @@
       "profile": "desktop",
       "push_constant_bytes": 24,
       "rel_source": "moe/moe_bf16_fast_coop.comp",
-      "sha256": "2f1e454e81542fdbfeebd0d0ea47d81bf007f317438eca6b4c9fa25d53e54516",
+      "sha256": "6fa91cb8279f83ff8c48915b8c1538b56a297e6ee132839d5759ef53e6225292",
       "shared_memory_bytes": 1152,
       "spv": "moe_bf16_gate_up_n1_generic_full.spv",
       "spv_bytes": 204764,
@@ -2746,7 +3338,7 @@
       "profile": "core13",
       "push_constant_bytes": 24,
       "rel_source": "moe/moe_bf16_fast_coop.comp",
-      "sha256": "1ebc72c0d3a9e5da1bd7124d7727909192ce1c1645eb2d3c368d022a1f16f328",
+      "sha256": "db94a696b7edef5afed2df4d26b33e0fd9f3aefa9803b1b241be3f5567d580aa",
       "shared_memory_bytes": 5248,
       "spv": "moe_bf16_gate_up_portable_core13.spv",
       "spv_bytes": 148060,
@@ -2762,7 +3354,7 @@
       "profile": "desktop",
       "push_constant_bytes": 24,
       "rel_source": "moe/moe_bf16_fast_coop.comp",
-      "sha256": "5960e9d0b63d9243e883849ea434e6eb5af9e4c05446939347e932434ef68d89",
+      "sha256": "1d0040311a17e854ae420747f49406dbd805e01b57959b5cf5d0dfd0ae92a7a8",
       "shared_memory_bytes": 5248,
       "spv": "moe_bf16_gate_up_portable_full.spv",
       "spv_bytes": 131072,
@@ -2778,10 +3370,10 @@
       "profile": "desktop",
       "push_constant_bytes": 24,
       "rel_source": "moe/moe_bf16_fast_coop.comp",
-      "sha256": "c18bc119b3aa20930ce8c16a7f62c387311ba68a80651f14d42782f3d39bc039",
+      "sha256": "dad9ad2d89d3876e35fc4560fea019ee8dd077640b633371a1f67d8dca3ddcc2",
       "shared_memory_bytes": 6272,
       "spv": "moe_bf16_gate_up_tier_a_full.spv",
-      "spv_bytes": 261940,
+      "spv_bytes": 262016,
       "storage_profile": "full"
     },
     "moe_bucket_routes_core13": {
@@ -2794,7 +3386,7 @@
       "profile": "core13",
       "push_constant_bytes": 20,
       "rel_source": "moe/moe_bucket_and_swiglu_slice.comp",
-      "sha256": "68c15c4a5618af169bf60bc0d4f47bf43c5324017e17088e550f92d72d81aa40",
+      "sha256": "b26bdb4ffec47a0736c6e3c164d0ec0e9d0feed954a053f08e59d65736c8fbc2",
       "shared_memory_bytes": 5120,
       "spv": "moe_bucket_routes_core13.spv",
       "spv_bytes": 7908,
@@ -2810,7 +3402,7 @@
       "profile": "desktop",
       "push_constant_bytes": 20,
       "rel_source": "moe/moe_bucket_and_swiglu_slice.comp",
-      "sha256": "794ad6549feedc4b8fafbc3a13c2cedc90ceddcffae94500b18ae096e1617b9e",
+      "sha256": "12cbb118dd91850d075a9bc4247afc2afefc74e318465f2c7cbaad889739e291",
       "shared_memory_bytes": 5120,
       "spv": "moe_bucket_routes_full.spv",
       "spv_bytes": 7908,
@@ -2826,7 +3418,7 @@
       "profile": "core13",
       "push_constant_bytes": 24,
       "rel_source": "moe/moe_combine_rne.comp",
-      "sha256": "db8ac0864db0f833fe8e82722d439e5f6758c5b358b661d736432a6a5c70ead9",
+      "sha256": "40136f65364a044df2c5b4a1c45768dd056035cc405e3e848a603ae28323c0ff",
       "shared_memory_bytes": 0,
       "spv": "moe_combine_rne_core13.spv",
       "spv_bytes": 135216,
@@ -2842,7 +3434,7 @@
       "profile": "desktop",
       "push_constant_bytes": 24,
       "rel_source": "moe/moe_combine_rne.comp",
-      "sha256": "b3affaf83eba7291e3a20cfc7be7e48ab7018712a6d9b8e9947704dd3949aea2",
+      "sha256": "e57c74e7e4246b41b1e75ce10aa005a5e48604ccdcdb4a04a8e00cebedd016d5",
       "shared_memory_bytes": 0,
       "spv": "moe_combine_rne_full.spv",
       "spv_bytes": 111156,
@@ -2858,7 +3450,7 @@
       "profile": "core13",
       "push_constant_bytes": 24,
       "rel_source": "moe/moe_fp16_fast_coop.comp",
-      "sha256": "3c261ab5691d560b0c43f2f82b468fdafd7d182e39d9d6fa42a25bad09504f32",
+      "sha256": "a3632c12e67a1cb574c124167c31c0cf14870c97237d3ad0e1b0e5503e6bdb74",
       "shared_memory_bytes": 1024,
       "spv": "moe_fp16_down_n1_core13.spv",
       "spv_bytes": 138980,
@@ -2874,7 +3466,7 @@
       "profile": "desktop",
       "push_constant_bytes": 24,
       "rel_source": "moe/moe_fp16_fast_coop.comp",
-      "sha256": "c0452a72bdcc5f8b4f13c8b28ce0b66a03d6bb6aae9fb75006e4db7fc029dadd",
+      "sha256": "71857cc749a4aaedc04f8d172e79f3d6ede8fa2593990e72db850cd838dcb33e",
       "shared_memory_bytes": 1024,
       "spv": "moe_fp16_down_n1_full.spv",
       "spv_bytes": 125772,
@@ -2890,7 +3482,7 @@
       "profile": "core13",
       "push_constant_bytes": 24,
       "rel_source": "moe/moe_fp16_fast_coop.comp",
-      "sha256": "f4c3c1489e5393d59fb0339802d1fb6283026ac61b7ce23eee7640ab28ff582a",
+      "sha256": "7744eed264690f7ec5cce54b26220206344e8c93d2a6838ff0a34b2813f1380f",
       "shared_memory_bytes": 1024,
       "spv": "moe_fp16_down_n1_generic_core13.spv",
       "spv_bytes": 177180,
@@ -2906,7 +3498,7 @@
       "profile": "desktop",
       "push_constant_bytes": 24,
       "rel_source": "moe/moe_fp16_fast_coop.comp",
-      "sha256": "679e90fc21376b8aa41de407b3b03fd9c60ffe2644931ba28b0069eeed08843b",
+      "sha256": "8b145cb7b952ae530fb25a3b0c3f9cbf7b849f360ab66d6a1bf9d05a8e777d93",
       "shared_memory_bytes": 1024,
       "spv": "moe_fp16_down_n1_generic_full.spv",
       "spv_bytes": 149752,
@@ -2922,7 +3514,7 @@
       "profile": "core13",
       "push_constant_bytes": 24,
       "rel_source": "moe/moe_fp16_fast_coop.comp",
-      "sha256": "394c5111b89c5fd7d6d64fa2680a0f4fa4887932a5d56c9639cb9268662894bd",
+      "sha256": "393273141fca607992c982834482955d25c8fee78f7658d55ac06e9781ce3d6a",
       "shared_memory_bytes": 4160,
       "spv": "moe_fp16_down_portable_core13.spv",
       "spv_bytes": 161116,
@@ -2938,7 +3530,7 @@
       "profile": "desktop",
       "push_constant_bytes": 24,
       "rel_source": "moe/moe_fp16_fast_coop.comp",
-      "sha256": "5978e7bfa1ea9c379f899c0c04ef4d4f23dc9e88758613dfee5b1db547678cbc",
+      "sha256": "947d7a1031821b150f93888f07e7a44ab194ca0da11e07631c05c3205ddb16d2",
       "shared_memory_bytes": 4160,
       "spv": "moe_fp16_down_portable_full.spv",
       "spv_bytes": 133840,
@@ -2954,7 +3546,7 @@
       "profile": "desktop",
       "push_constant_bytes": 24,
       "rel_source": "moe/moe_fp16_fast_coop.comp",
-      "sha256": "6d7c2ddbc3744628dbc2991bb8a190e2f7ea80d94b222176c7efd448cb486f8d",
+      "sha256": "67d25dd0ce67cfd1a9f245bb03e274180cde2fde8a3e64f4ae15e1fbb0ef7ee4",
       "shared_memory_bytes": 5184,
       "spv": "moe_fp16_down_tier_a_full.spv",
       "spv_bytes": 160208,
@@ -2970,7 +3562,7 @@
       "profile": "core13",
       "push_constant_bytes": 24,
       "rel_source": "moe/moe_fp16_fast_coop.comp",
-      "sha256": "5a7f706b819469dd0d3b5e376ee94a0d72fc7562b64b979cdddd722dc9125dc3",
+      "sha256": "14ee155953ca480da2ca5b94d130dacc438d753c9578166810198782f939b1fc",
       "shared_memory_bytes": 2112,
       "spv": "moe_fp16_gate_up_n1_core13.spv",
       "spv_bytes": 194128,
@@ -2986,7 +3578,7 @@
       "profile": "desktop",
       "push_constant_bytes": 24,
       "rel_source": "moe/moe_fp16_fast_coop.comp",
-      "sha256": "768208376b3a34a2382de529ce59bdad68b6e9e037a61ea4bcf060453dfcb94f",
+      "sha256": "738c978118a3c96fdefc36c985a6f6cf688bab19bd7c2cc9f666959ebbd90f76",
       "shared_memory_bytes": 2112,
       "spv": "moe_fp16_gate_up_n1_full.spv",
       "spv_bytes": 179520,
@@ -3002,7 +3594,7 @@
       "profile": "core13",
       "push_constant_bytes": 24,
       "rel_source": "moe/moe_fp16_fast_coop.comp",
-      "sha256": "1ddd4c573099f0954f1df2d8469076a330301003ef77f11c7eceda57e0944239",
+      "sha256": "f28b6e500ab4fea2f8b64d0394dc6cdcd8762fcbb0dd2ff8c2264820dd8ec103",
       "shared_memory_bytes": 1152,
       "spv": "moe_fp16_gate_up_n1_generic_core13.spv",
       "spv_bytes": 242836,
@@ -3018,7 +3610,7 @@
       "profile": "desktop",
       "push_constant_bytes": 24,
       "rel_source": "moe/moe_fp16_fast_coop.comp",
-      "sha256": "29da8271526d7be70cc7c6e0835b1b41d435b16a15a0f7c54d8e0829e5ba4af5",
+      "sha256": "83e5cc6bad1077f9779c295063156897e0654693d4a7a2eb48f6312c94dd7dfe",
       "shared_memory_bytes": 1152,
       "spv": "moe_fp16_gate_up_n1_generic_full.spv",
       "spv_bytes": 208132,
@@ -3034,7 +3626,7 @@
       "profile": "core13",
       "push_constant_bytes": 24,
       "rel_source": "moe/moe_fp16_fast_coop.comp",
-      "sha256": "78bfaf4bb1160815fe8c8ea6ccc5d8f10071411c124bff5399b0237b00019855",
+      "sha256": "0cd4fff732ec46a9420f255388ca8d783922391be2019ac6b15e02d6e657339b",
       "shared_memory_bytes": 5184,
       "spv": "moe_fp16_gate_up_portable_core13.spv",
       "spv_bytes": 140904,
@@ -3050,7 +3642,7 @@
       "profile": "desktop",
       "push_constant_bytes": 24,
       "rel_source": "moe/moe_fp16_fast_coop.comp",
-      "sha256": "faaf8548843a203eb7f7ae2ff17865f5f901a70c2fe8e5fec3420fd56affb21e",
+      "sha256": "0da889e7d6da67c6815e517da0e30449e0bb3319f8b55e572e96cba1bcec4ea5",
       "shared_memory_bytes": 5184,
       "spv": "moe_fp16_gate_up_portable_full.spv",
       "spv_bytes": 123852,
@@ -3066,7 +3658,7 @@
       "profile": "desktop",
       "push_constant_bytes": 24,
       "rel_source": "moe/moe_fp16_fast_coop.comp",
-      "sha256": "3c65851235d5333161671c701f282d138e3118e6a436ba78bd7c5affe1a4df7e",
+      "sha256": "353e2dff9756605ddc451a1327089699ca04eafcbc29e9f244f09a972da68c87",
       "shared_memory_bytes": 6208,
       "spv": "moe_fp16_gate_up_tier_a_full.spv",
       "spv_bytes": 150236,
@@ -3082,7 +3674,7 @@
       "profile": "core13",
       "push_constant_bytes": 24,
       "rel_source": "moe/moe_fp32_dot.comp",
-      "sha256": "997b680612ad10e1f1f4016ca305f25fda9cd3d4c7bf797bb658c1aa6aa42259",
+      "sha256": "477446f2b1aff1dc4ea4297a9d091e55491e3a559b1ead1291cab27d1a1de196",
       "shared_memory_bytes": 6144,
       "spv": "moe_fp32_dot_down_core13.spv",
       "spv_bytes": 195152,
@@ -3098,7 +3690,7 @@
       "profile": "desktop",
       "push_constant_bytes": 24,
       "rel_source": "moe/moe_fp32_dot.comp",
-      "sha256": "0da197e1c7889df5f0e86acc5a05b01551fd1e76eb5c82e6e86e91212f26370c",
+      "sha256": "aac8d21cb88da011a8d129d0ff3a3a156cada9ea37a1b31e3ff59bca4a6cab11",
       "shared_memory_bytes": 6144,
       "spv": "moe_fp32_dot_down_full.spv",
       "spv_bytes": 139776,
@@ -3114,7 +3706,7 @@
       "profile": "core13",
       "push_constant_bytes": 24,
       "rel_source": "moe/moe_fp32_dot.comp",
-      "sha256": "fc6c81ef8485000c98c4f99d0d809c0fb0ccfd08697768de984b3ccf57beae99",
+      "sha256": "32d100f8f61cc69cb60b80942aa08d0a54741b12bb7165ca16f392a758abd3cc",
       "shared_memory_bytes": 6208,
       "spv": "moe_fp32_dot_gate_up_core13.spv",
       "spv_bytes": 384536,
@@ -3130,7 +3722,7 @@
       "profile": "desktop",
       "push_constant_bytes": 24,
       "rel_source": "moe/moe_fp32_dot.comp",
-      "sha256": "67cdf9ae111a9afc82b1951d5a1333c969bbabf661f395c1a8316ff7890cdba2",
+      "sha256": "be69a8e685e1247b3e290c26c792ad8f945ddfed149a3ab2c93184afb533731e",
       "shared_memory_bytes": 6208,
       "spv": "moe_fp32_dot_gate_up_full.spv",
       "spv_bytes": 277308,
@@ -3146,7 +3738,7 @@
       "profile": "core13",
       "push_constant_bytes": 24,
       "rel_source": "moe/moe_int_dot.comp",
-      "sha256": "57d9bd60205cb0386219d080da75a24e0cca258dcdacd432ceadb907ffb43297",
+      "sha256": "7d0e5fb5d4f3e318f30e42437cd4769077f6a66f553c12cd43ec43d2de691bf3",
       "shared_memory_bytes": 4992,
       "spv": "moe_int_dot_down_tier_b_core13.spv",
       "spv_bytes": 350936,
@@ -3162,7 +3754,7 @@
       "profile": "desktop",
       "push_constant_bytes": 24,
       "rel_source": "moe/moe_int_dot.comp",
-      "sha256": "d0a20d11a5e295be8b3e6a84b67a480ff726dbc2d0d679b02920b4a9a2050dde",
+      "sha256": "3a275a03e451ee19769ab3f725860f75c41a293597a73b795723075e4708d691",
       "shared_memory_bytes": 4992,
       "spv": "moe_int_dot_down_tier_b_full.spv",
       "spv_bytes": 285380,
@@ -3178,7 +3770,7 @@
       "profile": "core13",
       "push_constant_bytes": 24,
       "rel_source": "moe/moe_int_dot.comp",
-      "sha256": "674925f37f72f77baff1d0dd80cba6b17817be8368734f13965f0c2d6bd17f5d",
+      "sha256": "aa089cd0670096f1cdda23e5f4a88653b2942caa28947cd42ffb19386382b8f8",
       "shared_memory_bytes": 4992,
       "spv": "moe_int_dot_down_tier_c_core13.spv",
       "spv_bytes": 369552,
@@ -3194,7 +3786,7 @@
       "profile": "desktop",
       "push_constant_bytes": 24,
       "rel_source": "moe/moe_int_dot.comp",
-      "sha256": "7c6b1159810f81fc238ce391887f6a507b5cfcd6bde35e897ef4b65554fcfd97",
+      "sha256": "e242b0bb690eeb8a0837ec4228be48cea273535021a9131a32192a399e2db442",
       "shared_memory_bytes": 4992,
       "spv": "moe_int_dot_down_tier_c_full.spv",
       "spv_bytes": 303996,
@@ -3210,7 +3802,7 @@
       "profile": "core13",
       "push_constant_bytes": 24,
       "rel_source": "moe/moe_int_dot.comp",
-      "sha256": "9a1f5cb62b945e8427e24fc511e981fbebadf9d4361af1d093182d0419acedfe",
+      "sha256": "7d4f9ca58f717a20256dff5945e28dc87e1dc77da88432fff1a8291f2f824272",
       "shared_memory_bytes": 5120,
       "spv": "moe_int_dot_gate_up_tier_b_core13.spv",
       "spv_bytes": 709876,
@@ -3226,7 +3818,7 @@
       "profile": "desktop",
       "push_constant_bytes": 24,
       "rel_source": "moe/moe_int_dot.comp",
-      "sha256": "3aa1f92bba6b9425e222aac0b0abcb75a75e541dd971f59ea757ffc74ddd6a97",
+      "sha256": "de6a25c737d352394cfd6ab466b0feb110fae8ea3b73bdf68469d89ba5596096",
       "shared_memory_bytes": 5120,
       "spv": "moe_int_dot_gate_up_tier_b_full.spv",
       "spv_bytes": 578652,
@@ -3242,7 +3834,7 @@
       "profile": "core13",
       "push_constant_bytes": 24,
       "rel_source": "moe/moe_int_dot.comp",
-      "sha256": "d39dfea8ea33b9c8b473b5444b1fa8ffee75192cefb81d6c82cd89f999ba26bb",
+      "sha256": "08d887df7f47f84e940596781c5bea8a06e90f355239bcfff502f6576fbcff9d",
       "shared_memory_bytes": 5120,
       "spv": "moe_int_dot_gate_up_tier_c_core13.spv",
       "spv_bytes": 747156,
@@ -3258,7 +3850,7 @@
       "profile": "desktop",
       "push_constant_bytes": 24,
       "rel_source": "moe/moe_int_dot.comp",
-      "sha256": "cf57cf2ba951cffcf3b7f8e8666bb9c551beaae8f3173f75949dfb24d0990eac",
+      "sha256": "43230d96c2129adeb7e384437d7f2bce30d7ca3899b8f7c59fe7591ef02fd211",
       "shared_memory_bytes": 5120,
       "spv": "moe_int_dot_gate_up_tier_c_full.spv",
       "spv_bytes": 615932,
@@ -3274,7 +3866,7 @@
       "profile": "desktop",
       "push_constant_bytes": 24,
       "rel_source": "moe/moe_int_coop.comp",
-      "sha256": "69112d4084d92cb41db932c95c1133f19a740686ea79b94c010e2697b420c6f9",
+      "sha256": "47992e59289f9920af72b03365401f2faaa79ecc4b18d57ac8b0943776a96493",
       "shared_memory_bytes": 6404,
       "spv": "moe_int_down_tier_a_full.spv",
       "spv_bytes": 267712,
@@ -3290,7 +3882,7 @@
       "profile": "core13",
       "push_constant_bytes": 24,
       "rel_source": "moe/moe_int_coop.comp",
-      "sha256": "6e3cdaeeb0687e9b50656f7bdd11f452bba01f5b46f83b20706c632aef8f59aa",
+      "sha256": "a011349e69e337abbdaf9d89ab9f79b0e57a392a44acad7d33d5cd04e64ab998",
       "shared_memory_bytes": 2432,
       "spv": "moe_int_down_tier_b_core13.spv",
       "spv_bytes": 318232,
@@ -3306,7 +3898,7 @@
       "profile": "desktop",
       "push_constant_bytes": 24,
       "rel_source": "moe/moe_int_coop.comp",
-      "sha256": "3bef56f51aea5f38888130e75938991577fa1e5514f90ea5af2922e610b946f1",
+      "sha256": "cb1319a333ca575afebd64ecb4ca2e0de11769aa19886d0d9f27945bec5b3369",
       "shared_memory_bytes": 2432,
       "spv": "moe_int_down_tier_b_full.spv",
       "spv_bytes": 261888,
@@ -3322,7 +3914,7 @@
       "profile": "core13",
       "push_constant_bytes": 24,
       "rel_source": "moe/moe_int_coop.comp",
-      "sha256": "b7bb6913e10c671a0e63b833e6ab846223935ad2e11f46697d92e3ca88c00d35",
+      "sha256": "2ae0144ad8279ce076a2878c46eae40dc3405b292d1caa68ec7f957a607a47d9",
       "shared_memory_bytes": 2432,
       "spv": "moe_int_down_tier_c_core13.spv",
       "spv_bytes": 324284,
@@ -3338,7 +3930,7 @@
       "profile": "desktop",
       "push_constant_bytes": 24,
       "rel_source": "moe/moe_int_coop.comp",
-      "sha256": "e36525b8b57a1465965cd79c3b413bd6b68f31daf7ffb8fdd9d3590def1da189",
+      "sha256": "898def5bfd6b461a493410aba5db3a8871dc17a1a9ad3b5e24de75587f3b9af5",
       "shared_memory_bytes": 2432,
       "spv": "moe_int_down_tier_c_full.spv",
       "spv_bytes": 267940,
@@ -3354,7 +3946,7 @@
       "profile": "desktop",
       "push_constant_bytes": 24,
       "rel_source": "moe/moe_int_coop.comp",
-      "sha256": "7069057aeed0bd5ece67a5fb1a3e276ea5c1d971bac10c2e82119d82deee0805",
+      "sha256": "9e0973eb651f1b8dacdd92d0240e49761ec5de401ab2784eb67abae6736764cb",
       "shared_memory_bytes": 7428,
       "spv": "moe_int_gate_up_tier_a_full.spv",
       "spv_bytes": 282812,
@@ -3370,7 +3962,7 @@
       "profile": "core13",
       "push_constant_bytes": 24,
       "rel_source": "moe/moe_int_coop.comp",
-      "sha256": "9be7b3ab69687b56c680c006af7b079e4a3e87c5dc332662cf835c8ab660ba63",
+      "sha256": "3a54109336fea49cf5b7bbe07dc4be3f30c9d3782beaeb787871f74e8780e9c7",
       "shared_memory_bytes": 3456,
       "spv": "moe_int_gate_up_tier_b_core13.spv",
       "spv_bytes": 333348,
@@ -3386,7 +3978,7 @@
       "profile": "desktop",
       "push_constant_bytes": 24,
       "rel_source": "moe/moe_int_coop.comp",
-      "sha256": "56d9e6ddcf7796ea62a8362f965c9305fcd1b4a67740de8feb24c9c27d2f070a",
+      "sha256": "b02b568da5e2ac784c949a6709b8f332093d3f4d4d1052bf7b1a857ac471a1b2",
       "shared_memory_bytes": 3456,
       "spv": "moe_int_gate_up_tier_b_full.spv",
       "spv_bytes": 276972,
@@ -3402,7 +3994,7 @@
       "profile": "core13",
       "push_constant_bytes": 24,
       "rel_source": "moe/moe_int_coop.comp",
-      "sha256": "1403130a00123bc3333df26ad0ba0c6763bdf43a1b894826cbbd4e54567a5525",
+      "sha256": "9f175f5394e5e5f1bc9428cc55b01bfad4bbfc447f03826cebed5dbf141fd088",
       "shared_memory_bytes": 3456,
       "spv": "moe_int_gate_up_tier_c_core13.spv",
       "spv_bytes": 339400,
@@ -3418,10 +4010,42 @@
       "profile": "desktop",
       "push_constant_bytes": 24,
       "rel_source": "moe/moe_int_coop.comp",
-      "sha256": "79ccc0b40180fec5aaa01180c00d86c0c8fc5dfaba34efb9876fd1cef69a4060",
+      "sha256": "b032fe695285cdf552bdda35b7228a7c83059e3a1ad82c3515c7c620d76e324f",
       "shared_memory_bytes": 3456,
       "spv": "moe_int_gate_up_tier_c_full.spv",
       "spv_bytes": 283024,
+      "storage_profile": "full"
+    },
+    "moe_strict_down_d2p_topk_combine_core13": {
+      "entrypoint": "moe_strict_down_d2p_topk_combine",
+      "local_size": [
+        128,
+        1,
+        1
+      ],
+      "profile": "core13",
+      "push_constant_bytes": 24,
+      "rel_source": "moe/moe_topk_route_combine.comp",
+      "sha256": "9cb10ba21cf8994fabfbb00372a5f93011b9190238ee18c06bdef30473bff9ef",
+      "shared_memory_bytes": 512,
+      "spv": "moe_strict_down_d2p_topk_combine_core13.spv",
+      "spv_bytes": 65336,
+      "storage_profile": "core13"
+    },
+    "moe_strict_down_d2p_topk_combine_full": {
+      "entrypoint": "moe_strict_down_d2p_topk_combine",
+      "local_size": [
+        256,
+        1,
+        1
+      ],
+      "profile": "desktop",
+      "push_constant_bytes": 24,
+      "rel_source": "moe/moe_topk_route_combine.comp",
+      "sha256": "e92acec18d705e1373a7089a4e4b89aef083c5c2c62e7bcda6a41f232cfd7897",
+      "shared_memory_bytes": 512,
+      "spv": "moe_strict_down_d2p_topk_combine_full.spv",
+      "spv_bytes": 55296,
       "storage_profile": "full"
     },
     "moe_strict_down_i64_core13": {
@@ -3434,10 +4058,10 @@
       "profile": "core13",
       "push_constant_bytes": 24,
       "rel_source": "moe/moe_dyadic_strict_fallback.comp",
-      "sha256": "30e3294e32edd8268e29cb5a34643c91e325f71f3125247941988453473b7238",
+      "sha256": "1b8d367b72e0a8a63cfebfd83e3332a2a1c39abc8469ad1f1d03f91c292f47a5",
       "shared_memory_bytes": 11328,
       "spv": "moe_strict_down_i64_core13.spv",
-      "spv_bytes": 1059216,
+      "spv_bytes": 1089528,
       "storage_profile": "core13"
     },
     "moe_strict_down_i64_full": {
@@ -3450,10 +4074,10 @@
       "profile": "desktop",
       "push_constant_bytes": 24,
       "rel_source": "moe/moe_dyadic_strict_fallback.comp",
-      "sha256": "be25ea382e78906d3e3e0cb8aaa95794a73c23e9e0e22134d67046ee3911ea84",
+      "sha256": "1c75f5857d9a068526c7cb224a415eddd0412ddad42630f802b30aed9900fe59",
       "shared_memory_bytes": 11328,
       "spv": "moe_strict_down_i64_full.spv",
-      "spv_bytes": 887284,
+      "spv_bytes": 916964,
       "storage_profile": "full"
     },
     "moe_strict_down_u128_core13": {
@@ -3466,10 +4090,10 @@
       "profile": "core13",
       "push_constant_bytes": 24,
       "rel_source": "moe/moe_dyadic_strict_fallback.comp",
-      "sha256": "ab149ccd9b45cc945a43c614a22ac175e76e42bbbad536805dae8f4ed2a8d790",
+      "sha256": "813a89c05079fdb0fb634bef90b7e26f6b076277b3a0bea1269583e5e29995e2",
       "shared_memory_bytes": 11328,
       "spv": "moe_strict_down_u128_core13.spv",
-      "spv_bytes": 1120304,
+      "spv_bytes": 1150616,
       "storage_profile": "core13"
     },
     "moe_strict_down_u128_full": {
@@ -3482,10 +4106,10 @@
       "profile": "desktop",
       "push_constant_bytes": 24,
       "rel_source": "moe/moe_dyadic_strict_fallback.comp",
-      "sha256": "d456c51a6be86860d5e44e9fc4e11a5ecf2a1e0255dd2a4d5078a2068f6e1522",
+      "sha256": "a4db8c82558bb5252753daa81359ed13a72423f755c881aa4b34258d9c269b50",
       "shared_memory_bytes": 11328,
       "spv": "moe_strict_down_u128_full.spv",
-      "spv_bytes": 911432,
+      "spv_bytes": 941112,
       "storage_profile": "full"
     },
     "moe_strict_gate_up_i64_core13": {
@@ -3498,10 +4122,10 @@
       "profile": "core13",
       "push_constant_bytes": 24,
       "rel_source": "moe/moe_dyadic_strict_fallback.comp",
-      "sha256": "3026b22846d9d4e57c821401781d711ca837a5ae7846d2f5e8f3ea289b05ceb6",
+      "sha256": "a4b60c81c1819be8db12365b45ce13c6138237bd9bbca0b2f0ac97f382de160c",
       "shared_memory_bytes": 12352,
       "spv": "moe_strict_gate_up_i64_core13.spv",
-      "spv_bytes": 1074120,
+      "spv_bytes": 1104416,
       "storage_profile": "core13"
     },
     "moe_strict_gate_up_i64_full": {
@@ -3514,10 +4138,10 @@
       "profile": "desktop",
       "push_constant_bytes": 24,
       "rel_source": "moe/moe_dyadic_strict_fallback.comp",
-      "sha256": "9045e908167a981b2193438fffec4fe82fa85e1c52622224c91176f6a23caea9",
+      "sha256": "11eff6f95b6a011fe51600f1e17302685d436affafe0bf1be0f73297b25c1e59",
       "shared_memory_bytes": 12352,
       "spv": "moe_strict_gate_up_i64_full.spv",
-      "spv_bytes": 902140,
+      "spv_bytes": 931804,
       "storage_profile": "full"
     },
     "moe_strict_gate_up_u128_core13": {
@@ -3530,10 +4154,10 @@
       "profile": "core13",
       "push_constant_bytes": 24,
       "rel_source": "moe/moe_dyadic_strict_fallback.comp",
-      "sha256": "b9dc30c965a394e1ac524819ee5561633cfda288c5dafdbca04d2e86d5972a5e",
+      "sha256": "e933bfe6a83ff107ea183a06cc9125bcf54a37ac94b6f04d3a36d208d49b7377",
       "shared_memory_bytes": 12352,
       "spv": "moe_strict_gate_up_u128_core13.spv",
-      "spv_bytes": 1128648,
+      "spv_bytes": 1158944,
       "storage_profile": "core13"
     },
     "moe_strict_gate_up_u128_full": {
@@ -3546,10 +4170,10 @@
       "profile": "desktop",
       "push_constant_bytes": 24,
       "rel_source": "moe/moe_dyadic_strict_fallback.comp",
-      "sha256": "431951dfe8c4fc2f6cf87fe38ec42bd343bb9cb86d948ed5fc3fb9f1dfc7304d",
+      "sha256": "0f683e3298f951f80adf5a73b31741a1a8750abc312ae409185f9e161803abb6",
       "shared_memory_bytes": 12352,
       "spv": "moe_strict_gate_up_u128_full.spv",
-      "spv_bytes": 921492,
+      "spv_bytes": 951156,
       "storage_profile": "full"
     },
     "moe_swiglu_slice_i64_core13": {
@@ -3562,7 +4186,7 @@
       "profile": "core13",
       "push_constant_bytes": 16,
       "rel_source": "moe/moe_bucket_and_swiglu_slice.comp",
-      "sha256": "b32237d1f3fb335cd6dbe35055356aeb99aa2a6e1ada27b141ddb2cea338c553",
+      "sha256": "c4c4c13f937c3dee408b9ffb418c8be598abf5be847f2b4753a55b2e33a465f9",
       "shared_memory_bytes": 0,
       "spv": "moe_swiglu_slice_i64_core13.spv",
       "spv_bytes": 32604,
@@ -3578,7 +4202,7 @@
       "profile": "desktop",
       "push_constant_bytes": 16,
       "rel_source": "moe/moe_bucket_and_swiglu_slice.comp",
-      "sha256": "5fa46bbe6a7fd5c31f00dc4ce86c5d0654da9f4306008fe3f4bae6b56ed0ecc8",
+      "sha256": "ad718a8aa3ba33cad18ea1245064c444d8589c3afe2a82dda3e87858b35516b0",
       "shared_memory_bytes": 0,
       "spv": "moe_swiglu_slice_i64_full.spv",
       "spv_bytes": 27712,
@@ -3594,10 +4218,10 @@
       "profile": "core13",
       "push_constant_bytes": 32,
       "rel_source": "backbone/elementwise_and_router.comp",
-      "sha256": "604dfe4198b4518ac632c9c6fa05651dce09e579138fc77002ea681fff1945c3",
-      "shared_memory_bytes": 2304,
+      "sha256": "510456a43c84fb3c3a32112a69663106912bc14e8b23ca7e867c0823a50ed2c8",
+      "shared_memory_bytes": 1792,
       "spv": "moe_topk_router_and_argmax_core13.spv",
-      "spv_bytes": 44824,
+      "spv_bytes": 78312,
       "storage_profile": "core13"
     },
     "moe_topk_router_and_argmax_full": {
@@ -3610,10 +4234,10 @@
       "profile": "desktop",
       "push_constant_bytes": 32,
       "rel_source": "backbone/elementwise_and_router.comp",
-      "sha256": "cd4c6c8d11397abded13b8e4c7695210c5eb2d7844c48b02a37bc3c04831edd6",
-      "shared_memory_bytes": 2304,
+      "sha256": "4dd64c441478ee0a91c22186a46e1db54391948f8507f14e43b6b24e7c8ddd56",
+      "shared_memory_bytes": 1792,
       "spv": "moe_topk_router_and_argmax_full.spv",
-      "spv_bytes": 44824,
+      "spv_bytes": 67880,
       "storage_profile": "full"
     },
     "rope_gptneox_interleaved_qkv_cache_core13": {
@@ -3626,7 +4250,7 @@
       "profile": "core13",
       "push_constant_bytes": 40,
       "rel_source": "backbone/rope_and_kv_cache.comp",
-      "sha256": "546a0fba6ada18cf1607d34b2edd4767bbfbfb776e76aa36d7f8c356e32b5f5a",
+      "sha256": "7a27a726b4494ea3da081b590ae8cbbc247388db5ea4961788bade86d5f4dbbb",
       "shared_memory_bytes": 0,
       "spv": "rope_gptneox_interleaved_qkv_cache_core13.spv",
       "spv_bytes": 113172,
@@ -3642,7 +4266,7 @@
       "profile": "desktop",
       "push_constant_bytes": 40,
       "rel_source": "backbone/rope_and_kv_cache.comp",
-      "sha256": "f79ec13f3e1bca36038da6b24a8cacbf407b67c07b443ccb1219dae1c2413fb1",
+      "sha256": "6629f40ecd7bf685d820e73a36d848eb705bde13324489d2c07365b3f4878c06",
       "shared_memory_bytes": 0,
       "spv": "rope_gptneox_interleaved_qkv_cache_full.spv",
       "spv_bytes": 100104,
@@ -3658,7 +4282,7 @@
       "profile": "core13",
       "push_constant_bytes": 44,
       "rel_source": "backbone/rope_and_kv_cache.comp",
-      "sha256": "ab17de91af0e4e664975890ac631295578145fd528c3b3adc0c8a386c30f7776",
+      "sha256": "bda815ec51824dc599298088dd22c1b60174dfb312805ac85fe9111e25fabf25",
       "shared_memory_bytes": 0,
       "spv": "rope_split_qkv_cache_core13.spv",
       "spv_bytes": 118684,
@@ -3674,7 +4298,7 @@
       "profile": "desktop",
       "push_constant_bytes": 44,
       "rel_source": "backbone/rope_and_kv_cache.comp",
-      "sha256": "8100efeb327d7cbf9efa0ed07af4e721fab2f392ceb002be62a1edcd651898e1",
+      "sha256": "72f50118b64573beb69229824b1005fe4c9c57033b72d41715ea6c7043eb2dfe",
       "shared_memory_bytes": 0,
       "spv": "rope_split_qkv_cache_full.spv",
       "spv_bytes": 105616,
@@ -3690,10 +4314,10 @@
       "profile": "core13",
       "push_constant_bytes": 40,
       "rel_source": "epilogue/splitk_integer_epilogue.comp",
-      "sha256": "0a8f6c9f9f5c8738bf24892adbf6cf45affbb038e834d6d68458addd516846d6",
+      "sha256": "cae8adf835f168ce06e602286127233d018652a9009b83a297bdbfcef6a5f577",
       "shared_memory_bytes": 0,
       "spv": "splitk_reduce_sticky_i64_core13.spv",
-      "spv_bytes": 82056,
+      "spv_bytes": 69296,
       "storage_profile": "core13"
     },
     "splitk_reduce_sticky_i64_full": {
@@ -3706,10 +4330,10 @@
       "profile": "desktop",
       "push_constant_bytes": 40,
       "rel_source": "epilogue/splitk_integer_epilogue.comp",
-      "sha256": "bae2f500d0a1576e32030037a17ee131b537e9efcd5857bb8f5cead4eb7b6057",
+      "sha256": "e1b7deaa371ba313349cf893a7e7ae973011b0185907c36e3ede5d7e1cd99f64",
       "shared_memory_bytes": 0,
       "spv": "splitk_reduce_sticky_i64_full.spv",
-      "spv_bytes": 65472,
+      "spv_bytes": 56688,
       "storage_profile": "full"
     },
     "splitk_reduce_sticky_u128_core13": {
@@ -3722,7 +4346,7 @@
       "profile": "core13",
       "push_constant_bytes": 40,
       "rel_source": "epilogue/splitk_integer_epilogue.comp",
-      "sha256": "9efa44128b8851ff88330e41d15acbbf5f648adfb275a75a246261b0ac887d9f",
+      "sha256": "17a3441ebea30a184bae3a3856abd3504fbfa48f9c311dfb06b036d2af1e5aee",
       "shared_memory_bytes": 0,
       "spv": "splitk_reduce_sticky_u128_core13.spv",
       "spv_bytes": 104756,
@@ -3738,7 +4362,7 @@
       "profile": "desktop",
       "push_constant_bytes": 40,
       "rel_source": "epilogue/splitk_integer_epilogue.comp",
-      "sha256": "4de239f0973cccd249a67316d1e6a4278f0830b6ad691c51ec300d22a21de041",
+      "sha256": "e3ee85ac94a903707a732f72e8c519e72b5c3400e37f47f9fa6e54c941ef5a6f",
       "shared_memory_bytes": 0,
       "spv": "splitk_reduce_sticky_u128_full.spv",
       "spv_bytes": 74764,
@@ -3754,7 +4378,7 @@
       "profile": "core13",
       "push_constant_bytes": 16,
       "rel_source": "gemm/stage_tile_to_linear.comp",
-      "sha256": "9034e430193d03a807e506ea7cd144c1f07894a7eac9cb0c2d7ebeb08c1aaa13",
+      "sha256": "760147b33967bf84345bb58d35f84b2bf0d603b4850108d506d0cde9564a3c0d",
       "shared_memory_bytes": 0,
       "spv": "stage_tile_to_linear_core13.spv",
       "spv_bytes": 7864,
@@ -3770,7 +4394,7 @@
       "profile": "desktop",
       "push_constant_bytes": 16,
       "rel_source": "gemm/stage_tile_to_linear.comp",
-      "sha256": "dc2463944fc97c1f2afa6b731143f0d1795600559dcb5ec81e5abfeca872cecf",
+      "sha256": "137bd98673f8465c8fb169ef21840f0af3dc3be9d0cefe4f29df1200e13120a0",
       "shared_memory_bytes": 0,
       "spv": "stage_tile_to_linear_full.spv",
       "spv_bytes": 7864,

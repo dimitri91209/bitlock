@@ -26,14 +26,8 @@
 
 #include "common_types.glsl"
 
-// Upper bound on both specialized/unpinned subgroup count (LSI4_VK_SPEC_NUM_SUBGROUPS =
-// LSI4_VK_SPEC_LOCAL_SIZE_X / LSI4_VK_SPEC_SUBGROUP_SIZE for S in {8, 16, 32, 64, 128}) and
-// 32-lane virtual-wave slots (LSI4_VK_SPEC_K_SPLITS = LSI4_VK_SPEC_LOCAL_SIZE_X >> 5u);
-// evaluates to 32 at W = 256, 16 at W = 128, and 8 at W = 64 (Core Rule 16).
-const uint LSI4_VK_SPEC_SG_RED_SLOTS =
-    (LSI4_VK_SPEC_SUBGROUP_SIZE < 8u)
-        ? LSI4_VK_SPEC_NUM_SUBGROUPS
-        : (LSI4_VK_SPEC_LOCAL_SIZE_X >> 3u);
+// Uses LSI4_VK_SPEC_SG_RED_SLOTS defined in common_types.glsl (evaluates to 32 at W = 256,
+// 16 at W = 128, 8 at W = 64, and 4 at W = 32 across S in {8, 16, 32, 64, 128}; Core Rule 16).
 shared int s_sg_red_i32[LSI4_VK_SPEC_SG_RED_SLOTS];
 shared uint s_sg_red_u32[LSI4_VK_SPEC_SG_RED_SLOTS];
 

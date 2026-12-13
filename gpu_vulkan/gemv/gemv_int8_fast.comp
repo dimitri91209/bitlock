@@ -38,7 +38,7 @@
 //       gpu_vulkan/bin/gemv_int8_swiz_tier_{b,c}_{full,core13}.spv &
 //       gpu_vulkan/bin/gemv_int8_sub7_n1_tier_{b,c}_{full,core13}.spv
 //   - Dispatched by engine/src/backends/vulkan/launchers.rs::{record_gemv_int8_fast_ex,
-//       record_gemv_int8_sub7_n1, record_gemv_bf16_int_peel} & plan_binder.rs
+//       record_gemv_int8_sub7_n1} & plan_binder.rs
 //
 // Calls:
 //   - MODE=0: gpu_vulkan/common/{storage_accessors, dot_and_coopmat_ops, packed_float_unpack,
@@ -917,9 +917,7 @@ void main() {
 
             bool has_ext_qz = ((pc.aux_flags & 4u) != 0u);
             bool need_act = tile_valid || (blk_active && has_ext_qz);
-            uint swiz_sub = (eff_sub == LSI4_GPU_TILE_SUBFMT_BF16_INT_PEEL)
-                ? LSI4_GPU_TILE_SUBFMT_T4_WMMA_IU8_DENSE
-                : eff_sub;
+            uint swiz_sub = eff_sub;
 
             // Hoist per-tile scale + pre-barrier VRAM prefetch for 1-limb swizzled formats
             // (`subfmt 1, 2, 14`) and aligned 4-byte `PER_BLK16` companion scales (`UE4M3`/`E8M0`),
@@ -938,9 +936,7 @@ void main() {
                     if (e_top == 0u) {
                         tile_sc_b = 0u;
                     } else {
-                        int exp8_bias = (eff_sub == LSI4_GPU_TILE_SUBFMT_BF16_INT_PEEL)
-                            ? 133
-                            : exp8_16_bias_for_subfmt(eff_sub, native_dt);
+                        int exp8_bias = exp8_16_bias_for_subfmt(eff_sub, native_dt);
                         tile_exp_adj = int(e_top) - exp8_bias;
                     }
                 } else if (scf_0 != LSI4_GPU_TILE_SCALE_NONE) {
@@ -1330,7 +1326,7 @@ void main() {
     }
 }
 
-#else // LSI4_VK_GEMV_INT8_MODE == 1 (Stripped 5-Binding Zero-Barrier Subfmt 7 / Subfmt 31 Plane-A N = 1 GEMV, 0 OpTypeFloat)
+#elif LSI4_VK_GEMV_INT8_MODE == 1 // Stripped 5-Binding Zero-Barrier Subfmt 7 N = 1 GEMV, 0 OpTypeFloat
 
 #include "storage_accessors.glsl"
 #include "dot_and_coopmat_ops.glsl"
@@ -1375,6 +1371,146 @@ shared uint s_act_b1[SUB7_N1_K_SPLITS][4][4];
 shared uint s_act_b0[SUB7_N1_K_SPLITS][4][4];
 shared int  s_act_meta[SUB7_N1_K_SPLITS][4][4]; // [0]=sx_base, [1]=unused, [2]=flags
 
+ActDyadicElem unpack_bf16_half_fast_n1(uint h) {
+    ActDyadicElem o = act_dyadic_zero();
+    uint s = (h >> 15u) & 1u;
+    uint e = (h >> 7u) & 0xFFu;
+    uint m = h & 0x7Fu;
+    if (e == 0xFFu) {
+        o.nonfin = 1u;
+    } else if (e != 0u) {
+        o.sign = s;
+        o.sig24 = (0x80u | m) << 16u;
+        o.exp_top = int(e) - 127;
+    } else if (m != 0u) {
+        uint lz = clz32_u32(m) - 24u;
+        o.sign = s;
+        o.sig24 = (m << lz) << 16u;
+        o.exp_top = -126 - int(lz);
+    }
+    return o;
+}
+
+void slice_sub7_n1_dyadic_pair(
+    ActDyadicElem el0,
+    ActDyadicElem el1,
+    int min_q_exp,
+    out int q0,
+    out int q1,
+    out int my_sx,
+    out uint my_fl
+) {
+    q0 = 0;
+    q1 = 0;
+    my_sx = 0;
+    my_fl = 1u;
+    bool nz0 = (el0.sig24 != 0u && el0.nonfin == 0u);
+    bool nz1 = (el1.sig24 != 0u && el1.nonfin == 0u);
+    int e0 = nz0 ? (el0.exp_top + ((el0.sig24 == 0x00FFFFFFu) ? 1 : 0)) : -100000;
+    int e1 = nz1 ? (el1.exp_top + ((el1.sig24 == 0x00FFFFFFu) ? 1 : 0)) : -100000;
+    int max_e = max(e0, e1);
+    max_e = max(max_e, subgroupShuffleXor(max_e, 1u));
+    max_e = max(max_e, subgroupShuffleXor(max_e, 2u));
+    max_e = max(max_e, subgroupShuffleXor(max_e, 4u));
+    if (max_e > -100000) {
+        int ex = max(max_e - 22, min_q_exp);
+        if (nz0) q0 = clamp(barrel_slice_sig26_rne_int(el0.sign, el0.sig24 << 2u, el0.exp_top, ex), -8388607, 8388607);
+        if (nz1) q1 = clamp(barrel_slice_sig26_rne_int(el1.sign, el1.sig24 << 2u, el1.exp_top, ex), -8388607, 8388607);
+        uint fl = ((((uint(q0) | uint(q1)) & 0xFF00u) != 0u) ? 2u : 0u)
+                | ((((uint(q0) | uint(q1)) & 0x00FFu) != 0u) ? 4u : 0u);
+        fl |= subgroupShuffleXor(fl, 1u);
+        fl |= subgroupShuffleXor(fl, 2u);
+        fl |= subgroupShuffleXor(fl, 4u);
+        my_sx = ex;
+        my_fl = fl;
+    }
+}
+
+Lsi4I64 eval_sub7_n1_quarter_dot(
+    uint g,
+    uint flg,
+    uvec2 pg,
+    uint my_b2_w,
+    uint my_b1_w,
+    uint my_b0_w,
+    uint sg_base,
+    uint half_src,
+    bool row_active
+) {
+    if ((flg & 1u) != 0u) {
+        return lsi4_i64_zero();
+    }
+    uint src0 = sg_base + g * 8u + half_src;
+    uint src1 = src0 + 2u;
+    uint ab2_0 = subgroupShuffle(my_b2_w, src0);
+    uint ab2_1 = subgroupShuffle(my_b2_w, src1);
+    uint ab1_0 = ((flg & 2u) != 0u) ? subgroupShuffle(my_b1_w, src0) : 0u;
+    uint ab1_1 = ((flg & 2u) != 0u) ? subgroupShuffle(my_b1_w, src1) : 0u;
+    uint ab0_0 = ((flg & 4u) != 0u) ? subgroupShuffle(my_b0_w, src0) : 0u;
+    uint ab0_1 = ((flg & 4u) != 0u) ? subgroupShuffle(my_b0_w, src1) : 0u;
+    if (!row_active) {
+        return lsi4_i64_zero();
+    }
+    int d_b2 = vk_dot4_ss_i32(pg.x, ab2_0, 0);
+    int d_b1 = ((flg & 2u) != 0u) ? vk_dot4_su_i32(pg.x, ab1_0, 0) : 0;
+    int d_b0 = ((flg & 4u) != 0u) ? vk_dot4_su_i32(pg.x, ab0_0, 0) : 0;
+
+    d_b2 = vk_dot4_ss_i32(pg.y, ab2_1, d_b2);
+    int ch_g = shl_i32_safe(d_b2, 8u);
+    if ((flg & 2u) != 0u) {
+        ch_g += vk_dot4_su_i32(pg.y, ab1_1, d_b1);
+    }
+    Lsi4I64 dg = lsi4_i64_shl_safe(lsi4_i64_from_i32(ch_g), 8u);
+    if ((flg & 4u) != 0u) {
+        d_b0 = vk_dot4_su_i32(pg.y, ab0_1, d_b0);
+        dg = lsi4_i64_add(dg, lsi4_i64_from_i32(d_b0));
+    }
+    return dg;
+}
+
+void merge_sub7_n1_half_pair_into_row(
+    inout StickyAccI64 row_acc,
+    inout uint row_dirty,
+    Lsi4I64 cand_h,
+    int t_exp,
+    uint half16,
+    bool row_active
+) {
+    uvec2 tdu = lsi4_i64_to_uvec2(cand_h);
+    uint td_lo = (LSI4_VK_SPEC_SUBGROUP_SIZE >= 32u) ? subgroupShuffleXor(tdu.x, 16u) : 0u;
+    uint td_hi = (LSI4_VK_SPEC_SUBGROUP_SIZE >= 32u) ? subgroupShuffleXor(tdu.y, 16u) : 0u;
+    Lsi4I64 td_tot = lsi4_i64_add(cand_h, lsi4_i64_from_uvec2(uvec2(td_lo, td_hi)));
+    if (half16 == 0u && row_active && !lsi4_i64_is_zero(td_tot)) {
+        uint td_hi_abs = lsi4_u64_hi32(lsi4_u64_abs_i64(td_tot));
+        bool fast_done = false;
+        if (lsi4_i64_is_zero(row_acc.acc) && (td_hi_abs >> 28u) == 0u) {
+            row_acc = StickyAccI64(td_tot, t_exp);
+            row_dirty = 0u;
+            fast_done = true;
+        } else if (row_dirty == 0u) {
+            uint hi_abs = lsi4_u64_hi32(lsi4_u64_abs_i64(row_acc.acc));
+            int diff = t_exp - row_acc.exp2;
+            if ((hi_abs >> 24u) == 0u && (td_hi_abs >> 12u) == 0u) {
+                if (diff >= 0 && diff <= 16) {
+                    row_acc.acc = lsi4_i64_add(row_acc.acc, lsi4_i64_shl_safe(td_tot, uint(diff)));
+                    fast_done = true;
+                } else if (diff >= -28 && diff < 0 && (hi_abs >> (28u - uint(-diff))) == 0u) {
+                    row_acc.acc = lsi4_i64_add(lsi4_i64_shl_safe(row_acc.acc, uint(-diff)), td_tot);
+                    row_acc.exp2 = t_exp;
+                    fast_done = true;
+                }
+            }
+            if (!fast_done) {
+                row_acc = sticky_acc_i64_canonicalize(row_acc);
+            }
+        }
+        if (!fast_done) {
+            row_dirty = 1u;
+            row_acc = sticky_acc_i64_merge(row_acc, StickyAccI64(td_tot, t_exp));
+        }
+    }
+}
+
 void main() {
     uint tile_m = gl_WorkGroupID.x;
     if (tile_m * 16u >= pc.M || pc.N == 0u || pc.K == 0u) {
@@ -1398,13 +1534,15 @@ void main() {
     int min_q_exp = min_subnormal_quantum_exp_for_dtype(act_dt);
 
     uint bbase = LSI4_MC_HEADER_WORDS;
-    uint subfmt = mc_plan_buf.data[bbase + LSI4_MC_BKT_SUBFMT_CFG] & 0xFFu;
-    int exp_bias = (subfmt == LSI4_GPU_TILE_SUBFMT_BF16_INT_PEEL) ? 133 : 141;
+    int exp_bias = 141;
     uint p_off = mc_plan_buf.data[bbase + LSI4_MC_BKT_PLANE_OFF];
     uint va_base_b = p_off + mc_plan_buf.data[bbase + LSI4_MC_BKT_VA_REL_OFF];
     uint sc_base_b = p_off + mc_plan_buf.data[bbase + LSI4_MC_BKT_SCALE_REL_OFF];
     uint va_base_w = va_base_b >> 2u;
     bool va_u2_aligned = ((va_base_b & 7u) == 0u);
+    bool fast_x_u2 = !direct_i8
+        && (act_dt == LSI4_GPU_DTYPE_BF16 || act_dt == LSI4_GPU_DTYPE_F16)
+        && va_u2_aligned;
 
     uint num_b64 = (pc.K + 63u) >> 6u;
     uint n_iters = (num_b64 + 7u) >> 3u;
@@ -1420,45 +1558,52 @@ void main() {
                 uint cb = iter * 8u + kw;
                 bool cb_valid = (cb < num_b64);
 
-                // 1. Issue coalesced 1,024 B/tile INT8 Plane-A weight + 16 B EXP8_16 scale loads first
-                //    so GDDR6 latency overlaps with register BFP24 activation slicing (0 K-loop barriers).
-                uint vw0_0 = 0u, vw1_0 = 0u, vw0_1 = 0u, vw1_1 = 0u;
-                uint vw0_2 = 0u, vw1_2 = 0u, vw0_3 = 0u, vw1_3 = 0u;
-                uint e_top = 0u;
-                if (cb_valid && valid_row) {
-                    uint t_idx = tile_m * num_b64 + cb;
-                    e_top = LSI4_LOAD_BYTE_UNCHECKED(planes_buf.data, sc_base_b + t_idx * 16u + id16);
-                    uint tile_va_w = va_base_w + t_idx * 256u;
-                    if (va_u2_aligned) {
-                        uint u2b = (tile_va_w >> 1u) + lane32;
-                        uvec2 p0 = planes_u2_buf.data[u2b + 0u];
-                        uvec2 p1 = planes_u2_buf.data[u2b + 32u];
-                        uvec2 p2 = planes_u2_buf.data[u2b + 64u];
-                        uvec2 p3 = planes_u2_buf.data[u2b + 96u];
-                        vw0_0 = p0.x; vw1_0 = p0.y;
-                        vw0_1 = p1.x; vw1_1 = p1.y;
-                        vw0_2 = p2.x; vw1_2 = p2.y;
-                        vw0_3 = p3.x; vw1_3 = p3.y;
-                    } else {
-                        uint wb = tile_va_w + lane32 * 2u;
-                        vw0_0 = planes_buf.data[wb +   0u]; vw1_0 = planes_buf.data[wb +   1u];
-                        vw0_1 = planes_buf.data[wb +  64u]; vw1_1 = planes_buf.data[wb +  65u];
-                        vw0_2 = planes_buf.data[wb + 128u]; vw1_2 = planes_buf.data[wb + 129u];
-                        vw0_3 = planes_buf.data[wb + 192u]; vw1_3 = planes_buf.data[wb + 193u];
-                    }
-                }
-
-                // 2. Register-only 4 x 16-column BFP24 activation slicing across the 32 lanes of `kw`.
-                uint sub8 = lane32 & 7u;
                 uint c0 = cb * 64u + lane32 * 2u;
+                uvec2 raw0 = uvec2(0u), raw1 = uvec2(0u), raw2 = uvec2(0u), raw3 = uvec2(0u);
+                uint sc_raw_w = 0u;
                 int q0 = 0;
                 int q1 = 0;
                 int my_sx = 0;
                 uint my_fl = 1u;
+                bool use_fast_x = cb_valid && fast_x_u2 && (cb * 64u + 64u <= pc.K);
+                uint x0_16 = 0u;
+                uint x1_16 = 0u;
+
                 if (cb_valid) {
+                    // 1. Unified 6-load FIFO burst (`xp_early` oldest -> `sc_raw_w` -> `raw0..raw3` newest),
+                    //    pinned before `subgroupBarrier()` so `ACO` emits `s_wait_loadcnt 0x5` on L1-resident
+                    //    `xp_early` and `0x4 -> 0x3 -> 0x2 -> 0x1 -> 0x0` across `sc_raw_w` and `g = 0..3`!
+                    uint xp_early = use_fast_x ? x_buf.data[c0 >> 1u] : 0u;
+                    uint t_idx = tile_m * num_b64 + cb;
+                    sc_raw_w = planes_buf.data[(sc_base_b >> 2u) + t_idx * 4u + (id16 >> 2u)];
+                    uint tile_va_w = va_base_w + t_idx * 256u;
+                    if (va_u2_aligned) {
+                        uint u2b = (tile_va_w >> 1u) + lane32;
+                        raw0 = planes_u2_buf.data[u2b +  0u];
+                        raw1 = planes_u2_buf.data[u2b + 32u];
+                        raw2 = planes_u2_buf.data[u2b + 64u];
+                        raw3 = planes_u2_buf.data[u2b + 96u];
+                    } else {
+                        uint wb = tile_va_w + lane32 * 2u;
+                        raw0 = uvec2(planes_buf.data[wb +   0u], planes_buf.data[wb +   1u]);
+                        raw1 = uvec2(planes_buf.data[wb +  64u], planes_buf.data[wb +  65u]);
+                        raw2 = uvec2(planes_buf.data[wb + 128u], planes_buf.data[wb + 129u]);
+                        raw3 = uvec2(planes_buf.data[wb + 192u], planes_buf.data[wb + 193u]);
+                    }
+                    subgroupBarrier();
+                    x0_16 = xp_early & 0xFFFFu;
+                    x1_16 = xp_early >> 16u;
+
                     if (direct_i8) {
-                        int v0 = (c0 < pc.K) ? LSI4_LOAD_DISCRETE_I8(x_buf.data, c0, act_dt) : 0;
-                        int v1 = (c0 + 1u < pc.K) ? LSI4_LOAD_DISCRETE_I8(x_buf.data, c0 + 1u, act_dt) : 0;
+                        int v0 = 0;
+                        int v1 = 0;
+                        [[dont_unroll]] for (uint ei = 0u; ei < 2u; ++ei) {
+                            uint col_e = c0 + ei;
+                            if (col_e < pc.K) {
+                                int ve = LSI4_LOAD_DISCRETE_I8(x_buf.data, col_e, act_dt);
+                                if (ei == 0u) v0 = ve; else v1 = ve;
+                            }
+                        }
                         uint any_nz = ((v0 | v1) != 0) ? 1u : 0u;
                         any_nz |= subgroupShuffleXor(any_nz, 1u);
                         any_nz |= subgroupShuffleXor(any_nz, 2u);
@@ -1470,10 +1615,12 @@ void main() {
                     } else {
                         ActDyadicElem el0 = act_dyadic_zero();
                         ActDyadicElem el1 = act_dyadic_zero();
-                        if ((act_dt == LSI4_GPU_DTYPE_BF16 || act_dt == LSI4_GPU_DTYPE_F16) && (cb * 64u + 64u <= pc.K)) {
-                            uint xp = x_buf.data[c0 >> 1u];
-                            el0 = unpack_word_to_dyadic_int(xp, 0u, act_dt);
-                            el1 = unpack_word_to_dyadic_int(xp, 1u, act_dt);
+                        if (use_fast_x && act_dt == LSI4_GPU_DTYPE_BF16) {
+                            el0 = unpack_bf16_half_fast_n1(x0_16);
+                            el1 = unpack_bf16_half_fast_n1(x1_16);
+                        } else if (use_fast_x) {
+                            el0 = unpack_word_to_dyadic_int(x0_16, 0u, LSI4_GPU_DTYPE_F16);
+                            el1 = unpack_word_to_dyadic_int(x1_16, 0u, LSI4_GPU_DTYPE_F16);
                         } else {
                             [[dont_unroll]] for (uint ei = 0u; ei < 2u; ++ei) {
                                 uint col_e = c0 + ei;
@@ -1483,26 +1630,7 @@ void main() {
                                 }
                             }
                         }
-                        bool nz0 = (el0.sig24 != 0u && el0.nonfin == 0u);
-                        bool nz1 = (el1.sig24 != 0u && el1.nonfin == 0u);
-                        int e0 = nz0 ? (el0.exp_top + ((el0.sig24 == 0x00FFFFFFu) ? 1 : 0)) : -100000;
-                        int e1 = nz1 ? (el1.exp_top + ((el1.sig24 == 0x00FFFFFFu) ? 1 : 0)) : -100000;
-                        int max_e = max(e0, e1);
-                        max_e = max(max_e, subgroupShuffleXor(max_e, 1u));
-                        max_e = max(max_e, subgroupShuffleXor(max_e, 2u));
-                        max_e = max(max_e, subgroupShuffleXor(max_e, 4u));
-                        if (max_e > -100000) {
-                            int ex = max(max_e - 22, min_q_exp);
-                            if (nz0) q0 = clamp(barrel_slice_sig26_rne_int(el0.sign, el0.sig24 << 2u, el0.exp_top, ex), -8388607, 8388607);
-                            if (nz1) q1 = clamp(barrel_slice_sig26_rne_int(el1.sign, el1.sig24 << 2u, el1.exp_top, ex), -8388607, 8388607);
-                            uint fl = ((((uint(q0) | uint(q1)) & 0xFF00u) != 0u) ? 2u : 0u)
-                                    | ((((uint(q0) | uint(q1)) & 0x00FFu) != 0u) ? 4u : 0u);
-                            fl |= subgroupShuffleXor(fl, 1u);
-                            fl |= subgroupShuffleXor(fl, 2u);
-                            fl |= subgroupShuffleXor(fl, 4u);
-                            my_sx = ex;
-                            my_fl = fl;
-                        }
+                        slice_sub7_n1_dyadic_pair(el0, el1, min_q_exp, q0, q1, my_sx, my_fl);
                     }
                 }
 
@@ -1532,77 +1660,28 @@ void main() {
                         if ((fl3 & 1u) == 0u) { s_emin = min(s_emin, sx3); s_emax = max(s_emax, sx3); }
                         bool fast_tile = ((s_emax - s_emin) <= 24);
 
-                        Lsi4I64 tile_d64 = lsi4_i64_zero();
                         uint half_src = half16 * 4u;
+                        uint e_top = (sc_raw_w >> ((id16 & 3u) << 3u)) & 0xFFu;
                         bool row_active = valid_row && (e_top != 0u);
-                        [[dont_unroll]] for (uint g = 0u; g < 4u; ++g) {
-                            uint flg = (g == 0u) ? fl0 : ((g == 1u) ? fl1 : ((g == 2u) ? fl2 : fl3));
-                            int sxg = (g == 0u) ? sx0 : ((g == 1u) ? sx1 : ((g == 2u) ? sx2 : sx3));
-                            Lsi4I64 dg = lsi4_i64_zero();
-                            if ((flg & 1u) == 0u) {
-                                uint src0 = sg_base + g * 8u + half_src;
-                                uint src1 = src0 + 2u;
-                                uint ab2_0 = subgroupShuffle(my_b2_w, src0);
-                                uint ab2_1 = subgroupShuffle(my_b2_w, src1);
-                                uint ab1_0 = ((flg & 2u) != 0u) ? subgroupShuffle(my_b1_w, src0) : 0u;
-                                uint ab1_1 = ((flg & 2u) != 0u) ? subgroupShuffle(my_b1_w, src1) : 0u;
-                                uint ab0_0 = ((flg & 4u) != 0u) ? subgroupShuffle(my_b0_w, src0) : 0u;
-                                uint ab0_1 = ((flg & 4u) != 0u) ? subgroupShuffle(my_b0_w, src1) : 0u;
+                        Lsi4I64 dg0 = eval_sub7_n1_quarter_dot(0u, fl0, raw0, my_b2_w, my_b1_w, my_b0_w, sg_base, half_src, row_active);
+                        Lsi4I64 dg1 = eval_sub7_n1_quarter_dot(1u, fl1, raw1, my_b2_w, my_b1_w, my_b0_w, sg_base, half_src, row_active);
+                        Lsi4I64 dg2 = eval_sub7_n1_quarter_dot(2u, fl2, raw2, my_b2_w, my_b1_w, my_b0_w, sg_base, half_src, row_active);
+                        Lsi4I64 dg3 = eval_sub7_n1_quarter_dot(3u, fl3, raw3, my_b2_w, my_b1_w, my_b0_w, sg_base, half_src, row_active);
 
-                                if (row_active) {
-                                    uint vw0 = (g == 0u) ? vw0_0 : ((g == 1u) ? vw0_1 : ((g == 2u) ? vw0_2 : vw0_3));
-                                    uint vw1 = (g == 0u) ? vw1_0 : ((g == 1u) ? vw1_1 : ((g == 2u) ? vw1_2 : vw1_3));
-                                    int d_b2 = vk_dot4_ss_i32(vw1, ab2_1, vk_dot4_ss_i32(vw0, ab2_0, 0));
-                                    int ch_g = shl_i32_safe(d_b2, 8u);
-                                    if ((flg & 2u) != 0u) {
-                                        ch_g += vk_dot4_su_i32(vw1, ab1_1, vk_dot4_su_i32(vw0, ab1_0, 0));
-                                    }
-                                    dg = lsi4_i64_shl_safe(lsi4_i64_from_i32(ch_g), 8u);
-                                    if ((flg & 4u) != 0u) {
-                                        int d_b0 = vk_dot4_su_i32(vw1, ab0_1, vk_dot4_su_i32(vw0, ab0_0, 0));
-                                        dg = lsi4_i64_add(dg, lsi4_i64_from_i32(d_b0));
-                                    }
-                                }
-                                if (fast_tile) {
-                                    tile_d64 = lsi4_i64_add(tile_d64, lsi4_i64_shl_safe(dg, uint(sxg - s_emin)));
-                                }
-                            }
-                            if (fast_tile ? (g == 3u) : ((flg & 1u) == 0u)) {
-                                Lsi4I64 cand_h = fast_tile ? tile_d64 : dg;
-                                int t_exp = (fast_tile ? s_emin : sxg) + int(e_top) - exp_bias;
-                                uvec2 tdu = lsi4_i64_to_uvec2(cand_h);
-                                uint td_lo = subgroupShuffleXor(tdu.x, 16u);
-                                uint td_hi = subgroupShuffleXor(tdu.y, 16u);
-                                Lsi4I64 td_tot = lsi4_i64_add(cand_h, lsi4_i64_from_uvec2(uvec2(td_lo, td_hi)));
-                                if (half16 == 0u && row_active && !lsi4_i64_is_zero(td_tot)) {
-                                    uint td_hi_abs = lsi4_u64_hi32(lsi4_u64_abs_i64(td_tot));
-                                    bool fast_done = false;
-                                    if (lsi4_i64_is_zero(row_acc.acc) && (td_hi_abs >> 28u) == 0u) {
-                                        row_acc = StickyAccI64(td_tot, t_exp);
-                                        row_dirty = 0u;
-                                        fast_done = true;
-                                    } else if (row_dirty == 0u) {
-                                        uint hi_abs = lsi4_u64_hi32(lsi4_u64_abs_i64(row_acc.acc));
-                                        int diff = t_exp - row_acc.exp2;
-                                        if ((hi_abs >> 24u) == 0u && (td_hi_abs >> 12u) == 0u) {
-                                            if (diff >= 0 && diff <= 16) {
-                                                row_acc.acc = lsi4_i64_add(row_acc.acc, lsi4_i64_shl_safe(td_tot, uint(diff)));
-                                                fast_done = true;
-                                            } else if (diff >= -28 && diff < 0 && (hi_abs >> (28u - uint(-diff))) == 0u) {
-                                                row_acc.acc = lsi4_i64_add(lsi4_i64_shl_safe(row_acc.acc, uint(-diff)), td_tot);
-                                                row_acc.exp2 = t_exp;
-                                                fast_done = true;
-                                            }
-                                        }
-                                        if (!fast_done) {
-                                            row_acc = sticky_acc_i64_canonicalize(row_acc);
-                                        }
-                                    }
-                                    if (!fast_done) {
-                                        row_dirty = 1u;
-                                        row_acc = sticky_acc_i64_merge(row_acc, StickyAccI64(td_tot, t_exp));
-                                    }
-                                }
+                        if (fast_tile) {
+                            Lsi4I64 tile_d64 = ((fl0 & 1u) == 0u) ? lsi4_i64_shl_safe(dg0, uint(sx0 - s_emin)) : lsi4_i64_zero();
+                            if ((fl1 & 1u) == 0u) tile_d64 = lsi4_i64_add(tile_d64, lsi4_i64_shl_safe(dg1, uint(sx1 - s_emin)));
+                            if ((fl2 & 1u) == 0u) tile_d64 = lsi4_i64_add(tile_d64, lsi4_i64_shl_safe(dg2, uint(sx2 - s_emin)));
+                            if ((fl3 & 1u) == 0u) tile_d64 = lsi4_i64_add(tile_d64, lsi4_i64_shl_safe(dg3, uint(sx3 - s_emin)));
+                            dg0 = tile_d64;
+                        }
+                        uint n_merges = fast_tile ? 1u : 4u;
+                        [[dont_unroll]] for (uint m = 0u; m < n_merges; ++m) {
+                            uint flm = fast_tile ? 0u : ((m < 2u) ? ((m == 0u) ? fl0 : fl1) : ((m == 2u) ? fl2 : fl3));
+                            if ((flm & 1u) == 0u) {
+                                int sxm = fast_tile ? s_emin : ((m < 2u) ? ((m == 0u) ? sx0 : sx1) : ((m == 2u) ? sx2 : sx3));
+                                Lsi4I64 dgm = (m < 2u) ? ((m == 0u) ? dg0 : dg1) : ((m == 2u) ? dg2 : dg3);
+                                merge_sub7_n1_half_pair_into_row(row_acc, row_dirty, dgm, sxm + int(e_top) - exp_bias, half16, row_active);
                             }
                         }
                     }
@@ -1711,19 +1790,18 @@ void main() {
                         [[dont_unroll]] for (uint g = 0u; g < 4u; ++g) {
                             int mfl = s_act_meta[kw_base][g][2];
                             if ((mfl & 1) != 0) continue;
-                            uint vw0 = planes_buf.data[wb + g * 64u + 0u];
-                            uint vw1 = planes_buf.data[wb + g * 64u + 1u];
-                            int d_b2 = vk_dot4_ss_i32(vw1, s_act_b2[kw_base][g][half16 * 2u + 1u],
-                                       vk_dot4_ss_i32(vw0, s_act_b2[kw_base][g][half16 * 2u + 0u], 0));
+                            uvec2 pg_cur = uvec2(planes_buf.data[wb + g * 64u + 0u], planes_buf.data[wb + g * 64u + 1u]);
+                            int d_b2 = vk_dot4_ss_i32(pg_cur.y, s_act_b2[kw_base][g][half16 * 2u + 1u],
+                                       vk_dot4_ss_i32(pg_cur.x, s_act_b2[kw_base][g][half16 * 2u + 0u], 0));
                             int ch_g = shl_i32_safe(d_b2, 8u);
                             if ((mfl & 2) != 0) {
-                                ch_g += vk_dot4_su_i32(vw1, s_act_b1[kw_base][g][half16 * 2u + 1u],
-                                        vk_dot4_su_i32(vw0, s_act_b1[kw_base][g][half16 * 2u + 0u], 0));
+                                ch_g += vk_dot4_su_i32(pg_cur.y, s_act_b1[kw_base][g][half16 * 2u + 1u],
+                                        vk_dot4_su_i32(pg_cur.x, s_act_b1[kw_base][g][half16 * 2u + 0u], 0));
                             }
                             Lsi4I64 dg = lsi4_i64_shl_safe(lsi4_i64_from_i32(ch_g), 8u);
                             if ((mfl & 4) != 0) {
-                                int d_b0 = vk_dot4_su_i32(vw1, s_act_b0[kw_base][g][half16 * 2u + 1u],
-                                           vk_dot4_su_i32(vw0, s_act_b0[kw_base][g][half16 * 2u + 0u], 0));
+                                int d_b0 = vk_dot4_su_i32(pg_cur.y, s_act_b0[kw_base][g][half16 * 2u + 1u],
+                                           vk_dot4_su_i32(pg_cur.x, s_act_b0[kw_base][g][half16 * 2u + 0u], 0));
                                 dg = lsi4_i64_add(dg, lsi4_i64_from_i32(d_b0));
                             }
                             if (!lsi4_i64_is_zero(dg)) {

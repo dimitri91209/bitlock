@@ -57,6 +57,7 @@ import sys
 sys.dont_write_bytecode = True
 
 import argparse
+import concurrent.futures
 import dataclasses
 import hashlib
 import json
@@ -83,9 +84,9 @@ MAX_CORE13_LOCAL_SIZE = 128
 
 # Worst-case specialization constant overrides evaluated across OpSpecConstant / OpSpecConstantOp
 # DAGs so dynamic shared-memory arrays report their exact upper-bound byte footprint (Core Rule 16):
-#   SpecId 0..2 -> 16 (CM_M, CM_N, CM_K)
-#   SpecId 3    -> 32 (LSI4_VK_SPEC_SUBGROUP_SIZE)
-#   SpecId 5    -> 256 (LSI4_VK_SPEC_LOCAL_SIZE_X)
+#   SpecId 0..2 -> (CM_M, CM_N, CM_K)
+#   SpecId 3    -> LSI4_VK_SPEC_SUBGROUP_SIZE
+#   SpecId 5    -> LSI4_VK_SPEC_LOCAL_SIZE_X
 WORST_CASE_SPEC_CONSTANTS: Dict[int, int] = {
     0: 16,
     1: 16,
@@ -93,6 +94,26 @@ WORST_CASE_SPEC_CONSTANTS: Dict[int, int] = {
     3: 32,
     5: 256,
 }
+
+# Multi-profile worst-case matrices (eliminating S10-F1 SG=8/SG=16 blind spots):
+WORST_CASE_NONCOOP_SPEC_PROFILES: Tuple[Dict[int, int], ...] = (
+    {0: 16, 1: 16, 2: 16, 3: 32, 5: 256},
+    {0: 8, 1: 16, 2: 16, 3: 16, 5: 256},
+    {0: 16, 1: 16, 2: 16, 3: 8, 5: 256},
+)
+
+WORST_CASE_D2P_COOP_SPEC_PROFILES: Tuple[Dict[int, int], ...] = (
+    {0: 16, 1: 16, 2: 16, 3: 32, 5: 256},
+    {0: 16, 1: 16, 2: 32, 3: 32, 5: 256},
+    {0: 8, 1: 16, 2: 32, 3: 16, 5: 256},
+    {0: 8, 1: 16, 2: 16, 3: 16, 5: 256},
+    {0: 8, 1: 8, 2: 32, 3: 16, 5: 256},
+)
+
+WORST_CASE_LEGACY_COOP_SPEC_PROFILES: Tuple[Dict[int, int], ...] = (
+    {0: 16, 1: 16, 2: 16, 3: 32, 5: 256},
+    {0: 16, 1: 16, 2: 32, 3: 32, 5: 256},
+)
 
 PP_LOCAL_SIZE_BRANCH_RE = re.compile(
     r"^\s*#\s*(?:if|ifdef|ifndef|elif)[^\n]*LSI4_VK_LOCAL_SIZE_X",
@@ -165,20 +186,44 @@ SQRT_ALLOWED_SHADERS = frozenset(
     }
 )
 
+# Universal Pure-Integer BF16 U-D2P-BF16(4) 13-Shader Blueprint (0 OpTypeFloat, 0 runtime int div,
+# <= 16,384 B shared memory across all valid Lean profiles including SG=8/16/32 & 5 HW CoopMat shapes)
+D2P_BF16_SHADERS = frozenset(
+    {
+        "d2p_act_slice.comp",
+        "d2p_act_norm_finalize.comp",
+        "gemv_d2p_bf16_sdot.comp",
+        "gemv_d2p_bf16_fused.comp",
+        "gemv_d2p_bf16_fused_moe.comp",
+        "gemm_d2p_bf16_sint8_coop.comp",
+        "gemm_d2p_bf16_sint8_coop_moe.comp",
+        "epilogue_d2p_csr_rne.comp",
+        "d2p_cold_uvec2.comp",
+        "d2p_cold_moe_uvec2.comp",
+        "embed_dequant_d2p_bf16.comp",
+        "funnel_d2p_pass1_draft.comp",
+        "funnel_d2p_pass2a_max_lb.comp",
+        "funnel_d2p_pass2b_filter_indirect.comp",
+        "gemv_gemm_bf16_passthrough_int.comp",
+        "conv_nd_im2col_gather.comp",
+        "moe_topk_route_combine.comp",
+    }
+)
+
 # Pure-integer shaders required to emit 0 OpTypeFloat and 0 float ops
 ZERO_FLOAT_SHADERS = frozenset(
     {
         "funnel_pass3_exact.comp",
-        "bf16_int_peel_act_slice.comp",
-        "gemv_bf16_int_peel_dense.comp",
-        "gemm_bf16_int_peel_dense_coop.comp",
         "gemv_passthrough_int.comp",
         "conv3d_im2col_b16.comp",
         "conv3d_im2col_b32.comp",
         "conv_nhwc_to_nchw_b16.comp",
         "conv_nhwc_to_nchw_b32.comp",
+        *D2P_BF16_SHADERS,
     }
 )
+
+FORBIDDEN_RUNTIME_INT_DIV_RE = re.compile(r"\bOp(?:UDiv|UMod|SDiv|SRem|SMod)\b")
 
 # Construct local filesystem path leak regexes without embedding literal host paths in source
 _FORBIDDEN_PATH_TOKENS = (
@@ -244,16 +289,6 @@ SHADER_VARIANTS: Dict[
         ("gemv_bf16_tapered10_n1", ("LSI4_VK_GEMV_BF16_MODE=8",), False, False, None),
         ("gemv_bf16_sub30_exact_n1", ("LSI4_VK_GEMV_BF16_MODE=9",), False, False, None),
         ("gemv_bf16_sub30_exact_n5", ("LSI4_VK_GEMV_BF16_MODE=10",), False, False, None),
-    ),
-    "bf16_int_peel_act_slice.comp": (
-        ("bf16_int_peel_act_slice", (), True, False, None),
-    ),
-    "gemv_bf16_int_peel_dense.comp": (
-        ("gemv_bf16_int_peel_dense_tier_b", ("LSI4_VK_USE_INT_DOT=1",), True, False, None),
-        ("gemv_bf16_int_peel_dense_tier_c", ("LSI4_VK_USE_INT_DOT=0",), True, False, None),
-    ),
-    "gemm_bf16_int_peel_dense_coop.comp": (
-        ("gemm_bf16_int_peel_dense_tier_a", ("LSI4_VK_USE_COOPMAT_INT8=1", "LSI4_VK_USE_INT_DOT=1"), True, False, ("desktop",)),
     ),
     "gemv_passthrough_int.comp": (
         ("gemv_passthrough_native", (), True, False, None),
@@ -432,11 +467,71 @@ SHADER_VARIANTS: Dict[
         ("elem_residual_and_fusion", ("LSI4_VK_ELEM_MODE=2",), False, False, None),
         ("moe_topk_router_and_argmax", ("LSI4_VK_ELEM_MODE=3",), False, False, None),
     ),
+    # Universal Pure-Integer BF16 U-D2P-BF16(4) 13-Shader Blueprint (UniversalVulkanRuntimeComplexity.lean)
+    "d2p_act_slice.comp": (
+        ("activation_d2p_bf16_slice", (), True, False, None),
+    ),
+    "d2p_act_norm_finalize.comp": (
+        ("activation_d2p_bf16_norm_finalize", (), True, False, None),
+    ),
+    "gemv_d2p_bf16_sdot.comp": (
+        ("gemv_bf16_int_peel_d2p_sdot_tier_b", ("LSI4_VK_USE_INT_DOT=1",), True, False, None),
+        ("gemv_bf16_int_peel_d2p_sdot_tier_c", ("LSI4_VK_USE_INT_DOT=0",), True, False, None),
+    ),
+    "gemv_d2p_bf16_fused.comp": (
+        ("gemv_bf16_int_peel_d2p_fused_tier_b", ("LSI4_VK_USE_INT_DOT=1",), True, False, None),
+        ("gemv_bf16_int_peel_d2p_fused_tier_c", ("LSI4_VK_USE_INT_DOT=0",), True, False, None),
+    ),
+    "gemv_d2p_bf16_fused_moe.comp": (
+        ("gemv_bf16_int_peel_d2p_fused_moe_tier_b", ("LSI4_VK_USE_INT_DOT=1",), True, False, None),
+        ("gemv_bf16_int_peel_d2p_fused_moe_tier_c", ("LSI4_VK_USE_INT_DOT=0",), True, False, None),
+    ),
+    "gemm_d2p_bf16_sint8_coop.comp": (
+        ("gemm_bf16_int_peel_dense_d2p_coop", ("LSI4_VK_USE_INT_DOT=1",), True, False, ("desktop",)),
+    ),
+    "gemm_d2p_bf16_sint8_coop_moe.comp": (
+        ("gemm_bf16_int_peel_dense_d2p_moe_coop", ("LSI4_VK_USE_INT_DOT=1",), True, False, ("desktop",)),
+    ),
+    "epilogue_d2p_csr_rne.comp": (
+        ("bf16_int_peel_d2p_epilogue_csr_rne", (), True, False, None),
+    ),
+    "d2p_cold_uvec2.comp": (
+        ("bf16_int_peel_d2p_cold_uvec2", (), True, False, None),
+    ),
+    "d2p_cold_moe_uvec2.comp": (
+        ("bf16_int_peel_d2p_cold_moe_uvec2", (), True, False, None),
+    ),
+    "embed_dequant_d2p_bf16.comp": (
+        ("embed_gather_d2p_bf16", ("LSI4_VK_D2P_EMBED_MODE=0",), True, False, None),
+        ("dequant_d2p_bf16_verify", ("LSI4_VK_D2P_EMBED_MODE=1",), True, False, None),
+    ),
+    "funnel_d2p_pass1_draft.comp": (
+        ("funnel_pass3_d2p_draft_tier_b", ("LSI4_VK_D2P_DRAFT_COOP=0", "LSI4_VK_USE_INT_DOT=1"), True, False, None),
+        ("funnel_pass3_d2p_draft_tier_c", ("LSI4_VK_D2P_DRAFT_COOP=0", "LSI4_VK_USE_INT_DOT=0"), True, False, None),
+        ("funnel_pass3_d2p_draft_coop", ("LSI4_VK_D2P_DRAFT_COOP=1", "LSI4_VK_USE_INT_DOT=1"), True, False, ("desktop",)),
+    ),
+    "funnel_d2p_pass2a_max_lb.comp": (
+        ("funnel_pass3_d2p_pass2a_max_lb", (), True, False, None),
+    ),
+    "funnel_d2p_pass2b_filter_indirect.comp": (
+        ("funnel_pass3_d2p_pass2b_filter", (), True, False, None),
+    ),
+    "gemv_gemm_bf16_passthrough_int.comp": (
+        ("gemv_passthrough_native_d2p_tier_b", ("LSI4_VK_D2P_PT_COOP=0", "LSI4_VK_USE_INT_DOT=1"), True, False, None),
+        ("gemv_passthrough_native_d2p_tier_c", ("LSI4_VK_D2P_PT_COOP=0", "LSI4_VK_USE_INT_DOT=0"), True, False, None),
+        ("gemv_passthrough_native_d2p_coop", ("LSI4_VK_D2P_PT_COOP=1", "LSI4_VK_USE_INT_DOT=1"), True, False, ("desktop",)),
+    ),
+    "conv_nd_im2col_gather.comp": (
+        ("conv3d_nd_im2col_gather_d2p", (), True, False, None),
+    ),
+    "moe_topk_route_combine.comp": (
+        ("moe_strict_down_d2p_topk_combine", (), True, False, None),
+    ),
 }
 
 PROFILE_COMPILE_DEFINES: Dict[str, Tuple[str, ...]] = {
-    "desktop": ("LSI4_VK_USE_INT64=1", "LSI4_VK_USE_BDA=1"),
-    "core13": ("LSI4_VK_USE_INT64=0", "LSI4_VK_USE_BDA=0"),
+    "desktop": ("LSI4_VK_PROFILE_FULL=1", "LSI4_VK_USE_INT64=1", "LSI4_VK_USE_BDA=1"),
+    "core13": ("LSI4_VK_PROFILE_FULL=0", "LSI4_VK_USE_INT64=0", "LSI4_VK_USE_BDA=0"),
 }
 
 PROFILE_SUFFIX: Dict[str, str] = {
@@ -486,6 +581,8 @@ class ShaderAuditPolicy:
     forbid_fma: bool = True
     allow_backbone_transcendentals: bool = False
     enforce_spec_local_size: bool = True
+    forbid_runtime_int_div: bool = False
+    is_d2p_shader: bool = False
 
 
 def _find_tool(env_key: str, default_name: str) -> str:
@@ -608,7 +705,9 @@ def infer_shader_policy(rel_path: str, included_headers: Set[str], profile: str 
     base = os.path.basename(norm_rel)
     is_conv = norm_rel.startswith("conv/") or "/conv/" in norm_rel
     is_backbone = norm_rel.startswith("backbone/") or "/backbone/" in norm_rel
+    is_d2p = base in D2P_BF16_SHADERS
     forbid_all_floats = is_conv or (base in ZERO_FLOAT_SHADERS)
+    forbid_runtime_int_div = is_conv or is_d2p
     require_no_contraction = (base in NO_CONTRACTION_SHADERS) or (
         "ieee754_chunk_epilogue.glsl" in included_headers
     )
@@ -625,6 +724,8 @@ def infer_shader_policy(rel_path: str, included_headers: Set[str], profile: str 
         allow_tier_a_32k_shared=False,
         forbid_fma=True,
         allow_backbone_transcendentals=is_backbone,
+        forbid_runtime_int_div=forbid_runtime_int_div,
+        is_d2p_shader=is_d2p,
     )
 
 
@@ -740,6 +841,8 @@ class SpirvDisasmAnalyzer:
         self.types: Dict[str, Tuple[str, List[str]]] = {}
         self.constants: Dict[str, int] = {}
         self.worst_case_constants: Dict[str, int] = {}
+        self._const_insts: List[Tuple[str, str, str, List[str]]] = []
+        self.has_coopmat_cap: bool = "OpCapability CooperativeMatrixKHR" in disasm
         self.decorations: Dict[str, List[Tuple[str, List[str]]]] = {}
         self.member_decorations: Dict[Tuple[str, int], Dict[str, List[str]]] = {}
         self.variables: Dict[str, Tuple[str, str]] = {}  # id -> (ptr_type_id, storage_class)
@@ -1013,6 +1116,7 @@ class SpirvDisasmAnalyzer:
                 self.variables[m_var.group(1)] = (m_var.group(2), m_var.group(3))
                 continue
 
+        self._const_insts = const_insts
         self.constants, _ = self._evaluate_constant_table(const_insts, {})
         self.worst_case_constants, _ = self._evaluate_constant_table(
             const_insts, WORST_CASE_SPEC_CONSTANTS
@@ -1118,19 +1222,37 @@ class SpirvDisasmAnalyzer:
                 total += sz
         return total
 
-    def shared_memory_bytes(self) -> int:
-        total = 0
-        for _vid, (ptr_ty, sclass) in self.variables.items():
-            if sclass != "Workgroup":
-                continue
-            if ptr_ty in self.types and self.types[ptr_ty][0] == "OpTypePointer":
-                pointee = self.types[ptr_ty][1][1]
-                sz_def, _ = self.sizeof_type(pointee, self.constants, track_unresolved_wg=True)
-                sz_wc, _ = self.sizeof_type(
-                    pointee, self.worst_case_constants, track_unresolved_wg=True
-                )
-                total += max(sz_def, sz_wc)
-        return total
+    def shared_memory_bytes(
+        self,
+        spec_profiles: Optional[Sequence[Dict[int, int]]] = None,
+    ) -> int:
+        profiles = (
+            spec_profiles
+            if spec_profiles is not None
+            else (
+                WORST_CASE_LEGACY_COOP_SPEC_PROFILES
+                if self.has_coopmat_cap
+                else WORST_CASE_NONCOOP_SPEC_PROFILES
+            )
+        )
+        const_tables: List[Dict[str, int]] = [self.constants]
+        for prof_ov in profiles:
+            cm, _ = self._evaluate_constant_table(self._const_insts, prof_ov)
+            const_tables.append(cm)
+
+        max_total = 0
+        for cmap in const_tables:
+            total = 0
+            for _vid, (ptr_ty, sclass) in self.variables.items():
+                if sclass != "Workgroup":
+                    continue
+                if ptr_ty in self.types and self.types[ptr_ty][0] == "OpTypePointer":
+                    pointee = self.types[ptr_ty][1][1]
+                    sz, _ = self.sizeof_type(pointee, cmap, track_unresolved_wg=True)
+                    total += sz
+            if total > max_total:
+                max_total = total
+        return max_total
 
     def binding_usage(self) -> Tuple[List[str], List[str]]:
         """Return `(used_binding_ids, unused_binding_ids)` across all Uniform/StorageBuffer bindings."""
@@ -1206,8 +1328,16 @@ def audit_spirv_disassembly(
     if pc_bytes > MAX_PUSH_CONSTANT_BYTES:
         violations.append(f"PushConstant size exceeded: {pc_bytes} B > {MAX_PUSH_CONSTANT_BYTES} B.")
 
-    # 3. Shared-memory limit (<= 16,384 B default, <= 32,768 B gated Tier A, worst-case SpecConst evaluated)
-    shared_bytes = analyzer.shared_memory_bytes()
+    # 3. Shared-memory limit (<= 16,384 B default, <= 32,768 B gated Tier A, multi-profile SpecConst evaluated)
+    if analyzer.has_coopmat_cap:
+        eff_spec_profiles = (
+            WORST_CASE_D2P_COOP_SPEC_PROFILES
+            if policy.is_d2p_shader
+            else WORST_CASE_LEGACY_COOP_SPEC_PROFILES
+        )
+    else:
+        eff_spec_profiles = WORST_CASE_NONCOOP_SPEC_PROFILES
+    shared_bytes = analyzer.shared_memory_bytes(eff_spec_profiles)
     if analyzer.unresolved_workgroup_array_ids:
         violations.append(
             "Unresolved Workgroup shared-memory array length SSA IDs: "
@@ -1268,11 +1398,20 @@ def audit_spirv_disassembly(
             f"Forbidden `OpExtInst ... Sqrt` detected ({sqrt_hits} hits; permitted ONLY in funnel_pass2_norm_mark.comp or backbone/*.comp)."
         )
 
-    # 7. Zero-float pure-integer enforcement on conv/*.comp and funnel_pass3_exact.comp
+    # 7. Zero-float pure-integer enforcement & static runtime integer-division ban (S10-F2)
     float_type_or_op_hits = len(FORBIDDEN_FLOAT_OPS_ZERO_FLOAT_RE.findall(disasm))
     if policy.forbid_all_floats and float_type_or_op_hits > 0:
         violations.append(
             f"Pure-integer zero-float violation: detected {float_type_or_op_hits} OpTypeFloat/float instructions."
+        )
+
+    runtime_int_div_hits = sum(
+        len(FORBIDDEN_RUNTIME_INT_DIV_RE.findall(ln)) for ln in analyzer.function_body_lines
+    )
+    if policy.forbid_runtime_int_div and runtime_int_div_hits > 0:
+        violations.append(
+            f"Forbidden runtime integer division/modulo (`OpUDiv`/`OpUMod`/`OpSDiv`/`OpSRem`) "
+            f"detected inside function body ({runtime_int_div_hits} hits)."
         )
 
     # 8. Strict u128 isolation in fast / non-FP32 shaders
@@ -1331,6 +1470,7 @@ def audit_spirv_disassembly(
             "Fma": fma_hits,
             "missing_OpNoContraction": len(missing_nc),
             "zero_float_violations": float_type_or_op_hits if policy.forbid_all_floats else 0,
+            "runtime_int_div": runtime_int_div_hits,
             "pp_local_size_branches": len(eff_pp_branches),
         },
         "status": "PASS" if not violations else "FAIL",
@@ -1375,12 +1515,13 @@ def build_and_audit_tree(
     manifest_entries: Dict[str, Dict[str, object]] = {}
     all_failures: List[str] = []
 
+    build_jobs: List[Tuple[str, str, Tuple[str, ...], str, Tuple[str, ...], Optional[bool], Optional[bool], str]] = []
     for rel_p, abs_p in shader_files:
         base_name = os.path.basename(rel_p)
         stem = os.path.splitext(base_name)[0]
         variants = SHADER_VARIANTS.get(base_name, ((stem, (), None, None, None),))
-        pp_local_size_hits = find_preprocessor_local_size_branches(
-            abs_p, (include_dir, common_dir)
+        pp_local_size_hits = tuple(
+            find_preprocessor_local_size_branches(abs_p, (include_dir, common_dir))
         )
 
         for entry_name, variant_defs, forbid_floats_ov, allow_u128_ov, profs_ov in variants:
@@ -1395,58 +1536,95 @@ def build_and_audit_tree(
                     k_def = d.split("=", 1)[0]
                     merged_map[k_def] = d
                 defines = tuple(merged_map.values())
-                inc_hdrs, cleaned_src = preprocess_shader_active_closure(
-                    abs_p, (include_dir, common_dir), defines=defines, cwd=root_dir
+                build_jobs.append(
+                    (
+                        rel_p,
+                        abs_p,
+                        pp_local_size_hits,
+                        entry_name,
+                        defines,
+                        forbid_floats_ov,
+                        allow_u128_ov,
+                        prof,
+                    )
                 )
-                policy = infer_shader_policy(rel_p, inc_hdrs, profile=prof)
-                policy = dataclasses.replace(
-                    policy,
-                    shader_name=entry_name,
-                    forbid_all_floats=(
-                        forbid_floats_ov if forbid_floats_ov is not None else policy.forbid_all_floats
-                    ),
-                    allow_u128=(allow_u128_ov if allow_u128_ov is not None else policy.allow_u128),
-                    enforce_spec_local_size=enforce_spec_local_size,
-                )
-                suffix = PROFILE_SUFFIX[prof]
-                key_name = f"{entry_name}_{suffix}"
-                spv_name = f"{key_name}.spv"
-                spv_path = os.path.join(bin_dir, spv_name)
 
-                spv_bytes, disasm = compile_and_disassemble_shader(
-                    src_path=abs_p,
-                    spv_out_path=spv_path,
-                    include_dirs=(include_dir, common_dir),
-                    defines=defines,
-                    cwd=root_dir,
-                )
-                receipt, violations = audit_spirv_disassembly(
-                    spv_bytes=spv_bytes,
-                    disasm=disasm,
-                    policy=policy,
-                    included_headers=inc_hdrs,
-                    cleaned_source=cleaned_src,
-                    preproc_local_size_branches=pp_local_size_hits,
-                )
-                receipt["entrypoint"] = entry_name
-                receipt["manifest_key"] = key_name
-                receipt["spv"] = spv_name
-                receipts.append(receipt)
-                if violations:
-                    all_failures.append(f"{rel_p} [{key_name}]: " + "; ".join(violations))
-                else:
-                    manifest_entries[key_name] = {
-                        "entrypoint": entry_name,
-                        "rel_source": rel_p,
-                        "spv": spv_name,
-                        "sha256": receipt["sha256"],
-                        "spv_bytes": receipt["spv_bytes"],
-                        "profile": prof,
-                        "storage_profile": suffix,
-                        "local_size": receipt["local_size"],
-                        "push_constant_bytes": receipt["push_constant_bytes"],
-                        "shared_memory_bytes": receipt["shared_memory_bytes"],
-                    }
+    if shader_files:
+        os.makedirs(bin_dir, exist_ok=True)
+
+    def _compile_one_job(
+        job: Tuple[str, str, Tuple[str, ...], str, Tuple[str, ...], Optional[bool], Optional[bool], str],
+    ) -> Tuple[str, str, str, str, Dict[str, object], List[str]]:
+        (
+            rel_p,
+            abs_p,
+            pp_local_size_hits,
+            entry_name,
+            defines,
+            forbid_floats_ov,
+            allow_u128_ov,
+            prof,
+        ) = job
+        inc_hdrs, cleaned_src = preprocess_shader_active_closure(
+            abs_p, (include_dir, common_dir), defines=defines, cwd=root_dir
+        )
+        policy = infer_shader_policy(rel_p, inc_hdrs, profile=prof)
+        policy = dataclasses.replace(
+            policy,
+            shader_name=entry_name,
+            forbid_all_floats=(
+                forbid_floats_ov if forbid_floats_ov is not None else policy.forbid_all_floats
+            ),
+            allow_u128=(allow_u128_ov if allow_u128_ov is not None else policy.allow_u128),
+            enforce_spec_local_size=enforce_spec_local_size,
+        )
+        suffix = PROFILE_SUFFIX[prof]
+        key_name = f"{entry_name}_{suffix}"
+        spv_name = f"{key_name}.spv"
+        spv_path = os.path.join(bin_dir, spv_name)
+
+        spv_bytes, disasm = compile_and_disassemble_shader(
+            src_path=abs_p,
+            spv_out_path=spv_path,
+            include_dirs=(include_dir, common_dir),
+            defines=defines,
+            cwd=root_dir,
+        )
+        receipt, violations = audit_spirv_disassembly(
+            spv_bytes=spv_bytes,
+            disasm=disasm,
+            policy=policy,
+            included_headers=inc_hdrs,
+            cleaned_source=cleaned_src,
+            preproc_local_size_branches=list(pp_local_size_hits),
+        )
+        receipt["entrypoint"] = entry_name
+        receipt["manifest_key"] = key_name
+        receipt["spv"] = spv_name
+        return rel_p, entry_name, prof, suffix, receipt, violations
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+        ordered_results = list(pool.map(_compile_one_job, build_jobs))
+
+    for rel_p, entry_name, prof, suffix, receipt, violations in ordered_results:
+        key_name = str(receipt["manifest_key"])
+        spv_name = str(receipt["spv"])
+        receipts.append(receipt)
+        if violations:
+            all_failures.append(f"{rel_p} [{key_name}]: " + "; ".join(violations))
+        else:
+            manifest_entries[key_name] = {
+                "entrypoint": entry_name,
+                "rel_source": rel_p,
+                "spv": spv_name,
+                "sha256": receipt["sha256"],
+                "spv_bytes": receipt["spv_bytes"],
+                "profile": prof,
+                "storage_profile": suffix,
+                "local_size": receipt["local_size"],
+                "push_constant_bytes": receipt["push_constant_bytes"],
+                "shared_memory_bytes": receipt["shared_memory_bytes"],
+            }
 
     if all_failures:
         raise RuntimeError("SPIR-V static audit failed:\n  - " + "\n  - ".join(all_failures))
@@ -1966,6 +2144,58 @@ void main() {
 """,
                 ShaderAuditPolicy("gemv_bf16_fast.comp", "gemv/gemv_bf16_fast.comp", "core13",
                                   allow_tier_a_32k_shared=False, enforce_spec_local_size=True),
+                (),
+                "Workgroup shared memory exceeded",
+            ),
+            # 18. FAIL: runtime OpUDiv inside pure-integer D2P/Conv shader (S10-F2)
+            (
+                "fail_runtime_int_div_d2p",
+                """#version 460
+layout(constant_id = 5) const uint SPEC_LX = 128u;
+layout(local_size_x = 128, local_size_x_id = 5, local_size_y = 1, local_size_z = 1) in;
+layout(set = 0, binding = 0) readonly buffer InB { uint x[]; } in_b;
+layout(set = 0, binding = 1) writeonly buffer OutB { uint y[]; } out_b;
+layout(push_constant) uniform PC { uint denom; } pc;
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    out_b.y[i] = in_b.x[i] / pc.denom;
+}
+""",
+                ShaderAuditPolicy(
+                    "fail_runtime_int_div_d2p.comp",
+                    "conv/fail_runtime_int_div_d2p.comp",
+                    "core13",
+                    forbid_all_floats=True,
+                    forbid_runtime_int_div=True,
+                    enforce_spec_local_size=True,
+                ),
+                (),
+                "Forbidden runtime integer division",
+            ),
+            # 19. FAIL: SG=8 shared memory overflow hidden at SG=32 (S10-F1)
+            (
+                "fail_sg8_shared_mem_overflow",
+                """#version 460
+layout(constant_id = 3) const uint SPEC_SG = 32u;
+layout(constant_id = 5) const uint SPEC_LX = 256u;
+const uint NSG = SPEC_LX / SPEC_SG;
+shared uint s_sg_bloat[NSG * 256u]; // 8,192 B @ SG=32, 16,384 B @ SG=16, 32,768 B @ SG=8!
+layout(local_size_x = 256, local_size_x_id = 5, local_size_y = 1, local_size_z = 1) in;
+layout(set = 0, binding = 0) buffer OutB { uint y[]; } out_b;
+void main() {
+    uint lid = gl_LocalInvocationID.x;
+    s_sg_bloat[lid] = lid;
+    barrier();
+    out_b.y[lid] = s_sg_bloat[lid];
+}
+""",
+                ShaderAuditPolicy(
+                    "fail_sg8_shared_mem_overflow.comp",
+                    "epilogue/fail_sg8_shared_mem_overflow.comp",
+                    "desktop",
+                    forbid_all_floats=True,
+                    enforce_spec_local_size=True,
+                ),
                 (),
                 "Workgroup shared memory exceeded",
             ),

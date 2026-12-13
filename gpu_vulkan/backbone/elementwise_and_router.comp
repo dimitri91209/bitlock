@@ -6,6 +6,7 @@
 #extension GL_KHR_shader_subgroup_arithmetic : require
 #extension GL_KHR_shader_subgroup_shuffle : require
 #extension GL_KHR_shader_subgroup_ballot : require
+#extension GL_EXT_control_flow_attributes : require
 #if LSI4_VK_USE_INT64 == 1
 #extension GL_ARB_gpu_shader_int64 : require
 #endif
@@ -55,6 +56,8 @@
 #include "subgroup_ops.glsl"
 #if LSI4_VK_ELEM_MODE == 2
 #include "sticky_int32_accumulator.glsl"
+#include "splitk_epilogue_common.glsl"
+#elif LSI4_VK_ELEM_MODE == 3
 #include "splitk_epilogue_common.glsl"
 #endif
 
@@ -263,49 +266,115 @@ float router_wg_max_f32(float val, uint lid) {
     return uintBitsToFloat(s_sg_red_u32[0]);
 }
 
-shared float s_red_vw[LSI4_VK_SPEC_LOCAL_SIZE_X];
+shared uvec4 s_sg_sticky[LSI4_VK_SPEC_SG_RED_SLOTS];
 
-float router_wg_sum_f32(float val, uint lid) {
-    const uint N_VWAVES = LSI4_VK_SPEC_K_SPLITS;
-    const bool is_sg32_or_wider = LSI4_VK_SPEC_IS_SG32
-        || (LSI4_VK_SPEC_SUBGROUP_SIZE >= 32u && (LSI4_VK_SPEC_SUBGROUP_SIZE & 31u) == 0u);
-    if (is_sg32_or_wider) {
-        precise float s = val;
-        for (uint sh = 1u; sh <= 16u; sh <<= 1u) {
-            float partner = subgroupShuffleXor(s, sh);
-            precise float ns = s + partner;
-            s = ns;
+void router_merge_sticky_state(
+    inout StickyAccI64 a,
+    inout uint nf_a,
+    inout uint zneg_a,
+    StickyAccI64 b,
+    uint nf_b,
+    uint zneg_b
+) {
+    if (nf_a != 0u || nf_b != 0u) {
+        uint lhs = (nf_a != 0u)
+            ? nf_a
+            : (lsi4_i64_is_zero(a.acc)
+                ? (zneg_a << 31u)
+                : (lsi4_i64_is_neg(a.acc) ? 0xBF800000u : 0x3F800000u));
+        uint rhs = (nf_b != 0u)
+            ? nf_b
+            : (lsi4_i64_is_zero(b.acc)
+                ? (zneg_b << 31u)
+                : (lsi4_i64_is_neg(b.acc) ? 0xBF800000u : 0x3F800000u));
+        nf_a = ieee_nonfin_add_bits_int(lhs, rhs);
+        return;
+    }
+    bool a_z = lsi4_i64_is_zero(a.acc);
+    bool b_z = lsi4_i64_is_zero(b.acc);
+    if (b_z) {
+        if (a_z) {
+            zneg_a &= zneg_b;
         }
-        if ((lid & 31u) == 0u) {
-            s_sg_red_u32[lid >> 5u] = floatBitsToUint(s);
-        }
-        barrier();
-    } else {
-        s_red_vw[lid] = val;
-        barrier();
-        for (uint sh = 1u; sh <= 16u; sh <<= 1u) {
-            float s_cur = s_red_vw[lid];
-            float s_par = s_red_vw[lid ^ sh];
+        return;
+    }
+    if (a_z) {
+        a = b;
+        zneg_a = 0u;
+        return;
+    }
+    a = sticky_acc_i64_merge(a, b);
+    if (lsi4_i64_is_zero(a.acc)) {
+        zneg_a = 0u;
+    }
+}
+
+uvec4 router_pack_sticky_uvec4(StickyAccI64 acc, uint nf, uint zero_neg) {
+    uvec2 u = lsi4_i64_to_uvec2(acc.acc);
+    return uvec4(u.x, u.y, uint(acc.exp2), (nf != 0u) ? nf : (zero_neg & 1u));
+}
+
+void router_unpack_sticky_uvec4(uvec4 w, out StickyAccI64 acc, out uint nf, out uint zero_neg) {
+    acc = StickyAccI64(lsi4_i64_from_uvec2(w.xy), int(w.z));
+    nf = (w.w > 1u) ? w.w : 0u;
+    zero_neg = (w.w <= 1u) ? (w.w & 1u) : 0u;
+}
+
+uint router_encode_sticky_f32(StickyAccI64 acc, uint nf, uint zero_neg) {
+    return (nf == 0u && lsi4_i64_is_zero(acc.acc))
+        ? ((zero_neg != 0u) ? 0x80000000u : 0u)
+        : encode_sticky_i64_or_nonfin_to_dtype_int(acc, nf, LSI4_GPU_DTYPE_F32);
+}
+
+float router_wg_sum_sticky_i64_to_f32(StickyAccI64 acc, uint nf, uint zneg, uint lid) {
+    uint sg_sz = gl_SubgroupSize;
+    uint sg_id = gl_SubgroupID;
+    uint sg_cnt = gl_NumSubgroups;
+    [[dont_unroll]]
+    for (uint pass = 0u; pass < 2u; ++pass) {
+        uint step_v = (pass == 0u) ? 1u : 0u;
+        uint limit = (pass == 0u) ? sg_sz : sg_cnt;
+        if (pass == 1u) {
+            if (subgroupElect()) {
+                s_sg_sticky[sg_id] = router_pack_sticky_uvec4(acc, nf, zneg);
+            }
             barrier();
-            precise float ns = s_cur + s_par;
-            s_red_vw[lid] = ns;
-            barrier();
+            if (lid == 0u) {
+                acc = sticky_acc_i64_zero();
+                nf = 0u;
+                zneg = 1u;
+            }
         }
-        if ((lid & 31u) == 0u) {
-            s_sg_red_u32[lid >> 5u] = floatBitsToUint(s_red_vw[lid]);
+        [[dont_unroll]]
+        while (step_v < limit && (pass == 0u || lid == 0u)) {
+            uvec4 par_w;
+            if (pass == 0u) {
+                uvec4 cur_w = router_pack_sticky_uvec4(acc, nf, zneg);
+                par_w = uvec4(
+                    subgroupShuffleXor(cur_w.x, step_v),
+                    subgroupShuffleXor(cur_w.y, step_v),
+                    subgroupShuffleXor(cur_w.z, step_v),
+                    subgroupShuffleXor(cur_w.w, step_v)
+                );
+                step_v <<= 1u;
+            } else {
+                par_w = s_sg_sticky[step_v];
+                step_v += 1u;
+            }
+            StickyAccI64 pacc;
+            uint pnf, pzn;
+            router_unpack_sticky_uvec4(par_w, pacc, pnf, pzn);
+            router_merge_sticky_state(acc, nf, zneg, pacc, pnf, pzn);
         }
-        barrier();
     }
     if (lid == 0u) {
-        precise float acc = 0.0;
-        for (uint i = 0u; i < N_VWAVES; ++i) {
-            precise float next_acc = acc + uintBitsToFloat(s_sg_red_u32[i]);
-            acc = next_acc;
-        }
-        s_sg_red_u32[0] = floatBitsToUint(acc);
+        s_sg_sticky[0] = router_pack_sticky_uvec4(acc, nf, zneg);
     }
     barrier();
-    return uintBitsToFloat(s_sg_red_u32[0]);
+    StickyAccI64 out_acc;
+    uint out_nf, out_zn;
+    router_unpack_sticky_uvec4(s_sg_sticky[0], out_acc, out_nf, out_zn);
+    return uintBitsToFloat(router_encode_sticky_f32(out_acc, out_nf, out_zn));
 }
 
 // Deterministic (max_val, min_idx) reduction across all invocations in the workgroup.
@@ -558,49 +627,63 @@ void main() {
         }
         float max_l = router_wg_max_f32(my_max, lid);
 
-        float my_sum = 0.0;
-        for (uint e = lid; e < pc.dim; e += LSI4_VK_SPEC_LOCAL_SIZE_X) {
-            float p = exp(s_probs[e] - max_l);
-            s_probs[e] = p;
-            my_sum += p;
-        }
-        float sum_p = router_wg_sum_f32(my_sum, lid);
-        float inv_sum = (sum_p > 0.0) ? (1.0 / sum_p) : 0.0;
-        for (uint e = lid; e < pc.dim; e += LSI4_VK_SPEC_LOCAL_SIZE_X) {
-            s_probs[e] = s_probs[e] * inv_sum;
-        }
-        barrier();
-
         uint eff_k = min(pc.top_k, pc.dim);
-        float top_sum = 0.0;
-        for (uint k = 0u; k < eff_k; ++k) {
-            float loc_v = ROUTER_NEG_INF;
-            uint loc_i = 0xFFFFFFFFu;
-            for (uint e = lid; e < pc.dim; e += LSI4_VK_SPEC_LOCAL_SIZE_X) {
-                float pv = s_probs[e];
-                if (pv > loc_v || (pv == loc_v && e < loc_i)) {
-                    loc_v = pv;
-                    loc_i = e;
+        uint n_sum_phases = ((pc.flags & 1u) != 0u) ? 2u : 1u;
+        // Unified 2-phase StickyAccI64 sum: phase 0 normalizes full softmax, phase 1 renormalizes top-k.
+        [[dont_unroll]]
+        for (uint sphase = 0u; sphase < n_sum_phases; ++sphase) {
+            StickyAccI64 sum_acc = sticky_acc_i64_zero();
+            uint sum_nf = 0u;
+            uint sum_zn = 1u;
+            uint lim = (sphase == 0u) ? pc.dim : eff_k;
+            [[dont_unroll]]
+            for (uint e = lid; e < lim; e += LSI4_VK_SPEC_LOCAL_SIZE_X) {
+                uint pb;
+                if (sphase == 0u) {
+                    float p = exp(s_probs[e] - max_l);
+                    s_probs[e] = p;
+                    pb = floatBitsToUint(p);
+                } else {
+                    pb = out_vals_or_gen_buf.data[tok * pc.top_k + e];
                 }
+                merge_f32_bits_addend_into_sticky_i64(pb, sum_acc, sum_nf, sum_zn);
             }
-            float best_v;
-            uint best_i;
-            router_wg_argmax_f32(loc_v, loc_i, lid, best_v, best_i);
-            if (lid == 0u) {
-                uint dst = tok * pc.top_k + k;
-                out_ids_buf.data[dst] = best_i;
-                out_vals_or_gen_buf.data[dst] = floatBitsToUint(best_v);
-                s_probs[best_i] = ROUTER_NEG_INF;
-                top_sum += best_v;
-            }
-            barrier();
-        }
-        if (lid == 0u && (pc.flags & 1u) != 0u && top_sum > 0.0) {
-            float inv_top = 1.0 / top_sum;
-            for (uint k = 0u; k < eff_k; ++k) {
-                uint dst = tok * pc.top_k + k;
-                float w = uintBitsToFloat(out_vals_or_gen_buf.data[dst]) * inv_top;
-                out_vals_or_gen_buf.data[dst] = floatBitsToUint(w);
+            float sum_p = router_wg_sum_sticky_i64_to_f32(sum_acc, sum_nf, sum_zn, lid);
+            float inv_sum = (sum_p > 0.0) ? (1.0 / sum_p) : 0.0;
+            if (sphase == 0u) {
+                for (uint e = lid; e < pc.dim; e += LSI4_VK_SPEC_LOCAL_SIZE_X) {
+                    precise float np = s_probs[e] * inv_sum;
+                    s_probs[e] = np;
+                }
+                barrier();
+                for (uint k = 0u; k < eff_k; ++k) {
+                    float loc_v = ROUTER_NEG_INF;
+                    uint loc_i = 0xFFFFFFFFu;
+                    for (uint e = lid; e < pc.dim; e += LSI4_VK_SPEC_LOCAL_SIZE_X) {
+                        float pv = s_probs[e];
+                        if (pv > loc_v || (pv == loc_v && e < loc_i)) {
+                            loc_v = pv;
+                            loc_i = e;
+                        }
+                    }
+                    float best_v;
+                    uint best_i;
+                    router_wg_argmax_f32(loc_v, loc_i, lid, best_v, best_i);
+                    if (lid == 0u) {
+                        uint dst = tok * pc.top_k + k;
+                        out_ids_buf.data[dst] = best_i;
+                        out_vals_or_gen_buf.data[dst] = floatBitsToUint(best_v);
+                        s_probs[best_i] = ROUTER_NEG_INF;
+                    }
+                    memoryBarrierBuffer();
+                    barrier();
+                }
+            } else if (sum_p > 0.0) {
+                for (uint k = lid; k < eff_k; k += LSI4_VK_SPEC_LOCAL_SIZE_X) {
+                    uint dst = tok * pc.top_k + k;
+                    precise float w = uintBitsToFloat(out_vals_or_gen_buf.data[dst]) * inv_sum;
+                    out_vals_or_gen_buf.data[dst] = floatBitsToUint(w);
+                }
             }
         }
         if (lid == 0u && (pc.flags & 4u) != 0u) {

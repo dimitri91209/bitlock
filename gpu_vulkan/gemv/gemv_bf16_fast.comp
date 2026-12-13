@@ -452,6 +452,117 @@ void accum_bf16_quad_u4_61oct_int(
     accum_bf16_prods8_61oct_int(p0, e0, p1, e1, p2, e2, p3, e3, p4, e4, p5, e5, p6, e6, p7, e7, cur, sticky_dirty);
 }
 
+bool try_accum_bf16_quad_u4_fast_int(
+    uvec4 wq,
+    uvec4 xq,
+    int row_exp_adj,
+    inout StickyAccI64 cur,
+    inout uint sticky_dirty,
+    uint nf_t
+) {
+    uint nf_swar = (((wq.x & 0x7F807F80u) + 0x00800080u)
+                  | ((wq.y & 0x7F807F80u) + 0x00800080u)
+                  | ((wq.z & 0x7F807F80u) + 0x00800080u)
+                  | ((wq.w & 0x7F807F80u) + 0x00800080u)
+                  | ((xq.x & 0x7F807F80u) + 0x00800080u)
+                  | ((xq.y & 0x7F807F80u) + 0x00800080u)
+                  | ((xq.z & 0x7F807F80u) + 0x00800080u)
+                  | ((xq.w & 0x7F807F80u) + 0x00800080u)) & 0x80008000u;
+    if (nf_swar != 0u) {
+        return false;
+    }
+    if (nf_t != 0u) {
+        return true;
+    }
+
+    int p0, e0, p1, e1, p2, e2, p3, e3, p4, e4, p5, e5, p6, e6, p7, e7;
+    decode_finite_bf16_prod_int(wq.x & 0xFFFFu, xq.x & 0xFFFFu, row_exp_adj, p0, e0);
+    decode_finite_bf16_prod_int(wq.x >> 16u,    xq.x >> 16u,    row_exp_adj, p1, e1);
+    decode_finite_bf16_prod_int(wq.y & 0xFFFFu, xq.y & 0xFFFFu, row_exp_adj, p2, e2);
+    decode_finite_bf16_prod_int(wq.y >> 16u,    xq.y >> 16u,    row_exp_adj, p3, e3);
+    decode_finite_bf16_prod_int(wq.z & 0xFFFFu, xq.z & 0xFFFFu, row_exp_adj, p4, e4);
+    decode_finite_bf16_prod_int(wq.z >> 16u,    xq.z >> 16u,    row_exp_adj, p5, e5);
+    decode_finite_bf16_prod_int(wq.w & 0xFFFFu, xq.w & 0xFFFFu, row_exp_adj, p6, e6);
+    decode_finite_bf16_prod_int(wq.w >> 16u,    xq.w >> 16u,    row_exp_adj, p7, e7);
+
+    if (sticky_dirty == 0u && !lsi4_i64_is_zero(cur.acc)) {
+        uint hi_abs = lsi4_u64_hi32(lsi4_u64_abs_i64(cur.acc));
+        uint d0 = (p0 == 0) ? 0u : uint(e0 - cur.exp2);
+        uint d1 = (p1 == 0) ? 0u : uint(e1 - cur.exp2);
+        uint d2 = (p2 == 0) ? 0u : uint(e2 - cur.exp2);
+        uint d3 = (p3 == 0) ? 0u : uint(e3 - cur.exp2);
+        uint d4 = (p4 == 0) ? 0u : uint(e4 - cur.exp2);
+        uint d5 = (p5 == 0) ? 0u : uint(e5 - cur.exp2);
+        uint d6 = (p6 == 0) ? 0u : uint(e6 - cur.exp2);
+        uint d7 = (p7 == 0) ? 0u : uint(e7 - cur.exp2);
+        if ((hi_abs >> 24u) == 0u && (((d0 | d1 | d2 | d3 | d4 | d5 | d6 | d7) >> 5u) == 0u)) {
+            Lsi4I64 acc64 = cur.acc;
+            acc64 = lsi4_i64_add(acc64, lsi4_i64_shl_safe(lsi4_i64_from_i32(p0), d0));
+            acc64 = lsi4_i64_add(acc64, lsi4_i64_shl_safe(lsi4_i64_from_i32(p1), d1));
+            acc64 = lsi4_i64_add(acc64, lsi4_i64_shl_safe(lsi4_i64_from_i32(p2), d2));
+            acc64 = lsi4_i64_add(acc64, lsi4_i64_shl_safe(lsi4_i64_from_i32(p3), d3));
+            acc64 = lsi4_i64_add(acc64, lsi4_i64_shl_safe(lsi4_i64_from_i32(p4), d4));
+            acc64 = lsi4_i64_add(acc64, lsi4_i64_shl_safe(lsi4_i64_from_i32(p5), d5));
+            acc64 = lsi4_i64_add(acc64, lsi4_i64_shl_safe(lsi4_i64_from_i32(p6), d6));
+            acc64 = lsi4_i64_add(acc64, lsi4_i64_shl_safe(lsi4_i64_from_i32(p7), d7));
+            cur.acc = acc64;
+            return true;
+        }
+    }
+
+    int e_min8 = 100000;
+    int e_max8 = -100000;
+    if (p0 != 0) { e_min8 = min(e_min8, e0); e_max8 = max(e_max8, e0); }
+    if (p1 != 0) { e_min8 = min(e_min8, e1); e_max8 = max(e_max8, e1); }
+    if (p2 != 0) { e_min8 = min(e_min8, e2); e_max8 = max(e_max8, e2); }
+    if (p3 != 0) { e_min8 = min(e_min8, e3); e_max8 = max(e_max8, e3); }
+    if (p4 != 0) { e_min8 = min(e_min8, e4); e_max8 = max(e_max8, e4); }
+    if (p5 != 0) { e_min8 = min(e_min8, e5); e_max8 = max(e_max8, e5); }
+    if (p6 != 0) { e_min8 = min(e_min8, e6); e_max8 = max(e_max8, e6); }
+    if (p7 != 0) { e_min8 = min(e_min8, e7); e_max8 = max(e_max8, e7); }
+    if (e_min8 > e_max8) {
+        return true;
+    }
+    if (e_max8 - e_min8 > 40) {
+        return false;
+    }
+    Lsi4I64 q64 = lsi4_i64_zero();
+    if (p0 != 0) q64 = lsi4_i64_add(q64, lsi4_i64_shl_safe(lsi4_i64_from_i32(p0), uint(e0 - e_min8)));
+    if (p1 != 0) q64 = lsi4_i64_add(q64, lsi4_i64_shl_safe(lsi4_i64_from_i32(p1), uint(e1 - e_min8)));
+    if (p2 != 0) q64 = lsi4_i64_add(q64, lsi4_i64_shl_safe(lsi4_i64_from_i32(p2), uint(e2 - e_min8)));
+    if (p3 != 0) q64 = lsi4_i64_add(q64, lsi4_i64_shl_safe(lsi4_i64_from_i32(p3), uint(e3 - e_min8)));
+    if (p4 != 0) q64 = lsi4_i64_add(q64, lsi4_i64_shl_safe(lsi4_i64_from_i32(p4), uint(e4 - e_min8)));
+    if (p5 != 0) q64 = lsi4_i64_add(q64, lsi4_i64_shl_safe(lsi4_i64_from_i32(p5), uint(e5 - e_min8)));
+    if (p6 != 0) q64 = lsi4_i64_add(q64, lsi4_i64_shl_safe(lsi4_i64_from_i32(p6), uint(e6 - e_min8)));
+    if (p7 != 0) q64 = lsi4_i64_add(q64, lsi4_i64_shl_safe(lsi4_i64_from_i32(p7), uint(e7 - e_min8)));
+    if (lsi4_i64_is_zero(q64)) {
+        return true;
+    }
+    if (lsi4_i64_is_zero(cur.acc)) {
+        cur = StickyAccI64(q64, e_min8);
+        sticky_dirty = 0u;
+        return true;
+    }
+    if (sticky_dirty == 0u) {
+        uint hi_cur = lsi4_u64_hi32(lsi4_u64_abs_i64(cur.acc));
+        uint hi_q = lsi4_u64_hi32(lsi4_u64_abs_i64(q64));
+        int dq = e_min8 - cur.exp2;
+        if (dq >= 0 && dq <= 18 && (hi_cur >> 28u) == 0u && (hi_q >> 10u) == 0u) {
+            cur.acc = lsi4_i64_add(cur.acc, lsi4_i64_shl_safe(q64, uint(dq)));
+            return true;
+        }
+        if (dq >= -18 && dq < 0 && (hi_cur >> 10u) == 0u && (hi_q >> 28u) == 0u) {
+            cur.acc = lsi4_i64_add(lsi4_i64_shl_safe(cur.acc, uint(-dq)), q64);
+            cur.exp2 = e_min8;
+            return true;
+        }
+        cur = sticky_acc_i64_canonicalize(cur);
+    }
+    sticky_dirty = 1u;
+    cur = sticky_acc_i64_merge(cur, sticky_acc_i64_canonicalize(StickyAccI64(q64, e_min8)));
+    return true;
+}
+
 #if LSI4_VK_GEMV_BF16_MODE == 0 || LSI4_VK_GEMV_BF16_MODE == 1 || LSI4_VK_GEMV_BF16_MODE == 3
 
 layout(set = 0, binding = 0, std430) readonly buffer PlanesBuf { uint data[]; } planes_buf;
@@ -630,7 +741,9 @@ void accum_bf16_unaligned_or_mixed_quad_i64(
         }
         uint ww = select_quad_u32_word_bf16(k2 >> 1u, wq);
         uint w16 = (ww >> ((k2 & 1u) << 4u)) & 0xFFFFu;
-        uint xb = LSI4_LOAD_ACT_F32_BITS(x_buf.data, tok_base + col, act_dt);
+        uint x_idx = tok_base + col;
+        uint x_raw = x_buf.data[(act_dt == LSI4_GPU_DTYPE_F32) ? x_idx : (x_idx >> 1u)];
+        uint xb = load_float_word_f32_bits(x_raw, x_idx, act_dt);
         uint w_exp = (w16 >> 7u) & 0xFFu;
         if (w_exp == 0xFFu || (xb & 0x7FFFFFFFu) >= 0x7F800000u) {
             uint nf_p = ieee_nonfin_mul_bits_int(w16 << 16u, xb);
@@ -904,7 +1017,9 @@ void eval_csr_for_token(uint tile_m, uint tok_n, uint lid, uint act_dt, uint pre
                 uint col = csr_ck_buf.data[it];
                 if (col < pc.K) {
                     uint wb = csr_cv_buf.data[it];
-                    uint xb = LSI4_LOAD_ACT_F32_BITS(x_buf.data, tok_base + col, act_dt);
+                    uint x_idx = tok_base + col;
+                    uint x_raw = x_buf.data[(act_dt == LSI4_GPU_DTYPE_F32) ? x_idx : (x_idx >> 1u)];
+                    uint xb = load_float_word_f32_bits(x_raw, x_idx, act_dt);
                     gemv_bf16_accum_csr_prod_i64(wb, xb, acc, nonfin_bits);
                 }
             }
@@ -943,7 +1058,9 @@ void eval_csr_for_token(uint tile_m, uint tok_n, uint lid, uint act_dt, uint pre
                 uint col = csr_ck_buf.data[it];
                 if (col < pc.K) {
                     uint wb = csr_cv_buf.data[it];
-                    uint xb = LSI4_LOAD_ACT_F32_BITS(x_buf.data, tok_base + col, act_dt);
+                    uint x_idx = tok_base + col;
+                    uint x_raw = x_buf.data[(act_dt == LSI4_GPU_DTYPE_F32) ? x_idx : (x_idx >> 1u)];
+                    uint xb = load_float_word_f32_bits(x_raw, x_idx, act_dt);
                     gemv_bf16_accum_csr_prod_i64(wb, xb, acc, nonfin_bits);
                 }
             }
@@ -1187,43 +1304,26 @@ void main() {
         const bool is_sg16 = (LSI4_VK_SPEC_SUBGROUP_SIZE >= 16u);
         uint rm_lane = tile_m * 16u + id16;
 
-        uint h_cfg4[2];
-        uint h_va_base_w[2];
-        uint h_sc_base_w[2];
-        uint h_aux_base_w[2];
-        uint h_va_stride_w[2];
-        uint h_sc_stride_w[2];
-        uint h_aux_stride_w[2];
-        if ((!is_uni_sub22) && (!is_uni_sub21)) {
-            for (uint hb = 0u; hb < 2u; ++hb) {
-                if (hb < num_b_tot) {
-                    uint bb = LSI4_MC_HEADER_WORDS + hb * LSI4_MC_BUCKET_WORDS;
-                    uint c4 = mc_plan_buf.data[bb + LSI4_MC_BKT_CFG4];
-                    uint po = mc_plan_buf.data[bb + LSI4_MC_BKT_PLANE_OFF];
-                    h_cfg4[hb] = c4;
-                    h_va_base_w[hb] = (po + mc_plan_buf.data[bb + LSI4_MC_BKT_VA_REL_OFF]) >> 2u;
-                    h_sc_base_w[hb] = (po + mc_plan_buf.data[bb + LSI4_MC_BKT_SCALE_REL_OFF]) >> 2u;
-                    h_aux_base_w[hb] = (po + mc_plan_buf.data[bb + LSI4_MC_BKT_AUX_REL_OFF]) >> 2u;
-                    h_va_stride_w[hb] = (((c4 >> 16u) & 0xFFu) * 256u) >> 2u;
-                    h_sc_stride_w[hb] = tile_scale_byte_stride((c4 >> 8u) & 0xFFu) >> 2u;
-                    h_aux_stride_w[hb] = (((c4 >> 24u) & 0xFFu) * 64u) >> 2u;
-                } else {
-                    h_cfg4[hb] = 0u;
-                    h_va_base_w[hb] = 0u;
-                    h_sc_base_w[hb] = 0u;
-                    h_aux_base_w[hb] = 0u;
-                    h_va_stride_w[hb] = 0u;
-                    h_sc_stride_w[hb] = 0u;
-                    h_aux_stride_w[hb] = 0u;
-                }
-            }
-        }
+        uint b0_va_w = b0_va_off >> 2u;
+        uint b0_sc_w = b0_sc_off >> 2u;
+        uint b0_aux_w = b0_aux_off >> 2u;
+        uint b0_va_stride_w = (num_b_tot >= 1u) ? ((((b0_cfg4 >> 16u) & 0xFFu) * 256u) >> 2u) : 0u;
+        uint b0_sc_stride_w = (num_b_tot >= 1u) ? (tile_scale_byte_stride((b0_cfg4 >> 8u) & 0xFFu) >> 2u) : 0u;
+        uint b0_aux_stride_w = (num_b_tot >= 1u) ? ((((b0_cfg4 >> 24u) & 0xFFu) * 64u) >> 2u) : 0u;
 
-        uint va_tile_w22 = (((b0_cfg4 >> 16u) & 0xFFu) * 256u) >> 2u;
-        uint aux_tile_w22 = (((b0_cfg4 >> 24u) & 0xFFu) * 64u) >> 2u;
-        uint va_base0_w22 = b0_va_off >> 2u;
-        uint sc_base0_w22 = b0_sc_off >> 2u;
-        uint aux_base0_w22 = b0_aux_off >> 2u;
+        uint b1_cfg4 = 0u, b1_va_w = 0u, b1_sc_w = 0u, b1_aux_w = 0u;
+        uint b1_va_stride_w = 0u, b1_sc_stride_w = 0u, b1_aux_stride_w = 0u;
+        if (num_b_tot >= 2u) {
+            uint bb1 = LSI4_MC_HEADER_WORDS + LSI4_MC_BUCKET_WORDS;
+            b1_cfg4 = mc_plan_buf.data[bb1 + LSI4_MC_BKT_CFG4];
+            uint po1 = mc_plan_buf.data[bb1 + LSI4_MC_BKT_PLANE_OFF];
+            b1_va_w = (po1 + mc_plan_buf.data[bb1 + LSI4_MC_BKT_VA_REL_OFF]) >> 2u;
+            b1_sc_w = (po1 + mc_plan_buf.data[bb1 + LSI4_MC_BKT_SCALE_REL_OFF]) >> 2u;
+            b1_aux_w = (po1 + mc_plan_buf.data[bb1 + LSI4_MC_BKT_AUX_REL_OFF]) >> 2u;
+            b1_va_stride_w = (((b1_cfg4 >> 16u) & 0xFFu) * 256u) >> 2u;
+            b1_sc_stride_w = tile_scale_byte_stride((b1_cfg4 >> 8u) & 0xFFu) >> 2u;
+            b1_aux_stride_w = (((b1_cfg4 >> 24u) & 0xFFu) * 64u) >> 2u;
+        }
         uint k_u4_stride = pc.K >> 3u;
 
         [[dont_unroll]] for (uint t = 0u; t < eff_n; ++t) {
@@ -1233,283 +1333,208 @@ void main() {
                 uint nf_tok = 0u;
                 uint slot_kw = kw_base + sp * K_SPLITS;
                 if (rm_lane < pc.M) {
-                    if (is_uni_sub22) {
-                        for (uint blk64 = slot_kw; blk64 < num_b64; blk64 += 8u) {
-                            uint tid_b = tile_m * num_b64 + blk64;
-                            uint u2_w = (va_base0_w22 + tid_b * va_tile_w22 + lane32 * 2u) >> 1u;
-                            uint sc_w = sc_base0_w22 + tid_b * 4u;
-                            uint aux_w = aux_base0_w22 + tid_b * aux_tile_w22;
-
-                            uint sc_raw = planes_buf.data[sc_w + (id16 >> 2u)];
-                            uint hi32 = planes_buf.data[aux_w + lane32];
-                            uvec2 cw01 = planes_u2_buf.data[u2_w + 128u];
-                            uvec2 v0 = planes_u2_buf.data[u2_w + 0u];
-                            uvec2 v1 = planes_u2_buf.data[u2_w + 32u];
-                            uvec2 v2 = planes_u2_buf.data[u2_w + 64u];
-                            uvec2 v3 = planes_u2_buf.data[u2_w + 96u];
-                            uint xu4_base = t * k_u4_stride + blk64 * 8u + half16;
-                            uvec4 a0 = x_u4_buf.data[xu4_base + 0u];
-                            uvec4 a1 = x_u4_buf.data[xu4_base + 2u];
-                            uvec4 a2 = x_u4_buf.data[xu4_base + 4u];
-                            uvec4 a3 = x_u4_buf.data[xu4_base + 6u];
-
-                            uint et = (sc_raw >> ((id16 & 3u) << 3u)) & 0xFFu;
-                            uint et_guard2 = ((et & 0xFFu) * 0x00010001u) | 0x01000100u;
-                            uint et_nz_mask = (0u - uint(et != 0u));
-                            [[dont_unroll]] for (uint g = 0u; g < 4u; ++g) {
-                                uvec2 vg = (g < 2u) ? ((g == 0u) ? v0 : v1) : ((g == 2u) ? v2 : v3);
-                                uvec4 ag = (g < 2u) ? ((g == 0u) ? a0 : a1) : ((g == 2u) ? a2 : a3);
-                                uint cw16 = ((g < 2u) ? cw01.x : cw01.y) >> ((g & 1u) * 16u);
-                                uint hi8 = (hi32 >> (g * 8u)) & 0xFFu;
-                                uint p0, p1, p2, p3;
-                                unpack_bf16_subfmt22_quad_u32(et_guard2, et_nz_mask, vg, cw16 & 0xFFFFu, hi8, p0, p1, p2, p3);
-                                accum_bf16_quad_u4_61oct_int(uvec4(p0, p1, p2, p3), ag, 0, a_tok, sticky_dirty, nf_tok);
-                            }
-                        }
-                    } else if (is_uni_sub21) {
-                        for (uint blk64 = slot_kw; blk64 < num_b64; blk64 += 8u) {
-                            uint tid_b = tile_m * num_b64 + blk64;
-                            uint u2_w = (va_base0_w22 + tid_b * va_tile_w22 + lane32 * 2u) >> 1u;
-                            uint sc_w = sc_base0_w22 + tid_b * 4u;
-
-                            uint sc_raw = planes_buf.data[sc_w + (id16 >> 2u)];
-                            uvec2 v0 = planes_u2_buf.data[u2_w + 0u];
-                            uvec2 v1 = planes_u2_buf.data[u2_w + 32u];
-                            uvec2 v2 = planes_u2_buf.data[u2_w + 64u];
-                            uvec2 v3 = planes_u2_buf.data[u2_w + 96u];
-                            uvec2 nw01 = planes_u2_buf.data[u2_w + 128u];
-                            uvec2 nw23 = planes_u2_buf.data[u2_w + 160u];
-                            uint xu4_base = t * k_u4_stride + blk64 * 8u + half16;
-                            uvec4 a0 = x_u4_buf.data[xu4_base + 0u];
-                            uvec4 a1 = x_u4_buf.data[xu4_base + 2u];
-                            uvec4 a2 = x_u4_buf.data[xu4_base + 4u];
-                            uvec4 a3 = x_u4_buf.data[xu4_base + 6u];
-
-                            uint et = (sc_raw >> ((id16 & 3u) << 3u)) & 0xFFu;
-                            if (et >= 15u && et <= 254u) {
-                                accum_subfmt21_norm_quad_u4_61oct_int(et, v0, nw01.x, a0, a_tok, sticky_dirty, nf_tok);
-                                accum_subfmt21_norm_quad_u4_61oct_int(et, v1, nw01.y, a1, a_tok, sticky_dirty, nf_tok);
-                                accum_subfmt21_norm_quad_u4_61oct_int(et, v2, nw23.x, a2, a_tok, sticky_dirty, nf_tok);
-                                accum_subfmt21_norm_quad_u4_61oct_int(et, v3, nw23.y, a3, a_tok, sticky_dirty, nf_tok);
-                            } else if (et != 0u) {
-                                int row_exp_adj = (et <= 14u) ? -8 : 0;
-                                [[dont_unroll]] for (uint g = 0u; g < 4u; ++g) {
-                                    uvec2 vg = (g < 2u) ? ((g == 0u) ? v0 : v1) : ((g == 2u) ? v2 : v3);
-                                    uint nwg = (g < 2u) ? ((g == 0u) ? nw01.x : nw01.y) : ((g == 2u) ? nw23.x : nw23.y);
-                                    uvec4 ag = (g < 2u) ? ((g == 0u) ? a0 : a1) : ((g == 2u) ? a2 : a3);
-                                    uint p0 = unpack_bf16_subfmt21_or_16_pair_u32(LSI4_GPU_TILE_SUBFMT_T5_MEMSAVER_SM8_SH4, et, vg, nwg, 0u, 0u);
-                                    uint p1 = unpack_bf16_subfmt21_or_16_pair_u32(LSI4_GPU_TILE_SUBFMT_T5_MEMSAVER_SM8_SH4, et, vg, nwg, 1u, 0u);
-                                    uint p2 = unpack_bf16_subfmt21_or_16_pair_u32(LSI4_GPU_TILE_SUBFMT_T5_MEMSAVER_SM8_SH4, et, vg, nwg, 2u, 0u);
-                                    uint p3 = unpack_bf16_subfmt21_or_16_pair_u32(LSI4_GPU_TILE_SUBFMT_T5_MEMSAVER_SM8_SH4, et, vg, nwg, 3u, 0u);
-                                    accum_bf16_quad_u4_61oct_int(uvec4(p0, p1, p2, p3), ag, row_exp_adj, a_tok, sticky_dirty, nf_tok);
-                                }
-                            }
-                        }
-                    } else {
-                        for (uint blk64 = slot_kw; blk64 < num_b64; blk64 += 8u) {
-                            uint tile_id = tile_m * num_b64 + blk64;
-                            uint t_idx = tile_id;
-                            uint bucket_idx = 0u;
-                            bool zero_tile = false;
-                            if (has_tile_dir) {
-                                t_idx = tile_dir_buf.data[tile_id * 2u + 0u];
-                                uint bmeta = tile_dir_buf.data[tile_id * 2u + 1u];
-                                bucket_idx = bmeta & 0xFFu;
-                                if (((bmeta >> 8u) & 0xFFu) == LSI4_GPU_TILE_SUBFMT_T0_ZERO) {
-                                    zero_tile = true;
-                                }
-                            }
-                            if (!zero_tile && bucket_idx >= num_b_tot) {
+                    [[dont_unroll]]
+                    for (uint blk64 = slot_kw; blk64 < num_b64; blk64 += 8u) {
+                        uint tile_id = tile_m * num_b64 + blk64;
+                        uint t_idx = tile_id;
+                        uint bucket_idx = 0u;
+                        bool zero_tile = (num_b_tot == 0u);
+                        if (has_tile_dir) {
+                            t_idx = tile_dir_buf.data[tile_id * 2u + 0u];
+                            uint bmeta = tile_dir_buf.data[tile_id * 2u + 1u];
+                            bucket_idx = bmeta & 0xFFu;
+                            if (((bmeta >> 8u) & 0xFFu) == LSI4_GPU_TILE_SUBFMT_T0_ZERO) {
                                 zero_tile = true;
                             }
-                            uint cfg4 = 0u, va_w = 0u, sc_w = 0u, aux_w = 0u;
-                            if (!zero_tile) {
-                                if (bucket_idx < 2u) {
-                                    cfg4 = h_cfg4[bucket_idx];
-                                    va_w = h_va_base_w[bucket_idx] + t_idx * h_va_stride_w[bucket_idx];
-                                    sc_w = h_sc_base_w[bucket_idx] + t_idx * h_sc_stride_w[bucket_idx];
-                                    aux_w = h_aux_base_w[bucket_idx] + t_idx * h_aux_stride_w[bucket_idx];
-                                } else {
-                                    uint bbase = LSI4_MC_HEADER_WORDS + bucket_idx * LSI4_MC_BUCKET_WORDS;
-                                    cfg4 = mc_plan_buf.data[bbase + LSI4_MC_BKT_CFG4];
-                                    uint p_off = mc_plan_buf.data[bbase + LSI4_MC_BKT_PLANE_OFF];
-                                    va_w = ((p_off + mc_plan_buf.data[bbase + LSI4_MC_BKT_VA_REL_OFF]) >> 2u)
-                                        + t_idx * ((((cfg4 >> 16u) & 0xFFu) * 256u) >> 2u);
-                                    sc_w = ((p_off + mc_plan_buf.data[bbase + LSI4_MC_BKT_SCALE_REL_OFF]) >> 2u)
-                                        + t_idx * (tile_scale_byte_stride((cfg4 >> 8u) & 0xFFu) >> 2u);
-                                    aux_w = ((p_off + mc_plan_buf.data[bbase + LSI4_MC_BKT_AUX_REL_OFF]) >> 2u)
-                                        + t_idx * ((((cfg4 >> 24u) & 0xFFu) * 64u) >> 2u);
-                                }
-                                if ((cfg4 & 0xFFu) == LSI4_GPU_TILE_SUBFMT_T0_ZERO) {
-                                    zero_tile = true;
-                                }
-                            }
-                            uint eff_sub = zero_tile ? 0u : (cfg4 & 0xFFu);
-                            uint scf_0 = zero_tile ? 0u : ((cfg4 >> 8u) & 0xFFu);
-                            uint va_w_lane = va_w + lane32 * 2u;
+                        }
+                        if (!zero_tile && bucket_idx >= num_b_tot) {
+                            zero_tile = true;
+                        }
+                        if (zero_tile) {
+                            continue;
+                        }
+                        uint cfg4 = 0u, va_w = 0u, sc_w = 0u, aux_w = 0u;
+                        if (bucket_idx == 0u) {
+                            cfg4 = b0_cfg4;
+                            va_w = b0_va_w + t_idx * b0_va_stride_w;
+                            sc_w = b0_sc_w + t_idx * b0_sc_stride_w;
+                            aux_w = b0_aux_w + t_idx * b0_aux_stride_w;
+                        } else if (bucket_idx == 1u) {
+                            cfg4 = b1_cfg4;
+                            va_w = b1_va_w + t_idx * b1_va_stride_w;
+                            sc_w = b1_sc_w + t_idx * b1_sc_stride_w;
+                            aux_w = b1_aux_w + t_idx * b1_aux_stride_w;
+                        } else {
+                            uint bbase = LSI4_MC_HEADER_WORDS + bucket_idx * LSI4_MC_BUCKET_WORDS;
+                            cfg4 = mc_plan_buf.data[bbase + LSI4_MC_BKT_CFG4];
+                            uint p_off = mc_plan_buf.data[bbase + LSI4_MC_BKT_PLANE_OFF];
+                            va_w = ((p_off + mc_plan_buf.data[bbase + LSI4_MC_BKT_VA_REL_OFF]) >> 2u)
+                                + t_idx * ((((cfg4 >> 16u) & 0xFFu) * 256u) >> 2u);
+                            sc_w = ((p_off + mc_plan_buf.data[bbase + LSI4_MC_BKT_SCALE_REL_OFF]) >> 2u)
+                                + t_idx * (tile_scale_byte_stride((cfg4 >> 8u) & 0xFFu) >> 2u);
+                            aux_w = ((p_off + mc_plan_buf.data[bbase + LSI4_MC_BKT_AUX_REL_OFF]) >> 2u)
+                                + t_idx * ((((cfg4 >> 24u) & 0xFFu) * 64u) >> 2u);
+                        }
+                        uint eff_sub = cfg4 & 0xFFu;
+                        if (eff_sub == LSI4_GPU_TILE_SUBFMT_T0_ZERO) {
+                            continue;
+                        }
+                        uint scf_0 = (cfg4 >> 8u) & 0xFFu;
+                        uint va_w_lane = va_w + lane32 * 2u;
 
-                            // Fast coalesced burst path for subfmt 22 tiles inside multi-bucket tensors (99.5%+ of strict BF16 tiles).
-                            if (!zero_tile
-                                && fast_aligned_x
-                                && (eff_sub == LSI4_GPU_TILE_SUBFMT_OCTAVE8_BF16_11B)
-                                && (scf_0 == LSI4_GPU_TILE_SCALE_EXP8_16)
-                                && ((va_w & 1u) == 0u)) {
-                                uint u2_w = va_w_lane >> 1u;
-                                uint sc_raw = planes_buf.data[sc_w + (id16 >> 2u)];
-                                uint hi32 = planes_buf.data[aux_w + lane32];
+                        uint xu4_base = t * k_u4_stride + blk64 * 8u + half16;
+                        bool is_sub22 = (eff_sub == LSI4_GPU_TILE_SUBFMT_OCTAVE8_BF16_11B);
+                        bool is_sub21 = (eff_sub == LSI4_GPU_TILE_SUBFMT_T5_MEMSAVER_SM8_SH4);
+                        bool fast_22_21 = (is_sub22 || is_sub21)
+                            && (scf_0 == LSI4_GPU_TILE_SCALE_EXP8_16)
+                            && ((va_w & 1u) == 0u);
+
+                        uint et = 0u;
+                        bool general_ts21 = false;
+                        int row_exp_adj = 0;
+                        uint ts_b = 0x3F800000u;
+                        uint cw0 = 0u, cw1 = 0u, hi32 = 0u;
+                        uvec2 v0 = uvec2(0u), v1 = uvec2(0u), v2 = uvec2(0u), v3 = uvec2(0u);
+                        uvec2 nw01 = uvec2(0u), nw23 = uvec2(0u);
+
+                        if (fast_22_21) {
+                            uint u2_w = va_w_lane >> 1u;
+                            uint sc_raw = planes_buf.data[sc_w + (id16 >> 2u)];
+                            v0 = planes_u2_buf.data[u2_w + 0u];
+                            v1 = planes_u2_buf.data[u2_w + 32u];
+                            v2 = planes_u2_buf.data[u2_w + 64u];
+                            v3 = planes_u2_buf.data[u2_w + 96u];
+                            if (is_sub22) {
+                                hi32 = planes_buf.data[aux_w + lane32];
                                 uvec2 cw01 = planes_u2_buf.data[u2_w + 128u];
-                                uvec2 v0 = planes_u2_buf.data[u2_w + 0u];
-                                uvec2 v1 = planes_u2_buf.data[u2_w + 32u];
-                                uvec2 v2 = planes_u2_buf.data[u2_w + 64u];
-                                uvec2 v3 = planes_u2_buf.data[u2_w + 96u];
-                                uint xu4_base = t * k_u4_stride + blk64 * 8u + half16;
-                                uvec4 a0 = x_u4_buf.data[xu4_base + 0u];
-                                uvec4 a1 = x_u4_buf.data[xu4_base + 2u];
-                                uvec4 a2 = x_u4_buf.data[xu4_base + 4u];
-                                uvec4 a3 = x_u4_buf.data[xu4_base + 6u];
-                                uint et = (sc_raw >> ((id16 & 3u) << 3u)) & 0xFFu;
-                                uint et_guard2 = ((et & 0xFFu) * 0x00010001u) | 0x01000100u;
-                                uint et_nz_mask = (0u - uint(et != 0u));
-                                [[dont_unroll]] for (uint g = 0u; g < 4u; ++g) {
-                                    uvec2 vg = (g < 2u) ? ((g == 0u) ? v0 : v1) : ((g == 2u) ? v2 : v3);
-                                    uvec4 ag = (g < 2u) ? ((g == 0u) ? a0 : a1) : ((g == 2u) ? a2 : a3);
-                                    uint cw16 = ((g < 2u) ? cw01.x : cw01.y) >> ((g & 1u) * 16u);
+                                cw0 = cw01.x;
+                                cw1 = cw01.y;
+                            } else {
+                                nw01 = planes_u2_buf.data[u2_w + 128u];
+                                nw23 = planes_u2_buf.data[u2_w + 160u];
+                            }
+                            et = (sc_raw >> ((id16 & 3u) << 3u)) & 0xFFu;
+                            if (is_sub21 && et >= 1u && et <= 14u) {
+                                row_exp_adj = -8;
+                            }
+                        } else {
+                            uint sc_raw = 0u;
+                            if (scf_0 == LSI4_GPU_TILE_SCALE_EXP8_16) {
+                                sc_raw = planes_buf.data[sc_w + (id16 >> 2u)];
+                            } else if (scf_0 == LSI4_GPU_TILE_SCALE_F32_16) {
+                                ts_b = planes_buf.data[sc_w + id16];
+                                sc_raw = ts_b;
+                            } else if (scf_0 == LSI4_GPU_TILE_SCALE_BF16_16) {
+                                uint sw = planes_buf.data[sc_w + (id16 >> 1u)];
+                                ts_b = bf16_to_f32_bits_int((sw >> ((id16 & 1u) << 4u)) & 0xFFFFu);
+                                sc_raw = ts_b;
+                            }
+                            et = resolve_dyadic_etop_from_raw(true, eff_sub, scf_0, sc_raw, id16);
+                            bool needs_ts21 = dyadic_needs_ts_postscale21(eff_sub, scf_0);
+                            if (needs_ts21 && ((ts_b & 0x7FFFFFFFu) == 0u || (ts_b & 0x7FFFFFFFu) >= 0x7F800000u)) {
+                                et = 0u;
+                            }
+                            bool row_ps = dyadic_row_prescaled(true, eff_sub, et);
+                            if (needs_ts21 && et != 0u) {
+                                if ((ts_b & 0x807FFFFFu) == 0u) {
+                                    row_exp_adj = int(ts_b >> 23u) - 106;
+                                } else {
+                                    general_ts21 = true;
+                                }
+                            } else if (row_ps) {
+                                row_exp_adj = -8;
+                            }
+                            cw0 = is_sub22 ? planes_buf.data[va_w_lane + 256u] : 0u;
+                            cw1 = is_sub22 ? planes_buf.data[va_w_lane + 257u] : 0u;
+                            hi32 = is_sub22 ? planes_buf.data[aux_w + lane32] : 0u;
+                        }
+
+                        StickyAccI64 tile_acc = general_ts21 ? sticky_acc_i64_zero() : a_tok;
+                        uint tile_dirty = general_ts21 ? 0u : sticky_dirty;
+                        uint et_guard2 = ((et & 0xFFu) * 0x00010001u) | 0x01000100u;
+                        uint et_nz_mask = (0u - uint(et != 0u));
+
+                        [[dont_unroll]] for (uint g = 0u; g < 4u; ++g) {
+                            uint kg16 = blk64 * 64u + g * 16u;
+                            if (kg16 >= pc.K) {
+                                continue;
+                            }
+                            uint p0 = 0u, p1 = 0u, p2 = 0u, p3 = 0u;
+                            if (fast_22_21) {
+                                uvec2 vg = (g < 2u) ? ((g == 0u) ? v0 : v1) : ((g == 2u) ? v2 : v3);
+                                if (is_sub22) {
+                                    uint cw16 = ((g < 2u) ? cw0 : cw1) >> ((g & 1u) * 16u);
                                     uint hi8 = (hi32 >> (g * 8u)) & 0xFFu;
-                                    uint p0, p1, p2, p3;
                                     unpack_bf16_subfmt22_quad_u32(et_guard2, et_nz_mask, vg, cw16 & 0xFFFFu, hi8, p0, p1, p2, p3);
-                                    accum_bf16_quad_u4_61oct_int(uvec4(p0, p1, p2, p3), ag, 0, a_tok, sticky_dirty, nf_tok);
-                                }
-                                continue;
-                            }
-                            if (!zero_tile
-                                && fast_aligned_x
-                                && (eff_sub == LSI4_GPU_TILE_SUBFMT_T5_MEMSAVER_SM8_SH4)
-                                && (scf_0 == LSI4_GPU_TILE_SCALE_EXP8_16)
-                                && ((va_w & 1u) == 0u)) {
-                                uint u2_w = va_w_lane >> 1u;
-                                uint sc_raw = planes_buf.data[sc_w + (id16 >> 2u)];
-                                uvec2 v0 = planes_u2_buf.data[u2_w + 0u];
-                                uvec2 v1 = planes_u2_buf.data[u2_w + 32u];
-                                uvec2 v2 = planes_u2_buf.data[u2_w + 64u];
-                                uvec2 v3 = planes_u2_buf.data[u2_w + 96u];
-                                uvec2 nw01 = planes_u2_buf.data[u2_w + 128u];
-                                uvec2 nw23 = planes_u2_buf.data[u2_w + 160u];
-                                uint xu4_base = t * k_u4_stride + blk64 * 8u + half16;
-                                uvec4 a0 = x_u4_buf.data[xu4_base + 0u];
-                                uvec4 a1 = x_u4_buf.data[xu4_base + 2u];
-                                uvec4 a2 = x_u4_buf.data[xu4_base + 4u];
-                                uvec4 a3 = x_u4_buf.data[xu4_base + 6u];
-                                uint et = (sc_raw >> ((id16 & 3u) << 3u)) & 0xFFu;
-                                if (et >= 15u && et <= 254u) {
-                                    accum_subfmt21_norm_quad_u4_61oct_int(et, v0, nw01.x, a0, a_tok, sticky_dirty, nf_tok);
-                                    accum_subfmt21_norm_quad_u4_61oct_int(et, v1, nw01.y, a1, a_tok, sticky_dirty, nf_tok);
-                                    accum_subfmt21_norm_quad_u4_61oct_int(et, v2, nw23.x, a2, a_tok, sticky_dirty, nf_tok);
-                                    accum_subfmt21_norm_quad_u4_61oct_int(et, v3, nw23.y, a3, a_tok, sticky_dirty, nf_tok);
+                                } else if (et >= 15u && et <= 254u) {
+                                    uint nwg = (g < 2u) ? ((g == 0u) ? nw01.x : nw01.y) : ((g == 2u) ? nw23.x : nw23.y);
+                                    p0 = unpack_bf16_subfmt21_swar_pair_u32(et, vg, nwg, 0u);
+                                    p1 = unpack_bf16_subfmt21_swar_pair_u32(et, vg, nwg, 1u);
+                                    p2 = unpack_bf16_subfmt21_swar_pair_u32(et, vg, nwg, 2u);
+                                    p3 = unpack_bf16_subfmt21_swar_pair_u32(et, vg, nwg, 3u);
                                 } else if (et != 0u) {
-                                    int row_exp_adj = (et <= 14u) ? -8 : 0;
-                                    [[dont_unroll]] for (uint g = 0u; g < 4u; ++g) {
-                                        uvec2 vg = (g < 2u) ? ((g == 0u) ? v0 : v1) : ((g == 2u) ? v2 : v3);
-                                        uint nwg = (g < 2u) ? ((g == 0u) ? nw01.x : nw01.y) : ((g == 2u) ? nw23.x : nw23.y);
-                                        uvec4 ag = (g < 2u) ? ((g == 0u) ? a0 : a1) : ((g == 2u) ? a2 : a3);
-                                        uint p0 = unpack_bf16_subfmt21_or_16_pair_u32(LSI4_GPU_TILE_SUBFMT_T5_MEMSAVER_SM8_SH4, et, vg, nwg, 0u, 0u);
-                                        uint p1 = unpack_bf16_subfmt21_or_16_pair_u32(LSI4_GPU_TILE_SUBFMT_T5_MEMSAVER_SM8_SH4, et, vg, nwg, 1u, 0u);
-                                        uint p2 = unpack_bf16_subfmt21_or_16_pair_u32(LSI4_GPU_TILE_SUBFMT_T5_MEMSAVER_SM8_SH4, et, vg, nwg, 2u, 0u);
-                                        uint p3 = unpack_bf16_subfmt21_or_16_pair_u32(LSI4_GPU_TILE_SUBFMT_T5_MEMSAVER_SM8_SH4, et, vg, nwg, 3u, 0u);
-                                        accum_bf16_quad_u4_61oct_int(uvec4(p0, p1, p2, p3), ag, row_exp_adj, a_tok, sticky_dirty, nf_tok);
-                                    }
+                                    uint nwg = (g < 2u) ? ((g == 0u) ? nw01.x : nw01.y) : ((g == 2u) ? nw23.x : nw23.y);
+                                    p0 = unpack_bf16_subfmt21_or_16_pair_u32(LSI4_GPU_TILE_SUBFMT_T5_MEMSAVER_SM8_SH4, et, vg, nwg, 0u, 0u);
+                                    p1 = unpack_bf16_subfmt21_or_16_pair_u32(LSI4_GPU_TILE_SUBFMT_T5_MEMSAVER_SM8_SH4, et, vg, nwg, 1u, 0u);
+                                    p2 = unpack_bf16_subfmt21_or_16_pair_u32(LSI4_GPU_TILE_SUBFMT_T5_MEMSAVER_SM8_SH4, et, vg, nwg, 2u, 0u);
+                                    p3 = unpack_bf16_subfmt21_or_16_pair_u32(LSI4_GPU_TILE_SUBFMT_T5_MEMSAVER_SM8_SH4, et, vg, nwg, 3u, 0u);
                                 }
-                                continue;
-                            }
-
-                            uint et = 0u;
-                            bool needs_ts21 = false;
-                            bool row_ps = false;
-                            bool general_ts21 = false;
-                            int row_exp_adj = 0;
-                            uint ts_b = 0x3F800000u;
-                            bool is_sub22 = false;
-                            uint cw0 = 0u, cw1 = 0u, hi32 = 0u;
-                            if (!zero_tile) {
-                                uint sc_raw = (scf_0 == LSI4_GPU_TILE_SCALE_EXP8_16)
-                                    ? planes_buf.data[sc_w + (id16 >> 2u)]
-                                    : 0u;
-                                if (scf_0 != LSI4_GPU_TILE_SCALE_EXP8_16 && scf_0 != LSI4_GPU_TILE_SCALE_NONE) {
-                                    LSI4_LOAD_TILE_SCALE_BITS(planes_buf.data, sc_w, scf_0, id16, 0u, ts_b);
-                                    sc_raw = ts_b;
-                                }
-                                et = resolve_dyadic_etop_from_raw(true, eff_sub, scf_0, sc_raw, id16);
-                                needs_ts21 = dyadic_needs_ts_postscale21(eff_sub, scf_0);
-                                if (needs_ts21 && ((ts_b & 0x7FFFFFFFu) == 0u || (ts_b & 0x7FFFFFFFu) >= 0x7F800000u)) {
-                                    et = 0u;
-                                }
-                                row_ps = dyadic_row_prescaled(true, eff_sub, et);
-                                if (needs_ts21 && et != 0u) {
-                                    if ((ts_b & 0x807FFFFFu) == 0u) {
-                                        row_exp_adj = int(ts_b >> 23u) - 106;
-                                    } else {
-                                        general_ts21 = true;
-                                    }
-                                } else if (row_ps) {
-                                    row_exp_adj = -8;
-                                }
-                                is_sub22 = (eff_sub == LSI4_GPU_TILE_SUBFMT_OCTAVE8_BF16_11B);
-                                cw0 = is_sub22 ? planes_buf.data[va_w_lane + 256u] : 0u;
-                                cw1 = is_sub22 ? planes_buf.data[va_w_lane + 257u] : 0u;
-                                hi32 = is_sub22 ? planes_buf.data[aux_w + lane32] : 0u;
-                            }
-                            uvec4 sub30_q0 = uvec4(0u), sub30_q1 = uvec4(0u), sub30_q2 = uvec4(0u), sub30_q3 = uvec4(0u);
-                            if (!zero_tile && eff_sub == LSI4_GPU_TILE_SUBFMT_BF16_SH2_SPLIT) {
-                                uvec2 v_hi01 = uvec2(planes_buf.data[va_w_lane + 0u], planes_buf.data[va_w_lane + 1u]);
-                                uvec2 v_hi23 = uvec2(planes_buf.data[va_w_lane + 64u], planes_buf.data[va_w_lane + 65u]);
-                                uvec2 v_c2   = uvec2(planes_buf.data[va_w_lane + 128u], planes_buf.data[va_w_lane + 129u]);
-                                uvec2 v_lo01 = uvec2(planes_buf.data[va_w_lane + 192u], planes_buf.data[va_w_lane + 193u]);
-                                uvec2 v_lo23 = uvec2(planes_buf.data[va_w_lane + 256u], planes_buf.data[va_w_lane + 257u]);
-                                LSI4_UNPACK_BF16_SUB30_FROM_VA_REGS(
-                                    planes_buf.data, v_hi01, v_hi23, v_c2, v_lo01, v_lo23,
-                                    va_w - t_idx * 320u, aux_w, t_idx, et, lane32, sub30_q0, sub30_q1, sub30_q2, sub30_q3
+                            } else if (eff_sub == LSI4_GPU_TILE_SUBFMT_BF16_SH2_SPLIT) {
+                                uint va_base_s30 = va_w - t_idx * 320u;
+                                uint tcnt_s30 = (aux_w - va_base_s30) / 320u;
+                                uint de_b0_g = (planes_buf.data[aux_w + t_idx * 32u + lane32] >> (g * 8u)) & 0xFFu;
+                                uint hdr_s30 = aux_w + tcnt_s30 * 32u + t_idx * 2u;
+                                uint w0_s30 = planes_buf.data[hdr_s30];
+                                uint lm_s30 = planes_buf.data[hdr_s30 + 1u];
+                                uint v_hi_g = planes_buf.data[va_w_lane + (g >> 1u) * 64u + (g & 1u)];
+                                uint v_lo_g = planes_buf.data[va_w_lane + 192u + (g >> 1u) * 64u + (g & 1u)];
+                                uint v_c2_g = (planes_buf.data[va_w_lane + 128u + (g >> 1u)] >> ((g & 1u) * 16u)) & 0xFFFFu;
+                                uvec4 qg = unpack_bf16_subfmt30_base8_quad_uvec4(
+                                    et_guard2, et_nz_mask, v_hi_g, v_lo_g, v_c2_g, de_b0_g
                                 );
-                            }
-
-                            StickyAccI64 tile_acc = general_ts21 ? sticky_acc_i64_zero() : a_tok;
-                            uint tile_dirty = general_ts21 ? 0u : sticky_dirty;
-                            [[dont_unroll]] for (uint g = 0u; g < 4u; ++g) {
-                                uint kg16 = blk64 * 64u + g * 16u;
-                                if (kg16 >= pc.K) {
-                                    continue;
+                                if (((lm_s30 >> lane32) & 1u) != 0u) {
+                                    uint ck_b = aux_w + tcnt_s30 * 34u + (w0_s30 & 0x7FFFFFFFu);
+                                    uint rk = uint(bitCount(lm_s30 & ((1u << lane32) - 1u)));
+                                    uint rpk = planes_buf.data[ck_b + rk];
+                                    LSI4_PATCH_BF16_SUB30_QUAD_FROM_PK(planes_buf.data, ck_b, w0_s30, rpk, g, qg);
                                 }
-                                uint p0, p1, p2, p3;
+                                p0 = qg.x; p1 = qg.y; p2 = qg.z; p3 = qg.w;
+                            } else {
                                 unpack_gemv_bf16_bucket_quad(
-                                    zero_tile, eff_sub, is_sub22, false, et,
+                                    false, eff_sub, is_sub22, false, et,
                                     va_w_lane, aux_w, lane32, cw0, cw1, hi32,
-                                    sub30_q0, sub30_q1, sub30_q2, sub30_q3, g,
+                                    uvec4(0u), uvec4(0u), uvec4(0u), uvec4(0u), g,
                                     p0, p1, p2, p3
                                 );
-                                uint col_base = kg16 + half16 * 8u;
-                                if (fast_aligned_x) {
-                                    uvec4 xq = x_u4_buf.data[(t * pc.K + col_base) >> 3u];
-                                    accum_bf16_quad_u4_61oct_int(uvec4(p0, p1, p2, p3), xq, row_exp_adj, tile_acc, tile_dirty, nf_tok);
-                                } else {
-                                    accum_bf16_unaligned_or_mixed_quad_i64(
-                                        uvec4(p0, p1, p2, p3), t * pc.K, col_base, pc.K, act_dt,
-                                        row_exp_adj, tile_acc, tile_dirty, nf_tok
-                                    );
-                                }
                             }
-                            if (general_ts21) {
-                                if (nf_tok == 0u && !lsi4_i64_is_zero(tile_acc.acc)) {
-                                    if (tile_dirty == 0u) {
-                                        tile_acc = sticky_acc_i64_canonicalize(tile_acc);
-                                    }
-                                    if (sticky_dirty == 0u && !lsi4_i64_is_zero(a_tok.acc)) {
-                                        a_tok = sticky_acc_i64_canonicalize(a_tok);
-                                    }
-                                    sticky_dirty = 1u;
-                                    a_tok = sticky_acc_i64_merge(a_tok, scale_sticky_i64_by_f32_ldexp21_int(tile_acc, ts_b));
-                                }
-                            } else {
-                                a_tok = tile_acc;
-                                sticky_dirty = tile_dirty;
+                            uint col_base = kg16 + half16 * 8u;
+                            uvec4 wq = uvec4(p0, p1, p2, p3);
+                            bool done_fast = false;
+                            if (fast_aligned_x) {
+                                uvec4 xq = x_u4_buf.data[xu4_base + g * 2u];
+                                done_fast = try_accum_bf16_quad_u4_fast_int(wq, xq, row_exp_adj, tile_acc, tile_dirty, nf_tok);
                             }
+                            if (!done_fast) {
+                                accum_bf16_unaligned_or_mixed_quad_i64(
+                                    wq, t * pc.K, col_base, pc.K, act_dt,
+                                    row_exp_adj, tile_acc, tile_dirty, nf_tok
+                                );
+                            }
+                        }
+                        if (general_ts21) {
+                            if (nf_tok == 0u && !lsi4_i64_is_zero(tile_acc.acc)) {
+                                if (tile_dirty == 0u) {
+                                    tile_acc = sticky_acc_i64_canonicalize(tile_acc);
+                                }
+                                if (sticky_dirty == 0u && !lsi4_i64_is_zero(a_tok.acc)) {
+                                    a_tok = sticky_acc_i64_canonicalize(a_tok);
+                                }
+                                sticky_dirty = 1u;
+                                a_tok = sticky_acc_i64_merge(a_tok, scale_sticky_i64_by_f32_ldexp21_int(tile_acc, ts_b));
+                            }
+                        } else {
+                            a_tok = tile_acc;
+                            sticky_dirty = tile_dirty;
                         }
                     }
                     if (nf_tok != 0u) {

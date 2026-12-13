@@ -161,11 +161,12 @@ uint finalize_sticky_i64_with_optional_addends_int(
         zero_neg = (sum_neg_sign ^ neg_scale) & 1u;
     }
 
-    if (has_bias) {
-        merge_f32_bits_addend_into_sticky_i64(bias_f32_bits, scaled_sum, nonfin_bits, zero_neg);
-    }
-    if (has_acc_prev) {
-        merge_f32_bits_addend_into_sticky_i64(acc_prev_f32_bits, scaled_sum, nonfin_bits, zero_neg);
+    uint add_mask = (has_bias ? 1u : 0u) | (has_acc_prev ? 2u : 0u);
+    while (add_mask != 0u) {
+        uint bit = add_mask & (~add_mask + 1u);
+        add_mask ^= bit;
+        uint ab = (bit == 1u) ? bias_f32_bits : acc_prev_f32_bits;
+        merge_f32_bits_addend_into_sticky_i64(ab, scaled_sum, nonfin_bits, zero_neg);
     }
 
     if (nonfin_bits == 0u && lsi4_i64_is_zero(scaled_sum.acc)) {

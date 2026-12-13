@@ -6,12 +6,14 @@
 #extension GL_KHR_shader_subgroup_arithmetic : require
 #extension GL_KHR_shader_subgroup_shuffle : require
 #extension GL_KHR_shader_subgroup_ballot : require
+#extension GL_EXT_control_flow_attributes : require
 #if LSI4_VK_USE_INT64 == 1
 #extension GL_ARB_gpu_shader_int64 : require
 #endif
 
 // gpu_vulkan/backbone/attention_ops.comp — Vendor-Neutral Vulkan 1.3 Tiled Online-Softmax
-// Multi-Head & Grouped-Query Attention (Decode N=1, Causal Prefill, and Bidirectional).
+// Multi-Head & Grouped-Query Attention (Decode N=1, Causal Prefill, and Bidirectional;
+// Core Rule 14 Exact StickyAccI64 Dot/Softmax/PV Reductions, Zero u128, Zero Double-Rounding).
 //
 // Modes (selected at offline compile time via -DLSI4_VK_ATTN_MODE=<0|1>):
 //   0: attn_decode_n1_gqa    — Single-token (N=1) GQA/MHA online-softmax decode reading
@@ -21,17 +23,20 @@
 //                              (is_causal=0) over standalone Q/K/V[N, H, D] for SigLIP/Audio.
 //
 // What this module computes:
-//   Streams arbitrary-length KV sequences in workgroup-sized tiles using numerically stable
-//   online softmax (running max m_run and normalizer l_run) in FP32 with <= 3,328 B shared
-//   memory (well within Vulkan 1.3's 16,384 B minimum limit) and subgroup-size-agnostic
-//   reductions across S in {8, 16, 32, 64, 128}.
+//   Streams arbitrary-length KV sequences in fixed-width ATTN_TILE_K = min(128, SPEC_LOCAL_SIZE_X)
+//   tiles using numerically stable online softmax (running max m_run and exact StickyAccI64
+//   normalizer l_run) with <= 6,400 B shared memory (well within Vulkan 1.3's 16,384 B minimum
+//   limit) and exact subgroup-size-agnostic reductions across S in {8, 16, 32, 64, 128}.
 //
 // Why its math is exact:
-//   Upcasts Q, K, and V to FP32 and scales exact dot products via (Q @ K^T) * scale
-//   (exact exponent shift when scale is a power of two, matching gpu_amd/rdna4/backbone/attention_ops.hpp 1:1).
-//   Online-softmax tile rescaling alpha = exp(m_run - m_new) preserves FP32 equivalence
-//   without intermediate score materialization or exponent overflow, casting once at the
-//   output boundary via canonical integer RNE bijections to FP32, BF16, or FP16.
+//   - Q @ K^T dot products accumulate exact 48-bit products in 62-bit StickyAccI64, apply pc.scale
+//     via exact exponent shift when scale is a power of two (or StickyAccI64 post-scale otherwise),
+//     and cast once to FP32 before softmax exp(score - m_new).
+//   - Softmax denominator tiles (l_tile) and running normalizer (l_run * alpha + l_tile) accumulate
+//     in exact StickyAccI64 invariant to workgroup/subgroup size (0 FP32 reduction-tree drift).
+//   - Online-softmax P @ V accumulation stays in 62-bit StickyAccI64 across all tiles (`s_out_sticky`)
+//     and applies inv_l in StickyAccI64 right before the single canonical integer RNE output cast
+//     to FP32, BF16, or FP16 (zero intermediate FP32 rounding, zero double-rounding, zero u128).
 //
 // Used by:
 //   - Compiled by gpu_vulkan/build_and_audit.py ->
@@ -40,7 +45,7 @@
 //
 // Calls:
 //   - gpu_vulkan/common/{storage_accessors, subgroup_ops}.glsl
-//   - gpu_vulkan/include/integer_float_bijections.glsl (0 u128 includes).
+//   - gpu_vulkan/include/{integer_float_bijections, splitk_epilogue_common}.glsl (0 u128 includes).
 
 #ifndef LSI4_VK_ATTN_MODE
 #define LSI4_VK_ATTN_MODE 0
@@ -48,6 +53,7 @@
 
 #include "storage_accessors.glsl"
 #include "subgroup_ops.glsl"
+#include "splitk_epilogue_common.glsl"
 
 LSI4_VK_DECLARE_LOCAL_SIZE_1D()
 
@@ -83,24 +89,159 @@ layout(push_constant) uniform AttnBatchedPush {
 } pc;
 #endif
 
-// Total shared memory = (256 + 256 + 2 * SPEC_LOCAL_SIZE_X) * 4 B + subgroup_ops <= 4,352 B <= 16,384 B.
-shared float s_q[256];
-shared float s_scores[LSI4_VK_SPEC_LOCAL_SIZE_X];
-shared float s_out[256];
-shared float s_red_vw[LSI4_VK_SPEC_LOCAL_SIZE_X];
+// Fixed 128-key tile keeps online-softmax tile boundaries identical across lx=128 and lx=256.
+// Total shared memory = 1,024 (s_q_bits) + 512 (s_scores_bits) + 4,096 (s_out_sticky)
+//                     + 512 (s_sg_sticky) + 256 (subgroup_ops) = 6,400 B <= 16,384 B.
+shared uint s_q_bits[256];
+shared uint s_scores_bits[128];
+shared uvec4 s_out_sticky[256];
+shared uvec4 s_sg_sticky[LSI4_VK_SPEC_SG_RED_SLOTS];
 
 const float NEG_INF_F32 = -3.402823466e38;
+
+void attn_merge_sticky_state(
+    inout StickyAccI64 a,
+    inout uint nf_a,
+    inout uint zneg_a,
+    StickyAccI64 b,
+    uint nf_b,
+    uint zneg_b
+) {
+    if (nf_a != 0u || nf_b != 0u) {
+        uint lhs = (nf_a != 0u)
+            ? nf_a
+            : (lsi4_i64_is_zero(a.acc)
+                ? (zneg_a << 31u)
+                : (lsi4_i64_is_neg(a.acc) ? 0xBF800000u : 0x3F800000u));
+        uint rhs = (nf_b != 0u)
+            ? nf_b
+            : (lsi4_i64_is_zero(b.acc)
+                ? (zneg_b << 31u)
+                : (lsi4_i64_is_neg(b.acc) ? 0xBF800000u : 0x3F800000u));
+        nf_a = ieee_nonfin_add_bits_int(lhs, rhs);
+        return;
+    }
+    bool a_z = lsi4_i64_is_zero(a.acc);
+    bool b_z = lsi4_i64_is_zero(b.acc);
+    if (b_z) {
+        if (a_z) {
+            zneg_a &= zneg_b;
+        }
+        return;
+    }
+    if (a_z) {
+        a = b;
+        zneg_a = 0u;
+        return;
+    }
+    a = sticky_acc_i64_merge(a, b);
+    if (lsi4_i64_is_zero(a.acc)) {
+        zneg_a = 0u;
+    }
+}
+
+void attn_accum_f32_prod_bits(
+    uint ab,
+    uint bb,
+    inout StickyAccI64 acc,
+    inout uint nf,
+    inout uint zero_neg
+) {
+    uint sig_a, fl_a, nf_a, sig_b, fl_b, nf_b;
+    int exp_a, exp_b;
+    decompose_f32_bits_to_post_scale_int(ab, sig_a, exp_a, fl_a, nf_a);
+    decompose_f32_bits_to_post_scale_int(bb, sig_b, exp_b, fl_b, nf_b);
+    if (nf_a != 0u || nf_b != 0u) {
+        uint pnf = ieee_nonfin_mul_bits_int(ab, bb);
+        uint lhs = (nf != 0u)
+            ? nf
+            : (lsi4_i64_is_zero(acc.acc)
+                ? (zero_neg << 31u)
+                : (lsi4_i64_is_neg(acc.acc) ? 0xBF800000u : 0x3F800000u));
+        nf = ieee_nonfin_add_bits_int(lhs, pnf);
+        return;
+    }
+    if (sig_a == 0u || sig_b == 0u) {
+        if (nf == 0u && lsi4_i64_is_zero(acc.acc)) {
+            uint pneg_bit = (((fl_a ^ fl_b) & LSI4_POST_SCALE_FLAG_NEGATIVE) != 0u) ? 1u : 0u;
+            zero_neg &= pneg_bit;
+        }
+        return;
+    }
+    if (nf != 0u) {
+        return;
+    }
+    uint hi, lo;
+    umulExtended(sig_a, sig_b, hi, lo);
+    Lsi4U64 mag48 = lsi4_u64_from_uvec2(uvec2(lo, hi));
+    bool neg = (((fl_a ^ fl_b) & LSI4_POST_SCALE_FLAG_NEGATIVE) != 0u);
+    StickyAccI64 term = StickyAccI64(lsi4_i64_from_sign_mag(neg, mag48), (exp_a + exp_b) - 48);
+    acc = sticky_acc_i64_merge(acc, term);
+    if (lsi4_i64_is_zero(acc.acc)) {
+        zero_neg = 0u;
+    }
+}
+
+void attn_scale_sticky_i64(
+    inout StickyAccI64 acc,
+    inout uint nf,
+    inout uint zero_neg,
+    uint scale_bits
+) {
+    uint s_sig, s_fl, s_nf;
+    int s_exp;
+    decompose_f32_bits_to_post_scale_int(scale_bits, s_sig, s_exp, s_fl, s_nf);
+    if (nf != 0u || s_nf != 0u) {
+        uint lhs = (nf != 0u)
+            ? nf
+            : (lsi4_i64_is_zero(acc.acc)
+                ? (zero_neg << 31u)
+                : (lsi4_i64_is_neg(acc.acc) ? 0xBF800000u : 0x3F800000u));
+        nf = ieee_nonfin_mul_bits_int(lhs, scale_bits);
+        acc = sticky_acc_i64_zero();
+        return;
+    }
+    if (s_sig == 0u || lsi4_i64_is_zero(acc.acc)) {
+        uint acc_neg = lsi4_i64_is_zero(acc.acc) ? zero_neg : (lsi4_i64_is_neg(acc.acc) ? 1u : 0u);
+        uint s_neg = ((s_fl & LSI4_POST_SCALE_FLAG_NEGATIVE) != 0u) ? 1u : 0u;
+        acc = sticky_acc_i64_zero();
+        zero_neg = acc_neg ^ s_neg;
+        return;
+    }
+    acc = apply_int_post_scale_sticky_i64(acc, s_sig, s_exp, s_fl);
+    if (lsi4_i64_is_zero(acc.acc)) {
+        zero_neg = 0u;
+    }
+}
+
+uint attn_encode_sticky_i64(StickyAccI64 acc, uint nf, uint zero_neg, uint out_dt) {
+    return (nf == 0u && lsi4_i64_is_zero(acc.acc))
+        ? ((zero_neg != 0u) ? ((out_dt == LSI4_GPU_DTYPE_F32) ? 0x80000000u : 0x8000u) : 0u)
+        : encode_sticky_i64_or_nonfin_to_dtype_int(acc, nf, out_dt);
+}
+
+uvec4 attn_pack_sticky_uvec4(StickyAccI64 acc, uint nf, uint zero_neg) {
+    uvec2 u = lsi4_i64_to_uvec2(acc.acc);
+    return uvec4(u.x, u.y, uint(acc.exp2), (nf != 0u) ? nf : (zero_neg & 1u));
+}
+
+void attn_unpack_sticky_uvec4(uvec4 w, out StickyAccI64 acc, out uint nf, out uint zero_neg) {
+    acc = StickyAccI64(lsi4_i64_from_uvec2(w.xy), int(w.z));
+    nf = (w.w > 1u) ? w.w : 0u;
+    zero_neg = (w.w <= 1u) ? (w.w & 1u) : 0u;
+}
 
 float attn_wg_max_f32(float val, uint lid) {
     float sg_m = subgroupMax(val);
     uint sg_id = gl_SubgroupID;
-    uint sg_cnt = LSI4_VK_SPEC_NUM_SUBGROUPS;
+    uint sg_cnt = gl_NumSubgroups;
     if (subgroupElect()) {
         s_sg_red_u32[sg_id] = floatBitsToUint(sg_m);
     }
     barrier();
     if (lid == 0u) {
         float best = NEG_INF_F32;
+        [[dont_unroll]]
         for (uint i = 0u; i < sg_cnt; ++i) {
             best = max(best, uintBitsToFloat(s_sg_red_u32[i]));
         }
@@ -110,58 +251,66 @@ float attn_wg_max_f32(float val, uint lid) {
     return uintBitsToFloat(s_sg_red_u32[0]);
 }
 
-// Subgroup-size-agnostic (8/16/32/64/128) canonical 32-lane virtual-wave FP32 sum.
-float attn_wg_sum_f32(float val, uint lid) {
-    const uint N_VWAVES = LSI4_VK_SPEC_K_SPLITS;
-    const bool is_sg32_or_wider = LSI4_VK_SPEC_IS_SG32
-        || (LSI4_VK_SPEC_SUBGROUP_SIZE >= 32u && (LSI4_VK_SPEC_SUBGROUP_SIZE & 31u) == 0u);
-    if (is_sg32_or_wider) {
-        precise float s = val;
-        for (uint sh = 1u; sh <= 16u; sh <<= 1u) {
-            float partner = subgroupShuffleXor(s, sh);
-            precise float ns = s + partner;
-            s = ns;
-        }
-        if ((lid & 31u) == 0u) {
-            s_sg_red_u32[lid >> 5u] = floatBitsToUint(s);
-        }
-        barrier();
-    } else {
-        s_red_vw[lid] = val;
-        barrier();
-        for (uint sh = 1u; sh <= 16u; sh <<= 1u) {
-            float s_cur = s_red_vw[lid];
-            float s_par = s_red_vw[lid ^ sh];
+// Subgroup-size-agnostic (8/16/32/64/128) exact StickyAccI64 workgroup sum (0 FP32 tree drift).
+// Uses one unified 2-pass loop so sticky_acc_i64_merge is instantiated at a single call site.
+void attn_wg_sum_sticky_i64(
+    inout StickyAccI64 acc,
+    inout uint nf,
+    inout uint zneg,
+    uint lid
+) {
+    uint sg_sz = gl_SubgroupSize;
+    uint sg_id = gl_SubgroupID;
+    uint sg_cnt = gl_NumSubgroups;
+    [[dont_unroll]]
+    for (uint pass = 0u; pass < 2u; ++pass) {
+        uint step_v = (pass == 0u) ? 1u : 0u;
+        uint limit = (pass == 0u) ? sg_sz : sg_cnt;
+        if (pass == 1u) {
+            if (subgroupElect()) {
+                s_sg_sticky[sg_id] = attn_pack_sticky_uvec4(acc, nf, zneg);
+            }
             barrier();
-            precise float ns = s_cur + s_par;
-            s_red_vw[lid] = ns;
-            barrier();
+            if (lid == 0u) {
+                acc = sticky_acc_i64_zero();
+                nf = 0u;
+                zneg = 1u;
+            }
         }
-        if ((lid & 31u) == 0u) {
-            s_sg_red_u32[lid >> 5u] = floatBitsToUint(s_red_vw[lid]);
+        [[dont_unroll]]
+        while (step_v < limit && (pass == 0u || lid == 0u)) {
+            uvec4 par_w;
+            if (pass == 0u) {
+                uvec4 cur_w = attn_pack_sticky_uvec4(acc, nf, zneg);
+                par_w = uvec4(
+                    subgroupShuffleXor(cur_w.x, step_v),
+                    subgroupShuffleXor(cur_w.y, step_v),
+                    subgroupShuffleXor(cur_w.z, step_v),
+                    subgroupShuffleXor(cur_w.w, step_v)
+                );
+                step_v <<= 1u;
+            } else {
+                par_w = s_sg_sticky[step_v];
+                step_v += 1u;
+            }
+            StickyAccI64 pacc;
+            uint pnf, pzn;
+            attn_unpack_sticky_uvec4(par_w, pacc, pnf, pzn);
+            attn_merge_sticky_state(acc, nf, zneg, pacc, pnf, pzn);
         }
-        barrier();
     }
     if (lid == 0u) {
-        precise float acc = 0.0;
-        for (uint i = 0u; i < N_VWAVES; ++i) {
-            precise float next_acc = acc + uintBitsToFloat(s_sg_red_u32[i]);
-            acc = next_acc;
-        }
-        s_sg_red_u32[0] = floatBitsToUint(acc);
+        s_sg_sticky[0] = attn_pack_sticky_uvec4(acc, nf, zneg);
     }
     barrier();
-    return uintBitsToFloat(s_sg_red_u32[0]);
+    attn_unpack_sticky_uvec4(s_sg_sticky[0], acc, nf, zneg);
 }
 
-void attn_store_typed(uint elem_idx, float val, uint out_dt) {
-    uint fbits = floatBitsToUint(val);
+void attn_store_encoded(uint elem_idx, uint enc, uint out_dt) {
     if (out_dt == LSI4_GPU_DTYPE_F32) {
-        out_buf.data[elem_idx] = fbits;
-    } else if (out_dt == LSI4_GPU_DTYPE_F16) {
-        LSI4_ATOMIC_STORE_U16_SLOT(out_buf.data, elem_idx, f32_bits_to_f16_rne_int(fbits));
+        out_buf.data[elem_idx] = enc;
     } else {
-        LSI4_ATOMIC_STORE_U16_SLOT(out_buf.data, elem_idx, f32_bits_to_bf16_rne_int(fbits));
+        LSI4_ATOMIC_STORE_U16_SLOT(out_buf.data, elem_idx, enc);
     }
 }
 
@@ -199,57 +348,123 @@ void main() {
     uint q_base = (q_tok * pc.n_q_heads + h_q) * pc.head_dim;
 
     for (uint d = lid; d < pc.head_dim; d += LSI4_VK_SPEC_LOCAL_SIZE_X) {
-        s_q[d] = uintBitsToFloat(LSI4_LOAD_ACT_F32_BITS(q_buf.data, q_base + d, q_dt));
-        s_out[d] = 0.0;
+        s_q_bits[d] = LSI4_LOAD_ACT_F32_BITS(q_buf.data, q_base + d, q_dt);
     }
     barrier();
 
+    bool even_out_u16 = (out_dt != LSI4_GPU_DTYPE_F32)
+        && ((pc.head_dim & 1u) == 0u)
+        && ((q_base & 1u) == 0u)
+        && (LSI4_VK_SPEC_SUBGROUP_SIZE >= 2u);
+
+    if (kv_len == 0u) {
+        for (uint d = lid; d < pc.head_dim; d += LSI4_VK_SPEC_LOCAL_SIZE_X) {
+            attn_store_encoded(q_base + d, 0u, out_dt);
+        }
+        return;
+    }
+
     float m_run = NEG_INF_F32;
     float l_run = 0.0;
-    uint tile_sz = LSI4_VK_SPEC_LOCAL_SIZE_X;
+    uint scale_bits = floatBitsToUint(pc.scale);
+    bool scale_is_pow2 = ((scale_bits & 0x807FFFFFu) == 0u && scale_bits != 0u && scale_bits < 0x7F800000u);
+    int scale_exp_delta = int(scale_bits >> 23u) - 127;
+    uint tile_sz = min(128u, LSI4_VK_SPEC_LOCAL_SIZE_X);
 
+    [[dont_unroll]]
     for (uint k0 = 0u; k0 < kv_len; k0 += tile_sz) {
         uint tile_cnt = min(tile_sz, kv_len - k0);
+        bool is_last_tile = (k0 + tile_sz >= kv_len);
         float my_score = NEG_INF_F32;
         if (lid < tile_cnt) {
             uint k_pos = k0 + lid;
             uint k_base = kv_interleaved
                 ? ((k_pos * pc.n_kv_heads + h_kv) * pc.head_dim)
                 : ((h_kv * pc.max_seq_len + k_pos) * pc.head_dim);
-            float dot_val = 0.0;
+            StickyAccI64 dot_acc = sticky_acc_i64_zero();
+            uint dot_nf = 0u;
+            uint dot_zn = 0u;
+            [[dont_unroll]]
             for (uint d = 0u; d < pc.head_dim; ++d) {
-                float kv = uintBitsToFloat(LSI4_LOAD_ACT_F32_BITS(k_buf.data, k_base + d, kv_dt));
-                dot_val += s_q[d] * kv;
+                uint kb = LSI4_LOAD_ACT_F32_BITS(k_buf.data, k_base + d, kv_dt);
+                attn_accum_f32_prod_bits(s_q_bits[d], kb, dot_acc, dot_nf, dot_zn);
             }
-            my_score = dot_val * pc.scale;
+            if (scale_is_pow2 && dot_nf == 0u && !lsi4_i64_is_zero(dot_acc.acc)) {
+                dot_acc.exp2 += scale_exp_delta;
+            }
+            float dot_f = uintBitsToFloat(attn_encode_sticky_i64(dot_acc, dot_nf, dot_zn, LSI4_GPU_DTYPE_F32));
+            if (scale_is_pow2) {
+                my_score = dot_f;
+            } else {
+                precise float sc = dot_f * pc.scale;
+                my_score = sc;
+            }
         }
 
         float m_tile = attn_wg_max_f32(my_score, lid);
         float m_new = max(m_run, m_tile);
-        float alpha = (l_run > 0.0) ? exp(m_run - m_new) : 0.0;
+        float alpha = (k0 > 0u) ? exp(m_run - m_new) : 0.0;
+        uint alpha_bits = floatBitsToUint(alpha);
         float my_p = (lid < tile_cnt) ? exp(my_score - m_new) : 0.0;
-        s_scores[lid] = my_p;
-        float l_tile = attn_wg_sum_f32(my_p, lid);
+        uint my_p_bits = floatBitsToUint(my_p);
+        if (lid < tile_cnt) {
+            s_scores_bits[lid] = my_p_bits;
+        }
 
-        for (uint d = lid; d < pc.head_dim; d += tile_sz) {
-            float acc = s_out[d] * alpha;
+        StickyAccI64 p_acc = (lid < tile_cnt && (my_p_bits & 0x7FFFFFFFu) != 0u && (my_p_bits & 0x7FFFFFFFu) < 0x7F800000u)
+            ? unpack_ieee_f32_bits_to_sticky_i64(my_p_bits)
+            : sticky_acc_i64_zero();
+        uint p_nf = (lid < tile_cnt && (my_p_bits & 0x7FFFFFFFu) >= 0x7F800000u) ? my_p_bits : 0u;
+        uint p_zn = (lid < tile_cnt) ? (my_p_bits >> 31u) : 1u;
+        // attn_wg_sum_sticky_i64 executes two barriers, publishing s_scores_bits to the whole WG.
+        attn_wg_sum_sticky_i64(p_acc, p_nf, p_zn, lid);
+        float l_tile = uintBitsToFloat(attn_encode_sticky_i64(p_acc, p_nf, p_zn, LSI4_GPU_DTYPE_F32));
+        precise float l_scaled = l_run * alpha;
+        precise float l_next = l_scaled + l_tile;
+        l_run = (k0 == 0u) ? l_tile : l_next;
+        m_run = m_new;
+
+        uint inv_l_bits = 0u;
+        if (is_last_tile) {
+            float inv_l = (l_run > 0.0) ? (1.0 / l_run) : 0.0;
+            inv_l_bits = floatBitsToUint(inv_l);
+        }
+
+        [[dont_unroll]]
+        for (uint d = lid; d < pc.head_dim; d += LSI4_VK_SPEC_LOCAL_SIZE_X) {
+            StickyAccI64 pv_acc = sticky_acc_i64_zero();
+            uint pv_nf = 0u;
+            uint pv_zn = 0u;
+            if (k0 > 0u) {
+                attn_unpack_sticky_uvec4(s_out_sticky[d], pv_acc, pv_nf, pv_zn);
+                attn_scale_sticky_i64(pv_acc, pv_nf, pv_zn, alpha_bits);
+            }
+            [[dont_unroll]]
             for (uint t = 0u; t < tile_cnt; ++t) {
                 uint k_pos = k0 + t;
                 uint v_base = kv_interleaved
                     ? ((k_pos * pc.n_kv_heads + h_kv) * pc.head_dim)
                     : ((h_kv * pc.max_seq_len + k_pos) * pc.head_dim);
-                float vv = uintBitsToFloat(LSI4_LOAD_ACT_F32_BITS(v_buf.data, v_base + d, kv_dt));
-                acc += s_scores[t] * vv;
+                uint vb = LSI4_LOAD_ACT_F32_BITS(v_buf.data, v_base + d, kv_dt);
+                attn_accum_f32_prod_bits(s_scores_bits[t], vb, pv_acc, pv_nf, pv_zn);
             }
-            s_out[d] = acc;
+            if (is_last_tile) {
+                attn_scale_sticky_i64(pv_acc, pv_nf, pv_zn, inv_l_bits);
+                uint enc = attn_encode_sticky_i64(pv_acc, pv_nf, pv_zn, out_dt);
+                if (even_out_u16) {
+                    uint opartner = subgroupShuffleXor(enc, 1u);
+                    if ((lid & 1u) == 0u) {
+                        out_buf.data[(q_base + d) >> 1u] = (enc & 0xFFFFu) | ((opartner & 0xFFFFu) << 16u);
+                    }
+                } else {
+                    attn_store_encoded(q_base + d, enc, out_dt);
+                }
+            } else {
+                s_out_sticky[d] = attn_pack_sticky_uvec4(pv_acc, pv_nf, pv_zn);
+            }
         }
-        barrier();
-        m_run = m_new;
-        l_run = l_run * alpha + l_tile;
-    }
-
-    float inv_l = (l_run > 0.0) ? (1.0 / l_run) : 0.0;
-    for (uint d = lid; d < pc.head_dim; d += tile_sz) {
-        attn_store_typed(q_base + d, s_out[d] * inv_l, out_dt);
+        if (!is_last_tile) {
+            barrier();
+        }
     }
 }

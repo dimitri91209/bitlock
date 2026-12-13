@@ -17,7 +17,7 @@
 //   -DLSI4_VK_DEQUANT_MODE=2: dequant_raw_to_f32 (raw float/INT8/INT4/NVFP4/NF4/GPTQ dequant).
 //   -DLSI4_VK_DEQUANT_MODE=3: csr_patch_gemm_f32 (subgroup-agnostic 64-lane pairwise CSR patch).
 //   -DLSI4_VK_DEQUANT_MODE=4: dequant_swizzled_tile_to_f32 (explicit dequantize=True swizzled
-//       [16 x 64] tile decoder across subformats 1..25, 31 & scale_fmt 0..5).
+//       [16 x 64] tile decoder across subformats 1..31 & scale_fmt 0..5).
 //
 // Why its math is exact:
 //   Every decode, scale multiplication, and CSR reduction executes strictly in pure-integer
@@ -31,7 +31,7 @@
 //
 // Calls:
 //   - gpu_vulkan/include/{integer_float_bijections, splitk_epilogue_common}.glsl,
-//     gpu_vulkan/common/{storage_accessors, packed_float_unpack, bf16_int_peel_unpack}.glsl.
+//     gpu_vulkan/common/{storage_accessors, packed_float_unpack}.glsl.
 
 #ifndef LSI4_VK_DEQUANT_MODE
 #define LSI4_VK_DEQUANT_MODE 0
@@ -40,8 +40,9 @@
 #include "integer_float_bijections.glsl"
 #include "storage_accessors.glsl"
 #if LSI4_VK_DEQUANT_MODE == 4
+#define LSI4_VK_ENABLE_SUB30_UNPACK 1
 #include "packed_float_unpack.glsl"
-#include "bf16_int_peel_unpack.glsl"
+#define LSI4_DEQUANT_PLANES_READ(w) (planes_buf.data[(w)])
 #endif
 
 #if LSI4_VK_DEQUANT_MODE == 0
@@ -511,91 +512,23 @@ void main() {
     }
 
     uint bo_iu8 = (j >> 4u) * 256u + ((((j >> 3u) & 1u) << 4u) | r) * 8u + (j & 7u);
-    if (subfmt == LSI4_GPU_TILE_SUBFMT_BF16_INT_PEEL) {
-        uint g = j >> 4u;
-        uint jb = j & 7u;
-        uint half16 = (j >> 3u) & 1u;
-        uint lane32 = (half16 << 4u) | r;
-        uint b5 = g * 8u + jb;
-
-        uint tcount = (aux_rel - va_rel) >> 10u;
-        uint va_tile_w = ((p_off + va_rel) >> 2u) + t_idx * 256u;
-        uint aux_base_w = (p_off + aux_rel) >> 2u;
-        uint rb_u16_tile_off = planes_buf.data[aux_base_w + t_idx];
-        uint total_rb_u16 = planes_buf.data[aux_base_w + tcount];
-        uint sec_b2_base_w = aux_base_w + ((tcount + 2u) & ~1u);
-        uint sec_b2_u16_base = sec_b2_base_w << 1u;
-        uint sec_b3_base_w = sec_b2_base_w + (((total_rb_u16 + 3u) & ~3u) >> 1u);
-        uint patch_pool_base_w = sec_b3_base_w + tcount * 2u;
-
-        // 1. Compute exclusive halfword prefix sum across lanes 0 .. lane32 - 1 of tile t_idx.
-        uint lane_u16_off = rb_u16_tile_off;
-        for (uint l = 0u; l < lane32; ++l) {
-            uint l_bits = 0u;
-            for (uint lg = 0u; lg < 4u; ++lg) {
-                uint w0 = planes_buf.data[va_tile_w + lg * 64u + l * 2u + 0u];
-                uint w1 = planes_buf.data[va_tile_w + lg * 64u + l * 2u + 1u];
-                l_bits += sub31_qa_word4_bits(w0) + sub31_qa_word4_bits(w1);
-            }
-            lane_u16_off += (l_bits + 15u) >> 4u;
-        }
-
-        // 2. Scan b = 0 .. b5 within lane32 to locate bit_pos and decode in-window zDense -> raw16.
-        uint bit_pos = 0u;
-        int z_dense = 0;
-        for (uint b = 0u; b <= b5; ++b) {
-            uint bg = b >> 3u;
-            uint bjb = b & 7u;
-            uint qa_w = planes_buf.data[va_tile_w + bg * 64u + lane32 * 2u + (bjb >> 2u)];
-            int qa = bitfieldExtract(int(qa_w), int((bjb & 3u) << 3u), 8);
-            uint a = u32_abs_i32(qa);
-            uint bw = sub31_clz_octave_bw(a);
-            if (b == b5) {
-                if (qa != 0) {
-                    uint sh = sub31_clz_octave_shift(a);
-                    uint u16_idx = sec_b2_u16_base + lane_u16_off + (bit_pos >> 4u);
-                    uint bit_off = bit_pos & 15u;
-                    uint w0_idx = u16_idx >> 1u;
-                    uint sh32 = ((u16_idx & 1u) << 4u) + bit_off;
-                    uint raw_u = planes_buf.data[w0_idx] >> sh32;
-                    if (sh32 + bw > 32u) {
-                        raw_u |= (planes_buf.data[w0_idx + 1u] << (32u - sh32));
-                    }
-                    uint u = raw_u & ((1u << bw) - 1u);
-                    z_dense = decode_sub31_in_window_z(qa, a, sh, u);
-                }
-            } else {
-                bit_pos += bw;
-            }
-        }
-        uint raw16 = decode_sub31_zdense_to_raw16(e_top_exp8, z_dense);
-
-        // 3. Apply Section B3 & Section B4 non-duplicating 2-slot escape pool overwrite if active.
-        uint ck_rel_w = planes_buf.data[sec_b3_base_w + t_idx * 2u + 0u];
-        uint lane_mask32 = planes_buf.data[sec_b3_base_w + t_idx * 2u + 1u];
-        if (((lane_mask32 >> lane32) & 1u) != 0u) {
-            uint rank = uint(bitCount(lane_mask32 & ((1u << lane32) - 1u)));
-            uint ck_base = patch_pool_base_w + ck_rel_w;
-            uint pw = planes_buf.data[ck_base + rank];
-            if ((pw & 31u) == b5) {
-                raw16 = (pw >> 5u) & 0xFFFFu;
-            }
-            if ((pw & 0x80000000u) != 0u) {
-                uint extra_rel_w = (pw >> 21u) & 0x3FFu;
-                uint ew0 = planes_buf.data[ck_base + extra_rel_w];
-                uint cnt_m1 = (ew0 >> 21u) & 31u;
-                if ((ew0 & 31u) == b5) {
-                    raw16 = (ew0 >> 5u) & 0xFFFFu;
-                }
-                for (uint wi = 1u; wi < cnt_m1; ++wi) {
-                    uint ew = planes_buf.data[ck_base + extra_rel_w + wi];
-                    if ((ew & 31u) == b5) {
-                        raw16 = (ew >> 5u) & 0xFFFFu;
-                    }
-                }
-            }
-        }
-        out_f32_buf.data[dst_idx] = raw16 << 16u;
+    if (subfmt >= LSI4_GPU_TILE_SUBFMT_BF16_SPLIT15_6P6
+        && subfmt <= LSI4_GPU_TILE_SUBFMT_BF16_SH2_SPLIT) {
+        uint raw16 = 0u;
+        LSI4_DECODE_BF16_SUB26_TO_30_ELEM_RAW16(
+            LSI4_DEQUANT_PLANES_READ,
+            subfmt,
+            (p_off + va_rel) >> 2u,
+            va_off >> 2u,
+            (p_off + aux_rel) >> 2u,
+            aux_off >> 2u,
+            t_idx,
+            e_top_exp8,
+            r,
+            j,
+            raw16
+        );
+        out_f32_buf.data[dst_idx] = bf16_to_f32_bits_int(raw16);
         return;
     }
     if (subfmt == 21u || (subfmt >= 22u && subfmt <= 25u)) {

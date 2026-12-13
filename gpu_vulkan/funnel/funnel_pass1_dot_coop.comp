@@ -732,18 +732,24 @@ void main() {
 
 #elif LSI4_VK_FUNNEL_P1_MODE == 1 // Multi-Token N >= 1 Tier A CoopMat / Tier B OpSDot / Tier C SWAR
 
-// 32 x 32 output tile (2 x 16 rows, 32 tokens), K-step = 16 columns (1 swizzled g-group).
-// Shared memory: Tier A ~7.2 KiB << 16 KiB; Tier B/C ~2.8 KiB << 16 KiB.
+// 32 x 32 output tile (2 x 16 rows, 32 tokens), K-step = 16 columns (1 swizzled g-group)
+// zero-padded to P1_BATCH_K_STRIDE >= SPEC_CM_K so per-16-col activation anchors stay exact
+// across SPEC_CM_K in {8, 16, 32, 64} with 16 B-aligned ColumnMajor mB (VUID-08986).
+// Shared memory: Tier A 7.4..15.1 KiB <= 16 KiB; Tier B/C ~3.1 KiB << 16 KiB.
 #if LSI4_VK_USE_COOPMAT_INT8 == 1
-shared int8_t s_w[32u * 16u];
-shared int8_t s_w_lo[32u * 16u];
-shared int8_t s_x[16u * 32u];
-shared int8_t s_x_b1[16u * 32u];
-shared int8_t s_x_b0[16u * 32u];
-shared int    s_c[32u * 32u];
-shared int    s_w_sum[32];
-shared int    s_w_lo_sum[32];
-shared uint   s_wg_xfl[2];
+const uint P1_BATCH_K_STRIDE = (SPEC_CM_K > 16u) ? SPEC_CM_K : ((SPEC_CM_K == 8u) ? 32u : 16u);
+const uint P1_BATCH_K_WORDS  = P1_BATCH_K_STRIDE >> 2u;
+const uint P1_STAGE_PLANE_W  = 32u * P1_BATCH_K_WORDS;
+const uint P1_OFF_W          = 0u * P1_STAGE_PLANE_W;
+const uint P1_OFF_W_LO       = 1u * P1_STAGE_PLANE_W;
+const uint P1_OFF_X_B2       = 2u * P1_STAGE_PLANE_W;
+const uint P1_OFF_X_B1       = 3u * P1_STAGE_PLANE_W;
+const uint P1_OFF_X_B0       = 4u * P1_STAGE_PLANE_W;
+shared uint s_cm_stage[5u * P1_STAGE_PLANE_W];
+shared int  s_c[32u * 32u];
+shared int  s_w_sum[32];
+shared int  s_w_lo_sum[32];
+shared uint s_wg_xfl[2];
 #else
 shared uint s_w_u32[32u * 4u];
 shared uint s_w_lo_u32[32u * 4u];
@@ -792,6 +798,11 @@ void main() {
     // Each thread owns 4 (W=256), 8 (W=128), or 16 (W=64) outputs in the 32x32 tile.
     StickyAccI64 acc[P1_BATCH_OWN_N];
     for (uint o = 0u; o < P1_BATCH_OWN_N; ++o) acc[o] = sticky_acc_i64_zero();
+#if LSI4_VK_USE_COOPMAT_INT8 == 1
+    for (uint z = lid; z < 5u * P1_STAGE_PLANE_W; z += LSI4_VK_SPEC_LOCAL_SIZE_X) {
+        s_cm_stage[z] = 0u;
+    }
+#endif
     if (lid < 32u) s_x_nf[lid] = 0u;
     barrier();
 
@@ -862,26 +873,18 @@ void main() {
                             uint b0_v = uint(q23) & 0xFFu;
                             if (b1_v != 0u) hb1 = 1u;
                             if (b0_v != 0u) hb0 = 1u;
-#if LSI4_VK_USE_COOPMAT_INT8 == 1
-                            s_x[(c0 + j) * 32u + t_loc] = int8_t(b2_v);
-                            s_x_b1[(c0 + j) * 32u + t_loc] = int8_t(int(b1_v) - 128);
-                            s_x_b0[(c0 + j) * 32u + t_loc] = int8_t(int(b0_v) - 128);
-#else
                             b2w |= (uint(b2_v) & 0xFFu) << (j * 8u);
                             b1w |= b1_v << (j * 8u);
                             b0w |= b0_v << (j * 8u);
-#endif
                         }
-                    } else {
-#if LSI4_VK_USE_COOPMAT_INT8 == 1
-                        for (uint j = 0u; j < 4u; ++j) {
-                            s_x[(c0 + j) * 32u + t_loc] = int8_t(0);
-                            s_x_b1[(c0 + j) * 32u + t_loc] = int8_t(-128);
-                            s_x_b0[(c0 + j) * 32u + t_loc] = int8_t(-128);
-                        }
-#endif
                     }
-#if LSI4_VK_USE_COOPMAT_INT8 == 0
+#if LSI4_VK_USE_COOPMAT_INT8 == 1
+                    uint x_col_w = (SPEC_CM_K == 8u && wi >= 2u) ? (wi + 2u) : wi;
+                    uint x_dst = t_loc * P1_BATCH_K_WORDS + x_col_w;
+                    s_cm_stage[P1_OFF_X_B2 + x_dst] = b2w;
+                    s_cm_stage[P1_OFF_X_B1 + x_dst] = b1w ^ 0x80808080u;
+                    s_cm_stage[P1_OFF_X_B0 + x_dst] = b0w ^ 0x80808080u;
+#else
                     s_x_u32[t_loc * 4u + wi] = b2w;
                     s_x_b1_u32[t_loc * 4u + wi] = b1w;
                     s_x_b0_u32[t_loc * 4u + wi] = b0w;
@@ -926,22 +929,16 @@ void main() {
                         }
                     }
 #if LSI4_VK_USE_COOPMAT_INT8 == 1
-                    int psum = 0;
-                    for (uint b = 0u; b < 4u; ++b) {
-                        int bv = bitfieldExtract(int(w_word), int(b * 8u), 8);
-                        s_w[r_loc * 16u + w4 * 4u + b] = int8_t(bv);
-                        psum += bv;
-                    }
+                    uint w_col_w = (SPEC_CM_K == 8u && w4 >= 2u) ? (w4 + 2u) : w4;
+                    uint w_dst = r_loc * P1_BATCH_K_WORDS + w_col_w;
+                    s_cm_stage[P1_OFF_W + w_dst] = w_word;
+                    int psum = vk_dot4_ss_i32(w_word, 0x01010101u, 0);
                     psum += subgroupShuffleXor(psum, 2u);
                     psum += subgroupShuffleXor(psum, 1u);
                     if (w4 == 0u) s_w_sum[r_loc] = psum;
                     if (has_lo4) {
-                        int plsum = 0;
-                        for (uint b = 0u; b < 4u; ++b) {
-                            int blv = bitfieldExtract(int(w_lo_word), int(b * 8u), 8);
-                            s_w_lo[r_loc * 16u + w4 * 4u + b] = int8_t(blv);
-                            plsum += blv;
-                        }
+                        s_cm_stage[P1_OFF_W_LO + w_dst] = w_lo_word;
+                        int plsum = vk_dot4_ss_i32(w_lo_word, 0x01010101u, 0);
                         plsum += subgroupShuffleXor(plsum, 2u);
                         plsum += subgroupShuffleXor(plsum, 1u);
                         if (w4 == 0u) s_w_lo_sum[r_loc] = plsum;
@@ -970,7 +967,7 @@ void main() {
             uint any_b0 = s_wg_xfl[1];
             uint m_tiles = 32u / SPEC_CM_M;
             uint n_tiles = 32u / SPEC_CM_N;
-            uint k_tiles = 16u / SPEC_CM_K;
+            uint k_tiles = (SPEC_CM_K == 8u) ? 2u : 1u;
             uint tot_tiles = m_tiles * n_tiles;
 
             // Limb pass: b2 (pass 0), b1 (pass 1 if any_b1), b0 (pass 2 if any_b0).
@@ -996,21 +993,14 @@ void main() {
                         coopmat<int, gl_ScopeSubgroup, SPEC_CM_M, SPEC_CM_N, gl_MatrixUseAccumulator> mC =
                             coopmat<int, gl_ScopeSubgroup, SPEC_CM_M, SPEC_CM_N, gl_MatrixUseAccumulator>(0);
                         for (uint tk = 0u; tk < k_tiles; ++tk) {
-                            uint k0 = tk * SPEC_CM_K;
+                            uint k0_w = tk * 4u;
+                            uint a_base = ((wp == 0u) ? P1_OFF_W : P1_OFF_W_LO) + tm * P1_BATCH_K_WORDS + k0_w;
+                            uint b_plane = (limb == 0u) ? P1_OFF_X_B2 : ((limb == 1u) ? P1_OFF_X_B1 : P1_OFF_X_B0);
+                            uint b_base = b_plane + tn * P1_BATCH_K_WORDS + k0_w;
                             coopmat<int8_t, gl_ScopeSubgroup, SPEC_CM_M, SPEC_CM_K, gl_MatrixUseA> mA;
                             coopmat<int8_t, gl_ScopeSubgroup, SPEC_CM_K, SPEC_CM_N, gl_MatrixUseB> mB;
-                            if (wp == 0u) {
-                                coopMatLoad(mA, s_w, tm * 16u + k0, 16u, gl_CooperativeMatrixLayoutRowMajor);
-                            } else {
-                                coopMatLoad(mA, s_w_lo, tm * 16u + k0, 16u, gl_CooperativeMatrixLayoutRowMajor);
-                            }
-                            if (limb == 0u) {
-                                coopMatLoad(mB, s_x, k0 * 32u + tn, 32u, gl_CooperativeMatrixLayoutRowMajor);
-                            } else if (limb == 1u) {
-                                coopMatLoad(mB, s_x_b1, k0 * 32u + tn, 32u, gl_CooperativeMatrixLayoutRowMajor);
-                            } else {
-                                coopMatLoad(mB, s_x_b0, k0 * 32u + tn, 32u, gl_CooperativeMatrixLayoutRowMajor);
-                            }
+                            coopMatLoad(mA, s_cm_stage, a_base, P1_BATCH_K_WORDS, gl_CooperativeMatrixLayoutRowMajor);
+                            coopMatLoad(mB, s_cm_stage, b_base, P1_BATCH_K_WORDS, gl_CooperativeMatrixLayoutColumnMajor);
                             mC = coopMatMulAdd(mA, mB, mC);
                         }
                         coopMatStore(mC, s_c, tm * 32u + tn, 32u, gl_CooperativeMatrixLayoutRowMajor);
@@ -1126,8 +1116,8 @@ void main() {
                     }
                 }
             }
-            barrier();
 #endif
+            barrier();
         }
     }
 
@@ -1896,10 +1886,10 @@ void main() {
                             ? uvec2(s_shm[sg_base + t_save * S7_ROW_U32 + h_save + 0u], s_shm[sg_base + t_save * S7_ROW_U32 + h_save + 1u])
                             : uvec2(0u);
                         uvec2 sv_b1 = (sg_lane < 32u)
-                            ? uvec2(s_shm[sg_base + t_save * S7_ROW_U32 + 4u + h_save + 0u], s_shm[sg_base + t_save * S7_ROW_U32 + 4u + 1u])
+                            ? uvec2(s_shm[sg_base + t_save * S7_ROW_U32 + 4u + h_save + 0u], s_shm[sg_base + t_save * S7_ROW_U32 + 4u + h_save + 1u])
                             : uvec2(0u);
                         uvec2 sv_b0 = (sg_lane < 32u)
-                            ? uvec2(s_shm[sg_base + t_save * S7_ROW_U32 + 8u + h_save + 0u], s_shm[sg_base + t_save * S7_ROW_U32 + 8u + 1u])
+                            ? uvec2(s_shm[sg_base + t_save * S7_ROW_U32 + 8u + h_save + 0u], s_shm[sg_base + t_save * S7_ROW_U32 + 8u + h_save + 1u])
                             : uvec2(0u);
                         subgroupMemoryBarrierShared();
                         subgroupBarrier();

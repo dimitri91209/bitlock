@@ -279,7 +279,8 @@ enum Lsi4GpuTileSubformat LSI4_GPU_ENUM_U32 {
     LSI4_GPU_TILE_SUBFMT_BF16_TAPERED10          = 28u,  /* Compact outcome-exact post-lift tapered 10-bit BF16 (c9_lo8 1,024B + [sign,c9_hi1] 256B + EXP8_16 16B = 1,296B) */
     LSI4_GPU_TILE_SUBFMT_BF16_TAPERED9           = 29u,  /* Compact outcome-exact post-lift tapered 9-bit BF16 (c8 1,024B + sign 128B + EXP8_16 16B = 1,168B) */
     LSI4_GPU_TILE_SUBFMT_BF16_SH2_SPLIT          = 30u,  /* Separated-mantissa shifted 2-bit octave + tiered Plane-B exact BF16 (va_slices=5 [sm_hi4 512B | c2 256B | m_lo4 512B] + var aux_region [tile_off + octad hdrs + s1/s2/s3] + EXP8_16 16B; ~1,413B/tile, 100% 2^16 bit-exact) */
-    LSI4_GPU_TILE_SUBFMT_BF16_INT_PEEL           = 31u,  /* Pure-integer two-plane BF16 (Plane-A 1,040B = 8.125 bpw: va_slices=4 [qA int8 1,024B] + EXP8_16 16B; Plane-B aux Sec B1 [rb_tile_u16_offs] + Sec B2 [clz-octave u16 rB stream] + Sec B3 [(ck_rel_w, lane_mask32) 8B] + Sec B4 [non-dup u32 patch_pool]; 0 OpTypeFloat, 100% 2^16 bit-exact) */
+    /* 31u retired (legacy subfmt 31 removed; superseded by U-D2P-BF16(4) = 32u) */
+    LSI4_GPU_TILE_SUBFMT_BF16_D2P_PM4            = 32u,  /* Universal Vulkan 1.3+ pure-integer U-D2P-BF16(4) tile (1,424B = 356 x u32: eTop[4] + pa8[256] + bit-planar m_lo3[3 x 32] + 64K-chunked Row-CSR; 0 OpTypeFloat, 100% 2^16 bit-exact) */
     LSI4_GPU_TILE_SUBFMT_FALLBACK_BLOCK64        = 0xFFu /* Tile-directory sentinel routing to block-64 fallback decoder */
 };
 

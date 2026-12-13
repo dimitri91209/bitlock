@@ -70,6 +70,10 @@ layout(constant_id = 5) const uint LSI4_VK_SPEC_LOCAL_SIZE_X  = uint(LSI4_VK_DEF
 const bool LSI4_VK_SPEC_IS_SG32       = (LSI4_VK_SPEC_SUBGROUP_SIZE == 32u);
 const uint LSI4_VK_SPEC_NUM_SUBGROUPS = LSI4_VK_SPEC_LOCAL_SIZE_X / LSI4_VK_SPEC_SUBGROUP_SIZE;
 const uint LSI4_VK_SPEC_K_SPLITS      = LSI4_VK_SPEC_LOCAL_SIZE_X >> 5u;
+const uint LSI4_VK_SPEC_SG_RED_SLOTS  =
+    (LSI4_VK_SPEC_SUBGROUP_SIZE < 8u)
+        ? LSI4_VK_SPEC_NUM_SUBGROUPS
+        : (LSI4_VK_SPEC_LOCAL_SIZE_X >> 3u);
 
 #define LSI4_VK_DECLARE_LOCAL_SIZE_1D() layout(local_size_x = LSI4_VK_DEFAULT_LOCAL_SIZE_X, local_size_x_id = 5, local_size_y = 1, local_size_z = 1) in;
 #define LSI4_VK_DECLARE_FIXED_LOCAL_SIZE_1D(FIXED_X) layout(local_size_x = FIXED_X, local_size_x_id = 5, local_size_y = 1, local_size_z = 1) in;
@@ -216,7 +220,7 @@ const uint LSI4_GPU_TILE_SUBFMT_BF16_SPLIT8_6P5         = 27u;
 const uint LSI4_GPU_TILE_SUBFMT_BF16_TAPERED10          = 28u;
 const uint LSI4_GPU_TILE_SUBFMT_BF16_TAPERED9           = 29u;
 const uint LSI4_GPU_TILE_SUBFMT_BF16_SH2_SPLIT          = 30u;
-const uint LSI4_GPU_TILE_SUBFMT_BF16_INT_PEEL           = 31u;
+// 31u retired (legacy subfmt 31 removed; superseded by U-D2P-BF16(4) = 32u)
 const uint LSI4_GPU_TILE_SUBFMT_FALLBACK_BLOCK64        = 0xFFu;
 
 const uint LSI4_GPU_TILE_SCALE_NONE          = 0u;

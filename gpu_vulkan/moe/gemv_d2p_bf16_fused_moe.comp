@@ -1,0 +1,427 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 BitLock Maintainers & Contributors
+#version 460
+#extension GL_KHR_shader_subgroup_basic      : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle    : require
+#extension GL_KHR_shader_subgroup_ballot     : require
+#extension GL_EXT_control_flow_attributes    : require
+#if defined(LSI4_VK_USE_INT64) && (LSI4_VK_USE_INT64 == 1)
+#extension GL_ARB_gpu_shader_int64           : require
+#endif
+#if defined(LSI4_VK_USE_INT_DOT) && (LSI4_VK_USE_INT_DOT == 1)
+#extension GL_EXT_integer_dot_product        : require
+#endif
+
+// gpu_vulkan/moe/gemv_d2p_bf16_fused_moe.comp — Single-Launch Slab-Batched Fused Stage-2 +
+// Stage-3 Hot Pure-Integer Decode GEMV for U-D2P-BF16(4) MoE Experts (0 OpTypeFloat, 0 OpUDiv,
+// 0 B LDS, 0 Workgroup Barriers, 0 Inactive-Expert Dispatches).
+//
+// What this shader computes:
+//   1. Executes ALL active `top_k` routed experts in ONE Vulkan compute dispatch:
+//      - `pc.mode == 0u` (`gate + up`, `gz = 2 * top_k`): `proj_kind = gl_WorkGroupID.z & 1u`,
+//        `k_slot = gl_WorkGroupID.z >> 1u`, `x_row = tok`, `x_n_rows = n_tokens`, writing
+//        `gate` into `out_bf16_buf[0 .. n_routes * M)` and `up` into
+//        `out_bf16_buf[n_routes * M .. 2 * n_routes * M)`.
+//      - `pc.mode == 1u` (`down`, `gz = top_k`): `proj_kind = 2u`, `k_slot = gl_WorkGroupID.z`,
+//        `x_row = tok * top_k + k_slot`, `x_n_rows = n_tokens * top_k`, writing compact expert
+//        outputs directly into `out_bf16_buf[(tok * top_k + k_slot) * M + r]`.
+//   2. Maps each workgroup to `MOE_WG_ROWS = LX / 4` rows (64 rows at LX=256, 32 at LX=128) with
+//      4 consecutive lanes per row (`q = lid & 3`, 16 cols/lane) sweeping the full `K` dimension:
+//      - ZERO workgroup barriers and ZERO shared memory (`0 B` LDS) in the entire shader!
+//      - 100% coalesced 16 B `uvec4` `pa4` & 4 B `mLo3` loads, pure-VALU branchless unpack
+//        (`d2p_valu_branchless_pa8_and_mlo3_unpack_exact`, `0` `v_cmp`/`v_cndmask`/`s_wait_alu`),
+//        4-`blk64` 100%-SIMD batch merge, Lean-proved 16-octave exact tail window, 4-lane
+//        parallel 16 B coalesced `Row-CSR` BEFORE end-of-K 2-step quad DPP reduction (`masks 1
+//        & 2`, safe on all `SG in {8..128}`), and non-atomic paired 32-bit BF16 stores via
+//        `subgroupShuffleXor(..., 4u)` (`mask 4 < 8 <= SG` across all `SG in {8..128}`).
+//
+// Why its math is exact:
+//   Certified in UniversalVulkanRuntimeComplexity.lean
+//   (`d2p_valu_branchless_pa8_and_mlo3_unpack_exact`,
+//   `d2p_fast_pa8_xor80_unpack_and_16oct_tail_window_exact`, `voronoiDirtyGateCore13_sound`,
+//   `epilogue_hot_and_indirect_cold_uvec2_split_exact`).
+//
+// Used by:
+//   - `VulkanD2pMoeExpertsPlan` single-launch slab-batched decode (`N <= 8`).
+//
+// Calls:
+//   - Pure-integer 32-bit / Lsi4U64 helpers in `gpu_vulkan/common/d2p_bf16_common.glsl`.
+
+#include "d2p_bf16_common.glsl"
+
+LSI4_VK_DECLARE_LOCAL_SIZE_1D()
+
+layout(std430, binding = 0) readonly buffer SlabU4Buf {
+    uvec4 data[];
+} slab_u4_buf;
+
+layout(std430, binding = 1) readonly buffer XSliceBuf {
+    uvec4 data[];
+} x_slice_buf;
+
+layout(std430, binding = 2) readonly buffer XRawBuf {
+    uint data[];
+} x_raw_buf;
+
+layout(std430, binding = 3) readonly buffer SlabU32Buf {
+    uint data[];
+} slab_u32_buf;
+
+layout(std430, binding = 4) readonly buffer ExpertDescBuf {
+    uvec4 data[];
+} expert_desc_buf;
+
+layout(std430, binding = 5) readonly buffer TopkIdxBuf {
+    uint data[];
+} topk_idx_buf;
+
+layout(std430, binding = 6) coherent buffer OutBf16Buf {
+    uint data[];
+} out_bf16_buf;
+
+layout(std430, binding = 7) coherent buffer ColdIndirectBuf {
+    uint data[];
+} cold_indirect_buf;
+
+layout(std430, binding = 8) writeonly buffer ColdPairsBuf {
+    uvec2 data[];
+} cold_pairs_buf;
+
+layout(push_constant) uniform PushConsts {
+    uint M;
+    uint K;
+    uint n_tokens;
+    uint top_k;
+    uint num_experts;
+    uint mode;       // 0 = gate+up (gz = 2*top_k), 1 = down (gz = top_k)
+    uint tok_offset;
+    uint _pad0;
+} pc;
+
+const uint MOE_WG_ROWS = (LSI4_VK_SPEC_LOCAL_SIZE_X >= 4u) ? (LSI4_VK_SPEC_LOCAL_SIZE_X >> 2u) : 1u;
+
+uint d2p_load_bf16_halfword(uint elem) {
+    return (x_raw_buf.data[elem >> 1u] >> ((elem & 1u) << 4u)) & 0xFFFFu;
+}
+
+uvec4 d2p_shuffle_uvec4(uvec4 v, uint mask) {
+    return uvec4(
+        subgroupShuffleXor(v.x, mask),
+        subgroupShuffleXor(v.y, mask),
+        subgroupShuffleXor(v.z, mask),
+        subgroupShuffleXor(v.w, mask)
+    );
+}
+
+Lsi4I64 d2p_shuffle_i64(Lsi4I64 v, uint mask) {
+    uvec2 uv = lsi4_i64_to_uvec2(v);
+    return lsi4_i64_from_uvec2(uvec2(subgroupShuffleXor(uv.x, mask), subgroupShuffleXor(uv.y, mask)));
+}
+
+void main() {
+    uint lid = gl_LocalInvocationID.x;
+    uint r_wg = lid >> 2u;      // 0..MOE_WG_ROWS-1
+    uint q = lid & 3u;          // 0..3 (16 cols per lane)
+    uint num_blk64 = (pc.K + 63u) >> 6u;
+    uint wg_row_stride = gl_NumWorkGroups.x * MOE_WG_ROWS;
+    uint m_pad16 = (pc.M + 15u) & ~15u;
+    uint num_chunks_64k = (pc.K > 0u) ? ((pc.K + 65535u) >> 16u) : 0u;
+    bool can_pair_base = ((pc.M & 1u) == 0u);
+
+    uint z = gl_WorkGroupID.z;
+    uint proj_kind = (pc.mode == 0u) ? (z & 1u) : 2u;
+    uint k_slot = (pc.mode == 0u) ? (z >> 1u) : z;
+    if (pc.n_tokens == 0u || pc.M == 0u || k_slot >= pc.top_k) {
+        return;
+    }
+
+    uint n_routes = pc.n_tokens * pc.top_k;
+    uint x_n_rows = (pc.mode == 0u) ? pc.n_tokens : n_routes;
+
+    [[dont_unroll]]
+    for (uint tok = gl_WorkGroupID.y; tok < pc.n_tokens; tok += gl_NumWorkGroups.y) {
+        uint route_idx = tok * pc.top_k + k_slot;
+        uint eid = topk_idx_buf.data[route_idx];
+        if (eid >= pc.num_experts) {
+            continue;
+        }
+        uvec4 edesc = expert_desc_buf.data[eid * 3u + proj_kind];
+        uint tiles_u4_off = edesc.x;
+        uint row_offs_u32_off = edesc.y;
+        uint row_csr_u32_off = edesc.z;
+
+        uint x_row = (pc.mode == 0u) ? tok : route_idx;
+        uint x_tok_base = (pc.tok_offset + x_row) * pc.K;
+        uint out_row_idx = (pc.mode == 0u) ? (proj_kind * n_routes + route_idx) : route_idx;
+
+        [[dont_unroll]]
+        for (uint row_base = gl_WorkGroupID.x * MOE_WG_ROWS; row_base < pc.M; row_base += wg_row_stride) {
+            uint row = row_base + r_wg;
+            bool row_ok = (row < pc.M);
+            uint r_loc = row & 15u;
+            uint tile_row_base_u4 = tiles_u4_off + (row >> 4u) * num_blk64 * 89u;
+            uint mlo_u4_off = r_loc >> 1u;
+            uint mlo_comp = ((r_loc & 1u) << 1u) | (q >> 1u);
+            uint mlo_sh0 = (q & 1u) << 4u;
+
+            D2pDirtyRecord rec = d2p_dirty_record_from_leaf(sticky_acc_i64_zero(), 0u);
+            uint local_nf = 0u;
+
+            [[dont_unroll]]
+            for (uint blk_base = 0u; blk_base < num_blk64; blk_base += 4u) {
+                Lsi4I64 my_acc64 = lsi4_i64_zero();
+                int my_exp2 = 0;
+                bool my_has_dense = false;
+
+                [[dont_unroll]]
+                for (uint b_idx = 0u; b_idx < 4u; ++b_idx) {
+                    uint blk64 = blk_base + b_idx;
+                    if (blk64 >= num_blk64) {
+                        break;
+                    }
+
+                    uint x_base_u4 = (blk64 * x_n_rows + x_row) * 9u;
+                    uvec4 ah_rot = x_slice_buf.data[x_base_u4 + q];
+                    uvec4 al_rot = x_slice_buf.data[x_base_u4 + 4u + q];
+                    uvec4 x_meta = x_slice_buf.data[x_base_u4 + 8u];
+                    local_nf |= (x_meta.z >> 8u) & 1u;
+                    uint e_act_top = x_meta.z & 0xFFu;
+
+                    uint tb_u4 = tile_row_base_u4 + blk64 * 89u;
+                    uint b0 = 0u;
+                    uint b1 = 0u;
+                    uint b2 = 0u;
+                    uint e_top = 0u;
+                    int c_hh = 0;
+                    int c_mid = 0;
+                    int c_ll = 0;
+                    int sum_whi = 0;
+                    int sum_wlos = 0;
+
+                    if (row_ok) {
+                        uvec4 p_rot = slab_u4_buf.data[tb_u4 + 1u + (r_loc << 2u) + q];
+                        b0 = slab_u4_buf.data[tb_u4 + 65u + mlo_u4_off][mlo_comp] >> mlo_sh0;
+                        b1 = slab_u4_buf.data[tb_u4 + 73u + mlo_u4_off][mlo_comp] >> mlo_sh0;
+                        b2 = slab_u4_buf.data[tb_u4 + 81u + mlo_u4_off][mlo_comp] >> mlo_sh0;
+                        uint e_word = slab_u4_buf.data[tb_u4][r_loc >> 2u];
+                        e_top = d2p_unpack_tile_etop(e_word, r_loc);
+
+                        uint s0 = b0;
+                        uint s1 = b1;
+                        uint s2 = b2;
+                        [[dont_unroll]]
+                        for (uint j = 0u; j < 4u; ++j) {
+                            uint w_hi_pk, w_los_pk;
+                            d2p_unpack_pa8x4_mlo3_to_sint8_limbs(p_rot.x, s0, s1, s2, 0u, w_hi_pk, w_los_pk);
+                            sum_whi  = vk_dot4_ss_i32(w_hi_pk,  0x01010101u, sum_whi);
+                            sum_wlos = vk_dot4_ss_i32(w_los_pk, 0x01010101u, sum_wlos);
+                            c_hh  = vk_dot4_ss_i32(w_hi_pk,  ah_rot.x, c_hh);
+                            c_mid = vk_dot4_ss_i32(w_hi_pk,  al_rot.x, c_mid);
+                            c_mid = vk_dot4_ss_i32(w_los_pk, ah_rot.x, c_mid);
+                            c_ll  = vk_dot4_ss_i32(w_los_pk, al_rot.x, c_ll);
+                            p_rot  = uvec4(p_rot.y,  p_rot.z,  p_rot.w,  0u);
+                            ah_rot = uvec4(ah_rot.y, ah_rot.z, ah_rot.w, 0u);
+                            al_rot = uvec4(al_rot.y, al_rot.z, al_rot.w, 0u);
+                            s0 >>= 4u;
+                            s1 >>= 4u;
+                            s2 >>= 4u;
+                        }
+                    }
+
+                    c_hh  += subgroupShuffleXor(c_hh,  1u); c_hh  += subgroupShuffleXor(c_hh,  2u);
+                    c_mid += subgroupShuffleXor(c_mid, 1u); c_mid += subgroupShuffleXor(c_mid, 2u);
+                    c_ll  += subgroupShuffleXor(c_ll,  1u); c_ll  += subgroupShuffleXor(c_ll,  2u);
+                    sum_whi  += subgroupShuffleXor(sum_whi,  1u); sum_whi  += subgroupShuffleXor(sum_whi,  2u);
+                    sum_wlos += subgroupShuffleXor(sum_wlos, 1u); sum_wlos += subgroupShuffleXor(sum_wlos, 2u);
+
+                    bool has_tail = ((x_meta.x | x_meta.y) != 0u);
+                    Lsi4I64 tail_win = lsi4_i64_zero();
+                    uint deep_mask16 = 0u;
+                    if (has_tail && row_ok) {
+                        uint m32 = ((q & 2u) == 0u) ? x_meta.x : x_meta.y;
+                        uint tail16 = (m32 >> ((q & 1u) << 4u)) & 0xFFFFu;
+                        bool can_win = (e_act_top >= 24u);
+                        uint e_win_lo = can_win ? (e_act_top - 23u) : 256u;
+                        uint e_win_hi = can_win ? (e_act_top - 7u) : 0u;
+                        [[dont_unroll]]
+                        while (tail16 != 0u) {
+                            uint l16 = uint(findLSB(tail16));
+                            tail16 &= (tail16 - 1u);
+                            uint g_col = (blk64 << 6u) | (q << 4u) | l16;
+                            if (g_col < pc.K) {
+                                uint x16 = d2p_load_bf16_halfword(x_tok_base + g_col);
+                                uint x_mag15 = x16 & 0x7FFFu;
+                                uint x_exp8 = x_mag15 >> 7u;
+                                if (x_mag15 != 0u && x_exp8 < 255u) {
+                                    if (can_win && x_exp8 >= e_win_lo && x_exp8 <= e_win_hi) {
+                                        uint pa_w = slab_u4_buf.data[tb_u4 + 1u + (r_loc << 2u) + q][l16 >> 2u];
+                                        uint pa8 = (pa_w >> ((l16 & 3u) << 3u)) & 0xFFu;
+                                        uint mlo3 = d2p_extract_mlo3_at(b0, b1, b2, l16);
+                                        int z_w = d2p_decode_pa8_mlo3_zdense(pa8, mlo3);
+                                        int x_s = int(0x80u | (x16 & 0x7Fu));
+                                        int xsgn = bitfieldExtract(int(x16), 15, 1);
+                                        x_s = (x_s ^ xsgn) - xsgn;
+                                        uint sh = x_exp8 - e_win_lo;
+                                        tail_win = lsi4_i64_add(
+                                            tail_win,
+                                            lsi4_i64_shl_safe(lsi4_i64_from_i32(z_w * x_s), sh)
+                                        );
+                                    } else {
+                                        deep_mask16 |= (1u << l16);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if (has_tail) {
+                        tail_win = lsi4_i64_add(tail_win, d2p_shuffle_i64(tail_win, 1u));
+                        tail_win = lsi4_i64_add(tail_win, d2p_shuffle_i64(tail_win, 2u));
+                    }
+
+                    if (q == b_idx && row_ok) {
+                        int sum_ahi  = bitfieldExtract(int(x_meta.w), 0, 16);
+                        int sum_alos = bitfieldExtract(int(x_meta.w), 16, 16);
+                        int top32 = (c_hh << 8) + c_mid + ((sum_whi + sum_ahi) << 7);
+                        int ll32  = c_ll + ((sum_wlos + sum_alos) << 7) + 1048576;
+                        Lsi4I64 dense64 = lsi4_i64_add(
+                            lsi4_i64_shl_safe(lsi4_i64_from_i32(top32), 8u),
+                            lsi4_i64_from_i32(ll32)
+                        );
+                        int exp_base = int(e_top + e_act_top) - 282;
+                        if (has_tail && !lsi4_i64_is_zero(tail_win)) {
+                            my_acc64 = lsi4_i64_add(lsi4_i64_shl_safe(dense64, 16u), tail_win);
+                            my_exp2 = exp_base - 16;
+                        } else {
+                            my_acc64 = dense64;
+                            my_exp2 = exp_base;
+                        }
+                        my_has_dense = true;
+                    }
+
+                    bool flush_dense = my_has_dense && ((b_idx == 3u) || ((blk64 + 1u) >= num_blk64));
+
+                    [[dont_unroll]]
+                    while (flush_dense || (deep_mask16 != 0u)) {
+                        StickyAccI64 item_st = sticky_acc_i64_zero();
+                        bool do_merge = false;
+                        if (flush_dense) {
+                            flush_dense = false;
+                            my_has_dense = false;
+                            item_st = StickyAccI64(my_acc64, my_exp2);
+                            do_merge = true;
+                        } else {
+                            uint l16 = uint(findLSB(deep_mask16));
+                            deep_mask16 &= (deep_mask16 - 1u);
+                            uint g_col = (blk64 << 6u) | (q << 4u) | l16;
+                            if (g_col < pc.K) {
+                                uint x16 = d2p_load_bf16_halfword(x_tok_base + g_col);
+                                if (!d2p_bf16_is_nonfin(x16)) {
+                                    uint pa_w = slab_u4_buf.data[tb_u4 + 1u + (r_loc << 2u) + q][l16 >> 2u];
+                                    uint pa8 = (pa_w >> ((l16 & 3u) << 3u)) & 0xFFu;
+                                    uint mlo3 = d2p_extract_mlo3_at(b0, b1, b2, l16);
+                                    int z_w = d2p_decode_pa8_mlo3_zdense(pa8, mlo3);
+                                    int x_sig, x_exp2;
+                                    d2p_bf16_to_dyadic_pair(x16, x_sig, x_exp2);
+                                    item_st = StickyAccI64(lsi4_i64_from_i32(z_w * x_sig), int(e_top) - 141 + x_exp2);
+                                    do_merge = true;
+                                }
+                            }
+                        }
+                        if (do_merge) {
+                            rec = d2p_dirty_merge(rec, d2p_dirty_record_from_leaf(item_st, 0u));
+                        }
+                    }
+                }
+            }
+
+            // 4-lane PARALLEL 16 B coalesced Row-CSR merge BEFORE end-of-K quad reduction!
+            uint nf_csr = rec.nonfin;
+            if (row_ok && pc.K > 0u && local_nf == 0u) {
+                [[dont_unroll]]
+                for (uint ch = 0u; ch < num_chunks_64k; ++ch) {
+                    uint off_idx = ch * m_pad16 + row;
+                    uint csr_beg = slab_u32_buf.data[row_offs_u32_off + off_idx];
+                    uint csr_end = slab_u32_buf.data[row_offs_u32_off + off_idx + 1u];
+                    [[dont_unroll]]
+                    for (uint csr_p = csr_beg + q; csr_p < csr_end; csr_p += 4u) {
+                        uint w = slab_u32_buf.data[row_csr_u32_off + csr_p];
+                        uint col = (ch << 16u) | (w >> 16u);
+                        if (col < pc.K) {
+                            uint w16 = w & 0xFFFFu;
+                            uint x16 = d2p_load_bf16_halfword(x_tok_base + col);
+                            nf_csr = d2p_nonfin_add_code2(nf_csr, d2p_bf16_prod_nonfin_flag(w16, x16));
+                            if (nf_csr == 0u) {
+                                int ps, pe;
+                                d2p_bf16_prod_leaf(w16, x16, ps, pe);
+                                rec = d2p_dirty_merge(
+                                    rec,
+                                    d2p_dirty_record_from_leaf(StickyAccI64(lsi4_i64_from_i32(ps), pe), 0u)
+                                );
+                                nf_csr = d2p_nonfin_add_code2(nf_csr, rec.nonfin);
+                            }
+                        }
+                    }
+                }
+            }
+            rec.nonfin = nf_csr;
+
+            // End-of-K 4-lane quad reduction into q == 0 (masks 1 & 2: safe on all SG >= 8, 0 barriers!).
+            uvec4 rec_pk = d2p_pack_dirty_record_16b(rec);
+            [[dont_unroll]]
+            for (uint step = 0u; step < 2u; ++step) {
+                uint mask = 1u << step;
+                uvec4 peer_pk = d2p_shuffle_uvec4(rec_pk, mask);
+                if (row_ok && ((q & mask) == 0u)) {
+                    rec = d2p_dirty_merge(rec, d2p_unpack_dirty_record_16b(peer_pk));
+                    rec_pk = d2p_pack_dirty_record_16b(rec);
+                }
+            }
+
+            bool emit_hot = false;
+            bool route_cold = false;
+            uint bf16_out = 0u;
+
+            if (q == 0u && row_ok) {
+                if (pc.K == 0u) {
+                    emit_hot = true;
+                    bf16_out = 0u;
+                } else if (local_nf != 0u) {
+                    route_cold = true;
+                } else if (rec.nonfin != 0u) {
+                    emit_hot = true;
+                    bf16_out = d2p_sticky_i64_to_bf16_with_nonfin(sticky_acc_i64_zero(), rec.nonfin);
+                } else if (d2p_voronoi_dirty_gate_core13(rec)) {
+                    emit_hot = true;
+                    bf16_out = d2p_sticky_i64_to_bf16_rne_core13(rec.st);
+                } else {
+                    route_cold = true;
+                }
+            }
+
+            // Coalesced non-atomic paired 32-bit store across (r_even, r_odd) = (lid, lid ^ 4u)
+            // (`mask = 4u < 8 <= SG` across all `SG in {8, 16, 32, 64, 128}`!).
+            uint peer_bf16 = subgroupShuffleXor(bf16_out, 4u);
+            uint peer_hot = subgroupShuffleXor(emit_hot ? 1u : 0u, 4u);
+            if (emit_hot) {
+                uint elem_idx = out_row_idx * pc.M + row;
+                if (can_pair_base && peer_hot != 0u) {
+                    if ((row & 1u) == 0u) {
+                        out_bf16_buf.data[elem_idx >> 1u] = (bf16_out & 0xFFFFu) | ((peer_bf16 & 0xFFFFu) << 16u);
+                    }
+                } else {
+                    D2P_STORE_BF16_HALFWORD(out_bf16_buf.data, elem_idx, bf16_out);
+                }
+            }
+
+            if (route_cold) {
+                uint idx = atomicAdd(cold_indirect_buf.data[0], 1u);
+                if (idx == 0u) {
+                    cold_indirect_buf.data[1] = 1u;
+                    cold_indirect_buf.data[2] = 1u;
+                }
+                cold_pairs_buf.data[idx] = uvec2(row, (z << 16u) | tok);
+            }
+        }
+    }
+}

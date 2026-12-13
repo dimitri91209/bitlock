@@ -29,7 +29,7 @@
 //        - `ENC_NF4_LUT_Q16` (6), `ENC_FP8_POS_COMPACT_5B/6B` (7, 8) (`Hadamard64AndResidualPeeling.lean:928`),
 //        - `ENC_COMPACT_DELTA_INT8` (19), `ENC_INT8_SCALED` (25), and `ENC_FP8_CAST` (26).
 //   3. Unified `LSI4_DECODE_V3_ANY_ELEM_STICKY` dispatcher handling pure swizzled Wave32 tiles
-//      (`subfmt 0..25`), pure `block64` planes, and mixed `swizzled + block64` (`0xFF` fallback)
+//      (`subfmt 0..31`), pure `block64` planes, and mixed `swizzled + block64` (`0xFF` fallback)
 //      in exact `StickyAccI64`, plus companion `(scale, qzero, g_idx)`, `sign_mask`/`sign_seed`,
 //      `H_64` `CSR` (`uvec2` `f64` bits), and exact `StickyAccI64 * StickyAccI64` product helpers.
 //
@@ -42,13 +42,17 @@
 // Calls:
 //   - gpu_vulkan/include/{common_types, sticky_int64_accumulator, integer_float_bijections,
 //     splitk_epilogue_common}.glsl
-//   - gpu_vulkan/common/{storage_accessors, swizzled_tile_unpack}.glsl.
+//   - gpu_vulkan/common/{storage_accessors, packed_float_unpack, swizzled_tile_unpack}.glsl.
 
 #include "common_types.glsl"
 #include "sticky_int64_accumulator.glsl"
 #include "integer_float_bijections.glsl"
 #include "splitk_epilogue_common.glsl"
 #include "storage_accessors.glsl"
+#ifndef LSI4_VK_ENABLE_SUB30_UNPACK
+#define LSI4_VK_ENABLE_SUB30_UNPACK 1
+#endif
+#include "packed_float_unpack.glsl"
 #include "swizzled_tile_unpack.glsl"
 
 // ============================================================================
@@ -1022,9 +1026,11 @@ StickyAccI64 fold_prod128_to_sticky_i64(
                     uint _auxs_sw = ((_cfg4_sw >> 24u) & 0xFFu) * 64u; \
                     uint _edt_sw = _cfg5_sw & 0xFFu; \
                     uint _scs_sw = tile_scale_byte_stride(_scf_sw); \
-                    uint _va_sw = _poff_sw + READ_MC(_bbase_sw + LSI4_MC_BKT_VA_REL_OFF) + _tidx_sw * _vas_sw * 256u; \
+                    uint _va_rel_sw = READ_MC(_bbase_sw + LSI4_MC_BKT_VA_REL_OFF); \
+                    uint _ax_rel_sw = READ_MC(_bbase_sw + LSI4_MC_BKT_AUX_REL_OFF); \
+                    uint _va_sw = _poff_sw + _va_rel_sw + _tidx_sw * _vas_sw * 256u; \
                     uint _sc_sw = _poff_sw + READ_MC(_bbase_sw + LSI4_MC_BKT_SCALE_REL_OFF) + _tidx_sw * _scs_sw; \
-                    uint _ax_sw = _poff_sw + READ_MC(_bbase_sw + LSI4_MC_BKT_AUX_REL_OFF) + _tidx_sw * _auxs_sw; \
+                    uint _ax_sw = _poff_sw + _ax_rel_sw + _tidx_sw * _auxs_sw; \
                     uint _r16_sw = (id16); \
                     uint _j_sw = (j); \
                     uint _et_exp8 = (_scf_sw == 5u) \
@@ -1056,6 +1062,17 @@ StickyAccI64 fold_prod128_to_sticky_i64(
                             (etop_lpb7_out) = _etv_sw; \
                         } \
                         (is_lpb7_out) = true; \
+                    } else if (_sub_sw >= LSI4_GPU_TILE_SUBFMT_BF16_SPLIT15_6P6 \
+                               && _sub_sw <= LSI4_GPU_TILE_SUBFMT_BF16_SH2_SPLIT) { \
+                        uint _raw16_26 = 0u; \
+                        LSI4_DECODE_BF16_SUB26_TO_30_ELEM_RAW16( \
+                            READ_PLANES, _sub_sw, (_poff_sw + _va_rel_sw) >> 2u, _va_sw >> 2u, \
+                            (_poff_sw + _ax_rel_sw) >> 2u, _ax_sw >> 2u, \
+                            _tidx_sw, _et_exp8, _r16_sw, _j_sw, _raw16_26 \
+                        ); \
+                        unpack_f32_bits_to_sticky_with_flags( \
+                            bf16_to_f32_bits_int(_raw16_26), (acc_out), (nf_out), (nz_out) \
+                        ); \
                     } else if (_sub_sw == 21u || (_sub_sw >= 22u && _sub_sw <= 25u)) { \
                         uint _rb_o8 = 0u, _nz_o8 = 0u; \
                         bool _iz_o8 = false; \

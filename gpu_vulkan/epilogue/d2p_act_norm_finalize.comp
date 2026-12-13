@@ -1,0 +1,175 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 BitLock Maintainers & Contributors
+#version 460
+#extension GL_KHR_shader_subgroup_basic      : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle    : require
+#extension GL_KHR_shader_subgroup_ballot     : require
+#extension GL_EXT_control_flow_attributes    : require
+#if defined(LSI4_VK_USE_INT64) && (LSI4_VK_USE_INT64 == 1)
+#extension GL_ARB_gpu_shader_int64           : require
+#endif
+
+// gpu_vulkan/epilogue/d2p_act_norm_finalize.comp — Stage 1 Two-Level Token L2 Norm
+// & Non-Finite Finalizer for U-D2P-BF16(4) (0 OpTypeFloat, Pure Lsi4U64 / uvec2).
+//
+// What this shader computes:
+//   1. Launches 1 workgroup per token tok = gl_WorkGroupID.x and stride-loads all
+//      per-64-column norm-squared records from blk_norm_sq_buf[tok * num_blk64 + b],
+//      accumulating upward via d2p_add_up_sticky_i64 and OR-ing block non-finite flags.
+//   2. Performs a two-level subgroup + shared-memory upward binary tree reduction across
+//      all LSI4_VK_SPEC_LOCAL_SIZE_X invocations (subgroup-size agnostic for 8/16/32/64/128),
+//      using a single consolidated d2p_add_up_sticky_i64 call site per reduction stage (S2-F2).
+//   3. Invocation 0 writes x_nonfin_buf[tok] (0u or 1u) and x_norm_b_buf[tok]
+//      (0x7F800000u if non-finite, else d2p_ceil_sticky_i64_to_pos_f32_bits(isqrt_ceil(sum))).
+//
+// Why its math is exact:
+//   Certified in UniversalVulkanRuntimeComplexity.lean (d2pTokNormSqTwoLevel,
+//   d2pXNormB32TwoLevel, d2pRowHasNonFinTwoLevel, d2pTokNormSqTwoLevel_spec,
+//   isqrtCeilUVec2_spec, ceilStickyI64ToPosF32Bits_spec) and VulkanPortableRuntime.lean
+//   (vulkan_subgroup_reduce_agnostic_exact).
+//
+// Used by:
+//   - U-D2P-BF16(4) Stage 1 strictly for ExactFunnel heads (lm_head / tiedEmbedLmHead)
+//     after d2p_act_slice.comp (emit_norm == 1u) + vkCmdPipelineBarrier.
+//
+// Calls:
+//   - Pure-integer helpers in gpu_vulkan/common/d2p_bf16_common.glsl.
+
+#include "d2p_bf16_common.glsl"
+
+LSI4_VK_DECLARE_LOCAL_SIZE_1D()
+
+layout(std430, binding = 0) readonly buffer BlkNormSqBuf {
+    uvec4 data[];
+} blk_norm_sq_buf;
+
+layout(std430, binding = 1) writeonly buffer XNormBBuf {
+    uint data[];
+} x_norm_b_buf;
+
+layout(std430, binding = 2) writeonly buffer XNonFinBuf {
+    uint data[];
+} x_nonfin_buf;
+
+layout(push_constant) uniform PushConsts {
+    uint n_tokens;
+    uint num_blk64;
+    uint _pad0;
+    uint _pad1;
+} pc;
+
+// Max 32 subgroups at (LOCAL_SIZE_X=256, SG=8) => 32 * 16 B = 512 B <= 4,096 B.
+shared uvec4 s_sg_norm[LSI4_VK_SPEC_SG_RED_SLOTS];
+
+void main() {
+    uint tok = gl_WorkGroupID.x;
+    if (tok >= pc.n_tokens) {
+        return;
+    }
+
+    uint lid = gl_LocalInvocationID.x;
+    uint base = tok * pc.num_blk64;
+    uint sg_inv = gl_SubgroupInvocationID;
+    uint sg_id = gl_SubgroupID;
+    uint sg_cnt = gl_NumSubgroups;
+
+    StickyAccI64 acc = sticky_acc_i64_zero();
+    uint nf = 0u;
+
+    // Workgroup-uniform 3-phase upward reduction sharing ONE d2p_add_up_sticky_i64 call site (S2-F2):
+    //   Phase 0: uniform b_base += LX stride over blk_norm_sq_buf (100% uniform phase transition!)
+    //   Phase 1: subgroup butterfly (mask = 1, 2, ..., SG/2)
+    //   Phase 2: LDS tree across sg_cnt subgroup partials (stride = 1, 2, ..., sg_cnt/2)
+    uint phase = 0u;
+    uint b_base = 0u;
+    uint mask = 1u;
+    uint stride = 1u;
+
+    [[dont_unroll]] while (true) {
+        bool do_add = false;
+        StickyAccI64 lhs = acc;
+        StickyAccI64 rhs = sticky_acc_i64_zero();
+        uint rhs_nf = 0u;
+
+        if (phase == 0u) {
+            if (b_base < pc.num_blk64) {
+                uint b = b_base + lid;
+                if (b < pc.num_blk64) {
+                    uvec4 rec = blk_norm_sq_buf.data[base + b];
+                    rhs = StickyAccI64(lsi4_i64_from_uvec2(rec.xy), int(rec.z));
+                    nf |= (rec.w != 0u) ? 1u : 0u;
+                    do_add = true;
+                }
+                b_base += LSI4_VK_SPEC_LOCAL_SIZE_X;
+            } else {
+                phase = 1u;
+                continue;
+            }
+        } else if (phase == 1u) {
+            if (mask < LSI4_VK_SPEC_SUBGROUP_SIZE) {
+                uvec2 acc_uv = lsi4_i64_to_uvec2(acc.acc);
+                uint o_lo = subgroupShuffleXor(acc_uv.x, mask);
+                uint o_hi = subgroupShuffleXor(acc_uv.y, mask);
+                int o_exp = subgroupShuffleXor(acc.exp2, mask);
+                uint o_nf = subgroupShuffleXor(nf, mask);
+                StickyAccI64 other = StickyAccI64(lsi4_i64_from_uvec2(uvec2(o_lo, o_hi)), o_exp);
+                bool is_lo = (sg_inv & mask) == 0u;
+                lhs = is_lo ? acc : other;
+                rhs = is_lo ? other : acc;
+                nf |= o_nf;
+                do_add = true;
+                mask <<= 1u;
+            } else {
+                if (sg_inv == 0u) {
+                    uvec2 acc_uv = lsi4_i64_to_uvec2(acc.acc);
+                    s_sg_norm[sg_id] = uvec4(acc_uv.x, acc_uv.y, uint(acc.exp2), nf);
+                }
+                barrier();
+                phase = 2u;
+                continue;
+            }
+        } else {
+            if (stride >= sg_cnt) {
+                break;
+            }
+            if ((lid < sg_cnt) && ((lid & (2u * stride - 1u)) == 0u) && (lid + stride < sg_cnt)) {
+                uvec4 lrec = s_sg_norm[lid];
+                uvec4 rrec = s_sg_norm[lid + stride];
+                lhs = StickyAccI64(lsi4_i64_from_uvec2(lrec.xy), int(lrec.z));
+                rhs = StickyAccI64(lsi4_i64_from_uvec2(rrec.xy), int(rrec.z));
+                rhs_nf = lrec.w | rrec.w;
+                do_add = true;
+            }
+        }
+
+        if (do_add) {
+            StickyAccI64 merged = d2p_add_up_sticky_i64(lhs, rhs);
+            if (phase < 2u) {
+                acc = merged;
+            } else {
+                uvec2 m_uv = lsi4_i64_to_uvec2(merged.acc);
+                s_sg_norm[lid] = uvec4(m_uv.x, m_uv.y, uint(merged.exp2), rhs_nf);
+            }
+        }
+
+        if (phase == 2u) {
+            barrier();
+            stride <<= 1u;
+        }
+    }
+
+    if (lid == 0u) {
+        uvec4 tot = s_sg_norm[0];
+        uint total_nf = (tot.w != 0u) ? 1u : 0u;
+        x_nonfin_buf.data[tok] = total_nf;
+        if (total_nf != 0u) {
+            x_norm_b_buf.data[tok] = 0x7F800000u;
+        } else {
+            StickyAccI64 total_sq = StickyAccI64(lsi4_i64_from_uvec2(tot.xy), int(tot.z));
+            x_norm_b_buf.data[tok] = d2p_ceil_sticky_i64_to_pos_f32_bits(
+                d2p_isqrt_ceil_sticky_i64(total_sq)
+            );
+        }
+    }
+}
