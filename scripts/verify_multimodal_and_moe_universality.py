@@ -1465,7 +1465,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(
         description="Universal multimodal (Conv1d/2d/3d) & diverse 2D/3D MoE 7-dtype RDNA 4 E2E verification suite."
     )
-    parser.add_argument("--backend", type=str, choices=["hip", "vulkan"], default="hip", help="GPU execution backend.")
+    parser.add_argument("--backend", type=str, choices=["vulkan", "hip"], default="vulkan", help="GPU execution backend.")
     parser.add_argument("--engine-runner", action="store_true", help="Execute through shared zero-PyTorch BitLockEngineRunner.")
     parser.add_argument("--families", type=str, default="", help="Optional comma-separated family filter.")
     parser.add_argument("--dtypes", type=str, default="", help="Optional comma-separated dtype filter.")

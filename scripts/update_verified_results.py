@@ -20,10 +20,9 @@ Chronological execution order in this script:
        - `_validate_and_clean_proofs`: validates exact greedy token proofs with zero near-tie excuses.
        - `_build_cpu_equivalence_receipt`: validates and formats per-model host CPU parity receipts.
   3. `main()`: validates strictly zero free-running autoregressive greedy divergences, zero
-     tie-break notes, strictly smaller byte counts (`quantized_bytes < original_bytes`), honest
-     native-dtype decode throughput receipts (strictly faster Eager and Graph decode enforced on
-     `--backend vulkan`, and honest native-dtype ROCm PyTorch / `NativeRawHip` ratios recorded on
-     `--backend hip`), and zero fallback/sync telemetry across all GPU and CPU cases, asserts zero
+     tie-break notes, strictly smaller byte counts (`quantized_bytes < original_bytes`), strictly
+     faster Eager and Graph decode (`bitlock_tok_s > native_tok_s`) across all GPU cases (`vulkan`
+     and `hip`), and zero fallback/sync telemetry across all GPU and CPU cases, asserts zero
      private filesystem path leaks, and writes `benchmarks/verified_results.json`.
 
 Used by:
@@ -429,7 +428,12 @@ def _build_hip_engine_summary(hip_eng_path: Path) -> tuple[dict[str, Any], dict[
         dec_e = float(he["decode_tok_s"])
         nat_g = float(he["native_graphed_decode_tok_s"])
         dec_g = float(he["graphed_decode_tok_s"])
-        assert nat_e > 0.0 and nat_g > 0.0
+        assert nat_e > 0.0 and dec_e > nat_e, (
+            f"HIP engine {mid}: Rule #1 violated — decode_tok_s ({dec_e}) <= native_decode_tok_s ({nat_e})"
+        )
+        assert nat_g > 0.0 and dec_g > nat_g, (
+            f"HIP engine {mid}: Rule #1 violated — graphed_decode_tok_s ({dec_g}) <= native_graphed_decode_tok_s ({nat_g})"
+        )
         primary_list.append(
             {
                 "id": mid,
@@ -799,17 +803,12 @@ def main() -> None:
             )
             graph_tok_s = round(float(entry["graphed_decode_tok_s"]), 2)
             nat_graph_tok_s: float | None = round(float(raw_nat_g), 2) if raw_nat_g is not None else None
-            if nat_tok_s is not None:
-                assert nat_tok_s > 0.0, f"{mid}: expected native_decode_tok_s > 0.0 when not skipped"
-            if nat_graph_tok_s is not None:
-                assert nat_graph_tok_s > 0.0, f"{mid}: expected native_graphed_decode_tok_s > 0.0 when not skipped"
-            if str(entry.get("backend") or "").strip().lower() == "vulkan":
-                assert nat_tok_s is not None and dec_tok_s > nat_tok_s, (
-                    f"{mid}: Rule #1 violated — decode_tok_s ({dec_tok_s}) <= native_decode_tok_s ({nat_tok_s})"
-                )
-                assert nat_graph_tok_s is not None and graph_tok_s > nat_graph_tok_s, (
-                    f"{mid}: Rule #1 violated — graphed_decode_tok_s ({graph_tok_s}) <= native_graphed_decode_tok_s ({nat_graph_tok_s})"
-                )
+            assert nat_tok_s is not None and nat_tok_s > 0.0 and dec_tok_s > nat_tok_s, (
+                f"{mid}: Rule #1 violated — decode_tok_s ({dec_tok_s}) <= native_decode_tok_s ({nat_tok_s})"
+            )
+            assert nat_graph_tok_s is not None and nat_graph_tok_s > 0.0 and graph_tok_s > nat_graph_tok_s, (
+                f"{mid}: Rule #1 violated — graphed_decode_tok_s ({graph_tok_s}) <= native_graphed_decode_tok_s ({nat_graph_tok_s})"
+            )
         else:
             graph_tok_s = round(float(entry.get("graphed_decode_tok_s") or entry["decode_tok_s"]), 2)
             nat_graph_tok_s = round(float(raw_nat_g), 2) if raw_nat_g is not None else nat_tok_s

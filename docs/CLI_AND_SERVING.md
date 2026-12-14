@@ -109,7 +109,7 @@ $$
 | **Llama-3-8B** (`BF16`, `32x8x128`) | `128 MiB` | `512 MiB` | `4.00 GiB` |
 | **Qwen3-8B** (`BF16`, `36x8x128`) | `144 MiB` | `576 MiB` | `4.50 GiB` |
 
-*(Note: `ExactFunnel` `Plane-B` vocabulary tails stay in host-mapped RAM and do not consume discrete GPU VRAM.)*
+*(Note: `ExactFunnel` `Plane-B` vocabulary tails stay resident in GPU VRAM when they fit within `BITLOCK_VRAM_MAX` for full-bandwidth `Pass-3` execution, and automatically spill to persistent host-mapped RAM under tight VRAM budgets or zero-copy DMA-BUF imports.)*
 
 ---
 
@@ -180,9 +180,9 @@ At runtime, **`Passthrough` tensors run directly on native GPU paths** — never
 Set relocation paths explicitly whenever moving binaries outside the repository tree:
 
 - **`LSI4_VULKAN_BIN_DIR`** *(default: `<repo>/gpu_vulkan/bin`, `<exe_dir>/gpu_vulkan/bin`, or `<exe_dir>/../share/bitlock/gpu_vulkan/bin`)* — Override if `.spv` shaders and `manifest.json` live in a custom directory.
-- **`LSI4_VULKAN_DEVICE`** *(default: first discrete GPU)* — Select GPU index (`0`, `1`) or name substring (`R9700`, `llvmpipe`).
+- **`LSI4_VULKAN_DEVICE`** *(default: `auto`, prioritizing `Discrete > Integrated > Virtual > CPU`)* — Select GPU index (`0`, `1`) or name substring (`R9700`, `llvmpipe`).
 - **`LSI4_VULKAN_LIB`** *(default: system `libvulkan` + macOS Homebrew / `$VULKAN_SDK`)* — Custom `libvulkan.so.1` / `vulkan-1.dll` / `libMoltenVK.dylib` path.
-- **`BITLOCK_BACKEND` (`LSI4_BACKEND`)** *(default: `auto`)* — Force `vulkan` or `hip`.
+- **`BITLOCK_BACKEND` (`LSI4_BACKEND`)** *(default: `auto`, probing `Vulkan -> HIP -> CPU`)* — Force `vulkan` (`vk`), `hip`, or `cpu`.
 - **`BITLOCK_DISABLE_DTYPES` (`LSI4_DISABLE_DTYPES`)** *(default: host arch default)* — Comma-separated runtime/quantize dtype disable list (e.g., `bf16,fp4`); see [§5](#5-disabling-dtypes--passthrough-behavior).
 - **`BITLOCK_MAX_MEMORY` / `BITLOCK_VRAM_MAX`** *(default: `auto`)* — Cap host RAM (`512M`–`60G`) or GPU VRAM residency (`~85%` free VRAM when `auto`).
 - **`BITLOCK_THREADS` (`LSI4_THREADS`)** *(default: `auto`)* — Override offline CPU worker count for `quantize-model`, `quantize`, `verify`, and `dequantize` (`auto` caps at `<= 80%` of CPU threads and strictly within the RAM budget).

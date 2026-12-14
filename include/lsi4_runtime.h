@@ -285,7 +285,7 @@ typedef enum Lsi4MemFlags {
  * Calls: None (enumeration contract).
  */
 typedef enum Lsi4BackendPref {
-    LSI4_BACKEND_AUTO   = 0,  /* Automatically select AMD HIP GPU -> Vulkan GPU -> CPU AVX-512 */
+    LSI4_BACKEND_AUTO   = 0,  /* Automatically select Vulkan GPU -> AMD HIP GPU -> CPU */
     LSI4_BACKEND_CPU    = 1,  /* Force CPU execution (AMD Zen 4 AVX-512 VNNI or portable scalar reference) */
     LSI4_BACKEND_HIP    = 2,  /* Force AMD HIP GPU Matrix-Core execution (RDNA 4 or Instinct CDNA 3/4) */
     LSI4_BACKEND_VULKAN = 3   /* Force zero-ROCm Vulkan compute-shader execution */

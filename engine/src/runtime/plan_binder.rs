@@ -5272,8 +5272,9 @@ impl Lsi4Runtime {
     ///
     /// Automatically raises `RLIMIT_NOFILE >= 4096` once per process, validates `Lsi4RuntimeOpts.size_bytes`,
     /// resolves `effective_disabled_dtypes_mask`, probes `CpuCaps`, initializes `HipBackend` and/or
-    /// `VulkanBackend` according to `backend_pref` and `LSI4_BACKEND` (`HIP -> Vulkan -> CPU` under
-    /// `LSI4_BACKEND_AUTO`), and computes `VRAM` and host-memory budgets.
+    /// `VulkanBackend` and/or `HipBackend` according to `backend_pref` and `BITLOCK_BACKEND` /
+    /// `LSI4_BACKEND` (`Vulkan -> HIP -> CPU` under `LSI4_BACKEND_AUTO`), and computes `VRAM` and
+    /// host-memory budgets.
     ///
     /// Used by: `Lsi4ModelHandle::open`, `lsi4_runtime_create`, and Rust integration tests.
     /// Calls: `ensure_process_rlimit_nofile_once`, `effective_disabled_dtypes_mask`, `CpuCaps::detect`,
@@ -5314,17 +5315,7 @@ impl Lsi4Runtime {
         let mut hip = None;
         let mut vulkan = None;
 
-        if pref == LSI4_BACKEND_HIP || pref == LSI4_BACKEND_AUTO {
-            match HipBackend::new() {
-                Ok(h) => hip = Some(h),
-                Err(e) => {
-                    if pref == LSI4_BACKEND_HIP {
-                        return Err(format!("requested HIP backend unavailable: {}", e));
-                    }
-                }
-            }
-        }
-        if (pref == LSI4_BACKEND_VULKAN) || (pref == LSI4_BACKEND_AUTO && hip.is_none()) {
+        if pref == LSI4_BACKEND_VULKAN || pref == LSI4_BACKEND_AUTO {
             match VulkanBackend::new() {
                 Ok(v) => vulkan = Some(v),
                 Err(e) => {
@@ -5334,13 +5325,23 @@ impl Lsi4Runtime {
                 }
             }
         }
+        if (pref == LSI4_BACKEND_HIP) || (pref == LSI4_BACKEND_AUTO && vulkan.is_none()) {
+            match HipBackend::new() {
+                Ok(h) => hip = Some(h),
+                Err(e) => {
+                    if pref == LSI4_BACKEND_HIP {
+                        return Err(format!("requested HIP backend unavailable: {}", e));
+                    }
+                }
+            }
+        }
 
         let active_backend = if pref == LSI4_BACKEND_CPU {
             LSI4_BACKEND_CPU
-        } else if hip.is_some() {
-            LSI4_BACKEND_HIP
         } else if vulkan.is_some() {
             LSI4_BACKEND_VULKAN
+        } else if hip.is_some() {
+            LSI4_BACKEND_HIP
         } else {
             LSI4_BACKEND_CPU
         };

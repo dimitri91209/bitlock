@@ -49,8 +49,8 @@ mode: "compact"
 # `"lsi4"` (standalone streaming binary container), or `"both"`.
 format: "safetensors"
 
-# Runtime execution backend: `"auto"` (prefers GPU HIP/Vulkan when available, then host CPU),
-# `"hip"`, `"vulkan"`, or `"cpu"`.
+# Runtime execution backend: `"auto"` (prefers Vulkan GPU when available, then AMD HIP, then host CPU),
+# `"vulkan"`, `"hip"`, or `"cpu"`.
 backend: "auto"
 
 # Optional filesystem path to the AMD ROCm / HIP runtime directory (leave empty for automatic discovery).
