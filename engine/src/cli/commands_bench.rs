@@ -11,14 +11,15 @@
 //! `crate::common::prng::lcg64_next`, `crate::verification::run_gpu_verify_suite`, `crate::codec`, and `crate::backends::cpu`.
 
 use crate::backends::cpu::{
-    compare_f32_slices_ulp, cpu_baost4_sparse_int4_gemm, cpu_baost4_sparse_int4_gemv_f32,
+    compare_f32_slices_ulp, cpu_octave_2of4_clz_sparse_int4_gemm,
+    cpu_octave_2of4_clz_sparse_int4_gemv_f32,
     cpu_fp64_reference_gemm, cpu_native_bf16_gemm_f32, cpu_native_bf16_gemv_f32,
-    cpu_tcas_full_bf16_gemm_f32, cpu_tcas_funnel_gemv_f32, exact_funnel_patch_gemv,
+    cpu_full_bf16_gemm_f32, cpu_funnel_gemv_f32, exact_funnel_patch_gemv,
 };
 use crate::cli::args::{emit_json, load_optional_config, print_usage, CommonFlags};
 use crate::codec::{
-    pack_activations_i8_colmajor, pack_matrix_for_gpu_gemm, pack_native_bf16_pairs,
-    pack_tcas_full_bf16_for_gpu_gemm, pack_tcas_funnel_matrix_u32,
+    pack_activations_i8_colmajor, pack_exact_funnel_matrix_u32, pack_full_bf16_for_gpu_gemm,
+    pack_matrix_for_gpu_gemm, pack_native_bf16_pairs,
 };
 use crate::common::binary_io::read_proc_self_rss_kib;
 use crate::common::disable_flags::disabled_dtypes_names;
@@ -286,7 +287,7 @@ pub fn run_cpu_bench(rest: &[String]) -> Result<(), String> {
     let x_col = pack_activations_i8_colmajor(&x_i8, k, n);
 
     let t_gemm = Instant::now();
-    let c_cpu = cpu_baost4_sparse_int4_gemm(&w_gemm, &x_col, n, act_exp);
+    let c_cpu = cpu_octave_2of4_clz_sparse_int4_gemm(&w_gemm, &x_col, n, act_exp);
     let gemm_ms = t_gemm.elapsed().as_secs_f64() * 1000.0;
     let c_ref = cpu_fp64_reference_gemm(FloatFormat::BF16, &w_raw, &x_i8, m, n, k, act_exp);
     let gemm_parity = compare_f32_slices_ulp(&c_cpu, &c_ref);
@@ -295,7 +296,7 @@ pub fn run_cpu_bench(rest: &[String]) -> Result<(), String> {
         .map(|idx| ((idx as i32 % 31) - 15) as f32 * 0.125)
         .collect();
     let t_gemv = Instant::now();
-    let y_cpu = cpu_baost4_sparse_int4_gemv_f32(&w_gemm, &x_vec);
+    let y_cpu = cpu_octave_2of4_clz_sparse_int4_gemv_f32(&w_gemm, &x_vec);
     let gemv_ms = t_gemv.elapsed().as_secs_f64() * 1000.0;
     let mut y_ref = vec![0.0f32; m];
     for row in 0..m {
@@ -310,8 +311,8 @@ pub fn run_cpu_bench(rest: &[String]) -> Result<(), String> {
 
     let w_u16: Vec<u16> = w_raw.iter().map(|&v| v as u16).collect();
     let nat_pairs = pack_native_bf16_pairs(&w_u16);
-    let tcas_full = pack_tcas_full_bf16_for_gpu_gemm(&w_u16, m, k);
-    let tcas_funnel = pack_tcas_funnel_matrix_u32(FloatFormat::BF16, &w_raw, m, k);
+    let full_bf16_bufs = pack_full_bf16_for_gpu_gemm(&w_u16, m, k);
+    let exact_funnel_mat = pack_exact_funnel_matrix_u32(FloatFormat::BF16, &w_raw, m, k);
 
     let t_nat_gemm = Instant::now();
     let _c_nat = cpu_native_bf16_gemm_f32(&nat_pairs, &x_col, m, n, k, act_exp);
@@ -322,15 +323,15 @@ pub fn run_cpu_bench(rest: &[String]) -> Result<(), String> {
     let native_bf16_gemv_ms = t_nat_gemv.elapsed().as_secs_f64() * 1000.0;
 
     let t_full = Instant::now();
-    let c_full = cpu_tcas_full_bf16_gemm_f32(&tcas_full, &x_col, n, act_exp);
-    let tcas_full_gemm_ms = t_full.elapsed().as_secs_f64() * 1000.0;
-    let tcas_full_vs_fp64 = compare_f32_slices_ulp(&c_full, &c_ref);
+    let c_full = cpu_full_bf16_gemm_f32(&full_bf16_bufs, &x_col, n, act_exp);
+    let full_bf16_gemm_ms = t_full.elapsed().as_secs_f64() * 1000.0;
+    let full_bf16_vs_fp64 = compare_f32_slices_ulp(&c_full, &c_ref);
 
     let t_fun = Instant::now();
-    let y_fun_a = cpu_tcas_funnel_gemv_f32(&tcas_funnel, &x_vec);
+    let y_fun_a = cpu_funnel_gemv_f32(&exact_funnel_mat, &x_vec);
     let (y_fun_patched, plane_b_survivors) =
-        exact_funnel_patch_gemv(&tcas_funnel, &y_fun_a, &x_vec);
-    let tcas_funnel_gemv_ms = t_fun.elapsed().as_secs_f64() * 1000.0;
+        exact_funnel_patch_gemv(&exact_funnel_mat, &y_fun_a, &x_vec);
+    let funnel_gemv_ms = t_fun.elapsed().as_secs_f64() * 1000.0;
 
     let argmax_exact = y_ref
         .iter()
@@ -365,10 +366,10 @@ pub fn run_cpu_bench(rest: &[String]) -> Result<(), String> {
             "gemv_vs_fp64": gemv_parity,
             "native_bf16_gemm_ms": native_bf16_gemm_ms,
             "native_bf16_gemv_ms": native_bf16_gemv_ms,
-            "tcas_full_bf16_gemm_ms": tcas_full_gemm_ms,
-            "tcas_full_vs_fp64": tcas_full_vs_fp64,
-            "tcas_funnel_gemv_ms": tcas_funnel_gemv_ms,
-            "tcas_funnel_plane_b_survivors": plane_b_survivors,
+            "full_bf16_gemm_ms": full_bf16_gemm_ms,
+            "full_bf16_vs_fp64": full_bf16_vs_fp64,
+            "funnel_gemv_ms": funnel_gemv_ms,
+            "funnel_plane_b_survivors": plane_b_survivors,
             "greedy_token_divergence": {
                 "divergences": greedy_div,
                 "total_tokens": 1,

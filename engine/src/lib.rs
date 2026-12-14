@@ -18,8 +18,6 @@ pub mod verification;
 pub mod cli;
 
 // Backward-compatible legacy module shims (ordered chronologically matching the domain pipeline).
-pub mod baost4;
-pub mod tops_cascade;
 pub mod stream;
 pub mod model_packager;
 pub mod gpu_hip;
@@ -30,5 +28,5 @@ pub mod config_yaml;
 
 pub use crate::verification::{
     run_gpu_verify_suite, BackendVerifyResult, ExactFunnelVerifyReport, GpuVerifySuiteReport,
-    GreedyTokenDivergenceReport, KernelBenchReport, TcasFullBf16VerifyReport,
+    GreedyTokenDivergenceReport, KernelBenchReport, FullBf16VerifyReport,
 };

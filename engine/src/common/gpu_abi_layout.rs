@@ -37,8 +37,8 @@ pub const LSI4_DYADIC_OUTLIER_STRIP_LANES: usize = 32;
 pub const LSI4_DYADIC_OUTLIER_STRIP_BYTES: usize = 128;
 /// Canonical 6-entry 4-bit 2-of-4 lane-pair selector lookup table (`0x00ED_9C84`) matching AMD `v_swmmac`.
 pub const CANONICAL_2OF4_LUT: u32 = 0x00ED_9C84;
-/// Codec identifier (`5`) for the v0.3 multi-plane `CODEC_TCAS_V3` payload format.
-pub const CODEC_TCAS_V3: u8 = 5;
+/// Codec identifier (`5`) for the v0.3 multi-plane `CODEC_BITLOCK_V3` payload format.
+pub const CODEC_BITLOCK_V3: u8 = 5;
 
 /// Automatic backend preference (`0`): prefer HIP -> Vulkan -> CPU AVX-512.
 pub const LSI4_BACKEND_AUTO: u8 = 0;
@@ -96,8 +96,8 @@ pub const DESC_FLAG_HAS_W_SUM: u16 = 1 << 4;
 pub const DESC_FLAG_HAS_SIGN_MASK: u16 = 1 << 5;
 /// `TensorRuntimeDesc.flags` bit 6: payload embeds `ExactFunnel` SimHash/envelope Plane-B gating sidebands.
 pub const DESC_FLAG_HAS_SIMHASH_FUNNEL: u16 = 1 << 6;
-/// `TensorRuntimeDesc.flags` bit 7: `post_scale_f32` (`s_down`) must be applied after dot-product reduction.
-pub const DESC_FLAG_HAS_POST_SCALE_S_DOWN: u16 = 1 << 7;
+/// `TensorRuntimeDesc.flags` bit 7: `post_scale_f32` must be applied after dot-product reduction.
+pub const DESC_FLAG_HAS_POST_SCALE: u16 = 1 << 7;
 /// `TensorRuntimeDesc.flags` bit 8: tensor is a tied input-embedding and output-vocabulary `lm_head` matrix.
 pub const DESC_FLAG_TIED_EMBED_LM_HEAD: u16 = 1 << 8;
 /// `TensorRuntimeDesc.flags` bit 9: tensor has a static `.input_scale` activation divisor.
@@ -111,9 +111,9 @@ pub const DESC_FLAG_IS_PASSTHROUGH: u16 = 1 << 12;
 /// `TensorRuntimeDesc.flags` bit 13: tensor uses a 2D block `.weight_scale_inv` companion.
 pub const DESC_FLAG_HAS_WEIGHT_SCALE_INV: u16 = 1 << 13;
 /// `TensorRuntimeDesc.flags` bit 14: swizzled tiles use single-buffer even/odd transpose symmetry.
-pub const DESC_FLAG_EV_OD_SINGLEBUF: u16 = 1 << 14;
-/// `TensorRuntimeDesc.flags` bit 15: low activation slice uses 2-of-4 sparse pruning.
-pub const DESC_FLAG_USE_24_XLO: u16 = 1 << 15;
+pub const DESC_FLAG_EVEN_ODD_SINGLEBUF: u16 = 1 << 14;
+/// `TensorRuntimeDesc.flags` bit 15: low activation slice uses 24-bit precision.
+pub const DESC_FLAG_USE_24BIT_ACT_LOW: u16 = 1 << 15;
 
 /// Sideband `V3PlaneEntry.tier_id` (`0x80`): per-block tier tag directory.
 pub const PLANE_TIER_BLOCK_TAGS: u8 = 0x80;
@@ -145,7 +145,7 @@ pub const PLANE_FLAG_PLANE_B: u8 = 1 << 1;
 /// `V3PlaneEntry.plane_flags` bit 2: plane is metadata/sideband rather than primary weight tiles.
 pub const PLANE_FLAG_SIDEBAND: u8 = 1 << 2;
 /// `V3PlaneEntry.plane_flags` bit 3: plane starts with a `32`-byte `SwizzledTilePlaneHeader` (`[16x64]` Wave32 SoA tiles).
-pub const PLANE_FLAG_SWIZZLED_EV_OD: u8 = 1 << 3;
+pub const PLANE_FLAG_SWIZZLED_EVEN_ODD: u8 = 1 << 3;
 /// `V3PlaneEntry.plane_flags` bit 4: plane prefixes active block payloads with an explicit `u32` block-index list.
 pub const PLANE_FLAG_INDEXED_BLOCKS: u8 = 1 << 4;
 /// `V3PlaneEntry.plane_flags` bit 5: plane stores unquantized native-dtype remainder blocks.
@@ -165,7 +165,7 @@ pub const ENC_E2M1_PAIR_SPLIT: u8 = 5;
 pub const ENC_NF4_LUT_Q16: u8 = 6;
 pub const ENC_FP8_POS_COMPACT_5B: u8 = 7;
 pub const ENC_FP8_POS_COMPACT_6B: u8 = 8;
-pub const ENC_BAOST4_CLZ_KB1: u8 = 9;
+pub const ENC_BIT_ALIGNED_OCTAVE_2OF4_CLZ: u8 = 9;
 pub const ENC_SPARSE_2OF4: u8 = 10;
 pub const ENC_BLOCK_CSR_PATCH: u8 = 11;
 pub const ENC_BLOCK_TAGS: u8 = 12;
@@ -186,16 +186,16 @@ pub const ENC_FP8_CAST: u8 = 26;
 pub const ENC_BF16_CAST: u8 = 27;
 pub const ENC_F16_CAST: u8 = 28;
 pub const ENC_F32_CAST: u8 = 29;
-pub const ENC_TCAS_V2_COMPAT: u8 = 30;
+pub const ENC_LEGACY_CASCADE_V2_COMPAT: u8 = 30;
 pub const ENC_MULTI_SLICE_INT4: u8 = 31;
 pub const ENC_SWIZZLED_INT8: u8 = 32;
 pub const ENC_GPU_EXEC_META: u8 = 36;
 
 /// Magic word (`"LPB7"`) identifying a compact row-indexed `ENC_SPLIT3_BF16` `Plane-B` residual
 /// container paired with an in-place `[16 x 64]` Wave32-swizzled `INT8` (`subfmt 7`, `TILE_SCALE_EXP8_16`) `Plane-A`.
-pub const LSI4_SUBFMT7_SPLIT3_PB_MAGIC: u32 = 0x3742_504C;
-/// Exact byte length (`16`) of `Lsi4FunnelLpb7Header` (`include/lsi4_gpu_abi.h::LSI4_FUNNEL_LPB7_HEADER_BYTES`).
-pub const LSI4_FUNNEL_LPB7_HEADER_BYTES: usize = 16;
+pub const LSI4_FUNNEL_PLANE_B_RESIDUAL_MAGIC: u32 = 0x3742_504C;
+/// Exact byte length (`16`) of `Lsi4FunnelPlaneBHeader` (`include/lsi4_gpu_abi.h::LSI4_FUNNEL_PLANE_B_HEADER_BYTES`).
+pub const LSI4_FUNNEL_PLANE_B_HEADER_BYTES: usize = 16;
 /// Wave32 threads per RDNA 4 `N = 1` `ExactFunnel` Pass-2 and Pass-3 workgroup (`256`).
 pub const LSI4_FUNNEL_PASS2_N1_WG_THREADS: u32 = 256;
 pub const FUNNEL_PASS2_N1_WG_THREADS: u32 = LSI4_FUNNEL_PASS2_N1_WG_THREADS;
@@ -246,7 +246,7 @@ pub const LSI4_EXEC_META_MC_NEEDS_H64: u32 = 1 << 1;
 pub const LSI4_EXEC_META_MC_NEEDS_X_H64_F32: u32 = 1 << 2;
 pub const LSI4_EXEC_META_MC_ALL_SWIZZLED: u32 = 1 << 3;
 pub const LSI4_EXEC_META_MC_ROW_ERR_NONZERO: u32 = 1 << 4;
-pub const LSI4_EXEC_META_MC_ANY_T0_TILE: u32 = 1 << 5;
+pub const LSI4_EXEC_META_MC_ANY_ZERO_TILE: u32 = 1 << 5;
 
 /// Bitfield positions inside each 32-bit lane word of `Lsi4DyadicOutlierStrip32::lanes[32]`
 /// matching `include/lsi4_gpu_abi.h` (`LSI4_OUTLIER_WORD_*`).
@@ -284,80 +284,80 @@ pub const ACT_QUANT_K16_SINGLE_BIT: u32 = 256;
 pub const ACT_QUANT_BFP24_PROMOTE_BITS: u32 = 3u32 << 13;
 pub const ACT_QUANT_K16_ANCHOR_BIT: u32 = ACT_QUANT_K16_SINGLE_BIT | ACT_QUANT_BFP24_PROMOTE_BITS;
 
-/// Pre-swizzled `[16x64]` Wave32 Structure-of-Arrays tile subformat codes (`1..=17`, `20..=21`)
+/// Pre-swizzled `[16x64]` Wave32 Structure-of-Arrays tile subformat codes (`1..=17`, `20..=32`)
 /// matching `include/lsi4_gpu_abi.h::Lsi4GpuTileSubformat`.
-pub const TILE_SUBFMT_T1_SWMMAC_IU4_2OF4: u8 = 1;
-pub const TILE_SUBFMT_T2_WMMA_IU4_DENSE: u8 = 2;
-pub const TILE_SUBFMT_T2_SWMMAC_EVOD_DENSE: u8 = 3;
-pub const TILE_SUBFMT_T3_SPARSE_FINE_IU4: u8 = 4;
-pub const TILE_SUBFMT_T4_SWMMAC_IU8_2OF4: u8 = 5;
-pub const TILE_SUBFMT_T4_DUAL_S4U4_SWMMAC: u8 = 6;
-pub const TILE_SUBFMT_T4_WMMA_IU8_DENSE: u8 = 7;
-pub const TILE_SUBFMT_T2_NVFP4_WMMA_IU8: u8 = 8;
-pub const TILE_SUBFMT_T5_HYBRID_12B_IU8_SP4: u8 = 9;
-pub const TILE_SUBFMT_T5_HYBRID_12B_IU8_DN4: u8 = 10;
-pub const TILE_SUBFMT_T5_HYBRID_16B_IU8_SP8: u8 = 11;
-pub const TILE_SUBFMT_T5_DUAL_16B_IU8: u8 = 12;
-pub const TILE_SUBFMT_T6_SPLIT3_24B_IU8: u8 = 13;
-pub const TILE_SUBFMT_T2_ASYM_AFFINE_IU4: u8 = 14;
-pub const TILE_SUBFMT_T6_SPLIT4_28B_IU8_IU4: u8 = 15;
-pub const TILE_SUBFMT_T5_DYADIC_EXPDELTA_IU8: u8 = 16;
-pub const TILE_SUBFMT_T6_SPLIT4_32B_IU8: u8 = 17;
+pub const TILE_SUBFMT_SPARSE_INT4_2OF4: u8 = 1;
+pub const TILE_SUBFMT_DENSE_INT4_WMMA: u8 = 2;
+pub const TILE_SUBFMT_SWMMAC_INT4_EVEN_ODD_DENSE: u8 = 3;
+pub const TILE_SUBFMT_SPARSE_FINE_INT4: u8 = 4;
+pub const TILE_SUBFMT_SPARSE_INT8_2OF4: u8 = 5;
+pub const TILE_SUBFMT_DUAL_S4U4_INT8: u8 = 6;
+pub const TILE_SUBFMT_DENSE_INT8: u8 = 7;
+pub const TILE_SUBFMT_NVFP4_E2M1_INT8: u8 = 8;
+pub const TILE_SUBFMT_HYBRID_12B_INT8_SPARSE4: u8 = 9;
+pub const TILE_SUBFMT_HYBRID_12B_INT8_DENSE4: u8 = 10;
+pub const TILE_SUBFMT_HYBRID_16B_INT8_SPARSE8: u8 = 11;
+pub const TILE_SUBFMT_DUAL_16B_INT8: u8 = 12;
+pub const TILE_SUBFMT_SPLIT3_24B_INT8: u8 = 13;
+pub const TILE_SUBFMT_ASYM_AFFINE_INT4: u8 = 14;
+pub const TILE_SUBFMT_SPLIT4_28B_INT8_INT4: u8 = 15;
+pub const TILE_SUBFMT_DYADIC_EXPDELTA_INT8: u8 = 16;
+pub const TILE_SUBFMT_SPLIT4_32B_INT8: u8 = 17;
 /// Direct-load 8-octave 16-bit brain-float (`BF16`) / 5-octave 16-bit IEEE float (`F16`) tile
 /// (`1,936` bytes/tile = `1,792` weight-slice bytes + `128` 2-of-4 selector bytes + `16` exponent bytes;
 /// signed 8-bit high slice + dense unsigned 4-bit middle slice + 2-of-4 sparse unsigned 4-bit fine slice,
-/// `va = *sp`, zero runtime bit-unpacking instructions).
-pub const TILE_SUBFMT_T5_DIRECT_8OCT_IU8_IU4_SP4: u8 = 20;
+/// zero runtime bit-unpacking instructions).
+pub const TILE_SUBFMT_DIRECT_8OCT_INT8_INT4_SPARSE4: u8 = 20;
 /// Byte-aligned `1,552`-byte 15-octave 16-bit brain-float (`BF16`) memory-saver tile
-/// (`1,536` weight-slice bytes = `1,024`-byte packed sign+mantissa `sm_byte` + `512`-byte 4-bit
-/// exponent-delta shift nibble `sh_nib`, plus `16` per-row raw biased exponent bytes).
-pub const TILE_SUBFMT_T5_MEMSAVER_SM8_SH4: u8 = 21;
-/// Preliminary #1: `BF16` `8`-octave `11`-bit/weight (`1,424 B/tile` = `1,024` `sm8` + `256` `de_lo2` +
-/// `128` `de_hi1` + `16` `EXP8_16`), unpacked branchlessly into `2x iu8` WMMA limbs at `2^(e_top - 141)`.
-pub const TILE_SUBFMT_PRELIM1_BF16_11B: u8 = 22;
-/// Preliminary #1: `FP16` `8`-octave `14`-bit/weight (`1,808 B/tile` = `1,024` `sm_hi8` + `512` `nib4` +
-/// `256` `de_hi2` + `16` `EXP8_16`), unpacked branchlessly into `2x iu8 + iu4` WMMA at `2^(e_top - 32)`.
-pub const TILE_SUBFMT_PRELIM1_FP16_14B: u8 = 23;
-/// Preliminary #1: `FP32` `8`-octave `27`-bit/weight (`3,472 B/tile` = `3,072` `(sm_hi8, m_mid8, m_lo8)` +
-/// `256` `de_lo2` + `128` `de_hi1` + `16` `EXP8_16`), unpacked in `i32` into `4x iu8` WMMA at `2^(e_top - 157)`.
-pub const TILE_SUBFMT_PRELIM1_FP32_27B: u8 = 24;
-/// Preliminary #1: `FP8 E4M3` `8`-octave `7`-bit/weight (`912 B/tile` = `512` `sm4` + `256` `de_lo2` +
-/// `128` `de_hi1` + `16` `EXP8_16`), unpacked branchlessly into `iu8 + iu4` WMMA at `2^(e_top - 17)`.
-pub const TILE_SUBFMT_PRELIM1_FP8_7B: u8 = 25;
+/// (`1,536` weight-slice bytes = `1,024`-byte packed sign+mantissa byte + `512`-byte 4-bit
+/// exponent-delta shift nibble, plus `16` per-row raw biased exponent bytes).
+pub const TILE_SUBFMT_BF16_SIGN_MANT8_SHIFT4: u8 = 21;
+/// `BF16` `8`-octave `11`-bit/weight (`1,424 B/tile` = `1,024` `sign_mant8` + `256` `delta_exp_lo2` +
+/// `128` `delta_exp_hi1` + `16` `EXP8_16`), unpacked branchlessly into `2x iu8` WMMA limbs at `2^(e_top - 141)`.
+pub const TILE_SUBFMT_BF16_8OCT_11BIT: u8 = 22;
+/// `FP16` `8`-octave `14`-bit/weight (`1,808 B/tile` = `1,024` `sign_mant_hi8` + `512` `nib4` +
+/// `256` `delta_exp_hi2` + `16` `EXP8_16`), unpacked branchlessly into `2x iu8 + iu4` WMMA at `2^(e_top - 32)`.
+pub const TILE_SUBFMT_FP16_8OCT_14BIT: u8 = 23;
+/// `FP32` `8`-octave `27`-bit/weight (`3,472 B/tile` = `3,072` `(sign_mant_hi8, mant_mid8, mant_lo8)` +
+/// `256` `delta_exp_lo2` + `128` `delta_exp_hi1` + `16` `EXP8_16`), unpacked in `i32` into `4x iu8` WMMA at `2^(e_top - 157)`.
+pub const TILE_SUBFMT_FP32_8OCT_27BIT: u8 = 24;
+/// `FP8 E4M3` `8`-octave `7`-bit/weight (`912 B/tile` = `512` `sign_mant4` + `256` `delta_exp_lo2` +
+/// `128` `delta_exp_hi1` + `16` `EXP8_16`), unpacked branchlessly into `iu8 + iu4` WMMA at `2^(e_top - 17)`.
+pub const TILE_SUBFMT_FP8_8OCT_7BIT: u8 = 25;
 /// Separated-mantissa `BF16` `15`-octave `8+4`-bit/weight (`1,552 B/tile` = `1,024 B` `Plane-A`
-/// `va_slices=4` `[sh4 (512 B) | (sign, mant[6:4]) (512 B)]` + `512 B` `Plane-B` `aux_stride_64=8`
+/// `weight_slice_count=4` `[shift4 (512 B) | (sign, mant[6:4]) (512 B)]` + `512 B` `Plane-B` `aux_stride_64=8`
 /// `mant[3:0]` + `16 B` `EXP8_16`; `0` extra bytes vs. `subfmt 21`, `100%` bit-exact).
 pub const TILE_SUBFMT_BF16_SPLIT15_6P6: u8 = 26;
 /// Separated-mantissa `BF16` `8`-octave `6+5`-bit/weight (`1,424 B/tile` = `768 B` `Plane-A`
-/// `va_slices=3` `((sign, de3), mant[6:5])` + `640 B` `Plane-B` `aux_stride_64=10` `mant[4:0]` +
+/// `weight_slice_count=3` `((sign, delta_exp3), mant[6:5])` + `640 B` `Plane-B` `aux_stride_64=10` `mant[4:0]` +
 /// `16 B` `EXP8_16`; `0` extra bytes vs. `subfmt 22`, `0` CSR outliers, `100%` bit-exact).
 pub const TILE_SUBFMT_BF16_SPLIT8_6P5: u8 = 27;
 /// Compact outcome-exact post-lift tapered `10`-bit `BF16` (`1,296 B/tile` = `1,024 B` `c9_lo8`
-/// `va_slices=4` + `256 B` `[sign32, hi32]` `aux_stride_64=4` + `16 B` `EXP8_16`; `-36.72%`).
+/// `weight_slice_count=4` + `256 B` `[sign32, hi32]` `aux_stride_64=4` + `16 B` `EXP8_16`; `-36.72%`).
 pub const TILE_SUBFMT_BF16_TAPERED10: u8 = 28;
 /// Compact outcome-exact post-lift tapered `9`-bit `BF16` (`1,168 B/tile` = `1,024 B` `c8`
-/// `va_slices=4` + `128 B` `sign32` `aux_stride_64=2` + `16 B` `EXP8_16`; `-42.97%`).
+/// `weight_slice_count=4` + `128 B` `sign32` `aux_stride_64=2` + `16 B` `EXP8_16`; `-42.97%`).
 pub const TILE_SUBFMT_BF16_TAPERED9: u8 = 29;
 /// Separated-mantissa shifted `2`-bit octave + tiered `Plane-B` exact `BF16` (`~1,413 B/tile` =
-/// `1,280 B` `va_slices=5` `[sm_hi4 (512 B) | c2 (256 B) | m_lo4 (512 B)]` + variable `4 B`-aligned
+/// `1,280 B` `weight_slice_count=5` `[sign_mant_hi4 (512 B) | c2 (256 B) | mant_lo4 (512 B)]` + variable `4 B`-aligned
 /// `aux_region` (`aux_stride_64=0`: `u32 tile_aux_word_off[tile_count + 1]` + octad headers +
 /// `s1(2b)` + `s2(2b)` + `s3(8b)`, `8 B`-padded before `scale_offset`) + `16 B` `EXP8_16`; `100%`
 /// `2^16` bit-exact `0.0`-ULP `BF16`).
-pub const TILE_SUBFMT_BF16_SH2_SPLIT: u8 = 30;
-// 31 retired (legacy subfmt 31 removed; superseded by U-D2P-BF16(4) = 32)
-/// Universal Vulkan `1.3+` pure-integer `U-D2P-BF16(4)` (`subfmt 32`, Lean `4.35.0`
-/// `d2p_pm4_operational_tile_1424b_bijection_exact`): `1,424 B/tile` (`356 × u32`: `eTop[4]` +
-/// byte-aligned `pa8[256]` + bit-planar `m_lo3[3 × 32]`) + `64K`-chunked flat `Row-CSR` (`0 OpTypeFloat`,
+pub const TILE_SUBFMT_BF16_SHIFTED_2BIT_OCTAVE_SPLIT: u8 = 30;
+// 31 retired (legacy subfmt 31 removed; superseded by BF16_TWO_PLANE_4BIT = 32)
+/// Universal Vulkan `1.3+` pure-integer `BF16` two-plane 4-bit (`subfmt 32`, Lean `4.35.0`
+/// `bf16TwoPlaneOperationalTile4Bit_1424b_bijection_exact`): `1,424 B/tile` (`356 × u32`: `eTop[4]` +
+/// byte-aligned `plane_a_u8[256]` + bit-planar `mant_lo3[3 × 32]`) + `64K`-chunked flat `Row-CSR` (`0 OpTypeFloat`,
 /// `100%` `2^16` bit-exact).
-pub const TILE_SUBFMT_BF16_D2P_PM4: u8 = 32;
-/// Exact `u32` word count (`356`) per `U-D2P-BF16(4)` `[16 x 64]` operational tile (`4 + 256 + 96`).
-pub const D2P_PM4_TILE_WORDS: usize = 356;
-/// Exact byte size (`1,424 B`) per `U-D2P-BF16(4)` `[16 x 64]` operational tile (`356 × 4`).
-pub const D2P_PM4_TILE_BYTES: usize = 1424;
-/// Exact byte size (`144 B`) per `64`-column `BF16` activation slice emitted by `d2p_act_slice.comp`.
-pub const D2P_ACT_SLICE_BLK64_BYTES: usize = 144;
+pub const TILE_SUBFMT_BF16_TWO_PLANE_4BIT: u8 = 32;
+/// Exact `u32` word count (`356`) per `BF16` two-plane 4-bit `[16 x 64]` operational tile (`4 + 256 + 96`).
+pub const BF16_TWO_PLANE_4BIT_TILE_WORDS: usize = 356;
+/// Exact byte size (`1,424 B`) per `BF16` two-plane 4-bit `[16 x 64]` operational tile (`356 × 4`).
+pub const BF16_TWO_PLANE_4BIT_TILE_BYTES: usize = 1424;
+/// Exact byte size (`144 B`) per `64`-column `BF16` activation slice emitted by `bf16_two_plane_act_slice.comp`.
+pub const BF16_TWO_PLANE_ACT_SLICE_BLK64_BYTES: usize = 144;
 /// Exact byte size (`16 B`) per Stage-2 dirty-sticky record emitted to `acc_dirty_buf` / `draft_dirty_buf`.
-pub const D2P_DIRTY_RECORD_BYTES: usize = 16;
+pub const BF16_TWO_PLANE_DIRTY_RECORD_BYTES: usize = 16;
 
 /// Per-tile scale table format codes (`0..=5`) stored in `SwizzledTilePlaneHeader.scale_fmt`,
 /// matching `include/lsi4_gpu_abi.h::Lsi4GpuTileScaleFormat`.
@@ -396,7 +396,7 @@ pub const MC_WORD_H64_CSR_VALS_HI: usize = 19;
 pub const MC_WORD_MASTER_LUT_LO: usize = 20;
 pub const MC_WORD_MASTER_LUT_HI: usize = 21;
 pub const MC_WORD_PLANES_BYTE_LEN: usize = 22;
-pub const MC_WORD_COMP_CFG0: usize = 23;
+pub const MC_WORD_COMPANION_DTYPE_CFG: usize = 23;
 pub const MC_WORD_GROUP_SIZE_PACKED: usize = 24;
 pub const MC_WORD_SCALE_COLS: usize = 25;
 pub const MC_WORD_STATIC_FLAGS: usize = 26;
@@ -407,7 +407,7 @@ pub const MC_WORD_ACT_PRECISION_CFG: usize = 29;
 /// Named `u32` word offsets within each 8-word swizzled-plane bucket record appended at `mc_words[32 + 8 * b]`.
 pub const MC_BUCKET_STRIDE_WORDS: usize = 8;
 pub const MC_BUCKET_WORD_PLANE_OFFSET: usize = 0;
-pub const MC_BUCKET_WORD_VA_OFFSET: usize = 1;
+pub const MC_BUCKET_WORD_WEIGHT_SLICE_OFFSET: usize = 1;
 pub const MC_BUCKET_WORD_SCALE_OFFSET: usize = 2;
 pub const MC_BUCKET_WORD_AUX_OFFSET: usize = 3;
 pub const MC_BUCKET_WORD_SUBFMT_CFG: usize = 4;
@@ -426,11 +426,11 @@ pub const MC_STATIC_FLAG_G_IDX_PER_G16: u32 = 1 << 6;
 pub const MC_STATIC_FLAG_NONTEMPORAL_WEIGHTS: u32 = 1 << 7;
 
 /// Canonical 16-KB static Infinity-Cache -> LDS Master LUT offsets matching `include/lsi4_gpu_abi.h`.
-pub const LSI4_LUT_OFF_BF16_DE4_U32: usize = 0;
+pub const LSI4_LUT_OFF_BF16_DELTA_EXP4_U32: usize = 0;
 pub const LSI4_LUT_OFF_FP16_HI_U32: usize = 8192;
 pub const LSI4_LUT_OFF_FP16_LO_U32: usize = 14336;
 pub const LSI4_LUT_OFF_FP8_RAW_I32: usize = 14720;
-pub const LSI4_LUT_OFF_FP8_DE3_I32: usize = 15744;
+pub const LSI4_LUT_OFF_FP8_DELTA_EXP3_I32: usize = 15744;
 pub const LSI4_LUT_OFF_NVFP4_E2M1_I32: usize = 16256;
 pub const LSI4_MASTER_LUT_TOTAL_BYTES: usize = 16384;
 /// Flag bit packed into MoE `inter_dtype` / `out_dtype` to match upstream PyTorch stagewise RNE.
@@ -453,7 +453,7 @@ pub const LSI4_MC_CALL_TORCH_STAGE_RNE: u32 = 1 << 7;
 pub const MC_CALL_TORCH_STAGE_RNE: u32 = LSI4_MC_CALL_TORCH_STAGE_RNE;
 pub const MC_CALL_FAM_DIRECT: u32 = 1 << 8;
 pub const MC_CALL_FAM_SPARSE: u32 = 1 << 9;
-pub const MC_CALL_FAM_SPI8: u32 = 1 << 10;
+pub const MC_CALL_FAM_SPARSE_INT8: u32 = 1 << 10;
 pub const MC_CALL_FAM_DYADIC: u32 = 1 << 11;
 pub const MC_CALL_FAM_DIRECT_FP32: u32 = 1 << 12;
 pub const MC_CALL_FAM_DYADIC_FP32: u32 = 1 << 13;
@@ -502,7 +502,7 @@ pub fn build_master_lut_16kb() -> Vec<u8> {
         let lsh = 15u32 - sh4;
         for mant7 in 0u32..128u32 {
             let idx = ((sh4 << 7) | mant7) as usize;
-            write_u32(LSI4_LUT_OFF_BF16_DE4_U32 + idx * 4, (128u32 | mant7) << lsh);
+            write_u32(LSI4_LUT_OFF_BF16_DELTA_EXP4_U32 + idx * 4, (128u32 | mant7) << lsh);
         }
     }
 
@@ -548,7 +548,7 @@ pub fn build_master_lut_16kb() -> Vec<u8> {
                 let mag = ((8u32 | mant3) << (7u32 - de3)) as i32;
                 if sgn != 0 { -mag } else { mag }
             };
-            write_u32(LSI4_LUT_OFF_FP8_DE3_I32 + idx * 4, z as u32);
+            write_u32(LSI4_LUT_OFF_FP8_DELTA_EXP3_I32 + idx * 4, z as u32);
         }
     }
 
@@ -586,7 +586,7 @@ pub const V3_DESC_UNI_A_STRIDE: usize = 15;
 pub const V3_DESC_UNI_B_OFF: usize = 16;
 pub const V3_DESC_UNI_B_META: usize = 17;
 pub const V3_DESC_UNI_B_STRIDE: usize = 18;
-pub const V3_DESC_COMP_CFG0: usize = 19;
+pub const V3_DESC_COMPANION_DTYPE_CFG: usize = 19;
 pub const V3_DESC_GROUP_SIZE_PACKED: usize = 20;
 pub const V3_DESC_SCALE_COLS: usize = 21;
 pub const V3_DESC_STATIC_FLAGS: usize = 22;
@@ -761,7 +761,7 @@ pub enum EncodingVariant {
     E2M1PairSplit = 5,
     Nf4LutQ16 = 6,
     Fp8Compact = 7,
-    Baost4Clz = 8,
+    BitAlignedOctave2of4Clz = 8,
     AffineU8Zp = 9,
     DirectNvfp4 = 10,
     FineSlice2of4 = 11,
@@ -771,7 +771,7 @@ pub enum EncodingVariant {
 /// Lossless quantization accuracy mode recorded in `TensorRuntimeDesc.accuracy_mode` and `Lsi4RuntimeOpts.accuracy_mode`
 /// (`include/lsi4_runtime.h::Lsi4AccuracyMode`).
 ///
-/// Both `StrictBitwise` (`0`) and `OutputReferredBH7` (`1`) guarantee `0.0`-ULP value-exact lossless
+/// Both `StrictBitwise` (`0`) and `OutputReferred` (`1`) guarantee `0.0`-ULP value-exact lossless
 /// weight representation across `BF16`, `FP16`, `FP32`, `FP8`, `NVFP4`, `INT8`, `INT4`, `GPTQ`, and `AWQ`
 /// checkpoints; `StrictBitwise` additionally preserves IEEE-754 `-0.0` sign bits verbatim.
 ///
@@ -783,7 +783,7 @@ pub enum AccuracyMode {
     /// Bitwise-exact zero-tolerance lossless encoding preserving IEEE-754 `-0.0` sign bits (`0`).
     StrictBitwise = 0,
     /// Value-exact `0.0`-ULP lossless encoding canonicalizing `-0.0` to `+0.0` (`1`).
-    OutputReferredBH7 = 1,
+    OutputReferred = 1,
 }
 
 impl AccuracyMode {
@@ -795,7 +795,7 @@ impl AccuracyMode {
     pub const fn from_u8(v: u8) -> Option<Self> {
         match v {
             0 => Some(Self::StrictBitwise),
-            1 => Some(Self::OutputReferredBH7),
+            1 => Some(Self::OutputReferred),
             _ => None,
         }
     }
@@ -803,7 +803,7 @@ impl AccuracyMode {
     /// Parse a CLI `--accuracy-mode` or `bitlock.yaml` `mode:` string into lossless `AccuracyMode`.
     ///
     /// Accepts lossless names (`"strict"`, `"lossless"`, `"strict_bitwise"`, `"bitwise_strict"`, `"0"`,
-    /// `"compact"`, `"bh7"`, `"output_referred"`, `"1"`) and rejects any lossy or unknown mode string.
+    /// `"compact"`, `"output_referred"`, `"1"`, plus legacy `"bh7"` input alias) and rejects any lossy or unknown mode string.
     ///
     /// Used by: `crate::cli::args::CommonFlags::{apply_yaml, try_consume}` and `crate::cli::yaml_config`.
     /// Calls: `str::trim`, `str::to_ascii_lowercase`.
@@ -812,15 +812,15 @@ impl AccuracyMode {
             "strict" | "lossless" | "strict_bitwise" | "strict-bitwise" | "bitwise_strict"
             | "bitwise-strict" | "0" => Ok(Self::StrictBitwise),
             "compact" | "bh7" | "output_referred" | "output-referred" | "output_referred_bh7"
-            | "output-referred-bh7" | "1" => Ok(Self::OutputReferredBH7),
+            | "output-referred-bh7" | "1" => Ok(Self::OutputReferred),
             other => Err(format!(
-                "unknown or unsupported accuracy mode '{}' (only lossless modes strict|compact|bh7 are supported)",
+                "unknown or unsupported accuracy mode '{}' (only lossless modes strict|compact|output_referred are supported)",
                 other
             )),
         }
     }
 
-    /// Return the canonical persisted metadata string (`"strict"` or `"bh7"`) for `config.json` and `model.lsi4.index.json`.
+    /// Return the canonical persisted metadata string (`"strict"` or `"output_referred"`) for `config.json` and `model.lsi4.index.json`.
     ///
     /// Used by: `crate::packaging::checkpoint_packager` and JSON telemetry emitters.
     /// Calls: None.
@@ -828,7 +828,7 @@ impl AccuracyMode {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::StrictBitwise => "strict",
-            Self::OutputReferredBH7 => "bh7",
+            Self::OutputReferred => "output_referred",
         }
     }
 
@@ -871,7 +871,7 @@ impl RuntimeIntPrecisionTier {
     /// - `BF16`, `FP16`, `W4A16 NVFP4 + BF16/FP16` MoE, and `GPTQ`/`AWQ` (`INT4`/`UINT4`) + `BF16/FP16` select `Bfp16StickyInt64`
     ///   (`16`-bit `BFP16` `2`-limb activation slicing + `64`-bit sticky `i64` accumulator, unless activations are explicitly `FP32` on `FP32` weights).
     ///
-    /// Used by: `crate::codec::cascade_selector::encode_tcas_v3`, `crate::packaging::{safetensors_io, checkpoint_packager}`,
+    /// Used by: `crate::codec::cascade_selector::encode_bitlock_v3`, `crate::packaging::{safetensors_io, checkpoint_packager}`,
     /// and `crate::runtime::plan_binder`.
     /// Calls: `DtypeCode::from_u8`.
     #[inline]
@@ -897,7 +897,7 @@ impl RuntimeIntPrecisionTier {
         Self::Bfp16StickyInt64
     }
 
-    /// Return `true` when `24`-bit `BFP24` low activation slices (`DESC_FLAG_USE_24_XLO`) are required.
+    /// Return `true` when `24`-bit `BFP24` low activation slices (`DESC_FLAG_USE_24BIT_ACT_LOW`) are required.
     ///
     /// Used by: `crate::codec::cascade_selector` and `crate::packaging::checkpoint_packager`.
     /// Calls: None.
@@ -971,7 +971,7 @@ pub struct TensorRuntimeDesc {
     pub num_experts: u32,          // +24: 1 for 2D, E for 3D [E, M, K]
     pub disabled_dtypes_mask: u32, // +28: DisabledDtypesMask
     pub sign_seed_u64: u64,        // +32: deterministic H_64 Rademacher sign seed
-    pub tensor_scale_s2: f32,      // +40: global tensor scale s2
+    pub tensor_scale_secondary: f32, // +40: global secondary tensor scale
     pub post_scale_f32: f32,       // +44: post-dot s_down
     pub input_scale_f32: f32,      // +48: static input_scale
     pub downstream_alpha_f32: f32, // +52: downstream layer sensitivity gain alpha
@@ -997,7 +997,7 @@ const _: () = {
     assert!(offset_of!(TensorRuntimeDesc, num_experts) == 24);
     assert!(offset_of!(TensorRuntimeDesc, disabled_dtypes_mask) == 28);
     assert!(offset_of!(TensorRuntimeDesc, sign_seed_u64) == 32);
-    assert!(offset_of!(TensorRuntimeDesc, tensor_scale_s2) == 40);
+    assert!(offset_of!(TensorRuntimeDesc, tensor_scale_secondary) == 40);
     assert!(offset_of!(TensorRuntimeDesc, post_scale_f32) == 44);
     assert!(offset_of!(TensorRuntimeDesc, input_scale_f32) == 48);
     assert!(offset_of!(TensorRuntimeDesc, downstream_alpha_f32) == 52);
@@ -1015,7 +1015,7 @@ impl Default for TensorRuntimeDesc {
             native_dtype: DtypeCode::F32 as u8,
             transform_kind: TransformKind::None as u8,
             encoding_variant: EncodingVariant::Passthrough as u8,
-            accuracy_mode: AccuracyMode::OutputReferredBH7 as u8,
+            accuracy_mode: AccuracyMode::OutputReferred as u8,
             residency_hint: ResidencyHint::Auto as u8,
             flags: 0,
             tier_mask: 0,
@@ -1026,7 +1026,7 @@ impl Default for TensorRuntimeDesc {
             num_experts: 1,
             disabled_dtypes_mask: 0,
             sign_seed_u64: 0,
-            tensor_scale_s2: 1.0,
+            tensor_scale_secondary: 1.0,
             post_scale_f32: 1.0,
             input_scale_f32: 1.0,
             downstream_alpha_f32: 1.0,
@@ -1058,7 +1058,7 @@ impl TensorRuntimeDesc {
         out[24..28].copy_from_slice(&self.num_experts.to_le_bytes());
         out[28..32].copy_from_slice(&self.disabled_dtypes_mask.to_le_bytes());
         out[32..40].copy_from_slice(&self.sign_seed_u64.to_le_bytes());
-        out[40..44].copy_from_slice(&self.tensor_scale_s2.to_le_bytes());
+        out[40..44].copy_from_slice(&self.tensor_scale_secondary.to_le_bytes());
         out[44..48].copy_from_slice(&self.post_scale_f32.to_le_bytes());
         out[48..52].copy_from_slice(&self.input_scale_f32.to_le_bytes());
         out[52..56].copy_from_slice(&self.downstream_alpha_f32.to_le_bytes());
@@ -1092,7 +1092,7 @@ impl TensorRuntimeDesc {
             num_experts: u32::from_le_bytes(b[24..28].try_into().unwrap()),
             disabled_dtypes_mask: u32::from_le_bytes(b[28..32].try_into().unwrap()),
             sign_seed_u64: u64::from_le_bytes(b[32..40].try_into().unwrap()),
-            tensor_scale_s2: f32::from_le_bytes(b[40..44].try_into().unwrap()),
+            tensor_scale_secondary: f32::from_le_bytes(b[40..44].try_into().unwrap()),
             post_scale_f32: f32::from_le_bytes(b[44..48].try_into().unwrap()),
             input_scale_f32: f32::from_le_bytes(b[48..52].try_into().unwrap()),
             downstream_alpha_f32: f32::from_le_bytes(b[52..56].try_into().unwrap()),
@@ -1223,7 +1223,7 @@ impl Default for Lsi4AuxTensors {
     }
 }
 
-/// `8`-byte header at byte `+0` of every single-chunk `CODEC_TCAS_V3` planes buffer.
+/// `8`-byte header at byte `+0` of every single-chunk `CODEC_BITLOCK_V3` planes buffer.
 ///
 /// Used by: `parse_v3_payload_directory` and single-plane wrappers.
 /// Calls: None.
@@ -1237,7 +1237,7 @@ pub struct V3PayloadHeader {
 
 const _: () = assert!(size_of::<V3PayloadHeader>() == 8);
 
-/// `16`-byte directory entry inside a `CODEC_TCAS_V3` planes buffer (`offset = 8 + 16 * plane_index`).
+/// `16`-byte directory entry inside a `CODEC_BITLOCK_V3` planes buffer (`offset = 8 + 16 * plane_index`).
 ///
 /// Used by: `parse_v3_payload_directory`, `v3_plane_slice`, and runtime plan builders.
 /// Calls: None.
@@ -1258,26 +1258,26 @@ const _: () = {
     assert!(align_of::<V3PlaneEntry>() == 4);
 };
 
-/// `32`-byte Structure-of-Arrays Wave32 tile plane header (`PLANE_FLAG_SWIZZLED_EV_OD`).
+/// `32`-byte Structure-of-Arrays Wave32 tile plane header (`PLANE_FLAG_SWIZZLED_EVEN_ODD`).
 ///
-/// Every `va` slice occupies `256` bytes (`32 lanes * 8 bytes`) at a `256`-byte aligned offset.
+/// Every weight slice occupies `256` bytes (`32 lanes * 8 bytes`) at a `256`-byte aligned offset.
 ///
 /// Used by: `parse_swizzled_tile_plane_header`, swizzled tile encoders/decoders, and GPU plan builders.
 /// Calls: None.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Pod, Zeroable)]
 pub struct SwizzledTilePlaneHeader {
-    pub magic: u32,        // +0:  V3_TILE_PLANE_MAGIC ("V3LT")
-    pub subfmt: u8,        // +4:  TILE_SUBFMT_*
-    pub scale_fmt: u8,     // +5:  TILE_SCALE_*
-    pub va_slices: u8,     // +6:  256B va slices per [16x64] tile
-    pub aux_stride_64: u8, // +7:  aux bytes per tile in 64B units
-    pub tile_count: u32,   // +8:  active tiles in this plane
-    pub blks_per_row: u32, // +12: k_cols / 64
-    pub va_offset: u32,    // +16: 256B-aligned offset to va_region
-    pub scale_offset: u32, // +20: 8B-aligned offset to scale_region
-    pub aux_offset: u32,   // +24: 64B-aligned offset to aux_region
-    pub idx_offset: u32,   // +28: offset to tile_ids: u32[tile_count] (0 if dense)
+    pub magic: u32,               // +0:  V3_TILE_PLANE_MAGIC ("V3LT")
+    pub subfmt: u8,               // +4:  TILE_SUBFMT_*
+    pub scale_fmt: u8,            // +5:  TILE_SCALE_*
+    pub weight_slice_count: u8,   // +6:  256B weight slices per [16x64] tile
+    pub aux_stride_64: u8,        // +7:  aux bytes per tile in 64B units
+    pub tile_count: u32,          // +8:  active tiles in this plane
+    pub blocks_per_row: u32,      // +12: k_cols / 64
+    pub weight_slice_offset: u32, // +16: 256B-aligned offset to weight_slice_region
+    pub scale_offset: u32,        // +20: 8B-aligned offset to scale_region
+    pub aux_offset: u32,          // +24: 64B-aligned offset to aux_region
+    pub idx_offset: u32,          // +28: offset to tile_ids: u32[tile_count] (0 if dense)
 }
 
 const _: () = assert!(size_of::<SwizzledTilePlaneHeader>() == 32);
@@ -1361,11 +1361,11 @@ pub fn parse_v3_payload_directory_slice(
 }
 
 /// Binary-search (or direct-index when unindexed) the body byte slice of logical block `blk_id`
-/// inside V3 plane slice `pslice`.
+/// inside V3 plane slice `plane_slice`.
 #[inline]
 pub fn lookup_v3_block_body_in_plane<'a>(
     e: &V3PlaneEntry,
-    pslice: &'a [u8],
+    plane_slice: &'a [u8],
     blk_id: usize,
     total_blks: usize,
 ) -> Result<Option<&'a [u8]>, String> {
@@ -1373,13 +1373,13 @@ pub fn lookup_v3_block_body_in_plane<'a>(
         return Ok(None);
     }
     if (e.plane_flags & PLANE_FLAG_INDEXED_BLOCKS) == 0 {
-        let stride = pslice.len() / total_blks.max(1);
-        if (blk_id + 1) * stride > pslice.len() {
+        let stride = plane_slice.len() / total_blks.max(1);
+        if (blk_id + 1) * stride > plane_slice.len() {
             return Err("truncated unindexed V3 plane".to_string());
         }
-        return Ok(Some(&pslice[blk_id * stride..(blk_id + 1) * stride]));
+        return Ok(Some(&plane_slice[blk_id * stride..(blk_id + 1) * stride]));
     }
-    let (count, fixed_stride, idx_slice, bodies, offsets_opt) = unpack_indexed_tier_plane(pslice)?;
+    let (count, fixed_stride, idx_slice, bodies, offsets_opt) = unpack_indexed_tier_plane(plane_slice)?;
     let mut lo = 0usize;
     let mut hi = count;
     while lo < hi {
@@ -1409,18 +1409,18 @@ pub fn lookup_v3_block_body_in_plane<'a>(
 #[inline]
 pub fn lookup_swizzled_tile_in_plane(
     hdr: &SwizzledTilePlaneHeader,
-    pslice: &[u8],
+    plane_slice: &[u8],
     tile_id: usize,
 ) -> Result<Option<usize>, String> {
     let cnt = hdr.tile_count as usize;
     if hdr.idx_offset == 0 {
         return Ok(if tile_id < cnt { Some(tile_id) } else { None });
     }
-    let ioff = hdr.idx_offset as usize;
-    if ioff + cnt * 4 > pslice.len() {
+    let idx_byte_offset = hdr.idx_offset as usize;
+    if idx_byte_offset + cnt * 4 > plane_slice.len() {
         return Err("truncated V3 swizzled tile index table".to_string());
     }
-    let idx_s = &pslice[ioff..ioff + cnt * 4];
+    let idx_s = &plane_slice[idx_byte_offset..idx_byte_offset + cnt * 4];
     let mut lo = 0usize;
     let mut hi = cnt;
     while lo < hi {
@@ -1567,7 +1567,7 @@ pub fn parse_multi_chunk_dir(planes: &[u8]) -> Result<Vec<(usize, usize, usize)>
 }
 
 /// Return `true` when `planes` is a raw unframed native weight buffer of `expected_raw` bytes rather
-/// than a `CODEC_TCAS_V3` plane directory.
+/// than a `CODEC_BITLOCK_V3` plane directory.
 ///
 /// Used by: `crate::runtime::plan_binder::Lsi4Runtime::is_raw_passthrough_bytes` and
 /// `crate::backends::cpu::swizzled_tile_cpu::is_raw_passthrough_payload`.
@@ -1617,15 +1617,15 @@ pub fn v3_plane_slice<'a>(payload: &'a [u8], entry: &V3PlaneEntry) -> Result<&'a
     Ok(&payload[start..end])
 }
 
-/// Parse and magic-check a `32`-byte `SwizzledTilePlaneHeader` at the start of `pslice`.
+/// Parse and magic-check a `32`-byte `SwizzledTilePlaneHeader` at the start of `plane_slice`.
 ///
 /// Used by: Swizzled tile decoders and GPU Matrix-Core plan builders.
 /// Calls: `bytemuck::from_bytes`.
-pub fn parse_swizzled_tile_plane_header(pslice: &[u8]) -> Result<SwizzledTilePlaneHeader, String> {
-    if pslice.len() < size_of::<SwizzledTilePlaneHeader>() {
+pub fn parse_swizzled_tile_plane_header(plane_slice: &[u8]) -> Result<SwizzledTilePlaneHeader, String> {
+    if plane_slice.len() < size_of::<SwizzledTilePlaneHeader>() {
         return Err("truncated V3 swizzled tile plane header".to_string());
     }
-    let hdr: SwizzledTilePlaneHeader = *bytemuck::from_bytes(&pslice[..32]);
+    let hdr: SwizzledTilePlaneHeader = *bytemuck::from_bytes(&plane_slice[..32]);
     if hdr.magic != V3_TILE_PLANE_MAGIC {
         return Err(format!("bad V3 swizzled tile plane magic 0x{:08x}", hdr.magic));
     }
@@ -1634,36 +1634,36 @@ pub fn parse_swizzled_tile_plane_header(pslice: &[u8]) -> Result<SwizzledTilePla
 
 /// Optional `12`-byte logical `(m_rows, k_cols)` marker (`"LDIM"` = `0x4D49_444C`) stored at bytes `[32..44]`
 /// inside the `224`-byte alignment padding `[32..256]` immediately following `SwizzledTilePlaneHeader`
-/// (`va_offset >= 256`), disambiguating unaligned `[16 x 64]`-zero-padded shapes (such as `[64, 48]` vs `[48, 64]`)
+/// (`weight_slice_offset >= 256`), disambiguating unaligned `[16 x 64]`-zero-padded shapes (such as `[64, 48]` vs `[48, 64]`)
 /// with zero extra payload bytes and zero change to `sizeof(SwizzledTilePlaneHeader) == 32`.
 pub const SWIZZLED_PLANE_LDIM_MAGIC: u32 = 0x4D49_444C;
 
-/// Record logical `(m_rows, k_cols)` at bytes `[32..44]` of a `256`-byte-padded swizzled plane buffer `pdata`.
+/// Record logical `(m_rows, k_cols)` at bytes `[32..44]` of a `256`-byte-padded swizzled plane buffer `plane_bytes`.
 ///
 /// Used by: `crate::codec::swizzled_matrix_tiles::encode_v3_swizzled_wave32_grid` and
-/// `crate::runtime::plan_binder::transcode_v3_payload_subfmt20_21_compat`.
+/// `crate::runtime::plan_binder::transcode_v3_payload_bf16_compat`.
 /// Calls: `u32::to_le_bytes`.
 #[inline]
-pub fn write_swizzled_plane_logical_dims(pdata: &mut [u8], m_rows: u32, k_cols: u32) {
-    if pdata.len() >= 44 {
-        pdata[32..36].copy_from_slice(&SWIZZLED_PLANE_LDIM_MAGIC.to_le_bytes());
-        pdata[36..40].copy_from_slice(&m_rows.to_le_bytes());
-        pdata[40..44].copy_from_slice(&k_cols.to_le_bytes());
+pub fn write_swizzled_plane_logical_dims(plane_bytes: &mut [u8], m_rows: u32, k_cols: u32) {
+    if plane_bytes.len() >= 44 {
+        plane_bytes[32..36].copy_from_slice(&SWIZZLED_PLANE_LDIM_MAGIC.to_le_bytes());
+        plane_bytes[36..40].copy_from_slice(&m_rows.to_le_bytes());
+        plane_bytes[40..44].copy_from_slice(&k_cols.to_le_bytes());
     }
 }
 
-/// Read logical `(m_rows, k_cols)` from bytes `[32..44]` of a swizzled plane slice `pslice` when `"LDIM"` is present.
+/// Read logical `(m_rows, k_cols)` from bytes `[32..44]` of a swizzled plane slice `plane_slice` when `"LDIM"` is present.
 ///
 /// Used by: `crate::codec::swizzled_matrix_tiles::decode_swizzled_tile_plane_blocks`,
-/// `crate::codec::cascade_selector::decode_tcas_v3_inner`, and `crate::runtime::plan_binder`.
+/// `crate::codec::cascade_selector::decode_bitlock_v3_inner`, and `crate::runtime::plan_binder`.
 /// Calls: `u32::from_le_bytes`.
 #[inline]
-pub fn read_swizzled_plane_logical_dims(pslice: &[u8], va_offset: u32) -> Option<(usize, usize)> {
-    if va_offset >= 44 && pslice.len() >= 44 {
-        let m_tag = u32::from_le_bytes([pslice[32], pslice[33], pslice[34], pslice[35]]);
+pub fn read_swizzled_plane_logical_dims(plane_slice: &[u8], weight_slice_offset: u32) -> Option<(usize, usize)> {
+    if weight_slice_offset >= 44 && plane_slice.len() >= 44 {
+        let m_tag = u32::from_le_bytes([plane_slice[32], plane_slice[33], plane_slice[34], plane_slice[35]]);
         if m_tag == SWIZZLED_PLANE_LDIM_MAGIC {
-            let mr = u32::from_le_bytes([pslice[36], pslice[37], pslice[38], pslice[39]]) as usize;
-            let kc = u32::from_le_bytes([pslice[40], pslice[41], pslice[42], pslice[43]]) as usize;
+            let mr = u32::from_le_bytes([plane_slice[36], plane_slice[37], plane_slice[38], plane_slice[39]]) as usize;
+            let kc = u32::from_le_bytes([plane_slice[40], plane_slice[41], plane_slice[42], plane_slice[43]]) as usize;
             if mr > 0 && kc > 0 {
                 return Some((mr, kc));
             }
@@ -1768,7 +1768,7 @@ pub struct Lsi4GpuExecMeta {
     pub crc32c_u32: u32,
     pub sign_seed_u64: u64,
     pub tensor_post_scale: Lsi4IntPostScale,
-    pub tensor_scale_s2_f32: f32,
+    pub tensor_scale_secondary_f32: f32,
     pub downstream_alpha_f32: f32,
     pub mc_buckets_off_u32: u32,
     pub mc_num_buckets_u32: u32,
@@ -1801,7 +1801,7 @@ pub struct Lsi4GpuExecMeta {
 
 impl Default for Lsi4GpuExecMeta {
     /// Construct a valid zeroed `256`-byte `Lsi4GpuExecMeta` header initialized with magic `"L4GM"`,
-    /// wire version `1`, header byte size `256`, and unit `tensor_scale_s2_f32` / `downstream_alpha_f32`.
+    /// wire version `1`, header byte size `256`, and unit `tensor_scale_secondary_f32` / `downstream_alpha_f32`.
     /// Used by: `crate::codec::gpu_execution_metadata::try_attach_gpu_exec_meta_to_payload`.
     /// Calls: `bytemuck::Zeroable::zeroed`.
     #[inline]
@@ -1810,7 +1810,7 @@ impl Default for Lsi4GpuExecMeta {
         s.magic_u32 = LSI4_GPU_EXEC_META_MAGIC;
         s.version_u16 = LSI4_GPU_EXEC_META_VERSION;
         s.header_bytes_u16 = LSI4_GPU_EXEC_META_HEADER_BYTES as u16;
-        s.tensor_scale_s2_f32 = 1.0;
+        s.tensor_scale_secondary_f32 = 1.0;
         s.downstream_alpha_f32 = 1.0;
         s
     }
@@ -1835,7 +1835,7 @@ const _: () = {
     assert!(offset_of!(Lsi4GpuExecMeta, crc32c_u32) == 36);
     assert!(offset_of!(Lsi4GpuExecMeta, sign_seed_u64) == 40);
     assert!(offset_of!(Lsi4GpuExecMeta, tensor_post_scale) == 48);
-    assert!(offset_of!(Lsi4GpuExecMeta, tensor_scale_s2_f32) == 56);
+    assert!(offset_of!(Lsi4GpuExecMeta, tensor_scale_secondary_f32) == 56);
     assert!(offset_of!(Lsi4GpuExecMeta, downstream_alpha_f32) == 60);
     assert!(offset_of!(Lsi4GpuExecMeta, mc_buckets_off_u32) == 64);
     assert!(offset_of!(Lsi4GpuExecMeta, mc_num_buckets_u32) == 68);
@@ -1974,31 +1974,31 @@ const _: () = {
 };
 
 /// `16`-byte compact row-indexed `LPB7` residual `Plane-B` header matching
-/// `include/lsi4_gpu_abi.h::Lsi4FunnelLpb7Header` byte-for-byte.
+/// `include/lsi4_gpu_abi.h::Lsi4FunnelPlaneBHeader` byte-for-byte.
 ///
 /// Followed in-place by `u32` `row_offs[m_rows_u32 + 1]` byte offsets relative to `LPB7[0]`,
-/// `4`-byte-aligned `u8` `blk_len_m1[m_rows_u32 * blks_per_row_u32]` (`bit_bytes - 1` in `7..=255`),
+/// `4`-byte-aligned `u8` `blk_len_m1[m_rows_u32 * blocks_per_row_u32]` (`bit_bytes - 1` in `7..=255`),
 /// and contiguous per-row byte-aligned residual bitstreams across `BF16`, `FP16`, and `FP32`.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Pod, Zeroable)]
-pub struct Lsi4FunnelLpb7Header {
+pub struct Lsi4FunnelPlaneBHeader {
     /// Little-endian ASCII `"LPB7"` magic (`0x3742_504C`, `+0`).
     pub magic_u32: u32,
     /// Logical vocabulary rows encoded in this `Plane-B` slice (`+4`).
     pub m_rows_u32: u32,
     /// Number of `64`-column blocks per row (`ceil(K / 64)`, `+8`).
-    pub blks_per_row_u32: u32,
+    pub blocks_per_row_u32: u32,
     /// Reserved zero alignment word (`+12`).
     pub reserved_u32: u32,
 }
 
 const _: () = {
-    assert!(size_of::<Lsi4FunnelLpb7Header>() == LSI4_FUNNEL_LPB7_HEADER_BYTES);
-    assert!(align_of::<Lsi4FunnelLpb7Header>() == 4);
-    assert!(offset_of!(Lsi4FunnelLpb7Header, magic_u32) == 0);
-    assert!(offset_of!(Lsi4FunnelLpb7Header, m_rows_u32) == 4);
-    assert!(offset_of!(Lsi4FunnelLpb7Header, blks_per_row_u32) == 8);
-    assert!(offset_of!(Lsi4FunnelLpb7Header, reserved_u32) == 12);
+    assert!(size_of::<Lsi4FunnelPlaneBHeader>() == LSI4_FUNNEL_PLANE_B_HEADER_BYTES);
+    assert!(align_of::<Lsi4FunnelPlaneBHeader>() == 4);
+    assert!(offset_of!(Lsi4FunnelPlaneBHeader, magic_u32) == 0);
+    assert!(offset_of!(Lsi4FunnelPlaneBHeader, m_rows_u32) == 4);
+    assert!(offset_of!(Lsi4FunnelPlaneBHeader, blocks_per_row_u32) == 8);
+    assert!(offset_of!(Lsi4FunnelPlaneBHeader, reserved_u32) == 12);
 };
 
 // ============================================================================
@@ -2052,52 +2052,52 @@ pub const fn compute_recip_u32(d: u32) -> u32 {
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Pod, Zeroable)]
 pub struct Lsi4Conv3dParams {
-    pub batch_size: u32,   // +0
-    pub g: u32,            // +4
-    pub c_in_g: u32,       // +8
-    pub m_g: u32,          // +12
-    pub s_out: u32,        // +16
-    pub k_patch: u32,      // +20
-    pub d_in: u32,         // +24
-    pub h_in: u32,         // +28
-    pub w_in: u32,         // +32
-    pub in_dhw: u32,       // +36
-    pub in_hw: u32,        // +40
-    pub d_out: u32,        // +44
-    pub h_out: u32,        // +48
-    pub w_out: u32,        // +52
-    pub out_hw: u32,       // +56
-    pub k_d: u32,          // +60
-    pub k_h: u32,          // +64
-    pub k_w: u32,          // +68
-    pub k_dhw: u32,        // +72
-    pub k_hw: u32,         // +76
-    pub stride_d: u32,     // +80
-    pub stride_h: u32,     // +84
-    pub stride_w: u32,     // +88
-    pub pad_d: u32,        // +92
-    pub pad_h: u32,        // +96
-    pub pad_w: u32,        // +100
-    pub dil_d: u32,        // +104
-    pub dil_h: u32,        // +108
-    pub dil_w: u32,        // +112
-    pub recip_s_out: u32,  // +116
-    pub recip_out_hw: u32, // +120
-    pub recip_w_out: u32,  // +124
-    pub recip_k_dhw: u32,  // +128
-    pub recip_k_hw: u32,   // +132
-    pub recip_k_w: u32,    // +136
-    pub flags: u32,        // +140
+    pub batch_size: u32,             // +0
+    pub groups: u32,                 // +4
+    pub in_channels_per_group: u32,  // +8
+    pub out_channels_per_group: u32, // +12
+    pub spatial_out_elems: u32,      // +16
+    pub k_patch: u32,                // +20
+    pub d_in: u32,                   // +24
+    pub h_in: u32,                   // +28
+    pub w_in: u32,                   // +32
+    pub in_dhw: u32,                 // +36
+    pub in_hw: u32,                  // +40
+    pub d_out: u32,                  // +44
+    pub h_out: u32,                  // +48
+    pub w_out: u32,                  // +52
+    pub out_hw: u32,                 // +56
+    pub k_d: u32,                    // +60
+    pub k_h: u32,                    // +64
+    pub k_w: u32,                    // +68
+    pub k_dhw: u32,                  // +72
+    pub k_hw: u32,                   // +76
+    pub stride_d: u32,               // +80
+    pub stride_h: u32,               // +84
+    pub stride_w: u32,               // +88
+    pub pad_d: u32,                  // +92
+    pub pad_h: u32,                  // +96
+    pub pad_w: u32,                  // +100
+    pub dil_d: u32,                  // +104
+    pub dil_h: u32,                  // +108
+    pub dil_w: u32,                  // +112
+    pub recip_s_out: u32,            // +116
+    pub recip_out_hw: u32,           // +120
+    pub recip_w_out: u32,            // +124
+    pub recip_k_dhw: u32,            // +128
+    pub recip_k_hw: u32,             // +132
+    pub recip_k_w: u32,              // +136
+    pub flags: u32,                  // +140
 }
 
 const _: () = {
     assert!(size_of::<Lsi4Conv3dParams>() == LSI4_CONV3D_PARAMS_BYTES);
     assert!(align_of::<Lsi4Conv3dParams>() == 4);
     assert!(offset_of!(Lsi4Conv3dParams, batch_size) == 0);
-    assert!(offset_of!(Lsi4Conv3dParams, g) == 4);
-    assert!(offset_of!(Lsi4Conv3dParams, c_in_g) == 8);
-    assert!(offset_of!(Lsi4Conv3dParams, m_g) == 12);
-    assert!(offset_of!(Lsi4Conv3dParams, s_out) == 16);
+    assert!(offset_of!(Lsi4Conv3dParams, groups) == 4);
+    assert!(offset_of!(Lsi4Conv3dParams, in_channels_per_group) == 8);
+    assert!(offset_of!(Lsi4Conv3dParams, out_channels_per_group) == 12);
+    assert!(offset_of!(Lsi4Conv3dParams, spatial_out_elems) == 16);
     assert!(offset_of!(Lsi4Conv3dParams, k_patch) == 20);
     assert!(offset_of!(Lsi4Conv3dParams, d_in) == 24);
     assert!(offset_of!(Lsi4Conv3dParams, h_in) == 28);
@@ -2141,19 +2141,19 @@ const _: () = {
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Pod, Zeroable)]
 pub struct Lsi4ConvTransposeParams {
-    pub m_g: u32,   // +0
-    pub g: u32,     // +4
-    pub s_out: u32, // +8
-    pub b: u32,     // +12
+    pub out_channels_per_group: u32, // +0
+    pub groups: u32,                 // +4
+    pub spatial_out_elems: u32,      // +8
+    pub batch_size: u32,             // +12
 }
 
 const _: () = {
     assert!(size_of::<Lsi4ConvTransposeParams>() == LSI4_CONV_TRANSPOSE_BYTES);
     assert!(align_of::<Lsi4ConvTransposeParams>() == 4);
-    assert!(offset_of!(Lsi4ConvTransposeParams, m_g) == 0);
-    assert!(offset_of!(Lsi4ConvTransposeParams, g) == 4);
-    assert!(offset_of!(Lsi4ConvTransposeParams, s_out) == 8);
-    assert!(offset_of!(Lsi4ConvTransposeParams, b) == 12);
+    assert!(offset_of!(Lsi4ConvTransposeParams, out_channels_per_group) == 0);
+    assert!(offset_of!(Lsi4ConvTransposeParams, groups) == 4);
+    assert!(offset_of!(Lsi4ConvTransposeParams, spatial_out_elems) == 8);
+    assert!(offset_of!(Lsi4ConvTransposeParams, batch_size) == 12);
 };
 
 /// Exact `80`-byte (`20 x u32`) `#[repr(C)]` C-ABI 1D/2D/3D spatial convolution geometry descriptor
@@ -2274,8 +2274,8 @@ mod tests {
     }
 
     #[test]
-    fn test_funnel_lpb7_header_16b_layout_and_section_9c_constants() {
-        assert_eq!(LSI4_FUNNEL_LPB7_HEADER_BYTES, 16);
+    fn test_funnel_plane_b_header_16b_layout_and_section_9c_constants() {
+        assert_eq!(LSI4_FUNNEL_PLANE_B_HEADER_BYTES, 16);
         assert_eq!(LSI4_FUNNEL_PASS2_N1_WG_THREADS, 256);
         assert_eq!(LSI4_FUNNEL_PASS2_N1_ROWS_PER_WG, 1024);
         assert_eq!(LSI4_FUNNEL_PASS2_N1_MAX_WGS, 64);
@@ -2283,19 +2283,19 @@ mod tests {
         assert_eq!(LSI4_FUNNEL_CALL_INCLUDE_PLANE_B, 2);
         assert_eq!(LSI4_FUNNEL_CALL_FILTER_ROW_RANGE, 4);
 
-        let hdr = Lsi4FunnelLpb7Header {
-            magic_u32: LSI4_SUBFMT7_SPLIT3_PB_MAGIC,
+        let hdr = Lsi4FunnelPlaneBHeader {
+            magic_u32: LSI4_FUNNEL_PLANE_B_RESIDUAL_MAGIC,
             m_rows_u32: 128_256,
-            blks_per_row_u32: 64,
+            blocks_per_row_u32: 64,
             reserved_u32: 0,
         };
-        assert_eq!(size_of::<Lsi4FunnelLpb7Header>(), 16);
-        assert_eq!(align_of::<Lsi4FunnelLpb7Header>(), 4);
+        assert_eq!(size_of::<Lsi4FunnelPlaneBHeader>(), 16);
+        assert_eq!(align_of::<Lsi4FunnelPlaneBHeader>(), 4);
         assert_eq!(&bytemuck::bytes_of(&hdr)[0..4], b"LPB7");
-        assert_eq!(offset_of!(Lsi4FunnelLpb7Header, magic_u32), 0);
-        assert_eq!(offset_of!(Lsi4FunnelLpb7Header, m_rows_u32), 4);
-        assert_eq!(offset_of!(Lsi4FunnelLpb7Header, blks_per_row_u32), 8);
-        assert_eq!(offset_of!(Lsi4FunnelLpb7Header, reserved_u32), 12);
+        assert_eq!(offset_of!(Lsi4FunnelPlaneBHeader, magic_u32), 0);
+        assert_eq!(offset_of!(Lsi4FunnelPlaneBHeader, m_rows_u32), 4);
+        assert_eq!(offset_of!(Lsi4FunnelPlaneBHeader, blocks_per_row_u32), 8);
+        assert_eq!(offset_of!(Lsi4FunnelPlaneBHeader, reserved_u32), 12);
     }
 
     #[test]
@@ -2319,10 +2319,10 @@ mod tests {
 
         assert_eq!(size_of::<Lsi4ConvTransposeParams>(), 16);
         assert_eq!(align_of::<Lsi4ConvTransposeParams>(), 4);
-        assert_eq!(offset_of!(Lsi4ConvTransposeParams, m_g), 0);
-        assert_eq!(offset_of!(Lsi4ConvTransposeParams, g), 4);
-        assert_eq!(offset_of!(Lsi4ConvTransposeParams, s_out), 8);
-        assert_eq!(offset_of!(Lsi4ConvTransposeParams, b), 12);
+        assert_eq!(offset_of!(Lsi4ConvTransposeParams, out_channels_per_group), 0);
+        assert_eq!(offset_of!(Lsi4ConvTransposeParams, groups), 4);
+        assert_eq!(offset_of!(Lsi4ConvTransposeParams, spatial_out_elems), 8);
+        assert_eq!(offset_of!(Lsi4ConvTransposeParams, batch_size), 12);
 
         assert_eq!(size_of::<Lsi4Conv3dShapeC>(), 80);
         assert_eq!(align_of::<Lsi4Conv3dShapeC>(), 4);
@@ -2359,26 +2359,26 @@ mod tests {
     }
 
     #[test]
-    fn test_d2p_bf16_subfmt32_abi_constants() {
+    fn test_bf16_two_plane_subfmt32_abi_constants() {
         use crate::common::disable_flags::DisabledDtypesMask;
         use crate::common::dtypes::LSI4_DTYPE_I8;
 
-        assert_eq!(TILE_SUBFMT_BF16_D2P_PM4, 32);
-        assert_eq!(D2P_PM4_TILE_WORDS, 356);
-        assert_eq!(D2P_PM4_TILE_BYTES, 1424);
-        assert_eq!(D2P_PM4_TILE_WORDS * 4, D2P_PM4_TILE_BYTES);
-        assert_eq!(D2P_ACT_SLICE_BLK64_BYTES, 144);
-        assert_eq!(D2P_DIRTY_RECORD_BYTES, 16);
+        assert_eq!(TILE_SUBFMT_BF16_TWO_PLANE_4BIT, 32);
+        assert_eq!(BF16_TWO_PLANE_4BIT_TILE_WORDS, 356);
+        assert_eq!(BF16_TWO_PLANE_4BIT_TILE_BYTES, 1424);
+        assert_eq!(BF16_TWO_PLANE_4BIT_TILE_WORDS * 4, BF16_TWO_PLANE_4BIT_TILE_BYTES);
+        assert_eq!(BF16_TWO_PLANE_ACT_SLICE_BLK64_BYTES, 144);
+        assert_eq!(BF16_TWO_PLANE_DIRTY_RECORD_BYTES, 16);
 
-        assert!(DisabledDtypesMask::NONE.allows_swizzled_subfmt(TILE_SUBFMT_BF16_D2P_PM4, LSI4_DTYPE_I8));
+        assert!(DisabledDtypesMask::NONE.allows_swizzled_subfmt(TILE_SUBFMT_BF16_TWO_PLANE_4BIT, LSI4_DTYPE_I8));
         assert!(!DisabledDtypesMask::NONE
             .with_flag(DisabledDtypesMask::INT8)
-            .allows_swizzled_subfmt(TILE_SUBFMT_BF16_D2P_PM4, LSI4_DTYPE_I8));
+            .allows_swizzled_subfmt(TILE_SUBFMT_BF16_TWO_PLANE_4BIT, LSI4_DTYPE_I8));
         assert!(DisabledDtypesMask::NONE
             .with_flag(DisabledDtypesMask::BF16)
-            .allows_swizzled_subfmt(TILE_SUBFMT_BF16_D2P_PM4, LSI4_DTYPE_I8));
+            .allows_swizzled_subfmt(TILE_SUBFMT_BF16_TWO_PLANE_4BIT, LSI4_DTYPE_I8));
         assert!(DisabledDtypesMask::NONE
             .with_flag(DisabledDtypesMask::INT4)
-            .allows_swizzled_subfmt(TILE_SUBFMT_BF16_D2P_PM4, LSI4_DTYPE_I8));
+            .allows_swizzled_subfmt(TILE_SUBFMT_BF16_TWO_PLANE_4BIT, LSI4_DTYPE_I8));
     }
 }

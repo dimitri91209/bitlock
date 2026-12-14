@@ -84,11 +84,11 @@ static __attribute__((always_inline)) bool match_moe_int_vdot_subfmt_rdna4(
             return eff_sub == 1u || eff_sub == 2u || eff_sub == 7u || eff_sub == 8u
                 || eff_sub == 9u || eff_sub == 10u || eff_sub == 12u || eff_sub == 13u
                 || eff_sub == 15u || eff_sub == 17u || eff_sub == 20u
-                || eff_sub == LSI4_GPU_TILE_SUBFMT_PRELIM1_FP8_7B;
+                || eff_sub == LSI4_GPU_TILE_SUBFMT_FP8_8OCT_7BIT;
         }
         return (eff_sub >= 1u && eff_sub <= 12u)
             || eff_sub == 14u || eff_sub == 20u
-            || eff_sub == LSI4_GPU_TILE_SUBFMT_PRELIM1_FP8_7B;
+            || eff_sub == LSI4_GPU_TILE_SUBFMT_FP8_8OCT_7BIT;
     }
     if ((fam_mask & LSI4_MC_CALL_RAW_MODE) != 0u) {
         return false;
@@ -101,14 +101,14 @@ static __attribute__((always_inline)) bool match_moe_int_vdot_subfmt_rdna4(
         if ((fam_mask & LSI4_MC_CALL_FAM_SPARSE) != 0u) {
             ok |= (eff_sub >= 1u && eff_sub <= 4u) || eff_sub == 6u;
         }
-        if ((fam_mask & LSI4_MC_CALL_FAM_SPI8) != 0u) {
+        if ((fam_mask & LSI4_MC_CALL_FAM_SPARSE_INT8) != 0u) {
             ok |= (eff_sub == 5u || eff_sub == 7u || eff_sub == 8u || eff_sub == 9u || eff_sub == 11u);
         }
     } else {
         if ((fam_mask & LSI4_MC_CALL_FAM_SUB64_COMP) != 0u) {
             ok |= (eff_sub == 2u || eff_sub == 7u || eff_sub == 8u || eff_sub == 10u
                 || eff_sub == 12u || eff_sub == 13u || eff_sub == 15u || eff_sub == 17u
-                || eff_sub == LSI4_GPU_TILE_SUBFMT_PRELIM1_FP8_7B);
+                || eff_sub == LSI4_GPU_TILE_SUBFMT_FP8_8OCT_7BIT);
         }
         if ((fam_mask & LSI4_MC_CALL_FAM_SUB64_CSP) != 0u) {
             ok |= (eff_sub == 1u || eff_sub == 9u || eff_sub == 20u);
@@ -265,7 +265,7 @@ static __attribute__((always_inline)) StickyAccI64 eval_moe_int_n1_vdot_tile_rdn
             u32 st_fl = mc_plan_u32[LSI4_MC_WORD_STATIC_FLAGS];
             u32 nat_dt = mc_plan_u32[LSI4_MC_WORD_NATIVE_DTYPE] & 0xFFu;
             u32 nbkt = mc_plan_u32[LSI4_MC_WORD_BUCKET_COUNT];
-            u32 c0 = mc_plan_u32[LSI4_MC_WORD_COMP_CFG0];
+            u32 c0 = mc_plan_u32[LSI4_MC_WORD_COMPANION_DTYPE_CFG];
             bool has_c = (st_fl & LSI4_MC_STATIC_HAS_COMPANION) != 0u;
             bool pr_only = has_c
                 && (((c0 >> 16u) & 0xFFu) == LSI4_GPU_COMP_SCALE_PER_ROW)
@@ -366,7 +366,7 @@ static __attribute__((always_inline)) StickyAccI64 eval_moe_int_n1_vdot_tile_rdn
                 bucket_idx = bmeta & 0xFFu;
                 dir_sub = (bmeta >> 8u) & 0xFFu;
             }
-            if (dir_sub == LSI4_GPU_TILE_SUBFMT_T0_ZERO
+            if (dir_sub == LSI4_GPU_TILE_SUBFMT_ZERO
                 || dir_sub == LSI4_GPU_TILE_SUBFMT_FALLBACK_BLOCK64
                 || bucket_idx >= __builtin_amdgcn_readfirstlane(red_lds.mc_hdr[LSI4_MC_WORD_BUCKET_COUNT])) {
                 continue;
@@ -375,20 +375,20 @@ static __attribute__((always_inline)) StickyAccI64 eval_moe_int_n1_vdot_tile_rdn
             u32 bbase = __builtin_amdgcn_readfirstlane(LSI4_MC_HEADER_WORDS + bucket_idx * LSI4_MC_BUCKET_WORDS);
             u32 cfg4 = 0u, cfg5 = 0u, p_off = 0u, va_rel = 0u, sc_rel = 0u, ax_rel = 0u;
             if (bucket_idx < MOE_INT_VDOT_CACHED_BUCKETS) {
-                cfg4   = __builtin_amdgcn_readfirstlane(red_lds.mc_hdr[bbase + LSI4_MC_BKT_CFG4]);
-                cfg5   = __builtin_amdgcn_readfirstlane(red_lds.mc_hdr[bbase + LSI4_MC_BKT_CFG5]);
-                p_off  = __builtin_amdgcn_readfirstlane(red_lds.mc_hdr[bbase + LSI4_MC_BKT_PLANE_OFF]);
-                va_rel = __builtin_amdgcn_readfirstlane(red_lds.mc_hdr[bbase + LSI4_MC_BKT_VA_REL_OFF]);
-                sc_rel = __builtin_amdgcn_readfirstlane(red_lds.mc_hdr[bbase + LSI4_MC_BKT_SCALE_REL_OFF]);
-                ax_rel = __builtin_amdgcn_readfirstlane(red_lds.mc_hdr[bbase + LSI4_MC_BKT_AUX_REL_OFF]);
+                cfg4   = __builtin_amdgcn_readfirstlane(red_lds.mc_hdr[bbase + LSI4_MC_BUCKET_TILE_FORMAT_CFG]);
+                cfg5   = __builtin_amdgcn_readfirstlane(red_lds.mc_hdr[bbase + LSI4_MC_BUCKET_ELEM_BASIS_CFG]);
+                p_off  = __builtin_amdgcn_readfirstlane(red_lds.mc_hdr[bbase + LSI4_MC_BUCKET_PLANE_OFF]);
+                va_rel = __builtin_amdgcn_readfirstlane(red_lds.mc_hdr[bbase + LSI4_MC_BUCKET_WEIGHT_SLICE_REL_OFF]);
+                sc_rel = __builtin_amdgcn_readfirstlane(red_lds.mc_hdr[bbase + LSI4_MC_BUCKET_SCALE_REL_OFF]);
+                ax_rel = __builtin_amdgcn_readfirstlane(red_lds.mc_hdr[bbase + LSI4_MC_BUCKET_AUX_REL_OFF]);
             } else {
                 CGPtr<u32> s_mc_plan = uniform_const_g_ptr_u32_rdna4(red_lds.eval_args[2], red_lds.eval_args[3]);
-                cfg4   = __builtin_amdgcn_readfirstlane(s_mc_plan[bbase + LSI4_MC_BKT_CFG4]);
-                cfg5   = __builtin_amdgcn_readfirstlane(s_mc_plan[bbase + LSI4_MC_BKT_CFG5]);
-                p_off  = __builtin_amdgcn_readfirstlane(s_mc_plan[bbase + LSI4_MC_BKT_PLANE_OFF]);
-                va_rel = __builtin_amdgcn_readfirstlane(s_mc_plan[bbase + LSI4_MC_BKT_VA_REL_OFF]);
-                sc_rel = __builtin_amdgcn_readfirstlane(s_mc_plan[bbase + LSI4_MC_BKT_SCALE_REL_OFF]);
-                ax_rel = __builtin_amdgcn_readfirstlane(s_mc_plan[bbase + LSI4_MC_BKT_AUX_REL_OFF]);
+                cfg4   = __builtin_amdgcn_readfirstlane(s_mc_plan[bbase + LSI4_MC_BUCKET_TILE_FORMAT_CFG]);
+                cfg5   = __builtin_amdgcn_readfirstlane(s_mc_plan[bbase + LSI4_MC_BUCKET_ELEM_BASIS_CFG]);
+                p_off  = __builtin_amdgcn_readfirstlane(s_mc_plan[bbase + LSI4_MC_BUCKET_PLANE_OFF]);
+                va_rel = __builtin_amdgcn_readfirstlane(s_mc_plan[bbase + LSI4_MC_BUCKET_WEIGHT_SLICE_REL_OFF]);
+                sc_rel = __builtin_amdgcn_readfirstlane(s_mc_plan[bbase + LSI4_MC_BUCKET_SCALE_REL_OFF]);
+                ax_rel = __builtin_amdgcn_readfirstlane(s_mc_plan[bbase + LSI4_MC_BUCKET_AUX_REL_OFF]);
             }
             u32 e_sub = cfg4 & 0xFFu;
             u32 s_scf0 = (cfg4 >> 8u) & 0xFFu;
@@ -408,7 +408,7 @@ static __attribute__((always_inline)) StickyAccI64 eval_moe_int_n1_vdot_tile_rdn
 
             u32 n_iu8 = (e_sub == 17u) ? 4u
                 : ((e_sub == 13u || e_sub == 15u) ? 3u
-                : ((e_sub == 12u || e_sub == 6u || e_sub == LSI4_GPU_TILE_SUBFMT_PRELIM1_FP8_7B) ? 2u
+                : ((e_sub == 12u || e_sub == 6u || e_sub == LSI4_GPU_TILE_SUBFMT_FP8_8OCT_7BIT) ? 2u
                 : ((e_sub == 1u || e_sub == 5u || e_sub == 14u) ? 0u : 1u)));
             u32 h_fine = (e_sub == 1u || e_sub == 5u || e_sub == 9u || e_sub == 10u
                 || e_sub == 11u || e_sub == 14u || e_sub == 15u || e_sub == 20u) ? 1u : 0u;
@@ -424,7 +424,7 @@ static __attribute__((always_inline)) StickyAccI64 eval_moe_int_n1_vdot_tile_rdn
         }
         u32 s_act_row = __builtin_amdgcn_readfirstlane(red_lds.eval_args[8]);
         u32 act_tile_off = (s_act_row * num_b64 + blk64) * ACT_TILE_U32_STRIDE;
-        if (__builtin_amdgcn_readfirstlane(act_src_buf[act_tile_off + LSI4_RDNA4_ACT_MX_BITS_WORD]) == 0u) {
+        if (__builtin_amdgcn_readfirstlane(act_src_buf[act_tile_off + LSI4_RDNA4_ACT_MAX_ABS_BITS_WORD]) == 0u) {
             continue;
         }
         u32 act_fl0 = __builtin_amdgcn_readfirstlane(act_src_buf[act_tile_off + LSI4_RDNA4_ACT_FLAGS_WORD]);
@@ -478,7 +478,7 @@ static __attribute__((always_inline)) StickyAccI64 eval_moe_int_n1_vdot_tile_rdn
                 ? uniform_const_g_ptr_u32_rdna4(red_lds.eval_args[6], red_lds.eval_args[7])
                 : uniform_const_g_ptr_u32_rdna4(red_lds.eval_args[4], red_lds.eval_args[5]);
             CGPtr<u32> act_gmem = a_base + __builtin_amdgcn_readfirstlane(red_lds.wave_meta[wave_id][5]);
-            u32 sx16_g_bits = __builtin_amdgcn_readfirstlane(act_gmem[LSI4_RDNA4_ACT_G_SX16_OFF + g]);
+            u32 sx16_g_bits = __builtin_amdgcn_readfirstlane(act_gmem[LSI4_RDNA4_ACT_GROUP_SCALE_X16_OFF + g]);
             bool sx_zero = false;
             i32 sx16_exp = ieee_pow2_bits_to_exp2_int(sx16_g_bits, sx_zero);
             if (sx_zero) {
@@ -543,7 +543,7 @@ static __attribute__((always_inline)) StickyAccI64 eval_moe_int_n1_vdot_tile_rdn
 
                 i32x2 va_fp8_hi = {0, 0};
                 i32x2 va_fp8_lo = {0, 0};
-                if (!raw_m && eff_sub == LSI4_GPU_TILE_SUBFMT_PRELIM1_FP8_7B) {
+                if (!raw_m && eff_sub == LSI4_GPU_TILE_SUBFMT_FP8_8OCT_7BIT) {
                     u32 nw = load_wt_u32_rdna4(s_planes, s_va_off + (g >> 1u) * 64u + lane * 2u + (g & 1u), false);
                     u32 cw = load_wt_u32_rdna4(s_planes, s_va_off + 128u + lane * 2u + (g >> 1u), false);
                     u32 hi1w = load_wt_u32_rdna4(s_planes, s_aux_off + lane, false);
@@ -638,7 +638,7 @@ static __attribute__((always_inline)) StickyAccI64 eval_moe_int_n1_vdot_tile_rdn
                                     };
                             }
                         }
-                    } else if (eff_sub == LSI4_GPU_TILE_SUBFMT_PRELIM1_FP8_7B) {
+                    } else if (eff_sub == LSI4_GPU_TILE_SUBFMT_FP8_8OCT_7BIT) {
                         va_g = (limb == 0u) ? va_fp8_hi : va_fp8_lo;
                         sign_w = (limb == 0u) ? 1u : 0u;
                     } else {
@@ -663,7 +663,7 @@ static __attribute__((always_inline)) StickyAccI64 eval_moe_int_n1_vdot_tile_rdn
             u32 comp_gs_pk = 0u;
             u32 comp_sc_cols = 0u;
             if (do_sub64 && kg16 < s_K) {
-                comp_cfg0    = __builtin_amdgcn_readfirstlane(red_lds.mc_hdr[LSI4_MC_WORD_COMP_CFG0]);
+                comp_cfg0    = __builtin_amdgcn_readfirstlane(red_lds.mc_hdr[LSI4_MC_WORD_COMPANION_DTYPE_CFG]);
                 comp_gs_pk   = __builtin_amdgcn_readfirstlane(red_lds.mc_hdr[LSI4_MC_WORD_GROUP_SIZE_PACKED]);
                 comp_sc_cols = __builtin_amdgcn_readfirstlane(red_lds.mc_hdr[LSI4_MC_WORD_SCALE_COLS]);
                 u32 s_mode0 = (comp_cfg0 >> 16u) & 0xFFu;
@@ -817,7 +817,7 @@ static __attribute__((always_inline)) u32 finish_moe_gate_up_row_i64_f32_bits_co
     CGPtr<u32> pw = uniform_g_ptr_u32_rdna4(exp_w + s_pidx * LSI4_MOE_PROJ_U32_WORDS);
     CGPtr<u32> mc_plan_u32 = uniform_g_ptr_u32_rdna4(load_desc_ptr_g_u32_v3(pw, LSI4_MOE_PROJ_MC_PLAN_LO));
     u32 static_flags = __builtin_amdgcn_readfirstlane(mc_plan_u32[LSI4_MC_WORD_STATIC_FLAGS]);
-    u32 comp_cfg0 = __builtin_amdgcn_readfirstlane(mc_plan_u32[LSI4_MC_WORD_COMP_CFG0]);
+    u32 comp_cfg0 = __builtin_amdgcn_readfirstlane(mc_plan_u32[LSI4_MC_WORD_COMPANION_DTYPE_CFG]);
     bool per_row_comp = ((static_flags & LSI4_MC_STATIC_HAS_COMPANION) != 0u)
         && (((comp_cfg0 >> 16u) & 0xFFu) == LSI4_GPU_COMP_SCALE_PER_ROW)
         && (((comp_cfg0 >> 8u) & 0xFFu) == 0u);
@@ -837,8 +837,8 @@ static __attribute__((always_inline)) u32 finish_moe_gate_up_row_i64_f32_bits_co
         }
     }
 
-    u32 ps_sig32 = opaque_u32_v(pw[LSI4_MOE_PROJ_POST_SIG]) << 8u;
-    u32 ps_ef_raw = opaque_u32_v(pw[LSI4_MOE_PROJ_POST_EF]);
+    u32 ps_sig32 = opaque_u32_v(pw[LSI4_MOE_PROJ_POST_SCALE_SIG24]) << 8u;
+    u32 ps_ef_raw = opaque_u32_v(pw[LSI4_MOE_PROJ_POST_SCALE_EXP_FLAGS]);
     u64 comb_sig56 = 0ULL;
     i32 comb_exp = 0;
     u32 neg_sc = 0u;

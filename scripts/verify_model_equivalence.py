@@ -34,7 +34,7 @@ Used by:
 Calls:
   - `scripts/common/cli_runner.py` (`find_lsi4_bin`, `make_quantized_dir_suffix`,
     `quantize_checkpoint_via_cli`)
-  - `scripts/common/metrics.py` (`DEFAULT_PROMPTS`, `STANDARD_ZERO_DIV_BH7_MODELS`,
+  - `scripts/common/metrics.py` (`DEFAULT_PROMPTS`, `STANDARD_ZERO_DIV_OUTPUT_REFERRED_MODELS`,
     `clipped_logit_gap`, `compare_greedy_outputs`, `eval_greedy_prompts`)
   - `scripts/common/benchmark_timer.py` (`DEFAULT_BENCHMARK_PROMPT`, `measure_decode_tok_s`,
     `measure_graphed_decode_tok_s`)
@@ -115,7 +115,7 @@ from common.cli_runner import (
 )
 from common.metrics import (
     DEFAULT_PROMPTS,
-    STANDARD_ZERO_DIV_BH7_MODELS,
+    STANDARD_ZERO_DIV_OUTPUT_REFERRED_MODELS,
     clipped_logit_gap,
     compare_greedy_outputs,
     configure_runtime_backend_env,
@@ -229,7 +229,7 @@ DISABLE_FLAG_CASES: list[tuple[str, list[str], int]] = [
         | DISABLE_BIT_FP16
         | DISABLE_BIT_FP32,
     ),
-    ("tinyllama_1_1b_nvfp4", ["--accuracy-mode", "bh7", "--fp4=true"], 0),
+    ("tinyllama_1_1b_nvfp4", ["--accuracy-mode", "compact", "--fp4=true"], 0),
 ]
 
 
@@ -511,7 +511,7 @@ class _ExactNativeScaledLinear(nn.Module):
         fp8_block_size: list[int] | tuple[int, int] = (128, 128),
         bias: torch.Tensor | None = None,
         wmma_dtype: torch.dtype | None = None,
-        nvfp4_fold_s2: bool = True,
+        nvfp4_fold_scale_secondary: bool = True,
     ) -> None:
         """
         Dequantize `tensors` (`"gptq"`, `"nvfp4"`, `"fp8_block"`, or `"affine_row"`) into exact
@@ -527,8 +527,8 @@ class _ExactNativeScaledLinear(nn.Module):
         self.out_features = int(out_features)
         self.kind = kind
         self.wmma_dtype = torch.float32
-        self.post_s2: float = 1.0
-        _ = (wmma_dtype, nvfp4_fold_s2)
+        self.post_scale_secondary: float = 1.0
+        _ = (wmma_dtype, nvfp4_fold_scale_secondary)
         row_scale_t: torch.Tensor | None = None
 
         dev = next(iter(tensors.values())).device
@@ -557,11 +557,11 @@ class _ExactNativeScaledLinear(nn.Module):
                 unpacked = torch.stack([e2m1_lut[lo], e2m1_lut[hi]], dim=-1).reshape(w.shape[0], w.shape[1] * 2)
                 ws = tensors["weight_scale"].to(torch.float32).repeat_interleave(16, dim=1)
                 if "weight_scale_2" in tensors:
-                    s2 = tensors["weight_scale_2"].to(torch.float32)
+                    scale_secondary = tensors["weight_scale_2"].to(torch.float32)
                 else:
-                    s2 = 1.0 / tensors["weight_global_scale"].to(torch.float32)
+                    scale_secondary = 1.0 / tensors["weight_global_scale"].to(torch.float32)
                 w_f32 = (unpacked * ws).to(torch.float32).contiguous()
-                self.post_s2 = float(s2.reshape(-1)[0].item())
+                self.post_scale_secondary = float(scale_secondary.reshape(-1)[0].item())
             elif kind == "fp8_block":
                 w = tensors["weight"].to(torch.float32)
                 bn, bk = int(fp8_block_size[0]), int(fp8_block_size[1])
@@ -576,7 +576,7 @@ class _ExactNativeScaledLinear(nn.Module):
                 w_base = (w - qz.to(torch.float32)) if qz is not None else w
                 if ws.numel() == 1:
                     w_f32 = w_base.to(torch.float32).contiguous()
-                    self.post_s2 = float(ws.reshape(-1)[0].item())
+                    self.post_scale_secondary = float(ws.reshape(-1)[0].item())
                 elif ws.numel() == self.out_features:
                     w_f32 = w_base.to(torch.float32).contiguous()
                     row_scale_t = ws.reshape(1, self.out_features).to(torch.float32).contiguous()
@@ -625,8 +625,8 @@ class _ExactNativeScaledLinear(nn.Module):
             out = torch.nn.functional.linear(x_2d, self.w_f32)
         if self.row_scale_buf is not None:
             out = out * self.row_scale_buf
-        if self.post_s2 != 1.0:
-            out = out * self.post_s2
+        if self.post_scale_secondary != 1.0:
+            out = out * self.post_scale_secondary
         if self.bias_buf is not None:
             out = out + self.bias_buf
         return out.to(x.dtype).view(*x.shape[:-1], self.out_features)
@@ -705,14 +705,14 @@ def _load_native_oracle_model(
 
         w_key = f"{pfx}.weight_packed" if f"{pfx}.weight_packed" in raw_sd else f"{pfx}.weight"
         w = raw_sd[w_key]
-        has_ws2 = f"{pfx}.weight_scale_2" in raw_sd
+        has_weight_scale2 = f"{pfx}.weight_scale_2" in raw_sd
         has_wgs = f"{pfx}.weight_global_scale" in raw_sd
-        if (has_ws2 or has_wgs) and f"{pfx}.weight_scale" in raw_sd and w.dtype == torch.uint8:
+        if (has_weight_scale2 or has_wgs) and f"{pfx}.weight_scale" in raw_sd and w.dtype == torch.uint8:
             tmap_nv = {
                 "weight": w,
                 "weight_scale": raw_sd[f"{pfx}.weight_scale"],
             }
-            if has_ws2:
+            if has_weight_scale2:
                 tmap_nv["weight_scale_2"] = raw_sd[f"{pfx}.weight_scale_2"]
             else:
                 tmap_nv["weight_global_scale"] = raw_sd[f"{pfx}.weight_global_scale"]
@@ -762,7 +762,7 @@ def _load_native_oracle_model(
     with torch.device("meta"):
         model = model_cls(cfg)
 
-    nvfp4_fold_s2 = os.environ.get("BITLOCK_NVFP4_FOLD_S2", "1") != "0"
+    nvfp4_fold_scale_secondary = os.environ.get("BITLOCK_NVFP4_FOLD_S2", "1") != "0"
     for pfx, (kind, tmap, bias_t, k_in, n_out) in scaled_mods.items():
         b_dev = bias_t.to(device=device, dtype=torch.float32) if bias_t is not None else None
         tmap_dev = {tk: tv.to(device=device) for tk, tv in tmap.items()}
@@ -774,7 +774,7 @@ def _load_native_oracle_model(
             fp8_block_size=fp8_block_size,
             bias=b_dev,
             wmma_dtype=torch.float32,
-            nvfp4_fold_s2=nvfp4_fold_s2,
+            nvfp4_fold_scale_secondary=nvfp4_fold_scale_secondary,
         )
         del tmap_dev
         model.set_submodule(pfx, mod)
@@ -1348,7 +1348,7 @@ def verify_one_case(
     keep_quantized: bool = False,
     reuse_quantized: bool = False,
     quantize_only: bool = False,
-    bh7_logit_tol: float = 0.15,
+    output_referred_logit_tol: float = 0.15,
     verify_dequantize: bool = False,
     verify_runtime_disable_env: str = "",
     report_path: str = "",
@@ -1461,10 +1461,10 @@ def verify_one_case(
             "passed": True,
         }
 
-    is_compact_case = ("bh7" in extra_flags) or ("compact" in extra_flags)
+    is_compact_case = ("bh7" in extra_flags or "output_referred" in extra_flags) or ("compact" in extra_flags)
     is_primary_gpu_case = (
         not is_cpu
-        and extra_flags in (["--accuracy-mode", "bh7"], ["--accuracy-mode", "compact"])
+        and extra_flags in (["--accuracy-mode", "compact"], ["--accuracy-mode", "compact"])
         and expected_disable_mask in (0, DISABLE_BIT_FP4)
     )
     tok = AutoTokenizer.from_pretrained(str(src_dir), local_files_only=True)
@@ -1650,8 +1650,8 @@ def verify_one_case(
 
     # Enforce Rule #1 across all 7 standard models and all GPU/CPU cases: strictly 0 free-running
     # autoregressive greedy divergences and 0 tie-break notes against unmodified `.safetensors`.
-    assert model_key in STANDARD_ZERO_DIV_BH7_MODELS or not is_cpu, (
-        f"Uncertified model {model_key!r} outside STANDARD_ZERO_DIV_BH7_MODELS"
+    assert model_key in STANDARD_ZERO_DIV_OUTPUT_REFERRED_MODELS or not is_cpu, (
+        f"Uncertified model {model_key!r} outside STANDARD_ZERO_DIV_OUTPUT_REFERRED_MODELS"
     )
     case_tag = f"{norm_backend}:{extra_flags}"
     tie_break_notes: list[dict[str, Any]] = []
@@ -1663,7 +1663,7 @@ def verify_one_case(
             native_logits,
             lsi4_tokens,
             lsi4_logits,
-            logit_tol=bh7_logit_tol,
+            logit_tol=output_referred_logit_tol,
             tie_break_notes=tie_break_notes,
         )
     finally:
@@ -1724,7 +1724,7 @@ def verify_one_case(
                 native_logits,
                 dq_tokens,
                 dq_logits,
-                logit_tol=bh7_logit_tol,
+                logit_tol=output_referred_logit_tol,
             )
             assert dq_div == 0
         finally:
@@ -1751,7 +1751,7 @@ def verify_one_case(
                     native_logits,
                     rt_tokens,
                     rt_logits,
-                    logit_tol=bh7_logit_tol,
+                    logit_tol=output_referred_logit_tol,
                 )
                 assert rt_div == 0
             finally:
@@ -1868,11 +1868,11 @@ def _merge_results(existing: list[dict[str, Any]], new_items: list[dict[str, Any
     return merged
 
 
-def _fmt_tok_vs_nat(tok_s: float, nat_tok_s: float | None, spdup: float | None) -> str:
+def _format_tok_s_vs_native(tok_s: float, nat_tok_s: float | None, speedup: float | None) -> str:
     """Format `tok_s` vs `nat_tok_s` cleanly whether native PyTorch ROCm timing ran or was skipped."""
-    if nat_tok_s is None or spdup is None:
+    if nat_tok_s is None or speedup is None:
         return f"{tok_s:.2f} vs nat=skipped"
-    return f"{tok_s:.2f} vs nat={nat_tok_s:.2f} ({spdup:.2f}x)"
+    return f"{tok_s:.2f} vs nat={nat_tok_s:.2f} ({speedup:.2f}x)"
 
 
 def main() -> None:
@@ -1891,7 +1891,7 @@ def main() -> None:
     )
     parser.add_argument("--suite", choices=["fast", "all", "disable", "strict"], default="all")
     parser.add_argument("--models", type=str, default="", help="Comma-separated test_models/* keys to test.")
-    parser.add_argument("--accuracy-mode", choices=["strict", "bh7", "compact", "both"], default="bh7")
+    parser.add_argument("--accuracy-mode", choices=["strict", "compact", "output_referred", "both", "bh7"], default="compact")
     parser.add_argument(
         "--backend",
         choices=["auto", "gpu", "hip", "vulkan", "cpu", "both"],
@@ -1919,7 +1919,7 @@ def main() -> None:
     parser.add_argument("--force-quantize", action="store_true", help="Force fresh CLI quantization even if output dir exists")
     parser.add_argument("--refresh-oracle", action="store_true", help="Recompute native base model oracle cache")
     parser.add_argument("--quantize-only", action="store_true", help="Run CPU-only offline quantization + plane/tier audit without inference")
-    parser.add_argument("--bh7-logit-tol", type=float, default=0.15)
+    parser.add_argument("--output-referred-logit-tol", "--bh7-logit-tol", dest="output_referred_logit_tol", type=float, default=0.15)
     parser.add_argument("--disable-slice", type=str, default="", help="Optional START:END slice of DISABLE_FLAG_CASES")
     parser.add_argument(
         "--include-mem-max-512m",
@@ -2003,11 +2003,11 @@ def main() -> None:
         selected = []
 
     eff_acc_mode = "strict" if args.suite == "strict" else args.accuracy_mode
-    is_compact = eff_acc_mode in ("bh7", "compact")
+    is_compact = eff_acc_mode in ("compact", "output_referred", "bh7")
     acc_runs: list[list[str]] = (
-        [["--accuracy-mode", "strict"], ["--accuracy-mode", "bh7"]]
+        [["--accuracy-mode", "strict"], ["--accuracy-mode", "compact"]]
         if eff_acc_mode == "both"
-        else ([["--accuracy-mode", "bh7"]] if is_compact else [["--accuracy-mode", "strict"]])
+        else ([["--accuracy-mode", "compact"]] if is_compact else [["--accuracy-mode", "strict"]])
     )
 
     refreshed_models_in_run: set[tuple[str, str]] = set()
@@ -2026,7 +2026,7 @@ def main() -> None:
                     len(backends_to_run) > 1
                     and b_idx == 0
                     and explicit_work_dir is None
-                    and acc_flags == ["--accuracy-mode", "bh7"]
+                    and acc_flags == ["--accuracy-mode", "compact"]
                 )
                 res = verify_one_case(
                     lsi4_bin,
@@ -2040,11 +2040,11 @@ def main() -> None:
                     or (
                         run_full_default_sweep
                         and explicit_work_dir is None
-                        and acc_flags == ["--accuracy-mode", "bh7"]
+                        and acc_flags == ["--accuracy-mode", "compact"]
                     ),
                     reuse_quantized=eff_reuse_primary,
                     quantize_only=args.quantize_only,
-                    bh7_logit_tol=args.bh7_logit_tol,
+                    output_referred_logit_tol=args.output_referred_logit_tol,
                     verify_dequantize=(args.verify_dequantize and mkey == "tinyllama_1_1b_bf16"),
                     verify_runtime_disable_env=(args.verify_runtime_disable_env if mkey == "tinyllama_1_1b_bf16" else ""),
                     report_path=report_out_str,
@@ -2058,8 +2058,8 @@ def main() -> None:
                     f"(-{res['size_stats']['reduction_pct']:.2f}%), "
                     f"free_div={res['free_running_divergences']}/{res['total_tokens']} "
                     f"(ties={len(res['tie_break_notes'])}, gen={res['generated_tokens_total']}), "
-                    f"tok/s={_fmt_tok_vs_nat(res['decode_tok_s'], res['native_decode_tok_s'], res['decode_speedup_x'])}, "
-                    f"graph={_fmt_tok_vs_nat(res['graphed_decode_tok_s'], res['native_graphed_decode_tok_s'], res['graphed_decode_speedup_x'])}, "
+                    f"tok/s={_format_tok_s_vs_native(res['decode_tok_s'], res['native_decode_tok_s'], res['decode_speedup_x'])}, "
+                    f"graph={_format_tok_s_vs_native(res['graphed_decode_tok_s'], res['native_graphed_decode_tok_s'], res['graphed_decode_speedup_x'])}, "
                     f"mc={res['telemetry'].get('matrix_core_launches', 0)}, "
                     f"mean_gap={res['clipped_logit_gap_mean']:.6f}, "
                     f"t={res['elapsed_sec']:.1f}s",
@@ -2085,7 +2085,7 @@ def main() -> None:
             for mkey, flags, mask in disable_cases:
                 run_flags = list(flags)
                 if is_compact and "--accuracy-mode" not in run_flags:
-                    run_flags.extend(["--accuracy-mode", "bh7"])
+                    run_flags.extend(["--accuracy-mode", "compact"])
                 explicit_fp4_enabled = any(
                     tok_s in ("--fp4=true", "--enable-fp4")
                     or (tok_s.startswith("--enable-dtypes") and "fp4" in tok_s)
@@ -2110,7 +2110,7 @@ def main() -> None:
                     keep_quantized=args.keep_quantized,
                     reuse_quantized=reuse_q,
                     quantize_only=args.quantize_only,
-                    bh7_logit_tol=args.bh7_logit_tol,
+                    output_referred_logit_tol=args.output_referred_logit_tol,
                     report_path=report_out_str,
                     backend=cur_backend,
                     work_dir=explicit_work_dir,
@@ -2121,8 +2121,8 @@ def main() -> None:
                     f"[PASS] [{cur_backend}] {mkey} {' '.join(run_flags)}: ratio={res['size_stats']['ratio']:.4f}x, "
                     f"free_div={res['free_running_divergences']}/{res['total_tokens']} "
                     f"(ties={len(res['tie_break_notes'])}, gen={res['generated_tokens_total']}), "
-                    f"tok/s={_fmt_tok_vs_nat(res['decode_tok_s'], res['native_decode_tok_s'], res['decode_speedup_x'])}, "
-                    f"graph={_fmt_tok_vs_nat(res['graphed_decode_tok_s'], res['native_graphed_decode_tok_s'], res['graphed_decode_speedup_x'])}, "
+                    f"tok/s={_format_tok_s_vs_native(res['decode_tok_s'], res['native_decode_tok_s'], res['decode_speedup_x'])}, "
+                    f"graph={_format_tok_s_vs_native(res['graphed_decode_tok_s'], res['native_graphed_decode_tok_s'], res['graphed_decode_speedup_x'])}, "
                     f"mean_gap={res['clipped_logit_gap_mean']:.6f}, "
                     f"t={res['elapsed_sec']:.1f}s",
                     flush=True,
@@ -2149,7 +2149,7 @@ def main() -> None:
                     keep_quantized=args.keep_quantized,
                     reuse_quantized=reuse_q,
                     quantize_only=args.quantize_only,
-                    bh7_logit_tol=args.bh7_logit_tol,
+                    output_referred_logit_tol=args.output_referred_logit_tol,
                     report_path=report_out_str,
                     backend=cur_backend,
                     work_dir=explicit_work_dir,
@@ -2160,8 +2160,8 @@ def main() -> None:
                     f"[PASS] [{cur_backend}] {mkey} {' '.join(strict_flags)}: ratio={res['size_stats']['ratio']:.4f}x, "
                     f"free_div={res['free_running_divergences']}/{res['total_tokens']} "
                     f"(ties={len(res['tie_break_notes'])}, gen={res['generated_tokens_total']}), "
-                    f"tok/s={_fmt_tok_vs_nat(res['decode_tok_s'], res['native_decode_tok_s'], res['decode_speedup_x'])}, "
-                    f"graph={_fmt_tok_vs_nat(res['graphed_decode_tok_s'], res['native_graphed_decode_tok_s'], res['graphed_decode_speedup_x'])}, "
+                    f"tok/s={_format_tok_s_vs_native(res['decode_tok_s'], res['native_decode_tok_s'], res['decode_speedup_x'])}, "
+                    f"graph={_format_tok_s_vs_native(res['graphed_decode_tok_s'], res['native_graphed_decode_tok_s'], res['graphed_decode_speedup_x'])}, "
                     f"mean_gap={res['clipped_logit_gap_mean']:.6f}, "
                     f"t={res['elapsed_sec']:.1f}s",
                     flush=True,
@@ -2176,7 +2176,7 @@ def main() -> None:
                     )
 
         if (run_full_default_sweep and not args.no_disable_flags) or args.include_mem_max_512m:
-            mc_flags = ["--accuracy-mode", "bh7", "--mem-max", "512M"]
+            mc_flags = ["--accuracy-mode", "compact", "--mem-max", "512M"]
             res_mc = verify_one_case(
                 lsi4_bin,
                 "tinyllama_1_1b_bf16",
@@ -2187,7 +2187,7 @@ def main() -> None:
                 keep_quantized=args.keep_quantized,
                 reuse_quantized=reuse_q,
                 quantize_only=args.quantize_only,
-                bh7_logit_tol=args.bh7_logit_tol,
+                output_referred_logit_tol=args.output_referred_logit_tol,
                 report_path=report_out_str,
                 backend=cur_backend,
                 work_dir=explicit_work_dir,
@@ -2200,8 +2200,8 @@ def main() -> None:
                 f"[PASS] [{cur_backend}] tinyllama_1_1b_bf16 {' '.join(mc_flags)}: ratio={res_mc['size_stats']['ratio']:.4f}x, "
                 f"free_div={res_mc['free_running_divergences']}/{res_mc['total_tokens']} "
                 f"(ties={len(res_mc['tie_break_notes'])}, gen={res_mc['generated_tokens_total']}), "
-                f"tok/s={_fmt_tok_vs_nat(res_mc['decode_tok_s'], res_mc['native_decode_tok_s'], res_mc['decode_speedup_x'])}, "
-                f"graph={_fmt_tok_vs_nat(res_mc['graphed_decode_tok_s'], res_mc['native_graphed_decode_tok_s'], res_mc['graphed_decode_speedup_x'])}, "
+                f"tok/s={_format_tok_s_vs_native(res_mc['decode_tok_s'], res_mc['native_decode_tok_s'], res_mc['decode_speedup_x'])}, "
+                f"graph={_format_tok_s_vs_native(res_mc['graphed_decode_tok_s'], res_mc['native_graphed_decode_tok_s'], res_mc['graphed_decode_speedup_x'])}, "
                 f"mean_gap={res_mc['clipped_logit_gap_mean']:.6f}, "
                 f"t={res_mc['elapsed_sec']:.1f}s",
                 flush=True,

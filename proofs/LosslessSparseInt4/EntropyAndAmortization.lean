@@ -272,7 +272,7 @@ def quadModeSparseOps : Quad3Mode → Nat
     * `Q1`: number of `1-Op` (`mode01`) quads across all passes,
     * `Q2`: number of `2-Op` (`mode10`) quads across all passes,
     * `Eesc`: number of `(u32 idx, W-bit raw)` escape records. -/
-def baost4RawChunkBits (hBlk S W NB Ptot Q1 Q2 Eesc : Nat) : Nat :=
+def octave2of4ClzRawChunkBits (hBlk S W NB Ptot Q1 Q2 Eesc : Nat) : Nat :=
   hBlk * NB + 16 * Ptot + (8 * S + 4) * Q1 + 16 * S * Q2 + (32 + W) * Eesc
 
 /-- Dense baseline bit budget for `NB` blocks of `16` weights of width `W` bits (`16 * W * NB`). -/
@@ -280,7 +280,7 @@ def denseChunkBits (W NB : Nat) : Nat :=
   16 * W * NB
 
 /-- Per-pass raw bit cost for 4 concrete `Quad3Mode` quads (`16`-bit pass header + 4 quad payloads). -/
-def baost4SinglePassBits (S : Nat) (m0 m1 m2 m3 : Quad3Mode) : Nat :=
+def octave2of4ClzSinglePassBits (S : Nat) (m0 m1 m2 m3 : Quad3Mode) : Nat :=
   16 + quadModePayloadBits S m0 + quadModePayloadBits S m1 +
     quadModePayloadBits S m2 + quadModePayloadBits S m3
 
@@ -296,11 +296,11 @@ theorem quadModePayloadBits_closed_form (S : Nat) (m : Quad3Mode) :
     quadModePayloadBits S m = (8 * S + 4) * isMode01 m + 16 * S * isMode10 m := by
   cases m <;> simp [quadModePayloadBits, isMode01, isMode10]
 
-theorem baost4SinglePassBits_eq (S : Nat) (m0 m1 m2 m3 : Quad3Mode) :
-    baost4SinglePassBits S m0 m1 m2 m3 =
+theorem octave2of4ClzSinglePassBits_eq (S : Nat) (m0 m1 m2 m3 : Quad3Mode) :
+    octave2of4ClzSinglePassBits S m0 m1 m2 m3 =
       16 + (8 * S + 4) * (isMode01 m0 + isMode01 m1 + isMode01 m2 + isMode01 m3) +
       16 * S * (isMode10 m0 + isMode10 m1 + isMode10 m2 + isMode10 m3) := by
-  unfold baost4SinglePassBits
+  unfold octave2of4ClzSinglePassBits
   rw [quadModePayloadBits_closed_form S m0,
       quadModePayloadBits_closed_form S m1,
       quadModePayloadBits_closed_form S m2,
@@ -324,33 +324,33 @@ theorem baost4SinglePassBits_eq (S : Nat) (m0 m1 m2 m3 : Quad3Mode) :
     4. **Direct-Layout Selection Monotonicity (`0` external LZ/ANS/Huffman entropy coders per `TODO.md`):**
        Picking the smallest directly executable representation (`directBits <= rawBits`) preserves both
        bit-exact invertibility and strict size reduction without a post-load decompression pass. -/
-theorem baost4_bit_budget_and_lossless_reduction :
+theorem octave2of4Clz_bit_budget_and_lossless_reduction :
     (∀ (hBlk S W NB Ptot Q0 Q1 Q2 Eesc : Nat),
       1 ≤ S → Q0 + Q1 + Q2 = 4 * Ptot →
-      baost4RawChunkBits hBlk S W NB Ptot Q1 Q2 Eesc + 16 * S * Q0 + (8 * S - 4) * Q1 =
+      octave2of4ClzRawChunkBits hBlk S W NB Ptot Q1 Q2 Eesc + 16 * S * Q0 + (8 * S - 4) * Q1 =
         hBlk * NB + (16 + 64 * S) * Ptot + (32 + W) * Eesc) ∧
     (∀ (hBlk S W NB Ptot Q0 Q1 Q2 Eesc : Nat),
       1 ≤ S → Q0 + Q1 + Q2 = 4 * Ptot →
-      (baost4RawChunkBits hBlk S W NB Ptot Q1 Q2 Eesc < denseChunkBits W NB ↔
+      (octave2of4ClzRawChunkBits hBlk S W NB Ptot Q1 Q2 Eesc < denseChunkBits W NB ↔
         hBlk * NB + (16 + 64 * S) * Ptot + (32 + W) * Eesc <
           16 * W * NB + 16 * S * Q0 + (8 * S - 4) * Q1)) ∧
     (∀ NB : Nat, 1 ≤ NB →
-      baost4RawChunkBits 16 fmtBF16.sliceCount fmtBF16.totalBits NB NB 0 (4 * NB) 0 = 224 * NB ∧
+      octave2of4ClzRawChunkBits 16 fmtBF16.sliceCount fmtBF16.totalBits NB NB 0 (4 * NB) 0 = 224 * NB ∧
       224 * NB < denseChunkBits fmtBF16.totalBits NB ∧
-      baost4RawChunkBits 16 fmtBF16.sliceCount fmtBF16.totalBits NB NB (4 * NB) 0 0 = 144 * NB ∧
+      octave2of4ClzRawChunkBits 16 fmtBF16.sliceCount fmtBF16.totalBits NB NB (4 * NB) 0 0 = 144 * NB ∧
       144 * NB < denseChunkBits fmtBF16.totalBits NB ∧
-      baost4RawChunkBits 16 fmtF32.sliceCount fmtF32.totalBits NB NB 0 (4 * NB) 0 = 480 * NB ∧
+      octave2of4ClzRawChunkBits 16 fmtF32.sliceCount fmtF32.totalBits NB NB 0 (4 * NB) 0 = 480 * NB ∧
       480 * NB < denseChunkBits fmtF32.totalBits NB ∧
-      baost4RawChunkBits 16 fmtF32.sliceCount fmtF32.totalBits NB NB (4 * NB) 0 0 = 272 * NB ∧
+      octave2of4ClzRawChunkBits 16 fmtF32.sliceCount fmtF32.totalBits NB NB (4 * NB) 0 0 = 272 * NB ∧
       272 * NB < denseChunkBits fmtF32.totalBits NB) ∧
     (∀ (directBits rawBits denseBits : Nat),
       directBits ≤ rawBits → rawBits < denseBits → directBits < denseBits) := by
   have hSavings : ∀ (hBlk S W NB Ptot Q0 Q1 Q2 Eesc : Nat),
       1 ≤ S → Q0 + Q1 + Q2 = 4 * Ptot →
-      baost4RawChunkBits hBlk S W NB Ptot Q1 Q2 Eesc + 16 * S * Q0 + (8 * S - 4) * Q1 =
+      octave2of4ClzRawChunkBits hBlk S W NB Ptot Q1 Q2 Eesc + 16 * S * Q0 + (8 * S - 4) * Q1 =
         hBlk * NB + (16 + 64 * S) * Ptot + (32 + W) * Eesc := by
     intro hBlk S W NB Ptot Q0 Q1 Q2 Eesc hS hQuadSum
-    unfold baost4RawChunkBits
+    unfold octave2of4ClzRawChunkBits
     have hQ1Combine : (8 * S + 4) * Q1 + (8 * S - 4) * Q1 = 16 * S * Q1 := by
       rw [← Nat.add_mul]
       have hCoeff : (8 * S + 4) + (8 * S - 4) = 16 * S := by omega
@@ -379,7 +379,7 @@ theorem baost4_bit_budget_and_lossless_reduction :
     have hF32S : fmtF32.sliceCount = 7 := rfl
     have hF32W : fmtF32.totalBits = 32 := rfl
     rw [hBF16S, hBF16W, hF32S, hF32W]
-    unfold baost4RawChunkBits denseChunkBits
+    unfold octave2of4ClzRawChunkBits denseChunkBits
     omega
   · intro directBits rawBits denseBits hLe hLt
     omega

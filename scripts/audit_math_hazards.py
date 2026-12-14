@@ -55,20 +55,20 @@ SPIRV_DIS_BIN = "/usr/bin/spirv-dis"
 
 PURE_INTEGER_PREFIXES = (
     "activation_",
-    "bf16_int_peel_",
+    "bf16_two_plane_",
     "conv3d_",
     "conv_nhwc_",
     "csr_patch_gemm_f32",
     "dequant_",
     "embed_gather_",
     "epilogue_f32_to_out",
-    "funnel_pass1_sub7_batch_",
+    "funnel_pass1_int8_funnel_batch_",
     "funnel_pass3_",
-    "gemm_bf16_int_peel_dense_",
+    "gemm_bf16_two_plane_dense_",
     "gemm_direct_int_u128",
     "gemm_dyadic_strict_",
-    "gemv_bf16_int_peel_",
-    "gemv_int8_sub7_n1_",
+    "gemv_bf16_two_plane_",
+    "gemv_int8_dense_n1_",
     "gemv_passthrough_native",
     "gemv_strict_",
     "moe_bucket_routes",
@@ -98,8 +98,8 @@ PACKED_FLOAT_FAST_PREFIXES = (
     "gemm_bf16_fast_",
     "gemm_fp16_fast_",
     "gemv_bf16_fast_",
-    "gemv_bf16_sub26_",
-    "gemv_bf16_sub30_",
+    "gemv_bf16_split15_",
+    "gemv_bf16_shifted_2bit_",
     "gemv_bf16_tapered",
     "gemv_fp16_fast_",
     "moe_bf16_",
@@ -385,7 +385,7 @@ def audit_vulkan_glsl_sources(findings: List[Finding]) -> None:
                         "Leaves 0.0 holes at NAT_CSR columns during fdot2/CoopMat FP32 accumulation and adds "
                         "csr_acc post-hoc in epilogue: fl(W_dense * X) + W_csr * X drifts from fl((W_dense + W_csr) * X)."
                     ),
-                    backing_theorem="rdna4_cyclic_staggeru_prewmma_csr_and_moe_fp32_combine_exact",
+                    backing_theorem="rdna4_cyclic_staggered_unit_prewmma_csr_and_moe_fp32_combine_exact",
                 ))
 
         # Check 1B: Split row_ps tile accumulation (separate tile mul-add changing FP32 parenthesization).
@@ -659,7 +659,7 @@ def audit_rdna4_readonly(findings: List[Finding]) -> None:
                     symbol_or_shader=os.path.basename(rp),
                     title="Fast FP16 RDNA 4 kernel applies NAT_CSR outliers post-dot/post-WMMA",
                     detail=f"Line `{s}` leaves 0.0 holes in fast FP16 WMMA/fdot2 and merges CSR outliers afterward instead of pre-dot weight patching.",
-                    backing_theorem="rdna4_cyclic_staggeru_prewmma_csr_and_moe_fp32_combine_exact",
+                    backing_theorem="rdna4_cyclic_staggered_unit_prewmma_csr_and_moe_fp32_combine_exact",
                 ))
 
 

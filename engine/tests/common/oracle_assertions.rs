@@ -7,10 +7,10 @@
 //! `V3PayloadHeader` (`8 B`), and `V3PlaneEntry` (`16 B`).
 //!
 //! Used by: `cli_and_abi_integration.rs`, `tcas_v3_codec_parity.rs`, and `runtime_parity/abi_and_cpu_vnni.rs`.
-//! Calls: `std::mem::{align_of, offset_of, size_of}`, `lsi4::tops_cascade`, and `lsi4::runtime_exec`.
+//! Calls: `std::mem::{align_of, offset_of, size_of}`, `lsi4::codec`, and `lsi4::runtime_exec`.
 
 use lsi4::runtime_exec::{Lsi4AuxTensors, Lsi4RuntimeOpts};
-use lsi4::tops_cascade::{
+use lsi4::codec::{
     TensorRuntimeDesc, V3PayloadHeader, V3PlaneEntry, LSI4_DESC_MAGIC_V3,
 };
 use std::mem::{align_of, offset_of, size_of};
@@ -63,7 +63,7 @@ pub fn assert_tensor_runtime_desc_abi_64b() {
     assert_eq!(offset_of!(TensorRuntimeDesc, num_experts), 24);
     assert_eq!(offset_of!(TensorRuntimeDesc, disabled_dtypes_mask), 28);
     assert_eq!(offset_of!(TensorRuntimeDesc, sign_seed_u64), 32);
-    assert_eq!(offset_of!(TensorRuntimeDesc, tensor_scale_s2), 40);
+    assert_eq!(offset_of!(TensorRuntimeDesc, tensor_scale_secondary), 40);
     assert_eq!(offset_of!(TensorRuntimeDesc, post_scale_f32), 44);
     assert_eq!(offset_of!(TensorRuntimeDesc, input_scale_f32), 48);
     assert_eq!(offset_of!(TensorRuntimeDesc, downstream_alpha_f32), 52);

@@ -6,24 +6,24 @@
 //! Used by: Cargo integration test target `exhaustive_parity`.
 //! Calls: `common::{EphemeralTestDir, build_safetensors_bytes, e2m1_nib_to_f32, splitmix64}`,
 //! `lsi4::common::{binary_io::hex_encode, float_formats::{f8e4m3_to_f32, ldexp_f32, next_up_f32_pos}}`,
-//! `lsi4::baost4`, `lsi4::cpu_matmul`, `lsi4::stream`, and `lsi4::run_gpu_verify_suite`.
+//! `lsi4::codec`, `lsi4::cpu_matmul`, `lsi4::stream`, and `lsi4::run_gpu_verify_suite`.
 
 mod common;
 
 use common::{build_safetensors_bytes, e2m1_nib_to_f32, splitmix64, EphemeralTestDir};
-use lsi4::baost4::{
-    coalesce_q_to_signed_bytes, decode_float_chunk, decode_nvfp4_chunk, decode_tcas_chunk,
-    encode_float_chunk, encode_nvfp4_chunk, encode_tcas_chunk, pack_activations_i8_colmajor,
-    pack_direct_nvfp4_matrix, pack_native_bf16_pairs, pack_tcas_full_bf16_for_gpu_gemm,
-    pack_tcas_funnel_matrix, pack_tcas_funnel_matrix_u32, reconstruct_q_from_signed_bytes,
-    FloatFormat, TcasInputFormat, TopsTier,
+use lsi4::codec::{
+    coalesce_q_to_signed_bytes, decode_float_chunk, decode_nvfp4_chunk, decode_cascade_chunk,
+    encode_float_chunk, encode_nvfp4_chunk, encode_cascade_chunk, pack_activations_i8_colmajor,
+    pack_direct_nvfp4_matrix, pack_native_bf16_pairs, pack_full_bf16_for_gpu_gemm,
+    pack_exact_funnel_matrix, pack_exact_funnel_matrix_u32, reconstruct_q_from_signed_bytes,
+    FloatFormat, CascadeInputFormat, QuantTier,
 };
 use lsi4::common::binary_io::hex_encode;
 use lsi4::common::float_formats::{f8e4m3_to_f32, ldexp_f32, next_up_f32_pos};
 use lsi4::cpu_matmul::{
     compare_f32_slices_ulp, cpu_fp64_reference_gemm, cpu_native_bf16_gemm_f32,
-    cpu_nvfp4_inreg_gemm_f32, cpu_nvfp4_inreg_gemv_f32, cpu_tcas_full_bf16_gemm_f32,
-    cpu_tcas_funnel_gemv_f32, exact_funnel_patch_gemm, exact_funnel_patch_gemv,
+    cpu_nvfp4_inreg_gemm_f32, cpu_nvfp4_inreg_gemv_f32, cpu_full_bf16_gemm_f32,
+    cpu_funnel_gemv_f32, exact_funnel_patch_gemm, exact_funnel_patch_gemv,
 };
 use lsi4::run_gpu_verify_suite;
 use lsi4::stream::{
@@ -467,35 +467,35 @@ fn test_lsi4_v2_size_le_native_and_8b_alignment() {
 /// `F8E5M2` (`256`), `NVFP4` (`320`), `F32` (`32,768`), and `F64` (`16,384`).
 ///
 /// Used by: `cargo test --test exhaustive_parity`.
-/// Calls: `encode_tcas_chunk`, `decode_tcas_chunk`, `splitmix64`, `f8e4m3_to_f32`, `next_up_f32_pos`.
+/// Calls: `encode_cascade_chunk`, `decode_cascade_chunk`, `splitmix64`, `f8e4m3_to_f32`, `next_up_f32_pos`.
 #[test]
 fn test_tcas_7tier_all_dtypes_bit_exactness() {
     let mut bf16_raw = Vec::with_capacity(65536 * 2);
     for raw in 0..=65535u32 {
         bf16_raw.extend_from_slice(&(raw as u16).to_le_bytes());
     }
-    let enc_bf16 = encode_tcas_chunk(FloatFormat::BF16, &bf16_raw, None, true);
+    let enc_bf16 = encode_cascade_chunk(FloatFormat::BF16, &bf16_raw, None, true);
     assert_eq!(enc_bf16.tier_stats.total_elements, 65536);
     let mut dec_bf16 = Vec::new();
-    decode_tcas_chunk(FloatFormat::BF16, 65536, &enc_bf16.payload, &mut dec_bf16).unwrap();
+    decode_cascade_chunk(FloatFormat::BF16, 65536, &enc_bf16.payload, &mut dec_bf16).unwrap();
     assert_eq!(dec_bf16, bf16_raw, "TCAS BF16 exhaustive 65536 failed");
 
     let mut f16_raw = Vec::with_capacity(65536 * 2);
     for raw in 0..=65535u32 {
         f16_raw.extend_from_slice(&(raw as u16).to_le_bytes());
     }
-    let enc_f16 = encode_tcas_chunk(FloatFormat::F16, &f16_raw, None, true);
+    let enc_f16 = encode_cascade_chunk(FloatFormat::F16, &f16_raw, None, true);
     assert_eq!(enc_f16.tier_stats.total_elements, 65536);
     let mut dec_f16 = Vec::new();
-    decode_tcas_chunk(FloatFormat::F16, 65536, &enc_f16.payload, &mut dec_f16).unwrap();
+    decode_cascade_chunk(FloatFormat::F16, 65536, &enc_f16.payload, &mut dec_f16).unwrap();
     assert_eq!(dec_f16, f16_raw, "TCAS F16 exhaustive 65536 failed");
 
     let f8_raw: Vec<u8> = (0..=255u8).collect();
     for fmt in [FloatFormat::F8E4M3, FloatFormat::F8E5M2] {
-        let enc8 = encode_tcas_chunk(fmt, &f8_raw, None, true);
+        let enc8 = encode_cascade_chunk(fmt, &f8_raw, None, true);
         assert_eq!(enc8.tier_stats.total_elements, 256);
         let mut dec8 = Vec::new();
-        decode_tcas_chunk(fmt, 256, &enc8.payload, &mut dec8).unwrap();
+        decode_cascade_chunk(fmt, 256, &enc8.payload, &mut dec8).unwrap();
         assert_eq!(dec8, f8_raw, "TCAS {:?} exhaustive 256 failed", fmt);
     }
 
@@ -503,11 +503,11 @@ fn test_tcas_7tier_all_dtypes_bit_exactness() {
     nvfp4_raw.extend_from_slice(&[0u8; 64]);
     let nvfp4_scales = vec![0x38u8; nvfp4_raw.len().div_ceil(8)];
     let enc_nv =
-        encode_tcas_chunk(TcasInputFormat::Nvfp4, &nvfp4_raw, Some(&nvfp4_scales), true);
+        encode_cascade_chunk(CascadeInputFormat::Nvfp4, &nvfp4_raw, Some(&nvfp4_scales), true);
     assert_eq!(enc_nv.num_elems, nvfp4_raw.len());
     let mut dec_nv = Vec::new();
-    decode_tcas_chunk(
-        TcasInputFormat::Nvfp4,
+    decode_cascade_chunk(
+        CascadeInputFormat::Nvfp4,
         enc_nv.num_elems,
         &enc_nv.payload,
         &mut dec_nv,
@@ -535,10 +535,10 @@ fn test_tcas_7tier_all_dtypes_bit_exactness() {
         let bits = splitmix64(&mut rng) as u32;
         f32_raw.extend_from_slice(&bits.to_le_bytes());
     }
-    let enc_f32 = encode_tcas_chunk(FloatFormat::F32, &f32_raw, None, true);
+    let enc_f32 = encode_cascade_chunk(FloatFormat::F32, &f32_raw, None, true);
     assert_eq!(enc_f32.tier_stats.total_elements, 32768);
     let mut dec_f32 = Vec::new();
-    decode_tcas_chunk(FloatFormat::F32, 32768, &enc_f32.payload, &mut dec_f32).unwrap();
+    decode_cascade_chunk(FloatFormat::F32, 32768, &enc_f32.payload, &mut dec_f32).unwrap();
     assert_eq!(dec_f32, f32_raw, "TCAS F32 stratified 32768 failed");
 
     let mut f64_raw = Vec::with_capacity(16384 * 8);
@@ -557,10 +557,10 @@ fn test_tcas_7tier_all_dtypes_bit_exactness() {
         let bits = splitmix64(&mut rng);
         f64_raw.extend_from_slice(&bits.to_le_bytes());
     }
-    let enc_f64 = encode_tcas_chunk(FloatFormat::F64, &f64_raw, None, true);
+    let enc_f64 = encode_cascade_chunk(FloatFormat::F64, &f64_raw, None, true);
     assert_eq!(enc_f64.tier_stats.total_elements, 16384);
     let mut dec_f64 = Vec::new();
-    decode_tcas_chunk(FloatFormat::F64, 16384, &enc_f64.payload, &mut dec_f64).unwrap();
+    decode_cascade_chunk(FloatFormat::F64, 16384, &enc_f64.payload, &mut dec_f64).unwrap();
     assert_eq!(dec_f64, f64_raw, "TCAS F64 stratified 16384 failed");
 
     assert_eq!(f8e4m3_to_f32(0x38), 1.0);
@@ -655,8 +655,8 @@ fn test_direct_nvfp4_inreg_gemv_gemm_parity() {
 /// achieves `0` greedy-argmax divergences across `GEMV` and `GEMM` for `BF16` and `F64` matrices.
 ///
 /// Used by: `cargo test --test exhaustive_parity`.
-/// Calls: `splitmix64`, `pack_activations_i8_colmajor`, `ldexp_f32`, `pack_tcas_funnel_matrix_u32`,
-/// `pack_tcas_funnel_matrix`, `cpu_tcas_funnel_gemv_f32`, `exact_funnel_patch_gemv`, `exact_funnel_patch_gemm`.
+/// Calls: `splitmix64`, `pack_activations_i8_colmajor`, `ldexp_f32`, `pack_exact_funnel_matrix_u32`,
+/// `pack_exact_funnel_matrix`, `cpu_funnel_gemv_f32`, `exact_funnel_patch_gemv`, `exact_funnel_patch_gemm`.
 #[test]
 fn test_tcas_exact_funnel_cauchy_schwarz_and_zero_divergence() {
     let (m, n, k) = (256usize, 16usize, 256usize);
@@ -693,8 +693,8 @@ fn test_tcas_exact_funnel_cauchy_schwarz_and_zero_divergence() {
         }
     }
 
-    let funnel_bf16 = pack_tcas_funnel_matrix_u32(FloatFormat::BF16, &w_bf16_u32, m, k);
-    let funnel_f64 = pack_tcas_funnel_matrix(FloatFormat::F64, &w_f64_bytes, m, k);
+    let funnel_bf16 = pack_exact_funnel_matrix_u32(FloatFormat::BF16, &w_bf16_u32, m, k);
+    let funnel_f64 = pack_exact_funnel_matrix(FloatFormat::F64, &w_f64_bytes, m, k);
 
     assert_eq!(funnel_bf16.vram_plane_a_bytes(), m * k + m * (k / 16));
     assert_eq!(funnel_f64.vram_plane_a_bytes(), m * k + m * (k / 16));
@@ -731,7 +731,7 @@ fn test_tcas_exact_funnel_cauchy_schwarz_and_zero_divergence() {
         exact_argmax[col] = best_row;
     }
 
-    let plane_a_gemv = cpu_tcas_funnel_gemv_f32(&funnel_bf16, &x0_f32);
+    let plane_a_gemv = cpu_funnel_gemv_f32(&funnel_bf16, &x0_f32);
     let (patched_gemv, _pb_gemv) = exact_funnel_patch_gemv(&funnel_bf16, &plane_a_gemv, &x0_f32);
     let got_gemv_argmax = patched_gemv
         .iter()
@@ -749,7 +749,7 @@ fn test_tcas_exact_funnel_cauchy_schwarz_and_zero_divergence() {
         let xc: Vec<f32> = (0..k)
             .map(|kk| ldexp_f32(x_i8[kk * n + col] as f32, act_exp))
             .collect();
-        let col_scores = cpu_tcas_funnel_gemv_f32(&funnel_bf16, &xc);
+        let col_scores = cpu_funnel_gemv_f32(&funnel_bf16, &xc);
         for row in 0..m {
             plane_a_gemm[row * n + col] = col_scores[row];
         }
@@ -778,8 +778,8 @@ fn test_tcas_exact_funnel_cauchy_schwarz_and_zero_divergence() {
 /// full-cascade `BF16` GEMM parity against native `BF16` and `f64` reference dot products.
 ///
 /// Used by: `cargo test --test exhaustive_parity`.
-/// Calls: `splitmix64`, `pack_activations_i8_colmajor`, `pack_tcas_full_bf16_for_gpu_gemm`,
-/// `pack_native_bf16_pairs`, `cpu_tcas_full_bf16_gemm_f32`, `cpu_native_bf16_gemm_f32`, `cpu_fp64_reference_gemm`.
+/// Calls: `splitmix64`, `pack_activations_i8_colmajor`, `pack_full_bf16_for_gpu_gemm`,
+/// `pack_native_bf16_pairs`, `cpu_full_bf16_gemm_f32`, `cpu_native_bf16_gemm_f32`, `cpu_fp64_reference_gemm`.
 #[test]
 fn test_tcas_full_bf16_centered_split_edge_cases_and_parity() {
     assert_eq!((2040i32 + 7).div_euclid(16), 127);
@@ -825,11 +825,11 @@ fn test_tcas_full_bf16_centered_split_edge_cases_and_parity() {
     }
     let x_col = pack_activations_i8_colmajor(&x_i8, k, n);
 
-    let full_bufs = pack_tcas_full_bf16_for_gpu_gemm(&w_u16, m, k);
+    let full_bufs = pack_full_bf16_for_gpu_gemm(&w_u16, m, k);
     let nat_pairs = pack_native_bf16_pairs(&w_u16);
     let w_u32: Vec<u32> = w_u16.iter().map(|&v| v as u32).collect();
 
-    let got_full = cpu_tcas_full_bf16_gemm_f32(&full_bufs, &x_col, n, act_exp);
+    let got_full = cpu_full_bf16_gemm_f32(&full_bufs, &x_col, n, act_exp);
     let got_nat = cpu_native_bf16_gemm_f32(&nat_pairs, &x_col, m, n, k, act_exp);
     let ref_fp64 = cpu_fp64_reference_gemm(FloatFormat::BF16, &w_u32, &x_i8, m, n, k, act_exp);
 
@@ -862,7 +862,7 @@ fn test_cpu_hip_vulkan_live_gpu_parity() {
 /// compact blocks compress strictly smaller than native bytes with `0`-byte round-trip loss.
 ///
 /// Used by: `cargo test --test exhaustive_parity`.
-/// Calls: `splitmix64`, `encode_tcas_chunk`, `decode_tcas_chunk`.
+/// Calls: `splitmix64`, `encode_cascade_chunk`, `decode_cascade_chunk`.
 #[test]
 fn test_tcas_kb1_and_f8_compact_lossless_reduction() {
     let mut rng = 0xA1B2_C3D4_E5F6_0718u64;
@@ -890,16 +890,16 @@ fn test_tcas_kb1_and_f8_compact_lossless_reduction() {
             bf16_raw.extend_from_slice(&bits.to_le_bytes());
         }
     }
-    let enc_bf16 = encode_tcas_chunk(FloatFormat::BF16, &bf16_raw, None, true);
+    let enc_bf16 = encode_cascade_chunk(FloatFormat::BF16, &bf16_raw, None, true);
     assert!(
-        enc_bf16.tier_stats.tier_blocks[TopsTier::CascadeBf16 as usize] > 0,
+        enc_bf16.tier_stats.tier_blocks[QuantTier::CascadeBf16 as usize] > 0,
         "Expected CascadeBf16 Kb=1 blocks to fire"
     );
     assert!(!enc_bf16.passthrough_preferred);
     assert!(enc_bf16.payload.len() < bf16_raw.len());
     assert_ne!(enc_bf16.payload[0] & 0x40, 0, "Expected 2-tier 1-bit tag flag");
     let mut dec_bf16 = Vec::new();
-    decode_tcas_chunk(FloatFormat::BF16, n_bf16, &enc_bf16.payload, &mut dec_bf16).unwrap();
+    decode_cascade_chunk(FloatFormat::BF16, n_bf16, &enc_bf16.payload, &mut dec_bf16).unwrap();
     assert_eq!(dec_bf16, bf16_raw);
 
     let n_f32 = 128usize + 9;
@@ -915,11 +915,11 @@ fn test_tcas_kb1_and_f8_compact_lossless_reduction() {
         };
         f32_raw.extend_from_slice(&bits.to_le_bytes());
     }
-    let enc_f32 = encode_tcas_chunk(FloatFormat::F32, &f32_raw, None, true);
-    assert!(enc_f32.tier_stats.tier_blocks[TopsTier::CascadeFp32 as usize] > 0);
+    let enc_f32 = encode_cascade_chunk(FloatFormat::F32, &f32_raw, None, true);
+    assert!(enc_f32.tier_stats.tier_blocks[QuantTier::CascadeFp32 as usize] > 0);
     assert!(enc_f32.payload.len() < f32_raw.len());
     let mut dec_f32 = Vec::new();
-    decode_tcas_chunk(FloatFormat::F32, n_f32, &enc_f32.payload, &mut dec_f32).unwrap();
+    decode_cascade_chunk(FloatFormat::F32, n_f32, &enc_f32.payload, &mut dec_f32).unwrap();
     assert_eq!(dec_f32, f32_raw);
 
     let n_f64 = 64usize;
@@ -935,11 +935,11 @@ fn test_tcas_kb1_and_f8_compact_lossless_reduction() {
         };
         f64_raw.extend_from_slice(&bits.to_le_bytes());
     }
-    let enc_f64 = encode_tcas_chunk(FloatFormat::F64, &f64_raw, None, true);
-    assert!(enc_f64.tier_stats.tier_blocks[TopsTier::CascadeFp64 as usize] > 0);
+    let enc_f64 = encode_cascade_chunk(FloatFormat::F64, &f64_raw, None, true);
+    assert!(enc_f64.tier_stats.tier_blocks[QuantTier::CascadeFp64 as usize] > 0);
     assert!(enc_f64.payload.len() < f64_raw.len());
     let mut dec_f64 = Vec::new();
-    decode_tcas_chunk(FloatFormat::F64, n_f64, &enc_f64.payload, &mut dec_f64).unwrap();
+    decode_cascade_chunk(FloatFormat::F64, n_f64, &enc_f64.payload, &mut dec_f64).unwrap();
     assert_eq!(dec_f64, f64_raw);
 
     for fmt in [FloatFormat::F8E4M3, FloatFormat::F8E5M2] {
@@ -961,11 +961,11 @@ fn test_tcas_kb1_and_f8_compact_lossless_reduction() {
                 f8_raw.push((e << spec.p_bits) | m);
             }
         }
-        let enc_f8 = encode_tcas_chunk(fmt, &f8_raw, None, true);
-        assert!(enc_f8.tier_stats.tier_blocks[TopsTier::Int8OrFp8 as usize] >= 4);
+        let enc_f8 = encode_cascade_chunk(fmt, &f8_raw, None, true);
+        assert!(enc_f8.tier_stats.tier_blocks[QuantTier::Int8OrFp8 as usize] >= 4);
         assert!(enc_f8.payload.len() < f8_raw.len());
         let mut dec_f8 = Vec::new();
-        decode_tcas_chunk(fmt, f8_raw.len(), &enc_f8.payload, &mut dec_f8).unwrap();
+        decode_cascade_chunk(fmt, f8_raw.len(), &enc_f8.payload, &mut dec_f8).unwrap();
         assert_eq!(dec_f8, f8_raw, "F8 compact roundtrip failed for {:?}", fmt);
     }
 }

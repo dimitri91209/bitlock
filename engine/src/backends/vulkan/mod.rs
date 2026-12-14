@@ -10,7 +10,7 @@
 //!    `VK_KHR_cooperative_matrix` shape enumeration, deterministic 3-tier `VulkanExecProfile`, and
 //!    `VK_EXT_memory_budget` `mem_info()`.
 //! 3. `allocator`: Bounded `VkDeviceMemory` slab/sub-allocator (`VulkanDeviceBuffer`), persistent
-//!    `HOST_VISIBLE | HOST_COHERENT` `VulkanMappedHostBuffer` for `LPB7` `Plane-B`, zero-copy
+//!    `HOST_VISIBLE | HOST_COHERENT` `VulkanMappedHostBuffer` for `ExactFunnel` `Plane-B`, zero-copy
 //!    DMA-BUF foreign GPU interop (`PtrLocation::HipDevice`), `VulkanStreamWorkspace`, and
 //!    persistent weight handles.
 //! 4. `pipeline_cache`: SPIR-V `1.6` `.spv` loader, specialization constant binder, subgroup-size
@@ -35,8 +35,8 @@ pub use crate::backends::traits::{
 pub use allocator::{
     VulkanActCacheState, VulkanBuffer, VulkanDeviceBuffer, VulkanForeignBufferCache,
     VulkanImportedDmabuf, VulkanMappedHostBuffer, VulkanNativeBf16Weights, VulkanNvfp4Weights,
-    VulkanSlabAllocator, VulkanStreamWorkspace, VulkanTcasFullBf16Weights,
-    VulkanTcasPlaneAWeights, VULKAN_BUFFER_ALIGN,
+    VulkanSlabAllocator, VulkanStreamWorkspace, VulkanFullBf16Weights,
+    VulkanFunnelPlaneAWeights, VULKAN_BUFFER_ALIGN,
 };
 pub use command_graph::{
     HipExtSemSubmitOutcome, VulkanCapturedHostNode, VulkanCommandGraph, VulkanCommandGraphRing,
@@ -54,19 +54,19 @@ pub use loader::{
     VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT, VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT,
 };
 pub use launchers::{
-    select_vulkan_policy_a_tiers, D2pBatchLinearItem, D2pScratchPool, VulkanBackend,
+    select_vulkan_policy_a_tiers, Bf16TwoPlaneBatchLinearItem, Bf16TwoPlaneScratchPool, VulkanBackend,
     VulkanLaunchTiming, VulkanMoeExpertEntry, VulkanMoeFamily, VulkanMoeProjDesc,
-    VulkanMoeSlabBuilder, VulkanSwizzledPlaneDispatch, D2P_FUSED_MAX_N, D2P_MAX_N_CHUNK, VK_MOE_AUX_BIAS, VK_MOE_AUX_CSR,
+    VulkanMoeSlabBuilder, VulkanSwizzledPlaneDispatch, BF16_TWO_PLANE_FUSED_MAX_N, BF16_TWO_PLANE_MAX_N_CHUNK, VK_MOE_AUX_BIAS, VK_MOE_AUX_CSR,
     VK_MOE_AUX_G_IDX, VK_MOE_AUX_PASSTHROUGH, VK_MOE_AUX_QZEROS, VK_MOE_AUX_SCALE,
     VK_MOE_AUX_STRICT, VK_MOE_AUX_TILE_DIR, VK_MOE_DOWN_DIRECT_WRITE_Y,
     VK_MOE_DOWN_HAS_DOWN_SCALE, VK_MOE_DOWN_INDEX_BY_TOK, VK_MOE_DOWN_OUT_F32_DIRECT,
     VK_MOE_DTYPE_TORCH_N1, VK_MOE_DTYPE_TORCH_STAGE_RNE, VK_MOE_EXPERT_WORDS,
     VK_MOE_PROJ_FLAG_ACTIVE, VK_MOE_PROJ_FLAG_GPTQ_K_MAJOR, VK_MOE_PROJ_FLAG_HAS_UP_SWIGLU,
-    VK_MOE_PROJ_FLAG_IS_PASSTHROUGH, VK_MOE_PROJ_WORDS, VK_MOE_W_BIAS_LO, VK_MOE_W_CSR_CK_LO,
-    VK_MOE_W_CSR_CV_LO, VK_MOE_W_CSR_RO_LO, VK_MOE_W_DTYPES_PK, VK_MOE_W_GROUP_SIZE_PK,
+    VK_MOE_PROJ_FLAG_IS_PASSTHROUGH, VK_MOE_PROJ_WORDS, VK_MOE_W_BIAS_LO, VK_MOE_W_CSR_COL_IDX_LO,
+    VK_MOE_W_CSR_VALS_LO, VK_MOE_W_CSR_ROW_OFF_LO, VK_MOE_W_DTYPES_PK, VK_MOE_W_GROUP_SIZE_PK,
     VK_MOE_W_G_IDX_LO, VK_MOE_W_K_COLS, VK_MOE_W_MC_PLAN_LO, VK_MOE_W_M_TOTAL_ROWS,
-    VK_MOE_W_PLANES_BYTES, VK_MOE_W_PLANES_LO, VK_MOE_W_PROJ_FLAGS, VK_MOE_W_PS_EXP_FLAGS,
-    VK_MOE_W_PS_SIG32, VK_MOE_W_QZEROS_LO, VK_MOE_W_ROW_OFFSET, VK_MOE_W_S2_BITS,
+    VK_MOE_W_PLANES_BYTES, VK_MOE_W_PLANES_LO, VK_MOE_W_PROJ_FLAGS, VK_MOE_W_POST_SCALE_EXP_FLAGS,
+    VK_MOE_W_POST_SCALE_SIG32, VK_MOE_W_QZEROS_LO, VK_MOE_W_ROW_OFFSET, VK_MOE_W_SCALE2_BITS,
     VK_MOE_W_SCALE_CFG, VK_MOE_W_SCALE_COLS, VK_MOE_W_SCALE_LO, VK_MOE_W_TILE_DIR_LO,
 };
 pub use pipeline_cache::{
@@ -81,7 +81,7 @@ impl VulkanBackend {
     /// `STORAGE_BUFFER | INDIRECT_BUFFER | TRANSFER_DST | TRANSFER_SRC` usage flags and upload
     /// `init_words` once at creation.
     ///
-    /// Used by: `U-D2P-BF16(4)` indirect `cold_indirect_buf` and `surv_indirect_buf`.
+    /// Used by: `BF16` two-plane (`subfmt 32`) indirect `cold_indirect_buf` and `surv_indirect_buf`.
     /// Calls: `VulkanSlabAllocator::alloc_device_buffer_with_usage`, `VulkanBackend::copy_buffer_sync`.
     pub fn create_indirect_rw_words(
         &self,
@@ -116,7 +116,7 @@ mod tests {
     use std::sync::Arc;
 
     #[test]
-    fn test_vulkan_d2p_pipeline_manifest_and_indirect_dispatch_smoke() {
+    fn test_vulkan_bf16_two_plane_pipeline_manifest_and_indirect_dispatch_smoke() {
         assert_eq!(std::mem::size_of::<VkDispatchIndirectCommand>(), 12);
         assert_eq!(VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT, 0x0000_0100);
         assert_eq!(VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT, 0x0000_0002);
@@ -127,7 +127,7 @@ mod tests {
         let cache = vk.pipeline_cache();
 
         // 1. Verify SG >= 16 5-shape Tier A SINT8 CoopMat selection and subgrid math (1:1 with
-        //    gpu_vulkan/gemm/gemm_d2p_bf16_sint8_coop.comp lines 82-86).
+        //    gpu_vulkan/gemm/gemm_bf16_two_plane_sint8_coop.comp lines 82-86).
         let mut caps_5 = vk.caps().clone();
         caps_5.device_type = VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU;
         caps_5.cooperative_matrix = true;
@@ -205,8 +205,8 @@ mod tests {
         )
         .expect("SG=16 profile");
         assert!(!p_sg16.can_use_tier_a_int8());
-        assert!(p_sg16.can_use_d2p_tier_a_sint8());
-        let (sh16, wm16, wn16) = p_sg16.d2p_coop_wg_subgrid().expect("SG=16 subgrid");
+        assert!(p_sg16.can_use_bf16_two_plane_tier_a_sint8());
+        let (sh16, wm16, wn16) = p_sg16.bf16_two_plane_coop_wg_subgrid().expect("SG=16 subgrid");
         assert_eq!((sh16.m, sh16.n, sh16.k), (8, 16, 32));
         // NSG = 128/16 = 8 -> WG_MSUB = 2, WG_NSUB = 4 -> 2*8=16, 4*16=64
         assert_eq!((wm16, wn16), (16, 64));
@@ -221,63 +221,63 @@ mod tests {
             },
         )
         .expect("SG=32 profile");
-        assert!(p_sg32.can_use_d2p_tier_a_sint8());
-        let (sh32, wm32, wn32) = p_sg32.d2p_coop_wg_subgrid().expect("SG=32 subgrid");
+        assert!(p_sg32.can_use_bf16_two_plane_tier_a_sint8());
+        let (sh32, wm32, wn32) = p_sg32.bf16_two_plane_coop_wg_subgrid().expect("SG=32 subgrid");
         assert_eq!((sh32.m, sh32.n, sh32.k), (16, 16, 32));
         assert_eq!((wm32, wn32), (32, 64));
 
-        // 2. Load ALL 24 D2P variants (21 non-coop + 3 coop) with exact bindings & PC bytes.
+        // 2. Load ALL 24 BF16 two-plane variants (21 non-coop + 3 coop) with exact bindings & PC bytes.
         let non_coop_variants: [(&str, u32, u32); 21] = [
-            ("activation_d2p_bf16_slice", 3, 16),
-            ("activation_d2p_bf16_norm_finalize", 3, 16),
-            ("gemv_bf16_int_peel_d2p_sdot_tier_b", 5, 24),
-            ("gemv_bf16_int_peel_d2p_sdot_tier_c", 5, 24),
-            ("gemv_bf16_int_peel_d2p_fused_tier_b", 9, 24),
-            ("gemv_bf16_int_peel_d2p_fused_tier_c", 9, 24),
-            ("gemv_bf16_int_peel_d2p_fused_moe_tier_b", 9, 32),
-            ("gemv_bf16_int_peel_d2p_fused_moe_tier_c", 9, 32),
-            ("bf16_int_peel_d2p_epilogue_csr_rne", 9, 24),
-            ("bf16_int_peel_d2p_cold_uvec2", 7, 16),
-            ("bf16_int_peel_d2p_cold_moe_uvec2", 7, 32),
-            ("embed_gather_d2p_bf16", 5, 16),
-            ("dequant_d2p_bf16_verify", 4, 16),
-            ("funnel_pass3_d2p_draft_tier_b", 4, 16),
-            ("funnel_pass3_d2p_draft_tier_c", 4, 16),
-            ("funnel_pass3_d2p_pass2a_max_lb", 4, 16),
-            ("funnel_pass3_d2p_pass2b_filter", 6, 16),
-            ("gemv_passthrough_native_d2p_tier_b", 3, 24),
-            ("gemv_passthrough_native_d2p_tier_c", 3, 24),
-            ("conv3d_nd_im2col_gather_d2p", 3, 32),
-            ("moe_strict_down_d2p_topk_combine", 5, 24),
+            ("activation_bf16_two_plane_slice", 3, 16),
+            ("activation_bf16_two_plane_norm_finalize", 3, 16),
+            ("gemv_bf16_two_plane_sdot_tier_b", 5, 24),
+            ("gemv_bf16_two_plane_sdot_tier_c", 5, 24),
+            ("gemv_bf16_two_plane_fused_tier_b", 9, 24),
+            ("gemv_bf16_two_plane_fused_tier_c", 9, 24),
+            ("gemv_bf16_two_plane_fused_moe_tier_b", 9, 32),
+            ("gemv_bf16_two_plane_fused_moe_tier_c", 9, 32),
+            ("bf16_two_plane_epilogue_csr_rne", 9, 24),
+            ("bf16_two_plane_cold_uvec2", 7, 16),
+            ("bf16_two_plane_cold_moe_uvec2", 7, 32),
+            ("embed_gather_bf16_two_plane", 5, 16),
+            ("dequant_bf16_two_plane_verify", 4, 16),
+            ("funnel_pass3_bf16_two_plane_draft_tier_b", 4, 16),
+            ("funnel_pass3_bf16_two_plane_draft_tier_c", 4, 16),
+            ("funnel_pass3_bf16_two_plane_pass2a_max_lb", 4, 16),
+            ("funnel_pass3_bf16_two_plane_pass2b_filter", 6, 16),
+            ("gemv_passthrough_native_bf16_two_plane_tier_b", 3, 24),
+            ("gemv_passthrough_native_bf16_two_plane_tier_c", 3, 24),
+            ("conv3d_nd_im2col_gather_bf16_two_plane", 3, 32),
+            ("moe_strict_down_bf16_two_plane_topk_combine", 5, 24),
         ];
         let mut loaded_count = 0usize;
         for (ep, bindings, pc_bytes) in non_coop_variants {
             let pipe = cache
                 .load_entrypoint_pipeline(ep, bindings, pc_bytes, true)
-                .unwrap_or_else(|e| panic!("failed to load d2p pipeline '{}': {}", ep, e));
+                .unwrap_or_else(|e| panic!("failed to load bf16_two_plane pipeline '{}': {}", ep, e));
             assert_eq!(pipe.storage_binding_count, bindings);
             assert_eq!(pipe.push_constant_bytes, pc_bytes);
             loaded_count += 1;
         }
 
-        if prof.can_use_d2p_tier_a_sint8() {
+        if prof.can_use_bf16_two_plane_tier_a_sint8() {
             let (sh, wg_mrows, wg_ncols) = prof
-                .d2p_coop_wg_subgrid()
-                .expect("d2p_coop_wg_subgrid must be Some when can_use_d2p_tier_a_sint8()");
+                .bf16_two_plane_coop_wg_subgrid()
+                .expect("bf16_two_plane_coop_wg_subgrid must be Some when can_use_bf16_two_plane_tier_a_sint8()");
             assert!(wg_mrows >= sh.m && wg_ncols >= sh.n);
             let mut spec = VulkanSpecConstants::from_profile(prof);
             spec.cm_m = sh.m;
             spec.cm_n = sh.n;
             spec.cm_k = sh.k;
             let coop_variants: [(&str, u32, u32); 3] = [
-                ("gemm_bf16_int_peel_dense_d2p_coop", 10, 24),
-                ("funnel_pass3_d2p_draft_coop", 4, 16),
-                ("gemv_passthrough_native_d2p_coop", 3, 24),
+                ("gemm_bf16_two_plane_dense_coop", 10, 24),
+                ("funnel_pass3_bf16_two_plane_draft_coop", 4, 16),
+                ("gemv_passthrough_native_bf16_two_plane_coop", 3, 24),
             ];
             for (ep, bindings, pc_bytes) in coop_variants {
                 let pipe = cache
                     .load_entrypoint_pipeline_ex(ep, "full", bindings, pc_bytes, Some(spec))
-                    .unwrap_or_else(|e| panic!("failed to load d2p coop '{}': {}", ep, e));
+                    .unwrap_or_else(|e| panic!("failed to load bf16_two_plane coop '{}': {}", ep, e));
                 assert_eq!(pipe.storage_binding_count, bindings);
                 assert_eq!(pipe.push_constant_bytes, pc_bytes);
                 loaded_count += 1;
@@ -287,22 +287,22 @@ mod tests {
             assert_eq!(loaded_count, 21);
         }
 
-        // 3. Execute 0-WG and 1-WG indirect dispatches on live RADV via bf16_int_peel_d2p_cold_uvec2.
+        // 3. Execute 0-WG and 1-WG indirect dispatches on live RADV via bf16_two_plane_cold_uvec2.
         let cold_pipe: Arc<CachedComputePipeline> = cache
-            .load_entrypoint_pipeline("bf16_int_peel_d2p_cold_uvec2", 7, 16, true)
-            .expect("load bf16_int_peel_d2p_cold_uvec2");
-        let dummy = vk.create_rw_zero_buf("d2p_smoke_dummy", 16).expect("dummy");
+            .load_entrypoint_pipeline("bf16_two_plane_cold_uvec2", 7, 16, true)
+            .expect("load bf16_two_plane_cold_uvec2");
+        let dummy = vk.create_rw_zero_buf("bf16_two_plane_smoke_dummy", 16).expect("dummy");
         let pairs = vk
-            .create_ro_bytes_padded("d2p_smoke_pairs", bytemuck::cast_slice(&[0u32, 0, 0, 0]))
+            .create_ro_bytes_padded("bf16_two_plane_smoke_pairs", bytemuck::cast_slice(&[0u32, 0, 0, 0]))
             .expect("pairs");
         let out_buf = vk
-            .create_indirect_rw_words("d2p_smoke_out", &[0xDEAD_BEEFu32, 0, 0, 0])
+            .create_indirect_rw_words("bf16_two_plane_smoke_out", &[0xDEAD_BEEFu32, 0, 0, 0])
             .expect("out_buf");
         let ind_zero = vk
-            .create_indirect_rw_words("d2p_smoke_ind0", &[0u32, 1, 1, 0])
+            .create_indirect_rw_words("bf16_two_plane_smoke_ind0", &[0u32, 1, 1, 0])
             .expect("ind_zero");
         let ind_one = vk
-            .create_indirect_rw_words("d2p_smoke_ind1", &[1u32, 1, 1, 0])
+            .create_indirect_rw_words("bf16_two_plane_smoke_ind1", &[1u32, 1, 1, 0])
             .expect("ind_one");
 
         let pc_words = [1u32, 0u32, 0u32, 0u32]; // M=1, K=0, tok_offset=0, pad=0
@@ -336,7 +336,7 @@ mod tests {
         assert_eq!(out_read[0], 0xDEAD_BEEFu32, "0-WG indirect must not mutate out_buf");
 
         // Now run 1-WG indirect dispatch -> cmd_barrier_compute_to_indirect -> chained 0-WG dispatch
-        // (verifying d2p_cold_uvec2 writes BF16 +0.0 into low 16 bits and self-resets [0, 1, 1, 0]).
+        // (verifying bf16_two_plane_cold_uvec2 writes BF16 +0.0 into low 16 bits and self-resets [0, 1, 1, 0]).
         let bindings_one = [
             (dummy.raw_buffer(), 0, dummy.padded_bytes() as u64),
             (dummy.raw_buffer(), 0, dummy.padded_bytes() as u64),

@@ -63,22 +63,22 @@ layout(push_constant) uniform PushConstants {
     uint out_row_stride;
     uint row_sc_dtype;
     uint has_row_sc;
-} pc;
+} push_consts;
 
 void main() {
     uint gid = gl_WorkGroupID.x * LSI4_VK_SPEC_LOCAL_SIZE_X + gl_LocalInvocationID.x;
-    uint total_elems = pc.N * pc.M;
-    uint out_dtype = (pc.dtypes_packed >> 8u) & 0xFFu;
-    uint bias_dtype = (pc.dtypes_packed >> 16u) & 0xFFu;
-    uint out_odd = (pc.dtypes_packed >> 24u) & 1u;
-    bool acc_mode = (pc.call_flags & LSI4_MC_CALL_ACCUMULATE) != 0u;
-    uint eff_stride = (pc.out_row_stride >= out_odd + pc.M) ? pc.out_row_stride : (out_odd + pc.M);
+    uint total_elems = push_consts.N * push_consts.M;
+    uint out_dtype = (push_consts.dtypes_packed >> 8u) & 0xFFu;
+    uint bias_dtype = (push_consts.dtypes_packed >> 16u) & 0xFFu;
+    uint out_odd = (push_consts.dtypes_packed >> 24u) & 1u;
+    bool acc_mode = (push_consts.call_flags & LSI4_MC_CALL_ACCUMULATE) != 0u;
+    uint eff_stride = (push_consts.out_row_stride >= out_odd + push_consts.M) ? push_consts.out_row_stride : (out_odd + push_consts.M);
 
-    uint k_chunks = pc.split_k & 0xFFFFu;
-    uint num_fams = (pc.split_k >> 16u) & 0xFFu;
+    uint k_chunks = push_consts.split_k & 0xFFFFu;
+    uint num_fams = (push_consts.split_k >> 16u) & 0xFFu;
     if (num_fams == 0u) num_fams = 1u;
 #if LSI4_VK_SPLITK_MODE == 1
-    uint i64_fam_mask = pc.split_k >> 24u;
+    uint i64_fam_mask = push_consts.split_k >> 24u;
 #endif
     uint total_iters = k_chunks * num_fams;
 
@@ -94,20 +94,20 @@ void main() {
         uint elem_idx = base_elem + pk;
         uint rm = 0u;
         uint tok_n = 0u;
-        if (pc.N <= 1u) {
+        if (push_consts.N <= 1u) {
             rm = elem_idx;
         } else {
-            tok_n = divmod_u32_pure_int(elem_idx, pc.M, rm);
+            tok_n = divmod_u32_pure_int(elem_idx, push_consts.M, rm);
         }
         uint dst_idx = tok_n * eff_stride + out_odd + rm;
 
-        bool has_rsc = (pc.has_row_sc != 0u);
-        uint rsc_bits = has_rsc ? LSI4_LOAD_SCALE_F32_BITS(row_sc_buf.data, rm, pc.row_sc_dtype) : 0x3F800000u;
+        bool has_rsc = (push_consts.has_row_sc != 0u);
+        uint rsc_bits = has_rsc ? LSI4_LOAD_SCALE_F32_BITS(row_sc_buf.data, rm, push_consts.row_sc_dtype) : 0x3F800000u;
         Lsi4U64 comb_sig56;
         int comb_exp;
         uint neg_scale, is_zero_sc, nf_sc_bits;
         combine_post_sig32_and_row_sc_int(
-            pc.ps_sig32, pc.ps_exp_flags, has_rsc, rsc_bits,
+            push_consts.ps_sig32, push_consts.ps_exp_flags, has_rsc, rsc_bits,
             comb_sig56, comb_exp, neg_scale, is_zero_sc, nf_sc_bits);
 
         uint sum_nonfin = 0u;
@@ -269,19 +269,19 @@ layout(push_constant) uniform PushConstants {
     uint bias_dtype;
     uint out_dtype;
     uint c_is_row_major; // bit0: c_row_major, bit1: c_is_i32
-} pc;
+} push_consts;
 
 void main() {
     uint gid = gl_WorkGroupID.x * LSI4_VK_SPEC_LOCAL_SIZE_X + gl_LocalInvocationID.x;
-    uint total = pc.M * pc.N;
-    bool c_row_maj = (pc.c_is_row_major & 1u) != 0u;
-    bool c_is_i32 = (pc.c_is_row_major & 2u) != 0u;
+    uint total = push_consts.M * push_consts.N;
+    bool c_row_maj = (push_consts.c_is_row_major & 1u) != 0u;
+    bool c_is_i32 = (push_consts.c_is_row_major & 2u) != 0u;
 
     uint ps_sig = 0u, ps_flags = 0u, ps_nf = 0u;
     int ps_exp = 0;
-    decompose_f32_bits_to_post_scale_int(pc.post_scale_f32_bits, ps_sig, ps_exp, ps_flags, ps_nf);
+    decompose_f32_bits_to_post_scale_int(push_consts.post_scale_f32_bits, ps_sig, ps_exp, ps_flags, ps_nf);
 
-    bool is_f32_out = (pc.out_dtype == LSI4_GPU_DTYPE_F32);
+    bool is_f32_out = (push_consts.out_dtype == LSI4_GPU_DTYPE_F32);
     uint base_elem = is_f32_out ? gid : (gid * 2u);
     if (base_elem >= total) {
         return;
@@ -293,12 +293,12 @@ void main() {
         uint idx = base_elem + pk;
         uint row_m = 0u;
         uint col_n = 0u;
-        if (pc.N <= 1u) {
+        if (push_consts.N <= 1u) {
             row_m = idx;
         } else {
-            col_n = divmod_u32_pure_int(idx, pc.M, row_m);
+            col_n = divmod_u32_pure_int(idx, push_consts.M, row_m);
         }
-        uint src_idx = c_row_maj ? idx : (row_m * pc.N + col_n);
+        uint src_idx = c_row_maj ? idx : (row_m * push_consts.N + col_n);
         StickyAccI64 val = sticky_acc_i64_zero();
         uint nonfin_bits = 0u;
         if (c_is_i32) {
@@ -315,12 +315,12 @@ void main() {
             uint lhs = (nonfin_bits != 0u)
                 ? nonfin_bits
                 : (lsi4_i64_is_zero(val.acc) ? 0u : (lsi4_i64_is_neg(val.acc) ? 0xBF800000u : 0x3F800000u));
-            nonfin_bits = ieee_nonfin_mul_bits_int(lhs, pc.post_scale_f32_bits);
+            nonfin_bits = ieee_nonfin_mul_bits_int(lhs, push_consts.post_scale_f32_bits);
         } else {
             val = apply_int_post_scale_sticky_i64(val, ps_sig, ps_exp, ps_flags);
         }
-        if (pc.bias_dtype != 0u) {
-            uint bb = LSI4_LOAD_ACT_F32_BITS(bias_buf.data, row_m, pc.bias_dtype);
+        if (push_consts.bias_dtype != 0u) {
+            uint bb = LSI4_LOAD_ACT_F32_BITS(bias_buf.data, row_m, push_consts.bias_dtype);
             if (nonfin_bits != 0u || (bb & 0x7FFFFFFFu) >= 0x7F800000u) {
                 uint lhs = (nonfin_bits != 0u)
                     ? nonfin_bits
@@ -330,7 +330,7 @@ void main() {
                 val = sticky_acc_i64_merge(val, unpack_ieee_f32_bits_to_sticky_i64(bb));
             }
         }
-        uint encoded = encode_sticky_i64_or_nonfin_to_dtype_int(val, nonfin_bits, pc.out_dtype);
+        uint encoded = encode_sticky_i64_or_nonfin_to_dtype_int(val, nonfin_bits, push_consts.out_dtype);
         if (pk == 0u) h0 = encoded; else h1 = encoded;
     }
 

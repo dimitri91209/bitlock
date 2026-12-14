@@ -286,7 +286,7 @@ impl<T: Copy> HipBuffer<T> {
 
     /// Allocate a `Vec<T>` of `self.len()` elements and download the entire buffer from GPU VRAM.
     ///
-    /// Used by: `HipBackend::{dequant_bf16, dequant_f32, gemm_baost4_f32}` and tests.
+    /// Used by: `HipBackend::{dequant_bf16, dequant_f32, gemm_octave_2of4_clz_f32}` and tests.
     /// Calls: `Self::download`.
     pub fn download_vec(&self) -> Result<(Vec<T>, f64), String>
     where
@@ -478,7 +478,7 @@ impl Drop for HipMappedHostBuffer {
 ///
 /// Exactness: Stores 8 packed `E2M1` nibbles per `u32` word (`w_nvfp4_u32`), 4 packed unsigned
 /// `UE4M3` block scales per `u32` word (`w_scale_e4m3_pk`), and the exact IEEE-754 `f32` tensor
-/// scale `tensor_scale_s2`.
+/// scale `tensor_scale_secondary`.
 ///
 /// Used by: `HipBackend::upload_nvfp4_weights`, `HipBackend::launch_nvfp4_inreg_gemm_f32`,
 /// `HipBackend::bench_nvfp4_inreg_gemm_f32_ws`, `HipBackend::launch_nvfp4_inreg_gemv_f32`,
@@ -487,7 +487,7 @@ impl Drop for HipMappedHostBuffer {
 pub struct HipNvfp4Weights {
     pub w_nvfp4_u32: HipBuffer<u32>,
     pub w_scale_e4m3_pk: HipBuffer<u32>,
-    pub tensor_scale_s2: f32,
+    pub tensor_scale_secondary: f32,
     pub m: u32,
     pub k: u32,
     pub vram_bytes: usize,
@@ -516,26 +516,26 @@ impl GpuWeightHandle for HipNvfp4Weights {
 /// Persistent GPU VRAM weight buffers for Two-Plane `ExactFunnel` Plane-A (`8.50` bits/weight)
 /// `GEMM` and `GEMV`.
 ///
-/// Exactness: Stores 4 signed 8-bit top-mantissa integer weights per `u32` word (`w_qhi8_u32`) and
-/// 4 shared 16-element biased exponents per `u32` word (`w_emax_pk`).
+/// Exactness: Stores 4 signed 8-bit top-mantissa integer weights per `u32` word (`plane_a_i8_packed`) and
+/// 4 shared 16-element biased exponents per `u32` word (`plane_a_exp_max_packed`).
 ///
-/// Used by: `HipBackend::upload_tcas_plane_a_weights`, `HipBackend::launch_tcas_plane_a_gemm_f32`,
-/// `HipBackend::bench_tcas_plane_a_gemm_f32_ws`, `HipBackend::launch_tcas_funnel_gemv_f32`,
-/// `HipBackend::bench_tcas_funnel_gemv_f32_ws`, and `GpuVerifyBackend`.
+/// Used by: `HipBackend::upload_funnel_plane_a_weights`, `HipBackend::launch_funnel_plane_a_gemm_f32`,
+/// `HipBackend::bench_funnel_plane_a_gemm_f32_ws`, `HipBackend::launch_funnel_gemv_f32`,
+/// `HipBackend::bench_funnel_gemv_f32_ws`, and `GpuVerifyBackend`.
 /// Calls: `HipBuffer::drop` on release.
-pub struct HipTcasPlaneAWeights {
-    pub w_qhi8_u32: HipBuffer<u32>,
-    pub w_emax_pk: HipBuffer<u32>,
+pub struct HipFunnelPlaneAWeights {
+    pub plane_a_i8_packed: HipBuffer<u32>,
+    pub plane_a_exp_max_packed: HipBuffer<u32>,
     pub m: u32,
     pub k: u32,
     pub vram_bytes: usize,
     pub h2d_ms: f64,
 }
 
-impl GpuWeightHandle for HipTcasPlaneAWeights {
+impl GpuWeightHandle for HipFunnelPlaneAWeights {
     /// Return the total GPU VRAM footprint in bytes occupied by `self`.
     ///
-    /// Used by: `GpuVerifyBackend::bench_tcas_plane_a_pair` and verification telemetry.
+    /// Used by: `GpuVerifyBackend::bench_funnel_plane_a_pair` and verification telemetry.
     /// Calls: None (field accessor).
     #[inline]
     fn vram_bytes(&self) -> usize {
@@ -543,7 +543,7 @@ impl GpuWeightHandle for HipTcasPlaneAWeights {
     }
     /// Return the cumulative host-to-device (`H2D`) upload latency in milliseconds for `self`.
     ///
-    /// Used by: `GpuVerifyBackend::bench_tcas_plane_a_pair` and verification telemetry.
+    /// Used by: `GpuVerifyBackend::bench_funnel_plane_a_pair` and verification telemetry.
     /// Calls: None (field accessor).
     #[inline]
     fn h2d_ms(&self) -> f64 {
@@ -557,13 +557,13 @@ impl GpuWeightHandle for HipTcasPlaneAWeights {
 /// Exactness: Retains all 9 dense and sparse planes so interior `BF16` weights reconstruct with
 /// zero bit loss before dot-product accumulation.
 ///
-/// Used by: `HipBackend::upload_tcas_full_bf16_weights`, `HipBackend::launch_tcas_full_bf16_gemm_f32`,
-/// `HipBackend::bench_tcas_full_bf16_gemm_f32_ws`, and `GpuVerifyBackend`.
+/// Used by: `HipBackend::upload_full_bf16_weights`, `HipBackend::launch_full_bf16_gemm_f32`,
+/// `HipBackend::bench_full_bf16_gemm_f32_ws`, and `GpuVerifyBackend`.
 /// Calls: `HipBuffer::drop` on release.
-pub struct HipTcasFullBf16Weights {
-    pub w_qhi8_u32: HipBuffer<u32>,
+pub struct HipFullBf16Weights {
+    pub plane_a_i8_packed: HipBuffer<u32>,
     pub w_ulo4_u32: HipBuffer<u32>,
-    pub w_emax_pk: HipBuffer<u32>,
+    pub plane_a_exp_max_packed: HipBuffer<u32>,
     pub row_tail_offsets: HipBuffer<u32>,
     pub tail_k_indices: HipBuffer<u32>,
     pub tail_sm8_meta: HipBuffer<u32>,
@@ -576,10 +576,10 @@ pub struct HipTcasFullBf16Weights {
     pub h2d_ms: f64,
 }
 
-impl GpuWeightHandle for HipTcasFullBf16Weights {
+impl GpuWeightHandle for HipFullBf16Weights {
     /// Return the total GPU VRAM footprint in bytes occupied by `self`.
     ///
-    /// Used by: `GpuVerifyBackend::bench_tcas_full_bf16` and verification telemetry.
+    /// Used by: `GpuVerifyBackend::bench_full_bf16` and verification telemetry.
     /// Calls: None (field accessor).
     #[inline]
     fn vram_bytes(&self) -> usize {
@@ -587,7 +587,7 @@ impl GpuWeightHandle for HipTcasFullBf16Weights {
     }
     /// Return the cumulative host-to-device (`H2D`) upload latency in milliseconds for `self`.
     ///
-    /// Used by: `GpuVerifyBackend::bench_tcas_full_bf16` and verification telemetry.
+    /// Used by: `GpuVerifyBackend::bench_full_bf16` and verification telemetry.
     /// Calls: None (field accessor).
     #[inline]
     fn h2d_ms(&self) -> f64 {

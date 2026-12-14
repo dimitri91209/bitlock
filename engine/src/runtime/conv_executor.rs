@@ -125,21 +125,21 @@ impl VulkanConvScratch {
         Ok(())
     }
 
-    fn ensure_group_ids(&mut self, vk: &VulkanBackend, g: u32, bs: u32) -> Result<(), String> {
-        if let Some((cg, cbs, _)) = self.g_ids_buf {
-            if cg == g && cbs == bs {
+    fn ensure_group_ids(&mut self, vk: &VulkanBackend, groups: u32, batch_spatial_rows: u32) -> Result<(), String> {
+        if let Some((cached_groups, cached_batch_spatial, _)) = self.g_ids_buf {
+            if cached_groups == groups && cached_batch_spatial == batch_spatial_rows {
                 return Ok(());
             }
         }
-        let total = (g as usize) * (bs as usize);
+        let total = (groups as usize) * (batch_spatial_rows as usize);
         let mut ids = Vec::with_capacity(total);
-        for grp in 0..g {
-            for _ in 0..bs {
+        for grp in 0..groups {
+            for _ in 0..batch_spatial_rows {
                 ids.push(grp as i32);
             }
         }
         let buf = vk.create_host_visible_ro_bytes_padded("vk_conv_gids", bytemuck::cast_slice(&ids))?;
-        self.g_ids_buf = Some((g, bs, buf));
+        self.g_ids_buf = Some((groups, batch_spatial_rows, buf));
         Ok(())
     }
 
@@ -227,21 +227,21 @@ impl Lsi4ConvPlan {
         let col_bytes =
             (((g as usize) * (bs as usize) * (st.k_patch as usize) * act_eb) + 3) & !3;
         let nhwc_bytes = (((bs as usize) * (st.out_channels as usize) * out_eb) + 3) & !3;
-        let is_bf16_d2p = act_d == LSI4_DTYPE_BF16;
-        let use_grouped = !is_bf16_d2p && g > 1 && vk_gp_opt.is_some();
+        let is_bf16_two_plane = act_d == LSI4_DTYPE_BF16;
+        let use_grouped = !is_bf16_two_plane && g > 1 && vk_gp_opt.is_some();
 
         let mut sc = vk_state.scratch.lock().unwrap();
         sc.ensure_col_and_nhwc(vk, col_bytes.max(16), nhwc_bytes.max(16))?;
         let col_buf_bind = VulkanBackend::buf_binding(sc.col_buf.as_ref().unwrap());
         let nhwc_buf_bind = VulkanBackend::buf_binding(sc.nhwc_buf.as_ref().unwrap());
 
-        if is_bf16_d2p {
-            let nd_words = VulkanBackend::build_conv3d_d2p_nd_desc_words(&conv_params);
+        if is_bf16_two_plane {
+            let nd_words = VulkanBackend::build_conv3d_bf16_two_plane_nd_desc_words(&conv_params);
             let nd_desc_bind = sc.ensure_nd_desc(vk, &nd_words)?;
             let n_patches = g
                 .checked_mul(bs)
                 .ok_or_else(|| "record_vulkan_into_graph: g * bs overflow".to_string())?;
-            vk.record_conv_nd_im2col_gather_d2p(
+            vk.record_conv_nd_im2col_gather_bf16_two_plane(
                 graph,
                 b_x,
                 nd_desc_bind,
@@ -295,13 +295,13 @@ impl Lsi4ConvPlan {
                 .min_storage_buffer_offset_alignment
                 .max(VULKAN_BUFFER_ALIGN) as usize;
             let b_cnt = conv_params.batch_size as usize;
-            let s_out = conv_params.s_out as usize;
+            let s_out = conv_params.spatial_out_elems as usize;
             let slice_bytes = s_out * (st.k_patch as usize) * act_eb;
             let col_slice_aligned = (col_group_bytes % align) == 0;
             let mut regions = Vec::with_capacity(bs.max(conv_params.batch_size) as usize);
 
             for grp in 0..(g as usize) {
-                let b_col_g = if is_bf16_d2p && b_cnt > 1 {
+                let b_col_g = if is_bf16_two_plane && b_cnt > 1 {
                     // `conv_nd_im2col_gather.comp` writes `col_buf` in `[B, G, S_out, K_patch]` order,
                     // so gather all `B` slices for group `grp` into contiguous `[bs, k_patch]`.
                     graph.cmd_barrier_compute_to_transfer();
@@ -566,9 +566,9 @@ pub(super) fn derive_runtime_conv_params(
 
     let conv_params = Lsi4Conv3dParams {
         batch_size,
-        g: st.groups,
-        c_in_g: st.c_in_g,
-        m_g: st.m_g,
+        groups: st.groups,
+        in_channels_per_group: st.c_in_g,
+        out_channels_per_group: st.m_g,
         d_in,
         h_in,
         w_in,
@@ -587,7 +587,7 @@ pub(super) fn derive_runtime_conv_params(
         d_out,
         h_out,
         w_out,
-        s_out,
+        spatial_out_elems: s_out,
         k_patch: st.k_patch,
         in_hw,
         in_dhw,
@@ -603,10 +603,10 @@ pub(super) fn derive_runtime_conv_params(
         flags: st.flags,
     };
     let transpose_params = Lsi4ConvTransposeParams {
-        b: batch_size,
-        g: st.groups,
-        s_out,
-        m_g: st.m_g,
+        batch_size,
+        groups: st.groups,
+        spatial_out_elems: s_out,
+        out_channels_per_group: st.m_g,
     };
     Ok((st, conv_params, transpose_params, bs))
 }
@@ -622,20 +622,20 @@ fn run_host_conv3d_im2col_bytes(
     elem_bytes: usize,
     p: &Lsi4Conv3dParams,
 ) {
-    let bs_total = (p.batch_size as usize) * (p.s_out as usize);
-    let c_in_total = (p.g as usize) * (p.c_in_g as usize);
+    let bs_total = (p.batch_size as usize) * (p.spatial_out_elems as usize);
+    let c_in_total = (p.groups as usize) * (p.in_channels_per_group as usize);
     let in_hw = p.in_hw as usize;
     let in_dhw = p.in_dhw as usize;
     let out_hw = p.out_hw as usize;
     let w_out = p.w_out as usize;
-    let s_out = p.s_out as usize;
+    let s_out = p.spatial_out_elems as usize;
     let k_dhw = p.k_dhw as usize;
     let k_hw = p.k_hw as usize;
     let k_w = p.k_w as usize;
     let k_patch = p.k_patch as usize;
 
     col_bytes.fill(0);
-    for g_idx in 0..(p.g as usize) {
+    for g_idx in 0..(p.groups as usize) {
         for bs in 0..bs_total {
             let b_idx = bs / s_out;
             let s_rem = bs % s_out;
@@ -666,7 +666,7 @@ fn run_host_conv3d_im2col_bytes(
                     .wrapping_sub(p.pad_w);
 
                 if id < p.d_in && ih < p.h_in && iw < p.w_in {
-                    let c_in_idx = g_idx * (p.c_in_g as usize) + icg;
+                    let c_in_idx = g_idx * (p.in_channels_per_group as usize) + icg;
                     let x_spatial =
                         (id as usize) * in_hw + (ih as usize) * (p.w_in as usize) + (iw as usize);
                     let x_idx = (b_idx * c_in_total + c_in_idx) * in_dhw + x_spatial;
@@ -691,10 +691,10 @@ fn run_host_conv_nhwc_to_nchw_bytes(
     elem_bytes: usize,
     p: &Lsi4ConvTransposeParams,
 ) {
-    let b = p.b as usize;
-    let g = p.g as usize;
-    let s_out = p.s_out as usize;
-    let m_g = p.m_g as usize;
+    let b = p.batch_size as usize;
+    let g = p.groups as usize;
+    let s_out = p.spatial_out_elems as usize;
+    let m_g = p.out_channels_per_group as usize;
     let c_out_total = g * m_g;
     for g_idx in 0..g {
         for b_idx in 0..b {

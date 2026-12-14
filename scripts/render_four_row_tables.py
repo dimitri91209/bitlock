@@ -44,12 +44,12 @@ def _fmt_bytes(n: int | None) -> str:
     return f"{centi_mb // 100}.{centi_mb % 100:02d} MB"
 
 
-def _fmt_size_ratio_and_saved(orig_b: int | None, q_b: int | None) -> str:
+def _fmt_size_ratio_and_saved(orig_bytes: int | None, quantized_bytes: int | None) -> str:
     """Format `R.RRRx (-SS.SS%)` from exact integer byte counts without float division drift."""
-    if not orig_b or not q_b or orig_b <= 0 or q_b <= 0:
+    if not orig_bytes or not quantized_bytes or orig_bytes <= 0 or quantized_bytes <= 0:
         return "—"
-    ob = int(orig_b)
-    qb = int(q_b)
+    ob = int(orig_bytes)
+    qb = int(quantized_bytes)
     if ob == qb:
         return "1.000x"
     milli_ratio = (ob * 2000 + qb) // (2 * qb)
@@ -148,7 +148,7 @@ def render(
 
         first_vk = next((c for c in vk_cases if c.get("rows")), vk_cases[0] if vk_cases else None)
         first_hip = next((c for c in hip_cases if c.get("rows")), hip_cases[0] if hip_cases else None)
-        orig_b = (
+        orig_bytes = (
             (first_vk or {}).get("original_bytes")
             or (first_hip or {}).get("original_bytes")
             or (hf or {}).get("disk_bytes")
@@ -191,7 +191,7 @@ def render(
             )
         else:
             out.append(
-                f"| 1. HF + PyTorch ROCm (Native, No Quantization) | — | {_fmt_bytes(orig_b)} | — | 1.000x | "
+                f"| 1. HF + PyTorch ROCm (Native, No Quantization) | — | {_fmt_bytes(orig_bytes)} | — | 1.000x | "
                 "N/A (not run) | N/A (not run) | N/A (not run) | N/A (not run) | — | — |"
             )
 
@@ -201,7 +201,7 @@ def render(
             t2 = hip_nat.get("ttft") or {}
             div2 = ((first_hip or {}).get("divergence_vs_hf_reference") or {}).get("engine_native")
             out.append(
-                f"| 2. BitLock Engine + ROCm (Unquantized, 0 Python) | — | {_fmt_bytes(orig_b)} | "
+                f"| 2. BitLock Engine + ROCm (Unquantized, 0 Python) | — | {_fmt_bytes(orig_bytes)} | "
                 f"{_fmt_bytes((hip_nat.get('info') or {}).get('weight_vram_bytes'))} | 1.000x | "
                 f"{_fmt_stat(t2.get('ttft_ms'))} | {_fmt_scalar(t2.get('prefill_tok_s_median'), digits=2)} | "
                 f"{_fmt_stat(hip_nat.get('decode_eager'), missing='—')} | "
@@ -209,7 +209,7 @@ def render(
             )
         else:
             out.append(
-                f"| 2. BitLock Engine + ROCm (Unquantized, 0 Python) | — | {_fmt_bytes(orig_b)} | — | 1.000x | "
+                f"| 2. BitLock Engine + ROCm (Unquantized, 0 Python) | — | {_fmt_bytes(orig_bytes)} | — | 1.000x | "
                 "N/A (not run) | N/A (not run) | N/A (not run) | N/A (not run) | — | — |"
             )
 
@@ -217,8 +217,8 @@ def render(
         if pt_cases:
             for pc in pt_cases:
                 plabel = _case_label(pc.get("flags") or [])
-                pq_b = pc.get("quantized_bytes")
-                pvram = pc.get("weight_vram_bytes_bitlock") or pq_b
+                pytorch_quant_bytes = pc.get("quantized_bytes")
+                pvram = pc.get("weight_vram_bytes_bitlock") or pytorch_quant_bytes
                 p_flips = int(pc.get("free_running_divergences", 0)) + int(pc.get("graph_free_running_divergences", 0))
                 p_ties = len(pc.get("tie_break_notes") or [])
                 p_lossless = (
@@ -227,8 +227,8 @@ def render(
                     else ("outcome-exact" if pc.get("outcome_lossless_match") else "FAIL")
                 )
                 out.append(
-                    f"| 3. BitLock + PyTorch ROCm (Quantized, PyTorch) | `{plabel}` | {_fmt_bytes(pq_b)} | "
-                    f"{_fmt_bytes(pvram)} | {_fmt_size_ratio_and_saved(orig_b, pq_b)} | "
+                    f"| 3. BitLock + PyTorch ROCm (Quantized, PyTorch) | `{plabel}` | {_fmt_bytes(pytorch_quant_bytes)} | "
+                    f"{_fmt_bytes(pvram)} | {_fmt_size_ratio_and_saved(orig_bytes, pytorch_quant_bytes)} | "
                     f"{_fmt_scalar(pc.get('ttft_ms'), digits=2)} | {_fmt_scalar(pc.get('prefill_tok_s'), digits=2)} | "
                     f"{_fmt_scalar(pc.get('decode_tok_s'), digits=2, missing='—')} | "
                     f"{_fmt_scalar(pc.get('graphed_decode_tok_s'), digits=2, missing='—')} | "
@@ -253,7 +253,7 @@ def render(
                 r = c["rows"].get("engine_bitlock")
                 if r is None:
                     continue
-                q_b = c.get("quantized_bytes")
+                quantized_bytes = c.get("quantized_bytes")
                 t4 = r.get("ttft") or {}
                 div_hf = (c.get("divergence_vs_hf_reference") or {}).get("engine_bitlock")
                 div_cell = _fmt_div(div_hf if div_hf is not None else c.get("divergence_vs_engine_native"))
@@ -266,9 +266,9 @@ def render(
                 if fails:
                     lossless += f" ({len(fails)} failed check(s))"
                 out.append(
-                    f"| **4. Pure BitLock Engine (Quantized, Vulkan 1.3+)** | `{label}` | {_fmt_bytes(q_b)} | "
+                    f"| **4. Pure BitLock Engine (Quantized, Vulkan 1.3+)** | `{label}` | {_fmt_bytes(quantized_bytes)} | "
                     f"{_fmt_bytes((r.get('info') or {}).get('weight_vram_bytes'))} | "
-                    f"{_fmt_size_ratio_and_saved(orig_b, q_b)} | {_fmt_stat(t4.get('ttft_ms'))} | "
+                    f"{_fmt_size_ratio_and_saved(orig_bytes, quantized_bytes)} | {_fmt_stat(t4.get('ttft_ms'))} | "
                     f"{_fmt_scalar(t4.get('prefill_tok_s_median'), digits=2)} | "
                     f"{_fmt_stat(r.get('decode_eager'), missing='—')} | "
                     f"{_fmt_stat(r.get('decode_graph'), missing='—')} | {div_cell} | {lossless} |"
@@ -285,7 +285,7 @@ def render(
                 tvn = vk_nat.get("ttft") or {}
                 div_vn = ((first_vk or {}).get("divergence_vs_hf_reference") or {}).get("engine_native")
                 out.append(
-                    f"| *(Ablation)* Vulkan Engine (Unquantized, 0 OpTypeFloat) | — | {_fmt_bytes(orig_b)} | "
+                    f"| *(Ablation)* Vulkan Engine (Unquantized, 0 OpTypeFloat) | — | {_fmt_bytes(orig_bytes)} | "
                     f"{_fmt_bytes((vk_nat.get('info') or {}).get('weight_vram_bytes'))} | 1.000x | "
                     f"{_fmt_stat(tvn.get('ttft_ms'))} | {_fmt_scalar(tvn.get('prefill_tok_s_median'), digits=2)} | "
                     f"{_fmt_stat(vk_nat.get('decode_eager'), missing='—')} | "
@@ -296,15 +296,15 @@ def render(
                 if r_ns is None:
                     continue
                 label = _case_label(c.get("flags") or [])
-                q_b = c.get("quantized_bytes")
+                quantized_bytes = c.get("quantized_bytes")
                 tns = r_ns.get("ttft") or {}
                 div_ns = (c.get("divergence_vs_hf_reference") or {}).get("engine_bitlock_no_spec") or c.get(
                     "no_spec_divergence_vs_engine_native"
                 )
                 out.append(
-                    f"| *(Ablation)* Vulkan Engine (Quantized, LSI4_SELF_SPEC=0) | `{label}` | {_fmt_bytes(q_b)} | "
+                    f"| *(Ablation)* Vulkan Engine (Quantized, LSI4_SELF_SPEC=0) | `{label}` | {_fmt_bytes(quantized_bytes)} | "
                     f"{_fmt_bytes((r_ns.get('info') or {}).get('weight_vram_bytes'))} | "
-                    f"{_fmt_size_ratio_and_saved(orig_b, q_b)} | {_fmt_stat(tns.get('ttft_ms'))} | "
+                    f"{_fmt_size_ratio_and_saved(orig_bytes, quantized_bytes)} | {_fmt_stat(tns.get('ttft_ms'))} | "
                     f"{_fmt_scalar(tns.get('prefill_tok_s_median'), digits=2)} | "
                     f"{_fmt_stat(r_ns.get('decode_eager'), missing='—')} | "
                     f"{_fmt_stat(r_ns.get('decode_graph'), missing='—')} | {_fmt_div(div_ns)} | — |"

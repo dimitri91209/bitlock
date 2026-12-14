@@ -346,7 +346,7 @@ def extract_validation_summary(
 
     byte_mismatches = int(first_present(v_rep, ("byte_mismatches",), 0) or 0)
     bit_exact = first_present(v_rep, ("bit_exact_match",), None)
-    outcome_ok = search_reports(reports, ("outcome_lossless_match", "tcas_outcome_lossless"), None)
+    outcome_ok = search_reports(reports, ("outcome_lossless_match", "bitlock_v3_outcome_lossless"), None)
 
     if bitwise_strict:
         assert byte_mismatches == 0, f"Bitwise-strict byte_mismatches={byte_mismatches}"
@@ -390,9 +390,9 @@ def extract_validation_summary(
     q_rss = int(first_present(q_rep, ("peak_rss_kib", "vm_hwm_kib"), 0) or 0)
     v_rss = int(first_present(v_rep, ("peak_rss_kib", "vm_hwm_kib"), 0) or 0)
 
-    tops_tiers = search_reports(
+    quant_tiers = search_reports(
         reports,
-        ("tops_tiers", "tcas_tops_tiers", "tier_breakdown", "tops_tier_breakdown"),
+        ("quant_tiers", "bitlock_v3_quant_tiers", "tier_breakdown", "quant_tier_breakdown"),
         None,
     )
     vram_plane_a_bytes = search_reports(
@@ -408,7 +408,7 @@ def extract_validation_summary(
     greedy_div = extract_greedy_divergence(reports)
 
     return {
-        "mode": "bitwise_strict" if bitwise_strict else "tcas_outcome_default",
+        "mode": "bitwise_strict" if bitwise_strict else "bitlock_v3_outcome_default",
         "native_bytes": native_bytes,
         "size_bytes": size_bytes,
         "native_payload_bytes": native_payload_bytes,
@@ -423,7 +423,7 @@ def extract_validation_summary(
         "outcome_lossless_match": bool(outcome_ok),
         "sha256_exact_match": sha256_exact_match,
         "byte_mismatches": byte_mismatches,
-        "tops_tiers": tops_tiers,
+        "quant_tiers": quant_tiers,
         "vram_plane_a_bytes": vram_plane_a_bytes,
         "host_plane_b_bytes": host_plane_b_bytes,
         "peak_rss_kib": max_rss_kib,
@@ -457,7 +457,7 @@ def run_pipe_stream_benchmark(
     Calls:
       - `prefault_shm_file`, `dir_bytes`, `run_in_256m_cgroup`, `load_json_file`, `extract_validation_summary`
     """
-    mode_tag = "strict" if bitwise_strict else "tcas"
+    mode_tag = "strict" if bitwise_strict else "bitlock_v3"
     eph_dir = os.path.join(SHM_ROOT, f"lsi4_ephemeral_{tag}_{mode_tag}_pipe")
     shutil.rmtree(eph_dir, ignore_errors=True)
     os.makedirs(eph_dir, exist_ok=True)
@@ -570,7 +570,7 @@ def run_disk_lsi4_benchmark(
       - `prefault_shm_file`, `dir_bytes`, `run_in_256m_cgroup`, `sha256_file`, `load_json_file`,
         `extract_validation_summary`
     """
-    mode_tag = "strict" if bitwise_strict else "tcas"
+    mode_tag = "strict" if bitwise_strict else "bitlock_v3"
     eph_dir = os.path.join(SHM_ROOT, f"lsi4_ephemeral_{tag}_{mode_tag}_disk")
     shutil.rmtree(eph_dir, ignore_errors=True)
     os.makedirs(eph_dir, exist_ok=True)
@@ -746,7 +746,7 @@ def run_sliced_roundtrip_benchmark(
       - `inspect_safetensors_slice_bytes`, `prefault_shm_file`, `run_in_256m_cgroup`, `sha256_file`,
         `extract_validation_summary`
     """
-    mode_tag = "strict" if bitwise_strict else "tcas"
+    mode_tag = "strict" if bitwise_strict else "bitlock_v3"
     eph_dir = os.path.join(SHM_ROOT, f"lsi4_ephemeral_{tag}_t{max_tensors}_{mode_tag}")
     shutil.rmtree(eph_dir, ignore_errors=True)
     os.makedirs(eph_dir, exist_ok=True)
@@ -1083,7 +1083,7 @@ def benchmark_ephemeral_mixed_fp64(use_cgroup: bool) -> dict[str, Any]:
         orig_size, orig_sha, meta = generate_ephemeral_mixed_fp64_safetensors(fp64_st)
         update_peak()
 
-        tcas_res = run_disk_lsi4_benchmark(
+        bitlock_v3_res = run_disk_lsi4_benchmark(
             tag="fp64_128mb",
             src_safetensors=fp64_st,
             orig_sha=orig_sha,
@@ -1106,7 +1106,7 @@ def benchmark_ephemeral_mixed_fp64(use_cgroup: bool) -> dict[str, Any]:
 
         combined_peak = max(
             peak_shm_bytes,
-            peak_shm_bytes + tcas_res["peak_ephemeral_shm_bytes"],
+            peak_shm_bytes + bitlock_v3_res["peak_ephemeral_shm_bytes"],
             peak_shm_bytes + strict_res["peak_ephemeral_shm_bytes"],
         )
         assert combined_peak <= SHM_LIMIT_BYTES, (
@@ -1118,7 +1118,7 @@ def benchmark_ephemeral_mixed_fp64(use_cgroup: bool) -> dict[str, Any]:
             "metadata": meta,
             "full_shard_bytes": orig_size,
             "original_sha256": orig_sha,
-            "default_tcas_outcome": tcas_res,
+            "default_bitlock_v3_outcome": bitlock_v3_res,
             "bitwise_strict": strict_res,
             "peak_ephemeral_shm_bytes": combined_peak,
             "peak_ephemeral_shm_mib": combined_peak / (1024.0 * 1024.0),
@@ -1236,30 +1236,30 @@ def run_gpu_verification() -> dict[str, Any]:
 
 def _collect_checkpoint_summary(name: str, entry: dict[str, Any]) -> dict[str, Any]:
     """Summarize size, zero-decompression, exactness, and peak resident-set-size checks for one checkpoint."""
-    tcas = entry.get("default_tcas_outcome") or entry.get("full_shard_tcas")
+    bitlock_v3 = entry.get("default_bitlock_v3_outcome") or entry.get("full_shard_bitlock_v3")
     strict = entry.get("bitwise_strict") or entry.get("full_shard_strict")
-    tcas_sum = tcas["summary"] if isinstance(tcas, dict) and "summary" in tcas else None
+    bitlock_v3_sum = bitlock_v3["summary"] if isinstance(bitlock_v3, dict) and "summary" in bitlock_v3 else None
     strict_sum = strict["summary"] if isinstance(strict, dict) and "summary" in strict else None
-    primary = tcas_sum or strict_sum
+    primary = bitlock_v3_sum or strict_sum
     assert primary is not None, f"Missing summary for checkpoint {name}"
     return {
         "checkpoint": name,
         "full_shard_bytes": entry.get("full_shard_bytes"),
-        "default_tcas_outcome": tcas_sum,
+        "default_bitlock_v3_outcome": bitlock_v3_sum,
         "bitwise_strict": strict_sum,
         "size_le_native_all_modes": all(
-            s["size_le_native"] for s in (tcas_sum, strict_sum) if s is not None
+            s["size_le_native"] for s in (bitlock_v3_sum, strict_sum) if s is not None
         ),
         "zero_decompression_all_modes": all(
-            s["zero_decompression"] for s in (tcas_sum, strict_sum) if s is not None
+            s["zero_decompression"] for s in (bitlock_v3_sum, strict_sum) if s is not None
         ),
         "bit_exact_verified": strict_sum["bit_exact_match"] if strict_sum else primary["bit_exact_match"],
-        "outcome_lossless_verified": tcas_sum["outcome_lossless_match"] if tcas_sum else primary["outcome_lossless_match"],
+        "outcome_lossless_verified": bitlock_v3_sum["outcome_lossless_match"] if bitlock_v3_sum else primary["outcome_lossless_match"],
         "max_peak_rss_kib": max(
-            s["peak_rss_kib"] for s in (tcas_sum, strict_sum) if s is not None
+            s["peak_rss_kib"] for s in (bitlock_v3_sum, strict_sum) if s is not None
         ),
         "memory_max_256m_passed": all(
-            s["memory_max_256m_passed"] for s in (tcas_sum, strict_sum) if s is not None
+            s["memory_max_256m_passed"] for s in (bitlock_v3_sum, strict_sum) if s is not None
         ),
     }
 
@@ -1314,7 +1314,7 @@ def main() -> int:
         print(f"[shard {idx + 1}/{len(args.input)}] Benchmarking {os.path.basename(shard_path)}...", flush=True)
         sz = os.path.getsize(shard_path)
         sha = sha256_file(shard_path)
-        tcas_res = run_pipe_stream_benchmark(tag, shard_path, sha, sz, bitwise_strict=False, use_cgroup=use_cgroup)
+        bitlock_v3_res = run_pipe_stream_benchmark(tag, shard_path, sha, sz, bitwise_strict=False, use_cgroup=use_cgroup)
         strict_res = run_pipe_stream_benchmark(
             tag, shard_path, sha, sz, bitwise_strict=True, use_cgroup=use_cgroup, include_dequant_sha_pipe=True
         )
@@ -1322,14 +1322,14 @@ def main() -> int:
             "shard_name": os.path.basename(shard_path),
             "full_shard_bytes": sz,
             "original_sha256": sha,
-            "default_tcas_outcome": tcas_res,
+            "default_bitlock_v3_outcome": bitlock_v3_res,
             "bitwise_strict": strict_res,
         }
 
     print("[fp64] Generating & benchmarking ephemeral 128 MiB Mixed FP64 checkpoint...", flush=True)
     results["checkpoints"]["ephemeral_mixed_fp64_128mb"] = benchmark_ephemeral_mixed_fp64(use_cgroup)
 
-    print("[cpu] Running CPU Sparse-INT4 / TCAS benchmark...", flush=True)
+    print("[cpu] Running CPU Sparse-INT4 / BitLock v0.3 benchmark...", flush=True)
     cpu_bench = run_cpu_benchmark(use_cgroup)
     results["cpu_sparse_int4_benchmark"] = cpu_bench
 
@@ -1346,7 +1346,7 @@ def main() -> int:
     )
     greedy_reports = {}
     for name, s in ckpt_summaries.items():
-        for mode_k in ("default_tcas_outcome", "bitwise_strict"):
+        for mode_k in ("default_bitlock_v3_outcome", "bitwise_strict"):
             ms = s.get(mode_k)
             if isinstance(ms, dict) and ms.get("greedy_token_divergence") is not None:
                 greedy_reports[f"{name}.{mode_k}"] = ms["greedy_token_divergence"]

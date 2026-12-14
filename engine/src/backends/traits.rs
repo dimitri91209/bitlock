@@ -16,7 +16,7 @@
 
 use crate::codec::{
     DirectNvfp4Matrix, GpuDequantBuffersBf16, GpuDequantBuffersF32, GpuGemmBuffers,
-    TcasFullBf16GpuBuffers, TcasFunnelMatrix,
+    FullBf16GpuBuffers, ExactFunnelMatrix,
 };
 
 /// Host-to-Device (`H2D`) transfer, GPU kernel execution, and Device-to-Host (`D2H`) readback
@@ -49,7 +49,7 @@ pub struct GpuLaunchTiming {
 pub trait GpuWeightHandle {
     /// Return total Video Random-Access Memory (`VRAM`) bytes occupied by this uploaded weight set.
     ///
-    /// Used by: `GpuVerifyBackend::bench_nvfp4_pair` and `GpuVerifyBackend::bench_tcas_full_bf16`.
+    /// Used by: `GpuVerifyBackend::bench_nvfp4_pair` and `GpuVerifyBackend::bench_full_bf16`.
     /// Calls: None.
     fn vram_bytes(&self) -> usize;
 
@@ -93,27 +93,27 @@ pub fn validate_nvfp4_upload_dims(
 /// Plane-A (`8.50` bits/weight: signed 8-bit `q_hi8` + shared 16-element `e_max`) weights to GPU.
 ///
 /// Exactness: Requires `m > 0`, `k > 0`, and `k % 16 == 0` so every 16-element block maps to
-/// 4 `u32` words of signed 8-bit significands and 1 shared biased-exponent byte in `w_emax_pk`.
+/// 4 `u32` words of signed 8-bit significands and 1 shared biased-exponent byte in `plane_a_exp_max_packed`.
 ///
-/// Used by: `HipBackend::upload_tcas_plane_a_weights` and `VulkanBackend::upload_tcas_plane_a_weights`.
+/// Used by: `HipBackend::upload_funnel_plane_a_weights` and `VulkanBackend::upload_funnel_plane_a_weights`.
 /// Calls: Standard integer arithmetic (`div_ceil`).
-pub fn validate_tcas_plane_a_upload_dims(
-    w_qhi8_u32: &[u32],
-    w_emax_pk: &[u32],
+pub fn validate_funnel_plane_a_upload_dims(
+    plane_a_i8_packed: &[u32],
+    plane_a_exp_max_packed: &[u32],
     m: usize,
     k: usize,
 ) -> Result<(), String> {
     if m == 0 || k == 0 || k % 16 != 0 {
         return Err(format!(
-            "tcas_plane_a requires non-zero M and K divisible by 16 (got {}x{})",
+            "funnel_plane_a requires non-zero M and K divisible by 16 (got {}x{})",
             m, k
         ));
     }
-    if w_qhi8_u32.len() < m * (k / 4) {
-        return Err("w_qhi8_u32 buffer too small for M * (K / 4) words".to_string());
+    if plane_a_i8_packed.len() < m * (k / 4) {
+        return Err("plane_a_i8_packed buffer too small for M * (K / 4) words".to_string());
     }
-    if w_emax_pk.len() < (m * (k / 16)).div_ceil(4) {
-        return Err("w_emax_pk buffer too small for packed block exponents".to_string());
+    if plane_a_exp_max_packed.len() < (m * (k / 16)).div_ceil(4) {
+        return Err("plane_a_exp_max_packed buffer too small for packed block exponents".to_string());
     }
     Ok(())
 }
@@ -125,13 +125,13 @@ pub fn validate_tcas_plane_a_upload_dims(
 /// dense `u_lo4` (`m * k / 8` words), `e_max` (`ceil(m * k / 64)` words), and `m + 1` row-pointer
 /// bounds on both the sub-octave tail CSR table and the raw-bit escape CSR table.
 ///
-/// Used by: `HipBackend::upload_tcas_full_bf16_weights` and `VulkanBackend::upload_tcas_full_bf16_weights`.
+/// Used by: `HipBackend::upload_full_bf16_weights` and `VulkanBackend::upload_full_bf16_weights`.
 /// Calls: Standard integer arithmetic (`div_ceil`).
 #[allow(clippy::too_many_arguments)]
-pub fn validate_tcas_full_bf16_upload_dims(
-    w_qhi8_u32: &[u32],
+pub fn validate_full_bf16_upload_dims(
+    plane_a_i8_packed: &[u32],
     w_ulo4_u32: &[u32],
-    w_emax_pk: &[u32],
+    plane_a_exp_max_packed: &[u32],
     row_tail_offsets: &[u32],
     tail_k_indices: &[u32],
     tail_sm8_meta: &[u32],
@@ -143,21 +143,21 @@ pub fn validate_tcas_full_bf16_upload_dims(
 ) -> Result<(), String> {
     if m == 0 || k == 0 || k % 16 != 0 {
         return Err(format!(
-            "tcas_full_bf16 requires non-zero M and K divisible by 16 (got {}x{})",
+            "full_bf16 requires non-zero M and K divisible by 16 (got {}x{})",
             m, k
         ));
     }
-    if w_qhi8_u32.len() < m * (k / 4) || w_ulo4_u32.len() < m * (k / 8) {
-        return Err("tcas_full_bf16 dense plane buffer too small".to_string());
+    if plane_a_i8_packed.len() < m * (k / 4) || w_ulo4_u32.len() < m * (k / 8) {
+        return Err("full_bf16 dense plane buffer too small".to_string());
     }
-    if w_emax_pk.len() < (m * (k / 16)).div_ceil(4) {
-        return Err("tcas_full_bf16 w_emax_pk buffer too small".to_string());
+    if plane_a_exp_max_packed.len() < (m * (k / 16)).div_ceil(4) {
+        return Err("tcas_full_bf16 plane_a_exp_max_packed buffer too small".to_string());
     }
     if row_tail_offsets.len() != m + 1 || row_esc_offsets.len() != m + 1 {
-        return Err("tcas_full_bf16 CSR row-offset table length must equal M + 1".to_string());
+        return Err("full_bf16 CSR row-offset table length must equal M + 1".to_string());
     }
     if tail_k_indices.len() != tail_sm8_meta.len() || esc_k_indices.len() != esc_raw_hi16.len() {
-        return Err("tcas_full_bf16 CSR column-index and value slice length mismatch".to_string());
+        return Err("full_bf16 CSR column-index and value slice length mismatch".to_string());
     }
     Ok(())
 }
@@ -204,9 +204,9 @@ pub trait GpuVerifyBackend {
     /// Persistent GPU weight handle for `NVFP4` (`4.50` bits/weight).
     type Nvfp4Weights: GpuWeightHandle;
     /// Persistent GPU weight handle for `ExactFunnel` Plane-A (`8.50` bits/weight).
-    type TcasPlaneAWeights: GpuWeightHandle;
+    type FunnelPlaneAWeights: GpuWeightHandle;
     /// Persistent GPU weight handle for full-cascade lossless `BF16` (`q_hi8` + `u_lo4` + CSR).
-    type TcasFullBf16Weights: GpuWeightHandle;
+    type FullBf16Weights: GpuWeightHandle;
     /// Persistent GPU weight handle for native `BF16` (`16.00` bits/weight) baseline comparisons.
     type NativeBf16Weights: GpuWeightHandle;
 
@@ -252,8 +252,8 @@ pub trait GpuVerifyBackend {
     /// multiplication (`GEMM`) on GPU and return `(row_major_f32_output, kernel_ms)`.
     ///
     /// Used by: `run_single_backend_verification`.
-    /// Calls: `HipBackend::gemm_baost4_f32` or `VulkanBackend::gemm_baost4_f32`.
-    fn gemm_baost4_verify(
+    /// Calls: `HipBackend::gemm_octave_2of4_clz_f32` or `VulkanBackend::gemm_octave_2of4_clz_f32`.
+    fn gemm_octave_2of4_clz_verify(
         &self,
         bufs: &GpuGemmBuffers,
         x_packed_colmajor: &[u32],
@@ -269,33 +269,33 @@ pub trait GpuVerifyBackend {
         &self,
         w_nvfp4_u32: &[u32],
         w_scale_e4m3_pk: &[u32],
-        tensor_scale_s2: f32,
+        tensor_scale_secondary: f32,
         m: usize,
         k: usize,
     ) -> Result<Self::Nvfp4Weights, String>;
 
     /// Upload `ExactFunnel` Plane-A signed 8-bit weights and shared block exponents to GPU memory.
     ///
-    /// Used by: `bench_tcas_plane_a_pair`, `tcas_plane_a_gemm_f32`, and `tcas_funnel_gemv_f32`.
-    /// Calls: `HipBackend::upload_tcas_plane_a_weights` or `VulkanBackend::upload_tcas_plane_a_weights`.
-    fn upload_tcas_plane_a(
+    /// Used by: `bench_funnel_plane_a_pair`, `funnel_plane_a_gemm_f32`, and `funnel_gemv_f32`.
+    /// Calls: `HipBackend::upload_funnel_plane_a_weights` or `VulkanBackend::upload_funnel_plane_a_weights`.
+    fn upload_funnel_plane_a(
         &self,
-        w_qhi8_u32: &[u32],
-        w_emax_pk: &[u32],
+        plane_a_i8_packed: &[u32],
+        plane_a_exp_max_packed: &[u32],
         m: usize,
         k: usize,
-    ) -> Result<Self::TcasPlaneAWeights, String>;
+    ) -> Result<Self::FunnelPlaneAWeights, String>;
 
     /// Upload full-cascade lossless `BF16` dense planes and Compressed Sparse Row (`CSR`) sidebands.
     ///
-    /// Used by: `bench_tcas_full_bf16` and `tcas_full_bf16_gemm_f32`.
-    /// Calls: `HipBackend::upload_tcas_full_bf16_weights` or `VulkanBackend::upload_tcas_full_bf16_weights`.
+    /// Used by: `bench_full_bf16` and `full_bf16_gemm_f32`.
+    /// Calls: `HipBackend::upload_full_bf16_weights` or `VulkanBackend::upload_full_bf16_weights`.
     #[allow(clippy::too_many_arguments)]
-    fn upload_tcas_full_bf16(
+    fn upload_full_bf16(
         &self,
-        w_qhi8_u32: &[u32],
+        plane_a_i8_packed: &[u32],
         w_ulo4_u32: &[u32],
-        w_emax_pk: &[u32],
+        plane_a_exp_max_packed: &[u32],
         row_tail_offsets: &[u32],
         tail_k_indices: &[u32],
         tail_sm8_meta: &[u32],
@@ -304,7 +304,7 @@ pub trait GpuVerifyBackend {
         esc_raw_hi16: &[u32],
         m: usize,
         k: usize,
-    ) -> Result<Self::TcasFullBf16Weights, String>;
+    ) -> Result<Self::FullBf16Weights, String>;
 
     /// Upload packed native `BF16` weight pairs to persistent GPU memory.
     ///
@@ -348,13 +348,13 @@ pub trait GpuVerifyBackend {
 
     /// Benchmark `ExactFunnel` Plane-A multi-token `GEMM` using reusable `ws`.
     ///
-    /// Used by: `bench_tcas_plane_a_pair` and `bench_tcas_plane_a_gemm_f32`.
+    /// Used by: `bench_funnel_plane_a_pair` and `bench_funnel_plane_a_gemm_f32`.
     /// Calls: Backend Plane-A `GEMM` kernel launcher.
     #[allow(clippy::too_many_arguments)]
-    fn bench_tcas_plane_a_gemm_with_ws(
+    fn bench_funnel_plane_a_gemm_with_ws(
         &self,
         ws: &mut Self::Workspace,
-        w: &Self::TcasPlaneAWeights,
+        w: &Self::FunnelPlaneAWeights,
         x_packed_colmajor: &[u32],
         n: usize,
         act_scale_exp: i32,
@@ -364,12 +364,12 @@ pub trait GpuVerifyBackend {
 
     /// Benchmark `ExactFunnel` Plane-A single-token decode `GEMV` using reusable `ws`.
     ///
-    /// Used by: `bench_tcas_plane_a_pair` and `bench_tcas_funnel_gemv_f32`.
+    /// Used by: `bench_funnel_plane_a_pair` and `bench_funnel_gemv_f32`.
     /// Calls: Backend Plane-A `GEMV` kernel launcher.
-    fn bench_tcas_funnel_gemv_with_ws(
+    fn bench_funnel_gemv_with_ws(
         &self,
         ws: &mut Self::Workspace,
-        w: &Self::TcasPlaneAWeights,
+        w: &Self::FunnelPlaneAWeights,
         x_f32: &[f32],
         warmup: usize,
         iters: usize,
@@ -377,13 +377,13 @@ pub trait GpuVerifyBackend {
 
     /// Benchmark full-cascade lossless `BF16` `GEMM` using reusable `ws`.
     ///
-    /// Used by: `bench_tcas_full_bf16` and `bench_tcas_full_bf16_gemm_f32`.
+    /// Used by: `bench_full_bf16` and `bench_full_bf16_gemm_f32`.
     /// Calls: Backend full-cascade `BF16` `GEMM` kernel launcher.
     #[allow(clippy::too_many_arguments)]
-    fn bench_tcas_full_bf16_gemm_with_ws(
+    fn bench_full_bf16_gemm_with_ws(
         &self,
         ws: &mut Self::Workspace,
-        w: &Self::TcasFullBf16Weights,
+        w: &Self::FullBf16Weights,
         x_packed_colmajor: &[u32],
         n: usize,
         act_scale_exp: i32,
@@ -458,11 +458,11 @@ pub trait GpuVerifyBackend {
 
     /// Allocate a temporary workspace and benchmark `ExactFunnel` Plane-A `GEMM`.
     ///
-    /// Used by: `tcas_plane_a_gemm_f32` and standalone callers without an existing workspace.
-    /// Calls: `Self::create_bench_workspace` and `Self::bench_tcas_plane_a_gemm_with_ws`.
-    fn bench_tcas_plane_a_gemm_f32(
+    /// Used by: `funnel_plane_a_gemm_f32` and standalone callers without an existing workspace.
+    /// Calls: `Self::create_bench_workspace` and `Self::bench_funnel_plane_a_gemm_with_ws`.
+    fn bench_funnel_plane_a_gemm_f32(
         &self,
-        w: &Self::TcasPlaneAWeights,
+        w: &Self::FunnelPlaneAWeights,
         x_packed_colmajor: &[u32],
         n: usize,
         act_scale_exp: i32,
@@ -470,31 +470,31 @@ pub trait GpuVerifyBackend {
         iters: usize,
     ) -> Result<(Vec<f32>, GpuLaunchTiming), String> {
         let mut ws = self.create_bench_workspace()?;
-        self.bench_tcas_plane_a_gemm_with_ws(&mut ws, w, x_packed_colmajor, n, act_scale_exp, warmup, iters)
+        self.bench_funnel_plane_a_gemm_with_ws(&mut ws, w, x_packed_colmajor, n, act_scale_exp, warmup, iters)
     }
 
     /// Allocate a temporary workspace and benchmark `ExactFunnel` Plane-A decode `GEMV`.
     ///
-    /// Used by: `tcas_funnel_gemv_f32` and standalone callers without an existing workspace.
-    /// Calls: `Self::create_bench_workspace` and `Self::bench_tcas_funnel_gemv_with_ws`.
-    fn bench_tcas_funnel_gemv_f32(
+    /// Used by: `funnel_gemv_f32` and standalone callers without an existing workspace.
+    /// Calls: `Self::create_bench_workspace` and `Self::bench_funnel_gemv_with_ws`.
+    fn bench_funnel_gemv_f32(
         &self,
-        w: &Self::TcasPlaneAWeights,
+        w: &Self::FunnelPlaneAWeights,
         x_f32: &[f32],
         warmup: usize,
         iters: usize,
     ) -> Result<(Vec<f32>, GpuLaunchTiming), String> {
         let mut ws = self.create_bench_workspace()?;
-        self.bench_tcas_funnel_gemv_with_ws(&mut ws, w, x_f32, warmup, iters)
+        self.bench_funnel_gemv_with_ws(&mut ws, w, x_f32, warmup, iters)
     }
 
     /// Allocate a temporary workspace and benchmark full-cascade lossless `BF16` `GEMM`.
     ///
-    /// Used by: `tcas_full_bf16_gemm_f32` and standalone callers without an existing workspace.
-    /// Calls: `Self::create_bench_workspace` and `Self::bench_tcas_full_bf16_gemm_with_ws`.
-    fn bench_tcas_full_bf16_gemm_f32(
+    /// Used by: `full_bf16_gemm_f32` and standalone callers without an existing workspace.
+    /// Calls: `Self::create_bench_workspace` and `Self::bench_full_bf16_gemm_with_ws`.
+    fn bench_full_bf16_gemm_f32(
         &self,
-        w: &Self::TcasFullBf16Weights,
+        w: &Self::FullBf16Weights,
         x_packed_colmajor: &[u32],
         n: usize,
         act_scale_exp: i32,
@@ -502,7 +502,7 @@ pub trait GpuVerifyBackend {
         iters: usize,
     ) -> Result<(Vec<f32>, GpuLaunchTiming), String> {
         let mut ws = self.create_bench_workspace()?;
-        self.bench_tcas_full_bf16_gemm_with_ws(&mut ws, w, x_packed_colmajor, n, act_scale_exp, warmup, iters)
+        self.bench_full_bf16_gemm_with_ws(&mut ws, w, x_packed_colmajor, n, act_scale_exp, warmup, iters)
     }
 
     /// Allocate a temporary workspace and benchmark native `BF16` decode `GEMV`.
@@ -546,14 +546,14 @@ pub trait GpuVerifyBackend {
         &self,
         w_nvfp4_u32: &[u32],
         w_scale_e4m3_pk: &[u32],
-        tensor_scale_s2: f32,
+        tensor_scale_secondary: f32,
         x_packed_colmajor: &[u32],
         m: usize,
         n: usize,
         k: usize,
         act_scale_exp: i32,
     ) -> Result<(Vec<f32>, f64), String> {
-        let w = self.upload_nvfp4(w_nvfp4_u32, w_scale_e4m3_pk, tensor_scale_s2, m, k)?;
+        let w = self.upload_nvfp4(w_nvfp4_u32, w_scale_e4m3_pk, tensor_scale_secondary, m, k)?;
         let (out, t) = self.bench_nvfp4_inreg_gemm_f32(&w, x_packed_colmajor, n, act_scale_exp, 0, 1)?;
         Ok((out, t.kernel_ms))
     }
@@ -566,12 +566,12 @@ pub trait GpuVerifyBackend {
         &self,
         w_nvfp4_u32: &[u32],
         w_scale_e4m3_pk: &[u32],
-        tensor_scale_s2: f32,
+        tensor_scale_secondary: f32,
         x_f32: &[f32],
         m: usize,
         k: usize,
     ) -> Result<(Vec<f32>, f64), String> {
-        let w = self.upload_nvfp4(w_nvfp4_u32, w_scale_e4m3_pk, tensor_scale_s2, m, k)?;
+        let w = self.upload_nvfp4(w_nvfp4_u32, w_scale_e4m3_pk, tensor_scale_secondary, m, k)?;
         let (out, t) = self.bench_nvfp4_inreg_gemv_f32(&w, x_f32, 0, 1)?;
         Ok((out, t.kernel_ms))
     }
@@ -579,50 +579,50 @@ pub trait GpuVerifyBackend {
     /// One-shot `ExactFunnel` Plane-A `GEMM` helper: upload weights, run 1 iteration, and return `(out, kernel_ms)`.
     ///
     /// Used by: Direct single-call Plane-A `GEMM` parity checks.
-    /// Calls: `Self::upload_tcas_plane_a` and `Self::bench_tcas_plane_a_gemm_f32`.
+    /// Calls: `Self::upload_funnel_plane_a` and `Self::bench_funnel_plane_a_gemm_f32`.
     #[allow(clippy::too_many_arguments)]
-    fn tcas_plane_a_gemm_f32(
+    fn funnel_plane_a_gemm_f32(
         &self,
-        w_qhi8_u32: &[u32],
-        w_emax_pk: &[u32],
+        plane_a_i8_packed: &[u32],
+        plane_a_exp_max_packed: &[u32],
         x_packed_colmajor: &[u32],
         m: usize,
         n: usize,
         k: usize,
         act_scale_exp: i32,
     ) -> Result<(Vec<f32>, f64), String> {
-        let w = self.upload_tcas_plane_a(w_qhi8_u32, w_emax_pk, m, k)?;
-        let (out, t) = self.bench_tcas_plane_a_gemm_f32(&w, x_packed_colmajor, n, act_scale_exp, 0, 1)?;
+        let w = self.upload_funnel_plane_a(plane_a_i8_packed, plane_a_exp_max_packed, m, k)?;
+        let (out, t) = self.bench_funnel_plane_a_gemm_f32(&w, x_packed_colmajor, n, act_scale_exp, 0, 1)?;
         Ok((out, t.kernel_ms))
     }
 
     /// One-shot `ExactFunnel` Plane-A `GEMV` helper: upload weights, run 1 iteration, and return `(out, kernel_ms)`.
     ///
     /// Used by: Direct single-call Plane-A `GEMV` parity checks.
-    /// Calls: `Self::upload_tcas_plane_a` and `Self::bench_tcas_funnel_gemv_f32`.
-    fn tcas_funnel_gemv_f32(
+    /// Calls: `Self::upload_funnel_plane_a` and `Self::bench_funnel_gemv_f32`.
+    fn funnel_gemv_f32(
         &self,
-        w_qhi8_u32: &[u32],
-        w_emax_pk: &[u32],
+        plane_a_i8_packed: &[u32],
+        plane_a_exp_max_packed: &[u32],
         x_f32: &[f32],
         m: usize,
         k: usize,
     ) -> Result<(Vec<f32>, f64), String> {
-        let w = self.upload_tcas_plane_a(w_qhi8_u32, w_emax_pk, m, k)?;
-        let (out, t) = self.bench_tcas_funnel_gemv_f32(&w, x_f32, 0, 1)?;
+        let w = self.upload_funnel_plane_a(plane_a_i8_packed, plane_a_exp_max_packed, m, k)?;
+        let (out, t) = self.bench_funnel_gemv_f32(&w, x_f32, 0, 1)?;
         Ok((out, t.kernel_ms))
     }
 
     /// One-shot full-cascade lossless `BF16` `GEMM` helper: upload weights, run 1 iteration, and return `(out, kernel_ms)`.
     ///
     /// Used by: Direct single-call full-cascade `BF16` `GEMM` parity checks.
-    /// Calls: `Self::upload_tcas_full_bf16` and `Self::bench_tcas_full_bf16_gemm_f32`.
+    /// Calls: `Self::upload_full_bf16` and `Self::bench_full_bf16_gemm_f32`.
     #[allow(clippy::too_many_arguments)]
-    fn tcas_full_bf16_gemm_f32(
+    fn full_bf16_gemm_f32(
         &self,
-        w_qhi8_u32: &[u32],
+        plane_a_i8_packed: &[u32],
         w_ulo4_u32: &[u32],
-        w_emax_pk: &[u32],
+        plane_a_exp_max_packed: &[u32],
         x_packed_colmajor: &[u32],
         row_tail_offsets: &[u32],
         tail_k_indices: &[u32],
@@ -635,10 +635,10 @@ pub trait GpuVerifyBackend {
         k: usize,
         act_scale_exp: i32,
     ) -> Result<(Vec<f32>, f64), String> {
-        let w = self.upload_tcas_full_bf16(
-            w_qhi8_u32,
+        let w = self.upload_full_bf16(
+            plane_a_i8_packed,
             w_ulo4_u32,
-            w_emax_pk,
+            plane_a_exp_max_packed,
             row_tail_offsets,
             tail_k_indices,
             tail_sm8_meta,
@@ -649,7 +649,7 @@ pub trait GpuVerifyBackend {
             k,
         )?;
         let (out, t) =
-            self.bench_tcas_full_bf16_gemm_f32(&w, x_packed_colmajor, n, act_scale_exp, 0, 1)?;
+            self.bench_full_bf16_gemm_f32(&w, x_packed_colmajor, n, act_scale_exp, 0, 1)?;
         Ok((out, t.kernel_ms))
     }
 
@@ -714,12 +714,12 @@ pub trait GpuVerifyBackend {
     /// Upload `ExactFunnel` Plane-A weights once and benchmark both decode `GEMV` (`N = 1`) and prefill `GEMM` (`N > 1`).
     ///
     /// Used by: `crate::verification::backend_bench_runner::run_single_backend_verification`.
-    /// Calls: `Self::upload_tcas_plane_a`, `Self::bench_tcas_funnel_gemv_with_ws`, `Self::bench_tcas_plane_a_gemm_with_ws`.
+    /// Calls: `Self::upload_funnel_plane_a`, `Self::bench_funnel_gemv_with_ws`, `Self::bench_funnel_plane_a_gemm_with_ws`.
     #[allow(clippy::too_many_arguments, clippy::type_complexity)]
-    fn bench_tcas_plane_a_pair(
+    fn bench_funnel_plane_a_pair(
         &self,
         ws: &mut Self::Workspace,
-        funnel: &TcasFunnelMatrix,
+        funnel: &ExactFunnelMatrix,
         x0_f32: &[f32],
         x_col: &[u32],
         m: usize,
@@ -729,9 +729,9 @@ pub trait GpuVerifyBackend {
         warmup: usize,
         iters: usize,
     ) -> Result<((Vec<f32>, GpuLaunchTiming), (Vec<f32>, GpuLaunchTiming)), String> {
-        let w = self.upload_tcas_plane_a(&funnel.w_qhi8_u32, &funnel.w_emax_pk, m, k)?;
-        let gemv = self.bench_tcas_funnel_gemv_with_ws(ws, &w, x0_f32, warmup, iters)?;
-        let gemm = self.bench_tcas_plane_a_gemm_with_ws(ws, &w, x_col, n, act_exp, warmup, iters)?;
+        let w = self.upload_funnel_plane_a(&funnel.plane_a_i8_packed, &funnel.plane_a_exp_max_packed, m, k)?;
+        let gemv = self.bench_funnel_gemv_with_ws(ws, &w, x0_f32, warmup, iters)?;
+        let gemm = self.bench_funnel_plane_a_gemm_with_ws(ws, &w, x_col, n, act_exp, warmup, iters)?;
         Ok((gemv, gemm))
     }
 
@@ -765,7 +765,7 @@ pub trait GpuVerifyBackend {
         let w = self.upload_nvfp4(
             &nvfp4.w_nvfp4_u32,
             &nvfp4.w_scale_e4m3_pk,
-            nvfp4.tensor_scale_s2,
+            nvfp4.tensor_scale_secondary,
             m,
             k,
         )?;
@@ -779,12 +779,12 @@ pub trait GpuVerifyBackend {
     /// returning `(gemm_out, gemm_timing, vram_bytes)`.
     ///
     /// Used by: `crate::verification::backend_bench_runner::run_single_backend_verification`.
-    /// Calls: `Self::upload_tcas_full_bf16`, `Self::bench_tcas_full_bf16_gemm_with_ws`, and `GpuWeightHandle::vram_bytes`.
+    /// Calls: `Self::upload_full_bf16`, `Self::bench_full_bf16_gemm_with_ws`, and `GpuWeightHandle::vram_bytes`.
     #[allow(clippy::too_many_arguments)]
-    fn bench_tcas_full_bf16(
+    fn bench_full_bf16(
         &self,
         ws: &mut Self::Workspace,
-        full: &TcasFullBf16GpuBuffers,
+        full: &FullBf16GpuBuffers,
         x_col: &[u32],
         m: usize,
         n: usize,
@@ -793,10 +793,10 @@ pub trait GpuVerifyBackend {
         warmup: usize,
         iters: usize,
     ) -> Result<(Vec<f32>, GpuLaunchTiming, usize), String> {
-        let w = self.upload_tcas_full_bf16(
-            &full.w_qhi8_u32,
+        let w = self.upload_full_bf16(
+            &full.plane_a_i8_packed,
             &full.w_ulo4_u32,
-            &full.w_emax_pk,
+            &full.plane_a_exp_max_packed,
             &full.row_tail_offsets,
             &full.tail_k_indices,
             &full.tail_sm8_meta,
@@ -808,7 +808,7 @@ pub trait GpuVerifyBackend {
         )?;
         let vram_bytes = w.vram_bytes();
         let (gemm, tm) =
-            self.bench_tcas_full_bf16_gemm_with_ws(ws, &w, x_col, n, act_exp, warmup, iters)?;
+            self.bench_full_bf16_gemm_with_ws(ws, &w, x_col, n, act_exp, warmup, iters)?;
         Ok((gemm, tm, vram_bytes))
     }
 }

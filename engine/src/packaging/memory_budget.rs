@@ -312,10 +312,12 @@ impl MemBudget {
     /// and `dequantize_lsi4_streaming`.
     /// Calls: `rayon::ThreadPoolBuilder::build`, `rayon::ThreadPool::install`.
     pub fn install_in_pool<R: Send, F: FnOnce() -> R + Send>(&self, f: F) -> Result<R, String> {
+        const WORKER_STACK_BYTES: usize = 8 * 1024 * 1024;
         if self.resolved_threads <= 1 {
             if rayon::current_thread_index().is_some() {
                 let pool = rayon::ThreadPoolBuilder::new()
                     .num_threads(1)
+                    .stack_size(WORKER_STACK_BYTES)
                     .thread_name(|i| format!("bitlock-worker-{}", i))
                     .build()
                     .map_err(|e| format!("failed building 1-thread rayon pool: {}", e))?;
@@ -325,6 +327,7 @@ impl MemBudget {
         }
         let pool = rayon::ThreadPoolBuilder::new()
             .num_threads(self.resolved_threads)
+            .stack_size(WORKER_STACK_BYTES)
             .thread_name(|i| format!("bitlock-worker-{}", i))
             .build()
             .map_err(|e| {

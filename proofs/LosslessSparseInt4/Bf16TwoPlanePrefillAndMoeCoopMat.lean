@@ -3,17 +3,17 @@ SPDX-License-Identifier: Apache-2.0
 Copyright (c) 2026 BitLock Maintainers & Contributors
 -/
 /-
-  LosslessSparseInt4.D2pPrefillAndMoeCoopMat
+  LosslessSparseInt4.Bf16TwoPlanePrefillAndMoeCoopMat
   ==========================================
   Formal Lean 4.35.0 (`Init`-only) verification of Segment 19 (`PROTO_V6`
   pre-packed `rem0`/`rem1` + `int32` `tw32` + `4`-wide branchless pre-decoded
   Phase E Row-CSR) and Segment 20 (compact grouped-route `MoE` `CoopMat`
-  prefill) optimizations for `U-D2P-BF16(4)`.
+  prefill) optimizations for `BF16 two-plane(4)`.
 
   Used by:
-    - `gpu_vulkan/epilogue/d2p_act_slice.comp` (`PROTO_V6` `m1_v4` packing)
-    - `gpu_vulkan/gemm/gemm_d2p_bf16_sint8_coop.comp` (`PROTO_V6` Phase D & E)
-    - `gpu_vulkan/moe/gemm_d2p_bf16_sint8_coop_moe.comp` (Segment 20)
+    - `gpu_vulkan/epilogue/bf16_two_plane_act_slice.comp` (`PROTO_V6` `m1_v4` packing)
+    - `gpu_vulkan/gemm/gemm_bf16_two_plane_sint8_coop.comp` (`PROTO_V6` Phase D & E)
+    - `gpu_vulkan/moe/gemm_bf16_two_plane_sint8_coop_moe.comp` (Segment 20)
     - `LosslessSparseInt4.AxiomAudit`
 
   Calls:
@@ -22,13 +22,13 @@ Copyright (c) 2026 BitLock Maintainers & Contributors
 
 import LosslessSparseInt4.UniversalVulkanRuntimeComplexity
 
-namespace LosslessSparseInt4.D2pPrefillAndMoeCoopMat
+namespace LosslessSparseInt4.Bf16TwoPlanePrefillAndMoeCoopMat
 
 open LosslessSparseInt4.UniversalVulkanRuntimeComplexity
 
 /-! ### 1. Segment 19 (`PROTO_V6`) — Pre-Packed `rem0`/`rem1` `32`-Bit Bitfield, `int32` `tw32`, & `4`-Wide Branchless Pre-Decoded Phase E Row-CSR -/
 
-/-- `PROTO_V6` `d2p_act_slice.comp` `32`-bit packed metadata word `m1_z` (`eActTop[0..7]`,
+/-- `PROTO_V6` `bf16_two_plane_act_slice.comp` `32`-bit packed metadata word `m1_z` (`eActTop[0..7]`,
     `hasRem0[8]`, `hasRem1[9]`, `hasSlowRem[10]`, `hasB1[11]`, `colL[12..17]`, `sh[18..20]`,
     and `9`-bit signed `xSig ∈ [-255..255]` in `[23..31]`). -/
 def packActMetaV6 (eActTop : Nat) (hasRem0 hasRem1 hasSlowRem hasB1 : Bool)
@@ -46,8 +46,8 @@ def packActMetaV6 (eActTop : Nat) (hasRem0 hasRem1 hasSlowRem hasB1 : Bool)
 def protoV6CsrChunk (ldsTotalU32 wgMRows : Nat) : Nat :=
   min ((((ldsTotalU32 - 4 * wgMRows) / (2 * wgMRows)) / 4) * 4) 60
 
-/-- `PROTO_V6` Phase E pre-decoded `wPk × xPk` finite product `(ps, pe)` (`d2pPackBf16DyadicU32` on both). -/
-def d2pCsrProdPredecodedV6 (wPk xPk : BitVec 32) : Int × Int :=
+/-- `PROTO_V6` Phase E pre-decoded `wPk × xPk` finite product `(ps, pe)` (`bf16TwoPlanePackBf16DyadicU32` on both). -/
+def bf16TwoPlaneCsrProdPredecodedV6 (wPk xPk : BitVec 32) : Int × Int :=
   ((wPk.sshiftRight 16).toInt * (xPk.sshiftRight 16).toInt,
    ((wPk &&& 0xFFFF#32).toNat : Int) + ((xPk &&& 0xFFFF#32).toNat : Int) - 512)
 
@@ -146,7 +146,7 @@ private theorem packActMetaV6_toNat
   rw [Nat.shiftLeft_eq, Nat.or_comm] at s6; rw [s6]
   omega
 
-private theorem proto_v6_part1_packActMetaV6
+private theorem stage1_packActMeta
     (eActTop colL sh : Nat) (hasRem0 hasRem1 hasSlowRem hasB1 : Bool) (xSig : Int)
     (hE : eActTop < 256) (hC : colL < 64) (hS : sh < 8) (hXLo : -255 ≤ xSig) (hXHi : xSig ≤ 255) :
     let w := packActMetaV6 eActTop hasRem0 hasRem1 hasSlowRem hasB1 colL sh xSig
@@ -193,12 +193,12 @@ private theorem proto_v6_part1_packActMetaV6
     dsimp only [low23]; omega
   · exact bv32_sshiftRight23_exact _ hi9 low23 xSig hWToNat hLowLt hXLo hXHi rfl
 
-private theorem proto_v6_part4_csrChunk
+private theorem stage4_csrChunk
     (sg : VulkanSubgroupSize) (wg : VulkanWorkgroupSize) (cmM cmN : Nat)
     (hShape : (cmM, cmN) ∈ [(16, 16), (8, 16), (8, 8)])
     (hSg : sg.toNat ≥ 16) (hWgGe : wg.toNat ≥ sg.toNat) (hWgLe : wg.toNat ≤ 256)
-    (hLds : d2pCoopMatSimultaneousSharedBytes sg wg cmM cmN 16 ≤ 16384) :
-    let ldsB := d2pCoopMatSimultaneousSharedBytes sg wg cmM cmN 16
+    (hLds : bf16TwoPlaneCoopMatSimultaneousSharedBytes sg wg cmM cmN 16 ≤ 16384) :
+    let ldsB := bf16TwoPlaneCoopMatSimultaneousSharedBytes sg wg cmM cmN 16
     let (mSub, _) := coopMatWgSubgrid (wg.toNat / sg.toNat)
     let wgMRows := mSub * cmM
     let ldsU32 := ldsB / 4
@@ -210,8 +210,8 @@ private theorem proto_v6_part4_csrChunk
   rcases hS with ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ <;>
   cases sg <;> cases wg <;> revert hSg hWgGe hWgLe hLds <;> decide
 
-/-- **Supporting Theorem (`d2p_coopmat_proto_v6_prepacked_rem01_and_branchless_csr4_exact` — `Core Rule 13`):**
-    Certifies all `PROTO_V6` (`d2p_act_slice.comp` pre-packed `rem0`/`rem1` + `gemm_d2p_bf16_sint8_coop.comp`
+/-- **Supporting Theorem (`bf16_two_plane_coopmat_prepacked_rem0_rem1_and_branchless_csr4_exact` — `Core Rule 13`):**
+    Certifies all `PROTO_V6` (`bf16_two_plane_act_slice.comp` pre-packed `rem0`/`rem1` + `gemm_bf16_two_plane_sint8_coop.comp`
     `int32` `tw32` & `4`-wide branchless pre-decoded Phase E Row-CSR) invariants:
     1. `packActMetaV6` round-trips all `8` bitfields (`eActTop`, `hasRem0`, `hasRem1`, `hasSlowRem`, `hasB1`,
        `colL < 64`, `sh < 8`, and `9`-bit signed `xSig ∈ [-255..255]` via `sshiftRight 23`) bit-exact with `0` collisions.
@@ -220,16 +220,16 @@ private theorem proto_v6_part4_csrChunk
        `|(dense64 << wshRem) + tw32| < 2^54 < 2^61`.
     3. For every `64`-bit mask with `2` distinct bits `c0 < c1 < 64`, `c0` is the minimum and `c1` is the maximum
        element of `{c0, c1}`, so `(findLSB, findMSB)` recovers both columns with `0` omissions.
-    4. Across all `5` HW `CoopMat` shapes and all valid `(sg, wg)` with `d2pCoopMatSimultaneousSharedBytes ≤ 16,384`,
+    4. Across all `5` HW `CoopMat` shapes and all valid `(sg, wg)` with `bf16TwoPlaneCoopMatSimultaneousSharedBytes ≤ 16,384`,
        `protoV6CsrChunk` satisfies `4 ≤ CSR_CHUNK ≤ 60`, `CSR_CHUNK % 4 = 0`, and
        `4 * wgMRows + 2 * wgMRows * CSR_CHUNK ≤ ldsTotalU32 ≤ 4,096` (`≤ 16,384 B` LDS, `0 OpUDiv`).
-    5. Pre-decoded `d2pCsrProdPredecodedV6 (d2pPackBf16DyadicU32 w16) (d2pPackBf16DyadicU32 x16)`:
+    5. Pre-decoded `bf16TwoPlaneCsrProdPredecodedV6 (bf16TwoPlanePackBf16DyadicU32 w16) (bf16TwoPlanePackBf16DyadicU32 x16)`:
        (a) gives `ps = 0` on zero or padded `(0, 0)` entries (`0` contribution, `0` overflow flag),
        (b) equals exact `bf16ProdLeaf w16 x16` on all finite non-zero `BF16` pairs (normal & subnormal),
        (c) accumulates up to `60` windowed entries (`CSR_CHUNK ≤ 60`) with `|csrWin| < 2^53` AND
            `|csrWin * 2^8| ≤ 2,144,872,300,544,000,000 < 2^61` (overflow-free without `csr_cnt`, safe at `csr_base = e_acc + 8`),
        (d) preserves `nf_csr ∈ {1, 2, 3}` verbatim across finite chunks (`ieeeNonFinAddCode2 nf 0 = nf`). -/
-theorem d2p_coopmat_proto_v6_prepacked_rem01_and_branchless_csr4_exact :
+theorem bf16_two_plane_coopmat_prepacked_rem0_rem1_and_branchless_csr4_exact :
     (∀ (eActTop colL sh : Nat) (hasRem0 hasRem1 hasSlowRem hasB1 : Bool) (xSig : Int),
       eActTop < 256 → colL < 64 → sh < 8 → -255 ≤ xSig → xSig ≤ 255 →
       let w := packActMetaV6 eActTop hasRem0 hasRem1 hasSlowRem hasB1 colL sh xSig
@@ -255,7 +255,7 @@ theorem d2p_coopmat_proto_v6_prepacked_rem01_and_branchless_csr4_exact :
     (∀ (sg : VulkanSubgroupSize) (wg : VulkanWorkgroupSize) (cmM cmN : Nat),
       (cmM, cmN) ∈ [(16, 16), (8, 16), (8, 8)] →
       sg.toNat ≥ 16 → wg.toNat ≥ sg.toNat → wg.toNat ≤ 256 →
-      let ldsB := d2pCoopMatSimultaneousSharedBytes sg wg cmM cmN 16
+      let ldsB := bf16TwoPlaneCoopMatSimultaneousSharedBytes sg wg cmM cmN 16
       ldsB ≤ 16384 →
       let (mSub, _) := coopMatWgSubgrid (wg.toNat / sg.toNat)
       let wgMRows := mSub * cmM
@@ -265,19 +265,19 @@ theorem d2p_coopmat_proto_v6_prepacked_rem01_and_branchless_csr4_exact :
       4 * wgMRows + 2 * wgMRows * chunk ≤ ldsU32 ∧ ldsU32 ≤ 4096) ∧
     (∀ (w16 x16 : Nat), w16 < 65536 → x16 < 65536 →
       (w16 % 32768 = 0 ∨ x16 % 32768 = 0 →
-        (d2pCsrProdPredecodedV6 (d2pPackBf16DyadicU32 w16) (d2pPackBf16DyadicU32 x16)).1 = 0) ∧
-      (d2pCsrProdPredecodedV6 0#32 (d2pPackBf16DyadicU32 x16)).1 = 0 ∧
+        (bf16TwoPlaneCsrProdPredecodedV6 (bf16TwoPlanePackBf16DyadicU32 w16) (bf16TwoPlanePackBf16DyadicU32 x16)).1 = 0) ∧
+      (bf16TwoPlaneCsrProdPredecodedV6 0#32 (bf16TwoPlanePackBf16DyadicU32 x16)).1 = 0 ∧
       (w16 % 32768 ≠ 0 → (w16 / 128) % 256 ≠ 255 →
        x16 % 32768 ≠ 0 → (x16 / 128) % 256 ≠ 255 →
-        d2pCsrProdPredecodedV6 (d2pPackBf16DyadicU32 w16) (d2pPackBf16DyadicU32 x16) =
+        bf16TwoPlaneCsrProdPredecodedV6 (bf16TwoPlanePackBf16DyadicU32 w16) (bf16TwoPlanePackBf16DyadicU32 x16) =
         bf16ProdLeaf w16 x16)) ∧
     (∀ (csrBase : Int) (items : List (Int × Int)),
       items.length ≤ 60 →
       (∀ p ∈ items, p.1.natAbs ≤ 65025 ∧ csrBase ≤ p.2 ∧ p.2 < csrBase + 32) →
-      (d2pCsrWin32Accum csrBase items).natAbs ≤ 60 * 65025 * 2 ^ 31 ∧
-      (d2pCsrWin32Accum csrBase items * 256).natAbs < 2 ^ 61) ∧
+      (bf16TwoPlaneCsrWin32Accum csrBase items).natAbs ≤ 60 * 65025 * 2 ^ 31 ∧
+      (bf16TwoPlaneCsrWin32Accum csrBase items * 256).natAbs < 2 ^ 61) ∧
     (∀ (nf : Fin 4), ieeeNonFinAddCode2 nf 0 = nf) := by
-  refine ⟨proto_v6_part1_packActMetaV6, ?_, ?_, proto_v6_part4_csrChunk, ?_, ?_, ?_⟩
+  refine ⟨stage1_packActMeta, ?_, ?_, stage4_csrChunk, ?_, ?_, ?_⟩
   · intro w0 w1 xs0 xs1 sh0 sh1 hasB1 dense64 hw0l hw0h hw1l hw1h hx0l hx0h hx1l hx1h hs0 hs1 hD
     have hP0 : (w0 * xs0).natAbs ≤ 32768 * 255 := by
       have : w0.natAbs ≤ 32768 := by omega
@@ -297,24 +297,24 @@ theorem d2p_coopmat_proto_v6_prepacked_rem01_and_branchless_csr4_exact :
     cases hasB1 <;> simp only [Bool.false_eq_true, ↓reduceIte] at hD ⊢ <;> omega
   · intro c0 c1 h01 h1; omega
   · intro w16 x16 hW hX
-    have hV5 := d2p_coopmat_proto_v5_coalesced_xt_rem12_and_fast_csr_exact.1
+    have hV5 := bf16_two_plane_coopmat_coalesced_xt_rem12_and_fast_csr_exact.1
     refine ⟨?_, ?_, ?_⟩
     · intro hZ
-      unfold d2pCsrProdPredecodedV6
+      unfold bf16TwoPlaneCsrProdPredecodedV6
       rcases hZ with hW0 | hX0
-      · have hPk0 : d2pPackBf16DyadicU32 w16 = 0#32 := (hV5 w16 hW).1.mpr (Or.inl hW0)
+      · have hPk0 : bf16TwoPlanePackBf16DyadicU32 w16 = 0#32 := (hV5 w16 hW).1.mpr (Or.inl hW0)
         simp [hPk0]
-      · have hPk0 : d2pPackBf16DyadicU32 x16 = 0#32 := (hV5 x16 hX).1.mpr (Or.inl hX0)
+      · have hPk0 : bf16TwoPlanePackBf16DyadicU32 x16 = 0#32 := (hV5 x16 hX).1.mpr (Or.inl hX0)
         simp [hPk0]
-    · unfold d2pCsrProdPredecodedV6; simp
+    · unfold bf16TwoPlaneCsrProdPredecodedV6; simp
     · intro hWNz hWFin hXNz hXFin
       have hWL := (hV5 w16 hW).2 hWNz (by omega)
       have hXL := (hV5 x16 hX).2 hXNz (by omega)
-      unfold d2pCsrProdPredecodedV6 bf16ProdLeaf
+      unfold bf16TwoPlaneCsrProdPredecodedV6 bf16ProdLeaf
       dsimp only []
       rw [hWL.1, hXL.1]
-      have hWE : (((d2pPackBf16DyadicU32 w16) &&& 0xFFFF#32).toNat : Int) = (bf16ToDyadicPair w16).2 + 256 := by omega
-      have hXE : (((d2pPackBf16DyadicU32 x16) &&& 0xFFFF#32).toNat : Int) = (bf16ToDyadicPair x16).2 + 256 := by omega
+      have hWE : (((bf16TwoPlanePackBf16DyadicU32 w16) &&& 0xFFFF#32).toNat : Int) = (bf16ToDyadicPair w16).2 + 256 := by omega
+      have hXE : (((bf16TwoPlanePackBf16DyadicU32 x16) &&& 0xFFFF#32).toNat : Int) = (bf16ToDyadicPair x16).2 + 256 := by omega
       rw [hWE, hXE]; ext <;> omega
   · intro csrBase items hLen hAll
     have hMain : ∀ (l : List (Int × Int)) (init : Int),
@@ -337,14 +337,14 @@ theorem d2p_coopmat_proto_v6_prepacked_rem01_and_branchless_csr4_exact :
         have hStep : (tl.length + 1) * (65025 * 2 ^ 31) = tl.length * (65025 * 2 ^ 31) + 65025 * 2 ^ 31 := by
           rw [Nat.add_mul, Nat.one_mul]
         omega
-    have hB : (d2pCsrWin32Accum csrBase items).natAbs ≤ items.length * (65025 * 2 ^ 31) := by
-      unfold d2pCsrWin32Accum
+    have hB : (bf16TwoPlaneCsrWin32Accum csrBase items).natAbs ≤ items.length * (65025 * 2 ^ 31) := by
+      unfold bf16TwoPlaneCsrWin32Accum
       have h0 := hMain items 0 hAll
       simpa using h0
     have hMul : items.length * (65025 * 2 ^ 31) ≤ 60 * 65025 * 2 ^ 31 := by
       have := Nat.mul_le_mul_right (65025 * 2 ^ 31) hLen
       simpa [Nat.mul_assoc] using this
-    have hW : (d2pCsrWin32Accum csrBase items).natAbs ≤ 60 * 65025 * 2 ^ 31 := Nat.le_trans hB hMul
+    have hW : (bf16TwoPlaneCsrWin32Accum csrBase items).natAbs ≤ 60 * 65025 * 2 ^ 31 := Nat.le_trans hB hMul
     refine ⟨hW, ?_⟩
     rw [Int.natAbs_mul, show (256 : Int).natAbs = 256 by decide]
     omega
@@ -353,12 +353,12 @@ theorem d2p_coopmat_proto_v6_prepacked_rem01_and_branchless_csr4_exact :
 
 /-! ### 2. Segment 19 (`PROTO_V7`) — `rem2` in `m1_y`, Branchless Hoisted `rem0`, `int64` `tw64`, & `csr_base = e_acc - 8` -/
 
-/-- **Supporting Theorem (`d2p_coopmat_proto_v7_rem2_tw64_and_csr_base_exact`):**
+/-- **Supporting Theorem (`bf16_two_plane_coopmat_rem2_tw64_and_csr_base_exact`):**
     Formally certifies the four `PROTO_V7` exact-integer upgrades over `PROTO_V6`:
     1. **Exact `m1_x` (`hasRem2` bit `8` + `rem1`) & `m1_y` (`rem2`) round-trip:**
        Packing `hasRem2` in bit `8` of `m1_x` and `(colL2, sh2, xs2)` in `m1_y` via
        `packActMetaV6` is bit-exact (`0` extra LDS or global bytes).
-    2. **Branchless `rem0` identity:** When `hasRem0 = false`, `d2p_act_slice.comp` stores
+    2. **Branchless `rem0` identity:** When `hasRem0 = false`, `bf16_two_plane_act_slice.comp` stores
        `colL0 = 0, sh0 = 0, xs0 = 0`, so `t0 = (w0 * xs0) * 2^sh0 = 0` unconditionally
        (hoisting `rem0` LDS loads beside `w_m1`/`c_last` is bit-identical to branching).
     3. **3-remainder exact `int32` per-term & `int64` `tw64` (`signed61`) bounds:**
@@ -367,9 +367,9 @@ theorem d2p_coopmat_proto_v6_prepacked_rem01_and_branchless_csr4_exact :
        strictly inside `int64` (`|tw64| ≤ 3,208,642,560 < 2^32 < 2^61`), and
        `(dense64 << wsh_rem) + tw64` stays strictly inside `signed61` (`< 2^54 < 2^61`).
     4. **Lowered Phase E anchor `csr_base = e_acc - 8`:**
-       Instantiates `d2pCsrWin32Accum` at `csrBase = eAcc - 8` (`mt0 - 32776`), preserving
+       Instantiates `bf16TwoPlaneCsrWin32Accum` at `csrBase = eAcc - 8` (`mt0 - 32776`), preserving
        `|csr_win| ≤ 60 * 65025 * 2^31 < 2^53 < 2^61` for every chunk of length `≤ 60`. -/
-theorem d2p_coopmat_proto_v7_rem2_tw64_and_csr_base_exact :
+theorem bf16_two_plane_coopmat_rem2_tw64_and_csr_base_exact :
     (∀ (hasRem2 : Bool) (colL1 sh1 colL2 sh2 : Nat) (xs1 xs2 : Int),
         colL1 < 64 → sh1 < 8 → -255 ≤ xs1 → xs1 ≤ 255 →
         colL2 < 64 → sh2 < 8 → -255 ≤ xs2 → xs2 ≤ 255 →
@@ -401,12 +401,12 @@ theorem d2p_coopmat_proto_v7_rem2_tw64_and_csr_base_exact :
     (∀ (eAcc : Int) (items : List (Int × Int)),
         items.length ≤ 60 →
         (∀ p ∈ items, p.1.natAbs ≤ 65025 ∧ (eAcc - 8) ≤ p.2 ∧ p.2 < (eAcc - 8) + 32) →
-        (d2pCsrWin32Accum (eAcc - 8) items).natAbs ≤ 60 * 65025 * 2 ^ 31 ∧
-        (d2pCsrWin32Accum (eAcc - 8) items).natAbs < 2 ^ 53) := by
+        (bf16TwoPlaneCsrWin32Accum (eAcc - 8) items).natAbs ≤ 60 * 65025 * 2 ^ 31 ∧
+        (bf16TwoPlaneCsrWin32Accum (eAcc - 8) items).natAbs < 2 ^ 53) := by
   refine ⟨?_, ?_, ?_, ?_⟩
   · intro hasRem2 colL1 sh1 colL2 sh2 xs1 xs2 hC1 hS1 hX1l hX1h hC2 hS2 hX2l hX2h
-    have hMx := proto_v6_part1_packActMetaV6 0 colL1 sh1 hasRem2 false false false xs1 (by decide) hC1 hS1 hX1l hX1h
-    have hMy := proto_v6_part1_packActMetaV6 0 colL2 sh2 false false false false xs2 (by decide) hC2 hS2 hX2l hX2h
+    have hMx := stage1_packActMeta 0 colL1 sh1 hasRem2 false false false xs1 (by decide) hC1 hS1 hX1l hX1h
+    have hMy := stage1_packActMeta 0 colL2 sh2 false false false false xs2 (by decide) hC2 hS2 hX2l hX2h
     exact ⟨hMx.2.1, hMx.2.2.2.2.2.1, hMx.2.2.2.2.2.2.1, hMx.2.2.2.2.2.2.2,
            hMy.2.2.2.2.2.1, hMy.2.2.2.2.2.2.1, hMy.2.2.2.2.2.2.2⟩
   · intro w0; simp
@@ -427,25 +427,25 @@ theorem d2p_coopmat_proto_v7_rem2_tw64_and_csr_base_exact :
     dsimp only []
     cases hasB1 <;> simp only [Bool.false_eq_true, ↓reduceIte] at hD ⊢ <;> omega
   · intro eAcc items hLen hAll
-    have hV6 := d2p_coopmat_proto_v6_prepacked_rem01_and_branchless_csr4_exact.2.2.2.2.2.1 (eAcc - 8) items hLen hAll
+    have hV6 := bf16_two_plane_coopmat_prepacked_rem0_rem1_and_branchless_csr4_exact.2.2.2.2.2.1 (eAcc - 8) items hLen hAll
     exact ⟨hV6.1, by omega⟩
 
-/-! ### 3. Segment 19 (`PROTO_V8`) — `hi32` `signed61` Equivalence, Branchless Unified Fast-Add, & `fl0` `12b+17b` Packing -/
+/-! ### 3. Segment 19 (`PROTO_V8`) — `hi32` `signed61` Equivalence, Branchless Unified Fast-Add, & `flags0` `12b+17b` Packing -/
 
 /-- `PROTO_V8` `32`-bit high-word `signed61` check (`uint(x >> 32) + 0x20000000 < 0x40000000`). -/
-def d2pInSigned61Hi32 (x : BitVec 64) : Bool :=
+def bf16TwoPlaneInSigned61Hi32 (x : BitVec 64) : Bool :=
   (((x >>> 32).truncate 32) + 0x20000000#32).toNat < 0x40000000
 
-/-- `PROTO_V8` `fl0` packed word (`hasDirty[0] | nonfin[1..2] | mergeCount[3..19] | (eDirtyMax+2048)[20..31]`). -/
-def packFl0V8 (hasDirty : Bool) (nonfin mergeCount : Nat) (eDirtyMax : Int) : BitVec 32 :=
+/-- `PROTO_V8` `flags0` packed word (`hasDirty[0] | nonfin[1..2] | mergeCount[3..19] | (eDirtyMax+2048)[20..31]`). -/
+def packFlags0V8 (hasDirty : Bool) (nonfin mergeCount : Nat) (eDirtyMax : Int) : BitVec 32 :=
   (if hasDirty then 1#32 else 0#32) |||
   ((BitVec.ofNat 32 (nonfin % 4)) <<< 1) |||
   ((BitVec.ofNat 32 (mergeCount % 131072)) <<< 3) |||
   ((BitVec.ofNat 32 ((eDirtyMax + 2048).toNat % 4096)) <<< 20)
 
-private theorem d2pInSigned61Hi32_eq_full (x : BitVec 64) :
-    d2pInSigned61Hi32 x = inSigned61Range64 x := by
-  unfold d2pInSigned61Hi32 inSigned61Range64
+private theorem bf16TwoPlaneInSigned61Hi32_eq_full (x : BitVec 64) :
+    bf16TwoPlaneInSigned61Hi32 x = inSigned61Range64 x := by
+  unfold bf16TwoPlaneInSigned61Hi32 inSigned61Range64
   have hLt : x.toNat < 2 ^ 64 := x.isLt
   have hHi : ((x >>> 32).truncate 32).toNat = x.toNat / 2 ^ 32 := by
     change ((x >>> 32).setWidth 32).toNat = x.toNat / 2 ^ 32
@@ -462,16 +462,16 @@ private theorem d2pInSigned61Hi32_eq_full (x : BitVec 64) :
       ((x.toNat + 0x2000000000000000) % 2 ^ 64 < 0x4000000000000000) := by omega
   exact decide_eq_decide.mpr hEq
 
-private theorem packFl0V8_toNat
+private theorem packFlags0V8_toNat
     (hasDirty : Bool) (nonfin mergeCount : Nat) (eDirtyMax : Int)
     (hNf : nonfin < 4) (hMc : mergeCount < 131072) (hELo : -2048 ≤ eDirtyMax) (hEHi : eDirtyMax ≤ 2047) :
-    (packFl0V8 hasDirty nonfin mergeCount eDirtyMax).toNat =
+    (packFlags0V8 hasDirty nonfin mergeCount eDirtyMax).toNat =
       (if hasDirty then 1 else 0) + nonfin * 2 + mergeCount * 8 + (eDirtyMax + 2048).toNat * 1048576 := by
   let f0 : Nat := if hasDirty then 1 else 0
   let eOff : Nat := (eDirtyMax + 2048).toNat
   have hf0 : f0 ≤ 1 := by cases hasDirty <;> decide
   have hEOff : eOff < 4096 := by omega
-  unfold packFl0V8
+  unfold packFlags0V8
   have hNfM : nonfin % 4 = nonfin := Nat.mod_eq_of_lt hNf
   have hMcM : mergeCount % 131072 = mergeCount := Nat.mod_eq_of_lt hMc
   have hEM : eOff % 4096 = eOff := Nat.mod_eq_of_lt hEOff
@@ -495,22 +495,22 @@ private theorem packFl0V8_toNat
   rw [Nat.shiftLeft_eq, Nat.or_comm] at s3; rw [s3]
   omega
 
-/-- **Supporting Theorem (`d2p_coopmat_proto_v8_branchless_fast_add_and_fl0_pack_exact`):**
-    Formally certifies the four `PROTO_V8` exact-integer upgrades in `gemm_d2p_bf16_sint8_coop.comp`:
-    1. **High-32-bit `signed61` equivalence:** `d2pInSigned61Hi32 x = inSigned61Range64 x` for all
+/-- **Supporting Theorem (`bf16_two_plane_coopmat_branchless_fast_add_and_flags0_pack_exact`):**
+    Formally certifies the four `PROTO_V8` exact-integer upgrades in `gemm_bf16_two_plane_sint8_coop.comp`:
+    1. **High-32-bit `signed61` equivalence:** `bf16TwoPlaneInSigned61Hi32 x = inSigned61Range64 x` for all
        `x : BitVec 64` (`2` `32`-bit ops instead of `4` `64`-bit ops, zero carry from low `32` bits).
-    2. **`fl0` `12b + 17b` packing round-trip:** Moving `eDirtyMax ∈ [-2048, 2047]` into `fl0[20..31]`
-       and `mergeCount < 131,072` into `fl0[3..19]` round-trips all `4` fields bit-exactly while
+    2. **`flags0` `12b + 17b` packing round-trip:** Moving `eDirtyMax ∈ [-2048, 2047]` into `flags0[20..31]`
+       and `mergeCount < 131,072` into `flags0[3..19]` round-trips all `4` fields bit-exactly while
        leaving `mt0..7` as unpacked `int e_acc` (`0` pack/unpack in Phase D).
     3. **Hoisted `w_c1`/`w_c2` MAD identity:** `wHi * w_c1 + wLo * w_c2` equals `w_bot` across
        both `hasB1 = false` and `hasB1 = true`.
-    4. **Phase E `csr_base = e_acc - 4` bound:** Instantiates `d2pCsrWin32Accum` at `eAcc - 4`
+    4. **Phase E `csr_base = e_acc - 4` bound:** Instantiates `bf16TwoPlaneCsrWin32Accum` at `eAcc - 4`
        with `|csr_win| < 2^53 < 2^61` for every chunk of length `≤ 60`. -/
-theorem d2p_coopmat_proto_v8_branchless_fast_add_and_fl0_pack_exact :
-    (∀ x : BitVec 64, d2pInSigned61Hi32 x = inSigned61Range64 x) ∧
+theorem bf16_two_plane_coopmat_branchless_fast_add_and_flags0_pack_exact :
+    (∀ x : BitVec 64, bf16TwoPlaneInSigned61Hi32 x = inSigned61Range64 x) ∧
     (∀ (hasDirty : Bool) (nonfin mergeCount : Nat) (eDirtyMax : Int),
         nonfin < 4 → mergeCount < 131072 → -2048 ≤ eDirtyMax → eDirtyMax ≤ 2047 →
-        let fw := packFl0V8 hasDirty nonfin mergeCount eDirtyMax
+        let fw := packFlags0V8 hasDirty nonfin mergeCount eDirtyMax
         ((fw &&& 1#32) != 0#32) = hasDirty ∧
         ((fw >>> 1) &&& 3#32).toNat = nonfin ∧
         ((fw >>> 3) &&& 0x1FFFF#32).toNat = mergeCount ∧
@@ -521,14 +521,14 @@ theorem d2p_coopmat_proto_v8_branchless_fast_add_and_fl0_pack_exact :
     (∀ (eAcc : Int) (items : List (Int × Int)),
         items.length ≤ 60 →
         (∀ p ∈ items, p.1.natAbs ≤ 65025 ∧ (eAcc - 4) ≤ p.2 ∧ p.2 < (eAcc - 4) + 32) →
-        (d2pCsrWin32Accum (eAcc - 4) items).natAbs < 2 ^ 53) := by
-  refine ⟨d2pInSigned61Hi32_eq_full, ?_, ?_, ?_⟩
+        (bf16TwoPlaneCsrWin32Accum (eAcc - 4) items).natAbs < 2 ^ 53) := by
+  refine ⟨bf16TwoPlaneInSigned61Hi32_eq_full, ?_, ?_, ?_⟩
   · intro hasDirty nonfin mergeCount eDirtyMax hNf hMc hELo hEHi
-    have hFw := packFl0V8_toNat hasDirty nonfin mergeCount eDirtyMax hNf hMc hELo hEHi
+    have hFw := packFlags0V8_toNat hasDirty nonfin mergeCount eDirtyMax hNf hMc hELo hEHi
     let f0 : Nat := if hasDirty then 1 else 0
     have hf0 : f0 ≤ 1 := by cases hasDirty <;> decide
     refine ⟨?_, ?_, ?_, ?_⟩
-    · change ((packFl0V8 hasDirty nonfin mergeCount eDirtyMax &&& (1#32 <<< 0)) != 0#32) = hasDirty
+    · change ((packFlags0V8 hasDirty nonfin mergeCount eDirtyMax &&& (1#32 <<< 0)) != 0#32) = hasDirty
       rw [bv32_bit_mask_eq_decide _ 0 (by decide), hFw]
       have : ((if hasDirty then 1 else 0) + nonfin * 2 + mergeCount * 8 + (eDirtyMax + 2048).toNat * 1048576) / 2 ^ 0 % 2 = f0 := by omega
       rw [this]; exact decide_bool_to_nat_eq_one hasDirty
@@ -541,10 +541,10 @@ theorem d2p_coopmat_proto_v8_branchless_fast_add_and_fl0_pack_exact :
   · intro wHi wLo hasB1
     cases hasB1 <;> simp <;> omega
   · intro eAcc items hLen hAll
-    have hV6 := d2p_coopmat_proto_v6_prepacked_rem01_and_branchless_csr4_exact.2.2.2.2.2.1 (eAcc - 4) items hLen hAll
+    have hV6 := bf16_two_plane_coopmat_prepacked_rem0_rem1_and_branchless_csr4_exact.2.2.2.2.2.1 (eAcc - 4) items hLen hAll
     omega
 
-/-! ## Segment 20B — Grouped-Route MoE `CoopMat` (`WG_NCOLS = 16`, `D2pMoeSlabPack`, `d2p_cold_moe_uvec2`) -/
+/-! ## Segment 20B — Grouped-Route MoE `CoopMat` (`WG_NCOLS = 16`, `Bf16TwoPlaneMoeSlabPack`, `bf16_two_plane_cold_moe_uvec2`) -/
 
 /-- Worklist tile sizes emitted by `moe_bucket_routes` (`16`-route chunks) for one expert with `c` active routes. -/
 def moeWorklistExpertTiles : Nat → List Nat
@@ -595,7 +595,7 @@ private theorem moeWorklistAll_sum_and_bounds (cs : List Nat) :
     · exact hBounds k h1
     · exact ih.2 k h2
 
-/-- Geometry and shared-memory check for `gpu_vulkan/moe/gemm_d2p_bf16_sint8_coop_moe.comp` (`WG_NCOLS = 16`). -/
+/-- Geometry and shared-memory check for `gpu_vulkan/moe/gemm_bf16_two_plane_sint8_coop_moe.comp` (`WG_NCOLS = 16`). -/
 def moeCoopWgLdsSafe (cmM cmN sg wg : Nat) : Bool :=
   let wgNSub := if cmN == 16 then 1 else 2
   let maxMSub := if cmM == 16 then 4 else 8
@@ -623,7 +623,7 @@ def moeCoopWgLdsSafe (cmM cmN sg wg : Nat) : Bool :=
   (wgNCols * wgMRows ≤ ldsRouteBase) &&
   (4 ≤ csrChunk) && (csrChunk ≤ 60) && (csrChunk % 4 == 0)
 
-/-- All valid `(cmM, cmN, sg, wg)` specializations for `gemm_d2p_bf16_sint8_coop_moe.comp` across all `5` HW shapes. -/
+/-- All valid `(cmM, cmN, sg, wg)` specializations for `gemm_bf16_two_plane_sint8_coop_moe.comp` across all `5` HW shapes. -/
 def moeCoopAllValidConfigs : List (Nat × Nat × Nat × Nat) :=
   [ (16, 16, 32, 64), (16, 16, 32, 128), (16, 16, 32, 256),
     (16, 16, 64, 64), (16, 16, 64, 128), (16, 16, 64, 256),
@@ -633,12 +633,12 @@ def moeCoopAllValidConfigs : List (Nat × Nat × Nat × Nat) :=
     (8, 8, 16, 64),   (8, 8, 16, 128),   (8, 8, 16, 256),
     (8, 8, 32, 64),   (8, 8, 32, 128),   (8, 8, 32, 256) ]
 
-/-- `d2p_cold_moe_uvec2.comp` cold-pair `pair.y = (z_cold << 16) | tok` bit-packing helper. -/
+/-- `bf16_two_plane_cold_moe_uvec2.comp` cold-pair `pair.y = (z_cold << 16) | tok` bit-packing helper. -/
 def packMoeColdPairY (mode projKind kSlot tok : Nat) : BitVec 32 :=
   let zCold := if mode == 0 then kSlot * 2 + projKind else kSlot
   (BitVec.ofNat 32 zCold <<< 16) ||| BitVec.ofNat 32 tok
 
-/-- **Segment 20B (`gemm_d2p_bf16_sint8_coop_moe.comp`) Exactness & Roofline Theorem:**
+/-- **Segment 20B (`gemm_bf16_two_plane_sint8_coop_moe.comp`) Exactness & Roofline Theorem:**
     1. **Worklist Partition Completeness & Disjointness:** `moe_bucket_routes` `16`-route work tiles
        sum exactly to total active routes across all experts with every tile satisfying `1 ≤ count ≤ 16`.
     2. **Zero-`OpUDiv` `(tok, k_slot)` Recovery:** Given `sorted_routes_buf` `(tok = r / topK, r)`,
@@ -647,13 +647,13 @@ def packMoeColdPairY (mode projKind kSlot tok : Nat) : BitVec 32 :=
        `(cmM, cmN, sg, wg)` configuration (`lx ∈ {64, 128, 256}`), `WG_NCOLS = 16`, `WG_MROWS ≤ 64`,
        `LDS ≤ 14,784 B ≤ 16,384 B`, `4 ≤ CSR_CHUNK ≤ 60` (`% 4 = 0`), and both Phase E CSR staging
        and Phase F transpose stay strictly below `LDS_ROUTE_BASE` (`0` clobber of cached routes).
-    4. **`d2p_cold_moe_uvec2` Cold-Pair Bijection:** `packMoeColdPairY` round-trips `(zCold, tok)`
+    4. **`bf16_two_plane_cold_moe_uvec2` Cold-Pair Bijection:** `packMoeColdPairY` round-trips `(zCold, tok)`
        and recovers exact `(projKind, kSlot, routeIdx)` for both `mode = 0` (`gate`/`up`) and
        `mode = 1` (`down`) whenever `tok < 65536` and `2 * topK ≤ 65536`.
     5. **`OLMoE` `N = 128` Memory-Bound Roofline Corollary:** `N_eff = (128 * 8) / 64 = 16 < 178`
        (strictly inside RDNA 4's memory-bound speedup regime at canonical `382.8 TOPS` / `540.0 GB/s`)
        with `8×` less work (`1,024` vs `8,192`) and `8×` smaller compact `eo_bind` (`4 MiB` vs `32 MiB`). -/
-theorem d2p_moe_grouped_coopmat_worklist_lds_cold_and_roofline_exact :
+theorem bf16_two_plane_moe_grouped_coopmat_worklist_lds_cold_and_roofline_exact :
     (∀ cs : List Nat,
         (cs.flatMap moeWorklistExpertTiles).sum = cs.sum ∧
         (∀ k ∈ cs.flatMap moeWorklistExpertTiles, 1 ≤ k ∧ k ≤ 16)) ∧
@@ -731,18 +731,18 @@ theorem d2p_moe_grouped_coopmat_worklist_lds_cold_and_roofline_exact :
 
 /-- Exact `32`-octave signed integer window accumulator for slow remainders (`de ∈ [24..55]`)
     anchored at `eDeepLoEb = eActTop + 67` (`eDw = eTop + eActTop - 330`). -/
-def d2pDeepWin32Accum (eBaseEb : Int) : List (Int × Int) → Int
+def bf16TwoPlaneDeepWin32Accum (eBaseEb : Int) : List (Int × Int) → Int
   | [] => 0
   | (prod, xEb) :: rest =>
-      prod * ((2 ^ (xEb - eBaseEb).toNat : Nat) : Int) + d2pDeepWin32Accum eBaseEb rest
+      prod * ((2 ^ (xEb - eBaseEb).toNat : Nat) : Int) + bf16TwoPlaneDeepWin32Accum eBaseEb rest
 
-private theorem d2pDeepWin32Accum_natAbs_le (eBaseEb : Int) (items : List (Int × Int))
+private theorem bf16TwoPlaneDeepWin32Accum_natAbs_le (eBaseEb : Int) (items : List (Int × Int))
     (hAll : ∀ p ∈ items, p.1.natAbs ≤ 8323200 ∧ eBaseEb ≤ p.2 ∧ p.2 < eBaseEb + 32) :
-    (d2pDeepWin32Accum eBaseEb items).natAbs ≤ items.length * (8323200 * 2 ^ 31) := by
+    (bf16TwoPlaneDeepWin32Accum eBaseEb items).natAbs ≤ items.length * (8323200 * 2 ^ 31) := by
   induction items with
-  | nil => simp [d2pDeepWin32Accum]
+  | nil => simp [bf16TwoPlaneDeepWin32Accum]
   | cons hd tl ih =>
-    simp only [d2pDeepWin32Accum, List.length_cons]
+    simp only [bf16TwoPlaneDeepWin32Accum, List.length_cons]
     have hHd := hAll hd (List.mem_cons_self ..)
     have hTl := ih (fun p hp => hAll p (List.mem_cons_of_mem _ hp))
     have hSh : (hd.2 - eBaseEb).toNat ≤ 31 := by omega
@@ -750,7 +750,7 @@ private theorem d2pDeepWin32Accum_natAbs_le (eBaseEb : Int) (items : List (Int �
     have hTerm : (hd.1 * (2 ^ (hd.2 - eBaseEb).toNat : Nat)).natAbs ≤ 8323200 * 2 ^ 31 := by
       rw [Int.natAbs_mul, Int.natAbs_natCast]
       exact Nat.mul_le_mul hHd.1 hPow
-    have hAdd := Int.natAbs_add_le (hd.1 * (2 ^ (hd.2 - eBaseEb).toNat : Nat)) (d2pDeepWin32Accum eBaseEb tl)
+    have hAdd := Int.natAbs_add_le (hd.1 * (2 ^ (hd.2 - eBaseEb).toNat : Nat)) (bf16TwoPlaneDeepWin32Accum eBaseEb tl)
     have hStep : (tl.length + 1) * (8323200 * 2 ^ 31) = 8323200 * 2 ^ 31 + tl.length * (8323200 * 2 ^ 31) := by
       rw [Nat.add_mul, Nat.one_mul]; omega
     omega
@@ -763,11 +763,11 @@ private theorem d2pDeepWin32Accum_natAbs_le (eBaseEb : Int) (items : List (Int �
        (`exp_base - wsh_rem = e_top + e_act_top - 298`) and `e_deep_lo_eb = e_act_top + 67`
        (`e_dw = e_top + e_act_top - 330`) recover the exact dyadic exponent
        `(e_top - 141) + (x_eb - 256) = e_top + x_eb - 397` for every normal and subnormal finite `BF16` value. -/
-theorem d2p_coopmat_deep_win32_slow_rem_exact :
+theorem bf16_two_plane_coopmat_deep_win32_slow_rem_exact :
     (∀ (eBaseEb : Int) (items : List (Int × Int)),
         items.length ≤ 64 →
         (∀ p ∈ items, p.1.natAbs ≤ 8323200 ∧ eBaseEb ≤ p.2 ∧ p.2 < eBaseEb + 32) →
-        (d2pDeepWin32Accum eBaseEb items).natAbs < 2 ^ 60) ∧
+        (bf16TwoPlaneDeepWin32Accum eBaseEb items).natAbs < 2 ^ 60) ∧
     (∀ (eTop eActTop xEb : Int) (hasB1 : Bool),
         let expBase := eTop + eActTop - (if hasB1 then 290 else 282)
         let wshRem := if hasB1 then 8 else 16
@@ -775,7 +775,7 @@ theorem d2p_coopmat_deep_win32_slow_rem_exact :
         (xEb - (eActTop + 67)) + (eTop + eActTop - 330) = (eTop - 141) + (xEb - 256)) := by
   constructor
   · intro eBaseEb items hLen hAll
-    have hBound := d2pDeepWin32Accum_natAbs_le eBaseEb items hAll
+    have hBound := bf16TwoPlaneDeepWin32Accum_natAbs_le eBaseEb items hAll
     have hMax : items.length * (8323200 * 2 ^ 31) ≤ 64 * (8323200 * 2 ^ 31) :=
       Nat.mul_le_mul_right _ hLen
     have hLt : 64 * (8323200 * 2 ^ 31) < 2 ^ 60 := by decide
@@ -783,4 +783,4 @@ theorem d2p_coopmat_deep_win32_slow_rem_exact :
   · intro eTop eActTop xEb hasB1
     cases hasB1 <;> simp <;> omega
 
-end LosslessSparseInt4.D2pPrefillAndMoeCoopMat
+end LosslessSparseInt4.Bf16TwoPlanePrefillAndMoeCoopMat

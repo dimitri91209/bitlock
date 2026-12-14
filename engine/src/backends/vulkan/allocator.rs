@@ -6,7 +6,7 @@
 //!
 //! Stage 3 of the vendor-neutral Vulkan `1.3+` compute backend pipeline: eliminates steady-state
 //! `vkAllocateMemory` churn via `256`-byte-aligned `DEVICE_LOCAL` and `HOST_VISIBLE | HOST_COHERENT`
-//! memory slabs, maps physical-tail `LPB7` `Plane-B` remainders in host-coherent memory with zero
+//! memory slabs, maps physical-tail `ExactFunnel` `Plane-B` remainders in host-coherent memory with zero
 //! `VRAM` footprint and zero bulk Device-to-Host (`D2H`) downloads of `Plane-A`, imports foreign
 //! AMD HIP/ROCm `torch.cuda` device buffers zero-copy through `libhsa-runtime64` DMA-BUF export
 //! when `VK_EXT_external_memory_dma_buf` + `VK_KHR_external_memory_fd` are available, and provides
@@ -582,7 +582,7 @@ pub type VulkanBuffer = VulkanDeviceBuffer;
 // =============================================================================
 
 /// Persistent host-pinned Vulkan buffer mapped into GPU storage address space (`0` VRAM cost),
-/// mirroring `HipMappedHostBuffer` for physical-tail `LPB7` `ExactFunnel` `Plane-B` remainders.
+/// mirroring `HipMappedHostBuffer` for physical-tail `ExactFunnel` `Plane-B` remainders.
 ///
 /// Exactness: Uses either zero-copy `VK_EXT_external_memory_host` import (when alignment matches
 /// `min_imported_host_pointer_alignment`) or a persistently mapped `HOST_VISIBLE | HOST_COHERENT`
@@ -1303,7 +1303,7 @@ impl VulkanStreamWorkspace {
 pub struct VulkanNvfp4Weights {
     pub b_w: VulkanDeviceBuffer,
     pub b_s: VulkanDeviceBuffer,
-    pub tensor_scale_s2: f32,
+    pub tensor_scale_secondary: f32,
     pub m: u32,
     pub k: u32,
     pub vram_bytes: usize,
@@ -1323,7 +1323,7 @@ impl GpuWeightHandle for VulkanNvfp4Weights {
 }
 
 /// Persistent Vulkan storage buffers for `ExactFunnel` Plane-A (`8.50` bits/weight) `GEMM` and `GEMV`.
-pub struct VulkanTcasPlaneAWeights {
+pub struct VulkanFunnelPlaneAWeights {
     pub b_qhi8: VulkanDeviceBuffer,
     pub b_emax: VulkanDeviceBuffer,
     pub m: u32,
@@ -1332,7 +1332,7 @@ pub struct VulkanTcasPlaneAWeights {
     pub h2d_ms: f64,
 }
 
-impl GpuWeightHandle for VulkanTcasPlaneAWeights {
+impl GpuWeightHandle for VulkanFunnelPlaneAWeights {
     #[inline]
     fn vram_bytes(&self) -> usize {
         self.vram_bytes
@@ -1345,7 +1345,7 @@ impl GpuWeightHandle for VulkanTcasPlaneAWeights {
 }
 
 /// Persistent Vulkan storage buffers for full-cascade lossless `BF16` (`q_hi8` + `u_lo4` + CSR residual).
-pub struct VulkanTcasFullBf16Weights {
+pub struct VulkanFullBf16Weights {
     pub b_qhi8: VulkanDeviceBuffer,
     pub b_ulo4: VulkanDeviceBuffer,
     pub b_emax: VulkanDeviceBuffer,
@@ -1361,7 +1361,7 @@ pub struct VulkanTcasFullBf16Weights {
     pub h2d_ms: f64,
 }
 
-impl GpuWeightHandle for VulkanTcasFullBf16Weights {
+impl GpuWeightHandle for VulkanFullBf16Weights {
     #[inline]
     fn vram_bytes(&self) -> usize {
         self.vram_bytes

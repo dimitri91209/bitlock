@@ -13,24 +13,24 @@
 #extension GL_EXT_integer_dot_product        : require
 #endif
 
-// gpu_vulkan/moe/gemv_d2p_bf16_fused_moe.comp — Single-Launch Slab-Batched Fused Stage-2 +
-// Stage-3 Hot Pure-Integer Decode GEMV for U-D2P-BF16(4) MoE Experts (0 OpTypeFloat, 0 OpUDiv,
+// gpu_vulkan/moe/gemv_bf16_two_plane_fused_moe.comp — Single-Launch Slab-Batched Fused Stage-2 +
+// Stage-3 Hot Pure-Integer Decode GEMV for BF16 two-plane (subfmt 32) MoE Experts (0 OpTypeFloat, 0 OpUDiv,
 // 0 B LDS, 0 Workgroup Barriers, 0 Inactive-Expert Dispatches).
 //
 // What this shader computes:
 //   1. Executes ALL active `top_k` routed experts in ONE Vulkan compute dispatch:
-//      - `pc.mode == 0u` (`gate + up`, `gz = 2 * top_k`): `proj_kind = gl_WorkGroupID.z & 1u`,
+//      - `push_consts.mode == 0u` (`gate + up`, `gz = 2 * top_k`): `proj_kind = gl_WorkGroupID.z & 1u`,
 //        `k_slot = gl_WorkGroupID.z >> 1u`, `x_row = tok`, `x_n_rows = n_tokens`, writing
 //        `gate` into `out_bf16_buf[0 .. n_routes * M)` and `up` into
 //        `out_bf16_buf[n_routes * M .. 2 * n_routes * M)`.
-//      - `pc.mode == 1u` (`down`, `gz = top_k`): `proj_kind = 2u`, `k_slot = gl_WorkGroupID.z`,
+//      - `push_consts.mode == 1u` (`down`, `gz = top_k`): `proj_kind = 2u`, `k_slot = gl_WorkGroupID.z`,
 //        `x_row = tok * top_k + k_slot`, `x_n_rows = n_tokens * top_k`, writing compact expert
 //        outputs directly into `out_bf16_buf[(tok * top_k + k_slot) * M + r]`.
 //   2. Maps each workgroup to `MOE_WG_ROWS = LX / 4` rows (64 rows at LX=256, 32 at LX=128) with
 //      4 consecutive lanes per row (`q = lid & 3`, 16 cols/lane) sweeping the full `K` dimension:
 //      - ZERO workgroup barriers and ZERO shared memory (`0 B` LDS) in the entire shader!
 //      - 100% coalesced 16 B `uvec4` `pa4` & 4 B `mLo3` loads, pure-VALU branchless unpack
-//        (`d2p_valu_branchless_pa8_and_mlo3_unpack_exact`, `0` `v_cmp`/`v_cndmask`/`s_wait_alu`),
+//        (`bf16_two_plane_valu_branchless_plane_a_and_mant_lo3_unpack_exact`, `0` `v_cmp`/`v_cndmask`/`s_wait_alu`),
 //        4-`blk64` 100%-SIMD batch merge, Lean-proved 16-octave exact tail window, 4-lane
 //        parallel 16 B coalesced `Row-CSR` BEFORE end-of-K 2-step quad DPP reduction (`masks 1
 //        & 2`, safe on all `SG in {8..128}`), and non-atomic paired 32-bit BF16 stores via
@@ -38,17 +38,17 @@
 //
 // Why its math is exact:
 //   Certified in UniversalVulkanRuntimeComplexity.lean
-//   (`d2p_valu_branchless_pa8_and_mlo3_unpack_exact`,
-//   `d2p_fast_pa8_xor80_unpack_and_16oct_tail_window_exact`, `voronoiDirtyGateCore13_sound`,
+//   (`bf16_two_plane_valu_branchless_plane_a_and_mant_lo3_unpack_exact`,
+//   `bf16_two_plane_fast_plane_a_xor80_unpack_and_16oct_tail_window_exact`, `voronoiDirtyGateCore13_sound`,
 //   `epilogue_hot_and_indirect_cold_uvec2_split_exact`).
 //
 // Used by:
-//   - `VulkanD2pMoeExpertsPlan` single-launch slab-batched decode (`N <= 8`).
+//   - `VulkanBf16TwoPlaneMoeExpertsPlan` single-launch slab-batched decode (`N <= 8`).
 //
 // Calls:
-//   - Pure-integer 32-bit / Lsi4U64 helpers in `gpu_vulkan/common/d2p_bf16_common.glsl`.
+//   - Pure-integer 32-bit / Lsi4U64 helpers in `gpu_vulkan/common/bf16_two_plane_common.glsl`.
 
-#include "d2p_bf16_common.glsl"
+#include "bf16_two_plane_common.glsl"
 
 LSI4_VK_DECLARE_LOCAL_SIZE_1D()
 
@@ -97,15 +97,15 @@ layout(push_constant) uniform PushConsts {
     uint mode;       // 0 = gate+up (gz = 2*top_k), 1 = down (gz = top_k)
     uint tok_offset;
     uint _pad0;
-} pc;
+} push_consts;
 
 const uint MOE_WG_ROWS = (LSI4_VK_SPEC_LOCAL_SIZE_X >= 4u) ? (LSI4_VK_SPEC_LOCAL_SIZE_X >> 2u) : 1u;
 
-uint d2p_load_bf16_halfword(uint elem) {
+uint bf16_two_plane_load_bf16_halfword(uint elem) {
     return (x_raw_buf.data[elem >> 1u] >> ((elem & 1u) << 4u)) & 0xFFFFu;
 }
 
-uvec4 d2p_shuffle_uvec4(uvec4 v, uint mask) {
+uvec4 bf16_two_plane_shuffle_uvec4(uvec4 v, uint mask) {
     return uvec4(
         subgroupShuffleXor(v.x, mask),
         subgroupShuffleXor(v.y, mask),
@@ -114,7 +114,7 @@ uvec4 d2p_shuffle_uvec4(uvec4 v, uint mask) {
     );
 }
 
-Lsi4I64 d2p_shuffle_i64(Lsi4I64 v, uint mask) {
+Lsi4I64 bf16_two_plane_shuffle_i64(Lsi4I64 v, uint mask) {
     uvec2 uv = lsi4_i64_to_uvec2(v);
     return lsi4_i64_from_uvec2(uvec2(subgroupShuffleXor(uv.x, mask), subgroupShuffleXor(uv.y, mask)));
 }
@@ -123,27 +123,27 @@ void main() {
     uint lid = gl_LocalInvocationID.x;
     uint r_wg = lid >> 2u;      // 0..MOE_WG_ROWS-1
     uint q = lid & 3u;          // 0..3 (16 cols per lane)
-    uint num_blk64 = (pc.K + 63u) >> 6u;
+    uint num_blk64 = (push_consts.K + 63u) >> 6u;
     uint wg_row_stride = gl_NumWorkGroups.x * MOE_WG_ROWS;
-    uint m_pad16 = (pc.M + 15u) & ~15u;
-    uint num_chunks_64k = (pc.K > 0u) ? ((pc.K + 65535u) >> 16u) : 0u;
-    bool can_pair_base = ((pc.M & 1u) == 0u);
+    uint m_pad16 = (push_consts.M + 15u) & ~15u;
+    uint num_chunks_64k = (push_consts.K > 0u) ? ((push_consts.K + 65535u) >> 16u) : 0u;
+    bool can_pair_base = ((push_consts.M & 1u) == 0u);
 
     uint z = gl_WorkGroupID.z;
-    uint proj_kind = (pc.mode == 0u) ? (z & 1u) : 2u;
-    uint k_slot = (pc.mode == 0u) ? (z >> 1u) : z;
-    if (pc.n_tokens == 0u || pc.M == 0u || k_slot >= pc.top_k) {
+    uint proj_kind = (push_consts.mode == 0u) ? (z & 1u) : 2u;
+    uint k_slot = (push_consts.mode == 0u) ? (z >> 1u) : z;
+    if (push_consts.n_tokens == 0u || push_consts.M == 0u || k_slot >= push_consts.top_k) {
         return;
     }
 
-    uint n_routes = pc.n_tokens * pc.top_k;
-    uint x_n_rows = (pc.mode == 0u) ? pc.n_tokens : n_routes;
+    uint n_routes = push_consts.n_tokens * push_consts.top_k;
+    uint x_n_rows = (push_consts.mode == 0u) ? push_consts.n_tokens : n_routes;
 
     [[dont_unroll]]
-    for (uint tok = gl_WorkGroupID.y; tok < pc.n_tokens; tok += gl_NumWorkGroups.y) {
-        uint route_idx = tok * pc.top_k + k_slot;
+    for (uint tok = gl_WorkGroupID.y; tok < push_consts.n_tokens; tok += gl_NumWorkGroups.y) {
+        uint route_idx = tok * push_consts.top_k + k_slot;
         uint eid = topk_idx_buf.data[route_idx];
-        if (eid >= pc.num_experts) {
+        if (eid >= push_consts.num_experts) {
             continue;
         }
         uvec4 edesc = expert_desc_buf.data[eid * 3u + proj_kind];
@@ -151,21 +151,21 @@ void main() {
         uint row_offs_u32_off = edesc.y;
         uint row_csr_u32_off = edesc.z;
 
-        uint x_row = (pc.mode == 0u) ? tok : route_idx;
-        uint x_tok_base = (pc.tok_offset + x_row) * pc.K;
-        uint out_row_idx = (pc.mode == 0u) ? (proj_kind * n_routes + route_idx) : route_idx;
+        uint x_row = (push_consts.mode == 0u) ? tok : route_idx;
+        uint x_tok_base = (push_consts.tok_offset + x_row) * push_consts.K;
+        uint out_row_idx = (push_consts.mode == 0u) ? (proj_kind * n_routes + route_idx) : route_idx;
 
         [[dont_unroll]]
-        for (uint row_base = gl_WorkGroupID.x * MOE_WG_ROWS; row_base < pc.M; row_base += wg_row_stride) {
+        for (uint row_base = gl_WorkGroupID.x * MOE_WG_ROWS; row_base < push_consts.M; row_base += wg_row_stride) {
             uint row = row_base + r_wg;
-            bool row_ok = (row < pc.M);
+            bool row_ok = (row < push_consts.M);
             uint r_loc = row & 15u;
             uint tile_row_base_u4 = tiles_u4_off + (row >> 4u) * num_blk64 * 89u;
             uint mlo_u4_off = r_loc >> 1u;
             uint mlo_comp = ((r_loc & 1u) << 1u) | (q >> 1u);
             uint mlo_sh0 = (q & 1u) << 4u;
 
-            D2pDirtyRecord rec = d2p_dirty_record_from_leaf(sticky_acc_i64_zero(), 0u);
+            Bf16TwoPlaneDirtyRecord rec = bf16_two_plane_dirty_record_from_leaf(sticky_acc_i64_zero(), 0u);
             uint local_nf = 0u;
 
             [[dont_unroll]]
@@ -205,7 +205,7 @@ void main() {
                         b1 = slab_u4_buf.data[tb_u4 + 73u + mlo_u4_off][mlo_comp] >> mlo_sh0;
                         b2 = slab_u4_buf.data[tb_u4 + 81u + mlo_u4_off][mlo_comp] >> mlo_sh0;
                         uint e_word = slab_u4_buf.data[tb_u4][r_loc >> 2u];
-                        e_top = d2p_unpack_tile_etop(e_word, r_loc);
+                        e_top = bf16_two_plane_unpack_tile_etop(e_word, r_loc);
 
                         uint s0 = b0;
                         uint s1 = b1;
@@ -213,7 +213,7 @@ void main() {
                         [[dont_unroll]]
                         for (uint j = 0u; j < 4u; ++j) {
                             uint w_hi_pk, w_los_pk;
-                            d2p_unpack_pa8x4_mlo3_to_sint8_limbs(p_rot.x, s0, s1, s2, 0u, w_hi_pk, w_los_pk);
+                            bf16_two_plane_unpack_plane_a_x4_mant_lo3_to_sint8_limbs(p_rot.x, s0, s1, s2, 0u, w_hi_pk, w_los_pk);
                             sum_whi  = vk_dot4_ss_i32(w_hi_pk,  0x01010101u, sum_whi);
                             sum_wlos = vk_dot4_ss_i32(w_los_pk, 0x01010101u, sum_wlos);
                             c_hh  = vk_dot4_ss_i32(w_hi_pk,  ah_rot.x, c_hh);
@@ -249,16 +249,16 @@ void main() {
                             uint l16 = uint(findLSB(tail16));
                             tail16 &= (tail16 - 1u);
                             uint g_col = (blk64 << 6u) | (q << 4u) | l16;
-                            if (g_col < pc.K) {
-                                uint x16 = d2p_load_bf16_halfword(x_tok_base + g_col);
+                            if (g_col < push_consts.K) {
+                                uint x16 = bf16_two_plane_load_bf16_halfword(x_tok_base + g_col);
                                 uint x_mag15 = x16 & 0x7FFFu;
                                 uint x_exp8 = x_mag15 >> 7u;
                                 if (x_mag15 != 0u && x_exp8 < 255u) {
                                     if (can_win && x_exp8 >= e_win_lo && x_exp8 <= e_win_hi) {
                                         uint pa_w = slab_u4_buf.data[tb_u4 + 1u + (r_loc << 2u) + q][l16 >> 2u];
-                                        uint pa8 = (pa_w >> ((l16 & 3u) << 3u)) & 0xFFu;
-                                        uint mlo3 = d2p_extract_mlo3_at(b0, b1, b2, l16);
-                                        int z_w = d2p_decode_pa8_mlo3_zdense(pa8, mlo3);
+                                        uint plane_a_u8 = (pa_w >> ((l16 & 3u) << 3u)) & 0xFFu;
+                                        uint mant_lo3 = bf16_two_plane_extract_mant_lo3_at(b0, b1, b2, l16);
+                                        int z_w = bf16_two_plane_decode_plane_a_mant_lo3_zero_dense(plane_a_u8, mant_lo3);
                                         int x_s = int(0x80u | (x16 & 0x7Fu));
                                         int xsgn = bitfieldExtract(int(x16), 15, 1);
                                         x_s = (x_s ^ xsgn) - xsgn;
@@ -275,8 +275,8 @@ void main() {
                         }
                     }
                     if (has_tail) {
-                        tail_win = lsi4_i64_add(tail_win, d2p_shuffle_i64(tail_win, 1u));
-                        tail_win = lsi4_i64_add(tail_win, d2p_shuffle_i64(tail_win, 2u));
+                        tail_win = lsi4_i64_add(tail_win, bf16_two_plane_shuffle_i64(tail_win, 1u));
+                        tail_win = lsi4_i64_add(tail_win, bf16_two_plane_shuffle_i64(tail_win, 2u));
                     }
 
                     if (q == b_idx && row_ok) {
@@ -314,22 +314,22 @@ void main() {
                             uint l16 = uint(findLSB(deep_mask16));
                             deep_mask16 &= (deep_mask16 - 1u);
                             uint g_col = (blk64 << 6u) | (q << 4u) | l16;
-                            if (g_col < pc.K) {
-                                uint x16 = d2p_load_bf16_halfword(x_tok_base + g_col);
-                                if (!d2p_bf16_is_nonfin(x16)) {
+                            if (g_col < push_consts.K) {
+                                uint x16 = bf16_two_plane_load_bf16_halfword(x_tok_base + g_col);
+                                if (!bf16_two_plane_bf16_is_nonfin(x16)) {
                                     uint pa_w = slab_u4_buf.data[tb_u4 + 1u + (r_loc << 2u) + q][l16 >> 2u];
-                                    uint pa8 = (pa_w >> ((l16 & 3u) << 3u)) & 0xFFu;
-                                    uint mlo3 = d2p_extract_mlo3_at(b0, b1, b2, l16);
-                                    int z_w = d2p_decode_pa8_mlo3_zdense(pa8, mlo3);
+                                    uint plane_a_u8 = (pa_w >> ((l16 & 3u) << 3u)) & 0xFFu;
+                                    uint mant_lo3 = bf16_two_plane_extract_mant_lo3_at(b0, b1, b2, l16);
+                                    int z_w = bf16_two_plane_decode_plane_a_mant_lo3_zero_dense(plane_a_u8, mant_lo3);
                                     int x_sig, x_exp2;
-                                    d2p_bf16_to_dyadic_pair(x16, x_sig, x_exp2);
+                                    bf16_two_plane_bf16_to_dyadic_pair(x16, x_sig, x_exp2);
                                     item_st = StickyAccI64(lsi4_i64_from_i32(z_w * x_sig), int(e_top) - 141 + x_exp2);
                                     do_merge = true;
                                 }
                             }
                         }
                         if (do_merge) {
-                            rec = d2p_dirty_merge(rec, d2p_dirty_record_from_leaf(item_st, 0u));
+                            rec = bf16_two_plane_dirty_merge(rec, bf16_two_plane_dirty_record_from_leaf(item_st, 0u));
                         }
                     }
                 }
@@ -337,7 +337,7 @@ void main() {
 
             // 4-lane PARALLEL 16 B coalesced Row-CSR merge BEFORE end-of-K quad reduction!
             uint nf_csr = rec.nonfin;
-            if (row_ok && pc.K > 0u && local_nf == 0u) {
+            if (row_ok && push_consts.K > 0u && local_nf == 0u) {
                 [[dont_unroll]]
                 for (uint ch = 0u; ch < num_chunks_64k; ++ch) {
                     uint off_idx = ch * m_pad16 + row;
@@ -347,18 +347,18 @@ void main() {
                     for (uint csr_p = csr_beg + q; csr_p < csr_end; csr_p += 4u) {
                         uint w = slab_u32_buf.data[row_csr_u32_off + csr_p];
                         uint col = (ch << 16u) | (w >> 16u);
-                        if (col < pc.K) {
+                        if (col < push_consts.K) {
                             uint w16 = w & 0xFFFFu;
-                            uint x16 = d2p_load_bf16_halfword(x_tok_base + col);
-                            nf_csr = d2p_nonfin_add_code2(nf_csr, d2p_bf16_prod_nonfin_flag(w16, x16));
+                            uint x16 = bf16_two_plane_load_bf16_halfword(x_tok_base + col);
+                            nf_csr = bf16_two_plane_nonfin_add_code2(nf_csr, bf16_two_plane_bf16_prod_nonfin_flag(w16, x16));
                             if (nf_csr == 0u) {
                                 int ps, pe;
-                                d2p_bf16_prod_leaf(w16, x16, ps, pe);
-                                rec = d2p_dirty_merge(
+                                bf16_two_plane_bf16_prod_leaf(w16, x16, ps, pe);
+                                rec = bf16_two_plane_dirty_merge(
                                     rec,
-                                    d2p_dirty_record_from_leaf(StickyAccI64(lsi4_i64_from_i32(ps), pe), 0u)
+                                    bf16_two_plane_dirty_record_from_leaf(StickyAccI64(lsi4_i64_from_i32(ps), pe), 0u)
                                 );
-                                nf_csr = d2p_nonfin_add_code2(nf_csr, rec.nonfin);
+                                nf_csr = bf16_two_plane_nonfin_add_code2(nf_csr, rec.nonfin);
                             }
                         }
                     }
@@ -367,14 +367,14 @@ void main() {
             rec.nonfin = nf_csr;
 
             // End-of-K 4-lane quad reduction into q == 0 (masks 1 & 2: safe on all SG >= 8, 0 barriers!).
-            uvec4 rec_pk = d2p_pack_dirty_record_16b(rec);
+            uvec4 rec_pk = bf16_two_plane_pack_dirty_record_16b(rec);
             [[dont_unroll]]
             for (uint step = 0u; step < 2u; ++step) {
                 uint mask = 1u << step;
-                uvec4 peer_pk = d2p_shuffle_uvec4(rec_pk, mask);
+                uvec4 peer_pk = bf16_two_plane_shuffle_uvec4(rec_pk, mask);
                 if (row_ok && ((q & mask) == 0u)) {
-                    rec = d2p_dirty_merge(rec, d2p_unpack_dirty_record_16b(peer_pk));
-                    rec_pk = d2p_pack_dirty_record_16b(rec);
+                    rec = bf16_two_plane_dirty_merge(rec, bf16_two_plane_unpack_dirty_record_16b(peer_pk));
+                    rec_pk = bf16_two_plane_pack_dirty_record_16b(rec);
                 }
             }
 
@@ -383,17 +383,17 @@ void main() {
             uint bf16_out = 0u;
 
             if (q == 0u && row_ok) {
-                if (pc.K == 0u) {
+                if (push_consts.K == 0u) {
                     emit_hot = true;
                     bf16_out = 0u;
                 } else if (local_nf != 0u) {
                     route_cold = true;
                 } else if (rec.nonfin != 0u) {
                     emit_hot = true;
-                    bf16_out = d2p_sticky_i64_to_bf16_with_nonfin(sticky_acc_i64_zero(), rec.nonfin);
-                } else if (d2p_voronoi_dirty_gate_core13(rec)) {
+                    bf16_out = bf16_two_plane_sticky_i64_to_bf16_with_nonfin(sticky_acc_i64_zero(), rec.nonfin);
+                } else if (bf16_two_plane_voronoi_dirty_gate_core13(rec)) {
                     emit_hot = true;
-                    bf16_out = d2p_sticky_i64_to_bf16_rne_core13(rec.st);
+                    bf16_out = bf16_two_plane_sticky_i64_to_bf16_rne_core13(rec.st);
                 } else {
                     route_cold = true;
                 }
@@ -404,13 +404,13 @@ void main() {
             uint peer_bf16 = subgroupShuffleXor(bf16_out, 4u);
             uint peer_hot = subgroupShuffleXor(emit_hot ? 1u : 0u, 4u);
             if (emit_hot) {
-                uint elem_idx = out_row_idx * pc.M + row;
+                uint elem_idx = out_row_idx * push_consts.M + row;
                 if (can_pair_base && peer_hot != 0u) {
                     if ((row & 1u) == 0u) {
                         out_bf16_buf.data[elem_idx >> 1u] = (bf16_out & 0xFFFFu) | ((peer_bf16 & 0xFFFFu) << 16u);
                     }
                 } else {
-                    D2P_STORE_BF16_HALFWORD(out_bf16_buf.data, elem_idx, bf16_out);
+                    BF16_TWO_PLANE_STORE_HALFWORD(out_bf16_buf.data, elem_idx, bf16_out);
                 }
             }
 

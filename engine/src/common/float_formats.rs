@@ -226,17 +226,54 @@ pub fn bf16_to_f64(bits: u16) -> f64 {
     bf16_to_f32(bits) as f64
 }
 
-/// Round an `f64` scalar via `f32` to 16-bit brain-float (`BF16`) bits using round-to-nearest-even.
+/// Round an `f64` scalar directly to 16-bit brain-float (`BF16`) bits using exact integer sticky-bit RNE.
+///
+/// Mathematical exactness: Operates directly on IEEE-754 `f64` `u64` bits without intermediate `f32`
+/// conversion (`0` double-rounding), preserving `+-0.0`, `+-Inf`, and quiet `NaN`, rounding subnormals
+/// in `[-134, -127]` unbiased exponent range, and rounding normals/overflows via single-step RNE.
 ///
 /// Used by: `crate::verification::gpu_verify_suite::build_nvfp4_and_bf16_2048_fixtures`.
-/// Calls: `f32::to_bits`.
+/// Calls: `f64::to_bits`.
 #[inline]
 pub fn f64_to_bf16_bits(val: f64) -> u16 {
-    let f = val as f32;
-    let bits = f.to_bits();
-    let lsb = (bits >> 16) & 1;
-    let rounded = bits.wrapping_add(0x7FFF + lsb);
-    (rounded >> 16) as u16
+    let bits = val.to_bits();
+    let sign_bf16 = ((bits >> 48) as u16) & 0x8000;
+    let exp_f64 = ((bits >> 52) & 0x7FF) as i32;
+    let mant_f64 = bits & 0x000F_FFFF_FFFF_FFFFu64;
+
+    if exp_f64 == 0x7FF {
+        if mant_f64 == 0 {
+            return sign_bf16 | 0x7F80;
+        }
+        return sign_bf16 | 0x7FC0 | (((mant_f64 >> 45) as u16) & 0x007F);
+    }
+    if exp_f64 == 0 {
+        return sign_bf16;
+    }
+
+    let bf16_exp = exp_f64 - 896;
+    if bf16_exp >= 0xFF {
+        return sign_bf16 | 0x7F80;
+    }
+    if bf16_exp <= 0 {
+        if bf16_exp < -7 {
+            return sign_bf16;
+        }
+        let sig53 = (1u64 << 52) | mant_f64;
+        let shift = (46 - bf16_exp) as u32;
+        let q = sig53 >> shift;
+        let half = 1u64 << (shift - 1);
+        let rem = sig53 & ((1u64 << shift) - 1);
+        let round_up = rem > half || (rem == half && (q & 1) != 0);
+        return sign_bf16 | ((q as u16) + u16::from(round_up));
+    }
+
+    let q = (mant_f64 >> 45) as u16;
+    let half = 1u64 << 44;
+    let rem = mant_f64 & ((1u64 << 45) - 1);
+    let round_up = rem > half || (rem == half && (q & 1) != 0);
+    let payload = (((bf16_exp as u16) << 7) | q) + u16::from(round_up);
+    sign_bf16 | payload
 }
 
 /// Truncate an `f32` bit pattern to its high 16 bits (`BF16` round-toward-zero bit extraction).
@@ -826,5 +863,38 @@ mod tests {
         assert_eq!(ue4m3_to_bf16_bits(3), 0x3BC0);
         assert_eq!(f8e4m3_to_f32(0x38), 1.0);
         assert!(f8e4m3_to_f32(0x7F).is_nan());
+    }
+
+    #[test]
+    fn test_f64_to_bf16_bits_exact_no_double_rounding() {
+        // Double-rounding witness 1: slightly below midpoint between 0x3F81 (odd) and 0x3F82 (even).
+        // f64 -> f32 rounds UP to 0x3F81_8000, and f32 -> bf16 would round UP again to 0x3F82.
+        let w1 = 1.0_f64 + 2.0_f64.powi(-7) + 2.0_f64.powi(-8) - 2.0_f64.powi(-25);
+        assert_eq!(f64_to_bf16_bits(w1), 0x3F81);
+        assert_eq!(f64_to_bf16_bits(-w1), 0xBF81);
+
+        // Double-rounding witness 2: slightly above midpoint between 0x3F80 (even) and 0x3F81 (odd).
+        // f64 -> f32 rounds DOWN to 0x3F80_8000, and f32 -> bf16 would round DOWN again to 0x3F80.
+        let w2 = 1.0_f64 + 2.0_f64.powi(-8) + 2.0_f64.powi(-25);
+        assert_eq!(f64_to_bf16_bits(w2), 0x3F81);
+        assert_eq!(f64_to_bf16_bits(-w2), 0xBF81);
+
+        // Double-rounding witness 3: near max finite BF16 threshold (f64 -> f32 overflows to +Inf).
+        let w3 = (2.0_f64 - 2.0_f64.powi(-8) - 2.0_f64.powi(-25)) * 2.0_f64.powi(127);
+        assert_eq!(f64_to_bf16_bits(w3), 0x7F7F);
+        let w3_tie = (2.0_f64 - 2.0_f64.powi(-8)) * 2.0_f64.powi(127);
+        assert_eq!(f64_to_bf16_bits(w3_tie), 0x7F80);
+
+        // Exact zeros, subnormals, tie-to-even, normal boundary carry, Inf, and NaN.
+        assert_eq!(f64_to_bf16_bits(0.0_f64), 0x0000);
+        assert_eq!(f64_to_bf16_bits(-0.0_f64), 0x8000);
+        assert_eq!(f64_to_bf16_bits(2.0_f64.powi(-134)), 0x0000);
+        assert_eq!(f64_to_bf16_bits(2.0_f64.powi(-134) + 2.0_f64.powi(-186)), 0x0001);
+        assert_eq!(f64_to_bf16_bits(2.0_f64.powi(-126) - 2.0_f64.powi(-134)), 0x0080);
+        assert_eq!(f64_to_bf16_bits(f64::INFINITY), 0x7F80);
+        assert_eq!(f64_to_bf16_bits(f64::NEG_INFINITY), 0xFF80);
+        let snan_bits = f64_to_bf16_bits(f64::from_bits(0x7FF0_0000_0000_0001));
+        assert_eq!(snan_bits & 0x7FFF, 0x7FC0);
+        assert_eq!(f64_to_bf16_bits(f64::from_bits(0x7FFF_FFFF_FFFF_FFFF)), 0x7FFF);
     }
 }

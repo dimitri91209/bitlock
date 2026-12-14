@@ -81,7 +81,7 @@ pub struct CoopMatShape {
     pub result_type: i32,
 }
 
-/// Canonical alias for [`CoopMatShape`] used by `U-D2P-BF16(4)` capability routing.
+/// Canonical alias for [`CoopMatShape`] used by `BF16` two-plane (`subfmt 32`) capability routing.
 pub type VulkanCoopMatShape = CoopMatShape;
 
 /// Resolved Vulkan memory-type indices and primary `DEVICE_LOCAL` heap geometry.
@@ -89,7 +89,7 @@ pub type VulkanCoopMatShape = CoopMatShape;
 pub struct VulkanMemoryTypes {
     /// Optimal `DEVICE_LOCAL` memory type for persistent VRAM weight and scratch slabs.
     pub device_local_type_index: u32,
-    /// `HOST_VISIBLE | HOST_COHERENT` (preferring `HOST_CACHED`) memory type for `LPB7` `Plane-B`
+    /// `HOST_VISIBLE | HOST_COHERENT` (preferring `HOST_CACHED`) memory type for `ExactFunnel` `Plane-B`
     /// and D2H readbacks.
     pub host_visible_coherent_type_index: u32,
     /// Fast host-upload memory type (`HOST_VISIBLE | HOST_COHERENT`, preferring ReBAR
@@ -329,7 +329,7 @@ pub struct VulkanExecProfile {
     pub default_local_size_x: u32,
     pub max_shared_mem_bytes: u32,
     pub coop_int8_shape: Option<CoopMatShape>,
-    pub d2p_coop_sint8_shape: Option<VulkanCoopMatShape>,
+    pub bf16_two_plane_coop_sint8_shape: Option<VulkanCoopMatShape>,
     pub coop_fp16_shape: Option<CoopMatShape>,
     pub coop_bf16_shape: Option<CoopMatShape>,
     pub use_push_descriptors: bool,
@@ -681,7 +681,7 @@ impl VulkanExecProfile {
             16_384.min(caps.max_compute_shared_memory_size)
         };
 
-        let d2p_coop_sint8_shape = if storage_profile == VulkanStorageProfile::Full
+        let bf16_two_plane_coop_sint8_shape = if storage_profile == VulkanStorageProfile::Full
             && prefill_int_tier == VulkanTier::TierA
             && caps.cooperative_matrix
             && caps.coop_mat_compute_stage
@@ -720,7 +720,7 @@ impl VulkanExecProfile {
             } else {
                 None
             },
-            d2p_coop_sint8_shape,
+            bf16_two_plane_coop_sint8_shape,
             coop_fp16_shape: if prefill_fp16_tier == VulkanTier::TierA {
                 hw_coop_fp16
             } else {
@@ -785,19 +785,19 @@ impl VulkanExecProfile {
             })
     }
 
-    /// Return `true` when `U-D2P-BF16(4)` `Tier A` `SINT8 × SINT8 + SINT32 -> SINT32`
+    /// Return `true` when `BF16` two-plane (`subfmt 32`) `Tier A` `SINT8 × SINT8 + SINT32 -> SINT32`
     /// `VK_KHR_cooperative_matrix` shaders may execute (`Profile_Full`, `target_subgroup_size >= 16`,
     /// `max_shared_mem_bytes >= 16_384`, and `sh.m * sh.n <= 8 * target_subgroup_size`).
     ///
-    /// Used by: `VulkanExecProfile::d2p_coop_wg_subgrid` and `U-D2P-BF16(4)` `Tier A` launchers.
+    /// Used by: `VulkanExecProfile::bf16_two_plane_coop_wg_subgrid` and `BF16` two-plane `Tier A` launchers.
     /// Calls: None.
     #[inline]
-    pub fn can_use_d2p_tier_a_sint8(&self) -> bool {
+    pub fn can_use_bf16_two_plane_tier_a_sint8(&self) -> bool {
         self.storage_profile == VulkanStorageProfile::Full
             && self.prefill_int_tier == VulkanTier::TierA
             && self.target_subgroup_size >= 16
             && self.max_shared_mem_bytes >= 16_384
-            && self.d2p_coop_sint8_shape.is_some_and(|sh| {
+            && self.bf16_two_plane_coop_sint8_shape.is_some_and(|sh| {
                 sh.a_type == VK_COMPONENT_TYPE_SINT8_KHR
                     && sh.b_type == VK_COMPONENT_TYPE_SINT8_KHR
                     && sh.c_type == VK_COMPONENT_TYPE_SINT32_KHR
@@ -806,18 +806,18 @@ impl VulkanExecProfile {
             })
     }
 
-    /// Return `(shape, wg_mrows, wg_ncols)` matching frozen `gpu_vulkan/gemm/gemm_d2p_bf16_sint8_coop.comp`
-    /// lines `82–86` (`WG_MSUB`, `WG_NSUB`) when `can_use_d2p_tier_a_sint8()` holds.
+    /// Return `(shape, wg_mrows, wg_ncols)` matching frozen `gpu_vulkan/gemm/gemm_bf16_two_plane_sint8_coop.comp`
+    /// lines `82–86` (`WG_MSUB`, `WG_NSUB`) when `can_use_bf16_two_plane_tier_a_sint8()` holds.
     ///
-    /// Used by: `U-D2P-BF16(4)` `Tier A` `CoopMat` launchers (`gemm_bf16_int_peel_dense_d2p_coop`,
-    /// `funnel_pass3_d2p_draft_coop`, `gemv_passthrough_native_d2p_coop`).
-    /// Calls: `Self::can_use_d2p_tier_a_sint8`.
+    /// Used by: `BF16` two-plane (`subfmt 32`) `Tier A` `CoopMat` launchers (`gemm_bf16_two_plane_dense_coop`,
+    /// `funnel_pass3_bf16_two_plane_draft_coop`, `gemv_passthrough_native_bf16_two_plane_coop`).
+    /// Calls: `Self::can_use_bf16_two_plane_tier_a_sint8`.
     #[inline]
-    pub fn d2p_coop_wg_subgrid(&self) -> Option<(VulkanCoopMatShape, u32, u32)> {
-        if !self.can_use_d2p_tier_a_sint8() {
+    pub fn bf16_two_plane_coop_wg_subgrid(&self) -> Option<(VulkanCoopMatShape, u32, u32)> {
+        if !self.can_use_bf16_two_plane_tier_a_sint8() {
             return None;
         }
-        let sh = self.d2p_coop_sint8_shape?;
+        let sh = self.bf16_two_plane_coop_sint8_shape?;
         let nsg = (self.default_local_size_x / self.target_subgroup_size.max(1)).max(1);
         let wg_msub = if nsg == 16 {
             4
@@ -842,11 +842,11 @@ impl VulkanExecProfile {
     /// on `SG == 32` `16x16` shapes to avoid `50%` idle subgroups, and `default_local_size_x`
     /// (`256`, `[32 x 64]` `2x4` subgrid) for `n_tokens >= 33`.
     ///
-    /// Used by: `U-D2P-BF16(4)` `Tier A` `CoopMat` launchers in `launchers.rs`.
-    /// Calls: `Self::can_use_d2p_tier_a_sint8`, `Self::d2p_coop_wg_subgrid`.
+    /// Used by: `BF16` two-plane (`subfmt 32`) `Tier A` `CoopMat` launchers in `launchers.rs`.
+    /// Calls: `Self::can_use_bf16_two_plane_tier_a_sint8`, `Self::bf16_two_plane_coop_wg_subgrid`.
     #[inline]
-    pub fn d2p_coop_wg_subgrid_for_n(&self, n_tokens: u32) -> Option<(VulkanCoopMatShape, u32, u32, u32)> {
-        let (sh, wg_mrows, wg_ncols) = self.d2p_coop_wg_subgrid()?;
+    pub fn bf16_two_plane_coop_wg_subgrid_for_n(&self, n_tokens: u32) -> Option<(VulkanCoopMatShape, u32, u32, u32)> {
+        let (sh, wg_mrows, wg_ncols) = self.bf16_two_plane_coop_wg_subgrid()?;
         if n_tokens <= 32
             && self.default_local_size_x == 256
             && self.target_subgroup_size == 32
@@ -860,16 +860,16 @@ impl VulkanExecProfile {
         }
     }
 
-    /// Return `(shape, wg_mrows, wg_ncols, local_size_x)` for `gemm_d2p_bf16_sint8_coop_moe.comp`
+    /// Return `(shape, wg_mrows, wg_ncols, local_size_x)` for `gemm_bf16_two_plane_sint8_coop_moe.comp`
     /// (`WG_NCOLS = 16` matching `moe_bucket_routes` `16`-route work tiles 1:1 across all `5` HW
     /// SINT8 shapes, `WG_MROWS <= 64`, `LDS <= 14,784 B <= 16,384 B`, certified in
-    /// `D2pPrefillAndMoeCoopMat.lean::d2p_moe_grouped_coopmat_worklist_lds_cold_and_roofline_exact`).
+    /// `Bf16TwoPlanePrefillAndMoeCoopMat.lean::bf16_two_plane_moe_grouped_coopmat_worklist_lds_cold_and_roofline_exact`).
     #[inline]
-    pub fn d2p_moe_coop_wg_subgrid(&self) -> Option<(VulkanCoopMatShape, u32, u32, u32)> {
-        if !self.can_use_d2p_tier_a_sint8() {
+    pub fn bf16_two_plane_moe_coop_wg_subgrid(&self) -> Option<(VulkanCoopMatShape, u32, u32, u32)> {
+        if !self.can_use_bf16_two_plane_tier_a_sint8() {
             return None;
         }
-        let sh = self.d2p_coop_sint8_shape?;
+        let sh = self.bf16_two_plane_coop_sint8_shape?;
         let sg = self.target_subgroup_size.max(1);
         let wg_nsub = if sh.n == 16 { 1u32 } else { 2u32 };
         let max_msub = if sh.m == 16 { 4u32 } else { 8u32 };
@@ -1877,7 +1877,7 @@ mod tests {
             err_ops
         );
 
-        // SG=128 override (e.g. Qualcomm Adreno) is accepted and disables D2P CoopMat (requires <= 64).
+        // SG=128 override (e.g. Qualcomm Adreno) is accepted and disables BF16 two-plane CoopMat (requires <= 64).
         let mut caps_sg128 = synthetic_full_caps();
         caps_sg128.default_subgroup_size = 128;
         caps_sg128.min_subgroup_size = 64;
@@ -1900,6 +1900,6 @@ mod tests {
         )
         .expect("SG=128 override should be accepted");
         assert_eq!(prof_sg128.target_subgroup_size, 128);
-        assert_eq!(prof_sg128.d2p_coop_sint8_shape, None);
+        assert_eq!(prof_sg128.bf16_two_plane_coop_sint8_shape, None);
     }
 }

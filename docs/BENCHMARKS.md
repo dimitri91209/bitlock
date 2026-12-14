@@ -1,6 +1,6 @@
 # BitLock Benchmarks & Verification Methodology
 
-All measurements below were collected fresh on **`main`** (`U-D2P-BF16(4)` `subfmt 32` for `BF16` + current Vulkan `1.3+` shaders across all `7` input dtypes) on **AMD Radeon AI PRO R9700 (`gfx1201`, `32 GiB` GDDR6, Mesa `RADV` Vulkan `1.4.363`)**, using **`3` independent repetitions** (`median` reported), **`128`-token prompt prefill (`TTFT`)**, and **free-running autoregressive greedy decoding** (`3` prompts × `64` new tokens = `192` tokens, `0` teacher-forced evaluation).
+All measurements below were collected fresh on **`main`** (`BF16 two-plane` `subfmt 32` for `BF16` + current Vulkan `1.3+` shaders across all `7` input dtypes) on **AMD Radeon AI PRO R9700 (`gfx1201`, `32 GiB` GDDR6, Mesa `RADV` Vulkan `1.4.363`)**, using **`3` independent repetitions** (`median` reported), **`128`-token prompt prefill (`TTFT`)**, and **free-running autoregressive greedy decoding** (`3` prompts × `64` new tokens = `192` tokens, `0` teacher-forced evaluation).
 
 ---
 
@@ -26,7 +26,7 @@ Every quantized checkpoint below passed **`bitlock verify` (`outcome_lossless_ma
 
 ## 2. Prefill (`TTFT @ 128 Tokens`) & Parity Breakdown
 
-BitLock's `U-D2P-BF16(4)` `PROTO_V8` CoopMat and grouped-route MoE CoopMat prefill shaders beat unquantized pure-integer Vulkan Native by **`5.65x–16.15x`**, while still trailing float `hipBLASLt` prefill (tracked in Roadmap `#5`):
+BitLock's `BF16 two-plane` `SINT8` CoopMat and grouped-route MoE CoopMat prefill shaders beat unquantized pure-integer Vulkan Native by **`5.65x–16.15x`**, while still trailing float `hipBLASLt` prefill (tracked in Roadmap `#5`):
 
 | Model (`Dtype`) | `TTFT` BitLock vs. VK Native | `TTFT` `HF + ROCm` | Flips vs. VK Native | Flips vs. PyTorch Ref |
 | :--- | :---: | :---: | :---: | :---: |

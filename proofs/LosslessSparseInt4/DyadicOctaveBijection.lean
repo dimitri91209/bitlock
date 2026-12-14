@@ -117,7 +117,7 @@ inductive EscapePolicy where
   deriving DecidableEq, Repr
 
 /-- Parameterized floating-point checkpoint format for dyadic octave slicing. -/
-structure Baost4Format where
+structure Octave2of4ClzFormat where
   name         : String
   totalBits    : Nat
   eBits        : Nat
@@ -127,32 +127,32 @@ structure Baost4Format where
   escapePolicy : EscapePolicy
   deriving DecidableEq, Repr
 
-def fmtF8E5M2 : Baost4Format :=
+def fmtF8E5M2 : Octave2of4ClzFormat :=
   { name := "F8_E5M2", totalBits := 8, eBits := 5, pBits := 2, bias := 15,
     sliceCount := 2, escapePolicy := .ieeeAllOnesExp }
 
-def fmtF8E4M3 : Baost4Format :=
+def fmtF8E4M3 : Octave2of4ClzFormat :=
   { name := "F8_E4M3", totalBits := 8, eBits := 4, pBits := 3, bias := 7,
     sliceCount := 2, escapePolicy := .fnMaxExpMaxMan }
 
-def fmtBF16 : Baost4Format :=
+def fmtBF16 : Octave2of4ClzFormat :=
   { name := "BF16", totalBits := 16, eBits := 8, pBits := 7, bias := 127,
     sliceCount := 3, escapePolicy := .ieeeAllOnesExp }
 
-def fmtF16 : Baost4Format :=
+def fmtF16 : Octave2of4ClzFormat :=
   { name := "F16", totalBits := 16, eBits := 5, pBits := 10, bias := 15,
     sliceCount := 4, escapePolicy := .ieeeAllOnesExp }
 
-def fmtF32 : Baost4Format :=
+def fmtF32 : Octave2of4ClzFormat :=
   { name := "F32", totalBits := 32, eBits := 8, pBits := 23, bias := 127,
     sliceCount := 7, escapePolicy := .ieeeAllOnesExp }
 
 /-- Maximum unsigned magnitude `|Q| = (2^(P+1) - 1) * 8` in a 4-octave window. -/
-def maxOctaveAbsQ (fmt : Baost4Format) : Nat :=
+def maxOctaveAbsQ (fmt : Octave2of4ClzFormat) : Nat :=
   (2 ^ (fmt.pBits + 1) - 1) * 8
 
 /-- Structural invariants satisfied by every parameterized dyadic-octave floating-point format. -/
-def Baost4Format.WellFormed (fmt : Baost4Format) : Prop :=
+def Octave2of4ClzFormat.WellFormed (fmt : Octave2of4ClzFormat) : Prop :=
   fmt.totalBits = 1 + fmt.eBits + fmt.pBits ∧
   1 ≤ fmt.pBits ∧ fmt.pBits ≤ 26 ∧
   2 ≤ fmt.eBits ∧
@@ -160,13 +160,13 @@ def Baost4Format.WellFormed (fmt : Baost4Format) : Prop :=
   maxOctaveAbsQ fmt ≤ 2 ^ (4 * fmt.sliceCount - 1) - 8
 
 /-- Machine-checked format table verification for all 5 `SPEC.md` §2.1 dtypes. -/
-theorem baost4_canonical_formats_wellFormed :
+theorem octave2of4Clz_canonical_formats_wellFormed :
     fmtF8E5M2.WellFormed ∧ maxOctaveAbsQ fmtF8E5M2 = 56 ∧
     fmtF8E4M3.WellFormed ∧ maxOctaveAbsQ fmtF8E4M3 = 120 ∧
     fmtBF16.WellFormed ∧ maxOctaveAbsQ fmtBF16 = 2040 ∧
     fmtF16.WellFormed ∧ maxOctaveAbsQ fmtF16 = 16376 ∧
     fmtF32.WellFormed ∧ maxOctaveAbsQ fmtF32 = 134217720 := by
-  simp [Baost4Format.WellFormed, maxOctaveAbsQ,
+  simp [Octave2of4ClzFormat.WellFormed, maxOctaveAbsQ,
         fmtF8E5M2, fmtF8E4M3, fmtBF16, fmtF16, fmtF32]
 
 /-- Extract 1-bit sign, `E_bits` exponent, and `P`-bit mantissa from raw float bits. -/
@@ -307,7 +307,7 @@ theorem packFloatBits_extract_bijection (eBits pBits : Nat) :
 /-- Non-normal / special escape predicate (`SPEC.md` §2.1):
     `-0.0`, subnormals (`e = 0 ∧ m ≠ 0`), and `Inf`/`NaN` (`e = 2^E - 1` for IEEE;
     `e = 2^E - 1 ∧ m = 2^P - 1` for `FP8` `E4M3`). Note `+0.0` (`raw = 0`) is NOT an escape. -/
-def isEscapeRaw (fmt : Baost4Format) (raw : Nat) : Bool :=
+def isEscapeRaw (fmt : Octave2of4ClzFormat) (raw : Nat) : Bool :=
   if raw == 0 then false
   else
     let e := extractExp fmt.eBits fmt.pBits raw
@@ -319,17 +319,17 @@ def isEscapeRaw (fmt : Baost4Format) (raw : Nat) : Bool :=
       | .fnMaxExpMaxMan => (e == (2 ^ fmt.eBits - 1)) && (m == (2 ^ fmt.pBits - 1))
 
 /-- Normal non-zero finite predicate (`SPEC.md` §2.1). -/
-def isNormalRaw (fmt : Baost4Format) (raw : Nat) : Bool :=
+def isNormalRaw (fmt : Octave2of4ClzFormat) (raw : Nat) : Bool :=
   (raw != 0) && !(isEscapeRaw fmt raw)
 
 /-- Maximum normal exponent permitted by `fmt`: `2^E - 2` for IEEE formats and `2^E - 1` (`15`) for `FP8` `E4M3`. -/
-def maxNormalExp (fmt : Baost4Format) : Nat :=
+def maxNormalExp (fmt : Octave2of4ClzFormat) : Nat :=
   match fmt.escapePolicy with
   | .ieeeAllOnesExp => 2 ^ fmt.eBits - 2
   | .fnMaxExpMaxMan => 2 ^ fmt.eBits - 1
 
 /-- Three-way mutually exclusive classification of every floating-point bit pattern. -/
-theorem baost4_three_way_partition (fmt : Baost4Format) (hWF : fmt.WellFormed) (raw : Nat)
+theorem octave2of4Clz_three_way_partition (fmt : Octave2of4ClzFormat) (hWF : fmt.WellFormed) (raw : Nat)
     (hRaw : raw < 2 ^ fmt.totalBits) :
     ((raw == 0) = true ∧ isEscapeRaw fmt raw = false ∧ isNormalRaw fmt raw = false) ∨
     ((raw == 0) = false ∧ isEscapeRaw fmt raw = true ∧ isNormalRaw fmt raw = false) ∨
@@ -610,13 +610,13 @@ theorem clz_octave_recovery_bijection
       exact hCast
 
 /-- Full-domain single-element dyadic-octave code covering `+0.0`, `escape`, and `normal` `(eMax, Q)`. -/
-inductive Baost4ElemCode where
+inductive Octave2of4ClzElemCode where
   | zeroQ                           -- `+0.0` (`Q = 0`, `0` escape records)
   | escapeBits (raw : Nat)          -- `-0.0` / subnormal / `Inf` / `NaN`
   | normalOctave (eMax : Nat) (Q : Int)
   deriving DecidableEq, Repr
 
-def encodeBaost4Elem (fmt : Baost4Format) (raw : Nat) (deltaE : Nat) : Baost4ElemCode :=
+def encodeOctave2of4ClzElem (fmt : Octave2of4ClzFormat) (raw : Nat) (deltaE : Nat) : Octave2of4ClzElemCode :=
   if raw == 0 then .zeroQ
   else if isEscapeRaw fmt raw then .escapeBits raw
   else
@@ -626,7 +626,7 @@ def encodeBaost4Elem (fmt : Baost4Format) (raw : Nat) (deltaE : Nat) : Baost4Ele
     let eMax := e + deltaE
     .normalOctave eMax (encodeNormalOctave fmt.pBits eMax s e m)
 
-def decodeBaost4Elem (fmt : Baost4Format) : Baost4ElemCode → Nat
+def decodeOctave2of4ClzElem (fmt : Octave2of4ClzFormat) : Octave2of4ClzElemCode → Nat
   | .zeroQ => 0
   | .escapeBits raw => raw
   | .normalOctave eMax Q =>
@@ -638,17 +638,17 @@ def decodeBaost4Elem (fmt : Baost4Format) : Baost4ElemCode → Nat
 /-- **Universal Full-Domain Bit-Exact Round-Trip Theorem (`SPEC.md` §2.1 & §2.2):**
     Holds for EVERY well-formed floating-point format (including all `2^32` `FP32` bit patterns!)
     and every octave offset `deltaE <= 3`. -/
-theorem baost4_universal_full_domain_roundtrip
-    (fmt : Baost4Format) (hWF : fmt.WellFormed)
+theorem octave2of4Clz_universal_full_domain_roundtrip
+    (fmt : Octave2of4ClzFormat) (hWF : fmt.WellFormed)
     (raw : BitVec fmt.totalBits) (deltaE : Nat) (hDelta : deltaE ≤ 3) :
-    BitVec.ofNat fmt.totalBits (decodeBaost4Elem fmt (encodeBaost4Elem fmt raw.toNat deltaE)) = raw := by
+    BitVec.ofNat fmt.totalBits (decodeOctave2of4ClzElem fmt (encodeOctave2of4ClzElem fmt raw.toNat deltaE)) = raw := by
   apply BitVec.eq_of_toNat_eq
   have hRawLt : raw.toNat < 2 ^ fmt.totalBits := raw.isLt
-  have hPart := baost4_three_way_partition fmt hWF raw.toNat hRawLt
+  have hPart := octave2of4Clz_three_way_partition fmt hWF raw.toNat hRawLt
   rcases hPart with hZero | hEsc | hNorm
   · have hr0 : raw.toNat = 0 := beq_iff_eq.mp hZero.1
-    simp [encodeBaost4Elem, decodeBaost4Elem, hr0]
-  · simp [encodeBaost4Elem, decodeBaost4Elem, hEsc.1, hEsc.2.1]
+    simp [encodeOctave2of4ClzElem, decodeOctave2of4ClzElem, hr0]
+  · simp [encodeOctave2of4ClzElem, decodeOctave2of4ClzElem, hEsc.1, hEsc.2.1]
   · rcases hNorm with ⟨hb0, hbEsc, _, hePos, _, hsLt, _, hmLt⟩
     have hClz := clz_octave_recovery_bijection fmt.pBits
       (extractExp fmt.eBits fmt.pBits raw.toNat + deltaE)
@@ -669,10 +669,10 @@ theorem baost4_universal_full_domain_roundtrip
         (extractMan fmt.pBits raw.toNat) = raw.toNat := by
       have hRawLt' : raw.toNat < 2 ^ (1 + fmt.eBits + fmt.pBits) := by rw [← hTot]; exact hRawLt
       exact (packFloatBits_extract_bijection fmt.eBits fmt.pBits).1 raw.toNat hRawLt' |>.2.2.2
-    have hDecEq : decodeBaost4Elem fmt (encodeBaost4Elem fmt raw.toNat deltaE) = raw.toNat := by
-      unfold encodeBaost4Elem
+    have hDecEq : decodeOctave2of4ClzElem fmt (encodeOctave2of4ClzElem fmt raw.toNat deltaE) = raw.toNat := by
+      unfold encodeOctave2of4ClzElem
       simp only [hb0, Bool.false_eq_true, ↓reduceIte, hbEsc]
-      unfold decodeBaost4Elem
+      unfold decodeOctave2of4ClzElem
       dsimp only []
       rw [hQNe0]
       simp only [Bool.false_eq_true, ↓reduceIte, hClz.2.2.1]
@@ -832,7 +832,7 @@ theorem nibble_slice_soundness_and_zero_alignment (S : Nat) (hS : 1 ≤ S) :
       topSignedNibble S (reconstructFromNibbles S top u) = top ∧
       (∀ r, r < S - 1 → lowUnsignedNibble S (reconstructFromNibbles S top u) r = u r) ∧
       (reconstructFromNibbles S top u = 0 ↔ (top = 0 ∧ ∀ r, r < S - 1 → u r = 0))) ∧
-    (∀ fmt : Baost4Format, fmt.WellFormed → fmt.sliceCount = S →
+    (∀ fmt : Octave2of4ClzFormat, fmt.WellFormed → fmt.sliceCount = S →
       (maxOctaveAbsQ fmt : Int) ≤ halfRange - 8) := by
   dsimp only []
   let Mnat : Nat := 16 ^ (S - 1)
@@ -1595,10 +1595,10 @@ theorem amdgcn_perm_07060302_pack_unpack_exact :
        verifies `top in [-8, 7]` & `u_r in [0, 15]`, reassembles `Q'` from those `S` nibbles, and
        recovers `(s, e, m)` via `clz32` with zero per-weight exponent bits,
     3. Asserts bit-for-bit equality `decoded == raw`. -/
-def baost4ExecCheckDelta (fmt : Baost4Format) (raw deltaE : Nat) : Bool :=
-  match encodeBaost4Elem fmt raw deltaE with
-  | .zeroQ => decodeBaost4Elem fmt .zeroQ == raw
-  | .escapeBits r => decodeBaost4Elem fmt (.escapeBits r) == raw
+def octave2of4ClzExecCheckDelta (fmt : Octave2of4ClzFormat) (raw deltaE : Nat) : Bool :=
+  match encodeOctave2of4ClzElem fmt raw deltaE with
+  | .zeroQ => decodeOctave2of4ClzElem fmt .zeroQ == raw
+  | .escapeBits r => decodeOctave2of4ClzElem fmt (.escapeBits r) == raw
   | .normalOctave eMax Q =>
     let S := fmt.sliceCount
     let top := topSignedNibble S Q
@@ -1607,14 +1607,14 @@ def baost4ExecCheckDelta (fmt : Baost4Format) (raw deltaE : Nat) : Bool :=
       (List.range (S - 1)).all (fun r => decide (u r < 16))
     let qReconstructed := reconstructFromNibbles S top u
     boundsOk && (qReconstructed == Q) &&
-      (decodeBaost4Elem fmt (.normalOctave eMax qReconstructed) == raw)
+      (decodeOctave2of4ClzElem fmt (.normalOctave eMax qReconstructed) == raw)
 
 /-- Checks all 4 octave shifts `deltaE in {0, 1, 2, 3}` simultaneously on `raw`. -/
-def baost4ExecCheckAllOctaves (fmt : Baost4Format) (raw : Nat) : Bool :=
-  baost4ExecCheckDelta fmt raw 0 &&
-  baost4ExecCheckDelta fmt raw 1 &&
-  baost4ExecCheckDelta fmt raw 2 &&
-  baost4ExecCheckDelta fmt raw 3
+def octave2of4ClzExecCheckAllOctaves (fmt : Octave2of4ClzFormat) (raw : Nat) : Bool :=
+  octave2of4ClzExecCheckDelta fmt raw 0 &&
+  octave2of4ClzExecCheckDelta fmt raw 1 &&
+  octave2of4ClzExecCheckDelta fmt raw 2 &&
+  octave2of4ClzExecCheckDelta fmt raw 3
 
 theorem list_all_range_lt_16 (n : Nat) (u : Nat → Nat)
     (hu : ∀ r, r < n → u r < 16) :
@@ -1631,14 +1631,14 @@ theorem int_le_of_natAbs_le (q : Int) (B : Nat) (h : q.natAbs ≤ B) :
 /-- Universal algebraic kernel proof that the executable octave round-trip check evaluates to `true`
     for ANY well-formed floating-point format, ANY `raw < 2 ^ fmt.totalBits`, and ANY `deltaE <= 3`
     (zero compiler-trusted evaluation axioms). -/
-theorem baost4ExecCheckDelta_true (fmt : Baost4Format) (hWF : fmt.WellFormed)
+theorem octave2of4ClzExecCheckDelta_true (fmt : Octave2of4ClzFormat) (hWF : fmt.WellFormed)
     (raw : Nat) (hRaw : raw < 2 ^ fmt.totalBits) (deltaE : Nat) (hDelta : deltaE ≤ 3) :
-    baost4ExecCheckDelta fmt raw deltaE = true := by
-  have hPart := baost4_three_way_partition fmt hWF raw hRaw
+    octave2of4ClzExecCheckDelta fmt raw deltaE = true := by
+  have hPart := octave2of4Clz_three_way_partition fmt hWF raw hRaw
   rcases hPart with hZero | hEsc | hNorm
   · have hr0 : raw = 0 := beq_iff_eq.mp hZero.1
-    simp [baost4ExecCheckDelta, encodeBaost4Elem, decodeBaost4Elem, hr0]
-  · simp [baost4ExecCheckDelta, encodeBaost4Elem, decodeBaost4Elem, hEsc.1, hEsc.2.1]
+    simp [octave2of4ClzExecCheckDelta, encodeOctave2of4ClzElem, decodeOctave2of4ClzElem, hr0]
+  · simp [octave2of4ClzExecCheckDelta, encodeOctave2of4ClzElem, decodeOctave2of4ClzElem, hEsc.1, hEsc.2.1]
   · rcases hNorm with ⟨hb0, hbEsc, _, hePos, _, hsLt, _, hmLt⟩
     let s := extractSign fmt.eBits fmt.pBits raw
     let e := extractExp fmt.eBits fmt.pBits raw
@@ -1669,78 +1669,78 @@ theorem baost4ExecCheckDelta_true (fmt : Baost4Format) (hWF : fmt.WellFormed)
     have hRawLt' : raw < 2 ^ (1 + fmt.eBits + fmt.pBits) := by rw [← hTot]; exact hRaw
     have hPackRaw : packFloatBits fmt.eBits fmt.pBits s e m = raw :=
       (packFloatBits_extract_bijection fmt.eBits fmt.pBits).1 raw hRawLt' |>.2.2.2
-    have hDecVal : decodeBaost4Elem fmt (.normalOctave eMax Q) = raw := by
-      unfold decodeBaost4Elem
+    have hDecVal : decodeOctave2of4ClzElem fmt (.normalOctave eMax Q) = raw := by
+      unfold decodeOctave2of4ClzElem
       dsimp only []
       rw [hQNe0]
       simp only [Bool.false_eq_true, ↓reduceIte]
       rw [hClz.2.2.1]
       exact hPackRaw
-    unfold baost4ExecCheckDelta encodeBaost4Elem
+    unfold octave2of4ClzExecCheckDelta encodeOctave2of4ClzElem
     simp only [hb0, Bool.false_eq_true, ↓reduceIte, hbEsc]
     change (decide (-8 ≤ topSignedNibble fmt.sliceCount Q ∧ topSignedNibble fmt.sliceCount Q ≤ 7) &&
       (List.range (fmt.sliceCount - 1)).all
         (fun r => decide (lowUnsignedNibble fmt.sliceCount Q r < 16))) &&
       (reconstructFromNibbles fmt.sliceCount (topSignedNibble fmt.sliceCount Q)
         (lowUnsignedNibble fmt.sliceCount Q) == Q) &&
-      (decodeBaost4Elem fmt (.normalOctave eMax
+      (decodeOctave2of4ClzElem fmt (.normalOctave eMax
         (reconstructFromNibbles fmt.sliceCount (topSignedNibble fmt.sliceCount Q)
           (lowUnsignedNibble fmt.sliceCount Q))) == raw) = true
     rw [hTopDec, hLowAll, hRec, hDecVal]
     simp
 
-theorem baost4ExecCheckAllOctaves_true (fmt : Baost4Format) (hWF : fmt.WellFormed)
+theorem octave2of4ClzExecCheckAllOctaves_true (fmt : Octave2of4ClzFormat) (hWF : fmt.WellFormed)
     (raw : Nat) (hRaw : raw < 2 ^ fmt.totalBits) :
-    baost4ExecCheckAllOctaves fmt raw = true := by
-  unfold baost4ExecCheckAllOctaves
-  rw [baost4ExecCheckDelta_true fmt hWF raw hRaw 0 (by omega),
-      baost4ExecCheckDelta_true fmt hWF raw hRaw 1 (by omega),
-      baost4ExecCheckDelta_true fmt hWF raw hRaw 2 (by omega),
-      baost4ExecCheckDelta_true fmt hWF raw hRaw 3 (by omega)]
+    octave2of4ClzExecCheckAllOctaves fmt raw = true := by
+  unfold octave2of4ClzExecCheckAllOctaves
+  rw [octave2of4ClzExecCheckDelta_true fmt hWF raw hRaw 0 (by omega),
+      octave2of4ClzExecCheckDelta_true fmt hWF raw hRaw 1 (by omega),
+      octave2of4ClzExecCheckDelta_true fmt hWF raw hRaw 2 (by omega),
+      octave2of4ClzExecCheckDelta_true fmt hWF raw hRaw 3 (by omega)]
   rfl
 
 /-- Algebraic kernel-checked full-domain verification over all `65,536` `BF16` bit patterns. -/
 theorem bf16_all_65536_bitpatterns_roundtrip_native :
-    ∀ b : BitVec 16, baost4ExecCheckAllOctaves fmtBF16 b.toNat = true := by
+    ∀ b : BitVec 16, octave2of4ClzExecCheckAllOctaves fmtBF16 b.toNat = true := by
   intro b
-  exact baost4ExecCheckAllOctaves_true fmtBF16
-    baost4_canonical_formats_wellFormed.2.2.2.2.1 b.toNat b.isLt
+  exact octave2of4ClzExecCheckAllOctaves_true fmtBF16
+    octave2of4Clz_canonical_formats_wellFormed.2.2.2.2.1 b.toNat b.isLt
 
 /-- Algebraic kernel-checked full-domain verification over all `65,536` `FP16` bit patterns. -/
 theorem f16_all_65536_bitpatterns_roundtrip_native :
-    ∀ b : BitVec 16, baost4ExecCheckAllOctaves fmtF16 b.toNat = true := by
+    ∀ b : BitVec 16, octave2of4ClzExecCheckAllOctaves fmtF16 b.toNat = true := by
   intro b
-  exact baost4ExecCheckAllOctaves_true fmtF16
-    baost4_canonical_formats_wellFormed.2.2.2.2.2.2.1 b.toNat b.isLt
+  exact octave2of4ClzExecCheckAllOctaves_true fmtF16
+    octave2of4Clz_canonical_formats_wellFormed.2.2.2.2.2.2.1 b.toNat b.isLt
 
 /-- Algebraic kernel-checked full-domain verification over all `256` `FP8` (`E4M3`) bit patterns. -/
 theorem f8e4m3_all_256_bitpatterns_roundtrip_native :
-    ∀ b : BitVec 8, baost4ExecCheckAllOctaves fmtF8E4M3 b.toNat = true := by
+    ∀ b : BitVec 8, octave2of4ClzExecCheckAllOctaves fmtF8E4M3 b.toNat = true := by
   intro b
-  exact baost4ExecCheckAllOctaves_true fmtF8E4M3
-    baost4_canonical_formats_wellFormed.2.2.1 b.toNat b.isLt
+  exact octave2of4ClzExecCheckAllOctaves_true fmtF8E4M3
+    octave2of4Clz_canonical_formats_wellFormed.2.2.1 b.toNat b.isLt
 
 /-- Algebraic kernel-checked full-domain verification over all `256` `FP8` (`E5M2`) bit patterns. -/
 theorem f8e5m2_all_256_bitpatterns_roundtrip_native :
-    ∀ b : BitVec 8, baost4ExecCheckAllOctaves fmtF8E5M2 b.toNat = true := by
+    ∀ b : BitVec 8, octave2of4ClzExecCheckAllOctaves fmtF8E5M2 b.toNat = true := by
   intro b
-  exact baost4ExecCheckAllOctaves_true fmtF8E5M2
-    baost4_canonical_formats_wellFormed.1 b.toNat b.isLt
+  exact octave2of4ClzExecCheckAllOctaves_true fmtF8E5M2
+    octave2of4Clz_canonical_formats_wellFormed.1 b.toNat b.isLt
 
 /-- Algebraic kernel-checked full-domain verification over all `2^32` `FP32` bit patterns. -/
 theorem f32_all_2pow32_bitpatterns_roundtrip :
-    ∀ b : BitVec 32, baost4ExecCheckAllOctaves fmtF32 b.toNat = true := by
+    ∀ b : BitVec 32, octave2of4ClzExecCheckAllOctaves fmtF32 b.toNat = true := by
   intro b
-  exact baost4ExecCheckAllOctaves_true fmtF32
-    baost4_canonical_formats_wellFormed.2.2.2.2.2.2.2.2.1 b.toNat b.isLt
+  exact octave2of4ClzExecCheckAllOctaves_true fmtF32
+    octave2of4Clz_canonical_formats_wellFormed.2.2.2.2.2.2.2.2.1 b.toNat b.isLt
 
 /-! ## 8. `FP64` (`P = 52, E_bits = 11, bias = 1023, S = 15`) `clz64` Octave Bijection (`SPEC.md` §2.1 & §2.2) -/
 
-def fmtF64 : Baost4Format :=
+def fmtF64 : Octave2of4ClzFormat :=
   { name := "F64", totalBits := 64, eBits := 11, pBits := 52, bias := 1023,
     sliceCount := 15, escapePolicy := .ieeeAllOnesExp }
 
-def Baost4Format.WellFormed64 (fmt : Baost4Format) : Prop :=
+def Octave2of4ClzFormat.WellFormed64 (fmt : Octave2of4ClzFormat) : Prop :=
   fmt.totalBits = 1 + fmt.eBits + fmt.pBits ∧
   1 ≤ fmt.pBits ∧ fmt.pBits ≤ 58 ∧
   2 ≤ fmt.eBits ∧
@@ -1749,7 +1749,7 @@ def Baost4Format.WellFormed64 (fmt : Baost4Format) : Prop :=
 
 theorem fmtF64_wellFormed64 :
     fmtF64.WellFormed64 ∧ maxOctaveAbsQ fmtF64 = 72057594037927928 := by
-  simp [Baost4Format.WellFormed64, maxOctaveAbsQ, fmtF64]
+  simp [Octave2of4ClzFormat.WellFormed64, maxOctaveAbsQ, fmtF64]
 
 def clz64 (x : BitVec 64) : Nat :=
   64 - bitLen x.toNat
@@ -1865,7 +1865,7 @@ theorem clz64_octave_recovery_bijection
       rw [Int.natCast_mul, Int.natCast_mul] at hCast
       exact hCast
 
-def decodeBaost4Elem64 (fmt : Baost4Format) : Baost4ElemCode → Nat
+def decodeOctave2of4ClzElem64 (fmt : Octave2of4ClzFormat) : Octave2of4ClzElemCode → Nat
   | .zeroQ => 0
   | .escapeBits raw => raw
   | .normalOctave eMax Q =>
@@ -1876,8 +1876,8 @@ def decodeBaost4Elem64 (fmt : Baost4Format) : Baost4ElemCode → Nat
 
 /-- **Full-Domain `FP64` (`P = 52, S = 15`) Bit-Exact Round-Trip & Nibble-Slice Soundness:**
     Covers all `2^64` `FP64` bit patterns with `64`-bit `clz64` and `15` mixed-sign nibbles. -/
-theorem baost4_f64_full_domain_roundtrip (raw : BitVec 64) (deltaE : Nat) (hDelta : deltaE ≤ 3) :
-    BitVec.ofNat 64 (decodeBaost4Elem64 fmtF64 (encodeBaost4Elem fmtF64 raw.toNat deltaE)) = raw ∧
+theorem octave2of4Clz_f64_full_domain_roundtrip (raw : BitVec 64) (deltaE : Nat) (hDelta : deltaE ≤ 3) :
+    BitVec.ofNat 64 (decodeOctave2of4ClzElem64 fmtF64 (encodeOctave2of4ClzElem fmtF64 raw.toNat deltaE)) = raw ∧
     (∀ Q : Int, -(maxOctaveAbsQ fmtF64 : Int) ≤ Q → Q ≤ (maxOctaveAbsQ fmtF64 : Int) →
       -8 ≤ topSignedNibble 15 Q ∧ topSignedNibble 15 Q ≤ 7 ∧
       (∀ r, r < 14 → lowUnsignedNibble 15 Q r < 16) ∧
@@ -1910,8 +1910,8 @@ theorem baost4_f64_full_domain_roundtrip (raw : BitVec 64) (deltaE : Nat) (hDelt
   · apply BitVec.eq_of_toNat_eq
     rcases hPart with hZero | hEsc | hNorm
     · have hr0 : raw.toNat = 0 := beq_iff_eq.mp hZero.1
-      simp [encodeBaost4Elem, decodeBaost4Elem64, hr0]
-    · simp [encodeBaost4Elem, decodeBaost4Elem64, hEsc.1, hEsc.2]
+      simp [encodeOctave2of4ClzElem, decodeOctave2of4ClzElem64, hr0]
+    · simp [encodeOctave2of4ClzElem, decodeOctave2of4ClzElem64, hEsc.1, hEsc.2]
     · rcases hNorm with ⟨hb0, hbEsc, hePos, hsLt, _, hmLt⟩
       have hClz := clz64_octave_recovery_bijection fmtF64.pBits
         (extractExp fmtF64.eBits fmtF64.pBits raw.toNat + deltaE)
@@ -1931,10 +1931,10 @@ theorem baost4_f64_full_domain_roundtrip (raw : BitVec 64) (deltaE : Nat) (hDelt
           (extractMan fmtF64.pBits raw.toNat) = raw.toNat :=
         (packFloatBits_extract_bijection fmtF64.eBits fmtF64.pBits).1 raw.toNat
           (by simpa [fmtF64] using hRawLt) |>.2.2.2
-      have hDecEq : decodeBaost4Elem64 fmtF64 (encodeBaost4Elem fmtF64 raw.toNat deltaE) = raw.toNat := by
-        unfold encodeBaost4Elem
+      have hDecEq : decodeOctave2of4ClzElem64 fmtF64 (encodeOctave2of4ClzElem fmtF64 raw.toNat deltaE) = raw.toNat := by
+        unfold encodeOctave2of4ClzElem
         simp only [hb0, Bool.false_eq_true, ↓reduceIte, hbEsc]
-        unfold decodeBaost4Elem64
+        unfold decodeOctave2of4ClzElem64
         dsimp only []
         rw [hQNe0]
         simp only [Bool.false_eq_true, ↓reduceIte, hClz.2.2.1]

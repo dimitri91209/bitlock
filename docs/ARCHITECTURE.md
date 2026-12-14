@@ -14,7 +14,7 @@ BitLock rests on a simple identity: **every finite binary floating-point number 
 flowchart TD
     A["1. Exact Float-to-Int Dyadic Lift (clz / Octave Windows)"]
     B["2. Lossless Integer Hadamard Rotation (H64 over Z)"]
-    C["3. Tile Peeling (U-D2P-BF16, 2:4 Sparse-INT4, INT8, Compact Float)"]
+    C["3. Tile Peeling (BF16 two-plane, 2:4 Sparse-INT4, INT8, Compact Float)"]
     D["4. ExactFunnel + Sticky Integer Accumulator -> Single Final RNE"]
     A --> B --> C --> D
 ```
@@ -47,13 +47,13 @@ Offline `quantize-model`, `quantize`, `verify`, and `dequantize` resolve live ho
 
 Every tensor is evaluated against a strict roofline gate during offline quantization: if no compressed tile format is both **smaller in bytes** and **faster on GPU** than native storage, the tensor remains verbatim `Passthrough`.
 
-### `BF16` — Pure-Integer `U-D2P-BF16(4)` (`subfmt 32`)
+### `BF16` — Pure-Integer `BF16 two-plane` (`subfmt 32`)
 - **Layout:** `1,424 B` operational dense tile vs `2,048 B` native (`~23%–30%` checkpoint reduction), splitting `BF16` weights into an `INT8` primary plane (`Plane-A`, `^ 0x80` centered for `SINT8` matrix cores), a compact `4`-octave residual plane (`Plane-B`), exact-zero `(0x70, 0)` outlier sentinels, and `64K`-chunked `Row-CSR` outliers.
 - **Execution (`0 OpTypeFloat`):**
-  - **Decode (`N <= 6`):** Fused pure-integer `gemv_d2p_bf16_fused.comp` / `gemv_d2p_bf16_sdot.comp` using `OpSDot` / `V_DOT` directly on integer limbs.
-  - **Prefill (`N > 6`):** `PROTO_V8` `SINT8` Cooperative Matrix (`gemm_d2p_bf16_sint8_coop.comp`) with `<= 16 KiB` LDS and `< 24 KB` RADV ISA.
-  - **MoE:** Grouped-route slab `CoopMat` (`gemm_d2p_bf16_sint8_coop_moe.comp`) + fused decode (`gemv_d2p_bf16_fused_moe.comp`) + `0 OpTypeFloat` Top-`k` combine (`moe_topk_route_combine.comp`).
-  - **Outlier Merge:** Exact `StickyAccI64` `Row-CSR` epilogue (`epilogue_d2p_csr_rne.comp`) + indirect `0`-D2H multi-batch cold path (`d2p_cold_uvec2.comp`).
+  - **Decode (`N <= 6`):** Fused pure-integer `gemv_bf16_two_plane_fused.comp` / `gemv_bf16_two_plane_sdot.comp` using `OpSDot` / `V_DOT` directly on integer limbs.
+  - **Prefill (`N > 6`):** SINT8 Cooperative Matrix (`gemm_bf16_two_plane_sint8_coop.comp`) with `<= 16 KiB` LDS and `< 24 KB` RADV ISA.
+  - **MoE:** Grouped-route slab `CoopMat` (`gemm_bf16_two_plane_sint8_coop_moe.comp`) + fused decode (`gemv_bf16_two_plane_fused_moe.comp`) + `0 OpTypeFloat` Top-`k` combine (`moe_topk_route_combine.comp`).
+  - **Outlier Merge:** Exact `StickyAccI64` `Row-CSR` epilogue (`epilogue_bf16_two_plane_csr_rne.comp`) + indirect `0`-D2H multi-batch cold path (`bf16_two_plane_cold_uvec2.comp`).
 
 ### Other Supported Input Dtypes
 - **`FP16` (`-3%` to `-12%`):** `8`-octave (`3`-bit $\Delta e$) or `12`-octave (`14`-bit `code14` + sign bitmap) tiles (`1,808–1,984 B` vs `2,048 B`) with inline pre-dot CSR outlier patching into `FP16` `CoopMat`/`WMMA`.
@@ -77,7 +77,7 @@ BitLock replaces `4K+`-bit arrays with a sliding-exponent **Sticky-LSB** signed 
 | Accumulator | Width | vs. Kulisch | Scope |
 | :--- | :---: | :---: | :--- |
 | **`StickyAccI32`** | `32` bits | `134x` smaller | `<= 64`-col inner dots, `WHT-64`, `W8A8`, `OLMoE` combine, `add2` |
-| **`StickyAccI64`** | `64` bits | `67x` smaller | Cross-tile `K`-merges, `Split-K`, `ExactFunnel`, `U-D2P-BF16(4)` CSR |
+| **`StickyAccI64`** | `64` bits | `67x` smaller | Cross-tile `K`-merges, `Split-K`, `ExactFunnel`, `BF16 two-plane` CSR |
 | **`StickySuperAccI128`** | `128` bits | `33.5x` smaller | Strictly isolated to `FP32`/`FP64` weights, companion `GEMM`, `FP32`-I/O `MoE` |
 
 Each width lives in its own standalone header (`sticky_int32`, `sticky_int64`, `sticky_int128`), enforced mechanically by [`gpu_vulkan/build_and_audit.py`](../gpu_vulkan/build_and_audit.py) so `u128` instructions never leak into non-`FP32` shaders.
@@ -86,7 +86,7 @@ Each width lives in its own standalone header (`sticky_int32`, `sticky_int64`, `
 
 ## 4. Current `0 OpTypeFloat` Boundary
 
-- **Pure Integer Today (`275` audited SPIR-V `1.6` shaders: `126` statically enforced `0 OpTypeFloat`, `153` total `0 OpTypeFloat` via `spirv-dis`):** All `U-D2P-BF16(4)` (`subfmt 32`) weight matmuls, `BF16` `Passthrough`, `ExactFunnel`, `Conv1d`/`2d`/`3d` `im2col`, `MoE` Top-`k` combine, and residual fusions (`add2`, `add3`, `scale_add`, `mean_pool_seq`, `depthwise_conv1d`).
+- **Pure Integer Today (`275` audited SPIR-V `1.6` shaders: `126` statically enforced `0 OpTypeFloat`, `153` total `0 OpTypeFloat` via `spirv-dis`):** All `BF16 two-plane` (`subfmt 32`) weight matmuls, `BF16` `Passthrough`, `ExactFunnel`, `Conv1d`/`2d`/`3d` `im2col`, `MoE` Top-`k` combine, and residual fusions (`add2`, `add3`, `scale_add`, `mean_pool_seq`, `depthwise_conv1d`).
 - **Still `FP32` Float Today (`gpu_vulkan/backbone/`):** Non-matmul activation ops (**`RMSNorm`**, **`LayerNorm`**, **`RoPE`**, **`Softmax`** / online-softmax **Attention**, **`SiLU`/`SwiGLU`**, and **`GELU`**) still use `FP32` reductions and hardware SPIR-V transcendentals (`rsqrt`, `exp`, `sin`/`cos`, `erf`, `tanh`). Moving these to Lean-certified pure-integer math is **Roadmap Item #6**.
 
 ---
@@ -105,7 +105,7 @@ All proofs in [`proofs/LosslessSparseInt4/`](../proofs/README.md) compile agains
 - **`Rdna4RuntimeAndSubformats.lean`** *(+ `Rdna4PackedFloatUnpack`, `Rdna4SubformatsAndFunnel`, `Rdna4VdotAndFloatTrees`, `Rdna4ConvIm2colEquivalence`)* — SWAR `2x16`-bit unpack, `8`/`12`-octave & `FP64` `ExactFunnel`, `StickyAccI32` bounds, and branchless `ConvND` `im2col`.
 - **`VulkanPortableRuntime.lean`** — Subgroup `{8..128}` invariance, dynamic `VkSpecializationInfo` sizing, `Profile_Core13` `uvec2` `StickyAccI64`, and self-resetting graph counters.
 - **`IntegerMantissaReductionAndZeroTies.lean`** — Integer mantissa reduction and Voronoi zero-tie certificates.
-- **`UniversalBf16DisjointTwoPlaneFormat.lean`** — Standalone `U-D2P-BF16(4)` (`subfmt 32`) format bijection and `1,424 B` tile disk-shrink proof.
-- **`UniversalVulkanRuntimeComplexity.lean`** — `13`-shader modular pure-integer `BF16` runtime blueprint, `16 KiB` LDS bounds, `64K`-chunked `Row-CSR`, indirect `uvec2` cold path, and `PROTO_V1–V5b` proofs.
-- **`D2pPrefillAndMoeCoopMat.lean`** — `PROTO_V6–V8` CoopMat prefill, grouped-route MoE CoopMat worklist & `WG_NCOLS=16` LDS, and `32`-octave `deep_win` slow-remainder bounds.
+- **`UniversalBf16DisjointTwoPlaneFormat.lean`** — Standalone `BF16 two-plane` (`subfmt 32`) format bijection and `1,424 B` tile disk-shrink proof.
+- **`UniversalVulkanRuntimeComplexity.lean`** — `13`-shader modular pure-integer `BF16` runtime blueprint, `16 KiB` LDS bounds, `64K`-chunked `Row-CSR`, indirect `uvec2` cold path, and multi-stage CoopMat prefill proofs.
+- **`Bf16TwoPlanePrefillAndMoeCoopMat.lean`** — CoopMat prefill (`flags0` packing, pre-decoded CSR), grouped-route MoE CoopMat worklist & `WG_NCOLS=16` LDS, and `32`-octave `deep_win` slow-remainder bounds.
 - **`AxiomAudit.lean`** — Exhaustive `#print axioms` audit across all `633` exported theorems (`137` Primary + `496` Supporting; [`proofs/BUILD_AND_AXIOM_LOG.txt`](../proofs/BUILD_AND_AXIOM_LOG.txt)).

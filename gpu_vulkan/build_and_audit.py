@@ -103,7 +103,7 @@ WORST_CASE_NONCOOP_SPEC_PROFILES: Tuple[Dict[int, int], ...] = (
     {0: 16, 1: 16, 2: 16, 3: 8, 5: 256},
 )
 
-WORST_CASE_D2P_COOP_SPEC_PROFILES: Tuple[Dict[int, int], ...] = (
+WORST_CASE_BF16_TWO_PLANE_COOP_SPEC_PROFILES: Tuple[Dict[int, int], ...] = (
     {0: 16, 1: 16, 2: 16, 3: 32, 5: 256},
     {0: 16, 1: 16, 2: 32, 3: 32, 5: 256},
     {0: 8, 1: 16, 2: 32, 3: 16, 5: 256},
@@ -170,8 +170,8 @@ NO_CONTRACTION_SHADERS = frozenset(
 # Fast compressed packed-float entrypoints requiring both scalar `OpNoContraction` and inline `pre_csr`
 PACKED_FLOAT_FAST_ENTRY_PREFIXES = (
     "gemv_bf16_fast_",
-    "gemv_bf16_sub26_",
-    "gemv_bf16_sub30_",
+    "gemv_bf16_split15_",
+    "gemv_bf16_shifted_2bit_",
     "gemv_bf16_tapered",
     "gemv_fp16_fast_",
     "gemm_bf16_fast_",
@@ -187,24 +187,24 @@ SQRT_ALLOWED_SHADERS = frozenset(
     }
 )
 
-# Universal Pure-Integer BF16 U-D2P-BF16(4) 13-Shader Blueprint (0 OpTypeFloat, 0 runtime int div,
+# Universal Pure-Integer BF16 BF16 two-plane (subfmt 32) 13-Shader Blueprint (0 OpTypeFloat, 0 runtime int div,
 # <= 16,384 B shared memory across all valid Lean profiles including SG=8/16/32 & 5 HW CoopMat shapes)
-D2P_BF16_SHADERS = frozenset(
+BF16_TWO_PLANE_SHADERS = frozenset(
     {
-        "d2p_act_slice.comp",
-        "d2p_act_norm_finalize.comp",
-        "gemv_d2p_bf16_sdot.comp",
-        "gemv_d2p_bf16_fused.comp",
-        "gemv_d2p_bf16_fused_moe.comp",
-        "gemm_d2p_bf16_sint8_coop.comp",
-        "gemm_d2p_bf16_sint8_coop_moe.comp",
-        "epilogue_d2p_csr_rne.comp",
-        "d2p_cold_uvec2.comp",
-        "d2p_cold_moe_uvec2.comp",
-        "embed_dequant_d2p_bf16.comp",
-        "funnel_d2p_pass1_draft.comp",
-        "funnel_d2p_pass2a_max_lb.comp",
-        "funnel_d2p_pass2b_filter_indirect.comp",
+        "bf16_two_plane_act_slice.comp",
+        "bf16_two_plane_act_norm_finalize.comp",
+        "gemv_bf16_two_plane_sdot.comp",
+        "gemv_bf16_two_plane_fused.comp",
+        "gemv_bf16_two_plane_fused_moe.comp",
+        "gemm_bf16_two_plane_sint8_coop.comp",
+        "gemm_bf16_two_plane_sint8_coop_moe.comp",
+        "epilogue_bf16_two_plane_csr_rne.comp",
+        "bf16_two_plane_cold_uvec2.comp",
+        "bf16_two_plane_cold_moe_uvec2.comp",
+        "embed_dequant_bf16_two_plane.comp",
+        "funnel_bf16_two_plane_pass1_draft.comp",
+        "funnel_bf16_two_plane_pass2a_max_lb.comp",
+        "funnel_bf16_two_plane_pass2b_filter_indirect.comp",
         "gemv_gemm_bf16_passthrough_int.comp",
         "conv_nd_im2col_gather.comp",
         "moe_topk_route_combine.comp",
@@ -220,7 +220,7 @@ ZERO_FLOAT_SHADERS = frozenset(
         "conv3d_im2col_b32.comp",
         "conv_nhwc_to_nchw_b16.comp",
         "conv_nhwc_to_nchw_b32.comp",
-        *D2P_BF16_SHADERS,
+        *BF16_TWO_PLANE_SHADERS,
     }
 )
 
@@ -283,19 +283,19 @@ SHADER_VARIANTS: Dict[
         ("gemv_bf16_fast_n1", ("LSI4_VK_GEMV_BF16_MODE=0",), False, False, None),
         ("gemv_bf16_fast_n4", ("LSI4_VK_GEMV_BF16_MODE=1",), False, False, None),
         ("gemv_bf16_fast_n8", ("LSI4_VK_GEMV_BF16_MODE=3",), False, False, None),
-        ("gemv_bf16_sub26_draft_n1", ("LSI4_VK_GEMV_BF16_MODE=4",), False, False, None),
-        ("gemv_bf16_sub26_exact_n1", ("LSI4_VK_GEMV_BF16_MODE=5",), False, False, None),
-        ("gemv_bf16_sub26_exact_n5", ("LSI4_VK_GEMV_BF16_MODE=6",), False, False, None),
+        ("gemv_bf16_split15_draft_n1", ("LSI4_VK_GEMV_BF16_MODE=4",), False, False, None),
+        ("gemv_bf16_split15_exact_n1", ("LSI4_VK_GEMV_BF16_MODE=5",), False, False, None),
+        ("gemv_bf16_split15_exact_n5", ("LSI4_VK_GEMV_BF16_MODE=6",), False, False, None),
         ("gemv_bf16_tapered9_n1", ("LSI4_VK_GEMV_BF16_MODE=7",), False, False, None),
         ("gemv_bf16_tapered10_n1", ("LSI4_VK_GEMV_BF16_MODE=8",), False, False, None),
-        ("gemv_bf16_sub30_exact_n1", ("LSI4_VK_GEMV_BF16_MODE=9",), False, False, None),
-        ("gemv_bf16_sub30_exact_n5", ("LSI4_VK_GEMV_BF16_MODE=10",), False, False, None),
+        ("gemv_bf16_shifted_2bit_exact_n1", ("LSI4_VK_GEMV_BF16_MODE=9",), False, False, None),
+        ("gemv_bf16_shifted_2bit_exact_n5", ("LSI4_VK_GEMV_BF16_MODE=10",), False, False, None),
     ),
     "gemv_passthrough_int.comp": (
         ("gemv_passthrough_native", (), True, False, None),
     ),
     "gemv_fp16_fast.comp": (
-        ("gemv_fp16_fast_sub23_n1_tier_a", ("LSI4_VK_GEMV_FP16_MODE=2", "LSI4_VK_USE_COOPMAT_FP16=1"), False, False, ("desktop",)),
+        ("gemv_fp16_fast_octave8_14bit_n1_tier_a", ("LSI4_VK_GEMV_FP16_MODE=2", "LSI4_VK_USE_COOPMAT_FP16=1"), False, False, ("desktop",)),
         ("gemv_fp16_fast_n1_tier_a", ("LSI4_VK_GEMV_FP16_MODE=0", "LSI4_VK_USE_COOPMAT_FP16=1"), False, False, ("desktop",)),
         ("gemv_fp16_fast_n1", ("LSI4_VK_GEMV_FP16_MODE=0", "LSI4_VK_USE_COOPMAT_FP16=0"), False, False, None),
         ("gemv_fp16_fast_n4", ("LSI4_VK_GEMV_FP16_MODE=1", "LSI4_VK_USE_COOPMAT_FP16=0"), False, False, None),
@@ -307,8 +307,8 @@ SHADER_VARIANTS: Dict[
     "gemv_int8_fast.comp": (
         ("gemv_int8_swiz_tier_b", ("LSI4_VK_GEMV_INT8_MODE=0", "LSI4_VK_USE_INT_DOT=1"), False, False, None),
         ("gemv_int8_swiz_tier_c", ("LSI4_VK_GEMV_INT8_MODE=0", "LSI4_VK_USE_INT_DOT=0"), False, False, None),
-        ("gemv_int8_sub7_n1_tier_b", ("LSI4_VK_GEMV_INT8_MODE=1", "LSI4_VK_USE_INT_DOT=1"), True, False, None),
-        ("gemv_int8_sub7_n1_tier_c", ("LSI4_VK_GEMV_INT8_MODE=1", "LSI4_VK_USE_INT_DOT=0"), True, False, None),
+        ("gemv_int8_dense_n1_tier_b", ("LSI4_VK_GEMV_INT8_MODE=1", "LSI4_VK_USE_INT_DOT=1"), True, False, None),
+        ("gemv_int8_dense_n1_tier_c", ("LSI4_VK_GEMV_INT8_MODE=1", "LSI4_VK_USE_INT_DOT=0"), True, False, None),
     ),
     "gemv_gptq_fast.comp": (
         ("gemv_gptq_swiz_tier_b", ("LSI4_VK_USE_INT_DOT=1",), False, False, None),
@@ -366,10 +366,10 @@ SHADER_VARIANTS: Dict[
     "funnel_pass1_dot_coop.comp": (
         ("funnel_pass1_n1_tier_b", ("LSI4_VK_FUNNEL_P1_MODE=0", "LSI4_VK_USE_INT_DOT=1"), True, False, None),
         ("funnel_pass1_n1_tier_c", ("LSI4_VK_FUNNEL_P1_MODE=0", "LSI4_VK_USE_INT_DOT=0"), True, False, None),
-        ("funnel_pass1_sub7_n1_tier_b", ("LSI4_VK_FUNNEL_P1_MODE=2", "LSI4_VK_USE_INT_DOT=1"), True, False, ("desktop",)),
-        ("funnel_pass1_sub7_batch_tier_a", ("LSI4_VK_FUNNEL_P1_MODE=3", "LSI4_VK_USE_COOPMAT_INT8=1", "LSI4_VK_USE_INT_DOT=1"), True, False, ("desktop",)),
-        ("funnel_pass1_sub7_batch_tier_b", ("LSI4_VK_FUNNEL_P1_MODE=3", "LSI4_VK_USE_COOPMAT_INT8=0", "LSI4_VK_USE_INT_DOT=1"), True, False, None),
-        ("funnel_pass1_sub7_batch_tier_c", ("LSI4_VK_FUNNEL_P1_MODE=3", "LSI4_VK_USE_COOPMAT_INT8=0", "LSI4_VK_USE_INT_DOT=0"), True, False, None),
+        ("funnel_pass1_int8_funnel_n1_tier_b", ("LSI4_VK_FUNNEL_P1_MODE=2", "LSI4_VK_USE_INT_DOT=1"), True, False, ("desktop",)),
+        ("funnel_pass1_int8_funnel_batch_tier_a", ("LSI4_VK_FUNNEL_P1_MODE=3", "LSI4_VK_USE_COOPMAT_INT8=1", "LSI4_VK_USE_INT_DOT=1"), True, False, ("desktop",)),
+        ("funnel_pass1_int8_funnel_batch_tier_b", ("LSI4_VK_FUNNEL_P1_MODE=3", "LSI4_VK_USE_COOPMAT_INT8=0", "LSI4_VK_USE_INT_DOT=1"), True, False, None),
+        ("funnel_pass1_int8_funnel_batch_tier_c", ("LSI4_VK_FUNNEL_P1_MODE=3", "LSI4_VK_USE_COOPMAT_INT8=0", "LSI4_VK_USE_INT_DOT=0"), True, False, None),
         ("funnel_pass1_batched_tier_a", ("LSI4_VK_FUNNEL_P1_MODE=1", "LSI4_VK_USE_COOPMAT_INT8=1", "LSI4_VK_USE_INT_DOT=1"), True, False, ("desktop",)),
         ("funnel_pass1_batched_tier_b", ("LSI4_VK_FUNNEL_P1_MODE=1", "LSI4_VK_USE_COOPMAT_INT8=0", "LSI4_VK_USE_INT_DOT=1"), True, False, None),
         ("funnel_pass1_batched_tier_c", ("LSI4_VK_FUNNEL_P1_MODE=1", "LSI4_VK_USE_COOPMAT_INT8=0", "LSI4_VK_USE_INT_DOT=0"), True, False, None),
@@ -381,7 +381,7 @@ SHADER_VARIANTS: Dict[
     "funnel_pass3_exact.comp": (
         ("funnel_pass3_i64", ("LSI4_VK_FUNNEL_P3_FP32=0",), True, False, None),
         ("funnel_pass3_fp32_u128", ("LSI4_VK_FUNNEL_P3_FP32=1",), True, True, None),
-        ("funnel_pass3_sub7_w16_i64", ("LSI4_VK_FUNNEL_P3_FP32=2",), True, False, ("desktop",)),
+        ("funnel_pass3_int8_funnel_w16_i64", ("LSI4_VK_FUNNEL_P3_FP32=2",), True, False, ("desktop",)),
     ),
     # Phase V.5 Grouped 2D/3D MoE shaders (8 files: dual BDA Full / Slab Core13, strict u128 isolation)
     "moe_bucket_and_swiglu_slice.comp": (
@@ -468,65 +468,65 @@ SHADER_VARIANTS: Dict[
         ("elem_residual_and_fusion", ("LSI4_VK_ELEM_MODE=2",), False, False, None),
         ("moe_topk_router_and_argmax", ("LSI4_VK_ELEM_MODE=3",), False, False, None),
     ),
-    # Universal Pure-Integer BF16 U-D2P-BF16(4) 13-Shader Blueprint (UniversalVulkanRuntimeComplexity.lean)
-    "d2p_act_slice.comp": (
-        ("activation_d2p_bf16_slice", (), True, False, None),
+    # Universal Pure-Integer BF16 BF16 two-plane (subfmt 32) 13-Shader Blueprint (UniversalVulkanRuntimeComplexity.lean)
+    "bf16_two_plane_act_slice.comp": (
+        ("activation_bf16_two_plane_slice", (), True, False, None),
     ),
-    "d2p_act_norm_finalize.comp": (
-        ("activation_d2p_bf16_norm_finalize", (), True, False, None),
+    "bf16_two_plane_act_norm_finalize.comp": (
+        ("activation_bf16_two_plane_norm_finalize", (), True, False, None),
     ),
-    "gemv_d2p_bf16_sdot.comp": (
-        ("gemv_bf16_int_peel_d2p_sdot_tier_b", ("LSI4_VK_USE_INT_DOT=1",), True, False, None),
-        ("gemv_bf16_int_peel_d2p_sdot_tier_c", ("LSI4_VK_USE_INT_DOT=0",), True, False, None),
+    "gemv_bf16_two_plane_sdot.comp": (
+        ("gemv_bf16_two_plane_sdot_tier_b", ("LSI4_VK_USE_INT_DOT=1",), True, False, None),
+        ("gemv_bf16_two_plane_sdot_tier_c", ("LSI4_VK_USE_INT_DOT=0",), True, False, None),
     ),
-    "gemv_d2p_bf16_fused.comp": (
-        ("gemv_bf16_int_peel_d2p_fused_tier_b", ("LSI4_VK_USE_INT_DOT=1",), True, False, None),
-        ("gemv_bf16_int_peel_d2p_fused_tier_c", ("LSI4_VK_USE_INT_DOT=0",), True, False, None),
+    "gemv_bf16_two_plane_fused.comp": (
+        ("gemv_bf16_two_plane_fused_tier_b", ("LSI4_VK_USE_INT_DOT=1",), True, False, None),
+        ("gemv_bf16_two_plane_fused_tier_c", ("LSI4_VK_USE_INT_DOT=0",), True, False, None),
     ),
-    "gemv_d2p_bf16_fused_moe.comp": (
-        ("gemv_bf16_int_peel_d2p_fused_moe_tier_b", ("LSI4_VK_USE_INT_DOT=1",), True, False, None),
-        ("gemv_bf16_int_peel_d2p_fused_moe_tier_c", ("LSI4_VK_USE_INT_DOT=0",), True, False, None),
+    "gemv_bf16_two_plane_fused_moe.comp": (
+        ("gemv_bf16_two_plane_fused_moe_tier_b", ("LSI4_VK_USE_INT_DOT=1",), True, False, None),
+        ("gemv_bf16_two_plane_fused_moe_tier_c", ("LSI4_VK_USE_INT_DOT=0",), True, False, None),
     ),
-    "gemm_d2p_bf16_sint8_coop.comp": (
-        ("gemm_bf16_int_peel_dense_d2p_coop", ("LSI4_VK_USE_INT_DOT=1",), True, False, ("desktop",)),
+    "gemm_bf16_two_plane_sint8_coop.comp": (
+        ("gemm_bf16_two_plane_dense_coop", ("LSI4_VK_USE_INT_DOT=1",), True, False, ("desktop",)),
     ),
-    "gemm_d2p_bf16_sint8_coop_moe.comp": (
-        ("gemm_bf16_int_peel_dense_d2p_moe_coop", ("LSI4_VK_USE_INT_DOT=1",), True, False, ("desktop",)),
+    "gemm_bf16_two_plane_sint8_coop_moe.comp": (
+        ("gemm_bf16_two_plane_dense_moe_coop", ("LSI4_VK_USE_INT_DOT=1",), True, False, ("desktop",)),
     ),
-    "epilogue_d2p_csr_rne.comp": (
-        ("bf16_int_peel_d2p_epilogue_csr_rne", (), True, False, None),
+    "epilogue_bf16_two_plane_csr_rne.comp": (
+        ("bf16_two_plane_epilogue_csr_rne", (), True, False, None),
     ),
-    "d2p_cold_uvec2.comp": (
-        ("bf16_int_peel_d2p_cold_uvec2", (), True, False, None),
+    "bf16_two_plane_cold_uvec2.comp": (
+        ("bf16_two_plane_cold_uvec2", (), True, False, None),
     ),
-    "d2p_cold_moe_uvec2.comp": (
-        ("bf16_int_peel_d2p_cold_moe_uvec2", (), True, False, None),
+    "bf16_two_plane_cold_moe_uvec2.comp": (
+        ("bf16_two_plane_cold_moe_uvec2", (), True, False, None),
     ),
-    "embed_dequant_d2p_bf16.comp": (
-        ("embed_gather_d2p_bf16", ("LSI4_VK_D2P_EMBED_MODE=0",), True, False, None),
-        ("dequant_d2p_bf16_verify", ("LSI4_VK_D2P_EMBED_MODE=1",), True, False, None),
+    "embed_dequant_bf16_two_plane.comp": (
+        ("embed_gather_bf16_two_plane", ("LSI4_VK_BF16_TWO_PLANE_EMBED_MODE=0",), True, False, None),
+        ("dequant_bf16_two_plane_verify", ("LSI4_VK_BF16_TWO_PLANE_EMBED_MODE=1",), True, False, None),
     ),
-    "funnel_d2p_pass1_draft.comp": (
-        ("funnel_pass3_d2p_draft_tier_b", ("LSI4_VK_D2P_DRAFT_COOP=0", "LSI4_VK_USE_INT_DOT=1"), True, False, None),
-        ("funnel_pass3_d2p_draft_tier_c", ("LSI4_VK_D2P_DRAFT_COOP=0", "LSI4_VK_USE_INT_DOT=0"), True, False, None),
-        ("funnel_pass3_d2p_draft_coop", ("LSI4_VK_D2P_DRAFT_COOP=1", "LSI4_VK_USE_INT_DOT=1"), True, False, ("desktop",)),
+    "funnel_bf16_two_plane_pass1_draft.comp": (
+        ("funnel_pass3_bf16_two_plane_draft_tier_b", ("LSI4_VK_BF16_TWO_PLANE_DRAFT_COOP=0", "LSI4_VK_USE_INT_DOT=1"), True, False, None),
+        ("funnel_pass3_bf16_two_plane_draft_tier_c", ("LSI4_VK_BF16_TWO_PLANE_DRAFT_COOP=0", "LSI4_VK_USE_INT_DOT=0"), True, False, None),
+        ("funnel_pass3_bf16_two_plane_draft_coop", ("LSI4_VK_BF16_TWO_PLANE_DRAFT_COOP=1", "LSI4_VK_USE_INT_DOT=1"), True, False, ("desktop",)),
     ),
-    "funnel_d2p_pass2a_max_lb.comp": (
-        ("funnel_pass3_d2p_pass2a_max_lb", (), True, False, None),
+    "funnel_bf16_two_plane_pass2a_max_lb.comp": (
+        ("funnel_pass3_bf16_two_plane_pass2a_max_lb", (), True, False, None),
     ),
-    "funnel_d2p_pass2b_filter_indirect.comp": (
-        ("funnel_pass3_d2p_pass2b_filter", (), True, False, None),
+    "funnel_bf16_two_plane_pass2b_filter_indirect.comp": (
+        ("funnel_pass3_bf16_two_plane_pass2b_filter", (), True, False, None),
     ),
     "gemv_gemm_bf16_passthrough_int.comp": (
-        ("gemv_passthrough_native_d2p_tier_b", ("LSI4_VK_D2P_PT_COOP=0", "LSI4_VK_USE_INT_DOT=1"), True, False, None),
-        ("gemv_passthrough_native_d2p_tier_c", ("LSI4_VK_D2P_PT_COOP=0", "LSI4_VK_USE_INT_DOT=0"), True, False, None),
-        ("gemv_passthrough_native_d2p_coop", ("LSI4_VK_D2P_PT_COOP=1", "LSI4_VK_USE_INT_DOT=1"), True, False, ("desktop",)),
+        ("gemv_passthrough_native_bf16_two_plane_tier_b", ("LSI4_VK_BF16_TWO_PLANE_PT_COOP=0", "LSI4_VK_USE_INT_DOT=1"), True, False, None),
+        ("gemv_passthrough_native_bf16_two_plane_tier_c", ("LSI4_VK_BF16_TWO_PLANE_PT_COOP=0", "LSI4_VK_USE_INT_DOT=0"), True, False, None),
+        ("gemv_passthrough_native_bf16_two_plane_coop", ("LSI4_VK_BF16_TWO_PLANE_PT_COOP=1", "LSI4_VK_USE_INT_DOT=1"), True, False, ("desktop",)),
     ),
     "conv_nd_im2col_gather.comp": (
-        ("conv3d_nd_im2col_gather_d2p", (), True, False, None),
+        ("conv3d_nd_im2col_gather_bf16_two_plane", (), True, False, None),
     ),
     "moe_topk_route_combine.comp": (
-        ("moe_strict_down_d2p_topk_combine", (), True, False, None),
+        ("moe_strict_down_bf16_two_plane_topk_combine", (), True, False, None),
     ),
 }
 
@@ -583,7 +583,7 @@ class ShaderAuditPolicy:
     allow_backbone_transcendentals: bool = False
     enforce_spec_local_size: bool = True
     forbid_runtime_int_div: bool = False
-    is_d2p_shader: bool = False
+    is_bf16_two_plane_shader: bool = False
 
 
 def _find_tool(env_key: str, default_name: str) -> str:
@@ -706,9 +706,9 @@ def infer_shader_policy(rel_path: str, included_headers: Set[str], profile: str 
     base = os.path.basename(norm_rel)
     is_conv = norm_rel.startswith("conv/") or "/conv/" in norm_rel
     is_backbone = norm_rel.startswith("backbone/") or "/backbone/" in norm_rel
-    is_d2p = base in D2P_BF16_SHADERS
+    is_bf16_two_plane = base in BF16_TWO_PLANE_SHADERS
     forbid_all_floats = is_conv or (base in ZERO_FLOAT_SHADERS)
-    forbid_runtime_int_div = is_conv or is_d2p
+    forbid_runtime_int_div = is_conv or is_bf16_two_plane
     require_no_contraction = (base in NO_CONTRACTION_SHADERS) or (
         "ieee754_chunk_epilogue.glsl" in included_headers
     )
@@ -726,7 +726,7 @@ def infer_shader_policy(rel_path: str, included_headers: Set[str], profile: str 
         forbid_fma=True,
         allow_backbone_transcendentals=is_backbone,
         forbid_runtime_int_div=forbid_runtime_int_div,
-        is_d2p_shader=is_d2p,
+        is_bf16_two_plane_shader=is_bf16_two_plane,
     )
 
 
@@ -1332,8 +1332,8 @@ def audit_spirv_disassembly(
     # 3. Shared-memory limit (<= 16,384 B default, <= 32,768 B gated Tier A, multi-profile SpecConst evaluated)
     if analyzer.has_coopmat_cap:
         eff_spec_profiles = (
-            WORST_CASE_D2P_COOP_SPEC_PROFILES
-            if policy.is_d2p_shader
+            WORST_CASE_BF16_TWO_PLANE_COOP_SPEC_PROFILES
+            if policy.is_bf16_two_plane_shader
             else WORST_CASE_LEGACY_COOP_SPEC_PROFILES
         )
     else:
@@ -1732,17 +1732,17 @@ def run_self_test(tmp_root: str) -> Dict[str, object]:
 #include "sticky_int32_accumulator.glsl"
 #include "ieee754_chunk_epilogue.glsl"
 LSI4_VK_DECLARE_FIXED_LOCAL_SIZE_1D(256)
-layout(push_constant) uniform PushArgs { uint n; float scale; } pc;
+layout(push_constant) uniform PushArgs { uint n; float scale; } push_consts;
 layout(set = 0, binding = 0) readonly buffer InBuf { float x[]; } in_buf;
 layout(set = 0, binding = 1) writeonly buffer OutBuf { float y[]; } out_buf;
 shared float s_buf[LSI4_VK_SPEC_LOCAL_SIZE_X];
 void main() {
     uint gid = gl_GlobalInvocationID.x;
     uint lid = gl_LocalInvocationID.x;
-    precise float v = (gid < pc.n) ? (in_buf.x[gid] * pc.scale) : 0.0;
+    precise float v = (gid < push_consts.n) ? (in_buf.x[gid] * push_consts.scale) : 0.0;
     s_buf[lid] = v;
     barrier();
-    if (lid == 0u && gid < pc.n) {
+    if (lid == 0u && gid < push_consts.n) {
         precise float acc = noncontracted_add(s_buf[0], s_buf[1]);
         out_buf.y[gid] = acc;
     }
@@ -1759,18 +1759,18 @@ void main() {
                 """#version 460
 #include "common_types.glsl"
 LSI4_VK_DECLARE_LOCAL_SIZE_1D();
-layout(push_constant) uniform ConvPush { uint n; uint d; uint recip_m; } pc;
+layout(push_constant) uniform ConvPush { uint n; uint d; uint recip_m; } push_consts;
 layout(set = 0, binding = 0) readonly buffer InBuf { uint x[]; } in_buf;
 layout(set = 0, binding = 1) writeonly buffer OutBuf { uint y[]; } out_buf;
 void main() {
     uint gid = gl_GlobalInvocationID.x;
-    if (gid < pc.n) {
+    if (gid < push_consts.n) {
         uint v = in_buf.x[gid];
         uint q0, lo;
-        umulExtended(v, pc.recip_m, q0, lo);
-        uint r0 = v - q0 * pc.d;
-        uint adj = uint(r0 >= pc.d);
-        out_buf.y[gid] = (q0 + adj) ^ (r0 - adj * pc.d);
+        umulExtended(v, push_consts.recip_m, q0, lo);
+        uint r0 = v - q0 * push_consts.d;
+        uint adj = uint(r0 >= push_consts.d);
+        out_buf.y[gid] = (q0 + adj) ^ (r0 - adj * push_consts.d);
     }
 }
 """,
@@ -1824,14 +1824,14 @@ void main() {
                 """#version 460
 #include "common_types.glsl"
 LSI4_VK_DECLARE_LOCAL_SIZE_1D()
-layout(push_constant) uniform BbPush { uint n; float eps; } pc;
+layout(push_constant) uniform BbPush { uint n; float eps; } push_consts;
 layout(set = 0, binding = 0) readonly buffer InBuf { float x[]; } in_buf;
 layout(set = 0, binding = 1) writeonly buffer OutBuf { float y[]; } out_buf;
 void main() {
     uint gid = gl_GlobalInvocationID.x;
-    if (gid < pc.n) {
+    if (gid < push_consts.n) {
         float v = in_buf.x[gid];
-        out_buf.y[gid] = v / sqrt(v * v + pc.eps);
+        out_buf.y[gid] = v / sqrt(v * v + push_consts.eps);
     }
 }
 """,
@@ -2006,11 +2006,11 @@ void main() {
                 "fail_push_constant_gt_128",
                 """#version 460
 layout(local_size_x = 64, local_size_x_id = 5, local_size_y = 1, local_size_z = 1) in;
-layout(push_constant) uniform BigPush { uvec4 data[9]; } pc;
+layout(push_constant) uniform BigPush { uvec4 data[9]; } push_consts;
 layout(set = 0, binding = 0) writeonly buffer OutBuf { uint y[]; } out_buf;
 void main() {
     uint gid = gl_GlobalInvocationID.x;
-    out_buf.y[gid] = pc.data[8].w;
+    out_buf.y[gid] = push_consts.data[8].w;
 }
 """,
                 ShaderAuditPolicy("gemv_bf16_fast.comp", "gemv/gemv_bf16_fast.comp", "desktop",
@@ -2148,23 +2148,23 @@ void main() {
                 (),
                 "Workgroup shared memory exceeded",
             ),
-            # 18. FAIL: runtime OpUDiv inside pure-integer D2P/Conv shader (S10-F2)
+            # 18. FAIL: runtime OpUDiv inside pure-integer BF16 two-plane/Conv shader (S10-F2)
             (
-                "fail_runtime_int_div_d2p",
+                "fail_runtime_int_div_bf16_two_plane",
                 """#version 460
 layout(constant_id = 5) const uint SPEC_LX = 128u;
 layout(local_size_x = 128, local_size_x_id = 5, local_size_y = 1, local_size_z = 1) in;
 layout(set = 0, binding = 0) readonly buffer InB { uint x[]; } in_b;
 layout(set = 0, binding = 1) writeonly buffer OutB { uint y[]; } out_b;
-layout(push_constant) uniform PC { uint denom; } pc;
+layout(push_constant) uniform PC { uint denom; } push_consts;
 void main() {
     uint i = gl_GlobalInvocationID.x;
-    out_b.y[i] = in_b.x[i] / pc.denom;
+    out_b.y[i] = in_b.x[i] / push_consts.denom;
 }
 """,
                 ShaderAuditPolicy(
-                    "fail_runtime_int_div_d2p.comp",
-                    "conv/fail_runtime_int_div_d2p.comp",
+                    "fail_runtime_int_div_bf16_two_plane.comp",
+                    "conv/fail_runtime_int_div_bf16_two_plane.comp",
                     "core13",
                     forbid_all_floats=True,
                     forbid_runtime_int_div=True,

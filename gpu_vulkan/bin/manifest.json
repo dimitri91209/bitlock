@@ -1,7 +1,7 @@
 {
   "entrypoints": {
-    "activation_d2p_bf16_norm_finalize_core13": {
-      "entrypoint": "activation_d2p_bf16_norm_finalize",
+    "activation_bf16_two_plane_norm_finalize_core13": {
+      "entrypoint": "activation_bf16_two_plane_norm_finalize",
       "local_size": [
         128,
         1,
@@ -9,15 +9,15 @@
       ],
       "profile": "core13",
       "push_constant_bytes": 16,
-      "rel_source": "epilogue/d2p_act_norm_finalize.comp",
+      "rel_source": "epilogue/bf16_two_plane_act_norm_finalize.comp",
       "sha256": "4a000dd54dec4037aeb742e8bd43579d262b683adf9a870c01824a4acd7eff9c",
       "shared_memory_bytes": 512,
-      "spv": "activation_d2p_bf16_norm_finalize_core13.spv",
+      "spv": "activation_bf16_two_plane_norm_finalize_core13.spv",
       "spv_bytes": 29548,
       "storage_profile": "core13"
     },
-    "activation_d2p_bf16_norm_finalize_full": {
-      "entrypoint": "activation_d2p_bf16_norm_finalize",
+    "activation_bf16_two_plane_norm_finalize_full": {
+      "entrypoint": "activation_bf16_two_plane_norm_finalize",
       "local_size": [
         256,
         1,
@@ -25,15 +25,15 @@
       ],
       "profile": "desktop",
       "push_constant_bytes": 16,
-      "rel_source": "epilogue/d2p_act_norm_finalize.comp",
+      "rel_source": "epilogue/bf16_two_plane_act_norm_finalize.comp",
       "sha256": "97f4ccb8f3350e9fd82fbac76062eaf36169f8a728454624d278031206815701",
       "shared_memory_bytes": 512,
-      "spv": "activation_d2p_bf16_norm_finalize_full.spv",
+      "spv": "activation_bf16_two_plane_norm_finalize_full.spv",
       "spv_bytes": 21584,
       "storage_profile": "full"
     },
-    "activation_d2p_bf16_slice_core13": {
-      "entrypoint": "activation_d2p_bf16_slice",
+    "activation_bf16_two_plane_slice_core13": {
+      "entrypoint": "activation_bf16_two_plane_slice",
       "local_size": [
         128,
         1,
@@ -41,15 +41,15 @@
       ],
       "profile": "core13",
       "push_constant_bytes": 16,
-      "rel_source": "epilogue/d2p_act_slice.comp",
+      "rel_source": "epilogue/bf16_two_plane_act_slice.comp",
       "sha256": "9e1096267dab1ab83c8cd43088f82b7f0ef24b7d0ab1ba0d927f550ef73dc967",
       "shared_memory_bytes": 512,
-      "spv": "activation_d2p_bf16_slice_core13.spv",
+      "spv": "activation_bf16_two_plane_slice_core13.spv",
       "spv_bytes": 49776,
       "storage_profile": "core13"
     },
-    "activation_d2p_bf16_slice_full": {
-      "entrypoint": "activation_d2p_bf16_slice",
+    "activation_bf16_two_plane_slice_full": {
+      "entrypoint": "activation_bf16_two_plane_slice",
       "local_size": [
         256,
         1,
@@ -57,10 +57,10 @@
       ],
       "profile": "desktop",
       "push_constant_bytes": 16,
-      "rel_source": "epilogue/d2p_act_slice.comp",
+      "rel_source": "epilogue/bf16_two_plane_act_slice.comp",
       "sha256": "1a9acff6e1ccf8e9a4693cc0caccbf03d0f0649c29540951cf509123d1173468",
       "shared_memory_bytes": 512,
-      "spv": "activation_d2p_bf16_slice_full.spv",
+      "spv": "activation_bf16_two_plane_slice_full.spv",
       "spv_bytes": 44488,
       "storage_profile": "full"
     },
@@ -288,8 +288,8 @@
       "spv_bytes": 68268,
       "storage_profile": "full"
     },
-    "bf16_int_peel_d2p_cold_moe_uvec2_core13": {
-      "entrypoint": "bf16_int_peel_d2p_cold_moe_uvec2",
+    "bf16_two_plane_cold_moe_uvec2_core13": {
+      "entrypoint": "bf16_two_plane_cold_moe_uvec2",
       "local_size": [
         128,
         1,
@@ -297,15 +297,15 @@
       ],
       "profile": "core13",
       "push_constant_bytes": 32,
-      "rel_source": "moe/d2p_cold_moe_uvec2.comp",
+      "rel_source": "moe/bf16_two_plane_cold_moe_uvec2.comp",
       "sha256": "f882ab882dae6166e87bb8af8f3e66a9568f6452388f009d761acb026ece9732",
       "shared_memory_bytes": 560,
-      "spv": "bf16_int_peel_d2p_cold_moe_uvec2_core13.spv",
+      "spv": "bf16_two_plane_cold_moe_uvec2_core13.spv",
       "spv_bytes": 33224,
       "storage_profile": "core13"
     },
-    "bf16_int_peel_d2p_cold_moe_uvec2_full": {
-      "entrypoint": "bf16_int_peel_d2p_cold_moe_uvec2",
+    "bf16_two_plane_cold_moe_uvec2_full": {
+      "entrypoint": "bf16_two_plane_cold_moe_uvec2",
       "local_size": [
         256,
         1,
@@ -313,15 +313,15 @@
       ],
       "profile": "desktop",
       "push_constant_bytes": 32,
-      "rel_source": "moe/d2p_cold_moe_uvec2.comp",
+      "rel_source": "moe/bf16_two_plane_cold_moe_uvec2.comp",
       "sha256": "62214a90f759534670be436bd2feae4df66b60ef30e0bd5029ae4b3f678a8f70",
       "shared_memory_bytes": 560,
-      "spv": "bf16_int_peel_d2p_cold_moe_uvec2_full.spv",
+      "spv": "bf16_two_plane_cold_moe_uvec2_full.spv",
       "spv_bytes": 31080,
       "storage_profile": "full"
     },
-    "bf16_int_peel_d2p_cold_uvec2_core13": {
-      "entrypoint": "bf16_int_peel_d2p_cold_uvec2",
+    "bf16_two_plane_cold_uvec2_core13": {
+      "entrypoint": "bf16_two_plane_cold_uvec2",
       "local_size": [
         128,
         1,
@@ -329,15 +329,15 @@
       ],
       "profile": "core13",
       "push_constant_bytes": 16,
-      "rel_source": "epilogue/d2p_cold_uvec2.comp",
+      "rel_source": "epilogue/bf16_two_plane_cold_uvec2.comp",
       "sha256": "49dfffd3a86ea768d16faffa115b583b05c20a1cbd7c6e0f783dfd75c14df839",
       "shared_memory_bytes": 560,
-      "spv": "bf16_int_peel_d2p_cold_uvec2_core13.spv",
+      "spv": "bf16_two_plane_cold_uvec2_core13.spv",
       "spv_bytes": 31752,
       "storage_profile": "core13"
     },
-    "bf16_int_peel_d2p_cold_uvec2_full": {
-      "entrypoint": "bf16_int_peel_d2p_cold_uvec2",
+    "bf16_two_plane_cold_uvec2_full": {
+      "entrypoint": "bf16_two_plane_cold_uvec2",
       "local_size": [
         256,
         1,
@@ -345,15 +345,15 @@
       ],
       "profile": "desktop",
       "push_constant_bytes": 16,
-      "rel_source": "epilogue/d2p_cold_uvec2.comp",
+      "rel_source": "epilogue/bf16_two_plane_cold_uvec2.comp",
       "sha256": "1818b642fbe0e6173a05e9637f7d0e1397785c0f7496097ed15f22c16262891c",
       "shared_memory_bytes": 560,
-      "spv": "bf16_int_peel_d2p_cold_uvec2_full.spv",
+      "spv": "bf16_two_plane_cold_uvec2_full.spv",
       "spv_bytes": 29608,
       "storage_profile": "full"
     },
-    "bf16_int_peel_d2p_epilogue_csr_rne_core13": {
-      "entrypoint": "bf16_int_peel_d2p_epilogue_csr_rne",
+    "bf16_two_plane_epilogue_csr_rne_core13": {
+      "entrypoint": "bf16_two_plane_epilogue_csr_rne",
       "local_size": [
         128,
         1,
@@ -361,15 +361,15 @@
       ],
       "profile": "core13",
       "push_constant_bytes": 24,
-      "rel_source": "epilogue/epilogue_d2p_csr_rne.comp",
+      "rel_source": "epilogue/epilogue_bf16_two_plane_csr_rne.comp",
       "sha256": "91a3c16c26f91178d9cce81301097d0f49c646308b4e81a87de6c643e9a39c38",
       "shared_memory_bytes": 0,
-      "spv": "bf16_int_peel_d2p_epilogue_csr_rne_core13.spv",
+      "spv": "bf16_two_plane_epilogue_csr_rne_core13.spv",
       "spv_bytes": 37932,
       "storage_profile": "core13"
     },
-    "bf16_int_peel_d2p_epilogue_csr_rne_full": {
-      "entrypoint": "bf16_int_peel_d2p_epilogue_csr_rne",
+    "bf16_two_plane_epilogue_csr_rne_full": {
+      "entrypoint": "bf16_two_plane_epilogue_csr_rne",
       "local_size": [
         256,
         1,
@@ -377,10 +377,10 @@
       ],
       "profile": "desktop",
       "push_constant_bytes": 24,
-      "rel_source": "epilogue/epilogue_d2p_csr_rne.comp",
+      "rel_source": "epilogue/epilogue_bf16_two_plane_csr_rne.comp",
       "sha256": "4588c04bae84108189cfcaa29ae5b085d0783e3e81a55b0c8b9a1d4cece53a92",
       "shared_memory_bytes": 0,
-      "spv": "bf16_int_peel_d2p_epilogue_csr_rne_full.spv",
+      "spv": "bf16_two_plane_epilogue_csr_rne_full.spv",
       "spv_bytes": 29920,
       "storage_profile": "full"
     },
@@ -448,8 +448,8 @@
       "spv_bytes": 5880,
       "storage_profile": "full"
     },
-    "conv3d_nd_im2col_gather_d2p_core13": {
-      "entrypoint": "conv3d_nd_im2col_gather_d2p",
+    "conv3d_nd_im2col_gather_bf16_two_plane_core13": {
+      "entrypoint": "conv3d_nd_im2col_gather_bf16_two_plane",
       "local_size": [
         128,
         1,
@@ -460,12 +460,12 @@
       "rel_source": "conv/conv_nd_im2col_gather.comp",
       "sha256": "df0477de3ee42592d06626fd5ec2f369f40d4fc0cb76510b5d542266e41bef92",
       "shared_memory_bytes": 0,
-      "spv": "conv3d_nd_im2col_gather_d2p_core13.spv",
+      "spv": "conv3d_nd_im2col_gather_bf16_two_plane_core13.spv",
       "spv_bytes": 10588,
       "storage_profile": "core13"
     },
-    "conv3d_nd_im2col_gather_d2p_full": {
-      "entrypoint": "conv3d_nd_im2col_gather_d2p",
+    "conv3d_nd_im2col_gather_bf16_two_plane_full": {
+      "entrypoint": "conv3d_nd_im2col_gather_bf16_two_plane",
       "local_size": [
         256,
         1,
@@ -476,7 +476,7 @@
       "rel_source": "conv/conv_nd_im2col_gather.comp",
       "sha256": "2021ddb33b56b60a923f54391a94ee26775361ff1f1276ee87441f9977d84252",
       "shared_memory_bytes": 0,
-      "spv": "conv3d_nd_im2col_gather_d2p_full.spv",
+      "spv": "conv3d_nd_im2col_gather_bf16_two_plane_full.spv",
       "spv_bytes": 10588,
       "storage_profile": "full"
     },
@@ -576,6 +576,38 @@
       "spv_bytes": 26672,
       "storage_profile": "full"
     },
+    "dequant_bf16_two_plane_verify_core13": {
+      "entrypoint": "dequant_bf16_two_plane_verify",
+      "local_size": [
+        128,
+        1,
+        1
+      ],
+      "profile": "core13",
+      "push_constant_bytes": 16,
+      "rel_source": "funnel/embed_dequant_bf16_two_plane.comp",
+      "sha256": "6bf6e06ff05996651e6b831fe2ee7ef796ce98f143827cf3355b731747f4604f",
+      "shared_memory_bytes": 0,
+      "spv": "dequant_bf16_two_plane_verify_core13.spv",
+      "spv_bytes": 9276,
+      "storage_profile": "core13"
+    },
+    "dequant_bf16_two_plane_verify_full": {
+      "entrypoint": "dequant_bf16_two_plane_verify",
+      "local_size": [
+        256,
+        1,
+        1
+      ],
+      "profile": "desktop",
+      "push_constant_bytes": 16,
+      "rel_source": "funnel/embed_dequant_bf16_two_plane.comp",
+      "sha256": "4c3a56afd30935c0fff28f580e0eaa5dbe3019463b81371afa971f17a979b382",
+      "shared_memory_bytes": 0,
+      "spv": "dequant_bf16_two_plane_verify_full.spv",
+      "spv_bytes": 9276,
+      "storage_profile": "full"
+    },
     "dequant_clz_bf16_core13": {
       "entrypoint": "dequant_clz_bf16",
       "local_size": [
@@ -638,38 +670,6 @@
       "shared_memory_bytes": 0,
       "spv": "dequant_clz_f32_full.spv",
       "spv_bytes": 5848,
-      "storage_profile": "full"
-    },
-    "dequant_d2p_bf16_verify_core13": {
-      "entrypoint": "dequant_d2p_bf16_verify",
-      "local_size": [
-        128,
-        1,
-        1
-      ],
-      "profile": "core13",
-      "push_constant_bytes": 16,
-      "rel_source": "funnel/embed_dequant_d2p_bf16.comp",
-      "sha256": "6bf6e06ff05996651e6b831fe2ee7ef796ce98f143827cf3355b731747f4604f",
-      "shared_memory_bytes": 0,
-      "spv": "dequant_d2p_bf16_verify_core13.spv",
-      "spv_bytes": 9276,
-      "storage_profile": "core13"
-    },
-    "dequant_d2p_bf16_verify_full": {
-      "entrypoint": "dequant_d2p_bf16_verify",
-      "local_size": [
-        256,
-        1,
-        1
-      ],
-      "profile": "desktop",
-      "push_constant_bytes": 16,
-      "rel_source": "funnel/embed_dequant_d2p_bf16.comp",
-      "sha256": "4c3a56afd30935c0fff28f580e0eaa5dbe3019463b81371afa971f17a979b382",
-      "shared_memory_bytes": 0,
-      "spv": "dequant_d2p_bf16_verify_full.spv",
-      "spv_bytes": 9276,
       "storage_profile": "full"
     },
     "dequant_raw_to_f32_core13": {
@@ -832,6 +832,38 @@
       "spv_bytes": 35828,
       "storage_profile": "full"
     },
+    "embed_gather_bf16_two_plane_core13": {
+      "entrypoint": "embed_gather_bf16_two_plane",
+      "local_size": [
+        128,
+        1,
+        1
+      ],
+      "profile": "core13",
+      "push_constant_bytes": 16,
+      "rel_source": "funnel/embed_dequant_bf16_two_plane.comp",
+      "sha256": "567394bedcdc029da7c808f56f440004fe45f543cd8202cfd8555d71b94dd339",
+      "shared_memory_bytes": 0,
+      "spv": "embed_gather_bf16_two_plane_core13.spv",
+      "spv_bytes": 9664,
+      "storage_profile": "core13"
+    },
+    "embed_gather_bf16_two_plane_full": {
+      "entrypoint": "embed_gather_bf16_two_plane",
+      "local_size": [
+        256,
+        1,
+        1
+      ],
+      "profile": "desktop",
+      "push_constant_bytes": 16,
+      "rel_source": "funnel/embed_dequant_bf16_two_plane.comp",
+      "sha256": "3e6c821191fdce84258f92cab42dc4c0cae1805f3a28cdb318ae235ce3f4ffa1",
+      "shared_memory_bytes": 0,
+      "spv": "embed_gather_bf16_two_plane_full.spv",
+      "spv_bytes": 9664,
+      "storage_profile": "full"
+    },
     "embed_gather_block64_fast_core13": {
       "entrypoint": "embed_gather_block64_fast",
       "local_size": [
@@ -862,38 +894,6 @@
       "shared_memory_bytes": 0,
       "spv": "embed_gather_block64_fast_full.spv",
       "spv_bytes": 25328,
-      "storage_profile": "full"
-    },
-    "embed_gather_d2p_bf16_core13": {
-      "entrypoint": "embed_gather_d2p_bf16",
-      "local_size": [
-        128,
-        1,
-        1
-      ],
-      "profile": "core13",
-      "push_constant_bytes": 16,
-      "rel_source": "funnel/embed_dequant_d2p_bf16.comp",
-      "sha256": "567394bedcdc029da7c808f56f440004fe45f543cd8202cfd8555d71b94dd339",
-      "shared_memory_bytes": 0,
-      "spv": "embed_gather_d2p_bf16_core13.spv",
-      "spv_bytes": 9664,
-      "storage_profile": "core13"
-    },
-    "embed_gather_d2p_bf16_full": {
-      "entrypoint": "embed_gather_d2p_bf16",
-      "local_size": [
-        256,
-        1,
-        1
-      ],
-      "profile": "desktop",
-      "push_constant_bytes": 16,
-      "rel_source": "funnel/embed_dequant_d2p_bf16.comp",
-      "sha256": "3e6c821191fdce84258f92cab42dc4c0cae1805f3a28cdb318ae235ce3f4ffa1",
-      "shared_memory_bytes": 0,
-      "spv": "embed_gather_d2p_bf16_full.spv",
-      "spv_bytes": 9664,
       "storage_profile": "full"
     },
     "embed_gather_raw_core13": {
@@ -1072,6 +1072,102 @@
       "spv_bytes": 139364,
       "storage_profile": "full"
     },
+    "funnel_pass1_int8_funnel_batch_tier_a_full": {
+      "entrypoint": "funnel_pass1_int8_funnel_batch_tier_a",
+      "local_size": [
+        256,
+        1,
+        1
+      ],
+      "profile": "desktop",
+      "push_constant_bytes": 20,
+      "rel_source": "funnel/funnel_pass1_dot_coop.comp",
+      "sha256": "5641f90f2dbb27d94ea03e3205c3953bbdef50bcbf0a0efaa7ee88b1802fab05",
+      "shared_memory_bytes": 10272,
+      "spv": "funnel_pass1_int8_funnel_batch_tier_a_full.spv",
+      "spv_bytes": 118756,
+      "storage_profile": "full"
+    },
+    "funnel_pass1_int8_funnel_batch_tier_b_core13": {
+      "entrypoint": "funnel_pass1_int8_funnel_batch_tier_b",
+      "local_size": [
+        128,
+        1,
+        1
+      ],
+      "profile": "core13",
+      "push_constant_bytes": 20,
+      "rel_source": "funnel/funnel_pass1_dot_coop.comp",
+      "sha256": "86cd10b9eafe59e981f5c3dacaf1995cff2d1ecc89dd1e97439a450f5dd10e0a",
+      "shared_memory_bytes": 10368,
+      "spv": "funnel_pass1_int8_funnel_batch_tier_b_core13.spv",
+      "spv_bytes": 196000,
+      "storage_profile": "core13"
+    },
+    "funnel_pass1_int8_funnel_batch_tier_b_full": {
+      "entrypoint": "funnel_pass1_int8_funnel_batch_tier_b",
+      "local_size": [
+        256,
+        1,
+        1
+      ],
+      "profile": "desktop",
+      "push_constant_bytes": 20,
+      "rel_source": "funnel/funnel_pass1_dot_coop.comp",
+      "sha256": "4b8794afc1aba8c2015d5a7210a9b87caddfe33061fe0019c2225c735691c362",
+      "shared_memory_bytes": 10368,
+      "spv": "funnel_pass1_int8_funnel_batch_tier_b_full.spv",
+      "spv_bytes": 149200,
+      "storage_profile": "full"
+    },
+    "funnel_pass1_int8_funnel_batch_tier_c_core13": {
+      "entrypoint": "funnel_pass1_int8_funnel_batch_tier_c",
+      "local_size": [
+        128,
+        1,
+        1
+      ],
+      "profile": "core13",
+      "push_constant_bytes": 20,
+      "rel_source": "funnel/funnel_pass1_dot_coop.comp",
+      "sha256": "306a53c3f5dc6622dbb98715bc7f0ba8dee4df80b93421df15d5f3bd645ae047",
+      "shared_memory_bytes": 10368,
+      "spv": "funnel_pass1_int8_funnel_batch_tier_c_core13.spv",
+      "spv_bytes": 199776,
+      "storage_profile": "core13"
+    },
+    "funnel_pass1_int8_funnel_batch_tier_c_full": {
+      "entrypoint": "funnel_pass1_int8_funnel_batch_tier_c",
+      "local_size": [
+        256,
+        1,
+        1
+      ],
+      "profile": "desktop",
+      "push_constant_bytes": 20,
+      "rel_source": "funnel/funnel_pass1_dot_coop.comp",
+      "sha256": "d684906d11fdb003a54edd2411a257d78b603938264549d77ddb0763c96065ec",
+      "shared_memory_bytes": 10368,
+      "spv": "funnel_pass1_int8_funnel_batch_tier_c_full.spv",
+      "spv_bytes": 152976,
+      "storage_profile": "full"
+    },
+    "funnel_pass1_int8_funnel_n1_tier_b_full": {
+      "entrypoint": "funnel_pass1_int8_funnel_n1_tier_b",
+      "local_size": [
+        256,
+        1,
+        1
+      ],
+      "profile": "desktop",
+      "push_constant_bytes": 16,
+      "rel_source": "funnel/funnel_pass1_dot_coop.comp",
+      "sha256": "2eb8a207286851b180b4967500dfbdd717af86d3b04d37ef6ab8b7b441990cf5",
+      "shared_memory_bytes": 1568,
+      "spv": "funnel_pass1_int8_funnel_n1_tier_b_full.spv",
+      "spv_bytes": 105840,
+      "storage_profile": "full"
+    },
     "funnel_pass1_n1_tier_b_core13": {
       "entrypoint": "funnel_pass1_n1_tier_b",
       "local_size": [
@@ -1134,102 +1230,6 @@
       "shared_memory_bytes": 5056,
       "spv": "funnel_pass1_n1_tier_c_full.spv",
       "spv_bytes": 239704,
-      "storage_profile": "full"
-    },
-    "funnel_pass1_sub7_batch_tier_a_full": {
-      "entrypoint": "funnel_pass1_sub7_batch_tier_a",
-      "local_size": [
-        256,
-        1,
-        1
-      ],
-      "profile": "desktop",
-      "push_constant_bytes": 20,
-      "rel_source": "funnel/funnel_pass1_dot_coop.comp",
-      "sha256": "5641f90f2dbb27d94ea03e3205c3953bbdef50bcbf0a0efaa7ee88b1802fab05",
-      "shared_memory_bytes": 10272,
-      "spv": "funnel_pass1_sub7_batch_tier_a_full.spv",
-      "spv_bytes": 118756,
-      "storage_profile": "full"
-    },
-    "funnel_pass1_sub7_batch_tier_b_core13": {
-      "entrypoint": "funnel_pass1_sub7_batch_tier_b",
-      "local_size": [
-        128,
-        1,
-        1
-      ],
-      "profile": "core13",
-      "push_constant_bytes": 20,
-      "rel_source": "funnel/funnel_pass1_dot_coop.comp",
-      "sha256": "86cd10b9eafe59e981f5c3dacaf1995cff2d1ecc89dd1e97439a450f5dd10e0a",
-      "shared_memory_bytes": 10368,
-      "spv": "funnel_pass1_sub7_batch_tier_b_core13.spv",
-      "spv_bytes": 196000,
-      "storage_profile": "core13"
-    },
-    "funnel_pass1_sub7_batch_tier_b_full": {
-      "entrypoint": "funnel_pass1_sub7_batch_tier_b",
-      "local_size": [
-        256,
-        1,
-        1
-      ],
-      "profile": "desktop",
-      "push_constant_bytes": 20,
-      "rel_source": "funnel/funnel_pass1_dot_coop.comp",
-      "sha256": "4b8794afc1aba8c2015d5a7210a9b87caddfe33061fe0019c2225c735691c362",
-      "shared_memory_bytes": 10368,
-      "spv": "funnel_pass1_sub7_batch_tier_b_full.spv",
-      "spv_bytes": 149200,
-      "storage_profile": "full"
-    },
-    "funnel_pass1_sub7_batch_tier_c_core13": {
-      "entrypoint": "funnel_pass1_sub7_batch_tier_c",
-      "local_size": [
-        128,
-        1,
-        1
-      ],
-      "profile": "core13",
-      "push_constant_bytes": 20,
-      "rel_source": "funnel/funnel_pass1_dot_coop.comp",
-      "sha256": "306a53c3f5dc6622dbb98715bc7f0ba8dee4df80b93421df15d5f3bd645ae047",
-      "shared_memory_bytes": 10368,
-      "spv": "funnel_pass1_sub7_batch_tier_c_core13.spv",
-      "spv_bytes": 199776,
-      "storage_profile": "core13"
-    },
-    "funnel_pass1_sub7_batch_tier_c_full": {
-      "entrypoint": "funnel_pass1_sub7_batch_tier_c",
-      "local_size": [
-        256,
-        1,
-        1
-      ],
-      "profile": "desktop",
-      "push_constant_bytes": 20,
-      "rel_source": "funnel/funnel_pass1_dot_coop.comp",
-      "sha256": "d684906d11fdb003a54edd2411a257d78b603938264549d77ddb0763c96065ec",
-      "shared_memory_bytes": 10368,
-      "spv": "funnel_pass1_sub7_batch_tier_c_full.spv",
-      "spv_bytes": 152976,
-      "storage_profile": "full"
-    },
-    "funnel_pass1_sub7_n1_tier_b_full": {
-      "entrypoint": "funnel_pass1_sub7_n1_tier_b",
-      "local_size": [
-        256,
-        1,
-        1
-      ],
-      "profile": "desktop",
-      "push_constant_bytes": 16,
-      "rel_source": "funnel/funnel_pass1_dot_coop.comp",
-      "sha256": "2eb8a207286851b180b4967500dfbdd717af86d3b04d37ef6ab8b7b441990cf5",
-      "shared_memory_bytes": 1568,
-      "spv": "funnel_pass1_sub7_n1_tier_b_full.spv",
-      "spv_bytes": 105840,
       "storage_profile": "full"
     },
     "funnel_pass2_mark_surv_core13": {
@@ -1296,8 +1296,8 @@
       "spv_bytes": 60860,
       "storage_profile": "full"
     },
-    "funnel_pass3_d2p_draft_coop_full": {
-      "entrypoint": "funnel_pass3_d2p_draft_coop",
+    "funnel_pass3_bf16_two_plane_draft_coop_full": {
+      "entrypoint": "funnel_pass3_bf16_two_plane_draft_coop",
       "local_size": [
         256,
         1,
@@ -1305,15 +1305,15 @@
       ],
       "profile": "desktop",
       "push_constant_bytes": 16,
-      "rel_source": "funnel/funnel_d2p_pass1_draft.comp",
+      "rel_source": "funnel/funnel_bf16_two_plane_pass1_draft.comp",
       "sha256": "44f51bed45cb9e4162fd6f05d4e180325276eafbc4440138f3ae140171b9600b",
       "shared_memory_bytes": 11520,
-      "spv": "funnel_pass3_d2p_draft_coop_full.spv",
+      "spv": "funnel_pass3_bf16_two_plane_draft_coop_full.spv",
       "spv_bytes": 33600,
       "storage_profile": "full"
     },
-    "funnel_pass3_d2p_draft_tier_b_core13": {
-      "entrypoint": "funnel_pass3_d2p_draft_tier_b",
+    "funnel_pass3_bf16_two_plane_draft_tier_b_core13": {
+      "entrypoint": "funnel_pass3_bf16_two_plane_draft_tier_b",
       "local_size": [
         128,
         1,
@@ -1321,15 +1321,15 @@
       ],
       "profile": "core13",
       "push_constant_bytes": 16,
-      "rel_source": "funnel/funnel_d2p_pass1_draft.comp",
+      "rel_source": "funnel/funnel_bf16_two_plane_pass1_draft.comp",
       "sha256": "8ccfa00bdb879661dc150b78a4b1a96e09b4eccf7e42d4b65d311e6854effa60",
       "shared_memory_bytes": 0,
-      "spv": "funnel_pass3_d2p_draft_tier_b_core13.spv",
+      "spv": "funnel_pass3_bf16_two_plane_draft_tier_b_core13.spv",
       "spv_bytes": 46924,
       "storage_profile": "core13"
     },
-    "funnel_pass3_d2p_draft_tier_b_full": {
-      "entrypoint": "funnel_pass3_d2p_draft_tier_b",
+    "funnel_pass3_bf16_two_plane_draft_tier_b_full": {
+      "entrypoint": "funnel_pass3_bf16_two_plane_draft_tier_b",
       "local_size": [
         256,
         1,
@@ -1337,15 +1337,15 @@
       ],
       "profile": "desktop",
       "push_constant_bytes": 16,
-      "rel_source": "funnel/funnel_d2p_pass1_draft.comp",
+      "rel_source": "funnel/funnel_bf16_two_plane_pass1_draft.comp",
       "sha256": "daf41ac145791f8222081c27bc17f4144c6985ef87eb7c28df90dd8cbae63a2f",
       "shared_memory_bytes": 0,
-      "spv": "funnel_pass3_d2p_draft_tier_b_full.spv",
+      "spv": "funnel_pass3_bf16_two_plane_draft_tier_b_full.spv",
       "spv_bytes": 36232,
       "storage_profile": "full"
     },
-    "funnel_pass3_d2p_draft_tier_c_core13": {
-      "entrypoint": "funnel_pass3_d2p_draft_tier_c",
+    "funnel_pass3_bf16_two_plane_draft_tier_c_core13": {
+      "entrypoint": "funnel_pass3_bf16_two_plane_draft_tier_c",
       "local_size": [
         128,
         1,
@@ -1353,15 +1353,15 @@
       ],
       "profile": "core13",
       "push_constant_bytes": 16,
-      "rel_source": "funnel/funnel_d2p_pass1_draft.comp",
+      "rel_source": "funnel/funnel_bf16_two_plane_pass1_draft.comp",
       "sha256": "eee701ef1f8634e0d08c0b64add55ab765ea4398f36e339f7bbe5d9adbd7641f",
       "shared_memory_bytes": 0,
-      "spv": "funnel_pass3_d2p_draft_tier_c_core13.spv",
+      "spv": "funnel_pass3_bf16_two_plane_draft_tier_c_core13.spv",
       "spv_bytes": 47640,
       "storage_profile": "core13"
     },
-    "funnel_pass3_d2p_draft_tier_c_full": {
-      "entrypoint": "funnel_pass3_d2p_draft_tier_c",
+    "funnel_pass3_bf16_two_plane_draft_tier_c_full": {
+      "entrypoint": "funnel_pass3_bf16_two_plane_draft_tier_c",
       "local_size": [
         256,
         1,
@@ -1369,15 +1369,15 @@
       ],
       "profile": "desktop",
       "push_constant_bytes": 16,
-      "rel_source": "funnel/funnel_d2p_pass1_draft.comp",
+      "rel_source": "funnel/funnel_bf16_two_plane_pass1_draft.comp",
       "sha256": "caceba49bb6aff67ff9e4cc95a892e1afa705042f0ae76813fb4ae8ea822327c",
       "shared_memory_bytes": 0,
-      "spv": "funnel_pass3_d2p_draft_tier_c_full.spv",
+      "spv": "funnel_pass3_bf16_two_plane_draft_tier_c_full.spv",
       "spv_bytes": 36948,
       "storage_profile": "full"
     },
-    "funnel_pass3_d2p_pass2a_max_lb_core13": {
-      "entrypoint": "funnel_pass3_d2p_pass2a_max_lb",
+    "funnel_pass3_bf16_two_plane_pass2a_max_lb_core13": {
+      "entrypoint": "funnel_pass3_bf16_two_plane_pass2a_max_lb",
       "local_size": [
         128,
         1,
@@ -1385,15 +1385,15 @@
       ],
       "profile": "core13",
       "push_constant_bytes": 16,
-      "rel_source": "funnel/funnel_d2p_pass2a_max_lb.comp",
+      "rel_source": "funnel/funnel_bf16_two_plane_pass2a_max_lb.comp",
       "sha256": "a055b335d7102648e4f92397a324e2c11238b7e376496d52cd19082f5b124208",
       "shared_memory_bytes": 0,
-      "spv": "funnel_pass3_d2p_pass2a_max_lb_core13.spv",
+      "spv": "funnel_pass3_bf16_two_plane_pass2a_max_lb_core13.spv",
       "spv_bytes": 35268,
       "storage_profile": "core13"
     },
-    "funnel_pass3_d2p_pass2a_max_lb_full": {
-      "entrypoint": "funnel_pass3_d2p_pass2a_max_lb",
+    "funnel_pass3_bf16_two_plane_pass2a_max_lb_full": {
+      "entrypoint": "funnel_pass3_bf16_two_plane_pass2a_max_lb",
       "local_size": [
         256,
         1,
@@ -1401,15 +1401,15 @@
       ],
       "profile": "desktop",
       "push_constant_bytes": 16,
-      "rel_source": "funnel/funnel_d2p_pass2a_max_lb.comp",
+      "rel_source": "funnel/funnel_bf16_two_plane_pass2a_max_lb.comp",
       "sha256": "b1d553be64e6d2b8945dd49a8ca82f1ba779e60fa65e638a0a8ff4b2691e161d",
       "shared_memory_bytes": 0,
-      "spv": "funnel_pass3_d2p_pass2a_max_lb_full.spv",
+      "spv": "funnel_pass3_bf16_two_plane_pass2a_max_lb_full.spv",
       "spv_bytes": 35268,
       "storage_profile": "full"
     },
-    "funnel_pass3_d2p_pass2b_filter_core13": {
-      "entrypoint": "funnel_pass3_d2p_pass2b_filter",
+    "funnel_pass3_bf16_two_plane_pass2b_filter_core13": {
+      "entrypoint": "funnel_pass3_bf16_two_plane_pass2b_filter",
       "local_size": [
         128,
         1,
@@ -1417,15 +1417,15 @@
       ],
       "profile": "core13",
       "push_constant_bytes": 16,
-      "rel_source": "funnel/funnel_d2p_pass2b_filter_indirect.comp",
+      "rel_source": "funnel/funnel_bf16_two_plane_pass2b_filter_indirect.comp",
       "sha256": "596a884403e1c7cc9424d7064237438c5e582cc8bc487ed9c48bab7c3634132b",
       "shared_memory_bytes": 0,
-      "spv": "funnel_pass3_d2p_pass2b_filter_core13.spv",
+      "spv": "funnel_pass3_bf16_two_plane_pass2b_filter_core13.spv",
       "spv_bytes": 36476,
       "storage_profile": "core13"
     },
-    "funnel_pass3_d2p_pass2b_filter_full": {
-      "entrypoint": "funnel_pass3_d2p_pass2b_filter",
+    "funnel_pass3_bf16_two_plane_pass2b_filter_full": {
+      "entrypoint": "funnel_pass3_bf16_two_plane_pass2b_filter",
       "local_size": [
         256,
         1,
@@ -1433,10 +1433,10 @@
       ],
       "profile": "desktop",
       "push_constant_bytes": 16,
-      "rel_source": "funnel/funnel_d2p_pass2b_filter_indirect.comp",
+      "rel_source": "funnel/funnel_bf16_two_plane_pass2b_filter_indirect.comp",
       "sha256": "08facbb3eda6e814421919037dc247fc0a3e96d564db723c7d18cf742e1f91e0",
       "shared_memory_bytes": 0,
-      "spv": "funnel_pass3_d2p_pass2b_filter_full.spv",
+      "spv": "funnel_pass3_bf16_two_plane_pass2b_filter_full.spv",
       "spv_bytes": 36476,
       "storage_profile": "full"
     },
@@ -1504,8 +1504,8 @@
       "spv_bytes": 240176,
       "storage_profile": "full"
     },
-    "funnel_pass3_sub7_w16_i64_full": {
-      "entrypoint": "funnel_pass3_sub7_w16_i64",
+    "funnel_pass3_int8_funnel_w16_i64_full": {
+      "entrypoint": "funnel_pass3_int8_funnel_w16_i64",
       "local_size": [
         256,
         1,
@@ -1516,7 +1516,7 @@
       "rel_source": "funnel/funnel_pass3_exact.comp",
       "sha256": "5485bf5eb835b9ee29cdeb520f63c15256cff8f754dcd01034500b230ee2fd75",
       "shared_memory_bytes": 1380,
-      "spv": "funnel_pass3_sub7_w16_i64_full.spv",
+      "spv": "funnel_pass3_int8_funnel_w16_i64_full.spv",
       "spv_bytes": 115768,
       "storage_profile": "full"
     },
@@ -1568,8 +1568,8 @@
       "spv_bytes": 308992,
       "storage_profile": "full"
     },
-    "gemm_bf16_int_peel_dense_d2p_coop_full": {
-      "entrypoint": "gemm_bf16_int_peel_dense_d2p_coop",
+    "gemm_bf16_two_plane_dense_coop_full": {
+      "entrypoint": "gemm_bf16_two_plane_dense_coop",
       "local_size": [
         256,
         1,
@@ -1577,15 +1577,15 @@
       ],
       "profile": "desktop",
       "push_constant_bytes": 24,
-      "rel_source": "gemm/gemm_d2p_bf16_sint8_coop.comp",
+      "rel_source": "gemm/gemm_bf16_two_plane_sint8_coop.comp",
       "sha256": "c4e8bb43402530ab4f91377cda981562c4f8bd98037a7465fa4601c011b4b15c",
       "shared_memory_bytes": 16384,
-      "spv": "gemm_bf16_int_peel_dense_d2p_coop_full.spv",
+      "spv": "gemm_bf16_two_plane_dense_coop_full.spv",
       "spv_bytes": 108712,
       "storage_profile": "full"
     },
-    "gemm_bf16_int_peel_dense_d2p_moe_coop_full": {
-      "entrypoint": "gemm_bf16_int_peel_dense_d2p_moe_coop",
+    "gemm_bf16_two_plane_dense_moe_coop_full": {
+      "entrypoint": "gemm_bf16_two_plane_dense_moe_coop",
       "local_size": [
         256,
         1,
@@ -1593,10 +1593,10 @@
       ],
       "profile": "desktop",
       "push_constant_bytes": 32,
-      "rel_source": "moe/gemm_d2p_bf16_sint8_coop_moe.comp",
+      "rel_source": "moe/gemm_bf16_two_plane_sint8_coop_moe.comp",
       "sha256": "cbf3e7096e13e068db05df1b2f2d561b48e21e3ae28d8f75f505836df2245ff2",
       "shared_memory_bytes": 14784,
-      "spv": "gemm_bf16_int_peel_dense_d2p_moe_coop_full.spv",
+      "spv": "gemm_bf16_two_plane_dense_moe_coop_full.spv",
       "spv_bytes": 111268,
       "storage_profile": "full"
     },
@@ -2080,296 +2080,8 @@
       "spv_bytes": 540956,
       "storage_profile": "full"
     },
-    "gemv_bf16_int_peel_d2p_fused_moe_tier_b_core13": {
-      "entrypoint": "gemv_bf16_int_peel_d2p_fused_moe_tier_b",
-      "local_size": [
-        128,
-        1,
-        1
-      ],
-      "profile": "core13",
-      "push_constant_bytes": 32,
-      "rel_source": "moe/gemv_d2p_bf16_fused_moe.comp",
-      "sha256": "8a6c8b6a882f460a8d1769f8128ca9db4b2f86ad0a87e51a5bb3ae00a88f7f66",
-      "shared_memory_bytes": 0,
-      "spv": "gemv_bf16_int_peel_d2p_fused_moe_tier_b_core13.spv",
-      "spv_bytes": 85424,
-      "storage_profile": "core13"
-    },
-    "gemv_bf16_int_peel_d2p_fused_moe_tier_b_full": {
-      "entrypoint": "gemv_bf16_int_peel_d2p_fused_moe_tier_b",
-      "local_size": [
-        256,
-        1,
-        1
-      ],
-      "profile": "desktop",
-      "push_constant_bytes": 32,
-      "rel_source": "moe/gemv_d2p_bf16_fused_moe.comp",
-      "sha256": "de36e4a3c7c17df8112cb6aef7a1c166ec1976ffecabe5a5605a7d1affeac86f",
-      "shared_memory_bytes": 0,
-      "spv": "gemv_bf16_int_peel_d2p_fused_moe_tier_b_full.spv",
-      "spv_bytes": 66576,
-      "storage_profile": "full"
-    },
-    "gemv_bf16_int_peel_d2p_fused_moe_tier_c_core13": {
-      "entrypoint": "gemv_bf16_int_peel_d2p_fused_moe_tier_c",
-      "local_size": [
-        128,
-        1,
-        1
-      ],
-      "profile": "core13",
-      "push_constant_bytes": 32,
-      "rel_source": "moe/gemv_d2p_bf16_fused_moe.comp",
-      "sha256": "0ac4f06bde4db1898cf5db74e67e2199626e70c0bdd06b189c277574efdf6989",
-      "shared_memory_bytes": 0,
-      "spv": "gemv_bf16_int_peel_d2p_fused_moe_tier_c_core13.spv",
-      "spv_bytes": 86552,
-      "storage_profile": "core13"
-    },
-    "gemv_bf16_int_peel_d2p_fused_moe_tier_c_full": {
-      "entrypoint": "gemv_bf16_int_peel_d2p_fused_moe_tier_c",
-      "local_size": [
-        256,
-        1,
-        1
-      ],
-      "profile": "desktop",
-      "push_constant_bytes": 32,
-      "rel_source": "moe/gemv_d2p_bf16_fused_moe.comp",
-      "sha256": "e2aa9e56287f3c26e7c2eaceda74059ca27386566cef1b29a5353ccdaf3e58bc",
-      "shared_memory_bytes": 0,
-      "spv": "gemv_bf16_int_peel_d2p_fused_moe_tier_c_full.spv",
-      "spv_bytes": 67704,
-      "storage_profile": "full"
-    },
-    "gemv_bf16_int_peel_d2p_fused_tier_b_core13": {
-      "entrypoint": "gemv_bf16_int_peel_d2p_fused_tier_b",
-      "local_size": [
-        128,
-        1,
-        1
-      ],
-      "profile": "core13",
-      "push_constant_bytes": 24,
-      "rel_source": "gemv/gemv_d2p_bf16_fused.comp",
-      "sha256": "a0be0f8e21a59aeba7fa28422089d228ae70b382eb091c1f8bc277b3ff21bd13",
-      "shared_memory_bytes": 1056,
-      "spv": "gemv_bf16_int_peel_d2p_fused_tier_b_core13.spv",
-      "spv_bytes": 101412,
-      "storage_profile": "core13"
-    },
-    "gemv_bf16_int_peel_d2p_fused_tier_b_full": {
-      "entrypoint": "gemv_bf16_int_peel_d2p_fused_tier_b",
-      "local_size": [
-        256,
-        1,
-        1
-      ],
-      "profile": "desktop",
-      "push_constant_bytes": 24,
-      "rel_source": "gemv/gemv_d2p_bf16_fused.comp",
-      "sha256": "4e7789cd3c710beff7e49f42ca222fa5c8bd7cf81107bc2e575fb9a5974c3f12",
-      "shared_memory_bytes": 1056,
-      "spv": "gemv_bf16_int_peel_d2p_fused_tier_b_full.spv",
-      "spv_bytes": 77956,
-      "storage_profile": "full"
-    },
-    "gemv_bf16_int_peel_d2p_fused_tier_c_core13": {
-      "entrypoint": "gemv_bf16_int_peel_d2p_fused_tier_c",
-      "local_size": [
-        128,
-        1,
-        1
-      ],
-      "profile": "core13",
-      "push_constant_bytes": 24,
-      "rel_source": "gemv/gemv_d2p_bf16_fused.comp",
-      "sha256": "049e27f90f9a067a7d1e04ef172446a7905ea2451bd87cb940081328af219050",
-      "shared_memory_bytes": 1056,
-      "spv": "gemv_bf16_int_peel_d2p_fused_tier_c_core13.spv",
-      "spv_bytes": 102540,
-      "storage_profile": "core13"
-    },
-    "gemv_bf16_int_peel_d2p_fused_tier_c_full": {
-      "entrypoint": "gemv_bf16_int_peel_d2p_fused_tier_c",
-      "local_size": [
-        256,
-        1,
-        1
-      ],
-      "profile": "desktop",
-      "push_constant_bytes": 24,
-      "rel_source": "gemv/gemv_d2p_bf16_fused.comp",
-      "sha256": "d4b24f01861365074f1ea74f434f8fb97b22772ebc9d044247ec374e9ac90c3b",
-      "shared_memory_bytes": 1056,
-      "spv": "gemv_bf16_int_peel_d2p_fused_tier_c_full.spv",
-      "spv_bytes": 79084,
-      "storage_profile": "full"
-    },
-    "gemv_bf16_int_peel_d2p_sdot_tier_b_core13": {
-      "entrypoint": "gemv_bf16_int_peel_d2p_sdot_tier_b",
-      "local_size": [
-        128,
-        1,
-        1
-      ],
-      "profile": "core13",
-      "push_constant_bytes": 24,
-      "rel_source": "gemv/gemv_d2p_bf16_sdot.comp",
-      "sha256": "7f5acb87be6522d779fb67fb06fc963280e1690e7c5ad743b72d93d085a2a943",
-      "shared_memory_bytes": 1824,
-      "spv": "gemv_bf16_int_peel_d2p_sdot_tier_b_core13.spv",
-      "spv_bytes": 37400,
-      "storage_profile": "core13"
-    },
-    "gemv_bf16_int_peel_d2p_sdot_tier_b_full": {
-      "entrypoint": "gemv_bf16_int_peel_d2p_sdot_tier_b",
-      "local_size": [
-        256,
-        1,
-        1
-      ],
-      "profile": "desktop",
-      "push_constant_bytes": 24,
-      "rel_source": "gemv/gemv_d2p_bf16_sdot.comp",
-      "sha256": "0d89bd17fb6f22a70e0bbbab88a98163973ab619d9f0d3b74598cce3155079f6",
-      "shared_memory_bytes": 1824,
-      "spv": "gemv_bf16_int_peel_d2p_sdot_tier_b_full.spv",
-      "spv_bytes": 31440,
-      "storage_profile": "full"
-    },
-    "gemv_bf16_int_peel_d2p_sdot_tier_c_core13": {
-      "entrypoint": "gemv_bf16_int_peel_d2p_sdot_tier_c",
-      "local_size": [
-        128,
-        1,
-        1
-      ],
-      "profile": "core13",
-      "push_constant_bytes": 24,
-      "rel_source": "gemv/gemv_d2p_bf16_sdot.comp",
-      "sha256": "77784c04eea9e7a48d610c8df55db46ba99a2e4646d231eb249fc6d266de0abe",
-      "shared_memory_bytes": 1824,
-      "spv": "gemv_bf16_int_peel_d2p_sdot_tier_c_core13.spv",
-      "spv_bytes": 38720,
-      "storage_profile": "core13"
-    },
-    "gemv_bf16_int_peel_d2p_sdot_tier_c_full": {
-      "entrypoint": "gemv_bf16_int_peel_d2p_sdot_tier_c",
-      "local_size": [
-        256,
-        1,
-        1
-      ],
-      "profile": "desktop",
-      "push_constant_bytes": 24,
-      "rel_source": "gemv/gemv_d2p_bf16_sdot.comp",
-      "sha256": "f6f78858a9039f1c67f23588d4bb27366de0c28c05724ca2094972d9e8de30ac",
-      "shared_memory_bytes": 1824,
-      "spv": "gemv_bf16_int_peel_d2p_sdot_tier_c_full.spv",
-      "spv_bytes": 32760,
-      "storage_profile": "full"
-    },
-    "gemv_bf16_sub26_draft_n1_core13": {
-      "entrypoint": "gemv_bf16_sub26_draft_n1",
-      "local_size": [
-        128,
-        1,
-        1
-      ],
-      "profile": "core13",
-      "push_constant_bytes": 36,
-      "rel_source": "gemv/gemv_bf16_fast.comp",
-      "sha256": "07de4d625dfc657276bdacb6912d7a77bd10c79a71a3c052df882be3fa12e368",
-      "shared_memory_bytes": 1088,
-      "spv": "gemv_bf16_sub26_draft_n1_core13.spv",
-      "spv_bytes": 70300,
-      "storage_profile": "core13"
-    },
-    "gemv_bf16_sub26_draft_n1_full": {
-      "entrypoint": "gemv_bf16_sub26_draft_n1",
-      "local_size": [
-        256,
-        1,
-        1
-      ],
-      "profile": "desktop",
-      "push_constant_bytes": 36,
-      "rel_source": "gemv/gemv_bf16_fast.comp",
-      "sha256": "004a1ce9e5ea254dea4aabe89da96489d43a3bbe3127a1b1d1f66a258ea79700",
-      "shared_memory_bytes": 1088,
-      "spv": "gemv_bf16_sub26_draft_n1_full.spv",
-      "spv_bytes": 61256,
-      "storage_profile": "full"
-    },
-    "gemv_bf16_sub26_exact_n1_core13": {
-      "entrypoint": "gemv_bf16_sub26_exact_n1",
-      "local_size": [
-        128,
-        1,
-        1
-      ],
-      "profile": "core13",
-      "push_constant_bytes": 36,
-      "rel_source": "gemv/gemv_bf16_fast.comp",
-      "sha256": "39a9fc72a76b28f8270590f5521394e775dfe57ee93873287a2ca42767d2b18d",
-      "shared_memory_bytes": 5184,
-      "spv": "gemv_bf16_sub26_exact_n1_core13.spv",
-      "spv_bytes": 222520,
-      "storage_profile": "core13"
-    },
-    "gemv_bf16_sub26_exact_n1_full": {
-      "entrypoint": "gemv_bf16_sub26_exact_n1",
-      "local_size": [
-        256,
-        1,
-        1
-      ],
-      "profile": "desktop",
-      "push_constant_bytes": 36,
-      "rel_source": "gemv/gemv_bf16_fast.comp",
-      "sha256": "7ca88ffa92c0fb7dd49af763371606b3b44779cd7467b4a4108bd18d842b2f10",
-      "shared_memory_bytes": 5184,
-      "spv": "gemv_bf16_sub26_exact_n1_full.spv",
-      "spv_bytes": 169176,
-      "storage_profile": "full"
-    },
-    "gemv_bf16_sub26_exact_n5_core13": {
-      "entrypoint": "gemv_bf16_sub26_exact_n5",
-      "local_size": [
-        128,
-        1,
-        1
-      ],
-      "profile": "core13",
-      "push_constant_bytes": 36,
-      "rel_source": "gemv/gemv_bf16_fast.comp",
-      "sha256": "c3e21aea88691c0948a945844072f017b7fc31792796600b95d0dfd1a532b327",
-      "shared_memory_bytes": 5184,
-      "spv": "gemv_bf16_sub26_exact_n5_core13.spv",
-      "spv_bytes": 225612,
-      "storage_profile": "core13"
-    },
-    "gemv_bf16_sub26_exact_n5_full": {
-      "entrypoint": "gemv_bf16_sub26_exact_n5",
-      "local_size": [
-        256,
-        1,
-        1
-      ],
-      "profile": "desktop",
-      "push_constant_bytes": 36,
-      "rel_source": "gemv/gemv_bf16_fast.comp",
-      "sha256": "3c9a860727ff7255e9c75ff0067f9814afb3c14cd75b41d24d5f41c6fa9b00fa",
-      "shared_memory_bytes": 5184,
-      "spv": "gemv_bf16_sub26_exact_n5_full.spv",
-      "spv_bytes": 172268,
-      "storage_profile": "full"
-    },
-    "gemv_bf16_sub30_exact_n1_core13": {
-      "entrypoint": "gemv_bf16_sub30_exact_n1",
+    "gemv_bf16_shifted_2bit_exact_n1_core13": {
+      "entrypoint": "gemv_bf16_shifted_2bit_exact_n1",
       "local_size": [
         128,
         1,
@@ -2380,12 +2092,12 @@
       "rel_source": "gemv/gemv_bf16_fast.comp",
       "sha256": "40b37a5c2d1b9d9fcab205bf23b40cc41a09226d0b3bfe1be71ec658ea57737c",
       "shared_memory_bytes": 5184,
-      "spv": "gemv_bf16_sub30_exact_n1_core13.spv",
+      "spv": "gemv_bf16_shifted_2bit_exact_n1_core13.spv",
       "spv_bytes": 507052,
       "storage_profile": "core13"
     },
-    "gemv_bf16_sub30_exact_n1_full": {
-      "entrypoint": "gemv_bf16_sub30_exact_n1",
+    "gemv_bf16_shifted_2bit_exact_n1_full": {
+      "entrypoint": "gemv_bf16_shifted_2bit_exact_n1",
       "local_size": [
         256,
         1,
@@ -2396,12 +2108,12 @@
       "rel_source": "gemv/gemv_bf16_fast.comp",
       "sha256": "1149fb99f5c795f7fd9fc8e325f4d149b082dd743fa774f40b508f3e94994321",
       "shared_memory_bytes": 5184,
-      "spv": "gemv_bf16_sub30_exact_n1_full.spv",
+      "spv": "gemv_bf16_shifted_2bit_exact_n1_full.spv",
       "spv_bytes": 367292,
       "storage_profile": "full"
     },
-    "gemv_bf16_sub30_exact_n5_core13": {
-      "entrypoint": "gemv_bf16_sub30_exact_n5",
+    "gemv_bf16_shifted_2bit_exact_n5_core13": {
+      "entrypoint": "gemv_bf16_shifted_2bit_exact_n5",
       "local_size": [
         128,
         1,
@@ -2412,12 +2124,12 @@
       "rel_source": "gemv/gemv_bf16_fast.comp",
       "sha256": "81569c93c1ab1460295d036ba5f0fb88f6d69798396e57c9ad88b1467afb5d3b",
       "shared_memory_bytes": 5184,
-      "spv": "gemv_bf16_sub30_exact_n5_core13.spv",
+      "spv": "gemv_bf16_shifted_2bit_exact_n5_core13.spv",
       "spv_bytes": 527836,
       "storage_profile": "core13"
     },
-    "gemv_bf16_sub30_exact_n5_full": {
-      "entrypoint": "gemv_bf16_sub30_exact_n5",
+    "gemv_bf16_shifted_2bit_exact_n5_full": {
+      "entrypoint": "gemv_bf16_shifted_2bit_exact_n5",
       "local_size": [
         256,
         1,
@@ -2428,8 +2140,104 @@
       "rel_source": "gemv/gemv_bf16_fast.comp",
       "sha256": "5495627519f80d111c2ab38c881bacbb0c48e26d21be4e55586038a2b5a9b2e1",
       "shared_memory_bytes": 5184,
-      "spv": "gemv_bf16_sub30_exact_n5_full.spv",
+      "spv": "gemv_bf16_shifted_2bit_exact_n5_full.spv",
       "spv_bytes": 388076,
+      "storage_profile": "full"
+    },
+    "gemv_bf16_split15_draft_n1_core13": {
+      "entrypoint": "gemv_bf16_split15_draft_n1",
+      "local_size": [
+        128,
+        1,
+        1
+      ],
+      "profile": "core13",
+      "push_constant_bytes": 36,
+      "rel_source": "gemv/gemv_bf16_fast.comp",
+      "sha256": "07de4d625dfc657276bdacb6912d7a77bd10c79a71a3c052df882be3fa12e368",
+      "shared_memory_bytes": 1088,
+      "spv": "gemv_bf16_split15_draft_n1_core13.spv",
+      "spv_bytes": 70300,
+      "storage_profile": "core13"
+    },
+    "gemv_bf16_split15_draft_n1_full": {
+      "entrypoint": "gemv_bf16_split15_draft_n1",
+      "local_size": [
+        256,
+        1,
+        1
+      ],
+      "profile": "desktop",
+      "push_constant_bytes": 36,
+      "rel_source": "gemv/gemv_bf16_fast.comp",
+      "sha256": "004a1ce9e5ea254dea4aabe89da96489d43a3bbe3127a1b1d1f66a258ea79700",
+      "shared_memory_bytes": 1088,
+      "spv": "gemv_bf16_split15_draft_n1_full.spv",
+      "spv_bytes": 61256,
+      "storage_profile": "full"
+    },
+    "gemv_bf16_split15_exact_n1_core13": {
+      "entrypoint": "gemv_bf16_split15_exact_n1",
+      "local_size": [
+        128,
+        1,
+        1
+      ],
+      "profile": "core13",
+      "push_constant_bytes": 36,
+      "rel_source": "gemv/gemv_bf16_fast.comp",
+      "sha256": "39a9fc72a76b28f8270590f5521394e775dfe57ee93873287a2ca42767d2b18d",
+      "shared_memory_bytes": 5184,
+      "spv": "gemv_bf16_split15_exact_n1_core13.spv",
+      "spv_bytes": 222520,
+      "storage_profile": "core13"
+    },
+    "gemv_bf16_split15_exact_n1_full": {
+      "entrypoint": "gemv_bf16_split15_exact_n1",
+      "local_size": [
+        256,
+        1,
+        1
+      ],
+      "profile": "desktop",
+      "push_constant_bytes": 36,
+      "rel_source": "gemv/gemv_bf16_fast.comp",
+      "sha256": "7ca88ffa92c0fb7dd49af763371606b3b44779cd7467b4a4108bd18d842b2f10",
+      "shared_memory_bytes": 5184,
+      "spv": "gemv_bf16_split15_exact_n1_full.spv",
+      "spv_bytes": 169176,
+      "storage_profile": "full"
+    },
+    "gemv_bf16_split15_exact_n5_core13": {
+      "entrypoint": "gemv_bf16_split15_exact_n5",
+      "local_size": [
+        128,
+        1,
+        1
+      ],
+      "profile": "core13",
+      "push_constant_bytes": 36,
+      "rel_source": "gemv/gemv_bf16_fast.comp",
+      "sha256": "c3e21aea88691c0948a945844072f017b7fc31792796600b95d0dfd1a532b327",
+      "shared_memory_bytes": 5184,
+      "spv": "gemv_bf16_split15_exact_n5_core13.spv",
+      "spv_bytes": 225612,
+      "storage_profile": "core13"
+    },
+    "gemv_bf16_split15_exact_n5_full": {
+      "entrypoint": "gemv_bf16_split15_exact_n5",
+      "local_size": [
+        256,
+        1,
+        1
+      ],
+      "profile": "desktop",
+      "push_constant_bytes": 36,
+      "rel_source": "gemv/gemv_bf16_fast.comp",
+      "sha256": "3c9a860727ff7255e9c75ff0067f9814afb3c14cd75b41d24d5f41c6fa9b00fa",
+      "shared_memory_bytes": 5184,
+      "spv": "gemv_bf16_split15_exact_n5_full.spv",
+      "spv_bytes": 172268,
       "storage_profile": "full"
     },
     "gemv_bf16_tapered10_n1_core13": {
@@ -2494,6 +2302,198 @@
       "shared_memory_bytes": 5184,
       "spv": "gemv_bf16_tapered9_n1_full.spv",
       "spv_bytes": 163000,
+      "storage_profile": "full"
+    },
+    "gemv_bf16_two_plane_fused_moe_tier_b_core13": {
+      "entrypoint": "gemv_bf16_two_plane_fused_moe_tier_b",
+      "local_size": [
+        128,
+        1,
+        1
+      ],
+      "profile": "core13",
+      "push_constant_bytes": 32,
+      "rel_source": "moe/gemv_bf16_two_plane_fused_moe.comp",
+      "sha256": "8a6c8b6a882f460a8d1769f8128ca9db4b2f86ad0a87e51a5bb3ae00a88f7f66",
+      "shared_memory_bytes": 0,
+      "spv": "gemv_bf16_two_plane_fused_moe_tier_b_core13.spv",
+      "spv_bytes": 85424,
+      "storage_profile": "core13"
+    },
+    "gemv_bf16_two_plane_fused_moe_tier_b_full": {
+      "entrypoint": "gemv_bf16_two_plane_fused_moe_tier_b",
+      "local_size": [
+        256,
+        1,
+        1
+      ],
+      "profile": "desktop",
+      "push_constant_bytes": 32,
+      "rel_source": "moe/gemv_bf16_two_plane_fused_moe.comp",
+      "sha256": "de36e4a3c7c17df8112cb6aef7a1c166ec1976ffecabe5a5605a7d1affeac86f",
+      "shared_memory_bytes": 0,
+      "spv": "gemv_bf16_two_plane_fused_moe_tier_b_full.spv",
+      "spv_bytes": 66576,
+      "storage_profile": "full"
+    },
+    "gemv_bf16_two_plane_fused_moe_tier_c_core13": {
+      "entrypoint": "gemv_bf16_two_plane_fused_moe_tier_c",
+      "local_size": [
+        128,
+        1,
+        1
+      ],
+      "profile": "core13",
+      "push_constant_bytes": 32,
+      "rel_source": "moe/gemv_bf16_two_plane_fused_moe.comp",
+      "sha256": "0ac4f06bde4db1898cf5db74e67e2199626e70c0bdd06b189c277574efdf6989",
+      "shared_memory_bytes": 0,
+      "spv": "gemv_bf16_two_plane_fused_moe_tier_c_core13.spv",
+      "spv_bytes": 86552,
+      "storage_profile": "core13"
+    },
+    "gemv_bf16_two_plane_fused_moe_tier_c_full": {
+      "entrypoint": "gemv_bf16_two_plane_fused_moe_tier_c",
+      "local_size": [
+        256,
+        1,
+        1
+      ],
+      "profile": "desktop",
+      "push_constant_bytes": 32,
+      "rel_source": "moe/gemv_bf16_two_plane_fused_moe.comp",
+      "sha256": "e2aa9e56287f3c26e7c2eaceda74059ca27386566cef1b29a5353ccdaf3e58bc",
+      "shared_memory_bytes": 0,
+      "spv": "gemv_bf16_two_plane_fused_moe_tier_c_full.spv",
+      "spv_bytes": 67704,
+      "storage_profile": "full"
+    },
+    "gemv_bf16_two_plane_fused_tier_b_core13": {
+      "entrypoint": "gemv_bf16_two_plane_fused_tier_b",
+      "local_size": [
+        128,
+        1,
+        1
+      ],
+      "profile": "core13",
+      "push_constant_bytes": 24,
+      "rel_source": "gemv/gemv_bf16_two_plane_fused.comp",
+      "sha256": "a0be0f8e21a59aeba7fa28422089d228ae70b382eb091c1f8bc277b3ff21bd13",
+      "shared_memory_bytes": 1056,
+      "spv": "gemv_bf16_two_plane_fused_tier_b_core13.spv",
+      "spv_bytes": 101412,
+      "storage_profile": "core13"
+    },
+    "gemv_bf16_two_plane_fused_tier_b_full": {
+      "entrypoint": "gemv_bf16_two_plane_fused_tier_b",
+      "local_size": [
+        256,
+        1,
+        1
+      ],
+      "profile": "desktop",
+      "push_constant_bytes": 24,
+      "rel_source": "gemv/gemv_bf16_two_plane_fused.comp",
+      "sha256": "4e7789cd3c710beff7e49f42ca222fa5c8bd7cf81107bc2e575fb9a5974c3f12",
+      "shared_memory_bytes": 1056,
+      "spv": "gemv_bf16_two_plane_fused_tier_b_full.spv",
+      "spv_bytes": 77956,
+      "storage_profile": "full"
+    },
+    "gemv_bf16_two_plane_fused_tier_c_core13": {
+      "entrypoint": "gemv_bf16_two_plane_fused_tier_c",
+      "local_size": [
+        128,
+        1,
+        1
+      ],
+      "profile": "core13",
+      "push_constant_bytes": 24,
+      "rel_source": "gemv/gemv_bf16_two_plane_fused.comp",
+      "sha256": "049e27f90f9a067a7d1e04ef172446a7905ea2451bd87cb940081328af219050",
+      "shared_memory_bytes": 1056,
+      "spv": "gemv_bf16_two_plane_fused_tier_c_core13.spv",
+      "spv_bytes": 102540,
+      "storage_profile": "core13"
+    },
+    "gemv_bf16_two_plane_fused_tier_c_full": {
+      "entrypoint": "gemv_bf16_two_plane_fused_tier_c",
+      "local_size": [
+        256,
+        1,
+        1
+      ],
+      "profile": "desktop",
+      "push_constant_bytes": 24,
+      "rel_source": "gemv/gemv_bf16_two_plane_fused.comp",
+      "sha256": "d4b24f01861365074f1ea74f434f8fb97b22772ebc9d044247ec374e9ac90c3b",
+      "shared_memory_bytes": 1056,
+      "spv": "gemv_bf16_two_plane_fused_tier_c_full.spv",
+      "spv_bytes": 79084,
+      "storage_profile": "full"
+    },
+    "gemv_bf16_two_plane_sdot_tier_b_core13": {
+      "entrypoint": "gemv_bf16_two_plane_sdot_tier_b",
+      "local_size": [
+        128,
+        1,
+        1
+      ],
+      "profile": "core13",
+      "push_constant_bytes": 24,
+      "rel_source": "gemv/gemv_bf16_two_plane_sdot.comp",
+      "sha256": "7f5acb87be6522d779fb67fb06fc963280e1690e7c5ad743b72d93d085a2a943",
+      "shared_memory_bytes": 1824,
+      "spv": "gemv_bf16_two_plane_sdot_tier_b_core13.spv",
+      "spv_bytes": 37400,
+      "storage_profile": "core13"
+    },
+    "gemv_bf16_two_plane_sdot_tier_b_full": {
+      "entrypoint": "gemv_bf16_two_plane_sdot_tier_b",
+      "local_size": [
+        256,
+        1,
+        1
+      ],
+      "profile": "desktop",
+      "push_constant_bytes": 24,
+      "rel_source": "gemv/gemv_bf16_two_plane_sdot.comp",
+      "sha256": "0d89bd17fb6f22a70e0bbbab88a98163973ab619d9f0d3b74598cce3155079f6",
+      "shared_memory_bytes": 1824,
+      "spv": "gemv_bf16_two_plane_sdot_tier_b_full.spv",
+      "spv_bytes": 31440,
+      "storage_profile": "full"
+    },
+    "gemv_bf16_two_plane_sdot_tier_c_core13": {
+      "entrypoint": "gemv_bf16_two_plane_sdot_tier_c",
+      "local_size": [
+        128,
+        1,
+        1
+      ],
+      "profile": "core13",
+      "push_constant_bytes": 24,
+      "rel_source": "gemv/gemv_bf16_two_plane_sdot.comp",
+      "sha256": "77784c04eea9e7a48d610c8df55db46ba99a2e4646d231eb249fc6d266de0abe",
+      "shared_memory_bytes": 1824,
+      "spv": "gemv_bf16_two_plane_sdot_tier_c_core13.spv",
+      "spv_bytes": 38720,
+      "storage_profile": "core13"
+    },
+    "gemv_bf16_two_plane_sdot_tier_c_full": {
+      "entrypoint": "gemv_bf16_two_plane_sdot_tier_c",
+      "local_size": [
+        256,
+        1,
+        1
+      ],
+      "profile": "desktop",
+      "push_constant_bytes": 24,
+      "rel_source": "gemv/gemv_bf16_two_plane_sdot.comp",
+      "sha256": "f6f78858a9039f1c67f23588d4bb27366de0c28c05724ca2094972d9e8de30ac",
+      "shared_memory_bytes": 1824,
+      "spv": "gemv_bf16_two_plane_sdot_tier_c_full.spv",
+      "spv_bytes": 32760,
       "storage_profile": "full"
     },
     "gemv_fp16_fast_n1_core13": {
@@ -2576,8 +2576,8 @@
       "spv_bytes": 264868,
       "storage_profile": "full"
     },
-    "gemv_fp16_fast_sub23_n1_tier_a_full": {
-      "entrypoint": "gemv_fp16_fast_sub23_n1_tier_a",
+    "gemv_fp16_fast_octave8_14bit_n1_tier_a_full": {
+      "entrypoint": "gemv_fp16_fast_octave8_14bit_n1_tier_a",
       "local_size": [
         256,
         1,
@@ -2588,7 +2588,7 @@
       "rel_source": "gemv/gemv_fp16_fast.comp",
       "sha256": "775db86600901f42aef2853c982ee687fcfee9647bab3488002fdcd363ec4192",
       "shared_memory_bytes": 512,
-      "spv": "gemv_fp16_fast_sub23_n1_tier_a_full.spv",
+      "spv": "gemv_fp16_fast_octave8_14bit_n1_tier_a_full.spv",
       "spv_bytes": 71832,
       "storage_profile": "full"
     },
@@ -2720,8 +2720,8 @@
       "spv_bytes": 546196,
       "storage_profile": "full"
     },
-    "gemv_int8_sub7_n1_tier_b_core13": {
-      "entrypoint": "gemv_int8_sub7_n1_tier_b",
+    "gemv_int8_dense_n1_tier_b_core13": {
+      "entrypoint": "gemv_int8_dense_n1_tier_b",
       "local_size": [
         128,
         1,
@@ -2732,12 +2732,12 @@
       "rel_source": "gemv/gemv_int8_fast.comp",
       "sha256": "be45ed92c5267231821327551aa806c949227e3354cc3c0f23db901bc323a107",
       "shared_memory_bytes": 3648,
-      "spv": "gemv_int8_sub7_n1_tier_b_core13.spv",
+      "spv": "gemv_int8_dense_n1_tier_b_core13.spv",
       "spv_bytes": 143136,
       "storage_profile": "core13"
     },
-    "gemv_int8_sub7_n1_tier_b_full": {
-      "entrypoint": "gemv_int8_sub7_n1_tier_b",
+    "gemv_int8_dense_n1_tier_b_full": {
+      "entrypoint": "gemv_int8_dense_n1_tier_b",
       "local_size": [
         256,
         1,
@@ -2748,12 +2748,12 @@
       "rel_source": "gemv/gemv_int8_fast.comp",
       "sha256": "2cc1cd1b9bc75f030aa1ea49b9213d825f45787cd92e0ba689634bac7a1a9649",
       "shared_memory_bytes": 3648,
-      "spv": "gemv_int8_sub7_n1_tier_b_full.spv",
+      "spv": "gemv_int8_dense_n1_tier_b_full.spv",
       "spv_bytes": 115836,
       "storage_profile": "full"
     },
-    "gemv_int8_sub7_n1_tier_c_core13": {
-      "entrypoint": "gemv_int8_sub7_n1_tier_c",
+    "gemv_int8_dense_n1_tier_c_core13": {
+      "entrypoint": "gemv_int8_dense_n1_tier_c",
       "local_size": [
         128,
         1,
@@ -2764,12 +2764,12 @@
       "rel_source": "gemv/gemv_int8_fast.comp",
       "sha256": "6791bf7b3697c3a8e73486a1a3ec41bfe8732ea7ed3aeab687b301168b2cf872",
       "shared_memory_bytes": 3648,
-      "spv": "gemv_int8_sub7_n1_tier_c_core13.spv",
+      "spv": "gemv_int8_dense_n1_tier_c_core13.spv",
       "spv_bytes": 152584,
       "storage_profile": "core13"
     },
-    "gemv_int8_sub7_n1_tier_c_full": {
-      "entrypoint": "gemv_int8_sub7_n1_tier_c",
+    "gemv_int8_dense_n1_tier_c_full": {
+      "entrypoint": "gemv_int8_dense_n1_tier_c",
       "local_size": [
         256,
         1,
@@ -2780,7 +2780,7 @@
       "rel_source": "gemv/gemv_int8_fast.comp",
       "sha256": "38b6bb163444fe296fab3a9f454449d48e42e809f7bb4e40f6ee309ad9fb3f31",
       "shared_memory_bytes": 3648,
-      "spv": "gemv_int8_sub7_n1_tier_c_full.spv",
+      "spv": "gemv_int8_dense_n1_tier_c_full.spv",
       "spv_bytes": 125284,
       "storage_profile": "full"
     },
@@ -2912,6 +2912,86 @@
       "spv_bytes": 396788,
       "storage_profile": "full"
     },
+    "gemv_passthrough_native_bf16_two_plane_coop_full": {
+      "entrypoint": "gemv_passthrough_native_bf16_two_plane_coop",
+      "local_size": [
+        256,
+        1,
+        1
+      ],
+      "profile": "desktop",
+      "push_constant_bytes": 24,
+      "rel_source": "gemv/gemv_gemm_bf16_passthrough_int.comp",
+      "sha256": "dd7e7e33b01363e6cc94a9c8d1e412b8b754eb4c2b9326854904ec6338e5deb6",
+      "shared_memory_bytes": 14336,
+      "spv": "gemv_passthrough_native_bf16_two_plane_coop_full.spv",
+      "spv_bytes": 73556,
+      "storage_profile": "full"
+    },
+    "gemv_passthrough_native_bf16_two_plane_tier_b_core13": {
+      "entrypoint": "gemv_passthrough_native_bf16_two_plane_tier_b",
+      "local_size": [
+        128,
+        1,
+        1
+      ],
+      "profile": "core13",
+      "push_constant_bytes": 24,
+      "rel_source": "gemv/gemv_gemm_bf16_passthrough_int.comp",
+      "sha256": "352d49d55d867aa9fa4ba6a6047da1d0ba5afb7b817fe423a85b7d3e41182580",
+      "shared_memory_bytes": 1888,
+      "spv": "gemv_passthrough_native_bf16_two_plane_tier_b_core13.spv",
+      "spv_bytes": 74012,
+      "storage_profile": "core13"
+    },
+    "gemv_passthrough_native_bf16_two_plane_tier_b_full": {
+      "entrypoint": "gemv_passthrough_native_bf16_two_plane_tier_b",
+      "local_size": [
+        256,
+        1,
+        1
+      ],
+      "profile": "desktop",
+      "push_constant_bytes": 24,
+      "rel_source": "gemv/gemv_gemm_bf16_passthrough_int.comp",
+      "sha256": "b3324057539d8ba3294077feea00da87d73de764d53f14731e70b90bc87b5de8",
+      "shared_memory_bytes": 1888,
+      "spv": "gemv_passthrough_native_bf16_two_plane_tier_b_full.spv",
+      "spv_bytes": 64080,
+      "storage_profile": "full"
+    },
+    "gemv_passthrough_native_bf16_two_plane_tier_c_core13": {
+      "entrypoint": "gemv_passthrough_native_bf16_two_plane_tier_c",
+      "local_size": [
+        128,
+        1,
+        1
+      ],
+      "profile": "core13",
+      "push_constant_bytes": 24,
+      "rel_source": "gemv/gemv_gemm_bf16_passthrough_int.comp",
+      "sha256": "9447a1485c08180a0f0fe4b95c84d0bb84f8690ed3fc3b33b2d666b97c567bfa",
+      "shared_memory_bytes": 1888,
+      "spv": "gemv_passthrough_native_bf16_two_plane_tier_c_core13.spv",
+      "spv_bytes": 75676,
+      "storage_profile": "core13"
+    },
+    "gemv_passthrough_native_bf16_two_plane_tier_c_full": {
+      "entrypoint": "gemv_passthrough_native_bf16_two_plane_tier_c",
+      "local_size": [
+        256,
+        1,
+        1
+      ],
+      "profile": "desktop",
+      "push_constant_bytes": 24,
+      "rel_source": "gemv/gemv_gemm_bf16_passthrough_int.comp",
+      "sha256": "c7fa40fb2236cb1a1473b9f2909bfb5f12a2771ea7e792f0fdc5d93ef9560abc",
+      "shared_memory_bytes": 1888,
+      "spv": "gemv_passthrough_native_bf16_two_plane_tier_c_full.spv",
+      "spv_bytes": 65744,
+      "storage_profile": "full"
+    },
     "gemv_passthrough_native_core13": {
       "entrypoint": "gemv_passthrough_native",
       "local_size": [
@@ -2927,86 +3007,6 @@
       "spv": "gemv_passthrough_native_core13.spv",
       "spv_bytes": 405772,
       "storage_profile": "core13"
-    },
-    "gemv_passthrough_native_d2p_coop_full": {
-      "entrypoint": "gemv_passthrough_native_d2p_coop",
-      "local_size": [
-        256,
-        1,
-        1
-      ],
-      "profile": "desktop",
-      "push_constant_bytes": 24,
-      "rel_source": "gemv/gemv_gemm_bf16_passthrough_int.comp",
-      "sha256": "dd7e7e33b01363e6cc94a9c8d1e412b8b754eb4c2b9326854904ec6338e5deb6",
-      "shared_memory_bytes": 14336,
-      "spv": "gemv_passthrough_native_d2p_coop_full.spv",
-      "spv_bytes": 73556,
-      "storage_profile": "full"
-    },
-    "gemv_passthrough_native_d2p_tier_b_core13": {
-      "entrypoint": "gemv_passthrough_native_d2p_tier_b",
-      "local_size": [
-        128,
-        1,
-        1
-      ],
-      "profile": "core13",
-      "push_constant_bytes": 24,
-      "rel_source": "gemv/gemv_gemm_bf16_passthrough_int.comp",
-      "sha256": "352d49d55d867aa9fa4ba6a6047da1d0ba5afb7b817fe423a85b7d3e41182580",
-      "shared_memory_bytes": 1888,
-      "spv": "gemv_passthrough_native_d2p_tier_b_core13.spv",
-      "spv_bytes": 74012,
-      "storage_profile": "core13"
-    },
-    "gemv_passthrough_native_d2p_tier_b_full": {
-      "entrypoint": "gemv_passthrough_native_d2p_tier_b",
-      "local_size": [
-        256,
-        1,
-        1
-      ],
-      "profile": "desktop",
-      "push_constant_bytes": 24,
-      "rel_source": "gemv/gemv_gemm_bf16_passthrough_int.comp",
-      "sha256": "b3324057539d8ba3294077feea00da87d73de764d53f14731e70b90bc87b5de8",
-      "shared_memory_bytes": 1888,
-      "spv": "gemv_passthrough_native_d2p_tier_b_full.spv",
-      "spv_bytes": 64080,
-      "storage_profile": "full"
-    },
-    "gemv_passthrough_native_d2p_tier_c_core13": {
-      "entrypoint": "gemv_passthrough_native_d2p_tier_c",
-      "local_size": [
-        128,
-        1,
-        1
-      ],
-      "profile": "core13",
-      "push_constant_bytes": 24,
-      "rel_source": "gemv/gemv_gemm_bf16_passthrough_int.comp",
-      "sha256": "9447a1485c08180a0f0fe4b95c84d0bb84f8690ed3fc3b33b2d666b97c567bfa",
-      "shared_memory_bytes": 1888,
-      "spv": "gemv_passthrough_native_d2p_tier_c_core13.spv",
-      "spv_bytes": 75676,
-      "storage_profile": "core13"
-    },
-    "gemv_passthrough_native_d2p_tier_c_full": {
-      "entrypoint": "gemv_passthrough_native_d2p_tier_c",
-      "local_size": [
-        256,
-        1,
-        1
-      ],
-      "profile": "desktop",
-      "push_constant_bytes": 24,
-      "rel_source": "gemv/gemv_gemm_bf16_passthrough_int.comp",
-      "sha256": "c7fa40fb2236cb1a1473b9f2909bfb5f12a2771ea7e792f0fdc5d93ef9560abc",
-      "shared_memory_bytes": 1888,
-      "spv": "gemv_passthrough_native_d2p_tier_c_full.spv",
-      "spv_bytes": 65744,
-      "storage_profile": "full"
     },
     "gemv_passthrough_native_full": {
       "entrypoint": "gemv_passthrough_native",
@@ -4016,8 +4016,8 @@
       "spv_bytes": 283024,
       "storage_profile": "full"
     },
-    "moe_strict_down_d2p_topk_combine_core13": {
-      "entrypoint": "moe_strict_down_d2p_topk_combine",
+    "moe_strict_down_bf16_two_plane_topk_combine_core13": {
+      "entrypoint": "moe_strict_down_bf16_two_plane_topk_combine",
       "local_size": [
         128,
         1,
@@ -4028,12 +4028,12 @@
       "rel_source": "moe/moe_topk_route_combine.comp",
       "sha256": "9cb10ba21cf8994fabfbb00372a5f93011b9190238ee18c06bdef30473bff9ef",
       "shared_memory_bytes": 512,
-      "spv": "moe_strict_down_d2p_topk_combine_core13.spv",
+      "spv": "moe_strict_down_bf16_two_plane_topk_combine_core13.spv",
       "spv_bytes": 65336,
       "storage_profile": "core13"
     },
-    "moe_strict_down_d2p_topk_combine_full": {
-      "entrypoint": "moe_strict_down_d2p_topk_combine",
+    "moe_strict_down_bf16_two_plane_topk_combine_full": {
+      "entrypoint": "moe_strict_down_bf16_two_plane_topk_combine",
       "local_size": [
         256,
         1,
@@ -4044,7 +4044,7 @@
       "rel_source": "moe/moe_topk_route_combine.comp",
       "sha256": "e92acec18d705e1373a7089a4e4b89aef083c5c2c62e7bcda6a41f232cfd7897",
       "shared_memory_bytes": 512,
-      "spv": "moe_strict_down_d2p_topk_combine_full.spv",
+      "spv": "moe_strict_down_bf16_two_plane_topk_combine_full.spv",
       "spv_bytes": 55296,
       "storage_profile": "full"
     },

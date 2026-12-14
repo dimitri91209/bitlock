@@ -15,7 +15,7 @@
 //! `crate::backends::traits`, `crate::codec`, and `crate::common::dtypes::LSI4_DTYPE_F32`.
 
 use crate::backends::hip::device_buffer::{
-    HipBuffer, HipNativeBf16Weights, HipNvfp4Weights, HipTcasFullBf16Weights, HipTcasPlaneAWeights,
+    HipBuffer, HipNativeBf16Weights, HipNvfp4Weights, HipFullBf16Weights, HipFunnelPlaneAWeights,
 };
 use crate::backends::hip::driver_ffi::{
     detect_kfd_gfx_arch, elf_has_func_syms, HipApi, HipBackboneRecorder, HipCapturedGraph,
@@ -24,7 +24,7 @@ use crate::backends::hip::driver_ffi::{
     HIP_MEMCPY_DEVICE_TO_DEVICE, HIP_MEMCPY_DEVICE_TO_HOST, HIP_MEMCPY_HOST_TO_DEVICE,
     HSACO_GFX1200, HSACO_GFX1201, HSACO_GFX942, HSACO_GFX950, MC_CALL_FAM_DIRECT,
     MC_CALL_FAM_DIRECT_FP32, MC_CALL_FAM_DYADIC, MC_CALL_FAM_DYADIC_FP32, MC_CALL_FAM_MASK,
-    MC_CALL_FAM_SPARSE, MC_CALL_FAM_SPI8, MC_CALL_FAM_SUB64_COMP, MC_CALL_FAM_SUB64_CSP,
+    MC_CALL_FAM_SPARSE, MC_CALL_FAM_SPARSE_INT8, MC_CALL_FAM_SUB64_COMP, MC_CALL_FAM_SUB64_CSP,
     MC_CALL_FLAG_RAW_MODE, MC_CALL_NONTEMPORAL_WEIGHTS, MC_CALL_SPLITK_U128,
     MC_CALL_WRITE_SPLITK_PART, MOE_BUCKET_SLICE_INPUT_ACTS, MOE_FAM_IDX_DIRECT_FP32,
     MOE_FAM_IDX_DYADIC_FP32, MOE_FAM_IDX_INT_N1_ALL, REQUIRED_CDNA_SYMS,
@@ -36,8 +36,8 @@ use crate::backends::hip::stream_workspace::{
     HipLaunchTiming, HipStreamExecWorkspace, HipWorkspace,
 };
 use crate::backends::traits::{
-    validate_native_bf16_upload_dims, validate_nvfp4_upload_dims, validate_tcas_full_bf16_upload_dims,
-    validate_tcas_plane_a_upload_dims, BackboneBufSlice, GpuBackboneBackend, GpuLaunchTiming,
+    validate_native_bf16_upload_dims, validate_nvfp4_upload_dims, validate_full_bf16_upload_dims,
+    validate_funnel_plane_a_upload_dims, BackboneBufSlice, GpuBackboneBackend, GpuLaunchTiming,
     GpuVerifyBackend,
 };
 use crate::codec::{GpuDequantBuffersBf16, GpuDequantBuffersF32, GpuGemmBuffers};
@@ -163,9 +163,9 @@ pub struct HipBackend {
     fn_cdna_mfma_dense_gemm: Option<*mut c_void>,
     fn_nvfp4_inreg_gemm: Option<*mut c_void>,
     fn_nvfp4_inreg_gemv: Option<*mut c_void>,
-    fn_tcas_plane_a_gemm: Option<*mut c_void>,
-    fn_tcas_full_bf16_gemm: Option<*mut c_void>,
-    fn_tcas_funnel_gemv: Option<*mut c_void>,
+    fn_funnel_plane_a_gemm: Option<*mut c_void>,
+    fn_full_bf16_gemm: Option<*mut c_void>,
+    fn_funnel_gemv: Option<*mut c_void>,
     fn_native_bf16_gemv: Option<*mut c_void>,
     fn_native_bf16_gemm: Option<*mut c_void>,
     fn_h64_act_transform: Option<*mut c_void>,
@@ -205,16 +205,16 @@ pub struct HipBackend {
     fn_splitk_reduce_sticky_epilogue: Option<*mut c_void>,
     fn_splitk_reduce_sticky_fp32_epilogue: Option<*mut c_void>,
     fn_rdna4_funnel_plane_a_mc: Option<*mut c_void>,
-    fn_rdna4_funnel_subfmt7_pa_mc: Option<*mut c_void>,
-    fn_rdna4_funnel_subfmt7_pa_n1_mc: Option<*mut c_void>,
+    fn_rdna4_funnel_int8_pa_mc: Option<*mut c_void>,
+    fn_rdna4_funnel_int8_pa_n1_mc: Option<*mut c_void>,
     fn_exact_funnel_norm_max_mark_n1: Option<*mut c_void>,
     fn_exact_funnel_mark_surv_n1: Option<*mut c_void>,
     fn_rdna4_funnel_pass3_mc: Option<*mut c_void>,
     fn_rdna4_funnel_pass3_fp32_mc: Option<*mut c_void>,
-    fn_rdna4_funnel_subfmt7_p3_mc: Option<*mut c_void>,
-    fn_rdna4_funnel_subfmt7_p3_fp32_mc: Option<*mut c_void>,
-    fn_rdna4_funnel_subfmt7_p3_n1_mc: Option<*mut c_void>,
-    fn_rdna4_funnel_subfmt7_p3_n1_fp32_mc: Option<*mut c_void>,
+    fn_rdna4_funnel_int8_p3_mc: Option<*mut c_void>,
+    fn_rdna4_funnel_int8_p3_fp32_mc: Option<*mut c_void>,
+    fn_rdna4_funnel_int8_p3_n1_mc: Option<*mut c_void>,
+    fn_rdna4_funnel_int8_p3_n1_fp32_mc: Option<*mut c_void>,
     fn_rdna4_moe_bucket_and_slice_act: Option<*mut c_void>,
     fn_rdna4_moe_gate_up_swiglu_mc: [Option<*mut c_void>; 11],
     fn_rdna4_moe_gate_up_swiglu_fp32_n1_vdot: Option<*mut c_void>,
@@ -346,14 +346,14 @@ impl HipBackend {
             (
                 get_fn("lsi4_clz_dequant_bf16")?,
                 get_fn("lsi4_clz_dequant_f32")?,
-                Some(get_fn("lsi4_swmmac_baost4_gemm_f32")?),
+                Some(get_fn("lsi4_swmmac_octave_2of4_clz_gemm_f32")?),
                 None,
             )
         } else {
             (
                 get_fn("lsi4_cdna_clz_dequant_bf16")?,
                 get_fn("lsi4_cdna_clz_dequant_f32")?,
-                Some(get_fn("lsi4_cdna_smfmac_baost4_gemm_f32")?),
+                Some(get_fn("lsi4_cdna_smfmac_octave_2of4_clz_gemm_f32")?),
                 Some(get_fn("lsi4_cdna_mfma_dense_gemm_f32")?),
             )
         };
@@ -361,18 +361,18 @@ impl HipBackend {
         let (
             fn_nvfp4_inreg_gemm,
             fn_nvfp4_inreg_gemv,
-            fn_tcas_plane_a_gemm,
-            fn_tcas_full_bf16_gemm,
-            fn_tcas_funnel_gemv,
+            fn_funnel_plane_a_gemm,
+            fn_full_bf16_gemm,
+            fn_funnel_gemv,
             fn_native_bf16_gemv,
             fn_native_bf16_gemm,
         ) = if is_rdna4 {
             (
                 get_fn("lsi4_swmmac_nvfp4_inreg_gemm_f32").ok(),
                 get_fn("lsi4_nvfp4_inreg_gemv_f32").ok(),
-                get_fn("lsi4_swmmac_tcas_plane_a_gemm_f32").ok(),
-                get_fn("lsi4_swmmac_tcas_full_bf16_gemm_f32").ok(),
-                get_fn("lsi4_tcas_funnel_gemv_f32").ok(),
+                get_fn("lsi4_swmmac_funnel_plane_a_gemm_f32").ok(),
+                get_fn("lsi4_swmmac_full_bf16_gemm_f32").ok(),
+                get_fn("lsi4_funnel_gemv_f32").ok(),
                 get_fn("lsi4_native_bf16_gemv_f32").ok(),
                 get_fn("lsi4_native_bf16_gemm_f32").ok(),
             )
@@ -380,7 +380,7 @@ impl HipBackend {
             (
                 Some(get_fn("lsi4_cdna_smfmac_nvfp4_inreg_gemm_f32")?),
                 None,
-                Some(get_fn("lsi4_cdna_mfma_tcas_plane_a_gemm_f32")?),
+                Some(get_fn("lsi4_cdna_mfma_funnel_plane_a_gemm_f32")?),
                 None,
                 None,
                 None,
@@ -441,16 +441,16 @@ impl HipBackend {
             Some(get_fn(&format!("{}_splitk_reduce_sticky_fp32_epilogue", pfx))?);
         let fn_rdna4_funnel_plane_a_mc =
             Some(get_fn(&format!("{}_funnel_plane_a_mc_f32", funnel_pfx))?);
-        let fn_rdna4_funnel_subfmt7_pa_mc =
-            Some(get_fn(&format!("{}_funnel_subfmt7_pa_mc_f32", funnel_pfx))?);
+        let fn_rdna4_funnel_int8_pa_mc =
+            Some(get_fn(&format!("{}_funnel_int8_plane_a_mc_f32", funnel_pfx))?);
         let fn_rdna4_funnel_pass3_mc =
             Some(get_fn(&format!("{}_funnel_pass3_mc", funnel_pfx))?);
         let fn_rdna4_funnel_pass3_fp32_mc =
             Some(get_fn(&format!("{}_funnel_pass3_fp32_mc", funnel_pfx))?);
-        let fn_rdna4_funnel_subfmt7_p3_mc =
-            Some(get_fn(&format!("{}_funnel_subfmt7_p3_mc", funnel_pfx))?);
-        let fn_rdna4_funnel_subfmt7_p3_fp32_mc =
-            Some(get_fn(&format!("{}_funnel_subfmt7_p3_fp32_mc", funnel_pfx))?);
+        let fn_rdna4_funnel_int8_p3_mc =
+            Some(get_fn(&format!("{}_funnel_int8_pass3_mc", funnel_pfx))?);
+        let fn_rdna4_funnel_int8_p3_fp32_mc =
+            Some(get_fn(&format!("{}_funnel_int8_pass3_fp32_mc", funnel_pfx))?);
         let fn_rdna4_moe_bucket_and_slice_act =
             Some(get_fn(&format!("{}_moe_bucket_and_slice_act", funnel_pfx))?);
         let (
@@ -515,11 +515,11 @@ impl HipBackend {
         let (
             fn_rdna4_fused_gemv,
             fn_rdna4_fused_gemv_n1,
-            fn_rdna4_funnel_subfmt7_pa_n1_mc,
+            fn_rdna4_funnel_int8_pa_n1_mc,
             fn_exact_funnel_norm_max_mark_n1,
             fn_exact_funnel_mark_surv_n1,
-            fn_rdna4_funnel_subfmt7_p3_n1_mc,
-            fn_rdna4_funnel_subfmt7_p3_n1_fp32_mc,
+            fn_rdna4_funnel_int8_p3_n1_mc,
+            fn_rdna4_funnel_int8_p3_n1_fp32_mc,
             fn_rdna4_conv3d_im2col_b16,
             fn_rdna4_conv3d_im2col_b32,
             fn_rdna4_conv_nhwc_to_nchw_b16,
@@ -548,11 +548,11 @@ impl HipBackend {
                 Some(get_fn("lsi4_rdna4_fused_gemv_bf16_dyadic_n1")?),
                 Some(get_fn("lsi4_rdna4_fused_gemv_fp16_dyadic_n1")?),
             ];
-            let pa_n1 = Some(get_fn("lsi4_rdna4_funnel_subfmt7_pa_n1_mc_f32")?);
+            let pa_n1 = Some(get_fn("lsi4_rdna4_funnel_int8_plane_a_n1_mc_f32")?);
             let nmm_n1 = Some(get_fn("lsi4_exact_funnel_norm_max_mark_n1_f32")?);
             let ms_n1 = Some(get_fn("lsi4_exact_funnel_mark_surv_n1_f32")?);
-            let p3_n1_mc = Some(get_fn("lsi4_rdna4_funnel_subfmt7_p3_n1_mc")?);
-            let p3_n1_fp32_mc = Some(get_fn("lsi4_rdna4_funnel_subfmt7_p3_n1_fp32_mc")?);
+            let p3_n1_mc = Some(get_fn("lsi4_rdna4_funnel_int8_pass3_n1_mc")?);
+            let p3_n1_fp32_mc = Some(get_fn("lsi4_rdna4_funnel_int8_pass3_n1_fp32_mc")?);
             let im2col_b16 = Some(get_fn("lsi4_rdna4_conv3d_im2col_b16")?);
             let im2col_b32 = Some(get_fn("lsi4_rdna4_conv3d_im2col_b32")?);
             let nhwc_b16 = Some(get_fn("lsi4_rdna4_conv_nhwc_to_nchw_b16")?);
@@ -625,9 +625,9 @@ impl HipBackend {
             fn_cdna_mfma_dense_gemm,
             fn_nvfp4_inreg_gemm,
             fn_nvfp4_inreg_gemv,
-            fn_tcas_plane_a_gemm,
-            fn_tcas_full_bf16_gemm,
-            fn_tcas_funnel_gemv,
+            fn_funnel_plane_a_gemm,
+            fn_full_bf16_gemm,
+            fn_funnel_gemv,
             fn_native_bf16_gemv,
             fn_native_bf16_gemm,
             fn_h64_act_transform,
@@ -667,16 +667,16 @@ impl HipBackend {
             fn_splitk_reduce_sticky_epilogue,
             fn_splitk_reduce_sticky_fp32_epilogue,
             fn_rdna4_funnel_plane_a_mc,
-            fn_rdna4_funnel_subfmt7_pa_mc,
-            fn_rdna4_funnel_subfmt7_pa_n1_mc,
+            fn_rdna4_funnel_int8_pa_mc,
+            fn_rdna4_funnel_int8_pa_n1_mc,
             fn_exact_funnel_norm_max_mark_n1,
             fn_exact_funnel_mark_surv_n1,
             fn_rdna4_funnel_pass3_mc,
             fn_rdna4_funnel_pass3_fp32_mc,
-            fn_rdna4_funnel_subfmt7_p3_mc,
-            fn_rdna4_funnel_subfmt7_p3_fp32_mc,
-            fn_rdna4_funnel_subfmt7_p3_n1_mc,
-            fn_rdna4_funnel_subfmt7_p3_n1_fp32_mc,
+            fn_rdna4_funnel_int8_p3_mc,
+            fn_rdna4_funnel_int8_p3_fp32_mc,
+            fn_rdna4_funnel_int8_p3_n1_mc,
+            fn_rdna4_funnel_int8_p3_n1_fp32_mc,
             fn_rdna4_moe_bucket_and_slice_act,
             fn_rdna4_moe_gate_up_swiglu_mc,
             fn_rdna4_moe_gate_up_swiglu_fp32_n1_vdot,
@@ -743,19 +743,19 @@ impl HipBackend {
     }
 
     /// Return `true` when all RDNA 4 `N = 1` `ExactFunnel` entry points
-    /// (`lsi4_rdna4_funnel_subfmt7_pa_n1_mc_f32`, `lsi4_exact_funnel_norm_max_mark_n1_f32`,
-    /// `lsi4_exact_funnel_mark_surv_n1_f32`, `lsi4_rdna4_funnel_subfmt7_p3_n1_mc`, and
-    /// `lsi4_rdna4_funnel_subfmt7_p3_n1_fp32_mc`) are loaded.
+    /// (`lsi4_rdna4_funnel_int8_plane_a_n1_mc_f32`, `lsi4_exact_funnel_norm_max_mark_n1_f32`,
+    /// `lsi4_exact_funnel_mark_surv_n1_f32`, `lsi4_rdna4_funnel_int8_pass3_n1_mc`, and
+    /// `lsi4_rdna4_funnel_int8_pass3_n1_fp32_mc`) are loaded.
     ///
     /// Used by: `crate::runtime::funnel_executor`.
     /// Calls: `Self::is_rdna4` and `Option::is_some`.
     pub fn has_rdna4_n1_funnel(&self) -> bool {
         self.is_rdna4()
-            && self.fn_rdna4_funnel_subfmt7_pa_n1_mc.is_some()
+            && self.fn_rdna4_funnel_int8_pa_n1_mc.is_some()
             && self.fn_exact_funnel_norm_max_mark_n1.is_some()
             && self.fn_exact_funnel_mark_surv_n1.is_some()
-            && self.fn_rdna4_funnel_subfmt7_p3_n1_mc.is_some()
-            && self.fn_rdna4_funnel_subfmt7_p3_n1_fp32_mc.is_some()
+            && self.fn_rdna4_funnel_int8_p3_n1_mc.is_some()
+            && self.fn_rdna4_funnel_int8_p3_n1_fp32_mc.is_some()
     }
 
     /// Return `true` when the loaded module targets Instinct CDNA (`gfx942` or `gfx950`).
@@ -784,7 +784,7 @@ impl HipBackend {
             self.fn_gemm.is_some()
                 && self.fn_cdna_mfma_dense_gemm.is_some()
                 && self.fn_nvfp4_inreg_gemm.is_some()
-                && self.fn_tcas_plane_a_gemm.is_some()
+                && self.fn_funnel_plane_a_gemm.is_some()
                 && self.has_v03_general_kernels()
         } else {
             Self::cdna_hsaco_elf_has_all_symbols()
@@ -1053,12 +1053,12 @@ impl HipBackend {
             map.remove(&key)
                 .unwrap_or_else(|| Box::new(HipStreamExecWorkspace::default()))
         };
-        struct WsReturnGuard<'a> {
+        struct WorkspaceReturnGuard<'a> {
             map_mtx: &'a Mutex<HashMap<usize, Box<HipStreamExecWorkspace>>>,
             key: usize,
             ws: Option<Box<HipStreamExecWorkspace>>,
         }
-        impl<'a> Drop for WsReturnGuard<'a> {
+        impl<'a> Drop for WorkspaceReturnGuard<'a> {
             /// Reinsert `ws` into `self.map_mtx` on normal return or unwind.
             ///
             /// Used by: Rust `Drop` glue inside `HipBackend::with_stream_workspace`.
@@ -1070,7 +1070,7 @@ impl HipBackend {
                 }
             }
         }
-        let mut guard = WsReturnGuard {
+        let mut guard = WorkspaceReturnGuard {
             map_mtx: &self.stream_workspaces,
             key,
             ws: Some(ws),
@@ -1082,7 +1082,7 @@ impl HipBackend {
     /// returning it to `self.moe_workspaces` automatically on scope exit.
     ///
     /// Used by: `Self::rdna4_dequant_and_hipblaslt_f32` and `Lsi4Runtime::{exec_moe_grouped_plan, exec_moe_experts_plan}`.
-    /// Calls: `Mutex::lock`, `HipMoeStreamWorkspace::default`, and `<MoeWsReturnGuard as Drop>::drop`.
+    /// Calls: `Mutex::lock`, `HipMoeStreamWorkspace::default`, and `<MoeWorkspaceReturnGuard as Drop>::drop`.
     pub fn with_moe_workspace<R, F>(&self, stream: *mut c_void, f: F) -> R
     where
         F: FnOnce(&mut HipMoeStreamWorkspace) -> R,
@@ -1096,12 +1096,12 @@ impl HipBackend {
             map.remove(&key)
                 .unwrap_or_else(|| Box::new(HipMoeStreamWorkspace::default()))
         };
-        struct MoeWsReturnGuard<'a> {
+        struct MoeWorkspaceReturnGuard<'a> {
             map_mtx: &'a Mutex<HashMap<usize, Box<HipMoeStreamWorkspace>>>,
             key: usize,
             ws: Option<Box<HipMoeStreamWorkspace>>,
         }
-        impl<'a> Drop for MoeWsReturnGuard<'a> {
+        impl<'a> Drop for MoeWorkspaceReturnGuard<'a> {
             /// Reinsert `ws` into `self.map_mtx` on normal return or unwind.
             ///
             /// Used by: Rust `Drop` glue inside `HipBackend::with_moe_workspace`.
@@ -1113,7 +1113,7 @@ impl HipBackend {
                 }
             }
         }
-        let mut guard = MoeWsReturnGuard {
+        let mut guard = MoeWorkspaceReturnGuard {
             map_mtx: &self.moe_workspaces,
             key,
             ws: Some(ws),
@@ -1684,7 +1684,7 @@ impl HipBackend {
         &self,
         w_nvfp4_u32: &[u32],
         w_scale_e4m3_pk: &[u32],
-        tensor_scale_s2: f32,
+        tensor_scale_secondary: f32,
         m: usize,
         k: usize,
     ) -> Result<HipNvfp4Weights, String> {
@@ -1695,7 +1695,7 @@ impl HipBackend {
         Ok(HipNvfp4Weights {
             w_nvfp4_u32: d_w,
             w_scale_e4m3_pk: d_s,
-            tensor_scale_s2,
+            tensor_scale_secondary,
             m: m as u32,
             k: k as u32,
             vram_bytes,
@@ -1705,22 +1705,22 @@ impl HipBackend {
 
     /// Validate dimensions and upload `ExactFunnel` Plane-A weights + shared block exponents to VRAM.
     ///
-    /// Used by: `<Self as GpuVerifyBackend>::upload_tcas_plane_a`.
-    /// Calls: `validate_tcas_plane_a_upload_dims` and `HipBuffer::upload_raw`.
-    pub fn upload_tcas_plane_a_weights(
+    /// Used by: `<Self as GpuVerifyBackend>::upload_funnel_plane_a`.
+    /// Calls: `validate_funnel_plane_a_upload_dims` and `HipBuffer::upload_raw`.
+    pub fn upload_funnel_plane_a_weights(
         &self,
-        w_qhi8_u32: &[u32],
-        w_emax_pk: &[u32],
+        plane_a_i8_packed: &[u32],
+        plane_a_exp_max_packed: &[u32],
         m: usize,
         k: usize,
-    ) -> Result<HipTcasPlaneAWeights, String> {
-        validate_tcas_plane_a_upload_dims(w_qhi8_u32, w_emax_pk, m, k)?;
-        let (d_q, t0) = HipBuffer::upload_raw(&self.api, w_qhi8_u32)?;
-        let (d_e, t1) = HipBuffer::upload_raw(&self.api, w_emax_pk)?;
+    ) -> Result<HipFunnelPlaneAWeights, String> {
+        validate_funnel_plane_a_upload_dims(plane_a_i8_packed, plane_a_exp_max_packed, m, k)?;
+        let (d_q, t0) = HipBuffer::upload_raw(&self.api, plane_a_i8_packed)?;
+        let (d_e, t1) = HipBuffer::upload_raw(&self.api, plane_a_exp_max_packed)?;
         let vram_bytes = d_q.byte_len() + d_e.byte_len();
-        Ok(HipTcasPlaneAWeights {
-            w_qhi8_u32: d_q,
-            w_emax_pk: d_e,
+        Ok(HipFunnelPlaneAWeights {
+            plane_a_i8_packed: d_q,
+            plane_a_exp_max_packed: d_e,
             m: m as u32,
             k: k as u32,
             vram_bytes,
@@ -1730,14 +1730,14 @@ impl HipBackend {
 
     /// Validate dimensions and upload full-cascade lossless `BF16` planes + CSR sidebands to VRAM.
     ///
-    /// Used by: `<Self as GpuVerifyBackend>::upload_tcas_full_bf16`.
-    /// Calls: `validate_tcas_full_bf16_upload_dims` and `HipBuffer::upload_raw`.
+    /// Used by: `<Self as GpuVerifyBackend>::upload_full_bf16`.
+    /// Calls: `validate_full_bf16_upload_dims` and `HipBuffer::upload_raw`.
     #[allow(clippy::too_many_arguments)]
-    pub fn upload_tcas_full_bf16_weights(
+    pub fn upload_full_bf16_weights(
         &self,
-        w_qhi8_u32: &[u32],
+        plane_a_i8_packed: &[u32],
         w_ulo4_u32: &[u32],
-        w_emax_pk: &[u32],
+        plane_a_exp_max_packed: &[u32],
         row_tail_offsets: &[u32],
         tail_k_indices: &[u32],
         tail_sm8_meta: &[u32],
@@ -1746,11 +1746,11 @@ impl HipBackend {
         esc_raw_hi16: &[u32],
         m: usize,
         k: usize,
-    ) -> Result<HipTcasFullBf16Weights, String> {
-        validate_tcas_full_bf16_upload_dims(
-            w_qhi8_u32,
+    ) -> Result<HipFullBf16Weights, String> {
+        validate_full_bf16_upload_dims(
+            plane_a_i8_packed,
             w_ulo4_u32,
-            w_emax_pk,
+            plane_a_exp_max_packed,
             row_tail_offsets,
             tail_k_indices,
             tail_sm8_meta,
@@ -1761,9 +1761,9 @@ impl HipBackend {
             k,
         )?;
 
-        let (d_q, t0) = HipBuffer::upload_raw(&self.api, w_qhi8_u32)?;
+        let (d_q, t0) = HipBuffer::upload_raw(&self.api, plane_a_i8_packed)?;
         let (d_u, t1) = HipBuffer::upload_raw(&self.api, w_ulo4_u32)?;
-        let (d_em, t2) = HipBuffer::upload_raw(&self.api, w_emax_pk)?;
+        let (d_em, t2) = HipBuffer::upload_raw(&self.api, plane_a_exp_max_packed)?;
         let (d_toff, t3) = HipBuffer::upload_raw(&self.api, row_tail_offsets)?;
         let (d_tk, t4) = HipBuffer::upload_raw(&self.api, tail_k_indices)?;
         let (d_tm, t5) = HipBuffer::upload_raw(&self.api, tail_sm8_meta)?;
@@ -1781,10 +1781,10 @@ impl HipBackend {
             + d_ek.byte_len()
             + d_eraw.byte_len();
 
-        Ok(HipTcasFullBf16Weights {
-            w_qhi8_u32: d_q,
+        Ok(HipFullBf16Weights {
+            plane_a_i8_packed: d_q,
             w_ulo4_u32: d_u,
-            w_emax_pk: d_em,
+            plane_a_exp_max_packed: d_em,
             row_tail_offsets: d_toff,
             tail_k_indices: d_tk,
             tail_sm8_meta: d_tm,
@@ -1932,9 +1932,9 @@ impl HipBackend {
 
     /// Execute tiled block-exponent 2-of-4 sparse `INT4` Matrix-Core `GEMM` (`v_swmmac` / `v_smfmac`) on GPU.
     ///
-    /// Used by: `<Self as GpuVerifyBackend>::gemm_baost4_verify`.
+    /// Used by: `<Self as GpuVerifyBackend>::gemm_octave_2of4_clz_verify`.
     /// Calls: `HipBuffer::{alloc_raw, upload_raw, download_vec}`, `HipEvent`, and `Self::launch_grid`.
-    pub fn gemm_baost4_f32(
+    pub fn gemm_octave_2of4_clz_f32(
         &self,
         w_gemm: &GpuGemmBuffers,
         x_packed_colmajor: &[u32],
@@ -1998,7 +1998,7 @@ impl HipBackend {
         ev0.record()?;
         self.launch_grid(
             fn_gemm,
-            "lsi4_swmmac_baost4_gemm_f32",
+            "lsi4_swmmac_octave_2of4_clz_gemm_f32",
             (grid_x, grid_y, 1),
             (32, 1, 1),
             &mut params,
@@ -2032,7 +2032,7 @@ impl HipBackend {
 
         let mut p0 = w.w_nvfp4_u32.ptr;
         let mut p1 = w.w_scale_e4m3_pk.ptr;
-        let mut p2 = w.tensor_scale_s2;
+        let mut p2 = w.tensor_scale_secondary;
         let mut p3 = x_dev.ptr;
         let mut p4 = c_dev.ptr;
         let mut p5 = w.m;
@@ -2104,7 +2104,7 @@ impl HipBackend {
         let kernel_ms = self.time_repeated_launches(ws, warmup, iters, || {
             let mut p0 = w.w_nvfp4_u32.ptr;
             let mut p1 = w.w_scale_e4m3_pk.ptr;
-            let mut p2 = w.tensor_scale_s2;
+            let mut p2 = w.tensor_scale_secondary;
             let mut p3 = x_ptr;
             let mut p4 = c_ptr;
             let mut p5 = w.m;
@@ -2161,7 +2161,7 @@ impl HipBackend {
 
         let mut p0 = w.w_nvfp4_u32.ptr;
         let mut p1 = w.w_scale_e4m3_pk.ptr;
-        let mut p2 = w.tensor_scale_s2;
+        let mut p2 = w.tensor_scale_secondary;
         let mut p3 = x_dev.ptr;
         let mut p4 = y_dev.ptr;
         let mut p5 = w.m;
@@ -2212,7 +2212,7 @@ impl HipBackend {
         let kernel_ms = self.time_repeated_launches(ws, warmup, iters, || {
             let mut p0 = w.w_nvfp4_u32.ptr;
             let mut p1 = w.w_scale_e4m3_pk.ptr;
-            let mut p2 = w.tensor_scale_s2;
+            let mut p2 = w.tensor_scale_secondary;
             let mut p3 = x_ptr;
             let mut p4 = y_ptr;
             let mut p5 = w.m;
@@ -2253,21 +2253,21 @@ impl HipBackend {
     ///
     /// Used by: Callers operating directly on pre-allocated `HipBuffer` inputs/outputs.
     /// Calls: `Self::require_fn`, `Self::is_rdna4`, and `Self::launch_grid`.
-    pub fn launch_tcas_plane_a_gemm_f32(
+    pub fn launch_funnel_plane_a_gemm_f32(
         &self,
-        w: &HipTcasPlaneAWeights,
+        w: &HipFunnelPlaneAWeights,
         x_dev: &HipBuffer<u32>,
         c_dev: &mut HipBuffer<f32>,
         n: usize,
         act_scale_exp: i32,
     ) -> Result<(), String> {
-        let fptr = self.require_fn(self.fn_tcas_plane_a_gemm, "lsi4_swmmac_tcas_plane_a_gemm_f32")?;
+        let fptr = self.require_fn(self.fn_funnel_plane_a_gemm, "lsi4_swmmac_funnel_plane_a_gemm_f32")?;
         assert!(n > 0);
         assert!(x_dev.len() >= n * ((w.k as usize) / 4));
         assert!(c_dev.len() >= (w.m as usize) * n);
 
-        let mut p0 = w.w_qhi8_u32.ptr;
-        let mut p1 = w.w_emax_pk.ptr;
+        let mut p0 = w.plane_a_i8_packed.ptr;
+        let mut p1 = w.plane_a_exp_max_packed.ptr;
         let mut p2 = x_dev.ptr;
         let mut p3 = c_dev.ptr;
         let mut p4 = w.m;
@@ -2291,7 +2291,7 @@ impl HipBackend {
             let grid_y = w.m.div_ceil(64);
             self.launch_grid(
                 fptr,
-                "lsi4_swmmac_tcas_plane_a_gemm_f32",
+                "lsi4_swmmac_funnel_plane_a_gemm_f32",
                 (grid_x, grid_y, 1),
                 (128, 1, 1),
                 &mut params,
@@ -2310,7 +2310,7 @@ impl HipBackend {
             let grid_y = w.m.div_ceil(16);
             self.launch_grid(
                 fptr,
-                "lsi4_cdna_mfma_tcas_plane_a_gemm_f32",
+                "lsi4_cdna_mfma_funnel_plane_a_gemm_f32",
                 (grid_x, grid_y, 1),
                 (64, 1, 1),
                 &mut cdna_params,
@@ -2320,13 +2320,13 @@ impl HipBackend {
 
     /// Benchmark `ExactFunnel` Plane-A Matrix-Core `GEMM` on reusable workspace `ws`.
     ///
-    /// Used by: `<Self as GpuVerifyBackend>::bench_tcas_plane_a_gemm_with_ws`.
+    /// Used by: `<Self as GpuVerifyBackend>::bench_funnel_plane_a_gemm_with_ws`.
     /// Calls: `HipWorkspace::{upload_x_u32, ensure_out_f32}`, `Self::time_repeated_launches`, and `HipBuffer::download`.
     #[allow(clippy::too_many_arguments)]
-    pub fn bench_tcas_plane_a_gemm_f32_ws(
+    pub fn bench_funnel_plane_a_gemm_f32_ws(
         &self,
         ws: &mut HipWorkspace,
-        w: &HipTcasPlaneAWeights,
+        w: &HipFunnelPlaneAWeights,
         x_packed_colmajor: &[u32],
         n: usize,
         act_scale_exp: i32,
@@ -2337,7 +2337,7 @@ impl HipBackend {
         let out_elems = (w.m as usize) * n;
         ws.ensure_out_f32(&self.api, out_elems)?;
 
-        let fptr = self.require_fn(self.fn_tcas_plane_a_gemm, "lsi4_swmmac_tcas_plane_a_gemm_f32")?;
+        let fptr = self.require_fn(self.fn_funnel_plane_a_gemm, "lsi4_swmmac_funnel_plane_a_gemm_f32")?;
         let x_ptr = ws.x_u32.as_ref().unwrap().ptr;
         let c_ptr = ws.out_f32.as_ref().unwrap().ptr;
         let grid_x = n.div_ceil(16) as u32;
@@ -2345,8 +2345,8 @@ impl HipBackend {
         let grid_y = if is_rdna4 { w.m.div_ceil(64) } else { w.m.div_ceil(16) };
 
         let kernel_ms = self.time_repeated_launches(ws, warmup, iters, || {
-            let mut p0 = w.w_qhi8_u32.ptr;
-            let mut p1 = w.w_emax_pk.ptr;
+            let mut p0 = w.plane_a_i8_packed.ptr;
+            let mut p1 = w.plane_a_exp_max_packed.ptr;
             let mut p2 = x_ptr;
             let mut p3 = c_ptr;
             if is_rdna4 {
@@ -2366,7 +2366,7 @@ impl HipBackend {
                 ];
                 self.launch_grid(
                     fptr,
-                    "lsi4_swmmac_tcas_plane_a_gemm_f32",
+                    "lsi4_swmmac_funnel_plane_a_gemm_f32",
                     (grid_x, grid_y, 1),
                     (128, 1, 1),
                     &mut params,
@@ -2384,7 +2384,7 @@ impl HipBackend {
                 ];
                 self.launch_grid(
                     fptr,
-                    "lsi4_cdna_mfma_tcas_plane_a_gemm_f32",
+                    "lsi4_cdna_mfma_funnel_plane_a_gemm_f32",
                     (grid_x, grid_y, 1),
                     (64, 1, 1),
                     &mut params,
@@ -2410,25 +2410,25 @@ impl HipBackend {
     ///
     /// Used by: Callers operating directly on pre-allocated `HipBuffer` inputs/outputs.
     /// Calls: `Self::require_fn` and `Self::launch_grid`.
-    pub fn launch_tcas_full_bf16_gemm_f32(
+    pub fn launch_full_bf16_gemm_f32(
         &self,
-        w: &HipTcasFullBf16Weights,
+        w: &HipFullBf16Weights,
         x_dev: &HipBuffer<u32>,
         c_dev: &mut HipBuffer<f32>,
         n: usize,
         act_scale_exp: i32,
     ) -> Result<(), String> {
         let fptr = self.require_fn(
-            self.fn_tcas_full_bf16_gemm,
-            "lsi4_swmmac_tcas_full_bf16_gemm_f32",
+            self.fn_full_bf16_gemm,
+            "lsi4_swmmac_full_bf16_gemm_f32",
         )?;
         assert!(n > 0);
         assert!(x_dev.len() >= n * ((w.k as usize) / 4));
         assert!(c_dev.len() >= (w.m as usize) * n);
 
-        let mut p0 = w.w_qhi8_u32.ptr;
+        let mut p0 = w.plane_a_i8_packed.ptr;
         let mut p1 = w.w_ulo4_u32.ptr;
-        let mut p2 = w.w_emax_pk.ptr;
+        let mut p2 = w.plane_a_exp_max_packed.ptr;
         let mut p3 = x_dev.ptr;
         let mut p4 = w.row_tail_offsets.ptr;
         let mut p5 = w.tail_k_indices.ptr;
@@ -2464,7 +2464,7 @@ impl HipBackend {
         let grid_y = w.m.div_ceil(64);
         self.launch_grid(
             fptr,
-            "lsi4_swmmac_tcas_full_bf16_gemm_f32",
+            "lsi4_swmmac_full_bf16_gemm_f32",
             (grid_x, grid_y, 1),
             (128, 1, 1),
             &mut params,
@@ -2473,13 +2473,13 @@ impl HipBackend {
 
     /// Benchmark full-cascade lossless `BF16` Matrix-Core `GEMM` on reusable workspace `ws`.
     ///
-    /// Used by: `<Self as GpuVerifyBackend>::bench_tcas_full_bf16_gemm_with_ws`.
+    /// Used by: `<Self as GpuVerifyBackend>::bench_full_bf16_gemm_with_ws`.
     /// Calls: `HipWorkspace::{upload_x_u32, ensure_out_f32}`, `Self::time_repeated_launches`, and `HipBuffer::download`.
     #[allow(clippy::too_many_arguments)]
-    pub fn bench_tcas_full_bf16_gemm_f32_ws(
+    pub fn bench_full_bf16_gemm_f32_ws(
         &self,
         ws: &mut HipWorkspace,
-        w: &HipTcasFullBf16Weights,
+        w: &HipFullBf16Weights,
         x_packed_colmajor: &[u32],
         n: usize,
         act_scale_exp: i32,
@@ -2491,8 +2491,8 @@ impl HipBackend {
         ws.ensure_out_f32(&self.api, out_elems)?;
 
         let fptr = self.require_fn(
-            self.fn_tcas_full_bf16_gemm,
-            "lsi4_swmmac_tcas_full_bf16_gemm_f32",
+            self.fn_full_bf16_gemm,
+            "lsi4_swmmac_full_bf16_gemm_f32",
         )?;
         let x_ptr = ws.x_u32.as_ref().unwrap().ptr;
         let c_ptr = ws.out_f32.as_ref().unwrap().ptr;
@@ -2500,9 +2500,9 @@ impl HipBackend {
         let grid_y = w.m.div_ceil(64);
 
         let kernel_ms = self.time_repeated_launches(ws, warmup, iters, || {
-            let mut p0 = w.w_qhi8_u32.ptr;
+            let mut p0 = w.plane_a_i8_packed.ptr;
             let mut p1 = w.w_ulo4_u32.ptr;
-            let mut p2 = w.w_emax_pk.ptr;
+            let mut p2 = w.plane_a_exp_max_packed.ptr;
             let mut p3 = x_ptr;
             let mut p4 = w.row_tail_offsets.ptr;
             let mut p5 = w.tail_k_indices.ptr;
@@ -2534,7 +2534,7 @@ impl HipBackend {
             ];
             self.launch_grid(
                 fptr,
-                "lsi4_swmmac_tcas_full_bf16_gemm_f32",
+                "lsi4_swmmac_full_bf16_gemm_f32",
                 (grid_x, grid_y, 1),
                 (128, 1, 1),
                 &mut params,
@@ -2559,18 +2559,18 @@ impl HipBackend {
     ///
     /// Used by: Callers operating directly on pre-allocated `HipBuffer` inputs/outputs.
     /// Calls: `Self::require_fn` and `Self::launch_grid`.
-    pub fn launch_tcas_funnel_gemv_f32(
+    pub fn launch_funnel_gemv_f32(
         &self,
-        w: &HipTcasPlaneAWeights,
+        w: &HipFunnelPlaneAWeights,
         x_dev: &HipBuffer<f32>,
         y_dev: &mut HipBuffer<f32>,
     ) -> Result<(), String> {
-        let fptr = self.require_fn(self.fn_tcas_funnel_gemv, "lsi4_tcas_funnel_gemv_f32")?;
+        let fptr = self.require_fn(self.fn_funnel_gemv, "lsi4_funnel_gemv_f32")?;
         assert!(x_dev.len() >= w.k as usize);
         assert!(y_dev.len() >= w.m as usize);
 
-        let mut p0 = w.w_qhi8_u32.ptr;
-        let mut p1 = w.w_emax_pk.ptr;
+        let mut p0 = w.plane_a_i8_packed.ptr;
+        let mut p1 = w.plane_a_exp_max_packed.ptr;
         let mut p2 = x_dev.ptr;
         let mut p3 = y_dev.ptr;
         let mut p4 = w.m;
@@ -2588,7 +2588,7 @@ impl HipBackend {
         let grid_x = w.m.div_ceil(8);
         self.launch_grid(
             fptr,
-            "lsi4_tcas_funnel_gemv_f32",
+            "lsi4_funnel_gemv_f32",
             (grid_x, 1, 1),
             (256, 1, 1),
             &mut params,
@@ -2597,12 +2597,12 @@ impl HipBackend {
 
     /// Benchmark `ExactFunnel` Plane-A single-token decode `GEMV` on reusable workspace `ws`.
     ///
-    /// Used by: `<Self as GpuVerifyBackend>::bench_tcas_funnel_gemv_with_ws`.
+    /// Used by: `<Self as GpuVerifyBackend>::bench_funnel_gemv_with_ws`.
     /// Calls: `HipWorkspace::{upload_x_f32, ensure_out_f32}`, `Self::time_repeated_launches`, and `HipBuffer::download`.
-    pub fn bench_tcas_funnel_gemv_f32_ws(
+    pub fn bench_funnel_gemv_f32_ws(
         &self,
         ws: &mut HipWorkspace,
-        w: &HipTcasPlaneAWeights,
+        w: &HipFunnelPlaneAWeights,
         x_f32: &[f32],
         warmup: usize,
         iters: usize,
@@ -2612,14 +2612,14 @@ impl HipBackend {
         let out_elems = w.m as usize;
         ws.ensure_out_f32(&self.api, out_elems)?;
 
-        let fptr = self.require_fn(self.fn_tcas_funnel_gemv, "lsi4_tcas_funnel_gemv_f32")?;
+        let fptr = self.require_fn(self.fn_funnel_gemv, "lsi4_funnel_gemv_f32")?;
         let x_ptr = ws.x_f32.as_ref().unwrap().ptr;
         let y_ptr = ws.out_f32.as_ref().unwrap().ptr;
         let grid_x = w.m.div_ceil(8);
 
         let kernel_ms = self.time_repeated_launches(ws, warmup, iters, || {
-            let mut p0 = w.w_qhi8_u32.ptr;
-            let mut p1 = w.w_emax_pk.ptr;
+            let mut p0 = w.plane_a_i8_packed.ptr;
+            let mut p1 = w.plane_a_exp_max_packed.ptr;
             let mut p2 = x_ptr;
             let mut p3 = y_ptr;
             let mut p4 = w.m;
@@ -2634,7 +2634,7 @@ impl HipBackend {
             ];
             self.launch_grid(
                 fptr,
-                "lsi4_tcas_funnel_gemv_f32",
+                "lsi4_funnel_gemv_f32",
                 (grid_x, 1, 1),
                 (256, 1, 1),
                 &mut params,
@@ -2931,7 +2931,7 @@ impl HipBackend {
         g_idx_ptr: *const c_void,
         block_tiers_ptr: *const c_void,
         out_f32_ptr: *mut c_void,
-        tensor_scale_s2: f32,
+        tensor_scale_secondary: f32,
         row_offset: u32,
         rows: u32,
         m_total: u32,
@@ -2952,7 +2952,7 @@ impl HipBackend {
         let mut p3 = g_idx_ptr as *mut c_void;
         let mut p4 = block_tiers_ptr as *mut c_void;
         let mut p5 = out_f32_ptr;
-        let mut p6 = tensor_scale_s2;
+        let mut p6 = tensor_scale_secondary;
         let mut p7 = row_offset;
         let mut p8 = rows;
         let mut p9 = m_total;
@@ -3002,7 +3002,7 @@ impl HipBackend {
         aux0_ptr: *const c_void,
         block_tiers_ptr: *const c_void,
         out_f32_ptr: *mut c_void,
-        tensor_scale_s2: f32,
+        tensor_scale_secondary: f32,
         row_offset: u32,
         rows: u32,
         cols: u32,
@@ -3020,7 +3020,7 @@ impl HipBackend {
         let mut p2 = aux0_ptr as *mut c_void;
         let mut p3 = block_tiers_ptr as *mut c_void;
         let mut p4 = out_f32_ptr;
-        let mut p5 = tensor_scale_s2;
+        let mut p5 = tensor_scale_secondary;
         let mut p6 = row_offset;
         let mut p7 = rows;
         let mut p8 = cols;
@@ -3196,7 +3196,7 @@ impl HipBackend {
         block_tiers_ptr: *const c_void,
         x_ptr: *const c_void,
         c_out_ptr: *mut c_void,
-        tensor_scale_s2: f32,
+        tensor_scale_secondary: f32,
         m: u32,
         n: u32,
         k: u32,
@@ -3245,7 +3245,7 @@ impl HipBackend {
                         ab_type,
                         HIP_R_32F,
                         HIP_R_32F,
-                        tensor_scale_s2,
+                        tensor_scale_secondary,
                         256 * 1024 * 1024,
                         stream,
                     )?
@@ -3274,7 +3274,7 @@ impl HipBackend {
                     ptr::null(),
                     block_tiers_ptr,
                     w_f32_dev,
-                    tensor_scale_s2,
+                    tensor_scale_secondary,
                     r0,
                     cm,
                     m,
@@ -3300,7 +3300,7 @@ impl HipBackend {
         block_tiers_ptr: *const c_void,
         x_ptr: *const c_void,
         c_out_ptr: *mut c_void,
-        tensor_scale_s2: f32,
+        tensor_scale_secondary: f32,
         m: u32,
         n: u32,
         k: u32,
@@ -3314,7 +3314,7 @@ impl HipBackend {
             block_tiers_ptr,
             x_ptr,
             c_out_ptr,
-            tensor_scale_s2,
+            tensor_scale_secondary,
             x_dtype,
             active_tier,
             acc_mode,
@@ -3342,7 +3342,7 @@ impl HipBackend {
         block_tiers_ptr: *const c_void,
         x_ptr: *const c_void,
         c_out_ptr: *mut c_void,
-        tensor_scale_s2: f32,
+        tensor_scale_secondary: f32,
         m: u32,
         n: u32,
         k: u32,
@@ -3382,7 +3382,7 @@ impl HipBackend {
                     g_idx_ptr,
                     block_tiers_ptr,
                     w_f32_dev,
-                    tensor_scale_s2,
+                    tensor_scale_secondary,
                     r0,
                     cm,
                     m,
@@ -3411,7 +3411,7 @@ impl HipBackend {
         block_tiers_ptr: *const c_void,
         x_ptr: *const c_void,
         c_out_ptr: *mut c_void,
-        tensor_scale_s2: f32,
+        tensor_scale_secondary: f32,
         m: u32,
         n: u32,
         k: u32,
@@ -3442,7 +3442,7 @@ impl HipBackend {
                     w_lo_ptr,
                     block_tiers_ptr,
                     w_f32_dev,
-                    tensor_scale_s2,
+                    tensor_scale_secondary,
                     r0,
                     cm,
                     k,
@@ -3460,7 +3460,7 @@ impl HipBackend {
     /// Used by: `crate::runtime::linear_executor`.
     /// Calls: `Self::rdna4_dequant_and_hipblaslt_f32` and `Self::launch_rdna4_dequant_tier_to_f32`.
     #[allow(clippy::too_many_arguments)]
-    pub fn launch_any_t1_sparse_int4_gemm_f32(
+    pub fn launch_any_sparse2of4_int4_gemm_f32(
         &self,
         w_modes_sels_ptr: *const c_void,
         w_nibbles_ptr: *const c_void,
@@ -3468,7 +3468,7 @@ impl HipBackend {
         block_tiers_ptr: *const c_void,
         x_ptr: *const c_void,
         c_out_ptr: *mut c_void,
-        tensor_scale_s2: f32,
+        tensor_scale_secondary: f32,
         m: u32,
         n: u32,
         k: u32,
@@ -3498,7 +3498,7 @@ impl HipBackend {
                     w_nibbles_ptr,
                     block_tiers_ptr,
                     w_f32_dev,
-                    tensor_scale_s2,
+                    tensor_scale_secondary,
                     r0,
                     cm,
                     k,
@@ -3819,7 +3819,7 @@ impl HipBackend {
         )
     }
 
-    /// Launch multi-plane compressed `CODEC_TCAS_V3` `GEMM` (or Plane-B survivor-subset evaluation) on `stream`.
+    /// Launch multi-plane compressed `CODEC_BITLOCK_V3` `GEMM` (or Plane-B survivor-subset evaluation) on `stream`.
     ///
     /// Used by: `crate::runtime`.
     /// Calls: `Self::require_fn`, `Self::is_rdna4`, and `Self::launch_grid_on_stream`.
@@ -3832,7 +3832,7 @@ impl HipBackend {
         n_surv_per_col_ptr: *const c_void,
         x_ptr: *const c_void,
         c_out_ptr: *mut c_void,
-        tensor_scale_s2: f32,
+        tensor_scale_secondary: f32,
         m: u32,
         n: u32,
         k: u32,
@@ -3856,7 +3856,7 @@ impl HipBackend {
         let mut p3 = n_surv_per_col_ptr as *mut c_void;
         let mut p4 = x_ptr as *mut c_void;
         let mut p5 = c_out_ptr;
-        let mut p6 = tensor_scale_s2;
+        let mut p6 = tensor_scale_secondary;
         let mut p7 = m;
         let mut p8 = n;
         let mut p9 = k;
@@ -3903,7 +3903,7 @@ impl HipBackend {
         src_ptr: *const c_void,
         plan_desc_ptr: *const c_void,
         out_scratch_ptr: *mut c_void,
-        tensor_scale_s2: f32,
+        tensor_scale_secondary: f32,
         m_total: u32,
         row_start: u32,
         row_count: u32,
@@ -3922,7 +3922,7 @@ impl HipBackend {
         let mut p0 = src_ptr as *mut c_void;
         let mut p1 = plan_desc_ptr as *mut c_void;
         let mut p2 = out_scratch_ptr;
-        let mut p3 = tensor_scale_s2;
+        let mut p3 = tensor_scale_secondary;
         let mut p4 = m_total;
         let mut p5 = row_start;
         let mut p6 = row_count;
@@ -3972,13 +3972,13 @@ impl HipBackend {
     pub const RDNA4_ACT_IU4_N2_OFF: usize = 72;
     pub const RDNA4_ACT_IU4_N1_OFF: usize = 80;
     pub const RDNA4_ACT_IU4_N0_OFF: usize = 88;
-    pub const RDNA4_ACT_SX24_WORD: usize = 96;
-    pub const RDNA4_ACT_SX16_WORD: usize = 97;
-    pub const RDNA4_ACT_MX_BITS_WORD: usize = 98;
+    pub const RDNA4_ACT_SCALE_X24_WORD: usize = 96;
+    pub const RDNA4_ACT_SCALE_X16_WORD: usize = 97;
+    pub const RDNA4_ACT_MAX_ABS_BITS_WORD: usize = 98;
     pub const RDNA4_ACT_FLAGS_WORD: usize = 99;
     pub const RDNA4_ACT_SUM16_OFF: usize = 100;
-    pub const RDNA4_ACT_G_SX24_OFF: usize = 104;
-    pub const RDNA4_ACT_G_SX16_OFF: usize = 108;
+    pub const RDNA4_ACT_GROUP_SCALE_X24_OFF: usize = 104;
+    pub const RDNA4_ACT_GROUP_SCALE_X16_OFF: usize = 108;
 
     /// Launch online integer activation tile slicing + optional `H_64`/`K_16` transform (`h64_quant_act_tiles`)
     /// on `stream` and increment `telemetry_h64_act_quant_launches`.
@@ -4051,7 +4051,7 @@ impl HipBackend {
     }
 
     /// Launch hardware 32-bit integer Matrix-Core (`WMMA`/`SWMMAC` on RDNA 4, `MFMA`/`SMFMAC` on CDNA)
-    /// `GEMM` across swizzled `CODEC_TCAS_V3` or raw companion tiles (`MC_CALL_FLAG_RAW_MODE`) on `stream`.
+    /// `GEMM` across swizzled `CODEC_BITLOCK_V3` or raw companion tiles (`MC_CALL_FLAG_RAW_MODE`) on `stream`.
     /// Encode `(s2, post_scale)` into a normalized 32-bit integer significand `ps_sig32` (`[2^31, 2^32)`)
     /// and packed `(exp2_i16, flags_u16)` word (`val = (-1)^neg * ps_sig32 * 2^(exp2_i16 - 32)`).
     ///
@@ -4099,7 +4099,7 @@ impl HipBackend {
         x_h64_f32_ptr: *const c_void,
         bias_ptr: *const c_void,
         out_ptr: *mut c_void,
-        tensor_scale_s2: f32,
+        tensor_scale_secondary: f32,
         post_scale_f32: f32,
         m: u32,
         n: u32,
@@ -4117,7 +4117,7 @@ impl HipBackend {
             x_h64_f32_ptr,
             bias_ptr,
             out_ptr,
-            tensor_scale_s2,
+            tensor_scale_secondary,
             post_scale_f32,
             m,
             n,
@@ -4149,7 +4149,7 @@ impl HipBackend {
         x_h64_f32_ptr: *const c_void,
         bias_ptr: *const c_void,
         out_ptr: *mut c_void,
-        tensor_scale_s2: f32,
+        tensor_scale_secondary: f32,
         post_scale_f32: f32,
         m: u32,
         n: u32,
@@ -4192,7 +4192,7 @@ impl HipBackend {
             Self::offset_strided_out_ptr(out_ptr, eff_out_dt, row_offset, is_part_buf);
         let dt_with_odd = (dtypes_packed & 0x00FF_FFFF) | (out_odd << 24);
         let eff_post = if write_rowmajor_typed { post_scale_f32 } else { 1.0 };
-        let (ps_sig32, ps_ef) = Self::encode_runtime_int_post_scale_sig32(tensor_scale_s2, eff_post);
+        let (ps_sig32, ps_ef) = Self::encode_runtime_int_post_scale_sig32(tensor_scale_secondary, eff_post);
         let slot_bytes = if (clean_call_flags & MC_CALL_SPLITK_U128) != 0 {
             32usize
         } else {
@@ -4273,7 +4273,7 @@ impl HipBackend {
         } else {
             MC_CALL_FAM_DIRECT
                 | MC_CALL_FAM_SPARSE
-                | MC_CALL_FAM_SPI8
+                | MC_CALL_FAM_SPARSE_INT8
                 | MC_CALL_FAM_DYADIC
                 | MC_CALL_FAM_DIRECT_FP32
                 | MC_CALL_FAM_DYADIC_FP32
@@ -4295,7 +4295,7 @@ impl HipBackend {
                 "lsi4_v3_sparse_mc_prefill_f32",
             ),
             (
-                MC_CALL_FAM_SPI8,
+                MC_CALL_FAM_SPARSE_INT8,
                 self.fn_v3_spi8_mc_dec,
                 self.fn_v3_spi8_mc_pre,
                 "lsi4_v3_spi8_mc_dec_f32",
@@ -4392,7 +4392,7 @@ impl HipBackend {
         x_nat_raw_ptr: *const c_void,
         bias_ptr: *const c_void,
         out_ptr: *mut c_void,
-        tensor_scale_s2: f32,
+        tensor_scale_secondary: f32,
         post_scale_f32: f32,
         m: u32,
         n: u32,
@@ -4427,7 +4427,7 @@ impl HipBackend {
         let dt_with_odd = (dtypes_packed & 0x00FF_FFFF) | (out_odd << 24);
         let eff_post = if write_rowmajor_typed { post_scale_f32 } else { 1.0 };
         let (ps_sig32, ps_ef) =
-            Self::encode_runtime_int_post_scale_sig32(tensor_scale_s2, eff_post);
+            Self::encode_runtime_int_post_scale_sig32(tensor_scale_secondary, eff_post);
         let (opt_fn, label) = match (fast_dtype_idx, is_decode) {
             (0, true) => (self.fn_rdna4_dyadic_bf16_mc_gemm, "lsi4_rdna4_dyadic_bf16_mc_gemm_f32"),
             (0, false) => (self.fn_rdna4_dyadic_bf16_mc_pre, "lsi4_rdna4_dyadic_bf16_mc_prefill_f32"),
@@ -4498,7 +4498,7 @@ impl HipBackend {
         x_nat_raw_ptr: *const c_void,
         bias_ptr: *const c_void,
         out_ptr: *mut c_void,
-        tensor_scale_s2: f32,
+        tensor_scale_secondary: f32,
         post_scale_f32: f32,
         m: u32,
         n: u32,
@@ -4551,7 +4551,7 @@ impl HipBackend {
         let (adj_out_base, out_odd) = Self::offset_strided_out_ptr(out_ptr, out_dtype, row_offset, false);
         let dt_with_odd = (dtypes_packed & 0x00FF_FFFF) | (out_odd << 24);
         let (ps_sig32, ps_ef) =
-            Self::encode_runtime_int_post_scale_sig32(tensor_scale_s2, post_scale_f32);
+            Self::encode_runtime_int_post_scale_sig32(tensor_scale_secondary, post_scale_f32);
 
         self.telemetry_matrix_core_launches
             .fetch_add(1, Ordering::Relaxed);
@@ -4704,7 +4704,7 @@ impl HipBackend {
         x_h64_f32_ptr: *const c_void,
         bias_ptr: *const c_void,
         out_ptr: *mut c_void,
-        tensor_scale_s2: f32,
+        tensor_scale_secondary: f32,
         post_scale_f32: f32,
         m: u32,
         n: u32,
@@ -4738,7 +4738,7 @@ impl HipBackend {
         let (adj_out, out_odd) = Self::offset_strided_out_ptr(out_ptr, out_dtype, row_offset, false);
         let dt_with_odd = (dtypes_packed & 0x00FF_FFFF) | (out_odd << 24);
         let (ps_sig32, ps_ef) =
-            Self::encode_runtime_int_post_scale_sig32(tensor_scale_s2, post_scale_f32);
+            Self::encode_runtime_int_post_scale_sig32(tensor_scale_secondary, post_scale_f32);
         let work_items = if out_dtype == u32::from(LSI4_DTYPE_F32) {
             total_elems
         } else {
@@ -4789,7 +4789,7 @@ impl HipBackend {
     #[allow(clippy::too_many_arguments)]
     pub fn launch_rdna4_funnel_plane_a_mc(
         &self,
-        plane_a_subfmt7_only: bool,
+        plane_a_dense_int8_only: bool,
         planes_ptr: *const c_void,
         plan_desc_ptr: *const c_void,
         act_nat_tiles_ptr: *const c_void,
@@ -4797,7 +4797,7 @@ impl HipBackend {
         bias_ptr: *const c_void,
         scores_colmajor_ptr: *mut f32,
         y_out_ptr: *mut c_void,
-        tensor_scale_s2: f32,
+        tensor_scale_secondary: f32,
         post_scale_f32: f32,
         m: u32,
         n: u32,
@@ -4810,8 +4810,8 @@ impl HipBackend {
         if m == 0 || n == 0 || k == 0 {
             return Ok(());
         }
-        let (opt_fn, label) = if plane_a_subfmt7_only {
-            (self.fn_rdna4_funnel_subfmt7_pa_mc, "lsi4_rdna4_funnel_subfmt7_pa_mc_f32")
+        let (opt_fn, label) = if plane_a_dense_int8_only {
+            (self.fn_rdna4_funnel_int8_pa_mc, "lsi4_rdna4_funnel_int8_plane_a_mc_f32")
         } else {
             (self.fn_rdna4_funnel_plane_a_mc, "lsi4_rdna4_funnel_plane_a_mc_f32")
         };
@@ -4819,8 +4819,8 @@ impl HipBackend {
         self.telemetry_matrix_core_launches
             .fetch_add(1, Ordering::Relaxed);
         let ps_sign_f32 = if post_scale_f32.is_sign_negative() { -1.0f32 } else { 1.0f32 };
-        let (s2_sig32, s2_ef) = Self::encode_runtime_int_post_scale_sig32(tensor_scale_s2, ps_sign_f32);
-        let (tot_sig32, tot_ef) = Self::encode_runtime_int_post_scale_sig32(tensor_scale_s2, post_scale_f32);
+        let (s2_sig32, s2_ef) = Self::encode_runtime_int_post_scale_sig32(tensor_scale_secondary, ps_sign_f32);
+        let (tot_sig32, tot_ef) = Self::encode_runtime_int_post_scale_sig32(tensor_scale_secondary, post_scale_f32);
         let bias_dtype = (dtypes_packed >> 24) & 0xFF;
         let bias_inv_ps_bits = if bias_ptr.is_null()
             || bias_dtype == 0
@@ -4870,7 +4870,7 @@ impl HipBackend {
             &mut p17 as *mut _ as *mut c_void,
         ];
         let funnel_block_x = if self.is_rdna4() {
-            if plane_a_subfmt7_only { 256u32 } else { 32u32 }
+            if plane_a_dense_int8_only { 256u32 } else { 32u32 }
         } else {
             64u32
         };
@@ -4884,14 +4884,14 @@ impl HipBackend {
         )
     }
 
-    /// Launch RDNA 4 fused `N=1` `ExactFunnel` Pass-1 (`lsi4_rdna4_funnel_subfmt7_pa_n1_mc_f32`),
+    /// Launch RDNA 4 fused `N=1` `ExactFunnel` Pass-1 (`lsi4_rdna4_funnel_int8_plane_a_n1_mc_f32`),
     /// slicing raw activation `x_raw_ptr` inline in `LDS` (`0` `h64_quant_act_tiles` launch) while evaluating
     /// `subfmt 7` `Plane-A` `8`-wave `v_wmma_i32_16x16x16_iu8`.
     ///
     /// Used by: `Lsi4Runtime::{exec_prebound_funnel_chunks_on_hip, try_exec_v3_funnel_hip}`.
     /// Calls: `Self::require_fn`, `Self::encode_runtime_int_post_scale_sig32`, and `Self::launch_grid_on_stream`.
     #[allow(clippy::too_many_arguments)]
-    pub fn launch_rdna4_funnel_subfmt7_pa_n1_mc(
+    pub fn launch_rdna4_funnel_int8_pa_n1_mc(
         &self,
         planes_ptr: *const c_void,
         plan_desc_ptr: *const c_void,
@@ -4899,7 +4899,7 @@ impl HipBackend {
         bias_ptr: *const c_void,
         scores_colmajor_ptr: *mut f32,
         y_out_ptr: *mut c_void,
-        tensor_scale_s2: f32,
+        tensor_scale_secondary: f32,
         post_scale_f32: f32,
         m: u32,
         k: u32,
@@ -4911,8 +4911,8 @@ impl HipBackend {
         if m == 0 || k == 0 {
             return Ok(());
         }
-        let label = "lsi4_rdna4_funnel_subfmt7_pa_n1_mc_f32";
-        let fptr = self.require_fn(self.fn_rdna4_funnel_subfmt7_pa_n1_mc, label)?;
+        let label = "lsi4_rdna4_funnel_int8_plane_a_n1_mc_f32";
+        let fptr = self.require_fn(self.fn_rdna4_funnel_int8_pa_n1_mc, label)?;
         self.telemetry_matrix_core_launches
             .fetch_add(1, Ordering::Relaxed);
         let ps_sign_f32 = if post_scale_f32.is_sign_negative() {
@@ -4921,9 +4921,9 @@ impl HipBackend {
             1.0f32
         };
         let (s2_sig32, s2_ef) =
-            Self::encode_runtime_int_post_scale_sig32(tensor_scale_s2, ps_sign_f32);
+            Self::encode_runtime_int_post_scale_sig32(tensor_scale_secondary, ps_sign_f32);
         let (tot_sig32, tot_ef) =
-            Self::encode_runtime_int_post_scale_sig32(tensor_scale_s2, post_scale_f32);
+            Self::encode_runtime_int_post_scale_sig32(tensor_scale_secondary, post_scale_f32);
         let bias_dtype = (dtypes_packed >> 24) & 0xFF;
         let bias_inv_ps_bits = if bias_ptr.is_null()
             || bias_dtype == 0
@@ -5143,8 +5143,8 @@ impl HipBackend {
         )
     }
 
-    /// Launch RDNA 4 `N = 1` `K`-parallel `LPB7` `ExactFunnel` Pass-3 (`lsi4_rdna4_funnel_subfmt7_p3_n1_mc`
-    /// or `lsi4_rdna4_funnel_subfmt7_p3_n1_fp32_mc`), replaying Plane-B residual bits from raw
+    /// Launch RDNA 4 `N = 1` `K`-parallel `LPB7` `ExactFunnel` Pass-3 (`lsi4_rdna4_funnel_int8_pass3_n1_mc`
+    /// or `lsi4_rdna4_funnel_int8_pass3_n1_fp32_mc`), replaying Plane-B residual bits from raw
     /// activation `x_raw_ptr` with `<= 64` VGPRs and `<= 2,560 B` LDS across persistent survivor-row
     /// workgroups `(1, grid_y, 1)` directly into `y_out_ptr`.
     ///
@@ -5152,7 +5152,7 @@ impl HipBackend {
     /// Calls: `Self::require_fn`, `Self::encode_runtime_int_post_scale_sig32`, and
     /// `Self::launch_grid_on_stream`.
     #[allow(clippy::too_many_arguments)]
-    pub fn launch_rdna4_funnel_subfmt7_p3_n1_mc(
+    pub fn launch_rdna4_funnel_int8_p3_n1_mc(
         &self,
         use_fp32_u128: bool,
         planes_ptr: *const c_void,
@@ -5162,7 +5162,7 @@ impl HipBackend {
         x_raw_ptr: *const c_void,
         bias_ptr: *const c_void,
         y_out_ptr: *mut c_void,
-        tensor_scale_s2: f32,
+        tensor_scale_secondary: f32,
         post_scale_f32: f32,
         m: u32,
         k: u32,
@@ -5178,20 +5178,20 @@ impl HipBackend {
         }
         let (opt_fn, label) = if use_fp32_u128 {
             (
-                self.fn_rdna4_funnel_subfmt7_p3_n1_fp32_mc,
-                "lsi4_rdna4_funnel_subfmt7_p3_n1_fp32_mc",
+                self.fn_rdna4_funnel_int8_p3_n1_fp32_mc,
+                "lsi4_rdna4_funnel_int8_pass3_n1_fp32_mc",
             )
         } else {
             (
-                self.fn_rdna4_funnel_subfmt7_p3_n1_mc,
-                "lsi4_rdna4_funnel_subfmt7_p3_n1_mc",
+                self.fn_rdna4_funnel_int8_p3_n1_mc,
+                "lsi4_rdna4_funnel_int8_pass3_n1_mc",
             )
         };
         let fptr = self.require_fn(opt_fn, label)?;
         self.telemetry_matrix_core_launches
             .fetch_add(1, Ordering::Relaxed);
         let (tot_sig32, tot_ef) =
-            Self::encode_runtime_int_post_scale_sig32(tensor_scale_s2, post_scale_f32);
+            Self::encode_runtime_int_post_scale_sig32(tensor_scale_secondary, post_scale_f32);
         let grid_y = if !surv_indices_ptr.is_null() && max_surv_cap > 0 {
             max_surv_cap.min(FUNNEL_PASS3_N1_MAX_GRID_Y)
         } else {
@@ -5241,7 +5241,7 @@ impl HipBackend {
     }
 
     /// Launch RDNA 4 / CDNA Matrix-Core `ExactFunnel` Pass-3 packed 16-row survivor replay or dense
-    /// two-plane / `ENC_BAOST4_CLZ_KB1` / `subfmt 7` evaluation directly into strided `y_out`.
+    /// two-plane / `ENC_BIT_ALIGNED_OCTAVE_2OF4_CLZ` / `subfmt 7` evaluation directly into strided `y_out`.
     ///
     /// Used by: `Lsi4Runtime::{exec_prebound_funnel_chunks_on_hip, try_exec_v3_hip}`.
     /// Calls: `Self::require_fn`, `Self::encode_runtime_int_post_scale_sig32`, `Self::is_rdna4`,
@@ -5249,7 +5249,7 @@ impl HipBackend {
     #[allow(clippy::too_many_arguments)]
     pub fn launch_rdna4_funnel_pass3_mc(
         &self,
-        use_subfmt7_fam: bool,
+        use_dense_int8_fam: bool,
         use_fp32_u128: bool,
         planes_ptr: *const c_void,
         plan_desc_ptr: *const c_void,
@@ -5259,7 +5259,7 @@ impl HipBackend {
         act_h64_tiles_ptr: *const c_void,
         bias_ptr: *const c_void,
         y_out_ptr: *mut c_void,
-        tensor_scale_s2: f32,
+        tensor_scale_secondary: f32,
         post_scale_f32: f32,
         m: u32,
         n: u32,
@@ -5274,32 +5274,32 @@ impl HipBackend {
         if m == 0 || n == 0 || k == 0 || max_rows_y == 0 {
             return Ok(());
         }
-        let (opt_fn, label) = match (use_subfmt7_fam, use_fp32_u128) {
+        let (opt_fn, label) = match (use_dense_int8_fam, use_fp32_u128) {
             (false, false) => (self.fn_rdna4_funnel_pass3_mc, "lsi4_rdna4_funnel_pass3_mc"),
             (false, true) => (
                 self.fn_rdna4_funnel_pass3_fp32_mc,
                 "lsi4_rdna4_funnel_pass3_fp32_mc",
             ),
             (true, false) => (
-                self.fn_rdna4_funnel_subfmt7_p3_mc,
-                "lsi4_rdna4_funnel_subfmt7_p3_mc",
+                self.fn_rdna4_funnel_int8_p3_mc,
+                "lsi4_rdna4_funnel_int8_pass3_mc",
             ),
             (true, true) => (
-                self.fn_rdna4_funnel_subfmt7_p3_fp32_mc,
-                "lsi4_rdna4_funnel_subfmt7_p3_fp32_mc",
+                self.fn_rdna4_funnel_int8_p3_fp32_mc,
+                "lsi4_rdna4_funnel_int8_pass3_fp32_mc",
             ),
         };
         let fptr = self.require_fn(opt_fn, label)?;
         self.telemetry_matrix_core_launches
             .fetch_add(1, Ordering::Relaxed);
         let (tot_sig32, tot_ef) =
-            Self::encode_runtime_int_post_scale_sig32(tensor_scale_s2, post_scale_f32);
+            Self::encode_runtime_int_post_scale_sig32(tensor_scale_secondary, post_scale_f32);
         let raw_grid_x = if surv_indices_ptr.is_null() {
             n.div_ceil(16)
         } else {
             n
         };
-        let (grid_x, grid_y) = if self.is_rdna4() && use_subfmt7_fam {
+        let (grid_x, grid_y) = if self.is_rdna4() && use_dense_int8_fam {
             let gx = raw_grid_x.min(128).max(1);
             let gy_cap = (128 / gx).max(1);
             (gx, max_rows_y.div_ceil(16).min(gy_cap).max(1))
@@ -5343,7 +5343,7 @@ impl HipBackend {
             &mut p16 as *mut _ as *mut c_void,
         ];
         let funnel_block_x = if self.is_rdna4() {
-            if use_subfmt7_fam { 256u32 } else { 32u32 }
+            if use_dense_int8_fam { 256u32 } else { 32u32 }
         } else {
             64u32
         };
@@ -5421,7 +5421,7 @@ impl HipBackend {
         )
     }
 
-    /// Launch compressed `CODEC_TCAS_V3` GPU embedding row gather (`v3_embed_gather_gpu`) on `stream`
+    /// Launch compressed `CODEC_BITLOCK_V3` GPU embedding row gather (`v3_embed_gather_gpu`) on `stream`
     /// and increment `telemetry_embed_gpu_launches`.
     ///
     /// Used by: `crate::runtime`.
@@ -5435,7 +5435,7 @@ impl HipBackend {
         sign_mask_ptr: *const c_void,
         sign_seed_u64: u64,
         out_ptr: *mut c_void,
-        tensor_scale_s2: f32,
+        tensor_scale_secondary: f32,
         post_scale_f32: f32,
         v_rows: u32,
         k: u32,
@@ -5458,7 +5458,7 @@ impl HipBackend {
         let mut p3 = sign_mask_ptr as *mut c_void;
         let mut p4 = sign_seed_u64;
         let mut p5 = out_ptr;
-        let mut p6 = tensor_scale_s2;
+        let mut p6 = tensor_scale_secondary;
         let mut p7 = post_scale_f32;
         let mut p8 = v_rows;
         let mut p9 = k;
@@ -5519,7 +5519,7 @@ impl HipBackend {
             MC_CALL_FAM_DIRECT => Some(1),
             MC_CALL_FAM_DIRECT_FP32 => Some(2),
             MC_CALL_FAM_SPARSE => Some(3),
-            MC_CALL_FAM_SPI8 => Some(4),
+            MC_CALL_FAM_SPARSE_INT8 => Some(4),
             MC_CALL_FAM_SUB64_COMP => Some(5),
             MC_CALL_FAM_SUB64_CSP => Some(6),
             MC_CALL_FAM_DYADIC => Some(7),
@@ -5726,7 +5726,7 @@ impl HipBackend {
                 0 => MC_CALL_FLAG_RAW_MODE,
                 1 => MC_CALL_FAM_DIRECT,
                 3 => MC_CALL_FAM_SPARSE,
-                4 => MC_CALL_FAM_SPI8,
+                4 => MC_CALL_FAM_SPARSE_INT8,
                 5 => MC_CALL_FAM_SUB64_COMP,
                 6 => MC_CALL_FAM_SUB64_CSP,
                 _ => 0,
@@ -6024,7 +6024,7 @@ impl HipBackend {
                 0 => MC_CALL_FLAG_RAW_MODE,
                 1 => MC_CALL_FAM_DIRECT,
                 3 => MC_CALL_FAM_SPARSE,
-                4 => MC_CALL_FAM_SPI8,
+                4 => MC_CALL_FAM_SPARSE_INT8,
                 5 => MC_CALL_FAM_SUB64_COMP,
                 6 => MC_CALL_FAM_SUB64_CSP,
                 _ => 0,
@@ -6238,17 +6238,17 @@ impl HipBackend {
         params_val: &Lsi4Conv3dParams,
         stream: *mut c_void,
     ) -> Result<(), String> {
-        if params_val.g == 0
+        if params_val.groups == 0
             || params_val.batch_size == 0
-            || params_val.s_out == 0
+            || params_val.spatial_out_elems == 0
             || params_val.k_patch == 0
         {
             return Ok(());
         }
         let bs_total = params_val
             .batch_size
-            .checked_mul(params_val.s_out)
-            .ok_or_else(|| "conv3d im2col batch_size * s_out exceeds u32::MAX".to_string())?;
+            .checked_mul(params_val.spatial_out_elems)
+            .ok_or_else(|| "conv3d im2col batch_size * spatial_out_elems exceeds u32::MAX".to_string())?;
         let (opt_fn, label) = if is_b32 {
             (
                 self.fn_rdna4_conv3d_im2col_b32,
@@ -6263,7 +6263,7 @@ impl HipBackend {
         let fptr = self.require_fn(opt_fn, label)?;
         let grid_x = params_val.k_patch.div_ceil(LSI4_CONV_IM2COL_TILE_K);
         let grid_y = bs_total.div_ceil(LSI4_CONV_IM2COL_ROWS_PER_WG);
-        let grid_z = params_val.g;
+        let grid_z = params_val.groups;
         let mut p0 = x_ptr as *mut c_void;
         let mut p1 = col_ptr;
         let mut p2 = *params_val;
@@ -6297,17 +6297,17 @@ impl HipBackend {
         params_val: &Lsi4ConvTransposeParams,
         stream: *mut c_void,
     ) -> Result<(), String> {
-        if params_val.b == 0
-            || params_val.g == 0
-            || params_val.s_out == 0
-            || params_val.m_g == 0
+        if params_val.batch_size == 0
+            || params_val.groups == 0
+            || params_val.spatial_out_elems == 0
+            || params_val.out_channels_per_group == 0
         {
             return Ok(());
         }
         let bg = params_val
-            .b
-            .checked_mul(params_val.g)
-            .ok_or_else(|| "conv nhwc_to_nchw b * g exceeds u32::MAX".to_string())?;
+            .batch_size
+            .checked_mul(params_val.groups)
+            .ok_or_else(|| "conv nhwc_to_nchw batch_size * groups exceeds u32::MAX".to_string())?;
         let (opt_fn, label) = if is_b32 {
             (
                 self.fn_rdna4_conv_nhwc_to_nchw_b32,
@@ -6320,8 +6320,8 @@ impl HipBackend {
             )
         };
         let fptr = self.require_fn(opt_fn, label)?;
-        let grid_x = params_val.m_g.div_ceil(LSI4_CONV_TRANSPOSE_TILE_DIM);
-        let grid_y = params_val.s_out.div_ceil(LSI4_CONV_TRANSPOSE_TILE_DIM);
+        let grid_x = params_val.out_channels_per_group.div_ceil(LSI4_CONV_TRANSPOSE_TILE_DIM);
+        let grid_y = params_val.spatial_out_elems.div_ceil(LSI4_CONV_TRANSPOSE_TILE_DIM);
         let mut p0 = src_ptr as *mut c_void;
         let mut p1 = dst_ptr;
         let mut p2 = *params_val;
@@ -6400,8 +6400,8 @@ impl Drop for HipBackend {
 impl GpuVerifyBackend for HipBackend {
     type Workspace = HipWorkspace;
     type Nvfp4Weights = HipNvfp4Weights;
-    type TcasPlaneAWeights = HipTcasPlaneAWeights;
-    type TcasFullBf16Weights = HipTcasFullBf16Weights;
+    type FunnelPlaneAWeights = HipFunnelPlaneAWeights;
+    type FullBf16Weights = HipFullBf16Weights;
     type NativeBf16Weights = HipNativeBf16Weights;
 
     /// Return the short lowercase backend identifier `"hip"`.
@@ -6455,15 +6455,15 @@ impl GpuVerifyBackend for HipBackend {
     /// Verify tiled block-exponent 2-of-4 sparse signed 4-bit (`INT4`) Matrix-Core `GEMM` on GPU.
     ///
     /// Used by: `run_single_backend_verification`.
-    /// Calls: `Self::gemm_baost4_f32`.
-    fn gemm_baost4_verify(
+    /// Calls: `Self::gemm_octave_2of4_clz_f32`.
+    fn gemm_octave_2of4_clz_verify(
         &self,
         bufs: &GpuGemmBuffers,
         x_packed_colmajor: &[u32],
         n: usize,
         act_scale_exp: i32,
     ) -> Result<(Vec<f32>, f64), String> {
-        self.gemm_baost4_f32(bufs, x_packed_colmajor, n, act_scale_exp)
+        self.gemm_octave_2of4_clz_f32(bufs, x_packed_colmajor, n, act_scale_exp)
     }
 
     /// Upload packed `NVFP4` (`E2M1` + `UE4M3`) weights to persistent HIP device memory.
@@ -6474,36 +6474,36 @@ impl GpuVerifyBackend for HipBackend {
         &self,
         w_nvfp4_u32: &[u32],
         w_scale_e4m3_pk: &[u32],
-        tensor_scale_s2: f32,
+        tensor_scale_secondary: f32,
         m: usize,
         k: usize,
     ) -> Result<Self::Nvfp4Weights, String> {
-        self.upload_nvfp4_weights(w_nvfp4_u32, w_scale_e4m3_pk, tensor_scale_s2, m, k)
+        self.upload_nvfp4_weights(w_nvfp4_u32, w_scale_e4m3_pk, tensor_scale_secondary, m, k)
     }
 
     /// Upload Two-Plane `ExactFunnel` Plane-A weights (`q_hi8` + `e_max`) to persistent HIP device memory.
     ///
-    /// Used by: `GpuVerifyBackend::{tcas_plane_a_gemm_f32, tcas_funnel_gemv_f32, bench_tcas_plane_a_pair}`.
-    /// Calls: `Self::upload_tcas_plane_a_weights`.
-    fn upload_tcas_plane_a(
+    /// Used by: `GpuVerifyBackend::{funnel_plane_a_gemm_f32, funnel_gemv_f32, bench_funnel_plane_a_pair}`.
+    /// Calls: `Self::upload_funnel_plane_a_weights`.
+    fn upload_funnel_plane_a(
         &self,
-        w_qhi8_u32: &[u32],
-        w_emax_pk: &[u32],
+        plane_a_i8_packed: &[u32],
+        plane_a_exp_max_packed: &[u32],
         m: usize,
         k: usize,
-    ) -> Result<Self::TcasPlaneAWeights, String> {
-        self.upload_tcas_plane_a_weights(w_qhi8_u32, w_emax_pk, m, k)
+    ) -> Result<Self::FunnelPlaneAWeights, String> {
+        self.upload_funnel_plane_a_weights(plane_a_i8_packed, plane_a_exp_max_packed, m, k)
     }
 
     /// Upload full-cascade lossless `BF16` interior weights and `CSR` sidebands to persistent HIP device memory.
     ///
-    /// Used by: `GpuVerifyBackend::{tcas_full_bf16_gemm_f32, bench_tcas_full_bf16}`.
-    /// Calls: `Self::upload_tcas_full_bf16_weights`.
-    fn upload_tcas_full_bf16(
+    /// Used by: `GpuVerifyBackend::{full_bf16_gemm_f32, bench_full_bf16}`.
+    /// Calls: `Self::upload_full_bf16_weights`.
+    fn upload_full_bf16(
         &self,
-        w_qhi8_u32: &[u32],
+        plane_a_i8_packed: &[u32],
         w_ulo4_u32: &[u32],
-        w_emax_pk: &[u32],
+        plane_a_exp_max_packed: &[u32],
         row_tail_offsets: &[u32],
         tail_k_indices: &[u32],
         tail_sm8_meta: &[u32],
@@ -6512,11 +6512,11 @@ impl GpuVerifyBackend for HipBackend {
         esc_raw_hi16: &[u32],
         m: usize,
         k: usize,
-    ) -> Result<Self::TcasFullBf16Weights, String> {
-        self.upload_tcas_full_bf16_weights(
-            w_qhi8_u32,
+    ) -> Result<Self::FullBf16Weights, String> {
+        self.upload_full_bf16_weights(
+            plane_a_i8_packed,
             w_ulo4_u32,
-            w_emax_pk,
+            plane_a_exp_max_packed,
             row_tail_offsets,
             tail_k_indices,
             tail_sm8_meta,
@@ -6575,51 +6575,51 @@ impl GpuVerifyBackend for HipBackend {
 
     /// Benchmark Two-Plane `ExactFunnel` Plane-A Matrix-Core `GEMM` using pre-allocated `HipWorkspace`.
     ///
-    /// Used by: `GpuVerifyBackend::{bench_tcas_plane_a_gemm_f32, bench_tcas_plane_a_pair}`.
-    /// Calls: `Self::bench_tcas_plane_a_gemm_f32_ws`.
-    fn bench_tcas_plane_a_gemm_with_ws(
+    /// Used by: `GpuVerifyBackend::{bench_funnel_plane_a_gemm_f32, bench_funnel_plane_a_pair}`.
+    /// Calls: `Self::bench_funnel_plane_a_gemm_f32_ws`.
+    fn bench_funnel_plane_a_gemm_with_ws(
         &self,
         ws: &mut Self::Workspace,
-        w: &Self::TcasPlaneAWeights,
+        w: &Self::FunnelPlaneAWeights,
         x_packed_colmajor: &[u32],
         n: usize,
         act_scale_exp: i32,
         warmup: usize,
         iters: usize,
     ) -> Result<(Vec<f32>, GpuLaunchTiming), String> {
-        self.bench_tcas_plane_a_gemm_f32_ws(ws, w, x_packed_colmajor, n, act_scale_exp, warmup, iters)
+        self.bench_funnel_plane_a_gemm_f32_ws(ws, w, x_packed_colmajor, n, act_scale_exp, warmup, iters)
     }
 
     /// Benchmark Two-Plane `ExactFunnel` Plane-A single-token `GEMV` using pre-allocated `HipWorkspace`.
     ///
-    /// Used by: `GpuVerifyBackend::{bench_tcas_funnel_gemv_f32, bench_tcas_plane_a_pair}`.
-    /// Calls: `Self::bench_tcas_funnel_gemv_f32_ws`.
-    fn bench_tcas_funnel_gemv_with_ws(
+    /// Used by: `GpuVerifyBackend::{bench_funnel_gemv_f32, bench_funnel_plane_a_pair}`.
+    /// Calls: `Self::bench_funnel_gemv_f32_ws`.
+    fn bench_funnel_gemv_with_ws(
         &self,
         ws: &mut Self::Workspace,
-        w: &Self::TcasPlaneAWeights,
+        w: &Self::FunnelPlaneAWeights,
         x_f32: &[f32],
         warmup: usize,
         iters: usize,
     ) -> Result<(Vec<f32>, GpuLaunchTiming), String> {
-        self.bench_tcas_funnel_gemv_f32_ws(ws, w, x_f32, warmup, iters)
+        self.bench_funnel_gemv_f32_ws(ws, w, x_f32, warmup, iters)
     }
 
     /// Benchmark full-cascade lossless `BF16` interior Matrix-Core `GEMM` using pre-allocated `HipWorkspace`.
     ///
-    /// Used by: `GpuVerifyBackend::{bench_tcas_full_bf16_gemm_f32, bench_tcas_full_bf16}`.
-    /// Calls: `Self::bench_tcas_full_bf16_gemm_f32_ws`.
-    fn bench_tcas_full_bf16_gemm_with_ws(
+    /// Used by: `GpuVerifyBackend::{bench_full_bf16_gemm_f32, bench_full_bf16}`.
+    /// Calls: `Self::bench_full_bf16_gemm_f32_ws`.
+    fn bench_full_bf16_gemm_with_ws(
         &self,
         ws: &mut Self::Workspace,
-        w: &Self::TcasFullBf16Weights,
+        w: &Self::FullBf16Weights,
         x_packed_colmajor: &[u32],
         n: usize,
         act_scale_exp: i32,
         warmup: usize,
         iters: usize,
     ) -> Result<(Vec<f32>, GpuLaunchTiming), String> {
-        self.bench_tcas_full_bf16_gemm_f32_ws(
+        self.bench_full_bf16_gemm_f32_ws(
             ws,
             w,
             x_packed_colmajor,

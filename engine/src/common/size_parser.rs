@@ -281,18 +281,46 @@ pub fn detect_cgroup_memory_max_bytes() -> Option<u64> {
     None
 }
 
-/// Return `true` only when the calling thread is already executing inside a scoped `rayon` thread
-/// pool configured with more than one worker thread.
+std::thread_local! {
+    static OUTER_TENSOR_PARALLEL_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// Execute `f` while marking the current Rayon worker thread as already inside an outer
+/// tensor/chunk-level parallel iterator so nested tile-level `par_iter` calls run sequentially
+/// instead of triggering unbounded Rayon work-stealing stack recursion.
+///
+/// Used by: `crate::packaging::{checkpoint_packager, lsi4_container}`.
+/// Calls: `OUTER_TENSOR_PARALLEL_DEPTH`.
+#[inline]
+pub fn with_outer_tensor_parallel_guard<R>(f: impl FnOnce() -> R) -> R {
+    struct DepthResetGuard;
+    impl Drop for DepthResetGuard {
+        #[inline]
+        fn drop(&mut self) {
+            OUTER_TENSOR_PARALLEL_DEPTH.with(|depth| depth.set(depth.get().saturating_sub(1)));
+        }
+    }
+    OUTER_TENSOR_PARALLEL_DEPTH.with(|depth| depth.set(depth.get().saturating_add(1)));
+    let _reset = DepthResetGuard;
+    f()
+}
+
+/// Return `true` when the calling thread is running inside a scoped multi-thread Rayon worker
+/// pool configured with more than one worker thread and is not already nested inside an outer
+/// tensor/chunk-level parallel iterator.
 ///
 /// Exactness: Guarding nested parallel iterators with this predicate prevents offline codec and
 /// packager helpers from ever lazily spawning Rayon's unbounded global thread pool when invoked
-/// sequentially (`--threads 1` or standalone unit tests).
+/// sequentially (`--threads 1` or standalone unit tests) and eliminates recursive work-stealing
+/// stack overflows when outer tensor batches already saturate the worker pool.
 ///
 /// Used by: `crate::codec::swizzled_matrix_tiles` and `crate::packaging::{checkpoint_packager, lsi4_container, memory_budget}`.
-/// Calls: `rayon::current_thread_index`, `rayon::current_num_threads`.
+/// Calls: `rayon::current_thread_index`, `rayon::current_num_threads`, `OUTER_TENSOR_PARALLEL_DEPTH`.
 #[inline]
 pub fn in_scoped_parallel_pool() -> bool {
-    rayon::current_thread_index().is_some() && rayon::current_num_threads() > 1
+    rayon::current_thread_index().is_some()
+        && rayon::current_num_threads() > 1
+        && OUTER_TENSOR_PARALLEL_DEPTH.with(|depth| depth.get() == 0)
 }
 
 /// Resolve the effective host memory ceiling in bytes from an explicit `user_mem` override (`> 0`),

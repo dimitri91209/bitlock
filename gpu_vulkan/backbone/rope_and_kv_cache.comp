@@ -73,7 +73,7 @@ layout(push_constant) uniform RopeSplitQkvPush {
     float rope_theta;
     float freq_scale;   // default 1.0
     uint pos_override;
-} pc;
+} push_consts;
 
 #else // LSI4_VK_ROPE_MODE == 1
 
@@ -94,7 +94,7 @@ layout(push_constant) uniform RopeGptNeoXPush {
     float rope_theta;
     float freq_scale;   // default 1.0
     uint pos_override;
-} pc;
+} push_consts;
 
 #endif
 
@@ -216,26 +216,26 @@ void main() {
     uint tok = gl_WorkGroupID.x;
     uint head_wg = gl_WorkGroupID.y;
     uint lid = gl_LocalInvocationID.x;
-    if (tok >= pc.N || pc.head_dim == 0u) {
+    if (tok >= push_consts.N || push_consts.head_dim == 0u) {
         return;
     }
 
-    uint in_dt = pc.dtypes_packed & 0xFFu;
-    uint out_dt = (pc.dtypes_packed >> 8u) & 0xFFu;
-    uint base_pos = ((pc.flags & 1u) != 0u) ? pc.pos_override : seq_pos_buf.data[0];
+    uint in_dt = push_consts.dtypes_packed & 0xFFu;
+    uint out_dt = (push_consts.dtypes_packed >> 8u) & 0xFFu;
+    uint base_pos = ((push_consts.flags & 1u) != 0u) ? push_consts.pos_override : seq_pos_buf.data[0];
     uint pos = base_pos + tok;
-    if (pos >= pc.max_seq_len) {
+    if (pos >= push_consts.max_seq_len) {
         return;
     }
 
-    uint rot_dim = min(pc.rotary_dim, pc.head_dim) & ~1u;
+    uint rot_dim = min(push_consts.rotary_dim, push_consts.head_dim) & ~1u;
     uint half_rot = rot_dim >> 1u;
-    float log_theta = log(max(pc.rope_theta, 1.000001));
-    float fscale = (pc.freq_scale > 0.0) ? pc.freq_scale : 1.0;
+    float log_theta = log(max(push_consts.rope_theta, 1.000001));
+    float fscale = (push_consts.freq_scale > 0.0) ? push_consts.freq_scale : 1.0;
 
 #if LSI4_VK_ROPE_MODE == 0
-    if (head_wg < pc.n_q_heads) {
-        uint q_base = (tok * pc.n_q_heads + head_wg) * pc.head_dim;
+    if (head_wg < push_consts.n_q_heads) {
+        uint q_base = (tok * push_consts.n_q_heads + head_wg) * push_consts.head_dim;
         for (uint i = lid; i < half_rot; i += LSI4_VK_SPEC_LOCAL_SIZE_X) {
             float inv_freq = exp(-log_theta * (float(2u * i) / float(rot_dim)));
             float angle = float(pos) * inv_freq * fscale;
@@ -245,17 +245,17 @@ void main() {
             uint x2_b = LSI4_LOAD_ACT_F32_BITS(q_in_buf.data, q_base + i + half_rot, in_dt);
             BACKBONE_ROPE_PAIR_STORE(q_out_buf.data, q_base + i, q_base + i + half_rot, x1_b, x2_b, c_b, s_b, out_dt);
         }
-        for (uint d = rot_dim + lid; d < pc.head_dim; d += LSI4_VK_SPEC_LOCAL_SIZE_X) {
+        for (uint d = rot_dim + lid; d < push_consts.head_dim; d += LSI4_VK_SPEC_LOCAL_SIZE_X) {
             float xv = uintBitsToFloat(LSI4_LOAD_ACT_F32_BITS(q_in_buf.data, q_base + d, in_dt));
             BACKBONE_STORE_TYPED(q_out_buf.data, q_base + d, xv, out_dt);
         }
     } else {
-        uint h_kv = head_wg - pc.n_q_heads;
-        if (h_kv >= pc.n_kv_heads) {
+        uint h_kv = head_wg - push_consts.n_q_heads;
+        if (h_kv >= push_consts.n_kv_heads) {
             return;
         }
-        uint kv_in_base = (tok * pc.n_kv_heads + h_kv) * pc.head_dim;
-        uint cache_base = (h_kv * pc.max_seq_len + pos) * pc.head_dim;
+        uint kv_in_base = (tok * push_consts.n_kv_heads + h_kv) * push_consts.head_dim;
+        uint cache_base = (h_kv * push_consts.max_seq_len + pos) * push_consts.head_dim;
         for (uint i = lid; i < half_rot; i += LSI4_VK_SPEC_LOCAL_SIZE_X) {
             float inv_freq = exp(-log_theta * (float(2u * i) / float(rot_dim)));
             float angle = float(pos) * inv_freq * fscale;
@@ -265,26 +265,26 @@ void main() {
             uint k2_b = LSI4_LOAD_ACT_F32_BITS(k_in_buf.data, kv_in_base + i + half_rot, in_dt);
             BACKBONE_ROPE_PAIR_STORE(k_cache_buf.data, cache_base + i, cache_base + i + half_rot, k1_b, k2_b, c_b, s_b, out_dt);
         }
-        for (uint d = rot_dim + lid; d < pc.head_dim; d += LSI4_VK_SPEC_LOCAL_SIZE_X) {
+        for (uint d = rot_dim + lid; d < push_consts.head_dim; d += LSI4_VK_SPEC_LOCAL_SIZE_X) {
             float kv = uintBitsToFloat(LSI4_LOAD_ACT_F32_BITS(k_in_buf.data, kv_in_base + d, in_dt));
             BACKBONE_STORE_TYPED(k_cache_buf.data, cache_base + d, kv, out_dt);
         }
-        for (uint d = lid; d < pc.head_dim; d += LSI4_VK_SPEC_LOCAL_SIZE_X) {
+        for (uint d = lid; d < push_consts.head_dim; d += LSI4_VK_SPEC_LOCAL_SIZE_X) {
             float vv = uintBitsToFloat(LSI4_LOAD_ACT_F32_BITS(v_in_buf.data, kv_in_base + d, in_dt));
             BACKBONE_STORE_TYPED(v_cache_buf.data, cache_base + d, vv, out_dt);
         }
     }
 #else
-    if (head_wg >= pc.n_heads) {
+    if (head_wg >= push_consts.n_heads) {
         return;
     }
     // GPTNeoX fused QKV layout: [N, n_heads, 3 * head_dim] where Q=[0..D), K=[D..2D), V=[2D..3D).
-    uint qkv_base = (tok * pc.n_heads + head_wg) * (3u * pc.head_dim);
+    uint qkv_base = (tok * push_consts.n_heads + head_wg) * (3u * push_consts.head_dim);
     uint q_in_off = qkv_base;
-    uint k_in_off = qkv_base + pc.head_dim;
-    uint v_in_off = qkv_base + 2u * pc.head_dim;
-    uint q_out_base = (tok * pc.n_heads + head_wg) * pc.head_dim;
-    uint cache_base = (head_wg * pc.max_seq_len + pos) * pc.head_dim;
+    uint k_in_off = qkv_base + push_consts.head_dim;
+    uint v_in_off = qkv_base + 2u * push_consts.head_dim;
+    uint q_out_base = (tok * push_consts.n_heads + head_wg) * push_consts.head_dim;
+    uint cache_base = (head_wg * push_consts.max_seq_len + pos) * push_consts.head_dim;
 
     for (uint i = lid; i < half_rot; i += LSI4_VK_SPEC_LOCAL_SIZE_X) {
         float inv_freq = exp(-log_theta * (float(2u * i) / float(rot_dim)));
@@ -300,13 +300,13 @@ void main() {
         uint k2_b = LSI4_LOAD_ACT_F32_BITS(qkv_in_buf.data, k_in_off + i + half_rot, in_dt);
         BACKBONE_ROPE_PAIR_STORE(k_cache_buf.data, cache_base + i, cache_base + i + half_rot, k1_b, k2_b, c_b, s_b, out_dt);
     }
-    for (uint d = rot_dim + lid; d < pc.head_dim; d += LSI4_VK_SPEC_LOCAL_SIZE_X) {
+    for (uint d = rot_dim + lid; d < push_consts.head_dim; d += LSI4_VK_SPEC_LOCAL_SIZE_X) {
         float qv = uintBitsToFloat(LSI4_LOAD_ACT_F32_BITS(qkv_in_buf.data, q_in_off + d, in_dt));
         float kv = uintBitsToFloat(LSI4_LOAD_ACT_F32_BITS(qkv_in_buf.data, k_in_off + d, in_dt));
         BACKBONE_STORE_TYPED(q_out_buf.data, q_out_base + d, qv, out_dt);
         BACKBONE_STORE_TYPED(k_cache_buf.data, cache_base + d, kv, out_dt);
     }
-    for (uint d = lid; d < pc.head_dim; d += LSI4_VK_SPEC_LOCAL_SIZE_X) {
+    for (uint d = lid; d < push_consts.head_dim; d += LSI4_VK_SPEC_LOCAL_SIZE_X) {
         float vv = uintBitsToFloat(LSI4_LOAD_ACT_F32_BITS(qkv_in_buf.data, v_in_off + d, in_dt));
         BACKBONE_STORE_TYPED(v_cache_buf.data, cache_base + d, vv, out_dt);
     }

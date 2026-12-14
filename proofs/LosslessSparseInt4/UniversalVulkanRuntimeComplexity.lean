@@ -4,7 +4,7 @@ Copyright (c) 2026 BitLock Maintainers & Contributors
 
 ================================================================================
   UniversalVulkanRuntimeComplexity.lean — 100% Self-Contained (ZERO Imports!)
-  Complete End-to-End Formal Theory of Lossless BF16 Storage (U-D2P-BF16)
+  Complete End-to-End Formal Theory of Lossless BF16 Storage (BF16 two-plane)
   and Universal Vulkan 1.3+ Runtime Execution in Lean 4.35.0
 ================================================================================
 
@@ -18,17 +18,17 @@ Copyright (c) 2026 BitLock Maintainers & Contributors
     * Strictly standard Lean foundational axioms: `{propext, Classical.choice, Quot.sound}`
 
   What This Single File Formally Proves (7 Primary Theorems + Supporting Exported Blueprint Lemmas):
-    1. `standalone_u_d2p_bf16_format_bijection_and_disk_shrink_exact` +
-       `d2p_pm4_operational_tile_1424b_bijection_exact` +
-       `d2p_chunked_row_csr_64k_unlimited_k_exact`:
-       Pinned operational `U-D2P-BF16(4)` (`pm = 4`: `16 B` `EXP8_16 eTop` + `1,024 B`
-       byte-aligned `pa8` + `384 B` `[3][32] u32` bit-planar `m_lo3` = `1,424 B/tile`,
+    1. `standalone_bf16_two_plane_format_bijection_and_disk_shrink_exact` +
+       `bf16_two_plane_4bit_operational_tile_1424b_bijection_exact` +
+       `bf16_two_plane_chunked_row_csr_64k_unlimited_k_exact`:
+       Pinned operational `BF16 two-plane (subfmt 32)` (`pm = 4`: `16 B` `EXP8_16 eTop` + `1,024 B`
+       byte-aligned `planeAByte` + `384 B` `[3][32] u32` bit-planar `m_lo3` = `1,424 B/tile`,
        `0` runtime `pm` branch, `0` cross-`u32` straddles, `0` `.hasEscape`/`.escRaw16`
        ghost fields) + `64K`-chunked `BitVec 32` `Row-CSR` (`(col_u16 << 16) | raw16`,
        `0` `16`-bit column wrap for arbitrary `K < 2^32` serialized storage, with runtime
        dot-product / `20`-stripe `640`-bit `ColdStripeWin32` & `29`-bit `mergeCount` covering
        all `K < 2^24`), full `65,536`-pattern `0.0`-ULP `BF16` bijection, and strict `> 24%`
-       full-tensor disk shrink (`d2pTensorDiskBytes`, including `64K`-chunked `row_offs` +
+       full-tensor disk shrink (`bf16TwoPlaneTensorDiskBytes`, including `64K`-chunked `row_offs` +
        `320 B` descriptor header + `Passthrough` gate).
     2. `standalone_all_16_tensor_types_and_checkpoint_inverse_exact`:
        Universal Arbitrary-Rank `N`-Dimensional `BF16` Tensor Algebra (`shape : List Nat`,
@@ -36,11 +36,11 @@ Copyright (c) 2026 BitLock Maintainers & Contributors
        across all `16` `BF16` tensor roles (`MHA/GQA`, `MLA`, `Dense/SwiGLU MLP`, `Embeddings`,
        `lm_head`, `Tied Embed/lm_head`, `MoE Router/2D/3D`, `Conv1d/2d/3d`, `SSM`, `Norms`, `Biases`).
     3. `standalone_l2_cauchy_schwarz_exact_funnel_zero_false_neg_and_pruning_exact` +
-       `d2pTokNormSqTwoLevel_spec` + `d2pDraftBlock64Bfp16_eq_d2pDraftUnits`:
+       `bf16TwoPlaneTokNormSqTwoLevel_spec` + `bf16TwoPlaneDraftBlock64Bfp16_eq_bf16TwoPlaneDraftUnits`:
        Real `L2 × L2` Cauchy-Schwarz `ExactFunnel` (`vecDot_cauchy_schwarz_int`, `isqrtCeilUVec2_spec`,
-       `ceilStickyI64ToPosF32Bits_spec`, two-level block-then-token `d2pXNormB32TwoLevel`,
-       `2`-pass `SINT8` `unpackPa8x4ToSint8Draft32` + `actTailActiveColsUVec2` `act_tail_mask64` Pass-1 draft,
-       `lm_head`-only `16 B`-aligned `4 B/row` `d2pFunnelTensorDiskBytes` `> 24%` shrink,
+       `ceilStickyI64ToPosF32Bits_spec`, two-level block-then-token `bf16TwoPlaneXNormB32TwoLevel`,
+       `2`-pass `SINT8` `unpackPlaneAByteX4ToSint8Draft32` + `actTailActiveColsUVec2` `act_tail_mask64` Pass-1 draft,
+       `lm_head`-only `16 B`-aligned `4 B/row` `bf16TwoPlaneFunnelTensorDiskBytes` `> 24%` shrink,
        `0 B/row` trunk overhead, `0` false negatives, `0` sub-ULP tie pruning, `K = 4096` witness).
     4. `standalone_bfp16_4pass_minimality_and_crt_lower_bound_exact`:
        Exact `4`-pass pure `SINT8 × SINT8 → SINT32` `BFP16` dot reconstruction (`144 B/blk64` vs
@@ -48,15 +48,15 @@ Copyright (c) 2026 BitLock Maintainers & Contributors
        `3`-pass `SINT8` Karatsuba overflow impossibility, positional `b >= 2 => m >= 4` lower bound,
        and constructive `> 256^4` (`2^32 + 1` attained `64`-lane sums) Ozaki-II CRT `L >= 5` bound.
     5. `standalone_true_64bit_rne_uvec2_core13_nonfin_and_order_independence_exact` +
-       `d2p_voronoi_dirty_gate_and_cold_uvec2_epilogue_exact` +
+       `bf16_two_plane_voronoi_dirty_gate_and_cold_uvec2_epilogue_exact` +
        `epilogue_hot_and_indirect_cold_uvec2_split_exact` +
        `epilogue_batch_cold_pairs_and_1pass_block_patch_exact`:
        Single-Step IEEE-754 `BF16` RNE oracle `dyadicToBf16RneExact` (`C2`: exact `∑ w_i x_i -> single BF16 RNE`,
        eliminating `FP32` FMA order drift & `FP32 -> BF16` double-rounding per `single_rne_bf16_vs_fp32_double_rounding_and_fma_drift_exact`),
        pure `32`-bit `UVec2` `stickyAccI64ToBf16RneCore13_32`, `16 B` (`uvec4`) `Stage2DirtyRecord` +
-       `voronoiDirtyGateCore13_sound` `1`-pass midpoint check in `epilogue_d2p_csr_rne.comp` (`0` `Q.tiles` reads,
+       `voronoiDirtyGateCore13_sound` `1`-pass midpoint check in `epilogue_bf16_two_plane_csr_rne.comp` (`0` `Q.tiles` reads,
        `Row-CSR`-only non-finite check when `rowHasNonFinW x K = false`) + multi-batch `(row, tok)` indirect
-       `0`-D2H `vkCmdDispatchIndirect` `d2p_cold_uvec2.comp` (`coldBlock64StagedW16` `128 B` `s_w16[64]` `1`-pass
+       `0`-D2H `vkCmdDispatchIndirect` `bf16_two_plane_cold_uvec2.comp` (`coldBlock64StagedW16` `128 B` `s_w16[64]` `1`-pass
        linear `Row-CSR` block patch + `1`-pass `20`-stripe `leafStripeUVec2Core13`, `0` `20×` CSR re-scans,
        `0` workgroups launched on clean finite batches, `224`-octave cancellation & `0 * ±Inf` witnesses),
        and `execRowVulkan_eq_native_all_profiles` across all `112` valid Vulkan `1.3+` profiles (`K < 2^24`)!
@@ -71,7 +71,7 @@ Copyright (c) 2026 BitLock Maintainers & Contributors
        `19`-bit `i32` exact `BF16` `nonlin`, and batched `N`-D `Prefill` / `Diffusion` / `Conv1d/2d/3d`.
     7. `standalone_vulkan13_direct_ops_limits_sub8_bpw_and_roofline_exact`:
        Direct `BitVec 32` / `UVec2` GLSL functional primitives (`computeBlockActETop`,
-       `unpackPa8x4Mlo3ToSint8Limbs32`, `unpackPa8x4ToSint8Draft32`, `unpackPa8x4Mlo3ToBf16x2_32`,
+       `unpackPlaneAByteX4MantLo3ToSint8Limbs32`, `unpackPlaneAByteX4ToSint8Draft32`, `unpackPlaneAByteX4MantLo3ToBf16x2_32`,
        `sdot4x8Packed32`, `core13Sdot4x8Fallback32`, `combineCoopMat4PassHorner32`,
        `coopMat4PassTile_all_hw_shapes` + `N`-tile weight reuse across all `5` hardware `CoopMat` shapes,
        `act_tail_mask64` `UVec2` `findLSB` Stage-3A skip), universal `1`-tile-per-subgroup `coopMatWgSubgrid`
@@ -91,7 +91,7 @@ Copyright (c) 2026 BitLock Maintainers & Contributors
   1:1 Modular Vulkan 1.3+ / SPIR-V 1.6 Shader-to-Theorem Dispatch Blueprint
   (`device_caps.rs` -> `VkSpecializationInfo` `constant_id = 0..5`:
    `0=cmM, 1=cmN, 2=cmK, 3=sg, 4=storageFlags, 5=localSizeX`; single-purpose
-   `.comp` entrypoints — `13` core + `4` fused/MoE D2P shaders under `gpu_vulkan/`,
+   `.comp` entrypoints — `13` core + `4` fused/MoE BF16 two-plane shaders under `gpu_vulkan/`,
    `0` mono-kernels, `0 OpTypeFloat`, `< 10-18 KB` ISA each,
    explicit `vkCmdPipelineBarrier` inter-WG boundaries; portable `.spv` binaries
    emit pure `32`-bit `UVec2` `storageCore13` so `OpCapability Int64` is never
@@ -99,17 +99,17 @@ Copyright (c) 2026 BitLock Maintainers & Contributors
   ==============================================================================
   | Target Single-Purpose `.comp` Shader | Lean Functional Spec(s) | Certifying Theorem(s) |
   | :--- | :--- | :--- |
-  | `d2p_act_slice.comp` | `computeBlockActETop`, `sliceBfp16ActLane`, `buildActTailMask64UVec2`, `d2pActBlockNormSq`, `d2pActBlockHasNonFin` | `computeBlockActETop_spec`, `sliceBfp16ActLane_exact`, `actTailMask64_findLsb_stage3a_exact`, `d2pTokNormSqTwoLevel_spec` |
-  | `d2p_act_norm_finalize.comp` | `d2pTokNormSqTwoLevel`, `d2pXNormB32TwoLevel`, `d2pRowHasNonFinTwoLevel`, `isqrtCeilUVec2`, `ceilStickyI64ToPosF32Bits` | `d2pTokNormSqTwoLevel_spec`, `isqrtCeilUVec2_spec`, `ceilStickyI64ToPosF32Bits_spec` |
-  | `gemv_d2p_bf16_sdot.comp` | `unpackPa8x4Mlo3ToSint8Limbs32`, `sdot4x8Packed32`, `core13Sdot4x8Fallback32`, `combineCoopMat4PassHorner32`, `actTailActiveColsUVec2`, `packStage2DirtyRecord16B` | `unpackPa8x4Mlo3ToSint8Limbs32_spec`, `core13Sdot4x8Fallback32_spec`, `combineCoopMat4PassHorner32_spec`, `actTailMask64_findLsb_stage3a_exact` |
-  | `gemv_d2p_bf16_fused.comp` / `gemv_d2p_bf16_fused_moe.comp` | `d2pFastMergeRaw`, `decodePa8Mlo3ZDenseFast32`, `unpackChunkedRowCsr32`, `voronoiDirtyGateCore13`, `stickyAccI64ToBf16RneCore13_32` | `d2p_fast_merge_raw_and_fused_stage23_exact`, `d2p_fast_pa8_xor80_unpack_and_16oct_tail_window_exact`, `voronoiDirtyGateCore13_sound_of_dirtyInv` |
-  | `gemm_d2p_bf16_sint8_coop.comp` / `gemm_d2p_bf16_sint8_coop_moe.comp` | `coopMatWgSubgrid`, `unpackPa8x4Mlo3ToSint8Limbs32`, `evalCoopMat4PassTiledShape`, `evalCoopMat4PassMultiNTile`, `combineCoopMat4PassHorner32`, `d2pCoopMatUnclobberedWSharedBytes` | `coopMat4PassTile_all_hw_shapes`, `evalCoopMat4PassMultiNTile_exact`, `combineCoopMat4PassHorner32_spec`, `d2p_union_lds_and_vgpr_bounds_exact` (extended in `D2pPrefillAndMoeCoopMat.lean`) |
-  | `epilogue_d2p_csr_rne.comp` | `unpackStage2DirtyRecord16B`, `uvec2StickyMergeTrackDirty32`, `unpackChunkedRowCsr32`, `foldCsrNonFin`, `voronoiDirtyGateCore13`, `stickyAccI64ToBf16RneCore13_32`, `execBatchEpilogueWithIndirectColdVulkan` | `packStage2DirtyRecord16B_roundtrip`, `voronoiDirtyGateCore13_sound`, `epilogue_hot_and_indirect_cold_uvec2_split_exact`, `epilogue_batch_cold_pairs_and_1pass_block_patch_exact` |
-  | `d2p_cold_uvec2.comp` / `d2p_cold_moe_uvec2.comp` | `coldBlock64StagedW16`, `decodePa8Mlo3ToBf16_32`, `applyCsrWordsToBlock64`, `rowNonFinFlag`, `leafStripeUVec2Core13`, `execRowColdUVec2`, `execColdShaderRowVulkan` | `epilogue_batch_cold_pairs_and_1pass_block_patch_exact`, `leafStripeUVec2Core13_spec`, `epilogue_hot_and_indirect_cold_uvec2_split_exact`, `coldSlidingI64_224octave_cancellation_exact_witness` |
-  | `embed_dequant_d2p_bf16.comp` | `decodePa8Mlo3ToBf16_32`, `unpackPa8x4Mlo3ToBf16x2_32`, `unpackChunkedRowCsr32`, `decodeBf16FromPlanesAndChunkedCsr` | `unpackPa8x4Mlo3ToBf16x2_32_spec`, `decodeBf16FromPlanesAndChunkedCsr_eq_raw16` |
-  | `funnel_d2p_pass1_draft.comp` | `unpackPa8x4ToSint8Draft32`, `actTailActiveColsUVec2`, `d2pDraftBlock64Bfp16Units`, `d2pDraftRowRecord` | `unpackPa8x4ToSint8Draft32_spec`, `d2p_2pass_sint8_draft_dot_exact`, `d2pDraftBlock64Bfp16_eq_d2pDraftUnits` |
-  | `funnel_d2p_pass2a_max_lb.comp` | `d2pPrecomputedRowErrU32`, `d2pFunnelErrProd`, `d2pFunnelRowLbOrdDirty`, `d2pFunnelMaxLbOrdDirty` | `standalone_l2_cauchy_schwarz_exact_funnel_zero_false_neg_and_pruning_exact`, `execExactFunnelVulkan_eq_native` |
-  | `funnel_d2p_pass2b_filter_indirect.comp` | `d2pFunnelRowKeepDirty`, `d2pFunnelSurvRows`, `argmaxOnSurvivorList`, `execExactFunnelVulkan` | `standalone_l2_cauchy_schwarz_exact_funnel_zero_false_neg_and_pruning_exact`, `execExactFunnelVulkan_eq_native` |
+  | `bf16_two_plane_act_slice.comp` | `computeBlockActETop`, `sliceBfp16ActLane`, `buildActTailMask64UVec2`, `bf16TwoPlaneActBlockNormSq`, `bf16TwoPlaneActBlockHasNonFin` | `computeBlockActETop_spec`, `sliceBfp16ActLane_exact`, `actTailMask64_findLsb_stage3a_exact`, `bf16TwoPlaneTokNormSqTwoLevel_spec` |
+  | `bf16_two_plane_act_norm_finalize.comp` | `bf16TwoPlaneTokNormSqTwoLevel`, `bf16TwoPlaneXNormB32TwoLevel`, `bf16TwoPlaneRowHasNonFinTwoLevel`, `isqrtCeilUVec2`, `ceilStickyI64ToPosF32Bits` | `bf16TwoPlaneTokNormSqTwoLevel_spec`, `isqrtCeilUVec2_spec`, `ceilStickyI64ToPosF32Bits_spec` |
+  | `gemv_bf16_two_plane_sdot.comp` | `unpackPlaneAByteX4MantLo3ToSint8Limbs32`, `sdot4x8Packed32`, `core13Sdot4x8Fallback32`, `combineCoopMat4PassHorner32`, `actTailActiveColsUVec2`, `packStage2DirtyRecord16B` | `unpackPlaneAByteX4MantLo3ToSint8Limbs32_spec`, `core13Sdot4x8Fallback32_spec`, `combineCoopMat4PassHorner32_spec`, `actTailMask64_findLsb_stage3a_exact` |
+  | `gemv_bf16_two_plane_fused.comp` / `gemv_bf16_two_plane_fused_moe.comp` | `bf16TwoPlaneFastMergeRaw`, `decodePlaneAByteMantLo3ZDenseFast32`, `unpackChunkedRowCsr32`, `voronoiDirtyGateCore13`, `stickyAccI64ToBf16RneCore13_32` | `bf16_two_plane_fast_merge_raw_and_fused_stage23_exact`, `bf16_two_plane_fast_plane_a_xor80_unpack_and_16oct_tail_window_exact`, `voronoiDirtyGateCore13_sound_of_dirtyInv` |
+  | `gemm_bf16_two_plane_sint8_coop.comp` / `gemm_bf16_two_plane_sint8_coop_moe.comp` | `coopMatWgSubgrid`, `unpackPlaneAByteX4MantLo3ToSint8Limbs32`, `evalCoopMat4PassTiledShape`, `evalCoopMat4PassMultiNTile`, `combineCoopMat4PassHorner32`, `bf16TwoPlaneCoopMatUnclobberedWSharedBytes` | `coopMat4PassTile_all_hw_shapes`, `evalCoopMat4PassMultiNTile_exact`, `combineCoopMat4PassHorner32_spec`, `bf16_two_plane_union_lds_and_vgpr_bounds_exact` (extended in `Bf16TwoPlanePrefillAndMoeCoopMat.lean`) |
+  | `epilogue_bf16_two_plane_csr_rne.comp` | `unpackStage2DirtyRecord16B`, `uvec2StickyMergeTrackDirty32`, `unpackChunkedRowCsr32`, `foldCsrNonFin`, `voronoiDirtyGateCore13`, `stickyAccI64ToBf16RneCore13_32`, `execBatchEpilogueWithIndirectColdVulkan` | `packStage2DirtyRecord16B_roundtrip`, `voronoiDirtyGateCore13_sound`, `epilogue_hot_and_indirect_cold_uvec2_split_exact`, `epilogue_batch_cold_pairs_and_1pass_block_patch_exact` |
+  | `bf16_two_plane_cold_uvec2.comp` / `bf16_two_plane_cold_moe_uvec2.comp` | `coldBlock64StagedW16`, `decodePlaneAByteMantLo3ToBf16_32`, `applyCsrWordsToBlock64`, `rowNonFinFlag`, `leafStripeUVec2Core13`, `execRowColdUVec2`, `execColdShaderRowVulkan` | `epilogue_batch_cold_pairs_and_1pass_block_patch_exact`, `leafStripeUVec2Core13_spec`, `epilogue_hot_and_indirect_cold_uvec2_split_exact`, `coldSlidingI64_224octave_cancellation_exact_witness` |
+  | `embed_dequant_bf16_two_plane.comp` | `decodePlaneAByteMantLo3ToBf16_32`, `unpackPlaneAByteX4MantLo3ToBf16x2_32`, `unpackChunkedRowCsr32`, `decodeBf16FromPlanesAndChunkedCsr` | `unpackPlaneAByteX4MantLo3ToBf16x2_32_spec`, `decodeBf16FromPlanesAndChunkedCsr_eq_raw16` |
+  | `funnel_bf16_two_plane_pass1_draft.comp` | `unpackPlaneAByteX4ToSint8Draft32`, `actTailActiveColsUVec2`, `bf16TwoPlaneDraftBlock64Bfp16Units`, `bf16TwoPlaneDraftRowRecord` | `unpackPlaneAByteX4ToSint8Draft32_spec`, `bf16_two_plane_2pass_sint8_draft_dot_exact`, `bf16TwoPlaneDraftBlock64Bfp16_eq_bf16TwoPlaneDraftUnits` |
+  | `funnel_bf16_two_plane_pass2a_max_lb.comp` | `bf16TwoPlanePrecomputedRowErrU32`, `bf16TwoPlaneFunnelErrProd`, `bf16TwoPlaneFunnelRowLbOrdDirty`, `bf16TwoPlaneFunnelMaxLbOrdDirty` | `standalone_l2_cauchy_schwarz_exact_funnel_zero_false_neg_and_pruning_exact`, `execExactFunnelVulkan_eq_native` |
+  | `funnel_bf16_two_plane_pass2b_filter_indirect.comp` | `bf16TwoPlaneFunnelRowKeepDirty`, `bf16TwoPlaneFunnelSurvRows`, `argmaxOnSurvivorList`, `execExactFunnelVulkan` | `standalone_l2_cauchy_schwarz_exact_funnel_zero_false_neg_and_pruning_exact`, `execExactFunnelVulkan_eq_native` |
   | `gemv_gemm_bf16_passthrough_int.comp` | `uvec2BitOr`, `dualBfp16PassthroughBlock64Units`, `bf16ProdLeaf`, `wrapActMatrixAsPassthrough`, `voronoiDirtyGateCore13`, `execRowVulkan` | `bf16_dual_bfp16_passthrough_block64_exact`, `execRowVulkan_eq_native_all_profiles`, `execOpVulkan_eq_native` |
   | `conv_nd_im2col_gather.comp` | `ndIndexToFlat`, `flatToNdIndex`, `ndTensorToMatrix`, `execNdBatchWorkloadVulkan` | `standalone_all_16_tensor_types_and_checkpoint_inverse_exact`, `execNdBatchWorkloadVulkan_eq_native` |
   | `moe_topk_route_combine.comp` | `moeSelectTopKIndices`, `moeCombineWeightedStickyI64`, `argmaxBf16Rounded`, `execOpVulkan` (`.moeTopK`) | `moeSelectAndCombineStickyI64_exact`, `execOpVulkan_eq_native`, `bf16_concrete_backbone_primitives_exact` |
@@ -3439,13 +3439,13 @@ theorem ceilStickyI64ToPosF32Bits_spec (s : StickyAccI64State) (eFloor : Int) (h
         rw [show (s.exp2 - f0).toNat = (s.exp2 - eFloor).toNat + 1 by dsimp [f0]; omega, show (eOut - 150 - f0).toNat = (eOut - 150 - eFloor).toNat + 1 by dsimp [f0]; omega, Nat.pow_succ, Nat.pow_succ, ← Nat.mul_assoc, ← Nat.mul_assoc] at hChain; exact Nat.le_of_mul_le_mul_right hChain (by decide : 0 < 2)
 
 
-/-! ## 1. Pure `U-D2P-BF16(pm)` Format Bijection & Strict `> 24%` Disk Reduction -/
+/-! ## 1. Pure `BF16 two-plane(pm)` Format Bijection & Strict `> 24%` Disk Reduction -/
 
-/-- Encoded `U-D2P-BF16(pm)` lane (`0 <= pm <= 4`):
+/-- Encoded `BF16 two-plane(pm)` lane (`0 <= pm <= 4`):
     - `Plane-A`: `sde4` (`4` bits: `sign` + `de ∈ [0..7]`) + `mHi` (`pm` bits),
     - `Plane-B`: `mLo` (`7 - pm` bits),
     - Row-CSR escape: `(hasEscape, escRaw16)` (`4 B` flat `(col_u16 << 16) | raw16` only when `hasEscape`). -/
-structure D2pBf16Lane where
+structure Bf16TwoPlaneLane where
   sde4      : Nat
   mHi       : Nat
   mLo       : Nat
@@ -3455,18 +3455,18 @@ structure D2pBf16Lane where
 
 /-- Exact `8`-octave in-window predicate (excluding `+0.0`, `-0.0`, subnormals, `Inf`/`NaN`,
     and the single positive-min sentinel `(sign = 0, de = 7, mant7 = 0)`). -/
-def d2pIsInWindow (eTop raw16 : Nat) : Bool :=
+def bf16TwoPlaneIsInWindow (eTop raw16 : Nat) : Bool :=
   let sign  := (raw16 / 32768) % 2
   let exp8  := (raw16 / 128) % 256
   let mant7 := raw16 % 128
   decide (1 ≤ eTop ∧ 1 ≤ exp8 ∧ exp8 < 255 ∧ exp8 ≤ eTop ∧ eTop - exp8 ≤ 7 ∧
     ¬(sign = 0 ∧ eTop - exp8 = 7 ∧ mant7 = 0))
 
-/-- Offline `U-D2P-BF16(pm)` lane encoder (`+0.0` maps to sentinel `(7, 0, 0)` with `hasEscape = false`). -/
-def encodeD2pBf16 (pm eTop raw16 : Nat) : D2pBf16Lane :=
+/-- Offline `BF16 two-plane(pm)` lane encoder (`+0.0` maps to sentinel `(7, 0, 0)` with `hasEscape = false`). -/
+def encodeBf16TwoPlane (pm eTop raw16 : Nat) : Bf16TwoPlaneLane :=
   if raw16 == 0 then
     { sde4 := 7, mHi := 0, mLo := 0, hasEscape := false, escRaw16 := 0 }
-  else if d2pIsInWindow eTop raw16 then
+  else if bf16TwoPlaneIsInWindow eTop raw16 then
     let sign  := (raw16 / 32768) % 2
     let exp8  := (raw16 / 128) % 256
     let mant7 := raw16 % 128
@@ -3480,12 +3480,12 @@ def encodeD2pBf16 (pm eTop raw16 : Nat) : D2pBf16Lane :=
     { sde4 := 7, mHi := 0, mLo := 0, hasEscape := true, escRaw16 := raw16 }
 
 /-- Disjoint `7`-bit mantissa reconstruction `(mHi << (7 - pm)) + mLo`. -/
-def d2pReconstructMant7 (pm mHi mLo : Nat) : Nat :=
+def bf16TwoPlaneReconstructMant7 (pm mHi mLo : Nat) : Nat :=
   mHi * (2 ^ (7 - pm)) + mLo
 
 /-- Exact signed `16`-bit dense integer `zDense ∈ [-32640, +32640]` (in `2^(eTop - 141)` units). -/
-def decodeD2pBf16ZDense (pm sde4 mHi mLo : Nat) : Int :=
-  let mant7 := d2pReconstructMant7 pm mHi mLo
+def decodeBf16TwoPlaneZDense (pm sde4 mHi mLo : Nat) : Int :=
+  let mant7 := bf16TwoPlaneReconstructMant7 pm mHi mLo
   if sde4 == 7 && mant7 == 0 then 0
   else
     let sign := (sde4 / 8) % 2
@@ -3494,27 +3494,27 @@ def decodeD2pBf16ZDense (pm sde4 mHi mLo : Nat) : Int :=
     if sign == 1 then -(mag : Int) else (mag : Int)
 
 /-- Unified branchless `Plane-A` `SINT8` draft weight: `((64 + 2^(5-pm)) | (mHi << (6-pm))) >> de`. -/
-def d2pDraftMag (pm de mHi : Nat) : Nat :=
+def bf16TwoPlaneDraftMag (pm de mHi : Nat) : Nat :=
   ((64 + 2 ^ (5 - pm)) ||| (mHi <<< (6 - pm))) >>> de
 
-def d2pDraftQ (pm sde4 mHi : Nat) : Int :=
+def bf16TwoPlaneDraftQ (pm sde4 mHi : Nat) : Int :=
   let sign := (sde4 / 8) % 2
   let de   := sde4 % 8
-  let mag  := d2pDraftMag pm de mHi
+  let mag  := bf16TwoPlaneDraftMag pm de mHi
   if sign == 1 then -(mag : Int) else (mag : Int)
 
 
 /-- Serialized sparse `Row-CSR` escape `(col, escRaw16)` list for one row over `[0, K)`. -/
-def d2pRowCsrList (pm : Nat) (eTop : Nat → Nat) (wRow : Nat → Nat) (K : Nat) : List (Nat × Nat) :=
+def bf16TwoPlaneRowCsrList (pm : Nat) (eTop : Nat → Nat) (wRow : Nat → Nat) (K : Nat) : List (Nat × Nat) :=
   (List.range K).filterMap fun c =>
-    let lane := encodeD2pBf16 pm (eTop (c / 64)) (wRow c)
+    let lane := encodeBf16TwoPlane pm (eTop (c / 64)) (wRow c)
     if lane.hasEscape then some (c, lane.escRaw16) else none
 
 /-- Exact `0.0`-ULP `16`-bit `BF16` lane decoder (`0` `findMSB`, `0` variable-width shifts). -/
-def decodeD2pBf16Raw16 (pm eTop : Nat) (c : D2pBf16Lane) : Nat :=
+def decodeBf16TwoPlaneRaw16 (pm eTop : Nat) (c : Bf16TwoPlaneLane) : Nat :=
   if c.hasEscape then c.escRaw16
   else
-    let mant7 := d2pReconstructMant7 pm c.mHi c.mLo
+    let mant7 := bf16TwoPlaneReconstructMant7 pm c.mHi c.mLo
     if eTop == 0 || (c.sde4 == 7 && mant7 == 0) then 0
     else
       let sign := (c.sde4 / 8) % 2
@@ -3524,40 +3524,40 @@ def decodeD2pBf16Raw16 (pm eTop : Nat) (c : D2pBf16Lane) : Nat :=
 
 /-- Exact `Plane-A` (`16 B EXP8_16 + 128*(4+pm) B`) and `Plane-B` (`128*(7-pm) B`) tile byte budgets
     and separate `16 B` `uvec4`-aligned Vulkan storage buffer sizes (`Plane-A`, `Plane-B`, `Row-CSR`, `row_offs`). -/
-def d2pPlaneABytes (pm : Nat) : Nat := 16 + 128 * (4 + pm)
-def d2pPlaneBBytes (pm : Nat) : Nat := 128 * (7 - pm)
-def d2pTileTotalBytes (nEsc : Nat) : Nat := 1424 + 4 * nEsc
-def d2pPlaneABufferBytes (pm nTiles : Nat) : Nat := ceilAlign16 (nTiles * d2pPlaneABytes pm)
-def d2pPlaneBBufferBytes (pm nTiles : Nat) : Nat := ceilAlign16 (nTiles * d2pPlaneBBytes pm)
-def d2pNumColChunks64K (K : Nat) : Nat := max 1 ((K + 65535) / 65536)
-def d2pRowCsrBufferBytes (totalEsc : Nat) : Nat := ceilAlign16 (4 * totalEsc)
-def d2pRowOffsBufferBytes (M K : Nat) : Nat := ceilAlign16 (4 * (ceilAlign16 M * d2pNumColChunks64K K + 1))
+def bf16TwoPlanePlaneABytes (pm : Nat) : Nat := 16 + 128 * (4 + pm)
+def bf16TwoPlanePlaneBBytes (pm : Nat) : Nat := 128 * (7 - pm)
+def bf16TwoPlaneTileTotalBytes (nEsc : Nat) : Nat := 1424 + 4 * nEsc
+def bf16TwoPlanePlaneABufferBytes (pm nTiles : Nat) : Nat := ceilAlign16 (nTiles * bf16TwoPlanePlaneABytes pm)
+def bf16TwoPlanePlaneBBufferBytes (pm nTiles : Nat) : Nat := ceilAlign16 (nTiles * bf16TwoPlanePlaneBBytes pm)
+def bf16TwoPlaneNumColChunks64K (K : Nat) : Nat := max 1 ((K + 65535) / 65536)
+def bf16TwoPlaneRowCsrBufferBytes (totalEsc : Nat) : Nat := ceilAlign16 (4 * totalEsc)
+def bf16TwoPlaneRowOffsBufferBytes (M K : Nat) : Nat := ceilAlign16 (4 * (ceilAlign16 M * bf16TwoPlaneNumColChunks64K K + 1))
 
-theorem d2pRowOffsBufferBytes_eq_single_chunk_of_le_64K (M K : Nat) (hLe : K ≤ 65536) :
-    d2pNumColChunks64K K = 1 ∧
-    d2pRowOffsBufferBytes M K = ceilAlign16 (4 * (ceilAlign16 M + 1)) := by
-  have h1 : d2pNumColChunks64K K = 1 := by unfold d2pNumColChunks64K; omega
-  exact ⟨h1, by unfold d2pRowOffsBufferBytes; rw [h1, Nat.mul_one]⟩
+theorem bf16TwoPlaneRowOffsBufferBytes_eq_single_chunk_of_le_64K (M K : Nat) (hLe : K ≤ 65536) :
+    bf16TwoPlaneNumColChunks64K K = 1 ∧
+    bf16TwoPlaneRowOffsBufferBytes M K = ceilAlign16 (4 * (ceilAlign16 M + 1)) := by
+  have h1 : bf16TwoPlaneNumColChunks64K K = 1 := by unfold bf16TwoPlaneNumColChunks64K; omega
+  exact ⟨h1, by unfold bf16TwoPlaneRowOffsBufferBytes; rw [h1, Nat.mul_one]⟩
 
-/-- Exact persisted bytes for ANY `2D` `[M × K]` `U-D2P-BF16(4)` tensor matching
-    `engine/src/codec/swizzled_matrix_tiles.rs::encode_d2p_pm4_bf16`:
-    `va_offset = 256 B` header, `1,424 B` tiles, `256 B`-aligned `aux_offset`, `64K`-chunked
+/-- Exact persisted bytes for ANY `2D` `[M × K]` `BF16 two-plane (subfmt 32)` tensor matching
+    `engine/src/codec/swizzled_matrix_tiles.rs::encode_bf16_two_plane_4bit`:
+    `weight_slice_offset = 256 B` header, `1,424 B` tiles, `256 B`-aligned `aux_offset`, `64K`-chunked
     `4 * (ceilAlign16 M * max 1 (ceil(K / 65536)) + 1)` `row_offs`, `256 B`-aligned `scale_offset`,
     `max(16, ceilAlign16(4 * totalEsc))` Row-CSR payload, plus `320 B` descriptor/exec metadata. -/
-def d2pTensorDiskBytes (M K totalEsc : Nat) : Nat :=
+def bf16TwoPlaneTensorDiskBytes (M K totalEsc : Nat) : Nat :=
   let nTiles      := (ceilAlign16 M / 16) * (ceilAlign64 K / 64)
   let auxOffset   := ceilAlign256 (256 + nTiles * 1424)
-  let rowOffsB    := 4 * (ceilAlign16 M * d2pNumColChunks64K K + 1)
+  let rowOffsB    := 4 * (ceilAlign16 M * bf16TwoPlaneNumColChunks64K K + 1)
   let scaleOffset := ceilAlign256 (auxOffset + rowOffsB)
-  let csrPaddedB  := max 16 (d2pRowCsrBufferBytes totalEsc)
+  let csrPaddedB  := max 16 (bf16TwoPlaneRowCsrBufferBytes totalEsc)
   scaleOffset + csrPaddedB + ceilAlign16 320
 
-theorem d2p_planes_uvec4_aligned (pm nTiles : Nat) (hPm : pm ≤ 4) :
-    d2pPlaneABufferBytes pm nTiles = nTiles * d2pPlaneABytes pm ∧
-    d2pPlaneBBufferBytes pm nTiles = nTiles * d2pPlaneBBytes pm ∧
-    d2pPlaneABufferBytes pm nTiles + d2pPlaneBBufferBytes pm nTiles = nTiles * 1424 := by
+theorem bf16_two_plane_planes_uvec4_aligned (pm nTiles : Nat) (hPm : pm ≤ 4) :
+    bf16TwoPlanePlaneABufferBytes pm nTiles = nTiles * bf16TwoPlanePlaneABytes pm ∧
+    bf16TwoPlanePlaneBBufferBytes pm nTiles = nTiles * bf16TwoPlanePlaneBBytes pm ∧
+    bf16TwoPlanePlaneABufferBytes pm nTiles + bf16TwoPlanePlaneBBufferBytes pm nTiles = nTiles * 1424 := by
   have hCase : pm = 0 ∨ pm = 1 ∨ pm = 2 ∨ pm = 3 ∨ pm = 4 := by omega
-  unfold d2pPlaneABufferBytes d2pPlaneBBufferBytes d2pPlaneABytes d2pPlaneBBytes ceilAlign16
+  unfold bf16TwoPlanePlaneABufferBytes bf16TwoPlanePlaneBBufferBytes bf16TwoPlanePlaneABytes bf16TwoPlanePlaneBBytes ceilAlign16
   rcases hCase with rfl | rfl | rfl | rfl | rfl <;> omega
 
 /-- Strict Rule-#1 offline selector: promotes compressed tensor ONLY when BOTH `candBytes < nativeBytes`
@@ -3567,14 +3567,14 @@ def selectStrictShrinkAndSpeed (candBytes nativeBytes candTime nativeTime : Nat)
 
 /-- Canonical pinned operational runtime mantissa split `pm = 4` (`8b Plane-A + 3b Plane-B = 11b`):
     - `16 B` (`4 × u32`) `EXP8_16` per-row block anchors `eTop[0..15]`,
-    - `1,024 B` (`256 × u32`) byte-aligned `uint8_t` `Plane-A` (`pa8 = (sde4 << 4) | mHi4`),
+    - `1,024 B` (`256 × u32`) byte-aligned `uint8_t` `Plane-A` (`planeAByte = (sde4 << 4) | mHi4`),
     - `384 B` (`[3][32] u32`) bit-planar `Plane-B` (`m_lo3` split across `b0_32, b1_32, b2_32`),
     totaling `1,424 B/tile` (`356 × u32 = 89 × uvec4`) with **`0` cross-`u32` straddles** and **`0` `switch (pm)` dispatch**. -/
-def d2pCanonicalPm : Nat := 4
+def bf16TwoPlaneCanonicalPm : Nat := 4
 
 /-- Pure `11`-bit VRAM-serialized dense lane (`Plane-A`: `sde4`, `mHi`; `Plane-B`: `mLo` —
     **ZERO `.hasEscape` bool, ZERO `.escRaw16` field!**). -/
-structure D2pSerializedPlaneLane where
+structure Bf16TwoPlaneSerializedPlaneLane where
   sde4 : Nat
   mHi  : Nat
   mLo  : Nat
@@ -3622,91 +3622,91 @@ private theorem packPow2SubWordRec_spec (bw : Nat) (vals : Nat → Nat) (base : 
         ← Nat.mul_assoc, Nat.add_mul_mod_self_right]
       exact ih.2 j (by omega)
 
-/-- Byte-aligned `pm = 4` `Plane-A` `uint8_t` packer & `BitVec 32` nibble extractors (`pa8 = [sign:1 | de:3 | mHi:4]`). -/
-def packPa8Byte (sde4 mHi4 : Nat) : Nat := (sde4 <<< 4) ||| mHi4
-def unpackPa8Sde4 (pa8 : Nat) : Nat := (pa8 >>> 4) &&& 15
-def unpackPa8MHi4 (pa8 : Nat) : Nat := pa8 &&& 15
+/-- Byte-aligned `pm = 4` `Plane-A` `uint8_t` packer & `BitVec 32` nibble extractors (`planeAByte = [sign:1 | de:3 | mHi:4]`). -/
+def packPlaneAByteByte (sde4 mHi4 : Nat) : Nat := (sde4 <<< 4) ||| mHi4
+def unpackPlaneAByteSde4 (planeAByte : Nat) : Nat := (planeAByte >>> 4) &&& 15
+def unpackPlaneAByteMHi4 (planeAByte : Nat) : Nat := planeAByte &&& 15
 
 /-- Operational `[16 × 64]` (`1,024`-lane) `pm = 4` (`8b + 3b = 1,424 B/tile`) VRAM tile buffer
-    matching `gpu_vulkan/common/d2p_bf16_common.glsl` bit-for-bit (`356 × u32 = 1,424 B`):
+    matching `gpu_vulkan/common/bf16_two_plane_common.glsl` bit-for-bit (`356 × u32 = 1,424 B`):
     - `eTopWords`   (`4 × u32 = 16 B`): `16` `uint8_t` row anchors `eTop[0..15]`,
-    - `pa4Words`    (`256 × u32 = 1,024 B`): `1,024` byte-aligned `pa8` lanes (`4` bytes per `u32`),
-    - `mLo3B0Words` (`32 × u32 = 128 B`): bit `0` of `m_lo3` across `1,024` lanes (`32` bits per `u32`),
-    - `mLo3B1Words` (`32 × u32 = 128 B`): bit `1` of `m_lo3` across `1,024` lanes (`32` bits per `u32`),
-    - `mLo3B2Words` (`32 × u32 = 128 B`): bit `2` of `m_lo3` across `1,024` lanes (`32` bits per `u32`). -/
-structure D2pOperationalTilePm4 where
+    - `pa4Words`    (`256 × u32 = 1,024 B`): `1,024` byte-aligned `planeAByte` lanes (`4` bytes per `u32`),
+    - `mantLo3B0Words` (`32 × u32 = 128 B`): bit `0` of `m_lo3` across `1,024` lanes (`32` bits per `u32`),
+    - `mantLo3B1Words` (`32 × u32 = 128 B`): bit `1` of `m_lo3` across `1,024` lanes (`32` bits per `u32`),
+    - `mantLo3B2Words` (`32 × u32 = 128 B`): bit `2` of `m_lo3` across `1,024` lanes (`32` bits per `u32`). -/
+structure Bf16TwoPlaneOperationalTile4Bit where
   eTopWords   : Nat → BitVec 32
   pa4Words    : Nat → BitVec 32
-  mLo3B0Words : Nat → BitVec 32
-  mLo3B1Words : Nat → BitVec 32
-  mLo3B2Words : Nat → BitVec 32
+  mantLo3B0Words : Nat → BitVec 32
+  mantLo3B1Words : Nat → BitVec 32
+  mantLo3B2Words : Nat → BitVec 32
 
-def d2pOpTileETopWords  : Nat := 4
-def d2pOpTilePa4Words   : Nat := 256
-def d2pOpTileMLo3Words  : Nat := 3 * 32
-def d2pOpTileTotalWords : Nat := d2pOpTileETopWords + d2pOpTilePa4Words + d2pOpTileMLo3Words
+def bf16TwoPlaneOpTileETopWords  : Nat := 4
+def bf16TwoPlaneOpTilePlaneA4Words   : Nat := 256
+def bf16TwoPlaneOpTileMantLo3Words  : Nat := 3 * 32
+def bf16TwoPlaneOpTileTotalWords : Nat := bf16TwoPlaneOpTileETopWords + bf16TwoPlaneOpTilePlaneA4Words + bf16TwoPlaneOpTileMantLo3Words
 
 /-- Offline `[16 × 64]` `pm = 4` operational tile serializer (`1,424 B`, `0` cross-`u32` straddles). -/
-def packOperationalTilePm4 (eTopTile : Nat → Nat)
-    (laneOf : Nat → Nat → D2pSerializedPlaneLane) : D2pOperationalTilePm4 :=
-  let flatLane : Nat → D2pSerializedPlaneLane := fun k => laneOf (k / 64) (k % 64)
+def packOperationalTile4Bit (eTopTile : Nat → Nat)
+    (laneOf : Nat → Nat → Bf16TwoPlaneSerializedPlaneLane) : Bf16TwoPlaneOperationalTile4Bit :=
+  let flatLane : Nat → Bf16TwoPlaneSerializedPlaneLane := fun k => laneOf (k / 64) (k % 64)
   { eTopWords   := fun w => BitVec.ofNat 32 (packPow2SubWord 8 eTopTile w)
     pa4Words    := fun w => BitVec.ofNat 32 (packPow2SubWord 8 (fun k =>
-                     let p := flatLane k; packPa8Byte (p.sde4 % 16) (p.mHi % 16)) w)
-    mLo3B0Words := fun w => BitVec.ofNat 32 (packPow2SubWord 1 (fun k => (flatLane k).mLo % 2) w)
-    mLo3B1Words := fun w => BitVec.ofNat 32 (packPow2SubWord 1 (fun k => ((flatLane k).mLo / 2) % 2) w)
-    mLo3B2Words := fun w => BitVec.ofNat 32 (packPow2SubWord 1 (fun k => ((flatLane k).mLo / 4) % 2) w) }
+                     let p := flatLane k; packPlaneAByteByte (p.sde4 % 16) (p.mHi % 16)) w)
+    mantLo3B0Words := fun w => BitVec.ofNat 32 (packPow2SubWord 1 (fun k => (flatLane k).mLo % 2) w)
+    mantLo3B1Words := fun w => BitVec.ofNat 32 (packPow2SubWord 1 (fun k => ((flatLane k).mLo / 2) % 2) w)
+    mantLo3B2Words := fun w => BitVec.ofNat 32 (packPow2SubWord 1 (fun k => ((flatLane k).mLo / 4) % 2) w) }
 
-/-- Direct `BitVec 32` GLSL-equivalent row-anchor & `(sde4, mHi4, mLo3)` tile unpackers (`0` `/`, `0` `%`, `0` straddles!). -/
-def unpackTileETop32 (tile : D2pOperationalTilePm4) (rLoc : Nat) : BitVec 32 :=
+/-- Direct `BitVec 32` GLSL-equivalent row-anchor & `(sde4, mHi4, mantLo3)` tile unpackers (`0` `/`, `0` `%`, `0` straddles!). -/
+def unpackTileETop32 (tile : Bf16TwoPlaneOperationalTile4Bit) (rLoc : Nat) : BitVec 32 :=
   ((tile.eTopWords (rLoc >>> 2)) >>> ((rLoc &&& 3) <<< 3)) &&& 0xFF#32
 
-def unpackOperationalTilePm4Lane32 (tile : D2pOperationalTilePm4) (rLoc cLoc : Nat) :
+def unpackOperationalTile4BitLane32 (tile : Bf16TwoPlaneOperationalTile4Bit) (rLoc cLoc : Nat) :
     BitVec 32 × BitVec 32 × BitVec 32 :=
   let k    := (rLoc <<< 6) ||| (cLoc &&& 63)
   let sh8  := (k &&& 3) <<< 3
-  let pa8  := ((tile.pa4Words (k >>> 2)) >>> sh8) &&& 0xFF#32
-  let sde4 := (pa8 >>> 4) &&& 0xF#32
-  let mHi4 := pa8 &&& 0xF#32
+  let planeAByte  := ((tile.pa4Words (k >>> 2)) >>> sh8) &&& 0xFF#32
+  let sde4 := (planeAByte >>> 4) &&& 0xF#32
+  let mHi4 := planeAByte &&& 0xF#32
   let wB   := k >>> 5
   let shB  := k &&& 31
-  let b0   := ((tile.mLo3B0Words wB) >>> shB) &&& 1#32
-  let b1   := ((tile.mLo3B1Words wB) >>> shB) &&& 1#32
-  let b2   := ((tile.mLo3B2Words wB) >>> shB) &&& 1#32
-  let mLo3 := b0 ||| (b1 <<< 1) ||| (b2 <<< 2)
-  (sde4, mHi4, mLo3)
+  let b0   := ((tile.mantLo3B0Words wB) >>> shB) &&& 1#32
+  let b1   := ((tile.mantLo3B1Words wB) >>> shB) &&& 1#32
+  let b2   := ((tile.mantLo3B2Words wB) >>> shB) &&& 1#32
+  let mantLo3 := b0 ||| (b1 <<< 1) ||| (b2 <<< 2)
+  (sde4, mHi4, mantLo3)
 
-def unpackOperationalTilePm4Lane (tile : D2pOperationalTilePm4) (rLoc cLoc : Nat) : D2pSerializedPlaneLane :=
-  let (sde4, mHi4, mLo3) := unpackOperationalTilePm4Lane32 tile rLoc cLoc
-  { sde4 := sde4.toNat, mHi := mHi4.toNat, mLo := mLo3.toNat }
+def unpackOperationalTile4BitLane (tile : Bf16TwoPlaneOperationalTile4Bit) (rLoc cLoc : Nat) : Bf16TwoPlaneSerializedPlaneLane :=
+  let (sde4, mHi4, mantLo3) := unpackOperationalTile4BitLane32 tile rLoc cLoc
+  { sde4 := sde4.toNat, mHi := mHi4.toNat, mLo := mantLo3.toNat }
 
-/-- Supporting theorem (`d2p_pm4_operational_tile_1424b_bijection_exact`):
+/-- Supporting theorem (`bf16_two_plane_4bit_operational_tile_1424b_bijection_exact`):
     Certifies the pinned `pm = 4` (`8b + 3b = 1,424 B/tile`) operational VRAM tile ABI:
-    1. Exact `1,424 B` (`356 × u32 = 16 B eTop + 1,024 B pa8 + 384 B [3][32] u32 m_lo3`) & `16 B` `uvec4` alignment,
-    2. Exact `pa8` byte & `m_lo3` `3`-plane `BitVec 32` pack/unpack bijection (`d2pReconstructMant7 4 mHi4 mLo3 = mant7`),
+    1. Exact `1,424 B` (`356 × u32 = 16 B eTop + 1,024 B planeAByte + 384 B [3][32] u32 m_lo3`) & `16 B` `uvec4` alignment,
+    2. Exact `planeAByte` byte & `m_lo3` `3`-plane `BitVec 32` pack/unpack bijection (`bf16TwoPlaneReconstructMant7 4 mHi4 mantLo3 = mant7`),
     3. Exact zero-straddle `BitVec 32` `[16 × 64]` (`rLoc < 16`, `cLoc < 64`) buffer round-trip! -/
-theorem d2p_pm4_operational_tile_1424b_bijection_exact :
-    (d2pOpTileETopWords * 4 = 16 ∧
-     d2pOpTilePa4Words * 4 = 1024 ∧
-     d2pOpTileMLo3Words * 4 = 384 ∧
-     d2pOpTileTotalWords * 4 = 1424 ∧
-     d2pPlaneABytes d2pCanonicalPm = 1040 ∧
-     d2pPlaneBBytes d2pCanonicalPm = 384) ∧
+theorem bf16_two_plane_4bit_operational_tile_1424b_bijection_exact :
+    (bf16TwoPlaneOpTileETopWords * 4 = 16 ∧
+     bf16TwoPlaneOpTilePlaneA4Words * 4 = 1024 ∧
+     bf16TwoPlaneOpTileMantLo3Words * 4 = 384 ∧
+     bf16TwoPlaneOpTileTotalWords * 4 = 1424 ∧
+     bf16TwoPlanePlaneABytes bf16TwoPlaneCanonicalPm = 1040 ∧
+     bf16TwoPlanePlaneBBytes bf16TwoPlaneCanonicalPm = 384) ∧
     (∀ mant7 : Nat, mant7 < 128 →
       let mHi4 := mant7 / 8
-      let mLo3 := mant7 % 8
-      mHi4 < 16 ∧ mLo3 < 8 ∧
-      ((mHi4 <<< 3) ||| mLo3) = mant7 ∧
-      d2pReconstructMant7 d2pCanonicalPm mHi4 mLo3 = mant7) ∧
-    (∀ (eTopTile : Nat → Nat) (laneOf : Nat → Nat → D2pSerializedPlaneLane) (rLoc cLoc : Nat),
+      let mantLo3 := mant7 % 8
+      mHi4 < 16 ∧ mantLo3 < 8 ∧
+      ((mHi4 <<< 3) ||| mantLo3) = mant7 ∧
+      bf16TwoPlaneReconstructMant7 bf16TwoPlaneCanonicalPm mHi4 mantLo3 = mant7) ∧
+    (∀ (eTopTile : Nat → Nat) (laneOf : Nat → Nat → Bf16TwoPlaneSerializedPlaneLane) (rLoc cLoc : Nat),
       rLoc < 16 → cLoc < 64 →
       eTopTile rLoc < 256 →
       (laneOf rLoc cLoc).sde4 < 16 →
       (laneOf rLoc cLoc).mHi < 16 →
       (laneOf rLoc cLoc).mLo < 8 →
-      let tile := packOperationalTilePm4 eTopTile laneOf
+      let tile := packOperationalTile4Bit eTopTile laneOf
       (unpackTileETop32 tile rLoc).toNat = eTopTile rLoc ∧
-      unpackOperationalTilePm4Lane tile rLoc cLoc = laneOf rLoc cLoc) := by
+      unpackOperationalTile4BitLane tile rLoc cLoc = laneOf rLoc cLoc) := by
   have hMask255 : ∀ (w : BitVec 32) (s : Nat), ((w >>> s) &&& 0xFF#32).toNat = (w.toNat / 2 ^ s) % 256 := by
     intro w s
     change (w.toNat >>> s) &&& 255 = (w.toNat / 2 ^ s) % 256
@@ -3721,11 +3721,11 @@ theorem d2p_pm4_operational_tile_1424b_bijection_exact :
     rw [Nat.shiftRight_eq_div_pow, show (1 : Nat) = 2 ^ 1 - 1 from rfl, Nat.and_two_pow_sub_one_eq_mod]
   refine ⟨by decide, ?_, ?_⟩
   · intro mant7 hM
-    refine ⟨by omega, by omega, ?_, by unfold d2pReconstructMant7 d2pCanonicalPm; omega⟩
+    refine ⟨by omega, by omega, ?_, by unfold bf16TwoPlaneReconstructMant7 bf16TwoPlaneCanonicalPm; omega⟩
     rw [shiftLeft_or_eq_mul_add (mant7 / 8) (mant7 % 8) 3 (by omega)]; omega
   · intro eTopTile laneOf rLoc cLoc hr hc hEt hSde hHi hLo
     dsimp only []
-    let tile := packOperationalTilePm4 eTopTile laneOf
+    let tile := packOperationalTile4Bit eTopTile laneOf
     have hRSh : rLoc >>> 2 = rLoc / 4 := by rw [Nat.shiftRight_eq_div_pow]
     have hRRem : (rLoc &&& 3) <<< 3 = 8 * (rLoc % 4) := by
       rw [show (3 : Nat) = 2 ^ 2 - 1 from rfl, Nat.and_two_pow_sub_one_eq_mod, Nat.shiftLeft_eq]; omega
@@ -3754,7 +3754,7 @@ theorem d2p_pm4_operational_tile_1424b_bijection_exact :
     have hKRem32 : k &&& 31 = k % 32 := by
       rw [show (31 : Nat) = 2 ^ 5 - 1 from rfl, Nat.and_two_pow_sub_one_eq_mod]
     let paFn : Nat → Nat := fun j =>
-      let p := laneOf (j / 64) (j % 64); packPa8Byte (p.sde4 % 16) (p.mHi % 16)
+      let p := laneOf (j / 64) (j % 64); packPlaneAByteByte (p.sde4 % 16) (p.mHi % 16)
     have hSpA := packPow2SubWordRec_spec 8 paFn ((k / 4) * 4) 4
     have hToNatA : (tile.pa4Words (k / 4)).toNat = packPow2SubWord 8 paFn (k / 4) := by
       have hLt32 : packPow2SubWord 8 paFn (k / 4) < 2 ^ 32 := hSpA.1
@@ -3763,9 +3763,9 @@ theorem d2p_pm4_operational_tile_1424b_bijection_exact :
       exact Nat.mod_eq_of_lt hLt32
     have hPaK : paFn k = (laneOf rLoc cLoc).sde4 * 16 + (laneOf rLoc cLoc).mHi := by
       dsimp only [paFn]; rw [hKDiv64, hKMod64, Nat.mod_eq_of_lt hSde, Nat.mod_eq_of_lt hHi]
-      unfold packPa8Byte; rw [shiftLeft_or_eq_mul_add _ _ 4 hHi]
+      unfold packPlaneAByteByte; rw [shiftLeft_or_eq_mul_add _ _ 4 hHi]
     have hPaKLt : paFn k < 256 := by omega
-    have hPa8Val : (((tile.pa4Words (k >>> 2)) >>> ((k &&& 3) <<< 3)) &&& 0xFF#32).toNat =
+    have hPlaneAByteVal : (((tile.pa4Words (k >>> 2)) >>> ((k &&& 3) <<< 3)) &&& 0xFF#32).toNat =
         (laneOf rLoc cLoc).sde4 * 16 + (laneOf rLoc cLoc).mHi := by
       rw [hKSh2, hKRem4, hMask255, hToNatA]
       unfold packPow2SubWord; dsimp only []
@@ -3778,11 +3778,11 @@ theorem d2p_pm4_operational_tile_1424b_bijection_exact :
     have hSpB2 := packPow2SubWordRec_spec 1 b2Fn ((k / 32) * 32) 32
     have hMod32 : ∀ x : Nat, (x % 2) % 2 ^ 32 = x % 2 := fun x =>
       Nat.mod_eq_of_lt (Nat.lt_trans (Nat.mod_lt x (by decide)) (by decide))
-    have hB0Val : (((tile.mLo3B0Words (k >>> 5)) >>> (k &&& 31)) &&& 1#32) =
+    have hB0Val : (((tile.mantLo3B0Words (k >>> 5)) >>> (k &&& 31)) &&& 1#32) =
         BitVec.ofNat 32 ((laneOf rLoc cLoc).mLo % 2) := by
       apply BitVec.eq_of_toNat_eq
       rw [hKSh5, hKRem32, hMask1]
-      have hT : (tile.mLo3B0Words (k / 32)).toNat = packPow2SubWord 1 b0Fn (k / 32) := by
+      have hT : (tile.mantLo3B0Words (k / 32)).toNat = packPow2SubWord 1 b0Fn (k / 32) := by
         have hLt32 : packPow2SubWord 1 b0Fn (k / 32) < 2 ^ 32 := hSpB0.1
         change (BitVec.ofNat 32 (packPow2SubWord 1 b0Fn (k / 32))).toNat = _
         rw [BitVec.toNat_ofNat]
@@ -3794,11 +3794,11 @@ theorem d2p_pm4_operational_tile_1424b_bijection_exact :
       rw [hSp, show (k / 32) * 32 + k % 32 = k by omega]
       dsimp only [b0Fn]; rw [hKDiv64, hKMod64, BitVec.toNat_ofNat, hMod32]
       exact Nat.mod_mod _ 2
-    have hB1Val : (((tile.mLo3B1Words (k >>> 5)) >>> (k &&& 31)) &&& 1#32) =
+    have hB1Val : (((tile.mantLo3B1Words (k >>> 5)) >>> (k &&& 31)) &&& 1#32) =
         BitVec.ofNat 32 (((laneOf rLoc cLoc).mLo / 2) % 2) := by
       apply BitVec.eq_of_toNat_eq
       rw [hKSh5, hKRem32, hMask1]
-      have hT : (tile.mLo3B1Words (k / 32)).toNat = packPow2SubWord 1 b1Fn (k / 32) := by
+      have hT : (tile.mantLo3B1Words (k / 32)).toNat = packPow2SubWord 1 b1Fn (k / 32) := by
         have hLt32 : packPow2SubWord 1 b1Fn (k / 32) < 2 ^ 32 := hSpB1.1
         change (BitVec.ofNat 32 (packPow2SubWord 1 b1Fn (k / 32))).toNat = _
         rw [BitVec.toNat_ofNat]
@@ -3810,11 +3810,11 @@ theorem d2p_pm4_operational_tile_1424b_bijection_exact :
       rw [hSp, show (k / 32) * 32 + k % 32 = k by omega]
       dsimp only [b1Fn]; rw [hKDiv64, hKMod64, BitVec.toNat_ofNat, hMod32]
       exact Nat.mod_mod _ 2
-    have hB2Val : (((tile.mLo3B2Words (k >>> 5)) >>> (k &&& 31)) &&& 1#32) =
+    have hB2Val : (((tile.mantLo3B2Words (k >>> 5)) >>> (k &&& 31)) &&& 1#32) =
         BitVec.ofNat 32 (((laneOf rLoc cLoc).mLo / 4) % 2) := by
       apply BitVec.eq_of_toNat_eq
       rw [hKSh5, hKRem32, hMask1]
-      have hT : (tile.mLo3B2Words (k / 32)).toNat = packPow2SubWord 1 b2Fn (k / 32) := by
+      have hT : (tile.mantLo3B2Words (k / 32)).toNat = packPow2SubWord 1 b2Fn (k / 32) := by
         have hLt32 : packPow2SubWord 1 b2Fn (k / 32) < 2 ^ 32 := hSpB2.1
         change (BitVec.ofNat 32 (packPow2SubWord 1 b2Fn (k / 32))).toNat = _
         rw [BitVec.toNat_ofNat]
@@ -3833,56 +3833,56 @@ theorem d2p_pm4_operational_tile_1424b_bijection_exact :
       have hC : m = 0 ∨ m = 1 ∨ m = 2 ∨ m = 3 ∨ m = 4 ∨ m = 5 ∨ m = 6 ∨ m = 7 := by omega
       rcases hC with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> decide
     refine ⟨hETopEq, ?_⟩
-    unfold unpackOperationalTilePm4Lane unpackOperationalTilePm4Lane32; dsimp only []
+    unfold unpackOperationalTile4BitLane unpackOperationalTile4BitLane32; dsimp only []
     rw [hKEq]
-    change D2pSerializedPlaneLane.mk _ _ _ = laneOf rLoc cLoc
+    change Bf16TwoPlaneSerializedPlaneLane.mk _ _ _ = laneOf rLoc cLoc
     have hSdeOut : (((((tile.pa4Words (k >>> 2)) >>> ((k &&& 3) <<< 3)) &&& 0xFF#32) >>> 4) &&& 0xF#32).toNat =
         (laneOf rLoc cLoc).sde4 := by
-      rw [hMask15, hPa8Val]; omega
+      rw [hMask15, hPlaneAByteVal]; omega
     have hHiOut : ((((tile.pa4Words (k >>> 2)) >>> ((k &&& 3) <<< 3)) &&& 0xFF#32) &&& 0xF#32).toNat =
         (laneOf rLoc cLoc).mHi := by
       have h0 := hMask15 (((tile.pa4Words (k >>> 2)) >>> ((k &&& 3) <<< 3)) &&& 0xFF#32) 0
       simp only [BitVec.ushiftRight_zero, Nat.pow_zero, Nat.div_one] at h0
-      rw [h0, hPa8Val]; omega
-    have hLoOut : ((((tile.mLo3B0Words (k >>> 5)) >>> (k &&& 31)) &&& 1#32) |||
-        ((((tile.mLo3B1Words (k >>> 5)) >>> (k &&& 31)) &&& 1#32) <<< 1) |||
-        ((((tile.mLo3B2Words (k >>> 5)) >>> (k &&& 31)) &&& 1#32) <<< 2)).toNat =
+      rw [h0, hPlaneAByteVal]; omega
+    have hLoOut : ((((tile.mantLo3B0Words (k >>> 5)) >>> (k &&& 31)) &&& 1#32) |||
+        ((((tile.mantLo3B1Words (k >>> 5)) >>> (k &&& 31)) &&& 1#32) <<< 1) |||
+        ((((tile.mantLo3B2Words (k >>> 5)) >>> (k &&& 31)) &&& 1#32) <<< 2)).toNat =
         (laneOf rLoc cLoc).mLo := by
       rw [hB0Val, hB1Val, hB2Val]; exact hMLoComb _ hLo
     rw [hSdeOut, hHiOut, hLoOut]
 
-/-- **Primary Theorem 1 (`standalone_u_d2p_bf16_format_bijection_and_disk_shrink_exact`):**
+/-- **Primary Theorem 1 (`standalone_bf16_two_plane_format_bijection_and_disk_shrink_exact`):**
     1. Disjoint `11`-bit `1,424 B` tile budgets & `16 B` `uvec4` coalescing across ALL `pm ∈ [0..4]`.
     2. Full `65,536`-pattern `0.0`-ULP `BF16` bijection AND universal `0 <= eTop <= 254` `2^-141`
        dyadic conservation (`zDense ∈ [-32640, +32640]`, `zDense * 2^eTop + escUnits = bf16UnitsAtNeg141`).
     3. Strict `> 24%` disk reduction: exact per-tile `nEsc <= 33` (`3.22%`) iff threshold, unaligned
-       `d2pTensorDiskBytes` strict Rule-#1 Passthrough safety gate, AND the universal model-agnostic
+       `bf16TwoPlaneTensorDiskBytes` strict Rule-#1 Passthrough safety gate, AND the universal model-agnostic
        multi-tensor checkpoint `> 24%` disk-reduction iff law! -/
-theorem standalone_u_d2p_bf16_format_bijection_and_disk_shrink_exact :
+theorem standalone_bf16_two_plane_format_bijection_and_disk_shrink_exact :
     -- (1) Disjoint 11-bit budgets & 16-byte uvec4 coalescing across all pm <= 4
     (∀ pm : Nat, pm ≤ 4 →
       (4 + pm) + (7 - pm) = 11 ∧
-      d2pPlaneABytes pm + d2pPlaneBBytes pm = 1424 ∧
-      d2pPlaneABytes pm % 16 = 0 ∧ d2pPlaneBBytes pm % 16 = 0) ∧
+      bf16TwoPlanePlaneABytes pm + bf16TwoPlanePlaneBBytes pm = 1424 ∧
+      bf16TwoPlanePlaneABytes pm % 16 = 0 ∧ bf16TwoPlanePlaneBBytes pm % 16 = 0) ∧
     -- (2) Full 65,536-pattern BF16 bijection & universal 0 <= eTop <= 254 dyadic identity
     (∀ (pm eTop raw16 : Nat), pm ≤ 4 → eTop ≤ 254 → raw16 < 65536 →
-      let c := encodeD2pBf16 pm eTop raw16
-      let z := decodeD2pBf16ZDense pm c.sde4 c.mHi c.mLo
+      let c := encodeBf16TwoPlane pm eTop raw16
+      let z := decodeBf16TwoPlaneZDense pm c.sde4 c.mHi c.mLo
       c.sde4 < 16 ∧ c.mHi < 2 ^ pm ∧ c.mLo < 2 ^ (7 - pm) ∧
       (raw16 = 0 → c.hasEscape = false ∧ z = 0) ∧
       (c.hasEscape = true → c.escRaw16 = raw16 ∧ z = 0) ∧
       -32640 ≤ z ∧ z ≤ 32640 ∧
-      decodeD2pBf16Raw16 pm eTop c = raw16 ∧
+      decodeBf16TwoPlaneRaw16 pm eTop c = raw16 ∧
       ((raw16 / 128) % 256 < 255 →
         z * ((2 ^ eTop : Nat) : Int) +
           (if c.hasEscape then bf16UnitsAtNeg141 c.escRaw16 else 0) =
         bf16UnitsAtNeg141 raw16)) ∧
     -- (3) Strict > 24% disk reduction: per-tile iff (nEsc <= 33), unaligned tensor Passthrough safety,
     --     and universal model-agnostic multi-tensor checkpoint > 24% iff law!
-    ((∀ nEsc : Nat, d2pTileTotalBytes nEsc * 100 < 76 * 2048 ↔ nEsc ≤ 33) ∧
+    ((∀ nEsc : Nat, bf16TwoPlaneTileTotalBytes nEsc * 100 < 76 * 2048 ↔ nEsc ≤ 33) ∧
      (∀ M K totalEsc candTime nativeTime : Nat,
        let nativeBytes := M * K * 2
-       let candBytes   := d2pTensorDiskBytes M K totalEsc
+       let candBytes   := bf16TwoPlaneTensorDiskBytes M K totalEsc
        let (stored, promoted) := selectStrictShrinkAndSpeed candBytes nativeBytes candTime nativeTime
        stored ≤ nativeBytes ∧
        (promoted = true → stored = candBytes ∧ stored < nativeBytes ∧ candTime < nativeTime) ∧
@@ -3896,7 +3896,7 @@ theorem standalone_u_d2p_bf16_format_bijection_and_disk_shrink_exact :
   · intro pm hPm
     have hCase : pm = 0 ∨ pm = 1 ∨ pm = 2 ∨ pm = 3 ∨ pm = 4 := by omega
     rcases hCase with rfl | rfl | rfl | rfl | rfl <;>
-      unfold d2pPlaneABytes d2pPlaneBBytes <;> decide
+      unfold bf16TwoPlanePlaneABytes bf16TwoPlanePlaneBBytes <;> decide
   · intro pm eTop raw16 hPm hEtMax hRaw
     have hPowSplit : 2 ^ pm * 2 ^ (7 - pm) = 128 := by
       rw [← Nat.pow_add]
@@ -3907,20 +3907,20 @@ theorem standalone_u_d2p_bf16_format_bijection_and_disk_shrink_exact :
     dsimp only []
     by_cases hr0 : raw16 = 0
     · subst hr0
-      have hEnc : encodeD2pBf16 pm eTop 0 = ⟨7, 0, 0, false, 0⟩ := by unfold encodeD2pBf16; simp
+      have hEnc : encodeBf16TwoPlane pm eTop 0 = ⟨7, 0, 0, false, 0⟩ := by unfold encodeBf16TwoPlane; simp
       rw [hEnc]
-      have hM0 : d2pReconstructMant7 pm 0 0 = 0 := by unfold d2pReconstructMant7; simp
-      have hZ0 : decodeD2pBf16ZDense pm 7 0 0 = 0 := by unfold decodeD2pBf16ZDense; simp [hM0]
-      have hR0 : decodeD2pBf16Raw16 pm eTop ⟨7, 0, 0, false, 0⟩ = 0 := by unfold decodeD2pBf16Raw16; simp [hM0]
+      have hM0 : bf16TwoPlaneReconstructMant7 pm 0 0 = 0 := by unfold bf16TwoPlaneReconstructMant7; simp
+      have hZ0 : decodeBf16TwoPlaneZDense pm 7 0 0 = 0 := by unfold decodeBf16TwoPlaneZDense; simp [hM0]
+      have hR0 : decodeBf16TwoPlaneRaw16 pm eTop ⟨7, 0, 0, false, 0⟩ = 0 := by unfold decodeBf16TwoPlaneRaw16; simp [hM0]
       have hU0 : bf16UnitsAtNeg141 0 = 0 := by decide
       simp only [hZ0, hR0, hU0]
       exact ⟨by omega, hPowHiPos, hPowLoPos, (fun _ => ⟨trivial, trivial⟩), (fun hf => by cases hf),
         by omega, by omega, trivial, (fun _ => by simp)⟩
-    · by_cases hWin : d2pIsInWindow eTop raw16 = true
+    · by_cases hWin : bf16TwoPlaneIsInWindow eTop raw16 = true
       · have hWinP : 1 ≤ eTop ∧ 1 ≤ (raw16 / 128) % 256 ∧ (raw16 / 128) % 256 < 255 ∧
             (raw16 / 128) % 256 ≤ eTop ∧ eTop - (raw16 / 128) % 256 ≤ 7 ∧
             ¬((raw16 / 32768) % 2 = 0 ∧ eTop - (raw16 / 128) % 256 = 7 ∧ raw16 % 128 = 0) :=
-          of_decide_eq_true (by unfold d2pIsInWindow at hWin; exact hWin)
+          of_decide_eq_true (by unfold bf16TwoPlaneIsInWindow at hWin; exact hWin)
         rcases hWinP with ⟨hEtPos, hExpPos, hExpFin, hExpLe, hDeLe, hNotSent⟩
         let sign  := (raw16 / 32768) % 2
         let exp8  := (raw16 / 128) % 256
@@ -3929,8 +3929,8 @@ theorem standalone_u_d2p_bf16_format_bijection_and_disk_shrink_exact :
         let sde4  := sign * 8 + de
         let mHi   := mant7 / (2 ^ (7 - pm))
         let mLo   := mant7 % (2 ^ (7 - pm))
-        have hEnc : encodeD2pBf16 pm eTop raw16 = ⟨sde4, mHi, mLo, false, 0⟩ := by
-          unfold encodeD2pBf16
+        have hEnc : encodeBf16TwoPlane pm eTop raw16 = ⟨sde4, mHi, mLo, false, 0⟩ := by
+          unfold encodeBf16TwoPlane
           have hrNe : (raw16 == 0) = false := beq_false_of_ne hr0
           simp [hrNe, hWin, sign, exp8, mant7, de, sde4, mHi, mLo]
         rw [hEnc]
@@ -3940,23 +3940,23 @@ theorem standalone_u_d2p_bf16_format_bijection_and_disk_shrink_exact :
           Nat.div_lt_of_lt_mul (by rw [Nat.mul_comm, hPowSplit]; exact hMantLt)
         have hMLoLt : mLo < 2 ^ (7 - pm) := Nat.mod_lt mant7 hPowLoPos
         have hSdeLt : sde4 < 16 := by dsimp [sde4, de]; omega
-        have hMantRec : d2pReconstructMant7 pm mHi mLo = mant7 := by
-          unfold d2pReconstructMant7; dsimp [mHi, mLo]
+        have hMantRec : bf16TwoPlaneReconstructMant7 pm mHi mLo = mant7 := by
+          unfold bf16TwoPlaneReconstructMant7; dsimp [mHi, mLo]
           have hDM := Nat.div_add_mod mant7 (2 ^ (7 - pm)); rw [Nat.mul_comm] at hDM; exact hDM
         have hNotSentLane : ¬(sde4 = 7 ∧ mant7 = 0) := by
           intro ⟨hS, hM⟩
           exact hNotSent ⟨by dsimp [sde4, de] at hS; omega, by dsimp [sde4, de] at hS; omega, hM⟩
-        have hSentBool : (sde4 == 7 && d2pReconstructMant7 pm mHi mLo == 0) = false := by
+        have hSentBool : (sde4 == 7 && bf16TwoPlaneReconstructMant7 pm mHi mLo == 0) = false := by
           rw [hMantRec]
           cases h1 : (sde4 == 7)
           · rfl
           · cases h2 : (mant7 == 0)
             · rfl
             · exact False.elim (hNotSentLane ⟨eq_of_beq h1, eq_of_beq h2⟩)
-        have hZDef : decodeD2pBf16ZDense pm sde4 mHi mLo =
+        have hZDef : decodeBf16TwoPlaneZDense pm sde4 mHi mLo =
             if sign = 1 then -(((128 + mant7) * (2 ^ (7 - de)) : Nat) : Int)
             else (((128 + mant7) * (2 ^ (7 - de)) : Nat) : Int) := by
-          unfold decodeD2pBf16ZDense; dsimp only []
+          unfold decodeBf16TwoPlaneZDense; dsimp only []
           rw [hSentBool]; simp only [Bool.false_eq_true, ↓reduceIte, hMantRec]
           have hSRec : (sde4 / 8) % 2 = sign := by dsimp [sde4, de]; omega
           have hDRec : sde4 % 8 = de := by dsimp [sde4, de]; omega
@@ -3966,13 +3966,13 @@ theorem standalone_u_d2p_bf16_format_bijection_and_disk_shrink_exact :
           have hP : 2 ^ (7 - de) ≤ 128 :=
             Nat.le_trans (Nat.pow_le_pow_right (by omega) (by omega : 7 - de ≤ 7)) (by decide)
           exact Nat.le_trans (Nat.mul_le_mul (by omega : 128 + mant7 ≤ 255) hP) (by decide)
-        have hZBnd : -32640 ≤ decodeD2pBf16ZDense pm sde4 mHi mLo ∧
-            decodeD2pBf16ZDense pm sde4 mHi mLo ≤ 32640 := by
+        have hZBnd : -32640 ≤ decodeBf16TwoPlaneZDense pm sde4 mHi mLo ∧
+            decodeBf16TwoPlaneZDense pm sde4 mHi mLo ≤ 32640 := by
           rw [hZDef]
           have hMagInt : (((128 + mant7) * 2 ^ (7 - de) : Nat) : Int) ≤ 32640 := Int.ofNat_le.mpr hMagLe
           by_cases hs1 : sign = 1 <;> (simp only [hs1, ↓reduceIte]; omega)
-        have hRawDec : decodeD2pBf16Raw16 pm eTop ⟨sde4, mHi, mLo, false, 0⟩ = raw16 := by
-          unfold decodeD2pBf16Raw16; dsimp only []
+        have hRawDec : decodeBf16TwoPlaneRaw16 pm eTop ⟨sde4, mHi, mLo, false, 0⟩ = raw16 := by
+          unfold decodeBf16TwoPlaneRaw16; dsimp only []
           have hEtNe : (eTop == 0) = false := beq_false_of_ne (by omega)
           rw [hSentBool]; simp only [Bool.false_eq_true, ↓reduceIte, hEtNe, Bool.false_or, hMantRec]
           have hSRec : (sde4 / 8) % 2 = sign := by dsimp [sde4, de]; omega
@@ -3981,7 +3981,7 @@ theorem standalone_u_d2p_bf16_format_bijection_and_disk_shrink_exact :
           dsimp [sign, exp8, mant7]
           rw [Nat.mod_eq_of_lt (by omega : raw16 / 32768 < 2)]
           omega
-        have hDyadic : decodeD2pBf16ZDense pm sde4 mHi mLo * ((2 ^ eTop : Nat) : Int) + 0 =
+        have hDyadic : decodeBf16TwoPlaneZDense pm sde4 mHi mLo * ((2 ^ eTop : Nat) : Int) + 0 =
             bf16UnitsAtNeg141 raw16 := by
           rw [hZDef]; unfold bf16UnitsAtNeg141
           have hExpNe : ((raw16 / 128) % 256 == 0) = false := beq_false_of_ne (by omega)
@@ -4003,17 +4003,17 @@ theorem standalone_u_d2p_bf16_format_bijection_and_disk_shrink_exact :
             rw [Int.add_zero, ← Int.natCast_mul, hMagEq]
         exact ⟨hSdeLt, hMHiLt, hMLoLt, (fun h0 => False.elim (hr0 h0)), (fun hf => by cases hf),
           hZBnd.1, hZBnd.2, hRawDec, (fun _ => by simpa using hDyadic)⟩
-      · have hWinF : d2pIsInWindow eTop raw16 = false := by
-          cases h : d2pIsInWindow eTop raw16 <;> simp_all
-        have hEnc : encodeD2pBf16 pm eTop raw16 = ⟨7, 0, 0, true, raw16⟩ := by
-          unfold encodeD2pBf16; simp [beq_false_of_ne hr0, hWinF]
+      · have hWinF : bf16TwoPlaneIsInWindow eTop raw16 = false := by
+          cases h : bf16TwoPlaneIsInWindow eTop raw16 <;> simp_all
+        have hEnc : encodeBf16TwoPlane pm eTop raw16 = ⟨7, 0, 0, true, raw16⟩ := by
+          unfold encodeBf16TwoPlane; simp [beq_false_of_ne hr0, hWinF]
         rw [hEnc]
-        have hM0 : d2pReconstructMant7 pm 0 0 = 0 := by unfold d2pReconstructMant7; simp
-        have hZ0 : decodeD2pBf16ZDense pm 7 0 0 = 0 := by unfold decodeD2pBf16ZDense; simp [hM0]
-        simp only [hZ0, decodeD2pBf16Raw16]
+        have hM0 : bf16TwoPlaneReconstructMant7 pm 0 0 = 0 := by unfold bf16TwoPlaneReconstructMant7; simp
+        have hZ0 : decodeBf16TwoPlaneZDense pm 7 0 0 = 0 := by unfold decodeBf16TwoPlaneZDense; simp [hM0]
+        simp only [hZ0, decodeBf16TwoPlaneRaw16]
         exact ⟨by omega, hPowHiPos, hPowLoPos, (fun h0 => False.elim (hr0 h0)),
           (fun _ => ⟨trivial, trivial⟩), by omega, by omega, by simp, (fun _ => by simp)⟩
-  · intro nEsc; unfold d2pTileTotalBytes
+  · intro nEsc; unfold bf16TwoPlaneTileTotalBytes
     constructor <;> (intro h; omega)
   · intro M K totalEsc candTime nativeTime
     unfold selectStrictShrinkAndSpeed; dsimp only []
@@ -4021,20 +4021,20 @@ theorem standalone_u_d2p_bf16_format_bijection_and_disk_shrink_exact :
     next h => exact ⟨by omega, (fun _ => ⟨rfl, h.1, h.2⟩), (fun hf => by cases hf)⟩
     next _ => exact ⟨Nat.le_refl _, (fun ht => by cases ht), (fun _ => rfl)⟩
 
-/-- Supporting theorem (`d2p_tensor_disk_shrink_with_row_offs_exact`):
-    Proves strict `> 24%` full-tensor disk shrink (`d2pTensorDiskBytes M K totalEsc * 100 < 76 * (M * K * 2)`)
-    **INCLUDING** `va_offset = 256 B`, `256 B`-aligned `aux_offset` & `scale_offset`, `64K`-chunked `row_offs`,
+/-- Supporting theorem (`bf16_two_plane_tensor_disk_shrink_with_row_offs_exact`):
+    Proves strict `> 24%` full-tensor disk shrink (`bf16TwoPlaneTensorDiskBytes M K totalEsc * 100 < 76 * (M * K * 2)`)
+    **INCLUDING** `weight_slice_offset = 256 B`, `256 B`-aligned `aux_offset` & `scale_offset`, `64K`-chunked `row_offs`,
     `max(16, ceilAlign16(4 * totalEsc))` Row-CSR, AND the `320 B` descriptor/exec metadata:
     1. At `totalEsc ≤ 32 * nTiles` (`3.125%` escapes), holds for ALL aligned `[M × K]` tensors with `M ≥ 1024, K ≥ 4096`.
     2. At `totalEsc ≤ 31 * nTiles` (`3.027%` escapes), holds for ALL aligned `[M × K]` tensors with `M ≥ 256, K ≥ 1024`! -/
-theorem d2p_tensor_disk_shrink_with_row_offs_exact (mB kB totalEsc : Nat) :
+theorem bf16_two_plane_tensor_disk_shrink_with_row_offs_exact (mB kB totalEsc : Nat) :
     let M := 16 * mB
     let K := 64 * kB
     let nTiles := mB * kB
     (64 ≤ mB → 64 ≤ kB → totalEsc ≤ 32 * nTiles →
-      d2pTensorDiskBytes M K totalEsc * 100 < 76 * (M * K * 2)) ∧
+      bf16TwoPlaneTensorDiskBytes M K totalEsc * 100 < 76 * (M * K * 2)) ∧
     (16 ≤ mB → 16 ≤ kB → totalEsc ≤ 31 * nTiles →
-      d2pTensorDiskBytes M K totalEsc * 100 < 76 * (M * K * 2)) := by
+      bf16TwoPlaneTensorDiskBytes M K totalEsc * 100 < 76 * (M * K * 2)) := by
   have hCeil16 : ceilAlign16 (16 * mB) = 16 * mB := by unfold ceilAlign16; omega
   have hCeil64 : ceilAlign64 (64 * kB) = 64 * kB := by unfold ceilAlign64; omega
   have hDiv16 : (16 * mB) / 16 = mB := by omega
@@ -4044,12 +4044,12 @@ theorem d2p_tensor_disk_shrink_with_row_offs_exact (mB kB totalEsc : Nat) :
       rw [Nat.mul_assoc 16 mB (64 * kB), Nat.mul_left_comm mB 64 kB, ← Nat.mul_assoc 16 64 (mB * kB)]
     rw [e1, Nat.mul_comm _ 2, ← Nat.mul_assoc]
   have hCeil256Le : ∀ n : Nat, ceilAlign256 n ≤ n + 255 := fun n => by unfold ceilAlign256; omega
-  have hCsrLe : max 16 (d2pRowCsrBufferBytes totalEsc) ≤ 4 * totalEsc + 16 := by
-    unfold d2pRowCsrBufferBytes ceilAlign16; omega
-  have hOffsLe : 16 ≤ kB → 4 * (16 * mB * d2pNumColChunks64K (64 * kB) + 1) ≤ 4 * (mB * kB) + 4 := fun hk => by
-    have hCh16 : 16 * d2pNumColChunks64K (64 * kB) ≤ kB := by unfold d2pNumColChunks64K; omega
-    have hMul : mB * (16 * d2pNumColChunks64K (64 * kB)) ≤ mB * kB := Nat.mul_le_mul_left mB hCh16
-    have hRew : 16 * mB * d2pNumColChunks64K (64 * kB) = mB * (16 * d2pNumColChunks64K (64 * kB)) := by
+  have hCsrLe : max 16 (bf16TwoPlaneRowCsrBufferBytes totalEsc) ≤ 4 * totalEsc + 16 := by
+    unfold bf16TwoPlaneRowCsrBufferBytes ceilAlign16; omega
+  have hOffsLe : 16 ≤ kB → 4 * (16 * mB * bf16TwoPlaneNumColChunks64K (64 * kB) + 1) ≤ 4 * (mB * kB) + 4 := fun hk => by
+    have hCh16 : 16 * bf16TwoPlaneNumColChunks64K (64 * kB) ≤ kB := by unfold bf16TwoPlaneNumColChunks64K; omega
+    have hMul : mB * (16 * bf16TwoPlaneNumColChunks64K (64 * kB)) ≤ mB * kB := Nat.mul_le_mul_left mB hCh16
+    have hRew : 16 * mB * bf16TwoPlaneNumColChunks64K (64 * kB) = mB * (16 * bf16TwoPlaneNumColChunks64K (64 * kB)) := by
       rw [Nat.mul_assoc, Nat.mul_left_comm 16 mB]
     rw [hRew]; omega
   have hHdrEq : ceilAlign16 320 = 320 := by decide
@@ -4057,20 +4057,20 @@ theorem d2p_tensor_disk_shrink_with_row_offs_exact (mB kB totalEsc : Nat) :
   · intro hm hk hEsc
     have hO := hOffsLe (by omega)
     have hTilesGe : 4096 ≤ mB * kB := Nat.mul_le_mul hm hk
-    unfold d2pTensorDiskBytes
+    unfold bf16TwoPlaneTensorDiskBytes
     rw [hCeil16, hCeil64, hDiv16, hDiv64, hNatEq, hHdrEq]
     dsimp only []
     have hA1 := hCeil256Le (256 + mB * kB * 1424)
-    have hA2 := hCeil256Le (ceilAlign256 (256 + mB * kB * 1424) + 4 * (16 * mB * d2pNumColChunks64K (64 * kB) + 1))
+    have hA2 := hCeil256Le (ceilAlign256 (256 + mB * kB * 1424) + 4 * (16 * mB * bf16TwoPlaneNumColChunks64K (64 * kB) + 1))
     omega
   · intro hm hk hEsc
     have hO := hOffsLe hk
     have hTilesGe : 256 ≤ mB * kB := Nat.mul_le_mul hm hk
-    unfold d2pTensorDiskBytes
+    unfold bf16TwoPlaneTensorDiskBytes
     rw [hCeil16, hCeil64, hDiv16, hDiv64, hNatEq, hHdrEq]
     dsimp only []
     have hA1 := hCeil256Le (256 + mB * kB * 1424)
-    have hA2 := hCeil256Le (ceilAlign256 (256 + mB * kB * 1424) + 4 * (16 * mB * d2pNumColChunks64K (64 * kB) + 1))
+    have hA2 := hCeil256Le (ceilAlign256 (256 + mB * kB * 1424) + 4 * (16 * mB * bf16TwoPlaneNumColChunks64K (64 * kB) + 1))
     omega
 
 /-! ## 2. Exhaustive `16`-Type `BF16` Tensor Taxonomy & Multi-Tensor Reverse Checkpoint Inverse -/
@@ -4103,7 +4103,7 @@ def allBf16TensorTypes : List UniversalBf16TensorType :=
    .outputLmHead, .tiedEmbedLmHead, .moeRouterGate, .moeExpert2D, .moeExpert3D,
    .conv1d, .conv2d, .conv3d, .ssmRecurrence, .norm1D, .scalarOrBias1D]
 
-/-- Canonical execution strategy per tensor type (`Passthrough` for tiny 1D vectors; `U-D2P-BF16`
+/-- Canonical execution strategy per tensor type (`Passthrough` for tiny 1D vectors; `BF16 two-plane`
     with optional `ExactFunnel` for `outputLmHead` / `tiedEmbedLmHead`). -/
 def defaultUsePassthrough : UniversalBf16TensorType → Bool
   | .norm1D | .scalarOrBias1D => true
@@ -4133,7 +4133,7 @@ def packRowCsrWord32 (colLo16 raw16 : Nat) : BitVec 32 :=
 def unpackRowCsrColLo32 (w : BitVec 32) : BitVec 32 := w >>> 16
 def unpackRowCsrRaw16_32 (w : BitVec 32) : BitVec 32 := w &&& 65535#32
 
-/-- Direct GLSL `epilogue_d2p_csr_rne.comp` / `embed_dequant_d2p_bf16.comp` `32`-bit `Row-CSR` unpacker:
+/-- Direct GLSL `epilogue_bf16_two_plane_csr_rne.comp` / `embed_dequant_bf16_two_plane.comp` `32`-bit `Row-CSR` unpacker:
     reconstructs `(fullCol32, raw16_32) = ((chunkIdx32 << 16) + (csrWord32 >> 16), csrWord32 & 0xFFFFu)`
     with `0` `16`-bit column wrap across arbitrary `K < 2^24` and `K < 2^32` (wide `Conv3d` / Diffusion!). -/
 def unpackChunkedRowCsr32 (chunkIdx32 csrWord32 : BitVec 32) : BitVec 32 × BitVec 32 :=
@@ -4168,11 +4168,11 @@ theorem unpackChunkedRowCsr32_sound (K col raw16 : Nat)
     let chunk := col / 65536
     let w := packRowCsrWord32 (col % 65536) raw16
     let u := unpackChunkedRowCsr32 (BitVec.ofNat 32 chunk) w
-    chunk < d2pNumColChunks64K K ∧
+    chunk < bf16TwoPlaneNumColChunks64K K ∧
     u.1.toNat = col ∧
     u.2.toNat = raw16 ∧
     (K ≤ 2 ^ 24 → col < 2 ^ 24 ∧ u.1.toNat = col) := by
-  have hCh : col / 65536 < d2pNumColChunks64K K := by unfold d2pNumColChunks64K; omega
+  have hCh : col / 65536 < bf16TwoPlaneNumColChunks64K K := by unfold bf16TwoPlaneNumColChunks64K; omega
   have hP := packRowCsrWord32_unpack_mod (col % 65536) raw16
   have hBase : (BitVec.ofNat 32 (col / 65536) <<< 16).toNat = (col / 65536) * 65536 := by
     rw [BitVec.toNat_shiftLeft, BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by omega : col / 65536 < 2 ^ 32), Nat.shiftLeft_eq]
@@ -4185,12 +4185,12 @@ theorem unpackChunkedRowCsr32_sound (K col raw16 : Nat)
   exact ⟨hCh, hU1, hU2, fun _ => ⟨by omega, hU1⟩⟩
 
 /-- Serialized `BitVec 32` `64K`-chunked `Row-CSR` words for column chunk `chunk` (`[65536 * chunk, min K (65536 * (chunk + 1)))`). -/
-def d2pRowCsrChunkWords (pm : Nat) (eTop : Nat → Nat) (wRow : Nat → Nat) (K chunk : Nat) : List (BitVec 32) :=
+def bf16TwoPlaneRowCsrChunkWords (pm : Nat) (eTop : Nat → Nat) (wRow : Nat → Nat) (K chunk : Nat) : List (BitVec 32) :=
   let base := 65536 * chunk
   let len  := min 65536 (K - base)
   (List.range len).filterMap fun off =>
     let c := base + off
-    let lane := encodeD2pBf16 pm (eTop (c / 64)) (wRow c)
+    let lane := encodeBf16TwoPlane pm (eTop (c / 64)) (wRow c)
     if lane.hasEscape then some (packRowCsrWord32 off lane.escRaw16) else none
 
 def unpackChunkedRowCsrPrefix (rowChunks : Nat → List (BitVec 32)) : Nat → List (Nat × Nat)
@@ -4200,23 +4200,23 @@ def unpackChunkedRowCsrPrefix (rowChunks : Nat → List (BitVec 32)) : Nat → L
       (rowChunks ch).map fun w => (65536 * ch + (unpackRowCsrColLo32 w).toNat, (unpackRowCsrRaw16_32 w).toNat)
 
 def unpackChunkedRowCsrList (K : Nat) (rowChunks : Nat → List (BitVec 32)) : List (Nat × Nat) :=
-  unpackChunkedRowCsrPrefix rowChunks (d2pNumColChunks64K K)
+  unpackChunkedRowCsrPrefix rowChunks (bf16TwoPlaneNumColChunks64K K)
 
-private theorem unpackChunkedRowCsrList_eq_d2pRowCsrList (pm : Nat) (eTop : Nat → Nat) (wRow : Nat → Nat)
+private theorem unpackChunkedRowCsrList_eq_bf16TwoPlaneRowCsrList (pm : Nat) (eTop : Nat → Nat) (wRow : Nat → Nat)
     (K : Nat) (hW : ∀ c, c < K → wRow c < 65536) :
-    unpackChunkedRowCsrList K (d2pRowCsrChunkWords pm eTop wRow K) = d2pRowCsrList pm eTop wRow K := by
+    unpackChunkedRowCsrList K (bf16TwoPlaneRowCsrChunkWords pm eTop wRow K) = bf16TwoPlaneRowCsrList pm eTop wRow K := by
   let f : Nat → Option (Nat × Nat) := fun c =>
-    let lane := encodeD2pBf16 pm (eTop (c / 64)) (wRow c)
+    let lane := encodeBf16TwoPlane pm (eTop (c / 64)) (wRow c)
     if lane.hasEscape then some (c, lane.escRaw16) else none
   have hFilterApp : ∀ (a b : List Nat), (a ++ b).filterMap f = a.filterMap f ++ b.filterMap f := by
     intro a b; induction a with | nil => rfl | cons x _ ih => simp only [List.cons_append, List.filterMap_cons]; cases f x <;> simp [ih]
   have hFilterAppW : ∀ (g : Nat → Option (BitVec 32)) (a b : List Nat), (a ++ b).filterMap g = a.filterMap g ++ b.filterMap g := by
     intro g a b; induction a with | nil => rfl | cons x _ ih => simp only [List.cons_append, List.filterMap_cons]; cases g x <;> simp [ih]
-  have hEscLt : ∀ raw16, raw16 < 65536 → ∀ et, (encodeD2pBf16 pm et raw16).escRaw16 < 65536 := fun raw16 hLt et => by
-    by_cases h0 : raw16 == 0 <;> by_cases hW2 : d2pIsInWindow et raw16 <;> simp [encodeD2pBf16, h0, hW2, hLt]
+  have hEscLt : ∀ raw16, raw16 < 65536 → ∀ et, (encodeBf16TwoPlane pm et raw16).escRaw16 < 65536 := fun raw16 hLt et => by
+    by_cases h0 : raw16 == 0 <;> by_cases hW2 : bf16TwoPlaneIsInWindow et raw16 <;> simp [encodeBf16TwoPlane, h0, hW2, hLt]
   have hChunkMap : ∀ (base len : Nat), len ≤ 65536 → base + len ≤ K →
       (((List.range len).filterMap fun off =>
-          let c := base + off; let lane := encodeD2pBf16 pm (eTop (c / 64)) (wRow c)
+          let c := base + off; let lane := encodeBf16TwoPlane pm (eTop (c / 64)) (wRow c)
           if lane.hasEscape then some (packRowCsrWord32 off lane.escRaw16) else none).map fun w =>
         (base + (unpackRowCsrColLo32 w).toNat, (unpackRowCsrRaw16_32 w).toNat)) =
       ((List.range len).map fun off => base + off).filterMap f := by
@@ -4226,40 +4226,40 @@ private theorem unpackChunkedRowCsrList_eq_d2pRowCsrList (pm : Nat) (eTop : Nat 
       intro hLe64 hLeK
       rw [List.range_succ, hFilterAppW, List.map_append, List.map_append, hFilterApp, ih (by omega) (by omega)]
       congr 1; dsimp only [List.map, List.filterMap, f]
-      by_cases hE : (encodeD2pBf16 pm (eTop ((base + k) / 64)) (wRow (base + k))).hasEscape = true
+      by_cases hE : (encodeBf16TwoPlane pm (eTop ((base + k) / 64)) (wRow (base + k))).hasEscape = true
       · simp only [hE, ↓reduceIte, List.map]
-        have hP := packRowCsrWord32_unpack_mod k (encodeD2pBf16 pm (eTop ((base + k) / 64)) (wRow (base + k))).escRaw16
+        have hP := packRowCsrWord32_unpack_mod k (encodeBf16TwoPlane pm (eTop ((base + k) / 64)) (wRow (base + k))).escRaw16
         have hRawLt := hEscLt (wRow (base + k)) (hW (base + k) (by omega)) (eTop ((base + k) / 64))
         rw [hP.2.1, hP.2.2, Nat.mod_eq_of_lt (by omega : k < 65536), Nat.mod_eq_of_lt hRawLt]
       · simp [hE]
   have hRangeShift : ∀ a b : Nat, List.range a ++ (List.range b).map (fun off => a + off) = List.range (a + b) := by
     intro a b; induction b with | zero => simp | succ m ih => rw [List.range_succ, List.map_append, List.map_singleton, ← List.append_assoc, ih, ← Nat.add_assoc, ← List.range_succ]
-  have hPref : ∀ n : Nat, unpackChunkedRowCsrPrefix (d2pRowCsrChunkWords pm eTop wRow K) n = (List.range (min K (65536 * n))).filterMap f := by
+  have hPref : ∀ n : Nat, unpackChunkedRowCsrPrefix (bf16TwoPlaneRowCsrChunkWords pm eTop wRow K) n = (List.range (min K (65536 * n))).filterMap f := by
     intro n; induction n with
     | zero => rw [show min K (65536 * 0) = 0 by omega]; rfl
     | succ ch ih =>
       unfold unpackChunkedRowCsrPrefix; rw [ih]
       by_cases hGe : K ≤ 65536 * ch
-      · unfold d2pRowCsrChunkWords; dsimp only []
+      · unfold bf16TwoPlaneRowCsrChunkWords; dsimp only []
         rw [show min K (65536 * ch) = K by omega, show min K (65536 * (ch + 1)) = K by omega, show min 65536 (K - 65536 * ch) = 0 by omega]; simp
       · let len := min 65536 (K - 65536 * ch)
-        unfold d2pRowCsrChunkWords; dsimp only []
+        unfold bf16TwoPlaneRowCsrChunkWords; dsimp only []
         rw [show min K (65536 * ch) = 65536 * ch by omega, hChunkMap (65536 * ch) len (by dsimp [len]; omega) (by dsimp [len]; omega),
           ← hFilterApp, hRangeShift, show 65536 * ch + len = min K (65536 * (ch + 1)) by dsimp [len]; omega]
-  unfold unpackChunkedRowCsrList d2pRowCsrList
-  change unpackChunkedRowCsrPrefix (d2pRowCsrChunkWords pm eTop wRow K) (d2pNumColChunks64K K) = (List.range K).filterMap f
-  rw [hPref (d2pNumColChunks64K K), show min K (65536 * d2pNumColChunks64K K) = K by unfold d2pNumColChunks64K; omega]
+  unfold unpackChunkedRowCsrList bf16TwoPlaneRowCsrList
+  change unpackChunkedRowCsrPrefix (bf16TwoPlaneRowCsrChunkWords pm eTop wRow K) (bf16TwoPlaneNumColChunks64K K) = (List.range K).filterMap f
+  rw [hPref (bf16TwoPlaneNumColChunks64K K), show min K (65536 * bf16TwoPlaneNumColChunks64K K) = K by unfold bf16TwoPlaneNumColChunks64K; omega]
 
-/-- Pure VRAM dequantizer (`embed_dequant_d2p_bf16.comp`) recovering exact `16`-bit `BF16` weights strictly
-    from serialized `pm = 4` `(sde4, mHi4, mLo3)` planes + the single `64K` `BitVec 32` `Row-CSR` chunk
+/-- Pure VRAM dequantizer (`embed_dequant_bf16_two_plane.comp`) recovering exact `16`-bit `BF16` weights strictly
+    from serialized `pm = 4` `(sde4, mHi4, mantLo3)` planes + the single `64K` `BitVec 32` `Row-CSR` chunk
     `chunkWords = Q.rowCsrChunks r (col / 65536)` (**ZERO `.hasEscape`, ZERO `.escRaw16`, ZERO `16`-bit column wrap!**). -/
-def decodeBf16FromPlanesAndChunkedCsr (eTop col : Nat) (p : D2pSerializedPlaneLane)
+def decodeBf16FromPlanesAndChunkedCsr (eTop col : Nat) (p : Bf16TwoPlaneSerializedPlaneLane)
     (chunkWords : List (BitVec 32)) : Nat :=
   let targetLo := BitVec.ofNat 32 (col % 65536)
   match chunkWords.find? (fun w => unpackRowCsrColLo32 w == targetLo) with
   | some w => (unpackRowCsrRaw16_32 w).toNat
   | none =>
-    let mant7 := d2pReconstructMant7 d2pCanonicalPm p.mHi p.mLo
+    let mant7 := bf16TwoPlaneReconstructMant7 bf16TwoPlaneCanonicalPm p.mHi p.mLo
     if eTop == 0 || (p.sde4 == 7 && mant7 == 0) then 0
     else
       let sign := (p.sde4 / 8) % 2
@@ -4267,19 +4267,19 @@ def decodeBf16FromPlanesAndChunkedCsr (eTop col : Nat) (p : D2pSerializedPlaneLa
       let exp8 := eTop - de
       sign * 32768 + exp8 * 128 + mant7
 
-private theorem d2pRowCsrChunkWords_find_eq (pm : Nat) (eTop : Nat → Nat) (wRow : Nat → Nat) (K col : Nat) :
+private theorem bf16TwoPlaneRowCsrChunkWords_find_eq (pm : Nat) (eTop : Nat → Nat) (wRow : Nat → Nat) (K col : Nat) :
     let chunk := col / 65536
     let targetLo := BitVec.ofNat 32 (col % 65536)
-    (d2pRowCsrChunkWords pm eTop wRow K chunk).find? (fun w => unpackRowCsrColLo32 w == targetLo) =
+    (bf16TwoPlaneRowCsrChunkWords pm eTop wRow K chunk).find? (fun w => unpackRowCsrColLo32 w == targetLo) =
       if col < K then
-        let lane := encodeD2pBf16 pm (eTop (col / 64)) (wRow col)
+        let lane := encodeBf16TwoPlane pm (eTop (col / 64)) (wRow col)
         if lane.hasEscape then some (packRowCsrWord32 (col % 65536) lane.escRaw16) else none
       else none := by
-  unfold d2pRowCsrChunkWords
+  unfold bf16TwoPlaneRowCsrChunkWords
   let chunk := col / 65536; let base := 65536 * chunk; let off := col % 65536
   let targetLo := BitVec.ofNat 32 off; let len := min 65536 (K - base)
   let g : Nat → Option (BitVec 32) := fun j =>
-    let c := base + j; let lane := encodeD2pBf16 pm (eTop (c / 64)) (wRow c)
+    let c := base + j; let lane := encodeBf16TwoPlane pm (eTop (c / 64)) (wRow c)
     if lane.hasEscape then some (packRowCsrWord32 j lane.escRaw16) else none
   let pred : BitVec 32 → Bool := fun w => unpackRowCsrColLo32 w == targetLo
   have hOffLt : off < 65536 := by dsimp [off]; omega
@@ -4298,7 +4298,7 @@ private theorem d2pRowCsrChunkWords_find_eq (pm : Nat) (eTop : Nat → Nat) (wRo
     intro a b; induction a with | nil => rfl | cons x _ ih => simp only [List.cons_append, List.filterMap_cons]; cases g x <;> simp [ih]
   have hOneNe : ∀ j, j < 65536 → j ≠ off → (([j].filterMap g).find? pred) = none := fun j hj hNe => by
     dsimp only [g, List.filterMap]
-    by_cases hE : (encodeD2pBf16 pm (eTop ((base + j) / 64)) (wRow (base + j))).hasEscape = true
+    by_cases hE : (encodeBf16TwoPlane pm (eTop ((base + j) / 64)) (wRow (base + j))).hasEscape = true
     · simp [hE, hPred j _ hj, beq_false_of_ne hNe]
     · simp [hE]
   have hNone : ∀ n, n ≤ 65536 → (∀ j, j < n → j ≠ off) → ((List.range n).filterMap g).find? pred = none := by
@@ -4316,7 +4316,7 @@ private theorem d2pRowCsrChunkWords_find_eq (pm : Nat) (eTop : Nat → Nat) (wRo
         by_cases hEq : off = k
         · rw [← hEq, List.range_succ, hFilterApp, hFindApp, hNone off (by omega) (fun _ hj => by omega)]
           dsimp only [g, List.filterMap]
-          by_cases hE : (encodeD2pBf16 pm (eTop ((base + off) / 64)) (wRow (base + off))).hasEscape = true
+          by_cases hE : (encodeBf16TwoPlane pm (eTop ((base + off) / 64)) (wRow (base + off))).hasEscape = true
           · simp [hE, hPred off _ hOffLt]
           · simp [hE]
         · rw [List.range_succ, hFilterApp, hFindApp, ih (by omega) (by omega)]
@@ -4328,7 +4328,7 @@ private theorem d2pRowCsrChunkWords_find_eq (pm : Nat) (eTop : Nat → Nat) (wRo
   · simp only [hCol, ↓reduceIte]
     exact hNone len (by dsimp [len]; omega) (fun j hj => by dsimp [len, base, chunk, off] at hj; omega)
 
-/-- Quantized `U-D2P-BF16(4)` (`pm = 4` pinned: `1,024 B` byte-aligned `pa8` + `384 B` `[3][32] u32`
+/-- Quantized `BF16 two-plane (subfmt 32)` (`pm = 4` pinned: `1,024 B` byte-aligned `planeAByte` + `384 B` `[3][32] u32`
     bit-planar `m_lo3` + `16 B` `EXP8_16 eTop` = `1,424 B/tile`) runtime checkpoint tensor,
     storing strictly `BitVec 32` operational VRAM tiles + `64K`-chunked `BitVec 32` `Row-CSR` words
     (`0` runtime `pm` field, `0` `.hasEscape` / `.escRaw16` ghost fields, `0` unbounded `Nat × Nat` CSR!). -/
@@ -4337,17 +4337,17 @@ structure QuantizedBf16Tensor where
   M             : Nat
   K             : Nat
   isPassthrough : Bool
-  tiles         : Nat → Nat → D2pOperationalTilePm4
+  tiles         : Nat → Nat → Bf16TwoPlaneOperationalTile4Bit
   rowCsrChunks  : Nat → Nat → List (BitVec 32)
   passthruRaw16 : Nat → Nat → Nat
 
 def QuantizedBf16Tensor.tileETop (Q : QuantizedBf16Tensor) (r blk : Nat) : Nat :=
   (unpackTileETop32 (Q.tiles (r / 16) blk) (r % 16)).toNat
 
-def QuantizedBf16Tensor.lanePlanes (Q : QuantizedBf16Tensor) (r c : Nat) : D2pSerializedPlaneLane :=
-  unpackOperationalTilePm4Lane (Q.tiles (r / 16) (c / 64)) (r % 16) (c % 64)
+def QuantizedBf16Tensor.lanePlanes (Q : QuantizedBf16Tensor) (r c : Nat) : Bf16TwoPlaneSerializedPlaneLane :=
+  unpackOperationalTile4BitLane (Q.tiles (r / 16) (c / 64)) (r % 16) (c % 64)
 
-/-- Offline quantization map (`BF16` tensor → pinned `pm = 4` `1,424 B/tile` `D2pOperationalTilePm4`
+/-- Offline quantization map (`BF16` tensor → pinned `pm = 4` `1,424 B/tile` `Bf16TwoPlaneOperationalTile4Bit`
     + `64K`-chunked `BitVec 32` `Row-CSR` or `Passthrough`). -/
 def quantizeBf16Tensor (isPassthrough : Bool) (eTop : Nat → Nat → Nat)
     (T : Bf16InputTensor) : QuantizedBf16Tensor :=
@@ -4356,21 +4356,21 @@ def quantizeBf16Tensor (isPassthrough : Bool) (eTop : Nat → Nat → Nat)
     K             := T.K
     isPassthrough := isPassthrough
     tiles         := fun tm tk =>
-      packOperationalTilePm4
+      packOperationalTile4Bit
         (fun rLoc => eTop (16 * tm + rLoc) tk)
         (fun rLoc cLoc =>
           let r := 16 * tm + rLoc
           let c := 64 * tk + cLoc
-          let lane := encodeD2pBf16 d2pCanonicalPm (eTop r tk) (paddedTensorRaw16 T r c)
+          let lane := encodeBf16TwoPlane bf16TwoPlaneCanonicalPm (eTop r tk) (paddedTensorRaw16 T r c)
           { sde4 := lane.sde4, mHi := lane.mHi, mLo := lane.mLo })
-    rowCsrChunks  := fun r ch => d2pRowCsrChunkWords d2pCanonicalPm (eTop r) (fun c => paddedTensorRaw16 T r c) T.K ch
+    rowCsrChunks  := fun r ch => bf16TwoPlaneRowCsrChunkWords bf16TwoPlaneCanonicalPm (eTop r) (fun c => paddedTensorRaw16 T r c) T.K ch
     passthruRaw16 := fun r c => paddedTensorRaw16 T r c }
 
 private theorem quantizeBf16Tensor_tile_lookup (isPt : Bool) (eTop : Nat → Nat → Nat)
     (T : Bf16InputTensor) (r c : Nat)
     (hEt : ∀ row b, eTop row b ≤ 254) (hVal : T.valid) :
     let Q := quantizeBf16Tensor isPt eTop T
-    let lane := encodeD2pBf16 d2pCanonicalPm (eTop r (c / 64)) (paddedTensorRaw16 T r c)
+    let lane := encodeBf16TwoPlane bf16TwoPlaneCanonicalPm (eTop r (c / 64)) (paddedTensorRaw16 T r c)
     Q.tileETop r (c / 64) = eTop r (c / 64) ∧
     Q.lanePlanes r c = ⟨lane.sde4, lane.mHi, lane.mLo⟩ := by
   have hPadLt : ∀ row col, paddedTensorRaw16 T row col < 65536 := fun row col => by
@@ -4378,28 +4378,28 @@ private theorem quantizeBf16Tensor_tile_lookup (isPt : Bool) (eTop : Nat → Nat
     by_cases hIn : row < T.M ∧ col < T.K
     · simp only [hIn, and_self, ↓reduceIte]; exact hVal row col hIn.1 hIn.2
     · simp only [hIn, ↓reduceIte]; decide
-  have hEnc := standalone_u_d2p_bf16_format_bijection_and_disk_shrink_exact.2.1
-    d2pCanonicalPm (eTop r (c / 64)) (paddedTensorRaw16 T r c) (by decide) (hEt r (c / 64)) (hPadLt r c)
+  have hEnc := standalone_bf16_two_plane_format_bijection_and_disk_shrink_exact.2.1
+    bf16TwoPlaneCanonicalPm (eTop r (c / 64)) (paddedTensorRaw16 T r c) (by decide) (hEt r (c / 64)) (hPadLt r c)
   have hR : 16 * (r / 16) + r % 16 = r := by omega
   have hC : 64 * (c / 64) + c % 64 = c := by omega
   let eTopTile : Nat → Nat := fun rLoc => eTop (16 * (r / 16) + rLoc) (c / 64)
-  let laneOf : Nat → Nat → D2pSerializedPlaneLane := fun rLoc cLoc =>
+  let laneOf : Nat → Nat → Bf16TwoPlaneSerializedPlaneLane := fun rLoc cLoc =>
     let row := 16 * (r / 16) + rLoc
     let col := 64 * (c / 64) + cLoc
-    let lane := encodeD2pBf16 d2pCanonicalPm (eTop row (c / 64)) (paddedTensorRaw16 T row col)
+    let lane := encodeBf16TwoPlane bf16TwoPlaneCanonicalPm (eTop row (c / 64)) (paddedTensorRaw16 T row col)
     { sde4 := lane.sde4, mHi := lane.mHi, mLo := lane.mLo }
-  have hBij := d2p_pm4_operational_tile_1424b_bijection_exact.2.2 eTopTile laneOf (r % 16) (c % 64)
+  have hBij := bf16_two_plane_4bit_operational_tile_1424b_bijection_exact.2.2 eTopTile laneOf (r % 16) (c % 64)
     (by omega) (by omega)
     (by dsimp [eTopTile]; rw [hR]; exact Nat.lt_of_le_of_lt (hEt r (c / 64)) (by decide))
     (by dsimp [laneOf]; rw [hR, hC]; exact hEnc.1)
-    (by dsimp [laneOf]; rw [hR, hC]; simpa [d2pCanonicalPm] using hEnc.2.1)
-    (by dsimp [laneOf]; rw [hR, hC]; simpa [d2pCanonicalPm] using hEnc.2.2.1)
+    (by dsimp [laneOf]; rw [hR, hC]; simpa [bf16TwoPlaneCanonicalPm] using hEnc.2.1)
+    (by dsimp [laneOf]; rw [hR, hC]; simpa [bf16TwoPlaneCanonicalPm] using hEnc.2.2.1)
   unfold QuantizedBf16Tensor.tileETop QuantizedBf16Tensor.lanePlanes quantizeBf16Tensor
   dsimp only [eTopTile, laneOf] at hBij ⊢
   rw [hBij.1, hBij.2, hR, hC]
   exact ⟨rfl, rfl⟩
 
-/-- Exact **Reverse / Inverse Dequantizer** (`embed_dequant_d2p_bf16.comp` / `bitlock verify`,
+/-- Exact **Reverse / Inverse Dequantizer** (`embed_dequant_bf16_two_plane.comp` / `bitlock verify`,
     decoding strictly from serialized `BitVec 32` `Q.tiles` + `64K`-chunked `Q.rowCsrChunks` with `0` ghost fields!). -/
 def dequantizeBf16Tensor (Q : QuantizedBf16Tensor) : Bf16InputTensor :=
   { kind  := Q.kind
@@ -4410,7 +4410,7 @@ def dequantizeBf16Tensor (Q : QuantizedBf16Tensor) : Bf16InputTensor :=
       else decodeBf16FromPlanesAndChunkedCsr (Q.tileETop r (c / 64)) c (Q.lanePlanes r c) (Q.rowCsrChunks r (c / 65536)) }
 
 /-- Supporting theorem (`decodeBf16FromPlanesAndChunkedCsr_eq_raw16`):
-    Pure serialized `BitVec 32` `Q.tiles` (`pa8` + `[3][32] u32` `m_lo3` + `eTop`) + `64K`-chunked
+    Pure serialized `BitVec 32` `Q.tiles` (`planeAByte` + `[3][32] u32` `m_lo3` + `eTop`) + `64K`-chunked
     `Q.rowCsrChunks r (col / 65536)` recovers `T.raw16 r col` BIT-FOR-BIT (`0.0` ULP) across all `65,536`
     `BF16` patterns and arbitrary `K` (unlimited `K`, `0` `16`-bit column wrap)! -/
 theorem decodeBf16FromPlanesAndChunkedCsr_eq_raw16 (eTop : Nat → Nat → Nat)
@@ -4423,47 +4423,47 @@ theorem decodeBf16FromPlanesAndChunkedCsr_eq_raw16 (eTop : Nat → Nat → Nat)
   dsimp only [] at hLk ⊢
   rw [hLk.1, hLk.2]
   change decodeBf16FromPlanesAndChunkedCsr _ col _
-    (d2pRowCsrChunkWords d2pCanonicalPm (eTop r) (fun c => paddedTensorRaw16 T r c) T.K (col / 65536)) = _
+    (bf16TwoPlaneRowCsrChunkWords bf16TwoPlaneCanonicalPm (eTop r) (fun c => paddedTensorRaw16 T r c) T.K (col / 65536)) = _
   unfold decodeBf16FromPlanesAndChunkedCsr; dsimp only []
-  rw [d2pRowCsrChunkWords_find_eq d2pCanonicalPm (eTop r) (fun c => paddedTensorRaw16 T r c) T.K col]
+  rw [bf16TwoPlaneRowCsrChunkWords_find_eq bf16TwoPlaneCanonicalPm (eTop r) (fun c => paddedTensorRaw16 T r c) T.K col]
   simp only [hCol, ↓reduceIte]
   have hPad : paddedTensorRaw16 T r col = T.raw16 r col := by unfold paddedTensorRaw16; simp [hR, hCol]
   rw [hPad]
   have hRawLt := hVal r col hR hCol
-  have hDec := (standalone_u_d2p_bf16_format_bijection_and_disk_shrink_exact.2.1 d2pCanonicalPm (eTop r (col / 64))
+  have hDec := (standalone_bf16_two_plane_format_bijection_and_disk_shrink_exact.2.1 bf16TwoPlaneCanonicalPm (eTop r (col / 64))
     (T.raw16 r col) (by decide) (hEt r _) hRawLt).2.2.2.2.2.2.2.1
-  unfold decodeD2pBf16Raw16 at hDec
-  by_cases hE : (encodeD2pBf16 d2pCanonicalPm (eTop r (col / 64)) (T.raw16 r col)).hasEscape = true
+  unfold decodeBf16TwoPlaneRaw16 at hDec
+  by_cases hE : (encodeBf16TwoPlane bf16TwoPlaneCanonicalPm (eTop r (col / 64)) (T.raw16 r col)).hasEscape = true
   · simp only [hE, ↓reduceIte] at hDec ⊢
     rw [(packRowCsrWord32_unpack_mod (col % 65536) _).2.2, hDec, Nat.mod_eq_of_lt hRawLt]
   · simp [hE] at hDec ⊢; exact hDec
 
-/-- Phase-3 Certificate (`d2p_chunked_row_csr_64k_unlimited_k_exact`):
-    1. Zero `row_offs` byte overhead whenever `K ≤ 65,536` (`d2pNumColChunks64K K = 1`),
+/-- Phase-3 Certificate (`bf16_two_plane_chunked_row_csr_64k_unlimited_k_exact`):
+    1. Zero `row_offs` byte overhead whenever `K ≤ 65,536` (`bf16TwoPlaneNumColChunks64K K = 1`),
     2. Pure `32`-bit `BitVec 32` `(chunkIdx32 <<< 16) + (csrWord32 >>> 16)` unpacker soundness across
        arbitrary `K ≤ 2^24` (`K < 2^24`) and `K ≤ 2^32` (`K < 2^32`) with `0` `16`-bit column wrap,
     3. Lossless `decodeBf16FromPlanesAndChunkedCsr_eq_raw16` weight recovery for arbitrary `K`, AND
     4. Constructive wide-`K` (`K = 131,072`, `col = 70,000 > 65,535`, wide `5D` `Conv3d` / Diffusion)
        non-vacuity witness showing `16`-bit wrap `70,000 % 65,536 = 4,464 ≠ 70,000` vs exact `32`-bit
        chunked recovery `unpackChunkedRowCsr32 1#32 (packRowCsrWord32 (70000 % 65536) 32640) = (70000#32, 32640#32)`. -/
-theorem d2p_chunked_row_csr_64k_unlimited_k_exact :
+theorem bf16_two_plane_chunked_row_csr_64k_unlimited_k_exact :
     (∀ M K : Nat, K ≤ 65536 →
-      d2pNumColChunks64K K = 1 ∧
-      d2pRowOffsBufferBytes M K = ceilAlign16 (4 * (ceilAlign16 M + 1))) ∧
+      bf16TwoPlaneNumColChunks64K K = 1 ∧
+      bf16TwoPlaneRowOffsBufferBytes M K = ceilAlign16 (4 * (ceilAlign16 M + 1))) ∧
     (∀ K col raw16 : Nat, col < K → K ≤ 2 ^ 32 → raw16 < 65536 →
       let chunk := col / 65536
       let w := packRowCsrWord32 (col % 65536) raw16
       let u := unpackChunkedRowCsr32 (BitVec.ofNat 32 chunk) w
-      chunk < d2pNumColChunks64K K ∧ u.1.toNat = col ∧ u.2.toNat = raw16 ∧
+      chunk < bf16TwoPlaneNumColChunks64K K ∧ u.1.toNat = col ∧ u.2.toNat = raw16 ∧
       (K ≤ 2 ^ 24 → col < 2 ^ 24 ∧ u.1.toNat = col)) ∧
     (∀ (eTop : Nat → Nat → Nat) (T : Bf16InputTensor) (r col : Nat),
       (∀ row b, eTop row b ≤ 254) → T.valid → r < T.M → col < T.K →
       let Q := quantizeBf16Tensor false eTop T
       decodeBf16FromPlanesAndChunkedCsr (Q.tileETop r (col / 64)) col (Q.lanePlanes r col)
         (Q.rowCsrChunks r (col / 65536)) = T.raw16 r col) ∧
-    (70000 % 65536 = 4464 ∧ 4464 ≠ 70000 ∧ d2pNumColChunks64K 131072 = 2 ∧
+    (70000 % 65536 = 4464 ∧ 4464 ≠ 70000 ∧ bf16TwoPlaneNumColChunks64K 131072 = 2 ∧
      unpackChunkedRowCsr32 1#32 (packRowCsrWord32 (70000 % 65536) 32640) = (70000#32, 32640#32)) :=
-  ⟨d2pRowOffsBufferBytes_eq_single_chunk_of_le_64K, unpackChunkedRowCsr32_sound,
+  ⟨bf16TwoPlaneRowOffsBufferBytes_eq_single_chunk_of_le_64K, unpackChunkedRowCsr32_sound,
    decodeBf16FromPlanesAndChunkedCsr_eq_raw16, by decide⟩
 
 /-- Exact runtime row-gather for `embeddingTable` and `tiedEmbedLmHead`. -/
@@ -4596,7 +4596,7 @@ def ndTensorToMatrix (T : NdBf16Tensor) : Bf16InputTensor :=
     K     := shapeProd T.innerDims
     raw16 := fun r c => T.raw16 (flatToNdIndex T.outerDims r ++ flatToNdIndex T.innerDims c) }
 
-/-- Quantized arbitrary-rank `N`-D `BF16` tensor (retains exact `N`-D shape metadata + `U-D2P-BF16(4)` tiles). -/
+/-- Quantized arbitrary-rank `N`-D `BF16` tensor (retains exact `N`-D shape metadata + `BF16 two-plane (subfmt 32)` tiles). -/
 structure QuantizedNdBf16Tensor where
   outerDims : List Nat
   innerDims : List Nat
@@ -4628,7 +4628,7 @@ def dequantizeNdCheckpoint (qCkpt : List QuantizedNdBf16Tensor) : List NdBf16Ten
   qCkpt.map dequantizeNdBf16Tensor
 
 /-- Supporting lemma: exact `BF16` tensor quantize-then-dequantize inverse across all `65,536` patterns
-    directly over serialized `BitVec 32` `pm = 4` `D2pOperationalTilePm4` VRAM tiles + `Row-CSR`! -/
+    directly over serialized `BitVec 32` `pm = 4` `Bf16TwoPlaneOperationalTile4Bit` VRAM tiles + `Row-CSR`! -/
 theorem bf16_tensor_quantize_inverse_exact (isPt : Bool) (eTop : Nat → Nat → Nat)
     (T : Bf16InputTensor) (hEt : ∀ r b, eTop r b ≤ 254) (hVal : T.valid) :
     let Q := quantizeBf16Tensor isPt eTop T
@@ -4657,13 +4657,13 @@ theorem bf16_tensor_quantize_inverse_exact (isPt : Bool) (eTop : Nat → Nat →
       have hLk := quantizeBf16Tensor_tile_lookup false eTop T r c hEt hVal
       have hIsPt : (quantizeBf16Tensor false eTop T).isPassthrough = false := rfl
       have hQr : (quantizeBf16Tensor false eTop T).rowCsrChunks r (c / 65536) =
-          d2pRowCsrChunkWords d2pCanonicalPm (eTop r) (fun col => paddedTensorRaw16 T r col) T.K (c / 65536) := rfl
+          bf16TwoPlaneRowCsrChunkWords bf16TwoPlaneCanonicalPm (eTop r) (fun col => paddedTensorRaw16 T r col) T.K (c / 65536) := rfl
       unfold dequantizeBf16Tensor; dsimp only []
       rw [hIsPt]; simp only [Bool.false_eq_true, ↓reduceIte]
       rw [hLk.1, hLk.2, hQr, hPad]
       unfold decodeBf16FromPlanesAndChunkedCsr; dsimp only []
-      rw [d2pRowCsrChunkWords_find_eq d2pCanonicalPm (eTop r) (fun col => paddedTensorRaw16 T r col) T.K c]
-      by_cases hc : c < T.K <;> simp [hc, hPad, encodeD2pBf16, d2pReconstructMant7]
+      rw [bf16TwoPlaneRowCsrChunkWords_find_eq bf16TwoPlaneCanonicalPm (eTop r) (fun col => paddedTensorRaw16 T r col) T.K c]
+      by_cases hc : c < T.K <;> simp [hc, hPad, encodeBf16TwoPlane, bf16TwoPlaneReconstructMant7]
     · change (dequantizeBf16Tensor (quantizeBf16Tensor true eTop T)).raw16 r c = 0
       have hIsPt : (quantizeBf16Tensor true eTop T).isPassthrough = true := rfl
       have hPt : (quantizeBf16Tensor true eTop T).passthruRaw16 r c = paddedTensorRaw16 T r c := rfl
@@ -4715,7 +4715,7 @@ theorem nd_bf16_tensor_quantize_inverse_exact (isPt : Bool) (eTop : Nat → Nat 
        checkpoint of ANY rank `0D..∞D`, ANY unaligned shapes, and ALL `65,536` `BF16` bit patterns,
        both `dequantizeBf16Checkpoint ∘ quantizeBf16Checkpoint` AND `dequantizeNdCheckpoint ∘
        quantizeNdCheckpoint` recover the **exact unmodified input `BF16` checkpoint bit-for-bit (`0.0` ULP)**
-       strictly from `BitVec 32` `1,424 B/tile` `D2pOperationalTilePm4` buffers + `Row-CSR`! -/
+       strictly from `BitVec 32` `1,424 B/tile` `Bf16TwoPlaneOperationalTile4Bit` buffers + `Row-CSR`! -/
 theorem standalone_all_16_tensor_types_and_checkpoint_inverse_exact :
     -- (1) Exhaustive 16-type BF16 tensor taxonomy + arbitrary-rank N-D coordinate bijection (0D..∞D!)
     ((allBf16TensorTypes.length = 16 ∧ ∀ t : UniversalBf16TensorType, t ∈ allBf16TensorTypes) ∧
@@ -4853,18 +4853,18 @@ theorem standalone_all_16_tensor_types_and_checkpoint_inverse_exact :
       (hEt idx) (hVal idx hIdx)
 
 
-/-- Supporting lemma: `d2pDraftQ` satisfies `|qDraft| ≤ 126`, automatic `de = 7` zeroing,
+/-- Supporting lemma: `bf16TwoPlaneDraftQ` satisfies `|qDraft| ≤ 126`, automatic `de = 7` zeroing,
     and exact lane residual bound `|256 * qDraft - zDense| ≤ 2^(13 - pm)`! -/
-theorem d2p_draft_bounds_and_residual_exact (pm sde4 mHi mLo : Nat)
+theorem bf16_two_plane_draft_bounds_and_residual_exact (pm sde4 mHi mLo : Nat)
     (hPm : pm ≤ 4) (_hSde : sde4 < 16) (hMHi : mHi < 2 ^ pm) (hMLo : mLo < 2 ^ (7 - pm)) :
-    let q := d2pDraftQ pm sde4 mHi;
-    let z := decodeD2pBf16ZDense pm sde4 mHi mLo;
+    let q := bf16TwoPlaneDraftQ pm sde4 mHi;
+    let z := decodeBf16TwoPlaneZDense pm sde4 mHi mLo;
     -126 ≤ q ∧ q ≤ 126 ∧
     (sde4 % 8 = 7 → q = 0) ∧
     (256 * q - z).natAbs ≤ 2 ^ (13 - pm) := by
   let sign  := (sde4 / 8) % 2
   let de    := sde4 % 8
-  let mant7 := d2pReconstructMant7 pm mHi mLo
+  let mant7 := bf16TwoPlaneReconstructMant7 pm mHi mLo
   let base  := 64 + mHi * 2 ^ (6 - pm) + 2 ^ (5 - pm)
   have hOrEq : (64 + 2 ^ (5 - pm)) ||| (mHi <<< (6 - pm)) = base := by
     have hSumLt : 2 ^ (5 - pm) < 2 ^ (6 - pm) :=
@@ -4885,16 +4885,16 @@ theorem d2p_draft_bounds_and_residual_exact (pm sde4 mHi mLo : Nat)
     rw [h64Or, Nat.or_assoc, Nat.or_comm (2 ^ (5 - pm)), hLowOr, h64,
       shiftLeft_or_eq_mul_add 1 _ 6 hRestLt]
     dsimp [base]; omega
-  have hMagEq : d2pDraftMag pm de mHi = base / 2 ^ de := by
-    unfold d2pDraftMag; rw [hOrEq, Nat.shiftRight_eq_div_pow]
+  have hMagEq : bf16TwoPlaneDraftMag pm de mHi = base / 2 ^ de := by
+    unfold bf16TwoPlaneDraftMag; rw [hOrEq, Nat.shiftRight_eq_div_pow]
   have hBaseLe : base ≤ 126 := by
     have hCase : pm = 0 ∨ pm = 1 ∨ pm = 2 ∨ pm = 3 ∨ pm = 4 := by omega
     dsimp [base]; rcases hCase with rfl | rfl | rfl | rfl | rfl <;> omega
   have hMagLe : base / 2 ^ de ≤ 126 := Nat.le_trans (Nat.div_le_self base _) hBaseLe
-  have hQBounds : -126 ≤ d2pDraftQ pm sde4 mHi ∧ d2pDraftQ pm sde4 mHi ≤ 126 := by
-    unfold d2pDraftQ; dsimp only []
-    change -126 ≤ (if sign == 1 then -(d2pDraftMag pm de mHi : Int) else (d2pDraftMag pm de mHi : Int)) ∧
-           (if sign == 1 then -(d2pDraftMag pm de mHi : Int) else (d2pDraftMag pm de mHi : Int)) ≤ 126
+  have hQBounds : -126 ≤ bf16TwoPlaneDraftQ pm sde4 mHi ∧ bf16TwoPlaneDraftQ pm sde4 mHi ≤ 126 := by
+    unfold bf16TwoPlaneDraftQ; dsimp only []
+    change -126 ≤ (if sign == 1 then -(bf16TwoPlaneDraftMag pm de mHi : Int) else (bf16TwoPlaneDraftMag pm de mHi : Int)) ∧
+           (if sign == 1 then -(bf16TwoPlaneDraftMag pm de mHi : Int) else (bf16TwoPlaneDraftMag pm de mHi : Int)) ≤ 126
     rw [hMagEq]
     have hMagInt : ((base / 2 ^ de : Nat) : Int) ≤ 126 := Int.ofNat_le.mpr hMagLe
     by_cases hs : sign = 1
@@ -4902,43 +4902,43 @@ theorem d2p_draft_bounds_and_residual_exact (pm sde4 mHi mLo : Nat)
       simp only [hsT, ↓reduceIte]; omega
     · have hsF : (sign == 1) = false := beq_false_of_ne hs
       simp only [hsF, Bool.false_eq_true, ↓reduceIte]; omega
-  have hQDe7 : sde4 % 8 = 7 → d2pDraftQ pm sde4 mHi = 0 := by
-    intro h7; unfold d2pDraftQ; dsimp only []
-    change (if sign == 1 then -(d2pDraftMag pm de mHi : Int) else (d2pDraftMag pm de mHi : Int)) = 0
+  have hQDe7 : sde4 % 8 = 7 → bf16TwoPlaneDraftQ pm sde4 mHi = 0 := by
+    intro h7; unfold bf16TwoPlaneDraftQ; dsimp only []
+    change (if sign == 1 then -(bf16TwoPlaneDraftMag pm de mHi : Int) else (bf16TwoPlaneDraftMag pm de mHi : Int)) = 0
     have hD7 : de = 7 := h7
     rw [hMagEq, hD7]
     have hDiv0 : base / 2 ^ 7 = 0 := Nat.div_eq_of_lt (by omega)
     rw [hDiv0]; by_cases hs : sign = 1 <;> simp [hs]
-  have hErr : (256 * d2pDraftQ pm sde4 mHi - decodeD2pBf16ZDense pm sde4 mHi mLo).natAbs ≤ 2 ^ (13 - pm) := by
-    by_cases hSent : sde4 = 7 ∧ d2pReconstructMant7 pm mHi mLo = 0
-    · have hQ0 : d2pDraftQ pm sde4 mHi = 0 := hQDe7 (by omega)
-      have hZ0 : decodeD2pBf16ZDense pm sde4 mHi mLo = 0 := by
-        unfold decodeD2pBf16ZDense; simp [hSent.1, hSent.2]
+  have hErr : (256 * bf16TwoPlaneDraftQ pm sde4 mHi - decodeBf16TwoPlaneZDense pm sde4 mHi mLo).natAbs ≤ 2 ^ (13 - pm) := by
+    by_cases hSent : sde4 = 7 ∧ bf16TwoPlaneReconstructMant7 pm mHi mLo = 0
+    · have hQ0 : bf16TwoPlaneDraftQ pm sde4 mHi = 0 := hQDe7 (by omega)
+      have hZ0 : decodeBf16TwoPlaneZDense pm sde4 mHi mLo = 0 := by
+        unfold decodeBf16TwoPlaneZDense; simp [hSent.1, hSent.2]
       rw [hQ0, hZ0]; simp
-    · have hSentF : (sde4 == 7 && d2pReconstructMant7 pm mHi mLo == 0) = false := by
+    · have hSentF : (sde4 == 7 && bf16TwoPlaneReconstructMant7 pm mHi mLo == 0) = false := by
         cases h1 : (sde4 == 7)
         · rfl
-        · cases h2 : (d2pReconstructMant7 pm mHi mLo == 0)
+        · cases h2 : (bf16TwoPlaneReconstructMant7 pm mHi mLo == 0)
           · rfl
           · exact False.elim (hSent ⟨eq_of_beq h1, eq_of_beq h2⟩)
-      have hZVal : decodeD2pBf16ZDense pm sde4 mHi mLo =
+      have hZVal : decodeBf16TwoPlaneZDense pm sde4 mHi mLo =
           if sign = 1 then -(((128 + mant7) * 2 ^ (7 - de) : Nat) : Int)
           else (((128 + mant7) * 2 ^ (7 - de) : Nat) : Int) := by
-        unfold decodeD2pBf16ZDense; dsimp only []; rw [hSentF]; simp only [Bool.false_eq_true, ↓reduceIte]
+        unfold decodeBf16TwoPlaneZDense; dsimp only []; rw [hSentF]; simp only [Bool.false_eq_true, ↓reduceIte]
         change (if sign == 1 then -(((128 + mant7) * 2 ^ (7 - de) : Nat) : Int)
           else (((128 + mant7) * 2 ^ (7 - de) : Nat) : Int)) = _
         by_cases hs : sign = 1 <;> simp [hs]
-      have hQVal : d2pDraftQ pm sde4 mHi =
+      have hQVal : bf16TwoPlaneDraftQ pm sde4 mHi =
           if sign = 1 then -((base / 2 ^ de : Nat) : Int) else ((base / 2 ^ de : Nat) : Int) := by
-        unfold d2pDraftQ
-        change (if sign == 1 then -(d2pDraftMag pm de mHi : Int) else (d2pDraftMag pm de mHi : Int)) = _
+        unfold bf16TwoPlaneDraftQ
+        change (if sign == 1 then -(bf16TwoPlaneDraftMag pm de mHi : Int) else (bf16TwoPlaneDraftMag pm de mHi : Int)) = _
         rw [hMagEq]; by_cases hs : sign = 1 <;> simp [hs]
       have hMagDiff : (((256 * (base / 2 ^ de) : Nat) : Int) -
           (((128 + mant7) * 2 ^ (7 - de) : Nat) : Int)).natAbs ≤ 2 ^ (13 - pm) := by
         have hDeCase : de = 0 ∨ de = 1 ∨ de = 2 ∨ de = 3 ∨ de = 4 ∨ de = 5 ∨ de = 6 ∨ de = 7 := by
           dsimp [de]; omega
         have hPmCase : pm = 0 ∨ pm = 1 ∨ pm = 2 ∨ pm = 3 ∨ pm = 4 := by omega
-        dsimp [mant7, d2pReconstructMant7, base] at *
+        dsimp [mant7, bf16TwoPlaneReconstructMant7, base] at *
         rcases hPmCase with rfl | rfl | rfl | rfl | rfl <;>
           rcases hDeCase with hD | hD | hD | hD | hD | hD | hD | hD <;>
           simp only [hD] <;> omega
@@ -5034,28 +5034,28 @@ theorem maxStickyI64Core13_spec (e0 : Int) (a b : StickyAccI64State)
 
 /-- Exact pure homogeneous `SINT8` `2`-limb split (`wHi, wLoS ∈ [-128, 127]`):
     `256 * wHi + wLoS + 128 = z` for all `z ∈ [-32640, 32640]`. -/
-def d2pSplitWHi (z : Int) : Int := z / 256
-def d2pSplitWLo (z : Int) : Int := z % 256
-def d2pSplitLoSigned (z : Int) : Int := d2pSplitWLo z - 128
+def bf16TwoPlaneSplitWHi (z : Int) : Int := z / 256
+def bf16TwoPlaneSplitWLo (z : Int) : Int := z % 256
+def bf16TwoPlaneSplitLoSigned (z : Int) : Int := bf16TwoPlaneSplitWLo z - 128
 
 def bfp16BlockBytes : Nat := 64 + 64 + 4 + 4 + 4 + 4 -- 144 B/blk64
 def bfp48LegacyBlockBytes : Nat := 6 * 64 + 16        -- 400 B/blk64
 
 /-- Exact `4`-pass homogeneous `SINT8 × SINT8 -> SINT32` dot reconstruction (`0` unsigned CoopMat needed!). -/
 def bfp16FourPassReconstruct (w a : Nat → Int) (K : Nat) : Int :=
-  let wHi  := fun k => d2pSplitWHi (w k)
-  let wLoS := fun k => d2pSplitLoSigned (w k)
-  let aHi  := fun k => d2pSplitWHi (a k)
-  let aLoS := fun k => d2pSplitLoSigned (a k)
+  let wHi  := fun k => bf16TwoPlaneSplitWHi (w k)
+  let wLoS := fun k => bf16TwoPlaneSplitLoSigned (w k)
+  let aHi  := fun k => bf16TwoPlaneSplitWHi (a k)
+  let aLoS := fun k => bf16TwoPlaneSplitLoSigned (a k)
   65536 * vecDot wHi aHi K +
     256 * (vecDot wHi aLoS K + vecDot wLoS aHi K + 128 * (vecSum wHi K + vecSum aHi K)) +
     (vecDot wLoS aLoS K + 128 * (vecSum wLoS K + vecSum aLoS K) + 16384 * (K : Int))
 
-theorem d2p_pure_sint8_two_limb_exact (z : Int) (hLo : -32640 ≤ z) (hHi : z ≤ 32640) :
-    -128 ≤ d2pSplitWHi z ∧ d2pSplitWHi z ≤ 127 ∧
-    -128 ≤ d2pSplitLoSigned z ∧ d2pSplitLoSigned z ≤ 127 ∧
-    256 * d2pSplitWHi z + d2pSplitLoSigned z + 128 = z := by
-  unfold d2pSplitWHi d2pSplitLoSigned d2pSplitWLo; omega
+theorem bf16_two_plane_pure_sint8_two_limb_exact (z : Int) (hLo : -32640 ≤ z) (hHi : z ≤ 32640) :
+    -128 ≤ bf16TwoPlaneSplitWHi z ∧ bf16TwoPlaneSplitWHi z ≤ 127 ∧
+    -128 ≤ bf16TwoPlaneSplitLoSigned z ∧ bf16TwoPlaneSplitLoSigned z ≤ 127 ∧
+    256 * bf16TwoPlaneSplitWHi z + bf16TwoPlaneSplitLoSigned z + 128 = z := by
+  unfold bf16TwoPlaneSplitWHi bf16TwoPlaneSplitLoSigned bf16TwoPlaneSplitWLo; omega
 
 theorem bfp16_4pass_pure_sint8_dot_exact (w a : Nat → Int) (K : Nat)
     (hW : ∀ k, k < K → -32640 ≤ w k ∧ w k ≤ 32640)
@@ -5065,11 +5065,11 @@ theorem bfp16_4pass_pure_sint8_dot_exact (w a : Nat → Int) (K : Nat)
   | zero => unfold bfp16FourPassReconstruct vecDot vecSum; simp
   | succ n ih =>
     have hIH := ih (fun k hk => hW k (Nat.lt_succ_of_lt hk)) (fun k hk => hA k (Nat.lt_succ_of_lt hk))
-    have hWS := (d2p_pure_sint8_two_limb_exact (w n) (hW n (Nat.lt_succ_self n)).1 (hW n (Nat.lt_succ_self n)).2).2.2.2.2
-    have hAS := (d2p_pure_sint8_two_limb_exact (a n) (hA n (Nat.lt_succ_self n)).1 (hA n (Nat.lt_succ_self n)).2).2.2.2.2
+    have hWS := (bf16_two_plane_pure_sint8_two_limb_exact (w n) (hW n (Nat.lt_succ_self n)).1 (hW n (Nat.lt_succ_self n)).2).2.2.2.2
+    have hAS := (bf16_two_plane_pure_sint8_two_limb_exact (a n) (hA n (Nat.lt_succ_self n)).1 (hA n (Nat.lt_succ_self n)).2).2.2.2.2
     unfold bfp16FourPassReconstruct at hIH ⊢; simp only [vecDot, vecSum]
-    let wh := d2pSplitWHi (w n); let wl := d2pSplitLoSigned (w n)
-    let ah := d2pSplitWHi (a n); let al := d2pSplitLoSigned (a n)
+    let wh := bf16TwoPlaneSplitWHi (w n); let wl := bf16TwoPlaneSplitLoSigned (w n)
+    let ah := bf16TwoPlaneSplitWHi (a n); let al := bf16TwoPlaneSplitLoSigned (a n)
     have hTerm :
         65536 * (wh * ah) + 256 * (wh * al + wl * ah + 128 * (wh + ah)) +
           (wl * al + 128 * (wl + al) + 16384) =
@@ -5093,19 +5093,19 @@ theorem bfp16_4pass_pure_sint8_dot_exact (w a : Nat → Int) (K : Nat)
       have p8 : 128 * (wl + al) = 128 * wl + 128 * al := Int.mul_add 128 wl al
       rw [p1, p2, p3, p4, p5, p6, p7, p8]; omega
     have hStep :
-        65536 * (vecDot (fun k => d2pSplitWHi (w k)) (fun k => d2pSplitWHi (a k)) n + wh * ah) +
-          256 * ((vecDot (fun k => d2pSplitWHi (w k)) (fun k => d2pSplitLoSigned (a k)) n + wh * al) +
-            (vecDot (fun k => d2pSplitLoSigned (w k)) (fun k => d2pSplitWHi (a k)) n + wl * ah) +
-            128 * ((vecSum (fun k => d2pSplitWHi (w k)) n + wh) + (vecSum (fun k => d2pSplitWHi (a k)) n + ah))) +
-          ((vecDot (fun k => d2pSplitLoSigned (w k)) (fun k => d2pSplitLoSigned (a k)) n + wl * al) +
-            128 * ((vecSum (fun k => d2pSplitLoSigned (w k)) n + wl) + (vecSum (fun k => d2pSplitLoSigned (a k)) n + al)) +
+        65536 * (vecDot (fun k => bf16TwoPlaneSplitWHi (w k)) (fun k => bf16TwoPlaneSplitWHi (a k)) n + wh * ah) +
+          256 * ((vecDot (fun k => bf16TwoPlaneSplitWHi (w k)) (fun k => bf16TwoPlaneSplitLoSigned (a k)) n + wh * al) +
+            (vecDot (fun k => bf16TwoPlaneSplitLoSigned (w k)) (fun k => bf16TwoPlaneSplitWHi (a k)) n + wl * ah) +
+            128 * ((vecSum (fun k => bf16TwoPlaneSplitWHi (w k)) n + wh) + (vecSum (fun k => bf16TwoPlaneSplitWHi (a k)) n + ah))) +
+          ((vecDot (fun k => bf16TwoPlaneSplitLoSigned (w k)) (fun k => bf16TwoPlaneSplitLoSigned (a k)) n + wl * al) +
+            128 * ((vecSum (fun k => bf16TwoPlaneSplitLoSigned (w k)) n + wl) + (vecSum (fun k => bf16TwoPlaneSplitLoSigned (a k)) n + al)) +
             16384 * ((n + 1 : Nat) : Int)) =
-        (65536 * vecDot (fun k => d2pSplitWHi (w k)) (fun k => d2pSplitWHi (a k)) n +
-          256 * (vecDot (fun k => d2pSplitWHi (w k)) (fun k => d2pSplitLoSigned (a k)) n +
-            vecDot (fun k => d2pSplitLoSigned (w k)) (fun k => d2pSplitWHi (a k)) n +
-            128 * (vecSum (fun k => d2pSplitWHi (w k)) n + vecSum (fun k => d2pSplitWHi (a k)) n)) +
-          (vecDot (fun k => d2pSplitLoSigned (w k)) (fun k => d2pSplitLoSigned (a k)) n +
-            128 * (vecSum (fun k => d2pSplitLoSigned (w k)) n + vecSum (fun k => d2pSplitLoSigned (a k)) n) +
+        (65536 * vecDot (fun k => bf16TwoPlaneSplitWHi (w k)) (fun k => bf16TwoPlaneSplitWHi (a k)) n +
+          256 * (vecDot (fun k => bf16TwoPlaneSplitWHi (w k)) (fun k => bf16TwoPlaneSplitLoSigned (a k)) n +
+            vecDot (fun k => bf16TwoPlaneSplitLoSigned (w k)) (fun k => bf16TwoPlaneSplitWHi (a k)) n +
+            128 * (vecSum (fun k => bf16TwoPlaneSplitWHi (w k)) n + vecSum (fun k => bf16TwoPlaneSplitWHi (a k)) n)) +
+          (vecDot (fun k => bf16TwoPlaneSplitLoSigned (w k)) (fun k => bf16TwoPlaneSplitLoSigned (a k)) n +
+            128 * (vecSum (fun k => bf16TwoPlaneSplitLoSigned (w k)) n + vecSum (fun k => bf16TwoPlaneSplitLoSigned (a k)) n) +
             16384 * (n : Int))) +
         (65536 * (wh * ah) + 256 * (wh * al + wl * ah + 128 * (wh + ah)) + (wl * al + 128 * (wl + al) + 16384)) := by
       omega
@@ -5125,10 +5125,10 @@ theorem standalone_bfp16_4pass_minimality_and_crt_lower_bound_exact :
       (∀ k, k < 64 → -32640 ≤ w k ∧ w k ≤ 32640) →
       (∀ k, k < 64 → -32640 ≤ a k ∧ a k ≤ 32640) →
       bfp16FourPassReconstruct w a 64 = vecDot w a 64 ∧
-      (vecDot (fun k => d2pSplitWHi (w k)) (fun k => d2pSplitWHi (a k)) 64).natAbs ≤ 1048576 ∧
-      (vecDot (fun k => d2pSplitWHi (w k)) (fun k => d2pSplitLoSigned (a k)) 64).natAbs ≤ 1048576 ∧
-      (vecDot (fun k => d2pSplitLoSigned (w k)) (fun k => d2pSplitWHi (a k)) 64).natAbs ≤ 1048576 ∧
-      (vecDot (fun k => d2pSplitLoSigned (w k)) (fun k => d2pSplitLoSigned (a k)) 64).natAbs ≤ 1048576 ∧
+      (vecDot (fun k => bf16TwoPlaneSplitWHi (w k)) (fun k => bf16TwoPlaneSplitWHi (a k)) 64).natAbs ≤ 1048576 ∧
+      (vecDot (fun k => bf16TwoPlaneSplitWHi (w k)) (fun k => bf16TwoPlaneSplitLoSigned (a k)) 64).natAbs ≤ 1048576 ∧
+      (vecDot (fun k => bf16TwoPlaneSplitLoSigned (w k)) (fun k => bf16TwoPlaneSplitWHi (a k)) 64).natAbs ≤ 1048576 ∧
+      (vecDot (fun k => bf16TwoPlaneSplitLoSigned (w k)) (fun k => bf16TwoPlaneSplitLoSigned (a k)) 64).natAbs ≤ 1048576 ∧
       1024 * 1048576 < 2 ^ 31 ∧
       (vecDot w a 64).natAbs ≤ 68183654400 ∧
       68183654400 < 2 ^ 37 ∧ 68183654400 < 2 ^ 62) ∧
@@ -5136,8 +5136,8 @@ theorem standalone_bfp16_4pass_minimality_and_crt_lower_bound_exact :
       bfp16BlockBytes * 277 < bfp48LegacyBlockBytes * 100 ∧ 4 * 3 = 12) ∧
     ((let zPos : Int := 32511; let zNeg : Int := -32512;
       -32640 ≤ zPos ∧ zPos ≤ 32640 ∧ -32640 ≤ zNeg ∧ zNeg ≤ 32640 ∧
-      d2pSplitWHi zPos + d2pSplitLoSigned zPos = 253 ∧ 127 < d2pSplitWHi zPos + d2pSplitLoSigned zPos ∧
-      d2pSplitWHi zNeg + d2pSplitLoSigned zNeg = -255 ∧ d2pSplitWHi zNeg + d2pSplitLoSigned zNeg < -128) ∧
+      bf16TwoPlaneSplitWHi zPos + bf16TwoPlaneSplitLoSigned zPos = 253 ∧ 127 < bf16TwoPlaneSplitWHi zPos + bf16TwoPlaneSplitLoSigned zPos ∧
+      bf16TwoPlaneSplitWHi zNeg + bf16TwoPlaneSplitLoSigned zNeg = -255 ∧ bf16TwoPlaneSplitWHi zNeg + bf16TwoPlaneSplitLoSigned zNeg < -128) ∧
      (∀ b : Nat, 128 * 256 ^ (b - 1) ≥ 32640 → b ≥ 2 ∧ b * b ≥ 4) ∧
      ((∀ S : Nat, S ≤ 2 ^ 32 →
         ∃ w a : Nat → Int,
@@ -5158,14 +5158,14 @@ theorem standalone_bfp16_4pass_minimality_and_crt_lower_bound_exact :
       have := vecDot_natAbs_le_of_bounds u v 64 (128 * 128) (fun k hk =>
         Nat.mul_le_mul (by have := hu k hk; omega) (by have := hv k hk; omega))
       omega
-    have hWH : ∀ k, k < 64 → -128 ≤ d2pSplitWHi (w k) ∧ d2pSplitWHi (w k) ≤ 127 := fun k hk =>
-      let h := d2p_pure_sint8_two_limb_exact (w k) (hW k hk).1 (hW k hk).2; ⟨h.1, h.2.1⟩
-    have hWL : ∀ k, k < 64 → -128 ≤ d2pSplitLoSigned (w k) ∧ d2pSplitLoSigned (w k) ≤ 127 := fun k hk =>
-      let h := d2p_pure_sint8_two_limb_exact (w k) (hW k hk).1 (hW k hk).2; ⟨h.2.2.1, h.2.2.2.1⟩
-    have hAH : ∀ k, k < 64 → -128 ≤ d2pSplitWHi (a k) ∧ d2pSplitWHi (a k) ≤ 127 := fun k hk =>
-      let h := d2p_pure_sint8_two_limb_exact (a k) (hA k hk).1 (hA k hk).2; ⟨h.1, h.2.1⟩
-    have hAL : ∀ k, k < 64 → -128 ≤ d2pSplitLoSigned (a k) ∧ d2pSplitLoSigned (a k) ≤ 127 := fun k hk =>
-      let h := d2p_pure_sint8_two_limb_exact (a k) (hA k hk).1 (hA k hk).2; ⟨h.2.2.1, h.2.2.2.1⟩
+    have hWH : ∀ k, k < 64 → -128 ≤ bf16TwoPlaneSplitWHi (w k) ∧ bf16TwoPlaneSplitWHi (w k) ≤ 127 := fun k hk =>
+      let h := bf16_two_plane_pure_sint8_two_limb_exact (w k) (hW k hk).1 (hW k hk).2; ⟨h.1, h.2.1⟩
+    have hWL : ∀ k, k < 64 → -128 ≤ bf16TwoPlaneSplitLoSigned (w k) ∧ bf16TwoPlaneSplitLoSigned (w k) ≤ 127 := fun k hk =>
+      let h := bf16_two_plane_pure_sint8_two_limb_exact (w k) (hW k hk).1 (hW k hk).2; ⟨h.2.2.1, h.2.2.2.1⟩
+    have hAH : ∀ k, k < 64 → -128 ≤ bf16TwoPlaneSplitWHi (a k) ∧ bf16TwoPlaneSplitWHi (a k) ≤ 127 := fun k hk =>
+      let h := bf16_two_plane_pure_sint8_two_limb_exact (a k) (hA k hk).1 (hA k hk).2; ⟨h.1, h.2.1⟩
+    have hAL : ∀ k, k < 64 → -128 ≤ bf16TwoPlaneSplitLoSigned (a k) ∧ bf16TwoPlaneSplitLoSigned (a k) ≤ 127 := fun k hk =>
+      let h := bf16_two_plane_pure_sint8_two_limb_exact (a k) (hA k hk).1 (hA k hk).2; ⟨h.2.2.1, h.2.2.2.1⟩
     have hFullBnd : (vecDot w a 64).natAbs ≤ 68183654400 := by
       have := vecDot_natAbs_le_of_bounds w a 64 (32640 * 32640) (fun k hk =>
         Nat.mul_le_mul (by have := hW k hk; omega) (by have := hA k hk; omega))
@@ -5369,7 +5369,7 @@ theorem dyadicToBf16RneExact_mul_two_pow (V : Int) (e : Int) (k : Nat) :
     Proves that `dyadicToBf16RneExact` is the EXACT mathematical inverse of `bf16UnitsAtNeg141`
     across ALL `65,024` finite `BF16` bit patterns (all subnormals, all normals, `+0.0`), with
     explicit canonicalization of signed `-0.0` (`0x8000` -> `+0.0` `0x0000` in dot-product space;
-    storage `decodeD2pBf16Raw16` preserves `0x8000` bit-for-bit via Row-CSR escape)! -/
+    storage `decodeBf16TwoPlaneRaw16` preserves `0x8000` bit-for-bit via Row-CSR escape)! -/
 theorem dyadicToBf16RneExact_bf16UnitsAtNeg141_roundtrip (raw16 : Nat)
     (hRaw : raw16 < 65536) (hFin : (raw16 / 128) % 256 < 255) :
     dyadicToBf16RneExact (bf16UnitsAtNeg141 raw16) (-141) =
@@ -7187,20 +7187,20 @@ theorem stickyAccI64_63octave_order_drift_counterexample :
 
 /-- Supporting lemma (`bf16_signed_zero_storage_vs_dot_exact`):
     Explicitly certifies signed `-0.0` (`0x8000`) semantics across BOTH storage AND dot-product space:
-    1. **Storage / Reverse Recovery (`100%` Bit-Exact):** `encodeD2pBf16 pm eTop 0x8000` stores `0x8000`
-       via Row-CSR escape and `decodeD2pBf16Raw16` recovers the exact sign bit `0x8000` (`0` sign loss!).
+    1. **Storage / Reverse Recovery (`100%` Bit-Exact):** `encodeBf16TwoPlane pm eTop 0x8000` stores `0x8000`
+       via Row-CSR escape and `decodeBf16TwoPlaneRaw16` recovers the exact sign bit `0x8000` (`0` sign loss!).
     2. **Dot-Product Numerical Space:** `bf16UnitsAtNeg141 0x8000 = bf16UnitsAtNeg141 0x0000 = 0`, matching
        exact dyadic integer sum semantics (canonicalizing exact zero sum to `+0.0` `0x0000` on both native
        `nativeBf16RowOutputExact` and quantized Vulkan `StickyAccI64`, matching Section 5A). -/
 theorem bf16_signed_zero_storage_vs_dot_exact (pm eTop : Nat) :
-    let c := encodeD2pBf16 pm eTop 32768
+    let c := encodeBf16TwoPlane pm eTop 32768
     c.hasEscape = true ∧ c.escRaw16 = 32768 ∧
-    decodeD2pBf16Raw16 pm eTop c = 32768 ∧
+    decodeBf16TwoPlaneRaw16 pm eTop c = 32768 ∧
     bf16UnitsAtNeg141 32768 = 0 ∧ bf16UnitsAtNeg141 0 = 0 ∧
     dyadicToBf16RneExact (bf16UnitsAtNeg141 32768) (-141) = 0 := by
-  have hWinF : d2pIsInWindow eTop 32768 = false := by unfold d2pIsInWindow; simp
-  have hEnc : encodeD2pBf16 pm eTop 32768 = ⟨7, 0, 0, true, 32768⟩ := by
-    unfold encodeD2pBf16; simp [hWinF]
+  have hWinF : bf16TwoPlaneIsInWindow eTop 32768 = false := by unfold bf16TwoPlaneIsInWindow; simp
+  have hEnc : encodeBf16TwoPlane pm eTop 32768 = ⟨7, 0, 0, true, 32768⟩ := by
+    unfold encodeBf16TwoPlane; simp [hWinF]
   dsimp only []
   rw [hEnc]
   exact ⟨rfl, rfl, rfl, by decide, by decide, by decide⟩
@@ -7287,9 +7287,9 @@ theorem standalone_true_64bit_rne_uvec2_core13_nonfin_and_order_independence_exa
       stickyAccI64ToBf16Rne64 (evalStickyI64TreeFull tLeft) ≠
         stickyAccI64ToBf16Rne64 (evalStickyI64TreeFull tRight)) ∧
      (∀ pm eTop : Nat,
-        let c := encodeD2pBf16 pm eTop 32768
+        let c := encodeBf16TwoPlane pm eTop 32768
         c.hasEscape = true ∧ c.escRaw16 = 32768 ∧
-        decodeD2pBf16Raw16 pm eTop c = 32768 ∧
+        decodeBf16TwoPlaneRaw16 pm eTop c = 32768 ∧
         bf16UnitsAtNeg141 32768 = 0 ∧ bf16UnitsAtNeg141 0 = 0 ∧
         dyadicToBf16RneExact (bf16UnitsAtNeg141 32768) (-141) = 0) ∧
      (∀ (eBase : Int) (t : StickyI64Tree),
@@ -7402,9 +7402,9 @@ def evalTreeByStorage (st : VulkanStorage) (t : StickyI64Tree) : StickyAccI64Sta
   | .storageFull   => evalStickyI64TreeFull t
   | .storageCore13 => evalStickyI64TreeCore13 t
 
-/-- Runtime Stage 1 (`d2p_act_slice.comp`): `144 B/blk64` `x_slice_buf` (`64 B` `aHi` + `64 B` `aLoS` +
+/-- Runtime Stage 1 (`bf16_two_plane_act_slice.comp`): `144 B/blk64` `x_slice_buf` (`64 B` `aHi` + `64 B` `aLoS` +
     `8 B` `act_tail_mask64` + `8 B` `(eActTop, sumAHi, sumALoS, xNonFinAny)`), computing `eActTop` via
-    `subgroupMax` over finite `BF16` biased exponents (`< 255`) plus `d2pXNormB32` and `rowHasNonFinW`. -/
+    `subgroupMax` over finite `BF16` biased exponents (`< 255`) plus `bf16TwoPlaneXNormB32` and `rowHasNonFinW`. -/
 def bf16FiniteExp8 (x16 : Nat) : Nat := let e := (x16 / 128) % 256; if e < 255 then e else 0
 def computeBlockActETopRec (xBlk : Nat → Nat) : Nat → Nat | 0 => 0 | k + 1 => max (computeBlockActETopRec xBlk k) (bf16FiniteExp8 (xBlk k))
 def computeBlockActETop (xBlk : Nat → Nat) : Nat := computeBlockActETopRec xBlk 64
@@ -7429,8 +7429,8 @@ structure Bfp16ActLane where
   deriving Repr, DecidableEq
 
 def sliceBfp16ActLane (eActTop x16 : Nat) : Bfp16ActLane :=
-  let c := encodeD2pBf16 d2pCanonicalPm eActTop x16
-  { aDense := decodeD2pBf16ZDense d2pCanonicalPm c.sde4 c.mHi c.mLo, hasTail := c.hasEscape, tailRaw16 := c.escRaw16 }
+  let c := encodeBf16TwoPlane bf16TwoPlaneCanonicalPm eActTop x16
+  { aDense := decodeBf16TwoPlaneZDense bf16TwoPlaneCanonicalPm c.sde4 c.mHi c.mLo, hasTail := c.hasEscape, tailRaw16 := c.escRaw16 }
 
 theorem sliceBfp16ActLane_exact (eActTop x16 : Nat) (hEt : eActTop ≤ 254) (hX : x16 < 65536) :
     let a := sliceBfp16ActLane eActTop x16;
@@ -7439,22 +7439,22 @@ theorem sliceBfp16ActLane_exact (eActTop x16 : Nat) (hEt : eActTop ≤ 254) (hX 
     ((x16 / 128) % 256 < 255 →
       a.aDense * ((2 ^ eActTop : Nat) : Int) +
         (if a.hasTail then bf16UnitsAtNeg141 a.tailRaw16 else 0) = bf16UnitsAtNeg141 x16) := by
-  have h := standalone_u_d2p_bf16_format_bijection_and_disk_shrink_exact.2.1 d2pCanonicalPm eActTop x16 (by decide) hEt hX
+  have h := standalone_bf16_two_plane_format_bijection_and_disk_shrink_exact.2.1 bf16TwoPlaneCanonicalPm eActTop x16 (by decide) hEt hX
   dsimp only [sliceBfp16ActLane] at *
   exact ⟨h.2.2.2.2.2.1, h.2.2.2.2.2.2.1, (fun ht => ⟨(h.2.2.2.2.1 ht).2, (h.2.2.2.2.1 ht).1⟩),
     h.2.2.2.2.2.2.2.2⟩
 
 /-- Runtime Stage 2 (`4`-pass pure `SINT8` on `p.tier`) + Stage 3A (sparse `act_tail`) for one `64`-column
-    block reading **ONLY** serialized `pm = 4` `D2pSerializedPlaneLane` (`pa8` + `m_lo3`, `0` `.hasEscape`!). -/
+    block reading **ONLY** serialized `pm = 4` `Bf16TwoPlaneSerializedPlaneLane` (`planeAByte` + `m_lo3`, `0` `.hasEscape`!). -/
 def vulkanRuntimeBlock64DenseUnits (tier : VulkanTier) (eTop eActTop : Nat)
-    (pBlk : Nat → D2pSerializedPlaneLane) (xBlk : Nat → Nat) : Int :=
-  let zW : Nat → Int := fun l => let p := pBlk l; decodeD2pBf16ZDense d2pCanonicalPm p.sde4 p.mHi p.mLo
+    (pBlk : Nat → Bf16TwoPlaneSerializedPlaneLane) (xBlk : Nat → Nat) : Int :=
+  let zW : Nat → Int := fun l => let p := pBlk l; decodeBf16TwoPlaneZDense bf16TwoPlaneCanonicalPm p.sde4 p.mHi p.mLo
   let aBlk : Nat → Bfp16ActLane := fun l => sliceBfp16ActLane eActTop (xBlk l)
   let zA : Nat → Int := fun l => (aBlk l).aDense
   evalTileDotByTier tier zW zA * ((2 ^ (eTop + eActTop) : Nat) : Int) +
     vecSum (fun l => let a := aBlk l; if a.hasTail then (zW l * ((2 ^ eTop : Nat) : Int)) * bf16UnitsAtNeg141 a.tailRaw16 else 0) 64
 
-/-- Runtime Stage 3B (`epilogue_d2p_csr_rne.comp`): sparse `Row-CSR` dot contribution (`0` dense lane scans!). -/
+/-- Runtime Stage 3B (`epilogue_bf16_two_plane_csr_rne.comp`): sparse `Row-CSR` dot contribution (`0` dense lane scans!). -/
 def vulkanRuntimeRowCsrUnits (csr : List (Nat × Nat)) (x : Nat → Nat) (K : Nat) : Int :=
   csr.foldl (fun acc p =>
     if p.1 < K then acc + bf16UnitsAtNeg141 p.2 * bf16UnitsAtNeg141 (x p.1) else acc) 0
@@ -7475,7 +7475,7 @@ def vulkanRuntimeRowUnits (tier : VulkanTier) (Q : QuantizedBf16Tensor)
 /-- Direct Stage-2/3B non-finite 2-bit OR flag using **ONLY** serialized VRAM planes
     (`Plane-A` `sde4`, `mHi`, `Plane-B` `mLo` — **ZERO magic dense `.hasEscape`/`.escRaw16` bits!**)
     on non-escape lanes (`col ∉ rowCsr`). Calling this when `col ∈ rowCsr` would treat `(7,0,0)` as `0.0`! -/
-def d2pPlanesNonFinFlag (sde4 mHi mLo x16 : Nat) : Fin 4 :=
+def bf16TwoPlanePlanesNonFinFlag (sde4 mHi mLo x16 : Nat) : Fin 4 :=
   if sde4 == 7 && mHi == 0 && mLo == 0 then bf16ProdNonFinFlag 0 x16
   else bf16ProdNonFinFlag (if sde4 / 8 == 1 then 49024 else 16256) x16
 
@@ -7493,13 +7493,13 @@ def foldCsrNonFin (x : Nat → Nat) (K : Nat) (csr : List (Nat × Nat)) : Fin 4 
 /-- Sparse activation non-finite fold over `xNonFinCols x K`: checks **serialized `rowCsr` membership**
     (`p.1 ∉ escCols`) before inspecting `(Plane-A: sde4, mHi, Plane-B: mLo)` sentinel `(7, 0, 0)` from `Q.tiles`,
     preventing `0 * ±Inf = qNaN` corruption on Stage-3B escapes (`0` dense scans, `0` `.hasEscape` bits!). -/
-def foldXNonFinSparse (rowCsr : List (Nat × Nat)) (planesRow : Nat → D2pSerializedPlaneLane)
+def foldXNonFinSparse (rowCsr : List (Nat × Nat)) (planesRow : Nat → Bf16TwoPlaneSerializedPlaneLane)
     (xNf : List (Nat × Nat)) : Fin 4 :=
   xNf.foldl (fun acc p =>
     if rowCsr.any (fun e => e.1 == p.1) then acc
     else
       let c := planesRow p.1
-      ieeeNonFinAddCode2 acc (d2pPlanesNonFinFlag c.sde4 c.mHi c.mLo p.2)) ⟨0, by decide⟩
+      ieeeNonFinAddCode2 acc (bf16TwoPlanePlanesNonFinFlag c.sde4 c.mHi c.mLo p.2)) ⟨0, by decide⟩
 
 /-- Quantized runtime non-finite 2-bit OR flag computed SPARSELY from serialized `64K`-chunked
     `Q.rowCsrChunks r` + serialized `BitVec 32` `Q.tiles` (`Q.lanePlanes r`) + sparse `xNonFinCols` (`0` `hasEscape` bit reads!). -/
@@ -7558,18 +7558,18 @@ theorem vulkan_3way_block64_eq_native_exact (tier : VulkanTier) (eTop eActTop : 
     (hW : ∀ l, l < 64 → wBlk l < 65536 ∧ (wBlk l / 128) % 256 < 255)
     (hX : ∀ l, l < 64 → xBlk l < 65536 ∧ (xBlk l / 128) % 256 < 255) :
     vulkanRuntimeBlock64DenseUnits tier eTop eActTop
-      (fun l => let c := encodeD2pBf16 d2pCanonicalPm eTop (wBlk l); ⟨c.sde4, c.mHi, c.mLo⟩) xBlk +
+      (fun l => let c := encodeBf16TwoPlane bf16TwoPlaneCanonicalPm eTop (wBlk l); ⟨c.sde4, c.mHi, c.mLo⟩) xBlk +
     vecSum (fun l =>
-      let c := encodeD2pBf16 d2pCanonicalPm eTop (wBlk l)
+      let c := encodeBf16TwoPlane bf16TwoPlaneCanonicalPm eTop (wBlk l)
       if c.hasEscape then bf16UnitsAtNeg141 c.escRaw16 * bf16UnitsAtNeg141 (xBlk l) else 0) 64 =
     nativeBf16ExactDotUnits wBlk xBlk 64 := by
   unfold vulkanRuntimeBlock64DenseUnits; dsimp only []
-  let cBlk := fun l => encodeD2pBf16 d2pCanonicalPm eTop (wBlk l)
-  let zW := fun l => decodeD2pBf16ZDense d2pCanonicalPm (cBlk l).sde4 (cBlk l).mHi (cBlk l).mLo
+  let cBlk := fun l => encodeBf16TwoPlane bf16TwoPlaneCanonicalPm eTop (wBlk l)
+  let zW := fun l => decodeBf16TwoPlaneZDense bf16TwoPlaneCanonicalPm (cBlk l).sde4 (cBlk l).mHi (cBlk l).mLo
   let aBlk := fun l => sliceBfp16ActLane eActTop (xBlk l)
   let zA := fun l => (aBlk l).aDense
   have hWB : ∀ l, l < 64 → -32640 ≤ zW l ∧ zW l ≤ 32640 := fun l hl => by
-    have h := standalone_u_d2p_bf16_format_bijection_and_disk_shrink_exact.2.1 d2pCanonicalPm eTop (wBlk l) (by decide) hEt (hW l hl).1
+    have h := standalone_bf16_two_plane_format_bijection_and_disk_shrink_exact.2.1 bf16TwoPlaneCanonicalPm eTop (wBlk l) (by decide) hEt (hW l hl).1
     exact ⟨h.2.2.2.2.2.1, h.2.2.2.2.2.2.1⟩
   have hAB : ∀ l, l < 64 → -32640 ≤ zA l ∧ zA l ≤ 32640 := fun l hl => by
     have h := sliceBfp16ActLane_exact eActTop (xBlk l) hEat (hX l hl).1; exact ⟨h.1, h.2.1⟩
@@ -7592,7 +7592,7 @@ theorem vulkan_3way_block64_eq_native_exact (tier : VulkanTier) (eTop eActTop : 
   apply three_way_bilinear_sum_eq 64 eTop eActTop zW zA wEscU xTailU
     (fun l => bf16UnitsAtNeg141 (wBlk l)) (fun l => bf16UnitsAtNeg141 (xBlk l))
   intro l hl
-  have hWD := (standalone_u_d2p_bf16_format_bijection_and_disk_shrink_exact.2.1 d2pCanonicalPm eTop (wBlk l) (by decide) hEt (hW l hl).1).2.2.2.2.2.2.2.2 (hW l hl).2
+  have hWD := (standalone_bf16_two_plane_format_bijection_and_disk_shrink_exact.2.1 bf16TwoPlaneCanonicalPm eTop (wBlk l) (by decide) hEt (hW l hl).1).2.2.2.2.2.2.2.2 (hW l hl).2
   have hXD := (sliceBfp16ActLane_exact eActTop (xBlk l) hEat (hX l hl).1).2.2.2 (hX l hl).2
   have hPowM : ((2 ^ (eTop + eActTop) : Nat) : Int) = ((2 ^ eTop : Nat) : Int) * ((2 ^ eActTop : Nat) : Int) := by
     rw [Nat.pow_add, Int.natCast_mul]
@@ -7630,17 +7630,17 @@ private theorem nativeBf16ExactDotUnits_zero_padded (w x : Nat → Nat) (K kPad 
       have hU0 : bf16UnitsAtNeg141 0 = 0 := by decide
       rw [hU0, Int.mul_zero, Int.add_zero]; exact ih (by omega)
 
-private theorem d2pPlanesNonFinFlag_encode (pm eTop w16 x16 : Nat)
+private theorem bf16TwoPlanePlanesNonFinFlag_encode (pm eTop w16 x16 : Nat)
     (_hPm : pm ≤ 4) (_hEt : eTop ≤ 254) (_hW : w16 < 65536)
-    (hNoEsc : (encodeD2pBf16 pm eTop w16).hasEscape = false) :
-    let lane := encodeD2pBf16 pm eTop w16
-    d2pPlanesNonFinFlag lane.sde4 lane.mHi lane.mLo x16 = bf16ProdNonFinFlag w16 x16 := by
+    (hNoEsc : (encodeBf16TwoPlane pm eTop w16).hasEscape = false) :
+    let lane := encodeBf16TwoPlane pm eTop w16
+    bf16TwoPlanePlanesNonFinFlag lane.sde4 lane.mHi lane.mLo x16 = bf16ProdNonFinFlag w16 x16 := by
   by_cases hw0 : w16 = 0
-  · subst hw0; simp [encodeD2pBf16, d2pPlanesNonFinFlag]
+  · subst hw0; simp [encodeBf16TwoPlane, bf16TwoPlanePlanesNonFinFlag]
   · have hw0F : (w16 == 0) = false := beq_false_of_ne hw0
-    unfold encodeD2pBf16 at hNoEsc ⊢
+    unfold encodeBf16TwoPlane at hNoEsc ⊢
     simp only [hw0F, Bool.false_eq_true, ↓reduceIte] at hNoEsc ⊢
-    by_cases hWin : d2pIsInWindow eTop w16 = true
+    by_cases hWin : bf16TwoPlaneIsInWindow eTop w16 = true
     · simp only [hWin, ↓reduceIte]
       have hWinP := of_decide_eq_true hWin
       rcases hWinP with ⟨hEt1, hEw1, hEw255, hEwLe, hDeLe, hNotSent⟩
@@ -7651,7 +7651,7 @@ private theorem d2pPlanesNonFinFlag_encode (pm eTop w16 x16 : Nat)
         have hDM := Nat.div_add_mod (w16 % 128) (2 ^ (7 - pm))
         rw [hHi0, hLo0, Nat.mul_zero, Nat.add_zero] at hDM
         exact hNotSent ⟨by omega, by omega, by omega⟩
-      unfold d2pPlanesNonFinFlag
+      unfold bf16TwoPlanePlanesNonFinFlag
       have hCondF : ((w16 / 32768) % 2 * 8 + (eTop - (w16 / 128) % 256) == 7 &&
           w16 % 128 / 2 ^ (7 - pm) == 0 && w16 % 128 % 2 ^ (7 - pm) == 0) = false := by
         cases hB : ((w16 / 32768) % 2 * 8 + (eTop - (w16 / 128) % 256) == 7 &&
@@ -7669,7 +7669,7 @@ private theorem d2pPlanesNonFinFlag_encode (pm eTop w16 x16 : Nat)
       · simp [hSw1, hEwNe255, hEwNe0]
       · have hSw0 : (w16 / 32768) % 2 = 0 := by omega
         simp [hSw0, hEwNe255, hEwNe0]
-    · have hWinF : d2pIsInWindow eTop w16 = false := Bool.eq_false_iff.mpr hWin
+    · have hWinF : bf16TwoPlaneIsInWindow eTop w16 = false := Bool.eq_false_iff.mpr hWin
       simp [hWinF] at hNoEsc
 
 private theorem vulkanRuntimeRowNonFin_quant_of_fields
@@ -7678,9 +7678,9 @@ private theorem vulkanRuntimeRowNonFin_quant_of_fields
     (hEt : ∀ row b, eTop row b ≤ 254) (hVal : T.valid) (hR : r < T.M)
     (hIsPtF : Q.isPassthrough = false) (hQK : Q.K = T.K)
     (hQr : unpackChunkedRowCsrList T.K (Q.rowCsrChunks r) =
-      d2pRowCsrList d2pCanonicalPm (eTop r) (fun c => paddedTensorRaw16 T r c) T.K)
+      bf16TwoPlaneRowCsrList bf16TwoPlaneCanonicalPm (eTop r) (fun c => paddedTensorRaw16 T r c) T.K)
     (hLpAll : ∀ c, Q.lanePlanes r c =
-      (let lane := encodeD2pBf16 d2pCanonicalPm (eTop r (c / 64)) (paddedTensorRaw16 T r c)
+      (let lane := encodeBf16TwoPlane bf16TwoPlaneCanonicalPm (eTop r (c / 64)) (paddedTensorRaw16 T r c)
        ⟨lane.sde4, lane.mHi, lane.mLo⟩)) :
     vulkanRuntimeRowNonFin Q r x = rowNonFinFlag (T.raw16 r) x T.K := by
   have hZeroL : ∀ v : Fin 4, ieeeNonFinAddCode2 ⟨0, by decide⟩ v = v := by decide
@@ -7719,30 +7719,30 @@ private theorem vulkanRuntimeRowNonFin_quant_of_fields
       cases f a <;> simp [ih]
   have hCsrAny : ∀ k, k < T.K →
       csrR.any (fun e => e.1 == k) =
-      (encodeD2pBf16 d2pCanonicalPm (eTop r (k / 64)) (T.raw16 r k)).hasEscape := by
+      (encodeBf16TwoPlane bf16TwoPlaneCanonicalPm (eTop r (k / 64)) (T.raw16 r k)).hasEscape := by
     intro k hk
     have hPad : paddedTensorRaw16 T r k = T.raw16 r k := by unfold paddedTensorRaw16; simp [hR, hk]
     rw [hQr]
-    cases hEsc : (encodeD2pBf16 d2pCanonicalPm (eTop r (k / 64)) (T.raw16 r k)).hasEscape
-    · by_cases hNotF : ((d2pRowCsrList d2pCanonicalPm (eTop r) (fun c => paddedTensorRaw16 T r c) T.K).any fun e => e.1 == k) = true
-      · unfold d2pRowCsrList at hNotF
+    cases hEsc : (encodeBf16TwoPlane bf16TwoPlaneCanonicalPm (eTop r (k / 64)) (T.raw16 r k)).hasEscape
+    · by_cases hNotF : ((bf16TwoPlaneRowCsrList bf16TwoPlaneCanonicalPm (eTop r) (fun c => paddedTensorRaw16 T r c) T.K).any fun e => e.1 == k) = true
+      · unfold bf16TwoPlaneRowCsrList at hNotF
         rw [hAnyFm] at hNotF
         rcases List.any_eq_true.mp hNotF with ⟨a, _, haMatch⟩
         dsimp only [] at haMatch
-        by_cases hE : (encodeD2pBf16 d2pCanonicalPm (eTop r (a / 64)) (paddedTensorRaw16 T r a)).hasEscape = true
+        by_cases hE : (encodeBf16TwoPlane bf16TwoPlaneCanonicalPm (eTop r (a / 64)) (paddedTensorRaw16 T r a)).hasEscape = true
         · simp only [hE, ↓reduceIte, beq_iff_eq] at haMatch
           subst haMatch; rw [hPad] at hE; rw [hE] at hEsc; cases hEsc
         · simp only [Bool.eq_false_iff.mpr hE, Bool.false_eq_true, ↓reduceIte] at haMatch
       · exact Bool.eq_false_iff.mpr hNotF
-    · unfold d2pRowCsrList; rw [hAnyFm]
+    · unfold bf16TwoPlaneRowCsrList; rw [hAnyFm]
       apply List.any_eq_true.mpr
       refine ⟨k, List.mem_range.mpr hk, ?_⟩
       dsimp only []
-      have hE : (encodeD2pBf16 d2pCanonicalPm (eTop r (k / 64)) (paddedTensorRaw16 T r k)).hasEscape = true := by
+      have hE : (encodeBf16TwoPlane bf16TwoPlaneCanonicalPm (eTop r (k / 64)) (paddedTensorRaw16 T r k)).hasEscape = true := by
         rw [hPad]; exact hEsc
       simp [hE]
   have hPref : ∀ n, n ≤ T.K →
-      ieeeNonFinAddCode2 (foldCsrNonFin x T.K (d2pRowCsrList d2pCanonicalPm (eTop r) (fun c => paddedTensorRaw16 T r c) n))
+      ieeeNonFinAddCode2 (foldCsrNonFin x T.K (bf16TwoPlaneRowCsrList bf16TwoPlaneCanonicalPm (eTop r) (fun c => paddedTensorRaw16 T r c) n))
         (foldXNonFinSparse csrR (Q.lanePlanes r) (xNonFinCols x n)) =
       rowNonFinFlag (T.raw16 r) x n := by
     intro n hn; induction n with
@@ -7751,17 +7751,17 @@ private theorem vulkanRuntimeRowNonFin_quant_of_fields
       have hk : k < T.K := by omega
       have hPad : paddedTensorRaw16 T r k = T.raw16 r k := by unfold paddedTensorRaw16; simp [hR, hk]
       have hLpK : Q.lanePlanes r k =
-          (let lane := encodeD2pBf16 d2pCanonicalPm (eTop r (k / 64)) (T.raw16 r k); ⟨lane.sde4, lane.mHi, lane.mLo⟩) := by
+          (let lane := encodeBf16TwoPlane bf16TwoPlaneCanonicalPm (eTop r (k / 64)) (T.raw16 r k); ⟨lane.sde4, lane.mHi, lane.mLo⟩) := by
         have hLk := hLpAll k
         rw [hPad] at hLk
         exact hLk
       have hCsrK := hCsrAny k hk
-      have hCsrSplit : d2pRowCsrList d2pCanonicalPm (eTop r) (fun c => paddedTensorRaw16 T r c) (k + 1) =
-          d2pRowCsrList d2pCanonicalPm (eTop r) (fun c => paddedTensorRaw16 T r c) k ++
+      have hCsrSplit : bf16TwoPlaneRowCsrList bf16TwoPlaneCanonicalPm (eTop r) (fun c => paddedTensorRaw16 T r c) (k + 1) =
+          bf16TwoPlaneRowCsrList bf16TwoPlaneCanonicalPm (eTop r) (fun c => paddedTensorRaw16 T r c) k ++
           ([k].filterMap fun c =>
-            let lane := encodeD2pBf16 d2pCanonicalPm (eTop r (c / 64)) (paddedTensorRaw16 T r c)
+            let lane := encodeBf16TwoPlane bf16TwoPlaneCanonicalPm (eTop r (c / 64)) (paddedTensorRaw16 T r c)
             if lane.hasEscape then some (c, lane.escRaw16) else none) := by
-        unfold d2pRowCsrList; rw [List.range_succ, hFilterApp]
+        unfold bf16TwoPlaneRowCsrList; rw [List.range_succ, hFilterApp]
       have hXSplit : xNonFinCols x (k + 1) = xNonFinCols x k ++
           ([k].filterMap fun c => let xc := x c; if (xc / 128) % 256 == 255 then some (c, xc) else none) := by
         unfold xNonFinCols; rw [List.range_succ, hFilterApp]
@@ -7779,14 +7779,14 @@ private theorem vulkanRuntimeRowNonFin_quant_of_fields
             · simp [ha]; exact (hZeroR init).symm
           rw [hSw, ihr]
       have hFoldXRewrite : ∀ (l : List (Nat × Nat)) (init : Fin 4),
-          l.foldl (fun acc p => if csrR.any (fun e => e.1 == p.1) then acc else let c := Q.lanePlanes r p.1; ieeeNonFinAddCode2 acc (d2pPlanesNonFinFlag c.sde4 c.mHi c.mLo p.2)) init =
-          l.foldl (fun acc p => ieeeNonFinAddCode2 acc (if csrR.any (fun e => e.1 == p.1) then ⟨0, by decide⟩ else let c := Q.lanePlanes r p.1; d2pPlanesNonFinFlag c.sde4 c.mHi c.mLo p.2)) init := by
+          l.foldl (fun acc p => if csrR.any (fun e => e.1 == p.1) then acc else let c := Q.lanePlanes r p.1; ieeeNonFinAddCode2 acc (bf16TwoPlanePlanesNonFinFlag c.sde4 c.mHi c.mLo p.2)) init =
+          l.foldl (fun acc p => ieeeNonFinAddCode2 acc (if csrR.any (fun e => e.1 == p.1) then ⟨0, by decide⟩ else let c := Q.lanePlanes r p.1; bf16TwoPlanePlanesNonFinFlag c.sde4 c.mHi c.mLo p.2)) init := by
         intro l; induction l with
         | nil => intro _; rfl
         | cons a rest ihr =>
           intro init; simp only [List.foldl_cons]
-          have hSw : (if (csrR.any fun e => e.1 == a.1) = true then init else ieeeNonFinAddCode2 init (d2pPlanesNonFinFlag (Q.lanePlanes r a.1).sde4 (Q.lanePlanes r a.1).mHi (Q.lanePlanes r a.1).mLo a.2)) =
-              ieeeNonFinAddCode2 init (if (csrR.any fun e => e.1 == a.1) = true then ⟨0, by decide⟩ else d2pPlanesNonFinFlag (Q.lanePlanes r a.1).sde4 (Q.lanePlanes r a.1).mHi (Q.lanePlanes r a.1).mLo a.2) := by
+          have hSw : (if (csrR.any fun e => e.1 == a.1) = true then init else ieeeNonFinAddCode2 init (bf16TwoPlanePlanesNonFinFlag (Q.lanePlanes r a.1).sde4 (Q.lanePlanes r a.1).mHi (Q.lanePlanes r a.1).mLo a.2)) =
+              ieeeNonFinAddCode2 init (if (csrR.any fun e => e.1 == a.1) = true then ⟨0, by decide⟩ else bf16TwoPlanePlanesNonFinFlag (Q.lanePlanes r a.1).sde4 (Q.lanePlanes r a.1).mHi (Q.lanePlanes r a.1).mLo a.2) := by
             by_cases hA : (csrR.any fun e => e.1 == a.1) = true
             · simp [hA]; exact (hZeroR init).symm
             · simp [hA]
@@ -7804,16 +7804,16 @@ private theorem vulkanRuntimeRowNonFin_quant_of_fields
       have hStepEq :
           ieeeNonFinAddCode2
             (foldCsrNonFin x T.K ([k].filterMap fun c =>
-              let lane := encodeD2pBf16 d2pCanonicalPm (eTop r (c / 64)) (paddedTensorRaw16 T r c)
+              let lane := encodeBf16TwoPlane bf16TwoPlaneCanonicalPm (eTop r (c / 64)) (paddedTensorRaw16 T r c)
               if lane.hasEscape then some (c, lane.escRaw16) else none))
             (foldXNonFinSparse csrR (Q.lanePlanes r) ([k].filterMap fun c =>
               let xc := x c; if (xc / 128) % 256 == 255 then some (c, xc) else none)) =
           bf16ProdNonFinFlag (T.raw16 r k) (x k) := by
-        by_cases hEsc : (encodeD2pBf16 d2pCanonicalPm (eTop r (k / 64)) (T.raw16 r k)).hasEscape = true
-        · have hEscW := (standalone_u_d2p_bf16_format_bijection_and_disk_shrink_exact.2.1 d2pCanonicalPm (eTop r (k / 64)) (T.raw16 r k)
+        by_cases hEsc : (encodeBf16TwoPlane bf16TwoPlaneCanonicalPm (eTop r (k / 64)) (T.raw16 r k)).hasEscape = true
+        · have hEscW := (standalone_bf16_two_plane_format_bijection_and_disk_shrink_exact.2.1 bf16TwoPlaneCanonicalPm (eTop r (k / 64)) (T.raw16 r k)
             (by decide) (hEt r _) (hVal r k hR hk)).2.2.2.2.1 hEsc
           have hCsrSingle' : foldCsrNonFin x T.K ([k].filterMap fun c =>
-              let lane := encodeD2pBf16 d2pCanonicalPm (eTop r (c / 64)) (paddedTensorRaw16 T r c)
+              let lane := encodeBf16TwoPlane bf16TwoPlaneCanonicalPm (eTop r (c / 64)) (paddedTensorRaw16 T r c)
               if lane.hasEscape then some (c, lane.escRaw16) else none) = bf16ProdNonFinFlag (T.raw16 r k) (x k) := by
             simp only [List.filterMap, hPad, hEsc, ↓reduceIte, foldCsrNonFin, List.foldl_cons, List.foldl_nil, hk, hEscW.1]
             exact hZeroL _
@@ -7823,19 +7823,19 @@ private theorem vulkanRuntimeRowNonFin_quant_of_fields
             · simp [List.filterMap, hxNf, foldXNonFinSparse, hCsrK, hEsc]
             · simp [List.filterMap, Bool.eq_false_iff.mpr hxNf, foldXNonFinSparse]
           rw [hCsrSingle', hX0]; exact hZeroR _
-        · have hEscF : (encodeD2pBf16 d2pCanonicalPm (eTop r (k / 64)) (T.raw16 r k)).hasEscape = false :=
+        · have hEscF : (encodeBf16TwoPlane bf16TwoPlaneCanonicalPm (eTop r (k / 64)) (T.raw16 r k)).hasEscape = false :=
             Bool.eq_false_iff.mpr hEsc
-          have hLaneNonFin := d2pPlanesNonFinFlag_encode d2pCanonicalPm (eTop r (k / 64)) (T.raw16 r k) (x k)
+          have hLaneNonFin := bf16TwoPlanePlanesNonFinFlag_encode bf16TwoPlaneCanonicalPm (eTop r (k / 64)) (T.raw16 r k) (x k)
             (by decide) (hEt r _) (hVal r k hR hk) hEscF
           have hCsr0 : foldCsrNonFin x T.K ([k].filterMap fun c =>
-              let lane := encodeD2pBf16 d2pCanonicalPm (eTop r (c / 64)) (paddedTensorRaw16 T r c)
+              let lane := encodeBf16TwoPlane bf16TwoPlaneCanonicalPm (eTop r (c / 64)) (paddedTensorRaw16 T r c)
               if lane.hasEscape then some (c, lane.escRaw16) else none) = ⟨0, by decide⟩ := by
             simp [List.filterMap, hPad, hEscF, foldCsrNonFin]
           rw [hCsr0]
           by_cases hxNf : ((x k / 128) % 256 == 255) = true
           · have hX1 : foldXNonFinSparse csrR (Q.lanePlanes r) ([k].filterMap fun c =>
                 let xc := x c; if (xc / 128) % 256 == 255 then some (c, xc) else none) =
-                d2pPlanesNonFinFlag (Q.lanePlanes r k).sde4 (Q.lanePlanes r k).mHi (Q.lanePlanes r k).mLo (x k) := by
+                bf16TwoPlanePlanesNonFinFlag (Q.lanePlanes r k).sde4 (Q.lanePlanes r k).mHi (Q.lanePlanes r k).mLo (x k) := by
               simp only [List.filterMap, hxNf, ↓reduceIte, foldXNonFinSparse, List.foldl_cons, List.foldl_nil,
                 hCsrK, hEscF, Bool.false_eq_true]
               exact hZeroL _
@@ -7845,12 +7845,12 @@ private theorem vulkanRuntimeRowNonFin_quant_of_fields
                 let xc := x c; if (xc / 128) % 256 == 255 then some (c, xc) else none) = ⟨0, by decide⟩ := by
               simp [List.filterMap, hxNfF, foldXNonFinSparse]
             have hWFin : (T.raw16 r k / 128) % 256 < 255 := by
-              unfold encodeD2pBf16 at hEscF
+              unfold encodeBf16TwoPlane at hEscF
               by_cases hw0 : T.raw16 r k = 0
               · rw [hw0]; decide
               · simp only [beq_false_of_ne hw0, Bool.false_eq_true, ↓reduceIte] at hEscF
-                by_cases hWin : d2pIsInWindow (eTop r (k / 64)) (T.raw16 r k) = true
-                · unfold d2pIsInWindow at hWin; exact (of_decide_eq_true hWin).2.2.1
+                by_cases hWin : bf16TwoPlaneIsInWindow (eTop r (k / 64)) (T.raw16 r k) = true
+                · unfold bf16TwoPlaneIsInWindow at hWin; exact (of_decide_eq_true hWin).2.2.1
                 · simp [Bool.eq_false_iff.mpr hWin] at hEscF
             have hXFin : (x k / 128) % 256 < 255 := by
               have hNe : (x k / 128) % 256 ≠ 255 := fun h => by rw [h] at hxNfF; cases hxNfF
@@ -7893,7 +7893,7 @@ theorem vulkan_runtime_row_nonfin_eq_native (isPt : Bool) (eTop : Nat → Nat �
     vulkanRuntimeRowNonFin (quantizeBf16Tensor isPt eTop T) r x = rowNonFinFlag (T.raw16 r) x T.K := by
   cases isPt
   · exact vulkanRuntimeRowNonFin_quant_of_fields (quantizeBf16Tensor false eTop T) eTop T x r hEt hVal hR
-      rfl rfl (unpackChunkedRowCsrList_eq_d2pRowCsrList d2pCanonicalPm (eTop r) (fun c => paddedTensorRaw16 T r c) T.K
+      rfl rfl (unpackChunkedRowCsrList_eq_bf16TwoPlaneRowCsrList bf16TwoPlaneCanonicalPm (eTop r) (fun c => paddedTensorRaw16 T r c) T.K
         (fun c hc => by unfold paddedTensorRaw16; simp [hR, hc]; exact hVal r c hR hc))
       (fun c => (quantizeBf16Tensor_tile_lookup false eTop T r c hEt hVal).2)
   · exact vulkanRuntimeRowNonFin_passthru_of_fields (quantizeBf16Tensor true eTop T) T x r hR
@@ -7910,10 +7910,10 @@ private theorem vulkanRuntimeRowUnits_quant_of_fields
     (hX : ∀ c, c < T.K → x c < 65536 ∧ (x c / 128) % 256 < 255)
     (hIsPtF : Q.isPassthrough = false) (hQK : Q.K = T.K)
     (hQr : unpackChunkedRowCsrList T.K (Q.rowCsrChunks r) =
-      d2pRowCsrList d2pCanonicalPm (eTop r) (fun c => paddedTensorRaw16 T r c) T.K)
+      bf16TwoPlaneRowCsrList bf16TwoPlaneCanonicalPm (eTop r) (fun c => paddedTensorRaw16 T r c) T.K)
     (hEtAll : ∀ b, Q.tileETop r b = eTop r b)
     (hLpAll : ∀ c, Q.lanePlanes r c =
-      (let lane := encodeD2pBf16 d2pCanonicalPm (eTop r (c / 64)) (paddedTensorRaw16 T r c)
+      (let lane := encodeBf16TwoPlane bf16TwoPlaneCanonicalPm (eTop r (c / 64)) (paddedTensorRaw16 T r c)
        ⟨lane.sde4, lane.mHi, lane.mLo⟩)) :
     vulkanRuntimeRowUnits tier Q eActTop r x =
     nativeBf16ExactDotUnits (T.raw16 r) x T.K := by
@@ -7923,7 +7923,7 @@ private theorem vulkanRuntimeRowUnits_quant_of_fields
   let wP : Nat → Nat := fun c => if c < T.K then T.raw16 r c else 0
   let xP : Nat → Nat := fun c => if c < T.K then x c else 0
   let escTerm : Nat → Int := fun c =>
-    let lane := encodeD2pBf16 d2pCanonicalPm (eTop r (c / 64)) (wP c)
+    let lane := encodeBf16TwoPlane bf16TwoPlaneCanonicalPm (eTop r (c / 64)) (wP c)
     if lane.hasEscape then bf16UnitsAtNeg141 lane.escRaw16 * bf16UnitsAtNeg141 (xP c) else 0
   have hVD : ∀ (f g h : Nat → Int) (n : Nat), (∀ l, l < n → f l = g l) → vecDot f h n = vecDot g h n := by
     intro f g h n hfg; induction n with
@@ -7949,12 +7949,12 @@ private theorem vulkanRuntimeRowUnits_quant_of_fields
         (fun l => Q.lanePlanes r (64 * b + l))
         (fun l => if 64 * b + l < T.K then x (64 * b + l) else 0) =
       vulkanRuntimeBlock64DenseUnits tier (eTop r b) (eActTop b)
-        (fun l => let c := encodeD2pBf16 d2pCanonicalPm (eTop r b) (wP (64 * b + l)); ⟨c.sde4, c.mHi, c.mLo⟩)
+        (fun l => let c := encodeBf16TwoPlane bf16TwoPlaneCanonicalPm (eTop r b) (wP (64 * b + l)); ⟨c.sde4, c.mHi, c.mLo⟩)
         (fun l => xP (64 * b + l)) := by
     intro b
     have hLpB : ∀ l, l < 64 →
         Q.lanePlanes r (64 * b + l) =
-        (let c := encodeD2pBf16 d2pCanonicalPm (eTop r b) (wP (64 * b + l)); ⟨c.sde4, c.mHi, c.mLo⟩) := by
+        (let c := encodeBf16TwoPlane bf16TwoPlaneCanonicalPm (eTop r b) (wP (64 * b + l)); ⟨c.sde4, c.mHi, c.mLo⟩) := by
       intro l hl
       have hLk := hLpAll (64 * b + l)
       rw [show (64 * b + l) / 64 = b by omega,
@@ -7962,17 +7962,17 @@ private theorem vulkanRuntimeRowUnits_quant_of_fields
       exact hLk
     rw [hEtAll b]
     unfold vulkanRuntimeBlock64DenseUnits; dsimp only [xP]
-    let f1 : Nat → Int := fun l => let p := Q.lanePlanes r (64 * b + l); decodeD2pBf16ZDense d2pCanonicalPm p.sde4 p.mHi p.mLo
-    let f2 : Nat → Int := fun l => let c := encodeD2pBf16 d2pCanonicalPm (eTop r b) (wP (64 * b + l)); decodeD2pBf16ZDense d2pCanonicalPm c.sde4 c.mHi c.mLo
+    let f1 : Nat → Int := fun l => let p := Q.lanePlanes r (64 * b + l); decodeBf16TwoPlaneZDense bf16TwoPlaneCanonicalPm p.sde4 p.mHi p.mLo
+    let f2 : Nat → Int := fun l => let c := encodeBf16TwoPlane bf16TwoPlaneCanonicalPm (eTop r b) (wP (64 * b + l)); decodeBf16TwoPlaneZDense bf16TwoPlaneCanonicalPm c.sde4 c.mHi c.mLo
     let gA : Nat → Int := fun l => (sliceBfp16ActLane (eActTop b) (if 64 * b + l < T.K then x (64 * b + l) else 0)).aDense
     have hF12 : ∀ l, l < 64 → f1 l = f2 l := fun l hl => by dsimp only [f1, f2]; rw [hLpB l hl]
     have hTC : evalTileDotByTier tier f1 gA = evalTileDotByTier tier f2 gA := by
-      have hd1 := hVD (fun k => d2pSplitWHi (f1 k)) (fun k => d2pSplitWHi (f2 k)) (fun k => d2pSplitWHi (gA k)) 64 (fun l hl => congrArg d2pSplitWHi (hF12 l hl))
-      have hd2 := hVD (fun k => d2pSplitWHi (f1 k)) (fun k => d2pSplitWHi (f2 k)) (fun k => d2pSplitLoSigned (gA k)) 64 (fun l hl => congrArg d2pSplitWHi (hF12 l hl))
-      have hd3 := hVD (fun k => d2pSplitLoSigned (f1 k)) (fun k => d2pSplitLoSigned (f2 k)) (fun k => d2pSplitWHi (gA k)) 64 (fun l hl => congrArg d2pSplitLoSigned (hF12 l hl))
-      have hd4 := hVD (fun k => d2pSplitLoSigned (f1 k)) (fun k => d2pSplitLoSigned (f2 k)) (fun k => d2pSplitLoSigned (gA k)) 64 (fun l hl => congrArg d2pSplitLoSigned (hF12 l hl))
-      have hs1 := hVS (fun k => d2pSplitWHi (f1 k)) (fun k => d2pSplitWHi (f2 k)) 64 (fun l hl => congrArg d2pSplitWHi (hF12 l hl))
-      have hs2 := hVS (fun k => d2pSplitLoSigned (f1 k)) (fun k => d2pSplitLoSigned (f2 k)) 64 (fun l hl => congrArg d2pSplitLoSigned (hF12 l hl))
+      have hd1 := hVD (fun k => bf16TwoPlaneSplitWHi (f1 k)) (fun k => bf16TwoPlaneSplitWHi (f2 k)) (fun k => bf16TwoPlaneSplitWHi (gA k)) 64 (fun l hl => congrArg bf16TwoPlaneSplitWHi (hF12 l hl))
+      have hd2 := hVD (fun k => bf16TwoPlaneSplitWHi (f1 k)) (fun k => bf16TwoPlaneSplitWHi (f2 k)) (fun k => bf16TwoPlaneSplitLoSigned (gA k)) 64 (fun l hl => congrArg bf16TwoPlaneSplitWHi (hF12 l hl))
+      have hd3 := hVD (fun k => bf16TwoPlaneSplitLoSigned (f1 k)) (fun k => bf16TwoPlaneSplitLoSigned (f2 k)) (fun k => bf16TwoPlaneSplitWHi (gA k)) 64 (fun l hl => congrArg bf16TwoPlaneSplitLoSigned (hF12 l hl))
+      have hd4 := hVD (fun k => bf16TwoPlaneSplitLoSigned (f1 k)) (fun k => bf16TwoPlaneSplitLoSigned (f2 k)) (fun k => bf16TwoPlaneSplitLoSigned (gA k)) 64 (fun l hl => congrArg bf16TwoPlaneSplitLoSigned (hF12 l hl))
+      have hs1 := hVS (fun k => bf16TwoPlaneSplitWHi (f1 k)) (fun k => bf16TwoPlaneSplitWHi (f2 k)) 64 (fun l hl => congrArg bf16TwoPlaneSplitWHi (hF12 l hl))
+      have hs2 := hVS (fun k => bf16TwoPlaneSplitLoSigned (f1 k)) (fun k => bf16TwoPlaneSplitLoSigned (f2 k)) 64 (fun l hl => congrArg bf16TwoPlaneSplitLoSigned (hF12 l hl))
       cases tier <;> dsimp only [evalTileDotByTier, bfp16FourPassReconstruct]
       · rw [hd1, hd2, hd3, hd4, hs1, hs2]
       · rw [hd1, hd2, hd3, hd4, hs1, hs2]
@@ -8004,7 +8004,7 @@ private theorem vulkanRuntimeRowUnits_quant_of_fields
             ih (bf16UnitsAtNeg141 a.2 * bf16UnitsAtNeg141 (x a.1))]; omega
       · simp only [ha, ↓reduceIte]; exact ih init
   have hCsrSum : ∀ n, n ≤ T.K →
-      vulkanRuntimeRowCsrUnits (d2pRowCsrList d2pCanonicalPm (eTop r) (fun c => paddedTensorRaw16 T r c) n) x T.K =
+      vulkanRuntimeRowCsrUnits (bf16TwoPlaneRowCsrList bf16TwoPlaneCanonicalPm (eTop r) (fun c => paddedTensorRaw16 T r c) n) x T.K =
       vecSum escTerm n := by
     intro n hn; induction n with
     | zero => rfl
@@ -8013,27 +8013,27 @@ private theorem vulkanRuntimeRowUnits_quant_of_fields
       have hPadW : paddedTensorRaw16 T r k = wP k := by
         unfold paddedTensorRaw16; dsimp only [wP]; simp [hR, hk]
       have hPadX : x k = xP k := by dsimp only [xP]; simp [hk]
-      have hSplit : d2pRowCsrList d2pCanonicalPm (eTop r) (fun c => paddedTensorRaw16 T r c) (k + 1) =
-          d2pRowCsrList d2pCanonicalPm (eTop r) (fun c => paddedTensorRaw16 T r c) k ++
+      have hSplit : bf16TwoPlaneRowCsrList bf16TwoPlaneCanonicalPm (eTop r) (fun c => paddedTensorRaw16 T r c) (k + 1) =
+          bf16TwoPlaneRowCsrList bf16TwoPlaneCanonicalPm (eTop r) (fun c => paddedTensorRaw16 T r c) k ++
           ([k].filterMap fun c =>
-            let lane := encodeD2pBf16 d2pCanonicalPm (eTop r (c / 64)) (paddedTensorRaw16 T r c)
+            let lane := encodeBf16TwoPlane bf16TwoPlaneCanonicalPm (eTop r (c / 64)) (paddedTensorRaw16 T r c)
             if lane.hasEscape then some (c, lane.escRaw16) else none) := by
-        unfold d2pRowCsrList; rw [List.range_succ, hFilterApp]
+        unfold bf16TwoPlaneRowCsrList; rw [List.range_succ, hFilterApp]
       have hSingle : vulkanRuntimeRowCsrUnits ([k].filterMap fun c =>
-          let lane := encodeD2pBf16 d2pCanonicalPm (eTop r (c / 64)) (paddedTensorRaw16 T r c)
+          let lane := encodeBf16TwoPlane bf16TwoPlaneCanonicalPm (eTop r (c / 64)) (paddedTensorRaw16 T r c)
           if lane.hasEscape then some (c, lane.escRaw16) else none) x T.K = escTerm k := by
         dsimp only [escTerm]
         rw [List.filterMap, hPadW]
         dsimp only [List.filterMap]
-        cases hE : (encodeD2pBf16 d2pCanonicalPm (eTop r (k / 64)) (wP k)).hasEscape
+        cases hE : (encodeBf16TwoPlane bf16TwoPlaneCanonicalPm (eTop r (k / 64)) (wP k)).hasEscape
         · simp [vulkanRuntimeRowCsrUnits]
         · simp [vulkanRuntimeRowCsrUnits, hk, hPadX]
       rw [hSplit]
       unfold vulkanRuntimeRowCsrUnits
       rw [List.foldl_append, hCsrInit]
-      change vulkanRuntimeRowCsrUnits (d2pRowCsrList d2pCanonicalPm (eTop r) (fun c => paddedTensorRaw16 T r c) k) x T.K +
+      change vulkanRuntimeRowCsrUnits (bf16TwoPlaneRowCsrList bf16TwoPlaneCanonicalPm (eTop r) (fun c => paddedTensorRaw16 T r c) k) x T.K +
         vulkanRuntimeRowCsrUnits ([k].filterMap fun c =>
-          let lane := encodeD2pBf16 d2pCanonicalPm (eTop r (c / 64)) (paddedTensorRaw16 T r c)
+          let lane := encodeBf16TwoPlane bf16TwoPlaneCanonicalPm (eTop r (c / 64)) (paddedTensorRaw16 T r c)
           if lane.hasEscape then some (c, lane.escRaw16) else none) x T.K = vecSum escTerm (k + 1)
       rw [ih (by omega), hSingle]
       rfl
@@ -8052,14 +8052,14 @@ private theorem vulkanRuntimeRowUnits_quant_of_fields
   have hEscBlocks : ∀ nB,
       vecSum escTerm (64 * nB) =
       vecSum (fun b => vecSum (fun l =>
-        let c := encodeD2pBf16 d2pCanonicalPm (eTop r b) (wP (64 * b + l))
+        let c := encodeBf16TwoPlane bf16TwoPlaneCanonicalPm (eTop r b) (wP (64 * b + l))
         if c.hasEscape then bf16UnitsAtNeg141 c.escRaw16 * bf16UnitsAtNeg141 (xP (64 * b + l)) else 0) 64) nB := by
     intro nB; induction nB with
     | zero => simp [vecSum]
     | succ k ih =>
       have hInner : vecSum (fun l => escTerm (64 * k + l)) 64 =
           vecSum (fun l =>
-            let c := encodeD2pBf16 d2pCanonicalPm (eTop r k) (wP (64 * k + l))
+            let c := encodeBf16TwoPlane bf16TwoPlaneCanonicalPm (eTop r k) (wP (64 * k + l))
             if c.hasEscape then bf16UnitsAtNeg141 c.escRaw16 * bf16UnitsAtNeg141 (xP (64 * k + l)) else 0) 64 :=
         hVS _ _ 64 (fun l hl => by dsimp only [escTerm]; rw [show (64 * k + l) / 64 = k by omega])
       rw [show 64 * (k + 1) = 64 * k + 64 by omega, hVSSplit escTerm (64 * k) 64, ih, hInner]
@@ -8067,9 +8067,9 @@ private theorem vulkanRuntimeRowUnits_quant_of_fields
   let nB := ceilAlign64 T.K / 64
   have hMulNB : 64 * nB = ceilAlign64 T.K := by dsimp only [nB]; unfold ceilAlign64; omega
   have hEscPart :
-      vulkanRuntimeRowCsrUnits (d2pRowCsrList d2pCanonicalPm (eTop r) (fun c => paddedTensorRaw16 T r c) T.K) x T.K =
+      vulkanRuntimeRowCsrUnits (bf16TwoPlaneRowCsrList bf16TwoPlaneCanonicalPm (eTop r) (fun c => paddedTensorRaw16 T r c) T.K) x T.K =
       vecSum (fun b => vecSum (fun l =>
-        let c := encodeD2pBf16 d2pCanonicalPm (eTop r b) (wP (64 * b + l))
+        let c := encodeBf16TwoPlane bf16TwoPlaneCanonicalPm (eTop r b) (wP (64 * b + l))
         if c.hasEscape then bf16UnitsAtNeg141 c.escRaw16 * bf16UnitsAtNeg141 (xP (64 * b + l)) else 0) 64) nB := by
     rw [hCsrSum T.K (Nat.le_refl _), ← hEscPad (ceilAlign64 T.K) (by unfold ceilAlign64; omega),
         ← hMulNB, hEscBlocks nB]
@@ -8080,16 +8080,16 @@ private theorem vulkanRuntimeRowUnits_quant_of_fields
           (fun l => if 64 * b + l < T.K then x (64 * b + l) else 0)) (ceilAlign64 T.K / 64) =
       vecSum (fun b =>
         vulkanRuntimeBlock64DenseUnits tier (eTop r b) (eActTop b)
-          (fun l => let c := encodeD2pBf16 d2pCanonicalPm (eTop r b) (wP (64 * b + l)); ⟨c.sde4, c.mHi, c.mLo⟩)
+          (fun l => let c := encodeBf16TwoPlane bf16TwoPlaneCanonicalPm (eTop r b) (wP (64 * b + l)); ⟨c.sde4, c.mHi, c.mLo⟩)
           (fun l => xP (64 * b + l))) nB :=
     hVS _ _ nB (fun b _ => hDenseCongr b)
   rw [hDensePart, hEscPart, hVSAdd]
   have hBlkEq : ∀ b,
       vulkanRuntimeBlock64DenseUnits tier (eTop r b) (eActTop b)
-        (fun l => let c := encodeD2pBf16 d2pCanonicalPm (eTop r b) (wP (64 * b + l)); ⟨c.sde4, c.mHi, c.mLo⟩)
+        (fun l => let c := encodeBf16TwoPlane bf16TwoPlaneCanonicalPm (eTop r b) (wP (64 * b + l)); ⟨c.sde4, c.mHi, c.mLo⟩)
         (fun l => xP (64 * b + l)) +
       vecSum (fun l =>
-        let c := encodeD2pBf16 d2pCanonicalPm (eTop r b) (wP (64 * b + l))
+        let c := encodeBf16TwoPlane bf16TwoPlaneCanonicalPm (eTop r b) (wP (64 * b + l))
         if c.hasEscape then bf16UnitsAtNeg141 c.escRaw16 * bf16UnitsAtNeg141 (xP (64 * b + l)) else 0) 64 =
       nativeBf16ExactDotUnits (fun l => wP (64 * b + l)) (fun l => xP (64 * b + l)) 64 := by
     intro b
@@ -8103,10 +8103,10 @@ private theorem vulkanRuntimeRowUnits_quant_of_fields
       · simp only [hc, ↓reduceIte]; decide
   let blkTot : Nat → Int := fun b =>
     vulkanRuntimeBlock64DenseUnits tier (eTop r b) (eActTop b)
-      (fun l => let c := encodeD2pBf16 d2pCanonicalPm (eTop r b) (wP (64 * b + l)); ⟨c.sde4, c.mHi, c.mLo⟩)
+      (fun l => let c := encodeBf16TwoPlane bf16TwoPlaneCanonicalPm (eTop r b) (wP (64 * b + l)); ⟨c.sde4, c.mHi, c.mLo⟩)
       (fun l => xP (64 * b + l)) +
     vecSum (fun l =>
-      let c := encodeD2pBf16 d2pCanonicalPm (eTop r b) (wP (64 * b + l))
+      let c := encodeBf16TwoPlane bf16TwoPlaneCanonicalPm (eTop r b) (wP (64 * b + l))
       if c.hasEscape then bf16UnitsAtNeg141 c.escRaw16 * bf16UnitsAtNeg141 (xP (64 * b + l)) else 0) 64
   have hBlocksSum : ∀ mB, vecSum blkTot mB = nativeBf16ExactDotUnits wP xP (64 * mB) := fun mB => by
     induction mB with
@@ -8148,7 +8148,7 @@ theorem vulkan_runtime_full_row_eq_native_exact (tier : VulkanTier) (isPt : Bool
   cases isPt
   · exact vulkanRuntimeRowUnits_quant_of_fields tier (quantizeBf16Tensor false eTop T) eTop eActTop T x r
       hEt hEat hVal hR hFinW hX rfl rfl
-      (unpackChunkedRowCsrList_eq_d2pRowCsrList d2pCanonicalPm (eTop r) (fun c => paddedTensorRaw16 T r c) T.K
+      (unpackChunkedRowCsrList_eq_bf16TwoPlaneRowCsrList bf16TwoPlaneCanonicalPm (eTop r) (fun c => paddedTensorRaw16 T r c) T.K
         (fun c hc => by unfold paddedTensorRaw16; simp [hR, hc]; exact hVal r c hR hc))
       (fun b => by
         have hLk := (quantizeBf16Tensor_tile_lookup false eTop T r (64 * b) hEt hVal).1
@@ -9425,7 +9425,7 @@ private theorem canonicalizeStickyLeaf_absTerm_lt_584 (lf : Int × Int)
       Nat.lt_of_le_of_lt (Nat.mul_le_mul_left _ hPowLe) (Nat.mul_lt_mul_of_pos_right hAbs62 hPosP)
     rw [h584] at h1; exact h1
 
-/-! ### 5E. Phase-4 `16 B` (`uvec4`) `eDirtyMax` Voronoi `1`-Pass Gate, Rolled Pure `32`-Bit `UVec2` Stripe Extractor & Canonical Serialized Row Executor (`epilogue_d2p_csr_rne.comp`) -/
+/-! ### 5E. Phase-4 `16 B` (`uvec4`) `eDirtyMax` Voronoi `1`-Pass Gate, Rolled Pure `32`-Bit `UVec2` Stripe Extractor & Canonical Serialized Row Executor (`epilogue_bf16_two_plane_csr_rne.comp`) -/
 
 /-- Exact `16 B` (`uvec4` = `4 × BitVec 32`) Stage-2 `acc_i64_buf` record (`0` extra buffer bytes). -/
 structure Stage2DirtyRecord where
@@ -9500,7 +9500,7 @@ theorem evalTreeTrackDirtyCore13_eq_full (t : StickyI64Tree) (nf : Fin 4) (hW : 
 
 /-- Generalized dirty-record error envelope at exponent floor `eBase` against exact dyadic sum `S`
     (holds for arbitrary reduction schedules: tree merges, `4`-`blk64` register batching,
-    `K_SPLITS=8` quad-parallel `Row-CSR` merges, and `d2pFastMergeRaw`). -/
+    `K_SPLITS=8` quad-parallel `Row-CSR` merges, and `bf16TwoPlaneFastMergeRaw`). -/
 def DirtyRecInv (eBase S : Int) (r : Stage2DirtyRecord) : Prop :=
   r.st.acc.natAbs < i64WindowLimit ∧ (r.st.acc ≠ 0 → eBase ≤ r.st.exp2) ∧
   (if r.hasDirty = false then i64DyadicValAt eBase r.st = S
@@ -9607,7 +9607,7 @@ private theorem evalTreeTrackDirtyFull_dirty_bound (eBase : Int) (t : StickyI64T
     unfold DirtyRecInv evalTreeTrackDirtyFull i64TreeDyadicSumAt; dsimp only [↓reduceIte]; exact ⟨hC.1, hC.2.1, hC.2.2.1⟩
   | node l r ihl ihr => exact stickyMergeTrackDirtyFull_preserves_dirtyInv eBase _ _ _ _ (ihl hValid.1) (ihr hValid.2)
 
-/-- Pure `32`-bit (`epilogue_d2p_csr_rne.comp`) Voronoi Dirty-Sticky `1`-Pass Exactness Gate (`0` `64`-bit `/` or `%`, `0` `shaderInt64`). -/
+/-- Pure `32`-bit (`epilogue_bf16_two_plane_csr_rne.comp`) Voronoi Dirty-Sticky `1`-Pass Exactness Gate (`0` `64`-bit `/` or `%`, `0` `shaderInt64`). -/
 def voronoiDirtyGateCore13 (rec : Stage2DirtyRecord) : Bool :=
   if !rec.hasDirty then true
   else let uv := natToUVec2 rec.st.acc.natAbs;
@@ -9666,7 +9666,7 @@ private theorem voronoiRadHi32_mul_le (q rem22 lo32 : Nat) (hLo : lo32 < 2 ^ 32)
 
 /-- Generalized Voronoi gate soundness for ANY `Stage2DirtyRecord` satisfying `DirtyRecInv`
     (does NOT require `r.st.acc` oddness or a fixed binary tree — certifies single-pass fused
-    Stage-2+3, `4`-`blk64` register batching, `K_SPLITS=8` quad-parallel `Row-CSR`, and `d2pFastMergeRaw`). -/
+    Stage-2+3, `4`-`blk64` register batching, `K_SPLITS=8` quad-parallel `Row-CSR`, and `bf16TwoPlaneFastMergeRaw`). -/
 theorem voronoiDirtyGateCore13_sound_of_dirtyInv (eFloor0 S : Int) (r : Stage2DirtyRecord)
     (hInv : DirtyRecInv eFloor0 S r) (hGate : voronoiDirtyGateCore13 r = true) :
     stickyAccI64ToBf16RneCore13 r.st = dyadicToBf16RneExact S eFloor0 ∧
@@ -9849,8 +9849,8 @@ private theorem execRowColdUVec2_exact (p : VulkanProfile) (leaves : List (Int �
   have hTop := foldl_leafTerm_topQuot_and_bound 20 584 leaves (by decide) hLen (fun lf hIn => (hBnd lf hIn).2)
   unfold execRowColdUVec2; dsimp only []; rw [hNegEq]; exact finalizeColdSliding_exact 20 leaves leafTermAtNeg282 _ _ hStrEq hTop.1 hTop.2
 
-def vulkanBlock64SerializedLeaves (tier : VulkanTier) (eTop eActTop : Nat) (pBlk : Nat → D2pSerializedPlaneLane) (xBlk : Nat → Nat) : List (Int × Int) :=
-  let zW : Nat → Int := fun l => let p := pBlk l; decodeD2pBf16ZDense d2pCanonicalPm p.sde4 p.mHi p.mLo;
+def vulkanBlock64SerializedLeaves (tier : VulkanTier) (eTop eActTop : Nat) (pBlk : Nat → Bf16TwoPlaneSerializedPlaneLane) (xBlk : Nat → Nat) : List (Int × Int) :=
+  let zW : Nat → Int := fun l => let p := pBlk l; decodeBf16TwoPlaneZDense bf16TwoPlaneCanonicalPm p.sde4 p.mHi p.mLo;
   let aBlk : Nat → Bfp16ActLane := fun l => sliceBfp16ActLane eActTop (xBlk l);
   canonicalizeStickyLeaf (evalTileDotByTier tier zW (fun l => (aBlk l).aDense), ((eTop + eActTop : Nat) : Int) - 282) ::
     ((List.range 64).filterMap fun l => let a := aBlk l; if a.hasTail then let xp := bf16ToDyadicPair a.tailRaw16; some (canonicalizeStickyLeaf (zW l * xp.1, (eTop : Int) - 141 + xp.2)) else none)
@@ -9863,7 +9863,7 @@ def vulkanRowSerializedLeaves (tier : VulkanTier) (Q : QuantizedBf16Tensor) (eAc
   if Q.isPassthrough then (List.range Q.K).map fun c => canonicalizeStickyLeaf (bf16ProdLeaf (Q.passthruRaw16 r c) (x c))
   else vulkanDenseBlocksLeavesPrefix tier Q eActTop r x (ceilAlign64 Q.K / 64) ++ ((unpackChunkedRowCsrList Q.K (Q.rowCsrChunks r)).filterMap fun p => if p.1 < Q.K then some (canonicalizeStickyLeaf (bf16ProdLeaf p.2 (x p.1))) else none)
 
-/-- Canonical Phase-4 quantized + `Passthrough` Vulkan `1.3+` row executor (`epilogue_d2p_csr_rne.comp`)! -/
+/-- Canonical Phase-4 quantized + `Passthrough` Vulkan `1.3+` row executor (`epilogue_bf16_two_plane_csr_rne.comp`)! -/
 def execRowVulkan (p : VulkanProfile) (Q : QuantizedBf16Tensor) (eActTop : Nat → Nat) (r : Nat) (x : Nat → Nat) : Nat :=
   let nf := vulkanRuntimeRowNonFin Q r x;
   if nf.val != 0 then stickyAccI64ToBf16WithNonFinByStorage p.storage stickyAccI64Zero nf
@@ -9887,8 +9887,8 @@ private theorem rowNonFinFlag_zero_imp_finite (w x : Nat → Nat) (K : Nat) (hW 
 private theorem execRowVulkan_eq_native_of_fields (p : VulkanProfile) (isPt : Bool) (Q : QuantizedBf16Tensor) (eTop : Nat → Nat → Nat) (eActTop : Nat → Nat) (T : Bf16InputTensor) (x : Nat → Nat) (r : Nat)
     (hEt : ∀ row b, eTop row b ≤ 254) (hEat : ∀ b, eActTop b ≤ 254) (hVal : T.valid) (hX : ∀ c, c < T.K → x c < 65536) (hK : T.K < 2 ^ 24) (hR : r < T.M)
     (hQK : Q.K = T.K) (hQPt : Q.isPassthrough = isPt) (hNfEq : vulkanRuntimeRowNonFin Q r x = rowNonFinFlag (T.raw16 r) x T.K) (hPt : isPt = true → ∀ c, Q.passthruRaw16 r c = paddedTensorRaw16 T r c)
-    (hQt : isPt = false → unpackChunkedRowCsrList T.K (Q.rowCsrChunks r) = d2pRowCsrList d2pCanonicalPm (eTop r) (fun c => paddedTensorRaw16 T r c) T.K ∧
-      (∀ b, Q.tileETop r b = eTop r b) ∧ (∀ c, Q.lanePlanes r c = let ln := encodeD2pBf16 d2pCanonicalPm (eTop r (c / 64)) (paddedTensorRaw16 T r c); ⟨ln.sde4, ln.mHi, ln.mLo⟩)) :
+    (hQt : isPt = false → unpackChunkedRowCsrList T.K (Q.rowCsrChunks r) = bf16TwoPlaneRowCsrList bf16TwoPlaneCanonicalPm (eTop r) (fun c => paddedTensorRaw16 T r c) T.K ∧
+      (∀ b, Q.tileETop r b = eTop r b) ∧ (∀ c, Q.lanePlanes r c = let ln := encodeBf16TwoPlane bf16TwoPlaneCanonicalPm (eTop r (c / 64)) (paddedTensorRaw16 T r c); ⟨ln.sde4, ln.mHi, ln.mLo⟩)) :
     execRowVulkan p Q eActTop r x = nativeBf16RowOutputExact T r x := by
   unfold execRowVulkan nativeBf16RowOutputExact; dsimp only []; rw [hNfEq]; generalize hNfDef : rowNonFinFlag (T.raw16 r) x T.K = nf
   by_cases hNfNz : nf.val ≠ 0
@@ -9913,9 +9913,9 @@ private theorem execRowVulkan_eq_native_of_fields (p : VulkanProfile) (isPt : Bo
         have hBlkSpec : ∀ b : Nat, let bl := vulkanBlock64SerializedLeaves p.tier (Q.tileETop r b) (eActTop b) (fun l => Q.lanePlanes r (64 * b + l)) (fun l => if 64 * b + l < T.K then x (64 * b + l) else 0);
             bl.length ≤ 65 ∧ (∀ lf ∈ bl, lf.1.natAbs < i64WindowLimit ∧ (lf.1 ≠ 0 → (-282 : Int) ≤ lf.2) ∧ leafAbsTermAtNeg282 lf < 2 ^ 584) ∧ bl.foldl (fun acc lf => acc + leafTermAtNeg282 lf) 0 = vulkanRuntimeBlock64DenseUnits p.tier (Q.tileETop r b) (eActTop b) (fun l => Q.lanePlanes r (64 * b + l)) (fun l => if 64 * b + l < T.K then x (64 * b + l) else 0) := fun b => by
           let eT := Q.tileETop r b; let eA := eActTop b; have hEtB : eT ≤ 254 := (by dsimp [eT]; rw [hEtEq b]; exact hEt r b); have hEaB : eA ≤ 254 := hEat b; let pBlk := fun l => Q.lanePlanes r (64 * b + l); let xBlk := fun l => if 64 * b + l < T.K then x (64 * b + l) else 0
-          let zW := fun l => let pl := pBlk l; decodeD2pBf16ZDense d2pCanonicalPm pl.sde4 pl.mHi pl.mLo; let aBlk := fun l => sliceBfp16ActLane eA (xBlk l); let zA := fun l => (aBlk l).aDense
+          let zW := fun l => let pl := pBlk l; decodeBf16TwoPlaneZDense bf16TwoPlaneCanonicalPm pl.sde4 pl.mHi pl.mLo; let aBlk := fun l => sliceBfp16ActLane eA (xBlk l); let zA := fun l => (aBlk l).aDense
           have hXBlk : ∀ l, xBlk l < 65536 ∧ (xBlk l / 128) % 256 < 255 := fun l => (by dsimp [xBlk]; by_cases hIn : 64 * b + l < T.K; (next => simp [hIn, hX _ hIn, (hFin _ hIn).2]); (next => simp [hIn]))
-          have hZW : ∀ l, -32640 ≤ zW l ∧ zW l ≤ 32640 := fun l => (by dsimp [zW, pBlk]; rw [hLpEq (64 * b + l)]; have hBij := standalone_u_d2p_bf16_format_bijection_and_disk_shrink_exact.2.1 d2pCanonicalPm (eTop r ((64 * b + l) / 64)) (paddedTensorRaw16 T r (64 * b + l)) (by decide) (hEt r _) (by unfold paddedTensorRaw16; by_cases hc : 64 * b + l < T.K; (next => simp [hR, hc, hVal r _ hR hc]); (next => simp [hR, hc])); exact ⟨hBij.2.2.2.2.2.1, hBij.2.2.2.2.2.2.1⟩)
+          have hZW : ∀ l, -32640 ≤ zW l ∧ zW l ≤ 32640 := fun l => (by dsimp [zW, pBlk]; rw [hLpEq (64 * b + l)]; have hBij := standalone_bf16_two_plane_format_bijection_and_disk_shrink_exact.2.1 bf16TwoPlaneCanonicalPm (eTop r ((64 * b + l) / 64)) (paddedTensorRaw16 T r (64 * b + l)) (by decide) (hEt r _) (by unfold paddedTensorRaw16; by_cases hc : 64 * b + l < T.K; (next => simp [hR, hc, hVal r _ hR hc]); (next => simp [hR, hc])); exact ⟨hBij.2.2.2.2.2.1, hBij.2.2.2.2.2.2.1⟩)
           have hZA : ∀ l, -32640 ≤ zA l ∧ zA l ≤ 32640 := fun l => (by have hS := sliceBfp16ActLane_exact eA (xBlk l) hEaB (hXBlk l).1; exact ⟨hS.1, hS.2.1⟩)
           have hDotAbs : (evalTileDotByTier p.tier zW zA).natAbs < i64WindowLimit := (by
             rw [show evalTileDotByTier p.tier zW zA = vecDot zW zA 64 by (have h4 := bfp16_4pass_pure_sint8_dot_exact zW zA 64 (fun l _ => hZW l) (fun l _ => hZA l); cases p.tier <;> dsimp [evalTileDotByTier] <;> first | exact h4 | rfl)]
@@ -9946,10 +9946,10 @@ private theorem execRowVulkan_eq_native_of_fields (p : VulkanProfile) (isPt : Bo
           induction n with | zero => exact ⟨by simp [vulkanDenseBlocksLeavesPrefix], fun _ h => (by cases h), rfl⟩ | succ b ih => unfold vulkanDenseBlocksLeavesPrefix; rw [hQK]; have hB := hBlkSpec b; dsimp only [] at ih hB; exact ⟨by rw [List.length_append]; omega, fun lf hIn => by rcases List.mem_append.mp hIn with h1 | h2; (next => exact ih.2.1 lf h1); (next => exact hB.2.1 lf h2), by rw [List.foldl_append, hFoldInit, ih.2.2, hB.2.2]; rfl⟩
         let csrList := unpackChunkedRowCsrList Q.K (Q.rowCsrChunks r)
         have hCsrMem : ∀ pr ∈ csrList, pr.1 < T.K ∧ pr.2 = T.raw16 r pr.1 := (by
-          dsimp [csrList]; rw [hQK, hCsrEq]; unfold d2pRowCsrList; intro pr hIn; rcases List.mem_filterMap.mp hIn with ⟨c, hcR, hSome⟩; have hc : c < T.K := List.mem_range.mp hcR; dsimp only [] at hSome; rw [show paddedTensorRaw16 T r c = T.raw16 r c by (unfold paddedTensorRaw16; simp [hR, hc])] at hSome
-          by_cases hE : (encodeD2pBf16 d2pCanonicalPm (eTop r (c / 64)) (T.raw16 r c)).hasEscape = true; (next => simp only [hE, ↓reduceIte, Option.some.injEq] at hSome; have hBij := standalone_u_d2p_bf16_format_bijection_and_disk_shrink_exact.2.1 d2pCanonicalPm (eTop r (c / 64)) (T.raw16 r c) (by decide) (hEt r _) (hVal r c hR hc); rw [← hSome]; exact ⟨hc, (hBij.2.2.2.2.1 hE).1⟩); (next => simp [Bool.eq_false_iff.mpr hE] at hSome))
+          dsimp [csrList]; rw [hQK, hCsrEq]; unfold bf16TwoPlaneRowCsrList; intro pr hIn; rcases List.mem_filterMap.mp hIn with ⟨c, hcR, hSome⟩; have hc : c < T.K := List.mem_range.mp hcR; dsimp only [] at hSome; rw [show paddedTensorRaw16 T r c = T.raw16 r c by (unfold paddedTensorRaw16; simp [hR, hc])] at hSome
+          by_cases hE : (encodeBf16TwoPlane bf16TwoPlaneCanonicalPm (eTop r (c / 64)) (T.raw16 r c)).hasEscape = true; (next => simp only [hE, ↓reduceIte, Option.some.injEq] at hSome; have hBij := standalone_bf16_two_plane_format_bijection_and_disk_shrink_exact.2.1 bf16TwoPlaneCanonicalPm (eTop r (c / 64)) (T.raw16 r c) (by decide) (hEt r _) (hVal r c hR hc); rw [← hSome]; exact ⟨hc, (hBij.2.2.2.2.1 hE).1⟩); (next => simp [Bool.eq_false_iff.mpr hE] at hSome))
         let csrLeaves := csrList.filterMap fun pr => if pr.1 < Q.K then some (canonicalizeStickyLeaf (bf16ProdLeaf pr.2 (x pr.1))) else none
-        have hCsrLen : csrLeaves.length ≤ T.K := (by have h1 := hFmLen (fun pr : Nat × Nat => if pr.1 < Q.K then some (canonicalizeStickyLeaf (bf16ProdLeaf pr.2 (x pr.1))) else none) csrList; have h2 : csrList.length ≤ T.K := (by dsimp [csrList]; rw [hQK, hCsrEq]; unfold d2pRowCsrList; simpa only [List.length_range] using hFmLen _ (List.range T.K)); dsimp only [csrLeaves] at h1 ⊢; omega)
+        have hCsrLen : csrLeaves.length ≤ T.K := (by have h1 := hFmLen (fun pr : Nat × Nat => if pr.1 < Q.K then some (canonicalizeStickyLeaf (bf16ProdLeaf pr.2 (x pr.1))) else none) csrList; have h2 : csrList.length ≤ T.K := (by dsimp [csrList]; rw [hQK, hCsrEq]; unfold bf16TwoPlaneRowCsrList; simpa only [List.length_range] using hFmLen _ (List.range T.K)); dsimp only [csrLeaves] at h1 ⊢; omega)
         have hCsrSpec : (∀ lf ∈ csrLeaves, lf.1.natAbs < i64WindowLimit ∧ (lf.1 ≠ 0 → (-282 : Int) ≤ lf.2) ∧ leafAbsTermAtNeg282 lf < 2 ^ 584) ∧ csrLeaves.foldl (fun acc lf => acc + leafTermAtNeg282 lf) 0 = vulkanRuntimeRowCsrUnits csrList x T.K := by
           have hCsrInit : ∀ (ls : List (Nat × Nat)) (init : Int), ls.foldl (fun acc pr => if pr.1 < T.K then acc + bf16UnitsAtNeg141 pr.2 * bf16UnitsAtNeg141 (x pr.1) else acc) init = init + vulkanRuntimeRowCsrUnits ls x T.K :=
             fun ls => by unfold vulkanRuntimeRowCsrUnits; induction ls with | nil => intro init; simp | cons a rs ihr => intro init; simp only [List.foldl_cons]; by_cases ha : a.1 < T.K; (next => simp only [ha, ↓reduceIte, Int.zero_add]; rw [ihr (init + _), ihr (_ * _)]; omega); (next => simp [ha, ihr init])
@@ -9979,10 +9979,10 @@ theorem execRowVulkan_eq_native_all_profiles (p : VulkanProfile) (isPt : Bool) (
     (hEt : ∀ row b, eTop row b ≤ 254) (hEat : ∀ b, eActTop b ≤ 254) (hVal : T.valid) (hX : ∀ c, c < T.K → x c < 65536) (hK : T.K < 2 ^ 24) (hR : r < T.M) :
     execRowVulkan p (quantizeBf16Tensor isPt eTop T) eActTop r x = nativeBf16RowOutputExact T r x :=
   execRowVulkan_eq_native_of_fields p isPt (quantizeBf16Tensor isPt eTop T) eTop eActTop T x r hEt hEat hVal hX hK hR rfl rfl (vulkan_runtime_row_nonfin_eq_native isPt eTop T x r hEt hVal hR) (fun hT => by subst hT; exact fun _ => rfl)
-    (fun hF => by subst hF; refine ⟨unpackChunkedRowCsrList_eq_d2pRowCsrList d2pCanonicalPm (eTop r) (fun c => paddedTensorRaw16 T r c) T.K (fun c hc => by unfold paddedTensorRaw16; simp [hR, hc]; exact hVal r c hR hc),
+    (fun hF => by subst hF; refine ⟨unpackChunkedRowCsrList_eq_bf16TwoPlaneRowCsrList bf16TwoPlaneCanonicalPm (eTop r) (fun c => paddedTensorRaw16 T r c) T.K (fun c hc => by unfold paddedTensorRaw16; simp [hR, hc]; exact hVal r c hR hc),
       fun b => by have hLk := (quantizeBf16Tensor_tile_lookup false eTop T r (64 * b) hEt hVal).1; rw [show (64 * b) / 64 = b by omega] at hLk; exact hLk, fun c => (quantizeBf16Tensor_tile_lookup false eTop T r c hEt hVal).2⟩)
 
-theorem d2p_voronoi_dirty_gate_and_cold_uvec2_epilogue_exact :
+theorem bf16_two_plane_voronoi_dirty_gate_and_cold_uvec2_epilogue_exact :
     (∀ r : Stage2DirtyRecord, r.st.acc.natAbs < i64WindowLimit → -32768 ≤ r.st.exp2 ∧ r.st.exp2 < 32768 → -32768 ≤ r.eDirtyMax ∧ r.eDirtyMax < 32768 → r.mergeCount < 2 ^ 29 → stage2DirtyRecordBytes = 16 ∧ unpackStage2DirtyRecord16B (packStage2DirtyRecord16B r) = r) ∧
     (∀ (eFloor0 : Int) (mode : VulkanStorage) (t : StickyI64Tree) (nf : Fin 4), I64TreeLeavesValidAt eFloor0 t → voronoiDirtyGateCore13 (evalTreeTrackDirtyByStorage mode t nf) = true → stickyAccI64ToBf16RneCore13 (evalTreeTrackDirtyByStorage mode t nf).st = dyadicToBf16RneExact (i64TreeDyadicSumAt eFloor0 t) eFloor0) ∧
     (∀ (lf : Int × Int) (s : Nat), lf.1.natAbs < 2 ^ 64 → ((leafStripeUVec2Core13 lf s).toNat : Int) = (leafTermAtNeg282 lf / ((2 ^ (32 * s) : Nat) : Int)) % ((2 ^ 32 : Nat) : Int)) ∧
@@ -9995,16 +9995,16 @@ theorem naive_stage2_unmasked_inf_corrupts_to_qnan_witness :
     let TSingleInf : Bf16InputTensor := { kind := .denseQkvAttn, M := 1, K := 1, raw16 := fun _ _ => 32640 };
     let QSingleInf := quantizeBf16Tensor false (fun _ _ => 127) TSingleInf; let xInf : Nat → Nat := fun _ => 32640;
     (128 * (2 ^ 128 : Int) * (16384 * (2 ^ 127 : Int)) + (-(128 * (2 ^ 128 : Int))) * (16384 * (2 ^ 127 : Int)) = 0) ∧
-    (d2pPlanesNonFinFlag (QSingleInf.lanePlanes 0 0).sde4 (QSingleInf.lanePlanes 0 0).mHi (QSingleInf.lanePlanes 0 0).mLo 32640 = ⟨3, by decide⟩ ∧ (∀ p : VulkanProfile, execRowVulkan p QSingleInf (fun _ => 127) 0 xInf = 32640)) ∧
-    (encodeD2pBf16 d2pCanonicalPm 127 32640).hasEscape = true ∧ (encodeD2pBf16 d2pCanonicalPm 127 65408).hasEscape = true ∧
-    decodeD2pBf16ZDense d2pCanonicalPm (encodeD2pBf16 d2pCanonicalPm 127 32640).sde4 (encodeD2pBf16 d2pCanonicalPm 127 32640).mHi (encodeD2pBf16 d2pCanonicalPm 127 32640).mLo = 0 ∧
+    (bf16TwoPlanePlanesNonFinFlag (QSingleInf.lanePlanes 0 0).sde4 (QSingleInf.lanePlanes 0 0).mHi (QSingleInf.lanePlanes 0 0).mLo 32640 = ⟨3, by decide⟩ ∧ (∀ p : VulkanProfile, execRowVulkan p QSingleInf (fun _ => 127) 0 xInf = 32640)) ∧
+    (encodeBf16TwoPlane bf16TwoPlaneCanonicalPm 127 32640).hasEscape = true ∧ (encodeBf16TwoPlane bf16TwoPlaneCanonicalPm 127 65408).hasEscape = true ∧
+    decodeBf16TwoPlaneZDense bf16TwoPlaneCanonicalPm (encodeBf16TwoPlane bf16TwoPlaneCanonicalPm 127 32640).sde4 (encodeBf16TwoPlane bf16TwoPlaneCanonicalPm 127 32640).mHi (encodeBf16TwoPlane bf16TwoPlaneCanonicalPm 127 32640).mLo = 0 ∧
     (∀ p : VulkanProfile, execRowVulkan p QInf (fun _ => 127) 0 x1 = 32704) ∧ nativeBf16RowOutputExact TInf 0 x1 = 32704 := by
   dsimp only []; let TInf : Bf16InputTensor := { kind := .denseQkvAttn, M := 1, K := 2, raw16 := fun _ c => if c = 0 then 32640 else 65408 }; let x1 : Nat → Nat := fun _ => 16256
   let TSingleInf : Bf16InputTensor := { kind := .denseQkvAttn, M := 1, K := 1, raw16 := fun _ _ => 32640 }; let xInf : Nat → Nat := fun _ => 32640
   have hLpS := (quantizeBf16Tensor_tile_lookup false (fun _ _ => 127) TSingleInf 0 0 (fun _ _ => by decide) (fun _ _ _ _ => by dsimp [TSingleInf]; decide)).2
   have hNatS : nativeBf16RowOutputExact TSingleInf 0 xInf = 32640 := (by unfold nativeBf16RowOutputExact dyadicToBf16WithNonFin; rw [show rowNonFinFlag (TSingleInf.raw16 0) xInf 1 = ⟨1, by decide⟩ by decide]; rfl)
   have hNatI : nativeBf16RowOutputExact TInf 0 x1 = 32704 := (by unfold nativeBf16RowOutputExact dyadicToBf16WithNonFin; rw [show rowNonFinFlag (TInf.raw16 0) x1 2 = ⟨3, by decide⟩ by decide]; rfl)
-  exact ⟨by omega, ⟨by change d2pPlanesNonFinFlag _ _ _ 32640 = _; rw [hLpS]; decide,
+  exact ⟨by omega, ⟨by change bf16TwoPlanePlanesNonFinFlag _ _ _ 32640 = _; rw [hLpS]; decide,
     fun p => (execRowVulkan_eq_native_all_profiles p false (fun _ _ => 127) (fun _ => 127) TSingleInf xInf 0 (fun _ _ => by decide) (fun _ => by decide) (fun _ _ _ _ => by dsimp [TSingleInf]; decide) (fun _ _ => by decide) (by decide) (by decide)).trans hNatS⟩,
     by decide, by decide, by decide, fun p => (execRowVulkan_eq_native_all_profiles p false (fun _ _ => 127) (fun _ => 127) TInf x1 0 (fun _ _ => by decide) (fun _ => by decide) (fun _ _ _ _ => by dsimp [TInf]; split <;> decide) (fun _ _ => by decide) (by decide) (by decide)).trans hNatI, hNatI⟩
 
@@ -10393,47 +10393,47 @@ private theorem argmaxFilteredBf16Aux_eq_unfiltered (isSurv : Nat → Bool) (log
 
 /-! ## 3. Real `L2 × L2` Cauchy-Schwarz `ExactFunnel` (`4 B/row` `row_err_u`, `0 * Inf` Guard, Sub-ULP Tie & `K = 4096` Witness) -/
 /-- Explicit `16 B`-aligned `4 B/row` `row_err_u` disk billing strictly on `.outputLmHead` / `.tiedEmbedLmHead` (`0` on trunk!). -/
-def d2pFunnelErrBufferBytes (tt : UniversalBf16TensorType) (M : Nat) : Nat := if tt == .outputLmHead || tt == .tiedEmbedLmHead then ceilAlign16 (4 * M) else 0
-def d2pFunnelTensorDiskBytes (tt : UniversalBf16TensorType) (M K totalEsc : Nat) : Nat := d2pTensorDiskBytes M K totalEsc + d2pFunnelErrBufferBytes tt M
-theorem d2p_funnel_disk_shrink_strict_gt_24pct :
-    (∀ tt M K totalEsc, tt ≠ .outputLmHead → tt ≠ .tiedEmbedLmHead → d2pFunnelTensorDiskBytes tt M K totalEsc = d2pTensorDiskBytes M K totalEsc) ∧
-    (∀ tt mB kB totalEsc, tt ≠ .outputLmHead → tt ≠ .tiedEmbedLmHead → 22 ≤ mB → 1 ≤ kB → 256 * totalEsc ≤ (16 * mB) * (64 * kB) → d2pFunnelTensorDiskBytes tt (16 * mB) (64 * kB) totalEsc * 100 < 76 * (16 * mB * (64 * kB) * 2)) ∧
-    (∀ tt mB kB totalEsc, (tt = .outputLmHead ∨ tt = .tiedEmbedLmHead) → 11 ≤ mB → 2 ≤ kB → 256 * totalEsc ≤ (16 * mB) * (64 * kB) → d2pFunnelTensorDiskBytes tt (16 * mB) (64 * kB) totalEsc * 100 < 76 * (16 * mB * (64 * kB) * 2)) := by
-  have hPrep : ∀ mB kB totalEsc : Nat, 256 * totalEsc ≤ (16 * mB) * (64 * kB) → d2pTensorDiskBytes (16 * mB) (64 * kB) totalEsc ≤ 1440 * (mB * kB) + 64 * (mB * d2pNumColChunks64K (64 * kB)) + 1106 := fun mB kB totalEsc hA => by
+def bf16TwoPlaneFunnelErrBufferBytes (tt : UniversalBf16TensorType) (M : Nat) : Nat := if tt == .outputLmHead || tt == .tiedEmbedLmHead then ceilAlign16 (4 * M) else 0
+def bf16TwoPlaneFunnelTensorDiskBytes (tt : UniversalBf16TensorType) (M K totalEsc : Nat) : Nat := bf16TwoPlaneTensorDiskBytes M K totalEsc + bf16TwoPlaneFunnelErrBufferBytes tt M
+theorem bf16_two_plane_funnel_disk_shrink_strict_gt_24pct :
+    (∀ tt M K totalEsc, tt ≠ .outputLmHead → tt ≠ .tiedEmbedLmHead → bf16TwoPlaneFunnelTensorDiskBytes tt M K totalEsc = bf16TwoPlaneTensorDiskBytes M K totalEsc) ∧
+    (∀ tt mB kB totalEsc, tt ≠ .outputLmHead → tt ≠ .tiedEmbedLmHead → 22 ≤ mB → 1 ≤ kB → 256 * totalEsc ≤ (16 * mB) * (64 * kB) → bf16TwoPlaneFunnelTensorDiskBytes tt (16 * mB) (64 * kB) totalEsc * 100 < 76 * (16 * mB * (64 * kB) * 2)) ∧
+    (∀ tt mB kB totalEsc, (tt = .outputLmHead ∨ tt = .tiedEmbedLmHead) → 11 ≤ mB → 2 ≤ kB → 256 * totalEsc ≤ (16 * mB) * (64 * kB) → bf16TwoPlaneFunnelTensorDiskBytes tt (16 * mB) (64 * kB) totalEsc * 100 < 76 * (16 * mB * (64 * kB) * 2)) := by
+  have hPrep : ∀ mB kB totalEsc : Nat, 256 * totalEsc ≤ (16 * mB) * (64 * kB) → bf16TwoPlaneTensorDiskBytes (16 * mB) (64 * kB) totalEsc ≤ 1440 * (mB * kB) + 64 * (mB * bf16TwoPlaneNumColChunks64K (64 * kB)) + 1106 := fun mB kB totalEsc hA => by
     have h16 : ceilAlign16 (16 * mB) = 16 * mB := (by unfold ceilAlign16; omega); have h64 : ceilAlign64 (64 * kB) = 64 * kB := (by unfold ceilAlign64; omega); have hE4 : totalEsc ≤ 4 * (mB * kB) := (by have : (16 * mB) * (64 * kB) = 256 * (4 * (mB * kB)) := (by rw [Nat.mul_assoc 16 mB, Nat.mul_left_comm mB 64 kB, ← Nat.mul_assoc 16 64]; omega); omega)
     have hCeil256Le : ∀ n : Nat, ceilAlign256 n ≤ n + 255 := fun n => by unfold ceilAlign256; omega
-    have hC : max 16 (d2pRowCsrBufferBytes totalEsc) ≤ 16 * (mB * kB) + 16 := (by unfold d2pRowCsrBufferBytes ceilAlign16; omega)
-    have hRew : 16 * mB * d2pNumColChunks64K (64 * kB) = 16 * (mB * d2pNumColChunks64K (64 * kB)) := Nat.mul_assoc 16 mB _
-    unfold d2pTensorDiskBytes; dsimp only []; rw [h16, h64, show (16 * mB) / 16 = mB by omega, show (64 * kB) / 64 = kB by omega, show ceilAlign16 320 = 320 by decide, hRew]
+    have hC : max 16 (bf16TwoPlaneRowCsrBufferBytes totalEsc) ≤ 16 * (mB * kB) + 16 := (by unfold bf16TwoPlaneRowCsrBufferBytes ceilAlign16; omega)
+    have hRew : 16 * mB * bf16TwoPlaneNumColChunks64K (64 * kB) = 16 * (mB * bf16TwoPlaneNumColChunks64K (64 * kB)) := Nat.mul_assoc 16 mB _
+    unfold bf16TwoPlaneTensorDiskBytes; dsimp only []; rw [h16, h64, show (16 * mB) / 16 = mB by omega, show (64 * kB) / 64 = kB by omega, show ceilAlign16 320 = 320 by decide, hRew]
     have hA1 := hCeil256Le (256 + mB * kB * 1424)
-    have hA2 := hCeil256Le (ceilAlign256 (256 + mB * kB * 1424) + 4 * (16 * (mB * d2pNumColChunks64K (64 * kB)) + 1))
+    have hA2 := hCeil256Le (ceilAlign256 (256 + mB * kB * 1424) + 4 * (16 * (mB * bf16TwoPlaneNumColChunks64K (64 * kB)) + 1))
     omega
   have hNat : ∀ mB kB : Nat, 16 * mB * (64 * kB) * 2 = 2048 * (mB * kB) := fun mB kB => by rw [Nat.mul_assoc 16 mB (64 * kB), Nat.mul_left_comm mB 64 kB, ← Nat.mul_assoc 16 64 (mB * kB), Nat.mul_comm _ 2, ← Nat.mul_assoc]
-  refine ⟨fun tt M K totalEsc h1 h2 => by unfold d2pFunnelTensorDiskBytes d2pFunnelErrBufferBytes; simp [beq_false_of_ne h1, beq_false_of_ne h2],
-    fun tt mB kB totalEsc h1 h2 hm hk hA => by unfold d2pFunnelTensorDiskBytes d2pFunnelErrBufferBytes; simp [beq_false_of_ne h1, beq_false_of_ne h2]; have := hPrep mB kB totalEsc hA; have := Nat.mul_le_mul_left mB (by unfold d2pNumColChunks64K; omega : d2pNumColChunks64K (64 * kB) ≤ kB); have := Nat.mul_le_mul hm hk; rw [hNat]; omega,
-    fun tt mB kB totalEsc hL hm hk hA => by have hEq : d2pFunnelErrBufferBytes tt (16 * mB) = 64 * mB := (by unfold d2pFunnelErrBufferBytes ceilAlign16; rcases hL with rfl | rfl <;> simp <;> omega); unfold d2pFunnelTensorDiskBytes; rw [hEq]; have := hPrep mB kB totalEsc hA; have : 2 * (mB * d2pNumColChunks64K (64 * kB)) ≤ mB * kB := (by rw [← Nat.mul_left_comm mB 2]; exact Nat.mul_le_mul_left mB (by unfold d2pNumColChunks64K; omega)); have : 2 * mB ≤ mB * kB := Nat.le_trans (Nat.le_of_eq (Nat.mul_comm 2 mB)) (Nat.mul_le_mul_left mB hk); have := Nat.mul_le_mul hm hk; rw [hNat]; omega⟩
+  refine ⟨fun tt M K totalEsc h1 h2 => by unfold bf16TwoPlaneFunnelTensorDiskBytes bf16TwoPlaneFunnelErrBufferBytes; simp [beq_false_of_ne h1, beq_false_of_ne h2],
+    fun tt mB kB totalEsc h1 h2 hm hk hA => by unfold bf16TwoPlaneFunnelTensorDiskBytes bf16TwoPlaneFunnelErrBufferBytes; simp [beq_false_of_ne h1, beq_false_of_ne h2]; have := hPrep mB kB totalEsc hA; have := Nat.mul_le_mul_left mB (by unfold bf16TwoPlaneNumColChunks64K; omega : bf16TwoPlaneNumColChunks64K (64 * kB) ≤ kB); have := Nat.mul_le_mul hm hk; rw [hNat]; omega,
+    fun tt mB kB totalEsc hL hm hk hA => by have hEq : bf16TwoPlaneFunnelErrBufferBytes tt (16 * mB) = 64 * mB := (by unfold bf16TwoPlaneFunnelErrBufferBytes ceilAlign16; rcases hL with rfl | rfl <;> simp <;> omega); unfold bf16TwoPlaneFunnelTensorDiskBytes; rw [hEq]; have := hPrep mB kB totalEsc hA; have : 2 * (mB * bf16TwoPlaneNumColChunks64K (64 * kB)) ≤ mB * kB := (by rw [← Nat.mul_left_comm mB 2]; exact Nat.mul_le_mul_left mB (by unfold bf16TwoPlaneNumColChunks64K; omega)); have : 2 * mB ≤ mB * kB := Nat.le_trans (Nat.le_of_eq (Nat.mul_comm 2 mB)) (Nat.mul_le_mul_left mB hk); have := Nat.mul_le_mul hm hk; rw [hNat]; omega⟩
 def rowHasNonFinW (w : Nat → Nat) : Nat → Bool | 0 => false | n + 1 => rowHasNonFinW w n || decide (255 ≤ (w n / 128) % 256)
 private theorem rowHasNonFinW_iff (w : Nat → Nat) (K : Nat) : rowHasNonFinW w K = false ↔ ∀ c, c < K → (w c / 128) % 256 < 255 := by
   induction K with | zero => simp [rowHasNonFinW] | succ k ih => unfold rowHasNonFinW; simp only [Bool.or_eq_false_iff, decide_eq_false_iff_not, Nat.not_le]; exact ⟨fun ⟨h1, h2⟩ c hc => by cases Nat.lt_or_eq_of_le (Nat.le_of_lt_succ hc) with | inl h => exact ih.mp h1 c h | inr h => subst h; exact h2, fun h => ⟨ih.mpr (fun c hc => h c (Nat.lt_succ_of_lt hc)), h k (Nat.lt_succ_self k)⟩⟩
-def d2pDraftLeaf (eTop x16 : Nat) (p : D2pSerializedPlaneLane) : Int × Int := let xp := bf16ToDyadicPair x16; (d2pDraftQ d2pCanonicalPm p.sde4 p.mHi * xp.1, (eTop : Int) - 133 + xp.2)
-def d2pDraftLeaves (Q : QuantizedBf16Tensor) (r : Nat) (x : Nat → Nat) : List (Int × Int) := (List.range Q.K).map fun c => d2pDraftLeaf (Q.tileETop r (c / 64)) (x c) (Q.lanePlanes r c)
-def d2pDraftRowState (sg wg : Nat) (Q : QuantizedBf16Tensor) (r : Nat) (x : Nat → Nat) : StickyAccI64State := evalStickyI64TreeCore13 (buildWgReductionTree sg wg (d2pDraftLeaves Q r x))
-def d2pRowResSqLeaf (eTop w16 : Nat) : Int × Int := let wp := bf16ToDyadicPair w16; if w16 != 0 && d2pIsInWindow eTop w16 then let lane := encodeD2pBf16 d2pCanonicalPm eTop w16; let d := wp.1 - d2pDraftQ d2pCanonicalPm lane.sde4 lane.mHi * ((2 ^ (lane.sde4 % 8 + 1) : Nat) : Int); (d * d, 2 * wp.2) else (wp.1 * wp.1, 2 * wp.2)
-private theorem d2pRowResSqLeaf_exact (eTop w16 : Nat) (hEt : eTop ≤ 254) (hW : w16 < 65536) (hFin : (w16 / 128) % 256 < 255) :
-    let lf := d2pRowResSqLeaf eTop w16; let lane := encodeD2pBf16 d2pCanonicalPm eTop w16; let res := bf16UnitsAtNeg141 w16 - d2pDraftQ d2pCanonicalPm lane.sde4 lane.mHi * ((2 ^ (eTop + 8) : Nat) : Int); 0 ≤ lf.1 ∧ lf.1.natAbs < i64WindowLimit ∧ -282 ≤ lf.2 ∧ lf.1 * ((2 ^ (lf.2 + 282).toNat : Nat) : Int) = res * res := by
-  have hWp := bf16ToDyadicPair_exact w16 hW hFin; have hEnc := standalone_u_d2p_bf16_format_bijection_and_disk_shrink_exact.2.1 d2pCanonicalPm eTop w16 (by decide) hEt hW
-  have hDr := d2p_draft_bounds_and_residual_exact d2pCanonicalPm (encodeD2pBf16 d2pCanonicalPm eTop w16).sde4 (encodeD2pBf16 d2pCanonicalPm eTop w16).mHi (encodeD2pBf16 d2pCanonicalPm eTop w16).mLo (by decide) hEnc.1 (by simpa [d2pCanonicalPm] using hEnc.2.1) (by simpa [d2pCanonicalPm] using hEnc.2.2.1)
-  dsimp only [] at hWp hEnc hDr ⊢; unfold d2pRowResSqLeaf; dsimp only []; have hSqSwap : ∀ a p : Int, (a * a) * (p * p) = (a * p) * (a * p) := fun a p => (by rw [Int.mul_assoc, ← Int.mul_assoc a p p, Int.mul_comm (a * p) p, ← Int.mul_assoc]); by_cases hWin : w16 ≠ 0 ∧ d2pIsInWindow eTop w16 = true
-  · rw [show (w16 != 0 && d2pIsInWindow eTop w16) = true by simp [bne_iff_ne.mpr hWin.1, hWin.2]]; simp only [↓reduceIte]; let ln := encodeD2pBf16 d2pCanonicalPm eTop w16; let q := d2pDraftQ d2pCanonicalPm ln.sde4 ln.mHi; let de := ln.sde4 % 8
-    have hExp8 : 1 ≤ (w16 / 128) % 256 ∧ (w16 / 128) % 256 ≤ eTop ∧ eTop - (w16 / 128) % 256 ≤ 7 := (by unfold d2pIsInWindow at hWin; have := of_decide_eq_true hWin.2; omega); have hDeV : de = eTop - (w16 / 128) % 256 := (by dsimp [de, ln]; unfold encodeD2pBf16; simp [beq_false_of_ne hWin.1, hWin.2]; omega)
+def bf16TwoPlaneDraftLeaf (eTop x16 : Nat) (p : Bf16TwoPlaneSerializedPlaneLane) : Int × Int := let xp := bf16ToDyadicPair x16; (bf16TwoPlaneDraftQ bf16TwoPlaneCanonicalPm p.sde4 p.mHi * xp.1, (eTop : Int) - 133 + xp.2)
+def bf16TwoPlaneDraftLeaves (Q : QuantizedBf16Tensor) (r : Nat) (x : Nat → Nat) : List (Int × Int) := (List.range Q.K).map fun c => bf16TwoPlaneDraftLeaf (Q.tileETop r (c / 64)) (x c) (Q.lanePlanes r c)
+def bf16TwoPlaneDraftRowState (sg wg : Nat) (Q : QuantizedBf16Tensor) (r : Nat) (x : Nat → Nat) : StickyAccI64State := evalStickyI64TreeCore13 (buildWgReductionTree sg wg (bf16TwoPlaneDraftLeaves Q r x))
+def bf16TwoPlaneRowResSqLeaf (eTop w16 : Nat) : Int × Int := let wp := bf16ToDyadicPair w16; if w16 != 0 && bf16TwoPlaneIsInWindow eTop w16 then let lane := encodeBf16TwoPlane bf16TwoPlaneCanonicalPm eTop w16; let d := wp.1 - bf16TwoPlaneDraftQ bf16TwoPlaneCanonicalPm lane.sde4 lane.mHi * ((2 ^ (lane.sde4 % 8 + 1) : Nat) : Int); (d * d, 2 * wp.2) else (wp.1 * wp.1, 2 * wp.2)
+private theorem bf16TwoPlaneRowResSqLeaf_exact (eTop w16 : Nat) (hEt : eTop ≤ 254) (hW : w16 < 65536) (hFin : (w16 / 128) % 256 < 255) :
+    let lf := bf16TwoPlaneRowResSqLeaf eTop w16; let lane := encodeBf16TwoPlane bf16TwoPlaneCanonicalPm eTop w16; let res := bf16UnitsAtNeg141 w16 - bf16TwoPlaneDraftQ bf16TwoPlaneCanonicalPm lane.sde4 lane.mHi * ((2 ^ (eTop + 8) : Nat) : Int); 0 ≤ lf.1 ∧ lf.1.natAbs < i64WindowLimit ∧ -282 ≤ lf.2 ∧ lf.1 * ((2 ^ (lf.2 + 282).toNat : Nat) : Int) = res * res := by
+  have hWp := bf16ToDyadicPair_exact w16 hW hFin; have hEnc := standalone_bf16_two_plane_format_bijection_and_disk_shrink_exact.2.1 bf16TwoPlaneCanonicalPm eTop w16 (by decide) hEt hW
+  have hDr := bf16_two_plane_draft_bounds_and_residual_exact bf16TwoPlaneCanonicalPm (encodeBf16TwoPlane bf16TwoPlaneCanonicalPm eTop w16).sde4 (encodeBf16TwoPlane bf16TwoPlaneCanonicalPm eTop w16).mHi (encodeBf16TwoPlane bf16TwoPlaneCanonicalPm eTop w16).mLo (by decide) hEnc.1 (by simpa [bf16TwoPlaneCanonicalPm] using hEnc.2.1) (by simpa [bf16TwoPlaneCanonicalPm] using hEnc.2.2.1)
+  dsimp only [] at hWp hEnc hDr ⊢; unfold bf16TwoPlaneRowResSqLeaf; dsimp only []; have hSqSwap : ∀ a p : Int, (a * a) * (p * p) = (a * p) * (a * p) := fun a p => (by rw [Int.mul_assoc, ← Int.mul_assoc a p p, Int.mul_comm (a * p) p, ← Int.mul_assoc]); by_cases hWin : w16 ≠ 0 ∧ bf16TwoPlaneIsInWindow eTop w16 = true
+  · rw [show (w16 != 0 && bf16TwoPlaneIsInWindow eTop w16) = true by simp [bne_iff_ne.mpr hWin.1, hWin.2]]; simp only [↓reduceIte]; let ln := encodeBf16TwoPlane bf16TwoPlaneCanonicalPm eTop w16; let q := bf16TwoPlaneDraftQ bf16TwoPlaneCanonicalPm ln.sde4 ln.mHi; let de := ln.sde4 % 8
+    have hExp8 : 1 ≤ (w16 / 128) % 256 ∧ (w16 / 128) % 256 ≤ eTop ∧ eTop - (w16 / 128) % 256 ≤ 7 := (by unfold bf16TwoPlaneIsInWindow at hWin; have := of_decide_eq_true hWin.2; omega); have hDeV : de = eTop - (w16 / 128) % 256 := (by dsimp [de, ln]; unfold encodeBf16TwoPlane; simp [beq_false_of_ne hWin.1, hWin.2]; omega)
     have hDeLt : de < 8 := Nat.mod_lt _ (by decide); have hWpE : (bf16ToDyadicPair w16).2 = ((w16 / 128) % 256 : Int) - 134 := (by unfold bf16ToDyadicPair; simp [beq_false_of_ne (by omega : (w16 / 128) % 256 ≠ 0)])
     have hDAbs : ((bf16ToDyadicPair w16).1 - q * ((2 ^ (de + 1) : Nat) : Int)).natAbs ≤ 32600 := by
       have hQAbs : q.natAbs ≤ 126 := (by dsimp only [q, ln]; have := hDr.1; have := hDr.2.1; omega); have hB : (q * ((2 ^ (de + 1) : Nat) : Int)).natAbs ≤ 126 * 256 := (by rw [Int.natAbs_mul, Int.natAbs_natCast]; exact Nat.mul_le_mul hQAbs (Nat.pow_le_pow_right (by omega) (by omega : de + 1 ≤ 8)))
       have hTri := Int.natAbs_add_le (bf16ToDyadicPair w16).1 (-(q * ((2 ^ (de + 1) : Nat) : Int))); rw [Int.natAbs_neg] at hTri; have := hWp.1; change ((bf16ToDyadicPair w16).1 + -(q * ((2 ^ (de + 1) : Nat) : Int))).natAbs ≤ 32600; omega
     have hLin : ((bf16ToDyadicPair w16).1 - q * ((2 ^ (de + 1) : Nat) : Int)) * ((2 ^ ((bf16ToDyadicPair w16).2 + 141).toNat : Nat) : Int) = bf16UnitsAtNeg141 w16 - q * ((2 ^ (eTop + 8) : Nat) : Int) := (by rw [Int.sub_mul, hWp.2.2, Int.mul_assoc, ← Int.natCast_mul, ← Nat.pow_add, show de + 1 + ((bf16ToDyadicPair w16).2 + 141).toNat = eTop + 8 by rw [hDeV, hWpE]; omega])
     dsimp only [ln, q, de] at hLin; refine ⟨int_sq_nonneg _, by rw [Int.natAbs_mul]; unfold i64WindowLimit; exact Nat.lt_of_le_of_lt (Nat.mul_le_mul hDAbs hDAbs) (by decide), by have := hWp.2.1; omega, by rw [show (2 * (bf16ToDyadicPair w16).2 + 282).toNat = ((bf16ToDyadicPair w16).2 + 141).toNat + ((bf16ToDyadicPair w16).2 + 141).toNat by have := hWp.2.1; omega, Nat.pow_add 2 ((bf16ToDyadicPair w16).2 + 141).toNat, Int.natCast_mul, hSqSwap, hLin]⟩
-  · have hCF : (w16 != 0 && d2pIsInWindow eTop w16) = false := (by by_cases h0 : w16 = 0; simp [h0]; simp [bne, show d2pIsInWindow eTop w16 = false by cases h : d2pIsInWindow eTop w16 <;> simp_all]); rw [hCF]; simp only [Bool.false_eq_true, ↓reduceIte]
-    have hQ0 : d2pDraftQ d2pCanonicalPm (encodeD2pBf16 d2pCanonicalPm eTop w16).sde4 (encodeD2pBf16 d2pCanonicalPm eTop w16).mHi = 0 := (by apply hDr.2.2.1; by_cases h0 : w16 = 0; simp [encodeD2pBf16, h0]; simp [encodeD2pBf16, beq_false_of_ne h0, show d2pIsInWindow eTop w16 = false by cases h : d2pIsInWindow eTop w16 <;> simp_all])
+  · have hCF : (w16 != 0 && bf16TwoPlaneIsInWindow eTop w16) = false := (by by_cases h0 : w16 = 0; simp [h0]; simp [bne, show bf16TwoPlaneIsInWindow eTop w16 = false by cases h : bf16TwoPlaneIsInWindow eTop w16 <;> simp_all]); rw [hCF]; simp only [Bool.false_eq_true, ↓reduceIte]
+    have hQ0 : bf16TwoPlaneDraftQ bf16TwoPlaneCanonicalPm (encodeBf16TwoPlane bf16TwoPlaneCanonicalPm eTop w16).sde4 (encodeBf16TwoPlane bf16TwoPlaneCanonicalPm eTop w16).mHi = 0 := (by apply hDr.2.2.1; by_cases h0 : w16 = 0; simp [encodeBf16TwoPlane, h0]; simp [encodeBf16TwoPlane, beq_false_of_ne h0, show bf16TwoPlaneIsInWindow eTop w16 = false by cases h : bf16TwoPlaneIsInWindow eTop w16 <;> simp_all])
     rw [hQ0, Int.zero_mul, Int.sub_zero]; refine ⟨int_sq_nonneg _, by rw [Int.natAbs_mul]; unfold i64WindowLimit; exact Nat.lt_of_le_of_lt (Nat.mul_le_mul hWp.1 hWp.1) (by decide), by have := hWp.2.1; omega, by rw [show (2 * (bf16ToDyadicPair w16).2 + 282).toNat = ((bf16ToDyadicPair w16).2 + 141).toNat + ((bf16ToDyadicPair w16).2 + 141).toNat by have := hWp.2.1; omega, Nat.pow_add 2 ((bf16ToDyadicPair w16).2 + 141).toNat, Int.natCast_mul, hSqSwap, hWp.2.2]⟩
 private def listSumInt : List Int → Int | [] => 0 | x :: xs => x + listSumInt xs
 private theorem listSumInt_append (a b : List Int) : listSumInt (a ++ b) = listSumInt a + listSumInt b := by induction a with | nil => simp [listSumInt] | cons x xs ih => simp [listSumInt, ih, Int.add_assoc]
@@ -10465,9 +10465,9 @@ private theorem reduceAddUpCore13_replicate_pow2 : ∀ (k fuel : Nat) (x : Stick
     have hLen : 2 ≤ (List.replicate (2 ^ (k + 1)) x).length := (by rw [List.length_replicate, Nat.pow_succ]; have := Nat.two_pow_pos k; omega)
     have hStep : reduceAddUpCore13 (fuel + 1) (List.replicate (2 ^ (k + 1)) x) = reduceAddUpCore13 fuel (pairwiseAddUpStep (List.replicate (2 ^ (k + 1)) x)) := (by cases hEq : List.replicate (2 ^ (k + 1)) x with | nil => rw [hEq] at hLen; simp at hLen | cons a t => cases t with | nil => rw [hEq] at hLen; simp at hLen | cons b r => rfl)
     rw [hStep, show 2 ^ (k + 1) = 2 * 2 ^ k by rw [Nat.pow_succ, Nat.mul_comm], pairwiseAddUpStep_replicate_even]; exact reduceAddUpCore13_replicate_pow2 k fuel (addUpStickyI64Core13 x x) (by omega)
-def d2pRowErrU32 (eTopRow wRow : Nat → Nat) (K : Nat) : BitVec 32 := if rowHasNonFinW wRow K then 2139095040#32 else ceilStickyI64ToPosF32Bits (isqrtCeilStickyI64Core13 (reduceAddUpCore13 K ((List.range K).map fun c => let lf := d2pRowResSqLeaf (eTopRow (c / 64)) (wRow c); ⟨lf.1, lf.2⟩)))
-def d2pXNormB32 (x : Nat → Nat) (K : Nat) : BitVec 32 := if rowHasNonFinW x K then 2139095040#32 else ceilStickyI64ToPosF32Bits (isqrtCeilStickyI64Core13 (reduceAddUpCore13 K ((List.range K).map fun c => let xp := bf16ToDyadicPair (x c); ⟨xp.1 * xp.1, 2 * xp.2⟩)))
-def d2pFunnelErrProd (rowErrU32 xNormB32 : BitVec 32) : StickyAccI64State := mulCeilStickyI64Core13 (decodePosF32ToStickyI64 rowErrU32) (decodePosF32ToStickyI64 xNormB32)
+def bf16TwoPlaneRowErrU32 (eTopRow wRow : Nat → Nat) (K : Nat) : BitVec 32 := if rowHasNonFinW wRow K then 2139095040#32 else ceilStickyI64ToPosF32Bits (isqrtCeilStickyI64Core13 (reduceAddUpCore13 K ((List.range K).map fun c => let lf := bf16TwoPlaneRowResSqLeaf (eTopRow (c / 64)) (wRow c); ⟨lf.1, lf.2⟩)))
+def bf16TwoPlaneXNormB32 (x : Nat → Nat) (K : Nat) : BitVec 32 := if rowHasNonFinW x K then 2139095040#32 else ceilStickyI64ToPosF32Bits (isqrtCeilStickyI64Core13 (reduceAddUpCore13 K ((List.range K).map fun c => let xp := bf16ToDyadicPair (x c); ⟨xp.1 * xp.1, 2 * xp.2⟩)))
+def bf16TwoPlaneFunnelErrProd (rowErrU32 xNormB32 : BitVec 32) : StickyAccI64State := mulCeilStickyI64Core13 (decodePosF32ToStickyI64 rowErrU32) (decodePosF32ToStickyI64 xNormB32)
 def bf16ToOrderedU32 (u16 : Nat) : BitVec 32 := BitVec.ofNat 32 ((2 ^ 31 : Int) + bf16SignedOrderKey u16).toNat
 private theorem bf16SignedOrderKey_bounds (u16 : Nat) : -32768 < bf16SignedOrderKey u16 ∧ bf16SignedOrderKey u16 < 32768 := by
   unfold bf16SignedOrderKey; dsimp only []; have := Nat.mod_lt u16 (by decide : 0 < 32768); by_cases h0 : u16 % 32768 == 0
@@ -10476,14 +10476,14 @@ private theorem bf16SignedOrderKey_bounds (u16 : Nat) : -32768 < bf16SignedOrder
 private theorem bf16ToOrderedU32_ule_iff (a b : Nat) : BitVec.ule (bf16ToOrderedU32 a) (bf16ToOrderedU32 b) = true ↔ bf16SignedOrderKey a ≤ bf16SignedOrderKey b := by
   have hTN : ∀ u, (bf16ToOrderedU32 u).toNat = ((2 ^ 31 : Int) + bf16SignedOrderKey u).toNat := fun u => (by have hu := bf16SignedOrderKey_bounds u; unfold bf16ToOrderedU32; rw [BitVec.toNat_ofNat]; exact Nat.mod_eq_of_lt (by omega))
   simp only [BitVec.ule, hTN, decide_eq_true_eq]; have := bf16SignedOrderKey_bounds a; have := bf16SignedOrderKey_bounds b; omega
-def d2pFunnelRowLbOrd (rowErrU32 xNormB32 : BitVec 32) (draftSt : StickyAccI64State) : BitVec 32 := if posF32BitsIsNonFin rowErrU32 || posF32BitsIsNonFin xNormB32 then 0#32 else bf16ToOrderedU32 (stickyAccI64ToBf16RneCore13 (subDownStickyI64Core13 draftSt (d2pFunnelErrProd rowErrU32 xNormB32)))
-def d2pFunnelMaxLbOrd (M : Nat) (rowErrU32Of : Nat → BitVec 32) (xNormB32 : BitVec 32) (draftOf : Nat → StickyAccI64State) : BitVec 32 := (List.range M).foldl (fun best r => let cur := d2pFunnelRowLbOrd (rowErrU32Of r) xNormB32 (draftOf r); if BitVec.ule best cur then cur else best) 0#32
-def d2pFunnelRowKeep (rowErrU32 xNormB32 maxLbOrd : BitVec 32) (draftSt : StickyAccI64State) : Bool := if posF32BitsIsNonFin rowErrU32 || posF32BitsIsNonFin xNormB32 then true else BitVec.ule maxLbOrd (bf16ToOrderedU32 (stickyAccI64ToBf16RneCore13 (addUpStickyI64Core13 draftSt (d2pFunnelErrProd rowErrU32 xNormB32))))
-def d2pFunnelSurvRows (M : Nat) (isSurv : Nat → Bool) : List Nat := (List.range M).filter isSurv
+def bf16TwoPlaneFunnelRowLbOrd (rowErrU32 xNormB32 : BitVec 32) (draftSt : StickyAccI64State) : BitVec 32 := if posF32BitsIsNonFin rowErrU32 || posF32BitsIsNonFin xNormB32 then 0#32 else bf16ToOrderedU32 (stickyAccI64ToBf16RneCore13 (subDownStickyI64Core13 draftSt (bf16TwoPlaneFunnelErrProd rowErrU32 xNormB32)))
+def bf16TwoPlaneFunnelMaxLbOrd (M : Nat) (rowErrU32Of : Nat → BitVec 32) (xNormB32 : BitVec 32) (draftOf : Nat → StickyAccI64State) : BitVec 32 := (List.range M).foldl (fun best r => let cur := bf16TwoPlaneFunnelRowLbOrd (rowErrU32Of r) xNormB32 (draftOf r); if BitVec.ule best cur then cur else best) 0#32
+def bf16TwoPlaneFunnelRowKeep (rowErrU32 xNormB32 maxLbOrd : BitVec 32) (draftSt : StickyAccI64State) : Bool := if posF32BitsIsNonFin rowErrU32 || posF32BitsIsNonFin xNormB32 then true else BitVec.ule maxLbOrd (bf16ToOrderedU32 (stickyAccI64ToBf16RneCore13 (addUpStickyI64Core13 draftSt (bf16TwoPlaneFunnelErrProd rowErrU32 xNormB32))))
+def bf16TwoPlaneFunnelSurvRows (M : Nat) (isSurv : Nat → Bool) : List Nat := (List.range M).filter isSurv
 def argmaxOnSurvivorList (surv : List Nat) (logitsBf16 : Nat → Nat) : Option Nat := surv.foldl (fun acc r => match acc with | none => some r | some best => if bf16SignedOrderKey (logitsBf16 best) < bf16SignedOrderKey (logitsBf16 r) then some r else some best) none
-private theorem argmaxOnSurvivorList_eq_aux (isSurv : Nat → Bool) (logitsBf16 : Nat → Nat) : ∀ m : Nat, argmaxOnSurvivorList (d2pFunnelSurvRows (m + 1) isSurv) logitsBf16 = argmaxFilteredBf16Aux isSurv logitsBf16 m
-  | 0 => by unfold d2pFunnelSurvRows argmaxOnSurvivorList argmaxFilteredBf16Aux; rw [show List.range (0 + 1) = [0] by decide]; cases h0 : isSurv 0 <;> simp [h0]
-  | k + 1 => by have ih := argmaxOnSurvivorList_eq_aux isSurv logitsBf16 k; unfold d2pFunnelSurvRows argmaxOnSurvivorList at ih ⊢; (conv => rhs; unfold argmaxFilteredBf16Aux); rw [List.range_succ, List.filter_append, List.foldl_append, ih]; cases hS : isSurv (k + 1) <;> cases argmaxFilteredBf16Aux isSurv logitsBf16 k <;> simp [hS]
+private theorem argmaxOnSurvivorList_eq_aux (isSurv : Nat → Bool) (logitsBf16 : Nat → Nat) : ∀ m : Nat, argmaxOnSurvivorList (bf16TwoPlaneFunnelSurvRows (m + 1) isSurv) logitsBf16 = argmaxFilteredBf16Aux isSurv logitsBf16 m
+  | 0 => by unfold bf16TwoPlaneFunnelSurvRows argmaxOnSurvivorList argmaxFilteredBf16Aux; rw [show List.range (0 + 1) = [0] by decide]; cases h0 : isSurv 0 <;> simp [h0]
+  | k + 1 => by have ih := argmaxOnSurvivorList_eq_aux isSurv logitsBf16 k; unfold bf16TwoPlaneFunnelSurvRows argmaxOnSurvivorList at ih ⊢; (conv => rhs; unfold argmaxFilteredBf16Aux); rw [List.range_succ, List.filter_append, List.foldl_append, ih]; cases hS : isSurv (k + 1) <;> cases argmaxFilteredBf16Aux isSurv logitsBf16 k <;> simp [hS]
 private theorem i64DyadicValAt_shift (e1 e2 : Int) (s : StickyAccI64State) (h12 : e1 ≤ e2) (hs : s.acc ≠ 0 → e2 ≤ s.exp2) : i64DyadicValAt e1 s = i64DyadicValAt e2 s * ((2 ^ (e2 - e1).toNat : Nat) : Int) := by
   unfold i64DyadicValAt; by_cases h0 : s.acc = 0
   · simp [h0]
@@ -10506,37 +10506,37 @@ private theorem list_range_sum_eq (f : Nat → StickyAccI64State) (g : Nat → I
     refine ⟨fun s hs => ?_, by rw [hK.2, hC.2]; rfl⟩; rcases List.mem_append.mp hs with h1 | h2
     · exact hK.1 s h1
     · rcases List.mem_singleton.mp h2 with rfl; exact hC.1
-private theorem d2p_funnel_row_bounds_of_fields (Q : QuantizedBf16Tensor) (T : Bf16InputTensor) (eTop : Nat → Nat → Nat) (sg wg : Nat) (x : Nat → Nat) (r : Nat) (hR : r < T.M) (hQK : Q.K = T.K) (hEt : ∀ row b, eTop row b ≤ 254) (hTVal : T.valid) (hXVal : ∀ c, c < T.K → x c < 65536)
-    (hQTile : ∀ c, c < T.K → Q.tileETop r (c / 64) = eTop r (c / 64) ∧ Q.lanePlanes r c = let ln := encodeD2pBf16 d2pCanonicalPm (eTop r (c / 64)) (paddedTensorRaw16 T r c); ⟨ln.sde4, ln.mHi, ln.mLo⟩)
-    (hExactDs : rowHasNonFinW (T.raw16 r) T.K = false → rowHasNonFinW x T.K = false → ∃ eBase : Int, I64TreeLeavesValidAt eBase (buildWgReductionTree sg wg (d2pDraftLeaves Q r x)) ∧ let ds := d2pDraftRowState sg wg Q r x; ds.acc.natAbs < i64WindowLimit ∧ (ds.acc ≠ 0 → eBase ≤ ds.exp2) ∧ i64DyadicValAt eBase ds = i64TreeDyadicSumAt eBase (buildWgReductionTree sg wg (d2pDraftLeaves Q r x))) :
-    let re := d2pRowErrU32 (eTop r) (T.raw16 r) T.K; let xn := d2pXNormB32 x T.K; let ds := d2pDraftRowState sg wg Q r x; let ubOrd := bf16ToOrderedU32 (stickyAccI64ToBf16RneCore13 (addUpStickyI64Core13 ds (d2pFunnelErrProd re xn)));
-    BitVec.ule (d2pFunnelRowLbOrd re xn ds) (bf16ToOrderedU32 (nativeBf16RowOutputExact T r x)) = true ∧ (posF32BitsIsNonFin re = false → posF32BitsIsNonFin xn = false → BitVec.ule (bf16ToOrderedU32 (nativeBf16RowOutputExact T r x)) ubOrd = true) := by
-  dsimp only []; by_cases hNF : posF32BitsIsNonFin (d2pRowErrU32 (eTop r) (T.raw16 r) T.K) = true ∨ posF32BitsIsNonFin (d2pXNormB32 x T.K) = true
-  · have hOr : (posF32BitsIsNonFin (d2pRowErrU32 (eTop r) (T.raw16 r) T.K) || posF32BitsIsNonFin (d2pXNormB32 x T.K)) = true := (by rcases hNF with h | h <;> simp [h]); unfold d2pFunnelRowLbOrd; simp only [hOr, ↓reduceIte]; exact ⟨by simp [BitVec.ule], fun h1 h2 => by rcases hNF with h | h <;> simp_all⟩
-  · have hFinR : posF32BitsIsNonFin (d2pRowErrU32 (eTop r) (T.raw16 r) T.K) = false := (by cases h : posF32BitsIsNonFin (d2pRowErrU32 (eTop r) (T.raw16 r) T.K) <;> simp_all); have hFinX : posF32BitsIsNonFin (d2pXNormB32 x T.K) = false := (by cases h : posF32BitsIsNonFin (d2pXNormB32 x T.K) <;> simp_all)
-    have hWFin : rowHasNonFinW (T.raw16 r) T.K = false := (by cases h : rowHasNonFinW (T.raw16 r) T.K; rfl; unfold d2pRowErrU32 at hFinR; simp [h, posF32BitsIsNonFin] at hFinR); have hXFin : rowHasNonFinW x T.K = false := (by cases h : rowHasNonFinW x T.K; rfl; unfold d2pXNormB32 at hFinX; simp [h, posF32BitsIsNonFin] at hFinX)
-    have hWC := (rowHasNonFinW_iff _ _).mp hWFin; have hXC := (rowHasNonFinW_iff _ _).mp hXFin; rcases hExactDs hWFin hXFin with ⟨eBase, hValid, hDsLt, hDsE, hDsVal⟩; let tr := buildWgReductionTree sg wg (d2pDraftLeaves Q r x)
-    generalize d2pDraftRowState sg wg Q r x = ds at hDsLt hDsE hDsVal ⊢
-    have hLV := buildWgReductionTree_leaves_valid eBase sg wg (d2pDraftLeaves Q r x) hValid; have hWg := buildWgReductionTree_leaf_props eBase sg wg (d2pDraftLeaves Q r x) hLV; let eMin : Int := min eBase (-298); have hDsMin := i64DyadicValAt_shift eMin eBase ds (by dsimp [eMin]; omega) hDsE
-    let qOf : Nat → Int := fun c => let ln := encodeD2pBf16 d2pCanonicalPm (eTop r (c / 64)) (T.raw16 r c); d2pDraftQ d2pCanonicalPm ln.sde4 ln.mHi
+private theorem bf16_two_plane_funnel_row_bounds_of_fields (Q : QuantizedBf16Tensor) (T : Bf16InputTensor) (eTop : Nat → Nat → Nat) (sg wg : Nat) (x : Nat → Nat) (r : Nat) (hR : r < T.M) (hQK : Q.K = T.K) (hEt : ∀ row b, eTop row b ≤ 254) (hTVal : T.valid) (hXVal : ∀ c, c < T.K → x c < 65536)
+    (hQTile : ∀ c, c < T.K → Q.tileETop r (c / 64) = eTop r (c / 64) ∧ Q.lanePlanes r c = let ln := encodeBf16TwoPlane bf16TwoPlaneCanonicalPm (eTop r (c / 64)) (paddedTensorRaw16 T r c); ⟨ln.sde4, ln.mHi, ln.mLo⟩)
+    (hExactDs : rowHasNonFinW (T.raw16 r) T.K = false → rowHasNonFinW x T.K = false → ∃ eBase : Int, I64TreeLeavesValidAt eBase (buildWgReductionTree sg wg (bf16TwoPlaneDraftLeaves Q r x)) ∧ let ds := bf16TwoPlaneDraftRowState sg wg Q r x; ds.acc.natAbs < i64WindowLimit ∧ (ds.acc ≠ 0 → eBase ≤ ds.exp2) ∧ i64DyadicValAt eBase ds = i64TreeDyadicSumAt eBase (buildWgReductionTree sg wg (bf16TwoPlaneDraftLeaves Q r x))) :
+    let re := bf16TwoPlaneRowErrU32 (eTop r) (T.raw16 r) T.K; let xn := bf16TwoPlaneXNormB32 x T.K; let ds := bf16TwoPlaneDraftRowState sg wg Q r x; let ubOrd := bf16ToOrderedU32 (stickyAccI64ToBf16RneCore13 (addUpStickyI64Core13 ds (bf16TwoPlaneFunnelErrProd re xn)));
+    BitVec.ule (bf16TwoPlaneFunnelRowLbOrd re xn ds) (bf16ToOrderedU32 (nativeBf16RowOutputExact T r x)) = true ∧ (posF32BitsIsNonFin re = false → posF32BitsIsNonFin xn = false → BitVec.ule (bf16ToOrderedU32 (nativeBf16RowOutputExact T r x)) ubOrd = true) := by
+  dsimp only []; by_cases hNF : posF32BitsIsNonFin (bf16TwoPlaneRowErrU32 (eTop r) (T.raw16 r) T.K) = true ∨ posF32BitsIsNonFin (bf16TwoPlaneXNormB32 x T.K) = true
+  · have hOr : (posF32BitsIsNonFin (bf16TwoPlaneRowErrU32 (eTop r) (T.raw16 r) T.K) || posF32BitsIsNonFin (bf16TwoPlaneXNormB32 x T.K)) = true := (by rcases hNF with h | h <;> simp [h]); unfold bf16TwoPlaneFunnelRowLbOrd; simp only [hOr, ↓reduceIte]; exact ⟨by simp [BitVec.ule], fun h1 h2 => by rcases hNF with h | h <;> simp_all⟩
+  · have hFinR : posF32BitsIsNonFin (bf16TwoPlaneRowErrU32 (eTop r) (T.raw16 r) T.K) = false := (by cases h : posF32BitsIsNonFin (bf16TwoPlaneRowErrU32 (eTop r) (T.raw16 r) T.K) <;> simp_all); have hFinX : posF32BitsIsNonFin (bf16TwoPlaneXNormB32 x T.K) = false := (by cases h : posF32BitsIsNonFin (bf16TwoPlaneXNormB32 x T.K) <;> simp_all)
+    have hWFin : rowHasNonFinW (T.raw16 r) T.K = false := (by cases h : rowHasNonFinW (T.raw16 r) T.K; rfl; unfold bf16TwoPlaneRowErrU32 at hFinR; simp [h, posF32BitsIsNonFin] at hFinR); have hXFin : rowHasNonFinW x T.K = false := (by cases h : rowHasNonFinW x T.K; rfl; unfold bf16TwoPlaneXNormB32 at hFinX; simp [h, posF32BitsIsNonFin] at hFinX)
+    have hWC := (rowHasNonFinW_iff _ _).mp hWFin; have hXC := (rowHasNonFinW_iff _ _).mp hXFin; rcases hExactDs hWFin hXFin with ⟨eBase, hValid, hDsLt, hDsE, hDsVal⟩; let tr := buildWgReductionTree sg wg (bf16TwoPlaneDraftLeaves Q r x)
+    generalize bf16TwoPlaneDraftRowState sg wg Q r x = ds at hDsLt hDsE hDsVal ⊢
+    have hLV := buildWgReductionTree_leaves_valid eBase sg wg (bf16TwoPlaneDraftLeaves Q r x) hValid; have hWg := buildWgReductionTree_leaf_props eBase sg wg (bf16TwoPlaneDraftLeaves Q r x) hLV; let eMin : Int := min eBase (-298); have hDsMin := i64DyadicValAt_shift eMin eBase ds (by dsimp [eMin]; omega) hDsE
+    let qOf : Nat → Int := fun c => let ln := encodeBf16TwoPlane bf16TwoPlaneCanonicalPm (eTop r (c / 64)) (T.raw16 r c); bf16TwoPlaneDraftQ bf16TwoPlaneCanonicalPm ln.sde4 ln.mHi
     let xU : Nat → Int := fun c => bf16UnitsAtNeg141 (x c); let wD : Nat → Int := fun c => qOf c * ((2 ^ (eTop r (c / 64) + 8) : Nat) : Int); let wRes : Nat → Int := fun c => bf16UnitsAtNeg141 (T.raw16 r c) - wD c
-    have hDraftSum : ∀ n ≤ T.K, ((List.range n).map fun c => d2pDraftLeaf (Q.tileETop r (c / 64)) (x c) (Q.lanePlanes r c)).foldl (fun acc p => acc + if p.1 == 0 then 0 else p.1 * ((2 ^ (p.2 - eBase).toNat : Nat) : Int)) 0 * ((2 ^ (eBase - eMin).toNat : Nat) : Int) = vecDot wD xU n * ((2 ^ (-282 - eMin).toNat : Nat) : Int) := fun n => by
+    have hDraftSum : ∀ n ≤ T.K, ((List.range n).map fun c => bf16TwoPlaneDraftLeaf (Q.tileETop r (c / 64)) (x c) (Q.lanePlanes r c)).foldl (fun acc p => acc + if p.1 == 0 then 0 else p.1 * ((2 ^ (p.2 - eBase).toNat : Nat) : Int)) 0 * ((2 ^ (eBase - eMin).toNat : Nat) : Int) = vecDot wD xU n * ((2 ^ (-282 - eMin).toNat : Nat) : Int) := fun n => by
       induction n with | zero => intro _; simp [vecDot] | succ k ih =>
         intro hk; rw [List.range_succ, List.map_append, List.map_singleton, List.foldl_append, List.foldl_cons, List.foldl_nil, Int.add_mul, ih (by omega), show vecDot wD xU (k + 1) = vecDot wD xU k + wD k * xU k from rfl, Int.add_mul]; congr 1
-        have hQt := hQTile k (by omega); have hWp := bf16ToDyadicPair_exact (x k) (hXVal k (by omega)) (hXC k (by omega)); have hLF := hLV _ (by unfold d2pDraftLeaves; exact List.mem_map.mpr ⟨k, List.mem_range.mpr (by omega), rfl⟩)
-        have hPad : paddedTensorRaw16 T r k = T.raw16 r k := (by unfold paddedTensorRaw16; simp [hR, show k < T.K by omega]); unfold d2pDraftLeaf at hLF ⊢; rw [hQt.1, hQt.2, hPad] at hLF ⊢; dsimp only [] at hLF ⊢
+        have hQt := hQTile k (by omega); have hWp := bf16ToDyadicPair_exact (x k) (hXVal k (by omega)) (hXC k (by omega)); have hLF := hLV _ (by unfold bf16TwoPlaneDraftLeaves; exact List.mem_map.mpr ⟨k, List.mem_range.mpr (by omega), rfl⟩)
+        have hPad : paddedTensorRaw16 T r k = T.raw16 r k := (by unfold paddedTensorRaw16; simp [hR, show k < T.K by omega]); unfold bf16TwoPlaneDraftLeaf at hLF ⊢; rw [hQt.1, hQt.2, hPad] at hLF ⊢; dsimp only [] at hLF ⊢
         have hT0 : (if (qOf k * (bf16ToDyadicPair (x k)).1 == 0) then (0 : Int) else (qOf k * (bf16ToDyadicPair (x k)).1) * ((2 ^ ((eTop r (k / 64) : Int) - 133 + (bf16ToDyadicPair (x k)).2 - eBase).toNat : Nat) : Int)) * ((2 ^ (eBase - eMin).toNat : Nat) : Int) = (qOf k * (bf16ToDyadicPair (x k)).1) * ((2 ^ ((eTop r (k / 64) : Int) - 133 + (bf16ToDyadicPair (x k)).2 - eMin).toNat : Nat) : Int) := by
           by_cases hZ : qOf k * (bf16ToDyadicPair (x k)).1 = 0
           · simp [hZ]
           · have hE : eBase ≤ (eTop r (k / 64) : Int) - 133 + (bf16ToDyadicPair (x k)).2 := hLF.2 hZ; simp only [beq_false_of_ne hZ, Bool.false_eq_true, ↓reduceIte, Int.mul_assoc, ← Int.natCast_mul, ← Nat.pow_add]; rw [show ((eTop r (k / 64) : Int) - 133 + (bf16ToDyadicPair (x k)).2 - eBase).toNat + (eBase - eMin).toNat = ((eTop r (k / 64) : Int) - 133 + (bf16ToDyadicPair (x k)).2 - eMin).toNat by omega]
         have hWpE := hWp.2.1; have hMin298 : eMin ≤ -298 := (by dsimp [eMin]; omega); rw [hT0, show ((eTop r (k / 64) : Int) - 133 + (bf16ToDyadicPair (x k)).2 - eMin).toNat = (eTop r (k / 64) + 8) + ((bf16ToDyadicPair (x k)).2 + 141).toNat + (-282 - eMin).toNat by omega, Nat.pow_add, Nat.pow_add, Int.natCast_mul, Int.natCast_mul]; dsimp only [wD, xU]; rw [← hWp.2.2]; simp only [Int.mul_assoc, Int.mul_left_comm]
-    have hDsExact : i64DyadicValAt eMin ds = vecDot wD xU T.K * ((2 ^ (-282 - eMin).toNat : Nat) : Int) := (by rw [hDsMin, hDsVal, hWg.2.1]; unfold d2pDraftLeaves; rw [hQK]; exact hDraftSum T.K (Nat.le_refl _))
+    have hDsExact : i64DyadicValAt eMin ds = vecDot wD xU T.K * ((2 ^ (-282 - eMin).toNat : Nat) : Int) := (by rw [hDsMin, hDsVal, hWg.2.1]; unfold bf16TwoPlaneDraftLeaves; rw [hQK]; exact hDraftSum T.K (Nat.le_refl _))
     have hDotSplit : ∀ n, nativeBf16ExactDotUnits (T.raw16 r) x n = vecDot wD xU n + vecDot wRes xU n := fun n => (by induction n with | zero => rfl | succ k ih => unfold nativeBf16ExactDotUnits vecDot; rw [ih]; dsimp only [wRes, xU]; rw [Int.sub_mul]; omega)
-    let resLeaves := (List.range T.K).map fun c => let lf := d2pRowResSqLeaf (eTop r (c / 64)) (T.raw16 r c); (⟨lf.1, lf.2⟩ : StickyAccI64State); let xLeaves := (List.range T.K).map fun c => let xp := bf16ToDyadicPair (x c); (⟨xp.1 * xp.1, 2 * xp.2⟩ : StickyAccI64State)
-    have hResSpec := list_range_sum_eq (fun c => let lf := d2pRowResSqLeaf (eTop r (c / 64)) (T.raw16 r c); ⟨lf.1, lf.2⟩) (fun c => wRes c * wRes c) (fun s => 0 ≤ s.acc ∧ s.acc.natAbs < i64WindowLimit ∧ (s.acc ≠ 0 → -282 ≤ s.exp2)) T.K fun c hc => by
-      have hL := d2pRowResSqLeaf_exact (eTop r (c / 64)) (T.raw16 r c) (hEt r (c / 64)) (hTVal r c hR hc) (hWC c hc); dsimp only [] at hL; refine ⟨⟨hL.1, hL.2.1, fun _ => hL.2.2.1⟩, ?_⟩
-      have hL2 : (d2pRowResSqLeaf (eTop r (c / 64)) (T.raw16 r c)).1 * ((2 ^ ((d2pRowResSqLeaf (eTop r (c / 64)) (T.raw16 r c)).2 - -282).toNat : Nat) : Int) = wRes c * wRes c := (by rw [show (d2pRowResSqLeaf (eTop r (c / 64)) (T.raw16 r c)).2 - -282 = (d2pRowResSqLeaf (eTop r (c / 64)) (T.raw16 r c)).2 + 282 by omega]; exact hL.2.2.2)
-      unfold i64DyadicValAt; dsimp only []; by_cases h0 : (d2pRowResSqLeaf (eTop r (c / 64)) (T.raw16 r c)).1 = 0
+    let resLeaves := (List.range T.K).map fun c => let lf := bf16TwoPlaneRowResSqLeaf (eTop r (c / 64)) (T.raw16 r c); (⟨lf.1, lf.2⟩ : StickyAccI64State); let xLeaves := (List.range T.K).map fun c => let xp := bf16ToDyadicPair (x c); (⟨xp.1 * xp.1, 2 * xp.2⟩ : StickyAccI64State)
+    have hResSpec := list_range_sum_eq (fun c => let lf := bf16TwoPlaneRowResSqLeaf (eTop r (c / 64)) (T.raw16 r c); ⟨lf.1, lf.2⟩) (fun c => wRes c * wRes c) (fun s => 0 ≤ s.acc ∧ s.acc.natAbs < i64WindowLimit ∧ (s.acc ≠ 0 → -282 ≤ s.exp2)) T.K fun c hc => by
+      have hL := bf16TwoPlaneRowResSqLeaf_exact (eTop r (c / 64)) (T.raw16 r c) (hEt r (c / 64)) (hTVal r c hR hc) (hWC c hc); dsimp only [] at hL; refine ⟨⟨hL.1, hL.2.1, fun _ => hL.2.2.1⟩, ?_⟩
+      have hL2 : (bf16TwoPlaneRowResSqLeaf (eTop r (c / 64)) (T.raw16 r c)).1 * ((2 ^ ((bf16TwoPlaneRowResSqLeaf (eTop r (c / 64)) (T.raw16 r c)).2 - -282).toNat : Nat) : Int) = wRes c * wRes c := (by rw [show (bf16TwoPlaneRowResSqLeaf (eTop r (c / 64)) (T.raw16 r c)).2 - -282 = (bf16TwoPlaneRowResSqLeaf (eTop r (c / 64)) (T.raw16 r c)).2 + 282 by omega]; exact hL.2.2.2)
+      unfold i64DyadicValAt; dsimp only []; by_cases h0 : (bf16TwoPlaneRowResSqLeaf (eTop r (c / 64)) (T.raw16 r c)).1 = 0
       · simp only [h0, beq_self_eq_true, ↓reduceIte]; rw [h0, Int.zero_mul] at hL2; exact hL2
       · simp only [beq_false_of_ne h0, Bool.false_eq_true, ↓reduceIte]; exact hL2
     have hXSpec := list_range_sum_eq (fun c => let xp := bf16ToDyadicPair (x c); ⟨xp.1 * xp.1, 2 * xp.2⟩) (fun c => xU c * xU c) (fun s => 0 ≤ s.acc ∧ s.acc.natAbs < i64WindowLimit ∧ (s.acc ≠ 0 → -282 ≤ s.exp2)) T.K fun c hc => by
@@ -10549,13 +10549,13 @@ private theorem d2p_funnel_row_bounds_of_fields (Q : QuantizedBf16Tensor) (T : B
     have hVSq : ∀ v : Nat → Int, ∀ n, vecSum (fun c => v c * v c) n = vecSumSq v n := fun v n => (by induction n with | zero => rfl | succ k ih => unfold vecSum vecSumSq; rw [ih]); have hKPow : T.K ≤ 2 ^ T.K := Nat.le_of_lt Nat.lt_two_pow_self
     have hRedW := reduceAddUpCore13_spec T.K resLeaves hResSpec.1 (by simpa [resLeaves] using hKPow); have hRedX := reduceAddUpCore13_spec T.K xLeaves hXSpec.1 (by simpa [xLeaves] using hKPow)
     have hSqW := isqrtCeilStickyI64Core13_spec (reduceAddUpCore13 T.K resLeaves) (-141) hRedW.1 hRedW.2.1 (fun hn => by have := hRedW.2.2.1 hn; omega); have hSqX := isqrtCeilStickyI64Core13_spec (reduceAddUpCore13 T.K xLeaves) (-141) hRedX.1 hRedX.2.1 (fun hn => by have := hRedX.2.2.1 hn; omega)
-    have hReEq : d2pRowErrU32 (eTop r) (T.raw16 r) T.K = ceilStickyI64ToPosF32Bits (isqrtCeilStickyI64Core13 (reduceAddUpCore13 T.K resLeaves)) := (by unfold d2pRowErrU32; simp [hWFin]; rfl); have hXnEq : d2pXNormB32 x T.K = ceilStickyI64ToPosF32Bits (isqrtCeilStickyI64Core13 (reduceAddUpCore13 T.K xLeaves)) := (by unfold d2pXNormB32; simp [hXFin]; rfl)
+    have hReEq : bf16TwoPlaneRowErrU32 (eTop r) (T.raw16 r) T.K = ceilStickyI64ToPosF32Bits (isqrtCeilStickyI64Core13 (reduceAddUpCore13 T.K resLeaves)) := (by unfold bf16TwoPlaneRowErrU32; simp [hWFin]; rfl); have hXnEq : bf16TwoPlaneXNormB32 x T.K = ceilStickyI64ToPosF32Bits (isqrtCeilStickyI64Core13 (reduceAddUpCore13 T.K xLeaves)) := (by unfold bf16TwoPlaneXNormB32; simp [hXFin]; rfl)
     have hCW := ceilStickyI64ToPosF32Bits_spec (isqrtCeilStickyI64Core13 (reduceAddUpCore13 T.K resLeaves)) (-149) hSqW.1 hSqW.2.1 (fun hn => by have := hSqW.2.2.1 hn; omega) (by decide); have hCX := ceilStickyI64ToPosF32Bits_spec (isqrtCeilStickyI64Core13 (reduceAddUpCore13 T.K xLeaves)) (-149) hSqX.1 hSqX.2.1 (fun hn => by have := hSqX.2.2.1 hn; omega) (by decide)
-    rw [← hReEq] at hCW; rw [← hXnEq] at hCX; dsimp only [] at hCW hCX; generalize d2pRowErrU32 (eTop r) (T.raw16 r) T.K = reBits at hFinR hCW ⊢; generalize d2pXNormB32 x T.K = xnBits at hFinX hCX ⊢
+    rw [← hReEq] at hCW; rw [← hXnEq] at hCX; dsimp only [] at hCW hCX; generalize bf16TwoPlaneRowErrU32 (eTop r) (T.raw16 r) T.K = reBits at hFinR hCW ⊢; generalize bf16TwoPlaneXNormB32 x T.K = xnBits at hFinX hCX ⊢
     generalize isqrtCeilStickyI64Core13 (reduceAddUpCore13 T.K resLeaves) = stW at hSqW hCW; generalize isqrtCeilStickyI64Core13 (reduceAddUpCore13 T.K xLeaves) = stX at hSqX hCX
     have hProd := mulCeilStickyI64Core13_spec (decodePosF32ToStickyI64 reBits) (decodePosF32ToStickyI64 xnBits) (-149) (-149) hCW.1 hCX.1 hCW.2.1 hCX.2.1 hCW.2.2.1 hCX.2.2.1; dsimp only [] at hProd
     change _ ∧ (_ → _ → BitVec.ule _ (bf16ToOrderedU32 (stickyAccI64ToBf16RneCore13 (addUpStickyI64Core13 ds (mulCeilStickyI64Core13 (decodePosF32ToStickyI64 reBits) (decodePosF32ToStickyI64 xnBits))))) = true)
-    unfold d2pFunnelRowLbOrd d2pFunnelErrProd; simp only [hFinR, hFinX, Bool.or_self, Bool.false_eq_true, ↓reduceIte]; generalize mulCeilStickyI64Core13 (decodePosF32ToStickyI64 reBits) (decodePosF32ToStickyI64 xnBits) = errP at hProd ⊢
+    unfold bf16TwoPlaneFunnelRowLbOrd bf16TwoPlaneFunnelErrProd; simp only [hFinR, hFinX, Bool.or_self, Bool.false_eq_true, ↓reduceIte]; generalize mulCeilStickyI64Core13 (decodePosF32ToStickyI64 reBits) (decodePosF32ToStickyI64 xnBits) = errP at hProd ⊢
     have hErrMin := i64DyadicValAt_shift eMin (-298) errP (by dsimp [eMin]; omega) (fun hn => by have := hProd.2.2.1 hn; omega)
     have hShW : i64DyadicValAt (-149) stW = i64DyadicValAt (-141) stW * 256 := (by simpa using i64DyadicValAt_shift (-149) (-141) stW (by decide) hSqW.2.2.1); have hShX : i64DyadicValAt (-149) stX = i64DyadicValAt (-141) stX * 256 := (by simpa using i64DyadicValAt_shift (-149) (-141) stX (by decide) hSqX.2.2.1)
     have hNonnegVal : ∀ (st : StickyAccI64State) (e : Int), 0 ≤ st.acc → 0 ≤ i64DyadicValAt e st := fun st e hN => (by unfold i64DyadicValAt; split; exact Int.le_refl 0; exact Int.mul_nonneg hN (Int.natCast_nonneg _))
@@ -10567,72 +10567,72 @@ private theorem d2p_funnel_row_bounds_of_fields (Q : QuantizedBf16Tensor) (T : B
     have hMinLeB : eMin ≤ eBase := (by dsimp [eMin]; omega); have hMinLe298 : eMin ≤ -298 := (by dsimp [eMin]; omega); have hSub := subDownStickyI64Core13_spec ds errP eMin hDsLt hProd.2.1 (fun hn => Int.le_trans hMinLeB (hDsE hn)) (fun hn => by have := hProd.2.2.1 hn; omega); have hAdd := mergeDirectedCore13_spec true ds errP eMin hDsLt hProd.2.1 (fun hn => Int.le_trans hMinLeB (hDsE hn)) (fun hn => by have := hProd.2.2.1 hn; omega)
     have hNatOut : nativeBf16RowOutputExact T r x = dyadicToBf16RneExact (nativeBf16ExactDotUnits (T.raw16 r) x T.K * ((2 ^ (-282 - eMin).toNat : Nat) : Int)) eMin := (by unfold nativeBf16RowOutputExact; rw [rowNonFinFlag_zero_of_fin _ _ T.K (fun c hc => ⟨hWC c hc, hXC c hc⟩)]; unfold dyadicToBf16WithNonFin; simp only []; rw [← dyadicToBf16RneExact_mul_two_pow _ (-282) (-282 - eMin).toNat, show (-282 : Int) - ((-282 - eMin).toNat : Int) = eMin by omega])
     exact ⟨(bf16ToOrderedU32_ule_iff _ _).mpr (by rw [stickyAccI64ToBf16RneCore13_eq_at _ eMin hSub.1 hSub.2.1, hNatOut]; exact dyadicToBf16RneExact_signedOrder_mono eMin (Int.le_trans hSub.2.2 hBand.1)), fun _ _ => (bf16ToOrderedU32_ule_iff _ _).mpr (by rw [hNatOut, show addUpStickyI64Core13 ds errP = mergeDirectedCore13 true ds errP from rfl, stickyAccI64ToBf16RneCore13_eq_at _ eMin hAdd.1 hAdd.2.1]; exact dyadicToBf16RneExact_signedOrder_mono eMin (Int.le_trans hBand.2 (hAdd.2.2.2.1 rfl)))⟩
-private theorem d2p_funnel_zero_fn_of_fields (Q : QuantizedBf16Tensor) (T : Bf16InputTensor) (eTop : Nat → Nat → Nat) (sg wg : Nat) (x : Nat → Nat) (hM : 0 < T.M) (hQK : Q.K = T.K) (hEt : ∀ row b, eTop row b ≤ 254) (hTVal : T.valid) (hXVal : ∀ c, c < T.K → x c < 65536) (hQTile : ∀ r c, r < T.M → c < T.K → Q.tileETop r (c / 64) = eTop r (c / 64) ∧ Q.lanePlanes r c = let ln := encodeD2pBf16 d2pCanonicalPm (eTop r (c / 64)) (paddedTensorRaw16 T r c); ⟨ln.sde4, ln.mHi, ln.mLo⟩) (hSpan : ∀ r, r < T.M → rowHasNonFinW (T.raw16 r) T.K = false → rowHasNonFinW x T.K = false → ∃ eBase : Int, I64TreeLeavesValidAt eBase (buildWgReductionTree sg wg (d2pDraftLeaves Q r x)) ∧ i64TreeDyadicAbsSumAt eBase (buildWgReductionTree sg wg (d2pDraftLeaves Q r x)) < 2 ^ 60) : let reOf := fun r => d2pRowErrU32 (eTop r) (T.raw16 r) T.K; let xn := d2pXNormB32 x T.K; let dsOf := fun r => d2pDraftRowState sg wg Q r x; let isSurv := fun r => d2pFunnelRowKeep (reOf r) xn (d2pFunnelMaxLbOrd T.M reOf xn dsOf) (dsOf r); let logits := fun r => nativeBf16RowOutputExact T r x; let gold := argmaxBf16Rounded T.M logits; isSurv gold = true ∧ (∀ r, r < T.M → bf16SignedOrderKey (logits r) = bf16SignedOrderKey (logits gold) → isSurv r = true) ∧ argmaxOnSurvivorList (d2pFunnelSurvRows T.M isSurv) logits = some gold := by
-  rcases Nat.exists_eq_succ_of_ne_zero (Nat.ne_of_gt hM) with ⟨m, hm⟩; dsimp only []; let reOf := fun r => d2pRowErrU32 (eTop r) (T.raw16 r) T.K; let xn := d2pXNormB32 x T.K; let dsOf := fun r => d2pDraftRowState sg wg Q r x; let logits := fun r => nativeBf16RowOutputExact T r x; have hGold := argmaxBf16RoundedAux_spec logits m; have hGoldEq : argmaxBf16Rounded T.M logits = argmaxBf16RoundedAux logits m := (by rw [hm]; rfl); let w := argmaxBf16RoundedAux logits m; have hwM : w < T.M := (by dsimp only [w]; have := hGold.1; omega)
-  have hSpanEx : ∀ j, j < T.M → rowHasNonFinW (T.raw16 j) T.K = false → rowHasNonFinW x T.K = false → ∃ eBase : Int, I64TreeLeavesValidAt eBase (buildWgReductionTree sg wg (d2pDraftLeaves Q j x)) ∧ let ds := d2pDraftRowState sg wg Q j x; ds.acc.natAbs < i64WindowLimit ∧ (ds.acc ≠ 0 → eBase ≤ ds.exp2) ∧ i64DyadicValAt eBase ds = i64TreeDyadicSumAt eBase (buildWgReductionTree sg wg (d2pDraftLeaves Q j x)) :=
-    fun j hj hWF hXF => by rcases hSpan j hj hWF hXF with ⟨eB, hV, hA⟩; have hEq := evalStickyI64TreeCore13_eq_full _ (i64TreeLeavesValidAt_window eB _ hV); have hF := evalStickyI64TreeFull_bounded_exact eB _ hV hA; exact ⟨eB, hV, by unfold d2pDraftRowState; rw [hEq]; exact hF.1.1, by unfold d2pDraftRowState; rw [hEq]; exact hF.2.1, by unfold d2pDraftRowState; rw [hEq]; exact hF.2.2.1⟩
-  have hSurvTied : ∀ r, r < T.M → bf16SignedOrderKey (logits w) ≤ bf16SignedOrderKey (logits r) → d2pFunnelRowKeep (reOf r) xn (d2pFunnelMaxLbOrd T.M reOf xn dsOf) (dsOf r) = true := fun r hrM hGeW => by
+private theorem bf16_two_plane_funnel_zero_fn_of_fields (Q : QuantizedBf16Tensor) (T : Bf16InputTensor) (eTop : Nat → Nat → Nat) (sg wg : Nat) (x : Nat → Nat) (hM : 0 < T.M) (hQK : Q.K = T.K) (hEt : ∀ row b, eTop row b ≤ 254) (hTVal : T.valid) (hXVal : ∀ c, c < T.K → x c < 65536) (hQTile : ∀ r c, r < T.M → c < T.K → Q.tileETop r (c / 64) = eTop r (c / 64) ∧ Q.lanePlanes r c = let ln := encodeBf16TwoPlane bf16TwoPlaneCanonicalPm (eTop r (c / 64)) (paddedTensorRaw16 T r c); ⟨ln.sde4, ln.mHi, ln.mLo⟩) (hSpan : ∀ r, r < T.M → rowHasNonFinW (T.raw16 r) T.K = false → rowHasNonFinW x T.K = false → ∃ eBase : Int, I64TreeLeavesValidAt eBase (buildWgReductionTree sg wg (bf16TwoPlaneDraftLeaves Q r x)) ∧ i64TreeDyadicAbsSumAt eBase (buildWgReductionTree sg wg (bf16TwoPlaneDraftLeaves Q r x)) < 2 ^ 60) : let reOf := fun r => bf16TwoPlaneRowErrU32 (eTop r) (T.raw16 r) T.K; let xn := bf16TwoPlaneXNormB32 x T.K; let dsOf := fun r => bf16TwoPlaneDraftRowState sg wg Q r x; let isSurv := fun r => bf16TwoPlaneFunnelRowKeep (reOf r) xn (bf16TwoPlaneFunnelMaxLbOrd T.M reOf xn dsOf) (dsOf r); let logits := fun r => nativeBf16RowOutputExact T r x; let gold := argmaxBf16Rounded T.M logits; isSurv gold = true ∧ (∀ r, r < T.M → bf16SignedOrderKey (logits r) = bf16SignedOrderKey (logits gold) → isSurv r = true) ∧ argmaxOnSurvivorList (bf16TwoPlaneFunnelSurvRows T.M isSurv) logits = some gold := by
+  rcases Nat.exists_eq_succ_of_ne_zero (Nat.ne_of_gt hM) with ⟨m, hm⟩; dsimp only []; let reOf := fun r => bf16TwoPlaneRowErrU32 (eTop r) (T.raw16 r) T.K; let xn := bf16TwoPlaneXNormB32 x T.K; let dsOf := fun r => bf16TwoPlaneDraftRowState sg wg Q r x; let logits := fun r => nativeBf16RowOutputExact T r x; have hGold := argmaxBf16RoundedAux_spec logits m; have hGoldEq : argmaxBf16Rounded T.M logits = argmaxBf16RoundedAux logits m := (by rw [hm]; rfl); let w := argmaxBf16RoundedAux logits m; have hwM : w < T.M := (by dsimp only [w]; have := hGold.1; omega)
+  have hSpanEx : ∀ j, j < T.M → rowHasNonFinW (T.raw16 j) T.K = false → rowHasNonFinW x T.K = false → ∃ eBase : Int, I64TreeLeavesValidAt eBase (buildWgReductionTree sg wg (bf16TwoPlaneDraftLeaves Q j x)) ∧ let ds := bf16TwoPlaneDraftRowState sg wg Q j x; ds.acc.natAbs < i64WindowLimit ∧ (ds.acc ≠ 0 → eBase ≤ ds.exp2) ∧ i64DyadicValAt eBase ds = i64TreeDyadicSumAt eBase (buildWgReductionTree sg wg (bf16TwoPlaneDraftLeaves Q j x)) :=
+    fun j hj hWF hXF => by rcases hSpan j hj hWF hXF with ⟨eB, hV, hA⟩; have hEq := evalStickyI64TreeCore13_eq_full _ (i64TreeLeavesValidAt_window eB _ hV); have hF := evalStickyI64TreeFull_bounded_exact eB _ hV hA; exact ⟨eB, hV, by unfold bf16TwoPlaneDraftRowState; rw [hEq]; exact hF.1.1, by unfold bf16TwoPlaneDraftRowState; rw [hEq]; exact hF.2.1, by unfold bf16TwoPlaneDraftRowState; rw [hEq]; exact hF.2.2.1⟩
+  have hSurvTied : ∀ r, r < T.M → bf16SignedOrderKey (logits w) ≤ bf16SignedOrderKey (logits r) → bf16TwoPlaneFunnelRowKeep (reOf r) xn (bf16TwoPlaneFunnelMaxLbOrd T.M reOf xn dsOf) (dsOf r) = true := fun r hrM hGeW => by
     by_cases hNF : posF32BitsIsNonFin (reOf r) = true ∨ posF32BitsIsNonFin xn = true
-    · unfold d2pFunnelRowKeep; rcases hNF with h | h <;> simp [h]
-    · have hFR : posF32BitsIsNonFin (reOf r) = false := (by cases h : posF32BitsIsNonFin (reOf r) <;> simp_all); have hFX : posF32BitsIsNonFin xn = false := (by cases h : posF32BitsIsNonFin xn <;> simp_all); have hBr0 := (d2p_funnel_row_bounds_of_fields Q T eTop sg wg x r hrM hQK hEt hTVal hXVal (fun c hc => hQTile r c hrM hc) (hSpanEx r hrM)).2 hFR hFX; let ubR := bf16ToOrderedU32 (stickyAccI64ToBf16RneCore13 (addUpStickyI64Core13 (dsOf r) (d2pFunnelErrProd (reOf r) xn)))
-      have hFold : ∀ n ≤ T.M, BitVec.ule ((List.range n).foldl (fun best k => let cur := d2pFunnelRowLbOrd (reOf k) xn (dsOf k); if BitVec.ule best cur then cur else best) 0#32) ubR = true := fun n => by
+    · unfold bf16TwoPlaneFunnelRowKeep; rcases hNF with h | h <;> simp [h]
+    · have hFR : posF32BitsIsNonFin (reOf r) = false := (by cases h : posF32BitsIsNonFin (reOf r) <;> simp_all); have hFX : posF32BitsIsNonFin xn = false := (by cases h : posF32BitsIsNonFin xn <;> simp_all); have hBr0 := (bf16_two_plane_funnel_row_bounds_of_fields Q T eTop sg wg x r hrM hQK hEt hTVal hXVal (fun c hc => hQTile r c hrM hc) (hSpanEx r hrM)).2 hFR hFX; let ubR := bf16ToOrderedU32 (stickyAccI64ToBf16RneCore13 (addUpStickyI64Core13 (dsOf r) (bf16TwoPlaneFunnelErrProd (reOf r) xn)))
+      have hFold : ∀ n ≤ T.M, BitVec.ule ((List.range n).foldl (fun best k => let cur := bf16TwoPlaneFunnelRowLbOrd (reOf k) xn (dsOf k); if BitVec.ule best cur then cur else best) 0#32) ubR = true := fun n => by
         induction n with | zero => intro _; simp [BitVec.ule] | succ k ih =>
-          intro hk; rw [List.range_succ, List.foldl_append, List.foldl_cons, List.foldl_nil]; dsimp only []; have hBk := (d2p_funnel_row_bounds_of_fields Q T eTop sg wg x k (by omega) hQK hEt hTVal hXVal (fun c hc => hQTile k c (by omega) hc) (hSpanEx k (by omega))).1
-          have hCurLeR : BitVec.ule (d2pFunnelRowLbOrd (reOf k) xn (dsOf k)) ubR = true := (by have hK1 := (bf16ToOrderedU32_ule_iff _ _).mpr (Int.le_trans (hGold.2.1 k (by omega)) hGeW); dsimp only [ubR, reOf, xn, dsOf, logits, w] at hBk hK1 hBr0 ⊢; simp only [BitVec.ule, decide_eq_true_eq] at hBk hK1 hBr0 ⊢; omega)
+          intro hk; rw [List.range_succ, List.foldl_append, List.foldl_cons, List.foldl_nil]; dsimp only []; have hBk := (bf16_two_plane_funnel_row_bounds_of_fields Q T eTop sg wg x k (by omega) hQK hEt hTVal hXVal (fun c hc => hQTile k c (by omega) hc) (hSpanEx k (by omega))).1
+          have hCurLeR : BitVec.ule (bf16TwoPlaneFunnelRowLbOrd (reOf k) xn (dsOf k)) ubR = true := (by have hK1 := (bf16ToOrderedU32_ule_iff _ _).mpr (Int.le_trans (hGold.2.1 k (by omega)) hGeW); dsimp only [ubR, reOf, xn, dsOf, logits, w] at hBk hK1 hBr0 ⊢; simp only [BitVec.ule, decide_eq_true_eq] at hBk hK1 hBr0 ⊢; omega)
           split
           · exact hCurLeR
           · exact ih (by omega)
-      unfold d2pFunnelRowKeep; simp only [hFR, hFX, Bool.or_self, Bool.false_eq_true, ↓reduceIte]; exact hFold T.M (Nat.le_refl _)
+      unfold bf16TwoPlaneFunnelRowKeep; simp only [hFR, hFX, Bool.or_self, Bool.false_eq_true, ↓reduceIte]; exact hFold T.M (Nat.le_refl _)
   have hSurvW := hSurvTied w hwM (Int.le_refl _); refine ⟨by rw [hGoldEq]; exact hSurvW, fun r hr hEq => hSurvTied r hr (by rw [hGoldEq] at hEq; dsimp only [w, logits] at hEq ⊢; omega), ?_⟩; rw [hGoldEq, hm, argmaxOnSurvivorList_eq_aux]; rw [hm] at hSurvW; exact argmaxFilteredBf16Aux_eq_unfiltered _ logits m hSurvW
-private theorem funnel_k4096_draft_row (Q : QuantizedBf16Tensor) (x : Nat → Nat) (r sg wg : Nat) (lf : Int × Int) (hQK : Q.K = 4096) (hEqL : ∀ c, c < 4096 → d2pDraftLeaf (Q.tileETop r (c / 64)) (x c) (Q.lanePlanes r c) = lf) (hW4096 : 4096 * lf.1.natAbs < i64WindowLimit) (hE1 : lf.1 ≠ 0 → (-13 : Int) ≤ lf.2) (hB60 : 4096 * lf.1.natAbs * 2 ^ (lf.2 - -13).toNat < 2 ^ 60) : d2pDraftRowState sg wg Q r x = stickyAccI64Canonicalize ⟨4096 * lf.1, lf.2⟩ := by
-  have hW1 : lf.1.natAbs < i64WindowLimit := (by omega); have hLRep : d2pDraftLeaves Q r x = List.replicate 4096 lf := List.eq_replicate_iff.mpr ⟨by simp [d2pDraftLeaves, hQK], fun y hy => by unfold d2pDraftLeaves at hy; rcases List.mem_map.mp hy with ⟨c, hc, rfl⟩; exact hEqL c (by simp [hQK] at hc; exact hc)⟩
-  have hVal : ∀ p ∈ d2pDraftLeaves Q r x, p.1.natAbs < i64WindowLimit ∧ (p.1 ≠ 0 → (-13 : Int) ≤ p.2) := fun p hp => (by rw [hLRep] at hp; rcases List.mem_replicate.mp hp with ⟨_, rfl⟩; exact ⟨hW1, hE1⟩); have hWg := buildWgReductionTree_leaf_props (-13) sg wg (d2pDraftLeaves Q r x) hVal
+private theorem funnel_k4096_draft_row (Q : QuantizedBf16Tensor) (x : Nat → Nat) (r sg wg : Nat) (lf : Int × Int) (hQK : Q.K = 4096) (hEqL : ∀ c, c < 4096 → bf16TwoPlaneDraftLeaf (Q.tileETop r (c / 64)) (x c) (Q.lanePlanes r c) = lf) (hW4096 : 4096 * lf.1.natAbs < i64WindowLimit) (hE1 : lf.1 ≠ 0 → (-13 : Int) ≤ lf.2) (hB60 : 4096 * lf.1.natAbs * 2 ^ (lf.2 - -13).toNat < 2 ^ 60) : bf16TwoPlaneDraftRowState sg wg Q r x = stickyAccI64Canonicalize ⟨4096 * lf.1, lf.2⟩ := by
+  have hW1 : lf.1.natAbs < i64WindowLimit := (by omega); have hLRep : bf16TwoPlaneDraftLeaves Q r x = List.replicate 4096 lf := List.eq_replicate_iff.mpr ⟨by simp [bf16TwoPlaneDraftLeaves, hQK], fun y hy => by unfold bf16TwoPlaneDraftLeaves at hy; rcases List.mem_map.mp hy with ⟨c, hc, rfl⟩; exact hEqL c (by simp [hQK] at hc; exact hc)⟩
+  have hVal : ∀ p ∈ bf16TwoPlaneDraftLeaves Q r x, p.1.natAbs < i64WindowLimit ∧ (p.1 ≠ 0 → (-13 : Int) ≤ p.2) := fun p hp => (by rw [hLRep] at hp; rcases List.mem_replicate.mp hp with ⟨_, rfl⟩; exact ⟨hW1, hE1⟩); have hWg := buildWgReductionTree_leaf_props (-13) sg wg (bf16TwoPlaneDraftLeaves Q r x) hVal
   have hFC : ∀ {α : Type} (f : α → Nat) (a : α) (n : Nat), (List.replicate n a).foldl (fun acc y => acc + f y) 0 = n * f a := fun f a n => (by have hSh : ∀ m init, (List.replicate m a).foldl (fun acc y => acc + f y) init = init + m * f a := fun m => (by induction m with | zero => intro _; simp | succ k ih => intro _; rw [List.replicate_succ, List.foldl_cons, ih, Nat.add_mul, Nat.one_mul]; omega); simpa using hSh n 0)
   have hFCI : ∀ {α : Type} (f : α → Int) (a : α) (n : Nat), (List.replicate n a).foldl (fun acc y => acc + f y) 0 = (n : Int) * f a := fun f a n => (by have hSh : ∀ m (init : Int), (List.replicate m a).foldl (fun acc y => acc + f y) init = init + (m : Int) * f a := fun m => (by induction m with | zero => intro _; simp | succ k ih => intro _; rw [List.replicate_succ, List.foldl_cons, ih, Int.natCast_add, Int.natCast_one, Int.add_mul, Int.one_mul]; omega); simpa using hSh n 0)
-  have hAbsLt : i64TreeDyadicAbsSumAt (-13) (buildWgReductionTree sg wg (d2pDraftLeaves Q r x)) < 2 ^ 60 := by
+  have hAbsLt : i64TreeDyadicAbsSumAt (-13) (buildWgReductionTree sg wg (bf16TwoPlaneDraftLeaves Q r x)) < 2 ^ 60 := by
     rw [hWg.2.2, hLRep, hFC]; by_cases h0 : lf.1 = 0
     · simp [h0]
     · simp only [beq_false_of_ne h0, Bool.false_eq_true, ↓reduceIte]; simpa [Nat.mul_assoc] using hB60
-  have hFull := evalStickyI64TreeFull_bounded_exact (-13) _ hWg.1 hAbsLt; have hEqC : d2pDraftRowState sg wg Q r x = evalStickyI64TreeFull (buildWgReductionTree sg wg (d2pDraftLeaves Q r x)) := evalStickyI64TreeCore13_eq_full _ (i64TreeLeavesValidAt_window (-13) _ hWg.1); have hCan2 := stickyAccI64Canonicalize_spec ⟨4096 * lf.1, lf.2⟩ (by rw [Int.natAbs_mul]; simpa using hW4096); dsimp only [] at hCan2
-  have hSumEq : i64DyadicValAt (-13) (d2pDraftRowState sg wg Q r x) = i64DyadicValAt (-13) (stickyAccI64Canonicalize ⟨4096 * lf.1, lf.2⟩) := by
+  have hFull := evalStickyI64TreeFull_bounded_exact (-13) _ hWg.1 hAbsLt; have hEqC : bf16TwoPlaneDraftRowState sg wg Q r x = evalStickyI64TreeFull (buildWgReductionTree sg wg (bf16TwoPlaneDraftLeaves Q r x)) := evalStickyI64TreeCore13_eq_full _ (i64TreeLeavesValidAt_window (-13) _ hWg.1); have hCan2 := stickyAccI64Canonicalize_spec ⟨4096 * lf.1, lf.2⟩ (by rw [Int.natAbs_mul]; simpa using hW4096); dsimp only [] at hCan2
+  have hSumEq : i64DyadicValAt (-13) (bf16TwoPlaneDraftRowState sg wg Q r x) = i64DyadicValAt (-13) (stickyAccI64Canonicalize ⟨4096 * lf.1, lf.2⟩) := by
     rw [hEqC, hFull.2.2.1, hWg.2.1, hLRep, hFCI]; by_cases h0 : lf.1 = 0
     · have hCan0 : (stickyAccI64Canonicalize ⟨4096 * lf.1, lf.2⟩).acc = 0 := hCan2.2.1.mp (by simp [h0]); unfold i64DyadicValAt; rw [hCan0]; simp [h0]
     · have hNz : (4096 : Int) * lf.1 ≠ 0 := (by omega); have hCanNz : (stickyAccI64Canonicalize ⟨4096 * lf.1, lf.2⟩).acc ≠ 0 := fun h => hNz (hCan2.2.1.mpr h); unfold i64DyadicValAt; simp only [beq_false_of_ne h0, beq_false_of_ne hCanNz, Bool.false_eq_true, ↓reduceIte]; have hMul2 := hCan2.2.2 hNz; generalize stickyAccI64Canonicalize ⟨4096 * lf.1, lf.2⟩ = cSt at hMul2 ⊢; change (4096 : Int) * (lf.1 * ((2 ^ (lf.2 - -13).toNat : Nat) : Int)) = cSt.acc * ((2 ^ (cSt.exp2 - -13).toNat : Nat) : Int); rw [← Int.mul_assoc, ← hMul2.2, Int.mul_assoc, ← Int.natCast_mul, ← Nat.pow_add, show (cSt.exp2 - lf.2).toNat + (lf.2 - -13).toNat = (cSt.exp2 - -13).toNat by have := hMul2.1; have := hE1 h0; omega]
   exact stickyAccI64Canonical_unique_at_base (-13) _ _ (by rw [hEqC]; exact hFull.1) hCan2.1 (by rw [hEqC]; exact hFull.2.1) (fun hn => by have := (hCan2.2.2 (fun h => hn (hCan2.2.1.mp h))).1; have := hE1 (by intro h0; apply hn; exact hCan2.2.1.mp (by simp [h0])); omega) hSumEq
-private theorem funnel_k4096_pruning_of_fields (Q : QuantizedBf16Tensor) (sg wg : Nat) (hQK : Q.K = 4096) (hTile0 : ∀ c, c < 4096 → Q.tileETop 0 (c / 64) = 127 ∧ Q.lanePlanes 0 c = let ln := encodeD2pBf16 d2pCanonicalPm 127 16256; ⟨ln.sde4, ln.mHi, ln.mLo⟩) (hTile1 : ∀ c, c < 4096 → Q.tileETop 1 (c / 64) = 127 ∧ Q.lanePlanes 1 c = let ln := encodeD2pBf16 d2pCanonicalPm 127 49025; ⟨ln.sde4, ln.mHi, ln.mLo⟩) : let reOf := fun r => d2pRowErrU32 (fun _ => 127) (fun _ => if r == 0 then 16256 else 49025) 4096; let xn := d2pXNormB32 (fun _ => 16256) 4096; let dsOf := fun r => d2pDraftRowState sg wg Q r (fun _ => 16256); let isSurv := fun r => d2pFunnelRowKeep (reOf r) xn (d2pFunnelMaxLbOrd 2 reOf xn dsOf) (dsOf r); reOf 1 ≠ 0#32 ∧ isSurv 0 = true ∧ isSurv 1 = false ∧ d2pFunnelSurvRows 2 isSurv = [0] := by
+private theorem funnel_k4096_pruning_of_fields (Q : QuantizedBf16Tensor) (sg wg : Nat) (hQK : Q.K = 4096) (hTile0 : ∀ c, c < 4096 → Q.tileETop 0 (c / 64) = 127 ∧ Q.lanePlanes 0 c = let ln := encodeBf16TwoPlane bf16TwoPlaneCanonicalPm 127 16256; ⟨ln.sde4, ln.mHi, ln.mLo⟩) (hTile1 : ∀ c, c < 4096 → Q.tileETop 1 (c / 64) = 127 ∧ Q.lanePlanes 1 c = let ln := encodeBf16TwoPlane bf16TwoPlaneCanonicalPm 127 49025; ⟨ln.sde4, ln.mHi, ln.mLo⟩) : let reOf := fun r => bf16TwoPlaneRowErrU32 (fun _ => 127) (fun _ => if r == 0 then 16256 else 49025) 4096; let xn := bf16TwoPlaneXNormB32 (fun _ => 16256) 4096; let dsOf := fun r => bf16TwoPlaneDraftRowState sg wg Q r (fun _ => 16256); let isSurv := fun r => bf16TwoPlaneFunnelRowKeep (reOf r) xn (bf16TwoPlaneFunnelMaxLbOrd 2 reOf xn dsOf) (dsOf r); reOf 1 ≠ 0#32 ∧ isSurv 0 = true ∧ isSurv 1 = false ∧ bf16TwoPlaneFunnelSurvRows 2 isSurv = [0] := by
   have hRepAdd : ∀ {α : Type} (c : α) (n : Nat), List.replicate n c ++ [c] = List.replicate (n + 1) c := fun c n => (by induction n with | zero => rfl | succ j ih => rw [List.replicate_succ, List.cons_append, ih, ← List.replicate_succ])
   have hMR : ∀ {α : Type} (c : α) (n : Nat), (List.range n).map (fun _ => c) = List.replicate n c := fun c n => (by induction n with | zero => rfl | succ k ih => rw [List.range_succ, List.map_append, List.map_singleton, ih, hRepAdd])
   have hRNF : ∀ (u : Nat), (u / 128) % 256 < 255 → ∀ n : Nat, rowHasNonFinW (fun _ => u) n = false := fun u hu n => (by induction n with | zero => rfl | succ k ih => unfold rowHasNonFinW; rw [ih, decide_eq_false (by omega)]; rfl)
-  let sq0 : StickyAccI64State := let lf := d2pRowResSqLeaf 127 16256; ⟨lf.1, lf.2⟩; let sq1 : StickyAccI64State := let lf := d2pRowResSqLeaf 127 49025; ⟨lf.1, lf.2⟩; let sqX : StickyAccI64State := let xp := bf16ToDyadicPair 16256; ⟨xp.1 * xp.1, 2 * xp.2⟩
-  have hRe0 : d2pRowErrU32 (fun _ => 127) (fun _ => if (0 : Nat) == 0 then 16256 else 49025) 4096 = ceilStickyI64ToPosF32Bits (isqrtCeilStickyI64Core13 (stickyAccI64CanonicalizeCore13 (iterDoubleAddUp 12 sq0))) := (by unfold d2pRowErrU32; simp only [beq_self_eq_true, ↓reduceIte, hRNF 16256 (by decide) 4096, Bool.false_eq_true]; rw [hMR sq0 4096, show (4096 : Nat) = 2 ^ 12 by decide, reduceAddUpCore13_replicate_pow2 12 (2 ^ 12) sq0 (by decide)])
-  have hRe1 : d2pRowErrU32 (fun _ => 127) (fun _ => if (1 : Nat) == 0 then 16256 else 49025) 4096 = ceilStickyI64ToPosF32Bits (isqrtCeilStickyI64Core13 (stickyAccI64CanonicalizeCore13 (iterDoubleAddUp 12 sq1))) := (by unfold d2pRowErrU32; simp only [show ((1 : Nat) == 0) = false by decide, Bool.false_eq_true, ↓reduceIte, hRNF 49025 (by decide) 4096]; rw [hMR sq1 4096, show (4096 : Nat) = 2 ^ 12 by decide, reduceAddUpCore13_replicate_pow2 12 (2 ^ 12) sq1 (by decide)])
-  have hXn : d2pXNormB32 (fun _ => 16256) 4096 = ceilStickyI64ToPosF32Bits (isqrtCeilStickyI64Core13 (stickyAccI64CanonicalizeCore13 (iterDoubleAddUp 12 sqX))) := (by unfold d2pXNormB32; simp only [hRNF 16256 (by decide) 4096, Bool.false_eq_true, ↓reduceIte]; rw [hMR sqX 4096, show (4096 : Nat) = 2 ^ 12 by decide, reduceAddUpCore13_replicate_pow2 12 (2 ^ 12) sqX (by decide)])
-  let ln0 := encodeD2pBf16 d2pCanonicalPm 127 16256; let lf0 := d2pDraftLeaf 127 16256 ⟨ln0.sde4, ln0.mHi, ln0.mLo⟩; let ln1 := encodeD2pBf16 d2pCanonicalPm 127 49025; let lf1 := d2pDraftLeaf 127 16256 ⟨ln1.sde4, ln1.mHi, ln1.mLo⟩
-  have hDs0 : d2pDraftRowState sg wg Q 0 (fun _ => 16256) = stickyAccI64Canonicalize ⟨4096 * lf0.1, lf0.2⟩ := funnel_k4096_draft_row Q (fun _ => 16256) 0 sg wg lf0 hQK (fun c hc => by rw [(hTile0 c hc).1, (hTile0 c hc).2]) (by decide) (by decide) (by decide)
-  have hDs1 : d2pDraftRowState sg wg Q 1 (fun _ => 16256) = stickyAccI64Canonicalize ⟨4096 * lf1.1, lf1.2⟩ := funnel_k4096_draft_row Q (fun _ => 16256) 1 sg wg lf1 hQK (fun c hc => by rw [(hTile1 c hc).1, (hTile1 c hc).2]) (by decide) (by decide) (by decide)
-  dsimp only []; unfold d2pFunnelSurvRows d2pFunnelRowKeep d2pFunnelMaxLbOrd; simp only [show List.range 2 = [0, 1] by decide, List.foldl_cons, List.foldl_nil, List.filter_cons, List.filter_nil, hRe0, hRe1, hXn, hDs0, hDs1]; decide
+  let sq0 : StickyAccI64State := let lf := bf16TwoPlaneRowResSqLeaf 127 16256; ⟨lf.1, lf.2⟩; let sq1 : StickyAccI64State := let lf := bf16TwoPlaneRowResSqLeaf 127 49025; ⟨lf.1, lf.2⟩; let sqX : StickyAccI64State := let xp := bf16ToDyadicPair 16256; ⟨xp.1 * xp.1, 2 * xp.2⟩
+  have hRe0 : bf16TwoPlaneRowErrU32 (fun _ => 127) (fun _ => if (0 : Nat) == 0 then 16256 else 49025) 4096 = ceilStickyI64ToPosF32Bits (isqrtCeilStickyI64Core13 (stickyAccI64CanonicalizeCore13 (iterDoubleAddUp 12 sq0))) := (by unfold bf16TwoPlaneRowErrU32; simp only [beq_self_eq_true, ↓reduceIte, hRNF 16256 (by decide) 4096, Bool.false_eq_true]; rw [hMR sq0 4096, show (4096 : Nat) = 2 ^ 12 by decide, reduceAddUpCore13_replicate_pow2 12 (2 ^ 12) sq0 (by decide)])
+  have hRe1 : bf16TwoPlaneRowErrU32 (fun _ => 127) (fun _ => if (1 : Nat) == 0 then 16256 else 49025) 4096 = ceilStickyI64ToPosF32Bits (isqrtCeilStickyI64Core13 (stickyAccI64CanonicalizeCore13 (iterDoubleAddUp 12 sq1))) := (by unfold bf16TwoPlaneRowErrU32; simp only [show ((1 : Nat) == 0) = false by decide, Bool.false_eq_true, ↓reduceIte, hRNF 49025 (by decide) 4096]; rw [hMR sq1 4096, show (4096 : Nat) = 2 ^ 12 by decide, reduceAddUpCore13_replicate_pow2 12 (2 ^ 12) sq1 (by decide)])
+  have hXn : bf16TwoPlaneXNormB32 (fun _ => 16256) 4096 = ceilStickyI64ToPosF32Bits (isqrtCeilStickyI64Core13 (stickyAccI64CanonicalizeCore13 (iterDoubleAddUp 12 sqX))) := (by unfold bf16TwoPlaneXNormB32; simp only [hRNF 16256 (by decide) 4096, Bool.false_eq_true, ↓reduceIte]; rw [hMR sqX 4096, show (4096 : Nat) = 2 ^ 12 by decide, reduceAddUpCore13_replicate_pow2 12 (2 ^ 12) sqX (by decide)])
+  let ln0 := encodeBf16TwoPlane bf16TwoPlaneCanonicalPm 127 16256; let lf0 := bf16TwoPlaneDraftLeaf 127 16256 ⟨ln0.sde4, ln0.mHi, ln0.mLo⟩; let ln1 := encodeBf16TwoPlane bf16TwoPlaneCanonicalPm 127 49025; let lf1 := bf16TwoPlaneDraftLeaf 127 16256 ⟨ln1.sde4, ln1.mHi, ln1.mLo⟩
+  have hDs0 : bf16TwoPlaneDraftRowState sg wg Q 0 (fun _ => 16256) = stickyAccI64Canonicalize ⟨4096 * lf0.1, lf0.2⟩ := funnel_k4096_draft_row Q (fun _ => 16256) 0 sg wg lf0 hQK (fun c hc => by rw [(hTile0 c hc).1, (hTile0 c hc).2]) (by decide) (by decide) (by decide)
+  have hDs1 : bf16TwoPlaneDraftRowState sg wg Q 1 (fun _ => 16256) = stickyAccI64Canonicalize ⟨4096 * lf1.1, lf1.2⟩ := funnel_k4096_draft_row Q (fun _ => 16256) 1 sg wg lf1 hQK (fun c hc => by rw [(hTile1 c hc).1, (hTile1 c hc).2]) (by decide) (by decide) (by decide)
+  dsimp only []; unfold bf16TwoPlaneFunnelSurvRows bf16TwoPlaneFunnelRowKeep bf16TwoPlaneFunnelMaxLbOrd; simp only [show List.range 2 = [0, 1] by decide, List.foldl_cons, List.foldl_nil, List.filter_cons, List.filter_nil, hRe0, hRe1, hXn, hDs0, hDs1]; decide
 private theorem funnel_k4096_pruning_witness :
     let T : Bf16InputTensor := { kind := .outputLmHead, M := 2, K := 4096, raw16 := fun r _ => if r == 0 then 16256 else 49025 }; let eTop : Nat → Nat → Nat := fun _ _ => 127; let x : Nat → Nat := fun _ => 16256; let Q := quantizeBf16Tensor false eTop T
-    ∀ sg wg : Nat, let reOf := fun r => d2pRowErrU32 (eTop r) (T.raw16 r) 4096; let xn := d2pXNormB32 x 4096; let dsOf := fun r => d2pDraftRowState sg wg Q r x; let isSurv := fun r => d2pFunnelRowKeep (reOf r) xn (d2pFunnelMaxLbOrd 2 reOf xn dsOf) (dsOf r)
-      reOf 1 ≠ 0#32 ∧ isSurv 0 = true ∧ isSurv 1 = false ∧ d2pFunnelSurvRows 2 isSurv = [0] := fun sg wg => by
+    ∀ sg wg : Nat, let reOf := fun r => bf16TwoPlaneRowErrU32 (eTop r) (T.raw16 r) 4096; let xn := bf16TwoPlaneXNormB32 x 4096; let dsOf := fun r => bf16TwoPlaneDraftRowState sg wg Q r x; let isSurv := fun r => bf16TwoPlaneFunnelRowKeep (reOf r) xn (bf16TwoPlaneFunnelMaxLbOrd 2 reOf xn dsOf) (dsOf r)
+      reOf 1 ≠ 0#32 ∧ isSurv 0 = true ∧ isSurv 1 = false ∧ bf16TwoPlaneFunnelSurvRows 2 isSurv = [0] := fun sg wg => by
   let T : Bf16InputTensor := { kind := .outputLmHead, M := 2, K := 4096, raw16 := fun r _ => if r == 0 then 16256 else 49025 }; have hTV : T.valid := fun r c _ _ => (by dsimp [T]; split <;> decide)
   exact funnel_k4096_pruning_of_fields (quantizeBf16Tensor false (fun _ _ => 127) T) sg wg rfl
     (fun c hc => by have hQ := quantizeBf16Tensor_tile_lookup false (fun _ _ => 127) T 0 c (fun _ _ => by decide) hTV; have hP : paddedTensorRaw16 T 0 c = 16256 := (by unfold paddedTensorRaw16; simp [T, hc]); rw [hP] at hQ; exact hQ)
     (fun c hc => by have hQ := quantizeBf16Tensor_tile_lookup false (fun _ _ => 127) T 1 c (fun _ _ => by decide) hTV; have hP : paddedTensorRaw16 T 1 c = 49025 := (by unfold paddedTensorRaw16; simp [T, hc]); rw [hP] at hQ; exact hQ)
 theorem standalone_l2_cauchy_schwarz_exact_funnel_zero_false_neg_and_pruning_exact :
-    (∀ tt M K totalEsc, tt ≠ .outputLmHead → tt ≠ .tiedEmbedLmHead → d2pFunnelTensorDiskBytes tt M K totalEsc = d2pTensorDiskBytes M K totalEsc) ∧
-    (∀ tt mB kB totalEsc, (tt = .outputLmHead ∨ tt = .tiedEmbedLmHead) → 11 ≤ mB → 2 ≤ kB → 256 * totalEsc ≤ (16 * mB) * (64 * kB) → d2pFunnelTensorDiskBytes tt (16 * mB) (64 * kB) totalEsc * 100 < 76 * (16 * mB * (64 * kB) * 2)) ∧
-    (∀ (rowErr xNorm maxLbOrd : BitVec 32) (ds : StickyAccI64State), posF32BitsIsNonFin rowErr = true ∨ posF32BitsIsNonFin xNorm = true → d2pFunnelRowLbOrd rowErr xNorm ds = 0#32 ∧ d2pFunnelRowKeep rowErr xNorm maxLbOrd ds = true) ∧
+    (∀ tt M K totalEsc, tt ≠ .outputLmHead → tt ≠ .tiedEmbedLmHead → bf16TwoPlaneFunnelTensorDiskBytes tt M K totalEsc = bf16TwoPlaneTensorDiskBytes M K totalEsc) ∧
+    (∀ tt mB kB totalEsc, (tt = .outputLmHead ∨ tt = .tiedEmbedLmHead) → 11 ≤ mB → 2 ≤ kB → 256 * totalEsc ≤ (16 * mB) * (64 * kB) → bf16TwoPlaneFunnelTensorDiskBytes tt (16 * mB) (64 * kB) totalEsc * 100 < 76 * (16 * mB * (64 * kB) * 2)) ∧
+    (∀ (rowErr xNorm maxLbOrd : BitVec 32) (ds : StickyAccI64State), posF32BitsIsNonFin rowErr = true ∨ posF32BitsIsNonFin xNorm = true → bf16TwoPlaneFunnelRowLbOrd rowErr xNorm ds = 0#32 ∧ bf16TwoPlaneFunnelRowKeep rowErr xNorm maxLbOrd ds = true) ∧
     (∀ (eTop : Nat → Nat → Nat) (T : Bf16InputTensor) (sg wg : Nat) (x : Nat → Nat),
       0 < T.M → (∀ row b, eTop row b ≤ 254) → T.valid → (∀ c, c < T.K → x c < 65536) → let Q := quantizeBf16Tensor false eTop T
-      (∀ r, r < T.M → rowHasNonFinW (T.raw16 r) T.K = false → rowHasNonFinW x T.K = false → ∃ eBase : Int, I64TreeLeavesValidAt eBase (buildWgReductionTree sg wg (d2pDraftLeaves Q r x)) ∧ i64TreeDyadicAbsSumAt eBase (buildWgReductionTree sg wg (d2pDraftLeaves Q r x)) < 2 ^ 60) →
-      let reOf := fun r => d2pRowErrU32 (eTop r) (T.raw16 r) T.K; let xn := d2pXNormB32 x T.K; let dsOf := fun r => d2pDraftRowState sg wg Q r x; let isSurv := fun r => d2pFunnelRowKeep (reOf r) xn (d2pFunnelMaxLbOrd T.M reOf xn dsOf) (dsOf r); let logits := fun r => nativeBf16RowOutputExact T r x; let gold := argmaxBf16Rounded T.M logits
-      isSurv gold = true ∧ (∀ r, r < T.M → bf16SignedOrderKey (logits r) = bf16SignedOrderKey (logits gold) → isSurv r = true) ∧ argmaxOnSurvivorList (d2pFunnelSurvRows T.M isSurv) logits = some gold) ∧
+      (∀ r, r < T.M → rowHasNonFinW (T.raw16 r) T.K = false → rowHasNonFinW x T.K = false → ∃ eBase : Int, I64TreeLeavesValidAt eBase (buildWgReductionTree sg wg (bf16TwoPlaneDraftLeaves Q r x)) ∧ i64TreeDyadicAbsSumAt eBase (buildWgReductionTree sg wg (bf16TwoPlaneDraftLeaves Q r x)) < 2 ^ 60) →
+      let reOf := fun r => bf16TwoPlaneRowErrU32 (eTop r) (T.raw16 r) T.K; let xn := bf16TwoPlaneXNormB32 x T.K; let dsOf := fun r => bf16TwoPlaneDraftRowState sg wg Q r x; let isSurv := fun r => bf16TwoPlaneFunnelRowKeep (reOf r) xn (bf16TwoPlaneFunnelMaxLbOrd T.M reOf xn dsOf) (dsOf r); let logits := fun r => nativeBf16RowOutputExact T r x; let gold := argmaxBf16Rounded T.M logits
+      isSurv gold = true ∧ (∀ r, r < T.M → bf16SignedOrderKey (logits r) = bf16SignedOrderKey (logits gold) → isSurv r = true) ∧ argmaxOnSurvivorList (bf16TwoPlaneFunnelSurvRows T.M isSurv) logits = some gold) ∧
     (let T : Bf16InputTensor := { kind := .outputLmHead, M := 2, K := 4096, raw16 := fun r _ => if r == 0 then 16256 else 49025 }; let eTop : Nat → Nat → Nat := fun _ _ => 127; let x : Nat → Nat := fun _ => 16256; let Q := quantizeBf16Tensor false eTop T
-     ∀ sg wg : Nat, let reOf := fun r => d2pRowErrU32 (eTop r) (T.raw16 r) 4096; let xn := d2pXNormB32 x 4096; let dsOf := fun r => d2pDraftRowState sg wg Q r x; let isSurv := fun r => d2pFunnelRowKeep (reOf r) xn (d2pFunnelMaxLbOrd 2 reOf xn dsOf) (dsOf r)
-       reOf 1 ≠ 0#32 ∧ isSurv 0 = true ∧ isSurv 1 = false ∧ d2pFunnelSurvRows 2 isSurv = [0]) :=
-  ⟨d2p_funnel_disk_shrink_strict_gt_24pct.1, d2p_funnel_disk_shrink_strict_gt_24pct.2.2, fun _ _ _ _ hNF => by unfold d2pFunnelRowLbOrd d2pFunnelRowKeep; rcases hNF with h | h <;> simp [h],
-    fun eTop T sg wg x hM hEt hTV hXV hSpan => d2p_funnel_zero_fn_of_fields (quantizeBf16Tensor false eTop T) T eTop sg wg x hM rfl hEt hTV hXV (fun r c _ _ => quantizeBf16Tensor_tile_lookup false eTop T r c hEt hTV) hSpan, funnel_k4096_pruning_witness⟩
+     ∀ sg wg : Nat, let reOf := fun r => bf16TwoPlaneRowErrU32 (eTop r) (T.raw16 r) 4096; let xn := bf16TwoPlaneXNormB32 x 4096; let dsOf := fun r => bf16TwoPlaneDraftRowState sg wg Q r x; let isSurv := fun r => bf16TwoPlaneFunnelRowKeep (reOf r) xn (bf16TwoPlaneFunnelMaxLbOrd 2 reOf xn dsOf) (dsOf r)
+       reOf 1 ≠ 0#32 ∧ isSurv 0 = true ∧ isSurv 1 = false ∧ bf16TwoPlaneFunnelSurvRows 2 isSurv = [0]) :=
+  ⟨bf16_two_plane_funnel_disk_shrink_strict_gt_24pct.1, bf16_two_plane_funnel_disk_shrink_strict_gt_24pct.2.2, fun _ _ _ _ hNF => by unfold bf16TwoPlaneFunnelRowLbOrd bf16TwoPlaneFunnelRowKeep; rcases hNF with h | h <;> simp [h],
+    fun eTop T sg wg x hM hEt hTV hXV hSpan => bf16_two_plane_funnel_zero_fn_of_fields (quantizeBf16Tensor false eTop T) T eTop sg wg x hM rfl hEt hTV hXV (fun r c _ _ => quantizeBf16Tensor_tile_lookup false eTop T r c hEt hTV) hSpan, funnel_k4096_pruning_witness⟩
 
 
 /-- Multi-layer `L`-layer transformer trunk forward pass (unmodified `.safetensors` `BF16` vs
@@ -10649,26 +10649,26 @@ def forwardLayersNative (layers : List Bf16InputTensor)
 
 
 /-- Self-speculative burst verifier & full-horizon `T` multi-cycle rollout. -/
-def d2pVerifyBurst (draftTokens : List Nat) (exactNext : List Nat → Nat) (ctx : List Nat) : List Nat :=
+def bf16TwoPlaneVerifyBurst (draftTokens : List Nat) (exactNext : List Nat → Nat) (ctx : List Nat) : List Nat :=
   match draftTokens with
   | [] => [exactNext ctx]
   | d :: rest =>
     let gold := exactNext ctx
-    if d == gold then gold :: d2pVerifyBurst rest exactNext (ctx ++ [gold]) else [gold]
+    if d == gold then gold :: bf16TwoPlaneVerifyBurst rest exactNext (ctx ++ [gold]) else [gold]
 
 def exactGreedyRollout (exactNext : List Nat → Nat) : Nat → List Nat → List Nat
   | 0, _ => []
   | n + 1, ctx => let tok := exactNext ctx; tok :: exactGreedyRollout exactNext n (ctx ++ [tok])
 
-theorem d2pVerifyBurst_eq_exactGreedyRollout (draftTokens : List Nat)
+theorem bf16TwoPlaneVerifyBurst_eq_exactGreedyRollout (draftTokens : List Nat)
     (exactNext : List Nat → Nat) (ctx : List Nat) :
-    let emitted := d2pVerifyBurst draftTokens exactNext ctx
+    let emitted := bf16TwoPlaneVerifyBurst draftTokens exactNext ctx
     1 ≤ emitted.length ∧ emitted.length ≤ draftTokens.length + 1 ∧
     emitted = exactGreedyRollout exactNext emitted.length ctx := by
   induction draftTokens generalizing ctx with
-  | nil => simp [d2pVerifyBurst, exactGreedyRollout]
+  | nil => simp [bf16TwoPlaneVerifyBurst, exactGreedyRollout]
   | cons d rest ih =>
-    dsimp only [d2pVerifyBurst]
+    dsimp only [bf16TwoPlaneVerifyBurst]
     by_cases hEq : (d == exactNext ctx) = true
     · simp only [hEq, ↓reduceIte]
       have hSub := ih (ctx ++ [exactNext ctx]); dsimp only [] at hSub
@@ -10678,20 +10678,20 @@ theorem d2pVerifyBurst_eq_exactGreedyRollout (draftTokens : List Nat)
     · have hF : (d == exactNext ctx) = false := by cases h : (d == exactNext ctx) <;> simp_all
       simp only [hF, Bool.false_eq_true, ↓reduceIte]; simp [exactGreedyRollout]
 
-def d2pSpeculativeRollout (draftFn : List Nat → List Nat) (exactNext : List Nat → Nat) :
+def bf16TwoPlaneSpeculativeRollout (draftFn : List Nat → List Nat) (exactNext : List Nat → Nat) :
     Nat → List Nat → List Nat
   | 0, _ => []
   | T + 1, ctx =>
-    let emitted := d2pVerifyBurst (draftFn ctx) exactNext ctx
+    let emitted := bf16TwoPlaneVerifyBurst (draftFn ctx) exactNext ctx
     if emitted.length ≥ T + 1 then emitted.take (T + 1)
-    else emitted ++ d2pSpeculativeRollout draftFn exactNext (T + 1 - emitted.length) (ctx ++ emitted)
+    else emitted ++ bf16TwoPlaneSpeculativeRollout draftFn exactNext (T + 1 - emitted.length) (ctx ++ emitted)
 termination_by T _ => T
 decreasing_by
-  have hPos := (d2pVerifyBurst_eq_exactGreedyRollout (draftFn ctx) exactNext ctx).1; omega
+  have hPos := (bf16TwoPlaneVerifyBurst_eq_exactGreedyRollout (draftFn ctx) exactNext ctx).1; omega
 
-theorem d2pSpeculativeRollout_eq_exactGreedyRollout (draftFn : List Nat → List Nat)
+theorem bf16TwoPlaneSpeculativeRollout_eq_exactGreedyRollout (draftFn : List Nat → List Nat)
     (exactNext : List Nat → Nat) (T : Nat) (ctx : List Nat) :
-    d2pSpeculativeRollout draftFn exactNext T ctx = exactGreedyRollout exactNext T ctx := by
+    bf16TwoPlaneSpeculativeRollout draftFn exactNext T ctx = exactGreedyRollout exactNext T ctx := by
   have hAdd : ∀ a b c, exactGreedyRollout exactNext (a + b) c =
       exactGreedyRollout exactNext a c ++ exactGreedyRollout exactNext b (c ++ exactGreedyRollout exactNext a c) := by
     intro a; induction a with
@@ -10710,17 +10710,17 @@ theorem d2pSpeculativeRollout_eq_exactGreedyRollout (draftFn : List Nat → List
   induction T using Nat.strongRecOn generalizing ctx with
   | ind n ih =>
     cases n with
-    | zero => simp [d2pSpeculativeRollout, exactGreedyRollout]
+    | zero => simp [bf16TwoPlaneSpeculativeRollout, exactGreedyRollout]
     | succ k =>
-      unfold d2pSpeculativeRollout; dsimp only []
-      have hB := d2pVerifyBurst_eq_exactGreedyRollout (draftFn ctx) exactNext ctx; dsimp only [] at hB
-      by_cases hGe : (d2pVerifyBurst (draftFn ctx) exactNext ctx).length ≥ k + 1
+      unfold bf16TwoPlaneSpeculativeRollout; dsimp only []
+      have hB := bf16TwoPlaneVerifyBurst_eq_exactGreedyRollout (draftFn ctx) exactNext ctx; dsimp only [] at hB
+      by_cases hGe : (bf16TwoPlaneVerifyBurst (draftFn ctx) exactNext ctx).length ≥ k + 1
       · simp only [hGe, ↓reduceIte]; rw [hB.2.2]; exact hTake (k + 1) _ ctx hGe
       · simp only [hGe, ↓reduceIte]
-        have hLt : k + 1 - (d2pVerifyBurst (draftFn ctx) exactNext ctx).length < k + 1 := by have := hB.1; omega
-        rw [ih _ hLt (ctx ++ d2pVerifyBurst (draftFn ctx) exactNext ctx)]
-        have hS := hAdd (d2pVerifyBurst (draftFn ctx) exactNext ctx).length (k + 1 - (d2pVerifyBurst (draftFn ctx) exactNext ctx).length) ctx
-        rw [show (d2pVerifyBurst (draftFn ctx) exactNext ctx).length + (k + 1 - (d2pVerifyBurst (draftFn ctx) exactNext ctx).length) = k + 1 by omega] at hS
+        have hLt : k + 1 - (bf16TwoPlaneVerifyBurst (draftFn ctx) exactNext ctx).length < k + 1 := by have := hB.1; omega
+        rw [ih _ hLt (ctx ++ bf16TwoPlaneVerifyBurst (draftFn ctx) exactNext ctx)]
+        have hS := hAdd (bf16TwoPlaneVerifyBurst (draftFn ctx) exactNext ctx).length (k + 1 - (bf16TwoPlaneVerifyBurst (draftFn ctx) exactNext ctx).length) ctx
+        rw [show (bf16TwoPlaneVerifyBurst (draftFn ctx) exactNext ctx).length + (k + 1 - (bf16TwoPlaneVerifyBurst (draftFn ctx) exactNext ctx).length) = k + 1 by omega] at hS
         rw [hS, ← hB.2.2]
 
 /-! ### 6B. Universal Arbitrary `BF16` Workload Program (`Diffusion`, `MoE`, `Text Gen`, `Conv-ND`, `SSM`, Anything!) -/
@@ -11184,25 +11184,25 @@ def execWorkloadNativeBf16Rounded (ckpt : Bf16Checkpoint) : List Bf16ComputeOp �
   | op :: rest, x => execWorkloadNativeBf16Rounded ckpt rest (execOpNativeBf16Rounded ckpt op x)
 
 /-- Offline-stored `4 B/row` `L2` residual ceiling (`row_err_u[r]`, `0` oracle access to `T`) + dirty-aware
-    Pass-1/Pass-2 `ExactFunnel` (`funnel_d2p_pass1_draft.comp` + `funnel_d2p_pass2a_max_lb.comp` +
-    `funnel_d2p_pass2b_filter_indirect.comp` + `vkCmdDispatchIndirect`
+    Pass-1/Pass-2 `ExactFunnel` (`funnel_bf16_two_plane_pass1_draft.comp` + `funnel_bf16_two_plane_pass2a_max_lb.comp` +
+    `funnel_bf16_two_plane_pass2b_filter_indirect.comp` + `vkCmdDispatchIndirect`
     `0`-D2H indirect survivor dispatch, unconditionally exact even on `> 60`-octave draft cancellation!). -/
-def d2pPrecomputedRowErrU32 (Q : QuantizedBf16Tensor) (r : Nat) : BitVec 32 := d2pRowErrU32 (Q.tileETop r) ((dequantizeBf16Tensor Q).raw16 r) Q.K
-def d2pDraftRowRecord (p : VulkanProfile) (Q : QuantizedBf16Tensor) (r : Nat) (x : Nat → Nat) : Stage2DirtyRecord := evalTreeTrackDirtyByStorage p.storage (buildWgReductionTree p.sg.toNat p.wg.toNat (d2pDraftLeaves Q r x)) ⟨0, by decide⟩
-def d2pFunnelRowLbOrdDirty (rowErrU32 xNormB32 : BitVec 32) (rec : Stage2DirtyRecord) : BitVec 32 := if rec.hasDirty then 0#32 else d2pFunnelRowLbOrd rowErrU32 xNormB32 rec.st
-def d2pFunnelMaxLbOrdDirty (M : Nat) (rowErrOf : Nat → BitVec 32) (xNormB32 : BitVec 32) (recOf : Nat → Stage2DirtyRecord) : BitVec 32 := (List.range M).foldl (fun best r => let cur := d2pFunnelRowLbOrdDirty (rowErrOf r) xNormB32 (recOf r); if BitVec.ule best cur then cur else best) 0#32
-def d2pFunnelRowKeepDirty (rowErrU32 xNormB32 maxLbOrd : BitVec 32) (rec : Stage2DirtyRecord) : Bool := if rec.hasDirty then true else d2pFunnelRowKeep rowErrU32 xNormB32 maxLbOrd rec.st
+def bf16TwoPlanePrecomputedRowErrU32 (Q : QuantizedBf16Tensor) (r : Nat) : BitVec 32 := bf16TwoPlaneRowErrU32 (Q.tileETop r) ((dequantizeBf16Tensor Q).raw16 r) Q.K
+def bf16TwoPlaneDraftRowRecord (p : VulkanProfile) (Q : QuantizedBf16Tensor) (r : Nat) (x : Nat → Nat) : Stage2DirtyRecord := evalTreeTrackDirtyByStorage p.storage (buildWgReductionTree p.sg.toNat p.wg.toNat (bf16TwoPlaneDraftLeaves Q r x)) ⟨0, by decide⟩
+def bf16TwoPlaneFunnelRowLbOrdDirty (rowErrU32 xNormB32 : BitVec 32) (rec : Stage2DirtyRecord) : BitVec 32 := if rec.hasDirty then 0#32 else bf16TwoPlaneFunnelRowLbOrd rowErrU32 xNormB32 rec.st
+def bf16TwoPlaneFunnelMaxLbOrdDirty (M : Nat) (rowErrOf : Nat → BitVec 32) (xNormB32 : BitVec 32) (recOf : Nat → Stage2DirtyRecord) : BitVec 32 := (List.range M).foldl (fun best r => let cur := bf16TwoPlaneFunnelRowLbOrdDirty (rowErrOf r) xNormB32 (recOf r); if BitVec.ule best cur then cur else best) 0#32
+def bf16TwoPlaneFunnelRowKeepDirty (rowErrU32 xNormB32 maxLbOrd : BitVec 32) (rec : Stage2DirtyRecord) : Bool := if rec.hasDirty then true else bf16TwoPlaneFunnelRowKeep rowErrU32 xNormB32 maxLbOrd rec.st
 def execExactFunnelVulkan (p : VulkanProfile) (Q : QuantizedBf16Tensor) (eAct : Nat → Nat) (x : Nat → Nat) : Nat :=
   if Q.isPassthrough || Q.M == 0 then argmaxBf16Rounded Q.M (fun r => execRowVulkan p Q eAct r x)
-  else let reOf := d2pPrecomputedRowErrU32 Q; let xn := d2pXNormB32 x Q.K; let recOf := fun r => d2pDraftRowRecord p Q r x;
-       let maxLb := d2pFunnelMaxLbOrdDirty Q.M reOf xn recOf; let surv := d2pFunnelSurvRows Q.M (fun r => d2pFunnelRowKeepDirty (reOf r) xn maxLb (recOf r));
+  else let reOf := bf16TwoPlanePrecomputedRowErrU32 Q; let xn := bf16TwoPlaneXNormB32 x Q.K; let recOf := fun r => bf16TwoPlaneDraftRowRecord p Q r x;
+       let maxLb := bf16TwoPlaneFunnelMaxLbOrdDirty Q.M reOf xn recOf; let surv := bf16TwoPlaneFunnelSurvRows Q.M (fun r => bf16TwoPlaneFunnelRowKeepDirty (reOf r) xn maxLb (recOf r));
        (argmaxOnSurvivorList surv (fun r => execRowVulkan p Q eAct r x)).getD 0
 def wrapActMatrixAsPassthrough (M K : Nat) (lhs : Nat → Nat → Nat) : QuantizedBf16Tensor :=
-  { kind := .denseQkvAttn, M := M, K := K, isPassthrough := true, tiles := fun _ _ => packOperationalTilePm4 (fun _ => 0) (fun _ _ => ⟨7, 0, 0⟩), rowCsrChunks := fun _ _ => [], passthruRaw16 := fun r c => if r < M ∧ c < K then lhs r c else 0 }
+  { kind := .denseQkvAttn, M := M, K := K, isPassthrough := true, tiles := fun _ _ => packOperationalTile4Bit (fun _ => 0) (fun _ _ => ⟨7, 0, 0⟩), rowCsrChunks := fun _ _ => [], passthruRaw16 := fun r c => if r < M ∧ c < K then lhs r c else 0 }
 
-/-- Split `epilogue_d2p_csr_rne.comp` (`0` `Q.tiles` reads, `Row-CSR`-only `foldCsrNonFin` when `rowHasNonFinW x K = false`,
-    `< 10 KB` ISA) + indirect `0`-D2H `vkCmdDispatchIndirect` `d2p_cold_uvec2.comp` (`execColdShaderRowVulkan`:
-    `decodePa8Mlo3ToBf16_32` + `unpackChunkedRowCsr32` + `rowNonFinFlag` + `20`-stripe `leafStripeUVec2Core13`,
+/-- Split `epilogue_bf16_two_plane_csr_rne.comp` (`0` `Q.tiles` reads, `Row-CSR`-only `foldCsrNonFin` when `rowHasNonFinW x K = false`,
+    `< 10 KB` ISA) + indirect `0`-D2H `vkCmdDispatchIndirect` `bf16_two_plane_cold_uvec2.comp` (`execColdShaderRowVulkan`:
+    `decodePlaneAByteMantLo3ToBf16_32` + `unpackChunkedRowCsr32` + `rowNonFinFlag` + `20`-stripe `leafStripeUVec2Core13`,
     `0` Stage-2 `BFP16`/`CoopMat` duplication, `0` workgroups launched whenever all rows pass the hot gate!). -/
 def execColdShaderRowVulkan (p : VulkanProfile) (Q : QuantizedBf16Tensor) (r : Nat) (x : Nat → Nat) : Nat :=
   let wDec : Nat → Nat := fun c => (dequantizeBf16Tensor Q).raw16 r c;
@@ -11288,18 +11288,18 @@ theorem epilogue_hot_and_indirect_cold_uvec2_split_exact (p : VulkanProfile) (is
         · simp [hG] at hRowEq ⊢; exact hRowEq
         · simp [Bool.eq_false_iff.mpr hG, hColdEq]
 
-/-- Two-dispatch `d2p_act_slice.comp` (`1` WG per `(blk64, tok)`) -> `vkCmdPipelineBarrier` ->
-    `d2p_act_norm_finalize.comp` (`1` WG per `tok`) block-then-token `L2` norm & non-finite reduction! -/
-def d2pActBlockHasNonFin (x : Nat → Nat) (K b : Nat) : Bool :=
+/-- Two-dispatch `bf16_two_plane_act_slice.comp` (`1` WG per `(blk64, tok)`) -> `vkCmdPipelineBarrier` ->
+    `bf16_two_plane_act_norm_finalize.comp` (`1` WG per `tok`) block-then-token `L2` norm & non-finite reduction! -/
+def bf16TwoPlaneActBlockHasNonFin (x : Nat → Nat) (K b : Nat) : Bool :=
   (List.range 64).any fun l => let c := 64 * b + l; decide (c < K ∧ 255 ≤ (x c / 128) % 256)
-def d2pRowHasNonFinTwoLevel (x : Nat → Nat) (K : Nat) : Bool :=
-  (List.range (ceilAlign64 K / 64)).any (d2pActBlockHasNonFin x K)
-def d2pActBlockNormSq (x : Nat → Nat) (K b : Nat) : StickyAccI64State :=
+def bf16TwoPlaneRowHasNonFinTwoLevel (x : Nat → Nat) (K : Nat) : Bool :=
+  (List.range (ceilAlign64 K / 64)).any (bf16TwoPlaneActBlockHasNonFin x K)
+def bf16TwoPlaneActBlockNormSq (x : Nat → Nat) (K b : Nat) : StickyAccI64State :=
   reduceAddUpCore13 6 ((List.range 64).map fun l => let c := 64 * b + l; let x16 := if c < K then x c else 0; let xp := bf16ToDyadicPair x16; ⟨xp.1 * xp.1, 2 * xp.2⟩)
-def d2pTokNormSqTwoLevel (x : Nat → Nat) (K : Nat) : StickyAccI64State :=
-  let nBlks := ceilAlign64 K / 64; reduceAddUpCore13 nBlks ((List.range nBlks).map (d2pActBlockNormSq x K))
-def d2pXNormB32TwoLevel (x : Nat → Nat) (K : Nat) : BitVec 32 :=
-  if d2pRowHasNonFinTwoLevel x K then 2139095040#32 else ceilStickyI64ToPosF32Bits (isqrtCeilStickyI64Core13 (d2pTokNormSqTwoLevel x K))
+def bf16TwoPlaneTokNormSqTwoLevel (x : Nat → Nat) (K : Nat) : StickyAccI64State :=
+  let nBlks := ceilAlign64 K / 64; reduceAddUpCore13 nBlks ((List.range nBlks).map (bf16TwoPlaneActBlockNormSq x K))
+def bf16TwoPlaneXNormB32TwoLevel (x : Nat → Nat) (K : Nat) : BitVec 32 :=
+  if bf16TwoPlaneRowHasNonFinTwoLevel x K then 2139095040#32 else ceilStickyI64ToPosF32Bits (isqrtCeilStickyI64Core13 (bf16TwoPlaneTokNormSqTwoLevel x K))
 
 private theorem vecSum_blocks_eq_aux (B : Nat) (g : Nat → Int) (K : Nat) (hCover : K ≤ B * (ceilAlign64 K / 64)) :
     vecSum (fun b => vecSum (fun l => if B * b + l < K then g (B * b + l) else 0) B) (ceilAlign64 K / 64) = vecSum g K := by
@@ -11318,23 +11318,23 @@ private theorem vecSum_blocks_eq_aux (B : Nat) (g : Nat → Int) (K : Nat) (hCov
         exact hEqPre (n + 1) (Nat.le_refl _)
   exact hPad _ hCover
 
-theorem d2pTokNormSqTwoLevel_spec (x : Nat → Nat) (K : Nat) (hX : ∀ c, c < K → x c < 65536) :
-    d2pRowHasNonFinTwoLevel x K = rowHasNonFinW x K ∧
+theorem bf16TwoPlaneTokNormSqTwoLevel_spec (x : Nat → Nat) (K : Nat) (hX : ∀ c, c < K → x c < 65536) :
+    bf16TwoPlaneRowHasNonFinTwoLevel x K = rowHasNonFinW x K ∧
     (rowHasNonFinW x K = false →
-      let st := d2pTokNormSqTwoLevel x K; let xU : Nat → Int := fun c => bf16UnitsAtNeg141 (x c);
+      let st := bf16TwoPlaneTokNormSqTwoLevel x K; let xU : Nat → Int := fun c => bf16UnitsAtNeg141 (x c);
       0 ≤ st.acc ∧ st.acc.natAbs < i64WindowLimit ∧ (st.acc ≠ 0 → -282 ≤ st.exp2) ∧ vecSumSq xU K ≤ i64DyadicValAt (-282) st) := by
-  have hNfEq : d2pRowHasNonFinTwoLevel x K = rowHasNonFinW x K := by
+  have hNfEq : bf16TwoPlaneRowHasNonFinTwoLevel x K = rowHasNonFinW x K := by
     apply Bool.eq_iff_iff.mpr; constructor
-    · intro hT; unfold d2pRowHasNonFinTwoLevel d2pActBlockHasNonFin at hT; rcases List.any_eq_true.mp hT with ⟨b, _, hb⟩; rcases List.any_eq_true.mp hb with ⟨l, _, hl⟩
+    · intro hT; unfold bf16TwoPlaneRowHasNonFinTwoLevel bf16TwoPlaneActBlockHasNonFin at hT; rcases List.any_eq_true.mp hT with ⟨b, _, hb⟩; rcases List.any_eq_true.mp hb with ⟨l, _, hl⟩
       rcases of_decide_eq_true hl with ⟨hcK, hcNf⟩; cases hR : rowHasNonFinW x K; (next => exfalso; have := (rowHasNonFinW_iff x K).mp hR (64 * b + l) hcK; omega); (next => rfl)
-    · intro hT; cases hTwo : d2pRowHasNonFinTwoLevel x K; (next =>
+    · intro hT; cases hTwo : bf16TwoPlaneRowHasNonFinTwoLevel x K; (next =>
         exfalso; have hAll : ∀ c, c < K → (x c / 128) % 256 < 255 := fun c hc => by
           have hb : c / 64 < ceilAlign64 K / 64 := by unfold ceilAlign64; omega
           have hl : c % 64 < 64 := Nat.mod_lt _ (by decide)
-          unfold d2pRowHasNonFinTwoLevel d2pActBlockHasNonFin at hTwo
+          unfold bf16TwoPlaneRowHasNonFinTwoLevel bf16TwoPlaneActBlockHasNonFin at hTwo
           have hNb : ((List.range 64).any fun l => decide (64 * (c / 64) + l < K ∧ 255 ≤ (x (64 * (c / 64) + l) / 128) % 256)) = false := by
             cases hB : ((List.range 64).any fun l => decide (64 * (c / 64) + l < K ∧ 255 ≤ (x (64 * (c / 64) + l) / 128) % 256)); rfl
-            exfalso; have : d2pRowHasNonFinTwoLevel x K = true := List.any_eq_true.mpr ⟨c / 64, List.mem_range.mpr hb, hB⟩; unfold d2pRowHasNonFinTwoLevel d2pActBlockHasNonFin at this; rw [this] at hTwo; cases hTwo
+            exfalso; have : bf16TwoPlaneRowHasNonFinTwoLevel x K = true := List.any_eq_true.mpr ⟨c / 64, List.mem_range.mpr hb, hB⟩; unfold bf16TwoPlaneRowHasNonFinTwoLevel bf16TwoPlaneActBlockHasNonFin at this; rw [this] at hTwo; cases hTwo
           have hNl : decide (64 * (c / 64) + c % 64 < K ∧ 255 ≤ (x (64 * (c / 64) + c % 64) / 128) % 256) = false := by
             cases hL : decide (64 * (c / 64) + c % 64 < K ∧ 255 ≤ (x (64 * (c / 64) + c % 64) / 128) % 256); rfl
             exfalso; have hAny : ((List.range 64).any fun l => decide (64 * (c / 64) + l < K ∧ 255 ≤ (x (64 * (c / 64) + l) / 128) % 256)) = true := List.any_eq_true.mpr ⟨c % 64, List.mem_range.mpr hl, hL⟩; rw [hAny] at hNb; cases hNb
@@ -11342,7 +11342,7 @@ theorem d2pTokNormSqTwoLevel_spec (x : Nat → Nat) (K : Nat) (hX : ∀ c, c < K
         rw [(rowHasNonFinW_iff x K).mpr hAll] at hT; cases hT); (next => rfl)
   refine ⟨hNfEq, fun hXF => ?_⟩
   have hXC := (rowHasNonFinW_iff x K).mp hXF; let xU : Nat → Int := fun c => bf16UnitsAtNeg141 (x c)
-  have hBlkSpec : ∀ b, let bs := d2pActBlockNormSq x K b; 0 ≤ bs.acc ∧ bs.acc.natAbs < i64WindowLimit ∧ (bs.acc ≠ 0 → -282 ≤ bs.exp2) ∧ vecSum (fun l => if 64 * b + l < K then xU (64 * b + l) * xU (64 * b + l) else 0) 64 ≤ i64DyadicValAt (-282) bs := fun b => by
+  have hBlkSpec : ∀ b, let bs := bf16TwoPlaneActBlockNormSq x K b; 0 ≤ bs.acc ∧ bs.acc.natAbs < i64WindowLimit ∧ (bs.acc ≠ 0 → -282 ≤ bs.exp2) ∧ vecSum (fun l => if 64 * b + l < K then xU (64 * b + l) * xU (64 * b + l) else 0) 64 ≤ i64DyadicValAt (-282) bs := fun b => by
     have hL : ∀ l < 64, let c := 64 * b + l; let x16 := if c < K then x c else 0; let xp := bf16ToDyadicPair x16; let s : StickyAccI64State := ⟨xp.1 * xp.1, 2 * xp.2⟩;
         (0 ≤ s.acc ∧ s.acc.natAbs < i64WindowLimit ∧ (s.acc ≠ 0 → -282 ≤ s.exp2)) ∧ i64DyadicValAt (-282) s = (if c < K then xU c * xU c else 0) := fun l _ => by
       by_cases hc : 64 * b + l < K
@@ -11355,31 +11355,31 @@ theorem d2pTokNormSqTwoLevel_spec (x : Nat → Nat) (K : Nat) (hX : ∀ c, c < K
       · simp only [hc, ↓reduceIte, bf16ToDyadicPair, i64DyadicValAt]; exact ⟨⟨by decide, by unfold i64WindowLimit; decide, fun h => False.elim (h rfl)⟩, rfl⟩
     have hRS := list_range_sum_eq (fun l => let c := 64 * b + l; let x16 := if c < K then x c else 0; let xp := bf16ToDyadicPair x16; ⟨xp.1 * xp.1, 2 * xp.2⟩) (fun l => if 64 * b + l < K then xU (64 * b + l) * xU (64 * b + l) else 0) (fun s => 0 ≤ s.acc ∧ s.acc.natAbs < i64WindowLimit ∧ (s.acc ≠ 0 → -282 ≤ s.exp2)) 64 hL
     have hRed := reduceAddUpCore13_spec 6 _ hRS.1 (by simp)
-    unfold d2pActBlockNormSq; rw [← hRS.2]; exact hRed
+    unfold bf16TwoPlaneActBlockNormSq; rw [← hRS.2]; exact hRed
   let nBlks := ceilAlign64 K / 64
-  have hOuterMem : ∀ s ∈ (List.range nBlks).map (d2pActBlockNormSq x K), 0 ≤ s.acc ∧ s.acc.natAbs < i64WindowLimit ∧ (s.acc ≠ 0 → -282 ≤ s.exp2) := fun s hs => by
+  have hOuterMem : ∀ s ∈ (List.range nBlks).map (bf16TwoPlaneActBlockNormSq x K), 0 ≤ s.acc ∧ s.acc.natAbs < i64WindowLimit ∧ (s.acc ≠ 0 → -282 ≤ s.exp2) := fun s hs => by
     rcases List.mem_map.mp hs with ⟨b, _, rfl⟩; exact ⟨(hBlkSpec b).1, (hBlkSpec b).2.1, (hBlkSpec b).2.2.1⟩
-  have hOuterLe : vecSum (fun b => vecSum (fun l => if 64 * b + l < K then xU (64 * b + l) * xU (64 * b + l) else 0) 64) nBlks ≤ listSumInt (((List.range nBlks).map (d2pActBlockNormSq x K)).map (i64DyadicValAt (-282))) := by
-    have hG : ∀ m, vecSum (fun b => vecSum (fun l => if 64 * b + l < K then xU (64 * b + l) * xU (64 * b + l) else 0) 64) m ≤ listSumInt (((List.range m).map (d2pActBlockNormSq x K)).map (i64DyadicValAt (-282))) := fun m => by
+  have hOuterLe : vecSum (fun b => vecSum (fun l => if 64 * b + l < K then xU (64 * b + l) * xU (64 * b + l) else 0) 64) nBlks ≤ listSumInt (((List.range nBlks).map (bf16TwoPlaneActBlockNormSq x K)).map (i64DyadicValAt (-282))) := by
+    have hG : ∀ m, vecSum (fun b => vecSum (fun l => if 64 * b + l < K then xU (64 * b + l) * xU (64 * b + l) else 0) 64) m ≤ listSumInt (((List.range m).map (bf16TwoPlaneActBlockNormSq x K)).map (i64DyadicValAt (-282))) := fun m => by
       induction m with | zero => simp [vecSum, listSumInt] | succ j ih =>
         rw [List.range_succ, List.map_append, List.map_singleton, List.map_append, List.map_singleton, listSumInt_append]; simp only [listSumInt, Int.add_zero]
         change vecSum _ j + vecSum _ 64 ≤ _; have := (hBlkSpec j).2.2.2; omega
     exact hG nBlks
-  have hRedAll := reduceAddUpCore13_spec nBlks ((List.range nBlks).map (d2pActBlockNormSq x K)) hOuterMem (by rw [List.length_map, List.length_range]; exact Nat.le_of_lt Nat.lt_two_pow_self)
+  have hRedAll := reduceAddUpCore13_spec nBlks ((List.range nBlks).map (bf16TwoPlaneActBlockNormSq x K)) hOuterMem (by rw [List.length_map, List.length_range]; exact Nat.le_of_lt Nat.lt_two_pow_self)
   have hVSq : ∀ n, vecSum (fun c => xU c * xU c) n = vecSumSq xU n := fun n => by induction n with | zero => rfl | succ k ih => unfold vecSum vecSumSq; rw [ih]
   have hEqB := vecSum_blocks_eq_aux 64 (fun c => xU c * xU c) K (by unfold ceilAlign64; omega)
-  unfold d2pTokNormSqTwoLevel; dsimp only []
+  unfold bf16TwoPlaneTokNormSqTwoLevel; dsimp only []
   exact ⟨hRedAll.1, hRedAll.2.1, hRedAll.2.2.1, by rw [← hVSq K, ← hEqB]; exact Int.le_trans hOuterLe hRedAll.2.2.2⟩
 
 /-- Multi-batch `(row, tok)` indirect cold-pair routing (`cold_pairs[]` + self-resetting `VkDispatchIndirectCommand`,
     `0` workgroups launched on clean finite batches) & `1`-pass `128 B` `s_w16[64]` linear `Row-CSR` block patch
-    (`0` `20×` `Row-CSR` re-scans in `d2p_cold_uvec2.comp`!) -/
-def d2pColdPairsBatch (p : VulkanProfile) (Q : QuantizedBf16Tensor) (eActBatch : Nat → Nat → Nat) (xBatch : Nat → Nat → Nat) (N : Nat) : List (Nat × Nat) :=
+    (`0` `20×` `Row-CSR` re-scans in `bf16_two_plane_cold_uvec2.comp`!) -/
+def bf16TwoPlaneColdPairsBatch (p : VulkanProfile) (Q : QuantizedBf16Tensor) (eActBatch : Nat → Nat → Nat) (xBatch : Nat → Nat → Nat) (N : Nat) : List (Nat × Nat) :=
   (List.range N).flatMap fun tok => ((List.range Q.M).filter fun r => (execEpilogueHotOrRouteColdVulkan p Q (eActBatch tok) r (xBatch tok)).isNone).map fun r => (r, tok)
 def execBatchEpilogueWithIndirectColdVulkan (p : VulkanProfile) (Q : QuantizedBf16Tensor) (eActBatch : Nat → Nat → Nat) (xBatch : Nat → Nat → Nat) (N : Nat) : List (Nat × Nat) × (Nat → Nat → Nat) :=
-  (d2pColdPairsBatch p Q eActBatch xBatch N, fun r tok => if r < Q.M ∧ tok < N then (execEpilogueHotOrRouteColdVulkan p Q (eActBatch tok) r (xBatch tok)).getD (execColdShaderRowVulkan p Q r (xBatch tok)) else 0)
-def decodeDensePlaneLaneBf16 (eTop : Nat) (p : D2pSerializedPlaneLane) : Nat :=
-  let mant7 := d2pReconstructMant7 d2pCanonicalPm p.mHi p.mLo;
+  (bf16TwoPlaneColdPairsBatch p Q eActBatch xBatch N, fun r tok => if r < Q.M ∧ tok < N then (execEpilogueHotOrRouteColdVulkan p Q (eActBatch tok) r (xBatch tok)).getD (execColdShaderRowVulkan p Q r (xBatch tok)) else 0)
+def decodeDensePlaneLaneBf16 (eTop : Nat) (p : Bf16TwoPlaneSerializedPlaneLane) : Nat :=
+  let mant7 := bf16TwoPlaneReconstructMant7 bf16TwoPlaneCanonicalPm p.mHi p.mLo;
   if eTop == 0 || (p.sde4 == 7 && mant7 == 0) then 0 else ((p.sde4 / 8) % 2) * 32768 + (eTop - p.sde4 % 8) * 128 + mant7
 def applyCsrWordsToBlock64 (b : Nat) (init64 : Nat → Nat) (words : List (BitVec 32)) : Nat → Nat :=
   let baseLo := (64 * b) % 65536;
@@ -11388,18 +11388,18 @@ def coldBlock64StagedW16 (Q : QuantizedBf16Tensor) (r b : Nat) : Nat → Nat :=
   if Q.isPassthrough then fun l => Q.passthruRaw16 r (64 * b + l)
   else applyCsrWordsToBlock64 b (fun l => decodeDensePlaneLaneBf16 (Q.tileETop r b) (Q.lanePlanes r (64 * b + l))) (Q.rowCsrChunks r (b / 1024))
 
-private theorem d2pRowCsrChunkWords_colLo_nodup (pm : Nat) (eTop : Nat → Nat) (wRow : Nat → Nat) (K chunk : Nat) :
-    ((d2pRowCsrChunkWords pm eTop wRow K chunk).map fun w => (unpackRowCsrColLo32 w).toNat).Nodup := by
-  unfold d2pRowCsrChunkWords; let base := 65536 * chunk; let len := min 65536 (K - base)
-  let g : Nat → Option (BitVec 32) := fun j => let c := base + j; let ln := encodeD2pBf16 pm (eTop (c / 64)) (wRow c); if ln.hasEscape then some (packRowCsrWord32 j ln.escRaw16) else none
+private theorem bf16TwoPlaneRowCsrChunkWords_colLo_nodup (pm : Nat) (eTop : Nat → Nat) (wRow : Nat → Nat) (K chunk : Nat) :
+    ((bf16TwoPlaneRowCsrChunkWords pm eTop wRow K chunk).map fun w => (unpackRowCsrColLo32 w).toNat).Nodup := by
+  unfold bf16TwoPlaneRowCsrChunkWords; let base := 65536 * chunk; let len := min 65536 (K - base)
+  let g : Nat → Option (BitVec 32) := fun j => let c := base + j; let ln := encodeBf16TwoPlane pm (eTop (c / 64)) (wRow c); if ln.hasEscape then some (packRowCsrWord32 j ln.escRaw16) else none
   have hGen : ∀ n ≤ 65536, (((List.range n).filterMap g).map (fun w => (unpackRowCsrColLo32 w).toNat)).Nodup ∧ (∀ y ∈ (((List.range n).filterMap g).map (fun w => (unpackRowCsrColLo32 w).toNat)), y < n) := fun n => by
     induction n with
     | zero => intro _; exact ⟨List.Pairwise.nil, fun _ h => by cases h⟩
     | succ k ih =>
       intro hk; rcases ih (by omega) with ⟨hNd, hLt⟩; rw [List.range_succ, List.filterMap_append, List.map_append]; dsimp only [List.filterMap, g]
-      by_cases hE : (encodeD2pBf16 pm (eTop ((base + k) / 64)) (wRow (base + k))).hasEscape = true
+      by_cases hE : (encodeBf16TwoPlane pm (eTop ((base + k) / 64)) (wRow (base + k))).hasEscape = true
       · simp only [hE, ↓reduceIte, List.map_cons, List.map_nil]
-        have hColK : (unpackRowCsrColLo32 (packRowCsrWord32 k (encodeD2pBf16 pm (eTop ((base + k) / 64)) (wRow (base + k))).escRaw16)).toNat = k := by rw [(packRowCsrWord32_unpack_mod k _).2.1]; exact Nat.mod_eq_of_lt (by omega)
+        have hColK : (unpackRowCsrColLo32 (packRowCsrWord32 k (encodeBf16TwoPlane pm (eTop ((base + k) / 64)) (wRow (base + k))).escRaw16)).toNat = k := by rw [(packRowCsrWord32_unpack_mod k _).2.1]; exact Nat.mod_eq_of_lt (by omega)
         rw [hColK]; refine ⟨List.nodup_append.mpr ⟨hNd, List.Pairwise.cons (fun _ h => by cases h) List.Pairwise.nil, fun x hx y hy hEq => by simp only [List.mem_singleton] at hy; subst hy hEq; have := hLt x hx; omega⟩, fun y hy => by rcases List.mem_append.mp hy with h1 | h2; (next => have := hLt y h1; omega); (next => simp only [List.mem_singleton] at h2; omega)⟩
       · simp only [hE, Bool.false_eq_true, ↓reduceIte, List.map_nil, List.append_nil]; exact ⟨hNd, fun y hy => Nat.lt_succ_of_lt (hLt y hy)⟩
   exact (hGen len (by dsimp [len]; omega)).1
@@ -11415,10 +11415,10 @@ theorem epilogue_batch_cold_pairs_and_1pass_block_patch_exact (p : VulkanProfile
      (∀ r tok, r < T.M → tok < N → outMat r tok = nativeBf16RowOutputExact T r (xBatch tok))) ∧
     (∀ r b l, r < T.M → l < 64 → 64 * b + l < T.K → coldBlock64StagedW16 Q r b l = T.raw16 r (64 * b + l)) := by
   dsimp only []; let Q := quantizeBf16Tensor isPt eTop T
-  have hMem : ∀ r tok, (r, tok) ∈ d2pColdPairsBatch p Q eActBatch xBatch N ↔ tok < N ∧ r < Q.M ∧ (execEpilogueHotOrRouteColdVulkan p Q (eActBatch tok) r (xBatch tok)).isNone = true := fun r tok => by
-    unfold d2pColdPairsBatch; simp [List.mem_flatMap, List.mem_map, List.mem_filter, List.mem_range]; exact ⟨fun ⟨t, htN, ⟨r0, ⟨hrM, hNone⟩, hrEq, htEq⟩⟩ => by subst hrEq htEq; exact ⟨htN, hrM, hNone⟩, fun ⟨htN, hrM, hNone⟩ => ⟨tok, htN, r, ⟨hrM, hNone⟩, rfl, rfl⟩⟩
-  have hEmpty : (∀ r tok, r < Q.M → tok < N → (execEpilogueHotOrRouteColdVulkan p Q (eActBatch tok) r (xBatch tok)).isSome = true) → d2pColdPairsBatch p Q eActBatch xBatch N = [] := fun hAll => by
-    cases hL : d2pColdPairsBatch p Q eActBatch xBatch N with | nil => rfl | cons pr rest =>
+  have hMem : ∀ r tok, (r, tok) ∈ bf16TwoPlaneColdPairsBatch p Q eActBatch xBatch N ↔ tok < N ∧ r < Q.M ∧ (execEpilogueHotOrRouteColdVulkan p Q (eActBatch tok) r (xBatch tok)).isNone = true := fun r tok => by
+    unfold bf16TwoPlaneColdPairsBatch; simp [List.mem_flatMap, List.mem_map, List.mem_filter, List.mem_range]; exact ⟨fun ⟨t, htN, ⟨r0, ⟨hrM, hNone⟩, hrEq, htEq⟩⟩ => by subst hrEq htEq; exact ⟨htN, hrM, hNone⟩, fun ⟨htN, hrM, hNone⟩ => ⟨tok, htN, r, ⟨hrM, hNone⟩, rfl, rfl⟩⟩
+  have hEmpty : (∀ r tok, r < Q.M → tok < N → (execEpilogueHotOrRouteColdVulkan p Q (eActBatch tok) r (xBatch tok)).isSome = true) → bf16TwoPlaneColdPairsBatch p Q eActBatch xBatch N = [] := fun hAll => by
+    cases hL : bf16TwoPlaneColdPairsBatch p Q eActBatch xBatch N with | nil => rfl | cons pr rest =>
       exfalso; rcases (hMem pr.1 pr.2).mp (by rw [hL]; exact List.Mem.head _) with ⟨htN, hrM, hN⟩; have hS := hAll pr.1 pr.2 hrM htN; cases execEpilogueHotOrRouteColdVulkan p Q (eActBatch pr.2) pr.1 (xBatch pr.2) <;> simp_all
   have hOut : ∀ r tok, r < T.M → tok < N → (execBatchEpilogueWithIndirectColdVulkan p Q eActBatch xBatch N).2 r tok = nativeBf16RowOutputExact T r (xBatch tok) := fun r tok hr ht => by
     unfold execBatchEpilogueWithIndirectColdVulkan; dsimp only []; have hrQ : r < Q.M := hr; simp only [hrQ, ht, and_self, ↓reduceIte]
@@ -11451,7 +11451,7 @@ theorem epilogue_batch_cold_pairs_and_1pass_block_patch_exact (p : VulkanProfile
             cases rest.find? (fun u => unpackRowCsrColLo32 u == targetLo) <;> simp [hNeL]
           · rw [Bool.eq_false_iff.mpr hInB]; simp only [Bool.false_eq_true, ↓reduceIte]
     have hNdChunk : (((quantizeBf16Tensor false eTop T).rowCsrChunks r (b / 1024)).map fun w => (unpackRowCsrColLo32 w).toNat).Nodup :=
-      d2pRowCsrChunkWords_colLo_nodup d2pCanonicalPm (eTop r) (fun c => paddedTensorRaw16 T r c) T.K (b / 1024)
+      bf16TwoPlaneRowCsrChunkWords_colLo_nodup bf16TwoPlaneCanonicalPm (eTop r) (fun c => paddedTensorRaw16 T r c) T.K (b / 1024)
     rw [hStep _ _ hNdChunk]
     have hChunkEq : (quantizeBf16Tensor false eTop T).rowCsrChunks r (b / 1024) = (quantizeBf16Tensor false eTop T).rowCsrChunks r ((64 * b + l) / 65536) := by congr 1; omega
     have hTileEq : (quantizeBf16Tensor false eTop T).tileETop r b = (quantizeBf16Tensor false eTop T).tileETop r ((64 * b + l) / 64) := by congr 1; omega
@@ -11571,49 +11571,49 @@ theorem execExactFunnelVulkan_eq_native (p : VulkanProfile) (isPt : Bool) (eTop 
   unfold execExactFunnelVulkan; change (if isPt || T.M == 0 then _ else _) = _; cases isPt
   · by_cases hM0 : T.M = 0; (next => have hQM : (quantizeBf16Tensor false eTop T).M = T.M := rfl; simp [argmaxBf16Rounded, hQM, hM0]); (next =>
       simp only [Bool.false_or, beq_false_of_ne hM0, Bool.false_eq_true, ↓reduceIte]; rcases Nat.exists_eq_succ_of_ne_zero hM0 with ⟨m, hm⟩
-      have hReEq : ∀ r, r < T.M → d2pPrecomputedRowErrU32 Q r = d2pRowErrU32 (eTop r) (T.raw16 r) T.K := fun r hr => by
-        unfold d2pPrecomputedRowErrU32 d2pRowErrU32; have hInv := (bf16_tensor_quantize_inverse_exact false eTop T hEt hVal).2.2.2.1
+      have hReEq : ∀ r, r < T.M → bf16TwoPlanePrecomputedRowErrU32 Q r = bf16TwoPlaneRowErrU32 (eTop r) (T.raw16 r) T.K := fun r hr => by
+        unfold bf16TwoPlanePrecomputedRowErrU32 bf16TwoPlaneRowErrU32; have hInv := (bf16_tensor_quantize_inverse_exact false eTop T hEt hVal).2.2.2.1
         have hNF : ∀ n ≤ T.K, rowHasNonFinW ((dequantizeBf16Tensor Q).raw16 r) n = rowHasNonFinW (T.raw16 r) n := fun n => by
           induction n with | zero => intro _; rfl | succ k ih => intro hk; unfold rowHasNonFinW; rw [ih (by omega), hInv r k hr (by omega)]
-        have hMap : ((List.range T.K).map fun c => let lf := d2pRowResSqLeaf (Q.tileETop r (c / 64)) ((dequantizeBf16Tensor Q).raw16 r c); (⟨lf.1, lf.2⟩ : StickyAccI64State)) = ((List.range T.K).map fun c => let lf := d2pRowResSqLeaf (eTop r (c / 64)) (T.raw16 r c); ⟨lf.1, lf.2⟩) :=
+        have hMap : ((List.range T.K).map fun c => let lf := bf16TwoPlaneRowResSqLeaf (Q.tileETop r (c / 64)) ((dequantizeBf16Tensor Q).raw16 r c); (⟨lf.1, lf.2⟩ : StickyAccI64State)) = ((List.range T.K).map fun c => let lf := bf16TwoPlaneRowResSqLeaf (eTop r (c / 64)) (T.raw16 r c); ⟨lf.1, lf.2⟩) :=
           List.map_congr_left fun c hc => by have hcK := List.mem_range.mp hc; rw [(quantizeBf16Tensor_tile_lookup false eTop T r c hEt hVal).1, hInv r c hr hcK]
         have hQK : Q.K = T.K := rfl; rw [hQK, hNF T.K (Nat.le_refl _), hMap]
-      let reOf := d2pPrecomputedRowErrU32 Q; let xn := d2pXNormB32 x T.K; let recOf := fun r => d2pDraftRowRecord p Q r x; let logits := fun r => nativeBf16RowOutputExact T r x; let w := argmaxBf16RoundedAux logits m
+      let reOf := bf16TwoPlanePrecomputedRowErrU32 Q; let xn := bf16TwoPlaneXNormB32 x T.K; let recOf := fun r => bf16TwoPlaneDraftRowRecord p Q r x; let logits := fun r => nativeBf16RowOutputExact T r x; let w := argmaxBf16RoundedAux logits m
       have hGold := argmaxBf16RoundedAux_spec logits m; have hwM : w < T.M := by dsimp [w]; have := hGold.1; omega
-      have hRecProps : ∀ j, j < T.M → rowHasNonFinW x T.K = false → (recOf j).st = d2pDraftRowState p.sg.toNat p.wg.toNat Q j x ∧
-          ((recOf j).hasDirty = false → ∃ eB : Int, I64TreeLeavesValidAt eB (buildWgReductionTree p.sg.toNat p.wg.toNat (d2pDraftLeaves Q j x)) ∧ let ds := d2pDraftRowState p.sg.toNat p.wg.toNat Q j x; ds.acc.natAbs < i64WindowLimit ∧ (ds.acc ≠ 0 → eB ≤ ds.exp2) ∧ i64DyadicValAt eB ds = i64TreeDyadicSumAt eB (buildWgReductionTree p.sg.toNat p.wg.toNat (d2pDraftLeaves Q j x))) := fun j hj hXF => by
+      have hRecProps : ∀ j, j < T.M → rowHasNonFinW x T.K = false → (recOf j).st = bf16TwoPlaneDraftRowState p.sg.toNat p.wg.toNat Q j x ∧
+          ((recOf j).hasDirty = false → ∃ eB : Int, I64TreeLeavesValidAt eB (buildWgReductionTree p.sg.toNat p.wg.toNat (bf16TwoPlaneDraftLeaves Q j x)) ∧ let ds := bf16TwoPlaneDraftRowState p.sg.toNat p.wg.toNat Q j x; ds.acc.natAbs < i64WindowLimit ∧ (ds.acc ≠ 0 → eB ≤ ds.exp2) ∧ i64DyadicValAt eB ds = i64TreeDyadicSumAt eB (buildWgReductionTree p.sg.toNat p.wg.toNat (bf16TwoPlaneDraftLeaves Q j x))) := fun j hj hXF => by
         have hXC := (rowHasNonFinW_iff _ _).mp hXF
-        have hLV : ∀ lf ∈ d2pDraftLeaves Q j x, lf.1.natAbs < i64WindowLimit ∧ (lf.1 ≠ 0 → (-266 : Int) ≤ lf.2) := fun lf hMem => by
-          unfold d2pDraftLeaves at hMem; rcases List.mem_map.mp hMem with ⟨c, hcR, rfl⟩; have hcK : c < T.K := List.mem_range.mp hcR; have hQt := quantizeBf16Tensor_tile_lookup false eTop T j c hEt hVal
+        have hLV : ∀ lf ∈ bf16TwoPlaneDraftLeaves Q j x, lf.1.natAbs < i64WindowLimit ∧ (lf.1 ≠ 0 → (-266 : Int) ≤ lf.2) := fun lf hMem => by
+          unfold bf16TwoPlaneDraftLeaves at hMem; rcases List.mem_map.mp hMem with ⟨c, hcR, rfl⟩; have hcK : c < T.K := List.mem_range.mp hcR; have hQt := quantizeBf16Tensor_tile_lookup false eTop T j c hEt hVal
           have hPad : paddedTensorRaw16 T j c < 65536 := by unfold paddedTensorRaw16; simp [hj, hcK, hVal j c hj hcK]
-          have hEnc := standalone_u_d2p_bf16_format_bijection_and_disk_shrink_exact.2.1 d2pCanonicalPm (eTop j (c / 64)) (paddedTensorRaw16 T j c) (by decide) (hEt j _) hPad
-          have hDr := d2p_draft_bounds_and_residual_exact d2pCanonicalPm _ _ _ (by decide) hEnc.1 hEnc.2.1 hEnc.2.2.1; have hXp := bf16ToDyadicPair_exact (x c) (hX c hcK) (hXC c hcK)
-          unfold d2pDraftLeaf; rw [hQt.1, hQt.2]; dsimp only [] at hDr hXp ⊢; exact ⟨by rw [Int.natAbs_mul]; unfold i64WindowLimit; exact Nat.lt_of_le_of_lt (Nat.mul_le_mul (by omega : _ ≤ 126) hXp.1) (by decide), fun _ => by have := hXp.2.1; omega⟩
-        let tr := buildWgReductionTree p.sg.toNat p.wg.toNat (d2pDraftLeaves Q j x); have hTrV : I64TreeLeavesValidAt (-266) tr := (buildWgReductionTree_leaf_props (-266) p.sg.toNat p.wg.toNat _ hLV).1
-        have hRecEq : recOf j = evalTreeTrackDirtyFull tr ⟨0, by decide⟩ := by dsimp [recOf, d2pDraftRowRecord]; cases p.storage; (next => rfl); (next => exact evalTreeTrackDirtyCore13_eq_full tr _ (i64TreeLeavesValidAt_window (-266) tr hTrV))
-        have hStEq : (recOf j).st = d2pDraftRowState p.sg.toNat p.wg.toNat Q j x := by rw [hRecEq, (evalTreeTrackDirtyFull_fields tr _).1]; exact (evalStickyI64TreeCore13_eq_full tr (i64TreeLeavesValidAt_window (-266) tr hTrV)).symm
+          have hEnc := standalone_bf16_two_plane_format_bijection_and_disk_shrink_exact.2.1 bf16TwoPlaneCanonicalPm (eTop j (c / 64)) (paddedTensorRaw16 T j c) (by decide) (hEt j _) hPad
+          have hDr := bf16_two_plane_draft_bounds_and_residual_exact bf16TwoPlaneCanonicalPm _ _ _ (by decide) hEnc.1 hEnc.2.1 hEnc.2.2.1; have hXp := bf16ToDyadicPair_exact (x c) (hX c hcK) (hXC c hcK)
+          unfold bf16TwoPlaneDraftLeaf; rw [hQt.1, hQt.2]; dsimp only [] at hDr hXp ⊢; exact ⟨by rw [Int.natAbs_mul]; unfold i64WindowLimit; exact Nat.lt_of_le_of_lt (Nat.mul_le_mul (by omega : _ ≤ 126) hXp.1) (by decide), fun _ => by have := hXp.2.1; omega⟩
+        let tr := buildWgReductionTree p.sg.toNat p.wg.toNat (bf16TwoPlaneDraftLeaves Q j x); have hTrV : I64TreeLeavesValidAt (-266) tr := (buildWgReductionTree_leaf_props (-266) p.sg.toNat p.wg.toNat _ hLV).1
+        have hRecEq : recOf j = evalTreeTrackDirtyFull tr ⟨0, by decide⟩ := by dsimp [recOf, bf16TwoPlaneDraftRowRecord]; cases p.storage; (next => rfl); (next => exact evalTreeTrackDirtyCore13_eq_full tr _ (i64TreeLeavesValidAt_window (-266) tr hTrV))
+        have hStEq : (recOf j).st = bf16TwoPlaneDraftRowState p.sg.toNat p.wg.toNat Q j x := by rw [hRecEq, (evalTreeTrackDirtyFull_fields tr _).1]; exact (evalStickyI64TreeCore13_eq_full tr (i64TreeLeavesValidAt_window (-266) tr hTrV)).symm
         refine ⟨hStEq, fun hDF => ⟨-266, hTrV, ?_⟩⟩; have hDB := evalTreeTrackDirtyFull_dirty_bound (-266) tr ⟨0, by decide⟩ hTrV; unfold DirtyRecInv at hDB; rw [hRecEq] at hDF; rw [hDF] at hDB; simp only [↓reduceIte] at hDB; rw [← hStEq, hRecEq]; exact ⟨hDB.1, hDB.2.1, hDB.2.2⟩
-      have hLbBound : ∀ k, k < T.M → BitVec.ule (d2pFunnelRowLbOrdDirty (reOf k) xn (recOf k)) (bf16ToOrderedU32 (logits k)) = true := fun k hk => by
-        unfold d2pFunnelRowLbOrdDirty; cases hD : (recOf k).hasDirty; (next =>
+      have hLbBound : ∀ k, k < T.M → BitVec.ule (bf16TwoPlaneFunnelRowLbOrdDirty (reOf k) xn (recOf k)) (bf16ToOrderedU32 (logits k)) = true := fun k hk => by
+        unfold bf16TwoPlaneFunnelRowLbOrdDirty; cases hD : (recOf k).hasDirty; (next =>
           simp only [Bool.false_eq_true, ↓reduceIte]; dsimp only [reOf]; rw [hReEq k hk]; by_cases hXF : rowHasNonFinW x T.K = false;
-          (next => rw [(hRecProps k hk hXF).1]; exact (d2p_funnel_row_bounds_of_fields Q T eTop p.sg.toNat p.wg.toNat x k hk rfl hEt hVal hX (fun c _ => quantizeBf16Tensor_tile_lookup false eTop T k c hEt hVal) (fun _ _ => (hRecProps k hk hXF).2 hD)).1);
-          (next => have hXT : rowHasNonFinW x T.K = true := (by cases h : rowHasNonFinW x T.K <;> simp_all); have hPX : posF32BitsIsNonFin xn = true := (by dsimp [xn]; unfold d2pXNormB32; simp [hXT, posF32BitsIsNonFin]); unfold d2pFunnelRowLbOrd; simp [hPX, BitVec.ule])); (next => simp [BitVec.ule])
-      have hKeepW : d2pFunnelRowKeepDirty (reOf w) xn (d2pFunnelMaxLbOrdDirty T.M reOf xn recOf) (recOf w) = true := by
-        unfold d2pFunnelRowKeepDirty; cases hDW : (recOf w).hasDirty; (next =>
-          simp only [Bool.false_eq_true, ↓reduceIte]; by_cases hNF : posF32BitsIsNonFin (reOf w) = true ∨ posF32BitsIsNonFin xn = true; (next => unfold d2pFunnelRowKeep; rcases hNF with h | h <;> simp [h]);
+          (next => rw [(hRecProps k hk hXF).1]; exact (bf16_two_plane_funnel_row_bounds_of_fields Q T eTop p.sg.toNat p.wg.toNat x k hk rfl hEt hVal hX (fun c _ => quantizeBf16Tensor_tile_lookup false eTop T k c hEt hVal) (fun _ _ => (hRecProps k hk hXF).2 hD)).1);
+          (next => have hXT : rowHasNonFinW x T.K = true := (by cases h : rowHasNonFinW x T.K <;> simp_all); have hPX : posF32BitsIsNonFin xn = true := (by dsimp [xn]; unfold bf16TwoPlaneXNormB32; simp [hXT, posF32BitsIsNonFin]); unfold bf16TwoPlaneFunnelRowLbOrd; simp [hPX, BitVec.ule])); (next => simp [BitVec.ule])
+      have hKeepW : bf16TwoPlaneFunnelRowKeepDirty (reOf w) xn (bf16TwoPlaneFunnelMaxLbOrdDirty T.M reOf xn recOf) (recOf w) = true := by
+        unfold bf16TwoPlaneFunnelRowKeepDirty; cases hDW : (recOf w).hasDirty; (next =>
+          simp only [Bool.false_eq_true, ↓reduceIte]; by_cases hNF : posF32BitsIsNonFin (reOf w) = true ∨ posF32BitsIsNonFin xn = true; (next => unfold bf16TwoPlaneFunnelRowKeep; rcases hNF with h | h <;> simp [h]);
           (next =>
             have hFR : posF32BitsIsNonFin (reOf w) = false := (by cases h : posF32BitsIsNonFin (reOf w) <;> simp_all); have hFX : posF32BitsIsNonFin xn = false := (by cases h : posF32BitsIsNonFin xn <;> simp_all)
-            have hXF : rowHasNonFinW x T.K = false := (by cases h : rowHasNonFinW x T.K; rfl; dsimp [xn] at hFX; unfold d2pXNormB32 at hFX; simp [h, posF32BitsIsNonFin] at hFX)
-            have hUbW := (d2p_funnel_row_bounds_of_fields Q T eTop p.sg.toNat p.wg.toNat x w hwM rfl hEt hVal hX (fun c _ => quantizeBf16Tensor_tile_lookup false eTop T w c hEt hVal) (fun _ _ => (hRecProps w hwM hXF).2 hDW)).2 (by rw [← hReEq w hwM]; exact hFR) hFX
-            rw [← hReEq w hwM, ← (hRecProps w hwM hXF).1] at hUbW; let ubW := bf16ToOrderedU32 (stickyAccI64ToBf16RneCore13 (addUpStickyI64Core13 (recOf w).st (d2pFunnelErrProd (reOf w) xn)))
-            have hFold : ∀ n ≤ T.M, BitVec.ule ((List.range n).foldl (fun best k => let cur := d2pFunnelRowLbOrdDirty (reOf k) xn (recOf k); if BitVec.ule best cur then cur else best) 0#32) ubW = true := fun n => by
+            have hXF : rowHasNonFinW x T.K = false := (by cases h : rowHasNonFinW x T.K; rfl; dsimp [xn] at hFX; unfold bf16TwoPlaneXNormB32 at hFX; simp [h, posF32BitsIsNonFin] at hFX)
+            have hUbW := (bf16_two_plane_funnel_row_bounds_of_fields Q T eTop p.sg.toNat p.wg.toNat x w hwM rfl hEt hVal hX (fun c _ => quantizeBf16Tensor_tile_lookup false eTop T w c hEt hVal) (fun _ _ => (hRecProps w hwM hXF).2 hDW)).2 (by rw [← hReEq w hwM]; exact hFR) hFX
+            rw [← hReEq w hwM, ← (hRecProps w hwM hXF).1] at hUbW; let ubW := bf16ToOrderedU32 (stickyAccI64ToBf16RneCore13 (addUpStickyI64Core13 (recOf w).st (bf16TwoPlaneFunnelErrProd (reOf w) xn)))
+            have hFold : ∀ n ≤ T.M, BitVec.ule ((List.range n).foldl (fun best k => let cur := bf16TwoPlaneFunnelRowLbOrdDirty (reOf k) xn (recOf k); if BitVec.ule best cur then cur else best) 0#32) ubW = true := fun n => by
               induction n with | zero => intro _; simp [BitVec.ule] | succ k ih =>
                 intro hk; rw [List.range_succ, List.foldl_append, List.foldl_cons, List.foldl_nil]; dsimp only []; have hLB := hLbBound k (by omega); have hKW := (bf16ToOrderedU32_ule_iff _ _).mpr (hGold.2.1 k (by omega))
-                have hCur : BitVec.ule (d2pFunnelRowLbOrdDirty (reOf k) xn (recOf k)) ubW = true := by dsimp only [ubW, logits, reOf, xn, w] at hLB hKW hUbW ⊢; simp only [BitVec.ule, decide_eq_true_eq] at hLB hKW hUbW ⊢; omega
+                have hCur : BitVec.ule (bf16TwoPlaneFunnelRowLbOrdDirty (reOf k) xn (recOf k)) ubW = true := by dsimp only [ubW, logits, reOf, xn, w] at hLB hKW hUbW ⊢; simp only [BitVec.ule, decide_eq_true_eq] at hLB hKW hUbW ⊢; omega
                 split; (next => exact hCur); (next => exact ih (by omega))
-            unfold d2pFunnelRowKeep; simp only [hFR, hFX, Bool.or_self, Bool.false_eq_true, ↓reduceIte]; exact hFold T.M (Nat.le_refl _))); (next => rfl)
-      let isSurv := fun r => d2pFunnelRowKeepDirty (reOf r) xn (d2pFunnelMaxLbOrdDirty T.M reOf xn recOf) (recOf r)
-      have hSurvEq : argmaxOnSurvivorList (d2pFunnelSurvRows T.M isSurv) (fun r => execRowVulkan p Q eAct r x) = argmaxOnSurvivorList (d2pFunnelSurvRows T.M isSurv) logits := by
+            unfold bf16TwoPlaneFunnelRowKeep; simp only [hFR, hFX, Bool.or_self, Bool.false_eq_true, ↓reduceIte]; exact hFold T.M (Nat.le_refl _))); (next => rfl)
+      let isSurv := fun r => bf16TwoPlaneFunnelRowKeepDirty (reOf r) xn (bf16TwoPlaneFunnelMaxLbOrdDirty T.M reOf xn recOf) (recOf r)
+      have hSurvEq : argmaxOnSurvivorList (bf16TwoPlaneFunnelSurvRows T.M isSurv) (fun r => execRowVulkan p Q eAct r x) = argmaxOnSurvivorList (bf16TwoPlaneFunnelSurvRows T.M isSurv) logits := by
         unfold argmaxOnSurvivorList
         have hGen : ∀ (xs : List Nat) (acc : Option Nat), (∀ r ∈ xs, r < T.M) → (∀ b, acc = some b → b < T.M) →
             xs.foldl (fun a r => match a with | none => some r | some b => if bf16SignedOrderKey (execRowVulkan p Q eAct b x) < bf16SignedOrderKey (execRowVulkan p Q eAct r x) then some r else some b) acc =
@@ -11622,8 +11622,8 @@ theorem execExactFunnelVulkan_eq_native (p : VulkanProfile) (isPt : Bool) (eTop 
             intro acc hIn hAcc; have hyM : y < T.M := hIn y (List.Mem.head _)
             cases acc with | none => exact ih (some y) (fun u hu => hIn u (List.Mem.tail _ hu)) (fun _ h => by injection h with hE; omega) | some b =>
               simp only [List.foldl_cons, hRowEq b (hAcc b rfl), hRowEq y hyM]; split; (next => exact ih (some y) (fun u hu => hIn u (List.Mem.tail _ hu)) (fun _ h => by injection h with hE; omega)); (next => exact ih (some b) (fun u hu => hIn u (List.Mem.tail _ hu)) hAcc)
-        exact hGen _ none (fun r hr => by unfold d2pFunnelSurvRows at hr; exact List.mem_range.mp (List.mem_filter.mp hr).1) (fun _ h => by cases h)
-      change (argmaxOnSurvivorList (d2pFunnelSurvRows Q.M isSurv) (fun r => execRowVulkan p Q eAct r x)).getD 0 = argmaxBf16Rounded T.M logits
+        exact hGen _ none (fun r hr => by unfold bf16TwoPlaneFunnelSurvRows at hr; exact List.mem_range.mp (List.mem_filter.mp hr).1) (fun _ h => by cases h)
+      change (argmaxOnSurvivorList (bf16TwoPlaneFunnelSurvRows Q.M isSurv) (fun r => execRowVulkan p Q eAct r x)).getD 0 = argmaxBf16Rounded T.M logits
       have hQM : Q.M = T.M := rfl; rw [hQM, hSurvEq, hm, argmaxOnSurvivorList_eq_aux, argmaxFilteredBf16Aux_eq_unfiltered isSurv logits m hKeepW]; rfl)
   · simp only [Bool.true_or, ↓reduceIte]; exact argmaxBf16Rounded_congr T.M _ _ hRowEq
 
@@ -11771,7 +11771,7 @@ theorem standalone_end_to_end_multilayer_vulkan_forward_reverse_zero_flip_exact 
 
 /-! ## 7. Direct Vulkan `1.3+` / SPIR-V `1.6` Ops, Spec Limits, `<= 8` `bpw` Separation & Universal Symbolic Roofline -/
 
-def d2pPlaneABpwNum8 (pm : Nat) : Nat := 33 + 8 * pm
+def bf16TwoPlanePlaneABpwNum8 (pm : Nat) : Nat := 33 + 8 * pm
 
 /-- Algebraically derived `[16 × 64]` bank-conflict-padded ping-pong `SINT8` + active-subgroup
     `[16 × 16]` `3`-limb `CoopMat` output-staging + `EXP8_16` + bias-hoist shared-memory budget (`0` magic constants!):
@@ -11784,23 +11784,23 @@ def d2pPlaneABpwNum8 (pm : Nat) : Nat := 33 + 8 * pm
     - `8 B/lane` `StickyAccI64` + Stage `1/3A` reduction scratch (`8 * wgSize`).
     Total at `padCols = 16, nSgActive = 1, wg = 256`: `10,240 + 3,072 + 64 + 256 + 2,048 = 15,680 B ≤ 16,384 B`
     (`704 B` headroom under Vulkan `1.3` minimum!). -/
-def d2pTileRows : Nat := 16
-def d2pTileCols : Nat := 64
-def d2pTilePadCols : Nat := 16
-def d2pPingPongStages : Nat := 2
-def d2pNumLimbs : Nat := 2
-def d2pPingPongPaddedTileBytes (padCols : Nat) : Nat :=
-  d2pPingPongStages * d2pNumLimbs * (d2pTileRows * (d2pTileCols + padCols) * 1)
-def d2pPingPongS8TileBytes : Nat := d2pPingPongPaddedTileBytes d2pTilePadCols
-def d2pCoopMatOutStageBytes : Nat := 3 * 16 * 16 * 4
-def d2pExpMetaLdsBytes : Nat := d2pPingPongStages * 2 * d2pTileRows * 1
-def d2pBiasHoistLdsBytes : Nat := 4 * 16 * 4
-def d2pVerifySharedMemParameterized (padCols nSgActive wgSize : Nat) : Nat :=
-  2 * d2pPingPongPaddedTileBytes padCols + nSgActive * d2pCoopMatOutStageBytes +
-    d2pExpMetaLdsBytes + d2pBiasHoistLdsBytes + 8 * wgSize
-def d2pVerifySharedMemForWg (wgSize : Nat) : Nat :=
-  d2pVerifySharedMemParameterized d2pTilePadCols 1 wgSize
-def d2pStage3SharedMemForWg (wgSize : Nat) : Nat := 16 * wgSize
+def bf16TwoPlaneTileRows : Nat := 16
+def bf16TwoPlaneTileCols : Nat := 64
+def bf16TwoPlaneTilePadCols : Nat := 16
+def bf16TwoPlanePingPongStages : Nat := 2
+def bf16TwoPlaneNumLimbs : Nat := 2
+def bf16TwoPlanePingPongPaddedTileBytes (padCols : Nat) : Nat :=
+  bf16TwoPlanePingPongStages * bf16TwoPlaneNumLimbs * (bf16TwoPlaneTileRows * (bf16TwoPlaneTileCols + padCols) * 1)
+def bf16TwoPlanePingPongS8TileBytes : Nat := bf16TwoPlanePingPongPaddedTileBytes bf16TwoPlaneTilePadCols
+def bf16TwoPlaneCoopMatOutStageBytes : Nat := 3 * 16 * 16 * 4
+def bf16TwoPlaneExpMetaLdsBytes : Nat := bf16TwoPlanePingPongStages * 2 * bf16TwoPlaneTileRows * 1
+def bf16TwoPlaneBiasHoistLdsBytes : Nat := 4 * 16 * 4
+def bf16TwoPlaneVerifySharedMemParameterized (padCols nSgActive wgSize : Nat) : Nat :=
+  2 * bf16TwoPlanePingPongPaddedTileBytes padCols + nSgActive * bf16TwoPlaneCoopMatOutStageBytes +
+    bf16TwoPlaneExpMetaLdsBytes + bf16TwoPlaneBiasHoistLdsBytes + 8 * wgSize
+def bf16TwoPlaneVerifySharedMemForWg (wgSize : Nat) : Nat :=
+  bf16TwoPlaneVerifySharedMemParameterized bf16TwoPlaneTilePadCols 1 wgSize
+def bf16TwoPlaneStage3SharedMemForWg (wgSize : Nat) : Nat := 16 * wgSize
 
 /-- Guaranteed core Vulkan `1.3` specification limits (Khronos Vulkan `1.3` §48.1) & SPIR-V `1.6` op floor:
     - **Vulkan `1.3` Core (`0` extensions needed):** `maxComputeSharedMemorySize >= 16,384 B`,
@@ -11819,8 +11819,8 @@ def spirv16MinIntDotBits : Nat := 8
 
 /-- Negative LDS bound: naive `8`-subgroup simultaneous `[16 × 16 × 3]` `SINT32` `CoopMat` staging exceeds `16,384 B`. -/
 theorem naive_8sg_concurrent_coopmat_lds_exceeds_vk13_min (wgSize : Nat) :
-    vk13MinSharedMemBytes < d2pVerifySharedMemParameterized d2pTilePadCols 8 wgSize := by
-  unfold vk13MinSharedMemBytes d2pVerifySharedMemParameterized d2pPingPongPaddedTileBytes d2pTilePadCols d2pPingPongStages d2pNumLimbs d2pTileRows d2pTileCols d2pCoopMatOutStageBytes d2pExpMetaLdsBytes d2pBiasHoistLdsBytes; omega
+    vk13MinSharedMemBytes < bf16TwoPlaneVerifySharedMemParameterized bf16TwoPlaneTilePadCols 8 wgSize := by
+  unfold vk13MinSharedMemBytes bf16TwoPlaneVerifySharedMemParameterized bf16TwoPlanePingPongPaddedTileBytes bf16TwoPlaneTilePadCols bf16TwoPlanePingPongStages bf16TwoPlaneNumLimbs bf16TwoPlaneTileRows bf16TwoPlaneTileCols bf16TwoPlaneCoopMatOutStageBytes bf16TwoPlaneExpMetaLdsBytes bf16TwoPlaneBiasHoistLdsBytes; omega
 
 def requiresOnlyVulkan13Core (p : VulkanProfile) : Bool :=
   (p.tier == .tierC) && (p.storage == .storageCore13) && decide (p.wg.toNat ≤ vk13MinWorkgroupInvocations)
@@ -11861,8 +11861,8 @@ def DecodeEffectiveBpwLe8 (d : AbstractDecodeParams) : Prop := d.alphaDen * deco
 def DecodeBeatsNativeBf16 (d : AbstractDecodeParams) : Prop := d.alphaDen * decodeCycleBytesNum320 d < 640 * d.rhoDen * (d.alphaDen + d.alphaNum) * decodeTotalParams d
 def DecodeSlowerThanNativeBf16 (d : AbstractDecodeParams) : Prop := 640 * d.rhoDen * (d.alphaDen + d.alphaNum) * decodeTotalParams d < d.alphaDen * decodeCycleBytesNum320 d
 
-def universalD2pDecodeParams (pTrunk pLm pPassthru pm bpwABNum bpwStage13Num8 bKvPerStepNum8 K alphaNum alphaDen : Nat) : AbstractDecodeParams :=
-  { pTrunk := pTrunk, pLm := pLm, pPassthru := pPassthru, bpwANum := d2pPlaneABpwNum8 pm, bpwABNum := bpwABNum,
+def universalBf16TwoPlaneDecodeParams (pTrunk pLm pPassthru pm bpwABNum bpwStage13Num8 bKvPerStepNum8 K alphaNum alphaDen : Nat) : AbstractDecodeParams :=
+  { pTrunk := pTrunk, pLm := pLm, pPassthru := pPassthru, bpwANum := bf16TwoPlanePlaneABpwNum8 pm, bpwABNum := bpwABNum,
     bpwStage13Num8 := bpwStage13Num8, bKvPerStepNum8 := bKvPerStepNum8, burstK := K, alphaNum := alphaNum, alphaDen := alphaDen, rhoNum := 1, rhoDen := 100 }
 
 /-- Symbolic Necessary-and-Sufficient Acceptance + KV-Cache Law (`decode_effective_bpw_le8_iff_alpha_and_kv`). -/
@@ -11890,8 +11890,8 @@ theorem decode_effective_bpw_le8_iff_alpha_and_kv (d : AbstractDecodeParams) :
     rw [hScaleL, hScaleR] at hComb; exact False.elim (Nat.not_lt_of_ge hComb hLtMul)
 
 theorem decode_effective_bpw_gt16_when_spec_fails (pTrunk pLm : Nat) (hPos : 0 < pTrunk + pLm) :
-    DecodeSlowerThanNativeBf16 (universalD2pDecodeParams pTrunk pLm 0 d2pCanonicalPm 243 8 0 9 2 1) := by
-  unfold DecodeSlowerThanNativeBf16 decodeCycleBytesNum320 decodeTotalParams universalD2pDecodeParams d2pPlaneABpwNum8 d2pCanonicalPm; dsimp only []; omega
+    DecodeSlowerThanNativeBf16 (universalBf16TwoPlaneDecodeParams pTrunk pLm 0 bf16TwoPlaneCanonicalPm 243 8 0 9 2 1) := by
+  unfold DecodeSlowerThanNativeBf16 decodeCycleBytesNum320 decodeTotalParams universalBf16TwoPlaneDecodeParams bf16TwoPlanePlaneABpwNum8 bf16TwoPlaneCanonicalPm; dsimp only []; omega
 
 theorem decode_effective_bpw_le8_general_sufficient (d : AbstractDecodeParams) (hRhoLe : d.rhoNum ≤ d.rhoDen)
     (hALeAB : 5 * d.bpwANum ≤ 2 * d.bpwABNum + 40 * d.bpwStage13Num8)
@@ -12008,74 +12008,74 @@ theorem core13Sdot4x8Fallback32_spec (wWord xWord acc : BitVec 32) :
   (conv => lhs; unfold core13Sdot4x8Fallback32; rw [hExt wWord 0, hExt xWord 0, hExt wWord 1, hExt xWord 1, hExt wWord 2, hExt xWord 2, hExt wWord 3, hExt xWord 3, ← BitVec.ofInt_toInt (x := acc), hMul, hMul, hMul, hMul, hAdd, hAdd, hAdd, hAdd, show (((acc.toInt + s8OfU32Byte wWord.toNat 0 * s8OfU32Byte xWord.toNat 0) + s8OfU32Byte wWord.toNat 1 * s8OfU32Byte xWord.toNat 1) + s8OfU32Byte wWord.toNat 2 * s8OfU32Byte xWord.toNat 2) + s8OfU32Byte wWord.toNat 3 * s8OfU32Byte xWord.toNat 3 = acc.toInt + sdot4x8PackedVal wWord.toNat xWord.toNat by unfold sdot4x8PackedVal; omega])
   exact bv32_toInt_ofInt_signed _ hIn
 
-/-- Direct GLSL `BitVec 32` `4`-lane `pa8 + m_lo3` → packed `SINT8` limbs & `3`-constant-shift `O(1)` `pa8 + m_lo3 → 2×BF16`. -/
-def extractMlo3At32 (mLoB0 mLoB1 mLoB2 : BitVec 32) (sh : Nat) : BitVec 32 := ((mLoB0 >>> sh) &&& 1#32) ||| (((mLoB1 >>> sh) &&& 1#32) <<< 1) ||| (((mLoB2 >>> sh) &&& 1#32) <<< 2)
-def decodePa8Mlo3ZDense32 (pa8 mLo3 : BitVec 32) : BitVec 32 :=
-  let sde4 := (pa8 >>> 4) &&& 0xF#32; let mant7 := ((pa8 &&& 0xF#32) <<< 3) ||| (mLo3 &&& 0x7#32);
+/-- Direct GLSL `BitVec 32` `4`-lane `planeAByte + m_lo3` → packed `SINT8` limbs & `3`-constant-shift `O(1)` `planeAByte + m_lo3 → 2×BF16`. -/
+def extractMantLo3At32 (mLoB0 mLoB1 mLoB2 : BitVec 32) (sh : Nat) : BitVec 32 := ((mLoB0 >>> sh) &&& 1#32) ||| (((mLoB1 >>> sh) &&& 1#32) <<< 1) ||| (((mLoB2 >>> sh) &&& 1#32) <<< 2)
+def decodePlaneAByteMantLo3ZDense32 (planeAByte mantLo3 : BitVec 32) : BitVec 32 :=
+  let sde4 := (planeAByte >>> 4) &&& 0xF#32; let mant7 := ((planeAByte &&& 0xF#32) <<< 3) ||| (mantLo3 &&& 0x7#32);
   if sde4 == 7#32 && mant7 == 0#32 then 0#32 else let mag := (0x80#32 ||| mant7) <<< (7 - (sde4 &&& 0x7#32).toNat); if (sde4 &&& 0x8#32) != 0#32 then -mag else mag
-def unpackPa8x4Mlo3ToSint8Limbs32 (pa8x4 mLoB0 mLoB1 mLoB2 : BitVec 32) (bitBase : Nat) : BitVec 32 × BitVec 32 :=
-  let z0 := decodePa8Mlo3ZDense32 (pa8x4 &&& 0xFF#32) (extractMlo3At32 mLoB0 mLoB1 mLoB2 bitBase); let z1 := decodePa8Mlo3ZDense32 ((pa8x4 >>> 8) &&& 0xFF#32) (extractMlo3At32 mLoB0 mLoB1 mLoB2 (bitBase + 1));
-  let z2 := decodePa8Mlo3ZDense32 ((pa8x4 >>> 16) &&& 0xFF#32) (extractMlo3At32 mLoB0 mLoB1 mLoB2 (bitBase + 2)); let z3 := decodePa8Mlo3ZDense32 ((pa8x4 >>> 24) &&& 0xFF#32) (extractMlo3At32 mLoB0 mLoB1 mLoB2 (bitBase + 3));
+def unpackPlaneAByteX4MantLo3ToSint8Limbs32 (planeAByteX4 mLoB0 mLoB1 mLoB2 : BitVec 32) (bitBase : Nat) : BitVec 32 × BitVec 32 :=
+  let z0 := decodePlaneAByteMantLo3ZDense32 (planeAByteX4 &&& 0xFF#32) (extractMantLo3At32 mLoB0 mLoB1 mLoB2 bitBase); let z1 := decodePlaneAByteMantLo3ZDense32 ((planeAByteX4 >>> 8) &&& 0xFF#32) (extractMantLo3At32 mLoB0 mLoB1 mLoB2 (bitBase + 1));
+  let z2 := decodePlaneAByteMantLo3ZDense32 ((planeAByteX4 >>> 16) &&& 0xFF#32) (extractMantLo3At32 mLoB0 mLoB1 mLoB2 (bitBase + 2)); let z3 := decodePlaneAByteMantLo3ZDense32 ((planeAByteX4 >>> 24) &&& 0xFF#32) (extractMantLo3At32 mLoB0 mLoB1 mLoB2 (bitBase + 3));
   ((((z0 >>> 8) &&& 0xFF#32) ||| (((z1 >>> 8) &&& 0xFF#32) <<< 8) ||| (((z2 >>> 8) &&& 0xFF#32) <<< 16) ||| (((z3 >>> 8) &&& 0xFF#32) <<< 24)),
    (((z0 + 0x80#32) &&& 0xFF#32) ||| (((z1 + 0x80#32) &&& 0xFF#32) <<< 8) ||| (((z2 + 0x80#32) &&& 0xFF#32) <<< 16) ||| (((z3 + 0x80#32) &&& 0xFF#32) <<< 24)))
-def decodePa8Mlo3ToBf16_32 (eTop8 pa8 mLo3 : BitVec 32) : BitVec 32 :=
-  let eTop := eTop8 &&& 0xFF#32; let sde4 := (pa8 >>> 4) &&& 0xF#32; let mant7 := ((pa8 &&& 0xF#32) <<< 3) ||| (mLo3 &&& 0x7#32);
-  if eTop == 0#32 || (sde4 == 7#32 && mant7 == 0#32) then 0#32 else ((pa8 &&& 0x80#32) <<< 8) ||| ((eTop - ((pa8 >>> 4) &&& 0x7#32)) <<< 7) ||| mant7
-def unpackPa8x4Mlo3ToBf16x2_32 (eTop8 pa8x4 mLoB0 mLoB1 mLoB2 : BitVec 32) (bitBase : Nat) : BitVec 32 × BitVec 32 :=
-  let b0 := decodePa8Mlo3ToBf16_32 eTop8 (pa8x4 &&& 0xFF#32) (extractMlo3At32 mLoB0 mLoB1 mLoB2 bitBase); let b1 := decodePa8Mlo3ToBf16_32 eTop8 ((pa8x4 >>> 8) &&& 0xFF#32) (extractMlo3At32 mLoB0 mLoB1 mLoB2 (bitBase + 1));
-  let b2 := decodePa8Mlo3ToBf16_32 eTop8 ((pa8x4 >>> 16) &&& 0xFF#32) (extractMlo3At32 mLoB0 mLoB1 mLoB2 (bitBase + 2)); let b3 := decodePa8Mlo3ToBf16_32 eTop8 ((pa8x4 >>> 24) &&& 0xFF#32) (extractMlo3At32 mLoB0 mLoB1 mLoB2 (bitBase + 3));
+def decodePlaneAByteMantLo3ToBf16_32 (eTop8 planeAByte mantLo3 : BitVec 32) : BitVec 32 :=
+  let eTop := eTop8 &&& 0xFF#32; let sde4 := (planeAByte >>> 4) &&& 0xF#32; let mant7 := ((planeAByte &&& 0xF#32) <<< 3) ||| (mantLo3 &&& 0x7#32);
+  if eTop == 0#32 || (sde4 == 7#32 && mant7 == 0#32) then 0#32 else ((planeAByte &&& 0x80#32) <<< 8) ||| ((eTop - ((planeAByte >>> 4) &&& 0x7#32)) <<< 7) ||| mant7
+def unpackPlaneAByteX4MantLo3ToBf16x2_32 (eTop8 planeAByteX4 mLoB0 mLoB1 mLoB2 : BitVec 32) (bitBase : Nat) : BitVec 32 × BitVec 32 :=
+  let b0 := decodePlaneAByteMantLo3ToBf16_32 eTop8 (planeAByteX4 &&& 0xFF#32) (extractMantLo3At32 mLoB0 mLoB1 mLoB2 bitBase); let b1 := decodePlaneAByteMantLo3ToBf16_32 eTop8 ((planeAByteX4 >>> 8) &&& 0xFF#32) (extractMantLo3At32 mLoB0 mLoB1 mLoB2 (bitBase + 1));
+  let b2 := decodePlaneAByteMantLo3ToBf16_32 eTop8 ((planeAByteX4 >>> 16) &&& 0xFF#32) (extractMantLo3At32 mLoB0 mLoB1 mLoB2 (bitBase + 2)); let b3 := decodePlaneAByteMantLo3ToBf16_32 eTop8 ((planeAByteX4 >>> 24) &&& 0xFF#32) (extractMantLo3At32 mLoB0 mLoB1 mLoB2 (bitBase + 3));
   (b0 ||| (b1 <<< 16), b2 ||| (b3 <<< 16))
 
-private theorem decodePa8Mlo3ZDense32_eq (pa8 mLo3 : BitVec 32) :
-    let sde4 := ((pa8 >>> 4) &&& 0xF#32).toNat; let mHi4 := (pa8 &&& 0xF#32).toNat; let mLo := (mLo3 &&& 0x7#32).toNat; let z := decodeD2pBf16ZDense d2pCanonicalPm sde4 mHi4 mLo;
-    decodePa8Mlo3ZDense32 pa8 mLo3 = BitVec.ofInt 32 z ∧ -32640 ≤ z ∧ z ≤ 32640 ∧ (((decodePa8Mlo3ZDense32 pa8 mLo3) >>> 8) &&& 0xFF#32).toNat = (d2pSplitWHi z % 256).toNat ∧ (((decodePa8Mlo3ZDense32 pa8 mLo3) + 0x80#32) &&& 0xFF#32).toNat = (d2pSplitLoSigned z % 256).toNat := by
-  have hS : ((pa8 >>> 4) &&& 0xF#32).toNat < 16 := by rw [BitVec.toNat_and, show (0xF#32 : BitVec 32).toNat = 2 ^ 4 - 1 from rfl, Nat.and_two_pow_sub_one_eq_mod]; exact Nat.mod_lt _ (by decide)
-  have hH : (pa8 &&& 0xF#32).toNat < 16 := by rw [BitVec.toNat_and, show (0xF#32 : BitVec 32).toNat = 2 ^ 4 - 1 from rfl, Nat.and_two_pow_sub_one_eq_mod]; exact Nat.mod_lt _ (by decide)
-  have hL : (mLo3 &&& 0x7#32).toNat < 8 := by rw [BitVec.toNat_and, show (0x7#32 : BitVec 32).toNat = 2 ^ 3 - 1 from rfl, Nat.and_two_pow_sub_one_eq_mod]; exact Nat.mod_lt _ (by decide)
-  let sde4 := ((pa8 >>> 4) &&& 0xF#32).toNat; let mHi4 := (pa8 &&& 0xF#32).toNat; let mLo := (mLo3 &&& 0x7#32).toNat
-  have hM7 : (((pa8 &&& 0xF#32) <<< 3) ||| (mLo3 &&& 0x7#32)).toNat = d2pReconstructMant7 d2pCanonicalPm mHi4 mLo := by rw [bv32_shl_or_toNat _ _ 3 hL (by omega)]; unfold d2pReconstructMant7 d2pCanonicalPm; omega
-  have hDe : (((pa8 >>> 4) &&& 0xF#32) &&& 0x7#32).toNat = sde4 % 8 := by rw [BitVec.toNat_and, show (0x7#32 : BitVec 32).toNat = 2 ^ 3 - 1 from rfl, Nat.and_two_pow_sub_one_eq_mod]
-  have hSg : (((((pa8 >>> 4) &&& 0xF#32) &&& 0x8#32) != 0#32) = true) ↔ sde4 / 8 % 2 = 1 := by
-    have h8 : (((pa8 >>> 4) &&& 0xF#32) &&& 0x8#32).toNat = (sde4 / 8 % 2) * 8 := by
+private theorem decodePlaneAByteMantLo3ZDense32_eq (planeAByte mantLo3 : BitVec 32) :
+    let sde4 := ((planeAByte >>> 4) &&& 0xF#32).toNat; let mHi4 := (planeAByte &&& 0xF#32).toNat; let mLo := (mantLo3 &&& 0x7#32).toNat; let z := decodeBf16TwoPlaneZDense bf16TwoPlaneCanonicalPm sde4 mHi4 mLo;
+    decodePlaneAByteMantLo3ZDense32 planeAByte mantLo3 = BitVec.ofInt 32 z ∧ -32640 ≤ z ∧ z ≤ 32640 ∧ (((decodePlaneAByteMantLo3ZDense32 planeAByte mantLo3) >>> 8) &&& 0xFF#32).toNat = (bf16TwoPlaneSplitWHi z % 256).toNat ∧ (((decodePlaneAByteMantLo3ZDense32 planeAByte mantLo3) + 0x80#32) &&& 0xFF#32).toNat = (bf16TwoPlaneSplitLoSigned z % 256).toNat := by
+  have hS : ((planeAByte >>> 4) &&& 0xF#32).toNat < 16 := by rw [BitVec.toNat_and, show (0xF#32 : BitVec 32).toNat = 2 ^ 4 - 1 from rfl, Nat.and_two_pow_sub_one_eq_mod]; exact Nat.mod_lt _ (by decide)
+  have hH : (planeAByte &&& 0xF#32).toNat < 16 := by rw [BitVec.toNat_and, show (0xF#32 : BitVec 32).toNat = 2 ^ 4 - 1 from rfl, Nat.and_two_pow_sub_one_eq_mod]; exact Nat.mod_lt _ (by decide)
+  have hL : (mantLo3 &&& 0x7#32).toNat < 8 := by rw [BitVec.toNat_and, show (0x7#32 : BitVec 32).toNat = 2 ^ 3 - 1 from rfl, Nat.and_two_pow_sub_one_eq_mod]; exact Nat.mod_lt _ (by decide)
+  let sde4 := ((planeAByte >>> 4) &&& 0xF#32).toNat; let mHi4 := (planeAByte &&& 0xF#32).toNat; let mLo := (mantLo3 &&& 0x7#32).toNat
+  have hM7 : (((planeAByte &&& 0xF#32) <<< 3) ||| (mantLo3 &&& 0x7#32)).toNat = bf16TwoPlaneReconstructMant7 bf16TwoPlaneCanonicalPm mHi4 mLo := by rw [bv32_shl_or_toNat _ _ 3 hL (by omega)]; unfold bf16TwoPlaneReconstructMant7 bf16TwoPlaneCanonicalPm; omega
+  have hDe : (((planeAByte >>> 4) &&& 0xF#32) &&& 0x7#32).toNat = sde4 % 8 := by rw [BitVec.toNat_and, show (0x7#32 : BitVec 32).toNat = 2 ^ 3 - 1 from rfl, Nat.and_two_pow_sub_one_eq_mod]
+  have hSg : (((((planeAByte >>> 4) &&& 0xF#32) &&& 0x8#32) != 0#32) = true) ↔ sde4 / 8 % 2 = 1 := by
+    have h8 : (((planeAByte >>> 4) &&& 0xF#32) &&& 0x8#32).toNat = (sde4 / 8 % 2) * 8 := by
       have hC : sde4 = 0 ∨ sde4 = 1 ∨ sde4 = 2 ∨ sde4 = 3 ∨ sde4 = 4 ∨ sde4 = 5 ∨ sde4 = 6 ∨ sde4 = 7 ∨ sde4 = 8 ∨ sde4 = 9 ∨ sde4 = 10 ∨ sde4 = 11 ∨ sde4 = 12 ∨ sde4 = 13 ∨ sde4 = 14 ∨ sde4 = 15 := by omega
       rw [BitVec.toNat_and]; change sde4 &&& 8 = _; rcases hC with h | h | h | h | h | h | h | h | h | h | h | h | h | h | h | h <;> rw [h] <;> decide
-    constructor; (next => intro hB; have hNe : (((pa8 >>> 4) &&& 0xF#32) &&& 0x8#32).toNat ≠ 0 := fun h0 => bne_iff_ne.mp hB (BitVec.eq_of_toNat_eq h0); omega); (next => intro h1; exact bne_iff_ne.mpr fun hE => by have h0 := congrArg BitVec.toNat hE; change (((pa8 >>> 4) &&& 0xF#32) &&& 0x8#32).toNat = 0 at h0; omega)
-  have hM7Lt : d2pReconstructMant7 d2pCanonicalPm mHi4 mLo < 128 := by unfold d2pReconstructMant7 d2pCanonicalPm; omega
+    constructor; (next => intro hB; have hNe : (((planeAByte >>> 4) &&& 0xF#32) &&& 0x8#32).toNat ≠ 0 := fun h0 => bne_iff_ne.mp hB (BitVec.eq_of_toNat_eq h0); omega); (next => intro h1; exact bne_iff_ne.mpr fun hE => by have h0 := congrArg BitVec.toNat hE; change (((planeAByte >>> 4) &&& 0xF#32) &&& 0x8#32).toNat = 0 at h0; omega)
+  have hM7Lt : bf16TwoPlaneReconstructMant7 bf16TwoPlaneCanonicalPm mHi4 mLo < 128 := by unfold bf16TwoPlaneReconstructMant7 bf16TwoPlaneCanonicalPm; omega
   have hP : 2 ^ (7 - sde4 % 8) ≤ 128 := Nat.le_trans (Nat.pow_le_pow_right (by omega) (by omega : 7 - sde4 % 8 ≤ 7)) (by decide)
-  have hB : (128 + d2pReconstructMant7 d2pCanonicalPm mHi4 mLo) * 2 ^ (7 - sde4 % 8) ≤ 32640 := Nat.le_trans (Nat.mul_le_mul (by omega : 128 + d2pReconstructMant7 d2pCanonicalPm mHi4 mLo ≤ 255) hP) (by decide)
-  have hMag : ((0x80#32 ||| (((pa8 &&& 0xF#32) <<< 3) ||| (mLo3 &&& 0x7#32))) <<< (7 - sde4 % 8)).toNat = (128 + d2pReconstructMant7 d2pCanonicalPm mHi4 mLo) * 2 ^ (7 - sde4 % 8) := by
-    have hOr128 : (0x80#32 ||| (((pa8 &&& 0xF#32) <<< 3) ||| (mLo3 &&& 0x7#32))).toNat = 128 + d2pReconstructMant7 d2pCanonicalPm mHi4 mLo := by
+  have hB : (128 + bf16TwoPlaneReconstructMant7 bf16TwoPlaneCanonicalPm mHi4 mLo) * 2 ^ (7 - sde4 % 8) ≤ 32640 := Nat.le_trans (Nat.mul_le_mul (by omega : 128 + bf16TwoPlaneReconstructMant7 bf16TwoPlaneCanonicalPm mHi4 mLo ≤ 255) hP) (by decide)
+  have hMag : ((0x80#32 ||| (((planeAByte &&& 0xF#32) <<< 3) ||| (mantLo3 &&& 0x7#32))) <<< (7 - sde4 % 8)).toNat = (128 + bf16TwoPlaneReconstructMant7 bf16TwoPlaneCanonicalPm mHi4 mLo) * 2 ^ (7 - sde4 % 8) := by
+    have hOr128 : (0x80#32 ||| (((planeAByte &&& 0xF#32) <<< 3) ||| (mantLo3 &&& 0x7#32))).toNat = 128 + bf16TwoPlaneReconstructMant7 bf16TwoPlaneCanonicalPm mHi4 mLo := by
       rw [show (0x80#32 : BitVec 32) = 1#32 <<< 7 from rfl, bv32_shl_or_toNat 1#32 _ 7 (by rw [hM7]; exact hM7Lt) (by decide), hM7]; rfl
     rw [BitVec.toNat_shiftLeft, hOr128, Nat.shiftLeft_eq]; exact Nat.mod_eq_of_lt (by omega)
-  have hZPair : decodePa8Mlo3ZDense32 pa8 mLo3 = BitVec.ofInt 32 (decodeD2pBf16ZDense d2pCanonicalPm sde4 mHi4 mLo) ∧ -32640 ≤ decodeD2pBf16ZDense d2pCanonicalPm sde4 mHi4 mLo ∧ decodeD2pBf16ZDense d2pCanonicalPm sde4 mHi4 mLo ≤ 32640 := by
-    unfold decodePa8Mlo3ZDense32 decodeD2pBf16ZDense; dsimp only []
-    have e1 : (((pa8 >>> 4) &&& 0xF#32) == 7#32) = (sde4 == 7) := by by_cases h7 : sde4 = 7; (next => rw [beq_iff_eq.mpr h7]; exact beq_iff_eq.mpr (BitVec.eq_of_toNat_eq h7)); (next => rw [beq_false_of_ne h7]; exact beq_false_of_ne fun hE => h7 (congrArg BitVec.toNat hE))
-    have e2 : ((((pa8 &&& 0xF#32) <<< 3) ||| (mLo3 &&& 0x7#32)) == 0#32) = (d2pReconstructMant7 d2pCanonicalPm mHi4 mLo == 0) := by by_cases h0 : d2pReconstructMant7 d2pCanonicalPm mHi4 mLo = 0; (next => rw [beq_iff_eq.mpr h0]; exact beq_iff_eq.mpr (BitVec.eq_of_toNat_eq (by rw [hM7, h0]; rfl))); (next => rw [beq_false_of_ne h0]; exact beq_false_of_ne fun hE => h0 (by have := congrArg BitVec.toNat hE; rw [hM7] at this; exact this))
-    rw [e1, e2, hDe]; by_cases hSent : (sde4 == 7 && d2pReconstructMant7 d2pCanonicalPm mHi4 mLo == 0) = true; (next => simp [hSent]);
+  have hZPair : decodePlaneAByteMantLo3ZDense32 planeAByte mantLo3 = BitVec.ofInt 32 (decodeBf16TwoPlaneZDense bf16TwoPlaneCanonicalPm sde4 mHi4 mLo) ∧ -32640 ≤ decodeBf16TwoPlaneZDense bf16TwoPlaneCanonicalPm sde4 mHi4 mLo ∧ decodeBf16TwoPlaneZDense bf16TwoPlaneCanonicalPm sde4 mHi4 mLo ≤ 32640 := by
+    unfold decodePlaneAByteMantLo3ZDense32 decodeBf16TwoPlaneZDense; dsimp only []
+    have e1 : (((planeAByte >>> 4) &&& 0xF#32) == 7#32) = (sde4 == 7) := by by_cases h7 : sde4 = 7; (next => rw [beq_iff_eq.mpr h7]; exact beq_iff_eq.mpr (BitVec.eq_of_toNat_eq h7)); (next => rw [beq_false_of_ne h7]; exact beq_false_of_ne fun hE => h7 (congrArg BitVec.toNat hE))
+    have e2 : ((((planeAByte &&& 0xF#32) <<< 3) ||| (mantLo3 &&& 0x7#32)) == 0#32) = (bf16TwoPlaneReconstructMant7 bf16TwoPlaneCanonicalPm mHi4 mLo == 0) := by by_cases h0 : bf16TwoPlaneReconstructMant7 bf16TwoPlaneCanonicalPm mHi4 mLo = 0; (next => rw [beq_iff_eq.mpr h0]; exact beq_iff_eq.mpr (BitVec.eq_of_toNat_eq (by rw [hM7, h0]; rfl))); (next => rw [beq_false_of_ne h0]; exact beq_false_of_ne fun hE => h0 (by have := congrArg BitVec.toNat hE; rw [hM7] at this; exact this))
+    rw [e1, e2, hDe]; by_cases hSent : (sde4 == 7 && bf16TwoPlaneReconstructMant7 bf16TwoPlaneCanonicalPm mHi4 mLo == 0) = true; (next => simp [hSent]);
     (next =>
-      simp only [hSent, Bool.false_eq_true, ↓reduceIte]; let M := (128 + d2pReconstructMant7 d2pCanonicalPm mHi4 mLo) * 2 ^ (7 - sde4 % 8)
-      have hMagBv : (0x80#32 ||| (((pa8 &&& 0xF#32) <<< 3) ||| (mLo3 &&& 0x7#32))) <<< (7 - sde4 % 8) = BitVec.ofInt 32 (M : Int) := by apply BitVec.eq_of_toNat_eq; rw [hMag, BitVec.ofInt_natCast, BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by omega : M < 2 ^ 32)]
+      simp only [hSent, Bool.false_eq_true, ↓reduceIte]; let M := (128 + bf16TwoPlaneReconstructMant7 bf16TwoPlaneCanonicalPm mHi4 mLo) * 2 ^ (7 - sde4 % 8)
+      have hMagBv : (0x80#32 ||| (((planeAByte &&& 0xF#32) <<< 3) ||| (mantLo3 &&& 0x7#32))) <<< (7 - sde4 % 8) = BitVec.ofInt 32 (M : Int) := by apply BitVec.eq_of_toNat_eq; rw [hMag, BitVec.ofInt_natCast, BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by omega : M < 2 ^ 32)]
       rw [hMagBv]; by_cases hs : sde4 / 8 % 2 = 1;
       (next => simp only [hSg.mpr hs, beq_iff_eq.mpr hs, ↓reduceIte]; refine ⟨?_, by omega, by omega⟩; apply BitVec.eq_of_toInt_eq; rw [BitVec.toInt_neg, bv32_toInt_ofInt_signed (M : Int) (by unfold InSigned32; omega), Int.bmod_eq_of_le (by omega) (by omega), bv32_toInt_ofInt_signed (-(M : Int)) (by unfold InSigned32; omega)]);
-      (next => have hF : ((((pa8 >>> 4) &&& 0xF#32) &&& 0x8#32) != 0#32) = false := Bool.eq_false_iff.mpr fun hT => hs (hSg.mp hT); simp only [hF, beq_false_of_ne hs, Bool.false_eq_true, ↓reduceIte]; exact ⟨rfl, by omega, by omega⟩))
-  let z := decodeD2pBf16ZDense d2pCanonicalPm sde4 mHi4 mLo
+      (next => have hF : ((((planeAByte >>> 4) &&& 0xF#32) &&& 0x8#32) != 0#32) = false := Bool.eq_false_iff.mpr fun hT => hs (hSg.mp hT); simp only [hF, beq_false_of_ne hs, Bool.false_eq_true, ↓reduceIte]; exact ⟨rfl, by omega, by omega⟩))
+  let z := decodeBf16TwoPlaneZDense bf16TwoPlaneCanonicalPm sde4 mHi4 mLo
   have hz1 : -32640 ≤ z := hZPair.2.1; have hz2 : z ≤ 32640 := hZPair.2.2
   have hToNat : (BitVec.ofInt 32 z).toNat = ((z + 4294967296) % 4294967296).toNat := by rw [BitVec.toNat_ofInt]; congr 1; omega
   refine ⟨hZPair.1, hz1, hz2, ?_, ?_⟩
-  · rw [hZPair.1, BitVec.toNat_and, BitVec.toNat_ushiftRight, hToNat, Nat.shiftRight_eq_div_pow, show (0xFF#32 : BitVec 32).toNat = 2 ^ 8 - 1 from rfl, Nat.and_two_pow_sub_one_eq_mod]; dsimp only [z, sde4, mHi4, mLo] at hz1 hz2 ⊢; unfold d2pSplitWHi; omega
-  · rw [hZPair.1, BitVec.toNat_and, BitVec.toNat_add, hToNat, show (0x80#32 : BitVec 32).toNat = 128 from rfl, show (0xFF#32 : BitVec 32).toNat = 2 ^ 8 - 1 from rfl, Nat.and_two_pow_sub_one_eq_mod]; dsimp only [z, sde4, mHi4, mLo] at hz1 hz2 ⊢; unfold d2pSplitLoSigned d2pSplitWLo; omega
+  · rw [hZPair.1, BitVec.toNat_and, BitVec.toNat_ushiftRight, hToNat, Nat.shiftRight_eq_div_pow, show (0xFF#32 : BitVec 32).toNat = 2 ^ 8 - 1 from rfl, Nat.and_two_pow_sub_one_eq_mod]; dsimp only [z, sde4, mHi4, mLo] at hz1 hz2 ⊢; unfold bf16TwoPlaneSplitWHi; omega
+  · rw [hZPair.1, BitVec.toNat_and, BitVec.toNat_add, hToNat, show (0x80#32 : BitVec 32).toNat = 128 from rfl, show (0xFF#32 : BitVec 32).toNat = 2 ^ 8 - 1 from rfl, Nat.and_two_pow_sub_one_eq_mod]; dsimp only [z, sde4, mHi4, mLo] at hz1 hz2 ⊢; unfold bf16TwoPlaneSplitLoSigned bf16TwoPlaneSplitWLo; omega
 
-theorem unpackPa8x4Mlo3ToSint8Limbs32_spec (tile : D2pOperationalTilePm4) (rLoc cWord : Nat) (_hR : rLoc < 16) (hCW : cWord < 16) :
-    let k0 := rLoc * 64 + 4 * cWord; let (hiW, loW) := unpackPa8x4Mlo3ToSint8Limbs32 (tile.pa4Words (k0 / 4)) (tile.mLo3B0Words (k0 / 32)) (tile.mLo3B1Words (k0 / 32)) (tile.mLo3B2Words (k0 / 32)) (k0 % 32);
-    ∀ j, j < 4 → let ln := unpackOperationalTilePm4Lane tile rLoc (4 * cWord + j); let z := decodeD2pBf16ZDense d2pCanonicalPm ln.sde4 ln.mHi ln.mLo;
-      (s8OfBv32Byte hiW j).toInt = d2pSplitWHi z ∧ (s8OfBv32Byte loW j).toInt = d2pSplitLoSigned z ∧ -32640 ≤ z ∧ z ≤ 32640 := by
-  dsimp only []; let k0 := rLoc * 64 + 4 * cWord; let paW := tile.pa4Words (k0 / 4); let b0W := tile.mLo3B0Words (k0 / 32); let b1W := tile.mLo3B1Words (k0 / 32); let b2W := tile.mLo3B2Words (k0 / 32); let bb := k0 % 32
+theorem unpackPlaneAByteX4MantLo3ToSint8Limbs32_spec (tile : Bf16TwoPlaneOperationalTile4Bit) (rLoc cWord : Nat) (_hR : rLoc < 16) (hCW : cWord < 16) :
+    let k0 := rLoc * 64 + 4 * cWord; let (hiW, loW) := unpackPlaneAByteX4MantLo3ToSint8Limbs32 (tile.pa4Words (k0 / 4)) (tile.mantLo3B0Words (k0 / 32)) (tile.mantLo3B1Words (k0 / 32)) (tile.mantLo3B2Words (k0 / 32)) (k0 % 32);
+    ∀ j, j < 4 → let ln := unpackOperationalTile4BitLane tile rLoc (4 * cWord + j); let z := decodeBf16TwoPlaneZDense bf16TwoPlaneCanonicalPm ln.sde4 ln.mHi ln.mLo;
+      (s8OfBv32Byte hiW j).toInt = bf16TwoPlaneSplitWHi z ∧ (s8OfBv32Byte loW j).toInt = bf16TwoPlaneSplitLoSigned z ∧ -32640 ≤ z ∧ z ≤ 32640 := by
+  dsimp only []; let k0 := rLoc * 64 + 4 * cWord; let paW := tile.pa4Words (k0 / 4); let b0W := tile.mantLo3B0Words (k0 / 32); let b1W := tile.mantLo3B1Words (k0 / 32); let b2W := tile.mantLo3B2Words (k0 / 32); let bb := k0 % 32
   have hPack4 : ∀ b0 b1 b2 b3 : BitVec 32, b0.toNat < 256 → b1.toNat < 256 → b2.toNat < 256 → b3.toNat < 256 → (b0 ||| (b1 <<< 8) ||| (b2 <<< 16) ||| (b3 <<< 24)).toNat = b0.toNat + b1.toNat * 256 + b2.toNat * 65536 + b3.toNat * 16777216 := fun b0 b1 b2 b3 h0 h1 h2 h3 => by
     have s1 : (b0 ||| (b1 <<< 8)).toNat = b0.toNat + b1.toNat * 256 := bv32_or_shl_toNat b0 b1 8 h0 (by omega)
     have s2 : ((b0 ||| (b1 <<< 8)) ||| (b2 <<< 16)).toNat = b0.toNat + b1.toNat * 256 + b2.toNat * 65536 := by rw [bv32_or_shl_toNat _ b2 16 (by rw [s1]; omega) (by omega), s1]
     rw [bv32_or_shl_toNat _ b3 24 (by rw [s2]; omega) (by omega), s2]
-  have hLaneEq : ∀ j, j < 4 → let paJ := (paW >>> (8 * j)) &&& 0xFF#32; let mlJ := extractMlo3At32 b0W b1W b2W (bb + j); let ln := unpackOperationalTilePm4Lane tile rLoc (4 * cWord + j); ((paJ >>> 4) &&& 0xF#32).toNat = ln.sde4 ∧ (paJ &&& 0xF#32).toNat = ln.mHi ∧ (mlJ &&& 0x7#32).toNat = ln.mLo := fun j hj => by
-    unfold unpackOperationalTilePm4Lane unpackOperationalTilePm4Lane32 extractMlo3At32; dsimp only []
+  have hLaneEq : ∀ j, j < 4 → let paJ := (paW >>> (8 * j)) &&& 0xFF#32; let mlJ := extractMantLo3At32 b0W b1W b2W (bb + j); let ln := unpackOperationalTile4BitLane tile rLoc (4 * cWord + j); ((paJ >>> 4) &&& 0xF#32).toNat = ln.sde4 ∧ (paJ &&& 0xF#32).toNat = ln.mHi ∧ (mlJ &&& 0x7#32).toNat = ln.mLo := fun j hj => by
+    unfold unpackOperationalTile4BitLane unpackOperationalTile4BitLane32 extractMantLo3At32; dsimp only []
     have hC63 : (4 * cWord + j) &&& 63 = 4 * cWord + j := by rw [show (63 : Nat) = 2 ^ 6 - 1 from rfl, Nat.and_two_pow_sub_one_eq_mod]; exact Nat.mod_eq_of_lt (by omega)
     rw [show ((rLoc <<< 6) ||| ((4 * cWord + j) &&& 63)) = k0 + j by (rw [hC63, shiftLeft_or_eq_mul_add rLoc _ 6 (by omega)]; dsimp [k0]; omega)]
     rw [show (k0 + j) >>> 2 = k0 / 4 by (rw [Nat.shiftRight_eq_div_pow]; dsimp [k0]; omega), show ((k0 + j) &&& 3) <<< 3 = 8 * j by (rw [show (3 : Nat) = 2 ^ 2 - 1 from rfl, Nat.and_two_pow_sub_one_eq_mod, Nat.shiftLeft_eq]; dsimp [k0]; omega), show (k0 + j) >>> 5 = k0 / 32 by (rw [Nat.shiftRight_eq_div_pow]; dsimp [k0]; omega), show (k0 + j) &&& 31 = bb + j by (rw [show (31 : Nat) = 2 ^ 5 - 1 from rfl, Nat.and_two_pow_sub_one_eq_mod]; dsimp [k0, bb]; omega)]
@@ -12085,43 +12085,43 @@ theorem unpackPa8x4Mlo3ToSint8Limbs32_spec (tile : D2pOperationalTilePm4) (rLoc 
       have q1 : (((b0W >>> (bb + j)) &&& 1#32) ||| (((b1W >>> (bb + j)) &&& 1#32) <<< 1)).toNat < 4 := by rw [bv32_or_shl_toNat _ _ 1 p0 (by omega)]; omega
       rw [bv32_or_shl_toNat _ _ 2 q1 (by omega)]; omega
     exact ⟨rfl, rfl, by rw [BitVec.toNat_and, show (0x7#32 : BitVec 32).toNat = 2 ^ 3 - 1 from rfl, Nat.and_two_pow_sub_one_eq_mod]; exact Nat.mod_eq_of_lt hMlt⟩
-  have d0 := decodePa8Mlo3ZDense32_eq (paW &&& 0xFF#32) (extractMlo3At32 b0W b1W b2W bb); have d1 := decodePa8Mlo3ZDense32_eq ((paW >>> 8) &&& 0xFF#32) (extractMlo3At32 b0W b1W b2W (bb + 1))
-  have d2 := decodePa8Mlo3ZDense32_eq ((paW >>> 16) &&& 0xFF#32) (extractMlo3At32 b0W b1W b2W (bb + 2)); have d3 := decodePa8Mlo3ZDense32_eq ((paW >>> 24) &&& 0xFF#32) (extractMlo3At32 b0W b1W b2W (bb + 3))
+  have d0 := decodePlaneAByteMantLo3ZDense32_eq (paW &&& 0xFF#32) (extractMantLo3At32 b0W b1W b2W bb); have d1 := decodePlaneAByteMantLo3ZDense32_eq ((paW >>> 8) &&& 0xFF#32) (extractMantLo3At32 b0W b1W b2W (bb + 1))
+  have d2 := decodePlaneAByteMantLo3ZDense32_eq ((paW >>> 16) &&& 0xFF#32) (extractMantLo3At32 b0W b1W b2W (bb + 2)); have d3 := decodePlaneAByteMantLo3ZDense32_eq ((paW >>> 24) &&& 0xFF#32) (extractMantLo3At32 b0W b1W b2W (bb + 3))
   have l0 := hLaneEq 0 (by decide); have l1 := hLaneEq 1 (by decide); have l2 := hLaneEq 2 (by decide); have l3 := hLaneEq 3 (by decide)
   dsimp only [] at d0 d1 d2 d3 l0 l1 l2 l3; simp only [Nat.mul_zero, BitVec.ushiftRight_zero, Nat.add_zero] at l0
   rw [l0.1, l0.2.1, l0.2.2] at d0; rw [l1.1, l1.2.1, l1.2.2] at d1; rw [l2.1, l2.2.1, l2.2.2] at d2; rw [l3.1, l3.2.1, l3.2.2] at d3
-  let zOf : Nat → Int := fun j => let ln := unpackOperationalTilePm4Lane tile rLoc (4 * cWord + j); decodeD2pBf16ZDense d2pCanonicalPm ln.sde4 ln.mHi ln.mLo
-  have b0S := d2p_pure_sint8_two_limb_exact (zOf 0) d0.2.1 d0.2.2.1; have b1S := d2p_pure_sint8_two_limb_exact (zOf 1) d1.2.1 d1.2.2.1; have b2S := d2p_pure_sint8_two_limb_exact (zOf 2) d2.2.1 d2.2.2.1; have b3S := d2p_pure_sint8_two_limb_exact (zOf 3) d3.2.1 d3.2.2.1
-  let res := unpackPa8x4Mlo3ToSint8Limbs32 paW b0W b1W b2W bb
+  let zOf : Nat → Int := fun j => let ln := unpackOperationalTile4BitLane tile rLoc (4 * cWord + j); decodeBf16TwoPlaneZDense bf16TwoPlaneCanonicalPm ln.sde4 ln.mHi ln.mLo
+  have b0S := bf16_two_plane_pure_sint8_two_limb_exact (zOf 0) d0.2.1 d0.2.2.1; have b1S := bf16_two_plane_pure_sint8_two_limb_exact (zOf 1) d1.2.1 d1.2.2.1; have b2S := bf16_two_plane_pure_sint8_two_limb_exact (zOf 2) d2.2.1 d2.2.2.1; have b3S := bf16_two_plane_pure_sint8_two_limb_exact (zOf 3) d3.2.1 d3.2.2.1
+  let res := unpackPlaneAByteX4MantLo3ToSint8Limbs32 paW b0W b1W b2W bb
   have hAnd255 : ∀ x : BitVec 32, (x &&& 0xFF#32).toNat < 256 := fun x => by rw [BitVec.toNat_and, show (0xFF#32 : BitVec 32).toNat = 2 ^ 8 - 1 from rfl, Nat.and_two_pow_sub_one_eq_mod]; exact Nat.mod_lt _ (by decide)
-  have hHiNat : res.1.toNat = packS8x4 (d2pSplitWHi (zOf 0)) (d2pSplitWHi (zOf 1)) (d2pSplitWHi (zOf 2)) (d2pSplitWHi (zOf 3)) := by dsimp only [res]; unfold unpackPa8x4Mlo3ToSint8Limbs32; dsimp only []; rw [hPack4 _ _ _ _ (hAnd255 _) (hAnd255 _) (hAnd255 _) (hAnd255 _), d0.2.2.2.1, d1.2.2.2.1, d2.2.2.2.1, d3.2.2.2.1]; rfl
-  have hLoNat : res.2.toNat = packS8x4 (d2pSplitLoSigned (zOf 0)) (d2pSplitLoSigned (zOf 1)) (d2pSplitLoSigned (zOf 2)) (d2pSplitLoSigned (zOf 3)) := by dsimp only [res]; unfold unpackPa8x4Mlo3ToSint8Limbs32; dsimp only []; rw [hPack4 _ _ _ _ (hAnd255 _) (hAnd255 _) (hAnd255 _) (hAnd255 _), d0.2.2.2.2, d1.2.2.2.2, d2.2.2.2.2, d3.2.2.2.2]; rfl
+  have hHiNat : res.1.toNat = packS8x4 (bf16TwoPlaneSplitWHi (zOf 0)) (bf16TwoPlaneSplitWHi (zOf 1)) (bf16TwoPlaneSplitWHi (zOf 2)) (bf16TwoPlaneSplitWHi (zOf 3)) := by dsimp only [res]; unfold unpackPlaneAByteX4MantLo3ToSint8Limbs32; dsimp only []; rw [hPack4 _ _ _ _ (hAnd255 _) (hAnd255 _) (hAnd255 _) (hAnd255 _), d0.2.2.2.1, d1.2.2.2.1, d2.2.2.2.1, d3.2.2.2.1]; rfl
+  have hLoNat : res.2.toNat = packS8x4 (bf16TwoPlaneSplitLoSigned (zOf 0)) (bf16TwoPlaneSplitLoSigned (zOf 1)) (bf16TwoPlaneSplitLoSigned (zOf 2)) (bf16TwoPlaneSplitLoSigned (zOf 3)) := by dsimp only [res]; unfold unpackPlaneAByteX4MantLo3ToSint8Limbs32; dsimp only []; rw [hPack4 _ _ _ _ (hAnd255 _) (hAnd255 _) (hAnd255 _) (hAnd255 _), d0.2.2.2.2, d1.2.2.2.2, d2.2.2.2.2, d3.2.2.2.2]; rfl
   have uHi := s8OfU32Byte_packS8x4 _ _ _ _ ⟨b0S.1, b0S.2.1⟩ ⟨b1S.1, b1S.2.1⟩ ⟨b2S.1, b2S.2.1⟩ ⟨b3S.1, b3S.2.1⟩; have uLo := s8OfU32Byte_packS8x4 _ _ _ _ ⟨b0S.2.2.1, b0S.2.2.2.1⟩ ⟨b1S.2.2.1, b1S.2.2.2.1⟩ ⟨b2S.2.2.1, b2S.2.2.2.1⟩ ⟨b3S.2.2.1, b3S.2.2.2.1⟩
   intro j hj; have hToI : ∀ (w : BitVec 32), -128 ≤ s8OfU32Byte w.toNat j ∧ s8OfU32Byte w.toNat j ≤ 127 → (s8OfBv32Byte w j).toInt = s8OfU32Byte w.toNat j := fun w _ => by rw [s8OfBv32Byte_eq_ofInt w j hj]; exact bv32_toInt_ofInt_signed _ (by have := s8OfU32Byte_bounds w.toNat j; unfold InSigned32; omega)
-  change (s8OfBv32Byte res.1 j).toInt = d2pSplitWHi (zOf j) ∧ (s8OfBv32Byte res.2 j).toInt = d2pSplitLoSigned (zOf j) ∧ -32640 ≤ zOf j ∧ zOf j ≤ 32640
+  change (s8OfBv32Byte res.1 j).toInt = bf16TwoPlaneSplitWHi (zOf j) ∧ (s8OfBv32Byte res.2 j).toInt = bf16TwoPlaneSplitLoSigned (zOf j) ∧ -32640 ≤ zOf j ∧ zOf j ≤ 32640
   rw [hToI res.1 (s8OfU32Byte_bounds _ _), hToI res.2 (s8OfU32Byte_bounds _ _), hHiNat, hLoNat]; have hJ : j = 0 ∨ j = 1 ∨ j = 2 ∨ j = 3 := by omega
   rcases hJ with rfl | rfl | rfl | rfl; (next => exact ⟨uHi.1, uLo.1, d0.2.1, d0.2.2.1⟩); (next => exact ⟨uHi.2.1, uLo.2.1, d1.2.1, d1.2.2.1⟩); (next => exact ⟨uHi.2.2.1, uLo.2.2.1, d2.2.1, d2.2.2.1⟩); (next => exact ⟨uHi.2.2.2, uLo.2.2.2, d3.2.1, d3.2.2.1⟩)
 
-theorem unpackPa8x4Mlo3ToBf16x2_32_spec (eTop : Nat) (pa8x4 mLoB0 mLoB1 mLoB2 : BitVec 32) (bitBase : Nat) (hEt : eTop ≤ 254)
-    (hDe : ∀ j, j < 4 → let pa := (pa8x4 >>> (8 * j)) &&& 0xFF#32; let ml := extractMlo3At32 mLoB0 mLoB1 mLoB2 (bitBase + j); (((pa >>> 4) &&& 0xF#32).toNat = 7 ∧ (pa &&& 0xF#32).toNat = 0 ∧ (ml &&& 0x7#32).toNat = 0) ∨ eTop = 0 ∨ ((pa >>> 4) &&& 0x7#32).toNat ≤ eTop) :
-    let (p01, p23) := unpackPa8x4Mlo3ToBf16x2_32 (BitVec.ofNat 32 eTop) pa8x4 mLoB0 mLoB1 mLoB2 bitBase;
-    ∀ j, j < 4 → let pa := (pa8x4 >>> (8 * j)) &&& 0xFF#32; let ml := extractMlo3At32 mLoB0 mLoB1 mLoB2 (bitBase + j); let out16 := if j < 2 then (p01 >>> (16 * j)) &&& 0xFFFF#32 else (p23 >>> (16 * (j - 2))) &&& 0xFFFF#32;
-      out16.toNat = decodeD2pBf16Raw16 d2pCanonicalPm eTop ⟨((pa >>> 4) &&& 0xF#32).toNat, (pa &&& 0xF#32).toNat, (ml &&& 0x7#32).toNat, false, 0⟩ := by
+theorem unpackPlaneAByteX4MantLo3ToBf16x2_32_spec (eTop : Nat) (planeAByteX4 mLoB0 mLoB1 mLoB2 : BitVec 32) (bitBase : Nat) (hEt : eTop ≤ 254)
+    (hDe : ∀ j, j < 4 → let pa := (planeAByteX4 >>> (8 * j)) &&& 0xFF#32; let ml := extractMantLo3At32 mLoB0 mLoB1 mLoB2 (bitBase + j); (((pa >>> 4) &&& 0xF#32).toNat = 7 ∧ (pa &&& 0xF#32).toNat = 0 ∧ (ml &&& 0x7#32).toNat = 0) ∨ eTop = 0 ∨ ((pa >>> 4) &&& 0x7#32).toNat ≤ eTop) :
+    let (p01, p23) := unpackPlaneAByteX4MantLo3ToBf16x2_32 (BitVec.ofNat 32 eTop) planeAByteX4 mLoB0 mLoB1 mLoB2 bitBase;
+    ∀ j, j < 4 → let pa := (planeAByteX4 >>> (8 * j)) &&& 0xFF#32; let ml := extractMantLo3At32 mLoB0 mLoB1 mLoB2 (bitBase + j); let out16 := if j < 2 then (p01 >>> (16 * j)) &&& 0xFFFF#32 else (p23 >>> (16 * (j - 2))) &&& 0xFFFF#32;
+      out16.toNat = decodeBf16TwoPlaneRaw16 bf16TwoPlaneCanonicalPm eTop ⟨((pa >>> 4) &&& 0xF#32).toNat, (pa &&& 0xF#32).toNat, (ml &&& 0x7#32).toNat, false, 0⟩ := by
   have hOne : ∀ (pa ml : BitVec 32), (((pa >>> 4) &&& 0xF#32).toNat = 7 ∧ (pa &&& 0xF#32).toNat = 0 ∧ (ml &&& 0x7#32).toNat = 0) ∨ eTop = 0 ∨ ((pa >>> 4) &&& 0x7#32).toNat ≤ eTop →
-      let b := decodePa8Mlo3ToBf16_32 (BitVec.ofNat 32 eTop) pa ml; b.toNat = decodeD2pBf16Raw16 d2pCanonicalPm eTop ⟨((pa >>> 4) &&& 0xF#32).toNat, (pa &&& 0xF#32).toNat, (ml &&& 0x7#32).toNat, false, 0⟩ ∧ b.toNat < 65536 := fun pa ml hCond => by
+      let b := decodePlaneAByteMantLo3ToBf16_32 (BitVec.ofNat 32 eTop) pa ml; b.toNat = decodeBf16TwoPlaneRaw16 bf16TwoPlaneCanonicalPm eTop ⟨((pa >>> 4) &&& 0xF#32).toNat, (pa &&& 0xF#32).toNat, (ml &&& 0x7#32).toNat, false, 0⟩ ∧ b.toNat < 65536 := fun pa ml hCond => by
     have hH : (pa &&& 0xF#32).toNat < 16 := by rw [BitVec.toNat_and, show (0xF#32 : BitVec 32).toNat = 2 ^ 4 - 1 from rfl, Nat.and_two_pow_sub_one_eq_mod]; exact Nat.mod_lt _ (by decide)
     have hL : (ml &&& 0x7#32).toNat < 8 := by rw [BitVec.toNat_and, show (0x7#32 : BitVec 32).toNat = 2 ^ 3 - 1 from rfl, Nat.and_two_pow_sub_one_eq_mod]; exact Nat.mod_lt _ (by decide)
     have hS : ((pa >>> 4) &&& 0xF#32).toNat < 16 := by rw [BitVec.toNat_and, show (0xF#32 : BitVec 32).toNat = 2 ^ 4 - 1 from rfl, Nat.and_two_pow_sub_one_eq_mod]; exact Nat.mod_lt _ (by decide)
     let sde4 := ((pa >>> 4) &&& 0xF#32).toNat; let mHi4 := (pa &&& 0xF#32).toNat; let mLo := (ml &&& 0x7#32).toNat
     have hEtBv : (BitVec.ofNat 32 eTop &&& 0xFF#32) = BitVec.ofNat 32 eTop := by apply BitVec.eq_of_toNat_eq; rw [BitVec.toNat_and, BitVec.toNat_ofNat, show (0xFF#32 : BitVec 32).toNat = 2 ^ 8 - 1 from rfl, Nat.and_two_pow_sub_one_eq_mod, Nat.mod_eq_of_lt (by omega : eTop < 2 ^ 32), Nat.mod_eq_of_lt (by omega : eTop < 2 ^ 8)]
-    have hM7 : (((pa &&& 0xF#32) <<< 3) ||| (ml &&& 0x7#32)).toNat = d2pReconstructMant7 d2pCanonicalPm mHi4 mLo := by rw [bv32_shl_or_toNat _ _ 3 hL (by omega)]; unfold d2pReconstructMant7 d2pCanonicalPm; omega
+    have hM7 : (((pa &&& 0xF#32) <<< 3) ||| (ml &&& 0x7#32)).toNat = bf16TwoPlaneReconstructMant7 bf16TwoPlaneCanonicalPm mHi4 mLo := by rw [bv32_shl_or_toNat _ _ 3 hL (by omega)]; unfold bf16TwoPlaneReconstructMant7 bf16TwoPlaneCanonicalPm; omega
     have e0 : (BitVec.ofNat 32 eTop == 0#32) = (eTop == 0) := by by_cases h : eTop = 0; (next => subst h; rfl); (next => rw [beq_false_of_ne h]; exact beq_false_of_ne fun hE => h (by have := congrArg BitVec.toNat hE; rw [BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by omega : eTop < 2 ^ 32)] at this; exact this))
     have e1 : (((pa >>> 4) &&& 0xF#32) == 7#32) = (sde4 == 7) := by by_cases h : sde4 = 7; (next => rw [beq_iff_eq.mpr h]; exact beq_iff_eq.mpr (BitVec.eq_of_toNat_eq h)); (next => rw [beq_false_of_ne h]; exact beq_false_of_ne fun hE => h (congrArg BitVec.toNat hE))
-    have e2 : ((((pa &&& 0xF#32) <<< 3) ||| (ml &&& 0x7#32)) == 0#32) = (d2pReconstructMant7 d2pCanonicalPm mHi4 mLo == 0) := by by_cases h : d2pReconstructMant7 d2pCanonicalPm mHi4 mLo = 0; (next => rw [beq_iff_eq.mpr h]; exact beq_iff_eq.mpr (BitVec.eq_of_toNat_eq (by rw [hM7, h]; rfl))); (next => rw [beq_false_of_ne h]; exact beq_false_of_ne fun hE => h (by have := congrArg BitVec.toNat hE; rw [hM7] at this; exact this))
-    unfold decodePa8Mlo3ToBf16_32 decodeD2pBf16Raw16; dsimp only []; simp only [Bool.false_eq_true, ↓reduceIte]; rw [hEtBv, e0, e1, e2]
-    change (if (eTop == 0 || (sde4 == 7 && d2pReconstructMant7 d2pCanonicalPm mHi4 mLo == 0)) then 0#32 else (((pa &&& 0x80#32) <<< 8) ||| ((BitVec.ofNat 32 eTop - ((pa >>> 4) &&& 0x7#32)) <<< 7) ||| (((pa &&& 0xF#32) <<< 3) ||| (ml &&& 0x7#32)))).toNat =
-      (if (eTop == 0 || (sde4 == 7 && d2pReconstructMant7 d2pCanonicalPm mHi4 mLo == 0)) then 0 else (sde4 / 8 % 2) * 32768 + (eTop - sde4 % 8) * 128 + d2pReconstructMant7 d2pCanonicalPm mHi4 mLo) ∧ _
-    by_cases hZ : (eTop == 0 || (sde4 == 7 && d2pReconstructMant7 d2pCanonicalPm mHi4 mLo == 0)) = true
+    have e2 : ((((pa &&& 0xF#32) <<< 3) ||| (ml &&& 0x7#32)) == 0#32) = (bf16TwoPlaneReconstructMant7 bf16TwoPlaneCanonicalPm mHi4 mLo == 0) := by by_cases h : bf16TwoPlaneReconstructMant7 bf16TwoPlaneCanonicalPm mHi4 mLo = 0; (next => rw [beq_iff_eq.mpr h]; exact beq_iff_eq.mpr (BitVec.eq_of_toNat_eq (by rw [hM7, h]; rfl))); (next => rw [beq_false_of_ne h]; exact beq_false_of_ne fun hE => h (by have := congrArg BitVec.toNat hE; rw [hM7] at this; exact this))
+    unfold decodePlaneAByteMantLo3ToBf16_32 decodeBf16TwoPlaneRaw16; dsimp only []; simp only [Bool.false_eq_true, ↓reduceIte]; rw [hEtBv, e0, e1, e2]
+    change (if (eTop == 0 || (sde4 == 7 && bf16TwoPlaneReconstructMant7 bf16TwoPlaneCanonicalPm mHi4 mLo == 0)) then 0#32 else (((pa &&& 0x80#32) <<< 8) ||| ((BitVec.ofNat 32 eTop - ((pa >>> 4) &&& 0x7#32)) <<< 7) ||| (((pa &&& 0xF#32) <<< 3) ||| (ml &&& 0x7#32)))).toNat =
+      (if (eTop == 0 || (sde4 == 7 && bf16TwoPlaneReconstructMant7 bf16TwoPlaneCanonicalPm mHi4 mLo == 0)) then 0 else (sde4 / 8 % 2) * 32768 + (eTop - sde4 % 8) * 128 + bf16TwoPlaneReconstructMant7 bf16TwoPlaneCanonicalPm mHi4 mLo) ∧ _
+    by_cases hZ : (eTop == 0 || (sde4 == 7 && bf16TwoPlaneReconstructMant7 bf16TwoPlaneCanonicalPm mHi4 mLo == 0)) = true
     · simp [hZ]
     · simp only [hZ, Bool.false_eq_true, ↓reduceIte]
       have hSdeVal : sde4 = (pa.toNat / 16) % 16 := by show ((pa >>> 4) &&& 0xF#32).toNat = _; rw [BitVec.toNat_and, BitVec.toNat_ushiftRight, Nat.shiftRight_eq_div_pow, show (0xF#32 : BitVec 32).toNat = 2 ^ 4 - 1 from rfl, Nat.and_two_pow_sub_one_eq_mod]
@@ -12129,7 +12129,7 @@ theorem unpackPa8x4Mlo3ToBf16x2_32_spec (eTop : Nat) (pa8x4 mLoB0 mLoB1 mLoB2 : 
       have hDeLe : sde4 % 8 ≤ eTop := by
         rcases hCond with ⟨h7, hH0, hL0⟩ | hEt0 | hLe
         · exfalso; have hH0' : mHi4 = 0 := hH0; have hL0' : mLo = 0 := hL0
-          have hM0 : d2pReconstructMant7 d2pCanonicalPm mHi4 mLo = 0 := by unfold d2pReconstructMant7 d2pCanonicalPm; omega
+          have hM0 : bf16TwoPlaneReconstructMant7 bf16TwoPlaneCanonicalPm mHi4 mLo = 0 := by unfold bf16TwoPlaneReconstructMant7 bf16TwoPlaneCanonicalPm; omega
           have h7' : sde4 = 7 := h7; simp [h7', hM0] at hZ
         · simp [hEt0] at hZ
         · rw [← hDeNat]; exact hLe
@@ -12157,90 +12157,90 @@ theorem unpackPa8x4Mlo3ToBf16x2_32_spec (eTop : Nat) (pa8x4 mLoB0 mLoB1 mLoB2 : 
         rw [BitVec.toNat_shiftLeft, h128, Nat.shiftLeft_eq, Nat.mod_eq_of_lt (by omega)]; omega
       have hSub : (BitVec.ofNat 32 eTop - ((pa >>> 4) &&& 0x7#32)).toNat = eTop - sde4 % 8 := by
         rw [BitVec.toNat_sub, BitVec.toNat_ofNat, hDeNat, Nat.mod_eq_of_lt (by omega : eTop < 2 ^ 32)]; omega
-      have hM7Lt : d2pReconstructMant7 d2pCanonicalPm mHi4 mLo < 128 := by unfold d2pReconstructMant7 d2pCanonicalPm; omega
-      have hExpM7 : (((BitVec.ofNat 32 eTop - ((pa >>> 4) &&& 0x7#32)) <<< 7) ||| (((pa &&& 0xF#32) <<< 3) ||| (ml &&& 0x7#32))).toNat = (eTop - sde4 % 8) * 128 + d2pReconstructMant7 d2pCanonicalPm mHi4 mLo := by
+      have hM7Lt : bf16TwoPlaneReconstructMant7 bf16TwoPlaneCanonicalPm mHi4 mLo < 128 := by unfold bf16TwoPlaneReconstructMant7 bf16TwoPlaneCanonicalPm; omega
+      have hExpM7 : (((BitVec.ofNat 32 eTop - ((pa >>> 4) &&& 0x7#32)) <<< 7) ||| (((pa &&& 0xF#32) <<< 3) ||| (ml &&& 0x7#32))).toNat = (eTop - sde4 % 8) * 128 + bf16TwoPlaneReconstructMant7 bf16TwoPlaneCanonicalPm mHi4 mLo := by
         rw [bv32_shl_or_toNat _ _ 7 (by rw [hM7]; exact hM7Lt) (by rw [hSub]; omega), hSub, hM7]
-      have hAll : ((((pa &&& 0x80#32) <<< 8) ||| ((BitVec.ofNat 32 eTop - ((pa >>> 4) &&& 0x7#32)) <<< 7)) ||| (((pa &&& 0xF#32) <<< 3) ||| (ml &&& 0x7#32))).toNat = (sde4 / 8 % 2) * 32768 + (eTop - sde4 % 8) * 128 + d2pReconstructMant7 d2pCanonicalPm mHi4 mLo := by
+      have hAll : ((((pa &&& 0x80#32) <<< 8) ||| ((BitVec.ofNat 32 eTop - ((pa >>> 4) &&& 0x7#32)) <<< 7)) ||| (((pa &&& 0xF#32) <<< 3) ||| (ml &&& 0x7#32))).toNat = (sde4 / 8 % 2) * 32768 + (eTop - sde4 % 8) * 128 + bf16TwoPlaneReconstructMant7 bf16TwoPlaneCanonicalPm mHi4 mLo := by
         rw [BitVec.or_assoc, BitVec.toNat_or, hSgNat, hExpM7, show (sde4 / 8 % 2) * 32768 = (sde4 / 8 % 2) <<< 15 by rw [Nat.shiftLeft_eq], shiftLeft_or_eq_mul_add _ _ 15 (by omega), Nat.shiftLeft_eq]; omega
       exact ⟨hAll, by rw [hAll]; omega⟩
   have hPair : ∀ bL bH : BitVec 32, bL.toNat < 65536 → bH.toNat < 65536 → ((bL ||| (bH <<< 16)) &&& 0xFFFF#32).toNat = bL.toNat ∧ (((bL ||| (bH <<< 16)) >>> 16) &&& 0xFFFF#32).toNat = bH.toNat := fun bL bH h1 h2 => by
     have hOr : (bL ||| (bH <<< 16)).toNat = bL.toNat + bH.toNat * 65536 := bv32_or_shl_toNat bL bH 16 h1 (by omega)
     exact ⟨by rw [BitVec.toNat_and, hOr, show (0xFFFF#32 : BitVec 32).toNat = 2 ^ 16 - 1 from rfl, Nat.and_two_pow_sub_one_eq_mod]; omega, by rw [BitVec.toNat_and, BitVec.toNat_ushiftRight, hOr, Nat.shiftRight_eq_div_pow, show (0xFFFF#32 : BitVec 32).toNat = 2 ^ 16 - 1 from rfl, Nat.and_two_pow_sub_one_eq_mod]; omega⟩
-  dsimp only [unpackPa8x4Mlo3ToBf16x2_32]; have c0 := hDe 0 (by decide); have c1 := hDe 1 (by decide); have c2 := hDe 2 (by decide); have c3 := hDe 3 (by decide); simp only [Nat.mul_zero, BitVec.ushiftRight_zero, Nat.add_zero] at c0
+  dsimp only [unpackPlaneAByteX4MantLo3ToBf16x2_32]; have c0 := hDe 0 (by decide); have c1 := hDe 1 (by decide); have c2 := hDe 2 (by decide); have c3 := hDe 3 (by decide); simp only [Nat.mul_zero, BitVec.ushiftRight_zero, Nat.add_zero] at c0
   have r0 := hOne _ _ c0; have r1 := hOne _ _ c1; have r2 := hOne _ _ c2; have r3 := hOne _ _ c3; have pA := hPair _ _ r0.2 r1.2; have pB := hPair _ _ r2.2 r3.2
   intro j hj; have hJ : j = 0 ∨ j = 1 ∨ j = 2 ∨ j = 3 := by omega
   rcases hJ with rfl | rfl | rfl | rfl; (next => simp only [show 0 < 2 by decide, ↓reduceIte, Nat.mul_zero, BitVec.ushiftRight_zero, Nat.add_zero]; rw [pA.1]; exact r0.1); (next => simp only [show 1 < 2 by decide, ↓reduceIte, Nat.mul_one]; rw [pA.2]; exact r1.1); (next => simp only [show ¬(2 < 2) by decide, ↓reduceIte, Nat.sub_self, Nat.mul_zero, BitVec.ushiftRight_zero]; rw [pB.1]; exact r2.1); (next => simp only [show ¬(3 < 2) by decide, ↓reduceIte, show 3 - 2 = 1 from rfl, Nat.mul_one]; rw [pB.2]; exact r3.1)
 
-/-- Branchless `BitVec 32` `pa8x4 -> SINT8x4` draft unpacker (`funnel_d2p_pass1_draft.comp`: `0` `m_lo3` reads, `0` `Row-CSR` reads)
+/-- Branchless `BitVec 32` `planeAByteX4 -> SINT8x4` draft unpacker (`funnel_bf16_two_plane_pass1_draft.comp`: `0` `m_lo3` reads, `0` `Row-CSR` reads)
     & `2`-pass `SINT8 × SINT8` (`OpSDot` / `SINT8 CoopMat`) `ExactFunnel` Pass-1 block dot equivalence! -/
-def decodePa8DraftQ32 (pa8 : BitVec 32) : BitVec 32 :=
-  let sde4 := (pa8 >>> 4) &&& 0xF#32; let mag := (0x42#32 ||| ((pa8 &&& 0xF#32) <<< 2)) >>> (sde4 &&& 0x7#32).toNat;
+def decodePlaneAByteDraftQ32 (planeAByte : BitVec 32) : BitVec 32 :=
+  let sde4 := (planeAByte >>> 4) &&& 0xF#32; let mag := (0x42#32 ||| ((planeAByte &&& 0xF#32) <<< 2)) >>> (sde4 &&& 0x7#32).toNat;
   if (sde4 &&& 0x8#32) != 0#32 then -mag else mag
-def unpackPa8x4ToSint8Draft32 (pa8x4 : BitVec 32) : BitVec 32 :=
-  (decodePa8DraftQ32 (pa8x4 &&& 0xFF#32) &&& 0xFF#32) ||| ((decodePa8DraftQ32 ((pa8x4 >>> 8) &&& 0xFF#32) &&& 0xFF#32) <<< 8) |||
-    ((decodePa8DraftQ32 ((pa8x4 >>> 16) &&& 0xFF#32) &&& 0xFF#32) <<< 16) ||| ((decodePa8DraftQ32 ((pa8x4 >>> 24) &&& 0xFF#32) &&& 0xFF#32) <<< 24)
+def unpackPlaneAByteX4ToSint8Draft32 (planeAByteX4 : BitVec 32) : BitVec 32 :=
+  (decodePlaneAByteDraftQ32 (planeAByteX4 &&& 0xFF#32) &&& 0xFF#32) ||| ((decodePlaneAByteDraftQ32 ((planeAByteX4 >>> 8) &&& 0xFF#32) &&& 0xFF#32) <<< 8) |||
+    ((decodePlaneAByteDraftQ32 ((planeAByteX4 >>> 16) &&& 0xFF#32) &&& 0xFF#32) <<< 16) ||| ((decodePlaneAByteDraftQ32 ((planeAByteX4 >>> 24) &&& 0xFF#32) &&& 0xFF#32) <<< 24)
 
-private theorem decodePa8DraftQ32_eq (pa8 : BitVec 32) :
-    let sde4 := ((pa8 >>> 4) &&& 0xF#32).toNat; let mHi := (pa8 &&& 0xF#32).toNat; let q := d2pDraftQ d2pCanonicalPm sde4 mHi;
-    decodePa8DraftQ32 pa8 = BitVec.ofInt 32 q ∧ -126 ≤ q ∧ q ≤ 126 ∧ (decodePa8DraftQ32 pa8 &&& 0xFF#32).toNat = (q % 256).toNat := by
-  have hS : ((pa8 >>> 4) &&& 0xF#32).toNat < 16 := by rw [BitVec.toNat_and, show (0xF#32 : BitVec 32).toNat = 2 ^ 4 - 1 from rfl, Nat.and_two_pow_sub_one_eq_mod]; exact Nat.mod_lt _ (by decide)
-  have hH : (pa8 &&& 0xF#32).toNat < 16 := by rw [BitVec.toNat_and, show (0xF#32 : BitVec 32).toNat = 2 ^ 4 - 1 from rfl, Nat.and_two_pow_sub_one_eq_mod]; exact Nat.mod_lt _ (by decide)
-  let sde4 := ((pa8 >>> 4) &&& 0xF#32).toNat; let mHi := (pa8 &&& 0xF#32).toNat
-  have hDe : (((pa8 >>> 4) &&& 0xF#32) &&& 0x7#32).toNat = sde4 % 8 := by rw [BitVec.toNat_and, show (0x7#32 : BitVec 32).toNat = 2 ^ 3 - 1 from rfl, Nat.and_two_pow_sub_one_eq_mod]
-  have hSg : (((((pa8 >>> 4) &&& 0xF#32) &&& 0x8#32) != 0#32) = true) ↔ sde4 / 8 % 2 = 1 := by
-    have h8 : (((pa8 >>> 4) &&& 0xF#32) &&& 0x8#32).toNat = (sde4 / 8 % 2) * 8 := by
+private theorem decodePlaneAByteDraftQ32_eq (planeAByte : BitVec 32) :
+    let sde4 := ((planeAByte >>> 4) &&& 0xF#32).toNat; let mHi := (planeAByte &&& 0xF#32).toNat; let q := bf16TwoPlaneDraftQ bf16TwoPlaneCanonicalPm sde4 mHi;
+    decodePlaneAByteDraftQ32 planeAByte = BitVec.ofInt 32 q ∧ -126 ≤ q ∧ q ≤ 126 ∧ (decodePlaneAByteDraftQ32 planeAByte &&& 0xFF#32).toNat = (q % 256).toNat := by
+  have hS : ((planeAByte >>> 4) &&& 0xF#32).toNat < 16 := by rw [BitVec.toNat_and, show (0xF#32 : BitVec 32).toNat = 2 ^ 4 - 1 from rfl, Nat.and_two_pow_sub_one_eq_mod]; exact Nat.mod_lt _ (by decide)
+  have hH : (planeAByte &&& 0xF#32).toNat < 16 := by rw [BitVec.toNat_and, show (0xF#32 : BitVec 32).toNat = 2 ^ 4 - 1 from rfl, Nat.and_two_pow_sub_one_eq_mod]; exact Nat.mod_lt _ (by decide)
+  let sde4 := ((planeAByte >>> 4) &&& 0xF#32).toNat; let mHi := (planeAByte &&& 0xF#32).toNat
+  have hDe : (((planeAByte >>> 4) &&& 0xF#32) &&& 0x7#32).toNat = sde4 % 8 := by rw [BitVec.toNat_and, show (0x7#32 : BitVec 32).toNat = 2 ^ 3 - 1 from rfl, Nat.and_two_pow_sub_one_eq_mod]
+  have hSg : (((((planeAByte >>> 4) &&& 0xF#32) &&& 0x8#32) != 0#32) = true) ↔ sde4 / 8 % 2 = 1 := by
+    have h8 : (((planeAByte >>> 4) &&& 0xF#32) &&& 0x8#32).toNat = (sde4 / 8 % 2) * 8 := by
       have hC : sde4 = 0 ∨ sde4 = 1 ∨ sde4 = 2 ∨ sde4 = 3 ∨ sde4 = 4 ∨ sde4 = 5 ∨ sde4 = 6 ∨ sde4 = 7 ∨ sde4 = 8 ∨ sde4 = 9 ∨ sde4 = 10 ∨ sde4 = 11 ∨ sde4 = 12 ∨ sde4 = 13 ∨ sde4 = 14 ∨ sde4 = 15 := by omega
       rw [BitVec.toNat_and]; change sde4 &&& 8 = _; rcases hC with h | h | h | h | h | h | h | h | h | h | h | h | h | h | h | h <;> rw [h] <;> decide
-    constructor; (next => intro hB; have hNe : (((pa8 >>> 4) &&& 0xF#32) &&& 0x8#32).toNat ≠ 0 := fun h0 => bne_iff_ne.mp hB (BitVec.eq_of_toNat_eq h0); omega); (next => intro h1; exact bne_iff_ne.mpr fun hE => by have h0 := congrArg BitVec.toNat hE; change (((pa8 >>> 4) &&& 0xF#32) &&& 0x8#32).toNat = 0 at h0; omega)
-  have hMagEq : ((0x42#32 ||| ((pa8 &&& 0xF#32) <<< 2)) >>> (sde4 % 8)).toNat = d2pDraftMag d2pCanonicalPm (sde4 % 8) mHi ∧ d2pDraftMag d2pCanonicalPm (sde4 % 8) mHi ≤ 126 := by
-    unfold d2pDraftMag d2pCanonicalPm; rw [BitVec.toNat_ushiftRight, BitVec.toNat_or, BitVec.toNat_shiftLeft, show (pa8 &&& 0xF#32).toNat = mHi from rfl, Nat.shiftLeft_eq, Nat.mod_eq_of_lt (by omega : mHi * 2 ^ 2 < 2 ^ 32), show (0x42#32 : BitVec 32).toNat = 64 + 2 ^ (5 - 4) from rfl, ← Nat.shiftLeft_eq mHi 2]
+    constructor; (next => intro hB; have hNe : (((planeAByte >>> 4) &&& 0xF#32) &&& 0x8#32).toNat ≠ 0 := fun h0 => bne_iff_ne.mp hB (BitVec.eq_of_toNat_eq h0); omega); (next => intro h1; exact bne_iff_ne.mpr fun hE => by have h0 := congrArg BitVec.toNat hE; change (((planeAByte >>> 4) &&& 0xF#32) &&& 0x8#32).toNat = 0 at h0; omega)
+  have hMagEq : ((0x42#32 ||| ((planeAByte &&& 0xF#32) <<< 2)) >>> (sde4 % 8)).toNat = bf16TwoPlaneDraftMag bf16TwoPlaneCanonicalPm (sde4 % 8) mHi ∧ bf16TwoPlaneDraftMag bf16TwoPlaneCanonicalPm (sde4 % 8) mHi ≤ 126 := by
+    unfold bf16TwoPlaneDraftMag bf16TwoPlaneCanonicalPm; rw [BitVec.toNat_ushiftRight, BitVec.toNat_or, BitVec.toNat_shiftLeft, show (planeAByte &&& 0xF#32).toNat = mHi from rfl, Nat.shiftLeft_eq, Nat.mod_eq_of_lt (by omega : mHi * 2 ^ 2 < 2 ^ 32), show (0x42#32 : BitVec 32).toNat = 64 + 2 ^ (5 - 4) from rfl, ← Nat.shiftLeft_eq mHi 2]
     have hC : mHi = 0 ∨ mHi = 1 ∨ mHi = 2 ∨ mHi = 3 ∨ mHi = 4 ∨ mHi = 5 ∨ mHi = 6 ∨ mHi = 7 ∨ mHi = 8 ∨ mHi = 9 ∨ mHi = 10 ∨ mHi = 11 ∨ mHi = 12 ∨ mHi = 13 ∨ mHi = 14 ∨ mHi = 15 := by omega
     have hD : sde4 % 8 = 0 ∨ sde4 % 8 = 1 ∨ sde4 % 8 = 2 ∨ sde4 % 8 = 3 ∨ sde4 % 8 = 4 ∨ sde4 % 8 = 5 ∨ sde4 % 8 = 6 ∨ sde4 % 8 = 7 := by omega
     refine ⟨rfl, ?_⟩; rcases hC with h1 | h1 | h1 | h1 | h1 | h1 | h1 | h1 | h1 | h1 | h1 | h1 | h1 | h1 | h1 | h1 <;> (rcases hD with h2 | h2 | h2 | h2 | h2 | h2 | h2 | h2 <;> rw [h1, h2] <;> decide)
-  let M := d2pDraftMag d2pCanonicalPm (sde4 % 8) mHi; have hMB : M ≤ 126 := hMagEq.2
-  have hMagBv : (0x42#32 ||| ((pa8 &&& 0xF#32) <<< 2)) >>> (sde4 % 8) = BitVec.ofInt 32 (M : Int) := by apply BitVec.eq_of_toNat_eq; rw [hMagEq.1, BitVec.ofInt_natCast, BitVec.toNat_ofNat, Nat.mod_eq_of_lt (Nat.lt_of_le_of_lt hMB (by decide))]
-  have hMain : decodePa8DraftQ32 pa8 = BitVec.ofInt 32 (d2pDraftQ d2pCanonicalPm sde4 mHi) ∧ -126 ≤ d2pDraftQ d2pCanonicalPm sde4 mHi ∧ d2pDraftQ d2pCanonicalPm sde4 mHi ≤ 126 := by
-    unfold decodePa8DraftQ32 d2pDraftQ; dsimp only []; rw [hDe]
-    change (if ((((pa8 >>> 4) &&& 0xF#32) &&& 0x8#32) != 0#32) then -((0x42#32 ||| ((pa8 &&& 0xF#32) <<< 2)) >>> (sde4 % 8)) else ((0x42#32 ||| ((pa8 &&& 0xF#32) <<< 2)) >>> (sde4 % 8))) = BitVec.ofInt 32 (if sde4 / 8 % 2 == 1 then -(M : Int) else (M : Int)) ∧ -126 ≤ (if sde4 / 8 % 2 == 1 then -(M : Int) else (M : Int)) ∧ (if sde4 / 8 % 2 == 1 then -(M : Int) else (M : Int)) ≤ 126
+  let M := bf16TwoPlaneDraftMag bf16TwoPlaneCanonicalPm (sde4 % 8) mHi; have hMB : M ≤ 126 := hMagEq.2
+  have hMagBv : (0x42#32 ||| ((planeAByte &&& 0xF#32) <<< 2)) >>> (sde4 % 8) = BitVec.ofInt 32 (M : Int) := by apply BitVec.eq_of_toNat_eq; rw [hMagEq.1, BitVec.ofInt_natCast, BitVec.toNat_ofNat, Nat.mod_eq_of_lt (Nat.lt_of_le_of_lt hMB (by decide))]
+  have hMain : decodePlaneAByteDraftQ32 planeAByte = BitVec.ofInt 32 (bf16TwoPlaneDraftQ bf16TwoPlaneCanonicalPm sde4 mHi) ∧ -126 ≤ bf16TwoPlaneDraftQ bf16TwoPlaneCanonicalPm sde4 mHi ∧ bf16TwoPlaneDraftQ bf16TwoPlaneCanonicalPm sde4 mHi ≤ 126 := by
+    unfold decodePlaneAByteDraftQ32 bf16TwoPlaneDraftQ; dsimp only []; rw [hDe]
+    change (if ((((planeAByte >>> 4) &&& 0xF#32) &&& 0x8#32) != 0#32) then -((0x42#32 ||| ((planeAByte &&& 0xF#32) <<< 2)) >>> (sde4 % 8)) else ((0x42#32 ||| ((planeAByte &&& 0xF#32) <<< 2)) >>> (sde4 % 8))) = BitVec.ofInt 32 (if sde4 / 8 % 2 == 1 then -(M : Int) else (M : Int)) ∧ -126 ≤ (if sde4 / 8 % 2 == 1 then -(M : Int) else (M : Int)) ∧ (if sde4 / 8 % 2 == 1 then -(M : Int) else (M : Int)) ≤ 126
     rw [hMagBv]; by_cases hs : sde4 / 8 % 2 = 1;
     (next => simp only [hSg.mpr hs, beq_iff_eq.mpr hs, ↓reduceIte]; refine ⟨?_, by omega, by omega⟩; apply BitVec.eq_of_toInt_eq; rw [BitVec.toInt_neg, bv32_toInt_ofInt_signed (M : Int) (by unfold InSigned32; omega), Int.bmod_eq_of_le (by omega) (by omega), bv32_toInt_ofInt_signed (-(M : Int)) (by unfold InSigned32; omega)]);
-    (next => have hF : ((((pa8 >>> 4) &&& 0xF#32) &&& 0x8#32) != 0#32) = false := Bool.eq_false_iff.mpr fun hT => hs (hSg.mp hT); simp only [hF, beq_false_of_ne hs, Bool.false_eq_true, ↓reduceIte]; exact ⟨trivial, by omega, by omega⟩)
-  let q := d2pDraftQ d2pCanonicalPm sde4 mHi; have hq1 : -126 ≤ q := hMain.2.1; have hq2 : q ≤ 126 := hMain.2.2
+    (next => have hF : ((((planeAByte >>> 4) &&& 0xF#32) &&& 0x8#32) != 0#32) = false := Bool.eq_false_iff.mpr fun hT => hs (hSg.mp hT); simp only [hF, beq_false_of_ne hs, Bool.false_eq_true, ↓reduceIte]; exact ⟨trivial, by omega, by omega⟩)
+  let q := bf16TwoPlaneDraftQ bf16TwoPlaneCanonicalPm sde4 mHi; have hq1 : -126 ≤ q := hMain.2.1; have hq2 : q ≤ 126 := hMain.2.2
   have hToNat : (BitVec.ofInt 32 q).toNat = ((q + 4294967296) % 4294967296).toNat := by rw [BitVec.toNat_ofInt]; congr 1; omega
   refine ⟨hMain.1, hq1, hq2, ?_⟩; rw [hMain.1, BitVec.toNat_and, hToNat, show (0xFF#32 : BitVec 32).toNat = 2 ^ 8 - 1 from rfl, Nat.and_two_pow_sub_one_eq_mod]; dsimp only [q, sde4, mHi] at hq1 hq2 ⊢; omega
 
-theorem unpackPa8x4ToSint8Draft32_spec (pa8x4 : BitVec 32) :
-    let w := unpackPa8x4ToSint8Draft32 pa8x4;
-    ∀ j, j < 4 → let pa := (pa8x4 >>> (8 * j)) &&& 0xFF#32; let q := d2pDraftQ d2pCanonicalPm (((pa >>> 4) &&& 0xF#32).toNat) ((pa &&& 0xF#32).toNat);
+theorem unpackPlaneAByteX4ToSint8Draft32_spec (planeAByteX4 : BitVec 32) :
+    let w := unpackPlaneAByteX4ToSint8Draft32 planeAByteX4;
+    ∀ j, j < 4 → let pa := (planeAByteX4 >>> (8 * j)) &&& 0xFF#32; let q := bf16TwoPlaneDraftQ bf16TwoPlaneCanonicalPm (((pa >>> 4) &&& 0xF#32).toNat) ((pa &&& 0xF#32).toNat);
       (s8OfBv32Byte w j).toInt = q ∧ -126 ≤ q ∧ q ≤ 126 := by
   have hPack4 : ∀ b0 b1 b2 b3 : BitVec 32, b0.toNat < 256 → b1.toNat < 256 → b2.toNat < 256 → b3.toNat < 256 → (b0 ||| (b1 <<< 8) ||| (b2 <<< 16) ||| (b3 <<< 24)).toNat = b0.toNat + b1.toNat * 256 + b2.toNat * 65536 + b3.toNat * 16777216 := fun b0 b1 b2 b3 h0 h1 h2 h3 => by
     have s1 : (b0 ||| (b1 <<< 8)).toNat = b0.toNat + b1.toNat * 256 := bv32_or_shl_toNat b0 b1 8 h0 (by omega)
     have s2 : ((b0 ||| (b1 <<< 8)) ||| (b2 <<< 16)).toNat = b0.toNat + b1.toNat * 256 + b2.toNat * 65536 := by rw [bv32_or_shl_toNat _ b2 16 (by rw [s1]; omega) (by omega), s1]
     rw [bv32_or_shl_toNat _ b3 24 (by rw [s2]; omega) (by omega), s2]
   have hAnd255 : ∀ x : BitVec 32, (x &&& 0xFF#32).toNat < 256 := fun x => by rw [BitVec.toNat_and, show (0xFF#32 : BitVec 32).toNat = 2 ^ 8 - 1 from rfl, Nat.and_two_pow_sub_one_eq_mod]; exact Nat.mod_lt _ (by decide)
-  have d0 := decodePa8DraftQ32_eq (pa8x4 &&& 0xFF#32); have d1 := decodePa8DraftQ32_eq ((pa8x4 >>> 8) &&& 0xFF#32); have d2 := decodePa8DraftQ32_eq ((pa8x4 >>> 16) &&& 0xFF#32); have d3 := decodePa8DraftQ32_eq ((pa8x4 >>> 24) &&& 0xFF#32)
-  dsimp only [] at d0 d1 d2 d3 ⊢; let w := unpackPa8x4ToSint8Draft32 pa8x4
-  let qOf : Nat → Int := fun j => let pa := (pa8x4 >>> (8 * j)) &&& 0xFF#32; d2pDraftQ d2pCanonicalPm (((pa >>> 4) &&& 0xF#32).toNat) ((pa &&& 0xF#32).toNat)
-  have hQ0 : qOf 0 = d2pDraftQ d2pCanonicalPm ((((pa8x4 &&& 0xFF#32) >>> 4) &&& 0xF#32).toNat) (((pa8x4 &&& 0xFF#32) &&& 0xF#32).toNat) := by dsimp only [qOf]; simp only [Nat.mul_zero, BitVec.ushiftRight_zero]
-  have hQ1 : qOf 1 = d2pDraftQ d2pCanonicalPm (((((pa8x4 >>> 8) &&& 0xFF#32) >>> 4) &&& 0xF#32).toNat) ((((pa8x4 >>> 8) &&& 0xFF#32) &&& 0xF#32).toNat) := rfl
-  have hQ2 : qOf 2 = d2pDraftQ d2pCanonicalPm (((((pa8x4 >>> 16) &&& 0xFF#32) >>> 4) &&& 0xF#32).toNat) ((((pa8x4 >>> 16) &&& 0xFF#32) &&& 0xF#32).toNat) := rfl
-  have hQ3 : qOf 3 = d2pDraftQ d2pCanonicalPm (((((pa8x4 >>> 24) &&& 0xFF#32) >>> 4) &&& 0xF#32).toNat) ((((pa8x4 >>> 24) &&& 0xFF#32) &&& 0xF#32).toNat) := rfl
-  have hWNat : w.toNat = packS8x4 (qOf 0) (qOf 1) (qOf 2) (qOf 3) := by dsimp only [w]; unfold unpackPa8x4ToSint8Draft32; rw [hPack4 _ _ _ _ (hAnd255 _) (hAnd255 _) (hAnd255 _) (hAnd255 _), hQ0, hQ1, hQ2, hQ3, d0.2.2.2, d1.2.2.2, d2.2.2.2, d3.2.2.2]; rfl
+  have d0 := decodePlaneAByteDraftQ32_eq (planeAByteX4 &&& 0xFF#32); have d1 := decodePlaneAByteDraftQ32_eq ((planeAByteX4 >>> 8) &&& 0xFF#32); have d2 := decodePlaneAByteDraftQ32_eq ((planeAByteX4 >>> 16) &&& 0xFF#32); have d3 := decodePlaneAByteDraftQ32_eq ((planeAByteX4 >>> 24) &&& 0xFF#32)
+  dsimp only [] at d0 d1 d2 d3 ⊢; let w := unpackPlaneAByteX4ToSint8Draft32 planeAByteX4
+  let qOf : Nat → Int := fun j => let pa := (planeAByteX4 >>> (8 * j)) &&& 0xFF#32; bf16TwoPlaneDraftQ bf16TwoPlaneCanonicalPm (((pa >>> 4) &&& 0xF#32).toNat) ((pa &&& 0xF#32).toNat)
+  have hQ0 : qOf 0 = bf16TwoPlaneDraftQ bf16TwoPlaneCanonicalPm ((((planeAByteX4 &&& 0xFF#32) >>> 4) &&& 0xF#32).toNat) (((planeAByteX4 &&& 0xFF#32) &&& 0xF#32).toNat) := by dsimp only [qOf]; simp only [Nat.mul_zero, BitVec.ushiftRight_zero]
+  have hQ1 : qOf 1 = bf16TwoPlaneDraftQ bf16TwoPlaneCanonicalPm (((((planeAByteX4 >>> 8) &&& 0xFF#32) >>> 4) &&& 0xF#32).toNat) ((((planeAByteX4 >>> 8) &&& 0xFF#32) &&& 0xF#32).toNat) := rfl
+  have hQ2 : qOf 2 = bf16TwoPlaneDraftQ bf16TwoPlaneCanonicalPm (((((planeAByteX4 >>> 16) &&& 0xFF#32) >>> 4) &&& 0xF#32).toNat) ((((planeAByteX4 >>> 16) &&& 0xFF#32) &&& 0xF#32).toNat) := rfl
+  have hQ3 : qOf 3 = bf16TwoPlaneDraftQ bf16TwoPlaneCanonicalPm (((((planeAByteX4 >>> 24) &&& 0xFF#32) >>> 4) &&& 0xF#32).toNat) ((((planeAByteX4 >>> 24) &&& 0xFF#32) &&& 0xF#32).toNat) := rfl
+  have hWNat : w.toNat = packS8x4 (qOf 0) (qOf 1) (qOf 2) (qOf 3) := by dsimp only [w]; unfold unpackPlaneAByteX4ToSint8Draft32; rw [hPack4 _ _ _ _ (hAnd255 _) (hAnd255 _) (hAnd255 _) (hAnd255 _), hQ0, hQ1, hQ2, hQ3, d0.2.2.2, d1.2.2.2, d2.2.2.2, d3.2.2.2]; rfl
   have uQ := s8OfU32Byte_packS8x4 (qOf 0) (qOf 1) (qOf 2) (qOf 3) ⟨by rw [hQ0]; have := d0.2.1; omega, by rw [hQ0]; have := d0.2.2.1; omega⟩ ⟨by rw [hQ1]; have := d1.2.1; omega, by rw [hQ1]; have := d1.2.2.1; omega⟩ ⟨by rw [hQ2]; have := d2.2.1; omega, by rw [hQ2]; have := d2.2.2.1; omega⟩ ⟨by rw [hQ3]; have := d3.2.1; omega, by rw [hQ3]; have := d3.2.2.1; omega⟩
   intro j hj; have hToI : (s8OfBv32Byte w j).toInt = s8OfU32Byte w.toNat j := by rw [s8OfBv32Byte_eq_ofInt w j hj]; exact bv32_toInt_ofInt_signed _ (by have := s8OfU32Byte_bounds w.toNat j; unfold InSigned32; omega)
   change (s8OfBv32Byte w j).toInt = qOf j ∧ -126 ≤ qOf j ∧ qOf j ≤ 126
   rw [hToI, hWNat]; have hJ : j = 0 ∨ j = 1 ∨ j = 2 ∨ j = 3 := by omega
   rcases hJ with rfl | rfl | rfl | rfl; (next => rw [uQ.1, hQ0]; exact ⟨rfl, d0.2.1, d0.2.2.1⟩); (next => rw [uQ.2.1, hQ1]; exact ⟨rfl, d1.2.1, d1.2.2.1⟩); (next => rw [uQ.2.2.1, hQ2]; exact ⟨rfl, d2.2.1, d2.2.2.1⟩); (next => rw [uQ.2.2.2, hQ3]; exact ⟨rfl, d3.2.1, d3.2.2.1⟩)
 
-theorem d2p_2pass_sint8_draft_dot_exact (q aDense : Nat → Int) (K : Nat) (hA : ∀ k, k < K → -32640 ≤ aDense k ∧ aDense k ≤ 32640) :
-    256 * vecDot q (fun k => d2pSplitWHi (aDense k)) K + vecDot q (fun k => d2pSplitLoSigned (aDense k)) K + 128 * vecSum q K = vecDot q aDense K := by
+theorem bf16_two_plane_2pass_sint8_draft_dot_exact (q aDense : Nat → Int) (K : Nat) (hA : ∀ k, k < K → -32640 ≤ aDense k ∧ aDense k ≤ 32640) :
+    256 * vecDot q (fun k => bf16TwoPlaneSplitWHi (aDense k)) K + vecDot q (fun k => bf16TwoPlaneSplitLoSigned (aDense k)) K + 128 * vecSum q K = vecDot q aDense K := by
   induction K with
   | zero => simp [vecDot, vecSum]
   | succ n ih =>
     have hIH := ih (fun k hk => hA k (Nat.lt_succ_of_lt hk))
-    have hSp : 256 * d2pSplitWHi (aDense n) + d2pSplitLoSigned (aDense n) + 128 = aDense n := by have := hA n (Nat.lt_succ_self n); unfold d2pSplitWHi d2pSplitLoSigned d2pSplitWLo; omega
+    have hSp : 256 * bf16TwoPlaneSplitWHi (aDense n) + bf16TwoPlaneSplitLoSigned (aDense n) + 128 = aDense n := by have := hA n (Nat.lt_succ_self n); unfold bf16TwoPlaneSplitWHi bf16TwoPlaneSplitLoSigned bf16TwoPlaneSplitWLo; omega
     simp only [vecDot, vecSum, Int.mul_add]
-    have hTerm : 256 * (q n * d2pSplitWHi (aDense n)) + q n * d2pSplitLoSigned (aDense n) + 128 * q n = q n * aDense n := by (conv => rhs; rw [← hSp]); rw [Int.mul_add, Int.mul_add, Int.mul_left_comm 256 (q n), Int.mul_comm 128 (q n)]
+    have hTerm : 256 * (q n * bf16TwoPlaneSplitWHi (aDense n)) + q n * bf16TwoPlaneSplitLoSigned (aDense n) + 128 * q n = q n * aDense n := by (conv => rhs; rw [← hSp]); rw [Int.mul_add, Int.mul_add, Int.mul_left_comm 256 (q n), Int.mul_comm 128 (q n)]
     omega
 
 /-- `64`-Bit `act_tail_mask64` (`UVec2` `findLSB`) Stage-3A active-lane iterator (`0` inactive lanes visited!). -/
@@ -12261,8 +12261,8 @@ private theorem nat_clear_lsb_scaled (s r : Nat) : let x := 2 ^ s * (1 + 2 * r);
     | zero => simp only [Nat.testBit_zero]; rw [(hD (1 + 2 * r)).1]; have hR : (2 ^ (j + 1 + 1) * r) % 2 = 0 := (by rw [Nat.pow_succ 2 (j + 1), Nat.mul_comm _ 2, Nat.mul_assoc]; omega); simp [hR]
     | succ k => simp only [Nat.testBit_succ]; rw [(hD (1 + 2 * r)).2, show (2 ^ (j + 1) * (1 + 2 * r) - 1) / 2 = 2 ^ j * (1 + 2 * r) - 1 by (rw [Nat.pow_succ, Nat.mul_comm (2 ^ j) 2, Nat.mul_assoc]; omega), show (2 ^ (j + 1 + 1) * r) / 2 = 2 ^ (j + 1) * r by (rw [Nat.pow_succ 2 (j + 1), Nat.mul_comm _ 2, Nat.mul_assoc]; omega), ← Nat.testBit_and, ih]
 
-theorem actTailMask64_findLsb_stage3a_exact (tier : VulkanTier) (eTop eActTop : Nat) (pBlk : Nat → D2pSerializedPlaneLane) (xBlk : Nat → Nat) (hasTail : Nat → Bool) :
-    let zW : Nat → Int := fun l => let p := pBlk l; decodeD2pBf16ZDense d2pCanonicalPm p.sde4 p.mHi p.mLo; let aBlk : Nat → Bfp16ActLane := fun l => sliceBfp16ActLane eActTop (xBlk l);
+theorem actTailMask64_findLsb_stage3a_exact (tier : VulkanTier) (eTop eActTop : Nat) (pBlk : Nat → Bf16TwoPlaneSerializedPlaneLane) (xBlk : Nat → Nat) (hasTail : Nat → Bool) :
+    let zW : Nat → Int := fun l => let p := pBlk l; decodeBf16TwoPlaneZDense bf16TwoPlaneCanonicalPm p.sde4 p.mHi p.mLo; let aBlk : Nat → Bfp16ActLane := fun l => sliceBfp16ActLane eActTop (xBlk l);
     actTailActiveColsUVec2 64 (buildActTailMask64UVec2 hasTail) = (List.range 64).filter hasTail ∧ ((∀ l, l < 64 → hasTail l = false) → actTailActiveColsUVec2 64 (buildActTailMask64UVec2 hasTail) = []) ∧
     actTailUnitsFromMask64 eTop zW aBlk = vecSum (fun l => let a := aBlk l; if a.hasTail then (zW l * ((2 ^ eTop : Nat) : Int)) * bf16UnitsAtNeg141 a.tailRaw16 else 0) 64 ∧
     canonicalizeStickyLeaf (evalTileDotByTier tier zW (fun l => (aBlk l).aDense), ((eTop + eActTop : Nat) : Int) - 282) :: actTailLeavesFromMask64 eTop zW aBlk = vulkanBlock64SerializedLeaves tier eTop eActTop pBlk xBlk := by
@@ -12339,39 +12339,39 @@ theorem actTailMask64_findLsb_stage3a_exact (tier : VulkanTier) (eTop eActTop : 
   dsimp only []; refine ⟨hMain hasTail, fun hAll0 => ?_, ?_, ?_⟩
   · rw [hMain hasTail]; apply List.filter_eq_nil_iff.mpr; intro l hl; rw [hAll0 l (List.mem_range.mp hl)]; simp
   · unfold actTailUnitsFromMask64; rw [hMain]
-    let g : Nat → Int := fun l => (decodeD2pBf16ZDense d2pCanonicalPm (pBlk l).sde4 (pBlk l).mHi (pBlk l).mLo * ((2 ^ eTop : Nat) : Int)) * bf16UnitsAtNeg141 (sliceBfp16ActLane eActTop (xBlk l)).tailRaw16
+    let g : Nat → Int := fun l => (decodeBf16TwoPlaneZDense bf16TwoPlaneCanonicalPm (pBlk l).sde4 (pBlk l).mHi (pBlk l).mLo * ((2 ^ eTop : Nat) : Int)) * bf16UnitsAtNeg141 (sliceBfp16ActLane eActTop (xBlk l)).tailRaw16
     let q : Nat → Bool := fun l => (sliceBfp16ActLane eActTop (xBlk l)).hasTail
     have hSumF : ∀ n, ((List.range n).filter q).foldl (fun acc l => acc + g l) 0 = vecSum (fun l => if q l then g l else 0) n := fun n => by induction n with | zero => rfl | succ k ih => rw [List.range_succ, List.filter_append, List.foldl_append, ih]; change List.foldl (fun acc l => acc + g l) (vecSum (fun l => if q l then g l else 0) k) (List.filter q [k]) = vecSum (fun l => if q l then g l else 0) k + (if q k then g k else 0); cases hQ : q k <;> simp [hQ]
     exact hSumF 64
   · unfold actTailLeavesFromMask64 vulkanBlock64SerializedLeaves; dsimp only []; rw [hMain]
-    let fL : Nat → Int × Int := fun l => let xp := bf16ToDyadicPair (sliceBfp16ActLane eActTop (xBlk l)).tailRaw16; canonicalizeStickyLeaf (decodeD2pBf16ZDense d2pCanonicalPm (pBlk l).sde4 (pBlk l).mHi (pBlk l).mLo * xp.1, (eTop : Int) - 141 + xp.2)
+    let fL : Nat → Int × Int := fun l => let xp := bf16ToDyadicPair (sliceBfp16ActLane eActTop (xBlk l)).tailRaw16; canonicalizeStickyLeaf (decodeBf16TwoPlaneZDense bf16TwoPlaneCanonicalPm (pBlk l).sde4 (pBlk l).mHi (pBlk l).mLo * xp.1, (eTop : Int) - 141 + xp.2)
     let q : Nat → Bool := fun l => (sliceBfp16ActLane eActTop (xBlk l)).hasTail
     have hMapF : ∀ xs : List Nat, (xs.filter q).map fL = xs.filterMap (fun l => if q l then some (fL l) else none) := fun xs => by induction xs with | nil => rfl | cons y ys ih => simp only [List.filter_cons, List.filterMap_cons]; cases q y <;> simp [ih]
-    exact congrArg (canonicalizeStickyLeaf (evalTileDotByTier tier (fun l => decodeD2pBf16ZDense d2pCanonicalPm (pBlk l).sde4 (pBlk l).mHi (pBlk l).mLo) (fun l => (sliceBfp16ActLane eActTop (xBlk l)).aDense), ((eTop + eActTop : Nat) : Int) - 282) :: ·) (hMapF (List.range 64))
+    exact congrArg (canonicalizeStickyLeaf (evalTileDotByTier tier (fun l => decodeBf16TwoPlaneZDense bf16TwoPlaneCanonicalPm (pBlk l).sde4 (pBlk l).mHi (pBlk l).mLo) (fun l => (sliceBfp16ActLane eActTop (xBlk l)).aDense), ((eTop + eActTop : Nat) : Int) - 282) :: ·) (hMapF (List.range 64))
 
-/-- Exact `ExactFunnel` Pass-1 (`funnel_d2p_pass1_draft.comp`) `64`-lane block identity combining the
-    `2`-pass `SINT8` `unpackPa8x4ToSint8Draft32` dot WITH the `actTailActiveColsUVec2` (`act_tail_mask64`)
-    sparse tail sum to match `d2pDraftLeaf` in `2^-282` dyadic units (`0` false-negative gold pruning!),
+/-- Exact `ExactFunnel` Pass-1 (`funnel_bf16_two_plane_pass1_draft.comp`) `64`-lane block identity combining the
+    `2`-pass `SINT8` `unpackPlaneAByteX4ToSint8Draft32` dot WITH the `actTailActiveColsUVec2` (`act_tail_mask64`)
+    sparse tail sum to match `bf16TwoPlaneDraftLeaf` in `2^-282` dyadic units (`0` false-negative gold pruning!),
     plus dynamic Dual-`BFP16` `4`-pass `SINT8` + `findLSB(maskW | maskX)` (`gemv_gemm_bf16_passthrough_int.comp`)! -/
-def d2pDraftBlock64Bfp16Units (eTop eActTop : Nat) (pBlk : Nat → D2pSerializedPlaneLane) (xBlk : Nat → Nat) : Int :=
-  let q : Nat → Int := fun l => let p := pBlk l; d2pDraftQ d2pCanonicalPm p.sde4 p.mHi;
+def bf16TwoPlaneDraftBlock64Bfp16Units (eTop eActTop : Nat) (pBlk : Nat → Bf16TwoPlaneSerializedPlaneLane) (xBlk : Nat → Nat) : Int :=
+  let q : Nat → Int := fun l => let p := pBlk l; bf16TwoPlaneDraftQ bf16TwoPlaneCanonicalPm p.sde4 p.mHi;
   let aBlk : Nat → Bfp16ActLane := fun l => sliceBfp16ActLane eActTop (xBlk l);
-  let dot2Pass := 256 * vecDot q (fun l => d2pSplitWHi (aBlk l).aDense) 64 + vecDot q (fun l => d2pSplitLoSigned (aBlk l).aDense) 64 + 128 * vecSum q 64;
+  let dot2Pass := 256 * vecDot q (fun l => bf16TwoPlaneSplitWHi (aBlk l).aDense) 64 + vecDot q (fun l => bf16TwoPlaneSplitLoSigned (aBlk l).aDense) 64 + 128 * vecSum q 64;
   let tailMask := buildActTailMask64UVec2 (fun l => (aBlk l).hasTail);
   dot2Pass * ((2 ^ (eTop + eActTop + 8) : Nat) : Int) +
     (actTailActiveColsUVec2 64 tailMask).foldl (fun acc l => acc + (q l * ((2 ^ (eTop + 8) : Nat) : Int)) * bf16UnitsAtNeg141 (aBlk l).tailRaw16) 0
 
-theorem d2pDraftBlock64Bfp16_eq_d2pDraftUnits (eTop eActTop : Nat) (pBlk : Nat → D2pSerializedPlaneLane) (xBlk : Nat → Nat)
+theorem bf16TwoPlaneDraftBlock64Bfp16_eq_bf16TwoPlaneDraftUnits (eTop eActTop : Nat) (pBlk : Nat → Bf16TwoPlaneSerializedPlaneLane) (xBlk : Nat → Nat)
     (hEat : eActTop ≤ 254) (hX : ∀ l, l < 64 → xBlk l < 65536 ∧ (xBlk l / 128) % 256 < 255) :
-    d2pDraftBlock64Bfp16Units eTop eActTop pBlk xBlk =
-      vecSum (fun l => (d2pDraftQ d2pCanonicalPm (pBlk l).sde4 (pBlk l).mHi * ((2 ^ (eTop + 8) : Nat) : Int)) * bf16UnitsAtNeg141 (xBlk l)) 64 ∧
-    d2pDraftBlock64Bfp16Units eTop eActTop pBlk xBlk =
-      vecSum (fun l => let lf := d2pDraftLeaf eTop (xBlk l) (pBlk l); lf.1 * ((2 ^ (lf.2 + 282).toNat : Nat) : Int)) 64 := by
-  let q : Nat → Int := fun l => d2pDraftQ d2pCanonicalPm (pBlk l).sde4 (pBlk l).mHi
+    bf16TwoPlaneDraftBlock64Bfp16Units eTop eActTop pBlk xBlk =
+      vecSum (fun l => (bf16TwoPlaneDraftQ bf16TwoPlaneCanonicalPm (pBlk l).sde4 (pBlk l).mHi * ((2 ^ (eTop + 8) : Nat) : Int)) * bf16UnitsAtNeg141 (xBlk l)) 64 ∧
+    bf16TwoPlaneDraftBlock64Bfp16Units eTop eActTop pBlk xBlk =
+      vecSum (fun l => let lf := bf16TwoPlaneDraftLeaf eTop (xBlk l) (pBlk l); lf.1 * ((2 ^ (lf.2 + 282).toNat : Nat) : Int)) 64 := by
+  let q : Nat → Int := fun l => bf16TwoPlaneDraftQ bf16TwoPlaneCanonicalPm (pBlk l).sde4 (pBlk l).mHi
   let aBlk : Nat → Bfp16ActLane := fun l => sliceBfp16ActLane eActTop (xBlk l)
   have hSl : ∀ l, l < 64 → -32640 ≤ (aBlk l).aDense ∧ (aBlk l).aDense ≤ 32640 ∧ (aBlk l).aDense * ((2 ^ eActTop : Nat) : Int) + (if (aBlk l).hasTail then bf16UnitsAtNeg141 (aBlk l).tailRaw16 else 0) = bf16UnitsAtNeg141 (xBlk l) := fun l hl => by
     have h := sliceBfp16ActLane_exact eActTop (xBlk l) hEat (hX l hl).1; exact ⟨h.1, h.2.1, h.2.2.2 (hX l hl).2⟩
-  have h2P := d2p_2pass_sint8_draft_dot_exact q (fun l => (aBlk l).aDense) 64 (fun l hl => ⟨(hSl l hl).1, (hSl l hl).2.1⟩)
+  have h2P := bf16_two_plane_2pass_sint8_draft_dot_exact q (fun l => (aBlk l).aDense) 64 (fun l hl => ⟨(hSl l hl).1, (hSl l hl).2.1⟩)
   have hMask := (actTailMask64_findLsb_stage3a_exact .tierB 0 eActTop (fun _ => ⟨7, 0, 0⟩) xBlk (fun l => (aBlk l).hasTail)).1
   let gT : Nat → Int := fun l => (q l * ((2 ^ (eTop + 8) : Nat) : Int)) * bf16UnitsAtNeg141 (aBlk l).tailRaw16
   have hTailSum : ∀ n, ((List.range n).filter (fun l => (aBlk l).hasTail)).foldl (fun acc l => acc + gT l) 0 = vecSum (fun l => if (aBlk l).hasTail then gT l else 0) n := fun n => by
@@ -12385,15 +12385,15 @@ theorem d2pDraftBlock64Bfp16_eq_d2pDraftUnits (eTop eActTop : Nat) (pBlk : Nat �
         have h1 : (q k * (aBlk k).aDense) * (((2 ^ (eTop + 8) : Nat) : Int) * ((2 ^ eActTop : Nat) : Int)) = (q k * ((2 ^ (eTop + 8) : Nat) : Int)) * ((aBlk k).aDense * ((2 ^ eActTop : Nat) : Int)) := by simp only [Int.mul_assoc, Int.mul_left_comm]
         rw [h1]; dsimp only [gT]; cases (aBlk k).hasTail <;> simp
       omega
-  have hEq1 : d2pDraftBlock64Bfp16Units eTop eActTop pBlk xBlk = vecSum (fun l => (q l * ((2 ^ (eTop + 8) : Nat) : Int)) * bf16UnitsAtNeg141 (xBlk l)) 64 := by
-    unfold d2pDraftBlock64Bfp16Units; dsimp only []; change _ * ((2 ^ (eTop + eActTop + 8) : Nat) : Int) + (actTailActiveColsUVec2 64 (buildActTailMask64UVec2 (fun l => (aBlk l).hasTail))).foldl (fun acc l => acc + gT l) 0 = _
+  have hEq1 : bf16TwoPlaneDraftBlock64Bfp16Units eTop eActTop pBlk xBlk = vecSum (fun l => (q l * ((2 ^ (eTop + 8) : Nat) : Int)) * bf16UnitsAtNeg141 (xBlk l)) 64 := by
+    unfold bf16TwoPlaneDraftBlock64Bfp16Units; dsimp only []; change _ * ((2 ^ (eTop + eActTop + 8) : Nat) : Int) + (actTailActiveColsUVec2 64 (buildActTailMask64UVec2 (fun l => (aBlk l).hasTail))).foldl (fun acc l => acc + gT l) 0 = _
     rw [h2P, hMask, hTailSum 64, show eTop + eActTop + 8 = (eTop + 8) + eActTop by omega]; exact hComb 64 (Nat.le_refl _)
   refine ⟨hEq1, ?_⟩; rw [hEq1]
-  have hLeafEq : ∀ n ≤ 64, vecSum (fun l => (q l * ((2 ^ (eTop + 8) : Nat) : Int)) * bf16UnitsAtNeg141 (xBlk l)) n = vecSum (fun l => let lf := d2pDraftLeaf eTop (xBlk l) (pBlk l); lf.1 * ((2 ^ (lf.2 + 282).toNat : Nat) : Int)) n := fun n => by
+  have hLeafEq : ∀ n ≤ 64, vecSum (fun l => (q l * ((2 ^ (eTop + 8) : Nat) : Int)) * bf16UnitsAtNeg141 (xBlk l)) n = vecSum (fun l => let lf := bf16TwoPlaneDraftLeaf eTop (xBlk l) (pBlk l); lf.1 * ((2 ^ (lf.2 + 282).toNat : Nat) : Int)) n := fun n => by
     induction n with | zero => intro _; rfl | succ k ih =>
       intro hk; unfold vecSum; rw [ih (by omega)]; congr 1
       have hXp := bf16ToDyadicPair_exact (xBlk k) (hX k (by omega)).1 (hX k (by omega)).2
-      unfold d2pDraftLeaf; dsimp only [q]; rw [show ((eTop : Int) - 133 + (bf16ToDyadicPair (xBlk k)).2 + 282).toNat = (eTop + 8) + ((bf16ToDyadicPair (xBlk k)).2 + 141).toNat by have := hXp.2.1; omega, Nat.pow_add 2 (eTop + 8) ((bf16ToDyadicPair (xBlk k)).2 + 141).toNat, Int.natCast_mul, ← hXp.2.2]
+      unfold bf16TwoPlaneDraftLeaf; dsimp only [q]; rw [show ((eTop : Int) - 133 + (bf16ToDyadicPair (xBlk k)).2 + 282).toNat = (eTop + 8) + ((bf16ToDyadicPair (xBlk k)).2 + 141).toNat by have := hXp.2.1; omega, Nat.pow_add 2 (eTop + 8) ((bf16ToDyadicPair (xBlk k)).2 + 141).toNat, Int.natCast_mul, ← hXp.2.2]
       simp only [Int.mul_assoc, Int.mul_left_comm]
   exact hLeafEq 64 (Nat.le_refl _)
 
@@ -12491,25 +12491,25 @@ theorem coopMat4PassTile_all_hw_shapes (M N cmM cmN cmK m0 n0 m n : Nat) (wHi wL
   have hK64 : (64 / cmK) * cmK = 64 := by simp only [validHwCoopMatShapes, List.mem_cons, List.not_mem_nil, or_false] at hShape; rcases hShape with h | h | h | h | h <;> (injection h with _ h1; injection h1 with _ hK; subst hK; rfl)
   dsimp only [evalCoopMat4PassTiledShape, evalCoopMat4PassTile, coopMatMulAddS8]; simp only [hLoop, hK64, hBounds.1, hBounds.2.1, and_self, ↓reduceIte]
 
-def unpackTile16x64Sint8Limbs (tile : D2pOperationalTilePm4) : (Nat → Nat → Int) × (Nat → Nat → Int) × (Nat → Int) × (Nat → Int) :=
-  let wPair : Nat → Nat → BitVec 32 × BitVec 32 := fun r cw => let k0 := r * 64 + 4 * cw; unpackPa8x4Mlo3ToSint8Limbs32 (tile.pa4Words (k0 / 4)) (tile.mLo3B0Words (k0 / 32)) (tile.mLo3B1Words (k0 / 32)) (tile.mLo3B2Words (k0 / 32)) (k0 % 32);
+def unpackTile16x64Sint8Limbs (tile : Bf16TwoPlaneOperationalTile4Bit) : (Nat → Nat → Int) × (Nat → Nat → Int) × (Nat → Int) × (Nat → Int) :=
+  let wPair : Nat → Nat → BitVec 32 × BitVec 32 := fun r cw => let k0 := r * 64 + 4 * cw; unpackPlaneAByteX4MantLo3ToSint8Limbs32 (tile.pa4Words (k0 / 4)) (tile.mantLo3B0Words (k0 / 32)) (tile.mantLo3B1Words (k0 / 32)) (tile.mantLo3B2Words (k0 / 32)) (k0 % 32);
   let wHi : Nat → Nat → Int := fun r c => (s8OfBv32Byte (wPair r (c / 4)).1 (c % 4)).toInt; let wLoS : Nat → Nat → Int := fun r c => (s8OfBv32Byte (wPair r (c / 4)).2 (c % 4)).toInt;
   (wHi, wLoS, fun r => vecSum (wHi r) 64, fun r => vecSum (wLoS r) 64)
 
-def evalCoopMat4PassMultiNTile (N cmM cmN cmK m0 nTiles : Nat) (tile : D2pOperationalTilePm4) (zA : Nat → Nat → Int) : Nat → Nat → Int :=
-  let (wHi, wLoS, sumWHi, sumWLoS) := unpackTile16x64Sint8Limbs tile; let aHi : Nat → Nat → Int := fun k n => d2pSplitWHi (zA n k); let aLoS : Nat → Nat → Int := fun k n => d2pSplitLoSigned (zA n k);
+def evalCoopMat4PassMultiNTile (N cmM cmN cmK m0 nTiles : Nat) (tile : Bf16TwoPlaneOperationalTile4Bit) (zA : Nat → Nat → Int) : Nat → Nat → Int :=
+  let (wHi, wLoS, sumWHi, sumWLoS) := unpackTile16x64Sint8Limbs tile; let aHi : Nat → Nat → Int := fun k n => bf16TwoPlaneSplitWHi (zA n k); let aLoS : Nat → Nat → Int := fun k n => bf16TwoPlaneSplitLoSigned (zA n k);
   fun m n => let nt := n / cmN; if nt < nTiles then let (cHH, cMid, cLL) := evalCoopMat4PassTiledShape 16 N cmM cmN cmK m0 (nt * cmN) wHi wLoS aHi aLoS;
     65536 * cHH m n + 256 * (cMid m n + 128 * (sumWHi m + vecSum (fun k => aHi k n) 64)) + (cLL m n + 128 * (sumWLoS m + vecSum (fun k => aLoS k n) 64) + 16384 * 64) else 0
 
-theorem evalCoopMat4PassMultiNTile_exact (N cmM cmN cmK m0 nTiles m n : Nat) (tile : D2pOperationalTilePm4) (zA : Nat → Nat → Int)
+theorem evalCoopMat4PassMultiNTile_exact (N cmM cmN cmK m0 nTiles m n : Nat) (tile : Bf16TwoPlaneOperationalTile4Bit) (zA : Nat → Nat → Int)
     (hShape : (cmM, cmN, cmK) ∈ validHwCoopMatShapes) (hM : m0 ≤ m ∧ m < m0 + cmM ∧ m < 16) (hN : n < N ∧ n / cmN < nTiles) (hZA : ∀ k, k < 64 → -32640 ≤ zA n k ∧ zA n k ≤ 32640) :
-    let zW : Nat → Int := fun k => let ln := unpackOperationalTilePm4Lane tile m k; decodeD2pBf16ZDense d2pCanonicalPm ln.sde4 ln.mHi ln.mLo;
+    let zW : Nat → Int := fun k => let ln := unpackOperationalTile4BitLane tile m k; decodeBf16TwoPlaneZDense bf16TwoPlaneCanonicalPm ln.sde4 ln.mHi ln.mLo;
     evalCoopMat4PassMultiNTile N cmM cmN cmK m0 nTiles tile zA m n = vecDot zW (zA n) 64 := by
   have hCmNPos : 0 < cmN := by simp only [validHwCoopMatShapes, List.mem_cons, List.not_mem_nil, or_false] at hShape; rcases hShape with h | h | h | h | h <;> (injection h with _ h1; injection h1 with h2 _; subst h2; decide)
   have hNTile : (n / cmN) * cmN ≤ n ∧ n < (n / cmN) * cmN + cmN := by have h1 := Nat.div_add_mod n cmN; have h2 := Nat.mod_lt n hCmNPos; rw [Nat.mul_comm] at h1; omega
-  let zW : Nat → Int := fun k => let ln := unpackOperationalTilePm4Lane tile m k; decodeD2pBf16ZDense d2pCanonicalPm ln.sde4 ln.mHi ln.mLo
-  have hUnp : ∀ k, k < 64 → (unpackTile16x64Sint8Limbs tile).1 m k = d2pSplitWHi (zW k) ∧ (unpackTile16x64Sint8Limbs tile).2.1 m k = d2pSplitLoSigned (zW k) ∧ -32640 ≤ zW k ∧ zW k ≤ 32640 := fun k hk => by
-    have hSp := unpackPa8x4Mlo3ToSint8Limbs32_spec tile m (k / 4) hM.2.2 (by omega) (k % 4) (by omega); dsimp only [] at hSp; rw [show 4 * (k / 4) + k % 4 = k by omega] at hSp; exact hSp
+  let zW : Nat → Int := fun k => let ln := unpackOperationalTile4BitLane tile m k; decodeBf16TwoPlaneZDense bf16TwoPlaneCanonicalPm ln.sde4 ln.mHi ln.mLo
+  have hUnp : ∀ k, k < 64 → (unpackTile16x64Sint8Limbs tile).1 m k = bf16TwoPlaneSplitWHi (zW k) ∧ (unpackTile16x64Sint8Limbs tile).2.1 m k = bf16TwoPlaneSplitLoSigned (zW k) ∧ -32640 ≤ zW k ∧ zW k ≤ 32640 := fun k hk => by
+    have hSp := unpackPlaneAByteX4MantLo3ToSint8Limbs32_spec tile m (k / 4) hM.2.2 (by omega) (k % 4) (by omega); dsimp only [] at hSp; rw [show 4 * (k / 4) + k % 4 = k by omega] at hSp; exact hSp
   have hDotC : ∀ (u1 u2 v : Nat → Int), (∀ k, k < 64 → u1 k = u2 k) → vecDot u1 v 64 = vecDot u2 v 64 := fun u1 u2 v hE => by
     have hG : ∀ l, l ≤ 64 → vecDot u1 v l = vecDot u2 v l := fun l => by induction l with | zero => intro _; rfl | succ j ih => intro hj; unfold vecDot; rw [ih (by omega), hE j (by omega)]
     exact hG 64 (Nat.le_refl _)
@@ -12517,10 +12517,10 @@ theorem evalCoopMat4PassMultiNTile_exact (N cmM cmN cmK m0 nTiles m n : Nat) (ti
     have hG : ∀ l, l ≤ 64 → vecSum u1 l = vecSum u2 l := fun l => by induction l with | zero => intro _; rfl | succ j ih => intro hj; unfold vecSum; rw [ih (by omega), hE j (by omega)]
     exact hG 64 (Nat.le_refl _)
   unfold evalCoopMat4PassMultiNTile; dsimp only []; simp only [hN.2, ↓reduceIte]
-  have hSh := coopMat4PassTile_all_hw_shapes 16 N cmM cmN cmK m0 ((n / cmN) * cmN) m n (unpackTile16x64Sint8Limbs tile).1 (unpackTile16x64Sint8Limbs tile).2.1 (fun k j => d2pSplitWHi (zA j k)) (fun k j => d2pSplitLoSigned (zA j k)) hShape ⟨hM.2.2, hN.1, hM.1, hM.2.1, hNTile.1, hNTile.2⟩
+  have hSh := coopMat4PassTile_all_hw_shapes 16 N cmM cmN cmK m0 ((n / cmN) * cmN) m n (unpackTile16x64Sint8Limbs tile).1 (unpackTile16x64Sint8Limbs tile).2.1 (fun k j => bf16TwoPlaneSplitWHi (zA j k)) (fun k j => bf16TwoPlaneSplitLoSigned (zA j k)) hShape ⟨hM.2.2, hN.1, hM.1, hM.2.1, hNTile.1, hNTile.2⟩
   dsimp only [evalCoopMat4PassTile, coopMatMulAddS8] at hSh; simp only [hM.2.2, hN.1, and_self, ↓reduceIte, Int.zero_add] at hSh
-  rw [hSh.1, hSh.2.1, hSh.2.2, hDotC _ (fun k => d2pSplitWHi (zW k)) _ (fun k hk => (hUnp k hk).1), hDotC _ (fun k => d2pSplitWHi (zW k)) _ (fun k hk => (hUnp k hk).1), hDotC _ (fun k => d2pSplitLoSigned (zW k)) _ (fun k hk => (hUnp k hk).2.1), hDotC _ (fun k => d2pSplitLoSigned (zW k)) _ (fun k hk => (hUnp k hk).2.1),
-    show (unpackTile16x64Sint8Limbs tile).2.2.1 m = vecSum (fun k => d2pSplitWHi (zW k)) 64 from hSumC _ _ (fun k hk => (hUnp k hk).1), show (unpackTile16x64Sint8Limbs tile).2.2.2 m = vecSum (fun k => d2pSplitLoSigned (zW k)) 64 from hSumC _ _ (fun k hk => (hUnp k hk).2.1), ← bfp16_4pass_pure_sint8_dot_exact zW (zA n) 64 (fun k hk => (hUnp k hk).2.2) hZA]; rfl
+  rw [hSh.1, hSh.2.1, hSh.2.2, hDotC _ (fun k => bf16TwoPlaneSplitWHi (zW k)) _ (fun k hk => (hUnp k hk).1), hDotC _ (fun k => bf16TwoPlaneSplitWHi (zW k)) _ (fun k hk => (hUnp k hk).1), hDotC _ (fun k => bf16TwoPlaneSplitLoSigned (zW k)) _ (fun k hk => (hUnp k hk).2.1), hDotC _ (fun k => bf16TwoPlaneSplitLoSigned (zW k)) _ (fun k hk => (hUnp k hk).2.1),
+    show (unpackTile16x64Sint8Limbs tile).2.2.1 m = vecSum (fun k => bf16TwoPlaneSplitWHi (zW k)) 64 from hSumC _ _ (fun k hk => (hUnp k hk).1), show (unpackTile16x64Sint8Limbs tile).2.2.2 m = vecSum (fun k => bf16TwoPlaneSplitLoSigned (zW k)) 64 from hSumC _ _ (fun k hk => (hUnp k hk).2.1), ← bfp16_4pass_pure_sint8_dot_exact zW (zA n) 64 (fun k hk => (hUnp k hk).2.2) hZA]; rfl
 
 /-- Horner `32`-bit signed `(top32, ll32)` `4`-pass `BFP16` combiner (`|top32| <= 272,629,760 < 2^29 < 2^31`,
     `0` `int32` overflow, `0` `shaderInt64`), `VUID-08986` `16 B`-aligned (`80 B = 20 × u32`, `padCols = 16`)
@@ -12538,19 +12538,19 @@ theorem combineCoopMat4PassHorner32_spec (cHH cMid cLL sumWHi sumAHi sumWLoS sum
   simp only [show (256#32 : BitVec 32) = BitVec.ofInt 32 256 from rfl, show (128#32 : BitVec 32) = BitVec.ofInt 32 128 from rfl, show (1048576#32 : BitVec 32) = BitVec.ofInt 32 1048576 from rfl, ← BitVec.ofInt_add, ← BitVec.ofInt_mul]
   rw [bv32_toInt_ofInt_signed _ (by unfold InSigned32; omega), bv32_toInt_ofInt_signed _ (by unfold InSigned32; omega)]; exact ⟨by omega, by omega, by omega⟩
 
-def d2pSingleBufPaddedTileBytes (padCols : Nat) : Nat := 2 * (16 * (64 + padCols))
+def bf16TwoPlaneSingleBufPaddedTileBytes (padCols : Nat) : Nat := 2 * (16 * (64 + padCols))
 /-- Universal cross-GPU `1`-tile-per-subgroup (`mSub * nSub = wg / sg`) `VUID-RuntimeSpirv-OpCooperativeMatrixLoadKHR-08986`-compliant
-    (`padCols = 16` -> `80 B = 5 × 16 B = 20 × u32` `16 B`-aligned & `32`-bank-conflict-free stride) `gemm_d2p_bf16_sint8_coop.comp` shared memory:
+    (`padCols = 16` -> `80 B = 5 × 16 B = 20 × u32` `16 B`-aligned & `32`-bank-conflict-free stride) `gemm_bf16_two_plane_sint8_coop.comp` shared memory:
     - `lds_W` (`2 * mRows * (64 + padCols)` bytes, both `wHi` & `wLoS` unpacked once) stays **100% disjoint and unclobbered**
       across all `4` `CoopMat` passes and `coopMatStore` so Stage 3A (`act_tail_mask64`) reads `wHi, wLoS` in place,
     - `lds_A` (`nCols * (64 + padCols)` bytes) stages `1` `SINT8` activation limb plane at a time (`aHi` for `Pass 0–1`,
       `barrier()`, `aLoS` for `Pass 2–3`, `0` extra global reads), and `lds_C` (`nSg * (cmM * cmN * 4)` bytes) aliases
       **strictly with `lds_A`** for `subgroupBarrier()`-fenced `coopMatStore` of `cHH`, `cMid`, `cLL`,
     - Full `16 B`-aligned `32`-bit metadata `12 * (mRows + nCols)` bytes (`sumWHi + sumWLoS + eTop + sumAHi + sumALoS + eActTop`). -/
-def d2pCoopMatUnclobberedWSharedBytes (sg : VulkanSubgroupSize) (wg : VulkanWorkgroupSize) (cmM cmN padCols : Nat) : Nat :=
+def bf16TwoPlaneCoopMatUnclobberedWSharedBytes (sg : VulkanSubgroupSize) (wg : VulkanWorkgroupSize) (cmM cmN padCols : Nat) : Nat :=
   let nSg := wg.toNat / sg.toNat; let (mSub, nSub) := coopMatWgSubgrid nSg; let mRows := mSub * cmM; let nCols := nSub * cmN;
   2 * mRows * (64 + padCols) + max (nCols * (64 + padCols)) (nSg * (cmM * cmN * 4)) + 12 * (mRows + nCols)
-def d2pUnionAliasedSharedMemForWg (wgSize : Nat) : Nat := max (d2pVerifySharedMemForWg wgSize) (d2pStage3SharedMemForWg wgSize)
+def bf16TwoPlaneUnionAliasedSharedMemForWg (wgSize : Nat) : Nat := max (bf16TwoPlaneVerifySharedMemForWg wgSize) (bf16TwoPlaneStage3SharedMemForWg wgSize)
 def coopMatAccVgprsPerLane (cmM cmN sg : Nat) : Nat := 3 * ((cmM * cmN) / sg)
 def coopMatDirtyStateVgprsPerLane (cmM cmN sg : Nat) : Nat := 4 * ((cmM * cmN) / sg)
 def gemmCoopTotalVgprs (cmM cmN sg scratchVgprs : Nat) : Nat := coopMatAccVgprsPerLane cmM cmN sg + scratchVgprs
@@ -12559,18 +12559,18 @@ def gemmCoopSequentialPeakVgprs (cmM cmN sg dotScratchVgprs stage3aScratchVgprs 
 def gemmCoopTotalVgprsWithDirtyState (cmM cmN sg scratchVgprs : Nat) : Nat := coopMatAccVgprsPerLane cmM cmN sg + coopMatDirtyStateVgprsPerLane cmM cmN sg + scratchVgprs
 def gemvScalarTotalVgprs (accVgprs scratchVgprs : Nat) : Nat := accVgprs + scratchVgprs
 
-theorem d2p_union_lds_and_vgpr_bounds_exact :
-    (∀ wg : VulkanWorkgroupSize, d2pUnionAliasedSharedMemForWg wg.toNat ≤ vk13MinSharedMemBytes) ∧
-    ((64 + d2pTilePadCols) = 80 ∧ (64 + d2pTilePadCols) % 16 = 0 ∧ ((64 + d2pTilePadCols) / 4) % 8 = 4 ∧
-     d2pCoopMatUnclobberedWSharedBytes .sg32 .wg256 16 16 d2pTilePadCols = 14464 ∧
-     d2pCoopMatUnclobberedWSharedBytes .sg16 .wg256 8 16 d2pTilePadCols = 14464 ∧
-     d2pCoopMatUnclobberedWSharedBytes .sg32 .wg128 16 16 d2pTilePadCols = 9984 ∧ 14464 ≤ vk13MinSharedMemBytes) ∧
+theorem bf16_two_plane_union_lds_and_vgpr_bounds_exact :
+    (∀ wg : VulkanWorkgroupSize, bf16TwoPlaneUnionAliasedSharedMemForWg wg.toNat ≤ vk13MinSharedMemBytes) ∧
+    ((64 + bf16TwoPlaneTilePadCols) = 80 ∧ (64 + bf16TwoPlaneTilePadCols) % 16 = 0 ∧ ((64 + bf16TwoPlaneTilePadCols) / 4) % 8 = 4 ∧
+     bf16TwoPlaneCoopMatUnclobberedWSharedBytes .sg32 .wg256 16 16 bf16TwoPlaneTilePadCols = 14464 ∧
+     bf16TwoPlaneCoopMatUnclobberedWSharedBytes .sg16 .wg256 8 16 bf16TwoPlaneTilePadCols = 14464 ∧
+     bf16TwoPlaneCoopMatUnclobberedWSharedBytes .sg32 .wg128 16 16 bf16TwoPlaneTilePadCols = 9984 ∧ 14464 ≤ vk13MinSharedMemBytes) ∧
     (∀ (sg : VulkanSubgroupSize) (wg : VulkanWorkgroupSize) (cmM cmN cmK : Nat),
       coopMatShapeValidForSg sg cmM cmN cmK = true → sg.toNat ≤ wg.toNat →
       let nSg := wg.toNat / sg.toNat; let (mSub, nSub) := coopMatWgSubgrid nSg;
       mSub * nSub = nSg ∧ (cmM * cmN) % sg.toNat = 0 ∧ (cmM * cmN) / sg.toNat ≤ 8 ∧
       (cmN * 4) % 16 = 0 ∧ (cmM * cmN * 4) % 16 = 0 ∧ (12 * (mSub * cmM + nSub * cmN)) % 16 = 0 ∧
-      d2pCoopMatUnclobberedWSharedBytes sg wg cmM cmN d2pTilePadCols ≤ 14464 ∧ 14464 ≤ vk13MinSharedMemBytes ∧
+      bf16TwoPlaneCoopMatUnclobberedWSharedBytes sg wg cmM cmN bf16TwoPlaneTilePadCols ≤ 14464 ∧ 14464 ≤ vk13MinSharedMemBytes ∧
       coopMatAccVgprsPerLane cmM cmN sg.toNat ≤ 24 ∧ coopMatDirtyStateVgprsPerLane cmM cmN sg.toNat ≤ 32 ∧
       gemmCoopSequentialPeakVgprs cmM cmN sg.toNat 16 24 ≤ 72 ∧ 72 + 16 ≤ 96 ∧
       gemmCoopTotalVgprs cmM cmN sg.toNat 40 ≤ 64 ∧ gemmCoopTotalVgprsWithDirtyState cmM cmN sg.toNat 24 ≤ 80 ∧ 80 ≤ 96) ∧
@@ -12581,17 +12581,17 @@ theorem d2p_union_lds_and_vgpr_bounds_exact :
   rcases hMem with h | h | h | h | h <;> (injection h with h1 h2; injection h2 with h3 h4; subst h1 h3 h4; cases sg <;> cases wg <;> revert hV hLe <;> decide)
 
 
-private theorem d2p_lds_wg_clean (wg : VulkanWorkgroupSize) :
-    d2pVerifySharedMemForWg wg.toNat ≤ vk13MinSharedMemBytes ∧ d2pStage3SharedMemForWg wg.toNat ≤ vk13MinSharedMemBytes := by cases wg <;> decide
+private theorem bf16_two_plane_lds_wg_clean (wg : VulkanWorkgroupSize) :
+    bf16TwoPlaneVerifySharedMemForWg wg.toNat ≤ vk13MinSharedMemBytes ∧ bf16TwoPlaneStage3SharedMemForWg wg.toNat ≤ vk13MinSharedMemBytes := by cases wg <;> decide
 
-private theorem d2p_plane_coalescing_clean (pm : Nat) (hPm : pm ≤ 4) :
-    d2pPlaneABytes pm % vk13Vec4CoalesceBytes = 0 ∧ d2pPlaneBBytes pm % vk13Vec4CoalesceBytes = 0 ∧ d2pPlaneABytes pm * 8 = d2pPlaneABpwNum8 pm * 128 := by
+private theorem bf16_two_plane_plane_coalescing_clean (pm : Nat) (hPm : pm ≤ 4) :
+    bf16TwoPlanePlaneABytes pm % vk13Vec4CoalesceBytes = 0 ∧ bf16TwoPlanePlaneBBytes pm % vk13Vec4CoalesceBytes = 0 ∧ bf16TwoPlanePlaneABytes pm * 8 = bf16TwoPlanePlaneABpwNum8 pm * 128 := by
   have hC : pm = 0 ∨ pm = 1 ∨ pm = 2 ∨ pm = 3 ∨ pm = 4 := (by omega); rcases hC with rfl | rfl | rfl | rfl | rfl <;> decide
 
 private theorem vulkanProfile_isValid_wg_mod_sg (p : VulkanProfile) (hPv : p.isValid = true) : p.wg.toNat % p.sg.toNat = 0 := by
   rcases p with ⟨tier, st, sg, wg⟩; cases tier <;> cases st <;> cases sg <;> cases wg <;> revert hPv <;> decide
 
-private theorem subfmt31_impossibility_bound (K alNum alDen abNum : Nat) (hK : 1 ≤ K) (hDen : 0 < alDen) (hAcc : alNum ≤ K * alDen) (hAb : 160 < abNum) :
+private theorem retired_shifted_2bit_impossibility_bound (K alNum alDen abNum : Nat) (hK : 1 ≤ K) (hDen : 0 < alDen) (hAcc : alNum ≤ K * alDen) (hAb : 160 < abNum) :
     320 * (alDen + alNum) < alDen * (5 * K * 65 + 2 * abNum) := by
   have h1 : 320 * (alDen + alNum) ≤ 320 * (alDen + K * alDen) := by omega
   have h2 : 320 * (alDen + K * alDen) = alDen * (320 * K + 320) := by
@@ -12641,7 +12641,7 @@ private theorem vulkan_symbolic_roofline_law (g : AbstractVulkanDeviceParams) (w
 
 /-- Concrete AMD RDNA 4 (`gfx1201`) GDDR6 instantiation (`bw = 640 GB/s` peak / `560 GB/s` sustained,
     `rInt8 = 220 TOPS`, `rValu = 48 TOPS`, `rBf16 = 110 TFLOPS`, in `10^8` ops/bytes-per-sec exact integer units)
-    with generous `36`-VALU-op/weight unpack headroom (`unpackPa8x4Mlo3ToSint8Limbs32`), `2%` `Row-CSR` escape traffic
+    with generous `36`-VALU-op/weight unpack headroom (`unpackPlaneAByteX4MantLo3ToSint8Limbs32`), `2%` `Row-CSR` escape traffic
     (`82 B/tile` -> `1,506 B / 1,024 weights` + `1%` `lm_head` survivors), and explicit per-`N` `Stage2DirtyRecord` + `x_slice_buf` bytes:
     1. `N ≤ 3` GEMV (`0` `N`-tile reuse, `36` VALU ops/weight + `2` Stage-1/3 ops, `82 B` escapes + `34*N` B record/act),
        `4 ≤ N ≤ 32` `wg = 128` `[32 × 32]` `2`-`N`-tile `CoopMat` (`((N + 31) / 32)` unpacks of `36 * 1024` VALU ops), AND
@@ -12656,7 +12656,7 @@ private theorem vulkan_symbolic_roofline_law (g : AbstractVulkanDeviceParams) (w
          `5,890 MB` `4.0B` all-dense -> `> 91 tok/s`; `1,920 MB` `OLMoE-1B-7B` `1.3B` active -> `> 281 tok/s`) exceed **`70+ tok/s` at `N = 1`**,
        - `8.0B` dense `BF16` (`7.0B` trunk + `1.0B` `ExactFunnel` `lm_head` + `1%` survivors = `11,330 MB` vs `16,000 MB` native):
          **`> 47 tok/s` (`47.6 tok/s` sustained) vs `33 tok/s` (`33.75 tok/s`) native `BF16` (`1.41×` strict speedup)**
-         at `N = 1` `0`-draft (bounded by `subfmt31_impossibility_bound` for `> 8 bpw` self-speculation),
+         at `N = 1` `0`-draft (bounded by `retired_shifted_2bit_impossibility_bound` for `> 8 bpw` self-speculation),
     3. Full `8.0B` dense `BF16` **`> 70 tok/s` (`> 71 tok/s` at `1 + α = 3/2`, `> 95 tok/s` at `N = 2` batch)**
        at `540 GB/s` sustained GDDR6 (`2%` escapes + `1%` `lm_head` survivors included)! -/
 def rdna4Gfx1201PeakParams1e8 : AbstractVulkanDeviceParams :=
@@ -12688,10 +12688,10 @@ theorem rdna4_gfx1201_crossover_and_70tok_s_roofline_exact :
     (7000 * 1506 + 1000 * 1040 + 11 * 1506 < 11330 * 1024 ∧
      4500 * 1506 + 700 * 1040 + 7 * 1506 < 7340 * 1024 ∧
      4000 * 1506 < 5890 * 1024 ∧ 1300 * 1506 < 1920 * 1024) ∧
-    (let bwSustMB := 540000; let nat8B_MB := 16000; let d2p8B_2pct_MB := 11330; let d2p5p2B_2pct_MB := 7340; let d2p4B_2pct_MB := 5890; let moe1B7B_2pct_MB := 1920;
-      bwSustMB / nat8B_MB = 33 ∧ 47 * d2p8B_2pct_MB < bwSustMB ∧
-      73 * d2p5p2B_2pct_MB < bwSustMB ∧ 91 * d2p4B_2pct_MB < bwSustMB ∧ 281 * moe1B7B_2pct_MB < bwSustMB ∧
-      71 * (2 * d2p8B_2pct_MB) < 3 * bwSustMB ∧ 95 * d2p8B_2pct_MB < 2 * bwSustMB) := by
+    (let bwSustMB := 540000; let nat8B_MB := 16000; let bf16TwoPlane8B_2pct_MB := 11330; let bf16TwoPlane5p2B_2pct_MB := 7340; let bf16TwoPlane4B_2pct_MB := 5890; let moe1B7B_2pct_MB := 1920;
+      bwSustMB / nat8B_MB = 33 ∧ 47 * bf16TwoPlane8B_2pct_MB < bwSustMB ∧
+      73 * bf16TwoPlane5p2B_2pct_MB < bwSustMB ∧ 91 * bf16TwoPlane4B_2pct_MB < bwSustMB ∧ 281 * moe1B7B_2pct_MB < bwSustMB ∧
+      71 * (2 * bf16TwoPlane8B_2pct_MB) < 3 * bwSustMB ∧ 95 * bf16TwoPlane8B_2pct_MB < 2 * bwSustMB) := by
   have h177 : ∀ N : Nat, 1 ≤ N → N ≤ 177 → 8 * 1024 * N * rdna4Gfx1201PeakParams1e8.bwBytesPerSec < rdna4Gfx1201PeakParams1e8.rInt8OpsPerSec * 2048 := fun _ _ _ => by unfold rdna4Gfx1201PeakParams1e8; dsimp only []; omega
   have hG1 : ∀ N : Nat, 1 ≤ N → N ≤ 3 → 1424 + 82 + 34 * N < 2048 + 4 * N ∧ (36 * 1024 + 2 * 1024 * N) * 5400 < (1424 + 82 + 34 * N) * 480000 ∧ 8 * 1024 * N * 5400 < 3828000 * (2048 + 4 * N) := fun _ _ _ => by omega
   have hG2 : ∀ N : Nat, 4 ≤ N → N ≤ 32 → let nWg32 := (N + 31) / 32; 1424 + 82 + 13 * N < 2048 + 2 * N ∧ (nWg32 * 36 * 1024 + 2 * 1024 * N) * 5400 < (1424 + 82 + 13 * N) * 480000 ∧ 8 * 1024 * N * 5400 < 3828000 * (2048 + 2 * N) := fun _ _ _ => by omega
@@ -12705,8 +12705,8 @@ theorem rdna4_gfx1201_crossover_and_70tok_s_roofline_exact :
 /-- **Primary Theorem 7 (`standalone_vulkan13_direct_ops_limits_sub8_bpw_and_roofline_exact`):**
     Complete Section-7 Vulkan `1.3+` / SPIR-V `1.6` shader-blueprint & roofline certificate! -/
 theorem standalone_vulkan13_direct_ops_limits_sub8_bpw_and_roofline_exact :
-    ((∀ wg : VulkanWorkgroupSize, d2pUnionAliasedSharedMemForWg wg.toNat ≤ vk13MinSharedMemBytes ∧ d2pVerifySharedMemForWg wg.toNat ≤ vk13MinSharedMemBytes ∧ d2pStage3SharedMemForWg wg.toNat ≤ vk13MinSharedMemBytes) ∧
-     (∀ pm : Nat, pm ≤ 4 → d2pPlaneABytes pm % vk13Vec4CoalesceBytes = 0 ∧ d2pPlaneBBytes pm % vk13Vec4CoalesceBytes = 0 ∧ d2pPlaneABytes pm * 8 = d2pPlaneABpwNum8 pm * 128) ∧
+    ((∀ wg : VulkanWorkgroupSize, bf16TwoPlaneUnionAliasedSharedMemForWg wg.toNat ≤ vk13MinSharedMemBytes ∧ bf16TwoPlaneVerifySharedMemForWg wg.toNat ≤ vk13MinSharedMemBytes ∧ bf16TwoPlaneStage3SharedMemForWg wg.toNat ≤ vk13MinSharedMemBytes) ∧
+     (∀ pm : Nat, pm ≤ 4 → bf16TwoPlanePlaneABytes pm % vk13Vec4CoalesceBytes = 0 ∧ bf16TwoPlanePlaneBBytes pm % vk13Vec4CoalesceBytes = 0 ∧ bf16TwoPlanePlaneABytes pm * 8 = bf16TwoPlanePlaneABpwNum8 pm * 128) ∧
      (∀ p : VulkanProfile, p.isValid = true → p.wg.toNat % p.sg.toNat = 0) ∧
      validHwCoopMatShapes.length = 5 ∧ gemvScalarTotalVgprs 8 24 ≤ 32) ∧
     ((∀ wWord xWord acc : BitVec 32, core13Sdot4x8Fallback32 wWord xWord acc = sdot4x8Packed32 wWord xWord acc ∧
@@ -12720,34 +12720,34 @@ theorem standalone_vulkan13_direct_ops_limits_sub8_bpw_and_roofline_exact :
     ((∀ d : AbstractDecodeParams, 0 < decodeTotalParams d → 0 < d.rhoDen → 0 < d.alphaDen → DecodeEffectiveBpwLe8 d → DecodeBeatsNativeBf16 d) ∧
      (∀ K alNum alDen abNum : Nat, 1 ≤ K → 0 < alDen → alNum ≤ K * alDen → 160 < abNum → 320 * (alDen + alNum) < alDen * (5 * K * 65 + 2 * abNum)) ∧
      (∀ N : Nat, 1 ≤ N → N ≤ 177 → 8 * 1024 * N * rdna4Gfx1201PeakParams1e8.bwBytesPerSec < rdna4Gfx1201PeakParams1e8.rInt8OpsPerSec * 2048)) :=
-  ⟨⟨fun wg => ⟨d2p_union_lds_and_vgpr_bounds_exact.1 wg, (d2p_lds_wg_clean wg).1, (d2p_lds_wg_clean wg).2⟩,
-    d2p_plane_coalescing_clean, vulkanProfile_isValid_wg_mod_sg, by decide, by decide⟩,
+  ⟨⟨fun wg => ⟨bf16_two_plane_union_lds_and_vgpr_bounds_exact.1 wg, (bf16_two_plane_lds_wg_clean wg).1, (bf16_two_plane_lds_wg_clean wg).2⟩,
+    bf16_two_plane_plane_coalescing_clean, vulkanProfile_isValid_wg_mod_sg, by decide, by decide⟩,
    ⟨fun w x a => ⟨(core13Sdot4x8Fallback32_spec w x a).1, (core13Sdot4x8Fallback32_spec w x a).2, sdot4x8PackedVal_natAbs_le w.toNat x.toNat⟩,
     sdot4x8PackedVal_packS8x4,
     fun ht => (actTailMask64_findLsb_stage3a_exact .tierB 0 0 (fun _ => ⟨7, 0, 0⟩) (fun _ => 0) ht).1⟩,
-   ⟨decode_le8_beats_native_bf16, subfmt31_impossibility_bound,
+   ⟨decode_le8_beats_native_bf16, retired_shifted_2bit_impossibility_bound,
     fun N h1 h177 => rdna4_gfx1201_crossover_and_70tok_s_roofline_exact.1.1 N h1 h177⟩⟩
 
-/-- Branchless `pa8 ^ 0x70` zero-sentinel decode and `^ 0x80808080` packed low-limb helper
-    for the fused `N <= 3` `U-D2P-BF16(4)` decode kernel. -/
-def decodePa8Mlo3ZDenseFast32 (pa8 mLo3 : BitVec 32) : BitVec 32 :=
-  let pa8b := pa8 &&& 0xFF#32; let m3 := mLo3 &&& 0x7#32
-  let mant7 := ((pa8b &&& 0xF#32) <<< 3) ||| m3
-  let imp := if ((pa8b ^^^ 0x70#32) ||| m3) != 0#32 then 0x80#32 else 0#32
-  let mag := (imp ||| mant7) <<< (7 - ((pa8b >>> 4) &&& 0x7#32).toNat)
-  if (pa8b &&& 0x80#32) != 0#32 then -mag else mag
+/-- Branchless `planeAByte ^ 0x70` zero-sentinel decode and `^ 0x80808080` packed low-limb helper
+    for the fused `N <= 3` `BF16 two-plane (subfmt 32)` decode kernel. -/
+def decodePlaneAByteMantLo3ZDenseFast32 (planeAByte mantLo3 : BitVec 32) : BitVec 32 :=
+  let planeAByteB := planeAByte &&& 0xFF#32; let m3 := mantLo3 &&& 0x7#32
+  let mant7 := ((planeAByteB &&& 0xF#32) <<< 3) ||| m3
+  let imp := if ((planeAByteB ^^^ 0x70#32) ||| m3) != 0#32 then 0x80#32 else 0#32
+  let mag := (imp ||| mant7) <<< (7 - ((planeAByteB >>> 4) &&& 0x7#32).toNat)
+  if (planeAByteB &&& 0x80#32) != 0#32 then -mag else mag
 
-def d2pTailWindow16Sum (eActTop : Nat) (items : List (Int × Int × Nat)) : Int :=
+def bf16TwoPlaneTailWindow16Sum (eActTop : Nat) (items : List (Int × Int × Nat)) : Int :=
   items.foldl (fun acc it => acc + (it.1 * it.2.1) * ((2 ^ (it.2.2 - (eActTop - 23)) : Nat) : Int)) 0
 
-/-- **Supporting Theorem (`d2p_fast_pa8_xor80_unpack_and_16oct_tail_window_exact` — `Core Rule 13`):**
-    Certifies (1) branchless `pa8 ^ 0x70` decode equals `decodePa8Mlo3ZDense32` for every byte/3-bit
+/-- **Supporting Theorem (`bf16_two_plane_fast_plane_a_xor80_unpack_and_16oct_tail_window_exact` — `Core Rule 13`):**
+    Certifies (1) branchless `planeAByte ^ 0x70` decode equals `decodePlaneAByteMantLo3ZDense32` for every byte/3-bit
     pair, (2) packed `(lo_bytes) ^ 0x80808080` equals `(z + 0x80) & 0xFF` lane-by-lane, and
     (3) folding up to `64` normal `act_tail_mask64` lanes in `[eActTop - 23, eActTop - 7]` into
     `(denseVal * 2^16 + tailSum)` at `exp2 = eTop + eActTop - 298` is bit-exact and strictly `< 2^62`. -/
-theorem d2p_fast_pa8_xor80_unpack_and_16oct_tail_window_exact :
-    (∀ pa8 mLo3 : BitVec 32,
-      decodePa8Mlo3ZDenseFast32 pa8 mLo3 = decodePa8Mlo3ZDense32 (pa8 &&& 0xFF#32) (mLo3 &&& 0x7#32)) ∧
+theorem bf16_two_plane_fast_plane_a_xor80_unpack_and_16oct_tail_window_exact :
+    (∀ planeAByte mantLo3 : BitVec 32,
+      decodePlaneAByteMantLo3ZDenseFast32 planeAByte mantLo3 = decodePlaneAByteMantLo3ZDense32 (planeAByte &&& 0xFF#32) (mantLo3 &&& 0x7#32)) ∧
     (∀ z0 z1 z2 z3 : BitVec 32,
       (((z0 &&& 0xFF#32) ||| ((z1 &&& 0xFF#32) <<< 8) ||| ((z2 &&& 0xFF#32) <<< 16) ||| ((z3 &&& 0xFF#32) <<< 24)) ^^^ 0x80808080#32) =
       (((z0 + 0x80#32) &&& 0xFF#32) ||| (((z1 + 0x80#32) &&& 0xFF#32) <<< 8) ||| (((z2 + 0x80#32) &&& 0xFF#32) <<< 16) ||| (((z3 + 0x80#32) &&& 0xFF#32) <<< 24))) ∧
@@ -12755,17 +12755,17 @@ theorem d2p_fast_pa8_xor80_unpack_and_16oct_tail_window_exact :
       24 ≤ eActTop → denseVal.natAbs ≤ 68183654400 → items.length ≤ 64 →
       (∀ it ∈ items, it.1.natAbs ≤ 32640 ∧ it.2.1.natAbs ≤ 255 ∧ eActTop - 23 ≤ it.2.2 ∧ it.2.2 ≤ eActTop - 7) →
       let eTail : Int := (eTop : Int) + (eActTop : Int) - 298
-      let comb : Int := denseVal * 65536 + d2pTailWindow16Sum eActTop items
+      let comb : Int := denseVal * 65536 + bf16TwoPlaneTailWindow16Sum eActTop items
       comb.natAbs < i64WindowLimit ∧
       comb = denseVal * ((2 ^ ((((eTop : Int) + (eActTop : Int) - 282) - eTail).toNat) : Nat) : Int) +
         items.foldl (fun acc it => acc + (it.1 * it.2.1) * ((2 ^ ((((eTop : Int) - 141 + ((it.2.2 : Int) - 134)) - eTail).toNat) : Nat) : Int)) 0) := by
-  have hDec : ∀ pa8 mLo3 : BitVec 32,
-      decodePa8Mlo3ZDenseFast32 pa8 mLo3 = decodePa8Mlo3ZDense32 (pa8 &&& 0xFF#32) (mLo3 &&& 0x7#32) := by
-    intro pa8 mLo3
-    let pb := pa8 &&& 0xFF#32
-    let m3 := mLo3 &&& 0x7#32
+  have hDec : ∀ planeAByte mantLo3 : BitVec 32,
+      decodePlaneAByteMantLo3ZDenseFast32 planeAByte mantLo3 = decodePlaneAByteMantLo3ZDense32 (planeAByte &&& 0xFF#32) (mantLo3 &&& 0x7#32) := by
+    intro planeAByte mantLo3
+    let pb := planeAByte &&& 0xFF#32
+    let m3 := mantLo3 &&& 0x7#32
     have hP : pb.toNat < 256 := by
-      show (pa8 &&& 0xFF#32).toNat < 256
+      show (planeAByte &&& 0xFF#32).toNat < 256
       rw [BitVec.toNat_and, show (0xFF#32 : BitVec 32).toNat = 2 ^ 8 - 1 from rfl, Nat.and_two_pow_sub_one_eq_mod]
       exact Nat.mod_lt _ (by decide)
     have hSpec1 : ((pb >>> 4) &&& 0xF#32 &&& 0x7#32) = ((pb >>> 4) &&& 0x7#32) := by
@@ -12831,12 +12831,12 @@ theorem d2p_fast_pa8_xor80_unpack_and_16oct_tail_window_exact :
         apply h70; apply BitVec.eq_of_getLsbD_eq; intro i hi
         have hgi := congrArg (fun v => v.getLsbD i) h0
         simp [BitVec.getLsbD_xor] at hgi; exact hgi
-    unfold decodePa8Mlo3ZDenseFast32 decodePa8Mlo3ZDense32
+    unfold decodePlaneAByteMantLo3ZDenseFast32 decodePlaneAByteMantLo3ZDense32
     have hm2 : m3 &&& 0x7#32 = m3 := by
       apply BitVec.eq_of_toNat_eq
-      show ((mLo3 &&& 0x7#32) &&& 0x7#32).toNat = (mLo3 &&& 0x7#32).toNat
+      show ((mantLo3 &&& 0x7#32) &&& 0x7#32).toNat = (mantLo3 &&& 0x7#32).toNat
       simp [BitVec.toNat_and, Nat.and_assoc]
-    change (let pa8b := pb; let m3' := m3; let mant7 := ((pa8b &&& 0xF#32) <<< 3) ||| m3'; let imp := if ((pa8b ^^^ 0x70#32) ||| m3') != 0#32 then 0x80#32 else 0#32; let mag := (imp ||| mant7) <<< (7 - ((pa8b >>> 4) &&& 0x7#32).toNat); if (pa8b &&& 0x80#32) != 0#32 then -mag else mag) =
+    change (let planeAByteB := pb; let m3' := m3; let mant7 := ((planeAByteB &&& 0xF#32) <<< 3) ||| m3'; let imp := if ((planeAByteB ^^^ 0x70#32) ||| m3') != 0#32 then 0x80#32 else 0#32; let mag := (imp ||| mant7) <<< (7 - ((planeAByteB >>> 4) &&& 0x7#32).toNat); if (planeAByteB &&& 0x80#32) != 0#32 then -mag else mag) =
            (let sde4 := (pb >>> 4) &&& 0xF#32; let mant7 := ((pb &&& 0xF#32) <<< 3) ||| (m3 &&& 0x7#32); if sde4 == 7#32 && mant7 == 0#32 then 0#32 else let mag := (0x80#32 ||| mant7) <<< (7 - (sde4 &&& 0x7#32).toNat); if (sde4 &&& 0x8#32) != 0#32 then -mag else mag)
     rw [hm2]
     dsimp only []
@@ -12950,43 +12950,43 @@ theorem d2p_fast_pa8_xor80_unpack_and_16oct_tail_window_exact :
         omega
       · simp only [List.foldl_cons, hExpEq]; exact hRec.2
   have hF := hFold items 0 hItems
-  have hTailBnd : (d2pTailWindow16Sum eActTop items).natAbs ≤ 64 * 545469235200 := by
-    unfold d2pTailWindow16Sum; have h1 := hF.1; simp at h1; exact Nat.le_trans h1 (Nat.mul_le_mul_right _ hLen)
+  have hTailBnd : (bf16TwoPlaneTailWindow16Sum eActTop items).natAbs ≤ 64 * 545469235200 := by
+    unfold bf16TwoPlaneTailWindow16Sum; have h1 := hF.1; simp at h1; exact Nat.le_trans h1 (Nat.mul_le_mul_right _ hLen)
   have hD65 : (denseVal * 65536).natAbs ≤ 68183654400 * 65536 := by
     rw [Int.natAbs_mul, show (65536 : Int).natAbs = 65536 from rfl]; exact Nat.mul_le_mul_right _ hDense
-  have hComb : (denseVal * 65536 + d2pTailWindow16Sum eActTop items).natAbs < i64WindowLimit := by
-    have hTri := Int.natAbs_add_le (denseVal * 65536) (d2pTailWindow16Sum eActTop items)
+  have hComb : (denseVal * 65536 + bf16TwoPlaneTailWindow16Sum eActTop items).natAbs < i64WindowLimit := by
+    have hTri := Int.natAbs_add_le (denseVal * 65536) (bf16TwoPlaneTailWindow16Sum eActTop items)
     unfold i64WindowLimit; omega
   have hE16 : ((((eTop : Int) + (eActTop : Int) - 282) - ((eTop : Int) + (eActTop : Int) - 298)).toNat) = 16 := by omega
   refine ⟨hComb, ?_⟩
-  rw [hE16, show ((2 ^ 16 : Nat) : Int) = 65536 from rfl]; unfold d2pTailWindow16Sum; rw [hF.2]
+  rw [hE16, show ((2 ^ 16 : Nat) : Int) = 65536 from rfl]; unfold bf16TwoPlaneTailWindow16Sum; rw [hF.2]
 
-/-- Pure-VALU branchless `pa8` + `mLo3` decode (`v_min_u32` implicit bit + `v_bfe_i32`
+/-- Pure-VALU branchless `planeAByte` + `mantLo3` decode (`v_min_u32` implicit bit + `v_bfe_i32`
     two's-complement sign mask, `0` `v_cmp`, `0` `v_cndmask`, `0` `s_wait_alu 0xf1ff`). -/
-def decodePa8Mlo3ZDenseValu32 (pa8 mLo3 : BitVec 32) : BitVec 32 :=
-  let pa8b := pa8 &&& 0xFF#32; let m3 := mLo3 &&& 0x7#32
-  let mant7 := ((pa8b &&& 0xF#32) <<< 3) ||| m3
-  let imp := BitVec.ofNat 32 (min ((pa8b ^^^ 0x70#32) ||| m3).toNat 1)
-  let mag := ((imp <<< 7) ||| mant7) <<< (7 - ((pa8b >>> 4) &&& 0x7#32).toNat)
-  let sgn := (pa8b <<< 24).sshiftRight 31
+def decodePlaneAByteMantLo3ZDenseValu32 (planeAByte mantLo3 : BitVec 32) : BitVec 32 :=
+  let planeAByteB := planeAByte &&& 0xFF#32; let m3 := mantLo3 &&& 0x7#32
+  let mant7 := ((planeAByteB &&& 0xF#32) <<< 3) ||| m3
+  let imp := BitVec.ofNat 32 (min ((planeAByteB ^^^ 0x70#32) ||| m3).toNat 1)
+  let mag := ((imp <<< 7) ||| mant7) <<< (7 - ((planeAByteB >>> 4) &&& 0x7#32).toNat)
+  let sgn := (planeAByteB <<< 24).sshiftRight 31
   (mag ^^^ sgn) - sgn
 
-/-- **Supporting Theorem (`d2p_valu_branchless_pa8_and_mlo3_unpack_exact` — `Core Rule 13`):**
-    Certifies (1) pure-VALU `min((pa8 ^ 0x70) | m3, 1) << 7` + `(mag ^ sgn) - sgn` with
-    `sgn = bitfieldExtract(int(pa8), 7, 1)` equals `decodePa8Mlo3ZDense32` for every byte/3-bit
+/-- **Supporting Theorem (`bf16_two_plane_valu_branchless_plane_a_and_mant_lo3_unpack_exact` — `Core Rule 13`):**
+    Certifies (1) pure-VALU `min((planeAByte ^ 0x70) | m3, 1) << 7` + `(mag ^ sgn) - sgn` with
+    `sgn = bitfieldExtract(int(planeAByte), 7, 1)` equals `decodePlaneAByteMantLo3ZDense32` for every byte/3-bit
     pair, (2) identical `bitfieldExtract(int(x16), 15, 1)` sign negation for `BF16` activations,
-    and (3) shifted 4-lane bit-planar `mLo3` extraction equals `extractMlo3At32` for `k = 0..3`. -/
-theorem d2p_valu_branchless_pa8_and_mlo3_unpack_exact :
-    (∀ pa8 mLo3 : BitVec 32,
-      decodePa8Mlo3ZDenseValu32 pa8 mLo3 = decodePa8Mlo3ZDense32 (pa8 &&& 0xFF#32) (mLo3 &&& 0x7#32)) ∧
+    and (3) shifted 4-lane bit-planar `mantLo3` extraction equals `extractMantLo3At32` for `k = 0..3`. -/
+theorem bf16_two_plane_valu_branchless_plane_a_and_mant_lo3_unpack_exact :
+    (∀ planeAByte mantLo3 : BitVec 32,
+      decodePlaneAByteMantLo3ZDenseValu32 planeAByte mantLo3 = decodePlaneAByteMantLo3ZDense32 (planeAByte &&& 0xFF#32) (mantLo3 &&& 0x7#32)) ∧
     (∀ x16 mag : BitVec 32,
       let sgn := ((x16 &&& 0xFFFF#32) <<< 16).sshiftRight 31
       (mag ^^^ sgn) - sgn = if (x16 &&& 0x8000#32) != 0#32 then -mag else mag) ∧
     (∀ b0 b1 b2 : BitVec 32,
-      ((b0 &&& 1#32) ||| ((b1 &&& 1#32) <<< 1) ||| ((b2 &&& 1#32) <<< 2)) = extractMlo3At32 b0 b1 b2 0 ∧
-      (((b0 >>> 1) &&& 1#32) ||| (b1 &&& 2#32) ||| ((b2 &&& 2#32) <<< 1)) = extractMlo3At32 b0 b1 b2 1 ∧
-      (((b0 >>> 2) &&& 1#32) ||| ((b1 >>> 1) &&& 2#32) ||| (b2 &&& 4#32)) = extractMlo3At32 b0 b1 b2 2 ∧
-      (((b0 >>> 3) &&& 1#32) ||| ((b1 >>> 2) &&& 2#32) ||| ((b2 >>> 1) &&& 4#32)) = extractMlo3At32 b0 b1 b2 3) := by
+      ((b0 &&& 1#32) ||| ((b1 &&& 1#32) <<< 1) ||| ((b2 &&& 1#32) <<< 2)) = extractMantLo3At32 b0 b1 b2 0 ∧
+      (((b0 >>> 1) &&& 1#32) ||| (b1 &&& 2#32) ||| ((b2 &&& 2#32) <<< 1)) = extractMantLo3At32 b0 b1 b2 1 ∧
+      (((b0 >>> 2) &&& 1#32) ||| ((b1 >>> 1) &&& 2#32) ||| (b2 &&& 4#32)) = extractMantLo3At32 b0 b1 b2 2 ∧
+      (((b0 >>> 3) &&& 1#32) ||| ((b1 >>> 2) &&& 2#32) ||| ((b2 >>> 1) &&& 4#32)) = extractMantLo3At32 b0 b1 b2 3) := by
   have hTwosNeg : ∀ mag : BitVec 32, (mag ^^^ 0xFFFFFFFF#32) - 0xFFFFFFFF#32 = -mag := by
     intro mag
     have hNot : mag ^^^ 0xFFFFFFFF#32 = ~~~mag := by
@@ -13061,21 +13061,21 @@ theorem d2p_valu_branchless_pa8_and_mlo3_unpack_exact :
         have hNe : x.toNat ≠ 0 := fun h0 => hx (BitVec.eq_of_toNat_eq h0)
         omega
       rw [bne_iff_ne.mpr hx]; simp only [↓reduceIte, Nat.min_eq_right hPos]; decide
-  have hDec : ∀ pa8 mLo3 : BitVec 32,
-      decodePa8Mlo3ZDenseValu32 pa8 mLo3 = decodePa8Mlo3ZDense32 (pa8 &&& 0xFF#32) (mLo3 &&& 0x7#32) := by
-    intro pa8 mLo3
-    rw [← d2p_fast_pa8_xor80_unpack_and_16oct_tail_window_exact.1 pa8 mLo3]
-    unfold decodePa8Mlo3ZDenseValu32 decodePa8Mlo3ZDenseFast32
+  have hDec : ∀ planeAByte mantLo3 : BitVec 32,
+      decodePlaneAByteMantLo3ZDenseValu32 planeAByte mantLo3 = decodePlaneAByteMantLo3ZDense32 (planeAByte &&& 0xFF#32) (mantLo3 &&& 0x7#32) := by
+    intro planeAByte mantLo3
+    rw [← bf16_two_plane_fast_plane_a_xor80_unpack_and_16oct_tail_window_exact.1 planeAByte mantLo3]
+    unfold decodePlaneAByteMantLo3ZDenseValu32 decodePlaneAByteMantLo3ZDenseFast32
     dsimp only []
-    rw [hMinImp ((pa8 &&& 0xFF#32 ^^^ 0x70#32) ||| (mLo3 &&& 0x7#32))]
-    have hSgn7 := hSgnMask (pa8 &&& 0xFF#32) 7 (by decide)
-    have hB7 := hBitEq (pa8 &&& 0xFF#32) 7 (by decide)
+    rw [hMinImp ((planeAByte &&& 0xFF#32 ^^^ 0x70#32) ||| (mantLo3 &&& 0x7#32))]
+    have hSgn7 := hSgnMask (planeAByte &&& 0xFF#32) 7 (by decide)
+    have hB7 := hBitEq (planeAByte &&& 0xFF#32) 7 (by decide)
     rw [show (1#32 <<< 7 : BitVec 32) = 0x80#32 from rfl] at hB7
     rw [show 31 - 7 = 24 from rfl] at hSgn7
     rw [hSgn7, hB7]
-    by_cases hb : (pa8 &&& 0xFF#32).getLsbD 7 = true
+    by_cases hb : (planeAByte &&& 0xFF#32).getLsbD 7 = true
     · rw [hb]; simp only [↓reduceIte]; exact hTwosNeg _
-    · have hf : (pa8 &&& 0xFF#32).getLsbD 7 = false := Bool.eq_false_iff.mpr hb
+    · have hf : (planeAByte &&& 0xFF#32).getLsbD 7 = false := Bool.eq_false_iff.mpr hb
       rw [hf]; simp only [Bool.false_eq_true, ↓reduceIte, BitVec.xor_zero, BitVec.sub_zero]
   have hX16 : ∀ x16 mag : BitVec 32,
       let sgn := ((x16 &&& 0xFFFF#32) <<< 16).sshiftRight 31
@@ -13094,10 +13094,10 @@ theorem d2p_valu_branchless_pa8_and_mlo3_unpack_exact :
     · have hf : x16.getLsbD 15 = false := Bool.eq_false_iff.mpr hb
       rw [hf]; simp only [Bool.false_eq_true, ↓reduceIte, BitVec.xor_zero, BitVec.sub_zero]
   have hMlo : ∀ b0 b1 b2 : BitVec 32,
-      ((b0 &&& 1#32) ||| ((b1 &&& 1#32) <<< 1) ||| ((b2 &&& 1#32) <<< 2)) = extractMlo3At32 b0 b1 b2 0 ∧
-      (((b0 >>> 1) &&& 1#32) ||| (b1 &&& 2#32) ||| ((b2 &&& 2#32) <<< 1)) = extractMlo3At32 b0 b1 b2 1 ∧
-      (((b0 >>> 2) &&& 1#32) ||| ((b1 >>> 1) &&& 2#32) ||| (b2 &&& 4#32)) = extractMlo3At32 b0 b1 b2 2 ∧
-      (((b0 >>> 3) &&& 1#32) ||| ((b1 >>> 2) &&& 2#32) ||| ((b2 >>> 1) &&& 4#32)) = extractMlo3At32 b0 b1 b2 3 := by
+      ((b0 &&& 1#32) ||| ((b1 &&& 1#32) <<< 1) ||| ((b2 &&& 1#32) <<< 2)) = extractMantLo3At32 b0 b1 b2 0 ∧
+      (((b0 >>> 1) &&& 1#32) ||| (b1 &&& 2#32) ||| ((b2 &&& 2#32) <<< 1)) = extractMantLo3At32 b0 b1 b2 1 ∧
+      (((b0 >>> 2) &&& 1#32) ||| ((b1 >>> 1) &&& 2#32) ||| (b2 &&& 4#32)) = extractMantLo3At32 b0 b1 b2 2 ∧
+      (((b0 >>> 3) &&& 1#32) ||| ((b1 >>> 2) &&& 2#32) ||| ((b2 >>> 1) &&& 4#32)) = extractMantLo3At32 b0 b1 b2 3 := by
     intro b0 b1 b2
     have hSh1 : ∀ (x : BitVec 32) (s : Nat), ((x >>> (s + 1)) &&& 1#32) <<< 1 = (x >>> s) &&& 2#32 := by
       intro x s; apply BitVec.eq_of_getLsbD_eq; intro i hi
@@ -13141,21 +13141,21 @@ theorem d2p_valu_branchless_pa8_and_mlo3_unpack_exact :
             subst hi1; simp
         · simp [hlt, show ¬(i < 1) by omega, show i - 2 ≠ 0 by omega, show i - 1 ≠ 1 by omega]
     refine ⟨?_, ?_, ?_, ?_⟩
-    · unfold extractMlo3At32; simp
-    · unfold extractMlo3At32; rw [hSh1 b1 0, hSh21 b2]; simp
-    · unfold extractMlo3At32; rw [hSh1 b1 1, hSh2 b2 0]; simp
-    · unfold extractMlo3At32; rw [hSh1 b1 2, hSh2 b2 1]
+    · unfold extractMantLo3At32; simp
+    · unfold extractMantLo3At32; rw [hSh1 b1 0, hSh21 b2]; simp
+    · unfold extractMantLo3At32; rw [hSh1 b1 1, hSh2 b2 0]; simp
+    · unfold extractMantLo3At32; rw [hSh1 b1 2, hSh2 b2 1]
   exact ⟨hDec, hX16, hMlo⟩
 
-/-! ### 8C. Segment 16 & Segment 19 (`PROTO_V2f`) — Exact Zero-Loss `d2pFastMergeRaw`, Fused Stage-2+3/Quad-CSR/Batch-4, Early-Fold `CoopMat`, Simultaneous `<= 16 KiB` LDS, `s_lds` Transpose Paired Store & `D2pMoeSlabPack` Bijections -/
+/-! ### 8C. Segment 16 & Segment 19 (`PROTO_V2f`) — Exact Zero-Loss `bf16TwoPlaneFastMergeRaw`, Fused Stage-2+3/Quad-CSR/Batch-4, Early-Fold `CoopMat`, Simultaneous `<= 16 KiB` LDS, `s_lds` Transpose Paired Store & `Bf16TwoPlaneMoeSlabPack` Bijections -/
 
-/-- Exact zero-loss two's-complement `BitVec 64` fast merge (`d2p_fast_merge_raw` in `PROTO_V2f`
-    `gemm_d2p_bf16_sint8_coop.comp`), falling back to `stickyMergeTrackDirtyFull` whenever
+/-- Exact zero-loss two's-complement `BitVec 64` fast merge (`bf16_two_plane_fast_merge_raw` in `PROTO_V2f`
+    `gemm_bf16_two_plane_sint8_coop.comp`), falling back to `stickyMergeTrackDirtyFull` whenever
     `|diff| > 24` or the `|x| <= 2^61` guard fails (`0` signed overflow UB, `0` precision loss!). -/
 def inSigned61Range64 (x : BitVec 64) : Bool :=
   decide ((x + BitVec.ofNat 64 (2 ^ 61)).toNat < 2 ^ 62)
 
-def d2pFastMergeRaw (r : Stage2DirtyRecord) (val eItem : Int) (nf : Fin 4) : Stage2DirtyRecord :=
+def bf16TwoPlaneFastMergeRaw (r : Stage2DirtyRecord) (val eItem : Int) (nf : Fin 4) : Stage2DirtyRecord :=
   if val == 0 then r
   else
     let bvVal := BitVec.ofInt 64 val
@@ -13229,16 +13229,16 @@ private theorem bv64_add_toInt_exact (a b : BitVec 64)
   have hABi := BitVec.toInt_eq_toNat_cond (a + b); rw [BitVec.toNat_add] at hABi
   split at hAi <;> split at hBi <;> split at hABi <;> omega
 
-/-- **Supporting Theorem (`d2p_fast_merge_raw_and_fused_stage23_exact` — `Core Rule 13`):**
-    Certifies (1) `d2pFastMergeRaw` preserves `DirtyRecInv` with zero signed overflow and zero
+/-- **Supporting Theorem (`bf16_two_plane_fast_merge_raw_and_fused_stage23_exact` — `Core Rule 13`):**
+    Certifies (1) `bf16TwoPlaneFastMergeRaw` preserves `DirtyRecInv` with zero signed overflow and zero
     bit loss on the fast path (`hasDirty`/`eDirtyMax`/`mergeCount` unchanged), (2) arbitrary
     batch-4 / quad-parallel `Row-CSR` merge schedules preserve `DirtyRecInv`, and (3) single-pass
-    fused Stage-2 + `Row-CSR` + `voronoiDirtyGateCore13` + indirect `d2p_cold_uvec2` fallback
+    fused Stage-2 + `Row-CSR` + `voronoiDirtyGateCore13` + indirect `bf16_two_plane_cold_uvec2` fallback
     (skipping `acc_dirty_buf`) equals `nativeBf16RowOutputExact`. -/
-theorem d2p_fast_merge_raw_and_fused_stage23_exact :
+theorem bf16_two_plane_fast_merge_raw_and_fused_stage23_exact :
     (∀ (eBase S val eItem : Int) (r : Stage2DirtyRecord) (nf : Fin 4),
       DirtyRecInv eBase S r → val.natAbs < i64WindowLimit → (val ≠ 0 → eBase ≤ eItem) →
-      DirtyRecInv eBase (S + i64DyadicValAt eBase ⟨val, eItem⟩) (d2pFastMergeRaw r val eItem nf)) ∧
+      DirtyRecInv eBase (S + i64DyadicValAt eBase ⟨val, eItem⟩) (bf16TwoPlaneFastMergeRaw r val eItem nf)) ∧
     (∀ (eBase SL SR : Int) (rL rR : Stage2DirtyRecord),
       DirtyRecInv eBase SL rL → DirtyRecInv eBase SR rR →
       DirtyRecInv eBase (SL + SR) (stickyMergeTrackDirtyFull rL rR)) ∧
@@ -13257,7 +13257,7 @@ theorem d2p_fast_merge_raw_and_fused_stage23_exact :
       rw [stickyAccI64CanonicalizeCore13_eq_full ⟨val, eItem⟩ (Nat.lt_trans hValW (by unfold i64WindowLimit; decide))] at hC
       exact ⟨hC.1, hC.2.1, hC.2.2.1⟩
     have hFb := stickyMergeTrackDirtyFull_preserves_dirtyInv eBase S (i64DyadicValAt eBase ⟨val, eItem⟩) r _ hInv hLeafInv
-    unfold d2pFastMergeRaw; dsimp only []
+    unfold bf16TwoPlaneFastMergeRaw; dsimp only []
     by_cases hV0 : val = 0
     · simp only [hV0, beq_self_eq_true, ↓reduceIte, i64DyadicValAt, Int.add_zero]; exact hInv
     · rw [beq_false_of_ne hV0]; simp only [Bool.false_eq_true, ↓reduceIte]
@@ -13351,14 +13351,14 @@ theorem d2p_fast_merge_raw_and_fused_stage23_exact :
 
 /-- Early in-register fold (`mC_mid += 256 * mC_hh` BEFORE Pass 2+3), simultaneous `aHi`+`aLoS`
     `<= 16 KiB` LDS layout (`0` extra bytes for `s_lds` transpose), `packI16x2` padding bijection,
-    `0x10000u` cold-sentinel paired store, and Segment `16` `D2pMoeSlabPack` + `d2p_cold_moe_uvec2`. -/
+    `0x10000u` cold-sentinel paired store, and Segment `16` `Bf16TwoPlaneMoeSlabPack` + `bf16_two_plane_cold_moe_uvec2`. -/
 def combineCoopMat4PassEarlyFold32 (cHH cMid cLL sumWHi sumAHi sumWLoS sumALoS : BitVec 32) : BitVec 32 × BitVec 32 :=
   let foldedTop := cHH * 256#32 + cMid
   (foldedTop + (sumWHi + sumAHi) * 128#32, cLL + (sumWLoS + sumALoS) * 128#32 + 1048576#32)
 
 def coopMatEarlyFoldAccVgprsPerLane (cmM cmN sg : Nat) : Nat := 2 * ((cmM * cmN) / sg)
 
-def d2pCoopMatSimultaneousSharedBytes (sg : VulkanSubgroupSize) (wg : VulkanWorkgroupSize) (cmM cmN padCols : Nat) : Nat :=
+def bf16TwoPlaneCoopMatSimultaneousSharedBytes (sg : VulkanSubgroupSize) (wg : VulkanWorkgroupSize) (cmM cmN padCols : Nat) : Nat :=
   let nSg := wg.toNat / sg.toNat; let (mSub, nSub) := coopMatWgSubgrid nSg; let mRows := mSub * cmM; let nCols := nSub * cmN;
   2 * mRows * (64 + padCols) + max (2 * nCols * (64 + padCols)) (nSg * (cmM * cmN * 4)) + 16 * nCols
 
@@ -13370,15 +13370,15 @@ def unpackI16Hi32 (w : BitVec 32) : Int := (w.sshiftRight 16).toInt
 
 def packColdMoeMeta32 (z tok : Nat) : BitVec 32 := (BitVec.ofNat 32 z <<< 16) ||| (BitVec.ofNat 32 tok &&& 0xFFFF#32)
 
-/-- **Supporting Theorem (`d2p_coopmat_proto_v2f_lds_early_fold_transpose_and_moe_slab_exact` — `Core Rule 13`):**
+/-- **Supporting Theorem (`bf16_two_plane_coopmat_lds_early_fold_transpose_and_moe_slab_exact` — `Core Rule 13`):**
     Certifies (1) early fold `foldedTop = 256 * cHH + cMid` fits `int32` (`<= 270,532,608 < 2^29`)
     and matches `combineCoopMat4PassHorner32` while cutting peak `mC` VGPRs from `24 -> 16`,
     (2) simultaneous `aHi`+`aLoS` + aliased `lds_C` + `LDS_META_A` + post-loop `s_lds` transpose
     fits `<= 16,384 B` with even `mRows` (`HALF_M_SHIFT`, `0 OpUDiv`) across all `5` HW `CoopMat`
     shapes and valid `(sg, wg)`, (3) `packI16x2_32` roundtrips `|sum| <= 8192` in `lds_W` padding,
     (4) `0x10000` cold-sentinel paired `32`-bit store preserves hot pairs and never clobbers cold lanes,
-    and (5) `d2p_cold_moe_uvec2` `(z << 16) | tok` + `D2pMoeSlabPack` slice indirection bijections. -/
-theorem d2p_coopmat_proto_v2f_lds_early_fold_transpose_and_moe_slab_exact :
+    and (5) `bf16_two_plane_cold_moe_uvec2` `(z << 16) | tok` + `Bf16TwoPlaneMoeSlabPack` slice indirection bijections. -/
+theorem bf16_two_plane_coopmat_lds_early_fold_transpose_and_moe_slab_exact :
     (∀ cHH cMid cLL sumWHi sumAHi sumWLoS sumALoS : Int,
       cHH.natAbs ≤ 1048576 → cMid.natAbs ≤ 2097152 →
       let bHH := BitVec.ofInt 32 cHH; let bMid := BitVec.ofInt 32 cMid
@@ -13388,8 +13388,8 @@ theorem d2p_coopmat_proto_v2f_lds_early_fold_transpose_and_moe_slab_exact :
     (∀ (sg : VulkanSubgroupSize) (wg : VulkanWorkgroupSize) (cmM cmN cmK : Nat),
       coopMatShapeValidForSg sg cmM cmN cmK = true → sg.toNat ≤ wg.toNat →
       let nSg := wg.toNat / sg.toNat; let (mSub, nSub) := coopMatWgSubgrid nSg; let mRows := mSub * cmM; let nCols := nSub * cmN;
-      d2pCoopMatSimultaneousSharedBytes sg wg cmM cmN d2pTilePadCols ≤ vk13MinSharedMemBytes ∧
-      mRows * nCols * 4 ≤ d2pCoopMatSimultaneousSharedBytes sg wg cmM cmN d2pTilePadCols ∧
+      bf16TwoPlaneCoopMatSimultaneousSharedBytes sg wg cmM cmN bf16TwoPlaneTilePadCols ≤ vk13MinSharedMemBytes ∧
+      mRows * nCols * 4 ≤ bf16TwoPlaneCoopMatSimultaneousSharedBytes sg wg cmM cmN bf16TwoPlaneTilePadCols ∧
       mRows % 2 = 0 ∧ coopMatEarlyFoldAccVgprsPerLane cmM cmN sg.toNat ≤ 16) ∧
     (∀ lo hi : Int, lo.natAbs ≤ 8192 → hi.natAbs ≤ 8192 →
       unpackI16Lo32 (packI16x2_32 lo hi) = lo ∧ unpackI16Hi32 (packI16x2_32 lo hi) = hi) ∧
@@ -13510,25 +13510,25 @@ def combineCoopMatDualWindowV3b (c0HH c0Mid c0LL c1HH c1Mid c1LL sumWHi sumWLoS 
   let dense64 := (BitVec.ofInt 64 top32.toInt <<< 16) + bot64
   (mCMid, mCLL, top32, biasBot, bot64, dense64)
 
-/-- **Supporting Theorem (`d2p_coopmat_proto_v3b_dual_window_b1_horner_fold_exact` — `Core Rule 13`):**
+/-- **Supporting Theorem (`bf16_two_plane_coopmat_dual_window_b1_horner_fold_exact` — `Core Rule 13`):**
     Certifies all `PROTO_V3b` mathematical invariants:
     1. `sliceBfp16ActB1Lane` captures `de ∈ [8..15]` into `[-32640, 32640]` with exact `2^(-8)` dyadic partition
-       (`a0 + b1/256 + rem == x16`), exact `(qp >> 8) - 128 = d2pSplitWHi q`, `(qp & 0xFF) - 128 = d2pSplitLoSigned q`
+       (`a0 + b1/256 + rem == x16`), exact `(qp >> 8) - 128 = bf16TwoPlaneSplitWHi q`, `(qp & 0xFF) - 128 = bf16TwoPlaneSplitLoSigned q`
        (`0x80 ^ byte` packing + `sum_tlos` `-128 + (qp & 0xFF)` delta).
     2. Double in-register Horner fold (`mCMid`, `mCLL`), `top32`, and `biasBot` never overflow signed `int32`
        (`|mCMid| ≤ 271,581,184`, `|mCLL| ≤ 806,354,944`, `|top32| ≤ 273,678,336`, `|biasBot| ≤ 1,345,323,008`),
        `bot64` & `dense64` equal exact `256 * S_0 + S_1` in signed `int64` (`|dense64| < 2^45`), and folding
        `tailWin` (`|tailWin| ≤ 64 * 32768 * 255 * 65536`) at `wsh = 8` stays strictly `< 2^54 < 2^61`.
     3. Zero-extra-LDS `wLoS` padding slot bound `nCols ≤ 4 * mRows` (`t_wg / 4 < mRows`) holds across all `5`
-       hardware `CoopMat` shapes and all valid `(sg, wg)` with `d2pCoopMatSimultaneousSharedBytes ≤ 16,384 B`. -/
-theorem d2p_coopmat_proto_v3b_dual_window_b1_horner_fold_exact :
+       hardware `CoopMat` shapes and all valid `(sg, wg)` with `bf16TwoPlaneCoopMatSimultaneousSharedBytes ≤ 16,384 B`. -/
+theorem bf16_two_plane_coopmat_dual_window_b1_horner_fold_exact :
     (∀ eActTop x16 : Nat, eActTop ≤ 254 → x16 < 65536 →
       let a0 := sliceBfp16ActLane eActTop x16;
       let b1 := sliceBfp16ActB1Lane eActTop x16;
       -32640 ≤ b1.aDense ∧ b1.aDense ≤ 32640 ∧
       (b1.hasTail = true → b1.aDense = 0 ∧ b1.tailRaw16 = x16) ∧
-      (((b1.aDense + 32768).toNat / 256 : Nat) : Int) - 128 = d2pSplitWHi b1.aDense ∧
-      (((b1.aDense + 32768).toNat % 256 : Nat) : Int) - 128 = d2pSplitLoSigned b1.aDense ∧
+      (((b1.aDense + 32768).toNat / 256 : Nat) : Int) - 128 = bf16TwoPlaneSplitWHi b1.aDense ∧
+      (((b1.aDense + 32768).toNat % 256 : Nat) : Int) - 128 = bf16TwoPlaneSplitLoSigned b1.aDense ∧
       ((x16 / 128) % 256 < 255 →
         256 * (a0.aDense * ((2 ^ eActTop : Nat) : Int)) +
           (if a0.hasTail then b1.aDense * ((2 ^ eActTop : Nat) : Int) +
@@ -13553,15 +13553,15 @@ theorem d2p_coopmat_proto_v3b_dual_window_b1_horner_fold_exact :
       coopMatShapeValidForSg sg cmM cmN cmK = true → sg.toNat ≤ wg.toNat →
       let nSg := wg.toNat / sg.toNat; let (mSub, nSub) := coopMatWgSubgrid nSg;
       nSub * cmN ≤ 4 * (mSub * cmM) ∧
-      d2pCoopMatSimultaneousSharedBytes sg wg cmM cmN d2pTilePadCols ≤ vk13MinSharedMemBytes) := by
+      bf16TwoPlaneCoopMatSimultaneousSharedBytes sg wg cmM cmN bf16TwoPlaneTilePadCols ≤ vk13MinSharedMemBytes) := by
   refine ⟨?_, ?_, ?_⟩
   · intro eActTop x16 hEt hX
     have hA0 := sliceBfp16ActLane_exact eActTop x16 hEt hX
     let s := x16 / 32768; let e := (x16 / 128) % 256; let m := x16 % 128
     have hSplitEq : ∀ q : Int, -32640 ≤ q → q ≤ 32640 →
-        ((((q + 32768).toNat / 256 : Nat) : Int) - 128 = d2pSplitWHi q) ∧
-        ((((q + 32768).toNat % 256 : Nat) : Int) - 128 = d2pSplitLoSigned q) := by
-      intro q hLo hHi; unfold d2pSplitWHi d2pSplitLoSigned d2pSplitWLo; omega
+        ((((q + 32768).toNat / 256 : Nat) : Int) - 128 = bf16TwoPlaneSplitWHi q) ∧
+        ((((q + 32768).toNat % 256 : Nat) : Int) - 128 = bf16TwoPlaneSplitLoSigned q) := by
+      intro q hLo hHi; unfold bf16TwoPlaneSplitWHi bf16TwoPlaneSplitLoSigned bf16TwoPlaneSplitWLo; omega
     by_cases hIn : eActTop ≥ 8 ∧ 1 ≤ e ∧ e ≤ 254 ∧ e ≤ eActTop - 8 ∧ eActTop - e ≤ 15
     · let mag : Int := (((128 + m) * 2 ^ (15 - (eActTop - e)) : Nat) : Int)
       let q : Int := if s = 1 then -mag else mag
@@ -13691,10 +13691,10 @@ def packActMeta0Rem0V4 (eActTop hasRem0 colL0 hasB1 x16 : Nat) : BitVec 32 :=
   ((BitVec.ofNat 32 hasB1 &&& 1#32) <<< 15) |||
   ((BitVec.ofNat 32 x16 &&& 0xFFFF#32) <<< 16)
 
-/-- `PROTO_V4` inline unpacked two's-complement fast-add (`d2p_try_fast_add_unpacked`):
+/-- `PROTO_V4` inline unpacked two's-complement fast-add (`bf16_two_plane_try_fast_add_unpacked`):
     returns `some (acc', exp2')` iff lossless in-place merge succeeds within `[-2^61, 2^61)`,
-    otherwise `none` (defers to the single-site `slow_mask` `d2pFastMergeRaw` fallback). -/
-def d2pTryFastAddUnpacked (acc exp2 val eItem : Int) : Option (Int × Int) :=
+    otherwise `none` (defers to the single-site `slow_mask` `bf16TwoPlaneFastMergeRaw` fallback). -/
+def bf16TwoPlaneTryFastAddUnpacked (acc exp2 val eItem : Int) : Option (Int × Int) :=
   if val == 0 then some (acc, exp2)
   else
     let bvVal := BitVec.ofInt 64 val
@@ -13718,24 +13718,24 @@ def d2pTryFastAddUnpacked (acc exp2 val eItem : Int) : Option (Int × Int) :=
     else none
 
 /-- `PROTO_V4` Phase E `32`-octave exact integer `Row-CSR` window accumulator. -/
-def d2pCsrWin32Accum (csrBase : Int) (items : List (Int × Int)) : Int :=
+def bf16TwoPlaneCsrWin32Accum (csrBase : Int) (items : List (Int × Int)) : Int :=
   items.foldl (fun acc it => acc + it.1 * ((2 ^ (it.2 - csrBase).toNat : Nat) : Int)) 0
 
-/-- **Supporting Theorem (`d2p_coopmat_proto_v4_presliced_b1_rem0_unpacked_and_csr_win32_exact` — `Core Rule 13`):**
-    Certifies all `PROTO_V4` (`d2p_act_slice.comp` `emit_norm & 4` + `gemm_d2p_bf16_sint8_coop.comp`) invariants:
+/-- **Supporting Theorem (`bf16_two_plane_coopmat_presliced_b1_rem0_unpacked_and_csr_win32_exact` — `Core Rule 13`):**
+    Certifies all `PROTO_V4` (`bf16_two_plane_act_slice.comp` `emit_norm & 4` + `gemm_bf16_two_plane_sint8_coop.comp`) invariants:
     1. Zero-extra-LDS `packActMeta0Rem0V4` `32`-bit field bijection (`eActTop`, `hasRem0`, `colL0`, `hasB1`, `x16`)
        and disjoint `64`-bit remainder mask partition (`{colL0} ⊔ remRest`).
     2. Across all `5` HW `CoopMat` shapes and valid `(sg, wg)`, `sg % cmN = 0` (so `t_wg_lane` is `100%` constant
        across all `e ∈ [0..ELEMS_PER_LANE-1]` — hoisting `rem0` + metadata once per `blk64` is exact!) AND
        Phase E `CSR_CHUNK = (mRows == 64 ? 32 : 64)` satisfies `(4 * mRows + mRows * CSR_CHUNK) * 4 ≤ LDS ≤ 16,384 B`
        (`0` extra LDS, `0 OpUDiv`).
-    3. `d2pTryFastAddUnpacked` returning `some (acc', exp2')` agrees `100%` identically with `d2pFastMergeRaw r val eItem 0`
+    3. `bf16TwoPlaneTryFastAddUnpacked` returning `some (acc', exp2')` agrees `100%` identically with `bf16TwoPlaneFastMergeRaw r val eItem 0`
        (`DirtyRecInv` preserved, `hasDirty`/`eDirtyMax`/`mergeCount` untouched), and deferring `none` / `need_extra_tail`
        via `slow_mask` merges every valid cell exactly once (`0` double-counting).
-    4. Phase E `32`-octave `int64_t` `d2pCsrWin32Accum` over `≤ 16,384` finite `BF16` CSR products (`|ps| ≤ 65,025`,
+    4. Phase E `32`-octave `int64_t` `bf16TwoPlaneCsrWin32Accum` over `≤ 16,384` finite `BF16` CSR products (`|ps| ≤ 65,025`,
        `pe ∈ [csrBase, csrBase + 31]`) stays strictly inside `[-2^61, 2^61)` (`0` signed overflow) and equals the exact
-       dyadic sum of all items, so merging `csrWin` once via `d2pFastMergeRaw` preserves `DirtyRecInv`. -/
-theorem d2p_coopmat_proto_v4_presliced_b1_rem0_unpacked_and_csr_win32_exact :
+       dyadic sum of all items, so merging `csrWin` once via `bf16TwoPlaneFastMergeRaw` preserves `DirtyRecInv`. -/
+theorem bf16_two_plane_coopmat_presliced_b1_rem0_unpacked_and_csr_win32_exact :
     (∀ eActTop hasRem0 colL0 hasB1 x16 : Nat,
       eActTop < 256 → hasRem0 < 2 → colL0 < 64 → hasB1 < 2 → x16 < 65536 →
       let w := packActMeta0Rem0V4 eActTop hasRem0 colL0 hasB1 x16
@@ -13755,15 +13755,15 @@ theorem d2p_coopmat_proto_v4_presliced_b1_rem0_unpacked_and_csr_win32_exact :
       let csrChunk := if mRows = 64 then 32 else 64
       sg.toNat % cmN = 0 ∧
       (∀ e sgInv : Nat, (e * sg.toNat + sgInv) % cmN = sgInv % cmN) ∧
-      (4 * mRows + mRows * csrChunk) * 4 ≤ d2pCoopMatSimultaneousSharedBytes sg wg cmM cmN d2pTilePadCols ∧
-      d2pCoopMatSimultaneousSharedBytes sg wg cmM cmN d2pTilePadCols ≤ vk13MinSharedMemBytes) ∧
+      (4 * mRows + mRows * csrChunk) * 4 ≤ bf16TwoPlaneCoopMatSimultaneousSharedBytes sg wg cmM cmN bf16TwoPlaneTilePadCols ∧
+      bf16TwoPlaneCoopMatSimultaneousSharedBytes sg wg cmM cmN bf16TwoPlaneTilePadCols ≤ vk13MinSharedMemBytes) ∧
     (∀ (r : Stage2DirtyRecord) (val eItem acc' exp2' : Int),
-      d2pTryFastAddUnpacked r.st.acc r.st.exp2 val eItem = some (acc', exp2') →
-      { r with st := ⟨acc', exp2'⟩ } = d2pFastMergeRaw r val eItem 0) ∧
+      bf16TwoPlaneTryFastAddUnpacked r.st.acc r.st.exp2 val eItem = some (acc', exp2') →
+      { r with st := ⟨acc', exp2'⟩ } = bf16TwoPlaneFastMergeRaw r val eItem 0) ∧
     (∀ (eBase csrBase : Int) (items : List (Int × Int)),
       eBase ≤ csrBase → items.length ≤ 16384 →
       (∀ it ∈ items, it.1.natAbs ≤ 65025 ∧ csrBase ≤ it.2 ∧ it.2 ≤ csrBase + 31) →
-      let cw := d2pCsrWin32Accum csrBase items
+      let cw := bf16TwoPlaneCsrWin32Accum csrBase items
       cw.natAbs ≤ items.length * 65025 * 2 ^ 31 ∧
       cw.natAbs < 2 ^ 61 ∧
       cw.natAbs < i64WindowLimit ∧
@@ -13835,8 +13835,8 @@ theorem d2p_coopmat_proto_v4_presliced_b1_rem0_unpacked_and_csr_win32_exact :
         (4 * ((coopMatWgSubgrid (wg.toNat / sg.toNat)).1 * cmM) +
           ((coopMatWgSubgrid (wg.toNat / sg.toNat)).1 * cmM) *
             (if (coopMatWgSubgrid (wg.toNat / sg.toNat)).1 * cmM = 64 then 32 else 64)) * 4 ≤
-          d2pCoopMatSimultaneousSharedBytes sg wg cmM cmN d2pTilePadCols ∧
-        d2pCoopMatSimultaneousSharedBytes sg wg cmM cmN d2pTilePadCols ≤ vk13MinSharedMemBytes := by
+          bf16TwoPlaneCoopMatSimultaneousSharedBytes sg wg cmM cmN bf16TwoPlaneTilePadCols ∧
+        bf16TwoPlaneCoopMatSimultaneousSharedBytes sg wg cmM cmN bf16TwoPlaneTilePadCols ≤ vk13MinSharedMemBytes := by
       simp only [validHwCoopMatShapes, List.mem_cons, List.not_mem_nil, or_false] at hMem
       rcases hMem with h | h | h | h | h <;> (injection h with h1 h2; injection h2 with h3 h4; subst h1 h3 h4; cases sg <;> cases wg <;> revert hV hLe <;> decide)
     refine ⟨hAll.1, fun e sgInv => ?_, hAll.2.1, hAll.2.2⟩
@@ -13844,7 +13844,7 @@ theorem d2p_coopmat_proto_v4_presliced_b1_rem0_unpacked_and_csr_win32_exact :
     rw [Nat.add_mod, hMod, Nat.zero_add, Nat.mod_mod]
   · intro r val eItem acc' exp2' hSome
     rcases r with ⟨⟨acc, exp2⟩, hd, ed, nf, mc⟩
-    unfold d2pTryFastAddUnpacked at hSome; unfold d2pFastMergeRaw
+    unfold bf16TwoPlaneTryFastAddUnpacked at hSome; unfold bf16TwoPlaneFastMergeRaw
     dsimp only [] at hSome ⊢
     have hNf0 : ieeeNonFinAddCode2 nf 0 = nf := by
       cases nf with
@@ -13925,16 +13925,16 @@ theorem d2p_coopmat_proto_v4_presliced_b1_rem0_unpacked_and_csr_win32_exact :
         · intro h0; simp only [List.foldl_cons]; apply hRec.2; rw [hStepVal, h0]
     have hRes := hGen items 0 0 hItems
     have hZero : i64DyadicValAt eBase ⟨0, csrBase⟩ = 0 := by unfold i64DyadicValAt; simp
-    have hAbs1 : (d2pCsrWin32Accum csrBase items).natAbs ≤ items.length * 65025 * 2 ^ 31 := by
-      unfold d2pCsrWin32Accum; have h1 := hRes.1; simp only [Int.natAbs_zero, Nat.zero_add] at h1
+    have hAbs1 : (bf16TwoPlaneCsrWin32Accum csrBase items).natAbs ≤ items.length * 65025 * 2 ^ 31 := by
+      unfold bf16TwoPlaneCsrWin32Accum; have h1 := hRes.1; simp only [Int.natAbs_zero, Nat.zero_add] at h1
       rw [Nat.mul_assoc]; exact h1
     have hLim : items.length * 65025 * 2 ^ 31 ≤ 16384 * 65025 * 2 ^ 31 :=
       Nat.mul_le_mul_right _ (Nat.mul_le_mul_right _ hLen)
     refine ⟨hAbs1, by omega, by unfold i64WindowLimit; omega, hRes.2 hZero⟩
 
-/-- `PROTO_V5` finite `BF16` pre-decoded dyadic `u32` packing (`d2p_pack_bf16_dyadic_u32`):
+/-- `PROTO_V5` finite `BF16` pre-decoded dyadic `u32` packing (`bf16_two_plane_pack_bf16_dyadic_u32`):
     returns `0` for `±0.0` or non-finite (`exp8 = 255`), otherwise `(xSig : i16) <<< 16 ||| (xExp2 + 256)`. -/
-def d2pPackBf16DyadicU32 (x16 : Nat) : BitVec 32 :=
+def bf16TwoPlanePackBf16DyadicU32 (x16 : Nat) : BitVec 32 :=
   let mag := x16 % 32768
   let e8 := mag / 128
   if mag == 0 || e8 == 255 then 0#32
@@ -13945,16 +13945,16 @@ def d2pPackBf16DyadicU32 (x16 : Nat) : BitVec 32 :=
     (BitVec.ofInt 32 xSig <<< 16) ||| BitVec.ofNat 32 xEBias
 
 /-- `PROTO_V5` coalesced `[tok >> 4, K, 16]` `x_T` `u32` word index after `B0` + `B1` in `x_slice_buf`. -/
-def d2pXtWordIndex (nTokens K tok col : Nat) : Nat :=
+def bf16TwoPlaneXtWordIndex (nTokens K tok col : Nat) : Nat :=
   let numBlk64 := (K + 63) / 64
   numBlk64 * nTokens * 72 + (tok / 16) * K * 16 + col * 16 + (tok % 16)
 
 /-- `PROTO_V5` `rem0/1/2` packed `u32` tail-window record (`[0]=1 | [6:1]=colL | [11:7]=sh | [31:16]=xSig`). -/
-def d2pPackRemWindowV5 (colL sh : Nat) (xPk : BitVec 32) : BitVec 32 :=
+def bf16TwoPlanePackRemWindowV5 (colL sh : Nat) (xPk : BitVec 32) : BitVec 32 :=
   1#32 ||| ((BitVec.ofNat 32 colL &&& 63#32) <<< 1) ||| ((BitVec.ofNat 32 sh &&& 31#32) <<< 7) ||| (xPk &&& 0xFFFF0000#32)
 
-/-- `PROTO_V5` Phase E fast non-finite weight × finite `x_pk` 2-bit flag (`d2p_csr_try_win_fast`). -/
-def d2pCsrNonFinFastV5 (w16 : Nat) (xPk : BitVec 32) : Fin 4 :=
+/-- `PROTO_V5` Phase E fast non-finite weight × finite `x_pk` 2-bit flag (`bf16_two_plane_csr_try_win_fast`). -/
+def bf16TwoPlaneCsrNonFinFastV5 (w16 : Nat) (xPk : BitVec 32) : Fin 4 :=
   let wMag := w16 % 32768
   let wE8 := wMag / 128
   if wE8 == 255 then
@@ -13964,8 +13964,8 @@ def d2pCsrNonFinFastV5 (w16 : Nat) (xPk : BitVec 32) : Fin 4 :=
     else ⟨1, by decide⟩
   else ⟨0, by decide⟩
 
-/-- `PROTO_V5` Phase E fast finite weight × `x_pk` product `(ps, pe)` (`d2p_csr_try_win_fast`). -/
-def d2pCsrProdFastV5 (w16 : Nat) (xPk : BitVec 32) : Int × Int :=
+/-- `PROTO_V5` Phase E fast finite weight × `x_pk` product `(ps, pe)` (`bf16_two_plane_csr_try_win_fast`). -/
+def bf16TwoPlaneCsrProdFastV5 (w16 : Nat) (xPk : BitVec 32) : Int × Int :=
   let wMag := w16 % 32768
   let wE8 := wMag / 128
   let wm : Int := if wE8 != 0 then ((128 + wMag % 128 : Nat) : Int) else ((wMag % 128 : Nat) : Int)
@@ -13975,10 +13975,10 @@ def d2pCsrProdFastV5 (w16 : Nat) (xPk : BitVec 32) : Int × Int :=
   let pe : Int := wE + ((xPk &&& 0xFFFF#32).toNat : Int)
   (wSig * xSig, pe)
 
-private theorem d2pPackBf16DyadicU32_toNat (x16 : Nat) (_hX : x16 < 65536)
+private theorem bf16TwoPlanePackBf16DyadicU32_toNat (x16 : Nat) (_hX : x16 < 65536)
     (hNz : x16 % 32768 ≠ 0) (hFin : (x16 % 32768) / 128 ≠ 255) :
     let p := bf16ToDyadicPair x16
-    let xPk := d2pPackBf16DyadicU32 x16
+    let xPk := bf16TwoPlanePackBf16DyadicU32 x16
     xPk ≠ 0#32 ∧
     (xPk.sshiftRight 16).toInt = p.1 ∧
     ((xPk &&& 0xFFFF#32).toNat : Int) - 256 = p.2 ∧
@@ -13990,7 +13990,7 @@ private theorem d2pPackBf16DyadicU32_toNat (x16 : Nat) (_hX : x16 < 65536)
   have hCond : (x16 % 32768 == 0 || (x16 % 32768) / 128 == 255) = false := by
     simp [hNz, hFin]
   dsimp only []
-  unfold d2pPackBf16DyadicU32 bf16ToDyadicPair
+  unfold bf16TwoPlanePackBf16DyadicU32 bf16ToDyadicPair
   dsimp only []
   simp only [hE8Eq, hMEq, hCond, Bool.false_eq_true, ↓reduceIte]
   let e8 := (x16 % 32768) / 128
@@ -14052,23 +14052,23 @@ private theorem d2pPackBf16DyadicU32_toNat (x16 : Nat) (_hX : x16 < 65536)
     by_cases hs : sgn = 1 <;> simp [hs] at hN <;> omega
   · rw [hPkToInt]; by_cases hs : sgn = 1 <;> simp [xSig, hs] <;> omega
 
-/-- **Supporting Theorem (`d2p_coopmat_proto_v5_coalesced_xt_rem12_and_fast_csr_exact` — `Core Rule 13`):**
-    Certifies all `PROTO_V5b` (`d2p_act_slice.comp` `emit_norm & 4` `x_T` writer + `gemm_d2p_bf16_sint8_coop.comp`
-    `rem0/1/2` inline window + `2`-wide coalesced `x_T` `d2p_csr_try_win_fast` + single-site Phase E merge) invariants:
-    1. `d2pPackBf16DyadicU32` is `0` iff `x16` is `±0.0` or non-finite, and for every finite non-zero `BF16`
+/-- **Supporting Theorem (`bf16_two_plane_coopmat_coalesced_xt_rem12_and_fast_csr_exact` — `Core Rule 13`):**
+    Certifies all `PROTO_V5b` (`bf16_two_plane_act_slice.comp` `emit_norm & 4` `x_T` writer + `gemm_bf16_two_plane_sint8_coop.comp`
+    `rem0/1/2` inline window + `2`-wide coalesced `x_T` `bf16_two_plane_csr_try_win_fast` + single-site Phase E merge) invariants:
+    1. `bf16TwoPlanePackBf16DyadicU32` is `0` iff `x16` is `±0.0` or non-finite, and for every finite non-zero `BF16`
        (normal AND subnormal) recovers exact `bf16ToDyadicPair x16` (`(xSig, xExp2)`) and exact sign bit (`xPk < 0`).
-    2. Transposed `[tok >> 4, K, 16]` `x_T` layout (`d2pXtWordIndex`) is `100%` disjoint from `B0 + B1`
+    2. Transposed `[tok >> 4, K, 16]` `x_T` layout (`bf16TwoPlaneXtWordIndex`) is `100%` disjoint from `B0 + B1`
        (`≥ numBlk64 * nTokens * 72`), fits within `((nTokens + 15) / 16) * 16 * K` trailing `u32` words, is injective
        on `tok < nTokens ∧ col < K`, and maps each `16`-token tile's column load to `16` contiguous `u32` words (`64 B`).
-    3. `d2pPackRemWindowV5` round-trips `(colL, sh, xSig)` bit-exact for `sh ∈ [0..16]`; for any finite non-zero `BF16`
+    3. `bf16TwoPlanePackRemWindowV5` round-trips `(colL, sh, xSig)` bit-exact for `sh ∈ [0..16]`; for any finite non-zero `BF16`
        (normal OR subnormal) with `sh = xExp2 - eActTop + 157 ∈ [0..16]`, `(wDense * xSig * 2^sh) * 2^(eTop + eActTop - 298)`
        equals the exact product `(wDense * xSig) * 2^(eTop - 141 + xExp2)`; and combining `dense64` with `≤ 3` packed
        remainders (`rem0, rem1, rem2`) stays strictly inside `[-2^53, 2^53) ⊂ [-2^61, 2^61)` (`0` signed `i64` overflow).
-    4. For every `(w16, x16) < 65536` with finite `x16`, `d2pCsrNonFinFastV5` equals `bf16ProdNonFinFlag w16 x16` exactly,
-       and when both are finite non-zero `d2pCsrProdFastV5` equals `bf16ProdLeaf w16 x16` exactly (`0` drift). -/
-theorem d2p_coopmat_proto_v5_coalesced_xt_rem12_and_fast_csr_exact :
+    4. For every `(w16, x16) < 65536` with finite `x16`, `bf16TwoPlaneCsrNonFinFastV5` equals `bf16ProdNonFinFlag w16 x16` exactly,
+       and when both are finite non-zero `bf16TwoPlaneCsrProdFastV5` equals `bf16ProdLeaf w16 x16` exactly (`0` drift). -/
+theorem bf16_two_plane_coopmat_coalesced_xt_rem12_and_fast_csr_exact :
     (∀ x16 : Nat, x16 < 65536 →
-      let xPk := d2pPackBf16DyadicU32 x16
+      let xPk := bf16TwoPlanePackBf16DyadicU32 x16
       (xPk = 0#32 ↔ (x16 % 32768 = 0 ∨ (x16 / 128) % 256 = 255)) ∧
       (x16 % 32768 ≠ 0 → (x16 / 128) % 256 < 255 →
         (xPk.sshiftRight 16).toInt = (bf16ToDyadicPair x16).1 ∧
@@ -14076,14 +14076,14 @@ theorem d2p_coopmat_proto_v5_coalesced_xt_rem12_and_fast_csr_exact :
         decide (xPk.toInt < 0) = decide ((x16 / 32768) % 2 = 1))) ∧
     (∀ nTokens K tok col : Nat, tok < nTokens → col < K →
       let b01U32 := ((K + 63) / 64) * nTokens * 72
-      b01U32 ≤ d2pXtWordIndex nTokens K tok col ∧
-      d2pXtWordIndex nTokens K tok col < b01U32 + ((nTokens + 15) / 16) * 16 * K) ∧
+      b01U32 ≤ bf16TwoPlaneXtWordIndex nTokens K tok col ∧
+      bf16TwoPlaneXtWordIndex nTokens K tok col < b01U32 + ((nTokens + 15) / 16) * 16 * K) ∧
     (∀ nTokens K t1 c1 t2 c2 : Nat, t1 < nTokens → t2 < nTokens → c1 < K → c2 < K →
-      d2pXtWordIndex nTokens K t1 c1 = d2pXtWordIndex nTokens K t2 c2 → t1 = t2 ∧ c1 = c2) ∧
+      bf16TwoPlaneXtWordIndex nTokens K t1 c1 = bf16TwoPlaneXtWordIndex nTokens K t2 c2 → t1 = t2 ∧ c1 = c2) ∧
     (∀ (colL sh : Nat) (x16 : Nat), colL < 64 → sh ≤ 16 → x16 < 65536 →
       x16 % 32768 ≠ 0 → (x16 / 128) % 256 < 255 →
-      let xPk := d2pPackBf16DyadicU32 x16
-      let pk := d2pPackRemWindowV5 colL sh xPk
+      let xPk := bf16TwoPlanePackBf16DyadicU32 x16
+      let pk := bf16TwoPlanePackRemWindowV5 colL sh xPk
       ((pk &&& 1#32).toNat = 1) ∧
       (((pk >>> 1) &&& 63#32).toNat = colL) ∧
       (((pk >>> 7) &&& 31#32).toNat = sh) ∧
@@ -14099,10 +14099,10 @@ theorem d2p_coopmat_proto_v5_coalesced_xt_rem12_and_fast_csr_exact :
       (dense64 * ((2 ^ wsh : Nat) : Int) + (r0 + r1 + r2)).natAbs < 2 ^ 53 ∧
       (dense64 * ((2 ^ wsh : Nat) : Int) + (r0 + r1 + r2)).natAbs < 2 ^ 61) ∧
     (∀ w16 x16 : Nat, w16 < 65536 → x16 < 65536 → (x16 / 128) % 256 < 255 →
-      let xPk := d2pPackBf16DyadicU32 x16
-      d2pCsrNonFinFastV5 w16 xPk = bf16ProdNonFinFlag w16 x16 ∧
+      let xPk := bf16TwoPlanePackBf16DyadicU32 x16
+      bf16TwoPlaneCsrNonFinFastV5 w16 xPk = bf16ProdNonFinFlag w16 x16 ∧
       ((w16 / 128) % 256 < 255 → x16 % 32768 ≠ 0 →
-        d2pCsrProdFastV5 w16 xPk = bf16ProdLeaf w16 x16)) := by
+        bf16TwoPlaneCsrProdFastV5 w16 xPk = bf16ProdLeaf w16 x16)) := by
   refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
   · intro x16 hX
     have hE8 : (x16 / 128) % 256 = (x16 % 32768) / 128 := by omega
@@ -14115,18 +14115,18 @@ theorem d2p_coopmat_proto_v5_coalesced_xt_rem12_and_fast_csr_exact :
           · exact Or.inr h255
           · exfalso
             have hFin : (x16 % 32768) / 128 ≠ 255 := by omega
-            exact (d2pPackBf16DyadicU32_toNat x16 hX h0 hFin).1 hZ
-      · intro hOr; unfold d2pPackBf16DyadicU32
+            exact (bf16TwoPlanePackBf16DyadicU32_toNat x16 hX h0 hFin).1 hZ
+      · intro hOr; unfold bf16TwoPlanePackBf16DyadicU32
         rcases hOr with h0 | h255
         · simp [h0]
         · have h255' : (x16 % 32768) / 128 = 255 := by omega
           simp [h255']
     · intro hNz hFin
       have hFin' : (x16 % 32768) / 128 ≠ 255 := by omega
-      have hL := d2pPackBf16DyadicU32_toNat x16 hX hNz hFin'
+      have hL := bf16TwoPlanePackBf16DyadicU32_toNat x16 hX hNz hFin'
       exact ⟨hL.2.1, hL.2.2.1, hL.2.2.2⟩
   · intro nTokens K tok col hT hC
-    unfold d2pXtWordIndex; dsimp only []
+    unfold bf16TwoPlaneXtWordIndex; dsimp only []
     have hTile : tok / 16 < (nTokens + 15) / 16 := by omega
     have hRem : tok % 16 < 16 := Nat.mod_lt _ (by decide)
     have hStep : (tok / 16) * K * 16 + col * 16 + tok % 16 < ((tok / 16) + 1) * K * 16 := by
@@ -14144,7 +14144,7 @@ theorem d2p_coopmat_proto_v5_coalesced_xt_rem12_and_fast_csr_exact :
       simpa [Nat.mul_assoc, Nat.mul_comm, Nat.mul_left_comm] using h2
     omega
   · intro nTokens K t1 c1 t2 c2 hT1 hT2 hC1 hC2 hEq
-    unfold d2pXtWordIndex at hEq; dsimp only [] at hEq
+    unfold bf16TwoPlaneXtWordIndex at hEq; dsimp only [] at hEq
     have hSub : (t1 / 16) * K * 16 + c1 * 16 + t1 % 16 = (t2 / 16) * K * 16 + c2 * 16 + t2 % 16 := by omega
     have hMod16 : t1 % 16 = t2 % 16 := by omega
     have hDiv16 : (t1 / 16) * K + c1 = (t2 / 16) * K + c2 := by omega
@@ -14159,8 +14159,8 @@ theorem d2p_coopmat_proto_v5_coalesced_xt_rem12_and_fast_csr_exact :
     exact ⟨by omega, hColEq⟩
   · intro colL sh x16 hCol hSh hX hNz hFin
     have hFin' : (x16 % 32768) / 128 ≠ 255 := by omega
-    have hL := d2pPackBf16DyadicU32_toNat x16 hX hNz hFin'
-    let xPk := d2pPackBf16DyadicU32 x16
+    have hL := bf16TwoPlanePackBf16DyadicU32_toNat x16 hX hNz hFin'
+    let xPk := bf16TwoPlanePackBf16DyadicU32 x16
     let hi16 := xPk.toNat / 65536
     have hHiLt : hi16 < 65536 := by have := xPk.isLt; omega
     have hMaskHi : (xPk &&& 0xFFFF0000#32).toNat = hi16 * 65536 := by
@@ -14179,8 +14179,8 @@ theorem d2p_coopmat_proto_v5_coalesced_xt_rem12_and_fast_csr_exact :
       have hMod : (xPk.toNat / 2 ^ 16) * 2 ^ 16 % 2 ^ 32 = (xPk.toNat / 65536) * 65536 := by
         have := xPk.isLt; omega
       exact hMod
-    have hPkNat : (d2pPackRemWindowV5 colL sh xPk).toNat = 1 + 2 * colL + 128 * sh + hi16 * 65536 := by
-      unfold d2pPackRemWindowV5
+    have hPkNat : (bf16TwoPlanePackRemWindowV5 colL sh xPk).toNat = 1 + 2 * colL + 128 * sh + hi16 * 65536 := by
+      unfold bf16TwoPlanePackRemWindowV5
       have hC : (BitVec.ofNat 32 colL &&& 63#32).toNat = colL := by
         rw [BitVec.toNat_and, BitVec.toNat_ofNat, show (63#32 : BitVec 32).toNat = 2 ^ 6 - 1 by decide, Nat.and_two_pow_sub_one_eq_mod]; omega
       have hS : (BitVec.ofNat 32 sh &&& 31#32).toNat = sh := by
@@ -14198,7 +14198,7 @@ theorem d2p_coopmat_proto_v5_coalesced_xt_rem12_and_fast_csr_exact :
     · rw [BitVec.toNat_and, hPkNat, show (1#32 : BitVec 32).toNat = 2 ^ 1 - 1 by decide, Nat.and_two_pow_sub_one_eq_mod]; omega
     · rw [BitVec.toNat_and, BitVec.toNat_ushiftRight, hPkNat, Nat.shiftRight_eq_div_pow, show (63#32 : BitVec 32).toNat = 2 ^ 6 - 1 by decide, Nat.and_two_pow_sub_one_eq_mod]; omega
     · rw [BitVec.toNat_and, BitVec.toNat_ushiftRight, hPkNat, Nat.shiftRight_eq_div_pow, show (31#32 : BitVec 32).toNat = 2 ^ 5 - 1 by decide, Nat.and_two_pow_sub_one_eq_mod]; omega
-    · have hSshrEq : (d2pPackRemWindowV5 colL sh xPk).sshiftRight 16 = xPk.sshiftRight 16 := by
+    · have hSshrEq : (bf16TwoPlanePackRemWindowV5 colL sh xPk).sshiftRight 16 = xPk.sshiftRight 16 := by
         apply BitVec.eq_of_toInt_eq
         rw [BitVec.toInt_sshiftRight, BitVec.toInt_sshiftRight, BitVec.toInt_eq_toNat_cond, BitVec.toInt_eq_toNat_cond, hPkNat]
         rw [Int.shiftRight_eq_div_pow, Int.shiftRight_eq_div_pow]
@@ -14219,7 +14219,7 @@ theorem d2p_coopmat_proto_v5_coalesced_xt_rem12_and_fast_csr_exact :
     have hWMEq : w16 % 128 = (w16 % 32768) % 128 := by omega
     have hXE8 : (x16 / 128) % 256 = (x16 % 32768) / 128 := by omega
     refine ⟨?_, ?_⟩
-    · unfold d2pCsrNonFinFastV5 bf16ProdNonFinFlag
+    · unfold bf16TwoPlaneCsrNonFinFastV5 bf16ProdNonFinFlag
       simp only [hWE8, hWMEq]
       by_cases hW255 : (w16 % 32768) / 128 = 255
       · simp only [hW255, beq_self_eq_true, ↓reduceIte]
@@ -14230,14 +14230,14 @@ theorem d2p_coopmat_proto_v5_coalesced_xt_rem12_and_fast_csr_exact :
         · simp only [hWM0, bne_self_eq_false, Bool.false_or, Bool.and_false, Bool.and_true, beq_self_eq_true, Bool.or_false]
           by_cases hX0 : x16 % 32768 = 0
           · have hXZero : ((x16 / 128) % 256 == 0 && (x16 % 128 == 0)) = true := by simp; omega
-            have hPk0 : d2pPackBf16DyadicU32 x16 = 0#32 := by unfold d2pPackBf16DyadicU32; simp [hX0]
+            have hPk0 : bf16TwoPlanePackBf16DyadicU32 x16 = 0#32 := by unfold bf16TwoPlanePackBf16DyadicU32; simp [hX0]
             simp [hXZero, hPk0]
           · have hXZero : ((x16 / 128) % 256 == 0 && (x16 % 128 == 0)) = false := by simp; omega
-            have hL := d2pPackBf16DyadicU32_toNat x16 hX hX0 (by omega)
-            have hPkNe : (d2pPackBf16DyadicU32 x16 == 0#32) = false := beq_false_of_ne hL.1
+            have hL := bf16TwoPlanePackBf16DyadicU32_toNat x16 hX hX0 (by omega)
+            have hPkNe : (bf16TwoPlanePackBf16DyadicU32 x16 == 0#32) = false := beq_false_of_ne hL.1
             have hSgn := hL.2.2.2
             simp only [hXZero, hPkNe, Bool.false_eq_true, ↓reduceIte]
-            by_cases hXn : (d2pPackBf16DyadicU32 x16).toInt < 0
+            by_cases hXn : (bf16TwoPlanePackBf16DyadicU32 x16).toInt < 0
             · have hXs : (x16 / 32768) % 2 = 1 := by simp [hXn] at hSgn; exact hSgn
               simp only [hXn, ↓reduceIte, hXs]
               by_cases hWs : (w16 / 32768) % 2 = 1 <;> simp [hWs]
@@ -14250,10 +14250,10 @@ theorem d2p_coopmat_proto_v5_coalesced_xt_rem12_and_fast_csr_exact :
         have hXNe : (x16 / 128) % 256 ≠ 255 := by omega
         simp [hWNe, hXNe]
     · intro hWFin hXNz
-      have hL := d2pPackBf16DyadicU32_toNat x16 hX hXNz (by omega)
-      have hXExp : (((d2pPackBf16DyadicU32 x16) &&& 0xFFFF#32).toNat : Int) = (bf16ToDyadicPair x16).2 + 256 := by
+      have hL := bf16TwoPlanePackBf16DyadicU32_toNat x16 hX hXNz (by omega)
+      have hXExp : (((bf16TwoPlanePackBf16DyadicU32 x16) &&& 0xFFFF#32).toNat : Int) = (bf16ToDyadicPair x16).2 + 256 := by
         have := hL.2.2.1; omega
-      unfold d2pCsrProdFastV5 bf16ProdLeaf
+      unfold bf16TwoPlaneCsrProdFastV5 bf16ProdLeaf
       dsimp only []
       rw [hL.2.1, hXExp]
       have hWUnf : bf16ToDyadicPair w16 =

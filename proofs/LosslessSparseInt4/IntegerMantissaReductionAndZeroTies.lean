@@ -1597,7 +1597,7 @@ def encodeBf16Sh2Split (et raw16 : Nat) : Nat × Nat × Nat × Nat × Nat × Nat
   let t := encodeSh2Exp et exp8
   (smHi4, mLo4, t.1, t.2.1, t.2.2.1, t.2.2.2)
 
-/-- Exact branchless decoder mirroring GPU `unpack_bf16_subfmt30_*` (`subfmt 30`). -/
+/-- Exact branchless decoder mirroring GPU `unpack_bf16_shifted_2bit_*` (`subfmt 30`). -/
 def decodeBf16Sh2Split (et smHi4 mLo4 c2 s1 s2 s3 : Nat) : Nat :=
   if et = 0 then
     0
@@ -1745,8 +1745,8 @@ def encodeBf16OptAnchor8 (et raw16 : Nat) : Nat × Nat × Nat × Nat × Bool × 
   else
     (smHi4, mLo4, 0, 0, true, exp8)
 
-/-- Pure-integer decoder matching Vulkan `unpack_bf16_subfmt30_base8_pair_swar_u32` +
-    `patch_quad_sub30_h16`: base SWAR reconstructs `sign` `[15]`, `(et - de3)` `[14:7]`, and
+/-- Pure-integer decoder matching Vulkan `unpack_bf16_shifted_2bit_base8_pair_swar_u32` +
+    `patch_quad_shifted_2bit_h16`: base SWAR reconstructs `sign` `[15]`, `(et - de3)` `[14:7]`, and
     `mant7` `[6:0]` with zero-mask on `(0, 0, 7)`, and `isOutlier = true` replaces only `[14:7]`
     with `patchExp8`. -/
 def decodeBf16OptAnchor8 (et smHi4 mLo4 deHi2 deB0 : Nat) (isOutlier : Bool) (patchExp8 : Nat) : Nat :=
@@ -1999,14 +1999,14 @@ private theorem int_mul_pow2Int_natAbs_le {x : Int} {B d D : Nat}
 /-- **Supporting Lemma (`small_prod_61octave_exact_preaccum_no_overflow`):**
     Exact `61`-octave (`[-24, +36]`) unrounded `i64` pre-accumulation bounds for small integer
     products `|p| < 2^24` (covering both `BF16 × BF16` `255 * 255 = 65,025 < 2^16 < 2^24` and
-    `U-D2P-BF16(4)` `z × BF16` `32,640 * 255 = 8,323,200 < 2^24`) and exact accumulator `a : Int`:
+    `BF16 two-plane (subfmt 32)` `z × BF16` `32,640 * 255 = 8,323,200 < 2^24`) and exact accumulator `a : Int`:
     1. If `|a| < 2^36` and `0 ≤ d ≤ 36`, then `|a + p * 2^d| < 2^61 < 2^62`;
     2. If `|a| < 2^36` and `d ≤ 24` (`e_p = e_a - d`), then `|a * 2^d + p| < 2^61 < 2^62` and
        `(a * 2^d + p) * 2^e_p = a * 2^(e_p + d) + p * 2^e_p` (and identically relative to any
        common dyadic floor `eFloor ≤ e_p` when `e_p = e_a - d`);
     3. If `|a| < 2^60` and `0 ≤ d ≤ 36`, then `|a + p * 2^d| < 2^61 < 2^62`. -/
 theorem small_prod_61octave_exact_preaccum_no_overflow :
-    -- Product magnitude coverage: BF16 x BF16 (<= 65,025 < 2^16 < 2^24) & U-D2P-BF16(4) z x BF16 (<= 8,323,200 < 2^24)
+    -- Product magnitude coverage: BF16 x BF16 (<= 65,025 < 2^16 < 2^24) & BF16 two-plane (subfmt 32) z x BF16 (<= 8,323,200 < 2^24)
     ((∀ wSig xSig : Int, wSig.natAbs ≤ 255 → xSig.natAbs ≤ 255 →
         (wSig * xSig).natAbs ≤ 65025 ∧ 65025 < 2 ^ 16 ∧ 2 ^ 16 < 2 ^ 24) ∧
      (∀ z xSig : Int, z.natAbs ≤ 32640 → xSig.natAbs ≤ 255 →

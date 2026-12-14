@@ -1473,7 +1473,7 @@ static __attribute__((always_inline)) u32 decode_v3_block64_lane_f32_bits_int(
                                : ((s_enc == LSI4_GPU_ENC_F32_CAST) ? LSI4_GPU_DTYPE_F32 : native_dtype));
                         break;
                     }
-                    case LSI4_GPU_ENC_BAOST4_CLZ_KB1:
+                    case LSI4_GPU_ENC_BIT_ALIGNED_OCTAVE_2OF4_CLZ:
                     case LSI4_GPU_ENC_SPLIT3_BF16: {
                         u32 e_max = hdr0 & 0xFFFFu;
                         u32 hdr_flags = (hdr0 >> 16u) & 0xFFu;
@@ -1502,7 +1502,7 @@ static __attribute__((always_inline)) u32 decode_v3_block64_lane_f32_bits_int(
                             u32 coded_idx = lane64 - pop_below;
                             u32 esc_idx = pop_below;
 
-                            if (s_enc == LSI4_GPU_ENC_BAOST4_CLZ_KB1) {
+                            if (s_enc == LSI4_GPU_ENC_BIT_ALIGNED_OCTAVE_2OF4_CLZ) {
                                 u32 L_bits = 1u + de_bits + P_bits;
                                 if (is_esc) {
                                     mode = 1u;
@@ -1803,7 +1803,7 @@ static __attribute__((always_inline)) f32 decode_embed_block64_lane_f32(
         raw_dt = (enc_a == LSI4_GPU_ENC_BF16_CAST) ? LSI4_GPU_DTYPE_BF16
                : ((enc_a == LSI4_GPU_ENC_F16_CAST) ? LSI4_GPU_DTYPE_F16
                : ((enc_a == LSI4_GPU_ENC_F32_CAST) ? LSI4_GPU_DTYPE_F32 : native_dtype));
-    } else if (enc_a == LSI4_GPU_ENC_BAOST4_CLZ_KB1 || enc_a == LSI4_GPU_ENC_SPLIT3_BF16) {
+    } else if (enc_a == LSI4_GPU_ENC_BIT_ALIGNED_OCTAVE_2OF4_CLZ || enc_a == LSI4_GPU_ENC_SPLIT3_BF16) {
         u32 hdr = load_u32_safe_v3(planes_u32, planes_len, off_a);
         u32 e_max = hdr & 0xFFFFu;
         u32 hdr_flags = (hdr >> 16u) & 0xFFu;
@@ -1825,7 +1825,7 @@ static __attribute__((always_inline)) f32 decode_embed_block64_lane_f32(
             bool is_esc = (mask64_test_bit_v3(e_lo, e_hi, lane64) != 0u);
             u32 coded_idx = lane64 - mask64_popcnt_below_v3(s_lo, s_hi, lane64);
             u32 esc_idx = mask64_popcnt_below_v3(e_lo, e_hi, lane64);
-            if (enc_a == LSI4_GPU_ENC_BAOST4_CLZ_KB1) {
+            if (enc_a == LSI4_GPU_ENC_BIT_ALIGNED_OCTAVE_2OF4_CLZ) {
                 u32 L_bits = 1u + de_bits + P_bits;
                 if (is_esc) {
                     mode = 1u;
@@ -1910,7 +1910,7 @@ static __attribute__((always_inline)) f32 apply_companion_scale_zp_v3(
     const u32* scale_u32 = load_desc_ptr_u32_v3(plan_desc_u32, LSI4_V3_DESC_SCALE_PTR_LO);
     const u32* qzeros_u32 = load_desc_ptr_u32_v3(plan_desc_u32, LSI4_V3_DESC_QZEROS_PTR_LO);
     const u32* g_idx_u32 = load_desc_ptr_u32_v3(plan_desc_u32, LSI4_V3_DESC_G_IDX_PTR_LO);
-    u32 comp_cfg0 = __builtin_amdgcn_readfirstlane(plan_desc_u32[LSI4_V3_DESC_COMP_CFG0]);
+    u32 comp_cfg0 = __builtin_amdgcn_readfirstlane(plan_desc_u32[LSI4_V3_DESC_COMPANION_DTYPE_CFG]);
     u32 scale_dtype = comp_cfg0 & 0xFFu;
     u32 zero_dtype = (comp_cfg0 >> 8u) & 0xFFu;
     u32 scale_mode = (comp_cfg0 >> 16u) & 0xFFu;

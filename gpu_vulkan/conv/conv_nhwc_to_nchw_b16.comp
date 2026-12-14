@@ -41,28 +41,28 @@ layout(push_constant) uniform ConvTransposePush {
     uint s_out;
     uint m_g;
     uint recip_b;
-} pc;
+} push_consts;
 
 // Bank-conflict-free 32x33 u32 shared tile = 4,224 B << 16,384 B Vulkan 1.3 minimum ceiling.
 shared uint s_tile[32][33];
 
 void main() {
     uint bz = gl_WorkGroupID.z;
-    uint bg_total = pc.b * pc.g;
-    if (bz >= bg_total || pc.m_g == 0u || pc.s_out == 0u) {
+    uint bg_total = push_consts.b * push_consts.g;
+    if (bz >= bg_total || push_consts.m_g == 0u || push_consts.s_out == 0u) {
         return;
     }
 
     uint b_idx = 0u;
     uint g_idx = 0u;
-    if (pc.g <= 1u) {
+    if (push_consts.g <= 1u) {
         g_idx = 0u;
         b_idx = bz;
-    } else if (pc.b <= 1u) {
+    } else if (push_consts.b <= 1u) {
         g_idx = bz;
         b_idx = 0u;
     } else {
-        g_idx = divmod_u32_mul_hi_one_step(bz, pc.b, pc.recip_b, b_idx);
+        g_idx = divmod_u32_mul_hi_one_step(bz, push_consts.b, push_consts.recip_b, b_idx);
     }
 
     uint lid = gl_LocalInvocationID.x;
@@ -75,12 +75,12 @@ void main() {
 
     // Phase 1: Coalesced global reads along innermost M_g axis into padded [32][33] shared tile.
     uint mg_col = mg_base + tx;
-    uint src_gb_base = (g_idx * pc.b + b_idx) * pc.s_out;
+    uint src_gb_base = (g_idx * push_consts.b + b_idx) * push_consts.s_out;
     for (uint s_local = ty; s_local < 32u; s_local += rows_step) {
         uint s_idx = s_base + s_local;
         uint val16 = 0u;
-        if (s_idx < pc.s_out && mg_col < pc.m_g) {
-            uint src_idx = (src_gb_base + s_idx) * pc.m_g + mg_col;
+        if (s_idx < push_consts.s_out && mg_col < push_consts.m_g) {
+            uint src_idx = (src_gb_base + s_idx) * push_consts.m_g + mg_col;
             val16 = LSI4_LOAD_U16_ELEM(src_buf.data, src_idx);
         }
         s_tile[s_local][tx] = val16;
@@ -90,16 +90,16 @@ void main() {
 
     // Phase 2: Bank-conflict-free transposed shared reads and coalesced writes along S_out.
     uint s_col = s_base + tx;
-    uint c_out_total = pc.g * pc.m_g;
-    uint dst_b_base = b_idx * c_out_total + g_idx * pc.m_g;
-    if ((pc.s_out & 1u) == 0u) {
-        if ((tx & 1u) == 0u && s_col < pc.s_out) {
+    uint c_out_total = push_consts.g * push_consts.m_g;
+    uint dst_b_base = b_idx * c_out_total + g_idx * push_consts.m_g;
+    if ((push_consts.s_out & 1u) == 0u) {
+        if ((tx & 1u) == 0u && s_col < push_consts.s_out) {
             for (uint mg_local = ty; mg_local < 32u; mg_local += rows_step) {
                 uint mg_idx = mg_base + mg_local;
-                if (mg_idx < pc.m_g) {
+                if (mg_idx < push_consts.m_g) {
                     uint v0 = s_tile[tx][mg_local] & 0xFFFFu;
                     uint v1 = s_tile[tx + 1u][mg_local] & 0xFFFFu;
-                    uint dst_idx = (dst_b_base + mg_idx) * pc.s_out + s_col;
+                    uint dst_idx = (dst_b_base + mg_idx) * push_consts.s_out + s_col;
                     dst_buf.data[dst_idx >> 1u] = v0 | (v1 << 16u);
                 }
             }
@@ -108,8 +108,8 @@ void main() {
         for (uint mg_local = ty; mg_local < 32u; mg_local += rows_step) {
             uint mg_idx = mg_base + mg_local;
             uint val16 = s_tile[tx][mg_local];
-            if (mg_idx < pc.m_g && s_col < pc.s_out) {
-                uint dst_idx = (dst_b_base + mg_idx) * pc.s_out + s_col;
+            if (mg_idx < push_consts.m_g && s_col < push_consts.s_out) {
+                uint dst_idx = (dst_b_base + mg_idx) * push_consts.s_out + s_col;
                 LSI4_ATOMIC_STORE_U16_SLOT(dst_buf.data, dst_idx, val16);
             }
         }

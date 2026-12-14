@@ -9,7 +9,7 @@
 //! Calls: `crate::common::{EphemeralTestDir, GPU_TEST_MUTEX, decode_bytes_to_f64_vec,
 //! encode_f32_to_bytes, f32_to_e4m3fn_signed_byte_rne, f32_to_e5m2_signed_byte_rne, gpu_is_idle,
 //! pack_4bit, write_safetensors_borrowed}`, `lsi4::cpu_matmul`, `lsi4::runtime_exec`,
-//! `lsi4::stream`, and `lsi4::tops_cascade`.
+//! `lsi4::stream`, and `lsi4::codec`.
 
 use crate::common::{
     decode_bytes_to_f64_vec, encode_f32_to_bytes, f32_to_e4m3fn_signed_byte_rne,
@@ -29,8 +29,8 @@ use lsi4::runtime_exec::{
 use lsi4::stream::{
     quantize_safetensors_streaming, quantize_safetensors_streaming_v3, Lsi4V3StreamOpts,
 };
-use lsi4::tops_cascade::{
-    encode_tcas_v3, parse_v3_payload_directory, AccuracyMode, DtypeCode, TcasV3EncodeSpec,
+use lsi4::codec::{
+    encode_bitlock_v3, parse_v3_payload_directory, AccuracyMode, DtypeCode, BitLockV3EncodeSpec,
     TensorRole, TensorRuntimeDesc, DESC_FLAG_IS_PASSTHROUGH, ENC_COMPACT_DELTA_INT8,
     ENC_MULTI_SLICE_INT4, ENC_SWIZZLED_INT8,
 };
@@ -194,7 +194,7 @@ fn test_lsi4_container_model_open_v3_and_v2_c_abi() {
 /// Verify `lsi4_model_open` across both single `.safetensors` and single `.lsi4` files with
 /// `model.lsi4.index.json` `companion_bindings` for `GPTQ` `[K/8, M]` (`qweight` + `scales` +
 /// `qzeros` + `bias`), square `GPTQ`, sparse V3-compressed `GPTQ`, raw `NVFP4`, and V3 `NVFP4`
-/// with mirrored `tensor_scale_s2` + `weight_scale_2` non-squaring.
+/// with mirrored `tensor_scale_secondary` + `weight_scale_2` non-squaring.
 ///
 /// Exactness: `GptqK8NI32` unpacks 8 4-bit nibbles per `I32` word along `K`, `U4_PACKED` scales
 /// element counts by `2 * raw_byte_len`, and `weight_scale_2` is applied exactly once.
@@ -273,8 +273,8 @@ fn test_model_open_gptq_nvfp4_passthrough_and_lsi4_index_bindings() {
     let nv_ws2: f32 = 0.625;
     let nv_ws2_bytes = nv_ws2.to_le_bytes().to_vec();
 
-    // 4. V3 `.lsi4_desc` + `.lsi4_planes` with mirrored `tensor_scale_s2` AND `weight_scale_2` companion
-    let mut nv_spec = TcasV3EncodeSpec {
+    // 4. V3 `.lsi4_desc` + `.lsi4_planes` with mirrored `tensor_scale_secondary` AND `weight_scale_2` companion
+    let mut nv_spec = BitLockV3EncodeSpec {
         role: TensorRole::LinearWeight2D,
         native_dtype: DtypeCode::Nvfp4,
         m_rows: m as u32,
@@ -283,8 +283,8 @@ fn test_model_open_gptq_nvfp4_passthrough_and_lsi4_index_bindings() {
         accuracy_mode: AccuracyMode::StrictBitwise,
         ..Default::default()
     };
-    nv_spec.tensor_scale_s2 = nv_ws2;
-    let nv_enc = encode_tcas_v3(&nv_spec, &nv_u8).unwrap();
+    nv_spec.tensor_scale_secondary = nv_ws2;
+    let nv_enc = encode_bitlock_v3(&nv_spec, &nv_u8).unwrap();
     let nv_desc_bytes = bytemuck::bytes_of(&nv_enc.desc).to_vec();
 
     write_safetensors_borrowed(
@@ -686,7 +686,7 @@ fn test_gpu_cache_aba_same_size_sequential_layers() {
 /// loss as `base_i8 + u4_delta`.
 ///
 /// Used by: `cargo test --test runtime_kernel_parity`.
-/// Calls: `encode_tcas_v3`, `parse_v3_payload_directory`, `Lsi4Runtime::exec_linear_desc`,
+/// Calls: `encode_bitlock_v3`, `parse_v3_payload_directory`, `Lsi4Runtime::exec_linear_desc`,
 /// `cpu_fp64_reference_any_dtype_gemm`.
 #[test]
 fn test_v3_compact_delta_int8_and_asym_affine_int4_block64() {
@@ -701,16 +701,16 @@ fn test_v3_compact_delta_int8_and_asym_affine_int4_block64() {
             w_i8[r * k + c] = (base + ((c * 3 + r) % 15) as i8) as u8;
         }
     }
-    let spec = TcasV3EncodeSpec {
+    let spec = BitLockV3EncodeSpec {
         role: TensorRole::LinearWeight2D,
         native_dtype: DtypeCode::I8,
         m_rows: m as u32,
         k_cols: k as u32,
         num_experts: 1,
-        accuracy_mode: AccuracyMode::OutputReferredBH7,
+        accuracy_mode: AccuracyMode::OutputReferred,
         ..Default::default()
     };
-    let enc = encode_tcas_v3(&spec, &w_i8).unwrap();
+    let enc = encode_bitlock_v3(&spec, &w_i8).unwrap();
     let (_, entries) = parse_v3_payload_directory(&enc.payload).unwrap();
     assert!(
         entries.iter().any(|e| {

@@ -69,7 +69,7 @@ static __attribute__((always_inline)) void divmod_u32_mul_hi_rdna4(
 // ============================================================================
 
 // Launch geometry:
-//   grid  = (ceil(p.k_patch / 32), ceil((p.batch_size * p.s_out) / 8), p.g)
+//   grid  = (ceil(p.k_patch / 32), ceil((p.batch_size * p.spatial_out_elems) / 8), p.groups)
 //   block = (32, 8, 1) (or (256, 1, 1) — both map identically to 8 Wave32 wavefronts x 32 lanes).
 // Each Wave32 wavefront owns one spatial output row bs = blockIdx.y * 8 + wave_id (making
 // (b_idx, od, oh, ow) 100% wave-uniform in scalar registers) and writes 32 contiguous patch
@@ -88,8 +88,8 @@ static __attribute__((always_inline)) void run_rdna4_conv3d_im2col_int(
     u32 bs = __builtin_amdgcn_workgroup_id_y() * 8u + wave_id;
     u32 g_idx = __builtin_amdgcn_readfirstlane(__builtin_amdgcn_workgroup_id_z());
 
-    u64 bs_total_u64 = (u64)p.batch_size * (u64)p.s_out;
-    if (g_idx >= p.g || (u64)bs >= bs_total_u64 || k >= p.k_patch) {
+    u64 bs_total_u64 = (u64)p.batch_size * (u64)p.spatial_out_elems;
+    if (g_idx >= p.groups || (u64)bs >= bs_total_u64 || k >= p.k_patch) {
         return;
     }
 
@@ -97,7 +97,7 @@ static __attribute__((always_inline)) void run_rdna4_conv3d_im2col_int(
     u32 bs_uni = __builtin_amdgcn_readfirstlane(bs);
     u32 b_idx = 0u;
     u32 s_rem = 0u;
-    divmod_u32_mul_hi_rdna4(bs_uni, p.s_out, p.recip_s_out, b_idx, s_rem);
+    divmod_u32_mul_hi_rdna4(bs_uni, p.spatial_out_elems, p.recip_s_out, b_idx, s_rem);
     u32 od = 0u;
     u32 hw_rem = 0u;
     divmod_u32_mul_hi_rdna4(s_rem, p.out_hw, p.recip_out_hw, od, hw_rem);
@@ -129,8 +129,8 @@ static __attribute__((always_inline)) void run_rdna4_conv3d_im2col_int(
 
     ElemUint val_bits = (ElemUint)0u;
     if (in_bounds) {
-        u64 c_in_idx = (u64)g_idx * (u64)p.c_in_g + (u64)icg;
-        u64 c_in_total = (u64)p.g * (u64)p.c_in_g;
+        u64 c_in_idx = (u64)g_idx * (u64)p.in_channels_per_group + (u64)icg;
+        u64 c_in_total = (u64)p.groups * (u64)p.in_channels_per_group;
         u64 x_spatial = (u64)id * (u64)p.in_hw + (u64)ih * (u64)p.w_in + (u64)iw;
         u64 x_idx = ((u64)b_idx * c_in_total + c_in_idx) * (u64)p.in_dhw + x_spatial;
         val_bits = x_ptr[x_idx];
@@ -145,10 +145,10 @@ static __attribute__((always_inline)) void run_rdna4_conv3d_im2col_int(
 // ============================================================================
 
 // Launch geometry:
-//   grid  = (ceil(p.m_g / 32), ceil(p.s_out / 32), p.b * p.g)
+//   grid  = (ceil(p.out_channels_per_group / 32), ceil(p.spatial_out_elems / 32), p.batch_size * p.groups)
 //   block = (32, 8, 1) (or (256, 1, 1) — 256 threads reading 4 rows/thread and writing 4 rows/thread).
-// Maps src[(g_idx * p.b * p.s_out + b_idx * p.s_out + s_idx) * p.m_g + mg_idx] ([G, B * S_out, M_g])
-// onto dst[(b_idx * (p.g * p.m_g) + g_idx * p.m_g + mg_idx) * p.s_out + s_idx] ([B, G * M_g, S_out]).
+// Maps src[(g_idx * p.batch_size * p.spatial_out_elems + b_idx * p.spatial_out_elems + s_idx) * p.out_channels_per_group + mg_idx] ([G, B * S_out, M_g])
+// onto dst[(b_idx * (p.groups * p.out_channels_per_group) + g_idx * p.out_channels_per_group + mg_idx) * p.spatial_out_elems + s_idx] ([B, G * M_g, S_out]).
 template <typename ElemUint>
 static __attribute__((always_inline)) void run_rdna4_conv_nhwc_to_nchw_int(
     __attribute__((address_space(3))) u32 (&lds_tile)[32][33],
@@ -157,22 +157,22 @@ static __attribute__((always_inline)) void run_rdna4_conv_nhwc_to_nchw_int(
     const Lsi4ConvTransposeParams& p
 ) {
     u32 bz = __builtin_amdgcn_readfirstlane(__builtin_amdgcn_workgroup_id_z());
-    u64 bg_total = (u64)p.b * (u64)p.g;
-    if ((u64)bz >= bg_total || p.m_g == 0u || p.s_out == 0u) {
+    u64 bg_total = (u64)p.batch_size * (u64)p.groups;
+    if ((u64)bz >= bg_total || p.out_channels_per_group == 0u || p.spatial_out_elems == 0u) {
         return;
     }
 
-    // Workgroup-uniform split bz = g_idx * p.b + b_idx with zero float/reciprocal ops.
+    // Workgroup-uniform split bz = g_idx * p.batch_size + b_idx with zero float/reciprocal ops.
     u32 g_idx = 0u;
     u32 b_idx = 0u;
-    if (p.g <= 1u) {
+    if (p.groups <= 1u) {
         g_idx = 0u;
         b_idx = bz;
-    } else if (p.b <= 1u) {
+    } else if (p.batch_size <= 1u) {
         g_idx = bz;
         b_idx = 0u;
     } else {
-        g_idx = divmod_u32_pure_int(bz, p.b, b_idx);
+        g_idx = divmod_u32_pure_int(bz, p.batch_size, b_idx);
     }
     g_idx = __builtin_amdgcn_readfirstlane(g_idx);
     b_idx = __builtin_amdgcn_readfirstlane(b_idx);
@@ -186,14 +186,14 @@ static __attribute__((always_inline)) void run_rdna4_conv_nhwc_to_nchw_int(
 
     // Phase 1: Coalesced global reads along innermost M_g axis into padded [32][33] LDS tile.
     u32 mg_col = mg_base + tx;
-    u64 src_gb_base = ((u64)g_idx * (u64)p.b + (u64)b_idx) * (u64)p.s_out;
+    u64 src_gb_base = ((u64)g_idx * (u64)p.batch_size + (u64)b_idx) * (u64)p.spatial_out_elems;
     #pragma unroll
     for (u32 i = 0u; i < 4u; ++i) {
         u32 s_local = ty + i * 8u;
         u32 s_idx = s_base + s_local;
         u32 val = 0u;
-        if (s_idx < p.s_out && mg_col < p.m_g) {
-            u64 src_idx = (src_gb_base + (u64)s_idx) * (u64)p.m_g + (u64)mg_col;
+        if (s_idx < p.spatial_out_elems && mg_col < p.out_channels_per_group) {
+            u64 src_idx = (src_gb_base + (u64)s_idx) * (u64)p.out_channels_per_group + (u64)mg_col;
             val = (u32)src_ptr[src_idx];
         }
         lds_tile[s_local][tx] = val;
@@ -203,15 +203,15 @@ static __attribute__((always_inline)) void run_rdna4_conv_nhwc_to_nchw_int(
 
     // Phase 2: Bank-conflict-free transposed LDS reads and coalesced global writes along S_out.
     u32 s_col = s_base + tx;
-    u64 c_out_total = (u64)p.g * (u64)p.m_g;
-    u64 dst_b_base = (u64)b_idx * c_out_total + (u64)g_idx * (u64)p.m_g;
+    u64 c_out_total = (u64)p.groups * (u64)p.out_channels_per_group;
+    u64 dst_b_base = (u64)b_idx * c_out_total + (u64)g_idx * (u64)p.out_channels_per_group;
     #pragma unroll
     for (u32 i = 0u; i < 4u; ++i) {
         u32 mg_local = ty + i * 8u;
         u32 mg_idx = mg_base + mg_local;
         u32 val = lds_tile[tx][mg_local];
-        if (mg_idx < p.m_g && s_col < p.s_out) {
-            u64 dst_idx = (dst_b_base + (u64)mg_idx) * (u64)p.s_out + (u64)s_col;
+        if (mg_idx < p.out_channels_per_group && s_col < p.spatial_out_elems) {
+            u64 dst_idx = (dst_b_base + (u64)mg_idx) * (u64)p.spatial_out_elems + (u64)s_col;
             dst_ptr[dst_idx] = (ElemUint)val;
         }
     }

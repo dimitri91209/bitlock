@@ -161,7 +161,7 @@ RDNA4_FUSED_GEMV_16KB_KERNELS = [
     "lsi4_rdna4_fused_gemv_prequant_fp8_swiz_n1",
     "lsi4_rdna4_fused_gemv_prequant_gptq_gidx_n1",
     # rdna4/funnel/funnel_pass1_vdot_wmma.hpp (N==1 1-cycle V_DOT Plane-A entrypoint)
-    "lsi4_rdna4_funnel_subfmt7_pa_n1_mc_f32",
+    "lsi4_rdna4_funnel_int8_plane_a_n1_mc_f32",
 ]
 
 # Dedicated <=32,768-byte WGP L0 I-cache budget for all 11 4-stage fused Gate+Up+SwiGLU+InterSlicer
@@ -203,8 +203,8 @@ RDNA4_STAGE2C_DOWN_AND_EPILOGUE_16KB_KERNELS = [
 # Dedicated N = 1 coalesced K-parallel pure-integer compact LPB7 ExactFunnel Pass-3 kernels
 # subject to <= 96 VGPRs, <= 2,560-byte LDS, 0 spills, 0 float ops, and 0 ds_bpermute.
 RDNA4_FUNNEL_P3_N1_KERNELS = (
-    "lsi4_rdna4_funnel_subfmt7_p3_n1_mc",
-    "lsi4_rdna4_funnel_subfmt7_p3_n1_fp32_mc",
+    "lsi4_rdna4_funnel_int8_pass3_n1_mc",
+    "lsi4_rdna4_funnel_int8_pass3_n1_fp32_mc",
 )
 
 # Stage 4b: Pure-integer grouped Conv1d/Conv2d/Conv3d im2col & NHWC->NCHW transpose kernels
@@ -288,8 +288,8 @@ RDNA4_EXPECTED_KERNELS = [
     "lsi4_v3_embed_gather_gpu",
     "lsi4_embed_gather_f32",
     "lsi4_rdna4_funnel_plane_a_mc_f32",
-    "lsi4_rdna4_funnel_subfmt7_pa_mc_f32",
-    "lsi4_rdna4_funnel_subfmt7_pa_n1_mc_f32",
+    "lsi4_rdna4_funnel_int8_plane_a_mc_f32",
+    "lsi4_rdna4_funnel_int8_plane_a_n1_mc_f32",
     "lsi4_x_l2_norm_f32",
     "lsi4_exact_funnel_max_lb_f32",
     "lsi4_exact_funnel_mark_surv_f32",
@@ -297,8 +297,8 @@ RDNA4_EXPECTED_KERNELS = [
     "lsi4_exact_funnel_mark_surv_n1_f32",
     "lsi4_rdna4_funnel_pass3_mc",
     "lsi4_rdna4_funnel_pass3_fp32_mc",
-    "lsi4_rdna4_funnel_subfmt7_p3_mc",
-    "lsi4_rdna4_funnel_subfmt7_p3_fp32_mc",
+    "lsi4_rdna4_funnel_int8_pass3_mc",
+    "lsi4_rdna4_funnel_int8_pass3_fp32_mc",
     *RDNA4_FUNNEL_P3_N1_KERNELS,
     # Stage 4: rdna4/epilogue/splitk_integer_epilogue.hpp (4 kernels)
     "lsi4_splitk_reduce_epilogue",
@@ -310,12 +310,12 @@ RDNA4_EXPECTED_KERNELS = [
     # Stage 5: rdna4/legacy/legacy_v2_kernels.hpp (10 kernels)
     "lsi4_clz_dequant_bf16",
     "lsi4_clz_dequant_f32",
-    "lsi4_swmmac_baost4_gemm_f32",
+    "lsi4_swmmac_octave_2of4_clz_gemm_f32",
     "lsi4_swmmac_nvfp4_inreg_gemm_f32",
     "lsi4_nvfp4_inreg_gemv_f32",
-    "lsi4_swmmac_tcas_plane_a_gemm_f32",
-    "lsi4_swmmac_tcas_full_bf16_gemm_f32",
-    "lsi4_tcas_funnel_gemv_f32",
+    "lsi4_swmmac_funnel_plane_a_gemm_f32",
+    "lsi4_swmmac_full_bf16_gemm_f32",
+    "lsi4_funnel_gemv_f32",
     "lsi4_native_bf16_gemv_f32",
     "lsi4_native_bf16_gemm_f32",
     # Stage 6: rdna4/backbone/{norm_ops,rope_and_kv_cache,attention_ops,elementwise_and_router}.hpp (10 kernels)
@@ -376,11 +376,11 @@ CDNA_STAGE2C_DOWN_AND_EPILOGUE_16KB_KERNELS = [
 
 CDNA_STAGE3_FUNNEL_MC_16KB_KERNELS = [
     "lsi4_cdna_funnel_plane_a_mc_f32",
-    "lsi4_cdna_funnel_subfmt7_pa_mc_f32",
+    "lsi4_cdna_funnel_int8_plane_a_mc_f32",
     "lsi4_cdna_funnel_pass3_mc",
     "lsi4_cdna_funnel_pass3_fp32_mc",
-    "lsi4_cdna_funnel_subfmt7_p3_mc",
-    "lsi4_cdna_funnel_subfmt7_p3_fp32_mc",
+    "lsi4_cdna_funnel_int8_pass3_mc",
+    "lsi4_cdna_funnel_int8_pass3_fp32_mc",
 ]
 
 CDNA_STAGE4_SPLITK_16KB_KERNELS = [
@@ -422,10 +422,10 @@ CDNA_EXPECTED_KERNELS = [
     # Stage 5: cdna/legacy_v2_kernels.hpp
     "lsi4_cdna_clz_dequant_bf16",
     "lsi4_cdna_clz_dequant_f32",
-    "lsi4_cdna_smfmac_baost4_gemm_f32",
+    "lsi4_cdna_smfmac_octave_2of4_clz_gemm_f32",
     "lsi4_cdna_mfma_dense_gemm_f32",
     "lsi4_cdna_smfmac_nvfp4_inreg_gemm_f32",
-    "lsi4_cdna_mfma_tcas_plane_a_gemm_f32",
+    "lsi4_cdna_mfma_funnel_plane_a_gemm_f32",
 ]
 
 # Per-architecture build configurations and mandatory hardware instruction mnemonics.
@@ -608,11 +608,11 @@ RDNA4_ZERO_FLOAT_INT_KERNELS = (
     "lsi4_exact_funnel_norm_max_mark_n1_f32",
     "lsi4_exact_funnel_mark_surv_n1_f32",
     "lsi4_rdna4_funnel_plane_a_mc_f32",
-    "lsi4_rdna4_funnel_subfmt7_pa_mc_f32",
+    "lsi4_rdna4_funnel_int8_plane_a_mc_f32",
     "lsi4_rdna4_funnel_pass3_mc",
     "lsi4_rdna4_funnel_pass3_fp32_mc",
-    "lsi4_rdna4_funnel_subfmt7_p3_mc",
-    "lsi4_rdna4_funnel_subfmt7_p3_fp32_mc",
+    "lsi4_rdna4_funnel_int8_pass3_mc",
+    "lsi4_rdna4_funnel_int8_pass3_fp32_mc",
     *RDNA4_FUNNEL_P3_N1_KERNELS,
     "lsi4_splitk_reduce_sticky_epilogue",
     "lsi4_splitk_reduce_sticky_fp32_epilogue",
@@ -1036,11 +1036,11 @@ def main() -> int:
                 + tuple(RDNA4_STAGE2C_DOWN_AND_EPILOGUE_16KB_KERNELS)
                 + (
                     "lsi4_rdna4_funnel_plane_a_mc_f32",
-                    "lsi4_rdna4_funnel_subfmt7_pa_mc_f32",
+                    "lsi4_rdna4_funnel_int8_plane_a_mc_f32",
                     "lsi4_rdna4_funnel_pass3_mc",
                     "lsi4_rdna4_funnel_pass3_fp32_mc",
-                    "lsi4_rdna4_funnel_subfmt7_p3_mc",
-                    "lsi4_rdna4_funnel_subfmt7_p3_fp32_mc",
+                    "lsi4_rdna4_funnel_int8_pass3_mc",
+                    "lsi4_rdna4_funnel_int8_pass3_fp32_mc",
                     *RDNA4_FUNNEL_P3_N1_KERNELS,
                     "lsi4_splitk_reduce_sticky_epilogue",
                     "lsi4_splitk_reduce_sticky_fp32_epilogue",
@@ -1075,7 +1075,7 @@ def main() -> int:
                 len(moe_fused_20kb_text_bytes) == len(fused_20kb_names)
                 and all(0 < tb <= 32768 for tb in moe_fused_20kb_text_bytes.values())
             )
-            strict_gemv_names = (*RDNA4_FUSED_GEMV_16KB_KERNELS, "lsi4_rdna4_funnel_subfmt7_pa_mc_f32")
+            strict_gemv_names = (*RDNA4_FUSED_GEMV_16KB_KERNELS, "lsi4_rdna4_funnel_int8_plane_a_mc_f32")
             strict_gemv_metas = [k for k in kernels if k.get("name") in strict_gemv_names]
             fused_gemv_and_funnel_strict_ok = (
                 len(strict_gemv_metas) == len(strict_gemv_names)
@@ -1138,11 +1138,11 @@ def main() -> int:
                 "lsi4_exact_funnel_norm_max_mark_n1_f32",
                 "lsi4_exact_funnel_mark_surv_n1_f32",
                 "lsi4_rdna4_funnel_plane_a_mc_f32",
-                "lsi4_rdna4_funnel_subfmt7_pa_mc_f32",
+                "lsi4_rdna4_funnel_int8_plane_a_mc_f32",
                 "lsi4_rdna4_funnel_pass3_mc",
                 "lsi4_rdna4_funnel_pass3_fp32_mc",
-                "lsi4_rdna4_funnel_subfmt7_p3_mc",
-                "lsi4_rdna4_funnel_subfmt7_p3_fp32_mc",
+                "lsi4_rdna4_funnel_int8_pass3_mc",
+                "lsi4_rdna4_funnel_int8_pass3_fp32_mc",
                 *RDNA4_FUNNEL_P3_N1_KERNELS,
                 *RDNA4_CONV_PURE_INT_KERNELS,
                 *RDNA4_BACKBONE_KERNELS,
@@ -1176,10 +1176,10 @@ def main() -> int:
                 "lsi4_rdna4_moe_gate_up_swiglu_int_n1_vdot",
                 "lsi4_rdna4_moe_grouped_down_int_n1_vdot",
                 "lsi4_exact_funnel_mark_surv_n1_f32",
-                "lsi4_rdna4_funnel_subfmt7_pa_mc_f32",
-                "lsi4_rdna4_funnel_subfmt7_pa_n1_mc_f32",
-                "lsi4_rdna4_funnel_subfmt7_p3_mc",
-                "lsi4_rdna4_funnel_subfmt7_p3_fp32_mc",
+                "lsi4_rdna4_funnel_int8_plane_a_mc_f32",
+                "lsi4_rdna4_funnel_int8_plane_a_n1_mc_f32",
+                "lsi4_rdna4_funnel_int8_pass3_mc",
+                "lsi4_rdna4_funnel_int8_pass3_fp32_mc",
                 *RDNA4_FUNNEL_P3_N1_KERNELS,
                 *RDNA4_CONV_PURE_INT_KERNELS,
                 *RDNA4_BACKBONE_KERNELS,

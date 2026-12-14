@@ -324,7 +324,7 @@ def _eval_bitlock_on_backend(
         enabled_dtypes=enabled_list or None,
         disabled_dtypes=disabled_list or None,
     )
-    is_compact_mode = str(args.accuracy_mode).strip().lower() in ("bh7", "compact", "output_referred_bh7")
+    is_compact_mode = str(args.accuracy_mode).strip().lower() in ("compact", "output_referred", "bh7", "output_referred_bh7")
 
     print(f"=== Running BitLock Runtime (backend={backend}, device={exec_device}) ===")
     reset_telemetry()
@@ -811,7 +811,7 @@ def main() -> None:
     parser.add_argument("--input", required=True, help="Source HuggingFace checkpoint directory")
     parser.add_argument("--output", required=True, help="Target BitLock output directory")
     parser.add_argument("--mem-max", "--max-memory", dest="mem_max", default="60G", help="Host CPU memory ceiling for quantize-model")
-    parser.add_argument("--accuracy-mode", default="bh7", help="BitLock lossless accuracy mode (bh7|compact|strict)")
+    parser.add_argument("--accuracy-mode", default="compact", help="BitLock lossless accuracy mode (compact|output_referred|strict)")
     parser.add_argument("--backend", choices=["auto", "hip", "vulkan", "cpu"], default="auto", help="BitLock runtime backend")
     parser.add_argument(
         "--verify-cpu",

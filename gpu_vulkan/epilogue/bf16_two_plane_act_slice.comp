@@ -10,22 +10,22 @@
 #extension GL_ARB_gpu_shader_int64           : require
 #endif
 
-// gpu_vulkan/epilogue/d2p_act_slice.comp — Stage 1 Pure-Integer BF16 Activation Slicer,
-// Trunk Non-Finite Emitter, & Per-64-Column L2 Norm-Squared Leaf Reducer for U-D2P-BF16(4).
+// gpu_vulkan/epilogue/bf16_two_plane_act_slice.comp — Stage 1 Pure-Integer BF16 Activation Slicer,
+// Trunk Non-Finite Emitter, & Per-64-Column L2 Norm-Squared Leaf Reducer for BF16 two-plane (subfmt 32).
 //
 // What this shader computes:
 //   1. Reads packed BF16 activation rows [n_tokens, K] from x_raw_buf (coalesced single 32-bit
 //      pair load when 2-aligned, halfword fallback on odd K/tail) and computes the 64-column
 //      finite exponent anchor eActTop and block non-finite flag blk_has_nonfin.
-//   2. Slices each lane via strict Lean d2p_slice_bfp16_act_lane (raw16 == 0u exact), splits
+//   2. Slices each lane via strict Lean bf16_two_plane_slice_bfp16_act_lane (raw16 == 0u exact), splits
 //      into two SINT8 limbs (aHi, aLoS), packs 4 lanes/u32 in-register across all subgroup
 //      sizes SG in {8, 16, 32, 64, 128} (0 LDS for aHi/aLoS packing), reduces sumAHi/sumALoS
 //      and 64-bit act_tail_mask64, and writes 9 x uvec4 (144 B) at (blk64 * n_tokens + tok) * 9.
-//   3. pc.emit_norm mode:
+//   3. push_consts.emit_norm mode:
 //      - 0u: slice only (skip binding 2 write).
-//      - 1u (ExactFunnel head): run exact 6-level upward d2p_add_up_sticky_i64 norm-sq tree
+//      - 1u (ExactFunnel head): run exact 6-level upward bf16_two_plane_add_up_sticky_i64 norm-sq tree
 //        (single call site) and write 4 x u32 (std430-identical to uvec4) to blk_norm_or_nonfin_buf.
-//      - bit 1 (2u, Trunk linear fast path, 0 d2p_act_norm_finalize dispatch): skip norm-sq tree and
+//      - bit 1 (2u, Trunk linear fast path, 0 bf16_two_plane_act_norm_finalize dispatch): skip norm-sq tree and
 //        emit atomicOr(blk_norm_or_nonfin_buf.data[tok], 1u) whenever blk_has_nonfin != 0u
 //        (host binds pre-zeroed x_nonfin_buf to binding 2).
 //      - bit 2 (4u, Tier A CoopMat pre-sliced B1 + pre-packed rem0/rem1/rem2 + coalesced x_T): emit
@@ -37,22 +37,22 @@
 //
 // Why its math is exact:
 //   Certified in UniversalVulkanRuntimeComplexity.lean (computeBlockActETop_spec,
-//   sliceBfp16ActLane_exact, actTailMask64_findLsb_stage3a_exact, d2pActBlockHasNonFin,
-//   d2pActBlockNormSq, d2pTokNormSqTwoLevel_spec,
-//   d2p_coopmat_proto_v4_presliced_b1_rem0_unpacked_and_csr_win32_exact,
-//   d2p_coopmat_proto_v5_coalesced_xt_rem12_and_fast_csr_exact), D2pPrefillAndMoeCoopMat.lean
-//   (d2p_coopmat_proto_v6_prepacked_rem01_and_branchless_csr4_exact,
-//   d2p_coopmat_proto_v7_rem2_tw64_and_csr_base_exact), and
+//   sliceBfp16ActLane_exact, actTailMask64_findLsb_stage3a_exact, bf16TwoPlaneActBlockHasNonFin,
+//   bf16TwoPlaneActBlockNormSq, bf16TwoPlaneTokNormSqTwoLevel_spec,
+//   bf16_two_plane_coopmat_proto_v4_presliced_b1_rem0_unpacked_and_csr_win32_exact,
+//   bf16_two_plane_coopmat_proto_v5_coalesced_xt_rem12_and_fast_csr_exact), Bf16TwoPlanePrefillAndMoeCoopMat.lean
+//   (bf16_two_plane_coopmat_proto_v6_prepacked_rem01_and_branchless_csr4_exact,
+//   bf16_two_plane_coopmat_proto_v7_rem2_tw64_and_csr_base_exact), and
 //   VulkanPortableRuntime.lean (vulkan_subgroup_reduce_agnostic_exact).
 //
 // Used by:
-//   - U-D2P-BF16(4) Stage 1 before gemv_d2p_bf16_sdot.comp / gemm_d2p_bf16_sint8_coop.comp /
-//     funnel_d2p_pass1_draft.comp (and d2p_act_norm_finalize.comp when emit_norm == 1u).
+//   - BF16 two-plane (subfmt 32) Stage 1 before gemv_bf16_two_plane_sdot.comp / gemm_bf16_two_plane_sint8_coop.comp /
+//     funnel_bf16_two_plane_pass1_draft.comp (and bf16_two_plane_act_norm_finalize.comp when emit_norm == 1u).
 //
 // Calls:
-//   - Pure-integer helpers in gpu_vulkan/common/d2p_bf16_common.glsl.
+//   - Pure-integer helpers in gpu_vulkan/common/bf16_two_plane_common.glsl.
 
-#include "d2p_bf16_common.glsl"
+#include "bf16_two_plane_common.glsl"
 
 LSI4_VK_DECLARE_LOCAL_SIZE_1D()
 
@@ -73,27 +73,27 @@ layout(push_constant) uniform PushConsts {
     uint K;
     uint tok_offset;
     uint emit_norm;
-} pc;
+} push_consts;
 
 // Subgroup-level LDS scratch strictly for SG < 32 (SG in {8, 16}):
 // 4 u32 words per subgroup => max 32 * 4 * 4 B = 512 B at (wg=256, sg=8); 4 B at SG >= 32.
-const uint D2P_ACT_LDS_WORDS =
+const uint BF16_TWO_PLANE_ACT_LDS_WORDS =
     (LSI4_VK_SPEC_SUBGROUP_SIZE >= 32u) ? 1u : (LSI4_VK_SPEC_SG_RED_SLOTS * 4u);
-shared uint s_act_sg[D2P_ACT_LDS_WORDS];
+shared uint s_act_sg[BF16_TWO_PLANE_ACT_LDS_WORDS];
 
-uint d2p_load_bf16_halfword(uint elem, bool valid) {
+uint bf16_two_plane_load_bf16_halfword(uint elem, bool valid) {
     if (!valid) {
         return 0u;
     }
     return (x_raw_buf.data[elem >> 1u] >> ((elem & 1u) << 4u)) & 0xFFFFu;
 }
 
-StickyAccI64 d2p_bf16_norm_sq_leaf(uint raw16, bool valid) {
-    if (!valid || d2p_bf16_is_nonfin(raw16)) {
+StickyAccI64 bf16_two_plane_bf16_norm_sq_leaf(uint raw16, bool valid) {
+    if (!valid || bf16_two_plane_bf16_is_nonfin(raw16)) {
         return sticky_acc_i64_zero();
     }
     int sig, exp2;
-    d2p_bf16_to_dyadic_pair(raw16, sig, exp2);
+    bf16_two_plane_bf16_to_dyadic_pair(raw16, sig, exp2);
     if (sig == 0) {
         return sticky_acc_i64_zero();
     }
@@ -101,7 +101,7 @@ StickyAccI64 d2p_bf16_norm_sq_leaf(uint raw16, bool valid) {
 }
 
 
-void d2p_store_uvec4(uint v4_idx, uvec4 v) {
+void bf16_two_plane_store_uvec4(uint v4_idx, uvec4 v) {
     uint base = v4_idx << 2u;
     x_slice_buf.data[base]      = v.x;
     x_slice_buf.data[base + 1u] = v.y;
@@ -109,7 +109,7 @@ void d2p_store_uvec4(uint v4_idx, uvec4 v) {
     x_slice_buf.data[base + 3u] = v.w;
 }
 
-uint d2p_pack_bf16_dyadic_u32(uint x16) {
+uint bf16_two_plane_pack_bf16_dyadic_u32(uint x16) {
     uint mag = x16 & 0x7FFFu;
     uint e8 = mag >> 7u;
     if (mag == 0u || e8 == 255u) {
@@ -124,7 +124,7 @@ uint d2p_pack_bf16_dyadic_u32(uint x16) {
 
 void main() {
     uint tok = gl_WorkGroupID.y;
-    if (tok >= pc.n_tokens) {
+    if (tok >= push_consts.n_tokens) {
         return;
     }
 
@@ -133,16 +133,16 @@ void main() {
     uint lane32 = lid & 31u;
     uint sg_id = gl_SubgroupID;
     uint sg_inv = gl_SubgroupInvocationID;
-    uint num_blk64 = (pc.K + 63u) >> 6u;
+    uint num_blk64 = (push_consts.K + 63u) >> 6u;
     uint blk64 = gl_WorkGroupID.x * LSI4_VK_SPEC_K_SPLITS + k_slot;
     bool blk_valid = (blk64 < num_blk64);
 
-    uint raw_tok = pc.tok_offset + tok;
-    uint row_elem_base = raw_tok * pc.K;
+    uint raw_tok = push_consts.tok_offset + tok;
+    uint row_elem_base = raw_tok * push_consts.K;
     uint c0 = blk64 * 64u + 2u * lane32;
     uint c1 = c0 + 1u;
-    bool v0 = blk_valid && (c0 < pc.K);
-    bool v1 = blk_valid && (c1 < pc.K);
+    bool v0 = blk_valid && (c0 < push_consts.K);
+    bool v1 = blk_valid && (c1 < push_consts.K);
 
     // Coalesced single 32-bit pair load whenever 2-aligned and both lanes are in-bounds (S2-F3).
     uint elem0 = row_elem_base + c0;
@@ -153,15 +153,15 @@ void main() {
         x0 = x01 & 0xFFFFu;
         x1 = x01 >> 16u;
     } else {
-        x0 = d2p_load_bf16_halfword(elem0, v0);
-        x1 = d2p_load_bf16_halfword(elem0 + 1u, v1);
+        x0 = bf16_two_plane_load_bf16_halfword(elem0, v0);
+        x1 = bf16_two_plane_load_bf16_halfword(elem0 + 1u, v1);
     }
 
     uint e_local = max(
-        v0 ? d2p_bf16_finite_exp8(x0) : 0u,
-        v1 ? d2p_bf16_finite_exp8(x1) : 0u
+        v0 ? bf16_two_plane_bf16_finite_exp8(x0) : 0u,
+        v1 ? bf16_two_plane_bf16_finite_exp8(x1) : 0u
     );
-    uint nf_local = ((v0 && d2p_bf16_is_nonfin(x0)) || (v1 && d2p_bf16_is_nonfin(x1))) ? 1u : 0u;
+    uint nf_local = ((v0 && bf16_two_plane_bf16_is_nonfin(x0)) || (v1 && bf16_two_plane_bf16_is_nonfin(x1))) ? 1u : 0u;
 
     uint e_act_top = e_local;
     uint blk_nf = nf_local;
@@ -198,12 +198,12 @@ void main() {
 
     int a0_dense, a1_dense;
     bool tail0, tail1;
-    d2p_slice_bfp16_act_lane(e_act_top, x0, a0_dense, tail0);
-    d2p_slice_bfp16_act_lane(e_act_top, x1, a1_dense, tail1);
+    bf16_two_plane_slice_bfp16_act_lane(e_act_top, x0, a0_dense, tail0);
+    bf16_two_plane_slice_bfp16_act_lane(e_act_top, x1, a1_dense, tail1);
 
     int hi0, los0, hi1, los1;
-    d2p_split_sint8_limbs(a0_dense, hi0, los0);
-    d2p_split_sint8_limbs(a1_dense, hi1, los1);
+    bf16_two_plane_split_sint8_limbs(a0_dense, hi0, los0);
+    bf16_two_plane_split_sint8_limbs(a1_dense, hi1, los1);
 
     uint ahi_u16 = (uint(hi0) & 0xFFu) | ((uint(hi1) & 0xFFu) << 8u);
     uint alos_u16 = (uint(los0) & 0xFFu) | ((uint(los1) & 0xFFu) << 8u);
@@ -213,7 +213,7 @@ void main() {
     uint m_lo = (lane32 < 16u) ? (tbits << (2u * lane32)) : 0u;
     uint m_hi = (lane32 >= 16u) ? (tbits << (2u * (lane32 - 16u))) : 0u;
 
-    uint base_u4 = (blk64 * pc.n_tokens + tok) * 9u;
+    uint base_u4 = (blk64 * push_consts.n_tokens + tok) * 9u;
 
     // 8-lane uvec4 packing only shuffles masks 1, 2, 4 (< 8 <= SG for all SG in {8..128}): 0 LDS!
     uint ahi_w = ahi_u16 | (subgroupShuffleXor(ahi_u16, 1u) << 16u);
@@ -227,8 +227,8 @@ void main() {
 
     if (((lane32 & 7u) == 0u) && blk_valid) {
         uint v = lane32 >> 3u;
-        d2p_store_uvec4(base_u4 + v, uvec4(ahi_w, ahi_w1, ahi_w2, ahi_w3));
-        d2p_store_uvec4(base_u4 + 4u + v, uvec4(alos_w, alos_w1, alos_w2, alos_w3));
+        bf16_two_plane_store_uvec4(base_u4 + v, uvec4(ahi_w, ahi_w1, ahi_w2, ahi_w3));
+        bf16_two_plane_store_uvec4(base_u4 + 4u + v, uvec4(alos_w, alos_w1, alos_w2, alos_w3));
     }
 
     if (LSI4_VK_SPEC_SUBGROUP_SIZE >= 32u) {
@@ -287,24 +287,24 @@ void main() {
 
     if ((lane32 == 0u) && blk_valid) {
         uint meta_w = (uint(sum_hi) & 0xFFFFu) | ((uint(sum_los) & 0xFFFFu) << 16u);
-        d2p_store_uvec4(base_u4 + 8u, uvec4(
+        bf16_two_plane_store_uvec4(base_u4 + 8u, uvec4(
             m_lo,
             m_hi,
             (e_act_top & 0xFFu) | ((blk_nf & 1u) << 8u),
             meta_w
         ));
-        if (((pc.emit_norm & 2u) != 0u) && (blk_nf != 0u)) {
+        if (((push_consts.emit_norm & 2u) != 0u) && (blk_nf != 0u)) {
             atomicOr(blk_norm_or_nonfin_buf.data[tok], 1u);
         }
     }
 
-    if ((pc.emit_norm & 4u) != 0u) {
-        uint x_t_base = (num_blk64 * pc.n_tokens * 72u) + ((tok >> 4u) * pc.K * 16u) + (tok & 15u);
+    if ((push_consts.emit_norm & 4u) != 0u) {
+        uint x_t_base = (num_blk64 * push_consts.n_tokens * 72u) + ((tok >> 4u) * push_consts.K * 16u) + (tok & 15u);
         if (v0) {
-            x_slice_buf.data[x_t_base + (c0 << 4u)] = d2p_pack_bf16_dyadic_u32(x0);
+            x_slice_buf.data[x_t_base + (c0 << 4u)] = bf16_two_plane_pack_bf16_dyadic_u32(x0);
         }
         if (v1) {
-            x_slice_buf.data[x_t_base + (c1 << 4u)] = d2p_pack_bf16_dyadic_u32(x1);
+            x_slice_buf.data[x_t_base + (c1 << 4u)] = bf16_two_plane_pack_bf16_dyadic_u32(x1);
         }
         // Pre-slice B1 (de = e_act_top - exp8 in [8..15], exact 2^-8 * B0 scale) + first rem0 element
         // into the second half of x_slice_buf at offset num_blk64 * n_tokens * 9u (0 new bindings!).
@@ -336,8 +336,8 @@ void main() {
             }
         }
         int thi0, tlos0, thi1, tlos1;
-        d2p_split_sint8_limbs(t0_dense, thi0, tlos0);
-        d2p_split_sint8_limbs(t1_dense, thi1, tlos1);
+        bf16_two_plane_split_sint8_limbs(t0_dense, thi0, tlos0);
+        bf16_two_plane_split_sint8_limbs(t1_dense, thi1, tlos1);
         uint thi_u16 = (uint(thi0) & 0xFFu) | ((uint(thi1) & 0xFFu) << 8u);
         uint tlos_u16 = (uint(tlos0) & 0xFFu) | ((uint(tlos1) & 0xFFu) << 8u);
         int sum_thi = thi0 + thi1;
@@ -347,7 +347,7 @@ void main() {
         uint r_lo = (lane32 < 16u) ? (rbits << (2u * lane32)) : 0u;
         uint r_hi = (lane32 >= 16u) ? (rbits << (2u * (lane32 - 16u))) : 0u;
 
-        uint b1_base_u4 = ((pc.K + 63u) >> 6u) * pc.n_tokens * 9u + base_u4;
+        uint b1_base_u4 = ((push_consts.K + 63u) >> 6u) * push_consts.n_tokens * 9u + base_u4;
         uint thi_w = thi_u16 | (subgroupShuffleXor(thi_u16, 1u) << 16u);
         uint tlos_w = tlos_u16 | (subgroupShuffleXor(tlos_u16, 1u) << 16u);
         uint thi_w1 = subgroupShuffleXor(thi_w, 2u);
@@ -359,8 +359,8 @@ void main() {
 
         if (((lane32 & 7u) == 0u) && blk_valid) {
             uint v = lane32 >> 3u;
-            d2p_store_uvec4(b1_base_u4 + v, uvec4(thi_w, thi_w1, thi_w2, thi_w3));
-            d2p_store_uvec4(b1_base_u4 + 4u + v, uvec4(tlos_w, tlos_w1, tlos_w2, tlos_w3));
+            bf16_two_plane_store_uvec4(b1_base_u4 + v, uvec4(thi_w, thi_w1, thi_w2, thi_w3));
+            bf16_two_plane_store_uvec4(b1_base_u4 + 4u + v, uvec4(tlos_w, tlos_w1, tlos_w2, tlos_w3));
         }
 
         uint x16_0 = 0u;
@@ -520,17 +520,17 @@ void main() {
                 }
             }
             uint meta_b1 = (uint(sum_thi) & 0xFFFFu) | ((uint(sum_tlos) & 0xFFFFu) << 16u);
-            d2p_store_uvec4(b1_base_u4 + 8u, uvec4(m1_x, m1_y, m1_z, meta_b1));
+            bf16_two_plane_store_uvec4(b1_base_u4 + 8u, uvec4(m1_x, m1_y, m1_z, meta_b1));
         }
     }
 
-    if ((pc.emit_norm & 1u) != 0u) {
-        // Exact 6-level upward pairwise tree (d2pActBlockNormSq, L11220) with ONE call site (S2-F2):
+    if ((push_consts.emit_norm & 1u) != 0u) {
+        // Exact 6-level upward pairwise tree (bf16TwoPlaneActBlockNormSq, L11220) with ONE call site (S2-F2):
         //   step == 0: combine (leaf0, leaf1)
         //   step == 1..5: butterfly across mask = 1, 2, 4, 8, 16 (subgroup shuffle when mask < SG,
         //                 compact subgroup LDS exchange when mask >= SG for SG in {8, 16}).
-        StickyAccI64 bs = d2p_bf16_norm_sq_leaf(x0, v0);
-        StickyAccI64 leaf1 = d2p_bf16_norm_sq_leaf(x1, v1);
+        StickyAccI64 bs = bf16_two_plane_bf16_norm_sq_leaf(x0, v0);
+        StickyAccI64 leaf1 = bf16_two_plane_bf16_norm_sq_leaf(x1, v1);
 
         [[dont_unroll]] for (uint step = 0u; step < 6u; ++step) {
             StickyAccI64 lhs = bs;
@@ -564,7 +564,7 @@ void main() {
                 lhs = is_lo ? bs : other;
                 rhs = is_lo ? other : bs;
             }
-            bs = d2p_add_up_sticky_i64(lhs, rhs);
+            bs = bf16_two_plane_add_up_sticky_i64(lhs, rhs);
         }
 
         if ((lane32 == 0u) && blk_valid) {

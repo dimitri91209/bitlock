@@ -39,14 +39,14 @@ layout(push_constant) uniform StageTilePush {
     uint K;
     uint elem_bytes; // 1 (INT8/FP8 packed 4/word), 2 (BF16/FP16 packed 2/word), or 4 (FP32)
     uint direction;  // 0 = row-major -> [tile_m, tile_k, 16, 64] linear tiles; 1 = inverse
-} pc;
+} push_consts;
 
 void main() {
-    uint num_b64 = (pc.K + 63u) >> 6u;
+    uint num_b64 = (push_consts.K + 63u) >> 6u;
     uint padded_k = num_b64 * 64u;
-    uint padded_m = ((pc.M + 15u) >> 4u) * 16u;
-    uint words_per_row64 = (64u * pc.elem_bytes) >> 2u; // 16 (1B), 32 (2B), or 64 (4B)
-    uint total_words = (padded_m * padded_k * pc.elem_bytes) >> 2u;
+    uint padded_m = ((push_consts.M + 15u) >> 4u) * 16u;
+    uint words_per_row64 = (64u * push_consts.elem_bytes) >> 2u; // 16 (1B), 32 (2B), or 64 (4B)
+    uint total_words = (padded_m * padded_k * push_consts.elem_bytes) >> 2u;
     uint gid = gl_WorkGroupID.x * LSI4_VK_SPEC_LOCAL_SIZE_X + gl_LocalInvocationID.x;
     if (gid >= total_words) {
         return;
@@ -61,24 +61,24 @@ void main() {
     uint w_in_row64 = rem_in_tile - r_in_tile * words_per_row64;
 
     uint rm = tile_m * 16u + r_in_tile;
-    uint elems_per_word = (pc.elem_bytes == 4u) ? 1u : ((pc.elem_bytes == 2u) ? 2u : 4u);
+    uint elems_per_word = (push_consts.elem_bytes == 4u) ? 1u : ((push_consts.elem_bytes == 2u) ? 2u : 4u);
     uint col0 = tile_k * 64u + w_in_row64 * elems_per_word;
-    uint src_row_words = (pc.K * pc.elem_bytes) >> 2u;
+    uint src_row_words = (push_consts.K * push_consts.elem_bytes) >> 2u;
 
-    uint elem_shift = (pc.elem_bytes == 4u) ? 2u : ((pc.elem_bytes == 2u) ? 1u : 0u);
-    if (pc.direction == 0u) {
+    uint elem_shift = (push_consts.elem_bytes == 4u) ? 2u : ((push_consts.elem_bytes == 2u) ? 1u : 0u);
+    if (push_consts.direction == 0u) {
         uint word = 0u;
-        if (rm < pc.M && col0 < pc.K) {
-            if (((pc.K * pc.elem_bytes) & 3u) == 0u && col0 + elems_per_word <= pc.K) {
-                word = src_buf.data[rm * src_row_words + ((col0 * pc.elem_bytes) >> 2u)];
+        if (rm < push_consts.M && col0 < push_consts.K) {
+            if (((push_consts.K * push_consts.elem_bytes) & 3u) == 0u && col0 + elems_per_word <= push_consts.K) {
+                word = src_buf.data[rm * src_row_words + ((col0 * push_consts.elem_bytes) >> 2u)];
             } else {
-                uint row_byte_base = rm * pc.K * pc.elem_bytes;
-                uint total_src_bytes = pc.M * pc.K * pc.elem_bytes;
+                uint row_byte_base = rm * push_consts.K * push_consts.elem_bytes;
+                uint total_src_bytes = push_consts.M * push_consts.K * push_consts.elem_bytes;
                 for (uint b = 0u; b < 4u; ++b) {
                     uint elem_i = col0 + (b >> elem_shift);
                     uint byte_v = 0u;
-                    if (elem_i < pc.K) {
-                        LSI4_LOAD_BYTE_SAFE(src_buf.data, total_src_bytes, row_byte_base + col0 * pc.elem_bytes + b, byte_v);
+                    if (elem_i < push_consts.K) {
+                        LSI4_LOAD_BYTE_SAFE(src_buf.data, total_src_bytes, row_byte_base + col0 * push_consts.elem_bytes + b, byte_v);
                     }
                     word |= byte_v << (b * 8u);
                 }
@@ -86,8 +86,8 @@ void main() {
         }
         dst_buf.data[gid] = word;
     } else {
-        if (rm < pc.M && col0 + elems_per_word <= pc.K && (((pc.K * pc.elem_bytes) & 3u) == 0u)) {
-            dst_buf.data[rm * src_row_words + ((col0 * pc.elem_bytes) >> 2u)] = src_buf.data[gid];
+        if (rm < push_consts.M && col0 + elems_per_word <= push_consts.K && (((push_consts.K * push_consts.elem_bytes) & 3u) == 0u)) {
+            dst_buf.data[rm * src_row_words + ((col0 * push_consts.elem_bytes) >> 2u)] = src_buf.data[gid];
         }
     }
 }

@@ -58,26 +58,26 @@ layout(push_constant) uniform MoeCombinePush {
     uint out_dim;
     uint out_dtype_flags; // [7:0]=out_dt, bit8=torch_stage_rne
     uint has_weights;
-} pc;
+} push_consts;
 
 void main() {
     uint tok = gl_WorkGroupID.y;
-    if (tok >= pc.n_tokens || pc.out_dim == 0u) {
+    if (tok >= push_consts.n_tokens || push_consts.out_dim == 0u) {
         return;
     }
 
-    uint dt_raw = pc.out_dtype_flags & 0xFFu;
-    bool torch_stage_rne = (pc.out_dtype_flags & LSI4_VK_MOE_DTYPE_TORCH_STAGE_RNE) != 0u;
+    uint dt_raw = push_consts.out_dtype_flags & 0xFFu;
+    bool torch_stage_rne = (push_consts.out_dtype_flags & LSI4_VK_MOE_DTYPE_TORCH_STAGE_RNE) != 0u;
     bool is_f32_out = (dt_raw == LSI4_GPU_DTYPE_F32);
-    bool use_i32_torch = torch_stage_rne && (pc.top_k <= 8u)
+    bool use_i32_torch = torch_stage_rne && (push_consts.top_k <= 8u)
         && (dt_raw == LSI4_GPU_DTYPE_BF16 || dt_raw == LSI4_GPU_DTYPE_F16);
 
     uint idx = gl_WorkGroupID.x * LSI4_VK_SPEC_LOCAL_SIZE_X + gl_LocalInvocationID.x;
     uint rm0 = is_f32_out ? idx : (idx * 2u);
-    if (rm0 >= pc.out_dim) {
+    if (rm0 >= push_consts.out_dim) {
         return;
     }
-    bool has_rm1 = (!is_f32_out) && (rm0 + 1u < pc.out_dim);
+    bool has_rm1 = (!is_f32_out) && (rm0 + 1u < push_consts.out_dim);
 
     StickyAccI32 acc0_32 = sticky_acc_i32_zero();
     StickyAccI32 acc1_32 = sticky_acc_i32_zero();
@@ -86,12 +86,12 @@ void main() {
     uint nf0 = 0u;
     uint nf1 = 0u;
 
-    uint r_tok_base = tok * pc.top_k;
+    uint r_tok_base = tok * push_consts.top_k;
     uint prev_eid = 0u;
     uint prev_slot = 0u;
     bool has_prev = false;
 
-    for (uint step = 0u; step < pc.top_k; ++step) {
+    for (uint step = 0u; step < push_consts.top_k; ++step) {
         uint best_slot = 0xFFFFFFFFu;
         uint best_eid = 0xFFFFFFFFu;
         uint best_ew_b = 0u;
@@ -99,8 +99,8 @@ void main() {
         if (torch_stage_rne) {
             uint r_idx_s = r_tok_base + step;
             int eid_s = expert_ids_buf.data[r_idx_s];
-            uint ew_s = (pc.has_weights != 0u) ? expert_weights_buf.data[r_idx_s] : 0x3F800000u;
-            if (eid_s < 0 || uint(eid_s) >= pc.num_experts || (ew_s & 0x7FFFFFFFu) == 0u) {
+            uint ew_s = (push_consts.has_weights != 0u) ? expert_weights_buf.data[r_idx_s] : 0x3F800000u;
+            if (eid_s < 0 || uint(eid_s) >= push_consts.num_experts || (ew_s & 0x7FFFFFFFu) == 0u) {
                 continue;
             }
             best_slot = step;
@@ -109,11 +109,11 @@ void main() {
         } else {
             // Deterministic ascending (expert_id, slot) order (smallest-expert-index tie-breaking,
             // pure 32-bit lexicographical comparison -> 0 Int64 required on Profile_Core13).
-            for (uint slot = 0u; slot < pc.top_k; ++slot) {
+            for (uint slot = 0u; slot < push_consts.top_k; ++slot) {
                 uint r_idx = r_tok_base + slot;
                 int eid_i = expert_ids_buf.data[r_idx];
-                uint ew_b = (pc.has_weights != 0u) ? expert_weights_buf.data[r_idx] : 0x3F800000u;
-                if (eid_i < 0 || uint(eid_i) >= pc.num_experts || (ew_b & 0x7FFFFFFFu) == 0u) {
+                uint ew_b = (push_consts.has_weights != 0u) ? expert_weights_buf.data[r_idx] : 0x3F800000u;
+                if (eid_i < 0 || uint(eid_i) >= push_consts.num_experts || (ew_b & 0x7FFFFFFFu) == 0u) {
                     continue;
                 }
                 uint ue = uint(eid_i);
@@ -150,7 +150,7 @@ void main() {
         uint c_cnt = has_rm1 ? 2u : 1u;
         for (uint c = 0u; c < c_cnt; ++c) {
             uint rm = rm0 + c;
-            uint p_off = (r_idx * pc.out_dim + rm) * 4u;
+            uint p_off = (r_idx * push_consts.out_dim + rm) * 4u;
             StickySplitKPartI64 pt = StickySplitKPartI64(
                 route_sticky_buf.data[p_off + 0u],
                 route_sticky_buf.data[p_off + 1u],
@@ -254,7 +254,7 @@ void main() {
         enc0 = encode_sticky_i64_or_nonfin_to_dtype_int(acc0_64, nf0, dt_raw);
     }
 
-    uint out_base = tok * pc.out_dim + rm0;
+    uint out_base = tok * push_consts.out_dim + rm0;
     if (is_f32_out) {
         y_out_buf.data[out_base] = enc0;
         return;

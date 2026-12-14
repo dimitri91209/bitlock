@@ -548,9 +548,9 @@ class Lsi4VllmLinearMethod(_VllmLinearMethodBase):
             x_exec = x_2d
             y_exec = y_2d
 
-        fb_key = (device_id, planes_cuda, int(planes.data_ptr()), int(planes.numel()), bias_ptr)
+        fallback_key = (device_id, planes_cuda, int(planes.data_ptr()), int(planes.numel()), bias_ptr)
         if (
-            getattr(layer, "_lsi4_fallback_aux_key", None) != fb_key
+            getattr(layer, "_lsi4_fallback_aux_key", None) != fallback_key
             or getattr(layer, "_lsi4_fallback_lib", None) is None
             or getattr(layer, "_lsi4_fallback_ctx", None) is None
         ):
@@ -574,7 +574,7 @@ class Lsi4VllmLinearMethod(_VllmLinearMethodBase):
             layer._lsi4_fallback_ctx = ctx
             layer._lsi4_cached_aux = aux
             layer._lsi4_cached_aux_refs = keep_refs
-            layer._lsi4_fallback_aux_key = fb_key
+            layer._lsi4_fallback_aux_key = fallback_key
 
         linear_desc_exec(
             ctx=layer._lsi4_fallback_ctx,

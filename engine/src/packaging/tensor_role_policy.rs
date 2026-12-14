@@ -10,7 +10,7 @@
 //! 2. Standalone non-linear raw parameter predicate (`is_standalone_non_linear_param_name`) keeping
 //!    learned positional/query tokens, class embeddings, logit scales, and unsplit `in_proj_weight`
 //!    parameters in their native `.safetensors` dtype, plus `2D` per-expert Mixture-of-Experts
-//!    projection detection (`is_2d_moe_expert_tensor_name`, `resolve_tcas_v3_encode_role`).
+//!    projection detection (`is_2d_moe_expert_tensor_name`, `resolve_bitlock_v3_encode_role`).
 //! 3. Tensor-role router (`classify_tensor_role`), `.safetensors` quantization eligibility gate
 //!    (`can_quantize_safetensors_tensor`), nested HuggingFace `tie_word_embeddings` resolver
 //!    (`detect_tie_word_embeddings`), and expert-aligned multi-chunk row rounder (`align_chunk_rows_for_role`).
@@ -141,7 +141,7 @@ pub fn is_standalone_non_linear_param_name(name: &str) -> bool {
 /// by `moe_executor` while preserving router gates (`MoeRouterGate`), `1D` vectors, and dense
 /// `shared_expert` linear projections.
 ///
-/// Used by: `resolve_tcas_v3_encode_role`, `safetensors_io`, `lsi4_container`, and unit tests.
+/// Used by: `resolve_bitlock_v3_encode_role`, `safetensors_io`, `lsi4_container`, and unit tests.
 /// Calls: `is_companion_tensor_name`, `is_standalone_non_linear_param_name`, `strip_weight_suffix`.
 #[inline]
 pub fn is_2d_moe_expert_tensor_name(name: &str) -> bool {
@@ -175,19 +175,19 @@ pub fn is_2d_moe_expert_tensor_name(name: &str) -> bool {
         || base.contains("block_sparse_moe")
 }
 
-/// Resolve the internal `TcasV3EncodeSpec::role` passed to `encode_tcas_v3`.
+/// Resolve the internal `BitLockV3EncodeSpec::role` passed to `encode_bitlock_v3`.
 ///
 /// Exactness: Routes `2D` per-expert `BF16` Mixture-of-Experts weights (`LinearWeight2D` matching
 /// `is_2d_moe_expert_tensor_name`) as `TensorRole::MoeExpert3D` (`num_experts = 1`) during tile
-/// selection so `swizzled_matrix_tiles` selects clean-room `U-D2P-BF16(4)` (`subfmt 32`) on `BF16`
+/// selection so `swizzled_matrix_tiles` selects clean-room two-plane 4-bit `BF16` (`subfmt 32`) on `BF16`
 /// `2D`/`3D` experts while preserving `LinearWeight2D` `companion_preswizzle_cap` on quantized
 /// `I8`/`NVFP4`/`U4`/`I4` `2D` experts.
 ///
-/// Used by: `encode_for_safetensors_planes_ex` in `safetensors_io` and `encode_tcas_v3_chunk_spec`
+/// Used by: `encode_for_safetensors_planes_ex` in `safetensors_io` and `encode_bitlock_v3_chunk_spec`
 /// in `lsi4_container`.
 /// Calls: `is_2d_moe_expert_tensor_name`.
 #[inline]
-pub fn resolve_tcas_v3_encode_role(
+pub fn resolve_bitlock_v3_encode_role(
     tensor_name: &str,
     role: TensorRole,
     dcode: DtypeCode,
@@ -850,11 +850,11 @@ mod tests {
                 "expected 2D MoE expert match for {exp_w}"
             );
             assert_eq!(
-                resolve_tcas_v3_encode_role(exp_w, TensorRole::LinearWeight2D, DtypeCode::BF16),
+                resolve_bitlock_v3_encode_role(exp_w, TensorRole::LinearWeight2D, DtypeCode::BF16),
                 TensorRole::MoeExpert3D
             );
             assert_eq!(
-                resolve_tcas_v3_encode_role(exp_w, TensorRole::LinearWeight2D, DtypeCode::I8),
+                resolve_bitlock_v3_encode_role(exp_w, TensorRole::LinearWeight2D, DtypeCode::I8),
                 TensorRole::LinearWeight2D
             );
         }
@@ -877,7 +877,7 @@ mod tests {
                 "expected non-expert rejection for {non_exp}"
             );
             assert_eq!(
-                resolve_tcas_v3_encode_role(non_exp, TensorRole::LinearWeight2D, DtypeCode::BF16),
+                resolve_bitlock_v3_encode_role(non_exp, TensorRole::LinearWeight2D, DtypeCode::BF16),
                 TensorRole::LinearWeight2D
             );
         }

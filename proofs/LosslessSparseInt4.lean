@@ -11,7 +11,7 @@ Copyright (c) 2026 BitLock Maintainers & Contributors
   RDNA 4 runtime submodules, `VulkanPortableRuntime`,
   `IntegerMantissaReductionAndZeroTies`, `UniversalBf16DisjointTwoPlaneFormat`,
   zero-import standalone `UniversalVulkanRuntimeComplexity`, and
-  `D2pPrefillAndMoeCoopMat`, plus `AxiomAudit`).
+  `Bf16TwoPlanePrefillAndMoeCoopMat`, plus `AxiomAudit`).
 
   Used by:
     - `lake build` default library target `LosslessSparseInt4`
@@ -30,7 +30,7 @@ Copyright (c) 2026 BitLock Maintainers & Contributors
     - `LosslessSparseInt4.IntegerMantissaReductionAndZeroTies`
     - `LosslessSparseInt4.UniversalBf16DisjointTwoPlaneFormat`
     - `LosslessSparseInt4.UniversalVulkanRuntimeComplexity`
-    - `LosslessSparseInt4.D2pPrefillAndMoeCoopMat`
+    - `LosslessSparseInt4.Bf16TwoPlanePrefillAndMoeCoopMat`
     - `LosslessSparseInt4.AxiomAudit`
 -/
 
@@ -46,5 +46,5 @@ import LosslessSparseInt4.VulkanPortableRuntime
 import LosslessSparseInt4.IntegerMantissaReductionAndZeroTies
 import LosslessSparseInt4.UniversalBf16DisjointTwoPlaneFormat
 import LosslessSparseInt4.UniversalVulkanRuntimeComplexity
-import LosslessSparseInt4.D2pPrefillAndMoeCoopMat
+import LosslessSparseInt4.Bf16TwoPlanePrefillAndMoeCoopMat
 import LosslessSparseInt4.AxiomAudit

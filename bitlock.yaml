@@ -36,7 +36,7 @@ threads: "auto"
 #   compact : Recommended lossless mode (command-line `--accuracy-mode compact`, alias `bh7`;
 #             raw CLI without `--config` or `--accuracy-mode` defaults to `strict`). Uses lossless
 #             multi-slice `32`-bit integer Matrix-Core tiles on speed-winning `2D`/`3D` projections
-#             (`U-D2P-BF16(4)` `subfmt 32` for `BF16`), Two-Plane Exact-Funnel (`Plane-A` +
+#             (`BF16 two-plane` `subfmt 32` for `BF16`), Two-Plane Exact-Funnel (`Plane-A` +
 #             `RowEnvelope` + `Plane-B`) on language-model vocabulary output heads, negative-zero
 #             `-0.0 -> +0.0` canonicalization, and canonical `NaN` payloads, leaving any
 #             speed-losing or disabled tensors in their native dtype.

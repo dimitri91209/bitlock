@@ -7,34 +7,34 @@
 #extension GL_KHR_shader_subgroup_ballot     : require
 #extension GL_EXT_control_flow_attributes    : require
 
-// gpu_vulkan/funnel/funnel_d2p_pass2a_max_lb.comp — U-D2P-BF16(4) ExactFunnel Pass-2A
+// gpu_vulkan/funnel/funnel_bf16_two_plane_pass2a_max_lb.comp — BF16 two-plane (subfmt 32) ExactFunnel Pass-2A
 // Pure-Integer Per-Token Maximum Lower-Bound Threshold (0 OpTypeFloat, 0 OpUDiv, 0 B LDS).
 //
 // What this shader computes:
 //   1. Processes token tok = gl_GlobalInvocationID.y across a 1D grid-stride loop over
-//      row < pc.M, hoisting d2p_decode_pos_f32_to_sticky_i64(x_norm_b_buf[tok]) ONCE outside
+//      row < push_consts.M, hoisting bf16_two_plane_decode_pos_f32_to_sticky_i64(x_norm_b_buf[tok]) ONCE outside
 //      the row loop.
 //   2. Whenever !rec.has_dirty and both error bounds are finite, computes the directed
-//      downward lower bound lb_st = d2p_sub_down_sticky_i64(rec.st, err_prod), converts via
+//      downward lower bound lb_st = bf16_two_plane_sub_down_sticky_i64(rec.st, err_prod), converts via
 //      single-step BF16 RNE to total-order uint32 key lb_ord, and updates local_max_lb.
 //   3. Reduces local_max_lb via native subgroupMax (subgroup-size-agnostic across SG in
 //      {8, 16, 32, 64, 128}) and writes atomicMax(max_lb_ord_buf[tok], sg_max) from lane 0.
 //
 // Why its math is exact:
-//   Certified in UniversalVulkanRuntimeComplexity.lean (d2pFunnelRowLbOrdDirty,
-//   d2pFunnelMaxLbOrdDirty, standalone_l2_cauchy_schwarz_exact_funnel_zero_false_neg_and_pruning_exact).
+//   Certified in UniversalVulkanRuntimeComplexity.lean (bf16TwoPlaneFunnelRowLbOrdDirty,
+//   bf16TwoPlaneFunnelMaxLbOrdDirty, standalone_l2_cauchy_schwarz_exact_funnel_zero_false_neg_and_pruning_exact).
 //
 // Used by:
-//   - U-D2P-BF16(4) ExactFunnel Pass-2A (precedes Pass-2B via COMPUTE -> COMPUTE barrier).
+//   - BF16 two-plane (subfmt 32) ExactFunnel Pass-2A (precedes Pass-2B via COMPUTE -> COMPUTE barrier).
 //
 // Calls:
-//   - Pure-integer 32-bit / uvec2 helpers in gpu_vulkan/common/d2p_bf16_common.glsl.
+//   - Pure-integer 32-bit / uvec2 helpers in gpu_vulkan/common/bf16_two_plane_common.glsl.
 
 #undef LSI4_VK_USE_INT64
 #define LSI4_VK_USE_INT64 0
 #undef LSI4_VK_USE_INT_DOT
 #define LSI4_VK_USE_INT_DOT 0
-#include "d2p_bf16_common.glsl"
+#include "bf16_two_plane_common.glsl"
 
 LSI4_VK_DECLARE_LOCAL_SIZE_1D()
 
@@ -59,36 +59,36 @@ layout(push_constant) uniform PushConsts {
     uint n_tokens;
     uint _pad0;
     uint _pad1;
-} pc;
+} push_consts;
 
 void main() {
     uint tok = gl_GlobalInvocationID.y;
-    if (tok >= pc.n_tokens || pc.M == 0u) {
+    if (tok >= push_consts.n_tokens || push_consts.M == 0u) {
         return;
     }
 
     uint xn = subgroupBroadcastFirst(x_norm_b_buf.data[tok]);
-    if (d2p_pos_f32_bits_is_nonfin(xn)) {
+    if (bf16_two_plane_pos_f32_bits_is_nonfin(xn)) {
         return;
     }
 
     // Hoist token norm decode outside the row grid-stride loop.
-    StickyAccI64 xn_st = d2p_decode_pos_f32_to_sticky_i64(xn);
+    StickyAccI64 xn_st = bf16_two_plane_decode_pos_f32_to_sticky_i64(xn);
     uint local_max_lb = 0u;
     uint stride_x = gl_NumWorkGroups.x * LSI4_VK_SPEC_LOCAL_SIZE_X;
 
     [[dont_unroll]]
-    for (uint row = gl_GlobalInvocationID.x; row < pc.M; row += stride_x) {
+    for (uint row = gl_GlobalInvocationID.x; row < push_consts.M; row += stride_x) {
         uint re = row_err_u_buf.data[row];
-        if (!d2p_pos_f32_bits_is_nonfin(re)) {
-            uvec4 raw_rec = draft_dirty_buf.data[tok * pc.M + row];
+        if (!bf16_two_plane_pos_f32_bits_is_nonfin(re)) {
+            uvec4 raw_rec = draft_dirty_buf.data[tok * push_consts.M + row];
             if ((raw_rec.w & 1u) == 0u) {
-                StickyAccI64 err_prod = d2p_mul_ceil_sticky_i64(
-                    d2p_decode_pos_f32_to_sticky_i64(re),
+                StickyAccI64 err_prod = bf16_two_plane_mul_ceil_sticky_i64(
+                    bf16_two_plane_decode_pos_f32_to_sticky_i64(re),
                     xn_st
                 );
-                StickyAccI64 lb_st = d2p_sub_down_sticky_i64(d2p_unpack_dirty_record_16b(raw_rec).st, err_prod);
-                uint lb_ord = d2p_bf16_to_ordered_u32(d2p_sticky_i64_to_bf16_rne_core13(lb_st));
+                StickyAccI64 lb_st = bf16_two_plane_sub_down_sticky_i64(bf16_two_plane_unpack_dirty_record_16b(raw_rec).st, err_prod);
+                uint lb_ord = bf16_two_plane_bf16_to_ordered_u32(bf16_two_plane_sticky_i64_to_bf16_rne_core13(lb_st));
                 local_max_lb = max(local_max_lb, lb_ord);
             }
         }

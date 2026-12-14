@@ -19,7 +19,7 @@
 //! Calls: `crate::common::{binary_io, checksum, disable_flags, dtypes, gpu_abi_layout, safetensors_header}`,
 //! `crate::codec::descriptor_types`, and `crate::packaging::{memory_budget, safetensors_io, lsi4_container}`.
 
-use crate::codec::descriptor_types::TopsTierStats;
+use crate::codec::descriptor_types::QuantTierStats;
 use crate::common::binary_io::{
     ensure_rlimit_nofile_4096, fadvise_dontneed_range, hex_encode, pad8, read_proc_self_rss_kib,
 };
@@ -31,8 +31,8 @@ use crate::common::dtypes::{
 };
 use crate::common::gpu_abi_layout::{
     AccuracyMode, BasisFlags, RuntimeIntPrecisionTier, TensorRole, TensorRuntimeDesc,
-    CODEC_TCAS_V3, DESC_FLAG_HAS_QZEROS, DESC_FLAG_HAS_SCALE, DESC_FLAG_IS_MULTI_CHUNK_PLANES,
-    DESC_FLAG_STRICT, DESC_FLAG_TIED_EMBED_LM_HEAD, DESC_FLAG_USE_24_XLO, PLANE_FLAG_CSR_PATCH,
+    CODEC_BITLOCK_V3, DESC_FLAG_HAS_QZEROS, DESC_FLAG_HAS_SCALE, DESC_FLAG_IS_MULTI_CHUNK_PLANES,
+    DESC_FLAG_STRICT, DESC_FLAG_TIED_EMBED_LM_HEAD, DESC_FLAG_USE_24BIT_ACT_LOW, PLANE_FLAG_CSR_PATCH,
     PLANE_FLAG_GIDX_CANON_SORTED, PLANE_FLAG_PLANE_B, PLANE_FLAG_SIDEBAND,
 };
 use crate::common::safetensors_header::{
@@ -40,14 +40,14 @@ use crate::common::safetensors_header::{
 };
 use crate::packaging::lsi4_container::{
     count_outcome_mismatches, dequantize_lsi4_streaming_inner, inspect_lsi4_streaming,
-    observe_tcas_payload_tiers, quantize_safetensors_streaming_v3_inner,
+    observe_payload_quant_tiers, quantize_safetensors_streaming_v3_inner,
     verify_lsi4_against_safetensors_inner, ChunkHeader, Lsi4V3StreamOpts, RunningInspector,
     CODEC_PASSTHROUGH, LSI4_MAGIC, LSI4_V3_MAGIC, MULTI_CHUNK_MAGIC,
 };
 use crate::packaging::memory_budget::MemBudget;
 use crate::packaging::safetensors_io::{
     canonical_activation_dtype_name, companion_binding_json,
-    compute_checkpoint_downstream_alphas, decode_tcas_v3_chunk_adapter,
+    compute_checkpoint_downstream_alphas, decode_bitlock_v3_chunk_adapter,
     dequantize_safetensors_shard, detect_all_companions, detect_checkpoint_activation_dtype,
     detect_pack_layout, encode_for_safetensors_planes_ex, read_normalized_rows,
     resolve_companion_scalars, safetensors_tensor_byte_len, shift_file_payload_in_place,
@@ -216,7 +216,7 @@ pub struct QuantizeModelSummary {
     pub vram_plane_a_bytes: u64,
     pub host_plane_b_bytes: u64,
     pub cpu_cold_moe_bytes: u64,
-    pub tops_tiers: TopsTierStats,
+    pub quant_tiers: QuantTierStats,
     pub rlimit_nofile: u64,
     pub elapsed_sec: f64,
     pub peak_rss_kib: u64,
@@ -248,7 +248,7 @@ struct ShardQuantOutput {
     vram_plane_a_bytes: u64,
     host_plane_b_bytes: u64,
     cpu_cold_moe_bytes: u64,
-    tops_tiers: TopsTierStats,
+    quant_tiers: QuantTierStats,
     new_tensor_total_bytes: u64,
 }
 
@@ -312,7 +312,7 @@ fn compute_dir_model_hashes(
 }
 
 /// Populate a `64`-byte `TensorRuntimeDesc` for `<prefix>.lsi4_desc`, folding cross-shard scalar
-/// companions (`tensor_scale_s2`, `input_scale_f32`) and multi-chunk / tied-embedding flags.
+/// companions (`tensor_scale_secondary`, `input_scale_f32`) and multi-chunk / tied-embedding flags.
 ///
 /// Used by: `quantize_shard_to_safetensors`.
 /// Calls: `TensorRuntimeDesc::default`, `resolve_companion_scalars`.
@@ -367,7 +367,7 @@ fn build_tensor_runtime_desc(
         flags |= DESC_FLAG_TIED_EMBED_LM_HEAD;
     }
     if RuntimeIntPrecisionTier::select(dtype_code, activation_dtype).uses_bfp24() {
-        flags |= DESC_FLAG_USE_24_XLO;
+        flags |= DESC_FLAG_USE_24BIT_ACT_LOW;
     }
     desc.flags = flags;
     desc.tier_mask = tier_mask;
@@ -379,15 +379,15 @@ fn build_tensor_runtime_desc(
     desc.planes_byte_len = planes_byte_len;
     desc.downstream_alpha_f32 = downstream_alpha;
 
-    let (s2, ins) = resolve_companion_scalars(
+    let (scale_secondary, input_scale) = resolve_companion_scalars(
         shard_path,
         data_base,
         global_tensors,
         global_tensor_shards,
         comp,
     );
-    desc.tensor_scale_s2 = s2;
-    desc.input_scale_f32 = ins;
+    desc.tensor_scale_secondary = scale_secondary;
+    desc.input_scale_f32 = input_scale;
     desc
 }
 
@@ -647,7 +647,7 @@ fn quantize_shard_to_safetensors(
     let mut passthrough_names = Vec::new();
     let mut companion_bindings = BTreeMap::new();
     let mut tensor_descs_json = Vec::new();
-    let mut tops_tiers = TopsTierStats::default();
+    let mut quant_tiers = QuantTierStats::default();
     let mut vram_plane_a_bytes = 0u64;
     let mut host_plane_b_bytes = 0u64;
     let mut cpu_cold_moe_bytes = 0u64;
@@ -722,7 +722,7 @@ fn quantize_shard_to_safetensors(
         tied_embed: bool,
         comp_flags: u16,
         allow_h64: bool,
-        tensor_scale_s2: f32,
+        tensor_scale_secondary: f32,
         input_scale_f32: f32,
         tensor_downstream_alpha: f32,
         allow_comp_preswizzle: bool,
@@ -745,7 +745,7 @@ fn quantize_shard_to_safetensors(
         tensor_downstream_alpha: f32,
         accepted: bool,
         planes_bytes: Vec<u8>,
-        tops: TopsTierStats,
+        quant_tiers: QuantTierStats,
         tier_mask: u8,
         basis_flags: u8,
         chunk_desc: TensorRuntimeDesc,
@@ -912,7 +912,7 @@ fn quantize_shard_to_safetensors(
                                 })
                     });
                     let b_allow_h64 = !b_k_var && !b_nvfp4 && !b_i4;
-                    let (b_scale_s2, b_in_scale) = resolve_companion_scalars(
+                    let (b_scale_secondary, b_input_scale) = resolve_companion_scalars(
                         &shard.in_path,
                         data_base,
                         global_tensors,
@@ -987,8 +987,8 @@ fn quantize_shard_to_safetensors(
                         tied_embed: b_tied_embed,
                         comp_flags: b_comp_flags,
                         allow_h64: b_allow_h64,
-                        tensor_scale_s2: b_scale_s2,
-                        input_scale_f32: b_in_scale,
+                        tensor_scale_secondary: b_scale_secondary,
+                        input_scale_f32: b_input_scale,
                         tensor_downstream_alpha: b_alpha,
                         allow_comp_preswizzle: b_allow_preswizzle,
                         did_gidx_canon_perm: b_did_gidx,
@@ -998,7 +998,7 @@ fn quantize_shard_to_safetensors(
 
                 let encoded_batch: Vec<SingleChunkEncodeDone> = tasks
                     .into_par_iter()
-                    .map(|task| {
+                    .map(|task| crate::common::size_parser::with_outer_tensor_parallel_guard(|| {
                         let t_ref = &tensors[task.orig_idx];
                         let (mut planes_bytes, st, c_tmask, c_basis, chunk_desc, is_pt) =
                             encode_for_safetensors_planes_ex(
@@ -1015,7 +1015,7 @@ fn quantize_shard_to_safetensors(
                                 task.comp_flags,
                                 task.allow_h64,
                                 task.tied_embed,
-                                task.tensor_scale_s2,
+                                task.tensor_scale_secondary,
                                 1.0,
                                 task.input_scale_f32,
                                 task.tensor_downstream_alpha,
@@ -1047,7 +1047,7 @@ fn quantize_shard_to_safetensors(
                                 task.raw_buf.len() / dcode.elem_byte_width().max(1)
                             };
                             let mut dec = Vec::new();
-                            decode_tcas_v3_chunk_adapter(
+                            decode_bitlock_v3_chunk_adapter(
                                 task.dtype_code,
                                 ne,
                                 task.raw_buf.len(),
@@ -1074,7 +1074,7 @@ fn quantize_shard_to_safetensors(
                             tensor_downstream_alpha: task.tensor_downstream_alpha,
                             accepted,
                             planes_bytes: if accepted { planes_bytes } else { Vec::new() },
-                            tops: st,
+                            quant_tiers: st,
                             tier_mask: c_tmask,
                             basis_flags: c_basis,
                             chunk_desc,
@@ -1082,7 +1082,7 @@ fn quantize_shard_to_safetensors(
                             tensor_pb: pb_meas,
                             decoded_canon,
                         })
-                    })
+                    }))
                     .collect::<Result<Vec<_>, String>>()?;
 
                 for done in encoded_batch {
@@ -1215,7 +1215,7 @@ fn quantize_shard_to_safetensors(
                     if let Some(c) = comp {
                         companion_bindings.insert(done.prefix, companion_binding_json(c, done.layout));
                     }
-                    tops_tiers.merge(&done.tops);
+                    quant_tiers.merge(&done.quant_tiers);
                     if done.role == TensorRole::MoeExpert3D {
                         cpu_cold_moe_bytes += total_planes_len as u64;
                         host_plane_b_bytes += total_planes_len as u64;
@@ -1340,7 +1340,7 @@ fn quantize_shard_to_safetensors(
         let mut extra_desc_flags = 0u16;
         let mut extra_sign_seed_u64 = 0u64;
         let mut recon_already_hashed = false;
-        let mut tensor_tops = TopsTierStats::default();
+        let mut tensor_quant_tiers = QuantTierStats::default();
         let mut tensor_pa = 0u64;
         let mut tensor_pb = 0u64;
         let mut all_chunks_passthrough = true;
@@ -1362,7 +1362,7 @@ fn quantize_shard_to_safetensors(
                     })
         });
         let allow_h64 = !k_varying_companion && !is_nvfp4 && !is_packed_int4;
-        let (tensor_scale_s2, input_scale_f32) = resolve_companion_scalars(
+        let (tensor_scale_secondary, input_scale_f32) = resolve_companion_scalars(
             &shard.in_path,
             data_base,
             global_tensors,
@@ -1433,7 +1433,7 @@ fn quantize_shard_to_safetensors(
                     comp_flags,
                     allow_h64,
                     tied_embed,
-                    tensor_scale_s2,
+                    tensor_scale_secondary,
                     1.0,
                     input_scale_f32,
                     tensor_downstream_alpha,
@@ -1450,7 +1450,7 @@ fn quantize_shard_to_safetensors(
             extra_accuracy_mode = chunk_desc.accuracy_mode;
             extra_desc_flags = chunk_desc.flags;
             extra_sign_seed_u64 = chunk_desc.sign_seed_u64;
-            tensor_tops = st;
+            tensor_quant_tiers = st;
             let (pa_meas, pb_meas) = v3_payload_plane_a_and_b_bytes(&planes_bytes)
                 .unwrap_or((planes_bytes.len() as u64, 0));
             tensor_pa = pa_meas;
@@ -1541,7 +1541,7 @@ fn quantize_shard_to_safetensors(
                 } else {
                     raw_buf.len() / dcode.elem_byte_width().max(1)
                 };
-                decode_tcas_v3_chunk_adapter(
+                decode_bitlock_v3_chunk_adapter(
                     dtype_code,
                     ne,
                     raw_buf.len(),
@@ -1621,7 +1621,7 @@ fn quantize_shard_to_safetensors(
                         comp_flags,
                         allow_h64,
                         tied_embed,
-                        tensor_scale_s2,
+                        tensor_scale_secondary,
                         1.0,
                         input_scale_f32,
                         tensor_downstream_alpha,
@@ -1637,7 +1637,7 @@ fn quantize_shard_to_safetensors(
                     } else {
                         raw_buf.len() / dcode.elem_byte_width().max(1)
                     };
-                    decode_tcas_v3_chunk_adapter(
+                    decode_bitlock_v3_chunk_adapter(
                         dtype_code,
                         ne,
                         raw_buf.len(),
@@ -1669,7 +1669,7 @@ fn quantize_shard_to_safetensors(
                 }
                 extra_accuracy_mode = chunk_desc.accuracy_mode;
                 extra_desc_flags |= chunk_desc.flags;
-                tensor_tops.merge(&st);
+                tensor_quant_tiers.merge(&st);
                 let (pa_meas, pb_meas) = v3_payload_plane_a_and_b_bytes(&planes_bytes)
                     .unwrap_or((planes_bytes.len() as u64, 0));
                 tensor_pa += pa_meas;
@@ -1826,7 +1826,7 @@ fn quantize_shard_to_safetensors(
         if let Some(c) = comp {
             companion_bindings.insert(prefix, companion_binding_json(c, layout));
         }
-        tops_tiers.merge(&tensor_tops);
+        quant_tiers.merge(&tensor_quant_tiers);
         if role == TensorRole::MoeExpert3D {
             cpu_cold_moe_bytes += total_planes_len as u64;
             host_plane_b_bytes += total_planes_len as u64;
@@ -2052,7 +2052,7 @@ fn quantize_shard_to_safetensors(
             converted_prefixes.clear();
             tensor_descs_json.clear();
             companion_bindings.clear();
-            tops_tiers = TopsTierStats::default();
+            quant_tiers = QuantTierStats::default();
             vram_plane_a_bytes = 0;
             host_plane_b_bytes = 0;
             cpu_cold_moe_bytes = 0;
@@ -2105,7 +2105,7 @@ fn quantize_shard_to_safetensors(
         vram_plane_a_bytes,
         host_plane_b_bytes,
         cpu_cold_moe_bytes,
-        tops_tiers,
+        quant_tiers,
         new_tensor_total_bytes: payload_written,
     })
 }
@@ -2287,7 +2287,7 @@ pub fn quantize_model_streaming_with_options(
 ) -> Result<QuantizeModelSummary, String> {
     if !opts.bitwise_strict && AccuracyMode::from_u8(opts.accuracy_mode).is_none() {
         return Err(format!(
-            "unsupported accuracy_mode {} (only lossless modes 0=strict and 1=bh7/compact are supported)",
+            "unsupported accuracy_mode {} (only lossless modes 0=strict and 1=compact/output_referred are supported)",
             opts.accuracy_mode
         ));
     }
@@ -2362,7 +2362,7 @@ fn quantize_model_streaming_inner(
     let mut modules_to_not_convert_set: HashSet<String> = HashSet::new();
     let mut all_companion_bindings: BTreeMap<String, Value> = BTreeMap::new();
     let mut all_tensor_descs = Vec::new();
-    let mut total_tops = TopsTierStats::default();
+    let mut total_quant_tiers = QuantTierStats::default();
     let mut vram_pa_tot = 0u64;
     let mut host_pb_tot = 0u64;
     let mut cpu_cold_moe_tot = 0u64;
@@ -2436,7 +2436,7 @@ fn quantize_model_streaming_inner(
                 all_companion_bindings.insert(k, v);
             }
             all_tensor_descs.extend(res.tensor_descs_json);
-            total_tops.merge(&res.tops_tiers);
+            total_quant_tiers.merge(&res.quant_tiers);
             vram_pa_tot += res.vram_plane_a_bytes;
             host_pb_tot += res.host_plane_b_bytes;
             cpu_cold_moe_tot += res.cpu_cold_moe_bytes;
@@ -2462,7 +2462,7 @@ fn quantize_model_streaming_inner(
                 sm.output_lsi4 = Some(lsi4_str.to_string());
                 sm.out_lsi4_bytes = Some(qsum.output_lsi4_bytes);
             } else {
-                total_tops.merge(&qsum.tops_tiers);
+                total_quant_tiers.merge(&qsum.quant_tiers);
                 vram_pa_tot += qsum.vram_plane_a_bytes;
                 host_pb_tot += qsum.host_plane_b_bytes;
                 shard_sum_opt = Some(ShardSummary {
@@ -2680,7 +2680,7 @@ fn quantize_model_streaming_inner(
     };
 
     let (hwm_kib, _) = read_proc_self_rss_kib();
-    total_tops.uniform_base_tier = total_tops.compute_effective_uniform_tier();
+    total_quant_tiers.uniform_base_tier = total_quant_tiers.compute_effective_uniform_tier();
 
     Ok(QuantizeModelSummary {
         format: opts.format.as_str().to_string(),
@@ -2714,7 +2714,7 @@ fn quantize_model_streaming_inner(
         vram_plane_a_bytes: vram_pa_tot,
         host_plane_b_bytes: host_pb_tot,
         cpu_cold_moe_bytes: cpu_cold_moe_tot,
-        tops_tiers: total_tops,
+        quant_tiers: total_quant_tiers,
         rlimit_nofile,
         elapsed_sec: t0.elapsed().as_secs_f64(),
         peak_rss_kib: hwm_kib,
@@ -2783,7 +2783,7 @@ fn inspect_safetensors_shard(in_path: &Path) -> Result<Value, String> {
                 chunk_idx: chunks_seen as u32,
                 elem_offset: 0,
                 num_elems: (decoded.len() / elem_w.max(1)) as u32,
-                codec: CODEC_TCAS_V3,
+                codec: CODEC_BITLOCK_V3,
                 mode_flags: if bitwise_strict { 1 } else { 0 },
                 n_slices: 0,
                 dtype_code: desc.native_dtype,
@@ -2846,7 +2846,7 @@ fn inspect_safetensors_shard(in_path: &Path) -> Result<Value, String> {
 ///
 /// Used by: `verify_auto`.
 /// Calls: `SafetensorsShardReader::open`, `read_safetensors_header_from_file`, `read_normalized_rows`,
-/// `validate_v3_payload_disabled_dtypes`, `count_outcome_mismatches`, `observe_tcas_payload_tiers`,
+/// `validate_v3_payload_disabled_dtypes`, `count_outcome_mismatches`, `observe_payload_quant_tiers`,
 /// `fadvise_dontneed_range`, `inspect_safetensors_shard`, `read_proc_self_rss_kib`.
 fn verify_safetensors_shard(
     in_path: &Path,
@@ -2878,7 +2878,7 @@ fn verify_safetensors_shard(
     let mut outcome_mismatches = 0u64;
     let mut verified_bytes = 0u64;
     let mut chunks_seen = 0u64;
-    let mut tops = TopsTierStats::default();
+    let mut quant_tiers = QuantTierStats::default();
 
     let specs_cloned = reader.tensor_specs.clone();
     let bitwise_strict = reader.bitwise_strict;
@@ -2902,7 +2902,7 @@ fn verify_safetensors_shard(
             bm: u64,
             cm: u64,
             decoded_len: u64,
-            chunk_tops: TopsTierStats,
+            chunk_quant_tiers: QuantTierStats,
         }
 
         let batch_ram_cap = budget.batch_ram_cap_bytes();
@@ -2915,7 +2915,7 @@ fn verify_safetensors_shard(
                                     outcome_mismatches: &mut u64,
                                     verified_bytes: &mut u64,
                                     chunks_seen: &mut u64,
-                                    tops: &mut TopsTierStats|
+                                    quant_tiers: &mut QuantTierStats|
          -> Result<(), String> {
             if batch.is_empty() {
                 return Ok(());
@@ -2925,7 +2925,7 @@ fn verify_safetensors_shard(
             let done_vec: Vec<VerifyTensorDone> = drained
                 .into_par_iter()
                 .enumerate()
-                .map(|(local_i, task)| {
+                .map(|(local_i, task)| crate::common::size_parser::with_outer_tensor_parallel_guard(|| {
                     let elem_w = if matches!(
                         task.desc.native_dtype,
                         DTYPE_CODE_NVFP4 | DTYPE_CODE_I4_PACKED | DTYPE_CODE_U4_PACKED
@@ -2938,7 +2938,7 @@ fn verify_safetensors_shard(
                     };
                     let n_elems = task.orig_raw_len / elem_w.max(1);
                     let mut decoded = Vec::new();
-                    decode_tcas_v3_chunk_adapter(
+                    decode_bitlock_v3_chunk_adapter(
                         task.desc.native_dtype,
                         n_elems,
                         task.orig_raw_len,
@@ -2983,27 +2983,27 @@ fn verify_safetensors_shard(
                         chunk_idx: (base_chunk_idx + local_i as u64) as u32,
                         elem_offset: 0,
                         num_elems: (decoded.len() / elem_w.max(1)) as u32,
-                        codec: CODEC_TCAS_V3,
+                        codec: CODEC_BITLOCK_V3,
                         mode_flags: if bitwise_strict { 1 } else { 0 },
                         n_slices: 0,
                         dtype_code: task.desc.native_dtype,
                     };
-                    let mut chunk_tops = TopsTierStats::default();
-                    observe_tcas_payload_tiers(&chdr, &task.pl, &decoded, &mut chunk_tops)?;
+                    let mut chunk_quant_tiers = QuantTierStats::default();
+                    observe_payload_quant_tiers(&chdr, &task.pl, &decoded, &mut chunk_quant_tiers)?;
                     Ok(VerifyTensorDone {
                         bm,
                         cm,
                         decoded_len: decoded.len() as u64,
-                        chunk_tops,
+                        chunk_quant_tiers,
                     })
-                })
+                }))
                 .collect::<Result<Vec<_>, String>>()?;
 
             for done in done_vec {
                 *byte_mismatches += done.bm;
                 *outcome_mismatches += done.cm;
                 *verified_bytes += done.decoded_len;
-                tops.merge(&done.chunk_tops);
+                quant_tiers.merge(&done.chunk_quant_tiers);
                 *chunks_seen += 1;
             }
             Ok(())
@@ -3079,7 +3079,7 @@ fn verify_safetensors_shard(
                                 &mut outcome_mismatches,
                                 &mut verified_bytes,
                                 &mut chunks_seen,
-                                &mut tops,
+                                &mut quant_tiers,
                             )?;
                             pending_bytes = 0;
                         }
@@ -3110,7 +3110,7 @@ fn verify_safetensors_shard(
                                 &mut outcome_mismatches,
                                 &mut verified_bytes,
                                 &mut chunks_seen,
-                                &mut tops,
+                                &mut quant_tiers,
                             )?;
                             pending_bytes = 0;
                         }
@@ -3126,7 +3126,7 @@ fn verify_safetensors_shard(
                     &mut outcome_mismatches,
                     &mut verified_bytes,
                     &mut chunks_seen,
-                    &mut tops,
+                    &mut quant_tiers,
                 )?;
                 pending_bytes = 0;
                 reader.decode_or_stream_tensor(prefix, spec, |row_start, row_count, pl, decoded, desc| {
@@ -3180,14 +3180,14 @@ fn verify_safetensors_shard(
                         chunk_idx: chunks_seen as u32,
                         elem_offset: 0,
                         num_elems: (decoded.len() / elem_w.max(1)) as u32,
-                        codec: CODEC_TCAS_V3,
+                        codec: CODEC_BITLOCK_V3,
                         mode_flags: if bitwise_strict { 1 } else { 0 },
                         n_slices: 0,
                         dtype_code: desc.native_dtype,
                     };
-                    let mut chunk_tops = TopsTierStats::default();
-                    observe_tcas_payload_tiers(&chdr, pl, decoded, &mut chunk_tops)?;
-                    tops.merge(&chunk_tops);
+                    let mut chunk_quant_tiers = QuantTierStats::default();
+                    observe_payload_quant_tiers(&chdr, pl, decoded, &mut chunk_quant_tiers)?;
+                    quant_tiers.merge(&chunk_quant_tiers);
                     chunks_seen += 1;
                     Ok(())
                 })?;
@@ -3199,7 +3199,7 @@ fn verify_safetensors_shard(
             &mut outcome_mismatches,
             &mut verified_bytes,
             &mut chunks_seen,
-            &mut tops,
+            &mut quant_tiers,
         )?;
     } else {
         for (prefix, spec) in &specs_cloned {
@@ -3260,14 +3260,14 @@ fn verify_safetensors_shard(
                     chunk_idx: chunks_seen as u32,
                     elem_offset: 0,
                     num_elems: (decoded.len() / elem_w.max(1)) as u32,
-                    codec: CODEC_TCAS_V3,
+                    codec: CODEC_BITLOCK_V3,
                     mode_flags: if bitwise_strict { 1 } else { 0 },
                     n_slices: 0,
                     dtype_code: desc.native_dtype,
                 };
-                let mut chunk_tops = TopsTierStats::default();
-                observe_tcas_payload_tiers(&chdr, pl, decoded, &mut chunk_tops)?;
-                tops.merge(&chunk_tops);
+                let mut chunk_quant_tiers = QuantTierStats::default();
+                observe_payload_quant_tiers(&chdr, pl, decoded, &mut chunk_quant_tiers)?;
+                quant_tiers.merge(&chunk_quant_tiers);
                 chunks_seen += 1;
                 Ok(())
             })?;
@@ -3363,7 +3363,7 @@ fn verify_safetensors_shard(
         "outcome_mismatches": outcome_mismatches,
         "bit_exact_match": byte_mismatches == 0,
         "outcome_lossless_match": outcome_mismatches == 0,
-        "tops_tiers": tops,
+        "quant_tiers": quant_tiers,
         "elapsed_sec": t0.elapsed().as_secs_f64(),
         "peak_rss_kib": hwm_kib,
         "available_cpus": budget.available_cpus,
@@ -3705,7 +3705,7 @@ mod tests {
                 true,
                 false,
             );
-            assert_eq!(pol.0, AccuracyMode::OutputReferredBH7);
+            assert_eq!(pol.0, AccuracyMode::OutputReferred);
             assert_eq!(pol.1, Some(TransformKind::Wht64Dyadic));
 
             let pol_strict = resolve_tensor_encode_policy(

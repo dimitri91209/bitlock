@@ -6,10 +6,10 @@
 #extension GL_KHR_shader_subgroup_shuffle              : require
 #extension GL_KHR_shader_subgroup_ballot               : require
 #extension GL_EXT_control_flow_attributes              : require
-#ifndef LSI4_VK_D2P_DRAFT_COOP
-#define LSI4_VK_D2P_DRAFT_COOP 0
+#ifndef LSI4_VK_BF16_TWO_PLANE_DRAFT_COOP
+#define LSI4_VK_BF16_TWO_PLANE_DRAFT_COOP 0
 #endif
-#if (LSI4_VK_D2P_DRAFT_COOP == 1)
+#if (LSI4_VK_BF16_TWO_PLANE_DRAFT_COOP == 1)
 #extension GL_KHR_memory_scope_semantics               : require
 #extension GL_KHR_cooperative_matrix                   : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
@@ -21,18 +21,18 @@
 #extension GL_EXT_integer_dot_product                  : require
 #endif
 
-// gpu_vulkan/funnel/funnel_d2p_pass1_draft.comp — U-D2P-BF16(4) ExactFunnel Pass-1
+// gpu_vulkan/funnel/funnel_bf16_two_plane_pass1_draft.comp — BF16 two-plane (subfmt 32) ExactFunnel Pass-1
 // Pure-Integer 2-Pass SINT8 Draft GEMV/GEMM (0 OpTypeFloat, 0 OpUDiv, 0 m_lo3 Reads, 0 Row-CSR Reads).
 //
 // What this shader computes:
-//   1. Reads strictly Plane-A words (off = 0..259: eTop + pa8x4) of each 356-u32 tile, issuing
+//   1. Reads strictly Plane-A words (off = 0..259: eTop + plane_a_u8x4) of each 356-u32 tile, issuing
 //      zero loads to m_lo3 (off = 260..355) and zero loads to Row-CSR.
-//   2. Unpacks 8-bit signed draft weights q in [-126, 126] via d2p_unpack_pa8x4_to_sint8_draft
+//   2. Unpacks 8-bit signed draft weights q in [-126, 126] via bf16_two_plane_unpack_plane_a_x4_to_sint8_draft
 //      and sums q via vk_dot4_ss_i32(q_pk, 0x01010101u, 0), executing the Lean-certified 2-pass
 //      SINT8 dot product against Stage 1 activation slices (aHi, aLoS):
 //      block_draft32 = 256 * d_hi + d_lo + 128 * sum_q at exponent (eTop + eActTop) - 274.
-//   3. Evaluates sparse act_tail_mask64 activation outliers via d2p_uvec2_pop_lsb, merging
-//      q_l * x_sig at exponent (eTop - 133 + x_exp2) through a single d2p_dirty_merge call site.
+//   3. Evaluates sparse act_tail_mask64 activation outliers via bf16_two_plane_uvec2_pop_lsb, merging
+//      q_l * x_sig at exponent (eTop - 133 + x_exp2) through a single bf16_two_plane_dirty_merge call site.
 //   4. Mode 0 (DRAFT_COOP == 0, Tier B/C): coalesced [WG_ROWS x 16] tile-row mapping reusing
 //      unpacked q_pk across tok_cnt <= 3 tokens (s_x_slice[216] ping-pong, 1 barrier/blk64 on
 //      SG >= 16, Pre-Sched VGPRs <= 32).
@@ -42,26 +42,26 @@
 //
 // Why its math is exact:
 //   Certified in UniversalVulkanRuntimeComplexity.lean (unpackPa8x4ToSint8Draft32_spec,
-//   d2p_2pass_sint8_draft_dot_exact, d2pDraftBlock64Bfp16_eq_d2pDraftUnits,
-//   d2p_union_lds_and_vgpr_bounds_exact).
+//   bf16_two_plane_2pass_sint8_draft_dot_exact, bf16TwoPlaneDraftBlock64Bfp16_eq_bf16TwoPlaneDraftUnits,
+//   bf16_two_plane_union_lds_and_vgpr_bounds_exact).
 //
 // Used by:
-//   - U-D2P-BF16(4) ExactFunnel Pass-1 (lm_head / large-vocab BF16 projections).
+//   - BF16 two-plane (subfmt 32) ExactFunnel Pass-1 (lm_head / large-vocab BF16 projections).
 //
 // Calls:
-//   - Pure-integer 32-bit / Lsi4U64 helpers in gpu_vulkan/common/d2p_bf16_common.glsl.
+//   - Pure-integer 32-bit / Lsi4U64 helpers in gpu_vulkan/common/bf16_two_plane_common.glsl.
 
-#include "d2p_bf16_common.glsl"
+#include "bf16_two_plane_common.glsl"
 
 LSI4_VK_DECLARE_LOCAL_SIZE_1D()
 
-#if (LSI4_VK_D2P_DRAFT_COOP == 1)
+#if (LSI4_VK_BF16_TWO_PLANE_DRAFT_COOP == 1)
 layout(constant_id = 0) const uint SPEC_CM_M = 16u;
 layout(constant_id = 1) const uint SPEC_CM_N = 16u;
 layout(constant_id = 2) const uint SPEC_CM_K = 16u;
 #endif
 
-#if (LSI4_VK_D2P_DRAFT_COOP == 1)
+#if (LSI4_VK_BF16_TWO_PLANE_DRAFT_COOP == 1)
 layout(std430, binding = 0) readonly buffer TilesBuf {
     uint data[];
 } tiles_buf;
@@ -88,9 +88,9 @@ layout(push_constant) uniform PushConsts {
     uint K;
     uint n_tokens;
     uint tok_offset;
-} pc;
+} push_consts;
 
-#if (LSI4_VK_D2P_DRAFT_COOP == 1)
+#if (LSI4_VK_BF16_TWO_PLANE_DRAFT_COOP == 1)
 
 // Flat 1D VUID-08986-aligned shared layout (<= 2,880 u32 = 11,520 B <= 12,288 B):
 //   - lds_W: 1-limb q_pk [WG_MROWS * 20u] <= 640 u32 = 2,560 B (words 16..17 hold e_top, sum_q)
@@ -117,7 +117,7 @@ const uint LDS_TOTAL_U32   = LDS_META_A_BASE + LDS_META_A_U32;
 
 shared uint s_lds[LDS_TOTAL_U32];
 
-void d2p_rot_recs(
+void bf16_two_plane_rot_recs(
     inout uvec4 r0, inout uvec4 r1, inout uvec4 r2, inout uvec4 r3,
     inout uvec4 r4, inout uvec4 r5, inout uvec4 r6, inout uvec4 r7,
     uvec4 updated
@@ -133,7 +133,7 @@ void d2p_rot_recs(
     }
 }
 
-void d2p_rot_tops(
+void bf16_two_plane_rot_tops(
     inout int t0, inout int t1, inout int t2, inout int t3,
     inout int t4, inout int t5, inout int t6, inout int t7
 ) {
@@ -148,7 +148,7 @@ void d2p_rot_tops(
 
 void main() {
     uint tok_base = gl_WorkGroupID.y * WG_NCOLS;
-    if (tok_base >= pc.n_tokens || pc.M == 0u) {
+    if (tok_base >= push_consts.n_tokens || push_consts.M == 0u) {
         return;
     }
 
@@ -159,11 +159,11 @@ void main() {
     uint n_sub = sg_id & (WG_NSUB - 1u);
     uint m0 = m_sub * SPEC_CM_M;
     uint n0 = n_sub * SPEC_CM_N;
-    uint num_blk64 = (pc.K + 63u) >> 6u;
+    uint num_blk64 = (push_consts.K + 63u) >> 6u;
     uint c_sg_base = LDS_W_U32 + sg_id * SPEC_CM_M * SPEC_CM_N;
 
     [[dont_unroll]]
-    for (uint row_base = gl_WorkGroupID.x * WG_MROWS; row_base < pc.M; row_base += gl_NumWorkGroups.x * WG_MROWS) {
+    for (uint row_base = gl_WorkGroupID.x * WG_MROWS; row_base < push_consts.M; row_base += gl_NumWorkGroups.x * WG_MROWS) {
         uvec4 rec0 = uvec4(0u), rec1 = uvec4(0u), rec2 = uvec4(0u), rec3 = uvec4(0u);
         uvec4 rec4 = uvec4(0u), rec5 = uvec4(0u), rec6 = uvec4(0u), rec7 = uvec4(0u);
 
@@ -180,14 +180,14 @@ void main() {
                 int sum4_q = 0;
                 uint e_top = 0u;
 
-                if (row < pc.M) {
+                if (row < push_consts.M) {
                     uint r_loc = row & 15u;
                     uint tile_base_w = ((row >> 4u) * num_blk64 + blk64) * 356u;
-                    uint pa8x4 = tiles_buf.data[tile_base_w + 4u + (r_loc << 4u) + cw];
-                    q_pk = d2p_unpack_pa8x4_to_sint8_draft(pa8x4);
+                    uint plane_a_u8x4 = tiles_buf.data[tile_base_w + 4u + (r_loc << 4u) + cw];
+                    q_pk = bf16_two_plane_unpack_plane_a_x4_to_sint8_draft(plane_a_u8x4);
                     sum4_q = vk_dot4_ss_i32(q_pk, 0x01010101u, 0);
                     if (cw == 0u) {
-                        e_top = d2p_unpack_tile_etop(tiles_buf.data[tile_base_w + (r_loc >> 2u)], r_loc);
+                        e_top = bf16_two_plane_unpack_tile_etop(tiles_buf.data[tile_base_w + (r_loc >> 2u)], r_loc);
                     }
                 }
 
@@ -211,8 +211,8 @@ void main() {
                 uint t_wg = idx >> 2u;
                 uint cw4 = idx & 3u;
                 uint tok = tok_base + t_wg;
-                bool valid_tok = (tok < pc.n_tokens);
-                uint slice_v4 = (blk64 * pc.n_tokens + tok) * 9u;
+                bool valid_tok = (tok < push_consts.n_tokens);
+                uint slice_v4 = (blk64 * push_consts.n_tokens + tok) * 9u;
                 uvec4 a_v4 = valid_tok ? x_slice_buf.data[slice_v4 + cw4] : uvec4(0u);
                 uint a_dst = LDS_W_U32 + t_wg * SHM_ROW_U32 + (cw4 << 2u);
                 s_lds[a_dst]      = a_v4.x;
@@ -253,8 +253,8 @@ void main() {
                 uint t_wg = idx >> 2u;
                 uint cw4 = idx & 3u;
                 uint tok = tok_base + t_wg;
-                uint slice_v4 = (blk64 * pc.n_tokens + tok) * 9u;
-                uvec4 a_v4 = (tok < pc.n_tokens)
+                uint slice_v4 = (blk64 * push_consts.n_tokens + tok) * 9u;
+                uvec4 a_v4 = (tok < push_consts.n_tokens)
                     ? x_slice_buf.data[slice_v4 + 4u + cw4]
                     : uvec4(0x80808080u);
                 uint a_dst = LDS_W_U32 + t_wg * SHM_ROW_U32 + (cw4 << 2u);
@@ -303,7 +303,7 @@ void main() {
                 uint row = row_base + r_wg;
                 uint tok = tok_base + t_wg;
 
-                if (row < pc.M && tok < pc.n_tokens) {
+                if (row < push_consts.M && tok < push_consts.n_tokens) {
                     int d_lo = int(s_lds[c_sg_base + cell]);
                     uint w_row_off = r_wg * SHM_ROW_U32;
                     uint e_top = s_lds[w_row_off + 16u];
@@ -319,9 +319,9 @@ void main() {
                     );
 
                     bool have_item = (blk64 != 0u);
-                    D2pDirtyRecord row_rec = have_item
-                        ? d2p_unpack_dirty_record_16b(rec0)
-                        : d2p_dirty_record_from_leaf(item_st, 0u);
+                    Bf16TwoPlaneDirtyRecord row_rec = have_item
+                        ? bf16_two_plane_unpack_dirty_record_16b(rec0)
+                        : bf16_two_plane_dirty_record_from_leaf(item_st, 0u);
 
                     uvec2 mask = uvec2(s_lds[ma_off + 1u], s_lds[ma_off + 2u]);
 
@@ -331,63 +331,63 @@ void main() {
                         if (have_item) {
                             have_item = false;
                         } else {
-                            uint col_l = d2p_uvec2_pop_lsb(mask);
+                            uint col_l = bf16_two_plane_uvec2_pop_lsb(mask);
                             uint g_col = (blk64 << 6u) | col_l;
-                            if (g_col < pc.K) {
-                                uint elem = (pc.tok_offset + tok) * pc.K + g_col;
+                            if (g_col < push_consts.K) {
+                                uint elem = (push_consts.tok_offset + tok) * push_consts.K + g_col;
                                 uint x16 = (x_raw_buf.data[elem >> 1u] >> ((elem & 1u) << 4u)) & 0xFFFFu;
-                                if (!d2p_bf16_is_nonfin(x16)) {
+                                if (!bf16_two_plane_bf16_is_nonfin(x16)) {
                                     int q_l = bitfieldExtract(
                                         int(s_lds[w_row_off + (col_l >> 2u)]),
                                         int((col_l & 3u) << 3u),
                                         8
                                     );
                                     int x_sig, x_exp2;
-                                    d2p_bf16_to_dyadic_pair(x16, x_sig, x_exp2);
+                                    bf16_two_plane_bf16_to_dyadic_pair(x16, x_sig, x_exp2);
                                     item_st = StickyAccI64(lsi4_i64_from_i32(q_l * x_sig), int(e_top) - 133 + x_exp2);
                                     do_merge = true;
                                 }
                             }
                         }
                         if (do_merge) {
-                            row_rec = d2p_dirty_merge(row_rec, d2p_dirty_record_from_leaf(item_st, 0u));
+                            row_rec = bf16_two_plane_dirty_merge(row_rec, bf16_two_plane_dirty_record_from_leaf(item_st, 0u));
                         }
                     }
 
-                    rec0 = d2p_pack_dirty_record_16b(row_rec);
+                    rec0 = bf16_two_plane_pack_dirty_record_16b(row_rec);
                 }
 
-                d2p_rot_recs(rec0, rec1, rec2, rec3, rec4, rec5, rec6, rec7, rec0);
-                d2p_rot_tops(dhi0, dhi1, dhi2, dhi3, dhi4, dhi5, dhi6, dhi7);
+                bf16_two_plane_rot_recs(rec0, rec1, rec2, rec3, rec4, rec5, rec6, rec7, rec0);
+                bf16_two_plane_rot_tops(dhi0, dhi1, dhi2, dhi3, dhi4, dhi5, dhi6, dhi7);
             }
             barrier();
         }
 
         // Epilogue Store: write per-element 16 B Stage2DirtyRecord via cyclic rotation.
-        uvec4 zero_pk = d2p_pack_dirty_record_16b(d2p_dirty_record_from_leaf(sticky_acc_i64_zero(), 0u));
+        uvec4 zero_pk = bf16_two_plane_pack_dirty_record_16b(bf16_two_plane_dirty_record_from_leaf(sticky_acc_i64_zero(), 0u));
         [[dont_unroll]]
         for (uint e = 0u; e < ELEMS_PER_LANE; ++e) {
             uint cell = e * LSI4_VK_SPEC_SUBGROUP_SIZE + sg_inv;
             uint row = row_base + m0 + (cell >> CM_N_SHIFT);
             uint tok = tok_base + n0 + (cell & (SPEC_CM_N - 1u));
-            if (row < pc.M && tok < pc.n_tokens) {
-                draft_dirty_buf.data[tok * pc.M + row] = (pc.K > 0u) ? rec0 : zero_pk;
+            if (row < push_consts.M && tok < push_consts.n_tokens) {
+                draft_dirty_buf.data[tok * push_consts.M + row] = (push_consts.K > 0u) ? rec0 : zero_pk;
             }
-            d2p_rot_recs(rec0, rec1, rec2, rec3, rec4, rec5, rec6, rec7, rec0);
+            bf16_two_plane_rot_recs(rec0, rec1, rec2, rec3, rec4, rec5, rec6, rec7, rec0);
         }
         barrier();
     }
 }
 
-#else // LSI4_VK_D2P_DRAFT_COOP == 0 (Tier B OpSDot & Tier C Core13 SWAR — 0 B LDS, 0 Barriers)
+#else // LSI4_VK_BF16_TWO_PLANE_DRAFT_COOP == 0 (Tier B OpSDot & Tier C Core13 SWAR — 0 B LDS, 0 Barriers)
 
-const uint D2P_DRAFT_WG_ROWS = (LSI4_VK_SPEC_LOCAL_SIZE_X >= 4u) ? (LSI4_VK_SPEC_LOCAL_SIZE_X >> 2u) : 1u;
+const uint BF16_TWO_PLANE_DRAFT_WG_ROWS = (LSI4_VK_SPEC_LOCAL_SIZE_X >= 4u) ? (LSI4_VK_SPEC_LOCAL_SIZE_X >> 2u) : 1u;
 
-uint d2p_load_bf16_halfword(uint elem) {
+uint bf16_two_plane_load_bf16_halfword(uint elem) {
     return (x_raw_buf.data[elem >> 1u] >> ((elem & 1u) << 4u)) & 0xFFFFu;
 }
 
-uvec4 d2p_shuffle_uvec4(uvec4 v, uint mask) {
+uvec4 bf16_two_plane_shuffle_uvec4(uvec4 v, uint mask) {
     return uvec4(
         subgroupShuffleXor(v.x, mask),
         subgroupShuffleXor(v.y, mask),
@@ -396,34 +396,34 @@ uvec4 d2p_shuffle_uvec4(uvec4 v, uint mask) {
     );
 }
 
-Lsi4I64 d2p_shuffle_i64(Lsi4I64 v, uint mask) {
+Lsi4I64 bf16_two_plane_shuffle_i64(Lsi4I64 v, uint mask) {
     uvec2 uv = lsi4_i64_to_uvec2(v);
     return lsi4_i64_from_uvec2(uvec2(subgroupShuffleXor(uv.x, mask), subgroupShuffleXor(uv.y, mask)));
 }
 
 void main() {
     uint lid = gl_LocalInvocationID.x;
-    uint r_wg = lid >> 2u;   // 0..D2P_DRAFT_WG_ROWS-1 (64 rows at LX=256, 32 at LX=128)
+    uint r_wg = lid >> 2u;   // 0..BF16_TWO_PLANE_DRAFT_WG_ROWS-1 (64 rows at LX=256, 32 at LX=128)
     uint q = lid & 3u;       // 0..3 (16 cols per lane)
-    uint num_blk64 = (pc.K + 63u) >> 6u;
-    uint wg_row_stride = gl_NumWorkGroups.x * D2P_DRAFT_WG_ROWS;
+    uint num_blk64 = (push_consts.K + 63u) >> 6u;
+    uint wg_row_stride = gl_NumWorkGroups.x * BF16_TWO_PLANE_DRAFT_WG_ROWS;
 
-    if (pc.n_tokens == 0u || pc.M == 0u) {
+    if (push_consts.n_tokens == 0u || push_consts.M == 0u) {
         return;
     }
 
     [[dont_unroll]]
-    for (uint tok = gl_WorkGroupID.y; tok < pc.n_tokens; tok += gl_NumWorkGroups.y) {
-        uint x_tok_base = (pc.tok_offset + tok) * pc.K;
+    for (uint tok = gl_WorkGroupID.y; tok < push_consts.n_tokens; tok += gl_NumWorkGroups.y) {
+        uint x_tok_base = (push_consts.tok_offset + tok) * push_consts.K;
 
         [[dont_unroll]]
-        for (uint row_base = gl_WorkGroupID.x * D2P_DRAFT_WG_ROWS; row_base < pc.M; row_base += wg_row_stride) {
+        for (uint row_base = gl_WorkGroupID.x * BF16_TWO_PLANE_DRAFT_WG_ROWS; row_base < push_consts.M; row_base += wg_row_stride) {
             uint row = row_base + r_wg;
-            bool row_ok = (row < pc.M);
+            bool row_ok = (row < push_consts.M);
             uint r_loc = row & 15u;
             uint tile_row_base_u4 = (row >> 4u) * num_blk64 * 89u;
 
-            D2pDirtyRecord rec = d2p_dirty_record_from_leaf(sticky_acc_i64_zero(), 0u);
+            Bf16TwoPlaneDirtyRecord rec = bf16_two_plane_dirty_record_from_leaf(sticky_acc_i64_zero(), 0u);
 
             [[dont_unroll]]
             for (uint blk_base = 0u; blk_base < num_blk64; blk_base += 4u) {
@@ -438,7 +438,7 @@ void main() {
                         break;
                     }
 
-                    uint x_base_u4 = (blk64 * pc.n_tokens + tok) * 9u;
+                    uint x_base_u4 = (blk64 * push_consts.n_tokens + tok) * 9u;
                     uvec4 ah_rot = x_slice_buf.data[x_base_u4 + q];
                     uvec4 al_rot = x_slice_buf.data[x_base_u4 + 4u + q];
                     uvec4 x_meta = x_slice_buf.data[x_base_u4 + 8u];
@@ -454,11 +454,11 @@ void main() {
                         // STRICTLY Plane-A (`pa4Words` + `eTop`, 1,040 B/tile, 0 `m_lo3`, 0 `Row-CSR`).
                         uvec4 p_rot = tiles_buf.data[tb_u4 + 1u + (r_loc << 2u) + q];
                         uint e_word = tiles_buf.data[tb_u4][r_loc >> 2u];
-                        e_top = d2p_unpack_tile_etop(e_word, r_loc);
+                        e_top = bf16_two_plane_unpack_tile_etop(e_word, r_loc);
 
                         [[dont_unroll]]
                         for (uint j = 0u; j < 4u; ++j) {
-                            uint q_pk = d2p_unpack_pa8x4_to_sint8_draft(p_rot.x);
+                            uint q_pk = bf16_two_plane_unpack_plane_a_x4_to_sint8_draft(p_rot.x);
                             sum_q = vk_dot4_ss_i32(q_pk, 0x01010101u, sum_q);
                             d_hi  = vk_dot4_ss_i32(q_pk, ah_rot.x, d_hi);
                             d_lo  = vk_dot4_ss_i32(q_pk, al_rot.x, d_lo);
@@ -488,15 +488,15 @@ void main() {
                             uint l16 = uint(findLSB(tail16));
                             tail16 &= (tail16 - 1u);
                             uint g_col = (blk64 << 6u) | (q << 4u) | l16;
-                            if (g_col < pc.K) {
-                                uint x16 = d2p_load_bf16_halfword(x_tok_base + g_col);
+                            if (g_col < push_consts.K) {
+                                uint x16 = bf16_two_plane_load_bf16_halfword(x_tok_base + g_col);
                                 uint x_mag15 = x16 & 0x7FFFu;
                                 uint x_exp8 = x_mag15 >> 7u;
                                 if (x_mag15 != 0u && x_exp8 < 255u) {
                                     if (can_win && x_exp8 >= e_win_lo && x_exp8 <= e_win_hi) {
                                         uint pa_w = tiles_buf.data[tb_u4 + 1u + (r_loc << 2u) + q][l16 >> 2u];
-                                        uint pa8 = (pa_w >> ((l16 & 3u) << 3u)) & 0xFFu;
-                                        int q_l = d2p_decode_pa8_draft_q(pa8);
+                                        uint plane_a_u8 = (pa_w >> ((l16 & 3u) << 3u)) & 0xFFu;
+                                        int q_l = bf16_two_plane_decode_plane_a_draft_q(plane_a_u8);
                                         int x_s = int(0x80u | (x16 & 0x7Fu));
                                         if ((x16 & 0x8000u) != 0u) {
                                             x_s = -x_s;
@@ -514,8 +514,8 @@ void main() {
                         }
                     }
                     if (has_tail) {
-                        tail_win = lsi4_i64_add(tail_win, d2p_shuffle_i64(tail_win, 1u));
-                        tail_win = lsi4_i64_add(tail_win, d2p_shuffle_i64(tail_win, 2u));
+                        tail_win = lsi4_i64_add(tail_win, bf16_two_plane_shuffle_i64(tail_win, 1u));
+                        tail_win = lsi4_i64_add(tail_win, bf16_two_plane_shuffle_i64(tail_win, 2u));
                     }
 
                     if (q == b_idx && row_ok) {
@@ -547,43 +547,43 @@ void main() {
                             uint l16 = uint(findLSB(deep_mask16));
                             deep_mask16 &= (deep_mask16 - 1u);
                             uint g_col = (blk64 << 6u) | (q << 4u) | l16;
-                            if (g_col < pc.K) {
-                                uint x16 = d2p_load_bf16_halfword(x_tok_base + g_col);
-                                if (!d2p_bf16_is_nonfin(x16)) {
+                            if (g_col < push_consts.K) {
+                                uint x16 = bf16_two_plane_load_bf16_halfword(x_tok_base + g_col);
+                                if (!bf16_two_plane_bf16_is_nonfin(x16)) {
                                     uint pa_w = tiles_buf.data[tb_u4 + 1u + (r_loc << 2u) + q][l16 >> 2u];
-                                    uint pa8 = (pa_w >> ((l16 & 3u) << 3u)) & 0xFFu;
-                                    int q_l = d2p_decode_pa8_draft_q(pa8);
+                                    uint plane_a_u8 = (pa_w >> ((l16 & 3u) << 3u)) & 0xFFu;
+                                    int q_l = bf16_two_plane_decode_plane_a_draft_q(plane_a_u8);
                                     int x_sig, x_exp2;
-                                    d2p_bf16_to_dyadic_pair(x16, x_sig, x_exp2);
+                                    bf16_two_plane_bf16_to_dyadic_pair(x16, x_sig, x_exp2);
                                     item_st = StickyAccI64(lsi4_i64_from_i32(q_l * x_sig), int(e_top) - 133 + x_exp2);
                                     do_merge = true;
                                 }
                             }
                         }
                         if (do_merge) {
-                            rec = d2p_dirty_merge(rec, d2p_dirty_record_from_leaf(item_st, 0u));
+                            rec = bf16_two_plane_dirty_merge(rec, bf16_two_plane_dirty_record_from_leaf(item_st, 0u));
                         }
                     }
                 }
             }
 
             // End-of-K 4-lane quad reduction into q == 0 (masks 1 & 2: safe on all SG >= 8, 0 barriers!).
-            uvec4 rec_pk = d2p_pack_dirty_record_16b(rec);
+            uvec4 rec_pk = bf16_two_plane_pack_dirty_record_16b(rec);
             [[dont_unroll]]
             for (uint step = 0u; step < 2u; ++step) {
                 uint mask = 1u << step;
-                uvec4 peer_pk = d2p_shuffle_uvec4(rec_pk, mask);
+                uvec4 peer_pk = bf16_two_plane_shuffle_uvec4(rec_pk, mask);
                 if (row_ok && ((q & mask) == 0u)) {
-                    rec = d2p_dirty_merge(rec, d2p_unpack_dirty_record_16b(peer_pk));
-                    rec_pk = d2p_pack_dirty_record_16b(rec);
+                    rec = bf16_two_plane_dirty_merge(rec, bf16_two_plane_unpack_dirty_record_16b(peer_pk));
+                    rec_pk = bf16_two_plane_pack_dirty_record_16b(rec);
                 }
             }
 
             if (q == 0u && row_ok) {
-                draft_dirty_buf.data[tok * pc.M + row] = rec_pk;
+                draft_dirty_buf.data[tok * push_consts.M + row] = rec_pk;
             }
         }
     }
 }
 
-#endif // LSI4_VK_D2P_DRAFT_COOP
+#endif // LSI4_VK_BF16_TWO_PLANE_DRAFT_COOP

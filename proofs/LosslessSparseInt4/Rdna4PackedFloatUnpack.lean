@@ -11,12 +11,12 @@ Copyright (c) 2026 BitLock Maintainers & Contributors
   (`RNE`) conversion (`gpu_amd/rdna4/common/vop3p_float_unpack.hpp`):
 
     1. **`rdna4_swar_packed_bf16_pair_unpack_exact` (`subfmt 22` `BF16` `2x16`-bit SWAR):**
-       Formalizes `unpack_bf16_subfmt22_pair_u32_rdna4` using `vPermB32` (`0x04010400` /
+       Formalizes `unpack_bf16_8oct_11bit_pair_u32_rdna4` using `vPermB32` (`0x04010400` /
        `0x04030402`), packed guard-bit subtraction `((et2 ||| 0x01000100) - de2) &&& 0x00FF00FF`,
        and `zmask` zeroing, proving zero cross-lane borrow bleed between `[15:0]` and `[31:16]`
        and bit-exact `IEEE-754 BF16` reconstruction across `+0.0` sentinels and `8`-octave normals.
     2. **`rdna4_swar_packed_fp16_pair_unpack_exact` (`subfmt 23` `FP16` `2x16`-bit SWAR):**
-       Formalizes `unpack_fp16_subfmt23_pair_u32_rdna4` with `((et2 ||| 0x00400040) - de2) &&& 0x001F001F`,
+       Formalizes `unpack_fp16_8oct_14bit_pair_u32_rdna4` with `((et2 ||| 0x00400040) - de2) &&& 0x001F001F`,
        `10`-bit mantissa reassembly `((sm2 &&& 0x007F007F) <<< 3) ||| mlo2`, and `zmask`, proving
        zero cross-lane borrow bleed and bit-exact `IEEE-754 FP16` reconstruction across `+0.0`
        sentinels and `8`-octave normals.
@@ -39,7 +39,7 @@ Copyright (c) 2026 BitLock Maintainers & Contributors
   Calls:
     - `LosslessSparseInt4.DyadicOctaveBijection` (`vPermB32`, `clz32`, `packFloatBits`, field extractors)
     - `LosslessSparseInt4.ZeroDivergenceExpDeltaAndFunnel` (`rneGridIndex`, `fp32ToBf16RneBits`)
-    - `LosslessSparseInt4.DirectMatrixCoreAndSuperacc` (`subfmt21EncodeLane`, `bf16ScaledExactInt`, `nat_or_one_eq`).
+    - `LosslessSparseInt4.DirectMatrixCoreAndSuperacc` (`bf16SignMant8EncodeLane`, `bf16ScaledExactInt`, `nat_or_one_eq`).
 -/
 
 import LosslessSparseInt4.DyadicOctaveBijection
@@ -490,11 +490,11 @@ theorem clz32_subnormal_prescale_exact
     congr 2
     omega
 
-/-- Shared helper for extracting sign bit `7` of `subfmt21PackSm sign mant` into `[15]`. -/
-theorem subfmt21PackSm_and_128_shl8 (sign mant : Nat) (hs : sign < 2) (hm : mant < 128) :
-    ((subfmt21PackSm sign mant &&& 0x80) <<< 8) = sign * 32768 := by
-  have hArith : subfmt21PackSm sign mant = sign * 128 + mant := by
-    unfold subfmt21PackSm
+/-- Shared helper for extracting sign bit `7` of `bf16SignMant8PackSm sign mant` into `[15]`. -/
+theorem bf16SignMant8PackSm_and_128_shl8 (sign mant : Nat) (hs : sign < 2) (hm : mant < 128) :
+    ((bf16SignMant8PackSm sign mant &&& 0x80) <<< 8) = sign * 32768 := by
+  have hArith : bf16SignMant8PackSm sign mant = sign * 128 + mant := by
+    unfold bf16SignMant8PackSm
     exact shiftLeft_or_eq_mul_add sign mant 7 hm
   have h128Mod : (0x80 : Nat) % 2 ^ 7 = 0 := by decide
   have hs01 : sign = 0 ∨ sign = 1 := by omega
@@ -617,7 +617,7 @@ theorem rneGridIndex_neg (H y : Int) (hH : 0 < H) :
 
 /-! ## 2. `VOP3P` Packed `BF16` (`subfmt 22`) Pair Unpacker -/
 
-/-- Exact Lean `BitVec 32` formalization of `unpack_bf16_subfmt22_pair_u32_rdna4`
+/-- Exact Lean `BitVec 32` formalization of `unpack_bf16_8oct_11bit_pair_u32_rdna4`
     (`gpu_amd/rdna4/common/vop3p_float_unpack.hpp:62-84`).
     What it computes: unpacks even/odd `BF16` lanes `2 * k` and `2 * k + 1` in one 32-bit word
     via `vPermB32`, guard-bit exponent subtraction `((et2 ||| 0x01000100) - de2) &&& 0x00FF00FF`,
@@ -658,7 +658,7 @@ def ValidBf16Subfmt22Lane (eTop raw smByte expDelta : Nat) : Prop :=
     smByte = ((extractSign 8 7 raw) <<< 7) ||| (extractMan 7 raw) ∧
     ¬ (smByte = 0 ∧ expDelta = 7)))
 
-private theorem unpack_bf16_subfmt22_pair_form (eTop w0 w1 cw16 hi8 : BitVec 32) (k : Nat)
+private theorem unpack_bf16_8oct_11bit_pair_form (eTop w0 w1 cw16 hi8 : BitVec 32) (k : Nat)
     (hk : k < 4) :
     let smEven := readPackedByteFromPair w0 w1 (2 * k)
     let smOdd := readPackedByteFromPair w0 w1 (2 * k + 1)
@@ -875,7 +875,7 @@ private theorem unpack_bf16_subfmt22_pair_form (eTop w0 w1 cw16 hi8 : BitVec 32)
     · exact hRawOLt
 
 /-- **Primary Theorem 1 (`rdna4_swar_packed_bf16_pair_unpack_exact`):**
-    Complete formal verification of `unpack_bf16_subfmt22_pair_u32_rdna4` (`subfmt 22`):
+    Complete formal verification of `unpack_bf16_8oct_11bit_pair_u32_rdna4` (`subfmt 22`):
     1. **Zero Cross-Lane Borrow Bleed:** For ALL `eTopByte < 256` and ALL `deEven, deOdd < 8`,
        `((et2 ||| 0x01000100) - de2) &&& 0x00FF00FF` never borrows between `[15:0]` and `[31:16]`,
        even when one lane is a `+0.0` sentinel (`de = 7`) with `eTopByte < 7`; changing `deEven`
@@ -925,8 +925,8 @@ theorem rdna4_swar_packed_bf16_pair_unpack_exact :
     dsimp only [] at hG
     exact ⟨hG.1, hG.2.1, fun hLe => hG.2.2.1 hLe (by omega), fun hLe => hG.2.2.2 hLe (by omega)⟩
   · intro eTop w0 w1 cw16 cw16' hi8 hi8' k hk
-    have hA := unpack_bf16_subfmt22_pair_form eTop w0 w1 cw16 hi8 k hk
-    have hB := unpack_bf16_subfmt22_pair_form eTop w0 w1 cw16' hi8' k hk
+    have hA := unpack_bf16_8oct_11bit_pair_form eTop w0 w1 cw16 hi8 k hk
+    have hB := unpack_bf16_8oct_11bit_pair_form eTop w0 w1 cw16' hi8' k hk
     dsimp only [] at hA hB
     constructor
     · intro hCw hHi
@@ -934,7 +934,7 @@ theorem rdna4_swar_packed_bf16_pair_unpack_exact :
     · intro hCw hHi
       rw [hA.1, hB.1, (swarPair_mod_div _ _ hA.2.1).1, (swarPair_mod_div _ _ hB.2.1).1, hCw, hHi]
   · intro eTop w0 w1 cw16 hi8 k rawEven rawOdd hk heTopMax hValidE hValidO
-    have hU := unpack_bf16_subfmt22_pair_form eTop w0 w1 cw16 hi8 k hk
+    have hU := unpack_bf16_8oct_11bit_pair_form eTop w0 w1 cw16 hi8 k hk
     dsimp only [] at hU
     have heTopLt256 : eTop.toNat < 256 := by omega
     have hbEt0 : (eTop == 0#32) = (eTop.toNat == 0) := by
@@ -975,9 +975,9 @@ theorem rdna4_swar_packed_bf16_pair_unpack_exact :
         let s := extractSign 8 7 raw
         let e := extractExp 8 7 raw
         let m := extractMan 7 raw
-        have hSmValEq : smVal = subfmt21PackSm s m := rfl
+        have hSmValEq : smVal = bf16SignMant8PackSm s m := rfl
         have hSmAnd128 : (smVal &&& 128) * 256 = s * 32768 := by
-          have h := subfmt21PackSm_and_128_shl8 s m hsLt hmLt
+          have h := bf16SignMant8PackSm_and_128_shl8 s m hsLt hmLt
           rw [Nat.shiftLeft_eq, show (2 ^ 8 : Nat) = 256 by decide] at h
           rw [hSmValEq]
           exact h
@@ -1026,7 +1026,7 @@ theorem rdna4_swar_packed_bf16_pair_unpack_exact :
 
 /-! ## 3. `VOP3P` Packed `FP16` (`subfmt 23`) Pair Unpacker -/
 
-/-- Exact Lean `BitVec 32` formalization of `unpack_fp16_subfmt23_pair_u32_rdna4`
+/-- Exact Lean `BitVec 32` formalization of `unpack_fp16_8oct_14bit_pair_u32_rdna4`
     (`gpu_amd/rdna4/common/vop3p_float_unpack.hpp:207-234`).
     What it computes: unpacks even/odd `FP16` lanes `2 * k` and `2 * k + 1` in one 32-bit word
     via `vPermB32`, guard-bit subtraction `((et2 ||| 0x00400040) - de2) &&& 0x001F001F`, `10`-bit
@@ -1078,7 +1078,7 @@ def ValidFp16Subfmt23Lane (eTop raw smByte nib4 cr2 : Nat) : Prop :=
     cr2 = expDelta >>> 1 ∧
     ¬ (smByte = 0 ∧ (nib4 &&& 7) = 0 ∧ expDelta = 7)))
 
-private theorem unpack_fp16_subfmt23_pair_form (eTop w0 w1 nw cw16 : BitVec 32) (k : Nat)
+private theorem unpack_fp16_8oct_14bit_pair_form (eTop w0 w1 nw cw16 : BitVec 32) (k : Nat)
     (hk : k < 4) :
     let smEven := readPackedByteFromPair w0 w1 (2 * k)
     let smOdd := readPackedByteFromPair w0 w1 (2 * k + 1)
@@ -1367,7 +1367,7 @@ private theorem unpack_fp16_subfmt23_pair_form (eTop w0 w1 nw cw16 : BitVec 32) 
     · exact hRawOLt
 
 /-- **Primary Theorem 2 (`rdna4_swar_packed_fp16_pair_unpack_exact`):**
-    Complete formal verification of `unpack_fp16_subfmt23_pair_u32_rdna4` (`subfmt 23`):
+    Complete formal verification of `unpack_fp16_8oct_14bit_pair_u32_rdna4` (`subfmt 23`):
     1. **Zero Cross-Lane Borrow Bleed:** For ALL `eTop6 < 64` and ALL `deEven, deOdd < 8`,
        `((et2 ||| 0x00400040) - de2) &&& 0x001F001F` never borrows between `[15:0]` and `[31:16]`,
        and changing lane `2 * k` (`nibEven, crEven`) leaves `[31:16]` invariant while changing
@@ -1431,8 +1431,8 @@ theorem rdna4_swar_packed_fp16_pair_unpack_exact :
     dsimp only [] at hG
     exact ⟨hG.1, hG.2.1, hG.2.2.1, hG.2.2.2⟩
   · intro eTop w0 w1 nw nw' cw16 cw16' k hk
-    have hA := unpack_fp16_subfmt23_pair_form eTop w0 w1 nw cw16 k hk
-    have hB := unpack_fp16_subfmt23_pair_form eTop w0 w1 nw' cw16' k hk
+    have hA := unpack_fp16_8oct_14bit_pair_form eTop w0 w1 nw cw16 k hk
+    have hB := unpack_fp16_8oct_14bit_pair_form eTop w0 w1 nw' cw16' k hk
     dsimp only [] at hA hB
     constructor
     · intro hNw hCw
@@ -1440,7 +1440,7 @@ theorem rdna4_swar_packed_fp16_pair_unpack_exact :
     · intro hNw hCw
       rw [hA.1, hB.1, (swarPair_mod_div _ _ hA.2.1).1, (swarPair_mod_div _ _ hB.2.1).1, hNw, hCw]
   · intro eTop w0 w1 nw cw16 k rawEven rawOdd hk heTopMax hValidE hValidO
-    have hU := unpack_fp16_subfmt23_pair_form eTop w0 w1 nw cw16 k hk
+    have hU := unpack_fp16_8oct_14bit_pair_form eTop w0 w1 nw cw16 k hk
     dsimp only [] at hU
     have heTopLt64 : eTop.toNat < 64 := by omega
     have hbEt0 : (eTop == 0#32) = (eTop.toNat == 0) := by
@@ -1494,11 +1494,11 @@ theorem rdna4_swar_packed_fp16_pair_unpack_exact :
         let e := extractExp 5 10 raw
         let m := extractMan 10 raw
         have hMDivLt : m / 8 < 128 := by omega
-        have hSmValEq : sm = subfmt21PackSm s (m / 8) := by
-          unfold subfmt21PackSm
+        have hSmValEq : sm = bf16SignMant8PackSm s (m / 8) := by
+          unfold bf16SignMant8PackSm
           rw [hSmForm, Nat.shiftRight_eq_div_pow]
         have hSmAnd128 : (sm &&& 128) * 256 = s * 32768 := by
-          have h := subfmt21PackSm_and_128_shl8 s (m / 8) hsLt hMDivLt
+          have h := bf16SignMant8PackSm_and_128_shl8 s (m / 8) hsLt hMDivLt
           rw [Nat.shiftLeft_eq, show (2 ^ 8 : Nat) = 256 by decide] at h
           rw [hSmValEq]
           exact h
@@ -1567,7 +1567,7 @@ theorem rdna4_swar_packed_fp16_pair_unpack_exact :
 
 /-! ## 4. Subnormal Row Prescaling (`2^8` `BF16`, `2^10` `FP16`) & `FP16` `-91` Scale Recovery -/
 
-/-- Exact Lean formalization of `unpack_bf16_subfmt21_or_16_pair_u32_rdna4` single-lane `subfmt 21`
+/-- Exact Lean formalization of `unpack_bf16_sign_mant8_or_16_pair_u32_rdna4` single-lane `subfmt 21`
     (`LSI4_GPU_TILE_SUBFMT_T5_MEMSAVER_SM8_SH4 = 21`, `split_part = 0`)
     (`gpu_amd/rdna4/common/vop3p_float_unpack.hpp:130, 140-152`). -/
 def unpackBf16Subfmt21PrescaledLane (eTop smByte shNib : Nat) : Nat :=
@@ -1595,7 +1595,7 @@ def fp16ScaledExactInt (raw : Nat) : Int :=
 
 /-- `subfmt 19` (`LSI4_GPU_TILE_SUBFMT_RUNTIME_DYADIC_F16_7 = 19`) single-lane encoder
     (`engine/src/codec/swizzled_matrix_tiles.rs:2475-2505`), returning `(sign1, code14)`. -/
-def subfmt19EncodeLane (eTop raw : Nat) : Nat × Nat :=
+def runtimeDyadicF16EncodeLane (eTop raw : Nat) : Nat × Nat :=
   let sign := extractSign 5 10 raw
   let exp := extractExp 5 10 raw
   let mant := extractMan 10 raw
@@ -1606,7 +1606,7 @@ def subfmt19EncodeLane (eTop raw : Nat) : Nat × Nat :=
   else
     (sign, ((eTop - exp + 1) <<< 10) ||| mant)
 
-/-- Exact Lean formalization of `unpack_fp16_subfmt19_pair_u32_rdna4` single-lane unpacker
+/-- Exact Lean formalization of `unpack_fp16_runtime_dyadic_pair_u32_rdna4` single-lane unpacker
     (`split_part = 0`, `gpu_amd/rdna4/common/vop3p_float_unpack.hpp:280, 290-304`). -/
 def unpackFp16Subfmt19PrescaledLane (eTop sign code14 : Nat) : Nat :=
   let prescale19 : Bool := decide (1 ≤ eTop ∧ eTop ≤ 12)
@@ -1649,7 +1649,7 @@ theorem rdna4_subnormal_row_prescale_and_fp16_bias91_exact :
         ((extractExp 8 7 raw = 0 ∧ extractMan 7 raw = 0) ∨
          (extractExp 8 7 raw = 0 ∧ 1 ≤ extractMan 7 raw) ∨
          (1 ≤ extractExp 8 7 raw ∧ extractExp 8 7 raw ≤ eTop)) →
-        let (sm, sh) := subfmt21EncodeLane eTop raw
+        let (sm, sh) := bf16SignMant8EncodeLane eTop raw
         let out := unpackBf16Subfmt21PrescaledLane eTop sm sh
         out < 65536 ∧
         bf16ScaledExactInt out = 256 * bf16ScaledExactInt raw ∧
@@ -1664,17 +1664,17 @@ theorem rdna4_subnormal_row_prescale_and_fp16_bias91_exact :
      (∀ eTop raw : Nat, 15 ≤ eTop → eTop ≤ 254 → raw < 65536 →
         ((extractExp 8 7 raw = 0 ∧ extractMan 7 raw = 0) ∨
          (1 ≤ extractExp 8 7 raw ∧ extractExp 8 7 raw ≤ eTop ∧ eTop - extractExp 8 7 raw ≤ 14)) →
-        let (sm, sh) := subfmt21EncodeLane eTop raw
+        let (sm, sh) := bf16SignMant8EncodeLane eTop raw
         unpackBf16Subfmt21PrescaledLane eTop sm sh = raw) ∧
      (∀ raw : Nat, (raw = 0x0000 ∨ raw = 0x8000) →
-        let (sm, sh) := subfmt21EncodeLane 0 raw
+        let (sm, sh) := bf16SignMant8EncodeLane 0 raw
         unpackBf16Subfmt21PrescaledLane 0 sm sh = raw)) ∧
     -- (2) `FP16` (`subfmt 19`) `2^10` prescaling (`1 <= eTop <= 12`) & exact restoration
     ((∀ eTop raw : Nat, 1 ≤ eTop → eTop ≤ 12 → raw < 65536 →
         (raw = 0 ∨
          (extractExp 5 10 raw = 0 ∧ 1 ≤ extractMan 10 raw) ∨
          (1 ≤ extractExp 5 10 raw ∧ extractExp 5 10 raw ≤ eTop)) →
-        let (sgn, code14) := subfmt19EncodeLane eTop raw
+        let (sgn, code14) := runtimeDyadicF16EncodeLane eTop raw
         let out := unpackFp16Subfmt19PrescaledLane eTop sgn code14
         out < 65536 ∧
         fp16ScaledExactInt out = 1024 * fp16ScaledExactInt raw ∧
@@ -1689,7 +1689,7 @@ theorem rdna4_subnormal_row_prescale_and_fp16_bias91_exact :
      (∀ eTop raw : Nat, 13 ≤ eTop → eTop ≤ 30 → raw < 65536 →
         (raw = 0 ∨
          (1 ≤ extractExp 5 10 raw ∧ extractExp 5 10 raw ≤ eTop ∧ eTop - extractExp 5 10 raw ≤ 11)) →
-        let (sgn, code14) := subfmt19EncodeLane eTop raw
+        let (sgn, code14) := runtimeDyadicF16EncodeLane eTop raw
         unpackFp16Subfmt19PrescaledLane eTop sgn code14 = raw)) ∧
     -- (3) `FP16` `sc_b` (`2^(eTop - 36)`) `-91` bias recovery + `eff_sub == 16` post-scale guard
     ((∀ eTop m23 : Nat, 0 < eTop + 91 → eTop + 91 < 255 → m23 < 2 ^ 23 →
@@ -1712,7 +1712,7 @@ theorem rdna4_subnormal_row_prescale_and_fp16_bias91_exact :
       ((extractExp 8 7 raw = 0 ∧ extractMan 7 raw = 0) ∨
        (extractExp 8 7 raw = 0 ∧ 1 ≤ extractMan 7 raw) ∨
        (1 ≤ extractExp 8 7 raw ∧ extractExp 8 7 raw ≤ eTop)) →
-      let (sm, sh) := subfmt21EncodeLane eTop raw
+      let (sm, sh) := bf16SignMant8EncodeLane eTop raw
       let out := unpackBf16Subfmt21PrescaledLane eTop sm sh
       out < 65536 ∧
       bf16ScaledExactInt out = 256 * bf16ScaledExactInt raw ∧
@@ -1734,11 +1734,11 @@ theorem rdna4_subnormal_row_prescale_and_fp16_bias91_exact :
     generalize hEDef : extractExp 8 7 raw = exp at heLt hRawRec hCases ⊢
     generalize hMDef : extractMan 7 raw = mant at hmLt hRawRec hCases ⊢
     rcases hCases with ⟨rfl, rfl⟩ | ⟨rfl, hmPos⟩ | ⟨he1, heLe⟩
-    · have hSm : subfmt21PackSm sign 0 = (sign <<< 7) := by
-        unfold subfmt21PackSm
+    · have hSm : bf16SignMant8PackSm sign 0 = (sign <<< 7) := by
+        unfold bf16SignMant8PackSm
         rw [shiftLeft_or_eq_mul_add sign 0 7 (by omega), Nat.add_zero, Nat.shiftLeft_eq]
-      have hEnc : subfmt21EncodeLane eTop raw = (sign <<< 7, 0) := by
-        unfold subfmt21EncodeLane
+      have hEnc : bf16SignMant8EncodeLane eTop raw = (sign <<< 7, 0) := by
+        unfold bf16SignMant8EncodeLane
         dsimp only []
         rw [hSDef, hEDef, hMDef, hSm]
         simp
@@ -1761,18 +1761,18 @@ theorem rdna4_subnormal_row_prescale_and_fp16_bias91_exact :
         rw [hEDef, hMDef]
         simp
       refine ⟨hRaw, by rw [hZeroVal]; simp, fun _ => rfl, fun h => by omega, fun h => by omega⟩
-    · have hSmBij := subfmt21_sm_byte_bijection.1 sign mant hsLt hmLt
+    · have hSmBij := bf16_sign_mant8_sm_byte_bijection.1 sign mant hsLt hmLt
       have hbMant0 : (mant == 0) = false := beq_false_of_ne (by omega)
-      have hEnc : subfmt21EncodeLane eTop raw = (subfmt21PackSm sign mant, eTop + 1) := by
-        unfold subfmt21EncodeLane
+      have hEnc : bf16SignMant8EncodeLane eTop raw = (bf16SignMant8PackSm sign mant, eTop + 1) := by
+        unfold bf16SignMant8EncodeLane
         dsimp only []
         rw [hSDef, hEDef, hMDef]
         simp [hbEt0, hbMant0]
       rw [hEnc]
       dsimp only []
-      let sm := subfmt21PackSm sign mant
+      let sm := bf16SignMant8PackSm sign mant
       have hSmAnd80 : (sm &&& 0x80) <<< 8 = sign * 32768 :=
-        subfmt21PackSm_and_128_shl8 sign mant hsLt hmLt
+        bf16SignMant8PackSm_and_128_shl8 sign mant hsLt hmLt
       have hSmAnd7F : (sm &&& 0x7F) = mant := hSmBij.2.2
       have hClzSub := clz32_subnormal_prescale_exact 7 8 mant ⟨by omega, by omega⟩ (by omega) hmPos hmLt
       dsimp only [] at hClzSub
@@ -1824,18 +1824,18 @@ theorem rdna4_subnormal_row_prescale_and_fp16_bias91_exact :
       intro _
       rw [hOutBij.2.2.1]
       exact ⟨hExpGe2, hExpLe8⟩
-    · have hSmBij := subfmt21_sm_byte_bijection.1 sign mant hsLt hmLt
+    · have hSmBij := bf16_sign_mant8_sm_byte_bijection.1 sign mant hsLt hmLt
       have hbExp0 : (exp == 0) = false := beq_false_of_ne (by omega)
-      have hEnc : subfmt21EncodeLane eTop raw = (subfmt21PackSm sign mant, eTop - exp + 1) := by
-        unfold subfmt21EncodeLane
+      have hEnc : bf16SignMant8EncodeLane eTop raw = (bf16SignMant8PackSm sign mant, eTop - exp + 1) := by
+        unfold bf16SignMant8EncodeLane
         dsimp only []
         rw [hSDef, hEDef, hMDef]
         simp [hbEt0, hbExp0]
       rw [hEnc]
       dsimp only []
-      let sm := subfmt21PackSm sign mant
+      let sm := bf16SignMant8PackSm sign mant
       have hSmAnd80 : (sm &&& 0x80) <<< 8 = sign * 32768 :=
-        subfmt21PackSm_and_128_shl8 sign mant hsLt hmLt
+        bf16SignMant8PackSm_and_128_shl8 sign mant hsLt hmLt
       have hSmAnd7F : (sm &&& 0x7F) = mant := hSmBij.2.2
       have hbSh0 : (eTop - exp + 1 == 0) = false := beq_false_of_ne (by omega)
       have hShLe : eTop - exp + 1 ≤ eTop := by omega
@@ -1886,7 +1886,7 @@ theorem rdna4_subnormal_row_prescale_and_fp16_bias91_exact :
       (raw = 0 ∨
        (extractExp 5 10 raw = 0 ∧ 1 ≤ extractMan 10 raw) ∨
        (1 ≤ extractExp 5 10 raw ∧ extractExp 5 10 raw ≤ eTop)) →
-      let (sgn, code14) := subfmt19EncodeLane eTop raw
+      let (sgn, code14) := runtimeDyadicF16EncodeLane eTop raw
       let out := unpackFp16Subfmt19PrescaledLane eTop sgn code14
       out < 65536 ∧
       fp16ScaledExactInt out = 1024 * fp16ScaledExactInt raw ∧
@@ -1908,8 +1908,8 @@ theorem rdna4_subnormal_row_prescale_and_fp16_bias91_exact :
     generalize hEDef : extractExp 5 10 raw = exp at heLt hRawRec hCases ⊢
     generalize hMDef : extractMan 10 raw = mant at hmLt hRawRec hCases ⊢
     rcases hCases with rfl | ⟨rfl, hmPos⟩ | ⟨he1, heLe⟩
-    · have h0 : subfmt19EncodeLane eTop 0 = (0, 0) := by
-        simp [subfmt19EncodeLane, extractExp, extractMan]
+    · have h0 : runtimeDyadicF16EncodeLane eTop 0 = (0, 0) := by
+        simp [runtimeDyadicF16EncodeLane, extractExp, extractMan]
       rw [h0]
       dsimp only []
       have hU0 : unpackFp16Subfmt19PrescaledLane eTop 0 0 = 0 := by
@@ -1922,8 +1922,8 @@ theorem rdna4_subnormal_row_prescale_and_fp16_bias91_exact :
              fun ⟨_, hm⟩ => by rw [← hMDef] at hm; exact absurd hm (by decide),
              fun h => by rw [← hEDef] at h; exact absurd h (by decide)⟩
     · have hbMant0 : (mant == 0) = false := beq_false_of_ne (by omega)
-      have hEnc : subfmt19EncodeLane eTop raw = (sign, (13 <<< 10) ||| mant) := by
-        unfold subfmt19EncodeLane; dsimp only []
+      have hEnc : runtimeDyadicF16EncodeLane eTop raw = (sign, (13 <<< 10) ||| mant) := by
+        unfold runtimeDyadicF16EncodeLane; dsimp only []
         rw [hSDef, hEDef, hMDef]
         simp [hbEt0, hbMant0]
       rw [hEnc]
@@ -1980,8 +1980,8 @@ theorem rdna4_subnormal_row_prescale_and_fp16_bias91_exact :
       · intro hR0; subst hR0; exfalso; simp [extractMan] at hMDef; omega
       · intro _; rw [hOutBij.2.2.1]; exact ⟨hExpPos, hExpLe⟩
     · have hbExp0 : (exp == 0) = false := beq_false_of_ne (by omega)
-      have hEnc : subfmt19EncodeLane eTop raw = (sign, ((eTop - exp + 1) <<< 10) ||| mant) := by
-        unfold subfmt19EncodeLane; dsimp only []
+      have hEnc : runtimeDyadicF16EncodeLane eTop raw = (sign, ((eTop - exp + 1) <<< 10) ||| mant) := by
+        unfold runtimeDyadicF16EncodeLane; dsimp only []
         rw [hSDef, hEDef, hMDef]
         simp [hbEt0, hbExp0]
       rw [hEnc]
@@ -2056,11 +2056,11 @@ theorem rdna4_subnormal_row_prescale_and_fp16_bias91_exact :
     generalize hEDef : extractExp 8 7 raw = exp at heLt hRawRec hCases ⊢
     generalize hMDef : extractMan 7 raw = mant at hmLt hRawRec hCases ⊢
     rcases hCases with ⟨rfl, rfl⟩ | ⟨he1, heLe, hSpan⟩
-    · have hSm : subfmt21PackSm sign 0 = (sign <<< 7) := by
-        unfold subfmt21PackSm
+    · have hSm : bf16SignMant8PackSm sign 0 = (sign <<< 7) := by
+        unfold bf16SignMant8PackSm
         rw [shiftLeft_or_eq_mul_add sign 0 7 (by omega), Nat.add_zero, Nat.shiftLeft_eq]
-      have hEnc : subfmt21EncodeLane eTop raw = (sign <<< 7, 0) := by
-        unfold subfmt21EncodeLane; dsimp only []
+      have hEnc : bf16SignMant8EncodeLane eTop raw = (sign <<< 7, 0) := by
+        unfold bf16SignMant8EncodeLane; dsimp only []
         rw [hSDef, hEDef, hMDef, hSm]; simp
       rw [hEnc]; dsimp only []
       have hSgnShl : ((sign <<< 7) &&& 0x80) <<< 8 = sign * 32768 := by
@@ -2071,15 +2071,15 @@ theorem rdna4_subnormal_row_prescale_and_fp16_bias91_exact :
       simp only [beq_self_eq_true, Bool.or_true, ↓reduceIte, hSgnShl]
       have hPack := (packFloatBits_eq_shift_or 8 7 sign 0 0 (by omega) (by omega)).2
       rw [← hRawRec, hPack]; omega
-    · have hSmBij := subfmt21_sm_byte_bijection.1 sign mant hsLt hmLt
+    · have hSmBij := bf16_sign_mant8_sm_byte_bijection.1 sign mant hsLt hmLt
       have hbExp0 : (exp == 0) = false := beq_false_of_ne (by omega)
-      have hEnc : subfmt21EncodeLane eTop raw = (subfmt21PackSm sign mant, eTop - exp + 1) := by
-        unfold subfmt21EncodeLane; dsimp only []
+      have hEnc : bf16SignMant8EncodeLane eTop raw = (bf16SignMant8PackSm sign mant, eTop - exp + 1) := by
+        unfold bf16SignMant8EncodeLane; dsimp only []
         rw [hSDef, hEDef, hMDef]; simp [hbEt0, hbExp0]
       rw [hEnc]; dsimp only []
-      let sm := subfmt21PackSm sign mant
+      let sm := bf16SignMant8PackSm sign mant
       have hSmAnd80 : (sm &&& 0x80) <<< 8 = sign * 32768 :=
-        subfmt21PackSm_and_128_shl8 sign mant hsLt hmLt
+        bf16SignMant8PackSm_and_128_shl8 sign mant hsLt hmLt
       have hSmAnd7F : (sm &&& 0x7F) = mant := hSmBij.2.2
       have hbSh0 : (eTop - exp + 1 == 0) = false := beq_false_of_ne (by omega)
       have hShLe : eTop - exp + 1 ≤ eTop := by omega
@@ -2110,10 +2110,10 @@ theorem rdna4_subnormal_row_prescale_and_fp16_bias91_exact :
     generalize hEDef : extractExp 5 10 raw = exp at heLt hRawRec hCases ⊢
     generalize hMDef : extractMan 10 raw = mant at hmLt hRawRec hCases ⊢
     rcases hCases with rfl | ⟨he1, heLe, hSpan⟩
-    · simp [subfmt19EncodeLane, unpackFp16Subfmt19PrescaledLane, extractExp, extractMan]
+    · simp [runtimeDyadicF16EncodeLane, unpackFp16Subfmt19PrescaledLane, extractExp, extractMan]
     · have hbExp0 : (exp == 0) = false := beq_false_of_ne (by omega)
-      have hEnc : subfmt19EncodeLane eTop raw = (sign, ((eTop - exp + 1) <<< 10) ||| mant) := by
-        unfold subfmt19EncodeLane; dsimp only []
+      have hEnc : runtimeDyadicF16EncodeLane eTop raw = (sign, ((eTop - exp + 1) <<< 10) ||| mant) := by
+        unfold runtimeDyadicF16EncodeLane; dsimp only []
         rw [hSDef, hEDef, hMDef]; simp [hbEt0, hbExp0]
       rw [hEnc]; dsimp only []
       have hCodeArith : ((eTop - exp + 1) <<< 10) ||| mant = (eTop - exp + 1) * 1024 + mant :=

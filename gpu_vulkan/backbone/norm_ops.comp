@@ -80,7 +80,7 @@ layout(push_constant) uniform BackboneRmsNormPush {
     uint flags;         // bit0=add_one_weight (Gemma), bit1=cast_norm_before_weight
     float eps;
     uint row_stride;    // 0 -> D
-} pc;
+} push_consts;
 
 #elif LSI4_VK_NORM_MODE == 1
 
@@ -96,7 +96,7 @@ layout(push_constant) uniform BackboneLayerNormPush {
     uint flags;         // bit0=has_bias
     float eps;
     uint row_stride;    // 0 -> D
-} pc;
+} push_consts;
 
 #else // LSI4_VK_NORM_MODE == 2
 
@@ -112,7 +112,7 @@ layout(push_constant) uniform BackboneAdd2RmsNormPush {
     uint flags;         // bit0=add_one_weight (Gemma), bit1=cast_norm_before_weight
     float eps;
     uint row_stride;    // 0 -> D
-} pc;
+} push_consts;
 
 #endif
 
@@ -411,36 +411,36 @@ uint backbone_add2_sticky_i32_u16_norm(uint ha, uint hb, uint out_dt) {
 
 void main() {
     uint row = gl_WorkGroupID.x;
-    if (row >= pc.N || pc.D == 0u) {
+    if (row >= push_consts.N || push_consts.D == 0u) {
         return;
     }
     uint lid = gl_LocalInvocationID.x;
-    uint stride = (pc.row_stride != 0u) ? pc.row_stride : pc.D;
+    uint stride = (push_consts.row_stride != 0u) ? push_consts.row_stride : push_consts.D;
     uint row_base = row * stride;
-    uint in_dt = pc.dtypes_packed & 0xFFu;
-    uint w_dt = (pc.dtypes_packed >> 8u) & 0xFFu;
-    uint out_dt = (pc.dtypes_packed >> 16u) & 0xFFu;
+    uint in_dt = push_consts.dtypes_packed & 0xFFu;
+    uint w_dt = (push_consts.dtypes_packed >> 8u) & 0xFFu;
+    uint out_dt = (push_consts.dtypes_packed >> 16u) & 0xFFu;
 
 #if LSI4_VK_NORM_MODE == 0
     StickyAccI64 sq_acc = sticky_acc_i64_zero();
     uint sq_nf = 0u;
     uint sq_zn = 1u;
     [[dont_unroll]]
-    for (uint j = lid; j < pc.D; j += LSI4_VK_SPEC_LOCAL_SIZE_X) {
+    for (uint j = lid; j < push_consts.D; j += LSI4_VK_SPEC_LOCAL_SIZE_X) {
         uint xb = LSI4_LOAD_ACT_F32_BITS(x_buf.data, row_base + j, in_dt);
         backbone_norm_accum_f32_prod_bits(xb, xb, sq_acc, sq_nf, sq_zn);
     }
     backbone_wg_sum_sticky_i64(sq_acc, sq_nf, sq_zn, lid);
-    uint inv_rms_bits = floatBitsToUint(backbone_compute_inv_rms_from_sq(sq_acc, sq_nf, sq_zn, pc.D, pc.eps));
-    bool add_one = (pc.flags & 1u) != 0u;
-    bool cast_mid = (pc.flags & 2u) != 0u;
+    uint inv_rms_bits = floatBitsToUint(backbone_compute_inv_rms_from_sq(sq_acc, sq_nf, sq_zn, push_consts.D, push_consts.eps));
+    bool add_one = (push_consts.flags & 1u) != 0u;
+    bool cast_mid = (push_consts.flags & 2u) != 0u;
     bool even_out_u16 = (out_dt != LSI4_GPU_DTYPE_F32)
-        && ((pc.D & 1u) == 0u)
+        && ((push_consts.D & 1u) == 0u)
         && ((stride & 1u) == 0u)
         && (LSI4_VK_SPEC_SUBGROUP_SIZE >= 2u);
 
     [[dont_unroll]]
-    for (uint j = lid; j < pc.D; j += LSI4_VK_SPEC_LOCAL_SIZE_X) {
+    for (uint j = lid; j < push_consts.D; j += LSI4_VK_SPEC_LOCAL_SIZE_X) {
         uint elem_idx = row_base + j;
         uint xb = LSI4_LOAD_ACT_F32_BITS(x_buf.data, elem_idx, in_dt);
         uint wb = LSI4_LOAD_ACT_F32_BITS(w_buf.data, j, w_dt);
@@ -455,10 +455,10 @@ void main() {
         }
     }
 #elif LSI4_VK_NORM_MODE == 1
-    uint b_dt = (pc.dtypes_packed >> 24u) & 0xFFu;
-    bool has_bias = (pc.flags & 1u) != 0u;
-    bool pow2_d = ((pc.D & (pc.D - 1u)) == 0u);
-    int log2_d = int(findLSB(pc.D));
+    uint b_dt = (push_consts.dtypes_packed >> 24u) & 0xFFu;
+    bool has_bias = (push_consts.flags & 1u) != 0u;
+    bool pow2_d = ((push_consts.D & (push_consts.D - 1u)) == 0u);
+    int log2_d = int(findLSB(push_consts.D));
 
     // Unified 2-pass mean (stat_pass=0) and variance (stat_pass=1) reduction sharing one StickyAccI64 path.
     float mean_f = 0.0;
@@ -469,7 +469,7 @@ void main() {
         uint st_nf = 0u;
         uint st_zn = 1u;
         [[dont_unroll]]
-        for (uint j = lid; j < pc.D; j += LSI4_VK_SPEC_LOCAL_SIZE_X) {
+        for (uint j = lid; j < push_consts.D; j += LSI4_VK_SPEC_LOCAL_SIZE_X) {
             uint xb = LSI4_LOAD_ACT_F32_BITS(x_buf.data, row_base + j, in_dt);
             uint fa = xb;
             uint fb = 0x3F800000u;
@@ -486,7 +486,7 @@ void main() {
         }
         float val = uintBitsToFloat(backbone_norm_encode_sticky_i64(st_acc, st_nf, st_zn, LSI4_GPU_DTYPE_F32));
         if (!pow2_d) {
-            precise float dv = val / float(pc.D);
+            precise float dv = val / float(push_consts.D);
             val = dv;
         }
         if (stat_pass == 0u) {
@@ -495,11 +495,11 @@ void main() {
             var_f = val;
         }
     }
-    precise float vpe = var_f + pc.eps;
+    precise float vpe = var_f + push_consts.eps;
     uint inv_std_bits = floatBitsToUint(1.0 / sqrt(vpe));
 
     [[dont_unroll]]
-    for (uint j = lid; j < pc.D; j += LSI4_VK_SPEC_LOCAL_SIZE_X) {
+    for (uint j = lid; j < push_consts.D; j += LSI4_VK_SPEC_LOCAL_SIZE_X) {
         uint xb = LSI4_LOAD_ACT_F32_BITS(x_buf.data, row_base + j, in_dt);
         uint wb = LSI4_LOAD_ACT_F32_BITS(w_buf.data, j, w_dt);
         precise float df = uintBitsToFloat(xb) - mean_f;
@@ -515,12 +515,12 @@ void main() {
         backbone_norm_store_encoded(row_base + j, enc, out_dt);
     }
 #else // LSI4_VK_NORM_MODE == 2 (backbone_add2_rmsnorm)
-    uint delta_dt_raw = (pc.dtypes_packed >> 24u) & 0xFFu;
+    uint delta_dt_raw = (push_consts.dtypes_packed >> 24u) & 0xFFu;
     uint delta_dt = (delta_dt_raw != 0u) ? delta_dt_raw : in_dt;
     bool match_u16 = (in_dt == delta_dt)
         && (in_dt == LSI4_GPU_DTYPE_BF16 || in_dt == LSI4_GPU_DTYPE_F16);
     bool even_pack_u16 = match_u16
-        && ((pc.D & 1u) == 0u)
+        && ((push_consts.D & 1u) == 0u)
         && ((stride & 1u) == 0u)
         && (LSI4_VK_SPEC_SUBGROUP_SIZE >= 2u);
 
@@ -529,7 +529,7 @@ void main() {
     uint sq_zn = 1u;
     // Single unified loop keeps only one backbone_norm_accum_f32_prod_bits call site in ISA.
     [[dont_unroll]]
-    for (uint j = lid; j < pc.D; j += LSI4_VK_SPEC_LOCAL_SIZE_X) {
+    for (uint j = lid; j < push_consts.D; j += LSI4_VK_SPEC_LOCAL_SIZE_X) {
         uint elem_idx = row_base + j;
         uint hf32_bits = 0u;
         if (match_u16) {
@@ -582,16 +582,16 @@ void main() {
     memoryBarrierBuffer();
 
     backbone_wg_sum_sticky_i64(sq_acc, sq_nf, sq_zn, lid);
-    uint inv_rms_bits = floatBitsToUint(backbone_compute_inv_rms_from_sq(sq_acc, sq_nf, sq_zn, pc.D, pc.eps));
-    bool add_one = (pc.flags & 1u) != 0u;
-    bool cast_mid = (pc.flags & 2u) != 0u;
+    uint inv_rms_bits = floatBitsToUint(backbone_compute_inv_rms_from_sq(sq_acc, sq_nf, sq_zn, push_consts.D, push_consts.eps));
+    bool add_one = (push_consts.flags & 1u) != 0u;
+    bool cast_mid = (push_consts.flags & 2u) != 0u;
     bool even_out_u16 = (out_dt != LSI4_GPU_DTYPE_F32)
-        && ((pc.D & 1u) == 0u)
+        && ((push_consts.D & 1u) == 0u)
         && ((stride & 1u) == 0u)
         && (LSI4_VK_SPEC_SUBGROUP_SIZE >= 2u);
 
     [[dont_unroll]]
-    for (uint j = lid; j < pc.D; j += LSI4_VK_SPEC_LOCAL_SIZE_X) {
+    for (uint j = lid; j < push_consts.D; j += LSI4_VK_SPEC_LOCAL_SIZE_X) {
         uint elem_idx = row_base + j;
         uint xb = LSI4_LOAD_ACT_F32_BITS(residual_inout_buf.data, elem_idx, in_dt);
         uint wb = LSI4_LOAD_ACT_F32_BITS(w_buf.data, j, w_dt);

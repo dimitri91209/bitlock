@@ -12,12 +12,12 @@
 //   container ABI entrypoints bit-for-bit on top of gpu_amd/include/:
 //     1. lsi4_clz_dequant_bf16 & lsi4_clz_dequant_f32: Bit-exact count-leading-zeros octave
 //        dequantizers for BF16 (3 slices) and FP32 (7 slices) weights.
-//     2. lsi4_swmmac_baost4_gemm_f32: 3-mode 2-of-4 structured-sparse INT4 Matrix-Core GEMM using
+//     2. lsi4_swmmac_octave_2of4_clz_gemm_f32: 3-mode 2-of-4 structured-sparse INT4 Matrix-Core GEMM using
 //        v_swmmac_i32_16x16x64_iu4 + radix-16 Horner slice accumulation + escape fixup.
 //     3. lsi4_swmmac_nvfp4_inreg_gemm_f32 & lsi4_nvfp4_inreg_gemv_f32: Direct in-register E2M1
 //        (NVFP4 + UE4M3) Dual-INT4 Matrix-Core GEMM and Wave32 coalesced GEMV.
-//     4. lsi4_swmmac_tcas_plane_a_gemm_f32, lsi4_swmmac_tcas_full_bf16_gemm_f32 &
-//        lsi4_tcas_funnel_gemv_f32: Version-0.2 two-plane top-octave cascade Matrix-Core GEMMs and GEMV.
+//     4. lsi4_swmmac_funnel_plane_a_gemm_f32, lsi4_swmmac_full_bf16_gemm_f32 &
+//        lsi4_funnel_gemv_f32: Version-0.2 two-plane top-octave cascade Matrix-Core GEMMs and GEMV.
 //     5. lsi4_native_bf16_gemv_f32 & lsi4_native_bf16_gemm_f32: Pure-32-bit zero-True16 baseline
 //        BF16 GEMV and tiled shared-memory GEMM reference kernels.
 //
@@ -199,7 +199,7 @@ void lsi4_clz_dequant_f32(
 // Calls: sign_extend_i8, build_swmmac_operands_from_3mode, __builtin_amdgcn_swmmac_i32_16x16x64_iu4_w32,
 //   horner_step_iu4_hi_lo, __builtin_amdgcn_ldexpf.
 extern "C" __attribute__((amdgpu_kernel, amdgpu_flat_work_group_size(32, 32)))
-void lsi4_swmmac_baost4_gemm_f32(
+void lsi4_swmmac_octave_2of4_clz_gemm_f32(
     const u32* __restrict__ tile_pass_offsets,
     const u32* __restrict__ tp_modes_sels,
     const i32* __restrict__ tp_exp_shifts,
@@ -597,7 +597,7 @@ void lsi4_nvfp4_inreg_gemv_f32(
 //   pack_dense16_nibbles_for_swmmac, __builtin_amdgcn_swmmac_i32_16x16x64_iu4_w32,
 //   combine_quad_iu4_qhi8_dot, __builtin_amdgcn_ldexpf, workgroup_barrier.
 extern "C" __attribute__((amdgpu_kernel, amdgpu_flat_work_group_size(128, 128)))
-void lsi4_swmmac_tcas_plane_a_gemm_f32(
+void lsi4_swmmac_funnel_plane_a_gemm_f32(
     const u32* __restrict__ w_qhi8_u32,
     const u32* __restrict__ w_emax_pk,
     const u32* __restrict__ x_packed_colmajor,
@@ -694,7 +694,7 @@ void lsi4_swmmac_tcas_plane_a_gemm_f32(
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
 extern "C" __attribute__((amdgpu_kernel, amdgpu_flat_work_group_size(128, 128), amdgpu_num_vgpr(96)))
-void lsi4_swmmac_tcas_full_bf16_gemm_f32(
+void lsi4_swmmac_full_bf16_gemm_f32(
     const u32* __restrict__ w_qhi8_u32,
     const u32* __restrict__ w_ulo4_u32,
     const u32* __restrict__ w_emax_pk,
@@ -909,7 +909,7 @@ void lsi4_swmmac_tcas_full_bf16_gemm_f32(
 // Used by: engine/src/backends/hip/kernel_launchers.rs::fn_tcas_funnel_gemv.
 // Calls: sign_extend_i8, __builtin_amdgcn_ldexpf, __builtin_amdgcn_ds_bpermute, f32_to_i32, i32_to_f32.
 extern "C" __attribute__((amdgpu_kernel, amdgpu_flat_work_group_size(256, 256)))
-void lsi4_tcas_funnel_gemv_f32(
+void lsi4_funnel_gemv_f32(
     const u32* __restrict__ w_qhi8_u32,
     const u32* __restrict__ w_emax_pk,
     const f32* __restrict__ x_f32,

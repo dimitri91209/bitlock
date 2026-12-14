@@ -19,12 +19,12 @@ use crate::backends::hip::HipBuffer;
 use crate::backends::vulkan::{VulkanBackend, VulkanDeviceBuffer, VulkanImportedDmabuf};
 use crate::codec::cascade_selector::{decode_v3_single_block_to_f64, stream_v2_compat_blocks_f64};
 use crate::codec::exact_funnel_planes::{
-    decode_exp_delta_split_block64_f64, is_supported_lpb7_plane_a_subfmt,
+    decode_exp_delta_split_block64_f64, is_supported_funnel_plane_a_subfmt,
 };
 use crate::codec::{
     block64_rademacher_signs, csr_patch_record_count, decode_csr_patch_record_f64,
-    decode_subfmt7_split3_row_f64, decode_swizzled_tile_rows_f64, fwht64_ortho_f64,
-    is_subfmt7_split3_plane_b, parse_gpu_exec_meta_from_payload, visit_dyadic_outliers_in_meta,
+    decode_funnel_plane_b_row_f64, decode_swizzled_tile_rows_f64, fwht64_ortho_f64,
+    is_split3_plane_b, parse_gpu_exec_meta_from_payload, visit_dyadic_outliers_in_meta,
 };
 use crate::common::dtypes::{
     dtype_byte_len, DtypeCode, LSI4_DTYPE_BF16, LSI4_DTYPE_F16, LSI4_DTYPE_F32, LSI4_DTYPE_F64,
@@ -37,10 +37,10 @@ use crate::common::gpu_abi_layout::{
     lookup_swizzled_tile_in_plane, lookup_v3_block_body_in_plane, parse_swizzled_tile_plane_header,
     parse_v3_payload_directory_slice, v3_plane_slice, Lsi4AuxTensors, TensorRuntimeDesc,
     DESC_FLAG_IS_MULTI_CHUNK_PLANES, ENC_BLOCK_CSR_PATCH, ENC_PASSTHROUGH, ENC_SPLIT3_BF16,
-    ENC_TCAS_V2_COMPAT, LSI4_BACKEND_HIP, LSI4_BACKEND_VULKAN,
+    ENC_LEGACY_CASCADE_V2_COMPAT, LSI4_BACKEND_HIP, LSI4_BACKEND_VULKAN,
     LSI4_EXEC_META_FLAG_HAS_DYADIC_STRIPS, LSI4_EXEC_META_FLAG_HAS_FLAT_OUTLIERS,
     PLANE_FLAG_CSR_PATCH, PLANE_FLAG_H64, PLANE_FLAG_INDEXED_BLOCKS, PLANE_FLAG_PLANE_B,
-    PLANE_FLAG_SIDEBAND, PLANE_FLAG_SWIZZLED_EV_OD,
+    PLANE_FLAG_SIDEBAND, PLANE_FLAG_SWIZZLED_EVEN_ODD,
 };
 use crate::runtime::plan_binder::{
     Lsi4EmbedPlan, Lsi4Runtime, PrecompiledEmbedFast, V3HipPlan, VulkanEmbedPlan,
@@ -99,7 +99,7 @@ fn read_token_id_i64(bytes: &[u8], tok: usize, id_dtype: u8) -> Result<i64, Stri
 /// round-to-nearest-even (`f32_to_bf16_bits_rne_nan_safe` / `f32_to_f16_bits_rne_safe`).
 ///
 /// Used by: `Lsi4Runtime::decode_single_row_v3`.
-/// Calls: `parse_v3_payload_directory`, `v3_plane_slice`, `stream_tcas_v2_compat_blocks`,
+/// Calls: `parse_v3_payload_directory`, `v3_plane_slice`, `stream_cascade_v2_compat_blocks`,
 /// `lookup_swizzled_tile_in_plane`, `decode_swizzled_tile_rows_f64`, `lookup_v3_block_body_in_plane`,
 /// `decode_split3_two_plane_block64`, `decode_v3_single_block_to_f64`, `fwht64_ortho_f64`.
 fn decode_row_from_v3_payload(
@@ -131,21 +131,21 @@ fn decode_row_from_v3_payload(
         None => None,
     };
     if let Some((eb, sb)) = split3_b_slice {
-        if (eb.plane_flags & PLANE_FLAG_INDEXED_BLOCKS) == 0 && is_subfmt7_split3_plane_b(sb) {
+        if (eb.plane_flags & PLANE_FLAG_INDEXED_BLOCKS) == 0 && is_split3_plane_b(sb) {
             if let Some(pa) = entries.iter().find(|e| {
                 (e.plane_flags & PLANE_FLAG_SIDEBAND) == 0
                     && (e.plane_flags & PLANE_FLAG_PLANE_B) == 0
-                    && (e.plane_flags & PLANE_FLAG_SWIZZLED_EV_OD) != 0
+                    && (e.plane_flags & PLANE_FLAG_SWIZZLED_EVEN_ODD) != 0
                     && v3_plane_slice(payload, e)
                         .ok()
                         .and_then(|s| parse_swizzled_tile_plane_header(s).ok())
                         .is_some_and(|sh| {
-                            sh.idx_offset == 0 && is_supported_lpb7_plane_a_subfmt(sh.subfmt)
+                            sh.idx_offset == 0 && is_supported_funnel_plane_a_subfmt(sh.subfmt)
                         })
             }) {
                 let pa_slice = v3_plane_slice(payload, pa)?;
                 let nat_dt = DtypeCode::from_u8(desc.native_dtype).unwrap_or(DtypeCode::BF16);
-                decode_subfmt7_split3_row_f64(
+                decode_funnel_plane_b_row_f64(
                     nat_dt,
                     pa_slice,
                     sb,
@@ -196,7 +196,7 @@ fn decode_row_from_v3_payload(
             }
             continue;
         }
-        if e.encoding == ENC_TCAS_V2_COMPAT {
+        if e.encoding == ENC_LEGACY_CASCADE_V2_COMPAT {
             stream_v2_compat_blocks_f64(desc, e, pslice, total_elems, |base, vals, valid| {
                 if base >= row_end {
                     return Ok(false);
@@ -214,7 +214,7 @@ fn decode_row_from_v3_payload(
             continue;
         }
 
-        if (e.plane_flags & PLANE_FLAG_SWIZZLED_EV_OD) != 0 {
+        if (e.plane_flags & PLANE_FLAG_SWIZZLED_EVEN_ODD) != 0 {
             let shdr = parse_swizzled_tile_plane_header(pslice)?;
             let nat_dt = DtypeCode::from_u8(desc.native_dtype).unwrap_or(DtypeCode::BF16);
             let elem_dt = DtypeCode::from_u8(if e.elem_dtype != 0 {
@@ -223,11 +223,11 @@ fn decode_row_from_v3_payload(
                 desc.native_dtype
             })
             .unwrap_or(nat_dt);
-            let blks_per_row = (shdr.blks_per_row as usize).max(k.div_ceil(64)).max(1);
+            let blocks_per_row = (shdr.blocks_per_row as usize).max(k.div_ceil(64)).max(1);
             let tile_m = row / 16;
             let r_in_tile = row % 16;
-            for col_blk in 0..blks_per_row {
-                let tile_id = tile_m * blks_per_row + col_blk;
+            for col_blk in 0..blocks_per_row {
+                let tile_id = tile_m * blocks_per_row + col_blk;
                 if let Some(t_idx) = lookup_swizzled_tile_in_plane(&shdr, pslice, tile_id)? {
                     let rows16 =
                         decode_swizzled_tile_rows_f64(pslice, &shdr, t_idx, nat_dt, elem_dt)?;
@@ -749,7 +749,7 @@ impl Lsi4Runtime {
                                         sm_dev,
                                         desc.sign_seed_u64,
                                         y_dev,
-                                        aux.tensor_scale_s2,
+                                        aux.tensor_scale_secondary,
                                         aux.post_scale_f32,
                                         cm as u32,
                                         k as u32,
@@ -846,7 +846,7 @@ impl Lsi4Runtime {
                                     std::ptr::null(),
                                     desc.sign_seed_u64,
                                     y_dev,
-                                    aux.tensor_scale_s2,
+                                    aux.tensor_scale_secondary,
                                     aux.post_scale_f32,
                                     v_rows as u32,
                                     k as u32,
@@ -955,7 +955,7 @@ impl Lsi4Runtime {
                                     sm_dev,
                                     desc.sign_seed_u64,
                                     y_dev,
-                                    aux.tensor_scale_s2,
+                                    aux.tensor_scale_secondary,
                                     aux.post_scale_f32,
                                     v_rows as u32,
                                     k as u32,
@@ -1009,7 +1009,7 @@ impl Lsi4Runtime {
                     aux.scale_mode,
                     COMP_SCALE_BLOCK2D_INV | COMP_SCALE_GROUP_ROWMAJ | COMP_SCALE_GROUP_KMAJ
                 )
-                || (aux.tensor_scale_s2_f64 - 1.0).abs() > 0.0;
+                || (aux.tensor_scale_secondary_f64 - 1.0).abs() > 0.0;
             if has_special_aux && desc.transform_kind == 0 {
                 let aux_comp = AuxCompanionHost::load_with_vk(&aux, k, hip_ref, vk_ref, hip_stream)?;
                 let mut out_bytes = vec![0u8; y_byte_len];
@@ -1059,7 +1059,7 @@ impl Lsi4Runtime {
                 sign_mask_owned.as_deref(),
                 desc.sign_seed_u64,
                 &mut out_bytes,
-                aux.post_scale_f64 * aux.tensor_scale_s2_f64,
+                aux.post_scale_f64 * aux.tensor_scale_secondary_f64,
                 v_rows,
                 k,
                 n,
@@ -1284,7 +1284,7 @@ impl Lsi4Runtime {
                         k: kp,
                         native_dtype,
                         sign_seed_u64,
-                        tensor_scale_s2,
+                        tensor_scale_secondary,
                         post_scale_f32,
                         ..
                     } => {
@@ -1299,7 +1299,7 @@ impl Lsi4Runtime {
                             std::ptr::null(),
                             sign_seed_u64,
                             y_dev,
-                            tensor_scale_s2,
+                            tensor_scale_secondary,
                             post_scale_f32,
                             vr,
                             kp,
@@ -1317,7 +1317,7 @@ impl Lsi4Runtime {
                         k: kp,
                         native_dtype,
                         sign_seed_u64,
-                        tensor_scale_s2,
+                        tensor_scale_secondary,
                         post_scale_f32,
                         ..
                     } => {
@@ -1331,7 +1331,7 @@ impl Lsi4Runtime {
                             sign_mask_dev,
                             sign_seed_u64,
                             y_dev,
-                            tensor_scale_s2,
+                            tensor_scale_secondary,
                             post_scale_f32,
                             vr,
                             kp,
@@ -1346,7 +1346,7 @@ impl Lsi4Runtime {
                         k: kp,
                         native_dtype,
                         sign_seed_u64,
-                        tensor_scale_s2,
+                        tensor_scale_secondary,
                         post_scale_f32,
                         ..
                     } => {
@@ -1368,7 +1368,7 @@ impl Lsi4Runtime {
                                 sm_dev,
                                 sign_seed_u64,
                                 y_dev,
-                                tensor_scale_s2,
+                                tensor_scale_secondary,
                                 post_scale_f32,
                                 cm as u32,
                                 kp as u32,
@@ -1460,7 +1460,7 @@ impl Lsi4Runtime {
             }
             PtrLocation::Host => {
                 let s = unsafe { std::slice::from_raw_parts(token_ids_ptr as *const u8, ids_bytes) };
-                let buf = if vk_embed.is_d2p_subfmt32 && id_d == LSI4_DTYPE_I64 {
+                let buf = if vk_embed.is_bf16_two_plane && id_d == LSI4_DTYPE_I64 {
                     let mut narrowed = Vec::<u32>::with_capacity(n as usize);
                     for tok in 0..(n as usize) {
                         let tid = read_token_id_i64(s, tok, id_d)?;
@@ -1558,7 +1558,7 @@ impl Lsi4Runtime {
         n_tokens: u32,
         hip_stream: *mut c_void,
     ) -> Result<(), String> {
-        if let Some(ref merged) = vk_mc_embed.merged_d2p_embed {
+        if let Some(ref merged) = vk_mc_embed.merged_bf16_two_plane_embed {
             return self.exec_vulkan_embed_plan_with_loc(
                 vk,
                 merged,
@@ -1585,8 +1585,8 @@ impl Lsi4Runtime {
             }
         }
 
-        let any_d2p_sub32 = vk_mc_embed.chunks.iter().any(|(_, c)| c.is_d2p_subfmt32);
-        if any_d2p_sub32 && matches!(ids_loc, PtrLocation::Host) {
+        let any_bf16_two_plane = vk_mc_embed.chunks.iter().any(|(_, c)| c.is_bf16_two_plane);
+        if any_bf16_two_plane && matches!(ids_loc, PtrLocation::Host) {
             let s = unsafe { std::slice::from_raw_parts(token_ids_ptr as *const u8, ids_bytes) };
             let mut tids_i64 = Vec::<i64>::with_capacity(n as usize);
             for tok in 0..(n as usize) {

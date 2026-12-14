@@ -21,7 +21,7 @@
 //     5. lsi4_cdna_exact_funnel_mark_surv_f32: Pass-2 survivor filter retaining every vocabulary
 //        row whose Cauchy-Schwarz upper bound meets or exceeds max_lb[tok].
 //     6. Six <16,384-byte .text Wave64 100% Matrix-Core ExactFunnel kernels:
-//        - lsi4_cdna_funnel_plane_a_mc_f32 & lsi4_cdna_funnel_subfmt7_pa_mc_f32 (Pass-1 Plane-A)
+//        - lsi4_cdna_funnel_plane_a_mc_f32 & lsi4_cdna_funnel_int8_plane_a_mc_f32 (Pass-1 Plane-A)
 //        - lsi4_cdna_funnel_pass3_{mc,fp32_mc} & lsi4_cdna_funnel_subfmt7_p3_{mc,fp32_mc}
 //          (Pass-3 packed 16-row survivor replay & dense two-plane Matrix-Core evaluation).
 //
@@ -390,7 +390,7 @@ static __attribute__((always_inline)) u32 decode_funnel_block64_or_raw_f32_bits_
                : ((enc_a == LSI4_GPU_ENC_F16_CAST) ? LSI4_GPU_DTYPE_F16
                : ((enc_a == LSI4_GPU_ENC_F32_CAST) ? LSI4_GPU_DTYPE_F32 : native_dtype));
     } else if ((ALLOW_SPLIT3 && enc_a == LSI4_GPU_ENC_SPLIT3_BF16)
-               || (ALLOW_CLZ_KB1 && enc_a == LSI4_GPU_ENC_BAOST4_CLZ_KB1)) {
+               || (ALLOW_CLZ_KB1 && enc_a == LSI4_GPU_ENC_BIT_ALIGNED_OCTAVE_2OF4_CLZ)) {
         u32 hdr = cdna_funnel_u32_at_byte_clamped(planes_u32, max_words, off_a);
         u32 e_max = hdr & 0xFFFFu;
         u32 hdr_flags = (hdr >> 16u) & 0xFFu;
@@ -414,7 +414,7 @@ static __attribute__((always_inline)) u32 decode_funnel_block64_or_raw_f32_bits_
         bool is_esc = (mask64_test_bit_v3(e_lo, e_hi, lane64) != 0u);
         u32 coded_idx = lane64 - mask64_popcnt_below_v3(s_lo, s_hi, lane64);
         u32 esc_idx = mask64_popcnt_below_v3(e_lo, e_hi, lane64);
-        if (ALLOW_CLZ_KB1 && (!ALLOW_SPLIT3 || enc_a == LSI4_GPU_ENC_BAOST4_CLZ_KB1)) {
+        if (ALLOW_CLZ_KB1 && (!ALLOW_SPLIT3 || enc_a == LSI4_GPU_ENC_BIT_ALIGNED_OCTAVE_2OF4_CLZ)) {
             u32 L_bits = 1u + de_bits + P_bits;
             if (is_esc) {
                 use_raw = true;
@@ -555,16 +555,16 @@ static __attribute__((always_inline)) void decode_funnel_elem_sig32_cdna(
                         dir_sub = opaque_u32_v((bm >> 8u) & 0xFFu);
                         b_idx = opaque_u32_v(bm & 0xFFu);
                     }
-                    if (dir_sub != LSI4_GPU_TILE_SUBFMT_T0_ZERO && b_idx < opaque_u32_v(mc_plan_u32[LSI4_MC_WORD_BUCKET_COUNT])) {
+                    if (dir_sub != LSI4_GPU_TILE_SUBFMT_ZERO && b_idx < opaque_u32_v(mc_plan_u32[LSI4_MC_WORD_BUCKET_COUNT])) {
                         u32 bbase = LSI4_MC_HEADER_WORDS + b_idx * LSI4_MC_BUCKET_WORDS;
-                        u32 cfg4 = mc_plan_u32[bbase + LSI4_MC_BKT_CFG4];
-                        if (opaque_u32_v(cfg4 & 0xFFu) == LSI4_GPU_TILE_SUBFMT_T4_WMMA_IU8_DENSE) {
+                        u32 cfg4 = mc_plan_u32[bbase + LSI4_MC_BUCKET_TILE_FORMAT_CFG];
+                        if (opaque_u32_v(cfg4 & 0xFFu) == LSI4_GPU_TILE_SUBFMT_DENSE_INT8) {
                             scale_fmt = opaque_u32_v((cfg4 >> 8u) & 0xFFu);
                             va_slices = opaque_u32_v((cfg4 >> 16u) & 0xFFu);
-                            is_h64_out = (mc_plan_u32[bbase + LSI4_MC_BKT_CFG5] >> 8u) & 1u;
-                            p_off = mc_plan_u32[bbase + LSI4_MC_BKT_PLANE_OFF];
-                            va_rel = mc_plan_u32[bbase + LSI4_MC_BKT_VA_REL_OFF];
-                            sc_rel = mc_plan_u32[bbase + LSI4_MC_BKT_SCALE_REL_OFF];
+                            is_h64_out = (mc_plan_u32[bbase + LSI4_MC_BUCKET_ELEM_BASIS_CFG] >> 8u) & 1u;
+                            p_off = mc_plan_u32[bbase + LSI4_MC_BUCKET_PLANE_OFF];
+                            va_rel = mc_plan_u32[bbase + LSI4_MC_BUCKET_WEIGHT_SLICE_REL_OFF];
+                            sc_rel = mc_plan_u32[bbase + LSI4_MC_BUCKET_SCALE_REL_OFF];
                             run_swiz = true;
                         }
                     }
@@ -581,7 +581,7 @@ static __attribute__((always_inline)) void decode_funnel_elem_sig32_cdna(
                         u32 idx_rel = cdna_funnel_u32_at_byte_clamped(planes_u32, max_words, p_off + 28u);
                         scale_fmt = opaque_u32_v((w1 >> 8u) & 0xFFu);
                         va_slices = opaque_u32_v((w1 >> 16u) & 0xFFu);
-                        if (opaque_u32_v(w1 & 0xFFu) == LSI4_GPU_TILE_SUBFMT_T4_WMMA_IU8_DENSE && idx_rel == 0u && tile_id < tcnt) {
+                        if (opaque_u32_v(w1 & 0xFFu) == LSI4_GPU_TILE_SUBFMT_DENSE_INT8 && idx_rel == 0u && tile_id < tcnt) {
                             t_idx = tile_id;
                             run_swiz = true;
                         }
@@ -728,14 +728,14 @@ static __attribute__((always_inline)) void peel_mfma_iu8_subblock_cdna(
 
         const u32* act_gmem = ptr_add_u32_masked(
             act_src, (((tok_valid_u != 0u) ? tok_n : 0u) * num_b64 + blk64) * CDNA_ACT_TILE_U32_STRIDE);
-        if (__builtin_amdgcn_ballot_w64(((tok_valid_u != 0u) ? act_gmem[LSI4_CDNA_ACT_MX_BITS_WORD] : 0u) != 0u) == 0ULL) {
+        if (__builtin_amdgcn_ballot_w64(((tok_valid_u != 0u) ? act_gmem[LSI4_CDNA_ACT_MAX_ABS_BITS_WORD] : 0u) != 0u) == 0ULL) {
             continue;
         }
         u32 act_flags = (tok_valid_u != 0u) ? act_gmem[LSI4_CDNA_ACT_FLAGS_WORD] : 0u;
         u32 sk_b1_u = (__builtin_amdgcn_ballot_w64((tok_valid_u != 0u) && ((act_flags & 8u) == 0u)) == 0ULL) ? 1u : 0u;
         u32 b0_u = (__builtin_amdgcn_ballot_w64((tok_valid_u != 0u) && ((act_flags & (1u << (8u + g))) != 0u)) != 0ULL) ? 1u : 0u;
         bool sx_z_b = false;
-        i32 sx16_exp = ieee_pow2_bits_to_exp2_int((tok_valid_u != 0u) ? act_gmem[LSI4_CDNA_ACT_G_SX16_OFF + g] : 0u, sx_z_b);
+        i32 sx16_exp = ieee_pow2_bits_to_exp2_int((tok_valid_u != 0u) ? act_gmem[LSI4_CDNA_ACT_GROUP_SCALE_X16_OFF + g] : 0u, sx_z_b);
         // pfl: bit0=dom_match, bit1=tok_valid_nz, bit2=skip_b1, bit3=b0_any
         u32 pfl = opaque_u32_v(dm_u | (((tok_valid_u != 0u) && !sx_z_b) ? 2u : 0u) | (sk_b1_u << 2u) | (b0_u << 3u));
         u32 n_bl_s = (u32)__builtin_amdgcn_readfirstlane((b0_u != 0u) ? 3u : ((sk_b1_u != 0u) ? 1u : 2u));
@@ -1010,7 +1010,7 @@ static __attribute__((always_inline)) void run_cdna_funnel_pass3_mc(
     u32 max_words = (planes_len + 3u) >> 2u;
     const u32* mc_plan_u32 = IS_SUBFMT7_FAM ? load_vptr_u32_v3(plan_desc_u32, LSI4_V3_DESC_MC_PLAN_PTR_LO) : nullptr;
     u32 static_flags = opaque_u32_v(plan_desc_u32[LSI4_V3_DESC_STATIC_FLAGS]);
-    u32 comp_cfg0 = opaque_u32_v(plan_desc_u32[LSI4_V3_DESC_COMP_CFG0]);
+    u32 comp_cfg0 = opaque_u32_v(plan_desc_u32[LSI4_V3_DESC_COMPANION_DTYPE_CFG]);
     bool per_row_comp_only = ((static_flags & 2u) != 0u)
         && (opaque_u32_v((comp_cfg0 >> 16u) & 0xFFu) == LSI4_GPU_COMP_SCALE_PER_ROW)
         && (opaque_u32_v((comp_cfg0 >> 8u) & 0xFFu) == 0u);
@@ -1217,7 +1217,7 @@ void lsi4_cdna_funnel_plane_a_mc_f32(
     if (planes_len == 0u) return;
     u32 max_words = (planes_len + 3u) >> 2u;
     u32 static_flags = opaque_u32_v(plan_desc_u32[LSI4_V3_DESC_STATIC_FLAGS]);
-    u32 comp_cfg0 = opaque_u32_v(plan_desc_u32[LSI4_V3_DESC_COMP_CFG0]);
+    u32 comp_cfg0 = opaque_u32_v(plan_desc_u32[LSI4_V3_DESC_COMPANION_DTYPE_CFG]);
     bool per_row_comp_only = ((static_flags & 2u) != 0u)
         && (opaque_u32_v((comp_cfg0 >> 16u) & w64_vgpr_const(0xFFu)) == LSI4_GPU_COMP_SCALE_PER_ROW)
         && (opaque_u32_v((comp_cfg0 >> 8u) & w64_vgpr_const(0xFFu)) == 0u);
@@ -1300,7 +1300,7 @@ void lsi4_cdna_funnel_plane_a_mc_f32(
 // Used by: engine/src/backends/hip/kernel_launchers.rs::fn_cdna_funnel_subfmt7_pa_mc.
 // Calls: cdna_mfma_iu8_k64, finish_funnel_plane_a_epilogue_cdna.
 extern "C" __attribute__((amdgpu_kernel, amdgpu_flat_work_group_size(64, 64)))
-void lsi4_cdna_funnel_subfmt7_pa_mc_f32(
+void lsi4_cdna_funnel_int8_plane_a_mc_f32(
     const u32* __restrict__ planes_u32,
     const u32* __restrict__ plan_desc_u32,
     const u32* __restrict__ act_nat_tiles_u32,
@@ -1349,7 +1349,7 @@ void lsi4_cdna_funnel_subfmt7_pa_mc_f32(
     const u32* tile_dir_u32 = load_vptr_u32_v3(mc_plan_u32, LSI4_MC_WORD_TILE_DIR_PTR_LO);
     u32 bkt_cnt = opaque_u32_v(mc_plan_u32[LSI4_MC_WORD_BUCKET_COUNT]);
     u32 static_flags = opaque_u32_v(plan_desc_u32[LSI4_V3_DESC_STATIC_FLAGS]);
-    u32 comp_cfg0 = opaque_u32_v(plan_desc_u32[LSI4_V3_DESC_COMP_CFG0]);
+    u32 comp_cfg0 = opaque_u32_v(plan_desc_u32[LSI4_V3_DESC_COMPANION_DTYPE_CFG]);
     bool per_row_comp_only = ((static_flags & 2u) != 0u)
         && (opaque_u32_v((comp_cfg0 >> 16u) & 0xFFu) == LSI4_GPU_COMP_SCALE_PER_ROW)
         && (opaque_u32_v((comp_cfg0 >> 8u) & 0xFFu) == 0u);
@@ -1375,28 +1375,28 @@ void lsi4_cdna_funnel_subfmt7_pa_mc_f32(
             dir_sub = opaque_u32_v((bmeta >> 8u) & 0xFFu);
             b_idx = opaque_u32_v(bmeta & 0xFFu);
         }
-        if (dir_sub == LSI4_GPU_TILE_SUBFMT_T0_ZERO || b_idx >= bkt_cnt) continue;
+        if (dir_sub == LSI4_GPU_TILE_SUBFMT_ZERO || b_idx >= bkt_cnt) continue;
         u32 bbase = LSI4_MC_HEADER_WORDS + b_idx * LSI4_MC_BUCKET_WORDS;
-        u32 cfg4 = opaque_u32_v(mc_plan_u32[bbase + LSI4_MC_BKT_CFG4]);
-        if (opaque_u32_v(cfg4 & 0xFFu) != LSI4_GPU_TILE_SUBFMT_T4_WMMA_IU8_DENSE) continue;
+        u32 cfg4 = opaque_u32_v(mc_plan_u32[bbase + LSI4_MC_BUCKET_TILE_FORMAT_CFG]);
+        if (opaque_u32_v(cfg4 & 0xFFu) != LSI4_GPU_TILE_SUBFMT_DENSE_INT8) continue;
         u32 scale_fmt = opaque_u32_v((cfg4 >> 8u) & 0xFFu);
         u32 va_slices = opaque_u32_v((cfg4 >> 16u) & 0xFFu);
-        u32 is_h64 = (mc_plan_u32[bbase + LSI4_MC_BKT_CFG5] >> 8u) & 1u;
-        u32 p_off = mc_plan_u32[bbase + LSI4_MC_BKT_PLANE_OFF];
-        u32 va_rel = mc_plan_u32[bbase + LSI4_MC_BKT_VA_REL_OFF];
-        u32 sc_rel = mc_plan_u32[bbase + LSI4_MC_BKT_SCALE_REL_OFF];
+        u32 is_h64 = (mc_plan_u32[bbase + LSI4_MC_BUCKET_ELEM_BASIS_CFG] >> 8u) & 1u;
+        u32 p_off = mc_plan_u32[bbase + LSI4_MC_BUCKET_PLANE_OFF];
+        u32 va_rel = mc_plan_u32[bbase + LSI4_MC_BUCKET_WEIGHT_SLICE_REL_OFF];
+        u32 sc_rel = mc_plan_u32[bbase + LSI4_MC_BUCKET_SCALE_REL_OFF];
         u32 sc_stride = (scale_fmt == 1u) ? 32u : ((scale_fmt == 2u || scale_fmt == 3u) ? 64u : ((scale_fmt == 4u) ? 128u : ((scale_fmt == 5u) ? 16u : 0u)));
         const u32* sc_ptr = planes_u32 + ((p_off + sc_rel + t_idx * sc_stride) >> 2u);
         const i32x2* va_base = (const i32x2*)(planes_u32 + ((p_off + va_rel + t_idx * va_slices * 256u) >> 2u));
         const u32* act_src = (is_h64 != 0u) ? act_h64_tiles_u32 : act_nat_tiles_u32;
         if (act_src == nullptr) continue;
         const u32* act_gmem = ptr_add_u32_masked(act_src, (((tok_valid_u != 0u) ? tok_n : 0u) * num_b64 + blk64) * CDNA_ACT_TILE_U32_STRIDE);
-        if (__builtin_amdgcn_ballot_w64(((tok_valid_u != 0u) ? act_gmem[LSI4_CDNA_ACT_MX_BITS_WORD] : 0u) != 0u) == 0ULL) continue;
+        if (__builtin_amdgcn_ballot_w64(((tok_valid_u != 0u) ? act_gmem[LSI4_CDNA_ACT_MAX_ABS_BITS_WORD] : 0u) != 0u) == 0ULL) continue;
         u32 act_flags = (tok_valid_u != 0u) ? act_gmem[LSI4_CDNA_ACT_FLAGS_WORD] : 0u;
         bool skip_b1 = (__builtin_amdgcn_ballot_w64((tok_valid_u != 0u) && ((act_flags & 8u) == 0u)) == 0ULL);
         bool b0_any = (__builtin_amdgcn_ballot_w64((tok_valid_u != 0u) && ((act_flags & 1u) != 0u)) != 0ULL);
         bool sx_zero = false;
-        i32 sx16_exp = ieee_pow2_bits_to_exp2_int((tok_valid_u != 0u) ? act_gmem[LSI4_CDNA_ACT_SX16_WORD] : 0u, sx_zero);
+        i32 sx16_exp = ieee_pow2_bits_to_exp2_int((tok_valid_u != 0u) ? act_gmem[LSI4_CDNA_ACT_SCALE_X16_WORD] : 0u, sx_zero);
         u32 sfl = opaque_u32_v((((tok_valid_u != 0u) && !sx_zero) ? 1u : 0u) | (skip_b1 ? 2u : 0u) | (b0_any ? 4u : 0u));
 
         i32x2 lo8 = va_base[group * 32u + id16];
@@ -1516,7 +1516,7 @@ void lsi4_cdna_funnel_pass3_fp32_mc(
 // Used by: engine/src/backends/hip/kernel_launchers.rs::fn_cdna_funnel_subfmt7_p3_mc.
 // Calls: run_cdna_funnel_pass3_mc<false, true>.
 extern "C" __attribute__((amdgpu_kernel, amdgpu_flat_work_group_size(64, 64)))
-void lsi4_cdna_funnel_subfmt7_p3_mc(
+void lsi4_cdna_funnel_int8_pass3_mc(
     const u32* __restrict__ planes_u32,
     const u32* __restrict__ plan_desc_u32,
     const u32* __restrict__ surv_indices,
@@ -1546,7 +1546,7 @@ void lsi4_cdna_funnel_subfmt7_p3_mc(
 // Used by: engine/src/backends/hip/kernel_launchers.rs::fn_cdna_funnel_subfmt7_p3_fp32_mc.
 // Calls: run_cdna_funnel_pass3_mc<true, true>.
 extern "C" __attribute__((amdgpu_kernel, amdgpu_flat_work_group_size(64, 64)))
-void lsi4_cdna_funnel_subfmt7_p3_fp32_mc(
+void lsi4_cdna_funnel_int8_pass3_fp32_mc(
     const u32* __restrict__ planes_u32,
     const u32* __restrict__ plan_desc_u32,
     const u32* __restrict__ surv_indices,

@@ -458,7 +458,7 @@ impl std::ops::Deref for CachedBytes<'_> {
 /// Validated, byte-sized, residency-classified companion tensor bundle derived from `TensorRuntimeDesc`
 /// and optional `Lsi4AuxTensors`.
 ///
-/// Folds scalar `.weight_scale` and `.weight_scale_2` multipliers directly into `tensor_scale_s2` while
+/// Folds scalar `.weight_scale` and `.weight_scale_2` multipliers directly into `tensor_scale_secondary` while
 /// recording exact byte lengths, `COMP_SCALE_*` layout modes, and `AutoGPTQ` v1 (`qzeros + 1`, `k_major`)
 /// flags for non-scalar companions.
 ///
@@ -467,8 +467,8 @@ impl std::ops::Deref for CachedBytes<'_> {
 /// Calls: `ResolvedAux::default`.
 #[derive(Clone, Debug)]
 pub(super) struct ResolvedAux {
-    pub(super) tensor_scale_s2: f32,
-    pub(super) tensor_scale_s2_f64: f64,
+    pub(super) tensor_scale_secondary: f32,
+    pub(super) tensor_scale_secondary_f64: f64,
     pub(super) post_scale_f32: f32,
     pub(super) post_scale_f64: f64,
     pub(super) scale_dtype: u8,
@@ -503,8 +503,8 @@ impl Default for ResolvedAux {
     /// Calls: `std::ptr::null`.
     fn default() -> Self {
         Self {
-            tensor_scale_s2: 1.0,
-            tensor_scale_s2_f64: 1.0,
+            tensor_scale_secondary: 1.0,
+            tensor_scale_secondary_f64: 1.0,
             post_scale_f32: 1.0,
             post_scale_f64: 1.0,
             scale_dtype: 0,
@@ -729,7 +729,7 @@ impl<'a> AuxCompanionHost<'a> {
         self.scale.is_some() || self.qzeros.is_some() || self.g_idx.is_some()
     }
 
-    /// Evaluate the exact 64-bit float (`f64`) companion-tensor scale (excluding `tensor_scale_s2`)
+    /// Evaluate the exact 64-bit float (`f64`) companion-tensor scale (excluding `tensor_scale_secondary`)
     /// at global coordinate `(rg, kg)`.
     ///
     /// Used by: `Self::scale_at` and `plan_binder` `NAT_CSR` companion scaling.
@@ -774,7 +774,7 @@ impl<'a> AuxCompanionHost<'a> {
 
     /// Evaluate the exact 64-bit float (`f64`) multiplicative weight scale at global coordinate `(rg, kg)`.
     ///
-    /// Mathematical exactness: Multiplies `tensor_scale_s2` by the companion element at `s_idx`
+    /// Mathematical exactness: Multiplies `tensor_scale_secondary` by the companion element at `s_idx`
     /// without intermediate `f32` truncation when `scale_dtype == LSI4_DTYPE_F64`.
     ///
     /// Used by: `apply_v3_qzeros_bilinear_f64`, `apply_v3_qzeros_bilinear_f32`, row-envelope bounds,
@@ -782,7 +782,7 @@ impl<'a> AuxCompanionHost<'a> {
     /// Calls: `Self::comp_elem_scale_at`.
     #[inline]
     pub(super) fn scale_at(&self, rg: usize, kg: usize, m_total: usize, k_cols: usize) -> f64 {
-        self.aux.tensor_scale_s2_f64 * self.comp_elem_scale_at(rg, kg, m_total, k_cols)
+        self.aux.tensor_scale_secondary_f64 * self.comp_elem_scale_at(rg, kg, m_total, k_cols)
     }
 
     /// Evaluate the exact 64-bit float (`f64`) additive zero-point at global coordinate `(rg, kg)`.

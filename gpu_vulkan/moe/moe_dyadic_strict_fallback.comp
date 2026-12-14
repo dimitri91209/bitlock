@@ -70,7 +70,7 @@ layout(push_constant) uniform MoeStrictPush {
     uint out_dtype_flags;
     uint down_scale_bits;
     uint call_flags;
-} pc;
+} push_consts;
 
 // Shared memory (worst-case at LSI4_VK_SPEC_LOCAL_SIZE_X = 256):
 //   64 B (s_route_row) + 1,024 B (s_gate_f32 on Modes 0/2) + 2,048 B (s_wht)
@@ -166,9 +166,9 @@ void eval_strict_proj_tile_coop(
         acc_out[e] = moe_strict_acc_zero();
         nf_out[e] = 0u;
     }
-    if (route_count == 0u || pc.k_dim == 0u) return;
+    if (route_count == 0u || push_consts.k_dim == 0u) return;
 
-    uint K = pc.k_dim;
+    uint K = push_consts.k_dim;
     uint num_b64 = (K + 63u) >> 6u;
     uint row_off = exp_table_buf.data[pbase + LSI4_VK_MOE_W_ROW_OFFSET];
     uint M_total = exp_table_buf.data[pbase + LSI4_VK_MOE_W_M_TOTAL_ROWS];
@@ -234,7 +234,7 @@ void eval_strict_proj_tile_coop(
                 StickyAccI64 w_acc = sticky_acc_i64_zero();
                 uint w_nf = 0u, w_nz = 0u;
                 bool w_h64 = false;
-                if (rm_local < pc.out_dim && row_g < M_total && col < K) {
+                if (rm_local < push_consts.out_dim && row_g < M_total && col < K) {
                     LSI4_DECODE_STRICT_WEIGHT_STICKY(
                         LSI4_MS_PLANES_READ, LSI4_MS_MC_READ, LSI4_MS_DIR_READ, LSI4_MS_PLANES_READ,
                         LSI4_MS_SC_READ, LSI4_MS_ZP_READ, LSI4_MS_GI_READ,
@@ -263,7 +263,7 @@ void eval_strict_proj_tile_coop(
                 uint t_loc = idx & 15u;
                 uint rm_local = local_tile_m * 16u + r_loc;
                 uint row_g = wg_m_base + r_loc;
-                if (t_loc < route_count && rm_local < pc.out_dim && row_g < M_total) {
+                if (t_loc < route_count && rm_local < push_consts.out_dim && row_g < M_total) {
                     for (uint kc = 0u; kc < k_lim; ++kc) {
                         uint w_i = r_loc * 16u + kc;
                         StickyAccI64 w_acc = StickyAccI64(
@@ -297,7 +297,7 @@ void eval_strict_proj_tile_coop(
             uint idx = lid + e * LSI4_VK_SPEC_LOCAL_SIZE_X;
             uint r_loc = idx >> 4u;
             uint row_g = wg_m_base + r_loc;
-            bool v_r = (local_tile_m * 16u + r_loc < pc.out_dim) && (row_g < M_total);
+            bool v_r = (local_tile_m * 16u + r_loc < push_consts.out_dim) && (row_g < M_total);
             h_it[e] = (do_h64_csr && v_r) ? LSI4_MOE_READ(mc_ref, h_ro + row_g) : 0u;
             h_end[e] = (do_h64_csr && v_r) ? LSI4_MOE_READ(mc_ref, h_ro + row_g + 1u) : 0u;
         }
@@ -334,7 +334,7 @@ void eval_strict_proj_tile_coop(
                         uint r_loc = idx >> 4u;
                         uint t_loc = idx & 15u;
                         uint row_g = wg_m_base + r_loc;
-                        if (local_tile_m * 16u + r_loc < pc.out_dim
+                        if (local_tile_m * 16u + r_loc < push_consts.out_dim
                             && row_g < M_total
                             && t_loc >= t_base
                             && t_loc < min(t_base + TOK_STEP, tok_cnt_wg)) {
@@ -385,7 +385,7 @@ void eval_strict_proj_tile_coop(
                         StickyAccI64 w_acc = sticky_acc_i64_zero();
                         uint w_nf = 0u, w_nz = 0u;
                         bool w_h64 = false;
-                        if (rm_local < pc.out_dim && row_g < M_total && col < K) {
+                        if (rm_local < push_consts.out_dim && row_g < M_total && col < K) {
                             LSI4_DECODE_STRICT_WEIGHT_STICKY(
                                 LSI4_MS_PLANES_READ, LSI4_MS_MC_READ, LSI4_MS_DIR_READ, LSI4_MS_PLANES_READ,
                                 LSI4_MS_SC_READ, LSI4_MS_ZP_READ, LSI4_MS_GI_READ,
@@ -414,7 +414,7 @@ void eval_strict_proj_tile_coop(
                         uint t_loc = idx & 15u;
                         uint rm_local = local_tile_m * 16u + r_loc;
                         uint row_g = wg_m_base + r_loc;
-                        if (rm_local < pc.out_dim
+                        if (rm_local < push_consts.out_dim
                             && row_g < M_total
                             && t_loc >= t_base
                             && t_loc < min(t_base + TOK_STEP, tok_cnt_wg)) {
@@ -478,7 +478,7 @@ void eval_strict_proj_tile_coop(
         uint t_loc = idx & 15u;
         uint rm_local = local_tile_m * 16u + r_loc;
         uint row_g = wg_m_base + r_loc;
-        if (t_loc >= route_count || rm_local >= pc.out_dim || row_g >= M_total) continue;
+        if (t_loc >= route_count || rm_local >= push_consts.out_dim || row_g >= M_total) continue;
 
         uint tok_base = s_route_row[t_loc] * K;
         if (do_nat_csr) {
@@ -555,7 +555,7 @@ void eval_strict_proj_tile_coop(
 void main() {
     uint tile_z = gl_WorkGroupID.z;
     uint active_tiles = counters_buf.data[0];
-    if (tile_z >= active_tiles || pc.out_dim == 0u) return;
+    if (tile_z >= active_tiles || push_consts.out_dim == 0u) return;
 
     uvec4 wl = worklist_buf.data[tile_z];
     uint eid = wl.x;
@@ -566,7 +566,7 @@ void main() {
 #if (LSI4_VK_MOE_STRICT_MODE == 0 || LSI4_VK_MOE_STRICT_MODE == 2)
     bool index_by_tok = true;
 #else
-    bool index_by_tok = (pc.call_flags & LSI4_VK_MOE_DOWN_INDEX_BY_TOK) != 0u;
+    bool index_by_tok = (push_consts.call_flags & LSI4_VK_MOE_DOWN_INDEX_BY_TOK) != 0u;
 #endif
     if (lid < 16u) {
         if (lid < route_count) {
@@ -579,7 +579,7 @@ void main() {
     barrier();
 
     uint exp_base = eid * LSI4_VK_MOE_EXPERT_WORDS;
-    uint act_dt = pc.act_dtype & 0xFFu;
+    uint act_dt = push_consts.act_dtype & 0xFFu;
     uint local_tile_m = gl_WorkGroupID.x;
 
 #if (LSI4_VK_MOE_STRICT_MODE == 0 || LSI4_VK_MOE_STRICT_MODE == 2)
@@ -593,7 +593,7 @@ void main() {
             uint r16 = idx >> 4u;
             uint loc = idx & 15u;
             uint rm_local = local_tile_m * 16u + r16;
-            if (loc < route_count && rm_local < pc.out_dim) {
+            if (loc < route_count && rm_local < push_consts.out_dim) {
 #if LSI4_VK_MOE_STRICT_MODE == 0
                 uint vb = encode_sticky_i64_or_nonfin_to_dtype_int(acc_arr[e], nf_arr[e], LSI4_GPU_DTYPE_F32);
 #else
@@ -602,12 +602,12 @@ void main() {
                 if (gu == 0u) {
                     s_gate_f32[idx] = vb;
                 } else {
-                    uint sb = eval_swiglu_rounded_f32_bits_vk(s_gate_f32[idx], vb, pc.out_dtype_flags);
-                    bool scale_unit = (pc.down_scale_bits == 0x3F800000u) || (pc.down_scale_bits == 0u);
-                    if (!scale_unit) sb = ieee_f32_mul_bits_int(sb, pc.down_scale_bits);
-                    uint dt_raw = pc.out_dtype_flags & 0xFFu;
+                    uint sb = eval_swiglu_rounded_f32_bits_vk(s_gate_f32[idx], vb, push_consts.out_dtype_flags);
+                    bool scale_unit = (push_consts.down_scale_bits == 0x3F800000u) || (push_consts.down_scale_bits == 0u);
+                    if (!scale_unit) sb = ieee_f32_mul_bits_int(sb, push_consts.down_scale_bits);
+                    uint dt_raw = push_consts.out_dtype_flags & 0xFFu;
                     bool write_f32 = (dt_raw == LSI4_GPU_DTYPE_F32) || !scale_unit;
-                    uint out_idx = (route_start + loc) * pc.out_dim + rm_local;
+                    uint out_idx = (route_start + loc) * push_consts.out_dim + rm_local;
                     if (write_f32) {
                         out_buf.data[out_idx] = sb;
                     } else {
@@ -621,8 +621,8 @@ void main() {
     }
 #else
     uint pbase = exp_base + 2u * LSI4_VK_MOE_PROJ_WORDS;
-    uint out_dt = pc.out_dtype_flags & 0xFFu;
-    bool direct_y = (pc.call_flags & LSI4_VK_MOE_DOWN_DIRECT_WRITE_Y) != 0u;
+    uint out_dt = push_consts.out_dtype_flags & 0xFFu;
+    bool direct_y = (push_consts.call_flags & LSI4_VK_MOE_DOWN_DIRECT_WRITE_Y) != 0u;
     MoeStrictAccT acc_arr[MAX_STRICT_ELEMS];
     uint nf_arr[MAX_STRICT_ELEMS];
     eval_strict_proj_tile_coop(pbase, local_tile_m, route_count, act_dt, acc_arr, nf_arr);
@@ -631,17 +631,17 @@ void main() {
         uint r16 = idx >> 4u;
         uint loc = idx & 15u;
         uint rm_local = local_tile_m * 16u + r16;
-        if (loc < route_count && rm_local < pc.out_dim) {
+        if (loc < route_count && rm_local < push_consts.out_dim) {
             uint r_slot = sorted_routes_buf.data[(route_start + loc) * 2u + 1u];
 #if LSI4_VK_MOE_STRICT_MODE == 1
             if (direct_y) {
                 uint enc = encode_sticky_i64_or_nonfin_to_dtype_int(acc_arr[e], nf_arr[e], out_dt);
-                uint out_idx = r_slot * pc.out_dim + rm_local;
+                uint out_idx = r_slot * push_consts.out_dim + rm_local;
                 if (out_dt == LSI4_GPU_DTYPE_F32) out_buf.data[out_idx] = enc;
                 else LSI4_ATOMIC_STORE_U16_SLOT(out_buf.data, out_idx, enc);
             } else {
                 StickySplitKPartI64 pt = sticky_part_i64_pack(acc_arr[e], nf_arr[e]);
-                uint dst = (r_slot * pc.out_dim + rm_local) * 4u;
+                uint dst = (r_slot * push_consts.out_dim + rm_local) * 4u;
                 out_buf.data[dst + 0u] = pt.acc_lo;
                 out_buf.data[dst + 1u] = pt.acc_hi;
                 out_buf.data[dst + 2u] = uint(pt.exp2);
@@ -650,13 +650,13 @@ void main() {
 #else
             if (direct_y) {
                 uint enc = encode_sticky_u128_or_nonfin_to_dtype_int(acc_arr[e], nf_arr[e], 0u, out_dt);
-                uint out_idx = r_slot * pc.out_dim + rm_local;
+                uint out_idx = r_slot * push_consts.out_dim + rm_local;
                 if (out_dt == LSI4_GPU_DTYPE_F32) out_buf.data[out_idx] = enc;
                 else LSI4_ATOMIC_STORE_U16_SLOT(out_buf.data, out_idx, enc);
             } else {
                 StickyAccI64 s64 = sticky_superacc_i128_to_sticky_i64(acc_arr[e]);
                 StickySplitKPartI64 pt = sticky_part_i64_pack(s64, nf_arr[e]);
-                uint dst = (r_slot * pc.out_dim + rm_local) * 4u;
+                uint dst = (r_slot * push_consts.out_dim + rm_local) * 4u;
                 out_buf.data[dst + 0u] = pt.acc_lo;
                 out_buf.data[dst + 1u] = pt.acc_hi;
                 out_buf.data[dst + 2u] = uint(pt.exp2);

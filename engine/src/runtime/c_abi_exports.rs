@@ -2651,7 +2651,7 @@ mod tests {
                 d.m_rows = m as u32;
                 d.k_cols = k as u32;
                 d.num_experts = ne as u32;
-                d.tensor_scale_s2 = 0.0625;
+                d.tensor_scale_secondary = 0.0625;
                 d.planes_byte_len = (ne * m * k) as u64;
                 d
             };

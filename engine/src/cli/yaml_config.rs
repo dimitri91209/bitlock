@@ -406,7 +406,7 @@ serve:
             vec!["fp4", "fp8", "int8"]
         );
 
-        for valid_lossless in ["compact", "bh7", "strict", "lossless"] {
+        for valid_lossless in ["compact", "output_referred", "bh7", "strict", "lossless"] {
             let ok_cfg = parse_yaml_str(&format!("mode: {}\n", valid_lossless))
                 .expect("parse lossless mode in bitlock.yaml");
             assert_eq!(ok_cfg.mode.as_deref(), Some(valid_lossless));

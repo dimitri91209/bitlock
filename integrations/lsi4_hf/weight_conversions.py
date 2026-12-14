@@ -175,7 +175,7 @@ def _build_passthrough_desc_bytes(meta: dict[str, Any], planes_byte_len: int) ->
     desc.num_experts = max(1, int(meta.get("num_experts", 1)))
     desc.disabled_dtypes_mask = 0
     desc.sign_seed_u64 = 0
-    desc.tensor_scale_s2 = 1.0
+    desc.tensor_scale_secondary = 1.0
     desc.post_scale_f32 = 1.0
     desc.input_scale_f32 = 1.0
     desc.downstream_alpha_f32 = 0.0

@@ -7,7 +7,7 @@
 //! lanes `0..15` and `half = 1` lanes `16..31`) matching AMD RDNA 4 (`gfx1201`/`gfx1200`) and
 //! AMD Instinct (`CDNA` `gfx942`/`gfx950`) `32`-bit integer Matrix-Core instructions across
 //! subformats `1..=21` (including direct-load `subfmt 20` `8`-octave `s8 + u4 + 2-of-4 u4`,
-//! `1,552`-byte byte-aligned `subfmt 21` `sm_byte + sh_nib`, and `32`-bit float `subfmt 15`),
+//! `1,552`-byte byte-aligned `subfmt 21` `sign_mant8_byte + shift4_nibble`, and `32`-bit float `subfmt 15`),
 //! plus exact `f64` reference tile decoding.
 //!
 //! Used by: `crate::codec::cascade_selector`, `crate::tops_cascade`, `crate::runtime`, and `engine/tests/`.
@@ -21,32 +21,32 @@ use crate::codec::descriptor_types::{
     subfmt_effective_peak_tops_rdna4, tile_scale_stride_bytes,
     total_elems_u32, write_swizzled_plane_logical_dims, AccuracyMode, BasisFlags,
     DisabledDtypesMask, DtypeCode, EncodingVariant, PlaneBuild, ResidencyHint,
-    RuntimeIntPrecisionTier, SwizzledTilePlaneHeader, TcasV3EncodeSpec, TcasV3Encoded, TensorRole,
-    TensorRuntimeDesc, TopsTierV3, TopsTierV3Stats, TransformKind, V3PayloadHeader, V3PlaneEntry,
-    CSR_PATCH_RECORD_BYTES_DEFAULT, DESC_FLAG_EV_OD_SINGLEBUF, DESC_FLAG_HAS_POST_SCALE_S_DOWN,
+    RuntimeIntPrecisionTier, SwizzledTilePlaneHeader, BitLockV3EncodeSpec, BitLockV3Encoded, TensorRole,
+    TensorRuntimeDesc, QuantTierV3, QuantTierV3Stats, TransformKind, V3PayloadHeader, V3PlaneEntry,
+    CSR_PATCH_RECORD_BYTES_DEFAULT, DESC_FLAG_EVEN_ODD_SINGLEBUF, DESC_FLAG_HAS_POST_SCALE,
     DESC_FLAG_HAS_QZEROS, DESC_FLAG_HAS_SCALE, DESC_FLAG_HAS_SCALE2, DESC_FLAG_HAS_SIGN_MASK,
     DESC_FLAG_HAS_WEIGHT_SCALE_INV, DESC_FLAG_HAS_W_SUM, DESC_FLAG_IS_PASSTHROUGH,
-    DESC_FLAG_STRICT, DESC_FLAG_TIED_EMBED_LM_HEAD, DESC_FLAG_USE_24_XLO, ENC_BLOCK_CSR_PATCH,
+    DESC_FLAG_STRICT, DESC_FLAG_TIED_EMBED_LM_HEAD, DESC_FLAG_USE_24BIT_ACT_LOW, ENC_BLOCK_CSR_PATCH,
     ENC_BLOCK_SCALES, ENC_DIRECT_NVFP4, ENC_FINE_SLICE_2OF4, ENC_MULTI_SLICE_INT4, ENC_SIGN_MASK,
     ENC_SPARSE_2OF4, ENC_STATIC_W_SUM, ENC_SWIZZLED_INT8, LSI4_DESC_MAGIC_V3,
     Lsi4DyadicOutlierStrip32, Lsi4OutlierTileEntry, PLANE_FLAG_CSR_PATCH, PLANE_FLAG_H64,
-    PLANE_FLAG_INDEXED_BLOCKS, PLANE_FLAG_SIDEBAND, PLANE_FLAG_SWIZZLED_EV_OD, PLANE_TIER_SCALE,
+    PLANE_FLAG_INDEXED_BLOCKS, PLANE_FLAG_SIDEBAND, PLANE_FLAG_SWIZZLED_EVEN_ODD, PLANE_TIER_SCALE,
     PLANE_TIER_SIGN_MASK, PLANE_TIER_W_SUM, TILE_SCALE_BF16_16, TILE_SCALE_BF16_PAIR_16,
     TILE_SCALE_EXP8_16, TILE_SCALE_F32_16, TILE_SCALE_F32_AFFINE_16, TILE_SCALE_NONE,
     TILE_SUBFMT_BF16_SPLIT15_6P6, TILE_SUBFMT_BF16_SPLIT8_6P5, TILE_SUBFMT_BF16_TAPERED10,
-    TILE_SUBFMT_BF16_TAPERED9, TILE_SUBFMT_BF16_SH2_SPLIT,
-    TILE_SUBFMT_BF16_D2P_PM4,
-    TILE_SUBFMT_PRELIM1_BF16_11B,
-    TILE_SUBFMT_PRELIM1_FP16_14B, TILE_SUBFMT_PRELIM1_FP32_27B,
-    TILE_SUBFMT_PRELIM1_FP8_7B, TILE_SUBFMT_T1_SWMMAC_IU4_2OF4, TILE_SUBFMT_T2_ASYM_AFFINE_IU4,
-    TILE_SUBFMT_T2_NVFP4_WMMA_IU8, TILE_SUBFMT_T2_SWMMAC_EVOD_DENSE, TILE_SUBFMT_T2_WMMA_IU4_DENSE,
-    TILE_SUBFMT_T3_SPARSE_FINE_IU4, TILE_SUBFMT_T4_DUAL_S4U4_SWMMAC,
-    TILE_SUBFMT_T4_SWMMAC_IU8_2OF4, TILE_SUBFMT_T4_WMMA_IU8_DENSE,
-    TILE_SUBFMT_T5_DIRECT_8OCT_IU8_IU4_SP4, TILE_SUBFMT_T5_DUAL_16B_IU8,
-    TILE_SUBFMT_T5_DYADIC_EXPDELTA_IU8, TILE_SUBFMT_T5_HYBRID_12B_IU8_DN4,
-    TILE_SUBFMT_T5_HYBRID_12B_IU8_SP4, TILE_SUBFMT_T5_HYBRID_16B_IU8_SP8,
-    TILE_SUBFMT_T5_MEMSAVER_SM8_SH4, TILE_SUBFMT_T6_SPLIT3_24B_IU8,
-    TILE_SUBFMT_T6_SPLIT4_28B_IU8_IU4, TILE_SUBFMT_T6_SPLIT4_32B_IU8, V3_TILE_PLANE_MAGIC,
+    TILE_SUBFMT_BF16_TAPERED9, TILE_SUBFMT_BF16_SHIFTED_2BIT_OCTAVE_SPLIT,
+    TILE_SUBFMT_BF16_TWO_PLANE_4BIT,
+    TILE_SUBFMT_BF16_8OCT_11BIT,
+    TILE_SUBFMT_FP16_8OCT_14BIT, TILE_SUBFMT_FP32_8OCT_27BIT,
+    TILE_SUBFMT_FP8_8OCT_7BIT, TILE_SUBFMT_SPARSE_INT4_2OF4, TILE_SUBFMT_ASYM_AFFINE_INT4,
+    TILE_SUBFMT_NVFP4_E2M1_INT8, TILE_SUBFMT_SWMMAC_INT4_EVEN_ODD_DENSE, TILE_SUBFMT_DENSE_INT4_WMMA,
+    TILE_SUBFMT_SPARSE_FINE_INT4, TILE_SUBFMT_DUAL_S4U4_INT8,
+    TILE_SUBFMT_SPARSE_INT8_2OF4, TILE_SUBFMT_DENSE_INT8,
+    TILE_SUBFMT_DIRECT_8OCT_INT8_INT4_SPARSE4, TILE_SUBFMT_DUAL_16B_INT8,
+    TILE_SUBFMT_DYADIC_EXPDELTA_INT8, TILE_SUBFMT_HYBRID_12B_INT8_DENSE4,
+    TILE_SUBFMT_HYBRID_12B_INT8_SPARSE4, TILE_SUBFMT_HYBRID_16B_INT8_SPARSE8,
+    TILE_SUBFMT_BF16_SIGN_MANT8_SHIFT4, TILE_SUBFMT_SPLIT3_24B_INT8,
+    TILE_SUBFMT_SPLIT4_28B_INT8_INT4, TILE_SUBFMT_SPLIT4_32B_INT8, V3_TILE_PLANE_MAGIC,
 };
 use crate::codec::dyadic_bijections::{
     e2m1_nib_to_f32, exact_pow2_f32, f32_to_bf16_bits_rne_nan_safe, f64_to_nearest_raw_elem,
@@ -58,7 +58,7 @@ use crate::codec::gpu_execution_metadata::{
     encode_dyadic_outlier_lanes_for_elem, encode_dyadic_outlier_lanes_for_elem_capped,
     try_attach_gpu_exec_meta_to_payload, unpack_int4_qzeros_with_offset, GpuExecMetaExtraInputs,
 };
-use crate::common::gpu_abi_layout::D2P_PM4_TILE_BYTES;
+use crate::common::gpu_abi_layout::BF16_TWO_PLANE_4BIT_TILE_BYTES;
 use crate::codec::orthogonal_transforms::{
     block64_rademacher_signs, forward_h64_block_exact, inverse_h64_block_exact,
 };
@@ -70,20 +70,20 @@ use std::mem::size_of;
 /// Internal encoded representation of a single `[16 x 64]` Wave32 Matrix-Core tile prior to
 /// Structure-of-Arrays plane concatenation in `encode_v3_swizzled_wave32_grid`.
 ///
-/// Used by: `try_tile_t1_sparse2of4`, `try_tile_natural_int4`, `try_tile_natural_int8`,
+/// Used by: `try_tile_sparse2of4_int4`, `try_tile_natural_int4`, `try_tile_natural_int8`,
 /// `try_tile_h64_cascade`, `try_tile_exact_natural_bitstrip`, and `encode_v3_swizzled_wave32_grid`.
 /// Calls: None.
 #[derive(Clone)]
 struct EncodedWave32Tile {
-    tier: TopsTierV3,
+    tier: QuantTierV3,
     encoding: u8,
     elem_dtype: DtypeCode,
     subfmt: u8,
     scale_fmt: u8,
-    va_slices: u8,
+    weight_slice_count: u8,
     aux_stride_64: u8,
     h64: bool,
-    va_bytes: Vec<u8>,
+    weight_slice_bytes: Vec<u8>,
     aux_bytes: Vec<u8>,
     scale_bytes: Vec<u8>,
     nat_csr: Vec<(u32, f64)>,
@@ -98,7 +98,7 @@ impl EncodedWave32Tile {
     /// Calls: `Vec::len`.
     #[inline]
     fn total_tile_bytes(&self, csr_stride: usize) -> usize {
-        self.va_bytes.len()
+        self.weight_slice_bytes.len()
             + self.aux_bytes.len()
             + self.scale_bytes.len()
             + (self.nat_csr.len() + self.h64_csr.len()) * csr_stride
@@ -141,7 +141,7 @@ fn pack_f32_affine_16_scales(sc: &[f32; 16], zp: &[f32; 16]) -> Vec<u8> {
 /// Mathematical exactness: Called exclusively on exact dyadic powers of two (`low 16 bits == 0`),
 /// so `(s.to_bits() >> 16) as u16` is 100% lossless (`0` rounding).
 ///
-/// Used by: `pack_subfmt4_fine_iu4_from_q8` (`subfmt 4`).
+/// Used by: `pack_sparse_fine_int4_from_i8` (`subfmt 4`).
 /// Calls: `f32::to_bits`, `u16::to_le_bytes`.
 #[inline]
 pub(crate) fn pack_bf16_pair_16_scales(sc_hi: &[f32; 16], sc_lo: &[f32; 16]) -> Vec<u8> {
@@ -160,7 +160,7 @@ pub(crate) fn pack_bf16_pair_16_scales(sc_hi: &[f32; 16], sc_lo: &[f32; 16]) -> 
 /// Serialize 16 per-row biased top exponents `e_top[r]: u8` (`0` = exact zero row scale `0.0`,
 /// `1..=254` = exact power-of-two scale `2^(e_top - exp_bias)`) into `16` bytes (`TILE_SCALE_EXP8_16`).
 ///
-/// Used by: `pack_subfmt9_iu8_sp4_from_q12` (`subfmt 9`), `try_tile_exact_natural_direct_load` (`subfmt 20`),
+/// Used by: `pack_hybrid_12b_int8_sparse4_from_i12` (`subfmt 9`), `try_tile_exact_natural_direct_load` (`subfmt 20`),
 /// and `try_tile_exact_natural_dyadic_fallback` (`subfmt 21`).
 /// Calls: `[u8]::to_vec`.
 #[inline]
@@ -176,10 +176,10 @@ pub(crate) fn pack_exp8_16_scales(e_tops: &[u8; 16]) -> Vec<u8> {
 /// (`16` compressed nibbles = `8` bytes in `va` and `8` 4-bit selectors = `32` bits in `aux`),
 /// matching the exact Wave32 operand register mapping of `v_swmmac_i32_16x16x64_iu4`.
 ///
-/// Used by: `try_tile_t1_sparse2of4` and `try_tile_h64_cascade`.
+/// Used by: `try_tile_sparse2of4_int4` and `try_tile_h64_cascade`.
 /// Calls: `u32::to_le_bytes`.
 #[inline]
-pub(crate) fn pack_va_swmmac_iu4_2of4_tile(
+pub(crate) fn pack_weight_slice_swmmac_int4_2of4_tile(
     nibs_32: &[[u8; 32]; 16],
     sels_16: &[[u8; 16]; 16],
 ) -> (Vec<u8>, Vec<u8>) {
@@ -209,7 +209,7 @@ pub(crate) fn pack_va_swmmac_iu4_2of4_tile(
 /// Used by: `try_tile_natural_int4`, `try_tile_h64_cascade`, and `try_tile_exact_natural_bitstrip`.
 /// Calls: None.
 #[inline]
-pub(crate) fn pack_va_wmma_iu4_dense_tile(nibs_64: &[[u8; 64]; 16]) -> Vec<u8> {
+pub(crate) fn pack_weight_slice_wmma_int4_dense_tile(nibs_64: &[[u8; 64]; 16]) -> Vec<u8> {
     let mut va = vec![0u8; 512];
     for s in 0..2usize {
         for half in 0..2usize {
@@ -235,7 +235,7 @@ pub(crate) fn pack_va_wmma_iu4_dense_tile(nibs_64: &[[u8; 64]; 16]) -> Vec<u8> {
 /// Used by: `try_tile_h64_cascade` (`subfmt 3, 4, 6`).
 /// Calls: None.
 #[inline]
-pub(crate) fn pack_va_swmmac_evod_dense_tile(nibs_64: &[[u8; 64]; 16]) -> Vec<u8> {
+pub(crate) fn pack_weight_slice_swmmac_int4_even_odd_dense_tile(nibs_64: &[[u8; 64]; 16]) -> Vec<u8> {
     let mut va = vec![0u8; 512];
     for half in 0..2usize {
         for row_m in 0..16usize {
@@ -265,7 +265,7 @@ pub(crate) fn pack_va_swmmac_evod_dense_tile(nibs_64: &[[u8; 64]; 16]) -> Vec<u8
 /// Used by: `try_tile_natural_int8`, `try_tile_h64_cascade`, and `try_tile_exact_natural_bitstrip`.
 /// Calls: `u16::to_le_bytes`.
 #[inline]
-pub(crate) fn pack_va_swmmac_iu8_2of4_tile(
+pub(crate) fn pack_weight_slice_swmmac_int8_2of4_tile(
     vals_32: &[[u8; 32]; 16],
     sels_16: &[[u8; 16]; 16],
 ) -> (Vec<u8>, Vec<u8>) {
@@ -296,7 +296,7 @@ pub(crate) fn pack_va_swmmac_iu8_2of4_tile(
 /// Used by: `try_tile_exact_natural_bitstrip`.
 /// Calls: `u32::to_le_bytes`.
 #[inline]
-pub(crate) fn pack_va_dyadic_sign_aux(sign_64: &[[u8; 64]; 16]) -> Vec<u8> {
+pub(crate) fn pack_weight_slice_dyadic_sign_aux(sign_64: &[[u8; 64]; 16]) -> Vec<u8> {
     let mut aux = vec![0u8; 128];
     for half in 0..2usize {
         for r in 0..16usize {
@@ -322,7 +322,7 @@ pub(crate) fn pack_va_dyadic_sign_aux(sign_64: &[[u8; 64]; 16]) -> Vec<u8> {
 /// Used by: `try_tile_exact_natural_bitstrip`.
 /// Calls: `u32::to_le_bytes`.
 #[inline]
-fn pack_va_dyadic_nibble_slices(nib_64: &[[u8; 64]; 16]) -> Vec<u8> {
+fn pack_weight_slice_dyadic_nibbles(nib_64: &[[u8; 64]; 16]) -> Vec<u8> {
     let mut va = vec![0u8; 512];
     for g_pair in 0..2usize {
         for half in 0..2usize {
@@ -350,7 +350,7 @@ fn pack_va_dyadic_nibble_slices(nib_64: &[[u8; 64]; 16]) -> Vec<u8> {
 /// Used by: `try_tile_exact_natural_bitstrip`.
 /// Calls: `u32::to_le_bytes`.
 #[inline]
-pub(crate) fn pack_va_dyadic_crumb_slice(crumb_64: &[[u8; 64]; 16]) -> Vec<u8> {
+pub(crate) fn pack_weight_slice_dyadic_crumbs(crumb_64: &[[u8; 64]; 16]) -> Vec<u8> {
     let mut va = vec![0u8; 256];
     for half in 0..2usize {
         for r in 0..16usize {
@@ -382,7 +382,7 @@ pub(crate) fn pack_va_dyadic_crumb_slice(crumb_64: &[[u8; 64]; 16]) -> Vec<u8> {
 /// Used by: Tile encoders in this module and `crate::runtime::plan_binder`.
 /// Calls: `copy_from_slice`.
 #[inline]
-pub(crate) fn pack_va_wmma_iu8_dense_tile(bytes_64: &[[u8; 64]; 16]) -> Vec<u8> {
+pub(crate) fn pack_weight_slice_wmma_int8_dense_tile(bytes_64: &[[u8; 64]; 16]) -> Vec<u8> {
     let mut va = vec![0u8; 1024];
     for g in 0..4usize {
         for half in 0..2usize {
@@ -399,12 +399,12 @@ pub(crate) fn pack_va_wmma_iu8_dense_tile(bytes_64: &[[u8; 64]; 16]) -> Vec<u8> 
 
 /// Swizzle `[16 x 64]` 4-bit `NVFP4` `E2M1` nibbles into `512` `va` bytes (`4` `128`-byte `k = 16`
 /// groups, pairing column `b` in the low nibble with column `b + 4` in the high nibble per lane
-/// `u32` word) for `TILE_SUBFMT_T2_NVFP4_WMMA_IU8` (`subfmt 8`).
+/// `u32` word) for `TILE_SUBFMT_NVFP4_E2M1_INT8` (`subfmt 8`).
 ///
 /// Used by: `encode_v3_swizzled_wave32_grid` and `crate::runtime`.
 /// Calls: None.
 #[inline]
-pub fn pack_va_nvfp4_wmma_iu8_tile(nibs_64: &[[u8; 64]; 16]) -> Vec<u8> {
+pub fn pack_weight_slice_nvfp4_wmma_int8_tile(nibs_64: &[[u8; 64]; 16]) -> Vec<u8> {
     let mut va = vec![0u8; 512];
     for g in 0..4usize {
         for half in 0..2usize {
@@ -430,9 +430,9 @@ pub fn pack_va_nvfp4_wmma_iu8_tile(nibs_64: &[[u8; 64]; 16]) -> Vec<u8> {
 /// 4-element quad has `<= 2` nonzeros and every row fits `[-8, +7] * 2^shift` with `0`-ULP exactness.
 ///
 /// Used by: `encode_v3_swizzled_wave32_grid` and `encode_canonical_gptq_awq_matrix_core`.
-/// Calls: `select_exact_2of4_pair_quad`, `e2m1_nib_to_f32`, `pack_va_swmmac_iu4_2of4_tile`,
+/// Calls: `select_exact_2of4_pair_quad`, `e2m1_nib_to_f32`, `pack_weight_slice_swmmac_int4_2of4_tile`,
 /// `tile_scale_stride_bytes`, `try_fit_exact_pow2_f32_scale_slice`, `pack_f32_16_scales`.
-fn try_tile_t1_sparse2of4(
+fn try_tile_sparse2of4_int4(
     dtype: DtypeCode,
     raw_16: &[[u64; 64]; 16],
     vals_16: &[[f64; 64]; 16],
@@ -465,17 +465,17 @@ fn try_tile_t1_sparse2of4(
             }
             row_w_sums[r] = ws as f32;
         }
-        let (va_bytes, aux_bytes) = pack_va_swmmac_iu4_2of4_tile(&nibs_32, &sels_16);
+        let (weight_slice_bytes, aux_bytes) = pack_weight_slice_swmmac_int4_2of4_tile(&nibs_32, &sels_16);
         return Some(EncodedWave32Tile {
-            tier: TopsTierV3::T1Sparse2of4,
+            tier: QuantTierV3::T1Sparse2of4,
             encoding: ENC_SPARSE_2OF4,
             elem_dtype: DtypeCode::Nvfp4,
-            subfmt: TILE_SUBFMT_T1_SWMMAC_IU4_2OF4,
+            subfmt: TILE_SUBFMT_SPARSE_INT4_2OF4,
             scale_fmt: TILE_SCALE_NONE,
-            va_slices: 1,
+            weight_slice_count: 1,
             aux_stride_64: 2,
             h64: false,
-            va_bytes,
+            weight_slice_bytes,
             aux_bytes,
             scale_bytes: Vec::new(),
             nat_csr: Vec::new(),
@@ -550,22 +550,22 @@ fn try_tile_t1_sparse2of4(
         }
     }
 
-    let (va_bytes, aux_bytes) = pack_va_swmmac_iu4_2of4_tile(&nibs_32, &sels_16);
+    let (weight_slice_bytes, aux_bytes) = pack_weight_slice_swmmac_int4_2of4_tile(&nibs_32, &sels_16);
     let scale_bytes = if is_int_unit {
         Vec::new()
     } else {
         pack_f32_16_scales(&scales)
     };
     Some(EncodedWave32Tile {
-        tier: TopsTierV3::T1Sparse2of4,
+        tier: QuantTierV3::T1Sparse2of4,
         encoding: ENC_SPARSE_2OF4,
         elem_dtype: DtypeCode::I4,
-        subfmt: TILE_SUBFMT_T1_SWMMAC_IU4_2OF4,
+        subfmt: TILE_SUBFMT_SPARSE_INT4_2OF4,
         scale_fmt,
-        va_slices: 1,
+        weight_slice_count: 1,
         aux_stride_64: 2,
         h64: false,
-        va_bytes,
+        weight_slice_bytes,
         aux_bytes,
         scale_bytes,
         nat_csr: Vec::new(),
@@ -578,7 +578,7 @@ fn try_tile_t1_sparse2of4(
 /// asymmetric affine `[0, 15] * scale + zp` shifted to `[-8, +7]`).
 ///
 /// Used by: `encode_v3_swizzled_wave32_grid`.
-/// Calls: `pack_va_wmma_iu4_dense_tile`, `try_fit_exact_pow2_f32_scale_slice`, `pack_f32_16_scales`,
+/// Calls: `pack_weight_slice_wmma_int4_dense_tile`, `try_fit_exact_pow2_f32_scale_slice`, `pack_f32_16_scales`,
 /// `f64_to_nearest_raw_elem`, `pack_f32_affine_16_scales`.
 fn try_tile_natural_int4(
     dtype: DtypeCode,
@@ -608,15 +608,15 @@ fn try_tile_natural_int4(
             row_w_sums[r] = ws as f32;
         }
         return Some(EncodedWave32Tile {
-            tier: TopsTierV3::T2H64Slice1OrFp4,
+            tier: QuantTierV3::T2H64Slice1OrFp4,
             encoding: ENC_MULTI_SLICE_INT4,
             elem_dtype: DtypeCode::I4,
-            subfmt: TILE_SUBFMT_T2_WMMA_IU4_DENSE,
+            subfmt: TILE_SUBFMT_DENSE_INT4_WMMA,
             scale_fmt: TILE_SCALE_NONE,
-            va_slices: 2,
+            weight_slice_count: 2,
             aux_stride_64: 0,
             h64: false,
-            va_bytes: pack_va_wmma_iu4_dense_tile(&nibs_64),
+            weight_slice_bytes: pack_weight_slice_wmma_int4_dense_tile(&nibs_64),
             aux_bytes: Vec::new(),
             scale_bytes: Vec::new(),
             nat_csr: Vec::new(),
@@ -665,19 +665,19 @@ fn try_tile_natural_int4(
         }
         if ok_sym {
             return Some(EncodedWave32Tile {
-                tier: TopsTierV3::T2H64Slice1OrFp4,
+                tier: QuantTierV3::T2H64Slice1OrFp4,
                 encoding: ENC_MULTI_SLICE_INT4,
                 elem_dtype: DtypeCode::I4,
-                subfmt: TILE_SUBFMT_T2_WMMA_IU4_DENSE,
+                subfmt: TILE_SUBFMT_DENSE_INT4_WMMA,
                 scale_fmt: if is_int {
                     TILE_SCALE_NONE
                 } else {
                     TILE_SCALE_F32_16
                 },
-                va_slices: 2,
+                weight_slice_count: 2,
                 aux_stride_64: 0,
                 h64: false,
-                va_bytes: pack_va_wmma_iu4_dense_tile(&nibs_64),
+                weight_slice_bytes: pack_weight_slice_wmma_int4_dense_tile(&nibs_64),
                 aux_bytes: Vec::new(),
                 scale_bytes: if is_int {
                     Vec::new()
@@ -760,15 +760,15 @@ fn try_tile_natural_int4(
         }
         if ok_aff {
             return Some(EncodedWave32Tile {
-                tier: TopsTierV3::T2H64Slice1OrFp4,
+                tier: QuantTierV3::T2H64Slice1OrFp4,
                 encoding: ENC_MULTI_SLICE_INT4,
                 elem_dtype: DtypeCode::I4,
-                subfmt: TILE_SUBFMT_T2_ASYM_AFFINE_IU4,
+                subfmt: TILE_SUBFMT_ASYM_AFFINE_INT4,
                 scale_fmt: TILE_SCALE_F32_AFFINE_16,
-                va_slices: 2,
+                weight_slice_count: 2,
                 aux_stride_64: 0,
                 h64: false,
-                va_bytes: pack_va_wmma_iu4_dense_tile(&nibs_64),
+                weight_slice_bytes: pack_weight_slice_wmma_int4_dense_tile(&nibs_64),
                 aux_bytes: Vec::new(),
                 scale_bytes: pack_f32_affine_16_scales(&scales, &zps_eff),
                 nat_csr: Vec::new(),
@@ -781,7 +781,7 @@ fn try_tile_natural_int4(
 }
 
 /// Pack a `[16 x 64]` signed integer tile `q8` (`q8[r][j] in [-136, +119]`) and exact power-of-two
-/// fine row scales `scales_lo` into `subfmt 4` (`TILE_SUBFMT_T3_SPARSE_FINE_IU4`, `960 B` =
+/// fine row scales `scales_lo` into `subfmt 4` (`TILE_SUBFMT_SPARSE_FINE_INT4`, `960 B` =
 /// `512 B` dense `INT4` coarse + `256 B` `2:4` sparse `INT4` fine + `128 B` `aux` + `64 B`
 /// `TILE_SCALE_BF16_PAIR_16` with `sc_hi[r] = 16.0 * sc_lo[r]`, `765.5 TOPS`).
 ///
@@ -790,10 +790,10 @@ fn try_tile_natural_int4(
 /// (`L1163`, `HiMin = -8, HiMax = 7, 16 * hi + lo_s4 == v` across `[-136, +119]`), and
 /// `Sparse2of4AndCoalescing.lean::quad_3mode_2of4_decomposition_exact` (`L187`, `<= 2` nonzero `lo_s4` per quad).
 ///
-/// Used by: `pack_swizzled_lpb7_plane_a_tile`, `try_tile_subfmt4_fine_iu4`, and `try_tile_h64_cascade`.
-/// Calls: `peel_signed_coarse_plus_s4`, `select_exact_2of4_pair_quad`, `pack_va_swmmac_evod_dense_tile`,
-/// `pack_va_swmmac_iu4_2of4_tile`, `pack_bf16_pair_16_scales`.
-fn pack_subfmt4_fine_iu4_from_q8(
+/// Used by: `pack_swizzled_funnel_plane_a_tile`, `try_tile_sparse_fine_int4`, and `try_tile_h64_cascade`.
+/// Calls: `peel_signed_coarse_plus_s4`, `select_exact_2of4_pair_quad`, `pack_weight_slice_swmmac_int4_even_odd_dense_tile`,
+/// `pack_weight_slice_swmmac_int4_2of4_tile`, `pack_bf16_pair_16_scales`.
+fn pack_sparse_fine_int4_from_i8(
     q8: &[[i32; 64]; 16],
     scales_lo: &[f32; 16],
     h64: bool,
@@ -841,19 +841,19 @@ fn pack_subfmt4_fine_iu4_from_q8(
         row_w_sums[r] = ws as f32;
     }
 
-    let mut va_bytes = pack_va_swmmac_evod_dense_tile(&hi_64);
-    let (sp_va, aux_bytes) = pack_va_swmmac_iu4_2of4_tile(&lo_32, &sels_16);
-    va_bytes.extend_from_slice(&sp_va);
+    let mut weight_slice_bytes = pack_weight_slice_swmmac_int4_even_odd_dense_tile(&hi_64);
+    let (sp_va, aux_bytes) = pack_weight_slice_swmmac_int4_2of4_tile(&lo_32, &sels_16);
+    weight_slice_bytes.extend_from_slice(&sp_va);
     Some(EncodedWave32Tile {
-        tier: TopsTierV3::T3H64FineSlice,
+        tier: QuantTierV3::T3H64FineSlice,
         encoding: ENC_FINE_SLICE_2OF4,
         elem_dtype: DtypeCode::I4,
-        subfmt: TILE_SUBFMT_T3_SPARSE_FINE_IU4,
+        subfmt: TILE_SUBFMT_SPARSE_FINE_INT4,
         scale_fmt: TILE_SCALE_BF16_PAIR_16,
-        va_slices: 3,
+        weight_slice_count: 3,
         aux_stride_64: 2,
         h64,
-        va_bytes,
+        weight_slice_bytes,
         aux_bytes,
         scale_bytes: pack_bf16_pair_16_scales(&sc_hi, &sc_lo),
         nat_csr: Vec::new(),
@@ -866,38 +866,38 @@ fn pack_subfmt4_fine_iu4_from_q8(
 /// at `tile_id` into `pdata_a` according to `shdr` across `shdr.subfmt in {1, 2, 4, 5, 6, 7}`.
 ///
 /// Mathematical exactness: Reuses the canonical Wave32 Structure-of-Arrays tile packers (including
-/// `pack_subfmt4_fine_iu4_from_q8` for `subfmt 4`) so `ExactFunnel` `Plane-A` and standalone Matrix-Core
+/// `pack_sparse_fine_int4_from_i8` for `subfmt 4`) so `ExactFunnel` `Plane-A` and standalone Matrix-Core
 /// tiles share a single packing implementation (`Core Rule 2`).
 ///
-/// Used by: `crate::codec::exact_funnel_planes::encode_v3_multidtype_lpb7_funnel_grid`.
-/// Calls: `tile_scale_stride_bytes`, `pack_va_wmma_iu8_dense_tile`, `mixed_s4u4_split`,
-/// `pack_va_swmmac_evod_dense_tile`, `select_exact_2of4_pair_quad`, `pack_va_swmmac_iu8_2of4_tile`,
-/// `pack_subfmt4_fine_iu4_from_q8`, `pack_va_wmma_iu4_dense_tile`, `pack_va_swmmac_iu4_2of4_tile`.
-pub(crate) fn pack_swizzled_lpb7_plane_a_tile(
+/// Used by: `crate::codec::exact_funnel_planes::encode_v3_funnel_grid`.
+/// Calls: `tile_scale_stride_bytes`, `pack_weight_slice_wmma_int8_dense_tile`, `mixed_s4u4_split`,
+/// `pack_weight_slice_swmmac_int4_even_odd_dense_tile`, `select_exact_2of4_pair_quad`, `pack_weight_slice_swmmac_int8_2of4_tile`,
+/// `pack_sparse_fine_int4_from_i8`, `pack_weight_slice_wmma_int4_dense_tile`, `pack_weight_slice_swmmac_int4_2of4_tile`.
+pub(crate) fn pack_swizzled_funnel_plane_a_tile(
     shdr: &SwizzledTilePlaneHeader,
     pdata_a: &mut [u8],
     tile_id: usize,
     q8_tile: &[[i8; 64]; 16],
     etops: &[u8; 16],
 ) -> Result<(), String> {
-    let va_stride = (shdr.va_slices as usize) * 256;
+    let weight_slice_stride = (shdr.weight_slice_count as usize) * 256;
     let aux_stride = (shdr.aux_stride_64 as usize) * 64;
     let sc_stride = tile_scale_stride_bytes(shdr.scale_fmt);
-    let dst_va = (shdr.va_offset as usize) + tile_id * va_stride;
+    let dst_va = (shdr.weight_slice_offset as usize) + tile_id * weight_slice_stride;
     let dst_aux = (shdr.aux_offset as usize) + tile_id * aux_stride;
     let dst_sc = (shdr.scale_offset as usize) + tile_id * sc_stride;
     match shdr.subfmt {
-        TILE_SUBFMT_T4_WMMA_IU8_DENSE => {
+        TILE_SUBFMT_DENSE_INT8 => {
             let mut b64 = [[0u8; 64]; 16];
             for rr in 0..16 {
                 for j in 0..64 {
                     b64[rr][j] = q8_tile[rr][j] as u8;
                 }
             }
-            pdata_a[dst_va..dst_va + va_stride].copy_from_slice(&pack_va_wmma_iu8_dense_tile(&b64));
+            pdata_a[dst_va..dst_va + weight_slice_stride].copy_from_slice(&pack_weight_slice_wmma_int8_dense_tile(&b64));
             pdata_a[dst_sc..dst_sc + sc_stride].copy_from_slice(etops);
         }
-        TILE_SUBFMT_T4_DUAL_S4U4_SWMMAC => {
+        TILE_SUBFMT_DUAL_S4U4_INT8 => {
             let mut hi_64 = [[0u8; 64]; 16];
             let mut lo_64 = [[0u8; 64]; 16];
             for rr in 0..16 {
@@ -908,12 +908,12 @@ pub(crate) fn pack_swizzled_lpb7_plane_a_tile(
                 }
             }
             pdata_a[dst_va..dst_va + 512]
-                .copy_from_slice(&pack_va_swmmac_evod_dense_tile(&hi_64));
+                .copy_from_slice(&pack_weight_slice_swmmac_int4_even_odd_dense_tile(&hi_64));
             pdata_a[dst_va + 512..dst_va + 1024]
-                .copy_from_slice(&pack_va_swmmac_evod_dense_tile(&lo_64));
+                .copy_from_slice(&pack_weight_slice_swmmac_int4_even_odd_dense_tile(&lo_64));
             pdata_a[dst_sc..dst_sc + sc_stride].copy_from_slice(etops);
         }
-        TILE_SUBFMT_T4_SWMMAC_IU8_2OF4 => {
+        TILE_SUBFMT_SPARSE_INT8_2OF4 => {
             let mut vals_32 = [[0u8; 32]; 16];
             let mut sels_16 = [[0u8; 16]; 16];
             for rr in 0..16 {
@@ -932,12 +932,12 @@ pub(crate) fn pack_swizzled_lpb7_plane_a_tile(
                     vals_32[rr][q * 2 + 1] = q8_tile[rr][qb + l1] as u8;
                 }
             }
-            let (swiz_va, swiz_aux) = pack_va_swmmac_iu8_2of4_tile(&vals_32, &sels_16);
-            pdata_a[dst_va..dst_va + va_stride].copy_from_slice(&swiz_va);
+            let (swiz_va, swiz_aux) = pack_weight_slice_swmmac_int8_2of4_tile(&vals_32, &sels_16);
+            pdata_a[dst_va..dst_va + weight_slice_stride].copy_from_slice(&swiz_va);
             pdata_a[dst_aux..dst_aux + aux_stride].copy_from_slice(&swiz_aux);
             pdata_a[dst_sc..dst_sc + sc_stride].copy_from_slice(etops);
         }
-        TILE_SUBFMT_T3_SPARSE_FINE_IU4 => {
+        TILE_SUBFMT_SPARSE_FINE_INT4 => {
             let mut q8_i32 = [[0i32; 64]; 16];
             let mut sc_lo = [0.0f32; 16];
             for rr in 0..16 {
@@ -949,23 +949,23 @@ pub(crate) fn pack_swizzled_lpb7_plane_a_tile(
                     q8_i32[rr][j] = q8_tile[rr][j] as i32;
                 }
             }
-            let enc = pack_subfmt4_fine_iu4_from_q8(&q8_i32, &sc_lo, false)
+            let enc = pack_sparse_fine_int4_from_i8(&q8_i32, &sc_lo, false)
                 .ok_or("LPB7 subfmt 4 tile pack invariant violated")?;
-            pdata_a[dst_va..dst_va + va_stride].copy_from_slice(&enc.va_bytes);
+            pdata_a[dst_va..dst_va + weight_slice_stride].copy_from_slice(&enc.weight_slice_bytes);
             pdata_a[dst_aux..dst_aux + aux_stride].copy_from_slice(&enc.aux_bytes);
             pdata_a[dst_sc..dst_sc + sc_stride].copy_from_slice(&enc.scale_bytes);
         }
-        TILE_SUBFMT_T2_WMMA_IU4_DENSE => {
+        TILE_SUBFMT_DENSE_INT4_WMMA => {
             let mut nibs_64 = [[0u8; 64]; 16];
             for rr in 0..16 {
                 for j in 0..64 {
                     nibs_64[rr][j] = (q8_tile[rr][j] as u8) & 0xF;
                 }
             }
-            pdata_a[dst_va..dst_va + va_stride].copy_from_slice(&pack_va_wmma_iu4_dense_tile(&nibs_64));
+            pdata_a[dst_va..dst_va + weight_slice_stride].copy_from_slice(&pack_weight_slice_wmma_int4_dense_tile(&nibs_64));
             pdata_a[dst_sc..dst_sc + sc_stride].copy_from_slice(etops);
         }
-        TILE_SUBFMT_T1_SWMMAC_IU4_2OF4 => {
+        TILE_SUBFMT_SPARSE_INT4_2OF4 => {
             let mut nibs_32 = [[0u8; 32]; 16];
             let mut sels_16 = [[0u8; 16]; 16];
             for rr in 0..16 {
@@ -984,8 +984,8 @@ pub(crate) fn pack_swizzled_lpb7_plane_a_tile(
                     nibs_32[rr][q * 2 + 1] = (q8_tile[rr][qb + l1] as u8) & 0xF;
                 }
             }
-            let (swiz_va, swiz_aux) = pack_va_swmmac_iu4_2of4_tile(&nibs_32, &sels_16);
-            pdata_a[dst_va..dst_va + va_stride].copy_from_slice(&swiz_va);
+            let (swiz_va, swiz_aux) = pack_weight_slice_swmmac_int4_2of4_tile(&nibs_32, &sels_16);
+            pdata_a[dst_va..dst_va + weight_slice_stride].copy_from_slice(&swiz_va);
             pdata_a[dst_aux..dst_aux + aux_stride].copy_from_slice(&swiz_aux);
             pdata_a[dst_sc..dst_sc + sc_stride].copy_from_slice(etops);
         }
@@ -998,8 +998,8 @@ pub(crate) fn pack_swizzled_lpb7_plane_a_tile(
 /// `960 B/tile` < `1,024 B` native `INT8`/`FP8` and `< 2,048 B` native `BF16`/`FP16`, `765.5 TOPS`).
 ///
 /// Used by: `encode_v3_swizzled_wave32_grid`.
-/// Calls: `try_fit_exact_pow2_f32_scale_slice`, `pack_subfmt4_fine_iu4_from_q8`.
-fn try_tile_subfmt4_fine_iu4(
+/// Calls: `try_fit_exact_pow2_f32_scale_slice`, `pack_sparse_fine_int4_from_i8`.
+fn try_tile_sparse_fine_int4(
     dtype: DtypeCode,
     raw_16: &[[u64; 64]; 16],
     vals_16: &[[f64; 64]; 16],
@@ -1036,11 +1036,11 @@ fn try_tile_subfmt4_fine_iu4(
             }
         }
     }
-    pack_subfmt4_fine_iu4_from_q8(&q8, &scales_lo, false)
+    pack_sparse_fine_int4_from_i8(&q8, &scales_lo, false)
 }
 
 /// Pack a `[16 x 64]` signed `12`-bit integer tile `q12` (`q12[r][j] in [-2056, +2039]`) and exact
-/// power-of-two fine row scales `scales_lo` into `subfmt 9` (`TILE_SUBFMT_T5_HYBRID_12B_IU8_SP4`,
+/// power-of-two fine row scales `scales_lo` into `subfmt 9` (`TILE_SUBFMT_HYBRID_12B_INT8_SPARSE4`,
 /// `1,424 B` with `TILE_SCALE_EXP8_16` `exp_bias = 141` or `1,472 B` with `TILE_SCALE_F32_16`,
 /// `306.2 TOPS` = dense `INT8` coarse + signed `2:4` sparse `INT4` fine).
 ///
@@ -1049,10 +1049,10 @@ fn try_tile_subfmt4_fine_iu4(
 /// `Sparse2of4AndCoalescing.lean::quad_3mode_2of4_decomposition_exact` (`L187`, `<= 2` nonzero signed `lo_s4`
 /// lanes per 4-column quad, matching `decode_swizzled_tile_rows_f64` and `gemm_direct_int_mc.hpp` `sign_extend_i4`).
 ///
-/// Used by: `try_tile_subfmt9_iu8_sp4` and `try_tile_h64_cascade`.
-/// Calls: `peel_signed_coarse_plus_s4`, `select_exact_2of4_pair_quad`, `pack_va_wmma_iu8_dense_tile`,
-/// `pack_va_swmmac_iu4_2of4_tile`, `pack_exp8_16_scales`, `pack_f32_16_scales`.
-fn pack_subfmt9_iu8_sp4_from_q12(
+/// Used by: `try_tile_hybrid_12b_int8_sparse4` and `try_tile_h64_cascade`.
+/// Calls: `peel_signed_coarse_plus_s4`, `select_exact_2of4_pair_quad`, `pack_weight_slice_wmma_int8_dense_tile`,
+/// `pack_weight_slice_swmmac_int4_2of4_tile`, `pack_exp8_16_scales`, `pack_f32_16_scales`.
+fn pack_hybrid_12b_int8_sparse4_from_i12(
     q12: &[[i32; 64]; 16],
     scales_lo: &[f32; 16],
     h64: bool,
@@ -1120,19 +1120,19 @@ fn pack_subfmt9_iu8_sp4_from_q12(
         (TILE_SCALE_F32_16, pack_f32_16_scales(&sc_f32))
     };
 
-    let mut va_bytes = pack_va_wmma_iu8_dense_tile(&hi8);
-    let (sp_va, aux_bytes) = pack_va_swmmac_iu4_2of4_tile(&lo4_32, &sels_16);
-    va_bytes.extend_from_slice(&sp_va);
+    let mut weight_slice_bytes = pack_weight_slice_wmma_int8_dense_tile(&hi8);
+    let (sp_va, aux_bytes) = pack_weight_slice_swmmac_int4_2of4_tile(&lo4_32, &sels_16);
+    weight_slice_bytes.extend_from_slice(&sp_va);
     Some(EncodedWave32Tile {
-        tier: TopsTierV3::T5Bf16OrFp16,
+        tier: QuantTierV3::T5Bf16OrFp16,
         encoding: ENC_MULTI_SLICE_INT4,
         elem_dtype: DtypeCode::I4,
-        subfmt: TILE_SUBFMT_T5_HYBRID_12B_IU8_SP4,
+        subfmt: TILE_SUBFMT_HYBRID_12B_INT8_SPARSE4,
         scale_fmt,
-        va_slices: 5,
+        weight_slice_count: 5,
         aux_stride_64: 2,
         h64,
-        va_bytes,
+        weight_slice_bytes,
         aux_bytes,
         scale_bytes,
         nat_csr: Vec::new(),
@@ -1141,13 +1141,13 @@ fn pack_subfmt9_iu8_sp4_from_q12(
     })
 }
 
-/// Attempt exact zero-CSR natural `subfmt 9` (`TILE_SUBFMT_T5_HYBRID_12B_IU8_SP4`, `1,424 B`
+/// Attempt exact zero-CSR natural `subfmt 9` (`TILE_SUBFMT_HYBRID_12B_INT8_SPARSE4`, `1,424 B`
 /// `EXP8_16` / `1,472 B` `F32_16`) encoding on floating-point tiles (`BF16`, `FP16`, `FP64`).
 ///
 /// Used by: `try_tile_exact_natural_direct_load`.
 /// Calls: `DtypeCode::to_float_format`, `try_fit_exact_dyadic_f64_row64`, `f64_to_nearest_raw_elem`,
-/// `pack_subfmt9_iu8_sp4_from_q12`.
-fn try_tile_subfmt9_iu8_sp4(
+/// `pack_hybrid_12b_int8_sparse4_from_i12`.
+fn try_tile_hybrid_12b_int8_sparse4(
     dtype: DtypeCode,
     raw_16: &[[u64; 64]; 16],
     vals_16: &[[f64; 64]; 16],
@@ -1176,7 +1176,7 @@ fn try_tile_subfmt9_iu8_sp4(
             q12[r][j] = qi;
         }
     }
-    pack_subfmt9_iu8_sp4_from_q12(&q12, &scales, false, max_tile_bytes)
+    pack_hybrid_12b_int8_sparse4_from_i12(&q12, &scales, false, max_tile_bytes)
 }
 
 /// Attempt exact natural 8-bit integer tile encoding (`subfmt 5` 2-of-4 sparse `INT8` `640..704 B/tile`,
@@ -1185,7 +1185,7 @@ fn try_tile_subfmt9_iu8_sp4(
 ///
 /// Used by: `encode_v3_swizzled_wave32_grid`.
 /// Calls: `try_fit_exact_pow2_f32_scale_slice`, `tile_scale_stride_bytes`, `select_exact_2of4_pair_quad`,
-/// `pack_va_swmmac_iu8_2of4_tile`, `pack_va_wmma_iu8_dense_tile`, `pack_va_swmmac_evod_dense_tile`,
+/// `pack_weight_slice_swmmac_int8_2of4_tile`, `pack_weight_slice_wmma_int8_dense_tile`, `pack_weight_slice_swmmac_int4_even_odd_dense_tile`,
 /// `mixed_s4u4_split`, `pack_f32_16_scales`.
 fn try_tile_natural_int8(
     dtype: DtypeCode,
@@ -1272,17 +1272,17 @@ fn try_tile_natural_int8(
             }
         }
         if is_sp24 {
-            let (va_bytes, aux_bytes) = pack_va_swmmac_iu8_2of4_tile(&vals_32, &sels_16);
+            let (weight_slice_bytes, aux_bytes) = pack_weight_slice_swmmac_int8_2of4_tile(&vals_32, &sels_16);
             return Some(EncodedWave32Tile {
-                tier: TopsTierV3::T4H64DualInt4Or8Bit,
+                tier: QuantTierV3::T4H64DualInt4Or8Bit,
                 encoding: ENC_SWIZZLED_INT8,
                 elem_dtype: DtypeCode::I8,
-                subfmt: TILE_SUBFMT_T4_SWMMAC_IU8_2OF4,
+                subfmt: TILE_SUBFMT_SPARSE_INT8_2OF4,
                 scale_fmt: sc_fmt,
-                va_slices: 2,
+                weight_slice_count: 2,
                 aux_stride_64: 2,
                 h64: false,
-                va_bytes,
+                weight_slice_bytes,
                 aux_bytes,
                 scale_bytes: if unit_sc {
                     Vec::new()
@@ -1306,15 +1306,15 @@ fn try_tile_natural_int8(
                 }
             }
             return Some(EncodedWave32Tile {
-                tier: TopsTierV3::T4H64DualInt4Or8Bit,
+                tier: QuantTierV3::T4H64DualInt4Or8Bit,
                 encoding: ENC_SWIZZLED_INT8,
                 elem_dtype: DtypeCode::I8,
-                subfmt: TILE_SUBFMT_T4_WMMA_IU8_DENSE,
+                subfmt: TILE_SUBFMT_DENSE_INT8,
                 scale_fmt: sc_fmt,
-                va_slices: 4,
+                weight_slice_count: 4,
                 aux_stride_64: 0,
                 h64: false,
-                va_bytes: pack_va_wmma_iu8_dense_tile(&bytes_64),
+                weight_slice_bytes: pack_weight_slice_wmma_int8_dense_tile(&bytes_64),
                 aux_bytes: Vec::new(),
                 scale_bytes: if unit_sc {
                     Vec::new()
@@ -1335,18 +1335,18 @@ fn try_tile_natural_int8(
                     lo_64[r][j] = l & 0xF;
                 }
             }
-            let mut va_bytes = pack_va_swmmac_evod_dense_tile(&hi_64);
-            va_bytes.extend_from_slice(&pack_va_swmmac_evod_dense_tile(&lo_64));
+            let mut weight_slice_bytes = pack_weight_slice_swmmac_int4_even_odd_dense_tile(&hi_64);
+            weight_slice_bytes.extend_from_slice(&pack_weight_slice_swmmac_int4_even_odd_dense_tile(&lo_64));
             return Some(EncodedWave32Tile {
-                tier: TopsTierV3::T4H64DualInt4Or8Bit,
+                tier: QuantTierV3::T4H64DualInt4Or8Bit,
                 encoding: ENC_MULTI_SLICE_INT4,
                 elem_dtype: DtypeCode::I4,
-                subfmt: TILE_SUBFMT_T4_DUAL_S4U4_SWMMAC,
+                subfmt: TILE_SUBFMT_DUAL_S4U4_INT8,
                 scale_fmt: sc_fmt,
-                va_slices: 4,
+                weight_slice_count: 4,
                 aux_stride_64: 0,
                 h64: false,
-                va_bytes,
+                weight_slice_bytes,
                 aux_bytes: Vec::new(),
                 scale_bytes: if unit_sc {
                     Vec::new()
@@ -1446,9 +1446,9 @@ pub(crate) fn try_fit_exact_dyadic_f64_row64(
 ///
 /// Used by: `encode_v3_swizzled_wave32_grid`.
 /// Calls: `try_encode_t2_h64_slice1_block64`, `try_fit_exact_dyadic_f64_row64`, `inverse_h64_block_exact`,
-/// `f64_to_nearest_raw_elem`, `select_exact_2of4_pair_quad`, `pack_subfmt4_fine_iu4_from_q8`,
-/// `pack_subfmt9_iu8_sp4_from_q12`, `pack_va_swmmac_iu4_2of4_tile`, `pack_va_swmmac_evod_dense_tile`,
-/// `pack_va_swmmac_iu8_2of4_tile`, `pack_va_wmma_iu8_dense_tile`, `pack_va_wmma_iu4_dense_tile`,
+/// `f64_to_nearest_raw_elem`, `select_exact_2of4_pair_quad`, `pack_sparse_fine_int4_from_i8`,
+/// `pack_hybrid_12b_int8_sparse4_from_i12`, `pack_weight_slice_swmmac_int4_2of4_tile`, `pack_weight_slice_swmmac_int4_even_odd_dense_tile`,
+/// `pack_weight_slice_swmmac_int8_2of4_tile`, `pack_weight_slice_wmma_int8_dense_tile`, `pack_weight_slice_wmma_int4_dense_tile`,
 /// `pack_f32_16_scales`, `mixed_s4u4_split`.
 #[allow(clippy::too_many_arguments)]
 fn try_tile_h64_cascade(
@@ -1512,17 +1512,17 @@ fn try_tile_h64_cascade(
             row_w_sums[r] = ws as f32;
         }
         if ok1 {
-            let (va_bytes, aux_bytes) = pack_va_swmmac_iu4_2of4_tile(&nibs_32, &sels_16);
+            let (weight_slice_bytes, aux_bytes) = pack_weight_slice_swmmac_int4_2of4_tile(&nibs_32, &sels_16);
             return Some(EncodedWave32Tile {
-                tier: TopsTierV3::T1Sparse2of4,
+                tier: QuantTierV3::T1Sparse2of4,
                 encoding: ENC_SPARSE_2OF4,
                 elem_dtype: DtypeCode::I4,
-                subfmt: TILE_SUBFMT_T1_SWMMAC_IU4_2OF4,
+                subfmt: TILE_SUBFMT_SPARSE_INT4_2OF4,
                 scale_fmt: TILE_SCALE_F32_16,
-                va_slices: 1,
+                weight_slice_count: 1,
                 aux_stride_64: 2,
                 h64: true,
-                va_bytes,
+                weight_slice_bytes,
                 aux_bytes,
                 scale_bytes: pack_f32_16_scales(&scales),
                 nat_csr: Vec::new(),
@@ -1561,15 +1561,15 @@ fn try_tile_h64_cascade(
         }
         if ok {
             return Some(EncodedWave32Tile {
-                tier: TopsTierV3::T2H64Slice1OrFp4,
+                tier: QuantTierV3::T2H64Slice1OrFp4,
                 encoding: ENC_MULTI_SLICE_INT4,
                 elem_dtype: DtypeCode::I4,
-                subfmt: TILE_SUBFMT_T2_SWMMAC_EVOD_DENSE,
+                subfmt: TILE_SUBFMT_SWMMAC_INT4_EVEN_ODD_DENSE,
                 scale_fmt: TILE_SCALE_F32_16,
-                va_slices: 2,
+                weight_slice_count: 2,
                 aux_stride_64: 0,
                 h64: true,
-                va_bytes: pack_va_swmmac_evod_dense_tile(&nibs_64),
+                weight_slice_bytes: pack_weight_slice_swmmac_int4_even_odd_dense_tile(&nibs_64),
                 aux_bytes: Vec::new(),
                 scale_bytes: pack_f32_16_scales(&scales),
                 nat_csr: Vec::new(),
@@ -1621,17 +1621,17 @@ fn try_tile_h64_cascade(
             row_w_sums[r] = ws as f32;
         }
         if ok5 {
-            let (va_bytes, aux_bytes) = pack_va_swmmac_iu8_2of4_tile(&vals_32, &sels_16);
+            let (weight_slice_bytes, aux_bytes) = pack_weight_slice_swmmac_int8_2of4_tile(&vals_32, &sels_16);
             return Some(EncodedWave32Tile {
-                tier: TopsTierV3::T4H64DualInt4Or8Bit,
+                tier: QuantTierV3::T4H64DualInt4Or8Bit,
                 encoding: ENC_SWIZZLED_INT8,
                 elem_dtype: DtypeCode::I8,
-                subfmt: TILE_SUBFMT_T4_SWMMAC_IU8_2OF4,
+                subfmt: TILE_SUBFMT_SPARSE_INT8_2OF4,
                 scale_fmt: TILE_SCALE_F32_16,
-                va_slices: 2,
+                weight_slice_count: 2,
                 aux_stride_64: 2,
                 h64: true,
-                va_bytes,
+                weight_slice_bytes,
                 aux_bytes,
                 scale_bytes: pack_f32_16_scales(&scales),
                 nat_csr: Vec::new(),
@@ -1663,7 +1663,7 @@ fn try_tile_h64_cascade(
             }
         }
         if ok4 {
-            if let Some(t4) = pack_subfmt4_fine_iu4_from_q8(&q8_i32, &scales, true) {
+            if let Some(t4) = pack_sparse_fine_int4_from_i8(&q8_i32, &scales, true) {
                 return Some(t4);
             }
         }
@@ -1705,18 +1705,18 @@ fn try_tile_h64_cascade(
                         lo_64[r][j] = l & 0xF;
                     }
                 }
-                let mut va_bytes = pack_va_swmmac_evod_dense_tile(&hi_64);
-                va_bytes.extend_from_slice(&pack_va_swmmac_evod_dense_tile(&lo_64));
+                let mut weight_slice_bytes = pack_weight_slice_swmmac_int4_even_odd_dense_tile(&hi_64);
+                weight_slice_bytes.extend_from_slice(&pack_weight_slice_swmmac_int4_even_odd_dense_tile(&lo_64));
                 return Some(EncodedWave32Tile {
-                    tier: TopsTierV3::T4H64DualInt4Or8Bit,
+                    tier: QuantTierV3::T4H64DualInt4Or8Bit,
                     encoding: ENC_MULTI_SLICE_INT4,
                     elem_dtype: DtypeCode::I4,
-                    subfmt: TILE_SUBFMT_T4_DUAL_S4U4_SWMMAC,
+                    subfmt: TILE_SUBFMT_DUAL_S4U4_INT8,
                     scale_fmt: TILE_SCALE_F32_16,
-                    va_slices: 4,
+                    weight_slice_count: 4,
                     aux_stride_64: 0,
                     h64: true,
-                    va_bytes,
+                    weight_slice_bytes,
                     aux_bytes: Vec::new(),
                     scale_bytes: pack_f32_16_scales(&scales),
                     nat_csr: Vec::new(),
@@ -1731,15 +1731,15 @@ fn try_tile_h64_cascade(
                     }
                 }
                 return Some(EncodedWave32Tile {
-                    tier: TopsTierV3::T4H64DualInt4Or8Bit,
+                    tier: QuantTierV3::T4H64DualInt4Or8Bit,
                     encoding: ENC_SWIZZLED_INT8,
                     elem_dtype: DtypeCode::I8,
-                    subfmt: TILE_SUBFMT_T4_WMMA_IU8_DENSE,
+                    subfmt: TILE_SUBFMT_DENSE_INT8,
                     scale_fmt: TILE_SCALE_F32_16,
-                    va_slices: 4,
+                    weight_slice_count: 4,
                     aux_stride_64: 0,
                     h64: true,
-                    va_bytes: pack_va_wmma_iu8_dense_tile(&b64),
+                    weight_slice_bytes: pack_weight_slice_wmma_int8_dense_tile(&b64),
                     aux_bytes: Vec::new(),
                     scale_bytes: pack_f32_16_scales(&scales),
                     nat_csr: Vec::new(),
@@ -1772,7 +1772,7 @@ fn try_tile_h64_cascade(
             }
         }
         if ok9 {
-            if let Some(t9) = pack_subfmt9_iu8_sp4_from_q12(&q12_i32, &scales, true, max_tile_bytes) {
+            if let Some(t9) = pack_hybrid_12b_int8_sparse4_from_i12(&q12_i32, &scales, true, max_tile_bytes) {
                 return Some(t9);
             }
         }
@@ -1807,18 +1807,18 @@ fn try_tile_h64_cascade(
             }
         }
         if ok10 {
-            let mut va_bytes = pack_va_wmma_iu8_dense_tile(&hi8);
-            va_bytes.extend_from_slice(&pack_va_wmma_iu4_dense_tile(&u4_64));
+            let mut weight_slice_bytes = pack_weight_slice_wmma_int8_dense_tile(&hi8);
+            weight_slice_bytes.extend_from_slice(&pack_weight_slice_wmma_int4_dense_tile(&u4_64));
             return Some(EncodedWave32Tile {
-                tier: TopsTierV3::T5Bf16OrFp16,
+                tier: QuantTierV3::T5Bf16OrFp16,
                 encoding: ENC_MULTI_SLICE_INT4,
                 elem_dtype: DtypeCode::I4,
-                subfmt: TILE_SUBFMT_T5_HYBRID_12B_IU8_DN4,
+                subfmt: TILE_SUBFMT_HYBRID_12B_INT8_DENSE4,
                 scale_fmt: TILE_SCALE_F32_16,
-                va_slices: 6,
+                weight_slice_count: 6,
                 aux_stride_64: 0,
                 h64: true,
-                va_bytes,
+                weight_slice_bytes,
                 aux_bytes: Vec::new(),
                 scale_bytes: pack_f32_16_scales(&scales),
                 nat_csr: Vec::new(),
@@ -1857,18 +1857,18 @@ fn try_tile_h64_cascade(
             }
         }
         if ok12 {
-            let mut va_bytes = pack_va_wmma_iu8_dense_tile(&hi8);
-            va_bytes.extend_from_slice(&pack_va_wmma_iu8_dense_tile(&lo8));
+            let mut weight_slice_bytes = pack_weight_slice_wmma_int8_dense_tile(&hi8);
+            weight_slice_bytes.extend_from_slice(&pack_weight_slice_wmma_int8_dense_tile(&lo8));
             return Some(EncodedWave32Tile {
-                tier: TopsTierV3::T5Bf16OrFp16,
+                tier: QuantTierV3::T5Bf16OrFp16,
                 encoding: ENC_SWIZZLED_INT8,
                 elem_dtype: DtypeCode::I8,
-                subfmt: TILE_SUBFMT_T5_DUAL_16B_IU8,
+                subfmt: TILE_SUBFMT_DUAL_16B_INT8,
                 scale_fmt: TILE_SCALE_F32_16,
-                va_slices: 8,
+                weight_slice_count: 8,
                 aux_stride_64: 0,
                 h64: true,
-                va_bytes,
+                weight_slice_bytes,
                 aux_bytes: Vec::new(),
                 scale_bytes: pack_f32_16_scales(&scales),
                 nat_csr: Vec::new(),
@@ -1883,15 +1883,15 @@ fn try_tile_h64_cascade(
 
 /// Attempt exact `0.0`-ULP direct-load (`va = *sp`, zero runtime bit-unpacking) natural shared-exponent
 /// Matrix-Core tile encoding in priority order:
-///   1. `subfmt 10` (`TILE_SUBFMT_T5_HYBRID_12B_IU8_DN4`, `1,600 B`, `12`-bit `s8 + u4`)
-///   2. `subfmt 11` (`TILE_SUBFMT_T5_HYBRID_16B_IU8_SP8`, `1,728 B`, `16`-bit `s8 + 2-of-4 s8`, including `FP16` 5-octave)
-///   3. `subfmt 20` (`TILE_SUBFMT_T5_DIRECT_8OCT_IU8_IU4_SP4`, `1,936 B`, `BF16` 8-octave / `FP16` 5-octave `q_hi8 + u_mid4 + 2-of-4 u_lo4`, `TILE_SCALE_EXP8_16`)
-///   4. `subfmt 12` (`TILE_SUBFMT_T5_DUAL_16B_IU8`, `2,112 B`, `s8 + u8` dense multi-limb promotion for `BF16` 9-octave, `FP16` 6-octave, `FP32`, `FP64`)
-///   5. `subfmt 13` (`TILE_SUBFMT_T6_SPLIT3_24B_IU8`, `3,136 B`, `3x iu8` dense multi-limb promotion for `BF16` 17-octave, `FP16` 14-octave, `FP32`, `FP64`)
-///   6. `subfmt 15` (`TILE_SUBFMT_T6_SPLIT4_28B_IU8_IU4`, `3,648 B`, `3x iu8 + u4` for `FP32`/`FP64` 28-bit)
-///   7. `subfmt 17` (`TILE_SUBFMT_T6_SPLIT4_32B_IU8`, `4,160 B`, `4x iu8` for `FP32`/`FP64` 32-bit)
+///   1. `subfmt 10` (`TILE_SUBFMT_HYBRID_12B_INT8_DENSE4`, `1,600 B`, `12`-bit `s8 + u4`)
+///   2. `subfmt 11` (`TILE_SUBFMT_HYBRID_16B_INT8_SPARSE8`, `1,728 B`, `16`-bit `s8 + 2-of-4 s8`, including `FP16` 5-octave)
+///   3. `subfmt 20` (`TILE_SUBFMT_DIRECT_8OCT_INT8_INT4_SPARSE4`, `1,936 B`, `BF16` 8-octave / `FP16` 5-octave `q_hi8 + u_mid4 + 2-of-4 u_lo4`, `TILE_SCALE_EXP8_16`)
+///   4. `subfmt 12` (`TILE_SUBFMT_DUAL_16B_INT8`, `2,112 B`, `s8 + u8` dense multi-limb promotion for `BF16` 9-octave, `FP16` 6-octave, `FP32`, `FP64`)
+///   5. `subfmt 13` (`TILE_SUBFMT_SPLIT3_24B_INT8`, `3,136 B`, `3x iu8` dense multi-limb promotion for `BF16` 17-octave, `FP16` 14-octave, `FP32`, `FP64`)
+///   6. `subfmt 15` (`TILE_SUBFMT_SPLIT4_28B_INT8_INT4`, `3,648 B`, `3x iu8 + u4` for `FP32`/`FP64` 28-bit)
+///   7. `subfmt 17` (`TILE_SUBFMT_SPLIT4_32B_INT8`, `4,160 B`, `4x iu8` for `FP32`/`FP64` 32-bit)
 ///
-/// Mathematical exactness (`subfmt20_eight_octave_mixed_radix_and_fine_zero_exact`):
+/// Mathematical exactness (`direct8oct_mixed_radix_and_fine_zero_exact`):
 /// When `allow_csr == false` (the primary pass), zero `CSR` patches are permitted: any tile exceeding
 /// `subfmt 20`'s `2-of-4` low-nibble sparsity or `8`-octave window promotes offline to dense multi-limb
 /// `subfmt 12` (`2,112 B`) or `subfmt 13` (`3,136 B`) rather than emitting scalar `CSR` outlier records.
@@ -1900,8 +1900,8 @@ fn try_tile_h64_cascade(
 /// Used by: `encode_v3_swizzled_wave32_grid`.
 /// Calls: `DtypeCode::to_float_format`, `FloatFormat::spec`, `csr_patch_record_bytes`,
 /// `f32_to_bf16_bits_rne_nan_safe`, `f64_to_nearest_raw_elem`, `canonical_selector_for_pair`,
-/// `pack_va_wmma_iu8_dense_tile`, `pack_va_wmma_iu4_dense_tile`, `pack_va_swmmac_iu8_2of4_tile`,
-/// `pack_va_swmmac_iu4_2of4_tile`, `pack_f32_16_scales`, `pack_exp8_16_scales`.
+/// `pack_weight_slice_wmma_int8_dense_tile`, `pack_weight_slice_wmma_int4_dense_tile`, `pack_weight_slice_swmmac_int8_2of4_tile`,
+/// `pack_weight_slice_swmmac_int4_2of4_tile`, `pack_f32_16_scales`, `pack_exp8_16_scales`.
 #[allow(clippy::too_many_arguments)]
 fn try_tile_exact_natural_direct_load(
     dtype: DtypeCode,
@@ -2007,7 +2007,7 @@ fn try_tile_exact_natural_direct_load(
         && allow_s4
         && tile_fits_with_csr(1424, 0)
     {
-        if let Some(t9) = try_tile_subfmt9_iu8_sp4(dtype, raw_16, vals_16, max_tile_bytes) {
+        if let Some(t9) = try_tile_hybrid_12b_int8_sparse4(dtype, raw_16, vals_16, max_tile_bytes) {
             return Some(t9);
         }
     }
@@ -2075,18 +2075,18 @@ fn try_tile_exact_natural_direct_load(
             row_w_sums[r] = ws as f32;
         }
         if ok && tile_fits_with_csr(1600, nat_csr.len()) {
-            let mut va_bytes = pack_va_wmma_iu8_dense_tile(&hi8);
-            va_bytes.extend_from_slice(&pack_va_wmma_iu4_dense_tile(&u4_64));
+            let mut weight_slice_bytes = pack_weight_slice_wmma_int8_dense_tile(&hi8);
+            weight_slice_bytes.extend_from_slice(&pack_weight_slice_wmma_int4_dense_tile(&u4_64));
             return Some(EncodedWave32Tile {
-                tier: TopsTierV3::T5Bf16OrFp16,
+                tier: QuantTierV3::T5Bf16OrFp16,
                 encoding: ENC_MULTI_SLICE_INT4,
                 elem_dtype: DtypeCode::I4,
-                subfmt: TILE_SUBFMT_T5_HYBRID_12B_IU8_DN4,
+                subfmt: TILE_SUBFMT_HYBRID_12B_INT8_DENSE4,
                 scale_fmt: TILE_SCALE_F32_16,
-                va_slices: 6,
+                weight_slice_count: 6,
                 aux_stride_64: 0,
                 h64: false,
-                va_bytes,
+                weight_slice_bytes,
                 aux_bytes: Vec::new(),
                 scale_bytes: pack_f32_16_scales(&scales),
                 nat_csr,
@@ -2237,19 +2237,19 @@ fn try_tile_exact_natural_direct_load(
             row_w_sums[r] = ws as f32;
         }
         if ok && tile_fits_with_csr(1728, nat_csr.len()) {
-            let mut va_bytes = pack_va_wmma_iu8_dense_tile(&hi8);
-            let (sp_va, aux_bytes) = pack_va_swmmac_iu8_2of4_tile(&lo8_32, &sels_16);
-            va_bytes.extend_from_slice(&sp_va);
+            let mut weight_slice_bytes = pack_weight_slice_wmma_int8_dense_tile(&hi8);
+            let (sp_va, aux_bytes) = pack_weight_slice_swmmac_int8_2of4_tile(&lo8_32, &sels_16);
+            weight_slice_bytes.extend_from_slice(&sp_va);
             return Some(EncodedWave32Tile {
-                tier: TopsTierV3::T5Bf16OrFp16,
+                tier: QuantTierV3::T5Bf16OrFp16,
                 encoding: ENC_SWIZZLED_INT8,
                 elem_dtype: DtypeCode::I8,
-                subfmt: TILE_SUBFMT_T5_HYBRID_16B_IU8_SP8,
+                subfmt: TILE_SUBFMT_HYBRID_16B_INT8_SPARSE8,
                 scale_fmt: TILE_SCALE_F32_16,
-                va_slices: 6,
+                weight_slice_count: 6,
                 aux_stride_64: 2,
                 h64: false,
-                va_bytes,
+                weight_slice_bytes,
                 aux_bytes,
                 scale_bytes: pack_f32_16_scales(&scales),
                 nat_csr,
@@ -2260,7 +2260,7 @@ fn try_tile_exact_natural_direct_load(
     }
 
     // 3. Direct-load `subfmt 20` (`1,936` bytes: `BF16` 8-octave / `F16` 5-octave `q_hi8 + u_mid4 + 2-of-4 u_lo4`,
-    //    `va_slices = 7`, `aux_stride_64 = 2`, `TILE_SCALE_EXP8_16`, `subfmt20_eight_octave_mixed_radix_and_fine_zero_exact`).
+    //    `weight_slice_count = 7`, `aux_stride_64 = 2`, `TILE_SCALE_EXP8_16`, `direct8oct_mixed_radix_and_fine_zero_exact`).
     if matches!(dtype, DtypeCode::BF16 | DtypeCode::F16)
         && allow_i8
         && allow_d4
@@ -2398,20 +2398,20 @@ fn try_tile_exact_natural_direct_load(
         }
 
         if ok20 && tile_fits_with_csr(1936, nat_csr.len()) {
-            let mut va_bytes = pack_va_wmma_iu8_dense_tile(&q_hi8);
-            va_bytes.extend_from_slice(&pack_va_wmma_iu4_dense_tile(&u_mid4));
-            let (sp_va, aux_bytes) = pack_va_swmmac_iu4_2of4_tile(&lo4_32, &sels_16);
-            va_bytes.extend_from_slice(&sp_va);
+            let mut weight_slice_bytes = pack_weight_slice_wmma_int8_dense_tile(&q_hi8);
+            weight_slice_bytes.extend_from_slice(&pack_weight_slice_wmma_int4_dense_tile(&u_mid4));
+            let (sp_va, aux_bytes) = pack_weight_slice_swmmac_int4_2of4_tile(&lo4_32, &sels_16);
+            weight_slice_bytes.extend_from_slice(&sp_va);
             return Some(EncodedWave32Tile {
-                tier: TopsTierV3::T5Bf16OrFp16,
+                tier: QuantTierV3::T5Bf16OrFp16,
                 encoding: ENC_MULTI_SLICE_INT4,
                 elem_dtype: DtypeCode::I4,
-                subfmt: TILE_SUBFMT_T5_DIRECT_8OCT_IU8_IU4_SP4,
+                subfmt: TILE_SUBFMT_DIRECT_8OCT_INT8_INT4_SPARSE4,
                 scale_fmt: TILE_SCALE_EXP8_16,
-                va_slices: 7,
+                weight_slice_count: 7,
                 aux_stride_64: 2,
                 h64: false,
-                va_bytes,
+                weight_slice_bytes,
                 aux_bytes,
                 scale_bytes: pack_exp8_16_scales(&e_top_u8),
                 nat_csr,
@@ -2481,18 +2481,18 @@ fn try_tile_exact_natural_direct_load(
             row_w_sums[r] = ws as f32;
         }
         if ok12 && tile_fits_with_csr(2112, nat_csr.len()) {
-            let mut va_bytes = pack_va_wmma_iu8_dense_tile(&hi8);
-            va_bytes.extend_from_slice(&pack_va_wmma_iu8_dense_tile(&lo8));
+            let mut weight_slice_bytes = pack_weight_slice_wmma_int8_dense_tile(&hi8);
+            weight_slice_bytes.extend_from_slice(&pack_weight_slice_wmma_int8_dense_tile(&lo8));
             return Some(EncodedWave32Tile {
-                tier: TopsTierV3::T5Bf16OrFp16,
+                tier: QuantTierV3::T5Bf16OrFp16,
                 encoding: ENC_SWIZZLED_INT8,
                 elem_dtype: DtypeCode::I8,
-                subfmt: TILE_SUBFMT_T5_DUAL_16B_IU8,
+                subfmt: TILE_SUBFMT_DUAL_16B_INT8,
                 scale_fmt: TILE_SCALE_F32_16,
-                va_slices: 8,
+                weight_slice_count: 8,
                 aux_stride_64: 0,
                 h64: false,
-                va_bytes,
+                weight_slice_bytes,
                 aux_bytes: Vec::new(),
                 scale_bytes: pack_f32_16_scales(&scales),
                 nat_csr,
@@ -2558,24 +2558,24 @@ fn try_tile_exact_natural_direct_load(
             row_w_sums[r] = ws as f32;
         }
         if ok13 && tile_fits_with_csr(3136, nat_csr.len()) {
-            let mut va_bytes = pack_va_wmma_iu8_dense_tile(&b2);
-            va_bytes.extend_from_slice(&pack_va_wmma_iu8_dense_tile(&b1));
-            va_bytes.extend_from_slice(&pack_va_wmma_iu8_dense_tile(&b0));
+            let mut weight_slice_bytes = pack_weight_slice_wmma_int8_dense_tile(&b2);
+            weight_slice_bytes.extend_from_slice(&pack_weight_slice_wmma_int8_dense_tile(&b1));
+            weight_slice_bytes.extend_from_slice(&pack_weight_slice_wmma_int8_dense_tile(&b0));
             let tier = if matches!(dtype, DtypeCode::BF16 | DtypeCode::F16) {
-                TopsTierV3::T5Bf16OrFp16
+                QuantTierV3::T5Bf16OrFp16
             } else {
-                TopsTierV3::T6Fp32OrCsr
+                QuantTierV3::T6Fp32OrCsr
             };
             return Some(EncodedWave32Tile {
                 tier,
                 encoding: ENC_SWIZZLED_INT8,
                 elem_dtype: DtypeCode::I8,
-                subfmt: TILE_SUBFMT_T6_SPLIT3_24B_IU8,
+                subfmt: TILE_SUBFMT_SPLIT3_24B_INT8,
                 scale_fmt: TILE_SCALE_F32_16,
-                va_slices: 12,
+                weight_slice_count: 12,
                 aux_stride_64: 0,
                 h64: false,
-                va_bytes,
+                weight_slice_bytes,
                 aux_bytes: Vec::new(),
                 scale_bytes: pack_f32_16_scales(&scales),
                 nat_csr,
@@ -2637,20 +2637,20 @@ fn try_tile_exact_natural_direct_load(
                 row_w_sums[r] = ws as f32;
             }
             if ok15 && tile_fits_with_csr(3648, nat_csr.len()) {
-                let mut va_bytes = pack_va_wmma_iu8_dense_tile(&b2);
-                va_bytes.extend_from_slice(&pack_va_wmma_iu8_dense_tile(&b1));
-                va_bytes.extend_from_slice(&pack_va_wmma_iu8_dense_tile(&b0));
-                va_bytes.extend_from_slice(&pack_va_wmma_iu4_dense_tile(&u4_64));
+                let mut weight_slice_bytes = pack_weight_slice_wmma_int8_dense_tile(&b2);
+                weight_slice_bytes.extend_from_slice(&pack_weight_slice_wmma_int8_dense_tile(&b1));
+                weight_slice_bytes.extend_from_slice(&pack_weight_slice_wmma_int8_dense_tile(&b0));
+                weight_slice_bytes.extend_from_slice(&pack_weight_slice_wmma_int4_dense_tile(&u4_64));
                 return Some(EncodedWave32Tile {
-                    tier: TopsTierV3::T6Fp32OrCsr,
+                    tier: QuantTierV3::T6Fp32OrCsr,
                     encoding: ENC_MULTI_SLICE_INT4,
                     elem_dtype: DtypeCode::I4,
-                    subfmt: TILE_SUBFMT_T6_SPLIT4_28B_IU8_IU4,
+                    subfmt: TILE_SUBFMT_SPLIT4_28B_INT8_INT4,
                     scale_fmt: TILE_SCALE_F32_16,
-                    va_slices: 14,
+                    weight_slice_count: 14,
                     aux_stride_64: 0,
                     h64: false,
-                    va_bytes,
+                    weight_slice_bytes,
                     aux_bytes: Vec::new(),
                     scale_bytes: pack_f32_16_scales(&scales),
                     nat_csr,
@@ -2702,20 +2702,20 @@ fn try_tile_exact_natural_direct_load(
                 row_w_sums[r] = ws as f32;
             }
             if ok17 {
-                let mut va_bytes = pack_va_wmma_iu8_dense_tile(&b3);
-                va_bytes.extend_from_slice(&pack_va_wmma_iu8_dense_tile(&b2));
-                va_bytes.extend_from_slice(&pack_va_wmma_iu8_dense_tile(&b1));
-                va_bytes.extend_from_slice(&pack_va_wmma_iu8_dense_tile(&b0));
+                let mut weight_slice_bytes = pack_weight_slice_wmma_int8_dense_tile(&b3);
+                weight_slice_bytes.extend_from_slice(&pack_weight_slice_wmma_int8_dense_tile(&b2));
+                weight_slice_bytes.extend_from_slice(&pack_weight_slice_wmma_int8_dense_tile(&b1));
+                weight_slice_bytes.extend_from_slice(&pack_weight_slice_wmma_int8_dense_tile(&b0));
                 return Some(EncodedWave32Tile {
-                    tier: TopsTierV3::T6Fp32OrCsr,
+                    tier: QuantTierV3::T6Fp32OrCsr,
                     encoding: ENC_SWIZZLED_INT8,
                     elem_dtype: DtypeCode::I8,
-                    subfmt: TILE_SUBFMT_T6_SPLIT4_32B_IU8,
+                    subfmt: TILE_SUBFMT_SPLIT4_32B_INT8,
                     scale_fmt: TILE_SCALE_F32_16,
-                    va_slices: 16,
+                    weight_slice_count: 16,
                     aux_stride_64: 0,
                     h64: false,
-                    va_bytes,
+                    weight_slice_bytes,
                     aux_bytes: Vec::new(),
                     scale_bytes: pack_f32_16_scales(&scales),
                     nat_csr: Vec::new(),
@@ -2729,20 +2729,20 @@ fn try_tile_exact_natural_direct_load(
     None
 }
 
-/// Encode a raw `16`-bit `BF16` bit pattern into `(sm_byte, sh_nib)` relative to row exponent `e_top`
-/// (`0` for all-zero rows, `1..=254` for active rows), matching Lean `subfmt21EncodeLane` (`subfmt21_byte_sm_nib_sh_bijection_exact`):
+/// Encode a raw `16`-bit `BF16` bit pattern into `(sign_mant8_byte, shift4_nibble)` relative to row exponent `e_top`
+/// (`0` for all-zero rows, `1..=254` for active rows), matching Lean `bf16SignMant8Shift4EncodeLane` (`bf16SignMant8Shift4_byte_sm_nib_sh_bijection_exact`):
 /// - `+0.0` / `-0.0` (`exp == 0 && mant == 0`): `(sign << 7, 0)` across all `e_top` (`0..=254`),
 /// - IEEE-754 `BF16` subnormals (`exp == 0 && mant != 0`, valid when `1 <= e_top <= 14`): `((sign << 7) | mant, e_top + 1)`,
 /// - `15`-octave `BF16` normals (`1 <= exp <= e_top <= 254` with `e_top - exp <= 14`): `((sign << 7) | mant, e_top - exp + 1)`.
 ///
-/// Exactness: Because `sh_nib = 0` is reserved exclusively for signed zero, `1 <= sh_nib <= e_top` covers
-/// up to `15` normal octaves and `sh_nib = e_top + 1` (`2..=15` whenever `1 <= e_top <= 14`) bijects every
+/// Exactness: Because `shift4_nibble = 0` is reserved exclusively for signed zero, `1 <= shift4_nibble <= e_top` covers
+/// up to `15` normal octaves and `shift4_nibble = e_top + 1` (`2..=15` whenever `1 <= e_top <= 14`) bijects every
 /// `BF16` subnormal with zero collisions and zero bit loss.
 ///
-/// Used by: `try_tile_exact_natural_dyadic_fallback` and `engine/tests/{tcas_v3_codec_parity, cdna_wave64_semantic_audit}.rs`.
+/// Used by: `try_tile_exact_natural_dyadic_fallback` and `engine/tests/{bitlock_v3_codec_parity, cdna_wave64_semantic_audit}.rs`.
 /// Calls: None (pure bitwise arithmetic).
 #[inline]
-pub fn subfmt21_encode_lane(e_top: u8, raw_bf16: u16) -> Option<(u8, u8)> {
+pub fn bf16_sign_mant8_shift4_encode_lane(e_top: u8, raw_bf16: u16) -> Option<(u8, u8)> {
     let sign = ((raw_bf16 >> 15) & 1) as u8;
     let exp = ((raw_bf16 >> 7) & 0xFF) as u8;
     let mant = (raw_bf16 & 0x7F) as u8;
@@ -2768,27 +2768,27 @@ pub fn subfmt21_encode_lane(e_top: u8, raw_bf16: u16) -> Option<(u8, u8)> {
     }
 }
 
-/// Reconstruct the exact raw `16`-bit `BF16` bit pattern from `(e_top, sm_byte, sh_nib)`, matching
-/// Lean `subfmt21DecodeRaw` (`subfmt21_byte_sm_nib_sh_bijection_exact`).
+/// Reconstruct the exact raw `16`-bit `BF16` bit pattern from `(e_top, sign_mant8_byte, shift4_nibble)`, matching
+/// Lean `bf16SignMant8Shift4DecodeRaw` (`bf16SignMant8Shift4_byte_sm_nib_sh_bijection_exact`).
 ///
-/// Exactness: Guards `e_top == 0 || sh_nib == 0` first to recover `+0.0` (`0x0000`) and `-0.0` (`0x8000`)
-/// without subtraction underflow, then recovers both `15`-octave normals (`1 <= sh_nib <= e_top`) and
-/// IEEE-754 subnormals (`sh_nib == e_top + 1` -> `exp = 0`) via `exp = (e_top + 1) - sh_nib`.
+/// Exactness: Guards `e_top == 0 || shift4_nibble == 0` first to recover `+0.0` (`0x0000`) and `-0.0` (`0x8000`)
+/// without subtraction underflow, then recovers both `15`-octave normals (`1 <= shift4_nibble <= e_top`) and
+/// IEEE-754 subnormals (`shift4_nibble == e_top + 1` -> `exp = 0`) via `exp = (e_top + 1) - shift4_nibble`.
 ///
-/// Used by: `decode_swizzled_tile_rows_f64` and `engine/tests/{tcas_v3_codec_parity, cdna_wave64_semantic_audit}.rs`.
+/// Used by: `decode_swizzled_tile_rows_f64` and `engine/tests/{bitlock_v3_codec_parity, cdna_wave64_semantic_audit}.rs`.
 /// Calls: None (pure bitwise arithmetic).
 #[inline]
-pub fn subfmt21_decode_raw(e_top: u8, sm_byte: u8, sh_nib: u8) -> Option<u16> {
-    if e_top == 255 || sh_nib > 15 {
+pub fn bf16_sign_mant8_shift4_decode_raw(e_top: u8, sign_mant8_byte: u8, shift4_nibble: u8) -> Option<u16> {
+    if e_top == 255 || shift4_nibble > 15 {
         return None;
     }
-    let sign = ((sm_byte >> 7) & 1) as u16;
-    let mant = (sm_byte & 0x7F) as u16;
-    if e_top == 0 || sh_nib == 0 {
+    let sign = ((sign_mant8_byte >> 7) & 1) as u16;
+    let mant = (sign_mant8_byte & 0x7F) as u16;
+    if e_top == 0 || shift4_nibble == 0 {
         return Some(sign << 15);
     }
     let et = e_top as u16;
-    let sh = sh_nib as u16;
+    let sh = shift4_nibble as u16;
     if sh > et + 1 {
         return None;
     }
@@ -2800,25 +2800,25 @@ pub fn subfmt21_decode_raw(e_top: u8, sm_byte: u8, sh_nib: u8) -> Option<u16> {
 }
 
 /// Reconstruct the exact signed `24`-bit dyadic integer significand `Z` (`|Z| <= 4,177,920 < 2^23`)
-/// for `(e_top, sm_byte, sh_nib)` at row power-of-two scale `2^(e_top - 148)`, matching Lean
-/// `subfmt21DecodeDyadicInt` (`subfmt21_byte_sm_nib_sh_bijection_exact`).
+/// for `(e_top, sign_mant8_byte, shift4_nibble)` at row power-of-two scale `2^(e_top - 148)`, matching Lean
+/// `bf16SignMant8Shift4DecodeDyadicInt` (`bf16SignMant8Shift4_byte_sm_nib_sh_bijection_exact`).
 ///
-/// Exactness: Normals (`1 <= sh_nib <= e_top`) evaluate `(-1)^sign * ((128 + mant) << (15 - sh_nib))`
+/// Exactness: Normals (`1 <= shift4_nibble <= e_top`) evaluate `(-1)^sign * ((128 + mant) << (15 - shift4_nibble))`
 /// (`= (-1)^sign * (128 + mant) * 2^(exp - 134) / 2^(e_top - 148)`), while IEEE-754 subnormals
-/// (`sh_nib == e_top + 1 <= 15`) evaluate `(-1)^sign * (mant << (16 - sh_nib))`
+/// (`shift4_nibble == e_top + 1 <= 15`) evaluate `(-1)^sign * (mant << (16 - shift4_nibble))`
 /// (`= (-1)^sign * mant * 2^-133 / 2^(e_top - 148)`).
 ///
-/// Used by: `crate::backends::cpu::swizzled_tile_cpu` and `engine/tests/{tcas_v3_codec_parity, cdna_wave64_semantic_audit}.rs`.
+/// Used by: `crate::backends::cpu::swizzled_tile_cpu` and `engine/tests/{bitlock_v3_codec_parity, cdna_wave64_semantic_audit}.rs`.
 /// Calls: None (pure bitwise arithmetic).
 #[inline]
-pub fn subfmt21_decode_dyadic_int(e_top: u8, sm_byte: u8, sh_nib: u8) -> i32 {
-    if e_top == 0 || e_top == 255 || sh_nib == 0 || sh_nib > 15 {
+pub fn bf16_sign_mant8_shift4_decode_dyadic_int(e_top: u8, sign_mant8_byte: u8, shift4_nibble: u8) -> i32 {
+    if e_top == 0 || e_top == 255 || shift4_nibble == 0 || shift4_nibble > 15 {
         return 0;
     }
-    let sign = (sm_byte >> 7) & 1;
-    let mant = (sm_byte & 0x7F) as u32;
+    let sign = (sign_mant8_byte >> 7) & 1;
+    let mant = (sign_mant8_byte & 0x7F) as u32;
     let et = e_top as u32;
-    let sh = sh_nib as u32;
+    let sh = shift4_nibble as u32;
     let mag: i32 = if sh <= et {
         ((128u32 | mant) << (15 - sh)) as i32
     } else if sh == et + 1 {
@@ -2835,13 +2835,13 @@ pub fn subfmt21_decode_dyadic_int(e_top: u8, sm_byte: u8, sh_nib: u8) -> i32 {
 
 /// Attempt exact `0.0-ULP` wide-octave / `--disable-*` dyadic exponent-delta tile fallbacks AFTER
 /// direct-load tiles and `Stage B1` `H_64`:
-///   1. `subfmt 21` (`TILE_SUBFMT_T5_MEMSAVER_SM8_SH4`, `1,552` bytes fixed for `BF16` 15-octave + IEEE subnormals:
-///      `sm_byte = (sign << 7) | mant` in `va[0..1024]`, `sh_nib` in `va[1024..1536]`,
-///      `TILE_SCALE_EXP8_16` `16` bytes, `subfmt21_byte_sm_nib_sh_bijection_exact`)
-///   2. `subfmt 16` (`TILE_SUBFMT_T5_DYADIC_EXPDELTA_IU8` for `FP16` `1,984 B` and `FP32` `3,648 B`)
+///   1. `subfmt 21` (`TILE_SUBFMT_BF16_SIGN_MANT8_SHIFT4`, `1,552` bytes fixed for `BF16` 15-octave + IEEE subnormals:
+///      `sign_mant8_byte = (sign << 7) | mant` in `va[0..1024]`, `shift4_nibble` in `va[1024..1536]`,
+///      `TILE_SCALE_EXP8_16` `16` bytes, `bf16SignMant8Shift4_byte_sm_nib_sh_bijection_exact`)
+///   2. `subfmt 16` (`TILE_SUBFMT_DYADIC_EXPDELTA_INT8` for `FP16` `1,984 B` and `FP32` `3,648 B`)
 ///
 /// Used by: `encode_v3_swizzled_wave32_grid`.
-/// Calls: `subfmt21_encode_lane`, `pack_va_wmma_iu8_dense_tile`, `pack_va_wmma_iu4_dense_tile`,
+/// Calls: `bf16_sign_mant8_shift4_encode_lane`, `pack_weight_slice_wmma_int8_dense_tile`, `pack_weight_slice_wmma_int4_dense_tile`,
 /// `pack_f32_16_scales`, `encode_csr_patch_record_le`.
 #[allow(clippy::too_many_arguments)]
 fn try_tile_exact_natural_dyadic_fallback(
@@ -2949,13 +2949,13 @@ fn try_tile_exact_natural_dyadic_fallback(
         csr_count <= 32 && 1552 <= max_tile_bytes
     };
 
-    // 1. Byte-aligned `1,552`-byte `subfmt 21` (`BF16` 15-octave + IEEE subnormals `sm_byte + sh_nib`,
-    //    `-24.2%` vs native `BF16`, `subfmt21_byte_sm_nib_sh_bijection_exact`, guarding `e_top == 0` exact zero rows,
+    // 1. Byte-aligned `1,552`-byte `subfmt 21` (`BF16` 15-octave + IEEE subnormals `sign_mant8_byte + shift4_nibble`,
+    //    `-24.2%` vs native `BF16`, `bf16SignMant8Shift4_byte_sm_nib_sh_bijection_exact`, guarding `e_top == 0` exact zero rows,
     //    and encoding `-0.0` natively via `(0x80, 0)` with zero negative-zero CSR escapes).
     if dtype == DtypeCode::BF16 && tile_fits_21(0) {
         let mut ok21 = true;
-        let mut sm_byte = [[0u8; 64]; 16];
-        let mut sh_nib = [[0u8; 64]; 16];
+        let mut sign_mant8_byte = [[0u8; 64]; 16];
+        let mut shift4_nibble = [[0u8; 64]; 16];
         let mut e_top_u8 = [0u8; 16];
         let mut row_w_sums = [0.0f32; 16];
         let mut nat_csr = Vec::new();
@@ -2978,10 +2978,10 @@ fn try_tile_exact_natural_dyadic_fallback(
             for j in 0..64 {
                 let raw = raw_16[r][j];
                 let raw16 = (raw & 0xFFFF) as u16;
-                if let Some((sm, sh)) = subfmt21_encode_lane(e_top, raw16) {
-                    sm_byte[r][j] = sm;
-                    sh_nib[r][j] = sh;
-                    z_sum += subfmt21_decode_dyadic_int(e_top, sm, sh) as i64;
+                if let Some((sm, sh)) = bf16_sign_mant8_shift4_encode_lane(e_top, raw16) {
+                    sign_mant8_byte[r][j] = sm;
+                    shift4_nibble[r][j] = sh;
+                    z_sum += bf16_sign_mant8_shift4_decode_dyadic_int(e_top, sm, sh) as i64;
                     continue;
                 }
                 let val = vals_16[r][j];
@@ -2991,8 +2991,8 @@ fn try_tile_exact_natural_dyadic_fallback(
                     ok21 = false;
                     break;
                 }
-                sm_byte[r][j] = (((raw16 >> 15) & 1) as u8) << 7;
-                sh_nib[r][j] = 0;
+                sign_mant8_byte[r][j] = (((raw16 >> 15) & 1) as u8) << 7;
+                shift4_nibble[r][j] = 0;
                 csr_ws += val;
             }
             if !ok21 {
@@ -3006,24 +3006,24 @@ fn try_tile_exact_natural_dyadic_fallback(
                 let mut m_lo4 = [[0u8; 64]; 16];
                 for r in 0..16 {
                     for j in 0..64 {
-                        let sm = sm_byte[r][j];
+                        let sm = sign_mant8_byte[r][j];
                         sm_hi4[r][j] = (sm >> 4) & 0xF;
                         m_lo4[r][j] = sm & 0xF;
                     }
                 }
-                let mut va_bytes = pack_va_dyadic_nibble_slices(&sh_nib);
-                va_bytes.extend_from_slice(&pack_va_dyadic_nibble_slices(&sm_hi4));
-                let aux_bytes = pack_va_dyadic_nibble_slices(&m_lo4);
+                let mut weight_slice_bytes = pack_weight_slice_dyadic_nibbles(&shift4_nibble);
+                weight_slice_bytes.extend_from_slice(&pack_weight_slice_dyadic_nibbles(&sm_hi4));
+                let aux_bytes = pack_weight_slice_dyadic_nibbles(&m_lo4);
                 return Some(EncodedWave32Tile {
-                    tier: TopsTierV3::T5Bf16OrFp16,
+                    tier: QuantTierV3::T5Bf16OrFp16,
                     encoding: ENC_SWIZZLED_INT8,
                     elem_dtype: DtypeCode::I8,
                     subfmt: TILE_SUBFMT_BF16_SPLIT15_6P6,
                     scale_fmt: TILE_SCALE_EXP8_16,
-                    va_slices: 4,
+                    weight_slice_count: 4,
                     aux_stride_64: 8,
                     h64: false,
-                    va_bytes,
+                    weight_slice_bytes,
                     aux_bytes,
                     scale_bytes: pack_exp8_16_scales(&e_top_u8),
                     nat_csr,
@@ -3031,18 +3031,18 @@ fn try_tile_exact_natural_dyadic_fallback(
                     row_w_sums,
                 });
             }
-            let mut va_bytes = pack_va_wmma_iu8_dense_tile(&sm_byte);
-            va_bytes.extend_from_slice(&pack_va_dyadic_nibble_slices(&sh_nib));
+            let mut weight_slice_bytes = pack_weight_slice_wmma_int8_dense_tile(&sign_mant8_byte);
+            weight_slice_bytes.extend_from_slice(&pack_weight_slice_dyadic_nibbles(&shift4_nibble));
             return Some(EncodedWave32Tile {
-                tier: TopsTierV3::T5Bf16OrFp16,
+                tier: QuantTierV3::T5Bf16OrFp16,
                 encoding: ENC_SWIZZLED_INT8,
                 elem_dtype: DtypeCode::I8,
-                subfmt: TILE_SUBFMT_T5_MEMSAVER_SM8_SH4,
+                subfmt: TILE_SUBFMT_BF16_SIGN_MANT8_SHIFT4,
                 scale_fmt: TILE_SCALE_EXP8_16,
-                va_slices: 6,
+                weight_slice_count: 6,
                 aux_stride_64: 0,
                 h64: false,
-                va_bytes,
+                weight_slice_bytes,
                 aux_bytes: Vec::new(),
                 scale_bytes: pack_exp8_16_scales(&e_top_u8),
                 nat_csr,
@@ -3116,20 +3116,20 @@ fn try_tile_exact_natural_dyadic_fallback(
             row_w_sums[r] = ((z_sum as f64) * (sc as f64) + csr_ws) as f32;
         }
         if ok16 && tile_fits_with_csr(1984, nat_csr.len()) {
-            let mut va_bytes = pack_va_wmma_iu8_dense_tile(&lo8);
-            va_bytes.extend_from_slice(&pack_va_dyadic_nibble_slices(&nib4));
-            va_bytes.extend_from_slice(&pack_va_dyadic_crumb_slice(&cr2));
+            let mut weight_slice_bytes = pack_weight_slice_wmma_int8_dense_tile(&lo8);
+            weight_slice_bytes.extend_from_slice(&pack_weight_slice_dyadic_nibbles(&nib4));
+            weight_slice_bytes.extend_from_slice(&pack_weight_slice_dyadic_crumbs(&cr2));
             return Some(EncodedWave32Tile {
-                tier: TopsTierV3::T5Bf16OrFp16,
+                tier: QuantTierV3::T5Bf16OrFp16,
                 encoding: ENC_SWIZZLED_INT8,
                 elem_dtype: DtypeCode::I8,
-                subfmt: TILE_SUBFMT_T5_DYADIC_EXPDELTA_IU8,
+                subfmt: TILE_SUBFMT_DYADIC_EXPDELTA_INT8,
                 scale_fmt: TILE_SCALE_F32_16,
-                va_slices: 7,
+                weight_slice_count: 7,
                 aux_stride_64: 2,
                 h64: false,
-                va_bytes,
-                aux_bytes: pack_va_dyadic_sign_aux(&sgn1),
+                weight_slice_bytes,
+                aux_bytes: pack_weight_slice_dyadic_sign_aux(&sgn1),
                 scale_bytes: pack_f32_16_scales(&scales),
                 nat_csr,
                 h64_csr: Vec::new(),
@@ -3185,20 +3185,20 @@ fn try_tile_exact_natural_dyadic_fallback(
             row_w_sums[r] = ((z_sum as f64) * (sc as f64) + csr_ws) as f32;
         }
         if ok16 && tile_fits_with_csr(3648, nat_csr.len()) {
-            let mut va_bytes = pack_va_wmma_iu8_dense_tile(&b0);
-            va_bytes.extend_from_slice(&pack_va_wmma_iu8_dense_tile(&b1));
-            va_bytes.extend_from_slice(&pack_va_wmma_iu8_dense_tile(&b2));
-            va_bytes.extend_from_slice(&pack_va_dyadic_nibble_slices(&nib3));
+            let mut weight_slice_bytes = pack_weight_slice_wmma_int8_dense_tile(&b0);
+            weight_slice_bytes.extend_from_slice(&pack_weight_slice_wmma_int8_dense_tile(&b1));
+            weight_slice_bytes.extend_from_slice(&pack_weight_slice_wmma_int8_dense_tile(&b2));
+            weight_slice_bytes.extend_from_slice(&pack_weight_slice_dyadic_nibbles(&nib3));
             return Some(EncodedWave32Tile {
-                tier: TopsTierV3::T6Fp32OrCsr,
+                tier: QuantTierV3::T6Fp32OrCsr,
                 encoding: ENC_SWIZZLED_INT8,
                 elem_dtype: DtypeCode::I8,
-                subfmt: TILE_SUBFMT_T5_DYADIC_EXPDELTA_IU8,
+                subfmt: TILE_SUBFMT_DYADIC_EXPDELTA_INT8,
                 scale_fmt: TILE_SCALE_F32_16,
-                va_slices: 14,
+                weight_slice_count: 14,
                 aux_stride_64: 0,
                 h64: false,
-                va_bytes,
+                weight_slice_bytes,
                 aux_bytes: Vec::new(),
                 scale_bytes: pack_f32_16_scales(&scales),
                 nat_csr,
@@ -3217,7 +3217,7 @@ fn try_tile_exact_natural_dyadic_fallback(
 /// Exactness: `(sign == 0 && mant == 0 && de3 == 7)` or `e_top == 0` decodes to `+0.0` (`0`);
 /// every other finite lane recovers exact `(sign << (p_bits + e_bits)) | ((e_top - de3) << p_bits) | mant`.
 #[inline]
-pub fn prelim1_de3_decode_raw(
+pub fn octave8_delta_exp3_decode_raw(
     dtype: DtypeCode,
     e_top: u8,
     sign: u32,
@@ -3251,9 +3251,9 @@ pub fn prelim1_de3_decode_raw(
 }
 
 /// Reconstruct exact signed dyadic integer significand `(-1)^sign * ((1 << p_bits) | mant) << (7 - de3)`
-/// (`0` for sentinel/zero row) matching `prelim1_de3_decode_raw`.
+/// (`0` for sentinel/zero row) matching `octave8_delta_exp3_decode_raw`.
 #[inline]
-pub fn prelim1_de3_decode_dyadic_int(
+pub fn octave8_delta_exp3_decode_dyadic_int(
     p_bits: u32,
     e_top: u8,
     sign: u32,
@@ -3274,10 +3274,10 @@ pub fn prelim1_de3_decode_dyadic_int(
 /// mantissa tile encoding (`subfmt 22..25`) with adaptive flat dyadic outlier word caps.
 ///
 /// Used by: `encode_v3_swizzled_wave32_grid`.
-/// Calls: `DtypeCode::to_float_format`, `pack_prelim1_bf16_11b_tile`, `pack_prelim1_fp16_14b_tile`,
-/// `pack_prelim1_fp32_27b_tile`, `pack_prelim1_fp8_7b_tile`, `pack_exp8_16_scales`.
+/// Calls: `DtypeCode::to_float_format`, `pack_bf16_8oct_11bit_tile`, `pack_fp16_8oct_14bit_tile`,
+/// `pack_fp32_8oct_27bit_tile`, `pack_fp8_8oct_7bit_tile`, `pack_exp8_16_scales`.
 #[allow(clippy::too_many_arguments)]
-fn try_tile_prelim1_de3(
+fn try_tile_float_8oct_delta_exp3(
     dtype: DtypeCode,
     raw_16: &[[u64; 64]; 16],
     vals_16: &[[f64; 64]; 16],
@@ -3297,7 +3297,7 @@ fn try_tile_prelim1_de3(
         dtype == DtypeCode::BF16 && use_bf16_split_mantissa && per_tile_word_cap == 0;
     let (
         subfmt,
-        va_slices,
+        weight_slice_count,
         aux_stride_64,
         base_tile_bytes,
         p_bits,
@@ -3317,10 +3317,10 @@ fn try_tile_prelim1_de3(
             254u32,
             141i32,
             DtypeCode::I8,
-            TopsTierV3::T5Bf16OrFp16,
+            QuantTierV3::T5Bf16OrFp16,
         ),
         DtypeCode::BF16 => (
-            TILE_SUBFMT_PRELIM1_BF16_11B,
+            TILE_SUBFMT_BF16_8OCT_11BIT,
             5u8,
             2u8,
             1424usize,
@@ -3329,14 +3329,14 @@ fn try_tile_prelim1_de3(
             254u32,
             141i32,
             DtypeCode::I8,
-            TopsTierV3::T5Bf16OrFp16,
+            QuantTierV3::T5Bf16OrFp16,
         ),
         DtypeCode::F16 => {
             if !disabled.allows_dense_int4() {
                 return None;
             }
             (
-                TILE_SUBFMT_PRELIM1_FP16_14B,
+                TILE_SUBFMT_FP16_8OCT_14BIT,
                 7u8,
                 0u8,
                 1808usize,
@@ -3345,11 +3345,11 @@ fn try_tile_prelim1_de3(
                 30u32,
                 32i32,
                 DtypeCode::I4,
-                TopsTierV3::T5Bf16OrFp16,
+                QuantTierV3::T5Bf16OrFp16,
             )
         }
         DtypeCode::F32 => (
-            TILE_SUBFMT_PRELIM1_FP32_27B,
+            TILE_SUBFMT_FP32_8OCT_27BIT,
             13u8,
             2u8,
             3472usize,
@@ -3358,14 +3358,14 @@ fn try_tile_prelim1_de3(
             254u32,
             157i32,
             DtypeCode::I8,
-            TopsTierV3::T6Fp32OrCsr,
+            QuantTierV3::T6Fp32OrCsr,
         ),
         DtypeCode::F8E4M3 => {
             if !disabled.allows_dense_int4() {
                 return None;
             }
             (
-                TILE_SUBFMT_PRELIM1_FP8_7B,
+                TILE_SUBFMT_FP8_8OCT_7BIT,
                 3u8,
                 2u8,
                 912usize,
@@ -3374,7 +3374,7 @@ fn try_tile_prelim1_de3(
                 15u32,
                 17i32,
                 DtypeCode::I4,
-                TopsTierV3::T4H64DualInt4Or8Bit,
+                QuantTierV3::T4H64DualInt4Or8Bit,
             )
         }
         _ => return None,
@@ -3534,7 +3534,7 @@ fn try_tile_prelim1_de3(
                 sign_arr[r][j] = sign;
                 mant_arr[r][j] = mant;
                 de3_arr[r][j] = de as u8;
-                z_sum += prelim1_de3_decode_dyadic_int(p_bits, et as u8, sign, mant, de) as i64;
+                z_sum += octave8_delta_exp3_decode_dyadic_int(p_bits, et as u8, sign, mant, de) as i64;
             } else {
                 let e_idx = ((tile_m * 16 + r) * k_cols + col_blk * 64 + j) as u32;
                 nat_csr.push((e_idx, vals_16[r][j]));
@@ -3544,7 +3544,7 @@ fn try_tile_prelim1_de3(
         row_w_sums[r] = ((z_sum as f64) * sc_r_f64 + csr_ws) as f32;
     }
 
-    let (va_bytes, aux_bytes) = match dtype {
+    let (weight_slice_bytes, aux_bytes) = match dtype {
         DtypeCode::BF16 if split_bf16_27 => {
             let mut sde4 = [[0u8; 64]; 16];
             let mut m_hi2 = [[0u8; 64]; 16];
@@ -3560,10 +3560,10 @@ fn try_tile_prelim1_de3(
                     m_b4[r][j] = (m >> 4) & 0x1;
                 }
             }
-            let mut va = pack_va_dyadic_nibble_slices(&sde4);
-            va.extend_from_slice(&pack_va_dyadic_crumb_slice(&m_hi2));
-            let mut aux = pack_va_dyadic_nibble_slices(&m_lo4);
-            aux.extend_from_slice(&pack_va_dyadic_sign_aux(&m_b4));
+            let mut va = pack_weight_slice_dyadic_nibbles(&sde4);
+            va.extend_from_slice(&pack_weight_slice_dyadic_crumbs(&m_hi2));
+            let mut aux = pack_weight_slice_dyadic_nibbles(&m_lo4);
+            aux.extend_from_slice(&pack_weight_slice_dyadic_sign_aux(&m_b4));
             (va, aux)
         }
         DtypeCode::BF16 => {
@@ -3578,9 +3578,9 @@ fn try_tile_prelim1_de3(
                     de_hi1[r][j] = (de3_arr[r][j] >> 2) & 1;
                 }
             }
-            let mut va = pack_va_wmma_iu8_dense_tile(&sm8);
-            va.extend_from_slice(&pack_va_dyadic_crumb_slice(&de_lo2));
-            (va, pack_va_dyadic_sign_aux(&de_hi1))
+            let mut va = pack_weight_slice_wmma_int8_dense_tile(&sm8);
+            va.extend_from_slice(&pack_weight_slice_dyadic_crumbs(&de_lo2));
+            (va, pack_weight_slice_dyadic_sign_aux(&de_hi1))
         }
         DtypeCode::F16 => {
             let mut sm_hi8 = [[0u8; 64]; 16];
@@ -3596,9 +3596,9 @@ fn try_tile_prelim1_de3(
                     de_hi2[r][j] = ((d >> 1) & 0x3) as u8;
                 }
             }
-            let mut va = pack_va_wmma_iu8_dense_tile(&sm_hi8);
-            va.extend_from_slice(&pack_va_dyadic_nibble_slices(&nib4));
-            va.extend_from_slice(&pack_va_dyadic_crumb_slice(&de_hi2));
+            let mut va = pack_weight_slice_wmma_int8_dense_tile(&sm_hi8);
+            va.extend_from_slice(&pack_weight_slice_dyadic_nibbles(&nib4));
+            va.extend_from_slice(&pack_weight_slice_dyadic_crumbs(&de_hi2));
             (va, Vec::new())
         }
         DtypeCode::F32 => {
@@ -3618,11 +3618,11 @@ fn try_tile_prelim1_de3(
                     de_hi1[r][j] = (de3_arr[r][j] >> 2) & 1;
                 }
             }
-            let mut va = pack_va_wmma_iu8_dense_tile(&sm_hi8);
-            va.extend_from_slice(&pack_va_wmma_iu8_dense_tile(&m_mid8));
-            va.extend_from_slice(&pack_va_wmma_iu8_dense_tile(&m_lo8));
-            va.extend_from_slice(&pack_va_dyadic_crumb_slice(&de_lo2));
-            (va, pack_va_dyadic_sign_aux(&de_hi1))
+            let mut va = pack_weight_slice_wmma_int8_dense_tile(&sm_hi8);
+            va.extend_from_slice(&pack_weight_slice_wmma_int8_dense_tile(&m_mid8));
+            va.extend_from_slice(&pack_weight_slice_wmma_int8_dense_tile(&m_lo8));
+            va.extend_from_slice(&pack_weight_slice_dyadic_crumbs(&de_lo2));
+            (va, pack_weight_slice_dyadic_sign_aux(&de_hi1))
         }
         DtypeCode::F8E4M3 => {
             let mut sm4 = [[0u8; 64]; 16];
@@ -3636,9 +3636,9 @@ fn try_tile_prelim1_de3(
                     de_hi1[r][j] = (de3_arr[r][j] >> 2) & 1;
                 }
             }
-            let mut va = pack_va_dyadic_nibble_slices(&sm4);
-            va.extend_from_slice(&pack_va_dyadic_crumb_slice(&de_lo2));
-            (va, pack_va_dyadic_sign_aux(&de_hi1))
+            let mut va = pack_weight_slice_dyadic_nibbles(&sm4);
+            va.extend_from_slice(&pack_weight_slice_dyadic_crumbs(&de_lo2));
+            (va, pack_weight_slice_dyadic_sign_aux(&de_hi1))
         }
         _ => return None,
     };
@@ -3649,10 +3649,10 @@ fn try_tile_prelim1_de3(
         elem_dtype,
         subfmt,
         scale_fmt: TILE_SCALE_EXP8_16,
-        va_slices,
+        weight_slice_count,
         aux_stride_64,
         h64: false,
-        va_bytes,
+        weight_slice_bytes,
         aux_bytes,
         scale_bytes: pack_exp8_16_scales(&e_top_u8),
         nat_csr,
@@ -3742,9 +3742,9 @@ pub(crate) fn tapered_q_to_bf16_u16(q_abs: u32, sgn: u8, e_top: u8, exp_bias: i3
     }
 }
 
-/// Encode a `[16 x 64]` finite `BF16` tile into `TILE_SUBFMT_BF16_SH2_SPLIT` (`subfmt 30`, Lean
+/// Encode a `[16 x 64]` finite `BF16` tile into `TILE_SUBFMT_BF16_SHIFTED_2BIT_OCTAVE_SPLIT` (`subfmt 30`, Lean
 /// `Primary Theorem 9` `bf16_opt_anchor8_separated_mantissa_lane_mask_patch_exact`):
-/// - `va_bytes` (`1,280 B`, `va_slices = 5`): `[sm_hi4 (512 B) | de_hi2 (256 B) | m_lo4 (512 B)]`,
+/// - `weight_slice_bytes` (`1,280 B`, `weight_slice_count = 5`): `[sm_hi4 (512 B) | de_hi2 (256 B) | m_lo4 (512 B)]`,
 ///   where `de3 = (de_hi2 << 1) | de_b0` encodes `8` octaves `de ∈ {0..7}` inline via constant-shift
 ///   SWAR (`~97.2%–98.5%` of LLM weights, `+0.0` inline at `(sign=0, mant7=0, de3=7)`).
 /// - `aux_bytes` (per-tile buffer before bucket section split):
@@ -3756,9 +3756,9 @@ pub(crate) fn tapered_q_to_bf16_u16(q_abs: u32, sgn: u8, e_top: u8, exp_bias: i3
 ///   anchor `et ∈ [max(max_exp - 5, 8) ..= max(max_exp, 8)]`.
 ///
 /// Used by: `encode_v3_swizzled_wave32_grid` (`--compact` `BF16` `LinearWeight2D`) and unit tests.
-/// Calls: `pack_va_dyadic_nibble_slices`, `pack_va_dyadic_crumb_slice`, `pack_exp8_16_scales`,
+/// Calls: `pack_weight_slice_dyadic_nibbles`, `pack_weight_slice_dyadic_crumbs`, `pack_exp8_16_scales`,
 /// `raw_elem_to_f64`.
-fn encode_tile_bf16_sh2_split(raw_16: &[[u64; 64]; 16]) -> EncodedWave32Tile {
+fn encode_tile_bf16_shifted_2bit_octave_split(raw_16: &[[u64; 64]; 16]) -> EncodedWave32Tile {
     let mut e_top_u8 = [0u8; 16];
     let mut sm_hi4 = [[0u8; 64]; 16];
     let mut m_lo4 = [[0u8; 64]; 16];
@@ -3927,21 +3927,21 @@ fn encode_tile_bf16_sh2_split(raw_16: &[[u64; 64]; 16]) -> EncodedWave32Tile {
         aux_bytes.extend_from_slice(&w.to_le_bytes());
     }
 
-    let mut va_bytes = Vec::with_capacity(1280);
-    va_bytes.extend_from_slice(&pack_va_dyadic_nibble_slices(&sm_hi4));
-    va_bytes.extend_from_slice(&pack_va_dyadic_crumb_slice(&de_hi2));
-    va_bytes.extend_from_slice(&pack_va_dyadic_nibble_slices(&m_lo4));
+    let mut weight_slice_bytes = Vec::with_capacity(1280);
+    weight_slice_bytes.extend_from_slice(&pack_weight_slice_dyadic_nibbles(&sm_hi4));
+    weight_slice_bytes.extend_from_slice(&pack_weight_slice_dyadic_crumbs(&de_hi2));
+    weight_slice_bytes.extend_from_slice(&pack_weight_slice_dyadic_nibbles(&m_lo4));
 
     EncodedWave32Tile {
-        tier: TopsTierV3::T5Bf16OrFp16,
+        tier: QuantTierV3::T5Bf16OrFp16,
         encoding: ENC_SWIZZLED_INT8,
         elem_dtype: DtypeCode::I8,
-        subfmt: TILE_SUBFMT_BF16_SH2_SPLIT,
+        subfmt: TILE_SUBFMT_BF16_SHIFTED_2BIT_OCTAVE_SPLIT,
         scale_fmt: TILE_SCALE_EXP8_16,
-        va_slices: 5,
+        weight_slice_count: 5,
         aux_stride_64: 0,
         h64: false,
-        va_bytes,
+        weight_slice_bytes,
         aux_bytes,
         scale_bytes: pack_exp8_16_scales(&e_top_u8),
         nat_csr: Vec::new(),
@@ -3951,20 +3951,20 @@ fn encode_tile_bf16_sh2_split(raw_16: &[[u64; 64]; 16]) -> EncodedWave32Tile {
 }
 
 // ============================================================================
-// Pure-Integer `U-D2P-BF16(4)` (`TILE_SUBFMT_BF16_D2P_PM4 = 32`, `1,424 B/tile`)
+// Pure-Integer `U-D2P-BF16(4)` (`TILE_SUBFMT_BF16_TWO_PLANE_4BIT = 32`, `1,424 B/tile`)
 // Offline Encoder, `64K` `Row-CSR`, `4 B/row` `row_err_u`, and Exact Decoder
 // ============================================================================
 
 /// Exact `8`-octave in-window predicate for `U-D2P-BF16(4)` (`subfmt 32`), matching Lean
-/// `d2pIsInWindow`: normal finite `exp8 in 1..=254` within `0 <= e_top - exp8 <= 7`, escaping
+/// `bf16TwoPlaneIsInWindow`: normal finite `exp8 in 1..=254` within `0 <= e_top - exp8 <= 7`, escaping
 /// positive `(sign == 0, de == 7, mant7 == 0)` because `(pa8 = 0x70, m_lo3 = 0)` is the
 /// reserved `+0.0` sentinel while negative `(sign == 1, de == 7, mant7 == 0)` (`pa8 = 0xF0`)
 /// stays in-window.
 ///
-/// Used by: `encode_matrix_bf16_d2p_pm4`, `d2p_row_res_sq_leaf`, and tests.
+/// Used by: `encode_matrix_bf16_two_plane_4bit`, `bf16_two_plane_row_res_sq_leaf`, and tests.
 /// Calls: None.
 #[inline]
-pub(crate) const fn d2p_is_in_window_bf16(e_top: u8, raw16: u16) -> bool {
+pub(crate) const fn bf16_two_plane_is_in_window_bf16(e_top: u8, raw16: u16) -> bool {
     let sign = (raw16 >> 15) & 1;
     let exp8 = ((raw16 >> 7) & 0xFF) as u8;
     let mant7 = raw16 & 0x7F;
@@ -3976,13 +3976,13 @@ pub(crate) const fn d2p_is_in_window_bf16(e_top: u8, raw16: u16) -> bool {
         && !(sign == 0 && (e_top - exp8) == 7 && mant7 == 0)
 }
 
-/// Pure-integer `Plane-A` `SINT8` draft weight `d2pDraftQ(pm=4, sde4, mHi4)` matching
-/// `gpu_vulkan/common/d2p_bf16_common.glsl::d2p_decode_pa8_draft_q` and Lean `d2pDraftQ` `1:1`.
+/// Pure-integer `Plane-A` `SINT8` draft weight `bf16TwoPlaneDraftQ(pm=4, sde4, mHi4)` matching
+/// `gpu_vulkan/common/bf16_two_plane_common.glsl::bf16_two_plane_decode_plane_a_draft_q` and Lean `bf16TwoPlaneDraftQ` `1:1`.
 ///
-/// Used by: `d2p_row_res_sq_leaf` and unit tests.
+/// Used by: `bf16_two_plane_row_res_sq_leaf` and unit tests.
 /// Calls: None.
 #[inline]
-pub(crate) const fn d2p_draft_q_pm4(sde4: u8, m_hi4: u8) -> i64 {
+pub(crate) const fn bf16_two_plane_draft_q(sde4: u8, m_hi4: u8) -> i64 {
     let de = (sde4 & 7) as u32;
     let mag = ((0x42u32 | ((m_hi4 as u32) << 2)) >> de) as i64;
     if (sde4 & 8) != 0 {
@@ -3993,7 +3993,7 @@ pub(crate) const fn d2p_draft_q_pm4(sde4: u8, m_hi4: u8) -> i64 {
 }
 
 #[inline]
-const fn d2p_sticky_shr_u64(a: u64, s: u32) -> u64 {
+const fn bf16_two_plane_sticky_shr_u64(a: u64, s: u32) -> u64 {
     if s == 0 || a == 0 {
         return a;
     }
@@ -4010,7 +4010,7 @@ const fn d2p_sticky_shr_u64(a: u64, s: u32) -> u64 {
 }
 
 #[inline]
-const fn d2p_canonicalize_nonneg_i64(mag: u64, exp2: i32) -> (u64, i32) {
+const fn bf16_two_plane_canonicalize_nonneg_i64(mag: u64, exp2: i32) -> (u64, i32) {
     if mag == 0 {
         return (0, 0);
     }
@@ -4019,14 +4019,14 @@ const fn d2p_canonicalize_nonneg_i64(mag: u64, exp2: i32) -> (u64, i32) {
 }
 
 /// Directed-upward non-negative `StickyAccI64` addition matching Lean `addUpStickyI64Core13`
-/// and `gpu_vulkan/common/d2p_bf16_common.glsl::d2p_add_up_sticky_i64` (`0` float ops).
+/// and `gpu_vulkan/common/bf16_two_plane_common.glsl::bf16_two_plane_add_up_sticky_i64` (`0` float ops).
 #[inline]
-fn d2p_add_up_nonneg_i64(a: (u64, i32), b: (u64, i32)) -> (u64, i32) {
+fn bf16_two_plane_add_up_nonneg_i64(a: (u64, i32), b: (u64, i32)) -> (u64, i32) {
     if a.0 == 0 {
-        return d2p_canonicalize_nonneg_i64(b.0, b.1);
+        return bf16_two_plane_canonicalize_nonneg_i64(b.0, b.1);
     }
     if b.0 == 0 {
-        return d2p_canonicalize_nonneg_i64(a.0, a.1);
+        return bf16_two_plane_canonicalize_nonneg_i64(a.0, a.1);
     }
     let (hi, lo) = if b.1 > a.1 { (b, a) } else { (a, b) };
     let d = (hi.1 - lo.1) as u32;
@@ -4038,7 +4038,7 @@ fn d2p_add_up_nonneg_i64(a: (u64, i32), b: (u64, i32)) -> (u64, i32) {
     let lo_u = if fits {
         lo.0
     } else {
-        d2p_sticky_shr_u64(lo.0, d - sh_hi)
+        bf16_two_plane_sticky_shr_u64(lo.0, d - sh_hi)
     };
     let abs_u = hi_u + lo_u;
     let shr_ovf = if abs_u >= (1u64 << 63) {
@@ -4048,7 +4048,7 @@ fn d2p_add_up_nonneg_i64(a: (u64, i32), b: (u64, i32)) -> (u64, i32) {
     } else {
         0u32
     };
-    let norm_u = d2p_sticky_shr_u64(abs_u, shr_ovf);
+    let norm_u = bf16_two_plane_sticky_shr_u64(abs_u, shr_ovf);
     let e_out = (if fits {
         lo.1
     } else {
@@ -4059,14 +4059,14 @@ fn d2p_add_up_nonneg_i64(a: (u64, i32), b: (u64, i32)) -> (u64, i32) {
         return (0, 0);
     }
     if s_shift == 0 || (norm_u & 1) == 0 {
-        d2p_canonicalize_nonneg_i64(norm_u, e_out)
+        bf16_two_plane_canonicalize_nonneg_i64(norm_u, e_out)
     } else {
-        d2p_canonicalize_nonneg_i64((norm_u + 1) >> 1, e_out + 1)
+        bf16_two_plane_canonicalize_nonneg_i64((norm_u + 1) >> 1, e_out + 1)
     }
 }
 
 #[inline]
-const fn d2p_isqrt_ceil_u64(rad: u64) -> u64 {
+const fn bf16_two_plane_isqrt_ceil_u64(rad: u64) -> u64 {
     if rad == 0 {
         return 0;
     }
@@ -4093,17 +4093,17 @@ const fn d2p_isqrt_ceil_u64(rad: u64) -> u64 {
 }
 
 #[inline]
-const fn d2p_isqrt_ceil_sticky_nonneg(st: (u64, i32)) -> (u64, i32) {
+const fn bf16_two_plane_isqrt_ceil_sticky_nonneg(st: (u64, i32)) -> (u64, i32) {
     if st.0 == 0 {
         return (0, 0);
     }
     let sq_in = if (st.1 & 1) == 0 { st.0 } else { st.0 << 1 };
-    let r = d2p_isqrt_ceil_u64(sq_in);
-    d2p_canonicalize_nonneg_i64(r, st.1 >> 1)
+    let r = bf16_two_plane_isqrt_ceil_u64(sq_in);
+    bf16_two_plane_canonicalize_nonneg_i64(r, st.1 >> 1)
 }
 
 #[inline]
-const fn d2p_ceil_compact_to_29_u64(mag: u64) -> (u32, u32) {
+const fn bf16_two_plane_ceil_compact_to_29_u64(mag: u64) -> (u32, u32) {
     if mag == 0 {
         return (0, 0);
     }
@@ -4118,13 +4118,13 @@ const fn d2p_ceil_compact_to_29_u64(mag: u64) -> (u32, u32) {
 }
 
 /// Pure-integer ceiling pack to positive `FP32` bit pattern (`0x7F80_0000` on overflow,
-/// `0x0080_0000` on tiny positive subnormal), matching `d2p_ceil_sticky_i64_to_pos_f32_bits`.
+/// `0x0080_0000` on tiny positive subnormal), matching `bf16_two_plane_ceil_sticky_i64_to_pos_f32_bits`.
 #[inline]
-pub(crate) const fn d2p_ceil_sticky_nonneg_to_pos_f32_bits(st: (u64, i32)) -> u32 {
+pub(crate) const fn bf16_two_plane_ceil_sticky_nonneg_to_pos_f32_bits(st: (u64, i32)) -> u32 {
     if st.0 == 0 {
         return 0;
     }
-    let (m29, sh29) = d2p_ceil_compact_to_29_u64(st.0);
+    let (m29, sh29) = bf16_two_plane_ceil_compact_to_29_u64(st.0);
     let msb29 = 31 - m29.leading_zeros();
     let (q24, e_adj) = if msb29 <= 23 {
         let shl_b = 23 - msb29;
@@ -4145,9 +4145,9 @@ pub(crate) const fn d2p_ceil_sticky_nonneg_to_pos_f32_bits(st: (u64, i32)) -> u3
     ((e_out as u32) << 23) | (sig24 & 0x007F_FFFF)
 }
 
-/// Exact `d2pRowResSqLeaf` for finite `BF16` lane `w16` under anchor `e_top` (`0` float ops).
+/// Exact `bf16TwoPlaneRowResSqLeaf` for finite `BF16` lane `w16` under anchor `e_top` (`0` float ops).
 #[inline]
-const fn d2p_row_res_sq_leaf(e_top: u8, w16: u16) -> (u64, i32) {
+const fn bf16_two_plane_row_res_sq_leaf(e_top: u8, w16: u16) -> (u64, i32) {
     let sw = (w16 >> 15) & 1;
     let ew = ((w16 >> 7) & 0xFF) as u8;
     let mw = w16 & 0x7F;
@@ -4159,21 +4159,21 @@ const fn d2p_row_res_sq_leaf(e_top: u8, w16: u16) -> (u64, i32) {
         let s = if sw != 0 { -mag } else { mag };
         (s, (ew as i32) - 134i32)
     };
-    let d = if w16 != 0 && d2p_is_in_window_bf16(e_top, w16) {
+    let d = if w16 != 0 && bf16_two_plane_is_in_window_bf16(e_top, w16) {
         let de = e_top - ew;
         let sde4 = ((sw as u8) << 3) | de;
         let m_hi4 = (mw >> 3) as u8;
-        let q = d2p_draft_q_pm4(sde4, m_hi4);
+        let q = bf16_two_plane_draft_q(sde4, m_hi4);
         wp_sig - (q << ((de as u32) + 1))
     } else {
         wp_sig
     };
     let sq = (d * d) as u64;
-    d2p_canonicalize_nonneg_i64(sq, 2 * wp_exp2)
+    bf16_two_plane_canonicalize_nonneg_i64(sq, 2 * wp_exp2)
 }
 
 #[inline]
-fn d2p_pairwise_reduce_add_up(leaves: &mut [(u64, i32)]) -> (u64, i32) {
+fn bf16_two_plane_pairwise_reduce_add_up(leaves: &mut [(u64, i32)]) -> (u64, i32) {
     let mut n = leaves.len();
     if n == 0 {
         return (0, 0);
@@ -4182,30 +4182,30 @@ fn d2p_pairwise_reduce_add_up(leaves: &mut [(u64, i32)]) -> (u64, i32) {
         let mut out_i = 0usize;
         let mut i = 0usize;
         while i + 1 < n {
-            leaves[out_i] = d2p_add_up_nonneg_i64(leaves[i], leaves[i + 1]);
+            leaves[out_i] = bf16_two_plane_add_up_nonneg_i64(leaves[i], leaves[i + 1]);
             out_i += 1;
             i += 2;
         }
         if i < n {
-            leaves[out_i] = d2p_canonicalize_nonneg_i64(leaves[i].0, leaves[i].1);
+            leaves[out_i] = bf16_two_plane_canonicalize_nonneg_i64(leaves[i].0, leaves[i].1);
             out_i += 1;
         }
         n = out_i;
     }
-    d2p_canonicalize_nonneg_i64(leaves[0].0, leaves[0].1)
+    bf16_two_plane_canonicalize_nonneg_i64(leaves[0].0, leaves[0].1)
 }
 
-/// Pure-integer offline `U-D2P-BF16(4)` (`TILE_SUBFMT_BF16_D2P_PM4 = 32`, `1,424 B/tile`) matrix
+/// Pure-integer offline `U-D2P-BF16(4)` (`TILE_SUBFMT_BF16_TWO_PLANE_4BIT = 32`, `1,424 B/tile`) matrix
 /// encoder with `64K`-chunked flat `Row-CSR` (`unlimited K`) and optional `4 B/row` pure-integer
-/// `d2pPrecomputedRowErrU32` (`compute_row_err`), using `0` `f32`/`f64` operations.
+/// `bf16TwoPlanePrecomputedRowErrU32` (`compute_row_err`), using `0` `f32`/`f64` operations.
 ///
 /// Returns `(plane_bytes_256b_aligned, row_err_u32_vec, total_csr_nnz)`.
 ///
 /// Used by: `encode_v3_swizzled_wave32_grid_impl` and `subfmt 32` unit tests.
-/// Calls: `write_swizzled_plane_logical_dims`, `d2p_is_in_window_bf16`, `d2p_row_res_sq_leaf`,
-/// `d2p_pairwise_reduce_add_up`, `d2p_add_up_nonneg_i64`, `d2p_isqrt_ceil_sticky_nonneg`,
-/// `d2p_ceil_sticky_nonneg_to_pos_f32_bits`.
-pub(crate) fn encode_matrix_bf16_d2p_pm4(
+/// Calls: `write_swizzled_plane_logical_dims`, `bf16_two_plane_is_in_window_bf16`, `bf16_two_plane_row_res_sq_leaf`,
+/// `bf16_two_plane_pairwise_reduce_add_up`, `bf16_two_plane_add_up_nonneg_i64`, `bf16_two_plane_isqrt_ceil_sticky_nonneg`,
+/// `bf16_two_plane_ceil_sticky_nonneg_to_pos_f32_bits`.
+pub(crate) fn encode_matrix_bf16_two_plane_4bit(
     raw_bytes: &[u8],
     m_rows: usize,
     k_cols: usize,
@@ -4213,14 +4213,14 @@ pub(crate) fn encode_matrix_bf16_d2p_pm4(
     compute_row_err: bool,
 ) -> (Vec<u8>, Vec<u32>, usize) {
     let tiles_m = m_rows.max(1).div_ceil(16);
-    let blks_per_row = k_cols.max(1).div_ceil(64);
-    let total_tiles = tiles_m * blks_per_row;
+    let blocks_per_row = k_cols.max(1).div_ceil(64);
+    let total_tiles = tiles_m * blocks_per_row;
     let m_pad16 = tiles_m * 16;
     let num_chunks_64k = k_cols.max(1).div_ceil(65_536);
 
-    let va_offset = 256usize;
-    let tiles_bytes = total_tiles * D2P_PM4_TILE_BYTES;
-    let aux_offset = (va_offset + tiles_bytes + 255) & !255;
+    let weight_slice_offset = 256usize;
+    let tiles_bytes = total_tiles * BF16_TWO_PLANE_4BIT_TILE_BYTES;
+    let aux_offset = (weight_slice_offset + tiles_bytes + 255) & !255;
     let row_offs_words = num_chunks_64k * m_pad16 + 1;
     let row_offs_bytes = row_offs_words * 4;
     let scale_offset = (aux_offset + row_offs_bytes + 255) & !255;
@@ -4228,13 +4228,13 @@ pub(crate) fn encode_matrix_bf16_d2p_pm4(
     let mut pdata = vec![0u8; scale_offset];
     let hdr = SwizzledTilePlaneHeader {
         magic: V3_TILE_PLANE_MAGIC,
-        subfmt: TILE_SUBFMT_BF16_D2P_PM4,
+        subfmt: TILE_SUBFMT_BF16_TWO_PLANE_4BIT,
         scale_fmt: TILE_SCALE_EXP8_16,
-        va_slices: 4,
+        weight_slice_count: 4,
         aux_stride_64: 0,
         tile_count: total_tiles as u32,
-        blks_per_row: blks_per_row as u32,
-        va_offset: va_offset as u32,
+        blocks_per_row: blocks_per_row as u32,
+        weight_slice_offset: weight_slice_offset as u32,
         scale_offset: scale_offset as u32,
         aux_offset: aux_offset as u32,
         idx_offset: 0,
@@ -4243,19 +4243,19 @@ pub(crate) fn encode_matrix_bf16_d2p_pm4(
     write_swizzled_plane_logical_dims(&mut pdata, m_rows as u32, k_cols as u32);
 
     // Initialize every `pa8` byte in every `[16 x 64]` tile to the exact `+0.0` sentinel `0x70`.
-    let row_tile_bytes = blks_per_row * D2P_PM4_TILE_BYTES;
+    let row_tile_bytes = blocks_per_row * BF16_TWO_PLANE_4BIT_TILE_BYTES;
     if in_scoped_parallel_pool() && tiles_m >= 2 && row_tile_bytes > 0 {
-        pdata[va_offset..va_offset + tiles_bytes]
+        pdata[weight_slice_offset..weight_slice_offset + tiles_bytes]
             .par_chunks_mut(row_tile_bytes)
             .for_each(|tile_row_slice| {
-                for col_blk in 0..blks_per_row {
-                    let pa8_beg = col_blk * D2P_PM4_TILE_BYTES + 16;
+                for col_blk in 0..blocks_per_row {
+                    let pa8_beg = col_blk * BF16_TWO_PLANE_4BIT_TILE_BYTES + 16;
                     tile_row_slice[pa8_beg..pa8_beg + 1024].fill(0x70u8);
                 }
             });
     } else {
         for tile_idx in 0..total_tiles {
-            let pa8_beg = va_offset + tile_idx * D2P_PM4_TILE_BYTES + 16;
+            let pa8_beg = weight_slice_offset + tile_idx * BF16_TWO_PLANE_4BIT_TILE_BYTES + 16;
             pdata[pa8_beg..pa8_beg + 1024].fill(0x70u8);
         }
     }
@@ -4310,7 +4310,7 @@ pub(crate) fn encode_matrix_bf16_d2p_pm4(
                     }
                 }
 
-                let tile_bo = col_blk * D2P_PM4_TILE_BYTES;
+                let tile_bo = col_blk * BF16_TWO_PLANE_4BIT_TILE_BYTES;
                 tile_row_slice[tile_bo + r_loc] = e_top;
 
                 let mut b0_lo = 0u32;
@@ -4331,14 +4331,14 @@ pub(crate) fn encode_matrix_bf16_d2p_pm4(
                         if exp8 == 255 {
                             local_nonfin[r_loc] = true;
                         } else {
-                            leaves[c_loc] = d2p_row_res_sq_leaf(e_top, raw16);
+                            leaves[c_loc] = bf16_two_plane_row_res_sq_leaf(e_top, raw16);
                         }
                     }
 
                     if raw16 == 0 {
                         continue;
                     }
-                    if d2p_is_in_window_bf16(e_top, raw16) {
+                    if bf16_two_plane_is_in_window_bf16(e_top, raw16) {
                         let sign = ((raw16 >> 15) & 1) as u8;
                         let mant7 = (raw16 & 0x7F) as u8;
                         let de = e_top - exp8;
@@ -4371,8 +4371,8 @@ pub(crate) fn encode_matrix_bf16_d2p_pm4(
                 }
 
                 if compute_row_err && !local_nonfin[r_loc] {
-                    let blk_err = d2p_pairwise_reduce_add_up(&mut leaves[..valid_k]);
-                    local_err[r_loc] = d2p_add_up_nonneg_i64(local_err[r_loc], blk_err);
+                    let blk_err = bf16_two_plane_pairwise_reduce_add_up(&mut leaves[..valid_k]);
+                    local_err[r_loc] = bf16_two_plane_add_up_nonneg_i64(local_err[r_loc], blk_err);
                 }
 
                 let w_lo = r_loc * 2;
@@ -4396,10 +4396,10 @@ pub(crate) fn encode_matrix_bf16_d2p_pm4(
 
     for ch in 0..num_chunks_64k {
         let col_blk_start = ch * 1024;
-        let col_blk_end = ((ch + 1) * 1024).min(blks_per_row);
+        let col_blk_end = ((ch + 1) * 1024).min(blocks_per_row);
         let tile_row_results: Vec<([Vec<u32>; 16], [(u64, i32); 16], [bool; 16])> =
             if in_scoped_parallel_pool() && tiles_m >= 2 && row_tile_bytes > 0 {
-                pdata[va_offset..va_offset + tiles_bytes]
+                pdata[weight_slice_offset..weight_slice_offset + tiles_bytes]
                     .par_chunks_mut(row_tile_bytes)
                     .enumerate()
                     .map(|(tile_m, tile_row_slice)| {
@@ -4414,7 +4414,7 @@ pub(crate) fn encode_matrix_bf16_d2p_pm4(
                     })
                     .collect()
             } else {
-                pdata[va_offset..va_offset + tiles_bytes]
+                pdata[weight_slice_offset..weight_slice_offset + tiles_bytes]
                     .chunks_mut(row_tile_bytes)
                     .enumerate()
                     .map(|(tile_m, tile_row_slice)| {
@@ -4464,42 +4464,42 @@ pub(crate) fn encode_matrix_bf16_d2p_pm4(
             if row_nonfin[r] {
                 row_err_u.push(0x7F80_0000u32);
             } else {
-                let sqrt_acc = d2p_isqrt_ceil_sticky_nonneg(row_err_acc[r]);
-                row_err_u.push(d2p_ceil_sticky_nonneg_to_pos_f32_bits(sqrt_acc));
+                let sqrt_acc = bf16_two_plane_isqrt_ceil_sticky_nonneg(row_err_acc[r]);
+                row_err_u.push(bf16_two_plane_ceil_sticky_nonneg_to_pos_f32_bits(sqrt_acc));
             }
         }
     }
     (pdata, row_err_u, total_csr_nnz)
 }
 
-/// Bit-exact host decoder for one `[16 x 64]` `U-D2P-BF16(4)` (`TILE_SUBFMT_BF16_D2P_PM4 = 32`)
+/// Bit-exact host decoder for one `[16 x 64]` `U-D2P-BF16(4)` (`TILE_SUBFMT_BF16_TWO_PLANE_4BIT = 32`)
 /// tile (`1,424 B` operational tile + `64K`-chunked `Row-CSR`), returning `[[u16; 64]; 16]`.
 ///
 /// Used by: `decode_swizzled_tile_rows_f64` and `decode_swizzled_tile_plane_blocks`.
 /// Calls: None (`100%` integer bit reconstruction).
-fn decode_d2p_pm4_tile_u16(
+fn decode_bf16_two_plane_4bit_tile_u16(
     pslice: &[u8],
     hdr: &SwizzledTilePlaneHeader,
     t_idx: usize,
 ) -> Result<[[u16; 64]; 16], String> {
-    if hdr.va_slices != 4 || hdr.scale_fmt != TILE_SCALE_EXP8_16 || hdr.aux_stride_64 != 0 {
+    if hdr.weight_slice_count != 4 || hdr.scale_fmt != TILE_SCALE_EXP8_16 || hdr.aux_stride_64 != 0 {
         return Err(format!(
-            "invalid subfmt 32 layout (va_slices={}, scale_fmt={}, aux_stride_64={})",
-            hdr.va_slices, hdr.scale_fmt, hdr.aux_stride_64
+            "invalid subfmt 32 layout (weight_slice_count={}, scale_fmt={}, aux_stride_64={})",
+            hdr.weight_slice_count, hdr.scale_fmt, hdr.aux_stride_64
         ));
     }
     let tcount = hdr.tile_count as usize;
-    let bpr = (hdr.blks_per_row as usize).max(1);
+    let bpr = (hdr.blocks_per_row as usize).max(1);
     if t_idx >= tcount || tcount % bpr != 0 {
         return Err(format!(
-            "subfmt 32 invalid grid/index (t_idx={t_idx}, tcount={tcount}, blks_per_row={bpr})"
+            "subfmt 32 invalid grid/index (t_idx={t_idx}, tcount={tcount}, blocks_per_row={bpr})"
         ));
     }
-    let tile_off = (hdr.va_offset as usize) + t_idx * D2P_PM4_TILE_BYTES;
-    if tile_off + D2P_PM4_TILE_BYTES > pslice.len() {
+    let tile_off = (hdr.weight_slice_offset as usize) + t_idx * BF16_TWO_PLANE_4BIT_TILE_BYTES;
+    if tile_off + BF16_TWO_PLANE_4BIT_TILE_BYTES > pslice.len() {
         return Err("subfmt 32 tile slice out of bounds".to_string());
     }
-    let tb = &pslice[tile_off..tile_off + D2P_PM4_TILE_BYTES];
+    let tb = &pslice[tile_off..tile_off + BF16_TWO_PLANE_4BIT_TILE_BYTES];
 
     let mut tile_u16 = [[0u16; 64]; 16];
     for r in 0..16usize {
@@ -4586,13 +4586,13 @@ fn decode_d2p_pm4_tile_u16(
 }
 
 /// Encode an `[m_rows x k_cols]` (`m_rows >= 1`, `k_cols >= 1`) matrix into `256`-byte-aligned
-/// `PLANE_FLAG_SWIZZLED_EV_OD` Wave32 `[16 x 64]` Matrix-Core tile planes (zero-padding boundary
+/// `PLANE_FLAG_SWIZZLED_EVEN_ODD` Wave32 `[16 x 64]` Matrix-Core tile planes (zero-padding boundary
 /// rows/columns offline via $0 \cdot x = 0$), falling back to full-tensor `assemble_v3_passthrough`
 /// (`passthrough_preferred = true`, `0` `PLANE_FLAG_NATIVE_REMAINDER` mixed blocks) whenever any tile
 /// cannot be encoded into integer Matrix-Core slices or serialized plane bytes do not strictly shrink
 /// `orig_raw_bytes`.
 ///
-/// Lossless speed-gated cascade order (`StrictBitwise` and `OutputReferredBH7`):
+/// Lossless speed-gated cascade order (`StrictBitwise` and `OutputReferred`):
 ///   1. Natural `T0` (`0` bytes), `T1` (`subfmt 1`), `NVFP4` (`subfmt 8`), natural `INT4` (`subfmt 2`/`14`),
 ///      and natural `INT8` (`subfmt 5`/`7`).
 ///   2. Exact `4`-bit `T2` `H_64` (`subfmt 3`, when `k_cols % 64 == 0`).
@@ -4603,21 +4603,21 @@ fn decode_d2p_pm4_tile_u16(
 ///      also recorded as compact demotion candidates if promoted tiles push `payload.len() >= native_bytes`.
 ///   6. Extreme `> 17`-octave `CSR`-assisted natural fallback (`subfmt 21/16/10/11/20`), or full-tensor native passthrough.
 ///
-/// Used by: `crate::codec::cascade_selector::encode_tcas_v3` and `encode_v3_h64_grid`.
-/// Calls: `neg_zero_dtype_pattern`, `read_raw_elem_u64`, `raw_elem_to_f64`, `try_tile_t1_sparse2of4`,
-/// `pack_va_nvfp4_wmma_iu8_tile`, `try_tile_natural_int4`, `try_tile_natural_int8`,
+/// Used by: `crate::codec::cascade_selector::encode_bitlock_v3` and `encode_v3_h64_grid`.
+/// Calls: `neg_zero_dtype_pattern`, `read_raw_elem_u64`, `raw_elem_to_f64`, `try_tile_sparse2of4_int4`,
+/// `pack_weight_slice_nvfp4_wmma_int8_tile`, `try_tile_natural_int4`, `try_tile_natural_int8`,
 /// `block64_rademacher_signs`, `forward_h64_block_exact`, `try_tile_h64_cascade`,
 /// `try_tile_exact_natural_direct_load`, `try_tile_exact_natural_dyadic_fallback`,
 /// `write_swizzled_plane_logical_dims`, `RuntimeIntPrecisionTier::select`, `assemble_v3_payload`,
 /// `assemble_v3_passthrough`.
 pub(crate) fn encode_v3_swizzled_wave32_grid(
-    spec: &TcasV3EncodeSpec,
+    spec: &BitLockV3EncodeSpec,
     eff_mode: AccuracyMode,
     work_buf: &[u8],
     orig_raw_bytes: &[u8],
     m_rows: usize,
     k_cols: usize,
-) -> Result<TcasV3Encoded, String> {
+) -> Result<BitLockV3Encoded, String> {
     encode_v3_swizzled_wave32_grid_impl(
         spec,
         eff_mode,
@@ -4629,14 +4629,14 @@ pub(crate) fn encode_v3_swizzled_wave32_grid(
     )
 }
 
-pub(crate) fn encode_v3_swizzled_wave32_grid_no_d2p(
-    spec: &TcasV3EncodeSpec,
+pub(crate) fn encode_v3_swizzled_wave32_grid_no_two_plane(
+    spec: &BitLockV3EncodeSpec,
     eff_mode: AccuracyMode,
     work_buf: &[u8],
     orig_raw_bytes: &[u8],
     m_rows: usize,
     k_cols: usize,
-) -> Result<TcasV3Encoded, String> {
+) -> Result<BitLockV3Encoded, String> {
     encode_v3_swizzled_wave32_grid_impl(
         spec,
         eff_mode,
@@ -4649,26 +4649,26 @@ pub(crate) fn encode_v3_swizzled_wave32_grid_no_d2p(
 }
 
 fn encode_v3_swizzled_wave32_grid_impl(
-    spec: &TcasV3EncodeSpec,
+    spec: &BitLockV3EncodeSpec,
     eff_mode: AccuracyMode,
     work_buf: &[u8],
     orig_raw_bytes: &[u8],
     m_rows: usize,
     k_cols: usize,
-    disable_d2p_pm4: bool,
-) -> Result<TcasV3Encoded, String> {
+    disable_bf16_two_plane_4bit: bool,
+) -> Result<BitLockV3Encoded, String> {
     let dtype = spec.native_dtype;
     let native_bytes = orig_raw_bytes.len();
     let num_tile_m = m_rows.max(1).div_ceil(16);
-    let blks_per_row = k_cols.max(1).div_ceil(64);
-    let total_tiles = num_tile_m * blks_per_row;
+    let blocks_per_row = k_cols.max(1).div_ceil(64);
+    let total_tiles = num_tile_m * blocks_per_row;
     let num_blocks = total_tiles * 16;
     let is_untied_embed_2d = spec.role == TensorRole::EmbedOrTiedLmHead
         && !spec.enable_exact_funnel
         && m_rows >= 16
         && (m_rows % 16) == 0
         && (k_cols % 64) == 0;
-    let is_d2p_pm4_role = matches!(
+    let is_bf16_two_plane_4bit_role = matches!(
         spec.role,
         TensorRole::LinearWeight2D | TensorRole::Conv1dWeight | TensorRole::MoeExpert3D
     ) || (spec.role == TensorRole::EmbedOrTiedLmHead && m_rows >= 16);
@@ -4680,19 +4680,19 @@ fn encode_v3_swizzled_wave32_grid_impl(
         && spec.disabled_dtypes.allows_bf16();
     let force_legacy_sub30 =
         std::env::var("LSI4_BF16_SUBFMT30").ok().as_deref() == Some("1");
-    let use_bf16_d2p_pm4 = dtype == DtypeCode::BF16
+    let use_bf16_two_plane_4bit = dtype == DtypeCode::BF16
         && ((!spec.bitwise_strict && eff_mode != AccuracyMode::StrictBitwise)
-            || spec.prefer_d2p_funnel)
-        && is_d2p_pm4_role
+            || spec.prefer_bf16_two_plane_funnel)
+        && is_bf16_two_plane_4bit_role
         && (spec.companion_flags
             & (DESC_FLAG_HAS_SCALE | DESC_FLAG_HAS_QZEROS | DESC_FLAG_HAS_WEIGHT_SCALE_INV))
             == 0
         && spec.disabled_dtypes.allows_bf16()
         && spec.disabled_dtypes.allows_int8()
         && !force_legacy_sub30
-        && !disable_d2p_pm4
+        && !disable_bf16_two_plane_4bit
         && total_tiles >= 16;
-    let use_bf16_sh2_split = use_bf16_split_mantissa
+    let use_bf16_shifted_2bit_octave_split = use_bf16_split_mantissa
         && force_legacy_sub30
         && spec.disabled_dtypes.allows_int8()
         && total_tiles >= 16
@@ -4757,7 +4757,7 @@ fn encode_v3_swizzled_wave32_grid_impl(
         elem_dtype: u8,
         subfmt: u8,
         scale_fmt: u8,
-        va_slices: u8,
+        weight_slice_count: u8,
         aux_stride_64: u8,
         h64: bool,
     }
@@ -4777,13 +4777,13 @@ fn encode_v3_swizzled_wave32_grid_impl(
         None
     };
 
-    let make_full_passthrough = || -> TcasV3Encoded {
+    let make_full_passthrough = || -> BitLockV3Encoded {
         let payload = assemble_v3_passthrough(dtype, work_buf, total_elems_u32(m_rows * k_cols));
-        let mut st = TopsTierV3Stats::default();
+        let mut st = QuantTierV3Stats::default();
         st.native_bytes = native_bytes as u64;
         st.stored_bytes = native_bytes as u64;
         st.record_block(
-            TopsTierV3::T7Fp64OrPassthrough,
+            QuantTierV3::T7Fp64OrPassthrough,
             (m_rows * k_cols) as u64,
             native_bytes as u64,
             false,
@@ -4795,11 +4795,11 @@ fn encode_v3_swizzled_wave32_grid_impl(
         if spec.tied_embed_lm_head {
             dflags |= DESC_FLAG_TIED_EMBED_LM_HEAD;
         }
-        if (spec.post_scale_s_down - 1.0).abs() > 0.0 {
-            dflags |= DESC_FLAG_HAS_POST_SCALE_S_DOWN;
+        if (spec.post_scale_f32 - 1.0).abs() > 0.0 {
+            dflags |= DESC_FLAG_HAS_POST_SCALE;
         }
         if RuntimeIntPrecisionTier::select(dtype as u8, spec.activation_dtype).uses_bfp24() {
-            dflags |= DESC_FLAG_USE_24_XLO;
+            dflags |= DESC_FLAG_USE_24BIT_ACT_LOW;
         }
         let desc = TensorRuntimeDesc {
             magic_ver: LSI4_DESC_MAGIC_V3,
@@ -4818,14 +4818,14 @@ fn encode_v3_swizzled_wave32_grid_impl(
             num_experts: spec.num_experts.max(1),
             disabled_dtypes_mask: spec.disabled_dtypes.0,
             sign_seed_u64: spec.sign_seed_u64,
-            tensor_scale_s2: spec.tensor_scale_s2,
-            post_scale_f32: spec.post_scale_s_down,
+            tensor_scale_secondary: spec.tensor_scale_secondary,
+            post_scale_f32: spec.post_scale_f32,
             input_scale_f32: spec.input_scale,
             downstream_alpha_f32: spec.downstream_alpha,
             planes_byte_len: payload.len() as u64,
         };
         let legacy_stats = st.to_legacy_stats(dtype == DtypeCode::F64);
-        TcasV3Encoded {
+        BitLockV3Encoded {
             desc,
             payload,
             tier_stats: st,
@@ -4835,47 +4835,47 @@ fn encode_v3_swizzled_wave32_grid_impl(
         }
     };
 
-    if use_bf16_d2p_pm4 {
-        let d2p_strict = spec.bitwise_strict || eff_mode == AccuracyMode::StrictBitwise;
+    if use_bf16_two_plane_4bit {
+        let bf16_two_plane_strict = spec.bitwise_strict || eff_mode == AccuracyMode::StrictBitwise;
         let compute_row_err = spec.enable_exact_funnel;
-        let (pdata, row_err_u, csr_nnz) = encode_matrix_bf16_d2p_pm4(
+        let (pdata, row_err_u, csr_nnz) = encode_matrix_bf16_two_plane_4bit(
             work_buf,
             m_rows,
             k_cols,
-            d2p_strict,
+            bf16_two_plane_strict,
             compute_row_err,
         );
-        let mut stats = TopsTierV3Stats::default();
+        let mut stats = QuantTierV3Stats::default();
         stats.native_bytes = native_bytes as u64;
         let per_tile_avg_bytes = pdata.len() / total_tiles.max(1);
         let per_blk_avg = (per_tile_avg_bytes / 16) as u64;
         for _ in 0..num_blocks {
-            stats.record_block(TopsTierV3::T4H64DualInt4Or8Bit, 64, per_blk_avg, false);
+            stats.record_block(QuantTierV3::T4H64DualInt4Or8Bit, 64, per_blk_avg, false);
         }
 
-        let mut desc_flags = spec.companion_flags | DESC_FLAG_EV_OD_SINGLEBUF;
-        if d2p_strict {
+        let mut desc_flags = spec.companion_flags | DESC_FLAG_EVEN_ODD_SINGLEBUF;
+        if bf16_two_plane_strict {
             desc_flags |= DESC_FLAG_STRICT;
         }
         if spec.tied_embed_lm_head {
             desc_flags |= DESC_FLAG_TIED_EMBED_LM_HEAD;
         }
-        if (spec.post_scale_s_down - 1.0).abs() > 0.0 {
-            desc_flags |= DESC_FLAG_HAS_POST_SCALE_S_DOWN;
+        if (spec.post_scale_f32 - 1.0).abs() > 0.0 {
+            desc_flags |= DESC_FLAG_HAS_POST_SCALE;
         }
         if RuntimeIntPrecisionTier::select(dtype as u8, spec.activation_dtype).uses_bfp24() {
-            desc_flags |= DESC_FLAG_USE_24_XLO;
+            desc_flags |= DESC_FLAG_USE_24BIT_ACT_LOW;
         }
 
         let plane = PlaneBuild {
-            tier_id: TopsTierV3::T4H64DualInt4Or8Bit as u8,
-            plane_flags: PLANE_FLAG_SWIZZLED_EV_OD,
+            tier_id: QuantTierV3::T4H64DualInt4Or8Bit as u8,
+            plane_flags: PLANE_FLAG_SWIZZLED_EVEN_ODD,
             elem_dtype: DtypeCode::I8 as u8,
             encoding: ENC_SWIZZLED_INT8,
             elem_count: (total_tiles * 1024) as u32,
             data: pdata,
         };
-        let tag_fmt = (TopsTierV3::T4H64DualInt4Or8Bit as u16) << 4;
+        let tag_fmt = (QuantTierV3::T4H64DualInt4Or8Bit as u16) << 4;
         let mut payload = assemble_v3_payload(64, tag_fmt, vec![plane]);
         let mut desc = TensorRuntimeDesc {
             magic_ver: LSI4_DESC_MAGIC_V3,
@@ -4886,7 +4886,7 @@ fn encode_v3_swizzled_wave32_grid_impl(
             accuracy_mode: eff_mode as u8,
             residency_hint: ResidencyHint::Auto as u8,
             flags: desc_flags,
-            tier_mask: 1 << (TopsTierV3::T4H64DualInt4Or8Bit as u8),
+            tier_mask: 1 << (QuantTierV3::T4H64DualInt4Or8Bit as u8),
             basis_flags: BasisFlags::Natural as u8,
             dispersion_mod_b: spec.dispersion_mod_b,
             m_rows: spec.m_rows.max(1),
@@ -4894,8 +4894,8 @@ fn encode_v3_swizzled_wave32_grid_impl(
             num_experts: spec.num_experts.max(1),
             disabled_dtypes_mask: spec.disabled_dtypes.0,
             sign_seed_u64: spec.sign_seed_u64,
-            tensor_scale_s2: spec.tensor_scale_s2,
-            post_scale_f32: spec.post_scale_s_down,
+            tensor_scale_secondary: spec.tensor_scale_secondary,
+            post_scale_f32: spec.post_scale_f32,
             input_scale_f32: spec.input_scale,
             downstream_alpha_f32: spec.downstream_alpha,
             planes_byte_len: payload.len() as u64,
@@ -4925,7 +4925,7 @@ fn encode_v3_swizzled_wave32_grid_impl(
                 && spec.role.is_matrix_core_2d3d()
             {
                 let eff_tops = subfmt_effective_peak_tops_rdna4(
-                    TILE_SUBFMT_BF16_D2P_PM4,
+                    TILE_SUBFMT_BF16_TWO_PLANE_4BIT,
                     4,
                     dtype,
                 );
@@ -4957,7 +4957,7 @@ fn encode_v3_swizzled_wave32_grid_impl(
         stats.stored_bytes = final_payload_len;
         desc.planes_byte_len = final_payload_len;
         let legacy_stats = stats.to_legacy_stats(false);
-        return Ok(TcasV3Encoded {
+        return Ok(BitLockV3Encoded {
             desc,
             payload,
             tier_stats: stats,
@@ -4981,8 +4981,8 @@ fn encode_v3_swizzled_wave32_grid_impl(
     }
 
     let check_tile_finite_only = |tile_id: usize| -> bool {
-        let tile_m = tile_id / blks_per_row;
-        let col_blk = tile_id % blks_per_row;
+        let tile_m = tile_id / blocks_per_row;
+        let col_blk = tile_id % blocks_per_row;
         for row_m in 0..16 {
             let row = tile_m * 16 + row_m;
             let valid_k = if row < m_rows {
@@ -5006,8 +5006,8 @@ fn encode_v3_swizzled_wave32_grid_impl(
     };
 
     let eval_single_tile = |tile_id: usize| -> TileEvalOutcome {
-        let tile_m = tile_id / blks_per_row;
-        let col_blk = tile_id % blks_per_row;
+        let tile_m = tile_id / blocks_per_row;
+        let col_blk = tile_id % blocks_per_row;
         let mut raw_16 = [[0u64; 64]; 16];
         let mut vals_16 = [[0.0f64; 64]; 16];
         let mut l2_16 = [0.0f64; 16];
@@ -5096,7 +5096,7 @@ fn encode_v3_swizzled_wave32_grid_impl(
             && !(large_nat_float && dtype == DtypeCode::F8E4M3)
             && !w8a8_sf7_only;
         if can_t1 {
-            chosen = try_tile_t1_sparse2of4(dtype, &raw_16, &vals_16, nat_int_tile_cap);
+            chosen = try_tile_sparse2of4_int4(dtype, &raw_16, &vals_16, nat_int_tile_cap);
         }
 
         if chosen.is_none() && dtype == DtypeCode::Nvfp4 && spec.disabled_dtypes.allows_fp4() {
@@ -5112,15 +5112,15 @@ fn encode_v3_swizzled_wave32_grid_impl(
                 row_w_sums[r] = ws as f32;
             }
             chosen = Some(EncodedWave32Tile {
-                tier: TopsTierV3::T2H64Slice1OrFp4,
+                tier: QuantTierV3::T2H64Slice1OrFp4,
                 encoding: ENC_DIRECT_NVFP4,
                 elem_dtype: DtypeCode::Nvfp4,
-                subfmt: TILE_SUBFMT_T2_NVFP4_WMMA_IU8,
+                subfmt: TILE_SUBFMT_NVFP4_E2M1_INT8,
                 scale_fmt: TILE_SCALE_NONE,
-                va_slices: 2,
+                weight_slice_count: 2,
                 aux_stride_64: 0,
                 h64: false,
-                va_bytes: pack_va_nvfp4_wmma_iu8_tile(&nibs_64),
+                weight_slice_bytes: pack_weight_slice_nvfp4_wmma_int8_tile(&nibs_64),
                 aux_bytes: Vec::new(),
                 scale_bytes: Vec::new(),
                 nat_csr: Vec::new(),
@@ -5152,7 +5152,7 @@ fn encode_v3_swizzled_wave32_grid_impl(
             } else {
                 nat_int_tile_cap
             };
-            chosen = try_tile_subfmt4_fine_iu4(dtype, &raw_16, &vals_16, f4_cap);
+            chosen = try_tile_sparse_fine_int4(dtype, &raw_16, &vals_16, f4_cap);
         }
 
         if chosen.is_none()
@@ -5174,15 +5174,15 @@ fn encode_v3_swizzled_wave32_grid_impl(
                     row_w_sums[r] = ws as f32;
                 }
                 chosen = Some(EncodedWave32Tile {
-                    tier: TopsTierV3::T4H64DualInt4Or8Bit,
+                    tier: QuantTierV3::T4H64DualInt4Or8Bit,
                     encoding: ENC_SWIZZLED_INT8,
                     elem_dtype: DtypeCode::I8,
-                    subfmt: TILE_SUBFMT_T4_WMMA_IU8_DENSE,
+                    subfmt: TILE_SUBFMT_DENSE_INT8,
                     scale_fmt: TILE_SCALE_NONE,
-                    va_slices: 4,
+                    weight_slice_count: 4,
                     aux_stride_64: 0,
                     h64: false,
-                    va_bytes: pack_va_wmma_iu8_dense_tile(&bytes_64),
+                    weight_slice_bytes: pack_weight_slice_wmma_int8_dense_tile(&bytes_64),
                     aux_bytes: Vec::new(),
                     scale_bytes: Vec::new(),
                     nat_csr: Vec::new(),
@@ -5278,15 +5278,15 @@ fn encode_v3_swizzled_wave32_grid_impl(
             None
         };
 
-        let need_prelim1 = chosen.is_none()
+        let need_octave8 = chosen.is_none()
             && (large_nat_float || cand_direct.is_none())
             && matches!(
                 dtype,
                 DtypeCode::BF16 | DtypeCode::F16 | DtypeCode::F32 | DtypeCode::F8E4M3
             )
             && (tile_neg_zeros.is_empty() || csr_elem_dtype.is_some());
-        let cand_prelim1 = if need_prelim1 {
-            let bf16_prelim1_word_cap = if spec.bitwise_strict && total_tiles <= 128 {
+        let cand_octave8 = if need_octave8 {
+            let bf16_octave8_word_cap = if spec.bitwise_strict && total_tiles <= 128 {
                 24usize
             } else {
                 0usize
@@ -5300,7 +5300,7 @@ fn encode_v3_swizzled_wave32_grid_impl(
                 }
             } else if large_nat_float {
                 match dtype {
-                    DtypeCode::BF16 => bf16_prelim1_word_cap,
+                    DtypeCode::BF16 => bf16_octave8_word_cap,
                     DtypeCode::F16 => 26usize,
                     DtypeCode::F8E4M3 => 24usize,
                     _ => 28usize,
@@ -5308,7 +5308,7 @@ fn encode_v3_swizzled_wave32_grid_impl(
             } else {
                 usize::MAX
             };
-            let (prelim1_exceeds_nz_cap, prelim1_outlier_cap) = if per_tile_word_cap < usize::MAX {
+            let (octave8_exceeds_nz_cap, octave8_outlier_cap) = if per_tile_word_cap < usize::MAX {
                 if tile_neg_zeros.len() > per_tile_word_cap {
                     (true, Some(0usize))
                 } else {
@@ -5317,14 +5317,14 @@ fn encode_v3_swizzled_wave32_grid_impl(
             } else {
                 (false, None)
             };
-            let prelim1_max_tile_bytes =
+            let octave8_max_tile_bytes =
                 if dtype == DtypeCode::F8E4M3 && !spec.bitwise_strict && total_tiles > 1 {
                     strict_tile_bytes.max(912 + 4 + 48 * 4)
                 } else {
                     strict_tile_bytes
                 };
-            if !prelim1_exceeds_nz_cap {
-                let mut p_opt = try_tile_prelim1_de3(
+            if !octave8_exceeds_nz_cap {
+                let mut p_opt = try_tile_float_8oct_delta_exp3(
                     dtype,
                     &raw_16,
                     &vals_16,
@@ -5332,19 +5332,19 @@ fn encode_v3_swizzled_wave32_grid_impl(
                     tile_m,
                     col_blk,
                     k_cols,
-                    prelim1_max_tile_bytes,
+                    octave8_max_tile_bytes,
                     per_tile_word_cap,
-                    prelim1_outlier_cap,
+                    octave8_outlier_cap,
                     use_bf16_split_mantissa,
                 );
-                let prelim1_rec_bytes = if total_tiles >= 64 && dtype != DtypeCode::F64 {
+                let octave8_rec_bytes = if total_tiles >= 64 && dtype != DtypeCode::F64 {
                     if dtype == DtypeCode::F32 { 8usize } else { 4usize }
                 } else {
                     csr_stride
                 };
                 if p_opt.as_ref().is_some_and(|t| {
-                    t.total_tile_bytes(prelim1_rec_bytes) + tile_neg_zeros.len() * prelim1_rec_bytes
-                        > prelim1_max_tile_bytes
+                    t.total_tile_bytes(octave8_rec_bytes) + tile_neg_zeros.len() * octave8_rec_bytes
+                        > octave8_max_tile_bytes
                 }) {
                     p_opt = None;
                 }
@@ -5357,7 +5357,7 @@ fn encode_v3_swizzled_wave32_grid_impl(
         };
 
         if chosen.is_none() {
-            match (cand_direct, cand_prelim1) {
+            match (cand_direct, cand_octave8) {
                 (Some(d), None) => {
                     chosen = Some(d);
                 }
@@ -5369,16 +5369,16 @@ fn encode_v3_swizzled_wave32_grid_impl(
                         chosen = Some(d);
                         demote_alt = Some(p);
                     } else {
-                        let prelim1_rec_bytes = if dtype == DtypeCode::F32 { 8usize } else { 4usize };
+                        let octave8_rec_bytes = if dtype == DtypeCode::F32 { 8usize } else { 4usize };
                         let d_bytes = d.total_tile_bytes(csr_stride);
-                        let p_bytes = p.total_tile_bytes(prelim1_rec_bytes)
-                            + tile_neg_zeros.len() * prelim1_rec_bytes;
+                        let p_bytes = p.total_tile_bytes(octave8_rec_bytes)
+                            + tile_neg_zeros.len() * octave8_rec_bytes;
                         let p_words_mult = if dtype == DtypeCode::F32 { 2usize } else { 1usize };
                         let p_out_words = (p.nat_csr.len() + tile_neg_zeros.len()) * p_words_mult;
                         let tops_d =
-                            subfmt_effective_peak_tops_rdna4(d.subfmt, d.va_slices, dtype);
+                            subfmt_effective_peak_tops_rdna4(d.subfmt, d.weight_slice_count, dtype);
                         let tops_p =
-                            subfmt_effective_peak_tops_rdna4(p.subfmt, p.va_slices, dtype);
+                            subfmt_effective_peak_tops_rdna4(p.subfmt, p.weight_slice_count, dtype);
                         let lat_d = estimate_tile_roofline_latency_sec(
                             d_bytes, tops_d, 0, false, m_rows,
                         );
@@ -5524,7 +5524,7 @@ fn encode_v3_swizzled_wave32_grid_impl(
                             let h64_b = h64_tile.total_tile_bytes(csr_stride);
                             let cur_lat = estimate_tile_roofline_latency_sec(
                                 cur_b,
-                                subfmt_effective_peak_tops_rdna4(cur.subfmt, cur.va_slices, dtype),
+                                subfmt_effective_peak_tops_rdna4(cur.subfmt, cur.weight_slice_count, dtype),
                                 cur.nat_csr.len() + tile_neg_zeros.len(),
                                 false,
                                 m_rows,
@@ -5533,7 +5533,7 @@ fn encode_v3_swizzled_wave32_grid_impl(
                                 h64_b,
                                 subfmt_effective_peak_tops_rdna4(
                                     h64_tile.subfmt,
-                                    h64_tile.va_slices,
+                                    h64_tile.weight_slice_count,
                                     dtype,
                                 ),
                                 0,
@@ -5621,11 +5621,11 @@ fn encode_v3_swizzled_wave32_grid_impl(
         let want_demote_alt = chosen.as_ref().is_some_and(|t| {
             !matches!(
                 t.subfmt,
-                TILE_SUBFMT_PRELIM1_BF16_11B
+                TILE_SUBFMT_BF16_8OCT_11BIT
                     | TILE_SUBFMT_BF16_SPLIT8_6P5
-                    | TILE_SUBFMT_PRELIM1_FP16_14B
-                    | TILE_SUBFMT_PRELIM1_FP32_27B
-                    | TILE_SUBFMT_PRELIM1_FP8_7B
+                    | TILE_SUBFMT_FP16_8OCT_14BIT
+                    | TILE_SUBFMT_FP32_8OCT_27BIT
+                    | TILE_SUBFMT_FP8_8OCT_7BIT
             ) && t.total_tile_bytes(csr_stride) > strict_tile_bytes
         });
         if want_demote_alt
@@ -5667,7 +5667,7 @@ fn encode_v3_swizzled_wave32_grid_impl(
         }
 
         let Some(tenc) = chosen else {
-            if use_bf16_sh2_split {
+            if use_bf16_shifted_2bit_octave_split {
                 return TileEvalOutcome::FallbackSh2Split;
             }
             return TileEvalOutcome::Passthrough;
@@ -5739,7 +5739,7 @@ fn encode_v3_swizzled_wave32_grid_impl(
     let build_serialized = |slots_ref: &[SelectedTileSlot], emit_csr_plane: bool|
      -> (
         Vec<u8>,
-        TopsTierV3Stats,
+        QuantTierV3Stats,
         u8,
         u16,
         bool,
@@ -5750,7 +5750,7 @@ fn encode_v3_swizzled_wave32_grid_impl(
         let mut all_nat_csr: Vec<(u32, f64)> = Vec::new();
         let mut all_h64_csr: Vec<(u32, f64)> = Vec::new();
         let mut block_w_sums = vec![0.0f32; num_blocks];
-        let mut stats = TopsTierV3Stats::default();
+        let mut stats = QuantTierV3Stats::default();
         stats.native_bytes = native_bytes as u64;
         let mut tier_mask: u8 = 0;
         let mut any_h64 = false;
@@ -5759,10 +5759,10 @@ fn encode_v3_swizzled_wave32_grid_impl(
 
         for slot in slots_ref {
             let Some(ref tenc) = slot.chosen else {
-                tier_mask |= 1 << (TopsTierV3::T0Zero as u8);
+                tier_mask |= 1 << (QuantTierV3::T0Zero as u8);
                 any_nat = true;
                 for _ in 0..16 {
-                    stats.record_block(TopsTierV3::T0Zero, 64, 0, false);
+                    stats.record_block(QuantTierV3::T0Zero, 64, 0, false);
                 }
                 continue;
             };
@@ -5774,11 +5774,11 @@ fn encode_v3_swizzled_wave32_grid_impl(
                 any_nat = true;
                 if !matches!(
                     tenc.subfmt,
-                    TILE_SUBFMT_T5_MEMSAVER_SM8_SH4
+                    TILE_SUBFMT_BF16_SIGN_MANT8_SHIFT4
                         | TILE_SUBFMT_BF16_SPLIT15_6P6
                         | TILE_SUBFMT_BF16_TAPERED10
                         | TILE_SUBFMT_BF16_TAPERED9
-                        | TILE_SUBFMT_BF16_SH2_SPLIT
+                        | TILE_SUBFMT_BF16_SHIFTED_2BIT_OCTAVE_SPLIT
                 ) {
                     for &nz_idx in &slot.neg_zeros {
                         all_nat_csr.push((nz_idx, -0.0f64));
@@ -5787,16 +5787,16 @@ fn encode_v3_swizzled_wave32_grid_impl(
             }
             if primary_variant == EncodingVariant::AutoMixed {
                 primary_variant = match tenc.subfmt {
-                    TILE_SUBFMT_T1_SWMMAC_IU4_2OF4 | TILE_SUBFMT_T2_ASYM_AFFINE_IU4 => {
+                    TILE_SUBFMT_SPARSE_INT4_2OF4 | TILE_SUBFMT_ASYM_AFFINE_INT4 => {
                         EncodingVariant::AsymAffineInt4
                     }
-                    TILE_SUBFMT_T4_DUAL_S4U4_SWMMAC => EncodingVariant::MixedS4U4,
-                    TILE_SUBFMT_T2_NVFP4_WMMA_IU8 => EncodingVariant::DirectNvfp4,
+                    TILE_SUBFMT_DUAL_S4U4_INT8 => EncodingVariant::MixedS4U4,
+                    TILE_SUBFMT_NVFP4_E2M1_INT8 => EncodingVariant::DirectNvfp4,
                     _ => EncodingVariant::AutoMixed,
                 };
             }
             for r in 0..16 {
-                let blk_id = (slot.tile_m * 16 + r) * blks_per_row + slot.col_blk;
+                let blk_id = (slot.tile_m * 16 + r) * blocks_per_row + slot.col_blk;
                 block_w_sums[blk_id] = tenc.row_w_sums[r];
                 stats.record_block(tenc.tier, 64, (tbytes / 16) as u64, tenc.h64);
             }
@@ -5809,7 +5809,7 @@ fn encode_v3_swizzled_wave32_grid_impl(
                 elem_dtype: tenc.elem_dtype as u8,
                 subfmt: tenc.subfmt,
                 scale_fmt: tenc.scale_fmt,
-                va_slices: tenc.va_slices,
+                weight_slice_count: tenc.weight_slice_count,
                 aux_stride_64: tenc.aux_stride_64,
                 h64: tenc.h64,
             };
@@ -5825,10 +5825,10 @@ fn encode_v3_swizzled_wave32_grid_impl(
         for (key, tids, tiles) in &tile_buckets {
             let tcount = tids.len();
             let indexed = tcount < total_tiles;
-            let va_offset = 256usize;
-            let va_len = tcount * (key.va_slices as usize) * 256;
-            let aux_offset = va_offset + va_len;
-            let is_var_aux_sub30 = key.subfmt == TILE_SUBFMT_BF16_SH2_SPLIT;
+            let weight_slice_offset = 256usize;
+            let weight_slice_len = tcount * (key.weight_slice_count as usize) * 256;
+            let aux_offset = weight_slice_offset + weight_slice_len;
+            let is_var_aux_sub30 = key.subfmt == TILE_SUBFMT_BF16_SHIFTED_2BIT_OCTAVE_SPLIT;
             let aux_len = if is_var_aux_sub30 {
                 let raw_var: usize = tiles.iter().map(|t| t.aux_bytes.len()).sum();
                 (raw_var + 7) & !7
@@ -5849,21 +5849,21 @@ fn encode_v3_swizzled_wave32_grid_impl(
                 magic: V3_TILE_PLANE_MAGIC,
                 subfmt: key.subfmt,
                 scale_fmt: key.scale_fmt,
-                va_slices: key.va_slices,
+                weight_slice_count: key.weight_slice_count,
                 aux_stride_64: key.aux_stride_64,
                 tile_count: tcount as u32,
-                blks_per_row: blks_per_row as u32,
-                va_offset: va_offset as u32,
+                blocks_per_row: blocks_per_row as u32,
+                weight_slice_offset: weight_slice_offset as u32,
                 scale_offset: scale_offset as u32,
                 aux_offset: aux_offset as u32,
                 idx_offset: idx_offset as u32,
             };
             let mut pdata = Vec::with_capacity(total_plane_len);
             pdata.extend_from_slice(bytemuck::bytes_of(&hdr));
-            pdata.resize(va_offset, 0u8);
+            pdata.resize(weight_slice_offset, 0u8);
             write_swizzled_plane_logical_dims(&mut pdata, m_rows as u32, k_cols as u32);
             for t in tiles {
-                pdata.extend_from_slice(&t.va_bytes);
+                pdata.extend_from_slice(&t.weight_slice_bytes);
             }
             debug_assert_eq!(pdata.len(), aux_offset);
             if is_var_aux_sub30 {
@@ -5908,7 +5908,7 @@ fn encode_v3_swizzled_wave32_grid_impl(
                     pdata.extend_from_slice(&tid.to_le_bytes());
                 }
             }
-            let mut pflags = PLANE_FLAG_SWIZZLED_EV_OD;
+            let mut pflags = PLANE_FLAG_SWIZZLED_EVEN_ODD;
             if key.h64 {
                 pflags |= PLANE_FLAG_H64;
             }
@@ -5980,18 +5980,18 @@ fn encode_v3_swizzled_wave32_grid_impl(
             }
         }
 
-        let mut desc_flags = spec.companion_flags | DESC_FLAG_EV_OD_SINGLEBUF;
+        let mut desc_flags = spec.companion_flags | DESC_FLAG_EVEN_ODD_SINGLEBUF;
         if spec.bitwise_strict {
             desc_flags |= DESC_FLAG_STRICT;
         }
         if spec.tied_embed_lm_head {
             desc_flags |= DESC_FLAG_TIED_EMBED_LM_HEAD;
         }
-        if (spec.post_scale_s_down - 1.0).abs() > 0.0 {
-            desc_flags |= DESC_FLAG_HAS_POST_SCALE_S_DOWN;
+        if (spec.post_scale_f32 - 1.0).abs() > 0.0 {
+            desc_flags |= DESC_FLAG_HAS_POST_SCALE;
         }
         if RuntimeIntPrecisionTier::select(dtype as u8, spec.activation_dtype).uses_bfp24() {
-            desc_flags |= DESC_FLAG_USE_24_XLO;
+            desc_flags |= DESC_FLAG_USE_24BIT_ACT_LOW;
         }
         if let Some(ref sc) = spec.optional_scales_bytes {
             planes.push(PlaneBuild {
@@ -6011,7 +6011,7 @@ fn encode_v3_swizzled_wave32_grid_impl(
                 plane_flags: PLANE_FLAG_SIDEBAND,
                 elem_dtype: DtypeCode::U32 as u8,
                 encoding: ENC_SIGN_MASK,
-                elem_count: blks_per_row as u32,
+                elem_count: blocks_per_row as u32,
                 data: spec.sign_seed_u64.to_le_bytes().to_vec(),
             });
             if spec.sign_seed_u64 != 0 {
@@ -6081,11 +6081,11 @@ fn encode_v3_swizzled_wave32_grid_impl(
             let emit_nz = !tenc.h64
                 && !matches!(
                     tenc.subfmt,
-                    TILE_SUBFMT_T5_MEMSAVER_SM8_SH4
+                    TILE_SUBFMT_BF16_SIGN_MANT8_SHIFT4
                         | TILE_SUBFMT_BF16_SPLIT15_6P6
                         | TILE_SUBFMT_BF16_TAPERED10
                         | TILE_SUBFMT_BF16_TAPERED9
-                        | TILE_SUBFMT_BF16_SH2_SPLIT
+                        | TILE_SUBFMT_BF16_SHIFTED_2BIT_OCTAVE_SPLIT
                 );
             if tenc.nat_csr.is_empty() && (!emit_nz || slot.neg_zeros.is_empty()) {
                 continue;
@@ -6156,11 +6156,11 @@ fn encode_v3_swizzled_wave32_grid_impl(
                 let emit_nz = !tenc.h64
                 && !matches!(
                     tenc.subfmt,
-                    TILE_SUBFMT_T5_MEMSAVER_SM8_SH4
+                    TILE_SUBFMT_BF16_SIGN_MANT8_SHIFT4
                         | TILE_SUBFMT_BF16_SPLIT15_6P6
                         | TILE_SUBFMT_BF16_TAPERED10
                         | TILE_SUBFMT_BF16_TAPERED9
-                        | TILE_SUBFMT_BF16_SH2_SPLIT
+                        | TILE_SUBFMT_BF16_SHIFTED_2BIT_OCTAVE_SPLIT
                 );
                 if emit_nz {
                     if let Some(nzp) = nz_pat {
@@ -6201,13 +6201,13 @@ fn encode_v3_swizzled_wave32_grid_impl(
             Some((offs, words, any_non_zero_val_outlier))
         };
 
-    let subfmt_mc_fam_bit = |subfmt: u8, va_slices: u8| -> u32 {
+    let subfmt_mc_fam_bit = |subfmt: u8, weight_slice_count: u8| -> u32 {
         match subfmt {
             1 | 2 | 3 | 4 | 6 => 1u32 << 0,
             5 | 7 | 8 | 9 | 11 | 31 | 32 => 1u32 << 1,
             10 | 12 | 14 | 20 => 1u32 << 2,
             13 | 15 | 17 => 1u32 << 3,
-            16 if va_slices == 14 => 1u32 << 4,
+            16 if weight_slice_count == 14 => 1u32 << 4,
             18 | 24 => 1u32 << 4,
             16 | 19 | 21 | 22 | 23 | 25 | 26 | 27 | 28 | 29 | 30 => 1u32 << 5,
             _ => 0,
@@ -6216,14 +6216,14 @@ fn encode_v3_swizzled_wave32_grid_impl(
     let is_direct_float_subfmt = |subfmt: u8| -> bool {
         matches!(
             subfmt,
-            TILE_SUBFMT_T5_HYBRID_12B_IU8_SP4
-                | TILE_SUBFMT_T5_HYBRID_12B_IU8_DN4
-                | TILE_SUBFMT_T5_HYBRID_16B_IU8_SP8
-                | TILE_SUBFMT_T5_DIRECT_8OCT_IU8_IU4_SP4
-                | TILE_SUBFMT_T5_DUAL_16B_IU8
-                | TILE_SUBFMT_T6_SPLIT3_24B_IU8
-                | TILE_SUBFMT_T6_SPLIT4_28B_IU8_IU4
-                | TILE_SUBFMT_T6_SPLIT4_32B_IU8
+            TILE_SUBFMT_HYBRID_12B_INT8_SPARSE4
+                | TILE_SUBFMT_HYBRID_12B_INT8_DENSE4
+                | TILE_SUBFMT_HYBRID_16B_INT8_SPARSE8
+                | TILE_SUBFMT_DIRECT_8OCT_INT8_INT4_SPARSE4
+                | TILE_SUBFMT_DUAL_16B_INT8
+                | TILE_SUBFMT_SPLIT3_24B_INT8
+                | TILE_SUBFMT_SPLIT4_28B_INT8_INT4
+                | TILE_SUBFMT_SPLIT4_32B_INT8
         )
     };
 
@@ -6248,20 +6248,20 @@ fn encode_v3_swizzled_wave32_grid_impl(
                 any_t0 = true;
                 continue;
             };
-            let raw_tbytes = tenc.va_bytes.len() + tenc.aux_bytes.len() + tenc.scale_bytes.len();
+            let raw_tbytes = tenc.weight_slice_bytes.len() + tenc.aux_bytes.len() + tenc.scale_bytes.len();
             if raw_tbytes > native_tile_bytes {
                 any_promoted = true;
             }
-            let fbit = subfmt_mc_fam_bit(tenc.subfmt, tenc.va_slices);
+            let fbit = subfmt_mc_fam_bit(tenc.subfmt, tenc.weight_slice_count);
             fam_mask |= fbit;
             if matches!(
                 tenc.subfmt,
-                TILE_SUBFMT_T5_MEMSAVER_SM8_SH4
+                TILE_SUBFMT_BF16_SIGN_MANT8_SHIFT4
                     | TILE_SUBFMT_BF16_SPLIT15_6P6
                     | TILE_SUBFMT_BF16_TAPERED10
                     | TILE_SUBFMT_BF16_TAPERED9
-                    | TILE_SUBFMT_BF16_SH2_SPLIT
-                    | TILE_SUBFMT_T5_DYADIC_EXPDELTA_IU8
+                    | TILE_SUBFMT_BF16_SHIFTED_2BIT_OCTAVE_SPLIT
+                    | TILE_SUBFMT_DYADIC_EXPDELTA_INT8
             ) {
                 dyadic_tiles += 1;
             } else if !tenc.h64 && is_direct_float_subfmt(tenc.subfmt) {
@@ -6270,11 +6270,11 @@ fn encode_v3_swizzled_wave32_grid_impl(
             let emit_nz = !tenc.h64
                 && !matches!(
                     tenc.subfmt,
-                    TILE_SUBFMT_T5_MEMSAVER_SM8_SH4
+                    TILE_SUBFMT_BF16_SIGN_MANT8_SHIFT4
                         | TILE_SUBFMT_BF16_SPLIT15_6P6
                         | TILE_SUBFMT_BF16_TAPERED10
                         | TILE_SUBFMT_BF16_TAPERED9
-                        | TILE_SUBFMT_BF16_SH2_SPLIT
+                        | TILE_SUBFMT_BF16_SHIFTED_2BIT_OCTAVE_SPLIT
                 );
             if tenc.h64 {
                 any_h64 = true;
@@ -6296,11 +6296,11 @@ fn encode_v3_swizzled_wave32_grid_impl(
                 elem_dtype: tenc.elem_dtype as u8,
                 subfmt: tenc.subfmt,
                 scale_fmt: tenc.scale_fmt,
-                va_slices: tenc.va_slices,
+                weight_slice_count: tenc.weight_slice_count,
                 aux_stride_64: tenc.aux_stride_64,
                 h64: tenc.h64,
             };
-            let var_aux_b = if tenc.subfmt == TILE_SUBFMT_BF16_SH2_SPLIT {
+            let var_aux_b = if tenc.subfmt == TILE_SUBFMT_BF16_SHIFTED_2BIT_OCTAVE_SPLIT {
                 tenc.aux_bytes.len()
             } else {
                 0usize
@@ -6316,15 +6316,15 @@ fn encode_v3_swizzled_wave32_grid_impl(
         let mut plane_specs: Vec<(bool, usize)> = Vec::with_capacity(bucket_counts.len() + 5);
         for &(key, tcount, var_aux_sum) in &bucket_counts {
             let indexed = tcount < total_tiles;
-            let va_len = tcount * (key.va_slices as usize) * 256;
-            let aux_len = if key.subfmt == TILE_SUBFMT_BF16_SH2_SPLIT {
+            let weight_slice_len = tcount * (key.weight_slice_count as usize) * 256;
+            let aux_len = if key.subfmt == TILE_SUBFMT_BF16_SHIFTED_2BIT_OCTAVE_SPLIT {
                 (var_aux_sum + 7) & !7
             } else {
                 tcount * (key.aux_stride_64 as usize) * 64
             };
             let scale_len = tcount * tile_scale_stride_bytes(key.scale_fmt);
             let total_plane_len =
-                256 + va_len + aux_len + scale_len + if indexed { tcount * 4 } else { 0 };
+                256 + weight_slice_len + aux_len + scale_len + if indexed { tcount * 4 } else { 0 };
             plane_specs.push((true, total_plane_len));
         }
 
@@ -6363,15 +6363,15 @@ fn encode_v3_swizzled_wave32_grid_impl(
             total_size += plen + pad8(plen);
         }
 
-        let uses_prelim1_flat = (total_tiles >= 64 && dtype != DtypeCode::F64)
+        let uses_octave8_flat_outliers = (total_tiles >= 64 && dtype != DtypeCode::F64)
             || bucket_counts.iter().any(|&(k, _, _)| {
                 matches!(
                     k.subfmt,
-                    TILE_SUBFMT_PRELIM1_BF16_11B
+                    TILE_SUBFMT_BF16_8OCT_11BIT
                         | TILE_SUBFMT_BF16_SPLIT8_6P5
-                        | TILE_SUBFMT_PRELIM1_FP16_14B
-                        | TILE_SUBFMT_PRELIM1_FP32_27B
-                        | TILE_SUBFMT_PRELIM1_FP8_7B
+                        | TILE_SUBFMT_FP16_8OCT_14BIT
+                        | TILE_SUBFMT_FP32_8OCT_27BIT
+                        | TILE_SUBFMT_FP8_8OCT_7BIT
                 )
             });
         let meta_overhead_est = if dtype == DtypeCode::F64 {
@@ -6384,7 +6384,7 @@ fn encode_v3_swizzled_wave32_grid_impl(
             } else {
                 total_tiles * 8
             };
-            let outlier_bytes = if uses_prelim1_flat {
+            let outlier_bytes = if uses_octave8_flat_outliers {
                 let word_mult = if dtype == DtypeCode::F32 { 8 } else { 4 };
                 if any_val_outlier || all_nat_csr_len > 0 {
                     32 + (total_tiles + 1) * 4 + all_nat_csr_len * word_mult
@@ -6465,18 +6465,18 @@ fn encode_v3_swizzled_wave32_grid_impl(
         }
     };
     let slot_tile_plus_meta_cost = |s: &SelectedTileSlot, t: &EncodedWave32Tile| -> usize {
-        let base = t.va_bytes.len() + t.aux_bytes.len() + t.scale_bytes.len();
+        let base = t.weight_slice_bytes.len() + t.aux_bytes.len() + t.scale_bytes.len();
         let extra = if dtype == DtypeCode::F64 {
             t.nat_csr.len() * csr_stride
         } else {
             let emit_nz = !t.h64
                 && !matches!(
                     t.subfmt,
-                    TILE_SUBFMT_T5_MEMSAVER_SM8_SH4
+                    TILE_SUBFMT_BF16_SIGN_MANT8_SHIFT4
                         | TILE_SUBFMT_BF16_SPLIT15_6P6
                         | TILE_SUBFMT_BF16_TAPERED10
                         | TILE_SUBFMT_BF16_TAPERED9
-                        | TILE_SUBFMT_BF16_SH2_SPLIT
+                        | TILE_SUBFMT_BF16_SHIFTED_2BIT_OCTAVE_SPLIT
                 );
             if !t.nat_csr.is_empty() || (emit_nz && !s.neg_zeros.is_empty()) {
                 136
@@ -6523,15 +6523,15 @@ fn encode_v3_swizzled_wave32_grid_impl(
                             row_w_sums[r] = ws as f32;
                         }
                         EncodedWave32Tile {
-                            tier: TopsTierV3::T4H64DualInt4Or8Bit,
+                            tier: QuantTierV3::T4H64DualInt4Or8Bit,
                             encoding: ENC_SWIZZLED_INT8,
                             elem_dtype: DtypeCode::I8,
-                            subfmt: TILE_SUBFMT_T4_WMMA_IU8_DENSE,
+                            subfmt: TILE_SUBFMT_DENSE_INT8,
                             scale_fmt: TILE_SCALE_NONE,
-                            va_slices: 4,
+                            weight_slice_count: 4,
                             aux_stride_64: 0,
                             h64: false,
-                            va_bytes: pack_va_wmma_iu8_dense_tile(&bytes_64),
+                            weight_slice_bytes: pack_weight_slice_wmma_int8_dense_tile(&bytes_64),
                             aux_bytes: Vec::new(),
                             scale_bytes: Vec::new(),
                             nat_csr: Vec::new(),
@@ -6558,15 +6558,15 @@ fn encode_v3_swizzled_wave32_grid_impl(
                             row_w_sums[r] = ws as f32;
                         }
                         EncodedWave32Tile {
-                            tier: TopsTierV3::T2H64Slice1OrFp4,
+                            tier: QuantTierV3::T2H64Slice1OrFp4,
                             encoding: ENC_DIRECT_NVFP4,
                             elem_dtype: DtypeCode::Nvfp4,
-                            subfmt: TILE_SUBFMT_T2_NVFP4_WMMA_IU8,
+                            subfmt: TILE_SUBFMT_NVFP4_E2M1_INT8,
                             scale_fmt: TILE_SCALE_NONE,
-                            va_slices: 2,
+                            weight_slice_count: 2,
                             aux_stride_64: 0,
                             h64: false,
-                            va_bytes: pack_va_nvfp4_wmma_iu8_tile(&nibs_64),
+                            weight_slice_bytes: pack_weight_slice_nvfp4_wmma_int8_tile(&nibs_64),
                             aux_bytes: Vec::new(),
                             scale_bytes: Vec::new(),
                             nat_csr: Vec::new(),
@@ -6601,15 +6601,15 @@ fn encode_v3_swizzled_wave32_grid_impl(
                             row_w_sums[r] = ws as f32;
                         }
                         EncodedWave32Tile {
-                            tier: TopsTierV3::T2H64Slice1OrFp4,
+                            tier: QuantTierV3::T2H64Slice1OrFp4,
                             encoding: ENC_MULTI_SLICE_INT4,
                             elem_dtype: DtypeCode::I4,
-                            subfmt: TILE_SUBFMT_T2_WMMA_IU4_DENSE,
+                            subfmt: TILE_SUBFMT_DENSE_INT4_WMMA,
                             scale_fmt: TILE_SCALE_NONE,
-                            va_slices: 2,
+                            weight_slice_count: 2,
                             aux_stride_64: 0,
                             h64: false,
-                            va_bytes: pack_va_wmma_iu4_dense_tile(&nibs_64),
+                            weight_slice_bytes: pack_weight_slice_wmma_int4_dense_tile(&nibs_64),
                             aux_bytes: Vec::new(),
                             scale_bytes: Vec::new(),
                             nat_csr: Vec::new(),
@@ -6656,7 +6656,7 @@ fn encode_v3_swizzled_wave32_grid_impl(
         demotable.sort_by(|a, b| a.2.cmp(&b.2).then_with(|| b.1.cmp(&a.1)));
 
         if demotable.is_empty() {
-            if !use_bf16_sh2_split
+            if !use_bf16_shifted_2bit_octave_split
                 && cur_payload_len >= companion_preswizzle_cap
             {
                 return Ok(make_full_passthrough());
@@ -6779,15 +6779,15 @@ fn encode_v3_swizzled_wave32_grid_impl(
     // Eliminate multi-family `direct` + `dyadic` kernel splits on non-Matrix-Core projections
     // when legacy `subfmt 21/16` tiles exist (never emitting `subfmt 21/16` on real Matrix-Core roles
     // or alongside `Preliminary #1` `subfmt 22..=25` planes).
-    let any_prelim1_tiles = slots.iter().any(|s| {
+    let any_octave8_tiles = slots.iter().any(|s| {
         s.chosen.as_ref().is_some_and(|t| {
             matches!(
                 t.subfmt,
-                TILE_SUBFMT_PRELIM1_BF16_11B
+                TILE_SUBFMT_BF16_8OCT_11BIT
                     | TILE_SUBFMT_BF16_SPLIT8_6P5
-                    | TILE_SUBFMT_PRELIM1_FP16_14B
-                    | TILE_SUBFMT_PRELIM1_FP32_27B
-                    | TILE_SUBFMT_PRELIM1_FP8_7B
+                    | TILE_SUBFMT_FP16_8OCT_14BIT
+                    | TILE_SUBFMT_FP32_8OCT_27BIT
+                    | TILE_SUBFMT_FP8_8OCT_7BIT
             )
         })
     });
@@ -6801,14 +6801,14 @@ fn encode_v3_swizzled_wave32_grid_impl(
             .any(|s| s.chosen.as_ref().is_some_and(|t| t.h64));
     if mixed_cascade_complete
         && (cur_fam_mask.count_ones() > 1
-            || (any_h64_on_large_float && (cur_dyadic_tiles > 0 || any_prelim1_tiles)))
+            || (any_h64_on_large_float && (cur_dyadic_tiles > 0 || any_octave8_tiles)))
         && spec.num_experts <= 1
         && matches!(dtype, DtypeCode::BF16 | DtypeCode::F16 | DtypeCode::F32)
         && (cur_direct_float_tiles > 0 || any_h64_on_large_float)
-        && (cur_dyadic_tiles > 0 || any_prelim1_tiles)
+        && (cur_dyadic_tiles > 0 || any_octave8_tiles)
     {
         let allow_new_vo = cur_has_vo
-            || any_prelim1_tiles
+            || any_octave8_tiles
             || (dtype == DtypeCode::F16 && total_tiles >= 64)
             || (total_tiles >= 64
                 && effective_len(cur_payload_len, cur_meta_est, cur_has_vo, cur_any_promo) * 100
@@ -6888,7 +6888,7 @@ fn encode_v3_swizzled_wave32_grid_impl(
             for (idx, s) in slots.iter_mut().enumerate() {
                 if let Some(ref t) = s.chosen {
                     if t.subfmt == TILE_SUBFMT_BF16_SPLIT8_6P5 {
-                        let mut sh_nib = [[0u8; 64]; 16];
+                        let mut shift4_nibble = [[0u8; 64]; 16];
                         let mut sm_hi4 = [[0u8; 64]; 16];
                         let mut m_lo4 = [[0u8; 64]; 16];
                         for g in 0..4usize {
@@ -6901,8 +6901,8 @@ fn encode_v3_swizzled_wave32_grid_impl(
                                     let base_j = g * 16 + half * 8;
                                     let noff = g_pair * 256 + lane * 8 + sub * 4;
                                     let coff = 512 + lane * 8 + g_pair * 4;
-                                    let nw_sde = u32::from_le_bytes(t.va_bytes[noff..noff + 4].try_into().unwrap());
-                                    let cw_mh = u32::from_le_bytes(t.va_bytes[coff..coff + 4].try_into().unwrap());
+                                    let nw_sde = u32::from_le_bytes(t.weight_slice_bytes[noff..noff + 4].try_into().unwrap());
+                                    let cw_mh = u32::from_le_bytes(t.weight_slice_bytes[coff..coff + 4].try_into().unwrap());
                                     let nw_lo = u32::from_le_bytes(t.aux_bytes[noff..noff + 4].try_into().unwrap());
                                     let b4w = u32::from_le_bytes(t.aux_bytes[512 + lane * 4..512 + lane * 4 + 4].try_into().unwrap());
                                     for jb in 0..8usize {
@@ -6916,11 +6916,11 @@ fn encode_v3_swizzled_wave32_grid_impl(
                                         let is_z = e_top == 0 || (sign == 0 && mant7 == 0 && de3 == 7);
                                         let j = base_j + jb;
                                         if is_z {
-                                            sh_nib[r][j] = 0;
+                                            shift4_nibble[r][j] = 0;
                                             sm_hi4[r][j] = 0;
                                             m_lo4[r][j] = 0;
                                         } else {
-                                            sh_nib[r][j] = de3 + 1;
+                                            shift4_nibble[r][j] = de3 + 1;
                                             let sm = (sign << 7) | mant7;
                                             sm_hi4[r][j] = (sm >> 4) & 0xF;
                                             m_lo4[r][j] = sm & 0xF;
@@ -6929,19 +6929,19 @@ fn encode_v3_swizzled_wave32_grid_impl(
                                 }
                             }
                         }
-                        let mut va_bytes = pack_va_dyadic_nibble_slices(&sh_nib);
-                        va_bytes.extend_from_slice(&pack_va_dyadic_nibble_slices(&sm_hi4));
-                        let aux_bytes = pack_va_dyadic_nibble_slices(&m_lo4);
+                        let mut weight_slice_bytes = pack_weight_slice_dyadic_nibbles(&shift4_nibble);
+                        weight_slice_bytes.extend_from_slice(&pack_weight_slice_dyadic_nibbles(&sm_hi4));
+                        let aux_bytes = pack_weight_slice_dyadic_nibbles(&m_lo4);
                         let new_tile = EncodedWave32Tile {
                             tier: t.tier,
                             encoding: t.encoding,
                             elem_dtype: t.elem_dtype,
                             subfmt: TILE_SUBFMT_BF16_SPLIT15_6P6,
                             scale_fmt: t.scale_fmt,
-                            va_slices: 4,
+                            weight_slice_count: 4,
                             aux_stride_64: 8,
                             h64: false,
-                            va_bytes,
+                            weight_slice_bytes,
                             aux_bytes,
                             scale_bytes: t.scale_bytes.clone(),
                             nat_csr: Vec::new(),
@@ -6968,7 +6968,7 @@ fn encode_v3_swizzled_wave32_grid_impl(
     // When a small (`total_tiles < 16`) `BF16` matrix is mixed-family (contains at least one
     // `subfmt 27` tile alongside at least one non-zero non-split tile), `subfmt 27` cannot use
     // the uniform split-BF16 fast path anyway; repack `subfmt 27` tiles losslessly in pure
-    // integer arithmetic into `TILE_SUBFMT_PRELIM1_BF16_11B` (`subfmt 22`, identical `1,424 B`
+    // integer arithmetic into `TILE_SUBFMT_BF16_8OCT_11BIT` (`subfmt 22`, identical `1,424 B`
     // tile footprint) so mixed small matrices emit canonical `subfmt 22` instead of mixed `27`.
     if mixed_cascade_complete && use_bf16_split_mantissa && total_tiles < 16 {
         let has_split8 = slots.iter().any(|s| {
@@ -6988,7 +6988,7 @@ fn encode_v3_swizzled_wave32_grid_impl(
             for s in &mut slots {
                 if let Some(ref t) = s.chosen {
                     if t.subfmt == TILE_SUBFMT_BF16_SPLIT8_6P5
-                        && t.va_bytes.len() == 768
+                        && t.weight_slice_bytes.len() == 768
                         && t.aux_bytes.len() == 640
                     {
                         let mut sm8 = [[0u8; 64]; 16];
@@ -7004,10 +7004,10 @@ fn encode_v3_swizzled_wave32_grid_impl(
                                     let noff = g_pair * 256 + lane * 8 + sub * 4;
                                     let coff = 512 + lane * 8 + g_pair * 4;
                                     let nw_sde = u32::from_le_bytes(
-                                        t.va_bytes[noff..noff + 4].try_into().unwrap(),
+                                        t.weight_slice_bytes[noff..noff + 4].try_into().unwrap(),
                                     );
                                     let cw_mh = u32::from_le_bytes(
-                                        t.va_bytes[coff..coff + 4].try_into().unwrap(),
+                                        t.weight_slice_bytes[coff..coff + 4].try_into().unwrap(),
                                     );
                                     let nw_lo = u32::from_le_bytes(
                                         t.aux_bytes[noff..noff + 4].try_into().unwrap(),
@@ -7034,19 +7034,19 @@ fn encode_v3_swizzled_wave32_grid_impl(
                                 }
                             }
                         }
-                        let mut new_va = pack_va_wmma_iu8_dense_tile(&sm8);
-                        new_va.extend_from_slice(&pack_va_dyadic_crumb_slice(&de_lo2));
-                        let new_aux = pack_va_dyadic_sign_aux(&de_hi1);
+                        let mut new_va = pack_weight_slice_wmma_int8_dense_tile(&sm8);
+                        new_va.extend_from_slice(&pack_weight_slice_dyadic_crumbs(&de_lo2));
+                        let new_aux = pack_weight_slice_dyadic_sign_aux(&de_hi1);
                         let new_tile = EncodedWave32Tile {
                             tier: t.tier,
                             encoding: t.encoding,
                             elem_dtype: t.elem_dtype,
-                            subfmt: TILE_SUBFMT_PRELIM1_BF16_11B,
+                            subfmt: TILE_SUBFMT_BF16_8OCT_11BIT,
                             scale_fmt: t.scale_fmt,
-                            va_slices: 5,
+                            weight_slice_count: 5,
                             aux_stride_64: 2,
                             h64: false,
-                            va_bytes: new_va,
+                            weight_slice_bytes: new_va,
                             aux_bytes: new_aux,
                             scale_bytes: t.scale_bytes.clone(),
                             nat_csr: t.nat_csr.clone(),
@@ -7064,11 +7064,11 @@ fn encode_v3_swizzled_wave32_grid_impl(
         }
     }
 
-    // Uniform `TILE_SUBFMT_BF16_SH2_SPLIT` (`subfmt 30`) competition (legacy opt-in via `LSI4_BF16_SUBFMT30=1`):
+    // Uniform `TILE_SUBFMT_BF16_SHIFTED_2BIT_OCTAVE_SPLIT` (`subfmt 30`) competition (legacy opt-in via `LSI4_BF16_SUBFMT30=1`):
     // adopt `subfmt 30` iff it is strictly smaller than the cascade winner (preserving smaller/faster
     // `T0`/`T1`/`subfmt 4`/`subfmt 9` synthetic/sparse matrices while winning `-9%` over `subfmt 26`
     // and `-31%` over native `BF16` on real LLM weight matrices with `0` `tile_dir` and `0` CSR).
-    if use_bf16_sh2_split && total_tiles >= 16 {
+    if use_bf16_shifted_2bit_octave_split && total_tiles >= 16 {
         let (cur_eff, try_sub30) = if mixed_cascade_complete {
             let cur_info = exact_serialized_info(&slots, emit_legacy_f64_csr);
             let eff = effective_len(cur_info.0, cur_info.1, cur_info.8, cur_info.9);
@@ -7076,11 +7076,11 @@ fn encode_v3_swizzled_wave32_grid_impl(
                 s.chosen.as_ref().is_some_and(|t| {
                     matches!(
                         t.subfmt,
-                        TILE_SUBFMT_T5_MEMSAVER_SM8_SH4
-                            | TILE_SUBFMT_PRELIM1_BF16_11B
+                        TILE_SUBFMT_BF16_SIGN_MANT8_SHIFT4
+                            | TILE_SUBFMT_BF16_8OCT_11BIT
                             | TILE_SUBFMT_BF16_SPLIT15_6P6
                             | TILE_SUBFMT_BF16_SPLIT8_6P5
-                            | TILE_SUBFMT_T5_DYADIC_EXPDELTA_IU8
+                            | TILE_SUBFMT_DYADIC_EXPDELTA_INT8
                     )
                 })
             });
@@ -7091,8 +7091,8 @@ fn encode_v3_swizzled_wave32_grid_impl(
         if try_sub30 {
             let mut slots_30: Vec<SelectedTileSlot> = Vec::with_capacity(total_tiles);
             for tile_id in 0..total_tiles {
-                let tile_m = tile_id / blks_per_row;
-                let col_blk = tile_id % blks_per_row;
+                let tile_m = tile_id / blocks_per_row;
+                let col_blk = tile_id % blocks_per_row;
                 let mut raw_16 = [[0u64; 64]; 16];
                 for row_m in 0..16 {
                     let row = tile_m * 16 + row_m;
@@ -7106,7 +7106,7 @@ fn encode_v3_swizzled_wave32_grid_impl(
                         raw_16[row_m][j] = read_raw_elem_u64(dtype, work_buf, base + j);
                     }
                 }
-                let t30 = encode_tile_bf16_sh2_split(&raw_16);
+                let t30 = encode_tile_bf16_shifted_2bit_octave_split(&raw_16);
                 slots_30.push(SelectedTileSlot {
                     tile_id: tile_id as u32,
                     tile_m,
@@ -7135,16 +7135,16 @@ fn encode_v3_swizzled_wave32_grid_impl(
         return Ok(make_full_passthrough());
     }
 
-    let uses_prelim1_flat = (total_tiles >= 64 && dtype != DtypeCode::F64)
+    let uses_octave8_flat_outliers = (total_tiles >= 64 && dtype != DtypeCode::F64)
         || slots.iter().any(|s| {
             s.chosen.as_ref().is_some_and(|t| {
                 matches!(
                     t.subfmt,
-                    TILE_SUBFMT_PRELIM1_BF16_11B
+                    TILE_SUBFMT_BF16_8OCT_11BIT
                         | TILE_SUBFMT_BF16_SPLIT8_6P5
-                        | TILE_SUBFMT_PRELIM1_FP16_14B
-                        | TILE_SUBFMT_PRELIM1_FP32_27B
-                        | TILE_SUBFMT_PRELIM1_FP8_7B
+                        | TILE_SUBFMT_FP16_8OCT_14BIT
+                        | TILE_SUBFMT_FP32_8OCT_27BIT
+                        | TILE_SUBFMT_FP8_8OCT_7BIT
                 )
             })
         });
@@ -7159,7 +7159,7 @@ fn encode_v3_swizzled_wave32_grid_impl(
     };
     let mut emit_small_csr_fallback = false;
     let (outlier_dir, outlier_strips, flat_tile_offs, flat_out_words, any_val_outlier) =
-        if uses_prelim1_flat {
+        if uses_octave8_flat_outliers {
             match extract_flat_dyadic_outliers(&slots) {
                 Some((foffs, fwords, has_vo)) => (Vec::new(), Vec::new(), foffs, fwords, has_vo),
                 None => {
@@ -7228,8 +7228,8 @@ fn encode_v3_swizzled_wave32_grid_impl(
         num_experts: spec.num_experts.max(1),
         disabled_dtypes_mask: spec.disabled_dtypes.0,
         sign_seed_u64: spec.sign_seed_u64,
-        tensor_scale_s2: spec.tensor_scale_s2,
-        post_scale_f32: spec.post_scale_s_down,
+        tensor_scale_secondary: spec.tensor_scale_secondary,
+        post_scale_f32: spec.post_scale_f32,
         input_scale_f32: spec.input_scale,
         downstream_alpha_f32: spec.downstream_alpha,
         planes_byte_len: payload.len() as u64,
@@ -7329,7 +7329,7 @@ fn encode_v3_swizzled_wave32_grid_impl(
     stats.stored_bytes = final_payload_len;
     desc.planes_byte_len = final_payload_len;
     let legacy_stats = stats.to_legacy_stats(dtype == DtypeCode::F64);
-    Ok(TcasV3Encoded {
+    Ok(BitLockV3Encoded {
         desc,
         payload,
         tier_stats: stats,
@@ -7340,9 +7340,9 @@ fn encode_v3_swizzled_wave32_grid_impl(
 }
 
 /// Unpack row `r` (`0..16`) of signed `INT4` `2:4` structured-sparse values (`[-8, +7]`) from a
-/// `256`-byte `va` slice and `128`-byte `aux` selector slice (`pack_va_swmmac_iu4_2of4_tile` inverse).
+/// `256`-byte `va` slice and `128`-byte `aux` selector slice (`pack_weight_slice_swmmac_int4_2of4_tile` inverse).
 #[inline]
-pub(crate) fn unpack_va_swmmac_iu4_2of4_row_i8(va_256: &[u8], aux_128: &[u8], r: usize) -> [i8; 64] {
+pub(crate) fn unpack_weight_slice_swmmac_int4_2of4_row_i8(weight_slice_256: &[u8], aux_128: &[u8], r: usize) -> [i8; 64] {
     let mut row = [0i8; 64];
     for half in 0..2usize {
         let lane = (half << 4) | r;
@@ -7352,7 +7352,7 @@ pub(crate) fn unpack_va_swmmac_iu4_2of4_row_i8(va_256: &[u8], aux_128: &[u8], r:
             let sel = ((vidx >> (4 * q)) & 0xF) as usize;
             let l0 = sel & 3;
             let l1 = (sel >> 2) & 3;
-            let sb = va_256[lane * 8 + q];
+            let sb = weight_slice_256[lane * 8 + q];
             if l0 != l1 {
                 row[qb + l0] = sign_extend_i4(sb & 0xF) as i8;
                 row[qb + l1] = sign_extend_i4(sb >> 4) as i8;
@@ -7363,9 +7363,9 @@ pub(crate) fn unpack_va_swmmac_iu4_2of4_row_i8(va_256: &[u8], aux_128: &[u8], r:
 }
 
 /// Unpack row `r` (`0..16`) of dense signed `INT4` nibbles (`[-8, +7]`) from a `512`-byte `WMMA`
-/// `va` slice (`pack_va_wmma_iu4_dense_tile` inverse).
+/// `va` slice (`pack_weight_slice_wmma_int4_dense_tile` inverse).
 #[inline]
-fn unpack_va_wmma_iu4_dense_row_i8(va_512: &[u8], r: usize) -> [i8; 64] {
+fn unpack_weight_slice_wmma_int4_dense_row_i8(weight_slice_512: &[u8], r: usize) -> [i8; 64] {
     let mut row = [0i8; 64];
     for s in 0..2usize {
         for half in 0..2usize {
@@ -7373,7 +7373,7 @@ fn unpack_va_wmma_iu4_dense_row_i8(va_512: &[u8], r: usize) -> [i8; 64] {
             let base_j = s * 32 + half * 16;
             let off = s * 256 + lane * 8;
             for b in 0..8usize {
-                let pk = va_512[off + b];
+                let pk = weight_slice_512[off + b];
                 row[base_j + 2 * b] = sign_extend_i4(pk & 0xF) as i8;
                 row[base_j + 2 * b + 1] = sign_extend_i4(pk >> 4) as i8;
             }
@@ -7383,16 +7383,16 @@ fn unpack_va_wmma_iu4_dense_row_i8(va_512: &[u8], r: usize) -> [i8; 64] {
 }
 
 /// Unpack row `r` (`0..16`) of dense even/odd-split signed `INT4` nibbles (`[-8, +7]`) from a
-/// `512`-byte `SWMMAC` `va` slice (`pack_va_swmmac_evod_dense_tile` inverse).
+/// `512`-byte `SWMMAC` `va` slice (`pack_weight_slice_swmmac_int4_even_odd_dense_tile` inverse).
 #[inline]
-pub(crate) fn unpack_va_swmmac_evod_dense_row_i8(va_512: &[u8], r: usize) -> [i8; 64] {
+pub(crate) fn unpack_weight_slice_swmmac_int4_even_odd_dense_row_i8(weight_slice_512: &[u8], r: usize) -> [i8; 64] {
     let mut row = [0i8; 64];
     for half in 0..2usize {
         let lane = (half << 4) | r;
         for q in 0..8usize {
             let qb = (half * 8 + q) * 4;
-            let ev = va_512[lane * 8 + q];
-            let od = va_512[256 + lane * 8 + q];
+            let ev = weight_slice_512[lane * 8 + q];
+            let od = weight_slice_512[256 + lane * 8 + q];
             row[qb] = sign_extend_i4(ev & 0xF) as i8;
             row[qb + 1] = sign_extend_i4(ev >> 4) as i8;
             row[qb + 2] = sign_extend_i4(od & 0xF) as i8;
@@ -7403,9 +7403,9 @@ pub(crate) fn unpack_va_swmmac_evod_dense_row_i8(va_512: &[u8], r: usize) -> [i8
 }
 
 /// Unpack row `r` (`0..16`) of signed `INT8` `2:4` structured-sparse values (`[-128, +127]`) from a
-/// `512`-byte `va` slice and `128`-byte `aux` selector slice (`pack_va_swmmac_iu8_2of4_tile` inverse).
+/// `512`-byte `va` slice and `128`-byte `aux` selector slice (`pack_weight_slice_swmmac_int8_2of4_tile` inverse).
 #[inline]
-pub(crate) fn unpack_va_swmmac_iu8_2of4_row_i8(va_512: &[u8], aux_128: &[u8], r: usize) -> [i8; 64] {
+pub(crate) fn unpack_weight_slice_swmmac_int8_2of4_row_i8(weight_slice_512: &[u8], aux_128: &[u8], r: usize) -> [i8; 64] {
     let mut row = [0i8; 64];
     for s in 0..2usize {
         for half in 0..2usize {
@@ -7418,8 +7418,8 @@ pub(crate) fn unpack_va_swmmac_iu8_2of4_row_i8(va_512: &[u8], aux_128: &[u8], r:
                 let l0 = sel & 3;
                 let l1 = (sel >> 2) & 3;
                 if l0 != l1 {
-                    row[qb + l0] = va_512[s * 256 + lane * 8 + 2 * q] as i8;
-                    row[qb + l1] = va_512[s * 256 + lane * 8 + 2 * q + 1] as i8;
+                    row[qb + l0] = weight_slice_512[s * 256 + lane * 8 + 2 * q] as i8;
+                    row[qb + l1] = weight_slice_512[s * 256 + lane * 8 + 2 * q + 1] as i8;
                 }
             }
         }
@@ -7428,16 +7428,16 @@ pub(crate) fn unpack_va_swmmac_iu8_2of4_row_i8(va_512: &[u8], aux_128: &[u8], r:
 }
 
 /// Unpack row `r` (`0..16`) of dense signed `INT8` bytes (`[-128, +127]`) from a `1,024`-byte `WMMA`
-/// `va` slice (`pack_va_wmma_iu8_dense_tile` inverse).
+/// `va` slice (`pack_weight_slice_wmma_int8_dense_tile` inverse).
 #[inline]
-fn unpack_va_wmma_iu8_dense_row_i8(va_1024: &[u8], r: usize) -> [i8; 64] {
+fn unpack_weight_slice_wmma_int8_dense_row_i8(weight_slice_1024: &[u8], r: usize) -> [i8; 64] {
     let mut row = [0i8; 64];
     for g in 0..4usize {
         for half in 0..2usize {
             let off = g * 256 + ((half << 4) | r) * 8;
             let base_j = g * 16 + half * 8;
             for b in 0..8usize {
-                row[base_j + b] = va_1024[off + b] as i8;
+                row[base_j + b] = weight_slice_1024[off + b] as i8;
             }
         }
     }
@@ -7450,41 +7450,41 @@ fn unpack_va_wmma_iu8_dense_row_i8(va_1024: &[u8], r: usize) -> [i8; 64] {
 /// Mathematical exactness: Reuses the canonical Wave32 Structure-of-Arrays row unpackers shared with
 /// `decode_swizzled_tile_rows_f64` (`0` duplicated lane/aux/scale decoding, `Core Rule 2`).
 ///
-/// Used by: `crate::codec::exact_funnel_planes::decode_subfmt7_split3_row_raw`.
-/// Calls: `tile_scale_stride_bytes`, `unpack_va_wmma_iu8_dense_row_i8`,
-/// `unpack_va_swmmac_evod_dense_row_i8`, `mixed_s4u4_combine`, `unpack_va_swmmac_iu8_2of4_row_i8`,
-/// `unpack_va_swmmac_iu4_2of4_row_i8`, `unpack_va_wmma_iu4_dense_row_i8`.
-pub(crate) fn decode_swizzled_lpb7_tile_row_q8_etop(
+/// Used by: `crate::codec::exact_funnel_planes::decode_funnel_plane_b_row_raw`.
+/// Calls: `tile_scale_stride_bytes`, `unpack_weight_slice_wmma_int8_dense_row_i8`,
+/// `unpack_weight_slice_swmmac_int4_even_odd_dense_row_i8`, `mixed_s4u4_combine`, `unpack_weight_slice_swmmac_int8_2of4_row_i8`,
+/// `unpack_weight_slice_swmmac_int4_2of4_row_i8`, `unpack_weight_slice_wmma_int4_dense_row_i8`.
+pub(crate) fn decode_swizzled_funnel_tile_row_q8_etop(
     shdr: &SwizzledTilePlaneHeader,
     pa_slice: &[u8],
     tile_id: usize,
     r: usize,
 ) -> Result<([i8; 64], u8), String> {
-    let va_stride = (shdr.va_slices as usize) * 256;
+    let weight_slice_stride = (shdr.weight_slice_count as usize) * 256;
     let aux_stride = (shdr.aux_stride_64 as usize) * 64;
     let sc_stride = tile_scale_stride_bytes(shdr.scale_fmt);
-    let va_off = (shdr.va_offset as usize)
-        .checked_add(tile_id.checked_mul(va_stride).ok_or("LPB7 va_off overflow")?)
-        .ok_or("LPB7 va_off overflow")?;
+    let weight_slice_off = (shdr.weight_slice_offset as usize)
+        .checked_add(tile_id.checked_mul(weight_slice_stride).ok_or("LPB7 weight_slice_off overflow")?)
+        .ok_or("LPB7 weight_slice_off overflow")?;
     let aux_off = (shdr.aux_offset as usize)
         .checked_add(tile_id.checked_mul(aux_stride).ok_or("LPB7 aux_off overflow")?)
         .ok_or("LPB7 aux_off overflow")?;
     let sc_off = (shdr.scale_offset as usize)
         .checked_add(tile_id.checked_mul(sc_stride).ok_or("LPB7 sc_off overflow")?)
         .ok_or("LPB7 sc_off overflow")?;
-    if va_off + va_stride > pa_slice.len()
+    if weight_slice_off + weight_slice_stride > pa_slice.len()
         || aux_off + aux_stride > pa_slice.len()
         || sc_off + sc_stride > pa_slice.len()
     {
         return Err("truncated LPB7 Plane-A tile".to_string());
     }
-    let va = &pa_slice[va_off..va_off + va_stride];
+    let va = &pa_slice[weight_slice_off..weight_slice_off + weight_slice_stride];
     let aux = &pa_slice[aux_off..aux_off + aux_stride];
     let sc = &pa_slice[sc_off..sc_off + sc_stride];
 
     let e_top: u8 = match shdr.scale_fmt {
         TILE_SCALE_EXP8_16 => sc[r],
-        TILE_SCALE_BF16_PAIR_16 if shdr.subfmt == TILE_SUBFMT_T3_SPARSE_FINE_IU4 => {
+        TILE_SCALE_BF16_PAIR_16 if shdr.subfmt == TILE_SUBFMT_SPARSE_FINE_INT4 => {
             let bl = u16::from_le_bytes([sc[32 + 2 * r], sc[32 + 2 * r + 1]]);
             let eb_lo = ((bl >> 7) & 0xFF) as u32;
             if eb_lo == 0 {
@@ -7497,40 +7497,40 @@ pub(crate) fn decode_swizzled_lpb7_tile_row_q8_etop(
     };
 
     let q_row = match shdr.subfmt {
-        TILE_SUBFMT_T4_WMMA_IU8_DENSE if shdr.va_slices == 4 && shdr.aux_stride_64 == 0 => {
-            unpack_va_wmma_iu8_dense_row_i8(va, r)
+        TILE_SUBFMT_DENSE_INT8 if shdr.weight_slice_count == 4 && shdr.aux_stride_64 == 0 => {
+            unpack_weight_slice_wmma_int8_dense_row_i8(va, r)
         }
-        TILE_SUBFMT_T4_DUAL_S4U4_SWMMAC if shdr.va_slices == 4 && shdr.aux_stride_64 == 0 => {
-            let hi = unpack_va_swmmac_evod_dense_row_i8(&va[0..512], r);
-            let lo = unpack_va_swmmac_evod_dense_row_i8(&va[512..1024], r);
+        TILE_SUBFMT_DUAL_S4U4_INT8 if shdr.weight_slice_count == 4 && shdr.aux_stride_64 == 0 => {
+            let hi = unpack_weight_slice_swmmac_int4_even_odd_dense_row_i8(&va[0..512], r);
+            let lo = unpack_weight_slice_swmmac_int4_even_odd_dense_row_i8(&va[512..1024], r);
             let mut row = [0i8; 64];
             for j in 0..64 {
                 row[j] = mixed_s4u4_combine(hi[j], (lo[j] as u8) & 0xF);
             }
             row
         }
-        TILE_SUBFMT_T4_SWMMAC_IU8_2OF4 if shdr.va_slices == 2 && shdr.aux_stride_64 == 2 => {
-            unpack_va_swmmac_iu8_2of4_row_i8(va, aux, r)
+        TILE_SUBFMT_SPARSE_INT8_2OF4 if shdr.weight_slice_count == 2 && shdr.aux_stride_64 == 2 => {
+            unpack_weight_slice_swmmac_int8_2of4_row_i8(va, aux, r)
         }
-        TILE_SUBFMT_T3_SPARSE_FINE_IU4 if shdr.va_slices == 3 && shdr.aux_stride_64 == 2 => {
-            let hi = unpack_va_swmmac_evod_dense_row_i8(&va[0..512], r);
-            let lo = unpack_va_swmmac_iu4_2of4_row_i8(&va[512..768], aux, r);
+        TILE_SUBFMT_SPARSE_FINE_INT4 if shdr.weight_slice_count == 3 && shdr.aux_stride_64 == 2 => {
+            let hi = unpack_weight_slice_swmmac_int4_even_odd_dense_row_i8(&va[0..512], r);
+            let lo = unpack_weight_slice_swmmac_int4_2of4_row_i8(&va[512..768], aux, r);
             let mut row = [0i8; 64];
             for j in 0..64 {
                 row[j] = (((hi[j] as i32) << 4) + (lo[j] as i32)).clamp(-127, 127) as i8;
             }
             row
         }
-        TILE_SUBFMT_T2_WMMA_IU4_DENSE if shdr.va_slices == 2 && shdr.aux_stride_64 == 0 => {
-            unpack_va_wmma_iu4_dense_row_i8(va, r)
+        TILE_SUBFMT_DENSE_INT4_WMMA if shdr.weight_slice_count == 2 && shdr.aux_stride_64 == 0 => {
+            unpack_weight_slice_wmma_int4_dense_row_i8(va, r)
         }
-        TILE_SUBFMT_T1_SWMMAC_IU4_2OF4 if shdr.va_slices == 1 && shdr.aux_stride_64 == 2 => {
-            unpack_va_swmmac_iu4_2of4_row_i8(va, aux, r)
+        TILE_SUBFMT_SPARSE_INT4_2OF4 if shdr.weight_slice_count == 1 && shdr.aux_stride_64 == 2 => {
+            unpack_weight_slice_swmmac_int4_2of4_row_i8(va, aux, r)
         }
         _ => {
             return Err(format!(
-                "unsupported LPB7 Plane-A subfmt={} va_slices={} aux_stride_64={}",
-                shdr.subfmt, shdr.va_slices, shdr.aux_stride_64
+                "unsupported LPB7 Plane-A subfmt={} weight_slice_count={} aux_stride_64={}",
+                shdr.subfmt, shdr.weight_slice_count, shdr.aux_stride_64
             ))
         }
     };
@@ -7543,7 +7543,7 @@ pub(crate) fn decode_swizzled_lpb7_tile_row_q8_etop(
 /// Mathematical exactness: Mirrors the exact Wave32 lane-to-`(row_m, col_k)` mapping and scale/zero-point
 /// arithmetic of every `TILE_SUBFMT_*` packer above in IEEE `f64` precision, including `TILE_SCALE_EXP8_16`
 /// (`e_top == 0 => 0.0`, else exact `2^(e_top - exp_bias)`), direct-load `subfmt 20` (unsigned `u_mid4`
-/// and `u_lo4`, zero sign extension), and byte-aligned `subfmt 21` (`sm_byte + sh_nib`).
+/// and `u_lo4`, zero sign extension), and byte-aligned `subfmt 21` (`sign_mant8_byte + shift4_nibble`).
 ///
 /// Used by: `decode_swizzled_tile_plane_blocks` and `crate::runtime::{linear_executor, embedding_executor}`.
 /// Calls: `tile_scale_stride_bytes`, `e2m1_nib_to_f32`, `unpack_va_*_row_i8`, `sign_extend_i4`,
@@ -7555,8 +7555,8 @@ pub fn decode_swizzled_tile_rows_f64(
     native_dtype: DtypeCode,
     elem_dtype: DtypeCode,
 ) -> Result<[[f64; 64]; 16], String> {
-    if hdr.subfmt == TILE_SUBFMT_BF16_D2P_PM4 {
-        let tile_u16 = decode_d2p_pm4_tile_u16(pslice, hdr, t_idx)?;
+    if hdr.subfmt == TILE_SUBFMT_BF16_TWO_PLANE_4BIT {
+        let tile_u16 = decode_bf16_two_plane_4bit_tile_u16(pslice, hdr, t_idx)?;
         let mut out = [[0.0f64; 64]; 16];
         for r in 0..16usize {
             for c in 0..64usize {
@@ -7565,19 +7565,19 @@ pub fn decode_swizzled_tile_rows_f64(
         }
         return Ok(out);
     }
-    let va_stride = (hdr.va_slices as usize) * 256;
+    let weight_slice_stride = (hdr.weight_slice_count as usize) * 256;
     let aux_stride = (hdr.aux_stride_64 as usize) * 64;
     let sc_stride = tile_scale_stride_bytes(hdr.scale_fmt);
-    let va_off = (hdr.va_offset as usize) + t_idx * va_stride;
+    let weight_slice_off = (hdr.weight_slice_offset as usize) + t_idx * weight_slice_stride;
     let aux_off = (hdr.aux_offset as usize) + t_idx * aux_stride;
     let sc_off = (hdr.scale_offset as usize) + t_idx * sc_stride;
-    if va_off + va_stride > pslice.len()
+    if weight_slice_off + weight_slice_stride > pslice.len()
         || aux_off + aux_stride > pslice.len()
         || sc_off + sc_stride > pslice.len()
     {
         return Err("V3 swizzled tile slice out of bounds".to_string());
     }
-    let va = &pslice[va_off..va_off + va_stride];
+    let va = &pslice[weight_slice_off..weight_slice_off + weight_slice_stride];
     let aux = &pslice[aux_off..aux_off + aux_stride];
     let sc_raw = &pslice[sc_off..sc_off + sc_stride];
 
@@ -7619,22 +7619,22 @@ pub fn decode_swizzled_tile_rows_f64(
         }
         TILE_SCALE_EXP8_16 => {
             let exp_bias: i32 = match hdr.subfmt {
-                TILE_SUBFMT_T5_DIRECT_8OCT_IU8_IU4_SP4 => {
+                TILE_SUBFMT_DIRECT_8OCT_INT8_INT4_SPARSE4 => {
                     if native_dtype == DtypeCode::F16 {
                         29
                     } else {
                         141
                     }
                 }
-                TILE_SUBFMT_T5_MEMSAVER_SM8_SH4 | TILE_SUBFMT_BF16_SPLIT15_6P6 => 148,
-                TILE_SUBFMT_PRELIM1_BF16_11B
+                TILE_SUBFMT_BF16_SIGN_MANT8_SHIFT4 | TILE_SUBFMT_BF16_SPLIT15_6P6 => 148,
+                TILE_SUBFMT_BF16_8OCT_11BIT
                 | TILE_SUBFMT_BF16_SPLIT8_6P5
-                | TILE_SUBFMT_BF16_SH2_SPLIT => 141,
+                | TILE_SUBFMT_BF16_SHIFTED_2BIT_OCTAVE_SPLIT => 141,
                 TILE_SUBFMT_BF16_TAPERED10 => 136,
                 TILE_SUBFMT_BF16_TAPERED9 => 135,
-                TILE_SUBFMT_PRELIM1_FP16_14B => 32,
-                TILE_SUBFMT_PRELIM1_FP32_27B => 157,
-                TILE_SUBFMT_PRELIM1_FP8_7B => 17,
+                TILE_SUBFMT_FP16_8OCT_14BIT => 32,
+                TILE_SUBFMT_FP32_8OCT_27BIT => 157,
+                TILE_SUBFMT_FP8_8OCT_7BIT => 17,
                 _ => 141,
             };
             for r in 0..16 {
@@ -7651,7 +7651,7 @@ pub fn decode_swizzled_tile_rows_f64(
 
     let mut out = [[0.0f64; 64]; 16];
     match hdr.subfmt {
-        TILE_SUBFMT_T1_SWMMAC_IU4_2OF4 => {
+        TILE_SUBFMT_SPARSE_INT4_2OF4 => {
             if elem_dtype == DtypeCode::Nvfp4 {
                 for half in 0..2usize {
                     for r in 0..16usize {
@@ -7673,70 +7673,70 @@ pub fn decode_swizzled_tile_rows_f64(
                 }
             } else {
                 for r in 0..16usize {
-                    let qr = unpack_va_swmmac_iu4_2of4_row_i8(va, aux, r);
+                    let qr = unpack_weight_slice_swmmac_int4_2of4_row_i8(va, aux, r);
                     for j in 0..64usize {
                         out[r][j] = (qr[j] as f64) * sc16[r];
                     }
                 }
             }
         }
-        TILE_SUBFMT_T2_WMMA_IU4_DENSE | TILE_SUBFMT_T2_ASYM_AFFINE_IU4 => {
+        TILE_SUBFMT_DENSE_INT4_WMMA | TILE_SUBFMT_ASYM_AFFINE_INT4 => {
             let add_u4_8 = if native_dtype == DtypeCode::U4 && hdr.scale_fmt == TILE_SCALE_NONE {
                 8.0f64
             } else {
                 0.0f64
             };
             for r in 0..16usize {
-                let qr = unpack_va_wmma_iu4_dense_row_i8(va, r);
+                let qr = unpack_weight_slice_wmma_int4_dense_row_i8(va, r);
                 for j in 0..64usize {
                     out[r][j] = ((qr[j] as f64) + add_u4_8) * sc16[r] + zp16[r];
                 }
             }
         }
-        TILE_SUBFMT_T2_SWMMAC_EVOD_DENSE => {
+        TILE_SUBFMT_SWMMAC_INT4_EVEN_ODD_DENSE => {
             for r in 0..16usize {
-                let qr = unpack_va_swmmac_evod_dense_row_i8(va, r);
+                let qr = unpack_weight_slice_swmmac_int4_even_odd_dense_row_i8(va, r);
                 for j in 0..64usize {
                     out[r][j] = (qr[j] as f64) * sc16[r];
                 }
             }
         }
-        TILE_SUBFMT_T3_SPARSE_FINE_IU4 => {
+        TILE_SUBFMT_SPARSE_FINE_INT4 => {
             for r in 0..16usize {
-                let hi = unpack_va_swmmac_evod_dense_row_i8(&va[0..512], r);
-                let lo = unpack_va_swmmac_iu4_2of4_row_i8(&va[512..768], aux, r);
+                let hi = unpack_weight_slice_swmmac_int4_even_odd_dense_row_i8(&va[0..512], r);
+                let lo = unpack_weight_slice_swmmac_int4_2of4_row_i8(&va[512..768], aux, r);
                 for j in 0..64usize {
                     out[r][j] = (hi[j] as f64) * sc16[r] + (lo[j] as f64) * sc16_lo[r];
                 }
             }
         }
-        TILE_SUBFMT_T4_SWMMAC_IU8_2OF4 => {
+        TILE_SUBFMT_SPARSE_INT8_2OF4 => {
             for r in 0..16usize {
-                let qr = unpack_va_swmmac_iu8_2of4_row_i8(va, aux, r);
+                let qr = unpack_weight_slice_swmmac_int8_2of4_row_i8(va, aux, r);
                 for j in 0..64usize {
                     out[r][j] = (qr[j] as f64) * sc16[r];
                 }
             }
         }
-        TILE_SUBFMT_T4_DUAL_S4U4_SWMMAC => {
+        TILE_SUBFMT_DUAL_S4U4_INT8 => {
             for r in 0..16usize {
-                let hi = unpack_va_swmmac_evod_dense_row_i8(&va[0..512], r);
-                let lo = unpack_va_swmmac_evod_dense_row_i8(&va[512..1024], r);
+                let hi = unpack_weight_slice_swmmac_int4_even_odd_dense_row_i8(&va[0..512], r);
+                let lo = unpack_weight_slice_swmmac_int4_even_odd_dense_row_i8(&va[512..1024], r);
                 for j in 0..64usize {
                     let q = mixed_s4u4_combine(hi[j], (lo[j] as u8) & 0xF);
                     out[r][j] = (q as f64) * sc16[r];
                 }
             }
         }
-        TILE_SUBFMT_T4_WMMA_IU8_DENSE => {
+        TILE_SUBFMT_DENSE_INT8 => {
             for r in 0..16usize {
-                let qr = unpack_va_wmma_iu8_dense_row_i8(va, r);
+                let qr = unpack_weight_slice_wmma_int8_dense_row_i8(va, r);
                 for j in 0..64usize {
                     out[r][j] = (qr[j] as f64) * sc16[r];
                 }
             }
         }
-        TILE_SUBFMT_T2_NVFP4_WMMA_IU8 => {
+        TILE_SUBFMT_NVFP4_E2M1_INT8 => {
             for g in 0..4usize {
                 for half in 0..2usize {
                     for r in 0..16usize {
@@ -7752,17 +7752,17 @@ pub fn decode_swizzled_tile_rows_f64(
                 }
             }
         }
-        TILE_SUBFMT_T5_HYBRID_12B_IU8_SP4 => {
+        TILE_SUBFMT_HYBRID_12B_INT8_SPARSE4 => {
             for r in 0..16usize {
-                let hi = unpack_va_wmma_iu8_dense_row_i8(&va[0..1024], r);
-                let lo = unpack_va_swmmac_iu4_2of4_row_i8(&va[1024..1280], aux, r);
+                let hi = unpack_weight_slice_wmma_int8_dense_row_i8(&va[0..1024], r);
+                let lo = unpack_weight_slice_swmmac_int4_2of4_row_i8(&va[1024..1280], aux, r);
                 let s_hi = 16.0 * sc16[r];
                 for j in 0..64usize {
                     out[r][j] = (hi[j] as f64) * s_hi + (lo[j] as f64) * sc16[r];
                 }
             }
         }
-        TILE_SUBFMT_T5_HYBRID_12B_IU8_DN4 => {
+        TILE_SUBFMT_HYBRID_12B_INT8_DENSE4 => {
             for g in 0..4usize {
                 for half in 0..2usize {
                     for r in 0..16usize {
@@ -7791,7 +7791,7 @@ pub fn decode_swizzled_tile_rows_f64(
                 }
             }
         }
-        TILE_SUBFMT_T5_HYBRID_16B_IU8_SP8 => {
+        TILE_SUBFMT_HYBRID_16B_INT8_SPARSE8 => {
             for g in 0..4usize {
                 for half in 0..2usize {
                     for r in 0..16usize {
@@ -7827,7 +7827,7 @@ pub fn decode_swizzled_tile_rows_f64(
                 }
             }
         }
-        TILE_SUBFMT_T5_DUAL_16B_IU8 => {
+        TILE_SUBFMT_DUAL_16B_INT8 => {
             for g in 0..4usize {
                 for half in 0..2usize {
                     for r in 0..16usize {
@@ -7844,7 +7844,7 @@ pub fn decode_swizzled_tile_rows_f64(
                 }
             }
         }
-        TILE_SUBFMT_T6_SPLIT3_24B_IU8 => {
+        TILE_SUBFMT_SPLIT3_24B_INT8 => {
             for g in 0..4usize {
                 for half in 0..2usize {
                     for r in 0..16usize {
@@ -7863,7 +7863,7 @@ pub fn decode_swizzled_tile_rows_f64(
                 }
             }
         }
-        TILE_SUBFMT_T6_SPLIT4_28B_IU8_IU4 => {
+        TILE_SUBFMT_SPLIT4_28B_INT8_INT4 => {
             for g in 0..4usize {
                 for half in 0..2usize {
                     for r in 0..16usize {
@@ -7896,8 +7896,8 @@ pub fn decode_swizzled_tile_rows_f64(
                 }
             }
         }
-        TILE_SUBFMT_T5_DYADIC_EXPDELTA_IU8 => {
-            if hdr.va_slices == 6 {
+        TILE_SUBFMT_DYADIC_EXPDELTA_INT8 => {
+            if hdr.weight_slice_count == 6 {
                 for g in 0..4usize {
                     let g_pair = g >> 1;
                     let sub = g & 1;
@@ -7924,7 +7924,7 @@ pub fn decode_swizzled_tile_rows_f64(
                         }
                     }
                 }
-            } else if hdr.va_slices == 7 {
+            } else if hdr.weight_slice_count == 7 {
                 if aux.len() < 128 {
                     return Err("subfmt 16 FP16 missing sign aux plane".to_string());
                 }
@@ -7966,7 +7966,7 @@ pub fn decode_swizzled_tile_rows_f64(
                         }
                     }
                 }
-            } else if hdr.va_slices == 14 {
+            } else if hdr.weight_slice_count == 14 {
                 for g in 0..4usize {
                     let g_pair = g >> 1;
                     let sub = g & 1;
@@ -8001,12 +8001,12 @@ pub fn decode_swizzled_tile_rows_f64(
                     }
                 }
             } else {
-                return Err(format!("invalid subfmt 16 va_slices {}", hdr.va_slices));
+                return Err(format!("invalid subfmt 16 weight_slice_count {}", hdr.weight_slice_count));
             }
         }
-        TILE_SUBFMT_T6_SPLIT4_32B_IU8 => {
-            if hdr.va_slices != 16 {
-                return Err(format!("invalid subfmt 17 va_slices {}", hdr.va_slices));
+        TILE_SUBFMT_SPLIT4_32B_INT8 => {
+            if hdr.weight_slice_count != 16 {
+                return Err(format!("invalid subfmt 17 weight_slice_count {}", hdr.weight_slice_count));
             }
             for g in 0..4usize {
                 for half in 0..2usize {
@@ -8026,11 +8026,11 @@ pub fn decode_swizzled_tile_rows_f64(
                 }
             }
         }
-        TILE_SUBFMT_T5_DIRECT_8OCT_IU8_IU4_SP4 => {
-            if hdr.va_slices != 7 || aux.len() < 128 {
+        TILE_SUBFMT_DIRECT_8OCT_INT8_INT4_SPARSE4 => {
+            if hdr.weight_slice_count != 7 || aux.len() < 128 {
                 return Err(format!(
-                    "invalid subfmt 20 layout (va_slices={}, aux_len={})",
-                    hdr.va_slices,
+                    "invalid subfmt 20 layout (weight_slice_count={}, aux_len={})",
+                    hdr.weight_slice_count,
                     aux.len()
                 ));
             }
@@ -8081,10 +8081,10 @@ pub fn decode_swizzled_tile_rows_f64(
             }
         }
         TILE_SUBFMT_BF16_SPLIT15_6P6 => {
-            if hdr.va_slices != 4 || va.len() < 1024 || aux.len() < 512 || hdr.scale_fmt != TILE_SCALE_EXP8_16 {
+            if hdr.weight_slice_count != 4 || va.len() < 1024 || aux.len() < 512 || hdr.scale_fmt != TILE_SCALE_EXP8_16 {
                 return Err(format!(
-                    "invalid subfmt 26 layout (va_slices={}, va_len={}, aux_len={}, scale_fmt={})",
-                    hdr.va_slices,
+                    "invalid subfmt 26 layout (weight_slice_count={}, weight_slice_len={}, aux_len={}, scale_fmt={})",
+                    hdr.weight_slice_count,
                     va.len(),
                     aux.len(),
                     hdr.scale_fmt
@@ -8103,14 +8103,14 @@ pub fn decode_swizzled_tile_rows_f64(
                         let nw_hi = u32::from_le_bytes(va[512 + noff..512 + noff + 4].try_into().unwrap());
                         let nw_lo = u32::from_le_bytes(aux[noff..noff + 4].try_into().unwrap());
                         for jb in 0..8usize {
-                            let sh_nib = ((nw_sh >> (jb * 4)) & 0xF) as u8;
+                            let shift4_nibble = ((nw_sh >> (jb * 4)) & 0xF) as u8;
                             let sm_hi4 = ((nw_hi >> (jb * 4)) & 0xF) as u8;
                             let m_lo4 = ((nw_lo >> (jb * 4)) & 0xF) as u8;
                             let sm = (sm_hi4 << 4) | m_lo4;
-                            let raw16 = subfmt21_decode_raw(e_top, sm, sh_nib).ok_or_else(|| {
+                            let raw16 = bf16_sign_mant8_shift4_decode_raw(e_top, sm, shift4_nibble).ok_or_else(|| {
                                 format!(
-                                    "invalid subfmt 26 lane (e_top={}, sm=0x{:02x}, sh_nib={})",
-                                    e_top, sm, sh_nib
+                                    "invalid subfmt 26 lane (e_top={}, sm=0x{:02x}, shift4_nibble={})",
+                                    e_top, sm, shift4_nibble
                                 )
                             })?;
                             out[r][base_j + jb] = raw_elem_to_f64(DtypeCode::BF16, raw16 as u64);
@@ -8120,10 +8120,10 @@ pub fn decode_swizzled_tile_rows_f64(
             }
         }
         TILE_SUBFMT_BF16_SPLIT8_6P5 => {
-            if hdr.va_slices != 3 || aux.len() < 640 || hdr.scale_fmt != TILE_SCALE_EXP8_16 {
+            if hdr.weight_slice_count != 3 || aux.len() < 640 || hdr.scale_fmt != TILE_SCALE_EXP8_16 {
                 return Err(format!(
-                    "invalid subfmt 27 layout (va_slices={}, aux_len={}, scale_fmt={})",
-                    hdr.va_slices,
+                    "invalid subfmt 27 layout (weight_slice_count={}, aux_len={}, scale_fmt={})",
+                    hdr.weight_slice_count,
                     aux.len(),
                     hdr.scale_fmt
                 ));
@@ -8150,7 +8150,7 @@ pub fn decode_swizzled_tile_rows_f64(
                             let m_lo4 = (nw_mlo >> (jb * 4)) & 0xF;
                             let m_b4 = (b4w >> (g * 8 + jb)) & 1;
                             let mant = (m_hi2 << 5) | (m_b4 << 4) | m_lo4;
-                            let raw16 = prelim1_de3_decode_raw(DtypeCode::BF16, e_top, sign, mant, de3)
+                            let raw16 = octave8_delta_exp3_decode_raw(DtypeCode::BF16, e_top, sign, mant, de3)
                                 .ok_or_else(|| "invalid subfmt 27 lane".to_string())?;
                             out[r][base_j + jb] = raw_elem_to_f64(DtypeCode::BF16, raw16);
                         }
@@ -8159,10 +8159,10 @@ pub fn decode_swizzled_tile_rows_f64(
             }
         }
         TILE_SUBFMT_BF16_TAPERED9 => {
-            if hdr.va_slices != 4 || va.len() < 1024 || aux.len() < 128 || hdr.scale_fmt != TILE_SCALE_EXP8_16 {
+            if hdr.weight_slice_count != 4 || va.len() < 1024 || aux.len() < 128 || hdr.scale_fmt != TILE_SCALE_EXP8_16 {
                 return Err(format!(
-                    "invalid subfmt 29 layout (va_slices={}, va_len={}, aux_len={}, scale_fmt={})",
-                    hdr.va_slices,
+                    "invalid subfmt 29 layout (weight_slice_count={}, weight_slice_len={}, aux_len={}, scale_fmt={})",
+                    hdr.weight_slice_count,
                     va.len(),
                     aux.len(),
                     hdr.scale_fmt
@@ -8188,10 +8188,10 @@ pub fn decode_swizzled_tile_rows_f64(
             }
         }
         TILE_SUBFMT_BF16_TAPERED10 => {
-            if hdr.va_slices != 4 || va.len() < 1024 || aux.len() < 256 || hdr.scale_fmt != TILE_SCALE_EXP8_16 {
+            if hdr.weight_slice_count != 4 || va.len() < 1024 || aux.len() < 256 || hdr.scale_fmt != TILE_SCALE_EXP8_16 {
                 return Err(format!(
-                    "invalid subfmt 28 layout (va_slices={}, va_len={}, aux_len={}, scale_fmt={})",
-                    hdr.va_slices,
+                    "invalid subfmt 28 layout (weight_slice_count={}, weight_slice_len={}, aux_len={}, scale_fmt={})",
+                    hdr.weight_slice_count,
                     va.len(),
                     aux.len(),
                     hdr.scale_fmt
@@ -8218,11 +8218,11 @@ pub fn decode_swizzled_tile_rows_f64(
                 }
             }
         }
-        TILE_SUBFMT_BF16_SH2_SPLIT => {
-            if hdr.va_slices != 5 || va.len() < 1280 || hdr.scale_fmt != TILE_SCALE_EXP8_16 {
+        TILE_SUBFMT_BF16_SHIFTED_2BIT_OCTAVE_SPLIT => {
+            if hdr.weight_slice_count != 5 || va.len() < 1280 || hdr.scale_fmt != TILE_SCALE_EXP8_16 {
                 return Err(format!(
-                    "invalid subfmt 30 layout (va_slices={}, va_len={}, scale_fmt={})",
-                    hdr.va_slices,
+                    "invalid subfmt 30 layout (weight_slice_count={}, weight_slice_len={}, scale_fmt={})",
+                    hdr.weight_slice_count,
                     va.len(),
                     hdr.scale_fmt
                 ));
@@ -8325,11 +8325,11 @@ pub fn decode_swizzled_tile_rows_f64(
                 }
             }
         }
-        TILE_SUBFMT_T5_MEMSAVER_SM8_SH4 => {
-            if hdr.va_slices != 6 || hdr.scale_fmt != TILE_SCALE_EXP8_16 {
+        TILE_SUBFMT_BF16_SIGN_MANT8_SHIFT4 => {
+            if hdr.weight_slice_count != 6 || hdr.scale_fmt != TILE_SCALE_EXP8_16 {
                 return Err(format!(
-                    "invalid subfmt 21 layout (va_slices={}, scale_fmt={})",
-                    hdr.va_slices, hdr.scale_fmt
+                    "invalid subfmt 21 layout (weight_slice_count={}, scale_fmt={})",
+                    hdr.weight_slice_count, hdr.scale_fmt
                 ));
             }
             for g in 0..4usize {
@@ -8345,11 +8345,11 @@ pub fn decode_swizzled_tile_rows_f64(
                         let nw = u32::from_le_bytes(va[noff..noff + 4].try_into().unwrap());
                         for jb in 0..8usize {
                             let sm = va[o0 + jb];
-                            let sh_nib = ((nw >> (jb * 4)) & 0xF) as u8;
-                            let raw16 = subfmt21_decode_raw(e_top, sm, sh_nib).ok_or_else(|| {
+                            let shift4_nibble = ((nw >> (jb * 4)) & 0xF) as u8;
+                            let raw16 = bf16_sign_mant8_shift4_decode_raw(e_top, sm, shift4_nibble).ok_or_else(|| {
                                 format!(
-                                    "invalid subfmt 21 lane (e_top={}, sm=0x{:02x}, sh_nib={})",
-                                    e_top, sm, sh_nib
+                                    "invalid subfmt 21 lane (e_top={}, sm=0x{:02x}, shift4_nibble={})",
+                                    e_top, sm, shift4_nibble
                                 )
                             })?;
                             out[r][base_j + jb] = raw_elem_to_f64(DtypeCode::BF16, raw16 as u64);
@@ -8358,11 +8358,11 @@ pub fn decode_swizzled_tile_rows_f64(
                 }
             }
         }
-        TILE_SUBFMT_PRELIM1_BF16_11B => {
-            if hdr.va_slices != 5 || aux.len() < 128 || hdr.scale_fmt != TILE_SCALE_EXP8_16 {
+        TILE_SUBFMT_BF16_8OCT_11BIT => {
+            if hdr.weight_slice_count != 5 || aux.len() < 128 || hdr.scale_fmt != TILE_SCALE_EXP8_16 {
                 return Err(format!(
-                    "invalid subfmt 22 layout (va_slices={}, aux_len={})",
-                    hdr.va_slices,
+                    "invalid subfmt 22 layout (weight_slice_count={}, aux_len={})",
+                    hdr.weight_slice_count,
                     aux.len()
                 ));
             }
@@ -8383,7 +8383,7 @@ pub fn decode_swizzled_tile_rows_f64(
                             let de_lo2 = (cw >> ((g & 1) * 16 + jb * 2)) & 0x3;
                             let de_hi1 = (hi1w >> (g * 8 + jb)) & 1;
                             let de3 = (de_hi1 << 2) | de_lo2;
-                            let raw16 = prelim1_de3_decode_raw(DtypeCode::BF16, e_top, sign, mant, de3)
+                            let raw16 = octave8_delta_exp3_decode_raw(DtypeCode::BF16, e_top, sign, mant, de3)
                                 .ok_or_else(|| "invalid subfmt 22 lane".to_string())?;
                             out[r][base_j + jb] = raw_elem_to_f64(DtypeCode::BF16, raw16);
                         }
@@ -8391,11 +8391,11 @@ pub fn decode_swizzled_tile_rows_f64(
                 }
             }
         }
-        TILE_SUBFMT_PRELIM1_FP16_14B => {
-            if hdr.va_slices != 7 || hdr.scale_fmt != TILE_SCALE_EXP8_16 {
+        TILE_SUBFMT_FP16_8OCT_14BIT => {
+            if hdr.weight_slice_count != 7 || hdr.scale_fmt != TILE_SCALE_EXP8_16 {
                 return Err(format!(
-                    "invalid subfmt 23 layout (va_slices={})",
-                    hdr.va_slices
+                    "invalid subfmt 23 layout (weight_slice_count={})",
+                    hdr.weight_slice_count
                 ));
             }
             for g in 0..4usize {
@@ -8418,7 +8418,7 @@ pub fn decode_swizzled_tile_rows_f64(
                             let sign = ((sm_hi >> 7) & 1) as u32;
                             let mant10 = (((sm_hi & 0x7F) as u32) << 3) | (nib4 & 0x7);
                             let de3 = (de_hi2 << 1) | ((nib4 >> 3) & 1);
-                            let raw16 = prelim1_de3_decode_raw(DtypeCode::F16, e_top, sign, mant10, de3)
+                            let raw16 = octave8_delta_exp3_decode_raw(DtypeCode::F16, e_top, sign, mant10, de3)
                                 .ok_or_else(|| "invalid subfmt 23 lane".to_string())?;
                             out[r][base_j + jb] = raw_elem_to_f64(DtypeCode::F16, raw16);
                         }
@@ -8426,11 +8426,11 @@ pub fn decode_swizzled_tile_rows_f64(
                 }
             }
         }
-        TILE_SUBFMT_PRELIM1_FP32_27B => {
-            if hdr.va_slices != 13 || aux.len() < 128 || hdr.scale_fmt != TILE_SCALE_EXP8_16 {
+        TILE_SUBFMT_FP32_8OCT_27BIT => {
+            if hdr.weight_slice_count != 13 || aux.len() < 128 || hdr.scale_fmt != TILE_SCALE_EXP8_16 {
                 return Err(format!(
-                    "invalid subfmt 24 layout (va_slices={}, aux_len={})",
-                    hdr.va_slices,
+                    "invalid subfmt 24 layout (weight_slice_count={}, aux_len={})",
+                    hdr.weight_slice_count,
                     aux.len()
                 ));
             }
@@ -8453,7 +8453,7 @@ pub fn decode_swizzled_tile_rows_f64(
                             let de_lo2 = (cw >> ((g & 1) * 16 + jb * 2)) & 0x3;
                             let de_hi1 = (hi1w >> (g * 8 + jb)) & 1;
                             let de3 = (de_hi1 << 2) | de_lo2;
-                            let raw32 = prelim1_de3_decode_raw(DtypeCode::F32, e_top, sign, mant23, de3)
+                            let raw32 = octave8_delta_exp3_decode_raw(DtypeCode::F32, e_top, sign, mant23, de3)
                                 .ok_or_else(|| "invalid subfmt 24 lane".to_string())?;
                             out[r][base_j + jb] = raw_elem_to_f64(DtypeCode::F32, raw32);
                         }
@@ -8461,11 +8461,11 @@ pub fn decode_swizzled_tile_rows_f64(
                 }
             }
         }
-        TILE_SUBFMT_PRELIM1_FP8_7B => {
-            if hdr.va_slices != 3 || aux.len() < 128 || hdr.scale_fmt != TILE_SCALE_EXP8_16 {
+        TILE_SUBFMT_FP8_8OCT_7BIT => {
+            if hdr.weight_slice_count != 3 || aux.len() < 128 || hdr.scale_fmt != TILE_SCALE_EXP8_16 {
                 return Err(format!(
-                    "invalid subfmt 25 layout (va_slices={}, aux_len={})",
-                    hdr.va_slices,
+                    "invalid subfmt 25 layout (weight_slice_count={}, aux_len={})",
+                    hdr.weight_slice_count,
                     aux.len()
                 ));
             }
@@ -8489,7 +8489,7 @@ pub fn decode_swizzled_tile_rows_f64(
                             let de_lo2 = (cw >> (sub * 16 + jb * 2)) & 0x3;
                             let de_hi1 = (hi1w >> (g * 8 + jb)) & 1;
                             let de3 = (de_hi1 << 2) | de_lo2;
-                            let raw8 = prelim1_de3_decode_raw(DtypeCode::F8E4M3, e_top, sign, mant3, de3)
+                            let raw8 = octave8_delta_exp3_decode_raw(DtypeCode::F8E4M3, e_top, sign, mant3, de3)
                                 .ok_or_else(|| "invalid subfmt 25 lane".to_string())?;
                             out[r][base_j + jb] = raw_elem_to_f64(DtypeCode::F8E4M3, raw8);
                         }
@@ -8502,10 +8502,10 @@ pub fn decode_swizzled_tile_rows_f64(
     Ok(out)
 }
 
-/// Decode every `[16 x 64]` tile in a `PLANE_FLAG_SWIZZLED_EV_OD` plane and accumulate its 16 rows
-/// into `h64_buf` (`is_h64 == true`) or `nat_f64` (`is_h64 == false`), returning `blks_per_row`.
+/// Decode every `[16 x 64]` tile in a `PLANE_FLAG_SWIZZLED_EVEN_ODD` plane and accumulate its 16 rows
+/// into `h64_buf` (`is_h64 == true`) or `nat_f64` (`is_h64 == false`), returning `blocks_per_row`.
 ///
-/// Used by: `crate::codec::cascade_selector::decode_tcas_v3_inner`.
+/// Used by: `crate::codec::cascade_selector::decode_bitlock_v3_inner`.
 /// Calls: `parse_swizzled_tile_plane_header`, `decode_swizzled_tile_rows_f64`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn decode_swizzled_tile_plane_blocks(
@@ -8523,14 +8523,14 @@ pub(crate) fn decode_swizzled_tile_plane_blocks(
 ) -> Result<usize, String> {
     let hdr = parse_swizzled_tile_plane_header(pslice)?;
     let tcount = hdr.tile_count as usize;
-    let bpr = (hdr.blks_per_row as usize).max(1);
+    let bpr = (hdr.blocks_per_row as usize).max(1);
     let indexed = (e.plane_flags & PLANE_FLAG_INDEXED_BLOCKS) != 0 && hdr.idx_offset > 0;
     if indexed && (hdr.idx_offset as usize) + tcount * 4 > pslice.len() {
         return Err("V3 swizzled tile idx_offset out of bounds".to_string());
     }
 
-    if hdr.subfmt == TILE_SUBFMT_BF16_D2P_PM4 {
-        let (m_logical, k_logical) = read_swizzled_plane_logical_dims(pslice, hdr.va_offset)
+    if hdr.subfmt == TILE_SUBFMT_BF16_TWO_PLANE_4BIT {
+        let (m_logical, k_logical) = read_swizzled_plane_logical_dims(pslice, hdr.weight_slice_offset)
             .unwrap_or(((tcount / bpr) * 16, bpr * 64));
         let tiles_m = m_logical.div_ceil(16);
         let row_bytes_out = k_logical.saturating_mul(2);
@@ -8552,7 +8552,7 @@ pub(crate) fn decode_swizzled_tile_plane_blocks(
                     let valid_rows = m_logical.saturating_sub(tile_m * 16).min(16);
                     for col_blk in 0..bpr {
                         let t_idx = tile_m * bpr + col_blk;
-                        let tile_u16 = decode_d2p_pm4_tile_u16(pslice, &hdr, t_idx)?;
+                        let tile_u16 = decode_bf16_two_plane_4bit_tile_u16(pslice, &hdr, t_idx)?;
                         let col_base = col_blk * 64;
                         let valid_k = k_logical.saturating_sub(col_base).min(64);
                         for r in 0..valid_rows {
@@ -8577,7 +8577,7 @@ pub(crate) fn decode_swizzled_tile_plane_blocks(
             };
             let tile_m = tile_id / bpr;
             let col_blk = tile_id % bpr;
-            let tile_u16 = decode_d2p_pm4_tile_u16(pslice, &hdr, t_idx)?;
+            let tile_u16 = decode_bf16_two_plane_4bit_tile_u16(pslice, &hdr, t_idx)?;
             for r in 0..16usize {
                 let g_row = tile_m * 16 + r;
                 if g_row >= m_logical && !_out_bytes.is_empty() {
@@ -8727,7 +8727,7 @@ pub(crate) fn decode_swizzled_tile_plane_blocks(
 /// `6x-8x` `subfmt 13/17` expansion, `0` runtime `g_idx` sorting, `0` runtime `qzeros + 1` unpacking).
 ///
 /// Used by: `crate::packaging::safetensors_io` (`GPTQ`/`AWQ` offline checkpoint quantizer) and integration tests.
-/// Calls: `unpack_int4_qzeros_with_offset`, `pack_va_wmma_iu4_dense_tile`, `pack_f32_affine_16_scales`,
+/// Calls: `unpack_int4_qzeros_with_offset`, `pack_weight_slice_wmma_int4_dense_tile`, `pack_f32_affine_16_scales`,
 /// `try_attach_gpu_exec_meta_to_payload`, `encode_v3_swizzled_wave32_grid`.
 #[allow(clippy::too_many_arguments)]
 pub fn encode_canonical_gptq_awq_matrix_core(
@@ -8743,7 +8743,7 @@ pub fn encode_canonical_gptq_awq_matrix_core(
     scales_k_major: bool,
     disabled_dtypes: DisabledDtypesMask,
     downstream_alpha: f32,
-) -> Result<TcasV3Encoded, String> {
+) -> Result<BitLockV3Encoded, String> {
     let gs = group_size.max(1);
     let row_nib_bytes = k_cols.div_ceil(2);
     if normalized_qweight_u8.len() < m_rows * row_nib_bytes {
@@ -8827,7 +8827,7 @@ pub fn encode_canonical_gptq_awq_matrix_core(
     // Path A: Uniform 64-column groups -> emit uniform `T1` `2:4 Sparse INT4` (`subfmt 1`, `448 B/tile`,
     // `1,531.0 TOPS`, `MC_CALL_FAM_SPARSE`) ONLY when ALL nonzero tiles fit symmetric (`zp == 8`) `2:4`
     // sparsity (`1` single launch, `0` cross-family split / `MC_CALL_ACCUMULATE`); otherwise emit uniform
-    // `subfmt 14` (`TILE_SUBFMT_T2_ASYM_AFFINE_IU4`, `640 B/tile`, `MC_CALL_FAM_DIRECT`) across all nonzero tiles.
+    // `subfmt 14` (`TILE_SUBFMT_ASYM_AFFINE_INT4`, `640 B/tile`, `MC_CALL_FAM_DIRECT`) across all nonzero tiles.
     if uniform_64_groups
         && (disabled_dtypes.allows_sparse_int4() || disabled_dtypes.allows_dense_int4())
     {
@@ -8835,7 +8835,7 @@ pub fn encode_canonical_gptq_awq_matrix_core(
         let mut nonzero_tids: Vec<u32> = Vec::with_capacity(total_tiles);
         let mut sparse_tiles: Vec<(Vec<u8>, Vec<u8>, Vec<u8>)> = Vec::new();
         let mut dense_tiles: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
-        let mut stats = TopsTierV3Stats::default();
+        let mut stats = QuantTierV3Stats::default();
         stats.native_bytes = max_allowed_bytes as u64;
         let mut tier_mask = 0u8;
         let mut path_a_ok = true;
@@ -8884,9 +8884,9 @@ pub fn encode_canonical_gptq_awq_matrix_core(
                 }
             }
             if all_zero {
-                tier_mask |= 1 << (TopsTierV3::T0Zero as u8);
+                tier_mask |= 1 << (QuantTierV3::T0Zero as u8);
                 for _ in 0..16 {
-                    stats.record_block(TopsTierV3::T0Zero, 64, 0, false);
+                    stats.record_block(QuantTierV3::T0Zero, 64, 0, false);
                 }
                 continue;
             }
@@ -8919,8 +8919,8 @@ pub fn encode_canonical_gptq_awq_matrix_core(
                         }
                     }
                     if is_sp {
-                        let (va_sp, aux_sp) = pack_va_swmmac_iu4_2of4_tile(&nibs_32, &sels_16);
-                        sp_opt = Some((va_sp, aux_sp, pack_f32_16_scales(&sc16)));
+                        let (weight_slice_sparse, aux_sp) = pack_weight_slice_swmmac_int4_2of4_tile(&nibs_32, &sels_16);
+                        sp_opt = Some((weight_slice_sparse, aux_sp, pack_f32_16_scales(&sc16)));
                     }
                 }
                 if let Some(sp_tuple) = sp_opt {
@@ -8937,7 +8937,7 @@ pub fn encode_canonical_gptq_awq_matrix_core(
             }
             if disabled_dtypes.allows_dense_int4() {
                 dense_tiles.push((
-                    pack_va_wmma_iu4_dense_tile(&nibs_64),
+                    pack_weight_slice_wmma_int4_dense_tile(&nibs_64),
                     pack_f32_affine_16_scales(&sc16, &zp_eff16),
                 ));
             }
@@ -8949,27 +8949,27 @@ pub fn encode_canonical_gptq_awq_matrix_core(
             let mut planes: Vec<PlaneBuild> = Vec::new();
             if use_uniform_sp1 {
                 let scount = sparse_tiles.len();
-                tier_mask |= 1 << (TopsTierV3::T1Sparse2of4 as u8);
+                tier_mask |= 1 << (QuantTierV3::T1Sparse2of4 as u8);
                 for _ in 0..(scount * 16) {
-                    stats.record_block(TopsTierV3::T1Sparse2of4, 64, 28, false);
+                    stats.record_block(QuantTierV3::T1Sparse2of4, 64, 28, false);
                 }
                 let indexed = scount < total_tiles;
-                let va_offset = 256usize;
-                let va_len = scount * 256;
-                let aux_offset = va_offset + va_len;
+                let weight_slice_offset = 256usize;
+                let weight_slice_len = scount * 256;
+                let aux_offset = weight_slice_offset + weight_slice_len;
                 let aux_len = scount * 128;
                 let scale_offset = aux_offset + aux_len;
                 let scale_len = scount * 64;
                 let idx_offset = if indexed { scale_offset + scale_len } else { 0 };
                 let shdr = SwizzledTilePlaneHeader {
                     magic: V3_TILE_PLANE_MAGIC,
-                    subfmt: TILE_SUBFMT_T1_SWMMAC_IU4_2OF4,
+                    subfmt: TILE_SUBFMT_SPARSE_INT4_2OF4,
                     scale_fmt: TILE_SCALE_F32_16,
-                    va_slices: 1,
+                    weight_slice_count: 1,
                     aux_stride_64: 2,
                     tile_count: scount as u32,
-                    blks_per_row: tiles_k as u32,
-                    va_offset: va_offset as u32,
+                    blocks_per_row: tiles_k as u32,
+                    weight_slice_offset: weight_slice_offset as u32,
                     scale_offset: scale_offset as u32,
                     aux_offset: aux_offset as u32,
                     idx_offset: idx_offset as u32,
@@ -8978,7 +8978,7 @@ pub fn encode_canonical_gptq_awq_matrix_core(
                     scale_offset + scale_len + if indexed { scount * 4 } else { 0 },
                 );
                 pdata.extend_from_slice(bytemuck::bytes_of(&shdr));
-                pdata.resize(va_offset, 0u8);
+                pdata.resize(weight_slice_offset, 0u8);
                 write_swizzled_plane_logical_dims(&mut pdata, m_rows as u32, k_cols as u32);
                 for (va, _, _) in &sparse_tiles {
                     pdata.extend_from_slice(va);
@@ -8995,8 +8995,8 @@ pub fn encode_canonical_gptq_awq_matrix_core(
                     }
                 }
                 planes.push(PlaneBuild {
-                    tier_id: TopsTierV3::T1Sparse2of4 as u8,
-                    plane_flags: PLANE_FLAG_SWIZZLED_EV_OD
+                    tier_id: QuantTierV3::T1Sparse2of4 as u8,
+                    plane_flags: PLANE_FLAG_SWIZZLED_EVEN_ODD
                         | if indexed { PLANE_FLAG_INDEXED_BLOCKS } else { 0 },
                     elem_dtype: DtypeCode::I4 as u8,
                     encoding: ENC_SPARSE_2OF4,
@@ -9005,34 +9005,34 @@ pub fn encode_canonical_gptq_awq_matrix_core(
                 });
             } else if !dense_tiles.is_empty() {
                 let tcount = dense_tiles.len();
-                tier_mask |= 1 << (TopsTierV3::T2H64Slice1OrFp4 as u8);
+                tier_mask |= 1 << (QuantTierV3::T2H64Slice1OrFp4 as u8);
                 for _ in 0..(tcount * 16) {
-                    stats.record_block(TopsTierV3::T2H64Slice1OrFp4, 64, 40, false);
+                    stats.record_block(QuantTierV3::T2H64Slice1OrFp4, 64, 40, false);
                 }
                 let indexed = tcount < total_tiles;
-                let va_offset = 256usize;
-                let va_len = tcount * 512;
-                let scale_offset = va_offset + va_len;
+                let weight_slice_offset = 256usize;
+                let weight_slice_len = tcount * 512;
+                let scale_offset = weight_slice_offset + weight_slice_len;
                 let scale_len = tcount * 128;
                 let idx_offset = if indexed { scale_offset + scale_len } else { 0 };
                 let shdr = SwizzledTilePlaneHeader {
                     magic: V3_TILE_PLANE_MAGIC,
-                    subfmt: TILE_SUBFMT_T2_ASYM_AFFINE_IU4,
+                    subfmt: TILE_SUBFMT_ASYM_AFFINE_INT4,
                     scale_fmt: TILE_SCALE_F32_AFFINE_16,
-                    va_slices: 2,
+                    weight_slice_count: 2,
                     aux_stride_64: 0,
                     tile_count: tcount as u32,
-                    blks_per_row: tiles_k as u32,
-                    va_offset: va_offset as u32,
+                    blocks_per_row: tiles_k as u32,
+                    weight_slice_offset: weight_slice_offset as u32,
                     scale_offset: scale_offset as u32,
-                    aux_offset: (va_offset + va_len) as u32,
+                    aux_offset: (weight_slice_offset + weight_slice_len) as u32,
                     idx_offset: idx_offset as u32,
                 };
                 let mut pdata = Vec::with_capacity(
                     scale_offset + scale_len + if indexed { tcount * 4 } else { 0 },
                 );
                 pdata.extend_from_slice(bytemuck::bytes_of(&shdr));
-                pdata.resize(va_offset, 0u8);
+                pdata.resize(weight_slice_offset, 0u8);
                 write_swizzled_plane_logical_dims(&mut pdata, m_rows as u32, k_cols as u32);
                 for (va, _) in &dense_tiles {
                     pdata.extend_from_slice(va);
@@ -9046,8 +9046,8 @@ pub fn encode_canonical_gptq_awq_matrix_core(
                     }
                 }
                 planes.push(PlaneBuild {
-                    tier_id: TopsTierV3::T2H64Slice1OrFp4 as u8,
-                    plane_flags: PLANE_FLAG_SWIZZLED_EV_OD
+                    tier_id: QuantTierV3::T2H64Slice1OrFp4 as u8,
+                    plane_flags: PLANE_FLAG_SWIZZLED_EVEN_ODD
                         | if indexed { PLANE_FLAG_INDEXED_BLOCKS } else { 0 },
                     elem_dtype: DtypeCode::I4 as u8,
                     encoding: ENC_MULTI_SLICE_INT4,
@@ -9058,9 +9058,9 @@ pub fn encode_canonical_gptq_awq_matrix_core(
             let tag_fmt = if planes.is_empty() {
                 0
             } else if use_uniform_sp1 && sparse_tiles.len() == total_tiles {
-                (TopsTierV3::T1Sparse2of4 as u16) << 4
+                (QuantTierV3::T1Sparse2of4 as u16) << 4
             } else if !use_uniform_sp1 && dense_tiles.len() == total_tiles {
-                (TopsTierV3::T2H64Slice1OrFp4 as u16) << 4
+                (QuantTierV3::T2H64Slice1OrFp4 as u16) << 4
             } else {
                 0x0002
             };
@@ -9076,9 +9076,9 @@ pub fn encode_canonical_gptq_awq_matrix_core(
                 native_dtype: target_dt as u8,
                 transform_kind: TransformKind::None as u8,
                 encoding_variant: EncodingVariant::AsymAffineInt4 as u8,
-                accuracy_mode: AccuracyMode::OutputReferredBH7 as u8,
+                accuracy_mode: AccuracyMode::OutputReferred as u8,
                 residency_hint: ResidencyHint::Auto as u8,
-                flags: DESC_FLAG_EV_OD_SINGLEBUF,
+                flags: DESC_FLAG_EVEN_ODD_SINGLEBUF,
                 tier_mask,
                 basis_flags: BasisFlags::Natural as u8,
                 dispersion_mod_b: 0,
@@ -9087,7 +9087,7 @@ pub fn encode_canonical_gptq_awq_matrix_core(
                 num_experts: 1,
                 disabled_dtypes_mask: disabled_dtypes.0,
                 sign_seed_u64: 0,
-                tensor_scale_s2: 1.0,
+                tensor_scale_secondary: 1.0,
                 post_scale_f32: 1.0,
                 input_scale_f32: 1.0,
                 downstream_alpha_f32: downstream_alpha,
@@ -9114,7 +9114,7 @@ pub fn encode_canonical_gptq_awq_matrix_core(
                 stats.stored_bytes = payload.len() as u64;
                 desc.planes_byte_len = payload.len() as u64;
                 let legacy_stats = stats.to_legacy_stats(false);
-                return Ok(TcasV3Encoded {
+                return Ok(BitLockV3Encoded {
                     desc,
                     payload: payload.clone(),
                     tier_stats: stats,
@@ -9146,14 +9146,14 @@ pub fn encode_canonical_gptq_awq_matrix_core(
             push_raw_elem_le(target_dt, raw, &mut aligned_bytes);
         }
     }
-    let spec = TcasV3EncodeSpec {
+    let spec = BitLockV3EncodeSpec {
         native_dtype: target_dt,
         activation_dtype: target_dt as u8,
         role: crate::codec::descriptor_types::TensorRole::LinearWeight2D,
         m_rows: m_rows.max(1) as u32,
         k_cols: k_cols as u32,
         num_experts: 1,
-        accuracy_mode: AccuracyMode::OutputReferredBH7,
+        accuracy_mode: AccuracyMode::OutputReferred,
         disabled_dtypes,
         bitwise_strict: false,
         transform_kind: None,
@@ -9163,7 +9163,7 @@ pub fn encode_canonical_gptq_awq_matrix_core(
     };
     encode_v3_swizzled_wave32_grid(
         &spec,
-        AccuracyMode::OutputReferredBH7,
+        AccuracyMode::OutputReferred,
         &aligned_bytes,
         &aligned_bytes,
         m_rows,
@@ -9173,7 +9173,7 @@ pub fn encode_canonical_gptq_awq_matrix_core(
 
 /// Pre-swizzle micro-scaled `NVFP4` (`packed_e2m1_u8` `[m_rows, k_cols / 2]` + `ue4m3_scales_u8`
 /// `[m_rows, k_cols / 16]` + optional `weight_global_scale` folded as `1 / weight_global_scale` into
-/// `tensor_scale_s2` and `Lsi4GpuExecMeta.tensor_post_scale`) into canonical `0..K` Matrix-Core tiles
+/// `tensor_scale_secondary` and `Lsi4GpuExecMeta.tensor_post_scale`) into canonical `0..K` Matrix-Core tiles
 /// (`subfmt 1` / `subfmt 8`) with `stored_bytes <= native_bytes`, strictly enforcing `disabled_dtypes.allows_fp4()`
 /// (default `DISABLE_FP4` returns `passthrough_preferred = true` with zero `FP4` planes).
 ///
@@ -9187,7 +9187,7 @@ pub fn encode_canonical_nvfp4_matrix_core(
     k_cols: usize,
     disabled_dtypes: DisabledDtypesMask,
     downstream_alpha: f32,
-) -> Result<TcasV3Encoded, String> {
+) -> Result<BitLockV3Encoded, String> {
     let s2 = match weight_global_scale {
         Some(wgs) if wgs != 0.0 && wgs.is_finite() => 1.0f32 / wgs,
         _ => 1.0f32,
@@ -9202,18 +9202,18 @@ pub fn encode_canonical_nvfp4_matrix_core(
     bundle_ref.extend_from_slice(packed_e2m1_u8);
     bundle_ref.extend_from_slice(ue4m3_scales_u8);
 
-    let spec = TcasV3EncodeSpec {
+    let spec = BitLockV3EncodeSpec {
         native_dtype: DtypeCode::Nvfp4,
         activation_dtype: DtypeCode::BF16 as u8,
         role: crate::codec::descriptor_types::TensorRole::LinearWeight2D,
         m_rows: m_rows.max(1) as u32,
         k_cols: k_cols as u32,
         num_experts: 1,
-        accuracy_mode: AccuracyMode::OutputReferredBH7,
+        accuracy_mode: AccuracyMode::OutputReferred,
         disabled_dtypes,
         bitwise_strict: false,
         transform_kind: None,
-        tensor_scale_s2: s2,
+        tensor_scale_secondary: s2,
         downstream_alpha,
         companion_flags,
         optional_scales_bytes: if disabled_dtypes.allows_fp4() && !ue4m3_scales_u8.is_empty() {
@@ -9227,7 +9227,7 @@ pub fn encode_canonical_nvfp4_matrix_core(
     };
     encode_v3_swizzled_wave32_grid(
         &spec,
-        AccuracyMode::OutputReferredBH7,
+        AccuracyMode::OutputReferred,
         packed_e2m1_u8,
         if disabled_dtypes.allows_fp4() && !ue4m3_scales_u8.is_empty() {
             &bundle_ref
@@ -9256,7 +9256,7 @@ pub fn encode_canonical_fp8_matrix_core(
     k_cols: usize,
     disabled_dtypes: DisabledDtypesMask,
     downstream_alpha: f32,
-) -> Result<TcasV3Encoded, String> {
+) -> Result<BitLockV3Encoded, String> {
     if !matches!(fp8_dtype, DtypeCode::F8E4M3 | DtypeCode::F8E5M2) {
         return Err(format!("expected FP8 dtype, got {:?}", fp8_dtype));
     }
@@ -9280,42 +9280,42 @@ pub fn encode_canonical_fp8_matrix_core(
                 push_raw_elem_le(DtypeCode::BF16, raw, &mut bf16_bytes);
             }
         }
-        let spec = TcasV3EncodeSpec {
+        let spec = BitLockV3EncodeSpec {
             native_dtype: DtypeCode::BF16,
             activation_dtype: DtypeCode::BF16 as u8,
             role: crate::codec::descriptor_types::TensorRole::LinearWeight2D,
             m_rows: m_rows.max(1) as u32,
             k_cols: k_cols as u32,
             num_experts: 1,
-            accuracy_mode: AccuracyMode::OutputReferredBH7,
+            accuracy_mode: AccuracyMode::OutputReferred,
             disabled_dtypes,
             downstream_alpha,
             ..Default::default()
         };
         return encode_v3_swizzled_wave32_grid(
             &spec,
-            AccuracyMode::OutputReferredBH7,
+            AccuracyMode::OutputReferred,
             &bf16_bytes,
             &bf16_bytes,
             m_rows,
             k_cols,
         );
     }
-    let spec = TcasV3EncodeSpec {
+    let spec = BitLockV3EncodeSpec {
         native_dtype: fp8_dtype,
         activation_dtype: DtypeCode::BF16 as u8,
         role: crate::codec::descriptor_types::TensorRole::LinearWeight2D,
         m_rows: m_rows.max(1) as u32,
         k_cols: k_cols as u32,
         num_experts: 1,
-        accuracy_mode: AccuracyMode::OutputReferredBH7,
+        accuracy_mode: AccuracyMode::OutputReferred,
         disabled_dtypes,
         downstream_alpha,
         ..Default::default()
     };
     encode_v3_swizzled_wave32_grid(
         &spec,
-        AccuracyMode::OutputReferredBH7,
+        AccuracyMode::OutputReferred,
         fp8_bytes,
         fp8_bytes,
         m_rows,
@@ -9336,7 +9336,7 @@ pub fn encode_canonical_int8_matrix_core(
     k_cols: usize,
     disabled_dtypes: DisabledDtypesMask,
     downstream_alpha: f32,
-) -> Result<TcasV3Encoded, String> {
+) -> Result<BitLockV3Encoded, String> {
     if int8_bytes.len() < m_rows * k_cols {
         return Err("int8_bytes length smaller than m_rows * k_cols".to_string());
     }
@@ -9346,14 +9346,14 @@ pub fn encode_canonical_int8_matrix_core(
     if let Some(ref sb) = sc_bytes_opt {
         bundle_ref.extend_from_slice(sb);
     }
-    let spec = TcasV3EncodeSpec {
+    let spec = BitLockV3EncodeSpec {
         native_dtype: DtypeCode::I8,
         activation_dtype: DtypeCode::I8 as u8,
         role: crate::codec::descriptor_types::TensorRole::LinearWeight2D,
         m_rows: m_rows.max(1) as u32,
         k_cols: k_cols as u32,
         num_experts: 1,
-        accuracy_mode: AccuracyMode::OutputReferredBH7,
+        accuracy_mode: AccuracyMode::OutputReferred,
         disabled_dtypes,
         downstream_alpha,
         companion_flags: if sc_bytes_opt.is_some() {
@@ -9367,7 +9367,7 @@ pub fn encode_canonical_int8_matrix_core(
     };
     encode_v3_swizzled_wave32_grid(
         &spec,
-        AccuracyMode::OutputReferredBH7,
+        AccuracyMode::OutputReferred,
         &int8_bytes[..m_rows * k_cols],
         &bundle_ref,
         m_rows,
@@ -9378,7 +9378,7 @@ pub fn encode_canonical_int8_matrix_core(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::codec::cascade_selector::decode_tcas_v3;
+    use crate::codec::cascade_selector::decode_bitlock_v3;
     use crate::codec::descriptor_types::TensorRole;
     use std::time::{Duration, Instant};
 
@@ -9390,7 +9390,7 @@ mod tests {
         let total_tiles = (m_rows / 16) * (k_cols / 64);
         assert_eq!(total_tiles, 4096);
 
-        let spec = TcasV3EncodeSpec {
+        let spec = BitLockV3EncodeSpec {
             native_dtype: DtypeCode::F16,
             activation_dtype: DtypeCode::F16 as u8,
             role: TensorRole::LinearWeight2D,
@@ -9450,7 +9450,7 @@ mod tests {
         );
 
         let mut decoded = Vec::new();
-        decode_tcas_v3(&enc.desc, &enc.payload, &mut decoded)
+        decode_bitlock_v3(&enc.desc, &enc.payload, &mut decoded)
             .expect("batch demotion decode failed");
         assert_eq!(decoded, demote_raw);
 
@@ -9495,13 +9495,13 @@ mod tests {
         assert!(pt_enc.passthrough_preferred);
 
         let mut pt_decoded = Vec::new();
-        decode_tcas_v3(&pt_enc.desc, &pt_enc.payload, &mut pt_decoded)
+        decode_bitlock_v3(&pt_enc.desc, &pt_enc.payload, &mut pt_decoded)
             .expect("passthrough decode failed");
         assert_eq!(pt_decoded, passthrough_raw);
     }
 
     #[test]
-    fn test_tops_first_cascade_priority_order_all_tiers() {
+    fn test_throughput_first_cascade_priority_order_all_tiers() {
         use crate::codec::descriptor_types::{
             parse_v3_payload_directory, LSI4_EXEC_META_FLAG_HAS_FLAT_OUTLIERS,
         };
@@ -9521,7 +9521,7 @@ mod tests {
             }
         }
         let nvfp4_enc = encode_v3_swizzled_wave32_grid(
-            &TcasV3EncodeSpec {
+            &BitLockV3EncodeSpec {
                 native_dtype: DtypeCode::Nvfp4,
                 activation_dtype: DtypeCode::BF16 as u8,
                 role: TensorRole::LinearWeight2D,
@@ -9544,26 +9544,26 @@ mod tests {
             nvfp4_raw.len()
         );
         assert_eq!(
-            nvfp4_enc.tier_stats.tier_elements[TopsTierV3::T0Zero as usize],
+            nvfp4_enc.tier_stats.tier_elements[QuantTierV3::T0Zero as usize],
             4 * 1024
         );
         assert_eq!(
-            nvfp4_enc.tier_stats.tier_elements[TopsTierV3::T2H64Slice1OrFp4 as usize],
+            nvfp4_enc.tier_stats.tier_elements[QuantTierV3::T2H64Slice1OrFp4 as usize],
             12 * 1024
         );
         let (_, nv_ents) = parse_v3_payload_directory(&nvfp4_enc.payload).unwrap();
         let nv_subfmts: Vec<u8> = nv_ents
             .iter()
-            .filter(|e| (e.plane_flags & PLANE_FLAG_SWIZZLED_EV_OD) != 0)
+            .filter(|e| (e.plane_flags & PLANE_FLAG_SWIZZLED_EVEN_ODD) != 0)
             .map(|e| {
                 parse_swizzled_tile_plane_header(v3_plane_slice(&nvfp4_enc.payload, e).unwrap())
                     .unwrap()
                     .subfmt
             })
             .collect();
-        assert_eq!(nv_subfmts, vec![TILE_SUBFMT_T2_NVFP4_WMMA_IU8]);
+        assert_eq!(nv_subfmts, vec![TILE_SUBFMT_NVFP4_E2M1_INT8]);
         let mut nv_dec = Vec::new();
-        decode_tcas_v3(&nvfp4_enc.desc, &nvfp4_enc.payload, &mut nv_dec)
+        decode_bitlock_v3(&nvfp4_enc.desc, &nvfp4_enc.payload, &mut nv_dec)
             .expect("NVFP4 decode failed");
         assert_eq!(nv_dec, nvfp4_raw);
 
@@ -9574,7 +9574,7 @@ mod tests {
         //    tiles 6..63 -> subfmt 21 (`1,552 B`, `25 <= 32` outliers across 10 octaves).
         let m_rows = 128usize;
         let k_cols = 512usize;
-        let blks_per_row = k_cols / 64;
+        let blocks_per_row = k_cols / 64;
         let mut bf16_raw = vec![0u8; m_rows * k_cols * 2];
         let set_bf16 = |buf: &mut [u8], r: usize, c: usize, bits: u16| {
             let off = (r * k_cols + c) * 2;
@@ -9588,7 +9588,7 @@ mod tests {
             for c in 0..k_cols {
                 let cb = c / 64;
                 let j = c % 64;
-                let tile_id = tm * blks_per_row + cb;
+                let tile_id = tm * blocks_per_row + cb;
                 let bits = match tile_id {
                     0 => 0x0000u16,
                     1 => match j & 3 {
@@ -9642,7 +9642,7 @@ mod tests {
         }
 
         let enc = encode_v3_swizzled_wave32_grid(
-            &TcasV3EncodeSpec {
+            &BitLockV3EncodeSpec {
                 native_dtype: DtypeCode::BF16,
                 activation_dtype: DtypeCode::BF16 as u8,
                 role: TensorRole::LinearWeight2D,
@@ -9667,27 +9667,27 @@ mod tests {
             bf16_raw.len()
         );
         assert_eq!(
-            enc.tier_stats.tier_elements[TopsTierV3::T0Zero as usize],
+            enc.tier_stats.tier_elements[QuantTierV3::T0Zero as usize],
             1024,
             "tile 0 must select T0Zero"
         );
         assert_eq!(
-            enc.tier_stats.tier_elements[TopsTierV3::T1Sparse2of4 as usize],
+            enc.tier_stats.tier_elements[QuantTierV3::T1Sparse2of4 as usize],
             1024,
             "tile 1 must select T1Sparse2of4"
         );
         assert_eq!(
-            enc.tier_stats.tier_elements[TopsTierV3::T2H64Slice1OrFp4 as usize],
+            enc.tier_stats.tier_elements[QuantTierV3::T2H64Slice1OrFp4 as usize],
             1024,
             "tile 2 must select natural INT4"
         );
         assert_eq!(
-            enc.tier_stats.tier_elements[TopsTierV3::T4H64DualInt4Or8Bit as usize],
+            enc.tier_stats.tier_elements[QuantTierV3::T4H64DualInt4Or8Bit as usize],
             1024,
             "tile 3 must select natural INT8"
         );
         assert_eq!(
-            enc.tier_stats.tier_elements[TopsTierV3::T5Bf16OrFp16 as usize],
+            enc.tier_stats.tier_elements[QuantTierV3::T5Bf16OrFp16 as usize],
             60 * 1024,
             "tiles 4..63 must select BF16 dyadic tier T5"
         );
@@ -9695,7 +9695,7 @@ mod tests {
         let (_, ents) = parse_v3_payload_directory(&enc.payload).unwrap();
         let subfmts: Vec<u8> = ents
             .iter()
-            .filter(|e| (e.plane_flags & PLANE_FLAG_SWIZZLED_EV_OD) != 0)
+            .filter(|e| (e.plane_flags & PLANE_FLAG_SWIZZLED_EVEN_ODD) != 0)
             .map(|e| {
                 parse_swizzled_tile_plane_header(v3_plane_slice(&enc.payload, e).unwrap())
                     .unwrap()
@@ -9703,11 +9703,11 @@ mod tests {
             })
             .collect();
         for expected in [
-            TILE_SUBFMT_T1_SWMMAC_IU4_2OF4,
-            TILE_SUBFMT_T2_WMMA_IU4_DENSE,
-            TILE_SUBFMT_T4_WMMA_IU8_DENSE,
-            TILE_SUBFMT_PRELIM1_BF16_11B,
-            TILE_SUBFMT_T5_MEMSAVER_SM8_SH4,
+            TILE_SUBFMT_SPARSE_INT4_2OF4,
+            TILE_SUBFMT_DENSE_INT4_WMMA,
+            TILE_SUBFMT_DENSE_INT8,
+            TILE_SUBFMT_BF16_8OCT_11BIT,
+            TILE_SUBFMT_BF16_SIGN_MANT8_SHIFT4,
         ] {
             assert!(
                 subfmts.contains(&expected),
@@ -9725,7 +9725,7 @@ mod tests {
         );
 
         let mut decoded = Vec::new();
-        decode_tcas_v3(&enc.desc, &enc.payload, &mut decoded).expect("cascade decode failed");
+        decode_bitlock_v3(&enc.desc, &enc.payload, &mut decoded).expect("cascade decode failed");
         assert_eq!(
             decoded, bf16_raw,
             "cascade priority roundtrip not 100% bit-exact"
@@ -9742,11 +9742,11 @@ mod tests {
 
         // `[256 x 512]` (`128` tiles >= 64) FP16 LinearWeight2D mixing:
         // - `subfmt 23` tiles (`<= 26` outliers/tile, including FP16 subnormals and `-0.0`),
-        // - `subfmt 19` (`subfmt 16, va_slices = 7`) tiles (`28` out-of-8-octave elements fitting in 12 octaves
+        // - `subfmt 19` (`subfmt 16, weight_slice_count = 7`) tiles (`28` out-of-8-octave elements fitting in 12 octaves
         //   + subnormal-only rows `e_top <= 12` + `-0.0` + normal outliers within <= 15 elements).
         let m_rows = 256usize;
         let k_cols = 512usize;
-        let blks_per_row = k_cols / 64;
+        let blocks_per_row = k_cols / 64;
         let mut fp16_raw = Vec::with_capacity(m_rows * k_cols * 2);
 
         for r in 0..m_rows {
@@ -9755,7 +9755,7 @@ mod tests {
             for c in 0..k_cols {
                 let cb = c / 64;
                 let j = c % 64;
-                let tile_id = tm * blks_per_row + cb;
+                let tile_id = tm * blocks_per_row + cb;
                 let bits: u16 = if tile_id % 4 != 3 {
                     // 8-octave normal window (`exp = 8..=15`) + sparse outliers & `-0.0` (`<= 14/tile`).
                     if row_m == 0 && j < 2 {
@@ -9800,7 +9800,7 @@ mod tests {
         }
 
         let enc = encode_v3_swizzled_wave32_grid(
-            &TcasV3EncodeSpec {
+            &BitLockV3EncodeSpec {
                 native_dtype: DtypeCode::F16,
                 activation_dtype: DtypeCode::F16 as u8,
                 role: TensorRole::LinearWeight2D,
@@ -9827,17 +9827,17 @@ mod tests {
         let (_, ents) = parse_v3_payload_directory(&enc.payload).unwrap();
         let headers: Vec<(u8, u8)> = ents
             .iter()
-            .filter(|e| (e.plane_flags & PLANE_FLAG_SWIZZLED_EV_OD) != 0)
+            .filter(|e| (e.plane_flags & PLANE_FLAG_SWIZZLED_EVEN_ODD) != 0)
             .map(|e| {
                 let h = parse_swizzled_tile_plane_header(v3_plane_slice(&enc.payload, e).unwrap())
                     .unwrap();
-                (h.subfmt, h.va_slices)
+                (h.subfmt, h.weight_slice_count)
             })
             .collect();
         assert!(
-            headers.contains(&(TILE_SUBFMT_PRELIM1_FP16_14B, 7))
-                && headers.contains(&(TILE_SUBFMT_T5_DYADIC_EXPDELTA_IU8, 7)),
-            "expected mixed subfmt 23 + subfmt 19 (16, va_slices=7), got {:?}",
+            headers.contains(&(TILE_SUBFMT_FP16_8OCT_14BIT, 7))
+                && headers.contains(&(TILE_SUBFMT_DYADIC_EXPDELTA_INT8, 7)),
+            "expected mixed subfmt 23 + subfmt 19 (16, weight_slice_count=7), got {:?}",
             headers
         );
         let (_, meta_hdr, _) = parse_gpu_exec_meta_from_payload(&enc.payload)
@@ -9849,7 +9849,7 @@ mod tests {
         );
 
         let mut decoded = Vec::new();
-        decode_tcas_v3(&enc.desc, &enc.payload, &mut decoded).expect("mixed FP16 decode failed");
+        decode_bitlock_v3(&enc.desc, &enc.payload, &mut decoded).expect("mixed FP16 decode failed");
         assert_eq!(
             decoded, fp16_raw,
             "mixed FP16 subfmt 23+19 roundtrip not 100% bit-exact"
@@ -9866,11 +9866,11 @@ mod tests {
 
         // `[128 x 1024]` (`128` tiles >= 64) FP32 LinearWeight2D mixing:
         // - `subfmt 24` tiles (`<= 28` flat outlier words, covering 1-word and 2-word FP32 outliers + `-0.0`),
-        // - `subfmt 16` (`va_slices = 14`) tiles (`> 28` out-of-8-octave elements fitting in 15 octaves +
+        // - `subfmt 16` (`weight_slice_count = 14`) tiles (`> 28` out-of-8-octave elements fitting in 15 octaves +
         //   1-word/2-word outliers + `-0.0`).
         let m_rows = 128usize;
         let k_cols = 1024usize;
-        let blks_per_row = k_cols / 64;
+        let blocks_per_row = k_cols / 64;
         let mut fp32_raw = Vec::with_capacity(m_rows * k_cols * 4);
 
         for r in 0..m_rows {
@@ -9879,7 +9879,7 @@ mod tests {
             for c in 0..k_cols {
                 let cb = c / 64;
                 let j = c % 64;
-                let tile_id = tm * blks_per_row + cb;
+                let tile_id = tm * blocks_per_row + cb;
                 let bits: u32 = if tile_id % 4 != 3 {
                     if row_m == 0 && j < 2 {
                         0x8000_0000u32
@@ -9896,7 +9896,7 @@ mod tests {
                     }
                 } else {
                     // Exceeds `subfmt 24` outlier cap in 8 octaves via `36` elements in octaves `-8..-14`
-                    // from `e_top = 127` (fits inside `15`-octave `subfmt 16` `va_slices=14`), plus `-0.0`
+                    // from `e_top = 127` (fits inside `15`-octave `subfmt 16` `weight_slice_count=14`), plus `-0.0`
                     // and both 1-word / 2-word outliers.
                     let flat_in_tile = row_m * 64 + j;
                     if row_m == 0 && j < 2 {
@@ -9918,7 +9918,7 @@ mod tests {
         }
 
         let enc = encode_v3_swizzled_wave32_grid(
-            &TcasV3EncodeSpec {
+            &BitLockV3EncodeSpec {
                 native_dtype: DtypeCode::F32,
                 activation_dtype: DtypeCode::F32 as u8,
                 role: TensorRole::LinearWeight2D,
@@ -9945,17 +9945,17 @@ mod tests {
         let (_, ents) = parse_v3_payload_directory(&enc.payload).unwrap();
         let headers: Vec<(u8, u8)> = ents
             .iter()
-            .filter(|e| (e.plane_flags & PLANE_FLAG_SWIZZLED_EV_OD) != 0)
+            .filter(|e| (e.plane_flags & PLANE_FLAG_SWIZZLED_EVEN_ODD) != 0)
             .map(|e| {
                 let h = parse_swizzled_tile_plane_header(v3_plane_slice(&enc.payload, e).unwrap())
                     .unwrap();
-                (h.subfmt, h.va_slices)
+                (h.subfmt, h.weight_slice_count)
             })
             .collect();
         assert!(
-            headers.contains(&(TILE_SUBFMT_PRELIM1_FP32_27B, 13))
-                && headers.contains(&(TILE_SUBFMT_T5_DYADIC_EXPDELTA_IU8, 14)),
-            "expected mixed subfmt 24 + subfmt 16 (va_slices=14), got {:?}",
+            headers.contains(&(TILE_SUBFMT_FP32_8OCT_27BIT, 13))
+                && headers.contains(&(TILE_SUBFMT_DYADIC_EXPDELTA_INT8, 14)),
+            "expected mixed subfmt 24 + subfmt 16 (weight_slice_count=14), got {:?}",
             headers
         );
         let (_, meta_hdr, _) = parse_gpu_exec_meta_from_payload(&enc.payload)
@@ -9967,7 +9967,7 @@ mod tests {
         );
 
         let mut decoded = Vec::new();
-        decode_tcas_v3(&enc.desc, &enc.payload, &mut decoded).expect("mixed FP32 decode failed");
+        decode_bitlock_v3(&enc.desc, &enc.payload, &mut decoded).expect("mixed FP32 decode failed");
         assert_eq!(
             decoded, fp32_raw,
             "mixed FP32 subfmt 24+16 roundtrip not 100% bit-exact"
@@ -9987,7 +9987,7 @@ mod tests {
         // subnormal `0x05`) -> encodes cleanly in `subfmt 25` (`912 B` base < `1,024 B`) bit-exactly.
         let m_rows = 128usize;
         let k_cols = 1024usize;
-        let blks_per_row = k_cols / 64;
+        let blocks_per_row = k_cols / 64;
         let mut fp8_fit_raw = Vec::with_capacity(m_rows * k_cols);
 
         for r in 0..m_rows {
@@ -9996,7 +9996,7 @@ mod tests {
             for c in 0..k_cols {
                 let cb = c / 64;
                 let j = c % 64;
-                let tile_id = tm * blks_per_row + cb;
+                let tile_id = tm * blocks_per_row + cb;
                 let byte: u8 = if tile_id < 4 && row_m == 0 && j < 24 {
                     // First 4 tiles hit the exact 24-outlier cap (`2` `-0.0` + `22` small-exponent outliers).
                     if j < 2 {
@@ -10017,7 +10017,7 @@ mod tests {
             }
         }
 
-        let spec = TcasV3EncodeSpec {
+        let spec = BitLockV3EncodeSpec {
             native_dtype: DtypeCode::F8E4M3,
             activation_dtype: DtypeCode::BF16 as u8,
             role: TensorRole::LinearWeight2D,
@@ -10046,14 +10046,14 @@ mod tests {
         let (_, ents) = parse_v3_payload_directory(&enc_fit.payload).unwrap();
         let subfmts: Vec<u8> = ents
             .iter()
-            .filter(|e| (e.plane_flags & PLANE_FLAG_SWIZZLED_EV_OD) != 0)
+            .filter(|e| (e.plane_flags & PLANE_FLAG_SWIZZLED_EVEN_ODD) != 0)
             .map(|e| {
                 parse_swizzled_tile_plane_header(v3_plane_slice(&enc_fit.payload, e).unwrap())
                     .unwrap()
                     .subfmt
             })
             .collect();
-        assert_eq!(subfmts, vec![TILE_SUBFMT_PRELIM1_FP8_7B]);
+        assert_eq!(subfmts, vec![TILE_SUBFMT_FP8_8OCT_7BIT]);
         let (_, meta_hdr, _) = parse_gpu_exec_meta_from_payload(&enc_fit.payload)
             .unwrap()
             .expect("missing GPU exec metadata");
@@ -10062,7 +10062,7 @@ mod tests {
             0
         );
         let mut dec_fit = Vec::new();
-        decode_tcas_v3(&enc_fit.desc, &enc_fit.payload, &mut dec_fit)
+        decode_bitlock_v3(&enc_fit.desc, &enc_fit.payload, &mut dec_fit)
             .expect("FP8 subfmt 25 decode failed");
         assert_eq!(dec_fit, fp8_fit_raw, "FP8 subfmt 25 roundtrip not bit-exact");
 
@@ -10086,7 +10086,7 @@ mod tests {
         );
         assert_eq!(enc_heavy.tier_stats.stored_bytes, fp8_heavy_raw.len() as u64);
         let mut dec_heavy = Vec::new();
-        decode_tcas_v3(&enc_heavy.desc, &enc_heavy.payload, &mut dec_heavy)
+        decode_bitlock_v3(&enc_heavy.desc, &enc_heavy.payload, &mut dec_heavy)
             .expect("FP8 passthrough decode failed");
         assert_eq!(dec_heavy, fp8_heavy_raw);
     }
@@ -10147,19 +10147,19 @@ mod tests {
                 raw_sub4[idx * 2..idx * 2 + 2].copy_from_slice(&bits.to_le_bytes());
             }
         }
-        let spec_sub4 = TcasV3EncodeSpec {
+        let spec_sub4 = BitLockV3EncodeSpec {
             native_dtype: DtypeCode::BF16,
             activation_dtype: DtypeCode::BF16 as u8,
             role: TensorRole::LinearWeight2D,
             m_rows: 16,
             k_cols: 64,
-            accuracy_mode: AccuracyMode::OutputReferredBH7,
+            accuracy_mode: AccuracyMode::OutputReferred,
             bitwise_strict: false,
             ..Default::default()
         };
         let enc_sub4 = encode_v3_swizzled_wave32_grid(
             &spec_sub4,
-            AccuracyMode::OutputReferredBH7,
+            AccuracyMode::OutputReferred,
             &raw_sub4,
             &raw_sub4,
             16,
@@ -10173,16 +10173,16 @@ mod tests {
                 &enc_sub4.payload,
                 ents4
                     .iter()
-                    .find(|e| (e.plane_flags & PLANE_FLAG_SWIZZLED_EV_OD) != 0)
+                    .find(|e| (e.plane_flags & PLANE_FLAG_SWIZZLED_EVEN_ODD) != 0)
                     .unwrap(),
             )
             .unwrap(),
         )
         .unwrap();
-        assert_eq!(sh4.subfmt, TILE_SUBFMT_T3_SPARSE_FINE_IU4);
+        assert_eq!(sh4.subfmt, TILE_SUBFMT_SPARSE_FINE_INT4);
         assert_eq!(sh4.scale_fmt, TILE_SCALE_BF16_PAIR_16);
         let mut dec_sub4 = Vec::new();
-        decode_tcas_v3(&enc_sub4.desc, &enc_sub4.payload, &mut dec_sub4).unwrap();
+        decode_bitlock_v3(&enc_sub4.desc, &enc_sub4.payload, &mut dec_sub4).unwrap();
         assert_eq!(dec_sub4, raw_sub4);
 
         // 2. Peeled `subfmt 9` (`1,424 B` `EXP8_16`, `INT8 + 2:4 Sparse signed INT4`) on `[128 x 512]`
@@ -10220,22 +10220,22 @@ mod tests {
             }
         }
         for (expected_subfmt, raw_buf) in [
-            (TILE_SUBFMT_T5_HYBRID_12B_IU8_SP4, &raw_sub9),
-            (TILE_SUBFMT_T5_HYBRID_12B_IU8_DN4, &raw_sub10),
+            (TILE_SUBFMT_HYBRID_12B_INT8_SPARSE4, &raw_sub9),
+            (TILE_SUBFMT_HYBRID_12B_INT8_DENSE4, &raw_sub10),
         ] {
-            let spec_lg = TcasV3EncodeSpec {
+            let spec_lg = BitLockV3EncodeSpec {
                 native_dtype: DtypeCode::F16,
                 activation_dtype: DtypeCode::F16 as u8,
                 role: TensorRole::LinearWeight2D,
                 m_rows: m_lg as u32,
                 k_cols: k_lg as u32,
-                accuracy_mode: AccuracyMode::OutputReferredBH7,
+                accuracy_mode: AccuracyMode::OutputReferred,
                 bitwise_strict: false,
                 ..Default::default()
             };
             let enc_lg = encode_v3_swizzled_wave32_grid(
                 &spec_lg,
-                AccuracyMode::OutputReferredBH7,
+                AccuracyMode::OutputReferred,
                 raw_buf,
                 raw_buf,
                 m_lg,
@@ -10249,7 +10249,7 @@ mod tests {
                     &enc_lg.payload,
                     ents_lg
                         .iter()
-                        .find(|e| (e.plane_flags & PLANE_FLAG_SWIZZLED_EV_OD) != 0)
+                        .find(|e| (e.plane_flags & PLANE_FLAG_SWIZZLED_EVEN_ODD) != 0)
                         .unwrap(),
                 )
                 .unwrap(),
@@ -10257,7 +10257,7 @@ mod tests {
             .unwrap();
             assert_eq!(sh_lg.subfmt, expected_subfmt);
             let mut dec_lg = Vec::new();
-            decode_tcas_v3(&enc_lg.desc, &enc_lg.payload, &mut dec_lg).unwrap();
+            decode_bitlock_v3(&enc_lg.desc, &enc_lg.payload, &mut dec_lg).unwrap();
             assert_eq!(&dec_lg, raw_buf);
         }
 
@@ -10279,19 +10279,19 @@ mod tests {
                 raw_bf16_sub9[idx * 2..idx * 2 + 2].copy_from_slice(&bf_bits.to_le_bytes());
             }
         }
-        let spec_bf16_s9 = TcasV3EncodeSpec {
+        let spec_bf16_s9 = BitLockV3EncodeSpec {
             native_dtype: DtypeCode::BF16,
             activation_dtype: DtypeCode::BF16 as u8,
             role: TensorRole::LinearWeight2D,
             m_rows: m_lg as u32,
             k_cols: k_lg as u32,
-            accuracy_mode: AccuracyMode::OutputReferredBH7,
+            accuracy_mode: AccuracyMode::OutputReferred,
             bitwise_strict: false,
             ..Default::default()
         };
         let enc_bf16_s9 = encode_v3_swizzled_wave32_grid(
             &spec_bf16_s9,
-            AccuracyMode::OutputReferredBH7,
+            AccuracyMode::OutputReferred,
             &raw_bf16_sub9,
             &raw_bf16_sub9,
             m_lg,
@@ -10307,15 +10307,15 @@ mod tests {
                 &enc_bf16_s9.payload,
                 ents_b9
                     .iter()
-                    .find(|e| (e.plane_flags & PLANE_FLAG_SWIZZLED_EV_OD) != 0)
+                    .find(|e| (e.plane_flags & PLANE_FLAG_SWIZZLED_EVEN_ODD) != 0)
                     .unwrap(),
             )
             .unwrap(),
         )
         .unwrap();
-        assert_eq!(sh_b9.subfmt, TILE_SUBFMT_T5_HYBRID_12B_IU8_SP4);
+        assert_eq!(sh_b9.subfmt, TILE_SUBFMT_HYBRID_12B_INT8_SPARSE4);
         let mut dec_bf16_s9 = Vec::new();
-        decode_tcas_v3(&enc_bf16_s9.desc, &enc_bf16_s9.payload, &mut dec_bf16_s9).unwrap();
+        decode_bitlock_v3(&enc_bf16_s9.desc, &enc_bf16_s9.payload, &mut dec_bf16_s9).unwrap();
         assert_eq!(dec_bf16_s9, raw_bf16_sub9);
 
         // 3. Zero-CSR fast `BF16`: `> 8`-octave `BF16` matrix (`[64 x 256]`, `16` tiles) on `!bitwise_strict`
@@ -10331,19 +10331,19 @@ mod tests {
                 raw_bf16_wide[idx * 2..idx * 2 + 2].copy_from_slice(&bits.to_le_bytes());
             }
         }
-        let spec_bf16_wide = TcasV3EncodeSpec {
+        let spec_bf16_wide = BitLockV3EncodeSpec {
             native_dtype: DtypeCode::BF16,
             activation_dtype: DtypeCode::BF16 as u8,
             role: TensorRole::LinearWeight2D,
             m_rows: m_w as u32,
             k_cols: k_w as u32,
-            accuracy_mode: AccuracyMode::OutputReferredBH7,
+            accuracy_mode: AccuracyMode::OutputReferred,
             bitwise_strict: false,
             ..Default::default()
         };
         let enc_bf16_wide = encode_v3_swizzled_wave32_grid(
             &spec_bf16_wide,
-            AccuracyMode::OutputReferredBH7,
+            AccuracyMode::OutputReferred,
             &raw_bf16_wide,
             &raw_bf16_wide,
             m_w,
@@ -10363,7 +10363,7 @@ mod tests {
             .iter()
             .all(|e| (e.plane_flags & PLANE_FLAG_CSR_PATCH) == 0));
         let mut dec_bf16_wide = Vec::new();
-        decode_tcas_v3(&enc_bf16_wide.desc, &enc_bf16_wide.payload, &mut dec_bf16_wide).unwrap();
+        decode_bitlock_v3(&enc_bf16_wide.desc, &enc_bf16_wide.payload, &mut dec_bf16_wide).unwrap();
         assert_eq!(dec_bf16_wide, raw_bf16_wide);
 
         // 4. Adaptive `FP8` `subfmt 25` `HAS_FLAT_OUTLIERS <= 32` on `!bitwise_strict` (`30` outliers > `24`).
@@ -10385,19 +10385,19 @@ mod tests {
                 fp8_30_raw.push(b);
             }
         }
-        let spec_fp8_fast = TcasV3EncodeSpec {
+        let spec_fp8_fast = BitLockV3EncodeSpec {
             native_dtype: DtypeCode::F8E4M3,
             activation_dtype: DtypeCode::BF16 as u8,
             role: TensorRole::LinearWeight2D,
             m_rows: m_lg as u32,
             k_cols: 1024,
-            accuracy_mode: AccuracyMode::OutputReferredBH7,
+            accuracy_mode: AccuracyMode::OutputReferred,
             bitwise_strict: false,
             ..Default::default()
         };
         let enc_fp8_30 = encode_v3_swizzled_wave32_grid(
             &spec_fp8_fast,
-            AccuracyMode::OutputReferredBH7,
+            AccuracyMode::OutputReferred,
             &fp8_30_raw,
             &fp8_30_raw,
             m_lg,
@@ -10406,7 +10406,7 @@ mod tests {
         .unwrap();
         assert!(!enc_fp8_30.passthrough_preferred && enc_fp8_30.payload.len() < fp8_30_raw.len());
         let mut dec_fp8_30 = Vec::new();
-        decode_tcas_v3(&enc_fp8_30.desc, &enc_fp8_30.payload, &mut dec_fp8_30).unwrap();
+        decode_bitlock_v3(&enc_fp8_30.desc, &enc_fp8_30.payload, &mut dec_fp8_30).unwrap();
         assert_eq!(dec_fp8_30, fp8_30_raw);
 
         // 5. Exact `H_64` transformed-domain row-`0` screening (`0` false rejections):
@@ -10449,15 +10449,15 @@ mod tests {
             7,
         )
         .unwrap();
-        assert!(t_131.h64 && t_131.subfmt == TILE_SUBFMT_T2_SWMMAC_EVOD_DENSE);
+        assert!(t_131.h64 && t_131.subfmt == TILE_SUBFMT_SWMMAC_INT4_EVEN_ODD_DENSE);
 
-        let spec_f64_b64_h64 = TcasV3EncodeSpec {
+        let spec_f64_b64_h64 = BitLockV3EncodeSpec {
             native_dtype: DtypeCode::F64,
             activation_dtype: DtypeCode::F32 as u8,
             role: TensorRole::GenericNd,
             m_rows: 4,
             k_cols: 64,
-            accuracy_mode: AccuracyMode::OutputReferredBH7,
+            accuracy_mode: AccuracyMode::OutputReferred,
             bitwise_strict: false,
             transform_kind: Some(TransformKind::Wht64Dyadic),
             sign_seed_u64: 0,
@@ -10466,7 +10466,7 @@ mod tests {
         let slice_9x131_4r = &raw_f64_9x2p131[..4 * 64 * 8];
         let enc_131_blk = crate::codec::cascade_selector::encode_v3_h64_grid(
             &spec_f64_b64_h64,
-            AccuracyMode::OutputReferredBH7,
+            AccuracyMode::OutputReferred,
             slice_9x131_4r,
             slice_9x131_4r,
             4,
@@ -10478,16 +10478,16 @@ mod tests {
         let (_, ents_131_blk) = parse_v3_payload_directory(&enc_131_blk.payload).unwrap();
         assert!(ents_131_blk.iter().any(|e| (e.plane_flags & PLANE_FLAG_H64) != 0));
         let mut dec_131_blk = Vec::new();
-        decode_tcas_v3(&enc_131_blk.desc, &enc_131_blk.payload, &mut dec_131_blk).unwrap();
+        decode_bitlock_v3(&enc_131_blk.desc, &enc_131_blk.payload, &mut dec_131_blk).unwrap();
         assert_eq!(dec_131_blk, slice_9x131_4r);
 
-        let spec_f64_h64 = TcasV3EncodeSpec {
+        let spec_f64_h64 = BitLockV3EncodeSpec {
             native_dtype: DtypeCode::F64,
             activation_dtype: DtypeCode::F32 as u8,
             role: TensorRole::LinearWeight2D,
             m_rows: 16,
             k_cols: 64,
-            accuracy_mode: AccuracyMode::OutputReferredBH7,
+            accuracy_mode: AccuracyMode::OutputReferred,
             bitwise_strict: false,
             transform_kind: Some(TransformKind::Wht64Dyadic),
             sign_seed_u64: 0,
@@ -10495,7 +10495,7 @@ mod tests {
         };
         let enc_2p131_swiz = encode_v3_swizzled_wave32_grid(
             &spec_f64_h64,
-            AccuracyMode::OutputReferredBH7,
+            AccuracyMode::OutputReferred,
             &raw_f64_2p131,
             &raw_f64_2p131,
             16,
@@ -10504,7 +10504,7 @@ mod tests {
         .unwrap();
         assert!(!enc_2p131_swiz.passthrough_preferred && enc_2p131_swiz.payload.len() < raw_f64_2p131.len());
         let mut dec_2p131_swiz = Vec::new();
-        decode_tcas_v3(&enc_2p131_swiz.desc, &enc_2p131_swiz.payload, &mut dec_2p131_swiz).unwrap();
+        decode_bitlock_v3(&enc_2p131_swiz.desc, &enc_2p131_swiz.payload, &mut dec_2p131_swiz).unwrap();
         assert_eq!(dec_2p131_swiz, raw_f64_2p131);
 
         let mut rot_f64_hi = [6.0 * 2.0f64.powi(127); 64];
@@ -10518,7 +10518,7 @@ mod tests {
         }
         let enc_hi = encode_v3_swizzled_wave32_grid(
             &spec_f64_h64,
-            AccuracyMode::OutputReferredBH7,
+            AccuracyMode::OutputReferred,
             &raw_f64_hi,
             &raw_f64_hi,
             16,
@@ -10529,15 +10529,15 @@ mod tests {
         let (_, ents_hi) = parse_v3_payload_directory(&enc_hi.payload).unwrap();
         let pa_hi = ents_hi
             .iter()
-            .find(|e| (e.plane_flags & PLANE_FLAG_SWIZZLED_EV_OD) != 0)
+            .find(|e| (e.plane_flags & PLANE_FLAG_SWIZZLED_EVEN_ODD) != 0)
             .unwrap();
         assert_ne!(pa_hi.plane_flags & PLANE_FLAG_H64, 0);
         let sh_hi =
             parse_swizzled_tile_plane_header(v3_plane_slice(&enc_hi.payload, pa_hi).unwrap())
                 .unwrap();
-        assert_eq!(sh_hi.subfmt, TILE_SUBFMT_T2_SWMMAC_EVOD_DENSE);
+        assert_eq!(sh_hi.subfmt, TILE_SUBFMT_SWMMAC_INT4_EVEN_ODD_DENSE);
         let mut dec_hi = Vec::new();
-        decode_tcas_v3(&enc_hi.desc, &enc_hi.payload, &mut dec_hi).unwrap();
+        decode_bitlock_v3(&enc_hi.desc, &enc_hi.payload, &mut dec_hi).unwrap();
         assert_eq!(dec_hi, raw_f64_hi);
 
         let mut raw16_145 = [[0u64; 64]; 16];
@@ -10563,11 +10563,11 @@ mod tests {
             5,
         )
         .unwrap();
-        assert!(t_145.h64 && t_145.subfmt == TILE_SUBFMT_T5_DUAL_16B_IU8);
+        assert!(t_145.h64 && t_145.subfmt == TILE_SUBFMT_DUAL_16B_INT8);
 
         let enc_2p145_swiz = encode_v3_swizzled_wave32_grid(
             &spec_f64_h64,
-            AccuracyMode::OutputReferredBH7,
+            AccuracyMode::OutputReferred,
             &raw_f64_2p145,
             &raw_f64_2p145,
             16,
@@ -10576,7 +10576,7 @@ mod tests {
         .unwrap();
         assert!(!enc_2p145_swiz.passthrough_preferred && enc_2p145_swiz.payload.len() < raw_f64_2p145.len());
         let mut dec_2p145_swiz = Vec::new();
-        decode_tcas_v3(&enc_2p145_swiz.desc, &enc_2p145_swiz.payload, &mut dec_2p145_swiz).unwrap();
+        decode_bitlock_v3(&enc_2p145_swiz.desc, &enc_2p145_swiz.payload, &mut dec_2p145_swiz).unwrap();
         assert_eq!(dec_2p145_swiz, raw_f64_2p145);
 
         // (b) `T2` `BF16`-scaled `0x0081` (`scale_hw = 129 * 2^-133`, `q = [7, ..., 7, 6]`,
@@ -10593,13 +10593,13 @@ mod tests {
                 raw_f32_0081.extend_from_slice(&xf.to_bits().to_le_bytes());
             }
         }
-        let spec_0081_swiz = TcasV3EncodeSpec {
+        let spec_0081_swiz = BitLockV3EncodeSpec {
             native_dtype: DtypeCode::F32,
             activation_dtype: DtypeCode::F32 as u8,
             role: TensorRole::LinearWeight2D,
             m_rows: 16,
             k_cols: 64,
-            accuracy_mode: AccuracyMode::OutputReferredBH7,
+            accuracy_mode: AccuracyMode::OutputReferred,
             bitwise_strict: false,
             transform_kind: Some(TransformKind::Wht64Dyadic),
             sign_seed_u64: 0,
@@ -10607,7 +10607,7 @@ mod tests {
         };
         let enc_0081_swiz = encode_v3_swizzled_wave32_grid(
             &spec_0081_swiz,
-            AccuracyMode::OutputReferredBH7,
+            AccuracyMode::OutputReferred,
             &raw_f32_0081,
             &raw_f32_0081,
             16,
@@ -10618,24 +10618,24 @@ mod tests {
         let (_, ents_0081) = parse_v3_payload_directory(&enc_0081_swiz.payload).unwrap();
         let pa_0081 = ents_0081
             .iter()
-            .find(|e| (e.plane_flags & PLANE_FLAG_SWIZZLED_EV_OD) != 0)
+            .find(|e| (e.plane_flags & PLANE_FLAG_SWIZZLED_EVEN_ODD) != 0)
             .unwrap();
         assert_ne!(pa_0081.plane_flags & PLANE_FLAG_H64, 0);
         let sh_0081 =
             parse_swizzled_tile_plane_header(v3_plane_slice(&enc_0081_swiz.payload, pa_0081).unwrap())
                 .unwrap();
-        assert_eq!(sh_0081.subfmt, TILE_SUBFMT_T2_SWMMAC_EVOD_DENSE);
+        assert_eq!(sh_0081.subfmt, TILE_SUBFMT_SWMMAC_INT4_EVEN_ODD_DENSE);
         let mut dec_0081_swiz = Vec::new();
-        decode_tcas_v3(&enc_0081_swiz.desc, &enc_0081_swiz.payload, &mut dec_0081_swiz).unwrap();
+        decode_bitlock_v3(&enc_0081_swiz.desc, &enc_0081_swiz.payload, &mut dec_0081_swiz).unwrap();
         assert_eq!(dec_0081_swiz, raw_f32_0081);
 
-        let spec_0081_b64 = TcasV3EncodeSpec {
+        let spec_0081_b64 = BitLockV3EncodeSpec {
             native_dtype: DtypeCode::F32,
             activation_dtype: DtypeCode::F32 as u8,
             role: TensorRole::GenericNd,
             m_rows: 4,
             k_cols: 64,
-            accuracy_mode: AccuracyMode::OutputReferredBH7,
+            accuracy_mode: AccuracyMode::OutputReferred,
             bitwise_strict: false,
             transform_kind: Some(TransformKind::Wht64Dyadic),
             sign_seed_u64: 0,
@@ -10644,7 +10644,7 @@ mod tests {
         let slice_0081_4r = &raw_f32_0081[..4 * 64 * 4];
         let enc_0081_b64 = crate::codec::cascade_selector::encode_v3_h64_grid(
             &spec_0081_b64,
-            AccuracyMode::OutputReferredBH7,
+            AccuracyMode::OutputReferred,
             slice_0081_4r,
             slice_0081_4r,
             4,
@@ -10658,7 +10658,7 @@ mod tests {
             .iter()
             .any(|e| e.encoding == ENC_H64_SLICE1_INT4 && (e.plane_flags & PLANE_FLAG_H64) != 0));
         let mut dec_0081_b64 = Vec::new();
-        decode_tcas_v3(&enc_0081_b64.desc, &enc_0081_b64.payload, &mut dec_0081_b64).unwrap();
+        decode_bitlock_v3(&enc_0081_b64.desc, &enc_0081_b64.payload, &mut dec_0081_b64).unwrap();
         assert_eq!(dec_0081_b64, slice_0081_4r);
 
         // 6. Uniform `GPTQ`/`AWQ` (`encode_canonical_gptq_awq_matrix_core`):
@@ -10685,8 +10685,8 @@ mod tests {
         let qz_sym8 = vec![0x88u8; gm * 4]; // unpacked `zp == 8` (`g_aligned = 8`, `is_gptq_plus1 == false`)
 
         for (expected_sf, qw_buf) in [
-            (TILE_SUBFMT_T1_SWMMAC_IU4_2OF4, &qw_all_sp),
-            (TILE_SUBFMT_T2_ASYM_AFFINE_IU4, &qw_mixed),
+            (TILE_SUBFMT_SPARSE_INT4_2OF4, &qw_all_sp),
+            (TILE_SUBFMT_ASYM_AFFINE_INT4, &qw_mixed),
         ] {
             let gptq_enc = encode_canonical_gptq_awq_matrix_core(
                 qw_buf,
@@ -10706,7 +10706,7 @@ mod tests {
             let (_, g_ents) = parse_v3_payload_directory(&gptq_enc.payload).unwrap();
             let swiz_planes: Vec<_> = g_ents
                 .iter()
-                .filter(|e| (e.plane_flags & PLANE_FLAG_SWIZZLED_EV_OD) != 0)
+                .filter(|e| (e.plane_flags & PLANE_FLAG_SWIZZLED_EVEN_ODD) != 0)
                 .collect();
             assert_eq!(
                 swiz_planes.len(),
@@ -10721,7 +10721,7 @@ mod tests {
             assert_eq!(g_sh.tile_count, 2);
 
             let mut dec_gptq = Vec::new();
-            decode_tcas_v3(&gptq_enc.desc, &gptq_enc.payload, &mut dec_gptq).unwrap();
+            decode_bitlock_v3(&gptq_enc.desc, &gptq_enc.payload, &mut dec_gptq).unwrap();
             for r in 0..gm {
                 for c in 0..gk {
                     let b = qw_buf[r * (gk / 2) + (c / 2)];
@@ -10769,7 +10769,7 @@ mod tests {
     }
 
     #[test]
-    fn test_bf16_subfmt30_sh2_split_all_u16_bijection_and_grid_roundtrip() {
+    fn test_bf16_shifted_2bit_octave_split_all_u16_bijection_and_grid_roundtrip() {
         use crate::stream::{parse_v3_payload_directory, v3_plane_slice};
         // 1. Exhaustive round-trip over all finite BF16 u16 patterns (0x0000..=0xFF7F) packed into
         //    [16 x 64] tiles + mixed-octave Gaussian-like tiles via full TCAS v3 encode/decode.
@@ -10807,11 +10807,11 @@ mod tests {
         }
 
         // Compact mode: must select uniform subfmt 30, strictly shrink, and decode 0-outcome-mismatch
-        let spec_compact = TcasV3EncodeSpec {
+        let spec_compact = BitLockV3EncodeSpec {
             native_dtype: DtypeCode::BF16,
             activation_dtype: DtypeCode::BF16 as u8,
             role: TensorRole::LinearWeight2D,
-            accuracy_mode: AccuracyMode::OutputReferredBH7,
+            accuracy_mode: AccuracyMode::OutputReferred,
             bitwise_strict: false,
             m_rows: m as u32,
             k_cols: k as u32,
@@ -10819,7 +10819,7 @@ mod tests {
         };
         let enc_c = encode_v3_swizzled_wave32_grid(
             &spec_compact,
-            AccuracyMode::OutputReferredBH7,
+            AccuracyMode::OutputReferred,
             &raw_bytes,
             &raw_bytes,
             m,
@@ -10831,15 +10831,15 @@ mod tests {
         let (_, ents_c) = parse_v3_payload_directory(&enc_c.payload).unwrap();
         let swiz_c: Vec<_> = ents_c
             .iter()
-            .filter(|e| (e.plane_flags & PLANE_FLAG_SWIZZLED_EV_OD) != 0)
+            .filter(|e| (e.plane_flags & PLANE_FLAG_SWIZZLED_EVEN_ODD) != 0)
             .collect();
         assert_eq!(swiz_c.len(), 1);
         let sh_c =
             parse_swizzled_tile_plane_header(v3_plane_slice(&enc_c.payload, swiz_c[0]).unwrap())
                 .unwrap();
-        assert_eq!(sh_c.subfmt, TILE_SUBFMT_BF16_D2P_PM4);
+        assert_eq!(sh_c.subfmt, TILE_SUBFMT_BF16_TWO_PLANE_4BIT);
         let mut dec_c = Vec::new();
-        decode_tcas_v3(&enc_c.desc, &enc_c.payload, &mut dec_c).unwrap();
+        decode_bitlock_v3(&enc_c.desc, &enc_c.payload, &mut dec_c).unwrap();
         assert_eq!(dec_c.len(), raw_bytes.len());
         for idx in 0..(m * k) {
             let orig_u = u16::from_le_bytes([raw_bytes[idx * 2], raw_bytes[idx * 2 + 1]]);
@@ -10852,7 +10852,7 @@ mod tests {
         }
 
         // Strict mode: must NOT emit subfmt 30, 31, or 32 and must preserve -0.0 bit-for-bit
-        let spec_strict = TcasV3EncodeSpec {
+        let spec_strict = BitLockV3EncodeSpec {
             native_dtype: DtypeCode::BF16,
             activation_dtype: DtypeCode::BF16 as u8,
             role: TensorRole::LinearWeight2D,
@@ -10873,21 +10873,21 @@ mod tests {
         .unwrap();
         let (_, ents_s) = parse_v3_payload_directory(&enc_s.payload).unwrap();
         for e in ents_s {
-            if (e.plane_flags & PLANE_FLAG_SWIZZLED_EV_OD) != 0 {
+            if (e.plane_flags & PLANE_FLAG_SWIZZLED_EVEN_ODD) != 0 {
                 let sh = parse_swizzled_tile_plane_header(v3_plane_slice(&enc_s.payload, &e).unwrap())
                     .unwrap();
-                assert_ne!(sh.subfmt, TILE_SUBFMT_BF16_SH2_SPLIT);
-                assert_ne!(sh.subfmt, TILE_SUBFMT_BF16_D2P_PM4);
+                assert_ne!(sh.subfmt, TILE_SUBFMT_BF16_SHIFTED_2BIT_OCTAVE_SPLIT);
+                assert_ne!(sh.subfmt, TILE_SUBFMT_BF16_TWO_PLANE_4BIT);
             }
         }
         let mut dec_s = Vec::new();
-        decode_tcas_v3(&enc_s.desc, &enc_s.payload, &mut dec_s).unwrap();
+        decode_bitlock_v3(&enc_s.desc, &enc_s.payload, &mut dec_s).unwrap();
         assert_eq!(dec_s, raw_bytes, "strict mode must remain 100% bit-exact");
     }
 
     #[test]
     fn test_2d_moe_expert_bf16_compact_excludes_subfmt_26_to_31() {
-        use crate::packaging::lsi4_container::encode_tcas_v3_chunk_spec;
+        use crate::packaging::lsi4_container::encode_bitlock_v3_chunk_spec;
         use crate::packaging::safetensors_io::encode_for_safetensors_planes_ex;
         use crate::stream::{parse_v3_payload_directory, v3_plane_slice};
 
@@ -10919,7 +10919,7 @@ mod tests {
                 &raw_bytes,
                 m as u32,
                 k as u32,
-                AccuracyMode::OutputReferredBH7 as u8,
+                AccuracyMode::OutputReferred as u8,
                 false,
                 0,
                 0,
@@ -10939,7 +10939,7 @@ mod tests {
             let (_, ents) = parse_v3_payload_directory(&padded).unwrap();
             let swiz: Vec<_> = ents
                 .iter()
-                .filter(|e| (e.plane_flags & PLANE_FLAG_SWIZZLED_EV_OD) != 0)
+                .filter(|e| (e.plane_flags & PLANE_FLAG_SWIZZLED_EVEN_ODD) != 0)
                 .collect();
             assert!(!swiz.is_empty());
             for e in &swiz {
@@ -10947,17 +10947,17 @@ mod tests {
                     .unwrap();
                 assert_eq!(
                     sh.subfmt,
-                    TILE_SUBFMT_BF16_D2P_PM4,
+                    TILE_SUBFMT_BF16_TWO_PLANE_4BIT,
                     "2D MoE expert {name} must select U-D2P-BF16(4) subfmt 32 (got {})",
                     sh.subfmt
                 );
             }
 
             let mut dec = Vec::new();
-            decode_tcas_v3(&desc, &padded, &mut dec).unwrap();
+            decode_bitlock_v3(&desc, &padded, &mut dec).unwrap();
             assert_eq!(dec, raw_bytes);
 
-            let (codec_id, lsi4_pl, _st2, _mf, _tm2, _bf2, desc2) = encode_tcas_v3_chunk_spec(
+            let (codec_id, lsi4_pl, _st2, _mf, _tm2, _bf2, desc2) = encode_bitlock_v3_chunk_spec(
                 name,
                 DtypeCode::BF16 as u8,
                 DtypeCode::BF16 as u8,
@@ -10966,7 +10966,7 @@ mod tests {
                 &raw_bytes,
                 m as u32,
                 k as u32,
-                AccuracyMode::OutputReferredBH7 as u8,
+                AccuracyMode::OutputReferred as u8,
                 false,
                 0,
                 0,
@@ -10977,19 +10977,19 @@ mod tests {
                 1.0,
                 1.0,
             )
-            .expect("2D MoE expert encode_tcas_v3_chunk_spec must succeed");
-            assert_eq!(codec_id, crate::common::gpu_abi_layout::CODEC_TCAS_V3);
+            .expect("2D MoE expert encode_bitlock_v3_chunk_spec must succeed");
+            assert_eq!(codec_id, crate::common::gpu_abi_layout::CODEC_BITLOCK_V3);
             assert_eq!(desc2.role, TensorRole::LinearWeight2D as u8);
             let (_, ents2) = parse_v3_payload_directory(&lsi4_pl).unwrap();
             for e in ents2
                 .iter()
-                .filter(|e| (e.plane_flags & PLANE_FLAG_SWIZZLED_EV_OD) != 0)
+                .filter(|e| (e.plane_flags & PLANE_FLAG_SWIZZLED_EVEN_ODD) != 0)
             {
                 let sh = parse_swizzled_tile_plane_header(v3_plane_slice(&lsi4_pl, e).unwrap())
                     .unwrap();
                 assert_eq!(
                     sh.subfmt,
-                    TILE_SUBFMT_BF16_D2P_PM4,
+                    TILE_SUBFMT_BF16_TWO_PLANE_4BIT,
                     "2D MoE expert chunk_spec {name} must select U-D2P-BF16(4) subfmt 32 (got {})",
                     sh.subfmt
                 );
@@ -11032,11 +11032,11 @@ mod tests {
             }
         }
 
-        let spec = TcasV3EncodeSpec {
+        let spec = BitLockV3EncodeSpec {
             native_dtype: DtypeCode::BF16,
             activation_dtype: DtypeCode::BF16 as u8,
             role: TensorRole::LinearWeight2D,
-            accuracy_mode: AccuracyMode::OutputReferredBH7,
+            accuracy_mode: AccuracyMode::OutputReferred,
             bitwise_strict: false,
             m_rows: m as u32,
             k_cols: k as u32,
@@ -11044,7 +11044,7 @@ mod tests {
         };
         let enc = encode_v3_swizzled_wave32_grid_impl(
             &spec,
-            AccuracyMode::OutputReferredBH7,
+            AccuracyMode::OutputReferred,
             &raw_bytes,
             &raw_bytes,
             m,
@@ -11056,13 +11056,13 @@ mod tests {
         let (_, ents) = parse_v3_payload_directory(&enc.payload).unwrap();
         let swiz: Vec<_> = ents
             .iter()
-            .filter(|e| (e.plane_flags & PLANE_FLAG_SWIZZLED_EV_OD) != 0)
+            .filter(|e| (e.plane_flags & PLANE_FLAG_SWIZZLED_EVEN_ODD) != 0)
             .collect();
         for e in &swiz {
             let sh = parse_swizzled_tile_plane_header(v3_plane_slice(&enc.payload, e).unwrap())
                 .unwrap();
-            if sh.subfmt == TILE_SUBFMT_BF16_SH2_SPLIT
-                || sh.subfmt == TILE_SUBFMT_BF16_D2P_PM4
+            if sh.subfmt == TILE_SUBFMT_BF16_SHIFTED_2BIT_OCTAVE_SPLIT
+                || sh.subfmt == TILE_SUBFMT_BF16_TWO_PLANE_4BIT
             {
                 assert_eq!(
                     swiz.len(),
@@ -11079,24 +11079,24 @@ mod tests {
             }
         }
         let mut dec = Vec::new();
-        decode_tcas_v3(&enc.desc, &enc.payload, &mut dec).unwrap();
+        decode_bitlock_v3(&enc.desc, &enc.payload, &mut dec).unwrap();
         assert_eq!(dec, raw_bytes);
     }
 
     #[test]
-    fn test_subfmt32_d2p_pm4_65536_unlimited_k_and_row_err_u_roundtrip() {
-        use crate::codec::cascade_selector::{decode_tcas_v3, encode_tcas_v3};
+    fn test_bf16_two_plane_4bit_65536_unlimited_k_and_row_err_u_roundtrip() {
+        use crate::codec::cascade_selector::{decode_bitlock_v3, encode_bitlock_v3};
         use crate::codec::gpu_execution_metadata::parse_gpu_exec_meta_from_payload;
         use crate::common::gpu_abi_layout::{
-            LSI4_EXEC_META_FLAG_HAS_ROW_ERR_NEXTUP, TILE_SUBFMT_BF16_D2P_PM4,
+            LSI4_EXEC_META_FLAG_HAS_ROW_ERR_NEXTUP, TILE_SUBFMT_BF16_TWO_PLANE_4BIT,
         };
         use crate::packaging::safetensors_io::encode_for_safetensors_planes_ex;
         use crate::stream::{parse_v3_payload_directory, v3_plane_slice};
 
         // 1. All 65,536 BF16 u16 bit patterns (0x0000..=0xFFFF) including +0.0, -0.0, all subnormals,
         //    all normals, reserved positive de==7/mant7==0 escape, negative de==7/mant7==0 in-window 0xF0,
-        //    +/-Inf, and NaN payloads round-trip 100% bit-for-bit via encode_matrix_bf16_d2p_pm4 and
-        //    encode_tcas_v3 -> decode_tcas_v3.
+        //    +/-Inf, and NaN payloads round-trip 100% bit-for-bit via encode_matrix_bf16_two_plane_4bit and
+        //    encode_bitlock_v3 -> decode_bitlock_v3.
         let m_all = 1040usize;
         let k_all = 64usize;
         let mut raw_all = vec![0u8; m_all * k_all * 2];
@@ -11123,10 +11123,10 @@ mod tests {
 
         // Direct strict & non-strict matrix plane bijection check + sentinel 0xF0 vs Row-CSR verification.
         let (pdata_strict, row_err_all, _) =
-            encode_matrix_bf16_d2p_pm4(&raw_all, m_all, k_all, true, true);
+            encode_matrix_bf16_two_plane_4bit(&raw_all, m_all, k_all, true, true);
         let hdr_direct = parse_swizzled_tile_plane_header(&pdata_strict).unwrap();
-        assert_eq!(hdr_direct.subfmt, TILE_SUBFMT_BF16_D2P_PM4);
-        assert_eq!(hdr_direct.va_offset, 256);
+        assert_eq!(hdr_direct.subfmt, TILE_SUBFMT_BF16_TWO_PLANE_4BIT);
+        assert_eq!(hdr_direct.weight_slice_offset, 256);
         assert_eq!(hdr_direct.aux_offset % 256, 0);
         assert_eq!(hdr_direct.scale_offset % 256, 0);
         assert_eq!(row_err_all.len(), m_all);
@@ -11139,14 +11139,14 @@ mod tests {
         // Verify tile 64 (rows 1024..1040) row 1 (global row 1025):
         // c=1 (pos de=7, mant7=0) has pa8=0x70 in dense tile + entry in Row-CSR;
         // c=2 (neg de=7, mant7=0) has pa8=0xF0 in dense tile!
-        let tile64_off = (hdr_direct.va_offset as usize) + 64 * D2P_PM4_TILE_BYTES;
+        let tile64_off = (hdr_direct.weight_slice_offset as usize) + 64 * BF16_TWO_PLANE_4BIT_TILE_BYTES;
         assert_eq!(pdata_strict[tile64_off + 1], 128);
         assert_eq!(pdata_strict[tile64_off + 16 + 64 + 1], 0x70);
         assert_eq!(pdata_strict[tile64_off + 16 + 64 + 2], 0xF0);
 
-        // Reconstruct every tile via decode_d2p_pm4_tile_u16 and verify 0-bit mismatch across all 65,536 u16s.
+        // Reconstruct every tile via decode_bf16_two_plane_4bit_tile_u16 and verify 0-bit mismatch across all 65,536 u16s.
         for t in 0..(hdr_direct.tile_count as usize) {
-            let dec_tile = decode_d2p_pm4_tile_u16(&pdata_strict, &hdr_direct, t).unwrap();
+            let dec_tile = decode_bf16_two_plane_4bit_tile_u16(&pdata_strict, &hdr_direct, t).unwrap();
             for r in 0..16usize {
                 let g_row = t * 16 + r;
                 for c in 0..64usize {
@@ -11160,7 +11160,7 @@ mod tests {
             }
         }
 
-        // Full encode_tcas_v3 -> decode_tcas_v3 roundtrip on non-strict finite + Inf/NaN matrix (rows 0..1020 + row 1025).
+        // Full encode_bitlock_v3 -> decode_bitlock_v3 roundtrip on non-strict finite + Inf/NaN matrix (rows 0..1020 + row 1025).
         let mut raw_enc = vec![0u8; m_all * k_all * 2];
         for r in 0..m_all {
             for c in 0..k_all {
@@ -11187,21 +11187,21 @@ mod tests {
                 raw_enc[idx * 2..idx * 2 + 2].copy_from_slice(&u.to_le_bytes());
             }
         }
-        let spec_all = TcasV3EncodeSpec {
+        let spec_all = BitLockV3EncodeSpec {
             native_dtype: DtypeCode::BF16,
             activation_dtype: DtypeCode::BF16 as u8,
             role: TensorRole::LinearWeight2D,
-            accuracy_mode: AccuracyMode::OutputReferredBH7,
+            accuracy_mode: AccuracyMode::OutputReferred,
             bitwise_strict: false,
             m_rows: m_all as u32,
             k_cols: k_all as u32,
             ..Default::default()
         };
-        let enc_all = encode_tcas_v3(&spec_all, &raw_enc).unwrap();
+        let enc_all = encode_bitlock_v3(&spec_all, &raw_enc).unwrap();
         assert!(!enc_all.passthrough_preferred);
         assert!(enc_all.payload.len() < raw_enc.len());
         let mut dec_all = Vec::new();
-        decode_tcas_v3(&enc_all.desc, &enc_all.payload, &mut dec_all).unwrap();
+        decode_bitlock_v3(&enc_all.desc, &enc_all.payload, &mut dec_all).unwrap();
         let mut exp_all = raw_enc.clone();
         for i in 0..(m_all * k_all) {
             if u16::from_le_bytes([exp_all[i * 2], exp_all[i * 2 + 1]]) == 0x8000 {
@@ -11228,12 +11228,12 @@ mod tests {
                 raw_bigk[o..o + 2].copy_from_slice(&u.to_le_bytes());
             }
         }
-        let enc_bigk = encode_tcas_v3(
-            &TcasV3EncodeSpec {
+        let enc_bigk = encode_bitlock_v3(
+            &BitLockV3EncodeSpec {
                 native_dtype: DtypeCode::BF16,
                 activation_dtype: DtypeCode::BF16 as u8,
                 role: TensorRole::LinearWeight2D,
-                accuracy_mode: AccuracyMode::OutputReferredBH7,
+                accuracy_mode: AccuracyMode::OutputReferred,
                 m_rows: m_bigk as u32,
                 k_cols: k_bigk as u32,
                 ..Default::default()
@@ -11245,12 +11245,12 @@ mod tests {
         let (_, ents_bk) = parse_v3_payload_directory(&enc_bigk.payload).unwrap();
         let sw_bk = ents_bk
             .iter()
-            .find(|e| (e.plane_flags & PLANE_FLAG_SWIZZLED_EV_OD) != 0)
+            .find(|e| (e.plane_flags & PLANE_FLAG_SWIZZLED_EVEN_ODD) != 0)
             .unwrap();
         let pslice_bk = v3_plane_slice(&enc_bigk.payload, sw_bk).unwrap();
         let sh_bk = parse_swizzled_tile_plane_header(pslice_bk).unwrap();
-        assert_eq!(sh_bk.subfmt, TILE_SUBFMT_BF16_D2P_PM4);
-        assert_eq!(sh_bk.blks_per_row, 2048);
+        assert_eq!(sh_bk.subfmt, TILE_SUBFMT_BF16_TWO_PLANE_4BIT);
+        assert_eq!(sh_bk.blocks_per_row, 2048);
         // Verify chunk 1 row 3 has the escape word `((70000 & 0xFFFF) << 16) | ((95 << 7) | 0x55)`.
         let ch1_r3_off = (sh_bk.aux_offset as usize) + (1 * 16 + 3) * 4;
         let csr_beg =
@@ -11264,10 +11264,10 @@ mod tests {
         assert_eq!(ew >> 16, 4464);
         assert_eq!(ew & 0xFFFF, ((95u32 << 7) | 0x55));
         let mut dec_bigk = Vec::new();
-        decode_tcas_v3(&enc_bigk.desc, &enc_bigk.payload, &mut dec_bigk).unwrap();
+        decode_bitlock_v3(&enc_bigk.desc, &enc_bigk.payload, &mut dec_bigk).unwrap();
         assert_eq!(dec_bigk, raw_bigk);
 
-        // 3. Odd unaligned `(M = 37, K = 131)` (direct plane round-trip) and `(M = 79, K = 513)` (`encode_tcas_v3`).
+        // 3. Odd unaligned `(M = 37, K = 131)` (direct plane round-trip) and `(M = 79, K = 513)` (`encode_bitlock_v3`).
         for &(um, uk, via_v3) in &[(37usize, 131usize, false), (79usize, 513usize, true)] {
             let mut raw_u = vec![0u8; um * uk * 2];
             for r in 0..um {
@@ -11284,13 +11284,13 @@ mod tests {
                 }
             }
             if !via_v3 {
-                let (pdata_u, _, _) = encode_matrix_bf16_d2p_pm4(&raw_u, um, uk, false, false);
+                let (pdata_u, _, _) = encode_matrix_bf16_two_plane_4bit(&raw_u, um, uk, false, false);
                 let hdr_u = parse_swizzled_tile_plane_header(&pdata_u).unwrap();
-                assert_eq!(hdr_u.subfmt, TILE_SUBFMT_BF16_D2P_PM4);
+                assert_eq!(hdr_u.subfmt, TILE_SUBFMT_BF16_TWO_PLANE_4BIT);
                 let bpr_u = uk.div_ceil(64);
                 for tm in 0..um.div_ceil(16) {
                     for cb in 0..bpr_u {
-                        let tile_u16 = decode_d2p_pm4_tile_u16(&pdata_u, &hdr_u, tm * bpr_u + cb)
+                        let tile_u16 = decode_bf16_two_plane_4bit_tile_u16(&pdata_u, &hdr_u, tm * bpr_u + cb)
                             .unwrap();
                         for r_loc in 0..16usize {
                             let gr = tm * 16 + r_loc;
@@ -11307,12 +11307,12 @@ mod tests {
                     }
                 }
             } else {
-                let enc_u = encode_tcas_v3(
-                    &TcasV3EncodeSpec {
+                let enc_u = encode_bitlock_v3(
+                    &BitLockV3EncodeSpec {
                         native_dtype: DtypeCode::BF16,
                         activation_dtype: DtypeCode::BF16 as u8,
                         role: TensorRole::Conv1dWeight,
-                        accuracy_mode: AccuracyMode::OutputReferredBH7,
+                        accuracy_mode: AccuracyMode::OutputReferred,
                         m_rows: um as u32,
                         k_cols: uk as u32,
                         ..Default::default()
@@ -11324,19 +11324,19 @@ mod tests {
                 let (_, ents_u) = parse_v3_payload_directory(&enc_u.payload).unwrap();
                 let sw_u = ents_u
                     .iter()
-                    .find(|e| (e.plane_flags & PLANE_FLAG_SWIZZLED_EV_OD) != 0)
+                    .find(|e| (e.plane_flags & PLANE_FLAG_SWIZZLED_EVEN_ODD) != 0)
                     .unwrap();
                 let sh_u =
                     parse_swizzled_tile_plane_header(v3_plane_slice(&enc_u.payload, sw_u).unwrap())
                         .unwrap();
-                assert_eq!(sh_u.subfmt, TILE_SUBFMT_BF16_D2P_PM4);
+                assert_eq!(sh_u.subfmt, TILE_SUBFMT_BF16_TWO_PLANE_4BIT);
                 let mut dec_u = Vec::new();
-                decode_tcas_v3(&enc_u.desc, &enc_u.payload, &mut dec_u).unwrap();
+                decode_bitlock_v3(&enc_u.desc, &enc_u.payload, &mut dec_u).unwrap();
                 assert_eq!(dec_u, raw_u);
             }
         }
 
-        // 4. Role routing: 2D/3D MoE experts (`num_experts = 1` & `4`), `Conv1dWeight`, and `lm_head` (`M = 1024`, `prefer_d2p_funnel`).
+        // 4. Role routing: 2D/3D MoE experts (`num_experts = 1` & `4`), `Conv1dWeight`, and `lm_head` (`M = 1024`, `prefer_bf16_two_plane_funnel`).
         let mut raw_moe3 = vec![0u8; 4 * 64 * 256 * 2];
         for i in 0..(4 * 64 * 256) {
             let de = ((i * 19) % 6) as u16;
@@ -11344,12 +11344,12 @@ mod tests {
             let u = sign | ((125u16 - de) << 7) | ((i as u16) & 0x7F);
             raw_moe3[i * 2..i * 2 + 2].copy_from_slice(&u.to_le_bytes());
         }
-        let enc_moe3 = encode_tcas_v3(
-            &TcasV3EncodeSpec {
+        let enc_moe3 = encode_bitlock_v3(
+            &BitLockV3EncodeSpec {
                 native_dtype: DtypeCode::BF16,
                 activation_dtype: DtypeCode::BF16 as u8,
                 role: TensorRole::MoeExpert3D,
-                accuracy_mode: AccuracyMode::OutputReferredBH7,
+                accuracy_mode: AccuracyMode::OutputReferred,
                 m_rows: 64,
                 k_cols: 256,
                 num_experts: 4,
@@ -11362,14 +11362,14 @@ mod tests {
         let (_, ents_m3) = parse_v3_payload_directory(&enc_moe3.payload).unwrap();
         let sw_m3 = ents_m3
             .iter()
-            .find(|e| (e.plane_flags & PLANE_FLAG_SWIZZLED_EV_OD) != 0)
+            .find(|e| (e.plane_flags & PLANE_FLAG_SWIZZLED_EVEN_ODD) != 0)
             .unwrap();
         let sh_m3 =
             parse_swizzled_tile_plane_header(v3_plane_slice(&enc_moe3.payload, sw_m3).unwrap())
                 .unwrap();
-        assert_eq!(sh_m3.subfmt, TILE_SUBFMT_BF16_D2P_PM4);
+        assert_eq!(sh_m3.subfmt, TILE_SUBFMT_BF16_TWO_PLANE_4BIT);
         let mut dec_m3 = Vec::new();
-        decode_tcas_v3(&enc_moe3.desc, &enc_moe3.payload, &mut dec_m3).unwrap();
+        decode_bitlock_v3(&enc_moe3.desc, &enc_moe3.payload, &mut dec_m3).unwrap();
         assert_eq!(dec_m3, raw_moe3);
 
         // `lm_head` (`M = 1024, K = 128`) via `encode_for_safetensors_planes_ex` -> `subfmt 32` + `256 B`-aligned `row_err_u`.
@@ -11397,7 +11397,7 @@ mod tests {
             &raw_lm,
             m_lm as u32,
             k_lm as u32,
-            AccuracyMode::OutputReferredBH7 as u8,
+            AccuracyMode::OutputReferred as u8,
             false,
             0,
             0,
@@ -11412,7 +11412,7 @@ mod tests {
         .unwrap();
         assert!(!is_pt_lm);
         let mut dec_lm = Vec::new();
-        decode_tcas_v3(&desc_lm, &pl_lm, &mut dec_lm).unwrap();
+        decode_bitlock_v3(&desc_lm, &pl_lm, &mut dec_lm).unwrap();
         assert_eq!(dec_lm, raw_lm);
         let (meta_off_lm, meta_lm, mslice_lm) = parse_gpu_exec_meta_from_payload(&pl_lm)
             .unwrap()
@@ -11429,11 +11429,11 @@ mod tests {
         let (_, ents_lm) = parse_v3_payload_directory(&pl_lm).unwrap();
         let sw_lm = ents_lm
             .iter()
-            .find(|e| (e.plane_flags & PLANE_FLAG_SWIZZLED_EV_OD) != 0)
+            .find(|e| (e.plane_flags & PLANE_FLAG_SWIZZLED_EVEN_ODD) != 0)
             .unwrap();
         let pslice_lm = v3_plane_slice(&pl_lm, sw_lm).unwrap();
         let sh_lm = parse_swizzled_tile_plane_header(pslice_lm).unwrap();
-        assert_eq!(sh_lm.subfmt, TILE_SUBFMT_BF16_D2P_PM4);
+        assert_eq!(sh_lm.subfmt, TILE_SUBFMT_BF16_TWO_PLANE_4BIT);
 
         // 5. Pure-integer Cauchy-Schwarz verification of `row_err_u` (`0` float ops):
         //    Verify `|true_dot - draft_dot| <= row_err_u * x_norm_b` across rows `0..32`.
@@ -11468,12 +11468,12 @@ mod tests {
                     let mag = (128u16 | mw) as i64;
                     (if sw != 0 { -mag } else { mag }, (ew as i32) - 134)
                 };
-                d2p_canonicalize_nonneg_i64((xs * xs) as u64, 2 * xe)
+                bf16_two_plane_canonicalize_nonneg_i64((xs * xs) as u64, 2 * xe)
             })
             .collect();
-        let x_sq_sum = d2p_pairwise_reduce_add_up(&mut x_sq_leaves);
+        let x_sq_sum = bf16_two_plane_pairwise_reduce_add_up(&mut x_sq_leaves);
         let x_norm_b_u32 =
-            d2p_ceil_sticky_nonneg_to_pos_f32_bits(d2p_isqrt_ceil_sticky_nonneg(x_sq_sum));
+            bf16_two_plane_ceil_sticky_nonneg_to_pos_f32_bits(bf16_two_plane_isqrt_ceil_sticky_nonneg(x_sq_sum));
         let decode_pos_f32_dyadic = |bits: u32| -> (u128, i32) {
             let exp8 = (bits >> 23) & 0xFF;
             let m23 = bits & 0x007F_FFFF;
@@ -11499,7 +11499,7 @@ mod tests {
             let mut res_dot_scaled: i128 = 0;
             for cb in 0..(k_lm / 64) {
                 let tile_idx = (r / 16) * (k_lm / 64) + cb;
-                let tile_bo = (sh_lm.va_offset as usize) + tile_idx * D2P_PM4_TILE_BYTES;
+                let tile_bo = (sh_lm.weight_slice_offset as usize) + tile_idx * BF16_TWO_PLANE_4BIT_TILE_BYTES;
                 let r_loc = r & 15;
                 let e_top = pslice_lm[tile_bo + r_loc];
                 for c_loc in 0..64usize {
@@ -11509,7 +11509,7 @@ mod tests {
                     let w_u = bf16_to_units_at(w16, E_BASE_W);
                     let x_u = bf16_to_units_at(x_vec[col], E_BASE_X);
                     let pa8 = pslice_lm[tile_bo + 16 + (r_loc << 6) + c_loc];
-                    let draft_q = d2p_draft_q_pm4((pa8 >> 4) & 0xF, pa8 & 0xF) as i128;
+                    let draft_q = bf16_two_plane_draft_q((pa8 >> 4) & 0xF, pa8 & 0xF) as i128;
                     let draft_u = if e_top == 0 || pa8 == 0x70 {
                         0i128
                     } else {

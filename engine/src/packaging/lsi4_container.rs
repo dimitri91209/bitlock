@@ -20,11 +20,11 @@
 //! `crate::codec::{cascade_selector, descriptor_types}`, and `crate::packaging::{memory_budget, safetensors_io}`.
 
 use crate::codec::cascade_selector::{
-    decode_float_chunk, decode_nvfp4_chunk, decode_tcas_chunk, encode_tcas_chunk, encode_tcas_v3,
+    decode_float_chunk, decode_nvfp4_chunk, decode_cascade_chunk, encode_cascade_chunk, encode_bitlock_v3,
 };
 use crate::codec::descriptor_types::{
-    parse_tcas_tags, parse_v3_payload_directory, TcasV3EncodeSpec, TopsTier, TopsTierStats,
-    TopsTierV3,
+    parse_cascade_tags, parse_v3_payload_directory, BitLockV3EncodeSpec, QuantTier, QuantTierStats,
+    QuantTierV3,
 };
 use crate::common::binary_io::{
     ensure_rlimit_nofile_4096, fadvise_dontneed_range, hex_encode, host_page_size, pad8,
@@ -33,27 +33,27 @@ use crate::common::binary_io::{
 use crate::common::checksum::{crc32c, crc32c_update};
 use crate::common::disable_flags::DisabledDtypesMask;
 use crate::common::dtypes::{
-    passthrough_elem_width, safetensors_dtype_to_code, DtypeCode, FloatFormat, TcasInputFormat,
+    passthrough_elem_width, safetensors_dtype_to_code, DtypeCode, FloatFormat, CascadeInputFormat,
     DTYPE_CODE_F64, DTYPE_CODE_I4_PACKED, DTYPE_CODE_NVFP4, DTYPE_CODE_U4_PACKED,
 };
 use crate::common::float_formats::canonical_neg_zero_flush;
 use crate::common::gpu_abi_layout::{
     parse_v3_payload_directory_slice, v3_plane_slice, AccuracyMode, BasisFlags, ResidencyHint,
-    RuntimeIntPrecisionTier, TensorRole, TensorRuntimeDesc, CODEC_TCAS_V3,
-    DESC_FLAG_HAS_POST_SCALE_S_DOWN, DESC_FLAG_HAS_W_SUM, DESC_FLAG_IS_PASSTHROUGH,
-    DESC_FLAG_STRICT, DESC_FLAG_TIED_EMBED_LM_HEAD, DESC_FLAG_USE_24_XLO, ENC_PASSTHROUGH,
-    ENC_TCAS_V2_COMPAT, LSI4_DESC_MAGIC_V3, LSI4_MULTI_CHUNK_MAGIC, PLANE_FLAG_CSR_PATCH,
-    PLANE_FLAG_INDEXED_BLOCKS, PLANE_FLAG_PLANE_B, PLANE_FLAG_SIDEBAND, PLANE_FLAG_SWIZZLED_EV_OD,
+    RuntimeIntPrecisionTier, TensorRole, TensorRuntimeDesc, CODEC_BITLOCK_V3,
+    DESC_FLAG_HAS_W_SUM, DESC_FLAG_IS_PASSTHROUGH,
+    DESC_FLAG_STRICT, DESC_FLAG_TIED_EMBED_LM_HEAD, DESC_FLAG_USE_24BIT_ACT_LOW, ENC_PASSTHROUGH,
+    ENC_LEGACY_CASCADE_V2_COMPAT, LSI4_DESC_MAGIC_V3, LSI4_MULTI_CHUNK_MAGIC, PLANE_FLAG_CSR_PATCH,
+    PLANE_FLAG_INDEXED_BLOCKS, PLANE_FLAG_PLANE_B, PLANE_FLAG_SIDEBAND, PLANE_FLAG_SWIZZLED_EVEN_ODD,
 };
 use crate::common::safetensors_header::{
     build_safetensors_header_json, is_companion_tensor_name, parse_safetensors_header, TensorMeta,
 };
 use crate::packaging::memory_budget::MemBudget;
 use crate::packaging::safetensors_io::{
-    compute_checkpoint_downstream_alphas, decode_compact_st_header, decode_tcas_v3_chunk_adapter,
+    compute_checkpoint_downstream_alphas, decode_compact_st_header, decode_bitlock_v3_chunk_adapter,
     denormalize_lsi4_packed_chunk_if_needed, detect_all_companions,
     detect_checkpoint_activation_dtype, detect_nvfp4_tensor_names, encode_compact_st_header,
-    neg_zero_canonicalize_slice, read_scalar_f32_from_file, resolve_tcas_v3_encode_role,
+    neg_zero_canonicalize_slice, read_scalar_f32_from_file, resolve_bitlock_v3_encode_role,
     resolve_tensor_encode_policy,
     v3_payload_plane_a_and_b_bytes, validate_v3_payload_disabled_dtypes, OutSink, PackLayout,
 };
@@ -121,7 +121,7 @@ pub const LSI4_FLAG_V3: u32 = 1 << 2;
 /// Container header flag bit 3 (`1 << 3`): compact `0.0`-ULP output-referred accuracy mode active.
 /// Used by: `quantize_safetensors_streaming_v3` and `crate::stream`.
 /// Calls: None (constant).
-pub const LSI4_FLAG_BH7_APPROX: u32 = 1 << 3;
+pub const LSI4_FLAG_OUTPUT_REFERRED: u32 = 1 << 3;
 
 /// Container header flag bit 4 (`1 << 4`): `.safetensors` header stored in `b"CH"` compact binary format.
 /// Used by: `MmapLsi4File`, `Lsi4StreamReader`, `quantize_safetensors_streaming_v3`, and tests.
@@ -134,12 +134,12 @@ pub const LSI4_FLAG_COMPACT_HEADER: u32 = 1 << 4;
 pub const LSI4_FLAG_PASSTHROUGH_SHARD: u32 = 1 << 5;
 
 /// Legacy chunk codec code (`0`): 7-substream `BAOST-4` floating-point octave-sliced encoding.
-/// Used by: `decode_baost4_compact_payload`, `decode_chunk_payload_any`, and `crate::runtime_exec`.
+/// Used by: `decode_octave_2of4_clz_compact_payload`, `decode_chunk_payload_any`, and `crate::runtime_exec`.
 /// Calls: None (constant).
-pub const CODEC_BAOST4_FLOAT: u8 = 0;
+pub const CODEC_OCTAVE_2OF4_CLZ_FLOAT: u8 = 0;
 
 /// Chunk codec code (`1`): direct 2-nibbles-per-byte `NVFP4` (`E2M1`) passthrough.
-/// Used by: `quantize_safetensors_streaming`, `encode_tcas_v3_chunk_spec`, `decode_chunk_payload_any`, and `crate::runtime_exec`.
+/// Used by: `quantize_safetensors_streaming`, `encode_bitlock_v3_chunk_spec`, `decode_chunk_payload_any`, and `crate::runtime_exec`.
 /// Calls: None (constant).
 pub const CODEC_DIRECT_NVFP4: u8 = 1;
 
@@ -148,15 +148,15 @@ pub const CODEC_DIRECT_NVFP4: u8 = 1;
 /// Calls: None (constant).
 pub const CODEC_PASSTHROUGH: u8 = 2;
 
-/// Version 0.2 chunk codec code (`3`): 7-tier `TOPS-Cascade` block-tagged encoding (`CODEC_TCAS`).
-/// Used by: `quantize_safetensors_streaming`, `decode_chunk_payload_any`, `observe_tcas_payload_tiers`, and `crate::runtime_exec`.
+/// Version 0.2 chunk codec code (`3`): 7-tier `TOPS-Cascade` block-tagged encoding (`CODEC_CASCADE_V2`).
+/// Used by: `quantize_safetensors_streaming`, `decode_chunk_payload_any`, `observe_payload_quant_tiers`, and `crate::runtime_exec`.
 /// Calls: None (constant).
-pub const CODEC_TCAS: u8 = 3;
+pub const CODEC_CASCADE_V2: u8 = 3;
 
 /// Legacy chunk codec code (`4`): 7-substream `BAOST-4` `NVFP4` encoding.
-/// Used by: `decode_baost4_compact_payload`, `decode_chunk_payload_any`, and `crate::runtime_exec`.
+/// Used by: `decode_octave_2of4_clz_compact_payload`, `decode_chunk_payload_any`, and `crate::runtime_exec`.
 /// Calls: None (constant).
-pub const CODEC_BAOST4_NVFP4: u8 = 4;
+pub const CODEC_OCTAVE_2OF4_CLZ_NVFP4: u8 = 4;
 
 /// Compatibility alias for `LSI4_DESC_MAGIC_V3` (`0x3349_534C`, `"LSI3"`).
 /// Used by: `crate::stream::TENSOR_RUNTIME_DESC_MAGIC`.
@@ -171,12 +171,11 @@ pub const MULTI_CHUNK_MAGIC: u32 = LSI4_MULTI_CHUNK_MAGIC;
 /// Compatibility alias for `DESC_FLAG_HAS_W_SUM` (`1 << 4`).
 /// Used by: `crate::stream::DESC_FLAG_HAS_WSUM`.
 /// Calls: None (constant).
-pub const DESC_FLAG_HAS_WSUM: u16 = DESC_FLAG_HAS_W_SUM;
+pub const DESC_FLAG_HAS_WEIGHT_SUM: u16 = DESC_FLAG_HAS_W_SUM;
 
-/// Compatibility alias for `DESC_FLAG_HAS_POST_SCALE_S_DOWN` (`1 << 7`).
+/// Compatibility alias for `DESC_FLAG_HAS_POST_SCALE` (`1 << 7`).
 /// Used by: `crate::stream::DESC_FLAG_HAS_POST_SCALE_SDOWN`.
 /// Calls: None (constant).
-pub const DESC_FLAG_HAS_POST_SCALE_SDOWN: u16 = DESC_FLAG_HAS_POST_SCALE_S_DOWN;
 
 /// 24-byte little-endian wire header preceding every version 0.2 chunk (and forming the base of `ChunkHeaderV3`).
 ///
@@ -196,7 +195,7 @@ pub struct ChunkHeader {
     pub elem_offset: u64,
     /// Number of scalar/storage elements stored in this chunk.
     pub num_elems: u32,
-    /// Chunk codec identifier (`CODEC_PASSTHROUGH`, `CODEC_TCAS`, `CODEC_TCAS_V3`, etc.).
+    /// Chunk codec identifier (`CODEC_PASSTHROUGH`, `CODEC_CASCADE_V2`, `CODEC_BITLOCK_V3`, etc.).
     pub codec: u8,
     /// Bit flags encoding strictness (`0x01`), uniform tier (`0x02`), and `GPTQ` (`0x04`) / `AWQ` (`0x08`) transpose tags.
     pub mode_flags: u8,
@@ -273,7 +272,7 @@ impl ChunkHeader {
 pub struct ChunkHeaderV3 {
     /// 24-byte version 0.2 compatible base chunk header.
     pub base: ChunkHeader,
-    /// Bitmask of `TopsTierV3` tiers present in this chunk.
+    /// Bitmask of `QuantTierV3` tiers present in this chunk.
     pub tier_mask: u8,
     /// Orthogonal transform basis flags (`BasisFlags`) applied to this chunk.
     pub basis_flags: u8,
@@ -958,7 +957,7 @@ pub struct QuantizeSummary {
     pub vram_plane_a_reduction_pct: f64,
     pub host_plane_b_bytes: u64,
     pub host_plane_b_bits_per_weight: f64,
-    pub tops_tiers: TopsTierStats,
+    pub quant_tiers: QuantTierStats,
     pub aligned_8byte_payloads: bool,
     pub zero_decompression_on_load: bool,
     pub codec_tensor_counts: HashMap<String, usize>,
@@ -1022,13 +1021,13 @@ pub struct InspectReport {
     pub raw_structural_compression_ratio: f64,
     pub total_encoded_weights: u64,
     pub original_bits_per_weight: f64,
-    pub raw_baost4_bits_per_weight: f64,
+    pub raw_payload_bits_per_weight: f64,
     pub final_lsi4_bits_per_weight: f64,
     pub vram_plane_a_bytes: u64,
     pub vram_plane_a_bits_per_weight: f64,
     pub host_plane_b_bytes: u64,
     pub host_plane_b_bits_per_weight: f64,
-    pub tops_tiers: TopsTierStats,
+    pub quant_tiers: QuantTierStats,
     pub aligned_8byte_payloads: bool,
     pub zero_decompression_on_load: bool,
     pub original_byte_shannon_entropy_bits_per_byte: f64,
@@ -1067,7 +1066,7 @@ pub struct VerifyReport {
     pub outcome_lossless_match: bool,
     pub vram_plane_a_bytes: u64,
     pub host_plane_b_bytes: u64,
-    pub tops_tiers: TopsTierStats,
+    pub quant_tiers: QuantTierStats,
     pub elapsed_sec: f64,
     pub throughput_mib_s: f64,
     pub peak_rss_kib: u64,
@@ -1141,14 +1140,14 @@ pub(crate) fn estimate_vram_plane_a_chunk_bytes(
 }
 
 /// Stream a `.safetensors` shard into a version 0.2 (`LSI4\x02`) container in bounded `O(chunk_elems)`
-/// host RAM using `CODEC_TCAS` with 8-byte-aligned payloads and `stored_bytes <= native_bytes` fallback.
+/// host RAM using `CODEC_CASCADE_V2` with 8-byte-aligned payloads and `stored_bytes <= native_bytes` fallback.
 ///
 /// Exactness: Computes dual streaming `SHA-256` digests (`orig_safetensors_sha256` and
 /// `recon_expected_sha256`) and appends a strict-`EOF` random-access footer terminated by `LSI4END\x02`.
 ///
 /// Used by: `crate::cli::commands_quantize::run_quantize` (`--format v2`) and integration tests.
 /// Calls: `parse_safetensors_header`, `build_safetensors_header_json`, `detect_nvfp4_tensor_names`,
-/// `OutSink`, `neg_zero_canonicalize_slice`, `encode_tcas_chunk`, `fadvise_dontneed_range`,
+/// `OutSink`, `neg_zero_canonicalize_slice`, `encode_cascade_chunk`, `fadvise_dontneed_range`,
 /// `read_proc_self_rss_kib`, `hex_encode`.
 pub fn quantize_safetensors_streaming(
     input_path: &str,
@@ -1206,7 +1205,7 @@ pub fn quantize_safetensors_streaming(
 
     let mut footer_entries: Vec<FooterChunkEntry> = Vec::new();
     let mut codec_tensor_counts: HashMap<String, usize> = HashMap::new();
-    let mut tops_tiers = TopsTierStats::default();
+    let mut quant_tiers = QuantTierStats::default();
     let mut vram_plane_a_bytes = 0u64;
     let mut host_plane_b_bytes = 0u64;
     let mut native_payload_bytes = 0u64;
@@ -1291,7 +1290,7 @@ pub fn quantize_safetensors_streaming(
             let (chosen_codec, payload_vec, chunk_tier_stats, mode_flags): (
                 u8,
                 Vec<u8>,
-                TopsTierStats,
+                QuantTierStats,
                 u8,
             ) = if is_nvfp4 {
                 if bitwise_strict {
@@ -1299,11 +1298,11 @@ pub fn quantize_safetensors_streaming(
                 } else {
                     canon_buf.clear();
                     canon_buf.extend_from_slice(&raw_buf[..take_bytes]);
-                    neg_zero_canonicalize_slice(TcasInputFormat::Nvfp4, &mut canon_buf);
+                    neg_zero_canonicalize_slice(CascadeInputFormat::Nvfp4, &mut canon_buf);
                     recon_hasher.update(&canon_buf);
                 }
-                let tcas = encode_tcas_chunk(
-                    TcasInputFormat::Nvfp4,
+                let tcas = encode_cascade_chunk(
+                    CascadeInputFormat::Nvfp4,
                     &raw_buf[..take_bytes],
                     None,
                     bitwise_strict,
@@ -1313,21 +1312,21 @@ pub fn quantize_safetensors_streaming(
                     if tcas.is_uniform {
                         mflags |= 2;
                     }
-                    (CODEC_TCAS, tcas.payload, tcas.tier_stats, mflags)
+                    (CODEC_CASCADE_V2, tcas.payload, tcas.tier_stats, mflags)
                 } else {
                     let fallback_bytes = if bitwise_strict {
                         raw_buf[..take_bytes].to_vec()
                     } else {
                         canon_buf.clone()
                     };
-                    let mut st = TopsTierStats::new(TopsTier::DenseInt4);
+                    let mut st = QuantTierStats::new(QuantTier::DenseInt4);
                     st.native_bytes = take_bytes as u64;
                     st.stored_bytes = take_bytes as u64;
                     let n_blks = (take_bytes + 7) / 8;
                     for b in 0..n_blks {
                         let valid_b = (take_bytes - b * 8).min(8);
                         st.record_block(
-                            TopsTier::DenseInt4,
+                            QuantTier::DenseInt4,
                             (valid_b * 2) as u64,
                             valid_b as u64,
                         );
@@ -1340,18 +1339,18 @@ pub fn quantize_safetensors_streaming(
                 } else {
                     canon_buf.clear();
                     canon_buf.extend_from_slice(&raw_buf[..take_bytes]);
-                    neg_zero_canonicalize_slice(TcasInputFormat::Float(ff), &mut canon_buf);
+                    neg_zero_canonicalize_slice(CascadeInputFormat::Float(ff), &mut canon_buf);
                     recon_hasher.update(&canon_buf);
                 }
-                let tcas = encode_tcas_chunk(ff, &raw_buf[..take_bytes], None, bitwise_strict);
+                let tcas = encode_cascade_chunk(ff, &raw_buf[..take_bytes], None, bitwise_strict);
                 let mut mflags = if bitwise_strict { 1u8 } else { 0u8 } | 0x80u8;
                 if !tcas.passthrough_preferred && tcas.payload.len() < take_bytes {
                     if tcas.is_uniform {
                         mflags |= 2;
                     }
-                    (CODEC_TCAS, tcas.payload, tcas.tier_stats, mflags)
+                    (CODEC_CASCADE_V2, tcas.payload, tcas.tier_stats, mflags)
                 } else {
-                    let mut st = TopsTierStats::new(TopsTier::Passthrough);
+                    let mut st = QuantTierStats::new(QuantTier::Passthrough);
                     st.native_bytes = take_bytes as u64;
                     st.stored_bytes = take_bytes as u64;
                     let ne = num_elems_in_chunk as usize;
@@ -1360,7 +1359,7 @@ pub fn quantize_safetensors_streaming(
                     for b in 0..n_blks {
                         let valid_e = (ne - b * 16).min(16);
                         st.record_block(
-                            TopsTier::Passthrough,
+                            QuantTier::Passthrough,
                             valid_e as u64,
                             (valid_e * w_b) as u64,
                         );
@@ -1374,7 +1373,7 @@ pub fn quantize_safetensors_streaming(
                 }
             } else {
                 recon_hasher.update(&raw_buf[..take_bytes]);
-                let mut st = TopsTierStats::new(TopsTier::Passthrough);
+                let mut st = QuantTierStats::new(QuantTier::Passthrough);
                 st.native_bytes = take_bytes as u64;
                 st.stored_bytes = take_bytes as u64;
                 let ne = num_elems_in_chunk as usize;
@@ -1382,7 +1381,7 @@ pub fn quantize_safetensors_streaming(
                 for b in 0..n_blks {
                     let valid_e = (ne - b * 16).min(16);
                     st.record_block(
-                        TopsTier::Passthrough,
+                        QuantTier::Passthrough,
                         valid_e as u64,
                         (valid_e * elem_byte_step) as u64,
                     );
@@ -1398,17 +1397,17 @@ pub fn quantize_safetensors_streaming(
             debug_assert!(payload_vec.len() <= take_bytes);
             stored_payload_bytes += payload_vec.len() as u64;
             host_plane_b_bytes += payload_vec.len() as u64;
-            tops_tiers.merge(&chunk_tier_stats);
+            quant_tiers.merge(&chunk_tier_stats);
 
             let label = match chosen_codec {
-                CODEC_TCAS => "TCAS",
+                CODEC_CASCADE_V2 => "CASCADE_V2",
                 CODEC_DIRECT_NVFP4 => "DIRECT_NVFP4",
                 _ => "PASSTHROUGH",
             };
             if tensor_codec_label.is_none() {
                 tensor_codec_label = Some(label);
             } else if tensor_codec_label != Some(label) {
-                tensor_codec_label = Some("TCAS_HYBRID");
+                tensor_codec_label = Some("CASCADE_HYBRID");
             }
 
             let chunk_file_off = sink.pos();
@@ -1458,7 +1457,7 @@ pub fn quantize_safetensors_streaming(
         let final_label = if is_nvfp4 {
             format!("{}_NVFP4", tensor_codec_label.unwrap_or("DIRECT_NVFP4"))
         } else if let Some(ff) = float_fmt {
-            format!("{}_{}", tensor_codec_label.unwrap_or("TCAS"), ff.short_name())
+            format!("{}_{}", tensor_codec_label.unwrap_or("CASCADE_V2"), ff.short_name())
         } else {
             format!(
                 "{}_{}",
@@ -1523,7 +1522,7 @@ pub fn quantize_safetensors_streaming(
             * 100.0,
         host_plane_b_bytes,
         host_plane_b_bits_per_weight: (host_plane_b_bytes as f64 * 8.0) / w_denom,
-        tops_tiers,
+        quant_tiers,
         aligned_8byte_payloads: true,
         zero_decompression_on_load: true,
         codec_tensor_counts,
@@ -1534,15 +1533,15 @@ pub fn quantize_safetensors_streaming(
     })
 }
 
-/// Encode a single chunk for `LSI4\x03` via `encode_tcas_v3` (`CODEC_TCAS_V3`), falling back to
+/// Encode a single chunk for `LSI4\x03` via `encode_bitlock_v3` (`CODEC_BITLOCK_V3`), falling back to
 /// `CODEC_DIRECT_NVFP4` (when `FP4` is permitted) or `CODEC_PASSTHROUGH` whenever `stored >= native_bytes`
 /// or `role.is_mandatory_exact_keep()` applies on small tensors.
 ///
-/// Used by: `quantize_safetensors_streaming_v3` and `crate::stream::encode_tcas_v3_chunk_spec`.
+/// Used by: `quantize_safetensors_streaming_v3` and `crate::stream::encode_bitlock_v3_chunk_spec`.
 /// Calls: `DtypeCode::from_u8`, `resolve_tensor_encode_policy`, `canonical_neg_zero_flush`,
-/// `DisabledDtypesMask::allows_fp4`, `encode_tcas_v3`.
+/// `DisabledDtypesMask::allows_fp4`, `encode_bitlock_v3`.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn encode_tcas_v3_chunk_spec(
+pub(crate) fn encode_bitlock_v3_chunk_spec(
     tensor_name: &str,
     dtype_code: u8,
     activation_dtype: u8,
@@ -1557,11 +1556,11 @@ pub(crate) fn encode_tcas_v3_chunk_spec(
     companion_flags: u16,
     allow_h64: bool,
     tied_embed_lm_head: bool,
-    tensor_scale_s2: f32,
-    post_scale_s_down: f32,
+    tensor_scale_secondary: f32,
+    post_scale_f32: f32,
     input_scale: f32,
     downstream_alpha: f32,
-) -> Result<(u8, Vec<u8>, TopsTierStats, u8, u8, u8, TensorRuntimeDesc), String> {
+) -> Result<(u8, Vec<u8>, QuantTierStats, u8, u8, u8, TensorRuntimeDesc), String> {
     let take_bytes = raw_bytes.len();
     let dcode = DtypeCode::from_u8(dtype_code).unwrap_or(DtypeCode::Other);
     let (eff_acc, tkind, sign_seed, enable_exact_funnel) = resolve_tensor_encode_policy(
@@ -1582,7 +1581,7 @@ pub(crate) fn encode_tcas_v3_chunk_spec(
     };
     let use_24_flag = if RuntimeIntPrecisionTier::select(dtype_code, activation_dtype).uses_bfp24()
     {
-        DESC_FLAG_USE_24_XLO
+        DESC_FLAG_USE_24BIT_ACT_LOW
     } else {
         0
     };
@@ -1595,16 +1594,16 @@ pub(crate) fn encode_tcas_v3_chunk_spec(
         let use_direct_nvfp4 =
             dcode == DtypeCode::Nvfp4 && DisabledDtypesMask(disabled_dtypes_mask).allows_fp4();
         let tier = if use_direct_nvfp4 {
-            TopsTier::DenseInt4
+            QuantTier::DenseInt4
         } else {
-            TopsTier::Passthrough
+            QuantTier::Passthrough
         };
         let codec = if use_direct_nvfp4 {
             CODEC_DIRECT_NVFP4
         } else {
             CODEC_PASSTHROUGH
         };
-        let mut st = TopsTierStats::new(tier);
+        let mut st = QuantTierStats::new(tier);
         st.native_bytes = take_bytes as u64;
         st.stored_bytes = take_bytes as u64;
         let blk_cap = 16usize;
@@ -1641,8 +1640,8 @@ pub(crate) fn encode_tcas_v3_chunk_spec(
         desc.m_rows = m_rows;
         desc.k_cols = k_cols;
         desc.disabled_dtypes_mask = disabled_dtypes_mask;
-        desc.tensor_scale_s2 = tensor_scale_s2;
-        desc.post_scale_f32 = post_scale_s_down;
+        desc.tensor_scale_secondary = tensor_scale_secondary;
+        desc.post_scale_f32 = post_scale_f32;
         desc.input_scale_f32 = input_scale;
         desc.downstream_alpha_f32 = downstream_alpha;
         desc.planes_byte_len = take_bytes as u64;
@@ -1653,10 +1652,10 @@ pub(crate) fn encode_tcas_v3_chunk_spec(
         return Ok(make_passthrough());
     }
 
-    let spec = TcasV3EncodeSpec {
+    let spec = BitLockV3EncodeSpec {
         native_dtype: dcode,
         activation_dtype,
-        role: resolve_tcas_v3_encode_role(tensor_name, role, dcode),
+        role: resolve_bitlock_v3_encode_role(tensor_name, role, dcode),
         m_rows: m_rows.max(1),
         k_cols,
         num_experts: 1,
@@ -1666,8 +1665,8 @@ pub(crate) fn encode_tcas_v3_chunk_spec(
         transform_kind: tkind,
         sign_seed_u64: sign_seed,
         dispersion_mod_b: 0,
-        tensor_scale_s2,
-        post_scale_s_down,
+        tensor_scale_secondary,
+        post_scale_f32,
         input_scale,
         downstream_alpha,
         enable_exact_funnel,
@@ -1676,7 +1675,7 @@ pub(crate) fn encode_tcas_v3_chunk_spec(
         ..Default::default()
     };
 
-    let encoded = encode_tcas_v3(&spec, raw_bytes)?;
+    let encoded = encode_bitlock_v3(&spec, raw_bytes)?;
     let conv_non_mc = role == TensorRole::Conv1dWeight
         && parse_v3_payload_directory_slice(&encoded.payload)
             .map_or(true, |(h, _)| h.block_size != 64);
@@ -1693,7 +1692,7 @@ pub(crate) fn encode_tcas_v3_chunk_spec(
         let uniform = out_desc.tier_mask.count_ones() <= 1;
         let mflags = mflags_base | if uniform { 2 } else { 0 };
         Ok((
-            CODEC_TCAS_V3,
+            CODEC_BITLOCK_V3,
             encoded.payload,
             st,
             mflags,
@@ -1706,7 +1705,7 @@ pub(crate) fn encode_tcas_v3_chunk_spec(
     }
 }
 
-/// Stream `.safetensors -> .lsi4` version 0.3 (`LSI4\x03`, `ChunkHeaderV3`, `CODEC_TCAS_V3`,
+/// Stream `.safetensors -> .lsi4` version 0.3 (`LSI4\x03`, `ChunkHeaderV3`, `CODEC_BITLOCK_V3`,
 /// `16`-row tiling, adaptive `--mem-max` budgeting, `--disable-*` filters, `CRC32C` header checksum,
 /// and `64`-byte `TensorRuntimeDesc` footer table).
 ///
@@ -1716,7 +1715,7 @@ pub(crate) fn encode_tcas_v3_chunk_spec(
 ///
 /// Used by: `quantize_model_streaming`, `crate::cli::commands_quantize::run_quantize`, and integration tests.
 /// Calls: `ensure_rlimit_nofile_4096`, `MemBudget::resolve`, `parse_safetensors_header`,
-/// `detect_all_companions`, `read_scalar_f32_from_file`, `encode_tcas_v3_chunk_spec`,
+/// `detect_all_companions`, `read_scalar_f32_from_file`, `encode_bitlock_v3_chunk_spec`,
 /// `encode_compact_st_header`, `crc32c`, `crc32c_update`, `OutSink`.
 pub fn quantize_safetensors_streaming_v3(
     input_path: &str,
@@ -1740,7 +1739,7 @@ pub fn quantize_safetensors_streaming_v3_with_threads(
 ) -> Result<QuantizeSummary, String> {
     if !opts.bitwise_strict && AccuracyMode::from_u8(opts.accuracy_mode).is_none() {
         return Err(format!(
-            "unsupported accuracy_mode {} (only lossless modes 0=strict and 1=bh7/compact are supported)",
+            "unsupported accuracy_mode {} (only lossless modes 0=strict and 1=compact/output_referred are supported)",
             opts.accuracy_mode
         ));
     }
@@ -1780,13 +1779,13 @@ pub(crate) fn quantize_safetensors_streaming_v3_inner(
             let mut flg =
                 if opts.bitwise_strict { 1u32 } else { 0u32 } | LSI4_FLAG_SLICED | LSI4_FLAG_V3;
             if opts.accuracy_mode != 0 && !opts.bitwise_strict {
-                flg |= LSI4_FLAG_BH7_APPROX;
+                flg |= LSI4_FLAG_OUTPUT_REFERRED;
             }
             (sub, hdr, flg)
         } else {
             let mut flg = if opts.bitwise_strict { 1u32 } else { 0u32 } | LSI4_FLAG_V3;
             if opts.accuracy_mode != 0 && !opts.bitwise_strict {
-                flg |= LSI4_FLAG_BH7_APPROX;
+                flg |= LSI4_FLAG_OUTPUT_REFERRED;
             }
             (all_tensors, orig_hdr_bytes, flg)
         };
@@ -1830,7 +1829,7 @@ pub(crate) fn quantize_safetensors_streaming_v3_inner(
     let mut footer_entries: Vec<FooterChunkEntry> = Vec::new();
     let mut runtime_descs: Vec<TensorRuntimeDesc> = Vec::with_capacity(tensors.len());
     let mut codec_tensor_counts: HashMap<String, usize> = HashMap::new();
-    let mut tops_tiers = TopsTierStats::default();
+    let mut quant_tiers = QuantTierStats::default();
     let mut vram_plane_a_bytes = 0u64;
     let mut host_plane_b_bytes = 0u64;
     let mut native_payload_bytes = 0u64;
@@ -1864,7 +1863,7 @@ pub(crate) fn quantize_safetensors_streaming_v3_inner(
         }
 
         let comp = companions.get(&tmeta.name);
-        let tensor_scale_s2 = comp
+        let tensor_scale_secondary = comp
             .and_then(|c| {
                 c.weight_scale_2_name
                     .as_deref()
@@ -2115,7 +2114,7 @@ pub(crate) fn quantize_safetensors_streaming_v3_inner(
                 c_tier_mask,
                 basis_flags,
                 chunk_desc,
-            ) = encode_tcas_v3_chunk_spec(
+            ) = encode_bitlock_v3_chunk_spec(
                 &tmeta.name,
                 dtype_code,
                 checkpoint_act_dtype,
@@ -2130,20 +2129,20 @@ pub(crate) fn quantize_safetensors_streaming_v3_inner(
                 comp.map_or(0, |c| c.desc_flags),
                 allow_h64,
                 tied_embed,
-                tensor_scale_s2,
+                tensor_scale_secondary,
                 1.0,
                 input_scale_f32,
                 tensor_downstream_alpha,
             )?;
             tensor_eff_acc_mode = chunk_desc.accuracy_mode;
-            if chosen_codec == CODEC_TCAS_V3 {
+            if chosen_codec == CODEC_BITLOCK_V3 {
                 mode_flags |= layout_mode_bit;
             } else if layout_mode_bit != 0 {
                 payload_vec.clear();
                 payload_vec.extend_from_slice(&raw_buf[..take_bytes]);
             }
 
-            if chosen_codec == CODEC_TCAS_V3 {
+            if chosen_codec == CODEC_BITLOCK_V3 {
                 if let Some((pa, pb)) = v3_payload_plane_a_and_b_bytes(&payload_vec) {
                     vram_plane_a_bytes += pa;
                     host_plane_b_bytes += pb;
@@ -2161,8 +2160,8 @@ pub(crate) fn quantize_safetensors_streaming_v3_inner(
 
             if opts.bitwise_strict {
                 recon_hasher.update(&raw_buf[..take_bytes]);
-            } else if opts.accuracy_mode != 0 && chosen_codec == CODEC_TCAS_V3 {
-                decode_tcas_v3_chunk_adapter(
+            } else if opts.accuracy_mode != 0 && chosen_codec == CODEC_BITLOCK_V3 {
+                decode_bitlock_v3_chunk_adapter(
                     dtype_code,
                     num_elems_in_chunk as usize,
                     take_bytes,
@@ -2175,12 +2174,12 @@ pub(crate) fn quantize_safetensors_streaming_v3_inner(
             } else if is_nvfp4 {
                 canon_buf.clear();
                 canon_buf.extend_from_slice(&raw_buf[..take_bytes]);
-                neg_zero_canonicalize_slice(TcasInputFormat::Nvfp4, &mut canon_buf);
+                neg_zero_canonicalize_slice(CascadeInputFormat::Nvfp4, &mut canon_buf);
                 recon_hasher.update(&canon_buf);
             } else if let Some(ff) = float_fmt {
                 canon_buf.clear();
                 canon_buf.extend_from_slice(&raw_buf[..take_bytes]);
-                neg_zero_canonicalize_slice(TcasInputFormat::Float(ff), &mut canon_buf);
+                neg_zero_canonicalize_slice(CascadeInputFormat::Float(ff), &mut canon_buf);
                 recon_hasher.update(&canon_buf);
             } else {
                 recon_hasher.update(&raw_buf[..take_bytes]);
@@ -2210,18 +2209,18 @@ pub(crate) fn quantize_safetensors_streaming_v3_inner(
             tensor_extra_flags |= chunk_desc.flags;
             tensor_planes_bytes += payload_vec.len() as u64;
             stored_payload_bytes += payload_vec.len() as u64;
-            tops_tiers.merge(&chunk_tier_stats);
+            quant_tiers.merge(&chunk_tier_stats);
 
             let label = match chosen_codec {
-                CODEC_TCAS_V3 => "TCAS_V3",
-                CODEC_TCAS => "TCAS",
+                CODEC_BITLOCK_V3 => "BITLOCK_V3",
+                CODEC_CASCADE_V2 => "CASCADE_V2",
                 CODEC_DIRECT_NVFP4 => "DIRECT_NVFP4",
                 _ => "PASSTHROUGH",
             };
             if tensor_codec_label.is_none() {
                 tensor_codec_label = Some(label);
             } else if tensor_codec_label != Some(label) {
-                tensor_codec_label = Some("TCAS_V3_HYBRID");
+                tensor_codec_label = Some("BITLOCK_V3_HYBRID");
             }
 
             let chunk_file_off = sink.pos();
@@ -2299,7 +2298,7 @@ pub(crate) fn quantize_safetensors_streaming_v3_inner(
         desc.num_experts = num_experts;
         desc.disabled_dtypes_mask = opts.disabled_dtypes_mask;
         desc.sign_seed_u64 = tensor_sign_seed_u64;
-        desc.tensor_scale_s2 = tensor_scale_s2;
+        desc.tensor_scale_secondary = tensor_scale_secondary;
         desc.input_scale_f32 = input_scale_f32;
         desc.downstream_alpha_f32 = shard_downstream_alphas
             .get(&tmeta.name)
@@ -2313,7 +2312,7 @@ pub(crate) fn quantize_safetensors_streaming_v3_inner(
         } else if let Some(ff) = float_fmt {
             format!(
                 "{}_{}",
-                tensor_codec_label.unwrap_or("TCAS_V3"),
+                tensor_codec_label.unwrap_or("BITLOCK_V3"),
                 ff.short_name()
             )
         } else {
@@ -2372,7 +2371,7 @@ pub(crate) fn quantize_safetensors_streaming_v3_inner(
             + 88;
         if passthrough_bytes <= in_bytes {
             let pt_flags =
-                (flags & !LSI4_FLAG_BH7_APPROX) | compact_bit | LSI4_FLAG_PASSTHROUGH_SHARD;
+                (flags & !LSI4_FLAG_OUTPUT_REFERRED) | compact_bit | LSI4_FLAG_PASSTHROUGH_SHARD;
             let mut pt_sink = OutSink::open(output_path)?;
             pt_sink.write_bytes(LSI4_V3_MAGIC)?;
             pt_sink.write_bytes(&pt_flags.to_le_bytes())?;
@@ -2390,7 +2389,7 @@ pub(crate) fn quantize_safetensors_streaming_v3_inner(
             ext_hdr[12..16].copy_from_slice(&crc.to_le_bytes());
             pt_sink.write_bytes(&ext_hdr)?;
 
-            let mut pt_tiers = TopsTierStats::new(TopsTier::Passthrough);
+            let mut pt_tiers = QuantTierStats::new(QuantTier::Passthrough);
             let mut pt_counts: HashMap<String, usize> = HashMap::new();
             let mut copy_buf = Vec::new();
             let mut pt_chunks = 0u64;
@@ -2436,7 +2435,7 @@ pub(crate) fn quantize_safetensors_streaming_v3_inner(
                 let avg_b = if nb > 0 { blen / nb } else { 0 };
                 for b in 0..nb {
                     let valid = (ne - b * blk_cap).min(blk_cap);
-                    pt_tiers.record_block(TopsTier::Passthrough, valid, avg_b);
+                    pt_tiers.record_block(QuantTier::Passthrough, valid, avg_b);
                 }
                 *pt_counts
                     .entry(format!("PASSTHROUGH_{}", tmeta.dtype))
@@ -2482,7 +2481,7 @@ pub(crate) fn quantize_safetensors_streaming_v3_inner(
                     * 100.0,
                 host_plane_b_bytes: native_payload_bytes,
                 host_plane_b_bits_per_weight: (native_payload_bytes as f64 * 8.0) / w_denom,
-                tops_tiers: pt_tiers,
+                quant_tiers: pt_tiers,
                 aligned_8byte_payloads: true,
                 zero_decompression_on_load: true,
                 codec_tensor_counts: pt_counts,
@@ -2529,7 +2528,7 @@ pub(crate) fn quantize_safetensors_streaming_v3_inner(
             * 100.0,
         host_plane_b_bytes,
         host_plane_b_bits_per_weight: (host_plane_b_bytes as f64 * 8.0) / w_denom,
-        tops_tiers,
+        quant_tiers,
         aligned_8byte_payloads: true,
         zero_decompression_on_load: true,
         codec_tensor_counts,
@@ -2569,11 +2568,11 @@ fn read_chunk_payload_len_and_body<R: Read>(r: &mut R) -> Result<(Vec<u8>, usize
     Ok((buf, orig_raw_len, 8 + stored_len + p))
 }
 
-/// Decode a legacy 7-substream `BAOST-4` payload (`CODEC_BAOST4_FLOAT` or `CODEC_BAOST4_NVFP4`) into `out_buf`.
+/// Decode a legacy 7-substream `BAOST-4` payload (`CODEC_OCTAVE_2OF4_CLZ_FLOAT` or `CODEC_OCTAVE_2OF4_CLZ_NVFP4`) into `out_buf`.
 ///
 /// Used by: `decode_chunk_payload_any`.
 /// Calls: `FloatFormat::from_dtype_code`, `decode_float_chunk`, `decode_nvfp4_chunk`.
-fn decode_baost4_compact_payload(
+fn decode_octave_2of4_clz_compact_payload(
     chdr: &ChunkHeader,
     payload: &[u8],
     out_buf: &mut Vec<u8>,
@@ -2592,22 +2591,22 @@ fn decode_baost4_compact_payload(
         pos += len;
     }
     match chdr.codec {
-        CODEC_BAOST4_FLOAT => {
+        CODEC_OCTAVE_2OF4_CLZ_FLOAT => {
             let ff = FloatFormat::from_dtype_code(chdr.dtype_code)
                 .ok_or_else(|| format!("unknown float dtype_code {}", chdr.dtype_code))?;
             decode_float_chunk(ff, chdr.num_elems as usize, &subs, out_buf)
         }
-        CODEC_BAOST4_NVFP4 => decode_nvfp4_chunk(chdr.num_elems as usize, &subs, out_buf, None),
+        CODEC_OCTAVE_2OF4_CLZ_NVFP4 => decode_nvfp4_chunk(chdr.num_elems as usize, &subs, out_buf, None),
         _ => unreachable!(),
     }
 }
 
-/// Dispatch any `.lsi4` chunk codec (`CODEC_TCAS`, `CODEC_TCAS_V3`, `CODEC_DIRECT_NVFP4`,
-/// `CODEC_PASSTHROUGH`, `CODEC_BAOST4_FLOAT`, `CODEC_BAOST4_NVFP4`) to reconstruct raw bytes in `out_buf`.
+/// Dispatch any `.lsi4` chunk codec (`CODEC_CASCADE_V2`, `CODEC_BITLOCK_V3`, `CODEC_DIRECT_NVFP4`,
+/// `CODEC_PASSTHROUGH`, `CODEC_OCTAVE_2OF4_CLZ_FLOAT`, `CODEC_OCTAVE_2OF4_CLZ_NVFP4`) to reconstruct raw bytes in `out_buf`.
 ///
 /// Used by: `dequantize_lsi4_streaming`, `verify_lsi4_against_safetensors`, `inspect_lsi4_streaming`,
 /// and `crate::runtime_exec`.
-/// Calls: `decode_tcas_chunk`, `decode_tcas_v3_chunk_adapter`, `decode_baost4_compact_payload`.
+/// Calls: `decode_cascade_chunk`, `decode_bitlock_v3_chunk_adapter`, `decode_octave_2of4_clz_compact_payload`.
 pub(crate) fn decode_chunk_payload_any(
     chdr: &ChunkHeader,
     orig_raw_len: usize,
@@ -2615,12 +2614,12 @@ pub(crate) fn decode_chunk_payload_any(
     out_buf: &mut Vec<u8>,
 ) -> Result<(), String> {
     match chdr.codec {
-        CODEC_TCAS => {
-            let tfmt = TcasInputFormat::from_dtype_code(chdr.dtype_code)
+        CODEC_CASCADE_V2 => {
+            let tfmt = CascadeInputFormat::from_dtype_code(chdr.dtype_code)
                 .ok_or_else(|| format!("unknown TCAS dtype_code {}", chdr.dtype_code))?;
-            decode_tcas_chunk(tfmt, chdr.num_elems as usize, payload, out_buf)
+            decode_cascade_chunk(tfmt, chdr.num_elems as usize, payload, out_buf)
         }
-        CODEC_TCAS_V3 => decode_tcas_v3_chunk_adapter(
+        CODEC_BITLOCK_V3 => decode_bitlock_v3_chunk_adapter(
             chdr.dtype_code,
             chdr.num_elems as usize,
             orig_raw_len,
@@ -2633,8 +2632,8 @@ pub(crate) fn decode_chunk_payload_any(
             out_buf.extend_from_slice(payload);
             Ok(())
         }
-        CODEC_BAOST4_FLOAT | CODEC_BAOST4_NVFP4 => {
-            decode_baost4_compact_payload(chdr, payload, out_buf)
+        CODEC_OCTAVE_2OF4_CLZ_FLOAT | CODEC_OCTAVE_2OF4_CLZ_NVFP4 => {
+            decode_octave_2of4_clz_compact_payload(chdr, payload, out_buf)
         }
         other => Err(format!("unknown chunk codec {}", other)),
     }
@@ -3061,7 +3060,7 @@ pub(crate) fn dequantize_lsi4_streaming_inner(
             }
             let decoded_vec: Vec<Vec<u8>> = batch
                 .par_iter()
-                .map(|(chdr, payload, orig_raw_len)| {
+                .map(|(chdr, payload, orig_raw_len)| crate::common::size_parser::with_outer_tensor_parallel_guard(|| {
                     let mut out = Vec::new();
                     decode_chunk_payload_any(&chdr.base, *orig_raw_len, payload, &mut out)?;
                     if let Some(tm) = hdr_tensors.get(chdr.base.tensor_id as usize) {
@@ -3079,7 +3078,7 @@ pub(crate) fn dequantize_lsi4_streaming_inner(
                         ));
                     }
                     Ok(out)
-                })
+                }))
                 .collect::<Result<Vec<_>, String>>()?;
             for decoded_buf in &decoded_vec {
                 sink.write_bytes(decoded_buf)?;
@@ -3258,18 +3257,18 @@ pub(crate) fn count_outcome_mismatches(dtype_code: u8, orig: &[u8], recon: &[u8]
     orig.iter().zip(recon.iter()).filter(|(a, b)| a != b).count() as u64
 }
 
-/// Accumulate per-block `TopsTierStats` across `CODEC_TCAS_V3`, `CODEC_TCAS`, `CODEC_DIRECT_NVFP4`,
+/// Accumulate per-block `QuantTierStats` across `CODEC_BITLOCK_V3`, `CODEC_CASCADE_V2`, `CODEC_DIRECT_NVFP4`,
 /// and `CODEC_PASSTHROUGH` chunk payloads during streaming verification and inspection.
 ///
 /// Used by: `RunningInspector::observe_chunk`, `verify_lsi4_against_safetensors`, and `verify_safetensors_shard`.
-/// Calls: `parse_v3_payload_directory`, `v3_plane_slice`, `TopsTierV3::from_u8`, `parse_tcas_tags`.
-pub(crate) fn observe_tcas_payload_tiers(
+/// Calls: `parse_v3_payload_directory`, `v3_plane_slice`, `QuantTierV3::from_u8`, `parse_cascade_tags`.
+pub(crate) fn observe_payload_quant_tiers(
     chdr: &ChunkHeader,
     payload: &[u8],
     decoded_bytes: &[u8],
-    tops_tiers: &mut TopsTierStats,
+    quant_tiers: &mut QuantTierStats,
 ) -> Result<(), String> {
-    if chdr.codec == CODEC_TCAS_V3 {
+    if chdr.codec == CODEC_BITLOCK_V3 {
         let (hdr, entries) = parse_v3_payload_directory(payload)?;
         let dcode = DtypeCode::from_u8(chdr.dtype_code).unwrap_or(DtypeCode::Other);
         let is_4bit = dcode.is_packed_4bit();
@@ -3281,8 +3280,8 @@ pub(crate) fn observe_tcas_payload_tiers(
         let blk_sz = (hdr.block_size as usize).max(16);
 
         if entries.is_empty() {
-            tops_tiers.native_bytes += decoded_bytes.len() as u64;
-            tops_tiers.stored_bytes += payload.len() as u64;
+            quant_tiers.native_bytes += decoded_bytes.len() as u64;
+            quant_tiers.stored_bytes += payload.len() as u64;
             let n_blks = if total_weights == 0 {
                 0
             } else {
@@ -3295,16 +3294,16 @@ pub(crate) fn observe_tcas_payload_tiers(
             };
             for blk in 0..n_blks {
                 let valid = (total_weights - blk * blk_sz).min(blk_sz);
-                tops_tiers.record_block(TopsTier::Zero, valid as u64, avg);
+                quant_tiers.record_block(QuantTier::Zero, valid as u64, avg);
             }
             return Ok(());
         }
 
-        if entries.len() == 1 && entries[0].encoding == ENC_TCAS_V2_COMPAT {
+        if entries.len() == 1 && entries[0].encoding == ENC_LEGACY_CASCADE_V2_COMPAT {
             let inner = v3_plane_slice(payload, &entries[0])?;
             let mut inner_hdr = *chdr;
-            inner_hdr.codec = CODEC_TCAS;
-            return observe_tcas_payload_tiers(&inner_hdr, inner, decoded_bytes, tops_tiers);
+            inner_hdr.codec = CODEC_CASCADE_V2;
+            return observe_payload_quant_tiers(&inner_hdr, inner, decoded_bytes, quant_tiers);
         }
 
         if entries.len() == 1
@@ -3312,17 +3311,17 @@ pub(crate) fn observe_tcas_payload_tiers(
             && (entries[0].plane_flags & PLANE_FLAG_INDEXED_BLOCKS) == 0
         {
             let tier = if dcode == DtypeCode::Nvfp4 {
-                TopsTier::DenseInt4
+                QuantTier::DenseInt4
             } else {
-                TopsTier::Passthrough
+                QuantTier::Passthrough
             };
             let n_blks = if total_weights == 0 {
                 0
             } else {
                 (total_weights + blk_sz - 1) / blk_sz
             };
-            tops_tiers.native_bytes += decoded_bytes.len() as u64;
-            tops_tiers.stored_bytes += payload.len() as u64;
+            quant_tiers.native_bytes += decoded_bytes.len() as u64;
+            quant_tiers.stored_bytes += payload.len() as u64;
             let avg = if n_blks > 0 {
                 (payload.len() as u64) / (n_blks as u64)
             } else {
@@ -3330,30 +3329,30 @@ pub(crate) fn observe_tcas_payload_tiers(
             };
             for blk in 0..n_blks {
                 let valid = (total_weights - blk * blk_sz).min(blk_sz);
-                tops_tiers.record_block(tier, valid as u64, avg);
+                quant_tiers.record_block(tier, valid as u64, avg);
             }
             return Ok(());
         }
 
-        tops_tiers.native_bytes += decoded_bytes.len() as u64;
-        tops_tiers.stored_bytes += payload.len() as u64;
+        quant_tiers.native_bytes += decoded_bytes.len() as u64;
+        quant_tiers.stored_bytes += payload.len() as u64;
         let mut weights_left = total_weights;
         for e in entries.iter() {
             if e.tier_id >= 0x80 || (e.plane_flags & PLANE_FLAG_SIDEBAND) != 0 {
                 continue;
             }
-            let tier_v3 = TopsTierV3::from_u8(e.tier_id).unwrap_or(TopsTierV3::T7Fp64OrPassthrough);
+            let tier_v3 = QuantTierV3::from_u8(e.tier_id).unwrap_or(QuantTierV3::T7Fp64OrPassthrough);
             let is_f64_cascade =
                 e.elem_dtype == DTYPE_CODE_F64 && e.encoding != ENC_PASSTHROUGH;
-            let tier = tier_v3.to_legacy_tops_tier(is_f64_cascade);
+            let tier = tier_v3.to_legacy_quant_tier(is_f64_cascade);
 
             if (e.plane_flags & (PLANE_FLAG_CSR_PATCH | PLANE_FLAG_PLANE_B)) != 0 {
-                tops_tiers.tier_bytes[tier as usize] += e.byte_len_u32 as u64;
+                quant_tiers.tier_bytes[tier as usize] += e.byte_len_u32 as u64;
                 continue;
             }
 
             let count_blks = if (e.plane_flags & PLANE_FLAG_INDEXED_BLOCKS) != 0
-                && (e.plane_flags & PLANE_FLAG_SWIZZLED_EV_OD) == 0
+                && (e.plane_flags & PLANE_FLAG_SWIZZLED_EVEN_ODD) == 0
             {
                 let ps = v3_plane_slice(payload, e)?;
                 if ps.len() >= 4 {
@@ -3371,39 +3370,39 @@ pub(crate) fn observe_tcas_payload_tiers(
             for _ in 0..count_blks {
                 let w = weights_left.min(blk_sz);
                 weights_left -= w;
-                tops_tiers.record_block(tier, w as u64, avg_b);
+                quant_tiers.record_block(tier, w as u64, avg_b);
             }
         }
         return Ok(());
     }
 
-    if chdr.codec == CODEC_TCAS {
+    if chdr.codec == CODEC_CASCADE_V2 {
         if payload.is_empty() {
             return Ok(());
         }
         let flags = payload[0];
-        let tfmt = TcasInputFormat::from_dtype_code(chdr.dtype_code)
+        let tfmt = CascadeInputFormat::from_dtype_code(chdr.dtype_code)
             .ok_or_else(|| format!("unknown TCAS dtype_code {}", chdr.dtype_code))?;
         let (num_items, weights_per_elem, native_blk_cap) = match tfmt {
-            TcasInputFormat::Nvfp4 => (chdr.num_elems as usize, 2usize, 8usize),
-            TcasInputFormat::Float(_ff) => (chdr.num_elems as usize, 1usize, 16usize),
+            CascadeInputFormat::Nvfp4 => (chdr.num_elems as usize, 2usize, 8usize),
+            CascadeInputFormat::Float(_ff) => (chdr.num_elems as usize, 1usize, 16usize),
         };
         let num_blocks = if num_items == 0 {
             0
         } else {
             (num_items + native_blk_cap - 1) / native_blk_cap
         };
-        tops_tiers.native_bytes += decoded_bytes.len() as u64;
-        tops_tiers.stored_bytes += payload.len() as u64;
+        quant_tiers.native_bytes += decoded_bytes.len() as u64;
+        quant_tiers.stored_bytes += payload.len() as u64;
         if num_blocks == 0 {
             return Ok(());
         }
         let avg_blk_bytes = (payload.len() as u64) / (num_blocks as u64).max(1);
-        let (tag_reader, _) = parse_tcas_tags(flags, num_blocks, &payload[1..])?;
+        let (tag_reader, _) = parse_cascade_tags(flags, num_blocks, &payload[1..])?;
         for blk in 0..num_blocks {
             let tier = tag_reader.tier_at(blk)?;
             let valid_items = (num_items - blk * native_blk_cap).min(native_blk_cap);
-            tops_tiers.record_block(
+            quant_tiers.record_block(
                 tier,
                 (valid_items * weights_per_elem) as u64,
                 avg_blk_bytes,
@@ -3413,9 +3412,9 @@ pub(crate) fn observe_tcas_payload_tiers(
     }
 
     let tier = if chdr.codec == CODEC_DIRECT_NVFP4 {
-        TopsTier::DenseInt4
+        QuantTier::DenseInt4
     } else {
-        TopsTier::Passthrough
+        QuantTier::Passthrough
     };
     let (items, blk_cap, wpe) = if chdr.dtype_code == DTYPE_CODE_NVFP4 {
         (chdr.num_elems as usize, 8usize, 2usize)
@@ -3427,8 +3426,8 @@ pub(crate) fn observe_tcas_payload_tiers(
     } else {
         (items + blk_cap - 1) / blk_cap
     };
-    tops_tiers.native_bytes += decoded_bytes.len() as u64;
-    tops_tiers.stored_bytes += payload.len() as u64;
+    quant_tiers.native_bytes += decoded_bytes.len() as u64;
+    quant_tiers.stored_bytes += payload.len() as u64;
     let avg_bytes = if n_blks > 0 {
         (payload.len() as u64) / (n_blks as u64)
     } else {
@@ -3436,7 +3435,7 @@ pub(crate) fn observe_tcas_payload_tiers(
     };
     for blk in 0..n_blks {
         let valid = (items - blk * blk_cap).min(blk_cap);
-        tops_tiers.record_block(tier, (valid * wpe) as u64, avg_bytes);
+        quant_tiers.record_block(tier, (valid * wpe) as u64, avg_bytes);
     }
     Ok(())
 }
@@ -3468,7 +3467,7 @@ pub(crate) struct RunningInspector {
     pub orig_byte_hist: [u64; 256],
     pub orig_u16_hist: Vec<u64>,
     pub stored_byte_hist: [u64; 256],
-    pub tops_tiers: TopsTierStats,
+    pub quant_tiers: QuantTierStats,
     pub vram_plane_a_bytes: u64,
     pub host_plane_b_bytes: u64,
     pub total_weights: u64,
@@ -3503,7 +3502,7 @@ impl RunningInspector {
                 Vec::new()
             },
             stored_byte_hist: [0; 256],
-            tops_tiers: TopsTierStats::default(),
+            quant_tiers: QuantTierStats::default(),
             vram_plane_a_bytes: 0,
             host_plane_b_bytes: 0,
             total_weights: 0,
@@ -3513,11 +3512,11 @@ impl RunningInspector {
         }
     }
 
-    /// Update byte histograms, residency byte totals, and `TopsTierStats` with a single decoded chunk.
+    /// Update byte histograms, residency byte totals, and `QuantTierStats` with a single decoded chunk.
     ///
     /// Used by: `verify_lsi4_against_safetensors`, `inspect_lsi4_streaming`, and `inspect_safetensors_shard`.
     /// Calls: `DtypeCode::from_u8`, `FloatFormat::from_dtype_code`, `v3_payload_plane_a_and_b_bytes`,
-    /// `estimate_vram_plane_a_chunk_bytes`, `observe_tcas_payload_tiers`.
+    /// `estimate_vram_plane_a_chunk_bytes`, `observe_payload_quant_tiers`.
     pub(crate) fn observe_chunk(
         &mut self,
         chdr: &ChunkHeader,
@@ -3553,7 +3552,7 @@ impl RunningInspector {
             chdr.num_elems as u64
         };
         self.total_weights += w_in_chunk;
-        if chdr.codec == CODEC_TCAS_V3 {
+        if chdr.codec == CODEC_BITLOCK_V3 {
             if let Some((pa, pb)) = v3_payload_plane_a_and_b_bytes(payload) {
                 self.vram_plane_a_bytes += pa;
                 self.host_plane_b_bytes += pb;
@@ -3569,13 +3568,13 @@ impl RunningInspector {
             );
             self.host_plane_b_bytes += payload.len() as u64;
         }
-        observe_tcas_payload_tiers(chdr, payload, decoded_bytes, &mut self.tops_tiers)
+        observe_payload_quant_tiers(chdr, payload, decoded_bytes, &mut self.quant_tiers)
     }
 
     /// Consume `self` and produce the finalized `InspectReport`.
     ///
     /// Used by: `verify_lsi4_against_safetensors`, `inspect_lsi4_streaming`, and `inspect_safetensors_shard`.
-    /// Calls: `shannon_entropy_from_counts`, `read_proc_self_rss_kib`, `TopsTierStats::compute_effective_uniform_tier`.
+    /// Calls: `shannon_entropy_from_counts`, `read_proc_self_rss_kib`, `QuantTierStats::compute_effective_uniform_tier`.
     pub(crate) fn finalize(
         self,
         lsi4_input: &str,
@@ -3597,33 +3596,33 @@ impl RunningInspector {
 
         let mut pass_map = HashMap::new();
         for (idx, name) in V2_TIER_NAMES.iter().enumerate() {
-            let cnt = self.tops_tiers.tier_blocks[idx];
+            let cnt = self.quant_tiers.tier_blocks[idx];
             if cnt > 0 {
                 pass_map.insert((*name).to_string(), cnt);
             }
         }
 
-        let b_tot = self.tops_tiers.total_blocks.max(1) as f64;
+        let b_tot = self.quant_tiers.total_blocks.max(1) as f64;
         let mut q_counts = HashMap::new();
-        q_counts.insert("0_op_zero".to_string(), self.tops_tiers.tier_blocks[0]);
+        q_counts.insert("0_op_zero".to_string(), self.quant_tiers.tier_blocks[0]);
         q_counts.insert(
             "1_op_sparse_2of4".to_string(),
-            self.tops_tiers.tier_blocks[1],
+            self.quant_tiers.tier_blocks[1],
         );
         let mut rest_dense = 0u64;
         for idx in 2..8 {
-            rest_dense += self.tops_tiers.tier_blocks[idx];
+            rest_dense += self.quant_tiers.tier_blocks[idx];
         }
         q_counts.insert("2_op_disjoint_dense".to_string(), rest_dense);
 
         let mut q_shares = HashMap::new();
         q_shares.insert(
             "0_op_zero_pct".to_string(),
-            (self.tops_tiers.tier_blocks[0] as f64 / b_tot) * 100.0,
+            (self.quant_tiers.tier_blocks[0] as f64 / b_tot) * 100.0,
         );
         q_shares.insert(
             "1_op_sparse_2of4_pct".to_string(),
-            (self.tops_tiers.tier_blocks[1] as f64 / b_tot) * 100.0,
+            (self.quant_tiers.tier_blocks[1] as f64 / b_tot) * 100.0,
         );
         q_shares.insert(
             "2_op_disjoint_dense_pct".to_string(),
@@ -3633,13 +3632,13 @@ impl RunningInspector {
         let substreams = (0..8)
             .map(|i| SubstreamStats {
                 name: V2_TIER_NAMES[i].to_string(),
-                raw_bytes: self.tops_tiers.tier_elements[i],
-                stored_bytes: self.tops_tiers.tier_bytes[i],
+                raw_bytes: self.quant_tiers.tier_elements[i],
+                stored_bytes: self.quant_tiers.tier_bytes[i],
             })
             .collect();
 
         let (hwm_kib, _) = read_proc_self_rss_kib();
-        let mut stats = self.tops_tiers;
+        let mut stats = self.quant_tiers;
         stats.uniform_base_tier = stats.compute_effective_uniform_tier();
 
         InspectReport {
@@ -3660,13 +3659,13 @@ impl RunningInspector {
                 / (self.stored_payload_bytes.max(1) as f64),
             total_encoded_weights: self.total_weights,
             original_bits_per_weight: (self.orig_payload_bytes as f64 * 8.0) / w_denom,
-            raw_baost4_bits_per_weight: (self.stored_payload_bytes as f64 * 8.0) / w_denom,
+            raw_payload_bits_per_weight: (self.stored_payload_bytes as f64 * 8.0) / w_denom,
             final_lsi4_bits_per_weight: (self.stored_payload_bytes as f64 * 8.0) / w_denom,
             vram_plane_a_bytes: self.vram_plane_a_bytes,
             vram_plane_a_bits_per_weight: (self.vram_plane_a_bytes as f64 * 8.0) / w_denom,
             host_plane_b_bytes: self.host_plane_b_bytes,
             host_plane_b_bits_per_weight: (self.host_plane_b_bytes as f64 * 8.0) / w_denom,
-            tops_tiers: stats.clone(),
+            quant_tiers: stats.clone(),
             aligned_8byte_payloads: true,
             zero_decompression_on_load: true,
             original_byte_shannon_entropy_bits_per_byte: shannon_entropy_from_counts(
@@ -3789,7 +3788,7 @@ pub(crate) fn verify_lsi4_against_safetensors_inner(
     } else {
         None
     };
-    let mut fallback_tiers = TopsTierStats::default();
+    let mut fallback_tiers = QuantTierStats::default();
     let mut fallback_pa = 0u64;
     let mut fallback_pb = 0u64;
 
@@ -3811,7 +3810,7 @@ pub(crate) fn verify_lsi4_against_safetensors_inner(
             chunk_outcome_mismatches: u64,
             fallback_pa: u64,
             fallback_pb: u64,
-            chunk_tiers: TopsTierStats,
+            chunk_tiers: QuantTierStats,
         }
 
         let is_v3 = lsi4.is_v3;
@@ -3827,7 +3826,7 @@ pub(crate) fn verify_lsi4_against_safetensors_inner(
                                   outcome_mismatches: &mut u64,
                                   verified_bytes: &mut u64,
                                   inspector: &mut Option<RunningInspector>,
-                                  fallback_tiers: &mut TopsTierStats,
+                                  fallback_tiers: &mut QuantTierStats,
                                   fallback_pa: &mut u64,
                                   fallback_pb: &mut u64,
                                   chunks_seen: &mut u64|
@@ -3839,9 +3838,9 @@ pub(crate) fn verify_lsi4_against_safetensors_inner(
             let drained = std::mem::take(batch);
             let done_vec: Vec<VerifyChunkDone> = drained
                 .into_par_iter()
-                .map(|task| {
+                .map(|task| crate::common::size_parser::with_outer_tensor_parallel_guard(|| {
                     if is_v3 && disabled_mask != 0 {
-                        if task.chdr.base.codec == CODEC_TCAS_V3 {
+                        if task.chdr.base.codec == CODEC_BITLOCK_V3 {
                             validate_v3_payload_disabled_dtypes(
                                 &task.payload,
                                 task.chdr.base.dtype_code,
@@ -3894,9 +3893,9 @@ pub(crate) fn verify_lsi4_against_safetensors_inner(
                     };
                     let mut local_pa = 0u64;
                     let mut local_pb = 0u64;
-                    let mut local_tiers = TopsTierStats::default();
+                    let mut local_tiers = QuantTierStats::default();
                     if !want_inspect {
-                        if task.chdr.base.codec == CODEC_TCAS_V3 {
+                        if task.chdr.base.codec == CODEC_BITLOCK_V3 {
                             if let Some((pa, pb)) = v3_payload_plane_a_and_b_bytes(&task.payload) {
                                 local_pa = pa;
                                 local_pb = pb;
@@ -3918,7 +3917,7 @@ pub(crate) fn verify_lsi4_against_safetensors_inner(
                             );
                             local_pb = task.payload.len() as u64;
                         }
-                        observe_tcas_payload_tiers(
+                        observe_payload_quant_tiers(
                             &task.chdr.base,
                             &task.payload,
                             &decoded,
@@ -3935,7 +3934,7 @@ pub(crate) fn verify_lsi4_against_safetensors_inner(
                         fallback_pb: local_pb,
                         chunk_tiers: local_tiers,
                     })
-                })
+                }))
                 .collect::<Result<Vec<_>, String>>()?;
 
             for done in done_vec {
@@ -4023,7 +4022,7 @@ pub(crate) fn verify_lsi4_against_safetensors_inner(
         let mut orig_cmp_buf = Vec::new();
         while let Some((chdr, payload, orig_raw_len)) = lsi4.next_chunk()? {
             if lsi4.is_v3 && lsi4.disabled_dtypes_mask != 0 {
-                if chdr.base.codec == CODEC_TCAS_V3 {
+                if chdr.base.codec == CODEC_BITLOCK_V3 {
                     validate_v3_payload_disabled_dtypes(
                         &payload,
                         chdr.base.dtype_code,
@@ -4080,7 +4079,7 @@ pub(crate) fn verify_lsi4_against_safetensors_inner(
             if let Some(ref mut insp) = inspector {
                 insp.observe_chunk(&chdr.base, &payload, &decoded_buf)?;
             } else {
-                if chdr.base.codec == CODEC_TCAS_V3 {
+                if chdr.base.codec == CODEC_BITLOCK_V3 {
                     if let Some((pa, pb)) = v3_payload_plane_a_and_b_bytes(&payload) {
                         fallback_pa += pa;
                         fallback_pb += pb;
@@ -4102,7 +4101,7 @@ pub(crate) fn verify_lsi4_against_safetensors_inner(
                     );
                     fallback_pb += payload.len() as u64;
                 }
-                observe_tcas_payload_tiers(&chdr.base, &payload, &decoded_buf, &mut fallback_tiers)?;
+                observe_payload_quant_tiers(&chdr.base, &payload, &decoded_buf, &mut fallback_tiers)?;
             }
             chunks_seen += 1;
         }
@@ -4122,7 +4121,7 @@ pub(crate) fn verify_lsi4_against_safetensors_inner(
     let (vram_pa, host_pb, mut tiers_rep, inspect_rep) = if let Some(insp) = inspector {
         let pa = insp.vram_plane_a_bytes;
         let pb = insp.host_plane_b_bytes;
-        let tr = insp.tops_tiers.clone();
+        let tr = insp.quant_tiers.clone();
         let rep = insp.finalize(
             lsi4_input,
             chunks_seen,
@@ -4160,7 +4159,7 @@ pub(crate) fn verify_lsi4_against_safetensors_inner(
         outcome_lossless_match: outcome_ok,
         vram_plane_a_bytes: vram_pa,
         host_plane_b_bytes: host_pb,
-        tops_tiers: tiers_rep,
+        quant_tiers: tiers_rep,
         elapsed_sec: elapsed,
         throughput_mib_s: (verified_bytes as f64 / (1024.0 * 1024.0)) / elapsed.max(1e-9),
         peak_rss_kib: hwm_kib,
@@ -4231,7 +4230,7 @@ mod tests {
                 chunk_idx: 2,
                 elem_offset: 131_072,
                 num_elems: 65_536,
-                codec: CODEC_TCAS_V3,
+                codec: CODEC_BITLOCK_V3,
                 mode_flags: 0x83,
                 n_slices: 3,
                 dtype_code: 3,

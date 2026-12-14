@@ -10,8 +10,8 @@
 #extension GL_ARB_gpu_shader_int64           : require
 #endif
 
-// gpu_vulkan/epilogue/epilogue_d2p_csr_rne.comp — Stage 3 Voronoi 1-Pass Hot Epilogue
-// & 64K-Chunked Row-CSR Merger for U-D2P-BF16(4) (0 OpTypeFloat, 0 OpUDiv, 0 tiles_buf Reads).
+// gpu_vulkan/epilogue/epilogue_bf16_two_plane_csr_rne.comp — Stage 3 Voronoi 1-Pass Hot Epilogue
+// & 64K-Chunked Row-CSR Merger for BF16 two-plane (subfmt 32) (0 OpTypeFloat, 0 OpUDiv, 0 tiles_buf Reads).
 //
 // What this shader computes:
 //   1. Loops over tokens tok = gl_WorkGroupID.y striding by gl_NumWorkGroups.y (supporting both
@@ -19,29 +19,29 @@
 //      and workgroup-uniform row_base striding by gl_NumWorkGroups.x * LSI4_VK_SPEC_LOCAL_SIZE_X.
 //   2. Routes tokens with x_nonfin_buf[tok] != 0u directly to cold fallback (since dense +0.0
 //      sentinels could mask 0 * +/-Inf -> qNaN).
-//   3. For finite activations, unpacks Stage 2 16 B D2pDirtyRecord, scans 64K-chunked Row-CSR
+//   3. For finite activations, unpacks Stage 2 16 B Bf16TwoPlaneDirtyRecord, scans 64K-chunked Row-CSR
 //      [csr_beg, csr_end) across ch = 0 .. num_chunks_64k - 1u, folds non-finite flags via
-//      branchless OR lattice, merges finite CSR leaves via d2p_dirty_merge, and emits single-step
-//      BF16 RNE directly via d2p_voronoi_dirty_gate_core13 (> 99.9999% of rows) using coalesced
+//      branchless OR lattice, merges finite CSR leaves via bf16_two_plane_dirty_merge, and emits single-step
+//      BF16 RNE directly via bf16_two_plane_voronoi_dirty_gate_core13 (> 99.9999% of rows) using coalesced
 //      non-atomic 32-bit paired stores whenever (M & 1u) == 0u && use_surv_rows == 0u (reserving
-//      atomic D2P_STORE_BF16_HALFWORD strictly for odd M, scattered survivor rows, or mixed pairs),
+//      atomic BF16_TWO_PLANE_STORE_HALFWORD strictly for odd M, scattered survivor rows, or mixed pairs),
 //      or appends uvec2(row, tok) to cold_pairs_buf via atomicAdd(cold_indirect_buf.data[0], 1u).
 //
 // Why its math is exact:
 //   Certified in UniversalVulkanRuntimeComplexity.lean (epilogue_hot_and_indirect_cold_uvec2_split_exact,
-//   voronoiDirtyGateCore13_sound, d2p_chunked_row_csr_64k_unlimited_k_exact).
+//   voronoiDirtyGateCore13_sound, bf16_two_plane_chunked_row_csr_64k_unlimited_k_exact).
 //
 // Used by:
-//   - U-D2P-BF16(4) Stage 3 hot epilogue after gemv_d2p_bf16_sdot.comp or gemm_d2p_bf16_sint8_coop.comp.
+//   - BF16 two-plane (subfmt 32) Stage 3 hot epilogue after gemv_bf16_two_plane_sdot.comp or gemm_bf16_two_plane_sint8_coop.comp.
 //
 // Calls:
-//   - Pure-integer 32-bit / Lsi4U64 helpers and D2P_STORE_BF16_OPT_PAIRED in
-//     gpu_vulkan/common/d2p_bf16_common.glsl.
+//   - Pure-integer 32-bit / Lsi4U64 helpers and BF16_TWO_PLANE_STORE_OPT_PAIRED in
+//     gpu_vulkan/common/bf16_two_plane_common.glsl.
 
 #undef LSI4_VK_USE_INT_DOT
 #define LSI4_VK_USE_INT_DOT 0
 
-#include "d2p_bf16_common.glsl"
+#include "bf16_two_plane_common.glsl"
 
 LSI4_VK_DECLARE_LOCAL_SIZE_1D()
 
@@ -88,33 +88,33 @@ layout(push_constant) uniform PushConsts {
     uint n_rows_out;
     uint tok_offset;
     uint use_surv_rows;
-} pc;
+} push_consts;
 
-uint d2p_load_bf16_halfword(uint elem) {
+uint bf16_two_plane_load_bf16_halfword(uint elem) {
     return (x_raw_buf.data[elem >> 1u] >> ((elem & 1u) << 4u)) & 0xFFFFu;
 }
 
 void main() {
-    if (pc.n_tokens == 0u || pc.n_rows_out == 0u) {
+    if (push_consts.n_tokens == 0u || push_consts.n_rows_out == 0u) {
         return;
     }
 
     uint lid = gl_LocalInvocationID.x;
     uint wg_x_base = gl_WorkGroupID.x * LSI4_VK_SPEC_LOCAL_SIZE_X;
     uint row_stride = gl_NumWorkGroups.x * LSI4_VK_SPEC_LOCAL_SIZE_X;
-    uint m_pad16 = (pc.M + 15u) & ~15u;
-    uint num_chunks_64k = (pc.K > 0u) ? ((pc.K + 65535u) >> 16u) : 0u;
-    bool can_pair_base = (pc.use_surv_rows == 0u) && ((pc.M & 1u) == 0u);
+    uint m_pad16 = (push_consts.M + 15u) & ~15u;
+    uint num_chunks_64k = (push_consts.K > 0u) ? ((push_consts.K + 65535u) >> 16u) : 0u;
+    bool can_pair_base = (push_consts.use_surv_rows == 0u) && ((push_consts.M & 1u) == 0u);
 
     [[dont_unroll]]
-    for (uint tok = gl_WorkGroupID.y; tok < pc.n_tokens; tok += gl_NumWorkGroups.y) {
-        uint x_tok_base = (pc.tok_offset + tok) * pc.K;
+    for (uint tok = gl_WorkGroupID.y; tok < push_consts.n_tokens; tok += gl_NumWorkGroups.y) {
+        uint x_tok_base = (push_consts.tok_offset + tok) * push_consts.K;
         bool tok_nonfin = (x_nonfin_buf.data[tok] != 0u);
 
         // Workgroup-uniform row_base loop so all lanes in every subgroup enter paired store uniformly.
         [[dont_unroll]]
-        for (uint row_base = wg_x_base; row_base < pc.n_rows_out; row_base += row_stride) {
-            if (pc.use_surv_rows != 0u && surv_rows_buf.data[row_base] >= pc.M) {
+        for (uint row_base = wg_x_base; row_base < push_consts.n_rows_out; row_base += row_stride) {
+            if (push_consts.use_surv_rows != 0u && surv_rows_buf.data[row_base] >= push_consts.M) {
                 break;
             }
             uint row_slot = row_base + lid;
@@ -123,17 +123,17 @@ void main() {
             bool route_cold = false;
             uint bf16_out = 0u;
 
-            if (row_slot < pc.n_rows_out) {
-                row = (pc.use_surv_rows != 0u) ? surv_rows_buf.data[row_slot] : row_slot;
-                if (row < pc.M) {
-                    if (pc.K == 0u) {
+            if (row_slot < push_consts.n_rows_out) {
+                row = (push_consts.use_surv_rows != 0u) ? surv_rows_buf.data[row_slot] : row_slot;
+                if (row < push_consts.M) {
+                    if (push_consts.K == 0u) {
                         emit_hot = true;
                         bf16_out = 0u;
                     } else if (tok_nonfin) {
                         route_cold = true;
                     } else {
-                        D2pDirtyRecord rec = d2p_unpack_dirty_record_16b(
-                            acc_dirty_buf.data[tok * pc.n_rows_out + row_slot]
+                        Bf16TwoPlaneDirtyRecord rec = bf16_two_plane_unpack_dirty_record_16b(
+                            acc_dirty_buf.data[tok * push_consts.n_rows_out + row_slot]
                         );
                         uint nf_csr = rec.nonfin;
 
@@ -147,18 +147,18 @@ void main() {
                             for (uint p = csr_beg; p < csr_end; ++p) {
                                 uint w = row_csr_buf.data[p];
                                 uint col = (ch << 16u) | (w >> 16u);
-                                if (col >= pc.K) {
+                                if (col >= push_consts.K) {
                                     continue;
                                 }
                                 uint w16 = w & 0xFFFFu;
-                                uint x16 = d2p_load_bf16_halfword(x_tok_base + col);
-                                nf_csr = d2p_nonfin_add_code2(nf_csr, d2p_bf16_prod_nonfin_flag(w16, x16));
+                                uint x16 = bf16_two_plane_load_bf16_halfword(x_tok_base + col);
+                                nf_csr = bf16_two_plane_nonfin_add_code2(nf_csr, bf16_two_plane_bf16_prod_nonfin_flag(w16, x16));
                                 if (nf_csr == 0u) {
                                     int ps, pe;
-                                    d2p_bf16_prod_leaf(w16, x16, ps, pe);
-                                    rec = d2p_dirty_merge(
+                                    bf16_two_plane_bf16_prod_leaf(w16, x16, ps, pe);
+                                    rec = bf16_two_plane_dirty_merge(
                                         rec,
-                                        d2p_dirty_record_from_leaf(StickyAccI64(lsi4_i64_from_i32(ps), pe), 0u)
+                                        bf16_two_plane_dirty_record_from_leaf(StickyAccI64(lsi4_i64_from_i32(ps), pe), 0u)
                                     );
                                 }
                             }
@@ -166,10 +166,10 @@ void main() {
 
                         if (nf_csr != 0u) {
                             emit_hot = true;
-                            bf16_out = d2p_sticky_i64_to_bf16_with_nonfin(sticky_acc_i64_zero(), nf_csr);
-                        } else if (d2p_voronoi_dirty_gate_core13(rec)) {
+                            bf16_out = bf16_two_plane_sticky_i64_to_bf16_with_nonfin(sticky_acc_i64_zero(), nf_csr);
+                        } else if (bf16_two_plane_voronoi_dirty_gate_core13(rec)) {
                             emit_hot = true;
-                            bf16_out = d2p_sticky_i64_to_bf16_rne_core13(rec.st);
+                            bf16_out = bf16_two_plane_sticky_i64_to_bf16_rne_core13(rec.st);
                         } else {
                             route_cold = true;
                         }
@@ -178,9 +178,9 @@ void main() {
             }
 
             // Subgroup-uniform coalesced 32-bit paired store when even M & contiguous; atomic fallback otherwise.
-            D2P_STORE_BF16_OPT_PAIRED(
+            BF16_TWO_PLANE_STORE_OPT_PAIRED(
                 out_bf16_buf.data,
-                tok * pc.M + row,
+                tok * push_consts.M + row,
                 bf16_out,
                 emit_hot,
                 can_pair_base

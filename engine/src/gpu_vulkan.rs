@@ -15,6 +15,6 @@ pub use crate::backends::vulkan::{
     VulkanCommandGraph, VulkanDeviceBuffer, VulkanDeviceCaps, VulkanExecProfile,
     VulkanLaunchTiming, VulkanMappedHostBuffer, VulkanNativeBf16Weights, VulkanNvfp4Weights,
     VulkanPipelineCache, VulkanSlabAllocator, VulkanStorageProfile, VulkanStreamWorkspace,
-    VulkanTcasFullBf16Weights, VulkanTcasPlaneAWeights, VulkanTier, VulkanTimelineSemaphore,
+    VulkanFullBf16Weights, VulkanFunnelPlaneAWeights, VulkanTier, VulkanTimelineSemaphore,
     VulkanTimestampQueryPool,
 };

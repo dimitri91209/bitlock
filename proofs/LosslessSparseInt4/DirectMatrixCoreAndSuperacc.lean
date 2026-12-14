@@ -10,7 +10,7 @@ Copyright (c) 2026 BitLock Maintainers & Contributors
   sticky least-significant-bit (`LSB`) integer accumulators, and AMD Zen 4
   `AVX-512 VNNI` (`_mm512_dpbusd_epi32`) unsigned bias-hoisting arithmetic:
 
-    1. **`subfmt20_eight_octave_mixed_radix_and_fine_zero_exact` (`subfmt 20`):**
+    1. **`direct8Oct_eight_octave_mixed_radix_and_fine_zero_exact` (`subfmt 20`):**
        Exact mixed-radix `INT8 + UINT4 + 2-of-4 UINT4` (`256 * q_hi8 + 16 * u_mid4 + u_lo4`)
        bijection on `[-32,768, 32,767]`, base-`256` and base-`16` Horner identities,
        simultaneous zero (`0 <-> (0, 0, 0)`) and fine-zero (`u_lo4 = 0 <-> Q % 16 = 0`)
@@ -19,7 +19,7 @@ Copyright (c) 2026 BitLock Maintainers & Contributors
        across the top `4` `BF16` octaves), exact `0x00ED9C84` `2`-of-`4` sparse fine-slice
        quad inner-product identity, and `1,936 < 2,048` byte-budget certificate.
 
-    2. **`subfmt21_byte_sm_nib_sh_bijection_exact` (`subfmt 21`):**
+    2. **`bf16_sign_mant8_byte_sm_nib_sh_bijection_exact` (`subfmt 21`):**
        Exact `1,552`-byte (`< 2,048` B native `BF16`) sign+mantissa byte `sm_byte = (sign << 7) | mant`
        and `4`-bit exponent-shift nibble `sh_nib` bijection across `e_max == 0` all-zero rows,
        `+0.0` / `-0.0` signed zeros, IEEE-754 subnormals (`exp == 0, mant != 0` via
@@ -124,7 +124,7 @@ theorem nat_or_one_eq (q : Nat) :
 /-- Decompose a `16`-bit signed integer `q16 in [-32768, 32767]` into `subfmt 20` limbs:
     signed `INT8` high slice `qHi8 = q16 >> 8`, dense unsigned `UINT4` middle slice
     `uMid4 = (q16 >> 4) & 0xF`, and sparse unsigned `UINT4` fine slice `uLo4 = q16 & 0xF`. -/
-def subfmt20Split (q16 : Int) : Int × Nat × Nat :=
+def direct8OctSplit (q16 : Int) : Int × Nat × Nat :=
   let qHi8 : Int := q16 / 256
   let rem8 : Nat := (q16 % 256).toNat
   let uMid4 : Nat := rem8 / 16
@@ -132,21 +132,21 @@ def subfmt20Split (q16 : Int) : Int × Nat × Nat :=
   (qHi8, uMid4, uLo4)
 
 /-- Direct mixed-radix reconstruction `256 * qHi8 + 16 * uMid4 + uLo4`. -/
-def subfmt20Reconstruct (qHi8 : Int) (uMid4 uLo4 : Nat) : Int :=
+def direct8OctReconstruct (qHi8 : Int) (uMid4 uLo4 : Nat) : Int :=
   256 * qHi8 + 16 * (uMid4 : Int) + (uLo4 : Int)
 
 /-- Base-`256` Horner reconstruction `256 * qHi8 + (16 * uMid4 + uLo4)`. -/
-def subfmt20Horner256 (qHi8 : Int) (uMid4 uLo4 : Nat) : Int :=
+def direct8OctHorner256 (qHi8 : Int) (uMid4 uLo4 : Nat) : Int :=
   256 * qHi8 + ((16 * uMid4 + uLo4 : Nat) : Int)
 
 /-- Two-stage base-`16` Horner reconstruction `16 * (16 * qHi8 + uMid4) + uLo4`. -/
-def subfmt20Horner16 (qHi8 : Int) (uMid4 uLo4 : Nat) : Int :=
+def direct8OctHorner16 (qHi8 : Int) (uMid4 uLo4 : Nat) : Int :=
   16 * (16 * qHi8 + (uMid4 : Int)) + (uLo4 : Int)
 
 /-- Encode a raw `BF16` (`eBits=8, pBits=7, maxOct=7`) or `FP16` (`eBits=5, pBits=10, maxOct=4`)
     weight into its signed `16`-bit dyadic integer `Q_16` relative to row `eMax`.
     Both `+0.0` and `-0.0` map to `0`. -/
-def subfmt20EncodeOctave (eBits pBits maxOct eMax raw : Nat) : Int :=
+def direct8OctEncodeOctave (eBits pBits maxOct eMax raw : Nat) : Int :=
   let magMask := 2 ^ (eBits + pBits) - 1
   if (raw &&& magMask) == 0 then 0
   else
@@ -159,7 +159,7 @@ def subfmt20EncodeOctave (eBits pBits maxOct eMax raw : Nat) : Int :=
 
 /-- Recover exact raw IEEE float bits from `(eMax, q16)` via `32`-bit `clz32` with zero
     per-element exponent bits stored (`0 -> +0.0`). -/
-def subfmt20DecodeOctaveClz (eBits pBits maxOct eMax : Nat) (q16 : Int) : Nat :=
+def direct8OctDecodeOctaveClz (eBits pBits maxOct eMax : Nat) (q16 : Int) : Nat :=
   if q16 == 0 || eMax == 0 then 0
   else
     let sign : Nat := if q16 < 0 then 1 else 0
@@ -173,7 +173,7 @@ def subfmt20DecodeOctaveClz (eBits pBits maxOct eMax : Nat) (q16 : Int) : Nat :=
     given `4` unsigned `UINT4` nibbles `(u0, u1, u2, u3)` with at most `2` nonzeros, selects one
     canonical `0x00ED9C84` index `k : Fin 6` and packed pair `(a0, a1)` (pairing `0`- or `1`-nonzero
     quads cleanly into `(0, 1)` or `(2, 3)`). -/
-def subfmt20PackSparseQuadLo4 (u0 u1 u2 u3 : Nat) : Fin 6 × Nat × Nat :=
+def direct8OctPackSparseQuadLo4 (u0 u1 u2 u3 : Nat) : Fin 6 × Nat × Nat :=
   if u2 == 0 && u3 == 0 then (⟨0, by omega⟩, u0, u1)
   else if u1 == 0 && u3 == 0 then (⟨1, by omega⟩, u0, u2)
   else if u1 == 0 && u2 == 0 then (⟨2, by omega⟩, u0, u3)
@@ -184,31 +184,31 @@ def subfmt20PackSparseQuadLo4 (u0 u1 u2 u3 : Nat) : Fin 6 × Nat × Nat :=
 /-- Total serialized byte footprint of a `[16 x 64]` `subfmt 20` Wave32 tile:
     `1,024` B (`q_hi8`) + `512` B (`u_mid4`) + `256` B (`u_lo4`) + `128` B (`vidx` selectors)
     + `16` B (`e_top` row exponents) = `1,936` B (`< 2,048` B native `BF16`/`FP16`). -/
-def subfmt20TileBytes : Nat :=
+def direct8OctTileBytes : Nat :=
   4 * 256 + 2 * 256 + 256 + 128 + 16
 
 /-- Mixed-radix `INT8 + UINT4 + UINT4` bijection, shift/mask equivalence, and zero/fine-zero
     characterization over the entire `16`-bit two's-complement range `[-32768, 32767]`. -/
-theorem subfmt20_mixed_radix_bijection :
+theorem direct8Oct_mixed_radix_bijection :
     (∀ q16 : Int, -32768 ≤ q16 → q16 ≤ 32767 →
-      let (qHi8, uMid4, uLo4) := subfmt20Split q16;
+      let (qHi8, uMid4, uLo4) := direct8OctSplit q16;
       -128 ≤ qHi8 ∧ qHi8 ≤ 127 ∧
       uMid4 < 16 ∧ uLo4 < 16 ∧
       uMid4 = ((q16 / 16) % 16).toNat ∧
       uLo4 = (q16 % 16).toNat ∧
-      subfmt20Reconstruct qHi8 uMid4 uLo4 = q16 ∧
-      subfmt20Horner256 qHi8 uMid4 uLo4 = q16 ∧
-      subfmt20Horner16 qHi8 uMid4 uLo4 = q16) ∧
+      direct8OctReconstruct qHi8 uMid4 uLo4 = q16 ∧
+      direct8OctHorner256 qHi8 uMid4 uLo4 = q16 ∧
+      direct8OctHorner16 qHi8 uMid4 uLo4 = q16) ∧
     (∀ (qHi8 : Int) (uMid4 uLo4 : Nat),
       -128 ≤ qHi8 → qHi8 ≤ 127 → uMid4 < 16 → uLo4 < 16 →
-      let q16 := subfmt20Reconstruct qHi8 uMid4 uLo4;
+      let q16 := direct8OctReconstruct qHi8 uMid4 uLo4;
       -32768 ≤ q16 ∧ q16 ≤ 32767 ∧
-      subfmt20Split q16 = (qHi8, uMid4, uLo4) ∧
+      direct8OctSplit q16 = (qHi8, uMid4, uLo4) ∧
       (q16 = 0 ↔ (qHi8 = 0 ∧ uMid4 = 0 ∧ uLo4 = 0)) ∧
       (uLo4 = 0 ↔ q16 % 16 = 0)) := by
   refine ⟨?_, ?_⟩
   · intro q16 hLo hHi
-    unfold subfmt20Split subfmt20Reconstruct subfmt20Horner256 subfmt20Horner16
+    unfold direct8OctSplit direct8OctReconstruct direct8OctHorner256 direct8OctHorner16
     dsimp only []
     have hDivMod256 : 256 * (q16 / 256) + q16 % 256 = q16 := by
       rw [Int.mul_comm]
@@ -236,7 +236,7 @@ theorem subfmt20_mixed_radix_bijection :
     · rw [hDivMod16.2]
       rfl
   · intro qHi8 uMid4 uLo4 hHiLo hHiHi hMidLt hLoLt
-    unfold subfmt20Reconstruct subfmt20Split
+    unfold direct8OctReconstruct direct8OctSplit
     dsimp only []
     let q16 : Int := 256 * qHi8 + 16 * (uMid4 : Int) + (uLo4 : Int)
     let rem8 : Nat := 16 * uMid4 + uLo4
@@ -270,38 +270,38 @@ theorem subfmt20_mixed_radix_bijection :
 /-- Generalized `clz32` octave encoding/decoding round-trip, dyadic scale identity, and
     top-`4`-octave automatic fine-zero theorem for `subfmt 20` (`pBits + maxOct = 14`,
     covering `BF16` `8`-octave `pBits=7, maxOct=7` and `FP16` `5`-octave `pBits=10, maxOct=4`). -/
-theorem subfmt20_octave_clz_roundtrip_and_scale
+theorem direct8Oct_octave_clz_roundtrip_and_scale
     (eBits pBits maxOct eMax raw : Nat)
     (hLayout : pBits + maxOct = 14 ∧ 4 ≤ maxOct ∧ 2 ≤ eBits)
     (hRaw : raw < 2 ^ (1 + eBits + pBits)) :
     (raw = 0 →
-      subfmt20EncodeOctave eBits pBits maxOct eMax raw = 0 ∧
-      subfmt20DecodeOctaveClz eBits pBits maxOct eMax 0 = 0) ∧
+      direct8OctEncodeOctave eBits pBits maxOct eMax raw = 0 ∧
+      direct8OctDecodeOctaveClz eBits pBits maxOct eMax 0 = 0) ∧
     (raw = (1 <<< (eBits + pBits)) →
-      subfmt20EncodeOctave eBits pBits maxOct eMax raw = 0) ∧
+      direct8OctEncodeOctave eBits pBits maxOct eMax raw = 0) ∧
     (1 ≤ extractExp eBits pBits raw →
       extractExp eBits pBits raw ≤ eMax →
       eMax < 2 ^ eBits →
       eMax - extractExp eBits pBits raw ≤ maxOct →
-      let q16 := subfmt20EncodeOctave eBits pBits maxOct eMax raw
+      let q16 := direct8OctEncodeOctave eBits pBits maxOct eMax raw
       let sign := extractSign eBits pBits raw
       let exp := extractExp eBits pBits raw
       let mant := extractMan pBits raw
       q16 ≠ 0 ∧
       q16.natAbs ≤ (2 ^ (pBits + 1) - 1) * (2 ^ maxOct) ∧
       -32752 ≤ q16 ∧ q16 ≤ 32752 ∧
-      subfmt20DecodeOctaveClz eBits pBits maxOct eMax q16 = raw ∧
+      direct8OctDecodeOctaveClz eBits pBits maxOct eMax q16 = raw ∧
       q16 * ((2 ^ eMax : Nat) : Int) =
         signedSignificand sign pBits mant * ((2 ^ (exp + maxOct) : Nat) : Int) ∧
-      (eMax - exp ≤ maxOct - 4 → (subfmt20Split q16).2.2 = 0)) := by
+      (eMax - exp ≤ maxOct - 4 → (direct8OctSplit q16).2.2 = 0)) := by
   rcases hLayout with ⟨hSum14, hMaxGe4, _⟩
   refine ⟨?_, ?_, ?_⟩
   · intro h0
     subst h0
-    simp [subfmt20EncodeOctave, subfmt20DecodeOctaveClz]
+    simp [direct8OctEncodeOctave, direct8OctDecodeOctaveClz]
   · intro hNegZero
     subst hNegZero
-    unfold subfmt20EncodeOctave
+    unfold direct8OctEncodeOctave
     dsimp only []
     have hMaskEq : ((1 <<< (eBits + pBits)) &&& (2 ^ (eBits + pBits) - 1)) = 0 := by
       rw [Nat.and_two_pow_sub_one_eq_mod, Nat.shiftLeft_eq, Nat.one_mul, Nat.mod_self]
@@ -408,8 +408,8 @@ theorem subfmt20_octave_clz_roundtrip_and_scale
       rw [h16, ← Nat.mul_assoc]
       exact Nat.mul_mod_left _ 16
     by_cases hs1 : sign = 1
-    · have hEnc : subfmt20EncodeOctave eBits pBits maxOct eMax raw = -(sig : Int) := by
-        unfold subfmt20EncodeOctave
+    · have hEnc : direct8OctEncodeOctave eBits pBits maxOct eMax raw = -(sig : Int) := by
+        unfold direct8OctEncodeOctave
         simp only [hbMag, Bool.false_eq_true, ↓reduceIte]
         change (if sign == 1 then -(sig : Int) else (sig : Int)) = -(sig : Int)
         rw [hs1]
@@ -420,7 +420,7 @@ theorem subfmt20_octave_clz_roundtrip_and_scale
       have hNeg : (-(sig : Int)) < 0 := by omega
       have hNatAbs : (-(sig : Int)).natAbs = sig := Int.natAbs_neg (sig : Int)
       refine ⟨hQNe0, by rw [hNatAbs]; exact hAbsMax, by omega, by omega, ?_, ?_, ?_⟩
-      · unfold subfmt20DecodeOctaveClz
+      · unfold direct8OctDecodeOctaveClz
         simp only [hbQ0, hbEMax0, Bool.or_self, Bool.false_eq_true, ↓reduceIte,
                    hNeg, hNatAbs, hShiftRec, hExpRec, hMantRec]
         rw [← hs1]
@@ -437,7 +437,7 @@ theorem subfmt20_octave_clz_roundtrip_and_scale
         apply congrArg Neg.neg
         rw [← Int.natCast_mul, ← Int.natCast_mul, hMulNat]
       · intro hTop4
-        have hSplit := (subfmt20_mixed_radix_bijection).1 (-(sig : Int)) (by omega) (by omega)
+        have hSplit := (direct8Oct_mixed_radix_bijection).1 (-(sig : Int)) (by omega) (by omega)
         dsimp only [] at hSplit
         rw [hSplit.2.2.2.2.2.1]
         have hMod0 := hTop4Div16 hTop4
@@ -451,8 +451,8 @@ theorem subfmt20_octave_clz_roundtrip_and_scale
         rfl
     · have hs0 : sign = 0 := by omega
       have hbSign1 : (sign == 1) = false := by rw [hs0]; rfl
-      have hEnc : subfmt20EncodeOctave eBits pBits maxOct eMax raw = (sig : Int) := by
-        unfold subfmt20EncodeOctave
+      have hEnc : direct8OctEncodeOctave eBits pBits maxOct eMax raw = (sig : Int) := by
+        unfold direct8OctEncodeOctave
         simp only [hbMag, Bool.false_eq_true, ↓reduceIte]
         change (if sign == 1 then -(sig : Int) else (sig : Int)) = (sig : Int)
         simp [hbSign1]
@@ -462,7 +462,7 @@ theorem subfmt20_octave_clz_roundtrip_and_scale
       have hNotNeg : ¬ ((sig : Int) < 0) := by omega
       have hNatAbs : (sig : Int).natAbs = sig := rfl
       refine ⟨hQNe0, by rw [hNatAbs]; exact hAbsMax, by omega, by omega, ?_, ?_, ?_⟩
-      · unfold subfmt20DecodeOctaveClz
+      · unfold direct8OctDecodeOctaveClz
         simp only [hbQ0, hbEMax0, Bool.or_self, Bool.false_eq_true, ↓reduceIte,
                    hNotNeg, hNatAbs, hShiftRec, hExpRec, hMantRec]
         rw [← hs0]
@@ -482,7 +482,7 @@ theorem subfmt20_octave_clz_roundtrip_and_scale
         rw [Int.natCast_mul, Int.natCast_mul] at hCast
         exact hCast
       · intro hTop4
-        have hSplit := (subfmt20_mixed_radix_bijection).1 (sig : Int) (by omega) (by omega)
+        have hSplit := (direct8Oct_mixed_radix_bijection).1 (sig : Int) (by omega) (by omega)
         dsimp only [] at hSplit
         rw [hSplit.2.2.2.2.2.1]
         have hMod0 := hTop4Div16 hTop4
@@ -490,13 +490,13 @@ theorem subfmt20_octave_clz_roundtrip_and_scale
         rw [hCastMod, hMod0]
         rfl
 
-/-- Standalone correctness of `subfmt20PackSparseQuadLo4` on any `4`-lane `UINT4` quad with
+/-- Standalone correctness of `direct8OctPackSparseQuadLo4` on any `4`-lane `UINT4` quad with
     `<= 2` nonzero lanes: emits a valid canonical `0x00ED9C84` selector, `UINT4` operands `< 16`,
     and exact `hwSparseQuadDot = denseQuadDot`. -/
-theorem subfmt20PackSparseQuadLo4_spec (l0 l1 l2 l3 : Nat) (x : QuadVec)
+theorem direct8OctPackSparseQuadLo4_spec (l0 l1 l2 l3 : Nat) (x : QuadVec)
     (hl0 : l0 < 16) (hl1 : l1 < 16) (hl2 : l2 < 16) (hl3 : l3 < 16)
     (hNnz : quadNnz ((l0 : Int), (l1 : Int), (l2 : Int), (l3 : Int)) ≤ 2) :
-    let p := subfmt20PackSparseQuadLo4 l0 l1 l2 l3
+    let p := direct8OctPackSparseQuadLo4 l0 l1 l2 l3
     isCanonical2of4Sel (lut00ED9C84 p.1) = true ∧
     p.2.1 < 16 ∧ p.2.2 < 16 ∧
     hwSparseQuadDot (p.2.1 : Int) (p.2.2 : Int) (lut00ED9C84 p.1) x =
@@ -529,7 +529,7 @@ theorem subfmt20PackSparseQuadLo4_spec (l0 l1 l2 l3 : Nat) (x : QuadVec)
       selIdx1 (lut00ED9C84 ⟨5, by decide⟩) = 3 ∧ isCanonical2of4Sel (lut00ED9C84 ⟨5, by decide⟩) = true)
   unfold quadNnz at hNnz
   dsimp only [] at hNnz
-  unfold subfmt20PackSparseQuadLo4
+  unfold direct8OctPackSparseQuadLo4
   by_cases z0 : l0 = 0 <;> by_cases z1 : l1 = 0 <;> by_cases z2 : l2 = 0 <;> by_cases z3 : l3 = 0
   · subst z0 z1 z2 z3
     simp only [beq_self_eq_true, Bool.and_self, ↓reduceIte, hwSparseQuadDot, denseQuadDot]
@@ -612,7 +612,7 @@ theorem subfmt20PackSparseQuadLo4_spec (l0 l1 l2 l3 : Nat) (x : QuadVec)
     simp only [bi0, bi1, bi2, bi3, Bool.false_eq_true, ↓reduceIte] at hNnz
     omega
 
-/-- **Primary Theorem 1 (`subfmt20_eight_octave_mixed_radix_and_fine_zero_exact`):**
+/-- **Primary Theorem 1 (`direct8Oct_eight_octave_mixed_radix_and_fine_zero_exact`):**
     Complete formal verification of `subfmt 20` (`TILE_SUBFMT_T5_DIRECT_8OCT_IU8_IU4_SP4`):
     1. Exact mixed-radix bijection `[-32768, 32767] <-> [-128, 127] × [0, 15] × [0, 15]` with
        base-`256` and base-`16` Horner reconstruction, simultaneous zero alignment
@@ -622,77 +622,77 @@ theorem subfmt20PackSparseQuadLo4_spec (l0 l1 l2 l3 : Nat) (x : QuadVec)
        dyadic scale identity, and automatic `BF16` top-`4`-octave fine-zero (`Δe <= 3 -> uLo4 = 0`),
     3. Exact `2`-of-`4` sparse fine-slice (`0x00ED9C84`) quad inner-product identity combining
        `256 * dot(qHi8, x) + 16 * dot(uMid4, x) + hwSparseQuadDot(a0, a1, sel, x) = dot(q16, x)`
-       whenever `quadNnz uLo <= 2`, plus `subfmt20TileBytes = 1936 < 2048`. -/
-theorem subfmt20_eight_octave_mixed_radix_and_fine_zero_exact :
+       whenever `quadNnz uLo <= 2`, plus `direct8OctTileBytes = 1936 < 2048`. -/
+theorem direct8Oct_eight_octave_mixed_radix_and_fine_zero_exact :
     -- (1) Full `16`-bit mixed-radix bijection, Horner reconstruction & zero / fine-zero alignment
     ((∀ q16 : Int, -32768 ≤ q16 → q16 ≤ 32767 →
-        let (qHi8, uMid4, uLo4) := subfmt20Split q16;
+        let (qHi8, uMid4, uLo4) := direct8OctSplit q16;
         -128 ≤ qHi8 ∧ qHi8 ≤ 127 ∧ uMid4 < 16 ∧ uLo4 < 16 ∧
-        subfmt20Reconstruct qHi8 uMid4 uLo4 = q16 ∧
-        subfmt20Horner256 qHi8 uMid4 uLo4 = q16 ∧
-        subfmt20Horner16 qHi8 uMid4 uLo4 = q16) ∧
+        direct8OctReconstruct qHi8 uMid4 uLo4 = q16 ∧
+        direct8OctHorner256 qHi8 uMid4 uLo4 = q16 ∧
+        direct8OctHorner16 qHi8 uMid4 uLo4 = q16) ∧
      (∀ (qHi8 : Int) (uMid4 uLo4 : Nat),
         -128 ≤ qHi8 → qHi8 ≤ 127 → uMid4 < 16 → uLo4 < 16 →
-        let q16 := subfmt20Reconstruct qHi8 uMid4 uLo4;
+        let q16 := direct8OctReconstruct qHi8 uMid4 uLo4;
         -32768 ≤ q16 ∧ q16 ≤ 32767 ∧
-        subfmt20Split q16 = (qHi8, uMid4, uLo4) ∧
+        direct8OctSplit q16 = (qHi8, uMid4, uLo4) ∧
         (q16 = 0 ↔ (qHi8 = 0 ∧ uMid4 = 0 ∧ uLo4 = 0)) ∧
         (uLo4 = 0 ↔ q16 % 16 = 0))) ∧
     -- (2) `BF16` `8`-octave lossless round-trip, injectivity & top-`4`-octave fine-zero (`0` -> `0`)
-    (subfmt20EncodeOctave 8 7 7 0 0 = 0 ∧
+    (direct8OctEncodeOctave 8 7 7 0 0 = 0 ∧
      (∀ eMax raw : Nat, raw < 65536 → 1 ≤ extractExp 8 7 raw →
         extractExp 8 7 raw ≤ eMax → eMax < 256 → eMax - extractExp 8 7 raw ≤ 7 →
-        let q16 := subfmt20EncodeOctave 8 7 7 eMax raw;
+        let q16 := direct8OctEncodeOctave 8 7 7 eMax raw;
         q16 ≠ 0 ∧ -32640 ≤ q16 ∧ q16 ≤ 32640 ∧
-        subfmt20DecodeOctaveClz 8 7 7 eMax q16 = raw ∧
-        (eMax - extractExp 8 7 raw ≤ 3 → (subfmt20Split q16).2.2 = 0)) ∧
+        direct8OctDecodeOctaveClz 8 7 7 eMax q16 = raw ∧
+        (eMax - extractExp 8 7 raw ≤ 3 → (direct8OctSplit q16).2.2 = 0)) ∧
      (∀ eMax raw1 raw2 : Nat,
         raw1 < 65536 → raw2 < 65536 → eMax < 256 →
         (raw1 = 0 ∨ (1 ≤ extractExp 8 7 raw1 ∧ extractExp 8 7 raw1 ≤ eMax ∧ eMax - extractExp 8 7 raw1 ≤ 7)) →
         (raw2 = 0 ∨ (1 ≤ extractExp 8 7 raw2 ∧ extractExp 8 7 raw2 ≤ eMax ∧ eMax - extractExp 8 7 raw2 ≤ 7)) →
-        subfmt20EncodeOctave 8 7 7 eMax raw1 = subfmt20EncodeOctave 8 7 7 eMax raw2 →
+        direct8OctEncodeOctave 8 7 7 eMax raw1 = direct8OctEncodeOctave 8 7 7 eMax raw2 →
         raw1 = raw2)) ∧
     -- (3) `FP16` `5`-octave lossless round-trip (`|Q_16| <= 32,752`)
     (∀ eMax raw : Nat, raw < 65536 → 1 ≤ extractExp 5 10 raw →
       extractExp 5 10 raw ≤ eMax → eMax < 32 → eMax - extractExp 5 10 raw ≤ 4 →
-      let q16 := subfmt20EncodeOctave 5 10 4 eMax raw;
+      let q16 := direct8OctEncodeOctave 5 10 4 eMax raw;
       q16 ≠ 0 ∧ -32752 ≤ q16 ∧ q16 ≤ 32752 ∧
-      subfmt20DecodeOctaveClz 5 10 4 eMax q16 = raw) ∧
+      direct8OctDecodeOctaveClz 5 10 4 eMax q16 = raw) ∧
     -- (4) Exact `2`-of-`4` sparse `u_lo4` (`0x00ED9C84`) quad inner-product & `1,936 < 2,048` byte budget
     ((∀ (q0 q1 q2 q3 : Int) (x : QuadVec),
         -32768 ≤ q0 ∧ q0 ≤ 32767 →
         -32768 ≤ q1 ∧ q1 ≤ 32767 →
         -32768 ≤ q2 ∧ q2 ≤ 32767 →
         -32768 ≤ q3 ∧ q3 ≤ 32767 →
-        let (h0, m0, l0) := subfmt20Split q0
-        let (h1, m1, l1) := subfmt20Split q1
-        let (h2, m2, l2) := subfmt20Split q2
-        let (h3, m3, l3) := subfmt20Split q3
+        let (h0, m0, l0) := direct8OctSplit q0
+        let (h1, m1, l1) := direct8OctSplit q1
+        let (h2, m2, l2) := direct8OctSplit q2
+        let (h3, m3, l3) := direct8OctSplit q3
         quadNnz ((l0 : Int), (l1 : Int), (l2 : Int), (l3 : Int)) ≤ 2 →
-        let (k, a0, a1) := subfmt20PackSparseQuadLo4 l0 l1 l2 l3
+        let (k, a0, a1) := direct8OctPackSparseQuadLo4 l0 l1 l2 l3
         isCanonical2of4Sel (lut00ED9C84 k) = true ∧
         a0 < 16 ∧ a1 < 16 ∧
         256 * denseQuadDot (h0, h1, h2, h3) x +
           16 * denseQuadDot ((m0 : Int), (m1 : Int), (m2 : Int), (m3 : Int)) x +
           hwSparseQuadDot (a0 : Int) (a1 : Int) (lut00ED9C84 k) x =
           denseQuadDot (q0, q1, q2, q3) x) ∧
-     (subfmt20TileBytes = 1936 ∧ 1936 < 2048)) := by
+     (direct8OctTileBytes = 1936 ∧ 1936 < 2048)) := by
   refine ⟨?_, ?_, ?_, ?_⟩
   · constructor
     · intro q16 hLo hHi
-      have hb := subfmt20_mixed_radix_bijection.1 q16 hLo hHi
+      have hb := direct8Oct_mixed_radix_bijection.1 q16 hLo hHi
       exact ⟨hb.1, hb.2.1, hb.2.2.1, hb.2.2.2.1,
              hb.2.2.2.2.2.2.1, hb.2.2.2.2.2.2.2.1, hb.2.2.2.2.2.2.2.2⟩
-    · exact subfmt20_mixed_radix_bijection.2
+    · exact direct8Oct_mixed_radix_bijection.2
   · refine ⟨rfl, ?_, ?_⟩
     · intro eMax raw hRaw hePos heLe heMaxLt hSpan
       have h65536 : 2 ^ (1 + 8 + 7) = 65536 := by decide
       have hRaw' : raw < 2 ^ (1 + 8 + 7) := by rw [h65536]; exact hRaw
-      have hc := (subfmt20_octave_clz_roundtrip_and_scale 8 7 7 eMax raw ⟨rfl, by omega, by omega⟩ hRaw').2.2
+      have hc := (direct8Oct_octave_clz_roundtrip_and_scale 8 7 7 eMax raw ⟨rfl, by omega, by omega⟩ hRaw').2.2
         hePos heLe (by simpa using heMaxLt) hSpan
       dsimp only [] at hc
       have hBound32640 : (2 ^ (7 + 1) - 1) * (2 ^ 7) = 32640 := by decide
-      have habsLe : (subfmt20EncodeOctave 8 7 7 eMax raw).natAbs ≤ 32640 := by
+      have habsLe : (direct8OctEncodeOctave 8 7 7 eMax raw).natAbs ≤ 32640 := by
         have h1 := hc.2.1
         rw [hBound32640] at h1
         exact h1
@@ -703,55 +703,55 @@ theorem subfmt20_eight_octave_mixed_radix_and_fine_zero_exact :
       · rcases hDom2 with rfl | ⟨he2Pos, he2Le, hSpan2⟩
         · rfl
         · exfalso
-          have hc2 := (subfmt20_octave_clz_roundtrip_and_scale 8 7 7 eMax raw2 ⟨rfl, by omega, by omega⟩
+          have hc2 := (direct8Oct_octave_clz_roundtrip_and_scale 8 7 7 eMax raw2 ⟨rfl, by omega, by omega⟩
             (by rw [h65536]; exact hRaw2)).2.2 he2Pos he2Le (by simpa using heMaxLt) hSpan2
-          have h0 : subfmt20EncodeOctave 8 7 7 eMax 0 = 0 := rfl
+          have h0 : direct8OctEncodeOctave 8 7 7 eMax 0 = 0 := rfl
           rw [h0] at hEqEnc
           exact hc2.1 hEqEnc.symm
       · rcases hDom2 with rfl | ⟨he2Pos, he2Le, hSpan2⟩
         · exfalso
-          have hc1 := (subfmt20_octave_clz_roundtrip_and_scale 8 7 7 eMax raw1 ⟨rfl, by omega, by omega⟩
+          have hc1 := (direct8Oct_octave_clz_roundtrip_and_scale 8 7 7 eMax raw1 ⟨rfl, by omega, by omega⟩
             (by rw [h65536]; exact hRaw1)).2.2 he1Pos he1Le (by simpa using heMaxLt) hSpan1
-          have h0 : subfmt20EncodeOctave 8 7 7 eMax 0 = 0 := rfl
+          have h0 : direct8OctEncodeOctave 8 7 7 eMax 0 = 0 := rfl
           rw [h0] at hEqEnc
           exact hc1.1 hEqEnc
-        · have hc1 := (subfmt20_octave_clz_roundtrip_and_scale 8 7 7 eMax raw1 ⟨rfl, by omega, by omega⟩
+        · have hc1 := (direct8Oct_octave_clz_roundtrip_and_scale 8 7 7 eMax raw1 ⟨rfl, by omega, by omega⟩
             (by rw [h65536]; exact hRaw1)).2.2 he1Pos he1Le (by simpa using heMaxLt) hSpan1
-          have hc2 := (subfmt20_octave_clz_roundtrip_and_scale 8 7 7 eMax raw2 ⟨rfl, by omega, by omega⟩
+          have hc2 := (direct8Oct_octave_clz_roundtrip_and_scale 8 7 7 eMax raw2 ⟨rfl, by omega, by omega⟩
             (by rw [h65536]; exact hRaw2)).2.2 he2Pos he2Le (by simpa using heMaxLt) hSpan2
           dsimp only [] at hc1 hc2
           rw [← hc1.2.2.2.2.1, hEqEnc, hc2.2.2.2.2.1]
   · intro eMax raw hRaw hePos heLe heMaxLt hSpan
     have h65536 : 2 ^ (1 + 5 + 10) = 65536 := by decide
-    have hc := (subfmt20_octave_clz_roundtrip_and_scale 5 10 4 eMax raw ⟨rfl, by omega, by omega⟩
+    have hc := (direct8Oct_octave_clz_roundtrip_and_scale 5 10 4 eMax raw ⟨rfl, by omega, by omega⟩
       (by rw [h65536]; exact hRaw)).2.2 hePos heLe (by simpa using heMaxLt) hSpan
     dsimp only [] at hc
     exact ⟨hc.1, hc.2.2.1, hc.2.2.2.1, hc.2.2.2.2.1⟩
   · refine ⟨?_, by decide⟩
     intro q0 q1 q2 q3 x hq0 hq1 hq2 hq3
     rcases x with ⟨x0, x1, x2, x3⟩
-    have hb0 := subfmt20_mixed_radix_bijection.1 q0 hq0.1 hq0.2
-    have hb1 := subfmt20_mixed_radix_bijection.1 q1 hq1.1 hq1.2
-    have hb2 := subfmt20_mixed_radix_bijection.1 q2 hq2.1 hq2.2
-    have hb3 := subfmt20_mixed_radix_bijection.1 q3 hq3.1 hq3.2
+    have hb0 := direct8Oct_mixed_radix_bijection.1 q0 hq0.1 hq0.2
+    have hb1 := direct8Oct_mixed_radix_bijection.1 q1 hq1.1 hq1.2
+    have hb2 := direct8Oct_mixed_radix_bijection.1 q2 hq2.1 hq2.2
+    have hb3 := direct8Oct_mixed_radix_bijection.1 q3 hq3.1 hq3.2
     dsimp only [] at hb0 hb1 hb2 hb3 ⊢
-    let h0 := (subfmt20Split q0).1
-    let m0 := (subfmt20Split q0).2.1
-    let l0 := (subfmt20Split q0).2.2
-    let h1 := (subfmt20Split q1).1
-    let m1 := (subfmt20Split q1).2.1
-    let l1 := (subfmt20Split q1).2.2
-    let h2 := (subfmt20Split q2).1
-    let m2 := (subfmt20Split q2).2.1
-    let l2 := (subfmt20Split q2).2.2
-    let h3 := (subfmt20Split q3).1
-    let m3 := (subfmt20Split q3).2.1
-    let l3 := (subfmt20Split q3).2.2
+    let h0 := (direct8OctSplit q0).1
+    let m0 := (direct8OctSplit q0).2.1
+    let l0 := (direct8OctSplit q0).2.2
+    let h1 := (direct8OctSplit q1).1
+    let m1 := (direct8OctSplit q1).2.1
+    let l1 := (direct8OctSplit q1).2.2
+    let h2 := (direct8OctSplit q2).1
+    let m2 := (direct8OctSplit q2).2.1
+    let l2 := (direct8OctSplit q2).2.2
+    let h3 := (direct8OctSplit q3).1
+    let m3 := (direct8OctSplit q3).2.1
+    let l3 := (direct8OctSplit q3).2.2
     intro hNnz
-    have hSpec := subfmt20PackSparseQuadLo4_spec l0 l1 l2 l3 (x0, x1, x2, x3)
+    have hSpec := direct8OctPackSparseQuadLo4_spec l0 l1 l2 l3 (x0, x1, x2, x3)
       hb0.2.2.2.1 hb1.2.2.2.1 hb2.2.2.2.1 hb3.2.2.2.1 hNnz
     dsimp only [] at hSpec
-    let p := subfmt20PackSparseQuadLo4 l0 l1 l2 l3
+    let p := direct8OctPackSparseQuadLo4 l0 l1 l2 l3
     change isCanonical2of4Sel (lut00ED9C84 p.1) = true ∧
       p.2.1 < 16 ∧ p.2.2 < 16 ∧
       256 * denseQuadDot (h0, h1, h2, h3) (x0, x1, x2, x3) +
@@ -773,39 +773,39 @@ theorem subfmt20_eight_octave_mixed_radix_and_fine_zero_exact :
 /-! ## 2. Byte-Aligned Sign-Magnitude + Exponent-Shift Nibble Bijection (`subfmt 21`) -/
 
 /-- Pack `1`-bit `sign` and `7`-bit `BF16` `mant` into `sm_byte = (sign << 7) | mant` (`0..255`). -/
-def subfmt21PackSm (sign mant : Nat) : Nat :=
+def bf16SignMant8PackSm (sign mant : Nat) : Nat :=
   (sign <<< 7) ||| mant
 
 /-- Unpack `1`-bit `sign` (`(sm_byte >> 7) & 1`) from `sm_byte`. -/
-def subfmt21UnpackSign (smByte : Nat) : Nat :=
+def bf16SignMant8UnpackSign (smByte : Nat) : Nat :=
   (smByte >>> 7) &&& 1
 
 /-- Unpack `7`-bit `mant` (`sm_byte & 0x7F`) from `sm_byte`. -/
-def subfmt21UnpackMant (smByte : Nat) : Nat :=
+def bf16SignMant8UnpackMant (smByte : Nat) : Nat :=
   smByte &&& 0x7F
 
 /-- Encode a raw `16`-bit `BF16` lane into `(smByte, shNib)` (`(s_m, s_h)`) relative to row `eTop`:
     * `eTop == 0` or `(exp == 0 && mant == 0)` (`+0.0` / `-0.0`): `(sign << 7, 0)`,
     * IEEE subnormal (`exp == 0, mant != 0`, valid when `1 <= eTop <= 14`): `((sign << 7) | mant, eTop + 1)`,
     * `15`-octave normal (`1 <= exp <= eTop`, `eTop - exp <= 14`): `((sign << 7) | mant, eTop - exp + 1)`. -/
-def subfmt21EncodeLane (eTop raw : Nat) : Nat × Nat :=
+def bf16SignMant8EncodeLane (eTop raw : Nat) : Nat × Nat :=
   let sign := extractSign 8 7 raw
   let exp := extractExp 8 7 raw
   let mant := extractMan 7 raw
   if eTop == 0 || (exp == 0 && mant == 0) then
-    (subfmt21PackSm sign 0, 0)
+    (bf16SignMant8PackSm sign 0, 0)
   else if exp == 0 then
-    (subfmt21PackSm sign mant, eTop + 1)
+    (bf16SignMant8PackSm sign mant, eTop + 1)
   else
-    (subfmt21PackSm sign mant, eTop - exp + 1)
+    (bf16SignMant8PackSm sign mant, eTop - exp + 1)
 
 /-- Reconstruct exact raw `16`-bit `BF16` bits from `(eTop, smByte, shNib)`:
     guards `eTop == 0 || shNib == 0` cleanly without underflow, and recovers BOTH `15`-octave
     normals (`1 <= shNib <= eTop`) and IEEE subnormals (`shNib = eTop + 1`, `exp = 0`) via
     the single branchless shift subtraction `exp = (eTop + 1) - shNib`. -/
-def subfmt21DecodeRaw (eTop smByte shNib : Nat) : Nat :=
-  let sign := subfmt21UnpackSign smByte
-  let mant := subfmt21UnpackMant smByte
+def bf16SignMant8DecodeRaw (eTop smByte shNib : Nat) : Nat :=
+  let sign := bf16SignMant8UnpackSign smByte
+  let mant := bf16SignMant8UnpackMant smByte
   if eTop == 0 || shNib == 0 then
     packFloatBits 8 7 sign 0 0
   else
@@ -815,11 +815,11 @@ def subfmt21DecodeRaw (eTop smByte shNib : Nat) : Nat :=
 /-- Reconstruct the exact `subfmt 21` signed dyadic integer significand `Z` at row scale
     `2^(eTop - 148)` (`0` when `eTop == 0` or `shNib == 0`, `(128 + mant) << (15 - shNib)` for
     normals `shNib <= eTop`, and `mant << (16 - shNib)` for IEEE subnormals `shNib = eTop + 1`). -/
-def subfmt21DecodeDyadicInt (eTop smByte shNib : Nat) : Int :=
+def bf16SignMant8DecodeDyadicInt (eTop smByte shNib : Nat) : Int :=
   if eTop == 0 || shNib == 0 then 0
   else
-    let sign := subfmt21UnpackSign smByte
-    let mant := subfmt21UnpackMant smByte
+    let sign := bf16SignMant8UnpackSign smByte
+    let mant := bf16SignMant8UnpackMant smByte
     let mag : Nat :=
       if shNib ≤ eTop then (128 + mant) * (2 ^ (15 - shNib))
       else mant * (2 ^ (16 - shNib))
@@ -837,20 +837,20 @@ def bf16ScaledExactInt (raw : Nat) : Int :=
 
 /-- Total serialized byte footprint of a `[16 x 64]` `subfmt 21` Wave32 tile:
     `1,024` B (`sm_byte`) + `512` B (`sh_nib`) + `16` B (`e_top` row exponents) = `1,552` B. -/
-def subfmt21TileBytes : Nat :=
+def bf16SignMant8TileBytes : Nat :=
   1024 + 512 + 16
 
 /-- Exact `8`-bit `sm_byte` bijection `{0, 1} × {0..127} <-> {0..255}`. -/
-theorem subfmt21_sm_byte_bijection :
+theorem bf16_sign_mant8_sm_byte_bijection :
     (∀ sign mant : Nat, sign < 2 → mant < 128 →
-      let sm := subfmt21PackSm sign mant
-      sm < 256 ∧ subfmt21UnpackSign sm = sign ∧ subfmt21UnpackMant sm = mant) ∧
+      let sm := bf16SignMant8PackSm sign mant
+      sm < 256 ∧ bf16SignMant8UnpackSign sm = sign ∧ bf16SignMant8UnpackMant sm = mant) ∧
     (∀ sm : Nat, sm < 256 →
-      subfmt21UnpackSign sm < 2 ∧ subfmt21UnpackMant sm < 128 ∧
-      subfmt21PackSm (subfmt21UnpackSign sm) (subfmt21UnpackMant sm) = sm) := by
+      bf16SignMant8UnpackSign sm < 2 ∧ bf16SignMant8UnpackMant sm < 128 ∧
+      bf16SignMant8PackSm (bf16SignMant8UnpackSign sm) (bf16SignMant8UnpackMant sm) = sm) := by
   refine ⟨?_, ?_⟩
   · intro sign mant hs hm
-    unfold subfmt21PackSm subfmt21UnpackSign subfmt21UnpackMant
+    unfold bf16SignMant8PackSm bf16SignMant8UnpackSign bf16SignMant8UnpackMant
     dsimp only []
     have hArith : (sign <<< 7) ||| mant = sign * 128 + mant :=
       shiftLeft_or_eq_mul_add sign mant 7 hm
@@ -863,7 +863,7 @@ theorem subfmt21_sm_byte_bijection :
     · rw [h127, Nat.and_two_pow_sub_one_eq_mod]
       omega
   · intro sm hSm
-    unfold subfmt21PackSm subfmt21UnpackSign subfmt21UnpackMant
+    unfold bf16SignMant8PackSm bf16SignMant8UnpackSign bf16SignMant8UnpackMant
     have hTwo1 : (1 : Nat) = 2 ^ 1 - 1 := rfl
     have h127 : (0x7F : Nat) = 2 ^ 7 - 1 := rfl
     rw [Nat.shiftRight_eq_div_pow, hTwo1, Nat.and_two_pow_sub_one_eq_mod,
@@ -874,43 +874,43 @@ theorem subfmt21_sm_byte_bijection :
     rw [shiftLeft_or_eq_mul_add _ _ 7 hmLt]
     omega
 
-/-- **Primary Theorem 2 (`subfmt21_byte_sm_nib_sh_bijection_exact`):**
+/-- **Primary Theorem 2 (`bf16_sign_mant8_byte_sm_nib_sh_bijection_exact`):**
     Complete formal verification of `subfmt 21` (`TILE_SUBFMT_T5_MEMSAVER_SM8_SH4`, `1,552` B/tile):
     1. Exact `sm_byte` bijection `{0, 1} × {0..127} <-> {0..255}` and `1,552 < 2,048` byte budget,
     2. Explicit `e_max == 0` guard: for any `+0.0` (`0x0000`) or `-0.0` (`0x8000`) in an `eTop = 0`
-       row, `subfmt21EncodeLane` emits `shNib = 0`, `subfmt21DecodeRaw` recovers `raw` bit-for-bit
-       without exponent underflow, and `subfmt21DecodeDyadicInt` evaluates to `0`,
-    3. Full bit-exact round-trip (`subfmt21DecodeRaw = raw`) AND zero-value-loss dyadic scale
-       identity (`subfmt21DecodeDyadicInt * 2^eTop = bf16ScaledExactInt raw * 2^14`) across ALL
+       row, `bf16SignMant8EncodeLane` emits `shNib = 0`, `bf16SignMant8DecodeRaw` recovers `raw` bit-for-bit
+       without exponent underflow, and `bf16SignMant8DecodeDyadicInt` evaluates to `0`,
+    3. Full bit-exact round-trip (`bf16SignMant8DecodeRaw = raw`) AND zero-value-loss dyadic scale
+       identity (`bf16SignMant8DecodeDyadicInt * 2^eTop = bf16ScaledExactInt raw * 2^14`) across ALL
        four lane classes when `1 <= eTop <= 254`:
        - `+0.0` (`0x0000`) and `-0.0` (`0x8000`),
        - IEEE-754 subnormals (`exp = 0, 1 <= mant <= 127`) whenever `eTop <= 14` (`shNib = eTop + 1 <= 15`),
        - All `15`-octave `BF16` normals (`1 <= exp <= eTop`, `eTop - exp <= 14`, `1 <= shNib <= 15`),
-    4. Injectivity of `subfmt21EncodeLane eTop` over the entire supported domain. -/
-theorem subfmt21_byte_sm_nib_sh_bijection_exact :
+    4. Injectivity of `bf16SignMant8EncodeLane eTop` over the entire supported domain. -/
+theorem bf16_sign_mant8_byte_sm_nib_sh_bijection_exact :
     -- (1) `sm_byte` bijection & `1,552 < 2,048` byte budget
     (((∀ sign mant : Nat, sign < 2 → mant < 128 →
-         let sm := subfmt21PackSm sign mant
-         sm < 256 ∧ subfmt21UnpackSign sm = sign ∧ subfmt21UnpackMant sm = mant) ∧
+         let sm := bf16SignMant8PackSm sign mant
+         sm < 256 ∧ bf16SignMant8UnpackSign sm = sign ∧ bf16SignMant8UnpackMant sm = mant) ∧
       (∀ sm : Nat, sm < 256 →
-         subfmt21PackSm (subfmt21UnpackSign sm) (subfmt21UnpackMant sm) = sm)) ∧
-     (subfmt21TileBytes = 1552 ∧ 1552 < 2048)) ∧
+         bf16SignMant8PackSm (bf16SignMant8UnpackSign sm) (bf16SignMant8UnpackMant sm) = sm)) ∧
+     (bf16SignMant8TileBytes = 1552 ∧ 1552 < 2048)) ∧
     -- (2) Explicit `e_max == 0` guard on `+0.0` (`0x0000`) and `-0.0` (`0x8000`)
     (∀ raw : Nat, (raw = 0x0000 ∨ raw = 0x8000) →
-      let (sm, sh) := subfmt21EncodeLane 0 raw
+      let (sm, sh) := bf16SignMant8EncodeLane 0 raw
       sm < 256 ∧ sh = 0 ∧
-      subfmt21DecodeRaw 0 sm sh = raw ∧
-      subfmt21DecodeDyadicInt 0 sm sh = 0 ∧
+      bf16SignMant8DecodeRaw 0 sm sh = raw ∧
+      bf16SignMant8DecodeDyadicInt 0 sm sh = 0 ∧
       bf16ScaledExactInt raw = 0) ∧
     -- (3) Bit-exact round-trip & zero-loss dyadic scaling across `+0.0`, `-0.0`, subnormals & `15`-octave normals
     (∀ eTop raw : Nat, 1 ≤ eTop → eTop ≤ 254 → raw < 65536 →
       ((extractExp 8 7 raw = 0 ∧ extractMan 7 raw = 0) ∨
        (extractExp 8 7 raw = 0 ∧ 1 ≤ extractMan 7 raw ∧ eTop ≤ 14) ∨
        (1 ≤ extractExp 8 7 raw ∧ extractExp 8 7 raw ≤ eTop ∧ eTop - extractExp 8 7 raw ≤ 14)) →
-      let (sm, sh) := subfmt21EncodeLane eTop raw;
+      let (sm, sh) := bf16SignMant8EncodeLane eTop raw;
       sm < 256 ∧ sh < 16 ∧
-      subfmt21DecodeRaw eTop sm sh = raw ∧
-      subfmt21DecodeDyadicInt eTop sm sh * ((2 ^ eTop : Nat) : Int) =
+      bf16SignMant8DecodeRaw eTop sm sh = raw ∧
+      bf16SignMant8DecodeDyadicInt eTop sm sh * ((2 ^ eTop : Nat) : Int) =
         bf16ScaledExactInt raw * ((2 ^ 14 : Nat) : Int)) ∧
     -- (4) Injectivity on the full supported `subfmt 21` lane domain
     (∀ eTop raw1 raw2 : Nat, 1 ≤ eTop → eTop ≤ 254 → raw1 < 65536 → raw2 < 65536 →
@@ -920,22 +920,22 @@ theorem subfmt21_byte_sm_nib_sh_bijection_exact :
       ((extractExp 8 7 raw2 = 0 ∧ extractMan 7 raw2 = 0) ∨
        (extractExp 8 7 raw2 = 0 ∧ 1 ≤ extractMan 7 raw2 ∧ eTop ≤ 14) ∨
        (1 ≤ extractExp 8 7 raw2 ∧ extractExp 8 7 raw2 ≤ eTop ∧ eTop - extractExp 8 7 raw2 ≤ 14)) →
-      subfmt21EncodeLane eTop raw1 = subfmt21EncodeLane eTop raw2 →
+      bf16SignMant8EncodeLane eTop raw1 = bf16SignMant8EncodeLane eTop raw2 →
       raw1 = raw2) := by
   have hMain : ∀ eTop raw : Nat, 1 ≤ eTop → eTop ≤ 254 → raw < 65536 →
       ((extractExp 8 7 raw = 0 ∧ extractMan 7 raw = 0) ∨
        (extractExp 8 7 raw = 0 ∧ 1 ≤ extractMan 7 raw ∧ eTop ≤ 14) ∨
        (1 ≤ extractExp 8 7 raw ∧ extractExp 8 7 raw ≤ eTop ∧ eTop - extractExp 8 7 raw ≤ 14)) →
-      let (sm, sh) := subfmt21EncodeLane eTop raw;
+      let (sm, sh) := bf16SignMant8EncodeLane eTop raw;
       sm < 256 ∧ sh < 16 ∧
-      subfmt21DecodeRaw eTop sm sh = raw ∧
-      subfmt21DecodeDyadicInt eTop sm sh * ((2 ^ eTop : Nat) : Int) =
+      bf16SignMant8DecodeRaw eTop sm sh = raw ∧
+      bf16SignMant8DecodeDyadicInt eTop sm sh * ((2 ^ eTop : Nat) : Int) =
         bf16ScaledExactInt raw * ((2 ^ 14 : Nat) : Int) := by
     intro eTop raw hePos heMax hRaw hCases
     have h65536 : 2 ^ (1 + 8 + 7) = 65536 := by decide
     have hFields := (packFloatBits_extract_bijection 8 7).1 raw (by rw [h65536]; exact hRaw)
     rcases hFields with ⟨hsLt, _, hmLt, hRawRec⟩
-    unfold subfmt21EncodeLane bf16ScaledExactInt
+    unfold bf16SignMant8EncodeLane bf16ScaledExactInt
     dsimp only []
     generalize extractSign 8 7 raw = sign at hsLt hRawRec ⊢
     generalize extractExp 8 7 raw = exp at hRawRec hCases ⊢
@@ -943,20 +943,20 @@ theorem subfmt21_byte_sm_nib_sh_bijection_exact :
     have hbETop0 : (eTop == 0) = false := beq_false_of_ne (by omega)
     rcases hCases with ⟨rfl, rfl⟩ | ⟨rfl, hMantPos, heTop14⟩ | ⟨hExpPos, hExpLe, hSpan14⟩
     · -- `+0.0` and `-0.0`
-      have hSmBij := subfmt21_sm_byte_bijection.1 sign 0 hsLt (by omega)
+      have hSmBij := bf16_sign_mant8_sm_byte_bijection.1 sign 0 hsLt (by omega)
       simp only [beq_self_eq_true, Bool.and_self, Bool.or_true, Nat.mul_zero, ↓reduceIte]
       refine ⟨hSmBij.1, by omega, ?_, ?_⟩
-      · unfold subfmt21DecodeRaw
+      · unfold bf16SignMant8DecodeRaw
         simp only [hbETop0, beq_self_eq_true, Bool.or_true, ↓reduceIte, hSmBij.2.1]
         exact hRawRec
-      · unfold subfmt21DecodeDyadicInt
+      · unfold bf16SignMant8DecodeDyadicInt
         simp only [beq_self_eq_true, Bool.or_true, ↓reduceIte]
         by_cases hs1 : sign = 1
         · subst hs1; simp
         · have hbS : (sign == 1) = false := beq_false_of_ne hs1
           simp [hbS]
     · -- IEEE subnormal (`exp = 0, 1 <= mant <= 127, 1 <= eTop <= 14`)
-      have hSmBij := subfmt21_sm_byte_bijection.1 sign mant hsLt hmLt
+      have hSmBij := bf16_sign_mant8_sm_byte_bijection.1 sign mant hsLt hmLt
       have hbMant0 : (mant == 0) = false := beq_false_of_ne (by omega)
       simp only [hbETop0, beq_self_eq_true, hbMant0, Bool.and_false, Bool.or_self,
                  Bool.false_eq_true, ↓reduceIte]
@@ -969,11 +969,11 @@ theorem subfmt21_byte_sm_nib_sh_bijection_exact :
           2 ^ (16 - (eTop + 1) + eTop) = 2 ^ 15 := congrArg (2 ^ ·) h15
           _ = 2 * 2 ^ 14 := by decide
       refine ⟨hSmBij.1, by omega, ?_, ?_⟩
-      · unfold subfmt21DecodeRaw
+      · unfold bf16SignMant8DecodeRaw
         simp only [hbETop0, hbSh0, Bool.or_self, Bool.false_eq_true, ↓reduceIte,
                    hSmBij.2.1, hSmBij.2.2, Nat.sub_self]
         exact hRawRec
-      · unfold subfmt21DecodeDyadicInt
+      · unfold bf16SignMant8DecodeDyadicInt
         simp only [hbETop0, hbSh0, Bool.or_self, Bool.false_eq_true, ↓reduceIte,
                    hSmBij.2.1, hSmBij.2.2, hNotLe]
         have hNatMul : (mant * 2 ^ (16 - (eTop + 1))) * 2 ^ eTop = (2 * mant) * 2 ^ 14 := by
@@ -986,7 +986,7 @@ theorem subfmt21_byte_sm_nib_sh_bijection_exact :
           simp only [hbS, Bool.false_eq_true, ↓reduceIte]
           rw [← Int.natCast_mul, ← Int.natCast_mul, hNatMul]
     · -- `15`-octave normal (`1 <= exp <= eTop`, `eTop - exp <= 14`)
-      have hSmBij := subfmt21_sm_byte_bijection.1 sign mant hsLt hmLt
+      have hSmBij := bf16_sign_mant8_sm_byte_bijection.1 sign mant hsLt hmLt
       have hbExp0 : (exp == 0) = false := beq_false_of_ne (by omega)
       simp only [hbETop0, hbExp0, Bool.false_and, Bool.or_self, Bool.false_eq_true, ↓reduceIte]
       have hbSh0 : (eTop - exp + 1 == 0) = false := beq_false_of_ne (by omega)
@@ -997,11 +997,11 @@ theorem subfmt21_byte_sm_nib_sh_bijection_exact :
         congr 1
         omega
       refine ⟨hSmBij.1, by omega, ?_, ?_⟩
-      · unfold subfmt21DecodeRaw
+      · unfold bf16SignMant8DecodeRaw
         simp only [hbETop0, hbSh0, Bool.or_self, Bool.false_eq_true, ↓reduceIte,
                    hSmBij.2.1, hSmBij.2.2, hExpRec]
         exact hRawRec
-      · unfold subfmt21DecodeDyadicInt
+      · unfold bf16SignMant8DecodeDyadicInt
         simp only [hbETop0, hbSh0, Bool.or_self, Bool.false_eq_true, ↓reduceIte,
                    hSmBij.2.1, hSmBij.2.2, hShLe]
         have hNatMul : ((128 + mant) * 2 ^ (15 - (eTop - exp + 1))) * 2 ^ eTop =
@@ -1014,7 +1014,7 @@ theorem subfmt21_byte_sm_nib_sh_bijection_exact :
         · have hbS : (sign == 1) = false := beq_false_of_ne hs1
           simp only [hbS, Bool.false_eq_true, ↓reduceIte]
           rw [← Int.natCast_mul, ← Int.natCast_mul, hNatMul]
-  refine ⟨⟨⟨subfmt21_sm_byte_bijection.1, fun sm hSm => (subfmt21_sm_byte_bijection.2 sm hSm).2.2⟩,
+  refine ⟨⟨⟨bf16_sign_mant8_sm_byte_bijection.1, fun sm hSm => (bf16_sign_mant8_sm_byte_bijection.2 sm hSm).2.2⟩,
           by decide⟩, ?_, hMain, ?_⟩
   · intro raw hZeroCases
     rcases hZeroCases with rfl | rfl <;> decide
@@ -1022,9 +1022,9 @@ theorem subfmt21_byte_sm_nib_sh_bijection_exact :
     have hm1 := hMain eTop raw1 hePos heMax hRaw1 hDom1
     have hm2 := hMain eTop raw2 hePos heMax hRaw2 hDom2
     dsimp only [] at hm1 hm2
-    have hDec1 : subfmt21DecodeRaw eTop (subfmt21EncodeLane eTop raw1).1 (subfmt21EncodeLane eTop raw1).2 = raw1 :=
+    have hDec1 : bf16SignMant8DecodeRaw eTop (bf16SignMant8EncodeLane eTop raw1).1 (bf16SignMant8EncodeLane eTop raw1).2 = raw1 :=
       hm1.2.2.1
-    have hDec2 : subfmt21DecodeRaw eTop (subfmt21EncodeLane eTop raw2).1 (subfmt21EncodeLane eTop raw2).2 = raw2 :=
+    have hDec2 : bf16SignMant8DecodeRaw eTop (bf16SignMant8EncodeLane eTop raw2).1 (bf16SignMant8EncodeLane eTop raw2).2 = raw2 :=
       hm2.2.2.1
     rw [← hDec1, hEq, hDec2]
 

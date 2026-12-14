@@ -69,7 +69,7 @@ USAGE:
                       [--roofline-passthrough] [--max-tensors K] [DTYPE_DISABLE_FLAGS] [--report-out <json>]
   bitlock quantize       [--config bitlock.yaml] --input <in.safetensors> --output <out.lsi4|-> [--format v3|v2]
                       [--max-memory <SIZE|auto>] [--vram-max <SIZE|auto>] [--threads <N|auto>] [--bitwise-strict]
-                      [--accuracy-mode strict|compact|bh7] [--chunk-elems N] [--max-tensors K]
+                      [--accuracy-mode strict|compact|output_referred] [--chunk-elems N] [--max-tensors K]
                       [DTYPE_DISABLE_FLAGS] [--report-out <json>]
   bitlock dequantize     [--config bitlock.yaml] --input <in.lsi4|in.safetensors|in_dir|-> --output <out.safetensors|out_dir|-> [--max-memory <SIZE|auto>] [--threads <N|auto>] [--report-out <json>]
   bitlock verify         [--config bitlock.yaml] --input <in.lsi4|in.safetensors|in_dir|-> --original <orig.safetensors|orig_dir> [--with-inspect] [--max-memory <SIZE|auto>] [--threads <N|auto>] [--report-out <json>]
@@ -148,16 +148,16 @@ impl CommonFlags {
     /// Used by: Subcommand handlers when `--config` / `-c` is present.
     /// Calls: `env::set_var`.
     pub fn apply_yaml(&mut self, cfg: &BitLockYamlConfig) -> Result<(), String> {
-        if let Some(ref rp) = cfg.rocm_path {
-            if !rp.is_empty() {
-                env::set_var("ROCM_PATH", rp);
+        if let Some(ref rocm_path) = cfg.rocm_path {
+            if !rocm_path.is_empty() {
+                env::set_var("ROCM_PATH", rocm_path);
             }
         }
-        if let Some(ref m) = cfg.max_memory {
-            self.mem_max = m.clone();
+        if let Some(ref max_memory) = cfg.max_memory {
+            self.mem_max = max_memory.clone();
         }
-        if let Some(ref v) = cfg.vram_max {
-            self.vram_max = v.clone();
+        if let Some(ref vram_max) = cfg.vram_max {
+            self.vram_max = vram_max.clone();
         }
         if let Some(t) = cfg.threads {
             self.threads = Some(t);
@@ -169,14 +169,14 @@ impl CommonFlags {
             self.bitwise_strict = bs;
             self.explicit_bitwise_strict = bs;
         }
-        if let Some(ref m) = cfg.mode {
-            let parsed = AccuracyMode::parse_str(m)
+        if let Some(ref mode_str) = cfg.mode {
+            let parsed = AccuracyMode::parse_str(mode_str)
                 .map_err(|e| format!("{} in config YAML", e))?;
             self.accuracy_mode = Some(parsed as u8);
             if parsed == AccuracyMode::StrictBitwise {
                 if cfg.bitwise_strict.is_none()
-                    || m.trim().eq_ignore_ascii_case("bitwise_strict")
-                    || m.trim().eq_ignore_ascii_case("bitwise-strict")
+                    || mode_str.trim().eq_ignore_ascii_case("bitwise_strict")
+                    || mode_str.trim().eq_ignore_ascii_case("bitwise-strict")
                 {
                     self.bitwise_strict = true;
                 }
@@ -399,7 +399,7 @@ impl CommonFlags {
         ))
     }
 
-    /// Return the effective numeric lossless accuracy mode (`0` = `StrictBitwise`, `1` = `OutputReferredBH7`).
+    /// Return the effective numeric lossless accuracy mode (`0` = `StrictBitwise`, `1` = `OutputReferred`).
     ///
     /// Used by: `run_quantize_model` and `run_quantize`.
     /// Calls: None.

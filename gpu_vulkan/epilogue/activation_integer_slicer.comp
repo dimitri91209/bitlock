@@ -59,7 +59,7 @@ layout(push_constant) uniform PushConstants {
     uint act_dtype;
     uint transform_kind;
     uint io_flags; // bit0: perm_k, bit1: sign_mask, bit2: write_nat, bit3: write_h64, bit4: write_x_f32
-} pc;
+} push_consts;
 
 struct SliceLaneInt {
     uint sign;
@@ -320,7 +320,7 @@ void pack_act_tile_record_vk_int(
                 else if (lane64 == 2u) meta_w = 0x7F800000u;
                 else if (lane64 == 3u) meta_w = pack_u16_lo_i16_hi((1u << 2u) | (prec_tier << 4u), 0);
             }
-            write_tile_word(to_h64, rec_off, LSI4_ACT_SX24_WORD + lane64, meta_w);
+            write_tile_word(to_h64, rec_off, LSI4_ACT_SCALE_X24_WORD + lane64, meta_w);
         }
     }
 
@@ -468,16 +468,16 @@ void pack_act_tile_record_vk_int(
             int mx_exp_biased = (int(mx64) - 16384) + 150;
             uint mx_word = (any_nonfin != 0u) ? 0x7F800000u
                 : ((mx_exp_biased <= 1) ? 1u : ((mx_exp_biased >= 0x7F7FFFFF) ? 0x7F7FFFFFu : uint(mx_exp_biased)));
-            write_tile_word(to_h64, rec_off, LSI4_ACT_SX24_WORD, sx24_blk_b);
-            write_tile_word(to_h64, rec_off, LSI4_ACT_SX16_WORD, sx16_blk_b);
-            write_tile_word(to_h64, rec_off, LSI4_ACT_MX_BITS_WORD, mx_word);
+            write_tile_word(to_h64, rec_off, LSI4_ACT_SCALE_X24_WORD, sx24_blk_b);
+            write_tile_word(to_h64, rec_off, LSI4_ACT_SCALE_X16_WORD, sx16_blk_b);
+            write_tile_word(to_h64, rec_off, LSI4_ACT_MAX_ABS_BITS_WORD, mx_word);
             write_tile_word(to_h64, rec_off, LSI4_ACT_FLAGS_WORD, flags_word);
         }
         if (in16 == 0u) {
             write_tile_word(to_h64, rec_off, LSI4_ACT_SUM16_OFF + q16, uint(s16));
             if (need_iu8) {
-                write_tile_word(to_h64, rec_off, LSI4_ACT_G_SX24_OFF + q16, sx24_q_b);
-                write_tile_word(to_h64, rec_off, LSI4_ACT_G_SX16_OFF + q16, sx16_q_b);
+                write_tile_word(to_h64, rec_off, LSI4_ACT_GROUP_SCALE_X24_OFF + q16, sx24_q_b);
+                write_tile_word(to_h64, rec_off, LSI4_ACT_GROUP_SCALE_X16_OFF + q16, sx16_q_b);
             }
         }
     }
@@ -491,44 +491,44 @@ void main() {
     uint blks_per_wg = LSI4_VK_SPEC_LOCAL_SIZE_X >> 6u;
     uint blk64 = gl_WorkGroupID.x * blks_per_wg + blk_in_wg;
     uint tok = gl_WorkGroupID.y;
-    uint num_b64 = (pc.K + 63u) >> 6u;
-    bool blk_active = (tok < pc.N_tokens) && (blk64 < num_b64);
+    uint num_b64 = (push_consts.K + 63u) >> 6u;
+    bool blk_active = (tok < push_consts.N_tokens) && (blk64 < num_b64);
 
     uint rec_off = (tok * num_b64 + blk64) * LSI4_GPU_ACT_TILE_U32_STRIDE;
     uint k_idx = blk64 * 64u + lane64;
-    bool has_perm = (pc.io_flags & 1u) != 0u;
-    bool has_smask = (pc.io_flags & 2u) != 0u;
-    bool write_nat = (pc.io_flags & 4u) != 0u;
-    bool write_h64 = (pc.io_flags & 8u) != 0u;
-    bool write_xf32 = (pc.io_flags & 16u) != 0u;
+    bool has_perm = (push_consts.io_flags & 1u) != 0u;
+    bool has_smask = (push_consts.io_flags & 2u) != 0u;
+    bool write_nat = (push_consts.io_flags & 4u) != 0u;
+    bool write_h64 = (push_consts.io_flags & 8u) != 0u;
+    bool write_xf32 = (push_consts.io_flags & 16u) != 0u;
 
-    uint src_k = (has_perm && blk_active && k_idx < pc.K) ? perm_k_buf.data[k_idx] : k_idx;
-    bool valid = blk_active && (k_idx < pc.K) && (src_k < pc.K);
+    uint src_k = (has_perm && blk_active && k_idx < push_consts.K) ? perm_k_buf.data[k_idx] : k_idx;
+    bool valid = blk_active && (k_idx < push_consts.K) && (src_k < push_consts.K);
 
-    bool scale_is_unit = (pc.input_scale_inv_bits == 0x3F800000u);
+    bool scale_is_unit = (push_consts.input_scale_inv_bits == 0x3F800000u);
     ActDyadicElem el = act_dyadic_zero();
     if (valid) {
-        ActDyadicElem raw_el = LSI4_LOAD_ACT_DYADIC(x_in_buf.data, tok * pc.K + src_k, pc.act_dtype);
-        el = scale_act_dyadic_elem_int(raw_el, pc.input_scale_inv_bits);
+        ActDyadicElem raw_el = LSI4_LOAD_ACT_DYADIC(x_in_buf.data, tok * push_consts.K + src_k, push_consts.act_dtype);
+        el = scale_act_dyadic_elem_int(raw_el, push_consts.input_scale_inv_bits);
     }
 
-    uint k16_anchor = (pc.transform_kind >> 8u) & 1u;
-    uint nat_views = (pc.transform_kind >> 9u) & 3u;
+    uint k16_anchor = (push_consts.transform_kind >> 8u) & 1u;
+    uint nat_views = (push_consts.transform_kind >> 9u) & 3u;
     if (nat_views == 0u) nat_views = LSI4_GPU_ACT_VIEW_BOTH;
-    uint h64_views = (pc.transform_kind >> 11u) & 3u;
+    uint h64_views = (push_consts.transform_kind >> 11u) & 3u;
     if (h64_views == 0u) h64_views = LSI4_GPU_ACT_VIEW_BOTH;
-    bool single_tok = (pc.N_tokens == 1u);
-    uint tk = pc.transform_kind & LSI4_GPU_TRANSFORM_KIND_MASK;
-    int base_qmin = scale_is_unit ? min_subnormal_quantum_exp_for_dtype(pc.act_dtype) : -149;
+    bool single_tok = (push_consts.N_tokens == 1u);
+    uint tk = push_consts.transform_kind & LSI4_GPU_TRANSFORM_KIND_MASK;
+    int base_qmin = scale_is_unit ? min_subnormal_quantum_exp_for_dtype(push_consts.act_dtype) : -149;
 
     bool need_rot_eval = write_h64 || write_xf32;
     bool is_rot = (tk != LSI4_GPU_TRANSFORM_NONE);
-    int direct_exp8 = (pc.act_dtype == LSI4_GPU_DTYPE_NVFP4) ? -1 : 0;
+    int direct_exp8 = (push_consts.act_dtype == LSI4_GPU_DTYPE_NVFP4) ? -1 : 0;
 
     bool nat_direct_i8 = false;
-    uint nat_tier = select_act_prec_tier(pc.act_dtype, pc.transform_kind, false, scale_is_unit, nat_direct_i8);
+    uint nat_tier = select_act_prec_tier(push_consts.act_dtype, push_consts.transform_kind, false, scale_is_unit, nat_direct_i8);
     int di_base = (nat_direct_i8 && valid)
-        ? LSI4_LOAD_DISCRETE_I8(x_in_buf.data, tok * pc.K + src_k, pc.act_dtype)
+        ? LSI4_LOAD_DISCRETE_I8(x_in_buf.data, tok * push_consts.K + src_k, push_consts.act_dtype)
         : 0;
 
     SliceLaneInt nat_in = slice_lane_from_dyadic(el, di_base);
@@ -542,7 +542,7 @@ void main() {
             if (valid && r_el.sig24 != 0u) {
                 uint flip = has_smask
                     ? ((sign_mask_buf.data[k_idx >> 5u] >> (k_idx & 31u)) & 1u)
-                    : sign_flip_bit_from_seed(uvec2(pc.sign_seed_lo, pc.sign_seed_hi), k_idx);
+                    : sign_flip_bit_from_seed(uvec2(push_consts.sign_seed_lo, push_consts.sign_seed_hi), k_idx);
                 if (flip != 0u) {
                     r_el.sign ^= 1u;
                 }
@@ -567,7 +567,7 @@ void main() {
     }
 
     bool h64_direct_i8 = false;
-    uint h64_tier = select_act_prec_tier(pc.act_dtype, pc.transform_kind, is_rot, scale_is_unit, h64_direct_i8);
+    uint h64_tier = select_act_prec_tier(push_consts.act_dtype, push_consts.transform_kind, is_rot, scale_is_unit, h64_direct_i8);
 
     if (write_nat) {
         pack_act_tile_record_vk_int(
@@ -596,7 +596,7 @@ layout(push_constant) uniform PushConstants {
     uint act_dtype;
     uint transform_kind;
     uint has_sign_mask;
-} pc;
+} push_consts;
 
 void main() {
     uint lid = gl_LocalInvocationID.x;
@@ -606,19 +606,19 @@ void main() {
     uint blk64 = gl_WorkGroupID.x * blks_per_wg + blk_in_wg;
     uint tok = gl_WorkGroupID.y;
     uint k_idx = blk64 * 64u + lane64;
-    bool valid = (tok < pc.N_tokens) && (k_idx < pc.K);
+    bool valid = (tok < push_consts.N_tokens) && (k_idx < push_consts.K);
 
     ActDyadicElem el = valid
-        ? LSI4_LOAD_ACT_DYADIC(x_in_buf.data, tok * pc.K + k_idx, pc.act_dtype)
+        ? LSI4_LOAD_ACT_DYADIC(x_in_buf.data, tok * push_consts.K + k_idx, push_consts.act_dtype)
         : act_dyadic_zero();
 
-    uint tk = pc.transform_kind & LSI4_GPU_TRANSFORM_KIND_MASK;
+    uint tk = push_consts.transform_kind & LSI4_GPU_TRANSFORM_KIND_MASK;
     uint out_bits = 0u;
     if (tk != LSI4_GPU_TRANSFORM_NONE) {
         if (valid && el.sig24 != 0u) {
-            uint flip = (pc.has_sign_mask != 0u)
+            uint flip = (push_consts.has_sign_mask != 0u)
                 ? ((sign_mask_buf.data[k_idx >> 5u] >> (k_idx & 31u)) & 1u)
-                : sign_flip_bit_from_seed(uvec2(pc.sign_seed_lo, pc.sign_seed_hi), k_idx);
+                : sign_flip_bit_from_seed(uvec2(push_consts.sign_seed_lo, push_consts.sign_seed_hi), k_idx);
             if (flip != 0u) {
                 el.sign ^= 1u;
             }
@@ -628,11 +628,11 @@ void main() {
         blk64_transform_dyadic_int(el, lid, tk, false, sa, nf);
         out_bits = (nf != 0u) ? 0x7FC00000u : rne_sticky_i64_to_f32_bits(sa);
     } else if (valid) {
-        out_bits = LSI4_LOAD_ACT_F32_BITS(x_in_buf.data, tok * pc.K + k_idx, pc.act_dtype);
+        out_bits = LSI4_LOAD_ACT_F32_BITS(x_in_buf.data, tok * push_consts.K + k_idx, push_consts.act_dtype);
     }
 
-    if (tok < pc.N_tokens && k_idx < pc.K_out_stride) {
-        out_f32_buf.data[tok * pc.K_out_stride + k_idx] = out_bits;
+    if (tok < push_consts.N_tokens && k_idx < push_consts.K_out_stride) {
+        out_f32_buf.data[tok * push_consts.K_out_stride + k_idx] = out_bits;
     }
 }
 

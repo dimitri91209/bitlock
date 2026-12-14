@@ -161,15 +161,15 @@ pub fn read_safetensors_header_from_file(
     path: &Path,
 ) -> Result<(usize, Vec<u8>, Vec<SafetensorsTensorMeta>, Option<Value>), String> {
     let mut f = File::open(path).map_err(|e| format!("failed opening '{}': {}", path.display(), e))?;
-    let mut hb = [0u8; 8];
-    f.read_exact(&mut hb)
+    let mut header_len_bytes = [0u8; 8];
+    f.read_exact(&mut header_len_bytes)
         .map_err(|e| format!("failed reading header len of '{}': {}", path.display(), e))?;
-    let hlen = u64::from_le_bytes(hb) as usize;
-    let mut raw = vec![0u8; hlen];
+    let header_byte_len = u64::from_le_bytes(header_len_bytes) as usize;
+    let mut raw = vec![0u8; header_byte_len];
     f.read_exact(&mut raw)
         .map_err(|e| format!("failed reading header JSON of '{}': {}", path.display(), e))?;
     let (tensors, meta) = parse_safetensors_header(&raw)?;
-    Ok((hlen, raw, tensors, meta))
+    Ok((header_byte_len, raw, tensors, meta))
 }
 
 /// Serialize `tensors` and optional `"__metadata__"` into an 8-byte ASCII-space-padded `.safetensors` JSON header.

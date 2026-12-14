@@ -129,7 +129,7 @@ Copyright (c) 2026 BitLock Maintainers & Contributors
            `8 * kCols` (`kCols <= 8,388,608`) fits inside `64 MiB` `L3` where GDDR6 billing overestimates
            `H_64` activation-slicer memory latency by `>= 4x` whenever `bwL3 >= 4 * bwGddr6`.
 
-    13. **`vulkan_perm_k_subfmt2_unscaled_gidx_bounded_span_and_scale_exact`:**
+    13. **`vulkan_perm_k_dense_int4_unscaled_gidx_bounded_span_and_scale_exact`:**
         Certifies zero-`BFP24`-truncation permuted `.g_idx` `GPTQ` `subfmt 2` exact `BF16`/`FP16`
         bounded-span `i64` decoding (`gpu_vulkan/gemv/gemv_gptq_fast.comp`):
         (1) `subfmt 2` `+8` bias hoist exact identity `(qv - 8) - (qz - 8) = qv - qz`;
@@ -141,7 +141,7 @@ Copyright (c) 2026 BitLock Maintainers & Contributors
             proving `sum8_u * sc_odd = gidxBoundedSpanSumAt (eBase + eSc) terms_sc` and bit-for-bit
             identical canonical `StickyAccI64` state (`gidxBoundedSpanSumAt_mul_scale_exact`).
 
-    14. **`vulkan_spec_const_dynamic_sizing_and_sub31_soa_exact`:**
+    14. **`vulkan_spec_const_dynamic_sizing_and_soa_exact`:**
         Certifies universal dynamic `VulkanSpecConstants` (`constant_id = 0..5`) workgroup/subgroup
         specialization sizing, block-major `SoA` `52`-word (`208 B`) `x_slice_buf` indexing, and
         two-half `int32 -> int64` `CoopMat` limb assembly (`Phase V.67`, `Core Rule 13` & `Core Rule 16`):
@@ -4976,7 +4976,7 @@ theorem gidxBoundedSpanSumAt_mul_scale_exact (eBase eSc sc : Int) (terms : List 
   have h := gidxBoundedSpanSumAt_foldl_mul_scale eBase eSc sc 0 terms
   rwa [Int.zero_mul] at h
 
-/-- **Primary Theorem 13 (`vulkan_perm_k_subfmt2_unscaled_gidx_bounded_span_and_scale_exact`):**
+/-- **Primary Theorem 13 (`vulkan_perm_k_dense_int4_unscaled_gidx_bounded_span_and_scale_exact`):**
     Formal verification of zero-`BFP24`-truncation permuted `.g_idx` `GPTQ` `subfmt 2`
     exact `BF16`/`FP16` decoding in `gpu_vulkan/gemv/gemv_gptq_fast.comp`:
     1. **`subfmt 2` `+8` Bias Hoist Identity:** `(qv - 8) - (qz - 8) = qv - qz`.
@@ -4990,7 +4990,7 @@ theorem gidxBoundedSpanSumAt_mul_scale_exact (eBase eSc sc : Int) (terms : List 
        `|sc_odd| < 2048` and exponent span `<= 27`, scaling `sum8_u * sc_odd` once after the
        `8`-column integer sum produces the **exact same `StickyAccI64Canonical` state** and
        non-overflowing `64`-bit integer value as per-column companion scaling (`gidxBoundedSpanSumAt_mul_scale_exact`). -/
-theorem vulkan_perm_k_subfmt2_unscaled_gidx_bounded_span_and_scale_exact :
+theorem vulkan_perm_k_dense_int4_unscaled_gidx_bounded_span_and_scale_exact :
     -- (1) `subfmt 2` `+8` bias hoist exact identity
     (∀ qv qz : Int, (qv - 8) - (qz - 8) = qv - qz) ∧
     -- (2) Concrete `>= 16`-octave `BF16` `BFP24` truncation counterexample
@@ -5840,7 +5840,7 @@ private theorem two_half_limbs_no_b0_from_bounds (d2 d1 d0 dn1 : Int)
   have hp2 : (256 ^ 2 : Int) = 65536 := rfl
   rw [hp3, hp2]; omega
 
-private theorem sub31_two_half_limb_assembly_exact :
+private theorem bf16_two_half_limb_assembly_exact :
     (∀ d2 d1 d0 dn1 : Int,
       let top32 : Int := 256 * d2 + d1
       let bot32 : Int := 256 * d0 + dn1
@@ -6108,7 +6108,7 @@ private theorem sub31_two_half_limb_assembly_exact :
       exact ⟨by omega, by omega⟩
     exact two_half_limbs_no_b0_from_bounds d2 d1 d0 dn1 hd2Abs hd1Bnd hd0NoB0Bnd hdn1Zero
 
-/-- **Primary Theorem 14 (`vulkan_spec_const_dynamic_sizing_and_sub31_soa_exact`, `Phase V.67`):**
+/-- **Primary Theorem 14 (`vulkan_spec_const_dynamic_sizing_and_soa_exact`, `Phase V.67`):**
     Master formal verification (`Core Rule 13` & `Core Rule 16`, `0 OpTypeFloat`, `0 u128`) unifying:
     1. **Dynamic `VulkanSpecConstants` Workgroup/Subgroup Sizing & `K`-Split Invariance
        (`vulkan_spec_const_dynamic_wg_and_k_split_invariance_exact`):**
@@ -6129,7 +6129,7 @@ private theorem sub31_two_half_limb_assembly_exact :
        `|bot32| ≤ 1,600,127,040 < 2^31`, both decode losslessly from `BitVec 32`, and
        `((bv64OfSigned top32 <<< 16) + bv64OfSigned bot32).toInt = 256^3 * d2 + 256^2 * d1 + 256 * d0 + dn1`
        equals the exact `64`-column two-plane dot (including the `hb0 = false` `3`-limb fast shift). -/
-theorem vulkan_spec_const_dynamic_sizing_and_sub31_soa_exact :
+theorem vulkan_spec_const_dynamic_sizing_and_soa_exact :
     -- (1) Supporting Lemma (A): dynamic `(S, W)` specialization workgroup, `K`-split, `PASS_TOKENS` & shared-memory invariance
     ((∀ S W : Nat, ValidVulkanSubgroupSize S → ValidVulkanSpecWorkgroupSize W → (S ∣ W) →
         let kSplits := W / 32
@@ -6302,7 +6302,7 @@ theorem vulkan_spec_const_dynamic_sizing_and_sub31_soa_exact :
             (256 ^ 3 : Int) * d2 + (256 ^ 2 : Int) * d1 + 256 * d0 + dn1))) :=
   ⟨vulkan_spec_const_dynamic_wg_and_k_split_invariance_exact,
    xSliceSoA_bijection_exact,
-   sub31_two_half_limb_assembly_exact⟩
+   bf16_two_half_limb_assembly_exact⟩
 
 end LosslessSparseInt4.VulkanPortableRuntime
 
@@ -6322,8 +6322,8 @@ export VulkanPortableRuntime (
   vulkan_gidx_8col_bounded_span_i64_sum_exact
   vulkan_nvfp4_swar_qb_ballot_skip_exact
   vulkan_gddr6_multislice_vs_packed_float_roofline_law
-  vulkan_perm_k_subfmt2_unscaled_gidx_bounded_span_and_scale_exact
-  vulkan_spec_const_dynamic_sizing_and_sub31_soa_exact
+  vulkan_perm_k_dense_int4_unscaled_gidx_bounded_span_and_scale_exact
+  vulkan_spec_const_dynamic_sizing_and_soa_exact
   vulkan_subgroup_divides_workgroup
   twoLevelFinSum_eq_flat
   stickyTreeOfFin_spec

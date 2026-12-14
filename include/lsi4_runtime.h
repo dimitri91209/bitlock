@@ -203,7 +203,7 @@ typedef enum Lsi4EncodingVariant {
     LSI4_ENC_E2M1_PAIR_SPLIT    = 5,   /* Exact decomposition of 2 * E2M1 into two signed 4-bit integer slices qa + qb */
     LSI4_ENC_NF4_LUT_Q16        = 6,   /* 16-entry NormalFloat-4 quantile lookup table */
     LSI4_ENC_FP8_COMPACT        = 7,   /* Compact 8-bit floating-point block encoding */
-    LSI4_ENC_BAOST4_CLZ         = 8,   /* Bit-aligned octave-sliced 2-of-4 sparse 4-bit count-leading-zeros bijection */
+    LSI4_ENC_BIT_ALIGNED_OCTAVE_2OF4_CLZ = 8, /* Bit-aligned octave-sliced 2-of-4 sparse 4-bit count-leading-zeros bijection */
     LSI4_ENC_AFFINE_U8_ZP       = 9,   /* Asymmetric affine 8-bit integer with zero-point */
     LSI4_ENC_DIRECT_NVFP4       = 10,  /* Direct 4-bit E2M1 weights with micro-block E4M3/UE4M3 scales */
     LSI4_ENC_FINE_SLICE_2OF4    = 11,  /* Dense 4-bit coarse slice plus 2-of-4 structured sparse 4-bit fine slice */
@@ -252,8 +252,8 @@ enum Lsi4DescFlags {
     LSI4_DESC_FLAG_MULTI_CHUNK_PLANES = (1u << 11),  /* Planes buffer is partitioned into bounded-memory row chunks */
     LSI4_DESC_FLAG_IS_PASSTHROUGH     = (1u << 12),  /* Planes pointer addresses raw unquantized native tensor bytes directly */
     LSI4_DESC_FLAG_HAS_SCALE_INV      = (1u << 13),  /* Two-dimensional block-wise weight_scale_inv companion tensor present */
-    LSI4_DESC_FLAG_EV_OD_SINGLEBUF    = (1u << 14),  /* Pre-swizzled full-wavefront even/odd single-buffer Matrix-Core tiles present */
-    LSI4_DESC_FLAG_USE_24_XLO         = (1u << 15)   /* Enable 24-bit block-floating-point low activation slices for strict precision */
+    LSI4_DESC_FLAG_EVEN_ODD_SINGLEBUF = (1u << 14),  /* Pre-swizzled full-wavefront even/odd single-buffer Matrix-Core tiles present */
+    LSI4_DESC_FLAG_USE_24BIT_ACT_LOW  = (1u << 15)   /* Enable 24-bit block-floating-point low activation slices for strict precision */
 };
 
 /*
@@ -344,7 +344,7 @@ typedef struct Lsi4TensorRuntimeDesc {
     uint32_t num_experts;          /* +24: Number of Mixture-of-Experts slices E (1 for 2-dimensional matrices) */
     uint32_t disabled_dtypes_mask; /* +28: Lsi4DisabledDtypeBits bitmask honored when this tensor was quantized */
     uint64_t sign_seed_u64;        /* +32: Deterministic 64-bit SplitMix64 seed generating Rademacher +-1 sign flips */
-    float    tensor_scale_s2;      /* +40: Global per-tensor floating-point scale multiplier (1.0f default) */
+    float    tensor_scale_secondary; /* +40: Global per-tensor floating-point secondary scale multiplier (1.0f default) */
     float    post_scale_f32;       /* +44: Post-accumulation output scale multiplier (1.0f default) */
     float    input_scale_f32;      /* +48: Static input-activation quantization scale divisor (1.0f default) */
     float    downstream_alpha_f32; /* +52: Downstream layer sensitivity attenuation factor (1.0f default) */
@@ -678,7 +678,7 @@ int32_t lsi4_exec_linear_strided_desc(
 /*
  * Execute a two-plane ExactFunnel language-model output head projection Y[n_tokens, V_vocab] = X * W^T,
  * screening vocabulary rows on GPU Plane-A via exact Cauchy-Schwarz bounds and replaying only surviving
- * candidate rows against full-precision Plane-B. Writes total survivor count to *out_n_surv_opt if non-null.
+ * candidate rows against full-precision Plane-B. Writes total survivor count to *out_survivor_count_opt if non-null.
  * Used by: integrations/lsi4_hf/linear.py (lm_head) and engine ExactFunnel parity tests.
  * Calls: engine/src/runtime/c_abi_exports.rs::lsi4_exec_lm_head_funnel_desc -> Lsi4Runtime::exec_lm_head_funnel_desc.
  */
@@ -695,7 +695,7 @@ int32_t lsi4_exec_lm_head_funnel_desc(
     uint32_t n_tokens,
     uint32_t mem_flags,
     void* hip_stream,
-    uint64_t* out_n_surv_opt
+    uint64_t* out_survivor_count_opt
 );
 
 /*
@@ -966,7 +966,7 @@ int32_t lsi4_lm_head_funnel(
     uint32_t n_tokens,
     uint32_t mem_flags,
     void* hip_stream,
-    uint64_t* out_n_surv_opt
+    uint64_t* out_survivor_count_opt
 );
 
 /*
@@ -1095,7 +1095,7 @@ int32_t lsi4_exec_linear_plan(
  * Execute a precompiled two-plane ExactFunnel vocabulary projection plan (lm_head) on hip_stream
  * with prebound Plane-A Matrix-Core directories, row-error envelopes, and ResolvedAux metadata
  * (zero header parsing, zero companion resolution, and zero device allocations per forward call),
- * optionally writing total unpruned candidate rows across n_tokens into *out_n_surv_opt.
+ * optionally writing total unpruned candidate rows across n_tokens into *out_survivor_count_opt.
  * Used by: integrations/lsi4_hf/linear.py (Lsi4Linear) and integrations/lsi4_vllm/linear_method.py.
  * Calls: engine/src/runtime/c_abi_exports.rs::lsi4_exec_lm_head_funnel_plan.
  */
@@ -1108,7 +1108,7 @@ int32_t lsi4_exec_lm_head_funnel_plan(
     uint8_t out_dtype,
     uint32_t n_tokens,
     void* hip_stream,
-    uint64_t* out_n_surv_opt
+    uint64_t* out_survivor_count_opt
 );
 
 /*

@@ -10,55 +10,47 @@
 #extension GL_ARB_gpu_shader_int64           : require
 #endif
 
-// gpu_vulkan/epilogue/d2p_cold_uvec2.comp — Multi-Batch 1-Pass Rolled UVec2 Indirect Cold
-// Fallback for U-D2P-BF16(4) (0 OpTypeFloat, 0 OpUDiv, 0 D2H Syncs, Graph-Replay-Safe Reset).
+// gpu_vulkan/moe/bf16_two_plane_cold_moe_uvec2.comp — Multi-Batch 1-Pass Rolled UVec2 Indirect Cold
+// Fallback for Single-Launch Slab-Batched BF16 two-plane (subfmt 32) MoE Experts (0 OpTypeFloat, 0 OpUDiv,
+// 0 D2H Syncs, Graph-Replay-Safe Reset).
 //
 // What this shader computes:
-//   1. Launched via vkCmdDispatchIndirect(cold_indirect_buf, 0). Each workgroup processes one
-//      uvec2(row, tok) entry from cold_pairs_buf.data[gl_WorkGroupID.x].
-//   2. For each 64-column block blk64, calls Lean d2p_unpack_pa8x4_mlo3_to_bf16x2 (3 constant
-//      shifts) into shared s_w16[64] (256 B), then advances a single linear 64K-chunked Row-CSR
-//      cursor on thread 0 to overwrite escaped lanes in s_w16[0..63].
-//   3. Folds exact IEEE-754 non-finite OR lattice across ALL K columns, breaking early ONLY on
-//      s_nf_total == 3u (qNaN absorbing top element — fixing +Inf + -Inf = qNaN across blocks!).
-//      When s_nf_total is 1u (+Inf) or 2u (-Inf), skips the 20-stripe finite loop but continues
-//      scanning remaining blocks for opposing-sign Inf / NaN.
-//   4. When s_nf_total == 0u, counts negative leaves via subgroupBallotBitCount (1 atomic per
-//      subgroup vs 64-way atomic contention) and accumulates canonicalized dyadic leaf products
-//      across a rolled 20-stripe sliding accumulator using ping-pong s_sg_sum (1 barrier/stripe).
-//   5. Finalizes bottom-up via d2p_cold_sliding_step / d2p_finalize_cold_sliding into a single
-//      BF16 RNE output stored at out_bf16_buf[tok * M + row], then self-resets cold_indirect_buf
-//      when the last workgroup finishes.
+//   - Consumes `cold_pairs_buf.data[gl_WorkGroupID.x] = uvec2(row, (z << 16) | tok)` emitted by
+//     `gemv_bf16_two_plane_fused_moe.comp`, resolves `eid = topk_idx_buf[tok * top_k + k_slot]` and
+//     `uvec4(tiles_u4_off, row_offs_u32_off, row_csr_u32_off, 0)` from `expert_desc_buf`, runs
+//     the exact Lean-proved 20-stripe `uvec2` cold accumulation + 64K Row-CSR patch + `+Inf +
+//     -Inf = qNaN` non-finite lattice, stores to `out_bf16_buf[out_row_idx * M + row]`, and
+//     self-resets `cold_indirect_buf[0..3]` on the last arriving workgroup.
 //
 // Why its math is exact:
-//   Certified in UniversalVulkanRuntimeComplexity.lean (ieeeNonFinAddCode2,
-//   epilogue_batch_cold_pairs_and_1pass_block_patch_exact, runColdSlidingLoop_exact,
-//   vulkan_reusable_cmdbuf_counter_reset_exact).
+//   100% identical arithmetic to `gpu_vulkan/epilogue/bf16_two_plane_cold_uvec2.comp`, certified in
+//   UniversalVulkanRuntimeComplexity.lean (`epilogue_batch_cold_pairs_and_1pass_block_patch_exact`,
+//   `runColdSlidingLoop_exact`, `vulkan_reusable_cmdbuf_counter_reset_exact`).
 //
 // Used by:
-//   - U-D2P-BF16(4) indirect cold fallback after epilogue_d2p_csr_rne.comp.
+//   - `VulkanBf16TwoPlaneMoeExpertsPlan` single-launch slab-batched MoE cold fallback.
 //
 // Calls:
-//   - Pure-integer 32-bit / Lsi4U64 helpers in gpu_vulkan/common/d2p_bf16_common.glsl.
+//   - Pure-integer 32-bit / Lsi4U64 helpers in `gpu_vulkan/common/bf16_two_plane_common.glsl`.
 
 #undef LSI4_VK_USE_INT_DOT
 #define LSI4_VK_USE_INT_DOT 0
 
-#include "d2p_bf16_common.glsl"
+#include "bf16_two_plane_common.glsl"
 
 LSI4_VK_DECLARE_LOCAL_SIZE_1D()
 
-layout(std430, binding = 0) readonly buffer TilesBuf {
+layout(std430, binding = 0) readonly buffer SlabU32Buf {
     uint data[];
-} tiles_buf;
+} slab_u32_buf;
 
-layout(std430, binding = 1) readonly buffer RowOffsBuf {
-    uint data[];
-} row_offs_buf;
+layout(std430, binding = 1) readonly buffer ExpertDescBuf {
+    uvec4 data[];
+} expert_desc_buf;
 
-layout(std430, binding = 2) readonly buffer RowCsrBuf {
+layout(std430, binding = 2) readonly buffer TopkIdxBuf {
     uint data[];
-} row_csr_buf;
+} topk_idx_buf;
 
 layout(std430, binding = 3) readonly buffer XRawBuf {
     uint data[];
@@ -79,24 +71,26 @@ layout(std430, binding = 6) coherent buffer OutBf16Buf {
 layout(push_constant) uniform PushConsts {
     uint M;
     uint K;
+    uint n_tokens;
+    uint top_k;
+    uint num_experts;
+    uint mode;       // 0 = gate+up, 1 = down
     uint tok_offset;
     uint _pad0;
-} pc;
+} push_consts;
 
-// Active subgroups covering 64 lanes (<= 8 at SG = 8, <= 2 at SG = 32, 1 at SG >= 64).
 const uint COLD_ACTIVE_SG_SLOTS = (LSI4_VK_SPEC_SUBGROUP_SIZE >= 64u) ? 1u
                                 : ((LSI4_VK_SPEC_SUBGROUP_SIZE == 32u) ? 2u
                                 : ((LSI4_VK_SPEC_SUBGROUP_SIZE == 16u) ? 4u : 8u));
 
 shared uint s_w16[64];
 shared uvec2 s_stripe_acc[20];
-// Flat 1D ping-pong subgroup sums across active 64-lane subgroups: <= 2 * 8 * 8 B = 128 B!
 shared uvec2 s_sg_sum[2u * COLD_ACTIVE_SG_SLOTS];
 shared uint s_nf_total;
 shared uint s_neg_count;
 shared uint s_csr_state[2];
 
-uint d2p_load_bf16_halfword(uint elem) {
+uint bf16_two_plane_load_bf16_halfword(uint elem) {
     return (x_raw_buf.data[elem >> 1u] >> ((elem & 1u) << 4u)) & 0xFFFFu;
 }
 
@@ -108,8 +102,16 @@ void main() {
 
     uvec2 pair = cold_pairs_buf.data[gl_WorkGroupID.x];
     uint row = pair.x;
-    uint tok = pair.y;
-    bool row_valid = (row < pc.M);
+    uint z = pair.y >> 16u;
+    uint tok = pair.y & 0xFFFFu;
+    uint proj_kind = (push_consts.mode == 0u) ? (z & 1u) : 2u;
+    uint k_slot = (push_consts.mode == 0u) ? (z >> 1u) : z;
+    uint n_routes = push_consts.n_tokens * push_consts.top_k;
+    uint route_idx = tok * push_consts.top_k + k_slot;
+    bool meta_valid = (row < push_consts.M) && (tok < push_consts.n_tokens) && (k_slot < push_consts.top_k);
+    uint eid = meta_valid ? topk_idx_buf.data[route_idx] : 0xFFFFFFFFu;
+    bool row_valid = meta_valid && (eid < push_consts.num_experts);
+    uint out_row_idx = (push_consts.mode == 0u) ? (proj_kind * n_routes + route_idx) : route_idx;
 
     if (lid == 0u) {
         s_nf_total = 0u;
@@ -123,30 +125,36 @@ void main() {
     }
     barrier();
 
-    if (row_valid && pc.K > 0u) {
-        uint num_blk64 = (pc.K + 63u) >> 6u;
-        uint m_pad16 = (pc.M + 15u) & ~15u;
+    if (row_valid && push_consts.K > 0u) {
+        uvec4 edesc = expert_desc_buf.data[eid * 3u + proj_kind];
+        uint tiles_u32_off = edesc.x << 2u;
+        uint row_offs_u32_off = edesc.y;
+        uint row_csr_u32_off = edesc.z;
+
+        uint num_blk64 = (push_consts.K + 63u) >> 6u;
+        uint m_pad16 = (push_consts.M + 15u) & ~15u;
         uint r_loc = row & 15u;
         uint tile_row_base = (row >> 4u) * num_blk64;
         uint r_pa_base = 4u + (r_loc << 4u);
         uint r_mlo_base = r_loc << 1u;
-        uint x_tok_base = (pc.tok_offset + tok) * pc.K;
+        uint x_row = (push_consts.mode == 0u) ? tok : route_idx;
+        uint x_tok_base = (push_consts.tok_offset + x_row) * push_consts.K;
 
         [[dont_unroll]]
         for (uint blk64 = 0u; blk64 < num_blk64; ++blk64) {
-            uint tile_base_w = (tile_row_base + blk64) * 356u;
-            uint etop = d2p_unpack_tile_etop(tiles_buf.data[tile_base_w + (r_loc >> 2u)], r_loc);
+            uint tile_base_w = tiles_u32_off + (tile_row_base + blk64) * 356u;
+            uint etop = bf16_two_plane_unpack_tile_etop(slab_u32_buf.data[tile_base_w + (r_loc >> 2u)], r_loc);
 
             [[dont_unroll]]
             for (uint cw = lid; cw < 16u; cw += LSI4_VK_SPEC_LOCAL_SIZE_X) {
-                uint pa8x4 = tiles_buf.data[tile_base_w + r_pa_base + cw];
+                uint plane_a_u8x4 = slab_u32_buf.data[tile_base_w + r_pa_base + cw];
                 uint mlo_w = r_mlo_base | (cw >> 3u);
                 uint bit_base = (cw & 7u) << 2u;
-                uint b0 = tiles_buf.data[tile_base_w + 260u + mlo_w];
-                uint b1 = tiles_buf.data[tile_base_w + 292u + mlo_w];
-                uint b2 = tiles_buf.data[tile_base_w + 324u + mlo_w];
+                uint b0 = slab_u32_buf.data[tile_base_w + 260u + mlo_w];
+                uint b1 = slab_u32_buf.data[tile_base_w + 292u + mlo_w];
+                uint b2 = slab_u32_buf.data[tile_base_w + 324u + mlo_w];
                 uint bf01, bf23;
-                d2p_unpack_pa8x4_mlo3_to_bf16x2(etop, pa8x4, b0, b1, b2, bit_base, bf01, bf23);
+                bf16_two_plane_unpack_plane_a_x4_mant_lo3_to_bf16x2(etop, plane_a_u8x4, b0, b1, b2, bit_base, bf01, bf23);
                 uint base4 = cw << 2u;
                 s_w16[base4]      = bf01 & 0xFFFFu;
                 s_w16[base4 + 1u] = bf01 >> 16u;
@@ -159,8 +167,8 @@ void main() {
                 if ((blk64 & 1023u) == 0u) {
                     uint ch = blk64 >> 10u;
                     uint off_idx = ch * m_pad16 + row;
-                    s_csr_state[0] = row_offs_buf.data[off_idx];
-                    s_csr_state[1] = row_offs_buf.data[off_idx + 1u];
+                    s_csr_state[0] = slab_u32_buf.data[row_offs_u32_off + off_idx];
+                    s_csr_state[1] = slab_u32_buf.data[row_offs_u32_off + off_idx + 1u];
                 }
                 uint csr_ptr = s_csr_state[0];
                 uint csr_end = s_csr_state[1];
@@ -168,7 +176,7 @@ void main() {
                 uint end_lo16 = base_lo16 + 64u;
                 [[dont_unroll]]
                 while (csr_ptr < csr_end) {
-                    uint w = row_csr_buf.data[csr_ptr];
+                    uint w = slab_u32_buf.data[row_csr_u32_off + csr_ptr];
                     uint c_lo = w >> 16u;
                     if (c_lo >= end_lo16) {
                         break;
@@ -186,12 +194,11 @@ void main() {
             for (uint sub = 0u; sub < 64u; sub += LSI4_VK_SPEC_LOCAL_SIZE_X) {
                 uint lane64 = sub + lid;
                 uint col = (blk64 << 6u) + lane64;
-                bool is_active = (lane64 < 64u) && (col < pc.K);
+                bool is_active = (lane64 < 64u) && (col < push_consts.K);
                 uint w16 = is_active ? s_w16[lane64] : 0u;
-                uint x16 = is_active ? d2p_load_bf16_halfword(x_tok_base + col) : 0u;
+                uint x16 = is_active ? bf16_two_plane_load_bf16_halfword(x_tok_base + col) : 0u;
 
-                // Fold exact IEEE-754 OR lattice across all 64 lanes; break ONLY on qNaN (3u)!
-                uint nf_lane = is_active ? d2p_bf16_prod_nonfin_flag(w16, x16) : 0u;
+                uint nf_lane = is_active ? bf16_two_plane_bf16_prod_nonfin_flag(w16, x16) : 0u;
                 [[dont_unroll]]
                 for (uint mask = 1u; mask < LSI4_VK_SPEC_SUBGROUP_SIZE; mask <<= 1u) {
                     nf_lane |= subgroupShuffleXor(nf_lane, mask);
@@ -206,25 +213,22 @@ void main() {
                     break;
                 }
                 if (nf_cur != 0u) {
-                    // +Inf (1u) or -Inf (2u) observed: skip finite stripe sum but keep scanning
-                    // remaining blocks to detect opposing-sign Inf or NaN (+Inf + -Inf = qNaN).
                     continue;
                 }
 
                 int ps = 0;
                 int pe = -282;
                 if (is_active) {
-                    d2p_bf16_prod_leaf(w16, x16, ps, pe);
+                    bf16_two_plane_bf16_prod_leaf(w16, x16, ps, pe);
                 }
                 uint sg_neg = subgroupBallotBitCount(subgroupBallot(is_active && (ps < 0)));
                 if (sg_inv == 0u && sg_neg != 0u) {
                     atomicAdd(s_neg_count, sg_neg);
                 }
 
-                // Rolled 20-stripe accumulation with ping-pong s_sg_sum (1 barrier per stripe).
                 [[dont_unroll]]
                 for (uint s = 0u; s < 20u; ++s) {
-                    uint d32 = is_active ? d2p_leaf_stripe_uvec2_core13(ps, pe, s) : 0u;
+                    uint d32 = is_active ? bf16_two_plane_leaf_stripe_uvec2_core13(ps, pe, s) : 0u;
                     Lsi4U64 sg_sum = lsi4_u64_from_u32(d32);
                     [[dont_unroll]]
                     for (uint mask = 1u; mask < LSI4_VK_SPEC_SUBGROUP_SIZE; mask <<= 1u) {
@@ -262,20 +266,20 @@ void main() {
 
     if (row_valid && lid == 0u) {
         uint bf16_out = 0u;
-        if (pc.K > 0u) {
+        if (push_consts.K > 0u) {
             if (s_nf_total != 0u) {
-                bf16_out = d2p_sticky_i64_to_bf16_with_nonfin(sticky_acc_i64_zero(), s_nf_total);
+                bf16_out = bf16_two_plane_sticky_i64_to_bf16_with_nonfin(sticky_acc_i64_zero(), s_nf_total);
             } else {
-                D2pColdSlidingState cst = d2p_cold_sliding_state_init();
+                Bf16TwoPlaneColdSlidingState cst = bf16_two_plane_cold_sliding_state_init();
                 [[dont_unroll]]
                 for (uint s = 0u; s < 20u; ++s) {
-                    cst = d2p_cold_sliding_step(cst, s_stripe_acc[s], s);
+                    cst = bf16_two_plane_cold_sliding_step(cst, s_stripe_acc[s], s);
                 }
-                StickyAccI64 c_res = d2p_finalize_cold_sliding(s_neg_count, cst);
-                bf16_out = d2p_sticky_i64_to_bf16_with_nonfin(c_res, 0u);
+                StickyAccI64 c_res = bf16_two_plane_finalize_cold_sliding(s_neg_count, cst);
+                bf16_out = bf16_two_plane_sticky_i64_to_bf16_with_nonfin(c_res, 0u);
             }
         }
-        D2P_STORE_BF16_HALFWORD(out_bf16_buf.data, tok * pc.M + row, bf16_out);
+        BF16_TWO_PLANE_STORE_HALFWORD(out_bf16_buf.data, out_row_idx * push_consts.M + row, bf16_out);
     }
 
     barrier();

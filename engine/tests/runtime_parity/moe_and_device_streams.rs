@@ -9,14 +9,14 @@
 //! Used by: `crate::runtime_parity` (`cargo test --test runtime_kernel_parity`).
 //! Calls: `crate::common::{EphemeralTestDir, GPU_TEST_MUTEX, decode_bytes_to_f64_vec,
 //! encode_f32_to_bytes, gpu_is_idle, pack_4bit, write_safetensors_borrowed}`,
-//! `lsi4::baost4`, `lsi4::common::binary_io::read_f32_le`, `lsi4::cpu_matmul`, `lsi4::gpu_hip`,
-//! `lsi4::runtime_exec`, `lsi4::tops_cascade`, and `libc::getrlimit`.
+//! `lsi4::codec`, `lsi4::common::binary_io::read_f32_le`, `lsi4::cpu_matmul`, `lsi4::gpu_hip`,
+//! `lsi4::runtime_exec`, `lsi4::codec`, and `libc::getrlimit`.
 
 use crate::common::{
     decode_bytes_to_f64_vec, encode_f32_to_bytes, gpu_is_idle, pack_4bit,
     write_safetensors_borrowed, EphemeralTestDir, GPU_TEST_MUTEX,
 };
-use lsi4::baost4::{encode_tcas_chunk, FloatFormat, TcasInputFormat};
+use lsi4::codec::{encode_cascade_chunk, FloatFormat, CascadeInputFormat};
 use lsi4::common::binary_io::read_f32_le;
 use lsi4::cpu_matmul::{check_bh_new_7, cpu_fp64_reference_any_dtype_gemm, decode_float_elem_f32};
 use lsi4::gpu_hip::HipBackend;
@@ -30,10 +30,10 @@ use lsi4::runtime_exec::{
     LSI4_DTYPE_UE4M3, LSI4_MEM_ALL_HOST, LSI4_MEM_AUTO, LSI4_MEM_HIP_DATA_HOST_DESC,
     LSI4_SCALE_PER_BLK16, LSI4_SCALE_PER_ROW,
 };
-use lsi4::tops_cascade::{
-    e2m1_nib_to_f32, encode_tcas_v3, f32_to_ue4m3_byte_exact, AccuracyMode, DisabledDtypesMask,
-    DtypeCode, TcasV3EncodeSpec, TensorRole, TensorRuntimeDesc, V3PayloadHeader, V3PlaneEntry,
-    DESC_FLAG_IS_PASSTHROUGH, ENC_TCAS_V2_COMPAT,
+use lsi4::codec::{
+    e2m1_nib_to_f32, encode_bitlock_v3, f32_to_ue4m3_byte_exact, AccuracyMode, DisabledDtypesMask,
+    DtypeCode, BitLockV3EncodeSpec, TensorRole, TensorRuntimeDesc, V3PayloadHeader, V3PlaneEntry,
+    DESC_FLAG_IS_PASSTHROUGH, ENC_LEGACY_CASCADE_V2_COMPAT,
 };
 use std::ffi::{c_void, CString};
 
@@ -402,7 +402,7 @@ fn test_live_hip_device_pointers_cdna_audit_and_vulkan_parity() {
 }
 
 /// Verify V3-compressed `F8_E5M2` and `U8` tensors paired with companion `weight_scale`,
-/// `weight_scale_2` (ensuring `tensor_scale_s2` is never squared when `weight_scale_2_ptr` is
+/// `weight_scale_2` (ensuring `tensor_scale_secondary` is never squared when `weight_scale_2_ptr` is
 /// supplied), `qzeros` (including all-zero `T0` row `0` with non-zero `qzeros[0]`), and `bias`
 /// across linear (`F32` and `F64`), embedding gather, and dequantization.
 ///
@@ -410,7 +410,7 @@ fn test_live_hip_device_pointers_cdna_audit_and_vulkan_parity() {
 /// evaluates to `(-qz_u8[0]) * row_scale[0] * post_scale` rather than zero.
 ///
 /// Used by: `cargo test --test runtime_kernel_parity`.
-/// Calls: `encode_tcas_v3`, `Lsi4Runtime::exec_linear_desc`, `Lsi4Runtime::exec_embed_desc`,
+/// Calls: `encode_bitlock_v3`, `Lsi4Runtime::exec_linear_desc`, `Lsi4Runtime::exec_embed_desc`,
 /// `Lsi4Runtime::dequant_desc`, `cpu_fp64_reference_any_dtype_gemm`.
 #[test]
 fn test_v3_companion_scales_qzeros_and_embed_dequant_parity() {
@@ -428,7 +428,7 @@ fn test_v3_companion_scales_qzeros_and_embed_dequant_parity() {
         .map(|i| (((i * 7 + 3) % 19) as f32 - 9.0) * 0.25)
         .collect();
     let w_f8 = encode_f32_to_bytes(&w_vals, LSI4_DTYPE_F8_E5M2);
-    let mut spec_f8 = TcasV3EncodeSpec {
+    let mut spec_f8 = BitLockV3EncodeSpec {
         role: TensorRole::LinearWeight2D,
         native_dtype: DtypeCode::F8E5M2,
         m_rows: m as u32,
@@ -437,9 +437,9 @@ fn test_v3_companion_scales_qzeros_and_embed_dequant_parity() {
         accuracy_mode: AccuracyMode::StrictBitwise,
         ..Default::default()
     };
-    spec_f8.tensor_scale_s2 = 0.75;
-    spec_f8.post_scale_s_down = 1.25;
-    let enc_f8 = encode_tcas_v3(&spec_f8, &w_f8).unwrap();
+    spec_f8.tensor_scale_secondary = 0.75;
+    spec_f8.post_scale_f32 = 1.25;
+    let enc_f8 = encode_bitlock_v3(&spec_f8, &w_f8).unwrap();
 
     let row_scales: Vec<f32> = (0..m).map(|r| 0.5 + 0.1 * ((r % 5) as f32)).collect();
     let sc_bytes = encode_f32_to_bytes(&row_scales, LSI4_DTYPE_F32);
@@ -522,7 +522,7 @@ fn test_v3_companion_scales_qzeros_and_embed_dequant_parity() {
     let bias_vals: Vec<f32> = (0..m).map(|r| (r as f32 - 7.5) * 0.25).collect();
     let bias_bytes = encode_f32_to_bytes(&bias_vals, LSI4_DTYPE_F32);
 
-    let mut spec_u8 = TcasV3EncodeSpec {
+    let mut spec_u8 = BitLockV3EncodeSpec {
         role: TensorRole::LinearWeight2D,
         native_dtype: DtypeCode::U8,
         m_rows: m as u32,
@@ -531,8 +531,8 @@ fn test_v3_companion_scales_qzeros_and_embed_dequant_parity() {
         accuracy_mode: AccuracyMode::StrictBitwise,
         ..Default::default()
     };
-    spec_u8.post_scale_s_down = 0.5;
-    let enc_u8 = encode_tcas_v3(&spec_u8, &w_u8).unwrap();
+    spec_u8.post_scale_f32 = 0.5;
+    let enc_u8 = encode_bitlock_v3(&spec_u8, &w_u8).unwrap();
 
     let mut aux_u8 = Lsi4AuxTensors::default();
     aux_u8.scale_dtype = LSI4_DTYPE_F32;
@@ -839,14 +839,14 @@ fn test_live_gpu_per_row_qzeros_u8_hip_vulkan_cpu_parity() {
 }
 
 /// Verify V3-compressed planes residing in HIP device memory across multi-token invocations
-/// (`N = 2` and `N = 3`) plus streaming block-by-block `ENC_TCAS_V2_COMPAT` linear and single-row
+/// (`N = 2` and `N = 3`) plus streaming block-by-block `ENC_LEGACY_CASCADE_V2_COMPAT` linear and single-row
 /// embedding gather execution.
 ///
-/// Exactness: Cached device planes and streaming `ENC_TCAS_V2_COMPAT` 16-element blocks reconstruct
+/// Exactness: Cached device planes and streaming `ENC_LEGACY_CASCADE_V2_COMPAT` 16-element blocks reconstruct
 /// exact weight elements before inner-product accumulation.
 ///
 /// Used by: `cargo test --test runtime_kernel_parity`.
-/// Calls: `HipBackend::upload_bytes`, `encode_tcas_v3`, `encode_tcas_chunk`,
+/// Calls: `HipBackend::upload_bytes`, `encode_bitlock_v3`, `encode_cascade_chunk`,
 /// `Lsi4Runtime::exec_linear_desc`, `Lsi4Runtime::exec_embed_desc`.
 #[test]
 fn test_hip_device_v3_planes_multi_token_cache_and_tcas_v2_streaming() {
@@ -866,7 +866,7 @@ fn test_hip_device_v3_planes_multi_token_cache_and_tcas_v2_streaming() {
                     .map(|i| (((i * 11 + 5) % 15) as f32 - 7.0) * 0.25)
                     .collect();
                 let w_f8 = encode_f32_to_bytes(&w_vals, LSI4_DTYPE_F8_E5M2);
-                let spec = TcasV3EncodeSpec {
+                let spec = BitLockV3EncodeSpec {
                     role: TensorRole::LinearWeight2D,
                     native_dtype: DtypeCode::F8E5M2,
                     m_rows: m as u32,
@@ -875,7 +875,7 @@ fn test_hip_device_v3_planes_multi_token_cache_and_tcas_v2_streaming() {
                     accuracy_mode: AccuracyMode::StrictBitwise,
                     ..Default::default()
                 };
-                let enc = encode_tcas_v3(&spec, &w_f8).unwrap();
+                let enc = encode_bitlock_v3(&spec, &w_f8).unwrap();
                 let d_planes = hip.upload_bytes(&enc.payload).unwrap();
 
                 for n_tok in [2usize, 3usize] {
@@ -915,13 +915,13 @@ fn test_hip_device_v3_planes_multi_token_cache_and_tcas_v2_streaming() {
         }
     }
 
-    // 2. Streaming block-by-block `ENC_TCAS_V2_COMPAT` linear + single-row embed gather
+    // 2. Streaming block-by-block `ENC_LEGACY_CASCADE_V2_COMPAT` linear + single-row embed gather
     let w_f16_vals: Vec<f32> = (0..(m * k))
         .map(|i| ((i % 23) as f32 - 11.0) * 0.125)
         .collect();
     let w_f16 = encode_f32_to_bytes(&w_f16_vals, LSI4_DTYPE_F16);
-    let tcas_enc = encode_tcas_chunk(
-        TcasInputFormat::Float(FloatFormat::F16),
+    let tcas_enc = encode_cascade_chunk(
+        CascadeInputFormat::Float(FloatFormat::F16),
         &w_f16,
         None,
         false,
@@ -936,7 +936,7 @@ fn test_hip_device_v3_planes_multi_token_cache_and_tcas_v2_streaming() {
         tier_id: 5,
         plane_flags: 0,
         elem_dtype: LSI4_DTYPE_F16,
-        encoding: ENC_TCAS_V2_COMPAT,
+        encoding: ENC_LEGACY_CASCADE_V2_COMPAT,
         offset_u32: 24,
         byte_len_u32: tcas_payload.len() as u32,
         elem_count: (m * k) as u32,
@@ -983,7 +983,7 @@ fn test_hip_device_v3_planes_multi_token_cache_and_tcas_v2_streaming() {
     let bh = check_bh_new_7(&y_f64, &ref_f16, LSI4_DTYPE_F32, 1.5);
     assert!(
         bh.passed,
-        "ENC_TCAS_V2_COMPAT linear parity failed: {:?}",
+        "ENC_LEGACY_CASCADE_V2_COMPAT linear parity failed: {:?}",
         bh
     );
 
@@ -1320,7 +1320,7 @@ fn test_async_stream_scratch_growth_and_uncached_plan_keepalive() {
         .map(|i| (((i * 7 + 3) % 19) as f32 - 9.0) * 0.125)
         .collect();
     let w_bf16 = encode_f32_to_bytes(&w_vals, LSI4_DTYPE_BF16);
-    let spec = TcasV3EncodeSpec {
+    let spec = BitLockV3EncodeSpec {
         role: TensorRole::LinearWeight2D,
         native_dtype: DtypeCode::BF16,
         m_rows: m as u32,
@@ -1329,7 +1329,7 @@ fn test_async_stream_scratch_growth_and_uncached_plan_keepalive() {
         accuracy_mode: AccuracyMode::StrictBitwise,
         ..Default::default()
     };
-    let enc = encode_tcas_v3(&spec, &w_bf16).unwrap();
+    let enc = encode_bitlock_v3(&spec, &w_bf16).unwrap();
     let d_planes = hip.upload_bytes(&enc.payload).unwrap();
 
     let batch_sizes = [1usize, 4, 24, 64];
@@ -1433,7 +1433,7 @@ fn test_cold_expert_staging_tag_hit_and_cross_step_buffer_reuse_gpu() {
             .map(|i| (((i * 5 + eid * 11) % 17) as f32 - 8.0) * 0.125)
             .collect();
         let w_bf16 = encode_f32_to_bytes(&w_vals, LSI4_DTYPE_BF16);
-        let spec = TcasV3EncodeSpec {
+        let spec = BitLockV3EncodeSpec {
             role: TensorRole::LinearWeight2D,
             native_dtype: DtypeCode::BF16,
             m_rows: m as u32,
@@ -1442,7 +1442,7 @@ fn test_cold_expert_staging_tag_hit_and_cross_step_buffer_reuse_gpu() {
             accuracy_mode: AccuracyMode::StrictBitwise,
             ..Default::default()
         };
-        experts_enc.push(encode_tcas_v3(&spec, &w_bf16).unwrap());
+        experts_enc.push(encode_bitlock_v3(&spec, &w_bf16).unwrap());
         experts_raw.push(w_bf16);
     }
 
@@ -1693,7 +1693,7 @@ fn test_act_cache_monotonic_step_seq_aba_x_ptr_reuse_gpu() {
             .map(|i| (((i * 3 + (slot as usize) * 7) % 15) as f32 - 7.0) * 0.125)
             .collect();
         let w_bf16 = encode_f32_to_bytes(&w_vals, LSI4_DTYPE_BF16);
-        let spec = TcasV3EncodeSpec {
+        let spec = BitLockV3EncodeSpec {
             role: TensorRole::LinearWeight2D,
             native_dtype: DtypeCode::BF16,
             m_rows: m as u32,
@@ -1702,7 +1702,7 @@ fn test_act_cache_monotonic_step_seq_aba_x_ptr_reuse_gpu() {
             accuracy_mode: AccuracyMode::StrictBitwise,
             ..Default::default()
         };
-        let enc = encode_tcas_v3(&spec, &w_bf16).unwrap();
+        let enc = encode_bitlock_v3(&spec, &w_bf16).unwrap();
         let dw = hip.upload_bytes(&enc.payload).unwrap();
         let sibling_tag = (group_id << 4) | slot;
         let plan = rt_hip
@@ -1870,8 +1870,8 @@ fn test_phase_3d1a_rdna4_device_expert_ptrs_4launch_grouped_moe_zero_sync_and_ti
     let raw_down = gen_w(num_experts * hidden_dim, inter_dim, 37);
 
     let enc_proj = |raw: &[u8], m_per_e: usize, k_cols: usize, acc: AccuracyMode| {
-        let mut enc = encode_tcas_v3(
-            &TcasV3EncodeSpec {
+        let mut enc = encode_bitlock_v3(
+            &BitLockV3EncodeSpec {
                 role: TensorRole::LinearWeight2D,
                 native_dtype: DtypeCode::BF16,
                 accuracy_mode: acc,
@@ -2095,9 +2095,9 @@ fn test_phase_3d1a_rdna4_device_expert_ptrs_4launch_grouped_moe_zero_sync_and_ti
 
     // Also verify multi-family + H_64 `down_proj` sticky-SwiGLU path (`lsi4_rdna4_moe_swiglu_slice_from_sticky`)
     // with `0` host syncs and exact parity vs CPU VNNI:
-    let enc_g_m = enc_proj(&raw_gate, inter_dim, hidden_dim, AccuracyMode::OutputReferredBH7);
-    let enc_u_m = enc_proj(&raw_up, inter_dim, hidden_dim, AccuracyMode::OutputReferredBH7);
-    let enc_d_m = enc_proj(&raw_down, hidden_dim, inter_dim, AccuracyMode::OutputReferredBH7);
+    let enc_g_m = enc_proj(&raw_gate, inter_dim, hidden_dim, AccuracyMode::OutputReferred);
+    let enc_u_m = enc_proj(&raw_up, inter_dim, hidden_dim, AccuracyMode::OutputReferred);
+    let enc_d_m = enc_proj(&raw_down, hidden_dim, inter_dim, AccuracyMode::OutputReferred);
     let plan_cpu_m = rt_cpu
         .create_moe_experts_plan_stacked(
             Lsi4MoeProjInput {
@@ -2225,7 +2225,7 @@ fn test_phase_3d1a_rdna4_device_expert_ptrs_4launch_grouped_moe_zero_sync_and_ti
 fn test_phase_3d1a_moe_fp32_u128_h64_native_hipblaslt_and_model_handle_prebuild() {
     use lsi4::common::gpu_abi_layout::LSI4_MEM_ALL_HIP_DEVICE;
     use lsi4::runtime::Lsi4ModelHandle;
-    use lsi4::tops_cascade::TransformKind;
+    use lsi4::codec::TransformKind;
 
     let _gpu_guard = GPU_TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
     if !gpu_is_idle() {
@@ -2268,8 +2268,8 @@ fn test_phase_3d1a_moe_fp32_u128_h64_native_hipblaslt_and_model_handle_prebuild(
                 w_bytes.extend_from_slice(&(sgn | ((126u32 - de15) << 23) | mant).to_le_bytes());
             }
         }
-        let mut enc_fp32 = encode_tcas_v3(
-            &TcasV3EncodeSpec {
+        let mut enc_fp32 = encode_bitlock_v3(
+            &BitLockV3EncodeSpec {
                 role: TensorRole::LinearWeight2D,
                 native_dtype: DtypeCode::F32,
                 activation_dtype: LSI4_DTYPE_F32,
@@ -2390,11 +2390,11 @@ fn test_phase_3d1a_moe_fp32_u128_h64_native_hipblaslt_and_model_handle_prebuild(
                 .collect::<Vec<f32>>(),
             LSI4_DTYPE_BF16,
         );
-        let mut enc_h64 = encode_tcas_v3(
-            &TcasV3EncodeSpec {
+        let mut enc_h64 = encode_bitlock_v3(
+            &BitLockV3EncodeSpec {
                 role: TensorRole::LinearWeight2D,
                 native_dtype: DtypeCode::BF16,
-                accuracy_mode: AccuracyMode::OutputReferredBH7,
+                accuracy_mode: AccuracyMode::OutputReferred,
                 transform_kind: Some(TransformKind::Wht64Dyadic),
                 sign_seed_u64: 0xDEAD_BEEF_CAFE_1234,
                 m_rows: (e * m) as u32,
@@ -2757,7 +2757,7 @@ fn test_phase_3d1a_moe_fp32_u128_h64_native_hipblaslt_and_model_handle_prebuild(
 fn test_phase_3d1b_moe_zero_ulp_bias_down_scale_inv_and_fp16_subnormals() {
     use lsi4::common::gpu_abi_layout::LSI4_MEM_ALL_HIP_DEVICE;
     use lsi4::runtime::{Lsi4MoeExpertTriplet, Lsi4MoeProjInput};
-    use lsi4::tops_cascade::TransformKind;
+    use lsi4::codec::TransformKind;
 
     let _gpu_guard = GPU_TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
     if !gpu_is_idle() {
@@ -2846,8 +2846,8 @@ fn test_phase_3d1b_moe_zero_ulp_bias_down_scale_inv_and_fp16_subnormals() {
 
         let encode_bf16_mc = |vals: &[f32], rows: usize, cols: usize, use_h64: bool| {
             let raw = encode_f32_to_bytes(vals, LSI4_DTYPE_BF16);
-            let mut enc = encode_tcas_v3(
-                &TcasV3EncodeSpec {
+            let mut enc = encode_bitlock_v3(
+                &BitLockV3EncodeSpec {
                     role: TensorRole::LinearWeight2D,
                     native_dtype: DtypeCode::BF16,
                     accuracy_mode: AccuracyMode::StrictBitwise,
@@ -2923,7 +2923,7 @@ fn test_phase_3d1b_moe_zero_ulp_bias_down_scale_inv_and_fp16_subnormals() {
                 ..Default::default()
             };
             fn mk_in<'a>(
-                enc: &'a lsi4::codec::TcasV3Encoded,
+                enc: &'a lsi4::codec::BitLockV3Encoded,
                 aux: &'a Lsi4AuxTensors,
             ) -> Lsi4MoeProjInput<'a> {
                 Lsi4MoeProjInput {
@@ -3042,8 +3042,8 @@ fn test_phase_3d1b_moe_zero_ulp_bias_down_scale_inv_and_fp16_subnormals() {
 
         let encode_fp32_mc = |vals: &[f32], rows: usize, cols: usize| {
             let raw = bytemuck::cast_slice::<f32, u8>(vals).to_vec();
-            let mut enc = encode_tcas_v3(
-                &TcasV3EncodeSpec {
+            let mut enc = encode_bitlock_v3(
+                &BitLockV3EncodeSpec {
                     role: TensorRole::LinearWeight2D,
                     native_dtype: DtypeCode::F32,
                     activation_dtype: LSI4_DTYPE_F32,
@@ -3092,7 +3092,7 @@ fn test_phase_3d1b_moe_zero_ulp_bias_down_scale_inv_and_fp16_subnormals() {
             ..Default::default()
         };
         fn mk_in<'a>(
-            enc: &'a lsi4::codec::TcasV3Encoded,
+            enc: &'a lsi4::codec::BitLockV3Encoded,
             aux: &'a Lsi4AuxTensors,
         ) -> Lsi4MoeProjInput<'a> {
             Lsi4MoeProjInput {
@@ -3203,8 +3203,8 @@ fn test_phase_3d1b_moe_zero_ulp_bias_down_scale_inv_and_fp16_subnormals() {
 
         let enc_bf16 = |vals: &[f32], rows: usize, cols: usize, use_h64: bool| {
             let raw = encode_f32_to_bytes(vals, LSI4_DTYPE_BF16);
-            let mut enc = encode_tcas_v3(
-                &TcasV3EncodeSpec {
+            let mut enc = encode_bitlock_v3(
+                &BitLockV3EncodeSpec {
                     role: TensorRole::LinearWeight2D,
                     native_dtype: DtypeCode::BF16,
                     accuracy_mode: AccuracyMode::StrictBitwise,
@@ -3248,7 +3248,7 @@ fn test_phase_3d1b_moe_zero_ulp_bias_down_scale_inv_and_fp16_subnormals() {
 
         for use_h64_down in [false, true] {
             let enc_d = enc_bf16(&d_vals, hid, inter, use_h64_down);
-            fn mk_in<'a>(enc: &'a lsi4::codec::TcasV3Encoded) -> Lsi4MoeProjInput<'a> {
+            fn mk_in<'a>(enc: &'a lsi4::codec::BitLockV3Encoded) -> Lsi4MoeProjInput<'a> {
                 Lsi4MoeProjInput {
                     desc: &enc.desc,
                     planes_ptr: enc.payload.as_ptr() as *const c_void,
@@ -3378,8 +3378,8 @@ fn test_phase_3d1b_moe_zero_ulp_bias_down_scale_inv_and_fp16_subnormals() {
 
         let enc_f16 = |vals: &[f32], rows: usize, cols: usize, use_h64: bool| {
             let raw = encode_f32_to_bytes(vals, LSI4_DTYPE_F16);
-            let enc = encode_tcas_v3(
-                &TcasV3EncodeSpec {
+            let enc = encode_bitlock_v3(
+                &BitLockV3EncodeSpec {
                     role: TensorRole::LinearWeight2D,
                     native_dtype: DtypeCode::F16,
                     activation_dtype: LSI4_DTYPE_F16,
@@ -3515,7 +3515,7 @@ fn test_phase_3d1b_moe_zero_ulp_bias_down_scale_inv_and_fp16_subnormals() {
 /// `create_moe_experts_plan_stacked` (`3D` stacked layout), and `create_moe_grouped_plan`.
 ///
 /// Used by: `cargo test --test runtime_kernel_parity`.
-/// Calls: `encode_tcas_v3`, `parse_gpu_exec_meta_from_payload`,
+/// Calls: `encode_bitlock_v3`, `parse_gpu_exec_meta_from_payload`,
 /// `Lsi4Runtime::{create_moe_experts_plan_per_expert, create_moe_experts_plan_stacked, create_moe_grouped_plan}`,
 /// `Lsi4Runtime::{exec_moe_experts_plan, exec_moe_grouped_plan}`, `cpu_vnni_moe_experts_swiglu_exec`,
 /// and `cpu_vnni_moe_grouped_linear_exec`.
@@ -3589,8 +3589,8 @@ fn test_moe_inline_nat_csr_dyadic_outliers_gpu_zero_sync_and_cpu_parity() {
 
     let encode_wide_bf16 = |vals: &[f32], rows: usize, cols: usize, role: TensorRole| {
         let raw = encode_f32_to_bytes(vals, LSI4_DTYPE_BF16);
-        let enc = encode_tcas_v3(
-            &TcasV3EncodeSpec {
+        let enc = encode_bitlock_v3(
+            &BitLockV3EncodeSpec {
                 role,
                 native_dtype: DtypeCode::BF16,
                 accuracy_mode: AccuracyMode::StrictBitwise,
@@ -3602,7 +3602,7 @@ fn test_moe_inline_nat_csr_dyadic_outliers_gpu_zero_sync_and_cpu_parity() {
             },
             &raw,
         )
-        .expect("encode_tcas_v3 wide BF16");
+        .expect("encode_bitlock_v3 wide BF16");
         assert!(
             !enc.passthrough_preferred,
             "wide >24-octave BF16 MoE weights must quantize into subfmt 21 + Lsi4DyadicOutlierStrip32"

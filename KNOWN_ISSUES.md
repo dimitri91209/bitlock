@@ -11,7 +11,7 @@ Audit tool: [`scripts/audit_math_hazards.py`](scripts/audit_math_hazards.py)
 1. **Fast `FP16` kernels apply sparse `NAT_CSR` outliers after the hardware dot product instead of inline**
    - **Locations:** `gpu_amd/rdna4/gemm/gemm_fp16_fast_mc.hpp:198` (`pre_csr_handled = false`), `gpu_amd/rdna4/gemv/gemv_fp16_fast.hpp:428-520` (`lds.csr_row` / `lds.csr_row_hi` merged after `fdot2`), `gpu_amd/rdna4/moe/moe_fp16_fast_mc.hpp:268,424` (`accum_moe_fast_inline_nat_csr_row8_rdna4` added after WMMA).
    - **Why it drifts:** Base compressed tiles leave `0.0` holes at sparse outlier columns during `WMMA` or `fdot2`, then add the outlier products afterward in a separate sum. Because `FP32` addition is not associative, adding large outliers after the dense sum can change rounding or cancel low bits compared to summing every term inside the native uncompressed `WMMA`/`fdot2` tree.
-   - **Backing Lean Theorem:** `rdna4_cyclic_staggeru_prewmma_csr_and_moe_fp32_combine_exact`
+   - **Backing Lean Theorem:** `rdna4_cyclic_staggered_unit_prewmma_csr_and_moe_fp32_combine_exact`
 
 2. **Explicit `__builtin_fmaf` inside non-contracted CSR and tile-scale loops**
    - **Locations:** `gpu_amd/rdna4/common/ieee754_chunk_epilogue.hpp:768,833`, `gpu_amd/rdna4/gemv/gemv_fp16_fast.hpp:331,394,416,454,488-492,638,686`, `gpu_amd/rdna4/gemv/gemv_bf16_fast.hpp:376,543`, `gpu_amd/rdna4/gemv/gemv_float_strict_fallback.hpp:306`.

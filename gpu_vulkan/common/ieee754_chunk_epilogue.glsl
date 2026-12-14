@@ -152,13 +152,13 @@ StickyAccI64 scale_sticky_f32_bits_compact_vk(StickyAccI64 v, uint sc_bits) {
 }
 
 // Non-contracted (OpNoContraction) IEEE-754 FP32 chunk epilogue matching RDNA 4's
-// `gemv_prequant_vdot.hpp` `256`-col chunk epilogue (applies `tensor_scale_s2` + `post_scale` +
+// `gemv_prequant_vdot.hpp` `256`-col chunk epilogue (applies `tensor_scale_secondary` + `post_scale` +
 // optional `bias` + optional `ACCUMULATE` prior value in `FP32`, followed by exact RNE output cast).
 uint finalize_f32_chunk_epilogue_vk(
     uint acc_f32_bits,
     uint ps_sig32,
     uint ps_exp_flags,
-    uint tensor_scale_s2_bits,
+    uint tensor_scale_secondary_bits,
     bool has_bias,
     uint bias_b,
     bool has_acc_prev,
@@ -169,7 +169,7 @@ uint finalize_f32_chunk_epilogue_vk(
     int comb_exp;
     uint neg_sc, is_zero_sc, nonfin_sc;
     combine_post_sig32_and_row_sc_int(
-        ps_sig32, ps_exp_flags, (tensor_scale_s2_bits != 0x3F800000u), tensor_scale_s2_bits,
+        ps_sig32, ps_exp_flags, (tensor_scale_secondary_bits != 0x3F800000u), tensor_scale_secondary_bits,
         comb_sig56, comb_exp, neg_sc, is_zero_sc, nonfin_sc
     );
     uint out_f32 = acc_f32_bits;

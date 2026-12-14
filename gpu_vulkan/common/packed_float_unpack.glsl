@@ -33,7 +33,7 @@ uint vk_unpack_byte_pair_swar(uvec2 w0_pair, uint k) {
 }
 
 // Pure-u32 guard-bit SWAR unpack of BF16 subfmt 22 (11 b/w, 8-octave) -> packed 2x BF16 bits.
-uint unpack_bf16_subfmt22_pair_u32(uint e_top, uvec2 w0_pair, uint cw16, uint hi8, uint k) {
+uint unpack_bf16_8oct_11bit_pair_u32(uint e_top, uvec2 w0_pair, uint cw16, uint hi8, uint k) {
     uint et2 = (e_top & 0xFFu) * 0x00010001u;
     uint sm2 = vk_unpack_byte_pair_swar(w0_pair, k);
     uint de_e = (((hi8 >> (2u * k)) & 1u) << 2u) | ((cw16 >> (4u * k)) & 3u);
@@ -54,7 +54,7 @@ uint unpack_bf16_subfmt22_pair_u32(uint e_top, uvec2 w0_pair, uint cw16, uint hi
 // Constant-shift branchless 2-element (1-pair) SWAR unpack of BF16 subfmt 22 from pre-extracted
 // 16-bit SWAR sign-mantissa pair `sm2`, 4-bit low exponent-delta pair `cw_nib`, and 2-bit high
 // exponent-delta pair `hi2` (`0` dynamic shifts, `0` branches, `0` per-pair `et * 0x00010001u`).
-uint unpack_bf16_subfmt22_pair_swar_u32(
+uint unpack_bf16_8oct_11bit_pair_swar_u32(
     uint et_guard2,
     uint et_nz_mask,
     uint sm2,
@@ -71,8 +71,8 @@ uint unpack_bf16_subfmt22_pair_swar_u32(
 }
 
 // Constant-shift branchless 8-element (4-pair) SWAR unpack of BF16 subfmt 22 (`0` dynamic shifts,
-// `0` branches; bit-identical to 4x `unpack_bf16_subfmt22_pair_u32` across all `2^32` bit patterns).
-void unpack_bf16_subfmt22_quad_u32(
+// `0` branches; bit-identical to 4x `unpack_bf16_8oct_11bit_pair_u32` across all `2^32` bit patterns).
+void unpack_bf16_8oct_11bit_quad_u32(
     uint et_guard2,
     uint et_nz_mask,
     uvec2 w0_pair,
@@ -84,22 +84,22 @@ void unpack_bf16_subfmt22_quad_u32(
     out uint p3
 ) {
     uint sm0 = (w0_pair.x & 0x000000FFu) | ((w0_pair.x & 0x0000FF00u) << 8u);
-    p0 = unpack_bf16_subfmt22_pair_swar_u32(et_guard2, et_nz_mask, sm0, cw16, hi8);
+    p0 = unpack_bf16_8oct_11bit_pair_swar_u32(et_guard2, et_nz_mask, sm0, cw16, hi8);
 
     uint sm1 = ((w0_pair.x >> 16u) & 0x000000FFu) | ((w0_pair.x >> 8u) & 0x00FF0000u);
-    p1 = unpack_bf16_subfmt22_pair_swar_u32(et_guard2, et_nz_mask, sm1, cw16 >> 4u, hi8 >> 2u);
+    p1 = unpack_bf16_8oct_11bit_pair_swar_u32(et_guard2, et_nz_mask, sm1, cw16 >> 4u, hi8 >> 2u);
 
     uint sm2 = (w0_pair.y & 0x000000FFu) | ((w0_pair.y & 0x0000FF00u) << 8u);
-    p2 = unpack_bf16_subfmt22_pair_swar_u32(et_guard2, et_nz_mask, sm2, cw16 >> 8u, hi8 >> 4u);
+    p2 = unpack_bf16_8oct_11bit_pair_swar_u32(et_guard2, et_nz_mask, sm2, cw16 >> 8u, hi8 >> 4u);
 
     uint sm3 = ((w0_pair.y >> 16u) & 0x000000FFu) | ((w0_pair.y >> 8u) & 0x00FF0000u);
-    p3 = unpack_bf16_subfmt22_pair_swar_u32(et_guard2, et_nz_mask, sm3, cw16 >> 12u, hi8 >> 6u);
+    p3 = unpack_bf16_8oct_11bit_pair_swar_u32(et_guard2, et_nz_mask, sm3, cw16 >> 12u, hi8 >> 6u);
 }
 
 // Constant-shift branchless 2-element (1-pair) SWAR unpack of BF16 subfmt 26 (`15`-octave
 // `8+4` b/w separated-mantissa) `Plane-A` draft (`0` `aux_region` loads, `3` top mantissa bits +
 // centered midpoint `0x08` -> `FP8 E4M3` precision) for normal exponent band `15 <= e_top <= 254`.
-uint unpack_bf16_subfmt26_draft_pair_swar_u32(
+uint unpack_bf16_split15_draft_pair_swar_u32(
     uint etp1_guard2,
     uint et_nz7f,
     uint nw_sh_byte,
@@ -117,7 +117,7 @@ uint unpack_bf16_subfmt26_draft_pair_swar_u32(
 
 // Constant-shift branchless 8-element (4-pair) SWAR unpack of BF16 subfmt 26 `Plane-A` draft
 // (`0` `aux_region` loads, `0` branches, `0` dynamic shifts).
-void unpack_bf16_subfmt26_draft_quad_u32(
+void unpack_bf16_split15_draft_quad_u32(
     uint etp1_guard2,
     uint et_nz7f,
     uint nw_sh,
@@ -127,15 +127,15 @@ void unpack_bf16_subfmt26_draft_quad_u32(
     out uint p2,
     out uint p3
 ) {
-    p0 = unpack_bf16_subfmt26_draft_pair_swar_u32(etp1_guard2, et_nz7f, nw_sh, nw_hi);
-    p1 = unpack_bf16_subfmt26_draft_pair_swar_u32(etp1_guard2, et_nz7f, nw_sh >> 8u, nw_hi >> 8u);
-    p2 = unpack_bf16_subfmt26_draft_pair_swar_u32(etp1_guard2, et_nz7f, nw_sh >> 16u, nw_hi >> 16u);
-    p3 = unpack_bf16_subfmt26_draft_pair_swar_u32(etp1_guard2, et_nz7f, nw_sh >> 24u, nw_hi >> 24u);
+    p0 = unpack_bf16_split15_draft_pair_swar_u32(etp1_guard2, et_nz7f, nw_sh, nw_hi);
+    p1 = unpack_bf16_split15_draft_pair_swar_u32(etp1_guard2, et_nz7f, nw_sh >> 8u, nw_hi >> 8u);
+    p2 = unpack_bf16_split15_draft_pair_swar_u32(etp1_guard2, et_nz7f, nw_sh >> 16u, nw_hi >> 16u);
+    p3 = unpack_bf16_split15_draft_pair_swar_u32(etp1_guard2, et_nz7f, nw_sh >> 24u, nw_hi >> 24u);
 }
 
 // Constant-shift branchless 2-element (1-pair) SWAR exact unpack of BF16 subfmt 26
 // (`Plane-A | Plane-B` bitwise reconstruction -> 100% bit-exact BF16 for `15 <= e_top <= 254`).
-uint unpack_bf16_subfmt26_exact_pair_swar_u32(
+uint unpack_bf16_split15_exact_pair_swar_u32(
     uint etp1_guard2,
     uint et_nz7f,
     uint nw_sh_byte,
@@ -154,7 +154,7 @@ uint unpack_bf16_subfmt26_exact_pair_swar_u32(
 }
 
 // Constant-shift branchless 8-element (4-pair) SWAR exact unpack of BF16 subfmt 26 (`Plane-A | Plane-B`).
-void unpack_bf16_subfmt26_exact_quad_u32(
+void unpack_bf16_split15_exact_quad_u32(
     uint etp1_guard2,
     uint et_nz7f,
     uint nw_sh,
@@ -165,15 +165,15 @@ void unpack_bf16_subfmt26_exact_quad_u32(
     out uint p2,
     out uint p3
 ) {
-    p0 = unpack_bf16_subfmt26_exact_pair_swar_u32(etp1_guard2, et_nz7f, nw_sh, nw_hi, nw_lo);
-    p1 = unpack_bf16_subfmt26_exact_pair_swar_u32(etp1_guard2, et_nz7f, nw_sh >> 8u, nw_hi >> 8u, nw_lo >> 8u);
-    p2 = unpack_bf16_subfmt26_exact_pair_swar_u32(etp1_guard2, et_nz7f, nw_sh >> 16u, nw_hi >> 16u, nw_lo >> 16u);
-    p3 = unpack_bf16_subfmt26_exact_pair_swar_u32(etp1_guard2, et_nz7f, nw_sh >> 24u, nw_hi >> 24u, nw_lo >> 24u);
+    p0 = unpack_bf16_split15_exact_pair_swar_u32(etp1_guard2, et_nz7f, nw_sh, nw_hi, nw_lo);
+    p1 = unpack_bf16_split15_exact_pair_swar_u32(etp1_guard2, et_nz7f, nw_sh >> 8u, nw_hi >> 8u, nw_lo >> 8u);
+    p2 = unpack_bf16_split15_exact_pair_swar_u32(etp1_guard2, et_nz7f, nw_sh >> 16u, nw_hi >> 16u, nw_lo >> 16u);
+    p3 = unpack_bf16_split15_exact_pair_swar_u32(etp1_guard2, et_nz7f, nw_sh >> 24u, nw_hi >> 24u, nw_lo >> 24u);
 }
 
 // General BF16 subfmt 26 pair unpacker handling `e_top == 0` and `1 <= e_top <= 14` subnormal `2^8` prescale
 // for both `plane_a_draft` (`0` aux reads) and full exact `Plane-A | Plane-B` verification.
-uint unpack_bf16_subfmt26_general_pair_u32(
+uint unpack_bf16_split15_general_pair_u32(
     uint e_top,
     uint nw_sh,
     uint nw_hi,
@@ -208,7 +208,7 @@ uint unpack_bf16_subfmt26_general_pair_u32(
 
 // Constant-shift branchless 2-element (1-pair) SWAR unpack of BF16 subfmt 27 (`8`-octave
 // `6+5` b/w separated-mantissa) `Plane-A` draft (`0` `aux_region` loads, centered midpoint `0x10`).
-uint unpack_bf16_subfmt27_draft_pair_swar_u32(
+uint unpack_bf16_split8_draft_pair_swar_u32(
     uint et_guard2,
     uint et_nz_mask,
     uint nw_sde_byte,
@@ -228,7 +228,7 @@ uint unpack_bf16_subfmt27_draft_pair_swar_u32(
 }
 
 // Constant-shift branchless 8-element (4-pair) SWAR unpack of BF16 subfmt 27 `Plane-A` draft.
-void unpack_bf16_subfmt27_draft_quad_u32(
+void unpack_bf16_split8_draft_quad_u32(
     uint et_guard2,
     uint et_nz_mask,
     uint nw_sde,
@@ -238,14 +238,14 @@ void unpack_bf16_subfmt27_draft_quad_u32(
     out uint p2,
     out uint p3
 ) {
-    p0 = unpack_bf16_subfmt27_draft_pair_swar_u32(et_guard2, et_nz_mask, nw_sde, cr16_mh);
-    p1 = unpack_bf16_subfmt27_draft_pair_swar_u32(et_guard2, et_nz_mask, nw_sde >> 8u, cr16_mh >> 4u);
-    p2 = unpack_bf16_subfmt27_draft_pair_swar_u32(et_guard2, et_nz_mask, nw_sde >> 16u, cr16_mh >> 8u);
-    p3 = unpack_bf16_subfmt27_draft_pair_swar_u32(et_guard2, et_nz_mask, nw_sde >> 24u, cr16_mh >> 12u);
+    p0 = unpack_bf16_split8_draft_pair_swar_u32(et_guard2, et_nz_mask, nw_sde, cr16_mh);
+    p1 = unpack_bf16_split8_draft_pair_swar_u32(et_guard2, et_nz_mask, nw_sde >> 8u, cr16_mh >> 4u);
+    p2 = unpack_bf16_split8_draft_pair_swar_u32(et_guard2, et_nz_mask, nw_sde >> 16u, cr16_mh >> 8u);
+    p3 = unpack_bf16_split8_draft_pair_swar_u32(et_guard2, et_nz_mask, nw_sde >> 24u, cr16_mh >> 12u);
 }
 
 // Constant-shift branchless 2-element (1-pair) SWAR exact unpack of BF16 subfmt 27 (`Plane-A | Plane-B`).
-uint unpack_bf16_subfmt27_exact_pair_swar_u32(
+uint unpack_bf16_split8_exact_pair_swar_u32(
     uint et_guard2,
     uint et_nz_mask,
     uint nw_sde_byte,
@@ -269,7 +269,7 @@ uint unpack_bf16_subfmt27_exact_pair_swar_u32(
 }
 
 // Constant-shift branchless 8-element (4-pair) SWAR exact unpack of BF16 subfmt 27 (`Plane-A | Plane-B`).
-void unpack_bf16_subfmt27_exact_quad_u32(
+void unpack_bf16_split8_exact_quad_u32(
     uint et_guard2,
     uint et_nz_mask,
     uint nw_sde,
@@ -281,10 +281,10 @@ void unpack_bf16_subfmt27_exact_quad_u32(
     out uint p2,
     out uint p3
 ) {
-    p0 = unpack_bf16_subfmt27_exact_pair_swar_u32(et_guard2, et_nz_mask, nw_sde, cr16_mh, nw_lo, b4_8);
-    p1 = unpack_bf16_subfmt27_exact_pair_swar_u32(et_guard2, et_nz_mask, nw_sde >> 8u, cr16_mh >> 4u, nw_lo >> 8u, b4_8 >> 2u);
-    p2 = unpack_bf16_subfmt27_exact_pair_swar_u32(et_guard2, et_nz_mask, nw_sde >> 16u, cr16_mh >> 8u, nw_lo >> 16u, b4_8 >> 4u);
-    p3 = unpack_bf16_subfmt27_exact_pair_swar_u32(et_guard2, et_nz_mask, nw_sde >> 24u, cr16_mh >> 12u, nw_lo >> 24u, b4_8 >> 6u);
+    p0 = unpack_bf16_split8_exact_pair_swar_u32(et_guard2, et_nz_mask, nw_sde, cr16_mh, nw_lo, b4_8);
+    p1 = unpack_bf16_split8_exact_pair_swar_u32(et_guard2, et_nz_mask, nw_sde >> 8u, cr16_mh >> 4u, nw_lo >> 8u, b4_8 >> 2u);
+    p2 = unpack_bf16_split8_exact_pair_swar_u32(et_guard2, et_nz_mask, nw_sde >> 16u, cr16_mh >> 8u, nw_lo >> 16u, b4_8 >> 4u);
+    p3 = unpack_bf16_split8_exact_pair_swar_u32(et_guard2, et_nz_mask, nw_sde >> 24u, cr16_mh >> 12u, nw_lo >> 24u, b4_8 >> 6u);
 }
 
 // Branchless post-lift tapered 9-bit magnitude decoder (subfmt 29), matching Lean decodeTapered9Mag.
@@ -349,7 +349,7 @@ uint unpack_bf16_tapered10_pair_u32(uint et, uvec2 w0_pair, uint sw8, uint hw8, 
 }
 
 // Fast SWAR unpack of BF16 subfmt 21 (normal exponent band e_top >= 15 && e_top <= 254).
-uint unpack_bf16_subfmt21_swar_pair_u32(uint e_top, uvec2 w0_pair, uint nw, uint k) {
+uint unpack_bf16_sign_mant8_shift4_swar_pair_u32(uint e_top, uvec2 w0_pair, uint nw, uint k) {
     uint sm2 = vk_unpack_byte_pair_swar(w0_pair, k);
     uint nib_e = (nw >> (8u * k)) & 0xFu;
     uint nib_o = (nw >> (8u * k + 4u)) & 0xFu;
@@ -363,7 +363,7 @@ uint unpack_bf16_subfmt21_swar_pair_u32(uint e_top, uvec2 w0_pair, uint nw, uint
 }
 
 // General BF16 subfmt 21/16 pair unpacker (supports 2^8 subnormal prescale & 3-band split_part).
-uint unpack_bf16_subfmt21_or_16_pair_u32(
+uint unpack_bf16_sign_mant8_shift4_or_16_pair_u32(
     uint eff_sub,
     uint e_top,
     uvec2 w0_pair,
@@ -371,7 +371,7 @@ uint unpack_bf16_subfmt21_or_16_pair_u32(
     uint k,
     uint split_part
 ) {
-    bool is21 = (eff_sub == LSI4_GPU_TILE_SUBFMT_T5_MEMSAVER_SM8_SH4);
+    bool is21 = (eff_sub == LSI4_GPU_TILE_SUBFMT_BF16_SIGN_MANT8_SHIFT4);
     bool prescale21 = is21 && (e_top >= 1u && e_top <= 14u);
     uint w_src = (k < 2u) ? w0_pair.x : w0_pair.y;
     uint pair_u = 0u;
@@ -410,7 +410,7 @@ uint unpack_bf16_subfmt21_or_16_pair_u32(
 }
 
 // Pure-u32 branchless guard-bit SWAR unpack of FP16 subfmt 23 (14 b/w, 8-octave) with precomputed et_guard2/et_nz_mask.
-uint unpack_fp16_subfmt23_pair_pre_u32(
+uint unpack_fp16_octave8_14bit_pair_pre_u32(
     uint et_guard2,
     uint et_nz_mask,
     uvec2 w0_pair,
@@ -434,7 +434,7 @@ uint unpack_fp16_subfmt23_pair_pre_u32(
 
 // Constant-shift branchless 2-element (1-pair) SWAR unpack of FP16 subfmt 23 when caller already
 // guarded `et == 0u` once per blk64 (omits `& et_nz_mask`; shift-subtract zero-mask avoids u32 mul).
-uint unpack_fp16_subfmt23_pair_swar_nz_u32(
+uint unpack_fp16_octave8_14bit_pair_swar_nz_u32(
     uint et_guard2,
     uint sm2,
     uint nw_byte,
@@ -453,19 +453,19 @@ uint unpack_fp16_subfmt23_pair_swar_nz_u32(
 
 // Constant-shift branchless 2-element (1-pair) SWAR unpack of FP16 subfmt 23 from pre-extracted
 // 16-bit SWAR sign-mantissa pair `sm2`, 8-bit low-nibble pair `nw_byte`, and 4-bit carry pair `cw_nib`.
-uint unpack_fp16_subfmt23_pair_swar_u32(
+uint unpack_fp16_octave8_14bit_pair_swar_u32(
     uint et_guard2,
     uint et_nz_mask,
     uint sm2,
     uint nw_byte,
     uint cw_nib
 ) {
-    return unpack_fp16_subfmt23_pair_swar_nz_u32(et_guard2, sm2, nw_byte, cw_nib) & et_nz_mask;
+    return unpack_fp16_octave8_14bit_pair_swar_nz_u32(et_guard2, sm2, nw_byte, cw_nib) & et_nz_mask;
 }
 
 // Constant-shift branchless 8-element (4-pair) SWAR unpack of FP16 subfmt 23 when caller already
 // guarded `et == 0u` once per blk64 (0 `& et_nz_mask` ops, 0 dynamic shifts, 0 branches).
-void unpack_fp16_subfmt23_quad_nz_u32(
+void unpack_fp16_octave8_14bit_quad_nz_u32(
     uint et_guard2,
     uvec2 w0_pair,
     uint nw,
@@ -476,20 +476,20 @@ void unpack_fp16_subfmt23_quad_nz_u32(
     out uint p3
 ) {
     uint sm0 = (w0_pair.x & 0x000000FFu) | ((w0_pair.x & 0x0000FF00u) << 8u);
-    p0 = unpack_fp16_subfmt23_pair_swar_nz_u32(et_guard2, sm0, nw, cw16);
+    p0 = unpack_fp16_octave8_14bit_pair_swar_nz_u32(et_guard2, sm0, nw, cw16);
 
     uint sm1 = ((w0_pair.x >> 16u) & 0x000000FFu) | ((w0_pair.x >> 8u) & 0x00FF0000u);
-    p1 = unpack_fp16_subfmt23_pair_swar_nz_u32(et_guard2, sm1, nw >> 8u, cw16 >> 4u);
+    p1 = unpack_fp16_octave8_14bit_pair_swar_nz_u32(et_guard2, sm1, nw >> 8u, cw16 >> 4u);
 
     uint sm2 = (w0_pair.y & 0x000000FFu) | ((w0_pair.y & 0x0000FF00u) << 8u);
-    p2 = unpack_fp16_subfmt23_pair_swar_nz_u32(et_guard2, sm2, nw >> 16u, cw16 >> 8u);
+    p2 = unpack_fp16_octave8_14bit_pair_swar_nz_u32(et_guard2, sm2, nw >> 16u, cw16 >> 8u);
 
     uint sm3 = ((w0_pair.y >> 16u) & 0x000000FFu) | ((w0_pair.y >> 8u) & 0x00FF0000u);
-    p3 = unpack_fp16_subfmt23_pair_swar_nz_u32(et_guard2, sm3, nw >> 24u, cw16 >> 12u);
+    p3 = unpack_fp16_octave8_14bit_pair_swar_nz_u32(et_guard2, sm3, nw >> 24u, cw16 >> 12u);
 }
 
 // Constant-shift branchless 8-element (4-pair) SWAR unpack of FP16 subfmt 23 (0 dynamic shifts, 0 branches).
-void unpack_fp16_subfmt23_quad_u32(
+void unpack_fp16_octave8_14bit_quad_u32(
     uint et_guard2,
     uint et_nz_mask,
     uvec2 w0_pair,
@@ -501,28 +501,28 @@ void unpack_fp16_subfmt23_quad_u32(
     out uint p3
 ) {
     uint sm0 = (w0_pair.x & 0x000000FFu) | ((w0_pair.x & 0x0000FF00u) << 8u);
-    p0 = unpack_fp16_subfmt23_pair_swar_u32(et_guard2, et_nz_mask, sm0, nw, cw16);
+    p0 = unpack_fp16_octave8_14bit_pair_swar_u32(et_guard2, et_nz_mask, sm0, nw, cw16);
 
     uint sm1 = ((w0_pair.x >> 16u) & 0x000000FFu) | ((w0_pair.x >> 8u) & 0x00FF0000u);
-    p1 = unpack_fp16_subfmt23_pair_swar_u32(et_guard2, et_nz_mask, sm1, nw >> 8u, cw16 >> 4u);
+    p1 = unpack_fp16_octave8_14bit_pair_swar_u32(et_guard2, et_nz_mask, sm1, nw >> 8u, cw16 >> 4u);
 
     uint sm2 = (w0_pair.y & 0x000000FFu) | ((w0_pair.y & 0x0000FF00u) << 8u);
-    p2 = unpack_fp16_subfmt23_pair_swar_u32(et_guard2, et_nz_mask, sm2, nw >> 16u, cw16 >> 8u);
+    p2 = unpack_fp16_octave8_14bit_pair_swar_u32(et_guard2, et_nz_mask, sm2, nw >> 16u, cw16 >> 8u);
 
     uint sm3 = ((w0_pair.y >> 16u) & 0x000000FFu) | ((w0_pair.y >> 8u) & 0x00FF0000u);
-    p3 = unpack_fp16_subfmt23_pair_swar_u32(et_guard2, et_nz_mask, sm3, nw >> 24u, cw16 >> 12u);
+    p3 = unpack_fp16_octave8_14bit_pair_swar_u32(et_guard2, et_nz_mask, sm3, nw >> 24u, cw16 >> 12u);
 }
 
 // Pure-u32 guard-bit SWAR unpack of FP16 subfmt 23 (14 b/w, 8-octave) -> packed 2x FP16 bits.
-uint unpack_fp16_subfmt23_pair_u32(uint e_top, uvec2 w0_pair, uint nw, uint cw16, uint k) {
+uint unpack_fp16_octave8_14bit_pair_u32(uint e_top, uvec2 w0_pair, uint nw, uint cw16, uint k) {
     uint et_guard2 = ((e_top & 0x3Fu) * 0x00010001u) | 0x00400040u;
     uint et_nz_mask = (0u - uint(e_top != 0u));
-    return unpack_fp16_subfmt23_pair_pre_u32(et_guard2, et_nz_mask, w0_pair, nw, cw16, k);
+    return unpack_fp16_octave8_14bit_pair_pre_u32(et_guard2, et_nz_mask, w0_pair, nw, cw16, k);
 }
 
 // Constant-shift branchless 2-element (1-pair) SWAR unpack of FP16 subfmt 19 (et <= 30, cr2 != 3)
 // from pre-extracted 16-bit SWAR byte pair `b0_2`, `nw_byte`, `cw_nib`, and 2-bit sign pair `hi2`.
-uint unpack_fp16_subfmt19_pair_swar_u32(
+uint unpack_fp16_runtime_dyadic_pair_swar_u32(
     uint etp1_2,
     uint et_nz_mask,
     uint b0_2,
@@ -546,7 +546,7 @@ uint unpack_fp16_subfmt19_pair_swar_u32(
 
 // Constant-shift branchless 8-element (4-pair) SWAR unpack of FP16 subfmt 19 (1 <= et <= 30,
 // cr2 != 3 so edp1 <= 11; 0 dynamic shifts, 0 branches, un-prescaled IEEE-754 FP16 output).
-void unpack_fp16_subfmt19_quad_swar_u32(
+void unpack_fp16_runtime_dyadic_quad_swar_u32(
     uint etp1_2,
     uint et_nz_mask,
     uvec2 w0_pair,
@@ -559,21 +559,21 @@ void unpack_fp16_subfmt19_quad_swar_u32(
     out uint p3
 ) {
     uint b0 = (w0_pair.x & 0x000000FFu) | ((w0_pair.x & 0x0000FF00u) << 8u);
-    p0 = unpack_fp16_subfmt19_pair_swar_u32(etp1_2, et_nz_mask, b0, nw, cw16, hi8);
+    p0 = unpack_fp16_runtime_dyadic_pair_swar_u32(etp1_2, et_nz_mask, b0, nw, cw16, hi8);
 
     uint b1 = ((w0_pair.x >> 16u) & 0x000000FFu) | ((w0_pair.x >> 8u) & 0x00FF0000u);
-    p1 = unpack_fp16_subfmt19_pair_swar_u32(etp1_2, et_nz_mask, b1, nw >> 8u, cw16 >> 4u, hi8 >> 2u);
+    p1 = unpack_fp16_runtime_dyadic_pair_swar_u32(etp1_2, et_nz_mask, b1, nw >> 8u, cw16 >> 4u, hi8 >> 2u);
 
     uint b2 = (w0_pair.y & 0x000000FFu) | ((w0_pair.y & 0x0000FF00u) << 8u);
-    p2 = unpack_fp16_subfmt19_pair_swar_u32(etp1_2, et_nz_mask, b2, nw >> 16u, cw16 >> 8u, hi8 >> 4u);
+    p2 = unpack_fp16_runtime_dyadic_pair_swar_u32(etp1_2, et_nz_mask, b2, nw >> 16u, cw16 >> 8u, hi8 >> 4u);
 
     uint b3 = ((w0_pair.y >> 16u) & 0x000000FFu) | ((w0_pair.y >> 8u) & 0x00FF0000u);
-    p3 = unpack_fp16_subfmt19_pair_swar_u32(etp1_2, et_nz_mask, b3, nw >> 24u, cw16 >> 12u, hi8 >> 6u);
+    p3 = unpack_fp16_runtime_dyadic_pair_swar_u32(etp1_2, et_nz_mask, b3, nw >> 24u, cw16 >> 12u, hi8 >> 6u);
 }
 
 // Straight-line pure-u32 guard-bit SWAR unpack of FP16 subfmt 19 (normal band 13 <= e_top <= 30)
 // with precomputed etp1_2 = (((e_top + 1u) & 0x3Fu) * 0x00010001u) | 0x00400040u.
-uint unpack_fp16_subfmt19_swar_pair_pre_u32(
+uint unpack_fp16_runtime_dyadic_swar_pair_pre_u32(
     uint etp1_2,
     uvec2 w0_pair,
     uint nw,
@@ -599,17 +599,17 @@ uint unpack_fp16_subfmt19_swar_pair_pre_u32(
 }
 
 // Straight-line pure-u32 guard-bit SWAR unpack of FP16 subfmt 19 (normal band 13 <= e_top <= 30).
-uint unpack_fp16_subfmt19_swar_pair_u32(uint e_top, uvec2 w0_pair, uint nw, uint cw16, uint hi8, uint k) {
+uint unpack_fp16_runtime_dyadic_swar_pair_u32(uint e_top, uvec2 w0_pair, uint nw, uint cw16, uint hi8, uint k) {
     uint etp1_2 = (((e_top + 1u) & 0x3Fu) * 0x00010001u) | 0x00400040u;
-    return unpack_fp16_subfmt19_swar_pair_pre_u32(etp1_2, w0_pair, nw, cw16, hi8, k);
+    return unpack_fp16_runtime_dyadic_swar_pair_pre_u32(etp1_2, w0_pair, nw, cw16, hi8, k);
 }
 
 // General FP16 subfmt 19 (12-octave + native IEEE-754 FP16 subnormals) pair unpacker -> packed 2x FP16 bits.
 // When split_part == 0u, reconstructs un-prescaled raw IEEE-754 FP16 bits directly per
-// Rdna4SubformatsAndFunnel.lean::fp16_twelve_octave_code14_bijection_exact (subfmt19RecoverRaw16:
+// Rdna4SubformatsAndFunnel.lean::fp16_twelve_octave_code14_bijection_exact (runtimeDyadicF16RecoverRaw16:
 // edp1 <= 12 -> sgn15 | ((e_top + 1 - edp1) << 10) | m10; edp1 == 13 -> sgn15 | m10).
 // Preserves 2^10 prescaling when split_part != 0u (3-band strict-fallback callers).
-uint unpack_fp16_subfmt19_pair_u32(
+uint unpack_fp16_runtime_dyadic_pair_u32(
     uint e_top,
     uvec2 w0_pair,
     uint nw,
@@ -673,7 +673,7 @@ uint resolve_dyadic_etop_from_raw(bool is_bf16, uint eff_sub, uint s_scf, uint s
 
 bool dyadic_row_prescaled(bool is_bf16, uint eff_sub, uint e_top) {
     if (is_bf16) {
-        return (eff_sub == LSI4_GPU_TILE_SUBFMT_T5_MEMSAVER_SM8_SH4
+        return (eff_sub == LSI4_GPU_TILE_SUBFMT_BF16_SIGN_MANT8_SHIFT4
             || eff_sub == LSI4_GPU_TILE_SUBFMT_BF16_SPLIT15_6P6)
             && (e_top >= 1u && e_top <= 14u);
     }
@@ -689,21 +689,21 @@ void patch_packed_u16_lane(inout uint pair_u, uint hi_half, uint h16) {
 
 // Guard ts_b * 2^21 post-scaling strictly to BF16 subfmt 16 (never FP16 subfmt 19).
 bool dyadic_needs_ts_postscale21(uint eff_sub, uint s_scf) {
-    return (eff_sub == LSI4_GPU_TILE_SUBFMT_T5_DYADIC_EXPDELTA_IU8)
+    return (eff_sub == LSI4_GPU_TILE_SUBFMT_DYADIC_EXPDELTA_INT8)
         && (s_scf != LSI4_GPU_TILE_SCALE_EXP8_16)
         && (s_scf != LSI4_GPU_TILE_SCALE_NONE);
 }
 
 int exp8_16_bias_for_subfmt(uint subfmt_id, uint native_dtype) {
-    if (subfmt_id == LSI4_GPU_TILE_SUBFMT_T5_MEMSAVER_SM8_SH4
+    if (subfmt_id == LSI4_GPU_TILE_SUBFMT_BF16_SIGN_MANT8_SHIFT4
         || subfmt_id == LSI4_GPU_TILE_SUBFMT_BF16_SPLIT15_6P6) return 148;
     if (subfmt_id == LSI4_GPU_TILE_SUBFMT_BF16_TAPERED10) return 136;
     if (subfmt_id == LSI4_GPU_TILE_SUBFMT_BF16_TAPERED9) return 135;
-    if (subfmt_id == LSI4_GPU_TILE_SUBFMT_BF16_SH2_SPLIT) return 141;
+    if (subfmt_id == LSI4_GPU_TILE_SUBFMT_BF16_SHIFTED_2BIT_OCTAVE_SPLIT) return 141;
     if (subfmt_id == LSI4_GPU_TILE_SUBFMT_OCTAVE8_FP32_27B) return 157;
     if (subfmt_id == LSI4_GPU_TILE_SUBFMT_OCTAVE8_FP16_14B) return 32;
     if (subfmt_id == LSI4_GPU_TILE_SUBFMT_OCTAVE8_FP8_7B) return 17;
-    if (subfmt_id == LSI4_GPU_TILE_SUBFMT_T5_DIRECT_8OCT_IU8_IU4_SP4
+    if (subfmt_id == LSI4_GPU_TILE_SUBFMT_DIRECT_8OCT_INT8_INT4_SPARSE4
         && native_dtype == LSI4_GPU_DTYPE_F16) return 29;
     return 141;
 }
@@ -1032,7 +1032,7 @@ void eval_and_store_moe_down_sticky_epilogue( \
 // Theorem 9 `bf16_opt_anchor8_separated_mantissa_lane_mask_patch_exact`): `8`-octave optimal-anchor
 // separated-mantissa (`sm_hi4`, `m_lo4`, `de_hi2`, `de_b0`), `+0.0` inline at `(sign=0, mant7=0, de3=7)`,
 // and `0` `subgroupShuffle` / `0` dynamic shifts (`13` pure SWAR ops/pair = `6.5` ops/weight).
-uint unpack_bf16_subfmt30_base8_pair_swar_u32(
+uint unpack_bf16_shifted_2bit_base8_pair_swar_u32(
     uint et_guard2,
     uint et_nz_mask,
     uint hi_byte,
@@ -1054,7 +1054,7 @@ uint unpack_bf16_subfmt30_base8_pair_swar_u32(
     return (((sgn2 | (exp2 << 7u) | mant2) & zm) & et_nz_mask);
 }
 
-uvec4 unpack_bf16_subfmt30_base8_quad_uvec4(
+uvec4 unpack_bf16_shifted_2bit_base8_quad_uvec4(
     uint et_guard2,
     uint et_nz_mask,
     uint nw_hi,
@@ -1063,15 +1063,15 @@ uvec4 unpack_bf16_subfmt30_base8_quad_uvec4(
     uint de_b0_8
 ) {
     return uvec4(
-        unpack_bf16_subfmt30_base8_pair_swar_u32(et_guard2, et_nz_mask, nw_hi, nw_lo, de_hi16, de_b0_8),
-        unpack_bf16_subfmt30_base8_pair_swar_u32(et_guard2, et_nz_mask, nw_hi >> 8u, nw_lo >> 8u, de_hi16 >> 4u, de_b0_8 >> 2u),
-        unpack_bf16_subfmt30_base8_pair_swar_u32(et_guard2, et_nz_mask, nw_hi >> 16u, nw_lo >> 16u, de_hi16 >> 8u, de_b0_8 >> 4u),
-        unpack_bf16_subfmt30_base8_pair_swar_u32(et_guard2, et_nz_mask, nw_hi >> 24u, nw_lo >> 24u, de_hi16 >> 12u, de_b0_8 >> 6u)
+        unpack_bf16_shifted_2bit_base8_pair_swar_u32(et_guard2, et_nz_mask, nw_hi, nw_lo, de_hi16, de_b0_8),
+        unpack_bf16_shifted_2bit_base8_pair_swar_u32(et_guard2, et_nz_mask, nw_hi >> 8u, nw_lo >> 8u, de_hi16 >> 4u, de_b0_8 >> 2u),
+        unpack_bf16_shifted_2bit_base8_pair_swar_u32(et_guard2, et_nz_mask, nw_hi >> 16u, nw_lo >> 16u, de_hi16 >> 8u, de_b0_8 >> 4u),
+        unpack_bf16_shifted_2bit_base8_pair_swar_u32(et_guard2, et_nz_mask, nw_hi >> 24u, nw_lo >> 24u, de_hi16 >> 12u, de_b0_8 >> 6u)
     );
 }
 
 // Branchless single-outlier `h16 = [valid1(15) | exp8(12:5) | b5(4:0)]` exponent patch for quad `g`.
-void patch_quad_sub30_h16(uint h16, uint g, inout uvec4 q) {
+void patch_quad_shifted_2bit_h16(uint h16, uint g, inout uvec4 q) {
     if (((h16 >> 3u) & 0x1003u) == (0x1000u | g)) {
         uint jb = h16 & 7u;
         uint sh = (jb & 1u) << 4u;
@@ -1086,10 +1086,10 @@ void patch_quad_sub30_h16(uint h16, uint g, inout uvec4 q) {
 }
 
 // Exact un-prescaled IEEE-754 BF16 `raw16` reconstructor for `subfmt 26` (`BF16_SPLIT15_6P6`),
-// matching Rust `subfmt21_decode_raw(e_top, (sm_hi4 << 4) | m_lo4, sh_nib)` across `+0.0`,
+// matching Rust `bf16_sign_mant8_shift4_decode_raw(e_top, (sm_hi4 << 4) | m_lo4, sh_nib)` across `+0.0`,
 // `-0.0` (`0x8000`), `15`-octave normals (`1 <= sh_nib <= e_top`), and IEEE-754 BF16 subnormals
 // (`sh_nib == e_top + 1` -> `exp8 == 0`, `1 <= e_top <= 14`).
-uint unpack_bf16_subfmt26_raw16_elem(uint e_top, uint sh_nib, uint sm_hi4, uint m_lo4) {
+uint unpack_bf16_split15_raw16_elem(uint e_top, uint sh_nib, uint sm_hi4, uint m_lo4) {
     uint sgn15 = (sm_hi4 & 8u) << 12u;
     if (e_top == 0u || sh_nib == 0u || sh_nib > e_top + 1u) {
         return sgn15;
@@ -1100,7 +1100,7 @@ uint unpack_bf16_subfmt26_raw16_elem(uint e_top, uint sh_nib, uint sm_hi4, uint 
 }
 
 // Single-element `h16 = [valid1(15) | exp8(12:5) | b5(4:0)]` exponent patch for `subfmt 30`.
-void patch_elem_sub30_h16(uint h16, uint b5, inout uint raw16) {
+void patch_elem_shifted_2bit_h16(uint h16, uint b5, inout uint raw16) {
     if ((h16 & 0x801Fu) == (0x8000u | b5)) {
         raw16 = (raw16 & 0x807Fu) | (((h16 >> 5u) & 0xFFu) << 7u);
     }
@@ -1113,35 +1113,35 @@ void patch_elem_sub30_h16(uint h16, uint b5, inout uint raw16) {
 // Inline `0`-loop patch for `1..2` outliers (`98.3%–99.3%` of lanes) plus tile-gated overflow for `>= 3`.
 #define LSI4_PATCH_BF16_SUB30_QUAD_FROM_PK(PLANES_DATA, ck_base_w, w0_tile, raw_pk, g_idx, q_vec) \
 { \
-    patch_quad_sub30_h16((raw_pk) & 0xBFFFu, (g_idx), (q_vec)); \
+    patch_quad_shifted_2bit_h16((raw_pk) & 0xBFFFu, (g_idx), (q_vec)); \
     if (((raw_pk) & 0x4000u) == 0u) { \
-        patch_quad_sub30_h16((raw_pk) >> 16u, (g_idx), (q_vec)); \
+        patch_quad_shifted_2bit_h16((raw_pk) >> 16u, (g_idx), (q_vec)); \
     } else if (((w0_tile) & 0x80000000u) != 0u) { \
         uint _ebeg = (ck_base_w) + ((raw_pk) >> 20u); \
         uint _eend = _ebeg + (((raw_pk) >> 16u) & 0xFu) + 1u; \
         [[dont_unroll]] for (uint _ei = _ebeg; _ei < _eend; ++_ei) { \
             uint _ew = (PLANES_DATA)[_ei]; \
-            patch_quad_sub30_h16(_ew & 0xFFFFu, (g_idx), (q_vec)); \
-            patch_quad_sub30_h16(_ew >> 16u, (g_idx), (q_vec)); \
+            patch_quad_shifted_2bit_h16(_ew & 0xFFFFu, (g_idx), (q_vec)); \
+            patch_quad_shifted_2bit_h16(_ew >> 16u, (g_idx), (q_vec)); \
         } \
     } \
 }
 
 // General `subfmt 30` unpack for `MODE = 0/1/3` and `gemm_bf16_fast_coop.comp` (`0` `subgroupShuffle`,
 // `100%` subgroup-size-agnostic across `S in {8, 16, 32, 64, 128}`).
-#define LSI4_UNPACK_BF16_SUB30_FROM_VA_REGS(PLANES_DATA, v_hi01, v_hi23, v_de_hi2, v_lo01, v_lo23, va_base_w, aux_base_w, tid_b, et_val, lane32_v, q0, q1, q2, q3) \
+#define LSI4_UNPACK_BF16_SHIFTED_2BIT_FROM_REGS(PLANES_DATA, v_hi01, v_hi23, v_de_hi2, v_lo01, v_lo23, weight_slice_base_w, aux_base_w, tid_b, et_val, lane32_v, q0, q1, q2, q3) \
 { \
-    uint _tcnt = ((aux_base_w) - (va_base_w)) / 320u; \
+    uint _tcnt = ((aux_base_w) - (weight_slice_base_w)) / 320u; \
     uint _de_b0_32 = (PLANES_DATA)[(aux_base_w) + (tid_b) * 32u + (lane32_v)]; \
     uint _hdr_base = (aux_base_w) + _tcnt * 32u + (tid_b) * 2u; \
     uint _w0_t = (PLANES_DATA)[_hdr_base]; \
     uint _lm_t = (PLANES_DATA)[_hdr_base + 1u]; \
     uint _et_g2 = (((et_val) & 0xFFu) * 0x00010001u) | 0x01000100u; \
     uint _et_nz = ((et_val) == 0u) ? 0u : 0xFFFFFFFFu; \
-    (q0) = unpack_bf16_subfmt30_base8_quad_uvec4(_et_g2, _et_nz, (v_hi01).x, (v_lo01).x, (v_de_hi2).x & 0xFFFFu, _de_b0_32 & 0xFFu); \
-    (q1) = unpack_bf16_subfmt30_base8_quad_uvec4(_et_g2, _et_nz, (v_hi01).y, (v_lo01).y, (v_de_hi2).x >> 16u, (_de_b0_32 >> 8u) & 0xFFu); \
-    (q2) = unpack_bf16_subfmt30_base8_quad_uvec4(_et_g2, _et_nz, (v_hi23).x, (v_lo23).x, (v_de_hi2).y & 0xFFFFu, (_de_b0_32 >> 16u) & 0xFFu); \
-    (q3) = unpack_bf16_subfmt30_base8_quad_uvec4(_et_g2, _et_nz, (v_hi23).y, (v_lo23).y, (v_de_hi2).y >> 16u, _de_b0_32 >> 24u); \
+    (q0) = unpack_bf16_shifted_2bit_base8_quad_uvec4(_et_g2, _et_nz, (v_hi01).x, (v_lo01).x, (v_de_hi2).x & 0xFFFFu, _de_b0_32 & 0xFFu); \
+    (q1) = unpack_bf16_shifted_2bit_base8_quad_uvec4(_et_g2, _et_nz, (v_hi01).y, (v_lo01).y, (v_de_hi2).x >> 16u, (_de_b0_32 >> 8u) & 0xFFu); \
+    (q2) = unpack_bf16_shifted_2bit_base8_quad_uvec4(_et_g2, _et_nz, (v_hi23).x, (v_lo23).x, (v_de_hi2).y & 0xFFFFu, (_de_b0_32 >> 16u) & 0xFFu); \
+    (q3) = unpack_bf16_shifted_2bit_base8_quad_uvec4(_et_g2, _et_nz, (v_hi23).y, (v_lo23).y, (v_de_hi2).y >> 16u, _de_b0_32 >> 24u); \
     if (((_lm_t >> (lane32_v)) & 1u) != 0u) { \
         uint _ck_b = (aux_base_w) + _tcnt * 34u + (_w0_t & 0x7FFFFFFFu); \
         uint _rk = uint(bitCount(_lm_t & ((1u << (lane32_v)) - 1u))); \
@@ -1154,18 +1154,18 @@ void patch_elem_sub30_h16(uint h16, uint b5, inout uint raw16) {
 }
 
 // Canonical `READ_PLANES(word_idx)`-parameterized single-element `BF16` `raw16` reconstructor
-// across `subfmt 26, 27, 28, 29, 30` (`Core Rule 2`: reuses `unpack_bf16_subfmt26_raw16_elem`,
-// `unpack_bf16_subfmt27_exact_pair_swar_u32`, `unpack_bf16_tapered10_pair_u32`,
-// `unpack_bf16_tapered9_pair_u32`, `unpack_bf16_subfmt30_base8_pair_swar_u32`, and
-// `patch_elem_sub30_h16` with `0` duplicated bit math across SSBO and BDA/Slab callers).
+// across `subfmt 26, 27, 28, 29, 30` (`Core Rule 2`: reuses `unpack_bf16_split15_raw16_elem`,
+// `unpack_bf16_split8_exact_pair_swar_u32`, `unpack_bf16_tapered10_pair_u32`,
+// `unpack_bf16_tapered9_pair_u32`, `unpack_bf16_shifted_2bit_base8_pair_swar_u32`, and
+// `patch_elem_shifted_2bit_h16` with `0` duplicated bit math across SSBO and BDA/Slab callers).
 #define LSI4_DECODE_BF16_SUB26_TO_30_ELEM_RAW16( \
-    READ_PLANES, subfmt_val, va_base_w, va_tile_w, aux_base_w, aux_tile_w, \
+    READ_PLANES, subfmt_val, weight_slice_base_w, weight_slice_tile_w, aux_base_w, aux_tile_w, \
     t_idx_val, et_val, r16_val, j64_val, raw16_out \
 ) \
     do { \
         uint _s26 = (subfmt_val); \
-        uint _vab_26 = (va_base_w); \
-        uint _vat_26 = (va_tile_w); \
+        uint _vab_26 = (weight_slice_base_w); \
+        uint _vat_26 = (weight_slice_tile_w); \
         uint _axb_26 = (aux_base_w); \
         uint _axt_26 = (aux_tile_w); \
         uint _tid_26 = (t_idx_val); \
@@ -1186,7 +1186,7 @@ void patch_elem_sub30_h16(uint h16, uint b5, inout uint raw16) {
             uint _nw_hi = READ_PLANES(_vat_26 + 128u + _nw_off); \
             uint _nw_lo = READ_PLANES(_axt_26 + _nw_off); \
             uint _nsh4 = _jb_26 * 4u; \
-            (raw16_out) = unpack_bf16_subfmt26_raw16_elem( \
+            (raw16_out) = unpack_bf16_split15_raw16_elem( \
                 _et_26, (_nw_sh >> _nsh4) & 0xFu, (_nw_hi >> _nsh4) & 0xFu, (_nw_lo >> _nsh4) & 0xFu \
             ); \
         } else if (_s26 == LSI4_GPU_TILE_SUBFMT_BF16_SPLIT8_6P5) { \
@@ -1197,7 +1197,7 @@ void patch_elem_sub30_h16(uint h16, uint b5, inout uint raw16) {
             uint _b4_8   = (READ_PLANES(_axt_26 + 128u + _l32_26) >> (_g_26 * 8u)) & 0xFFu; \
             uint _et_g2  = ((_et_26 & 0xFFu) * 0x00010001u) | 0x01000100u; \
             uint _et_nz  = (_et_26 == 0u) ? 0u : 0xFFFFFFFFu; \
-            uint _pu27 = unpack_bf16_subfmt27_exact_pair_swar_u32( \
+            uint _pu27 = unpack_bf16_split8_exact_pair_swar_u32( \
                 _et_g2, _et_nz, _nw_sde >> (_kp_26 * 8u), _cr16 >> (_kp_26 * 4u), \
                 _nw_lo >> (_kp_26 * 8u), _b4_8 >> (_kp_26 * 2u) \
             ); \
@@ -1219,7 +1219,7 @@ void patch_elem_sub30_h16(uint h16, uint b5, inout uint raw16) {
             uint _sw8 = (READ_PLANES(_axt_26 + _l32_26) >> (_g_26 * 8u)) & 0xFFu; \
             uint _pu29 = unpack_bf16_tapered9_pair_u32(_et_26, _w0_p, _sw8, _kp_26); \
             (raw16_out) = (_pu29 >> (_hi_26 * 16u)) & 0xFFFFu; \
-        } else if (_s26 == LSI4_GPU_TILE_SUBFMT_BF16_SH2_SPLIT) { \
+        } else if (_s26 == LSI4_GPU_TILE_SUBFMT_BF16_SHIFTED_2BIT_OCTAVE_SPLIT) { \
             uint _tcnt30 = (_axb_26 - _vab_26) / 320u; \
             uint _nw_hi  = READ_PLANES(_vat_26 + _nw_off); \
             uint _de_hi16 = (READ_PLANES(_vat_26 + 128u + _l32_26 * 2u + _gp_26) >> (_sg_26 * 16u)) & 0xFFFFu; \
@@ -1227,7 +1227,7 @@ void patch_elem_sub30_h16(uint h16, uint b5, inout uint raw16) {
             uint _deb0_8 = (READ_PLANES(_axb_26 + _tid_26 * 32u + _l32_26) >> (_g_26 * 8u)) & 0xFFu; \
             uint _et_g2  = ((_et_26 & 0xFFu) * 0x00010001u) | 0x01000100u; \
             uint _et_nz  = (_et_26 == 0u) ? 0u : 0xFFFFFFFFu; \
-            uint _pu30 = unpack_bf16_subfmt30_base8_pair_swar_u32( \
+            uint _pu30 = unpack_bf16_shifted_2bit_base8_pair_swar_u32( \
                 _et_g2, _et_nz, _nw_hi >> (_kp_26 * 8u), _nw_lo >> (_kp_26 * 8u), \
                 _de_hi16 >> (_kp_26 * 4u), _deb0_8 >> (_kp_26 * 2u) \
             ); \
@@ -1240,16 +1240,16 @@ void patch_elem_sub30_h16(uint h16, uint b5, inout uint raw16) {
                 uint _ck_30 = _axb_26 + _tcnt30 * 34u + (_w0_30 & 0x7FFFFFFFu); \
                 uint _rk_30 = uint(bitCount(_lm_30 & ((1u << _l32_26) - 1u))); \
                 uint _rpk30 = READ_PLANES(_ck_30 + _rk_30); \
-                patch_elem_sub30_h16(_rpk30 & 0xBFFFu, _b5_30, (raw16_out)); \
+                patch_elem_shifted_2bit_h16(_rpk30 & 0xBFFFu, _b5_30, (raw16_out)); \
                 if ((_rpk30 & 0x4000u) == 0u) { \
-                    patch_elem_sub30_h16(_rpk30 >> 16u, _b5_30, (raw16_out)); \
+                    patch_elem_shifted_2bit_h16(_rpk30 >> 16u, _b5_30, (raw16_out)); \
                 } else if ((_w0_30 & 0x80000000u) != 0u) { \
                     uint _ebeg30 = _ck_30 + (_rpk30 >> 20u); \
                     uint _eend30 = _ebeg30 + ((_rpk30 >> 16u) & 0xFu) + 1u; \
                     for (uint _ei30 = _ebeg30; _ei30 < _eend30; ++_ei30) { \
                         uint _ew30 = READ_PLANES(_ei30); \
-                        patch_elem_sub30_h16(_ew30 & 0xFFFFu, _b5_30, (raw16_out)); \
-                        patch_elem_sub30_h16(_ew30 >> 16u, _b5_30, (raw16_out)); \
+                        patch_elem_shifted_2bit_h16(_ew30 & 0xFFFFu, _b5_30, (raw16_out)); \
+                        patch_elem_shifted_2bit_h16(_ew30 >> 16u, _b5_30, (raw16_out)); \
                     } \
                 } \
             } \

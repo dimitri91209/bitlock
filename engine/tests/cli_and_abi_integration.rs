@@ -473,8 +473,8 @@ fn test_phase3d2_c_abi_moe_structs_plans_and_model_layer_zero_sync() {
         LSI4_DTYPE_BF16, LSI4_MEM_ALL_HIP_DEVICE, LSI4_MEM_ALL_HOST, LSI4_MEM_HIP_DATA_HOST_DESC,
         LSI4_MOE_EXPERT_TRIPLET_SIZE, LSI4_MOE_PROJ_INPUT_SIZE,
     };
-    use lsi4::tops_cascade::{
-        encode_tcas_v3, AccuracyMode, DtypeCode, TcasV3EncodeSpec, TensorRole, TensorRuntimeDesc,
+    use lsi4::codec::{
+        encode_bitlock_v3, AccuracyMode, DtypeCode, BitLockV3EncodeSpec, TensorRole, TensorRuntimeDesc,
     };
     use std::ffi::{c_void, CString};
     use std::mem::{align_of, offset_of, size_of};
@@ -614,8 +614,8 @@ static_assert(std::is_same_v<
     let raw_d = gen_bf16(e * hid, inter, 43);
 
     let enc_stacked = |raw: &[u8], m_per_e: usize, k_cols: usize| {
-        let mut enc = encode_tcas_v3(
-            &TcasV3EncodeSpec {
+        let mut enc = encode_bitlock_v3(
+            &BitLockV3EncodeSpec {
                 role: TensorRole::LinearWeight2D,
                 native_dtype: DtypeCode::BF16,
                 accuracy_mode: AccuracyMode::StrictBitwise,
@@ -642,8 +642,8 @@ static_assert(std::is_same_v<
         let g_slice = &raw_g[eid * inter * hid * 2..(eid + 1) * inter * hid * 2];
         let u_slice = &raw_u[eid * inter * hid * 2..(eid + 1) * inter * hid * 2];
         let d_slice = &raw_d[eid * hid * inter * 2..(eid + 1) * hid * inter * 2];
-        let eg = encode_tcas_v3(
-            &TcasV3EncodeSpec {
+        let eg = encode_bitlock_v3(
+            &BitLockV3EncodeSpec {
                 role: TensorRole::LinearWeight2D,
                 native_dtype: DtypeCode::BF16,
                 accuracy_mode: AccuracyMode::StrictBitwise,
@@ -656,8 +656,8 @@ static_assert(std::is_same_v<
             g_slice,
         )
         .unwrap();
-        let eu = encode_tcas_v3(
-            &TcasV3EncodeSpec {
+        let eu = encode_bitlock_v3(
+            &BitLockV3EncodeSpec {
                 role: TensorRole::LinearWeight2D,
                 native_dtype: DtypeCode::BF16,
                 accuracy_mode: AccuracyMode::StrictBitwise,
@@ -670,8 +670,8 @@ static_assert(std::is_same_v<
             u_slice,
         )
         .unwrap();
-        let ed = encode_tcas_v3(
-            &TcasV3EncodeSpec {
+        let ed = encode_bitlock_v3(
+            &BitLockV3EncodeSpec {
                 role: TensorRole::LinearWeight2D,
                 native_dtype: DtypeCode::BF16,
                 accuracy_mode: AccuracyMode::StrictBitwise,

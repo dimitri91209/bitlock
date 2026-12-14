@@ -69,7 +69,7 @@ class Lsi4Config(QuantizationConfigMixin):
     def __init__(
         self,
         format_version: str = "0.3",
-        accuracy_mode: str = "bh7",
+        accuracy_mode: str = "output_referred",
         disabled_dtypes: list[str] | str | None = None,
         disabled_dtypes_mask: int = 0,
         modules_to_not_convert: list[str] | None = None,

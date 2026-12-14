@@ -6,7 +6,7 @@
 //! and multi-tier cascade selectors.
 //!
 //! Used by: `crate::lib` (`lsi4::codec`), `crate::packaging`, `crate::backends`, `crate::runtime`,
-//! `crate::verification`, `crate::baost4`, `crate::tops_cascade`, and integration tests in `engine/tests/`.
+//! `crate::verification`, and integration tests in `engine/tests/`.
 //! Calls: Shared foundational primitives in `crate::common` (`binary_io`, `disable_flags`, `dtypes`,
 //! `float_formats`, `gpu_abi_layout`, `hardware_specs`, and `prng`).
 
@@ -26,4 +26,6 @@ pub use exact_funnel_planes::*;
 pub use gpu_execution_metadata::*;
 pub use cascade_selector::*;
 
-pub(crate) use swizzled_matrix_tiles::{pack_f32_16_scales, pack_va_wmma_iu8_dense_tile};
+pub(crate) use swizzled_matrix_tiles::{
+    pack_f32_16_scales, pack_weight_slice_wmma_int8_dense_tile,
+};

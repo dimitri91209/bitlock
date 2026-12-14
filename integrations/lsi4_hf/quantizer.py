@@ -474,10 +474,10 @@ class Lsi4HfQuantizer(HfQuantizer):
         # Pass 2: Top-level and nested multimodal output heads + tied embeddings.
         output_emb_ids, tied_map = collect_output_head_and_tied_map(model)
 
-        def _resolve_linear_bias(mod: nn.Module, kpfx: str) -> tuple[bool, torch.dtype]:
+        def _resolve_linear_bias(mod: nn.Module, key_prefix: str) -> tuple[bool, torch.dtype]:
             """
             Determine `(has_bias, bias_dtype)` for `mod` (`nn.Linear`, `nn.Conv{1d,2d,3d}`, or
-            `*TopKRouter`) from either its initialized `mod.bias` parameter or `<kpfx>.bias`.
+            `*TopKRouter`) from either its initialized `mod.bias` parameter or `<key_prefix>.bias`.
 
             Used by:
               - `_process_model_before_weight_loading` in this class.
@@ -494,9 +494,9 @@ class Lsi4HfQuantizer(HfQuantizer):
                     getattr(mod, "out_channels", getattr(mod, "num_experts", 0)),
                 )
             )
-            b_key = f"{kpfx}.bias"
-            if b_key in tensor_meta:
-                b_dt_str, b_shp = tensor_meta[b_key]
+            bias_key = f"{key_prefix}.bias"
+            if bias_key in tensor_meta:
+                b_dt_str, b_shp = tensor_meta[bias_key]
                 if (
                     len(b_shp) == 1
                     and out_feat > 0

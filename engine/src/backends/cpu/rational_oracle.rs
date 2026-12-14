@@ -15,7 +15,7 @@
 use crate::backends::cpu::avx512_kernels::{
     decode_float_elem_f64, decode_int_fp4_elem_f32, decode_scale_f64,
 };
-use crate::baost4::FloatFormat;
+use crate::codec::FloatFormat;
 use crate::common::binary_io::read_u32_le;
 use crate::common::dtypes::{
     LSI4_DTYPE_AUTO, LSI4_DTYPE_BF16, LSI4_DTYPE_F16, LSI4_DTYPE_F32, LSI4_DTYPE_F64,

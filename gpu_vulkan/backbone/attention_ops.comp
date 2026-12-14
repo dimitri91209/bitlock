@@ -29,7 +29,7 @@
 //   limit) and exact subgroup-size-agnostic reductions across S in {8, 16, 32, 64, 128}.
 //
 // Why its math is exact:
-//   - Q @ K^T dot products accumulate exact 48-bit products in 62-bit StickyAccI64, apply pc.scale
+//   - Q @ K^T dot products accumulate exact 48-bit products in 62-bit StickyAccI64, apply push_consts.scale
 //     via exact exponent shift when scale is a power of two (or StickyAccI64 post-scale otherwise),
 //     and cast once to FP32 before softmax exp(score - m_new).
 //   - Softmax denominator tiles (l_tile) and running normalizer (l_run * alpha + l_tile) accumulate
@@ -73,7 +73,7 @@ layout(push_constant) uniform AttnDecodeN1Push {
     uint flags;           // bit0=use_kv_len_override
     float scale;          // 1 / sqrt(head_dim)
     uint kv_len_override;
-} pc;
+} push_consts;
 #else
 layout(push_constant) uniform AttnBatchedPush {
     uint N_q;
@@ -86,7 +86,7 @@ layout(push_constant) uniform AttnBatchedPush {
     uint flags;           // bit0=is_causal, bit1=kv_layout_interleaved, bit2=use_pos_override
     float scale;          // 1 / sqrt(head_dim)
     uint pos_override;
-} pc;
+} push_consts;
 #endif
 
 // Fixed 128-key tile keeps online-softmax tile boundaries identical across lx=128 and lx=256.
@@ -316,49 +316,49 @@ void attn_store_encoded(uint elem_idx, uint enc, uint out_dt) {
 
 void main() {
     uint lid = gl_LocalInvocationID.x;
-    uint q_dt = pc.dtypes_packed & 0xFFu;
-    uint kv_dt = (pc.dtypes_packed >> 8u) & 0xFFu;
-    uint out_dt = (pc.dtypes_packed >> 16u) & 0xFFu;
+    uint q_dt = push_consts.dtypes_packed & 0xFFu;
+    uint kv_dt = (push_consts.dtypes_packed >> 8u) & 0xFFu;
+    uint out_dt = (push_consts.dtypes_packed >> 16u) & 0xFFu;
 
 #if LSI4_VK_ATTN_MODE == 0
     uint q_tok = 0u;
     uint h_q = gl_WorkGroupID.x;
-    if (h_q >= pc.n_q_heads || pc.head_dim == 0u || pc.head_dim > 256u || pc.n_kv_heads == 0u) {
+    if (h_q >= push_consts.n_q_heads || push_consts.head_dim == 0u || push_consts.head_dim > 256u || push_consts.n_kv_heads == 0u) {
         return;
     }
-    uint kv_len = ((pc.flags & 1u) != 0u) ? pc.kv_len_override : (seq_pos_buf.data[0] + 1u);
-    kv_len = min(kv_len, pc.max_seq_len);
+    uint kv_len = ((push_consts.flags & 1u) != 0u) ? push_consts.kv_len_override : (seq_pos_buf.data[0] + 1u);
+    kv_len = min(kv_len, push_consts.max_seq_len);
     bool kv_interleaved = false;
 #else
     uint q_tok = gl_WorkGroupID.x;
     uint h_q = gl_WorkGroupID.y;
-    if (q_tok >= pc.N_q || h_q >= pc.n_q_heads || pc.head_dim == 0u || pc.head_dim > 256u || pc.n_kv_heads == 0u) {
+    if (q_tok >= push_consts.N_q || h_q >= push_consts.n_q_heads || push_consts.head_dim == 0u || push_consts.head_dim > 256u || push_consts.n_kv_heads == 0u) {
         return;
     }
-    bool is_causal = (pc.flags & 1u) != 0u;
-    bool kv_interleaved = (pc.flags & 2u) != 0u;
-    uint base_pos = ((pc.flags & 4u) != 0u) ? pc.pos_override : seq_pos_buf.data[0];
+    bool is_causal = (push_consts.flags & 1u) != 0u;
+    bool kv_interleaved = (push_consts.flags & 2u) != 0u;
+    uint base_pos = ((push_consts.flags & 4u) != 0u) ? push_consts.pos_override : seq_pos_buf.data[0];
     uint kv_len = is_causal
-        ? min(base_pos + q_tok + 1u, pc.max_seq_len)
-        : pc.N_kv;
+        ? min(base_pos + q_tok + 1u, push_consts.max_seq_len)
+        : push_consts.N_kv;
 #endif
 
-    uint kv_group = max(pc.n_q_heads / pc.n_kv_heads, 1u);
+    uint kv_group = max(push_consts.n_q_heads / push_consts.n_kv_heads, 1u);
     uint h_kv = h_q / kv_group;
-    uint q_base = (q_tok * pc.n_q_heads + h_q) * pc.head_dim;
+    uint q_base = (q_tok * push_consts.n_q_heads + h_q) * push_consts.head_dim;
 
-    for (uint d = lid; d < pc.head_dim; d += LSI4_VK_SPEC_LOCAL_SIZE_X) {
+    for (uint d = lid; d < push_consts.head_dim; d += LSI4_VK_SPEC_LOCAL_SIZE_X) {
         s_q_bits[d] = LSI4_LOAD_ACT_F32_BITS(q_buf.data, q_base + d, q_dt);
     }
     barrier();
 
     bool even_out_u16 = (out_dt != LSI4_GPU_DTYPE_F32)
-        && ((pc.head_dim & 1u) == 0u)
+        && ((push_consts.head_dim & 1u) == 0u)
         && ((q_base & 1u) == 0u)
         && (LSI4_VK_SPEC_SUBGROUP_SIZE >= 2u);
 
     if (kv_len == 0u) {
-        for (uint d = lid; d < pc.head_dim; d += LSI4_VK_SPEC_LOCAL_SIZE_X) {
+        for (uint d = lid; d < push_consts.head_dim; d += LSI4_VK_SPEC_LOCAL_SIZE_X) {
             attn_store_encoded(q_base + d, 0u, out_dt);
         }
         return;
@@ -366,7 +366,7 @@ void main() {
 
     float m_run = NEG_INF_F32;
     float l_run = 0.0;
-    uint scale_bits = floatBitsToUint(pc.scale);
+    uint scale_bits = floatBitsToUint(push_consts.scale);
     bool scale_is_pow2 = ((scale_bits & 0x807FFFFFu) == 0u && scale_bits != 0u && scale_bits < 0x7F800000u);
     int scale_exp_delta = int(scale_bits >> 23u) - 127;
     uint tile_sz = min(128u, LSI4_VK_SPEC_LOCAL_SIZE_X);
@@ -379,13 +379,13 @@ void main() {
         if (lid < tile_cnt) {
             uint k_pos = k0 + lid;
             uint k_base = kv_interleaved
-                ? ((k_pos * pc.n_kv_heads + h_kv) * pc.head_dim)
-                : ((h_kv * pc.max_seq_len + k_pos) * pc.head_dim);
+                ? ((k_pos * push_consts.n_kv_heads + h_kv) * push_consts.head_dim)
+                : ((h_kv * push_consts.max_seq_len + k_pos) * push_consts.head_dim);
             StickyAccI64 dot_acc = sticky_acc_i64_zero();
             uint dot_nf = 0u;
             uint dot_zn = 0u;
             [[dont_unroll]]
-            for (uint d = 0u; d < pc.head_dim; ++d) {
+            for (uint d = 0u; d < push_consts.head_dim; ++d) {
                 uint kb = LSI4_LOAD_ACT_F32_BITS(k_buf.data, k_base + d, kv_dt);
                 attn_accum_f32_prod_bits(s_q_bits[d], kb, dot_acc, dot_nf, dot_zn);
             }
@@ -396,7 +396,7 @@ void main() {
             if (scale_is_pow2) {
                 my_score = dot_f;
             } else {
-                precise float sc = dot_f * pc.scale;
+                precise float sc = dot_f * push_consts.scale;
                 my_score = sc;
             }
         }
@@ -431,7 +431,7 @@ void main() {
         }
 
         [[dont_unroll]]
-        for (uint d = lid; d < pc.head_dim; d += LSI4_VK_SPEC_LOCAL_SIZE_X) {
+        for (uint d = lid; d < push_consts.head_dim; d += LSI4_VK_SPEC_LOCAL_SIZE_X) {
             StickyAccI64 pv_acc = sticky_acc_i64_zero();
             uint pv_nf = 0u;
             uint pv_zn = 0u;
@@ -443,8 +443,8 @@ void main() {
             for (uint t = 0u; t < tile_cnt; ++t) {
                 uint k_pos = k0 + t;
                 uint v_base = kv_interleaved
-                    ? ((k_pos * pc.n_kv_heads + h_kv) * pc.head_dim)
-                    : ((h_kv * pc.max_seq_len + k_pos) * pc.head_dim);
+                    ? ((k_pos * push_consts.n_kv_heads + h_kv) * push_consts.head_dim)
+                    : ((h_kv * push_consts.max_seq_len + k_pos) * push_consts.head_dim);
                 uint vb = LSI4_LOAD_ACT_F32_BITS(v_buf.data, v_base + d, kv_dt);
                 attn_accum_f32_prod_bits(s_scores_bits[t], vb, pv_acc, pv_nf, pv_zn);
             }

@@ -132,7 +132,7 @@ static __attribute__((always_inline)) void merge_step_lds_acc_rdna4(
             const u32* mp_mg = mc_plan_u32;
             asm volatile("" : "+s"(mp_mg) :: "memory");
             const u32* comp_gi_u32 = load_desc_ptr_u32_v3(mp_mg, 6u);
-            u32 comp_cfg0 = __builtin_amdgcn_readfirstlane(mp_mg[LSI4_MC_WORD_COMP_CFG0]);
+            u32 comp_cfg0 = __builtin_amdgcn_readfirstlane(mp_mg[LSI4_MC_WORD_COMPANION_DTYPE_CFG]);
             u32 comp_gs_pk = __builtin_amdgcn_readfirstlane(mp_mg[LSI4_MC_WORD_GROUP_SIZE_PACKED]);
             comp_sc_cols = __builtin_amdgcn_readfirstlane(mp_mg[LSI4_MC_WORD_SCALE_COLS]);
             bool g_idx_per_g16 = (__builtin_amdgcn_readfirstlane(mp_mg[LSI4_MC_WORD_STATIC_FLAGS]) & LSI4_MC_STATIC_GIDX_PER_G16) != 0u;
@@ -668,7 +668,7 @@ static __attribute__((always_inline)) void finish_mc_spec_epilogue_rdna4(
         asm volatile("" : "+s"(mp_ep) :: "memory");
         if (per_row_comp_only) {
             row_sc_u32 = load_desc_ptr_u32_v3(mp_ep, 2u);
-            row_sc_dt = __builtin_amdgcn_readfirstlane(mp_ep[LSI4_MC_WORD_COMP_CFG0]) & 0xFFu;
+            row_sc_dt = __builtin_amdgcn_readfirstlane(mp_ep[LSI4_MC_WORD_COMPANION_DTYPE_CFG]) & 0xFFu;
         }
     } else {
         (void)per_row_comp_only;
@@ -898,7 +898,7 @@ static __attribute__((always_inline)) void run_raw_mc_gemm_rdna4(
     bool has_companion = (static_flags & LSI4_MC_STATIC_HAS_COMPANION) != 0u;
     bool gptq_k_major = (static_flags & LSI4_MC_STATIC_GPTQ_K_MAJOR) != 0u;
     u32 native_dtype = __builtin_amdgcn_readfirstlane(mc_plan_u32[LSI4_MC_WORD_NATIVE_DTYPE]);
-    u32 comp_cfg0_init = __builtin_amdgcn_readfirstlane(mc_plan_u32[LSI4_MC_WORD_COMP_CFG0]);
+    u32 comp_cfg0_init = __builtin_amdgcn_readfirstlane(mc_plan_u32[LSI4_MC_WORD_COMPANION_DTYPE_CFG]);
     bool per_row_comp_only = has_companion
         && (((comp_cfg0_init >> 16u) & 0xFFu) == LSI4_GPU_COMP_SCALE_PER_ROW)
         && (((comp_cfg0_init >> 8u) & 0xFFu) == 0u);
@@ -936,7 +936,7 @@ static __attribute__((always_inline)) void run_raw_mc_gemm_rdna4(
                 u32 tok_n = tile_n * 16u + id16;
                 bool tok_valid = (tok_n < N);
                 const u32* act_gmem = ptr_add_u32_masked(act_nat_tiles_u32, ((tok_valid ? tok_n : 0u) * num_b64 + blk64) * ACT_TILE_U32_STRIDE);
-                u32 mx_bits = tok_valid ? load_act_meta_word_rdna4<IS_PREFILL, true>(lds, act_gmem, IS_PREFILL, id16, 34u, LSI4_RDNA4_ACT_MX_BITS_WORD) : 0u;
+                u32 mx_bits = tok_valid ? load_act_meta_word_rdna4<IS_PREFILL, true>(lds, act_gmem, IS_PREFILL, id16, 34u, LSI4_RDNA4_ACT_MAX_ABS_BITS_WORD) : 0u;
 
                 if (__builtin_amdgcn_ballot_w32(mx_bits != 0u) != 0u) {
                     u32 act_flags = tok_valid ? load_act_meta_word_rdna4<IS_PREFILL, true>(lds, act_gmem, IS_PREFILL, id16, 35u, LSI4_RDNA4_ACT_FLAGS_WORD) : 0u;
@@ -1059,7 +1059,7 @@ static __attribute__((always_inline)) void run_raw_mc_gemm_rdna4(
                         }
 
                         if (any_g) {
-                            u32 sx16_g_bits = tok_valid ? act_gmem[LSI4_RDNA4_ACT_G_SX16_OFF + g] : 0u;
+                            u32 sx16_g_bits = tok_valid ? act_gmem[LSI4_RDNA4_ACT_GROUP_SCALE_X16_OFF + g] : 0u;
                             bool sx_zero = false;
                             i32 sx16_exp = ieee_pow2_bits_to_exp2_int(sx16_g_bits, sx_zero);
                             u32 tier_m = (act_flags >> 4u) & 3u;
@@ -1148,7 +1148,7 @@ static __attribute__((always_inline)) void run_direct_mc_gemm_rdna4(
     u32 static_flags = __builtin_amdgcn_readfirstlane(mc_plan_u32[LSI4_MC_WORD_STATIC_FLAGS]);
     bool has_companion = (static_flags & LSI4_MC_STATIC_HAS_COMPANION) != 0u;
     u32 native_dtype = __builtin_amdgcn_readfirstlane(mc_plan_u32[LSI4_MC_WORD_NATIVE_DTYPE]);
-    u32 comp_cfg0_init = __builtin_amdgcn_readfirstlane(mc_plan_u32[LSI4_MC_WORD_COMP_CFG0]);
+    u32 comp_cfg0_init = __builtin_amdgcn_readfirstlane(mc_plan_u32[LSI4_MC_WORD_COMPANION_DTYPE_CFG]);
     bool per_row_comp_only = has_companion
         && (((comp_cfg0_init >> 16u) & 0xFFu) == LSI4_GPU_COMP_SCALE_PER_ROW)
         && (((comp_cfg0_init >> 8u) & 0xFFu) == 0u);
@@ -1197,19 +1197,19 @@ static __attribute__((always_inline)) void run_direct_mc_gemm_rdna4(
                 if (bucket_idx < (u32)__builtin_amdgcn_readfirstlane(mc_plan_u32[LSI4_MC_WORD_BUCKET_COUNT])
                     && (tile_dir_u32 == nullptr || match_direct_subfmt_rdna4<USE_U128>(dir_sub))) {
                     u32 bbase = LSI4_MC_HEADER_WORDS + bucket_idx * LSI4_MC_BUCKET_WORDS;
-                    u32 cfg4 = __builtin_amdgcn_readfirstlane(mc_plan_u32[bbase + LSI4_MC_BKT_CFG4]);
+                    u32 cfg4 = __builtin_amdgcn_readfirstlane(mc_plan_u32[bbase + LSI4_MC_BUCKET_TILE_FORMAT_CFG]);
                     u32 s_sub = cfg4 & 0xFFu;
                     if (match_direct_subfmt_rdna4<USE_U128>(s_sub)) {
-                        u32 p_off = __builtin_amdgcn_readfirstlane(mc_plan_u32[bbase + LSI4_MC_BKT_PLANE_OFF]);
-                        u32 cfg5 = __builtin_amdgcn_readfirstlane(mc_plan_u32[bbase + LSI4_MC_BKT_CFG5]);
+                        u32 p_off = __builtin_amdgcn_readfirstlane(mc_plan_u32[bbase + LSI4_MC_BUCKET_PLANE_OFF]);
+                        u32 cfg5 = __builtin_amdgcn_readfirstlane(mc_plan_u32[bbase + LSI4_MC_BUCKET_ELEM_BASIS_CFG]);
                         u32 s_scf = (cfg4 >> 8u) & 0xFFu;
                         u32 va_slices = (cfg4 >> 16u) & 0xFFu;
                         u32 aux_stride = ((cfg4 >> 24u) & 0xFFu) * 64u;
                         u32 s_h64 = (cfg5 >> 8u) & 1u;
                         u32 sc_stride = tile_scale_byte_stride(s_scf);
-                        const i32x2* va_v2      = (const i32x2*)ptr_add_u32_masked(planes_u32, __builtin_amdgcn_readfirstlane((p_off + mc_plan_u32[bbase + LSI4_MC_BKT_VA_REL_OFF] + t_idx * va_slices * 256u) >> 2u));
-                        const u32* sc_base_u32  = ptr_add_u32_masked(planes_u32, __builtin_amdgcn_readfirstlane((p_off + mc_plan_u32[bbase + LSI4_MC_BKT_SCALE_REL_OFF] + t_idx * sc_stride) >> 2u));
-                        const u32* aux_base_u32 = ptr_add_u32_masked(planes_u32, __builtin_amdgcn_readfirstlane((p_off + mc_plan_u32[bbase + LSI4_MC_BKT_AUX_REL_OFF] + t_idx * aux_stride) >> 2u));
+                        const i32x2* va_v2      = (const i32x2*)ptr_add_u32_masked(planes_u32, __builtin_amdgcn_readfirstlane((p_off + mc_plan_u32[bbase + LSI4_MC_BUCKET_WEIGHT_SLICE_REL_OFF] + t_idx * va_slices * 256u) >> 2u));
+                        const u32* sc_base_u32  = ptr_add_u32_masked(planes_u32, __builtin_amdgcn_readfirstlane((p_off + mc_plan_u32[bbase + LSI4_MC_BUCKET_SCALE_REL_OFF] + t_idx * sc_stride) >> 2u));
+                        const u32* aux_base_u32 = ptr_add_u32_masked(planes_u32, __builtin_amdgcn_readfirstlane((p_off + mc_plan_u32[bbase + LSI4_MC_BUCKET_AUX_REL_OFF] + t_idx * aux_stride) >> 2u));
 
                         u32 id16 = lane & 15u;
                         u32 half = lane >> 4u;
@@ -1217,7 +1217,7 @@ static __attribute__((always_inline)) void run_direct_mc_gemm_rdna4(
                         bool tok_valid = (tok_n < N);
                         const u32* act_src_buf = (s_h64 != 0u && act_h64_tiles_u32 != nullptr) ? act_h64_tiles_u32 : act_nat_tiles_u32;
                         const u32* act_gmem = ptr_add_u32_masked(act_src_buf, ((tok_valid ? tok_n : 0u) * num_b64 + blk64) * ACT_TILE_U32_STRIDE);
-                        u32 mx_bits = tok_valid ? load_act_meta_word_rdna4<IS_PREFILL, USE_U128>(lds, act_gmem, use_coop_lds, id16, 34u, LSI4_RDNA4_ACT_MX_BITS_WORD) : 0u;
+                        u32 mx_bits = tok_valid ? load_act_meta_word_rdna4<IS_PREFILL, USE_U128>(lds, act_gmem, use_coop_lds, id16, 34u, LSI4_RDNA4_ACT_MAX_ABS_BITS_WORD) : 0u;
 
                         if (__builtin_amdgcn_ballot_w32(mx_bits != 0u) != 0u) {
                             u32 act_flags = tok_valid ? load_act_meta_word_rdna4<IS_PREFILL, USE_U128>(lds, act_gmem, use_coop_lds, id16, 35u, LSI4_RDNA4_ACT_FLAGS_WORD) : 0u;
@@ -1284,10 +1284,10 @@ static __attribute__((always_inline)) void run_direct_mc_gemm_rdna4(
                                             }
                                         }
                                     }
-                                    u32 sx16_g_bits = tok_valid ? act_gmem[LSI4_RDNA4_ACT_G_SX16_OFF + g] : 0u;
+                                    u32 sx16_g_bits = tok_valid ? act_gmem[LSI4_RDNA4_ACT_GROUP_SCALE_X16_OFF + g] : 0u;
                                     sx16_exp = ieee_pow2_bits_to_exp2_int(sx16_g_bits, sx_zero);
                                 } else {
-                                    u32 sx16_blk_bits = load_act_meta_word_rdna4<IS_PREFILL, USE_U128>(lds, act_gmem, use_coop_lds, id16, 33u, LSI4_RDNA4_ACT_SX16_WORD);
+                                    u32 sx16_blk_bits = load_act_meta_word_rdna4<IS_PREFILL, USE_U128>(lds, act_gmem, use_coop_lds, id16, 33u, LSI4_RDNA4_ACT_SCALE_X16_WORD);
                                     i32 sx16_blk_exp = ieee_pow2_bits_to_exp2_int(sx16_blk_bits, sx_zero);
                                     if (step == 4u) {
                                         sx16_exp = use_24b ? (sx16_blk_exp - 8) : sx16_blk_exp;
@@ -1415,7 +1415,7 @@ static __attribute__((always_inline)) void run_sparse_mc_gemm_rdna4(
     u32 static_flags = __builtin_amdgcn_readfirstlane(mc_plan_u32[LSI4_MC_WORD_STATIC_FLAGS]);
     bool has_companion = (static_flags & LSI4_MC_STATIC_HAS_COMPANION) != 0u;
     u32 native_dtype = __builtin_amdgcn_readfirstlane(mc_plan_u32[LSI4_MC_WORD_NATIVE_DTYPE]);
-    u32 comp_cfg0_init = __builtin_amdgcn_readfirstlane(mc_plan_u32[LSI4_MC_WORD_COMP_CFG0]);
+    u32 comp_cfg0_init = __builtin_amdgcn_readfirstlane(mc_plan_u32[LSI4_MC_WORD_COMPANION_DTYPE_CFG]);
     bool per_row_comp_only = has_companion
         && (((comp_cfg0_init >> 16u) & 0xFFu) == LSI4_GPU_COMP_SCALE_PER_ROW)
         && (((comp_cfg0_init >> 8u) & 0xFFu) == 0u);
@@ -1463,20 +1463,20 @@ static __attribute__((always_inline)) void run_sparse_mc_gemm_rdna4(
                 if (bucket_idx < (u32)__builtin_amdgcn_readfirstlane(mc_plan_u32[LSI4_MC_WORD_BUCKET_COUNT])
                     && (tile_dir_u32 == nullptr || match_sparse_subfmt_rdna4<IS_SPI8>(dir_sub))) {
                     u32 bbase = LSI4_MC_HEADER_WORDS + bucket_idx * LSI4_MC_BUCKET_WORDS;
-                    u32 cfg4 = __builtin_amdgcn_readfirstlane(mc_plan_u32[bbase + LSI4_MC_BKT_CFG4]);
+                    u32 cfg4 = __builtin_amdgcn_readfirstlane(mc_plan_u32[bbase + LSI4_MC_BUCKET_TILE_FORMAT_CFG]);
                     u32 s_sub = cfg4 & 0xFFu;
                     if (match_sparse_subfmt_rdna4<IS_SPI8>(s_sub)) {
-                        u32 p_off = __builtin_amdgcn_readfirstlane(mc_plan_u32[bbase + LSI4_MC_BKT_PLANE_OFF]);
-                        u32 cfg5 = __builtin_amdgcn_readfirstlane(mc_plan_u32[bbase + LSI4_MC_BKT_CFG5]);
+                        u32 p_off = __builtin_amdgcn_readfirstlane(mc_plan_u32[bbase + LSI4_MC_BUCKET_PLANE_OFF]);
+                        u32 cfg5 = __builtin_amdgcn_readfirstlane(mc_plan_u32[bbase + LSI4_MC_BUCKET_ELEM_BASIS_CFG]);
                         u32 s_scf = (cfg4 >> 8u) & 0xFFu;
                         u32 va_slices = (cfg4 >> 16u) & 0xFFu;
                         u32 aux_stride = ((cfg4 >> 24u) & 0xFFu) * 64u;
                         u32 s_edt = cfg5 & 0xFFu;
                         u32 s_h64 = (cfg5 >> 8u) & 1u;
                         u32 sc_stride = tile_scale_byte_stride(s_scf);
-                        const u32* va_base_u32  = ptr_add_u32_masked(planes_u32, __builtin_amdgcn_readfirstlane((p_off + mc_plan_u32[bbase + LSI4_MC_BKT_VA_REL_OFF] + t_idx * va_slices * 256u) >> 2u));
-                        const u32* sc_base_u32  = ptr_add_u32_masked(planes_u32, __builtin_amdgcn_readfirstlane((p_off + mc_plan_u32[bbase + LSI4_MC_BKT_SCALE_REL_OFF] + t_idx * sc_stride) >> 2u));
-                        const u32* aux_base_u32 = ptr_add_u32_masked(planes_u32, __builtin_amdgcn_readfirstlane((p_off + mc_plan_u32[bbase + LSI4_MC_BKT_AUX_REL_OFF] + t_idx * aux_stride) >> 2u));
+                        const u32* va_base_u32  = ptr_add_u32_masked(planes_u32, __builtin_amdgcn_readfirstlane((p_off + mc_plan_u32[bbase + LSI4_MC_BUCKET_WEIGHT_SLICE_REL_OFF] + t_idx * va_slices * 256u) >> 2u));
+                        const u32* sc_base_u32  = ptr_add_u32_masked(planes_u32, __builtin_amdgcn_readfirstlane((p_off + mc_plan_u32[bbase + LSI4_MC_BUCKET_SCALE_REL_OFF] + t_idx * sc_stride) >> 2u));
+                        const u32* aux_base_u32 = ptr_add_u32_masked(planes_u32, __builtin_amdgcn_readfirstlane((p_off + mc_plan_u32[bbase + LSI4_MC_BUCKET_AUX_REL_OFF] + t_idx * aux_stride) >> 2u));
                         const i32x2* va_v2      = (const i32x2*)va_base_u32;
 
                         u32 id16 = lane & 15u;
@@ -1485,7 +1485,7 @@ static __attribute__((always_inline)) void run_sparse_mc_gemm_rdna4(
                         bool tok_valid = (tok_n < N);
                         const u32* act_src_buf = (s_h64 != 0u && act_h64_tiles_u32 != nullptr) ? act_h64_tiles_u32 : act_nat_tiles_u32;
                         const u32* act_gmem = ptr_add_u32_masked(act_src_buf, ((tok_valid ? tok_n : 0u) * num_b64 + blk64) * ACT_TILE_U32_STRIDE);
-                        u32 mx_bits = tok_valid ? load_act_meta_word_rdna4<IS_PREFILL, false>(lds, act_gmem, use_coop_lds, id16, 34u, LSI4_RDNA4_ACT_MX_BITS_WORD) : 0u;
+                        u32 mx_bits = tok_valid ? load_act_meta_word_rdna4<IS_PREFILL, false>(lds, act_gmem, use_coop_lds, id16, 34u, LSI4_RDNA4_ACT_MAX_ABS_BITS_WORD) : 0u;
 
                         if (__builtin_amdgcn_ballot_w32(mx_bits != 0u) != 0u) {
                             u32 act_flags = tok_valid ? load_act_meta_word_rdna4<IS_PREFILL, false>(lds, act_gmem, use_coop_lds, id16, 35u, LSI4_RDNA4_ACT_FLAGS_WORD) : 0u;
@@ -1538,10 +1538,10 @@ static __attribute__((always_inline)) void run_sparse_mc_gemm_rdna4(
                                                 }
                                             }
                                         }
-                                        u32 sx16_g_bits = tok_valid ? act_gmem[LSI4_RDNA4_ACT_G_SX16_OFF + g] : 0u;
+                                        u32 sx16_g_bits = tok_valid ? act_gmem[LSI4_RDNA4_ACT_GROUP_SCALE_X16_OFF + g] : 0u;
                                         sx16_exp = ieee_pow2_bits_to_exp2_int(sx16_g_bits, sx_zero);
                                     } else {
-                                        u32 sx16_blk_bits = load_act_meta_word_rdna4<IS_PREFILL, false>(lds, act_gmem, use_coop_lds, id16, 33u, LSI4_RDNA4_ACT_SX16_WORD);
+                                        u32 sx16_blk_bits = load_act_meta_word_rdna4<IS_PREFILL, false>(lds, act_gmem, use_coop_lds, id16, 33u, LSI4_RDNA4_ACT_SCALE_X16_WORD);
                                         i32 sx16_blk_exp = ieee_pow2_bits_to_exp2_int(sx16_blk_bits, sx_zero);
                                         sx16_exp = use_24b ? (sx16_blk_exp - 8) : sx16_blk_exp;
                                         if (s_sub == 9u) {
@@ -1571,7 +1571,7 @@ static __attribute__((always_inline)) void run_sparse_mc_gemm_rdna4(
                                 }
                             } else {
                                 (void)skip_b1;
-                                u32 sx16_blk_bits = load_act_meta_word_rdna4<IS_PREFILL, false>(lds, act_gmem, use_coop_lds, id16, 33u, LSI4_RDNA4_ACT_SX16_WORD);
+                                u32 sx16_blk_bits = load_act_meta_word_rdna4<IS_PREFILL, false>(lds, act_gmem, use_coop_lds, id16, 33u, LSI4_RDNA4_ACT_SCALE_X16_WORD);
                                 bool sx_zero = false;
                                 i32 sx16_blk_exp = ieee_pow2_bits_to_exp2_int(sx16_blk_bits, sx_zero);
                                 i32 base_sx_exp = use_24b ? (sx16_blk_exp - 8) : sx16_blk_exp;
@@ -1691,7 +1691,7 @@ static __attribute__((always_inline)) bool match_comp_swiz_subfmt_rdna4(u32 s) {
         return s == 1u || s == 9u || s == 20u;
     } else {
         return s == 2u || s == 7u || s == 8u || s == 10u || s == 12u || s == 13u || s == 15u || s == 17u
-            || s == LSI4_GPU_TILE_SUBFMT_PRELIM1_FP8_7B;
+            || s == LSI4_GPU_TILE_SUBFMT_FP8_8OCT_7BIT;
     }
 }
 
@@ -1769,20 +1769,20 @@ static __attribute__((always_inline)) void run_comp_mc_gemm_rdna4(
                 if (bucket_idx < (u32)__builtin_amdgcn_readfirstlane(mc_plan_u32[LSI4_MC_WORD_BUCKET_COUNT])
                     && (tile_dir_u32 == nullptr || match_comp_swiz_subfmt_rdna4<IS_CSP>(dir_sub))) {
                     u32 bbase = LSI4_MC_HEADER_WORDS + bucket_idx * LSI4_MC_BUCKET_WORDS;
-                    u32 cfg4 = __builtin_amdgcn_readfirstlane(mc_plan_u32[bbase + LSI4_MC_BKT_CFG4]);
+                    u32 cfg4 = __builtin_amdgcn_readfirstlane(mc_plan_u32[bbase + LSI4_MC_BUCKET_TILE_FORMAT_CFG]);
                     u32 s_sub = cfg4 & 0xFFu;
                     if (match_comp_swiz_subfmt_rdna4<IS_CSP>(s_sub)) {
-                        u32 p_off = __builtin_amdgcn_readfirstlane(mc_plan_u32[bbase + LSI4_MC_BKT_PLANE_OFF]);
-                        u32 cfg5 = __builtin_amdgcn_readfirstlane(mc_plan_u32[bbase + LSI4_MC_BKT_CFG5]);
+                        u32 p_off = __builtin_amdgcn_readfirstlane(mc_plan_u32[bbase + LSI4_MC_BUCKET_PLANE_OFF]);
+                        u32 cfg5 = __builtin_amdgcn_readfirstlane(mc_plan_u32[bbase + LSI4_MC_BUCKET_ELEM_BASIS_CFG]);
                         u32 s_scf = (cfg4 >> 8u) & 0xFFu;
                         u32 va_slices = (cfg4 >> 16u) & 0xFFu;
                         u32 aux_stride = ((cfg4 >> 24u) & 0xFFu) * 64u;
                         u32 s_h64 = (cfg5 >> 8u) & 1u;
                         u32 sc_stride = tile_scale_byte_stride(s_scf);
-                        u32 s_va_dw  = __builtin_amdgcn_readfirstlane((p_off + mc_plan_u32[bbase + LSI4_MC_BKT_VA_REL_OFF] + t_idx * va_slices * 256u) >> 2u);
-                        u32 s_sc_dw  = __builtin_amdgcn_readfirstlane((p_off + mc_plan_u32[bbase + LSI4_MC_BKT_SCALE_REL_OFF] + t_idx * sc_stride) >> 2u);
-                        u32 s_aux_dw = (IS_CSP || s_sub == LSI4_GPU_TILE_SUBFMT_PRELIM1_FP8_7B)
-                            ? __builtin_amdgcn_readfirstlane((p_off + mc_plan_u32[bbase + LSI4_MC_BKT_AUX_REL_OFF] + t_idx * aux_stride) >> 2u)
+                        u32 s_va_dw  = __builtin_amdgcn_readfirstlane((p_off + mc_plan_u32[bbase + LSI4_MC_BUCKET_WEIGHT_SLICE_REL_OFF] + t_idx * va_slices * 256u) >> 2u);
+                        u32 s_sc_dw  = __builtin_amdgcn_readfirstlane((p_off + mc_plan_u32[bbase + LSI4_MC_BUCKET_SCALE_REL_OFF] + t_idx * sc_stride) >> 2u);
+                        u32 s_aux_dw = (IS_CSP || s_sub == LSI4_GPU_TILE_SUBFMT_FP8_8OCT_7BIT)
+                            ? __builtin_amdgcn_readfirstlane((p_off + mc_plan_u32[bbase + LSI4_MC_BUCKET_AUX_REL_OFF] + t_idx * aux_stride) >> 2u)
                             : 0u;
 
                         u32 id16 = lane & 15u;
@@ -1794,7 +1794,7 @@ static __attribute__((always_inline)) void run_comp_mc_gemm_rdna4(
                             const u32* act_src_hdr = (s_h64 != 0u && act_h64_tiles_u32 != nullptr) ? act_h64_tiles_u32 : act_nat_tiles_u32;
                             const u32* act_gmem_hdr = ptr_add_u32_masked(act_src_hdr, ((tok_valid ? tok_n : 0u) * num_b64 + blk64) * ACT_TILE_U32_STRIDE);
                             if (tok_valid) {
-                                mx_bits = load_act_meta_word_rdna4<IS_PREFILL, true>(lds, act_gmem_hdr, use_coop_lds, id16, 34u, LSI4_RDNA4_ACT_MX_BITS_WORD);
+                                mx_bits = load_act_meta_word_rdna4<IS_PREFILL, true>(lds, act_gmem_hdr, use_coop_lds, id16, 34u, LSI4_RDNA4_ACT_MAX_ABS_BITS_WORD);
                                 act_flags_chk = load_act_meta_word_rdna4<IS_PREFILL, true>(lds, act_gmem_hdr, use_coop_lds, id16, 35u, LSI4_RDNA4_ACT_FLAGS_WORD);
                             }
                         }
@@ -1802,7 +1802,7 @@ static __attribute__((always_inline)) void run_comp_mc_gemm_rdna4(
                         if (__builtin_amdgcn_ballot_w32(mx_bits != 0u) != 0u) {
                             bool skip_b1 = (__builtin_amdgcn_ballot_w32(tok_valid && ((act_flags_chk & 8u) == 0u)) == 0u);
                             u32 n_iu8_limbs = IS_CSP ? 1u
-                                : ((s_sub == 12u || s_sub == LSI4_GPU_TILE_SUBFMT_PRELIM1_FP8_7B) ? 2u
+                                : ((s_sub == 12u || s_sub == LSI4_GPU_TILE_SUBFMT_FP8_8OCT_7BIT) ? 2u
                                 : ((s_sub == 13u || s_sub == 15u) ? 3u : ((s_sub == 17u) ? 4u : 1u)));
                             bool has_fine4 = IS_CSP ? (s_sub != 1u) : (s_sub == 10u || s_sub == 15u);
 
@@ -1890,7 +1890,7 @@ static __attribute__((always_inline)) void run_comp_mc_gemm_rdna4(
                                         }
                                     } else {
                                         (void)aux_stride;
-                                        if (s_sub == LSI4_GPU_TILE_SUBFMT_PRELIM1_FP8_7B) {
+                                        if (s_sub == LSI4_GPU_TILE_SUBFMT_FP8_8OCT_7BIT) {
                                             va_g = unpack_prelim1_fp8_1limb_rdna4(va_base_u32, ptr_add_u32_masked(planes_u32, s_aux_dw), g, lane, limb);
                                         } else if (!is_fine && s_sub == 8u) {
                                             u32 pk = *ptr_add_u32_masked(va_base_u32, g * 32u + lane);
@@ -1991,7 +1991,7 @@ static __attribute__((always_inline)) void run_comp_mc_gemm_rdna4(
                                 if (tok_valid) {
                                     const u32* act_src_ep = (s_h64 != 0u && act_h64_tiles_u32 != nullptr) ? act_h64_tiles_u32 : act_nat_tiles_u32;
                                     const u32* act_gm_ep = ptr_add_u32_masked(act_src_ep, (tok_n * num_b64 + blk64) * ACT_TILE_U32_STRIDE);
-                                    sx16_g_bits = act_gm_ep[LSI4_RDNA4_ACT_G_SX16_OFF + g];
+                                    sx16_g_bits = act_gm_ep[LSI4_RDNA4_ACT_GROUP_SCALE_X16_OFF + g];
                                     if ((sx16_g_bits & 0x7FFFFFFFu) != 0u) {
                                         sum_q_g = (i32)act_gm_ep[LSI4_RDNA4_ACT_SUM16_OFF + g];
                                     }

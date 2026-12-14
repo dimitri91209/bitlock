@@ -168,15 +168,15 @@ DESC_FLAG_HAS_QZEROS = 1 << 3
 DESC_FLAG_HAS_W_SUM = 1 << 4
 DESC_FLAG_HAS_SIGN_MASK = 1 << 5
 DESC_FLAG_HAS_SIMHASH_FUNNEL = 1 << 6
-DESC_FLAG_HAS_POST_SCALE_S_DOWN = 1 << 7
+DESC_FLAG_HAS_POST_SCALE = 1 << 7
 DESC_FLAG_TIED_EMBED_LM_HEAD = 1 << 8
 DESC_FLAG_HAS_INPUT_SCALE = 1 << 9
 DESC_FLAG_HAS_BIAS = 1 << 10
 DESC_FLAG_IS_MULTI_CHUNK_PLANES = 1 << 11
 DESC_FLAG_IS_PASSTHROUGH = 1 << 12
 DESC_FLAG_HAS_WEIGHT_SCALE_INV = 1 << 13
-DESC_FLAG_EV_OD_SINGLEBUF = 1 << 14
-DESC_FLAG_USE_24_XLO = 1 << 15
+DESC_FLAG_EVEN_ODD_SINGLEBUF = 1 << 14
+DESC_FLAG_USE_24BIT_ACT_LOW = 1 << 15
 
 # Pre-swizzled multi-slice 4-bit integer and 8-bit integer plane encoding tags.
 ENC_MULTI_SLICE_INT4 = 31
@@ -186,7 +186,7 @@ ENC_SWIZZLED_INT8 = 32
 PLANE_FLAG_H64 = 1 << 0
 PLANE_FLAG_PLANE_B = 1 << 1
 PLANE_FLAG_SIDEBAND = 1 << 2
-PLANE_FLAG_SWIZZLED_EV_OD = 1 << 3
+PLANE_FLAG_SWIZZLED_EVEN_ODD = 1 << 3
 PLANE_FLAG_INDEXED_BLOCKS = 1 << 4
 PLANE_FLAG_NATIVE_REMAINDER = 1 << 5
 PLANE_FLAG_CSR_PATCH = 1 << 6
@@ -261,7 +261,7 @@ class TensorRuntimeDesc(ctypes.Structure):
         ("num_experts", ctypes.c_uint32),           # byte offset +24
         ("disabled_dtypes_mask", ctypes.c_uint32),  # byte offset +28
         ("sign_seed_u64", ctypes.c_uint64),         # byte offset +32
-        ("tensor_scale_s2", ctypes.c_float),        # byte offset +40
+        ("tensor_scale_secondary", ctypes.c_float), # byte offset +40
         ("post_scale_f32", ctypes.c_float),         # byte offset +44
         ("input_scale_f32", ctypes.c_float),        # byte offset +48
         ("downstream_alpha_f32", ctypes.c_float),   # byte offset +52
@@ -480,7 +480,7 @@ assert TensorRuntimeDesc.k_cols.offset == 20
 assert TensorRuntimeDesc.num_experts.offset == 24
 assert TensorRuntimeDesc.disabled_dtypes_mask.offset == 28
 assert TensorRuntimeDesc.sign_seed_u64.offset == 32
-assert TensorRuntimeDesc.tensor_scale_s2.offset == 40
+assert TensorRuntimeDesc.tensor_scale_secondary.offset == 40
 assert TensorRuntimeDesc.planes_byte_len.offset == 56
 assert Lsi4MoeProjInputC.desc.offset == 0
 assert Lsi4MoeProjInputC.planes_ptr.offset == 8
@@ -2352,10 +2352,10 @@ __all__ = [
     "AUX_MEM_HOST",
     "AUX_MEM_INHERIT",
     "CONV_PAD_ZERO",
-    "DESC_FLAG_EV_OD_SINGLEBUF",
+    "DESC_FLAG_EVEN_ODD_SINGLEBUF",
     "DESC_FLAG_HAS_BIAS",
     "DESC_FLAG_HAS_INPUT_SCALE",
-    "DESC_FLAG_HAS_POST_SCALE_S_DOWN",
+    "DESC_FLAG_HAS_POST_SCALE",
     "DESC_FLAG_HAS_QZEROS",
     "DESC_FLAG_HAS_SCALE",
     "DESC_FLAG_HAS_SCALE2",
@@ -2367,7 +2367,7 @@ __all__ = [
     "DESC_FLAG_IS_PASSTHROUGH",
     "DESC_FLAG_STRICT",
     "DESC_FLAG_TIED_EMBED_LM_HEAD",
-    "DESC_FLAG_USE_24_XLO",
+    "DESC_FLAG_USE_24BIT_ACT_LOW",
     "DISABLE_BIT_BF16",
     "DISABLE_BIT_DENSE_INT4",
     "DISABLE_BIT_F64",
@@ -2430,7 +2430,7 @@ __all__ = [
     "PLANE_FLAG_NATIVE_REMAINDER",
     "PLANE_FLAG_PLANE_B",
     "PLANE_FLAG_SIDEBAND",
-    "PLANE_FLAG_SWIZZLED_EV_OD",
+    "PLANE_FLAG_SWIZZLED_EVEN_ODD",
     "PLANE_ID_GPU_EXEC_META",
     "PLANE_TIER_BIAS",
     "PLANE_TIER_BLOCK_TAGS",

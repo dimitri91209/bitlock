@@ -48,11 +48,11 @@ from typing import Any
 #     enabling Two-Plane Exact-Funnel screening on language-model vocabulary output heads.
 SUPPORTED_ACCURACY_MODES: tuple[str, ...] = (
     "strict",
-    "bh7",
     "compact",
+    "output_referred",
     "lossless",
     "strict_bitwise",
-    "output_referred_bh7",
+    "bh7",
 )
 
 STRICT_ACCURACY_MODES: frozenset[str] = frozenset({"strict", "strict_bitwise", "lossless"})
@@ -585,7 +585,7 @@ def accuracy_mode_code(mode_str: str) -> int:
     Calls:
       - Membership check against `STRICT_ACCURACY_MODES`.
     """
-    norm = str(mode_str).strip().lower() if mode_str is not None else "bh7"
+    norm = str(mode_str).strip().lower() if mode_str is not None else "compact"
     return 0 if norm in STRICT_ACCURACY_MODES else 1
 
 

@@ -1941,10 +1941,10 @@ def _dequantize_scaled_weight_f32(
     tensors: dict[str, torch.Tensor],
     fp8_block_size: list[int] | tuple[int, int] = (128, 128),
 ) -> tuple[torch.Tensor, torch.Tensor | None, float]:
-    """Dequantize `("gptq", "nvfp4", "fp8_block", "affine_row")` into `(w_f32, row_scale_opt, post_s2)`."""
+    """Dequantize `("gptq", "nvfp4", "fp8_block", "affine_row")` into `(w_f32, row_scale_opt, post_scale_secondary)`."""
     dev = next(iter(tensors.values())).device
     row_scale_t: torch.Tensor | None = None
-    post_s2 = 1.0
+    post_scale_secondary = 1.0
 
     with torch.no_grad():
         if kind == "gptq":
@@ -1973,11 +1973,11 @@ def _dequantize_scaled_weight_f32(
             )
             ws = tensors["weight_scale"].to(torch.float32).repeat_interleave(16, dim=1)
             if "weight_scale_2" in tensors:
-                s2 = tensors["weight_scale_2"].to(torch.float32)
+                scale_secondary = tensors["weight_scale_2"].to(torch.float32)
             else:
-                s2 = 1.0 / tensors["weight_global_scale"].to(torch.float32)
+                scale_secondary = 1.0 / tensors["weight_global_scale"].to(torch.float32)
             w_f32 = (unpacked * ws).to(torch.float32).contiguous()
-            post_s2 = float(s2.reshape(-1)[0].item())
+            post_scale_secondary = float(scale_secondary.reshape(-1)[0].item())
         elif kind == "fp8_block":
             w = tensors["weight"].to(torch.float32)
             bn, bk = int(fp8_block_size[0]), int(fp8_block_size[1])
@@ -1994,7 +1994,7 @@ def _dequantize_scaled_weight_f32(
             n_out = int(w.shape[0])
             if ws.numel() == 1:
                 w_f32 = w.contiguous()
-                post_s2 = float(ws.reshape(-1)[0].item())
+                post_scale_secondary = float(ws.reshape(-1)[0].item())
             elif ws.numel() == n_out:
                 w_f32 = w.contiguous()
                 row_scale_t = ws.reshape(1, n_out).to(torch.float32).contiguous()
@@ -2002,7 +2002,7 @@ def _dequantize_scaled_weight_f32(
                 w_f32 = (w * ws).to(torch.float32).contiguous()
         else:
             raise ValueError(f"Unsupported pre-quantized linear kind={kind!r}")
-    return w_f32, row_scale_t, post_s2
+    return w_f32, row_scale_t, post_scale_secondary
 
 
 class _ExactNativeScaledLinear(nn.Module):
@@ -2020,8 +2020,8 @@ class _ExactNativeScaledLinear(nn.Module):
         super().__init__()
         self.in_features = int(in_features)
         self.out_features = int(out_features)
-        w_f32, row_scale_t, post_s2 = _dequantize_scaled_weight_f32(kind, tensors, fp8_block_size)
-        self.post_s2 = float(post_s2)
+        w_f32, row_scale_t, post_scale_secondary = _dequantize_scaled_weight_f32(kind, tensors, fp8_block_size)
+        self.post_scale_secondary = float(post_scale_secondary)
         self.register_buffer("row_scale_buf", row_scale_t, persistent=False)
 
         ks = math.gcd(self.in_features, 256)
@@ -2053,8 +2053,8 @@ class _ExactNativeScaledLinear(nn.Module):
             out = torch.mm(x_2d, self.w_f32.t())
         if self.row_scale_buf is not None:
             out = out * self.row_scale_buf
-        if self.post_s2 != 1.0:
-            out = out * self.post_s2
+        if self.post_scale_secondary != 1.0:
+            out = out * self.post_scale_secondary
         if self.bias_buf is not None:
             out = out + self.bias_buf
         return out.to(x.dtype).view(*x.shape[:-1], self.out_features)
@@ -2168,12 +2168,12 @@ def load_native_fixture_model(
 
         w_key = f"{pfx}.weight_packed" if f"{pfx}.weight_packed" in raw_sd else f"{pfx}.weight"
         w = raw_sd[w_key]
-        has_ws2 = f"{pfx}.weight_scale_2" in raw_sd
+        has_weight_scale2 = f"{pfx}.weight_scale_2" in raw_sd
         has_wgs = f"{pfx}.weight_global_scale" in raw_sd
-        if (has_ws2 or has_wgs) and f"{pfx}.weight_scale" in raw_sd and w.dtype == torch.uint8:
+        if (has_weight_scale2 or has_wgs) and f"{pfx}.weight_scale" in raw_sd and w.dtype == torch.uint8:
             tmap_nv = {"weight": w, "weight_scale": raw_sd[f"{pfx}.weight_scale"]}
             consumed_keys.update({w_key, f"{pfx}.weight_scale"})
-            if has_ws2:
+            if has_weight_scale2:
                 tmap_nv["weight_scale_2"] = raw_sd[f"{pfx}.weight_scale_2"]
                 consumed_keys.add(f"{pfx}.weight_scale_2")
             else:
@@ -2245,7 +2245,7 @@ def load_native_fixture_model(
             w3_f, rs3, ps3 = _dequantize_scaled_weight_f32(
                 k3, {tk: tv.to(device) for tk, tv in tm3.items()}, fp8_block_size
             )
-            w2_f, rs2, ps2 = _dequantize_scaled_weight_f32(
+            w2_f, row_scale2, post_scale2 = _dequantize_scaled_weight_f32(
                 k2, {tk: tv.to(device) for tk, tv in tm2.items()}, fp8_block_size
             )
             if rs1 is not None:
@@ -2256,10 +2256,10 @@ def load_native_fixture_model(
                 w3_f = w3_f * rs3.t()
             if ps3 != 1.0:
                 w3_f = w3_f * ps3
-            if rs2 is not None:
-                w2_f = w2_f * rs2.t()
-            if ps2 != 1.0:
-                w2_f = w2_f * ps2
+            if row_scale2 is not None:
+                w2_f = w2_f * row_scale2.t()
+            if post_scale2 != 1.0:
+                w2_f = w2_f * post_scale2
             gu_list.append(torch.cat((w1_f, w3_f), dim=0))
             dn_list.append(w2_f)
         model.set_submodule(

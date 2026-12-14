@@ -12,13 +12,13 @@
 //   gpu_amd/include/ and gpu_amd/cdna/direct_matrix_core_gemm.hpp:
 //     1. lsi4_cdna_clz_dequant_bf16 & lsi4_cdna_clz_dequant_f32: Wave64 bit-exact count-leading-zeros
 //        octave dequantizers (using v_ffbh_u32 + v_perm_b32) sharing clz_dequant_*_common<64u>.
-//     2. lsi4_cdna_smfmac_baost4_gemm_f32: Carry-rippled 2-of-4 structured-sparse INT8 Matrix-Core
+//     2. lsi4_cdna_smfmac_octave_2of4_clz_gemm_f32: Carry-rippled 2-of-4 structured-sparse INT8 Matrix-Core
 //        GEMM via v_smfmac_i32_16x16x64_i8.
 //     3. lsi4_cdna_mfma_dense_gemm_f32: Dense INT8 Matrix-Core GEMM (v_mfma_i32_16x16x32_i8 on
 //        gfx942; double-rate v_mfma_i32_16x16x64_i8 on gfx950).
 //     4. lsi4_cdna_smfmac_nvfp4_inreg_gemm_f32: Direct in-register 4-bit E2M1 (NVFP4) Wave64
 //        SMFMAC GEMM with 100%-Wave64 radix-128 scale hoisting.
-//     5. lsi4_cdna_mfma_tcas_plane_a_gemm_f32: Version-0.2 TOPS-Cascade Plane-A ExactFunnel
+//     5. lsi4_cdna_mfma_funnel_plane_a_gemm_f32: Version-0.2 TOPS-Cascade Plane-A ExactFunnel
 //        Wave64 MFMA GEMM with 100%-Wave64 radix-128 exponent hoisting.
 //
 // Why its math is exact:
@@ -78,7 +78,7 @@ void lsi4_cdna_clz_dequant_f32(
 // Used by: engine/src/backends/hip/kernel_launchers.rs::fn_gemm.
 // Calls: carry_ripple_coalesce_byte, __builtin_amdgcn_smfmac_i32_16x16x64_i8, __builtin_amdgcn_ldexpf.
 extern "C" __attribute__((amdgpu_kernel, amdgpu_flat_work_group_size(64, 64)))
-void lsi4_cdna_smfmac_baost4_gemm_f32(
+void lsi4_cdna_smfmac_octave_2of4_clz_gemm_f32(
     const u32* __restrict__ sparse_q_pairs,
     const i32* __restrict__ sparse_idx,
     const i32* __restrict__ dense_x_i8,
@@ -368,7 +368,7 @@ void lsi4_cdna_smfmac_nvfp4_inreg_gemm_f32(
 // Calls: opaque_u32_v, __builtin_amdgcn_ballot_w64, sign_extend_i8, cdna_mfma_i8_k64,
 //   combine_radix128_i8_dot, __builtin_amdgcn_ldexpf.
 extern "C" __attribute__((amdgpu_kernel, amdgpu_flat_work_group_size(64, 64)))
-void lsi4_cdna_mfma_tcas_plane_a_gemm_f32(
+void lsi4_cdna_mfma_funnel_plane_a_gemm_f32(
     const u32* __restrict__ w_qhi8_u32,
     const u32* __restrict__ w_emax_pk,
     const i32* __restrict__ dense_x_i8,

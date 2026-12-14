@@ -506,8 +506,8 @@ class Lsi4Linear(nn.Module):
             x_exec = x_2d
             y_exec = y_2d
 
-        fb_key = (device_id, planes_cuda, int(planes.data_ptr()), int(planes.numel()), bias_ptr)
-        if self._fallback_aux_key != fb_key or self._fallback_lib is None or self._fallback_ctx is None:
+        fallback_key = (device_id, planes_cuda, int(planes.data_ptr()), int(planes.numel()), bias_ptr)
+        if self._fallback_aux_key != fallback_key or self._fallback_lib is None or self._fallback_ctx is None:
             ensure_precomputed_companions(self, force=True)
             lib, ctx = get_runtime_context(
                 disabled_dtypes_mask=int(self.runtime_opts.get("disabled_dtypes_mask", 0)),
@@ -529,7 +529,7 @@ class Lsi4Linear(nn.Module):
             self._fallback_ctx = ctx
             self._cached_aux = aux
             self._cached_aux_refs = keep_refs
-            self._fallback_aux_key = fb_key
+            self._fallback_aux_key = fallback_key
 
         linear_desc_exec(
             ctx=self._fallback_ctx,

@@ -12,7 +12,7 @@
 //! 3. Bounded-page-cache file/standard-output writer (`OutSink`), in-place payload shifting,
 //!    negative-zero canonicalization, deterministic zero-entropy-coder compact `.safetensors`
 //!    header encoding/decoding, and `slice_safetensors_streaming`.
-//! 4. Version 0.3 `CODEC_TCAS_V3` `.safetensors` plane encoding, disabled-data-type payload
+//! 4. Version 0.3 `CODEC_BITLOCK_V3` `.safetensors` plane encoding, disabled-data-type payload
 //!    validation, and streaming `.safetensors` (`quant_method: "lsi4"`) shard reading/dequantization.
 //!
 //! Used by: `crate::packaging::{lsi4_container, checkpoint_packager}`, `crate::stream`,
@@ -20,9 +20,9 @@
 //! Calls: `crate::common::{binary_io, disable_flags, dtypes, float_formats, gpu_abi_layout, prng, safetensors_header}`,
 //! `crate::packaging::tensor_role_policy`, and `crate::codec::{cascade_selector, descriptor_types}`.
 
-use crate::codec::cascade_selector::{decode_tcas_v3_with_dtype, encode_tcas_v3};
+use crate::codec::cascade_selector::{decode_bitlock_v3_with_dtype, encode_bitlock_v3};
 use crate::codec::descriptor_types::{
-    TcasV3EncodeSpec, TopsTier, TopsTierStats,
+    BitLockV3EncodeSpec, QuantTier, QuantTierStats,
 };
 use crate::common::binary_io::{
     fadvise_dontneed_range, hex_encode, pad8, read_proc_self_rss_kib, read_uleb128,
@@ -33,7 +33,7 @@ use crate::common::disable_flags::DisabledDtypesMask;
 pub use crate::common::dtypes::{dtype_code_name, safetensors_dtype_to_code};
 pub(crate) use crate::common::dtypes::{passthrough_elem_width, safetensors_tensor_byte_len};
 use crate::common::dtypes::{
-    DtypeCode, FloatFormat, TcasInputFormat, DTYPE_CODE_BF16, DTYPE_CODE_F16, DTYPE_CODE_F32,
+    DtypeCode, FloatFormat, CascadeInputFormat, DTYPE_CODE_BF16, DTYPE_CODE_F16, DTYPE_CODE_F32,
     DTYPE_CODE_F64, DTYPE_CODE_F8_E4M3, DTYPE_CODE_F8_E5M2, DTYPE_CODE_I4_PACKED, DTYPE_CODE_I8,
     DTYPE_CODE_NVFP4, DTYPE_CODE_U4_PACKED,
 };
@@ -43,9 +43,9 @@ use crate::common::gpu_abi_layout::{
     AccuracyMode, ResidencyHint, RuntimeIntPrecisionTier, TensorRole, TensorRuntimeDesc,
     TransformKind, DESC_FLAG_HAS_BIAS, DESC_FLAG_HAS_INPUT_SCALE, DESC_FLAG_HAS_QZEROS,
     DESC_FLAG_HAS_SCALE, DESC_FLAG_HAS_SCALE2, DESC_FLAG_HAS_WEIGHT_SCALE_INV,
-    DESC_FLAG_IS_MULTI_CHUNK_PLANES, DESC_FLAG_USE_24_XLO, LSI4_MULTI_CHUNK_MAGIC,
-    PLANE_FLAG_H64, PLANE_FLAG_PLANE_B, PLANE_FLAG_SIDEBAND, PLANE_FLAG_SWIZZLED_EV_OD,
-    TILE_SUBFMT_BF16_D2P_PM4,
+    DESC_FLAG_IS_MULTI_CHUNK_PLANES, DESC_FLAG_USE_24BIT_ACT_LOW, LSI4_MULTI_CHUNK_MAGIC,
+    PLANE_FLAG_H64, PLANE_FLAG_PLANE_B, PLANE_FLAG_SIDEBAND, PLANE_FLAG_SWIZZLED_EVEN_ODD,
+    TILE_SUBFMT_BF16_TWO_PLANE_4BIT,
 };
 pub use crate::common::safetensors_header::{
     build_safetensors_header_json as build_sliced_header_json, build_safetensors_header_json,
@@ -544,7 +544,7 @@ pub(crate) fn read_scalar_f32_from_tensor(
     read_scalar_f32_from_file(&mut f, data_base, tmeta)
 }
 
-/// Resolve and fold static per-tensor companion scalars (`tensor_scale_s2`, `input_scale_f32`) across
+/// Resolve and fold static per-tensor companion scalars (`tensor_scale_secondary`, `input_scale_f32`) across
 /// single-shard or multi-shard `.safetensors` checkpoints, inverting `weight_global_scale` (`1.0 / v`)
 /// when `weight_scale_2_is_inv` is set.
 ///
@@ -560,7 +560,7 @@ pub(crate) fn resolve_companion_scalars(
     global_tensor_shards: &HashMap<String, (PathBuf, u64)>,
     comp: Option<&CompanionInfo>,
 ) -> (f32, f32) {
-    let mut tensor_scale_s2 = 1.0f32;
+    let mut tensor_scale_secondary = 1.0f32;
     let mut input_scale_f32 = 1.0f32;
     if let Some(ws2_name) = comp.and_then(|c| c.weight_scale_2_name.as_ref()) {
         if let Some(ws2_meta) = global_tensors.get(ws2_name) {
@@ -569,7 +569,7 @@ pub(crate) fn resolve_companion_scalars(
                 .map(|(sp, d)| (sp.as_path(), *d))
                 .unwrap_or((shard_path, data_base));
             if let Some(v) = read_scalar_f32_from_tensor(p, db, ws2_meta) {
-                tensor_scale_s2 = if comp.map_or(false, |c| c.weight_scale_2_is_inv) && v != 0.0 {
+                tensor_scale_secondary = if comp.map_or(false, |c| c.weight_scale_2_is_inv) && v != 0.0 {
                     1.0 / v
                 } else {
                     v
@@ -588,7 +588,7 @@ pub(crate) fn resolve_companion_scalars(
             }
         }
     }
-    (tensor_scale_s2, input_scale_f32)
+    (tensor_scale_secondary, input_scale_f32)
 }
 
 /// Extract zero-based Transformer layer index `l` from canonical HuggingFace parameter names
@@ -1595,9 +1595,9 @@ pub(crate) fn stream_copy_raw_range(
 ///
 /// Used by: `stream_hash_tensor_for_recon`, `quantize_safetensors_streaming`,
 /// `quantize_safetensors_streaming_v3`, and `crate::stream::neg_zero_canonicalize_slice`.
-/// Calls: `TcasInputFormat::dtype_code`, `CommonDtypeCode::from_u8`, `common_canonical_neg_zero_flush`.
+/// Calls: `CascadeInputFormat::dtype_code`, `CommonDtypeCode::from_u8`, `common_canonical_neg_zero_flush`.
 #[inline]
-pub(crate) fn neg_zero_canonicalize_slice(fmt: TcasInputFormat, buf: &mut [u8]) {
+pub(crate) fn neg_zero_canonicalize_slice(fmt: CascadeInputFormat, buf: &mut [u8]) {
     if let Some(dcode) = DtypeCode::from_u8(fmt.dtype_code()) {
         common_canonical_neg_zero_flush(dcode, buf);
     }
@@ -1635,12 +1635,12 @@ pub(crate) fn stream_hash_tensor_for_recon(
         } else if is_nvfp4 {
             canon_buf.clear();
             canon_buf.extend_from_slice(&buf[..take]);
-            neg_zero_canonicalize_slice(TcasInputFormat::Nvfp4, canon_buf);
+            neg_zero_canonicalize_slice(CascadeInputFormat::Nvfp4, canon_buf);
             hasher.update(canon_buf.as_slice());
         } else if let Some(ff) = float_fmt {
             canon_buf.clear();
             canon_buf.extend_from_slice(&buf[..take]);
-            neg_zero_canonicalize_slice(TcasInputFormat::Float(ff), canon_buf);
+            neg_zero_canonicalize_slice(CascadeInputFormat::Float(ff), canon_buf);
             hasher.update(canon_buf.as_slice());
         } else {
             hasher.update(&buf[..take]);
@@ -2144,7 +2144,7 @@ pub fn slice_safetensors_streaming(
 // Stage 4: V3 Plane Encoding, Disable-Mask Validation & `.safetensors` Reader
 // ============================================================================
 
-/// Partition a `CODEC_TCAS_V3` payload byte length into `(vram_plane_a_bytes, host_plane_b_bytes)`
+/// Partition a `CODEC_BITLOCK_V3` payload byte length into `(vram_plane_a_bytes, host_plane_b_bytes)`
 /// by summing all directory entries flagged with `PLANE_FLAG_PLANE_B`.
 ///
 /// Exactness: Every byte outside `PLANE_FLAG_PLANE_B` (primary tiles, directory header, certified
@@ -2166,7 +2166,7 @@ pub(crate) fn v3_payload_plane_a_and_b_bytes(payload: &[u8]) -> Option<(u64, u64
     Some((total.saturating_sub(pb_bytes), pb_bytes))
 }
 
-/// Audit every primary (non-sideband, non-native-remainder) plane inside a `CODEC_TCAS_V3` payload
+/// Audit every primary (non-sideband, non-native-remainder) plane inside a `CODEC_BITLOCK_V3` payload
 /// to confirm zero planes violate `DisabledDtypesMask(disabled_mask)`.
 #[inline]
 pub(crate) fn validate_v3_payload_disabled_dtypes(
@@ -2177,13 +2177,13 @@ pub(crate) fn validate_v3_payload_disabled_dtypes(
     DisabledDtypesMask(disabled_mask).validate_v3_payload(payload, native_dtype)
 }
 
-/// Decode a `CODEC_TCAS_V3` chunk `payload` back into `out_buf` of exact raw byte length `orig_raw_len`,
+/// Decode a `CODEC_BITLOCK_V3` chunk `payload` back into `out_buf` of exact raw byte length `orig_raw_len`,
 /// converting packed 4-bit `orig_raw_len` bytes into `2 * orig_raw_len` logical elements automatically.
 ///
 /// Used by: `SafetensorsShardReader::decode_or_stream_tensor`, `quantize_shard_to_safetensors`,
 /// `quantize_safetensors_streaming_v3`, and `decode_chunk_payload_any` in `lsi4_container`.
-/// Calls: `DtypeCode::from_u8`, `decode_tcas_v3_with_dtype`.
-pub(crate) fn decode_tcas_v3_chunk_adapter(
+/// Calls: `DtypeCode::from_u8`, `decode_bitlock_v3_with_dtype`.
+pub(crate) fn decode_bitlock_v3_chunk_adapter(
     dtype_code: u8,
     num_elems: usize,
     orig_raw_len: usize,
@@ -2204,10 +2204,10 @@ pub(crate) fn decode_tcas_v3_chunk_adapter(
     } else {
         orig_raw_len / dcode.elem_byte_width().max(1)
     };
-    decode_tcas_v3_with_dtype(dcode, v3_elems, sign_seed_u64, payload, out_buf)?;
+    decode_bitlock_v3_with_dtype(dcode, v3_elems, sign_seed_u64, payload, out_buf)?;
     if out_buf.len() != orig_raw_len {
         return Err(format!(
-            "CODEC_TCAS_V3 decoded byte count mismatch for {:?}: got {}, expected {}",
+            "CODEC_BITLOCK_V3 decoded byte count mismatch for {:?}: got {}, expected {}",
             dcode,
             out_buf.len(),
             orig_raw_len
@@ -2222,7 +2222,7 @@ pub(crate) fn decode_tcas_v3_chunk_adapter(
 /// Exactness:
 /// - Forces `AccuracyMode::StrictBitwise` whenever `bitwise_strict` or `role.is_mandatory_exact_keep()`
 ///   holds (`NormScaleBias1D`, `CompanionScaleOrZero`, `GdnRecurrentState`, `Conv1dWeight`); all active
-///   modes (`StrictBitwise = 0`, `OutputReferredBH7 = 1`) are `0.0`-ULP lossless.
+///   modes (`StrictBitwise = 0`, `OutputReferred = 1`) are `0.0`-ULP lossless.
 /// - Enables two-plane `ExactFunnel` (`enable_exact_funnel = true`) strictly when
 ///   `role == TensorRole::EmbedOrTiedLmHead && (tied_embed_lm_head || is_lm_head_tensor_name(tensor_name))`,
 ///   leaving untied token-embedding lookup tables in single-plane `O(1)` row-indexed layout (`0` funnel sidebands).
@@ -2231,7 +2231,7 @@ pub(crate) fn decode_tcas_v3_chunk_adapter(
 ///   `MoeRouterGate` `>= 16`-bit floating-point tensors outside `StrictBitwise` (leaving `k_cols % 64 != 0`
 ///   Matrix-Core weights as `TransformKind::None` so `[16 x 64]` zero-padded natural Matrix-Core tiles run).
 ///
-/// Used by: `encode_for_safetensors_planes` and `crate::packaging::lsi4_container::encode_tcas_v3_chunk_spec`.
+/// Used by: `encode_for_safetensors_planes` and `crate::packaging::lsi4_container::encode_bitlock_v3_chunk_spec`.
 /// Calls: `AccuracyMode::from_u8`, `TensorRole::is_mandatory_exact_keep`,
 /// `TensorRole::prefers_h64_rotation`, `is_lm_head_tensor_name`, `derive_sibling_sign_seed_u64`.
 #[allow(clippy::too_many_arguments)]
@@ -2281,7 +2281,7 @@ pub(crate) fn resolve_tensor_encode_policy(
     (eff_acc, tkind, sign_seed, enable_exact_funnel)
 }
 
-/// Encode a normalized weight chunk via `encode_tcas_v3` into an 8-byte-padded `<prefix>.lsi4_planes`
+/// Encode a normalized weight chunk via `encode_bitlock_v3` into an 8-byte-padded `<prefix>.lsi4_planes`
 /// buffer, returning `(padded_planes, tier_stats, tier_mask, basis_flags, desc, is_passthrough_preferred)`.
 ///
 /// Exactness: Enforces strict non-expansion (`padded.len() < raw_bytes.len()`, or companion pre-swizzle
@@ -2290,13 +2290,13 @@ pub(crate) fn resolve_tensor_encode_policy(
 /// quantized planes; otherwise flags `is_pt = true` so the caller stores exact native passthrough bytes.
 ///
 /// Used by: `quantize_shard_to_safetensors` in `checkpoint_packager` and `encode_for_safetensors_planes`.
-/// Calls: `DtypeCode::from_u8`, `resolve_tensor_encode_policy`, `resolve_tcas_v3_encode_role`, `RuntimeIntPrecisionTier::select`, `encode_tcas_v3`, `pad8`.
+/// Calls: `DtypeCode::from_u8`, `resolve_tensor_encode_policy`, `resolve_bitlock_v3_encode_role`, `RuntimeIntPrecisionTier::select`, `encode_bitlock_v3`, `pad8`.
 /// Clean-room `BF16` payload firewall: verifies `payload` is a non-`H64`, non-`Plane-B`
-/// V3 payload whose swizzled weight planes are exclusively `TILE_SUBFMT_BF16_D2P_PM4` (`subfmt 32`).
+/// V3 payload whose swizzled weight planes are exclusively `TILE_SUBFMT_BF16_TWO_PLANE_4BIT` (`subfmt 32`).
 ///
 /// Used by: `encode_for_safetensors_planes_ex`.
 /// Calls: `parse_v3_payload_directory_slice`, `v3_plane_slice`, `parse_swizzled_tile_plane_header`.
-fn is_clean_d2p_subfmt32_v3_payload(payload: &[u8]) -> bool {
+fn is_clean_bf16_two_plane_v3_payload(payload: &[u8]) -> bool {
     let Ok((_hdr, entries)) = parse_v3_payload_directory_slice(payload) else {
         return false;
     };
@@ -2305,12 +2305,12 @@ fn is_clean_d2p_subfmt32_v3_payload(payload: &[u8]) -> bool {
         if (e.plane_flags & (PLANE_FLAG_H64 | PLANE_FLAG_PLANE_B)) != 0 {
             return false;
         }
-        if (e.plane_flags & PLANE_FLAG_SWIZZLED_EV_OD) != 0 {
-            let is_subfmt32 = v3_plane_slice(payload, e)
+        if (e.plane_flags & PLANE_FLAG_SWIZZLED_EVEN_ODD) != 0 {
+            let is_bf16_two_plane = v3_plane_slice(payload, e)
                 .ok()
                 .and_then(|s| parse_swizzled_tile_plane_header(s).ok())
-                .is_some_and(|sh| sh.subfmt == TILE_SUBFMT_BF16_D2P_PM4);
-            if !is_subfmt32 {
+                .is_some_and(|sh| sh.subfmt == TILE_SUBFMT_BF16_TWO_PLANE_4BIT);
+            if !is_bf16_two_plane {
                 return false;
             }
             saw_swizzled = true;
@@ -2336,12 +2336,12 @@ pub(crate) fn encode_for_safetensors_planes_ex(
     companion_flags: u16,
     allow_h64: bool,
     tied_embed_lm_head: bool,
-    tensor_scale_s2: f32,
-    post_scale_s_down: f32,
+    tensor_scale_secondary: f32,
+    post_scale_f32: f32,
     input_scale: f32,
     downstream_alpha: f32,
     allow_companion_preswizzle: bool,
-) -> Result<(Vec<u8>, TopsTierStats, u8, u8, TensorRuntimeDesc, bool), String> {
+) -> Result<(Vec<u8>, QuantTierStats, u8, u8, TensorRuntimeDesc, bool), String> {
     use crate::codec::descriptor_types::{DESC_FLAG_HAS_QZEROS, DESC_FLAG_HAS_SCALE};
     let dcode = DtypeCode::from_u8(dtype_code).unwrap_or(DtypeCode::Other);
     let (eff_acc, tkind, sign_seed, enable_exact_funnel) = resolve_tensor_encode_policy(
@@ -2355,7 +2355,7 @@ pub(crate) fn encode_for_safetensors_planes_ex(
         tied_embed_lm_head,
     );
     if raw_bytes.is_empty() || (role.is_mandatory_exact_keep() && raw_bytes.len() < 4096) {
-        let mut st = TopsTierStats::new(TopsTier::Passthrough);
+        let mut st = QuantTierStats::new(QuantTier::Passthrough);
         st.native_bytes = raw_bytes.len() as u64;
         st.stored_bytes = raw_bytes.len() as u64;
         let mut desc = TensorRuntimeDesc::default();
@@ -2365,7 +2365,7 @@ pub(crate) fn encode_for_safetensors_planes_ex(
         desc.residency_hint = ResidencyHint::Passthrough as u8;
         desc.downstream_alpha_f32 = downstream_alpha;
         if RuntimeIntPrecisionTier::select(dtype_code, activation_dtype).uses_bfp24() {
-            desc.flags |= DESC_FLAG_USE_24_XLO;
+            desc.flags |= DESC_FLAG_USE_24BIT_ACT_LOW;
         }
         desc.tier_mask = 1 << 7;
         return Ok((Vec::new(), st, 1 << 7, 0, desc, true));
@@ -2379,11 +2379,11 @@ pub(crate) fn encode_for_safetensors_planes_ex(
             dcode,
             DtypeCode::U4 | DtypeCode::I4 | DtypeCode::Nvfp4 | DtypeCode::I8
         );
-    let prefer_d2p_funnel = dcode == DtypeCode::BF16;
-    let spec = TcasV3EncodeSpec {
+    let prefer_bf16_two_plane_funnel = dcode == DtypeCode::BF16;
+    let spec = BitLockV3EncodeSpec {
         native_dtype: dcode,
         activation_dtype,
-        role: resolve_tcas_v3_encode_role(tensor_name, role, dcode),
+        role: resolve_bitlock_v3_encode_role(tensor_name, role, dcode),
         m_rows: chunk_rows.max(1),
         k_cols,
         num_experts: 1,
@@ -2393,19 +2393,19 @@ pub(crate) fn encode_for_safetensors_planes_ex(
         transform_kind: tkind,
         sign_seed_u64: sign_seed,
         dispersion_mod_b: 0,
-        tensor_scale_s2,
-        post_scale_s_down,
+        tensor_scale_secondary,
+        post_scale_f32,
         input_scale,
         downstream_alpha,
         enable_exact_funnel,
         tied_embed_lm_head,
         companion_flags,
         allow_companion_preswizzle: companion_slack_eligible,
-        prefer_d2p_funnel,
+        prefer_bf16_two_plane_funnel,
         ..Default::default()
     };
 
-    let encoded = encode_tcas_v3(&spec, raw_bytes)?;
+    let encoded = encode_bitlock_v3(&spec, raw_bytes)?;
     let mut out_desc = encoded.desc;
     out_desc.role = role as u8;
     let mut padded = encoded.payload;
@@ -2415,11 +2415,11 @@ pub(crate) fn encode_for_safetensors_planes_ex(
     }
     let conv_non_mc = role == TensorRole::Conv1dWeight
         && parse_v3_payload_directory_slice(&padded).map_or(true, |(h, _)| h.block_size != 64);
-    let bf16_non_d2p = dcode == DtypeCode::BF16
+    let bf16_non_two_plane = dcode == DtypeCode::BF16
         && (companion_flags
             & (DESC_FLAG_HAS_SCALE | DESC_FLAG_HAS_QZEROS | DESC_FLAG_HAS_WEIGHT_SCALE_INV))
             == 0
-        && !is_clean_d2p_subfmt32_v3_payload(&padded);
+        && !is_clean_bf16_two_plane_v3_payload(&padded);
     let max_len = if companion_slack_eligible {
         raw_bytes.len().saturating_add(4096)
     } else {
@@ -2429,7 +2429,7 @@ pub(crate) fn encode_for_safetensors_planes_ex(
         || padded.is_empty()
         || padded.len() >= max_len
         || conv_non_mc
-        || bf16_non_d2p;
+        || bf16_non_two_plane;
     let mut st = encoded.legacy_tier_stats;
     st.native_bytes = raw_bytes.len() as u64;
     st.stored_bytes = if is_pt {
@@ -2451,7 +2451,7 @@ pub(crate) fn encode_for_safetensors_planes_ex(
 /// both single-chunk and `L3MC` multi-chunk `<prefix>.lsi4_planes` decoding in bounded host RAM.
 ///
 /// Used by: `dequantize_safetensors_shard`, `inspect_safetensors_shard`, and `verify_safetensors_shard`.
-/// Calls: `read_safetensors_header_from_file`, `TensorRuntimeDesc::from_bytes`, `decode_tcas_v3_chunk_adapter`.
+/// Calls: `read_safetensors_header_from_file`, `TensorRuntimeDesc::from_bytes`, `decode_bitlock_v3_chunk_adapter`.
 pub(crate) struct SafetensorsShardReader {
     pub in_file: File,
     pub data_base: u64,
@@ -2553,7 +2553,7 @@ impl SafetensorsShardReader {
     ///
     /// Used by: `dequantize_safetensors_shard`, `inspect_safetensors_shard`, and `verify_safetensors_shard`.
     /// Calls: `TensorRuntimeDesc::from_bytes`, `safetensors_tensor_byte_len`,
-    /// `decode_tcas_v3_chunk_adapter`, `fadvise_dontneed_range`.
+    /// `decode_bitlock_v3_chunk_adapter`, `fadvise_dontneed_range`.
     pub(crate) fn decode_or_stream_tensor<F>(
         &mut self,
         prefix: &str,
@@ -2699,7 +2699,7 @@ impl SafetensorsShardReader {
 
             let orig_raw_len = safetensors_tensor_byte_len(&spec.orig_dtype, &spec.orig_shape);
             let n_elems = orig_raw_len / elem_w.max(1);
-            decode_tcas_v3_chunk_adapter(
+            decode_bitlock_v3_chunk_adapter(
                 desc.native_dtype,
                 n_elems,
                 orig_raw_len,
@@ -2754,7 +2754,7 @@ impl SafetensorsShardReader {
 
                 let orig_raw_len = rows_c * row_bytes;
                 let n_elems = orig_raw_len / elem_w.max(1);
-                decode_tcas_v3_chunk_adapter(
+                decode_bitlock_v3_chunk_adapter(
                     desc.native_dtype,
                     n_elems,
                     orig_raw_len,

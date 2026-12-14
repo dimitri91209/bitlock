@@ -13,8 +13,8 @@
 #extension GL_EXT_integer_dot_product        : require
 #endif
 
-// gpu_vulkan/gemv/gemv_d2p_bf16_fused.comp — Fused Stage 2 + Stage 3 Hot Pure-Integer Decode
-// GEMV & ExactFunnel Survivor Verifier for U-D2P-BF16(4) (0 OpTypeFloat, 0 OpUDiv, 0 K-Loop Barriers).
+// gpu_vulkan/gemv/gemv_bf16_two_plane_fused.comp — Fused Stage 2 + Stage 3 Hot Pure-Integer Decode
+// GEMV & ExactFunnel Survivor Verifier for BF16 two-plane (subfmt 32) (0 OpTypeFloat, 0 OpUDiv, 0 K-Loop Barriers).
 //
 // What this shader computes:
 //   1. Maps each workgroup to FUSED_WG_ROWS = 8 output rows across FUSED_K_SPLITS = LX / 32
@@ -26,12 +26,12 @@
 //        wave-uniform uvec4 x_slice loads directly from L0/L1 cache).
 //      - Tracks per-token non-finite status directly from x_slice_buf.meta.z bit 8 (eliminating
 //        x_nonfin_buf and host cmd_fill_buffer_u32 stalls).
-//      - Runs 4-pass SINT8 OpSDot/SWAR accumulation across 4 pa8x4 words, reduces across the
+//      - Runs 4-pass SINT8 OpSDot/SWAR accumulation across 4 plane_a_u8x4 words, reduces across the
 //        4 row lanes using only masks 1 & 2 (register-only across ALL SG in {8,16,32,64,128}),
 //        and stashes (top32, ll32, exp2) on lane q == b_idx so all 32/32 lanes (100% SIMD)
-//        execute d2p_dirty_merge in parallel once per 4 blk64 tiles.
+//        execute bf16_two_plane_dirty_merge in parallel once per 4 blk64 tiles.
 //      - Handles Stage 3A act_tail_mask64 in parallel across all 4 column-quarters (16 bits/lane)
-//        through the same single K-loop d2p_dirty_merge call site.
+//        through the same single K-loop bf16_two_plane_dirty_merge call site.
 //   3. After the K loop (1 single cross-wave barrier):
 //      - Reduces the 4 quad lanes in registers (masks 1 & 2), publishes K-split partials & nf flag
 //        into <= 1,056 B LDS, and executes fused Stage 3 Hot (K_SPLITS reduce + 64K-chunked
@@ -41,15 +41,15 @@
 // Why its math is exact:
 //   Certified in UniversalVulkanRuntimeComplexity.lean (voronoiDirtyGateCore13_sound holds for
 //   ANY binary StickyI64Tree reduction topology over dense blk64, Stage 3A act_tail, and 64K
-//   Row-CSR leaves; epilogue_hot_and_indirect_cold_uvec2_split_exact; d2pRowHasNonFinTwoLevel).
+//   Row-CSR leaves; epilogue_hot_and_indirect_cold_uvec2_split_exact; bf16TwoPlaneRowHasNonFinTwoLevel).
 //
 // Used by:
-//   - U-D2P-BF16(4) N <= 3 decode linear, active-only indirect MoE, and ExactFunnel verification.
+//   - BF16 two-plane (subfmt 32) N <= 3 decode linear, active-only indirect MoE, and ExactFunnel verification.
 //
 // Calls:
-//   - Pure-integer 32-bit / Lsi4U64 helpers in gpu_vulkan/common/d2p_bf16_common.glsl.
+//   - Pure-integer 32-bit / Lsi4U64 helpers in gpu_vulkan/common/bf16_two_plane_common.glsl.
 
-#include "d2p_bf16_common.glsl"
+#include "bf16_two_plane_common.glsl"
 
 LSI4_VK_DECLARE_LOCAL_SIZE_1D()
 
@@ -96,20 +96,20 @@ layout(push_constant) uniform PushConsts {
     uint n_rows_out;
     uint tok_offset;
     uint use_surv_rows;
-} pc;
+} push_consts;
 
 const uint FUSED_WG_ROWS = 8u;
 const uint FUSED_K_SPLITS = (LSI4_VK_SPEC_LOCAL_SIZE_X >= 32u) ? (LSI4_VK_SPEC_LOCAL_SIZE_X >> 5u) : 1u;
 
 // Cross-wave K-split staging (<= 8 * 8 * 16 B + 8 * 4 B = 1,056 B <= 2,048 B LDS).
-shared uvec4 s_kred[FUSED_K_SPLITS * FUSED_WG_ROWS];
+shared uvec4 s_k_reduce[FUSED_K_SPLITS * FUSED_WG_ROWS];
 shared uint s_wg_nf[FUSED_K_SPLITS];
 
-uint d2p_load_bf16_halfword(uint elem) {
+uint bf16_two_plane_load_bf16_halfword(uint elem) {
     return (x_raw_buf.data[elem >> 1u] >> ((elem & 1u) << 4u)) & 0xFFFFu;
 }
 
-uvec4 d2p_shuffle_uvec4(uvec4 v, uint mask) {
+uvec4 bf16_two_plane_shuffle_uvec4(uvec4 v, uint mask) {
     return uvec4(
         subgroupShuffleXor(v.x, mask),
         subgroupShuffleXor(v.y, mask),
@@ -118,7 +118,7 @@ uvec4 d2p_shuffle_uvec4(uvec4 v, uint mask) {
     );
 }
 
-Lsi4I64 d2p_shuffle_i64(Lsi4I64 v, uint mask) {
+Lsi4I64 bf16_two_plane_shuffle_i64(Lsi4I64 v, uint mask) {
     uvec2 uv = lsi4_i64_to_uvec2(v);
     return lsi4_i64_from_uvec2(uvec2(subgroupShuffleXor(uv.x, mask), subgroupShuffleXor(uv.y, mask)));
 }
@@ -129,42 +129,42 @@ void main() {
     uint lane32 = lid & 31u;
     uint r_wg = lane32 >> 2u;   // 0..7
     uint q = lane32 & 3u;       // 0..3 (16 cols per lane)
-    uint num_blk64 = (pc.K + 63u) >> 6u;
+    uint num_blk64 = (push_consts.K + 63u) >> 6u;
     uint wg_row_stride = gl_NumWorkGroups.x * FUSED_WG_ROWS;
-    uint m_pad16 = (pc.M + 15u) & ~15u;
-    uint num_chunks_64k = (pc.K > 0u) ? ((pc.K + 65535u) >> 16u) : 0u;
-    bool can_pair_base = (pc.use_surv_rows == 0u) && ((pc.M & 1u) == 0u);
+    uint m_pad16 = (push_consts.M + 15u) & ~15u;
+    uint num_chunks_64k = (push_consts.K > 0u) ? ((push_consts.K + 65535u) >> 16u) : 0u;
+    bool can_pair_base = (push_consts.use_surv_rows == 0u) && ((push_consts.M & 1u) == 0u);
     uint k_group_stride = FUSED_K_SPLITS << 2u;
 
-    if (pc.n_tokens == 0u || pc.n_rows_out == 0u) {
+    if (push_consts.n_tokens == 0u || push_consts.n_rows_out == 0u) {
         return;
     }
 
     [[dont_unroll]]
-    for (uint tok = gl_WorkGroupID.y; tok < pc.n_tokens; tok += gl_NumWorkGroups.y) {
-        uint x_tok_base = (pc.tok_offset + tok) * pc.K;
+    for (uint tok = gl_WorkGroupID.y; tok < push_consts.n_tokens; tok += gl_NumWorkGroups.y) {
+        uint x_tok_base = (push_consts.tok_offset + tok) * push_consts.K;
 
         [[dont_unroll]]
-        for (uint row_base = gl_WorkGroupID.x * FUSED_WG_ROWS; row_base < pc.n_rows_out; row_base += wg_row_stride) {
-            if (pc.use_surv_rows != 0u && surv_rows_buf.data[row_base] >= pc.M) {
+        for (uint row_base = gl_WorkGroupID.x * FUSED_WG_ROWS; row_base < push_consts.n_rows_out; row_base += wg_row_stride) {
+            if (push_consts.use_surv_rows != 0u && surv_rows_buf.data[row_base] >= push_consts.M) {
                 break;
             }
             uint row_slot = row_base + r_wg;
             uint row = 0xFFFFFFFFu;
-            if (row_slot < pc.n_rows_out) {
-                uint r = (pc.use_surv_rows != 0u) ? surv_rows_buf.data[row_slot] : row_slot;
-                if (r < pc.M) {
+            if (row_slot < push_consts.n_rows_out) {
+                uint r = (push_consts.use_surv_rows != 0u) ? surv_rows_buf.data[row_slot] : row_slot;
+                if (r < push_consts.M) {
                     row = r;
                 }
             }
-            bool row_ok = (row < pc.M);
+            bool row_ok = (row < push_consts.M);
             uint r_loc = row & 15u;
             uint tile_row_base_u4 = (row >> 4u) * num_blk64 * 89u;
             uint mlo_u4_off = r_loc >> 1u;
             uint mlo_comp = ((r_loc & 1u) << 1u) | (q >> 1u);
             uint mlo_sh0 = (q & 1u) << 4u;
 
-            D2pDirtyRecord rec = d2p_dirty_record_from_leaf(sticky_acc_i64_zero(), 0u);
+            Bf16TwoPlaneDirtyRecord rec = bf16_two_plane_dirty_record_from_leaf(sticky_acc_i64_zero(), 0u);
             uint local_nf = 0u;
 
             // ZERO workgroup barriers and ZERO LDS reads/writes inside the entire K loop.
@@ -181,7 +181,7 @@ void main() {
                         break;
                     }
 
-                    uint x_base_u4 = (blk64 * pc.n_tokens + tok) * 9u;
+                    uint x_base_u4 = (blk64 * push_consts.n_tokens + tok) * 9u;
                     uvec4 ah_rot = x_slice_buf.data[x_base_u4 + q];
                     uvec4 al_rot = x_slice_buf.data[x_base_u4 + 4u + q];
                     uvec4 x_meta = x_slice_buf.data[x_base_u4 + 8u];
@@ -205,7 +205,7 @@ void main() {
                         b1 = tiles_buf.data[tb_u4 + 73u + mlo_u4_off][mlo_comp] >> mlo_sh0;
                         b2 = tiles_buf.data[tb_u4 + 81u + mlo_u4_off][mlo_comp] >> mlo_sh0;
                         uint e_word = tiles_buf.data[tb_u4][r_loc >> 2u];
-                        e_top = d2p_unpack_tile_etop(e_word, r_loc);
+                        e_top = bf16_two_plane_unpack_tile_etop(e_word, r_loc);
 
                         uint s0 = b0;
                         uint s1 = b1;
@@ -213,7 +213,7 @@ void main() {
                         [[dont_unroll]]
                         for (uint j = 0u; j < 4u; ++j) {
                             uint w_hi_pk, w_los_pk;
-                            d2p_unpack_pa8x4_mlo3_to_sint8_limbs(p_rot.x, s0, s1, s2, 0u, w_hi_pk, w_los_pk);
+                            bf16_two_plane_unpack_plane_a_x4_mant_lo3_to_sint8_limbs(p_rot.x, s0, s1, s2, 0u, w_hi_pk, w_los_pk);
                             sum_whi  = vk_dot4_ss_i32(w_hi_pk,  0x01010101u, sum_whi);
                             sum_wlos = vk_dot4_ss_i32(w_los_pk, 0x01010101u, sum_wlos);
                             c_hh  = vk_dot4_ss_i32(w_hi_pk,  ah_rot.x, c_hh);
@@ -237,8 +237,8 @@ void main() {
                     sum_wlos += subgroupShuffleXor(sum_wlos, 1u); sum_wlos += subgroupShuffleXor(sum_wlos, 2u);
 
                     // Lean-proved 16-octave exact secondary tail window [e_act_top - 23 .. e_act_top - 7]
-                    // (d2p_fast_pa8_xor80_unpack_and_16oct_tail_window_exact): handles ~99.99% of
-                    // act_tail_mask64 with ZERO extra d2p_dirty_merge calls!
+                    // (bf16_two_plane_fast_plane_a_xor80_unpack_and_16oct_tail_window_exact): handles ~99.99% of
+                    // act_tail_mask64 with ZERO extra bf16_two_plane_dirty_merge calls!
                     bool has_tail = ((x_meta.x | x_meta.y) != 0u);
                     Lsi4I64 tail_win = lsi4_i64_zero();
                     uint deep_mask16 = 0u;
@@ -253,16 +253,16 @@ void main() {
                             uint l16 = uint(findLSB(tail16));
                             tail16 &= (tail16 - 1u);
                             uint g_col = (blk64 << 6u) | (q << 4u) | l16;
-                            if (g_col < pc.K) {
-                                uint x16 = d2p_load_bf16_halfword(x_tok_base + g_col);
+                            if (g_col < push_consts.K) {
+                                uint x16 = bf16_two_plane_load_bf16_halfword(x_tok_base + g_col);
                                 uint x_mag15 = x16 & 0x7FFFu;
                                 uint x_exp8 = x_mag15 >> 7u;
                                 if (x_mag15 != 0u && x_exp8 < 255u) {
                                     if (can_win && x_exp8 >= e_win_lo && x_exp8 <= e_win_hi) {
                                         uint pa_w = tiles_buf.data[tb_u4 + 1u + (r_loc << 2u) + q][l16 >> 2u];
-                                        uint pa8 = (pa_w >> ((l16 & 3u) << 3u)) & 0xFFu;
-                                        uint mlo3 = d2p_extract_mlo3_at(b0, b1, b2, l16);
-                                        int z_w = d2p_decode_pa8_mlo3_zdense(pa8, mlo3);
+                                        uint plane_a_u8 = (pa_w >> ((l16 & 3u) << 3u)) & 0xFFu;
+                                        uint mant_lo3 = bf16_two_plane_extract_mant_lo3_at(b0, b1, b2, l16);
+                                        int z_w = bf16_two_plane_decode_plane_a_mant_lo3_zero_dense(plane_a_u8, mant_lo3);
                                         int x_s = int(0x80u | (x16 & 0x7Fu));
                                         int xsgn = bitfieldExtract(int(x16), 15, 1);
                                         x_s = (x_s ^ xsgn) - xsgn;
@@ -279,8 +279,8 @@ void main() {
                         }
                     }
                     if (has_tail) {
-                        tail_win = lsi4_i64_add(tail_win, d2p_shuffle_i64(tail_win, 1u));
-                        tail_win = lsi4_i64_add(tail_win, d2p_shuffle_i64(tail_win, 2u));
+                        tail_win = lsi4_i64_add(tail_win, bf16_two_plane_shuffle_i64(tail_win, 1u));
+                        tail_win = lsi4_i64_add(tail_win, bf16_two_plane_shuffle_i64(tail_win, 2u));
                     }
 
                     if (q == b_idx && row_ok) {
@@ -303,7 +303,7 @@ void main() {
                         my_has_dense = true;
                     }
 
-                    // Single K-loop d2p_dirty_merge call site: ultra-deep (< e_act_top - 23) fallback +
+                    // Single K-loop bf16_two_plane_dirty_merge call site: ultra-deep (< e_act_top - 23) fallback +
                     // 100%-SIMD (32/32 lanes) dense+tail batch flush on b_idx==3 or final blk64.
                     bool flush_dense = my_has_dense && ((b_idx == 3u) || ((blk64 + 1u) >= num_blk64));
 
@@ -320,22 +320,22 @@ void main() {
                             uint l16 = uint(findLSB(deep_mask16));
                             deep_mask16 &= (deep_mask16 - 1u);
                             uint g_col = (blk64 << 6u) | (q << 4u) | l16;
-                            if (g_col < pc.K) {
-                                uint x16 = d2p_load_bf16_halfword(x_tok_base + g_col);
-                                if (!d2p_bf16_is_nonfin(x16)) {
+                            if (g_col < push_consts.K) {
+                                uint x16 = bf16_two_plane_load_bf16_halfword(x_tok_base + g_col);
+                                if (!bf16_two_plane_bf16_is_nonfin(x16)) {
                                     uint pa_w = tiles_buf.data[tb_u4 + 1u + (r_loc << 2u) + q][l16 >> 2u];
-                                    uint pa8 = (pa_w >> ((l16 & 3u) << 3u)) & 0xFFu;
-                                    uint mlo3 = d2p_extract_mlo3_at(b0, b1, b2, l16);
-                                    int z_w = d2p_decode_pa8_mlo3_zdense(pa8, mlo3);
+                                    uint plane_a_u8 = (pa_w >> ((l16 & 3u) << 3u)) & 0xFFu;
+                                    uint mant_lo3 = bf16_two_plane_extract_mant_lo3_at(b0, b1, b2, l16);
+                                    int z_w = bf16_two_plane_decode_plane_a_mant_lo3_zero_dense(plane_a_u8, mant_lo3);
                                     int x_sig, x_exp2;
-                                    d2p_bf16_to_dyadic_pair(x16, x_sig, x_exp2);
+                                    bf16_two_plane_bf16_to_dyadic_pair(x16, x_sig, x_exp2);
                                     item_st = StickyAccI64(lsi4_i64_from_i32(z_w * x_sig), int(e_top) - 141 + x_exp2);
                                     do_merge = true;
                                 }
                             }
                         }
                         if (do_merge) {
-                            rec = d2p_dirty_merge(rec, d2p_dirty_record_from_leaf(item_st, 0u));
+                            rec = bf16_two_plane_dirty_merge(rec, bf16_two_plane_dirty_record_from_leaf(item_st, 0u));
                         }
                     }
                 }
@@ -344,7 +344,7 @@ void main() {
             // 32-lane PARALLEL (FUSED_K_SPLITS * 4) Row-CSR merge BEFORE end-of-K reduction!
             // If any K-split saw a non-finite x (`wg_nf != 0`), the final stage routes to cold.
             uint nf_csr = rec.nonfin;
-            if (row_ok && pc.K > 0u && local_nf == 0u) {
+            if (row_ok && push_consts.K > 0u && local_nf == 0u) {
                 uint csr_lane = (k_split << 2u) | q;
                 uint csr_stride = FUSED_K_SPLITS << 2u;
                 [[dont_unroll]]
@@ -356,18 +356,18 @@ void main() {
                     for (uint csr_p = csr_beg + csr_lane; csr_p < csr_end; csr_p += csr_stride) {
                         uint w = row_csr_buf.data[csr_p];
                         uint col = (ch << 16u) | (w >> 16u);
-                        if (col < pc.K) {
+                        if (col < push_consts.K) {
                             uint w16 = w & 0xFFFFu;
-                            uint x16 = d2p_load_bf16_halfword(x_tok_base + col);
-                            nf_csr = d2p_nonfin_add_code2(nf_csr, d2p_bf16_prod_nonfin_flag(w16, x16));
+                            uint x16 = bf16_two_plane_load_bf16_halfword(x_tok_base + col);
+                            nf_csr = bf16_two_plane_nonfin_add_code2(nf_csr, bf16_two_plane_bf16_prod_nonfin_flag(w16, x16));
                             if (nf_csr == 0u) {
                                 int ps, pe;
-                                d2p_bf16_prod_leaf(w16, x16, ps, pe);
-                                rec = d2p_dirty_merge(
+                                bf16_two_plane_bf16_prod_leaf(w16, x16, ps, pe);
+                                rec = bf16_two_plane_dirty_merge(
                                     rec,
-                                    d2p_dirty_record_from_leaf(StickyAccI64(lsi4_i64_from_i32(ps), pe), 0u)
+                                    bf16_two_plane_dirty_record_from_leaf(StickyAccI64(lsi4_i64_from_i32(ps), pe), 0u)
                                 );
-                                nf_csr = d2p_nonfin_add_code2(nf_csr, rec.nonfin);
+                                nf_csr = bf16_two_plane_nonfin_add_code2(nf_csr, rec.nonfin);
                             }
                         }
                     }
@@ -376,14 +376,14 @@ void main() {
             rec.nonfin = nf_csr;
 
             // End-of-K 4-lane quad reduction into q == 0 (masks 1 & 2: safe on all SG >= 8).
-            uvec4 rec_pk = d2p_pack_dirty_record_16b(rec);
+            uvec4 rec_pk = bf16_two_plane_pack_dirty_record_16b(rec);
             [[dont_unroll]]
             for (uint step = 0u; step < 2u; ++step) {
                 uint mask = 1u << step;
-                uvec4 peer_pk = d2p_shuffle_uvec4(rec_pk, mask);
+                uvec4 peer_pk = bf16_two_plane_shuffle_uvec4(rec_pk, mask);
                 if (row_ok && ((q & mask) == 0u)) {
-                    rec = d2p_dirty_merge(rec, d2p_unpack_dirty_record_16b(peer_pk));
-                    rec_pk = d2p_pack_dirty_record_16b(rec);
+                    rec = bf16_two_plane_dirty_merge(rec, bf16_two_plane_unpack_dirty_record_16b(peer_pk));
+                    rec_pk = bf16_two_plane_pack_dirty_record_16b(rec);
                 }
             }
 
@@ -391,43 +391,43 @@ void main() {
                 s_wg_nf[k_split] = local_nf;
             }
             if (q == 0u) {
-                s_kred[k_split * FUSED_WG_ROWS + r_wg] = rec_pk;
+                s_k_reduce[k_split * FUSED_WG_ROWS + r_wg] = rec_pk;
             }
             barrier();
 
             // Lanes lid = 0..7 finish K_SPLITS reduce + Voronoi dirty gate;
-            // all subgroups enter D2P_STORE_BF16_OPT_PAIRED uniformly (SG <= 128 safe).
+            // all subgroups enter BF16_TWO_PLANE_STORE_OPT_PAIRED uniformly (SG <= 128 safe).
             uint r_out_slot = row_base + lid;
             uint r_out = 0u;
             bool emit_hot = false;
             bool route_cold = false;
             uint bf16_out = 0u;
 
-            if (lid < FUSED_WG_ROWS && r_out_slot < pc.n_rows_out) {
-                r_out = (pc.use_surv_rows != 0u) ? surv_rows_buf.data[r_out_slot] : r_out_slot;
-                if (r_out < pc.M) {
+            if (lid < FUSED_WG_ROWS && r_out_slot < push_consts.n_rows_out) {
+                r_out = (push_consts.use_surv_rows != 0u) ? surv_rows_buf.data[r_out_slot] : r_out_slot;
+                if (r_out < push_consts.M) {
                     uint wg_nf = 0u;
                     [[dont_unroll]]
                     for (uint ks0 = 0u; ks0 < FUSED_K_SPLITS; ++ks0) {
                         wg_nf |= s_wg_nf[ks0];
                     }
-                    if (pc.K == 0u) {
+                    if (push_consts.K == 0u) {
                         emit_hot = true;
                         bf16_out = 0u;
                     } else if (wg_nf != 0u) {
                         route_cold = true;
                     } else {
-                        D2pDirtyRecord fin_rec = d2p_unpack_dirty_record_16b(s_kred[lid]);
+                        Bf16TwoPlaneDirtyRecord fin_rec = bf16_two_plane_unpack_dirty_record_16b(s_k_reduce[lid]);
                         [[dont_unroll]]
                         for (uint ks = 1u; ks < FUSED_K_SPLITS; ++ks) {
-                            fin_rec = d2p_dirty_merge(fin_rec, d2p_unpack_dirty_record_16b(s_kred[ks * FUSED_WG_ROWS + lid]));
+                            fin_rec = bf16_two_plane_dirty_merge(fin_rec, bf16_two_plane_unpack_dirty_record_16b(s_k_reduce[ks * FUSED_WG_ROWS + lid]));
                         }
                         if (fin_rec.nonfin != 0u) {
                             emit_hot = true;
-                            bf16_out = d2p_sticky_i64_to_bf16_with_nonfin(sticky_acc_i64_zero(), fin_rec.nonfin);
-                        } else if (d2p_voronoi_dirty_gate_core13(fin_rec)) {
+                            bf16_out = bf16_two_plane_sticky_i64_to_bf16_with_nonfin(sticky_acc_i64_zero(), fin_rec.nonfin);
+                        } else if (bf16_two_plane_voronoi_dirty_gate_core13(fin_rec)) {
                             emit_hot = true;
-                            bf16_out = d2p_sticky_i64_to_bf16_rne_core13(fin_rec.st);
+                            bf16_out = bf16_two_plane_sticky_i64_to_bf16_rne_core13(fin_rec.st);
                         } else {
                             route_cold = true;
                         }
@@ -436,9 +436,9 @@ void main() {
             }
 
             // Subgroup-uniform coalesced 32-bit paired store on even M & contiguous; atomic otherwise.
-            D2P_STORE_BF16_OPT_PAIRED(
+            BF16_TWO_PLANE_STORE_OPT_PAIRED(
                 out_bf16_buf.data,
-                tok * pc.M + r_out,
+                tok * push_consts.M + r_out,
                 bf16_out,
                 emit_hot,
                 can_pair_base

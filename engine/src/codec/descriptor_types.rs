@@ -4,11 +4,11 @@
 //!
 //! Re-exports canonical data-type identifiers, C Application Binary Interface (`C-ABI`) descriptor layouts,
 //! disabled data-type bitmasks, and AMD Radeon DNA 4 (`gfx1201`) hardware peak-throughput constants from
-//! `crate::common`, and defines the tier enumerations (`TopsTier`, `TopsTierV3`), compression telemetry
-//! accumulators (`TopsTierStats`, `TopsTierV3Stats`), roofline decision predicates, generic slice traits,
-//! and multi-plane `CODEC_TCAS_V3` payload directory builders and parsers.
+//! `crate::common`, and defines the tier enumerations (`QuantTier`, `QuantTierV3`), compression telemetry
+//! accumulators (`QuantTierStats`, `QuantTierV3Stats`), roofline decision predicates, generic slice traits,
+//! and multi-plane `CODEC_BITLOCK_V3` payload directory builders and parsers.
 //!
-//! Used by: All sibling modules in `crate::codec`, `crate::baost4`, `crate::tops_cascade`, `crate::packaging`,
+//! Used by: All sibling modules in `crate::codec`, `crate::packaging`,
 //! `crate::runtime`, `crate::verification`, and integration tests in `engine/tests/`.
 //! Calls: `crate::common::{binary_io, disable_flags, dtypes, gpu_abi_layout, hardware_specs}`, `bytemuck`, and `serde`.
 
@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use std::mem::size_of;
 
 pub use crate::common::disable_flags::DisabledDtypesMask;
-pub use crate::common::dtypes::{DtypeCode, FloatFormat, FloatSpec, TcasInputFormat};
+pub use crate::common::dtypes::{CascadeInputFormat, DtypeCode, FloatFormat, FloatSpec};
 pub use crate::common::gpu_abi_layout::{
     lookup_swizzled_tile_in_plane, lookup_v3_block_body_in_plane, pack_multi_chunk_v3,
     parse_swizzled_tile_plane_header, parse_v3_payload_directory_slice,
@@ -26,54 +26,51 @@ pub use crate::common::gpu_abi_layout::{
     BasisFlags, EncodingVariant,
     Lsi4DyadicOutlierStrip32, Lsi4GpuExecMeta, Lsi4IntPostScale, Lsi4OutlierTileEntry,
     ResidencyHint, RuntimeIntPrecisionTier, SwizzledTilePlaneHeader, TensorRole, TensorRuntimeDesc,
-    TransformKind, V3PayloadHeader, V3PlaneEntry, CANONICAL_2OF4_LUT, CODEC_TCAS_V3,
-    DESC_FLAG_EV_OD_SINGLEBUF, DESC_FLAG_HAS_BIAS, DESC_FLAG_HAS_INPUT_SCALE,
-    DESC_FLAG_HAS_POST_SCALE_S_DOWN, DESC_FLAG_HAS_QZEROS, DESC_FLAG_HAS_SCALE,
+    TransformKind, V3PayloadHeader, V3PlaneEntry, CANONICAL_2OF4_LUT, CODEC_BITLOCK_V3,
+    DESC_FLAG_EVEN_ODD_SINGLEBUF, DESC_FLAG_HAS_BIAS, DESC_FLAG_HAS_INPUT_SCALE,
+    DESC_FLAG_HAS_POST_SCALE, DESC_FLAG_HAS_QZEROS, DESC_FLAG_HAS_SCALE,
     DESC_FLAG_HAS_SCALE2, DESC_FLAG_HAS_SIGN_MASK, DESC_FLAG_HAS_SIMHASH_FUNNEL,
     DESC_FLAG_HAS_WEIGHT_SCALE_INV, DESC_FLAG_HAS_W_SUM, DESC_FLAG_IS_MULTI_CHUNK_PLANES,
     DESC_FLAG_IS_PASSTHROUGH, DESC_FLAG_STRICT, DESC_FLAG_TIED_EMBED_LM_HEAD,
-    DESC_FLAG_USE_24_XLO, ENC_ASYM_AFFINE_INT4, ENC_BALANCED_DUAL_S4, ENC_BAOST4_CLZ_KB1,
-    ENC_BF16_CAST, ENC_BLOCK_CSR_PATCH, ENC_BLOCK_SCALES, ENC_BLOCK_TAGS, ENC_COMPACT_DELTA_INT8,
-    ENC_DIRECT_NVFP4, ENC_E2M1_PAIR_SPLIT, ENC_F16_CAST, ENC_F32_CAST, ENC_FINE_SLICE_2OF4,
-    ENC_FP8_CAST, ENC_FP8_POS_COMPACT_5B, ENC_FP8_POS_COMPACT_6B, ENC_GPU_EXEC_META,
-    ENC_H64_SLICE1_INT4, ENC_INT8_SCALED, ENC_MIXED_S4_U4, ENC_MULTI_SLICE_INT4, ENC_NF4_LUT_Q16,
+    DESC_FLAG_USE_24BIT_ACT_LOW, ENC_ASYM_AFFINE_INT4, ENC_BALANCED_DUAL_S4,
+    ENC_BF16_CAST, ENC_BIT_ALIGNED_OCTAVE_2OF4_CLZ, ENC_BLOCK_CSR_PATCH, ENC_BLOCK_SCALES,
+    ENC_BLOCK_TAGS, ENC_COMPACT_DELTA_INT8, ENC_DIRECT_NVFP4, ENC_E2M1_PAIR_SPLIT, ENC_F16_CAST,
+    ENC_F32_CAST, ENC_FINE_SLICE_2OF4, ENC_FP8_CAST, ENC_FP8_POS_COMPACT_5B,
+    ENC_FP8_POS_COMPACT_6B, ENC_GPU_EXEC_META, ENC_H64_SLICE1_INT4, ENC_INT8_SCALED,
+    ENC_LEGACY_CASCADE_V2_COMPAT, ENC_MIXED_S4_U4, ENC_MULTI_SLICE_INT4, ENC_NF4_LUT_Q16,
     ENC_PACKED_INT4, ENC_PASSTHROUGH, ENC_RAW_LINEAR, ENC_ROW_ENVELOPE, ENC_SIGN_MASK,
     ENC_SIMHASH_20B, ENC_SPARSE_2OF4, ENC_SPLIT3_BF16, ENC_STATIC_W_SUM, ENC_SWIZZLED_INT8,
-    ENC_TCAS_V2_COMPAT, ENC_UNSIGNED_MID_RISER, LSI4_DESC_MAGIC_V3,
-    LSI4_DYADIC_OUTLIER_STRIP_BYTES, LSI4_DYADIC_OUTLIER_STRIP_LANES,
-    LSI4_EXEC_META_FLAG_HAS_BLK_DIR_A, LSI4_EXEC_META_FLAG_HAS_BLK_DIR_B,
-    LSI4_EXEC_META_FLAG_HAS_CANON_COMP, LSI4_EXEC_META_FLAG_HAS_DYADIC_STRIPS,
-    LSI4_EXEC_META_FLAG_HAS_EMAX_EXP8, LSI4_EXEC_META_FLAG_HAS_FLAT_OUTLIERS,
-    LSI4_EXEC_META_FLAG_HAS_MC_BUCKETS,
+    ENC_UNSIGNED_MID_RISER, LSI4_DESC_MAGIC_V3, LSI4_DYADIC_OUTLIER_STRIP_BYTES,
+    LSI4_DYADIC_OUTLIER_STRIP_LANES, LSI4_EXEC_META_FLAG_HAS_BLK_DIR_A,
+    LSI4_EXEC_META_FLAG_HAS_BLK_DIR_B, LSI4_EXEC_META_FLAG_HAS_CANON_COMP,
+    LSI4_EXEC_META_FLAG_HAS_DYADIC_STRIPS, LSI4_EXEC_META_FLAG_HAS_EMAX_EXP8,
+    LSI4_EXEC_META_FLAG_HAS_FLAT_OUTLIERS, LSI4_EXEC_META_FLAG_HAS_MC_BUCKETS,
     LSI4_EXEC_META_FLAG_HAS_ROW_ERR_NEXTUP, LSI4_EXEC_META_FLAG_HAS_ROW_POST_SCALE,
     LSI4_EXEC_META_FLAG_HAS_SIGN_MASK, LSI4_EXEC_META_FLAG_HAS_TILE_DIR,
     LSI4_EXEC_META_FLAG_ZERO_F64_GPU_CSR, LSI4_EXEC_META_MC_ALL_SWIZZLED,
-    LSI4_EXEC_META_MC_ANY_T0_TILE, LSI4_EXEC_META_MC_NEEDS_H64, LSI4_EXEC_META_MC_NEEDS_NAT,
+    LSI4_EXEC_META_MC_ANY_ZERO_TILE, LSI4_EXEC_META_MC_NEEDS_H64, LSI4_EXEC_META_MC_NEEDS_NAT,
     LSI4_EXEC_META_MC_NEEDS_X_H64_F32, LSI4_EXEC_META_MC_ROW_ERR_NONZERO,
-    LSI4_GPU_EXEC_META_ALIGN_BYTES, LSI4_GPU_EXEC_META_HEADER_BYTES, LSI4_GPU_EXEC_META_MAGIC,
-    LSI4_GPU_EXEC_META_VERSION, LSI4_MULTI_CHUNK_MAGIC, LSI4_POST_SCALE_FLAG_NEGATIVE,
-    LSI4_POST_SCALE_FLAG_POW2, LSI4_POST_SCALE_FLAG_ZERO, LSI4_SUBFMT7_SPLIT3_PB_MAGIC,
-    PLANE_FLAG_CSR_PATCH, PLANE_FLAG_H64,
-    PLANE_FLAG_INDEXED_BLOCKS, PLANE_FLAG_NATIVE_REMAINDER, PLANE_FLAG_PLANE_B,
-    PLANE_FLAG_SIDEBAND, PLANE_FLAG_SWIZZLED_EV_OD, PLANE_ID_GPU_EXEC_META, PLANE_TIER_BIAS,
-    PLANE_TIER_BLOCK_TAGS, PLANE_TIER_G_IDX, PLANE_TIER_RESIDUAL_B, PLANE_TIER_ROW_ENVELOPE,
-    PLANE_TIER_SCALE, PLANE_TIER_SIGN_MASK, PLANE_TIER_SIMHASH, PLANE_TIER_W_SUM,
-    PLANE_TIER_ZERO_POINT, TILE_SCALE_BF16_16, TILE_SCALE_BF16_PAIR_16, TILE_SCALE_EXP8_16,
-    TILE_SCALE_F32_16, TILE_SCALE_F32_AFFINE_16, TILE_SCALE_NONE, TILE_SUBFMT_T1_SWMMAC_IU4_2OF4,
-    TILE_SUBFMT_T2_ASYM_AFFINE_IU4, TILE_SUBFMT_T2_NVFP4_WMMA_IU8, TILE_SUBFMT_T2_SWMMAC_EVOD_DENSE,
-    TILE_SUBFMT_T2_WMMA_IU4_DENSE, TILE_SUBFMT_T3_SPARSE_FINE_IU4, TILE_SUBFMT_T4_DUAL_S4U4_SWMMAC,
-    TILE_SUBFMT_T4_SWMMAC_IU8_2OF4, TILE_SUBFMT_T4_WMMA_IU8_DENSE,
-    TILE_SUBFMT_T5_DIRECT_8OCT_IU8_IU4_SP4, TILE_SUBFMT_T5_DUAL_16B_IU8,
-    TILE_SUBFMT_T5_DYADIC_EXPDELTA_IU8, TILE_SUBFMT_T5_HYBRID_12B_IU8_DN4,
-    TILE_SUBFMT_T5_HYBRID_12B_IU8_SP4, TILE_SUBFMT_T5_HYBRID_16B_IU8_SP8,
-    TILE_SUBFMT_BF16_SPLIT15_6P6, TILE_SUBFMT_BF16_SPLIT8_6P5, TILE_SUBFMT_BF16_TAPERED10,
-    TILE_SUBFMT_BF16_TAPERED9, TILE_SUBFMT_BF16_SH2_SPLIT,
-    TILE_SUBFMT_BF16_D2P_PM4,
-    TILE_SUBFMT_PRELIM1_BF16_11B,
-    TILE_SUBFMT_PRELIM1_FP16_14B,
-    TILE_SUBFMT_PRELIM1_FP32_27B, TILE_SUBFMT_PRELIM1_FP8_7B, TILE_SUBFMT_T5_MEMSAVER_SM8_SH4,
-    TILE_SUBFMT_T6_SPLIT3_24B_IU8,
-    TILE_SUBFMT_T6_SPLIT4_28B_IU8_IU4, TILE_SUBFMT_T6_SPLIT4_32B_IU8, V3_TILE_PLANE_MAGIC,
+    LSI4_FUNNEL_PLANE_B_RESIDUAL_MAGIC, LSI4_GPU_EXEC_META_ALIGN_BYTES,
+    LSI4_GPU_EXEC_META_HEADER_BYTES, LSI4_GPU_EXEC_META_MAGIC, LSI4_GPU_EXEC_META_VERSION,
+    LSI4_MULTI_CHUNK_MAGIC, LSI4_POST_SCALE_FLAG_NEGATIVE, LSI4_POST_SCALE_FLAG_POW2,
+    LSI4_POST_SCALE_FLAG_ZERO, PLANE_FLAG_CSR_PATCH, PLANE_FLAG_H64, PLANE_FLAG_INDEXED_BLOCKS,
+    PLANE_FLAG_NATIVE_REMAINDER, PLANE_FLAG_PLANE_B, PLANE_FLAG_SIDEBAND,
+    PLANE_FLAG_SWIZZLED_EVEN_ODD, PLANE_ID_GPU_EXEC_META, PLANE_TIER_BIAS, PLANE_TIER_BLOCK_TAGS,
+    PLANE_TIER_G_IDX, PLANE_TIER_RESIDUAL_B, PLANE_TIER_ROW_ENVELOPE, PLANE_TIER_SCALE,
+    PLANE_TIER_SIGN_MASK, PLANE_TIER_SIMHASH, PLANE_TIER_W_SUM, PLANE_TIER_ZERO_POINT,
+    TILE_SCALE_BF16_16, TILE_SCALE_BF16_PAIR_16, TILE_SCALE_EXP8_16, TILE_SCALE_F32_16,
+    TILE_SCALE_F32_AFFINE_16, TILE_SCALE_NONE, TILE_SUBFMT_ASYM_AFFINE_INT4,
+    TILE_SUBFMT_BF16_8OCT_11BIT, TILE_SUBFMT_BF16_SHIFTED_2BIT_OCTAVE_SPLIT,
+    TILE_SUBFMT_BF16_SIGN_MANT8_SHIFT4, TILE_SUBFMT_BF16_SPLIT15_6P6, TILE_SUBFMT_BF16_SPLIT8_6P5,
+    TILE_SUBFMT_BF16_TAPERED10, TILE_SUBFMT_BF16_TAPERED9, TILE_SUBFMT_BF16_TWO_PLANE_4BIT,
+    TILE_SUBFMT_DENSE_INT4_WMMA, TILE_SUBFMT_DENSE_INT8,
+    TILE_SUBFMT_DIRECT_8OCT_INT8_INT4_SPARSE4, TILE_SUBFMT_DUAL_16B_INT8,
+    TILE_SUBFMT_DUAL_S4U4_INT8, TILE_SUBFMT_DYADIC_EXPDELTA_INT8, TILE_SUBFMT_FP16_8OCT_14BIT,
+    TILE_SUBFMT_FP32_8OCT_27BIT, TILE_SUBFMT_FP8_8OCT_7BIT, TILE_SUBFMT_HYBRID_12B_INT8_DENSE4,
+    TILE_SUBFMT_HYBRID_12B_INT8_SPARSE4, TILE_SUBFMT_HYBRID_16B_INT8_SPARSE8,
+    TILE_SUBFMT_NVFP4_E2M1_INT8, TILE_SUBFMT_SPARSE_FINE_INT4, TILE_SUBFMT_SPARSE_INT4_2OF4,
+    TILE_SUBFMT_SPARSE_INT8_2OF4, TILE_SUBFMT_SPLIT3_24B_INT8, TILE_SUBFMT_SPLIT4_28B_INT8_INT4,
+    TILE_SUBFMT_SPLIT4_32B_INT8, TILE_SUBFMT_SWMMAC_INT4_EVEN_ODD_DENSE, V3_TILE_PLANE_MAGIC,
 };
 pub use crate::common::hardware_specs::{
     rdna4_legacy_tier_peak_tops, rdna4_v3_tier_peak_tops, RDNA4_DRAM_BW_EFF_GBPS,
@@ -114,12 +111,12 @@ pub struct EncodedChunk {
 /// `Sparse2of4Int4` -> `DenseInt4` -> `Int8OrFp8` -> `CascadeBf16` -> `CascadeFp32` -> `CascadeFp64`)
 /// to verbatim `Passthrough`, guaranteeing every block selects the fastest lossless representation.
 ///
-/// Used by: `TopsTierStats`, `TcasEncodedChunk`, `TcasTagReader`, `TopsTierV3::to_legacy_tops_tier`,
+/// Used by: `QuantTierStats`, `CascadeEncodedChunk`, `CascadeTagReader`, `QuantTierV3::to_legacy_quant_tier`,
 /// `crate::packaging`, `crate::runtime`, and parity tests.
 /// Calls: `rdna4_legacy_tier_peak_tops`.
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
-pub enum TopsTier {
+pub enum QuantTier {
     /// All-zero 16-element block (`0` arithmetic operations, `0` payload bytes).
     Zero = 0,
     /// Structured 2-of-4 sparse signed 4-bit integer block (`1,531.0 TOPS` on AMD RDNA 4).
@@ -138,22 +135,22 @@ pub enum TopsTier {
     Passthrough = 7,
 }
 
-impl TopsTier {
-    /// Convert a 3-bit raw discriminant (`0..=7`) into a typed `TopsTier`.
+impl QuantTier {
+    /// Convert a 3-bit raw discriminant (`0..=7`) into a typed `QuantTier`.
     ///
-    /// Used by: `TcasTagReader::tier_at`, `parse_tcas_tags`, and `TopsTierStats::compute_effective_uniform_tier`.
+    /// Used by: `CascadeTagReader::tier_at`, `parse_cascade_tags`, and `QuantTierStats::compute_effective_uniform_tier`.
     /// Calls: None (exact discriminant match).
     #[inline]
     pub const fn from_u8(v: u8) -> Option<Self> {
         match v {
-            0 => Some(TopsTier::Zero),
-            1 => Some(TopsTier::Sparse2of4Int4),
-            2 => Some(TopsTier::DenseInt4),
-            3 => Some(TopsTier::Int8OrFp8),
-            4 => Some(TopsTier::CascadeBf16),
-            5 => Some(TopsTier::CascadeFp32),
-            6 => Some(TopsTier::CascadeFp64),
-            7 => Some(TopsTier::Passthrough),
+            0 => Some(QuantTier::Zero),
+            1 => Some(QuantTier::Sparse2of4Int4),
+            2 => Some(QuantTier::DenseInt4),
+            3 => Some(QuantTier::Int8OrFp8),
+            4 => Some(QuantTier::CascadeBf16),
+            5 => Some(QuantTier::CascadeFp32),
+            6 => Some(QuantTier::CascadeFp64),
+            7 => Some(QuantTier::Passthrough),
             _ => None,
         }
     }
@@ -165,20 +162,20 @@ impl TopsTier {
     #[inline]
     pub const fn name(self) -> &'static str {
         match self {
-            TopsTier::Zero => "ZERO (0-Op)",
-            TopsTier::Sparse2of4Int4 => "2:4 Sparse-INT4",
-            TopsTier::DenseInt4 => "Dense-INT4",
-            TopsTier::Int8OrFp8 => "INT8/FP8",
-            TopsTier::CascadeBf16 => "Cascade-BF16",
-            TopsTier::CascadeFp32 => "Cascade-FP32",
-            TopsTier::CascadeFp64 => "Cascade-FP64",
-            TopsTier::Passthrough => "Passthrough",
+            QuantTier::Zero => "ZERO (0-Op)",
+            QuantTier::Sparse2of4Int4 => "2:4 Sparse-INT4",
+            QuantTier::DenseInt4 => "Dense-INT4",
+            QuantTier::Int8OrFp8 => "INT8/FP8",
+            QuantTier::CascadeBf16 => "Cascade-BF16",
+            QuantTier::CascadeFp32 => "Cascade-FP32",
+            QuantTier::CascadeFp64 => "Cascade-FP64",
+            QuantTier::Passthrough => "Passthrough",
         }
     }
 
     /// Return the official AMD RDNA 4 (`gfx1201`) peak throughput in tera-operations per second (`TOPS`) for this tier.
     ///
-    /// Used by: Benchmark summaries and `engine/tests/tcas_v3_codec_parity.rs`.
+    /// Used by: Benchmark summaries and parity tests.
     /// Calls: `crate::common::hardware_specs::rdna4_legacy_tier_peak_tops`.
     #[inline]
     pub const fn rdna4_peak_tops(self) -> f64 {
@@ -191,23 +188,23 @@ impl TopsTier {
 /// Used by: Container quantization telemetry and parity tests.
 /// Calls: `Into::into`.
 #[inline]
-pub fn uniform_base_tier(fmt: impl Into<TcasInputFormat>) -> TopsTier {
+pub fn uniform_base_tier(fmt: impl Into<CascadeInputFormat>) -> QuantTier {
     match fmt.into() {
-        TcasInputFormat::Nvfp4 => TopsTier::DenseInt4,
-        TcasInputFormat::Float(FloatFormat::F8E4M3 | FloatFormat::F8E5M2) => TopsTier::Int8OrFp8,
-        TcasInputFormat::Float(FloatFormat::BF16 | FloatFormat::F16) => TopsTier::CascadeBf16,
-        TcasInputFormat::Float(FloatFormat::F32) => TopsTier::CascadeFp32,
-        TcasInputFormat::Float(FloatFormat::F64) => TopsTier::CascadeFp64,
+        CascadeInputFormat::Nvfp4 => QuantTier::DenseInt4,
+        CascadeInputFormat::Float(FloatFormat::F8E4M3 | FloatFormat::F8E5M2) => QuantTier::Int8OrFp8,
+        CascadeInputFormat::Float(FloatFormat::BF16 | FloatFormat::F16) => QuantTier::CascadeBf16,
+        CascadeInputFormat::Float(FloatFormat::F32) => QuantTier::CascadeFp32,
+        CascadeInputFormat::Float(FloatFormat::F64) => QuantTier::CascadeFp64,
     }
 }
 
-/// Aggregate block, element, and byte statistics across all 8 legacy `TopsTier` levels (`0..=7`).
+/// Aggregate block, element, and byte statistics across all 8 legacy `QuantTier` levels (`0..=7`).
 ///
-/// Used by: `TcasEncodedChunk`, `TcasV3Encoded`, `TopsTierV3Stats::to_legacy_stats`, and `.lsi4` / `.safetensors`
+/// Used by: `CascadeEncodedChunk`, `BitLockV3Encoded`, `QuantTierV3Stats::to_legacy_stats`, and `.lsi4` / `.safetensors`
 /// inspection reports in `crate::packaging`.
-/// Calls: `TopsTier::from_u8`.
+/// Calls: `QuantTier::from_u8`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TopsTierStats {
+pub struct QuantTierStats {
     /// Total blocks observed across all tiers.
     pub total_blocks: u64,
     /// Total logical scalar elements observed across all tiers.
@@ -216,20 +213,20 @@ pub struct TopsTierStats {
     pub native_bytes: u64,
     /// Compressed serialized payload byte count.
     pub stored_bytes: u64,
-    /// Per-tier block counts indexed by `TopsTier as usize`.
+    /// Per-tier block counts indexed by `QuantTier as usize`.
     pub tier_blocks: [u64; 8],
-    /// Per-tier logical element counts indexed by `TopsTier as usize`.
+    /// Per-tier logical element counts indexed by `QuantTier as usize`.
     pub tier_elements: [u64; 8],
-    /// Per-tier stored byte counts indexed by `TopsTier as usize`.
+    /// Per-tier stored byte counts indexed by `QuantTier as usize`.
     pub tier_bytes: [u64; 8],
     /// Highest tier observed across all recorded blocks.
-    pub uniform_base_tier: TopsTier,
+    pub uniform_base_tier: QuantTier,
 }
 
-impl Default for TopsTierStats {
-    /// Initialize an empty `TopsTierStats` starting at `TopsTier::Zero`.
+impl Default for QuantTierStats {
+    /// Initialize an empty `QuantTierStats` starting at `QuantTier::Zero`.
     ///
-    /// Used by: `TopsTierStats::new`, `TopsTierV3Stats::to_legacy_stats`, and streaming accumulators.
+    /// Used by: `QuantTierStats::new`, `QuantTierV3Stats::to_legacy_stats`, and streaming accumulators.
     /// Calls: None.
     fn default() -> Self {
         Self {
@@ -240,17 +237,17 @@ impl Default for TopsTierStats {
             tier_blocks: [0; 8],
             tier_elements: [0; 8],
             tier_bytes: [0; 8],
-            uniform_base_tier: TopsTier::Zero,
+            uniform_base_tier: QuantTier::Zero,
         }
     }
 }
 
-impl TopsTierStats {
-    /// Initialize an empty `TopsTierStats` seeded with a baseline `uniform_base_tier`.
+impl QuantTierStats {
+    /// Initialize an empty `QuantTierStats` seeded with a baseline `uniform_base_tier`.
     ///
     /// Used by: `crate::codec::cascade_selector` and `crate::packaging`.
-    /// Calls: `TopsTierStats::default`.
-    pub fn new(uniform_base_tier: TopsTier) -> Self {
+    /// Calls: `QuantTierStats::default`.
+    pub fn new(uniform_base_tier: QuantTier) -> Self {
         Self {
             uniform_base_tier,
             ..Default::default()
@@ -259,10 +256,10 @@ impl TopsTierStats {
 
     /// Record one encoded block in `tier` covering `valid_elems` elements and `stored_block_bytes` bytes.
     ///
-    /// Used by: `encode_tcas_chunk` and `.lsi4` container inspectors.
+    /// Used by: `encode_cascade_v2_chunk` and `.lsi4` container inspectors.
     /// Calls: None (integer accumulation).
     #[inline]
-    pub fn record_block(&mut self, tier: TopsTier, valid_elems: u64, stored_block_bytes: u64) {
+    pub fn record_block(&mut self, tier: QuantTier, valid_elems: u64, stored_block_bytes: u64) {
         let idx = tier as usize;
         self.total_blocks += 1;
         self.total_elements += valid_elems;
@@ -278,7 +275,7 @@ impl TopsTierStats {
     ///
     /// Used by: Streaming `.lsi4` and multi-shard checkpoint packagers.
     /// Calls: None (integer accumulation).
-    pub fn merge(&mut self, other: &TopsTierStats) {
+    pub fn merge(&mut self, other: &QuantTierStats) {
         self.total_blocks += other.total_blocks;
         self.total_elements += other.total_elements;
         self.native_bytes += other.native_bytes;
@@ -298,7 +295,7 @@ impl TopsTierStats {
     /// Used by: Diagnostic reports and unit tests.
     /// Calls: None.
     #[inline]
-    pub fn tier_block_pct(&self, tier: TopsTier) -> f64 {
+    pub fn tier_block_pct(&self, tier: QuantTier) -> f64 {
         if self.total_blocks == 0 {
             0.0
         } else {
@@ -311,7 +308,7 @@ impl TopsTierStats {
     /// Used by: `tier_pct` and diagnostic reports.
     /// Calls: None.
     #[inline]
-    pub fn tier_elem_pct(&self, tier: TopsTier) -> f64 {
+    pub fn tier_elem_pct(&self, tier: QuantTier) -> f64 {
         if self.total_elements == 0 {
             0.0
         } else {
@@ -322,70 +319,70 @@ impl TopsTierStats {
     /// Alias for `tier_elem_pct` returning element share percentage (`0.0..=100.0`).
     ///
     /// Used by: Integration tests and inspection reports.
-    /// Calls: `TopsTierStats::tier_elem_pct`.
+    /// Calls: `QuantTierStats::tier_elem_pct`.
     #[inline]
-    pub fn tier_pct(&self, tier: TopsTier) -> f64 {
+    pub fn tier_pct(&self, tier: QuantTier) -> f64 {
         self.tier_elem_pct(tier)
     }
 
-    /// Recompute the lowest uniform tier covering every non-empty recorded block (`TopsTier::Zero` when empty).
+    /// Recompute the lowest uniform tier covering every non-empty recorded block (`QuantTier::Zero` when empty).
     ///
-    /// Used by: `encode_tcas_chunk`, `TopsTierV3Stats::to_legacy_stats`, and `crate::packaging`.
-    /// Calls: `TopsTier::from_u8`.
-    pub fn compute_effective_uniform_tier(&self) -> TopsTier {
+    /// Used by: `encode_cascade_v2_chunk`, `QuantTierV3Stats::to_legacy_stats`, and `crate::packaging`.
+    /// Calls: `QuantTier::from_u8`.
+    pub fn compute_effective_uniform_tier(&self) -> QuantTier {
         for idx in (0..8).rev() {
             if self.tier_blocks[idx] > 0 {
-                return TopsTier::from_u8(idx as u8).unwrap_or(TopsTier::Passthrough);
+                return QuantTier::from_u8(idx as u8).unwrap_or(QuantTier::Passthrough);
             }
         }
-        TopsTier::Zero
+        QuantTier::Zero
     }
 }
 
-/// Encoded chunk result produced by `encode_tcas_chunk` (`CODEC_TCAS` version 0.2).
+/// Encoded chunk result produced by `encode_cascade_v2_chunk` (`CODEC_CASCADE_V2` version 0.2).
 ///
-/// Used by: `crate::codec::cascade_selector::encode_tcas_chunk`, `crate::codec::exact_funnel_planes::pack_tcas_funnel_matrix`,
+/// Used by: `crate::codec::cascade_selector::encode_cascade_v2_chunk`, `crate::codec::exact_funnel_planes::pack_exact_funnel_matrix`,
 /// `crate::packaging`, and `engine/tests/exhaustive_parity.rs`.
 /// Calls: None (plain data container).
 #[derive(Debug, Clone)]
-pub struct TcasEncodedChunk {
+pub struct CascadeEncodedChunk {
     /// Input floating-point or `NVFP4` format encoded in `payload`.
-    pub fmt: TcasInputFormat,
+    pub fmt: CascadeInputFormat,
     /// Logical element count for `Float(fmt)` or packed byte count for `Nvfp4`.
     pub num_elems: usize,
     /// Whether negative zero (`-0.0`) was preserved bit-for-bit (`true`) or canonicalized to `+0.0` (`false`).
     pub bitwise_strict: bool,
     /// Highest tier present in `payload`.
-    pub uniform_base_tier: TopsTier,
-    /// `true` when every block in `payload` shares one identical `TopsTier`.
+    pub uniform_base_tier: QuantTier,
+    /// `true` when every block in `payload` shares one identical `QuantTier`.
     pub is_uniform: bool,
-    /// Serialized `CODEC_TCAS` byte stream (`flags` + compact tag directory + concatenated block bodies).
+    /// Serialized `CODEC_CASCADE_V2` byte stream (`flags` + compact tag directory + concatenated block bodies).
     pub payload: Vec<u8>,
     /// Optional verbatim `UE4M3` micro-scale bytes for `Nvfp4` chunks.
     pub scales_payload: Vec<u8>,
     /// Per-tier block/element/byte telemetry for this chunk.
-    pub tier_stats: TopsTierStats,
+    pub tier_stats: QuantTierStats,
     /// `true` when `payload.len() >= raw_bytes.len()`, signaling callers to store verbatim passthrough bytes instead.
     pub passthrough_preferred: bool,
 }
 
-/// Borrowed block-tier tag reader for `CODEC_TCAS` payloads (`0x10` uniform 1-byte header,
+/// Borrowed block-tier tag reader for `CODEC_CASCADE_V2` payloads (`0x10` uniform 1-byte header,
 /// `0x40` two-tier 1-bit bitmap, or general 3-bit packed stream).
 ///
-/// Mathematical exactness: Decodes the exact `TopsTier` assigned to block `blk` (`0..num_blocks`)
+/// Mathematical exactness: Decodes the exact `QuantTier` assigned to block `blk` (`0..num_blocks`)
 /// in `O(1)` bit shifts without allocating a heap tag vector.
 ///
-/// Used by: `parse_tcas_tags`, `crate::codec::cascade_selector::decode_tcas_chunk`, `crate::packaging`, and `crate::runtime`.
-/// Calls: `TopsTier::from_u8`.
-pub enum TcasTagReader<'a> {
+/// Used by: `parse_cascade_tags`, `crate::codec::cascade_selector::decode_cascade_v2_chunk`, `crate::packaging`, and `crate::runtime`.
+/// Calls: `QuantTier::from_u8`.
+pub enum CascadeTagReader<'a> {
     /// Every block in the chunk uses the single constant tier `.0`.
-    Uniform(TopsTier),
+    Uniform(QuantTier),
     /// Every block uses either `t0` (`bit == 0`) or `t1` (`bit == 1`) from 1-bit packed `tags`.
     TwoTier {
         /// Primary tier selected when bitmap bit `blk` is `0`.
-        t0: TopsTier,
+        t0: QuantTier,
         /// Secondary tier selected when bitmap bit `blk` is `1`.
-        t1: TopsTier,
+        t1: QuantTier,
         /// Little-endian 1-bit-per-block bitmap (`ceil(num_blocks / 8)` bytes).
         tags: &'a [u8],
     },
@@ -393,24 +390,24 @@ pub enum TcasTagReader<'a> {
     ThreeBit(&'a [u8]),
 }
 
-impl<'a> TcasTagReader<'a> {
-    /// Read the `TopsTier` of block `blk` (`0 <= blk < num_blocks`).
+impl<'a> CascadeTagReader<'a> {
+    /// Read the `QuantTier` of block `blk` (`0 <= blk < num_blocks`).
     ///
     /// Mathematical exactness: For `ThreeBit`, bit offset `3 * blk` spans two adjacent bytes iff
     /// `(3 * blk) % 8 > 5` (`bit_off` in `{6, 7}`), in which case `(tags[byte_idx + 1] << (8 - bit_off)) & 7`
     /// supplies the upper `1` or `2` tag bits losslessly.
     ///
-    /// Used by: `decode_tcas_chunk`, `crate::packaging`, and `crate::runtime`.
-    /// Calls: `TopsTier::from_u8`.
+    /// Used by: `decode_cascade_v2_chunk`, `crate::packaging`, and `crate::runtime`.
+    /// Calls: `QuantTier::from_u8`.
     #[inline]
-    pub fn tier_at(&self, blk: usize) -> Result<TopsTier, String> {
+    pub fn tier_at(&self, blk: usize) -> Result<QuantTier, String> {
         match self {
-            TcasTagReader::Uniform(t) => Ok(*t),
-            TcasTagReader::TwoTier { t0, t1, tags } => {
+            CascadeTagReader::Uniform(t) => Ok(*t),
+            CascadeTagReader::TwoTier { t0, t1, tags } => {
                 let bit = (tags[blk >> 3] >> (blk & 7)) & 1;
                 Ok(if bit != 0 { *t1 } else { *t0 })
             }
-            TcasTagReader::ThreeBit(tags) => {
+            CascadeTagReader::ThreeBit(tags) => {
                 let bit_pos = blk * 3;
                 let byte_idx = bit_pos / 8;
                 let bit_off = bit_pos % 8;
@@ -418,39 +415,39 @@ impl<'a> TcasTagReader<'a> {
                 if bit_off > 5 && byte_idx + 1 < tags.len() {
                     val |= (tags[byte_idx + 1] << (8 - bit_off)) & 7;
                 }
-                TopsTier::from_u8(val).ok_or_else(|| "invalid TCAS tier".to_string())
+                QuantTier::from_u8(val).ok_or_else(|| "invalid cascade v2 tier".to_string())
             }
         }
     }
 }
 
-/// Parse the block-tier tag header following the leading `flags` byte of a `CODEC_TCAS` payload,
+/// Parse the block-tier tag header following the leading `flags` byte of a `CODEC_CASCADE_V2` payload,
 /// returning `(tag_reader, remaining_block_bodies_slice)`.
 ///
-/// Used by: `crate::codec::cascade_selector::decode_tcas_chunk`, `crate::packaging`, and `crate::runtime`.
-/// Calls: `TopsTier::from_u8`.
-pub fn parse_tcas_tags<'a>(
+/// Used by: `crate::codec::cascade_selector::decode_cascade_v2_chunk`, `crate::packaging`, and `crate::runtime`.
+/// Calls: `QuantTier::from_u8`.
+pub fn parse_cascade_tags<'a>(
     flags: u8,
     num_blocks: usize,
     body: &'a [u8],
-) -> Result<(TcasTagReader<'a>, &'a [u8]), String> {
+) -> Result<(CascadeTagReader<'a>, &'a [u8]), String> {
     let is_uniform = (flags & 0x10) != 0;
     let is_two_tier = (flags & 0x40) != 0;
     if is_uniform {
         if body.is_empty() {
-            return Err("truncated TCAS uniform header".to_string());
+            return Err("truncated cascade uniform header".to_string());
         }
-        let ut = TopsTier::from_u8(body[0]).ok_or_else(|| "invalid TCAS tier".to_string())?;
-        Ok((TcasTagReader::Uniform(ut), &body[1..]))
+        let ut = QuantTier::from_u8(body[0]).ok_or_else(|| "invalid cascade tier".to_string())?;
+        Ok((CascadeTagReader::Uniform(ut), &body[1..]))
     } else if is_two_tier {
         let tag_bytes = num_blocks.div_ceil(8);
         if body.len() < 2 + tag_bytes {
-            return Err("truncated TCAS two-tier header".to_string());
+            return Err("truncated cascade two-tier header".to_string());
         }
-        let t0 = TopsTier::from_u8(body[0]).ok_or_else(|| "invalid TCAS tier0".to_string())?;
-        let t1 = TopsTier::from_u8(body[1]).ok_or_else(|| "invalid TCAS tier1".to_string())?;
+        let t0 = QuantTier::from_u8(body[0]).ok_or_else(|| "invalid cascade tier0".to_string())?;
+        let t1 = QuantTier::from_u8(body[1]).ok_or_else(|| "invalid cascade tier1".to_string())?;
         Ok((
-            TcasTagReader::TwoTier {
+            CascadeTagReader::TwoTier {
                 t0,
                 t1,
                 tags: &body[2..2 + tag_bytes],
@@ -460,26 +457,26 @@ pub fn parse_tcas_tags<'a>(
     } else {
         let tag_bytes = (num_blocks * 3).div_ceil(8);
         if body.len() < tag_bytes {
-            return Err("truncated TCAS tag stream".to_string());
+            return Err("truncated cascade tag stream".to_string());
         }
-        Ok((TcasTagReader::ThreeBit(&body[..tag_bytes]), &body[tag_bytes..]))
+        Ok((CascadeTagReader::ThreeBit(&body[..tag_bytes]), &body[tag_bytes..]))
     }
 }
 
-/// Serialize `flags_base`, `block_tiers`, and concatenated `block_bodies` into the compact `CODEC_TCAS`
+/// Serialize `flags_base`, `block_tiers`, and concatenated `block_bodies` into the compact `CODEC_CASCADE_V2`
 /// wire representation, choosing automatically between 1-byte uniform (`0x10`), 1-bit two-tier (`0x40`),
-/// and 3-bit general tag encodings (`parse_tcas_tags` inverse).
+/// and 3-bit general tag encodings (`parse_cascade_tags` inverse).
 ///
-/// Used by: `crate::codec::cascade_selector::encode_tcas_chunk`.
+/// Used by: `crate::codec::cascade_selector::encode_cascade_v2_chunk`.
 /// Calls: None (exact bit packing).
-pub(crate) fn pack_tcas_payload_with_tags(
+pub(crate) fn pack_cascade_payload_with_tags(
     flags_base: u8,
-    block_tiers: &[TopsTier],
+    block_tiers: &[QuantTier],
     block_bodies: &[u8],
 ) -> (Vec<u8>, bool) {
-    let first_tier = block_tiers.first().copied().unwrap_or(TopsTier::Zero);
+    let first_tier = block_tiers.first().copied().unwrap_or(QuantTier::Zero);
     let is_uniform = !block_tiers.is_empty() && block_tiers.iter().all(|&t| t == first_tier);
-    let mut second_tier: Option<TopsTier> = None;
+    let mut second_tier: Option<QuantTier> = None;
     let mut two_tier_ok = !is_uniform && !block_tiers.is_empty();
     if two_tier_ok {
         for &t in block_tiers {
@@ -544,17 +541,17 @@ pub(crate) fn pack_tcas_payload_with_tags(
     (payload, is_uniform)
 }
 
-/// Eight-tier throughput-leaning cascade classification (`T0..T7`) for `CODEC_TCAS_V3`.
+/// Eight-tier throughput-leaning cascade classification (`T0..T7`) for `CODEC_BITLOCK_V3`.
 ///
 /// Orders Matrix-Core and vector execution tiers monotonically from `T0Zero` (`0` ops) and
 /// `T1Sparse2of4` (`1,531.0 TOPS`) down to `T7Fp64OrPassthrough` (`3.0 TFLOPS`).
 ///
-/// Used by: `TopsTierV3Stats`, `roofline_tier_beats_native`, `crate::codec::{swizzled_matrix_tiles,
+/// Used by: `QuantTierV3Stats`, `roofline_tier_beats_native`, `crate::codec::{swizzled_matrix_tiles,
 /// exact_funnel_planes, cascade_selector}`, `crate::packaging`, and parity tests.
-/// Calls: `rdna4_v3_tier_peak_tops`, `TopsTier`.
+/// Calls: `rdna4_v3_tier_peak_tops`, `QuantTier`.
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
-pub enum TopsTierV3 {
+pub enum QuantTierV3 {
     /// All-zero block or `[16x64]` tile (`0` bytes, `0` Matrix-Core operations).
     T0Zero = 0,
     /// Pre-rotation natural 2-of-4 structured sparse 4-bit integer (`1,531.0 TOPS`).
@@ -573,10 +570,10 @@ pub enum TopsTierV3 {
     T7Fp64OrPassthrough = 7,
 }
 
-impl TopsTierV3 {
-    /// Convert a raw tier byte (`0..=7`) into a typed `TopsTierV3`.
+impl QuantTierV3 {
+    /// Convert a raw tier byte (`0..=7`) into a typed `QuantTierV3`.
     ///
-    /// Used by: `TopsTierV3Stats`, `crate::codec::cascade_selector`, and `crate::packaging`.
+    /// Used by: `QuantTierV3Stats`, `crate::codec::cascade_selector`, and `crate::packaging`.
     /// Calls: None (exact discriminant match).
     #[inline]
     pub const fn from_u8(v: u8) -> Option<Self> {
@@ -613,57 +610,57 @@ impl TopsTierV3 {
 
     /// Return the official AMD RDNA 4 (`gfx1201`) peak throughput (`TOPS` or `TFLOPS`) for this v0.3 tier.
     ///
-    /// Used by: `TopsTierV3Stats::weighted_effective_tops`, `roofline_tier_beats_native`, and tests.
+    /// Used by: `QuantTierV3Stats::weighted_effective_tops`, `roofline_tier_beats_native`, and tests.
     /// Calls: `crate::common::hardware_specs::rdna4_v3_tier_peak_tops`.
     #[inline]
     pub const fn rdna4_peak_tops(self) -> f64 {
         rdna4_v3_tier_peak_tops(self as u8)
     }
 
-    /// Project a v0.3 `TopsTierV3` onto its backward-compatible 8-tier `TopsTier` bucket for unified `.lsi4` reports.
+    /// Project a v0.3 `QuantTierV3` onto its backward-compatible 8-tier `QuantTier` bucket for unified `.lsi4` reports.
     ///
-    /// Used by: `TopsTierV3Stats::to_legacy_stats` and `crate::packaging`.
+    /// Used by: `QuantTierV3Stats::to_legacy_stats` and `crate::packaging`.
     /// Calls: None.
     #[inline]
-    pub const fn to_legacy_tops_tier(self, is_f64_cascade: bool) -> TopsTier {
+    pub const fn to_legacy_quant_tier(self, is_f64_cascade: bool) -> QuantTier {
         match self {
-            Self::T0Zero => TopsTier::Zero,
-            Self::T1Sparse2of4 => TopsTier::Sparse2of4Int4,
-            Self::T2H64Slice1OrFp4 => TopsTier::DenseInt4,
-            Self::T3H64FineSlice | Self::T4H64DualInt4Or8Bit => TopsTier::Int8OrFp8,
-            Self::T5Bf16OrFp16 => TopsTier::CascadeBf16,
-            Self::T6Fp32OrCsr => TopsTier::CascadeFp32,
+            Self::T0Zero => QuantTier::Zero,
+            Self::T1Sparse2of4 => QuantTier::Sparse2of4Int4,
+            Self::T2H64Slice1OrFp4 => QuantTier::DenseInt4,
+            Self::T3H64FineSlice | Self::T4H64DualInt4Or8Bit => QuantTier::Int8OrFp8,
+            Self::T5Bf16OrFp16 => QuantTier::CascadeBf16,
+            Self::T6Fp32OrCsr => QuantTier::CascadeFp32,
             Self::T7Fp64OrPassthrough => {
                 if is_f64_cascade {
-                    TopsTier::CascadeFp64
+                    QuantTier::CascadeFp64
                 } else {
-                    TopsTier::Passthrough
+                    QuantTier::Passthrough
                 }
             }
         }
     }
 }
 
-/// Aggregate block, element, byte, `H_64` rotation, and harmonic-mean throughput statistics for `CODEC_TCAS_V3`.
+/// Aggregate block, element, byte, `H_64` rotation, and harmonic-mean throughput statistics for `CODEC_BITLOCK_V3`.
 ///
-/// Used by: `TcasV3Encoded`, `crate::codec::{swizzled_matrix_tiles, exact_funnel_planes, cascade_selector}`,
-/// and `engine/tests/tcas_v3_codec_parity.rs`.
-/// Calls: `TopsTierV3::from_u8`, `TopsTierV3::rdna4_peak_tops`, `TopsTierV3::to_legacy_tops_tier`, `TopsTierStats`.
+/// Used by: `BitLockV3Encoded`, `crate::codec::{swizzled_matrix_tiles, exact_funnel_planes, cascade_selector}`,
+/// and parity tests.
+/// Calls: `QuantTierV3::from_u8`, `QuantTierV3::rdna4_peak_tops`, `QuantTierV3::to_legacy_quant_tier`, `QuantTierStats`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct TopsTierV3Stats {
+pub struct QuantTierV3Stats {
     /// Total encoded blocks across `T0..T7`.
     pub total_blocks: u64,
     /// Total logical scalar elements across `T0..T7`.
     pub total_elements: u64,
     /// Uncompressed native byte count.
     pub native_bytes: u64,
-    /// Serialized `CODEC_TCAS_V3` payload byte count.
+    /// Serialized `CODEC_BITLOCK_V3` payload byte count.
     pub stored_bytes: u64,
-    /// Per-tier block counts indexed by `TopsTierV3 as usize`.
+    /// Per-tier block counts indexed by `QuantTierV3 as usize`.
     pub tier_blocks: [u64; 8],
-    /// Per-tier element counts indexed by `TopsTierV3 as usize`.
+    /// Per-tier element counts indexed by `QuantTierV3 as usize`.
     pub tier_elements: [u64; 8],
-    /// Per-tier stored byte counts indexed by `TopsTierV3 as usize`.
+    /// Per-tier stored byte counts indexed by `QuantTierV3 as usize`.
     pub tier_bytes: [u64; 8],
     /// Number of blocks stored in the `H_64`-rotated domain.
     pub h64_blocks: u64,
@@ -673,10 +670,10 @@ pub struct TopsTierV3Stats {
     pub max_rel_error: f64,
 }
 
-impl Default for TopsTierV3Stats {
-    /// Initialize zeroed `TopsTierV3Stats`.
+impl Default for QuantTierV3Stats {
+    /// Initialize zeroed `QuantTierV3Stats`.
     ///
-    /// Used by: All `CODEC_TCAS_V3` encoders.
+    /// Used by: All `CODEC_BITLOCK_V3` encoders.
     /// Calls: None.
     fn default() -> Self {
         Self {
@@ -694,13 +691,13 @@ impl Default for TopsTierV3Stats {
     }
 }
 
-impl TopsTierV3Stats {
+impl QuantTierV3Stats {
     /// Record one block of `elems` elements and `bytes` stored bytes in `tier` (optionally `H_64`-rotated).
     ///
     /// Used by: `encode_v3_swizzled_wave32_grid`, `try_encode_v3_two_plane_funnel_grid`,
     /// `encode_v3_h64_grid`, and `encode_v3_block16_path`.
     /// Calls: None (integer accumulation).
-    pub fn record_block(&mut self, tier: TopsTierV3, elems: u64, bytes: u64, h64: bool) {
+    pub fn record_block(&mut self, tier: QuantTierV3, elems: u64, bytes: u64, h64: bool) {
         let idx = tier as usize;
         self.total_blocks += 1;
         self.total_elements += elems;
@@ -761,7 +758,7 @@ impl TopsTierV3Stats {
         for i in 0..8 {
             let elems = self.tier_elements[i] as f64;
             if elems > 0.0 {
-                let t = TopsTierV3::from_u8(i as u8).unwrap();
+                let t = QuantTierV3::from_u8(i as u8).unwrap();
                 let r = t.rdna4_peak_tops();
                 if r.is_finite() && r > 0.0 {
                     inv_sum += elems / r;
@@ -775,13 +772,13 @@ impl TopsTierV3Stats {
         }
     }
 
-    /// Convert `TopsTierV3Stats` into backward-compatible `TopsTierStats` for `.lsi4` container summaries.
+    /// Convert `QuantTierV3Stats` into backward-compatible `QuantTierStats` for `.lsi4` container summaries.
     ///
-    /// Used by: `encode_tcas_v3` paths and `crate::packaging`.
-    /// Calls: `TopsTierStats::default`, `TopsTierV3::from_u8`, `TopsTierV3::to_legacy_tops_tier`,
-    /// `TopsTierStats::compute_effective_uniform_tier`.
-    pub fn to_legacy_stats(&self, has_f64: bool) -> TopsTierStats {
-        let mut st = TopsTierStats {
+    /// Used by: `encode_bitlock_v3` paths and `crate::packaging`.
+    /// Calls: `QuantTierStats::default`, `QuantTierV3::from_u8`, `QuantTierV3::to_legacy_quant_tier`,
+    /// `QuantTierStats::compute_effective_uniform_tier`.
+    pub fn to_legacy_stats(&self, has_f64: bool) -> QuantTierStats {
+        let mut st = QuantTierStats {
             total_blocks: self.total_blocks,
             total_elements: self.total_elements,
             native_bytes: self.native_bytes,
@@ -789,9 +786,9 @@ impl TopsTierV3Stats {
             ..Default::default()
         };
         for i in 0..8 {
-            let t = TopsTierV3::from_u8(i as u8)
+            let t = QuantTierV3::from_u8(i as u8)
                 .unwrap()
-                .to_legacy_tops_tier(has_f64);
+                .to_legacy_quant_tier(has_f64);
             let li = t as usize;
             st.tier_blocks[li] += self.tier_blocks[i];
             st.tier_elements[li] += self.tier_elements[i];
@@ -838,7 +835,7 @@ pub const fn native_peak_tops(dtype: DtypeCode) -> f64 {
 #[inline]
 pub fn roofline_tier_beats_native(
     native_dtype: DtypeCode,
-    cand_tier: TopsTierV3,
+    cand_tier: QuantTierV3,
     cand_bytes: usize,
     native_bytes: usize,
     csr_extra_elems: usize,
@@ -846,7 +843,7 @@ pub fn roofline_tier_beats_native(
     if cand_bytes >= native_bytes {
         return false;
     }
-    if cand_tier == TopsTierV3::T0Zero {
+    if cand_tier == QuantTierV3::T0Zero {
         return true;
     }
     let bw = RDNA4_DRAM_BW_EFF_GBPS * 1e9;
@@ -871,47 +868,47 @@ pub fn roofline_tier_beats_native(
 #[inline]
 pub const fn subfmt_effective_peak_tops_rdna4(
     subfmt: u8,
-    va_slices: u8,
+    weight_slice_count: u8,
     native_dtype: DtypeCode,
 ) -> f64 {
     match subfmt {
-        TILE_SUBFMT_T1_SWMMAC_IU4_2OF4 => RDNA4_PEAK_TOPS_SPARSE_INT4,
-        TILE_SUBFMT_T2_WMMA_IU4_DENSE
-        | TILE_SUBFMT_T2_SWMMAC_EVOD_DENSE
-        | TILE_SUBFMT_T2_ASYM_AFFINE_IU4
-        | TILE_SUBFMT_T2_NVFP4_WMMA_IU8 => RDNA4_PEAK_TOPS_DENSE_INT4,
-        TILE_SUBFMT_T4_SWMMAC_IU8_2OF4 => RDNA4_PEAK_TOPS_SPARSE_INT8,
-        TILE_SUBFMT_T3_SPARSE_FINE_IU4 => RDNA4_PEAK_TOPS_FINESLICE,
-        TILE_SUBFMT_T4_DUAL_S4U4_SWMMAC
-        | TILE_SUBFMT_T4_WMMA_IU8_DENSE
-        | TILE_SUBFMT_PRELIM1_FP8_7B
-        | TILE_SUBFMT_BF16_D2P_PM4 => RDNA4_PEAK_TOPS_DUAL_INT4,
+        TILE_SUBFMT_SPARSE_INT4_2OF4 => RDNA4_PEAK_TOPS_SPARSE_INT4,
+        TILE_SUBFMT_DENSE_INT4_WMMA
+        | TILE_SUBFMT_SWMMAC_INT4_EVEN_ODD_DENSE
+        | TILE_SUBFMT_ASYM_AFFINE_INT4
+        | TILE_SUBFMT_NVFP4_E2M1_INT8 => RDNA4_PEAK_TOPS_DENSE_INT4,
+        TILE_SUBFMT_SPARSE_INT8_2OF4 => RDNA4_PEAK_TOPS_SPARSE_INT8,
+        TILE_SUBFMT_SPARSE_FINE_INT4 => RDNA4_PEAK_TOPS_FINESLICE,
+        TILE_SUBFMT_DUAL_S4U4_INT8
+        | TILE_SUBFMT_DENSE_INT8
+        | TILE_SUBFMT_FP8_8OCT_7BIT
+        | TILE_SUBFMT_BF16_TWO_PLANE_4BIT => RDNA4_PEAK_TOPS_DUAL_INT4,
         // `subfmt 9`: 1 dense `INT8` (`382.8 TOPS`) + 1 `2:4` sparse `INT4` (`1,531.0 TOPS`) -> `306.2 TOPS`.
-        TILE_SUBFMT_T5_HYBRID_12B_IU8_SP4 => 306.2,
+        TILE_SUBFMT_HYBRID_12B_INT8_SPARSE4 => 306.2,
         // `subfmt 10` (`INT8 + UINT4`) & `subfmt 11` (`INT8 + 2:4 INT8`): `255.2 TOPS` (`sparse_tops_amortization_law`).
-        TILE_SUBFMT_T5_HYBRID_12B_IU8_DN4 | TILE_SUBFMT_T5_HYBRID_16B_IU8_SP8 => 255.2,
+        TILE_SUBFMT_HYBRID_12B_INT8_DENSE4 | TILE_SUBFMT_HYBRID_16B_INT8_SPARSE8 => 255.2,
         // `subfmt 20` (`INT8 + UINT4 + 2:4 UINT4`): `208.8 TOPS`.
-        TILE_SUBFMT_T5_DIRECT_8OCT_IU8_IU4_SP4 => 208.8,
-        TILE_SUBFMT_T5_DUAL_16B_IU8
-        | TILE_SUBFMT_T5_MEMSAVER_SM8_SH4
-        | TILE_SUBFMT_PRELIM1_BF16_11B
+        TILE_SUBFMT_DIRECT_8OCT_INT8_INT4_SPARSE4 => 208.8,
+        TILE_SUBFMT_DUAL_16B_INT8
+        | TILE_SUBFMT_BF16_SIGN_MANT8_SHIFT4
+        | TILE_SUBFMT_BF16_8OCT_11BIT
         | TILE_SUBFMT_BF16_SPLIT15_6P6
         | TILE_SUBFMT_BF16_SPLIT8_6P5
         | TILE_SUBFMT_BF16_TAPERED10
         | TILE_SUBFMT_BF16_TAPERED9
-        | TILE_SUBFMT_BF16_SH2_SPLIT
-        | TILE_SUBFMT_PRELIM1_FP16_14B => RDNA4_PEAK_TFLOPS_BF16,
-        TILE_SUBFMT_T5_DYADIC_EXPDELTA_IU8 => {
-            if va_slices == 14 {
+        | TILE_SUBFMT_BF16_SHIFTED_2BIT_OCTAVE_SPLIT
+        | TILE_SUBFMT_FP16_8OCT_14BIT => RDNA4_PEAK_TFLOPS_BF16,
+        TILE_SUBFMT_DYADIC_EXPDELTA_INT8 => {
+            if weight_slice_count == 14 {
                 RDNA4_PEAK_TFLOPS_FP32
             } else {
                 RDNA4_PEAK_TFLOPS_BF16
             }
         }
-        TILE_SUBFMT_T6_SPLIT3_24B_IU8 => 127.6,
-        TILE_SUBFMT_T6_SPLIT4_28B_IU8_IU4 => 109.4,
-        TILE_SUBFMT_T6_SPLIT4_32B_IU8 => 95.7,
-        TILE_SUBFMT_PRELIM1_FP32_27B => RDNA4_PEAK_TFLOPS_FP32,
+        TILE_SUBFMT_SPLIT3_24B_INT8 => 127.6,
+        TILE_SUBFMT_SPLIT4_28B_INT8_INT4 => 109.4,
+        TILE_SUBFMT_SPLIT4_32B_INT8 => 95.7,
+        TILE_SUBFMT_FP32_8OCT_27BIT => RDNA4_PEAK_TFLOPS_FP32,
         _ => native_peak_tops(native_dtype),
     }
 }
@@ -1137,13 +1134,13 @@ pub const fn estimate_v3_plane_a_bytes(native_dtype: DtypeCode, num_elems: usize
     }
 }
 
-/// Input specification for `encode_tcas_v3` describing tensor shape, role, accuracy mode, disabled
+/// Input specification for `encode_bitlock_v3` describing tensor shape, role, accuracy mode, disabled
 /// data-type mask, optional `H_64` preconditioning parameters, and companion scale metadata.
 ///
-/// Used by: `encode_tcas_v3`, `crate::packaging`, and `engine/tests/`.
+/// Used by: `encode_bitlock_v3`, `crate::packaging`, and `engine/tests/`.
 /// Calls: None (configuration struct).
 #[derive(Debug, Clone)]
-pub struct TcasV3EncodeSpec {
+pub struct BitLockV3EncodeSpec {
     /// Original `.safetensors` element data type (`1..=20`).
     pub native_dtype: DtypeCode,
     /// Functional architectural role of the tensor (`LinearWeight2D`, `MoeExpert3D`, `EmbedOrTiedLmHead`, etc.).
@@ -1154,7 +1151,7 @@ pub struct TcasV3EncodeSpec {
     pub k_cols: u32,
     /// Expert count (`1` for 2D tensors, `E` for 3D `[E, M, K]` Mixture-of-Experts tensors).
     pub num_experts: u32,
-    /// Requested lossless quantization accuracy mode (`StrictBitwise = 0` or `OutputReferredBH7 = 1`).
+    /// Requested lossless quantization accuracy mode (`StrictBitwise = 0` or `OutputReferred = 1`).
     pub accuracy_mode: AccuracyMode,
     /// Detected checkpoint input activation `DtypeCode` (`0` = infer from `native_dtype`, `BF16` for quantized weights).
     pub activation_dtype: u8,
@@ -1168,10 +1165,10 @@ pub struct TcasV3EncodeSpec {
     pub sign_seed_u64: u64,
     /// Optional cyclic column-dispersion modulus `B`.
     pub dispersion_mod_b: u16,
-    /// Global tensor-level scale factor `s2` persisted in `TensorRuntimeDesc.tensor_scale_s2`.
-    pub tensor_scale_s2: f32,
-    /// Post-reduction scale factor `s_down` persisted in `TensorRuntimeDesc.post_scale_f32`.
-    pub post_scale_s_down: f32,
+    /// Global secondary tensor-level scale factor persisted in `TensorRuntimeDesc.tensor_scale_secondary`.
+    pub tensor_scale_secondary: f32,
+    /// Post-reduction scale factor persisted in `TensorRuntimeDesc.post_scale_f32`.
+    pub post_scale_f32: f32,
     /// Static activation divisor `input_scale` persisted in `TensorRuntimeDesc.input_scale_f32`.
     pub input_scale: f32,
     /// Downstream layer sensitivity gain `alpha` persisted in `TensorRuntimeDesc.downstream_alpha_f32`.
@@ -1194,12 +1191,12 @@ pub struct TcasV3EncodeSpec {
     pub optional_group_size: u32,
     /// Opt in (multi-tensor shard packager only) to pre-swizzle equal-tile companion-scaled `2D` projections (`subfmt 1/2/7/8`).
     pub allow_companion_preswizzle: bool,
-    /// Prefer clean-room `U-D2P-BF16(4)` (`subfmt 32`) + `4 B/row` `row_err_u` `ExactFunnel` over legacy `LPB7` (`ENC_SPLIT3_BF16`) on `BF16` `>= 1,024`-row heads.
-    pub prefer_d2p_funnel: bool,
+    /// Prefer clean-room `BF16` two-plane 4-bit (`subfmt 32`) + `4 B/row` `row_err_u` `ExactFunnel` over legacy `LPB7` (`ENC_SPLIT3_BF16`) on `BF16` `>= 1,024`-row heads.
+    pub prefer_bf16_two_plane_funnel: bool,
 }
 
-impl Default for TcasV3EncodeSpec {
-    /// Construct a default `BF16` `LinearWeight2D` `TcasV3EncodeSpec` with unit scales and zero disabled types.
+impl Default for BitLockV3EncodeSpec {
+    /// Construct a default `BF16` `LinearWeight2D` `BitLockV3EncodeSpec` with unit scales and zero disabled types.
     ///
     /// Used by: `crate::packaging` and codec/runtime integration tests.
     /// Calls: None.
@@ -1210,15 +1207,15 @@ impl Default for TcasV3EncodeSpec {
             m_rows: 1,
             k_cols: 0,
             num_experts: 1,
-            accuracy_mode: AccuracyMode::OutputReferredBH7,
+            accuracy_mode: AccuracyMode::OutputReferred,
             activation_dtype: 0,
             disabled_dtypes: DisabledDtypesMask::NONE,
             bitwise_strict: false,
             transform_kind: None,
             sign_seed_u64: 0,
             dispersion_mod_b: 0,
-            tensor_scale_s2: 1.0,
-            post_scale_s_down: 1.0,
+            tensor_scale_secondary: 1.0,
+            post_scale_f32: 1.0,
             input_scale: 1.0,
             downstream_alpha: 1.0,
             enable_exact_funnel: false,
@@ -1230,26 +1227,26 @@ impl Default for TcasV3EncodeSpec {
             optional_g_idx_bytes: None,
             optional_group_size: 0,
             allow_companion_preswizzle: false,
-            prefer_d2p_funnel: false,
+            prefer_bf16_two_plane_funnel: false,
         }
     }
 }
 
-/// Output bundle returned by `encode_tcas_v3`, pairing the `64`-byte `TensorRuntimeDesc` with its
-/// `8`-byte-aligned `CODEC_TCAS_V3` plane buffer and tier telemetry.
+/// Output bundle returned by `encode_bitlock_v3`, pairing the `64`-byte `TensorRuntimeDesc` with its
+/// `8`-byte-aligned `CODEC_BITLOCK_V3` plane buffer and tier telemetry.
 ///
-/// Used by: `encode_tcas_v3`, `crate::packaging`, and `engine/tests/`.
+/// Used by: `encode_bitlock_v3`, `crate::packaging`, and `engine/tests/`.
 /// Calls: None (plain output struct).
 #[derive(Debug, Clone)]
-pub struct TcasV3Encoded {
+pub struct BitLockV3Encoded {
     /// Populated `64`-byte C-ABI runtime descriptor (`<prefix>.lsi4_desc`).
     pub desc: TensorRuntimeDesc,
-    /// Serialized `8`-byte-aligned `CODEC_TCAS_V3` planes buffer (`<prefix>.lsi4_planes`).
+    /// Serialized `8`-byte-aligned `CODEC_BITLOCK_V3` planes buffer (`<prefix>.lsi4_planes`).
     pub payload: Vec<u8>,
     /// Detailed v0.3 `T0..T7` tier telemetry.
-    pub tier_stats: TopsTierV3Stats,
+    pub tier_stats: QuantTierV3Stats,
     /// Projected legacy 8-tier telemetry for unified container inspection reports.
-    pub legacy_tier_stats: TopsTierStats,
+    pub legacy_tier_stats: QuantTierStats,
     /// `true` when `payload` fell back to verbatim passthrough because compressed planes were not smaller than native bytes.
     pub passthrough_preferred: bool,
     /// Estimated GPU video memory (`Plane-A`) byte footprint.
@@ -1259,7 +1256,7 @@ pub struct TcasV3Encoded {
 /// Polymorphic slice adapter allowing callers to pass `&[u16]`, `&[u32]`, `Vec<u16>`, `Vec<u32>`, or
 /// fixed-size arrays of raw `BF16` bit patterns (in the low 16 bits) without copying.
 ///
-/// Used by: `crate::codec::gpu_execution_metadata::{pack_tcas_full_bf16_for_gpu_gemm, pack_native_bf16_pairs}`.
+/// Used by: `crate::codec::gpu_execution_metadata::{pack_full_bf16_for_gpu_gemm, pack_native_bf16_pairs}`.
 /// Calls: Slice indexers.
 pub trait Bf16WordSlice {
     /// Total number of `BF16` scalar elements in `self`.
@@ -1361,10 +1358,10 @@ impl<T: Bf16WordSlice + ?Sized> Bf16WordSlice for &T {
     }
 }
 
-/// Polymorphic activation vector adapter allowing `TcasFunnelMatrix::eval_row_exact_f64` to accept
+/// Polymorphic activation vector adapter allowing `ExactFunnelMatrix::eval_row_exact_f64` to accept
 /// `&[f32]` or `&[f64]` slices and arrays seamlessly with lossless `f64` promotion.
 ///
-/// Used by: `crate::codec::exact_funnel_planes::{TcasFunnelMatrix::eval_row_exact_f64, eval_row_exact_f64}`.
+/// Used by: `crate::codec::exact_funnel_planes::{ExactFunnelMatrix::eval_row_exact_f64, eval_row_exact_f64}`.
 /// Calls: Lossless `f32 as f64` widening.
 pub trait FloatSlice {
     /// Total number of scalar elements in `self`.
@@ -1519,13 +1516,13 @@ pub(crate) fn push_bucket<K: Eq + Copy>(
     }
 }
 
-/// Assemble a complete `8`-byte-aligned `CODEC_TCAS_V3` payload buffer from `planes`, aligning
-/// `PLANE_FLAG_SWIZZLED_EV_OD` planes to `256`-byte boundaries so every Wave32 Structure-of-Arrays
-/// `va` slice starts at a `256`-byte-aligned offset relative to the payload base.
+/// Assemble a complete `8`-byte-aligned `CODEC_BITLOCK_V3` payload buffer from `planes`, aligning
+/// `PLANE_FLAG_SWIZZLED_EVEN_ODD` planes to `256`-byte boundaries so every Wave32 Structure-of-Arrays
+/// weight slice starts at a `256`-byte-aligned offset relative to the payload base.
 ///
 /// Mathematical exactness: Directory size `8 + 16 * N` is already a multiple of 8 bytes (`pad8(dir_bytes) == 0`),
 /// every non-swizzled plane is padded by `pad8`, and swizzled planes add `pad256(total_size)` before their
-/// `256`-byte header so `va_offset = 256` lands on an exact `256`-byte multiple.
+/// `256`-byte header so `weight_slice_offset = 256` lands on an exact `256`-byte multiple.
 ///
 /// Used by: `assemble_v3_passthrough` and `crate::codec::{swizzled_matrix_tiles, exact_funnel_planes, cascade_selector}`.
 /// Calls: `pad8`, `pad256`, `bytemuck::bytes_of`.
@@ -1540,7 +1537,7 @@ pub(crate) fn assemble_v3_payload(
     let mut total_size = data_start;
     let mut entries = Vec::with_capacity(planes.len());
     for p in &planes {
-        if (p.plane_flags & PLANE_FLAG_SWIZZLED_EV_OD) != 0
+        if (p.plane_flags & PLANE_FLAG_SWIZZLED_EVEN_ODD) != 0
             || p.tier_id == PLANE_ID_GPU_EXEC_META
         {
             total_size += pad256(total_size);
@@ -1587,7 +1584,7 @@ pub(crate) fn assemble_v3_payload(
     out
 }
 
-/// Wrap `raw_bytes` in a single-plane `ENC_PASSTHROUGH` `CODEC_TCAS_V3` payload (`PLANE_FLAG_NATIVE_REMAINDER`).
+/// Wrap `raw_bytes` in a single-plane `ENC_PASSTHROUGH` `CODEC_BITLOCK_V3` payload (`PLANE_FLAG_NATIVE_REMAINDER`).
 ///
 /// Used by: `crate::codec::{swizzled_matrix_tiles, cascade_selector}`.
 /// Calls: `assemble_v3_payload`.
@@ -1597,7 +1594,7 @@ pub(crate) fn assemble_v3_passthrough(
     elem_count: u32,
 ) -> Vec<u8> {
     let plane = PlaneBuild {
-        tier_id: TopsTierV3::T7Fp64OrPassthrough as u8,
+        tier_id: QuantTierV3::T7Fp64OrPassthrough as u8,
         plane_flags: PLANE_FLAG_NATIVE_REMAINDER,
         elem_dtype: dtype as u8,
         encoding: ENC_PASSTHROUGH,
@@ -1608,11 +1605,11 @@ pub(crate) fn assemble_v3_passthrough(
 }
 
 /// Parse and validate the `8`-byte `V3PayloadHeader` and `num_planes` `V3PlaneEntry` items of a
-/// `CODEC_TCAS_V3` buffer, enforcing valid block sizes (`16` or `64`), zero-plane invariants, and
+/// `CODEC_BITLOCK_V3` buffer, enforcing valid block sizes (`16` or `64`), zero-plane invariants, and
 /// in-bounds byte ranges on every plane entry.
 ///
-/// Used by: `crate::codec::cascade_selector::decode_tcas_v3_inner`, `crate::packaging`, `crate::runtime`,
-/// and `engine/tests/{tcas_v3_codec_parity.rs, v03_streaming_packager.rs, runtime_parity/*}`.
+/// Used by: `crate::codec::cascade_selector::decode_bitlock_v3_inner`, `crate::packaging`, `crate::runtime`,
+/// and parity tests.
 /// Calls: `parse_v3_payload_directory_slice`.
 #[inline]
 pub fn parse_v3_payload_directory(
@@ -1652,26 +1649,26 @@ pub const fn csr_patch_record_bytes(elem_dtype: u8) -> usize {
     }
 }
 
-/// Validate that a `PLANE_FLAG_CSR_PATCH` slice `pslice` is an exact integer multiple of
+/// Validate that a `PLANE_FLAG_CSR_PATCH` slice `plane_slice` is an exact integer multiple of
 /// `csr_patch_record_bytes(elem_dtype)` and return the number of Compressed Sparse Row outlier records.
 ///
 /// Used by: `crate::codec::cascade_selector` and `crate::runtime` (`plan_binder`, `linear_executor`,
 /// `embedding_executor`).
 /// Calls: `csr_patch_record_bytes`.
 #[inline]
-pub fn csr_patch_record_count(pslice: &[u8], elem_dtype: u8) -> Result<usize, String> {
+pub fn csr_patch_record_count(plane_slice: &[u8], elem_dtype: u8) -> Result<usize, String> {
     let rec_bytes = csr_patch_record_bytes(elem_dtype);
-    if pslice.len() % rec_bytes != 0 {
+    if plane_slice.len() % rec_bytes != 0 {
         return Err(format!(
             "corrupt V3 CSR patch plane: len {} is not a multiple of {}-byte record stride",
-            pslice.len(),
+            plane_slice.len(),
             rec_bytes
         ));
     }
-    Ok(pslice.len() / rec_bytes)
+    Ok(plane_slice.len() / rec_bytes)
 }
 
-/// Decode Compressed Sparse Row outlier record `rec_idx` from `pslice` into `(elem_idx, val_f64, is_neg_zero)`
+/// Decode Compressed Sparse Row outlier record `rec_idx` from `plane_slice` into `(elem_idx, val_f64, is_neg_zero)`
 /// using unaligned little-endian byte reads (`12`-byte stride for `DtypeCode::F64`, `8`-byte stride otherwise).
 ///
 /// Mathematical exactness: Reads unaligned `4`-byte `u32` and `8`-byte `u64` slices directly from byte offsets
@@ -1683,24 +1680,24 @@ pub fn csr_patch_record_count(pslice: &[u8], elem_dtype: u8) -> Result<usize, St
 /// Calls: `csr_patch_record_bytes`, `FloatFormat::raw_bits_to_f64`, `f32::from_bits`, `f64::from_bits`.
 #[inline]
 pub fn decode_csr_patch_record_f64(
-    pslice: &[u8],
+    plane_slice: &[u8],
     rec_idx: usize,
     elem_dtype: u8,
 ) -> (usize, f64, bool) {
     let rec_bytes = csr_patch_record_bytes(elem_dtype);
     let off = rec_idx * rec_bytes;
-    let elem_idx = u32::from_le_bytes(pslice[off..off + 4].try_into().unwrap()) as usize;
+    let elem_idx = u32::from_le_bytes(plane_slice[off..off + 4].try_into().unwrap()) as usize;
     if elem_dtype == DtypeCode::F64 as u8 {
-        let bits = u64::from_le_bytes(pslice[off + 4..off + 12].try_into().unwrap());
+        let bits = u64::from_le_bytes(plane_slice[off + 4..off + 12].try_into().unwrap());
         (elem_idx, f64::from_bits(bits), bits == 0x8000_0000_0000_0000)
     } else if elem_dtype == DtypeCode::BF16 as u8 {
-        let bf = u16::from_le_bytes([pslice[off + 4], pslice[off + 5]]);
+        let bf = u16::from_le_bytes([plane_slice[off + 4], plane_slice[off + 5]]);
         (elem_idx, FloatFormat::BF16.raw_bits_to_f64(bf as u32), bf == 0x8000)
     } else if elem_dtype == DtypeCode::F16 as u8 {
-        let h = u16::from_le_bytes([pslice[off + 4], pslice[off + 5]]);
+        let h = u16::from_le_bytes([plane_slice[off + 4], plane_slice[off + 5]]);
         (elem_idx, FloatFormat::F16.raw_bits_to_f64(h as u32), h == 0x8000)
     } else {
-        let bits = u32::from_le_bytes(pslice[off + 4..off + 8].try_into().unwrap());
+        let bits = u32::from_le_bytes(plane_slice[off + 4..off + 8].try_into().unwrap());
         (elem_idx, f32::from_bits(bits) as f64, bits == 0x8000_0000)
     }
 }

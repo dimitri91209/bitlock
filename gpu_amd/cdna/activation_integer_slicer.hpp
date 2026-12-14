@@ -47,9 +47,9 @@
 #include "../include/integer_float_bijections.hpp"
 #include "../include/walsh_hadamard_integer.hpp"
 
-#ifndef LSI4_CDNA_ACT_G_SX24_OFF
-#define LSI4_CDNA_ACT_G_SX24_OFF 56u
-#define LSI4_CDNA_ACT_G_SX16_OFF 60u
+#ifndef LSI4_CDNA_ACT_GROUP_SCALE_X24_OFF
+#define LSI4_CDNA_ACT_GROUP_SCALE_X24_OFF 56u
+#define LSI4_CDNA_ACT_GROUP_SCALE_X16_OFF 60u
 #endif
 
 // Order intra-wavefront 64-lane Local Data Share stores before subsequent reads within the same
@@ -284,7 +284,7 @@ static __attribute__((always_inline)) void pack_act_tile_record_cdna_int(
                 else if (lane == 3u) meta_w = pack_u16_lo_i16_hi((1u << 2u) | (prec_tier << 4u), 0);
                 else if (lane >= 8u) meta_w = (lane < 12u) ? 0x3F800000u : 0x43800000u;
             }
-            rec[LSI4_CDNA_ACT_SX24_WORD + lane] = meta_w;
+            rec[LSI4_CDNA_ACT_SCALE_X24_WORD + lane] = meta_w;
         }
         return;
     }
@@ -390,13 +390,13 @@ static __attribute__((always_inline)) void pack_act_tile_record_cdna_int(
     if ((lane & 15u) == 0u) {
         u32 grp = lane >> 4u;
         rec[LSI4_CDNA_ACT_SUM16_OFF + grp] = (u32)s16;
-        rec[LSI4_CDNA_ACT_G_SX24_OFF + grp] = sx24_g_b;
-        rec[LSI4_CDNA_ACT_G_SX16_OFF + grp] = sx16_g_b;
+        rec[LSI4_CDNA_ACT_GROUP_SCALE_X24_OFF + grp] = sx24_g_b;
+        rec[LSI4_CDNA_ACT_GROUP_SCALE_X16_OFF + grp] = sx16_g_b;
     }
     if (lane == 0u) {
-        rec[LSI4_CDNA_ACT_SX24_WORD] = sx24_blk_b;
-        rec[LSI4_CDNA_ACT_SX16_WORD] = sx16_blk_b;
-        rec[LSI4_CDNA_ACT_MX_BITS_WORD] = mx_word;
+        rec[LSI4_CDNA_ACT_SCALE_X24_WORD] = sx24_blk_b;
+        rec[LSI4_CDNA_ACT_SCALE_X16_WORD] = sx16_blk_b;
+        rec[LSI4_CDNA_ACT_MAX_ABS_BITS_WORD] = mx_word;
         rec[LSI4_CDNA_ACT_FLAGS_WORD] = flags_word;
     }
 }

@@ -108,7 +108,7 @@ static __attribute__((always_inline)) void cdna_splitk_reduce_sticky_u128_epilog
     u32 st_flags = 0u;
     if (mc_plan_u32 != nullptr) {
         st_flags = opaque_u32_v(mc_plan_u32[LSI4_MC_WORD_STATIC_FLAGS]);
-        u32 cfg0 = opaque_u32_v(mc_plan_u32[LSI4_MC_WORD_COMP_CFG0]);
+        u32 cfg0 = opaque_u32_v(mc_plan_u32[LSI4_MC_WORD_COMPANION_DTYPE_CFG]);
         if ((st_flags & w64_vgpr_const(LSI4_MC_STATIC_HAS_COMPANION)) != 0u
             && opaque_u32_v((cfg0 >> 16u) & w64_vgpr_const(0xFFu)) == LSI4_GPU_COMP_SCALE_PER_ROW
             && opaque_u32_v((cfg0 >> 8u) & w64_vgpr_const(0xFFu)) == 0u) {

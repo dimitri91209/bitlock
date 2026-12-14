@@ -8,7 +8,7 @@
 //! floating-point data types, involutive orthonormal `H_64` inverse reconstruction, and the 16-point
 //! circulant Kronecker transform `K_16 = (1/4) * (C_4 x C_4)` (`C_4 = circ(1, 1, 1, -1)`).
 //!
-//! Used by: `crate::codec::{swizzled_matrix_tiles, cascade_selector}`, `crate::tops_cascade`,
+//! Used by: `crate::codec::{swizzled_matrix_tiles, cascade_selector}`,
 //! `crate::packaging`, `crate::backends::cpu`, `crate::runtime`, and `engine/tests/`.
 //! Calls: `crate::common::prng::derive_sibling_sign_seed_u64`, `crate::codec::descriptor_types`,
 //! and `crate::codec::dyadic_bijections::sign_extend_i4`.
@@ -23,7 +23,7 @@ use crate::codec::dyadic_bijections::sign_extend_i4;
 /// the same input activation `X` allows `H_64 * D * X` to be computed once per layer and reused across
 /// all sibling Matrix-Core launches (`5 -> 2` activation transforms per Transformer block).
 ///
-/// Used by: `crate::packaging` (`stream.rs`), `crate::tops_cascade`, and `engine/tests/runtime_parity/hipblaslt_wmma_and_telemetry.rs`.
+/// Used by: `crate::packaging` (`stream.rs`) and `engine/tests/runtime_parity/hipblaslt_wmma_and_telemetry.rs`.
 /// Calls: `crate::common::prng::derive_sibling_sign_seed_u64`.
 #[inline]
 pub fn derive_sibling_sign_seed_u64(tensor_name: &str, role: TensorRole, k_cols: u32) -> u64 {
@@ -699,7 +699,7 @@ pub fn forward_k16_block_exact(
 /// `kronecker16_c4xc4_inverse_f64` followed by `apply_sign_mask16` is the exact algebraic inverse of
 /// `forward_k16_block_exact`.
 ///
-/// Used by: `crate::codec::cascade_selector` (`decode_tcas_v3_inner`) and `engine/tests/tcas_v3_codec_parity.rs`.
+/// Used by: `crate::codec::cascade_selector` (`decode_bitlock_v3_inner`) and `engine/tests/`.
 /// Calls: `kronecker16_c4xc4_inverse_f64`, `apply_sign_mask16`.
 #[inline]
 pub fn inverse_k16_block_exact(vals_k16: &[f64; 16], sign_bits_16: u16) -> [f64; 16] {

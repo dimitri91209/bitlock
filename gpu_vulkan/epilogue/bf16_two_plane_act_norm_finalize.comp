@@ -10,33 +10,33 @@
 #extension GL_ARB_gpu_shader_int64           : require
 #endif
 
-// gpu_vulkan/epilogue/d2p_act_norm_finalize.comp — Stage 1 Two-Level Token L2 Norm
-// & Non-Finite Finalizer for U-D2P-BF16(4) (0 OpTypeFloat, Pure Lsi4U64 / uvec2).
+// gpu_vulkan/epilogue/bf16_two_plane_act_norm_finalize.comp — Stage 1 Two-Level Token L2 Norm
+// & Non-Finite Finalizer for BF16 two-plane (subfmt 32) (0 OpTypeFloat, Pure Lsi4U64 / uvec2).
 //
 // What this shader computes:
 //   1. Launches 1 workgroup per token tok = gl_WorkGroupID.x and stride-loads all
 //      per-64-column norm-squared records from blk_norm_sq_buf[tok * num_blk64 + b],
-//      accumulating upward via d2p_add_up_sticky_i64 and OR-ing block non-finite flags.
+//      accumulating upward via bf16_two_plane_add_up_sticky_i64 and OR-ing block non-finite flags.
 //   2. Performs a two-level subgroup + shared-memory upward binary tree reduction across
 //      all LSI4_VK_SPEC_LOCAL_SIZE_X invocations (subgroup-size agnostic for 8/16/32/64/128),
-//      using a single consolidated d2p_add_up_sticky_i64 call site per reduction stage (S2-F2).
+//      using a single consolidated bf16_two_plane_add_up_sticky_i64 call site per reduction stage (S2-F2).
 //   3. Invocation 0 writes x_nonfin_buf[tok] (0u or 1u) and x_norm_b_buf[tok]
-//      (0x7F800000u if non-finite, else d2p_ceil_sticky_i64_to_pos_f32_bits(isqrt_ceil(sum))).
+//      (0x7F800000u if non-finite, else bf16_two_plane_ceil_sticky_i64_to_pos_f32_bits(isqrt_ceil(sum))).
 //
 // Why its math is exact:
-//   Certified in UniversalVulkanRuntimeComplexity.lean (d2pTokNormSqTwoLevel,
-//   d2pXNormB32TwoLevel, d2pRowHasNonFinTwoLevel, d2pTokNormSqTwoLevel_spec,
+//   Certified in UniversalVulkanRuntimeComplexity.lean (bf16TwoPlaneTokNormSqTwoLevel,
+//   bf16TwoPlaneXNormB32TwoLevel, bf16TwoPlaneRowHasNonFinTwoLevel, bf16TwoPlaneTokNormSqTwoLevel_spec,
 //   isqrtCeilUVec2_spec, ceilStickyI64ToPosF32Bits_spec) and VulkanPortableRuntime.lean
 //   (vulkan_subgroup_reduce_agnostic_exact).
 //
 // Used by:
-//   - U-D2P-BF16(4) Stage 1 strictly for ExactFunnel heads (lm_head / tiedEmbedLmHead)
-//     after d2p_act_slice.comp (emit_norm == 1u) + vkCmdPipelineBarrier.
+//   - BF16 two-plane (subfmt 32) Stage 1 strictly for ExactFunnel heads (lm_head / tiedEmbedLmHead)
+//     after bf16_two_plane_act_slice.comp (emit_norm == 1u) + vkCmdPipelineBarrier.
 //
 // Calls:
-//   - Pure-integer helpers in gpu_vulkan/common/d2p_bf16_common.glsl.
+//   - Pure-integer helpers in gpu_vulkan/common/bf16_two_plane_common.glsl.
 
-#include "d2p_bf16_common.glsl"
+#include "bf16_two_plane_common.glsl"
 
 LSI4_VK_DECLARE_LOCAL_SIZE_1D()
 
@@ -57,19 +57,19 @@ layout(push_constant) uniform PushConsts {
     uint num_blk64;
     uint _pad0;
     uint _pad1;
-} pc;
+} push_consts;
 
 // Max 32 subgroups at (LOCAL_SIZE_X=256, SG=8) => 32 * 16 B = 512 B <= 4,096 B.
 shared uvec4 s_sg_norm[LSI4_VK_SPEC_SG_RED_SLOTS];
 
 void main() {
     uint tok = gl_WorkGroupID.x;
-    if (tok >= pc.n_tokens) {
+    if (tok >= push_consts.n_tokens) {
         return;
     }
 
     uint lid = gl_LocalInvocationID.x;
-    uint base = tok * pc.num_blk64;
+    uint base = tok * push_consts.num_blk64;
     uint sg_inv = gl_SubgroupInvocationID;
     uint sg_id = gl_SubgroupID;
     uint sg_cnt = gl_NumSubgroups;
@@ -77,7 +77,7 @@ void main() {
     StickyAccI64 acc = sticky_acc_i64_zero();
     uint nf = 0u;
 
-    // Workgroup-uniform 3-phase upward reduction sharing ONE d2p_add_up_sticky_i64 call site (S2-F2):
+    // Workgroup-uniform 3-phase upward reduction sharing ONE bf16_two_plane_add_up_sticky_i64 call site (S2-F2):
     //   Phase 0: uniform b_base += LX stride over blk_norm_sq_buf (100% uniform phase transition!)
     //   Phase 1: subgroup butterfly (mask = 1, 2, ..., SG/2)
     //   Phase 2: LDS tree across sg_cnt subgroup partials (stride = 1, 2, ..., sg_cnt/2)
@@ -93,9 +93,9 @@ void main() {
         uint rhs_nf = 0u;
 
         if (phase == 0u) {
-            if (b_base < pc.num_blk64) {
+            if (b_base < push_consts.num_blk64) {
                 uint b = b_base + lid;
-                if (b < pc.num_blk64) {
+                if (b < push_consts.num_blk64) {
                     uvec4 rec = blk_norm_sq_buf.data[base + b];
                     rhs = StickyAccI64(lsi4_i64_from_uvec2(rec.xy), int(rec.z));
                     nf |= (rec.w != 0u) ? 1u : 0u;
@@ -144,7 +144,7 @@ void main() {
         }
 
         if (do_add) {
-            StickyAccI64 merged = d2p_add_up_sticky_i64(lhs, rhs);
+            StickyAccI64 merged = bf16_two_plane_add_up_sticky_i64(lhs, rhs);
             if (phase < 2u) {
                 acc = merged;
             } else {
@@ -167,8 +167,8 @@ void main() {
             x_norm_b_buf.data[tok] = 0x7F800000u;
         } else {
             StickyAccI64 total_sq = StickyAccI64(lsi4_i64_from_uvec2(tot.xy), int(tot.z));
-            x_norm_b_buf.data[tok] = d2p_ceil_sticky_i64_to_pos_f32_bits(
-                d2p_isqrt_ceil_sticky_i64(total_sq)
+            x_norm_b_buf.data[tok] = bf16_two_plane_ceil_sticky_i64_to_pos_f32_bits(
+                bf16_two_plane_isqrt_ceil_sticky_i64(total_sq)
             );
         }
     }

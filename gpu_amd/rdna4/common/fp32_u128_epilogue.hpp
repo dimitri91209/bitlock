@@ -315,12 +315,12 @@ static __attribute__((always_inline)) void decode_fused_gemv_fp32_5limb_rdna4(
     i32x2& va4
 ) {
     va0 = {0, 0}; va1 = {0, 0}; va2 = {0, 0}; va3 = {0, 0}; va4 = {0, 0};
-    if (eff_sub == LSI4_GPU_TILE_SUBFMT_PRELIM1_FP32_27B || eff_sub == 18u) {
+    if (eff_sub == LSI4_GPU_TILE_SUBFMT_FP32_8OCT_27BIT || eff_sub == 18u) {
         u32 base32_g = g * 64u + lane * 2u;
         i32x2 w0_pair = load_wt_i32x2_rdna4(va_base_u32, base32_g, nontemp);
         i32x2 w1_pair = load_wt_i32x2_rdna4(va_base_u32, 256u + base32_g, nontemp);
         i32x2 w2_pair = load_wt_i32x2_rdna4(va_base_u32, 512u + base32_g, nontemp);
-        bool is_p24 = (eff_sub == LSI4_GPU_TILE_SUBFMT_PRELIM1_FP32_27B);
+        bool is_p24 = (eff_sub == LSI4_GPU_TILE_SUBFMT_FP32_8OCT_27BIT);
         u32 nw_or_cw = is_p24
             ? (((g & 2u) == 0u) ? (u32)cw_pair[0] : (u32)cw_pair[1])
             : load_wt_u32_rdna4(va_base_u32, 768u + (g >> 1u) * 64u + lane * 2u + (g & 1u), nontemp);

@@ -44,12 +44,12 @@ template <bool USE_U128>
 static __attribute__((always_inline)) bool match_dyadic_subfmt_rdna4(u32 sub) {
     if constexpr (USE_U128) {
         return sub == LSI4_GPU_TILE_SUBFMT_RUNTIME_DYADIC_F32_14
-            || sub == LSI4_GPU_TILE_SUBFMT_PRELIM1_FP32_27B;
+            || sub == LSI4_GPU_TILE_SUBFMT_FP32_8OCT_27BIT;
     } else {
         return sub == 16u || sub == 19u || sub == 21u
-            || sub == LSI4_GPU_TILE_SUBFMT_PRELIM1_BF16_11B
-            || sub == LSI4_GPU_TILE_SUBFMT_PRELIM1_FP16_14B
-            || sub == LSI4_GPU_TILE_SUBFMT_PRELIM1_FP8_7B;
+            || sub == LSI4_GPU_TILE_SUBFMT_BF16_8OCT_11BIT
+            || sub == LSI4_GPU_TILE_SUBFMT_FP16_8OCT_14BIT
+            || sub == LSI4_GPU_TILE_SUBFMT_FP8_8OCT_7BIT;
     }
 }
 
@@ -83,7 +83,7 @@ static __attribute__((always_inline)) void run_dyadic_mc_gemm_rdna4(
     u32 static_flags = __builtin_amdgcn_readfirstlane(mc_plan_u32[LSI4_MC_WORD_STATIC_FLAGS]);
     bool has_companion = (static_flags & LSI4_MC_STATIC_HAS_COMPANION) != 0u;
     u32 native_dtype = __builtin_amdgcn_readfirstlane(mc_plan_u32[LSI4_MC_WORD_NATIVE_DTYPE]);
-    u32 comp_cfg0_init = __builtin_amdgcn_readfirstlane(mc_plan_u32[LSI4_MC_WORD_COMP_CFG0]);
+    u32 comp_cfg0_init = __builtin_amdgcn_readfirstlane(mc_plan_u32[LSI4_MC_WORD_COMPANION_DTYPE_CFG]);
     bool per_row_comp_only = has_companion
         && (((comp_cfg0_init >> 16u) & 0xFFu) == LSI4_GPU_COMP_SCALE_PER_ROW)
         && (((comp_cfg0_init >> 8u) & 0xFFu) == 0u);
@@ -167,29 +167,29 @@ static __attribute__((always_inline)) void run_dyadic_mc_gemm_rdna4(
                 bool dir_maybe_dyadic = (tile_dir_u32 == nullptr)
                     || dir_sub == 16u || dir_sub == 18u || dir_sub == 19u || dir_sub == 21u
                     || dir_sub == 22u || dir_sub == 23u || dir_sub == 24u || dir_sub == 25u;
-                if (dir_sub != LSI4_GPU_TILE_SUBFMT_T0_ZERO
+                if (dir_sub != LSI4_GPU_TILE_SUBFMT_ZERO
                     && bucket_idx < (u32)__builtin_amdgcn_readfirstlane(s_mp[LSI4_MC_WORD_BUCKET_COUNT])
                     && dir_maybe_dyadic) {
                     u32 bbase = LSI4_MC_HEADER_WORDS + bucket_idx * LSI4_MC_BUCKET_WORDS;
-                    u32 cfg4 = __builtin_amdgcn_readfirstlane(s_mp[bbase + LSI4_MC_BKT_CFG4]);
+                    u32 cfg4 = __builtin_amdgcn_readfirstlane(s_mp[bbase + LSI4_MC_BUCKET_TILE_FORMAT_CFG]);
                     u32 raw_sub = cfg4 & 0xFFu;
                     u32 va_slices = (cfg4 >> 16u) & 0xFFu;
                     u32 eff_sub = raw_sub;
-                    if (raw_sub == LSI4_GPU_TILE_SUBFMT_T5_DYADIC_EXPDELTA_IU8) {
+                    if (raw_sub == LSI4_GPU_TILE_SUBFMT_DYADIC_EXPDELTA_INT8) {
                         eff_sub = (va_slices == 14u) ? LSI4_GPU_TILE_SUBFMT_RUNTIME_DYADIC_F32_14
                                 : ((va_slices == 7u) ? LSI4_GPU_TILE_SUBFMT_RUNTIME_DYADIC_F16_7
-                                : LSI4_GPU_TILE_SUBFMT_T5_DYADIC_EXPDELTA_IU8);
+                                : LSI4_GPU_TILE_SUBFMT_DYADIC_EXPDELTA_INT8);
                     }
                     if (match_dyadic_subfmt_rdna4<USE_U128>(eff_sub)) {
-                        u32 p_off = __builtin_amdgcn_readfirstlane(s_mp[bbase + LSI4_MC_BKT_PLANE_OFF]);
-                        u32 cfg5 = __builtin_amdgcn_readfirstlane(s_mp[bbase + LSI4_MC_BKT_CFG5]);
+                        u32 p_off = __builtin_amdgcn_readfirstlane(s_mp[bbase + LSI4_MC_BUCKET_PLANE_OFF]);
+                        u32 cfg5 = __builtin_amdgcn_readfirstlane(s_mp[bbase + LSI4_MC_BUCKET_ELEM_BASIS_CFG]);
                         u32 s_scf = (cfg4 >> 8u) & 0xFFu;
                         u32 aux_stride = ((cfg4 >> 24u) & 0xFFu) * 64u;
                         u32 s_h64 = (cfg5 >> 8u) & 1u;
                         u32 sc_stride = tile_scale_byte_stride(s_scf);
-                        const u32* va_base_u32  = ptr_add_u32_masked(s_planes, __builtin_amdgcn_readfirstlane((p_off + s_mp[bbase + LSI4_MC_BKT_VA_REL_OFF] + t_idx * va_slices * 256u) >> 2u));
-                        const u32* sc_base_u32  = ptr_add_u32_masked(s_planes, __builtin_amdgcn_readfirstlane((p_off + s_mp[bbase + LSI4_MC_BKT_SCALE_REL_OFF] + t_idx * sc_stride) >> 2u));
-                        const u32* aux_base_u32 = ptr_add_u32_masked(s_planes, __builtin_amdgcn_readfirstlane((p_off + s_mp[bbase + LSI4_MC_BKT_AUX_REL_OFF] + t_idx * aux_stride) >> 2u));
+                        const u32* va_base_u32  = ptr_add_u32_masked(s_planes, __builtin_amdgcn_readfirstlane((p_off + s_mp[bbase + LSI4_MC_BUCKET_WEIGHT_SLICE_REL_OFF] + t_idx * va_slices * 256u) >> 2u));
+                        const u32* sc_base_u32  = ptr_add_u32_masked(s_planes, __builtin_amdgcn_readfirstlane((p_off + s_mp[bbase + LSI4_MC_BUCKET_SCALE_REL_OFF] + t_idx * sc_stride) >> 2u));
+                        const u32* aux_base_u32 = ptr_add_u32_masked(s_planes, __builtin_amdgcn_readfirstlane((p_off + s_mp[bbase + LSI4_MC_BUCKET_AUX_REL_OFF] + t_idx * aux_stride) >> 2u));
 
                         u32 id16 = lane & 15u;
                         u32 half = lane >> 4u;
@@ -198,19 +198,19 @@ static __attribute__((always_inline)) void run_dyadic_mc_gemm_rdna4(
                         const u32* act_src_buf = (s_h64 != 0u && s_ah != nullptr) ? s_ah : s_an;
                         if (act_src_buf != nullptr) {
                             const u32* act_gmem = ptr_add_u32_masked(act_src_buf, ((tok_valid ? tok_n : 0u) * s_num_b64 + blk64) * ACT_TILE_U32_STRIDE);
-                            u32 mx_bits = tok_valid ? load_act_meta_word_rdna4<IS_PREFILL, USE_U128>(lds, act_gmem, use_coop_lds, id16, 34u, LSI4_RDNA4_ACT_MX_BITS_WORD) : 0u;
+                            u32 mx_bits = tok_valid ? load_act_meta_word_rdna4<IS_PREFILL, USE_U128>(lds, act_gmem, use_coop_lds, id16, 34u, LSI4_RDNA4_ACT_MAX_ABS_BITS_WORD) : 0u;
 
                             if (__builtin_amdgcn_ballot_w32(mx_bits != 0u) != 0u) {
                                 u32 act_flags = tok_valid ? load_act_meta_word_rdna4<IS_PREFILL, USE_U128>(lds, act_gmem, use_coop_lds, id16, 35u, LSI4_RDNA4_ACT_FLAGS_WORD) : 0u;
                                 bool skip_b1 = (__builtin_amdgcn_ballot_w32(tok_valid && ((act_flags & 8u) == 0u)) == 0u);
                                 u32 n_iu8_limbs = USE_U128
-                                    ? ((eff_sub == LSI4_GPU_TILE_SUBFMT_PRELIM1_FP32_27B) ? 4u : 5u)
-                                    : ((eff_sub == LSI4_GPU_TILE_SUBFMT_PRELIM1_BF16_11B
-                                        || eff_sub == LSI4_GPU_TILE_SUBFMT_PRELIM1_FP8_7B) ? 2u : 3u);
+                                    ? ((eff_sub == LSI4_GPU_TILE_SUBFMT_FP32_8OCT_27BIT) ? 4u : 5u)
+                                    : ((eff_sub == LSI4_GPU_TILE_SUBFMT_BF16_8OCT_11BIT
+                                        || eff_sub == LSI4_GPU_TILE_SUBFMT_FP8_8OCT_7BIT) ? 2u : 3u);
 
                                 u32 e_top_21 = 1u, e_top_f16 = 1u, sgn_w = 0u;
                                 if constexpr (!USE_U128) {
-                                    e_top_21 = (eff_sub == LSI4_GPU_TILE_SUBFMT_T5_MEMSAVER_SM8_SH4)
+                                    e_top_21 = (eff_sub == LSI4_GPU_TILE_SUBFMT_BF16_SIGN_MANT8_SHIFT4)
                                         ? resolve_dyadic_1wmma_etop_rdna4<true>(eff_sub, s_scf, sc_base_u32, id16)
                                         : 1u;
                                     e_top_f16 = (eff_sub == LSI4_GPU_TILE_SUBFMT_RUNTIME_DYADIC_F16_7)
@@ -232,14 +232,14 @@ static __attribute__((always_inline)) void run_dyadic_mc_gemm_rdna4(
                                         w0_pair = *(const i32x2*)ptr_add_u32_masked(va_base_u32, base32_g);
                                         w1_pair = *(const i32x2*)ptr_add_u32_masked(va_base_u32, 256u + base32_g);
                                         w2_pair = *(const i32x2*)ptr_add_u32_masked(va_base_u32, 512u + base32_g);
-                                        if (eff_sub == LSI4_GPU_TILE_SUBFMT_PRELIM1_FP32_27B) {
+                                        if (eff_sub == LSI4_GPU_TILE_SUBFMT_FP32_8OCT_27BIT) {
                                             nw_or_cw = *ptr_add_u32_masked(va_base_u32, 768u + lane * 2u + (g >> 1u));
                                             hi1w = *ptr_add_u32_masked(aux_base_u32, lane);
                                         } else {
                                             u32 nib_off = 768u + (g >> 1u) * 64u + lane * 2u + (g & 1u);
                                             nw_or_cw = *ptr_add_u32_masked(va_base_u32, nib_off);
                                         }
-                                    } else if (eff_sub >= LSI4_GPU_TILE_SUBFMT_PRELIM1_BF16_11B) {
+                                    } else if (eff_sub >= LSI4_GPU_TILE_SUBFMT_BF16_8OCT_11BIT) {
                                         (void)w0_pair; (void)w1_pair; (void)w2_pair; (void)nw_or_cw; (void)hi1w;
                                         unpack_prelim1_de3_nonfp32_rdna4(eff_sub, va_base_u32, aux_base_u32, g, lane, va0, va1, va2);
                                     } else {
@@ -290,7 +290,7 @@ static __attribute__((always_inline)) void run_dyadic_mc_gemm_rdna4(
                                     }
 
                                     if (any_g) {
-                                        u32 sx16_g_bits = tok_valid ? act_gmem[LSI4_RDNA4_ACT_G_SX16_OFF + g] : 0u;
+                                        u32 sx16_g_bits = tok_valid ? act_gmem[LSI4_RDNA4_ACT_GROUP_SCALE_X16_OFF + g] : 0u;
                                         bool sx_zero = false;
                                         i32 sx16_exp = ieee_pow2_bits_to_exp2_int(sx16_g_bits, sx_zero);
 

@@ -552,7 +552,7 @@ impl HipBlasLtState {
     ///
     /// Used by: `crate::runtime`.
     /// Calls: `HipBackend::retain_uncached_arc_on_stream`, `HipBuffer::alloc_raw`.
-    pub(crate) fn ensure_w_scratch(
+    pub(crate) fn ensure_weight_scratch(
         &mut self,
         hip: &HipBackend,
         stream: *mut c_void,
@@ -578,7 +578,7 @@ impl HipBlasLtState {
     ///
     /// Used by: `crate::runtime`.
     /// Calls: `HipBackend::retain_uncached_arc_on_stream`, `HipBuffer::alloc_raw`.
-    pub(crate) fn ensure_c_scratch(
+    pub(crate) fn ensure_output_scratch(
         &mut self,
         hip: &HipBackend,
         stream: *mut c_void,

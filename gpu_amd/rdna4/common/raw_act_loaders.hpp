@@ -723,7 +723,7 @@ static __attribute__((always_inline)) void pack_act_tile_record_rdna4_int_impl(
                 else if (lane == 2u) meta_w = 0x7F800000u;
                 else if (lane == 3u) meta_w = pack_u16_lo_i16_hi((1u << 2u) | (prec_tier << 4u), 0);
             }
-            rec[LSI4_RDNA4_ACT_SX24_WORD + lane] = meta_w;
+            rec[LSI4_RDNA4_ACT_SCALE_X24_WORD + lane] = meta_w;
         }
         return;
     }
@@ -901,26 +901,26 @@ static __attribute__((always_inline)) void pack_act_tile_record_rdna4_int_impl(
                 : ((mx_exp_biased <= 1) ? 1u : ((mx_exp_biased >= 0x7F7FFFFF) ? 0x7F7FFFFFu : (u32)mx_exp_biased));
 
     if (lane == 0u) {
-        rec[LSI4_RDNA4_ACT_SX24_WORD] = sx24_blk_b;
-        rec[LSI4_RDNA4_ACT_SX16_WORD] = sx16_blk_b;
-        rec[LSI4_RDNA4_ACT_MX_BITS_WORD] = mx_word;
+        rec[LSI4_RDNA4_ACT_SCALE_X24_WORD] = sx24_blk_b;
+        rec[LSI4_RDNA4_ACT_SCALE_X16_WORD] = sx16_blk_b;
+        rec[LSI4_RDNA4_ACT_MAX_ABS_BITS_WORD] = mx_word;
         rec[LSI4_RDNA4_ACT_FLAGS_WORD] = flags_word;
         rec[LSI4_RDNA4_ACT_SUM16_OFF + 0u] = (u32)s16_a;
         rec[LSI4_RDNA4_ACT_SUM16_OFF + 1u] = (u32)sum1_from_16;
         rec[LSI4_RDNA4_ACT_SUM16_OFF + 2u] = (u32)s16_b;
         rec[LSI4_RDNA4_ACT_SUM16_OFF + 3u] = (u32)sum3_from_16;
         if (need_iu8) {
-            rec[LSI4_RDNA4_ACT_G_SX24_OFF + 0u] = sx24_a_b;
-            rec[LSI4_RDNA4_ACT_G_SX24_OFF + 2u] = sx24_b_b;
-            rec[LSI4_RDNA4_ACT_G_SX16_OFF + 0u] = sx16_a_b;
-            rec[LSI4_RDNA4_ACT_G_SX16_OFF + 2u] = sx16_b_b;
+            rec[LSI4_RDNA4_ACT_GROUP_SCALE_X24_OFF + 0u] = sx24_a_b;
+            rec[LSI4_RDNA4_ACT_GROUP_SCALE_X24_OFF + 2u] = sx24_b_b;
+            rec[LSI4_RDNA4_ACT_GROUP_SCALE_X16_OFF + 0u] = sx16_a_b;
+            rec[LSI4_RDNA4_ACT_GROUP_SCALE_X16_OFF + 2u] = sx16_b_b;
         }
     }
     if (need_iu8 && lane == 16u) {
-        rec[LSI4_RDNA4_ACT_G_SX24_OFF + 1u] = sx24_a_b;
-        rec[LSI4_RDNA4_ACT_G_SX24_OFF + 3u] = sx24_b_b;
-        rec[LSI4_RDNA4_ACT_G_SX16_OFF + 1u] = sx16_a_b;
-        rec[LSI4_RDNA4_ACT_G_SX16_OFF + 3u] = sx16_b_b;
+        rec[LSI4_RDNA4_ACT_GROUP_SCALE_X24_OFF + 1u] = sx24_a_b;
+        rec[LSI4_RDNA4_ACT_GROUP_SCALE_X24_OFF + 3u] = sx24_b_b;
+        rec[LSI4_RDNA4_ACT_GROUP_SCALE_X16_OFF + 1u] = sx16_a_b;
+        rec[LSI4_RDNA4_ACT_GROUP_SCALE_X16_OFF + 3u] = sx16_b_b;
     }
 }
 

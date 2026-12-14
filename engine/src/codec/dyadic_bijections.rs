@@ -7,14 +7,14 @@
 //! normal/escape bit classification, count-leading-zeros (`clz`) bit recovery, multi-slice signed/unsigned
 //! 4-bit nibble splitting, AMD Compute DNA (`CDNA`) carry-rippled signed-byte coalescing, 2-of-4 lane-pair
 //! selector mappings, 4-bit NormalFloat (`NF4`) and dual-4-bit (`Dual-INT4`) splittings, exact dyadic
-//! power-of-two factorizations, and single-plane exponent-delta (`ENC_BAOST4_CLZ_KB1`) bitstreams.
+//! power-of-two factorizations, and single-plane exponent-delta (`ENC_BIT_ALIGNED_OCTAVE_2OF4_CLZ`) bitstreams.
 //!
 //! Used by: `crate::codec::{orthogonal_transforms, swizzled_matrix_tiles, exact_funnel_planes,
-//! gpu_execution_metadata, cascade_selector}`, `crate::baost4`, `crate::tops_cascade`, and `engine/tests/`.
+//! gpu_execution_metadata, cascade_selector}` and `engine/tests/`.
 //! Calls: `crate::common::{binary_io, dtypes, float_formats, gpu_abi_layout}` and `crate::codec::descriptor_types`.
 
 use crate::codec::descriptor_types::{
-    DtypeCode, FloatFormat, FloatSpec, TopsTierV3, CANONICAL_2OF4_LUT,
+    DtypeCode, FloatFormat, FloatSpec, QuantTierV3, CANONICAL_2OF4_LUT,
 };
 use crate::common::binary_io::extract_le_bits_u64;
 pub(crate) use crate::common::binary_io::{push_raw_elem_le, read_raw_elem_u64, write_raw_elem_u64};
@@ -62,8 +62,8 @@ pub enum WeightClass {
 /// bijection with `clz_recover_raw_bits` at `delta = 0..=3`, while all remaining bit patterns route to
 /// `Escape(raw)` with `0`-bit loss.
 ///
-/// Used by: `decompose_block_16`, `crate::codec::gpu_execution_metadata::pack_tcas_full_bf16_for_gpu_gemm`,
-/// and `crate::codec::cascade_selector::try_pack_kb1_baost4_block_into`.
+/// Used by: `decompose_block_16`, `crate::codec::gpu_execution_metadata::pack_full_bf16_for_gpu_gemm`,
+/// and `crate::codec::cascade_selector::try_pack_octave_2of4_clz_block_into`.
 /// Calls: None (pure bitwise field extraction).
 #[inline]
 pub fn classify_raw_bits(spec: &FloatSpec, raw: u32) -> WeightClass {
@@ -103,7 +103,7 @@ pub fn classify_raw_bits(spec: &FloatSpec, raw: u32) -> WeightClass {
 /// `p_bits + k = 31 - clz(|q|)`, recovering both `k` (hence `exp = e_max - (3 - k)`) and `mant`
 /// (`(|q| >> k) - (1 << p_bits)`) with zero exponent bits stored per weight.
 ///
-/// Used by: `crate::codec::cascade_selector::{decode_float_chunk, unpack_kb1_baost4_block}` and `crate::runtime`.
+/// Used by: `crate::codec::cascade_selector::{decode_float_chunk, unpack_octave_2of4_clz_block}` and `crate::runtime`.
 /// Calls: `i32::unsigned_abs`, `u32::leading_zeros`.
 #[inline]
 pub fn clz_recover_raw_bits(spec: &FloatSpec, e_max: u8, q: i32) -> u32 {
@@ -126,8 +126,8 @@ pub fn clz_recover_raw_bits(spec: &FloatSpec, e_max: u8, q: i32) -> u32 {
 /// Mathematical exactness: Identical bijection to `clz_recover_raw_bits` instantiated for `p_bits = 52`
 /// (`k = (63 - clz(|q|)) - 52 in 0..=3`).
 ///
-/// Used by: `crate::codec::cascade_selector::{decode_float_chunk_f64, unpack_kb1_baost4_block}` and
-/// `crate::runtime::linear_executor::stream_tcas_v2_compat_blocks`.
+/// Used by: `crate::codec::cascade_selector::{decode_float_chunk_f64, unpack_octave_2of4_clz_block}` and
+/// `crate::runtime::linear_executor::stream_legacy_cascade_v2_compat_blocks`.
 /// Calls: `i64::unsigned_abs`, `u64::leading_zeros`, `u64::saturating_sub`.
 #[inline]
 pub fn clz_recover_raw_bits_f64(e_max: u16, q: i64) -> u64 {
@@ -225,7 +225,7 @@ pub fn decompose_block_16(
 /// + sum_{r=0..S-2} ((q >> (4*r)) & 0xF) * 16^r`, and `q == 0` maps to all-zero nibbles (`0` everywhere).
 ///
 /// Used by: `crate::codec::gpu_execution_metadata::pack_pass_words_for_gpu` and
-/// `crate::codec::cascade_selector::{encode_float_chunk, try_pack_kb1_baost4_block_into}`.
+/// `crate::codec::cascade_selector::{encode_float_chunk, try_pack_octave_2of4_clz_block_into}`.
 /// Calls: None (pure arithmetic shift and mask).
 #[inline]
 pub fn split_q_to_nibbles(q: i32, n_slices: usize, out: &mut [u8; 7]) {
@@ -248,7 +248,7 @@ pub fn split_q_to_nibbles(q: i32, n_slices: usize, out: &mut [u8; 7]) {
 ///
 /// Mathematical exactness: Exact left-to-right Horner evaluation `sign_extend_i4(nibs[S-1]) * 16^(S-1) + ... + nibs[0]`.
 ///
-/// Used by: `crate::codec::cascade_selector::{decode_float_chunk, unpack_kb1_baost4_block}`.
+/// Used by: `crate::codec::cascade_selector::{decode_float_chunk, unpack_octave_2of4_clz_block}`.
 /// Calls: `sign_extend_i4`.
 #[inline]
 pub fn combine_nibbles_to_q(nibs: &[u8], n_slices: usize) -> i32 {
@@ -262,7 +262,7 @@ pub fn combine_nibbles_to_q(nibs: &[u8], n_slices: usize) -> i32 {
 /// Split 64-bit signed integer `q` (`F64` 15-slice octave mantissa) into `S` 4-bit nibbles (`0..S-1`
 /// unsigned `u4`, `S - 1` signed `i4` in `[-8, +7]`).
 ///
-/// Used by: `crate::codec::cascade_selector::{encode_float_chunk_f64, try_pack_kb1_baost4_block_into}`.
+/// Used by: `crate::codec::cascade_selector::{encode_float_chunk_f64, try_pack_octave_2of4_clz_block_into}`.
 /// Calls: None.
 #[inline]
 pub(crate) fn split_q_i64_to_nibbles<const S: usize>(q: i64, out: &mut [u8; S]) {
@@ -277,7 +277,7 @@ pub(crate) fn split_q_i64_to_nibbles<const S: usize>(q: i64, out: &mut [u8; S]) 
 
 /// Reconstruct 64-bit signed integer `q` from `n_slices` nibbles produced by `split_q_i64_to_nibbles`.
 ///
-/// Used by: `crate::codec::cascade_selector::{decode_float_chunk_f64, unpack_kb1_baost4_block}`.
+/// Used by: `crate::codec::cascade_selector::{decode_float_chunk_f64, unpack_octave_2of4_clz_block}`.
 /// Calls: `sign_extend_i4`.
 #[inline]
 pub(crate) fn combine_nibbles_to_q_i64(nibs: &[u8], n_slices: usize) -> i64 {
@@ -358,7 +358,7 @@ pub fn canonical_selector_for_pair(l0: usize, l1: usize) -> u8 {
 /// Used by: `engine/tests/tcas_v3_codec_parity.rs`.
 /// Calls: None.
 #[inline]
-pub fn perm24_rank_to_sel(rank: u8) -> u8 {
+pub fn sparse_2of4_rank_to_selector(rank: u8) -> u8 {
     const HI: u32 = 0x0404_0E0D;
     const LO: u32 = 0x090C_0804;
     let r = (rank.min(5)) as u32;
@@ -368,10 +368,10 @@ pub fn perm24_rank_to_sel(rank: u8) -> u8 {
 
 /// Extract ordered lane indices `(l0, l1) = (sel & 3, (sel >> 2) & 3)` from a 4-bit 2-of-4 selector nibble.
 ///
-/// Used by: `engine/tests/tcas_v3_codec_parity.rs` and sparse quad decoders.
+/// Used by: `engine/tests/` and sparse quad decoders.
 /// Calls: None.
 #[inline]
-pub fn perm24_sel_to_lanes(sel: u8) -> (usize, usize) {
+pub fn sparse_2of4_selector_to_lanes(sel: u8) -> (usize, usize) {
     let s = sel & 0xF;
     ((s & 3) as usize, ((s >> 2) & 3) as usize)
 }
@@ -382,10 +382,10 @@ pub fn perm24_sel_to_lanes(sel: u8) -> (usize, usize) {
 /// Mathematical exactness: Partitioning `{0,1,2,3}` into a primary 2-of-4 pair and its disjoint
 /// complement pair decomposes any dense 4-lane quad into two exact 2-of-4 sparse operations.
 ///
-/// Used by: `engine/tests/tcas_v3_codec_parity.rs`.
+/// Used by: `engine/tests/`.
 /// Calls: None.
 #[inline]
-pub fn perm24_sel_complement(rank: u8) -> u8 {
+pub fn sparse_2of4_selector_complement(rank: u8) -> u8 {
     const HI: u32 = 0x0E0E_0408;
     const LO: u32 = 0x0C09_0D0E;
     let r = (rank.min(5)) as u32;
@@ -482,7 +482,7 @@ pub struct QuadEncoding {
 /// (with the partner lane carrying `0`), ensuring `l0 < l1` always holds without losing zero values.
 ///
 /// Used by: `crate::codec::gpu_execution_metadata::pack_pass_words_for_gpu` and
-/// `crate::codec::cascade_selector::{encode_float_chunk, encode_nvfp4_chunk, try_pack_kb1_baost4_block_into}`.
+/// `crate::codec::cascade_selector::{encode_float_chunk, encode_nvfp4_chunk, try_pack_octave_2of4_clz_block_into}`.
 /// Calls: `canonical_selector_for_pair`.
 #[inline]
 pub fn encode_quad_3mode(quad: &[i32; 4]) -> QuadEncoding {
@@ -534,7 +534,7 @@ pub fn encode_quad_3mode(quad: &[i32; 4]) -> QuadEncoding {
 
 /// 64-bit integer counterpart of `encode_quad_3mode` used for 15-slice `F64` octave passes.
 ///
-/// Used by: `crate::codec::cascade_selector::{encode_float_chunk_f64, try_pack_kb1_baost4_block_into}`.
+/// Used by: `crate::codec::cascade_selector::{encode_float_chunk_f64, try_pack_octave_2of4_clz_block_into}`.
 /// Calls: `canonical_selector_for_pair`.
 #[inline]
 pub(crate) fn encode_quad_3mode_i64(quad: &[i64; 4]) -> (u8, Option<u8>, [i64; 4], usize) {
@@ -664,7 +664,7 @@ pub fn combine_nvfp4_dual_i4(nib_hi: u8, nib_lo: u8) -> i32 {
 /// Used by: `engine/tests/tcas_v3_codec_parity.rs`.
 /// Calls: `u32::wrapping_mul`.
 #[inline]
-pub fn wsum16_2e2m1_swar(w_lo_u32: u32, w_hi_u32: u32) -> i32 {
+pub fn sum16_paired_e2m1_packed(w_lo_u32: u32, w_hi_u32: u32) -> i32 {
     let sum8 = |w: u32| -> i32 {
         let mut pos = 0u32;
         let mut neg = 0u32;
@@ -1164,7 +1164,7 @@ pub(crate) fn scaled_int_to_raw_bits(fmt: FloatFormat, q: i64, shift: i32) -> Op
 /// `scaled_int_to_raw_bits(fmt, qv, shift) == Some(raw_u64[j])`, rejecting `-0.0` (`raw != 0` with `val == 0`)
 /// and non-finite inputs automatically.
 ///
-/// Used by: `crate::codec::cascade_selector::{encode_tcas_float_chunk, encode_v3_float_block16_filtered}`.
+/// Used by: `crate::codec::cascade_selector::{encode_cascade_v2_float_chunk, encode_v3_float_block16_filtered}`.
 /// Calls: `FloatFormat::raw_bits_u64_to_f64`, `f64_exact_pow2_decomp`, `scaled_int_to_raw_bits`.
 pub(crate) fn try_fit_exact_scaled_int16(
     fmt: FloatFormat,
@@ -1331,7 +1331,7 @@ pub(crate) fn try_fit_exact_pow2_f32_scale_slice(
 }
 
 /// Return `(e_bits, p_bits, byte_width, max_normal_exp, float_tier_id)` for IEEE floating-point
-/// `DtypeCode`s (`BF16`, `F16`, `F32`, `F64`) eligible for exponent-delta (`ENC_BAOST4_CLZ_KB1` / `ENC_SPLIT3_BF16`) coding.
+/// `DtypeCode`s (`BF16`, `F16`, `F32`, `F64`) eligible for exponent-delta (`ENC_BIT_ALIGNED_OCTAVE_2OF4_CLZ` / `ENC_SPLIT3_BF16`) coding.
 ///
 /// Used by: `encode_exp_delta_single_with_de_bits`, `decode_exp_delta_single_block64`,
 /// `crate::codec::exact_funnel_planes`, and `crate::codec::cascade_selector`.
@@ -1339,10 +1339,10 @@ pub(crate) fn try_fit_exact_pow2_f32_scale_slice(
 #[inline]
 pub(crate) const fn float_exp_delta_params(dtype: DtypeCode) -> Option<(u32, u32, usize, u32, u8)> {
     match dtype {
-        DtypeCode::BF16 => Some((8, 7, 2, 254, TopsTierV3::T5Bf16OrFp16 as u8)),
-        DtypeCode::F16 => Some((5, 10, 2, 30, TopsTierV3::T5Bf16OrFp16 as u8)),
-        DtypeCode::F32 => Some((8, 23, 4, 254, TopsTierV3::T6Fp32OrCsr as u8)),
-        DtypeCode::F64 => Some((11, 52, 8, 2046, TopsTierV3::T7Fp64OrPassthrough as u8)),
+        DtypeCode::BF16 => Some((8, 7, 2, 254, QuantTierV3::T5Bf16OrFp16 as u8)),
+        DtypeCode::F16 => Some((5, 10, 2, 30, QuantTierV3::T5Bf16OrFp16 as u8)),
+        DtypeCode::F32 => Some((8, 23, 4, 254, QuantTierV3::T6Fp32OrCsr as u8)),
+        DtypeCode::F64 => Some((11, 52, 8, 2046, QuantTierV3::T7Fp64OrPassthrough as u8)),
         _ => None,
     }
 }
@@ -1405,7 +1405,7 @@ pub(crate) fn unpack_bitstream_le(buf: &[u8], count: usize, bits: usize) -> Resu
 }
 
 /// Encode a 64-element IEEE floating-point block (`BF16`, `F16`, `F32`, or `F64`) losslessly into
-/// a single-plane exponent-delta bitstream (`ENC_BAOST4_CLZ_KB1 = 9`) using `de_bits in {3, 4}`
+/// a single-plane exponent-delta bitstream (`ENC_BIT_ALIGNED_OCTAVE_2OF4_CLZ = 9`) using `de_bits in {3, 4}`
 /// bits of exponent delta `e_max - exp`, returning `None` if not strictly smaller than native bytes.
 ///
 /// Mathematical exactness: Normal weights within `e_max - (2^de_bits - 1) ..= e_max` store `(sign, de, mant)`
@@ -1517,38 +1517,38 @@ pub(crate) fn encode_exp_delta_single_with_de_bits(
     Some(out)
 }
 
-/// Decode a single-plane `ENC_BAOST4_CLZ_KB1` (`9`) exponent-delta 64-element float block back into
+/// Decode a single-plane `ENC_BIT_ALIGNED_OCTAVE_2OF4_CLZ` (`9`) exponent-delta 64-element float block back into
 /// its exact 64 raw unsigned IEEE bit patterns (`encode_exp_delta_single_with_de_bits` inverse).
 ///
-/// Used by: `crate::codec::cascade_selector::decode_tcas_v3_inner`.
+/// Used by: `crate::codec::cascade_selector::decode_bitlock_v3_inner`.
 /// Calls: `float_exp_delta_params`, `unpack_bitstream_le`, `read_raw_elem_u64`.
 pub(crate) fn decode_exp_delta_single_block64(
     dtype: DtypeCode,
     body: &[u8],
 ) -> Result<[u64; 64], String> {
     if body.len() < 4 {
-        return Err("truncated ENC_BAOST4_CLZ_KB1 block64 header".to_string());
+        return Err("truncated ENC_BIT_ALIGNED_OCTAVE_2OF4_CLZ block64 header".to_string());
     }
     let (e_bits, p_bits, w_bytes, max_normal_exp, _) = float_exp_delta_params(dtype)
-        .ok_or_else(|| format!("unsupported ENC_BAOST4_CLZ_KB1 dtype {:?}", dtype))?;
+        .ok_or_else(|| format!("unsupported ENC_BIT_ALIGNED_OCTAVE_2OF4_CLZ dtype {:?}", dtype))?;
     let e_max = u16::from_le_bytes([body[0], body[1]]) as u64;
     let hdr_flags = body[2];
     let de_bits = (hdr_flags & 0x0F) as u32;
     if (de_bits != 3 && de_bits != 4) || e_max == 0 || e_max > (max_normal_exp as u64) {
         return Err(format!(
-            "invalid ENC_BAOST4_CLZ_KB1 block64 header (e_max={}, de_bits={})",
+            "invalid ENC_BIT_ALIGNED_OCTAVE_2OF4_CLZ block64 header (e_max={}, de_bits={})",
             e_max, de_bits
         ));
     }
     let has_zero = (hdr_flags & 0x80) != 0;
     let esc_count = body[3] as usize;
     if esc_count > 64 {
-        return Err("ENC_BAOST4_CLZ_KB1 esc_count > 64".to_string());
+        return Err("ENC_BIT_ALIGNED_OCTAVE_2OF4_CLZ esc_count > 64".to_string());
     }
     let mut pos = 4usize;
     let zero_mask = if has_zero {
         if pos + 8 > body.len() {
-            return Err("truncated ENC_BAOST4_CLZ_KB1 zero_mask".to_string());
+            return Err("truncated ENC_BIT_ALIGNED_OCTAVE_2OF4_CLZ zero_mask".to_string());
         }
         let m = u64::from_le_bytes(body[pos..pos + 8].try_into().unwrap());
         pos += 8;
@@ -1558,7 +1558,7 @@ pub(crate) fn decode_exp_delta_single_block64(
     };
     let esc_mask = if esc_count > 0 {
         if pos + 8 > body.len() {
-            return Err("truncated ENC_BAOST4_CLZ_KB1 esc_mask".to_string());
+            return Err("truncated ENC_BIT_ALIGNED_OCTAVE_2OF4_CLZ esc_mask".to_string());
         }
         let m = u64::from_le_bytes(body[pos..pos + 8].try_into().unwrap());
         pos += 8;
@@ -1567,7 +1567,7 @@ pub(crate) fn decode_exp_delta_single_block64(
         0u64
     };
     if (esc_mask.count_ones() as usize) != esc_count || (zero_mask & esc_mask) != 0 {
-        return Err("corrupt ENC_BAOST4_CLZ_KB1 zero/esc masks".to_string());
+        return Err("corrupt ENC_BIT_ALIGNED_OCTAVE_2OF4_CLZ zero/esc masks".to_string());
     }
     let n_coded = 64 - (zero_mask.count_ones() as usize) - esc_count;
     let l_bits = (1 + de_bits + p_bits) as usize;
@@ -1575,7 +1575,7 @@ pub(crate) fn decode_exp_delta_single_block64(
     let esc_bytes_len = esc_count * w_bytes;
     if body.len() != pos + packed_len + esc_bytes_len {
         return Err(format!(
-            "ENC_BAOST4_CLZ_KB1 length mismatch: got {}, expected {}",
+            "ENC_BIT_ALIGNED_OCTAVE_2OF4_CLZ length mismatch: got {}, expected {}",
             body.len(),
             pos + packed_len + esc_bytes_len
         ));
@@ -1602,7 +1602,7 @@ pub(crate) fn decode_exp_delta_single_block64(
             let de = (code >> p_bits) & de_mask;
             let sign = (code >> (p_bits + de_bits)) & 1;
             if de >= e_max {
-                return Err("ENC_BAOST4_CLZ_KB1 exponent delta underflow".to_string());
+                return Err("ENC_BIT_ALIGNED_OCTAVE_2OF4_CLZ exponent delta underflow".to_string());
             }
             let exp = e_max - de;
             out[j] = (sign << (e_bits + p_bits)) | (exp << p_bits) | mant;

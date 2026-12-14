@@ -23,7 +23,7 @@ use crate::backends::cpu::{
 use crate::backends::hip::stream_workspace::NUM_COLD_STAGING_SLOTS;
 use crate::backends::hip::{HipBackend, HipBuffer};
 use crate::backends::vulkan::{VulkanBackend, VulkanDeviceBuffer, VulkanImportedDmabuf};
-use crate::codec::{parse_gpu_exec_meta_from_payload, payload_has_subfmt7_split3_plane_b};
+use crate::codec::{parse_gpu_exec_meta_from_payload, payload_has_split3_plane_b};
 use crate::common::binary_io::read_f32_le;
 use crate::common::dtypes::{
     dtype_byte_len, LSI4_DTYPE_BF16, LSI4_DTYPE_F16, LSI4_DTYPE_F32, LSI4_DTYPE_F64,
@@ -58,19 +58,19 @@ impl Lsi4Runtime {
     /// Cauchy-Schwarz row filter -> surviving-row `Plane-B` accumulation -> output epilogue) across
     /// prebound single-chunk or multi-chunk `(row_off, chunk_rows, planes_dev, _, plan)` items.
     ///
-    /// Mathematical exactness: At `N = 1` on RDNA 4 with `INT8` `subfmt 7` `Plane-A` and compact `LPB7`
+    /// Mathematical exactness: At `N = 1` on RDNA 4 with `INT8` `subfmt 7` `Plane-A` and compact `Plane-B`
     /// (`BF16`/`FP16`/`FP32`) `Plane-B`, launches multi-workgroup Pass-2A (`launch_exact_funnel_norm_max_mark_n1_multiwg_f32`
     /// with `act_nat_tiles_out = null` and self-resetting atomic arrival counter `wg_done_counter`, `0` per-token
     /// `hipMemsetAsync`) followed by Pass-2B (`launch_exact_funnel_mark_surv_n1_f32`) and dedicated `K`-parallel
-    /// survivor Pass-3 (`launch_rdna4_funnel_subfmt7_p3_n1_mc`), preserving `launch_rdna4_funnel_pass3_mc` for
-    /// `N > 1`, non-`LPB7` `Plane-B`, or dense non-survivor dispatches.
+    /// survivor Pass-3 (`launch_rdna4_funnel_int8_p3_n1_mc`), preserving `launch_rdna4_funnel_pass3_mc` for
+    /// `N > 1`, non-`Plane-B` `Plane-B`, or dense non-survivor dispatches.
     ///
     /// Used by: `try_exec_v3_funnel_hip` and `exec_lm_head_funnel_plan_with_mem`.
     /// Calls: `HipStreamExecWorkspace::ensure_funnel_n1_wg_ws`,
-    /// `HipBackend::launch_rdna4_funnel_subfmt7_pa_n1_mc`,
+    /// `HipBackend::launch_rdna4_funnel_int8_pa_n1_mc`,
     /// `HipBackend::launch_exact_funnel_norm_max_mark_n1_multiwg_f32`,
     /// `HipBackend::launch_exact_funnel_mark_surv_n1_f32`,
-    /// `HipBackend::launch_rdna4_funnel_subfmt7_p3_n1_mc`,
+    /// `HipBackend::launch_rdna4_funnel_int8_p3_n1_mc`,
     /// `HipBackend::launch_rdna4_funnel_pass3_mc`,
     /// `HipBackend::launch_v3_compressed_gemm_f32`, `HipBackend::launch_x_l2_norm_f32`,
     /// `HipBackend::launch_exact_funnel_filter_f32`, `HipBackend::launch_epilogue_f32_to_out`,
@@ -81,7 +81,7 @@ impl Lsi4Runtime {
         &self,
         chunk_items: &[(usize, usize, *const c_void, Option<HipBuffer<u8>>, Arc<V3HipPlan>)],
         native_dtype: u8,
-        tensor_scale_s2: f32,
+        tensor_scale_secondary: f32,
         post_scale_f32: f32,
         x_dev: *const c_void,
         b_dev: *const c_void,
@@ -130,26 +130,26 @@ impl Lsi4Runtime {
                     .unwrap_or(std::ptr::null());
                 let out_stride = if chunk_items.len() > 1 { m as u32 } else { 0u32 };
                 let use_fp32_u128 = native_dtype == LSI4_DTYPE_F32;
-                let nonfinite_scales = !tensor_scale_s2.is_finite() || !post_scale_f32.is_finite();
+                let nonfinite_scales = !tensor_scale_secondary.is_finite() || !post_scale_f32.is_finite();
                 let all_zero_err = chunk_items.iter().all(|c| c.4.all_zero_err);
                 let need_filter = is_vocab_head
                     && !nonfinite_scales
                     && !all_zero_err
-                    && tensor_scale_s2 != 0.0
+                    && tensor_scale_secondary != 0.0
                     && post_scale_f32 != 0.0;
                 let use_rdna4_n1_fused = n == 1
                     && hip.has_rdna4_n1_funnel()
                     && !any_h64
                     && !nonfinite_scales
                     && (need_filter || !use_fp32_u128)
-                    && chunk_items.iter().all(|c| c.4.funnel_plane_a_subfmt7_only);
-                let use_rdna4_n1_lpb7 =
-                    use_rdna4_n1_fused && chunk_items.iter().all(|c| c.4.funnel_b_is_lpb7);
+                    && chunk_items.iter().all(|c| c.4.funnel_plane_a_int8_only);
+                let use_rdna4_n1_plane_b =
+                    use_rdna4_n1_fused && chunk_items.iter().all(|c| c.4.funnel_b_is_plane_b);
 
                 let need_eager_act_quant =
-                    !use_rdna4_n1_fused || (!is_vocab_head && !use_rdna4_n1_lpb7);
+                    !use_rdna4_n1_fused || (!is_vocab_head && !use_rdna4_n1_plane_b);
                 let skip_act_nat = !need_eager_act_quant
-                    && !(use_rdna4_n1_fused && !use_rdna4_n1_lpb7 && need_filter);
+                    && !(use_rdna4_n1_fused && !use_rdna4_n1_plane_b && need_filter);
                 let mut act_nat_ptr = if skip_act_nat {
                     std::ptr::null_mut()
                 } else {
@@ -223,8 +223,8 @@ impl Lsi4Runtime {
                             | ((act_d as u32) << 8)
                             | ((out_d as u32) << 16)
                             | ((chunk_b_dt as u32) << 24);
-                        if use_rdna4_n1_lpb7 && !nonfinite_scales {
-                            hip.launch_rdna4_funnel_subfmt7_p3_n1_mc(
+                        if use_rdna4_n1_plane_b && !nonfinite_scales {
+                            hip.launch_rdna4_funnel_int8_p3_n1_mc(
                                 use_fp32_u128,
                                 planes_dev,
                                 plan.plan_desc_buf.as_raw_ptr() as *const c_void,
@@ -233,7 +233,7 @@ impl Lsi4Runtime {
                                 x_dev,
                                 chunk_bias,
                                 y_dev,
-                                tensor_scale_s2,
+                                tensor_scale_secondary,
                                 post_scale_f32,
                                 cm as u32,
                                 k as u32,
@@ -246,7 +246,7 @@ impl Lsi4Runtime {
                             )?;
                         } else {
                             hip.launch_rdna4_funnel_pass3_mc(
-                                plan.funnel_uses_subfmt7,
+                                plan.funnel_uses_int8_plane_a,
                                 use_fp32_u128,
                                 planes_dev,
                                 plan.plan_desc_buf.as_raw_ptr() as *const c_void,
@@ -260,7 +260,7 @@ impl Lsi4Runtime {
                                 },
                                 chunk_bias,
                                 y_dev,
-                                tensor_scale_s2,
+                                tensor_scale_secondary,
                                 post_scale_f32,
                                 cm as u32,
                                 n as u32,
@@ -297,7 +297,7 @@ impl Lsi4Runtime {
                             | ((out_d as u32) << 16)
                             | ((chunk_b_dt as u32) << 24);
                         hip.launch_rdna4_funnel_pass3_mc(
-                            plan.funnel_uses_subfmt7,
+                            plan.funnel_uses_int8_plane_a,
                             use_fp32_u128,
                             planes_dev,
                             plan.plan_desc_buf.as_raw_ptr() as *const c_void,
@@ -311,7 +311,7 @@ impl Lsi4Runtime {
                             },
                             chunk_bias,
                             y_dev,
-                            tensor_scale_s2,
+                            tensor_scale_secondary,
                             post_scale_f32,
                             cm as u32,
                             n as u32,
@@ -369,14 +369,14 @@ impl Lsi4Runtime {
                         | ((out_d as u32) << 16)
                         | ((chunk_b_dt as u32) << 24);
                     if use_rdna4_n1_fused {
-                        hip.launch_rdna4_funnel_subfmt7_pa_n1_mc(
+                        hip.launch_rdna4_funnel_int8_pa_n1_mc(
                             planes_dev,
                             plan.plan_desc_buf.as_raw_ptr() as *const c_void,
                             x_dev,
                             chunk_bias,
                             c_acc_ptr as *mut f32,
                             y_dev,
-                            tensor_scale_s2,
+                            tensor_scale_secondary,
                             post_scale_f32,
                             cm as u32,
                             k as u32,
@@ -387,7 +387,7 @@ impl Lsi4Runtime {
                         )?;
                     } else {
                         hip.launch_rdna4_funnel_plane_a_mc(
-                            plan.funnel_plane_a_subfmt7_only,
+                            plan.funnel_plane_a_int8_only,
                             planes_dev,
                             plan.plan_desc_buf.as_raw_ptr() as *const c_void,
                             act_nat_ptr as *const c_void,
@@ -399,7 +399,7 @@ impl Lsi4Runtime {
                             chunk_bias,
                             c_acc_ptr as *mut f32,
                             y_dev,
-                            tensor_scale_s2,
+                            tensor_scale_secondary,
                             post_scale_f32,
                             cm as u32,
                             n as u32,
@@ -421,7 +421,7 @@ impl Lsi4Runtime {
                     ws.ensure_funnel_buffers(hip, hip_stream, n, cap as usize)?;
                 if use_rdna4_n1_fused {
                     let act_cfg = (act_d as u32) | (1u32 << 8);
-                    let pass2_act_nat_out = if use_rdna4_n1_lpb7 {
+                    let pass2_act_nat_out = if use_rdna4_n1_plane_b {
                         std::ptr::null_mut()
                     } else {
                         act_nat_ptr
@@ -521,8 +521,8 @@ impl Lsi4Runtime {
                                 | ((act_d as u32) << 8)
                                 | ((out_d as u32) << 16)
                                 | ((chunk_b_dt as u32) << 24);
-                            if use_rdna4_n1_lpb7 && !dense_overflow {
-                                hip.launch_rdna4_funnel_subfmt7_p3_n1_mc(
+                            if use_rdna4_n1_plane_b && !dense_overflow {
+                                hip.launch_rdna4_funnel_int8_p3_n1_mc(
                                     use_fp32_u128,
                                     planes_dev,
                                     plan.plan_desc_buf.as_raw_ptr() as *const c_void,
@@ -531,7 +531,7 @@ impl Lsi4Runtime {
                                     x_dev,
                                     chunk_bias,
                                     y_dev,
-                                    tensor_scale_s2,
+                                    tensor_scale_secondary,
                                     post_scale_f32,
                                     cm as u32,
                                     k as u32,
@@ -544,7 +544,7 @@ impl Lsi4Runtime {
                                 )?;
                             } else {
                                 hip.launch_rdna4_funnel_pass3_mc(
-                                    plan.funnel_uses_subfmt7,
+                                    plan.funnel_uses_int8_plane_a,
                                     use_fp32_u128,
                                     planes_dev,
                                     plan.plan_desc_buf.as_raw_ptr() as *const c_void,
@@ -566,7 +566,7 @@ impl Lsi4Runtime {
                                     },
                                     chunk_bias,
                                     y_dev,
-                                    tensor_scale_s2,
+                                    tensor_scale_secondary,
                                     post_scale_f32,
                                     cm as u32,
                                     n as u32,
@@ -601,8 +601,8 @@ impl Lsi4Runtime {
                             | ((act_d as u32) << 8)
                             | ((out_d as u32) << 16)
                             | ((chunk_b_dt as u32) << 24);
-                        if use_rdna4_n1_lpb7 {
-                            hip.launch_rdna4_funnel_subfmt7_p3_n1_mc(
+                        if use_rdna4_n1_plane_b {
+                            hip.launch_rdna4_funnel_int8_p3_n1_mc(
                                 use_fp32_u128,
                                 planes_dev,
                                 plan.plan_desc_buf.as_raw_ptr() as *const c_void,
@@ -611,7 +611,7 @@ impl Lsi4Runtime {
                                 x_dev,
                                 chunk_bias,
                                 y_dev,
-                                tensor_scale_s2,
+                                tensor_scale_secondary,
                                 post_scale_f32,
                                 cm as u32,
                                 k as u32,
@@ -624,7 +624,7 @@ impl Lsi4Runtime {
                             )?;
                         } else {
                             hip.launch_rdna4_funnel_pass3_mc(
-                                plan.funnel_uses_subfmt7,
+                                plan.funnel_uses_int8_plane_a,
                                 use_fp32_u128,
                                 planes_dev,
                                 plan.plan_desc_buf.as_raw_ptr() as *const c_void,
@@ -638,7 +638,7 @@ impl Lsi4Runtime {
                                 },
                                 chunk_bias,
                                 y_dev,
-                                tensor_scale_s2,
+                                tensor_scale_secondary,
                                 post_scale_f32,
                                 cm as u32,
                                 n as u32,
@@ -680,7 +680,7 @@ impl Lsi4Runtime {
                     std::ptr::null(),
                     x_dev,
                     c_acc_ptr,
-                    tensor_scale_s2,
+                    tensor_scale_secondary,
                     m as u32,
                     n as u32,
                     k as u32,
@@ -741,7 +741,7 @@ impl Lsi4Runtime {
                                     b_ns as *const c_void,
                                     x_dev,
                                     c_acc_ptr,
-                                    tensor_scale_s2,
+                                    tensor_scale_secondary,
                                     m as u32,
                                     n as u32,
                                     k as u32,
@@ -761,7 +761,7 @@ impl Lsi4Runtime {
                                     std::ptr::null(),
                                     x_dev,
                                     c_acc_ptr,
-                                    tensor_scale_s2,
+                                    tensor_scale_secondary,
                                     m as u32,
                                     n as u32,
                                     k as u32,
@@ -784,7 +784,7 @@ impl Lsi4Runtime {
                             b_ns as *const c_void,
                             x_dev,
                             c_acc_ptr,
-                            tensor_scale_s2,
+                            tensor_scale_secondary,
                             m as u32,
                             n as u32,
                             k as u32,
@@ -836,7 +836,7 @@ impl Lsi4Runtime {
                         std::ptr::null(),
                         x_dev,
                         c_acc_ptr,
-                        tensor_scale_s2,
+                        tensor_scale_secondary,
                         cm as u32,
                         n as u32,
                         k as u32,
@@ -901,7 +901,7 @@ impl Lsi4Runtime {
                                         b_ns as *const c_void,
                                         x_dev,
                                         c_acc_ptr,
-                                        tensor_scale_s2,
+                                        tensor_scale_secondary,
                                         cm as u32,
                                         n as u32,
                                         k as u32,
@@ -923,7 +923,7 @@ impl Lsi4Runtime {
                                         std::ptr::null(),
                                         x_dev,
                                         c_acc_ptr,
-                                        tensor_scale_s2,
+                                        tensor_scale_secondary,
                                         cm as u32,
                                         n as u32,
                                         k as u32,
@@ -950,7 +950,7 @@ impl Lsi4Runtime {
                                 b_ns as *const c_void,
                                 x_dev,
                                 c_acc_ptr,
-                                tensor_scale_s2,
+                                tensor_scale_secondary,
                                 cm as u32,
                                 n as u32,
                                 k as u32,
@@ -1074,7 +1074,7 @@ impl Lsi4Runtime {
                 if plan.row_err_buf.is_none()
                     || !plan.has_plane_b
                     || plan.csr_ro_buf.is_some()
-                    || ((plan.funnel_b_is_lpb7 || out_d != LSI4_DTYPE_F32)
+                    || ((plan.funnel_b_is_plane_b || out_d != LSI4_DTYPE_F32)
                         && !plan.can_run_funnel_mc)
                 {
                     return Ok(false);
@@ -1098,7 +1098,7 @@ impl Lsi4Runtime {
             if plan.row_err_buf.is_none()
                 || !plan.has_plane_b
                 || plan.csr_ro_buf.is_some()
-                || ((plan.funnel_b_is_lpb7 || out_d != LSI4_DTYPE_F32)
+                || ((plan.funnel_b_is_plane_b || out_d != LSI4_DTYPE_F32)
                     && !plan.can_run_funnel_mc)
             {
                 return Ok(false);
@@ -1212,7 +1212,7 @@ impl Lsi4Runtime {
         self.exec_prebound_funnel_chunks_on_hip(
             &chunk_items,
             desc.native_dtype,
-            aux.tensor_scale_s2,
+            aux.tensor_scale_secondary,
             aux.post_scale_f32,
             x_dev,
             b_dev,
@@ -1507,24 +1507,24 @@ impl Lsi4Runtime {
         let x_h = read_ptr_to_host_with_vk(x_ptr, x_byte_len, x_loc, hip_ref, vk_ref, hip_stream)?;
 
         let expected_raw_funnel = dtype_byte_len(desc.native_dtype, m * k);
-        let has_lpb7_funnel = if (desc.flags & DESC_FLAG_IS_MULTI_CHUNK_PLANES) != 0 {
+        let has_plane_b_funnel = if (desc.flags & DESC_FLAG_IS_MULTI_CHUNK_PLANES) != 0 {
             parse_multi_chunk_dir(&planes_h)
                 .ok()
                 .is_some_and(|chunks| {
                     chunks.into_iter().any(|(rel_off, byte_len, _)| {
                         rel_off + byte_len <= planes_h.len()
-                            && payload_has_subfmt7_split3_plane_b(
+                            && payload_has_split3_plane_b(
                                 &planes_h[rel_off..rel_off + byte_len],
                             )
                     })
                 })
         } else {
-            payload_has_subfmt7_split3_plane_b(&planes_h)
+            payload_has_split3_plane_b(&planes_h)
         };
         let use_f64_funnel = desc.native_dtype == LSI4_DTYPE_F64
             || act_d == LSI4_DTYPE_F64
             || out_d == LSI4_DTYPE_F64
-            || has_lpb7_funnel;
+            || has_plane_b_funnel;
 
         if (desc.flags & DESC_FLAG_IS_MULTI_CHUNK_PLANES) != 0 && !use_f64_funnel {
             let aux_comp = AuxCompanionHost::load_with_vk(&aux, k, hip_ref, vk_ref, hip_stream)?;
@@ -1589,7 +1589,7 @@ impl Lsi4Runtime {
                                     if roff != 0
                                         && (meta_h.row_err_count_u32 as usize) >= m
                                         && rend <= msl.len()
-                                        && (aux.tensor_scale_s2 - meta_h.tensor_scale_s2_f32)
+                                        && (aux.tensor_scale_secondary - meta_h.tensor_scale_secondary_f32)
                                             .abs()
                                             == 0.0
                                     {
@@ -1607,11 +1607,11 @@ impl Lsi4Runtime {
                                 row_err_f32[r] = res_sq.max(0.0).sqrt();
                             }
                             if !aux.scale_ptr.is_null()
-                                || (aux.tensor_scale_s2_f64 - 1.0).abs() > 0.0
+                                || (aux.tensor_scale_secondary_f64 - 1.0).abs() > 0.0
                             {
                                 for r in 0..m {
                                     let max_sc = match aux.scale_mode {
-                                        COMP_SCALE_NONE => aux.tensor_scale_s2_f64.abs(),
+                                        COMP_SCALE_NONE => aux.tensor_scale_secondary_f64.abs(),
                                         COMP_SCALE_PER_ROW => aux_comp.scale_at(r, 0, m, k).abs(),
                                         _ => {
                                             let step = if matches!(
@@ -2050,7 +2050,7 @@ impl Lsi4Runtime {
                         self.exec_prebound_funnel_chunks_on_hip(
                             chunks,
                             plan.desc.native_dtype,
-                            plan.resolved_aux.tensor_scale_s2,
+                            plan.resolved_aux.tensor_scale_secondary,
                             plan.resolved_aux.post_scale_f32,
                             x_dev,
                             bias_dev,
@@ -2121,7 +2121,7 @@ impl Lsi4Runtime {
             let use_f64_funnel = plan.desc.native_dtype == LSI4_DTYPE_F64
                 || act_d == LSI4_DTYPE_F64
                 || out_d == LSI4_DTYPE_F64
-                || payload_has_subfmt7_split3_plane_b(planes_s);
+                || payload_has_split3_plane_b(planes_s);
             let has_csr_plane_b = hf.entries.iter().any(|e| {
                 (e.plane_flags & PLANE_FLAG_PLANE_B) != 0
                     && (e.plane_flags & PLANE_FLAG_CSR_PATCH) != 0
@@ -2330,7 +2330,7 @@ impl Lsi4Runtime {
     /// Mathematical exactness: Chains `Pass-1` (`subfmt 7` `Plane-A` `OpSDot`/`CoopMat` -> `StickyAccI64`),
     /// `Pass-2A` (pure-integer certified L2 norm + self-resetting acquire-release atomic arrival counter,
     /// `0` `vkCmdFillBuffer`), `Pass-2B` (pure-integer survivor filter + subgroup-agnostic ballot compaction),
-    /// and `Pass-3` (`0` `OpTypeFloat` `LPB7` survivor replay over `VulkanMappedHostBuffer` `Plane-B`).
+    /// and `Pass-3` (`0` `OpTypeFloat` `Plane-B` survivor replay over `VulkanMappedHostBuffer` `Plane-B`).
     #[allow(clippy::too_many_arguments)]
     fn exec_vulkan_funnel_plan_with_loc(
         &self,
@@ -2433,8 +2433,8 @@ impl Lsi4Runtime {
             vk.readback_into(yb, out_s)?;
         }
         if let Some(ns_out) = out_n_surv_opt {
-            if vk_funnel.d2p_sub32.is_some() {
-                *ns_out = vk.read_d2p_surv_indirect_words()?[3] as u64;
+            if vk_funnel.bf16_two_plane.is_some() {
+                *ns_out = vk.read_bf16_two_plane_surv_indirect_words()?[3] as u64;
             } else {
                 let mut cnts = vec![0u32; n as usize];
                 let init_sc = vk_funnel

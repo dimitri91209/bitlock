@@ -65,35 +65,35 @@ static __attribute__((always_inline)) void accum_moe_fp16_1wmma_blk64_rdna4(
         bucket_idx = bmeta & 0xFFu;
         dir_sub = (bmeta >> 8u) & 0xFFu;
     }
-    if (dir_sub == LSI4_GPU_TILE_SUBFMT_T0_ZERO || bucket_idx >= num_buckets) {
+    if (dir_sub == LSI4_GPU_TILE_SUBFMT_ZERO || bucket_idx >= num_buckets) {
         return;
     }
 
     u32 bbase = LSI4_MC_HEADER_WORDS + bucket_idx * LSI4_MC_BUCKET_WORDS;
-    u32 cfg4 = __builtin_amdgcn_readfirstlane(mc_plan_u32[bbase + LSI4_MC_BKT_CFG4]);
+    u32 cfg4 = __builtin_amdgcn_readfirstlane(mc_plan_u32[bbase + LSI4_MC_BUCKET_TILE_FORMAT_CFG]);
     u32 raw_sub = cfg4 & 0xFFu;
-    if (raw_sub == LSI4_GPU_TILE_SUBFMT_T0_ZERO) {
+    if (raw_sub == LSI4_GPU_TILE_SUBFMT_ZERO) {
         return;
     }
     u32 s_scf = (cfg4 >> 8u) & 0xFFu;
     u32 va_slices = (cfg4 >> 16u) & 0xFFu;
     u32 aux_stride = ((cfg4 >> 24u) & 0xFFu) * 64u;
-    u32 eff_sub = (raw_sub == LSI4_GPU_TILE_SUBFMT_T5_DYADIC_EXPDELTA_IU8 && va_slices == 7u)
+    u32 eff_sub = (raw_sub == LSI4_GPU_TILE_SUBFMT_DYADIC_EXPDELTA_INT8 && va_slices == 7u)
         ? LSI4_GPU_TILE_SUBFMT_RUNTIME_DYADIC_F16_7
         : raw_sub;
 
     u32 sc_stride = tile_scale_byte_stride(s_scf);
-    u32 p_off = __builtin_amdgcn_readfirstlane(mc_plan_u32[bbase + LSI4_MC_BKT_PLANE_OFF]);
+    u32 p_off = __builtin_amdgcn_readfirstlane(mc_plan_u32[bbase + LSI4_MC_BUCKET_PLANE_OFF]);
 
-    CGPtr<u32> va_base_u32  = ptr_add_g_u32_masked(planes_u32, __builtin_amdgcn_readfirstlane((p_off + mc_plan_u32[bbase + LSI4_MC_BKT_VA_REL_OFF] + t_idx * va_slices * 256u) >> 2u));
-    CGPtr<u32> sc_base_u32  = ptr_add_g_u32_masked(planes_u32, __builtin_amdgcn_readfirstlane((p_off + mc_plan_u32[bbase + LSI4_MC_BKT_SCALE_REL_OFF] + t_idx * sc_stride) >> 2u));
+    CGPtr<u32> va_base_u32  = ptr_add_g_u32_masked(planes_u32, __builtin_amdgcn_readfirstlane((p_off + mc_plan_u32[bbase + LSI4_MC_BUCKET_WEIGHT_SLICE_REL_OFF] + t_idx * va_slices * 256u) >> 2u));
+    CGPtr<u32> sc_base_u32  = ptr_add_g_u32_masked(planes_u32, __builtin_amdgcn_readfirstlane((p_off + mc_plan_u32[bbase + LSI4_MC_BUCKET_SCALE_REL_OFF] + t_idx * sc_stride) >> 2u));
 
     u32 id16 = lane & 15u;
     u32 half = lane >> 4u;
     u32 et = resolve_dyadic_1wmma_etop_rdna4<false>(eff_sub, s_scf, sc_base_u32, id16);
     i32x2 cw_pair = *(CGPtr<i32x2>)ptr_add_g_u32_masked(va_base_u32, 384u + lane * 2u);
 
-    if (eff_sub == LSI4_GPU_TILE_SUBFMT_PRELIM1_FP16_14B) {
+    if (eff_sub == LSI4_GPU_TILE_SUBFMT_FP16_8OCT_14BIT) {
         #pragma unroll
         for (u32 g = 0u; g < 4u; ++g) {
             if (blk64 * 64u + g * 16u < K) {
@@ -109,7 +109,7 @@ static __attribute__((always_inline)) void accum_moe_fp16_1wmma_blk64_rdna4(
         return;
     }
 
-    CGPtr<u32> aux_base_u32 = ptr_add_g_u32_masked(planes_u32, __builtin_amdgcn_readfirstlane((p_off + mc_plan_u32[bbase + LSI4_MC_BKT_AUX_REL_OFF] + t_idx * aux_stride) >> 2u));
+    CGPtr<u32> aux_base_u32 = ptr_add_g_u32_masked(planes_u32, __builtin_amdgcn_readfirstlane((p_off + mc_plan_u32[bbase + LSI4_MC_BUCKET_AUX_REL_OFF] + t_idx * aux_stride) >> 2u));
     u32 hi1w = *ptr_add_g_u32_masked(aux_base_u32, lane);
     bool row_ps = dyadic_1wmma_row_prescaled_rdna4<false>(eff_sub, et);
     u32 ps_mask16 = __builtin_amdgcn_ballot_w32(row_ps) & 0xFFFFu;
@@ -269,7 +269,7 @@ void lsi4_rdna4_moe_gate_up_swiglu_fp16_mc(
                     mc_plan_u32, d_act_nat_tiles_u32, my_act_row, num_b64,
                     hidden_dim, tile_m, half, M_total, cur_acc);
             }
-            u32 cc0 = __builtin_amdgcn_readfirstlane(mc_plan_u32[LSI4_MC_WORD_COMP_CFG0]);
+            u32 cc0 = __builtin_amdgcn_readfirstlane(mc_plan_u32[LSI4_MC_WORD_COMPANION_DTYPE_CFG]);
             bool per_row_c = ((st_fl & LSI4_MC_STATIC_HAS_COMPANION) != 0u)
                 && (((cc0 >> 16u) & 0xFFu) == LSI4_GPU_COMP_SCALE_PER_ROW)
                 && (((cc0 >> 8u) & 0xFFu) == 0u);
@@ -279,8 +279,8 @@ void lsi4_rdna4_moe_gate_up_swiglu_fp16_mc(
             bool ps_unit = false, ps_zero = false;
             u32 ps_nf = 0u;
             f32 ps_val = eval_post_scale_f32_rdna4(
-                __builtin_amdgcn_readfirstlane(pw_k[LSI4_MOE_PROJ_POST_SIG]) << 8u,
-                __builtin_amdgcn_readfirstlane(pw_k[LSI4_MOE_PROJ_POST_EF]),
+                __builtin_amdgcn_readfirstlane(pw_k[LSI4_MOE_PROJ_POST_SCALE_SIG24]) << 8u,
+                __builtin_amdgcn_readfirstlane(pw_k[LSI4_MOE_PROJ_POST_SCALE_EXP_FLAGS]),
                 ps_unit, ps_zero, ps_nf);
 
             f32 c0 = cur_acc[0], c1 = cur_acc[1], c2 = cur_acc[2], c3 = cur_acc[3];

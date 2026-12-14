@@ -13,17 +13,17 @@
 //! `crate::backends::vulkan::VulkanBackend`, and `crate::verification::backend_bench_runner`.
 
 use crate::backends::cpu::{
-    cpu_baost4_sparse_int4_gemm, cpu_fp64_reference_gemm, cpu_native_bf16_gemm_f32,
+    cpu_octave_2of4_clz_sparse_int4_gemm, cpu_fp64_reference_gemm, cpu_native_bf16_gemm_f32,
     cpu_native_bf16_gemv_f32, cpu_nvfp4_inreg_gemm_f32, cpu_nvfp4_inreg_gemv_f32,
-    cpu_tcas_full_bf16_gemm_f32, cpu_tcas_funnel_gemv_f32, ldexp_f32,
+    cpu_full_bf16_gemm_f32, cpu_funnel_gemv_f32, ldexp_f32,
 };
 use crate::backends::hip::HipBackend;
 use crate::backends::vulkan::VulkanBackend;
 use crate::codec::{
     pack_activations_i8_colmajor, pack_bf16_for_gpu_dequant, pack_direct_nvfp4_matrix,
     pack_f32_for_gpu_dequant, pack_matrix_for_gpu_gemm, pack_native_bf16_pairs,
-    pack_tcas_full_bf16_for_gpu_gemm, pack_tcas_funnel_matrix, pack_tcas_funnel_matrix_u32,
-    DirectNvfp4Matrix, TcasFullBf16GpuBuffers, TcasFunnelMatrix,
+    pack_full_bf16_for_gpu_gemm, pack_exact_funnel_matrix, pack_exact_funnel_matrix_u32,
+    DirectNvfp4Matrix, FullBf16GpuBuffers, ExactFunnelMatrix,
 };
 use crate::common::dtypes::FloatFormat;
 use crate::common::float_formats::{bf16_to_f64, f64_to_bf16_bits};
@@ -189,10 +189,10 @@ fn build_gpu_test_vectors() -> (
 ///
 /// Used by: `prepare_shared_verify_fixtures`.
 /// Calls: `splitmix64_next`, `pack_activations_i8_colmajor`, `ldexp_f32`, `pack_native_bf16_pairs`,
-/// `bf16_to_f64`, `pack_tcas_funnel_matrix_u32`.
+/// `bf16_to_f64`, `pack_exact_funnel_matrix_u32`.
 #[allow(clippy::type_complexity)]
 fn build_vocab32k_funnel_bf16_fixture() -> (
-    TcasFunnelMatrix,
+    ExactFunnelMatrix,
     Vec<u32>,
     Vec<i8>,
     Vec<u32>,
@@ -289,7 +289,7 @@ fn build_vocab32k_funnel_bf16_fixture() -> (
         best_rows
     };
 
-    let funnel = pack_tcas_funnel_matrix_u32(FloatFormat::BF16, &w_u32, m, k);
+    let funnel = pack_exact_funnel_matrix_u32(FloatFormat::BF16, &w_u32, m, k);
     (
         funnel,
         nat_pairs,
@@ -307,10 +307,10 @@ fn build_vocab32k_funnel_bf16_fixture() -> (
 /// Build the `[4096, 2048]` `FP32` `ExactFunnel` vocabulary fixture and exact `f64` greedy-argmax oracle.
 ///
 /// Used by: `prepare_shared_verify_fixtures`.
-/// Calls: `splitmix64_next`, `pack_activations_i8_colmajor`, `ldexp_f32`, `pack_tcas_funnel_matrix_u32`.
+/// Calls: `splitmix64_next`, `pack_activations_i8_colmajor`, `ldexp_f32`, `pack_exact_funnel_matrix_u32`.
 #[allow(clippy::type_complexity)]
 fn build_fp32_funnel_fixture() -> (
-    TcasFunnelMatrix,
+    ExactFunnelMatrix,
     Vec<u32>,
     Vec<f32>,
     Vec<usize>,
@@ -387,17 +387,17 @@ fn build_fp32_funnel_fixture() -> (
         best_rows
     };
 
-    let funnel = pack_tcas_funnel_matrix_u32(FloatFormat::F32, &w_u32, m, k);
+    let funnel = pack_exact_funnel_matrix_u32(FloatFormat::F32, &w_u32, m, k);
     (funnel, x_col, x0_f32, true_argmax, m, n, k, act_exp)
 }
 
 /// Build the `[2048, 2048]` `FP64` `ExactFunnel` vocabulary fixture and exact `f64` greedy-argmax oracle.
 ///
 /// Used by: `prepare_shared_verify_fixtures`.
-/// Calls: `splitmix64_next`, `pack_activations_i8_colmajor`, `ldexp_f32`, `pack_tcas_funnel_matrix`.
+/// Calls: `splitmix64_next`, `pack_activations_i8_colmajor`, `ldexp_f32`, `pack_exact_funnel_matrix`.
 #[allow(clippy::type_complexity)]
 fn build_fp64_funnel_fixture() -> (
-    TcasFunnelMatrix,
+    ExactFunnelMatrix,
     Vec<u32>,
     Vec<f32>,
     Vec<usize>,
@@ -477,7 +477,7 @@ fn build_fp64_funnel_fixture() -> (
     for &bits in &w_f64 {
         raw_bytes.extend_from_slice(&bits.to_le_bytes());
     }
-    let funnel = pack_tcas_funnel_matrix(FloatFormat::F64, &raw_bytes, m, k);
+    let funnel = pack_exact_funnel_matrix(FloatFormat::F64, &raw_bytes, m, k);
     (funnel, x_col, x0_f32, true_argmax, m, n, k, act_exp)
 }
 
@@ -485,13 +485,13 @@ fn build_fp64_funnel_fixture() -> (
 ///
 /// Used by: `prepare_shared_verify_fixtures`.
 /// Calls: `splitmix64_next`, `pack_activations_i8_colmajor`, `ldexp_f32`, `pack_direct_nvfp4_matrix`,
-/// `f64_to_bf16_bits`, `pack_tcas_full_bf16_for_gpu_gemm`, `pack_native_bf16_pairs`.
+/// `f64_to_bf16_bits`, `pack_full_bf16_for_gpu_gemm`, `pack_native_bf16_pairs`.
 #[allow(clippy::type_complexity)]
 fn build_nvfp4_and_bf16_2048_fixtures() -> (
     DirectNvfp4Matrix,
     Vec<u32>,
     Vec<f32>,
-    TcasFullBf16GpuBuffers,
+    FullBf16GpuBuffers,
     Vec<u32>,
     Vec<u32>,
     Vec<i8>,
@@ -545,7 +545,7 @@ fn build_nvfp4_and_bf16_2048_fixtures() -> (
         };
     }
     let w_bf16_u32: Vec<u32> = w_bf16_u16.iter().map(|&v| v as u32).collect();
-    let tcas_full_bf16 = pack_tcas_full_bf16_for_gpu_gemm(&w_bf16_u16, m, k);
+    let tcas_full_bf16 = pack_full_bf16_for_gpu_gemm(&w_bf16_u16, m, k);
     let nat_bf16_pairs = pack_native_bf16_pairs(&w_bf16_u16);
 
     (
@@ -583,19 +583,19 @@ fn prepare_shared_verify_fixtures() -> PreparedGpuVerifyFixtures {
     let act_exp = -6i32;
     let gemm1_bufs = pack_matrix_for_gpu_gemm(FloatFormat::BF16, &w_exact, 64, 64, act_exp);
     let x1_col = pack_activations_i8_colmajor(&x_exact, 64, 64);
-    let ref1_cpu = cpu_baost4_sparse_int4_gemm(&gemm1_bufs, &x1_col, 64, act_exp);
+    let ref1_cpu = cpu_octave_2of4_clz_sparse_int4_gemm(&gemm1_bufs, &x1_col, 64, act_exp);
     let ref1_fp64 =
         cpu_fp64_reference_gemm(FloatFormat::BF16, &w_exact, &x_exact, 64, 64, 64, act_exp);
 
     let gemm2_bufs = pack_matrix_for_gpu_gemm(FloatFormat::BF16, &w_mp_bf16, 128, 256, act_exp);
     let x2_col = pack_activations_i8_colmajor(&x_mp_bf16, 256, 64);
-    let ref2_cpu = cpu_baost4_sparse_int4_gemm(&gemm2_bufs, &x2_col, 64, act_exp);
+    let ref2_cpu = cpu_octave_2of4_clz_sparse_int4_gemm(&gemm2_bufs, &x2_col, 64, act_exp);
     let ref2_fp64 =
         cpu_fp64_reference_gemm(FloatFormat::BF16, &w_mp_bf16, &x_mp_bf16, 128, 64, 256, act_exp);
 
     let gemm3_bufs = pack_matrix_for_gpu_gemm(FloatFormat::F32, &w_mp_f32, 64, 128, act_exp);
     let x3_col = pack_activations_i8_colmajor(&x_mp_f32, 128, 64);
-    let ref3_cpu = cpu_baost4_sparse_int4_gemm(&gemm3_bufs, &x3_col, 64, act_exp);
+    let ref3_cpu = cpu_octave_2of4_clz_sparse_int4_gemm(&gemm3_bufs, &x3_col, 64, act_exp);
     let ref3_fp64 =
         cpu_fp64_reference_gemm(FloatFormat::F32, &w_mp_f32, &x_mp_f32, 64, 64, 128, act_exp);
 
@@ -614,15 +614,15 @@ fn prepare_shared_verify_fixtures() -> PreparedGpuVerifyFixtures {
     let v32k_nat_gemv_cpu = cpu_native_bf16_gemv_f32(&v32k_nat_pairs, &v32k_x0_f32, gm, gk);
     let v32k_nat_gemm_cpu =
         cpu_native_bf16_gemm_f32(&v32k_nat_pairs, &v32k_x_col, gm, gn, gk, g_act_exp);
-    let v32k_funnel_gemv_cpu = cpu_tcas_funnel_gemv_f32(&v32k_funnel, &v32k_x0_f32);
+    let v32k_funnel_gemv_cpu = cpu_funnel_gemv_f32(&v32k_funnel, &v32k_x0_f32);
 
     let (fp32_funnel, fp32_x_col, fp32_x0_f32, fp32_true_argmax, f32_m, f32_n, f32_k, f32_act_exp) =
         build_fp32_funnel_fixture();
-    let fp32_funnel_gemv_cpu = cpu_tcas_funnel_gemv_f32(&fp32_funnel, &fp32_x0_f32);
+    let fp32_funnel_gemv_cpu = cpu_funnel_gemv_f32(&fp32_funnel, &fp32_x0_f32);
 
     let (fp64_funnel, fp64_x_col, fp64_x0_f32, fp64_true_argmax, f64_m, f64_n, f64_k, f64_act_exp) =
         build_fp64_funnel_fixture();
-    let fp64_funnel_gemv_cpu = cpu_tcas_funnel_gemv_f32(&fp64_funnel, &fp64_x0_f32);
+    let fp64_funnel_gemv_cpu = cpu_funnel_gemv_f32(&fp64_funnel, &fp64_x0_f32);
     let _fp64_row0_recon = fp64_funnel.reconstruct_row_f64(0);
     let fp64_x0_f64: Vec<f64> = fp64_x0_f32.iter().map(|&v| v as f64).collect();
     let _fp64_row0_eval = fp64_funnel.eval_row_exact_f64(0, &fp64_x0_f64);
@@ -645,7 +645,7 @@ fn prepare_shared_verify_fixtures() -> PreparedGpuVerifyFixtures {
     let nat_2048_gemv_cpu = cpu_native_bf16_gemv_f32(&nat_2048_pairs, &nv_x0_f32, m2k, k2k);
     let nat_2048_gemm_cpu =
         cpu_native_bf16_gemm_f32(&nat_2048_pairs, &nv_x_col, m2k, n2k, k2k, act_2k);
-    let full_2048_cpu = cpu_tcas_full_bf16_gemm_f32(&tcas_full_bf16, &nv_x_col, n2k, act_2k);
+    let full_2048_cpu = cpu_full_bf16_gemm_f32(&tcas_full_bf16, &nv_x_col, n2k, act_2k);
     let full_2048_fp64 = cpu_fp64_reference_gemm(
         FloatFormat::BF16,
         &w_2048_bf16_u32,
@@ -674,18 +674,18 @@ fn prepare_shared_verify_fixtures() -> PreparedGpuVerifyFixtures {
         x3_col,
         ref3_cpu,
         ref3_fp64,
-        v32k_funnel,
-        v32k_nat_pairs,
-        v32k_x_col,
-        v32k_x0_f32,
-        v32k_true_argmax,
-        gm,
-        gn,
-        gk,
-        g_act_exp,
-        v32k_nat_gemv_cpu,
-        v32k_nat_gemm_cpu,
-        v32k_funnel_gemv_cpu,
+        vocab32k_funnel: v32k_funnel,
+        vocab32k_nat_pairs: v32k_nat_pairs,
+        vocab32k_x_col: v32k_x_col,
+        vocab32k_x0_f32: v32k_x0_f32,
+        vocab32k_true_argmax: v32k_true_argmax,
+        gemm_m: gm,
+        gemm_n: gn,
+        gemm_k: gk,
+        gemm_act_exp: g_act_exp,
+        vocab32k_nat_gemv_cpu: v32k_nat_gemv_cpu,
+        vocab32k_nat_gemm_cpu: v32k_nat_gemm_cpu,
+        vocab32k_funnel_gemv_cpu: v32k_funnel_gemv_cpu,
         fp32_funnel,
         fp32_x_col,
         fp32_x0_f32,

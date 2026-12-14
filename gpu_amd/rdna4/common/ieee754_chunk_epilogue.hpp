@@ -231,7 +231,7 @@ static __attribute__((always_inline)) void stage_rdna4_prefill_act_stride36(
         const u32* g_rec = ptr_add_u32_masked(single_src, (gn * num_b64 + blk64) * ACT_TILE_U32_STRIDE);
         lds.act[c_loc][lane] = (gn < N) ? g_rec[lane] : 0u;
         if (lane < 4u) {
-            lds.act[c_loc][32u + lane] = (gn < N) ? g_rec[LSI4_RDNA4_ACT_SX24_WORD + lane] : 0u;
+            lds.act[c_loc][32u + lane] = (gn < N) ? g_rec[LSI4_RDNA4_ACT_SCALE_X24_WORD + lane] : 0u;
         }
     }
     _strict_barrier();
@@ -686,19 +686,19 @@ static __attribute__((always_inline)) Rdna4HoistedMcBuckets2 hoist_mc_buckets2_s
         h.fast_le2 = true;
         if (num_b_tot >= 1u) {
             constexpr u32 B0 = LSI4_MC_HEADER_WORDS;
-            u32 p0 = __builtin_amdgcn_readfirstlane(mc_plan_u32[B0 + LSI4_MC_BKT_PLANE_OFF]);
-            h.b0_va_off  = p0 + __builtin_amdgcn_readfirstlane(mc_plan_u32[B0 + LSI4_MC_BKT_VA_REL_OFF]);
-            h.b0_sc_off  = p0 + __builtin_amdgcn_readfirstlane(mc_plan_u32[B0 + LSI4_MC_BKT_SCALE_REL_OFF]);
-            h.b0_aux_off = p0 + __builtin_amdgcn_readfirstlane(mc_plan_u32[B0 + LSI4_MC_BKT_AUX_REL_OFF]);
-            h.b0_cfg4    = __builtin_amdgcn_readfirstlane(mc_plan_u32[B0 + LSI4_MC_BKT_CFG4]);
+            u32 p0 = __builtin_amdgcn_readfirstlane(mc_plan_u32[B0 + LSI4_MC_BUCKET_PLANE_OFF]);
+            h.b0_va_off  = p0 + __builtin_amdgcn_readfirstlane(mc_plan_u32[B0 + LSI4_MC_BUCKET_WEIGHT_SLICE_REL_OFF]);
+            h.b0_sc_off  = p0 + __builtin_amdgcn_readfirstlane(mc_plan_u32[B0 + LSI4_MC_BUCKET_SCALE_REL_OFF]);
+            h.b0_aux_off = p0 + __builtin_amdgcn_readfirstlane(mc_plan_u32[B0 + LSI4_MC_BUCKET_AUX_REL_OFF]);
+            h.b0_cfg4    = __builtin_amdgcn_readfirstlane(mc_plan_u32[B0 + LSI4_MC_BUCKET_TILE_FORMAT_CFG]);
         }
         if (num_b_tot == 2u) {
             constexpr u32 B1 = LSI4_MC_HEADER_WORDS + LSI4_MC_BUCKET_WORDS;
-            u32 p1 = __builtin_amdgcn_readfirstlane(mc_plan_u32[B1 + LSI4_MC_BKT_PLANE_OFF]);
-            h.b1_va_off  = p1 + __builtin_amdgcn_readfirstlane(mc_plan_u32[B1 + LSI4_MC_BKT_VA_REL_OFF]);
-            h.b1_sc_off  = p1 + __builtin_amdgcn_readfirstlane(mc_plan_u32[B1 + LSI4_MC_BKT_SCALE_REL_OFF]);
-            h.b1_aux_off = p1 + __builtin_amdgcn_readfirstlane(mc_plan_u32[B1 + LSI4_MC_BKT_AUX_REL_OFF]);
-            h.b1_cfg4    = __builtin_amdgcn_readfirstlane(mc_plan_u32[B1 + LSI4_MC_BKT_CFG4]);
+            u32 p1 = __builtin_amdgcn_readfirstlane(mc_plan_u32[B1 + LSI4_MC_BUCKET_PLANE_OFF]);
+            h.b1_va_off  = p1 + __builtin_amdgcn_readfirstlane(mc_plan_u32[B1 + LSI4_MC_BUCKET_WEIGHT_SLICE_REL_OFF]);
+            h.b1_sc_off  = p1 + __builtin_amdgcn_readfirstlane(mc_plan_u32[B1 + LSI4_MC_BUCKET_SCALE_REL_OFF]);
+            h.b1_aux_off = p1 + __builtin_amdgcn_readfirstlane(mc_plan_u32[B1 + LSI4_MC_BUCKET_AUX_REL_OFF]);
+            h.b1_cfg4    = __builtin_amdgcn_readfirstlane(mc_plan_u32[B1 + LSI4_MC_BUCKET_TILE_FORMAT_CFG]);
         }
     }
     return h;
@@ -724,11 +724,11 @@ static __attribute__((always_inline)) void resolve_mc_bucket_ptrs_sgpr_rdna4(
         cfg4    = is_b1 ? hb.b1_cfg4    : hb.b0_cfg4;
     } else {
         u32 s_bbase = __builtin_amdgcn_readfirstlane(LSI4_MC_HEADER_WORDS + bucket_idx * LSI4_MC_BUCKET_WORDS);
-        u32 p_off   = __builtin_amdgcn_readfirstlane(mc_plan_u32[s_bbase + LSI4_MC_BKT_PLANE_OFF]);
-        va_off      = p_off + __builtin_amdgcn_readfirstlane(mc_plan_u32[s_bbase + LSI4_MC_BKT_VA_REL_OFF]);
-        sc_off      = p_off + __builtin_amdgcn_readfirstlane(mc_plan_u32[s_bbase + LSI4_MC_BKT_SCALE_REL_OFF]);
-        aux_off     = p_off + __builtin_amdgcn_readfirstlane(mc_plan_u32[s_bbase + LSI4_MC_BKT_AUX_REL_OFF]);
-        cfg4        = __builtin_amdgcn_readfirstlane(mc_plan_u32[s_bbase + LSI4_MC_BKT_CFG4]);
+        u32 p_off   = __builtin_amdgcn_readfirstlane(mc_plan_u32[s_bbase + LSI4_MC_BUCKET_PLANE_OFF]);
+        va_off      = p_off + __builtin_amdgcn_readfirstlane(mc_plan_u32[s_bbase + LSI4_MC_BUCKET_WEIGHT_SLICE_REL_OFF]);
+        sc_off      = p_off + __builtin_amdgcn_readfirstlane(mc_plan_u32[s_bbase + LSI4_MC_BUCKET_SCALE_REL_OFF]);
+        aux_off     = p_off + __builtin_amdgcn_readfirstlane(mc_plan_u32[s_bbase + LSI4_MC_BUCKET_AUX_REL_OFF]);
+        cfg4        = __builtin_amdgcn_readfirstlane(mc_plan_u32[s_bbase + LSI4_MC_BUCKET_TILE_FORMAT_CFG]);
     }
     out_cfg4 = cfg4;
     u32 scf_0 = (cfg4 >> 8u) & 0xFFu;
@@ -1186,7 +1186,7 @@ static __attribute__((always_inline)) void finish_fast_float_wmma_epilogue_rdna4
     bool run_nat_csr = ((ep_cf & LSI4_MC_CALL_INLINE_CSR) != 0u)
                     && ((st_flags & LSI4_MC_STATIC_HAS_NAT_CSR) != 0u)
                     && !pre_csr_handled;
-    u32 comp_cfg0 = __builtin_amdgcn_readfirstlane(mc_plan_u32[LSI4_MC_WORD_COMP_CFG0]);
+    u32 comp_cfg0 = __builtin_amdgcn_readfirstlane(mc_plan_u32[LSI4_MC_WORD_COMPANION_DTYPE_CFG]);
     bool per_row_comp = ((st_flags & LSI4_MC_STATIC_HAS_COMPANION) != 0u)
                      && (((comp_cfg0 >> 16u) & 0xFFu) == LSI4_GPU_COMP_SCALE_PER_ROW)
                      && (((comp_cfg0 >> 8u) & 0xFFu) == 0u);

@@ -37,7 +37,7 @@ from .cli_runner import (
 _METRICS_EXPORTS = frozenset(
     {
         "DEFAULT_PROMPTS",
-        "STANDARD_ZERO_DIV_BH7_MODELS",
+        "STANDARD_ZERO_DIV_OUTPUT_REFERRED_MODELS",
         "clipped_logit_gap",
         "compare_greedy_outputs",
         "configure_runtime_backend_env",
@@ -67,7 +67,7 @@ __all__ = [
     "DEFAULT_BENCHMARK_PROMPT",
     "DEFAULT_PROMPTS",
     "REPO_ROOT",
-    "STANDARD_ZERO_DIV_BH7_MODELS",
+    "STANDARD_ZERO_DIV_OUTPUT_REFERRED_MODELS",
     "clipped_logit_gap",
     "compare_greedy_outputs",
     "configure_runtime_backend_env",

@@ -287,17 +287,17 @@ def _capture_load_and_dequant_audit():
         state["conversion_errors"] = dict(info_dict.get("conversion_errors") or {})
         return res
 
-    def _wrapped_dq_init(self_op: Any, *args: Any, **kwargs: Any) -> None:
+    def _wrapped_dequantize_init(self_op: Any, *args: Any, **kwargs: Any) -> None:
         state["lsi4_dequantize_instances"] += 1
         orig_dq_init(self_op, *args, **kwargs)
 
-    def _wrapped_dq_convert(self_op: Any, *args: Any, **kwargs: Any) -> Any:
+    def _wrapped_dequantize_convert(self_op: Any, *args: Any, **kwargs: Any) -> Any:
         state["lsi4_dequantize_calls"] += 1
         return orig_dq_convert(self_op, *args, **kwargs)
 
     PreTrainedModel._finalize_model_loading = staticmethod(_wrapped_finalize)  # type: ignore[assignment]
-    Lsi4Dequantize.__init__ = _wrapped_dq_init  # type: ignore[method-assign]
-    Lsi4Dequantize.convert = _wrapped_dq_convert  # type: ignore[method-assign]
+    Lsi4Dequantize.__init__ = _wrapped_dequantize_init  # type: ignore[method-assign]
+    Lsi4Dequantize.convert = _wrapped_dequantize_convert  # type: ignore[method-assign]
     try:
         yield state
     finally:
@@ -409,7 +409,7 @@ def _run_dequantize_true_subworker(req_pt_path: Path) -> dict[str, Any]:
         )
 
     dq_max_weight_diff = 0.0
-    dq_bitwise_exact = True
+    dequantize_bitwise_exact = True
     if dtype_key in ("bf16", "fp16", "fp32"):
         nat_cpu_model, _, _ = load_native_fixture_model(orig_dir, device="cpu")
         nat_sd = nat_cpu_model.state_dict()
@@ -424,9 +424,9 @@ def _run_dequantize_true_subworker(req_pt_path: Path) -> dict[str, Any]:
             diff_v = float((cand_t.to(torch.float32) - nat_c.to(torch.float32)).abs().max().item())
             dq_max_weight_diff = max(dq_max_weight_diff, diff_v)
             if not torch.equal(cand_t.view(torch.uint8), nat_c.view(torch.uint8)):
-                dq_bitwise_exact = False
+                dequantize_bitwise_exact = False
         del nat_cpu_model, nat_sd
-        assert dq_max_weight_diff == 0.0 and dq_bitwise_exact, (
+        assert dq_max_weight_diff == 0.0 and dequantize_bitwise_exact, (
             f"{case_id}: dequantize=True failed bit-exact weight restoration (max_diff={dq_max_weight_diff})"
         )
 
@@ -457,7 +457,7 @@ def _run_dequantize_true_subworker(req_pt_path: Path) -> dict[str, Any]:
         "lsi4_dequantize_converters": dq_conv_count,
         "lsi4_dequantize_calls": int(dq_audit["lsi4_dequantize_calls"]),
         "remaining_lsi4_wrappers": 0,
-        "float_weights_bitwise_exact": dq_bitwise_exact if dtype_key in ("bf16", "fp16", "fp32") else None,
+        "float_weights_bitwise_exact": dequantize_bitwise_exact if dtype_key in ("bf16", "fp16", "fp32") else None,
         "max_float_weight_abs_diff": round(dq_max_weight_diff, 8)
         if dtype_key in ("bf16", "fp16", "fp32")
         else None,
@@ -1094,7 +1094,7 @@ def _run_pure_gpu_vllm_check(vllm_dir: Path, backend: str = "hip") -> dict[str, 
             r_passthrough_w = None
         else:
             # Sub-threshold (`< 16` tiles, e.g. `16x256` = `4` tiles) BF16 routers are intentionally
-            # preserved verbatim `Passthrough` under `Rule #1`'s `bf16_non_d2p` firewall.
+            # preserved verbatim `Passthrough` under `Rule #1`'s `bf16_non_two_plane` firewall.
             assert "model.layers.0.mlp.gate.weight" in out_keys, (
                 "model.layers.0.mlp.gate missing both lsi4_desc and verbatim Passthrough weight"
             )

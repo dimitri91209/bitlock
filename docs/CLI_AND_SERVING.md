@@ -127,7 +127,7 @@ Precedence order: `BITLOCK_*` env vars `<` `--config bitlock.yaml` `<` CLI flags
 - **`quantize` / `slice-safetensors` / `cpu-bench`** — Single-shard `.lsi4` stream quantizer, tensor slicing helper, and host codec microbenchmark.
 
 ### Accuracy & Output-Dtype Policies
-- **`--accuracy-mode compact` (recommended; default in `bitlock.yaml`, alias `bh7`):** Multi-slice integer tiles (`U-D2P-BF16(4)` `subfmt 32` for `BF16`), `-0.0 -> +0.0` dot-invariant canonicalization, and Two-Plane `ExactFunnel` on `lm_head`.
+- **`--accuracy-mode compact` (recommended; default in `bitlock.yaml`, alias `bh7`):** Multi-slice integer tiles (`BF16 two-plane` `subfmt 32` for `BF16`), `-0.0 -> +0.0` dot-invariant canonicalization, and Two-Plane `ExactFunnel` on `lm_head`.
 - **`--accuracy-mode strict` (`--bitwise-strict`; default on raw CLI without `--accuracy-mode` or `--config`):** Preserves `-0.0`, subnormals, `±Inf`, and distinct `NaN` bit payloads everywhere.
 - **`--fp4` & `--disable-*`:** `FP4` (`E2M1`) output planes default off on GPUs without native `FP4` cores (`--fp4=true` enables them; existing `NVFP4` checkpoints always run losslessly). Lock out individual output tiers with `--disable-{fp4,int4,sparse-int4,dense-int4,fp8,int8,bf16,fp16,fp32,f64}` (see [§5](#5-disabling-dtypes--passthrough-behavior) for offline vs. runtime enforcement and `Passthrough` behavior).
 
@@ -149,7 +149,7 @@ BitLock uses a single canonical **9-bit `DisabledDtypesMask`** (`engine/src/comm
 | `2` | `dense_int4` (`--disable-dense-int4`) | Dense / dual `INT4` output planes (`--disable-int4` sets both bits `1` and `2`) |
 | `3` | `fp8` (`--disable-fp8`) | `FP8` (`E4M3` / `E5M2`) output planes |
 | `4` | `int8` (`--disable-int8`) | `INT8` / `UINT8` output planes |
-| `5` | `bf16` (`--disable-bf16`) | `BF16` compressed output planes (`U-D2P-BF16(4)` `subfmt 32`, etc.) |
+| `5` | `bf16` (`--disable-bf16`) | `BF16` compressed output planes (`BF16 two-plane` `subfmt 32`, etc.) |
 | `6` | `fp16` (`--disable-fp16`) | `FP16` compressed output planes |
 | `7` | `fp32` (`--disable-fp32`) | `FP32` compressed output planes |
 | `8` | `f64` (`--disable-f64`) | `FP64` compressed output planes |
@@ -170,7 +170,7 @@ A tensor stays verbatim **`Passthrough`** (`ENC_PASSTHROUGH`, zero compression o
 4. **Role policy:** Small 1D normalization scales/biases (`RMSNorm`/`LayerNorm`), MoE router gates, and tiny metadata tensors stay unquantized verbatim because compressing them saves negligible bytes and adds dispatch overhead.
 
 At runtime, **`Passthrough` tensors run directly on native GPU paths** — never unpacked through scratch buffers and unaffected by disabling compressed output dtypes:
-- **On Vulkan `1.3+` (`BF16`):** Unquantized `BF16` `Passthrough` dense layers (decode & prefill) and `MoE` experts execute through BitLock's **pure-integer `0 OpTypeFloat` `Passthrough` shaders** (`gemv_gemm_bf16_passthrough_int` / `NativeD2pBf16` `VulkanD2pMoeExpertsPlan`), producing bit-for-bit identical (`0 / 192` flips) outputs to quantized `U-D2P-BF16(4)`.
+- **On Vulkan `1.3+` (`BF16`):** Unquantized `BF16` `Passthrough` dense layers (decode & prefill) and `MoE` experts execute through BitLock's **pure-integer `0 OpTypeFloat` `Passthrough` shaders** (`gemv_gemm_bf16_passthrough_int` / `NativeBf16TwoPlane` `VulkanBf16TwoPlaneMoeExpertsPlan`), producing bit-for-bit identical (`0 / 192` flips) outputs to quantized `BF16 two-plane`.
 - **On Vulkan `1.3+` (other dtypes):** Unquantized `FP16`, `FP32`, `FP8`, `INT8`, `GPTQ`, and `NVFP4` `Passthrough` tensors execute directly on native Vulkan `1.3+` compute shaders (`0` PyTorch/ROCm/CUDA required).
 
 ---

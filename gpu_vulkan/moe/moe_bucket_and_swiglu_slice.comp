@@ -67,7 +67,7 @@ layout(push_constant) uniform MoeBucketPush {
     uint top_k;
     uint has_weights;
     uint recip_top_k;
-} pc;
+} push_consts;
 
 // Worst-case at LSI4_VK_SPEC_LOCAL_SIZE_X = 256: 512*4 + 512*4 + 256*4 = 5,120 B << 16,384 B.
 shared uint s_counts[512];
@@ -77,8 +77,8 @@ shared uint s_chunk_eid[LSI4_VK_SPEC_LOCAL_SIZE_X];
 void main() {
     uint lid = gl_LocalInvocationID.x;
     uint wg_sz = LSI4_VK_SPEC_LOCAL_SIZE_X;
-    uint num_exp = pc.num_experts;
-    uint total_r = pc.n_tokens * pc.top_k;
+    uint num_exp = push_consts.num_experts;
+    uint total_r = push_consts.n_tokens * push_consts.top_k;
     bool use_lds_hist = (num_exp <= 512u);
 
     // Self-resetting arrival counter: increment on entry and atomically reset to 0 on exit
@@ -102,7 +102,7 @@ void main() {
     // Pass 1: Parallel histogram over all valid active (token, slot) routes.
     for (uint r = lid; r < total_r; r += wg_sz) {
         int eid = expert_ids_buf.data[r];
-        uint ew_b = (pc.has_weights != 0u) ? expert_weights_buf.data[r] : 0x3F800000u;
+        uint ew_b = (push_consts.has_weights != 0u) ? expert_weights_buf.data[r] : 0x3F800000u;
         bool ok = (eid >= 0) && (uint(eid) < num_exp) && ((ew_b & 0x7FFFFFFFu) != 0u);
         if (ok) {
             if (use_lds_hist) {
@@ -150,13 +150,13 @@ void main() {
     barrier();
 
     // Pass 3: Deterministic ascending-route scatter into sorted_routes_buf[dst] = (tok, r_slot).
-    if (pc.top_k != 0u && total_r != 0u) {
+    if (push_consts.top_k != 0u && total_r != 0u) {
         for (uint r_base = 0u; r_base < total_r; r_base += wg_sz) {
             uint r = r_base + lid;
             uint my_eid = 0xFFFFFFFFu;
             if (r < total_r) {
                 int eid = expert_ids_buf.data[r];
-                uint ew_b = (pc.has_weights != 0u) ? expert_weights_buf.data[r] : 0x3F800000u;
+                uint ew_b = (push_consts.has_weights != 0u) ? expert_weights_buf.data[r] : 0x3F800000u;
                 if ((eid >= 0) && (uint(eid) < num_exp) && ((ew_b & 0x7FFFFFFFu) != 0u)) {
                     my_eid = uint(eid);
                 }
@@ -182,9 +182,9 @@ void main() {
                     }
                 }
                 uint slot_rem = 0u;
-                uint tok_idx = (pc.top_k == 1u)
+                uint tok_idx = (push_consts.top_k == 1u)
                     ? r
-                    : divmod_u32_mul_hi_one_step(r, pc.top_k, pc.recip_top_k, slot_rem);
+                    : divmod_u32_mul_hi_one_step(r, push_consts.top_k, push_consts.recip_top_k, slot_rem);
                 uint dst = base_pos + rank;
                 sorted_routes_buf.data[dst * 2u + 0u] = tok_idx;
                 sorted_routes_buf.data[dst * 2u + 1u] = r;
@@ -228,12 +228,12 @@ layout(push_constant) uniform MoeSwigluSlicePush {
     uint inter_dtype;
     uint down_scale_inv_bits;
     uint flags;
-} pc;
+} push_consts;
 
 void main() {
     uint tile_z = gl_WorkGroupID.z;
     uint active_tiles = counters_buf.data[0];
-    if (tile_z >= active_tiles || pc.inter_dim == 0u) {
+    if (tile_z >= active_tiles || push_consts.inter_dim == 0u) {
         return;
     }
 
@@ -242,18 +242,18 @@ void main() {
     uint route_count = wl.z;
 
     uint col = gl_WorkGroupID.x * LSI4_VK_SPEC_LOCAL_SIZE_X + gl_LocalInvocationID.x;
-    if (col >= pc.inter_dim) {
+    if (col >= push_consts.inter_dim) {
         return;
     }
 
-    uint dt_raw = pc.inter_dtype & 0xFFu;
-    bool scale_is_unit = (pc.down_scale_inv_bits == 0x3F800000u) || (pc.down_scale_inv_bits == 0u);
+    uint dt_raw = push_consts.inter_dtype & 0xFFu;
+    bool scale_is_unit = (push_consts.down_scale_inv_bits == 0x3F800000u) || (push_consts.down_scale_inv_bits == 0u);
     bool write_f32 = (dt_raw == LSI4_GPU_DTYPE_F32) || !scale_is_unit;
 
     for (uint loc = 0u; loc < route_count; ++loc) {
         uint r_pos = route_start + loc;
         uint r_slot = sorted_routes_buf.data[r_pos * 2u + 1u];
-        uint p_idx = r_slot * pc.inter_dim + col;
+        uint p_idx = r_slot * push_consts.inter_dim + col;
 
         uint g_base = p_idx * 4u;
         StickySplitKPartI64 gp = StickySplitKPartI64(
@@ -272,12 +272,12 @@ void main() {
         );
         uint ub = (up.nonfin_bits != 0u) ? up.nonfin_bits : rne_sticky_i64_to_f32_bits(sticky_acc_i64_from_part(up));
 
-        uint sb = eval_swiglu_rounded_f32_bits_vk(gb, ub, pc.inter_dtype);
+        uint sb = eval_swiglu_rounded_f32_bits_vk(gb, ub, push_consts.inter_dtype);
         if (!scale_is_unit) {
-            sb = ieee_f32_mul_bits_int(sb, pc.down_scale_inv_bits);
+            sb = ieee_f32_mul_bits_int(sb, push_consts.down_scale_inv_bits);
         }
 
-        uint out_idx = r_pos * pc.inter_dim + col;
+        uint out_idx = r_pos * push_consts.inter_dim + col;
         if (write_f32) {
             inter_out_buf.data[out_idx] = sb;
         } else {

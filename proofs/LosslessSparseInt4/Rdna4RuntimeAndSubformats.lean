@@ -22,7 +22,7 @@ Copyright (c) 2026 BitLock Maintainers & Contributors
        `Plane-B` preservation + overflow-free `BitVec 64` `Pass-3` `BFP24` products,
        and generalized multi-dtype `Plane-A` (`maxM in {2, 6}`, unified `EXP8_16`
        `exp_bias = 141`) + `FP64` `u8` `-257` block-length bijection + `StickySuperAccI128`
-       `64 x 64 -> 128` `Pass-3` product exactness (`funnel_multidtype_plane_a_and_fp64_lpb7_exact`).
+       `64 x 64 -> 128` `Pass-3` product exactness (`funnel_multidtype_plane_a_and_fp64_plane_b_exact`).
     3. `LosslessSparseInt4.Rdna4VdotAndFloatTrees` (`7` Primary + `111` Supporting):
        Exact `FP32` pre-quantized products (`BF16 x {INT8, UINT8, GPTQ, NVFP4 E2M1}`),
        non-contracted IEEE-754 pairwise reduction trees (`0` FMA /
@@ -71,7 +71,7 @@ export Rdna4PackedFloatUnpack (
   swar_guard_exp_sub_exact
   vPermB32_unpack_byte_pair
   clz32_subnormal_prescale_exact
-  subfmt21PackSm_and_128_shl8
+  bf16SignMant8PackSm_and_128_shl8
 )
 
 -- Re-export Module 8B (`Rdna4SubformatsAndFunnel`) primary & key supporting theorems
@@ -79,7 +79,7 @@ export Rdna4SubformatsAndFunnel (
   eight_octave_de3_tile_bijection_and_byte_bounds
   fp16_twelve_octave_code14_bijection_exact
   funnel_int8_clz_variable_residual_and_u8_block_tail_exact
-  funnel_multidtype_plane_a_and_fp64_lpb7_exact
+  funnel_multidtype_plane_a_and_fp64_plane_b_exact
   eight_octave_canonical_formats_valid
   eight_octave_tile_byte_bounds_exact
   packEightOctaveSmDeSplit_bijection
@@ -100,7 +100,7 @@ export Rdna4VdotAndFloatTrees (
   rdna4_wave32_vdot_permlanex16_eq_wmma_col0_exact
   moe_stage_bf16_rne_and_self_resetting_counter_exact
   rdna4_halfwave_8col_vdot_eq_masked_wmma_col0
-  rdna4_cyclic_staggeru_prewmma_csr_and_moe_fp32_combine_exact
+  rdna4_cyclic_staggered_unit_prewmma_csr_and_moe_fp32_combine_exact
   rdna4_sticky_acc_i32_no_overflow_and_single_final_rne_exact
   encodeExactFp32FromInt_exact
   fp32_24bit_endpoint_exact
@@ -121,12 +121,12 @@ export Rdna4VdotAndFloatTrees (
   wrapBlk64Fin_bijection
   wrapBlk64_pow2_eq_and
   mt128_wave_uniformity
-  subfmt21_low_etop_zero_outliers
-  subfmt21_nat_csr_outlier_implies_eTop_ge_15
+  bf16_sign_mant8_low_etop_zero_outliers
+  bf16_sign_mant8_nat_csr_outlier_implies_eTop_ge_15
   wtTile_coord_bijection
-  patchWtS8Pair_spec
-  patchWtS8Tile_exact
-  patchWtS8TileList_exact
+  patchWeightSignedInt8Pair_spec
+  patchWeightSignedInt8Tile_exact
+  patchWeightSignedInt8TileList_exact
   gpuCombineFp32TorchStageRne_eq_pytorch_active
   gpuCombineFp32TorchStageRne_eq_pytorch_ieee
   combineFp32_valid_nonNegZero_and_guards

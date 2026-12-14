@@ -30,7 +30,7 @@ use lsi4::stream::{
     ensure_rlimit_nofile_4096, inspect_lsi4_streaming, parse_disabled_dtypes_csv,
     parse_safetensors_header, parse_v3_payload_directory, quantize_safetensors_streaming,
     quantize_safetensors_streaming_v3, verify_lsi4_against_safetensors, Lsi4V3StreamOpts,
-    MemBudget, MmapLsi4File, TensorMeta, TensorRole, TensorRuntimeDesc, CODEC_TCAS_V3,
+    MemBudget, MmapLsi4File, TensorMeta, TensorRole, TensorRuntimeDesc, CODEC_BITLOCK_V3,
     DESC_FLAG_HAS_INPUT_SCALE, DESC_FLAG_HAS_SCALE2, DESC_FLAG_IS_MULTI_CHUNK_PLANES, DISABLE_BF16,
     DISABLE_DENSE_INT4, DISABLE_F64, DISABLE_FP16, DISABLE_FP32, DISABLE_FP4, DISABLE_FP8,
     DISABLE_INT4, DISABLE_INT8, DISABLE_SPARSE_INT4, DTYPE_CODE_U4_PACKED, LSI4_END_MAGIC,
@@ -317,7 +317,7 @@ fn test_individual_dtype_disable_filters_both_formats() {
                     ext
                 );
             }
-            // `verify_auto` validates EVERY plane in CODEC_TCAS_V3 against `DisabledDtypesMask`!
+            // `verify_auto` validates EVERY plane in CODEC_BITLOCK_V3 against `DisabledDtypesMask`!
             let ver = verify_auto(out_p.to_str().unwrap(), in_st.to_str().unwrap(), true).unwrap();
             assert_eq!(ver["outcome_lossless_match"].as_bool(), Some(true));
 
@@ -331,12 +331,12 @@ fn test_individual_dtype_disable_filters_both_formats() {
     // Verify `sparse-int4`, `dense-int4`, and `fp4` decoupling:
     // - `--disable-sparse-int4` forbids T1 sparse while keeping T2 dense active.
     let ins_no_sparse = inspect_lsi4_streaming(dir.join("sparse_int4.lsi4").to_str().unwrap()).unwrap();
-    assert_eq!(ins_no_sparse.tops_tiers.tier_blocks[1], 0, "T1 sparse must be 0 when disabled");
-    assert!(ins_no_sparse.tops_tiers.tier_blocks[2] > 0, "T2 dense/fp4 must still work when only sparse-int4 disabled");
+    assert_eq!(ins_no_sparse.quant_tiers.tier_blocks[1], 0, "T1 sparse must be 0 when disabled");
+    assert!(ins_no_sparse.quant_tiers.tier_blocks[2] > 0, "T2 dense/fp4 must still work when only sparse-int4 disabled");
 
     // - `--disable-dense-int4` keeps T1 sparse active and emits 0 DenseInt4 (`I4`/`U4`) planes while FP4 remains allowed.
     let ins_no_dense = inspect_lsi4_streaming(dir.join("dense_int4.lsi4").to_str().unwrap()).unwrap();
-    assert!(ins_no_dense.tops_tiers.tier_blocks[1] > 0, "T1 sparse must still work when only dense-int4 disabled");
+    assert!(ins_no_dense.quant_tiers.tier_blocks[1] > 0, "T1 sparse must still work when only dense-int4 disabled");
 
     // - `--disable-dense-int4` + `--disable-fp4` forces bucket 2 (`T2` + `DIRECT_NVFP4`) to 0 while keeping T1 sparse active!
     let no_dense_or_fp4 = dir.join("no_dense_or_fp4.lsi4");
@@ -354,8 +354,8 @@ fn test_individual_dtype_disable_filters_both_formats() {
     quantize_model_streaming(&opts_ndf).unwrap();
     verify_auto(no_dense_or_fp4.to_str().unwrap(), in_st.to_str().unwrap(), true).unwrap();
     let ins_ndf = inspect_lsi4_streaming(no_dense_or_fp4.to_str().unwrap()).unwrap();
-    assert_eq!(ins_ndf.tops_tiers.tier_blocks[2], 0, "T2 dense+fp4 must be 0 when both disabled");
-    assert!(ins_ndf.tops_tiers.tier_blocks[1] > 0, "T1 sparse must stay active when dense-int4+fp4 disabled");
+    assert_eq!(ins_ndf.quant_tiers.tier_blocks[2], 0, "T2 dense+fp4 must be 0 when both disabled");
+    assert!(ins_ndf.quant_tiers.tier_blocks[1] > 0, "T1 sparse must stay active when dense-int4+fp4 disabled");
 
     // - 100% 2:4-sparse Nvfp4 (`[0x9, 0x5, 0, 0]` = -0.5, +3.0) under `--disable-fp4` must remain verbatim native Nvfp4 Passthrough!
     let sparse_fp4_st = dir.join("sparse_fp4_orig.safetensors");
@@ -395,7 +395,7 @@ fn test_individual_dtype_disable_filters_both_formats() {
         } else {
             let ins_sp = inspect_lsi4_streaming(out_p.to_str().unwrap()).unwrap();
             assert_eq!(
-                ins_sp.tops_tiers.tier_blocks[..7],
+                ins_sp.quant_tiers.tier_blocks[..7],
                 [0u64; 7],
                 "sparse Nvfp4 under --disable-fp4 must keep 0 blocks in T0..T6 on .lsi4"
             );
@@ -1374,7 +1374,7 @@ fn test_stage2_exact_funnel_scoping_plane_b_and_bounded_multichunk() {
         let (orig_metas, _) = parse_safetensors_header(mmap.hdr_json_bytes()).unwrap();
         for entry in mmap.footer_entries() {
             let (chdr, _orig_len, slice) = mmap.chunk_payload_slice_v3(entry).unwrap();
-            if chdr.base.codec != CODEC_TCAS_V3 {
+            if chdr.base.codec != CODEC_BITLOCK_V3 {
                 continue;
             }
             let tname = &orig_metas[chdr.base.tensor_id as usize].name;
@@ -1749,9 +1749,9 @@ fn test_nvfp4_pack_quantized_and_fp8_compression_config_and_gptq() {
                 0
             );
             assert!(
-                (d_q.tensor_scale_s2 - 0.25).abs() < 1e-6,
-                "lsi4 tensor_scale_s2={}",
-                d_q.tensor_scale_s2
+                (d_q.tensor_scale_secondary - 0.25).abs() < 1e-6,
+                "lsi4 tensor_scale_secondary={}",
+                d_q.tensor_scale_secondary
             );
             assert_eq!(d_q.flags & DESC_FLAG_HAS_SCALE2, DESC_FLAG_HAS_SCALE2);
             assert_eq!(
@@ -2325,10 +2325,10 @@ fn test_phase3b3_multilayer_downstream_alpha_and_exec_meta_packaging() {
 #[test]
 fn test_phase3b3_canonical_preswizzled_gptq_nvfp4_fp8_int8_codec() {
     use lsi4::codec::{
-        decode_tcas_v3, encode_canonical_fp8_matrix_core, encode_canonical_gptq_awq_matrix_core,
+        decode_bitlock_v3, encode_canonical_fp8_matrix_core, encode_canonical_gptq_awq_matrix_core,
         encode_canonical_int8_matrix_core, encode_canonical_nvfp4_matrix_core,
         parse_gpu_exec_meta_from_payload, parse_swizzled_tile_plane_header, v3_plane_slice,
-        DisabledDtypesMask, DtypeCode, PLANE_FLAG_SWIZZLED_EV_OD, TILE_SUBFMT_T2_ASYM_AFFINE_IU4,
+        DisabledDtypesMask, DtypeCode, PLANE_FLAG_SWIZZLED_EVEN_ODD, TILE_SUBFMT_ASYM_AFFINE_INT4,
     };
     use lsi4::common::float_formats::{e2m1_nib_to_f32, f32_to_ue4m3_byte_exact, ue4m3_to_f32};
     use lsi4::runtime_exec::{Lsi4Runtime, LSI4_DTYPE_BF16, LSI4_DTYPE_F32};
@@ -2386,10 +2386,10 @@ fn test_phase3b3_canonical_preswizzled_gptq_nvfp4_fp8_int8_codec() {
     let (_, g_ents) = parse_v3_payload_directory(&enc_gptq.payload).unwrap();
     let sw_ent = g_ents
         .iter()
-        .find(|e| (e.plane_flags & PLANE_FLAG_SWIZZLED_EV_OD) != 0)
+        .find(|e| (e.plane_flags & PLANE_FLAG_SWIZZLED_EVEN_ODD) != 0)
         .unwrap();
     let shdr = parse_swizzled_tile_plane_header(v3_plane_slice(&enc_gptq.payload, sw_ent).unwrap()).unwrap();
-    assert_eq!(shdr.subfmt, TILE_SUBFMT_T2_ASYM_AFFINE_IU4);
+    assert_eq!(shdr.subfmt, TILE_SUBFMT_ASYM_AFFINE_INT4);
     assert!(parse_gpu_exec_meta_from_payload(&enc_gptq.payload).unwrap().is_some());
 
     let x_f32: Vec<f32> = (0..k).map(|j| ((j % 13) as f32 - 6.0) * 0.25).collect();
@@ -2458,7 +2458,7 @@ fn test_phase3b3_canonical_preswizzled_gptq_nvfp4_fp8_int8_codec() {
     .unwrap();
     assert!(enc_desc_act.payload.len() <= m * k * 2);
     let mut dec_da = Vec::new();
-    decode_tcas_v3(&enc_desc_act.desc, &enc_desc_act.payload, &mut dec_da).unwrap();
+    decode_bitlock_v3(&enc_desc_act.desc, &enc_desc_act.payload, &mut dec_da).unwrap();
     for rg in 0..m {
         for kg in 0..k {
             let g = g_idx_perm[kg] as usize;
@@ -2501,7 +2501,7 @@ fn test_phase3b3_canonical_preswizzled_gptq_nvfp4_fp8_int8_codec() {
     let enc_nvfp4 = encode_canonical_nvfp4_matrix_core(
         &packed_nvfp4,
         &ue4m3_scales,
-        Some(0.25), // 1 / wgs = 4.0 folded offline into tensor_scale_s2
+        Some(0.25), // 1 / wgs = 4.0 folded offline into tensor_scale_secondary
         m_nv,
         k_nv,
         DisabledDtypesMask(0),
@@ -2510,7 +2510,7 @@ fn test_phase3b3_canonical_preswizzled_gptq_nvfp4_fp8_int8_codec() {
     .unwrap();
     assert!(!enc_nvfp4.passthrough_preferred);
     assert!(enc_nvfp4.payload.len() <= packed_nvfp4.len() + ue4m3_scales.len());
-    assert_eq!(enc_nvfp4.desc.tensor_scale_s2, 4.0f32);
+    assert_eq!(enc_nvfp4.desc.tensor_scale_secondary, 4.0f32);
     assert!(parse_gpu_exec_meta_from_payload(&enc_nvfp4.payload).unwrap().is_some());
     let x_nv_f32: Vec<f32> = (0..k_nv).map(|j| ((j % 13) as f32 - 6.0) * 0.25).collect();
     let x_nv_bf16: Vec<u8> = x_nv_f32
@@ -4022,7 +4022,7 @@ fn test_phase65_unaligned_k16_raw_passthrough_gpu_parity() {
             d.m_rows = m as u32;
             d.k_cols = k as u32;
             d.num_experts = 1;
-            d.tensor_scale_s2 = 1.0;
+            d.tensor_scale_secondary = 1.0;
             d.post_scale_f32 = 1.0;
             d.input_scale_f32 = 1.0;
             d
@@ -4149,7 +4149,7 @@ fn test_phase65_unaligned_k16_raw_passthrough_gpu_parity() {
             &w_scram_f64,
         );
 
-        // 2) NVFP4 (`LSI4_DTYPE_NVFP4`, `LSI4_SCALE_PER_BLK16` `F8_E4M3` scales + `tensor_scale_s2`).
+        // 2) NVFP4 (`LSI4_DTYPE_NVFP4`, `LSI4_SCALE_PER_BLK16` `F8_E4M3` scales + `tensor_scale_secondary`).
         let nv_codes: [u8; 8] = [0, 1, 2, 3, 4, 9, 10, 12]; // {0, 0.5, 1.0, 1.5, 2.0, -0.5, -1.0, -2.0}
         let mut nv_packed = vec![0u8; m * (k / 2)];
         let mut nv_sc_bytes = vec![0u8; m * (k / 16)];
@@ -4177,7 +4177,7 @@ fn test_phase65_unaligned_k16_raw_passthrough_gpu_parity() {
             }
         }
         let mut d_nv = make_base_desc(LSI4_DTYPE_NVFP4, 1, 0);
-        d_nv.tensor_scale_s2 = nv_s2;
+        d_nv.tensor_scale_secondary = nv_s2;
         d_nv.planes_byte_len = nv_packed.len() as u64;
         run_gpu_case(
             &rt_fast,
@@ -4293,8 +4293,8 @@ fn test_phase65_moe_fp32_n1_vdot_parity_and_speed() {
     use common::{gpu_is_idle, GPU_TEST_MUTEX};
     use lsi4::codec::descriptor_types::{
         parse_swizzled_tile_plane_header, parse_v3_payload_directory, v3_plane_slice, AccuracyMode,
-        DisabledDtypesMask, DtypeCode, TcasV3EncodeSpec, TransformKind, PLANE_FLAG_CSR_PATCH,
-        PLANE_FLAG_H64, PLANE_FLAG_SWIZZLED_EV_OD,
+        DisabledDtypesMask, DtypeCode, BitLockV3EncodeSpec, TransformKind, PLANE_FLAG_CSR_PATCH,
+        PLANE_FLAG_H64, PLANE_FLAG_SWIZZLED_EVEN_ODD,
     };
     use lsi4::codec::gpu_execution_metadata::parse_gpu_exec_meta_from_payload;
     use lsi4::codec::orthogonal_transforms::block64_rademacher_signs;
@@ -4303,7 +4303,7 @@ fn test_phase65_moe_fp32_n1_vdot_parity_and_speed() {
         Lsi4MoeExpertTriplet, Lsi4MoeProjInput, Lsi4Runtime, LSI4_BACKEND_HIP,
         LSI4_MEM_ALL_HIP_DEVICE, LSI4_MEM_HIP_DATA_HOST_DESC,
     };
-    use lsi4::tops_cascade::encode_tcas_v3;
+    use lsi4::codec::encode_bitlock_v3;
     use std::sync::atomic::Ordering::Relaxed;
     use std::time::Instant;
 
@@ -4342,13 +4342,13 @@ fn test_phase65_moe_fp32_n1_vdot_parity_and_speed() {
         for &v in f32_vals {
             raw.extend_from_slice(&v.to_le_bytes());
         }
-        let spec = TcasV3EncodeSpec {
+        let spec = BitLockV3EncodeSpec {
             native_dtype: DtypeCode::F32,
             role,
             m_rows,
             k_cols,
             num_experts,
-            accuracy_mode: AccuracyMode::OutputReferredBH7,
+            accuracy_mode: AccuracyMode::OutputReferred,
             activation_dtype: LSI4_DTYPE_F32,
             disabled_dtypes: DisabledDtypesMask(0),
             bitwise_strict: false,
@@ -4356,7 +4356,7 @@ fn test_phase65_moe_fp32_n1_vdot_parity_and_speed() {
             sign_seed_u64: sign_seed,
             ..Default::default()
         };
-        let enc = encode_tcas_v3(&spec, &raw).expect("encode_tcas_v3 FP32 MoE failed");
+        let enc = encode_bitlock_v3(&spec, &raw).expect("encode_bitlock_v3 FP32 MoE failed");
         assert!(
             !enc.passthrough_preferred && enc.payload.len() < raw.len(),
             "expected strictly compressed V3 payload ({} >= {})",
@@ -4371,10 +4371,10 @@ fn test_phase65_moe_fp32_n1_vdot_parity_and_speed() {
         let mut subfmts = Vec::new();
         let mut any_csr = false;
         for e in &entries {
-            if (e.plane_flags & PLANE_FLAG_SWIZZLED_EV_OD) != 0 {
+            if (e.plane_flags & PLANE_FLAG_SWIZZLED_EVEN_ODD) != 0 {
                 let sl = v3_plane_slice(payload, e).unwrap();
                 let hdr = parse_swizzled_tile_plane_header(sl).unwrap();
-                subfmts.push((hdr.subfmt, hdr.va_slices, (e.plane_flags & PLANE_FLAG_H64) != 0));
+                subfmts.push((hdr.subfmt, hdr.weight_slice_count, (e.plane_flags & PLANE_FLAG_H64) != 0));
             }
             if (e.plane_flags & PLANE_FLAG_CSR_PATCH) != 0 {
                 any_csr = true;
@@ -5044,14 +5044,14 @@ fn test_phase65_moe_fp32_n1_vdot_parity_and_speed() {
         for &v in &w_sub13 {
             raw_13.extend_from_slice(&v.to_le_bytes());
         }
-        let enc_sub13 = encode_tcas_v3(
-            &TcasV3EncodeSpec {
+        let enc_sub13 = encode_bitlock_v3(
+            &BitLockV3EncodeSpec {
                 native_dtype: DtypeCode::F32,
                 role: TensorRole::MoeExpert3D,
                 m_rows: m_d as u32,
                 k_cols: k_d as u32,
                 num_experts: num_e as u32,
-                accuracy_mode: AccuracyMode::OutputReferredBH7,
+                accuracy_mode: AccuracyMode::OutputReferred,
                 activation_dtype: LSI4_DTYPE_F32,
                 disabled_dtypes: DisabledDtypesMask(lsi4::common::disable_flags::DISABLE_DENSE_INT4),
                 ..Default::default()
@@ -5164,7 +5164,7 @@ fn test_phase65_moe_int_n1_vdot_parity_and_speed() {
     use common::{gpu_is_idle, GPU_TEST_MUTEX};
     use lsi4::codec::descriptor_types::{
         parse_swizzled_tile_plane_header, parse_v3_payload_directory, v3_plane_slice, AccuracyMode,
-        DisabledDtypesMask, DtypeCode, TcasV3EncodeSpec, PLANE_FLAG_SWIZZLED_EV_OD,
+        DisabledDtypesMask, DtypeCode, BitLockV3EncodeSpec, PLANE_FLAG_SWIZZLED_EVEN_ODD,
     };
     use lsi4::common::dtypes::{
         FloatFormat, LSI4_DTYPE_BF16, LSI4_DTYPE_F32, LSI4_DTYPE_F8_E4M3, LSI4_DTYPE_I32,
@@ -5182,7 +5182,7 @@ fn test_phase65_moe_int_n1_vdot_parity_and_speed() {
         LSI4_MEM_HIP_DATA_HOST_DESC, LSI4_SCALE_BLOCK2D_INV, LSI4_SCALE_GROUP_WISE,
         LSI4_SCALE_PER_BLK16, LSI4_SCALE_PER_ROW,
     };
-    use lsi4::tops_cascade::encode_tcas_v3;
+    use lsi4::codec::encode_bitlock_v3;
     use std::sync::atomic::Ordering::Relaxed;
     use std::time::Instant;
 
@@ -5215,7 +5215,7 @@ fn test_phase65_moe_int_n1_vdot_parity_and_speed() {
         let (_, entries) = parse_v3_payload_directory(payload).unwrap();
         let mut subs = Vec::new();
         for e in &entries {
-            if (e.plane_flags & PLANE_FLAG_SWIZZLED_EV_OD) != 0 {
+            if (e.plane_flags & PLANE_FLAG_SWIZZLED_EVEN_ODD) != 0 {
                 let sl = v3_plane_slice(payload, e).unwrap();
                 let hdr = parse_swizzled_tile_plane_header(sl).unwrap();
                 if !subs.contains(&hdr.subfmt) {
@@ -5306,14 +5306,14 @@ fn test_phase65_moe_int_n1_vdot_parity_and_speed() {
         };
 
         let encode_fp8_v3 = |raw: &[u8], role: TensorRole, num_e: u32, m: u32, k: u32| {
-            let enc = encode_tcas_v3(
-                &TcasV3EncodeSpec {
+            let enc = encode_bitlock_v3(
+                &BitLockV3EncodeSpec {
                     native_dtype: DtypeCode::F8E4M3,
                     role,
                     m_rows: m,
                     k_cols: k,
                     num_experts: num_e,
-                    accuracy_mode: AccuracyMode::OutputReferredBH7,
+                    accuracy_mode: AccuracyMode::OutputReferred,
                     activation_dtype: LSI4_DTYPE_BF16,
                     disabled_dtypes: DisabledDtypesMask(0),
                     companion_flags: DESC_FLAG_HAS_WEIGHT_SCALE_INV,
@@ -5321,7 +5321,7 @@ fn test_phase65_moe_int_n1_vdot_parity_and_speed() {
                 },
                 raw,
             )
-            .expect("encode_tcas_v3 FP8 MoE failed");
+            .expect("encode_bitlock_v3 FP8 MoE failed");
             assert!(
                 !enc.passthrough_preferred && enc.payload.len() < raw.len(),
                 "expected compressed FP8 V3 payload ({} >= {})",
@@ -5695,23 +5695,23 @@ fn test_phase65_moe_int_n1_vdot_parity_and_speed() {
         };
 
         let encode_nvfp4_v3 = |raw: &[u8], role: TensorRole, num_e: u32, m: u32, k: u32| {
-            let enc = encode_tcas_v3(
-                &TcasV3EncodeSpec {
+            let enc = encode_bitlock_v3(
+                &BitLockV3EncodeSpec {
                     native_dtype: DtypeCode::Nvfp4,
                     role,
                     m_rows: m,
                     k_cols: k,
                     num_experts: num_e,
-                    accuracy_mode: AccuracyMode::OutputReferredBH7,
+                    accuracy_mode: AccuracyMode::OutputReferred,
                     activation_dtype: LSI4_DTYPE_BF16,
                     disabled_dtypes: DisabledDtypesMask(0),
-                    tensor_scale_s2: nv_s2,
+                    tensor_scale_secondary: nv_s2,
                     companion_flags: DESC_FLAG_HAS_SCALE | DESC_FLAG_HAS_SCALE2,
                     ..Default::default()
                 },
                 raw,
             )
-            .expect("encode_tcas_v3 NVFP4 MoE failed");
+            .expect("encode_bitlock_v3 NVFP4 MoE failed");
             assert!(
                 !enc.passthrough_preferred && enc.payload.len() < raw.len(),
                 "expected compressed NVFP4 V3 payload ({} >= {})",
@@ -6087,14 +6087,14 @@ fn test_phase65_moe_int_n1_vdot_parity_and_speed() {
         };
 
         let encode_int8_v3 = |raw: &[u8], role: TensorRole, num_e: u32, m: u32, k: u32| {
-            let enc = encode_tcas_v3(
-                &TcasV3EncodeSpec {
+            let enc = encode_bitlock_v3(
+                &BitLockV3EncodeSpec {
                     native_dtype: DtypeCode::I8,
                     role,
                     m_rows: m,
                     k_cols: k,
                     num_experts: num_e,
-                    accuracy_mode: AccuracyMode::OutputReferredBH7,
+                    accuracy_mode: AccuracyMode::OutputReferred,
                     activation_dtype: LSI4_DTYPE_BF16,
                     disabled_dtypes: DisabledDtypesMask(0),
                     companion_flags: DESC_FLAG_HAS_SCALE,
@@ -6102,7 +6102,7 @@ fn test_phase65_moe_int_n1_vdot_parity_and_speed() {
                 },
                 raw,
             )
-            .expect("encode_tcas_v3 INT8 MoE failed");
+            .expect("encode_bitlock_v3 INT8 MoE failed");
             assert!(
                 !enc.passthrough_preferred && enc.payload.len() < raw.len(),
                 "expected compressed INT8 V3 payload ({} >= {})",
@@ -6439,7 +6439,7 @@ fn test_phase65_moe_int_n1_vdot_parity_and_speed() {
             d.k_cols = k;
             d.num_experts = num_exp;
             d.planes_byte_len = byte_len as u64;
-            d.tensor_scale_s2 = 1.0;
+            d.tensor_scale_secondary = 1.0;
             d.post_scale_f32 = 1.0;
             d.input_scale_f32 = 1.0;
             d

@@ -64,7 +64,7 @@ pub const LSI4_DTYPE_U8: u8 = 8;
 pub const LSI4_DTYPE_I4_PACKED: u8 = 9;
 
 /// Packed 4-bit micro-scaled floating-point format (`10`) with 1 sign bit, 2 exponent bits, and 1 mantissa bit.
-/// Used by: `DtypeCode::Nvfp4`, `TcasInputFormat::Nvfp4`, and `dtype_elem_bits`.
+/// Used by: `DtypeCode::Nvfp4`, `CascadeInputFormat::Nvfp4`, and `dtype_elem_bits`.
 /// Calls: None (constant).
 pub const LSI4_DTYPE_NVFP4: u8 = 10;
 
@@ -234,7 +234,7 @@ pub const DTYPE_CODE_OTHER: u8 = LSI4_DTYPE_OTHER;
 /// 8-bit floating-point bit layout so quantization and dequantization routines operate on exact
 /// integer bit fields without intermediate rounding.
 ///
-/// Used by: `FloatSpec`, `DtypeCode::to_float_format`, `TcasInputFormat`, and `crate::common::float_formats`.
+/// Used by: `FloatSpec`, `DtypeCode::to_float_format`, `CascadeInputFormat`, and `crate::common::float_formats`.
 /// Calls: `FloatFormat::spec`, `FloatFormat::short_name`, `FloatFormat::safetensors_dtype`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum FloatFormat {
@@ -288,7 +288,7 @@ impl FloatFormat {
     /// bit-layout specification (`1 + e_bits + p_bits == total_bits`), and `n_slices` satisfies
     /// `4 * n_slices - 1 >= 1 + p_bits` so signed/unsigned 4-bit slicing spans every mantissa bit.
     ///
-    /// Used by: `TcasInputFormat::dtype_code` and `crate::common::float_formats`.
+    /// Used by: `CascadeInputFormat::dtype_code` and `crate::common::float_formats`.
     /// Calls: None (pure table lookup).
     #[inline]
     pub const fn spec(self) -> FloatSpec {
@@ -413,7 +413,7 @@ impl FloatFormat {
 
     /// Convert a numeric `Lsi4DtypeCode` (`1..=6`) into its corresponding `FloatFormat`.
     ///
-    /// Used by: `TcasInputFormat::from_dtype_code` and container chunk decoders.
+    /// Used by: `CascadeInputFormat::from_dtype_code` and container chunk decoders.
     /// Calls: None (integer match).
     #[inline]
     pub const fn from_dtype_code(code: u8) -> Option<Self> {
@@ -431,28 +431,28 @@ impl FloatFormat {
 
 /// Unified input format enum covering native floating-point formats and 4-bit micro-scaled `NVFP4`.
 ///
-/// Used by: `DtypeCode::to_tcas_input_format` and legacy/streaming tier-cascade chunk codecs.
+/// Used by: `DtypeCode::to_cascade_input_format` and legacy/streaming tier-cascade chunk codecs.
 /// Calls: `FloatFormat::spec`, `FloatFormat::from_dtype_code`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum TcasInputFormat {
+pub enum CascadeInputFormat {
     /// Standard IEEE-754 or 8-bit floating-point tensor format (`codes 1..=6`).
     Float(FloatFormat),
     /// Packed 4-bit `E2M1` micro-scaled floating-point tensor format (`code 10`).
     Nvfp4,
 }
 
-impl From<FloatFormat> for TcasInputFormat {
-    /// Wrap a `FloatFormat` inside `TcasInputFormat::Float`.
+impl From<FloatFormat> for CascadeInputFormat {
+    /// Wrap a `FloatFormat` inside `CascadeInputFormat::Float`.
     ///
-    /// Used by: Generic codec entrypoints accepting `impl Into<TcasInputFormat>`.
+    /// Used by: Generic codec entrypoints accepting `impl Into<CascadeInputFormat>`.
     /// Calls: None.
     #[inline]
     fn from(fmt: FloatFormat) -> Self {
-        TcasInputFormat::Float(fmt)
+        CascadeInputFormat::Float(fmt)
     }
 }
 
-impl TcasInputFormat {
+impl CascadeInputFormat {
     /// Return the canonical numeric `dtype_code` (`1..=6` or `10`) for this input format.
     ///
     /// Used by: Chunk header serialization.
@@ -460,22 +460,22 @@ impl TcasInputFormat {
     #[inline]
     pub const fn dtype_code(self) -> u8 {
         match self {
-            TcasInputFormat::Float(ff) => ff.spec().dtype_code,
-            TcasInputFormat::Nvfp4 => LSI4_DTYPE_NVFP4,
+            CascadeInputFormat::Float(ff) => ff.spec().dtype_code,
+            CascadeInputFormat::Nvfp4 => LSI4_DTYPE_NVFP4,
         }
     }
 
-    /// Reconstruct a `TcasInputFormat` from its numeric `dtype_code` (`1..=6` or `10`).
+    /// Reconstruct a `CascadeInputFormat` from its numeric `dtype_code` (`1..=6` or `10`).
     ///
     /// Used by: Chunk header deserialization.
     /// Calls: `FloatFormat::from_dtype_code`.
     #[inline]
     pub const fn from_dtype_code(code: u8) -> Option<Self> {
         if code == LSI4_DTYPE_NVFP4 {
-            Some(TcasInputFormat::Nvfp4)
+            Some(CascadeInputFormat::Nvfp4)
         } else {
             match FloatFormat::from_dtype_code(code) {
-                Some(ff) => Some(TcasInputFormat::Float(ff)),
+                Some(ff) => Some(CascadeInputFormat::Float(ff)),
                 None => None,
             }
         }
@@ -488,7 +488,7 @@ impl TcasInputFormat {
 /// `TensorRuntimeDesc` and `V3PlaneEntry` bytes require zero translation across Rust, C++, and Python.
 ///
 /// Used by: `crate::common::{float_formats, disable_flags, safetensors_header, gpu_abi_layout}` and tests.
-/// Calls: `FloatFormat` and `TcasInputFormat` conversion helpers.
+/// Calls: `FloatFormat` and `CascadeInputFormat` conversion helpers.
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum DtypeCode {
@@ -703,7 +703,7 @@ impl DtypeCode {
 
     /// Convert floating-point `DtypeCode` variants (`1..=6`) to `FloatFormat`, or `None` for integer/4-bit types.
     ///
-    /// Used by: `to_tcas_input_format` and floating-point bit-field codecs.
+    /// Used by: `to_cascade_input_format` and floating-point bit-field codecs.
     /// Calls: None.
     #[inline]
     pub const fn to_float_format(self) -> Option<FloatFormat> {
@@ -718,16 +718,16 @@ impl DtypeCode {
         }
     }
 
-    /// Convert floating-point and `Nvfp4` variants into `TcasInputFormat`.
+    /// Convert floating-point and `Nvfp4` variants into `CascadeInputFormat`.
     ///
     /// Used by: Streaming v0.2/v0.3 codec bridges.
     /// Calls: `DtypeCode::to_float_format`.
     #[inline]
-    pub const fn to_tcas_input_format(self) -> Option<TcasInputFormat> {
+    pub const fn to_cascade_input_format(self) -> Option<CascadeInputFormat> {
         match self {
-            Self::Nvfp4 => Some(TcasInputFormat::Nvfp4),
+            Self::Nvfp4 => Some(CascadeInputFormat::Nvfp4),
             _ => match self.to_float_format() {
-                Some(ff) => Some(TcasInputFormat::Float(ff)),
+                Some(ff) => Some(CascadeInputFormat::Float(ff)),
                 None => None,
             },
         }

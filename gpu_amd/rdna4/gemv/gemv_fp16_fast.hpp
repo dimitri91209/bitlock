@@ -256,7 +256,7 @@ static __attribute__((always_inline)) void run_fused_gemv_fp16_dyadic_n1_fast_rd
     u32 cend_pf = safe_csr_ro[safe_rm0 + 1u];
 
     bool is_uni_sub23 = fast_aligned_x && (tile_dir_u32 == nullptr) && (num_b_tot == 1u)
-        && ((hb.b0_cfg4 & 0xFFu) == LSI4_GPU_TILE_SUBFMT_PRELIM1_FP16_14B)
+        && ((hb.b0_cfg4 & 0xFFu) == LSI4_GPU_TILE_SUBFMT_FP16_8OCT_14BIT)
         && (((hb.b0_cfg4 >> 8u) & 0xFFu) == LSI4_GPU_TILE_SCALE_EXP8_16);
 
     f32 my_sum = 0.0f;
@@ -282,7 +282,7 @@ static __attribute__((always_inline)) void run_fused_gemv_fp16_dyadic_n1_fast_rd
                 t_idx = __builtin_amdgcn_readfirstlane(td_s[tile_id * 2u + 0u]);
                 u32 bmeta = __builtin_amdgcn_readfirstlane(td_s[tile_id * 2u + 1u]);
                 bucket_idx = bmeta & 0xFFu;
-                if (((bmeta >> 8u) & 0xFFu) == LSI4_GPU_TILE_SUBFMT_T0_ZERO) continue;
+                if (((bmeta >> 8u) & 0xFFu) == LSI4_GPU_TILE_SUBFMT_ZERO) continue;
             }
             if (bucket_idx >= num_b_tot) continue;
 
@@ -292,12 +292,12 @@ static __attribute__((always_inline)) void run_fused_gemv_fp16_dyadic_n1_fast_rd
                 hb, planes_u32, mc_plan_u32, bucket_idx, t_idx,
                 cfg4, va_base_u32, sc_base_u32, aux_base_u32);
             u32 raw_sub = cfg4 & 0xFFu;
-            if (raw_sub == LSI4_GPU_TILE_SUBFMT_T0_ZERO) continue;
-            u32 eff_sub = (raw_sub == LSI4_GPU_TILE_SUBFMT_T5_DYADIC_EXPDELTA_IU8)
+            if (raw_sub == LSI4_GPU_TILE_SUBFMT_ZERO) continue;
+            u32 eff_sub = (raw_sub == LSI4_GPU_TILE_SUBFMT_DYADIC_EXPDELTA_INT8)
                 ? LSI4_GPU_TILE_SUBFMT_RUNTIME_DYADIC_F16_7 : raw_sub;
             u32 scf_0 = (cfg4 >> 8u) & 0xFFu;
 
-            if (eff_sub == LSI4_GPU_TILE_SUBFMT_T5_DIRECT_8OCT_IU8_IU4_SP4) {
+            if (eff_sub == LSI4_GPU_TILE_SUBFMT_DIRECT_8OCT_INT8_INT4_SPARSE4) {
                 bool sc_exp8 = (scf_0 == LSI4_GPU_TILE_SCALE_EXP8_16);
                 bool sc_none = (scf_0 == LSI4_GPU_TILE_SCALE_NONE);
                 u32 et = sc_exp8 ? ((sc_base_u32[id16 >> 2u] >> ((id16 & 3u) << 3u)) & 0xFFu) : 1u;
@@ -332,7 +332,7 @@ static __attribute__((always_inline)) void run_fused_gemv_fp16_dyadic_n1_fast_rd
                 }
             } else {
                 CGPtr<u64> va_p64 = (CGPtr<u64>)ptr_add_g_u32_masked(va_base_u32, lane * 2u);
-                if (__builtin_expect(eff_sub == LSI4_GPU_TILE_SUBFMT_PRELIM1_FP16_14B, 1)) {
+                if (__builtin_expect(eff_sub == LSI4_GPU_TILE_SUBFMT_FP16_8OCT_14BIT, 1)) {
                     i32x4 a0, a1, a2, a3;
                     load_raw_act_blk64_quad_g_rdna4<false>(
                         x_nat_raw_u32, 0u, blk64, half, s_K, act_dt, fast_aligned_x, a0, a1, a2, a3);
@@ -589,7 +589,7 @@ static __attribute__((always_inline)) void run_fused_gemv_fp16_dyadic_fast_rdna4
             t_idx = __builtin_amdgcn_readfirstlane(tile_dir_u32[tile_id * 2u + 0u]);
             u32 bmeta = __builtin_amdgcn_readfirstlane(tile_dir_u32[tile_id * 2u + 1u]);
             bucket_idx = bmeta & 0xFFu;
-            if (((bmeta >> 8u) & 0xFFu) == LSI4_GPU_TILE_SUBFMT_T0_ZERO) continue;
+            if (((bmeta >> 8u) & 0xFFu) == LSI4_GPU_TILE_SUBFMT_ZERO) continue;
         }
         if (bucket_idx >= num_b_tot) continue;
 
@@ -599,12 +599,12 @@ static __attribute__((always_inline)) void run_fused_gemv_fp16_dyadic_fast_rdna4
             hb, planes_u32, mc_plan_u32, bucket_idx, t_idx,
             cfg4, va_base_u32, sc_base_u32, aux_base_u32);
         u32 raw_sub = cfg4 & 0xFFu;
-        if (raw_sub == LSI4_GPU_TILE_SUBFMT_T0_ZERO) continue;
-        u32 eff_sub = (raw_sub == LSI4_GPU_TILE_SUBFMT_T5_DYADIC_EXPDELTA_IU8)
+        if (raw_sub == LSI4_GPU_TILE_SUBFMT_ZERO) continue;
+        u32 eff_sub = (raw_sub == LSI4_GPU_TILE_SUBFMT_DYADIC_EXPDELTA_INT8)
             ? LSI4_GPU_TILE_SUBFMT_RUNTIME_DYADIC_F16_7 : raw_sub;
         u32 scf_0 = (cfg4 >> 8u) & 0xFFu;
 
-        if (eff_sub == LSI4_GPU_TILE_SUBFMT_T5_DIRECT_8OCT_IU8_IU4_SP4) {
+        if (eff_sub == LSI4_GPU_TILE_SUBFMT_DIRECT_8OCT_INT8_INT4_SPARSE4) {
             bool sc_exp8 = (scf_0 == LSI4_GPU_TILE_SCALE_EXP8_16);
             bool sc_none = (scf_0 == LSI4_GPU_TILE_SCALE_NONE);
             u32 et = sc_exp8 ? ((sc_base_u32[id16 >> 2u] >> ((id16 & 3u) << 3u)) & 0xFFu) : 1u;
@@ -646,7 +646,7 @@ static __attribute__((always_inline)) void run_fused_gemv_fp16_dyadic_fast_rdna4
             u64 nw01 = va_p64[128u], nw23 = va_p64[160u];
             u64 cw64 = va_p64[192u];
 
-            if (__builtin_expect(eff_sub == LSI4_GPU_TILE_SUBFMT_PRELIM1_FP16_14B, 1)) {
+            if (__builtin_expect(eff_sub == LSI4_GPU_TILE_SUBFMT_FP16_8OCT_14BIT, 1)) {
                 u32 et = resolve_dyadic_1wmma_etop_rdna4<false>(eff_sub, scf_0, sc_base_u32, id16);
                 #pragma unroll
                 for (u32 g = 0u; g < 4u; ++g) {

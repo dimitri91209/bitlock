@@ -285,7 +285,7 @@ static __attribute__((always_inline)) void splitk_reduce_epilogue_common(
     u32 row_sc_dt = 0u;
     if (mc_plan_u32 != nullptr) {
         u32 st_flags = opaque_u32_v(mc_plan_u32[LSI4_MC_WORD_STATIC_FLAGS]);
-        u32 cfg0 = opaque_u32_v(mc_plan_u32[LSI4_MC_WORD_COMP_CFG0]);
+        u32 cfg0 = opaque_u32_v(mc_plan_u32[LSI4_MC_WORD_COMPANION_DTYPE_CFG]);
         if ((st_flags & LSI4_MC_STATIC_HAS_COMPANION) != 0u
             && ((cfg0 >> 16u) & 0xFFu) == LSI4_GPU_COMP_SCALE_PER_ROW
             && ((cfg0 >> 8u) & 0xFFu) == 0u) {
@@ -493,7 +493,7 @@ static __attribute__((always_inline)) void splitk_reduce_sticky_epilogue_common(
     u32 st_flags = 0u;
     if (mc_plan_u32 != nullptr) {
         st_flags = opaque_u32_v(mc_plan_u32[LSI4_MC_WORD_STATIC_FLAGS]);
-        u32 cfg0 = opaque_u32_v(mc_plan_u32[LSI4_MC_WORD_COMP_CFG0]);
+        u32 cfg0 = opaque_u32_v(mc_plan_u32[LSI4_MC_WORD_COMPANION_DTYPE_CFG]);
         if ((st_flags & LSI4_MC_STATIC_HAS_COMPANION) != 0u
             && ((cfg0 >> 16u) & 0xFFu) == LSI4_GPU_COMP_SCALE_PER_ROW
             && ((cfg0 >> 8u) & 0xFFu) == 0u) {

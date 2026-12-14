@@ -417,7 +417,7 @@ static __attribute__((always_inline)) void run_fused_gemv_prequant_raw_or_fp8_rd
         out_row_stride);
 
     u32 st_fl0 = mc_plan_u32[LSI4_MC_WORD_STATIC_FLAGS];
-    u32 comp_c0_init = mc_plan_u32[LSI4_MC_WORD_COMP_CFG0];
+    u32 comp_c0_init = mc_plan_u32[LSI4_MC_WORD_COMPANION_DTYPE_CFG];
     u32 nat_dt0 = mc_plan_u32[LSI4_MC_WORD_NATIVE_DTYPE] & 0xFFu;
     u32 act_dt0 = dtypes_packed & 0xFFu;
     bool nt0 = false;
@@ -452,7 +452,7 @@ static __attribute__((always_inline)) void run_fused_gemv_prequant_raw_or_fp8_rd
         u32 hdr_subfmt_mask = 0u;
         #pragma clang loop unroll(disable)
         for (u32 b = 0u; b < nb0; ++b) {
-            u32 cfg4 = __builtin_amdgcn_readfirstlane(mc_plan_u32[LSI4_MC_HEADER_WORDS + b * LSI4_MC_BUCKET_WORDS + LSI4_MC_BKT_CFG4]);
+            u32 cfg4 = __builtin_amdgcn_readfirstlane(mc_plan_u32[LSI4_MC_HEADER_WORDS + b * LSI4_MC_BUCKET_WORDS + LSI4_MC_BUCKET_TILE_FORMAT_CFG]);
             hdr_subfmt_mask |= (1u << (cfg4 & 31u));
         }
         if ((hdr_subfmt_mask & (1u << 25u)) != 0u) {
@@ -460,7 +460,7 @@ static __attribute__((always_inline)) void run_fused_gemv_prequant_raw_or_fp8_rd
                 ? master_lut_arg
                 : load_desc_ptr_g_u32_v3(mc_plan_u32, LSI4_MC_WORD_MASTER_LUT_PTR_LO);
             if (master_lut != nullptr) {
-                stage_lut_1burst_rdna4<32u>(lds.lut_pq, master_lut, LSI4_LUT_OFF_FP8_DE3_I32, tid_init);
+                stage_lut_1burst_rdna4<32u>(lds.lut_pq, master_lut, LSI4_LUT_OFF_FP8_DELTA_EXP3_I32, tid_init);
             }
         }
     }
@@ -578,22 +578,22 @@ static __attribute__((always_inline)) void run_fused_gemv_prequant_raw_or_fp8_rd
                                 t_idx = __builtin_amdgcn_readfirstlane(tile_dir_u32_wg[tile_id * 2u + 0u]);
                                 u32 bmeta = __builtin_amdgcn_readfirstlane(tile_dir_u32_wg[tile_id * 2u + 1u]);
                                 bucket_idx = bmeta & 0xFFu;
-                                if (((bmeta >> 8u) & 0xFFu) == LSI4_GPU_TILE_SUBFMT_T0_ZERO) continue;
+                                if (((bmeta >> 8u) & 0xFFu) == LSI4_GPU_TILE_SUBFMT_ZERO) continue;
                             }
                             if (bucket_idx >= mc_plan_u32[LSI4_MC_WORD_BUCKET_COUNT]) continue;
                             u32 s_bbase = __builtin_amdgcn_readfirstlane(LSI4_MC_HEADER_WORDS + bucket_idx * LSI4_MC_BUCKET_WORDS);
-                            u32 cfg4 = __builtin_amdgcn_readfirstlane(mc_plan_u32[s_bbase + LSI4_MC_BKT_CFG4]);
-                            u32 cfg5 = __builtin_amdgcn_readfirstlane(mc_plan_u32[s_bbase + LSI4_MC_BKT_CFG5]);
+                            u32 cfg4 = __builtin_amdgcn_readfirstlane(mc_plan_u32[s_bbase + LSI4_MC_BUCKET_TILE_FORMAT_CFG]);
+                            u32 cfg5 = __builtin_amdgcn_readfirstlane(mc_plan_u32[s_bbase + LSI4_MC_BUCKET_ELEM_BASIS_CFG]);
                             u32 e_sub = cfg4 & 0xFFu;
                             u32 scf_0 = (cfg4 >> 8u) & 0xFFu;
                             u32 edt_0 = cfg5 & 0xFFu;
                             u32 va_slices = (cfg4 >> 16u) & 0xFFu;
                             u32 aux_stride = ((cfg4 >> 24u) & 0xFFu) * 64u;
-                            u32 p_off = __builtin_amdgcn_readfirstlane(mc_plan_u32[s_bbase + LSI4_MC_BKT_PLANE_OFF]);
+                            u32 p_off = __builtin_amdgcn_readfirstlane(mc_plan_u32[s_bbase + LSI4_MC_BUCKET_PLANE_OFF]);
                             u32 sc_stride = (scf_0 == 5u) ? 16u : ((scf_0 == 4u) ? 128u : 0u);
-                            va_w_off = opaque_u32_v((p_off + mc_plan_u32[s_bbase + LSI4_MC_BKT_VA_REL_OFF] + t_idx * va_slices * 256u) >> 2u);
-                            sc_w_off = opaque_u32_v((p_off + mc_plan_u32[s_bbase + LSI4_MC_BKT_SCALE_REL_OFF] + t_idx * sc_stride) >> 2u);
-                            aux_w_off = opaque_u32_v((p_off + mc_plan_u32[s_bbase + LSI4_MC_BKT_AUX_REL_OFF] + t_idx * aux_stride) >> 2u);
+                            va_w_off = opaque_u32_v((p_off + mc_plan_u32[s_bbase + LSI4_MC_BUCKET_WEIGHT_SLICE_REL_OFF] + t_idx * va_slices * 256u) >> 2u);
+                            sc_w_off = opaque_u32_v((p_off + mc_plan_u32[s_bbase + LSI4_MC_BUCKET_SCALE_REL_OFF] + t_idx * sc_stride) >> 2u);
+                            aux_w_off = opaque_u32_v((p_off + mc_plan_u32[s_bbase + LSI4_MC_BUCKET_AUX_REL_OFF] + t_idx * aux_stride) >> 2u);
                             u32 nl_0 = (e_sub == 25u) ? 2u : 1u;
                             s_bkt_pk = __builtin_amdgcn_readfirstlane(e_sub | (scf_0 << 8u) | (edt_0 << 16u) | (nl_0 << 24u));
                             u32 lane_p = opaque_u32_v(__builtin_amdgcn_workitem_id_x() & 31u);
@@ -826,12 +826,12 @@ static __attribute__((always_inline)) void run_fused_gemv_prequant_raw_or_fp8_rd
                                                 CGPtr<u32> sc_base_u32 = ptr_add_g_u32_masked(planes_u32, sc_w_off);
                                                 u32 e_top = (sc_base_u32[lane >> 2u] >> ((lane & 3u) << 3u)) & 0xFFu;
                                                 if (e_top == 0u) d_val = 0LL;
-                                                else row_d_exp += (i32)e_top - ((eff_sub == LSI4_GPU_TILE_SUBFMT_PRELIM1_FP8_7B) ? 17 : 141);
+                                                else row_d_exp += (i32)e_top - ((eff_sub == LSI4_GPU_TILE_SUBFMT_FP8_8OCT_7BIT) ? 17 : 141);
                                             }
                                         }
 
                                         u32 g_col = s_kg_div_gs_g;
-                                        u32 comp_c0_l = sub64_c_wg ? opaque_u32_v(mc_plan_u32[LSI4_MC_WORD_COMP_CFG0]) : 0u;
+                                        u32 comp_c0_l = sub64_c_wg ? opaque_u32_v(mc_plan_u32[LSI4_MC_WORD_COMPANION_DTYPE_CFG]) : 0u;
                                         u32 comp_s_mode_l = opaque_u32_v((comp_c0_l >> 16u) & 0xFFu);
                                         u32 sc_cols_l = (!IS_FP8_SWIZ && sub64_c_wg) ? opaque_u32_v(mc_plan_u32[LSI4_MC_WORD_SCALE_COLS]) : 0u;
                                         if constexpr (!IS_FP8_SWIZ) {
@@ -913,7 +913,7 @@ static __attribute__((always_inline)) void run_fused_gemv_prequant_raw_or_fp8_rd
                                         if ((s_g & 1u) == 0u) {
                                             term_f32 = csr_cv[it];
                                             CGPtr<u32> csr_sc_p = sub64_c_wg ? load_desc_ptr_g_u32_v3(mc_plan_u32, LSI4_MC_WORD_SCALE_PTR_LO) : nullptr;
-                                            u32 csr_c0 = sub64_c_wg ? opaque_u32_v(mc_plan_u32[LSI4_MC_WORD_COMP_CFG0]) : 0u;
+                                            u32 csr_c0 = sub64_c_wg ? opaque_u32_v(mc_plan_u32[LSI4_MC_WORD_COMPANION_DTYPE_CFG]) : 0u;
                                             u32 csr_sm = opaque_u32_v((csr_c0 >> 16u) & 0xFFu);
                                             if (sub64_c_wg && csr_sc_p != nullptr && csr_sm != LSI4_GPU_COMP_SCALE_NONE) {
                                                 m_ptr = csr_sc_p;
@@ -965,7 +965,7 @@ static __attribute__((always_inline)) void run_fused_gemv_prequant_raw_or_fp8_rd
                                                 term_f32 = my_chunk_f32;
                                                 m_ptr = row_sc_ptr;
                                                 m_idx = rm_c;
-                                                m_dt = mc_plan_u32[LSI4_MC_WORD_COMP_CFG0] & 0xFFu;
+                                                m_dt = mc_plan_u32[LSI4_MC_WORD_COMPANION_DTYPE_CFG] & 0xFFu;
                                                 op_fl = 1u | 4u;
                                             }
                                         }
@@ -1183,25 +1183,25 @@ static __attribute__((always_inline)) void run_fused_gemv_prequant_int_swiz_subf
                     t_idx = __builtin_amdgcn_readfirstlane(tile_dir_u32[tile_id * 2u + 0u]);
                     u32 bmeta = __builtin_amdgcn_readfirstlane(tile_dir_u32[tile_id * 2u + 1u]);
                     bucket_idx = bmeta & 0xFFu;
-                    if (((bmeta >> 8u) & 0xFFu) == LSI4_GPU_TILE_SUBFMT_T0_ZERO) continue;
+                    if (((bmeta >> 8u) & 0xFFu) == LSI4_GPU_TILE_SUBFMT_ZERO) continue;
                 }
                 if (bucket_idx >= nb_bkt) continue;
 
                 u32 s_bbase = __builtin_amdgcn_readfirstlane(LSI4_MC_HEADER_WORDS + bucket_idx * LSI4_MC_BUCKET_WORDS);
-                u32 cfg4 = __builtin_amdgcn_readfirstlane(mc_plan_u32[s_bbase + LSI4_MC_BKT_CFG4]);
-                if ((cfg4 & 0xFFu) == LSI4_GPU_TILE_SUBFMT_T0_ZERO) continue;
+                u32 cfg4 = __builtin_amdgcn_readfirstlane(mc_plan_u32[s_bbase + LSI4_MC_BUCKET_TILE_FORMAT_CFG]);
+                if ((cfg4 & 0xFFu) == LSI4_GPU_TILE_SUBFMT_ZERO) continue;
                 u32 scf_0 = (cfg4 >> 8u) & 0xFFu;
                 u32 va_slices = (cfg4 >> 16u) & 0xFFu;
-                u32 p_off = __builtin_amdgcn_readfirstlane(mc_plan_u32[s_bbase + LSI4_MC_BKT_PLANE_OFF]);
+                u32 p_off = __builtin_amdgcn_readfirstlane(mc_plan_u32[s_bbase + LSI4_MC_BUCKET_PLANE_OFF]);
                 u32 sc_stride = (scf_0 == LSI4_GPU_TILE_SCALE_EXP8_16) ? 16u : 0u;
                 CGPtr<u32> va_ptr = ptr_add_g_u32_masked(
                     planes_u32,
-                    __builtin_amdgcn_readfirstlane((p_off + mc_plan_u32[s_bbase + LSI4_MC_BKT_VA_REL_OFF] + t_idx * va_slices * 256u) >> 2u));
+                    __builtin_amdgcn_readfirstlane((p_off + mc_plan_u32[s_bbase + LSI4_MC_BUCKET_WEIGHT_SLICE_REL_OFF] + t_idx * va_slices * 256u) >> 2u));
                 u32 e_top_m = 141u;
                 if (scf_0 == LSI4_GPU_TILE_SCALE_EXP8_16 && lane < 16u) {
                     CGPtr<u32> sc_ptr = ptr_add_g_u32_masked(
                         planes_u32,
-                        __builtin_amdgcn_readfirstlane((p_off + mc_plan_u32[s_bbase + LSI4_MC_BKT_SCALE_REL_OFF] + t_idx * sc_stride) >> 2u));
+                        __builtin_amdgcn_readfirstlane((p_off + mc_plan_u32[s_bbase + LSI4_MC_BUCKET_SCALE_REL_OFF] + t_idx * sc_stride) >> 2u));
                     e_top_m = (sc_ptr[lane >> 2u] >> ((lane & 3u) << 3u)) & 0xFFu;
                 }
 
@@ -1282,7 +1282,7 @@ static __attribute__((always_inline)) void run_fused_gemv_prequant_int_swiz_subf
         if ((s_pq_cfg & 2u) != 0u) {
             CGPtr<u32> row_sc_ptr = load_desc_ptr_g_u32_v3(mc_plan_u32, LSI4_MC_WORD_SCALE_PTR_LO);
             if (row_sc_ptr != nullptr) {
-                u32 sc_dt = mc_plan_u32[LSI4_MC_WORD_COMP_CFG0] & 0xFFu;
+                u32 sc_dt = mc_plan_u32[LSI4_MC_WORD_COMPANION_DTYPE_CFG] & 0xFFu;
                 acc_f32 = ieee_f32_mul_rdna4(acc_f32, load_prequant_aux_f32_bits_rdna4(row_sc_ptr, rm, sc_dt));
             }
         }
@@ -1436,7 +1436,7 @@ static __attribute__((always_inline)) void run_fused_gemv_prequant_sig24_rdna4(
         out_row_stride);
 
     u32 st_fl0 = mc_plan_u32[LSI4_MC_WORD_STATIC_FLAGS];
-    u32 comp_c0_init = mc_plan_u32[LSI4_MC_WORD_COMP_CFG0];
+    u32 comp_c0_init = mc_plan_u32[LSI4_MC_WORD_COMPANION_DTYPE_CFG];
     u32 nat_dt0 = mc_plan_u32[LSI4_MC_WORD_NATIVE_DTYPE] & 0xFFu;
     u32 act_dt0 = dtypes_packed & 0xFFu;
     bool hc0 = ((st_fl0 & LSI4_MC_STATIC_HAS_COMPANION) != 0u);
@@ -1458,10 +1458,10 @@ static __attribute__((always_inline)) void run_fused_gemv_prequant_sig24_rdna4(
         bool all_sf7 = (nb_chk > 0u);
         #pragma clang loop unroll(disable)
         for (u32 b = 0u; b < nb_chk; ++b) {
-            u32 c4 = __builtin_amdgcn_readfirstlane(mc_plan_u32[LSI4_MC_HEADER_WORDS + b * LSI4_MC_BUCKET_WORDS + LSI4_MC_BKT_CFG4]);
+            u32 c4 = __builtin_amdgcn_readfirstlane(mc_plan_u32[LSI4_MC_HEADER_WORDS + b * LSI4_MC_BUCKET_WORDS + LSI4_MC_BUCKET_TILE_FORMAT_CFG]);
             u32 sf = c4 & 0xFFu;
             u32 scf = (c4 >> 8u) & 0xFFu;
-            if (!(sf == 0u || (sf == LSI4_GPU_TILE_SUBFMT_T4_WMMA_IU8_DENSE && (scf == 0u || scf == LSI4_GPU_TILE_SCALE_EXP8_16)))) {
+            if (!(sf == 0u || (sf == LSI4_GPU_TILE_SUBFMT_DENSE_INT8 && (scf == 0u || scf == LSI4_GPU_TILE_SCALE_EXP8_16)))) {
                 all_sf7 = false;
             }
         }
@@ -1574,22 +1574,22 @@ static __attribute__((always_inline)) void run_fused_gemv_prequant_sig24_rdna4(
                             t_idx = __builtin_amdgcn_readfirstlane(tile_dir_u32_wg[tile_id * 2u + 0u]);
                             u32 bmeta = __builtin_amdgcn_readfirstlane(tile_dir_u32_wg[tile_id * 2u + 1u]);
                             bucket_idx = bmeta & 0xFFu;
-                            if (((bmeta >> 8u) & 0xFFu) == LSI4_GPU_TILE_SUBFMT_T0_ZERO) continue;
+                            if (((bmeta >> 8u) & 0xFFu) == LSI4_GPU_TILE_SUBFMT_ZERO) continue;
                         }
                         if (bucket_idx >= mc_plan_u32[LSI4_MC_WORD_BUCKET_COUNT]) continue;
                         u32 s_bbase = __builtin_amdgcn_readfirstlane(LSI4_MC_HEADER_WORDS + bucket_idx * LSI4_MC_BUCKET_WORDS);
-                        u32 cfg4 = __builtin_amdgcn_readfirstlane(mc_plan_u32[s_bbase + LSI4_MC_BKT_CFG4]);
-                        u32 cfg5 = __builtin_amdgcn_readfirstlane(mc_plan_u32[s_bbase + LSI4_MC_BKT_CFG5]);
+                        u32 cfg4 = __builtin_amdgcn_readfirstlane(mc_plan_u32[s_bbase + LSI4_MC_BUCKET_TILE_FORMAT_CFG]);
+                        u32 cfg5 = __builtin_amdgcn_readfirstlane(mc_plan_u32[s_bbase + LSI4_MC_BUCKET_ELEM_BASIS_CFG]);
                         u32 e_sub = cfg4 & 0xFFu;
                         u32 scf_0 = (cfg4 >> 8u) & 0xFFu;
                         u32 edt_0 = cfg5 & 0xFFu;
                         u32 va_slices = (cfg4 >> 16u) & 0xFFu;
                         u32 aux_stride = ((cfg4 >> 24u) & 0xFFu) * 64u;
-                        u32 p_off = __builtin_amdgcn_readfirstlane(mc_plan_u32[s_bbase + LSI4_MC_BKT_PLANE_OFF]);
+                        u32 p_off = __builtin_amdgcn_readfirstlane(mc_plan_u32[s_bbase + LSI4_MC_BUCKET_PLANE_OFF]);
                         u32 sc_stride = (scf_0 == 5u) ? 16u : ((scf_0 == 4u) ? 128u : 0u);
-                        va_w_off = opaque_u32_v(__builtin_amdgcn_readfirstlane((p_off + mc_plan_u32[s_bbase + LSI4_MC_BKT_VA_REL_OFF] + t_idx * va_slices * 256u) >> 2u));
-                        sc_w_off = opaque_u32_v((p_off + mc_plan_u32[s_bbase + LSI4_MC_BKT_SCALE_REL_OFF] + t_idx * sc_stride) >> 2u);
-                        aux_w_off = opaque_u32_v(__builtin_amdgcn_readfirstlane((p_off + mc_plan_u32[s_bbase + LSI4_MC_BKT_AUX_REL_OFF] + t_idx * aux_stride) >> 2u));
+                        va_w_off = opaque_u32_v(__builtin_amdgcn_readfirstlane((p_off + mc_plan_u32[s_bbase + LSI4_MC_BUCKET_WEIGHT_SLICE_REL_OFF] + t_idx * va_slices * 256u) >> 2u));
+                        sc_w_off = opaque_u32_v((p_off + mc_plan_u32[s_bbase + LSI4_MC_BUCKET_SCALE_REL_OFF] + t_idx * sc_stride) >> 2u);
+                        aux_w_off = opaque_u32_v(__builtin_amdgcn_readfirstlane((p_off + mc_plan_u32[s_bbase + LSI4_MC_BUCKET_AUX_REL_OFF] + t_idx * aux_stride) >> 2u));
                         u32 nl_0 = (e_sub == 10u || e_sub == 12u) ? 2u : 1u;
                         s_bkt_pk = __builtin_amdgcn_readfirstlane(e_sub | (scf_0 << 8u) | (edt_0 << 16u) | (nl_0 << 24u));
                         asm volatile("" : "+s"(s_bkt_pk));
@@ -1693,7 +1693,7 @@ static __attribute__((always_inline)) void run_fused_gemv_prequant_sig24_rdna4(
                                 bool repeat_odd_g = false;
                                 bool emit_g = false;
 
-                                u32 comp_c0_l = sub64_c_wg ? opaque_u32_v(mc_plan_u32[LSI4_MC_WORD_COMP_CFG0]) : 0u;
+                                u32 comp_c0_l = sub64_c_wg ? opaque_u32_v(mc_plan_u32[LSI4_MC_WORD_COMPANION_DTYPE_CFG]) : 0u;
                                 u32 comp_s_mode_l = opaque_u32_v((comp_c0_l >> 16u) & 0xFFu);
                                 u32 sc_cols_l = sub64_c_wg ? opaque_u32_v(mc_plan_u32[LSI4_MC_WORD_SCALE_COLS]) : 0u;
                                 u32 g_col = kg_div_gs_v;
@@ -1839,7 +1839,7 @@ static __attribute__((always_inline)) void run_fused_gemv_prequant_sig24_rdna4(
                                             term_f32 = my_chunk_f32;
                                             m_ptr = row_sc_ptr;
                                             m_idx = rm_c;
-                                            m_dt = mc_plan_u32[LSI4_MC_WORD_COMP_CFG0] & 0xFFu;
+                                            m_dt = mc_plan_u32[LSI4_MC_WORD_COMPANION_DTYPE_CFG] & 0xFFu;
                                             op_fl = 1u | 4u;
                                         }
                                     }

@@ -7,7 +7,7 @@
 //!
 //! Used by: `cli_and_abi_integration.rs`, `exhaustive_parity.rs`, `tcas_v3_codec_parity.rs`,
 //! `v03_streaming_packager.rs`, and `runtime_parity/*`.
-//! Calls: `lsi4::common::{binary_io, dtypes, float_formats, prng}`, `lsi4::cpu_matmul`, and `lsi4::tops_cascade`.
+//! Calls: `lsi4::common::{binary_io, dtypes, float_formats, prng}`, `lsi4::cpu_matmul`, and `lsi4::codec`.
 
 pub use lsi4::common::binary_io::pack_4bit_nibbles as pack_4bit;
 pub use lsi4::common::float_formats::{
@@ -19,13 +19,13 @@ pub use lsi4::common::prng::{
     lcg64_next as lcg_next, lcg_f64_uniform, lcg_normal_approx, splitmix64_next as splitmix64,
 };
 
-use lsi4::baost4::FloatFormat;
+use lsi4::codec::FloatFormat;
 use lsi4::common::dtypes::{
     LSI4_DTYPE_BF16, LSI4_DTYPE_F16, LSI4_DTYPE_F32, LSI4_DTYPE_F64, LSI4_DTYPE_F8_E4M3,
     LSI4_DTYPE_F8_E5M2,
 };
 use lsi4::cpu_matmul::{decode_float_elem_f32, read_f64_le};
-use lsi4::tops_cascade::{DtypeCode, NF4_QLORA_LEVELS};
+use lsi4::codec::{DtypeCode, NF4_QLORA_LEVELS};
 
 /// Truncating `f32 -> F16` helper matching synthetic test-fixture bit patterns in packager tests.
 ///

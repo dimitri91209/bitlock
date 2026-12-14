@@ -7,7 +7,7 @@
 //! Used by: `crate::runtime_parity` (`cargo test --test runtime_kernel_parity`).
 //! Calls: `crate::common::{GPU_TEST_MUTEX, decode_bytes_to_f64_vec, encode_f32_to_bytes,
 //! gpu_is_idle, pack_4bit}`, `lsi4::common::binary_io::read_f32_le`, `lsi4::cpu_matmul`,
-//! `lsi4::runtime_exec`, and `lsi4::tops_cascade`.
+//! `lsi4::runtime_exec`, and `lsi4::codec`.
 
 use crate::common::{
     decode_bytes_to_f64_vec, encode_f32_to_bytes, gpu_is_idle, pack_4bit, GPU_TEST_MUTEX,
@@ -25,9 +25,9 @@ use lsi4::runtime_exec::{
     LSI4_DTYPE_U4_PACKED, LSI4_MEM_ALL_HOST, LSI4_SCALE_BLOCK2D_INV, LSI4_SCALE_GROUP_WISE,
     LSI4_SCALE_PER_ROW, LSI4_SCALE_SCALAR,
 };
-use lsi4::tops_cascade::{
-    csr_patch_record_bytes, decode_tcas_v3, encode_tcas_v3, parse_v3_payload_directory,
-    AccuracyMode, DisabledDtypesMask, DtypeCode, TcasV3EncodeSpec, TensorRole, TensorRuntimeDesc,
+use lsi4::codec::{
+    csr_patch_record_bytes, decode_bitlock_v3, encode_bitlock_v3, parse_v3_payload_directory,
+    AccuracyMode, DisabledDtypesMask, DtypeCode, BitLockV3EncodeSpec, TensorRole, TensorRuntimeDesc,
     TransformKind, V3PayloadHeader, V3PlaneEntry, DESC_FLAG_IS_PASSTHROUGH, ENC_BLOCK_CSR_PATCH,
     ENC_PASSTHROUGH, LSI4_DESC_MAGIC_V3, PLANE_FLAG_CSR_PATCH, PLANE_FLAG_PLANE_B,
     PLANE_FLAG_SIDEBAND, PLANE_TIER_ROW_ENVELOPE,
@@ -362,7 +362,7 @@ fn test_arbitrary_mnk_all_dtypes_gptq_fp8_nvfp4_f64_multi_backend() {
 /// products without inverse-rotating weights on disk.
 ///
 /// Used by: `cargo test --test runtime_kernel_parity`.
-/// Calls: `encode_tcas_v3`, `decode_tcas_v3`, `Lsi4Runtime::exec_linear_desc`,
+/// Calls: `encode_bitlock_v3`, `decode_bitlock_v3`, `Lsi4Runtime::exec_linear_desc`,
 /// `Lsi4Runtime::exec_embed_desc`, `lsi4_exec_embed_desc`, `lsi4_last_error`.
 #[test]
 fn test_h64_online_transform_and_involutive_embed_gather() {
@@ -372,21 +372,21 @@ fn test_h64_online_transform_and_involutive_embed_gather() {
     let seed = 0xCAFE_BABE_1234_5678u64;
     let w_vals: Vec<f32> = (0..(m * k)).map(|i| ((i as f32) * 0.09).sin() * 2.0).collect();
     let w_bf16 = encode_f32_to_bytes(&w_vals, LSI4_DTYPE_BF16);
-    let spec = TcasV3EncodeSpec {
+    let spec = BitLockV3EncodeSpec {
         role: TensorRole::LinearWeight2D,
         native_dtype: DtypeCode::BF16,
         transform_kind: Some(TransformKind::Wht64Dyadic),
-        accuracy_mode: AccuracyMode::OutputReferredBH7,
+        accuracy_mode: AccuracyMode::OutputReferred,
         m_rows: m as u32,
         k_cols: k as u32,
         num_experts: 1,
         disabled_dtypes: DisabledDtypesMask(0),
         sign_seed_u64: seed,
-        tensor_scale_s2: 1.0,
-        post_scale_s_down: 0.5,
+        tensor_scale_secondary: 1.0,
+        post_scale_f32: 0.5,
         ..Default::default()
     };
-    let enc = encode_tcas_v3(&spec, &w_bf16).unwrap();
+    let enc = encode_bitlock_v3(&spec, &w_bf16).unwrap();
     let x_vals: Vec<f32> = (0..(n * k)).map(|i| ((i as f32) * 0.23).cos() * 1.3).collect();
     let x_f32_bytes = encode_f32_to_bytes(&x_vals, LSI4_DTYPE_F32);
 
@@ -444,7 +444,7 @@ fn test_h64_online_transform_and_involutive_embed_gather() {
     )
     .unwrap();
     let mut w_rec = Vec::new();
-    decode_tcas_v3(&enc.desc, &enc.payload, &mut w_rec).unwrap();
+    decode_bitlock_v3(&enc.desc, &enc.payload, &mut w_rec).unwrap();
     for (ti, &rid) in tok_ids.iter().enumerate() {
         for kk in 0..k {
             let got = decode_float_elem_f32(&emb_out, ti * k + kk, LSI4_DTYPE_BF16);
@@ -492,7 +492,7 @@ fn test_h64_online_transform_and_involutive_embed_gather() {
         .map(|i| (((i % 19) as f32) - 9.0) * 0.125)
         .collect();
     let sw_bf16 = encode_f32_to_bytes(&sw_vals, LSI4_DTYPE_BF16);
-    let mut s_spec = TcasV3EncodeSpec {
+    let mut s_spec = BitLockV3EncodeSpec {
         role: TensorRole::LinearWeight2D,
         native_dtype: DtypeCode::BF16,
         accuracy_mode: AccuracyMode::StrictBitwise,
@@ -503,7 +503,7 @@ fn test_h64_online_transform_and_involutive_embed_gather() {
         disabled_dtypes: DisabledDtypesMask(0),
         ..Default::default()
     };
-    let enc_strict = encode_tcas_v3(&s_spec, &sw_bf16).unwrap();
+    let enc_strict = encode_bitlock_v3(&s_spec, &sw_bf16).unwrap();
     let sx_vals: Vec<f32> = (0..sk).map(|i| ((i % 7) as f32) * 0.25 - 0.5).collect();
     let sx_bf16 = encode_f32_to_bytes(&sx_vals, LSI4_DTYPE_BF16);
     let mut sy_bf16 = vec![0u8; sm * 2];
@@ -724,7 +724,7 @@ fn test_s_down_post_dot_and_exact_funnel_plane_b_gating() {
 /// or native original-data-type passthrough remainders without altering mathematical values.
 ///
 /// Used by: `cargo test --test runtime_kernel_parity`.
-/// Calls: `encode_tcas_v3`, `Lsi4Runtime::exec_linear_desc`, `cpu_fp64_reference_any_dtype_gemm`,
+/// Calls: `encode_bitlock_v3`, `Lsi4Runtime::exec_linear_desc`, `cpu_fp64_reference_any_dtype_gemm`,
 /// `check_bh_new_7`.
 #[test]
 fn test_disable_dtypes_filters_and_native_remainders() {
@@ -751,7 +751,7 @@ fn test_disable_dtypes_filters_and_native_remainders() {
         DisabledDtypesMask::F64,
     ];
     for &mask_bits in &all_filters {
-        let spec = TcasV3EncodeSpec {
+        let spec = BitLockV3EncodeSpec {
             role: TensorRole::LinearWeight2D,
             native_dtype: DtypeCode::BF16,
             transform_kind: Some(TransformKind::Wht64Dyadic),
@@ -762,7 +762,7 @@ fn test_disable_dtypes_filters_and_native_remainders() {
             disabled_dtypes: DisabledDtypesMask(mask_bits),
             ..Default::default()
         };
-        let enc = encode_tcas_v3(&spec, &raw_bf16).unwrap();
+        let enc = encode_bitlock_v3(&spec, &raw_bf16).unwrap();
         let rt = Lsi4Runtime::new(Some(&Lsi4RuntimeOpts {
             disabled_dtypes_mask: mask_bits,
             honor_env: 0,
@@ -808,7 +808,7 @@ fn test_disable_dtypes_filters_and_native_remainders() {
         }
     }
     let fp4_packed = pack_4bit(&fp4_nibs);
-    let fp4_spec = TcasV3EncodeSpec {
+    let fp4_spec = BitLockV3EncodeSpec {
         role: TensorRole::LinearWeight2D,
         native_dtype: DtypeCode::Nvfp4,
         accuracy_mode: AccuracyMode::StrictBitwise,
@@ -819,7 +819,7 @@ fn test_disable_dtypes_filters_and_native_remainders() {
         disabled_dtypes: DisabledDtypesMask(0),
         ..Default::default()
     };
-    let enc_fp4 = encode_tcas_v3(&fp4_spec, &fp4_packed).unwrap();
+    let enc_fp4 = encode_bitlock_v3(&fp4_spec, &fp4_packed).unwrap();
     let x_b16_vals: Vec<f32> = (0..bk).map(|i| ((i % 9) as f32 - 4.0) * 0.25).collect();
     let x_b16_bytes = encode_f32_to_bytes(&x_b16_vals, LSI4_DTYPE_F32);
     let rt_cpu = Lsi4Runtime::new(Some(&Lsi4RuntimeOpts {
@@ -873,7 +873,7 @@ fn test_disable_dtypes_filters_and_native_remainders() {
     }
     let mix_bf16_bytes = encode_f32_to_bytes(&mix_bf16_vals, LSI4_DTYPE_BF16);
     let mix_mask = DisabledDtypesMask::FP4 | DisabledDtypesMask::INT8 | DisabledDtypesMask::FP8;
-    let mix_spec = TcasV3EncodeSpec {
+    let mix_spec = BitLockV3EncodeSpec {
         role: TensorRole::LinearWeight2D,
         native_dtype: DtypeCode::BF16,
         accuracy_mode: AccuracyMode::StrictBitwise,
@@ -884,7 +884,7 @@ fn test_disable_dtypes_filters_and_native_remainders() {
         disabled_dtypes: DisabledDtypesMask(mix_mask),
         ..Default::default()
     };
-    let enc_mix = encode_tcas_v3(&mix_spec, &mix_bf16_bytes).unwrap();
+    let enc_mix = encode_bitlock_v3(&mix_spec, &mix_bf16_bytes).unwrap();
     let rt_mix = Lsi4Runtime::new(Some(&Lsi4RuntimeOpts {
         disabled_dtypes_mask: mix_mask,
         honor_env: 0,
@@ -925,11 +925,11 @@ fn test_disable_dtypes_filters_and_native_remainders() {
 
 /// Verify bit-exact `64`-bit float (`DtypeCode::F64`) `12`-byte Compressed Sparse Row (`ENC_BLOCK_CSR_PATCH`,
 /// `elem_dtype == LSI4_DTYPE_F64`) outlier encoding/decoding and `F64` companion scales (`1.0 + 2^-40`)
-/// achieve `0`-ULP exactness across `decode_tcas_v3`, `dequant_desc`, `exec_linear_desc`, `exec_embed_desc`,
+/// achieve `0`-ULP exactness across `decode_bitlock_v3`, `dequant_desc`, `exec_linear_desc`, `exec_embed_desc`,
 /// and `exec_lm_head_funnel_desc`.
 ///
 /// Used by: `cargo test --test runtime_kernel_parity`.
-/// Calls: `encode_tcas_v3`, `parse_v3_payload_directory`, `decode_tcas_v3`, `Lsi4Runtime::{dequant_desc,
+/// Calls: `encode_bitlock_v3`, `parse_v3_payload_directory`, `decode_bitlock_v3`, `Lsi4Runtime::{dequant_desc,
 /// exec_linear_desc, exec_embed_desc, exec_lm_head_funnel_desc}`, `cpu_fp64_reference_any_dtype_gemm`.
 #[test]
 fn test_f64_12byte_csr_outlier_and_companion_scale_zero_ulp_parity() {
@@ -961,8 +961,8 @@ fn test_f64_12byte_csr_outlier_and_companion_scale_zero_ulp_parity() {
         raw_w_bytes.extend_from_slice(&v.to_le_bytes());
     }
 
-    let enc = encode_tcas_v3(
-        &TcasV3EncodeSpec {
+    let enc = encode_bitlock_v3(
+        &BitLockV3EncodeSpec {
             native_dtype: DtypeCode::F64,
             role: TensorRole::LinearWeight2D,
             m_rows: m as u32,
@@ -991,7 +991,7 @@ fn test_f64_12byte_csr_outlier_and_companion_scale_zero_ulp_parity() {
     assert_eq!(csr_entry.byte_len_u32 % 12, 0);
 
     let mut decoded_raw = Vec::new();
-    decode_tcas_v3(&enc.desc, &enc.payload, &mut decoded_raw).unwrap();
+    decode_bitlock_v3(&enc.desc, &enc.payload, &mut decoded_raw).unwrap();
     assert_eq!(decoded_raw, raw_w_bytes, "F64 12-byte CSR codec roundtrip must be 0-bit exact");
 
     let row_scales_f64: Vec<f64> = (0..m)
@@ -1097,8 +1097,8 @@ fn test_f64_12byte_csr_outlier_and_companion_scale_zero_ulp_parity() {
     }
 
     // Two-Plane ExactFunnel F64 execution with F64 scalar companion scale -> 0 ULP.
-    let enc_funnel = encode_tcas_v3(
-        &TcasV3EncodeSpec {
+    let enc_funnel = encode_bitlock_v3(
+        &BitLockV3EncodeSpec {
             native_dtype: DtypeCode::F64,
             role: TensorRole::EmbedOrTiedLmHead,
             m_rows: m as u32,
@@ -1256,12 +1256,12 @@ fn test_phase_3c1_rdna4_pure_int_activation_slicers_and_h64_k16_parity() {
     const RDNA4_ACT_IU4_N2_OFF: usize = HipBackend::RDNA4_ACT_IU4_N2_OFF;
     const RDNA4_ACT_IU4_N1_OFF: usize = HipBackend::RDNA4_ACT_IU4_N1_OFF;
     const RDNA4_ACT_IU4_N0_OFF: usize = HipBackend::RDNA4_ACT_IU4_N0_OFF;
-    const RDNA4_ACT_SX24_WORD: usize = HipBackend::RDNA4_ACT_SX24_WORD;
-    const RDNA4_ACT_SX16_WORD: usize = HipBackend::RDNA4_ACT_SX16_WORD;
-    const RDNA4_ACT_MX_BITS_WORD: usize = HipBackend::RDNA4_ACT_MX_BITS_WORD;
+    const RDNA4_ACT_SCALE_X24_WORD: usize = HipBackend::RDNA4_ACT_SCALE_X24_WORD;
+    const RDNA4_ACT_SCALE_X16_WORD: usize = HipBackend::RDNA4_ACT_SCALE_X16_WORD;
+    const RDNA4_ACT_MAX_ABS_BITS_WORD: usize = HipBackend::RDNA4_ACT_MAX_ABS_BITS_WORD;
     const RDNA4_ACT_FLAGS_WORD: usize = HipBackend::RDNA4_ACT_FLAGS_WORD;
     const RDNA4_ACT_SUM16_OFF: usize = HipBackend::RDNA4_ACT_SUM16_OFF;
-    const RDNA4_ACT_G_SX16_OFF: usize = HipBackend::RDNA4_ACT_G_SX16_OFF;
+    const RDNA4_ACT_GROUP_SCALE_X16_OFF: usize = HipBackend::RDNA4_ACT_GROUP_SCALE_X16_OFF;
     const TRANSFORM_FWHT64: u8 = TransformKind::Wht64Dyadic as u8;
     const TRANSFORM_KRONECKER16_C4X4: u8 = TransformKind::Kronecker16C4xC4 as u8;
 
@@ -1391,12 +1391,12 @@ fn test_phase_3c1_rdna4_pure_int_activation_slicers_and_h64_k16_parity() {
         "BF16 must select zero-tie 3-limb BFP24"
     );
     assert_eq!(
-        f32::from_bits(rec_bf16[RDNA4_ACT_SX24_WORD]),
+        f32::from_bits(rec_bf16[RDNA4_ACT_SCALE_X24_WORD]),
         2.0_f32.powi(exp_x_bf16),
         "SX24_WORD must match 2^exp_x"
     );
     assert_eq!(
-        f32::from_bits(rec_bf16[RDNA4_ACT_SX16_WORD]),
+        f32::from_bits(rec_bf16[RDNA4_ACT_SCALE_X16_WORD]),
         2.0_f32.powi(exp_x_bf16 + 8),
         "SX16_WORD must match 2^(exp_x + 8)"
     );
@@ -1489,7 +1489,7 @@ fn test_phase_3c1_rdna4_pure_int_activation_slicers_and_h64_k16_parity() {
     assert_eq!(exp_sf32, -149);
     assert_eq!(q_sf32[0], 3);
     assert_eq!(q_sf32[5], -7);
-    assert_eq!(rec_sf32[RDNA4_ACT_SX24_WORD], 1u32, "SX24_WORD must equal 2^-149 (0x00000001)");
+    assert_eq!(rec_sf32[RDNA4_ACT_SCALE_X24_WORD], 1u32, "SX24_WORD must equal 2^-149 (0x00000001)");
 
     // -------------------------------------------------------------------------
     // 3. W8A8 1-limb i8 (INT8 & NVFP4) + Pure-Integer FP8 / UE4M3 Lifting
@@ -1590,7 +1590,7 @@ fn test_phase_3c1_rdna4_pure_int_activation_slicers_and_h64_k16_parity() {
         0x1234_5678_9ABC_DEF0,
     );
     assert_ne!(rec_nan[RDNA4_ACT_FLAGS_WORD] & (1 << 2), 0, "NaN/Inf must set nonfinite bit 2");
-    assert_eq!(rec_nan[RDNA4_ACT_MX_BITS_WORD], 0x7F80_0000);
+    assert_eq!(rec_nan[RDNA4_ACT_MAX_ABS_BITS_WORD], 0x7F80_0000);
     let exp_nan = (rec_nan[RDNA4_ACT_FLAGS_WORD] as i32) >> 16;
     let q_nan = unpack_iu8_q24(&rec_nan);
     assert_eq!(
@@ -1702,8 +1702,8 @@ fn test_phase_3c1_rdna4_pure_int_activation_slicers_and_h64_k16_parity() {
         0,
     );
     let q_k16a = unpack_iu8_q24(&rec_k16a);
-    let sx16_g0 = f32::from_bits(rec_k16a[RDNA4_ACT_G_SX16_OFF + 0]) as f64;
-    let sx16_g1 = f32::from_bits(rec_k16a[RDNA4_ACT_G_SX16_OFF + 1]) as f64;
+    let sx16_g0 = f32::from_bits(rec_k16a[RDNA4_ACT_GROUP_SCALE_X16_OFF + 0]) as f64;
+    let sx16_g1 = f32::from_bits(rec_k16a[RDNA4_ACT_GROUP_SCALE_X16_OFF + 1]) as f64;
     assert_eq!((q_k16a[0] as f64) * (sx16_g0 * (1.0 / 256.0)), 1.0);
     assert_eq!(
         (q_k16a[16] as f64) * (sx16_g1 * (1.0 / 256.0)),
@@ -1887,13 +1887,13 @@ fn test_phase_3c2_rdna4_16kb_direct_dyadic_subfmt_1_to_21_and_boundary_tiles() {
     use lsi4::common::dtypes::{LSI4_DTYPE_AUTO, LSI4_DTYPE_I8};
     use lsi4::common::float_formats::f32_to_bf16_bits_rne_nan_safe;
     use lsi4::common::gpu_abi_layout::{
-        DESC_FLAG_USE_24_XLO, ENC_SWIZZLED_INT8, LSI4_MEM_HIP_DATA_HOST_DESC,
-        PLANE_FLAG_SWIZZLED_EV_OD, PLANE_ID_GPU_EXEC_META, TILE_SCALE_BF16_16,
+        DESC_FLAG_USE_24BIT_ACT_LOW, ENC_SWIZZLED_INT8, LSI4_MEM_HIP_DATA_HOST_DESC,
+        PLANE_FLAG_SWIZZLED_EVEN_ODD, PLANE_ID_GPU_EXEC_META, TILE_SCALE_BF16_16,
         TILE_SCALE_BF16_PAIR_16, TILE_SCALE_EXP8_16, TILE_SCALE_F32_16, TILE_SCALE_F32_AFFINE_16,
-        TILE_SCALE_NONE, TILE_SUBFMT_T5_DIRECT_8OCT_IU8_IU4_SP4, TILE_SUBFMT_T5_DYADIC_EXPDELTA_IU8,
-        TILE_SUBFMT_T5_MEMSAVER_SM8_SH4, TILE_SUBFMT_T6_SPLIT4_28B_IU8_IU4, V3_TILE_PLANE_MAGIC,
+        TILE_SCALE_NONE, TILE_SUBFMT_DIRECT_8OCT_INT8_INT4_SPARSE4, TILE_SUBFMT_DYADIC_EXPDELTA_INT8,
+        TILE_SUBFMT_BF16_SIGN_MANT8_SHIFT4, TILE_SUBFMT_SPLIT4_28B_INT8_INT4, V3_TILE_PLANE_MAGIC,
     };
-    use lsi4::tops_cascade::{
+    use lsi4::codec::{
         parse_swizzled_tile_plane_header, v3_plane_slice, SwizzledTilePlaneHeader,
     };
 
@@ -2066,8 +2066,8 @@ fn test_phase_3c2_rdna4_16kb_direct_dyadic_subfmt_1_to_21_and_boundary_tiles() {
             bf16_s20.extend_from_slice(&bits.to_le_bytes());
         }
     }
-    let enc_s20 = encode_tcas_v3(
-        &TcasV3EncodeSpec {
+    let enc_s20 = encode_bitlock_v3(
+        &BitLockV3EncodeSpec {
             native_dtype: DtypeCode::BF16,
             activation_dtype: LSI4_DTYPE_BF16,
             role: TensorRole::LinearWeight2D,
@@ -2090,13 +2090,13 @@ fn test_phase_3c2_rdna4_16kb_direct_dyadic_subfmt_1_to_21_and_boundary_tiles() {
             &enc_s20.payload,
             ents_s20
                 .iter()
-                .find(|e| (e.plane_flags & PLANE_FLAG_SWIZZLED_EV_OD) != 0)
+                .find(|e| (e.plane_flags & PLANE_FLAG_SWIZZLED_EVEN_ODD) != 0)
                 .unwrap(),
         )
         .unwrap(),
     )
     .unwrap();
-    assert_eq!(sh_s20.subfmt, TILE_SUBFMT_T5_DIRECT_8OCT_IU8_IU4_SP4);
+    assert_eq!(sh_s20.subfmt, TILE_SUBFMT_DIRECT_8OCT_INT8_INT4_SPARSE4);
     assert_eq!(sh_s20.scale_fmt, TILE_SCALE_EXP8_16);
     verify_kulisch_0ulp(
         "subfmt20_bf16_8oct",
@@ -2126,8 +2126,8 @@ fn test_phase_3c2_rdna4_16kb_direct_dyadic_subfmt_1_to_21_and_boundary_tiles() {
             f16_s20.extend_from_slice(&(sgn | (exp << 10) | (mant & 0x3FF)).to_le_bytes());
         }
     }
-    let enc_f16_s20 = encode_tcas_v3(
-        &TcasV3EncodeSpec {
+    let enc_f16_s20 = encode_bitlock_v3(
+        &BitLockV3EncodeSpec {
             native_dtype: DtypeCode::F16,
             activation_dtype: LSI4_DTYPE_F16,
             role: TensorRole::LinearWeight2D,
@@ -2180,8 +2180,8 @@ fn test_phase_3c2_rdna4_16kb_direct_dyadic_subfmt_1_to_21_and_boundary_tiles() {
             bf16_s21.extend_from_slice(&bits.to_le_bytes());
         }
     }
-    let enc_s21 = encode_tcas_v3(
-        &TcasV3EncodeSpec {
+    let enc_s21 = encode_bitlock_v3(
+        &BitLockV3EncodeSpec {
             native_dtype: DtypeCode::BF16,
             activation_dtype: LSI4_DTYPE_BF16,
             role: TensorRole::LinearWeight2D,
@@ -2201,13 +2201,13 @@ fn test_phase_3c2_rdna4_16kb_direct_dyadic_subfmt_1_to_21_and_boundary_tiles() {
             &enc_s21.payload,
             ents_s21
                 .iter()
-                .find(|e| (e.plane_flags & PLANE_FLAG_SWIZZLED_EV_OD) != 0)
+                .find(|e| (e.plane_flags & PLANE_FLAG_SWIZZLED_EVEN_ODD) != 0)
                 .unwrap(),
         )
         .unwrap(),
     )
     .unwrap();
-    assert_eq!(sh_s21.subfmt, TILE_SUBFMT_T5_MEMSAVER_SM8_SH4);
+    assert_eq!(sh_s21.subfmt, TILE_SUBFMT_BF16_SIGN_MANT8_SHIFT4);
     verify_kulisch_0ulp(
         "subfmt21_bf16_subnormals_and_15oct",
         &enc_s21.desc,
@@ -2233,8 +2233,8 @@ fn test_phase_3c2_rdna4_16kb_direct_dyadic_subfmt_1_to_21_and_boundary_tiles() {
             f32_s15.extend_from_slice(&(sgn | (exp << 23) | mant).to_le_bytes());
         }
     }
-    let enc_s15 = encode_tcas_v3(
-        &TcasV3EncodeSpec {
+    let enc_s15 = encode_bitlock_v3(
+        &BitLockV3EncodeSpec {
             native_dtype: DtypeCode::F32,
             activation_dtype: LSI4_DTYPE_F32,
             role: TensorRole::LinearWeight2D,
@@ -2253,13 +2253,13 @@ fn test_phase_3c2_rdna4_16kb_direct_dyadic_subfmt_1_to_21_and_boundary_tiles() {
             &enc_s15.payload,
             ents_s15
                 .iter()
-                .find(|e| (e.plane_flags & PLANE_FLAG_SWIZZLED_EV_OD) != 0)
+                .find(|e| (e.plane_flags & PLANE_FLAG_SWIZZLED_EVEN_ODD) != 0)
                 .unwrap(),
         )
         .unwrap(),
     )
     .unwrap();
-    assert_eq!(sh_s15.subfmt, TILE_SUBFMT_T6_SPLIT4_28B_IU8_IU4);
+    assert_eq!(sh_s15.subfmt, TILE_SUBFMT_SPLIT4_28B_INT8_INT4);
     verify_kulisch_0ulp(
         "subfmt15_fp32_u128",
         &enc_s15.desc,
@@ -2282,8 +2282,8 @@ fn test_phase_3c2_rdna4_16kb_direct_dyadic_subfmt_1_to_21_and_boundary_tiles() {
             f32_s18.extend_from_slice(&(sgn | (exp << 23) | mant).to_le_bytes());
         }
     }
-    let enc_s18 = encode_tcas_v3(
-        &TcasV3EncodeSpec {
+    let enc_s18 = encode_bitlock_v3(
+        &BitLockV3EncodeSpec {
             native_dtype: DtypeCode::F32,
             activation_dtype: LSI4_DTYPE_F32,
             role: TensorRole::LinearWeight2D,
@@ -2306,14 +2306,14 @@ fn test_phase_3c2_rdna4_16kb_direct_dyadic_subfmt_1_to_21_and_boundary_tiles() {
             &enc_s18.payload,
             ents_s18
                 .iter()
-                .find(|e| (e.plane_flags & PLANE_FLAG_SWIZZLED_EV_OD) != 0)
+                .find(|e| (e.plane_flags & PLANE_FLAG_SWIZZLED_EVEN_ODD) != 0)
                 .unwrap(),
         )
         .unwrap(),
     )
     .unwrap();
-    assert_eq!(sh_s18.subfmt, TILE_SUBFMT_T5_DYADIC_EXPDELTA_IU8);
-    assert_eq!(sh_s18.va_slices, 14);
+    assert_eq!(sh_s18.subfmt, TILE_SUBFMT_DYADIC_EXPDELTA_INT8);
+    assert_eq!(sh_s18.weight_slice_count, 14);
     verify_kulisch_0ulp(
         "subfmt18_fp32_dyadic_u128",
         &enc_s18.desc,
@@ -2370,11 +2370,11 @@ fn test_phase_3c2_rdna4_16kb_direct_dyadic_subfmt_1_to_21_and_boundary_tiles() {
             magic: V3_TILE_PLANE_MAGIC,
             subfmt,
             scale_fmt,
-            va_slices,
+            weight_slice_count: va_slices,
             aux_stride_64: aux_s64,
             tile_count: 1,
-            blks_per_row: 1,
-            va_offset: va_offset as u32,
+            blocks_per_row: 1,
+            weight_slice_offset: va_offset as u32,
             scale_offset: scale_offset as u32,
             aux_offset: aux_offset as u32,
             idx_offset: 0,
@@ -2541,7 +2541,7 @@ fn test_phase_3c2_rdna4_16kb_direct_dyadic_subfmt_1_to_21_and_boundary_tiles() {
         };
         let ve = V3PlaneEntry {
             tier_id: 5,
-            plane_flags: PLANE_FLAG_SWIZZLED_EV_OD,
+            plane_flags: PLANE_FLAG_SWIZZLED_EVEN_ODD,
             elem_dtype: elem_dt,
             encoding: ENC_SWIZZLED_INT8,
             offset_u32: 256,
@@ -2556,7 +2556,7 @@ fn test_phase_3c2_rdna4_16kb_direct_dyadic_subfmt_1_to_21_and_boundary_tiles() {
         desc.magic_ver = LSI4_DESC_MAGIC_V3;
         desc.native_dtype = nat_dt;
         desc.flags = if nat_dt == LSI4_DTYPE_F32 {
-            DESC_FLAG_USE_24_XLO
+            DESC_FLAG_USE_24BIT_ACT_LOW
         } else {
             0
         };
@@ -2568,7 +2568,7 @@ fn test_phase_3c2_rdna4_16kb_direct_dyadic_subfmt_1_to_21_and_boundary_tiles() {
         let mut desc_exact = desc;
         desc_exact.native_dtype = LSI4_DTYPE_F32;
         let mut w_exact = Vec::new();
-        decode_tcas_v3(&desc_exact, &payload, &mut w_exact).unwrap();
+        decode_bitlock_v3(&desc_exact, &payload, &mut w_exact).unwrap();
         let act_dt = nat_dt;
         (desc, payload, w_exact, act_dt, LSI4_DTYPE_F32)
     };
@@ -2622,8 +2622,8 @@ fn test_phase_3c2_rdna4_16kb_direct_dyadic_subfmt_1_to_21_and_boundary_tiles() {
             mixed_bf16[o..o + 2].copy_from_slice(&bits.to_le_bytes());
         }
     }
-    let enc_mixed = encode_tcas_v3(
-        &TcasV3EncodeSpec {
+    let enc_mixed = encode_bitlock_v3(
+        &BitLockV3EncodeSpec {
             native_dtype: DtypeCode::BF16,
             activation_dtype: LSI4_DTYPE_BF16,
             role: TensorRole::LinearWeight2D,
@@ -2639,7 +2639,7 @@ fn test_phase_3c2_rdna4_16kb_direct_dyadic_subfmt_1_to_21_and_boundary_tiles() {
     let (_, m_ents) = parse_v3_payload_directory(&enc_mixed.payload).unwrap();
     let swiz_cnt = m_ents
         .iter()
-        .filter(|e| (e.plane_flags & PLANE_FLAG_SWIZZLED_EV_OD) != 0)
+        .filter(|e| (e.plane_flags & PLANE_FLAG_SWIZZLED_EVEN_ODD) != 0)
         .count();
     assert!(
         swiz_cnt >= 2,
@@ -2674,8 +2674,8 @@ fn test_phase_3c2_rdna4_16kb_direct_dyadic_subfmt_1_to_21_and_boundary_tiles() {
                 ub_bf16.extend_from_slice(&bits.to_le_bytes());
             }
         }
-        let enc_ub = encode_tcas_v3(
-            &TcasV3EncodeSpec {
+        let enc_ub = encode_bitlock_v3(
+            &BitLockV3EncodeSpec {
                 native_dtype: DtypeCode::BF16,
                 activation_dtype: LSI4_DTYPE_BF16,
                 role: TensorRole::LinearWeight2D,
@@ -2769,7 +2769,7 @@ fn test_phase_3c3_rdna4_sticky_splitk_bit_identity_gptq_order_and_int_epilogue_s
     use lsi4::cpu_matmul::cpu_dyadic_rational_rne_gemm;
 
     let make_linear_spec =
-        |dt_code: DtypeCode, acc: AccuracyMode, rows: usize, cols: usize| TcasV3EncodeSpec {
+        |dt_code: DtypeCode, acc: AccuracyMode, rows: usize, cols: usize| BitLockV3EncodeSpec {
             role: TensorRole::LinearWeight2D,
             native_dtype: dt_code,
             accuracy_mode: acc,
@@ -2777,8 +2777,8 @@ fn test_phase_3c3_rdna4_sticky_splitk_bit_identity_gptq_order_and_int_epilogue_s
             k_cols: cols as u32,
             num_experts: 1,
             disabled_dtypes: DisabledDtypesMask(0),
-            tensor_scale_s2: 1.0,
-            post_scale_s_down: 1.0,
+            tensor_scale_secondary: 1.0,
+            post_scale_f32: 1.0,
             ..Default::default()
         };
 
@@ -2896,7 +2896,7 @@ fn test_phase_3c3_rdna4_sticky_splitk_bit_identity_gptq_order_and_int_epilogue_s
         w8_desc.native_dtype = LSI4_DTYPE_I8;
         w8_desc.m_rows = m as u32;
         w8_desc.k_cols = k as u32;
-        w8_desc.tensor_scale_s2 = 1.0 / 512.0;
+        w8_desc.tensor_scale_secondary = 1.0 / 512.0;
         w8_desc.post_scale_f32 = 0.75;
         w8_desc.planes_byte_len = w_i8.len() as u64;
         assert_splitk_bit_identical(
@@ -2948,10 +2948,10 @@ fn test_phase_3c3_rdna4_sticky_splitk_bit_identity_gptq_order_and_int_epilogue_s
         let x_bf16 = encode_f32_to_bytes(&x_cancel_f32, LSI4_DTYPE_BF16);
         for (acc_mode, mode_lbl) in [
             (AccuracyMode::StrictBitwise, "Strict"),
-            (AccuracyMode::OutputReferredBH7, "Compact"),
+            (AccuracyMode::OutputReferred, "Compact"),
         ] {
             let spec = make_linear_spec(DtypeCode::BF16, acc_mode, m, k);
-            let enc_bf16 = encode_tcas_v3(&spec, &w_bf16).unwrap();
+            let enc_bf16 = encode_bitlock_v3(&spec, &w_bf16).unwrap();
             assert_splitk_bit_identical(
                 &format!("BF16({})->BF16", mode_lbl),
                 &enc_bf16.desc,
@@ -2977,7 +2977,7 @@ fn test_phase_3c3_rdna4_sticky_splitk_bit_identity_gptq_order_and_int_epilogue_s
         let w_f16 = encode_f32_to_bytes(&w_cancel_f32, LSI4_DTYPE_F16);
         let x_f16 = encode_f32_to_bytes(&x_cancel_f32, LSI4_DTYPE_F16);
         let spec_f16 = make_linear_spec(DtypeCode::F16, AccuracyMode::StrictBitwise, m, k);
-        let enc_f16 = encode_tcas_v3(&spec_f16, &w_f16).unwrap();
+        let enc_f16 = encode_bitlock_v3(&spec_f16, &w_f16).unwrap();
         assert_splitk_bit_identical(
             "FP16->FP16",
             &enc_f16.desc,
@@ -3003,7 +3003,7 @@ fn test_phase_3c3_rdna4_sticky_splitk_bit_identity_gptq_order_and_int_epilogue_s
         nv_desc.native_dtype = LSI4_DTYPE_NVFP4;
         nv_desc.m_rows = m as u32;
         nv_desc.k_cols = k as u32;
-        nv_desc.tensor_scale_s2 = 0.5;
+        nv_desc.tensor_scale_secondary = 0.5;
         nv_desc.post_scale_f32 = 1.25;
         nv_desc.planes_byte_len = nv_packed.len() as u64;
         let mut nv_aux = Lsi4AuxTensors::default();
@@ -3040,7 +3040,7 @@ fn test_phase_3c3_rdna4_sticky_splitk_bit_identity_gptq_order_and_int_epilogue_s
         let w_fp32_bytes = encode_f32_to_bytes(&w_fp32, LSI4_DTYPE_F32);
         let x_fp32_bytes = encode_f32_to_bytes(&x_cancel_f32, LSI4_DTYPE_F32);
         let spec_fp32 = make_linear_spec(DtypeCode::F32, AccuracyMode::StrictBitwise, m, k);
-        let enc_fp32 = encode_tcas_v3(&spec_fp32, &w_fp32_bytes).unwrap();
+        let enc_fp32 = encode_bitlock_v3(&spec_fp32, &w_fp32_bytes).unwrap();
         assert_splitk_bit_identical(
             "FP32(u128)->F32",
             &enc_fp32.desc,
@@ -3074,7 +3074,7 @@ fn test_phase_3c3_rdna4_sticky_splitk_bit_identity_gptq_order_and_int_epilogue_s
         let w_16k_b = encode_f32_to_bytes(&w_16k, LSI4_DTYPE_BF16);
         let x_16k_b = encode_f32_to_bytes(&x_16k, LSI4_DTYPE_BF16);
         let spec_16k = make_linear_spec(DtypeCode::BF16, AccuracyMode::StrictBitwise, m16, k16k);
-        let enc_16k = encode_tcas_v3(&spec_16k, &w_16k_b).unwrap();
+        let enc_16k = encode_bitlock_v3(&spec_16k, &w_16k_b).unwrap();
         assert_splitk_bit_identical(
             "BF16(K=16384,256-blocks)",
             &enc_16k.desc,
@@ -3214,7 +3214,7 @@ fn test_phase_3c3_rdna4_sticky_splitk_bit_identity_gptq_order_and_int_epilogue_s
         let w_wit_b = encode_f32_to_bytes(&w_wit, LSI4_DTYPE_F32);
         let x_wit_b = encode_f32_to_bytes(&x_wit, LSI4_DTYPE_F32);
         let spec_wit = make_linear_spec(DtypeCode::F32, AccuracyMode::StrictBitwise, mw, kw);
-        let mut enc_wit = encode_tcas_v3(&spec_wit, &w_wit_b).unwrap();
+        let mut enc_wit = encode_bitlock_v3(&spec_wit, &w_wit_b).unwrap();
 
         let d_pw = hip.upload_bytes(&enc_wit.payload).unwrap();
         let d_xw = hip.upload_bytes(&x_wit_b).unwrap();
@@ -3354,7 +3354,7 @@ fn test_phase_3c3_rdna4_sticky_splitk_bit_identity_gptq_order_and_int_epilogue_s
         let w_s_bf16 = encode_f32_to_bytes(&w_s_f32, LSI4_DTYPE_BF16);
         let x_s_bf16 = encode_f32_to_bytes(&x_s_f32, LSI4_DTYPE_BF16);
         let spec_s = make_linear_spec(DtypeCode::BF16, AccuracyMode::StrictBitwise, sm, sk_cols);
-        let enc_s = encode_tcas_v3(&spec_s, &w_s_bf16).unwrap();
+        let enc_s = encode_bitlock_v3(&spec_s, &w_s_bf16).unwrap();
         let d_ps = hip.upload_bytes(&enc_s.payload).unwrap();
         let d_xs = hip.upload_bytes(&x_s_bf16).unwrap();
 

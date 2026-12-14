@@ -7,11 +7,11 @@
 //!    and dual-4-bit micro-scaled `NVFP4` chunk encoders and decoders (`encode_float_chunk`,
 //!    `decode_float_chunk`, `encode_nvfp4_chunk`, `decode_nvfp4_chunk`).
 //! 2. Shared 16-element lossless block helpers and version 0.2 seven-tier ascending throughput
-//!    cascade (`CODEC_TCAS`, `encode_tcas_chunk`, `decode_tcas_chunk`).
+//!    cascade (`CODEC_CASCADE_V2`, `encode_cascade_chunk`, `decode_cascade_chunk`).
 //! 3. Version 0.3 64-element natural and Walsh-Hadamard (`H_64`) block quantizers (`QuantizedBlock64`,
 //!    `tolerance_for_block_tier_mode`, `T1..T7` encoders and decoders).
-//! 4. Version 0.3 multi-plane `CODEC_TCAS_V3` top-level cascade selector and universal tensor decoder
-//!    (`encode_tcas_v3`, `decode_tcas_v3`, `decode_tcas_v3_with_dtype`), routing 2D/3D Matrix-Core
+//! 4. Version 0.3 multi-plane `CODEC_BITLOCK_V3` top-level cascade selector and universal tensor decoder
+//!    (`encode_bitlock_v3`, `decode_bitlock_v3`, `decode_bitlock_v3_with_dtype`), routing 2D/3D Matrix-Core
 //!    weights (`[16 x 64]` zero-padded at unaligned `(M, K)` boundaries) into `256`-byte-aligned
 //!    Wave32 Structure-of-Arrays Matrix-Core tiles, untied `embed_tokens` into direct `O(1)` planes,
 //!    and `lm_head` / tied embeddings into two-plane `ExactFunnel` layouts while strictly honoring
@@ -26,27 +26,27 @@
 use crate::codec::descriptor_types::{
     assemble_v3_passthrough, assemble_v3_payload, csr_patch_record_bytes, csr_patch_record_count,
     decode_csr_patch_record_f64, estimate_funnel_vs_single_roofline, estimate_v3_plane_a_bytes,
-    pack_indexed_tier_plane, pack_tcas_payload_with_tags, parse_swizzled_tile_plane_header,
-    parse_tcas_tags, parse_v3_payload_directory, push_bucket, read_swizzled_plane_logical_dims,
+    pack_indexed_tier_plane, pack_cascade_payload_with_tags, parse_swizzled_tile_plane_header,
+    parse_cascade_tags, parse_v3_payload_directory, push_bucket, read_swizzled_plane_logical_dims,
     roofline_tier_beats_native, subfmt_effective_peak_tops_rdna4, total_elems_u32,
     unpack_indexed_tier_plane, v3_plane_slice, AccuracyMode, BasisFlags, DisabledDtypesMask,
     DtypeCode, EncodedChunk, EncodingVariant, FloatFormat, PlaneBuild, ResidencyHint,
-    RuntimeIntPrecisionTier, TcasEncodedChunk, TcasInputFormat, TcasV3EncodeSpec, TcasV3Encoded,
-    TensorRole, TensorRuntimeDesc, TopsTier, TopsTierStats, TopsTierV3, TopsTierV3Stats,
-    TransformKind, V3PlaneEntry, CSR_PATCH_RECORD_BYTES_DEFAULT, DESC_FLAG_HAS_POST_SCALE_S_DOWN,
+    RuntimeIntPrecisionTier, CascadeEncodedChunk, CascadeInputFormat, BitLockV3EncodeSpec, BitLockV3Encoded,
+    TensorRole, TensorRuntimeDesc, QuantTier, QuantTierStats, QuantTierV3, QuantTierV3Stats,
+    TransformKind, V3PlaneEntry, CSR_PATCH_RECORD_BYTES_DEFAULT, DESC_FLAG_HAS_POST_SCALE,
     DESC_FLAG_HAS_QZEROS, DESC_FLAG_HAS_SCALE, DESC_FLAG_HAS_SIGN_MASK,
     DESC_FLAG_HAS_WEIGHT_SCALE_INV, DESC_FLAG_HAS_W_SUM, DESC_FLAG_IS_PASSTHROUGH,
-    DESC_FLAG_STRICT, DESC_FLAG_TIED_EMBED_LM_HEAD, DESC_FLAG_USE_24_XLO, ENC_ASYM_AFFINE_INT4,
-    ENC_BALANCED_DUAL_S4, ENC_BAOST4_CLZ_KB1, ENC_BF16_CAST, ENC_BLOCK_CSR_PATCH,
+    DESC_FLAG_STRICT, DESC_FLAG_TIED_EMBED_LM_HEAD, DESC_FLAG_USE_24BIT_ACT_LOW, ENC_ASYM_AFFINE_INT4,
+    ENC_BALANCED_DUAL_S4, ENC_BIT_ALIGNED_OCTAVE_2OF4_CLZ, ENC_BF16_CAST, ENC_BLOCK_CSR_PATCH,
     ENC_BLOCK_SCALES, ENC_COMPACT_DELTA_INT8, ENC_DIRECT_NVFP4, ENC_E2M1_PAIR_SPLIT, ENC_F16_CAST,
     ENC_F32_CAST, ENC_FINE_SLICE_2OF4, ENC_FP8_CAST, ENC_FP8_POS_COMPACT_5B,
     ENC_FP8_POS_COMPACT_6B, ENC_H64_SLICE1_INT4, ENC_INT8_SCALED, ENC_MIXED_S4_U4, ENC_NF4_LUT_Q16,
     ENC_PACKED_INT4, ENC_PASSTHROUGH, ENC_SIGN_MASK, ENC_SPARSE_2OF4, ENC_SPLIT3_BF16,
-    ENC_STATIC_W_SUM, ENC_TCAS_V2_COMPAT, ENC_UNSIGNED_MID_RISER, LSI4_DESC_MAGIC_V3,
+    ENC_STATIC_W_SUM, ENC_LEGACY_CASCADE_V2_COMPAT, ENC_UNSIGNED_MID_RISER, LSI4_DESC_MAGIC_V3,
     PLANE_FLAG_CSR_PATCH, PLANE_FLAG_H64, PLANE_FLAG_INDEXED_BLOCKS, PLANE_FLAG_NATIVE_REMAINDER,
-    PLANE_FLAG_PLANE_B, PLANE_FLAG_SIDEBAND, PLANE_FLAG_SWIZZLED_EV_OD, PLANE_TIER_ROW_ENVELOPE,
-    PLANE_TIER_SCALE, PLANE_TIER_SIGN_MASK, PLANE_TIER_W_SUM, TILE_SUBFMT_BF16_D2P_PM4,
-    TILE_SUBFMT_T4_WMMA_IU8_DENSE,
+    PLANE_FLAG_PLANE_B, PLANE_FLAG_SIDEBAND, PLANE_FLAG_SWIZZLED_EVEN_ODD, PLANE_TIER_ROW_ENVELOPE,
+    PLANE_TIER_SCALE, PLANE_TIER_SIGN_MASK, PLANE_TIER_W_SUM, TILE_SUBFMT_BF16_TWO_PLANE_4BIT,
+    TILE_SUBFMT_DENSE_INT8,
 };
 use crate::codec::gpu_execution_metadata::{
     parse_gpu_exec_meta_from_payload, try_attach_gpu_exec_meta_to_payload,
@@ -68,8 +68,8 @@ use crate::codec::dyadic_bijections::{
 };
 use crate::codec::exact_funnel_planes::{
     count_voronoi_skippable_funnel_rows, decode_exp_delta_split_block64_f64,
-    decode_exp_delta_two_plane_block64, decode_subfmt7_split3_into_bytes,
-    is_subfmt7_split3_plane_b, is_supported_lpb7_plane_a_subfmt, try_encode_v3_direct_o1_embed_grid,
+    decode_exp_delta_two_plane_block64, decode_funnel_plane_b_into_bytes,
+    is_split3_plane_b, is_supported_funnel_plane_a_subfmt, try_encode_v3_direct_o1_embed_grid,
     try_encode_v3_two_plane_funnel_grid,
 };
 use crate::codec::orthogonal_transforms::{
@@ -949,18 +949,18 @@ pub fn decode_nvfp4_chunk(
 }
 
 // ============================================================================
-// Stage 2: Shared 16-Element Block Helpers & Version 0.2 `CODEC_TCAS`
+// Stage 2: Shared 16-Element Block Helpers & Version 0.2 `CODEC_CASCADE_V2`
 // ============================================================================
 
 /// Zero-allocation compact single-pass (`K_b = 1`) `BAOST-4` packer for 16-element float blocks whose
 /// nonzero normal exponents span at most 4 octaves (`max_exp - min_exp <= 3`).
 ///
-/// `submode_overhead` accounts for any leading per-block sub-mode tag (`1` byte in `CODEC_TCAS`, `0` in `CODEC_TCAS_V3`)
+/// `submode_overhead` accounts for any leading per-block sub-mode tag (`1` byte in `CODEC_CASCADE_V2`, `0` in `CODEC_BITLOCK_V3`)
 /// when enforcing strict byte shrinkage `submode_overhead + total_len < valid * byte_width`.
 ///
-/// Used by: `encode_tcas_float_chunk` (`submode_overhead = 1`) and `encode_v3_float_block16_filtered` (`submode_overhead = 0`).
+/// Used by: `encode_cascade_float_chunk` (`submode_overhead = 1`) and `encode_v3_float_block16_filtered` (`submode_overhead = 0`).
 /// Calls: `FloatFormat::spec`, `classify_raw_bits`.
-fn try_pack_kb1_baost4_block_into(
+fn try_pack_octave_2of4_clz_block_into(
     fmt: FloatFormat,
     raw_u64: &[u64; 16],
     valid: usize,
@@ -1050,9 +1050,9 @@ fn try_pack_kb1_baost4_block_into(
 /// Unpack a compact single-pass (`K_b = 1`) `BAOST-4` float block starting at `*pos` in `blk_payload`,
 /// advancing `*pos` and recovering exact IEEE bit patterns via count-leading-zeros (`clz`).
 ///
-/// Used by: `decode_tcas_float_payload` and `decode_block16_into`.
+/// Used by: `decode_cascade_float_payload` and `decode_block16_into`.
 /// Calls: `FloatFormat::spec`, `sign_extend_i4`, `clz_recover_raw_bits_f64`, `clz_recover_raw_bits`.
-fn unpack_kb1_baost4_block(
+fn unpack_octave_2of4_clz_block(
     fmt: FloatFormat,
     valid: usize,
     blk_payload: &[u8],
@@ -1119,11 +1119,11 @@ fn unpack_kb1_baost4_block(
 }
 
 /// Zero-allocation compact 2-octave (`5` bits/elem, sub-mode `3`) or 3-octave (`6` bits/elem, sub-mode `4`)
-/// non-negative `F8E4M3` / `F8E5M2` packer for legacy v0.2 `CODEC_TCAS` chunks.
+/// non-negative `F8E4M3` / `F8E5M2` packer for legacy v0.2 `CODEC_CASCADE_V2` chunks.
 ///
-/// Used by: `encode_tcas_float_chunk`.
+/// Used by: `encode_cascade_float_chunk`.
 /// Calls: `FloatFormat::spec`, `classify_raw_bits`.
-fn try_pack_f8_pos_compact_block_into(
+fn try_pack_fp8_sign_compact_block_into(
     fmt: FloatFormat,
     raw_u64: &[u64; 16],
     valid: usize,
@@ -1199,9 +1199,9 @@ fn try_pack_f8_pos_compact_block_into(
 /// Unpack a compact 5-bit (`sub = 3`) or 6-bit (`sub = 4`) non-negative `F8E4M3` / `F8E5M2` block
 /// starting at `*pos` in `blk_payload`.
 ///
-/// Used by: `decode_tcas_float_payload` and `decode_block16_into` (`ENC_FP8_POS_COMPACT_5B`/`6B` reader).
+/// Used by: `decode_cascade_float_payload` and `decode_block16_into` (`ENC_FP8_POS_COMPACT_5B`/`6B` reader).
 /// Calls: `FloatFormat::spec`.
-fn unpack_f8_pos_compact_block(
+fn unpack_fp8_sign_compact_block(
     fmt: FloatFormat,
     sub: u8,
     valid: usize,
@@ -1260,7 +1260,7 @@ fn unpack_f8_pos_compact_block(
 /// Test whether `valid` elements of `src_fmt` narrow losslessly (`0.0`-ULP exact `f64` bit identity)
 /// into `dst_fmt`, writing the little-endian `dst_fmt` bytes into `out[..valid * dst_w]`.
 ///
-/// Used by: `encode_tcas_float_chunk` and `encode_v3_float_block16_filtered`.
+/// Used by: `encode_cascade_float_chunk` and `encode_v3_float_block16_filtered`.
 /// Calls: `FloatFormat::raw_bits_u64_to_f64`, `f64_to_raw_u64_exact`, `write_width_u64_le`.
 fn try_cast_block_lossless_into(
     src_fmt: FloatFormat,
@@ -1292,7 +1292,7 @@ fn try_cast_block_lossless_into(
 /// into a 2-of-4 structured sparse block (`[shift: i16, qmask: u8, sels..., nib_bytes...]`),
 /// returning `None` if any 4-element quad has more than 2 nonzero entries.
 ///
-/// Used by: `encode_tcas_float_chunk`, `encode_v3_float_block16_filtered`, and `encode_v3_int_block16`.
+/// Used by: `encode_cascade_float_chunk`, `encode_v3_float_block16_filtered`, and `encode_v3_int_block16`.
 /// Calls: `select_exact_2of4_pair_quad`.
 fn encode_sparse2of4_block16(shift: i16, qs: &[i16; 16], valid: usize) -> Option<Vec<u8>> {
     let mut qmask = 0u8;
@@ -1333,7 +1333,7 @@ fn encode_sparse2of4_block16(shift: i16, qs: &[i16; 16], valid: usize) -> Option
 /// Decode a 16-element 2-of-4 sparse dyadic float block written by `encode_sparse2of4_block16`,
 /// starting at `*pos` in `payload` and advancing `*pos`.
 ///
-/// Used by: `decode_tcas_float_payload` and `decode_block16_into`.
+/// Used by: `decode_cascade_float_payload` and `decode_block16_into`.
 /// Calls: `sign_extend_i4`, `scaled_int_to_raw_bits`.
 fn decode_sparse2of4_float_block(
     fmt: FloatFormat,
@@ -1435,7 +1435,7 @@ fn decode_sparse2of4_int16(
 /// Encode up to 16 raw 4-bit nibbles (`NVFP4`, `NF4`, `I4`, or `U4`) into a 2-of-4 structured sparse
 /// block (`[qmask: u8, sels..., val_bytes...]`) when every 4-nibble quad has at most 2 nonzero nibbles.
 ///
-/// Used by: `encode_tcas_nvfp4_chunk` and `encode_v3_block16_path`.
+/// Used by: `encode_cascade_nvfp4_chunk` and `encode_v3_block16_path`.
 /// Calls: `select_exact_2of4_pair_quad`.
 fn encode_4bit_sparse_block16(nibs: &[u8; 16], valid: usize) -> Option<Vec<u8>> {
     let mut qmask = 0u8;
@@ -1508,42 +1508,42 @@ fn decode_4bit_sparse_block16(valid: usize, body: &[u8]) -> Result<[u8; 16], Str
 }
 
 /// Encode a chunk of floating-point elements or packed `NVFP4` bytes with the 7-tier bottom-up
-/// ascending throughput cascade (`CODEC_TCAS`).
+/// ascending throughput cascade (`CODEC_CASCADE_V2`).
 ///
 /// Mathematical exactness: Every tier (`Zero`, `Sparse2of4Int4`, `DenseInt4`, `Int8OrFp8`,
 /// `CascadeBf16`, `CascadeFp32`, `CascadeFp64`, `Passthrough`) is checked for `0.0`-ULP bitwise
 /// reconstruction (after optional `-0.0 -> +0.0` canonicalization when `!bitwise_strict`).
 ///
-/// Used by: `crate::codec::exact_funnel_planes::pack_tcas_funnel_matrix`, `encode_v3_block16_path`,
+/// Used by: `crate::codec::exact_funnel_planes::pack_exact_funnel_matrix`, `encode_v3_block16_path`,
 /// `crate::packaging`, `crate::baost4`, and parity tests.
-/// Calls: `encode_tcas_nvfp4_chunk`, `encode_tcas_float_chunk`.
-pub fn encode_tcas_chunk(
-    fmt: impl Into<TcasInputFormat>,
+/// Calls: `encode_cascade_nvfp4_chunk`, `encode_cascade_float_chunk`.
+pub fn encode_cascade_chunk(
+    fmt: impl Into<CascadeInputFormat>,
     raw_bytes: &[u8],
     optional_scales_e4m3: Option<&[u8]>,
     bitwise_strict: bool,
-) -> TcasEncodedChunk {
+) -> CascadeEncodedChunk {
     let fmt = fmt.into();
     match fmt {
-        TcasInputFormat::Nvfp4 => {
-            encode_tcas_nvfp4_chunk(raw_bytes, optional_scales_e4m3, bitwise_strict)
+        CascadeInputFormat::Nvfp4 => {
+            encode_cascade_nvfp4_chunk(raw_bytes, optional_scales_e4m3, bitwise_strict)
         }
-        TcasInputFormat::Float(ff) => encode_tcas_float_chunk(ff, raw_bytes, bitwise_strict),
+        CascadeInputFormat::Float(ff) => encode_cascade_float_chunk(ff, raw_bytes, bitwise_strict),
     }
 }
 
-/// Internal `CODEC_TCAS` encoder for packed 4-bit `NVFP4` (`E2M1`) chunks.
+/// Internal `CODEC_CASCADE_V2` encoder for packed 4-bit `NVFP4` (`E2M1`) chunks.
 ///
-/// Used by: `encode_tcas_chunk`.
-/// Calls: `encode_4bit_sparse_block16`, `pack_tcas_payload_with_tags`, `TopsTierStats::record_block`.
-fn encode_tcas_nvfp4_chunk(
+/// Used by: `encode_cascade_chunk`.
+/// Calls: `encode_4bit_sparse_block16`, `pack_cascade_payload_with_tags`, `QuantTierStats::record_block`.
+fn encode_cascade_nvfp4_chunk(
     packed_u8: &[u8],
     optional_scales_e4m3: Option<&[u8]>,
     bitwise_strict: bool,
-) -> TcasEncodedChunk {
+) -> CascadeEncodedChunk {
     let num_u8 = packed_u8.len();
     let num_blocks = num_u8.div_ceil(8);
-    let mut stats = TopsTierStats::new(TopsTier::Zero);
+    let mut stats = QuantTierStats::new(QuantTier::Zero);
     stats.native_bytes = num_u8 as u64;
 
     let mut block_tiers = Vec::with_capacity(num_blocks);
@@ -1572,36 +1572,36 @@ fn encode_tcas_nvfp4_chunk(
         }
 
         if nibs[..valid_nibs].iter().all(|&n| n == 0) {
-            block_tiers.push(TopsTier::Zero);
-            stats.record_block(TopsTier::Zero, valid_nibs as u64, 0);
+            block_tiers.push(QuantTier::Zero);
+            stats.record_block(QuantTier::Zero, valid_nibs as u64, 0);
             continue;
         }
 
         if let Some(sp) = encode_4bit_sparse_block16(&nibs, valid_nibs) {
             if sp.len() < valid_u8 {
                 let sp_len = sp.len() as u64;
-                block_tiers.push(TopsTier::Sparse2of4Int4);
+                block_tiers.push(QuantTier::Sparse2of4Int4);
                 block_bodies.extend_from_slice(&sp);
-                stats.record_block(TopsTier::Sparse2of4Int4, valid_nibs as u64, sp_len);
+                stats.record_block(QuantTier::Sparse2of4Int4, valid_nibs as u64, sp_len);
                 continue;
             }
         }
 
-        block_tiers.push(TopsTier::DenseInt4);
+        block_tiers.push(QuantTier::DenseInt4);
         for b in 0..valid_u8 {
             block_bodies.push((nibs[2 * b] & 0xF) | ((nibs[2 * b + 1] & 0xF) << 4));
         }
-        stats.record_block(TopsTier::DenseInt4, valid_nibs as u64, valid_u8 as u64);
+        stats.record_block(QuantTier::DenseInt4, valid_nibs as u64, valid_u8 as u64);
     }
 
     let flags_base = 10u8 | (if bitwise_strict { 0x20 } else { 0 });
     let (payload, is_uniform) =
-        pack_tcas_payload_with_tags(flags_base, &block_tiers, &block_bodies);
+        pack_cascade_payload_with_tags(flags_base, &block_tiers, &block_bodies);
 
     stats.stored_bytes = payload.len() as u64;
     let passthrough_preferred = payload.len() >= num_u8;
-    TcasEncodedChunk {
-        fmt: TcasInputFormat::Nvfp4,
+    CascadeEncodedChunk {
+        fmt: CascadeInputFormat::Nvfp4,
         num_elems: num_u8,
         bitwise_strict,
         uniform_base_tier: stats.compute_effective_uniform_tier(),
@@ -1613,17 +1613,17 @@ fn encode_tcas_nvfp4_chunk(
     }
 }
 
-/// Internal `CODEC_TCAS` encoder for floating-point (`F8E5M2`, `F8E4M3`, `BF16`, `F16`, `F32`, `F64`) chunks.
+/// Internal `CODEC_CASCADE_V2` encoder for floating-point (`F8E5M2`, `F8E4M3`, `BF16`, `F16`, `F32`, `F64`) chunks.
 ///
-/// Used by: `encode_tcas_chunk`.
+/// Used by: `encode_cascade_chunk`.
 /// Calls: `read_width_u64_le`, `neg_zero_float_mask`, `try_fit_exact_scaled_int16`,
-/// `encode_sparse2of4_block16`, `try_pack_f8_pos_compact_block_into`, `try_cast_block_lossless_into`,
-/// `try_pack_kb1_baost4_block_into`, `pack_tcas_payload_with_tags`.
-fn encode_tcas_float_chunk(
+/// `encode_sparse2of4_block16`, `try_pack_fp8_sign_compact_block_into`, `try_cast_block_lossless_into`,
+/// `try_pack_octave_2of4_clz_block_into`, `pack_cascade_payload_with_tags`.
+fn encode_cascade_float_chunk(
     fmt: FloatFormat,
     raw_bytes: &[u8],
     bitwise_strict: bool,
-) -> TcasEncodedChunk {
+) -> CascadeEncodedChunk {
     let spec = fmt.spec();
     let w = spec.byte_width;
     assert_eq!(raw_bytes.len() % w, 0);
@@ -1631,7 +1631,7 @@ fn encode_tcas_float_chunk(
     let num_blocks = num_elems.div_ceil(16);
     let neg_zero_pat = neg_zero_float_mask(fmt);
 
-    let mut stats = TopsTierStats::new(TopsTier::Zero);
+    let mut stats = QuantTierStats::new(QuantTier::Zero);
     stats.native_bytes = raw_bytes.len() as u64;
 
     let mut block_tiers = Vec::with_capacity(num_blocks);
@@ -1660,23 +1660,23 @@ fn encode_tcas_float_chunk(
         }
 
         if raw_u64[..valid].iter().all(|&r| r == 0) {
-            block_tiers.push(TopsTier::Zero);
-            stats.record_block(TopsTier::Zero, valid as u64, 0);
+            block_tiers.push(QuantTier::Zero);
+            stats.record_block(QuantTier::Zero, valid as u64, 0);
             continue;
         }
 
         if let Some((shift, qs)) = try_fit_exact_scaled_int16(fmt, &raw_u64, valid, -8, 7) {
             if let Some(sp) = encode_sparse2of4_block16(shift, &qs, valid) {
                 if sp.len() < native_blk_bytes {
-                    block_tiers.push(TopsTier::Sparse2of4Int4);
-                    stats.record_block(TopsTier::Sparse2of4Int4, valid as u64, sp.len() as u64);
+                    block_tiers.push(QuantTier::Sparse2of4Int4);
+                    stats.record_block(QuantTier::Sparse2of4Int4, valid as u64, sp.len() as u64);
                     block_bodies.extend_from_slice(&sp);
                     continue;
                 }
             }
             let dense_len = 2 + valid.div_ceil(2);
             if dense_len < native_blk_bytes {
-                block_tiers.push(TopsTier::DenseInt4);
+                block_tiers.push(QuantTier::DenseInt4);
                 block_bodies.extend_from_slice(&shift.to_le_bytes());
                 for pair in 0..valid.div_ceil(2) {
                     let q0 = (qs[pair * 2] & 0xF) as u8;
@@ -1687,7 +1687,7 @@ fn encode_tcas_float_chunk(
                     };
                     block_bodies.push(q0 | (q1 << 4));
                 }
-                stats.record_block(TopsTier::DenseInt4, valid as u64, dense_len as u64);
+                stats.record_block(QuantTier::DenseInt4, valid as u64, dense_len as u64);
                 continue;
             }
         }
@@ -1696,13 +1696,13 @@ fn encode_tcas_float_chunk(
         if let Some((shift, qs)) = try_fit_exact_scaled_int16(fmt, &raw_u64, valid, -128, 127) {
             let body_len = 3 + valid;
             if body_len < native_blk_bytes {
-                block_tiers.push(TopsTier::Int8OrFp8);
+                block_tiers.push(QuantTier::Int8OrFp8);
                 block_bodies.push(0u8);
                 block_bodies.extend_from_slice(&shift.to_le_bytes());
                 for &q in qs.iter().take(valid) {
                     block_bodies.push(q as i8 as u8);
                 }
-                stats.record_block(TopsTier::Int8OrFp8, valid as u64, body_len as u64);
+                stats.record_block(QuantTier::Int8OrFp8, valid as u64, body_len as u64);
                 chose_tier3 = true;
             }
         }
@@ -1714,17 +1714,17 @@ fn encode_tcas_float_chunk(
         if matches!(fmt, FloatFormat::F8E4M3 | FloatFormat::F8E5M2) {
             let mut f8_buf = [0u8; 16];
             if let Some((sub, len)) =
-                try_pack_f8_pos_compact_block_into(fmt, &raw_u64, valid, &mut f8_buf)
+                try_pack_fp8_sign_compact_block_into(fmt, &raw_u64, valid, &mut f8_buf)
             {
-                block_tiers.push(TopsTier::Int8OrFp8);
+                block_tiers.push(QuantTier::Int8OrFp8);
                 block_bodies.push(sub);
                 block_bodies.extend_from_slice(&f8_buf[..len]);
-                stats.record_block(TopsTier::Int8OrFp8, valid as u64, (1 + len) as u64);
+                stats.record_block(QuantTier::Int8OrFp8, valid as u64, (1 + len) as u64);
                 continue;
             }
         }
 
-        let mut kb1_buf = [0u8; 128];
+        let mut clz_block_buf = [0u8; 128];
         if !matches!(fmt, FloatFormat::F8E4M3 | FloatFormat::F8E5M2) {
             if !matches!(fmt, FloatFormat::BF16 | FloatFormat::F16) && 1 + valid * 2 < native_blk_bytes
             {
@@ -1735,10 +1735,10 @@ fn encode_tcas_float_chunk(
                     valid,
                     &mut cast_buf,
                 ) {
-                    block_tiers.push(TopsTier::CascadeBf16);
+                    block_tiers.push(QuantTier::CascadeBf16);
                     block_bodies.push(1u8);
                     block_bodies.extend_from_slice(&cast_buf[..len]);
-                    stats.record_block(TopsTier::CascadeBf16, valid as u64, (1 + len) as u64);
+                    stats.record_block(QuantTier::CascadeBf16, valid as u64, (1 + len) as u64);
                     continue;
                 }
                 if let Some(len) = try_cast_block_lossless_into(
@@ -1748,21 +1748,21 @@ fn encode_tcas_float_chunk(
                     valid,
                     &mut cast_buf,
                 ) {
-                    block_tiers.push(TopsTier::CascadeBf16);
+                    block_tiers.push(QuantTier::CascadeBf16);
                     block_bodies.push(2u8);
                     block_bodies.extend_from_slice(&cast_buf[..len]);
-                    stats.record_block(TopsTier::CascadeBf16, valid as u64, (1 + len) as u64);
+                    stats.record_block(QuantTier::CascadeBf16, valid as u64, (1 + len) as u64);
                     continue;
                 }
             }
             if matches!(fmt, FloatFormat::BF16 | FloatFormat::F16) {
                 if let Some(len) =
-                    try_pack_kb1_baost4_block_into(fmt, &raw_u64, valid, 1, &mut kb1_buf)
+                    try_pack_octave_2of4_clz_block_into(fmt, &raw_u64, valid, 1, &mut clz_block_buf)
                 {
-                    block_tiers.push(TopsTier::CascadeBf16);
+                    block_tiers.push(QuantTier::CascadeBf16);
                     block_bodies.push(0u8);
-                    block_bodies.extend_from_slice(&kb1_buf[..len]);
-                    stats.record_block(TopsTier::CascadeBf16, valid as u64, (1 + len) as u64);
+                    block_bodies.extend_from_slice(&clz_block_buf[..len]);
+                    stats.record_block(QuantTier::CascadeBf16, valid as u64, (1 + len) as u64);
                     continue;
                 }
             }
@@ -1777,25 +1777,25 @@ fn encode_tcas_float_chunk(
                     valid,
                     &mut cast_buf,
                 ) {
-                    block_tiers.push(TopsTier::CascadeFp32);
+                    block_tiers.push(QuantTier::CascadeFp32);
                     block_bodies.push(1u8);
                     block_bodies.extend_from_slice(&cast_buf[..len]);
-                    stats.record_block(TopsTier::CascadeFp32, valid as u64, (1 + len) as u64);
+                    stats.record_block(QuantTier::CascadeFp32, valid as u64, (1 + len) as u64);
                     continue;
                 }
             }
             if fmt == FloatFormat::F32 {
-                if let Some(len) = try_pack_kb1_baost4_block_into(
+                if let Some(len) = try_pack_octave_2of4_clz_block_into(
                     FloatFormat::F32,
                     &raw_u64,
                     valid,
                     1,
-                    &mut kb1_buf,
+                    &mut clz_block_buf,
                 ) {
-                    block_tiers.push(TopsTier::CascadeFp32);
+                    block_tiers.push(QuantTier::CascadeFp32);
                     block_bodies.push(0u8);
-                    block_bodies.extend_from_slice(&kb1_buf[..len]);
-                    stats.record_block(TopsTier::CascadeFp32, valid as u64, (1 + len) as u64);
+                    block_bodies.extend_from_slice(&clz_block_buf[..len]);
+                    stats.record_block(QuantTier::CascadeFp32, valid as u64, (1 + len) as u64);
                     continue;
                 }
             }
@@ -1803,29 +1803,29 @@ fn encode_tcas_float_chunk(
 
         if fmt == FloatFormat::F64 {
             if let Some(len) =
-                try_pack_kb1_baost4_block_into(FloatFormat::F64, &raw_u64, valid, 1, &mut kb1_buf)
+                try_pack_octave_2of4_clz_block_into(FloatFormat::F64, &raw_u64, valid, 1, &mut clz_block_buf)
             {
-                block_tiers.push(TopsTier::CascadeFp64);
+                block_tiers.push(QuantTier::CascadeFp64);
                 block_bodies.push(0u8);
-                block_bodies.extend_from_slice(&kb1_buf[..len]);
-                stats.record_block(TopsTier::CascadeFp64, valid as u64, (1 + len) as u64);
+                block_bodies.extend_from_slice(&clz_block_buf[..len]);
+                stats.record_block(QuantTier::CascadeFp64, valid as u64, (1 + len) as u64);
                 continue;
             }
         }
 
-        block_tiers.push(TopsTier::Passthrough);
+        block_tiers.push(QuantTier::Passthrough);
         block_bodies.extend_from_slice(&scratch_raw);
-        stats.record_block(TopsTier::Passthrough, valid as u64, native_blk_bytes as u64);
+        stats.record_block(QuantTier::Passthrough, valid as u64, native_blk_bytes as u64);
     }
 
     let flags_base = fmt.spec().dtype_code | (if bitwise_strict { 0x20 } else { 0 });
     let (payload, is_uniform) =
-        pack_tcas_payload_with_tags(flags_base, &block_tiers, &block_bodies);
+        pack_cascade_payload_with_tags(flags_base, &block_tiers, &block_bodies);
 
     stats.stored_bytes = payload.len() as u64;
     let passthrough_preferred = payload.len() >= raw_bytes.len();
-    TcasEncodedChunk {
-        fmt: TcasInputFormat::Float(fmt),
+    CascadeEncodedChunk {
+        fmt: CascadeInputFormat::Float(fmt),
         num_elems,
         bitwise_strict,
         uniform_base_tier: stats.compute_effective_uniform_tier(),
@@ -1837,13 +1837,13 @@ fn encode_tcas_float_chunk(
     }
 }
 
-/// Decode a `CODEC_TCAS` payload written by `encode_tcas_chunk` back into exact raw bytes.
+/// Decode a `CODEC_CASCADE_V2` payload written by `encode_cascade_chunk` back into exact raw bytes.
 ///
-/// Used by: `crate::codec::exact_funnel_planes::TcasFunnelMatrix::reconstruct_row_f64`,
-/// `decode_tcas_v3_inner` (`ENC_TCAS_V2_COMPAT`), `crate::packaging`, `crate::baost4`, and parity tests.
-/// Calls: `TcasInputFormat::from_dtype_code`, `decode_tcas_nvfp4_payload`, `decode_tcas_float_payload`.
-pub fn decode_tcas_chunk(
-    fmt: impl Into<TcasInputFormat>,
+/// Used by: `crate::codec::exact_funnel_planes::ExactFunnelMatrix::reconstruct_row_f64`,
+/// `decode_bitlock_v3_inner` (`ENC_LEGACY_CASCADE_V2_COMPAT`), `crate::packaging`, `crate::baost4`, and parity tests.
+/// Calls: `CascadeInputFormat::from_dtype_code`, `decode_cascade_nvfp4_payload`, `decode_cascade_float_payload`.
+pub fn decode_cascade_chunk(
+    fmt: impl Into<CascadeInputFormat>,
     num_elems: usize,
     payload: &[u8],
     out_bytes: &mut Vec<u8>,
@@ -1853,7 +1853,7 @@ pub fn decode_tcas_chunk(
         return Err("empty TCAS payload".to_string());
     }
     let flags = payload[0];
-    let payload_fmt = TcasInputFormat::from_dtype_code(flags & 0xF)
+    let payload_fmt = CascadeInputFormat::from_dtype_code(flags & 0xF)
         .ok_or_else(|| format!("unknown TCAS dtype_code {}", flags & 0xF))?;
     if payload_fmt != fmt {
         return Err(format!(
@@ -1862,20 +1862,20 @@ pub fn decode_tcas_chunk(
         ));
     }
     match fmt {
-        TcasInputFormat::Nvfp4 => {
-            decode_tcas_nvfp4_payload(num_elems, flags, &payload[1..], out_bytes)
+        CascadeInputFormat::Nvfp4 => {
+            decode_cascade_nvfp4_payload(num_elems, flags, &payload[1..], out_bytes)
         }
-        TcasInputFormat::Float(ff) => {
-            decode_tcas_float_payload(ff, num_elems, flags, &payload[1..], out_bytes)
+        CascadeInputFormat::Float(ff) => {
+            decode_cascade_float_payload(ff, num_elems, flags, &payload[1..], out_bytes)
         }
     }
 }
 
-/// Internal `CODEC_TCAS` decoder for packed `NVFP4` (`E2M1`) payloads.
+/// Internal `CODEC_CASCADE_V2` decoder for packed `NVFP4` (`E2M1`) payloads.
 ///
-/// Used by: `decode_tcas_chunk`.
-/// Calls: `parse_tcas_tags`, `TcasTagReader::tier_at`.
-fn decode_tcas_nvfp4_payload(
+/// Used by: `decode_cascade_chunk`.
+/// Calls: `parse_cascade_tags`, `CascadeTagReader::tier_at`.
+fn decode_cascade_nvfp4_payload(
     num_u8: usize,
     flags: u8,
     body: &[u8],
@@ -1887,7 +1887,7 @@ fn decode_tcas_nvfp4_payload(
         return Ok(());
     }
     let num_blocks = num_u8.div_ceil(8);
-    let (tag_reader, blk_payload) = parse_tcas_tags(flags, num_blocks, body)?;
+    let (tag_reader, blk_payload) = parse_cascade_tags(flags, num_blocks, body)?;
     let mut pos_base = 0usize;
 
     for blk in 0..num_blocks {
@@ -1895,8 +1895,8 @@ fn decode_tcas_nvfp4_payload(
         let base_u8 = blk * 8;
         let valid_u8 = (num_u8 - base_u8).min(8);
         match tier {
-            TopsTier::Zero => {}
-            TopsTier::Sparse2of4Int4 => {
+            QuantTier::Zero => {}
+            QuantTier::Sparse2of4Int4 => {
                 if pos_base >= blk_payload.len() {
                     return Err("truncated TCAS NVFP4 Sparse2of4 block".to_string());
                 }
@@ -1934,7 +1934,7 @@ fn decode_tcas_nvfp4_payload(
                     out_bytes[base_u8 + b] = (nibs[2 * b] & 0xF) | ((nibs[2 * b + 1] & 0xF) << 4);
                 }
             }
-            TopsTier::DenseInt4 | TopsTier::Passthrough => {
+            QuantTier::DenseInt4 | QuantTier::Passthrough => {
                 if pos_base + valid_u8 > blk_payload.len() {
                     return Err("truncated TCAS NVFP4 Dense block".to_string());
                 }
@@ -1965,7 +1965,7 @@ where
     }
     let w = fmt.spec().byte_width;
     let num_blocks = num_elems.div_ceil(16);
-    let (tag_reader, blk_payload) = parse_tcas_tags(flags, num_blocks, body)?;
+    let (tag_reader, blk_payload) = parse_cascade_tags(flags, num_blocks, body)?;
     let mut pos = 0usize;
 
     for blk in 0..num_blocks {
@@ -1975,11 +1975,11 @@ where
         let mut blk_raw = [0u64; 16];
 
         match tier {
-            TopsTier::Zero => {}
-            TopsTier::Sparse2of4Int4 => {
+            QuantTier::Zero => {}
+            QuantTier::Sparse2of4Int4 => {
                 decode_sparse2of4_float_block(fmt, valid, blk_payload, &mut pos, &mut blk_raw)?;
             }
-            TopsTier::DenseInt4 => {
+            QuantTier::DenseInt4 => {
                 let need = 2 + valid.div_ceil(2);
                 if pos + need > blk_payload.len() {
                     return Err("truncated TCAS DenseInt4 block".to_string());
@@ -1998,7 +1998,7 @@ where
                         .ok_or_else(|| "invalid scaled i4 in TCAS DenseInt4".to_string())?;
                 }
             }
-            TopsTier::Int8OrFp8 => {
+            QuantTier::Int8OrFp8 => {
                 if pos >= blk_payload.len() {
                     return Err("truncated TCAS Tier3 sub-mode".to_string());
                 }
@@ -2036,7 +2036,7 @@ where
                         pos += valid;
                     }
                     3 | 4 => {
-                        unpack_f8_pos_compact_block(
+                        unpack_fp8_sign_compact_block(
                             fmt,
                             sub,
                             valid,
@@ -2048,7 +2048,7 @@ where
                     _ => return Err(format!("invalid TCAS Tier3 sub-mode {}", sub)),
                 }
             }
-            TopsTier::CascadeBf16 => {
+            QuantTier::CascadeBf16 => {
                 if pos >= blk_payload.len() {
                     return Err("truncated TCAS Tier4 sub-mode".to_string());
                 }
@@ -2056,7 +2056,7 @@ where
                 pos += 1;
                 match sub {
                     0 => {
-                        unpack_kb1_baost4_block(fmt, valid, blk_payload, &mut pos, &mut blk_raw)?;
+                        unpack_octave_2of4_clz_block(fmt, valid, blk_payload, &mut pos, &mut blk_raw)?;
                     }
                     1 | 2 => {
                         if pos + valid * 2 > blk_payload.len() {
@@ -2081,7 +2081,7 @@ where
                     _ => return Err(format!("invalid TCAS Tier4 sub-mode {}", sub)),
                 }
             }
-            TopsTier::CascadeFp32 => {
+            QuantTier::CascadeFp32 => {
                 if pos >= blk_payload.len() {
                     return Err("truncated TCAS Tier5 sub-mode".to_string());
                 }
@@ -2089,7 +2089,7 @@ where
                 pos += 1;
                 match sub {
                     0 => {
-                        unpack_kb1_baost4_block(
+                        unpack_octave_2of4_clz_block(
                             FloatFormat::F32,
                             valid,
                             blk_payload,
@@ -2114,7 +2114,7 @@ where
                     _ => return Err(format!("invalid TCAS Tier5 sub-mode {}", sub)),
                 }
             }
-            TopsTier::CascadeFp64 => {
+            QuantTier::CascadeFp64 => {
                 if pos >= blk_payload.len() {
                     return Err("truncated TCAS Tier6 sub-mode".to_string());
                 }
@@ -2123,7 +2123,7 @@ where
                 if sub != 0 {
                     return Err(format!("invalid TCAS Tier6 sub-mode {}", sub));
                 }
-                unpack_kb1_baost4_block(
+                unpack_octave_2of4_clz_block(
                     FloatFormat::F64,
                     valid,
                     blk_payload,
@@ -2131,7 +2131,7 @@ where
                     &mut blk_raw,
                 )?;
             }
-            TopsTier::Passthrough => {
+            QuantTier::Passthrough => {
                 let need = valid * w;
                 if pos + need > blk_payload.len() {
                     return Err("truncated TCAS Passthrough block".to_string());
@@ -2150,11 +2150,11 @@ where
     Ok(())
 }
 
-/// Internal `CODEC_TCAS` decoder for floating-point (`F8E5M2`, `F8E4M3`, `BF16`, `F16`, `F32`, `F64`) payloads.
+/// Internal `CODEC_CASCADE_V2` decoder for floating-point (`F8E5M2`, `F8E4M3`, `BF16`, `F16`, `F32`, `F64`) payloads.
 ///
-/// Used by: `decode_tcas_chunk`.
+/// Used by: `decode_cascade_chunk`.
 /// Calls: `stream_v2_float_blocks_raw`, `write_width_u64_le`.
-fn decode_tcas_float_payload(
+fn decode_cascade_float_payload(
     fmt: FloatFormat,
     num_elems: usize,
     flags: u8,
@@ -2172,7 +2172,7 @@ fn decode_tcas_float_payload(
     })
 }
 
-/// Stream-decode a v0.2-compatible `ENC_TCAS_V2_COMPAT` (`30`) plane into stack-allocated `[f64; 16]`
+/// Stream-decode a v0.2-compatible `ENC_LEGACY_CASCADE_V2_COMPAT` (`30`) plane into stack-allocated `[f64; 16]`
 /// blocks without materializing dense `[M, K]` weight buffers in host memory, stopping early when
 /// `on_block(elem_base, &vals, valid)` returns `Ok(false)`.
 pub(crate) fn stream_v2_compat_blocks_f64<F>(
@@ -2186,7 +2186,7 @@ where
     F: FnMut(usize, &[f64; 16], usize) -> Result<bool, String>,
 {
     if pslice.is_empty() {
-        return Err("empty ENC_TCAS_V2_COMPAT payload".to_string());
+        return Err("empty ENC_LEGACY_CASCADE_V2_COMPAT payload".to_string());
     }
     let dt_byte = if e.elem_dtype != 0 {
         e.elem_dtype
@@ -2194,10 +2194,10 @@ where
         desc.native_dtype
     };
     let dt_code = DtypeCode::from_u8(dt_byte)
-        .ok_or_else(|| format!("unsupported ENC_TCAS_V2_COMPAT dtype {}", dt_byte))?;
+        .ok_or_else(|| format!("unsupported ENC_LEGACY_CASCADE_V2_COMPAT dtype {}", dt_byte))?;
     let tfmt = dt_code
-        .to_tcas_input_format()
-        .ok_or_else(|| format!("unsupported ENC_TCAS_V2_COMPAT format {:?}", dt_code))?;
+        .to_cascade_input_format()
+        .ok_or_else(|| format!("unsupported ENC_LEGACY_CASCADE_V2_COMPAT format {:?}", dt_code))?;
     let num_elems = if e.elem_count > 0 {
         e.elem_count as usize
     } else {
@@ -2207,7 +2207,7 @@ where
         return Ok(());
     }
     let flags = pslice[0];
-    let payload_fmt = TcasInputFormat::from_dtype_code(flags & 0xF)
+    let payload_fmt = CascadeInputFormat::from_dtype_code(flags & 0xF)
         .ok_or_else(|| format!("unknown v0.2 dtype_code {}", flags & 0xF))?;
     if payload_fmt != tfmt {
         return Err(format!(
@@ -2216,9 +2216,9 @@ where
         ));
     }
     match tfmt {
-        TcasInputFormat::Nvfp4 => {
+        CascadeInputFormat::Nvfp4 => {
             let mut raw = Vec::new();
-            decode_tcas_nvfp4_payload(num_elems.div_ceil(2), flags, &pslice[1..], &mut raw)?;
+            decode_cascade_nvfp4_payload(num_elems.div_ceil(2), flags, &pslice[1..], &mut raw)?;
             let mut base = 0usize;
             while base < num_elems {
                 let valid = (num_elems - base).min(16);
@@ -2234,7 +2234,7 @@ where
             }
             Ok(())
         }
-        TcasInputFormat::Float(fmt) => {
+        CascadeInputFormat::Float(fmt) => {
             stream_v2_float_blocks_raw(fmt, num_elems, flags, &pslice[1..], |base, blk_raw, valid| {
                 let mut vals = [0.0f64; 16];
                 for j in 0..valid {
@@ -2251,7 +2251,7 @@ where
 // ============================================================================
 
 /// Candidate 64-element block encoding produced by `T1..T6` natural or Walsh-Hadamard (`H_64`)
-/// block quantizers inside `CODEC_TCAS_V3`.
+/// block quantizers inside `CODEC_BITLOCK_V3`.
 ///
 /// Used by: `encode_v3_h64_grid` and `crate::codec::swizzled_matrix_tiles::{try_tile_h64_cascade, encode_v3_swizzled_wave32_grid}`.
 /// Calls: None.
@@ -2259,7 +2259,7 @@ where
 #[derive(Clone, Debug)]
 pub(crate) struct QuantizedBlock64 {
     /// Assigned v0.3 hardware throughput tier (`T1..T7`).
-    pub(crate) tier: TopsTierV3,
+    pub(crate) tier: QuantTierV3,
     /// Plane encoding tag (`ENC_*`).
     pub(crate) encoding: u8,
     /// Physical element data type stored inside `payload`.
@@ -2287,7 +2287,7 @@ fn tolerance_for_block_tier(
     native_dtype: DtypeCode,
     downstream_alpha: f32,
     l2_norm: f64,
-    tier: TopsTierV3,
+    tier: QuantTierV3,
 ) -> f64 {
     tolerance_for_block_tier_mode(
         AccuracyMode::StrictBitwise,
@@ -2299,7 +2299,7 @@ fn tolerance_for_block_tier(
 }
 
 /// Return the strictly lossless block-tier Euclidean (`L2`) reconstruction error budget (`0.0`
-/// unconditionally across all lossless modes `StrictBitwise = 0` and `OutputReferredBH7 = 1`,
+/// unconditionally across all lossless modes `StrictBitwise = 0` and `OutputReferred = 1`,
 /// matching `ZeroDivergenceExpDeltaAndFunnel.lean`: `toleranceForBlockTier = 0`).
 ///
 /// Mathematical exactness: Every active `AccuracyMode` is `0.0`-ULP lossless, so `0.0` is returned
@@ -2313,7 +2313,7 @@ pub fn tolerance_for_block_tier_mode(
     _native_dtype: DtypeCode,
     _downstream_alpha: f32,
     _l2_norm: f64,
-    _tier: TopsTierV3,
+    _tier: QuantTierV3,
 ) -> f64 {
     0.0
 }
@@ -2399,7 +2399,7 @@ fn try_encode_t1_sparse2of4_block64(
             }
             debug_assert_eq!(payload.len(), 28);
             return Some(QuantizedBlock64 {
-                tier: TopsTierV3::T1Sparse2of4,
+                tier: QuantTierV3::T1Sparse2of4,
                 encoding: ENC_SPARSE_2OF4,
                 elem_dtype: DtypeCode::I4,
                 h64: false,
@@ -2458,7 +2458,7 @@ fn try_encode_t1_sparse2of4_block64(
             }
             debug_assert_eq!(payload.len(), 28);
             return Some(QuantizedBlock64 {
-                tier: TopsTierV3::T1Sparse2of4,
+                tier: QuantTierV3::T1Sparse2of4,
                 encoding: ENC_SPARSE_2OF4,
                 elem_dtype: DtypeCode::Nvfp4,
                 h64: false,
@@ -2535,7 +2535,7 @@ fn try_encode_t2_natural_int4_block64(
     }
     debug_assert_eq!(payload.len(), 36);
     Some(QuantizedBlock64 {
-        tier: TopsTierV3::T2H64Slice1OrFp4,
+        tier: QuantTierV3::T2H64Slice1OrFp4,
         encoding: ENC_H64_SLICE1_INT4,
         elem_dtype: DtypeCode::I4,
         h64: false,
@@ -2595,7 +2595,7 @@ pub(crate) fn try_encode_t2_h64_slice1_block64(
             }
             debug_assert_eq!(payload.len(), 36);
             return Some(QuantizedBlock64 {
-                tier: TopsTierV3::T2H64Slice1OrFp4,
+                tier: QuantTierV3::T2H64Slice1OrFp4,
                 encoding: ENC_H64_SLICE1_INT4,
                 elem_dtype: DtypeCode::I4,
                 h64: true,
@@ -2663,7 +2663,7 @@ pub(crate) fn try_encode_t2_h64_slice1_block64(
             }
             debug_assert_eq!(payload.len(), 36);
             return Some(QuantizedBlock64 {
-                tier: TopsTierV3::T2H64Slice1OrFp4,
+                tier: QuantTierV3::T2H64Slice1OrFp4,
                 encoding: ENC_H64_SLICE1_INT4,
                 elem_dtype: DtypeCode::I4,
                 h64: true,
@@ -2846,7 +2846,7 @@ fn try_encode_t4_natural_int8_block64(
         if let Some((enc, body)) = encode_compact_delta_i8_with_pow2_scale(&qs, scale_hw) {
             if body.len() < 68.min(native_blk_bytes) {
                 return Some(QuantizedBlock64 {
-                    tier: TopsTierV3::T4H64DualInt4Or8Bit,
+                    tier: QuantTierV3::T4H64DualInt4Or8Bit,
                     encoding: enc,
                     elem_dtype: DtypeCode::I8,
                     h64: false,
@@ -2869,7 +2869,7 @@ fn try_encode_t4_natural_int8_block64(
         }
         let (enc, payload) = pack_dual_int4_block64_body(&qs_i8, scale_hw);
         return Some(QuantizedBlock64 {
-            tier: TopsTierV3::T4H64DualInt4Or8Bit,
+            tier: QuantTierV3::T4H64DualInt4Or8Bit,
             encoding: enc,
             elem_dtype: DtypeCode::I4,
             h64: false,
@@ -2890,7 +2890,7 @@ fn try_encode_t4_natural_int8_block64(
     }
     debug_assert_eq!(payload.len(), 68);
     Some(QuantizedBlock64 {
-        tier: TopsTierV3::T4H64DualInt4Or8Bit,
+        tier: QuantTierV3::T4H64DualInt4Or8Bit,
         encoding: ENC_INT8_SCALED,
         elem_dtype: DtypeCode::I8,
         h64: false,
@@ -3024,7 +3024,7 @@ pub(crate) fn try_encode_t5_t6_float_cast_block64(
         }
         if ok {
             return Some(QuantizedBlock64 {
-                tier: TopsTierV3::T6Fp32OrCsr,
+                tier: QuantTierV3::T6Fp32OrCsr,
                 encoding: ENC_F32_CAST,
                 elem_dtype: DtypeCode::F32,
                 h64: false,
@@ -3071,7 +3071,7 @@ pub(crate) fn exp_delta_block64_maskless_fits(
     (span <= 7, span <= 15)
 }
 
-/// Select the smaller lossless single-plane exponent-delta (`ENC_BAOST4_CLZ_KB1`) encoding across
+/// Select the smaller lossless single-plane exponent-delta (`ENC_BIT_ALIGNED_OCTAVE_2OF4_CLZ`) encoding across
 /// `de_bits = 3` and `de_bits = 4` for a 64-element IEEE float block.
 ///
 /// Used by: `encode_v3_h64_grid`.
@@ -3153,11 +3153,11 @@ pub(crate) fn try_encode_exp_delta_single_block64(
     };
     let body = encode_exp_delta_single_with_de_bits(dtype, raw_u64, chosen_de, false)?;
     debug_assert_eq!(body.len(), if chosen_de == 3 { len3 } else { len4 });
-    let tier = TopsTierV3::from_u8(tier_u8)?;
+    let tier = QuantTierV3::from_u8(tier_u8)?;
     let w_sum: f64 = vals.iter().copied().filter(|v| v.is_finite()).sum();
     Some(QuantizedBlock64 {
         tier,
-        encoding: ENC_BAOST4_CLZ_KB1,
+        encoding: ENC_BIT_ALIGNED_OCTAVE_2OF4_CLZ,
         elem_dtype: dtype,
         h64: false,
         payload: body,
@@ -3323,7 +3323,7 @@ fn decode_compact_int8_block64(dtype: DtypeCode, body: &[u8]) -> Result<[u64; 64
 }
 
 // ============================================================================
-// Stage 4: Version 0.3 `CODEC_TCAS_V3` Top-Level Cascade Selector & Decoders
+// Stage 4: Version 0.3 `CODEC_BITLOCK_V3` Top-Level Cascade Selector & Decoders
 // ============================================================================
 
 /// Enforce the strict tensor-boundary compression gate `payload.len() < native_bytes` on `enc`:
@@ -3338,7 +3338,7 @@ fn decode_compact_int8_block64(dtype: DtypeCode, body: &[u8]) -> Result<[u64; 64
 /// `LinearWeight2D` projections within shard float-headroom, otherwise strict `< native_bytes`).
 #[inline]
 fn companion_preswizzle_cap(
-    spec: &TcasV3EncodeSpec,
+    spec: &BitLockV3EncodeSpec,
     eff_mode: AccuracyMode,
     native_bytes: usize,
 ) -> usize {
@@ -3358,29 +3358,29 @@ fn companion_preswizzle_cap(
 }
 
 ///
-/// Used by: `encode_tcas_v3` and `encode_v3_h64_grid`.
+/// Used by: `encode_bitlock_v3` and `encode_v3_h64_grid`.
 /// Calls: `assemble_v3_passthrough`, `total_elems_u32`, `RuntimeIntPrecisionTier::select`,
-/// `TopsTierV3Stats::to_legacy_stats`, `companion_preswizzle_cap`.
+/// `QuantTierV3Stats::to_legacy_stats`, `companion_preswizzle_cap`.
 #[inline]
 fn enforce_tensor_boundary_shrink_gate(
-    enc: TcasV3Encoded,
-    spec: &TcasV3EncodeSpec,
+    enc: BitLockV3Encoded,
+    spec: &BitLockV3EncodeSpec,
     eff_mode: AccuracyMode,
     work_buf: &[u8],
     native_bytes: usize,
     total_elems: usize,
-) -> TcasV3Encoded {
+) -> BitLockV3Encoded {
     let cap = companion_preswizzle_cap(spec, eff_mode, native_bytes);
     if enc.passthrough_preferred || enc.payload.len() < cap {
         return enc;
     }
     let dtype = spec.native_dtype;
     let payload = assemble_v3_passthrough(dtype, work_buf, total_elems_u32(total_elems));
-    let mut stats = TopsTierV3Stats::default();
+    let mut stats = QuantTierV3Stats::default();
     stats.native_bytes = native_bytes as u64;
     stats.stored_bytes = native_bytes as u64;
     stats.record_block(
-        TopsTierV3::T7Fp64OrPassthrough,
+        QuantTierV3::T7Fp64OrPassthrough,
         total_elems as u64,
         native_bytes as u64,
         false,
@@ -3395,11 +3395,11 @@ fn enforce_tensor_boundary_shrink_gate(
     if spec.tied_embed_lm_head {
         desc_flags |= DESC_FLAG_TIED_EMBED_LM_HEAD;
     }
-    if (spec.post_scale_s_down - 1.0).abs() > 0.0 {
-        desc_flags |= DESC_FLAG_HAS_POST_SCALE_S_DOWN;
+    if (spec.post_scale_f32 - 1.0).abs() > 0.0 {
+        desc_flags |= DESC_FLAG_HAS_POST_SCALE;
     }
     if RuntimeIntPrecisionTier::select(dtype as u8, spec.activation_dtype).uses_bfp24() {
-        desc_flags |= DESC_FLAG_USE_24_XLO;
+        desc_flags |= DESC_FLAG_USE_24BIT_ACT_LOW;
     }
     let desc = TensorRuntimeDesc {
         magic_ver: LSI4_DESC_MAGIC_V3,
@@ -3418,14 +3418,14 @@ fn enforce_tensor_boundary_shrink_gate(
         num_experts: enc.desc.num_experts,
         disabled_dtypes_mask: spec.disabled_dtypes.0,
         sign_seed_u64: spec.sign_seed_u64,
-        tensor_scale_s2: spec.tensor_scale_s2,
-        post_scale_f32: spec.post_scale_s_down,
+        tensor_scale_secondary: spec.tensor_scale_secondary,
+        post_scale_f32: spec.post_scale_f32,
         input_scale_f32: spec.input_scale,
         downstream_alpha_f32: spec.downstream_alpha,
         planes_byte_len: payload.len() as u64,
     };
     let legacy_stats = stats.to_legacy_stats(dtype == DtypeCode::F64);
-    TcasV3Encoded {
+    BitLockV3Encoded {
         desc,
         payload,
         tier_stats: stats,
@@ -3454,7 +3454,7 @@ fn enforce_tensor_boundary_shrink_gate(
 /// Calls: `DtypeCode::{is_packed_4bit, elem_byte_width}`, `TensorRole::{is_mandatory_exact_keep, is_matrix_core_2d3d}`,
 /// `canonical_neg_zero_flush`, `encode_v3_swizzled_wave32_grid`, `encode_v3_h64_grid`, `encode_v3_block16_path`,
 /// `enforce_tensor_boundary_shrink_gate`.
-pub fn encode_tcas_v3(spec: &TcasV3EncodeSpec, raw_bytes: &[u8]) -> Result<TcasV3Encoded, String> {
+pub fn encode_bitlock_v3(spec: &BitLockV3EncodeSpec, raw_bytes: &[u8]) -> Result<BitLockV3Encoded, String> {
     let native_bytes = raw_bytes.len();
     let dtype = spec.native_dtype;
     let total_elems: usize = if dtype.is_packed_4bit() {
@@ -3519,7 +3519,7 @@ pub fn encode_tcas_v3(spec: &TcasV3EncodeSpec, raw_bytes: &[u8]) -> Result<TcasV
         && !can_grid64
         && dtype == DtypeCode::BF16
         && ((!spec.bitwise_strict && eff_mode != AccuracyMode::StrictBitwise)
-            || spec.prefer_d2p_funnel)
+            || spec.prefer_bf16_two_plane_funnel)
         && m_rows >= 16
         && k_cols >= 1
         && total_elems == m_rows * k_cols
@@ -3543,7 +3543,7 @@ pub fn encode_tcas_v3(spec: &TcasV3EncodeSpec, raw_bytes: &[u8]) -> Result<TcasV
             total_elems,
         );
         if (!swiz_res.passthrough_preferred && swiz_res.payload.len() < native_bytes)
-            || spec.prefer_d2p_funnel
+            || spec.prefer_bf16_two_plane_funnel
         {
             return Ok(swiz_res);
         }
@@ -3589,7 +3589,7 @@ pub fn encode_tcas_v3(spec: &TcasV3EncodeSpec, raw_bytes: &[u8]) -> Result<TcasV
     }
 
     let explicit_k16 = matches!(spec.transform_kind, Some(TransformKind::Kronecker16C4xC4));
-    let can_linear_funnel_grid64 = !spec.prefer_d2p_funnel
+    let can_linear_funnel_grid64 = !spec.prefer_bf16_two_plane_funnel
         && spec.role == TensorRole::LinearWeight2D
         && spec.enable_exact_funnel
         && eff_mode != AccuracyMode::StrictBitwise
@@ -3611,7 +3611,7 @@ pub fn encode_tcas_v3(spec: &TcasV3EncodeSpec, raw_bytes: &[u8]) -> Result<TcasV
                     || spec.disabled_dtypes.allows_dense_int4()
                     || spec.disabled_dtypes.allows_sparse_int4())));
     let mut tried_swizzled = false;
-    let mut swiz_passthrough_fallback: Option<TcasV3Encoded> = None;
+    let mut swiz_passthrough_fallback: Option<BitLockV3Encoded> = None;
     if spec.role.is_matrix_core_2d3d()
         && can_swizzled_dtype
         && !explicit_k16
@@ -3761,7 +3761,7 @@ pub fn encode_tcas_v3(spec: &TcasV3EncodeSpec, raw_bytes: &[u8]) -> Result<TcasV
 /// (`EmbedOrTiedLmHead`), `[16 x 64]` Wave32 Structure-of-Arrays Matrix-Core tiles (`m_rows % 16 == 0`),
 /// or indexed 64-element natural/`H_64` tier planes.
 ///
-/// Used by: `encode_tcas_v3` and `crate::codec::swizzled_matrix_tiles::tests`.
+/// Used by: `encode_bitlock_v3` and `crate::codec::swizzled_matrix_tiles::tests`.
 /// Calls: `try_encode_v3_two_plane_funnel_grid`, `encode_v3_swizzled_wave32_grid`,
 /// `try_encode_t1_sparse2of4_block64`, `try_encode_compact_int8_block64`,
 /// `try_encode_t2_natural_int4_block64`, `try_encode_t4_natural_int8_block64`,
@@ -3769,14 +3769,14 @@ pub fn encode_tcas_v3(spec: &TcasV3EncodeSpec, raw_bytes: &[u8]) -> Result<TcasV
 /// `try_encode_exp_delta_single_block64`, `pack_indexed_tier_plane`, `assemble_v3_payload`, `assemble_v3_passthrough`,
 /// `enforce_tensor_boundary_shrink_gate`.
 pub(crate) fn encode_v3_h64_grid(
-    spec: &TcasV3EncodeSpec,
+    spec: &BitLockV3EncodeSpec,
     eff_mode: AccuracyMode,
     work_buf: &[u8],
     orig_raw_bytes: &[u8],
     m_rows: usize,
     k_cols: usize,
     allow_swizzled: bool,
-) -> Result<TcasV3Encoded, String> {
+) -> Result<BitLockV3Encoded, String> {
     let dtype = spec.native_dtype;
     let native_bytes = orig_raw_bytes.len();
     let total_elems = m_rows * k_cols;
@@ -3787,20 +3787,20 @@ pub(crate) fn encode_v3_h64_grid(
         64 * w_bytes
     };
     let num_blocks = (m_rows * k_cols) / 64;
-    let blks_per_row = k_cols / 64;
+    let blocks_per_row = k_cols / 64;
 
     // Evaluate two-plane `ExactFunnel`: swizzled `LPB7` `Plane-A` (`subfmt {1, 2, 4, 5, 6, 7}`) +
     // physical-tail `Plane-B` on `>= 1,024`-row untied `lm_head`, or `block64` `ENC_SPLIT3_BF16` on
     // `< 1,024`-row and `FP64` heads (`>= 1,024`-row non-`FP64` `tied_embed_lm_head` tables skip `want_funnel`
     // and route to `[16 x 64]` swizzled Wave32 tiles below so `Lsi4Embedding` runs `100%` GPU-resident
     // `O(1)` `embed_gather` and `lm_head` runs fast Matrix-Core kernels on both locked HIP and Vulkan).
-    let min_lpb7_m = if spec.role == TensorRole::LinearWeight2D {
+    let min_funnel_m = if spec.role == TensorRole::LinearWeight2D {
         256usize
     } else {
         1024usize
     };
-    let can_lpb7_int_funnel = !spec.tied_embed_lm_head
-        && m_rows >= min_lpb7_m
+    let can_int_funnel = !spec.tied_embed_lm_head
+        && m_rows >= min_funnel_m
         && m_rows % 16 == 0
         && k_cols >= 64
         && k_cols % 64 == 0
@@ -3808,7 +3808,7 @@ pub(crate) fn encode_v3_h64_grid(
         && (spec.disabled_dtypes.allows_int8()
             || spec.disabled_dtypes.allows_dense_int4()
             || spec.disabled_dtypes.allows_sparse_int4());
-    let want_funnel = !spec.prefer_d2p_funnel
+    let want_funnel = !spec.prefer_bf16_two_plane_funnel
         && spec.role == TensorRole::EmbedOrTiedLmHead
         && spec.enable_exact_funnel
         && m_rows >= 2
@@ -3817,7 +3817,7 @@ pub(crate) fn encode_v3_h64_grid(
             dtype,
             DtypeCode::BF16 | DtypeCode::F16 | DtypeCode::F32 | DtypeCode::F64
         )
-        && (spec.disabled_dtypes.allows_dtype_code(dtype) || can_lpb7_int_funnel);
+        && (spec.disabled_dtypes.allows_dtype_code(dtype) || can_int_funnel);
     if want_funnel {
         if let Some(funnel_enc) =
             try_encode_v3_two_plane_funnel_grid(spec, eff_mode, work_buf, m_rows, k_cols)?
@@ -3879,7 +3879,7 @@ pub(crate) fn encode_v3_h64_grid(
         let can_try_swiz_embed = allow_swizzled
             && dtype == DtypeCode::BF16
             && ((!spec.bitwise_strict && eff_mode != AccuracyMode::StrictBitwise)
-                || spec.prefer_d2p_funnel)
+                || spec.prefer_bf16_two_plane_funnel)
             && m_rows >= 16
             && ((m_rows % 16) == 0 || m_rows.div_ceil(16) * (k_cols / 64) >= 16)
             && (k_cols % 64) == 0
@@ -3905,20 +3905,20 @@ pub(crate) fn encode_v3_h64_grid(
                 native_bytes,
                 total_elems,
             );
-            let cand_is_d2p_pm4 = !cand.passthrough_preferred
+            let cand_is_bf16_two_plane_4bit = !cand.passthrough_preferred
                 && parse_v3_payload_directory(&cand.payload)
                     .ok()
                     .is_some_and(|(_, ents)| {
                         ents.iter().any(|e| {
-                            (e.plane_flags & PLANE_FLAG_SWIZZLED_EV_OD) != 0
+                            (e.plane_flags & PLANE_FLAG_SWIZZLED_EVEN_ODD) != 0
                                 && v3_plane_slice(&cand.payload, e)
                                     .ok()
                                     .and_then(|s| parse_swizzled_tile_plane_header(s).ok())
-                                    .is_some_and(|sh| sh.subfmt == TILE_SUBFMT_BF16_D2P_PM4)
+                                    .is_some_and(|sh| sh.subfmt == TILE_SUBFMT_BF16_TWO_PLANE_4BIT)
                         })
                     });
             if !cand.passthrough_preferred
-                && (cand_is_d2p_pm4
+                && (cand_is_bf16_two_plane_4bit
                     || cand.payload.len().saturating_mul(100) < native_bytes.saturating_mul(78))
             {
                 return Ok(cand);
@@ -3946,7 +3946,7 @@ pub(crate) fn encode_v3_h64_grid(
     let keep_swiz_passthrough = (spec.companion_flags
         & (DESC_FLAG_HAS_SCALE | DESC_FLAG_HAS_QZEROS | DESC_FLAG_HAS_WEIGHT_SCALE_INV))
         != 0;
-    let mut f64_swiz_candidate: Option<TcasV3Encoded> = None;
+    let mut f64_swiz_candidate: Option<BitLockV3Encoded> = None;
     if allow_swizzled
         && !tried_lm_swiz
         && m_rows >= 16
@@ -3980,7 +3980,7 @@ pub(crate) fn encode_v3_h64_grid(
                 dtype,
                 DtypeCode::BF16 | DtypeCode::F16 | DtypeCode::F32 | DtypeCode::F64
             )
-            && (spec.disabled_dtypes.allows_dtype_code(dtype) || can_lpb7_int_funnel)
+            && (spec.disabled_dtypes.allows_dtype_code(dtype) || can_int_funnel)
         {
             if let Some(funnel_enc) =
                 try_encode_v3_two_plane_funnel_grid(spec, eff_mode, work_buf, m_rows, k_cols)?
@@ -3996,7 +3996,7 @@ pub(crate) fn encode_v3_h64_grid(
                     let pa_opt = fentries.iter().find(|e| {
                         (e.plane_flags & PLANE_FLAG_SIDEBAND) == 0
                             && (e.plane_flags & PLANE_FLAG_PLANE_B) == 0
-                            && (e.plane_flags & PLANE_FLAG_SWIZZLED_EV_OD) != 0
+                            && (e.plane_flags & PLANE_FLAG_SWIZZLED_EVEN_ODD) != 0
                     });
                     let pb_opt = fentries
                         .iter()
@@ -4004,9 +4004,9 @@ pub(crate) fn encode_v3_h64_grid(
                     if let (Some(pa_e), Some(_pb_e)) = (pa_opt, pb_opt) {
                         let pa_slice = v3_plane_slice(&funnel_enc.payload, pa_e)?;
                         let (pa_subfmt, pa_slices) = parse_swizzled_tile_plane_header(pa_slice)
-                            .map(|sh| (sh.subfmt, sh.va_slices))
-                            .unwrap_or((TILE_SUBFMT_T4_WMMA_IU8_DENSE, 4));
-                        let pa_tops =
+                            .map(|sh| (sh.subfmt, sh.weight_slice_count))
+                            .unwrap_or((TILE_SUBFMT_DENSE_INT8, 4));
+                        let pa_peak_tops =
                             subfmt_effective_peak_tops_rdna4(pa_subfmt, pa_slices, dtype);
                         let skippable = count_voronoi_skippable_funnel_rows(
                             &funnel_enc.payload,
@@ -4031,7 +4031,7 @@ pub(crate) fn encode_v3_h64_grid(
                             k_cols,
                             pa_e.byte_len_u32 as usize,
                             funnel_enc.payload.len(),
-                            pa_tops,
+                            pa_peak_tops,
                             surviving_rows,
                             single_bytes_opt,
                             single_tops_opt,
@@ -4061,7 +4061,7 @@ pub(crate) fn encode_v3_h64_grid(
         }
     }
 
-    let mut stats = TopsTierV3Stats::default();
+    let mut stats = QuantTierV3Stats::default();
     stats.native_bytes = native_bytes as u64;
 
     #[derive(Hash, PartialEq, Eq, Clone, Copy)]
@@ -4115,15 +4115,15 @@ pub(crate) fn encode_v3_h64_grid(
             dtype,
             spec.downstream_alpha,
             l2_norm,
-            TopsTierV3::T1Sparse2of4,
+            QuantTierV3::T1Sparse2of4,
         );
 
         if all_zero && raw_u64.iter().all(|&r| r == 0) {
             can_uniform_de3 = false;
             can_uniform_de4 = false;
-            tier_mask |= 1 << (TopsTierV3::T0Zero as u8);
+            tier_mask |= 1 << (QuantTierV3::T0Zero as u8);
             any_nat = true;
-            stats.record_block(TopsTierV3::T0Zero, 64, 0, false);
+            stats.record_block(QuantTierV3::T0Zero, 64, 0, false);
             block_w_sums.push(0.0);
             continue;
         }
@@ -4134,7 +4134,7 @@ pub(crate) fn encode_v3_h64_grid(
             let mut body = Vec::with_capacity(native_blk_bytes);
             body.extend_from_slice(&work_buf[blk * native_blk_bytes..(blk + 1) * native_blk_bytes]);
             let key = BucketKey {
-                tier: TopsTierV3::T7Fp64OrPassthrough as u8,
+                tier: QuantTierV3::T7Fp64OrPassthrough as u8,
                 encoding: ENC_PASSTHROUGH,
                 elem_dtype: dtype as u8,
                 h64: false,
@@ -4152,7 +4152,7 @@ pub(crate) fn encode_v3_h64_grid(
             tier_mask |= 1 << 7;
             any_nat = true;
             stats.record_block(
-                TopsTierV3::T7Fp64OrPassthrough,
+                QuantTierV3::T7Fp64OrPassthrough,
                 64,
                 native_blk_bytes as u64,
                 false,
@@ -4200,9 +4200,9 @@ pub(crate) fn encode_v3_h64_grid(
                         blk as u32,
                         qblk.payload,
                     );
-                    tier_mask |= 1 << (TopsTierV3::T1Sparse2of4 as u8);
+                    tier_mask |= 1 << (QuantTierV3::T1Sparse2of4 as u8);
                     any_nat = true;
-                    stats.record_block(TopsTierV3::T1Sparse2of4, 64, blen, false);
+                    stats.record_block(QuantTierV3::T1Sparse2of4, 64, blen, false);
                     continue;
                 }
             }
@@ -4233,7 +4233,7 @@ pub(crate) fn encode_v3_h64_grid(
                         body.push(((ch[0] as u8) & 0xF) | (((ch[1] as u8) & 0xF) << 4));
                     }
                     let key = BucketKey {
-                        tier: TopsTierV3::T2H64Slice1OrFp4 as u8,
+                        tier: QuantTierV3::T2H64Slice1OrFp4 as u8,
                         encoding: ENC_H64_SLICE1_INT4,
                         elem_dtype: DtypeCode::I4 as u8,
                         h64: false,
@@ -4249,9 +4249,9 @@ pub(crate) fn encode_v3_h64_grid(
                         blk as u32,
                         body,
                     );
-                    tier_mask |= 1 << (TopsTierV3::T2H64Slice1OrFp4 as u8);
+                    tier_mask |= 1 << (QuantTierV3::T2H64Slice1OrFp4 as u8);
                     any_nat = true;
-                    stats.record_block(TopsTierV3::T2H64Slice1OrFp4, 64, 36, false);
+                    stats.record_block(QuantTierV3::T2H64Slice1OrFp4, 64, 36, false);
                     continue;
                 }
             }
@@ -4263,7 +4263,7 @@ pub(crate) fn encode_v3_h64_grid(
                 ) {
                     if body.len() < native_blk_bytes {
                         let key = BucketKey {
-                            tier: TopsTierV3::T4H64DualInt4Or8Bit as u8,
+                            tier: QuantTierV3::T4H64DualInt4Or8Bit as u8,
                             encoding: enc,
                             elem_dtype: dtype as u8,
                             h64: false,
@@ -4282,7 +4282,7 @@ pub(crate) fn encode_v3_h64_grid(
                         );
                         tier_mask |= 1 << 4;
                         any_nat = true;
-                        stats.record_block(TopsTierV3::T4H64DualInt4Or8Bit, 64, blen, false);
+                        stats.record_block(QuantTierV3::T4H64DualInt4Or8Bit, 64, blen, false);
                         continue;
                     }
                 }
@@ -4290,7 +4290,7 @@ pub(crate) fn encode_v3_h64_grid(
             let mut body = Vec::with_capacity(native_blk_bytes);
             body.extend_from_slice(&work_buf[blk * native_blk_bytes..(blk + 1) * native_blk_bytes]);
             let key = BucketKey {
-                tier: TopsTierV3::T7Fp64OrPassthrough as u8,
+                tier: QuantTierV3::T7Fp64OrPassthrough as u8,
                 encoding: ENC_PASSTHROUGH,
                 elem_dtype: dtype as u8,
                 h64: false,
@@ -4309,7 +4309,7 @@ pub(crate) fn encode_v3_h64_grid(
             any_nat = true;
             block_w_sums.push(vals.iter().sum::<f64>() as f32);
             stats.record_block(
-                TopsTierV3::T7Fp64OrPassthrough,
+                QuantTierV3::T7Fp64OrPassthrough,
                 64,
                 native_blk_bytes as u64,
                 false,
@@ -4384,7 +4384,7 @@ pub(crate) fn encode_v3_h64_grid(
             && eff_mode != AccuracyMode::StrictBitwise
             && matches!(spec.transform_kind, Some(TransformKind::Wht64Dyadic))
         {
-            let col_blk = (blk % blks_per_row) as u64;
+            let col_blk = (blk % blocks_per_row) as u64;
             let sign_bits = block64_rademacher_signs(spec.sign_seed_u64, col_blk);
             let w_h64 = forward_h64_block_exact(dtype, &raw_u64, &vals, sign_bits);
 
@@ -4393,7 +4393,7 @@ pub(crate) fn encode_v3_h64_grid(
                 dtype,
                 spec.downstream_alpha,
                 l2_norm,
-                TopsTierV3::T2H64Slice1OrFp4,
+                QuantTierV3::T2H64Slice1OrFp4,
             );
             if spec.disabled_dtypes.allows_dense_int4() {
                 if let Some(qblk) =
@@ -4436,7 +4436,7 @@ pub(crate) fn encode_v3_h64_grid(
                             }
                             let (enc, payload) = pack_dual_int4_block64_body(&qs_i8, sc);
                             chosen = Some(QuantizedBlock64 {
-                                tier: TopsTierV3::T4H64DualInt4Or8Bit,
+                                tier: QuantTierV3::T4H64DualInt4Or8Bit,
                                 encoding: enc,
                                 elem_dtype: DtypeCode::I4,
                                 h64: true,
@@ -4453,7 +4453,7 @@ pub(crate) fn encode_v3_h64_grid(
                                 payload.push((qs[j] as i8) as u8);
                             }
                             chosen = Some(QuantizedBlock64 {
-                                tier: TopsTierV3::T4H64DualInt4Or8Bit,
+                                tier: QuantTierV3::T4H64DualInt4Or8Bit,
                                 encoding: ENC_INT8_SCALED,
                                 elem_dtype: DtypeCode::I8,
                                 h64: true,
@@ -4491,7 +4491,7 @@ pub(crate) fn encode_v3_h64_grid(
             }
             if primary_variant == EncodingVariant::AutoMixed {
                 primary_variant = match qblk.encoding {
-                    ENC_BAOST4_CLZ_KB1 => EncodingVariant::Baost4Clz,
+                    ENC_BIT_ALIGNED_OCTAVE_2OF4_CLZ => EncodingVariant::BitAlignedOctave2of4Clz,
                     ENC_E2M1_PAIR_SPLIT => EncodingVariant::E2M1PairSplit,
                     ENC_FINE_SLICE_2OF4 => EncodingVariant::FineSlice2of4,
                     ENC_MIXED_S4_U4 => EncodingVariant::MixedS4U4,
@@ -4503,7 +4503,7 @@ pub(crate) fn encode_v3_h64_grid(
             all_h64_csr.extend_from_slice(&qblk.h64_csr);
             block_w_sums.push(qblk.w_sum);
             let fixed_len_class =
-                if dtype == DtypeCode::F16 && qblk.encoding == ENC_BAOST4_CLZ_KB1 {
+                if dtype == DtypeCode::F16 && qblk.encoding == ENC_BIT_ALIGNED_OCTAVE_2OF4_CLZ {
                     match qblk.payload.len() {
                         116 => 1,
                         124 => 2,
@@ -4534,7 +4534,7 @@ pub(crate) fn encode_v3_h64_grid(
             let mut body = Vec::with_capacity(native_blk_bytes);
             body.extend_from_slice(&work_buf[blk * native_blk_bytes..(blk + 1) * native_blk_bytes]);
             let key = BucketKey {
-                tier: TopsTierV3::T7Fp64OrPassthrough as u8,
+                tier: QuantTierV3::T7Fp64OrPassthrough as u8,
                 encoding: ENC_PASSTHROUGH,
                 elem_dtype: dtype as u8,
                 h64: false,
@@ -4553,7 +4553,7 @@ pub(crate) fn encode_v3_h64_grid(
             any_nat = true;
             block_w_sums.push(vals.iter().sum::<f64>() as f32);
             stats.record_block(
-                TopsTierV3::T7Fp64OrPassthrough,
+                QuantTierV3::T7Fp64OrPassthrough,
                 64,
                 native_blk_bytes as u64,
                 false,
@@ -4637,11 +4637,11 @@ pub(crate) fn encode_v3_h64_grid(
     if spec.tied_embed_lm_head {
         desc_flags |= DESC_FLAG_TIED_EMBED_LM_HEAD;
     }
-    if (spec.post_scale_s_down - 1.0).abs() > 0.0 {
-        desc_flags |= DESC_FLAG_HAS_POST_SCALE_S_DOWN;
+    if (spec.post_scale_f32 - 1.0).abs() > 0.0 {
+        desc_flags |= DESC_FLAG_HAS_POST_SCALE;
     }
     if RuntimeIntPrecisionTier::select(dtype as u8, spec.activation_dtype).uses_bfp24() {
-        desc_flags |= DESC_FLAG_USE_24_XLO;
+        desc_flags |= DESC_FLAG_USE_24BIT_ACT_LOW;
     }
 
     if any_h64 {
@@ -4650,7 +4650,7 @@ pub(crate) fn encode_v3_h64_grid(
             plane_flags: PLANE_FLAG_SIDEBAND,
             elem_dtype: DtypeCode::U32 as u8,
             encoding: ENC_SIGN_MASK,
-            elem_count: blks_per_row as u32,
+            elem_count: blocks_per_row as u32,
             data: spec.sign_seed_u64.to_le_bytes().to_vec(),
         });
         if spec.sign_seed_u64 != 0 {
@@ -4717,7 +4717,7 @@ pub(crate) fn encode_v3_h64_grid(
                         tier_id: float_tier_u8,
                         plane_flags: 0,
                         elem_dtype: dtype as u8,
-                        encoding: ENC_BAOST4_CLZ_KB1,
+                        encoding: ENC_BIT_ALIGNED_OCTAVE_2OF4_CLZ,
                         elem_count: (num_blocks * 64) as u32,
                         data: flat,
                     };
@@ -4725,14 +4725,14 @@ pub(crate) fn encode_v3_h64_grid(
                         assemble_v3_payload(64, (float_tier_u8 as u16) << 4, vec![flat_plane]);
                     if flat_payload.len() < payload.len() {
                         payload = flat_payload;
-                        if let Some(ft) = TopsTierV3::from_u8(float_tier_u8) {
-                            stats = TopsTierV3Stats::default();
+                        if let Some(ft) = QuantTierV3::from_u8(float_tier_u8) {
+                            stats = QuantTierV3Stats::default();
                             stats.native_bytes = native_bytes as u64;
                             for _ in 0..num_blocks {
                                 stats.record_block(ft, 64, fixed_stride as u64, false);
                             }
                             tier_mask = 1 << float_tier_u8;
-                            primary_variant = EncodingVariant::Baost4Clz;
+                            primary_variant = EncodingVariant::BitAlignedOctave2of4Clz;
                         }
                     }
                 }
@@ -4747,11 +4747,11 @@ pub(crate) fn encode_v3_h64_grid(
         if payload.len() > native_bytes {
             passthrough_preferred = true;
         }
-        stats = TopsTierV3Stats::default();
+        stats = QuantTierV3Stats::default();
         stats.native_bytes = native_bytes as u64;
         stats.stored_bytes = native_bytes as u64;
         stats.record_block(
-            TopsTierV3::T7Fp64OrPassthrough,
+            QuantTierV3::T7Fp64OrPassthrough,
             (m_rows * k_cols) as u64,
             native_bytes as u64,
             false,
@@ -4797,8 +4797,8 @@ pub(crate) fn encode_v3_h64_grid(
         num_experts: spec.num_experts.max(1),
         disabled_dtypes_mask: spec.disabled_dtypes.0,
         sign_seed_u64: spec.sign_seed_u64,
-        tensor_scale_s2: spec.tensor_scale_s2,
-        post_scale_f32: spec.post_scale_s_down,
+        tensor_scale_secondary: spec.tensor_scale_secondary,
+        post_scale_f32: spec.post_scale_f32,
         input_scale_f32: spec.input_scale,
         downstream_alpha_f32: spec.downstream_alpha,
         planes_byte_len: payload.len() as u64,
@@ -4840,7 +4840,7 @@ pub(crate) fn encode_v3_h64_grid(
             return Ok(swiz);
         }
     }
-    Ok(TcasV3Encoded {
+    Ok(BitLockV3Encoded {
         desc,
         payload,
         tier_stats: stats,
@@ -4850,7 +4850,7 @@ pub(crate) fn encode_v3_h64_grid(
     })
 }
 
-/// Plane bucket key `(tier, encoding, elem_dtype)` for 16-element `CODEC_TCAS_V3` encoders.
+/// Plane bucket key `(tier, encoding, elem_dtype)` for 16-element `CODEC_BITLOCK_V3` encoders.
 ///
 /// Used by: `build_block16_planes`, `encode_v3_float_block16_filtered`, `encode_v3_int_block16`.
 /// Calls: None.
@@ -4945,22 +4945,22 @@ fn build_block16_planes(
 /// Exact `16`-element block cascade for 1D/unaligned tensors, mandatory-exact roles, and packed 4-bit
 /// (`NVFP4`, `NF4`, `I4`, `U4`) inputs, honoring every flag in `DisabledDtypesMask`.
 ///
-/// Used by: `encode_tcas_v3`.
+/// Used by: `encode_bitlock_v3`.
 /// Calls: `read_raw_elem_u64`, `encode_4bit_sparse_block16`, `pack_indexed_tier_plane`,
-/// `assemble_v3_payload`, `assemble_v3_passthrough`, `estimate_v3_plane_a_bytes`, `encode_tcas_chunk`,
+/// `assemble_v3_payload`, `assemble_v3_passthrough`, `estimate_v3_plane_a_bytes`, `encode_cascade_chunk`,
 /// `encode_v3_float_block16_filtered`, `encode_v3_int_block16`.
 fn encode_v3_block16_path(
-    spec: &TcasV3EncodeSpec,
+    spec: &BitLockV3EncodeSpec,
     eff_mode: AccuracyMode,
     work_buf: &[u8],
     orig_raw_bytes: &[u8],
     total_elems: usize,
     m_rows: usize,
     k_cols: usize,
-) -> Result<TcasV3Encoded, String> {
+) -> Result<BitLockV3Encoded, String> {
     let dtype = spec.native_dtype;
     let native_bytes = orig_raw_bytes.len();
-    let mut stats = TopsTierV3Stats::default();
+    let mut stats = QuantTierV3Stats::default();
     stats.native_bytes = native_bytes as u64;
 
     let mut desc_flags = spec.companion_flags;
@@ -4970,11 +4970,11 @@ fn encode_v3_block16_path(
     if spec.tied_embed_lm_head {
         desc_flags |= DESC_FLAG_TIED_EMBED_LM_HEAD;
     }
-    if (spec.post_scale_s_down - 1.0).abs() > 0.0 {
-        desc_flags |= DESC_FLAG_HAS_POST_SCALE_S_DOWN;
+    if (spec.post_scale_f32 - 1.0).abs() > 0.0 {
+        desc_flags |= DESC_FLAG_HAS_POST_SCALE;
     }
     if RuntimeIntPrecisionTier::select(dtype as u8, spec.activation_dtype).uses_bfp24() {
-        desc_flags |= DESC_FLAG_USE_24_XLO;
+        desc_flags |= DESC_FLAG_USE_24BIT_ACT_LOW;
     }
 
     if dtype.is_packed_4bit() {
@@ -5000,7 +5000,7 @@ fn encode_v3_block16_path(
             }
             if nibs[..valid].iter().all(|&n| n == 0) {
                 tier_mask |= 1 << 0;
-                stats.record_block(TopsTierV3::T0Zero, valid as u64, 0, false);
+                stats.record_block(QuantTierV3::T0Zero, valid as u64, 0, false);
                 can_emit_compressed = true;
                 continue;
             }
@@ -5014,7 +5014,7 @@ fn encode_v3_block16_path(
                         let sp_len = sp.len() as u64;
                         sparse_ids.push(blk as u32);
                         sparse_bodies.push(sp);
-                        stats.record_block(TopsTierV3::T1Sparse2of4, valid as u64, sp_len, false);
+                        stats.record_block(QuantTierV3::T1Sparse2of4, valid as u64, sp_len, false);
                         can_emit_compressed = true;
                         continue;
                     }
@@ -5037,9 +5037,9 @@ fn encode_v3_block16_path(
             };
             if allow_dense_tier {
                 let tier = if dtype == DtypeCode::Nf4 {
-                    TopsTierV3::T4H64DualInt4Or8Bit
+                    QuantTierV3::T4H64DualInt4Or8Bit
                 } else {
-                    TopsTierV3::T2H64Slice1OrFp4
+                    QuantTierV3::T2H64Slice1OrFp4
                 };
                 tier_mask |= 1 << (tier as u8);
                 dense_ids.push(blk as u32);
@@ -5050,7 +5050,7 @@ fn encode_v3_block16_path(
                 rem_ids.push(blk as u32);
                 rem_bodies.push(packed);
                 stats.record_block(
-                    TopsTierV3::T7Fp64OrPassthrough,
+                    QuantTierV3::T7Fp64OrPassthrough,
                     valid as u64,
                     native_blk_u8 as u64,
                     false,
@@ -5138,11 +5138,11 @@ fn encode_v3_block16_path(
         let passthrough_preferred = payload.is_empty() || payload.len() >= native_bytes;
         if passthrough_preferred {
             payload = assemble_v3_passthrough(dtype, work_buf, total_elems_u32(total_elems));
-            stats = TopsTierV3Stats::default();
+            stats = QuantTierV3Stats::default();
             stats.native_bytes = native_bytes as u64;
             stats.stored_bytes = native_bytes as u64;
             stats.record_block(
-                TopsTierV3::T7Fp64OrPassthrough,
+                QuantTierV3::T7Fp64OrPassthrough,
                 total_elems as u64,
                 native_bytes as u64,
                 false,
@@ -5179,14 +5179,14 @@ fn encode_v3_block16_path(
             num_experts: spec.num_experts.max(1),
             disabled_dtypes_mask: spec.disabled_dtypes.0,
             sign_seed_u64: spec.sign_seed_u64,
-            tensor_scale_s2: spec.tensor_scale_s2,
-            post_scale_f32: spec.post_scale_s_down,
+            tensor_scale_secondary: spec.tensor_scale_secondary,
+            post_scale_f32: spec.post_scale_f32,
             input_scale_f32: spec.input_scale,
             downstream_alpha_f32: spec.downstream_alpha,
             planes_byte_len: payload.len() as u64,
         };
         let legacy_stats = stats.to_legacy_stats(false);
-        return Ok(TcasV3Encoded {
+        return Ok(BitLockV3Encoded {
             desc,
             payload,
             tier_stats: stats,
@@ -5201,19 +5201,19 @@ fn encode_v3_block16_path(
             && !spec.role.is_matrix_core_2d3d()
             && !matches!(spec.transform_kind, Some(TransformKind::Kronecker16C4xC4));
         if enc_v2_if_unfiltered {
-            let tcas = encode_tcas_chunk(ff, work_buf, None, spec.bitwise_strict);
+            let tcas = encode_cascade_chunk(ff, work_buf, None, spec.bitwise_strict);
             if !tcas.passthrough_preferred && tcas.payload.len() + 24 < native_bytes {
                 let plane = PlaneBuild {
-                    tier_id: TopsTierV3::T5Bf16OrFp16 as u8,
+                    tier_id: QuantTierV3::T5Bf16OrFp16 as u8,
                     plane_flags: 0,
                     elem_dtype: dtype as u8,
-                    encoding: ENC_TCAS_V2_COMPAT,
+                    encoding: ENC_LEGACY_CASCADE_V2_COMPAT,
                     elem_count: total_elems_u32(total_elems),
                     data: tcas.payload,
                 };
                 let payload = assemble_v3_payload(16, 0, vec![plane]);
                 if payload.len() < native_bytes {
-                    let mut v3_stats = TopsTierV3Stats::default();
+                    let mut v3_stats = QuantTierV3Stats::default();
                     v3_stats.native_bytes = native_bytes as u64;
                     v3_stats.stored_bytes = payload.len() as u64;
                     v3_stats.total_blocks = tcas.tier_stats.total_blocks;
@@ -5241,7 +5241,7 @@ fn encode_v3_block16_path(
                         role: spec.role as u8,
                         native_dtype: dtype as u8,
                         transform_kind: TransformKind::None as u8,
-                        encoding_variant: EncodingVariant::Baost4Clz as u8,
+                        encoding_variant: EncodingVariant::BitAlignedOctave2of4Clz as u8,
                         accuracy_mode: eff_mode as u8,
                         residency_hint: ResidencyHint::Auto as u8,
                         flags: desc_flags,
@@ -5253,13 +5253,13 @@ fn encode_v3_block16_path(
                         num_experts: spec.num_experts.max(1),
                         disabled_dtypes_mask: spec.disabled_dtypes.0,
                         sign_seed_u64: spec.sign_seed_u64,
-                        tensor_scale_s2: spec.tensor_scale_s2,
-                        post_scale_f32: spec.post_scale_s_down,
+                        tensor_scale_secondary: spec.tensor_scale_secondary,
+                        post_scale_f32: spec.post_scale_f32,
                         input_scale_f32: spec.input_scale,
                         downstream_alpha_f32: spec.downstream_alpha,
                         planes_byte_len: payload.len() as u64,
                     };
-                    return Ok(TcasV3Encoded {
+                    return Ok(BitLockV3Encoded {
                         desc,
                         payload,
                         tier_stats: v3_stats,
@@ -5420,11 +5420,11 @@ fn try_encode_k16_rotated_block16(
 ///
 /// Used by: `encode_v3_block16_path`.
 /// Calls: `read_raw_elem_u64`, `try_fit_exact_scaled_int16`, `encode_sparse2of4_block16`,
-/// `try_encode_k16_rotated_block16`, `try_cast_block_lossless_into`, `try_pack_kb1_baost4_block_into`,
+/// `try_encode_k16_rotated_block16`, `try_cast_block_lossless_into`, `try_pack_octave_2of4_clz_block_into`,
 /// `build_block16_planes`, `assemble_v3_payload`, `assemble_v3_passthrough`.
 #[allow(clippy::too_many_arguments)]
 fn encode_v3_float_block16_filtered(
-    spec: &TcasV3EncodeSpec,
+    spec: &BitLockV3EncodeSpec,
     eff_mode: AccuracyMode,
     ff: FloatFormat,
     work_buf: &[u8],
@@ -5432,12 +5432,12 @@ fn encode_v3_float_block16_filtered(
     m_rows: usize,
     k_cols: usize,
     mut desc_flags: u16,
-) -> Result<TcasV3Encoded, String> {
+) -> Result<BitLockV3Encoded, String> {
     let dtype = spec.native_dtype;
     let native_bytes = work_buf.len();
     let w = ff.spec().byte_width;
     let num_blocks = total_elems.div_ceil(16);
-    let mut stats = TopsTierV3Stats::default();
+    let mut stats = QuantTierV3Stats::default();
     stats.native_bytes = native_bytes as u64;
     let can_k16 = matches!(spec.transform_kind, Some(TransformKind::Kronecker16C4xC4))
         && k_cols >= 16
@@ -5470,7 +5470,7 @@ fn encode_v3_float_block16_filtered(
         if raw_u64[..valid].iter().all(|&r| r == 0) {
             tier_mask |= 1 << 0;
             any_nat = true;
-            stats.record_block(TopsTierV3::T0Zero, valid as u64, 0, false);
+            stats.record_block(QuantTierV3::T0Zero, valid as u64, 0, false);
             continue;
         }
 
@@ -5490,7 +5490,7 @@ fn encode_v3_float_block16_filtered(
                         );
                         tier_mask |= 1 << 1;
                         any_nat = true;
-                        stats.record_block(TopsTierV3::T1Sparse2of4, valid as u64, slen, false);
+                        stats.record_block(QuantTierV3::T1Sparse2of4, valid as u64, slen, false);
                         continue;
                     }
                 }
@@ -5521,7 +5521,7 @@ fn encode_v3_float_block16_filtered(
                     tier_mask |= 1 << 2;
                     any_nat = true;
                     stats.record_block(
-                        TopsTierV3::T2H64Slice1OrFp4,
+                        QuantTierV3::T2H64Slice1OrFp4,
                         valid as u64,
                         dlen as u64,
                         false,
@@ -5550,7 +5550,7 @@ fn encode_v3_float_block16_filtered(
                 );
                 tier_mask |= 1 << 4;
                 any_nat = true;
-                stats.record_block(TopsTierV3::T4H64DualInt4Or8Bit, valid as u64, blen, false);
+                stats.record_block(QuantTierV3::T4H64DualInt4Or8Bit, valid as u64, blen, false);
                 continue;
             }
         }
@@ -5585,20 +5585,20 @@ fn encode_v3_float_block16_filtered(
                 );
                 tier_mask |= 1 << ktier;
                 any_k16 = true;
-                let t_enum = TopsTierV3::from_u8(ktier).unwrap_or(TopsTierV3::T4H64DualInt4Or8Bit);
+                let t_enum = QuantTierV3::from_u8(ktier).unwrap_or(QuantTierV3::T4H64DualInt4Or8Bit);
                 stats.record_block(t_enum, 16, blen, true);
                 continue;
             }
         }
 
         let mut cast_buf = [0u8; 64];
-        let mut kb1_buf = [0u8; 128];
+        let mut clz_block_buf = [0u8; 128];
         if matches!(ff, FloatFormat::F8E4M3 | FloatFormat::F8E5M2)
             && spec.disabled_dtypes.allows_fp8()
         {
             let mut f8_compact_buf = [0u8; 16];
             if let Some((sub, len)) =
-                try_pack_f8_pos_compact_block_into(ff, &raw_u64, valid, &mut f8_compact_buf)
+                try_pack_fp8_sign_compact_block_into(ff, &raw_u64, valid, &mut f8_compact_buf)
             {
                 if len < nat_blk_b {
                     let enc = if sub == 3 {
@@ -5619,7 +5619,7 @@ fn encode_v3_float_block16_filtered(
                     );
                     tier_mask |= 1 << 4;
                     any_nat = true;
-                    stats.record_block(TopsTierV3::T4H64DualInt4Or8Bit, valid as u64, blen, false);
+                    stats.record_block(QuantTierV3::T4H64DualInt4Or8Bit, valid as u64, blen, false);
                     continue;
                 }
             }
@@ -5630,22 +5630,22 @@ fn encode_v3_float_block16_filtered(
                 || (ff == FloatFormat::F16 && spec.disabled_dtypes.allows_fp16())
             {
                 if let Some(len) =
-                    try_pack_kb1_baost4_block_into(ff, &raw_u64, valid, 0, &mut kb1_buf)
+                    try_pack_octave_2of4_clz_block_into(ff, &raw_u64, valid, 0, &mut clz_block_buf)
                 {
-                    let kb1 = kb1_buf[..len].to_vec();
-                    let blen = kb1.len() as u64;
+                    let clz_block = clz_block_buf[..len].to_vec();
+                    let blen = clz_block.len() as u64;
                     push_bucket(
                         &mut keys,
                         &mut ids,
                         &mut bodies,
                         &mut strides,
-                        Block16Key::nat(5, ENC_BAOST4_CLZ_KB1, dtype as u8),
+                        Block16Key::nat(5, ENC_BIT_ALIGNED_OCTAVE_2OF4_CLZ, dtype as u8),
                         blk as u32,
-                        kb1,
+                        clz_block,
                     );
                     tier_mask |= 1 << 5;
                     any_nat = true;
-                    stats.record_block(TopsTierV3::T5Bf16OrFp16, valid as u64, blen, false);
+                    stats.record_block(QuantTierV3::T5Bf16OrFp16, valid as u64, blen, false);
                     continue;
                 }
             }
@@ -5673,28 +5673,28 @@ fn encode_v3_float_block16_filtered(
                     );
                     tier_mask |= 1 << 6;
                     any_nat = true;
-                    stats.record_block(TopsTierV3::T6Fp32OrCsr, valid as u64, blen, false);
+                    stats.record_block(QuantTierV3::T6Fp32OrCsr, valid as u64, blen, false);
                     continue;
                 }
             }
             if allow_b16_exp_delta && ff == FloatFormat::F32 {
                 if let Some(len) =
-                    try_pack_kb1_baost4_block_into(ff, &raw_u64, valid, 0, &mut kb1_buf)
+                    try_pack_octave_2of4_clz_block_into(ff, &raw_u64, valid, 0, &mut clz_block_buf)
                 {
-                    let kb1 = kb1_buf[..len].to_vec();
-                    let blen = kb1.len() as u64;
+                    let clz_block = clz_block_buf[..len].to_vec();
+                    let blen = clz_block.len() as u64;
                     push_bucket(
                         &mut keys,
                         &mut ids,
                         &mut bodies,
                         &mut strides,
-                        Block16Key::nat(6, ENC_BAOST4_CLZ_KB1, DtypeCode::F32 as u8),
+                        Block16Key::nat(6, ENC_BIT_ALIGNED_OCTAVE_2OF4_CLZ, DtypeCode::F32 as u8),
                         blk as u32,
-                        kb1,
+                        clz_block,
                     );
                     tier_mask |= 1 << 6;
                     any_nat = true;
-                    stats.record_block(TopsTierV3::T6Fp32OrCsr, valid as u64, blen, false);
+                    stats.record_block(QuantTierV3::T6Fp32OrCsr, valid as u64, blen, false);
                     continue;
                 }
             }
@@ -5702,22 +5702,22 @@ fn encode_v3_float_block16_filtered(
 
         if ff == FloatFormat::F64 && spec.disabled_dtypes.allows_f64() {
             if let Some(len) =
-                try_pack_kb1_baost4_block_into(ff, &raw_u64, valid, 0, &mut kb1_buf)
+                try_pack_octave_2of4_clz_block_into(ff, &raw_u64, valid, 0, &mut clz_block_buf)
             {
-                let kb1 = kb1_buf[..len].to_vec();
-                let blen = kb1.len() as u64;
+                let clz_block = clz_block_buf[..len].to_vec();
+                let blen = clz_block.len() as u64;
                 push_bucket(
                     &mut keys,
                     &mut ids,
                     &mut bodies,
                     &mut strides,
-                    Block16Key::nat(7, ENC_BAOST4_CLZ_KB1, DtypeCode::F64 as u8),
+                    Block16Key::nat(7, ENC_BIT_ALIGNED_OCTAVE_2OF4_CLZ, DtypeCode::F64 as u8),
                     blk as u32,
-                    kb1,
+                    clz_block,
                 );
                 tier_mask |= 1 << 7;
                 any_nat = true;
-                stats.record_block(TopsTierV3::T7Fp64OrPassthrough, valid as u64, blen, false);
+                stats.record_block(QuantTierV3::T7Fp64OrPassthrough, valid as u64, blen, false);
                 continue;
             }
         }
@@ -5735,7 +5735,7 @@ fn encode_v3_float_block16_filtered(
         tier_mask |= 1 << 7;
         any_nat = true;
         stats.record_block(
-            TopsTierV3::T7Fp64OrPassthrough,
+            QuantTierV3::T7Fp64OrPassthrough,
             valid as u64,
             nat_blk_b as u64,
             false,
@@ -5776,11 +5776,11 @@ fn encode_v3_float_block16_filtered(
     let passthrough_preferred = payload.is_empty() || payload.len() >= native_bytes;
     if passthrough_preferred {
         payload = assemble_v3_passthrough(dtype, work_buf, total_elems_u32(total_elems));
-        stats = TopsTierV3Stats::default();
+        stats = QuantTierV3Stats::default();
         stats.native_bytes = native_bytes as u64;
         stats.stored_bytes = native_bytes as u64;
         stats.record_block(
-            TopsTierV3::T7Fp64OrPassthrough,
+            QuantTierV3::T7Fp64OrPassthrough,
             total_elems as u64,
             native_bytes as u64,
             false,
@@ -5814,7 +5814,7 @@ fn encode_v3_float_block16_filtered(
         encoding_variant: if passthrough_preferred {
             EncodingVariant::Passthrough as u8
         } else {
-            EncodingVariant::Baost4Clz as u8
+            EncodingVariant::BitAlignedOctave2of4Clz as u8
         },
         accuracy_mode: eff_mode as u8,
         residency_hint: if passthrough_preferred {
@@ -5831,14 +5831,14 @@ fn encode_v3_float_block16_filtered(
         num_experts: spec.num_experts.max(1),
         disabled_dtypes_mask: spec.disabled_dtypes.0,
         sign_seed_u64: spec.sign_seed_u64,
-        tensor_scale_s2: spec.tensor_scale_s2,
-        post_scale_f32: spec.post_scale_s_down,
+        tensor_scale_secondary: spec.tensor_scale_secondary,
+        post_scale_f32: spec.post_scale_f32,
         input_scale_f32: spec.input_scale,
         downstream_alpha_f32: spec.downstream_alpha,
         planes_byte_len: payload.len() as u64,
     };
     let legacy_stats = stats.to_legacy_stats(dtype == DtypeCode::F64);
-    Ok(TcasV3Encoded {
+    Ok(BitLockV3Encoded {
         desc,
         payload,
         tier_stats: stats,
@@ -5854,19 +5854,19 @@ fn encode_v3_float_block16_filtered(
 /// Calls: `read_raw_elem_u64`, `encode_sparse2of4_block16`, `build_block16_planes`,
 /// `assemble_v3_payload`, `assemble_v3_passthrough`.
 fn encode_v3_int_block16(
-    spec: &TcasV3EncodeSpec,
+    spec: &BitLockV3EncodeSpec,
     eff_mode: AccuracyMode,
     work_buf: &[u8],
     total_elems: usize,
     _m_rows: usize,
     k_cols: usize,
     mut desc_flags: u16,
-) -> Result<TcasV3Encoded, String> {
+) -> Result<BitLockV3Encoded, String> {
     let dtype = spec.native_dtype;
     let native_bytes = work_buf.len();
     let w = dtype.elem_byte_width();
     let num_blocks = total_elems.div_ceil(16);
-    let mut stats = TopsTierV3Stats::default();
+    let mut stats = QuantTierV3Stats::default();
     stats.native_bytes = native_bytes as u64;
 
     let mut keys: Vec<Block16Key> = Vec::new();
@@ -5886,7 +5886,7 @@ fn encode_v3_int_block16(
 
         if raw_u64[..valid].iter().all(|&r| r == 0) {
             tier_mask |= 1 << 0;
-            stats.record_block(TopsTierV3::T0Zero, valid as u64, 0, false);
+            stats.record_block(QuantTierV3::T0Zero, valid as u64, 0, false);
             continue;
         }
 
@@ -5953,7 +5953,7 @@ fn encode_v3_int_block16(
                             );
                             tier_mask |= 1 << 1;
                             stats.record_block(
-                                TopsTierV3::T1Sparse2of4,
+                                QuantTierV3::T1Sparse2of4,
                                 valid as u64,
                                 blen,
                                 false,
@@ -5987,7 +5987,7 @@ fn encode_v3_int_block16(
                         );
                         tier_mask |= 1 << 2;
                         stats.record_block(
-                            TopsTierV3::T2H64Slice1OrFp4,
+                            QuantTierV3::T2H64Slice1OrFp4,
                             valid as u64,
                             dlen as u64,
                             false,
@@ -6028,7 +6028,7 @@ fn encode_v3_int_block16(
                         body,
                     );
                     tier_mask |= 1 << 4;
-                    stats.record_block(TopsTierV3::T4H64DualInt4Or8Bit, valid as u64, blen, false);
+                    stats.record_block(QuantTierV3::T4H64DualInt4Or8Bit, valid as u64, blen, false);
                     continue;
                 }
             }
@@ -6052,7 +6052,7 @@ fn encode_v3_int_block16(
                         body,
                     );
                     tier_mask |= 1 << 4;
-                    stats.record_block(TopsTierV3::T4H64DualInt4Or8Bit, valid as u64, blen, false);
+                    stats.record_block(QuantTierV3::T4H64DualInt4Or8Bit, valid as u64, blen, false);
                     continue;
                 }
             }
@@ -6070,7 +6070,7 @@ fn encode_v3_int_block16(
         );
         tier_mask |= 1 << 7;
         stats.record_block(
-            TopsTierV3::T7Fp64OrPassthrough,
+            QuantTierV3::T7Fp64OrPassthrough,
             valid as u64,
             nat_blk_b as u64,
             false,
@@ -6097,11 +6097,11 @@ fn encode_v3_int_block16(
     let passthrough_preferred = payload.is_empty() || payload.len() >= native_bytes;
     if passthrough_preferred {
         payload = assemble_v3_passthrough(dtype, work_buf, total_elems_u32(total_elems));
-        stats = TopsTierV3Stats::default();
+        stats = QuantTierV3Stats::default();
         stats.native_bytes = native_bytes as u64;
         stats.stored_bytes = native_bytes as u64;
         stats.record_block(
-            TopsTierV3::T7Fp64OrPassthrough,
+            QuantTierV3::T7Fp64OrPassthrough,
             total_elems as u64,
             native_bytes as u64,
             false,
@@ -6141,14 +6141,14 @@ fn encode_v3_int_block16(
         num_experts: spec.num_experts.max(1),
         disabled_dtypes_mask: spec.disabled_dtypes.0,
         sign_seed_u64: spec.sign_seed_u64,
-        tensor_scale_s2: spec.tensor_scale_s2,
-        post_scale_f32: spec.post_scale_s_down,
+        tensor_scale_secondary: spec.tensor_scale_secondary,
+        post_scale_f32: spec.post_scale_f32,
         input_scale_f32: spec.input_scale,
         downstream_alpha_f32: spec.downstream_alpha,
         planes_byte_len: payload.len() as u64,
     };
     let legacy_stats = stats.to_legacy_stats(false);
-    Ok(TcasV3Encoded {
+    Ok(BitLockV3Encoded {
         desc,
         payload,
         tier_stats: stats,
@@ -6158,12 +6158,12 @@ fn encode_v3_int_block16(
     })
 }
 
-/// Decode a `CODEC_TCAS_V3` payload (`payload` or raw passthrough bytes when `DESC_FLAG_IS_PASSTHROUGH`
+/// Decode a `CODEC_BITLOCK_V3` payload (`payload` or raw passthrough bytes when `DESC_FLAG_IS_PASSTHROUGH`
 /// is set and `payload.len() == out_byte_len`) back into exact native-dtype little-endian bytes (`out_bytes`).
 ///
 /// Used by: `crate::packaging`, `crate::runtime`, `crate::tops_cascade`, and integration tests in `engine/tests/`.
-/// Calls: `DtypeCode::{from_u8, is_packed_4bit, elem_byte_width}`, `decode_tcas_v3_inner`.
-pub fn decode_tcas_v3(
+/// Calls: `DtypeCode::{from_u8, is_packed_4bit, elem_byte_width}`, `decode_bitlock_v3_inner`.
+pub fn decode_bitlock_v3(
     desc: &TensorRuntimeDesc,
     payload: &[u8],
     out_bytes: &mut Vec<u8>,
@@ -6183,7 +6183,7 @@ pub fn decode_tcas_v3(
         out_bytes.copy_from_slice(payload);
         return Ok(());
     }
-    decode_tcas_v3_inner(
+    decode_bitlock_v3_inner(
         dtype,
         total_elems,
         desc.sign_seed_u64,
@@ -6193,19 +6193,19 @@ pub fn decode_tcas_v3(
     )
 }
 
-/// Decode a `CODEC_TCAS_V3` payload when only `(native_dtype, num_elems, sign_seed_u64)` are provided
+/// Decode a `CODEC_BITLOCK_V3` payload when only `(native_dtype, num_elems, sign_seed_u64)` are provided
 /// (for example, standalone `.lsi4` container chunk readers).
 ///
 /// Used by: `crate::packaging` (`stream.rs`), `crate::tops_cascade`, and parity tests.
-/// Calls: `decode_tcas_v3_inner`.
-pub fn decode_tcas_v3_with_dtype(
+/// Calls: `decode_bitlock_v3_inner`.
+pub fn decode_bitlock_v3_with_dtype(
     native_dtype: DtypeCode,
     num_elems: usize,
     sign_seed_u64: u64,
     payload: &[u8],
     out_bytes: &mut Vec<u8>,
 ) -> Result<(), String> {
-    decode_tcas_v3_inner(
+    decode_bitlock_v3_inner(
         native_dtype,
         num_elems,
         sign_seed_u64,
@@ -6215,16 +6215,16 @@ pub fn decode_tcas_v3_with_dtype(
     )
 }
 
-/// Core multi-plane `CODEC_TCAS_V3` decoder handling `block_size == 64` (two-plane `ExactFunnel`,
+/// Core multi-plane `CODEC_BITLOCK_V3` decoder handling `block_size == 64` (two-plane `ExactFunnel`,
 /// Wave32 swizzled tiles, natural/`H_64` indexed blocks, and `CSR` outlier/negative-zero patches)
 /// and `block_size == 16` planes.
 ///
-/// Used by: `decode_tcas_v3` and `decode_tcas_v3_with_dtype`.
-/// Calls: `parse_v3_payload_directory`, `v3_plane_slice`, `decode_tcas_chunk`,
+/// Used by: `decode_bitlock_v3` and `decode_bitlock_v3_with_dtype`.
+/// Calls: `parse_v3_payload_directory`, `v3_plane_slice`, `decode_cascade_chunk`,
 /// `collect_plane_block64_slices`, `decode_exp_delta_two_plane_block64`,
 /// `decode_swizzled_tile_plane_blocks`, `decode_block64_into`, `inverse_h64_block_exact`,
 /// `f64_to_nearest_raw_elem`, `write_raw_elem_u64`, `unpack_indexed_tier_plane`, `decode_block16_into`.
-fn decode_tcas_v3_inner(
+fn decode_bitlock_v3_inner(
     dtype: DtypeCode,
     total_elems: usize,
     sign_seed_u64: u64,
@@ -6248,12 +6248,12 @@ fn decode_tcas_v3_inner(
         return Ok(());
     }
 
-    if entries.len() == 1 && entries[0].encoding == ENC_TCAS_V2_COMPAT {
+    if entries.len() == 1 && entries[0].encoding == ENC_LEGACY_CASCADE_V2_COMPAT {
         let pslice = v3_plane_slice(payload, &entries[0])?;
         let tfmt = dtype
-            .to_tcas_input_format()
+            .to_cascade_input_format()
             .ok_or_else(|| format!("invalid TCAS v2 compat dtype {:?}", dtype))?;
-        return decode_tcas_chunk(tfmt, total_elems, pslice, out_bytes);
+        return decode_cascade_chunk(tfmt, total_elems, pslice, out_bytes);
     }
     if entries.len() == 1
         && entries[0].encoding == ENC_PASSTHROUGH
@@ -6277,12 +6277,12 @@ fn decode_tcas_v3_inner(
             .iter()
             .find(|e| {
                 (e.plane_flags & PLANE_FLAG_SIDEBAND) == 0
-                    && (e.plane_flags & PLANE_FLAG_SWIZZLED_EV_OD) != 0
+                    && (e.plane_flags & PLANE_FLAG_SWIZZLED_EVEN_ODD) != 0
             })
             .and_then(|e| {
                 let pslice = v3_plane_slice(payload, e).ok()?;
                 let shdr = parse_swizzled_tile_plane_header(pslice).ok()?;
-                let ldim = read_swizzled_plane_logical_dims(pslice, shdr.va_offset);
+                let ldim = read_swizzled_plane_logical_dims(pslice, shdr.weight_slice_offset);
                 Some((shdr, ldim))
             });
 
@@ -6291,13 +6291,13 @@ fn decode_tcas_v3_inner(
                 let kc = ldim
                     .map(|(_, k)| k)
                     .or(k_cols_opt)
-                    .unwrap_or_else(|| (shdr.blks_per_row as usize).max(1) * 64)
+                    .unwrap_or_else(|| (shdr.blocks_per_row as usize).max(1) * 64)
                     .max(1);
                 let mr = ldim
                     .map(|(m, _)| m)
                     .unwrap_or_else(|| total_elems.checked_div(kc).unwrap_or(1))
                     .max(1);
-                let bpr = kc.div_ceil(64).max(shdr.blks_per_row as usize).max(1);
+                let bpr = kc.div_ceil(64).max(shdr.blocks_per_row as usize).max(1);
                 let m_pad = mr.div_ceil(16) * 16;
                 let gb = (m_pad * bpr).max(total_elems / 64);
                 let padded = mr != m_pad || kc != bpr * 64 || total_elems != gb * 64;
@@ -6313,11 +6313,11 @@ fn decode_tcas_v3_inner(
         let sub7_pa = entries.iter().find(|e| {
             (e.plane_flags & PLANE_FLAG_SIDEBAND) == 0
                 && (e.plane_flags & PLANE_FLAG_PLANE_B) == 0
-                && (e.plane_flags & PLANE_FLAG_SWIZZLED_EV_OD) != 0
+                && (e.plane_flags & PLANE_FLAG_SWIZZLED_EVEN_ODD) != 0
                 && v3_plane_slice(payload, e)
                     .ok()
                     .and_then(|s| parse_swizzled_tile_plane_header(s).ok())
-                    .map(|sh| is_supported_lpb7_plane_a_subfmt(sh.subfmt))
+                    .map(|sh| is_supported_funnel_plane_a_subfmt(sh.subfmt))
                     .unwrap_or(false)
         });
         let split3_pb = entries.iter().find(|e| {
@@ -6329,8 +6329,8 @@ fn decode_tcas_v3_inner(
             if (pb.plane_flags & PLANE_FLAG_INDEXED_BLOCKS) == 0 {
                 let pa_slice = v3_plane_slice(payload, pa)?;
                 let pb_slice = v3_plane_slice(payload, pb)?;
-                if is_subfmt7_split3_plane_b(pb_slice) {
-                    decode_subfmt7_split3_into_bytes(
+                if is_split3_plane_b(pb_slice) {
+                    decode_funnel_plane_b_into_bytes(
                         dtype,
                         pa_slice,
                         pb_slice,
@@ -6432,7 +6432,7 @@ fn decode_tcas_v3_inner(
             let is_h64 = (e.plane_flags & PLANE_FLAG_H64) != 0;
             let edtype = DtypeCode::from_u8(e.elem_dtype).unwrap_or(dtype);
 
-            if (e.plane_flags & PLANE_FLAG_SWIZZLED_EV_OD) != 0 {
+            if (e.plane_flags & PLANE_FLAG_SWIZZLED_EVEN_ODD) != 0 {
                 let bpr = decode_swizzled_tile_plane_blocks(
                     pslice,
                     e,
@@ -6471,7 +6471,7 @@ fn decode_tcas_v3_inner(
             }
         }
 
-        let blks_per_row = pre_swiz_bpr
+        let blocks_per_row = pre_swiz_bpr
             .or_else(|| k_cols_opt.filter(|&k| k >= 64).map(|k| k.div_ceil(64)))
             .or(swizzled_bpr)
             .or_else(|| {
@@ -6501,7 +6501,7 @@ fn decode_tcas_v3_inner(
                 if row < m_rows_logical && col < k_cols_logical {
                     let cb = col / 64;
                     let c_in_t = col % 64;
-                    let blk_id = row * blks_per_row + cb;
+                    let blk_id = row * blocks_per_row + cb;
                     if blk_id < num_blocks {
                         if is_nz {
                             let elem_idx = if is_padded_swiz {
@@ -6532,13 +6532,13 @@ fn decode_tcas_v3_inner(
 
         for blk_id in 0..num_blocks {
             if is_padded_swiz {
-                let row = blk_id / blks_per_row;
+                let row = blk_id / blocks_per_row;
                 if row >= m_rows_logical {
                     continue;
                 }
-                let col_base = (blk_id % blks_per_row) * 64;
+                let col_base = (blk_id % blocks_per_row) * 64;
                 if h64_used[blk_id] {
-                    let col_blk = (blk_id % blks_per_row) as u64;
+                    let col_blk = (blk_id % blocks_per_row) as u64;
                     let sign_bits = block64_rademacher_signs(eff_sign_seed, col_blk);
                     let inv = inverse_h64_block_exact(&h64_buf[blk_id], sign_bits);
                     for j in 0..64 {
@@ -6561,7 +6561,7 @@ fn decode_tcas_v3_inner(
                     }
                 }
             } else if h64_used[blk_id] {
-                let col_blk = (blk_id % blks_per_row) as u64;
+                let col_blk = (blk_id % blocks_per_row) as u64;
                 let sign_bits = block64_rademacher_signs(eff_sign_seed, col_blk);
                 let inv = inverse_h64_block_exact(&h64_buf[blk_id], sign_bits);
                 for j in 0..64 {
@@ -6681,7 +6681,7 @@ fn decode_tcas_v3_inner(
 /// Extract `(block_id, block_body_slice)` pairs from either an indexed (`PLANE_FLAG_INDEXED_BLOCKS`)
 /// or flat uniform `block_size == 64` plane entry.
 ///
-/// Used by: `decode_tcas_v3_inner`.
+/// Used by: `decode_bitlock_v3_inner`.
 /// Calls: `v3_plane_slice`, `unpack_indexed_tier_plane`.
 fn collect_plane_block64_slices<'a>(
     payload: &'a [u8],
@@ -6822,7 +6822,7 @@ fn decode_block64_values_with_native(
             }
             arr
         }
-        (5..=7, ENC_BAOST4_CLZ_KB1) => {
+        (5..=7, ENC_BIT_ALIGNED_OCTAVE_2OF4_CLZ) => {
             let raw_arr = decode_exp_delta_single_block64(edtype, body)?;
             let mut arr = [0.0f64; 64];
             for j in 0..64 {
@@ -6898,7 +6898,7 @@ pub(crate) fn decode_v3_single_block_to_f64(
         pl.extend_from_slice(&(body.len() as u32).to_le_bytes());
         pl.extend_from_slice(body);
         let mut raw = Vec::new();
-        decode_tcas_v3_with_dtype(native_dt, valid, 0, &pl, &mut raw)?;
+        decode_bitlock_v3_with_dtype(native_dt, valid, 0, &pl, &mut raw)?;
         for j in 0..valid {
             out[j] = decode_raw_elem_runtime_f64(native_dt, &raw, j);
         }
@@ -6917,7 +6917,7 @@ pub(crate) fn decode_v3_single_block_to_f64(
 /// Decode a single 64-element block (`blk_id`) into `out_bytes` (for bit-exact raw formats) or
 /// accumulate into `h64_buf` / `nat_f64` (for rotated or composite blocks).
 ///
-/// Used by: `decode_tcas_v3_inner`.
+/// Used by: `decode_bitlock_v3_inner`.
 /// Calls: `decode_compact_int8_block64`, `decode_compact_int8_values_f64`,
 /// `decode_exp_delta_single_block64`, `decode_block64_values`, `f64_to_nearest_raw_elem`, `write_raw_elem_u64`.
 #[allow(clippy::too_many_arguments)]
@@ -6965,7 +6965,7 @@ fn decode_block64_into(
         }
         return Ok(());
     }
-    if encoding == ENC_BAOST4_CLZ_KB1 && !is_h64 {
+    if encoding == ENC_BIT_ALIGNED_OCTAVE_2OF4_CLZ && !is_h64 {
         let raw_arr = decode_exp_delta_single_block64(native_dtype, body)?;
         for j in 0..64 {
             write_raw_elem_u64(native_dtype, out_bytes, base + j, raw_arr[j]);
@@ -6990,10 +6990,10 @@ fn decode_block64_into(
 /// Decode a single `block_size == 16` block body (`valid <= 16` elements starting at `base`)
 /// directly into `out_bytes`.
 ///
-/// Used by: `decode_tcas_v3_inner`.
+/// Used by: `decode_bitlock_v3_inner`.
 /// Calls: `decode_4bit_sparse_block16`, `decode_sparse2of4_int16`, `decode_sparse2of4_float_block`,
-/// `scaled_int_to_raw_bits`, `f64_to_raw_u64_exact`, `unpack_f8_pos_compact_block`,
-/// `unpack_kb1_baost4_block`, `write_raw_elem_u64`.
+/// `scaled_int_to_raw_bits`, `f64_to_raw_u64_exact`, `unpack_fp8_sign_compact_block`,
+/// `unpack_octave_2of4_clz_block`, `write_raw_elem_u64`.
 fn decode_block16_into(
     native_dtype: DtypeCode,
     e: &V3PlaneEntry,
@@ -7181,7 +7181,7 @@ fn decode_block16_into(
                 return Err("truncated V3 F8 compact block".to_string());
             }
             let mut pos = 0usize;
-            unpack_f8_pos_compact_block(ff, sub, valid, body, &mut pos, &mut raw_blk)?;
+            unpack_fp8_sign_compact_block(ff, sub, valid, body, &mut pos, &mut raw_blk)?;
         }
         (5, ENC_BF16_CAST) | (5, ENC_F16_CAST) => {
             if body.len() != valid * 2 {
@@ -7209,7 +7209,7 @@ fn decode_block16_into(
                     .ok_or_else(|| "invalid F32 cast in V3".to_string())?;
             }
         }
-        (5..=7, ENC_BAOST4_CLZ_KB1) => {
+        (5..=7, ENC_BIT_ALIGNED_OCTAVE_2OF4_CLZ) => {
             let spec = ff.spec();
             let e_bytes = if ff == FloatFormat::F64 { 2usize } else { 1usize };
             let plane_bytes = valid.div_ceil(2);
@@ -7217,7 +7217,7 @@ fn decode_block16_into(
                 return Err("truncated V3 Kb=1 BAOST-4 block".to_string());
             }
             let mut pos = 0usize;
-            unpack_kb1_baost4_block(ff, valid, body, &mut pos, &mut raw_blk)?;
+            unpack_octave_2of4_clz_block(ff, valid, body, &mut pos, &mut raw_blk)?;
         }
         _ => {
             return Err(format!(
@@ -7238,7 +7238,7 @@ mod tests {
     use crate::codec::orthogonal_transforms::derive_sibling_sign_seed_u64;
 
     #[test]
-    fn test_baost4_tcas_and_v3_swizzled_roundtrip_exact() {
+    fn test_octave_2of4_clz_cascade_and_v3_swizzled_roundtrip_exact() {
         // Build a 16x64 BF16 matrix exercising +/-0.0, sparse octaves, and normal spread.
         let mut raw_bf16 = Vec::with_capacity(16 * 64 * 2);
         for r in 0..16u32 {
@@ -7263,14 +7263,14 @@ mod tests {
         decode_float_chunk(FloatFormat::BF16, 16 * 64, &enc_v1.substreams, &mut dec_v1).unwrap();
         assert_eq!(dec_v1, raw_bf16);
 
-        // 2. v0.2 CODEC_TCAS roundtrip (`bitwise_strict = true`).
-        let enc_v2 = encode_tcas_chunk(FloatFormat::BF16, &raw_bf16, None, true);
+        // 2. v0.2 CODEC_CASCADE_V2 roundtrip (`bitwise_strict = true`).
+        let enc_v2 = encode_cascade_chunk(FloatFormat::BF16, &raw_bf16, None, true);
         let mut dec_v2 = Vec::new();
-        decode_tcas_chunk(FloatFormat::BF16, 16 * 64, &enc_v2.payload, &mut dec_v2).unwrap();
+        decode_cascade_chunk(FloatFormat::BF16, 16 * 64, &enc_v2.payload, &mut dec_v2).unwrap();
         assert_eq!(dec_v2, raw_bf16);
 
-        // 3. v0.3 CODEC_TCAS_V3 Wave32 swizzled Matrix-Core tile roundtrip (`bitwise_strict = true`).
-        let spec = TcasV3EncodeSpec {
+        // 3. v0.3 CODEC_BITLOCK_V3 Wave32 swizzled Matrix-Core tile roundtrip (`bitwise_strict = true`).
+        let spec = BitLockV3EncodeSpec {
             role: TensorRole::LinearWeight2D,
             native_dtype: DtypeCode::BF16,
             m_rows: 16,
@@ -7281,12 +7281,12 @@ mod tests {
                 TensorRole::LinearWeight2D,
                 64,
             ),
-            ..TcasV3EncodeSpec::default()
+            ..BitLockV3EncodeSpec::default()
         };
-        let enc_v3 = encode_tcas_v3(&spec, &raw_bf16).unwrap();
+        let enc_v3 = encode_bitlock_v3(&spec, &raw_bf16).unwrap();
         assert!(enc_v3.tier_stats.stored_bytes <= enc_v3.tier_stats.native_bytes);
         let mut dec_v3 = Vec::new();
-        decode_tcas_v3(&enc_v3.desc, &enc_v3.payload, &mut dec_v3).unwrap();
+        decode_bitlock_v3(&enc_v3.desc, &enc_v3.payload, &mut dec_v3).unwrap();
         assert_eq!(dec_v3, raw_bf16);
     }
 
@@ -7313,18 +7313,18 @@ mod tests {
             let v = ((i as f32) - 100.0) * 0.03125;
             raw_f32.extend_from_slice(&v.to_bits().to_le_bytes());
         }
-        let fspec = TcasV3EncodeSpec {
+        let fspec = BitLockV3EncodeSpec {
             role: TensorRole::EmbedOrTiedLmHead,
             native_dtype: DtypeCode::F32,
             m_rows: 4,
             k_cols: 64,
             enable_exact_funnel: true,
             bitwise_strict: true,
-            ..TcasV3EncodeSpec::default()
+            ..BitLockV3EncodeSpec::default()
         };
-        let fenc = encode_tcas_v3(&fspec, &raw_f32).unwrap();
+        let fenc = encode_bitlock_v3(&fspec, &raw_f32).unwrap();
         let mut fdec = Vec::new();
-        decode_tcas_v3(&fenc.desc, &fenc.payload, &mut fdec).unwrap();
+        decode_bitlock_v3(&fenc.desc, &fenc.payload, &mut fdec).unwrap();
         assert_eq!(fdec, raw_f32);
     }
 
@@ -7362,7 +7362,7 @@ mod tests {
                 }
             }
         }
-        let spec_b64 = TcasV3EncodeSpec {
+        let spec_b64 = BitLockV3EncodeSpec {
             role: TensorRole::GenericNd,
             native_dtype: DtypeCode::BF16,
             m_rows: 16,
@@ -7394,7 +7394,7 @@ mod tests {
                 ents
             );
             let mut dec = Vec::new();
-            decode_tcas_v3(&enc.desc, &enc.payload, &mut dec).unwrap();
+            decode_bitlock_v3(&enc.desc, &enc.payload, &mut dec).unwrap();
             assert_eq!(&dec, raw_buf);
         }
 
@@ -7408,7 +7408,7 @@ mod tests {
             fp8_5b[j] = (exp5 << 3) | mant;
             fp8_6b[j] = (exp6 << 3) | mant;
         }
-        let spec_fp8_16 = TcasV3EncodeSpec {
+        let spec_fp8_16 = BitLockV3EncodeSpec {
             role: TensorRole::NormScaleBias1D,
             native_dtype: DtypeCode::F8E4M3,
             m_rows: 1,
@@ -7421,11 +7421,11 @@ mod tests {
             (ENC_FP8_POS_COMPACT_5B, &fp8_5b[..]),
             (ENC_FP8_POS_COMPACT_6B, &fp8_6b[..]),
         ] {
-            let enc = encode_tcas_v3(&spec_fp8_16, raw_slice).unwrap();
+            let enc = encode_bitlock_v3(&spec_fp8_16, raw_slice).unwrap();
             let (_, ents) = parse_v3_payload_directory(&enc.payload).unwrap();
             assert!(ents.iter().any(|e| e.encoding == expected_enc));
             let mut dec = Vec::new();
-            decode_tcas_v3(&enc.desc, &enc.payload, &mut dec).unwrap();
+            decode_bitlock_v3(&enc.desc, &enc.payload, &mut dec).unwrap();
             assert_eq!(dec.as_slice(), raw_slice);
         }
     }

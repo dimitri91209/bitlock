@@ -41,12 +41,12 @@ use lsi4::backends::cpu::{
 };
 use lsi4::backends::hip::HipBackend;
 use lsi4::codec::{
-    block64_rademacher_signs, canonical_selector_for_pair, e2m1_nibble_to_q, encode_tcas_v3,
-    fwht64_i32_unscaled, kronecker16_c4xc4_i32_unscaled, pack_va_nvfp4_wmma_iu8_tile,
-    parse_swizzled_tile_plane_header, parse_v3_payload_directory, subfmt21_decode_dyadic_int,
-    subfmt21_decode_raw, subfmt21_encode_lane, v3_plane_slice, AccuracyMode, DisabledDtypesMask,
-    DtypeCode, SwizzledTilePlaneHeader, TcasV3EncodeSpec, TensorRole,
-    ENC_SPLIT3_BF16, PLANE_FLAG_H64, PLANE_FLAG_PLANE_B, PLANE_FLAG_SWIZZLED_EV_OD,
+    block64_rademacher_signs, canonical_selector_for_pair, e2m1_nibble_to_q, encode_bitlock_v3,
+    fwht64_i32_unscaled, kronecker16_c4xc4_i32_unscaled, pack_weight_slice_nvfp4_wmma_int8_tile,
+    parse_swizzled_tile_plane_header, parse_v3_payload_directory, bf16_sign_mant8_shift4_decode_dyadic_int,
+    bf16_sign_mant8_shift4_decode_raw, bf16_sign_mant8_shift4_encode_lane, v3_plane_slice, AccuracyMode, DisabledDtypesMask,
+    DtypeCode, SwizzledTilePlaneHeader, BitLockV3EncodeSpec, TensorRole,
+    ENC_SPLIT3_BF16, PLANE_FLAG_H64, PLANE_FLAG_PLANE_B, PLANE_FLAG_SWIZZLED_EVEN_ODD,
     TILE_SCALE_BF16_16, TILE_SCALE_BF16_PAIR_16, TILE_SCALE_EXP8_16, TILE_SCALE_F32_16,
     TILE_SCALE_F32_AFFINE_16, TILE_SCALE_NONE,
 };
@@ -63,7 +63,7 @@ use lsi4::common::gpu_abi_layout::{
 };
 use lsi4::common::prng::splitmix64_next;
 
-const TILE_SUBFMT_T0_ZERO: u8 = 0;
+const TILE_SUBFMT_ZERO: u8 = 0;
 
 // Exact word offsets matching `include/lsi4_gpu_abi.h` (verified against `lsi4_gpu_abi.h` below).
 const LSI4_GPU_PREC_W8A8_I32_I64: u32 = 0;
@@ -74,9 +74,9 @@ const LSI4_GPU_CDNA_ACT_TILE_STRIDE: usize = 64;
 const LSI4_CDNA_ACT_IU8_B2_OFF: usize = 0;
 const LSI4_CDNA_ACT_IU8_B1_OFF: usize = 16;
 const LSI4_CDNA_ACT_IU8_B0_OFF: usize = 32;
-const LSI4_CDNA_ACT_SX24_WORD: usize = 48;
-const LSI4_CDNA_ACT_SX16_WORD: usize = 49;
-const LSI4_CDNA_ACT_MX_BITS_WORD: usize = 50;
+const LSI4_CDNA_ACT_SCALE_X24_WORD: usize = 48;
+const LSI4_CDNA_ACT_SCALE_X16_WORD: usize = 49;
+const LSI4_CDNA_ACT_MAX_ABS_BITS_WORD: usize = 50;
 const LSI4_CDNA_ACT_FLAGS_WORD: usize = 51;
 const LSI4_CDNA_ACT_SUM16_OFF: usize = 52;
 const CDNA_ACT_G_SX24_OFF: usize = 56;
@@ -87,9 +87,9 @@ const LSI4_RDNA4_ACT_IU8_B2_OFF: usize = 0;
 const LSI4_RDNA4_ACT_IU8_B1_OFF: usize = 16;
 const LSI4_RDNA4_ACT_IU8_B0_OFF: usize = 32;
 const LSI4_RDNA4_ACT_IU4_N5_OFF: usize = 48;
-const LSI4_RDNA4_ACT_SX24_WORD: usize = 96;
-const LSI4_RDNA4_ACT_SX16_WORD: usize = 97;
-const LSI4_RDNA4_ACT_MX_BITS_WORD: usize = 98;
+const LSI4_RDNA4_ACT_SCALE_X24_WORD: usize = 96;
+const LSI4_RDNA4_ACT_SCALE_X16_WORD: usize = 97;
+const LSI4_RDNA4_ACT_MAX_ABS_BITS_WORD: usize = 98;
 const LSI4_RDNA4_ACT_FLAGS_WORD: usize = 99;
 const LSI4_RDNA4_ACT_SUM16_OFF: usize = 100;
 const RDNA4_ACT_G_SX24_OFF: usize = 104;
@@ -528,9 +528,9 @@ fn sim_pack_act_tile_record_cdna_wave64(
 
     if mx64[0] == 0 {
         if any_nonfin != 0 {
-            rec[LSI4_CDNA_ACT_SX24_WORD] = 0x3F80_0000;
-            rec[LSI4_CDNA_ACT_SX16_WORD] = 0x4380_0000;
-            rec[LSI4_CDNA_ACT_MX_BITS_WORD] = 0x7F80_0000;
+            rec[LSI4_CDNA_ACT_SCALE_X24_WORD] = 0x3F80_0000;
+            rec[LSI4_CDNA_ACT_SCALE_X16_WORD] = 0x4380_0000;
+            rec[LSI4_CDNA_ACT_MAX_ABS_BITS_WORD] = 0x7F80_0000;
             rec[LSI4_CDNA_ACT_FLAGS_WORD] = (1u32 << 2) | (prec_tier << 4);
             for g in 0..4 {
                 rec[CDNA_ACT_G_SX24_OFF + g] = 0x3F80_0000;
@@ -651,9 +651,9 @@ fn sim_pack_act_tile_record_cdna_wave64(
         rec[CDNA_ACT_G_SX24_OFF + grp] = sx24_g_arr[lane0];
         rec[CDNA_ACT_G_SX16_OFF + grp] = sx16_g_arr[lane0];
     }
-    rec[LSI4_CDNA_ACT_SX24_WORD] = sx24_blk_b;
-    rec[LSI4_CDNA_ACT_SX16_WORD] = sx16_blk_b;
-    rec[LSI4_CDNA_ACT_MX_BITS_WORD] = mx_word;
+    rec[LSI4_CDNA_ACT_SCALE_X24_WORD] = sx24_blk_b;
+    rec[LSI4_CDNA_ACT_SCALE_X16_WORD] = sx16_blk_b;
+    rec[LSI4_CDNA_ACT_MAX_ABS_BITS_WORD] = mx_word;
     rec[LSI4_CDNA_ACT_FLAGS_WORD] = flags_word;
     rec
 }
@@ -706,9 +706,9 @@ fn sim_pack_act_tile_record_rdna4_wave32(
             rec[LSI4_RDNA4_ACT_IU4_N5_OFF + sl * 8 + w] = s_n[sl];
         }
     }
-    rec[LSI4_RDNA4_ACT_SX24_WORD] = cdna[LSI4_CDNA_ACT_SX24_WORD];
-    rec[LSI4_RDNA4_ACT_SX16_WORD] = cdna[LSI4_CDNA_ACT_SX16_WORD];
-    rec[LSI4_RDNA4_ACT_MX_BITS_WORD] = cdna[LSI4_CDNA_ACT_MX_BITS_WORD];
+    rec[LSI4_RDNA4_ACT_SCALE_X24_WORD] = cdna[LSI4_CDNA_ACT_SCALE_X24_WORD];
+    rec[LSI4_RDNA4_ACT_SCALE_X16_WORD] = cdna[LSI4_CDNA_ACT_SCALE_X16_WORD];
+    rec[LSI4_RDNA4_ACT_MAX_ABS_BITS_WORD] = cdna[LSI4_CDNA_ACT_MAX_ABS_BITS_WORD];
     rec[LSI4_RDNA4_ACT_FLAGS_WORD] = cdna[LSI4_CDNA_ACT_FLAGS_WORD] | (any_n2 << 1);
     rec[LSI4_RDNA4_ACT_SUM16_OFF..LSI4_RDNA4_ACT_SUM16_OFF + 4]
         .copy_from_slice(&cdna[LSI4_CDNA_ACT_SUM16_OFF..LSI4_CDNA_ACT_SUM16_OFF + 4]);
@@ -1558,9 +1558,9 @@ fn test_cdna_wave64_pack_act_tile_record_and_h64_k16_parity_vs_rdna4_wave32() {
     assert_eq!(LSI4_CDNA_ACT_IU8_B2_OFF, 0);
     assert_eq!(LSI4_CDNA_ACT_IU8_B1_OFF, 16);
     assert_eq!(LSI4_CDNA_ACT_IU8_B0_OFF, 32);
-    assert_eq!(LSI4_CDNA_ACT_SX24_WORD, 48);
-    assert_eq!(LSI4_CDNA_ACT_SX16_WORD, 49);
-    assert_eq!(LSI4_CDNA_ACT_MX_BITS_WORD, 50);
+    assert_eq!(LSI4_CDNA_ACT_SCALE_X24_WORD, 48);
+    assert_eq!(LSI4_CDNA_ACT_SCALE_X16_WORD, 49);
+    assert_eq!(LSI4_CDNA_ACT_MAX_ABS_BITS_WORD, 50);
     assert_eq!(LSI4_CDNA_ACT_FLAGS_WORD, 51);
     assert_eq!(LSI4_CDNA_ACT_SUM16_OFF, 52);
     assert_eq!(CDNA_ACT_G_SX24_OFF, 56);
@@ -1685,7 +1685,7 @@ fn test_cdna_wave64_pack_act_tile_record_and_h64_k16_parity_vs_rdna4_wave32() {
         0,
         -149,
     );
-    assert_eq!(c_nan[LSI4_CDNA_ACT_MX_BITS_WORD], 0x7F80_0000);
+    assert_eq!(c_nan[LSI4_CDNA_ACT_MAX_ABS_BITS_WORD], 0x7F80_0000);
     assert_ne!(c_nan[LSI4_CDNA_ACT_FLAGS_WORD] & 4, 0);
 }
 
@@ -1960,7 +1960,7 @@ fn eval_swizzled_tile_cdna_wave64(
     sc_bytes: &[u8],
     aux_bytes: &[u8],
     subfmt: u8,
-    va_slices: u8,
+    weight_slice_count: u8,
     scale_fmt: u8,
     elem_dtype: u8,
     native_dtype: u8,
@@ -2014,7 +2014,7 @@ fn eval_swizzled_tile_cdna_wave64(
         let mx = if is_prefill {
             act_t[34][cdna_act_lds_col32(34, id16)]
         } else {
-            act_tiles_u32[g_off + LSI4_CDNA_ACT_MX_BITS_WORD]
+            act_tiles_u32[g_off + LSI4_CDNA_ACT_MAX_ABS_BITS_WORD]
         };
         if mx != 0 {
             mx_any = true;
@@ -2041,7 +2041,7 @@ fn eval_swizzled_tile_cdna_wave64(
         let sx16_bits = if is_prefill {
             act_t[33][cdna_act_lds_col32(33, id16)]
         } else {
-            act_tiles_u32[g_off + LSI4_CDNA_ACT_SX16_WORD]
+            act_tiles_u32[g_off + LSI4_CDNA_ACT_SCALE_X16_WORD]
         };
         let (se, sz) = ieee_pow2_bits_to_exp2_int(sx16_bits);
         sx16_blk_exp[lane] = se;
@@ -2165,9 +2165,9 @@ fn eval_swizzled_tile_cdna_wave64(
     };
 
     let eff_sub = if subfmt == 16 {
-        if va_slices == 14 {
+        if weight_slice_count == 14 {
             18
-        } else if va_slices == 7 {
+        } else if weight_slice_count == 7 {
             19
         } else {
             16
@@ -2584,7 +2584,7 @@ fn eval_swizzled_tile_cdna_wave64(
                             let b0v = (w0 >> (qb * 8)) & 0xFF;
                             let nib = (nw >> (jb * 4)) & 0xF;
                             let z: i32 = if eff_sub == 21 {
-                                subfmt21_decode_dyadic_int(e_top_21 as u8, b0v as u8, nib as u8)
+                                bf16_sign_mant8_shift4_decode_dyadic_int(e_top_21 as u8, b0v as u8, nib as u8)
                             } else if eff_sub == 19 {
                                 let cr = (cw >> ((group & 1) * 16 + jb * 2)) & 0x3;
                                 let code14 = b0v | (nib << 8) | (cr << 12);
@@ -2741,13 +2741,13 @@ fn run_v3_swizzled_payload_cdna_wave64(
     let mut buckets: Vec<ParsedSwizBucket<'_>> = Vec::new();
     let mut tile_map: Vec<Option<(usize, usize)>> = vec![None; num_tiles_m * num_b64];
     for e in entries {
-        if (e.plane_flags & PLANE_FLAG_SWIZZLED_EV_OD) != 0 && (e.plane_flags & PLANE_FLAG_PLANE_B) == 0 {
+        if (e.plane_flags & PLANE_FLAG_SWIZZLED_EVEN_ODD) != 0 && (e.plane_flags & PLANE_FLAG_PLANE_B) == 0 {
             let pslice = v3_plane_slice(payload, &e).unwrap();
             let hdr = parse_swizzled_tile_plane_header(pslice).unwrap();
             let b_idx = buckets.len();
             if hdr.idx_offset == 0 {
                 for tid in 0..(hdr.tile_count as usize).min(tile_map.len()) {
-                    if hdr.subfmt != TILE_SUBFMT_T0_ZERO {
+                    if hdr.subfmt != TILE_SUBFMT_ZERO {
                         tile_map[tid] = Some((b_idx, tid));
                     }
                 }
@@ -2755,7 +2755,7 @@ fn run_v3_swizzled_payload_cdna_wave64(
                 let idx_off = hdr.idx_offset as usize;
                 for local_t in 0..(hdr.tile_count as usize) {
                     let tid = read_u32_slice_at(&pslice[idx_off..], local_t) as usize;
-                    if tid < tile_map.len() && hdr.subfmt != TILE_SUBFMT_T0_ZERO {
+                    if tid < tile_map.len() && hdr.subfmt != TILE_SUBFMT_ZERO {
                         tile_map[tid] = Some((b_idx, local_t));
                     }
                 }
@@ -2771,7 +2771,7 @@ fn run_v3_swizzled_payload_cdna_wave64(
 
     assert!(
         !buckets.is_empty(),
-        "expected PLANE_FLAG_SWIZZLED_EV_OD plane in swizzled test payload (m={m}, k={k})"
+        "expected PLANE_FLAG_SWIZZLED_EVEN_ODD plane in swizzled test payload (m={m}, k={k})"
     );
     let sk = split_k.max(1);
     let chunk_b64 = div_u32_cdna_int((num_b64 + sk - 1) as u32, sk as u32) as usize;
@@ -2795,9 +2795,9 @@ fn run_v3_swizzled_payload_cdna_wave64(
                             TILE_SCALE_EXP8_16 => 16,
                             _ => 0,
                         };
-                        let va_len = (bkt.hdr.va_slices as usize) * 256;
+                        let va_len = (bkt.hdr.weight_slice_count as usize) * 256;
                         let aux_len = (bkt.hdr.aux_stride_64 as usize) * 64;
-                        let va_o = (bkt.hdr.va_offset as usize) + local_t * va_len;
+                        let va_o = (bkt.hdr.weight_slice_offset as usize) + local_t * va_len;
                         let sc_o = (bkt.hdr.scale_offset as usize) + local_t * sc_stride;
                         let ax_o = (bkt.hdr.aux_offset as usize) + local_t * aux_len;
                         let act_buf = if bkt.is_h64 { &cdna_h64 } else { &cdna_nat };
@@ -2807,7 +2807,7 @@ fn run_v3_swizzled_payload_cdna_wave64(
                             &bkt.pslice[sc_o..sc_o + sc_stride],
                             &bkt.pslice[ax_o..ax_o + aux_len],
                             bkt.hdr.subfmt,
-                            bkt.hdr.va_slices,
+                            bkt.hdr.weight_slice_count,
                             bkt.hdr.scale_fmt,
                             bkt.elem_dtype,
                             native_dtype,
@@ -2892,7 +2892,7 @@ fn run_v3_swizzled_payload_cdna_wave64(
 fn test_cdna_wave64_all_subformats_1_to_21_and_boundary_tiles_vs_wave32_and_kulisch896() {
     let mut rng = 0x3C40_2021_1517_1819u64;
 
-    // Part A: End-to-end encode_tcas_v3 payloads across BF16, FP16, FP32, INT8, NVFP4 & unaligned boundary tiles
+    // Part A: End-to-end encode_bitlock_v3 payloads across BF16, FP16, FP32, INT8, NVFP4 & unaligned boundary tiles
     let cases: &[(DtypeCode, u8, u8, usize, usize, usize)] = &[
         // BF16 subfmt 20 (8-octave direct) & subfmt 21 (e_top == 0, -0.0, BF16 subnormals) + unaligned M=65, N=19 (Prefill!)
         (DtypeCode::BF16, LSI4_DTYPE_BF16, LSI4_DTYPE_BF16, 65, 19, 64),
@@ -3058,7 +3058,7 @@ fn test_cdna_wave64_all_subformats_1_to_21_and_boundary_tiles_vs_wave32_and_kuli
             }
         }
 
-        let spec = TcasV3EncodeSpec {
+        let spec = BitLockV3EncodeSpec {
             native_dtype: dt_code,
             role: TensorRole::LinearWeight2D,
             m_rows: m as u32,
@@ -3069,7 +3069,7 @@ fn test_cdna_wave64_all_subformats_1_to_21_and_boundary_tiles_vs_wave32_and_kuli
             bitwise_strict: true,
             ..Default::default()
         };
-        let enc = encode_tcas_v3(&spec, &w_bytes).expect("encode_tcas_v3");
+        let enc = encode_bitlock_v3(&spec, &w_bytes).expect("encode_bitlock_v3");
         if enc.passthrough_preferred {
             continue;
         }
@@ -3173,7 +3173,7 @@ fn test_cdna_wave64_all_subformats_1_to_21_and_boundary_tiles_vs_wave32_and_kuli
         0,
         -149,
     );
-    let (sx16_e, _) = ieee_pow2_bits_to_exp2_int(act_rec[LSI4_CDNA_ACT_SX16_WORD]);
+    let (sx16_e, _) = ieee_pow2_bits_to_exp2_int(act_rec[LSI4_CDNA_ACT_SCALE_X16_WORD]);
     let mut q_x_sliced = [0i64; 64];
     for k in 0..64usize {
         let wi = k >> 2;
@@ -3187,15 +3187,15 @@ fn test_cdna_wave64_all_subformats_1_to_21_and_boundary_tiles_vs_wave32_and_kuli
     // Verify subfmt 21 bijection exhaustively on edge cases (e_top == 0, +-0.0, BF16 subnormals, normals)
     for &e_top in &[0u8, 1, 7, 14, 15, 127, 254] {
         for &raw in &[0x0000u16, 0x8000, 0x0001, 0x807F, 0x0080, 0x3F80, 0xBF80] {
-            if let Some((sm, sh)) = subfmt21_encode_lane(e_top, raw) {
-                assert_eq!(subfmt21_decode_raw(e_top, sm, sh), Some(raw));
+            if let Some((sm, sh)) = bf16_sign_mant8_shift4_encode_lane(e_top, raw) {
+                assert_eq!(bf16_sign_mant8_shift4_decode_raw(e_top, sm, sh), Some(raw));
             }
         }
     }
 
-    // Verify subfmt 3, 4, 6 (ev/od dense + sparse fine) and subfmt 8 (pack_va_nvfp4_wmma_iu8_tile) directly
+    // Verify subfmt 3, 4, 6 (ev/od dense + sparse fine) and subfmt 8 (pack_weight_slice_nvfp4_wmma_int8_tile) directly
     for &subfmt in &[2u8, 3, 4, 6, 8, 9, 10, 11, 12, 13, 14, 15, 17, 20] {
-        let va_slices: u8 = match subfmt {
+        let weight_slice_count: u8 = match subfmt {
             2 | 3 | 8 | 14 => 2,
             4 => 3,
             6 | 7 => 4,
@@ -3208,7 +3208,7 @@ fn test_cdna_wave64_all_subformats_1_to_21_and_boundary_tiles_vs_wave32_and_kuli
             17 => 16,
             _ => 4,
         };
-        let mut va_bytes = vec![0u8; (va_slices as usize) * 256];
+        let mut va_bytes = vec![0u8; (weight_slice_count as usize) * 256];
         let mut aux_bytes = vec![0u8; 128];
         let mut sc_bytes = vec![0u8; 128];
         for r in 0..16usize {
@@ -3226,7 +3226,7 @@ fn test_cdna_wave64_all_subformats_1_to_21_and_boundary_tiles_vs_wave32_and_kuli
                     ref_q[r][j] = e2m1_nibble_to_q(nb).unwrap_or(0) as i64;
                 }
             }
-            va_bytes = pack_va_nvfp4_wmma_iu8_tile(&nibs);
+            va_bytes = pack_weight_slice_nvfp4_wmma_int8_tile(&nibs);
         } else if matches!(subfmt, 3 | 4 | 6) {
             for half in 0..2usize {
                 for r in 0..16usize {
@@ -3414,7 +3414,7 @@ fn test_cdna_wave64_all_subformats_1_to_21_and_boundary_tiles_vs_wave32_and_kuli
             &sc_bytes,
             &aux_bytes,
             subfmt,
-            va_slices,
+            weight_slice_count,
             scale_fmt,
             LSI4_DTYPE_BF16,
             LSI4_DTYPE_BF16,
@@ -3434,7 +3434,7 @@ fn test_cdna_wave64_all_subformats_1_to_21_and_boundary_tiles_vs_wave32_and_kuli
             &sc_bytes,
             &aux_bytes,
             subfmt,
-            va_slices,
+            weight_slice_count,
             scale_fmt,
             LSI4_DTYPE_BF16,
             LSI4_DTYPE_BF16,
@@ -3812,7 +3812,7 @@ fn test_cdna_wave64_sticky_splitk_bit_identity_and_strided_epilogue() {
         let bias_f32: Vec<f32> = (0..m).map(|i| ((i as f32) - 9.0) * 0.25).collect();
         let bias_bytes: Vec<u8> = bias_f32.iter().flat_map(|v| v.to_le_bytes()).collect();
 
-        let spec = TcasV3EncodeSpec {
+        let spec = BitLockV3EncodeSpec {
             native_dtype: dt_code,
             role: TensorRole::LinearWeight2D,
             m_rows: m as u32,
@@ -3823,7 +3823,7 @@ fn test_cdna_wave64_sticky_splitk_bit_identity_and_strided_epilogue() {
             bitwise_strict: true,
             ..Default::default()
         };
-        let enc = encode_tcas_v3(&spec, &w_bytes).expect("encode Split-K payload");
+        let enc = encode_bitlock_v3(&spec, &w_bytes).expect("encode Split-K payload");
         assert!(!enc.passthrough_preferred);
 
         let y_sk1 = run_v3_swizzled_payload_cdna_wave64(
@@ -3909,7 +3909,7 @@ fn eval_funnel_tile_wave64_vs_wave32(
     use_u128: bool,
     is_gfx950: bool,
 ) -> ([u32; 16], [u32; 16]) {
-    let (sx16_e, _) = ieee_pow2_bits_to_exp2_int(cdna_act_rec[LSI4_CDNA_ACT_SX16_WORD]);
+    let (sx16_e, _) = ieee_pow2_bits_to_exp2_int(cdna_act_rec[LSI4_CDNA_ACT_SCALE_X16_WORD]);
     let act_flags = cdna_act_rec[LSI4_CDNA_ACT_FLAGS_WORD];
     let skip_b1 = (act_flags & 8) != 0;
 
@@ -4342,14 +4342,14 @@ fn test_cdna_wave64_exact_funnel_plane_a_and_pass3_survivor_mc_vs_wave32_and_kul
         }
     }
 
-    // 2. Also verify real two-plane ExactFunnel encode_tcas_v3 (EmbedOrTiedLmHead, ENC_SPLIT3_BF16) produces Plane-B!
+    // 2. Also verify real two-plane ExactFunnel encode_bitlock_v3 (EmbedOrTiedLmHead, ENC_SPLIT3_BF16) produces Plane-B!
     let mut lm_head_bytes = Vec::with_capacity(m_vocab * k * 2);
     for _ in 0..(m_vocab * k) {
         let r = splitmix64_next(&mut rng);
         let raw = (((r >> 15) as u16 & 1) << 15) | ((120 + ((r >> 8) % 6) as u16) << 7) | ((r as u16) & 0x7F);
         lm_head_bytes.extend_from_slice(&raw.to_le_bytes());
     }
-    let funnel_spec = TcasV3EncodeSpec {
+    let funnel_spec = BitLockV3EncodeSpec {
         native_dtype: DtypeCode::BF16,
         role: TensorRole::EmbedOrTiedLmHead,
         m_rows: m_vocab as u32,
@@ -4358,10 +4358,10 @@ fn test_cdna_wave64_exact_funnel_plane_a_and_pass3_survivor_mc_vs_wave32_and_kul
         tied_embed_lm_head: true,
         ..Default::default()
     };
-    let enc_f = encode_tcas_v3(&funnel_spec, &lm_head_bytes).expect("encode ExactFunnel BF16");
+    let enc_f = encode_bitlock_v3(&funnel_spec, &lm_head_bytes).expect("encode ExactFunnel BF16");
     let (_, f_entries) = parse_v3_payload_directory(&enc_f.payload).unwrap();
     assert!(
-        f_entries.iter().any(|e| e.encoding == ENC_SPLIT3_BF16 || (e.plane_flags & PLANE_FLAG_SWIZZLED_EV_OD) != 0),
+        f_entries.iter().any(|e| e.encoding == ENC_SPLIT3_BF16 || (e.plane_flags & PLANE_FLAG_SWIZZLED_EVEN_ODD) != 0),
         "Expected ExactFunnel two-plane encoding"
     );
 }
@@ -4888,9 +4888,9 @@ fn sim_pack_moe_swiglu_inter_iu8_tile_cdna_wave64(
         rec[CDNA_ACT_G_SX24_OFF + grp] = sx24_b;
         rec[CDNA_ACT_G_SX16_OFF + grp] = sx16_b;
     }
-    rec[LSI4_CDNA_ACT_SX24_WORD] = sx24_b;
-    rec[LSI4_CDNA_ACT_SX16_WORD] = sx16_b;
-    rec[LSI4_CDNA_ACT_MX_BITS_WORD] = mx_w;
+    rec[LSI4_CDNA_ACT_SCALE_X24_WORD] = sx24_b;
+    rec[LSI4_CDNA_ACT_SCALE_X16_WORD] = sx16_b;
+    rec[LSI4_CDNA_ACT_MAX_ABS_BITS_WORD] = mx_w;
     rec[LSI4_CDNA_ACT_FLAGS_WORD] = (flags_lo & 0xFFFF) | (((exp_x as i16 as u16) as u32) << 16);
     rec
 }
@@ -5013,9 +5013,9 @@ fn sim_pack_moe_swiglu_inter_iu8_tile_rdna4_wave32(
     } else {
         mxe.clamp(1, 0x7F7F_FFFF) as u32
     };
-    rec[LSI4_RDNA4_ACT_SX24_WORD] = sx24_b;
-    rec[LSI4_RDNA4_ACT_SX16_WORD] = sx16_b;
-    rec[LSI4_RDNA4_ACT_MX_BITS_WORD] = mx_w;
+    rec[LSI4_RDNA4_ACT_SCALE_X24_WORD] = sx24_b;
+    rec[LSI4_RDNA4_ACT_SCALE_X16_WORD] = sx16_b;
+    rec[LSI4_RDNA4_ACT_MAX_ABS_BITS_WORD] = mx_w;
     rec[LSI4_RDNA4_ACT_FLAGS_WORD] = (flags_lo & 0xFFFF) | (((exp_x as i16 as u16) as u32) << 16);
     rec[LSI4_RDNA4_ACT_SUM16_OFF] = q0[0..16].iter().sum::<i32>() as u32;
     rec[LSI4_RDNA4_ACT_SUM16_OFF + 1] = q0[16..32].iter().sum::<i32>() as u32;
@@ -5319,14 +5319,14 @@ fn run_grouped_moe_single_proj_cdna_wave64(
                 let mut acc128 = [[StickySuperAccU128::zero(); 4]; 64];
 
                 for e in &entries {
-                    if (e.plane_flags & PLANE_FLAG_SWIZZLED_EV_OD) == 0
+                    if (e.plane_flags & PLANE_FLAG_SWIZZLED_EVEN_ODD) == 0
                         || (e.plane_flags & PLANE_FLAG_PLANE_B) != 0
                     {
                         continue;
                     }
                     let pslice = v3_plane_slice(payload, e).unwrap();
                     let hdr = parse_swizzled_tile_plane_header(pslice).unwrap();
-                    if hdr.subfmt == TILE_SUBFMT_T0_ZERO {
+                    if hdr.subfmt == TILE_SUBFMT_ZERO {
                         continue;
                     }
                     let sc_stride = match hdr.scale_fmt {
@@ -5336,7 +5336,7 @@ fn run_grouped_moe_single_proj_cdna_wave64(
                         TILE_SCALE_EXP8_16 => 16,
                         _ => 0,
                     };
-                    let va_len = (hdr.va_slices as usize) * 256;
+                    let va_len = (hdr.weight_slice_count as usize) * 256;
                     let aux_len = (hdr.aux_stride_64 as usize) * 64;
 
                     for blk64 in 0..num_b64 {
@@ -5349,7 +5349,7 @@ fn run_grouped_moe_single_proj_cdna_wave64(
                                 .find(|&lt| read_u32_slice_at(idx_s, lt) as usize == tid_global)
                         };
                         if let Some(local_t) = local_t_opt {
-                            let va_o = (hdr.va_offset as usize) + local_t * va_len;
+                            let va_o = (hdr.weight_slice_offset as usize) + local_t * va_len;
                             let sc_o = (hdr.scale_offset as usize) + local_t * sc_stride;
                             let ax_o = (hdr.aux_offset as usize) + local_t * aux_len;
                             eval_swizzled_tile_cdna_wave64(
@@ -5357,7 +5357,7 @@ fn run_grouped_moe_single_proj_cdna_wave64(
                                 &pslice[sc_o..sc_o + sc_stride],
                                 &pslice[ax_o..ax_o + aux_len],
                                 hdr.subfmt,
-                                hdr.va_slices,
+                                hdr.weight_slice_count,
                                 hdr.scale_fmt,
                                 e.elem_dtype,
                                 native_dtype,
@@ -5473,7 +5473,7 @@ fn run_grouped_moe_single_proj_cdna_wave64(
     out_bits
 }
 
-/// Build a synthetic 1-plane `CODEC_TCAS_V3` payload (`PLANE_FLAG_SWIZZLED_EV_OD`) for any single `subfmt`
+/// Build a synthetic 1-plane `CODEC_TCAS_V3` payload (`PLANE_FLAG_SWIZZLED_EVEN_ODD`) for any single `subfmt`
 /// across `[total_m_rows, k_cols]` and also return the exact integer/f32 weight matrix for `Kulisch896`!
 fn build_synthetic_swizzled_v3_payload_for_subfmt(
     subfmt: u8,
@@ -5524,11 +5524,11 @@ fn build_synthetic_swizzled_v3_payload_for_subfmt(
         magic: lsi4::common::gpu_abi_layout::V3_TILE_PLANE_MAGIC,
         subfmt: stored_subfmt,
         scale_fmt,
-        va_slices,
+        weight_slice_count: va_slices,
         aux_stride_64: aux_s64,
         tile_count: tile_count as u32,
-        blks_per_row: num_b64 as u32,
-        va_offset: va_offset as u32,
+        blocks_per_row: num_b64 as u32,
+        weight_slice_offset: va_offset as u32,
         scale_offset: scale_offset as u32,
         aux_offset: aux_offset as u32,
         idx_offset: 0,
@@ -5776,11 +5776,11 @@ fn build_synthetic_swizzled_v3_payload_for_subfmt(
                                             let de = ((rv >> 8) % 6) as u8;
                                             s | (((et - de) as u16) << 7) | ((rv as u16) & 0x7F)
                                         };
-                                        let (sm, nib) = subfmt21_encode_lane(et, raw_bf16).unwrap();
+                                        let (sm, nib) = bf16_sign_mant8_shift4_encode_lane(et, raw_bf16).unwrap();
                                         va_s[(g * 64 + lane32 * 2) * 4 + jb] = sm;
                                         nw |= (nib as u32) << (jb * 4);
                                         if active {
-                                            let z = subfmt21_decode_dyadic_int(et, sm, nib);
+                                            let z = bf16_sign_mant8_shift4_decode_dyadic_int(et, sm, nib);
                                             let sc = if et == 0 { 0.0 } else { 2.0f32.powi((et as i32) - 148) };
                                             w_f32_oracle[rg * k_cols + tb * 64 + c] = (z as f32) * sc;
                                         }
@@ -5902,7 +5902,7 @@ fn build_synthetic_swizzled_v3_payload_for_subfmt(
     };
     let v3_ent = lsi4::common::gpu_abi_layout::V3PlaneEntry {
         tier_id: 5,
-        plane_flags: PLANE_FLAG_SWIZZLED_EV_OD,
+        plane_flags: PLANE_FLAG_SWIZZLED_EVEN_ODD,
         elem_dtype,
         encoding: 16,
         offset_u32: plane_off as u32,
@@ -6016,7 +6016,7 @@ fn test_cdna_wave64_moe_grouped_subformats_12_to_21_boundary_shapes_and_row_offs
                 desc.m_rows = m as u32;
                 desc.k_cols = k as u32;
                 desc.num_experts = num_experts as u32;
-                desc.tensor_scale_s2 = 1.0;
+                desc.tensor_scale_secondary = 1.0;
                 desc.post_scale_f32 = 1.0;
                 let mut y_vnni_bytes = vec![0u8; n * m * 2];
                 cpu_vnni_moe_grouped_linear_exec(
@@ -6518,7 +6518,7 @@ fn test_cdna_wave64_moe_4launch_swiglu_vs_wave32_and_cpu_vnni() {
         g_desc.m_rows = inter_dim as u32;
         g_desc.k_cols = hidden_dim as u32;
         g_desc.num_experts = num_experts as u32;
-        g_desc.tensor_scale_s2 = 1.0;
+        g_desc.tensor_scale_secondary = 1.0;
         g_desc.post_scale_f32 = 1.0;
         let mut d_desc = g_desc;
         d_desc.m_rows = hidden_dim as u32;
@@ -6693,9 +6693,9 @@ fn sim_merge_moe_nat_csr_sticky_row_int(
 fn test_cdna_wave64_moe_nat_csr_sticky_merge_and_swiglu_save_inter_f32() {
     use lsi4::backends::cpu::cpu_vnni_moe_experts_swiglu_exec;
     use lsi4::codec::descriptor_types::{
-        AccuracyMode, DtypeCode, TcasV3EncodeSpec, TensorRole, LSI4_EXEC_META_FLAG_HAS_DYADIC_STRIPS,
+        AccuracyMode, DtypeCode, BitLockV3EncodeSpec, TensorRole, LSI4_EXEC_META_FLAG_HAS_DYADIC_STRIPS,
     };
-    use lsi4::codec::encode_tcas_v3;
+    use lsi4::codec::encode_bitlock_v3;
     use lsi4::codec::gpu_execution_metadata::{
         parse_gpu_exec_meta_from_payload, visit_dyadic_outliers_in_meta,
     };
@@ -6903,8 +6903,8 @@ fn test_cdna_wave64_moe_nat_csr_sticky_merge_and_swiglu_save_inter_f32() {
         for &v in &vals {
             raw_bf16.extend_from_slice(&f32_to_bf16_bits(v).to_le_bytes());
         }
-        let mut enc = encode_tcas_v3(
-            &TcasV3EncodeSpec {
+        let mut enc = encode_bitlock_v3(
+            &BitLockV3EncodeSpec {
                 role: TensorRole::MoeExpert3D,
                 native_dtype: DtypeCode::BF16,
                 accuracy_mode: AccuracyMode::StrictBitwise,
@@ -6916,7 +6916,7 @@ fn test_cdna_wave64_moe_nat_csr_sticky_merge_and_swiglu_save_inter_f32() {
             },
             &raw_bf16,
         )
-        .expect("encode_tcas_v3 wide BF16 MoE");
+        .expect("encode_bitlock_v3 wide BF16 MoE");
         assert!(!enc.passthrough_preferred);
         let (_, meta, mslice) = parse_gpu_exec_meta_from_payload(&enc.payload)
             .unwrap()
@@ -7229,7 +7229,7 @@ fn test_cdna_wave64_moe_nat_csr_sticky_merge_and_swiglu_save_inter_f32() {
             m_rows: inter_dim as u32,
             k_cols: hidden_dim as u32,
             num_experts: num_experts as u32,
-            tensor_scale_s2: 1.0,
+            tensor_scale_secondary: 1.0,
             post_scale_f32: 1.0,
             ..Default::default()
         },
@@ -7239,7 +7239,7 @@ fn test_cdna_wave64_moe_nat_csr_sticky_merge_and_swiglu_save_inter_f32() {
             m_rows: inter_dim as u32,
             k_cols: hidden_dim as u32,
             num_experts: num_experts as u32,
-            tensor_scale_s2: 1.0,
+            tensor_scale_secondary: 1.0,
             post_scale_f32: 1.0,
             ..Default::default()
         },
@@ -7249,7 +7249,7 @@ fn test_cdna_wave64_moe_nat_csr_sticky_merge_and_swiglu_save_inter_f32() {
             m_rows: hidden_dim as u32,
             k_cols: inter_dim as u32,
             num_experts: num_experts as u32,
-            tensor_scale_s2: 1.0,
+            tensor_scale_secondary: 1.0,
             post_scale_f32: 1.0,
             ..Default::default()
         },

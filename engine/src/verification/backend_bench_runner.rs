@@ -4,7 +4,7 @@
 //! (`engine/src/verification/backend_bench_runner.rs`).
 //!
 //! Defines the JSON-serializable report schemas (`KernelBenchReport`, `ExactFunnelVerifyReport`,
-//! `TcasFullBf16VerifyReport`, `GreedyTokenDivergenceReport`, `BackendVerifyResult`,
+//! `FullBf16VerifyReport`, `GreedyTokenDivergenceReport`, `BackendVerifyResult`,
 //! `GpuVerifySuiteReport`) and executes the complete verification and benchmark sequence generically
 //! over any `B: crate::backends::traits::GpuVerifyBackend` (`HipBackend` or `VulkanBackend`),
 //! eliminating per-backend driver wrapper structs and duplicated benchmark methods.
@@ -20,7 +20,7 @@ use crate::backends::cpu::{
 use crate::backends::traits::{GpuLaunchTiming, GpuVerifyBackend};
 use crate::codec::{
     DirectNvfp4Matrix, GpuDequantBuffersBf16, GpuDequantBuffersF32, GpuGemmBuffers,
-    TcasFullBf16GpuBuffers, TcasFunnelMatrix,
+    FullBf16GpuBuffers, ExactFunnelMatrix,
 };
 use crate::common::hardware_specs::{effective_gbps, gemm_tflops};
 use serde::{Deserialize, Serialize};
@@ -85,7 +85,7 @@ pub struct ExactFunnelVerifyReport {
 /// Used by: `BackendVerifyResult` and `run_single_backend_verification`.
 /// Calls: None (plain serializable report struct).
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct TcasFullBf16VerifyReport {
+pub struct FullBf16VerifyReport {
     pub shape: String,
     pub vs_cpu: ParityMetrics,
     pub vs_native_bf16_cpu: ParityMetrics,
@@ -164,7 +164,7 @@ pub struct BackendVerifyResult {
     pub tcas_exact_funnel_bf16_vocab32k: ExactFunnelVerifyReport,
     pub tcas_exact_funnel_fp32: ExactFunnelVerifyReport,
     pub tcas_exact_funnel_fp64: ExactFunnelVerifyReport,
-    pub tcas_full_cascade_bf16_2048x2048: TcasFullBf16VerifyReport,
+    pub tcas_full_cascade_bf16_2048x2048: FullBf16VerifyReport,
     pub all_checks_passed: bool,
 }
 
@@ -216,19 +216,19 @@ pub struct PreparedGpuVerifyFixtures {
     pub x3_col: Vec<u32>,
     pub ref3_cpu: Vec<f32>,
     pub ref3_fp64: Vec<f32>,
-    pub v32k_funnel: TcasFunnelMatrix,
-    pub v32k_nat_pairs: Vec<u32>,
-    pub v32k_x_col: Vec<u32>,
-    pub v32k_x0_f32: Vec<f32>,
-    pub v32k_true_argmax: Vec<usize>,
-    pub gm: usize,
-    pub gn: usize,
-    pub gk: usize,
-    pub g_act_exp: i32,
-    pub v32k_nat_gemv_cpu: Vec<f32>,
-    pub v32k_nat_gemm_cpu: Vec<f32>,
-    pub v32k_funnel_gemv_cpu: Vec<f32>,
-    pub fp32_funnel: TcasFunnelMatrix,
+    pub vocab32k_funnel: ExactFunnelMatrix,
+    pub vocab32k_nat_pairs: Vec<u32>,
+    pub vocab32k_x_col: Vec<u32>,
+    pub vocab32k_x0_f32: Vec<f32>,
+    pub vocab32k_true_argmax: Vec<usize>,
+    pub gemm_m: usize,
+    pub gemm_n: usize,
+    pub gemm_k: usize,
+    pub gemm_act_exp: i32,
+    pub vocab32k_nat_gemv_cpu: Vec<f32>,
+    pub vocab32k_nat_gemm_cpu: Vec<f32>,
+    pub vocab32k_funnel_gemv_cpu: Vec<f32>,
+    pub fp32_funnel: ExactFunnelMatrix,
     pub fp32_x_col: Vec<u32>,
     pub fp32_x0_f32: Vec<f32>,
     pub fp32_true_argmax: Vec<usize>,
@@ -237,7 +237,7 @@ pub struct PreparedGpuVerifyFixtures {
     pub f32_k: usize,
     pub f32_act_exp: i32,
     pub fp32_funnel_gemv_cpu: Vec<f32>,
-    pub fp64_funnel: TcasFunnelMatrix,
+    pub fp64_funnel: ExactFunnelMatrix,
     pub fp64_x_col: Vec<u32>,
     pub fp64_x0_f32: Vec<f32>,
     pub fp64_true_argmax: Vec<usize>,
@@ -249,7 +249,7 @@ pub struct PreparedGpuVerifyFixtures {
     pub nvfp4_mat: DirectNvfp4Matrix,
     pub nv_x_col: Vec<u32>,
     pub nv_x0_f32: Vec<f32>,
-    pub tcas_full_bf16: TcasFullBf16GpuBuffers,
+    pub tcas_full_bf16: FullBf16GpuBuffers,
     pub nat_2048_pairs: Vec<u32>,
     pub m2k: usize,
     pub n2k: usize,
@@ -333,63 +333,63 @@ pub fn run_single_backend_verification<B: GpuVerifyBackend>(
         .filter(|(a, b)| a != b)
         .count();
 
-    let (c1, ms1) = drv.gemm_baost4_verify(&fx.gemm1_bufs, &fx.x1_col, 64, fx.act_exp)?;
+    let (c1, ms1) = drv.gemm_octave_2of4_clz_verify(&fx.gemm1_bufs, &fx.x1_col, 64, fx.act_exp)?;
     let p1_fp64 = compare_f32_slices_ulp(&c1, &fx.ref1_fp64);
     let p1_cpu = compare_f32_slices_ulp(&c1, &fx.ref1_cpu);
 
-    let (c2, ms2) = drv.gemm_baost4_verify(&fx.gemm2_bufs, &fx.x2_col, 64, fx.act_exp)?;
+    let (c2, ms2) = drv.gemm_octave_2of4_clz_verify(&fx.gemm2_bufs, &fx.x2_col, 64, fx.act_exp)?;
     let p2_cpu = compare_f32_slices_ulp(&c2, &fx.ref2_cpu);
     let p2_fp64 = compare_f32_slices_ulp(&c2, &fx.ref2_fp64);
 
-    let (c3, ms3) = drv.gemm_baost4_verify(&fx.gemm3_bufs, &fx.x3_col, 64, fx.act_exp)?;
+    let (c3, ms3) = drv.gemm_octave_2of4_clz_verify(&fx.gemm3_bufs, &fx.x3_col, 64, fx.act_exp)?;
     let p3_cpu = compare_f32_slices_ulp(&c3, &fx.ref3_cpu);
     let p3_fp64 = compare_f32_slices_ulp(&c3, &fx.ref3_fp64);
 
     // Vocab-32k [32768, 3840] Native BF16 + Two-Plane ExactFunnel
     let ((out_gn_gemv, t_gn_gemv), (out_gn_gemm, t_gn_gemm)) = drv.bench_native_bf16_pair(
         &mut ws,
-        &fx.v32k_nat_pairs,
-        &fx.v32k_x0_f32,
-        &fx.v32k_x_col,
-        fx.gm,
-        fx.gn,
-        fx.gk,
-        fx.g_act_exp,
+        &fx.vocab32k_nat_pairs,
+        &fx.vocab32k_x0_f32,
+        &fx.vocab32k_x_col,
+        fx.gemm_m,
+        fx.gemm_n,
+        fx.gemm_k,
+        fx.gemm_act_exp,
         warmup,
         iters,
     )?;
-    let p_gn_gemv = compare_f32_slices_ulp(&out_gn_gemv, &fx.v32k_nat_gemv_cpu);
-    let p_gn_gemm = compare_f32_slices_ulp(&out_gn_gemm, &fx.v32k_nat_gemm_cpu);
+    let p_gn_gemv = compare_f32_slices_ulp(&out_gn_gemv, &fx.vocab32k_nat_gemv_cpu);
+    let p_gn_gemm = compare_f32_slices_ulp(&out_gn_gemm, &fx.vocab32k_nat_gemm_cpu);
 
-    let ((out_gt_gemv, t_gt_gemv), (out_gt_gemm, t_gt_gemm)) = drv.bench_tcas_plane_a_pair(
+    let ((out_gt_gemv, t_gt_gemv), (out_gt_gemm, t_gt_gemm)) = drv.bench_funnel_plane_a_pair(
         &mut ws,
-        &fx.v32k_funnel,
-        &fx.v32k_x0_f32,
-        &fx.v32k_x_col,
-        fx.gm,
-        fx.gn,
-        fx.gk,
-        fx.g_act_exp,
+        &fx.vocab32k_funnel,
+        &fx.vocab32k_x0_f32,
+        &fx.vocab32k_x_col,
+        fx.gemm_m,
+        fx.gemm_n,
+        fx.gemm_k,
+        fx.gemm_act_exp,
         warmup,
         iters,
     )?;
-    let p_gt_gemv = compare_f32_slices_ulp(&out_gt_gemv, &fx.v32k_funnel_gemv_cpu);
+    let p_gt_gemv = compare_f32_slices_ulp(&out_gt_gemv, &fx.vocab32k_funnel_gemv_cpu);
     let (gt_patched_gemv, v32k_pb_gemv) =
-        exact_funnel_patch_gemv(&fx.v32k_funnel, &out_gt_gemv, &fx.v32k_x0_f32);
+        exact_funnel_patch_gemv(&fx.vocab32k_funnel, &out_gt_gemv, &fx.vocab32k_x0_f32);
     let (gt_patched_gemm, v32k_pb_gemm) = exact_funnel_patch_gemm(
-        &fx.v32k_funnel,
+        &fx.vocab32k_funnel,
         &out_gt_gemm,
-        &fx.v32k_x_col,
-        fx.gn,
-        fx.g_act_exp,
+        &fx.vocab32k_x_col,
+        fx.gemm_n,
+        fx.gemm_act_exp,
     );
-    let v32k_gemv_div = usize::from(argmax_vec_f32(&gt_patched_gemv) != fx.v32k_true_argmax[0]);
-    let v32k_gemm_div = (0..fx.gn)
-        .filter(|&c| argmax_col_f32_slice(&gt_patched_gemm, fx.gm, fx.gn, c) != fx.v32k_true_argmax[c])
+    let v32k_gemv_div = usize::from(argmax_vec_f32(&gt_patched_gemv) != fx.vocab32k_true_argmax[0]);
+    let v32k_gemm_div = (0..fx.gemm_n)
+        .filter(|&c| argmax_col_f32_slice(&gt_patched_gemm, fx.gemm_m, fx.gemm_n, c) != fx.vocab32k_true_argmax[c])
         .count();
 
     // FP32 [4096, 2048] ExactFunnel
-    let ((out_f32_gemv, t_f32_gemv), (out_f32_gemm, t_f32_gemm)) = drv.bench_tcas_plane_a_pair(
+    let ((out_f32_gemv, t_f32_gemv), (out_f32_gemm, t_f32_gemm)) = drv.bench_funnel_plane_a_pair(
         &mut ws,
         &fx.fp32_funnel,
         &fx.fp32_x0_f32,
@@ -419,7 +419,7 @@ pub fn run_single_backend_verification<B: GpuVerifyBackend>(
         .count();
 
     // FP64 [2048, 2048] ExactFunnel
-    let ((out_f64_gemv, t_f64_gemv), (out_f64_gemm, t_f64_gemm)) = drv.bench_tcas_plane_a_pair(
+    let ((out_f64_gemv, t_f64_gemv), (out_f64_gemm, t_f64_gemm)) = drv.bench_funnel_plane_a_pair(
         &mut ws,
         &fx.fp64_funnel,
         &fx.fp64_x0_f32,
@@ -479,7 +479,7 @@ pub fn run_single_backend_verification<B: GpuVerifyBackend>(
     let p_nv_gemv = compare_f32_slices_ulp(&out_nv_gemv, &fx.nv_gemv_cpu);
     let p_nv_gemm = compare_f32_slices_ulp(&out_nv_gemm, &fx.nv_gemm_cpu);
 
-    let (out_full_gemm, t_full_gemm, full_vram_bytes) = drv.bench_tcas_full_bf16(
+    let (out_full_gemm, t_full_gemm, full_vram_bytes) = drv.bench_full_bf16(
         &mut ws,
         &fx.tcas_full_bf16,
         &fx.nv_x_col,
@@ -494,10 +494,10 @@ pub fn run_single_backend_verification<B: GpuVerifyBackend>(
     let p_full_nat = compare_f32_slices_ulp(&out_full_gemm, &fx.nat_2048_gemm_cpu);
     let p_full_fp64 = compare_f32_slices_ulp(&out_full_gemm, &fx.full_2048_fp64);
 
-    let v32k_nat_bytes = fx.gm * fx.gk * 2;
-    let v32k_pa_bytes = fx.v32k_funnel.vram_plane_a_bytes();
+    let v32k_nat_bytes = fx.gemm_m * fx.gemm_k * 2;
+    let v32k_pa_bytes = fx.vocab32k_funnel.vram_plane_a_bytes();
     let v32k_red_pct = (1.0 - (v32k_pa_bytes as f64) / (v32k_nat_bytes as f64)) * 100.0;
-    let v32k_pb_rate = (v32k_pb_gemm as f64) / ((fx.gm * fx.gn) as f64);
+    let v32k_pb_rate = (v32k_pb_gemm as f64) / ((fx.gemm_m * fx.gemm_n) as f64);
 
     let fp32_nat_bytes = fx.f32_m * fx.f32_k * 4;
     let fp32_pa_bytes = fx.fp32_funnel.vram_plane_a_bytes();
@@ -589,33 +589,33 @@ pub fn run_single_backend_verification<B: GpuVerifyBackend>(
         speedup_tcas_full_vs_native_bf16_gemm: sp_full_gemm,
         greedy_token_divergence: GreedyTokenDivergenceReport {
             divergences: total_div,
-            total_tokens: fx.gn,
-            rate: (total_div as f64) / ((fx.gn * 3) as f64),
-            bf16_vocab32k_32768x3840: format!("{}/{}", v32k_gemm_div, fx.gn),
+            total_tokens: fx.gemm_n,
+            rate: (total_div as f64) / ((fx.gemm_n * 3) as f64),
+            bf16_vocab32k_32768x3840: format!("{}/{}", v32k_gemm_div, fx.gemm_n),
             fp32: format!("{}/{}", f32_gemm_div, fx.f32_n),
             fp64: format!("{}/{}", f64_gemm_div, fx.f64_n),
         },
         native_bf16_vocab32k_gemv: KernelBenchReport {
-            shape: format!("{}x{}", fx.gm, fx.gk),
+            shape: format!("{}x{}", fx.gemm_m, fx.gemm_k),
             vs_cpu: p_gn_gemv,
             kernel_ms: t_gn_gemv.kernel_ms,
             h2d_ms: t_gn_gemv.h2d_ms,
             d2h_ms: t_gn_gemv.d2h_ms,
             effective_gbps: effective_gbps(v32k_nat_bytes, t_gn_gemv.kernel_ms),
-            tflops: gemm_tflops(fx.gm, 1, fx.gk, t_gn_gemv.kernel_ms),
+            tflops: gemm_tflops(fx.gemm_m, 1, fx.gemm_k, t_gn_gemv.kernel_ms),
             vram_bytes: v32k_nat_bytes,
             native_vram_bytes: v32k_nat_bytes,
             vram_reduction_pct: 0.0,
             speedup_vs_native_bf16: 1.0,
         },
         native_bf16_vocab32k_gemm: KernelBenchReport {
-            shape: format!("{}x{}x{}", fx.gm, fx.gn, fx.gk),
+            shape: format!("{}x{}x{}", fx.gemm_m, fx.gemm_n, fx.gemm_k),
             vs_cpu: p_gn_gemm,
             kernel_ms: t_gn_gemm.kernel_ms,
             h2d_ms: t_gn_gemm.h2d_ms,
             d2h_ms: t_gn_gemm.d2h_ms,
             effective_gbps: effective_gbps(v32k_nat_bytes, t_gn_gemm.kernel_ms),
-            tflops: gemm_tflops(fx.gm, fx.gn, fx.gk, t_gn_gemm.kernel_ms),
+            tflops: gemm_tflops(fx.gemm_m, fx.gemm_n, fx.gemm_k, t_gn_gemm.kernel_ms),
             vram_bytes: v32k_nat_bytes,
             native_vram_bytes: v32k_nat_bytes,
             vram_reduction_pct: 0.0,
@@ -674,9 +674,9 @@ pub fn run_single_backend_verification<B: GpuVerifyBackend>(
             speedup_vs_native_bf16: sp_nv_gemm,
         },
         tcas_exact_funnel_bf16_vocab32k: ExactFunnelVerifyReport {
-            shape: format!("{}x{}", fx.gm, fx.gk),
+            shape: format!("{}x{}", fx.gemm_m, fx.gemm_k),
             dtype: "BF16".to_string(),
-            num_tokens: fx.gn,
+            num_tokens: fx.gemm_n,
             gemv_plane_a_vs_cpu: p_gt_gemv,
             gemv_greedy_divergences: v32k_gemv_div,
             gemm_greedy_divergences: v32k_gemm_div,
@@ -685,7 +685,7 @@ pub fn run_single_backend_verification<B: GpuVerifyBackend>(
             gemm_plane_b_survivor_rate: v32k_pb_rate,
             vram_plane_a_bytes: v32k_pa_bytes,
             native_vram_bytes: v32k_nat_bytes,
-            vram_bits_per_weight: (v32k_pa_bytes as f64 * 8.0) / ((fx.gm * fx.gk) as f64),
+            vram_bits_per_weight: (v32k_pa_bytes as f64 * 8.0) / ((fx.gemm_m * fx.gemm_k) as f64),
             native_bits_per_weight: 16.0,
             vram_reduction_pct: v32k_red_pct,
             gemv_kernel_ms: t_gt_gemv.kernel_ms,
@@ -736,7 +736,7 @@ pub fn run_single_backend_verification<B: GpuVerifyBackend>(
             gemm_speedup_vs_native_bf16: None,
             passed: fp64_ok,
         },
-        tcas_full_cascade_bf16_2048x2048: TcasFullBf16VerifyReport {
+        tcas_full_cascade_bf16_2048x2048: FullBf16VerifyReport {
             shape: format!("{}x{}x{}", fx.m2k, fx.n2k, fx.k2k),
             vs_cpu: p_full_cpu,
             vs_native_bf16_cpu: p_full_nat,
@@ -803,7 +803,7 @@ pub fn run_vulkan_cold_l3_29_shape_gate(
     };
     use crate::backends::vulkan::VulkanBackend;
     use crate::codec::gpu_execution_metadata::encode_runtime_int_post_scale_sig32;
-    use crate::codec::{encode_tcas_v3, TcasV3EncodeSpec};
+    use crate::codec::{encode_bitlock_v3, BitLockV3EncodeSpec};
     use crate::common::disable_flags::DisabledDtypesMask;
     use crate::common::dtypes::{
         DtypeCode, LSI4_DTYPE_BF16, LSI4_DTYPE_F16, LSI4_DTYPE_F32, LSI4_DTYPE_F8_E4M3,
@@ -813,11 +813,11 @@ pub fn run_vulkan_cold_l3_29_shape_gate(
         parse_swizzled_tile_plane_header, parse_v3_payload_directory_slice, v3_plane_slice,
         AccuracyMode, TensorRole, MC_BUCKET_STRIDE_WORDS, MC_BUCKET_WORD_AUX_OFFSET,
         MC_BUCKET_WORD_ELEM_H64_CFG, MC_BUCKET_WORD_PLANE_OFFSET, MC_BUCKET_WORD_SCALE_OFFSET,
-        MC_BUCKET_WORD_SUBFMT_CFG, MC_BUCKET_WORD_TILE_COUNT, MC_BUCKET_WORD_VA_OFFSET,
-        MC_PLAN_HEADER_WORDS, MC_WORD_COMP_CFG0, MC_WORD_GROUP_SIZE_PACKED, MC_WORD_NATIVE_DTYPE,
+        MC_BUCKET_WORD_SUBFMT_CFG, MC_BUCKET_WORD_TILE_COUNT, MC_BUCKET_WORD_WEIGHT_SLICE_OFFSET,
+        MC_PLAN_HEADER_WORDS, MC_WORD_COMPANION_DTYPE_CFG, MC_WORD_GROUP_SIZE_PACKED, MC_WORD_NATIVE_DTYPE,
         MC_WORD_NUM_BUCKETS, MC_WORD_PLANES_BYTE_LEN, MC_WORD_SCALE_COLS, MC_WORD_STATIC_FLAGS,
         PLANE_FLAG_CSR_PATCH, PLANE_FLAG_H64, PLANE_FLAG_PLANE_B, PLANE_FLAG_SIDEBAND,
-        PLANE_FLAG_SWIZZLED_EV_OD, PLANE_ID_GPU_EXEC_META, PLANE_TIER_BIAS,
+        PLANE_FLAG_SWIZZLED_EVEN_ODD, PLANE_ID_GPU_EXEC_META, PLANE_TIER_BIAS,
         PLANE_TIER_ROW_ENVELOPE, PLANE_TIER_W_SUM,
     };
     use crate::common::prng::splitmix64_next;
@@ -1073,7 +1073,7 @@ pub fn run_vulkan_cold_l3_29_shape_gate(
         };
 
         let native_bytes = raw_bytes.len();
-        let spec = TcasV3EncodeSpec {
+        let spec = BitLockV3EncodeSpec {
             native_dtype: dtype_code,
             role: TensorRole::LinearWeight2D,
             accuracy_mode: if matches!(case.kind, ShapeKind::Bf16Sub22 | ShapeKind::Bf16Sub21) {
@@ -1088,7 +1088,7 @@ pub fn run_vulkan_cold_l3_29_shape_gate(
             bitwise_strict: matches!(case.kind, ShapeKind::Fp32Sub24),
             ..Default::default()
         };
-        let encoded = encode_tcas_v3(&spec, &raw_bytes)?;
+        let encoded = encode_bitlock_v3(&spec, &raw_bytes)?;
         let stored_bytes = encoded.payload.len();
         let is_fp32 = matches!(case.kind, ShapeKind::Fp32Sub24);
         let bytes_saving_pct = if native_bytes > 0 {
@@ -1115,16 +1115,16 @@ pub fn run_vulkan_cold_l3_29_shape_gate(
             {
                 continue;
             }
-            if (e.plane_flags & PLANE_FLAG_SWIZZLED_EV_OD) != 0 {
+            if (e.plane_flags & PLANE_FLAG_SWIZZLED_EVEN_ODD) != 0 {
                 let pslice = v3_plane_slice(&encoded.payload, e)?;
                 let shdr = parse_swizzled_tile_plane_header(pslice)?;
                 let cfg4 = (shdr.subfmt as u32)
                     | ((shdr.scale_fmt as u32) << 8)
-                    | ((shdr.va_slices as u32) << 16)
+                    | ((shdr.weight_slice_count as u32) << 16)
                     | ((shdr.aux_stride_64 as u32) << 24);
                 let mut bkt = [0u32; MC_BUCKET_STRIDE_WORDS];
                 bkt[MC_BUCKET_WORD_PLANE_OFFSET] = e.offset_u32;
-                bkt[MC_BUCKET_WORD_VA_OFFSET] = shdr.va_offset;
+                bkt[MC_BUCKET_WORD_WEIGHT_SLICE_OFFSET] = shdr.weight_slice_offset;
                 bkt[MC_BUCKET_WORD_SCALE_OFFSET] = shdr.scale_offset;
                 bkt[MC_BUCKET_WORD_AUX_OFFSET] = shdr.aux_offset;
                 bkt[MC_BUCKET_WORD_SUBFMT_CFG] = cfg4;
@@ -1165,7 +1165,7 @@ pub fn run_vulkan_cold_l3_29_shape_gate(
         };
         let mut mc_words = vec![0u32; MC_PLAN_HEADER_WORDS + buckets_words.len()];
         mc_words[MC_WORD_PLANES_BYTE_LEN] = encoded.payload.len() as u32;
-        mc_words[MC_WORD_COMP_CFG0] = 0;
+        mc_words[MC_WORD_COMPANION_DTYPE_CFG] = 0;
         mc_words[MC_WORD_GROUP_SIZE_PACKED] = 0;
         mc_words[MC_WORD_SCALE_COLS] = 0;
         mc_words[MC_WORD_STATIC_FLAGS] = 0;
@@ -1397,7 +1397,7 @@ pub fn run_vulkan_cold_l3_29_shape_gate(
         let mut nat_samples_us = Vec::with_capacity(paired_windows);
 
         // Per-shape untimed warmup (re-stabilizes GPU GFXCLK/UCLK symmetrically after CPU
-        // encode_tcas_v3 idle gap, warming shader pipelines and TLB before timed windows).
+        // encode_bitlock_v3 idle gap, warming shader pipelines and TLB before timed windows).
         graph.begin(true)?;
         record_bitlock(&mut graph, 0)?;
         graph.cmd_barrier_compute_rw();
@@ -1590,7 +1590,7 @@ pub fn run_vulkan_cold_l3_lm_head_gate(
     };
     use crate::backends::vulkan::VulkanBackend;
     use crate::codec::gpu_execution_metadata::encode_runtime_int_post_scale_sig32;
-    use crate::codec::{encode_tcas_v3, AccuracyMode, TcasV3EncodeSpec};
+    use crate::codec::{encode_bitlock_v3, AccuracyMode, BitLockV3EncodeSpec};
     use crate::common::disable_flags::DisabledDtypesMask;
     use crate::common::dtypes::{
         DtypeCode, LSI4_DTYPE_BF16, LSI4_DTYPE_F16, LSI4_DTYPE_F32, LSI4_DTYPE_F8_E4M3,
@@ -1600,9 +1600,9 @@ pub fn run_vulkan_cold_l3_lm_head_gate(
         parse_swizzled_tile_plane_header, parse_v3_payload_directory_slice, v3_plane_slice,
         TensorRole, ENC_SPLIT3_BF16, MC_BUCKET_STRIDE_WORDS, MC_BUCKET_WORD_AUX_OFFSET,
         MC_BUCKET_WORD_ELEM_H64_CFG, MC_BUCKET_WORD_PLANE_OFFSET, MC_BUCKET_WORD_SCALE_OFFSET,
-        MC_BUCKET_WORD_SUBFMT_CFG, MC_BUCKET_WORD_TILE_COUNT, MC_BUCKET_WORD_VA_OFFSET,
+        MC_BUCKET_WORD_SUBFMT_CFG, MC_BUCKET_WORD_TILE_COUNT, MC_BUCKET_WORD_WEIGHT_SLICE_OFFSET,
         MC_PLAN_HEADER_WORDS, MC_WORD_NATIVE_DTYPE, MC_WORD_NUM_BUCKETS, MC_WORD_PLANES_BYTE_LEN,
-        PLANE_FLAG_PLANE_B, PLANE_FLAG_SIDEBAND, PLANE_FLAG_SWIZZLED_EV_OD, PLANE_ID_GPU_EXEC_META,
+        PLANE_FLAG_PLANE_B, PLANE_FLAG_SIDEBAND, PLANE_FLAG_SWIZZLED_EVEN_ODD, PLANE_ID_GPU_EXEC_META,
         PLANE_TIER_ROW_ENVELOPE,
     };
     use crate::common::splitmix64_next;
@@ -1828,7 +1828,7 @@ pub fn run_vulkan_cold_l3_lm_head_gate(
             case.kind,
             LmHeadKind::FunnelBf16 | LmHeadKind::FunnelFp16 | LmHeadKind::FunnelFp32
         );
-        let spec = TcasV3EncodeSpec {
+        let spec = BitLockV3EncodeSpec {
             native_dtype: dtype_code,
             role: if is_funnel_case {
                 TensorRole::EmbedOrTiedLmHead
@@ -1843,7 +1843,7 @@ pub fn run_vulkan_cold_l3_lm_head_gate(
             enable_exact_funnel: is_funnel_case,
             ..Default::default()
         };
-        let encoded = encode_tcas_v3(&spec, &raw_bytes)?;
+        let encoded = encode_bitlock_v3(&spec, &raw_bytes)?;
         let native_bytes = raw_bytes.len();
         let stored_bytes = encoded.payload.len();
         let bytes_saving_pct =
@@ -1911,7 +1911,7 @@ pub fn run_vulkan_cold_l3_lm_head_gate(
                 .find(|e| {
                     (e.plane_flags & PLANE_FLAG_SIDEBAND) == 0
                         && (e.plane_flags & PLANE_FLAG_PLANE_B) == 0
-                        && (e.plane_flags & PLANE_FLAG_SWIZZLED_EV_OD) != 0
+                        && (e.plane_flags & PLANE_FLAG_SWIZZLED_EVEN_ODD) != 0
                 })
                 .ok_or_else(|| format!("{}: missing Plane-A", case.name))?;
             let pb_ent = entries
@@ -1927,12 +1927,12 @@ pub fn run_vulkan_cold_l3_lm_head_gate(
             mc_words[MC_WORD_NUM_BUCKETS] = 1;
             mc_words[MC_WORD_NATIVE_DTYPE] = native_dt_u8 as u32;
             mc_words[MC_PLAN_HEADER_WORDS + MC_BUCKET_WORD_PLANE_OFFSET] = pa_ent.offset_u32;
-            mc_words[MC_PLAN_HEADER_WORDS + MC_BUCKET_WORD_VA_OFFSET] = shdr.va_offset;
+            mc_words[MC_PLAN_HEADER_WORDS + MC_BUCKET_WORD_WEIGHT_SLICE_OFFSET] = shdr.weight_slice_offset;
             mc_words[MC_PLAN_HEADER_WORDS + MC_BUCKET_WORD_SCALE_OFFSET] = shdr.scale_offset;
             mc_words[MC_PLAN_HEADER_WORDS + MC_BUCKET_WORD_AUX_OFFSET] = shdr.aux_offset;
             mc_words[MC_PLAN_HEADER_WORDS + MC_BUCKET_WORD_SUBFMT_CFG] = (shdr.subfmt as u32)
                 | ((shdr.scale_fmt as u32) << 8)
-                | ((shdr.va_slices as u32) << 16)
+                | ((shdr.weight_slice_count as u32) << 16)
                 | ((shdr.aux_stride_64 as u32) << 24);
             mc_words[MC_PLAN_HEADER_WORDS + MC_BUCKET_WORD_ELEM_H64_CFG] = pa_ent.elem_dtype as u32;
             mc_words[MC_PLAN_HEADER_WORDS + MC_BUCKET_WORD_TILE_COUNT] = shdr.tile_count;
@@ -1981,7 +1981,7 @@ pub fn run_vulkan_cold_l3_lm_head_gate(
             let use_fp32_u128 = matches!(case.kind, LmHeadKind::FunnelFp32);
 
             // Per-shape untimed symmetric warmup (re-stabilizes GPU GFXCLK/UCLK after CPU
-            // encode_tcas_v3 idle gap before timed Cold-L3 windows).
+            // encode_bitlock_v3 idle gap before timed Cold-L3 windows).
             g_pair.begin(true)?;
             vk.record_exact_funnel_pipeline(
                 &mut g_pair,
@@ -2211,7 +2211,7 @@ pub fn run_vulkan_cold_l3_lm_head_gate(
                 .filter(|e| {
                     (e.plane_flags & PLANE_FLAG_SIDEBAND) == 0
                         && (e.plane_flags & PLANE_FLAG_PLANE_B) == 0
-                        && (e.plane_flags & PLANE_FLAG_SWIZZLED_EV_OD) != 0
+                        && (e.plane_flags & PLANE_FLAG_SWIZZLED_EVEN_ODD) != 0
                 })
                 .collect();
             let mut mc_words =
@@ -2229,12 +2229,12 @@ pub fn run_vulkan_cold_l3_lm_head_gate(
                 }
                 let bb = MC_PLAN_HEADER_WORDS + bi * MC_BUCKET_STRIDE_WORDS;
                 mc_words[bb + MC_BUCKET_WORD_PLANE_OFFSET] = e.offset_u32;
-                mc_words[bb + MC_BUCKET_WORD_VA_OFFSET] = shdr.va_offset;
+                mc_words[bb + MC_BUCKET_WORD_WEIGHT_SLICE_OFFSET] = shdr.weight_slice_offset;
                 mc_words[bb + MC_BUCKET_WORD_SCALE_OFFSET] = shdr.scale_offset;
                 mc_words[bb + MC_BUCKET_WORD_AUX_OFFSET] = shdr.aux_offset;
                 mc_words[bb + MC_BUCKET_WORD_SUBFMT_CFG] = (shdr.subfmt as u32)
                     | ((shdr.scale_fmt as u32) << 8)
-                    | ((shdr.va_slices as u32) << 16)
+                    | ((shdr.weight_slice_count as u32) << 16)
                     | ((shdr.aux_stride_64 as u32) << 24);
                 mc_words[bb + MC_BUCKET_WORD_ELEM_H64_CFG] = e.elem_dtype as u32;
                 mc_words[bb + MC_BUCKET_WORD_TILE_COUNT] = shdr.tile_count;
@@ -2274,7 +2274,7 @@ pub fn run_vulkan_cold_l3_lm_head_gate(
             let td_bind = d_tdir.as_ref().map(VulkanBackend::buf_binding);
 
             // Per-shape untimed symmetric warmup (re-stabilizes GPU GFXCLK/UCLK after CPU
-            // encode_tcas_v3 idle gap before timed Cold-L3 windows).
+            // encode_bitlock_v3 idle gap before timed Cold-L3 windows).
             g_pair.begin(true)?;
             match native_dt_u8 {
                 LSI4_DTYPE_F8_E4M3 => vk.record_gemv_fp8_fast(
@@ -2684,22 +2684,22 @@ pub fn run_vulkan_cold_l3_moe_and_conv_gate(
         VulkanMoeProjDesc, VK_MOE_AUX_PASSTHROUGH, VK_MOE_PROJ_FLAG_ACTIVE,
         VK_MOE_PROJ_FLAG_HAS_UP_SWIGLU, VK_MOE_PROJ_FLAG_IS_PASSTHROUGH, VK_MOE_W_DTYPES_PK,
         VK_MOE_W_K_COLS, VK_MOE_W_MC_PLAN_LO, VK_MOE_W_M_TOTAL_ROWS, VK_MOE_W_PLANES_BYTES,
-        VK_MOE_W_PLANES_LO, VK_MOE_W_PROJ_FLAGS, VK_MOE_W_PS_EXP_FLAGS, VK_MOE_W_PS_SIG32,
-        VK_MOE_W_ROW_OFFSET, VK_MOE_W_S2_BITS,
+        VK_MOE_W_PLANES_LO, VK_MOE_W_PROJ_FLAGS, VK_MOE_W_POST_SCALE_EXP_FLAGS, VK_MOE_W_POST_SCALE_SIG32,
+        VK_MOE_W_ROW_OFFSET, VK_MOE_W_SCALE2_BITS,
     };
     use crate::codec::gpu_execution_metadata::encode_runtime_int_post_scale_sig32;
     use crate::codec::{
-        encode_tcas_v3, parse_swizzled_tile_plane_header, parse_v3_payload_directory_slice,
-        DisabledDtypesMask, TcasV3EncodeSpec, PLANE_FLAG_SWIZZLED_EV_OD,
+        encode_bitlock_v3, parse_swizzled_tile_plane_header, parse_v3_payload_directory_slice,
+        DisabledDtypesMask, BitLockV3EncodeSpec, PLANE_FLAG_SWIZZLED_EVEN_ODD,
     };
     use crate::common::dtypes::{DtypeCode, LSI4_DTYPE_BF16, LSI4_DTYPE_F16};
     use crate::common::gpu_abi_layout::{
         compute_recip_u32, AccuracyMode, Lsi4Conv3dParams, Lsi4ConvTransposeParams, TensorRole,
         LSI4_CONV_FLAG_NONE, MC_BUCKET_STRIDE_WORDS, MC_BUCKET_WORD_AUX_OFFSET,
         MC_BUCKET_WORD_ELEM_H64_CFG, MC_BUCKET_WORD_PLANE_OFFSET, MC_BUCKET_WORD_SCALE_OFFSET,
-        MC_BUCKET_WORD_SUBFMT_CFG, MC_BUCKET_WORD_TILE_COUNT, MC_BUCKET_WORD_VA_OFFSET,
+        MC_BUCKET_WORD_SUBFMT_CFG, MC_BUCKET_WORD_TILE_COUNT, MC_BUCKET_WORD_WEIGHT_SLICE_OFFSET,
         MC_PLAN_HEADER_WORDS, MC_WORD_NATIVE_DTYPE, MC_WORD_NUM_BUCKETS, MC_WORD_PLANES_BYTE_LEN,
-        TILE_SCALE_EXP8_16, TILE_SUBFMT_PRELIM1_BF16_11B, TILE_SUBFMT_PRELIM1_FP16_14B,
+        TILE_SCALE_EXP8_16, TILE_SUBFMT_BF16_8OCT_11BIT, TILE_SUBFMT_FP16_8OCT_14BIT,
     };
     use crate::common::prng::splitmix64_next;
 
@@ -2788,7 +2788,7 @@ pub fn run_vulkan_cold_l3_moe_and_conv_gate(
         } else {
             LSI4_DTYPE_BF16
         };
-        let spec = TcasV3EncodeSpec {
+        let spec = BitLockV3EncodeSpec {
             native_dtype: dc,
             role,
             accuracy_mode: AccuracyMode::from_u8(1).unwrap(),
@@ -2796,14 +2796,14 @@ pub fn run_vulkan_cold_l3_moe_and_conv_gate(
             k_cols: cols as u32,
             num_experts: 1,
             // Legacy `Bf16Fast` (`record_moe_4launch_pipeline` / `record_gemm_bf16_fast`) consumes
-            // `TILE_SUBFMT_PRELIM1_BF16_11B` (`subfmt 22`) rather than `subfmt 32`.
+            // `TILE_SUBFMT_BF16_8OCT_11BIT` (`subfmt 22`) rather than `subfmt 32`.
             disabled_dtypes: DisabledDtypesMask::default(),
             ..Default::default()
         };
         let enc = if is_fp16 {
-            encode_tcas_v3(&spec, raw)?
+            encode_bitlock_v3(&spec, raw)?
         } else {
-            crate::codec::swizzled_matrix_tiles::encode_v3_swizzled_wave32_grid_no_d2p(
+            crate::codec::swizzled_matrix_tiles::encode_v3_swizzled_wave32_grid_no_two_plane(
                 &spec,
                 AccuracyMode::from_u8(1).unwrap(),
                 raw,
@@ -2816,17 +2816,17 @@ pub fn run_vulkan_cold_l3_moe_and_conv_gate(
         let mut bkts = Vec::new();
         let mut n_bkt = 0u32;
         for &e in entries {
-            if (e.plane_flags & PLANE_FLAG_SWIZZLED_EV_OD) != 0 {
+            if (e.plane_flags & PLANE_FLAG_SWIZZLED_EVEN_ODD) != 0 {
                 let off = e.offset_u32 as usize;
                 let sh = parse_swizzled_tile_plane_header(&enc.payload[off..off + 32])?;
                 let mut b = [0u32; MC_BUCKET_STRIDE_WORDS];
                 b[MC_BUCKET_WORD_PLANE_OFFSET] = e.offset_u32;
-                b[MC_BUCKET_WORD_VA_OFFSET] = sh.va_offset;
+                b[MC_BUCKET_WORD_WEIGHT_SLICE_OFFSET] = sh.weight_slice_offset;
                 b[MC_BUCKET_WORD_SCALE_OFFSET] = sh.scale_offset;
                 b[MC_BUCKET_WORD_AUX_OFFSET] = sh.aux_offset;
                 b[MC_BUCKET_WORD_SUBFMT_CFG] = (sh.subfmt as u32)
                     | ((sh.scale_fmt as u32) << 8)
-                    | ((sh.va_slices as u32) << 16)
+                    | ((sh.weight_slice_count as u32) << 16)
                     | ((sh.aux_stride_64 as u32) << 24);
                 b[MC_BUCKET_WORD_ELEM_H64_CFG] = e.elem_dtype as u32;
                 b[MC_BUCKET_WORD_TILE_COUNT] = sh.tile_count;
@@ -2936,9 +2936,9 @@ pub fn run_vulkan_cold_l3_moe_and_conv_gate(
                     p.words[VK_MOE_W_ROW_OFFSET] = row_off as u32;
                     p.words[VK_MOE_W_M_TOTAL_ROWS] = (num_e * 2 * inter) as u32;
                     p.words[VK_MOE_W_K_COLS] = hidden as u32;
-                    p.words[VK_MOE_W_PS_SIG32] = ps_s;
-                    p.words[VK_MOE_W_PS_EXP_FLAGS] = ps_e;
-                    p.words[VK_MOE_W_S2_BITS] = 0x3F80_0000u32;
+                    p.words[VK_MOE_W_POST_SCALE_SIG32] = ps_s;
+                    p.words[VK_MOE_W_POST_SCALE_EXP_FLAGS] = ps_e;
+                    p.words[VK_MOE_W_SCALE2_BITS] = 0x3F80_0000u32;
                     p.words[VK_MOE_W_DTYPES_PK] = dtypes_pk;
                     p.words[VK_MOE_W_PLANES_BYTES] = gu_buf.byte_len() as u32;
                     p.words[VK_MOE_W_PROJ_FLAGS] = p_fl_gu;
@@ -2952,9 +2952,9 @@ pub fn run_vulkan_cold_l3_moe_and_conv_gate(
                 pd.words[VK_MOE_W_ROW_OFFSET] = (eid * hidden) as u32;
                 pd.words[VK_MOE_W_M_TOTAL_ROWS] = (num_e * hidden) as u32;
                 pd.words[VK_MOE_W_K_COLS] = inter as u32;
-                pd.words[VK_MOE_W_PS_SIG32] = ps_s;
-                pd.words[VK_MOE_W_PS_EXP_FLAGS] = ps_e;
-                pd.words[VK_MOE_W_S2_BITS] = 0x3F80_0000u32;
+                pd.words[VK_MOE_W_POST_SCALE_SIG32] = ps_s;
+                pd.words[VK_MOE_W_POST_SCALE_EXP_FLAGS] = ps_e;
+                pd.words[VK_MOE_W_SCALE2_BITS] = 0x3F80_0000u32;
                 pd.words[VK_MOE_W_DTYPES_PK] = dtypes_pk;
                 pd.words[VK_MOE_W_PLANES_BYTES] = dn_buf.byte_len() as u32;
                 pd.words[VK_MOE_W_PROJ_FLAGS] = p_fl_dn;
@@ -3010,9 +3010,9 @@ pub fn run_vulkan_cold_l3_moe_and_conv_gate(
                     let scf = ((cfg4 >> 8) & 0xFF) as u8;
                     scf == TILE_SCALE_EXP8_16
                         && sf == if fp16 {
-                            TILE_SUBFMT_PRELIM1_FP16_14B
+                            TILE_SUBFMT_FP16_8OCT_14BIT
                         } else {
-                            TILE_SUBFMT_PRELIM1_BF16_11B
+                            TILE_SUBFMT_BF16_8OCT_11BIT
                         }
                 }
         };
@@ -3209,9 +3209,9 @@ pub fn run_vulkan_cold_l3_moe_and_conv_gate(
 
         let conv_p = Lsi4Conv3dParams {
             batch_size: 1,
-            g: 1,
-            c_in_g: c_in as u32,
-            m_g: c_out as u32,
+            groups: 1,
+            in_channels_per_group: c_in as u32,
+            out_channels_per_group: c_out as u32,
             d_in: 1,
             h_in,
             w_in,
@@ -3231,7 +3231,7 @@ pub fn run_vulkan_cold_l3_moe_and_conv_gate(
             h_out,
             w_out,
             out_hw: s_out,
-            s_out,
+            spatial_out_elems: s_out,
             k_hw: 9,
             k_dhw: 9,
             k_patch: k_patch as u32,
@@ -3246,10 +3246,10 @@ pub fn run_vulkan_cold_l3_moe_and_conv_gate(
             recip_k_dhw: compute_recip_u32(9),
         };
         let tr_p = Lsi4ConvTransposeParams {
-            b: 1,
-            g: 1,
-            s_out,
-            m_g: c_out as u32,
+            batch_size: 1,
+            groups: 1,
+            spatial_out_elems: s_out,
+            out_channels_per_group: c_out as u32,
         };
         let dtypes_pk = (LSI4_DTYPE_BF16 as u32)
             | ((LSI4_DTYPE_BF16 as u32) << 8)
@@ -3447,9 +3447,9 @@ pub fn run_vulkan_cold_l3_moe_and_conv_gate(
                 pd.words[VK_MOE_W_ROW_OFFSET] = (eid * m_g) as u32;
                 pd.words[VK_MOE_W_M_TOTAL_ROWS] = c_out as u32;
                 pd.words[VK_MOE_W_K_COLS] = k_patch as u32;
-                pd.words[VK_MOE_W_PS_SIG32] = ps_s;
-                pd.words[VK_MOE_W_PS_EXP_FLAGS] = ps_e;
-                pd.words[VK_MOE_W_S2_BITS] = 0x3F80_0000u32;
+                pd.words[VK_MOE_W_POST_SCALE_SIG32] = ps_s;
+                pd.words[VK_MOE_W_POST_SCALE_EXP_FLAGS] = ps_e;
+                pd.words[VK_MOE_W_SCALE2_BITS] = 0x3F80_0000u32;
                 pd.words[VK_MOE_W_DTYPES_PK] = dtypes_pk;
                 pd.words[VK_MOE_W_PLANES_BYTES] = w_buf.byte_len() as u32;
                 pd.words[VK_MOE_W_PROJ_FLAGS] = p_fl;
@@ -3497,9 +3497,9 @@ pub fn run_vulkan_cold_l3_moe_and_conv_gate(
 
         let conv_p = Lsi4Conv3dParams {
             batch_size: 1,
-            g: g as u32,
-            c_in_g: c_in_g as u32,
-            m_g: m_g as u32,
+            groups: g as u32,
+            in_channels_per_group: c_in_g as u32,
+            out_channels_per_group: m_g as u32,
             d_in: 1,
             h_in: 1,
             w_in,
@@ -3519,7 +3519,7 @@ pub fn run_vulkan_cold_l3_moe_and_conv_gate(
             h_out: 1,
             w_out,
             out_hw: w_out,
-            s_out: w_out,
+            spatial_out_elems: w_out,
             k_hw: 3,
             k_dhw: 3,
             k_patch: k_patch as u32,
@@ -3534,10 +3534,10 @@ pub fn run_vulkan_cold_l3_moe_and_conv_gate(
             recip_k_dhw: compute_recip_u32(3),
         };
         let tr_p = Lsi4ConvTransposeParams {
-            b: 1,
-            g: g as u32,
-            s_out: w_out,
-            m_g: m_g as u32,
+            batch_size: 1,
+            groups: g as u32,
+            spatial_out_elems: w_out,
+            out_channels_per_group: m_g as u32,
         };
 
         let mut g_bl = vk.create_reusable_graph()?;

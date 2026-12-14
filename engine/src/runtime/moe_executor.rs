@@ -26,7 +26,7 @@ use crate::backends::hip::driver_ffi::{HipApi, MOE_FAM_IDX_INT_N1_ALL};
 use crate::backends::hip::{
     HipBackend, HipBuffer, HipMoeStreamWorkspace, HIPBLAS_COMPUTE_32F, HIP_R_16BF, HIP_R_16F,
     HIP_R_32F, MC_CALL_FAM_DIRECT, MC_CALL_FAM_DIRECT_FP32, MC_CALL_FAM_DYADIC,
-    MC_CALL_FAM_DYADIC_FP32, MC_CALL_FAM_SPARSE, MC_CALL_FAM_SPI8, MC_CALL_FAM_SUB64_COMP,
+    MC_CALL_FAM_DYADIC_FP32, MC_CALL_FAM_SPARSE, MC_CALL_FAM_SPARSE_INT8, MC_CALL_FAM_SUB64_COMP,
     MC_CALL_FAM_SUB64_CSP, MC_CALL_SPLITK_U128, MOE_BUCKET_SKIP_NATIVE_HIPBLASLT,
     MOE_BUCKET_SLICE_INPUT_ACTS, MOE_DOWN_ACCUMULATE_PARTIAL, MOE_DOWN_ACT_INDEXED_BY_TOKEN,
     MOE_DOWN_PROJ_SEL_SHIFT, MOE_FAM_IDX_BF16_FAST, MOE_FAM_IDX_FP16_FAST,
@@ -40,11 +40,11 @@ use crate::backends::vulkan::{
     VK_MOE_AUX_PASSTHROUGH, VK_MOE_AUX_QZEROS, VK_MOE_AUX_SCALE, VK_MOE_AUX_STRICT,
     VK_MOE_AUX_TILE_DIR, VK_MOE_DTYPE_TORCH_N1, VK_MOE_DTYPE_TORCH_STAGE_RNE,
     VK_MOE_PROJ_FLAG_ACTIVE, VK_MOE_PROJ_FLAG_HAS_UP_SWIGLU, VK_MOE_PROJ_FLAG_IS_PASSTHROUGH,
-    VK_MOE_W_BIAS_LO, VK_MOE_W_CSR_CK_LO, VK_MOE_W_CSR_CV_LO, VK_MOE_W_CSR_RO_LO,
+    VK_MOE_W_BIAS_LO, VK_MOE_W_CSR_COL_IDX_LO, VK_MOE_W_CSR_VALS_LO, VK_MOE_W_CSR_ROW_OFF_LO,
     VK_MOE_W_DTYPES_PK, VK_MOE_W_GROUP_SIZE_PK, VK_MOE_W_G_IDX_LO, VK_MOE_W_K_COLS,
     VK_MOE_W_MC_PLAN_LO, VK_MOE_W_M_TOTAL_ROWS, VK_MOE_W_PLANES_BYTES, VK_MOE_W_PLANES_LO,
-    VK_MOE_W_PROJ_FLAGS, VK_MOE_W_PS_EXP_FLAGS, VK_MOE_W_PS_SIG32, VK_MOE_W_QZEROS_LO,
-    VK_MOE_W_ROW_OFFSET, VK_MOE_W_S2_BITS, VK_MOE_W_SCALE_CFG, VK_MOE_W_SCALE_COLS,
+    VK_MOE_W_PROJ_FLAGS, VK_MOE_W_POST_SCALE_EXP_FLAGS, VK_MOE_W_POST_SCALE_SIG32, VK_MOE_W_QZEROS_LO,
+    VK_MOE_W_ROW_OFFSET, VK_MOE_W_SCALE2_BITS, VK_MOE_W_SCALE_CFG, VK_MOE_W_SCALE_COLS,
     VK_MOE_W_SCALE_LO, VK_MOE_W_TILE_DIR_LO,
 };
 use crate::codec::descriptor_types::DtypeCode;
@@ -53,7 +53,7 @@ use crate::codec::gpu_execution_metadata::{
     encode_runtime_int_post_scale_sig32,
 };
 use crate::codec::swizzled_matrix_tiles::{
-    decode_swizzled_tile_plane_blocks, encode_matrix_bf16_d2p_pm4,
+    decode_swizzled_tile_plane_blocks, encode_matrix_bf16_two_plane_4bit,
 };
 use crate::common::binary_io::{read_f32_le, read_u32_le};
 use crate::common::dtypes::{
@@ -61,7 +61,7 @@ use crate::common::dtypes::{
     LSI4_DTYPE_F8_E4M3, LSI4_DTYPE_F8_E5M2, LSI4_DTYPE_I8, LSI4_DTYPE_NVFP4,
 };
 use crate::common::gpu_abi_layout::{
-    parse_swizzled_tile_plane_header, parse_v3_payload_directory_slice, D2P_PM4_TILE_BYTES,
+    parse_swizzled_tile_plane_header, parse_v3_payload_directory_slice, BF16_TWO_PLANE_4BIT_TILE_BYTES,
     Lsi4AuxTensors, Lsi4MoeExpertPtrs, Lsi4MoeProjDesc, Lsi4MoeTileWorkItem,
     SwizzledTilePlaneHeader, TensorRole, TensorRuntimeDesc, V3PayloadHeader, V3PlaneEntry,
     COMP_SCALE_BLOCK2D_INV, DESC_FLAG_IS_MULTI_CHUNK_PLANES, DESC_FLAG_IS_PASSTHROUGH,
@@ -73,16 +73,16 @@ use crate::common::gpu_abi_layout::{
     MC_BUCKET_STRIDE_WORDS, MC_BUCKET_WORD_SUBFMT_CFG, MC_PLAN_HEADER_WORDS, MC_WORD_NUM_BUCKETS,
     MOE_EXP_DOWN_BIAS_DTYPE_SHIFT, MOE_EXP_GATE_BIAS_DTYPE_SHIFT, MOE_EXP_UP_BIAS_DTYPE_SHIFT,
     MOE_SWIGLU_SAVE_INTER_F32, PLANE_FLAG_CSR_PATCH, PLANE_FLAG_H64, PLANE_FLAG_PLANE_B,
-    PLANE_FLAG_SIDEBAND, PLANE_FLAG_SWIZZLED_EV_OD, PLANE_TIER_BIAS, PLANE_TIER_ROW_ENVELOPE,
-    TILE_SCALE_EXP8_16, TILE_SUBFMT_PRELIM1_BF16_11B, TILE_SUBFMT_PRELIM1_FP16_14B,
+    PLANE_FLAG_SIDEBAND, PLANE_FLAG_SWIZZLED_EVEN_ODD, PLANE_TIER_BIAS, PLANE_TIER_ROW_ENVELOPE,
+    TILE_SCALE_EXP8_16, TILE_SUBFMT_BF16_8OCT_11BIT, TILE_SUBFMT_FP16_8OCT_14BIT,
     V3_TILE_PLANE_MAGIC,
 };
 use crate::runtime::linear_executor::{
     build_cpu_vnni_companion_spec, exec_v3_payload_direct_f64,
 };
 use crate::runtime::plan_binder::{
-    bind_d2p_sub32_buffers, encode_act_quant_transform_kind, fast_sample_hash64,
-    is_valid_d2p_sub32_header, ClearDmabufCacheOnDrop, D2pSub32Buffers, Lsi4Runtime,
+    bind_bf16_two_plane_buffers, encode_act_quant_transform_kind, fast_sample_hash64,
+    is_valid_bf16_two_plane_header, ClearDmabufCacheOnDrop, Bf16TwoPlaneBuffers, Lsi4Runtime,
     ACT_QUANT_BFP24_PROMOTE_BITS, ACT_QUANT_K16_ANCHOR_BIT, ACT_VIEW_IU8, ACT_VIEW_NONE,
     CDNA_ACT_TILE_STRIDE_WORDS, RDNA4_ACT_TILE_STRIDE_WORDS,
 };
@@ -425,11 +425,11 @@ impl VulkanMoeGroupedPlan {
     }
 }
 
-pub(super) enum D2pMoeProjWeight {
-    Sub32 {
+pub(super) enum Bf16TwoPlaneMoeProjWeight {
+    TwoPlane {
         _backing_buf: Option<Arc<VulkanDeviceBuffer>>,
         _backing_dma: Option<Arc<VulkanImportedDmabuf>>,
-        sub32: D2pSub32Buffers,
+        two_plane_bf16: Bf16TwoPlaneBuffers,
         bias_buf: Option<Arc<VulkanDeviceBuffer>>,
         bias_dtype: u8,
         m: u32,
@@ -449,11 +449,11 @@ pub(super) enum D2pMoeProjWeight {
     },
 }
 
-impl D2pMoeProjWeight {
+impl Bf16TwoPlaneMoeProjWeight {
     #[inline]
     fn dims_and_meta(&self) -> (u32, u32, f32, Option<(VkBuffer, u64, u64)>, u8) {
         match self {
-            Self::Sub32 {
+            Self::TwoPlane {
                 bias_buf,
                 bias_dtype,
                 m,
@@ -485,19 +485,19 @@ impl D2pMoeProjWeight {
     }
 
     #[inline]
-    fn is_sub32(&self) -> bool {
-        matches!(self, Self::Sub32 { .. })
+    fn is_two_plane(&self) -> bool {
+        matches!(self, Self::TwoPlane { .. })
     }
 
     #[inline]
-    fn resolve_sub32(
+    fn resolve_two_plane(
         &self,
     ) -> Option<((VkBuffer, u64, u64), (VkBuffer, u64, u64), (VkBuffer, u64, u64))> {
         match self {
-            Self::Sub32 {
+            Self::TwoPlane {
                 _backing_buf,
                 _backing_dma,
-                sub32,
+                two_plane_bf16,
                 ..
             } => {
                 let p_bind = if let Some(b) = _backing_buf.as_deref() {
@@ -507,7 +507,7 @@ impl D2pMoeProjWeight {
                 } else {
                     (0, 0, 0)
                 };
-                Some(sub32.resolve_bindings(p_bind))
+                Some(two_plane_bf16.resolve_bindings(p_bind))
             }
             Self::Bf16Passthrough { .. } => None,
         }
@@ -536,19 +536,19 @@ impl D2pMoeProjWeight {
                     lhs_offset_elems.saturating_add((delta / 2) as u32),
                 ))
             }
-            Self::Sub32 { .. } => None,
+            Self::TwoPlane { .. } => None,
         }
     }
 }
 
-pub(super) struct D2pMoeExpertEntry {
-    pub(super) gate: D2pMoeProjWeight,
-    pub(super) up: D2pMoeProjWeight,
-    pub(super) down: D2pMoeProjWeight,
+pub(super) struct Bf16TwoPlaneMoeExpertEntry {
+    pub(super) gate: Bf16TwoPlaneMoeProjWeight,
+    pub(super) up: Bf16TwoPlaneMoeProjWeight,
+    pub(super) down: Bf16TwoPlaneMoeProjWeight,
 }
 
 #[derive(Default)]
-pub(super) struct VulkanD2pMoeScratch {
+pub(super) struct VulkanBf16TwoPlaneMoeScratch {
     x_bf16_buf: Option<(usize, VulkanDeviceBuffer)>,
     gate_buf: Option<(usize, VulkanDeviceBuffer)>,
     up_buf: Option<(usize, VulkanDeviceBuffer)>,
@@ -577,29 +577,29 @@ pub(super) struct VulkanD2pMoeScratch {
     bucket_counters_buf: Option<VulkanDeviceBuffer>,
 }
 
-/// Packed single-slab `U-D2P-BF16(4)` expert table enabling 8-dispatch batched MoE execution
+/// Packed single-slab `BF16 two-plane (`subfmt 32`)` expert table enabling 8-dispatch batched MoE execution
 /// (`1` `gate+up` launch + `1` `down` launch covering all active `top_k` routes with `0` extra
 /// steady-state VRAM and `0` per-expert indirect command overhead).
-struct D2pMoeSlabPack {
+struct Bf16TwoPlaneMoeSlabPack {
     slab_buf: Arc<VulkanDeviceBuffer>,
     desc_buf: VulkanDeviceBuffer,
 }
 
-/// Clean-room `U-D2P-BF16(4)` (`subfmt 32` + `BF16` `Passthrough`) Vulkan `MoE` experts plan
-/// routing `100%` of `gate`/`up`/`down` through `record_linear_d2p_bf16` /
-/// `record_gemv_gemm_bf16_passthrough_d2p` (or single-launch slab-batched `gemv_d2p_bf16_fused_moe`)
-/// and weighted combine exclusively through `record_moe_topk_route_combine_d2p` (`0` legacy `moe_*`
+/// Clean-room `BF16 two-plane (`subfmt 32`)` (`subfmt 32` + `BF16` `Passthrough`) Vulkan `MoE` experts plan
+/// routing `100%` of `gate`/`up`/`down` through `record_linear_bf16_two_plane_bf16` /
+/// `record_gemv_gemm_bf16_passthrough_bf16_two_plane` (or single-launch slab-batched `gemv_bf16_two_plane_fused_moe`)
+/// and weighted combine exclusively through `record_moe_topk_route_combine_bf16_two_plane` (`0` legacy `moe_*`
 /// shaders, `0` D2H route readbacks).
-pub(super) struct VulkanD2pMoeExpertsPlan {
-    experts: Vec<D2pMoeExpertEntry>,
-    slab: Option<D2pMoeSlabPack>,
+pub(super) struct VulkanBf16TwoPlaneMoeExpertsPlan {
+    experts: Vec<Bf16TwoPlaneMoeExpertEntry>,
+    slab: Option<Bf16TwoPlaneMoeSlabPack>,
     num_experts: u32,
     inter_dim: u32,
     hidden_dim: u32,
-    scratch: Mutex<VulkanD2pMoeScratch>,
+    scratch: Mutex<VulkanBf16TwoPlaneMoeScratch>,
 }
 
-impl VulkanD2pMoeExpertsPlan {
+impl VulkanBf16TwoPlaneMoeExpertsPlan {
     fn ensure_buf(
         slot: &mut Option<(usize, VulkanDeviceBuffer)>,
         vk: &VulkanBackend,
@@ -617,7 +617,7 @@ impl VulkanD2pMoeExpertsPlan {
     fn record_proj(
         vk: &VulkanBackend,
         graph: &mut VulkanCommandGraph,
-        proj: &D2pMoeProjWeight,
+        proj: &Bf16TwoPlaneMoeProjWeight,
         b_x: (VkBuffer, u64, u64),
         b_y: (VkBuffer, u64, u64),
         n_tokens: u32,
@@ -625,7 +625,7 @@ impl VulkanD2pMoeExpertsPlan {
         post_scale_tmp: &mut Option<(usize, VulkanDeviceBuffer)>,
     ) -> Result<(), String> {
         let (m, k, post_scale, bias_opt, bias_dtype) = match proj {
-            D2pMoeProjWeight::Sub32 {
+            Bf16TwoPlaneMoeProjWeight::TwoPlane {
                 bias_buf,
                 bias_dtype,
                 m,
@@ -639,7 +639,7 @@ impl VulkanD2pMoeExpertsPlan {
                 bias_buf.as_deref().map(VulkanBackend::buf_binding),
                 *bias_dtype,
             ),
-            D2pMoeProjWeight::Bf16Passthrough {
+            Bf16TwoPlaneMoeProjWeight::Bf16Passthrough {
                 bias_buf,
                 bias_dtype,
                 m,
@@ -662,10 +662,10 @@ impl VulkanD2pMoeExpertsPlan {
                              stride: u32|
          -> Result<(), String> {
             match proj {
-                D2pMoeProjWeight::Sub32 {
+                Bf16TwoPlaneMoeProjWeight::TwoPlane {
                     _backing_buf,
                     _backing_dma,
-                    sub32,
+                    two_plane_bf16,
                     ..
                 } => {
                     let p_bind = if let Some(b) = _backing_buf.as_deref() {
@@ -675,8 +675,8 @@ impl VulkanD2pMoeExpertsPlan {
                     } else {
                         (0, 0, 0)
                     };
-                    let (b_tiles, b_row_offs, b_row_csr) = sub32.resolve_bindings(p_bind);
-                    vk.record_linear_d2p_bf16(
+                    let (b_tiles, b_row_offs, b_row_csr) = two_plane_bf16.resolve_bindings(p_bind);
+                    vk.record_linear_bf16_two_plane_bf16(
                         g,
                         b_tiles,
                         b_row_offs,
@@ -691,11 +691,11 @@ impl VulkanD2pMoeExpertsPlan {
                         stride,
                     )
                 }
-                D2pMoeProjWeight::Bf16Passthrough {
+                Bf16TwoPlaneMoeProjWeight::Bf16Passthrough {
                     raw_bind,
                     lhs_offset_elems,
                     ..
-                } => vk.record_gemv_gemm_bf16_passthrough_d2p(
+                } => vk.record_gemv_gemm_bf16_passthrough_bf16_two_plane(
                     g,
                     *raw_bind,
                     b_x,
@@ -718,7 +718,7 @@ impl VulkanD2pMoeExpertsPlan {
         }
 
         let tmp_bytes = ((n_tokens as usize) * (m as usize) * 2).max(16);
-        let b_tmp = Self::ensure_buf(post_scale_tmp, vk, "vk_d2p_moe_ps_tmp", tmp_bytes)?;
+        let b_tmp = Self::ensure_buf(post_scale_tmp, vk, "vk_bf16_two_plane_moe_ps_tmp", tmp_bytes)?;
         dispatch_bf16(graph, b_tmp, None, 0, m)?;
         graph.cmd_barrier_compute_rw();
 
@@ -819,7 +819,7 @@ impl VulkanD2pMoeExpertsPlan {
                 init_words[base + 2] = 1;
                 init_words[base + 3] = 0;
             }
-            let buf = vk.create_indirect_rw_init_u32("vk_d2p_moe_cold_ind", &init_words)?;
+            let buf = vk.create_indirect_rw_init_u32("vk_bf16_two_plane_moe_cold_ind", &init_words)?;
             *slot = Some((need_cnt, stride_bytes, buf));
         }
         Ok(VulkanBackend::buf_binding(&slot.as_ref().unwrap().2))
@@ -831,34 +831,34 @@ impl VulkanD2pMoeExpertsPlan {
         n_tokens: u32,
         inter_dim: u32,
         hidden_dim: u32,
-        use_fused_d2p: bool,
+        use_fused_bf16_two_plane: bool,
     ) -> Result<(VkBuffer, u64, u64), String> {
         if let Some((_, buf)) = cache.iter().find(|(n, _)| *n == n_tokens) {
             return Ok(VulkanBackend::buf_binding(buf));
         }
-        let (gu_s2_gx, gu_s2_gy) = if use_fused_d2p {
-            vk.d2p_fused_dispatch_grid(inter_dim, n_tokens)
+        let (gu_s2_gx, gu_s2_gy) = if use_fused_bf16_two_plane {
+            vk.bf16_two_plane_fused_dispatch_grid(inter_dim, n_tokens)
         } else {
-            vk.d2p_stage2_dispatch_grid(inter_dim, n_tokens)
+            vk.bf16_two_plane_stage2_dispatch_grid(inter_dim, n_tokens)
         };
-        let (gu_epi_gx, gu_epi_gy) = if use_fused_d2p {
-            // Slot 1 reused for Passthrough gate/up when Sub32 runs fused Stage-2+3.
-            vk.d2p_stage2_dispatch_grid(inter_dim, n_tokens)
+        let (gu_epi_gx, gu_epi_gy) = if use_fused_bf16_two_plane {
+            // Slot 1 reused for Passthrough gate/up when TwoPlane runs fused Stage-2+3.
+            vk.bf16_two_plane_stage2_dispatch_grid(inter_dim, n_tokens)
         } else {
-            vk.d2p_epilogue_dispatch_grid(inter_dim, n_tokens)
+            vk.bf16_two_plane_epilogue_dispatch_grid(inter_dim, n_tokens)
         };
         let swiglu_gx = vk.backbone_elem_dispatch_gx(n_tokens * inter_dim);
-        let (dn_s1_gx, dn_s1_gy) = vk.d2p_act_slice_dispatch_grid(inter_dim, n_tokens);
-        let (dn_s2_gx, dn_s2_gy) = if use_fused_d2p {
-            vk.d2p_fused_dispatch_grid(hidden_dim, n_tokens)
+        let (dn_s1_gx, dn_s1_gy) = vk.bf16_two_plane_act_slice_dispatch_grid(inter_dim, n_tokens);
+        let (dn_s2_gx, dn_s2_gy) = if use_fused_bf16_two_plane {
+            vk.bf16_two_plane_fused_dispatch_grid(hidden_dim, n_tokens)
         } else {
-            vk.d2p_stage2_dispatch_grid(hidden_dim, n_tokens)
+            vk.bf16_two_plane_stage2_dispatch_grid(hidden_dim, n_tokens)
         };
-        let (dn_epi_gx, dn_epi_gy) = if use_fused_d2p {
-            // Slot 5 reused for Passthrough down when Sub32 runs fused Stage-2+3.
-            vk.d2p_stage2_dispatch_grid(hidden_dim, n_tokens)
+        let (dn_epi_gx, dn_epi_gy) = if use_fused_bf16_two_plane {
+            // Slot 5 reused for Passthrough down when TwoPlane runs fused Stage-2+3.
+            vk.bf16_two_plane_stage2_dispatch_grid(hidden_dim, n_tokens)
         } else {
-            vk.d2p_epilogue_dispatch_grid(hidden_dim, n_tokens)
+            vk.bf16_two_plane_epilogue_dispatch_grid(hidden_dim, n_tokens)
         };
         let gu_bias_gx = vk.backbone_elem_dispatch_gx(n_tokens * inter_dim);
         let dn_bias_gx = vk.backbone_elem_dispatch_gx(n_tokens * hidden_dim);
@@ -866,14 +866,14 @@ impl VulkanD2pMoeExpertsPlan {
             gu_s2_gx, gu_s2_gy, 1, 0, // slot 0: gate/up Stage-2 (or Fused Stage-2+3)
             gu_epi_gx, gu_epi_gy, 1, 0, // slot 1: gate/up Stage-3 Hot (or Passthrough when fused)
             swiglu_gx, 1, 1, 0, // slot 2: elem_swiglu_mul
-            dn_s1_gx, dn_s1_gy, 1, 0, // slot 3: down Stage-1 d2p_act_slice
+            dn_s1_gx, dn_s1_gy, 1, 0, // slot 3: down Stage-1 bf16_two_plane_act_slice
             dn_s2_gx, dn_s2_gy, 1, 0, // slot 4: down Stage-2 (or Fused Stage-2+3)
             dn_epi_gx, dn_epi_gy, 1, 0, // slot 5: down Stage-3 Hot (or Passthrough when fused)
             gu_bias_gx, 1, 1, 0, // slot 6: gate/up optional bias
             dn_bias_gx, 1, 1, 0, // slot 7: down optional bias
         ];
         let buf = vk.create_host_visible_ro_bytes_padded(
-            "vk_d2p_moe_ind_tmpl",
+            "vk_bf16_two_plane_moe_ind_tmpl",
             bytemuck::cast_slice(&words),
         )?;
         cache.push((n_tokens, buf));
@@ -882,16 +882,16 @@ impl VulkanD2pMoeExpertsPlan {
 
     pub(super) fn new_with_preinit(
         vk: &VulkanBackend,
-        mut experts: Vec<D2pMoeExpertEntry>,
+        mut experts: Vec<Bf16TwoPlaneMoeExpertEntry>,
         num_experts: u32,
         inter_dim: u32,
         hidden_dim: u32,
     ) -> Result<Self, String> {
-        let mut sc = VulkanD2pMoeScratch::default();
+        let mut sc = VulkanBf16TwoPlaneMoeScratch::default();
         let align_u64 = vk.caps().min_storage_buffer_offset_alignment.max(16);
         let align = align_u64 as usize;
 
-        // Pack all homogeneous bias-free Sub32 experts into ONE single VRAM slab (`0` extra
+        // Pack all homogeneous bias-free TwoPlane experts into ONE single VRAM slab (`0` extra
         // steady-state VRAM because per-expert buffers are immediately replaced with slab slices),
         // cutting OLMoE 64-expert MoE from 512 dispatches/layer down to 8 dispatches/layer!
         let can_pack_slab = !experts.is_empty()
@@ -900,9 +900,9 @@ impl VulkanD2pMoeExpertsPlan {
                 let (gm, gk, gps, gb, gdt) = e.gate.dims_and_meta();
                 let (um, uk, ups, ub, udt) = e.up.dims_and_meta();
                 let (dm, dk, dps, db, ddt) = e.down.dims_and_meta();
-                e.gate.is_sub32()
-                    && e.up.is_sub32()
-                    && e.down.is_sub32()
+                e.gate.is_two_plane()
+                    && e.up.is_two_plane()
+                    && e.down.is_two_plane()
                     && gm == inter_dim
                     && gk == hidden_dim
                     && gps == 1.0f32
@@ -917,10 +917,10 @@ impl VulkanD2pMoeExpertsPlan {
                     && (db.is_none() || ddt == 0)
             });
 
-        let mut slab_pack: Option<D2pMoeSlabPack> = None;
+        let mut slab_pack: Option<Bf16TwoPlaneMoeSlabPack> = None;
         if can_pack_slab {
             // Plan aligned byte offsets for all `3 * num_experts` projections inside one slab.
-            const MAX_D2P_SLAB_BYTES: u64 = 1536 * 1024 * 1024; // 1.5 GiB safe under 2 GiB/4 GiB SSBO cap
+            const MAX_BF16_TWO_PLANE_SLAB_BYTES: u64 = 1536 * 1024 * 1024; // 1.5 GiB safe under 2 GiB/4 GiB SSBO cap
             let mut cursor = 0u64;
             let mut layout: Vec<(u64, u64, u64, u64, u64, u64)> =
                 Vec::with_capacity(experts.len() * 3);
@@ -928,36 +928,43 @@ impl VulkanD2pMoeExpertsPlan {
                 Vec::with_capacity(experts.len() * 9);
             let mut fits = true;
 
-            let mut push_proj = |proj: &D2pMoeProjWeight| -> bool {
-                let Some((b_t, b_ro, b_rc)) = proj.resolve_sub32() else {
+            let mut push_proj = |proj: &Bf16TwoPlaneMoeProjWeight| -> bool {
+                let Some((b_tiles, row_offs_bind, row_csr_bind)) = proj.resolve_two_plane() else {
                     return false;
                 };
-                let (t_len, ro_len, rc_len) = match proj {
-                    D2pMoeProjWeight::Sub32 { sub32, .. } => (
-                        sub32.tiles_len.min(b_t.2),
-                        sub32.row_offs_len.min(b_ro.2),
-                        sub32.row_csr_len.min(b_rc.2),
+                let (tiles_len, row_offs_len, row_csr_len) = match proj {
+                    Bf16TwoPlaneMoeProjWeight::TwoPlane { two_plane_bf16, .. } => (
+                        two_plane_bf16.tiles_len.min(b_tiles.2),
+                        two_plane_bf16.row_offs_len.min(row_offs_bind.2),
+                        two_plane_bf16.row_csr_len.min(row_csr_bind.2),
                     ),
                     _ => return false,
                 };
-                let t_off = cursor.div_ceil(align_u64) * align_u64;
-                cursor = t_off.saturating_add(t_len.max(16));
-                let ro_off = cursor.div_ceil(align_u64) * align_u64;
-                cursor = ro_off.saturating_add(ro_len.max(16));
-                let rc_off = cursor.div_ceil(align_u64) * align_u64;
-                cursor = rc_off.saturating_add(rc_len.max(16));
-                if cursor > MAX_D2P_SLAB_BYTES {
+                let tiles_offset = cursor.div_ceil(align_u64) * align_u64;
+                cursor = tiles_offset.saturating_add(tiles_len.max(16));
+                let row_offs_offset = cursor.div_ceil(align_u64) * align_u64;
+                cursor = row_offs_offset.saturating_add(row_offs_len.max(16));
+                let row_csr_offset = cursor.div_ceil(align_u64) * align_u64;
+                cursor = row_csr_offset.saturating_add(row_csr_len.max(16));
+                if cursor > MAX_BF16_TWO_PLANE_SLAB_BYTES {
                     return false;
                 }
-                layout.push((t_off, t_len, ro_off, ro_len, rc_off, rc_len));
-                if t_len > 0 {
-                    copies.push((b_t.0, b_t.1, t_off, t_len));
+                layout.push((
+                    tiles_offset,
+                    tiles_len,
+                    row_offs_offset,
+                    row_offs_len,
+                    row_csr_offset,
+                    row_csr_len,
+                ));
+                if tiles_len > 0 {
+                    copies.push((b_tiles.0, b_tiles.1, tiles_offset, tiles_len));
                 }
-                if ro_len > 0 {
-                    copies.push((b_ro.0, b_ro.1, ro_off, ro_len));
+                if row_offs_len > 0 {
+                    copies.push((row_offs_bind.0, row_offs_bind.1, row_offs_offset, row_offs_len));
                 }
-                if rc_len > 0 {
-                    copies.push((b_rc.0, b_rc.1, rc_off, rc_len));
+                if row_csr_len > 0 {
+                    copies.push((row_csr_bind.0, row_csr_bind.1, row_csr_offset, row_csr_len));
                 }
                 true
             };
@@ -971,7 +978,7 @@ impl VulkanD2pMoeExpertsPlan {
 
             if fits && cursor > 0 {
                 let slab_buf =
-                    Arc::new(vk.create_rw_uninit_buf("vk_d2p_moe_slab", cursor as usize)?);
+                    Arc::new(vk.create_rw_uninit_buf("vk_bf16_two_plane_moe_slab", cursor as usize)?);
                 let mut g = vk.create_reusable_graph()?;
                 g.begin(false)?;
                 let dst_raw = slab_buf.raw_buffer();
@@ -983,12 +990,14 @@ impl VulkanD2pMoeExpertsPlan {
                 let _ = vk.submit_graph_and_wait(&g)?;
 
                 let mut desc_words = Vec::with_capacity(layout.len() * 4);
-                for (idx, &(t_off, t_len, ro_off, ro_len, rc_off, rc_len)) in
-                    layout.iter().enumerate()
+                for (
+                    idx,
+                    &(tiles_offset, tiles_len, row_offs_offset, row_offs_len, row_csr_offset, row_csr_len),
+                ) in layout.iter().enumerate()
                 {
-                    desc_words.push((t_off >> 4) as u32);
-                    desc_words.push((ro_off >> 2) as u32);
-                    desc_words.push((rc_off >> 2) as u32);
+                    desc_words.push((tiles_offset >> 4) as u32);
+                    desc_words.push((row_offs_offset >> 2) as u32);
+                    desc_words.push((row_csr_offset >> 2) as u32);
                     desc_words.push(0u32);
 
                     let eid = idx / 3;
@@ -998,41 +1007,41 @@ impl VulkanD2pMoeExpertsPlan {
                         1 => &mut experts[eid].up,
                         _ => &mut experts[eid].down,
                     };
-                    if let D2pMoeProjWeight::Sub32 {
+                    if let Bf16TwoPlaneMoeProjWeight::TwoPlane {
                         _backing_buf,
                         _backing_dma,
-                        sub32,
+                        two_plane_bf16,
                         ..
                     } = proj
                     {
                         // Immediately release old per-expert buffers and alias the packed slab!
                         *_backing_buf = Some(Arc::clone(&slab_buf));
                         *_backing_dma = None;
-                        *sub32 = D2pSub32Buffers {
+                        *two_plane_bf16 = Bf16TwoPlaneBuffers {
                             tiles_slice: None,
                             row_offs_slice: None,
                             row_csr_slice: None,
-                            tiles_rel: t_off,
-                            tiles_len: t_len.max(16),
-                            row_offs_rel: ro_off,
-                            row_offs_len: ro_len.max(16),
-                            row_csr_rel: rc_off,
-                            row_csr_len: rc_len.max(16),
+                            tiles_rel: tiles_offset,
+                            tiles_len: tiles_len.max(16),
+                            row_offs_rel: row_offs_offset,
+                            row_offs_len: row_offs_len.max(16),
+                            row_csr_rel: row_csr_offset,
+                            row_csr_len: row_csr_len.max(16),
                         };
                     }
                 }
                 let desc_buf = vk.create_ro_bytes_padded(
-                    "vk_d2p_moe_slab_desc",
+                    "vk_bf16_two_plane_moe_slab_desc",
                     bytemuck::cast_slice(&desc_words),
                 )?;
-                slab_pack = Some(D2pMoeSlabPack { slab_buf, desc_buf });
+                slab_pack = Some(Bf16TwoPlaneMoeSlabPack { slab_buf, desc_buf });
             }
         }
 
-        let has_sub32 = experts
+        let has_two_plane = experts
             .iter()
-            .any(|e| e.gate.is_sub32() || e.up.is_sub32() || e.down.is_sub32());
-        if has_sub32 && num_experts > 0 {
+            .any(|e| e.gate.is_two_plane() || e.up.is_two_plane() || e.down.is_two_plane());
+        if has_two_plane && num_experts > 0 {
             let cold_ind_stride = Self::align_up(16, align);
             let _ = Self::ensure_cold_indirect_buf(
                 &mut sc.cold_indirect_buf,
@@ -1042,7 +1051,7 @@ impl VulkanD2pMoeExpertsPlan {
             )?;
             // Pre-allocate zeroed grouped-route bucket counters at load time (`Core Rule 1`)
             // so the first `N > 6` prefill never triggers a runtime host-wait fill (`stream_sync_calls = 0`).
-            sc.bucket_counters_buf = Some(vk.create_rw_zero_buf("vk_d2p_moe_bkt_cnt", 16)?);
+            sc.bucket_counters_buf = Some(vk.create_rw_zero_buf("vk_bf16_two_plane_moe_bkt_cnt", 16)?);
         }
         Ok(Self {
             experts,
@@ -1094,7 +1103,7 @@ impl VulkanD2pMoeExpertsPlan {
         let gw_bytes = (((n_tokens as usize) * (top_k as usize) * 2) + 3) & !3;
 
         let eff_x = if act_d != LSI4_DTYPE_BF16 {
-            let x_bf16 = Self::ensure_buf(&mut sc.x_bf16_buf, vk, "vk_d2p_moe_x", x_bf16_bytes)?;
+            let x_bf16 = Self::ensure_buf(&mut sc.x_bf16_buf, vk, "vk_bf16_two_plane_moe_x", x_bf16_bytes)?;
             let dtypes_pk = (act_d as u32)
                 | ((LSI4_DTYPE_F32 as u32) << 8)
                 | ((LSI4_DTYPE_BF16 as u32) << 24);
@@ -1119,7 +1128,7 @@ impl VulkanD2pMoeExpertsPlan {
             graph.cmd_barrier_compute_rw();
             x_bf16
         } else if (b_x.1 % align_u64) != 0 {
-            let x_bf16 = Self::ensure_buf(&mut sc.x_bf16_buf, vk, "vk_d2p_moe_x", x_bf16_bytes)?;
+            let x_bf16 = Self::ensure_buf(&mut sc.x_bf16_buf, vk, "vk_bf16_two_plane_moe_x", x_bf16_bytes)?;
             graph.cmd_barrier_compute_to_transfer();
             graph.cmd_copy_buffer(b_x.0, x_bf16.0, b_x.1, x_bf16.1, x_bf16_bytes as u64);
             graph.cmd_barrier_transfer_to_compute();
@@ -1131,14 +1140,14 @@ impl VulkanD2pMoeExpertsPlan {
         let n_routes = n_tokens.saturating_mul(top_k);
         let gu_half_bytes = (n_routes as usize).saturating_mul(self.inter_dim as usize).saturating_mul(2);
         let can_slab_fused = self.slab.is_some()
-            && vk.d2p_use_fused_path(n_tokens)
-            && n_tokens <= crate::backends::vulkan::D2P_MAX_N_CHUNK
+            && vk.bf16_two_plane_use_fused_path(n_tokens)
+            && n_tokens <= crate::backends::vulkan::BF16_TWO_PLANE_MAX_N_CHUNK
             && n_routes > 0
             && (gu_half_bytes % align) == 0;
         let can_slab_grouped_coop = self.slab.is_some()
             && !can_slab_fused
-            && vk.profile().can_use_d2p_tier_a_sint8()
-            && n_tokens <= crate::backends::vulkan::D2P_MAX_N_CHUNK
+            && vk.profile().can_use_bf16_two_plane_tier_a_sint8()
+            && n_tokens <= crate::backends::vulkan::BF16_TWO_PLANE_MAX_N_CHUNK
             && n_routes > 0
             && n_routes <= 65_535
             && top_k.saturating_mul(2) <= 65_535
@@ -1151,13 +1160,13 @@ impl VulkanD2pMoeExpertsPlan {
                 + 3)
                 & !3
         };
-        let eo_bind = Self::ensure_buf(&mut sc.expert_outs_buf, vk, "vk_d2p_moe_eo", eo_bytes)?;
-        let gw_bind = Self::ensure_buf(&mut sc.gate_w_bf16_buf, vk, "vk_d2p_moe_gw", gw_bytes)?;
+        let eo_bind = Self::ensure_buf(&mut sc.expert_outs_buf, vk, "vk_bf16_two_plane_moe_eo", eo_bytes)?;
+        let gw_bind = Self::ensure_buf(&mut sc.gate_w_bf16_buf, vk, "vk_bf16_two_plane_moe_gw", gw_bytes)?;
         let y_bf16_bind = if out_d != LSI4_DTYPE_BF16 {
             Some(Self::ensure_buf(
                 &mut sc.y_bf16_buf,
                 vk,
-                "vk_d2p_moe_y_bf16",
+                "vk_bf16_two_plane_moe_y_bf16",
                 ((x_bf16_bytes) + 3) & !3,
             )?)
         } else {
@@ -1169,12 +1178,12 @@ impl VulkanD2pMoeExpertsPlan {
         if can_slab_fused {
             // Segment 16 Single-Launch Slab-Batched MoE fast path (`8` total dispatches/layer
             // instead of `512` per-expert indirect dispatches on 64-expert OLMoE!):
-            //   1. `1x` `d2p_act_slice(eff_x, emit_norm = 0)` + `gw_bind` cast/fill in parallel.
-            //   2. `1x` `gemv_d2p_bf16_fused_moe(mode = 0)` (`gz = 2 * top_k`) + `1x` cold_moe.
+            //   1. `1x` `bf16_two_plane_act_slice(eff_x, emit_norm = 0)` + `gw_bind` cast/fill in parallel.
+            //   2. `1x` `gemv_bf16_two_plane_fused_moe(mode = 0)` (`gz = 2 * top_k`) + `1x` cold_moe.
             //   3. `1x` `elem_swiglu_mul(n_routes * inter_dim)`.
-            //   4. `1x` `d2p_act_slice(inter, n_rows = n_routes, emit_norm = 0)`.
-            //   5. `1x` `gemv_d2p_bf16_fused_moe(mode = 1)` (`gz = top_k`) + `1x` cold_moe -> compact `eo_bind`.
-            //   6. `1x` `moe_strict_down_d2p_topk_combine(phase_mode = 1, weights_are_dense = 0)`.
+            //   4. `1x` `bf16_two_plane_act_slice(inter, n_rows = n_routes, emit_norm = 0)`.
+            //   5. `1x` `gemv_bf16_two_plane_fused_moe(mode = 1)` (`gz = top_k`) + `1x` cold_moe -> compact `eo_bind`.
+            //   6. `1x` `moe_strict_down_bf16_two_plane_topk_combine(phase_mode = 1, weights_are_dense = 0)`.
             let slab = self.slab.as_ref().unwrap();
             let b_slab = VulkanBackend::buf_binding(&slab.slab_buf);
             let b_desc = VulkanBackend::buf_binding(&slab.desc_buf);
@@ -1191,7 +1200,7 @@ impl VulkanD2pMoeExpertsPlan {
             let ci_dn = (ci_dn_raw.0, ci_dn_raw.1, 16u64);
 
             let gu_out_bind =
-                Self::ensure_buf(&mut sc.gate_buf, vk, "vk_d2p_moe_gu_slab", 2 * gu_half_bytes)?;
+                Self::ensure_buf(&mut sc.gate_buf, vk, "vk_bf16_two_plane_moe_gu_slab", 2 * gu_half_bytes)?;
             let gate_slice = (gu_out_bind.0, gu_out_bind.1, gu_half_bytes as u64);
             let up_slice = (
                 gu_out_bind.0,
@@ -1199,13 +1208,13 @@ impl VulkanD2pMoeExpertsPlan {
                 gu_half_bytes as u64,
             );
             let inter_bind =
-                Self::ensure_buf(&mut sc.inter_buf, vk, "vk_d2p_moe_inter_slab", gu_half_bytes)?;
+                Self::ensure_buf(&mut sc.inter_buf, vk, "vk_bf16_two_plane_moe_inter_slab", gu_half_bytes)?;
             let x_slice_gu_bytes =
                 (self.hidden_dim.div_ceil(64) as usize) * (n_tokens as usize) * 144;
             let x_slice_gu_bind = Self::ensure_buf(
                 &mut sc.x_slice_gu_buf,
                 vk,
-                "vk_d2p_moe_x_slice_gu",
+                "vk_bf16_two_plane_moe_x_slice_gu",
                 x_slice_gu_bytes,
             )?;
             let dn_slice_bytes =
@@ -1213,7 +1222,7 @@ impl VulkanD2pMoeExpertsPlan {
             let dn_slice_bind = Self::ensure_buf(
                 &mut sc.dn_slice_buf,
                 vk,
-                "vk_d2p_moe_dn_slice_slab",
+                "vk_bf16_two_plane_moe_dn_slice_slab",
                 dn_slice_bytes,
             )?;
             let gu_cp_bytes = (2usize
@@ -1225,7 +1234,7 @@ impl VulkanD2pMoeExpertsPlan {
             let gu_cp_bind = Self::ensure_buf(
                 &mut sc.gu_cold_pairs_buf,
                 vk,
-                "vk_d2p_moe_gu_cp_slab",
+                "vk_bf16_two_plane_moe_gu_cp_slab",
                 gu_cp_bytes,
             )?;
             let dn_cp_bytes = ((n_routes as usize).saturating_mul(self.hidden_dim as usize))
@@ -1235,7 +1244,7 @@ impl VulkanD2pMoeExpertsPlan {
             let dn_cp_bind = Self::ensure_buf(
                 &mut sc.dn_cold_pairs_buf,
                 vk,
-                "vk_d2p_moe_dn_cp_slab",
+                "vk_bf16_two_plane_moe_dn_cp_slab",
                 dn_cp_bytes,
             )?;
 
@@ -1272,7 +1281,7 @@ impl VulkanD2pMoeExpertsPlan {
                     0x3F80_3F80u32,
                 );
             }
-            vk.record_d2p_act_slice_no_norm_dispatch(
+            vk.record_bf16_two_plane_act_slice_no_norm_dispatch(
                 graph,
                 eff_x,
                 x_slice_gu_bind,
@@ -1288,7 +1297,7 @@ impl VulkanD2pMoeExpertsPlan {
             }
 
             // Step 2: Single-launch fused Gate + Up (`gz = 2 * top_k`) + indirect cold fallback.
-            vk.record_d2p_fused_moe_dispatch(
+            vk.record_bf16_two_plane_fused_moe_dispatch(
                 graph,
                 b_slab,
                 x_slice_gu_bind,
@@ -1307,7 +1316,7 @@ impl VulkanD2pMoeExpertsPlan {
                 0,
             )?;
             graph.cmd_barrier_compute_to_indirect();
-            vk.record_d2p_cold_moe_dispatch_indirect(
+            vk.record_bf16_two_plane_cold_moe_dispatch_indirect(
                 graph,
                 b_slab,
                 b_desc,
@@ -1342,7 +1351,7 @@ impl VulkanD2pMoeExpertsPlan {
             graph.cmd_barrier_compute_rw();
 
             // Step 4: Single-launch Stage-1 activation slice on all `n_routes` SwiGLU intermediates.
-            vk.record_d2p_act_slice_no_norm_dispatch(
+            vk.record_bf16_two_plane_act_slice_no_norm_dispatch(
                 graph,
                 inter_bind,
                 dn_slice_bind,
@@ -1354,7 +1363,7 @@ impl VulkanD2pMoeExpertsPlan {
             graph.cmd_barrier_compute_rw();
 
             // Step 5: Single-launch fused Down (`gz = top_k`) + indirect cold fallback -> compact `eo_bind`.
-            vk.record_d2p_fused_moe_dispatch(
+            vk.record_bf16_two_plane_fused_moe_dispatch(
                 graph,
                 b_slab,
                 dn_slice_bind,
@@ -1373,7 +1382,7 @@ impl VulkanD2pMoeExpertsPlan {
                 0,
             )?;
             graph.cmd_barrier_compute_to_indirect();
-            vk.record_d2p_cold_moe_dispatch_indirect(
+            vk.record_bf16_two_plane_cold_moe_dispatch_indirect(
                 graph,
                 b_slab,
                 b_desc,
@@ -1396,12 +1405,12 @@ impl VulkanD2pMoeExpertsPlan {
             // Segment 20 Compact Grouped-Route Tier A SINT8 CoopMat MoE prefill path (`9` total
             // dispatches/layer, `8x` less compute and `8x` smaller `eo_bind`, `0` host syncs):
             //   1. `moe_bucket_routes(has_weights=0)` + `gw_bind` cast/fill + zero `x_nonfin_{gu,dn}`.
-            //   2. `1x` `d2p_act_slice(eff_x, emit_norm = 6)`.
-            //   3. `1x` `gemm_d2p_bf16_sint8_coop_moe(mode = 0, gz = 2)` (`gate+up`) + `1x` cold_moe.
+            //   2. `1x` `bf16_two_plane_act_slice(eff_x, emit_norm = 6)`.
+            //   3. `1x` `gemm_bf16_two_plane_sint8_coop_moe(mode = 0, gz = 2)` (`gate+up`) + `1x` cold_moe.
             //   4. `1x` `elem_swiglu_mul(n_routes * inter_dim)`.
-            //   5. `1x` `d2p_act_slice(inter_bind, n_rows = n_routes, emit_norm = 6)`.
-            //   6. `1x` `gemm_d2p_bf16_sint8_coop_moe(mode = 1, gz = 1)` (`down`) + `1x` cold_moe -> compact `eo_bind`.
-            //   7. `1x` `moe_strict_down_d2p_topk_combine(phase_mode = 1, weights_are_dense = 0)`.
+            //   5. `1x` `bf16_two_plane_act_slice(inter_bind, n_rows = n_routes, emit_norm = 6)`.
+            //   6. `1x` `gemm_bf16_two_plane_sint8_coop_moe(mode = 1, gz = 1)` (`down`) + `1x` cold_moe -> compact `eo_bind`.
+            //   7. `1x` `moe_strict_down_bf16_two_plane_topk_combine(phase_mode = 1, weights_are_dense = 0)`.
             let slab = self.slab.as_ref().unwrap();
             let b_slab = VulkanBackend::buf_binding(&slab.slab_buf);
             let b_desc = VulkanBackend::buf_binding(&slab.desc_buf);
@@ -1421,28 +1430,28 @@ impl VulkanD2pMoeExpertsPlan {
             let b_counts = Self::ensure_buf(
                 &mut sc.bucket_counts_buf,
                 vk,
-                "vk_d2p_moe_bkt_counts",
+                "vk_bf16_two_plane_moe_bkt_counts",
                 (self.num_experts as usize).saturating_mul(8).max(16),
             )?;
             let b_sorted = Self::ensure_buf(
                 &mut sc.bucket_sorted_buf,
                 vk,
-                "vk_d2p_moe_bkt_sorted",
+                "vk_bf16_two_plane_moe_bkt_sorted",
                 (n_routes as usize).saturating_mul(8).max(16),
             )?;
             let b_worklist = Self::ensure_buf(
                 &mut sc.bucket_worklist_buf,
                 vk,
-                "vk_d2p_moe_bkt_wl",
+                "vk_bf16_two_plane_moe_bkt_wl",
                 (max_work_tiles as usize).saturating_mul(16).max(16),
             )?;
             if sc.bucket_counters_buf.is_none() {
-                sc.bucket_counters_buf = Some(vk.create_rw_zero_buf("vk_d2p_moe_bkt_cnt", 16)?);
+                sc.bucket_counters_buf = Some(vk.create_rw_zero_buf("vk_bf16_two_plane_moe_bkt_cnt", 16)?);
             }
             let b_counters = VulkanBackend::buf_binding(sc.bucket_counters_buf.as_ref().unwrap());
 
             let gu_out_bind =
-                Self::ensure_buf(&mut sc.gate_buf, vk, "vk_d2p_moe_gu_coop", 2 * gu_half_bytes)?;
+                Self::ensure_buf(&mut sc.gate_buf, vk, "vk_bf16_two_plane_moe_gu_coop", 2 * gu_half_bytes)?;
             let gate_slice = (gu_out_bind.0, gu_out_bind.1, gu_half_bytes as u64);
             let up_slice = (
                 gu_out_bind.0,
@@ -1450,7 +1459,7 @@ impl VulkanD2pMoeExpertsPlan {
                 gu_half_bytes as u64,
             );
             let inter_bind =
-                Self::ensure_buf(&mut sc.inter_buf, vk, "vk_d2p_moe_inter_coop", gu_half_bytes)?;
+                Self::ensure_buf(&mut sc.inter_buf, vk, "vk_bf16_two_plane_moe_inter_coop", gu_half_bytes)?;
 
             let x_slice_gu_bytes = (self.hidden_dim.div_ceil(64) as usize)
                 .saturating_mul(n_tokens as usize)
@@ -1464,13 +1473,13 @@ impl VulkanD2pMoeExpertsPlan {
             let x_slice_gu_bind = Self::ensure_buf(
                 &mut sc.x_slice_gu_buf,
                 vk,
-                "vk_d2p_moe_x_slice_gu_coop",
+                "vk_bf16_two_plane_moe_x_slice_gu_coop",
                 x_slice_gu_bytes,
             )?;
             let x_nonfin_gu_bind = Self::ensure_buf(
                 &mut sc.x_nonfin_gu_buf,
                 vk,
-                "vk_d2p_moe_x_nf_gu_coop",
+                "vk_bf16_two_plane_moe_x_nf_gu_coop",
                 (n_tokens as usize).saturating_mul(4).max(16),
             )?;
 
@@ -1486,13 +1495,13 @@ impl VulkanD2pMoeExpertsPlan {
             let dn_slice_bind = Self::ensure_buf(
                 &mut sc.dn_slice_buf,
                 vk,
-                "vk_d2p_moe_dn_slice_coop",
+                "vk_bf16_two_plane_moe_dn_slice_coop",
                 dn_slice_bytes,
             )?;
             let dn_nonfin_bind = Self::ensure_buf(
                 &mut sc.dn_nonfin_buf,
                 vk,
-                "vk_d2p_moe_dn_nf_coop",
+                "vk_bf16_two_plane_moe_dn_nf_coop",
                 (n_routes as usize).saturating_mul(4).max(16),
             )?;
 
@@ -1505,7 +1514,7 @@ impl VulkanD2pMoeExpertsPlan {
             let gu_cp_bind = Self::ensure_buf(
                 &mut sc.gu_cold_pairs_buf,
                 vk,
-                "vk_d2p_moe_gu_cp_coop",
+                "vk_bf16_two_plane_moe_gu_cp_coop",
                 gu_cp_bytes,
             )?;
             let dn_cp_bytes = ((n_routes as usize).saturating_mul(self.hidden_dim as usize))
@@ -1515,7 +1524,7 @@ impl VulkanD2pMoeExpertsPlan {
             let dn_cp_bind = Self::ensure_buf(
                 &mut sc.dn_cold_pairs_buf,
                 vk,
-                "vk_d2p_moe_dn_cp_coop",
+                "vk_bf16_two_plane_moe_dn_cp_coop",
                 dn_cp_bytes,
             )?;
 
@@ -1580,7 +1589,7 @@ impl VulkanD2pMoeExpertsPlan {
                 )?;
             }
             // Step 2: Pre-slice eff_x (`emit_norm = 6`: B0 + B1 + rem0/1/2 + x_T + x_nonfin) in parallel with bucketing!
-            vk.record_d2p_act_slice_coop_dispatch(
+            vk.record_bf16_two_plane_act_slice_coop_dispatch(
                 graph,
                 eff_x,
                 x_slice_gu_bind,
@@ -1592,7 +1601,7 @@ impl VulkanD2pMoeExpertsPlan {
             graph.cmd_barrier_compute_rw();
 
             // Step 3: Grouped-route Tier A CoopMat Gate + Up (`mode = 0`, `gz = 2`) + indirect cold fallback.
-            vk.record_d2p_moe_coop_dispatch(
+            vk.record_bf16_two_plane_moe_coop_dispatch(
                 graph,
                 b_slab,
                 x_slice_gu_bind,
@@ -1614,7 +1623,7 @@ impl VulkanD2pMoeExpertsPlan {
                 0,
             )?;
             graph.cmd_barrier_compute_to_indirect();
-            vk.record_d2p_cold_moe_dispatch_indirect(
+            vk.record_bf16_two_plane_cold_moe_dispatch_indirect(
                 graph,
                 b_slab,
                 b_desc,
@@ -1649,7 +1658,7 @@ impl VulkanD2pMoeExpertsPlan {
             graph.cmd_barrier_compute_rw();
 
             // Step 5: Pre-slice compact `n_routes` SwiGLU intermediates (`emit_norm = 6`).
-            vk.record_d2p_act_slice_coop_dispatch(
+            vk.record_bf16_two_plane_act_slice_coop_dispatch(
                 graph,
                 inter_bind,
                 dn_slice_bind,
@@ -1661,7 +1670,7 @@ impl VulkanD2pMoeExpertsPlan {
             graph.cmd_barrier_compute_rw();
 
             // Step 6: Grouped-route Tier A CoopMat Down (`mode = 1`, `gz = 1`) + indirect cold fallback -> compact `eo_bind`.
-            vk.record_d2p_moe_coop_dispatch(
+            vk.record_bf16_two_plane_moe_coop_dispatch(
                 graph,
                 b_slab,
                 dn_slice_bind,
@@ -1683,7 +1692,7 @@ impl VulkanD2pMoeExpertsPlan {
                 0,
             )?;
             graph.cmd_barrier_compute_to_indirect();
-            vk.record_d2p_cold_moe_dispatch_indirect(
+            vk.record_bf16_two_plane_cold_moe_dispatch_indirect(
                 graph,
                 b_slab,
                 b_desc,
@@ -1703,7 +1712,7 @@ impl VulkanD2pMoeExpertsPlan {
             graph.cmd_barrier_compute_and_indirect_to_compute();
             combine_weights_are_dense = 0;
         } else {
-        let can_fast_indirect = n_tokens <= crate::backends::vulkan::D2P_MAX_N_CHUNK
+        let can_fast_indirect = n_tokens <= crate::backends::vulkan::BF16_TWO_PLANE_MAX_N_CHUNK
             && self.experts.len() == (self.num_experts as usize)
             && self.experts.iter().all(|exp| {
                 let (gm, gk, gps, _, _) = exp.gate.dims_and_meta();
@@ -1712,15 +1721,15 @@ impl VulkanD2pMoeExpertsPlan {
                 let g_ok = gm == self.inter_dim
                     && gk == self.hidden_dim
                     && gps == 1.0f32
-                    && (exp.gate.is_sub32() || exp.gate.aligned_passthrough_raw(align_u64).is_some());
+                    && (exp.gate.is_two_plane() || exp.gate.aligned_passthrough_raw(align_u64).is_some());
                 let u_ok = um == self.inter_dim
                     && uk == self.hidden_dim
                     && ups == 1.0f32
-                    && (exp.up.is_sub32() || exp.up.aligned_passthrough_raw(align_u64).is_some());
+                    && (exp.up.is_two_plane() || exp.up.aligned_passthrough_raw(align_u64).is_some());
                 let d_ok = dm == self.hidden_dim
                     && dk == self.inter_dim
                     && dps == 1.0f32
-                    && (exp.down.is_sub32() || exp.down.aligned_passthrough_raw(align_u64).is_some());
+                    && (exp.down.is_two_plane() || exp.down.aligned_passthrough_raw(align_u64).is_some());
                 g_ok && u_ok && d_ok
             });
 
@@ -1728,18 +1737,18 @@ impl VulkanD2pMoeExpertsPlan {
             // Segment 11 0-D2H parallel active-only indirect MoE execution:
             //   1. Build per-expert active VkDispatchIndirectCommand table on GPU (`phase_mode = 3`,
             //      1 WG, 0 D2H syncs): inactive experts receive `{0, 1, 1}` -> 0 WGs launched.
-            //   2. Run Stage-1 `d2p_act_slice(eff_x)` ONCE (`1x` instead of `2 * num_experts`).
+            //   2. Run Stage-1 `bf16_two_plane_act_slice(eff_x)` ONCE (`1x` instead of `2 * num_experts`).
             //   3. Execute all active experts in parallel waves (`<= 24 MiB` scratch; `1` wave and
             //      `<= 10` total barriers for `OLMoE` `N = 1..3`) with direct `eo_bind` writes at `N = 1`.
             let n_exp = self.num_experts as usize;
-            let use_fused_d2p = vk.d2p_use_fused_path(n_tokens);
-            let use_coop_fused_d2p = !use_fused_d2p && vk.d2p_can_use_coop_path(n_tokens);
-            let need_stage2_acc = !use_fused_d2p && !use_coop_fused_d2p;
-            let has_gu_sub32 = self
+            let use_fused_bf16_two_plane = vk.bf16_two_plane_use_fused_path(n_tokens);
+            let use_coop_fused_bf16_two_plane = !use_fused_bf16_two_plane && vk.bf16_two_plane_can_use_coop_path(n_tokens);
+            let need_stage2_acc = !use_fused_bf16_two_plane && !use_coop_fused_bf16_two_plane;
+            let has_gu_two_plane = self
                 .experts
                 .iter()
-                .any(|e| e.gate.is_sub32() || e.up.is_sub32());
-            let has_dn_sub32 = self.experts.iter().any(|e| e.down.is_sub32());
+                .any(|e| e.gate.is_two_plane() || e.up.is_two_plane());
+            let has_dn_two_plane = self.experts.iter().any(|e| e.down.is_two_plane());
             let has_gu_bias = self.experts.iter().any(|e| {
                 let (_, _, _, gb, gdt) = e.gate.dims_and_meta();
                 let (_, _, _, ub, udt) = e.up.dims_and_meta();
@@ -1758,9 +1767,9 @@ impl VulkanD2pMoeExpertsPlan {
             let gu_out_stride = Self::align_up(inter_bytes, align);
             let gu_acc_stride = Self::align_up((n_tokens as usize) * (self.inter_dim as usize) * 16, align);
             let gu_cp_stride = Self::align_up((n_tokens as usize) * (self.inter_dim as usize) * 8, align);
-            let x_slice_blk_bytes = if use_coop_fused_d2p { 288usize } else { 144usize };
+            let x_slice_blk_bytes = if use_coop_fused_bf16_two_plane { 288usize } else { 144usize };
             let xt_tok_pad = (n_tokens as usize).div_ceil(16) * 16;
-            let dn_xt_bytes = if use_coop_fused_d2p {
+            let dn_xt_bytes = if use_coop_fused_bf16_two_plane {
                 xt_tok_pad * (self.inter_dim as usize) * 4
             } else {
                 0usize
@@ -1777,16 +1786,16 @@ impl VulkanD2pMoeExpertsPlan {
             let cold_ind_stride = Self::align_up(16, align);
 
             let per_exp_bytes = 3 * gu_out_stride
-                + if has_gu_sub32 {
+                + if has_gu_two_plane {
                     (if need_stage2_acc { 2 * gu_acc_stride } else { 0 })
                         + 2 * gu_cp_stride
                         + 2 * cold_ind_stride
                 } else {
                     0
                 }
-                + if has_dn_sub32 {
+                + if has_dn_two_plane {
                     dn_slice_stride
-                        + (if use_fused_d2p { 0 } else { dn_nf_stride })
+                        + (if use_fused_bf16_two_plane { 0 } else { dn_nf_stride })
                         + (if need_stage2_acc { dn_acc_stride } else { 0 })
                         + dn_cp_stride
                         + cold_ind_stride
@@ -1803,35 +1812,35 @@ impl VulkanD2pMoeExpertsPlan {
                 n_tokens,
                 self.inter_dim,
                 self.hidden_dim,
-                use_fused_d2p,
+                use_fused_bf16_two_plane,
             )?;
             let active_ind_bind = Self::ensure_indirect_buf(
                 &mut sc.active_indirect_buf,
                 vk,
-                "vk_d2p_moe_active_ind",
+                "vk_bf16_two_plane_moe_active_ind",
                 n_exp * 8 * 16,
             )?;
             let gate_base = Self::ensure_buf(
                 &mut sc.gate_buf,
                 vk,
-                "vk_d2p_moe_gate_par",
+                "vk_bf16_two_plane_moe_gate_par",
                 wave_experts * gu_out_stride,
             )?;
             let up_base = Self::ensure_buf(
                 &mut sc.up_buf,
                 vk,
-                "vk_d2p_moe_up_par",
+                "vk_bf16_two_plane_moe_up_par",
                 wave_experts * gu_out_stride,
             )?;
             let inter_base = Self::ensure_buf(
                 &mut sc.inter_buf,
                 vk,
-                "vk_d2p_moe_inter_par",
+                "vk_bf16_two_plane_moe_inter_par",
                 wave_experts * gu_out_stride,
             )?;
 
-            let x_slice_gu_bind = if has_gu_sub32 {
-                let gu_xt_bytes = if use_coop_fused_d2p {
+            let x_slice_gu_bind = if has_gu_two_plane {
+                let gu_xt_bytes = if use_coop_fused_bf16_two_plane {
                     xt_tok_pad * (self.hidden_dim as usize) * 4
                 } else {
                     0usize
@@ -1843,83 +1852,83 @@ impl VulkanD2pMoeExpertsPlan {
                 Some(Self::ensure_buf(
                     &mut sc.x_slice_gu_buf,
                     vk,
-                    "vk_d2p_moe_x_slice_gu",
+                    "vk_bf16_two_plane_moe_x_slice_gu",
                     bytes,
                 )?)
             } else {
                 None
             };
-            let x_nonfin_gu_bind = if has_gu_sub32 && !use_fused_d2p {
+            let x_nonfin_gu_bind = if has_gu_two_plane && !use_fused_bf16_two_plane {
                 Some(Self::ensure_buf(
                     &mut sc.x_nonfin_gu_buf,
                     vk,
-                    "vk_d2p_moe_x_nf_gu",
+                    "vk_bf16_two_plane_moe_x_nf_gu",
                     (n_tokens as usize) * 4,
                 )?)
             } else {
                 None
             };
-            let gu_acc_base = if has_gu_sub32 && need_stage2_acc {
+            let gu_acc_base = if has_gu_two_plane && need_stage2_acc {
                 Some(Self::ensure_buf(
                     &mut sc.gu_acc_buf,
                     vk,
-                    "vk_d2p_moe_gu_acc",
+                    "vk_bf16_two_plane_moe_gu_acc",
                     2 * wave_experts * gu_acc_stride,
                 )?)
             } else {
                 None
             };
-            let gu_cp_base = if has_gu_sub32 {
+            let gu_cp_base = if has_gu_two_plane {
                 Some(Self::ensure_buf(
                     &mut sc.gu_cold_pairs_buf,
                     vk,
-                    "vk_d2p_moe_gu_cp",
+                    "vk_bf16_two_plane_moe_gu_cp",
                     2 * wave_experts * gu_cp_stride,
                 )?)
             } else {
                 None
             };
-            let dn_slice_base = if has_dn_sub32 {
+            let dn_slice_base = if has_dn_two_plane {
                 Some(Self::ensure_buf(
                     &mut sc.dn_slice_buf,
                     vk,
-                    "vk_d2p_moe_dn_slice",
+                    "vk_bf16_two_plane_moe_dn_slice",
                     wave_experts * dn_slice_stride,
                 )?)
             } else {
                 None
             };
-            let dn_nf_base = if has_dn_sub32 && !use_fused_d2p {
+            let dn_nf_base = if has_dn_two_plane && !use_fused_bf16_two_plane {
                 Some(Self::ensure_buf(
                     &mut sc.dn_nonfin_buf,
                     vk,
-                    "vk_d2p_moe_dn_nf",
+                    "vk_bf16_two_plane_moe_dn_nf",
                     wave_experts * dn_nf_stride,
                 )?)
             } else {
                 None
             };
-            let dn_acc_base = if has_dn_sub32 && need_stage2_acc {
+            let dn_acc_base = if has_dn_two_plane && need_stage2_acc {
                 Some(Self::ensure_buf(
                     &mut sc.dn_acc_buf,
                     vk,
-                    "vk_d2p_moe_dn_acc",
+                    "vk_bf16_two_plane_moe_dn_acc",
                     wave_experts * dn_acc_stride,
                 )?)
             } else {
                 None
             };
-            let dn_cp_base = if has_dn_sub32 {
+            let dn_cp_base = if has_dn_two_plane {
                 Some(Self::ensure_buf(
                     &mut sc.dn_cold_pairs_buf,
                     vk,
-                    "vk_d2p_moe_dn_cp",
+                    "vk_bf16_two_plane_moe_dn_cp",
                     wave_experts * dn_cp_stride,
                 )?)
             } else {
                 None
             };
-            let cold_ind_base = if has_gu_sub32 || has_dn_sub32 {
+            let cold_ind_base = if has_gu_two_plane || has_dn_two_plane {
                 Some(Self::ensure_cold_indirect_buf(
                     &mut sc.cold_indirect_buf,
                     vk,
@@ -1935,7 +1944,7 @@ impl VulkanD2pMoeExpertsPlan {
                 Some(Self::ensure_buf(
                     &mut sc.dn_out_buf,
                     vk,
-                    "vk_d2p_moe_dn_out",
+                    "vk_bf16_two_plane_moe_dn_out",
                     wave_experts * dn_out_stride,
                 )?)
             };
@@ -1985,7 +1994,7 @@ impl VulkanD2pMoeExpertsPlan {
                     0x3F80_3F80u32,
                 );
             }
-            vk.record_moe_build_active_indirect_d2p(
+            vk.record_moe_build_active_indirect_bf16_two_plane(
                 graph,
                 tmpl_bind,
                 b_eids,
@@ -1997,10 +2006,10 @@ impl VulkanD2pMoeExpertsPlan {
             )?;
             graph.cmd_barrier_transfer_and_compute_to_compute_and_indirect();
 
-            // Step B: Shared Stage-1 `d2p_act_slice(eff_x)` executed ONCE across ALL experts!
+            // Step B: Shared Stage-1 `bf16_two_plane_act_slice(eff_x)` executed ONCE across ALL experts!
             if let Some(x_sl) = x_slice_gu_bind {
-                if use_fused_d2p {
-                    vk.record_d2p_act_slice_no_norm_dispatch(
+                if use_fused_bf16_two_plane {
+                    vk.record_bf16_two_plane_act_slice_no_norm_dispatch(
                         graph,
                         eff_x,
                         x_sl,
@@ -2010,7 +2019,7 @@ impl VulkanD2pMoeExpertsPlan {
                         None,
                     )?;
                 } else {
-                    vk.record_d2p_act_slice_trunk_dispatch(
+                    vk.record_bf16_two_plane_act_slice_trunk_dispatch(
                         graph,
                         eff_x,
                         x_sl,
@@ -2043,8 +2052,8 @@ impl VulkanD2pMoeExpertsPlan {
                     }
                 }
 
-                // Phase 1 (+ fused Phase 2 Hot on `use_fused_d2p`): Parallel Gate + Up indirect.
-                if use_fused_d2p {
+                // Phase 1 (+ fused Phase 2 Hot on `use_fused_bf16_two_plane`): Parallel Gate + Up indirect.
+                if use_fused_bf16_two_plane {
                     let ci_base = cold_ind_base;
                     let cp_base = gu_cp_base;
                     for slot in 0..wave_len {
@@ -2054,9 +2063,9 @@ impl VulkanD2pMoeExpertsPlan {
                         let gu_pt_off = ind_base_off + ((eid * 8 + 1) * 16) as u64;
                         let g_out = Self::sub_bind(gate_base, slot, gu_out_stride);
                         let u_out = Self::sub_bind(up_base, slot, gu_out_stride);
-                        if let Some((b_tiles, b_ro, b_rc)) = exp.gate.resolve_sub32() {
+                        if let Some((b_tiles, b_ro, b_rc)) = exp.gate.resolve_two_plane() {
                             let ci_g = Self::sub_bind(ci_base.unwrap(), 3 * slot, cold_ind_stride);
-                            vk.record_d2p_fused_dispatch_indirect(
+                            vk.record_bf16_two_plane_fused_dispatch_indirect(
                                 graph,
                                 b_tiles,
                                 x_slice_gu_bind.unwrap(),
@@ -2076,7 +2085,7 @@ impl VulkanD2pMoeExpertsPlan {
                         } else if let Some((raw_b, lhs_off)) =
                             exp.gate.aligned_passthrough_raw(align_u64)
                         {
-                            vk.record_d2p_passthrough_dispatch_indirect(
+                            vk.record_bf16_two_plane_passthrough_dispatch_indirect(
                                 graph,
                                 raw_b,
                                 eff_x,
@@ -2091,10 +2100,10 @@ impl VulkanD2pMoeExpertsPlan {
                                 gu_pt_off,
                             )?;
                         }
-                        if let Some((b_tiles, b_ro, b_rc)) = exp.up.resolve_sub32() {
+                        if let Some((b_tiles, b_ro, b_rc)) = exp.up.resolve_two_plane() {
                             let ci_u =
                                 Self::sub_bind(ci_base.unwrap(), 3 * slot + 1, cold_ind_stride);
-                            vk.record_d2p_fused_dispatch_indirect(
+                            vk.record_bf16_two_plane_fused_dispatch_indirect(
                                 graph,
                                 b_tiles,
                                 x_slice_gu_bind.unwrap(),
@@ -2114,7 +2123,7 @@ impl VulkanD2pMoeExpertsPlan {
                         } else if let Some((raw_b, lhs_off)) =
                             exp.up.aligned_passthrough_raw(align_u64)
                         {
-                            vk.record_d2p_passthrough_dispatch_indirect(
+                            vk.record_bf16_two_plane_passthrough_dispatch_indirect(
                                 graph,
                                 raw_b,
                                 eff_x,
@@ -2130,16 +2139,16 @@ impl VulkanD2pMoeExpertsPlan {
                             )?;
                         }
                     }
-                    if has_gu_sub32 {
+                    if has_gu_two_plane {
                         let ci_base = cold_ind_base.unwrap();
                         let cp_base = gu_cp_base.unwrap();
                         graph.cmd_barrier_compute_to_indirect();
                         for slot in 0..wave_len {
                             let eid = wave_start + slot;
                             let exp = &self.experts[eid];
-                            if let Some((b_tiles, b_ro, b_rc)) = exp.gate.resolve_sub32() {
+                            if let Some((b_tiles, b_ro, b_rc)) = exp.gate.resolve_two_plane() {
                                 let ci_g = Self::sub_bind(ci_base, 3 * slot, cold_ind_stride);
-                                vk.record_d2p_stage3_cold_dispatch_indirect(
+                                vk.record_bf16_two_plane_stage3_cold_dispatch_indirect(
                                     graph,
                                     b_tiles,
                                     b_ro,
@@ -2153,9 +2162,9 @@ impl VulkanD2pMoeExpertsPlan {
                                     0,
                                 )?;
                             }
-                            if let Some((b_tiles, b_ro, b_rc)) = exp.up.resolve_sub32() {
+                            if let Some((b_tiles, b_ro, b_rc)) = exp.up.resolve_two_plane() {
                                 let ci_u = Self::sub_bind(ci_base, 3 * slot + 1, cold_ind_stride);
-                                vk.record_d2p_stage3_cold_dispatch_indirect(
+                                vk.record_bf16_two_plane_stage3_cold_dispatch_indirect(
                                     graph,
                                     b_tiles,
                                     b_ro,
@@ -2174,7 +2183,7 @@ impl VulkanD2pMoeExpertsPlan {
                     } else {
                         graph.cmd_barrier_compute_rw();
                     }
-                } else if use_coop_fused_d2p {
+                } else if use_coop_fused_bf16_two_plane {
                     let x_nf = x_nonfin_gu_bind;
                     let ci_base = cold_ind_base;
                     let cp_base = gu_cp_base;
@@ -2184,9 +2193,9 @@ impl VulkanD2pMoeExpertsPlan {
                         let gu_s2_off = ind_base_off + ((eid * 8) * 16) as u64;
                         let g_out = Self::sub_bind(gate_base, slot, gu_out_stride);
                         let u_out = Self::sub_bind(up_base, slot, gu_out_stride);
-                        if let Some((b_tiles, b_ro, b_rc)) = exp.gate.resolve_sub32() {
+                        if let Some((b_tiles, b_ro, b_rc)) = exp.gate.resolve_two_plane() {
                             let ci_g = Self::sub_bind(ci_base.unwrap(), 3 * slot, cold_ind_stride);
-                            vk.record_d2p_coop_fused_dispatch_indirect(
+                            vk.record_bf16_two_plane_coop_fused_dispatch_indirect(
                                 graph,
                                 b_tiles,
                                 x_slice_gu_bind.unwrap(),
@@ -2207,7 +2216,7 @@ impl VulkanD2pMoeExpertsPlan {
                         } else if let Some((raw_b, lhs_off)) =
                             exp.gate.aligned_passthrough_raw(align_u64)
                         {
-                            vk.record_d2p_passthrough_dispatch_indirect(
+                            vk.record_bf16_two_plane_passthrough_dispatch_indirect(
                                 graph,
                                 raw_b,
                                 eff_x,
@@ -2222,10 +2231,10 @@ impl VulkanD2pMoeExpertsPlan {
                                 gu_s2_off,
                             )?;
                         }
-                        if let Some((b_tiles, b_ro, b_rc)) = exp.up.resolve_sub32() {
+                        if let Some((b_tiles, b_ro, b_rc)) = exp.up.resolve_two_plane() {
                             let ci_u =
                                 Self::sub_bind(ci_base.unwrap(), 3 * slot + 1, cold_ind_stride);
-                            vk.record_d2p_coop_fused_dispatch_indirect(
+                            vk.record_bf16_two_plane_coop_fused_dispatch_indirect(
                                 graph,
                                 b_tiles,
                                 x_slice_gu_bind.unwrap(),
@@ -2246,7 +2255,7 @@ impl VulkanD2pMoeExpertsPlan {
                         } else if let Some((raw_b, lhs_off)) =
                             exp.up.aligned_passthrough_raw(align_u64)
                         {
-                            vk.record_d2p_passthrough_dispatch_indirect(
+                            vk.record_bf16_two_plane_passthrough_dispatch_indirect(
                                 graph,
                                 raw_b,
                                 eff_x,
@@ -2262,16 +2271,16 @@ impl VulkanD2pMoeExpertsPlan {
                             )?;
                         }
                     }
-                    if has_gu_sub32 {
+                    if has_gu_two_plane {
                         graph.cmd_barrier_compute_to_indirect();
                         let ci_b = ci_base.unwrap();
                         let cp_b = cp_base.unwrap();
                         for slot in 0..wave_len {
                             let eid = wave_start + slot;
                             let exp = &self.experts[eid];
-                            if let Some((b_tiles, b_ro, b_rc)) = exp.gate.resolve_sub32() {
+                            if let Some((b_tiles, b_ro, b_rc)) = exp.gate.resolve_two_plane() {
                                 let ci_g = Self::sub_bind(ci_b, 3 * slot, cold_ind_stride);
-                                vk.record_d2p_stage3_cold_dispatch_indirect(
+                                vk.record_bf16_two_plane_stage3_cold_dispatch_indirect(
                                     graph,
                                     b_tiles,
                                     b_ro,
@@ -2285,9 +2294,9 @@ impl VulkanD2pMoeExpertsPlan {
                                     0,
                                 )?;
                             }
-                            if let Some((b_tiles, b_ro, b_rc)) = exp.up.resolve_sub32() {
+                            if let Some((b_tiles, b_ro, b_rc)) = exp.up.resolve_two_plane() {
                                 let ci_u = Self::sub_bind(ci_b, 3 * slot + 1, cold_ind_stride);
-                                vk.record_d2p_stage3_cold_dispatch_indirect(
+                                vk.record_bf16_two_plane_stage3_cold_dispatch_indirect(
                                     graph,
                                     b_tiles,
                                     b_ro,
@@ -2313,8 +2322,8 @@ impl VulkanD2pMoeExpertsPlan {
                         let gu_s2_off = ind_base_off + ((eid * 8) * 16) as u64;
                         let g_out = Self::sub_bind(gate_base, slot, gu_out_stride);
                         let u_out = Self::sub_bind(up_base, slot, gu_out_stride);
-                        if let Some((b_tiles, _, _)) = exp.gate.resolve_sub32() {
-                            vk.record_d2p_stage2_dispatch_indirect(
+                        if let Some((b_tiles, _, _)) = exp.gate.resolve_two_plane() {
+                            vk.record_bf16_two_plane_stage2_dispatch_indirect(
                                 graph,
                                 b_tiles,
                                 x_slice_gu_bind.unwrap(),
@@ -2330,7 +2339,7 @@ impl VulkanD2pMoeExpertsPlan {
                         } else if let Some((raw_b, lhs_off)) =
                             exp.gate.aligned_passthrough_raw(align_u64)
                         {
-                            vk.record_d2p_passthrough_dispatch_indirect(
+                            vk.record_bf16_two_plane_passthrough_dispatch_indirect(
                                 graph,
                                 raw_b,
                                 eff_x,
@@ -2345,8 +2354,8 @@ impl VulkanD2pMoeExpertsPlan {
                                 gu_s2_off,
                             )?;
                         }
-                        if let Some((b_tiles, _, _)) = exp.up.resolve_sub32() {
-                            vk.record_d2p_stage2_dispatch_indirect(
+                        if let Some((b_tiles, _, _)) = exp.up.resolve_two_plane() {
+                            vk.record_bf16_two_plane_stage2_dispatch_indirect(
                                 graph,
                                 b_tiles,
                                 x_slice_gu_bind.unwrap(),
@@ -2362,7 +2371,7 @@ impl VulkanD2pMoeExpertsPlan {
                         } else if let Some((raw_b, lhs_off)) =
                             exp.up.aligned_passthrough_raw(align_u64)
                         {
-                            vk.record_d2p_passthrough_dispatch_indirect(
+                            vk.record_bf16_two_plane_passthrough_dispatch_indirect(
                                 graph,
                                 raw_b,
                                 eff_x,
@@ -2380,8 +2389,8 @@ impl VulkanD2pMoeExpertsPlan {
                     }
                     graph.cmd_barrier_compute_rw();
 
-                    // Phase 2: Gate + Up Stage-3 Hot + Indirect Cold (Sub32 experts only).
-                    if has_gu_sub32 {
+                    // Phase 2: Gate + Up Stage-3 Hot + Indirect Cold (TwoPlane experts only).
+                    if has_gu_two_plane {
                         let x_nf = x_nonfin_gu_bind.unwrap();
                         let ci_base = cold_ind_base.unwrap();
                         let cp_base = gu_cp_base.unwrap();
@@ -2390,9 +2399,9 @@ impl VulkanD2pMoeExpertsPlan {
                             let eid = wave_start + slot;
                             let exp = &self.experts[eid];
                             let gu_epi_off = ind_base_off + ((eid * 8 + 1) * 16) as u64;
-                            if let Some((_, b_ro, b_rc)) = exp.gate.resolve_sub32() {
+                            if let Some((_, b_ro, b_rc)) = exp.gate.resolve_two_plane() {
                                 let ci_g = Self::sub_bind(ci_base, 3 * slot, cold_ind_stride);
-                                vk.record_d2p_stage3_hot_dispatch_indirect(
+                                vk.record_bf16_two_plane_stage3_hot_dispatch_indirect(
                                     graph,
                                     Self::sub_bind(acc_base, 2 * slot, gu_acc_stride),
                                     b_ro,
@@ -2410,9 +2419,9 @@ impl VulkanD2pMoeExpertsPlan {
                                     gu_epi_off,
                                 )?;
                             }
-                            if let Some((_, b_ro, b_rc)) = exp.up.resolve_sub32() {
+                            if let Some((_, b_ro, b_rc)) = exp.up.resolve_two_plane() {
                                 let ci_u = Self::sub_bind(ci_base, 3 * slot + 1, cold_ind_stride);
-                                vk.record_d2p_stage3_hot_dispatch_indirect(
+                                vk.record_bf16_two_plane_stage3_hot_dispatch_indirect(
                                     graph,
                                     Self::sub_bind(acc_base, 2 * slot + 1, gu_acc_stride),
                                     b_ro,
@@ -2435,9 +2444,9 @@ impl VulkanD2pMoeExpertsPlan {
                         for slot in 0..wave_len {
                             let eid = wave_start + slot;
                             let exp = &self.experts[eid];
-                            if let Some((b_tiles, b_ro, b_rc)) = exp.gate.resolve_sub32() {
+                            if let Some((b_tiles, b_ro, b_rc)) = exp.gate.resolve_two_plane() {
                                 let ci_g = Self::sub_bind(ci_base, 3 * slot, cold_ind_stride);
-                                vk.record_d2p_stage3_cold_dispatch_indirect(
+                                vk.record_bf16_two_plane_stage3_cold_dispatch_indirect(
                                     graph,
                                     b_tiles,
                                     b_ro,
@@ -2451,9 +2460,9 @@ impl VulkanD2pMoeExpertsPlan {
                                     0,
                                 )?;
                             }
-                            if let Some((b_tiles, b_ro, b_rc)) = exp.up.resolve_sub32() {
+                            if let Some((b_tiles, b_ro, b_rc)) = exp.up.resolve_two_plane() {
                                 let ci_u = Self::sub_bind(ci_base, 3 * slot + 1, cold_ind_stride);
-                                vk.record_d2p_stage3_cold_dispatch_indirect(
+                                vk.record_bf16_two_plane_stage3_cold_dispatch_indirect(
                                     graph,
                                     b_tiles,
                                     b_ro,
@@ -2555,15 +2564,15 @@ impl VulkanD2pMoeExpertsPlan {
                 }
                 graph.cmd_barrier_compute_rw();
 
-                // Phase 4: Parallel Down Stage-1 `d2p_act_slice` indirect (Sub32 down experts).
-                if has_dn_sub32 {
+                // Phase 4: Parallel Down Stage-1 `bf16_two_plane_act_slice` indirect (TwoPlane down experts).
+                if has_dn_two_plane {
                     let sl_base = dn_slice_base.unwrap();
                     for slot in 0..wave_len {
                         let eid = wave_start + slot;
-                        if self.experts[eid].down.is_sub32() {
+                        if self.experts[eid].down.is_two_plane() {
                             let dn_s1_off = ind_base_off + ((eid * 8 + 3) * 16) as u64;
-                            if use_fused_d2p {
-                                vk.record_d2p_act_slice_no_norm_dispatch(
+                            if use_fused_bf16_two_plane {
+                                vk.record_bf16_two_plane_act_slice_no_norm_dispatch(
                                     graph,
                                     Self::sub_bind(inter_base, slot, gu_out_stride),
                                     Self::sub_bind(sl_base, slot, dn_slice_stride),
@@ -2574,7 +2583,7 @@ impl VulkanD2pMoeExpertsPlan {
                                 )?;
                             } else {
                                 let nf_base = dn_nf_base.unwrap();
-                                vk.record_d2p_act_slice_trunk_dispatch(
+                                vk.record_bf16_two_plane_act_slice_trunk_dispatch(
                                     graph,
                                     Self::sub_bind(inter_base, slot, gu_out_stride),
                                     Self::sub_bind(sl_base, slot, dn_slice_stride),
@@ -2602,8 +2611,8 @@ impl VulkanD2pMoeExpertsPlan {
                     }
                 };
 
-                // Phase 5 (+ fused Phase 6 Hot on `use_fused_d2p`): Parallel Down indirect.
-                if use_fused_d2p {
+                // Phase 5 (+ fused Phase 6 Hot on `use_fused_bf16_two_plane`): Parallel Down indirect.
+                if use_fused_bf16_two_plane {
                     let ci_base = cold_ind_base;
                     let cp_base = dn_cp_base;
                     for slot in 0..wave_len {
@@ -2612,10 +2621,10 @@ impl VulkanD2pMoeExpertsPlan {
                         let dn_fused_off = ind_base_off + ((eid * 8 + 4) * 16) as u64;
                         let dn_pt_off = ind_base_off + ((eid * 8 + 5) * 16) as u64;
                         let in_b = Self::sub_bind(inter_base, slot, gu_out_stride);
-                        if let Some((b_tiles, b_ro, b_rc)) = exp.down.resolve_sub32() {
+                        if let Some((b_tiles, b_ro, b_rc)) = exp.down.resolve_two_plane() {
                             let ci_d =
                                 Self::sub_bind(ci_base.unwrap(), 3 * slot + 2, cold_ind_stride);
-                            vk.record_d2p_fused_dispatch_indirect(
+                            vk.record_bf16_two_plane_fused_dispatch_indirect(
                                 graph,
                                 b_tiles,
                                 Self::sub_bind(dn_slice_base.unwrap(), slot, dn_slice_stride),
@@ -2635,7 +2644,7 @@ impl VulkanD2pMoeExpertsPlan {
                         } else if let Some((raw_b, lhs_off)) =
                             exp.down.aligned_passthrough_raw(align_u64)
                         {
-                            vk.record_d2p_passthrough_dispatch_indirect(
+                            vk.record_bf16_two_plane_passthrough_dispatch_indirect(
                                 graph,
                                 raw_b,
                                 in_b,
@@ -2651,16 +2660,16 @@ impl VulkanD2pMoeExpertsPlan {
                             )?;
                         }
                     }
-                    if has_dn_sub32 {
+                    if has_dn_two_plane {
                         let ci_base = cold_ind_base.unwrap();
                         let cp_base = dn_cp_base.unwrap();
                         graph.cmd_barrier_compute_to_indirect();
                         for slot in 0..wave_len {
                             let eid = wave_start + slot;
                             let exp = &self.experts[eid];
-                            if let Some((b_tiles, b_ro, b_rc)) = exp.down.resolve_sub32() {
+                            if let Some((b_tiles, b_ro, b_rc)) = exp.down.resolve_two_plane() {
                                 let ci_d = Self::sub_bind(ci_base, 3 * slot + 2, cold_ind_stride);
-                                vk.record_d2p_stage3_cold_dispatch_indirect(
+                                vk.record_bf16_two_plane_stage3_cold_dispatch_indirect(
                                     graph,
                                     b_tiles,
                                     b_ro,
@@ -2679,7 +2688,7 @@ impl VulkanD2pMoeExpertsPlan {
                     } else {
                         graph.cmd_barrier_compute_rw();
                     }
-                } else if use_coop_fused_d2p {
+                } else if use_coop_fused_bf16_two_plane {
                     let ci_base = cold_ind_base;
                     let cp_base = dn_cp_base;
                     let nf_base = dn_nf_base;
@@ -2688,10 +2697,10 @@ impl VulkanD2pMoeExpertsPlan {
                         let exp = &self.experts[eid];
                         let dn_s2_off = ind_base_off + ((eid * 8 + 4) * 16) as u64;
                         let in_b = Self::sub_bind(inter_base, slot, gu_out_stride);
-                        if let Some((b_tiles, b_ro, b_rc)) = exp.down.resolve_sub32() {
+                        if let Some((b_tiles, b_ro, b_rc)) = exp.down.resolve_two_plane() {
                             let ci_d =
                                 Self::sub_bind(ci_base.unwrap(), 3 * slot + 2, cold_ind_stride);
-                            vk.record_d2p_coop_fused_dispatch_indirect(
+                            vk.record_bf16_two_plane_coop_fused_dispatch_indirect(
                                 graph,
                                 b_tiles,
                                 Self::sub_bind(dn_slice_base.unwrap(), slot, dn_slice_stride),
@@ -2712,7 +2721,7 @@ impl VulkanD2pMoeExpertsPlan {
                         } else if let Some((raw_b, lhs_off)) =
                             exp.down.aligned_passthrough_raw(align_u64)
                         {
-                            vk.record_d2p_passthrough_dispatch_indirect(
+                            vk.record_bf16_two_plane_passthrough_dispatch_indirect(
                                 graph,
                                 raw_b,
                                 in_b,
@@ -2728,16 +2737,16 @@ impl VulkanD2pMoeExpertsPlan {
                             )?;
                         }
                     }
-                    if has_dn_sub32 {
+                    if has_dn_two_plane {
                         graph.cmd_barrier_compute_to_indirect();
                         let ci_b = ci_base.unwrap();
                         let cp_b = cp_base.unwrap();
                         for slot in 0..wave_len {
                             let eid = wave_start + slot;
                             let exp = &self.experts[eid];
-                            if let Some((b_tiles, b_ro, b_rc)) = exp.down.resolve_sub32() {
+                            if let Some((b_tiles, b_ro, b_rc)) = exp.down.resolve_two_plane() {
                                 let ci_d = Self::sub_bind(ci_b, 3 * slot + 2, cold_ind_stride);
-                                vk.record_d2p_stage3_cold_dispatch_indirect(
+                                vk.record_bf16_two_plane_stage3_cold_dispatch_indirect(
                                     graph,
                                     b_tiles,
                                     b_ro,
@@ -2762,8 +2771,8 @@ impl VulkanD2pMoeExpertsPlan {
                         let exp = &self.experts[eid];
                         let dn_s2_off = ind_base_off + ((eid * 8 + 4) * 16) as u64;
                         let in_b = Self::sub_bind(inter_base, slot, gu_out_stride);
-                        if let Some((b_tiles, _, _)) = exp.down.resolve_sub32() {
-                            vk.record_d2p_stage2_dispatch_indirect(
+                        if let Some((b_tiles, _, _)) = exp.down.resolve_two_plane() {
+                            vk.record_bf16_two_plane_stage2_dispatch_indirect(
                                 graph,
                                 b_tiles,
                                 Self::sub_bind(dn_slice_base.unwrap(), slot, dn_slice_stride),
@@ -2779,7 +2788,7 @@ impl VulkanD2pMoeExpertsPlan {
                         } else if let Some((raw_b, lhs_off)) =
                             exp.down.aligned_passthrough_raw(align_u64)
                         {
-                            vk.record_d2p_passthrough_dispatch_indirect(
+                            vk.record_bf16_two_plane_passthrough_dispatch_indirect(
                                 graph,
                                 raw_b,
                                 in_b,
@@ -2797,8 +2806,8 @@ impl VulkanD2pMoeExpertsPlan {
                     }
                     graph.cmd_barrier_compute_rw();
 
-                    // Phase 6: Parallel Down Stage-3 Hot + Indirect Cold (Sub32 down experts).
-                    if has_dn_sub32 {
+                    // Phase 6: Parallel Down Stage-3 Hot + Indirect Cold (TwoPlane down experts).
+                    if has_dn_two_plane {
                         let ci_base = cold_ind_base.unwrap();
                         let cp_base = dn_cp_base.unwrap();
                         let acc_base = dn_acc_base.unwrap();
@@ -2806,10 +2815,10 @@ impl VulkanD2pMoeExpertsPlan {
                         for slot in 0..wave_len {
                             let eid = wave_start + slot;
                             let exp = &self.experts[eid];
-                            if let Some((_, b_ro, b_rc)) = exp.down.resolve_sub32() {
+                            if let Some((_, b_ro, b_rc)) = exp.down.resolve_two_plane() {
                                 let dn_epi_off = ind_base_off + ((eid * 8 + 5) * 16) as u64;
                                 let ci_d = Self::sub_bind(ci_base, 3 * slot + 2, cold_ind_stride);
-                                vk.record_d2p_stage3_hot_dispatch_indirect(
+                                vk.record_bf16_two_plane_stage3_hot_dispatch_indirect(
                                     graph,
                                     Self::sub_bind(acc_base, slot, dn_acc_stride),
                                     b_ro,
@@ -2832,9 +2841,9 @@ impl VulkanD2pMoeExpertsPlan {
                         for slot in 0..wave_len {
                             let eid = wave_start + slot;
                             let exp = &self.experts[eid];
-                            if let Some((b_tiles, b_ro, b_rc)) = exp.down.resolve_sub32() {
+                            if let Some((b_tiles, b_ro, b_rc)) = exp.down.resolve_two_plane() {
                                 let ci_d = Self::sub_bind(ci_base, 3 * slot + 2, cold_ind_stride);
-                                vk.record_d2p_stage3_cold_dispatch_indirect(
+                                vk.record_bf16_two_plane_stage3_cold_dispatch_indirect(
                                     graph,
                                     b_tiles,
                                     b_ro,
@@ -2914,11 +2923,11 @@ impl VulkanD2pMoeExpertsPlan {
                 wave_start += wave_len;
             }
         } else {
-            // Fallback path for `n_tokens > D2P_MAX_N_CHUNK`, non-unit `post_scale`, or heterogeneous shapes.
-            let gate_bind = Self::ensure_buf(&mut sc.gate_buf, vk, "vk_d2p_moe_gate", inter_bytes)?;
-            let up_bind = Self::ensure_buf(&mut sc.up_buf, vk, "vk_d2p_moe_up", inter_bytes)?;
+            // Fallback path for `n_tokens > BF16_TWO_PLANE_MAX_N_CHUNK`, non-unit `post_scale`, or heterogeneous shapes.
+            let gate_bind = Self::ensure_buf(&mut sc.gate_buf, vk, "vk_bf16_two_plane_moe_gate", inter_bytes)?;
+            let up_bind = Self::ensure_buf(&mut sc.up_buf, vk, "vk_bf16_two_plane_moe_up", inter_bytes)?;
             let inter_bind =
-                Self::ensure_buf(&mut sc.inter_buf, vk, "vk_d2p_moe_inter", inter_bytes)?;
+                Self::ensure_buf(&mut sc.inter_buf, vk, "vk_bf16_two_plane_moe_inter", inter_bytes)?;
             let eo_stride = self.num_experts * self.hidden_dim;
             for (eid, exp) in self.experts.iter().enumerate() {
                 Self::record_proj(
@@ -3016,7 +3025,7 @@ impl VulkanD2pMoeExpertsPlan {
         }
 
         let target_y_bf16 = y_bf16_bind.unwrap_or(b_y);
-        vk.record_moe_topk_route_combine_d2p(
+        vk.record_moe_topk_route_combine_bf16_two_plane(
             graph,
             None,
             Some(gw_bind),
@@ -3069,7 +3078,7 @@ pub(super) struct VulkanMoeExpertsPlan {
     pub(super) captured_nodes: Mutex<Vec<Arc<VulkanCapturedHostNode>>>,
     pub(super) scratch: Option<Mutex<VulkanMoeScratch>>,
     pub(super) expert_table_buf: Option<VulkanDeviceBuffer>,
-    pub(super) d2p_plan: Option<VulkanD2pMoeExpertsPlan>,
+    pub(super) bf16_two_plane_plan: Option<VulkanBf16TwoPlaneMoeExpertsPlan>,
     pub(super) slab_buf: Option<VulkanDeviceBuffer>,
     pub(super) gu_h64_cfg: Option<VulkanMoeH64Cfg>,
     pub(super) down_h64_cfg: Option<VulkanMoeH64Cfg>,
@@ -3106,8 +3115,8 @@ impl VulkanMoeExpertsPlan {
         top_k: u32,
         torch_stage_rne: bool,
     ) -> Result<(), String> {
-        if let Some(ref d2p) = self.d2p_plan {
-            return d2p.record_into_graph(
+        if let Some(ref bf16_two_plane) = self.bf16_two_plane_plan {
+            return bf16_two_plane.record_into_graph(
                 vk, graph, b_x, b_eids, b_ew, b_y, act_d, out_d, n_tokens, top_k,
             );
         }
@@ -3470,7 +3479,7 @@ fn expand_fam_bits_to_indices(mc_fam_flags: u32, is_raw_mode: bool) -> Vec<usize
     } else {
         MC_CALL_FAM_DIRECT
             | MC_CALL_FAM_SPARSE
-            | MC_CALL_FAM_SPI8
+            | MC_CALL_FAM_SPARSE_INT8
             | MC_CALL_FAM_DYADIC
             | MC_CALL_FAM_DIRECT_FP32
             | MC_CALL_FAM_DYADIC_FP32
@@ -3480,7 +3489,7 @@ fn expand_fam_bits_to_indices(mc_fam_flags: u32, is_raw_mode: bool) -> Vec<usize
         MC_CALL_FAM_DIRECT,
         MC_CALL_FAM_DIRECT_FP32,
         MC_CALL_FAM_SPARSE,
-        MC_CALL_FAM_SPI8,
+        MC_CALL_FAM_SPARSE_INT8,
         MC_CALL_FAM_SUB64_COMP,
         MC_CALL_FAM_SUB64_CSP,
         MC_CALL_FAM_DYADIC,
@@ -3521,7 +3530,7 @@ fn expand_v3_moe_fam_indices(
 }
 
 /// Return `true` when every Matrix-Core family index in `fams` belongs to the RDNA 4 non-`FP32`
-/// integer / pre-quantized family set (`{0: RAW, 1: DIRECT, 3: SPARSE, 4: SPI8, 5: SUB64_COMP, 6: SUB64_CSP}`).
+/// integer / pre-quantized family set (`{0: RAW, 1: DIRECT, 3: SPARSE, 4: SPARSE_INT8, 5: SUB64_COMP, 6: SUB64_CSP}`).
 ///
 /// Used by: `Lsi4Runtime::{exec_moe_grouped_plan, exec_moe_experts_plan}`.
 /// Calls: `Iterator::all`.
@@ -3773,7 +3782,7 @@ impl Lsi4Runtime {
             };
 
         let post_scale =
-            combine_scales_to_int_post_scale(aux.tensor_scale_s2, aux.post_scale_f32, 1.0);
+            combine_scales_to_int_post_scale(aux.tensor_scale_secondary, aux.post_scale_f32, 1.0);
         let input_scale_inv = 1.0f32;
 
         // Case A: Single-chunk swizzled V3 payload.
@@ -4215,7 +4224,7 @@ impl Lsi4Runtime {
                     PtrLocation::Null => unreachable!(),
                 };
                 let per_e_bytes = dtype_byte_len(desc.native_dtype, m * k);
-                let alpha = aux.tensor_scale_s2 * aux.post_scale_f32;
+                let alpha = aux.tensor_scale_secondary * aux.post_scale_f32;
                 let mut descs = Vec::with_capacity(num_experts);
                 let mut native_binds = Vec::with_capacity(num_experts);
                 for eid in 0..num_experts {
@@ -5101,13 +5110,13 @@ impl Lsi4Runtime {
                     .to_vec(),
             );
             let mut gd = *gate.desc;
-            gd.tensor_scale_s2 = g_aux.tensor_scale_s2;
+            gd.tensor_scale_secondary = g_aux.tensor_scale_secondary;
             gd.post_scale_f32 = g_aux.post_scale_f32;
             let mut ud = *up.desc;
-            ud.tensor_scale_s2 = u_aux.tensor_scale_s2;
+            ud.tensor_scale_secondary = u_aux.tensor_scale_secondary;
             ud.post_scale_f32 = u_aux.post_scale_f32;
             let mut dd = *down.desc;
-            dd.tensor_scale_s2 = d_aux.tensor_scale_s2;
+            dd.tensor_scale_secondary = d_aux.tensor_scale_secondary;
             dd.post_scale_f32 = d_aux.post_scale_f32;
             let read_ext_bias = |aux: &crate::runtime::pointer_and_aux::ResolvedAux,
                                  rows: usize|
@@ -5349,15 +5358,15 @@ impl Lsi4Runtime {
                 );
                 let mut gd = *e.gate.desc;
                 gd.num_experts = 1;
-                gd.tensor_scale_s2 = g_aux.tensor_scale_s2;
+                gd.tensor_scale_secondary = g_aux.tensor_scale_secondary;
                 gd.post_scale_f32 = g_aux.post_scale_f32;
                 let mut ud = *e.up.desc;
                 ud.num_experts = 1;
-                ud.tensor_scale_s2 = u_aux.tensor_scale_s2;
+                ud.tensor_scale_secondary = u_aux.tensor_scale_secondary;
                 ud.post_scale_f32 = u_aux.post_scale_f32;
                 let mut dd = *e.down.desc;
                 dd.num_experts = 1;
-                dd.tensor_scale_s2 = d_aux.tensor_scale_s2;
+                dd.tensor_scale_secondary = d_aux.tensor_scale_secondary;
                 dd.post_scale_f32 = d_aux.post_scale_f32;
                 let read_ext_bias = |aux: &crate::runtime::pointer_and_aux::ResolvedAux,
                                      rows: usize|
@@ -7779,7 +7788,7 @@ impl Lsi4Runtime {
                 let mut sub_desc = *desc;
                 sub_desc.num_experts = 1;
                 sub_desc.m_rows = m as u32;
-                sub_desc.tensor_scale_s2 = aux.tensor_scale_s2;
+                sub_desc.tensor_scale_secondary = aux.tensor_scale_secondary;
                 sub_desc.post_scale_f32 = aux.post_scale_f32;
                 sub_desc.planes_byte_len = per_e_bytes as u64;
 
@@ -7855,7 +7864,7 @@ impl Lsi4Runtime {
 
             if !has_ext_aux {
                 let mut desc_eff = *desc;
-                desc_eff.tensor_scale_s2 = aux.tensor_scale_s2;
+                desc_eff.tensor_scale_secondary = aux.tensor_scale_secondary;
                 desc_eff.post_scale_f32 = aux.post_scale_f32;
                 cpu_vnni_moe_grouped_linear_exec(
                     &desc_eff,
@@ -8359,18 +8368,18 @@ pub(crate) fn select_raw_vulkan_moe_family(
     }
 }
 
-/// Return `true` iff `(subfmt, va_slices)` is natively decoded by `moe_bf16_fast_coop.comp`
-/// (`subfmt 0, 21, 22`, or `16` with `va_slices == 6`; never `subfmt 26..=31`).
+/// Return `true` iff `(subfmt, weight_slice_count)` is natively decoded by `moe_bf16_fast_coop.comp`
+/// (`subfmt 0, 21, 22`, or `16` with `weight_slice_count == 6`; never `subfmt 26..=31`).
 ///
 /// Used by: `select_v3_vulkan_moe_family` and `moe_executor` unit tests.
 /// Calls: None.
 #[inline]
-fn is_vulkan_moe_bf16_fast_subfmt_ok(subfmt: u8, va_slices: u8) -> bool {
-    matches!(subfmt, 0 | 21 | 22) || (subfmt == 16 && va_slices == 6)
+fn is_vulkan_moe_bf16_fast_subfmt_ok(subfmt: u8, weight_slice_count: u8) -> bool {
+    matches!(subfmt, 0 | 21 | 22) || (subfmt == 16 && weight_slice_count == 6)
 }
 
 /// Select the canonical `VulkanMoeFamily` for a parsed compressed `MoE` projection, routing exact
-/// non-rotated `BF16` tiles (`subfmt 0, 16 (va_slices == 6), 21, 22`, `!any_h64`, and exact `BF16`
+/// non-rotated `BF16` tiles (`subfmt 0, 16 (weight_slice_count == 6), 21, 22`, `!any_h64`, and exact `BF16`
 /// inline outliers when `eff_is_strict`) onto `VulkanMoeFamily::Bf16Fast` (`moe_bf16_fast_coop.comp`,
 /// matching native raw `BF16` `MoE` and `plan_binder.rs` `allow_bf16_strict_fast`), while routing
 /// `subfmt 26..=31`, `any_h64`, or non-`BF16` outliers cleanly to `VulkanMoeFamily::StrictI64`.
@@ -8411,7 +8420,7 @@ fn select_v3_vulkan_moe_family(
         && !parsed_swiz.is_empty()
         && parsed_swiz
             .iter()
-            .all(|&(_, shdr)| is_vulkan_moe_bf16_fast_subfmt_ok(shdr.subfmt, shdr.va_slices))
+            .all(|&(_, shdr)| is_vulkan_moe_bf16_fast_subfmt_ok(shdr.subfmt, shdr.weight_slice_count))
     {
         VulkanMoeFamily::Bf16Fast
     } else if eff_is_strict && (matches!(d, LSI4_DTYPE_BF16 | LSI4_DTYPE_F16) || any_h64) {
@@ -8491,7 +8500,7 @@ impl Lsi4Runtime {
         // Combine s2 * post_scale once into (ps_sig32, ps_ef) and keep W_S2_BITS = 1.0f so
         // moe_int_* and moe_bf16/fp16/fp32/strict never double-apply s2.
         let (ps_sig32, ps_ef) =
-            encode_runtime_int_post_scale_sig32(aux.tensor_scale_s2, aux.post_scale_f32);
+            encode_runtime_int_post_scale_sig32(aux.tensor_scale_secondary, aux.post_scale_f32);
 
         let scale_ref = ctx.bind_source_ptr(
             vk,
@@ -8576,9 +8585,9 @@ impl Lsi4Runtime {
             desc_w.set_ref(VK_MOE_W_BIAS_LO, ext_bias_ref.0, ext_bias_ref.1);
             desc_w.words[VK_MOE_W_M_TOTAL_ROWS] = m_total_rows as u32;
             desc_w.words[VK_MOE_W_K_COLS] = k_cols as u32;
-            desc_w.words[VK_MOE_W_PS_SIG32] = ps_sig32;
-            desc_w.words[VK_MOE_W_PS_EXP_FLAGS] = ps_ef;
-            desc_w.words[VK_MOE_W_S2_BITS] = 0x3F80_0000u32;
+            desc_w.words[VK_MOE_W_POST_SCALE_SIG32] = ps_sig32;
+            desc_w.words[VK_MOE_W_POST_SCALE_EXP_FLAGS] = ps_ef;
+            desc_w.words[VK_MOE_W_SCALE2_BITS] = 0x3F80_0000u32;
             desc_w.words[VK_MOE_W_DTYPES_PK] = (d as u32)
                 | ((bias_dt as u32) << 8)
                 | (vulkan_moe_family_id(fam) << 16)
@@ -8713,15 +8722,15 @@ impl Lsi4Runtime {
         desc_w.set_ref(VK_MOE_W_SCALE_LO, scale_ref.0, scale_ref.1);
         desc_w.set_ref(VK_MOE_W_QZEROS_LO, qz_ref.0, qz_ref.1);
         desc_w.set_ref(VK_MOE_W_G_IDX_LO, gi_ref.0, gi_ref.1);
-        desc_w.set_ref(VK_MOE_W_CSR_RO_LO, csr_ro_ref.0, csr_ro_ref.1);
-        desc_w.set_ref(VK_MOE_W_CSR_CK_LO, csr_ck_ref.0, csr_ck_ref.1);
-        desc_w.set_ref(VK_MOE_W_CSR_CV_LO, csr_cv_ref.0, csr_cv_ref.1);
+        desc_w.set_ref(VK_MOE_W_CSR_ROW_OFF_LO, csr_ro_ref.0, csr_ro_ref.1);
+        desc_w.set_ref(VK_MOE_W_CSR_COL_IDX_LO, csr_ck_ref.0, csr_ck_ref.1);
+        desc_w.set_ref(VK_MOE_W_CSR_VALS_LO, csr_cv_ref.0, csr_cv_ref.1);
         desc_w.set_ref(VK_MOE_W_BIAS_LO, bias_ref.0, bias_ref.1);
         desc_w.words[VK_MOE_W_M_TOTAL_ROWS] = m_total_rows as u32;
         desc_w.words[VK_MOE_W_K_COLS] = k_cols as u32;
-        desc_w.words[VK_MOE_W_PS_SIG32] = ps_sig32;
-        desc_w.words[VK_MOE_W_PS_EXP_FLAGS] = ps_ef;
-        desc_w.words[VK_MOE_W_S2_BITS] = 0x3F80_0000u32;
+        desc_w.words[VK_MOE_W_POST_SCALE_SIG32] = ps_sig32;
+        desc_w.words[VK_MOE_W_POST_SCALE_EXP_FLAGS] = ps_ef;
+        desc_w.words[VK_MOE_W_SCALE2_BITS] = 0x3F80_0000u32;
         desc_w.words[VK_MOE_W_DTYPES_PK] = (d as u32)
             | ((bias_dt as u32) << 8)
             | (vulkan_moe_family_id(fam) << 16)
@@ -8748,9 +8757,9 @@ impl Lsi4Runtime {
                 let scf = ((cfg4 >> 8) & 0xFF) as u8;
                 scf == TILE_SCALE_EXP8_16
                     && ((fam == VulkanMoeFamily::Bf16Fast
-                        && subfmt == TILE_SUBFMT_PRELIM1_BF16_11B)
+                        && subfmt == TILE_SUBFMT_BF16_8OCT_11BIT)
                         || (fam == VulkanMoeFamily::Fp16Fast
-                            && subfmt == TILE_SUBFMT_PRELIM1_FP16_14B))
+                            && subfmt == TILE_SUBFMT_FP16_8OCT_14BIT))
             };
         let h64_spec = if fam == VulkanMoeFamily::IntQuant && parsed.any_h64 {
             Some((parsed.sign_mask_bytes, parsed.sign_seed_u64, parsed.transform_kind))
@@ -8833,15 +8842,15 @@ impl Lsi4Runtime {
     }
 
     /// Extract `slices.len()` row ranges `[(row_start, slice_m)]` from a `BF16` `subfmt 32` or
-    /// `BF16` `Passthrough` projection into clean-room `D2pMoeProjWeight` handles.
-    fn extract_d2p_moe_proj_slices(
+    /// `BF16` `Passthrough` projection into clean-room `Bf16TwoPlaneMoeProjWeight` handles.
+    fn extract_bf16_two_plane_moe_proj_slices(
         &self,
         vk: &VulkanBackend,
         inp: Lsi4MoeProjInput<'_>,
         total_rows: usize,
         k_cols: usize,
         slices: &[(usize, usize)],
-    ) -> Result<Option<(Vec<D2pMoeProjWeight>, usize)>, String> {
+    ) -> Result<Option<(Vec<Bf16TwoPlaneMoeProjWeight>, usize)>, String> {
         if inp.desc.native_dtype != LSI4_DTYPE_BF16
             || total_rows == 0
             || k_cols == 0
@@ -8861,7 +8870,7 @@ impl Lsi4Runtime {
         if aux.gptq_k_major || !aux.scale_ptr.is_null() || !aux.qzeros_ptr.is_null() {
             return Ok(None);
         }
-        let post_scale = aux.tensor_scale_s2 * aux.post_scale_f32;
+        let post_scale = aux.tensor_scale_secondary * aux.post_scale_f32;
         let planes_loc =
             classify_ptr_safe_with_vk(inp.planes_ptr, inp.mem_flags, hip_ref, Some(vk));
 
@@ -8892,7 +8901,7 @@ impl Lsi4Runtime {
             if e > bytes.len() {
                 return Ok((None, 0));
             }
-            let buf = vk.create_ro_bytes_padded("vk_d2p_moe_bias", &bytes[s..e])?;
+            let buf = vk.create_ro_bytes_padded("vk_bf16_two_plane_moe_bias", &bytes[s..e])?;
             Ok((Some(Arc::new(buf)), dt))
         };
 
@@ -8916,7 +8925,7 @@ impl Lsi4Runtime {
                     }
                     PtrLocation::Host => {
                         let s = unsafe { std::slice::from_raw_parts(raw_ptr as *const u8, raw_len) };
-                        let buf = Arc::new(vk.create_ro_bytes_padded("vk_d2p_moe_raw", s)?);
+                        let buf = Arc::new(vk.create_ro_bytes_padded("vk_bf16_two_plane_moe_raw", s)?);
                         let bind = VulkanBackend::buf_binding(&buf);
                         (Some(buf), None, bind)
                     }
@@ -8925,7 +8934,7 @@ impl Lsi4Runtime {
                 let mut out = Vec::with_capacity(slices.len());
                 for &(row_start, slice_m) in slices {
                     let (bias_buf, bias_dtype) = slice_bias(&bias_full, row_start, slice_m)?;
-                    out.push(D2pMoeProjWeight::Bf16Passthrough {
+                    out.push(Bf16TwoPlaneMoeProjWeight::Bf16Passthrough {
                         _backing_buf: backing_buf.clone(),
                         _backing_dma: backing_dma.clone(),
                         raw_bind,
@@ -8941,7 +8950,7 @@ impl Lsi4Runtime {
             }
         }
 
-        // 2. Uniform `TILE_SUBFMT_BF16_D2P_PM4` (`subfmt 32`).
+        // 2. Uniform `TILE_SUBFMT_BF16_TWO_PLANE_4BIT` (`subfmt 32`).
         let expected_raw = dtype_byte_len(LSI4_DTYPE_BF16, total_rows * k_cols);
         let mut planes_dmabuf: Option<Arc<VulkanImportedDmabuf>> = None;
         let mut host_slice_opt: Option<&[u8]> = None;
@@ -9002,7 +9011,7 @@ impl Lsi4Runtime {
             if (e.plane_flags & PLANE_FLAG_PLANE_B) != 0
                 || (e.plane_flags & PLANE_FLAG_CSR_PATCH) != 0
                 || (e.plane_flags & PLANE_FLAG_H64) != 0
-                || (e.plane_flags & PLANE_FLAG_SWIZZLED_EV_OD) == 0
+                || (e.plane_flags & PLANE_FLAG_SWIZZLED_EVEN_ODD) == 0
             {
                 return Ok(None);
             }
@@ -9020,9 +9029,9 @@ impl Lsi4Runtime {
         let read_slice_bytes = |off: usize, len: usize| -> Result<Vec<u8>, String> {
             let end = off
                 .checked_add(len)
-                .ok_or_else(|| "d2p moe slice offset overflow".to_string())?;
+                .ok_or_else(|| "bf16_two_plane moe slice offset overflow".to_string())?;
             if end > inp.planes_len {
-                return Err("d2p moe slice out of bounds".to_string());
+                return Err("bf16_two_plane moe slice out of bounds".to_string());
             }
             if let Some(ref dma) = planes_dmabuf {
                 let mut out = vec![0u8; len];
@@ -9036,7 +9045,7 @@ impl Lsi4Runtime {
         let s0: SwizzledTilePlaneHeader = bytemuck::pod_read_unaligned(&shdr_bytes[..32]);
         let mask = self.effective_mask_for_desc(&flat_desc);
         if s0.magic != V3_TILE_PLANE_MAGIC
-            || !is_valid_d2p_sub32_header(&e0, &s0, total_rows, k_cols)
+            || !is_valid_bf16_two_plane_header(&e0, &s0, total_rows, k_cols)
             || !swizzled_subfmt_allowed_under_mask(s0.subfmt, e0.elem_dtype, mask)
         {
             return Ok(None);
@@ -9054,10 +9063,10 @@ impl Lsi4Runtime {
         // Fast zero-reencode path for single `[M, K]` plane (`2D` per-expert).
         if slices.len() == 1 && slices[0] == (0, total_rows) {
             let backing_buf = host_slice_opt
-                .map(|hs| vk.create_ro_bytes_padded("vk_d2p_moe_planes", hs))
+                .map(|hs| vk.create_ro_bytes_padded("vk_bf16_two_plane_moe_planes", hs))
                 .transpose()?
                 .map(Arc::new);
-            let sub32 = bind_d2p_sub32_buffers(
+            let two_plane_bf16 = bind_bf16_two_plane_buffers(
                 vk,
                 backing_buf.as_deref(),
                 planes_dmabuf.as_ref(),
@@ -9067,10 +9076,10 @@ impl Lsi4Runtime {
             )?;
             let (bias_buf, bias_dtype) = slice_bias(&bias_full, 0, total_rows)?;
             return Ok(Some((
-                vec![D2pMoeProjWeight::Sub32 {
+                vec![Bf16TwoPlaneMoeProjWeight::TwoPlane {
                     _backing_buf: backing_buf,
                     _backing_dma: planes_dmabuf,
-                    sub32,
+                    two_plane_bf16,
                     bias_buf,
                     bias_dtype,
                     m: total_rows as u32,
@@ -9087,8 +9096,8 @@ impl Lsi4Runtime {
             let num_chunks_64k = k_cols.div_ceil(65_536).max(1);
             let m_pad16_total = total_rows.div_ceil(16) * 16;
             let plane_off = e0.offset_u32 as usize;
-            let tiles_abs_off = plane_off + (s0.va_offset as usize);
-            let tiles_raw_len = (s0.aux_offset - s0.va_offset) as usize;
+            let tiles_abs_off = plane_off + (s0.weight_slice_offset as usize);
+            let tiles_raw_len = (s0.aux_offset - s0.weight_slice_offset) as usize;
             let ro_abs_off = plane_off + (s0.aux_offset as usize);
             let ro_raw_len = (s0.scale_offset - s0.aux_offset) as usize;
             let csr_abs_off = plane_off + (s0.scale_offset as usize);
@@ -9107,7 +9116,7 @@ impl Lsi4Runtime {
             let (shared_tiles_buf, shared_tiles_dma, tiles_base_rel) =
                 if let Some(hs) = host_slice_opt {
                     let tb = vk.create_ro_bytes_padded(
-                        "vk_d2p_moe_shared_tiles",
+                        "vk_bf16_two_plane_moe_shared_tiles",
                         &hs[tiles_abs_off..tiles_abs_off + tiles_raw_len],
                     )?;
                     (Some(Arc::new(tb)), None, 0u64)
@@ -9129,8 +9138,8 @@ impl Lsi4Runtime {
             for &(row_start, slice_m) in slices {
                 let tile_m0 = row_start / 16;
                 let tile_m1 = (row_start + slice_m) / 16;
-                let t_off = tile_m0 * bpr * D2P_PM4_TILE_BYTES;
-                let t_len = (tile_m1 - tile_m0) * bpr * D2P_PM4_TILE_BYTES;
+                let t_off = tile_m0 * bpr * BF16_TWO_PLANE_4BIT_TILE_BYTES;
+                let t_len = (tile_m1 - tile_m0) * bpr * BF16_TWO_PLANE_4BIT_TILE_BYTES;
                 let rel = tiles_base_rel + (t_off as u64);
                 let (t_slice, t_rel, t_backing_buf, t_backing_dma) =
                     if ((base_off + rel) % align) == 0 {
@@ -9143,12 +9152,12 @@ impl Lsi4Runtime {
                     } else if let Some(hs) = host_slice_opt {
                         let s = tiles_abs_off + t_off;
                         let tb = vk.create_ro_bytes_padded(
-                            "vk_d2p_moe_exp_tiles",
+                            "vk_bf16_two_plane_moe_exp_tiles",
                             &hs[s..s + t_len],
                         )?;
                         (Some(tb), 0, None, None)
                     } else {
-                        let dst = vk.create_rw_zero_buf("vk_d2p_moe_exp_tiles", t_len.max(16))?;
+                        let dst = vk.create_rw_zero_buf("vk_bf16_two_plane_moe_exp_tiles", t_len.max(16))?;
                         if t_len > 0 {
                             let mut g = vk.create_reusable_graph()?;
                             g.begin(false)?;
@@ -9174,19 +9183,19 @@ impl Lsi4Runtime {
                 }
                 exp_ro.push(exp_csr.len() as u32);
                 let ro_buf = vk.create_ro_bytes_padded(
-                    "vk_d2p_moe_exp_ro",
+                    "vk_bf16_two_plane_moe_exp_ro",
                     bytemuck::cast_slice(&exp_ro),
                 )?;
                 let csr_len = (exp_csr.len() * 4).max(16) as u64;
                 let csr_buf = if exp_csr.is_empty() {
-                    vk.create_rw_zero_buf("vk_d2p_moe_exp_csr", 16)?
+                    vk.create_rw_zero_buf("vk_bf16_two_plane_moe_exp_csr", 16)?
                 } else {
                     vk.create_ro_bytes_padded(
-                        "vk_d2p_moe_exp_csr",
+                        "vk_bf16_two_plane_moe_exp_csr",
                         bytemuck::cast_slice(&exp_csr),
                     )?
                 };
-                let sub32 = D2pSub32Buffers {
+                let two_plane_bf16 = Bf16TwoPlaneBuffers {
                     tiles_slice: t_slice,
                     row_offs_slice: Some(ro_buf),
                     row_csr_slice: Some(csr_buf),
@@ -9198,10 +9207,10 @@ impl Lsi4Runtime {
                     row_csr_len: csr_len,
                 };
                 let (bias_buf, bias_dtype) = slice_bias(&bias_full, row_start, slice_m)?;
-                out.push(D2pMoeProjWeight::Sub32 {
+                out.push(Bf16TwoPlaneMoeProjWeight::TwoPlane {
                     _backing_buf: t_backing_buf,
                     _backing_dma: t_backing_dma,
-                    sub32,
+                    two_plane_bf16,
                     bias_buf,
                     bias_dtype,
                     m: slice_m as u32,
@@ -9214,7 +9223,7 @@ impl Lsi4Runtime {
 
         // Non-16-aligned 3D stacked fallback (e.g. odd `inter_dim` on `is_fused_gate_up`):
         // decode once bit-exact via `decode_swizzled_tile_plane_blocks` and re-encode each slice
-        // losslessly via `encode_matrix_bf16_d2p_pm4`.
+        // losslessly via `encode_matrix_bf16_two_plane_4bit`.
         let pslice = read_slice_bytes(e0.offset_u32 as usize, e0.byte_len_u32 as usize)?;
         let bpr = k_cols.div_ceil(64);
         let mut raw_bytes = vec![0u8; total_rows * k_cols * 2];
@@ -9236,19 +9245,19 @@ impl Lsi4Runtime {
             let s_b = row_start * k_cols * 2;
             let e_b = (row_start + slice_m) * k_cols * 2;
             let (pdata, _, _) =
-                encode_matrix_bf16_d2p_pm4(&raw_bytes[s_b..e_b], slice_m, k_cols, false, false);
+                encode_matrix_bf16_two_plane_4bit(&raw_bytes[s_b..e_b], slice_m, k_cols, false, false);
             let s_e = parse_swizzled_tile_plane_header(&pdata)?;
             let e_e = V3PlaneEntry {
                 tier_id: 4,
-                plane_flags: PLANE_FLAG_SWIZZLED_EV_OD,
+                plane_flags: PLANE_FLAG_SWIZZLED_EVEN_ODD,
                 elem_dtype: DtypeCode::I8 as u8,
                 encoding: crate::common::gpu_abi_layout::ENC_SWIZZLED_INT8,
                 offset_u32: 0,
                 byte_len_u32: pdata.len() as u32,
                 elem_count: (slice_m * k_cols) as u32,
             };
-            let backing = Arc::new(vk.create_ro_bytes_padded("vk_d2p_moe_reenc", &pdata)?);
-            let sub32 = bind_d2p_sub32_buffers(
+            let backing = Arc::new(vk.create_ro_bytes_padded("vk_bf16_two_plane_moe_reenc", &pdata)?);
+            let two_plane_bf16 = bind_bf16_two_plane_buffers(
                 vk,
                 Some(&backing),
                 None,
@@ -9257,10 +9266,10 @@ impl Lsi4Runtime {
                 &s_e,
             )?;
             let (bias_buf, bias_dtype) = slice_bias(&bias_full, row_start, slice_m)?;
-            out.push(D2pMoeProjWeight::Sub32 {
+            out.push(Bf16TwoPlaneMoeProjWeight::TwoPlane {
                 _backing_buf: Some(backing),
                 _backing_dma: None,
-                sub32,
+                two_plane_bf16,
                 bias_buf,
                 bias_dtype,
                 m: slice_m as u32,
@@ -9272,7 +9281,7 @@ impl Lsi4Runtime {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn try_build_vulkan_d2p_moe_experts_plan_stacked(
+    fn try_build_vulkan_bf16_two_plane_moe_experts_plan_stacked(
         &self,
         vk: &VulkanBackend,
         gate: Lsi4MoeProjInput<'_>,
@@ -9297,7 +9306,7 @@ impl Lsi4Runtime {
                 gu_slices.push((eid * 2 * inter_dim, inter_dim));
                 gu_slices.push((eid * 2 * inter_dim + inter_dim, inter_dim));
             }
-            let Some((both, ups)) = self.extract_d2p_moe_proj_slices(
+            let Some((both, ups)) = self.extract_bf16_two_plane_moe_proj_slices(
                 vk,
                 gate,
                 num_experts * 2 * inter_dim,
@@ -9319,7 +9328,7 @@ impl Lsi4Runtime {
         } else {
             let sep_slices: Vec<(usize, usize)> =
                 (0..num_experts).map(|eid| (eid * inter_dim, inter_dim)).collect();
-            let Some((gs, g_ups)) = self.extract_d2p_moe_proj_slices(
+            let Some((gs, g_ups)) = self.extract_bf16_two_plane_moe_proj_slices(
                 vk,
                 gate,
                 num_experts * inter_dim,
@@ -9329,7 +9338,7 @@ impl Lsi4Runtime {
             else {
                 return Ok(None);
             };
-            let Some((us, u_ups)) = self.extract_d2p_moe_proj_slices(
+            let Some((us, u_ups)) = self.extract_bf16_two_plane_moe_proj_slices(
                 vk,
                 up,
                 num_experts * inter_dim,
@@ -9346,7 +9355,7 @@ impl Lsi4Runtime {
         let down_slices: Vec<(usize, usize)> = (0..num_experts)
             .map(|eid| (eid * hidden_dim, hidden_dim))
             .collect();
-        let Some((downs_vec, d_ups)) = self.extract_d2p_moe_proj_slices(
+        let Some((downs_vec, d_ups)) = self.extract_bf16_two_plane_moe_proj_slices(
             vk,
             down,
             num_experts * hidden_dim,
@@ -9364,7 +9373,7 @@ impl Lsi4Runtime {
             .zip(ups_vec.into_iter())
             .zip(downs_vec.into_iter())
         {
-            entries.push(D2pMoeExpertEntry {
+            entries.push(Bf16TwoPlaneMoeExpertEntry {
                 gate: g,
                 up: u,
                 down: d,
@@ -9376,7 +9385,7 @@ impl Lsi4Runtime {
             captured_nodes: Mutex::new(Vec::new()),
             scratch: None,
             expert_table_buf: None,
-            d2p_plan: Some(VulkanD2pMoeExpertsPlan::new_with_preinit(
+            bf16_two_plane_plan: Some(VulkanBf16TwoPlaneMoeExpertsPlan::new_with_preinit(
                 vk,
                 entries,
                 num_experts as u32,
@@ -9401,7 +9410,7 @@ impl Lsi4Runtime {
         }))
     }
 
-    fn try_build_vulkan_d2p_moe_experts_plan_per_expert(
+    fn try_build_vulkan_bf16_two_plane_moe_experts_plan_per_expert(
         &self,
         vk: &VulkanBackend,
         experts: &[Lsi4MoeExpertTriplet<'_>],
@@ -9415,7 +9424,7 @@ impl Lsi4Runtime {
         let mut entries = Vec::with_capacity(num_experts);
         let mut unique_uploads = 0usize;
         for e in experts {
-            let Some((mut g_vec, g_ups)) = self.extract_d2p_moe_proj_slices(
+            let Some((mut g_vec, g_ups)) = self.extract_bf16_two_plane_moe_proj_slices(
                 vk,
                 e.gate,
                 inter_dim,
@@ -9425,7 +9434,7 @@ impl Lsi4Runtime {
             else {
                 return Ok(None);
             };
-            let Some((mut u_vec, u_ups)) = self.extract_d2p_moe_proj_slices(
+            let Some((mut u_vec, u_ups)) = self.extract_bf16_two_plane_moe_proj_slices(
                 vk,
                 e.up,
                 inter_dim,
@@ -9435,7 +9444,7 @@ impl Lsi4Runtime {
             else {
                 return Ok(None);
             };
-            let Some((mut d_vec, d_ups)) = self.extract_d2p_moe_proj_slices(
+            let Some((mut d_vec, d_ups)) = self.extract_bf16_two_plane_moe_proj_slices(
                 vk,
                 e.down,
                 hidden_dim,
@@ -9446,7 +9455,7 @@ impl Lsi4Runtime {
                 return Ok(None);
             };
             unique_uploads += g_ups + u_ups + d_ups;
-            entries.push(D2pMoeExpertEntry {
+            entries.push(Bf16TwoPlaneMoeExpertEntry {
                 gate: g_vec.pop().unwrap(),
                 up: u_vec.pop().unwrap(),
                 down: d_vec.pop().unwrap(),
@@ -9458,7 +9467,7 @@ impl Lsi4Runtime {
             captured_nodes: Mutex::new(Vec::new()),
             scratch: None,
             expert_table_buf: None,
-            d2p_plan: Some(VulkanD2pMoeExpertsPlan::new_with_preinit(
+            bf16_two_plane_plan: Some(VulkanBf16TwoPlaneMoeExpertsPlan::new_with_preinit(
                 vk,
                 entries,
                 num_experts as u32,
@@ -9495,7 +9504,7 @@ impl Lsi4Runtime {
         inter_dim: usize,
         hidden_dim: usize,
     ) -> Result<Option<VulkanMoeExpertsPlan>, String> {
-        if let Some(d2p_plan) = self.try_build_vulkan_d2p_moe_experts_plan_stacked(
+        if let Some(bf16_two_plane_plan) = self.try_build_vulkan_bf16_two_plane_moe_experts_plan_stacked(
             vk,
             gate,
             up,
@@ -9505,7 +9514,7 @@ impl Lsi4Runtime {
             inter_dim,
             hidden_dim,
         )? {
-            return Ok(Some(d2p_plan));
+            return Ok(Some(bf16_two_plane_plan));
         }
         if (num_experts > 1 || is_fused_gate_up) && ((inter_dim % 16) != 0 || (hidden_dim % 16) != 0)
         {
@@ -9644,7 +9653,7 @@ impl Lsi4Runtime {
             captured_nodes: Mutex::new(Vec::new()),
             scratch: Some(Mutex::new(scratch)),
             expert_table_buf: Some(expert_table_buf),
-            d2p_plan: None,
+            bf16_two_plane_plan: None,
             slab_buf,
             gu_h64_cfg,
             down_h64_cfg,
@@ -9670,10 +9679,10 @@ impl Lsi4Runtime {
         inter_dim: usize,
         hidden_dim: usize,
     ) -> Result<Option<VulkanMoeExpertsPlan>, String> {
-        if let Some(d2p_plan) = self.try_build_vulkan_d2p_moe_experts_plan_per_expert(
+        if let Some(bf16_two_plane_plan) = self.try_build_vulkan_bf16_two_plane_moe_experts_plan_per_expert(
             vk, experts, inter_dim, hidden_dim,
         )? {
-            return Ok(Some(d2p_plan));
+            return Ok(Some(bf16_two_plane_plan));
         }
         let num_experts = experts.len();
         let mut ctx = VulkanMoeBindCtx::new(vk.profile().use_bda);
@@ -9789,7 +9798,7 @@ impl Lsi4Runtime {
             captured_nodes: Mutex::new(Vec::new()),
             scratch: Some(Mutex::new(scratch)),
             expert_table_buf: Some(expert_table_buf),
-            d2p_plan: None,
+            bf16_two_plane_plan: None,
             slab_buf,
             gu_h64_cfg,
             down_h64_cfg,
@@ -10152,7 +10161,7 @@ mod tests {
     use super::*;
     use crate::common::gpu_abi_layout::{
         SwizzledTilePlaneHeader, V3PlaneEntry,
-        TILE_SUBFMT_BF16_SH2_SPLIT, TILE_SUBFMT_BF16_SPLIT15_6P6, TILE_SUBFMT_BF16_SPLIT8_6P5,
+        TILE_SUBFMT_BF16_SHIFTED_2BIT_OCTAVE_SPLIT, TILE_SUBFMT_BF16_SPLIT15_6P6, TILE_SUBFMT_BF16_SPLIT8_6P5,
         TILE_SUBFMT_BF16_TAPERED10, TILE_SUBFMT_BF16_TAPERED9, V3_TILE_PLANE_MAGIC,
     };
     use crate::runtime::plan_binder::is_vulkan_swiz_int_unpack_subfmt;
@@ -10162,7 +10171,7 @@ mod tests {
     ) -> (Vec<(V3PlaneEntry, SwizzledTilePlaneHeader)>, bool) {
         let mut parsed_swiz = Vec::with_capacity(subfmts.len());
         let mut all_swiz_int_unpack = !subfmts.is_empty();
-        for &(subfmt, va_slices) in subfmts {
+        for &(subfmt, weight_slice_count) in subfmts {
             if !is_vulkan_swiz_int_unpack_subfmt(subfmt) {
                 all_swiz_int_unpack = false;
             }
@@ -10179,11 +10188,11 @@ mod tests {
                 magic: V3_TILE_PLANE_MAGIC,
                 subfmt,
                 scale_fmt: TILE_SCALE_EXP8_16,
-                va_slices,
+                weight_slice_count,
                 aux_stride_64: 0,
                 tile_count: 4,
-                blks_per_row: 1,
-                va_offset: 32,
+                blocks_per_row: 1,
+                weight_slice_offset: 32,
                 scale_offset: 2080,
                 aux_offset: 2144,
                 idx_offset: 0,
@@ -10214,7 +10223,7 @@ mod tests {
                 assert_eq!(
                     fam,
                     VulkanMoeFamily::Bf16Fast,
-                    "expected Bf16Fast for strict={} subfmt={} va_slices={}",
+                    "expected Bf16Fast for strict={} subfmt={} weight_slice_count={}",
                     strict,
                     sf,
                     vas
@@ -10280,7 +10289,7 @@ mod tests {
             VulkanMoeFamily::StrictI64
         );
 
-        // Reject subfmt 16 with non-BF16 va_slices (e.g. FP16 va_slices == 7)
+        // Reject subfmt 16 with non-BF16 weight_slice_count (e.g. FP16 weight_slice_count == 7)
         let (swiz_bad16, int_bad16) = dummy_bf16_swiz_vec(&[(16, 7)]);
         for strict in [false, true] {
             assert_eq!(
@@ -10309,7 +10318,7 @@ mod tests {
                 TILE_SUBFMT_BF16_SPLIT8_6P5,
                 TILE_SUBFMT_BF16_TAPERED10,
                 TILE_SUBFMT_BF16_TAPERED9,
-                TILE_SUBFMT_BF16_SH2_SPLIT,
+                TILE_SUBFMT_BF16_SHIFTED_2BIT_OCTAVE_SPLIT,
             ] {
                 let (swiz_single, int_single) = dummy_bf16_swiz_vec(&[(sf, 4)]);
                 assert_eq!(

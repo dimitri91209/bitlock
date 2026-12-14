@@ -10,14 +10,14 @@
 #extension GL_ARB_gpu_shader_int64           : require
 #endif
 
-// gpu_vulkan/funnel/embed_dequant_d2p_bf16.comp — Pure-Integer O(1) BF16 Embedding
+// gpu_vulkan/funnel/embed_dequant_bf16_two_plane.comp — Pure-Integer O(1) BF16 Embedding
 // Gather (Mode 0) and Lossless Full-Tensor Weight Dequant Verifier (Mode 1) for
-// U-D2P-BF16(4) (pm = 4, 1,424 B/tile + 64K-Chunked Row-CSR, 0 OpTypeFloat, 0 OpUDiv).
+// BF16 two-plane (subfmt 32) (pm = 4, 1,424 B/tile + 64K-Chunked Row-CSR, 0 OpTypeFloat, 0 OpUDiv).
 //
 // Compile-time modes (0 unused bindings in either mode):
-//   - LSI4_VK_D2P_EMBED_MODE == 0 (embed_gather_d2p_bf16): reads token row IDs from
+//   - LSI4_VK_BF16_TWO_PLANE_EMBED_MODE == 0 (embed_gather_bf16_two_plane): reads token row IDs from
 //     binding 4 (token_ids_buf[item_idx]) and writes [n_items, K] BF16 rows.
-//   - LSI4_VK_D2P_EMBED_MODE == 1 (dequant_d2p_bf16_verify): reconstructs all [M, K]
+//   - LSI4_VK_BF16_TWO_PLANE_EMBED_MODE == 1 (dequant_bf16_two_plane_verify): reconstructs all [M, K]
 //     BF16 weight rows (row = item_idx) with binding 4 omitted.
 //
 // What this shader computes:
@@ -25,26 +25,26 @@
 //      gl_NumWorkGroups.y, cw on gl_GlobalInvocationID.x striding by
 //      gl_NumWorkGroups.x * LSI4_VK_SPEC_LOCAL_SIZE_X) — 0 runtime OpUDiv/OpUMod,
 //      safe for M > 65,535 and K < 2^32 (also handles gy == 1 cleanly).
-//   2. Calls Lean d2p_unpack_pa8x4_mlo3_to_bf16x2 directly (3 constant shifts,
+//   2. Calls Lean bf16_two_plane_unpack_plane_a_x4_mant_lo3_to_bf16x2 directly (3 constant shifts,
 //      0 manual j=0..3 mux ladder) to reconstruct 4 consecutive BF16 lanes.
 //   3. Enters the single 64K Row-CSR binary search and patch loop ONLY when
 //      csr_beg < csr_end, reading each matching CSR word once.
 //   4. Writes aligned uint32 pairs when (K & 1u) == 0u and col0 + 3u < K, or
-//      race-free atomic halfwords via D2P_STORE_BF16_HALFWORD on odd/tail columns.
+//      race-free atomic halfwords via BF16_TWO_PLANE_STORE_HALFWORD on odd/tail columns.
 //
 // Why its math is exact:
 //   Certified in UniversalVulkanRuntimeComplexity.lean (unpackPa8x4Mlo3ToBf16x2_32_spec,
-//   decodeBf16FromPlanesAndChunkedCsr_eq_raw16, d2p_chunked_row_csr_64k_unlimited_k_exact).
+//   decodeBf16FromPlanesAndChunkedCsr_eq_raw16, bf16_two_plane_chunked_row_csr_64k_unlimited_k_exact).
 //
 // Used by:
-//   - Vulkan U-D2P-BF16(4) embedding lookup and bitlock verify pipelines.
+//   - Vulkan BF16 two-plane (subfmt 32) embedding lookup and bitlock verify pipelines.
 //
 // Calls:
-//   - d2p_unpack_tile_etop, d2p_unpack_pa8x4_mlo3_to_bf16x2, and D2P_STORE_BF16_HALFWORD
-//     in gpu_vulkan/common/d2p_bf16_common.glsl.
+//   - bf16_two_plane_unpack_tile_etop, bf16_two_plane_unpack_plane_a_x4_mant_lo3_to_bf16x2, and BF16_TWO_PLANE_STORE_HALFWORD
+//     in gpu_vulkan/common/bf16_two_plane_common.glsl.
 
-#ifndef LSI4_VK_D2P_EMBED_MODE
-#define LSI4_VK_D2P_EMBED_MODE 0
+#ifndef LSI4_VK_BF16_TWO_PLANE_EMBED_MODE
+#define LSI4_VK_BF16_TWO_PLANE_EMBED_MODE 0
 #endif
 
 // Pure 32-bit unpack shader: never requires Int64 or DotProduct capabilities.
@@ -53,7 +53,7 @@
 #undef LSI4_VK_USE_INT_DOT
 #define LSI4_VK_USE_INT_DOT 0
 
-#include "d2p_bf16_common.glsl"
+#include "bf16_two_plane_common.glsl"
 
 LSI4_VK_DECLARE_LOCAL_SIZE_1D()
 
@@ -73,7 +73,7 @@ layout(std430, binding = 3) coherent buffer OutBf16Buf {
     uint data[];
 } out_bf16_buf;
 
-#if (LSI4_VK_D2P_EMBED_MODE == 0)
+#if (LSI4_VK_BF16_TWO_PLANE_EMBED_MODE == 0)
 layout(std430, binding = 4) readonly buffer TokenIdsBuf {
     uint data[];
 } token_ids_buf;
@@ -84,33 +84,33 @@ layout(push_constant) uniform PushConsts {
     uint K;
     uint n_items;
     uint _pad0;
-} pc;
+} push_consts;
 
 void main() {
-    if (pc.K == 0u || pc.M == 0u) {
+    if (push_consts.K == 0u || push_consts.M == 0u) {
         return;
     }
 
-    uint num_cw = (pc.K + 3u) >> 2u;
-#if (LSI4_VK_D2P_EMBED_MODE == 0)
-    uint n_eff = pc.n_items;
+    uint num_cw = (push_consts.K + 3u) >> 2u;
+#if (LSI4_VK_BF16_TWO_PLANE_EMBED_MODE == 0)
+    uint n_eff = push_consts.n_items;
 #else
-    uint n_eff = pc.M;
+    uint n_eff = push_consts.M;
 #endif
     if (n_eff == 0u) {
         return;
     }
 
     uint g_stride_x = gl_NumWorkGroups.x * LSI4_VK_SPEC_LOCAL_SIZE_X;
-    uint num_blk64 = (pc.K + 63u) >> 6u;
-    uint m_pad16 = (pc.M + 15u) & ~15u;
-    bool k_even = ((pc.K & 1u) == 0u);
+    uint num_blk64 = (push_consts.K + 63u) >> 6u;
+    uint m_pad16 = (push_consts.M + 15u) & ~15u;
+    bool k_even = ((push_consts.K & 1u) == 0u);
 
     [[dont_unroll]]
     for (uint item_idx = gl_WorkGroupID.y; item_idx < n_eff; item_idx += gl_NumWorkGroups.y) {
-#if (LSI4_VK_D2P_EMBED_MODE == 0)
+#if (LSI4_VK_BF16_TWO_PLANE_EMBED_MODE == 0)
         uint row = token_ids_buf.data[item_idx];
-        bool row_valid = (row < pc.M);
+        bool row_valid = (row < push_consts.M);
 #else
         uint row = item_idx;
         bool row_valid = true;
@@ -118,7 +118,7 @@ void main() {
         uint tile_m = row >> 4u;
         uint r_loc = row & 15u;
         uint tile_row_base = tile_m * num_blk64;
-        uint out_row_base = item_idx * pc.K;
+        uint out_row_base = item_idx * push_consts.K;
 
         [[dont_unroll]]
         for (uint cw = gl_GlobalInvocationID.x; cw < num_cw; cw += g_stride_x) {
@@ -131,16 +131,16 @@ void main() {
                 uint c_loc = col0 & 63u;
                 uint tile_base_w = (tile_row_base + blk64) * 356u;
 
-                uint etop = d2p_unpack_tile_etop(tiles_buf.data[tile_base_w + (r_loc >> 2u)], r_loc);
+                uint etop = bf16_two_plane_unpack_tile_etop(tiles_buf.data[tile_base_w + (r_loc >> 2u)], r_loc);
                 uint k0 = (r_loc << 6u) | c_loc;
-                uint pa8x4 = tiles_buf.data[tile_base_w + 4u + (k0 >> 2u)];
+                uint plane_a_u8x4 = tiles_buf.data[tile_base_w + 4u + (k0 >> 2u)];
                 uint mlo_idx = k0 >> 5u;
                 uint bit_base = k0 & 31u;
                 uint b0 = tiles_buf.data[tile_base_w + 260u + mlo_idx];
                 uint b1 = tiles_buf.data[tile_base_w + 292u + mlo_idx];
                 uint b2 = tiles_buf.data[tile_base_w + 324u + mlo_idx];
 
-                d2p_unpack_pa8x4_mlo3_to_bf16x2(etop, pa8x4, b0, b1, b2, bit_base, bf01, bf23);
+                bf16_two_plane_unpack_plane_a_x4_mant_lo3_to_bf16x2(etop, plane_a_u8x4, b0, b1, b2, bit_base, bf01, bf23);
 
                 uint ch = col0 >> 16u;
                 uint idx_off = ch * m_pad16 + row;
@@ -183,17 +183,17 @@ void main() {
             }
 
             uint out_base = out_row_base + col0;
-            if (k_even && (col0 + 3u < pc.K)) {
+            if (k_even && (col0 + 3u < push_consts.K)) {
                 uint w_idx = out_base >> 1u;
                 out_bf16_buf.data[w_idx] = bf01;
                 out_bf16_buf.data[w_idx + 1u] = bf23;
             } else {
                 [[dont_unroll]] for (uint j = 0u; j < 4u; ++j) {
-                    if (col0 + j < pc.K) {
+                    if (col0 + j < push_consts.K) {
                         uint h = (j < 2u)
                             ? ((bf01 >> ((j & 1u) << 4u)) & 0xFFFFu)
                             : ((bf23 >> ((j & 1u) << 4u)) & 0xFFFFu);
-                        D2P_STORE_BF16_HALFWORD(out_bf16_buf.data, out_base + j, h);
+                        BF16_TWO_PLANE_STORE_HALFWORD(out_bf16_buf.data, out_base + j, h);
                     }
                 }
             }

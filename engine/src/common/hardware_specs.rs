@@ -89,7 +89,7 @@ pub const CDNA_WAVEFRONT_LANES: usize = 64;
 ///
 /// Tier `0` (all-zero block, `0` operations) returns `+infinity`.
 ///
-/// Used by: `TopsTierV3::rdna4_peak_tops` and weighted effective throughput statistics.
+/// Used by: `QuantTierV3::rdna4_peak_tops` and weighted effective throughput statistics.
 /// Calls: None (table lookup).
 #[inline]
 pub const fn rdna4_v3_tier_peak_tops(tier_id: u8) -> f64 {
@@ -105,9 +105,9 @@ pub const fn rdna4_v3_tier_peak_tops(tier_id: u8) -> f64 {
     }
 }
 
-/// Look up the official AMD RDNA 4 peak throughput (`TOPS` or `TFLOPS`) for a legacy v0.2 `TopsTier` (`0..=7`).
+/// Look up the official AMD RDNA 4 peak throughput (`TOPS` or `TFLOPS`) for a legacy v0.2 `QuantTier` (`0..=7`).
 ///
-/// Used by: `TopsTier::rdna4_peak_tops`.
+/// Used by: `QuantTier::rdna4_peak_tops`.
 /// Calls: None (table lookup).
 #[inline]
 pub const fn rdna4_legacy_tier_peak_tops(tier_id: u8) -> f64 {

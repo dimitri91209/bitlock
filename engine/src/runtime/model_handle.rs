@@ -16,7 +16,7 @@
 //! `crate::backends::cpu`, and `crate::runtime::plan_binder::Lsi4Runtime`.
 
 use crate::backends::cpu::{decode_scale_f32, decode_scale_f64};
-use crate::codec::cascade_selector::decode_tcas_v3_with_dtype;
+use crate::codec::cascade_selector::decode_bitlock_v3_with_dtype;
 use crate::common::binary_io::fadvise_dontneed_range;
 use crate::common::dtypes::{
     dtype_byte_len, DtypeCode, LSI4_DTYPE_F64, LSI4_DTYPE_I32, LSI4_DTYPE_NVFP4, LSI4_DTYPE_U32,
@@ -24,9 +24,9 @@ use crate::common::dtypes::{
 };
 use crate::common::gpu_abi_layout::{
     pack_multi_chunk_v3, wrap_single_plane_v3, Lsi4AuxTensors, Lsi4RuntimeOpts, TensorRuntimeDesc,
-    CODEC_TCAS_V3, DESC_FLAG_HAS_BIAS, DESC_FLAG_HAS_QZEROS, DESC_FLAG_HAS_SCALE,
+    CODEC_BITLOCK_V3, DESC_FLAG_HAS_BIAS, DESC_FLAG_HAS_QZEROS, DESC_FLAG_HAS_SCALE,
     DESC_FLAG_HAS_SCALE2, DESC_FLAG_IS_MULTI_CHUNK_PLANES, DESC_FLAG_IS_PASSTHROUGH,
-    ENC_PASSTHROUGH, ENC_TCAS_V2_COMPAT, LSI4_AUX_MEM_HOST, LSI4_DESC_MAGIC_V3, LSI4_MEM_ALL_HOST,
+    ENC_PASSTHROUGH, ENC_LEGACY_CASCADE_V2_COMPAT, LSI4_AUX_MEM_HOST, LSI4_DESC_MAGIC_V3, LSI4_MEM_ALL_HOST,
     LSI4_SCALE_BLOCK2D_INV, LSI4_SCALE_GROUP_WISE, LSI4_SCALE_PER_BLK16, LSI4_SCALE_PER_ROW,
     LSI4_SCALE_SCALAR,
 };
@@ -35,8 +35,8 @@ use crate::common::safetensors_header::{
     strip_weight_suffix,
 };
 use crate::packaging::lsi4_container::{
-    decode_chunk_payload_any, FooterChunkEntry, MmapLsi4File, CODEC_BAOST4_FLOAT,
-    CODEC_BAOST4_NVFP4, CODEC_DIRECT_NVFP4, CODEC_PASSTHROUGH, CODEC_TCAS,
+    decode_chunk_payload_any, FooterChunkEntry, MmapLsi4File, CODEC_OCTAVE_2OF4_CLZ_FLOAT,
+    CODEC_OCTAVE_2OF4_CLZ_NVFP4, CODEC_DIRECT_NVFP4, CODEC_PASSTHROUGH, CODEC_CASCADE_V2,
 };
 use crate::runtime::moe_executor::{
     Lsi4MoeExpertTriplet, Lsi4MoeExpertsPlan, Lsi4MoeGroupedPlan, Lsi4MoeProjInput,
@@ -55,7 +55,7 @@ use std::sync::{Arc, Mutex};
 /// Backing on-disk storage descriptor for a single `.safetensors` byte range or `.lsi4` chunk sequence.
 ///
 /// Used by: `Lsi4TensorHandle`, `parse_safetensors_locs`, and `Lsi4ModelHandle::open`.
-/// Calls: `fadvise_dontneed_range`, `MmapLsi4File::chunk_payload_slice_v3`, `decode_tcas_v3_with_dtype`,
+/// Calls: `fadvise_dontneed_range`, `MmapLsi4File::chunk_payload_slice_v3`, `decode_bitlock_v3_with_dtype`,
 /// `decode_chunk_payload_any`.
 #[derive(Clone)]
 enum TensorSource {
@@ -116,7 +116,7 @@ impl TensorSource {
     /// page cache (`POSIX_FADV_DONTNEED` / `MmapLsi4File::dontneed_range`) immediately afterward.
     ///
     /// Used by: `Self::read_companion_bytes`, `Lsi4ModelHandle::open`, and `Lsi4ModelHandle::load_tensor_planes_ex`.
-    /// Calls: `File::open`, `fadvise_dontneed_range`, `decode_tcas_v3_with_dtype`, `decode_chunk_payload_any`.
+    /// Calls: `File::open`, `fadvise_dontneed_range`, `decode_bitlock_v3_with_dtype`, `decode_chunk_payload_any`.
     fn read_raw_bytes(&self) -> Result<Vec<u8>, String> {
         match self {
             TensorSource::Safetensors {
@@ -139,7 +139,7 @@ impl TensorSource {
                 let mut tmp = Vec::new();
                 for fe in chunks {
                     let (chdr, raw_len, pslice) = mmap.chunk_payload_slice_v3(fe)?;
-                    if chdr.base.codec == CODEC_TCAS_V3 {
+                    if chdr.base.codec == CODEC_BITLOCK_V3 {
                         let dt = DtypeCode::from_u8(chdr.base.dtype_code).ok_or_else(|| {
                             format!("unsupported .lsi4 V3 dtype {}", chdr.base.dtype_code)
                         })?;
@@ -149,7 +149,7 @@ impl TensorSource {
                             chdr.base.num_elems as usize
                         };
                         tmp.clear();
-                        decode_tcas_v3_with_dtype(dt, n_elems, 0, pslice, &mut tmp)?;
+                        decode_bitlock_v3_with_dtype(dt, n_elems, 0, pslice, &mut tmp)?;
                         raw.extend_from_slice(&tmp);
                     } else if chdr.base.codec == CODEC_PASSTHROUGH
                         || chdr.base.codec == CODEC_DIRECT_NVFP4
@@ -627,7 +627,7 @@ fn build_owned_model_aux(
             if comp.scale2_is_inv && s2_f64 != 0.0 {
                 s2_f64 = 1.0 / s2_f64;
             }
-            desc.tensor_scale_s2 = 1.0;
+            desc.tensor_scale_secondary = 1.0;
             if let Some(sb) = scale_vec_opt.take() {
                 let elem_b = dtype_byte_len(scale_dtype, 1).max(1);
                 let n_elems = sb.len() / elem_b;
@@ -1008,9 +1008,9 @@ impl Lsi4ModelHandle {
                             all_passthrough = false;
                         }
                         total_raw_bytes += raw_len as u64;
-                        raw_or_single_len += if chdr.base.codec == CODEC_TCAS {
+                        raw_or_single_len += if chdr.base.codec == CODEC_CASCADE_V2 {
                             (24 + pslice.len()) as u64
-                        } else if chdr.base.codec == CODEC_TCAS_V3
+                        } else if chdr.base.codec == CODEC_BITLOCK_V3
                             || chdr.base.codec == CODEC_PASSTHROUGH
                         {
                             pslice.len() as u64
@@ -1024,7 +1024,7 @@ impl Lsi4ModelHandle {
                     || (chunks.len() == 1
                         && matches!(
                             single_codec,
-                            CODEC_BAOST4_FLOAT | CODEC_BAOST4_NVFP4 | CODEC_DIRECT_NVFP4
+                            CODEC_OCTAVE_2OF4_CLZ_FLOAT | CODEC_OCTAVE_2OF4_CLZ_NVFP4 | CODEC_DIRECT_NVFP4
                         ))
                 {
                     desc.flags |= DESC_FLAG_IS_PASSTHROUGH;
@@ -1152,9 +1152,9 @@ impl Lsi4ModelHandle {
                 {
                     let fe = &chunks[0];
                     let (chdr, raw_len, pslice) = mmap.chunk_payload_slice_v3(fe)?;
-                    let v3 = if chdr.base.codec == CODEC_TCAS_V3 {
+                    let v3 = if chdr.base.codec == CODEC_BITLOCK_V3 {
                         pslice.to_vec()
-                    } else if chdr.base.codec == CODEC_TCAS {
+                    } else if chdr.base.codec == CODEC_CASCADE_V2 {
                         let elem_cnt = if DtypeCode::from_u8(chdr.base.dtype_code)
                             .is_some_and(|d| d.is_packed_4bit())
                         {
@@ -1166,7 +1166,7 @@ impl Lsi4ModelHandle {
                             5,
                             0,
                             chdr.base.dtype_code,
-                            ENC_TCAS_V2_COMPAT,
+                            ENC_LEGACY_CASCADE_V2_COMPAT,
                             elem_cnt,
                             pslice,
                         )
@@ -1191,9 +1191,9 @@ impl Lsi4ModelHandle {
                     for fe in chunks {
                         let (chdr, raw_len, pslice) = mmap.chunk_payload_slice_v3(fe)?;
                         let orig_rows = (chdr.base.num_elems as usize / k_cols).max(1) as u32;
-                        let part = if chdr.base.codec == CODEC_TCAS_V3 {
+                        let part = if chdr.base.codec == CODEC_BITLOCK_V3 {
                             pslice.to_vec()
-                        } else if chdr.base.codec == CODEC_TCAS {
+                        } else if chdr.base.codec == CODEC_CASCADE_V2 {
                             let elem_cnt = if DtypeCode::from_u8(chdr.base.dtype_code)
                                 .is_some_and(|d| d.is_packed_4bit())
                             {
@@ -1205,7 +1205,7 @@ impl Lsi4ModelHandle {
                                 5,
                                 0,
                                 chdr.base.dtype_code,
-                                ENC_TCAS_V2_COMPAT,
+                                ENC_LEGACY_CASCADE_V2_COMPAT,
                                 elem_cnt,
                                 pslice,
                             )
@@ -1736,8 +1736,8 @@ mod tests {
             lsi4_model_close, lsi4_model_open, lsi4_tensor_lookup,
         };
         use crate::codec::{
-            csr_patch_record_bytes, decode_tcas_v3, encode_tcas_v3, parse_v3_payload_directory,
-            AccuracyMode, DtypeCode, TcasV3EncodeSpec, TensorRole,
+            csr_patch_record_bytes, decode_bitlock_v3, encode_bitlock_v3, parse_v3_payload_directory,
+            AccuracyMode, DtypeCode, BitLockV3EncodeSpec, TensorRole,
         };
         use std::ffi::CString;
 
@@ -1754,8 +1754,8 @@ mod tests {
         for &v in &w_f64 {
             raw_w.extend_from_slice(&v.to_le_bytes());
         }
-        let enc = encode_tcas_v3(
-            &TcasV3EncodeSpec {
+        let enc = encode_bitlock_v3(
+            &BitLockV3EncodeSpec {
                 native_dtype: DtypeCode::F64,
                 role: TensorRole::LinearWeight2D,
                 m_rows: m as u32,
@@ -1775,7 +1775,7 @@ mod tests {
         assert_eq!(csr_e.elem_dtype, LSI4_DTYPE_F64);
         assert_eq!(csr_patch_record_bytes(csr_e.elem_dtype), 12);
         let mut dec = Vec::new();
-        decode_tcas_v3(&enc.desc, &enc.payload, &mut dec).unwrap();
+        decode_bitlock_v3(&enc.desc, &enc.payload, &mut dec).unwrap();
         assert_eq!(dec, raw_w);
 
         // 2. Ephemeral RAM-backed two-shard checkpoint proving 0 post-open companion disk reads.

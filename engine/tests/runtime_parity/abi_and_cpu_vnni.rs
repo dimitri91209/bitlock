@@ -9,7 +9,7 @@
 //! Used by: `crate::runtime_parity` (`cargo test --test runtime_kernel_parity`).
 //! Calls: `crate::common::{EphemeralTestDir, GPU_TEST_MUTEX, assert_runtime_opts_and_aux_abi,
 //! assert_tensor_runtime_desc_abi_64b, encode_f32_to_bytes, gpu_is_idle, pack_4bit}`,
-//! `lsi4::cpu_matmul`, `lsi4::gpu_vulkan`, `lsi4::runtime_exec`, and `lsi4::tops_cascade`.
+//! `lsi4::cpu_matmul`, `lsi4::gpu_vulkan`, `lsi4::runtime_exec`, and `lsi4::codec`.
 
 use crate::common::{
     assert_runtime_opts_and_aux_abi, assert_tensor_runtime_desc_abi_64b, encode_f32_to_bytes,
@@ -38,21 +38,21 @@ use lsi4::runtime_exec::{
     LSI4_DTYPE_I4_PACKED, LSI4_DTYPE_I64, LSI4_DTYPE_I8, LSI4_DTYPE_NVFP4, LSI4_DTYPE_UE4M3,
     LSI4_MEM_ALL_HOST,
 };
-use lsi4::tops_cascade::{
-    block64_rademacher_signs, decode_tcas_v3, e2m1_nib_to_f32,
-    encode_canonical_gptq_awq_matrix_core, encode_canonical_nvfp4_matrix_core, encode_tcas_v3,
+use lsi4::codec::{
+    block64_rademacher_signs, decode_bitlock_v3, e2m1_nib_to_f32,
+    encode_canonical_gptq_awq_matrix_core, encode_canonical_nvfp4_matrix_core, encode_bitlock_v3,
     f16_bits_to_f32, f32_to_bf16_bits_rne_nan_safe, f32_to_f16_bits_rne_safe,
     f32_to_ue4m3_byte_exact, fwht64_i32_unscaled, parse_swizzled_tile_plane_header,
     parse_v3_payload_directory, sign_extend_i4, v3_plane_slice, AccuracyMode, DisabledDtypesMask,
-    DtypeCode, SwizzledTilePlaneHeader, TcasV3EncodeSpec, TensorRole, TensorRuntimeDesc,
-    TransformKind, V3PayloadHeader, V3PlaneEntry, DESC_FLAG_EV_OD_SINGLEBUF,
+    DtypeCode, SwizzledTilePlaneHeader, BitLockV3EncodeSpec, TensorRole, TensorRuntimeDesc,
+    TransformKind, V3PayloadHeader, V3PlaneEntry, DESC_FLAG_EVEN_ODD_SINGLEBUF,
     DESC_FLAG_HAS_SIGN_MASK,
-    DESC_FLAG_IS_PASSTHROUGH, DESC_FLAG_USE_24_XLO, ENC_SIGN_MASK, ENC_SWIZZLED_INT8,
+    DESC_FLAG_IS_PASSTHROUGH, DESC_FLAG_USE_24BIT_ACT_LOW, ENC_SIGN_MASK, ENC_SWIZZLED_INT8,
     LSI4_DESC_MAGIC_V3, PLANE_FLAG_H64, PLANE_FLAG_PLANE_B, PLANE_FLAG_SIDEBAND,
-    PLANE_FLAG_SWIZZLED_EV_OD, PLANE_ID_GPU_EXEC_META, PLANE_TIER_SIGN_MASK, TILE_SCALE_BF16_16,
+    PLANE_FLAG_SWIZZLED_EVEN_ODD, PLANE_ID_GPU_EXEC_META, PLANE_TIER_SIGN_MASK, TILE_SCALE_BF16_16,
     TILE_SCALE_BF16_PAIR_16, TILE_SCALE_EXP8_16, TILE_SCALE_F32_16, TILE_SCALE_F32_AFFINE_16,
-    TILE_SCALE_NONE, TILE_SUBFMT_T5_DIRECT_8OCT_IU8_IU4_SP4, TILE_SUBFMT_T5_DYADIC_EXPDELTA_IU8,
-    TILE_SUBFMT_T5_MEMSAVER_SM8_SH4, TILE_SUBFMT_T6_SPLIT4_28B_IU8_IU4, V3_TILE_PLANE_MAGIC,
+    TILE_SCALE_NONE, TILE_SUBFMT_DIRECT_8OCT_INT8_INT4_SPARSE4, TILE_SUBFMT_DYADIC_EXPDELTA_INT8,
+    TILE_SUBFMT_BF16_SIGN_MANT8_SHIFT4, TILE_SUBFMT_SPLIT4_28B_INT8_INT4, V3_TILE_PLANE_MAGIC,
 };
 use std::ffi::{c_void, CString};
 use std::fs;
@@ -767,7 +767,7 @@ fn assemble_test_v3_payload(block_size: u16, tag_fmt: u16, planes: Vec<TestPlane
     let mut total_size = data_start;
     let mut entries = Vec::with_capacity(planes.len());
     for p in &planes {
-        if (p.plane_flags & PLANE_FLAG_SWIZZLED_EV_OD) != 0 || p.tier_id == PLANE_ID_GPU_EXEC_META {
+        if (p.plane_flags & PLANE_FLAG_SWIZZLED_EVEN_ODD) != 0 || p.tier_id == PLANE_ID_GPU_EXEC_META {
             total_size += pad_up(total_size, 256);
         }
         let off = total_size as u32;
@@ -1017,11 +1017,11 @@ fn build_synthetic_single_tile_v3_payload(
         magic: V3_TILE_PLANE_MAGIC,
         subfmt,
         scale_fmt,
-        va_slices,
+        weight_slice_count: va_slices,
         aux_stride_64: aux_s64,
         tile_count: 1,
-        blks_per_row: 1,
-        va_offset,
+        blocks_per_row: 1,
+        weight_slice_offset: va_offset,
         scale_offset,
         aux_offset,
         idx_offset: 0,
@@ -1038,7 +1038,7 @@ fn build_synthetic_single_tile_v3_payload(
         0x0050,
         vec![TestPlaneSpec {
             tier_id: 5,
-            plane_flags: PLANE_FLAG_SWIZZLED_EV_OD,
+            plane_flags: PLANE_FLAG_SWIZZLED_EVEN_ODD,
             elem_dtype: elem_dt,
             encoding: ENC_SWIZZLED_INT8,
             elem_count: 1024,
@@ -1049,15 +1049,15 @@ fn build_synthetic_single_tile_v3_payload(
     let mut desc = TensorRuntimeDesc::default();
     desc.magic_ver = LSI4_DESC_MAGIC_V3;
     desc.native_dtype = nat_dt;
-    desc.flags = DESC_FLAG_EV_OD_SINGLEBUF
+    desc.flags = DESC_FLAG_EVEN_ODD_SINGLEBUF
         | if nat_dt == LSI4_DTYPE_F32 {
-            DESC_FLAG_USE_24_XLO
+            DESC_FLAG_USE_24BIT_ACT_LOW
         } else {
             0
         };
     desc.m_rows = 16;
     desc.k_cols = 64;
-    desc.tensor_scale_s2 = 1.0;
+    desc.tensor_scale_secondary = 1.0;
     desc.post_scale_f32 = 1.0;
     desc.input_scale_f32 = 1.0;
     desc.planes_byte_len = payload.len() as u64;
@@ -1065,7 +1065,7 @@ fn build_synthetic_single_tile_v3_payload(
     let mut desc_exact = desc;
     desc_exact.native_dtype = LSI4_DTYPE_F64;
     let mut w_exact = Vec::new();
-    decode_tcas_v3(&desc_exact, &payload, &mut w_exact).unwrap();
+    decode_bitlock_v3(&desc_exact, &payload, &mut w_exact).unwrap();
     (desc, payload, w_exact, nat_dt, nat_dt)
 }
 
@@ -1183,7 +1183,7 @@ fn test_phase3e1_all_subfmts_1_to_21_and_h64_kulisch896_exact_parity() {
         );
     }
 
-    // 2. End-to-end `encode_tcas_v3` `subfmt 20` (`BF16` 8-octave + fine-zero skip + `PLANE_ID_GPU_EXEC_META`)
+    // 2. End-to-end `encode_bitlock_v3` `subfmt 20` (`BF16` 8-octave + fine-zero skip + `PLANE_ID_GPU_EXEC_META`)
     //    under Policy (A) `BF16 -> BF16` (`2`-limb `BFP16`, `64`-bit sticky `i64`, `0` flips!):
     let m64 = 64usize;
     let k256 = 256usize;
@@ -1205,14 +1205,14 @@ fn test_phase3e1_all_subfmts_1_to_21_and_h64_kulisch896_exact_parity() {
             bf16_s20.extend_from_slice(&bits.to_le_bytes());
         }
     }
-    let enc_s20 = encode_tcas_v3(
-        &TcasV3EncodeSpec {
+    let enc_s20 = encode_bitlock_v3(
+        &BitLockV3EncodeSpec {
             native_dtype: DtypeCode::BF16,
             activation_dtype: LSI4_DTYPE_BF16,
             role: TensorRole::LinearWeight2D,
             m_rows: m64 as u32,
             k_cols: k256 as u32,
-            accuracy_mode: AccuracyMode::OutputReferredBH7,
+            accuracy_mode: AccuracyMode::OutputReferred,
             bitwise_strict: false,
             ..Default::default()
         },
@@ -1226,13 +1226,13 @@ fn test_phase3e1_all_subfmts_1_to_21_and_h64_kulisch896_exact_parity() {
             &enc_s20.payload,
             ents_s20
                 .iter()
-                .find(|e| (e.plane_flags & PLANE_FLAG_SWIZZLED_EV_OD) != 0)
+                .find(|e| (e.plane_flags & PLANE_FLAG_SWIZZLED_EVEN_ODD) != 0)
                 .unwrap(),
         )
         .unwrap(),
     )
     .unwrap();
-    assert_eq!(sh_s20.subfmt, TILE_SUBFMT_T5_DIRECT_8OCT_IU8_IU4_SP4);
+    assert_eq!(sh_s20.subfmt, TILE_SUBFMT_DIRECT_8OCT_INT8_INT4_SPARSE4);
     assert_cpu_vnni_matches_kulisch_0ulp(
         "policy_a_bf16_to_bf16_subfmt20",
         &enc_s20.desc,
@@ -1275,8 +1275,8 @@ fn test_phase3e1_all_subfmts_1_to_21_and_h64_kulisch896_exact_parity() {
             bf16_s21.extend_from_slice(&bits.to_le_bytes());
         }
     }
-    let enc_s21 = encode_tcas_v3(
-        &TcasV3EncodeSpec {
+    let enc_s21 = encode_bitlock_v3(
+        &BitLockV3EncodeSpec {
             native_dtype: DtypeCode::BF16,
             activation_dtype: LSI4_DTYPE_BF16,
             role: TensorRole::LinearWeight2D,
@@ -1296,13 +1296,13 @@ fn test_phase3e1_all_subfmts_1_to_21_and_h64_kulisch896_exact_parity() {
             &enc_s21.payload,
             ents_s21
                 .iter()
-                .find(|e| (e.plane_flags & PLANE_FLAG_SWIZZLED_EV_OD) != 0)
+                .find(|e| (e.plane_flags & PLANE_FLAG_SWIZZLED_EVEN_ODD) != 0)
                 .unwrap(),
         )
         .unwrap(),
     )
     .unwrap();
-    assert_eq!(sh_s21.subfmt, TILE_SUBFMT_T5_MEMSAVER_SM8_SH4);
+    assert_eq!(sh_s21.subfmt, TILE_SUBFMT_BF16_SIGN_MANT8_SHIFT4);
     assert_cpu_vnni_matches_kulisch_0ulp(
         "subfmt21_emax0_negzero_subnormals",
         &enc_s21.desc,
@@ -1329,8 +1329,8 @@ fn test_phase3e1_all_subfmts_1_to_21_and_h64_kulisch896_exact_parity() {
             f32_s18.extend_from_slice(&(sgn | ((126u32 - de18) << 23) | mant).to_le_bytes());
         }
     }
-    let enc_s15 = encode_tcas_v3(
-        &TcasV3EncodeSpec {
+    let enc_s15 = encode_bitlock_v3(
+        &BitLockV3EncodeSpec {
             native_dtype: DtypeCode::F32,
             activation_dtype: LSI4_DTYPE_F32,
             role: TensorRole::LinearWeight2D,
@@ -1349,13 +1349,13 @@ fn test_phase3e1_all_subfmts_1_to_21_and_h64_kulisch896_exact_parity() {
             &enc_s15.payload,
             ents_s15
                 .iter()
-                .find(|e| (e.plane_flags & PLANE_FLAG_SWIZZLED_EV_OD) != 0)
+                .find(|e| (e.plane_flags & PLANE_FLAG_SWIZZLED_EVEN_ODD) != 0)
                 .unwrap(),
         )
         .unwrap(),
     )
     .unwrap();
-    assert_eq!(sh_s15.subfmt, TILE_SUBFMT_T6_SPLIT4_28B_IU8_IU4);
+    assert_eq!(sh_s15.subfmt, TILE_SUBFMT_SPLIT4_28B_INT8_INT4);
     assert_cpu_vnni_matches_kulisch_0ulp(
         "subfmt15_fp32_u128",
         &enc_s15.desc,
@@ -1367,8 +1367,8 @@ fn test_phase3e1_all_subfmts_1_to_21_and_h64_kulisch896_exact_parity() {
         &[1, 16, 32],
     );
 
-    let enc_s18 = encode_tcas_v3(
-        &TcasV3EncodeSpec {
+    let enc_s18 = encode_bitlock_v3(
+        &BitLockV3EncodeSpec {
             native_dtype: DtypeCode::F32,
             activation_dtype: LSI4_DTYPE_F32,
             role: TensorRole::LinearWeight2D,
@@ -1387,14 +1387,14 @@ fn test_phase3e1_all_subfmts_1_to_21_and_h64_kulisch896_exact_parity() {
             &enc_s18.payload,
             ents_s18
                 .iter()
-                .find(|e| (e.plane_flags & PLANE_FLAG_SWIZZLED_EV_OD) != 0)
+                .find(|e| (e.plane_flags & PLANE_FLAG_SWIZZLED_EVEN_ODD) != 0)
                 .unwrap(),
         )
         .unwrap(),
     )
     .unwrap();
-    assert_eq!(sh_s18.subfmt, TILE_SUBFMT_T5_DYADIC_EXPDELTA_IU8);
-    assert_eq!(sh_s18.va_slices, 14);
+    assert_eq!(sh_s18.subfmt, TILE_SUBFMT_DYADIC_EXPDELTA_INT8);
+    assert_eq!(sh_s18.weight_slice_count, 14);
     assert_cpu_vnni_matches_kulisch_0ulp(
         "subfmt18_fp32_dyadic_u128",
         &enc_s18.desc,
@@ -1419,7 +1419,7 @@ fn test_phase3e1_all_subfmts_1_to_21_and_h64_kulisch896_exact_parity() {
         vec![
             TestPlaneSpec {
                 tier_id: 2,
-                plane_flags: PLANE_FLAG_SWIZZLED_EV_OD | PLANE_FLAG_H64,
+                plane_flags: PLANE_FLAG_SWIZZLED_EVEN_ODD | PLANE_FLAG_H64,
                 elem_dtype: LSI4_DTYPE_I4_PACKED,
                 encoding: ENC_SWIZZLED_INT8,
                 elem_count: 1024,
@@ -1438,18 +1438,18 @@ fn test_phase3e1_all_subfmts_1_to_21_and_h64_kulisch896_exact_parity() {
     let mut explicit_h64_desc = TensorRuntimeDesc::default();
     explicit_h64_desc.magic_ver = LSI4_DESC_MAGIC_V3;
     explicit_h64_desc.native_dtype = LSI4_DTYPE_BF16;
-    explicit_h64_desc.flags = DESC_FLAG_EV_OD_SINGLEBUF | DESC_FLAG_HAS_SIGN_MASK;
+    explicit_h64_desc.flags = DESC_FLAG_EVEN_ODD_SINGLEBUF | DESC_FLAG_HAS_SIGN_MASK;
     explicit_h64_desc.m_rows = 16;
     explicit_h64_desc.k_cols = 64;
     explicit_h64_desc.sign_seed_u64 = h64_seed;
-    explicit_h64_desc.tensor_scale_s2 = 1.0;
+    explicit_h64_desc.tensor_scale_secondary = 1.0;
     explicit_h64_desc.post_scale_f32 = 1.0;
     explicit_h64_desc.input_scale_f32 = 1.0;
     explicit_h64_desc.planes_byte_len = explicit_h64_payload.len() as u64;
     let mut explicit_h64_exact_desc = explicit_h64_desc;
     explicit_h64_exact_desc.native_dtype = LSI4_DTYPE_F64;
     let mut explicit_h64_w_f64 = Vec::new();
-    decode_tcas_v3(&explicit_h64_exact_desc, &explicit_h64_payload, &mut explicit_h64_w_f64)
+    decode_bitlock_v3(&explicit_h64_exact_desc, &explicit_h64_payload, &mut explicit_h64_w_f64)
         .unwrap();
     assert_cpu_vnni_matches_kulisch_0ulp(
         "explicit_h64_subfmt3_with_sign_mask",
@@ -1462,7 +1462,7 @@ fn test_phase3e1_all_subfmts_1_to_21_and_h64_kulisch896_exact_parity() {
         &[1, 8, 16],
     );
 
-    // (5b) End-to-end `encode_tcas_v3` with `TransformKind::Wht64Dyadic` on an `H_64`-domain `4`-bit matrix
+    // (5b) End-to-end `encode_bitlock_v3` with `TransformKind::Wht64Dyadic` on an `H_64`-domain `4`-bit matrix
     //      (`z_h64 in [-5..+5]` with `max |w_nat| in [165..185] <= 255` and `gcd == 1`, so `BF16` is 100% lossless,
     //      natural `INT8` `[-128..127]` overflows, and `H_64` `subfmt 3` `512 B` wins cleanly!):
     let mut bf16_h64 = Vec::with_capacity(32 * 128 * 2);
@@ -1484,8 +1484,8 @@ fn test_phase3e1_all_subfmts_1_to_21_and_h64_kulisch896_exact_parity() {
             }
         }
     }
-    let enc_h64 = encode_tcas_v3(
-        &TcasV3EncodeSpec {
+    let enc_h64 = encode_bitlock_v3(
+        &BitLockV3EncodeSpec {
             native_dtype: DtypeCode::BF16,
             activation_dtype: LSI4_DTYPE_BF16,
             role: TensorRole::LinearWeight2D,
@@ -1531,8 +1531,8 @@ fn test_phase3e1_all_subfmts_1_to_21_and_h64_kulisch896_exact_parity() {
                 ub_bf16.extend_from_slice(&bits.to_le_bytes());
             }
         }
-        let enc_ub = encode_tcas_v3(
-            &TcasV3EncodeSpec {
+        let enc_ub = encode_bitlock_v3(
+            &BitLockV3EncodeSpec {
                 native_dtype: DtypeCode::BF16,
                 activation_dtype: LSI4_DTYPE_BF16,
                 role: TensorRole::LinearWeight2D,
@@ -1587,7 +1587,7 @@ fn test_phase3e1_all_subfmts_1_to_21_and_h64_kulisch896_exact_parity() {
     let mut gptq_exact = Vec::new();
     let mut gptq_desc_f32 = enc_gptq.desc;
     gptq_desc_f32.native_dtype = LSI4_DTYPE_F32;
-    decode_tcas_v3(&gptq_desc_f32, &enc_gptq.payload, &mut gptq_exact).unwrap();
+    decode_bitlock_v3(&gptq_desc_f32, &enc_gptq.payload, &mut gptq_exact).unwrap();
     assert_cpu_vnni_matches_kulisch_0ulp(
         "canonical_gptq_subfmt14_qz_nonzero",
         &enc_gptq.desc,
@@ -1735,11 +1735,11 @@ fn test_phase3e1_exact_funnel_and_lsi4_moe_experts_cpu_vnni_parity() {
             magic: V3_TILE_PLANE_MAGIC,
             subfmt: 7,
             scale_fmt: TILE_SCALE_F32_16,
-            va_slices: 4,
+            weight_slice_count: 4,
             aux_stride_64: 0,
             tile_count: tcount as u32,
-            blks_per_row: 1,
-            va_offset: va_off as u32,
+            blocks_per_row: 1,
+            weight_slice_offset: va_off as u32,
             scale_offset: sc_off as u32,
             aux_offset: sc_off as u32,
             idx_offset: 0,
@@ -1770,7 +1770,7 @@ fn test_phase3e1_exact_funnel_and_lsi4_moe_experts_cpu_vnni_parity() {
         }
         TestPlaneSpec {
             tier_id: 4,
-            plane_flags: PLANE_FLAG_SWIZZLED_EV_OD | pflags,
+            plane_flags: PLANE_FLAG_SWIZZLED_EVEN_ODD | pflags,
             elem_dtype: LSI4_DTYPE_I8,
             encoding: ENC_SWIZZLED_INT8,
             elem_count: (m * k) as u32,
@@ -1793,10 +1793,10 @@ fn test_phase3e1_exact_funnel_and_lsi4_moe_experts_cpu_vnni_parity() {
     let mut funnel_desc = TensorRuntimeDesc::default();
     funnel_desc.magic_ver = LSI4_DESC_MAGIC_V3;
     funnel_desc.native_dtype = LSI4_DTYPE_BF16;
-    funnel_desc.flags = DESC_FLAG_EV_OD_SINGLEBUF;
+    funnel_desc.flags = DESC_FLAG_EVEN_ODD_SINGLEBUF;
     funnel_desc.m_rows = m as u32;
     funnel_desc.k_cols = k as u32;
-    funnel_desc.tensor_scale_s2 = 1.0;
+    funnel_desc.tensor_scale_secondary = 1.0;
     funnel_desc.post_scale_f32 = 1.0;
     funnel_desc.input_scale_f32 = 1.0;
     funnel_desc.planes_byte_len = funnel_payload.len() as u64;
@@ -1916,14 +1916,14 @@ fn test_phase3e1_exact_funnel_and_lsi4_moe_experts_cpu_vnni_parity() {
             moe_bf16.extend_from_slice(&bits.to_le_bytes());
         }
     }
-    let mut enc_moe = encode_tcas_v3(
-        &TcasV3EncodeSpec {
+    let mut enc_moe = encode_bitlock_v3(
+        &BitLockV3EncodeSpec {
             native_dtype: DtypeCode::BF16,
             activation_dtype: LSI4_DTYPE_BF16,
             role: TensorRole::LinearWeight2D,
             m_rows: total_m as u32,
             k_cols: k_exp as u32,
-            accuracy_mode: AccuracyMode::OutputReferredBH7,
+            accuracy_mode: AccuracyMode::OutputReferred,
             bitwise_strict: false,
             ..Default::default()
         },
@@ -2032,14 +2032,14 @@ fn test_phase3e1_exact_funnel_and_lsi4_moe_experts_cpu_vnni_parity() {
         };
         down_bf16.extend_from_slice(&bits.to_le_bytes());
     }
-    let mut enc_down = encode_tcas_v3(
-        &TcasV3EncodeSpec {
+    let mut enc_down = encode_bitlock_v3(
+        &BitLockV3EncodeSpec {
             native_dtype: DtypeCode::BF16,
             activation_dtype: LSI4_DTYPE_BF16,
             role: TensorRole::LinearWeight2D,
             m_rows: (n_experts * k_exp) as u32,
             k_cols: m_exp as u32,
-            accuracy_mode: AccuracyMode::OutputReferredBH7,
+            accuracy_mode: AccuracyMode::OutputReferred,
             bitwise_strict: false,
             ..Default::default()
         },

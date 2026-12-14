@@ -34,8 +34,8 @@ use crate::backends::vulkan::{
     VK_MOE_DTYPE_TORCH_STAGE_RNE, VK_MOE_PROJ_FLAG_ACTIVE, VK_MOE_PROJ_FLAG_HAS_UP_SWIGLU,
     VK_MOE_PROJ_FLAG_IS_PASSTHROUGH, VK_MOE_W_BIAS_LO, VK_MOE_W_DTYPES_PK, VK_MOE_W_GROUP_SIZE_PK,
     VK_MOE_W_G_IDX_LO, VK_MOE_W_K_COLS, VK_MOE_W_M_TOTAL_ROWS, VK_MOE_W_PLANES_BYTES,
-    VK_MOE_W_PLANES_LO, VK_MOE_W_PROJ_FLAGS, VK_MOE_W_PS_EXP_FLAGS, VK_MOE_W_PS_SIG32,
-    VK_MOE_W_QZEROS_LO, VK_MOE_W_ROW_OFFSET, VK_MOE_W_S2_BITS, VK_MOE_W_SCALE_CFG,
+    VK_MOE_W_PLANES_LO, VK_MOE_W_PROJ_FLAGS, VK_MOE_W_POST_SCALE_EXP_FLAGS, VK_MOE_W_POST_SCALE_SIG32,
+    VK_MOE_W_QZEROS_LO, VK_MOE_W_ROW_OFFSET, VK_MOE_W_SCALE2_BITS, VK_MOE_W_SCALE_CFG,
     VK_MOE_W_SCALE_COLS, VK_MOE_W_SCALE_LO,
 };
 use crate::codec::gpu_execution_metadata::encode_runtime_int_post_scale_sig32;
@@ -51,7 +51,7 @@ use crate::common::float_formats::{
 use crate::common::gpu_abi_layout::{
     Lsi4AuxTensors, Lsi4Conv3dShapeC, Lsi4ConvTransposeParams, Lsi4RuntimeOpts,
     RuntimeIntPrecisionTier, TensorRuntimeDesc, DESC_FLAG_HAS_BIAS, DESC_FLAG_HAS_QZEROS,
-    DESC_FLAG_HAS_SCALE, DESC_FLAG_HAS_SCALE2, DESC_FLAG_USE_24_XLO, LSI4_AUX_MEM_HOST,
+    DESC_FLAG_HAS_SCALE, DESC_FLAG_HAS_SCALE2, DESC_FLAG_USE_24BIT_ACT_LOW, LSI4_AUX_MEM_HOST,
     LSI4_BACKEND_HIP, LSI4_BACKEND_VULKAN, LSI4_CONV_PAD_ZERO, LSI4_MEM_ALL_HIP_DEVICE,
     LSI4_MEM_ALL_HOST, LSI4_MEM_FLAG_MOE_TORCH_STAGE_RNE, LSI4_SCALE_BLOCK2D_INV,
     LSI4_SCALE_GROUP_WISE, LSI4_SCALE_PER_BLK16, LSI4_SCALE_PER_ROW, LSI4_SCALE_SCALAR,
@@ -63,8 +63,8 @@ use crate::runtime::conv_executor::{derive_runtime_conv_params, Lsi4ConvPlan};
 use crate::runtime::linear_executor::MEM_FLAG_HIP_N1_FAST_K2048;
 use crate::runtime::moe_executor::{
     combine_vulkan_moe_families, select_raw_vulkan_moe_family, vulkan_moe_family_id,
-    D2pMoeExpertEntry, D2pMoeProjWeight, Lsi4MoeExpertTriplet, Lsi4MoeExpertsPlan,
-    Lsi4MoeProjInput, VulkanD2pMoeExpertsPlan, VulkanMoeScratch,
+    Bf16TwoPlaneMoeExpertEntry, Bf16TwoPlaneMoeProjWeight, Lsi4MoeExpertTriplet, Lsi4MoeExpertsPlan,
+    Lsi4MoeProjInput, VulkanBf16TwoPlaneMoeExpertsPlan, VulkanMoeScratch,
 };
 use crate::runtime::plan_binder::{
     Lsi4EmbedPlan, Lsi4LinearPlan, Lsi4Runtime, Lsi4RuntimeTelemetry, PrecompiledLinearFast,
@@ -629,7 +629,7 @@ struct LoadedHostAux {
     group_size: u32,
     block_k: u32,
     block_n: u32,
-    tensor_scale_s2: f32,
+    tensor_scale_secondary: f32,
     qzeros_bytes: Option<Vec<u8>>,
     zero_dtype: u8,
     g_idx_bytes: Option<Vec<u8>>,
@@ -668,7 +668,7 @@ impl LoadedHostAux {
         gptq_k_major: bool,
     ) -> Result<Self, String> {
         let mut out = Self {
-            tensor_scale_s2: 1.0,
+            tensor_scale_secondary: 1.0,
             gptq_k_major,
             ..Default::default()
         };
@@ -695,7 +695,7 @@ impl LoadedHostAux {
                 let sdt = safetensors_dtype_to_code(&sloc.meta.dtype);
                 let raw_s2 = Self::read_scalar_f32(&sbytes, sdt);
                 let is_inv = cand.ends_with(".weight_global_scale") || cinfo.weight_scale_2_is_inv;
-                out.tensor_scale_s2 = if is_inv && raw_s2 != 0.0 {
+                out.tensor_scale_secondary = if is_inv && raw_s2 != 0.0 {
                     (1.0f64 / (raw_s2 as f64)) as f32
                 } else {
                     raw_s2
@@ -739,7 +739,7 @@ impl LoadedHostAux {
                 out.scale_bytes = Some(sbytes);
             } else {
                 out.scale_mode = LSI4_SCALE_SCALAR;
-                out.tensor_scale_s2 *= Self::read_scalar_f32(&sbytes, out.scale_dtype);
+                out.tensor_scale_secondary *= Self::read_scalar_f32(&sbytes, out.scale_dtype);
             }
         } else if let Some(sk) = scale_key {
             if let Some(sloc) = idx.get_loc(&sk) {
@@ -755,7 +755,7 @@ impl LoadedHostAux {
                 let total_el: usize = sshape.iter().product();
                 if total_el <= 1 {
                     out.scale_mode = LSI4_SCALE_SCALAR;
-                    out.tensor_scale_s2 *= Self::read_scalar_f32(&sbytes, sdt);
+                    out.tensor_scale_secondary *= Self::read_scalar_f32(&sbytes, sdt);
                 } else if native_dtype == LSI4_DTYPE_NVFP4
                     || (sshape.len() == 2 && sshape[0] == m_rows && sshape[1] * 16 == k_cols)
                 {
@@ -837,8 +837,8 @@ impl LoadedHostAux {
             aux.weight_scale_ptr = b.as_ptr() as *const c_void;
             aux.scale_dtype = self.scale_dtype;
         }
-        if (self.tensor_scale_s2 - 1.0).abs() > 0.0 {
-            aux.weight_scale_2_ptr = (&self.tensor_scale_s2 as *const f32) as *const c_void;
+        if (self.tensor_scale_secondary - 1.0).abs() > 0.0 {
+            aux.weight_scale_2_ptr = (&self.tensor_scale_secondary as *const f32) as *const c_void;
         }
         if let Some(ref b) = self.qzeros_bytes {
             aux.qzeros_ptr = b.as_ptr() as *const c_void;
@@ -859,7 +859,7 @@ impl LoadedHostAux {
             || self.qzeros_bytes.is_some()
             || self.g_idx_bytes.is_some()
             || self.bias_bytes.is_some()
-            || (self.tensor_scale_s2 - 1.0).abs() > 0.0
+            || (self.tensor_scale_secondary - 1.0).abs() > 0.0
             || self.gptq_k_major
             || self.gptq_v1_plus_one
     }
@@ -1134,11 +1134,11 @@ trait BackendRunnerOps: GpuBackboneBackend + Sized {
         false
     }
 
-    fn allows_k15_self_spec_stack(&self, op: &Self::LinearOp) -> bool {
+    fn allows_speculative_15tok_stack(&self, op: &Self::LinearOp) -> bool {
         self.prefers_bf16_self_spec_default(op)
     }
 
-    fn supports_n8_exact_verify(&self, _op: &Self::LinearOp) -> bool {
+    fn supports_batch8_exact_verify(&self, _op: &Self::LinearOp) -> bool {
         false
     }
 
@@ -1303,7 +1303,7 @@ struct NativeRawVkLinear {
     bias_buf: Option<VulkanDeviceBuffer>,
     bias_dtype: u8,
     native_dtype: u8,
-    tensor_scale_s2: f32,
+    tensor_scale_secondary: f32,
     m: u32,
     k: u32,
     scale_cfg: u32,
@@ -1339,7 +1339,7 @@ impl NativeRawVkLinear {
         n_tokens: u32,
         is_prefill_gemm: bool,
     ) -> Result<(), String> {
-        let (ps_sig32, ps_ef) = encode_runtime_int_post_scale_sig32(self.tensor_scale_s2, 1.0);
+        let (ps_sig32, ps_ef) = encode_runtime_int_post_scale_sig32(self.tensor_scale_secondary, 1.0);
         let dtypes_packed = (act_d as u32)
             | ((out_d as u32) << 8)
             | ((self.bias_dtype as u32) << 16)
@@ -1366,11 +1366,11 @@ impl NativeRawVkLinear {
         if d == LSI4_DTYPE_BF16
             && unscaled_half16
             && n_tokens > 4
-            && self.tensor_scale_s2.to_bits() == 1.0f32.to_bits()
+            && self.tensor_scale_secondary.to_bits() == 1.0f32.to_bits()
             && act_d == LSI4_DTYPE_BF16
             && out_d == LSI4_DTYPE_BF16
         {
-            return vk.record_gemv_gemm_bf16_passthrough_d2p(
+            return vk.record_gemv_gemm_bf16_passthrough_bf16_two_plane(
                 graph,
                 p_bind,
                 x_bind,
@@ -1607,7 +1607,7 @@ struct NativeRawVkMoe {
 
 enum VkMoeOp {
     BitLock(Arc<Lsi4MoeExpertsPlan>),
-    NativeD2pBf16(VulkanD2pMoeExpertsPlan),
+    NativeBf16TwoPlane(VulkanBf16TwoPlaneMoeExpertsPlan),
     NativeRaw(NativeRawVkMoe),
 }
 
@@ -1795,7 +1795,7 @@ fn build_native_raw_vk_linear_from_bytes(
         bias_buf,
         bias_dtype: host_aux.bias_dtype,
         native_dtype: eff_dtype,
-        tensor_scale_s2: host_aux.tensor_scale_s2,
+        tensor_scale_secondary: host_aux.tensor_scale_secondary,
         m: m as u32,
         k: k as u32,
         scale_cfg,
@@ -2076,11 +2076,11 @@ fn load_bitlock_moe_plan(
 /// Helper to build a raw (non-BitLock) Vulkan `VulkanMoeExpertEntry` table directly from unmodified
 /// `.safetensors` expert tensors (`0` BitLock `Passthrough` container wrapper).
 /// Try to load an unquantized `BF16` Mixture-of-Experts layer directly onto the pure-integer
-/// `0 OpTypeFloat` `VulkanD2pMoeExpertsPlan` (`D2pMoeProjWeight::Bf16Passthrough` ->
+/// `0 OpTypeFloat` `VulkanBf16TwoPlaneMoeExpertsPlan` (`Bf16TwoPlaneMoeProjWeight::Bf16Passthrough` ->
 /// `gemv_gemm_bf16_passthrough_int.comp` + `moe_topk_route_combine.comp`, `StickyAccI64` ->
 /// single final RNE). Returns `Ok(None)` if any expert is non-`BF16` or has quantization scales.
 #[allow(clippy::too_many_arguments)]
-fn try_load_native_bf16_d2p_moe(
+fn try_load_native_bf16_two_plane_moe(
     vk: &VulkanBackend,
     idx: &SafetensorsCheckpointIndex,
     experts_prefix: &str,
@@ -2089,13 +2089,13 @@ fn try_load_native_bf16_d2p_moe(
     inter_dim: usize,
     hidden_dim: usize,
     stats: &mut LoadStats,
-) -> Result<Option<VulkanD2pMoeExpertsPlan>, String> {
+) -> Result<Option<VulkanBf16TwoPlaneMoeExpertsPlan>, String> {
     let gu_k = format!("{}.gate_up_proj", experts_prefix);
     let dn_k = format!("{}.down_proj", experts_prefix);
     let g_k = format!("{}.gate_proj", experts_prefix);
     let u_k = format!("{}.up_proj", experts_prefix);
 
-    let mut experts: Vec<D2pMoeExpertEntry> = Vec::with_capacity(num_experts);
+    let mut experts: Vec<Bf16TwoPlaneMoeExpertEntry> = Vec::with_capacity(num_experts);
     let mut added_vram: u64 = 0;
 
     if idx.has_tensor(&gu_k) && idx.has_tensor(&dn_k) {
@@ -2116,8 +2116,8 @@ fn try_load_native_bf16_d2p_moe(
         added_vram = added_vram
             .saturating_add(gu_bytes.len() as u64)
             .saturating_add(dn_bytes.len() as u64);
-        let gu_buf = Arc::new(vk.create_ro_bytes_padded("vk_nat_d2p_moe_gu", &gu_bytes)?);
-        let dn_buf = Arc::new(vk.create_ro_bytes_padded("vk_nat_d2p_moe_dn", &dn_bytes)?);
+        let gu_buf = Arc::new(vk.create_ro_bytes_padded("vk_nat_bf16_two_plane_moe_gu", &gu_bytes)?);
+        let dn_buf = Arc::new(vk.create_ro_bytes_padded("vk_nat_bf16_two_plane_moe_dn", &dn_bytes)?);
         let gu_bind = VulkanBackend::buf_binding(&gu_buf);
         let dn_bind = VulkanBackend::buf_binding(&dn_buf);
         let gu_half_elems = inter_dim.saturating_mul(hidden_dim);
@@ -2125,8 +2125,8 @@ fn try_load_native_bf16_d2p_moe(
             let g_off = e.saturating_mul(gu_exp_elems) as u32;
             let u_off = g_off.saturating_add(gu_half_elems as u32);
             let d_off = e.saturating_mul(dn_exp_elems) as u32;
-            experts.push(D2pMoeExpertEntry {
-                gate: D2pMoeProjWeight::Bf16Passthrough {
+            experts.push(Bf16TwoPlaneMoeExpertEntry {
+                gate: Bf16TwoPlaneMoeProjWeight::Bf16Passthrough {
                     _backing_buf: Some(Arc::clone(&gu_buf)),
                     _backing_dma: None,
                     raw_bind: gu_bind,
@@ -2137,7 +2137,7 @@ fn try_load_native_bf16_d2p_moe(
                     k: hidden_dim as u32,
                     post_scale: 1.0f32,
                 },
-                up: D2pMoeProjWeight::Bf16Passthrough {
+                up: Bf16TwoPlaneMoeProjWeight::Bf16Passthrough {
                     _backing_buf: Some(Arc::clone(&gu_buf)),
                     _backing_dma: None,
                     raw_bind: gu_bind,
@@ -2148,7 +2148,7 @@ fn try_load_native_bf16_d2p_moe(
                     k: hidden_dim as u32,
                     post_scale: 1.0f32,
                 },
-                down: D2pMoeProjWeight::Bf16Passthrough {
+                down: Bf16TwoPlaneMoeProjWeight::Bf16Passthrough {
                     _backing_buf: Some(Arc::clone(&dn_buf)),
                     _backing_dma: None,
                     raw_bind: dn_bind,
@@ -2183,15 +2183,15 @@ fn try_load_native_bf16_d2p_moe(
             .saturating_add(g_bytes.len() as u64)
             .saturating_add(u_bytes.len() as u64)
             .saturating_add(d_bytes.len() as u64);
-        let g_buf = Arc::new(vk.create_ro_bytes_padded("vk_nat_d2p_moe_g", &g_bytes)?);
-        let u_buf = Arc::new(vk.create_ro_bytes_padded("vk_nat_d2p_moe_u", &u_bytes)?);
-        let d_buf = Arc::new(vk.create_ro_bytes_padded("vk_nat_d2p_moe_d", &d_bytes)?);
+        let g_buf = Arc::new(vk.create_ro_bytes_padded("vk_nat_bf16_two_plane_moe_g", &g_bytes)?);
+        let u_buf = Arc::new(vk.create_ro_bytes_padded("vk_nat_bf16_two_plane_moe_u", &u_bytes)?);
+        let d_buf = Arc::new(vk.create_ro_bytes_padded("vk_nat_bf16_two_plane_moe_d", &d_bytes)?);
         let g_bind = VulkanBackend::buf_binding(&g_buf);
         let u_bind = VulkanBackend::buf_binding(&u_buf);
         let d_bind = VulkanBackend::buf_binding(&d_buf);
         for e in 0..num_experts {
-            experts.push(D2pMoeExpertEntry {
-                gate: D2pMoeProjWeight::Bf16Passthrough {
+            experts.push(Bf16TwoPlaneMoeExpertEntry {
+                gate: Bf16TwoPlaneMoeProjWeight::Bf16Passthrough {
                     _backing_buf: Some(Arc::clone(&g_buf)),
                     _backing_dma: None,
                     raw_bind: g_bind,
@@ -2202,7 +2202,7 @@ fn try_load_native_bf16_d2p_moe(
                     k: hidden_dim as u32,
                     post_scale: 1.0f32,
                 },
-                up: D2pMoeProjWeight::Bf16Passthrough {
+                up: Bf16TwoPlaneMoeProjWeight::Bf16Passthrough {
                     _backing_buf: Some(Arc::clone(&u_buf)),
                     _backing_dma: None,
                     raw_bind: u_bind,
@@ -2213,7 +2213,7 @@ fn try_load_native_bf16_d2p_moe(
                     k: hidden_dim as u32,
                     post_scale: 1.0f32,
                 },
-                down: D2pMoeProjWeight::Bf16Passthrough {
+                down: Bf16TwoPlaneMoeProjWeight::Bf16Passthrough {
                     _backing_buf: Some(Arc::clone(&d_buf)),
                     _backing_dma: None,
                     raw_bind: d_bind,
@@ -2245,26 +2245,26 @@ fn try_load_native_bf16_d2p_moe(
                 if aux.scale_bytes.is_some()
                     || aux.qzeros_bytes.is_some()
                     || aux.g_idx_bytes.is_some()
-                    || aux.tensor_scale_s2.to_bits() != 1.0f32.to_bits()
+                    || aux.tensor_scale_secondary.to_bits() != 1.0f32.to_bits()
                 {
                     return Ok(None);
                 }
             }
         }
         for e in 0..num_experts {
-            let mut load_one = |sub: &str, m_exp: usize, k_exp: usize| -> Result<D2pMoeProjWeight, String> {
+            let mut load_one = |sub: &str, m_exp: usize, k_exp: usize| -> Result<Bf16TwoPlaneMoeProjWeight, String> {
                 let pfx = format!("{}.{}.{}", experts_prefix, e, sub);
                 let (w_name, m, k, dt, _) = resolve_raw_linear_meta(idx, &pfx)?;
                 let raw = idx.read_bytes(&w_name)?;
                 let aux = LoadedHostAux::from_index(idx, &w_name, &pfx, m, k, dt, false)?;
                 added_vram = added_vram.saturating_add(raw.len() as u64);
-                let buf = Arc::new(vk.create_ro_bytes_padded("vk_nat_d2p_moe_2d_w", &raw)?);
+                let buf = Arc::new(vk.create_ro_bytes_padded("vk_nat_bf16_two_plane_moe_2d_w", &raw)?);
                 let raw_bind = VulkanBackend::buf_binding(&buf);
                 let bias_buf = match aux.bias_bytes {
-                    Some(ref b) => Some(Arc::new(vk.create_ro_bytes_padded("vk_nat_d2p_moe_2d_bi", b)?)),
+                    Some(ref b) => Some(Arc::new(vk.create_ro_bytes_padded("vk_nat_bf16_two_plane_moe_2d_bi", b)?)),
                     None => None,
                 };
-                Ok(D2pMoeProjWeight::Bf16Passthrough {
+                Ok(Bf16TwoPlaneMoeProjWeight::Bf16Passthrough {
                     _backing_buf: Some(buf),
                     _backing_dma: None,
                     raw_bind,
@@ -2279,11 +2279,11 @@ fn try_load_native_bf16_d2p_moe(
             let gate = load_one(gn, inter_dim, hidden_dim)?;
             let up = load_one(un, inter_dim, hidden_dim)?;
             let down = load_one(dn, hidden_dim, inter_dim)?;
-            experts.push(D2pMoeExpertEntry { gate, up, down });
+            experts.push(Bf16TwoPlaneMoeExpertEntry { gate, up, down });
         }
     }
 
-    let plan = VulkanD2pMoeExpertsPlan::new_with_preinit(
+    let plan = VulkanBf16TwoPlaneMoeExpertsPlan::new_with_preinit(
         vk,
         experts,
         num_experts as u32,
@@ -2352,7 +2352,7 @@ fn load_native_raw_vk_moe(
      -> ([u32; 32], VulkanMoeFamily) {
         let mut w = [0u32; 32];
         let (scale_cfg, group_size_pk, scale_cols, _) = aux.to_vk_scale_cfg(m_total);
-        let (ps_sig32, ps_ef) = encode_runtime_int_post_scale_sig32(aux.tensor_scale_s2, 1.0);
+        let (ps_sig32, ps_ef) = encode_runtime_int_post_scale_sig32(aux.tensor_scale_secondary, 1.0);
         let has_companion = sc_ref != (0, 0) || qz_ref != (0, 0);
         let fam = select_raw_vulkan_moe_family(native_dtype, false, has_companion);
         let eff_bias_dt = if bi_ref != (0, 0) { aux.bias_dtype } else { 0 };
@@ -2392,9 +2392,9 @@ fn load_native_raw_vk_moe(
             | ((eff_bias_dt as u32) << 8)
             | (vulkan_moe_family_id(fam) << 16)
             | (aux_fl << 24);
-        w[VK_MOE_W_PS_SIG32] = ps_sig32;
-        w[VK_MOE_W_PS_EXP_FLAGS] = ps_ef;
-        w[VK_MOE_W_S2_BITS] = 1.0f32.to_bits();
+        w[VK_MOE_W_POST_SCALE_SIG32] = ps_sig32;
+        w[VK_MOE_W_POST_SCALE_EXP_FLAGS] = ps_ef;
+        w[VK_MOE_W_SCALE2_BITS] = 1.0f32.to_bits();
         w[VK_MOE_W_SCALE_CFG] = scale_cfg;
         w[VK_MOE_W_GROUP_SIZE_PK] = group_size_pk;
         w[VK_MOE_W_SCALE_COLS] = scale_cols;
@@ -2426,7 +2426,7 @@ fn load_native_raw_vk_moe(
         let gu_half_bytes = gu_exp_bytes / 2;
         let dn_exp_bytes = dn_bytes.len() / num_experts;
         let empty_aux = LoadedHostAux {
-            tensor_scale_s2: 1.0,
+            tensor_scale_secondary: 1.0,
             ..Default::default()
         };
         for e in 0..num_experts {
@@ -2505,7 +2505,7 @@ fn load_native_raw_vk_moe(
         let u_eb = u_bytes.len() / num_experts;
         let d_eb = d_bytes.len() / num_experts;
         let empty_aux = LoadedHostAux {
-            tensor_scale_s2: 1.0,
+            tensor_scale_secondary: 1.0,
             ..Default::default()
         };
         for e in 0..num_experts {
@@ -2800,7 +2800,7 @@ impl BackendRunnerOps for VulkanBackend {
         )? {
             return Ok(VkMoeOp::BitLock(plan));
         }
-        if let Some(plan) = try_load_native_bf16_d2p_moe(
+        if let Some(plan) = try_load_native_bf16_two_plane_moe(
             self,
             idx,
             experts_prefix,
@@ -2810,7 +2810,7 @@ impl BackendRunnerOps for VulkanBackend {
             hidden_dim,
             stats,
         )? {
-            return Ok(VkMoeOp::NativeD2pBf16(plan));
+            return Ok(VkMoeOp::NativeBf16TwoPlane(plan));
         }
         Ok(VkMoeOp::NativeRaw(load_native_raw_vk_moe(
             self,
@@ -2883,7 +2883,7 @@ impl BackendRunnerOps for VulkanBackend {
         for g in 0..groups {
             let w_slice = &raw_w[g * m_g * row_bytes..(g + 1) * m_g * row_bytes];
             let mut g_aux = LoadedHostAux {
-                tensor_scale_s2: host_aux.tensor_scale_s2,
+                tensor_scale_secondary: host_aux.tensor_scale_secondary,
                 bias_dtype: host_aux.bias_dtype,
                 ..Default::default()
             };
@@ -2957,8 +2957,8 @@ impl BackendRunnerOps for VulkanBackend {
         n_tokens: u32,
         use_prefill_gemm: bool,
     ) -> Result<(), String> {
-        let use_fused = self.d2p_use_fused_path(n_tokens);
-        let use_coop = !use_fused && self.d2p_can_use_coop_path(n_tokens);
+        let use_fused = self.bf16_two_plane_use_fused_path(n_tokens);
+        let use_coop = !use_fused && self.bf16_two_plane_can_use_coop_path(n_tokens);
         if pairs.len() >= 2 && (use_fused || use_coop) {
             let mut items = Vec::with_capacity(pairs.len());
             let mut shared_k: Option<u32> = None;
@@ -2969,7 +2969,7 @@ impl BackendRunnerOps for VulkanBackend {
                     VkLinearOp::BitLock(plan) => match &plan.fast {
                         PrecompiledLinearFast::VulkanLinear(vkl) => {
                             if let Some((k, it)) =
-                                vkl.try_d2p_batch_item(self, by, act_dtype, out_dtype, n_tokens)
+                                vkl.try_bf16_two_plane_batch_item(self, by, act_dtype, out_dtype, n_tokens)
                             {
                                 if shared_k.is_some_and(|sk| sk != k) {
                                     all_ok = false;
@@ -2997,11 +2997,11 @@ impl BackendRunnerOps for VulkanBackend {
                 if let Some(k) = shared_k {
                     let bx = vk_slice_binding(x);
                     return if use_fused {
-                        self.record_linear_d2p_bf16_batch_fused(
+                        self.record_linear_bf16_two_plane_bf16_batch_fused(
                             rec, bx, &items, n_tokens, k, false,
                         )
                     } else {
-                        self.record_linear_d2p_bf16_batch_coop(
+                        self.record_linear_bf16_two_plane_bf16_batch_coop(
                             rec, bx, &items, n_tokens, k, false,
                         )
                     };
@@ -3041,7 +3041,7 @@ impl BackendRunnerOps for VulkanBackend {
         false
     }
 
-    fn allows_k15_self_spec_stack(&self, op: &Self::LinearOp) -> bool {
+    fn allows_speculative_15tok_stack(&self, op: &Self::LinearOp) -> bool {
         match op {
             VkLinearOp::BitLock(_) => self.prefers_bf16_self_spec_default(op),
             VkLinearOp::NativeRaw(raw) => {
@@ -3053,7 +3053,7 @@ impl BackendRunnerOps for VulkanBackend {
         }
     }
 
-    fn supports_n8_exact_verify(&self, op: &Self::LinearOp) -> bool {
+    fn supports_batch8_exact_verify(&self, op: &Self::LinearOp) -> bool {
         use crate::runtime::plan_binder::{VulkanLinearChunkItem, VulkanLinearFamily};
         match op {
             VkLinearOp::BitLock(plan) => match &plan.fast {
@@ -3179,13 +3179,13 @@ impl BackendRunnerOps for VulkanBackend {
                 let id_is_i64 = u32::from(id_dtype == crate::common::dtypes::LSI4_DTYPE_I64);
                 match &lp.fast {
                     PrecompiledLinearFast::ExactFunnelVulkan(vkf) => {
-                        if let Some(ref sub32) = vkf.d2p_sub32 {
-                            return crate::runtime::plan_binder::D2pEmbedScratch::record_gather(
-                                &vkf.d2p_embed_scratch,
+                        if let Some(ref two_plane_bf16) = vkf.bf16_two_plane {
+                            return crate::runtime::plan_binder::Bf16TwoPlaneEmbedScratch::record_gather(
+                                &vkf.bf16_two_plane_embed_scratch,
                                 self,
                                 rec,
                                 vkf.planes_binding(),
-                                sub32,
+                                two_plane_bf16,
                                 vkf.bias_buf.as_ref().map(VulkanBackend::buf_binding),
                                 vkf.bias_dtype,
                                 b_ids,
@@ -3195,11 +3195,11 @@ impl BackendRunnerOps for VulkanBackend {
                                 vkf.m,
                                 vkf.k,
                                 n_tokens,
-                                vkf.tensor_scale_s2 * vkf.post_scale_f32,
+                                vkf.tensor_scale_secondary * vkf.post_scale_f32,
                             );
                         }
                         let (tot_sig32, tot_exp_flags) = encode_runtime_int_post_scale_sig32(
-                            vkf.tensor_scale_s2,
+                            vkf.tensor_scale_secondary,
                             vkf.post_scale_f32,
                         );
                         let dtypes_packed = (vkf.native_dtype as u32)
@@ -3244,17 +3244,17 @@ impl BackendRunnerOps for VulkanBackend {
                     PrecompiledLinearFast::VulkanLinear(vkl) => {
                         if matches!(
                             vkl.family,
-                            crate::runtime::plan_binder::VulkanLinearFamily::Bf16D2pPm4
+                            crate::runtime::plan_binder::VulkanLinearFamily::Bf16TwoPlane4Bit
                         ) {
-                            let sub32 = vkl.d2p_sub32.as_ref().ok_or_else(|| {
-                                "missing d2p_sub32 buffers on tied Bf16D2pPm4".to_string()
+                            let two_plane_bf16 = vkl.bf16_two_plane.as_ref().ok_or_else(|| {
+                                "missing bf16_two_plane buffers on tied Bf16TwoPlane4Bit".to_string()
                             })?;
-                            return crate::runtime::plan_binder::D2pEmbedScratch::record_gather(
-                                &vkl.d2p_embed_scratch,
+                            return crate::runtime::plan_binder::Bf16TwoPlaneEmbedScratch::record_gather(
+                                &vkl.bf16_two_plane_embed_scratch,
                                 self,
                                 rec,
                                 vkl.planes_binding(),
-                                sub32,
+                                two_plane_bf16,
                                 vkl.bias_buf.as_ref().map(VulkanBackend::buf_binding),
                                 vkl.bias_dtype,
                                 b_ids,
@@ -3264,11 +3264,11 @@ impl BackendRunnerOps for VulkanBackend {
                                 vkl.m,
                                 vkl.k,
                                 n_tokens,
-                                vkl.tensor_scale_s2 * vkl.post_scale_f32,
+                                vkl.tensor_scale_secondary * vkl.post_scale_f32,
                             );
                         }
                         let (tot_sig32, tot_exp_flags) = encode_runtime_int_post_scale_sig32(
-                            vkl.tensor_scale_s2,
+                            vkl.tensor_scale_secondary,
                             vkl.post_scale_f32,
                         );
                         let dtypes_packed = (vkl.native_dtype as u32)
@@ -3422,7 +3422,7 @@ impl BackendRunnerOps for VulkanBackend {
                     torch_stage_rne,
                 )
             }
-            VkMoeOp::NativeD2pBf16(plan) => plan.record_into_graph(
+            VkMoeOp::NativeBf16TwoPlane(plan) => plan.record_into_graph(
                 self,
                 rec,
                 bx,
@@ -3523,7 +3523,7 @@ impl BackendRunnerOps for VulkanBackend {
                 let g = st.groups;
                 let m_g = st.m_g;
                 let k_patch = st.k_patch;
-                let s_out = p.s_out;
+                let s_out = p.spatial_out_elems;
                 let elem_bytes = dtype_byte_len(act_dtype, 1) as u32;
                 let out_eb = dtype_byte_len(out_dtype, 1);
                 let col_bytes = ((g * bs * k_patch) as usize * (elem_bytes as usize)).max(16);
@@ -3571,10 +3571,10 @@ impl BackendRunnerOps for VulkanBackend {
                     let grp_col_stride = (bs as u64) * (k_patch as u64) * (elem_bytes as u64);
                     let grp_y_stride = (m_g as u64) * (s_out as u64) * (out_eb as u64);
                     let tp_g = Lsi4ConvTransposeParams {
-                        m_g,
-                        g: 1,
-                        s_out,
-                        b,
+                        out_channels_per_group: m_g,
+                        groups: 1,
+                        spatial_out_elems: s_out,
+                        batch_size: b,
                     };
                     for grp in 0..(g as usize) {
                         rec.cmd_barrier_compute_to_transfer();
@@ -3628,10 +3628,10 @@ impl BackendRunnerOps for VulkanBackend {
         elem_bytes: u32,
     ) -> Result<(), String> {
         let tp = Lsi4ConvTransposeParams {
-            m_g: cols,
-            g: 1,
-            s_out: rows,
-            b: 1,
+            out_channels_per_group: cols,
+            groups: 1,
+            spatial_out_elems: rows,
+            batch_size: 1,
         };
         self.record_conv_nhwc_to_nchw(
             rec,
@@ -3696,7 +3696,7 @@ struct NativeRawHipPrequant {
     native_dtype: u8,
     m: usize,
     k: usize,
-    tensor_scale_s2: f32,
+    tensor_scale_secondary: f32,
     rplan: Arc<RawMcHipPlan>,
     k16_bit: u32,
 }
@@ -3776,7 +3776,7 @@ fn build_native_raw_hip_linear_from_bytes(
         && host_aux.qzeros_bytes.is_none()
         && host_aux.g_idx_bytes.is_none()
         && !host_aux.gptq_k_major
-        && (host_aux.tensor_scale_s2 - 1.0).abs() == 0.0;
+        && (host_aux.tensor_scale_secondary - 1.0).abs() == 0.0;
 
     let bias_buf = match host_aux.bias_bytes {
         Some(ref b) => Some(HipBuffer::<u8>::upload_raw(&hip.api_arc(), b)?.0),
@@ -3803,12 +3803,12 @@ fn build_native_raw_hip_linear_from_bytes(
     desc.k_cols = k as u32;
     desc.native_dtype = native_dtype;
     if RuntimeIntPrecisionTier::select(native_dtype, native_dtype).uses_bfp24() {
-        desc.flags |= DESC_FLAG_USE_24_XLO;
+        desc.flags |= DESC_FLAG_USE_24BIT_ACT_LOW;
     }
     if host_aux.scale_bytes.is_some() {
         desc.flags |= DESC_FLAG_HAS_SCALE;
     }
-    if (host_aux.tensor_scale_s2 - 1.0).abs() > 0.0 {
+    if (host_aux.tensor_scale_secondary - 1.0).abs() > 0.0 {
         desc.flags |= DESC_FLAG_HAS_SCALE2;
     }
     if host_aux.qzeros_bytes.is_some() {
@@ -3857,7 +3857,7 @@ fn build_native_raw_hip_linear_from_bytes(
         native_dtype,
         m,
         k,
-        tensor_scale_s2: host_aux.tensor_scale_s2,
+        tensor_scale_secondary: host_aux.tensor_scale_secondary,
         rplan,
         k16_bit,
     }))
@@ -4051,7 +4051,7 @@ fn exec_hip_linear_op(
                 bias_dev,
                 p.bias_dtype,
                 y_ptr,
-                p.tensor_scale_s2,
+                p.tensor_scale_secondary,
                 1.0,
                 p.m as u32,
                 n_tokens,
@@ -4199,7 +4199,7 @@ impl BackendRunnerOps for HipBackend {
         let mut up_ops = Vec::with_capacity(num_experts);
         let mut down_ops = Vec::with_capacity(num_experts);
         let empty_aux = LoadedHostAux {
-            tensor_scale_s2: 1.0,
+            tensor_scale_secondary: 1.0,
             ..Default::default()
         };
 
@@ -4410,7 +4410,7 @@ impl BackendRunnerOps for HipBackend {
         for g in 0..groups {
             let w_slice = &raw_w[g * m_g * row_bytes..(g + 1) * m_g * row_bytes];
             let mut g_aux = LoadedHostAux {
-                tensor_scale_s2: host_aux.tensor_scale_s2,
+                tensor_scale_secondary: host_aux.tensor_scale_secondary,
                 bias_dtype: host_aux.bias_dtype,
                 ..Default::default()
             };
@@ -4493,7 +4493,7 @@ impl BackendRunnerOps for HipBackend {
                                 ptr::null(),
                                 0,
                                 y_ptr,
-                                lp.resolved_aux.tensor_scale_s2,
+                                lp.resolved_aux.tensor_scale_secondary,
                                 lp.resolved_aux.post_scale_f32,
                                 *m_chunk as u32,
                                 lp.desc.k_cols,
@@ -4511,7 +4511,7 @@ impl BackendRunnerOps for HipBackend {
                         sign_seed_u64,
                         m,
                         k,
-                        tensor_scale_s2,
+                        tensor_scale_secondary,
                         post_scale_f32,
                         _keep_v3: Some(ref v3p),
                         ..
@@ -4522,7 +4522,7 @@ impl BackendRunnerOps for HipBackend {
                         *sign_mask_dev,
                         *sign_seed_u64,
                         y_ptr,
-                        *tensor_scale_s2,
+                        *tensor_scale_secondary,
                         *post_scale_f32,
                         *m,
                         *k,
@@ -4824,7 +4824,7 @@ impl BackendRunnerOps for HipBackend {
                 let g = st.groups;
                 let m_g = st.m_g;
                 let k_patch = st.k_patch;
-                let s_out = p.s_out;
+                let s_out = p.spatial_out_elems;
                 let elem_bytes = dtype_byte_len(act_dtype, 1) as u32;
                 let out_eb = dtype_byte_len(out_dtype, 1) as u32;
                 let col_bytes = ((g * bs * k_patch) as usize * elem_bytes as usize).max(16);
@@ -4878,10 +4878,10 @@ impl BackendRunnerOps for HipBackend {
                     let gt_ptr = ensure(&raw.grp_tmp, grp_y_stride.max(16))?;
                     let _ = &raw.col_g_tmp;
                     let tp_g = Lsi4ConvTransposeParams {
-                        m_g,
-                        g: 1,
-                        s_out,
-                        b,
+                        out_channels_per_group: m_g,
+                        groups: 1,
+                        spatial_out_elems: s_out,
+                        batch_size: b,
                     };
                     for grp in 0..(g as usize) {
                         let c_src = unsafe { (col_ptr as *const u8).add(grp * grp_col_stride) as *const c_void };
@@ -4921,10 +4921,10 @@ impl BackendRunnerOps for HipBackend {
         elem_bytes: u32,
     ) -> Result<(), String> {
         let tp = Lsi4ConvTransposeParams {
-            m_g: cols,
-            g: 1,
-            s_out: rows,
-            b: 1,
+            out_channels_per_group: cols,
+            groups: 1,
+            spatial_out_elems: rows,
+            batch_size: 1,
         };
         self.launch_rdna4_conv_nhwc_to_nchw(
             elem_bytes == 4,
@@ -5137,7 +5137,7 @@ struct ModelRunnerCore<B: BackendRunnerOps> {
 /// Used by: `ModelRunnerImpl::load` and `model_runner` unit tests.
 /// Calls: None.
 #[inline]
-fn select_default_bf16_self_spec_k(_all_sub31_draft: bool) -> u32 {
+fn select_default_bf16_self_spec_k(_all_bf16_draft_eligible: bool) -> u32 {
     7u32
 }
 
@@ -5867,7 +5867,7 @@ impl<B: BackendRunnerOps> ModelRunnerCore<B> {
         };
 
         let self_spec_env = std::env::var("LSI4_SELF_SPEC").ok();
-        let (all_n8_exact, any_plane_a_draft, any_sub31_default, all_sub31_draft) = {
+        let (all_n8_exact, any_plane_a_draft, any_bf16_draft_default, all_bf16_draft_eligible) = {
             let mut all_n8 = true;
             let mut any_pa = false;
             let mut any_s31 = false;
@@ -5891,7 +5891,7 @@ impl<B: BackendRunnerOps> ModelRunnerCore<B> {
                     }
                 };
                 for op in attn_slice {
-                    if !b.supports_n8_exact_verify(op) {
+                    if !b.supports_batch8_exact_verify(op) {
                         all_n8 = false;
                     }
                     if b.supports_bf16_plane_a_draft(op) {
@@ -5900,7 +5900,7 @@ impl<B: BackendRunnerOps> ModelRunnerCore<B> {
                     if b.prefers_bf16_self_spec_default(op) {
                         any_s31 = true;
                     }
-                    if !b.allows_k15_self_spec_stack(op) {
+                    if !b.allows_speculative_15tok_stack(op) {
                         all_s31 = false;
                     }
                 }
@@ -5911,7 +5911,7 @@ impl<B: BackendRunnerOps> ModelRunnerCore<B> {
                         down_proj,
                     } => {
                         for op in [gate_proj, up_proj, down_proj] {
-                            if !b.supports_n8_exact_verify(op) {
+                            if !b.supports_batch8_exact_verify(op) {
                                 all_n8 = false;
                             }
                             if b.supports_bf16_plane_a_draft(op) {
@@ -5920,7 +5920,7 @@ impl<B: BackendRunnerOps> ModelRunnerCore<B> {
                             if b.prefers_bf16_self_spec_default(op) {
                                 any_s31 = true;
                             }
-                            if !b.allows_k15_self_spec_stack(op) {
+                            if !b.allows_speculative_15tok_stack(op) {
                                 all_s31 = false;
                             }
                         }
@@ -5929,7 +5929,7 @@ impl<B: BackendRunnerOps> ModelRunnerCore<B> {
                         up_proj, down_proj, ..
                     } => {
                         for op in [up_proj, down_proj] {
-                            if !b.supports_n8_exact_verify(op) {
+                            if !b.supports_batch8_exact_verify(op) {
                                 all_n8 = false;
                             }
                             if b.supports_bf16_plane_a_draft(op) {
@@ -5938,7 +5938,7 @@ impl<B: BackendRunnerOps> ModelRunnerCore<B> {
                             if b.prefers_bf16_self_spec_default(op) {
                                 any_s31 = true;
                             }
-                            if !b.allows_k15_self_spec_stack(op) {
+                            if !b.allows_speculative_15tok_stack(op) {
                                 all_s31 = false;
                             }
                         }
@@ -5951,7 +5951,7 @@ impl<B: BackendRunnerOps> ModelRunnerCore<B> {
             }
             (all_n8, any_pa, any_s31, any_s31 && all_s31)
         };
-        let default_spec_k = select_default_bf16_self_spec_k(all_sub31_draft);
+        let default_spec_k = select_default_bf16_self_spec_k(all_bf16_draft_eligible);
         let spec_k_draft = std::env::var("LSI4_SELF_SPEC_K")
             .ok()
             .and_then(|s| s.parse::<u32>().ok())
@@ -5964,7 +5964,7 @@ impl<B: BackendRunnerOps> ModelRunnerCore<B> {
             && self_spec_env.as_deref() != Some("0")
             && all_n8_exact
             && any_plane_a_draft
-            && (any_sub31_default || self_spec_env.as_deref() == Some("1"));
+            && (any_bf16_draft_default || self_spec_env.as_deref() == Some("1"));
 
         let ws = alloc_workspace(b, &cfg, max_seq_len, 64.max(max_seq_len.min(256)))?;
         let info = Lsi4ModelRunnerInfo {
@@ -6029,9 +6029,9 @@ impl<B: BackendRunnerOps> ModelRunnerCore<B> {
     #[allow(clippy::too_many_arguments)]
     fn record_decoder_stack_range_ex(
         &self,
-        b: &B,
-        ws: &ModelWorkspace<B>,
-        rec: &mut B::Recorder,
+        backend: &B,
+        workspace: &ModelWorkspace<B>,
+        recorder: &mut B::Recorder,
         n_tokens: u32,
         is_decode_step: bool,
         pos_override: u32,
@@ -6040,21 +6040,21 @@ impl<B: BackendRunnerOps> ModelRunnerCore<B> {
         draft_plane_a: bool,
         fuse_final_rmsnorm: bool,
     ) -> Result<bool, String> {
-        let dt = self.cfg.act_dtype;
-        let h = self.cfg.hidden_size as u32;
+        let act_dtype = self.cfg.act_dtype;
+        let hidden_size = self.cfg.hidden_size as u32;
         let n_qh = self.cfg.num_attention_heads as u32;
         let n_kvh = self.cfg.num_key_value_heads as u32;
         let hd = self.cfg.head_dim as u32;
         let rdim = self.cfg.rotary_dim as u32;
-        let max_seq = ws.max_seq_len as u32;
+        let max_seq = workspace.max_seq_len as u32;
         let attn_scale = 1.0f32 / (hd as f32).sqrt();
         let rms_flags = if self.cfg.rmsnorm_cast_before_weight { 2u32 } else { 0u32 };
         let can_fuse_add2_rms =
             !self.cfg.use_parallel_residual && !matches!(self.cfg.arch, ModelArch::GptNeoX);
-        let dt_pk4 = (dt as u32)
-            | ((dt as u32) << 8)
-            | ((dt as u32) << 16)
-            | ((dt as u32) << 24);
+        let dt_pk4 = (act_dtype as u32)
+            | ((act_dtype as u32) << 8)
+            | ((act_dtype as u32) << 16)
+            | ((act_dtype as u32) << 24);
         // RoPE bit0: 0=read seq_pos_buf[0] (decode/self-spec verify), 1=use pos_override (prefill)
         let rope_flags = if is_decode_step || causal_from_state_pos {
             0u32
@@ -6071,82 +6071,82 @@ impl<B: BackendRunnerOps> ModelRunnerCore<B> {
             draft_plane_a,
             n_tokens,
         );
-        let run_lin = |rec: &mut B::Recorder,
+        let run_lin = |recorder: &mut B::Recorder,
                        op: &B::LinearOp,
                        x: BackboneBufSlice,
                        y: BackboneBufSlice|
          -> Result<(), String> {
             if draft_plane_a {
-                b.record_linear_draft(&self.rt, rec, op, x, y, dt, dt, n_tokens)
+                backend.record_linear_draft(&self.rt, recorder, op, x, y, act_dtype, act_dtype, n_tokens)
             } else if use_prefill_gemm {
-                b.record_linear_prefill(&self.rt, rec, op, x, y, dt, dt, n_tokens)
+                backend.record_linear_prefill(&self.rt, recorder, op, x, y, act_dtype, act_dtype, n_tokens)
             } else {
-                b.record_linear(&self.rt, rec, op, x, y, dt, dt, n_tokens)
+                backend.record_linear(&self.rt, recorder, op, x, y, act_dtype, act_dtype, n_tokens)
             }
         };
 
-        let hidden_s = b.buf_slice(&ws.hidden_buf);
-        let norm_s = b.buf_slice(&ws.norm_buf);
-        let q_s = b.buf_slice(&ws.q_buf);
-        let k_s = b.buf_slice(&ws.k_buf);
-        let v_s = b.buf_slice(&ws.v_buf);
-        let qkv_s = b.buf_slice(&ws.qkv_buf);
-        let q_rot_s = b.buf_slice(&ws.q_rot_buf);
-        let attn_s = b.buf_slice(&ws.attn_out_buf);
-        let proj_s = b.buf_slice(&ws.proj_out_buf);
-        let mlp_norm_s = b.buf_slice(&ws.mlp_norm_buf);
-        let gate_s = b.buf_slice(&ws.gate_buf);
-        let up_s = b.buf_slice(&ws.up_buf);
-        let inter_s = b.buf_slice(&ws.inter_buf);
-        let mlp_out_s = b.buf_slice(&ws.mlp_out_buf);
-        let state_s = b.buf_slice(&ws.decode_state_buf);
-        let last_hidden_s = b.buf_slice(&ws.last_hidden_buf);
+        let hidden_s = backend.buf_slice(&workspace.hidden_buf);
+        let norm_s = backend.buf_slice(&workspace.norm_buf);
+        let q_slice = backend.buf_slice(&workspace.q_buf);
+        let k_slice = backend.buf_slice(&workspace.k_buf);
+        let v_slice = backend.buf_slice(&workspace.v_buf);
+        let qkv_slice = backend.buf_slice(&workspace.qkv_buf);
+        let q_rot_s = backend.buf_slice(&workspace.q_rot_buf);
+        let attn_s = backend.buf_slice(&workspace.attn_out_buf);
+        let proj_s = backend.buf_slice(&workspace.proj_out_buf);
+        let mlp_norm_s = backend.buf_slice(&workspace.mlp_norm_buf);
+        let gate_s = backend.buf_slice(&workspace.gate_buf);
+        let up_s = backend.buf_slice(&workspace.up_buf);
+        let inter_s = backend.buf_slice(&workspace.inter_buf);
+        let mlp_out_s = backend.buf_slice(&workspace.mlp_out_buf);
+        let state_s = backend.buf_slice(&workspace.decode_state_buf);
+        let last_hidden_s = backend.buf_slice(&workspace.last_hidden_buf);
 
         let range_end = layer_range.end;
         let total_layers = self.layers.len();
         let mut norm_already_computed = false;
         let mut did_fuse_final_norm = false;
 
-        for li in layer_range {
-            let layer = &self.layers[li];
-            let kc_s = b.buf_slice(&ws.k_caches[li]);
-            let vc_s = b.buf_slice(&ws.v_caches[li]);
+        for layer_idx in layer_range {
+            let layer = &self.layers[layer_idx];
+            let k_cache_slice = backend.buf_slice(&workspace.k_caches[layer_idx]);
+            let v_cache_slice = backend.buf_slice(&workspace.v_caches[layer_idx]);
 
-            // 1. Input norm (skipped when already fused into layer `li - 1`'s post-MLP residual)
+            // 1. Input norm (skipped when already fused into layer `layer_idx - 1`'s post-MLP residual)
             if !norm_already_computed {
                 if matches!(self.cfg.arch, ModelArch::GptNeoX) {
-                    b.record_layernorm(
-                        rec,
+                    backend.record_layernorm(
+                        recorder,
                         hidden_s,
-                        b.buf_slice(&layer.input_norm.weight),
-                        layer.input_norm.bias.as_ref().map(|(bb, _)| b.buf_slice(bb)),
+                        backend.buf_slice(&layer.input_norm.weight),
+                        layer.input_norm.bias.as_ref().map(|(bb, _)| backend.buf_slice(bb)),
                         norm_s,
                         n_tokens,
-                        h,
-                        dt,
+                        hidden_size,
+                        act_dtype,
                         layer.input_norm.weight_dtype,
-                        dt,
+                        act_dtype,
                         layer.input_norm.bias.as_ref().map(|(_, d)| *d).unwrap_or(0),
                         self.cfg.norm_eps,
-                        h,
+                        hidden_size,
                     )?;
                 } else {
-                    b.record_rmsnorm(
-                        rec,
+                    backend.record_rmsnorm(
+                        recorder,
                         hidden_s,
-                        b.buf_slice(&layer.input_norm.weight),
+                        backend.buf_slice(&layer.input_norm.weight),
                         norm_s,
                         n_tokens,
-                        h,
-                        dt,
+                        hidden_size,
+                        act_dtype,
                         layer.input_norm.weight_dtype,
-                        dt,
+                        act_dtype,
                         rms_flags,
                         self.cfg.norm_eps,
-                        h,
+                        hidden_size,
                     )?;
                 }
-                b.record_barrier(rec);
+                backend.record_barrier(recorder);
             }
             norm_already_computed = false;
 
@@ -6161,22 +6161,22 @@ impl<B: BackendRunnerOps> ModelRunnerCore<B> {
                     k_norm,
                 } => {
                     if !draft_plane_a {
-                        b.record_linear_batch_shared_x(
+                        backend.record_linear_batch_shared_x(
                             &self.rt,
-                            rec,
+                            recorder,
                             norm_s,
-                            &[(q_proj, q_s), (k_proj, k_s), (v_proj, v_s)],
-                            dt,
-                            dt,
+                            &[(q_proj, q_slice), (k_proj, k_slice), (v_proj, v_slice)],
+                            act_dtype,
+                            act_dtype,
                             n_tokens,
                             use_prefill_gemm,
                         )?;
                     } else {
-                        run_lin(rec, q_proj, norm_s, q_s)?;
-                        run_lin(rec, k_proj, norm_s, k_s)?;
-                        run_lin(rec, v_proj, norm_s, v_s)?;
+                        run_lin(recorder, q_proj, norm_s, q_slice)?;
+                        run_lin(recorder, k_proj, norm_s, k_slice)?;
+                        run_lin(recorder, v_proj, norm_s, v_slice)?;
                     }
-                    b.record_barrier(rec);
+                    backend.record_barrier(recorder);
 
                     if let Some(qn) = q_norm {
                         let (qn_rows, qn_cols) = if qn.num_elems == (hd as usize) {
@@ -6184,16 +6184,16 @@ impl<B: BackendRunnerOps> ModelRunnerCore<B> {
                         } else {
                             (n_tokens, n_qh * hd)
                         };
-                        b.record_rmsnorm(
-                            rec,
-                            q_s,
-                            b.buf_slice(&qn.weight),
-                            q_s,
+                        backend.record_rmsnorm(
+                            recorder,
+                            q_slice,
+                            backend.buf_slice(&qn.weight),
+                            q_slice,
                             qn_rows,
                             qn_cols,
-                            dt,
+                            act_dtype,
                             qn.weight_dtype,
-                            dt,
+                            act_dtype,
                             rms_flags,
                             self.cfg.norm_eps,
                             qn_cols,
@@ -6205,76 +6205,76 @@ impl<B: BackendRunnerOps> ModelRunnerCore<B> {
                         } else {
                             (n_tokens, n_kvh * hd)
                         };
-                        b.record_rmsnorm(
-                            rec,
-                            k_s,
-                            b.buf_slice(&kn.weight),
-                            k_s,
+                        backend.record_rmsnorm(
+                            recorder,
+                            k_slice,
+                            backend.buf_slice(&kn.weight),
+                            k_slice,
                             kn_rows,
                             kn_cols,
-                            dt,
+                            act_dtype,
                             kn.weight_dtype,
-                            dt,
+                            act_dtype,
                             rms_flags,
                             self.cfg.norm_eps,
                             kn_cols,
                         )?;
                     }
                     if q_norm.is_some() || k_norm.is_some() {
-                        b.record_barrier(rec);
+                        backend.record_barrier(recorder);
                     }
 
-                    b.record_rope_split_qkv_cache(
-                        rec,
-                        q_s,
-                        k_s,
-                        v_s,
+                    backend.record_rope_split_qkv_cache(
+                        recorder,
+                        q_slice,
+                        k_slice,
+                        v_slice,
                         state_s,
                         q_rot_s,
-                        kc_s,
-                        vc_s,
+                        k_cache_slice,
+                        v_cache_slice,
                         n_tokens,
                         n_qh,
                         n_kvh,
                         hd,
                         rdim,
                         max_seq,
-                        dt,
-                        dt,
+                        act_dtype,
+                        act_dtype,
                         rope_flags,
                         self.cfg.rope_theta,
                         1.0,
                         pos_override,
                     )?;
-                    b.record_barrier(rec);
+                    backend.record_barrier(recorder);
 
                     if is_decode_step {
                         // attn_decode_n1_gqa flags=0 reads kv_len = seq_pos_buf[0] + 1
-                        b.record_attn_decode_n1_gqa(
-                            rec,
+                        backend.record_attn_decode_n1_gqa(
+                            recorder,
                             q_rot_s,
-                            kc_s,
-                            vc_s,
+                            k_cache_slice,
+                            v_cache_slice,
                             state_s,
                             attn_s,
                             n_qh,
                             n_kvh,
                             hd,
                             max_seq,
-                            dt,
-                            dt,
-                            dt,
+                            act_dtype,
+                            act_dtype,
+                            act_dtype,
                             0,
                             attn_scale,
                             0,
                         )?;
                     } else {
                         // Causal StaticCache prefill or self-spec verify (`attn_batch_flags` = 5 or 1)
-                        b.record_attn_batched(
-                            rec,
+                        backend.record_attn_batched(
+                            recorder,
                             q_rot_s,
-                            kc_s,
-                            vc_s,
+                            k_cache_slice,
+                            v_cache_slice,
                             state_s,
                             attn_s,
                             n_tokens,
@@ -6283,66 +6283,66 @@ impl<B: BackendRunnerOps> ModelRunnerCore<B> {
                             n_kvh,
                             hd,
                             max_seq,
-                            dt,
-                            dt,
-                            dt,
+                            act_dtype,
+                            act_dtype,
+                            act_dtype,
                             attn_batch_flags,
                             attn_scale,
                             pos_override,
                         )?;
                     }
-                    b.record_barrier(rec);
-                    run_lin(rec, o_proj, attn_s, proj_s)?;
-                    b.record_barrier(rec);
+                    backend.record_barrier(recorder);
+                    run_lin(recorder, o_proj, attn_s, proj_s)?;
+                    backend.record_barrier(recorder);
                 }
                 AttnBlock::FusedGptNeoX { qkv_proj, dense } => {
-                    run_lin(rec, qkv_proj, norm_s, qkv_s)?;
-                    b.record_barrier(rec);
-                    b.record_rope_gptneox_qkv_cache(
-                        rec,
-                        qkv_s,
+                    run_lin(recorder, qkv_proj, norm_s, qkv_slice)?;
+                    backend.record_barrier(recorder);
+                    backend.record_rope_gptneox_qkv_cache(
+                        recorder,
+                        qkv_slice,
                         state_s,
                         q_rot_s,
-                        kc_s,
-                        vc_s,
+                        k_cache_slice,
+                        v_cache_slice,
                         n_tokens,
                         n_qh,
                         hd,
                         rdim,
                         max_seq,
-                        dt,
-                        dt,
+                        act_dtype,
+                        act_dtype,
                         rope_flags,
                         self.cfg.rope_theta,
                         1.0,
                         pos_override,
                     )?;
-                    b.record_barrier(rec);
+                    backend.record_barrier(recorder);
                     if is_decode_step {
-                        b.record_attn_decode_n1_gqa(
-                            rec,
+                        backend.record_attn_decode_n1_gqa(
+                            recorder,
                             q_rot_s,
-                            kc_s,
-                            vc_s,
+                            k_cache_slice,
+                            v_cache_slice,
                             state_s,
                             attn_s,
                             n_qh,
                             n_qh,
                             hd,
                             max_seq,
-                            dt,
-                            dt,
-                            dt,
+                            act_dtype,
+                            act_dtype,
+                            act_dtype,
                             0,
                             attn_scale,
                             0,
                         )?;
                     } else {
-                        b.record_attn_batched(
-                            rec,
+                        backend.record_attn_batched(
+                            recorder,
                             q_rot_s,
-                            kc_s,
-                            vc_s,
+                            k_cache_slice,
+                            v_cache_slice,
                             state_s,
                             attn_s,
                             n_tokens,
@@ -6351,65 +6351,65 @@ impl<B: BackendRunnerOps> ModelRunnerCore<B> {
                             n_qh,
                             hd,
                             max_seq,
-                            dt,
-                            dt,
-                            dt,
+                            act_dtype,
+                            act_dtype,
+                            act_dtype,
                             attn_batch_flags,
                             attn_scale,
                             pos_override,
                         )?;
                     }
-                    b.record_barrier(rec);
-                    run_lin(rec, dense, attn_s, proj_s)?;
-                    b.record_barrier(rec);
+                    backend.record_barrier(recorder);
+                    run_lin(recorder, dense, attn_s, proj_s)?;
+                    backend.record_barrier(recorder);
                 }
             }
 
             // 3. Residual / Post-Attention Norm
             if self.cfg.use_parallel_residual {
                 // GPTNeoX parallel residual: post_attention_layernorm reads pre-attention `hidden_s`!
-                b.record_layernorm(
-                    rec,
+                backend.record_layernorm(
+                    recorder,
                     hidden_s,
-                    b.buf_slice(&layer.post_attn_norm.weight),
-                    layer.post_attn_norm.bias.as_ref().map(|(bb, _)| b.buf_slice(bb)),
+                    backend.buf_slice(&layer.post_attn_norm.weight),
+                    layer.post_attn_norm.bias.as_ref().map(|(bb, _)| backend.buf_slice(bb)),
                     mlp_norm_s,
                     n_tokens,
-                    h,
-                    dt,
+                    hidden_size,
+                    act_dtype,
                     layer.post_attn_norm.weight_dtype,
-                    dt,
+                    act_dtype,
                     layer.post_attn_norm.bias.as_ref().map(|(_, d)| *d).unwrap_or(0),
                     self.cfg.norm_eps,
-                    h,
+                    hidden_size,
                 )?;
-                b.record_barrier(rec);
+                backend.record_barrier(recorder);
             } else if can_fuse_add2_rms {
-                b.record_add2_rmsnorm(
-                    rec,
+                backend.record_add2_rmsnorm(
+                    recorder,
                     hidden_s,
                     proj_s,
-                    b.buf_slice(&layer.post_attn_norm.weight),
+                    backend.buf_slice(&layer.post_attn_norm.weight),
                     mlp_norm_s,
                     n_tokens,
-                    h,
-                    dt,
+                    hidden_size,
+                    act_dtype,
                     layer.post_attn_norm.weight_dtype,
-                    dt,
+                    act_dtype,
                     rms_flags,
                     self.cfg.norm_eps,
-                    h,
+                    hidden_size,
                 )?;
-                b.record_barrier(rec);
+                backend.record_barrier(recorder);
             } else {
-                b.record_elem_residual_and_fusion(
-                    rec,
+                backend.record_elem_residual_and_fusion(
+                    recorder,
                     hidden_s,
                     Some(proj_s),
                     None,
                     hidden_s,
                     0,
-                    n_tokens * h,
+                    n_tokens * hidden_size,
                     0,
                     0,
                     0,
@@ -6420,77 +6420,77 @@ impl<B: BackendRunnerOps> ModelRunnerCore<B> {
                     1.0,
                     1.0,
                 )?;
-                b.record_barrier(rec);
-                b.record_layernorm(
-                    rec,
+                backend.record_barrier(recorder);
+                backend.record_layernorm(
+                    recorder,
                     hidden_s,
-                    b.buf_slice(&layer.post_attn_norm.weight),
-                    layer.post_attn_norm.bias.as_ref().map(|(bb, _)| b.buf_slice(bb)),
+                    backend.buf_slice(&layer.post_attn_norm.weight),
+                    layer.post_attn_norm.bias.as_ref().map(|(bb, _)| backend.buf_slice(bb)),
                     mlp_norm_s,
                     n_tokens,
-                    h,
-                    dt,
+                    hidden_size,
+                    act_dtype,
                     layer.post_attn_norm.weight_dtype,
-                    dt,
+                    act_dtype,
                     layer.post_attn_norm.bias.as_ref().map(|(_, d)| *d).unwrap_or(0),
                     self.cfg.norm_eps,
-                    h,
+                    hidden_size,
                 )?;
-                b.record_barrier(rec);
+                backend.record_barrier(recorder);
             }
 
             // 4. MLP / MoE + Final Layer Residual (fused into next `input_norm` or `final_norm` when eligible)
-            let mut emit_mlp_add2_tail = |rec: &mut B::Recorder| -> Result<(), String> {
-                if can_fuse_add2_rms && li + 1 < range_end {
-                    let next_in_norm = &self.layers[li + 1].input_norm;
-                    b.record_add2_rmsnorm(
-                        rec,
+            let mut emit_mlp_add2_tail = |recorder: &mut B::Recorder| -> Result<(), String> {
+                if can_fuse_add2_rms && layer_idx + 1 < range_end {
+                    let next_in_norm = &self.layers[layer_idx + 1].input_norm;
+                    backend.record_add2_rmsnorm(
+                        recorder,
                         hidden_s,
                         mlp_out_s,
-                        b.buf_slice(&next_in_norm.weight),
+                        backend.buf_slice(&next_in_norm.weight),
                         norm_s,
                         n_tokens,
-                        h,
-                        dt,
+                        hidden_size,
+                        act_dtype,
                         next_in_norm.weight_dtype,
-                        dt,
+                        act_dtype,
                         rms_flags,
                         self.cfg.norm_eps,
-                        h,
+                        hidden_size,
                     )?;
-                    b.record_barrier(rec);
+                    backend.record_barrier(recorder);
                     norm_already_computed = true;
                 } else if can_fuse_add2_rms
                     && fuse_final_rmsnorm
-                    && li + 1 == total_layers
-                    && li + 1 == range_end
+                    && layer_idx + 1 == total_layers
+                    && layer_idx + 1 == range_end
                 {
-                    b.record_add2_rmsnorm(
-                        rec,
+                    backend.record_add2_rmsnorm(
+                        recorder,
                         hidden_s,
                         mlp_out_s,
-                        b.buf_slice(&self.final_norm.weight),
+                        backend.buf_slice(&self.final_norm.weight),
                         last_hidden_s,
                         n_tokens,
-                        h,
-                        dt,
+                        hidden_size,
+                        act_dtype,
                         self.final_norm.weight_dtype,
-                        dt,
+                        act_dtype,
                         rms_flags,
                         self.cfg.norm_eps,
-                        h,
+                        hidden_size,
                     )?;
-                    b.record_barrier(rec);
+                    backend.record_barrier(recorder);
                     did_fuse_final_norm = true;
                 } else {
-                    b.record_elem_residual_and_fusion(
-                        rec,
+                    backend.record_elem_residual_and_fusion(
+                        recorder,
                         hidden_s,
                         Some(mlp_out_s),
                         None,
                         hidden_s,
                         0,
-                        n_tokens * h,
+                        n_tokens * hidden_size,
                         0,
                         0,
                         0,
@@ -6501,7 +6501,7 @@ impl<B: BackendRunnerOps> ModelRunnerCore<B> {
                         1.0,
                         1.0,
                     )?;
-                    b.record_barrier(rec);
+                    backend.record_barrier(recorder);
                 }
                 Ok(())
             };
@@ -6514,38 +6514,38 @@ impl<B: BackendRunnerOps> ModelRunnerCore<B> {
                 } => {
                     let inter_w = self.cfg.intermediate_size as u32;
                     if !draft_plane_a {
-                        b.record_linear_batch_shared_x(
+                        backend.record_linear_batch_shared_x(
                             &self.rt,
-                            rec,
+                            recorder,
                             mlp_norm_s,
                             &[(gate_proj, gate_s), (up_proj, up_s)],
-                            dt,
-                            dt,
+                            act_dtype,
+                            act_dtype,
                             n_tokens,
                             use_prefill_gemm,
                         )?;
                     } else {
-                        run_lin(rec, gate_proj, mlp_norm_s, gate_s)?;
-                        run_lin(rec, up_proj, mlp_norm_s, up_s)?;
+                        run_lin(recorder, gate_proj, mlp_norm_s, gate_s)?;
+                        run_lin(recorder, up_proj, mlp_norm_s, up_s)?;
                     }
-                    b.record_barrier(rec);
-                    b.record_elem_swiglu_mul(
-                        rec,
+                    backend.record_barrier(recorder);
+                    backend.record_elem_swiglu_mul(
+                        recorder,
                         gate_s,
                         up_s,
                         None,
                         inter_s,
                         n_tokens * inter_w,
                         inter_w,
-                        dt,
-                        dt,
+                        act_dtype,
+                        act_dtype,
                         0,
                         0,
                     )?;
-                    b.record_barrier(rec);
-                    run_lin(rec, down_proj, inter_s, mlp_out_s)?;
-                    b.record_barrier(rec);
-                    emit_mlp_add2_tail(rec)?;
+                    backend.record_barrier(recorder);
+                    run_lin(recorder, down_proj, inter_s, mlp_out_s)?;
+                    backend.record_barrier(recorder);
+                    emit_mlp_add2_tail(recorder)?;
                 }
                 MlpBlock::Gelu {
                     up_proj,
@@ -6553,29 +6553,29 @@ impl<B: BackendRunnerOps> ModelRunnerCore<B> {
                     tanh_approx,
                 } => {
                     let inter_w = self.cfg.intermediate_size as u32;
-                    run_lin(rec, up_proj, mlp_norm_s, up_s)?;
-                    b.record_barrier(rec);
-                    b.record_elem_gelu(
-                        rec,
+                    run_lin(recorder, up_proj, mlp_norm_s, up_s)?;
+                    backend.record_barrier(recorder);
+                    backend.record_elem_gelu(
+                        recorder,
                         up_s,
                         inter_s,
                         n_tokens * inter_w,
-                        dt,
-                        dt,
+                        act_dtype,
+                        act_dtype,
                         *tanh_approx,
                     )?;
-                    b.record_barrier(rec);
-                    run_lin(rec, down_proj, inter_s, mlp_out_s)?;
-                    b.record_barrier(rec);
+                    backend.record_barrier(recorder);
+                    run_lin(recorder, down_proj, inter_s, mlp_out_s)?;
+                    backend.record_barrier(recorder);
                     if self.cfg.use_parallel_residual {
-                        b.record_elem_residual_and_fusion(
-                            rec,
+                        backend.record_elem_residual_and_fusion(
+                            recorder,
                             hidden_s,
                             Some(proj_s),
                             Some(mlp_out_s),
                             hidden_s,
                             1,
-                            n_tokens * h,
+                            n_tokens * hidden_size,
                             0,
                             0,
                             0,
@@ -6586,9 +6586,9 @@ impl<B: BackendRunnerOps> ModelRunnerCore<B> {
                             1.0,
                             1.0,
                         )?;
-                        b.record_barrier(rec);
+                        backend.record_barrier(recorder);
                     } else {
-                        emit_mlp_add2_tail(rec)?;
+                        emit_mlp_add2_tail(recorder)?;
                     }
                 }
                 MlpBlock::SparseMoe {
@@ -6596,13 +6596,13 @@ impl<B: BackendRunnerOps> ModelRunnerCore<B> {
                     experts,
                     shared_expert,
                 } => {
-                    let r_logits = b.buf_slice(&ws.router_logits_buf);
-                    let t_ids = b.buf_slice(&ws.top_ids_buf);
-                    let t_w = b.buf_slice(&ws.top_w_buf);
-                    run_lin(rec, router_gate, mlp_norm_s, r_logits)?;
-                    b.record_barrier(rec);
-                    b.record_moe_router_or_argmax(
-                        rec,
+                    let r_logits = backend.buf_slice(&workspace.router_logits_buf);
+                    let t_ids = backend.buf_slice(&workspace.top_ids_buf);
+                    let t_w = backend.buf_slice(&workspace.top_w_buf);
+                    run_lin(recorder, router_gate, mlp_norm_s, r_logits)?;
+                    backend.record_barrier(recorder);
+                    backend.record_moe_router_or_argmax(
+                        recorder,
                         r_logits,
                         t_ids,
                         t_w,
@@ -6611,76 +6611,76 @@ impl<B: BackendRunnerOps> ModelRunnerCore<B> {
                         n_tokens,
                         self.cfg.num_local_experts as u32,
                         self.cfg.num_experts_per_tok as u32,
-                        dt,
+                        act_dtype,
                         u32::from(self.cfg.norm_topk_prob),
                         0,
                         0,
                     )?;
-                    b.record_barrier(rec);
-                    b.record_moe_experts(
+                    backend.record_barrier(recorder);
+                    backend.record_moe_experts(
                         &self.rt,
-                        rec,
+                        recorder,
                         experts,
                         mlp_norm_s,
                         t_ids,
                         t_w,
                         mlp_out_s,
-                        dt,
-                        dt,
+                        act_dtype,
+                        act_dtype,
                         n_tokens,
                         self.cfg.num_experts_per_tok as u32,
                         stage_rne,
                     )?;
-                    b.record_barrier(rec);
+                    backend.record_barrier(recorder);
 
                     if let Some((sg_proj, su_proj, sd_proj, s_gate_lin)) = shared_expert {
                         let sh_inter_w = self.cfg.shared_expert_intermediate_size as u32;
-                        let sh_inter = b.buf_slice(&ws.shared_inter_buf);
-                        let sh_out = b.buf_slice(&ws.shared_out_buf);
-                        let sh_gate = b.buf_slice(&ws.shared_gate_buf);
-                        run_lin(rec, sg_proj, mlp_norm_s, gate_s)?;
-                        run_lin(rec, su_proj, mlp_norm_s, up_s)?;
-                        run_lin(rec, s_gate_lin, mlp_norm_s, sh_gate)?;
-                        b.record_barrier(rec);
-                        b.record_elem_swiglu_mul(
-                            rec,
+                        let sh_inter = backend.buf_slice(&workspace.shared_inter_buf);
+                        let sh_out = backend.buf_slice(&workspace.shared_out_buf);
+                        let sh_gate = backend.buf_slice(&workspace.shared_gate_buf);
+                        run_lin(recorder, sg_proj, mlp_norm_s, gate_s)?;
+                        run_lin(recorder, su_proj, mlp_norm_s, up_s)?;
+                        run_lin(recorder, s_gate_lin, mlp_norm_s, sh_gate)?;
+                        backend.record_barrier(recorder);
+                        backend.record_elem_swiglu_mul(
+                            recorder,
                             gate_s,
                             up_s,
                             None,
                             sh_inter,
                             n_tokens * sh_inter_w,
                             sh_inter_w,
-                            dt,
-                            dt,
+                            act_dtype,
+                            act_dtype,
                             0,
                             0,
                         )?;
-                        b.record_barrier(rec);
-                        run_lin(rec, sd_proj, sh_inter, sh_out)?;
-                        b.record_barrier(rec);
+                        backend.record_barrier(recorder);
+                        run_lin(recorder, sd_proj, sh_inter, sh_out)?;
+                        backend.record_barrier(recorder);
                         // shared = sigmoid(shared_expert_gate(x)) * shared_out (`flags = 4`: mul_sigmoid_only)
-                        b.record_elem_swiglu_mul(
-                            rec,
+                        backend.record_elem_swiglu_mul(
+                            recorder,
                             sh_out,
                             sh_out,
                             Some(sh_gate),
                             sh_out,
-                            n_tokens * h,
-                            h,
-                            dt,
-                            dt,
-                            dt,
+                            n_tokens * hidden_size,
+                            hidden_size,
+                            act_dtype,
+                            act_dtype,
+                            act_dtype,
                             4,
                         )?;
-                        b.record_barrier(rec);
-                        b.record_elem_residual_and_fusion(
-                            rec,
+                        backend.record_barrier(recorder);
+                        backend.record_elem_residual_and_fusion(
+                            recorder,
                             hidden_s,
                             Some(mlp_out_s),
                             Some(sh_out),
                             hidden_s,
                             1,
-                            n_tokens * h,
+                            n_tokens * hidden_size,
                             0,
                             0,
                             0,
@@ -6691,9 +6691,9 @@ impl<B: BackendRunnerOps> ModelRunnerCore<B> {
                             1.0,
                             1.0,
                         )?;
-                        b.record_barrier(rec);
+                        backend.record_barrier(recorder);
                     } else {
-                        emit_mlp_add2_tail(rec)?;
+                        emit_mlp_add2_tail(recorder)?;
                     }
                 }
             }
@@ -8785,7 +8785,7 @@ mod tests {
             // Also verify live `apply_vulkan_runner_decode_sticky_parity` mutation on a `subfmt 21`
             // (`--disable-bf16 --accuracy-mode compact`) `Bf16Fast` `VulkanLinearPlan`.
             use crate::codec::{
-                encode_tcas_v3, AccuracyMode, DisabledDtypesMask, DtypeCode, TcasV3EncodeSpec,
+                encode_bitlock_v3, AccuracyMode, DisabledDtypesMask, DtypeCode, BitLockV3EncodeSpec,
             };
             use crate::common::gpu_abi_layout::{TensorRole, DESC_FLAG_STRICT};
             let m = 64usize;
@@ -8803,13 +8803,13 @@ mod tests {
                 let man = ((v >> 16) as u16) & 0x7F;
                 *elem = (s << 15) | (e << 7) | man;
             }
-            let enc = encode_tcas_v3(
-                &TcasV3EncodeSpec {
+            let enc = encode_bitlock_v3(
+                &BitLockV3EncodeSpec {
                     native_dtype: DtypeCode::BF16,
                     role: TensorRole::LinearWeight2D,
                     m_rows: m as u32,
                     k_cols: k as u32,
-                    accuracy_mode: AccuracyMode::OutputReferredBH7,
+                    accuracy_mode: AccuracyMode::OutputReferred,
                     disabled_dtypes: DisabledDtypesMask(DisabledDtypesMask::BF16),
                     ..Default::default()
                 },

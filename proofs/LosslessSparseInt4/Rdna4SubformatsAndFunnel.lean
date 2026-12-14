@@ -20,7 +20,7 @@ Copyright (c) 2026 BitLock Maintainers & Contributors
        and `NAT_CSR`-routed `+2^(eTop - 7)`, hardware SWAR guard-bit exponent arithmetic, slice
        packing bijections, and full bit-exact encode/decode round-trip.
 
-    2. **`fp16_twelve_octave_code14_bijection_exact` (`subfmt 19` / `subfmt 16 va_slices=7`):**
+    2. **`fp16_twelve_octave_code14_bijection_exact` (`subfmt 19` / `subfmt 16 weight_slice_count=7`):**
        Certifies runtime promotion of `FP16` `7`-slice dyadic tiles (`subfmt 16 -> 19`),
        `1,984 < 2,048 B` tile size, `code14 = (edp1 <<< 10) ||| m10` split/pack bijection across
        `lo8`, `nib4`, `cr2`, `sgn1`, `100%` bit-exact reconstruction across `+0.0` and `12` normal
@@ -29,7 +29,7 @@ Copyright (c) 2026 BitLock Maintainers & Contributors
        equivalence, and `F32_16` vs `EXP8_16` scale-exponent decoding with the `BF16`-only
        post-scale guard.
 
-    3. **`funnel_int8_clz_variable_residual_and_u8_block_tail_exact` (`ExactFunnel subfmt 7 + LPB7`):**
+    3. **`funnel_int8_clz_variable_residual_and_u8_block_tail_exact` (`ExactFunnel subfmt 7 + Plane-B`):**
        Certifies across `BF16` (`P = 7, W = 16`), `FP16` (`P = 10, W = 16`), and `FP32`
        (`P = 23, W = 32`) that `m = 31 - clz32(|q8|) in {0..6}` uniquely determines variable
        residual mantissa width `lo_b = P - m` with `100%` collision-free encode/decode bijection;
@@ -42,15 +42,15 @@ Copyright (c) 2026 BitLock Maintainers & Contributors
        `|p_w * p_x| < 2^48 < 2^62` (`24`-bit weight * `BFP24` activation) execute without overflow
        or intermediate rounding in `BitVec 64` (`i64`) before `StickyAccI64` / `StickySuperAccI128`.
 
-    4. **`funnel_multidtype_plane_a_and_fp64_lpb7_exact` (`Phase V.58` Multi-Dtype `Plane-A` & `FP64` `Plane-B`):**
+    4. **`funnel_multidtype_plane_a_and_fp64_plane_b_exact` (`Phase V.58` Multi-Dtype `Plane-A` & `FP64` `Plane-B`):**
        Extends `FunnelFloatFormat` (`ValidGen`: `7 <= pBits`, `wRaw <= 64`) to cover `{BF16, FP16, FP32, FP64}`;
        certifies the generalized `Plane-A` + variable-width `Plane-B` full-domain bijection parameterized
        by `maxM in {2, 6}` (`4`-bit `INT4` `maxM = 2` with `1 <= |q_a| <= 7` and `8`-bit `INT8` `maxM = 6`
        with `1 <= |q_a| <= 127`) under unified `8`-bit scale exponent bias `141` (`e_top = (mx_exp - bias) + (141 - maxM)`),
        proving `lo_b = pBits - (31 - clz32(|q_a|)) >= 1` and `bw = wRaw` on `q_a = 0`; proves on `FP64`
        (`wRaw = 64, pBits = 52, maxM <= 6`) that `46 <= bw_j <= 64`, `2944 <= sum64Widths bw <= 4096`, and
-       `368 <= lpb7BlockBytes bw <= 512`, so `lpb7Fp64BiasedByte bw = lpb7BlockBytes bw - 257` lies in
-       `111..255` (`< 256`) and recovers `lpb7BlockBytes bw` bijectively in `u8`; and proves `FP64`
+       `368 <= funnelPlaneBBlockBytes bw <= 512`, so `funnelPlaneBFp64BiasedByte bw = funnelPlaneBBlockBytes bw - 257` lies in
+       `111..255` (`< 256`) and recovers `funnelPlaneBBlockBytes bw` bijectively in `u8`; and proves `FP64`
        `Pass-3` `StickySuperAccI128` product bounds (`|p_w| < 2^53`, `|p_x| < 2^53 -> |p_w * p_x| < 2^106 < 2^126`)
        in exact unsigned `64 x 64 -> 128` limb arithmetic + sign-magnitude merge with zero intermediate rounding.
 
@@ -243,7 +243,7 @@ theorem eight_octave_tile_byte_bounds_exact :
   decide
 
 /-- The `+0.0` sentinel tuple `(sign == 0 && mant == 0 && de3 == 7)` used across `subfmt 22..25`
-    in both `swizzled_matrix_tiles.rs` (`prelim1_de3_decode_raw`) and `vop3p_float_unpack.hpp`. -/
+    in both `swizzled_matrix_tiles.rs` (`octave8_delta_exp3_decode_raw`) and `vop3p_float_unpack.hpp`. -/
 def isEightOctavePlusZeroSentinel (sign mant de3 : Nat) : Bool :=
   sign == 0 && mant == 0 && de3 == 7
 
@@ -275,7 +275,7 @@ def isInEightOctaveWindow (fmt : EightOctaveTileFormat) (eTop raw : Nat) : Bool 
     eTop ≤ fmt.maxNormalExp &&
     !isReservedPosSeventhOctave fmt eTop raw
 
-/-- Exact `try_tile_prelim1_de3` lane encoder returning `((sign, mant, de3), routedToOutlierOrNegZero)`.
+/-- Exact `try_tile_octave8_delta_exp3` lane encoder returning `((sign, mant, de3), routedToOutlierOrNegZero)`.
     Notice `+0.0`, `-0.0`, and any outlier all store `(0, 0, 7)` in the swizzled lane, while
     nonzero `-0.0` and non-sentinel outliers flag `routed = true` for `tile_neg_zeros` / `NAT_CSR`. -/
 def eightOctaveEncodeLane (fmt : EightOctaveTileFormat) (eTop raw : Nat) :
@@ -293,7 +293,7 @@ def eightOctaveEncodeLane (fmt : EightOctaveTileFormat) (eTop raw : Nat) :
   else
     ((0, 0, 7), true)
 
-/-- Exact `prelim1_de3_decode_raw` (`swizzled_matrix_tiles.rs:2625-2656`) reconstructing raw IEEE
+/-- Exact `octave8_delta_exp3_decode_raw` (`swizzled_matrix_tiles.rs:2625-2656`) reconstructing raw IEEE
     float bits from `(eTop, sign, mant, de3)`. -/
 def eightOctaveDecodeRaw (fmt : EightOctaveTileFormat) (eTop sign mant de3 : Nat) : Option Nat :=
   if eTop == 0 || de3 > 7 then
@@ -310,7 +310,7 @@ def eightOctaveDecodeRaw (fmt : EightOctaveTileFormat) (eTop sign mant de3 : Nat
     else
       some (packFloatBits fmt.eBits fmt.pBits (sign &&& 1) exp mant)
 
-/-- Exact `prelim1_de3_decode_dyadic_int` (`swizzled_matrix_tiles.rs:2661-2673`) reconstructing the
+/-- Exact `octave8_delta_exp3_decode_dyadic_int` (`swizzled_matrix_tiles.rs:2661-2673`) reconstructing the
     signed `(-1)^sign * ((1 << pBits) | mant) << (7 - de3)` integer (`0` on sentinel/zero row). -/
 def eightOctaveDecodeDyadicInt (fmt : EightOctaveTileFormat) (eTop sign mant de3 : Nat) : Int :=
   if eTop == 0 || de3 > 7 || (sign == 0 && mant == 0 && de3 == 7) then
@@ -388,16 +388,16 @@ theorem packEightOctaveFp16Slices_bijection (sign mant de3 : Nat)
     unpackEightOctaveFp16Slices smHi8 nib4 deHi2 = (sign, mant, de3) := by
   have hmSplit := (packTwoFields_bijection 7 3).2 mant hm
   let mHi7 := (mant >>> 3) &&& 0x7F
-  let mLo3 := mant &&& 7
+  let mantLo3 := mant &&& 7
   have hmHiLt : mHi7 < 128 := hmSplit.1
-  have hmLoLt : mLo3 < 8 := hmSplit.2.1
+  have hmLoLt : mantLo3 < 8 := hmSplit.2.1
   have hmHiEq : mant >>> 3 = mHi7 := by
     simp only [mHi7]
     rw [show (0x7F : Nat) = 2 ^ 7 - 1 from rfl, Nat.and_two_pow_sub_one_eq_mod,
         Nat.shiftRight_eq_div_pow, Nat.mod_eq_of_lt (by omega)]
   have hdeSplit := (packTwoFields_bijection 2 1).2 de3 hd
   have hSmHi := (packTwoFields_bijection 1 7).1 sign mHi7 hs hmHiLt
-  have hNib := (packTwoFields_bijection 1 3).1 (de3 &&& 1) mLo3
+  have hNib := (packTwoFields_bijection 1 3).1 (de3 &&& 1) mantLo3
     (by rw [show (1 : Nat) = 2 ^ 1 - 1 from rfl, Nat.and_two_pow_sub_one_eq_mod]; omega) hmLoLt
   have hDeHiLt : (de3 >>> 1) &&& 3 < 4 := by
     rw [show (3 : Nat) = 2 ^ 2 - 1 from rfl, Nat.and_two_pow_sub_one_eq_mod]
@@ -407,7 +407,7 @@ theorem packEightOctaveFp16Slices_bijection (sign mant de3 : Nat)
   have hSmOr : (sign <<< 7) ||| (mant >>> 3) = sign * 128 + (mant >>> 3) := by
     rw [hmHiEq]
     exact hSmHi.1
-  have hNibOr : (mant &&& 7) ||| ((de3 &&& 1) <<< 3) = ((de3 &&& 1) <<< 3) ||| mLo3 :=
+  have hNibOr : (mant &&& 7) ||| ((de3 &&& 1) <<< 3) = ((de3 &&& 1) <<< 3) ||| mantLo3 :=
     Nat.or_comm _ _
   have hSmHiLt : (sign <<< 7) ||| (mant >>> 3) < 256 := by
     rw [hmHiEq]
@@ -425,15 +425,15 @@ theorem packEightOctaveFp16Slices_bijection (sign mant de3 : Nat)
   have hmHiBack : (sign * 128 + (mant >>> 3)) &&& 0x7F = mant >>> 3 := by
     rw [show (0x7F : Nat) = 2 ^ 7 - 1 from rfl, Nat.and_two_pow_sub_one_eq_mod,
         Nat.mul_add_mod_self_right, Nat.mod_eq_of_lt (by rw [hmHiEq]; exact hmHiLt)]
-  have hmLoBack : ((de3 &&& 1) * 8 + mLo3) &&& 7 = mLo3 := by
+  have hmLoBack : ((de3 &&& 1) * 8 + mantLo3) &&& 7 = mantLo3 := by
     rw [show (7 : Nat) = 2 ^ 3 - 1 from rfl, Nat.and_two_pow_sub_one_eq_mod,
         Nat.mul_add_mod_self_right, Nat.mod_eq_of_lt hmLoLt]
-  have hDeLoBack : (((de3 &&& 1) * 8 + mLo3) >>> 3) &&& 1 = de3 &&& 1 := by
+  have hDeLoBack : (((de3 &&& 1) * 8 + mantLo3) >>> 3) &&& 1 = de3 &&& 1 := by
     rw [Nat.shiftRight_eq_div_pow, Nat.mul_comm (de3 &&& 1) 8, Nat.mul_add_div (by decide),
         Nat.div_eq_of_lt hmLoLt, Nat.add_zero]
     rw [show (1 : Nat) = 2 ^ 1 - 1 from rfl, Nat.and_two_pow_sub_one_eq_mod,
         Nat.mod_eq_of_lt (by rw [Nat.and_two_pow_sub_one_eq_mod]; omega)]
-  have hmRec : (mHi7 <<< 3) ||| mLo3 = mant := hmSplit.2.2
+  have hmRec : (mHi7 <<< 3) ||| mantLo3 = mant := hmSplit.2.2
   have hDeRec : (((de3 >>> 1) &&& 3) <<< 1) ||| (de3 &&& 1) = de3 := hdeSplit.2.2
   rw [hSgnBack, hmHiBack, hmLoBack, hDeLoBack, hDeHiAnd, hmHiEq, hmRec, hDeRec]
 
@@ -941,7 +941,7 @@ def runtimeDispatchSubfmt (subfmt vaSlices elemDtypeIsF16 : Nat) : Nat :=
 
 /-- `FP16` `subfmt 19` (`12`-octave) serialized tile byte breakdown (`1,984 < 2,048 B`):
     `7 * 256` `va` bytes (`lo8` `1024 B` + `nib4` `512 B` + `cr2` `256 B`) + `128 B` `sgn1` aux + `64 B` `F32_16` scales. -/
-def subfmt19BaseTileBytes : Nat := 7 * 256 + 2 * 64 + 16 * 4
+def runtimeDyadicF16BaseTileBytes : Nat := 7 * 256 + 2 * 64 + 16 * 4
 
 /-- Pack `(edp1, m10)` into `14`-bit `code14 = (edp1 <<< 10) ||| m10`. -/
 def fp16Code14Pack (edp1 m10 : Nat) : Nat :=
@@ -1012,7 +1012,7 @@ def isInSubfmt19Window (effETop raw : Nat) : Bool :=
     (1 ≤ exp && exp ≤ effETop && effETop - exp ≤ 11) || (exp == 0 && mant ≠ 0 && effETop ≤ 12)
 
 /-- Exact `subfmt 19` encoder (`swizzled_matrix_tiles.rs:2475-2505`) returning `(sign, code14)`. -/
-def subfmt19EncodeLane (effETop raw : Nat) : Nat × Nat :=
+def runtimeDyadicF16EncodeLane (effETop raw : Nat) : Nat × Nat :=
   if (raw &&& 0x7FFF) == 0 then
     (0, 0)
   else
@@ -1026,9 +1026,9 @@ def subfmt19EncodeLane (effETop raw : Nat) : Nat × Nat :=
     else
       (0, 0)
 
-/-- Exact `unpack_fp16_subfmt19_pair_u32_rdna4` decoder (`vop3p_float_unpack.hpp:290-304`) returning
+/-- Exact `unpack_fp16_runtime_dyadic_pair_u32_rdna4` decoder (`vop3p_float_unpack.hpp:290-304`) returning
     `FP16` `16`-bit bits (`2^10`-prescaled when `1 <= eTop <= 12`, unscaled when `eTop >= 13`). -/
-def subfmt19DecodeFloat16 (eTop sgn code14 : Nat) : Nat :=
+def runtimeDyadicF16DecodeFloat16 (eTop sgn code14 : Nat) : Nat :=
   let prescale19 := 1 ≤ eTop && eTop ≤ 12
   let edp1 := (code14 >>> 10) &&& 0xF
   let m10 := code14 &&& 0x3FF
@@ -1044,9 +1044,9 @@ def subfmt19DecodeFloat16 (eTop sgn code14 : Nat) : Nat :=
     0
 
 /-- Recover exact un-prescaled `16`-bit `FP16` raw bits from `(eTop, sgn, code14)`, matching the inverse
-    of `subfmt19EncodeLane`: normals divide out `+10` when `prescale19` and subnormals shift right by `lz`. -/
-def subfmt19RecoverRaw16 (eTop sgn code14 : Nat) : Nat :=
-  let fp16 := subfmt19DecodeFloat16 eTop sgn code14
+    of `runtimeDyadicF16EncodeLane`: normals divide out `+10` when `prescale19` and subnormals shift right by `lz`. -/
+def runtimeDyadicF16RecoverRaw16 (eTop sgn code14 : Nat) : Nat :=
+  let fp16 := runtimeDyadicF16DecodeFloat16 eTop sgn code14
   let edp1 := (code14 >>> 10) &&& 0xF
   let m10 := code14 &&& 0x3FF
   if eTop == 0 || edp1 == 0 then
@@ -1067,7 +1067,7 @@ def subfmt19RecoverRaw16 (eTop sgn code14 : Nat) : Nat :=
 
 /-- Exact `3`-limb dyadic integer significand (`swizzled_matrix_tiles.rs:2491, 2501` and
     `vop3p_float_unpack.hpp:720-723`: `(1024 | m10) << (12 - edp1)` for normal, `m10 << (12 - eTop)` for subnormal). -/
-def subfmt19DecodeDyadicInt (eTop sgn code14 : Nat) : Int :=
+def runtimeDyadicF16DecodeDyadicInt (eTop sgn code14 : Nat) : Int :=
   let edp1 := (code14 >>> 10) &&& 0xF
   let m10 := code14 &&& 0x3FF
   if eTop == 0 || edp1 == 0 then
@@ -1158,11 +1158,11 @@ private theorem fp16_subnormal_degree (m10 : Nat) (hm1 : 1 ≤ m10) (hmLt : m10 
        `FP16` subnormals (`edp1 = 13`, `lz = clz32 (m10 ||| 1) - 21 = 10 - d`, normal exponent
        `11 - lz = d + 1 in [1..10]`, exact `2^10` scaling `(1024 + normMant) * 2^(d) = m10 * 2^10`,
        and exact `FP16` subnormal bit recovery).
-    4. Exact equivalence of `subfmt19DecodeDyadicInt` scaled by `2^eTop` with shifted `FP16`
+    4. Exact equivalence of `runtimeDyadicF16DecodeDyadicInt` scaled by `2^eTop` with shifted `FP16`
        significands, plus exact `F32_16` / `EXP8_16` scale resolution and `#1494` BF16-only
        postscale21 guard. -/
 theorem fp16_twelve_octave_code14_bijection_exact :
-    (runtimeDispatchSubfmt 16 7 1 = 19 ∧ subfmt19BaseTileBytes = 1984 ∧ subfmt19BaseTileBytes < 2048) ∧
+    (runtimeDispatchSubfmt 16 7 1 = 19 ∧ runtimeDyadicF16BaseTileBytes = 1984 ∧ runtimeDyadicF16BaseTileBytes < 2048) ∧
     (∀ edp1 m10 : Nat, edp1 < 16 → m10 < 1024 →
       let code14 := fp16Code14Pack edp1 m10
       let (lo8, nib4, cr2) := fp16Code14SplitSlices code14
@@ -1172,10 +1172,10 @@ theorem fp16_twelve_octave_code14_bijection_exact :
       (code14 &&& 0x3FF) = m10) ∧
     (∀ eTop raw : Nat, 1 ≤ eTop → eTop ≤ 30 → raw < 65536 →
       isInSubfmt19Window eTop raw = true →
-      let (sgn, code14) := subfmt19EncodeLane eTop raw
-      let fp16 := subfmt19DecodeFloat16 eTop sgn code14
+      let (sgn, code14) := runtimeDyadicF16EncodeLane eTop raw
+      let fp16 := runtimeDyadicF16DecodeFloat16 eTop sgn code14
       sgn < 2 ∧ code14 < 16384 ∧
-      subfmt19RecoverRaw16 eTop sgn code14 = raw ∧
+      runtimeDyadicF16RecoverRaw16 eTop sgn code14 = raw ∧
       (eTop ≥ 13 → fp16 = raw) ∧
       (eTop ≤ 12 → raw ≠ 0 →
         1 ≤ extractExp 5 10 fp16 ∧ extractExp 5 10 fp16 ≤ 22 ∧
@@ -1187,7 +1187,7 @@ theorem fp16_twelve_octave_code14_bijection_exact :
         if raw == 0 then 0
         else if extractExp 5 10 raw = 0 then ((extractMan 10 raw * 2 ^ 12 : Nat) : Int)
         else (((1024 + extractMan 10 raw) * 2 ^ (extractExp 5 10 raw + 11) : Nat) : Int);
-       subfmt19DecodeDyadicInt eTop sgn code14 * ((2 ^ eTop : Nat) : Int) =
+       runtimeDyadicF16DecodeDyadicInt eTop sgn code14 * ((2 ^ eTop : Nat) : Int) =
          if raw == 0 then 0 else if extractSign 5 10 raw ≠ 0 then -mag else mag)) ∧
     ((∀ eTop : Nat, 1 ≤ eTop → eTop ≤ 30 →
         let scB := packFloatBits 8 23 0 (eTop + 91) 0
@@ -1205,7 +1205,7 @@ theorem fp16_twelve_octave_code14_bijection_exact :
     have hPackBack := hBij.2.2.2
     by_cases hZero : raw = 0
     · subst hZero
-      simp [subfmt19EncodeLane, subfmt19DecodeFloat16, subfmt19RecoverRaw16, subfmt19DecodeDyadicInt,
+      simp [runtimeDyadicF16EncodeLane, runtimeDyadicF16DecodeFloat16, runtimeDyadicF16RecoverRaw16, runtimeDyadicF16DecodeDyadicInt,
             extractExp, extractMan]
     · have hWinCond :
           (1 ≤ extractExp 5 10 raw ∧ extractExp 5 10 raw ≤ eTop ∧ eTop - extractExp 5 10 raw ≤ 11) ∨
@@ -1244,9 +1244,9 @@ theorem fp16_twelve_octave_code14_bijection_exact :
         have hedpLe12 : eTop - extractExp 5 10 raw + 1 ≤ 12 := by omega
         have hC14 := fp16Code14_slice_bijection (eTop - extractExp 5 10 raw + 1) (extractMan 10 raw)
           hedpLt hmLt
-        have hEnc : subfmt19EncodeLane eTop raw =
+        have hEnc : runtimeDyadicF16EncodeLane eTop raw =
             (extractSign 5 10 raw, fp16Code14Pack (eTop - extractExp 5 10 raw + 1) (extractMan 10 raw)) := by
-          unfold subfmt19EncodeLane
+          unfold runtimeDyadicF16EncodeLane
           simp [hMagNz, hNorm]
         rw [hEnc]
         dsimp only
@@ -1257,11 +1257,11 @@ theorem fp16_twelve_octave_code14_bijection_exact :
         have hTopOrF : (eTop == 0 || (eTop - extractExp 5 10 raw + 1 == 0)) = false := by
           simp [heTop0]
         have hDecEq :
-            subfmt19DecodeFloat16 eTop (extractSign 5 10 raw)
+            runtimeDyadicF16DecodeFloat16 eTop (extractSign 5 10 raw)
               (fp16Code14Pack (eTop - extractExp 5 10 raw + 1) (extractMan 10 raw)) =
             packFloatBits 5 10 (extractSign 5 10 raw)
               (extractExp 5 10 raw + (if eTop ≤ 12 then 10 else 0)) (extractMan 10 raw) := by
-          unfold subfmt19DecodeFloat16
+          unfold runtimeDyadicF16DecodeFloat16
           simp only [hC14.2.2.2.2.2.1, hC14.2.2.2.2.2.2, hedpLe12, ↓reduceIte,
             hSignAnd, hExpRawEq, hTopOrF, Bool.false_eq_true]
           by_cases he12 : eTop ≤ 12
@@ -1275,7 +1275,7 @@ theorem fp16_twelve_octave_code14_bijection_exact :
             simp only [he12, decide_false, Bool.and_false, Bool.false_eq_true, ↓reduceIte,
               Nat.add_zero, hAnd1F]
         refine ⟨hsLt, hC14.1, ?_, ?_, ?_, ?_⟩
-        · unfold subfmt19RecoverRaw16
+        · unfold runtimeDyadicF16RecoverRaw16
           simp only [hC14.2.2.2.2.2.1, hedpLe12, ↓reduceIte, hTopOrF, Bool.false_eq_true, hDecEq]
           have hExp5Lt : extractExp 5 10 raw + (if eTop ≤ 12 then 10 else 0) < 32 := by
             split <;> omega
@@ -1298,7 +1298,7 @@ theorem fp16_twelve_octave_code14_bijection_exact :
           simp only [hExpNe0, ↓reduceIte]
         · have hExpNe0 : ¬ (extractExp 5 10 raw = 0) := by omega
           simp only [beq_iff_eq, hZero, ↓reduceIte, hExpNe0]
-          unfold subfmt19DecodeDyadicInt
+          unfold runtimeDyadicF16DecodeDyadicInt
           simp only [hC14.2.2.2.2.2.1, hC14.2.2.2.2.2.2, hedpLe12, ↓reduceIte,
             hSignAnd, hTopOrF, Bool.false_eq_true]
           have hPowEq : (1024 + extractMan 10 raw) * 2 ^ (12 - (eTop - extractExp 5 10 raw + 1)) * 2 ^ eTop =
@@ -1315,9 +1315,9 @@ theorem fp16_twelve_octave_code14_bijection_exact :
         have hNotNorm : ¬ (1 ≤ extractExp 5 10 raw ∧ extractExp 5 10 raw ≤ eTop ∧
             eTop - extractExp 5 10 raw ≤ 11) := by omega
         have hC14 := fp16Code14_slice_bijection 13 (extractMan 10 raw) (by decide) hmLt
-        have hEnc : subfmt19EncodeLane eTop raw =
+        have hEnc : runtimeDyadicF16EncodeLane eTop raw =
             (extractSign 5 10 raw, fp16Code14Pack 13 (extractMan 10 raw)) := by
-          unfold subfmt19EncodeLane
+          unfold runtimeDyadicF16EncodeLane
           simp [hMagNz, hSub]
         rw [hEnc]
         dsimp only
@@ -1360,17 +1360,17 @@ theorem fp16_twelve_octave_code14_bijection_exact :
         have h13AndM : (13 == 13 && decide (extractMan 10 raw ≠ 0)) = true := by simp [hSub.2.1]
         have hExpSub : 11 - (10 - d) = d + 1 := by omega
         have hDecEq :
-            subfmt19DecodeFloat16 eTop (extractSign 5 10 raw)
+            runtimeDyadicF16DecodeFloat16 eTop (extractSign 5 10 raw)
               (fp16Code14Pack 13 (extractMan 10 raw)) =
             packFloatBits 5 10 (extractSign 5 10 raw) (d + 1)
               (extractMan 10 raw * 2 ^ (10 - d) - 1024) := by
-          unfold subfmt19DecodeFloat16
+          unfold runtimeDyadicF16DecodeFloat16
           simp only [hC14.2.2.2.2.2.1, hC14.2.2.2.2.2.2, hOr13F, Bool.false_eq_true,
             h13Le12, h13AndM, ↓reduceIte, hLzEq, hNormMantEq, hExpSub, hSignAnd]
         have hDecBij := (packFloatBits_extract_bijection 5 10).2 (extractSign 5 10 raw) (d + 1)
           (extractMan 10 raw * 2 ^ (10 - d) - 1024) hsLt (by omega) (by omega)
         refine ⟨hsLt, hC14.1, ?_, ?_, ?_, ?_⟩
-        · unfold subfmt19RecoverRaw16
+        · unfold runtimeDyadicF16RecoverRaw16
           simp only [hC14.2.2.2.2.2.1, hC14.2.2.2.2.2.2, hOr13F, Bool.false_eq_true,
             h13Le12, h13AndM, ↓reduceIte]
           rw [hDecEq, hDecBij.2.1, hDecBij.2.2.1, hDecBij.2.2.2]
@@ -1394,7 +1394,7 @@ theorem fp16_twelve_octave_code14_bijection_exact :
             rw [Nat.mul_assoc, ← Nat.pow_add, show 10 - d + d = 10 from by omega]
           rw [hUnSub, hScaled]
         · simp only [beq_iff_eq, hZero, ↓reduceIte, hSub.1]
-          unfold subfmt19DecodeDyadicInt
+          unfold runtimeDyadicF16DecodeDyadicInt
           have h13E : (13 == 13 && decide (eTop ≤ 12)) = true := by simp [hSub.2.2]
           simp only [hC14.2.2.2.2.2.1, hC14.2.2.2.2.2.2, hOr13F, Bool.false_eq_true,
             h13Le12, h13E, ↓reduceIte, hSignAnd]
@@ -1430,9 +1430,9 @@ theorem fp16_twelve_octave_code14_bijection_exact :
     · intro sScf
       simp [dyadicNeedsTsPostscale21]
 
-/-! ## 4. `ExactFunnel` `subfmt 7 + LPB7 u8 + Tail Plane-B + Pass-3` -/
+/-! ## 4. `ExactFunnel` `subfmt 7 + Plane-B u8 + Tail Plane-B + Pass-3` -/
 
-/-- Exact `subfmt7_split3_dtype_params` specification (`exact_funnel_planes.rs:925-931`). -/
+/-- Exact `funnel_plane_b_dtype_params` specification (`exact_funnel_planes.rs:925-931`). -/
 structure FunnelFloatFormat where
   eBits        : Nat
   pBits        : Nat
@@ -1459,9 +1459,9 @@ theorem funnel_canonical_formats_valid :
     funnelBF16.Valid ∧ funnelFP16.Valid ∧ funnelFP32.Valid := by
   simp [FunnelFloatFormat.Valid, funnelBF16, funnelFP16, funnelFP32]
 
-/-- Exact `subfmt7_pb_bits_for_q8` (`exact_funnel_planes.rs:940-947`):
+/-- Exact `plane_b_residual_bits_for_i8` (`exact_funnel_planes.rs:940-947`):
     `q8 == 0 -> wRaw`, else `lo_b = pBits - min(31 - clz32(|q8|), 6)`. -/
-def subfmt7ResidualBitWidth (q8 : Int) (pBits wRaw : Nat) : Nat :=
+def int8FunnelResidualBitWidth (q8 : Int) (pBits wRaw : Nat) : Nat :=
   if q8 == 0 then
     wRaw
   else
@@ -1477,8 +1477,8 @@ def isInSubfmt7Window (fmt : FunnelFloatFormat) (eTop raw : Nat) : Bool :=
   (1 ≤ exp && exp ≤ fmt.maxNormalExp) &&
   (eTop + fmt.bias ≤ exp + 141) && (exp + 141 ≤ eTop + fmt.bias + 6)
 
-/-- Exact `try_encode_v3_subfmt7_two_plane_funnel_grid` element encoder (`exact_funnel_planes.rs:1352-1386`). -/
-def subfmt7EncodeElem (fmt : FunnelFloatFormat) (eTop raw : Nat) : Int × Nat :=
+/-- Exact `try_encode_v3_int8_two_plane_funnel_grid` element encoder (`exact_funnel_planes.rs:1352-1386`). -/
+def int8FunnelEncodeElem (fmt : FunnelFloatFormat) (eTop raw : Nat) : Int × Nat :=
   if isInSubfmt7Window fmt eTop raw then
     let sign := extractSign fmt.eBits fmt.pBits raw
     let exp := extractExp fmt.eBits fmt.pBits raw
@@ -1492,8 +1492,8 @@ def subfmt7EncodeElem (fmt : FunnelFloatFormat) (eTop raw : Nat) : Int × Nat :=
   else
     (0, raw)
 
-/-- Exact `reconstruct_subfmt7_split3_elem_raw` (`exact_funnel_planes.rs:955-981`). -/
-def subfmt7DecodeElem (fmt : FunnelFloatFormat) (eTop : Nat) (q8 : Int) (valBits : Nat) : Option Nat :=
+/-- Exact `reconstruct_int8_funnel_split3_elem_raw` (`exact_funnel_planes.rs:955-981`). -/
+def int8FunnelDecodeElem (fmt : FunnelFloatFormat) (eTop : Nat) (q8 : Int) (valBits : Nat) : Option Nat :=
   if q8 == 0 then
     some valBits
   else
@@ -1546,25 +1546,25 @@ private theorem foldl_bounds (n : Nat) (bw : Fin n → Nat)
     omega
 
 /-- Number of packed payload bytes `(sum(bw_j) + 7) / 8` for one `blk64`. -/
-def lpb7BlockBytes (bw : Fin 64 → Nat) : Nat :=
+def funnelPlaneBBlockBytes (bw : Fin 64 → Nat) : Nat :=
   (sum64Widths bw + 7) / 8
 
-/-- Bijective `u8` length byte `blk_len_m1 = bit_bytes - 1` (`Phase 6.1 LPB7`). -/
-def lpb7BlockLenMinusOne (bw : Fin 64 → Nat) : Nat :=
-  lpb7BlockBytes bw - 1
+/-- Bijective `u8` length byte `blk_len_m1 = bit_bytes - 1` (`Phase 6.1 Plane-B`). -/
+def funnelPlaneBBlockLenMinusOne (bw : Fin 64 → Nat) : Nat :=
+  funnelPlaneBBlockBytes bw - 1
 
-/-- Pre-Phase-6.1 `LPB7` metadata bytes: `8 B` header + `(total_b64 + 1) * 4 B` offset table +
+/-- Pre-Phase-6.1 `Plane-B` metadata bytes: `8 B` header + `(total_b64 + 1) * 4 B` offset table +
     `total_b64 * 4 B` `sub16_hdr` (`= 12 + 8 * total_b64`). -/
-def lpb7LegacyMetaBytes (totalB64 : Nat) : Nat :=
+def funnelPlaneBLegacyMetaBytes (totalB64 : Nat) : Nat :=
   8 + (totalB64 + 1) * 4 + totalB64 * 4
 
-/-- Phase 6.1 `u8 blk_len_m1` `LPB7` metadata bytes (unpadded `= 20 + 4 * m_rows + total_b64`):
+/-- Phase 6.1 `u8 blk_len_m1` `Plane-B` metadata bytes (unpadded `= 20 + 4 * m_rows + total_b64`):
     `16 B` header + `(m_rows + 1) * 4 B` `row_offs` + `total_b64 * 1 B` `blk_len_m1`. -/
-def lpb7U8MetaBytesUnpadded (mRows totalB64 : Nat) : Nat :=
+def funnelPlaneBU8MetaBytesUnpadded (mRows totalB64 : Nat) : Nat :=
   16 + (mRows + 1) * 4 + totalB64
 
-/-- Phase 6.1 `u8 blk_len_m1` `LPB7` metadata bytes (`4`-byte padded `blk_len_m1`). -/
-def lpb7U8MetaBytesPadded4 (mRows totalB64 : Nat) : Nat :=
+/-- Phase 6.1 `u8 blk_len_m1` `Plane-B` metadata bytes (`4`-byte padded `blk_len_m1`). -/
+def funnelPlaneBU8MetaBytesPadded4 (mRows totalB64 : Nat) : Nat :=
   16 + (mRows + 1) * 4 + ((totalB64 + 3) / 4) * 4
 
 /-- Abstract `ExactFunnel` V3 plane span covering `Directory` (`tierId = 0xFF`), `Plane-A`, `RowEnvelope`,
@@ -1640,14 +1640,14 @@ theorem bv64OfSigned_mul_eq (a b : Int) :
     rw [hMod, Int.ofNat_toNat, Int.max_eq_left hab0]
   exact hModCast
 
-/-- **Exported Theorem 3 (`funnel_int8_clz_variable_residual_and_u8_block_tail_exact`, `subfmt 7 + LPB7`):**
+/-- **Exported Theorem 3 (`funnel_int8_clz_variable_residual_and_u8_block_tail_exact`, `subfmt 7 + Plane-B`):**
     1. Across `BF16` (`P = 7, W = 16`), `FP16` (`P = 10, W = 16`), and `FP32` (`P = 23, W = 32`),
        `m = 31 - clz32(|q8|)` lies in `{0..6}` for all `1 <= |q8| <= 127`, fixing residual bit
        width `lo_b = P - m` (`[1..7]`, `[4..10]`, `[17..23]`, plus `wRaw` when `q8 = 0`, always
        satisfying `1 <= bw <= 32`) and yielding a `100%` collision-free full-domain encode/decode
        bijection (both directions + injectivity across in-window and `q8 = 0` fallback modes).
     2. Across any `64`-weight `blk64` with widths `1 <= bw_j <= 32`, total bit count satisfies
-       `64 <= sum <= 2048` and `8 <= lpb7BlockBytes <= 256`, so `blk_len_m1 = bit_bytes - 1` fits
+       `64 <= sum <= 2048` and `8 <= funnelPlaneBBlockBytes <= 256`, so `blk_len_m1 = bit_bytes - 1` fits
        bijectively in `u8` (`7..255`), saving `7 B/blk64` (`8 B -> 1 B`) and shrinking total
        metadata strictly whenever `mRows * 4 + 11 < totalB64 * 7` (always true for `blksPerRow >= 2`
        or `mRows >= 4` / `K >= 1024`).
@@ -1662,7 +1662,7 @@ theorem funnel_int8_clz_variable_residual_and_u8_block_tail_exact :
     (funnelBF16.Valid ∧ funnelFP16.Valid ∧ funnelFP32.Valid ∧
      (∀ (fmt : FunnelFloatFormat), fmt.Valid →
        ∀ q8 : Int, -127 ≤ q8 → q8 ≤ 127 →
-         let w := subfmt7ResidualBitWidth q8 fmt.pBits fmt.wRaw;
+         let w := int8FunnelResidualBitWidth q8 fmt.pBits fmt.wRaw;
          1 ≤ w ∧ w ≤ 32 ∧
          (q8 = 0 → w = fmt.wRaw) ∧
          (q8 ≠ 0 →
@@ -1670,36 +1670,36 @@ theorem funnel_int8_clz_variable_residual_and_u8_block_tail_exact :
            m ≤ 6 ∧ w = fmt.pBits - m ∧ 1 ≤ w ∧ w ≤ fmt.pBits)) ∧
      (∀ (fmt : FunnelFloatFormat), fmt.Valid →
        ∀ eTop raw : Nat, raw < 2 ^ fmt.wRaw →
-         let (q8, valBits) := subfmt7EncodeElem fmt eTop raw;
-         let w := subfmt7ResidualBitWidth q8 fmt.pBits fmt.wRaw;
+         let (q8, valBits) := int8FunnelEncodeElem fmt eTop raw;
+         let w := int8FunnelResidualBitWidth q8 fmt.pBits fmt.wRaw;
          (-127 : Int) ≤ q8 ∧ q8 ≤ 127 ∧
          valBits < 2 ^ w ∧
          (isInSubfmt7Window fmt eTop raw = true → q8 ≠ 0) ∧
          (isInSubfmt7Window fmt eTop raw = false → q8 = 0 ∧ valBits = raw) ∧
-         subfmt7DecodeElem fmt eTop q8 valBits = some raw) ∧
+         int8FunnelDecodeElem fmt eTop q8 valBits = some raw) ∧
      (∀ (fmt : FunnelFloatFormat), fmt.Valid →
        ∀ (eTop : Nat) (q8 : Int) (valBits : Nat),
          1 ≤ eTop → eTop ≤ 254 →
          q8 ≠ 0 → -127 ≤ q8 → q8 ≤ 127 →
-         valBits < 2 ^ (subfmt7ResidualBitWidth q8 fmt.pBits fmt.wRaw) →
-         (∀ raw : Nat, subfmt7DecodeElem fmt eTop q8 valBits = some raw →
+         valBits < 2 ^ (int8FunnelResidualBitWidth q8 fmt.pBits fmt.wRaw) →
+         (∀ raw : Nat, int8FunnelDecodeElem fmt eTop q8 valBits = some raw →
            raw < 2 ^ fmt.wRaw ∧
            isInSubfmt7Window fmt eTop raw = true ∧
-           subfmt7EncodeElem fmt eTop raw = (q8, valBits)))) ∧
+           int8FunnelEncodeElem fmt eTop raw = (q8, valBits)))) ∧
     ((∀ bw : Fin 64 → Nat, (∀ j : Fin 64, 1 ≤ bw j ∧ bw j ≤ 32) →
         64 ≤ sum64Widths bw ∧ sum64Widths bw ≤ 2048 ∧
-        8 ≤ lpb7BlockBytes bw ∧ lpb7BlockBytes bw ≤ 256 ∧
-        7 ≤ lpb7BlockLenMinusOne bw ∧ lpb7BlockLenMinusOne bw < 256 ∧
-        lpb7BlockLenMinusOne bw + 1 = lpb7BlockBytes bw) ∧
+        8 ≤ funnelPlaneBBlockBytes bw ∧ funnelPlaneBBlockBytes bw ≤ 256 ∧
+        7 ≤ funnelPlaneBBlockLenMinusOne bw ∧ funnelPlaneBBlockLenMinusOne bw < 256 ∧
+        funnelPlaneBBlockLenMinusOne bw + 1 = funnelPlaneBBlockBytes bw) ∧
      (∀ mRows totalB64 : Nat,
         (mRows * 4 + 8 < totalB64 * 7 →
-          lpb7U8MetaBytesUnpadded mRows totalB64 < lpb7LegacyMetaBytes totalB64 ∧
-          lpb7LegacyMetaBytes totalB64 - lpb7U8MetaBytesUnpadded mRows totalB64 =
+          funnelPlaneBU8MetaBytesUnpadded mRows totalB64 < funnelPlaneBLegacyMetaBytes totalB64 ∧
+          funnelPlaneBLegacyMetaBytes totalB64 - funnelPlaneBU8MetaBytesUnpadded mRows totalB64 =
             totalB64 * 7 - (mRows * 4 + 8)) ∧
         (mRows * 4 + 11 < totalB64 * 7 →
-          lpb7U8MetaBytesPadded4 mRows totalB64 < lpb7LegacyMetaBytes totalB64)) ∧
+          funnelPlaneBU8MetaBytesPadded4 mRows totalB64 < funnelPlaneBLegacyMetaBytes totalB64)) ∧
      (∀ mRows blksPerRow : Nat, 1 ≤ mRows → 16 ≤ blksPerRow →
-        lpb7U8MetaBytesPadded4 mRows (mRows * blksPerRow) < lpb7LegacyMetaBytes (mRows * blksPerRow))) ∧
+        funnelPlaneBU8MetaBytesPadded4 mRows (mRows * blksPerRow) < funnelPlaneBLegacyMetaBytes (mRows * blksPerRow))) ∧
     ((∀ (buf : List UInt8) (bOff : Nat) (planes : List V3PlaneSpan),
         V3TailPartition buf.length bOff planes →
         let vramPrefix := buf.take bOff;
@@ -1729,7 +1729,7 @@ theorem funnel_int8_clz_variable_residual_and_u8_block_tail_exact :
       rcases hFmt with ⟨_, hp7, hw32, _⟩
       by_cases h0 : q8 = 0
       · subst h0
-        have hW : subfmt7ResidualBitWidth 0 fmt.pBits fmt.wRaw = fmt.wRaw := rfl
+        have hW : int8FunnelResidualBitWidth 0 fmt.pBits fmt.wRaw = fmt.wRaw := rfl
         have hwPos : 1 ≤ fmt.wRaw := by omega
         exact ⟨hW ▸ hwPos, hW ▸ hw32, fun _ => hW, fun h => False.elim (h rfl)⟩
       · have hqAbsPos : 1 ≤ q8.natAbs := by omega
@@ -1739,8 +1739,8 @@ theorem funnel_int8_clz_variable_residual_and_u8_block_tail_exact :
           clz32_of_two_pow_range m q8.natAbs hmLo hmHi (by omega)
         have hmRec : 31 - clz32 (BitVec.ofNat 32 q8.natAbs) = m := by rw [hClz]; omega
         have hMin : min (31 - clz32 (BitVec.ofNat 32 q8.natAbs)) 6 = m := by rw [hmRec]; omega
-        have hW : subfmt7ResidualBitWidth q8 fmt.pBits fmt.wRaw = fmt.pBits - m := by
-          unfold subfmt7ResidualBitWidth
+        have hW : int8FunnelResidualBitWidth q8 fmt.pBits fmt.wRaw = fmt.pBits - m := by
+          unfold int8FunnelResidualBitWidth
           have hqF : (q8 == 0) = false := beq_false_of_ne h0
           simp only [hqF, Bool.false_eq_true, ↓reduceIte, hMin]
         dsimp only
@@ -1796,10 +1796,10 @@ theorem funnel_int8_clz_variable_residual_and_u8_block_tail_exact :
         have hq8Ne0 : q8 ≠ 0 := by
           have hAqGe1 : 1 ≤ aq := Nat.le_trans Nat.one_le_two_pow hAqRange.1
           unfold q8; split <;> omega
-        have hwEq : subfmt7ResidualBitWidth q8 fmt.pBits fmt.wRaw = fmt.pBits - m := by
+        have hwEq : int8FunnelResidualBitWidth q8 fmt.pBits fmt.wRaw = fmt.pBits - m := by
           have hqF : (q8 == 0) = false := beq_false_of_ne hq8Ne0
           have hMinM : min m 6 = m := by omega
-          unfold subfmt7ResidualBitWidth
+          unfold int8FunnelResidualBitWidth
           simp only [hqF, Bool.false_eq_true, ↓reduceIte, hq8Abs, hClzRec, hMinM]
         have hValLt : extractMan fmt.pBits raw &&& (2 ^ (fmt.pBits - m) - 1) < 2 ^ (fmt.pBits - m) := by
           rw [Nat.and_two_pow_sub_one_eq_mod]
@@ -1822,8 +1822,8 @@ theorem funnel_int8_clz_variable_residual_and_u8_block_tail_exact :
             have hAqNe0 : aq ≠ 0 := by omega
             rw [hS1]
             simp [hAqNe0]
-        have hEnc : subfmt7EncodeElem fmt eTop raw = (q8, extractMan fmt.pBits raw &&& (2 ^ (fmt.pBits - m) - 1)) := by
-          unfold subfmt7EncodeElem
+        have hEnc : int8FunnelEncodeElem fmt eTop raw = (q8, extractMan fmt.pBits raw &&& (2 ^ (fmt.pBits - m) - 1)) := by
+          unfold int8FunnelEncodeElem
           simp only [hIn, ↓reduceIte]
           rfl
         rw [hEnc]
@@ -1831,7 +1831,7 @@ theorem funnel_int8_clz_variable_residual_and_u8_block_tail_exact :
         rw [hwEq]
         refine ⟨by omega, by omega, hValLt, fun _ => hq8Ne0,
                 fun hFalse => (by rw [hIn] at hFalse; cases hFalse), ?_⟩
-        unfold subfmt7DecodeElem
+        unfold int8FunnelDecodeElem
         simp only [beq_iff_eq, hq8Ne0, hq8Abs, ↓reduceIte, hClzRec, hSignRec, hManRec]
         have hAq0False : (aq == 0) = false := by
           have hAqGe1 : 1 ≤ aq := Nat.le_trans Nat.one_le_two_pow hAqRange.1
@@ -1845,16 +1845,16 @@ theorem funnel_int8_clz_variable_residual_and_u8_block_tail_exact :
             decide (extractExp fmt.eBits fmt.pBits raw > fmt.maxNormalExp)) = false := by
           simp; omega
         simp only [hAqOrF, hGe142, Bool.false_eq_true, ↓reduceIte, hExpEq, hExpCondFalse, hPackBack]
-      · have hEnc : subfmt7EncodeElem fmt eTop raw = (0, raw) := by
-          unfold subfmt7EncodeElem
+      · have hEnc : int8FunnelEncodeElem fmt eTop raw = (0, raw) := by
+          unfold int8FunnelEncodeElem
           simp [hIn]
         rw [hEnc]
         dsimp only
-        have hW0 : subfmt7ResidualBitWidth 0 fmt.pBits fmt.wRaw = fmt.wRaw := rfl
+        have hW0 : int8FunnelResidualBitWidth 0 fmt.pBits fmt.wRaw = fmt.wRaw := rfl
         rw [hW0]
         refine ⟨by decide, by decide, hRawLt, fun hT => False.elim (hIn hT),
                 fun _ => ⟨rfl, rfl⟩, ?_⟩
-        simp [subfmt7DecodeElem]
+        simp [int8FunnelDecodeElem]
     · intro fmt hFmt eTop q8 valBits hePos heMax hqNe0 hqLo hqHi hValLt raw hDec
       rcases hFmt with ⟨hwEq, hp7, hw32, hMaxExp⟩
       have hqAbsPos : 1 ≤ q8.natAbs := by omega
@@ -1863,11 +1863,11 @@ theorem funnel_int8_clz_variable_residual_and_u8_block_tail_exact :
       have hClz : clz32 (BitVec.ofNat 32 q8.natAbs) = 31 - m :=
         clz32_of_two_pow_range m q8.natAbs hmLo hmHi (by omega)
       have hClzRec : 31 - clz32 (BitVec.ofNat 32 q8.natAbs) = m := by rw [hClz]; omega
-      have hwEq' : subfmt7ResidualBitWidth q8 fmt.pBits fmt.wRaw = fmt.pBits - m := by
-        unfold subfmt7ResidualBitWidth
+      have hwEq' : int8FunnelResidualBitWidth q8 fmt.pBits fmt.wRaw = fmt.pBits - m := by
+        unfold int8FunnelResidualBitWidth
         simp [hqNe0, hClzRec, (by omega : min m 6 = m)]
       rw [hwEq'] at hValLt
-      unfold subfmt7DecodeElem at hDec
+      unfold int8FunnelDecodeElem at hDec
       have hAq0F : (q8.natAbs == 0) = false := by simp; omega
       have hAq127F : (q8.natAbs > 127) = false := by simp; omega
       have hAqOrF : (q8.natAbs == 0 || q8.natAbs > 127) = false := by simp [hAq0F, hAq127F]
@@ -1918,8 +1918,8 @@ theorem funnel_int8_clz_variable_residual_and_u8_block_tail_exact :
             rw [← hDec, hRawBij.2.2.1]
             simp only [Bool.and_eq_true, decide_eq_true_eq]
             refine ⟨⟨⟨⟨⟨hePos, heMax⟩, by rw [hDec]; exact hNe0⟩, ⟨hInExp.1, hInExp.2⟩⟩, ?_⟩, ?_⟩ <;> omega
-          have hEnc : subfmt7EncodeElem fmt eTop raw = (q8, valBits) := by
-            unfold subfmt7EncodeElem
+          have hEnc : int8FunnelEncodeElem fmt eTop raw = (q8, valBits) := by
+            unfold int8FunnelEncodeElem
             simp only [hWin, ↓reduceIte]
             rw [← hDec, hRawBij.2.1, hRawBij.2.2.1, hRawBij.2.2.2]
             have hmEq : expIeee + 141 - (eTop + fmt.bias) = m := by simp only [expIeee]; omega
@@ -1957,17 +1957,17 @@ theorem funnel_int8_clz_variable_residual_and_u8_block_tail_exact :
             simp only [sign]
             by_cases hNeg : q8 < 0 <;> simp [hNeg] <;> omega
           exact ⟨hRawLtW, hWin, hEnc⟩
-  · -- Part 3b: `LPB7` `u8 blk_len_m1` bounds & `7 B/blk64` metadata savings
+  · -- Part 3b: `Plane-B` `u8 blk_len_m1` bounds & `7 B/blk64` metadata savings
     refine ⟨?_, ?_, ?_⟩
     · intro bw hBw
       have hSum := foldl_bounds 64 bw hBw
       change 64 ≤ sum64Widths bw ∧ sum64Widths bw ≤ 2048 at hSum
       have hSumLo : 64 ≤ sum64Widths bw := hSum.1
       have hSumHi : sum64Widths bw ≤ 2048 := hSum.2
-      dsimp only [lpb7BlockLenMinusOne, lpb7BlockBytes]
+      dsimp only [funnelPlaneBBlockLenMinusOne, funnelPlaneBBlockBytes]
       omega
     · intro mRows totalB64
-      unfold lpb7LegacyMetaBytes lpb7U8MetaBytesUnpadded lpb7U8MetaBytesPadded4
+      unfold funnelPlaneBLegacyMetaBytes funnelPlaneBU8MetaBytesUnpadded funnelPlaneBU8MetaBytesPadded4
       constructor
       · intro hLt
         exact ⟨by omega, by omega⟩
@@ -1975,7 +1975,7 @@ theorem funnel_int8_clz_variable_residual_and_u8_block_tail_exact :
         have hPadLe : ((totalB64 + 3) / 4) * 4 ≤ totalB64 + 3 := by omega
         omega
     · intro mRows blksPerRow hmPos hBlks
-      unfold lpb7U8MetaBytesPadded4 lpb7LegacyMetaBytes
+      unfold funnelPlaneBU8MetaBytesPadded4 funnelPlaneBLegacyMetaBytes
       have hPadLe : ((mRows * blksPerRow + 3) / 4) * 4 ≤ mRows * blksPerRow + 3 := by omega
       have hMul : 16 * mRows ≤ mRows * blksPerRow := by
         rw [Nat.mul_comm 16 mRows]
@@ -2146,10 +2146,10 @@ private theorem foldl_range_bounds (n lo hi : Nat) (bw : Fin n → Nat)
     omega
 
 /-- Bijective `u8` block byte-length code for `FP64` `64`-element residual blocks:
-    since `368 <= lpb7BlockBytes bw <= 512` on `FP64` (`46 <= bw_j <= 64`), subtracting `257`
-    maps `lpb7BlockBytes bw` bijectively into `111..255` (`< 256`). -/
-def lpb7Fp64BiasedByte (bw : Fin 64 → Nat) : Nat :=
-  lpb7BlockBytes bw - 257
+    since `368 <= funnelPlaneBBlockBytes bw <= 512` on `FP64` (`46 <= bw_j <= 64`), subtracting `257`
+    maps `funnelPlaneBBlockBytes bw` bijectively into `111..255` (`< 256`). -/
+def funnelPlaneBFp64BiasedByte (bw : Fin 64 → Nat) : Nat :=
+  funnelPlaneBBlockBytes bw - 257
 
 /-- Dynamic `126`-bit unsigned magnitude window bound `2^126` for `StickySuperAccI128` (`hi < 2^62`),
     providing `102` guard bits above `FP32` and `73` guard bits above `FP64` with zero `256`-bit arithmetic. -/
@@ -2390,7 +2390,7 @@ theorem mulU64U64ToU128_exact (a b : BitVec 64) :
   rw [hHiEq, hLoEq]
   exact hFullId
 
-/-- **Exported Theorem 4 (`funnel_multidtype_plane_a_and_fp64_lpb7_exact`, `Phase V.58`):**
+/-- **Exported Theorem 4 (`funnel_multidtype_plane_a_and_fp64_plane_b_exact`, `Phase V.58`):**
     1. **Extended Four-Dtype Coverage (`{BF16, FP16, FP32, FP64}`):** `funnelBF16`, `funnelFP16`,
        `funnelFP32`, and `funnelFP64` (`eBits = 11, pBits = 52, bias = 1023, wRaw = 64, maxNormalExp = 2046`)
        all satisfy `FunnelFloatFormat.ValidGen` (`7 <= pBits`, `wRaw <= 64`).
@@ -2405,22 +2405,22 @@ theorem mulU64U64ToU128_exact (a b : BitVec 64) :
          residual bit-width `lo_b = pBits - (31 - clz32(|q_a|)) >= 1`, while `q_a = 0` uses `bw = wRaw`;
        - `funnelGenEncodeElem` and `funnelGenDecodeElem` form a `100%` collision-free full-domain bijection
          across all `2^wRaw` raw bit patterns (including `q_a = 0` sparse lane drops).
-    3. **`FP64` Bijective `u8` Biased Block Length (`lpb7Fp64BiasedByte`):**
+    3. **`FP64` Bijective `u8` Biased Block Length (`funnelPlaneBFp64BiasedByte`):**
        On `funnelFP64` (`wRaw = 64, pBits = 52`) for all `maxM <= 6`, every element residual width satisfies
        `46 <= bw_j <= 64`, every `64`-weight block satisfies `2944 <= sum64Widths bw <= 4096` and
-       `368 <= lpb7BlockBytes bw <= 512`, and `lpb7Fp64BiasedByte bw = lpb7BlockBytes bw - 257` satisfies
-       `111 <= byte < 256` and `(BitVec.ofNat 8 byte).toNat + 257 = lpb7BlockBytes bw` bijectively in `u8`.
+       `368 <= funnelPlaneBBlockBytes bw <= 512`, and `funnelPlaneBFp64BiasedByte bw = funnelPlaneBBlockBytes bw - 257` satisfies
+       `111 <= byte < 256` and `(BitVec.ofNat 8 byte).toNat + 257 = funnelPlaneBBlockBytes bw` bijectively in `u8`.
     4. **`FP64` `Pass-3` `StickySuperAccI128` Product & Sign-Magnitude Merge Exactness (`Core Rule 14`):**
        For all `|p_w| < 2^53` and `|p_x| < 2^53`, `|p_w * p_x| < 2^106 < 2^126 = u128WindowLimit`,
        unsigned `64 x 64 -> 128` limb multiplication (`mulU64U64ToU128`) produces exact `(hi64, lo64)`
        with `hi64.toNat < 2^42 < 2^62` and exact signed product reconstruction, and `signMagCombineU128`
        merges signed `126`-bit magnitudes in `< 3 * 2^126 < 2^128` with `0` intermediate float rounding. -/
-theorem funnel_multidtype_plane_a_and_fp64_lpb7_exact :
+theorem funnel_multidtype_plane_a_and_fp64_plane_b_exact :
     -- (1) Four-dtype `ValidGen` coverage (`BF16`, `FP16`, `FP32`, `FP64`)
     (funnelBF16.ValidGen ∧ funnelFP16.ValidGen ∧ funnelFP32.ValidGen ∧ funnelFP64.ValidGen ∧
      funnelFP64.eBits = 11 ∧ funnelFP64.pBits = 52 ∧ funnelFP64.bias = 1023 ∧
      funnelFP64.wRaw = 64 ∧ funnelFP64.maxNormalExp = 2046) ∧
-    -- (2) Generalized `maxM in {2, 6}` unified `EXP8_16` (`exp_bias = 141`) `Plane-A` + `LPB7` bijection
+    -- (2) Generalized `maxM in {2, 6}` unified `EXP8_16` (`exp_bias = 141`) `Plane-A` + `Plane-B` bijection
     (((141 - 2 = 139 ∧ 2 ^ (2 + 1) - 1 = 7) ∧
       (141 - 6 = 135 ∧ 2 ^ (6 + 1) - 1 = 127)) ∧
      (∀ (fmt : FunnelFloatFormat) (maxM mxExp : Nat),
@@ -2468,18 +2468,18 @@ theorem funnel_multidtype_plane_a_and_fp64_lpb7_exact :
           raw < 2 ^ fmt.wRaw ∧
           isInFunnelGenWindow fmt maxM eTop raw = true ∧
           funnelGenEncodeElem fmt maxM eTop raw = (qA, valBits)))) ∧
-    -- (3) `funnelFP64` residual bit-widths (`46..64`), `sum64Widths` (`2944..4096`), `lpb7BlockBytes` (`368..512`), & `u8` `-257` bijection
+    -- (3) `funnelFP64` residual bit-widths (`46..64`), `sum64Widths` (`2944..4096`), `funnelPlaneBBlockBytes` (`368..512`), & `u8` `-257` bijection
     ((∀ (maxM : Nat) (qA : Int), maxM ≤ 6 →
         -(2 ^ (maxM + 1) - 1 : Int) ≤ qA → qA ≤ (2 ^ (maxM + 1) - 1 : Int) →
         let bw := funnelGenResidualBitWidth maxM qA funnelFP64.pBits funnelFP64.wRaw;
         46 ≤ bw ∧ bw ≤ 64) ∧
      (∀ bw : Fin 64 → Nat, (∀ j : Fin 64, 46 ≤ bw j ∧ bw j ≤ 64) →
         2944 ≤ sum64Widths bw ∧ sum64Widths bw ≤ 4096 ∧
-        368 ≤ lpb7BlockBytes bw ∧ lpb7BlockBytes bw ≤ 512 ∧
-        111 ≤ lpb7Fp64BiasedByte bw ∧ lpb7Fp64BiasedByte bw < 256 ∧
-        lpb7Fp64BiasedByte bw + 257 = lpb7BlockBytes bw ∧
-        (BitVec.ofNat 8 (lpb7Fp64BiasedByte bw)).toNat = lpb7Fp64BiasedByte bw ∧
-        (BitVec.ofNat 8 (lpb7Fp64BiasedByte bw)).toNat + 257 = lpb7BlockBytes bw)) ∧
+        368 ≤ funnelPlaneBBlockBytes bw ∧ funnelPlaneBBlockBytes bw ≤ 512 ∧
+        111 ≤ funnelPlaneBFp64BiasedByte bw ∧ funnelPlaneBFp64BiasedByte bw < 256 ∧
+        funnelPlaneBFp64BiasedByte bw + 257 = funnelPlaneBBlockBytes bw ∧
+        (BitVec.ofNat 8 (funnelPlaneBFp64BiasedByte bw)).toNat = funnelPlaneBFp64BiasedByte bw ∧
+        (BitVec.ofNat 8 (funnelPlaneBFp64BiasedByte bw)).toNat + 257 = funnelPlaneBBlockBytes bw)) ∧
     -- (4) `FP64` `Pass-3` `StickySuperAccI128` `< 2^106 < 2^126` product bound & `64x64->128` + sign-magnitude merge
     ((∀ pW pX : Int, pW.natAbs < 2 ^ 53 → pX.natAbs < 2 ^ 53 →
         let (hi64, lo64) := mulU64U64ToU128 (BitVec.ofNat 64 pW.natAbs) (BitVec.ofNat 64 pX.natAbs);
@@ -2512,7 +2512,7 @@ theorem funnel_multidtype_plane_a_and_fp64_lpb7_exact :
            funnel_gen_canonical_formats_valid.2.2.1,
            funnel_gen_canonical_formats_valid.2.2.2,
            rfl, rfl, rfl, rfl, rfl⟩
-  · -- Part 2: Generalized `Plane-A` + `LPB7` (`maxM in {2, 6}`)
+  · -- Part 2: Generalized `Plane-A` + `Plane-B` (`maxM in {2, 6}`)
     refine ⟨by decide, ?_, ?_, ?_, ?_⟩
     · intro fmt maxM mxExp _ _
       dsimp only []
@@ -2775,7 +2775,7 @@ theorem funnel_multidtype_plane_a_and_fp64_lpb7_exact :
             simp only [sign]
             by_cases hNeg : qA < 0 <;> simp [hNeg] <;> omega
           exact ⟨hRawLtW, hWin, hEnc⟩
-  · -- Part 3: `funnelFP64` residual bit-widths & `lpb7Fp64BiasedByte` `u8` bijection
+  · -- Part 3: `funnelFP64` residual bit-widths & `funnelPlaneBFp64BiasedByte` `u8` bijection
     constructor
     · intro maxM qA hMaxM _ _
       dsimp only [funnelFP64]
@@ -2791,7 +2791,7 @@ theorem funnel_multidtype_plane_a_and_fp64_lpb7_exact :
       change 46 * 64 ≤ sum64Widths bw ∧ sum64Widths bw ≤ 64 * 64 at hSum
       have hSumLo : 2944 ≤ sum64Widths bw := by omega
       have hSumHi : sum64Widths bw ≤ 4096 := by omega
-      dsimp only [lpb7Fp64BiasedByte, lpb7BlockBytes]
+      dsimp only [funnelPlaneBFp64BiasedByte, funnelPlaneBBlockBytes]
       have hByteLt256 : (sum64Widths bw + 7) / 8 - 257 < 256 := by omega
       have hBvToNat : (BitVec.ofNat 8 ((sum64Widths bw + 7) / 8 - 257)).toNat =
           (sum64Widths bw + 7) / 8 - 257 := by

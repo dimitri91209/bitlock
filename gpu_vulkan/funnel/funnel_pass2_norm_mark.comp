@@ -68,7 +68,7 @@ layout(push_constant) uniform FunnelPass2NormMaxPush {
     uint K;
     uint act_dtype;
     uint inv_ps_abs_bits;  // |1 / post_scale| f32 bits if bias/scale affects row_err, else 0x3F800000u
-} pc;
+} push_consts;
 
 shared uint s_norm_lo[LSI4_VK_SPEC_LOCAL_SIZE_X];
 shared uint s_norm_hi[LSI4_VK_SPEC_LOCAL_SIZE_X];
@@ -81,14 +81,14 @@ uint compute_certified_x_l2_norm_bits(uint tok, uint lid) {
     Lsi4U64 m_sum = lsi4_u64_zero();
     int e_sum = 0;
     uint any_nf = 0u;
-    uint base_k = tok * pc.K;
+    uint base_k = tok * push_consts.K;
 
-    bool fast_x16 = (pc.act_dtype == LSI4_GPU_DTYPE_BF16 || pc.act_dtype == LSI4_GPU_DTYPE_F16);
-    for (uint c = lid; c < pc.K; c += LSI4_VK_SPEC_LOCAL_SIZE_X) {
+    bool fast_x16 = (push_consts.act_dtype == LSI4_GPU_DTYPE_BF16 || push_consts.act_dtype == LSI4_GPU_DTYPE_F16);
+    for (uint c = lid; c < push_consts.K; c += LSI4_VK_SPEC_LOCAL_SIZE_X) {
         uint idx_c = base_k + c;
         ActDyadicElem el = fast_x16
-            ? unpack_word_to_dyadic_int(x_buf.data[idx_c >> 1u], idx_c, pc.act_dtype)
-            : LSI4_LOAD_ACT_DYADIC(x_buf.data, idx_c, pc.act_dtype);
+            ? unpack_word_to_dyadic_int(x_buf.data[idx_c >> 1u], idx_c, push_consts.act_dtype)
+            : LSI4_LOAD_ACT_DYADIC(x_buf.data, idx_c, push_consts.act_dtype);
         if (el.nonfin != 0u) {
             any_nf = 1u;
         } else if (el.sig24 != 0u) {
@@ -180,8 +180,8 @@ uint compute_certified_x_l2_norm_bits(uint tok, uint lid) {
                 }
                 Lsi4U64 root = isqrt_ceil_u64(tot_m);
                 uint norm_b = ceil_u64_exp2_to_pos_f32_bits_int(root, tot_e >> 1);
-                if (pc.inv_ps_abs_bits != 0x3F800000u && pc.inv_ps_abs_bits != 0u) {
-                    norm_b = ieee_f32_mul_ceil_pos_bits_int(norm_b, pc.inv_ps_abs_bits & 0x7FFFFFFFu);
+                if (push_consts.inv_ps_abs_bits != 0x3F800000u && push_consts.inv_ps_abs_bits != 0u) {
+                    norm_b = ieee_f32_mul_ceil_pos_bits_int(norm_b, push_consts.inv_ps_abs_bits & 0x7FFFFFFFu);
                 }
                 s_x_norm_bits = norm_b;
             }
@@ -193,7 +193,7 @@ uint compute_certified_x_l2_norm_bits(uint tok, uint lid) {
 
 void main() {
     uint tok = gl_WorkGroupID.y;
-    if (tok >= pc.N || pc.M == 0u) return;
+    if (tok >= push_consts.N || push_consts.M == 0u) return;
     uint lid = gl_LocalInvocationID.x;
     uint wg_x = gl_WorkGroupID.x;
     uint grid_x = gl_NumWorkGroups.x;
@@ -202,16 +202,16 @@ void main() {
 
     // Coalesced 4-element-per-thread pure-integer lower-bound scan.
     uint local_max = ieee_bits_to_ordered_u32_int(0xFF800000u);
-    uint score_base = tok * pc.M;
+    uint score_base = tok * push_consts.M;
     uint stride_rows = grid_x * LSI4_VK_SPEC_LOCAL_SIZE_X * 4u;
     bool aligned_scores = ((score_base & 3u) == 0u);
-    for (uint r0 = (wg_x * LSI4_VK_SPEC_LOCAL_SIZE_X + lid) * 4u; r0 < pc.M; r0 += stride_rows) {
-        bool use_u4 = aligned_scores && (r0 + 4u <= pc.M);
+    for (uint r0 = (wg_x * LSI4_VK_SPEC_LOCAL_SIZE_X + lid) * 4u; r0 < push_consts.M; r0 += stride_rows) {
+        bool use_u4 = aligned_scores && (r0 + 4u <= push_consts.M);
         uvec4 sa4 = use_u4 ? scores_u4_buf.data[(score_base + r0) >> 2u] : uvec4(0u);
         uvec4 err4 = use_u4 ? row_err_u4_buf.data[r0 >> 2u] : uvec4(0u);
         for (uint j = 0u; j < 4u; ++j) {
             uint r = r0 + j;
-            if (r < pc.M) {
+            if (r < push_consts.M) {
                 uint sa_u = use_u4 ? sa4[j] : scores_buf.data[score_base + r];
                 uint err_u = use_u4 ? err4[j] : row_err_buf.data[r];
                 local_max = max(local_max, exact_funnel_row_lb_ord_int(sa_u, err_u, x_norm_b));
@@ -262,33 +262,33 @@ layout(push_constant) uniform FunnelPass2MarkSurvPush {
     uint M;
     uint N;
     uint surv_cap;
-} pc;
+} push_consts;
 
 void main() {
     uint tok = gl_WorkGroupID.y;
-    if (tok >= pc.N || pc.M == 0u) return;
+    if (tok >= push_consts.N || push_consts.M == 0u) return;
     uint lid = gl_LocalInvocationID.x;
     uint wg_x = gl_WorkGroupID.x;
     uint grid_x = gl_NumWorkGroups.x;
 
     uint x_norm_b = x_norm_buf.data[tok];
     uint ord_lb = max_lb_buf.data[tok];
-    uint score_base = tok * pc.M;
-    uint surv_base = tok * pc.surv_cap;
+    uint score_base = tok * push_consts.M;
+    uint surv_base = tok * push_consts.surv_cap;
 
     // Uniform iteration count across all lanes in every subgroup so subgroupBallot is 100% uniform.
     uint stride_rows = grid_x * LSI4_VK_SPEC_LOCAL_SIZE_X * 4u;
-    uint n_iters = (pc.M + stride_rows - 1u) / stride_rows;
+    uint n_iters = (push_consts.M + stride_rows - 1u) / stride_rows;
     bool aligned_scores = ((score_base & 3u) == 0u);
     for (uint iter = 0u; iter < n_iters; ++iter) {
         uint r0 = iter * stride_rows + (wg_x * LSI4_VK_SPEC_LOCAL_SIZE_X + lid) * 4u;
-        bool use_u4 = aligned_scores && (r0 + 4u <= pc.M);
+        bool use_u4 = aligned_scores && (r0 + 4u <= push_consts.M);
         uvec4 sa4 = use_u4 ? scores_u4_buf.data[(score_base + r0) >> 2u] : uvec4(0u);
         uvec4 err4 = use_u4 ? row_err_u4_buf.data[r0 >> 2u] : uvec4(0u);
         for (uint j = 0u; j < 4u; ++j) {
             uint r = r0 + j;
             bool keep = false;
-            if (r < pc.M) {
+            if (r < push_consts.M) {
                 uint sa_u = use_u4 ? sa4[j] : scores_buf.data[score_base + r];
                 uint err_u = use_u4 ? err4[j] : row_err_buf.data[r];
                 keep = exact_funnel_row_keep_int(sa_u, err_u, x_norm_b, ord_lb);
@@ -303,7 +303,7 @@ void main() {
                 }
                 base_idx = subgroupBroadcastFirst(base_idx);
             }
-            if (keep && (base_idx + sg_off) < pc.surv_cap) {
+            if (keep && (base_idx + sg_off) < push_consts.surv_cap) {
                 surv_idx_buf.data[surv_base + base_idx + sg_off] = r;
             }
         }

@@ -94,7 +94,7 @@ enum Lsi4GpuMagicAndGeometry LSI4_GPU_ENUM_U32 {
     LSI4_GPU_TILE_K_COLS            = 64u,         /* Reduction columns per [16 x 64] swizzled weight tile */
     LSI4_GPU_SUBBLOCK_K16           = 16u,         /* 16-column reduction sub-block for 8-bit Matrix-Core instructions */
     LSI4_GPU_SUBBLOCK_K32           = 32u,         /* 32-column reduction sub-block for dense 4-bit Matrix-Core instructions */
-    LSI4_GPU_VA_SLICE_BYTES         = 256u,        /* Bytes per [16 x 64] weight slice (32 wavefront lanes * 8 bytes) */
+    LSI4_GPU_WEIGHT_SLICE_BYTES     = 256u,        /* Bytes per [16 x 64] weight slice (32 wavefront lanes * 8 bytes) */
     LSI4_GPU_AUX_UNIT_BYTES         = 64u,         /* Byte multiplier for SwizzledTilePlaneHeader.aux_stride_64 */
     LSI4_GPU_RDNA4_ACT_TILE_STRIDE  = 112u,        /* 32-bit words per RDNA 4 Wave32 activation tile record (448 bytes) */
     LSI4_GPU_CDNA_ACT_TILE_STRIDE   = 64u          /* 32-bit words per CDNA Wave64 activation tile record (256 bytes) */
@@ -175,7 +175,7 @@ enum Lsi4GpuBlockEncoding LSI4_GPU_ENUM_U32 {
     LSI4_GPU_ENC_NF4_LUT_Q16        = 6u,
     LSI4_GPU_ENC_FP8_POS_COMPACT_5B = 7u,
     LSI4_GPU_ENC_FP8_POS_COMPACT_6B = 8u,
-    LSI4_GPU_ENC_BAOST4_CLZ_KB1     = 9u,
+    LSI4_GPU_ENC_BIT_ALIGNED_OCTAVE_2OF4_CLZ = 9u,
     LSI4_GPU_ENC_SPARSE_2OF4        = 10u,
     LSI4_GPU_ENC_BLOCK_CSR_PATCH    = 11u,
     LSI4_GPU_ENC_BLOCK_TAGS         = 12u,
@@ -196,7 +196,7 @@ enum Lsi4GpuBlockEncoding LSI4_GPU_ENUM_U32 {
     LSI4_GPU_ENC_BF16_CAST          = 27u,
     LSI4_GPU_ENC_F16_CAST           = 28u,
     LSI4_GPU_ENC_F32_CAST           = 29u,
-    LSI4_GPU_ENC_TCAS_V2_COMPAT     = 30u,
+    LSI4_GPU_ENC_LEGACY_CASCADE_V2_COMPAT = 30u,
     LSI4_GPU_ENC_MULTI_SLICE_INT4   = 31u,
     LSI4_GPU_ENC_SWIZZLED_INT8      = 32u,
     LSI4_GPU_ENC_GPU_EXEC_META      = 36u,
@@ -224,63 +224,63 @@ typedef struct Lsi4GpuSwizzledTilePlaneHeader {
     lsi4_gpu_u32 magic;         /* +0:  Must equal LSI4_GPU_V3_TILE_PLANE_MAGIC (0x544C3356, "V3LT") */
     lsi4_gpu_u8  subfmt;        /* +4:  Lsi4GpuTileSubformat identifier (1..17, 20..21 persisted on disk) */
     lsi4_gpu_u8  scale_fmt;     /* +5:  Lsi4GpuTileScaleFormat per-row tile scale encoding (0..5) */
-    lsi4_gpu_u8  va_slices;     /* +6:  Number of 256-byte Matrix-Core weight slices per [16 x 64] tile */
-    lsi4_gpu_u8  aux_stride_64; /* +7:  Auxiliary selector/sign bytes per tile in 64-byte multiples */
-    lsi4_gpu_u32 tile_count;    /* +8:  Number of active [16 x 64] tiles stored in this plane */
-    lsi4_gpu_u32 blks_per_row;  /* +12: Number of 64-column blocks per matrix row (K_in / 64) */
-    lsi4_gpu_u32 va_offset;     /* +16: 256-byte-aligned byte offset to the weight-slice array */
-    lsi4_gpu_u32 scale_offset;  /* +20: 8-byte-aligned byte offset to the per-tile row-scale array */
-    lsi4_gpu_u32 aux_offset;    /* +24: 64-byte-aligned byte offset to the sparse-selector / sign array */
-    lsi4_gpu_u32 idx_offset;    /* +28: Byte offset to u32[tile_count] tile indices (0 when dense) */
+    lsi4_gpu_u8  weight_slice_count;  /* +6:  Number of 256-byte Matrix-Core weight slices per [16 x 64] tile */
+    lsi4_gpu_u8  aux_stride_64;       /* +7:  Auxiliary selector/sign bytes per tile in 64-byte multiples */
+    lsi4_gpu_u32 tile_count;          /* +8:  Number of active [16 x 64] tiles stored in this plane */
+    lsi4_gpu_u32 blocks_per_row;      /* +12: Number of 64-column blocks per matrix row (K_in / 64) */
+    lsi4_gpu_u32 weight_slice_offset; /* +16: 256-byte-aligned byte offset to the weight-slice array */
+    lsi4_gpu_u32 scale_offset;        /* +20: 8-byte-aligned byte offset to the per-tile row-scale array */
+    lsi4_gpu_u32 aux_offset;          /* +24: 64-byte-aligned byte offset to the sparse-selector / sign array */
+    lsi4_gpu_u32 idx_offset;          /* +28: Byte offset to u32[tile_count] tile indices (0 when dense) */
 } Lsi4GpuSwizzledTilePlaneHeader;
 
 LSI4_GPU_STATIC_ASSERT(sizeof(Lsi4GpuSwizzledTilePlaneHeader) == 32, "Lsi4GpuSwizzledTilePlaneHeader must be 32 bytes");
 LSI4_GPU_STATIC_ASSERT(LSI4_GPU_OFFSETOF(Lsi4GpuSwizzledTilePlaneHeader, magic) == 0, "magic at +0");
 LSI4_GPU_STATIC_ASSERT(LSI4_GPU_OFFSETOF(Lsi4GpuSwizzledTilePlaneHeader, subfmt) == 4, "subfmt at +4");
 LSI4_GPU_STATIC_ASSERT(LSI4_GPU_OFFSETOF(Lsi4GpuSwizzledTilePlaneHeader, scale_fmt) == 5, "scale_fmt at +5");
-LSI4_GPU_STATIC_ASSERT(LSI4_GPU_OFFSETOF(Lsi4GpuSwizzledTilePlaneHeader, va_slices) == 6, "va_slices at +6");
+LSI4_GPU_STATIC_ASSERT(LSI4_GPU_OFFSETOF(Lsi4GpuSwizzledTilePlaneHeader, weight_slice_count) == 6, "weight_slice_count at +6");
 LSI4_GPU_STATIC_ASSERT(LSI4_GPU_OFFSETOF(Lsi4GpuSwizzledTilePlaneHeader, aux_stride_64) == 7, "aux_stride_64 at +7");
 LSI4_GPU_STATIC_ASSERT(LSI4_GPU_OFFSETOF(Lsi4GpuSwizzledTilePlaneHeader, tile_count) == 8, "tile_count at +8");
-LSI4_GPU_STATIC_ASSERT(LSI4_GPU_OFFSETOF(Lsi4GpuSwizzledTilePlaneHeader, blks_per_row) == 12, "blks_per_row at +12");
-LSI4_GPU_STATIC_ASSERT(LSI4_GPU_OFFSETOF(Lsi4GpuSwizzledTilePlaneHeader, va_offset) == 16, "va_offset at +16");
+LSI4_GPU_STATIC_ASSERT(LSI4_GPU_OFFSETOF(Lsi4GpuSwizzledTilePlaneHeader, blocks_per_row) == 12, "blocks_per_row at +12");
+LSI4_GPU_STATIC_ASSERT(LSI4_GPU_OFFSETOF(Lsi4GpuSwizzledTilePlaneHeader, weight_slice_offset) == 16, "weight_slice_offset at +16");
 LSI4_GPU_STATIC_ASSERT(LSI4_GPU_OFFSETOF(Lsi4GpuSwizzledTilePlaneHeader, scale_offset) == 20, "scale_offset at +20");
 LSI4_GPU_STATIC_ASSERT(LSI4_GPU_OFFSETOF(Lsi4GpuSwizzledTilePlaneHeader, aux_offset) == 24, "aux_offset at +24");
 LSI4_GPU_STATIC_ASSERT(LSI4_GPU_OFFSETOF(Lsi4GpuSwizzledTilePlaneHeader, idx_offset) == 28, "idx_offset at +28");
 
 enum Lsi4GpuTileSubformat LSI4_GPU_ENUM_U32 {
-    LSI4_GPU_TILE_SUBFMT_T0_ZERO                 = 0u,   /* All-zero [16 x 64] tile (0 bytes stored) */
-    LSI4_GPU_TILE_SUBFMT_T1_SWMMAC_IU4_2OF4      = 1u,   /* 2-of-4 structured sparse 4-bit integer or NVFP4 tile */
-    LSI4_GPU_TILE_SUBFMT_T2_WMMA_IU4_DENSE       = 2u,   /* Dense 4-bit signed/unsigned integer tile (16x16x32 iu4) */
-    LSI4_GPU_TILE_SUBFMT_T2_SWMMAC_EVOD_DENSE    = 3u,   /* Even/odd 2-pass dense 4-bit integer tile (16x16x64 iu4) */
-    LSI4_GPU_TILE_SUBFMT_T3_SPARSE_FINE_IU4      = 4u,   /* Dense 4-bit coarse slice + 2-of-4 sparse 4-bit fine slice */
-    LSI4_GPU_TILE_SUBFMT_T4_SWMMAC_IU8_2OF4      = 5u,   /* 2-of-4 structured sparse 8-bit signed integer tile */
-    LSI4_GPU_TILE_SUBFMT_T4_DUAL_S4U4_SWMMAC     = 6u,   /* Dual 4-bit (signed high * 16 + unsigned low) 8-bit tile */
-    LSI4_GPU_TILE_SUBFMT_T4_WMMA_IU8_DENSE       = 7u,   /* Dense 8-bit signed integer tile */
-    LSI4_GPU_TILE_SUBFMT_T2_NVFP4_WMMA_IU8       = 8u,   /* Packed 4-bit E2M1 float tile unpacked in registers to 2*E2M1 i8 */
-    LSI4_GPU_TILE_SUBFMT_T5_HYBRID_12B_IU8_SP4   = 9u,   /* 8-bit signed top byte + 2-of-4 sparse 4-bit fine slice */
-    LSI4_GPU_TILE_SUBFMT_T5_HYBRID_12B_IU8_DN4   = 10u,  /* 8-bit signed top byte + dense 4-bit unsigned low nibble */
-    LSI4_GPU_TILE_SUBFMT_T5_HYBRID_16B_IU8_SP8   = 11u,  /* 8-bit signed top byte + 2-of-4 sparse 8-bit signed fine byte */
-    LSI4_GPU_TILE_SUBFMT_T5_DUAL_16B_IU8         = 12u,  /* 16-bit integer split into signed high byte + unsigned low byte */
-    LSI4_GPU_TILE_SUBFMT_T6_SPLIT3_24B_IU8       = 13u,  /* 24-bit integer split into 3 byte limbs (signed + 2 unsigned) */
-    LSI4_GPU_TILE_SUBFMT_T2_ASYM_AFFINE_IU4      = 14u,  /* Asymmetric affine 4-bit tile with per-row F32 scale and zero-point */
-    LSI4_GPU_TILE_SUBFMT_T6_SPLIT4_28B_IU8_IU4   = 15u,  /* 28-bit F32 tile split into 3 byte limbs + 1 unsigned 4-bit nibble */
-    LSI4_GPU_TILE_SUBFMT_T5_DYADIC_EXPDELTA_IU8  = 16u,  /* Dyadic exponent-delta compressed float tile (6 slices = BF16) */
-    LSI4_GPU_TILE_SUBFMT_T6_SPLIT4_32B_IU8       = 17u,  /* 32-bit exact integer split into 4 byte limbs */
-    LSI4_GPU_TILE_SUBFMT_RUNTIME_DYADIC_F32_14   = 18u,  /* Runtime internal dispatch code for subfmt 16 with va_slices == 14 (F32) */
-    LSI4_GPU_TILE_SUBFMT_RUNTIME_DYADIC_F16_7    = 19u,  /* Runtime internal dispatch code for subfmt 16 with va_slices == 7 (F16) */
-    LSI4_GPU_TILE_SUBFMT_T5_DIRECT_8OCT_IU8_IU4_SP4 = 20u, /* Direct-load 8-octave BF16 / 5-octave FP16 tile (signed INT8 + dense unsigned INT4 + 2-of-4 sparse unsigned INT4, zero bit-unpacking) */
-    LSI4_GPU_TILE_SUBFMT_T5_MEMSAVER_SM8_SH4     = 21u,  /* Byte-aligned 1,552-byte BF16 memory-saver tile (packed sign+mantissa byte + 4-bit exponent-delta shift nibble) */
-    LSI4_GPU_TILE_SUBFMT_PRELIM1_BF16_11B        = 22u,  /* Preliminary #1: BF16 8-octave 11 b/w (sm8 + de_lo2 + de_hi1 + EXP8_16) -> 2x iu8 WMMA */
-    LSI4_GPU_TILE_SUBFMT_PRELIM1_FP16_14B        = 23u,  /* Preliminary #1: FP16 8-octave 14 b/w (sm_hi8 + nib4 + de_hi2 + EXP8_16) -> 2x iu8 + iu4 WMMA */
-    LSI4_GPU_TILE_SUBFMT_PRELIM1_FP32_27B        = 24u,  /* Preliminary #1: FP32 8-octave 27 b/w (sm_hi8 + m_mid8 + m_lo8 + de_lo2 + de_hi1 + EXP8_16) -> 4x iu8 WMMA */
-    LSI4_GPU_TILE_SUBFMT_PRELIM1_FP8_7B          = 25u,  /* Preliminary #1: FP8 E4M3 8-octave 7 b/w (sm4 + de_lo2 + de_hi1 + EXP8_16) -> iu8 + iu4 WMMA */
-    LSI4_GPU_TILE_SUBFMT_BF16_SPLIT15_6P6        = 26u,  /* Separated-mantissa BF16 15-octave 8+4 b/w (Plane-A: sh4 + (sign,mant[6:4]) 1,024B; Plane-B: mant[3:0] 512B; EXP8_16 16B = 1,552B) */
-    LSI4_GPU_TILE_SUBFMT_BF16_SPLIT8_6P5         = 27u,  /* Separated-mantissa BF16 8-octave 6+5 b/w (Plane-A: (sign,de3) + mant[6:5] 768B; Plane-B: mant[4:0] 640B; EXP8_16 16B = 1,424B) */
+    LSI4_GPU_TILE_SUBFMT_ZERO                    = 0u,   /* All-zero [16 x 64] tile (0 bytes stored) */
+    LSI4_GPU_TILE_SUBFMT_SPARSE_INT4_2OF4        = 1u,   /* 2-of-4 structured sparse 4-bit integer or NVFP4 tile */
+    LSI4_GPU_TILE_SUBFMT_DENSE_INT4_WMMA         = 2u,   /* Dense 4-bit signed/unsigned integer tile (16x16x32 iu4) */
+    LSI4_GPU_TILE_SUBFMT_SWMMAC_INT4_EVEN_ODD_DENSE = 3u,/* Even/odd 2-pass dense 4-bit integer tile (16x16x64 iu4) */
+    LSI4_GPU_TILE_SUBFMT_SPARSE_FINE_INT4        = 4u,   /* Dense 4-bit coarse slice + 2-of-4 sparse 4-bit fine slice */
+    LSI4_GPU_TILE_SUBFMT_SPARSE_INT8_2OF4        = 5u,   /* 2-of-4 structured sparse 8-bit signed integer tile */
+    LSI4_GPU_TILE_SUBFMT_DUAL_S4U4_INT8          = 6u,   /* Dual 4-bit (signed high * 16 + unsigned low) 8-bit tile */
+    LSI4_GPU_TILE_SUBFMT_DENSE_INT8              = 7u,   /* Dense 8-bit signed integer tile */
+    LSI4_GPU_TILE_SUBFMT_NVFP4_E2M1_INT8         = 8u,   /* Packed 4-bit E2M1 float tile unpacked in registers to 2*E2M1 i8 */
+    LSI4_GPU_TILE_SUBFMT_HYBRID_12B_INT8_SPARSE4 = 9u,   /* 8-bit signed top byte + 2-of-4 sparse 4-bit fine slice */
+    LSI4_GPU_TILE_SUBFMT_HYBRID_12B_INT8_DENSE4  = 10u,  /* 8-bit signed top byte + dense 4-bit unsigned low nibble */
+    LSI4_GPU_TILE_SUBFMT_HYBRID_16B_INT8_SPARSE8 = 11u,  /* 8-bit signed top byte + 2-of-4 sparse 8-bit signed fine byte */
+    LSI4_GPU_TILE_SUBFMT_DUAL_16B_INT8           = 12u,  /* 16-bit integer split into signed high byte + unsigned low byte */
+    LSI4_GPU_TILE_SUBFMT_SPLIT3_24B_INT8         = 13u,  /* 24-bit integer split into 3 byte limbs (signed + 2 unsigned) */
+    LSI4_GPU_TILE_SUBFMT_ASYM_AFFINE_INT4        = 14u,  /* Asymmetric affine 4-bit tile with per-row F32 scale and zero-point */
+    LSI4_GPU_TILE_SUBFMT_SPLIT4_28B_INT8_INT4    = 15u,  /* 28-bit F32 tile split into 3 byte limbs + 1 unsigned 4-bit nibble */
+    LSI4_GPU_TILE_SUBFMT_DYADIC_EXPDELTA_INT8    = 16u,  /* Dyadic exponent-delta compressed float tile (6 slices = BF16) */
+    LSI4_GPU_TILE_SUBFMT_SPLIT4_32B_INT8         = 17u,  /* 32-bit exact integer split into 4 byte limbs */
+    LSI4_GPU_TILE_SUBFMT_RUNTIME_DYADIC_F32_14   = 18u,  /* Runtime internal dispatch code for subfmt 16 with weight_slice_count == 14 (F32) */
+    LSI4_GPU_TILE_SUBFMT_RUNTIME_DYADIC_F16_7    = 19u,  /* Runtime internal dispatch code for subfmt 16 with weight_slice_count == 7 (F16) */
+    LSI4_GPU_TILE_SUBFMT_DIRECT_8OCT_INT8_INT4_SPARSE4 = 20u, /* Direct-load 8-octave BF16 / 5-octave FP16 tile (signed INT8 + dense unsigned INT4 + 2-of-4 sparse unsigned INT4, zero bit-unpacking) */
+    LSI4_GPU_TILE_SUBFMT_BF16_SIGN_MANT8_SHIFT4  = 21u,  /* Byte-aligned 1,552-byte BF16 memory-saver tile (packed sign+mantissa byte + 4-bit exponent-delta shift nibble) */
+    LSI4_GPU_TILE_SUBFMT_BF16_8OCT_11BIT         = 22u,  /* BF16 8-octave 11 b/w (sign_mant8 + delta_exp_lo2 + delta_exp_hi1 + EXP8_16) -> 2x iu8 WMMA */
+    LSI4_GPU_TILE_SUBFMT_FP16_8OCT_14BIT         = 23u,  /* FP16 8-octave 14 b/w (sign_mant_hi8 + nib4 + delta_exp_hi2 + EXP8_16) -> 2x iu8 + iu4 WMMA */
+    LSI4_GPU_TILE_SUBFMT_FP32_8OCT_27BIT         = 24u,  /* FP32 8-octave 27 b/w (sign_mant_hi8 + mant_mid8 + mant_lo8 + delta_exp_lo2 + delta_exp_hi1 + EXP8_16) -> 4x iu8 WMMA */
+    LSI4_GPU_TILE_SUBFMT_FP8_8OCT_7BIT           = 25u,  /* FP8 E4M3 8-octave 7 b/w (sign_mant4 + delta_exp_lo2 + delta_exp_hi1 + EXP8_16) -> iu8 + iu4 WMMA */
+    LSI4_GPU_TILE_SUBFMT_BF16_SPLIT15_6P6        = 26u,  /* Separated-mantissa BF16 15-octave 8+4 b/w (Plane-A: shift4 + (sign,mant[6:4]) 1,024B; Plane-B: mant[3:0] 512B; EXP8_16 16B = 1,552B) */
+    LSI4_GPU_TILE_SUBFMT_BF16_SPLIT8_6P5         = 27u,  /* Separated-mantissa BF16 8-octave 6+5 b/w (Plane-A: (sign,delta_exp3) + mant[6:5] 768B; Plane-B: mant[4:0] 640B; EXP8_16 16B = 1,424B) */
     LSI4_GPU_TILE_SUBFMT_BF16_TAPERED10          = 28u,  /* Compact outcome-exact post-lift tapered 10-bit BF16 (c9_lo8 1,024B + [sign,c9_hi1] 256B + EXP8_16 16B = 1,296B) */
     LSI4_GPU_TILE_SUBFMT_BF16_TAPERED9           = 29u,  /* Compact outcome-exact post-lift tapered 9-bit BF16 (c8 1,024B + sign 128B + EXP8_16 16B = 1,168B) */
-    LSI4_GPU_TILE_SUBFMT_BF16_SH2_SPLIT          = 30u,  /* Separated-mantissa shifted 2-bit octave + tiered Plane-B exact BF16 (va_slices=5 [sm_hi4 512B | c2 256B | m_lo4 512B] + var aux_region [tile_off + octad hdrs + s1/s2/s3] + EXP8_16 16B; ~1,413B/tile, 100% 2^16 bit-exact) */
-    /* 31u retired (legacy subfmt 31 removed; superseded by U-D2P-BF16(4) = 32u) */
-    LSI4_GPU_TILE_SUBFMT_BF16_D2P_PM4            = 32u,  /* Universal Vulkan 1.3+ pure-integer U-D2P-BF16(4) tile (1,424B = 356 x u32: eTop[4] + pa8[256] + bit-planar m_lo3[3 x 32] + 64K-chunked Row-CSR; 0 OpTypeFloat, 100% 2^16 bit-exact) */
+    LSI4_GPU_TILE_SUBFMT_BF16_SHIFTED_2BIT_OCTAVE_SPLIT = 30u, /* Separated-mantissa shifted 2-bit octave + tiered Plane-B exact BF16 (weight_slice_count=5 [sign_mant_hi4 512B | c2 256B | mant_lo4 512B] + var aux_region [tile_off + octad hdrs + s1/s2/s3] + EXP8_16 16B; ~1,413B/tile, 100% 2^16 bit-exact) */
+    /* 31u retired (legacy subfmt 31 removed; superseded by BF16_TWO_PLANE_4BIT = 32u) */
+    LSI4_GPU_TILE_SUBFMT_BF16_TWO_PLANE_4BIT     = 32u,  /* Universal Vulkan 1.3+ pure-integer BF16 two-plane 4-bit tile (1,424B = 356 x u32: eTop[4] + plane_a_u8[256] + bit-planar mant_lo3[3 x 32] + 64K-chunked Row-CSR; 0 OpTypeFloat, 100% 2^16 bit-exact) */
     LSI4_GPU_TILE_SUBFMT_FALLBACK_BLOCK64        = 0xFFu /* Tile-directory sentinel routing to block-64 fallback decoder */
 };
 
@@ -353,7 +353,7 @@ enum Lsi4GpuMcPlanWords LSI4_GPU_ENUM_U32 {
     LSI4_MC_WORD_H64_CSR_VALS_PTR_LO    = 18u, /* [18..19]: 64-bit pointer to rotated H_64 CSR vals_f32 */
     LSI4_MC_WORD_MASTER_LUT_PTR_LO      = 20u, /* [20..21]: 64-bit pointer to 16-KB static Infinity-Cache master LUT */
     LSI4_MC_WORD_PLANES_BYTE_LEN        = 22u, /* [22]: Byte length of planes_u32 */
-    LSI4_MC_WORD_COMP_CFG0              = 23u, /* [23]: scale_dtype | (zero_dtype<<8) | (scale_mode<<16) | (gptq_p1<<24) */
+    LSI4_MC_WORD_COMPANION_DTYPE_CFG    = 23u, /* [23]: scale_dtype | (zero_dtype<<8) | (scale_mode<<16) | (gptq_p1<<24) */
     LSI4_MC_WORD_GROUP_SIZE_PACKED      = 24u, /* [24]: group_size_k | (block_size_n << 16) */
     LSI4_MC_WORD_SCALE_COLS             = 25u, /* [25]: Companion scale_cols stride */
     LSI4_MC_WORD_STATIC_FLAGS           = 26u, /* [26]: Bitwise OR of Lsi4GpuMcStaticFlags */
@@ -363,14 +363,14 @@ enum Lsi4GpuMcPlanWords LSI4_GPU_ENUM_U32 {
     LSI4_MC_HEADER_WORDS                = 32u, /* Total header u32 words before bucket descriptors */
     LSI4_MC_BUCKET_WORDS                = 8u,  /* u32 words per swizzled-tile bucket descriptor */
 
-    LSI4_MC_BKT_PLANE_OFF               = 0u,  /* Bucket +0: Plane base byte offset in planes_u32 */
-    LSI4_MC_BKT_VA_REL_OFF              = 1u,  /* Bucket +1: Relative byte offset to va_region */
-    LSI4_MC_BKT_SCALE_REL_OFF           = 2u,  /* Bucket +2: Relative byte offset to scale_region */
-    LSI4_MC_BKT_AUX_REL_OFF             = 3u,  /* Bucket +3: Relative byte offset to aux_region */
-    LSI4_MC_BKT_CFG4                    = 4u,  /* Bucket +4: subfmt | (scale_fmt<<8) | (va_slices<<16) | (aux_stride_64<<24) */
-    LSI4_MC_BKT_CFG5                    = 5u,  /* Bucket +5: elem_dtype | (is_h64 << 8) */
-    LSI4_MC_BKT_TILE_COUNT              = 6u,  /* Bucket +6: Active tile count in this plane */
-    LSI4_MC_BKT_RESERVED                = 7u   /* Bucket +7: Reserved zero padding word */
+    LSI4_MC_BUCKET_PLANE_OFF            = 0u,  /* Bucket +0: Plane base byte offset in planes_u32 */
+    LSI4_MC_BUCKET_WEIGHT_SLICE_REL_OFF = 1u,  /* Bucket +1: Relative byte offset to weight-slice region */
+    LSI4_MC_BUCKET_SCALE_REL_OFF        = 2u,  /* Bucket +2: Relative byte offset to scale_region */
+    LSI4_MC_BUCKET_AUX_REL_OFF          = 3u,  /* Bucket +3: Relative byte offset to aux_region */
+    LSI4_MC_BUCKET_TILE_FORMAT_CFG      = 4u,  /* Bucket +4: subfmt | (scale_fmt<<8) | (weight_slice_count<<16) | (aux_stride_64<<24) */
+    LSI4_MC_BUCKET_ELEM_BASIS_CFG       = 5u,  /* Bucket +5: elem_dtype | (is_h64 << 8) */
+    LSI4_MC_BUCKET_TILE_COUNT           = 6u,  /* Bucket +6: Active tile count in this plane */
+    LSI4_MC_BUCKET_RESERVED             = 7u   /* Bucket +7: Reserved zero padding word */
 };
 
 enum Lsi4GpuMcStaticFlags LSI4_GPU_ENUM_U32 {
@@ -408,7 +408,7 @@ enum Lsi4GpuV3PlanDescWords LSI4_GPU_ENUM_U32 {
     LSI4_V3_DESC_UNI_B_OFF            = 16u, /* [16]: Uniform Plane-B base byte offset */
     LSI4_V3_DESC_UNI_B_META           = 17u, /* [17]: Uniform Plane-B block metadata word */
     LSI4_V3_DESC_UNI_B_STRIDE         = 18u, /* [18]: Uniform Plane-B byte stride per 64-element block */
-    LSI4_V3_DESC_COMP_CFG0            = 19u, /* [19]: Packed companion dtype/mode word */
+    LSI4_V3_DESC_COMPANION_DTYPE_CFG  = 19u, /* [19]: Packed companion dtype/mode word */
     LSI4_V3_DESC_GROUP_SIZE_PACKED    = 20u, /* [20]: Packed companion group_size_k | (block_size_n << 16) */
     LSI4_V3_DESC_SCALE_COLS           = 21u, /* [21]: Companion scale_cols stride */
     LSI4_V3_DESC_STATIC_FLAGS         = 22u, /* [22]: bit0=has_plane_b, bit1=has_companion, bit3=any_h64 */
@@ -441,21 +441,21 @@ enum Lsi4GpuActTileLayout LSI4_GPU_ENUM_U32 {
     LSI4_RDNA4_ACT_IU4_N2_OFF   = 72u,  /* [72..79]: Unsigned nibble n2 */
     LSI4_RDNA4_ACT_IU4_N1_OFF   = 80u,  /* [80..87]: Unsigned nibble n1 */
     LSI4_RDNA4_ACT_IU4_N0_OFF   = 88u,  /* [88..95]: Unsigned least-significant nibble n0 */
-    LSI4_RDNA4_ACT_SX24_WORD    = 96u,  /* [96]:     F32 24-bit block scale s_x24 (K=64 anchor) */
-    LSI4_RDNA4_ACT_SX16_WORD    = 97u,  /* [97]:     F32 16-bit block scale s_x16 = 256 * s_x24 */
-    LSI4_RDNA4_ACT_MX_BITS_WORD = 98u,  /* [98]:     Maximum absolute activation IEEE-754 bits in block */
-    LSI4_RDNA4_ACT_FLAGS_WORD   = 99u,  /* [99]:     bit0=any_n10, bit1=any_n2, bit2=nonfinite, bits[11:8]=b0_nz[0..3] */
-    LSI4_RDNA4_ACT_SUM16_OFF    = 100u, /* [100..103]: Per-16-element activation sums sum_x16[0..3] */
-    LSI4_RDNA4_ACT_G_SX24_OFF   = 104u, /* [104..107]: Per-16-element sub-block s_x24[0..3] */
-    LSI4_RDNA4_ACT_G_SX16_OFF   = 108u, /* [108..111]: Per-16-element sub-block s_x16[0..3] */
+    LSI4_RDNA4_ACT_SCALE_X24_WORD     = 96u,  /* [96]:     F32 24-bit block scale s_x24 (K=64 anchor) */
+    LSI4_RDNA4_ACT_SCALE_X16_WORD     = 97u,  /* [97]:     F32 16-bit block scale s_x16 = 256 * s_x24 */
+    LSI4_RDNA4_ACT_MAX_ABS_BITS_WORD  = 98u,  /* [98]:     Maximum absolute activation IEEE-754 bits in block */
+    LSI4_RDNA4_ACT_FLAGS_WORD         = 99u,  /* [99]:     bit0=any_n10, bit1=any_n2, bit2=nonfinite, bits[11:8]=b0_nz[0..3] */
+    LSI4_RDNA4_ACT_SUM16_OFF          = 100u, /* [100..103]: Per-16-element activation sums sum_x16[0..3] */
+    LSI4_RDNA4_ACT_GROUP_SCALE_X24_OFF = 104u, /* [104..107]: Per-16-element sub-block s_x24[0..3] */
+    LSI4_RDNA4_ACT_GROUP_SCALE_X16_OFF = 108u, /* [108..111]: Per-16-element sub-block s_x16[0..3] */
 
     /* CDNA Wave64 64-word (256-byte) activation tile record offsets */
-    LSI4_CDNA_ACT_IU8_B2_OFF    = 0u,   /* [0..15]:  Signed top byte b2 */
-    LSI4_CDNA_ACT_IU8_B1_OFF    = 16u,  /* [16..31]: Unsigned middle byte b1 */
-    LSI4_CDNA_ACT_IU8_B0_OFF    = 32u,  /* [32..47]: Unsigned low byte b0 */
-    LSI4_CDNA_ACT_SX24_WORD     = 48u,  /* [48]:     F32 24-bit block scale s_x24 */
-    LSI4_CDNA_ACT_SX16_WORD     = 49u,  /* [49]:     F32 16-bit block scale s_x16 */
-    LSI4_CDNA_ACT_MX_BITS_WORD  = 50u,  /* [50]:     Maximum absolute activation IEEE-754 bits */
+    LSI4_CDNA_ACT_IU8_B2_OFF          = 0u,   /* [0..15]:  Signed top byte b2 */
+    LSI4_CDNA_ACT_IU8_B1_OFF          = 16u,  /* [16..31]: Unsigned middle byte b1 */
+    LSI4_CDNA_ACT_IU8_B0_OFF          = 32u,  /* [32..47]: Unsigned low byte b0 */
+    LSI4_CDNA_ACT_SCALE_X24_WORD      = 48u,  /* [48]:     F32 24-bit block scale s_x24 */
+    LSI4_CDNA_ACT_SCALE_X16_WORD      = 49u,  /* [49]:     F32 16-bit block scale s_x16 */
+    LSI4_CDNA_ACT_MAX_ABS_BITS_WORD   = 50u,  /* [50]:     Maximum absolute activation IEEE-754 bits */
     LSI4_CDNA_ACT_FLAGS_WORD    = 51u,  /* [51]:     bit0=any_b0, bit2=nonfinite */
     LSI4_CDNA_ACT_SUM16_OFF     = 52u   /* [52..55]: Per-16-element activation sums sum_x16[0..3] */
 };
@@ -471,7 +471,7 @@ enum Lsi4GpuMcCallFlags LSI4_GPU_ENUM_U32 {
     LSI4_MC_CALL_TORCH_STAGE_RNE       = (1u << 7u), /* Enable OlmoeForCausalLM cyclic StaggerU + pre-WMMA BF16 CSR patch */
     LSI4_MC_CALL_FAM_DIRECT            = (1u << 8u), /* Matrix-Core dispatch family: direct 8/12/16-bit integer tiles */
     LSI4_MC_CALL_FAM_SPARSE            = (1u << 9u), /* Matrix-Core dispatch family: 4-bit 2:4 sparse / dense tiles */
-    LSI4_MC_CALL_FAM_SPI8              = (1u << 10u),/* Matrix-Core dispatch family: 8-bit sparse / NVFP4 / hybrid tiles */
+    LSI4_MC_CALL_FAM_SPARSE_INT8       = (1u << 10u),/* Matrix-Core dispatch family: 8-bit sparse / NVFP4 / hybrid tiles */
     LSI4_MC_CALL_FAM_DYADIC            = (1u << 11u),/* Matrix-Core dispatch family: BF16 / FP16 / FP8 dyadic tiles */
     LSI4_MC_CALL_FAM_DIRECT_FP32       = (1u << 12u),/* Matrix-Core dispatch family: FP32 24/28/32-bit direct split tiles */
     LSI4_MC_CALL_FAM_DYADIC_FP32       = (1u << 13u),/* Matrix-Core dispatch family: FP32 dyadic tiles */
@@ -496,11 +496,11 @@ enum Lsi4GpuMcCallFlags LSI4_GPU_ENUM_U32 {
  * Calls: None.
  * ============================================================================ */
 enum Lsi4GpuMasterLutLayout LSI4_GPU_ENUM_U32 {
-    LSI4_LUT_OFF_BF16_DE4_U32         = 0u,     /* [0..8192):     2048 x u32 unsigned BF16 subfmt 16/21/22 mag LUT */
+    LSI4_LUT_OFF_BF16_DELTA_EXP4_U32  = 0u,     /* [0..8192):     2048 x u32 unsigned BF16 subfmt 16/21/22 mag LUT */
     LSI4_LUT_OFF_FP16_HI_U32          = 8192u,  /* [8192..14336): 1536 x u32 unsigned FP16 subfmt 19/23 high-7b mag */
     LSI4_LUT_OFF_FP16_LO_U32          = 14336u, /* [14336..14720):  96 x u32 unsigned FP16 low-3b mag shift */
     LSI4_LUT_OFF_FP8_RAW_I32          = 14720u, /* [14720..15744): 256 x i32 raw FP8 E4M3 -> z * 2^-9 LUT */
-    LSI4_LUT_OFF_FP8_DE3_I32          = 15744u, /* [15744..16256): 128 x i32 subfmt 25 (de3<<4)|sm4 -> signed mag LUT */
+    LSI4_LUT_OFF_FP8_DELTA_EXP3_I32   = 15744u, /* [15744..16256): 128 x i32 subfmt 25 (delta_exp3<<4)|sign_mant4 -> signed mag LUT */
     LSI4_LUT_OFF_NVFP4_E2M1_I32       = 16256u, /* [16256..16320):  16 x i32 E2M1 nib -> 2*val LUT */
     LSI4_MASTER_LUT_TOTAL_BYTES       = 16384u, /* Total static Infinity-Cache master LUT allocation (16 KB) */
     LSI4_MOE_DTYPE_FLAG_TORCH_STAGE_RNE = (1u << 8u),  /* Match PyTorch per-stage BF16/F16 RNE across gate/up/SiLU/combine */
@@ -540,8 +540,8 @@ enum Lsi4GpuMasterLutLayout LSI4_GPU_ENUM_U32 {
  * Calls: None.
  * ============================================================================ */
 enum Lsi4GpuExactFunnelAbi LSI4_GPU_ENUM_U32 {
-    LSI4_SUBFMT7_SPLIT3_PB_MAGIC       = 0x3742504Cu, /* Little-endian ASCII "LPB7" compact Plane-B header magic */
-    LSI4_FUNNEL_LPB7_HEADER_BYTES      = 16u,         /* Exact byte length of Lsi4FunnelLpb7Header */
+    LSI4_FUNNEL_PLANE_B_RESIDUAL_MAGIC = 0x3742504Cu, /* Little-endian ASCII "LPB7" compact Plane-B header magic */
+    LSI4_FUNNEL_PLANE_B_HEADER_BYTES   = 16u,         /* Exact byte length of Lsi4FunnelPlaneBHeader */
     LSI4_FUNNEL_PASS2_N1_WG_THREADS    = 256u,        /* 8 Wave32 wavefronts per ExactFunnel Pass-2 / Pass-3 workgroup */
     LSI4_FUNNEL_PASS2_N1_ROWS_PER_WG   = 1024u,       /* Vocabulary rows per workgroup pass (256 threads * u32x4) */
     LSI4_FUNNEL_PASS2_N1_MAX_WGS       = 64u,         /* Maximum grid.x workgroups G = min(ceil(M / 1024), 64) */
@@ -550,18 +550,18 @@ enum Lsi4GpuExactFunnelAbi LSI4_GPU_ENUM_U32 {
     LSI4_FUNNEL_CALL_FILTER_ROW_RANGE  = (1u << 2u)   /* Pass-3 call_flags bit 2: filter surv_indices to [row_offset, +M) */
 };
 
-typedef struct Lsi4FunnelLpb7Header {
-    lsi4_gpu_u32 magic_u32;        /* +0:  Must equal LSI4_SUBFMT7_SPLIT3_PB_MAGIC (0x3742504C, "LPB7") */
-    lsi4_gpu_u32 m_rows_u32;       /* +4:  Logical vocabulary rows encoded in this Plane-B slice */
-    lsi4_gpu_u32 blks_per_row_u32; /* +8:  Number of 64-column blocks per row (ceil(K_in / 64)) */
-    lsi4_gpu_u32 reserved_u32;     /* +12: Reserved zero alignment word */
-} Lsi4FunnelLpb7Header;
+typedef struct Lsi4FunnelPlaneBHeader {
+    lsi4_gpu_u32 magic_u32;          /* +0:  Must equal LSI4_FUNNEL_PLANE_B_RESIDUAL_MAGIC (0x3742504C, "LPB7") */
+    lsi4_gpu_u32 m_rows_u32;         /* +4:  Logical vocabulary rows encoded in this Plane-B slice */
+    lsi4_gpu_u32 blocks_per_row_u32; /* +8:  Number of 64-column blocks per row (ceil(K_in / 64)) */
+    lsi4_gpu_u32 reserved_u32;       /* +12: Reserved zero alignment word */
+} Lsi4FunnelPlaneBHeader;
 
-LSI4_GPU_STATIC_ASSERT(sizeof(Lsi4FunnelLpb7Header) == 16, "Lsi4FunnelLpb7Header must be 16 bytes");
-LSI4_GPU_STATIC_ASSERT(LSI4_GPU_OFFSETOF(Lsi4FunnelLpb7Header, magic_u32) == 0, "magic_u32 at +0");
-LSI4_GPU_STATIC_ASSERT(LSI4_GPU_OFFSETOF(Lsi4FunnelLpb7Header, m_rows_u32) == 4, "m_rows_u32 at +4");
-LSI4_GPU_STATIC_ASSERT(LSI4_GPU_OFFSETOF(Lsi4FunnelLpb7Header, blks_per_row_u32) == 8, "blks_per_row_u32 at +8");
-LSI4_GPU_STATIC_ASSERT(LSI4_GPU_OFFSETOF(Lsi4FunnelLpb7Header, reserved_u32) == 12, "reserved_u32 at +12");
+LSI4_GPU_STATIC_ASSERT(sizeof(Lsi4FunnelPlaneBHeader) == 16, "Lsi4FunnelPlaneBHeader must be 16 bytes");
+LSI4_GPU_STATIC_ASSERT(LSI4_GPU_OFFSETOF(Lsi4FunnelPlaneBHeader, magic_u32) == 0, "magic_u32 at +0");
+LSI4_GPU_STATIC_ASSERT(LSI4_GPU_OFFSETOF(Lsi4FunnelPlaneBHeader, m_rows_u32) == 4, "m_rows_u32 at +4");
+LSI4_GPU_STATIC_ASSERT(LSI4_GPU_OFFSETOF(Lsi4FunnelPlaneBHeader, blocks_per_row_u32) == 8, "blocks_per_row_u32 at +8");
+LSI4_GPU_STATIC_ASSERT(LSI4_GPU_OFFSETOF(Lsi4FunnelPlaneBHeader, reserved_u32) == 12, "reserved_u32 at +12");
 
 /* ============================================================================
  * 10. Offline 256-Byte GPU Execution Metadata Plane (PLANE_ID_GPU_EXEC_META)
@@ -608,7 +608,7 @@ enum Lsi4GpuExecMetaConstants LSI4_GPU_ENUM_U32 {
     LSI4_EXEC_META_MC_NEEDS_X_H64_F32      = (1u << 2u),
     LSI4_EXEC_META_MC_ALL_SWIZZLED         = (1u << 3u),
     LSI4_EXEC_META_MC_ROW_ERR_NONZERO      = (1u << 4u),
-    LSI4_EXEC_META_MC_ANY_T0_TILE          = (1u << 5u),
+    LSI4_EXEC_META_MC_ANY_ZERO_TILE        = (1u << 5u),
 
     LSI4_OUTLIER_WORD_SIGN_SHIFT           = 30u,   /* Bit 30 of Lsi4DyadicOutlierStrip32::lanes[j] */
     LSI4_OUTLIER_WORD_ROW_SHIFT            = 26u,   /* Bits [29:26]: row_in_tile (0..15) */
@@ -708,7 +708,7 @@ typedef struct Lsi4GpuExecMeta {
     lsi4_gpu_u32     crc32c_u32;               /* +36:  CRC32C over sub-table bytes [256 .. total_meta_bytes_u32) */
     lsi4_gpu_u64     sign_seed_u64;            /* +40:  Deterministic SplitMix64 Rademacher sign seed */
     Lsi4IntPostScale tensor_post_scale;        /* +48:  Exact (sig24_u32, exp2_i16) combined tensor post-scale */
-    lsi4_gpu_f32     tensor_scale_s2_f32;      /* +56:  Secondary tensor scale s2 */
+    lsi4_gpu_f32     tensor_scale_secondary_f32; /* +56:  Secondary tensor scale */
     lsi4_gpu_f32     downstream_alpha_f32;     /* +60:  Propagated multi-layer sensitivity attenuation factor */
     lsi4_gpu_u32     mc_buckets_off_u32;       /* +64:  Relative offset to u32[mc_num_buckets_u32 * 8] bucket records */
     lsi4_gpu_u32     mc_num_buckets_u32;       /* +68:  Number of swizzled Matrix-Core bucket records */
@@ -756,7 +756,7 @@ LSI4_GPU_STATIC_ASSERT(LSI4_GPU_OFFSETOF(Lsi4GpuExecMeta, transform_kind_u8) == 
 LSI4_GPU_STATIC_ASSERT(LSI4_GPU_OFFSETOF(Lsi4GpuExecMeta, crc32c_u32) == 36, "crc32c_u32 at +36");
 LSI4_GPU_STATIC_ASSERT(LSI4_GPU_OFFSETOF(Lsi4GpuExecMeta, sign_seed_u64) == 40, "sign_seed_u64 at +40");
 LSI4_GPU_STATIC_ASSERT(LSI4_GPU_OFFSETOF(Lsi4GpuExecMeta, tensor_post_scale) == 48, "tensor_post_scale at +48");
-LSI4_GPU_STATIC_ASSERT(LSI4_GPU_OFFSETOF(Lsi4GpuExecMeta, tensor_scale_s2_f32) == 56, "tensor_scale_s2_f32 at +56");
+LSI4_GPU_STATIC_ASSERT(LSI4_GPU_OFFSETOF(Lsi4GpuExecMeta, tensor_scale_secondary_f32) == 56, "tensor_scale_secondary_f32 at +56");
 LSI4_GPU_STATIC_ASSERT(LSI4_GPU_OFFSETOF(Lsi4GpuExecMeta, downstream_alpha_f32) == 60, "downstream_alpha_f32 at +60");
 LSI4_GPU_STATIC_ASSERT(LSI4_GPU_OFFSETOF(Lsi4GpuExecMeta, mc_buckets_off_u32) == 64, "mc_buckets_off_u32 at +64");
 LSI4_GPU_STATIC_ASSERT(LSI4_GPU_OFFSETOF(Lsi4GpuExecMeta, mc_num_buckets_u32) == 68, "mc_num_buckets_u32 at +68");
@@ -824,8 +824,8 @@ enum Lsi4GpuMoeCallAndLayout LSI4_GPU_ENUM_U32 {
     LSI4_MOE_PROJ_PLANES_LO               = 0u,         /* +0:  planes_ptr_u64 */
     LSI4_MOE_PROJ_MC_PLAN_LO              = 2u,         /* +8:  mc_plan_ptr_u64 */
     LSI4_MOE_PROJ_BIAS_LO                 = 4u,         /* +16: bias_ptr_u64 */
-    LSI4_MOE_PROJ_POST_SIG                = 6u,         /* +24: post_scale.sig24_u32 */
-    LSI4_MOE_PROJ_POST_EF                 = 7u,         /* +28: post_scale.{exp2_i16, flags_u16} */
+    LSI4_MOE_PROJ_POST_SCALE_SIG24        = 6u,         /* +24: post_scale.sig24_u32 */
+    LSI4_MOE_PROJ_POST_SCALE_EXP_FLAGS    = 7u,         /* +28: post_scale.{exp2_i16, flags_u16} */
     LSI4_MOE_PROJ_ROW_OFFSET              = 8u,         /* +32: row_offset_u32 */
     LSI4_MOE_PROJ_M_TOTAL_ROWS            = 9u,         /* +36: m_total_rows_u32 */
     LSI4_MOE_EXP_INDEX_WORD               = 30u,        /* +120: expert_index_u32 */
@@ -874,7 +874,7 @@ LSI4_GPU_STATIC_ASSERT(sizeof(Lsi4MoeProjDesc) == LSI4_MOE_PROJ_U32_WORDS * 4, "
 LSI4_GPU_STATIC_ASSERT(LSI4_GPU_OFFSETOF(Lsi4MoeProjDesc, planes_ptr_u64) == LSI4_MOE_PROJ_PLANES_LO * 4, "LSI4_MOE_PROJ_PLANES_LO at +0");
 LSI4_GPU_STATIC_ASSERT(LSI4_GPU_OFFSETOF(Lsi4MoeProjDesc, mc_plan_ptr_u64) == LSI4_MOE_PROJ_MC_PLAN_LO * 4, "LSI4_MOE_PROJ_MC_PLAN_LO at +8");
 LSI4_GPU_STATIC_ASSERT(LSI4_GPU_OFFSETOF(Lsi4MoeProjDesc, bias_ptr_u64) == LSI4_MOE_PROJ_BIAS_LO * 4, "LSI4_MOE_PROJ_BIAS_LO at +16");
-LSI4_GPU_STATIC_ASSERT(LSI4_GPU_OFFSETOF(Lsi4MoeProjDesc, post_scale) == LSI4_MOE_PROJ_POST_SIG * 4, "LSI4_MOE_PROJ_POST_SIG at +24");
+LSI4_GPU_STATIC_ASSERT(LSI4_GPU_OFFSETOF(Lsi4MoeProjDesc, post_scale) == LSI4_MOE_PROJ_POST_SCALE_SIG24 * 4, "LSI4_MOE_PROJ_POST_SCALE_SIG24 at +24");
 LSI4_GPU_STATIC_ASSERT(LSI4_GPU_OFFSETOF(Lsi4MoeProjDesc, row_offset_u32) == LSI4_MOE_PROJ_ROW_OFFSET * 4, "LSI4_MOE_PROJ_ROW_OFFSET at +32");
 LSI4_GPU_STATIC_ASSERT(LSI4_GPU_OFFSETOF(Lsi4MoeProjDesc, m_total_rows_u32) == LSI4_MOE_PROJ_M_TOTAL_ROWS * 4, "LSI4_MOE_PROJ_M_TOTAL_ROWS at +36");
 LSI4_GPU_STATIC_ASSERT(LSI4_GPU_OFFSETOF(Lsi4MoeExpertPtrs, gate) == 0, "gate at +0");
@@ -945,11 +945,11 @@ enum Lsi4GpuConvConstants LSI4_GPU_ENUM_U32 {
  * block = (32, 8, 1) (or (256, 1, 1)).
  */
 typedef struct Lsi4Conv3dParams {
-    lsi4_gpu_u32 batch_size;   /* +0:   Batch dimension B (>= 1) */
-    lsi4_gpu_u32 g;            /* +4:   Convolution group count G (>= 1) */
-    lsi4_gpu_u32 c_in_g;       /* +8:   Input channels per group C_in / G (>= 1) */
-    lsi4_gpu_u32 m_g;          /* +12:  Output channels per group C_out / G (>= 1) */
-    lsi4_gpu_u32 s_out;        /* +16:  Flattened output spatial extent D_out * H_out * W_out (>= 1) */
+    lsi4_gpu_u32 batch_size;              /* +0:   Batch dimension B (>= 1) */
+    lsi4_gpu_u32 groups;                  /* +4:   Convolution group count G (>= 1) */
+    lsi4_gpu_u32 in_channels_per_group;   /* +8:   Input channels per group C_in / G (>= 1) */
+    lsi4_gpu_u32 out_channels_per_group;  /* +12:  Output channels per group C_out / G (>= 1) */
+    lsi4_gpu_u32 spatial_out_elems;       /* +16:  Flattened output spatial extent D_out * H_out * W_out (>= 1) */
     lsi4_gpu_u32 k_patch;      /* +20:  Flattened patch reduction width C_in_g * K_d * K_h * K_w (>= 1) */
     lsi4_gpu_u32 d_in;         /* +24:  Input depth D_in (1 for Conv1d and Conv2d) */
     lsi4_gpu_u32 h_in;         /* +28:  Input height H_in (1 for Conv1d) */
@@ -986,10 +986,10 @@ typedef struct Lsi4Conv3dParams {
 LSI4_GPU_STATIC_ASSERT(sizeof(Lsi4Conv3dParams) == 144, "Lsi4Conv3dParams must be 144 bytes");
 LSI4_GPU_STATIC_ASSERT(sizeof(Lsi4Conv3dParams) == LSI4_CONV3D_PARAMS_WORDS * 4, "LSI4_CONV3D_PARAMS_WORDS must match sizeof(Lsi4Conv3dParams)");
 LSI4_GPU_STATIC_ASSERT(LSI4_GPU_OFFSETOF(Lsi4Conv3dParams, batch_size) == 0, "batch_size at +0");
-LSI4_GPU_STATIC_ASSERT(LSI4_GPU_OFFSETOF(Lsi4Conv3dParams, g) == 4, "g at +4");
-LSI4_GPU_STATIC_ASSERT(LSI4_GPU_OFFSETOF(Lsi4Conv3dParams, c_in_g) == 8, "c_in_g at +8");
-LSI4_GPU_STATIC_ASSERT(LSI4_GPU_OFFSETOF(Lsi4Conv3dParams, m_g) == 12, "m_g at +12");
-LSI4_GPU_STATIC_ASSERT(LSI4_GPU_OFFSETOF(Lsi4Conv3dParams, s_out) == 16, "s_out at +16");
+LSI4_GPU_STATIC_ASSERT(LSI4_GPU_OFFSETOF(Lsi4Conv3dParams, groups) == 4, "groups at +4");
+LSI4_GPU_STATIC_ASSERT(LSI4_GPU_OFFSETOF(Lsi4Conv3dParams, in_channels_per_group) == 8, "in_channels_per_group at +8");
+LSI4_GPU_STATIC_ASSERT(LSI4_GPU_OFFSETOF(Lsi4Conv3dParams, out_channels_per_group) == 12, "out_channels_per_group at +12");
+LSI4_GPU_STATIC_ASSERT(LSI4_GPU_OFFSETOF(Lsi4Conv3dParams, spatial_out_elems) == 16, "spatial_out_elems at +16");
 LSI4_GPU_STATIC_ASSERT(LSI4_GPU_OFFSETOF(Lsi4Conv3dParams, k_patch) == 20, "k_patch at +20");
 LSI4_GPU_STATIC_ASSERT(LSI4_GPU_OFFSETOF(Lsi4Conv3dParams, d_in) == 24, "d_in at +24");
 LSI4_GPU_STATIC_ASSERT(LSI4_GPU_OFFSETOF(Lsi4Conv3dParams, h_in) == 28, "h_in at +28");
@@ -1033,18 +1033,18 @@ LSI4_GPU_STATIC_ASSERT(LSI4_GPU_OFFSETOF(Lsi4Conv3dParams, flags) == 140, "flags
  * block = (32, 8, 1) (or (256, 1, 1)), where blockIdx.z = g_idx * b + b_idx.
  */
 typedef struct Lsi4ConvTransposeParams {
-    lsi4_gpu_u32 m_g;   /* +0:  Output channels per group M_g = C_out / G (or C_out when g == 1) */
-    lsi4_gpu_u32 g;     /* +4:  Convolution group count G (>= 1; pass 1 for [B, S_out, C_out] input) */
-    lsi4_gpu_u32 s_out; /* +8:  Flattened output spatial positions S_out = D_out * H_out * W_out (>= 1) */
-    lsi4_gpu_u32 b;     /* +12: Batch dimension B (>= 1) */
+    lsi4_gpu_u32 out_channels_per_group; /* +0:  Output channels per group M_g = C_out / G (or C_out when groups == 1) */
+    lsi4_gpu_u32 groups;                 /* +4:  Convolution group count G (>= 1; pass 1 for [B, S_out, C_out] input) */
+    lsi4_gpu_u32 spatial_out_elems;      /* +8:  Flattened output spatial positions S_out = D_out * H_out * W_out (>= 1) */
+    lsi4_gpu_u32 batch_size;             /* +12: Batch dimension B (>= 1) */
 } Lsi4ConvTransposeParams;
 
 LSI4_GPU_STATIC_ASSERT(sizeof(Lsi4ConvTransposeParams) == 16, "Lsi4ConvTransposeParams must be 16 bytes");
 LSI4_GPU_STATIC_ASSERT(sizeof(Lsi4ConvTransposeParams) == LSI4_CONV_TRANSPOSE_WORDS * 4, "LSI4_CONV_TRANSPOSE_WORDS must match sizeof(Lsi4ConvTransposeParams)");
-LSI4_GPU_STATIC_ASSERT(LSI4_GPU_OFFSETOF(Lsi4ConvTransposeParams, m_g) == 0, "m_g at +0");
-LSI4_GPU_STATIC_ASSERT(LSI4_GPU_OFFSETOF(Lsi4ConvTransposeParams, g) == 4, "g at +4");
-LSI4_GPU_STATIC_ASSERT(LSI4_GPU_OFFSETOF(Lsi4ConvTransposeParams, s_out) == 8, "s_out at +8");
-LSI4_GPU_STATIC_ASSERT(LSI4_GPU_OFFSETOF(Lsi4ConvTransposeParams, b) == 12, "b at +12");
+LSI4_GPU_STATIC_ASSERT(LSI4_GPU_OFFSETOF(Lsi4ConvTransposeParams, out_channels_per_group) == 0, "out_channels_per_group at +0");
+LSI4_GPU_STATIC_ASSERT(LSI4_GPU_OFFSETOF(Lsi4ConvTransposeParams, groups) == 4, "groups at +4");
+LSI4_GPU_STATIC_ASSERT(LSI4_GPU_OFFSETOF(Lsi4ConvTransposeParams, spatial_out_elems) == 8, "spatial_out_elems at +8");
+LSI4_GPU_STATIC_ASSERT(LSI4_GPU_OFFSETOF(Lsi4ConvTransposeParams, batch_size) == 12, "batch_size at +12");
 
 #undef LSI4_GPU_ENUM_U32
 #undef LSI4_GPU_STATIC_ASSERT

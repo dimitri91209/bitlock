@@ -19,27 +19,25 @@ use crate::common::dtypes::{
 };
 use crate::common::gpu_abi_layout::{
     parse_swizzled_tile_plane_header, parse_v3_payload_directory_slice, v3_plane_slice,
-    V3PlaneEntry, ENC_BALANCED_DUAL_S4, ENC_BAOST4_CLZ_KB1, ENC_BF16_CAST,
+    V3PlaneEntry, ENC_BALANCED_DUAL_S4, ENC_BF16_CAST, ENC_BIT_ALIGNED_OCTAVE_2OF4_CLZ,
     ENC_COMPACT_DELTA_INT8, ENC_DIRECT_NVFP4, ENC_E2M1_PAIR_SPLIT, ENC_F16_CAST, ENC_F32_CAST,
     ENC_FINE_SLICE_2OF4, ENC_FP8_CAST, ENC_FP8_POS_COMPACT_5B, ENC_FP8_POS_COMPACT_6B,
-    ENC_H64_SLICE1_INT4, ENC_INT8_SCALED, ENC_MIXED_S4_U4,
+    ENC_H64_SLICE1_INT4, ENC_INT8_SCALED, ENC_LEGACY_CASCADE_V2_COMPAT, ENC_MIXED_S4_U4,
     ENC_MULTI_SLICE_INT4, ENC_NF4_LUT_Q16, ENC_PASSTHROUGH, ENC_SPARSE_2OF4, ENC_SPLIT3_BF16,
-    ENC_SWIZZLED_INT8, ENC_TCAS_V2_COMPAT, ENC_UNSIGNED_MID_RISER, PLANE_FLAG_CSR_PATCH,
-    PLANE_FLAG_NATIVE_REMAINDER, PLANE_FLAG_SIDEBAND, PLANE_FLAG_SWIZZLED_EV_OD,
+    ENC_SWIZZLED_INT8, ENC_UNSIGNED_MID_RISER, PLANE_FLAG_CSR_PATCH,
+    PLANE_FLAG_NATIVE_REMAINDER, PLANE_FLAG_SIDEBAND, PLANE_FLAG_SWIZZLED_EVEN_ODD,
+    TILE_SUBFMT_ASYM_AFFINE_INT4, TILE_SUBFMT_BF16_8OCT_11BIT,
+    TILE_SUBFMT_BF16_SHIFTED_2BIT_OCTAVE_SPLIT, TILE_SUBFMT_BF16_SIGN_MANT8_SHIFT4,
     TILE_SUBFMT_BF16_SPLIT15_6P6, TILE_SUBFMT_BF16_SPLIT8_6P5, TILE_SUBFMT_BF16_TAPERED10,
-    TILE_SUBFMT_BF16_TAPERED9, TILE_SUBFMT_BF16_SH2_SPLIT,
-    TILE_SUBFMT_BF16_D2P_PM4,
-    TILE_SUBFMT_PRELIM1_BF16_11B,
-    TILE_SUBFMT_PRELIM1_FP16_14B, TILE_SUBFMT_PRELIM1_FP32_27B,
-    TILE_SUBFMT_PRELIM1_FP8_7B, TILE_SUBFMT_T1_SWMMAC_IU4_2OF4, TILE_SUBFMT_T2_ASYM_AFFINE_IU4,
-    TILE_SUBFMT_T2_NVFP4_WMMA_IU8, TILE_SUBFMT_T2_SWMMAC_EVOD_DENSE, TILE_SUBFMT_T2_WMMA_IU4_DENSE,
-    TILE_SUBFMT_T3_SPARSE_FINE_IU4, TILE_SUBFMT_T4_DUAL_S4U4_SWMMAC,
-    TILE_SUBFMT_T4_SWMMAC_IU8_2OF4, TILE_SUBFMT_T4_WMMA_IU8_DENSE,
-    TILE_SUBFMT_T5_DIRECT_8OCT_IU8_IU4_SP4, TILE_SUBFMT_T5_DUAL_16B_IU8,
-    TILE_SUBFMT_T5_DYADIC_EXPDELTA_IU8, TILE_SUBFMT_T5_HYBRID_12B_IU8_DN4,
-    TILE_SUBFMT_T5_HYBRID_12B_IU8_SP4, TILE_SUBFMT_T5_HYBRID_16B_IU8_SP8,
-    TILE_SUBFMT_T5_MEMSAVER_SM8_SH4, TILE_SUBFMT_T6_SPLIT3_24B_IU8,
-    TILE_SUBFMT_T6_SPLIT4_28B_IU8_IU4, TILE_SUBFMT_T6_SPLIT4_32B_IU8,
+    TILE_SUBFMT_BF16_TAPERED9, TILE_SUBFMT_BF16_TWO_PLANE_4BIT, TILE_SUBFMT_DENSE_INT4_WMMA,
+    TILE_SUBFMT_DENSE_INT8, TILE_SUBFMT_DIRECT_8OCT_INT8_INT4_SPARSE4, TILE_SUBFMT_DUAL_16B_INT8,
+    TILE_SUBFMT_DUAL_S4U4_INT8, TILE_SUBFMT_DYADIC_EXPDELTA_INT8, TILE_SUBFMT_FP16_8OCT_14BIT,
+    TILE_SUBFMT_FP32_8OCT_27BIT, TILE_SUBFMT_FP8_8OCT_7BIT, TILE_SUBFMT_HYBRID_12B_INT8_DENSE4,
+    TILE_SUBFMT_HYBRID_12B_INT8_SPARSE4, TILE_SUBFMT_HYBRID_16B_INT8_SPARSE8,
+    TILE_SUBFMT_NVFP4_E2M1_INT8, TILE_SUBFMT_SPARSE_FINE_INT4, TILE_SUBFMT_SPARSE_INT4_2OF4,
+    TILE_SUBFMT_SPARSE_INT8_2OF4, TILE_SUBFMT_SPLIT3_24B_INT8,
+    TILE_SUBFMT_SPLIT4_28B_INT8_INT4, TILE_SUBFMT_SPLIT4_32B_INT8,
+    TILE_SUBFMT_SWMMAC_INT4_EVEN_ODD_DENSE,
 };
 use crate::common::hardware_specs::arch_has_native_fp4_tensor_cores;
 use bytemuck::{Pod, Zeroable};
@@ -278,41 +276,41 @@ impl DisabledDtypesMask {
     #[inline]
     pub const fn allows_swizzled_subfmt(self, subfmt: u8, elem_dtype: u8) -> bool {
         match subfmt {
-            TILE_SUBFMT_T1_SWMMAC_IU4_2OF4 => {
+            TILE_SUBFMT_SPARSE_INT4_2OF4 => {
                 if elem_dtype == LSI4_DTYPE_NVFP4 {
                     self.allows_fp4() && self.allows_sparse_int4()
                 } else {
                     self.allows_sparse_int4()
                 }
             }
-            TILE_SUBFMT_T2_WMMA_IU4_DENSE
-            | TILE_SUBFMT_T2_SWMMAC_EVOD_DENSE
-            | TILE_SUBFMT_T4_DUAL_S4U4_SWMMAC
-            | TILE_SUBFMT_T2_ASYM_AFFINE_IU4 => self.allows_dense_int4(),
-            TILE_SUBFMT_T3_SPARSE_FINE_IU4 => self.allows_dense_int4() && self.allows_sparse_int4(),
-            TILE_SUBFMT_T4_SWMMAC_IU8_2OF4
-            | TILE_SUBFMT_T4_WMMA_IU8_DENSE
-            | TILE_SUBFMT_T5_HYBRID_16B_IU8_SP8
-            | TILE_SUBFMT_T5_DUAL_16B_IU8
-            | TILE_SUBFMT_T6_SPLIT3_24B_IU8
-            | TILE_SUBFMT_T5_DYADIC_EXPDELTA_IU8
-            | TILE_SUBFMT_T6_SPLIT4_32B_IU8
-            | TILE_SUBFMT_T5_MEMSAVER_SM8_SH4
-            | TILE_SUBFMT_PRELIM1_BF16_11B
+            TILE_SUBFMT_DENSE_INT4_WMMA
+            | TILE_SUBFMT_SWMMAC_INT4_EVEN_ODD_DENSE
+            | TILE_SUBFMT_DUAL_S4U4_INT8
+            | TILE_SUBFMT_ASYM_AFFINE_INT4 => self.allows_dense_int4(),
+            TILE_SUBFMT_SPARSE_FINE_INT4 => self.allows_dense_int4() && self.allows_sparse_int4(),
+            TILE_SUBFMT_SPARSE_INT8_2OF4
+            | TILE_SUBFMT_DENSE_INT8
+            | TILE_SUBFMT_HYBRID_16B_INT8_SPARSE8
+            | TILE_SUBFMT_DUAL_16B_INT8
+            | TILE_SUBFMT_SPLIT3_24B_INT8
+            | TILE_SUBFMT_DYADIC_EXPDELTA_INT8
+            | TILE_SUBFMT_SPLIT4_32B_INT8
+            | TILE_SUBFMT_BF16_SIGN_MANT8_SHIFT4
+            | TILE_SUBFMT_BF16_8OCT_11BIT
             | TILE_SUBFMT_BF16_SPLIT15_6P6
             | TILE_SUBFMT_BF16_SPLIT8_6P5
             | TILE_SUBFMT_BF16_TAPERED10
             | TILE_SUBFMT_BF16_TAPERED9
-            | TILE_SUBFMT_BF16_SH2_SPLIT
-            | TILE_SUBFMT_BF16_D2P_PM4
-            | TILE_SUBFMT_PRELIM1_FP32_27B => self.allows_int8(),
-            TILE_SUBFMT_T2_NVFP4_WMMA_IU8 => self.allows_fp4(),
-            TILE_SUBFMT_T5_HYBRID_12B_IU8_SP4 => self.allows_int8() && self.allows_sparse_int4(),
-            TILE_SUBFMT_T5_HYBRID_12B_IU8_DN4
-            | TILE_SUBFMT_T6_SPLIT4_28B_IU8_IU4
-            | TILE_SUBFMT_PRELIM1_FP16_14B
-            | TILE_SUBFMT_PRELIM1_FP8_7B => self.allows_int8() && self.allows_dense_int4(),
-            TILE_SUBFMT_T5_DIRECT_8OCT_IU8_IU4_SP4 => {
+            | TILE_SUBFMT_BF16_SHIFTED_2BIT_OCTAVE_SPLIT
+            | TILE_SUBFMT_BF16_TWO_PLANE_4BIT
+            | TILE_SUBFMT_FP32_8OCT_27BIT => self.allows_int8(),
+            TILE_SUBFMT_NVFP4_E2M1_INT8 => self.allows_fp4(),
+            TILE_SUBFMT_HYBRID_12B_INT8_SPARSE4 => self.allows_int8() && self.allows_sparse_int4(),
+            TILE_SUBFMT_HYBRID_12B_INT8_DENSE4
+            | TILE_SUBFMT_SPLIT4_28B_INT8_INT4
+            | TILE_SUBFMT_FP16_8OCT_14BIT
+            | TILE_SUBFMT_FP8_8OCT_7BIT => self.allows_int8() && self.allows_dense_int4(),
+            TILE_SUBFMT_DIRECT_8OCT_INT8_INT4_SPARSE4 => {
                 self.allows_int8() && self.allows_dense_int4() && self.allows_sparse_int4()
             }
             _ => true,
@@ -349,10 +347,10 @@ impl DisabledDtypesMask {
         if (entry.plane_flags & PLANE_FLAG_NATIVE_REMAINDER) != 0 {
             return entry.elem_dtype == native_dtype;
         }
-        if matches!(entry.encoding, ENC_BAOST4_CLZ_KB1 | ENC_SPLIT3_BF16) {
+        if matches!(entry.encoding, ENC_BIT_ALIGNED_OCTAVE_2OF4_CLZ | ENC_SPLIT3_BF16) {
             return self.allows_raw_dtype_code(native_dtype);
         }
-        if (entry.plane_flags & PLANE_FLAG_SWIZZLED_EV_OD) != 0
+        if (entry.plane_flags & PLANE_FLAG_SWIZZLED_EVEN_ODD) != 0
             && matches!(entry.elem_dtype, LSI4_DTYPE_I8 | LSI4_DTYPE_U8)
         {
             return self.allows_int8();
@@ -407,9 +405,9 @@ impl DisabledDtypesMask {
             if e.encoding == ENC_PASSTHROUGH || disabled_mask == 0 {
                 continue;
             }
-            if e.encoding == ENC_TCAS_V2_COMPAT {
+            if e.encoding == ENC_LEGACY_CASCADE_V2_COMPAT {
                 return Err(format!(
-                    "disabled dtype violation: ENC_TCAS_V2_COMPAT emitted under mask 0x{:x}",
+                    "disabled dtype violation: ENC_LEGACY_CASCADE_V2_COMPAT emitted under mask 0x{:x}",
                     disabled_mask
                 ));
             }
@@ -417,9 +415,9 @@ impl DisabledDtypesMask {
                 if e.elem_dtype == native_dtype {
                     continue;
                 }
-            } else if (e.plane_flags & PLANE_FLAG_SWIZZLED_EV_OD) != 0 {
-                let pslice = v3_plane_slice(payload, e)?;
-                let shdr = parse_swizzled_tile_plane_header(pslice)?;
+            } else if (e.plane_flags & PLANE_FLAG_SWIZZLED_EVEN_ODD) != 0 {
+                let plane_slice = v3_plane_slice(payload, e)?;
+                let shdr = parse_swizzled_tile_plane_header(plane_slice)?;
                 if !self.allows_swizzled_subfmt(shdr.subfmt, e.elem_dtype) {
                     return Err(format!(
                         "disabled dtype violation: swizzled tile subfmt={} elem_dtype={} emitted under mask 0x{:x}",

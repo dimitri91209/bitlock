@@ -103,7 +103,7 @@ def main() -> None:
         `_run_moe_and_bitlock_equivalence_checks`.
     """
     assert "lsi4" in QUANTIZATION_METHODS
-    cfg = Lsi4VllmConfig.from_config({"disabled_dtypes": ["fp4"], "accuracy_mode": "bh7"})
+    cfg = Lsi4VllmConfig.from_config({"disabled_dtypes": ["fp4"], "accuracy_mode": "output_referred"})
     assert cfg.get_name() == "lsi4"
     assert torch.bfloat16 in cfg.get_supported_act_dtypes()
 
@@ -147,7 +147,7 @@ def main() -> None:
                 "--format",
                 "safetensors",
                 "--accuracy-mode",
-                "bh7",
+                "output_referred",
             ],
             capture_output=True,
             text=True,
@@ -163,7 +163,7 @@ def main() -> None:
             lm_desc_t = f.get_tensor("lm_head.lsi4_desc")
             lm_planes_t = f.get_tensor("lm_head.lsi4_planes")
 
-        quant_cfg = Lsi4VllmConfig(accuracy_mode="bh7")
+        quant_cfg = Lsi4VllmConfig(accuracy_mode="output_referred")
         layer = torch.nn.Module()
         method_default = quant_cfg.get_quant_method(layer, "model.layers.0.proj")
         method_default.create_weights(

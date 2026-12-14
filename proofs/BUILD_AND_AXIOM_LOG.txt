@@ -3,13 +3,15 @@ Toolchain: leanprover/lean4:v4.35.0 (Init-only, zero external dependencies)
 Commands: lake build && lake env leanchecker --fresh LosslessSparseInt4 && lake env lean LosslessSparseInt4/AxiomAudit.lean
 Result: PASS (633 audited exported theorems = 137 Primary + 496 Supporting, 0 sorryAx, 0 custom axioms)
 
-'LosslessSparseInt4.baost4_canonical_formats_wellFormed' depends on axioms: [propext, Quot.sound]
+'LosslessSparseInt4.octave2of4Clz_canonical_formats_wellFormed' depends on axioms: [propext, Quot.sound]
 'LosslessSparseInt4.packFloatBits_extract_bijection' depends on axioms: [propext, Classical.choice, Quot.sound]
-'LosslessSparseInt4.baost4_three_way_partition' depends on axioms: [propext, Classical.choice, Quot.sound]
+'LosslessSparseInt4.octave2of4Clz_three_way_partition' depends on axioms: [propext, Classical.choice, Quot.sound]
 'LosslessSparseInt4.clz32_eq_msb_scan' depends on axioms: [propext, Quot.sound]
 'LosslessSparseInt4.octave_bands_pairwise_disjoint' depends on axioms: [propext, Quot.sound]
 'LosslessSparseInt4.clz_octave_recovery_bijection' depends on axioms: [propext, Classical.choice, Quot.sound]
-'LosslessSparseInt4.baost4_universal_full_domain_roundtrip' depends on axioms: [propext, Classical.choice, Quot.sound]
+'LosslessSparseInt4.octave2of4Clz_universal_full_domain_roundtrip' depends on axioms: [propext,
+ Classical.choice,
+ Quot.sound]
 'LosslessSparseInt4.nibble_slice_soundness_and_zero_alignment' depends on axioms: [propext, Quot.sound]
 'LosslessSparseInt4.octave_block16_strict_termination' depends on axioms: [propext, Classical.choice, Quot.sound]
 'LosslessSparseInt4.nvfp4_dual_int4_bijection' depends on axioms: [propext, Classical.choice, Quot.sound]
@@ -27,17 +29,21 @@ Result: PASS (633 audited exported theorems = 137 Primary + 496 Supporting, 0 so
  Classical.choice,
  Quot.sound]
 'LosslessSparseInt4.f32_all_2pow32_bitpatterns_roundtrip' depends on axioms: [propext, Classical.choice, Quot.sound]
-'LosslessSparseInt4.baost4_f64_full_domain_roundtrip' depends on axioms: [propext, Classical.choice, Quot.sound]
+'LosslessSparseInt4.octave2of4Clz_f64_full_domain_roundtrip' depends on axioms: [propext, Classical.choice, Quot.sound]
 'LosslessSparseInt4.lut_00ED9C84_bijection' depends on axioms: [propext, Quot.sound]
 'LosslessSparseInt4.quad_3mode_2of4_decomposition_exact' depends on axioms: [propext, Classical.choice, Quot.sound]
 'LosslessSparseInt4.cdna_int8_carry_rippled_coalescing_exact' depends on axioms: [propext, Classical.choice, Quot.sound]
 'LosslessSparseInt4.rdna4_swmmac_eq_cdna_smfmac_quad_dot' depends on axioms: [propext, Classical.choice, Quot.sound]
 'LosslessSparseInt4.fin_pigeonhole' depends on axioms: [propext, Quot.sound]
 'LosslessSparseInt4.universal_fixed_length_compression_impossible' depends on axioms: [propext, Quot.sound]
-'LosslessSparseInt4.baost4_bit_budget_and_lossless_reduction' depends on axioms: [propext, Classical.choice, Quot.sound]
+'LosslessSparseInt4.octave2of4Clz_bit_budget_and_lossless_reduction' depends on axioms: [propext,
+ Classical.choice,
+ Quot.sound]
 'LosslessSparseInt4.sparse_tops_amortization_law' depends on axioms: [propext, Classical.choice, Quot.sound]
-'LosslessSparseInt4.tpos4_centered_pass1_disjoint_bijection' depends on axioms: [propext, Classical.choice, Quot.sound]
-'LosslessSparseInt4.tpos4_dual_int4_vram_split_bijection' depends on axioms: [propext, Classical.choice, Quot.sound]
+'LosslessSparseInt4.dualInt4_centered_pass1_disjoint_bijection' depends on axioms: [propext,
+ Classical.choice,
+ Quot.sound]
+'LosslessSparseInt4.dualInt4_vram_split_bijection' depends on axioms: [propext, Classical.choice, Quot.sound]
 'LosslessSparseInt4.nvfp4_inreg_lut_bijection' depends on axioms: [propext]
 'LosslessSparseInt4.vecDot_eq_of_pointwise' does not depend on any axioms
 'LosslessSparseInt4.signed_zero_dot_outcome_invariance' does not depend on any axioms
@@ -53,7 +59,7 @@ Result: PASS (633 audited exported theorems = 137 Primary + 496 Supporting, 0 so
  Classical.choice,
  Quot.sound]
 'LosslessSparseInt4.nvfp4_qb_active_iff_top2_mag' depends on axioms: [propext]
-'LosslessSparseInt4.tops_cascade_tier_hierarchy_and_exact_peeling' depends on axioms: [propext, Quot.sound]
+'LosslessSparseInt4.quant_tier_hierarchy_and_exact_peeling' depends on axioms: [propext, Quot.sound]
 'LosslessSparseInt4.WalshHadamard64_Isometry' depends on axioms: [propext, Quot.sound]
 'LosslessSparseInt4.WalshHadamard64_Involution' depends on axioms: [propext, Quot.sound]
 'LosslessSparseInt4.h64_int32_pipeline_nonOverflow_18oct' depends on axioms: [propext, Classical.choice, Quot.sound]
@@ -101,10 +107,12 @@ Result: PASS (633 audited exported theorems = 137 Primary + 496 Supporting, 0 so
 'LosslessSparseInt4.zero_loss_tolerance_invariant_zero_divergence' depends on axioms: [propext,
  Classical.choice,
  Quot.sound]
-'LosslessSparseInt4.subfmt20_eight_octave_mixed_radix_and_fine_zero_exact' depends on axioms: [propext,
+'LosslessSparseInt4.direct8Oct_eight_octave_mixed_radix_and_fine_zero_exact' depends on axioms: [propext,
  Classical.choice,
  Quot.sound]
-'LosslessSparseInt4.subfmt21_byte_sm_nib_sh_bijection_exact' depends on axioms: [propext, Classical.choice, Quot.sound]
+'LosslessSparseInt4.bf16_sign_mant8_byte_sm_nib_sh_bijection_exact' depends on axioms: [propext,
+ Classical.choice,
+ Quot.sound]
 'LosslessSparseInt4.sticky_i64_dtype_matched_rne_exact' depends on axioms: [propext, Classical.choice, Quot.sound]
 'LosslessSparseInt4.sticky_lsb_superacc_rne_exact' depends on axioms: [propext, Classical.choice, Quot.sound]
 'LosslessSparseInt4.vnni_unsigned_bias_hoist_12_8_128_exact' depends on axioms: [propext, Classical.choice, Quot.sound]
@@ -129,7 +137,7 @@ Result: PASS (633 audited exported theorems = 137 Primary + 496 Supporting, 0 so
 'LosslessSparseInt4.Rdna4SubformatsAndFunnel.funnel_int8_clz_variable_residual_and_u8_block_tail_exact' depends on axioms: [propext,
  Classical.choice,
  Quot.sound]
-'LosslessSparseInt4.Rdna4SubformatsAndFunnel.funnel_multidtype_plane_a_and_fp64_lpb7_exact' depends on axioms: [propext,
+'LosslessSparseInt4.Rdna4SubformatsAndFunnel.funnel_multidtype_plane_a_and_fp64_plane_b_exact' depends on axioms: [propext,
  Classical.choice,
  Quot.sound]
 'LosslessSparseInt4.Rdna4VdotAndFloatTrees.bf16_act_prequant_weight_product_fits_fp32_exact' depends on axioms: [propext,
@@ -147,7 +155,7 @@ Result: PASS (633 audited exported theorems = 137 Primary + 496 Supporting, 0 so
 'LosslessSparseInt4.Rdna4VdotAndFloatTrees.rdna4_halfwave_8col_vdot_eq_masked_wmma_col0' depends on axioms: [propext,
  Classical.choice,
  Quot.sound]
-'LosslessSparseInt4.Rdna4VdotAndFloatTrees.rdna4_cyclic_staggeru_prewmma_csr_and_moe_fp32_combine_exact' depends on axioms: [propext,
+'LosslessSparseInt4.Rdna4VdotAndFloatTrees.rdna4_cyclic_staggered_unit_prewmma_csr_and_moe_fp32_combine_exact' depends on axioms: [propext,
  Classical.choice,
  Quot.sound]
 'LosslessSparseInt4.Rdna4VdotAndFloatTrees.rdna4_sticky_acc_i32_no_overflow_and_single_final_rne_exact' depends on axioms: [propext,
@@ -201,10 +209,10 @@ Result: PASS (633 audited exported theorems = 137 Primary + 496 Supporting, 0 so
 'LosslessSparseInt4.VulkanPortableRuntime.vulkan_gddr6_multislice_vs_packed_float_roofline_law' depends on axioms: [propext,
  Classical.choice,
  Quot.sound]
-'LosslessSparseInt4.VulkanPortableRuntime.vulkan_perm_k_subfmt2_unscaled_gidx_bounded_span_and_scale_exact' depends on axioms: [propext,
+'LosslessSparseInt4.VulkanPortableRuntime.vulkan_perm_k_dense_int4_unscaled_gidx_bounded_span_and_scale_exact' depends on axioms: [propext,
  Classical.choice,
  Quot.sound]
-'LosslessSparseInt4.VulkanPortableRuntime.vulkan_spec_const_dynamic_sizing_and_sub31_soa_exact' depends on axioms: [propext,
+'LosslessSparseInt4.VulkanPortableRuntime.vulkan_spec_const_dynamic_sizing_and_soa_exact' depends on axioms: [propext,
  Classical.choice,
  Quot.sound]
 'LosslessSparseInt4.dyadic_lift_centered_mantissa_peel_exact' depends on axioms: [propext, Quot.sound]
@@ -232,16 +240,16 @@ Result: PASS (633 audited exported theorems = 137 Primary + 496 Supporting, 0 so
  Classical.choice,
  Quot.sound]
 'LosslessSparseInt4.fp16_span34_sticky_i64_presum_exact' depends on axioms: [propext, Quot.sound]
-'LosslessSparseInt4.UniversalBf16DisjointTwoPlaneFormat.d2p_bf16_full_65536_bijection_and_all_etop_dyadic_exact' depends on axioms: [propext,
+'LosslessSparseInt4.UniversalBf16DisjointTwoPlaneFormat.bf16_two_plane_full_65536_bijection_and_all_etop_dyadic_exact' depends on axioms: [propext,
  Classical.choice,
  Quot.sound]
-'LosslessSparseInt4.UniversalBf16DisjointTwoPlaneFormat.d2p_bf16_unified_draft_sint8_and_bit_level_holder_funnel_exact' depends on axioms: [propext,
+'LosslessSparseInt4.UniversalBf16DisjointTwoPlaneFormat.bf16_two_plane_unified_draft_sint8_and_bit_level_holder_funnel_exact' depends on axioms: [propext,
  Classical.choice,
  Quot.sound]
-'LosslessSparseInt4.UniversalBf16DisjointTwoPlaneFormat.d2p_bf16_all_tensor_roles_and_unaligned_tiling_bijection_exact' depends on axioms: [propext,
+'LosslessSparseInt4.UniversalBf16DisjointTwoPlaneFormat.bf16_two_plane_all_tensor_roles_and_unaligned_tiling_bijection_exact' depends on axioms: [propext,
  Classical.choice,
  Quot.sound]
-'LosslessSparseInt4.UniversalBf16DisjointTwoPlaneFormat.d2p_bf16_strict_over_24pct_disk_reduction_and_passthrough_exact' depends on axioms: [propext,
+'LosslessSparseInt4.UniversalBf16DisjointTwoPlaneFormat.bf16_two_plane_strict_over_24pct_disk_reduction_and_passthrough_exact' depends on axioms: [propext,
  Classical.choice,
  Quot.sound]
 'LosslessSparseInt4.UniversalBf16DisjointTwoPlaneFormat.audit_closures_non_tautological_2of4_and_nonfinite_or_lattice_exact' depends on axioms: [propext,
@@ -250,7 +258,7 @@ Result: PASS (633 audited exported theorems = 137 Primary + 496 Supporting, 0 so
 'LosslessSparseInt4.UniversalBf16DisjointTwoPlaneFormat.sticky_i64_bounded_span_order_independence_and_carry_drift_exact' depends on axioms: [propext,
  Classical.choice,
  Quot.sound]
-'LosslessSparseInt4.UniversalVulkanRuntimeComplexity.standalone_u_d2p_bf16_format_bijection_and_disk_shrink_exact' depends on axioms: [propext,
+'LosslessSparseInt4.UniversalVulkanRuntimeComplexity.standalone_bf16_two_plane_format_bijection_and_disk_shrink_exact' depends on axioms: [propext,
  Classical.choice,
  Quot.sound]
 'LosslessSparseInt4.UniversalVulkanRuntimeComplexity.standalone_all_16_tensor_types_and_checkpoint_inverse_exact' depends on axioms: [propext,
@@ -303,8 +311,8 @@ Result: PASS (633 audited exported theorems = 137 Primary + 496 Supporting, 0 so
 'LosslessSparseInt4.vPermB32_unpack_selectors_toNat' depends on axioms: [propext, Classical.choice, Quot.sound]
 'LosslessSparseInt4.list_all_range_lt_16' depends on axioms: [propext, Quot.sound]
 'LosslessSparseInt4.int_le_of_natAbs_le' depends on axioms: [propext, Classical.choice, Quot.sound]
-'LosslessSparseInt4.baost4ExecCheckDelta_true' depends on axioms: [propext, Classical.choice, Quot.sound]
-'LosslessSparseInt4.baost4ExecCheckAllOctaves_true' depends on axioms: [propext, Classical.choice, Quot.sound]
+'LosslessSparseInt4.octave2of4ClzExecCheckDelta_true' depends on axioms: [propext, Classical.choice, Quot.sound]
+'LosslessSparseInt4.octave2of4ClzExecCheckAllOctaves_true' depends on axioms: [propext, Classical.choice, Quot.sound]
 'LosslessSparseInt4.fmtF64_wellFormed64' depends on axioms: [propext]
 'LosslessSparseInt4.clz64_octave_recovery_bijection' depends on axioms: [propext, Classical.choice, Quot.sound]
 'LosslessSparseInt4.bytePlaceSum_shift' depends on axioms: [propext, Quot.sound]
@@ -316,7 +324,7 @@ Result: PASS (633 audited exported theorems = 137 Primary + 496 Supporting, 0 so
 'LosslessSparseInt4.two_pow_strict_mono' depends on axioms: [propext, Quot.sound]
 'LosslessSparseInt4.shorterCodewordCount_eq' depends on axioms: [propext, Quot.sound]
 'LosslessSparseInt4.quadModePayloadBits_closed_form' depends on axioms: [propext]
-'LosslessSparseInt4.baost4SinglePassBits_eq' depends on axioms: [propext, Quot.sound]
+'LosslessSparseInt4.octave2of4ClzSinglePassBits_eq' depends on axioms: [propext, Quot.sound]
 'LosslessSparseInt4.int_sq_nonneg' depends on axioms: [propext, Quot.sound]
 'LosslessSparseInt4.vecDot_cauchy_schwarz_int' depends on axioms: [propext, Classical.choice, Quot.sound]
 'LosslessSparseInt4.pow2_succ_add' depends on axioms: [propext, Quot.sound]
@@ -348,10 +356,12 @@ Result: PASS (633 audited exported theorems = 137 Primary + 496 Supporting, 0 so
 'LosslessSparseInt4.rneGridIndex_multiple_step' depends on axioms: [propext, Classical.choice, Quot.sound]
 'LosslessSparseInt4.int_ediv_emod_of_eq' depends on axioms: [propext, Quot.sound]
 'LosslessSparseInt4.nat_or_one_eq' depends on axioms: [propext, Quot.sound]
-'LosslessSparseInt4.subfmt20_mixed_radix_bijection' depends on axioms: [propext, Classical.choice, Quot.sound]
-'LosslessSparseInt4.subfmt20_octave_clz_roundtrip_and_scale' depends on axioms: [propext, Classical.choice, Quot.sound]
-'LosslessSparseInt4.subfmt20PackSparseQuadLo4_spec' depends on axioms: [propext, Classical.choice, Quot.sound]
-'LosslessSparseInt4.subfmt21_sm_byte_bijection' depends on axioms: [propext, Classical.choice, Quot.sound]
+'LosslessSparseInt4.direct8Oct_mixed_radix_bijection' depends on axioms: [propext, Classical.choice, Quot.sound]
+'LosslessSparseInt4.direct8Oct_octave_clz_roundtrip_and_scale' depends on axioms: [propext,
+ Classical.choice,
+ Quot.sound]
+'LosslessSparseInt4.direct8OctPackSparseQuadLo4_spec' depends on axioms: [propext, Classical.choice, Quot.sound]
+'LosslessSparseInt4.bf16_sign_mant8_sm_byte_bijection' depends on axioms: [propext, Classical.choice, Quot.sound]
 'LosslessSparseInt4.stickyShr_eq_div_two_pow_succ' depends on axioms: [propext, Classical.choice, Quot.sound]
 'LosslessSparseInt4.stickyShrNat_eq_stickyShr' depends on axioms: [propext, Classical.choice, Quot.sound]
 'LosslessSparseInt4.stickyShr_comp' depends on axioms: [propext, Classical.choice, Quot.sound]
@@ -413,7 +423,7 @@ Result: PASS (633 audited exported theorems = 137 Primary + 496 Supporting, 0 so
 'LosslessSparseInt4.Rdna4PackedFloatUnpack.clz32_subnormal_prescale_exact' depends on axioms: [propext,
  Classical.choice,
  Quot.sound]
-'LosslessSparseInt4.Rdna4PackedFloatUnpack.subfmt21PackSm_and_128_shl8' depends on axioms: [propext, Quot.sound]
+'LosslessSparseInt4.Rdna4PackedFloatUnpack.bf16SignMant8PackSm_and_128_shl8' depends on axioms: [propext, Quot.sound]
 'LosslessSparseInt4.Rdna4PackedFloatUnpack.rneGridIndex_neg' depends on axioms: [propext, Classical.choice, Quot.sound]
 'LosslessSparseInt4.Rdna4SubformatsAndFunnel.clz32_of_two_pow_range' depends on axioms: [propext, Quot.sound]
 'LosslessSparseInt4.Rdna4SubformatsAndFunnel.packTwoFields_bijection' depends on axioms: [propext,
@@ -594,10 +604,10 @@ Result: PASS (633 audited exported theorems = 137 Primary + 496 Supporting, 0 so
  Classical.choice,
  Quot.sound]
 'LosslessSparseInt4.Rdna4VdotAndFloatTrees.mt128_wave_uniformity' depends on axioms: [propext, Quot.sound]
-'LosslessSparseInt4.Rdna4VdotAndFloatTrees.subfmt21_low_etop_zero_outliers' depends on axioms: [propext,
+'LosslessSparseInt4.Rdna4VdotAndFloatTrees.bf16_sign_mant8_low_etop_zero_outliers' depends on axioms: [propext,
  Classical.choice,
  Quot.sound]
-'LosslessSparseInt4.Rdna4VdotAndFloatTrees.subfmt21_nat_csr_outlier_implies_eTop_ge_15' depends on axioms: [propext,
+'LosslessSparseInt4.Rdna4VdotAndFloatTrees.bf16_sign_mant8_nat_csr_outlier_implies_eTop_ge_15' depends on axioms: [propext,
  Classical.choice,
  Quot.sound]
 'LosslessSparseInt4.Rdna4VdotAndFloatTrees.wtTile_coord_bounds' depends on axioms: [propext,
@@ -606,16 +616,16 @@ Result: PASS (633 audited exported theorems = 137 Primary + 496 Supporting, 0 so
 'LosslessSparseInt4.Rdna4VdotAndFloatTrees.wtTile_coord_bijection' depends on axioms: [propext,
  Classical.choice,
  Quot.sound]
-'LosslessSparseInt4.Rdna4VdotAndFloatTrees.patchWtS8Pair_spec' depends on axioms: [propext,
+'LosslessSparseInt4.Rdna4VdotAndFloatTrees.patchWeightSignedInt8Pair_spec' depends on axioms: [propext,
  Classical.choice,
  Quot.sound]
-'LosslessSparseInt4.Rdna4VdotAndFloatTrees.wtS8FromMatrix_spec' depends on axioms: [propext,
+'LosslessSparseInt4.Rdna4VdotAndFloatTrees.weightSignedInt8FromMatrix_spec' depends on axioms: [propext,
  Classical.choice,
  Quot.sound]
-'LosslessSparseInt4.Rdna4VdotAndFloatTrees.patchWtS8Tile_exact' depends on axioms: [propext,
+'LosslessSparseInt4.Rdna4VdotAndFloatTrees.patchWeightSignedInt8Tile_exact' depends on axioms: [propext,
  Classical.choice,
  Quot.sound]
-'LosslessSparseInt4.Rdna4VdotAndFloatTrees.patchWtS8TileList_exact' depends on axioms: [propext,
+'LosslessSparseInt4.Rdna4VdotAndFloatTrees.patchWeightSignedInt8TileList_exact' depends on axioms: [propext,
  Classical.choice,
  Quot.sound]
 'LosslessSparseInt4.Rdna4VdotAndFloatTrees.gpuCombineFp32SlotLoopGo_eq_foldl' depends on axioms: [propext, Quot.sound]
@@ -843,18 +853,18 @@ Result: PASS (633 audited exported theorems = 137 Primary + 496 Supporting, 0 so
  Classical.choice,
  Quot.sound]
 'LosslessSparseInt4.small_prod_61octave_exact_preaccum_no_overflow' depends on axioms: [propext, Quot.sound]
-'LosslessSparseInt4.UniversalBf16DisjointTwoPlaneFormat.d2p_subword_mant7_pack_unpack_exact' depends on axioms: [propext,
+'LosslessSparseInt4.UniversalBf16DisjointTwoPlaneFormat.bf16_two_plane_subword_mant7_pack_unpack_exact' depends on axioms: [propext,
  Quot.sound]
-'LosslessSparseInt4.UniversalBf16DisjointTwoPlaneFormat.d2p_two_limb_split_exact' depends on axioms: [propext,
+'LosslessSparseInt4.UniversalBf16DisjointTwoPlaneFormat.bf16_two_plane_two_limb_split_exact' depends on axioms: [propext,
  Classical.choice,
  Quot.sound]
-'LosslessSparseInt4.UniversalBf16DisjointTwoPlaneFormat.d2p_draft_mag_or_eq_add' depends on axioms: [propext,
+'LosslessSparseInt4.UniversalBf16DisjointTwoPlaneFormat.bf16_two_plane_draft_mag_or_eq_add' depends on axioms: [propext,
  Classical.choice,
  Quot.sound]
-'LosslessSparseInt4.UniversalBf16DisjointTwoPlaneFormat.d2p_draft_bounds_and_residual_exact' depends on axioms: [propext,
+'LosslessSparseInt4.UniversalBf16DisjointTwoPlaneFormat.bf16_two_plane_draft_bounds_and_residual_exact' depends on axioms: [propext,
  Classical.choice,
  Quot.sound]
-'LosslessSparseInt4.UniversalBf16DisjointTwoPlaneFormat.d2p_holder_row_dot_error_bound' depends on axioms: [propext,
+'LosslessSparseInt4.UniversalBf16DisjointTwoPlaneFormat.bf16_two_plane_holder_row_dot_error_bound' depends on axioms: [propext,
  Classical.choice,
  Quot.sound]
 'LosslessSparseInt4.UniversalBf16DisjointTwoPlaneFormat.vecDot_zero_padded_eq' depends on axioms: [propext, Quot.sound]
@@ -975,15 +985,15 @@ Result: PASS (633 audited exported theorems = 137 Primary + 496 Supporting, 0 so
 'LosslessSparseInt4.UniversalVulkanRuntimeComplexity.ceilStickyI64ToPosF32Bits_spec' depends on axioms: [propext,
  Classical.choice,
  Quot.sound]
-'LosslessSparseInt4.UniversalVulkanRuntimeComplexity.d2p_funnel_disk_shrink_strict_gt_24pct' depends on axioms: [propext,
+'LosslessSparseInt4.UniversalVulkanRuntimeComplexity.bf16_two_plane_funnel_disk_shrink_strict_gt_24pct' depends on axioms: [propext,
  Quot.sound]
-'LosslessSparseInt4.UniversalVulkanRuntimeComplexity.d2p_planes_uvec4_aligned' depends on axioms: [propext,
+'LosslessSparseInt4.UniversalVulkanRuntimeComplexity.bf16_two_plane_planes_uvec4_aligned' depends on axioms: [propext,
  Classical.choice,
  Quot.sound]
-'LosslessSparseInt4.UniversalVulkanRuntimeComplexity.d2p_pm4_operational_tile_1424b_bijection_exact' depends on axioms: [propext,
+'LosslessSparseInt4.UniversalVulkanRuntimeComplexity.bf16_two_plane_4bit_operational_tile_1424b_bijection_exact' depends on axioms: [propext,
  Classical.choice,
  Quot.sound]
-'LosslessSparseInt4.UniversalVulkanRuntimeComplexity.d2p_tensor_disk_shrink_with_row_offs_exact' depends on axioms: [propext,
+'LosslessSparseInt4.UniversalVulkanRuntimeComplexity.bf16_two_plane_tensor_disk_shrink_with_row_offs_exact' depends on axioms: [propext,
  Quot.sound]
 'LosslessSparseInt4.UniversalVulkanRuntimeComplexity.shapeProd_append' depends on axioms: [propext]
 'LosslessSparseInt4.UniversalVulkanRuntimeComplexity.ndIndexToFlat_lt' depends on axioms: [propext, Quot.sound]
@@ -999,13 +1009,13 @@ Result: PASS (633 audited exported theorems = 137 Primary + 496 Supporting, 0 so
 'LosslessSparseInt4.UniversalVulkanRuntimeComplexity.nd_bf16_tensor_quantize_inverse_exact' depends on axioms: [propext,
  Classical.choice,
  Quot.sound]
-'LosslessSparseInt4.UniversalVulkanRuntimeComplexity.d2p_draft_bounds_and_residual_exact' depends on axioms: [propext,
+'LosslessSparseInt4.UniversalVulkanRuntimeComplexity.bf16_two_plane_draft_bounds_and_residual_exact' depends on axioms: [propext,
  Classical.choice,
  Quot.sound]
 'LosslessSparseInt4.UniversalVulkanRuntimeComplexity.maxStickyI64Core13_spec' depends on axioms: [propext,
  Classical.choice,
  Quot.sound]
-'LosslessSparseInt4.UniversalVulkanRuntimeComplexity.d2p_pure_sint8_two_limb_exact' depends on axioms: [propext,
+'LosslessSparseInt4.UniversalVulkanRuntimeComplexity.bf16_two_plane_pure_sint8_two_limb_exact' depends on axioms: [propext,
  Classical.choice,
  Quot.sound]
 'LosslessSparseInt4.UniversalVulkanRuntimeComplexity.bfp16_4pass_pure_sint8_dot_exact' depends on axioms: [propext,
@@ -1080,9 +1090,9 @@ Result: PASS (633 audited exported theorems = 137 Primary + 496 Supporting, 0 so
 'LosslessSparseInt4.UniversalVulkanRuntimeComplexity.vulkan_runtime_full_row_eq_native_exact' depends on axioms: [propext,
  Classical.choice,
  Quot.sound]
-'LosslessSparseInt4.UniversalVulkanRuntimeComplexity.d2pVerifyBurst_eq_exactGreedyRollout' depends on axioms: [propext,
+'LosslessSparseInt4.UniversalVulkanRuntimeComplexity.bf16TwoPlaneVerifyBurst_eq_exactGreedyRollout' depends on axioms: [propext,
  Quot.sound]
-'LosslessSparseInt4.UniversalVulkanRuntimeComplexity.d2pSpeculativeRollout_eq_exactGreedyRollout' depends on axioms: [propext,
+'LosslessSparseInt4.UniversalVulkanRuntimeComplexity.bf16TwoPlaneSpeculativeRollout_eq_exactGreedyRollout' depends on axioms: [propext,
  Quot.sound]
 'LosslessSparseInt4.UniversalVulkanRuntimeComplexity.naive_8sg_concurrent_coopmat_lds_exceeds_vk13_min' depends on axioms: [propext,
  Quot.sound]
@@ -1122,7 +1132,7 @@ Result: PASS (633 audited exported theorems = 137 Primary + 496 Supporting, 0 so
 'LosslessSparseInt4.UniversalVulkanRuntimeComplexity.coldSlidingI64_224octave_cancellation_exact_witness' depends on axioms: [propext,
  Classical.choice,
  Quot.sound]
-'LosslessSparseInt4.UniversalVulkanRuntimeComplexity.d2pRowOffsBufferBytes_eq_single_chunk_of_le_64K' depends on axioms: [propext,
+'LosslessSparseInt4.UniversalVulkanRuntimeComplexity.bf16TwoPlaneRowOffsBufferBytes_eq_single_chunk_of_le_64K' depends on axioms: [propext,
  Quot.sound]
 'LosslessSparseInt4.UniversalVulkanRuntimeComplexity.packRowCsrWord32_unpack_mod' depends on axioms: [propext,
  Classical.choice,
@@ -1133,7 +1143,7 @@ Result: PASS (633 audited exported theorems = 137 Primary + 496 Supporting, 0 so
 'LosslessSparseInt4.UniversalVulkanRuntimeComplexity.decodeBf16FromPlanesAndChunkedCsr_eq_raw16' depends on axioms: [propext,
  Classical.choice,
  Quot.sound]
-'LosslessSparseInt4.UniversalVulkanRuntimeComplexity.d2p_chunked_row_csr_64k_unlimited_k_exact' depends on axioms: [propext,
+'LosslessSparseInt4.UniversalVulkanRuntimeComplexity.bf16_two_plane_chunked_row_csr_64k_unlimited_k_exact' depends on axioms: [propext,
  Classical.choice,
  Quot.sound]
 'LosslessSparseInt4.UniversalVulkanRuntimeComplexity.packStage2DirtyRecord16B_roundtrip' depends on axioms: [propext,
@@ -1154,7 +1164,7 @@ Result: PASS (633 audited exported theorems = 137 Primary + 496 Supporting, 0 so
 'LosslessSparseInt4.UniversalVulkanRuntimeComplexity.execRowVulkan_eq_native_all_profiles' depends on axioms: [propext,
  Classical.choice,
  Quot.sound]
-'LosslessSparseInt4.UniversalVulkanRuntimeComplexity.d2p_voronoi_dirty_gate_and_cold_uvec2_epilogue_exact' depends on axioms: [propext,
+'LosslessSparseInt4.UniversalVulkanRuntimeComplexity.bf16_two_plane_voronoi_dirty_gate_and_cold_uvec2_epilogue_exact' depends on axioms: [propext,
  Classical.choice,
  Quot.sound]
 'LosslessSparseInt4.UniversalVulkanRuntimeComplexity.single_rne_bf16_vs_fp32_double_rounding_and_fma_drift_exact' depends on axioms: [propext,
@@ -1184,10 +1194,10 @@ Result: PASS (633 audited exported theorems = 137 Primary + 496 Supporting, 0 so
 'LosslessSparseInt4.UniversalVulkanRuntimeComplexity.core13Sdot4x8Fallback32_spec' depends on axioms: [propext,
  Classical.choice,
  Quot.sound]
-'LosslessSparseInt4.UniversalVulkanRuntimeComplexity.unpackPa8x4Mlo3ToSint8Limbs32_spec' depends on axioms: [propext,
+'LosslessSparseInt4.UniversalVulkanRuntimeComplexity.unpackPlaneAByteX4MantLo3ToSint8Limbs32_spec' depends on axioms: [propext,
  Classical.choice,
  Quot.sound]
-'LosslessSparseInt4.UniversalVulkanRuntimeComplexity.unpackPa8x4Mlo3ToBf16x2_32_spec' depends on axioms: [propext,
+'LosslessSparseInt4.UniversalVulkanRuntimeComplexity.unpackPlaneAByteX4MantLo3ToBf16x2_32_spec' depends on axioms: [propext,
  Classical.choice,
  Quot.sound]
 'LosslessSparseInt4.UniversalVulkanRuntimeComplexity.actTailMask64_findLsb_stage3a_exact' depends on axioms: [propext,
@@ -1198,7 +1208,7 @@ Result: PASS (633 audited exported theorems = 137 Primary + 496 Supporting, 0 so
 'LosslessSparseInt4.UniversalVulkanRuntimeComplexity.evalCoopMat4PassMultiNTile_exact' depends on axioms: [propext,
  Classical.choice,
  Quot.sound]
-'LosslessSparseInt4.UniversalVulkanRuntimeComplexity.d2p_union_lds_and_vgpr_bounds_exact' depends on axioms: [propext,
+'LosslessSparseInt4.UniversalVulkanRuntimeComplexity.bf16_two_plane_union_lds_and_vgpr_bounds_exact' depends on axioms: [propext,
  Quot.sound]
 'LosslessSparseInt4.UniversalVulkanRuntimeComplexity.rdna4_gfx1201_crossover_and_70tok_s_roofline_exact' depends on axioms: [propext,
  Classical.choice,
@@ -1207,15 +1217,15 @@ Result: PASS (633 audited exported theorems = 137 Primary + 496 Supporting, 0 so
 'LosslessSparseInt4.UniversalVulkanRuntimeComplexity.epilogue_hot_and_indirect_cold_uvec2_split_exact' depends on axioms: [propext,
  Classical.choice,
  Quot.sound]
-'LosslessSparseInt4.UniversalVulkanRuntimeComplexity.unpackPa8x4ToSint8Draft32_spec' depends on axioms: [propext,
+'LosslessSparseInt4.UniversalVulkanRuntimeComplexity.unpackPlaneAByteX4ToSint8Draft32_spec' depends on axioms: [propext,
  Classical.choice,
  Quot.sound]
-'LosslessSparseInt4.UniversalVulkanRuntimeComplexity.d2p_2pass_sint8_draft_dot_exact' depends on axioms: [propext,
+'LosslessSparseInt4.UniversalVulkanRuntimeComplexity.bf16_two_plane_2pass_sint8_draft_dot_exact' depends on axioms: [propext,
  Quot.sound]
 'LosslessSparseInt4.UniversalVulkanRuntimeComplexity.combineCoopMat4PassHorner32_spec' depends on axioms: [propext,
  Classical.choice,
  Quot.sound]
-'LosslessSparseInt4.UniversalVulkanRuntimeComplexity.d2pTokNormSqTwoLevel_spec' depends on axioms: [propext,
+'LosslessSparseInt4.UniversalVulkanRuntimeComplexity.bf16TwoPlaneTokNormSqTwoLevel_spec' depends on axioms: [propext,
  Classical.choice,
  Quot.sound]
 'LosslessSparseInt4.UniversalVulkanRuntimeComplexity.epilogue_batch_cold_pairs_and_1pass_block_patch_exact' depends on axioms: [propext,
@@ -1224,16 +1234,16 @@ Result: PASS (633 audited exported theorems = 137 Primary + 496 Supporting, 0 so
 'LosslessSparseInt4.UniversalVulkanRuntimeComplexity.moeSelectAndCombineStickyI64_exact' depends on axioms: [propext,
  Classical.choice,
  Quot.sound]
-'LosslessSparseInt4.UniversalVulkanRuntimeComplexity.d2pDraftBlock64Bfp16_eq_d2pDraftUnits' depends on axioms: [propext,
+'LosslessSparseInt4.UniversalVulkanRuntimeComplexity.bf16TwoPlaneDraftBlock64Bfp16_eq_bf16TwoPlaneDraftUnits' depends on axioms: [propext,
  Classical.choice,
  Quot.sound]
 'LosslessSparseInt4.UniversalVulkanRuntimeComplexity.bf16_dual_bfp16_passthrough_block64_exact' depends on axioms: [propext,
  Classical.choice,
  Quot.sound]
-'LosslessSparseInt4.UniversalVulkanRuntimeComplexity.d2p_fast_pa8_xor80_unpack_and_16oct_tail_window_exact' depends on axioms: [propext,
+'LosslessSparseInt4.UniversalVulkanRuntimeComplexity.bf16_two_plane_fast_plane_a_xor80_unpack_and_16oct_tail_window_exact' depends on axioms: [propext,
  Classical.choice,
  Quot.sound]
-'LosslessSparseInt4.UniversalVulkanRuntimeComplexity.d2p_valu_branchless_pa8_and_mlo3_unpack_exact' depends on axioms: [propext,
+'LosslessSparseInt4.UniversalVulkanRuntimeComplexity.bf16_two_plane_valu_branchless_plane_a_and_mant_lo3_unpack_exact' depends on axioms: [propext,
  Classical.choice,
  Quot.sound]
 'LosslessSparseInt4.UniversalVulkanRuntimeComplexity.stickyMergeTrackDirtyFull_preserves_dirtyInv' depends on axioms: [propext,
@@ -1242,33 +1252,33 @@ Result: PASS (633 audited exported theorems = 137 Primary + 496 Supporting, 0 so
 'LosslessSparseInt4.UniversalVulkanRuntimeComplexity.voronoiDirtyGateCore13_sound_of_dirtyInv' depends on axioms: [propext,
  Classical.choice,
  Quot.sound]
-'LosslessSparseInt4.UniversalVulkanRuntimeComplexity.d2p_fast_merge_raw_and_fused_stage23_exact' depends on axioms: [propext,
+'LosslessSparseInt4.UniversalVulkanRuntimeComplexity.bf16_two_plane_fast_merge_raw_and_fused_stage23_exact' depends on axioms: [propext,
  Classical.choice,
  Quot.sound]
-'LosslessSparseInt4.UniversalVulkanRuntimeComplexity.d2p_coopmat_proto_v2f_lds_early_fold_transpose_and_moe_slab_exact' depends on axioms: [propext,
+'LosslessSparseInt4.UniversalVulkanRuntimeComplexity.bf16_two_plane_coopmat_lds_early_fold_transpose_and_moe_slab_exact' depends on axioms: [propext,
  Classical.choice,
  Quot.sound]
-'LosslessSparseInt4.UniversalVulkanRuntimeComplexity.d2p_coopmat_proto_v3b_dual_window_b1_horner_fold_exact' depends on axioms: [propext,
+'LosslessSparseInt4.UniversalVulkanRuntimeComplexity.bf16_two_plane_coopmat_dual_window_b1_horner_fold_exact' depends on axioms: [propext,
  Classical.choice,
  Quot.sound]
-'LosslessSparseInt4.UniversalVulkanRuntimeComplexity.d2p_coopmat_proto_v4_presliced_b1_rem0_unpacked_and_csr_win32_exact' depends on axioms: [propext,
+'LosslessSparseInt4.UniversalVulkanRuntimeComplexity.bf16_two_plane_coopmat_presliced_b1_rem0_unpacked_and_csr_win32_exact' depends on axioms: [propext,
  Classical.choice,
  Quot.sound]
-'LosslessSparseInt4.UniversalVulkanRuntimeComplexity.d2p_coopmat_proto_v5_coalesced_xt_rem12_and_fast_csr_exact' depends on axioms: [propext,
+'LosslessSparseInt4.UniversalVulkanRuntimeComplexity.bf16_two_plane_coopmat_coalesced_xt_rem12_and_fast_csr_exact' depends on axioms: [propext,
  Classical.choice,
  Quot.sound]
-'LosslessSparseInt4.D2pPrefillAndMoeCoopMat.d2p_coopmat_proto_v6_prepacked_rem01_and_branchless_csr4_exact' depends on axioms: [propext,
+'LosslessSparseInt4.Bf16TwoPlanePrefillAndMoeCoopMat.bf16_two_plane_coopmat_prepacked_rem0_rem1_and_branchless_csr4_exact' depends on axioms: [propext,
  Classical.choice,
  Quot.sound]
-'LosslessSparseInt4.D2pPrefillAndMoeCoopMat.d2p_coopmat_proto_v7_rem2_tw64_and_csr_base_exact' depends on axioms: [propext,
+'LosslessSparseInt4.Bf16TwoPlanePrefillAndMoeCoopMat.bf16_two_plane_coopmat_rem2_tw64_and_csr_base_exact' depends on axioms: [propext,
  Classical.choice,
  Quot.sound]
-'LosslessSparseInt4.D2pPrefillAndMoeCoopMat.d2p_coopmat_proto_v8_branchless_fast_add_and_fl0_pack_exact' depends on axioms: [propext,
+'LosslessSparseInt4.Bf16TwoPlanePrefillAndMoeCoopMat.bf16_two_plane_coopmat_branchless_fast_add_and_flags0_pack_exact' depends on axioms: [propext,
  Classical.choice,
  Quot.sound]
-'LosslessSparseInt4.D2pPrefillAndMoeCoopMat.d2p_moe_grouped_coopmat_worklist_lds_cold_and_roofline_exact' depends on axioms: [propext,
+'LosslessSparseInt4.Bf16TwoPlanePrefillAndMoeCoopMat.bf16_two_plane_moe_grouped_coopmat_worklist_lds_cold_and_roofline_exact' depends on axioms: [propext,
  Classical.choice,
  Quot.sound]
-'LosslessSparseInt4.D2pPrefillAndMoeCoopMat.d2p_coopmat_deep_win32_slow_rem_exact' depends on axioms: [propext,
+'LosslessSparseInt4.Bf16TwoPlanePrefillAndMoeCoopMat.bf16_two_plane_coopmat_deep_win32_slow_rem_exact' depends on axioms: [propext,
  Classical.choice,
  Quot.sound]

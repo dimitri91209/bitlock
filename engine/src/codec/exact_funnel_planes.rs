@@ -11,35 +11,35 @@
 //! zero top-1 greedy token divergence (`0`-ULP exact evaluation on every surviving candidate row).
 //! Untied input token-embedding tables (`embed_tokens` when `tie_word_embeddings == false`) omit all
 //! funnel sidebands and `Plane-B` splits, encoding directly into a single-plane `O(1)` row-indexed
-//! `ENC_BAOST4_CLZ_KB1` representation (`0` `PLANE_TIER_ROW_ENVELOPE`, `0` `PLANE_FLAG_PLANE_B`,
+//! `ENC_BIT_ALIGNED_OCTAVE_2OF4_CLZ` representation (`0` `PLANE_TIER_ROW_ENVELOPE`, `0` `PLANE_FLAG_PLANE_B`,
 //! `0` `DESC_FLAG_HAS_SIMHASH_FUNNEL`).
 //!
-//! Used by: `crate::codec::cascade_selector`, `crate::baost4`, `crate::tops_cascade`,
-//! `crate::backends::cpu`, `crate::verification`, and `engine/tests/`.
+//! Used by: `crate::codec::cascade_selector`, `crate::backends::cpu`,
+//! `crate::verification`, and `engine/tests/`.
 //! Calls: `crate::common::binary_io::{pad8, read_width_u64_le}`, `crate::codec::descriptor_types`,
-//! `crate::codec::dyadic_bijections`, and `crate::codec::cascade_selector::{decode_tcas_chunk, encode_tcas_chunk, try_encode_exp_delta_single_block64}`.
+//! `crate::codec::dyadic_bijections`, and `crate::codec::cascade_selector::{decode_cascade_chunk, encode_cascade_chunk, try_encode_exp_delta_single_block64}`.
 
 use crate::codec::cascade_selector::{
-    decode_tcas_chunk, encode_tcas_chunk, exp_delta_block64_maskless_fits,
+    decode_cascade_chunk, encode_cascade_chunk, exp_delta_block64_maskless_fits,
     try_encode_exp_delta_single_block64,
 };
 use crate::codec::descriptor_types::{
     assemble_v3_payload, pack_indexed_tier_plane, parse_swizzled_tile_plane_header,
     parse_v3_payload_directory, tile_scale_stride_bytes, v3_plane_slice,
-    write_swizzled_plane_logical_dims, AccuracyMode, BasisFlags, DtypeCode, EncodingVariant,
-    FloatFormat, FloatSlice, PlaneBuild, ResidencyHint, RuntimeIntPrecisionTier,
-    SwizzledTilePlaneHeader, TcasV3EncodeSpec, TcasV3Encoded, TensorRuntimeDesc, TopsTierV3,
-    TopsTierV3Stats, TransformKind, DESC_FLAG_EV_OD_SINGLEBUF, DESC_FLAG_HAS_POST_SCALE_S_DOWN,
+    write_swizzled_plane_logical_dims, AccuracyMode, BasisFlags, BitLockV3EncodeSpec,
+    BitLockV3Encoded, DtypeCode, EncodingVariant, FloatFormat, FloatSlice, PlaneBuild, QuantTierV3,
+    QuantTierV3Stats, ResidencyHint, RuntimeIntPrecisionTier, SwizzledTilePlaneHeader,
+    TensorRuntimeDesc, TransformKind, DESC_FLAG_EVEN_ODD_SINGLEBUF, DESC_FLAG_HAS_POST_SCALE,
     DESC_FLAG_HAS_QZEROS, DESC_FLAG_HAS_SIMHASH_FUNNEL, DESC_FLAG_HAS_W_SUM, DESC_FLAG_STRICT,
-    DESC_FLAG_TIED_EMBED_LM_HEAD, DESC_FLAG_USE_24_XLO, ENC_BAOST4_CLZ_KB1, ENC_FINE_SLICE_2OF4,
-    ENC_MULTI_SLICE_INT4, ENC_PASSTHROUGH, ENC_ROW_ENVELOPE, ENC_SPARSE_2OF4, ENC_SPLIT3_BF16,
-    ENC_STATIC_W_SUM, ENC_SWIZZLED_INT8, LSI4_DESC_MAGIC_V3, LSI4_SUBFMT7_SPLIT3_PB_MAGIC,
-    PLANE_FLAG_INDEXED_BLOCKS, PLANE_FLAG_NATIVE_REMAINDER, PLANE_FLAG_PLANE_B,
-    PLANE_FLAG_SIDEBAND, PLANE_FLAG_SWIZZLED_EV_OD, PLANE_TIER_ROW_ENVELOPE, PLANE_TIER_W_SUM,
-    TILE_SCALE_BF16_PAIR_16, TILE_SCALE_EXP8_16, TILE_SUBFMT_T1_SWMMAC_IU4_2OF4,
-    TILE_SUBFMT_T2_WMMA_IU4_DENSE, TILE_SUBFMT_T3_SPARSE_FINE_IU4,
-    TILE_SUBFMT_T4_DUAL_S4U4_SWMMAC, TILE_SUBFMT_T4_SWMMAC_IU8_2OF4,
-    TILE_SUBFMT_T4_WMMA_IU8_DENSE, V3_TILE_PLANE_MAGIC,
+    DESC_FLAG_TIED_EMBED_LM_HEAD, DESC_FLAG_USE_24BIT_ACT_LOW, ENC_BIT_ALIGNED_OCTAVE_2OF4_CLZ,
+    ENC_FINE_SLICE_2OF4, ENC_MULTI_SLICE_INT4, ENC_PASSTHROUGH, ENC_ROW_ENVELOPE, ENC_SPARSE_2OF4,
+    ENC_SPLIT3_BF16, ENC_STATIC_W_SUM, ENC_SWIZZLED_INT8, LSI4_DESC_MAGIC_V3,
+    LSI4_FUNNEL_PLANE_B_RESIDUAL_MAGIC, PLANE_FLAG_INDEXED_BLOCKS, PLANE_FLAG_NATIVE_REMAINDER,
+    PLANE_FLAG_PLANE_B, PLANE_FLAG_SIDEBAND, PLANE_FLAG_SWIZZLED_EVEN_ODD,
+    PLANE_TIER_ROW_ENVELOPE, PLANE_TIER_W_SUM, TILE_SCALE_BF16_PAIR_16, TILE_SCALE_EXP8_16,
+    TILE_SUBFMT_DENSE_INT4_WMMA, TILE_SUBFMT_DENSE_INT8, TILE_SUBFMT_DUAL_S4U4_INT8,
+    TILE_SUBFMT_SPARSE_FINE_INT4, TILE_SUBFMT_SPARSE_INT4_2OF4, TILE_SUBFMT_SPARSE_INT8_2OF4,
+    V3_TILE_PLANE_MAGIC,
 };
 use crate::codec::dyadic_bijections::{
     encode_exp_delta_single_with_de_bits, float_exp_delta_params, pack_bitstream_le,
@@ -51,20 +51,20 @@ use crate::codec::gpu_execution_metadata::{
     GpuExecMetaExtraInputs,
 };
 use crate::codec::swizzled_matrix_tiles::{
-    decode_swizzled_lpb7_tile_row_q8_etop, pack_swizzled_lpb7_plane_a_tile,
+    decode_swizzled_funnel_tile_row_q8_etop, pack_swizzled_funnel_plane_a_tile,
 };
 use crate::common::binary_io::{pad8, read_width_u64_le};
 
 /// Two-plane `ExactFunnel` `[M, K]` vocabulary matrix for legacy GPU/CPU verification and benchmarks:
-/// - `Plane-A` (`VRAM`, `~8.50` bits/weight): packed signed `INT8` `w_qhi8_u32` + per-16-element `w_emax_pk`;
-/// - `Plane-B` (host memory): per-row Cauchy-Schwarz residual `L2^2` bounds + bit-exact `CODEC_TCAS` or
+/// - `Plane-A` (`VRAM`, `~8.50` bits/weight): packed signed `INT8` `plane_a_i8_packed` + per-16-element `plane_a_exp_max_packed`;
+/// - `Plane-B` (host memory): per-row Cauchy-Schwarz residual `L2^2` bounds + bit-exact `CODEC_CASCADE_V2` or
 ///   verbatim row payloads evaluated only on unpruned candidate rows.
 ///
-/// Used by: `pack_tcas_funnel_matrix`, `pack_tcas_funnel_matrix_u64`, `pack_tcas_funnel_matrix_u32`,
+/// Used by: `pack_exact_funnel_matrix`, `pack_exact_funnel_matrix_u64`, `pack_exact_funnel_matrix_u32`,
 /// `crate::backends::cpu`, `crate::verification`, and `engine/tests/exhaustive_parity.rs`.
-/// Calls: `decode_tcas_chunk`, `read_width_u64_le`, `FloatFormat::raw_bits_u64_to_f64`.
+/// Calls: `decode_cascade_chunk`, `read_width_u64_le`, `FloatFormat::raw_bits_u64_to_f64`.
 #[derive(Debug, Clone)]
-pub struct TcasFunnelMatrix {
+pub struct ExactFunnelMatrix {
     /// Vocabulary row count (`M`).
     pub m: u32,
     /// Hidden reduction dimension (`K`, multiple of `16`).
@@ -72,9 +72,9 @@ pub struct TcasFunnelMatrix {
     /// Original floating-point weight format (`BF16`, `F16`, `F32`, `F64`, `F8E4M3`, or `F8E5M2`).
     pub fmt: FloatFormat,
     /// Packed `Plane-A` coarse `i8` weights (`4` signed bytes per `u32`, length `M * (K / 4)`).
-    pub w_qhi8_u32: Vec<u32>,
+    pub plane_a_i8_packed: Vec<u32>,
     /// Packed `Plane-A` per-16-element biased exponents (`4` bytes per `u32`, length `ceil(M * (K / 16) / 4)`).
-    pub w_emax_pk: Vec<u32>,
+    pub plane_a_exp_max_packed: Vec<u32>,
     /// Exact per-row squared L2 residual norm `||w_exact[row] - w_plane_a[row]||_2^2`.
     pub row_res_l2_sq: Vec<f64>,
     /// Exact per-row squared L2 norm `||w_plane_a[row]||_2^2` used in Higham's `f32` rounding bound.
@@ -85,20 +85,20 @@ pub struct TcasFunnelMatrix {
     pub row_has_nonfinite: Vec<bool>,
     /// Byte offsets (`len == M + 1`) indexing each row inside `host_plane_b_bytes`.
     pub host_plane_b_offsets: Vec<u64>,
-    /// Per-row compression tag (`0` = verbatim raw row bytes, `1` = lossless `CODEC_TCAS` payload).
+    /// Per-row compression tag (`0` = verbatim raw row bytes, `1` = lossless `CODEC_CASCADE_V2` payload).
     pub host_plane_b_tags: Vec<u8>,
     /// Concatenated host `Plane-B` bit-exact row payloads.
     pub host_plane_b_bytes: Vec<u8>,
 }
 
-impl TcasFunnelMatrix {
-    /// Return the total GPU video memory (`VRAM` `Plane-A`) byte footprint (`w_qhi8_u32 + w_emax_pk`).
+impl ExactFunnelMatrix {
+    /// Return the total GPU video memory (`VRAM` `Plane-A`) byte footprint (`plane_a_i8_packed + plane_a_exp_max_packed`).
     ///
     /// Used by: `vram_plane_a_bytes`, `crate::verification`, and `engine/tests/exhaustive_parity.rs`.
     /// Calls: `Vec::len`.
     #[inline]
     pub fn vram_plane_a_bytes(&self) -> usize {
-        self.w_qhi8_u32.len() * 4 + self.w_emax_pk.len() * 4
+        self.plane_a_i8_packed.len() * 4 + self.plane_a_exp_max_packed.len() * 4
     }
 
     /// Return the total host `Plane-B` byte footprint including row offsets, tags, and L2 envelope arrays.
@@ -116,7 +116,7 @@ impl TcasFunnelMatrix {
     /// Reconstruct row `row` from host `Plane-B` into a newly allocated `Vec<f64>` with `0`-ULP loss.
     ///
     /// Used by: `reconstruct_row_f64` and `engine/tests/exhaustive_parity.rs`.
-    /// Calls: `TcasFunnelMatrix::reconstruct_row_f64_into`.
+    /// Calls: `ExactFunnelMatrix::reconstruct_row_f64_into`.
     pub fn reconstruct_row_f64(&self, row: usize) -> Vec<f64> {
         let mut out = Vec::with_capacity(self.k as usize);
         self.reconstruct_row_f64_into(row, &mut out);
@@ -125,8 +125,8 @@ impl TcasFunnelMatrix {
 
     /// Reconstruct row `row` from host `Plane-B` into caller-provided `out` with `0`-ULP loss.
     ///
-    /// Used by: `TcasFunnelMatrix::reconstruct_row_f64` and `crate::backends::cpu`.
-    /// Calls: `FloatFormat::spec`, `decode_tcas_chunk`, `read_width_u64_le`, `FloatFormat::raw_bits_u64_to_f64`.
+    /// Used by: `ExactFunnelMatrix::reconstruct_row_f64` and `crate::backends::cpu`.
+    /// Calls: `FloatFormat::spec`, `decode_cascade_chunk`, `read_width_u64_le`, `FloatFormat::raw_bits_u64_to_f64`.
     pub fn reconstruct_row_f64_into(&self, row: usize, out: &mut Vec<f64>) {
         assert!(
             row < self.m as usize,
@@ -141,8 +141,8 @@ impl TcasFunnelMatrix {
         let slice = &self.host_plane_b_bytes[start..end];
         let mut raw_buf = Vec::new();
         let row_bytes: &[u8] = if self.host_plane_b_tags[row] == 1 {
-            decode_tcas_chunk(self.fmt, k, slice, &mut raw_buf)
-                .expect("corrupt TCAS Host Plane B row");
+            decode_cascade_chunk(self.fmt, k, slice, &mut raw_buf)
+                .expect("corrupt ExactFunnel Host Plane B row");
             &raw_buf
         } else {
             slice
@@ -167,12 +167,12 @@ impl TcasFunnelMatrix {
         let mut out = vec![0.0_f64; k];
         for blk in 0..num_blks {
             let e_idx = row * num_blks + blk;
-            let emax = (self.w_emax_pk[e_idx >> 2] >> ((e_idx & 3) << 3)) & 0xFF;
+            let emax = (self.plane_a_exp_max_packed[e_idx >> 2] >> ((e_idx & 3) << 3)) & 0xFF;
             if emax == 0 {
                 continue;
             }
             let scale = 2.0_f64.powi((emax as i32) - 133);
-            let qp = &self.w_qhi8_u32[row * qwords_per_row + blk * 4..];
+            let qp = &self.plane_a_i8_packed[row * qwords_per_row + blk * 4..];
             for w_idx in 0..4 {
                 let qw = qp[w_idx];
                 for b in 0..4 {
@@ -188,7 +188,7 @@ impl TcasFunnelMatrix {
     /// candidate row `row` directly from host `Plane-B`.
     ///
     /// Used by: `eval_row_exact_f64`, `crate::backends::cpu`, and `engine/tests/exhaustive_parity.rs`.
-    /// Calls: `FloatSlice::float_len`, `FloatSlice::float_at_f64`, `decode_tcas_chunk`,
+    /// Calls: `FloatSlice::float_len`, `FloatSlice::float_at_f64`, `decode_cascade_chunk`,
     /// `read_width_u64_le`, `FloatFormat::raw_bits_u64_to_f64`.
     pub fn eval_row_exact_f64<X: FloatSlice + ?Sized>(&self, row: usize, x: &X) -> f64 {
         assert!(
@@ -205,8 +205,8 @@ impl TcasFunnelMatrix {
         let slice = &self.host_plane_b_bytes[start..end];
         let mut raw_buf = Vec::new();
         let row_bytes: &[u8] = if self.host_plane_b_tags[row] == 1 {
-            decode_tcas_chunk(self.fmt, k, slice, &mut raw_buf)
-                .expect("corrupt TCAS Host Plane B row");
+            decode_cascade_chunk(self.fmt, k, slice, &mut raw_buf)
+                .expect("corrupt ExactFunnel Host Plane B row");
             &raw_buf
         } else {
             slice
@@ -245,29 +245,29 @@ impl TcasFunnelMatrix {
 
 /// Free-function wrapper returning `mat.vram_plane_a_bytes()`.
 ///
-/// Used by: `crate::baost4` callers and tests.
-/// Calls: `TcasFunnelMatrix::vram_plane_a_bytes`.
+/// Used by: `crate::codec` callers and tests.
+/// Calls: `ExactFunnelMatrix::vram_plane_a_bytes`.
 #[inline]
-pub fn vram_plane_a_bytes(mat: &TcasFunnelMatrix) -> usize {
+pub fn vram_plane_a_bytes(mat: &ExactFunnelMatrix) -> usize {
     mat.vram_plane_a_bytes()
 }
 
 /// Free-function wrapper returning `mat.reconstruct_row_f64(row)`.
 ///
-/// Used by: `crate::baost4` callers and tests.
-/// Calls: `TcasFunnelMatrix::reconstruct_row_f64`.
+/// Used by: `crate::codec` callers and tests.
+/// Calls: `ExactFunnelMatrix::reconstruct_row_f64`.
 #[inline]
-pub fn reconstruct_row_f64(mat: &TcasFunnelMatrix, row: usize) -> Vec<f64> {
+pub fn reconstruct_row_f64(mat: &ExactFunnelMatrix, row: usize) -> Vec<f64> {
     mat.reconstruct_row_f64(row)
 }
 
 /// Free-function wrapper returning `mat.eval_row_exact_f64(row, x)`.
 ///
-/// Used by: `crate::baost4` callers and tests.
-/// Calls: `TcasFunnelMatrix::eval_row_exact_f64`.
+/// Used by: `crate::codec` callers and tests.
+/// Calls: `ExactFunnelMatrix::eval_row_exact_f64`.
 #[inline]
 pub fn eval_row_exact_f64<X: FloatSlice + ?Sized>(
-    mat: &TcasFunnelMatrix,
+    mat: &ExactFunnelMatrix,
     row: usize,
     x: &X,
 ) -> f64 {
@@ -276,7 +276,7 @@ pub fn eval_row_exact_f64<X: FloatSlice + ?Sized>(
 
 /// Extract the exact floor(log2(|v|)) unbiased base-2 exponent of a finite non-zero `f64` (`i32::MIN` at `0.0`).
 ///
-/// Used by: `pack_tcas_funnel_matrix`.
+/// Used by: `pack_exact_funnel_matrix`.
 /// Calls: `f64::to_bits`, `u64::leading_zeros`.
 #[inline]
 fn f64_unbiased_exponent(v: f64) -> i32 {
@@ -295,25 +295,25 @@ fn f64_unbiased_exponent(v: f64) -> i32 {
 }
 
 /// Pack dense `[m, k]` (`k % 16 == 0`) floating-point weights from little-endian `raw_w_bytes` into
-/// a Two-Plane `TcasFunnelMatrix` (`Plane-A` `i8 + emax` + `Plane-B` bit-exact `CODEC_TCAS` / raw rows).
+/// a Two-Plane `ExactFunnelMatrix` (`Plane-A` `i8 + emax` + `Plane-B` bit-exact `CODEC_CASCADE_V2` / raw rows).
 ///
-/// Used by: `pack_tcas_funnel_matrix_u64`, `pack_tcas_funnel_matrix_u32`, `crate::verification`,
-/// and `engine/tests/{exhaustive_parity.rs, tcas_v3_codec_parity.rs}`.
+/// Used by: `pack_exact_funnel_matrix_u64`, `pack_exact_funnel_matrix_u32`, `crate::verification`,
+/// and `engine/tests/{exhaustive_parity.rs, bitlock_v3_codec_parity.rs}`.
 /// Calls: `FloatFormat::spec`, `read_width_u64_le`, `FloatFormat::raw_bits_u64_to_f64`,
-/// `f64_unbiased_exponent`, `encode_tcas_chunk`.
-pub fn pack_tcas_funnel_matrix(
+/// `f64_unbiased_exponent`, `encode_cascade_chunk`.
+pub fn pack_exact_funnel_matrix(
     fmt: FloatFormat,
     raw_w_bytes: &[u8],
     m: usize,
     k: usize,
-) -> TcasFunnelMatrix {
-    assert_eq!(k % 16, 0, "TcasFunnelMatrix requires K % 16 == 0");
+) -> ExactFunnelMatrix {
+    assert_eq!(k % 16, 0, "ExactFunnelMatrix requires K % 16 == 0");
     let w = fmt.spec().byte_width;
     assert_eq!(raw_w_bytes.len(), m * k * w, "raw_w_bytes size mismatch");
 
     let num_blks = k / 16;
     let qwords_per_row = k / 4;
-    let mut w_qhi8_u32 = vec![0u32; m * qwords_per_row];
+    let mut plane_a_i8_packed = vec![0u32; m * qwords_per_row];
     let mut emax_bytes = vec![0u8; m * num_blks];
     let mut row_res_l2_sq = vec![0.0_f64; m];
     let mut row_w_a_l2_sq = vec![0.0_f64; m];
@@ -417,7 +417,7 @@ pub fn pack_tcas_funnel_matrix(
                 let b1 = q_blk[w_idx * 4 + 1] as u8;
                 let b2 = q_blk[w_idx * 4 + 2] as u8;
                 let b3 = q_blk[w_idx * 4 + 3] as u8;
-                w_qhi8_u32[qw_base + w_idx] = u32::from_le_bytes([b0, b1, b2, b3]);
+                plane_a_i8_packed[qw_base + w_idx] = u32::from_le_bytes([b0, b1, b2, b3]);
             }
         }
 
@@ -427,10 +427,10 @@ pub fn pack_tcas_funnel_matrix(
         row_has_nonfinite[row] = nonfinite;
 
         host_plane_b_offsets.push(host_plane_b_bytes.len() as u64);
-        let tcas_row = encode_tcas_chunk(fmt, row_slice, None, true);
-        if !tcas_row.passthrough_preferred && tcas_row.payload.len() < row_native_bytes {
+        let cascade_row = encode_cascade_chunk(fmt, row_slice, None, true);
+        if !cascade_row.passthrough_preferred && cascade_row.payload.len() < row_native_bytes {
             host_plane_b_tags.push(1);
-            host_plane_b_bytes.extend_from_slice(&tcas_row.payload);
+            host_plane_b_bytes.extend_from_slice(&cascade_row.payload);
         } else {
             host_plane_b_tags.push(0);
             host_plane_b_bytes.extend_from_slice(row_slice);
@@ -438,24 +438,24 @@ pub fn pack_tcas_funnel_matrix(
     }
     host_plane_b_offsets.push(host_plane_b_bytes.len() as u64);
 
-    let mut w_emax_pk = Vec::with_capacity(emax_bytes.len().div_ceil(4));
+    let mut plane_a_exp_max_packed = Vec::with_capacity(emax_bytes.len().div_ceil(4));
     for ch in emax_bytes.chunks(4) {
         let mut word = 0u32;
         for (i, &b) in ch.iter().enumerate() {
             word |= (b as u32) << (8 * i);
         }
-        w_emax_pk.push(word);
+        plane_a_exp_max_packed.push(word);
     }
-    if w_emax_pk.is_empty() {
-        w_emax_pk.push(0);
+    if plane_a_exp_max_packed.is_empty() {
+        plane_a_exp_max_packed.push(0);
     }
 
-    TcasFunnelMatrix {
+    ExactFunnelMatrix {
         m: m as u32,
         k: k as u32,
         fmt,
-        w_qhi8_u32,
-        w_emax_pk,
+        plane_a_i8_packed,
+        plane_a_exp_max_packed,
         row_res_l2_sq,
         row_w_a_l2_sq,
         row_max_res,
@@ -467,16 +467,16 @@ pub fn pack_tcas_funnel_matrix(
 }
 
 /// Pack dense `[m, k]` weights from `&[u64]` raw bit elements (low `8`/`16`/`32`/`64` bits) into
-/// `TcasFunnelMatrix` with zero bit truncation for `F64`.
+/// `ExactFunnelMatrix` with zero bit truncation for `F64`.
 ///
-/// Used by: `engine/tests/tcas_v3_codec_parity.rs`.
-/// Calls: `FloatFormat::spec`, `pack_tcas_funnel_matrix`.
-pub fn pack_tcas_funnel_matrix_u64(
+/// Used by: `engine/tests/bitlock_v3_codec_parity.rs`.
+/// Calls: `FloatFormat::spec`, `pack_exact_funnel_matrix`.
+pub fn pack_exact_funnel_matrix_u64(
     fmt: FloatFormat,
     raw_w_elements: &[u64],
     m: usize,
     k: usize,
-) -> TcasFunnelMatrix {
+) -> ExactFunnelMatrix {
     assert_eq!(raw_w_elements.len(), m * k);
     let w = fmt.spec().byte_width;
     let mut raw_bytes = Vec::with_capacity(m * k * w);
@@ -489,33 +489,33 @@ pub fn pack_tcas_funnel_matrix_u64(
             _ => unreachable!(),
         }
     }
-    pack_tcas_funnel_matrix(fmt, &raw_bytes, m, k)
+    pack_exact_funnel_matrix(fmt, &raw_bytes, m, k)
 }
 
 /// Pack dense `[m, k]` weights from `&[u32]` raw bit elements (`m * k` words for `<= 32`-bit formats,
-/// or `2 * m * k` little-endian `[lo, hi]` `u32` pairs for `F64`) into `TcasFunnelMatrix`.
+/// or `2 * m * k` little-endian `[lo, hi]` `u32` pairs for `F64`) into `ExactFunnelMatrix`.
 ///
-/// Used by: `crate::verification::gpu_verify_suite` and `engine/tests/{exhaustive_parity.rs, tcas_v3_codec_parity.rs}`.
-/// Calls: `FloatFormat::spec`, `pack_tcas_funnel_matrix`.
-pub fn pack_tcas_funnel_matrix_u32(
+/// Used by: `crate::verification::gpu_verify_suite` and `engine/tests/{exhaustive_parity.rs, bitlock_v3_codec_parity.rs}`.
+/// Calls: `FloatFormat::spec`, `pack_exact_funnel_matrix`.
+pub fn pack_exact_funnel_matrix_u32(
     fmt: FloatFormat,
     raw_w_elements: &[u32],
     m: usize,
     k: usize,
-) -> TcasFunnelMatrix {
+) -> ExactFunnelMatrix {
     let w = fmt.spec().byte_width;
     if fmt == FloatFormat::F64 {
         assert_eq!(
             raw_w_elements.len(),
             2 * m * k,
-            "pack_tcas_funnel_matrix_u32 for F64 requires 2*m*k u32 [lo, hi] words to avoid << 32 truncation; use pack_tcas_funnel_matrix_u64 or pack_tcas_funnel_matrix"
+            "pack_exact_funnel_matrix_u32 for F64 requires 2*m*k u32 [lo, hi] words to avoid << 32 truncation; use pack_exact_funnel_matrix_u64 or pack_exact_funnel_matrix"
         );
         let mut raw_bytes = Vec::with_capacity(m * k * 8);
         for pair in raw_w_elements.chunks_exact(2) {
             let bits = (pair[0] as u64) | ((pair[1] as u64) << 32);
             raw_bytes.extend_from_slice(&bits.to_le_bytes());
         }
-        return pack_tcas_funnel_matrix(fmt, &raw_bytes, m, k);
+        return pack_exact_funnel_matrix(fmt, &raw_bytes, m, k);
     }
     assert_eq!(raw_w_elements.len(), m * k);
     let mut raw_bytes = Vec::with_capacity(m * k * w);
@@ -527,7 +527,7 @@ pub fn pack_tcas_funnel_matrix_u32(
             _ => unreachable!(),
         }
     }
-    pack_tcas_funnel_matrix(fmt, &raw_bytes, m, k)
+    pack_exact_funnel_matrix(fmt, &raw_bytes, m, k)
 }
 
 /// Split a 64-element IEEE floating-point block (`BF16`, `F16`, `F32`, or `F64`) into a 1-byte-per-coded-lane
@@ -744,7 +744,7 @@ fn try_encode_exp_delta_two_plane_block64(
 /// Decode standalone `Plane-A` midpoint values (`w_a_mid`) from an `ENC_SPLIT3_BF16` `body_a` slice.
 ///
 /// Used by: `crate::codec::cascade_selector` (`decode_block64_values` when `Plane-A` is inspected alone)
-/// and `engine/tests/tcas_v3_codec_parity.rs`.
+/// and `engine/tests/bitlock_v3_codec_parity.rs`.
 /// Calls: `float_exp_delta_params`, `raw_elem_to_f64`.
 pub fn decode_exp_delta_plane_a_mid_block64(
     dtype: DtypeCode,
@@ -827,7 +827,7 @@ pub fn decode_exp_delta_plane_a_mid_block64(
 /// Reconstruct `0`-bit exact raw IEEE bit patterns `[u64; 64]` from paired `ENC_SPLIT3_BF16`
 /// `(body_a, body_b)` slices via bitwise OR `raw_A_trunc | mant_lo` (`encode_exp_delta_two_plane_with_de_bits` inverse).
 ///
-/// Used by: `crate::codec::cascade_selector::decode_tcas_v3_inner` and `engine/tests/tcas_v3_codec_parity.rs`.
+/// Used by: `crate::codec::cascade_selector::decode_bitlock_v3_inner` and `engine/tests/bitlock_v3_codec_parity.rs`.
 /// Calls: `float_exp_delta_params`, `unpack_bitstream_le`, `read_raw_elem_u64`.
 pub fn decode_exp_delta_two_plane_block64(
     dtype: DtypeCode,
@@ -945,13 +945,13 @@ pub(crate) fn decode_exp_delta_split_block64_f64(
 }
 
 /// Return `(e_bits, p_bits, bias, w_raw_bits, max_normal_exp, float_tier_u8)` for swizzled `Plane-A`
-/// (`subfmt {1, 2, 4, 5, 6, 7}`) + `LPB7` two-plane `ExactFunnel` dtypes (`BF16`, `F16`, `F32`, `F64`),
-/// certified by `Rdna4SubformatsAndFunnel.lean::funnel_multidtype_plane_a_and_fp64_lpb7_exact`.
+/// (`subfmt {1, 2, 4, 5, 6, 7}`) + `Plane-B` two-plane `ExactFunnel` dtypes (`BF16`, `F16`, `F32`, `F64`),
+/// certified by `Rdna4SubformatsAndFunnel.lean::funnel_multidtype_plane_a_and_fp64_plane_b_exact`.
 ///
-/// Used by: `encode_v3_multidtype_lpb7_funnel_grid` and `decode_subfmt7_split3_row_raw`.
+/// Used by: `encode_v3_funnel_grid` and `decode_funnel_plane_b_row_raw`.
 /// Calls: None.
 #[inline]
-fn subfmt7_split3_dtype_params(dtype: DtypeCode) -> Option<(u32, u32, i32, u32, u32, u8)> {
+fn funnel_plane_b_dtype_params(dtype: DtypeCode) -> Option<(u32, u32, i32, u32, u32, u8)> {
     match dtype {
         DtypeCode::BF16 => Some((8, 7, 127, 16, 254, 5)),
         DtypeCode::F16 => Some((5, 10, 15, 16, 30, 5)),
@@ -961,32 +961,32 @@ fn subfmt7_split3_dtype_params(dtype: DtypeCode) -> Option<(u32, u32, i32, u32, 
     }
 }
 
-/// Return `true` when `subfmt` is a supported `LPB7` `Plane-A` swizzled subformat (`{1, 2, 4, 5, 6, 7}`).
+/// Return `true` when `subfmt` is a supported `ExactFunnel` `Plane-A` swizzled subformat (`{1, 2, 4, 5, 6, 7}`).
 ///
-/// Used by: `payload_has_subfmt7_split3_plane_b`, `encode_v3_multidtype_lpb7_funnel_grid`,
-/// `decode_subfmt7_split3_row_raw`, and `crate::codec::cascade_selector`.
+/// Used by: `payload_has_split3_plane_b`, `encode_v3_funnel_grid`,
+/// `decode_funnel_plane_b_row_raw`, and `crate::codec::cascade_selector`.
 /// Calls: None.
 #[inline]
-pub const fn is_supported_lpb7_plane_a_subfmt(subfmt: u8) -> bool {
+pub const fn is_supported_funnel_plane_a_subfmt(subfmt: u8) -> bool {
     matches!(
         subfmt,
-        TILE_SUBFMT_T1_SWMMAC_IU4_2OF4
-            | TILE_SUBFMT_T2_WMMA_IU4_DENSE
-            | TILE_SUBFMT_T3_SPARSE_FINE_IU4
-            | TILE_SUBFMT_T4_SWMMAC_IU8_2OF4
-            | TILE_SUBFMT_T4_DUAL_S4U4_SWMMAC
-            | TILE_SUBFMT_T4_WMMA_IU8_DENSE
+        TILE_SUBFMT_SPARSE_INT4_2OF4
+            | TILE_SUBFMT_DENSE_INT4_WMMA
+            | TILE_SUBFMT_SPARSE_FINE_INT4
+            | TILE_SUBFMT_SPARSE_INT8_2OF4
+            | TILE_SUBFMT_DUAL_S4U4_INT8
+            | TILE_SUBFMT_DENSE_INT8
     )
 }
 
 /// Compute the exact `Plane-B` bit-width (`lo_b = P_bits - m` when `q8 != 0`, or `w_raw` when `q8 == 0`)
-/// implied by a signed `LPB7` `Plane-A` integer `q8` (`-127..=127`, covering both `4`-bit `[-7, 7]` and
+/// implied by a signed `ExactFunnel` `Plane-A` integer `q8` (`-127..=127`, covering both `4`-bit `[-7, 7]` and
 /// `8`-bit `[-127, 127]` `Plane-A` subformats).
 ///
-/// Used by: `encode_v3_multidtype_lpb7_funnel_grid` and `decode_subfmt7_split3_row_raw`.
+/// Used by: `encode_v3_funnel_grid` and `decode_funnel_plane_b_row_raw`.
 /// Calls: `i8::unsigned_abs`, `u32::leading_zeros`.
 #[inline]
-fn subfmt7_pb_bits_for_q8(q8: i8, p_bits: u32, w_raw: u32) -> u32 {
+fn plane_b_residual_bits_for_i8(q8: i8, p_bits: u32, w_raw: u32) -> u32 {
     if q8 == 0 {
         return w_raw;
     }
@@ -996,12 +996,12 @@ fn subfmt7_pb_bits_for_q8(q8: i8, p_bits: u32, w_raw: u32) -> u32 {
 }
 
 /// Reconstruct the exact raw IEEE-754 bit pattern (`u64`) from `(q8, e_top, val_bits)` using pure
-/// integer bit arithmetic identical to `funnel_multidtype_plane_a_and_fp64_lpb7_exact`.
+/// integer bit arithmetic identical to `funnel_multidtype_plane_a_and_fp64_plane_b_exact`.
 ///
-/// Used by: `encode_v3_multidtype_lpb7_funnel_grid` and `decode_subfmt7_split3_row_raw`.
+/// Used by: `encode_v3_funnel_grid` and `decode_funnel_plane_b_row_raw`.
 /// Calls: `i8::unsigned_abs`, `u32::leading_zeros`.
 #[inline]
-fn reconstruct_subfmt7_split3_elem_raw(
+fn reconstruct_funnel_plane_b_elem_raw(
     q8: i8,
     e_top: u8,
     val_bits: u64,
@@ -1029,36 +1029,42 @@ fn reconstruct_subfmt7_split3_elem_raw(
     Some((sign << (e_bits + p_bits)) | (exp_ieee << p_bits) | mant)
 }
 
-/// Return `true` when `pb_slice` carries the `16`-byte `LSI4_SUBFMT7_SPLIT3_PB_MAGIC` (`"LPB7"`) header.
+/// Return `true` when `plane_b_slice` carries the `16`-byte `LSI4_FUNNEL_PLANE_B_RESIDUAL_MAGIC` (`"LPB7"`) header.
 ///
-/// Used by: `payload_has_subfmt7_split3_plane_b`, `decode_subfmt7_split3_row_raw`,
+/// Used by: `payload_has_split3_plane_b`, `decode_funnel_plane_b_row_raw`,
 /// `crate::codec::cascade_selector`, and `crate::runtime::plan_binder`.
 /// Calls: `u32::from_le_bytes`.
 #[inline]
-pub fn is_subfmt7_split3_plane_b(pb_slice: &[u8]) -> bool {
-    pb_slice.len() >= 16
-        && u32::from_le_bytes([pb_slice[0], pb_slice[1], pb_slice[2], pb_slice[3]])
-            == LSI4_SUBFMT7_SPLIT3_PB_MAGIC
+pub fn is_split3_plane_b(plane_b_slice: &[u8]) -> bool {
+    plane_b_slice.len() >= 16
+        && u32::from_le_bytes([
+            plane_b_slice[0],
+            plane_b_slice[1],
+            plane_b_slice[2],
+            plane_b_slice[3],
+        ]) == LSI4_FUNNEL_PLANE_B_RESIDUAL_MAGIC
 }
 
-/// Return `true` when `payload` is a Version 0.3 multi-plane payload pairing a swizzled `LPB7`
-/// `Plane-A` (`subfmt {1, 2, 4, 5, 6, 7}`) with a compact row-indexed `LPB7` (`ENC_SPLIT3_BF16`) `Plane-B`.
+/// Return `true` when `payload` is a Version 0.3 multi-plane payload pairing a swizzled `ExactFunnel`
+/// `Plane-A` (`subfmt {1, 2, 4, 5, 6, 7}`) with a compact row-indexed (`ENC_SPLIT3_BF16`) `Plane-B`.
 ///
 /// Used by: `crate::runtime::{linear_executor, embedding_executor, funnel_executor}`.
 /// Calls: `parse_v3_payload_directory`, `v3_plane_slice`, `parse_swizzled_tile_plane_header`,
-/// `is_supported_lpb7_plane_a_subfmt`, `is_subfmt7_split3_plane_b`.
-pub fn payload_has_subfmt7_split3_plane_b(payload: &[u8]) -> bool {
+/// `is_supported_funnel_plane_a_subfmt`, `is_split3_plane_b`.
+pub fn payload_has_split3_plane_b(payload: &[u8]) -> bool {
     let Ok((_hdr, entries)) = parse_v3_payload_directory(payload) else {
         return false;
     };
     let has_swiz_pa = entries.iter().any(|e| {
         (e.plane_flags & PLANE_FLAG_SIDEBAND) == 0
             && (e.plane_flags & PLANE_FLAG_PLANE_B) == 0
-            && (e.plane_flags & PLANE_FLAG_SWIZZLED_EV_OD) != 0
+            && (e.plane_flags & PLANE_FLAG_SWIZZLED_EVEN_ODD) != 0
             && v3_plane_slice(payload, e)
                 .ok()
                 .and_then(|s| parse_swizzled_tile_plane_header(s).ok())
-                .is_some_and(|sh| sh.idx_offset == 0 && is_supported_lpb7_plane_a_subfmt(sh.subfmt))
+                .is_some_and(|sh| {
+                    sh.idx_offset == 0 && is_supported_funnel_plane_a_subfmt(sh.subfmt)
+                })
     });
     if !has_swiz_pa {
         return false;
@@ -1070,14 +1076,14 @@ pub fn payload_has_subfmt7_split3_plane_b(payload: &[u8]) -> bool {
             && e.encoding == ENC_SPLIT3_BF16
             && v3_plane_slice(payload, e)
                 .ok()
-                .is_some_and(is_subfmt7_split3_plane_b)
+                .is_some_and(is_split3_plane_b)
     })
 }
 
 /// Count how many rows in a two-plane `ExactFunnel` payload satisfy the certified runtime Voronoi
 /// half-ULP `BF16` skip bound (`2^-9`, or `2^-6` when `0.0 < downstream_alpha <= 2^-3`, certified by
 /// `ZeroDivergenceExpDeltaAndFunnel.lean::Dynamic_ExponentSkip_HalfULP_BF16_Absorption_Exact`), while
-/// `100%` of exact residual bits remain stored inside `Plane-B`/`LPB7` on disk (`Rule #1`).
+/// `100%` of exact residual bits remain stored inside `Plane-B` on disk (`Rule #1`).
 ///
 /// Used by: `crate::codec::cascade_selector` (roofline `Pass-3` replay estimation) and unit tests.
 /// Calls: `parse_v3_payload_directory`, `v3_plane_slice`, `row_voronoi_plane_b_runtime_skippable`.
@@ -1120,83 +1126,98 @@ pub fn count_voronoi_skippable_funnel_rows(
 }
 
 /// Reconstruct one logical row `row` (`[0..k_cols)`) of raw IEEE-754 element bit patterns (`u64`)
-/// from a paired swizzled `Plane-A` (`subfmt {1, 2, 4, 5, 6, 7}`) and compact row-indexed `LPB7`
-/// `Plane-B` (`pb_slice`) across `{BF16, FP16, FP32, FP64}` in `O(k_cols)`.
+/// from a paired swizzled `Plane-A` (`subfmt {1, 2, 4, 5, 6, 7}`) and compact row-indexed
+/// `Plane-B` (`plane_b_slice`) across `{BF16, FP16, FP32, FP64}` in `O(k_cols)`.
 ///
-/// Mathematical exactness: Certified by `funnel_multidtype_plane_a_and_fp64_lpb7_exact`
-/// (`Rdna4SubformatsAndFunnel.lean:2418-2904`), reading `row_offs[row..=row+1]` relative to `LPB7[0]`
+/// Mathematical exactness: Certified by `funnel_multidtype_plane_a_and_fp64_plane_b_exact`
+/// (`Rdna4SubformatsAndFunnel.lean`), reading `row_offs[row..=row+1]` relative to `Plane-B[0]`
 /// and `1`-byte biased block lengths (`blk_len_bias = 257` for `FP64` `w_raw == 64` in `368..=512 B`,
 /// `blk_len_bias = 1` otherwise in `8..=256 B`), unpacking `64` sequential LSB-first `lo_b`-bit residuals.
 ///
-/// Used by: `decode_subfmt7_split3_row_f64` and `decode_subfmt7_split3_into_bytes`.
-/// Calls: `subfmt7_split3_dtype_params`, `is_subfmt7_split3_plane_b`, `parse_swizzled_tile_plane_header`,
-/// `decode_swizzled_lpb7_tile_row_q8_etop`, `subfmt7_pb_bits_for_q8`, `reconstruct_subfmt7_split3_elem_raw`.
-pub fn decode_subfmt7_split3_row_raw(
+/// Used by: `decode_funnel_plane_b_row_f64` and `decode_funnel_plane_b_into_bytes`.
+/// Calls: `funnel_plane_b_dtype_params`, `is_split3_plane_b`, `parse_swizzled_tile_plane_header`,
+/// `decode_swizzled_funnel_tile_row_q8_etop`, `plane_b_residual_bits_for_i8`, `reconstruct_funnel_plane_b_elem_raw`.
+pub fn decode_funnel_plane_b_row_raw(
     dtype: DtypeCode,
-    pa_slice: &[u8],
-    pb_slice: &[u8],
+    plane_a_slice: &[u8],
+    plane_b_slice: &[u8],
     m_rows: usize,
     k_cols: usize,
     row: usize,
     out_raw: &mut [u64],
 ) -> Result<(), String> {
-    let (e_bits, p_bits, bias, w_raw, max_normal_exp, _) = subfmt7_split3_dtype_params(dtype)
-        .ok_or_else(|| format!("unsupported LPB7 dtype {:?}", dtype))?;
+    let (e_bits, p_bits, bias, w_raw, max_normal_exp, _) = funnel_plane_b_dtype_params(dtype)
+        .ok_or_else(|| format!("unsupported ExactFunnel Plane-B dtype {:?}", dtype))?;
     if m_rows == 0 || k_cols == 0 || k_cols % 64 != 0 || row >= m_rows || out_raw.len() < k_cols {
-        return Err("invalid shape/row in decode_subfmt7_split3_row_raw".to_string());
+        return Err("invalid shape/row in decode_funnel_plane_b_row_raw".to_string());
     }
-    if !is_subfmt7_split3_plane_b(pb_slice) {
-        return Err("missing LPB7 magic on subfmt7 Plane-B".to_string());
+    if !is_split3_plane_b(plane_b_slice) {
+        return Err("missing ExactFunnel Plane-B header magic".to_string());
     }
-    if pb_slice.len() % 4 != 0 {
-        return Err("LPB7 Plane-B byte length is not 4-byte aligned".to_string());
+    if plane_b_slice.len() % 4 != 0 {
+        return Err("ExactFunnel Plane-B byte length is not 4-byte aligned".to_string());
     }
-    let shdr = parse_swizzled_tile_plane_header(pa_slice)?;
-    if shdr.idx_offset != 0 || !is_supported_lpb7_plane_a_subfmt(shdr.subfmt) {
-        return Err("invalid swizzled Plane-A header for LPB7".to_string());
+    let shdr = parse_swizzled_tile_plane_header(plane_a_slice)?;
+    if shdr.idx_offset != 0 || !is_supported_funnel_plane_a_subfmt(shdr.subfmt) {
+        return Err("invalid swizzled Plane-A header for ExactFunnel Plane-B".to_string());
     }
-    let blks_per_row = k_cols / 64;
-    let hdr_m_rows =
-        u32::from_le_bytes([pb_slice[4], pb_slice[5], pb_slice[6], pb_slice[7]]) as usize;
-    let hdr_bpr =
-        u32::from_le_bytes([pb_slice[8], pb_slice[9], pb_slice[10], pb_slice[11]]) as usize;
-    let hdr_reserved =
-        u32::from_le_bytes([pb_slice[12], pb_slice[13], pb_slice[14], pb_slice[15]]);
-    if hdr_m_rows != m_rows || hdr_bpr != blks_per_row || hdr_reserved != 0 {
-        return Err("LPB7 header shape/reserved mismatch".to_string());
+    let blocks_per_row = k_cols / 64;
+    let hdr_m_rows = u32::from_le_bytes([
+        plane_b_slice[4],
+        plane_b_slice[5],
+        plane_b_slice[6],
+        plane_b_slice[7],
+    ]) as usize;
+    let hdr_bpr = u32::from_le_bytes([
+        plane_b_slice[8],
+        plane_b_slice[9],
+        plane_b_slice[10],
+        plane_b_slice[11],
+    ]) as usize;
+    let hdr_reserved = u32::from_le_bytes([
+        plane_b_slice[12],
+        plane_b_slice[13],
+        plane_b_slice[14],
+        plane_b_slice[15],
+    ]);
+    if hdr_m_rows != m_rows || hdr_bpr != blocks_per_row || hdr_reserved != 0 {
+        return Err("ExactFunnel Plane-B header shape/reserved mismatch".to_string());
     }
     let total_b64 = m_rows
-        .checked_mul(blks_per_row)
-        .ok_or_else(|| "LPB7 total_b64 overflow".to_string())?;
+        .checked_mul(blocks_per_row)
+        .ok_or_else(|| "ExactFunnel Plane-B total_b64 overflow".to_string())?;
     let blk_len_off = m_rows
         .checked_add(1)
         .and_then(|n| n.checked_mul(4))
         .and_then(|b| b.checked_add(16))
-        .ok_or_else(|| "LPB7 row_offs table overflow".to_string())?;
+        .ok_or_else(|| "ExactFunnel Plane-B row_offs table overflow".to_string())?;
     let aligned_blk_len = (total_b64
         .checked_add(3)
-        .ok_or_else(|| "LPB7 blk_len_m1 align overflow".to_string())?)
+        .ok_or_else(|| "ExactFunnel Plane-B blk_len_m1 align overflow".to_string())?)
         & !3usize;
     let expected_row0_off = blk_len_off
         .checked_add(aligned_blk_len)
-        .ok_or_else(|| "LPB7 row0 offset overflow".to_string())?;
-    if pb_slice.len() < expected_row0_off {
-        return Err("truncated LPB7 row_offs or blk_len_m1 table".to_string());
+        .ok_or_else(|| "ExactFunnel Plane-B row0 offset overflow".to_string())?;
+    if plane_b_slice.len() < expected_row0_off {
+        return Err("truncated ExactFunnel Plane-B row_offs or blk_len_m1 table".to_string());
     }
-    let row0_off = u32::from_le_bytes(pb_slice[16..20].try_into().unwrap()) as usize;
+    let row0_off = u32::from_le_bytes(plane_b_slice[16..20].try_into().unwrap()) as usize;
     let end_off_pos = 16 + m_rows * 4;
     let row_m_off =
-        u32::from_le_bytes(pb_slice[end_off_pos..end_off_pos + 4].try_into().unwrap()) as usize;
-    if row0_off != expected_row0_off || row_m_off != pb_slice.len() {
-        return Err("corrupt LPB7 sentinel row offsets".to_string());
+        u32::from_le_bytes(plane_b_slice[end_off_pos..end_off_pos + 4].try_into().unwrap())
+            as usize;
+    if row0_off != expected_row0_off || row_m_off != plane_b_slice.len() {
+        return Err("corrupt ExactFunnel Plane-B sentinel row offsets".to_string());
     }
     let row_off_pos = 16 + row * 4;
     let row_beg =
-        u32::from_le_bytes(pb_slice[row_off_pos..row_off_pos + 4].try_into().unwrap()) as usize;
+        u32::from_le_bytes(plane_b_slice[row_off_pos..row_off_pos + 4].try_into().unwrap())
+            as usize;
     let row_end =
-        u32::from_le_bytes(pb_slice[row_off_pos + 4..row_off_pos + 8].try_into().unwrap()) as usize;
-    if row_beg < row0_off || row_beg > row_end || row_end > pb_slice.len() {
-        return Err("corrupt LPB7 row span offsets".to_string());
+        u32::from_le_bytes(plane_b_slice[row_off_pos + 4..row_off_pos + 8].try_into().unwrap())
+            as usize;
+    if row_beg < row0_off || row_beg > row_end || row_end > plane_b_slice.len() {
+        return Err("corrupt ExactFunnel Plane-B row span offsets".to_string());
     }
 
     let tile_m = row / 16;
@@ -1219,31 +1240,31 @@ pub fn decode_subfmt7_split3_row_raw(
     };
 
     let mut cb_body_off = row_beg;
-    for cb in 0..blks_per_row {
-        let tile_id = tile_m * blks_per_row + cb;
+    for cb in 0..blocks_per_row {
+        let tile_id = tile_m * blocks_per_row + cb;
         if tile_id >= shdr.tile_count as usize {
-            return Err("LPB7 tile_id out of Plane-A range".to_string());
+            return Err("ExactFunnel tile_id out of Plane-A range".to_string());
         }
-        let (q_row, e_top) = decode_swizzled_lpb7_tile_row_q8_etop(&shdr, pa_slice, tile_id, r)?;
+        let (q_row, e_top) = decode_swizzled_funnel_tile_row_q8_etop(&shdr, plane_a_slice, tile_id, r)?;
 
-        let blk64 = row * blks_per_row + cb;
-        let bit_bytes = (pb_slice[blk_len_off + blk64] as usize) + blk_len_bias;
+        let blk64 = row * blocks_per_row + cb;
+        let bit_bytes = (plane_b_slice[blk_len_off + blk64] as usize) + blk_len_bias;
         let blk_end = cb_body_off
             .checked_add(bit_bytes)
-            .ok_or_else(|| "LPB7 block offset overflow".to_string())?;
+            .ok_or_else(|| "ExactFunnel Plane-B block offset overflow".to_string())?;
         if bit_bytes < min_bit_bytes || blk_end > row_end {
-            return Err("corrupt LPB7 blk_len_m1 or row bitstream bounds".to_string());
+            return Err("corrupt ExactFunnel Plane-B blk_len_m1 or row bitstream bounds".to_string());
         }
 
         let mut bit_pos = 0usize;
         for j in 0..64usize {
             let q8 = q_row[j];
-            let bw = subfmt7_pb_bits_for_q8(q8, p_bits, w_raw);
+            let bw = plane_b_residual_bits_for_i8(q8, p_bits, w_raw);
             let byte_p = cb_body_off + (bit_pos >> 3);
             let sh_b = (bit_pos & 7) as u32;
-            let lo64 = read_u64_clamped(pb_slice, byte_p, blk_end) as u128;
+            let lo64 = read_u64_clamped(plane_b_slice, byte_p, blk_end) as u128;
             let hi8 = if byte_p + 8 < blk_end {
-                pb_slice[byte_p + 8] as u128
+                plane_b_slice[byte_p + 8] as u128
             } else {
                 0u128
             };
@@ -1253,7 +1274,7 @@ pub fn decode_subfmt7_split3_row_raw(
             } else {
                 (shifted as u64) & ((1u64 << bw) - 1)
             };
-            let raw = reconstruct_subfmt7_split3_elem_raw(
+            let raw = reconstruct_funnel_plane_b_elem_raw(
                 q8,
                 e_top,
                 val_bits,
@@ -1262,59 +1283,67 @@ pub fn decode_subfmt7_split3_row_raw(
                 bias,
                 max_normal_exp,
             )
-            .ok_or_else(|| "corrupt LPB7 reconstructed exponent".to_string())?;
+            .ok_or_else(|| "corrupt ExactFunnel Plane-B reconstructed exponent".to_string())?;
             out_raw[cb * 64 + j] = raw;
             bit_pos += bw as usize;
         }
         if bit_pos.div_ceil(8) != bit_bytes {
-            return Err("LPB7 blk_len_m1 mismatch against decoded bit-width sum".to_string());
+            return Err("ExactFunnel Plane-B blk_len_m1 mismatch against decoded bit-width sum".to_string());
         }
         cb_body_off = blk_end;
     }
     if row + 1 < m_rows {
         if cb_body_off != row_end {
-            return Err("LPB7 non-contiguous row bitstream boundary".to_string());
+            return Err("ExactFunnel Plane-B non-contiguous row bitstream boundary".to_string());
         }
     } else if row_end - cb_body_off >= 4 {
-        return Err("LPB7 excessive tail alignment padding".to_string());
+        return Err("ExactFunnel Plane-B excessive tail alignment padding".to_string());
     }
     Ok(())
 }
 
-/// Reconstruct one logical row `row` (`[0..k_cols)`) of `f64` weights from a paired `INT8` (`subfmt 7`)
-/// `Plane-A` and compact row-indexed `LPB7` `Plane-B` in `O(k_cols)`.
+/// Reconstruct one logical row `row` (`[0..k_cols)`) of `f64` weights from a paired swizzled
+/// `Plane-A` and compact row-indexed `Plane-B` in `O(k_cols)`.
 ///
 /// Used by: `crate::runtime::{linear_executor, embedding_executor}`.
-/// Calls: `decode_subfmt7_split3_row_raw`, `raw_elem_to_f64`.
-pub fn decode_subfmt7_split3_row_f64(
+/// Calls: `decode_funnel_plane_b_row_raw`, `raw_elem_to_f64`.
+pub fn decode_funnel_plane_b_row_f64(
     dtype: DtypeCode,
-    pa_slice: &[u8],
-    pb_slice: &[u8],
+    plane_a_slice: &[u8],
+    plane_b_slice: &[u8],
     m_rows: usize,
     k_cols: usize,
     row: usize,
     out_f64: &mut [f64],
 ) -> Result<(), String> {
     if out_f64.len() < k_cols {
-        return Err("out_f64 buffer too small in decode_subfmt7_split3_row_f64".to_string());
+        return Err("out_f64 buffer too small in decode_funnel_plane_b_row_f64".to_string());
     }
     let mut raw_row = vec![0u64; k_cols];
-    decode_subfmt7_split3_row_raw(dtype, pa_slice, pb_slice, m_rows, k_cols, row, &mut raw_row)?;
+    decode_funnel_plane_b_row_raw(
+        dtype,
+        plane_a_slice,
+        plane_b_slice,
+        m_rows,
+        k_cols,
+        row,
+        &mut raw_row,
+    )?;
     for c in 0..k_cols {
         out_f64[c] = raw_elem_to_f64(dtype, raw_row[c]);
     }
     Ok(())
 }
 
-/// Reconstruct all `m_rows * k_cols` raw IEEE-754 bytes from a paired `INT8` (`subfmt 7`) `Plane-A`
-/// and compact row-indexed `LPB7` `Plane-B` with `0`-bit loss (including `-0.0` and subnormals).
+/// Reconstruct all `m_rows * k_cols` raw IEEE-754 bytes from a paired swizzled `Plane-A`
+/// and compact row-indexed `Plane-B` with `0`-bit loss (including `-0.0` and subnormals).
 ///
-/// Used by: `crate::codec::cascade_selector::decode_tcas_v3_inner`.
-/// Calls: `decode_subfmt7_split3_row_raw`, `write_raw_elem_u64`.
-pub fn decode_subfmt7_split3_into_bytes(
+/// Used by: `crate::codec::cascade_selector::decode_bitlock_v3_inner`.
+/// Calls: `decode_funnel_plane_b_row_raw`, `write_raw_elem_u64`.
+pub fn decode_funnel_plane_b_into_bytes(
     dtype: DtypeCode,
-    pa_slice: &[u8],
-    pb_slice: &[u8],
+    plane_a_slice: &[u8],
+    plane_b_slice: &[u8],
     m_rows: usize,
     k_cols: usize,
     total_elems: usize,
@@ -1322,7 +1351,15 @@ pub fn decode_subfmt7_split3_into_bytes(
 ) -> Result<(), String> {
     let mut raw_row = vec![0u64; k_cols];
     for r in 0..m_rows {
-        decode_subfmt7_split3_row_raw(dtype, pa_slice, pb_slice, m_rows, k_cols, r, &mut raw_row)?;
+        decode_funnel_plane_b_row_raw(
+            dtype,
+            plane_a_slice,
+            plane_b_slice,
+            m_rows,
+            k_cols,
+            r,
+            &mut raw_row,
+        )?;
         let base = r * k_cols;
         for c in 0..k_cols {
             let idx = base + c;
@@ -1338,108 +1375,116 @@ pub fn decode_subfmt7_split3_into_bytes(
 /// Encode a large (`m_rows >= 1024`, `m_rows % 16 == 0`, `k_cols % 64 == 0`) floating-point
 /// `ExactFunnel` or dense `2D` matrix (`BF16`, `FP16`, `FP32`, or `FP64`) into a single `[16 x 64]`
 /// Wave32-swizzled `Plane-A` (`subfmt_a in {1, 2, 4, 5, 6, 7}`) paired with a compact row-indexed
-/// variable-width `LPB7` (`ENC_SPLIT3_BF16`) `Plane-B` placed strictly at the physical tail after
+/// variable-width (`ENC_SPLIT3_BF16`) `Plane-B` placed strictly at the physical tail after
 /// `RowEnvelope`, `W_SUM`, and zero-copy `Lsi4GpuExecMeta` (`cand_payload.len() < native_bytes`).
 ///
-/// Mathematical exactness (`Rdna4SubformatsAndFunnel.lean::funnel_multidtype_plane_a_and_fp64_lpb7_exact`):
+/// Mathematical exactness (`Rdna4SubformatsAndFunnel.lean::funnel_multidtype_plane_a_and_fp64_plane_b_exact`):
 /// 1. Unified `EXP8_16` `exp_bias = 141`: `e_top = ((mx_exp - bias) + (141 - max_m)).clamp(1, 254)`
 ///    (`max_m = 2` / `+139` / `1 <= |q_a| <= 7` for `4`-bit `subfmt {1, 2}`, `max_m = 6` / `+135` /
 ///    `1 <= |q_a| <= 127` for `8`-bit `subfmt {4, 5, 6, 7}`, with `TILE_SCALE_BF16_PAIR_16` `sc_hi = 16 * sc_lo`
 ///    and `e_top in 15..=250` on `subfmt 4`).
 /// 2. Every candidate `q_a != 0` (including after top-2 magnitude quad selection on `2:4` sparse
-///    `subfmt {1, 4, 5}`) is verified against `reconstruct_subfmt7_split3_elem_raw == Some(raw)`;
+///    `subfmt {1, 4, 5}`) is verified against `reconstruct_funnel_plane_b_elem_raw == Some(raw)`;
 ///    any dropped or out-of-window lane sets `q_a = 0` and stores its full `w_raw` bits in `Plane-B`.
 /// 3. Each `64`-column block stores `1`-byte biased byte length `(bit_bytes - blk_len_bias)`
 ///    (`blk_len_bias = 257` for `FP64` `w_raw == 64` in `368..=512 B`, `1` otherwise in `8..=256 B`).
 ///
-/// Used by: `try_encode_v3_subfmt7_two_plane_funnel_grid`, `try_encode_v3_two_plane_funnel_grid`, and tests.
-/// Calls: `subfmt7_split3_dtype_params`, `is_supported_lpb7_plane_a_subfmt`, `read_raw_elem_u64`,
-/// `raw_elem_to_f64`, `reconstruct_subfmt7_split3_elem_raw`, `peel_signed_coarse_plus_s4`,
-/// `pack_swizzled_lpb7_plane_a_tile`, `write_swizzled_plane_logical_dims`, `assemble_v3_payload`,
+/// Used by: `try_encode_v3_funnel_grid_default_subfmts`, `try_encode_v3_two_plane_funnel_grid`, and tests.
+/// Calls: `funnel_plane_b_dtype_params`, `is_supported_funnel_plane_a_subfmt`, `read_raw_elem_u64`,
+/// `raw_elem_to_f64`, `reconstruct_funnel_plane_b_elem_raw`, `peel_signed_coarse_plus_s4`,
+/// `pack_swizzled_funnel_plane_a_tile`, `write_swizzled_plane_logical_dims`, `assemble_v3_payload`,
 /// `compute_scale_folded_row_err_next_up`, `try_attach_gpu_exec_meta_to_payload`.
-pub fn encode_v3_multidtype_lpb7_funnel_grid(
-    spec: &TcasV3EncodeSpec,
+pub fn encode_v3_funnel_grid(
+    spec: &BitLockV3EncodeSpec,
     eff_mode: AccuracyMode,
     work_buf: &[u8],
     m_rows: usize,
     k_cols: usize,
     subfmt_a: u8,
-) -> Result<Option<TcasV3Encoded>, String> {
+) -> Result<Option<BitLockV3Encoded>, String> {
     if spec.tied_embed_lm_head {
         return Ok(None);
     }
     let dtype = spec.native_dtype;
     let Some((e_bits, p_bits, bias, w_raw, max_normal_exp, float_tier_u8)) =
-        subfmt7_split3_dtype_params(dtype)
+        funnel_plane_b_dtype_params(dtype)
     else {
         return Ok(None);
     };
-    if !is_supported_lpb7_plane_a_subfmt(subfmt_a) {
+    if !is_supported_funnel_plane_a_subfmt(subfmt_a) {
         return Ok(None);
     }
-    let (pa_tier, pa_elem_dt, pa_enc, va_slices, aux_stride_64, scale_fmt, max_m, max_pos_qa) =
-        match subfmt_a {
-            TILE_SUBFMT_T1_SWMMAC_IU4_2OF4 => (
-                TopsTierV3::T1Sparse2of4,
-                DtypeCode::I4,
-                ENC_SPARSE_2OF4,
-                1u8,
-                2u8,
-                TILE_SCALE_EXP8_16,
-                2i32,
-                7i8,
-            ),
-            TILE_SUBFMT_T2_WMMA_IU4_DENSE => (
-                TopsTierV3::T2H64Slice1OrFp4,
-                DtypeCode::I4,
-                ENC_MULTI_SLICE_INT4,
-                2u8,
-                0u8,
-                TILE_SCALE_EXP8_16,
-                2i32,
-                7i8,
-            ),
-            TILE_SUBFMT_T3_SPARSE_FINE_IU4 => (
-                TopsTierV3::T3H64FineSlice,
-                DtypeCode::I4,
-                ENC_FINE_SLICE_2OF4,
-                3u8,
-                2u8,
-                TILE_SCALE_BF16_PAIR_16,
-                6i32,
-                119i8,
-            ),
-            TILE_SUBFMT_T4_SWMMAC_IU8_2OF4 => (
-                TopsTierV3::T4H64DualInt4Or8Bit,
-                DtypeCode::I8,
-                ENC_SWIZZLED_INT8,
-                2u8,
-                2u8,
-                TILE_SCALE_EXP8_16,
-                6i32,
-                127i8,
-            ),
-            TILE_SUBFMT_T4_DUAL_S4U4_SWMMAC => (
-                TopsTierV3::T4H64DualInt4Or8Bit,
-                DtypeCode::I4,
-                ENC_MULTI_SLICE_INT4,
-                4u8,
-                0u8,
-                TILE_SCALE_EXP8_16,
-                6i32,
-                127i8,
-            ),
-            _ => (
-                TopsTierV3::T4H64DualInt4Or8Bit,
-                DtypeCode::I8,
-                ENC_SWIZZLED_INT8,
-                4u8,
-                0u8,
-                TILE_SCALE_EXP8_16,
-                6i32,
-                127i8,
-            ),
-        };
+    let (
+        pa_tier,
+        pa_elem_dt,
+        pa_enc,
+        weight_slice_count,
+        aux_stride_64,
+        scale_fmt,
+        max_m,
+        max_pos_qa,
+    ) = match subfmt_a {
+        TILE_SUBFMT_SPARSE_INT4_2OF4 => (
+            QuantTierV3::T1Sparse2of4,
+            DtypeCode::I4,
+            ENC_SPARSE_2OF4,
+            1u8,
+            2u8,
+            TILE_SCALE_EXP8_16,
+            2i32,
+            7i8,
+        ),
+        TILE_SUBFMT_DENSE_INT4_WMMA => (
+            QuantTierV3::T2H64Slice1OrFp4,
+            DtypeCode::I4,
+            ENC_MULTI_SLICE_INT4,
+            2u8,
+            0u8,
+            TILE_SCALE_EXP8_16,
+            2i32,
+            7i8,
+        ),
+        TILE_SUBFMT_SPARSE_FINE_INT4 => (
+            QuantTierV3::T3H64FineSlice,
+            DtypeCode::I4,
+            ENC_FINE_SLICE_2OF4,
+            3u8,
+            2u8,
+            TILE_SCALE_BF16_PAIR_16,
+            6i32,
+            119i8,
+        ),
+        TILE_SUBFMT_SPARSE_INT8_2OF4 => (
+            QuantTierV3::T4H64DualInt4Or8Bit,
+            DtypeCode::I8,
+            ENC_SWIZZLED_INT8,
+            2u8,
+            2u8,
+            TILE_SCALE_EXP8_16,
+            6i32,
+            127i8,
+        ),
+        TILE_SUBFMT_DUAL_S4U4_INT8 => (
+            QuantTierV3::T4H64DualInt4Or8Bit,
+            DtypeCode::I4,
+            ENC_MULTI_SLICE_INT4,
+            4u8,
+            0u8,
+            TILE_SCALE_EXP8_16,
+            6i32,
+            127i8,
+        ),
+        _ => (
+            QuantTierV3::T4H64DualInt4Or8Bit,
+            DtypeCode::I8,
+            ENC_SWIZZLED_INT8,
+            4u8,
+            0u8,
+            TILE_SCALE_EXP8_16,
+            6i32,
+            127i8,
+        ),
+    };
     if !spec
         .disabled_dtypes
         .allows_swizzled_subfmt(subfmt_a, pa_elem_dt as u8)
@@ -1450,20 +1495,20 @@ pub fn encode_v3_multidtype_lpb7_funnel_grid(
         return Ok(None);
     }
     let native_bytes = work_buf.len();
-    let blks_per_row = k_cols / 64;
-    let total_b64 = m_rows * blks_per_row;
+    let blocks_per_row = k_cols / 64;
+    let total_b64 = m_rows * blocks_per_row;
     let tiles_m = m_rows / 16;
-    let total_tiles = tiles_m * blks_per_row;
+    let total_tiles = tiles_m * blocks_per_row;
     let e_mask = (1u64 << e_bits) - 1;
     let p_mask = (1u64 << p_bits) - 1;
     let need_wsum = (spec.companion_flags & DESC_FLAG_HAS_QZEROS) != 0;
 
-    let va_stride = (va_slices as usize) * 256;
+    let weight_slice_stride = (weight_slice_count as usize) * 256;
     let aux_stride = (aux_stride_64 as usize) * 64;
     let sc_stride = tile_scale_stride_bytes(scale_fmt);
-    let va_offset = 256usize;
-    let va_len = total_tiles * va_stride;
-    let aux_offset = va_offset + va_len;
+    let weight_slice_offset = 256usize;
+    let weight_slice_len = total_tiles * weight_slice_stride;
+    let aux_offset = weight_slice_offset + weight_slice_len;
     let aux_len = total_tiles * aux_stride;
     let scale_offset = aux_offset + aux_len;
     let scale_len = total_tiles * sc_stride;
@@ -1477,11 +1522,11 @@ pub fn encode_v3_multidtype_lpb7_funnel_grid(
         magic: V3_TILE_PLANE_MAGIC,
         subfmt: subfmt_a,
         scale_fmt,
-        va_slices,
+        weight_slice_count,
         aux_stride_64,
         tile_count: total_tiles as u32,
-        blks_per_row: blks_per_row as u32,
-        va_offset: va_offset as u32,
+        blocks_per_row: blocks_per_row as u32,
+        weight_slice_offset: weight_slice_offset as u32,
         scale_offset: scale_offset as u32,
         aux_offset: aux_offset as u32,
         idx_offset: 0,
@@ -1498,9 +1543,9 @@ pub fn encode_v3_multidtype_lpb7_funnel_grid(
     }
     let mut pb_data = Vec::with_capacity((native_bytes / 2).max(pb_row0_off + 64));
     pb_data.resize(pb_row0_off, 0u8);
-    pb_data[0..4].copy_from_slice(&LSI4_SUBFMT7_SPLIT3_PB_MAGIC.to_le_bytes());
+    pb_data[0..4].copy_from_slice(&LSI4_FUNNEL_PLANE_B_RESIDUAL_MAGIC.to_le_bytes());
     pb_data[4..8].copy_from_slice(&(m_rows as u32).to_le_bytes());
-    pb_data[8..12].copy_from_slice(&(blks_per_row as u32).to_le_bytes());
+    pb_data[8..12].copy_from_slice(&(blocks_per_row as u32).to_le_bytes());
     pb_data[12..16].copy_from_slice(&0u32.to_le_bytes());
     let mut pb_row_offs = vec![0u32; m_rows + 1];
 
@@ -1514,11 +1559,11 @@ pub fn encode_v3_multidtype_lpb7_funnel_grid(
         Vec::new()
     };
 
-    let mut tile_q8_buf = vec![[[0i8; 64]; 16]; blks_per_row];
-    let mut tile_etop_buf = vec![[0u8; 16]; blks_per_row];
+    let mut tile_q8_buf = vec![[[0i8; 64]; 16]; blocks_per_row];
+    let mut tile_etop_buf = vec![[0u8; 16]; blocks_per_row];
     let max_aq: u32 = if max_m == 2 { 7u32 } else { 127u32 };
     let etop_offset: i32 = 141 - max_m;
-    let (etop_lo, etop_hi) = if subfmt_a == TILE_SUBFMT_T3_SPARSE_FINE_IU4 {
+    let (etop_lo, etop_hi) = if subfmt_a == TILE_SUBFMT_SPARSE_FINE_INT4 {
         (15i32, 250i32)
     } else {
         (1i32, 254i32)
@@ -1532,8 +1577,8 @@ pub fn encode_v3_multidtype_lpb7_funnel_grid(
                 return Ok(None);
             }
             pb_row_offs[row] = pb_data.len() as u32;
-            for cb in 0..blks_per_row {
-                let blk64 = row * blks_per_row + cb;
+            for cb in 0..blocks_per_row {
+                let blk64 = row * blocks_per_row + cb;
                 let base_elem = blk64 * 64;
                 let mut raw64 = [0u64; 64];
                 let mut vals64 = [0.0f64; 64];
@@ -1600,7 +1645,7 @@ pub fn encode_v3_multidtype_lpb7_funnel_grid(
                                     let cand_q8 = if sign != 0 { -(aq as i8) } else { aq as i8 };
                                     if cand_q8 <= max_pos_qa {
                                         let cand_val = mant & ((1u64 << lo_b) - 1);
-                                        if reconstruct_subfmt7_split3_elem_raw(
+                                        if reconstruct_funnel_plane_b_elem_raw(
                                             cand_q8,
                                             e_top,
                                             cand_val,
@@ -1629,15 +1674,15 @@ pub fn encode_v3_multidtype_lpb7_funnel_grid(
                 // dropping excess active lanes cleanly to `q_a = 0` (`bw = w_raw` in `Plane-B`).
                 if matches!(
                     subfmt_a,
-                    TILE_SUBFMT_T1_SWMMAC_IU4_2OF4
-                        | TILE_SUBFMT_T3_SPARSE_FINE_IU4
-                        | TILE_SUBFMT_T4_SWMMAC_IU8_2OF4
+                    TILE_SUBFMT_SPARSE_INT4_2OF4
+                        | TILE_SUBFMT_SPARSE_FINE_INT4
+                        | TILE_SUBFMT_SPARSE_INT8_2OF4
                 ) {
                     for q in 0..16usize {
                         let qb = q * 4;
                         let mut active_lanes: Vec<(usize, f64)> = Vec::with_capacity(4);
                         for l in 0..4usize {
-                            let is_active = if subfmt_a == TILE_SUBFMT_T3_SPARSE_FINE_IU4 {
+                            let is_active = if subfmt_a == TILE_SUBFMT_SPARSE_FINE_INT4 {
                                 let (_, lo_s4) =
                                     peel_signed_coarse_plus_s4(q8_signed[qb + l] as i32);
                                 lo_s4 != 0
@@ -1668,7 +1713,7 @@ pub fn encode_v3_multidtype_lpb7_funnel_grid(
                     let chosen_q8 = q8_signed[j];
                     debug_assert_eq!(
                         pb_widths[j] as u32,
-                        subfmt7_pb_bits_for_q8(chosen_q8, p_bits, w_raw)
+                        plane_b_residual_bits_for_i8(chosen_q8, p_bits, w_raw)
                     );
                     let w_a = if chosen_q8 == 0 || e_top == 0 {
                         0.0f64
@@ -1719,9 +1764,9 @@ pub fn encode_v3_multidtype_lpb7_funnel_grid(
             }
         }
 
-        for cb in 0..blks_per_row {
-            let tile_id = tm * blks_per_row + cb;
-            pack_swizzled_lpb7_plane_a_tile(
+        for cb in 0..blocks_per_row {
+            let tile_id = tm * blocks_per_row + cb;
+            pack_swizzled_funnel_plane_a_tile(
                 &shdr,
                 &mut pdata_a,
                 tile_id,
@@ -1773,9 +1818,9 @@ pub fn encode_v3_multidtype_lpb7_funnel_grid(
     }
 
     let pb_bytes_padded = (pb_data.len() + pad8(pb_data.len())) as u64;
-    let float_tier = TopsTierV3::from_u8(float_tier_u8).unwrap_or(TopsTierV3::T5Bf16OrFp16);
+    let float_tier = QuantTierV3::from_u8(float_tier_u8).unwrap_or(QuantTierV3::T5Bf16OrFp16);
     let tier_mask: u8 = (1u8 << (pa_tier as u8)) | (1u8 << float_tier_u8);
-    let mut stats = TopsTierV3Stats::default();
+    let mut stats = QuantTierV3Stats::default();
     stats.native_bytes = native_bytes as u64;
     stats.total_blocks = total_b64 as u64;
     stats.total_elements = (m_rows * k_cols) as u64;
@@ -1786,7 +1831,7 @@ pub fn encode_v3_multidtype_lpb7_funnel_grid(
     let mut planes = Vec::with_capacity(4);
     planes.push(PlaneBuild {
         tier_id: pa_tier as u8,
-        plane_flags: PLANE_FLAG_SWIZZLED_EV_OD,
+        plane_flags: PLANE_FLAG_SWIZZLED_EVEN_ODD,
         elem_dtype: pa_elem_dt as u8,
         encoding: pa_enc,
         elem_count: (total_tiles * 1024) as u32,
@@ -1802,18 +1847,18 @@ pub fn encode_v3_multidtype_lpb7_funnel_grid(
     });
 
     let mut desc_flags =
-        spec.companion_flags | DESC_FLAG_EV_OD_SINGLEBUF | DESC_FLAG_HAS_SIMHASH_FUNNEL;
+        spec.companion_flags | DESC_FLAG_EVEN_ODD_SINGLEBUF | DESC_FLAG_HAS_SIMHASH_FUNNEL;
     if spec.bitwise_strict {
         desc_flags |= DESC_FLAG_STRICT;
     }
     if spec.tied_embed_lm_head {
         desc_flags |= DESC_FLAG_TIED_EMBED_LM_HEAD;
     }
-    if (spec.post_scale_s_down - 1.0).abs() > 0.0 {
-        desc_flags |= DESC_FLAG_HAS_POST_SCALE_S_DOWN;
+    if (spec.post_scale_f32 - 1.0).abs() > 0.0 {
+        desc_flags |= DESC_FLAG_HAS_POST_SCALE;
     }
     if RuntimeIntPrecisionTier::select(dtype as u8, spec.activation_dtype).uses_bfp24() {
-        desc_flags |= DESC_FLAG_USE_24_XLO;
+        desc_flags |= DESC_FLAG_USE_24BIT_ACT_LOW;
     }
     if need_wsum {
         let mut ws_data = Vec::with_capacity(total_b64 * 4);
@@ -1866,7 +1911,7 @@ pub fn encode_v3_multidtype_lpb7_funnel_grid(
         });
     let row_err_next_up = compute_scale_folded_row_err_next_up(
         &row_err_l2_f64,
-        spec.tensor_scale_s2,
+        spec.tensor_scale_secondary,
         opt_row_scales.as_deref(),
     );
     let mut cand_desc = TensorRuntimeDesc {
@@ -1874,7 +1919,7 @@ pub fn encode_v3_multidtype_lpb7_funnel_grid(
         role: spec.role as u8,
         native_dtype: dtype as u8,
         transform_kind: TransformKind::None as u8,
-        encoding_variant: EncodingVariant::Baost4Clz as u8,
+        encoding_variant: EncodingVariant::BitAlignedOctave2of4Clz as u8,
         accuracy_mode: eff_mode as u8,
         residency_hint: ResidencyHint::VramHotPlaneA as u8,
         flags: desc_flags,
@@ -1886,8 +1931,8 @@ pub fn encode_v3_multidtype_lpb7_funnel_grid(
         num_experts: spec.num_experts.max(1),
         disabled_dtypes_mask: spec.disabled_dtypes.0,
         sign_seed_u64: spec.sign_seed_u64,
-        tensor_scale_s2: spec.tensor_scale_s2,
-        post_scale_f32: spec.post_scale_s_down,
+        tensor_scale_secondary: spec.tensor_scale_secondary,
+        post_scale_f32: spec.post_scale_f32,
         input_scale_f32: spec.input_scale,
         downstream_alpha_f32: spec.downstream_alpha,
         planes_byte_len: cand_payload.len() as u64,
@@ -1914,7 +1959,7 @@ pub fn encode_v3_multidtype_lpb7_funnel_grid(
     cand_desc.planes_byte_len = cand_payload.len() as u64;
     let pa_bytes = (cand_payload.len() as u64).saturating_sub(pb_bytes_padded);
     let legacy_stats = stats.to_legacy_stats(dtype == DtypeCode::F64);
-    Ok(Some(TcasV3Encoded {
+    Ok(Some(BitLockV3Encoded {
         desc: cand_desc,
         payload: cand_payload,
         tier_stats: stats,
@@ -1924,19 +1969,19 @@ pub fn encode_v3_multidtype_lpb7_funnel_grid(
     }))
 }
 
-/// Default `LPB7` wrapper around `encode_v3_multidtype_lpb7_funnel_grid` for `m_rows >= 1024`
+/// Default wrapper around `encode_v3_funnel_grid` for `m_rows >= 1024`
 /// untied vocabulary heads (`!spec.tied_embed_lm_head` across `BF16`, `FP16`, `FP32`, and `FP64`)
 /// and dense `2D` projections (`subfmt {1, 2, 4, 5, 6, 7}`).
 ///
 /// Used by: `try_encode_v3_two_plane_funnel_grid`.
-/// Calls: `encode_v3_multidtype_lpb7_funnel_grid`.
-fn try_encode_v3_subfmt7_two_plane_funnel_grid(
-    spec: &TcasV3EncodeSpec,
+/// Calls: `encode_v3_funnel_grid`.
+fn try_encode_v3_funnel_grid_default_subfmts(
+    spec: &BitLockV3EncodeSpec,
     eff_mode: AccuracyMode,
     work_buf: &[u8],
     m_rows: usize,
     k_cols: usize,
-) -> Result<Option<TcasV3Encoded>, String> {
+) -> Result<Option<BitLockV3Encoded>, String> {
     let min_funnel_m =
         if spec.role == crate::codec::descriptor_types::TensorRole::LinearWeight2D {
             256usize
@@ -1947,24 +1992,24 @@ fn try_encode_v3_subfmt7_two_plane_funnel_grid(
         return Ok(None);
     }
     if spec.disabled_dtypes.allows_dtype_code(DtypeCode::I8) {
-        return encode_v3_multidtype_lpb7_funnel_grid(
+        return encode_v3_funnel_grid(
             spec,
             eff_mode,
             work_buf,
             m_rows,
             k_cols,
-            TILE_SUBFMT_T4_WMMA_IU8_DENSE,
+            TILE_SUBFMT_DENSE_INT8,
         );
     }
     if spec.role != crate::codec::descriptor_types::TensorRole::EmbedOrTiedLmHead {
         for sf in [
-            TILE_SUBFMT_T4_DUAL_S4U4_SWMMAC,
-            TILE_SUBFMT_T3_SPARSE_FINE_IU4,
-            TILE_SUBFMT_T2_WMMA_IU4_DENSE,
-            TILE_SUBFMT_T1_SWMMAC_IU4_2OF4,
+            TILE_SUBFMT_DUAL_S4U4_INT8,
+            TILE_SUBFMT_SPARSE_FINE_INT4,
+            TILE_SUBFMT_DENSE_INT4_WMMA,
+            TILE_SUBFMT_SPARSE_INT4_2OF4,
         ] {
             if let Some(enc) =
-                encode_v3_multidtype_lpb7_funnel_grid(spec, eff_mode, work_buf, m_rows, k_cols, sf)?
+                encode_v3_funnel_grid(spec, eff_mode, work_buf, m_rows, k_cols, sf)?
             {
                 return Ok(Some(enc));
             }
@@ -1978,25 +2023,25 @@ fn try_encode_v3_subfmt7_two_plane_funnel_grid(
 /// (`BF16`, `FP16`, `FP32`, `FP64`), returning `Ok(None)` if non-finite values are present or if total
 /// bytes do not shrink `work_buf.len()`.
 ///
-/// Mathematical exactness: Evaluates `[16 x 64]` Wave32-swizzled `LPB7` on large (`m_rows >= 1024 && m_rows % 16 == 0`)
+/// Mathematical exactness: Evaluates `[16 x 64]` Wave32-swizzled `Plane-B` on large (`m_rows >= 1024 && m_rows % 16 == 0`)
 /// untied (`!spec.tied_embed_lm_head`) vocabulary heads and dense `2D` projections (`>= 1,024`-row non-`FP64`
-/// `tied_embed_lm_head` tables route to `[16 x 64]` swizzled Wave32 tiles in `cascade_selector.rs:3717` for
+/// `tied_embed_lm_head` tables route to `[16 x 64]` swizzled Wave32 tiles in `cascade_selector.rs` for
 /// `100%` GPU-resident `embed_gather` + Matrix-Core `lm_head` on locked HIP and Vulkan, while `< 1,024`-row and
 /// `FP64` heads use `ENC_SPLIT3_BF16` block-64 `ExactFunnel`),
 /// placing `Plane-B` strictly at the physical tail and storing `res_sq` rounded strictly upward twice
 /// (`next_up().next_up()`) so `FP32` GPU pruning never underestimates row error.
 ///
-/// Used by: `crate::codec::cascade_selector::encode_tcas_v3`.
-/// Calls: `try_encode_v3_subfmt7_two_plane_funnel_grid`, `float_exp_delta_params`, `TopsTierV3::from_u8`,
+/// Used by: `crate::codec::cascade_selector::encode_bitlock_v3`.
+/// Calls: `try_encode_v3_funnel_grid_default_subfmts`, `float_exp_delta_params`, `QuantTierV3::from_u8`,
 /// `read_raw_elem_u64`, `raw_elem_to_f64`, `encode_exp_delta_two_plane_with_de_bits`,
 /// `try_encode_exp_delta_two_plane_block64`, `pack_indexed_tier_plane`, `pad8`, `assemble_v3_payload`.
 pub(crate) fn try_encode_v3_two_plane_funnel_grid(
-    spec: &TcasV3EncodeSpec,
+    spec: &BitLockV3EncodeSpec,
     eff_mode: AccuracyMode,
     work_buf: &[u8],
     m_rows: usize,
     k_cols: usize,
-) -> Result<Option<TcasV3Encoded>, String> {
+) -> Result<Option<BitLockV3Encoded>, String> {
     let dtype = spec.native_dtype;
     let min_funnel_m =
         if spec.role == crate::codec::descriptor_types::TensorRole::LinearWeight2D {
@@ -2019,19 +2064,19 @@ pub(crate) fn try_encode_v3_two_plane_funnel_grid(
         {
             return Ok(None);
         }
-        if let Some(sub7) =
-            try_encode_v3_subfmt7_two_plane_funnel_grid(spec, eff_mode, work_buf, m_rows, k_cols)?
+        if let Some(funnel_enc) =
+            try_encode_v3_funnel_grid_default_subfmts(spec, eff_mode, work_buf, m_rows, k_cols)?
         {
-            return Ok(Some(sub7));
+            return Ok(Some(funnel_enc));
         }
     }
     let Some((_, p_bits, _, _, float_tier_u8)) = float_exp_delta_params(dtype) else {
         return Ok(None);
     };
-    let float_tier = TopsTierV3::from_u8(float_tier_u8).unwrap_or(TopsTierV3::T5Bf16OrFp16);
+    let float_tier = QuantTierV3::from_u8(float_tier_u8).unwrap_or(QuantTierV3::T5Bf16OrFp16);
     let native_bytes = work_buf.len();
     let num_blocks = (m_rows * k_cols) / 64;
-    let blks_per_row = k_cols / 64;
+    let blocks_per_row = k_cols / 64;
 
     let mut all_raw = vec![[0u64; 64]; num_blocks];
     let mut all_vals = vec![[0.0f64; 64]; num_blocks];
@@ -2043,7 +2088,7 @@ pub(crate) fn try_encode_v3_two_plane_funnel_grid(
     let mut can_uniform_de4 = num_blocks > 0;
 
     for blk in 0..num_blocks {
-        let row = blk / blks_per_row;
+        let row = blk / blocks_per_row;
         let base = blk * 64;
         let mut z = true;
         let mut ws = 0.0f64;
@@ -2078,11 +2123,17 @@ pub(crate) fn try_encode_v3_two_plane_funnel_grid(
     let gamma_k = ku / (1.0 - ku).max(0.5);
     let need_wsum = (spec.companion_flags & DESC_FLAG_HAS_QZEROS) != 0;
 
-    let build_candidate =
-        |force_de_bits: Option<u32>| -> Option<(Vec<u8>, TopsTierV3Stats, u8, u16, u64, Vec<f64>)> {
-            let mut row_diff_sq = vec![0.0f64; m_rows];
-            let mut row_wa_mid_sq = vec![0.0f64; m_rows];
-            let mut stats = TopsTierV3Stats::default();
+    let build_candidate = |force_de_bits: Option<u32>| -> Option<(
+        Vec<u8>,
+        QuantTierV3Stats,
+        u8,
+        u16,
+        u64,
+        Vec<f64>,
+    )> {
+        let mut row_diff_sq = vec![0.0f64; m_rows];
+        let mut row_wa_mid_sq = vec![0.0f64; m_rows];
+        let mut stats = QuantTierV3Stats::default();
             stats.native_bytes = native_bytes as u64;
             let mut tier_mask: u8 = 0;
             let mut planes = Vec::with_capacity(4);
@@ -2107,7 +2158,7 @@ pub(crate) fn try_encode_v3_two_plane_funnel_grid(
                         encode_exp_delta_two_plane_with_de_bits(dtype, &all_raw[blk], de_b, true)?;
                     debug_assert_eq!(ba.len(), sa);
                     debug_assert_eq!(bb.len(), sb);
-                    let row = blk / blks_per_row;
+                    let row = blk / blocks_per_row;
                     for j in 0..64 {
                         let d = all_vals[blk][j] - w_a_mid[j];
                         row_diff_sq[row] += d * d;
@@ -2148,14 +2199,14 @@ pub(crate) fn try_encode_v3_two_plane_funnel_grid(
 
                 for blk in 0..num_blocks {
                     if all_zero_blk[blk] {
-                        tier_mask |= 1 << (TopsTierV3::T0Zero as u8);
-                        stats.record_block(TopsTierV3::T0Zero, 64, 0, false);
+                        tier_mask |= 1 << (QuantTierV3::T0Zero as u8);
+                        stats.record_block(QuantTierV3::T0Zero, 64, 0, false);
                         continue;
                     }
                     let (ba, bb, w_a_mid) =
                         try_encode_exp_delta_two_plane_block64(dtype, &all_raw[blk])?;
 
-                    let row = blk / blks_per_row;
+                    let row = blk / blocks_per_row;
                     for j in 0..64 {
                         let d = all_vals[blk][j] - w_a_mid[j];
                         row_diff_sq[row] += d * d;
@@ -2275,8 +2326,8 @@ pub(crate) fn try_encode_v3_two_plane_funnel_grid(
             if spec.tied_embed_lm_head {
                 desc_flags |= DESC_FLAG_TIED_EMBED_LM_HEAD;
             }
-            if (spec.post_scale_s_down - 1.0).abs() > 0.0 {
-                desc_flags |= DESC_FLAG_HAS_POST_SCALE_S_DOWN;
+            if (spec.post_scale_f32 - 1.0).abs() > 0.0 {
+                desc_flags |= DESC_FLAG_HAS_POST_SCALE;
             }
             if need_wsum {
                 let mut ws_data = Vec::with_capacity(num_blocks * 4);
@@ -2337,7 +2388,7 @@ pub(crate) fn try_encode_v3_two_plane_funnel_grid(
         });
     let uses_bfp24 = RuntimeIntPrecisionTier::select(dtype as u8, spec.activation_dtype).uses_bfp24();
 
-    let mut best: Option<(bool, Vec<u8>, TopsTierV3Stats, TensorRuntimeDesc, u64)> = None;
+    let mut best: Option<(bool, Vec<u8>, QuantTierV3Stats, TensorRuntimeDesc, u64)> = None;
     for mode_de in [Some(3u32), Some(4u32), None] {
         if mode_de == Some(3) && !can_uniform_de3 {
             continue;
@@ -2351,11 +2402,11 @@ pub(crate) fn try_encode_v3_two_plane_funnel_grid(
             continue;
         };
         if uses_bfp24 {
-            desc_flags |= DESC_FLAG_USE_24_XLO;
+            desc_flags |= DESC_FLAG_USE_24BIT_ACT_LOW;
         }
         let row_err_next_up = compute_scale_folded_row_err_next_up(
             &row_err_l2_f64,
-            spec.tensor_scale_s2,
+            spec.tensor_scale_secondary,
             opt_row_scales.as_deref(),
         );
         let mut cand_desc = TensorRuntimeDesc {
@@ -2363,7 +2414,7 @@ pub(crate) fn try_encode_v3_two_plane_funnel_grid(
             role: spec.role as u8,
             native_dtype: dtype as u8,
             transform_kind: TransformKind::None as u8,
-            encoding_variant: EncodingVariant::Baost4Clz as u8,
+            encoding_variant: EncodingVariant::BitAlignedOctave2of4Clz as u8,
             accuracy_mode: eff_mode as u8,
             residency_hint: ResidencyHint::VramHotPlaneA as u8,
             flags: desc_flags,
@@ -2375,8 +2426,8 @@ pub(crate) fn try_encode_v3_two_plane_funnel_grid(
             num_experts: spec.num_experts.max(1),
             disabled_dtypes_mask: spec.disabled_dtypes.0,
             sign_seed_u64: spec.sign_seed_u64,
-            tensor_scale_s2: spec.tensor_scale_s2,
-            post_scale_f32: spec.post_scale_s_down,
+            tensor_scale_secondary: spec.tensor_scale_secondary,
+            post_scale_f32: spec.post_scale_f32,
             input_scale_f32: spec.input_scale,
             downstream_alpha_f32: spec.downstream_alpha,
             planes_byte_len: cand_payload.len() as u64,
@@ -2422,7 +2473,7 @@ pub(crate) fn try_encode_v3_two_plane_funnel_grid(
     };
     let pa_bytes = (payload.len() as u64).saturating_sub(pb_bytes_padded);
     let legacy_stats = stats.to_legacy_stats(dtype == DtypeCode::F64);
-    Ok(Some(TcasV3Encoded {
+    Ok(Some(BitLockV3Encoded {
         desc,
         payload,
         tier_stats: stats,
@@ -2434,31 +2485,31 @@ pub(crate) fn try_encode_v3_two_plane_funnel_grid(
 
 /// Encode an untied input token-embedding matrix `[m_rows, k_cols]` (`k_cols % 64 == 0`,
 /// `role == EmbedOrTiedLmHead`, `enable_exact_funnel == false`) into a direct single-plane `O(1)`
-/// row-indexed `ENC_BAOST4_CLZ_KB1` layout with zero funnel sidebands.
+/// row-indexed `ENC_BIT_ALIGNED_OCTAVE_2OF4_CLZ` layout with zero funnel sidebands.
 ///
 /// Mathematical exactness: Evaluates uniform fixed-stride maskless `de_bits in {3, 4}` (yielding
-/// unindexed `O(1)` byte-offset addressing `offset = plane_base + (row * blks_per_row + col_blk) * stride`
+/// unindexed `O(1)` byte-offset addressing `offset = plane_base + (row * blocks_per_row + col_blk) * stride`
 /// on both GPU `lsi4_v3_embed_gather_gpu` and CPU `decode_row_from_v3_payload`) alongside adaptive
-/// lossless `ENC_BAOST4_CLZ_KB1` (`T0` zero + variable exponent-delta blocks, with exact raw fallback
+/// lossless `ENC_BIT_ALIGNED_OCTAVE_2OF4_CLZ` (`T0` zero + variable exponent-delta blocks, with exact raw fallback
 /// on non-finite blocks), picking the smallest lossless payload strictly below `native_bytes` and
 /// emitting `0` `PLANE_TIER_ROW_ENVELOPE`, `0` `PLANE_FLAG_PLANE_B`, and `0` `DESC_FLAG_HAS_SIMHASH_FUNNEL`.
 ///
 /// Used by: `crate::codec::cascade_selector::encode_v3_h64_grid`.
-/// Calls: `float_exp_delta_params`, `TopsTierV3::from_u8`, `read_raw_elem_u64`, `raw_elem_to_f64`,
+/// Calls: `float_exp_delta_params`, `QuantTierV3::from_u8`, `read_raw_elem_u64`, `raw_elem_to_f64`,
 /// `encode_exp_delta_single_with_de_bits`, `try_encode_exp_delta_single_block64`,
 /// `pack_indexed_tier_plane`, `assemble_v3_payload`.
 pub(crate) fn try_encode_v3_direct_o1_embed_grid(
-    spec: &TcasV3EncodeSpec,
+    spec: &BitLockV3EncodeSpec,
     eff_mode: AccuracyMode,
     work_buf: &[u8],
     m_rows: usize,
     k_cols: usize,
-) -> Result<Option<TcasV3Encoded>, String> {
+) -> Result<Option<BitLockV3Encoded>, String> {
     let dtype = spec.native_dtype;
     let Some((_, p_bits, w_bytes, _, float_tier_u8)) = float_exp_delta_params(dtype) else {
         return Ok(None);
     };
-    let float_tier = TopsTierV3::from_u8(float_tier_u8).unwrap_or(TopsTierV3::T5Bf16OrFp16);
+    let float_tier = QuantTierV3::from_u8(float_tier_u8).unwrap_or(QuantTierV3::T5Bf16OrFp16);
     let native_bytes = work_buf.len();
     let native_blk_bytes = 64 * w_bytes;
     let num_blocks = (m_rows * k_cols) / 64;
@@ -2512,11 +2563,11 @@ pub(crate) fn try_encode_v3_direct_o1_embed_grid(
     let need_wsum = (spec.companion_flags & DESC_FLAG_HAS_QZEROS) != 0;
 
     let build_candidate =
-        |force_de_bits: Option<u32>| -> Option<(Vec<u8>, TopsTierV3Stats, u8, u16)> {
+        |force_de_bits: Option<u32>| -> Option<(Vec<u8>, QuantTierV3Stats, u8, u16)> {
             if force_de_bits.is_some() && any_nonfinite {
                 return None;
             }
-            let mut stats = TopsTierV3Stats::default();
+            let mut stats = QuantTierV3Stats::default();
             stats.native_bytes = native_bytes as u64;
             let mut tier_mask: u8 = 0;
             let mut planes = Vec::with_capacity(3);
@@ -2541,7 +2592,7 @@ pub(crate) fn try_encode_v3_direct_o1_embed_grid(
                     tier_id: float_tier_u8,
                     plane_flags: 0,
                     elem_dtype: dtype as u8,
-                    encoding: ENC_BAOST4_CLZ_KB1,
+                    encoding: ENC_BIT_ALIGNED_OCTAVE_2OF4_CLZ,
                     elem_count: (num_blocks * 64) as u32,
                     data: flat,
                 });
@@ -2554,8 +2605,8 @@ pub(crate) fn try_encode_v3_direct_o1_embed_grid(
 
                 for blk in 0..num_blocks {
                     if all_zero_blk[blk] {
-                        tier_mask |= 1 << (TopsTierV3::T0Zero as u8);
-                        stats.record_block(TopsTierV3::T0Zero, 64, 0, false);
+                        tier_mask |= 1 << (QuantTierV3::T0Zero as u8);
+                        stats.record_block(QuantTierV3::T0Zero, 64, 0, false);
                         continue;
                     }
                     if all_finite_blk[blk] {
@@ -2586,9 +2637,9 @@ pub(crate) fn try_encode_v3_direct_o1_embed_grid(
                     let off = blk * native_blk_bytes;
                     rem_ids.push(blk as u32);
                     rem_bodies.push(work_buf[off..off + native_blk_bytes].to_vec());
-                    tier_mask |= 1 << (TopsTierV3::T7Fp64OrPassthrough as u8);
+                    tier_mask |= 1 << (QuantTierV3::T7Fp64OrPassthrough as u8);
                     stats.record_block(
-                        TopsTierV3::T7Fp64OrPassthrough,
+                        QuantTierV3::T7Fp64OrPassthrough,
                         64,
                         native_blk_bytes as u64,
                         false,
@@ -2606,7 +2657,7 @@ pub(crate) fn try_encode_v3_direct_o1_embed_grid(
                             tier_id: float_tier_u8,
                             plane_flags: 0,
                             elem_dtype: dtype as u8,
-                            encoding: ENC_BAOST4_CLZ_KB1,
+                            encoding: ENC_BIT_ALIGNED_OCTAVE_2OF4_CLZ,
                             elem_count: (num_blocks * 64) as u32,
                             data: flat,
                         });
@@ -2615,7 +2666,7 @@ pub(crate) fn try_encode_v3_direct_o1_embed_grid(
                             float_tier_u8,
                             0,
                             dtype as u8,
-                            ENC_BAOST4_CLZ_KB1,
+                            ENC_BIT_ALIGNED_OCTAVE_2OF4_CLZ,
                             &exp_ids,
                             &exp_bodies,
                             s,
@@ -2624,7 +2675,7 @@ pub(crate) fn try_encode_v3_direct_o1_embed_grid(
                 }
                 if !rem_ids.is_empty() {
                     planes.push(pack_indexed_tier_plane(
-                        TopsTierV3::T7Fp64OrPassthrough as u8,
+                        QuantTierV3::T7Fp64OrPassthrough as u8,
                         PLANE_FLAG_NATIVE_REMAINDER,
                         dtype as u8,
                         ENC_PASSTHROUGH,
@@ -2642,8 +2693,8 @@ pub(crate) fn try_encode_v3_direct_o1_embed_grid(
             if spec.tied_embed_lm_head {
                 desc_flags |= DESC_FLAG_TIED_EMBED_LM_HEAD;
             }
-            if (spec.post_scale_s_down - 1.0).abs() > 0.0 {
-                desc_flags |= DESC_FLAG_HAS_POST_SCALE_S_DOWN;
+            if (spec.post_scale_f32 - 1.0).abs() > 0.0 {
+                desc_flags |= DESC_FLAG_HAS_POST_SCALE;
             }
             if need_wsum {
                 let mut ws_data = Vec::with_capacity(num_blocks * 4);
@@ -2663,7 +2714,7 @@ pub(crate) fn try_encode_v3_direct_o1_embed_grid(
 
             let is_uniform_flat = planes.len() == 1
                 && (planes[0].plane_flags & PLANE_FLAG_SIDEBAND) == 0
-                && planes[0].encoding == ENC_BAOST4_CLZ_KB1
+                && planes[0].encoding == ENC_BIT_ALIGNED_OCTAVE_2OF4_CLZ
                 && (tier_mask & 1) == 0
                 && force_de_bits.is_some();
             let tag = if planes.is_empty() {
@@ -2681,7 +2732,7 @@ pub(crate) fn try_encode_v3_direct_o1_embed_grid(
             Some((payload, stats, tier_mask, desc_flags))
         };
 
-    let mut best: Option<(Vec<u8>, TopsTierV3Stats, u8, u16)> = None;
+    let mut best: Option<(Vec<u8>, QuantTierV3Stats, u8, u16)> = None;
     for mode_de in [Some(3u32), Some(4u32), None] {
         if mode_de == Some(3) && !can_uniform_de3 {
             continue;
@@ -2703,7 +2754,7 @@ pub(crate) fn try_encode_v3_direct_o1_embed_grid(
         return Ok(None);
     };
     if RuntimeIntPrecisionTier::select(dtype as u8, spec.activation_dtype).uses_bfp24() {
-        desc_flags |= DESC_FLAG_USE_24_XLO;
+        desc_flags |= DESC_FLAG_USE_24BIT_ACT_LOW;
     }
 
     let desc = TensorRuntimeDesc {
@@ -2711,7 +2762,7 @@ pub(crate) fn try_encode_v3_direct_o1_embed_grid(
         role: spec.role as u8,
         native_dtype: dtype as u8,
         transform_kind: TransformKind::None as u8,
-        encoding_variant: EncodingVariant::Baost4Clz as u8,
+        encoding_variant: EncodingVariant::BitAlignedOctave2of4Clz as u8,
         accuracy_mode: eff_mode as u8,
         residency_hint: ResidencyHint::Auto as u8,
         flags: desc_flags,
@@ -2723,15 +2774,15 @@ pub(crate) fn try_encode_v3_direct_o1_embed_grid(
         num_experts: spec.num_experts.max(1),
         disabled_dtypes_mask: spec.disabled_dtypes.0,
         sign_seed_u64: 0,
-        tensor_scale_s2: spec.tensor_scale_s2,
-        post_scale_f32: spec.post_scale_s_down,
+        tensor_scale_secondary: spec.tensor_scale_secondary,
+        post_scale_f32: spec.post_scale_f32,
         input_scale_f32: spec.input_scale,
         downstream_alpha_f32: spec.downstream_alpha,
         planes_byte_len: payload.len() as u64,
     };
     let payload_len = payload.len() as u64;
     let legacy_stats = stats.to_legacy_stats(dtype == DtypeCode::F64);
-    Ok(Some(TcasV3Encoded {
+    Ok(Some(BitLockV3Encoded {
         desc,
         payload,
         tier_stats: stats,
@@ -2744,14 +2795,14 @@ pub(crate) fn try_encode_v3_direct_o1_embed_grid(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::codec::cascade_selector::{decode_tcas_v3_with_dtype, encode_tcas_v3};
+    use crate::codec::cascade_selector::{decode_bitlock_v3_with_dtype, encode_bitlock_v3};
     use crate::codec::descriptor_types::{DisabledDtypesMask, TensorRole};
     use crate::codec::dyadic_bijections::canonical_neg_zero_flush;
     use crate::codec::gpu_execution_metadata::parse_gpu_exec_meta_from_payload;
     use crate::common::gpu_abi_layout::PLANE_ID_GPU_EXEC_META;
 
     #[test]
-    fn test_subfmt7_lpb7_exact_funnel_roundtrip_and_shrink_all_float_dtypes() {
+    fn test_funnel_plane_b_exact_roundtrip_and_shrink_all_float_dtypes() {
         let m = 1024usize;
         let k = 512usize;
         let bpr = k / 64;
@@ -2817,7 +2868,7 @@ mod tests {
             }
 
             for (strict, with_qzeros) in [(true, false), (false, false), (true, true)] {
-                let spec = TcasV3EncodeSpec {
+                let spec = BitLockV3EncodeSpec {
                     native_dtype: dtype,
                     activation_dtype: dtype as u8,
                     role: TensorRole::EmbedOrTiedLmHead,
@@ -2827,7 +2878,7 @@ mod tests {
                     accuracy_mode: if strict {
                         AccuracyMode::StrictBitwise
                     } else {
-                        AccuracyMode::OutputReferredBH7
+                        AccuracyMode::OutputReferred
                     },
                     disabled_dtypes: DisabledDtypesMask(0),
                     bitwise_strict: strict,
@@ -2835,18 +2886,18 @@ mod tests {
                     companion_flags: if with_qzeros { DESC_FLAG_HAS_QZEROS } else { 0 },
                     ..Default::default()
                 };
-                let enc = encode_tcas_v3(&spec, &raw).unwrap();
+                let enc = encode_bitlock_v3(&spec, &raw).unwrap();
                 assert!(!enc.passthrough_preferred, "unexpected passthrough for {:?}", dtype);
                 assert!(
                     enc.payload.len() < raw.len(),
-                    "LPB7 payload {} >= native {} for {:?}",
+                    "Funnel Plane-B payload {} >= native {} for {:?}",
                     enc.payload.len(),
                     raw.len(),
                     dtype
                 );
                 assert!(
-                    payload_has_subfmt7_split3_plane_b(&enc.payload),
-                    "expected subfmt7 + LPB7 Plane-B for {:?}",
+                    payload_has_split3_plane_b(&enc.payload),
+                    "expected split3 Funnel Plane-B for {:?}",
                     dtype
                 );
 
@@ -2895,16 +2946,16 @@ mod tests {
 
                 let pa = entries
                     .iter()
-                    .find(|e| (e.plane_flags & PLANE_FLAG_SWIZZLED_EV_OD) != 0)
+                    .find(|e| (e.plane_flags & PLANE_FLAG_SWIZZLED_EVEN_ODD) != 0)
                     .unwrap();
                 let pa_s = v3_plane_slice(&enc.payload, pa).unwrap();
                 let pb_s = v3_plane_slice(&enc.payload, pb).unwrap();
 
-                // Verify frozen compact `LPB7` binary layout invariants.
+                // Verify frozen compact `ExactFunnel` Plane-B binary layout invariants.
                 assert_eq!(pb_s.len() % 4, 0);
                 assert_eq!(
                     u32::from_le_bytes(pb_s[0..4].try_into().unwrap()),
-                    LSI4_SUBFMT7_SPLIT3_PB_MAGIC
+                    LSI4_FUNNEL_PLANE_B_RESIDUAL_MAGIC
                 );
                 assert_eq!(u32::from_le_bytes(pb_s[4..8].try_into().unwrap()) as usize, m);
                 assert_eq!(u32::from_le_bytes(pb_s[8..12].try_into().unwrap()) as usize, bpr);
@@ -2930,7 +2981,7 @@ mod tests {
                 assert!(row_last >= cursor && row_last - cursor < 4);
 
                 let mut dec = Vec::new();
-                decode_tcas_v3_with_dtype(dtype, m * k, 0, &enc.payload, &mut dec).unwrap();
+                decode_bitlock_v3_with_dtype(dtype, m * k, 0, &enc.payload, &mut dec).unwrap();
                 let mut expected = raw.clone();
                 if !strict {
                     canonical_neg_zero_flush(dtype, &mut expected);
@@ -2943,7 +2994,7 @@ mod tests {
 
                 let mut row_f64 = vec![0.0f64; k];
                 for check_r in [0usize, 7, 33, 511, 1023] {
-                    decode_subfmt7_split3_row_f64(dtype, pa_s, pb_s, m, k, check_r, &mut row_f64)
+                    decode_funnel_plane_b_row_f64(dtype, pa_s, pb_s, m, k, check_r, &mut row_f64)
                         .unwrap();
                     for c in 0..k {
                         let exp_raw = read_raw_elem_u64(dtype, &expected, check_r * k + c);
@@ -2956,15 +3007,15 @@ mod tests {
     }
 
     #[test]
-    fn test_wave1a_multidtype_lpb7_fp64_tied_and_voronoi_roundtrip() {
-        use crate::codec::cascade_selector::{decode_tcas_v3, encode_tcas_v3};
+    fn test_wave1a_multidtype_funnel_plane_b_fp64_tied_and_voronoi_roundtrip() {
+        use crate::codec::cascade_selector::{decode_bitlock_v3, encode_bitlock_v3};
         use crate::codec::descriptor_types::TensorRole;
         use crate::codec::gpu_execution_metadata::parse_gpu_exec_meta_from_payload;
 
         let m = 1024usize;
         let k = 512usize;
 
-        // 1. Exhaustive roundtrip across all `6` `LPB7` `Plane-A` subformats `{1, 2, 4, 5, 6, 7}`
+        // 1. Exhaustive roundtrip across all `6` `ExactFunnel` `Plane-A` subformats `{1, 2, 4, 5, 6, 7}`
         // and all `4` floating-point dtypes `{BF16, F16, F32, F64}` (`FP64` `blk_len_bias = 257`).
         for dtype in [DtypeCode::BF16, DtypeCode::F16, DtypeCode::F32, DtypeCode::F64] {
             let ew = dtype.elem_byte_width();
@@ -3045,7 +3096,7 @@ mod tests {
                 }
             }
 
-            let untied_spec = TcasV3EncodeSpec {
+            let untied_spec = BitLockV3EncodeSpec {
                 native_dtype: dtype,
                 activation_dtype: if dtype == DtypeCode::F64 {
                     DtypeCode::F32 as u8
@@ -3063,19 +3114,19 @@ mod tests {
             };
 
             for subfmt_a in [
-                TILE_SUBFMT_T1_SWMMAC_IU4_2OF4,
-                TILE_SUBFMT_T2_WMMA_IU4_DENSE,
-                TILE_SUBFMT_T3_SPARSE_FINE_IU4,
-                TILE_SUBFMT_T4_SWMMAC_IU8_2OF4,
-                TILE_SUBFMT_T4_DUAL_S4U4_SWMMAC,
-                TILE_SUBFMT_T4_WMMA_IU8_DENSE,
+                TILE_SUBFMT_SPARSE_INT4_2OF4,
+                TILE_SUBFMT_DENSE_INT4_WMMA,
+                TILE_SUBFMT_SPARSE_FINE_INT4,
+                TILE_SUBFMT_SPARSE_INT8_2OF4,
+                TILE_SUBFMT_DUAL_S4U4_INT8,
+                TILE_SUBFMT_DENSE_INT8,
             ] {
                 let src_buf = match subfmt_a {
-                    TILE_SUBFMT_T1_SWMMAC_IU4_2OF4 | TILE_SUBFMT_T4_SWMMAC_IU8_2OF4 => &raw_sp,
-                    TILE_SUBFMT_T3_SPARSE_FINE_IU4 => &raw_fine24,
+                    TILE_SUBFMT_SPARSE_INT4_2OF4 | TILE_SUBFMT_SPARSE_INT8_2OF4 => &raw_sp,
+                    TILE_SUBFMT_SPARSE_FINE_INT4 => &raw_fine24,
                     _ => &raw,
                 };
-                let enc = encode_v3_multidtype_lpb7_funnel_grid(
+                let enc = encode_v3_funnel_grid(
                     &untied_spec,
                     AccuracyMode::StrictBitwise,
                     src_buf,
@@ -3086,12 +3137,12 @@ mod tests {
                 .unwrap()
                 .unwrap_or_else(|| {
                     panic!(
-                        "expected untied LPB7 encode to succeed for dtype={:?} subfmt_a={}",
+                        "expected untied Funnel encode to succeed for dtype={:?} subfmt_a={}",
                         dtype, subfmt_a
                     )
                 });
                 assert!(enc.payload.len() < src_buf.len());
-                assert!(payload_has_subfmt7_split3_plane_b(&enc.payload));
+                assert!(payload_has_split3_plane_b(&enc.payload));
                 let (_, ents) = parse_v3_payload_directory(&enc.payload).unwrap();
                 let pb_idx = ents
                     .iter()
@@ -3103,42 +3154,42 @@ mod tests {
                     .unwrap()
                     .is_some());
                 let mut dec = Vec::new();
-                decode_tcas_v3(&enc.desc, &enc.payload, &mut dec).unwrap();
+                decode_bitlock_v3(&enc.desc, &enc.payload, &mut dec).unwrap();
                 assert_eq!(
                     &dec, src_buf,
-                    "LPB7 bit-exact roundtrip mismatch for dtype={:?} subfmt_a={}",
+                    "Funnel bit-exact roundtrip mismatch for dtype={:?} subfmt_a={}",
                     dtype, subfmt_a
                 );
             }
 
-            // 2. Untied `lm_head` (`tied_embed_lm_head: false`, `>= 1024` rows) uses swizzled `LPB7`,
-            // while tied `EmbedOrTiedLmHead` (`tied_embed_lm_head: true`, `>= 1024` rows) skips `LPB7`
+            // 2. Untied `lm_head` (`tied_embed_lm_head: false`, `>= 1024` rows) uses swizzled `Plane-B`,
+            // while tied `EmbedOrTiedLmHead` (`tied_embed_lm_head: true`, `>= 1024` rows) skips `Plane-B`
             // and routes non-`FP64` to single-plane `[16 x 64]` swizzled Wave32 tiles (`100%` GPU-resident
             // `O(1)` `embed_gather` + fast Matrix-Core `lm_head` on both locked HIP and Vulkan, `#1183`)!
-            let untied_enc = encode_tcas_v3(&untied_spec, &raw).unwrap();
+            let untied_enc = encode_bitlock_v3(&untied_spec, &raw).unwrap();
             assert!(!untied_enc.passthrough_preferred && untied_enc.payload.len() < raw.len());
             assert_eq!(untied_enc.desc.flags & DESC_FLAG_TIED_EMBED_LM_HEAD, 0);
-            assert!(payload_has_subfmt7_split3_plane_b(&untied_enc.payload));
+            assert!(payload_has_split3_plane_b(&untied_enc.payload));
             let mut untied_dec = Vec::new();
-            decode_tcas_v3(&untied_enc.desc, &untied_enc.payload, &mut untied_dec).unwrap();
+            decode_bitlock_v3(&untied_enc.desc, &untied_enc.payload, &mut untied_dec).unwrap();
             assert_eq!(untied_dec, raw);
 
             let mut tied_spec = untied_spec.clone();
             tied_spec.tied_embed_lm_head = true;
-            assert!(encode_v3_multidtype_lpb7_funnel_grid(
+            assert!(encode_v3_funnel_grid(
                 &tied_spec,
                 AccuracyMode::StrictBitwise,
                 &raw,
                 m,
                 k,
-                TILE_SUBFMT_T4_WMMA_IU8_DENSE,
+                TILE_SUBFMT_DENSE_INT8,
             )
             .unwrap()
             .is_none());
-            let tied_enc = encode_tcas_v3(&tied_spec, &raw).unwrap();
+            let tied_enc = encode_bitlock_v3(&tied_spec, &raw).unwrap();
             assert!(!tied_enc.passthrough_preferred && tied_enc.payload.len() < raw.len());
             assert_ne!(tied_enc.desc.flags & DESC_FLAG_TIED_EMBED_LM_HEAD, 0);
-            assert!(!payload_has_subfmt7_split3_plane_b(&tied_enc.payload));
+            assert!(!payload_has_split3_plane_b(&tied_enc.payload));
             let (_, tied_ents) = parse_v3_payload_directory(&tied_enc.payload).unwrap();
             if dtype != DtypeCode::F64 {
                 assert_eq!(tied_enc.desc.flags & DESC_FLAG_HAS_SIMHASH_FUNNEL, 0);
@@ -3147,7 +3198,7 @@ mod tests {
                     .all(|e| (e.plane_flags & PLANE_FLAG_PLANE_B) == 0));
                 assert!(tied_ents
                     .iter()
-                    .any(|e| (e.plane_flags & PLANE_FLAG_SWIZZLED_EV_OD) != 0));
+                    .any(|e| (e.plane_flags & PLANE_FLAG_SWIZZLED_EVEN_ODD) != 0));
                 assert!(parse_gpu_exec_meta_from_payload(&tied_enc.payload)
                     .unwrap()
                     .is_some());
@@ -3155,10 +3206,10 @@ mod tests {
                 assert_ne!(tied_enc.desc.flags & DESC_FLAG_HAS_SIMHASH_FUNNEL, 0);
                 assert!(tied_ents
                     .iter()
-                    .all(|e| (e.plane_flags & PLANE_FLAG_SWIZZLED_EV_OD) == 0));
+                    .all(|e| (e.plane_flags & PLANE_FLAG_SWIZZLED_EVEN_ODD) == 0));
             }
             let mut tied_dec = Vec::new();
-            decode_tcas_v3(&tied_enc.desc, &tied_enc.payload, &mut tied_dec).unwrap();
+            decode_bitlock_v3(&tied_enc.desc, &tied_enc.payload, &mut tied_dec).unwrap();
             assert_eq!(tied_dec, raw);
         }
 
@@ -3233,19 +3284,19 @@ mod tests {
                 vor_bf16[idx * 2..idx * 2 + 2].copy_from_slice(&bits.to_le_bytes());
             }
         }
-        let vor_spec_a1 = TcasV3EncodeSpec {
+        let vor_spec_a1 = BitLockV3EncodeSpec {
             native_dtype: DtypeCode::BF16,
             activation_dtype: DtypeCode::BF16 as u8,
             role: TensorRole::EmbedOrTiedLmHead,
             m_rows: m as u32,
             k_cols: k as u32,
-            accuracy_mode: AccuracyMode::OutputReferredBH7,
+            accuracy_mode: AccuracyMode::OutputReferred,
             bitwise_strict: false,
             enable_exact_funnel: true,
             downstream_alpha: 1.0,
             ..Default::default()
         };
-        let vor_enc_a1 = encode_tcas_v3(&vor_spec_a1, &vor_bf16).unwrap();
+        let vor_enc_a1 = encode_bitlock_v3(&vor_spec_a1, &vor_bf16).unwrap();
         let skip_a1 = count_voronoi_skippable_funnel_rows(
             &vor_enc_a1.payload,
             DtypeCode::BF16,
@@ -3254,7 +3305,7 @@ mod tests {
         );
         let mut vor_spec_low_alpha = vor_spec_a1.clone();
         vor_spec_low_alpha.downstream_alpha = 0.125; // <= 2^-3 -> relaxes bound from 2^-9 to 2^-6
-        let vor_enc_low = encode_tcas_v3(&vor_spec_low_alpha, &vor_bf16).unwrap();
+        let vor_enc_low = encode_bitlock_v3(&vor_spec_low_alpha, &vor_bf16).unwrap();
         let skip_low = count_voronoi_skippable_funnel_rows(
             &vor_enc_low.payload,
             DtypeCode::BF16,
@@ -3263,7 +3314,7 @@ mod tests {
         );
         assert!(skip_low >= skip_a1 && skip_low == m);
         let mut vor_dec = Vec::new();
-        decode_tcas_v3(&vor_enc_low.desc, &vor_enc_low.payload, &mut vor_dec).unwrap();
+        decode_bitlock_v3(&vor_enc_low.desc, &vor_enc_low.payload, &mut vor_dec).unwrap();
         assert_eq!(
             vor_dec, vor_bf16,
             "Voronoi-skippable rows MUST retain 100% bit-exact residuals in Plane-B"

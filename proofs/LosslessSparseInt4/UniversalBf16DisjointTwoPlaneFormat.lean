@@ -6,7 +6,7 @@ Copyright (c) 2026 BitLock Maintainers & Contributors
   LosslessSparseInt4.UniversalBf16DisjointTwoPlaneFormat
   ======================================================
   Pure `Init`-only Lean `4.35.0` formalization of the model- and GPU-agnostic
-  **Universal Disjoint Two-Plane `BF16` Format (`U-D2P-BF16(pm)`)**, covering all
+  **Universal Disjoint Two-Plane `BF16` Format (`BF16 two-plane(pm)`)**, covering all
   known `BF16` tensor types, arbitrary unaligned dimensions, `0.0`-ULP bit-exact
   round-trip across all `65,536` `BF16` bit patterns and all `0 <= eTop <= 254`
   anchors, strict `> 24%` disk-size reduction guarantees (including escapes,
@@ -14,10 +14,10 @@ Copyright (c) 2026 BitLock Maintainers & Contributors
   mathematical gaps identified in the audit of the existing `500`-theorem suite.
 
   Primary Theorems Exported (`6` Primary + Supporting Lemmas):
-    1. `d2p_bf16_full_65536_bijection_and_all_etop_dyadic_exact`
-    2. `d2p_bf16_unified_draft_sint8_and_bit_level_holder_funnel_exact`
-    3. `d2p_bf16_all_tensor_roles_and_unaligned_tiling_bijection_exact`
-    4. `d2p_bf16_strict_over_24pct_disk_reduction_and_passthrough_exact`
+    1. `bf16_two_plane_full_65536_bijection_and_all_etop_dyadic_exact`
+    2. `bf16_two_plane_unified_draft_sint8_and_bit_level_holder_funnel_exact`
+    3. `bf16_two_plane_all_tensor_roles_and_unaligned_tiling_bijection_exact`
+    4. `bf16_two_plane_strict_over_24pct_disk_reduction_and_passthrough_exact`
     5. `audit_closures_non_tautological_2of4_and_nonfinite_or_lattice_exact`
     6. `sticky_i64_bounded_span_order_independence_and_carry_drift_exact`
 
@@ -47,7 +47,7 @@ namespace LosslessSparseInt4.UniversalBf16DisjointTwoPlaneFormat
 open LosslessSparseInt4
 open LosslessSparseInt4.VulkanPortableRuntime
 
-/-! ## 1. Exact `2^-141` `BF16` Dyadic Units & Universal Disjoint Two-Plane `U-D2P-BF16(pm)` Bijection -/
+/-! ## 1. Exact `2^-141` `BF16` Dyadic Units & Universal Disjoint Two-Plane `BF16 two-plane(pm)` Bijection -/
 
 /-- Exact signed integer representation of any finite `BF16` halfword `raw16 < 65536` in uniform
     `2^-141` units (`value = bf16UnitsAtNeg141 raw16 * 2^-141`).
@@ -62,10 +62,10 @@ def bf16UnitsAtNeg141 (raw16 : Nat) : Int :=
     else (128 + mant7) * (2 ^ (exp8 + 7))
   if sign == 1 then -(mag : Int) else (mag : Int)
 
-/-- Encoded `U-D2P-BF16(pm)` lane record for a single `BF16` weight under anchor `eTop <= 254`
+/-- Encoded `BF16 two-plane(pm)` lane record for a single `BF16` weight under anchor `eTop <= 254`
     and top-mantissa split parameter `pm <= 4` (`Plane-A` holds `4 + pm` bits: `sde4` + `mHi`;
     `Plane-B` holds the disjoint `7 - pm` bits: `mLo`; Row-CSR escape holds `escRaw16`). -/
-structure D2pBf16Lane where
+structure Bf16TwoPlaneLane where
   sde4      : Nat
   mHi       : Nat
   mLo       : Nat
@@ -73,23 +73,23 @@ structure D2pBf16Lane where
   escRaw16  : Nat
   deriving DecidableEq, Repr
 
-/-- In-window normal predicate for `U-D2P-BF16`: `1 <= exp8 < 255`, `exp8 <= eTop`,
+/-- In-window normal predicate for `BF16 two-plane`: `1 <= exp8 < 255`, `exp8 <= eTop`,
     `eTop - exp8 <= 7`, excluding the single sentinel pattern `(sign = 0, de = 7, mant7 = 0)`. -/
-def d2pIsInWindow (eTop raw16 : Nat) : Bool :=
+def bf16TwoPlaneIsInWindow (eTop raw16 : Nat) : Bool :=
   let sign  := (raw16 / 32768) % 2
   let exp8  := (raw16 / 128) % 256
   let mant7 := raw16 % 128
   decide (1 ≤ eTop ∧ 1 ≤ exp8 ∧ exp8 < 255 ∧ exp8 ≤ eTop ∧ eTop - exp8 ≤ 7 ∧
     ¬(sign = 0 ∧ eTop - exp8 = 7 ∧ mant7 = 0))
 
-/-- Lossless encoder for `U-D2P-BF16(pm)` across all `65,536` `BF16` bit patterns and all
+/-- Lossless encoder for `BF16 two-plane(pm)` across all `65,536` `BF16` bit patterns and all
     `0 <= eTop <= 254`. `+0.0` (`raw16 = 0`) maps to sentinel `(sde4 = 7, mHi = 0, mLo = 0)`
     with `hasEscape = false` (`0` CSR bytes); out-of-window weights, subnormals, `-0.0`,
     `±Inf`, `NaN`, and the single colliding normal map to the same sentinel with `hasEscape = true`. -/
-def encodeD2pBf16 (pm eTop raw16 : Nat) : D2pBf16Lane :=
+def encodeBf16TwoPlane (pm eTop raw16 : Nat) : Bf16TwoPlaneLane :=
   if raw16 == 0 then
     ⟨7, 0, 0, false, 0⟩
-  else if d2pIsInWindow eTop raw16 then
+  else if bf16TwoPlaneIsInWindow eTop raw16 then
     let sign  := (raw16 / 32768) % 2
     let exp8  := (raw16 / 128) % 256
     let mant7 := raw16 % 128
@@ -103,16 +103,16 @@ def encodeD2pBf16 (pm eTop raw16 : Nat) : D2pBf16Lane :=
 
 /-- Reconstruct exact `7`-bit mantissa from disjoint `Plane-A` `mHi` (`pm` bits) and
     `Plane-B` `mLo` (`7 - pm` bits). -/
-def d2pReconstructMant7 (pm mHi mLo : Nat) : Nat :=
+def bf16TwoPlaneReconstructMant7 (pm mHi mLo : Nat) : Nat :=
   mHi * (2 ^ (7 - pm)) + mLo
 
-/-- Exact `O(1)` `BF16` `raw16` bit-pattern decoder for `U-D2P-BF16(pm)` (`0` `findMSB`,
+/-- Exact `O(1)` `BF16` `raw16` bit-pattern decoder for `BF16 two-plane(pm)` (`0` `findMSB`,
     `0` variable-width bitstreams). -/
-def decodeD2pBf16Raw16 (pm eTop : Nat) (c : D2pBf16Lane) : Nat :=
+def decodeBf16TwoPlaneRaw16 (pm eTop : Nat) (c : Bf16TwoPlaneLane) : Nat :=
   if c.hasEscape then
     c.escRaw16
   else
-    let mant7 := d2pReconstructMant7 pm c.mHi c.mLo
+    let mant7 := bf16TwoPlaneReconstructMant7 pm c.mHi c.mLo
     if eTop == 0 || (c.sde4 == 7 && mant7 == 0) then
       0
     else
@@ -123,8 +123,8 @@ def decodeD2pBf16Raw16 (pm eTop : Nat) (c : D2pBf16Lane) : Nat :=
 
 /-- Exact aligned integer weight `zDense ∈ [-32640, +32640]` decoded purely from `Plane-A + Plane-B`
     (independent of `eTop`), mapping sentinel `(sde4 = 7, mant7 = 0)` to `0`. -/
-def decodeD2pBf16ZDense (pm sde4 mHi mLo : Nat) : Int :=
-  let mant7 := d2pReconstructMant7 pm mHi mLo
+def decodeBf16TwoPlaneZDense (pm sde4 mHi mLo : Nat) : Int :=
+  let mant7 := bf16TwoPlaneReconstructMant7 pm mHi mLo
   if sde4 == 7 && mant7 == 0 then
     0
   else
@@ -134,14 +134,14 @@ def decodeD2pBf16ZDense (pm sde4 mHi mLo : Nat) : Int :=
     if sign == 1 then -(mag : Int) else (mag : Int)
 
 /-- Two-limb `SINT8` (`wHi ∈ [-128, 127]`) + `UINT8` (`wLo ∈ [0, 255]`) exact split of `zDense`. -/
-def d2pSplitWHi (z : Int) : Int := z / 256
-def d2pSplitWLo (z : Int) : Int := z % 256
+def bf16TwoPlaneSplitWHi (z : Int) : Int := z / 256
+def bf16TwoPlaneSplitWLo (z : Int) : Int := z % 256
 
 /-- `Plane-A` byte footprint per `[16 x 64]` tile (`1,024` weights) including `16 B` `EXP8_16`. -/
-def d2pPlaneABytes (pm : Nat) : Nat := (1024 * (4 + pm)) / 8 + 16
+def bf16TwoPlanePlaneABytes (pm : Nat) : Nat := (1024 * (4 + pm)) / 8 + 16
 
 /-- `Plane-B` byte footprint per `[16 x 64]` tile (`1,024` weights), `100%` disjoint from `Plane-A`. -/
-def d2pPlaneBBytes (pm : Nat) : Nat := (1024 * (7 - pm)) / 8
+def bf16TwoPlanePlaneBBytes (pm : Nat) : Nat := (1024 * (7 - pm)) / 8
 
 /-- Exact `6+5` (`pm = 2`) power-of-two sub-word plane split of `mant7`:
     `mHi2 = mant7 / 32` (`2` bits), `mMid1 = (mant7 / 16) % 2` (`1` bit), `mLo4 = mant7 % 16` (`4` bits). -/
@@ -160,20 +160,20 @@ def unpackMant5p6 (mHi1 mMid2 mLo4 : Nat) : Nat :=
   (mHi1 <<< 6) ||| (mMid2 <<< 4) ||| mLo4
 
 /-- Supporting lemma: exact `2^k` shift-or composition for `6+5` and `5+6` sub-word mantissa planes. -/
-theorem d2p_subword_mant7_pack_unpack_exact :
+theorem bf16_two_plane_subword_mant7_pack_unpack_exact :
     (∀ mant7 : Nat, mant7 < 128 →
       let (mHi2, mMid1, mLo4) := packMant6p5 mant7
       mHi2 < 4 ∧ mMid1 < 2 ∧ mLo4 < 16 ∧
       unpackMant6p5 mHi2 mMid1 mLo4 = mant7 ∧
-      d2pReconstructMant7 2 mHi2 (mMid1 * 16 + mLo4) = mant7) ∧
+      bf16TwoPlaneReconstructMant7 2 mHi2 (mMid1 * 16 + mLo4) = mant7) ∧
     (∀ mant7 : Nat, mant7 < 128 →
       let (mHi1, mMid2, mLo4) := packMant5p6 mant7
       mHi1 < 2 ∧ mMid2 < 4 ∧ mLo4 < 16 ∧
       unpackMant5p6 mHi1 mMid2 mLo4 = mant7 ∧
-      d2pReconstructMant7 1 mHi1 (mMid2 * 16 + mLo4) = mant7) := by
+      bf16TwoPlaneReconstructMant7 1 mHi1 (mMid2 * 16 + mLo4) = mant7) := by
   constructor
   · intro mant7 hM
-    dsimp only [packMant6p5, unpackMant6p5, d2pReconstructMant7]
+    dsimp only [packMant6p5, unpackMant6p5, bf16TwoPlaneReconstructMant7]
     have h1 : mant7 / 32 < 4 := by omega
     have h2 : (mant7 / 16) % 2 < 2 := by omega
     have h3 : mant7 % 16 < 16 := by omega
@@ -199,7 +199,7 @@ theorem d2p_subword_mant7_pack_unpack_exact :
     rw [hOr1, shiftLeft_or_eq_mul_add _ _ 4 h3]
     omega
   · intro mant7 hM
-    dsimp only [packMant5p6, unpackMant5p6, d2pReconstructMant7]
+    dsimp only [packMant5p6, unpackMant5p6, bf16TwoPlaneReconstructMant7]
     have h1 : mant7 / 64 < 2 := by omega
     have h2 : (mant7 / 16) % 4 < 4 := by omega
     have h3 : mant7 % 16 < 16 := by omega
@@ -224,15 +224,15 @@ theorem d2p_subword_mant7_pack_unpack_exact :
     omega
 
 /-- Supporting lemma: exact `2`-limb `SINT8 + UINT8` split for any `z ∈ [-32640, 32640]`. -/
-theorem d2p_two_limb_split_exact (z : Int) (hLo : -32640 ≤ z) (hHi : z ≤ 32640) :
-    -128 ≤ d2pSplitWHi z ∧ d2pSplitWHi z ≤ 127 ∧
-    0 ≤ d2pSplitWLo z ∧ d2pSplitWLo z ≤ 255 ∧
-    256 * d2pSplitWHi z + d2pSplitWLo z = z := by
-  unfold d2pSplitWHi d2pSplitWLo
+theorem bf16_two_plane_two_limb_split_exact (z : Int) (hLo : -32640 ≤ z) (hHi : z ≤ 32640) :
+    -128 ≤ bf16TwoPlaneSplitWHi z ∧ bf16TwoPlaneSplitWHi z ≤ 127 ∧
+    0 ≤ bf16TwoPlaneSplitWLo z ∧ bf16TwoPlaneSplitWLo z ≤ 255 ∧
+    256 * bf16TwoPlaneSplitWHi z + bf16TwoPlaneSplitWLo z = z := by
+  unfold bf16TwoPlaneSplitWHi bf16TwoPlaneSplitWLo
   omega
 
-/-- **Primary Theorem 1 (`d2p_bf16_full_65536_bijection_and_all_etop_dyadic_exact`):**
-    Certifies the complete pure format bijection of `U-D2P-BF16(pm)` for all `pm <= 4`:
+/-- **Primary Theorem 1 (`bf16_two_plane_full_65536_bijection_and_all_etop_dyadic_exact`):**
+    Certifies the complete pure format bijection of `BF16 two-plane(pm)` for all `pm <= 4`:
     1. **Zero-Duplication Bit & Byte Invariance:** `(4 + pm) + (7 - pm) = 11` bits/wt and
        `Plane-A + Plane-B = 1,424 B < 2,048 B` for every `pm ∈ [0..4]`, with concrete
        `6+5` (`784 B + 640 B = 1,424 B`) and `5+6` (`656 B + 768 B = 1,424 B`) sub-word packings.
@@ -243,33 +243,33 @@ theorem d2p_two_limb_split_exact (z : Int) (hLo : -32640 ≤ z) (hHi : z ≤ 326
        For EVERY `0 <= eTop <= 254` (including `1 <= eTop <= 7` left unproved in prior modules!)
        and EVERY finite `raw16`, `zDense * 2^eTop + escUnits = bf16UnitsAtNeg141 raw16`,
        with `zDense ∈ [-32640, +32640]` admitting exact `2`-limb `SINT8 + UINT8` splitting. -/
-theorem d2p_bf16_full_65536_bijection_and_all_etop_dyadic_exact :
+theorem bf16_two_plane_full_65536_bijection_and_all_etop_dyadic_exact :
     -- (1) Disjoint bit-plane partition & exact byte budgets across all pm <= 4
     ((∀ pm : Nat, pm ≤ 4 →
         (4 + pm) + (7 - pm) = 11 ∧
-        d2pPlaneABytes pm + d2pPlaneBBytes pm = 1424 ∧
-        d2pPlaneABytes pm + d2pPlaneBBytes pm < 2048) ∧
-     (d2pPlaneABytes 2 = 784 ∧ d2pPlaneBBytes 2 = 640 ∧
-      d2pPlaneABytes 1 = 656 ∧ d2pPlaneBBytes 1 = 768 ∧
-      d2pPlaneABytes 0 = 528 ∧ d2pPlaneBBytes 0 = 896)) ∧
+        bf16TwoPlanePlaneABytes pm + bf16TwoPlanePlaneBBytes pm = 1424 ∧
+        bf16TwoPlanePlaneABytes pm + bf16TwoPlanePlaneBBytes pm < 2048) ∧
+     (bf16TwoPlanePlaneABytes 2 = 784 ∧ bf16TwoPlanePlaneBBytes 2 = 640 ∧
+      bf16TwoPlanePlaneABytes 1 = 656 ∧ bf16TwoPlanePlaneBBytes 1 = 768 ∧
+      bf16TwoPlanePlaneABytes 0 = 528 ∧ bf16TwoPlanePlaneBBytes 0 = 896)) ∧
     -- (2) Full 65,536-pattern BF16 bijection & universal 0 <= eTop <= 254 dyadic identity
     (∀ (pm eTop raw16 : Nat), pm ≤ 4 → eTop ≤ 254 → raw16 < 65536 →
-      let c := encodeD2pBf16 pm eTop raw16
-      let z := decodeD2pBf16ZDense pm c.sde4 c.mHi c.mLo
+      let c := encodeBf16TwoPlane pm eTop raw16
+      let z := decodeBf16TwoPlaneZDense pm c.sde4 c.mHi c.mLo
       c.sde4 < 16 ∧ c.mHi < 2 ^ pm ∧ c.mLo < 2 ^ (7 - pm) ∧
       (raw16 = 0 → c.hasEscape = false ∧ c.sde4 = 7 ∧ c.mHi = 0 ∧ c.mLo = 0 ∧ z = 0) ∧
-      ((c.sde4 = 7 ∧ d2pReconstructMant7 pm c.mHi c.mLo = 0) ↔ (raw16 = 0 ∨ c.hasEscape = true)) ∧
+      ((c.sde4 = 7 ∧ bf16TwoPlaneReconstructMant7 pm c.mHi c.mLo = 0) ↔ (raw16 = 0 ∨ c.hasEscape = true)) ∧
       (c.hasEscape = true → c.escRaw16 = raw16 ∧ z = 0) ∧
       -32640 ≤ z ∧ z ≤ 32640 ∧
-      256 * d2pSplitWHi z + d2pSplitWLo z = z ∧
-      decodeD2pBf16Raw16 pm eTop c = raw16 ∧
+      256 * bf16TwoPlaneSplitWHi z + bf16TwoPlaneSplitWLo z = z ∧
+      decodeBf16TwoPlaneRaw16 pm eTop c = raw16 ∧
       ((raw16 / 128) % 256 < 255 →
         z * ((2 ^ eTop : Nat) : Int) +
           (if c.hasEscape then bf16UnitsAtNeg141 c.escRaw16 else 0) =
         bf16UnitsAtNeg141 raw16)) := by
   refine ⟨⟨?_, by decide⟩, ?_⟩
   · intro pm hPm
-    unfold d2pPlaneABytes d2pPlaneBBytes
+    unfold bf16TwoPlanePlaneABytes bf16TwoPlanePlaneBBytes
     have hCase : pm = 0 ∨ pm = 1 ∨ pm = 2 ∨ pm = 3 ∨ pm = 4 := by omega
     rcases hCase with rfl | rfl | rfl | rfl | rfl <;> decide
   · intro pm eTop raw16 hPm hEtMax hRaw
@@ -282,21 +282,21 @@ theorem d2p_bf16_full_65536_bijection_and_all_etop_dyadic_exact :
     dsimp only []
     by_cases hr0 : raw16 = 0
     · subst hr0
-      have hEnc : encodeD2pBf16 pm eTop 0 = ⟨7, 0, 0, false, 0⟩ := by
-        unfold encodeD2pBf16; simp
+      have hEnc : encodeBf16TwoPlane pm eTop 0 = ⟨7, 0, 0, false, 0⟩ := by
+        unfold encodeBf16TwoPlane; simp
       rw [hEnc]
-      have hM0 : d2pReconstructMant7 pm 0 0 = 0 := by unfold d2pReconstructMant7; simp
-      have hZ0 : decodeD2pBf16ZDense pm 7 0 0 = 0 := by unfold decodeD2pBf16ZDense; simp [hM0]
-      have hR0 : decodeD2pBf16Raw16 pm eTop ⟨7, 0, 0, false, 0⟩ = 0 := by
-        unfold decodeD2pBf16Raw16; simp [hM0]
-      simp only [hM0, hZ0, hR0, bf16UnitsAtNeg141, d2pSplitWHi, d2pSplitWLo]
+      have hM0 : bf16TwoPlaneReconstructMant7 pm 0 0 = 0 := by unfold bf16TwoPlaneReconstructMant7; simp
+      have hZ0 : decodeBf16TwoPlaneZDense pm 7 0 0 = 0 := by unfold decodeBf16TwoPlaneZDense; simp [hM0]
+      have hR0 : decodeBf16TwoPlaneRaw16 pm eTop ⟨7, 0, 0, false, 0⟩ = 0 := by
+        unfold decodeBf16TwoPlaneRaw16; simp [hM0]
+      simp only [hM0, hZ0, hR0, bf16UnitsAtNeg141, bf16TwoPlaneSplitWHi, bf16TwoPlaneSplitWLo]
       refine ⟨by omega, hPowHiPos, hPowLoPos, (fun _ => by simp), by simp, by simp,
         by omega, by omega, by omega, trivial, (fun _ => by simp)⟩
-    · by_cases hWin : d2pIsInWindow eTop raw16 = true
+    · by_cases hWin : bf16TwoPlaneIsInWindow eTop raw16 = true
       · have hWinP : 1 ≤ eTop ∧ 1 ≤ (raw16 / 128) % 256 ∧ (raw16 / 128) % 256 < 255 ∧
             (raw16 / 128) % 256 ≤ eTop ∧ eTop - (raw16 / 128) % 256 ≤ 7 ∧
             ¬((raw16 / 32768) % 2 = 0 ∧ eTop - (raw16 / 128) % 256 = 7 ∧ raw16 % 128 = 0) := by
-          unfold d2pIsInWindow at hWin
+          unfold bf16TwoPlaneIsInWindow at hWin
           exact of_decide_eq_true hWin
         rcases hWinP with ⟨hEtPos, hExpPos, hExpFin, hExpLe, hDeLe, hNotSent⟩
         let sign := (raw16 / 32768) % 2
@@ -306,8 +306,8 @@ theorem d2p_bf16_full_65536_bijection_and_all_etop_dyadic_exact :
         let sde4 := sign * 8 + de
         let mHi := mant7 / (2 ^ (7 - pm))
         let mLo := mant7 % (2 ^ (7 - pm))
-        have hEnc : encodeD2pBf16 pm eTop raw16 = ⟨sde4, mHi, mLo, false, 0⟩ := by
-          unfold encodeD2pBf16
+        have hEnc : encodeBf16TwoPlane pm eTop raw16 = ⟨sde4, mHi, mLo, false, 0⟩ := by
+          unfold encodeBf16TwoPlane
           have hrNe : (raw16 == 0) = false := beq_false_of_ne hr0
           simp [hrNe, hWin, sign, exp8, mant7, de, sde4, mHi, mLo]
         rw [hEnc]
@@ -319,8 +319,8 @@ theorem d2p_bf16_full_65536_bijection_and_all_etop_dyadic_exact :
           exact Nat.div_lt_of_lt_mul (by rw [Nat.mul_comm, hPowSplit]; exact hMantLt)
         have hMLoLt : mLo < 2 ^ (7 - pm) := Nat.mod_lt mant7 hPowLoPos
         have hSdeLt : sde4 < 16 := by dsimp [sde4, de]; omega
-        have hMantRec : d2pReconstructMant7 pm mHi mLo = mant7 := by
-          unfold d2pReconstructMant7
+        have hMantRec : bf16TwoPlaneReconstructMant7 pm mHi mLo = mant7 := by
+          unfold bf16TwoPlaneReconstructMant7
           dsimp [mHi, mLo]
           have hDM := Nat.div_add_mod mant7 (2 ^ (7 - pm))
           rw [Nat.mul_comm] at hDM
@@ -330,7 +330,7 @@ theorem d2p_bf16_full_65536_bijection_and_all_etop_dyadic_exact :
           have hS0 : sign = 0 := by dsimp [sde4, de] at hS; omega
           have hD7 : de = 7 := by dsimp [sde4, de] at hS; omega
           exact hNotSent ⟨hS0, hD7, hM⟩
-        have hSentBool : (sde4 == 7 && d2pReconstructMant7 pm mHi mLo == 0) = false := by
+        have hSentBool : (sde4 == 7 && bf16TwoPlaneReconstructMant7 pm mHi mLo == 0) = false := by
           rw [hMantRec]
           cases h1 : (sde4 == 7)
           · rfl
@@ -338,10 +338,10 @@ theorem d2p_bf16_full_65536_bijection_and_all_etop_dyadic_exact :
             · rfl
             · exfalso
               exact hNotSentLane ⟨eq_of_beq h1, eq_of_beq h2⟩
-        have hZDef : decodeD2pBf16ZDense pm sde4 mHi mLo =
+        have hZDef : decodeBf16TwoPlaneZDense pm sde4 mHi mLo =
             if sign = 1 then -(((128 + mant7) * (2 ^ (7 - de)) : Nat) : Int)
             else (((128 + mant7) * (2 ^ (7 - de)) : Nat) : Int) := by
-          unfold decodeD2pBf16ZDense
+          unfold decodeBf16TwoPlaneZDense
           dsimp only []
           rw [hSentBool]
           simp only [Bool.false_eq_true, ↓reduceIte, hMantRec]
@@ -357,15 +357,15 @@ theorem d2p_bf16_full_65536_bijection_and_all_etop_dyadic_exact :
           have h1 : 128 + mant7 ≤ 255 := by omega
           calc (128 + mant7) * 2 ^ (7 - de) ≤ 255 * 128 := Nat.mul_le_mul h1 hP
             _ = 32640 := by decide
-        have hZBnd : -32640 ≤ decodeD2pBf16ZDense pm sde4 mHi mLo ∧
-            decodeD2pBf16ZDense pm sde4 mHi mLo ≤ 32640 := by
+        have hZBnd : -32640 ≤ decodeBf16TwoPlaneZDense pm sde4 mHi mLo ∧
+            decodeBf16TwoPlaneZDense pm sde4 mHi mLo ≤ 32640 := by
           rw [hZDef]
           have hMagInt : (((128 + mant7) * 2 ^ (7 - de) : Nat) : Int) ≤ 32640 := Int.ofNat_le.mpr hMagLe
           by_cases hs1 : sign = 1
           · simp only [hs1, ↓reduceIte]; omega
           · simp only [hs1, ↓reduceIte]; omega
-        have hRawDec : decodeD2pBf16Raw16 pm eTop ⟨sde4, mHi, mLo, false, 0⟩ = raw16 := by
-          unfold decodeD2pBf16Raw16
+        have hRawDec : decodeBf16TwoPlaneRaw16 pm eTop ⟨sde4, mHi, mLo, false, 0⟩ = raw16 := by
+          unfold decodeBf16TwoPlaneRaw16
           dsimp only []
           have hEtNe : (eTop == 0) = false := beq_false_of_ne (by omega)
           rw [hSentBool]
@@ -380,7 +380,7 @@ theorem d2p_bf16_full_65536_bijection_and_all_etop_dyadic_exact :
           have hMod1 : (raw16 / 32768) % 2 = raw16 / 32768 := Nat.mod_eq_of_lt hDiv1
           rw [hMod1]
           omega
-        have hDyadic : decodeD2pBf16ZDense pm sde4 mHi mLo * ((2 ^ eTop : Nat) : Int) + 0 =
+        have hDyadic : decodeBf16TwoPlaneZDense pm sde4 mHi mLo * ((2 ^ eTop : Nat) : Int) + 0 =
             bf16UnitsAtNeg141 raw16 := by
           rw [hZDef]
           unfold bf16UnitsAtNeg141
@@ -413,19 +413,19 @@ theorem d2p_bf16_full_65536_bijection_and_all_etop_dyadic_exact :
              · cases hF)⟩,
           (fun hF => by cases hF),
           hZBnd.1, hZBnd.2,
-          (d2p_two_limb_split_exact _ hZBnd.1 hZBnd.2).2.2.2.2,
+          (bf16_two_plane_two_limb_split_exact _ hZBnd.1 hZBnd.2).2.2.2.2,
           hRawDec,
           (fun _ => by simpa using hDyadic)⟩
-      · have hWinF : d2pIsInWindow eTop raw16 = false := by
-          cases h : d2pIsInWindow eTop raw16 <;> simp_all
-        have hEnc : encodeD2pBf16 pm eTop raw16 = ⟨7, 0, 0, true, raw16⟩ := by
-          unfold encodeD2pBf16
+      · have hWinF : bf16TwoPlaneIsInWindow eTop raw16 = false := by
+          cases h : bf16TwoPlaneIsInWindow eTop raw16 <;> simp_all
+        have hEnc : encodeBf16TwoPlane pm eTop raw16 = ⟨7, 0, 0, true, raw16⟩ := by
+          unfold encodeBf16TwoPlane
           have hrNe : (raw16 == 0) = false := beq_false_of_ne hr0
           simp [hrNe, hWinF]
         rw [hEnc]
-        have hM0 : d2pReconstructMant7 pm 0 0 = 0 := by unfold d2pReconstructMant7; simp
-        have hZ0 : decodeD2pBf16ZDense pm 7 0 0 = 0 := by unfold decodeD2pBf16ZDense; simp [hM0]
-        simp only [hM0, hZ0, decodeD2pBf16Raw16, d2pSplitWHi, d2pSplitWLo]
+        have hM0 : bf16TwoPlaneReconstructMant7 pm 0 0 = 0 := by unfold bf16TwoPlaneReconstructMant7; simp
+        have hZ0 : decodeBf16TwoPlaneZDense pm 7 0 0 = 0 := by unfold decodeBf16TwoPlaneZDense; simp [hM0]
+        simp only [hM0, hZ0, decodeBf16TwoPlaneRaw16, bf16TwoPlaneSplitWHi, bf16TwoPlaneSplitWLo]
         refine ⟨by omega, hPowHiPos, hPowLoPos,
           (fun h0 => False.elim (hr0 h0)),
           by simp, (fun _ => by simp),
@@ -435,21 +435,21 @@ theorem d2p_bf16_full_65536_bijection_and_all_etop_dyadic_exact :
 
 /-- Unified branchless `Plane-A` `SINT8` draft magnitude:
     `mag = ((64 + 2^(5 - pm)) ||| (mHi <<< (6 - pm))) >>> de`. -/
-def d2pDraftMag (pm de mHi : Nat) : Nat :=
+def bf16TwoPlaneDraftMag (pm de mHi : Nat) : Nat :=
   ((64 + 2 ^ (5 - pm)) ||| (mHi <<< (6 - pm))) >>> de
 
 /-- Signed `Plane-A` `SINT8` draft weight decoded purely from `Plane-A` (`sde4`, `mHi`),
     with ZERO reads of `Plane-B`. -/
-def d2pDraftQ (pm sde4 mHi : Nat) : Int :=
+def bf16TwoPlaneDraftQ (pm sde4 mHi : Nat) : Int :=
   let sign := (sde4 / 8) % 2
   let de   := sde4 % 8
-  let mag  := d2pDraftMag pm de mHi
+  let mag  := bf16TwoPlaneDraftMag pm de mHi
   if sign == 1 then -(mag : Int) else (mag : Int)
 
-/-- Supporting lemma: disjoint bitwise `OR == ADD` and exact integer formula for `d2pDraftMag`. -/
-theorem d2p_draft_mag_or_eq_add (pm de mHi : Nat) (hPm : pm ≤ 4) (hMHi : mHi < 2 ^ pm) :
+/-- Supporting lemma: disjoint bitwise `OR == ADD` and exact integer formula for `bf16TwoPlaneDraftMag`. -/
+theorem bf16_two_plane_draft_mag_or_eq_add (pm de mHi : Nat) (hPm : pm ≤ 4) (hMHi : mHi < 2 ^ pm) :
     ((64 + 2 ^ (5 - pm)) ||| (mHi <<< (6 - pm))) = 64 + 2 ^ (5 - pm) + mHi * 2 ^ (6 - pm) ∧
-    d2pDraftMag pm de mHi = (64 + 2 ^ (5 - pm) + mHi * 2 ^ (6 - pm)) / 2 ^ de := by
+    bf16TwoPlaneDraftMag pm de mHi = (64 + 2 ^ (5 - pm) + mHi * 2 ^ (6 - pm)) / 2 ^ de := by
   have hDisj : (64 + 2 ^ (5 - pm)) ||| (mHi <<< (6 - pm)) =
       64 + 2 ^ (5 - pm) + mHi * 2 ^ (6 - pm) := by
     have hLow : 2 ^ (5 - pm) < 2 ^ (6 - pm) := Nat.pow_lt_pow_right (by omega) (by omega)
@@ -485,19 +485,19 @@ theorem d2p_draft_mag_or_eq_add (pm de mHi : Nat) (hPm : pm ≤ 4) (hMHi : mHi <
     rw [hAssoc, hStep, hAll]
     omega
   refine ⟨hDisj, ?_⟩
-  unfold d2pDraftMag
+  unfold bf16TwoPlaneDraftMag
   rw [hDisj, Nat.shiftRight_eq_div_pow]
 
 /-- Exact `Plane-A` error bound per in-window weight: `|256 * qDraft - zDense| <= 2^(13 - pm)`
     (closing both draft approximation tightness and bit-level `ExactFunnel` certification!). -/
-theorem d2p_draft_bounds_and_residual_exact (pm sde4 mHi mLo : Nat)
+theorem bf16_two_plane_draft_bounds_and_residual_exact (pm sde4 mHi mLo : Nat)
     (hPm : pm ≤ 4) (_hSde : sde4 < 16) (hMHi : mHi < 2 ^ pm) (hMLo : mLo < 2 ^ (7 - pm)) :
-    let q := d2pDraftQ pm sde4 mHi
-    let z := decodeD2pBf16ZDense pm sde4 mHi mLo
+    let q := bf16TwoPlaneDraftQ pm sde4 mHi
+    let z := decodeBf16TwoPlaneZDense pm sde4 mHi mLo
     (-(126 : Int) ≤ q ∧ q ≤ 126) ∧
     (sde4 % 8 = 7 → q = 0) ∧
     (256 * q - z).natAbs ≤ 2 ^ (13 - pm) := by
-  have hOr := d2p_draft_mag_or_eq_add pm (sde4 % 8) mHi hPm hMHi
+  have hOr := bf16_two_plane_draft_mag_or_eq_add pm (sde4 % 8) mHi hPm hMHi
   let sign := (sde4 / 8) % 2
   let de := sde4 % 8
   let base := 64 + 2 ^ (5 - pm) + mHi * 2 ^ (6 - pm)
@@ -505,61 +505,61 @@ theorem d2p_draft_bounds_and_residual_exact (pm sde4 mHi mLo : Nat)
     dsimp [base]
     have hCase : pm = 0 ∨ pm = 1 ∨ pm = 2 ∨ pm = 3 ∨ pm = 4 := by omega
     rcases hCase with rfl | rfl | rfl | rfl | rfl <;> omega
-  have hMagEq : d2pDraftMag pm de mHi = base / 2 ^ de := hOr.2
-  have hMagLe126 : d2pDraftMag pm de mHi ≤ 126 := by
+  have hMagEq : bf16TwoPlaneDraftMag pm de mHi = base / 2 ^ de := hOr.2
+  have hMagLe126 : bf16TwoPlaneDraftMag pm de mHi ≤ 126 := by
     rw [hMagEq]
     exact Nat.le_trans (Nat.div_le_self base (2 ^ de)) hBaseLe
-  have hDe7Zero : de = 7 → d2pDraftMag pm de mHi = 0 := by
+  have hDe7Zero : de = 7 → bf16TwoPlaneDraftMag pm de mHi = 0 := by
     intro h7
     rw [hMagEq, h7]
     have : 2 ^ 7 = 128 := by decide
     rw [this]
     exact Nat.div_eq_of_lt (by omega)
-  have hQBounds : -(126 : Int) ≤ d2pDraftQ pm sde4 mHi ∧ d2pDraftQ pm sde4 mHi ≤ 126 := by
-    unfold d2pDraftQ
+  have hQBounds : -(126 : Int) ≤ bf16TwoPlaneDraftQ pm sde4 mHi ∧ bf16TwoPlaneDraftQ pm sde4 mHi ≤ 126 := by
+    unfold bf16TwoPlaneDraftQ
     dsimp only []
-    change -(126 : Int) ≤ (if sign == 1 then -(d2pDraftMag pm de mHi : Int) else (d2pDraftMag pm de mHi : Int)) ∧
-      (if sign == 1 then -(d2pDraftMag pm de mHi : Int) else (d2pDraftMag pm de mHi : Int)) ≤ 126
+    change -(126 : Int) ≤ (if sign == 1 then -(bf16TwoPlaneDraftMag pm de mHi : Int) else (bf16TwoPlaneDraftMag pm de mHi : Int)) ∧
+      (if sign == 1 then -(bf16TwoPlaneDraftMag pm de mHi : Int) else (bf16TwoPlaneDraftMag pm de mHi : Int)) ≤ 126
     by_cases hs : sign = 1 <;> simp [hs] <;> omega
-  have hQDe7 : de = 7 → d2pDraftQ pm sde4 mHi = 0 := by
+  have hQDe7 : de = 7 → bf16TwoPlaneDraftQ pm sde4 mHi = 0 := by
     intro h7
-    unfold d2pDraftQ
+    unfold bf16TwoPlaneDraftQ
     have h0 := hDe7Zero h7
-    change (if sign == 1 then -(d2pDraftMag pm de mHi : Int) else (d2pDraftMag pm de mHi : Int)) = 0
+    change (if sign == 1 then -(bf16TwoPlaneDraftMag pm de mHi : Int) else (bf16TwoPlaneDraftMag pm de mHi : Int)) = 0
     rw [h0]
     by_cases hs : sign = 1 <;> simp [hs]
-  have hErr : (256 * d2pDraftQ pm sde4 mHi - decodeD2pBf16ZDense pm sde4 mHi mLo).natAbs ≤ 2 ^ (13 - pm) := by
-    let mant7 := d2pReconstructMant7 pm mHi mLo
+  have hErr : (256 * bf16TwoPlaneDraftQ pm sde4 mHi - decodeBf16TwoPlaneZDense pm sde4 mHi mLo).natAbs ≤ 2 ^ (13 - pm) := by
+    let mant7 := bf16TwoPlaneReconstructMant7 pm mHi mLo
     by_cases hSent : sde4 = 7 ∧ mant7 = 0
     · have hD7 : de = 7 := by dsimp [de]; omega
       have hQ0 := hQDe7 hD7
-      have hZ0 : decodeD2pBf16ZDense pm sde4 mHi mLo = 0 := by
-        unfold decodeD2pBf16ZDense
-        have hb : (sde4 == 7 && d2pReconstructMant7 pm mHi mLo == 0) = true := by
-          simp [hSent.1, show d2pReconstructMant7 pm mHi mLo = 0 from hSent.2]
+      have hZ0 : decodeBf16TwoPlaneZDense pm sde4 mHi mLo = 0 := by
+        unfold decodeBf16TwoPlaneZDense
+        have hb : (sde4 == 7 && bf16TwoPlaneReconstructMant7 pm mHi mLo == 0) = true := by
+          simp [hSent.1, show bf16TwoPlaneReconstructMant7 pm mHi mLo = 0 from hSent.2]
         simp [hb]
       rw [hQ0, hZ0]
       simp
-    · have hSentF : (sde4 == 7 && d2pReconstructMant7 pm mHi mLo == 0) = false := by
+    · have hSentF : (sde4 == 7 && bf16TwoPlaneReconstructMant7 pm mHi mLo == 0) = false := by
         cases h1 : (sde4 == 7)
         · rfl
-        · cases h2 : (d2pReconstructMant7 pm mHi mLo == 0)
+        · cases h2 : (bf16TwoPlaneReconstructMant7 pm mHi mLo == 0)
           · rfl
           · exfalso; exact hSent ⟨eq_of_beq h1, eq_of_beq h2⟩
-      have hZVal : decodeD2pBf16ZDense pm sde4 mHi mLo =
+      have hZVal : decodeBf16TwoPlaneZDense pm sde4 mHi mLo =
           if sign = 1 then -(((128 + mant7) * 2 ^ (7 - de) : Nat) : Int)
           else (((128 + mant7) * 2 ^ (7 - de) : Nat) : Int) := by
-        unfold decodeD2pBf16ZDense
+        unfold decodeBf16TwoPlaneZDense
         dsimp only []
         rw [hSentF]
         simp only [Bool.false_eq_true, ↓reduceIte]
         change (if sign == 1 then -(((128 + mant7) * 2 ^ (7 - de) : Nat) : Int)
           else (((128 + mant7) * 2 ^ (7 - de) : Nat) : Int)) = _
         by_cases hs : sign = 1 <;> simp [hs]
-      have hQVal : d2pDraftQ pm sde4 mHi =
+      have hQVal : bf16TwoPlaneDraftQ pm sde4 mHi =
           if sign = 1 then -((base / 2 ^ de : Nat) : Int) else ((base / 2 ^ de : Nat) : Int) := by
-        unfold d2pDraftQ
-        change (if sign == 1 then -(d2pDraftMag pm de mHi : Int) else (d2pDraftMag pm de mHi : Int)) = _
+        unfold bf16TwoPlaneDraftQ
+        change (if sign == 1 then -(bf16TwoPlaneDraftMag pm de mHi : Int) else (bf16TwoPlaneDraftMag pm de mHi : Int)) = _
         rw [hMagEq]
         by_cases hs : sign = 1 <;> simp [hs]
       -- Core unsigned distance: |256 * (base / 2^de) - (128 + mant7) * 2^(7 - de)| <= 2^(13 - pm)
@@ -589,7 +589,7 @@ theorem d2p_draft_bounds_and_residual_exact (pm sde4 mHi mLo : Nat)
         have hDeCase : de = 0 ∨ de = 1 ∨ de = 2 ∨ de = 3 ∨ de = 4 ∨ de = 5 ∨ de = 6 ∨ de = 7 := by
           dsimp [de]; omega
         have hPmCase : pm = 0 ∨ pm = 1 ∨ pm = 2 ∨ pm = 3 ∨ pm = 4 := by omega
-        dsimp [mant7, d2pReconstructMant7, base] at *
+        dsimp [mant7, bf16TwoPlaneReconstructMant7, base] at *
         rcases hPmCase with rfl | rfl | rfl | rfl | rfl <;>
           rcases hDeCase with hD | hD | hD | hD | hD | hD | hD | hD <;>
           simp only [hD] <;> omega
@@ -614,13 +614,13 @@ def vecAbsSumNat (x : Nat → Int) : Nat → Nat
   | 0 => 0
   | n + 1 => vecAbsSumNat x n + (x n).natAbs
 
-/-- Exact `L∞` residual envelope bound for a `U-D2P-BF16(pm)` row dot product (derived directly
+/-- Exact `L∞` residual envelope bound for a `BF16 two-plane(pm)` row dot product (derived directly
     from bit-level `|256 * qDraft - zDense| <= 2^(13 - pm)` without unproved oracle hypotheses!). -/
-theorem d2p_holder_row_dot_error_bound (pm n : Nat) (hPm : pm ≤ 4)
+theorem bf16_two_plane_holder_row_dot_error_bound (pm n : Nat) (hPm : pm ≤ 4)
     (sde mHi mLo : Nat → Nat) (x : Nat → Int)
     (hValid : ∀ j, j < n → sde j < 16 ∧ mHi j < 2 ^ pm ∧ mLo j < 2 ^ (7 - pm)) :
-    (vecDot (fun j => decodeD2pBf16ZDense pm (sde j) (mHi j) (mLo j)) x n -
-      256 * vecDot (fun j => d2pDraftQ pm (sde j) (mHi j)) x n).natAbs ≤
+    (vecDot (fun j => decodeBf16TwoPlaneZDense pm (sde j) (mHi j) (mLo j)) x n -
+      256 * vecDot (fun j => bf16TwoPlaneDraftQ pm (sde j) (mHi j)) x n).natAbs ≤
     2 ^ (13 - pm) * vecAbsSumNat x n := by
   induction n with
   | zero => simp [vecDot, vecAbsSumNat]
@@ -629,54 +629,54 @@ theorem d2p_holder_row_dot_error_bound (pm n : Nat) (hPm : pm ≤ 4)
       fun j hj => hValid j (Nat.lt_succ_of_lt hj)
     have hIH := ih hPrev
     have hCur := hValid k (Nat.lt_succ_self k)
-    have hLane := (d2p_draft_bounds_and_residual_exact pm (sde k) (mHi k) (mLo k)
+    have hLane := (bf16_two_plane_draft_bounds_and_residual_exact pm (sde k) (mHi k) (mLo k)
       hPm hCur.1 hCur.2.1 hCur.2.2).2.2
     simp only [vecDot, vecAbsSumNat]
     have hSplit :
-        (vecDot (fun j => decodeD2pBf16ZDense pm (sde j) (mHi j) (mLo j)) x k +
-          decodeD2pBf16ZDense pm (sde k) (mHi k) (mLo k) * x k) -
-        256 * (vecDot (fun j => d2pDraftQ pm (sde j) (mHi j)) x k +
-          d2pDraftQ pm (sde k) (mHi k) * x k) =
-        (vecDot (fun j => decodeD2pBf16ZDense pm (sde j) (mHi j) (mLo j)) x k -
-          256 * vecDot (fun j => d2pDraftQ pm (sde j) (mHi j)) x k) +
-        (decodeD2pBf16ZDense pm (sde k) (mHi k) (mLo k) - 256 * d2pDraftQ pm (sde k) (mHi k)) * x k := by
+        (vecDot (fun j => decodeBf16TwoPlaneZDense pm (sde j) (mHi j) (mLo j)) x k +
+          decodeBf16TwoPlaneZDense pm (sde k) (mHi k) (mLo k) * x k) -
+        256 * (vecDot (fun j => bf16TwoPlaneDraftQ pm (sde j) (mHi j)) x k +
+          bf16TwoPlaneDraftQ pm (sde k) (mHi k) * x k) =
+        (vecDot (fun j => decodeBf16TwoPlaneZDense pm (sde j) (mHi j) (mLo j)) x k -
+          256 * vecDot (fun j => bf16TwoPlaneDraftQ pm (sde j) (mHi j)) x k) +
+        (decodeBf16TwoPlaneZDense pm (sde k) (mHi k) (mLo k) - 256 * bf16TwoPlaneDraftQ pm (sde k) (mHi k)) * x k := by
       rw [Int.mul_add, Int.sub_mul, ← Int.mul_assoc]
       omega
     rw [hSplit]
     have hTri := Int.natAbs_add_le
-      (vecDot (fun j => decodeD2pBf16ZDense pm (sde j) (mHi j) (mLo j)) x k -
-        256 * vecDot (fun j => d2pDraftQ pm (sde j) (mHi j)) x k)
-      ((decodeD2pBf16ZDense pm (sde k) (mHi k) (mLo k) - 256 * d2pDraftQ pm (sde k) (mHi k)) * x k)
+      (vecDot (fun j => decodeBf16TwoPlaneZDense pm (sde j) (mHi j) (mLo j)) x k -
+        256 * vecDot (fun j => bf16TwoPlaneDraftQ pm (sde j) (mHi j)) x k)
+      ((decodeBf16TwoPlaneZDense pm (sde k) (mHi k) (mLo k) - 256 * bf16TwoPlaneDraftQ pm (sde k) (mHi k)) * x k)
     have hMulAbs :
-        ((decodeD2pBf16ZDense pm (sde k) (mHi k) (mLo k) -
-          256 * d2pDraftQ pm (sde k) (mHi k)) * x k).natAbs ≤
+        ((decodeBf16TwoPlaneZDense pm (sde k) (mHi k) (mLo k) -
+          256 * bf16TwoPlaneDraftQ pm (sde k) (mHi k)) * x k).natAbs ≤
         2 ^ (13 - pm) * (x k).natAbs := by
       rw [Int.natAbs_mul]
-      have hSym : (decodeD2pBf16ZDense pm (sde k) (mHi k) (mLo k) -
-          256 * d2pDraftQ pm (sde k) (mHi k)).natAbs =
-          (256 * d2pDraftQ pm (sde k) (mHi k) -
-          decodeD2pBf16ZDense pm (sde k) (mHi k) (mLo k)).natAbs := by
+      have hSym : (decodeBf16TwoPlaneZDense pm (sde k) (mHi k) (mLo k) -
+          256 * bf16TwoPlaneDraftQ pm (sde k) (mHi k)).natAbs =
+          (256 * bf16TwoPlaneDraftQ pm (sde k) (mHi k) -
+          decodeBf16TwoPlaneZDense pm (sde k) (mHi k) (mLo k)).natAbs := by
         rw [← Int.natAbs_neg]; congr 1; omega
       rw [hSym]
       exact Nat.mul_le_mul_right (x k).natAbs hLane
     rw [Nat.mul_add]
     exact Nat.le_trans hTri (Nat.add_le_add hIH hMulAbs)
 
-/-- **Primary Theorem 2 (`d2p_bf16_unified_draft_sint8_and_bit_level_holder_funnel_exact`):**
-    1. Unified `U-D2P-BF16(pm)` `SINT8` draft formula across all `pm <= 4`:
+/-- **Primary Theorem 2 (`bf16_two_plane_unified_draft_sint8_and_bit_level_holder_funnel_exact`):**
+    1. Unified `BF16 two-plane(pm)` `SINT8` draft formula across all `pm <= 4`:
        disjoint `OR == ADD`, `|qDraft| <= 126 < 127` (`0` `-128` overflow), automatic
        branchless sentinel zeroing at `de = 7`, and exact `|256 * qDraft - zDense| <= 2^(13 - pm)`.
     2. **Gap 8 Closure:** End-to-end constructive bit-level `ExactFunnel` over `V` vocabulary
        rows whose error radii `eps v = 2^(13 - pm) * ||x||_1` are derived *directly* from the
-       bit-level `U-D2P-BF16(pm)` weight encoding (`0` unproved oracle hypotheses!), certifying
+       bit-level `BF16 two-plane(pm)` weight encoding (`0` unproved oracle hypotheses!), certifying
        `0` false negatives and exact `argmaxCanonical` parity. -/
-theorem d2p_bf16_unified_draft_sint8_and_bit_level_holder_funnel_exact :
+theorem bf16_two_plane_unified_draft_sint8_and_bit_level_holder_funnel_exact :
     (∀ pm de mHi : Nat, pm ≤ 4 → mHi < 2 ^ pm →
       ((64 + 2 ^ (5 - pm)) ||| (mHi <<< (6 - pm))) = 64 + 2 ^ (5 - pm) + mHi * 2 ^ (6 - pm) ∧
-      d2pDraftMag pm de mHi = (64 + 2 ^ (5 - pm) + mHi * 2 ^ (6 - pm)) / 2 ^ de) ∧
+      bf16TwoPlaneDraftMag pm de mHi = (64 + 2 ^ (5 - pm) + mHi * 2 ^ (6 - pm)) / 2 ^ de) ∧
     (∀ pm sde4 mHi mLo : Nat, pm ≤ 4 → sde4 < 16 → mHi < 2 ^ pm → mLo < 2 ^ (7 - pm) →
-      let q := d2pDraftQ pm sde4 mHi
-      let z := decodeD2pBf16ZDense pm sde4 mHi mLo
+      let q := bf16TwoPlaneDraftQ pm sde4 mHi
+      let z := decodeBf16TwoPlaneZDense pm sde4 mHi mLo
       (-(126 : Int) ≤ q ∧ q ≤ 126) ∧
       (sde4 % 8 = 7 → q = 0) ∧
       (256 * q - z).natAbs ≤ 2 ^ (13 - pm)) ∧
@@ -684,26 +684,26 @@ theorem d2p_bf16_unified_draft_sint8_and_bit_level_holder_funnel_exact :
       ∀ (sde mHi mLo : Fin V → Nat → Nat) (x : Nat → Int),
         (∀ v : Fin V, ∀ j, j < K → sde v j < 16 ∧ mHi v j < 2 ^ pm ∧ mLo v j < 2 ^ (7 - pm)) →
         let zExact : Fin V → Int := fun v =>
-          vecDot (fun j => decodeD2pBf16ZDense pm (sde v j) (mHi v j) (mLo v j)) x K
+          vecDot (fun j => decodeBf16TwoPlaneZDense pm (sde v j) (mHi v j) (mLo v j)) x K
         let zHat : Fin V → Int := fun v =>
-          256 * vecDot (fun j => d2pDraftQ pm (sde v j) (mHi v j)) x K
+          256 * vecDot (fun j => bf16TwoPlaneDraftQ pm (sde v j) (mHi v j)) x K
         let eps : Fin V → Nat := fun _ => 2 ^ (13 - pm) * vecAbsSumNat x K
         let vStar := argmaxCanonical hV zExact
         funnelSurvives hV zHat eps vStar = true ∧
         argmaxCanonical hV (funnelScore hV zExact zHat eps) = vStar ∧
         funnelScore hV zExact zHat eps (argmaxCanonical hV (funnelScore hV zExact zHat eps)) =
           zExact vStar) := by
-  refine ⟨fun pm de mHi hPm hM => d2p_draft_mag_or_eq_add pm de mHi hPm hM,
-    fun pm sde4 mHi mLo hPm hS hH hL => d2p_draft_bounds_and_residual_exact pm sde4 mHi mLo hPm hS hH hL, ?_⟩
+  refine ⟨fun pm de mHi hPm hM => bf16_two_plane_draft_mag_or_eq_add pm de mHi hPm hM,
+    fun pm sde4 mHi mLo hPm hS hH hL => bf16_two_plane_draft_bounds_and_residual_exact pm sde4 mHi mLo hPm hS hH hL, ?_⟩
   intro V hV pm K hPm sde mHi mLo x hValid
   have hBound : ∀ v : Fin V,
-      Int.natAbs (vecDot (fun j => decodeD2pBf16ZDense pm (sde v j) (mHi v j) (mLo v j)) x K -
-        256 * vecDot (fun j => d2pDraftQ pm (sde v j) (mHi v j)) x K) ≤
+      Int.natAbs (vecDot (fun j => decodeBf16TwoPlaneZDense pm (sde v j) (mHi v j) (mLo v j)) x K -
+        256 * vecDot (fun j => bf16TwoPlaneDraftQ pm (sde v j) (mHi v j)) x K) ≤
       2 ^ (13 - pm) * vecAbsSumNat x K :=
-    fun v => d2p_holder_row_dot_error_bound pm K hPm (sde v) (mHi v) (mLo v) x (hValid v)
+    fun v => bf16_two_plane_holder_row_dot_error_bound pm K hPm (sde v) (mHi v) (mLo v) x (hValid v)
   have hFun := exact_funnel_zero_greedy_divergence hV
-    (fun v => vecDot (fun j => decodeD2pBf16ZDense pm (sde v j) (mHi v j) (mLo v j)) x K)
-    (fun v => 256 * vecDot (fun j => d2pDraftQ pm (sde v j) (mHi v j)) x K)
+    (fun v => vecDot (fun j => decodeBf16TwoPlaneZDense pm (sde v j) (mHi v j) (mLo v j)) x K)
+    (fun v => 256 * vecDot (fun j => bf16TwoPlaneDraftQ pm (sde v j) (mHi v j)) x K)
     (fun _ => 2 ^ (13 - pm) * vecAbsSumNat x K) hBound
   exact ⟨hFun.1, hFun.2.2.1, hFun.2.2.2⟩
 
@@ -725,23 +725,23 @@ inductive UniversalBf16TensorRole where
 
 /-- Canonical execution mode assigned to each `BF16` tensor role (subject to strict byte/speed gate). -/
 inductive Bf16RoleExecMode where
-  | d2pLinear        -- U-D2P-BF16(pm) tiled 2D linear / expert / im2col GEMM
-  | d2pEmbedGather   -- U-D2P-BF16(pm) O(1) random-access row gather
-  | d2pExactFunnel   -- U-D2P-BF16(pm) Plane-A ExactFunnel + selective Plane-B/CSR replay
+  | bf16TwoPlaneLinear        -- BF16 two-plane(pm) tiled 2D linear / expert / im2col GEMM
+  | bf16TwoPlaneEmbedGather   -- BF16 two-plane(pm) O(1) random-access row gather
+  | bf16TwoPlaneExactFunnel   -- BF16 two-plane(pm) Plane-A ExactFunnel + selective Plane-B/CSR replay
   | passthrough      -- Verbatim lossless BF16 passthrough (zero overhead on 1D / tiny / non-shrinking)
   deriving DecidableEq, Repr
 
 /-- Default routing policy across all `10` `BF16` tensor roles. -/
 def canonicalRoleExecMode : UniversalBf16TensorRole → Bf16RoleExecMode
-  | .denseAttention => .d2pLinear
-  | .mlpProjection  => .d2pLinear
-  | .embeddingTable => .d2pEmbedGather
-  | .outputLmHead   => .d2pExactFunnel
-  | .moeExpert2D    => .d2pLinear
-  | .moeExpert3D    => .d2pLinear
-  | .conv1d         => .d2pLinear
-  | .conv2d         => .d2pLinear
-  | .conv3d         => .d2pLinear
+  | .denseAttention => .bf16TwoPlaneLinear
+  | .mlpProjection  => .bf16TwoPlaneLinear
+  | .embeddingTable => .bf16TwoPlaneEmbedGather
+  | .outputLmHead   => .bf16TwoPlaneExactFunnel
+  | .moeExpert2D    => .bf16TwoPlaneLinear
+  | .moeExpert3D    => .bf16TwoPlaneLinear
+  | .conv1d         => .bf16TwoPlaneLinear
+  | .conv2d         => .bf16TwoPlaneLinear
+  | .conv3d         => .bf16TwoPlaneLinear
   | .param1D        => .passthrough
 
 /-- Rounded-up `[16 x 64]` tile dimensions for arbitrary unaligned `(M, K)`. -/
@@ -774,12 +774,12 @@ theorem vecDot_zero_padded_eq (w x : Nat → Int) (K kPad : Nat) (hLe : K ≤ kP
       simp only [vecDot, hNotLt, ↓reduceIte, Int.zero_mul, Int.add_zero]
       exact ih hLeN
 
-/-- **Primary Theorem 3 (`d2p_bf16_all_tensor_roles_and_unaligned_tiling_bijection_exact`):**
+/-- **Primary Theorem 3 (`bf16_two_plane_all_tensor_roles_and_unaligned_tiling_bijection_exact`):**
     Certifies complete coverage across ALL `10` known `BF16` tensor types and arbitrary
     unaligned `(M, K)` dimensions (`M >= 1, K >= 1`, `0` alignment assumptions):
     1. Every role in `UniversalBf16TensorRole` maps cleanly to a certified execution mode
-       (`param1D` strictly `passthrough`; `outputLmHead` strictly `d2pExactFunnel`; `embeddingTable`
-       strictly `d2pEmbedGather`; `2D`/`3D` linear, `MoE`, and `Conv1d/2d/3d` strictly `d2pLinear`).
+       (`param1D` strictly `passthrough`; `outputLmHead` strictly `bf16TwoPlaneExactFunnel`; `embeddingTable`
+       strictly `bf16TwoPlaneEmbedGather`; `2D`/`3D` linear, `MoE`, and `Conv1d/2d/3d` strictly `bf16TwoPlaneLinear`).
     2. Arbitrary unaligned `(M, K)` zero-padded `[16 x 64]` tiling (`ceilAlign16 M`, `ceilAlign64 K`)
        is an exact bijection on `[0, mPad) x [0, kPad)`, encodes every out-of-bounds pad entry
        with `hasEscape = false` (`0` CSR bytes!) and `zDense = 0`, recovers every in-bounds
@@ -788,18 +788,18 @@ theorem vecDot_zero_padded_eq (w x : Nat → Int) (K kPad : Nat) (hLe : K ≤ kP
     3. Multi-expert `3D` `MoE` (`[E x M x K]`) flattens bijectively into `E` disjoint `[M x K]`
        matrices, and grouped `Conv3d`/`Conv2d`/`Conv1d` reduces losslessly to `[M x K_patch]`
        `2D` row-major matrices with `0` runtime weight repacking. -/
-theorem d2p_bf16_all_tensor_roles_and_unaligned_tiling_bijection_exact :
+theorem bf16_two_plane_all_tensor_roles_and_unaligned_tiling_bijection_exact :
     -- (1) Role taxonomy totality & mandatory control/bookend invariants
     (canonicalRoleExecMode .param1D = .passthrough ∧
-     canonicalRoleExecMode .outputLmHead = .d2pExactFunnel ∧
-     canonicalRoleExecMode .embeddingTable = .d2pEmbedGather ∧
-     canonicalRoleExecMode .denseAttention = .d2pLinear ∧
-     canonicalRoleExecMode .mlpProjection = .d2pLinear ∧
-     canonicalRoleExecMode .moeExpert2D = .d2pLinear ∧
-     canonicalRoleExecMode .moeExpert3D = .d2pLinear ∧
-     canonicalRoleExecMode .conv1d = .d2pLinear ∧
-     canonicalRoleExecMode .conv2d = .d2pLinear ∧
-     canonicalRoleExecMode .conv3d = .d2pLinear) ∧
+     canonicalRoleExecMode .outputLmHead = .bf16TwoPlaneExactFunnel ∧
+     canonicalRoleExecMode .embeddingTable = .bf16TwoPlaneEmbedGather ∧
+     canonicalRoleExecMode .denseAttention = .bf16TwoPlaneLinear ∧
+     canonicalRoleExecMode .mlpProjection = .bf16TwoPlaneLinear ∧
+     canonicalRoleExecMode .moeExpert2D = .bf16TwoPlaneLinear ∧
+     canonicalRoleExecMode .moeExpert3D = .bf16TwoPlaneLinear ∧
+     canonicalRoleExecMode .conv1d = .bf16TwoPlaneLinear ∧
+     canonicalRoleExecMode .conv2d = .bf16TwoPlaneLinear ∧
+     canonicalRoleExecMode .conv3d = .bf16TwoPlaneLinear) ∧
     -- (2) Arbitrary unaligned (M, K) zero-padded tiling bijection, 0-escape pads & exact dot
     (∀ (pm M K : Nat) (W : Nat → Nat → Nat) (eTop : Nat → Nat → Nat),
       pm ≤ 4 →
@@ -815,13 +815,13 @@ theorem d2p_bf16_all_tensor_roles_and_unaligned_tiling_bijection_exact :
         r / 16 < mPad / 16 ∧ r % 16 < 16 ∧
         c / 64 < kPad / 64 ∧ c % 64 < 64) ∧
       (∀ r c, r < M → c < K →
-        let enc := encodeD2pBf16 pm (eTop (r / 16) (c / 64)) (padBf16Matrix M K W r c)
-        decodeD2pBf16Raw16 pm (eTop (r / 16) (c / 64)) enc = W r c) ∧
+        let enc := encodeBf16TwoPlane pm (eTop (r / 16) (c / 64)) (padBf16Matrix M K W r c)
+        decodeBf16TwoPlaneRaw16 pm (eTop (r / 16) (c / 64)) enc = W r c) ∧
       (∀ r c, ¬(r < M ∧ c < K) →
-        let enc := encodeD2pBf16 pm (eTop (r / 16) (c / 64)) (padBf16Matrix M K W r c)
+        let enc := encodeBf16TwoPlane pm (eTop (r / 16) (c / 64)) (padBf16Matrix M K W r c)
         enc.hasEscape = false ∧
-        decodeD2pBf16ZDense pm enc.sde4 enc.mHi enc.mLo = 0 ∧
-        decodeD2pBf16Raw16 pm (eTop (r / 16) (c / 64)) enc = 0) ∧
+        decodeBf16TwoPlaneZDense pm enc.sde4 enc.mHi enc.mLo = 0 ∧
+        decodeBf16TwoPlaneRaw16 pm (eTop (r / 16) (c / 64)) enc = 0) ∧
       (∀ (wRow x : Nat → Int),
         vecDot (fun j => if j < K then wRow j else 0) x kPad = vecDot wRow x K)) ∧
     -- (3) 3D MoE [E x M x K] flattening bijection & grouped Conv3d/2d/1d 2D weight equivalence
@@ -851,13 +851,13 @@ theorem d2p_bf16_all_tensor_roles_and_unaligned_tiling_bijection_exact :
       have hPad : padBf16Matrix M K W r c = W r c := by
         unfold padBf16Matrix; simp [hr, hc]
       rw [hPad]
-      exact (d2p_bf16_full_65536_bijection_and_all_etop_dyadic_exact.2 pm
+      exact (bf16_two_plane_full_65536_bijection_and_all_etop_dyadic_exact.2 pm
         (eTop (r / 16) (c / 64)) (W r c) hPm (hEt _ _) (hW r c)).2.2.2.2.2.2.2.2.2.1
     · intro r c hOut
       have hPad : padBf16Matrix M K W r c = 0 := by
         unfold padBf16Matrix; simp [hOut]
       rw [hPad]
-      have h0 := d2p_bf16_full_65536_bijection_and_all_etop_dyadic_exact.2 pm
+      have h0 := bf16_two_plane_full_65536_bijection_and_all_etop_dyadic_exact.2 pm
         (eTop (r / 16) (c / 64)) 0 hPm (hEt _ _) (by decide)
       have hZ := h0.2.2.2.1 rfl
       exact ⟨hZ.1, hZ.2.2.2.2, h0.2.2.2.2.2.2.2.2.2.1⟩
@@ -893,18 +893,18 @@ theorem d2p_bf16_all_tensor_roles_and_unaligned_tiling_bijection_exact :
 
 /-! ## 4. Strict `> 24%` Disk-Size Reduction & Certified Passthrough Gate (`Gap 3` Closure) -/
 
-/-- Exact persisted bytes for a `[16 x 64]` `U-D2P-BF16` tile with `nEsc` Row-CSR escapes (`4 B` each). -/
-def d2pTileTotalBytes (nEsc : Nat) : Nat := 1424 + 4 * nEsc
+/-- Exact persisted bytes for a `[16 x 64]` `BF16 two-plane` tile with `nEsc` Row-CSR escapes (`4 B` each). -/
+def bf16TwoPlaneTileTotalBytes (nEsc : Nat) : Nat := 1424 + 4 * nEsc
 
-/-- Ceiling alignment to `256` bytes matching `encode_d2p_pm4_bf16` (`va_offset`, `aux_offset`, `scale_offset`). -/
+/-- Ceiling alignment to `256` bytes matching `encode_bf16_two_plane_4bit` (`weight_slice_offset`, `aux_offset`, `scale_offset`). -/
 def ceilAlign256 (n : Nat) : Nat := ((n + 255) / 256) * 256
 
-/-- Exact persisted bytes for a `2D` `[M x K]` `U-D2P-BF16(4)` tensor matching
-    `engine/src/codec/swizzled_matrix_tiles.rs::encode_d2p_pm4_bf16`:
-    `va_offset = 256 B` header, `1,424 B` tiles, `256 B`-aligned `aux_offset`, `64K`-chunked
+/-- Exact persisted bytes for a `2D` `[M x K]` `BF16 two-plane(4)` tensor matching
+    `engine/src/codec/swizzled_matrix_tiles.rs::encode_bf16_two_plane_4bit`:
+    `weight_slice_offset = 256 B` header, `1,424 B` tiles, `256 B`-aligned `aux_offset`, `64K`-chunked
     `4 * (mPad * chunks + 1)` `row_offs`, `256 B`-aligned `scale_offset`,
     `max(16, ceilAlign16(4 * totalEsc))` Row-CSR payload, plus `320 B` (`64 B` desc + `256 B` exec meta). -/
-def d2pTensorDiskBytes (M K totalEsc : Nat) : Nat :=
+def bf16TwoPlaneTensorDiskBytes (M K totalEsc : Nat) : Nat :=
   let nTiles      := (ceilAlign16 M / 16) * (ceilAlign64 K / 64)
   let chunks64k   := max 1 ((K + 65535) / 65536)
   let auxOffset   := ceilAlign256 (256 + nTiles * 1424)
@@ -918,10 +918,10 @@ def d2pTensorDiskBytes (M K totalEsc : Nat) : Nat :=
 def selectStrictShrinkAndSpeed (candBytes nativeBytes candTime nativeTime : Nat) : Nat × Bool :=
   if candBytes < nativeBytes ∧ candTime < nativeTime then (candBytes, true) else (nativeBytes, false)
 
-/-- **Primary Theorem 4 (`d2p_bf16_strict_over_24pct_disk_reduction_and_passthrough_exact`):**
+/-- **Primary Theorem 4 (`bf16_two_plane_strict_over_24pct_disk_reduction_and_passthrough_exact`):**
     Exact integer `> 24%` disk-size reduction laws (`quantBytes * 100 < 76 * nativeBytes`,
     i.e., `< 12.16` average `bpw` including ALL escapes, row offsets, headers, and passthrough tensors):
-    1. **Per-Tile Exact Threshold:** `d2pTileTotalBytes nEsc * 100 < 76 * 2048 ↔ nEsc ≤ 33`
+    1. **Per-Tile Exact Threshold:** `bf16TwoPlaneTileTotalBytes nEsc * 100 < 76 * 2048 ↔ nEsc ≤ 33`
        (up to `33 / 1024 = 3.22%` escapes strictly beats `24%` reduction; `0` escapes = `30.47%`).
     2. **Strict Rule-#1 Passthrough Safety (`Gap 3` Closure):** `selectStrictShrinkAndSpeed`
        guarantees `stored <= native` unconditionally, `promoted = true -> stored < native ∧ candTime < nativeTime`,
@@ -933,11 +933,11 @@ def selectStrictShrinkAndSpeed (candBytes nativeBytes candTime nativeTime : Nat)
        worst-case `256 B` section alignments (`254 × 1,102 B = 279,908 B`), `lm_head` `row_err`
        (`151,936 × 4 B = 607,744 B`), `row_offs`, and up to `2.5%` Row-CSR escapes across all
        `8.19B` weights, strictly achieves **`> 25.4%` (`> 24%`)** disk reduction (`12,217 MB` vs `16,381 MB`). -/
-theorem d2p_bf16_strict_over_24pct_disk_reduction_and_passthrough_exact :
+theorem bf16_two_plane_strict_over_24pct_disk_reduction_and_passthrough_exact :
     -- (1) Exact per-tile > 24% threshold (nEsc <= 33 out of 1,024 weights = 3.22%)
     (∀ nEsc : Nat,
-      (d2pTileTotalBytes nEsc * 100 < 76 * 2048 ↔ nEsc ≤ 33) ∧
-      (nEsc = 0 → d2pTileTotalBytes nEsc * 10000 < 6954 * 2048)) ∧
+      (bf16TwoPlaneTileTotalBytes nEsc * 100 < 76 * 2048 ↔ nEsc ≤ 33) ∧
+      (nEsc = 0 → bf16TwoPlaneTileTotalBytes nEsc * 10000 < 6954 * 2048)) ∧
     -- (2) Strict Passthrough safety gate (strict < for compressed, exact = for passthrough)
     (∀ candBytes nativeBytes candTime nativeTime : Nat,
       let (stored, promoted) := selectStrictShrinkAndSpeed candBytes nativeBytes candTime nativeTime
@@ -967,7 +967,7 @@ theorem d2p_bf16_strict_over_24pct_disk_reduction_and_passthrough_exact :
      quantBytes * 1000 < 746 * nativeBytes) := by
   refine ⟨?_, ?_, ?_, by decide⟩
   · intro nEsc
-    unfold d2pTileTotalBytes
+    unfold bf16TwoPlaneTileTotalBytes
     constructor
     · constructor
       · intro h; omega
@@ -1023,7 +1023,7 @@ def ieeeNonFinAddCode2 (a b : Fin 4) : Fin 4 :=
        complement pair `complementPairOfFin6 k` partition `{0, 1, 2, 3}` disjointly, and dropping
        the `2` fine-slice coordinates cuts worst-case `L1` error by `17x` (`16 * M` vs `272 * M`)
        and worst-case `L2^2` error by **`289x`** (`128` vs `36,992`, since `136 = 17 * 8` and `17^2 = 289`) over EVERY `k : Fin 6`!
-    3. **Closes `d2p_bf16_common.glsl` Non-Finite 2-Bit OR Lattice (`Gap 11`):**
+    3. **Closes `bf16_two_plane_common.glsl` Non-Finite 2-Bit OR Lattice (`Gap 11`):**
        Proves `(a.val ||| b.val) = (ieeeNonFinAddCode2 a b).val` across all `16` pairs, plus
        commutativity, associativity, idempotence, and identity `0`. -/
 theorem audit_closures_non_tautological_2of4_and_nonfinite_or_lattice_exact :

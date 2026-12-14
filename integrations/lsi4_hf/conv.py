@@ -841,8 +841,8 @@ class _Lsi4ConvNdBase(nn.Module):
 
         # Descriptor execution path for pure-host CPU contexts without an active GPU plan binder.
         host_desc = self._get_host_desc()
-        fb_key = (device_id, planes_cuda, int(planes.data_ptr()), int(planes.numel()), bias_ptr)
-        if self._fallback_aux_key != fb_key or self._fallback_lib is None or self._fallback_ctx is None:
+        fallback_key = (device_id, planes_cuda, int(planes.data_ptr()), int(planes.numel()), bias_ptr)
+        if self._fallback_aux_key != fallback_key or self._fallback_lib is None or self._fallback_ctx is None:
             ensure_precomputed_companions(self, force=True)
             lib, ctx = get_runtime_context(
                 disabled_dtypes_mask=int(self.runtime_opts.get("disabled_dtypes_mask", 0)),
@@ -864,7 +864,7 @@ class _Lsi4ConvNdBase(nn.Module):
             self._fallback_ctx = ctx
             self._cached_aux = aux
             self._cached_aux_refs = aux_refs
-            self._fallback_aux_key = fb_key
+            self._fallback_aux_key = fallback_key
 
         shape_c = self._make_shape_c(batch_size=batch_size, d_in=d_in, h_in=h_in, w_in=w_in)
         exec_conv3d_desc(

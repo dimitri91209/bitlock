@@ -8,7 +8,7 @@
 > **Pre-Alpha Software:** Runtime APIs, shader sets, tile layouts, and supported model architectures may change at any time. GitHub Releases are cut at periodic checkpoints and generally lag behind `main`. Hardware performance reports from non-RDNA-4 GPUs (NVIDIA, Intel Arc, Apple Silicon, AMD RDNA 2/3, mobile) are very welcome via GitHub Issues.
 
 > [!NOTE]
-> **`BF16` Status (`v0.4.0` / `main`):** Pure-integer `U-D2P-BF16(4)` (`subfmt 32`) is active and end-to-end verified on Vulkan `1.3+` across all `BF16` models (`Qwen3-8B`, `OLMoE-1B-7B`, `TinyLlama-1.1B`, and `27/27` multimodal/MoE cases) with `0 / 192` flips vs. unquantized pure-integer Vulkan Native. (If you are still on `v0.3.2`, upgrade to `v0.4.0` / `main` and re-quantize `BF16` checkpoints with `--accuracy-mode compact`.)
+> **`BF16` Status (`v0.4.0` / `main`):** Pure-integer `BF16 two-plane` (`subfmt 32`) is active and end-to-end verified on Vulkan `1.3+` across all `BF16` models (`Qwen3-8B`, `OLMoE-1B-7B`, `TinyLlama-1.1B`, and `27/27` multimodal/MoE cases) with `0 / 192` flips vs. unquantized pure-integer Vulkan Native. (If you are still on `v0.3.2`, upgrade to `v0.4.0` / `main` and re-quantize `BF16` checkpoints with `--accuracy-mode compact`.)
 
 **BitLock** `v0.4.0` (`bitlock` / `lsi4` v0.3 container) is a **data-free, bit-exact weight compressor and zero-decompression Vulkan `1.3+` GPU runtime** for `.safetensors` models across **`FP32`**, **`FP16`**, **`BF16`**, **`FP8`** (`E4M3` / `E5M2`), **`INT8`**, **`GPTQ` / `AWQ` `INT4`**, and **`NVFP4`**.
 
@@ -39,7 +39,7 @@ BitLock has **two distinct jobs** that are designed around each other:
 | :--- | :---: | :--- | :--- |
 | **Lossy Quantization** (`GGUF` Q4/Q8, `GPTQ`, `AWQ`, `FP8`) | **Much smaller** (`2x–4x`, `4–8 bpw`) | Alters weights; often needs calibration data | Mature, fastest raw token throughput on `4`-bit |
 | **Lossless Entropy Coders** (`DFloat11`, Huffman, `ANS`, `zstd`) | **Small** (`~1.2x–1.4x` on `BF16`) | `100%` exact weights; data-free | Requires variable-length bitstream decode / unpack |
-| **BitLock** (`U-D2P` / `H_64` Tiles) | **Modest** (`~1.05x–1.35x`, `5%–30%` saved) | `100%` exact weights; data-free; stackable | Direct GPU tile execution (`0` entropy decode, `0` dense unpack) |
+| **BitLock** (`BF16 two-plane` / `H_64` Tiles) | **Modest** (`~1.05x–1.35x`, `5%–30%` saved) | `100%` exact weights; data-free; stackable | Direct GPU tile execution (`0` entropy decode, `0` dense unpack) |
 
 ### When BitLock Makes Sense
 - You want **zero weight degradation** (no perplexity drop, no calibration drift, exact reversibility to original `.safetensors`) while still freeing `~15%–30%` VRAM on `BF16`/`FP32` (or `~5%–12%` on `FP16`/`FP8`/`INT4`) for extra KV-cache context and faster bandwidth-bound decode.
@@ -58,7 +58,7 @@ BitLock has **two distinct jobs** that are designed around each other:
 BitLock avoids blanket `"zero flips everywhere"` claims. Here is the exact arithmetic boundary on `main`:
 
 - **Weight storage & round-trip (`bitlock verify` / `dequantize`):** **Mathematically `100%` bit-exact** across all `7` supported input dtypes (`0` byte mismatches vs. unmodified `.safetensors`).
-- **Quantized `BF16` matmuls (`U-D2P-BF16(4)` `subfmt 32`), `ExactFunnel`, `ConvND` `im2col`, `MoE` Top-`k` combine, & residual adds:** **`100%` pure integer (`0 OpTypeFloat`, `126` statically enforced / `153` actual out of `275` SPIR-V shaders)** up to one final integer `RNE` cast — bit-identical to unquantized pure-integer `Passthrough`.
+- **Quantized `BF16` matmuls (`BF16 two-plane` `subfmt 32`), `ExactFunnel`, `ConvND` `im2col`, `MoE` Top-`k` combine, & residual adds:** **`100%` pure integer (`0 OpTypeFloat`, `126` statically enforced / `153` actual out of `275` SPIR-V shaders)** up to one final integer `RNE` cast — bit-identical to unquantized pure-integer `Passthrough`.
 - **Non-matmul activation backbone (`gpu_vulkan/backbone/`):** **`RMSNorm`, `LayerNorm`, `RoPE`, `Softmax` / tiled online-softmax Attention, `SiLU` / `SwiGLU`, and `GELU` still execute on `FP32` float reductions and SPIR-V hardware transcendentals today.** Because `FP32` accumulation rounds at intermediate steps (causing `FP32 -> BF16/FP16` double-rounding) and SPIR-V transcendentals (`rsqrt`, `exp`, `sin`/`cos`, `erf`, `tanh`) allow `1–4` ULP vendor tolerances, **full cross-vendor end-to-end bitwise determinism is not yet complete** until Roadmap Item `#6` moves the backbone to strict integer math.
 - **Token parity vs. PyTorch / `hipBLASLt`:** Standard PyTorch/BLAS matmuls use order-dependent `FP32` accumulation trees, whereas BitLock matmuls use single-RNE integer accumulation. Matching `0` greedy token flips against PyTorch on our test suites is an **empirical verification result**, not a mathematical impossibility of divergence on arbitrary prompts or hardware.
 
@@ -140,7 +140,7 @@ One quantized `.safetensors` directory runs unmodified across all targets (`0` f
 2. **Quantized KV-Cache Dtypes:** Optional `FP8`, `INT8`, and `INT4` static/paged KV caches alongside native `BF16`/`FP16`/`FP32`.
 3. **Dedicated Architecture Ports:** Native `AMD Instinct CDNA 3/4` (`gfx942`/`gfx950` Wave64 `MFMA`) and host `CPU` (`Zen 4 AVX-512 VNNI`) + hybrid GPU/Host-RAM MoE expert offload.
 4. **AMD RDNA 4 HIP Alignment (`gpu_amd/rdna4/`):** Resolve the `4` frozen HIP rounding/CSR items in [`KNOWN_ISSUES.md`](KNOWN_ISSUES.md) to match Vulkan `1.3+`.
-5. **Prefill & `U-D2P-BF16(4)` Throughput Optimization:** Close remaining prefill gaps across `BF16`, `FP16`, `FP8`, and `INT4` checkpoints and expand multi-vendor GPU tuning.
+5. **Prefill & `BF16 two-plane` Throughput Optimization:** Close remaining prefill gaps across `BF16`, `FP16`, `FP8`, and `INT4` checkpoints and expand multi-vendor GPU tuning.
 6. **Pure-Integer (`0 OpTypeFloat`) Activation & Transcendental Backbone:** Replace the remaining `FP32` accumulators and hardware transcendentals in `gpu_vulkan/backbone/` (`RMSNorm`, `LayerNorm`, `RoPE`, `Softmax`/Attention, `SiLU`/`SwiGLU`, `GELU`) with Lean-certified pure-integer arithmetic for true end-to-end cross-vendor bitwise determinism.
 
 ### License

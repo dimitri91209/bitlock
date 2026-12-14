@@ -66,7 +66,7 @@ Copyright (c) 2026 BitLock Maintainers & Contributors
        for `encodeExactFp32FromInt`, `0`, and `ieeeF32AddBits`), plus `ieeeF32AddBits_of_sum_range`
        supporting §7 (`TORCH_STAGE_RNE` MoE combine) and §8 (`StickyAccI32` witnesses).
 
-    7. **`rdna4_cyclic_staggeru_prewmma_csr_and_moe_fp32_combine_exact`:**
+    7. **`rdna4_cyclic_staggered_unit_prewmma_csr_and_moe_fp32_combine_exact`:**
        Division-free cyclic `StaggerU` `blk64` bijection (`wrapBlk64` / `unWrapBlk64`)
        and `MT128` `4`-wave workgroup uniformity (`((blk64_inter * 64 + wave_id * 16) >>> 7)
        = (blk64_inter >>> 1)`), `subfmt 21` subnormal-row zero-outlier invariant (`1 <= eTop
@@ -5082,8 +5082,8 @@ theorem mt128_wave_uniformity (blk64_inter wave_id : Nat) (hWave : wave_id < 4) 
   omega
 
 /-- Exact `subfmt 21` lane admissibility predicate matching Rust
-    `subfmt21_encode_lane(e_top, raw_bf16).is_some()` (`swizzled_matrix_tiles.rs:2182-2206`). -/
-def subfmt21InWindow (eTop raw : Nat) : Bool :=
+    `bf16_sign_mant8_encode_lane(e_top, raw_bf16).is_some()` (`swizzled_matrix_tiles.rs:2182-2206`). -/
+def bf16SignMant8InWindow (eTop raw : Nat) : Bool :=
   let exp := extractExp 8 7 raw
   let mant := extractMan 7 raw
   if exp == 255 || eTop == 255 then false
@@ -5094,24 +5094,24 @@ def subfmt21InWindow (eTop raw : Nat) : Bool :=
 
 /-- Hardware `dyadic_1wmma_row_prescaled_rdna4<true>(21, eTop)` predicate
     (`vop3p_float_unpack.hpp:453`): `true` iff `1 <= eTop <= 14`. -/
-def subfmt21RowPrescaled (eTop : Nat) : Bool :=
+def bf16SignMant8RowPrescaled (eTop : Nat) : Bool :=
   (1 ≤ eTop) && (eTop ≤ 14)
 
-theorem subfmt21_low_etop_zero_outliers (eTop raw : Nat)
+theorem bf16_sign_mant8_low_etop_zero_outliers (eTop raw : Nat)
     (hePos : 1 ≤ eTop) (heMax : eTop ≤ 14) (hRaw : raw < 65536)
     (hExpLe : extractExp 8 7 raw ≤ eTop) :
-    let (sm, sh) := subfmt21EncodeLane eTop raw
-    subfmt21InWindow eTop raw = true ∧
+    let (sm, sh) := bf16SignMant8EncodeLane eTop raw
+    bf16SignMant8InWindow eTop raw = true ∧
     sm < 256 ∧ sh < 16 ∧
-    subfmt21DecodeRaw eTop sm sh = raw ∧
-    subfmt21DecodeDyadicInt eTop sm sh * ((2 ^ eTop : Nat) : Int) =
+    bf16SignMant8DecodeRaw eTop sm sh = raw ∧
+    bf16SignMant8DecodeDyadicInt eTop sm sh * ((2 ^ eTop : Nat) : Int) =
       bf16ScaledExactInt raw * ((2 ^ 14 : Nat) : Int) ∧
     (extractExp 8 7 raw = 0 ∧ 1 ≤ extractMan 7 raw → sh = eTop + 1 ∧ sh ≤ 15) ∧
     (raw = 0x8000 → sm = 0x80 ∧ sh = 0) := by
   let exp := extractExp 8 7 raw
   let mant := extractMan 7 raw
-  have hWin : subfmt21InWindow eTop raw = true := by
-    unfold subfmt21InWindow
+  have hWin : bf16SignMant8InWindow eTop raw = true := by
+    unfold bf16SignMant8InWindow
     dsimp only []
     have hbExp255 : (extractExp 8 7 raw == 255) = false := beq_false_of_ne (by omega)
     have hbETop255 : (eTop == 255) = false := beq_false_of_ne (by omega)
@@ -5133,14 +5133,14 @@ theorem subfmt21_low_etop_zero_outliers (eTop raw : Nat)
       · exact Or.inl ⟨hE0, hM0⟩
       · exact Or.inr (Or.inl ⟨hE0, Nat.pos_of_ne_zero hM0, heMax⟩)
     · exact Or.inr (Or.inr ⟨Nat.pos_of_ne_zero hE0, hExpLe, by omega⟩)
-  have hBij := subfmt21_byte_sm_nib_sh_bijection_exact.2.2.1 eTop raw hePos (by omega) hRaw hDom
+  have hBij := bf16_sign_mant8_byte_sm_nib_sh_bijection_exact.2.2.1 eTop raw hePos (by omega) hRaw hDom
   dsimp only [] at hBij ⊢
   refine ⟨hWin, hBij.1, hBij.2.1, hBij.2.2.1, hBij.2.2.2, ?_, ?_⟩
   · rintro ⟨hE0, hMPos⟩
     have hbETop0 : (eTop == 0) = false := beq_false_of_ne (by omega)
     have hbM0 : (extractMan 7 raw == 0) = false := beq_false_of_ne (by omega)
-    have hSh : (subfmt21EncodeLane eTop raw).2 = eTop + 1 := by
-      unfold subfmt21EncodeLane
+    have hSh : (bf16SignMant8EncodeLane eTop raw).2 = eTop + 1 := by
+      unfold bf16SignMant8EncodeLane
       simp [hbETop0, hE0, hbM0]
     rw [hSh]
     omega
@@ -5150,33 +5150,33 @@ theorem subfmt21_low_etop_zero_outliers (eTop raw : Nat)
     have hSign80 : extractSign 8 7 0x8000 = 1 := by decide
     have hExp80 : extractExp 8 7 0x8000 = 0 := by decide
     have hMan80 : extractMan 7 0x8000 = 0 := by decide
-    have hPack80 : subfmt21PackSm 1 0 = 0x80 := by decide
-    unfold subfmt21EncodeLane
+    have hPack80 : bf16SignMant8PackSm 1 0 = 0x80 := by decide
+    unfold bf16SignMant8EncodeLane
     simp [hbETop0, hSign80, hExp80, hMan80, hPack80]
 
-theorem subfmt21_nat_csr_outlier_implies_eTop_ge_15 (eTop raw : Nat)
+theorem bf16_sign_mant8_nat_csr_outlier_implies_eTop_ge_15 (eTop raw : Nat)
     (hRaw : raw < 65536) (_hFin : extractExp 8 7 raw < 255)
     (hRowEnv : extractExp 8 7 raw ≤ eTop)
     (hZeroRow : eTop = 0 → extractMan 7 raw = 0)
-    (hOutlier : subfmt21InWindow eTop raw = false) :
-    15 ≤ eTop ∧ subfmt21RowPrescaled eTop = false := by
+    (hOutlier : bf16SignMant8InWindow eTop raw = false) :
+    15 ≤ eTop ∧ bf16SignMant8RowPrescaled eTop = false := by
   have heGe15 : 15 ≤ eTop := by
     by_cases hLt15 : eTop < 15
     · exfalso
       by_cases hE0 : eTop = 0
       · have hExp0 : extractExp 8 7 raw = 0 := by omega
         have hMan0 : extractMan 7 raw = 0 := hZeroRow hE0
-        have hWinTrue : subfmt21InWindow eTop raw = true := by
-          unfold subfmt21InWindow
+        have hWinTrue : bf16SignMant8InWindow eTop raw = true := by
+          unfold bf16SignMant8InWindow
           simp [hE0, hExp0, hMan0]
         rw [hWinTrue] at hOutlier
         cases hOutlier
-      · have hWinTrue := (subfmt21_low_etop_zero_outliers eTop raw (by omega) (by omega) hRaw hRowEnv).1
+      · have hWinTrue := (bf16_sign_mant8_low_etop_zero_outliers eTop raw (by omega) (by omega) hRaw hRowEnv).1
         rw [hWinTrue] at hOutlier
         cases hOutlier
     · omega
-  have hPresFalse : subfmt21RowPrescaled eTop = false := by
-    unfold subfmt21RowPrescaled
+  have hPresFalse : bf16SignMant8RowPrescaled eTop = false := by
+    unfold bf16SignMant8RowPrescaled
     simp only [Bool.and_eq_false_iff, decide_eq_false_iff_not]
     right
     omega
@@ -5274,7 +5274,7 @@ def readU32Halfword (w hiHalf : Nat) : Nat :=
 
 /-- Pre-`WMMA` `BF16` `NAT_CSR` `u32` halfword register patcher matching C++:
     `(pair & (hiHalf == 0 ? 0xFFFF0000 : 0x0000FFFF)) | (((csr_cv >> 16) & 0xFFFF) << (hiHalf * 16))`. -/
-def patchWtS8Pair (pair hiHalf csr_cv : Nat) : Nat :=
+def patchWeightSignedInt8Pair (pair hiHalf csr_cv : Nat) : Nat :=
   (pair &&& (if hiHalf == 0 then 0xFFFF0000 else 0x0000FFFF)) |||
     (((csr_cv >>> 16) &&& 0xFFFF) <<< (hiHalf * 16))
 
@@ -5286,10 +5286,10 @@ private theorem nat_and_ffff0000_of_lt (x : Nat) (hx : x < 2 ^ 32) :
   rw [hMaskMod] at hBv
   exact hBv
 
-theorem patchWtS8Pair_spec (pair hiHalf raw_bf16 : Nat)
+theorem patchWeightSignedInt8Pair_spec (pair hiHalf raw_bf16 : Nat)
     (hPair : pair < 2 ^ 32) (hHalf : hiHalf < 2) :
     let csr_cv := (raw_bf16 &&& 0xFFFF) <<< 16
-    let patched := patchWtS8Pair pair hiHalf csr_cv
+    let patched := patchWeightSignedInt8Pair pair hiHalf csr_cv
     patched < 2 ^ 32 ∧
     readU32Halfword patched hiHalf = raw_bf16 &&& 0xFFFF ∧
     (∀ h : Nat, h < 2 → h ≠ hiHalf → readU32Halfword patched h = readU32Halfword pair h) := by
@@ -5306,9 +5306,9 @@ theorem patchWtS8Pair_spec (pair hiHalf raw_bf16 : Nat)
   have hPairLoEq : pair &&& 0x0000FFFF = pair % 65536 := hAnd65535 pair
   by_cases h0 : hiHalf = 0
   · subst h0
-    have hPatEq : patchWtS8Pair pair 0 ((raw_bf16 &&& 0xFFFF) <<< 16) =
+    have hPatEq : patchWeightSignedInt8Pair pair 0 ((raw_bf16 &&& 0xFFFF) <<< 16) =
         (pair / 65536) * 65536 + raw_bf16 % 65536 := by
-      unfold patchWtS8Pair
+      unfold patchWeightSignedInt8Pair
       simp only [beq_self_eq_true, ↓reduceIte, Nat.zero_mul, Nat.shiftLeft_zero, hCsrShift]
       rw [nat_and_ffff0000_of_lt pair hPair]
       have hSh := shiftLeft_or_eq_mul_add (pair / 65536) (raw_bf16 &&& 0xFFFF) 16 (by omega)
@@ -5328,9 +5328,9 @@ theorem patchWtS8Pair_spec (pair hiHalf raw_bf16 : Nat)
       omega
   · have h1 : hiHalf = 1 := by omega
     subst h1
-    have hPatEq : patchWtS8Pair pair 1 ((raw_bf16 &&& 0xFFFF) <<< 16) =
+    have hPatEq : patchWeightSignedInt8Pair pair 1 ((raw_bf16 &&& 0xFFFF) <<< 16) =
         (raw_bf16 % 65536) * 65536 + (pair % 65536) := by
-      unfold patchWtS8Pair
+      unfold patchWeightSignedInt8Pair
       have hB : ((1 : Nat) == 0) = false := rfl
       simp only [hB, Bool.false_eq_true, ↓reduceIte, Nat.one_mul, hCsrShift]
       rw [nat_or_comm, hPairLoEq]
@@ -5349,10 +5349,10 @@ theorem patchWtS8Pair_spec (pair hiHalf raw_bf16 : Nat)
       omega
 
 /-- Wave32 `[16 x 64]` `wt_s8` register state across `(g : Fin 4, lane : Fin 32, pairIdx : Fin 4)`. -/
-abbrev WtS8TileState := Fin 4 → Fin 32 → Fin 4 → Nat
+abbrev WeightSignedInt8TileState := Fin 4 → Fin 32 → Fin 4 → Nat
 
 /-- Pack a `[16 x 64]` `BF16` matrix into Wave32 `wt_s8` `u32` registers across `(g, lane, pairIdx)`. -/
-def wtS8FromMatrix (mat : Fin 16 → Fin 64 → Nat) : WtS8TileState :=
+def weightSignedInt8FromMatrix (mat : Fin 16 → Fin 64 → Nat) : WeightSignedInt8TileState :=
   fun g lane pairIdx =>
     let r : Fin 16 := ⟨wtTileInvR lane.val,
       (wtTile_coord_bounds 0 0 g.val lane.val pairIdx.val 0 (by decide) (by decide)
@@ -5366,7 +5366,7 @@ def wtS8FromMatrix (mat : Fin 16 → Fin 64 → Nat) : WtS8TileState :=
     (mat r col0 &&& 0xFFFF) ||| ((mat r col1 &&& 0xFFFF) <<< 16)
 
 /-- Read the `16`-bit `BF16` element at `(r, col_in64)` from Wave32 `wt_s8` `u32` state. -/
-def readWtS8TileElem (st : WtS8TileState) (r : Fin 16) (col_in64 : Fin 64) : Nat :=
+def readWeightSignedInt8TileElem (st : WeightSignedInt8TileState) (r : Fin 16) (col_in64 : Fin 64) : Nat :=
   let b := wtTile_coord_bounds r.val col_in64.val 0 0 0 0 r.isLt col_in64.isLt
     (by decide) (by decide) (by decide) (by decide)
   let g : Fin 4 := ⟨wtTileG col_in64.val, b.1⟩
@@ -5374,28 +5374,28 @@ def readWtS8TileElem (st : WtS8TileState) (r : Fin 16) (col_in64 : Fin 64) : Nat
   let pairIdx : Fin 4 := ⟨wtTilePairIdx col_in64.val, b.2.2.2.1⟩
   readU32Halfword (st g lane pairIdx) (wtTileHiHalf col_in64.val)
 
-/-- Apply one pre-`WMMA` `NAT_CSR` patch `(r, col_in64, raw_bf16)` to `WtS8TileState`
+/-- Apply one pre-`WMMA` `NAT_CSR` patch `(r, col_in64, raw_bf16)` to `WeightSignedInt8TileState`
     using `csr_cv = (raw_bf16 &&& 0xFFFF) <<< 16`. -/
-def patchWtS8Tile (st : WtS8TileState) (r : Fin 16) (col_in64 : Fin 64) (raw_bf16 : Nat) :
-    WtS8TileState :=
+def patchWeightSignedInt8Tile (st : WeightSignedInt8TileState) (r : Fin 16) (col_in64 : Fin 64) (raw_bf16 : Nat) :
+    WeightSignedInt8TileState :=
   fun g lane pairIdx =>
     if g.val = wtTileG col_in64.val ∧
        lane.val = wtTileLane r.val col_in64.val ∧
        pairIdx.val = wtTilePairIdx col_in64.val then
-      patchWtS8Pair (st g lane pairIdx) (wtTileHiHalf col_in64.val) ((raw_bf16 &&& 0xFFFF) <<< 16)
+      patchWeightSignedInt8Pair (st g lane pairIdx) (wtTileHiHalf col_in64.val) ((raw_bf16 &&& 0xFFFF) <<< 16)
     else st g lane pairIdx
 
-theorem wtS8FromMatrix_spec (mat : Fin 16 → Fin 64 → Nat) :
-    (∀ g lane pairIdx, wtS8FromMatrix mat g lane pairIdx < 2 ^ 32) ∧
+theorem weightSignedInt8FromMatrix_spec (mat : Fin 16 → Fin 64 → Nat) :
+    (∀ g lane pairIdx, weightSignedInt8FromMatrix mat g lane pairIdx < 2 ^ 32) ∧
     (∀ (r : Fin 16) (col : Fin 64),
-      readWtS8TileElem (wtS8FromMatrix mat) r col = mat r col &&& 0xFFFF) := by
+      readWeightSignedInt8TileElem (weightSignedInt8FromMatrix mat) r col = mat r col &&& 0xFFFF) := by
   have h2p16 : (2 ^ 16 : Nat) = 65536 := by decide
   have h16 : (0xFFFF : Nat) = 2 ^ 16 - 1 := rfl
   have hMaskLt : ∀ v : Nat, v &&& 0xFFFF < 2 ^ 16 := fun v => by
     rw [h16, Nat.and_two_pow_sub_one_eq_mod]; exact Nat.mod_lt _ (by decide)
   refine ⟨?_, ?_⟩
   · intro g lane pairIdx
-    unfold wtS8FromMatrix
+    unfold weightSignedInt8FromMatrix
     dsimp only []
     rw [nat_or_comm]
     let r : Fin 16 := ⟨wtTileInvR lane.val,
@@ -5416,7 +5416,7 @@ theorem wtS8FromMatrix_spec (mat : Fin 16 → Fin 64 → Nat) :
     rw [h2p16] at hA hB
     omega
   · intro r col
-    unfold readWtS8TileElem wtS8FromMatrix readU32Halfword
+    unfold readWeightSignedInt8TileElem weightSignedInt8FromMatrix readU32Halfword
     dsimp only []
     have hBij := wtTile_coord_bijection r.val col.val 0 0 0 0 r.isLt col.isLt
       (by decide) (by decide) (by decide) (by decide)
@@ -5465,28 +5465,28 @@ theorem wtS8FromMatrix_spec (mat : Fin 16 → Fin 64 → Nat) :
         omega
       rw [hDiv, Nat.mod_eq_of_lt hA]
 
-theorem patchWtS8Tile_exact (st : WtS8TileState)
+theorem patchWeightSignedInt8Tile_exact (st : WeightSignedInt8TileState)
     (hSt : ∀ g lane pairIdx, st g lane pairIdx < 2 ^ 32)
     (r : Fin 16) (col_in64 : Fin 64) (raw_bf16 : Nat) :
-    let st' := patchWtS8Tile st r col_in64 raw_bf16
+    let st' := patchWeightSignedInt8Tile st r col_in64 raw_bf16
     (∀ g lane pairIdx, st' g lane pairIdx < 2 ^ 32) ∧
-    readWtS8TileElem st' r col_in64 = raw_bf16 &&& 0xFFFF ∧
+    readWeightSignedInt8TileElem st' r col_in64 = raw_bf16 &&& 0xFFFF ∧
     (∀ r' : Fin 16, ∀ col' : Fin 64, (r' ≠ r ∨ col' ≠ col_in64) →
-      readWtS8TileElem st' r' col' = readWtS8TileElem st r' col') ∧
+      readWeightSignedInt8TileElem st' r' col' = readWeightSignedInt8TileElem st r' col') ∧
     (∀ g' : Fin 4, ∀ lane' : Fin 32, ∀ pairIdx' : Fin 4,
       (g'.val ≠ wtTileG col_in64.val ∨ lane'.val ≠ wtTileLane r.val col_in64.val ∨
        pairIdx'.val ≠ wtTilePairIdx col_in64.val) →
       st' g' lane' pairIdx' = st g' lane' pairIdx') := by
   have hBnd := wtTile_coord_bounds r.val col_in64.val 0 0 0 0 r.isLt col_in64.isLt
     (by decide) (by decide) (by decide) (by decide)
-  have hP := patchWtS8Pair_spec
+  have hP := patchWeightSignedInt8Pair_spec
     (st ⟨wtTileG col_in64.val, hBnd.1⟩ ⟨wtTileLane r.val col_in64.val, hBnd.2.1⟩
       ⟨wtTilePairIdx col_in64.val, hBnd.2.2.2.1⟩)
     (wtTileHiHalf col_in64.val) raw_bf16 (hSt _ _ _) hBnd.2.2.2.2.1
   dsimp only [] at hP
   refine ⟨?_, ?_, ?_, ?_⟩
   · intro g lane pairIdx
-    unfold patchWtS8Tile
+    unfold patchWeightSignedInt8Tile
     split
     · next hMatch =>
       have hg : g = ⟨wtTileG col_in64.val, hBnd.1⟩ := Fin.ext hMatch.1
@@ -5495,11 +5495,11 @@ theorem patchWtS8Tile_exact (st : WtS8TileState)
       rw [hg, hl, hp]
       exact hP.1
     · exact hSt g lane pairIdx
-  · unfold readWtS8TileElem patchWtS8Tile
+  · unfold readWeightSignedInt8TileElem patchWeightSignedInt8Tile
     simp only [and_self, ↓reduceIte]
     exact hP.2.1
   · intro r' col' hNe
-    unfold readWtS8TileElem patchWtS8Tile
+    unfold readWeightSignedInt8TileElem patchWeightSignedInt8Tile
     dsimp only []
     by_cases hSameWord :
         wtTileG col'.val = wtTileG col_in64.val ∧
@@ -5531,7 +5531,7 @@ theorem patchWtS8Tile_exact (st : WtS8TileState)
         (by decide) (by decide) (by decide) (by decide)).2.2.2.2.1 hHalfNe
     · simp only [hSameWord, ↓reduceIte]
   · intro g' lane' pairIdx' hNe
-    unfold patchWtS8Tile
+    unfold patchWeightSignedInt8Tile
     split
     · next hEq =>
       exfalso
@@ -5541,23 +5541,23 @@ theorem patchWtS8Tile_exact (st : WtS8TileState)
       · exact hP' hEq.2.2
     · rfl
 
-theorem patchWtS8TileList_exact (st : WtS8TileState)
+theorem patchWeightSignedInt8TileList_exact (st : WeightSignedInt8TileState)
     (hSt : ∀ g lane pairIdx, st g lane pairIdx < 2 ^ 32)
     (patches : List (Fin 16 × Fin 64 × Nat))
     (hDisjoint : patches.Pairwise (fun a b => a.1 ≠ b.1 ∨ a.2.1 ≠ b.2.1)) :
-    let st' := patches.foldl (fun acc p => patchWtS8Tile acc p.1 p.2.1 p.2.2) st
+    let st' := patches.foldl (fun acc p => patchWeightSignedInt8Tile acc p.1 p.2.1 p.2.2) st
     (∀ g lane pairIdx, st' g lane pairIdx < 2 ^ 32) ∧
-    (∀ p ∈ patches, readWtS8TileElem st' p.1 p.2.1 = p.2.2 &&& 0xFFFF) ∧
+    (∀ p ∈ patches, readWeightSignedInt8TileElem st' p.1 p.2.1 = p.2.2 &&& 0xFFFF) ∧
     (∀ r' : Fin 16, ∀ col' : Fin 64,
       (∀ p ∈ patches, p.1 ≠ r' ∨ p.2.1 ≠ col') →
-      readWtS8TileElem st' r' col' = readWtS8TileElem st r' col') := by
+      readWeightSignedInt8TileElem st' r' col' = readWeightSignedInt8TileElem st r' col') := by
   induction patches generalizing st with
   | nil =>
     exact ⟨hSt, fun _ hp => False.elim (List.not_mem_nil hp), fun _ _ _ => rfl⟩
   | cons hd tl ih =>
-    have hHead := patchWtS8Tile_exact st hSt hd.1 hd.2.1 hd.2.2
+    have hHead := patchWeightSignedInt8Tile_exact st hSt hd.1 hd.2.1 hd.2.2
     rcases List.pairwise_cons.mp hDisjoint with ⟨hHdNotInTl, hTlDisj⟩
-    have hIh := ih (patchWtS8Tile st hd.1 hd.2.1 hd.2.2) hHead.1 hTlDisj
+    have hIh := ih (patchWeightSignedInt8Tile st hd.1 hd.2.1 hd.2.2) hHead.1 hTlDisj
     dsimp only [] at hHead hIh ⊢
     simp only [List.foldl_cons]
     refine ⟨hIh.1, ?_, ?_⟩
@@ -6147,7 +6147,7 @@ private theorem combineFp32_witness_exact :
                hAdd_2p25_n2p25, hAdd_1_n2p25, hAdd_n2p25_2p25, hU16_1, hU16_0]
     exact ⟨trivial, trivial, by decide⟩
 
-/-- **Primary Theorem 7 (`rdna4_cyclic_staggeru_prewmma_csr_and_moe_fp32_combine_exact`):**
+/-- **Primary Theorem 7 (`rdna4_cyclic_staggered_unit_prewmma_csr_and_moe_fp32_combine_exact`):**
     Complete formalization of the `0/189` OLMoE RDNA 4 (`gfx1201`/`gfx1200`, Wave32) exactness fixes:
     1. **Division-Free Cyclic `StaggerU` `blk64` Bijection & `MT128` 4-Wave Uniformity:**
        For all `num_b64 >= 1`, `blk_start < num_b64`, `step < num_b64`, `wrapBlk64` satisfies
@@ -6159,8 +6159,8 @@ private theorem combineFp32_witness_exact :
     2. **Pre-`WMMA` `BF16` `NAT_CSR` `short8` Register Patch Exactness & `subfmt 21` Subnormal-Row Zero-Outlier Invariant:**
        Every `subfmt 21` row with `1 <= eTop <= 14` encodes ALL in-range lanes (`extractExp 8 7 raw <= eTop`,
        including IEEE subnormals `exp = 0` via `sh = eTop + 1 <= 15` and `-0.0` `0x8000`) with `0`
-       out-of-window outliers (`subfmt21InWindow = true`), so any `subfmt 21` row having a finite
-       `NAT_CSR` outlier necessarily has `eTop >= 15` (`subfmt21RowPrescaled eTop = false`). On Wave32
+       out-of-window outliers (`bf16SignMant8InWindow = true`), so any `subfmt 21` row having a finite
+       `NAT_CSR` outlier necessarily has `eTop >= 15` (`bf16SignMant8RowPrescaled eTop = false`). On Wave32
        `[16 x 64]` `wt_s8` registers `(g : Fin 4, lane : Fin 32, pairIdx : Fin 4)`, the coordinate
        map `(r < 16, col_in64 < 64) <-> (g, lane, pairIdx, hiHalf)` is an exact bijection and patching
        `csr_cv = (raw_bf16 &&& 0xFFFF) <<< 16` reconstructs `raw_bf16 &&& 0xFFFF` at `(r, col_in64)`
@@ -6173,7 +6173,7 @@ private theorem combineFp32_witness_exact :
        zero-weight finite slots (`ieeeOlmoeFp32Ops`), preserves `ValidNonNegZeroFp32`, satisfies exact
        `±0.0 -> +0.0` and quiet-`NaN` guards, and separates `FP32` accumulation + slot ordering from
        per-step `BF16` RNE and `(expertId, slot)` ordering via concrete witnesses. -/
-theorem rdna4_cyclic_staggeru_prewmma_csr_and_moe_fp32_combine_exact :
+theorem rdna4_cyclic_staggered_unit_prewmma_csr_and_moe_fp32_combine_exact :
     -- (1) Division-free cyclic `StaggerU` `blk64` bijection & `MT128` 4-wave uniformity
     ((∀ num_b64 blk_start step : Nat, 1 ≤ num_b64 → blk_start < num_b64 → step < num_b64 →
         wrapBlk64 num_b64 blk_start step < num_b64 ∧
@@ -6194,15 +6194,15 @@ theorem rdna4_cyclic_staggeru_prewmma_csr_and_moe_fp32_combine_exact :
         ((blk64_inter * 64 + wave_id * 16) >>> 7) = (blk64_inter >>> 1))) ∧
     -- (2) `subfmt 21` subnormal-row zero-outlier invariant & pre-`WMMA` `NAT_CSR` `wt_s8` patch exactness
     ((∀ eTop raw : Nat, 1 ≤ eTop → eTop ≤ 14 → raw < 65536 → extractExp 8 7 raw ≤ eTop →
-        let (sm, sh) := subfmt21EncodeLane eTop raw;
-        subfmt21InWindow eTop raw = true ∧ sm < 256 ∧ sh < 16 ∧
-        subfmt21DecodeRaw eTop sm sh = raw ∧
+        let (sm, sh) := bf16SignMant8EncodeLane eTop raw;
+        bf16SignMant8InWindow eTop raw = true ∧ sm < 256 ∧ sh < 16 ∧
+        bf16SignMant8DecodeRaw eTop sm sh = raw ∧
         (extractExp 8 7 raw = 0 ∧ 1 ≤ extractMan 7 raw → sh = eTop + 1 ∧ sh ≤ 15) ∧
         (raw = 0x8000 → sm = 0x80 ∧ sh = 0)) ∧
      (∀ eTop raw : Nat, raw < 65536 → extractExp 8 7 raw < 255 →
         extractExp 8 7 raw ≤ eTop → (eTop = 0 → extractMan 7 raw = 0) →
-        subfmt21InWindow eTop raw = false →
-        15 ≤ eTop ∧ subfmt21RowPrescaled eTop = false) ∧
+        bf16SignMant8InWindow eTop raw = false →
+        15 ≤ eTop ∧ bf16SignMant8RowPrescaled eTop = false) ∧
      (∀ r col_in64 g lane pairIdx hiHalf : Nat,
         r < 16 → col_in64 < 64 → g < 4 → lane < 32 → pairIdx < 4 → hiHalf < 2 →
         wtTileG col_in64 < 4 ∧ wtTileLane r col_in64 < 32 ∧
@@ -6214,24 +6214,24 @@ theorem rdna4_cyclic_staggeru_prewmma_csr_and_moe_fp32_combine_exact :
         wtTileLane (wtTileInvR lane) (wtTileInvCol g lane pairIdx hiHalf) = lane ∧
         wtTilePairIdx (wtTileInvCol g lane pairIdx hiHalf) = pairIdx ∧
         wtTileHiHalf (wtTileInvCol g lane pairIdx hiHalf) = hiHalf) ∧
-     (∀ (st : WtS8TileState), (∀ g lane pairIdx, st g lane pairIdx < 2 ^ 32) →
+     (∀ (st : WeightSignedInt8TileState), (∀ g lane pairIdx, st g lane pairIdx < 2 ^ 32) →
         ∀ (r : Fin 16) (col_in64 : Fin 64) (raw_bf16 : Nat),
-        let st' := patchWtS8Tile st r col_in64 raw_bf16;
+        let st' := patchWeightSignedInt8Tile st r col_in64 raw_bf16;
         (∀ g lane pairIdx, st' g lane pairIdx < 2 ^ 32) ∧
-        readWtS8TileElem st' r col_in64 = raw_bf16 &&& 0xFFFF ∧
+        readWeightSignedInt8TileElem st' r col_in64 = raw_bf16 &&& 0xFFFF ∧
         (∀ r' : Fin 16, ∀ col' : Fin 64, (r' ≠ r ∨ col' ≠ col_in64) →
-          readWtS8TileElem st' r' col' = readWtS8TileElem st r' col') ∧
+          readWeightSignedInt8TileElem st' r' col' = readWeightSignedInt8TileElem st r' col') ∧
         (∀ g' : Fin 4, ∀ lane' : Fin 32, ∀ pairIdx' : Fin 4,
           (g'.val ≠ wtTileG col_in64.val ∨ lane'.val ≠ wtTileLane r.val col_in64.val ∨
            pairIdx'.val ≠ wtTilePairIdx col_in64.val) →
           st' g' lane' pairIdx' = st g' lane' pairIdx')) ∧
      (∀ (baseMat : Fin 16 → Fin 64 → Nat) (patches : List (Fin 16 × Fin 64 × Nat)),
         patches.Pairwise (fun a b => a.1 ≠ b.1 ∨ a.2.1 ≠ b.2.1) →
-        let st0 := wtS8FromMatrix baseMat;
-        let st' := patches.foldl (fun acc p => patchWtS8Tile acc p.1 p.2.1 p.2.2) st0;
-        (∀ p ∈ patches, readWtS8TileElem st' p.1 p.2.1 = p.2.2 &&& 0xFFFF) ∧
+        let st0 := weightSignedInt8FromMatrix baseMat;
+        let st' := patches.foldl (fun acc p => patchWeightSignedInt8Tile acc p.1 p.2.1 p.2.2) st0;
+        (∀ p ∈ patches, readWeightSignedInt8TileElem st' p.1 p.2.1 = p.2.2 &&& 0xFFFF) ∧
         (∀ r' : Fin 16, ∀ col' : Fin 64, (∀ p ∈ patches, p.1 ≠ r' ∨ p.2.1 ≠ col') →
-          readWtS8TileElem st' r' col' = baseMat r' col' &&& 0xFFFF))) ∧
+          readWeightSignedInt8TileElem st' r' col' = baseMat r' col' &&& 0xFFFF))) ∧
     -- (3) Slot-ordered `FP32` accumulation -> single final `BF16` RNE MoE combine + guards + witnesses
     ((∀ (ops : OlmoeFp32Ops) (numExperts : Nat) (routes : List OlmoeRouteEntry),
         (∀ r ∈ routes, r.expertId < numExperts ∧ (r.routeWeightF32 &&& 0x7FFFFFFF) ≠ 0) →
@@ -6291,19 +6291,19 @@ theorem rdna4_cyclic_staggeru_prewmma_csr_and_moe_fp32_combine_exact :
   · exact wrapBlk64_pow2_eq_and
   · exact mt128_wave_uniformity
   · intro eTop raw hePos heMax hRaw hExpLe
-    have h := subfmt21_low_etop_zero_outliers eTop raw hePos heMax hRaw hExpLe
+    have h := bf16_sign_mant8_low_etop_zero_outliers eTop raw hePos heMax hRaw hExpLe
     dsimp only [] at h ⊢
     exact ⟨h.1, h.2.1, h.2.2.1, h.2.2.2.1, h.2.2.2.2.2.1, h.2.2.2.2.2.2⟩
-  · exact subfmt21_nat_csr_outlier_implies_eTop_ge_15
+  · exact bf16_sign_mant8_nat_csr_outlier_implies_eTop_ge_15
   · intro r col_in64 g lane pairIdx hiHalf hr hcol hg hlane hp hh
     have hB := wtTile_coord_bounds r col_in64 g lane pairIdx hiHalf hr hcol hg hlane hp hh
     have hBij := wtTile_coord_bijection r col_in64 g lane pairIdx hiHalf hr hcol hg hlane hp hh
     exact ⟨hB.1, hB.2.1, hB.2.2.2.1, hB.2.2.2.2.1,
            hBij.1, hBij.2.1, hBij.2.2.1, hBij.2.2.2.1, hBij.2.2.2.2.1, hBij.2.2.2.2.2.1⟩
-  · exact patchWtS8Tile_exact
+  · exact patchWeightSignedInt8Tile_exact
   · intro baseMat patches hDisj
-    have hInit := wtS8FromMatrix_spec baseMat
-    have hList := patchWtS8TileList_exact (wtS8FromMatrix baseMat) hInit.1 patches hDisj
+    have hInit := weightSignedInt8FromMatrix_spec baseMat
+    have hList := patchWeightSignedInt8TileList_exact (weightSignedInt8FromMatrix baseMat) hInit.1 patches hDisj
     dsimp only [] at hList ⊢
     refine ⟨hList.2.1, ?_⟩
     intro r' col' hNotMem

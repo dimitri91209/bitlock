@@ -104,7 +104,7 @@ pub use crate::common::gpu_abi_layout::{
     FUNNEL_CALL_FILTER_ROW_RANGE, FUNNEL_CALL_INCLUDE_PLANE_B, FUNNEL_PASS2_N1_MAX_WGS,
     FUNNEL_PASS2_N1_ROWS_PER_WG, FUNNEL_PASS2_N1_WG_THREADS, FUNNEL_PASS3_N1_MAX_GRID_Y,
     MC_CALL_FAM_DIRECT, MC_CALL_FAM_DIRECT_FP32, MC_CALL_FAM_DYADIC, MC_CALL_FAM_DYADIC_FP32,
-    MC_CALL_FAM_MASK, MC_CALL_FAM_SPARSE, MC_CALL_FAM_SPI8, MC_CALL_FAM_SUB64_COMP,
+    MC_CALL_FAM_MASK, MC_CALL_FAM_SPARSE, MC_CALL_FAM_SPARSE_INT8, MC_CALL_FAM_SUB64_COMP,
     MC_CALL_FAM_SUB64_CSP, MC_CALL_FLAG_RAW_MODE, MC_CALL_NONTEMPORAL_WEIGHTS,
     MC_CALL_SPLITK_U128, MC_CALL_WRITE_SPLITK_PART, MOE_BUCKET_SKIP_NATIVE_HIPBLASLT,
     MOE_BUCKET_SLICE_INPUT_ACTS, MOE_DOWN_ACCUMULATE_PARTIAL, MOE_DOWN_ACT_INDEXED_BY_TOKEN,
@@ -783,7 +783,7 @@ impl HipApi {
 /// `hipEventQuery`) for stream-ordered resource keepalive rings.
 ///
 /// Used by: `HipWorkspace`, `HipStreamExecWorkspace`, and `HipBackend` (`dequant_bf16`, `dequant_f32`,
-/// `gemm_baost4_f32`, `time_repeated_launches`).
+/// `gemm_octave_2of4_clz_f32`, `time_repeated_launches`).
 /// Calls: `HipApi` event FFI pointers (`event_create`, `event_create_with_flags`, `event_record`,
 /// `event_query`, `event_synchronize`, `event_elapsed_time`, `event_destroy`).
 pub(crate) struct HipEvent {
@@ -859,7 +859,7 @@ impl HipEvent {
 
     /// Enqueue this event on the default HIP stream (`NULL`).
     ///
-    /// Used by: `HipBackend::time_repeated_launches`, `dequant_bf16`, `dequant_f32`, and `gemm_baost4_f32`.
+    /// Used by: `HipBackend::time_repeated_launches`, `dequant_bf16`, `dequant_f32`, and `gemm_octave_2of4_clz_f32`.
     /// Calls: `Self::record_on`.
     pub(crate) fn record(&self) -> Result<(), String> {
         self.record_on(ptr::null_mut())
@@ -911,7 +911,7 @@ impl HipEvent {
     /// Block the calling host thread until the GPU reaches this recorded event.
     ///
     /// Used by: `HipStreamExecWorkspace`, `HipBackend::time_repeated_launches`, `dequant_bf16`,
-    /// `dequant_f32`, and `gemm_baost4_f32`.
+    /// `dequant_f32`, and `gemm_octave_2of4_clz_f32`.
     /// Calls: `HipApi::event_synchronize`.
     pub(crate) fn synchronize(&self) -> Result<(), String> {
         let rc = unsafe { (self.api.event_synchronize)(self.ev) };
@@ -923,7 +923,7 @@ impl HipEvent {
 
     /// Compute elapsed GPU hardware milliseconds between `start` and `self`.
     ///
-    /// Used by: `HipBackend::time_repeated_launches`, `dequant_bf16`, `dequant_f32`, and `gemm_baost4_f32`.
+    /// Used by: `HipBackend::time_repeated_launches`, `dequant_bf16`, `dequant_f32`, and `gemm_octave_2of4_clz_f32`.
     /// Calls: `HipApi::event_elapsed_time`.
     pub(crate) fn elapsed_ms_since(&self, start: &HipEvent) -> Result<f64, String> {
         let mut ms = 0.0f32;
@@ -966,10 +966,10 @@ pub(crate) fn detect_kfd_gfx_arch() -> Option<String> {
 pub(crate) const REQUIRED_CDNA_SYMS: &[&str] = &[
     "lsi4_cdna_clz_dequant_bf16",
     "lsi4_cdna_clz_dequant_f32",
-    "lsi4_cdna_smfmac_baost4_gemm_f32",
+    "lsi4_cdna_smfmac_octave_2of4_clz_gemm_f32",
     "lsi4_cdna_mfma_dense_gemm_f32",
     "lsi4_cdna_smfmac_nvfp4_inreg_gemm_f32",
-    "lsi4_cdna_mfma_tcas_plane_a_gemm_f32",
+    "lsi4_cdna_mfma_funnel_plane_a_gemm_f32",
     "lsi4_cdna_h64_act_transform_f32",
     "lsi4_cdna_moe_bucket_and_slice_act",
     "lsi4_cdna_moe_gate_up_swiglu_raw_mc",
@@ -1022,11 +1022,11 @@ pub(crate) const REQUIRED_CDNA_SYMS: &[&str] = &[
     "lsi4_cdna_v3_dyadic_fp32_pre_f32",
     "lsi4_cdna_v3_embed_gather_gpu",
     "lsi4_cdna_funnel_plane_a_mc_f32",
-    "lsi4_cdna_funnel_subfmt7_pa_mc_f32",
+    "lsi4_cdna_funnel_int8_plane_a_mc_f32",
     "lsi4_cdna_funnel_pass3_mc",
     "lsi4_cdna_funnel_pass3_fp32_mc",
-    "lsi4_cdna_funnel_subfmt7_p3_mc",
-    "lsi4_cdna_funnel_subfmt7_p3_fp32_mc",
+    "lsi4_cdna_funnel_int8_pass3_mc",
+    "lsi4_cdna_funnel_int8_pass3_fp32_mc",
     "lsi4_cdna_splitk_reduce_epilogue",
     "lsi4_cdna_splitk_reduce_sticky_epilogue",
     "lsi4_cdna_splitk_reduce_sticky_fp32_epilogue",
@@ -1110,7 +1110,7 @@ mod tests {
         const REQUIRED_RDNA4_SYMS: &[&str] = &[
             "lsi4_clz_dequant_bf16",
             "lsi4_clz_dequant_f32",
-            "lsi4_swmmac_baost4_gemm_f32",
+            "lsi4_swmmac_octave_2of4_clz_gemm_f32",
             "lsi4_v3_raw_mc_gemm_f32",
             "lsi4_v3_raw_mc_prefill_f32",
             "lsi4_v3_direct_mc_gemm_f32",
@@ -1134,16 +1134,16 @@ mod tests {
             "lsi4_splitk_reduce_sticky_epilogue",
             "lsi4_splitk_reduce_sticky_fp32_epilogue",
             "lsi4_rdna4_funnel_plane_a_mc_f32",
-            "lsi4_rdna4_funnel_subfmt7_pa_mc_f32",
-            "lsi4_rdna4_funnel_subfmt7_pa_n1_mc_f32",
+            "lsi4_rdna4_funnel_int8_plane_a_mc_f32",
+            "lsi4_rdna4_funnel_int8_plane_a_n1_mc_f32",
             "lsi4_exact_funnel_norm_max_mark_n1_f32",
             "lsi4_exact_funnel_mark_surv_n1_f32",
             "lsi4_rdna4_funnel_pass3_mc",
             "lsi4_rdna4_funnel_pass3_fp32_mc",
-            "lsi4_rdna4_funnel_subfmt7_p3_mc",
-            "lsi4_rdna4_funnel_subfmt7_p3_fp32_mc",
-            "lsi4_rdna4_funnel_subfmt7_p3_n1_mc",
-            "lsi4_rdna4_funnel_subfmt7_p3_n1_fp32_mc",
+            "lsi4_rdna4_funnel_int8_pass3_mc",
+            "lsi4_rdna4_funnel_int8_pass3_fp32_mc",
+            "lsi4_rdna4_funnel_int8_pass3_n1_mc",
+            "lsi4_rdna4_funnel_int8_pass3_n1_fp32_mc",
             "lsi4_rdna4_moe_bucket_and_slice_act",
             "lsi4_rdna4_moe_gate_up_swiglu_raw_mc",
             "lsi4_rdna4_moe_gate_up_swiglu_direct_mc",

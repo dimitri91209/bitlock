@@ -68,7 +68,7 @@ layout(push_constant) uniform Conv3dIm2colPush {
     uint recip_k_w;
     uint recip_k_hw;
     uint recip_k_dhw;
-} pc;
+} push_consts;
 
 void main() {
     uint lid = gl_LocalInvocationID.x;
@@ -80,38 +80,38 @@ void main() {
     uint bs = gl_WorkGroupID.y * rows_per_wg + row_sub;
     uint g_idx = gl_WorkGroupID.z;
 
-    uint bs_total = pc.batch_size * pc.s_out;
-    if (g_idx >= pc.g || bs >= bs_total || k >= pc.k_patch) {
+    uint bs_total = push_consts.batch_size * push_consts.s_out;
+    if (g_idx >= push_consts.g || bs >= bs_total || k >= push_consts.k_patch) {
         return;
     }
 
     uint s_rem = 0u;
-    uint b_idx = divmod_u32_mul_hi_one_step(bs, pc.s_out, pc.recip_s_out, s_rem);
+    uint b_idx = divmod_u32_mul_hi_one_step(bs, push_consts.s_out, push_consts.recip_s_out, s_rem);
     uint hw_rem = 0u;
-    uint od = divmod_u32_mul_hi_one_step(s_rem, pc.out_hw, pc.recip_out_hw, hw_rem);
+    uint od = divmod_u32_mul_hi_one_step(s_rem, push_consts.out_hw, push_consts.recip_out_hw, hw_rem);
     uint ow = 0u;
-    uint oh = divmod_u32_mul_hi_one_step(hw_rem, pc.w_out, pc.recip_w_out, ow);
+    uint oh = divmod_u32_mul_hi_one_step(hw_rem, push_consts.w_out, push_consts.recip_w_out, ow);
 
     uint k_rem_dhw = 0u;
-    uint icg = divmod_u32_mul_hi_one_step(k, pc.k_dhw, pc.recip_k_dhw, k_rem_dhw);
+    uint icg = divmod_u32_mul_hi_one_step(k, push_consts.k_dhw, push_consts.recip_k_dhw, k_rem_dhw);
     uint k_rem_hw = 0u;
-    uint kd = divmod_u32_mul_hi_one_step(k_rem_dhw, pc.k_hw, pc.recip_k_hw, k_rem_hw);
+    uint kd = divmod_u32_mul_hi_one_step(k_rem_dhw, push_consts.k_hw, push_consts.recip_k_hw, k_rem_hw);
     uint kw = 0u;
-    uint kh = divmod_u32_mul_hi_one_step(k_rem_hw, pc.k_w, pc.recip_k_w, kw);
+    uint kh = divmod_u32_mul_hi_one_step(k_rem_hw, push_consts.k_w, push_consts.recip_k_w, kw);
 
-    uint id = od * pc.stride_d + kd * pc.dil_d - pc.pad_d;
-    uint ih = oh * pc.stride_h + kh * pc.dil_h - pc.pad_h;
-    uint iw = ow * pc.stride_w + kw * pc.dil_w - pc.pad_w;
+    uint id = od * push_consts.stride_d + kd * push_consts.dil_d - push_consts.pad_d;
+    uint ih = oh * push_consts.stride_h + kh * push_consts.dil_h - push_consts.pad_h;
+    uint iw = ow * push_consts.stride_w + kw * push_consts.dil_w - push_consts.pad_w;
 
     uint val32 = 0u;
-    if (id < pc.d_in && ih < pc.h_in && iw < pc.w_in) {
-        uint c_in_idx = g_idx * pc.c_in_g + icg;
-        uint c_in_total = pc.g * pc.c_in_g;
-        uint x_spatial = id * pc.in_hw + ih * pc.w_in + iw;
-        uint x_idx = (b_idx * c_in_total + c_in_idx) * pc.in_dhw + x_spatial;
+    if (id < push_consts.d_in && ih < push_consts.h_in && iw < push_consts.w_in) {
+        uint c_in_idx = g_idx * push_consts.c_in_g + icg;
+        uint c_in_total = push_consts.g * push_consts.c_in_g;
+        uint x_spatial = id * push_consts.in_hw + ih * push_consts.w_in + iw;
+        uint x_idx = (b_idx * c_in_total + c_in_idx) * push_consts.in_dhw + x_spatial;
         val32 = x_buf.data[x_idx];
     }
 
-    uint col_idx = (g_idx * bs_total + bs) * pc.k_patch + k;
+    uint col_idx = (g_idx * bs_total + bs) * push_consts.k_patch + k;
     col_buf.data[col_idx] = val32;
 }

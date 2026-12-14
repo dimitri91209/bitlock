@@ -15,6 +15,6 @@ pub mod gpu_verify_suite;
 
 pub use backend_bench_runner::{
     BackendVerifyResult, ExactFunnelVerifyReport, GpuVerifySuiteReport,
-    GreedyTokenDivergenceReport, KernelBenchReport, TcasFullBf16VerifyReport,
+    GreedyTokenDivergenceReport, KernelBenchReport, FullBf16VerifyReport,
 };
 pub use gpu_verify_suite::run_gpu_verify_suite;

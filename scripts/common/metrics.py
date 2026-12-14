@@ -6,7 +6,7 @@ evaluation, and strict zero-divergence / zero-tie verification primitives.
 
 Chronological execution order in this module:
   1. Canonical prompt suite (`DEFAULT_PROMPTS`) and 7-model zero-divergence / zero-tie set
-     (`STANDARD_ZERO_DIV_BH7_MODELS`).
+     (`STANDARD_ZERO_DIV_OUTPUT_REFERRED_MODELS`).
   2. Pointwise logit distance primitive (`clipped_logit_gap`).
   3. Autoregressive greedy sequence generation (`eval_greedy_prompts`).
   4. Strict free-running sequence-level zero-divergence, zero-tie, and `Clipped Logit-Gap`
@@ -38,7 +38,7 @@ DEFAULT_PROMPTS: list[str] = [
 # All 7 standard GPU benchmark model keys certified under Rule #1 for strictly zero free-running
 # autoregressive greedy token divergences and zero tie-break notes against the unmodified input
 # `.safetensors` checkpoint.
-STANDARD_ZERO_DIV_BH7_MODELS: frozenset[str] = frozenset(
+STANDARD_ZERO_DIV_OUTPUT_REFERRED_MODELS: frozenset[str] = frozenset(
     {
         "tinyllama_1_1b_fp32",
         "tinyllama_1_1b_bf16",
@@ -252,7 +252,7 @@ def configure_runtime_backend_env(
 
 __all__ = [
     "DEFAULT_PROMPTS",
-    "STANDARD_ZERO_DIV_BH7_MODELS",
+    "STANDARD_ZERO_DIV_OUTPUT_REFERRED_MODELS",
     "clipped_logit_gap",
     "compare_greedy_outputs",
     "configure_runtime_backend_env",

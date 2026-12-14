@@ -134,12 +134,12 @@ The following five concrete counterexamples were machine-checked in `Init`-only 
   - `noncontracted_pairwise_tree_schedule_deterministic_exact` — `proofs/LosslessSparseInt4/Rdna4VdotAndFloatTrees.lean`
   - `sticky_i64_dtype_matched_rne_exact` — `proofs/LosslessSparseInt4/DirectMatrixCoreAndSuperacc.lean`
   - `sticky_lsb_superacc_rne_exact` — `proofs/LosslessSparseInt4/DirectMatrixCoreAndSuperacc.lean`
-  - `vulkan_spec_const_dynamic_sizing_and_sub31_soa_exact` — `proofs/LosslessSparseInt4/VulkanPortableRuntime.lean`
+  - `vulkan_spec_const_dynamic_sizing_and_soa_exact` — `proofs/LosslessSparseInt4/VulkanPortableRuntime.lean`
   - `raw_passthrough_bf16_fp16_pure_int_sticky_i64_bounds_and_i32_refutation` — `proofs/LosslessSparseInt4/IntegerMantissaReductionAndZeroTies.lean`
   - `small_prod_61octave_exact_preaccum_no_overflow` — `proofs/LosslessSparseInt4/IntegerMantissaReductionAndZeroTies.lean`
   - `fp16_span34_sticky_i64_presum_exact` — `proofs/LosslessSparseInt4/IntegerMantissaReductionAndZeroTies.lean`
   - `standalone_true_64bit_rne_uvec2_core13_nonfin_and_order_independence_exact` — `proofs/LosslessSparseInt4/UniversalVulkanRuntimeComplexity.lean`
-  - `d2p_coopmat_deep_win32_slow_rem_exact` — `proofs/LosslessSparseInt4/D2pPrefillAndMoeCoopMat.lean`
+  - `bf16_two_plane_coopmat_deep_win32_slow_rem_exact` — `proofs/LosslessSparseInt4/Bf16TwoPlanePrefillAndMoeCoopMat.lean`
   - `funnel_int8_clz_variable_residual_and_u8_block_tail_exact` — `proofs/LosslessSparseInt4/Rdna4SubformatsAndFunnel.lean:1649`
   - `rdna4_swar_packed_bf16_pair_unpack_exact` — `proofs/LosslessSparseInt4/Rdna4PackedFloatUnpack.lean:887`
   - `rdna4_swar_packed_fp16_pair_unpack_exact` — `proofs/LosslessSparseInt4/Rdna4PackedFloatUnpack.lean:1379`

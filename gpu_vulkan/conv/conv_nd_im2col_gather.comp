@@ -3,18 +3,18 @@
 #version 460
 #extension GL_EXT_control_flow_attributes : require
 
-// gpu_vulkan/conv/conv_nd_im2col_gather.comp — U-D2P-BF16(4) Arbitrary-Rank N-D Conv1d/2d/3d
+// gpu_vulkan/conv/conv_nd_im2col_gather.comp — BF16 two-plane (subfmt 32) Arbitrary-Rank N-D Conv1d/2d/3d
 // im2col & Permuted N-D Tensor Gather (0 OpTypeFloat, 0 OpUDiv/OpUMod, 0 B LDS).
 //
 // What this shader computes:
-//   1. Includes common_types.glsl directly (0 unused d2p_bf16_common.glsl or subgroup extensions)
+//   1. Includes common_types.glsl directly (0 unused bf16_two_plane_common.glsl or subgroup extensions)
 //      and hoists uniform k_stride / recip_k_stride outside the pair_idx grid-stride loop.
 //   2. Decomposes flat0 = pair_idx << 1u once via branchless 1-step umulExtended reciprocal
 //      divmod (divmod_u32_mul_hi_one_step) and derives (patch1, col1) = (col0 + 1 < k_stride)
 //      ? (patch0, col0 + 1) : (patch0 + 1, 0) with ZERO second k_stride divmod.
 //   3. For rank_mode == 0u (grouped Conv1d/2d/3d), computes patch coordinates (b_idx, g_idx,
 //      od, oh, ow) ONCE per pair whenever col0 + 1u < k_stride (99%+ of pairs) and loads both
-//      BF16 elements via d2p_conv3d_load_at, writing packed 2xBF16 uint32 words.
+//      BF16 elements via bf16_two_plane_conv3d_load_at, writing packed 2xBF16 uint32 words.
 //   4. For rank_mode >= 1u (general rank-R N-D im2col / permuted ndTensorToMatrix gather),
 //      evaluates both pair elements through a single compact rolled axis-descriptor helper.
 //
@@ -24,8 +24,8 @@
 //   VulkanPortableRuntime.lean (vulkan_umulextended_divmod_exact).
 //
 // Used by:
-//   - U-D2P-BF16(4) Conv1d/2d/3d & arbitrary-rank N-D gather before d2p_act_slice.comp ->
-//     gemm_d2p_bf16_sint8_coop.comp.
+//   - BF16 two-plane (subfmt 32) Conv1d/2d/3d & arbitrary-rank N-D gather before bf16_two_plane_act_slice.comp ->
+//     gemm_bf16_two_plane_sint8_coop.comp.
 //
 // Calls:
 //   - divmod_u32_mul_hi_one_step in gpu_vulkan/include/common_types.glsl.
@@ -58,13 +58,13 @@ layout(push_constant) uniform PushConsts {
     uint c_in;
     uint pad_value_bf16;
     uint _pad0;
-} pc;
+} push_consts;
 
-uint d2p_conv_load_bf16_halfword(uint elem) {
+uint bf16_two_plane_conv_load_bf16_halfword(uint elem) {
     return (in_bf16_buf.data[elem >> 1u] >> ((elem & 1u) << 4u)) & 0xFFFFu;
 }
 
-void d2p_conv3d_decode_patch(
+void bf16_two_plane_conv3d_decode_patch(
     uint patch_idx,
     out uint b_idx,
     out uint g_idx,
@@ -82,8 +82,8 @@ void d2p_conv3d_decode_patch(
     oh = divmod_u32_mul_hi_one_step(hw_rem, nd_desc_buf.data[8], nd_desc_buf.data[9], ow);
 }
 
-uint d2p_conv3d_load_at(uint b_idx, uint g_idx, uint od, uint oh, uint ow, uint col_idx) {
-    if (col_idx >= pc.K_col) {
+uint bf16_two_plane_conv3d_load_at(uint b_idx, uint g_idx, uint od, uint oh, uint ow, uint col_idx) {
+    if (col_idx >= push_consts.K_col) {
         return 0u;
     }
     uint k_rem_dhw = 0u;
@@ -101,19 +101,19 @@ uint d2p_conv3d_load_at(uint b_idx, uint g_idx, uint od, uint oh, uint ow, uint 
     uint iw = ow * nd_desc_buf.data[21] + kw * nd_desc_buf.data[27] - nd_desc_buf.data[24];
 
     if ((id < d_in) && (ih < h_in) && (iw < w_in)) {
-        uint c_in_idx = g_idx * pc.c_in + icg;
-        uint in_elem = b_idx * pc.batch_stride
+        uint c_in_idx = g_idx * push_consts.c_in + icg;
+        uint in_elem = b_idx * push_consts.batch_stride
             + c_in_idx * nd_desc_buf.data[29]
             + id * nd_desc_buf.data[28]
             + ih * w_in
             + iw;
-        return d2p_conv_load_bf16_halfword(in_elem);
+        return bf16_two_plane_conv_load_bf16_halfword(in_elem);
     }
-    return pc.pad_value_bf16 & 0xFFFFu;
+    return push_consts.pad_value_bf16 & 0xFFFFu;
 }
 
-uint d2p_conv_nd_gather_at(uint patch_idx, uint col_idx) {
-    if (patch_idx >= pc.n_patches || col_idx >= pc.K_col) {
+uint bf16_two_plane_conv_nd_gather_at(uint patch_idx, uint col_idx) {
+    if (patch_idx >= push_consts.n_patches || col_idx >= push_consts.K_col) {
         return 0u;
     }
     uint patch_rem = 0u;
@@ -121,11 +121,11 @@ uint d2p_conv_nd_gather_at(uint patch_idx, uint col_idx) {
     uint ker_rem = 0u;
     uint ic_idx = divmod_u32_mul_hi_one_step(col_idx, nd_desc_buf.data[4], nd_desc_buf.data[5], ker_rem);
 
-    uint in_elem = b_idx * pc.batch_stride + ic_idx * pc.c_in;
+    uint in_elem = b_idx * push_consts.batch_stride + ic_idx * push_consts.c_in;
     bool in_bounds = true;
 
     [[dont_unroll]]
-    for (uint d = 0u; d < pc.rank_mode; ++d) {
+    for (uint d = 0u; d < push_consts.rank_mode; ++d) {
         uint base = 8u + (d << 3u);
         uint next_patch_rem = 0u;
         uint od = divmod_u32_mul_hi_one_step(patch_rem, nd_desc_buf.data[base], nd_desc_buf.data[base + 1u], next_patch_rem);
@@ -150,7 +150,7 @@ uint d2p_conv_nd_gather_at(uint patch_idx, uint col_idx) {
         }
     }
 
-    return in_bounds ? d2p_conv_load_bf16_halfword(in_elem) : (pc.pad_value_bf16 & 0xFFFFu);
+    return in_bounds ? bf16_two_plane_conv_load_bf16_halfword(in_elem) : (push_consts.pad_value_bf16 & 0xFFFFu);
 }
 
 void main() {
@@ -159,7 +159,7 @@ void main() {
     uint stride_x = gl_NumWorkGroups.x * LSI4_VK_SPEC_LOCAL_SIZE_X;
 
     [[dont_unroll]]
-    for (uint pair_idx = gl_GlobalInvocationID.x; pair_idx < pc.total_pairs; pair_idx += stride_x) {
+    for (uint pair_idx = gl_GlobalInvocationID.x; pair_idx < push_consts.total_pairs; pair_idx += stride_x) {
         uint lo16 = 0u;
         uint hi16 = 0u;
         if (k_stride > 0u) {
@@ -169,7 +169,7 @@ void main() {
             uint patch1 = same_patch ? patch0 : (patch0 + 1u);
             uint col1 = same_patch ? (col0 + 1u) : 0u;
 
-            if (pc.rank_mode == 0u) {
+            if (push_consts.rank_mode == 0u) {
                 uint b0 = 0u;
                 uint g0 = 0u;
                 uint od0 = 0u;
@@ -180,11 +180,11 @@ void main() {
                     uint p_cur = (j == 0u) ? patch0 : patch1;
                     uint c_cur = (j == 0u) ? col0 : col1;
                     uint v = 0u;
-                    if (p_cur < pc.n_patches) {
+                    if (p_cur < push_consts.n_patches) {
                         if (j == 0u || !same_patch) {
-                            d2p_conv3d_decode_patch(p_cur, b0, g0, od0, oh0, ow0);
+                            bf16_two_plane_conv3d_decode_patch(p_cur, b0, g0, od0, oh0, ow0);
                         }
-                        v = d2p_conv3d_load_at(b0, g0, od0, oh0, ow0, c_cur);
+                        v = bf16_two_plane_conv3d_load_at(b0, g0, od0, oh0, ow0, c_cur);
                     }
                     if (j == 0u) {
                         lo16 = v;
@@ -195,7 +195,7 @@ void main() {
             } else {
                 [[dont_unroll]]
                 for (uint j = 0u; j < 2u; ++j) {
-                    uint v = d2p_conv_nd_gather_at((j == 0u) ? patch0 : patch1, (j == 0u) ? col0 : col1);
+                    uint v = bf16_two_plane_conv_nd_gather_at((j == 0u) ? patch0 : patch1, (j == 0u) ? col0 : col1);
                     if (j == 0u) {
                         lo16 = v;
                     } else {

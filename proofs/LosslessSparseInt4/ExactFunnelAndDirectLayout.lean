@@ -39,9 +39,9 @@ namespace LosslessSparseInt4
 
 /-- Centered Euclidean Pass-1 split for `Q ∈ [-2040, -128] ∪ [128, 2040]`:
     maps `Q` to VRAM signed `INT8` `q_hi8` and Host-plane `UINT4` `u_lo4`. -/
-def tpos4SplitHi8 (Q : Int) : Int := (Q + 7) / 16
-def tpos4SplitLo4 (Q : Int) : Int := (Q - 16 * tpos4SplitHi8 Q) + 7
-def tpos4Recombine (qHi8 uLo4 : Int) : Int := 16 * qHi8 + (uLo4 - 7)
+def dualInt4SplitHi8 (Q : Int) : Int := (Q + 7) / 16
+def dualInt4SplitLo4 (Q : Int) : Int := (Q - 16 * dualInt4SplitHi8 Q) + 7
+def dualInt4Recombine (qHi8 uLo4 : Int) : Int := 16 * qHi8 + (uLo4 - 7)
 
 /-- **Centered Pass-1 `INT8 + UINT4` Disjoint Bijection Theorem:**
     Every Pass-1 integer `Q ∈ [-2040, -128] ∪ [128, 2040]` maps bijectively to
@@ -51,16 +51,16 @@ def tpos4Recombine (qHi8 uLo4 : Int) : Int := 16 * qHi8 + (uLo4 - 7)
     3. `0 ≤ u_lo4 ≤ 15` (fits unsigned `UINT4`),
     4. Exact inverse `16 * q_hi8 + (u_lo4 - 7) = Q`,
     5. Centered error bound `-8 ≤ Q - 16 * q_hi8 ∧ Q - 16 * q_hi8 ≤ 8` (`|r| ≤ 8`). -/
-theorem tpos4_centered_pass1_disjoint_bijection (Q : Int)
+theorem dualInt4_centered_pass1_disjoint_bijection (Q : Int)
     (hRange : (-2040 ≤ Q ∧ Q ≤ -128) ∨ (128 ≤ Q ∧ Q ≤ 2040)) :
-    let qHi8 := tpos4SplitHi8 Q
-    let uLo4 := tpos4SplitLo4 Q
+    let qHi8 := dualInt4SplitHi8 Q
+    let uLo4 := dualInt4SplitLo4 Q
     (-128 ≤ qHi8 ∧ qHi8 ≤ 127) ∧
     (qHi8 ≤ -8 ∨ 8 ≤ qHi8) ∧
     (0 ≤ uLo4 ∧ uLo4 ≤ 15) ∧
-    tpos4Recombine qHi8 uLo4 = Q ∧
+    dualInt4Recombine qHi8 uLo4 = Q ∧
     (-8 ≤ Q - 16 * qHi8 ∧ Q - 16 * qHi8 ≤ 8) := by
-  dsimp only [tpos4SplitHi8, tpos4SplitLo4, tpos4Recombine]
+  dsimp only [dualInt4SplitHi8, dualInt4SplitLo4, dualInt4Recombine]
   have hDivMod : 16 * ((Q + 7) / 16) + (Q + 7) % 16 = Q + 7 :=
     Int.mul_ediv_add_emod (Q + 7) 16
   have hModGe : 0 ≤ (Q + 7) % 16 := Int.emod_nonneg (Q + 7) (by decide)
@@ -70,7 +70,7 @@ theorem tpos4_centered_pass1_disjoint_bijection (Q : Int)
 /-- **VRAM `INT8 -> Dual-INT4` (`SWMMAC`) Split Bijection:**
     Splits any signed byte `q_hi8 ∈ [-128, 127]` into signed top `q_hi4 ∈ [-8, 7]` and
     unsigned low nibble `u_mid4 ∈ [0, 15]` satisfying `16 * q_hi4 + u_mid4 = q_hi8`. -/
-theorem tpos4_dual_int4_vram_split_bijection (qHi8 : Int)
+theorem dualInt4_vram_split_bijection (qHi8 : Int)
     (hLo : -128 ≤ qHi8) (hHi : qHi8 ≤ 127) :
     let qHi4 := qHi8 / 16
     let uMid4 := qHi8 % 16
@@ -506,31 +506,31 @@ theorem exact_funnel_zero_greedy_divergence {V : Nat} (hV : 0 < V)
 /-! ## 5. Zero-Decompression Direct-Layout Size Cap & Two-Plane `INT8 + UINT4` Disk-Savings Criterion -/
 
 /-- Exact minimum of 3 natural numbers without decompression overhead. -/
-def minDirectBits (tpos4Bits baost4Bits nativeBits : Nat) : Nat :=
-  Nat.min tpos4Bits (Nat.min baost4Bits nativeBits)
+def minDirectBits (dualInt4Bits octave2of4ClzBits nativeBits : Nat) : Nat :=
+  Nat.min dualInt4Bits (Nat.min octave2of4ClzBits nativeBits)
 
 /-- **Two-Plane `INT8 + UINT4` Direct-Layout `BF16` Bit Cost (`16` weights/block):**
     VRAM plane: `8` (`e_max u8`) + `128` (`16 * i8 q_hi8`) = `136` bits (`8.50 b/w`).
     Host plane: `64` (`16 * u4 u_lo4`) + `8 * tail1Cnt` (`1`-byte octaves) + `16 * tail2Cnt` (`2`-byte escapes).
     Native dense `BF16` block: `256` bits (`16.00 b/w`). -/
-def tpos4Bf16BlockBits (tail1Cnt tail2Cnt : Nat) : Nat :=
+def dualInt4Bf16BlockBits (tail1Cnt tail2Cnt : Nat) : Nat :=
   136 + 64 + 8 * tail1Cnt + 16 * tail2Cnt
 
 theorem zero_decompression_optimal_dispatch_cap_and_savings :
-    (∀ tpos4Bits baost4Bits nativeBits : Nat,
-      minDirectBits tpos4Bits baost4Bits nativeBits ≤ nativeBits ∧
-      (tpos4Bits < nativeBits ∨ baost4Bits < nativeBits →
-        minDirectBits tpos4Bits baost4Bits nativeBits < nativeBits)) ∧
+    (∀ dualInt4Bits octave2of4ClzBits nativeBits : Nat,
+      minDirectBits dualInt4Bits octave2of4ClzBits nativeBits ≤ nativeBits ∧
+      (dualInt4Bits < nativeBits ∨ octave2of4ClzBits < nativeBits →
+        minDirectBits dualInt4Bits octave2of4ClzBits nativeBits < nativeBits)) ∧
     (∀ tail1Cnt tail2Cnt : Nat,
-      (tpos4Bf16BlockBits tail1Cnt tail2Cnt < 256 ↔ 8 * tail1Cnt + 16 * tail2Cnt < 56)) ∧
-    tpos4Bf16BlockBits 2 0 = 216 ∧ 216 < 256 := by
+      (dualInt4Bf16BlockBits tail1Cnt tail2Cnt < 256 ↔ 8 * tail1Cnt + 16 * tail2Cnt < 56)) ∧
+    dualInt4Bf16BlockBits 2 0 = 216 ∧ 216 < 256 := by
   refine ⟨?_, ?_, ?_, ?_⟩
   · intro a b c
     unfold minDirectBits
     simp only [Nat.min_def]
     split <;> split <;> omega
   · intro t1 t2
-    unfold tpos4Bf16BlockBits
+    unfold dualInt4Bf16BlockBits
     omega
   · decide
   · decide
@@ -559,7 +559,7 @@ theorem nvfp4_qb_active_iff_top2_mag :
 
 /-- Exact 4-tier additive peeling theorem (`INT4` bulk + `INT8/FP8` sparse remainder + `Mid16` +
     native escape) alongside strict RDNA 4 TOPS monotonicity and `NVFP4` quad `qb` sparse gating. -/
-theorem tops_cascade_tier_hierarchy_and_exact_peeling :
+theorem quant_tier_hierarchy_and_exact_peeling :
     (rdna4TierPeakTops ⟨0, by decide⟩ > rdna4TierPeakTops ⟨1, by decide⟩ ∧
      rdna4TierPeakTops ⟨1, by decide⟩ > rdna4TierPeakTops ⟨2, by decide⟩ ∧
      rdna4TierPeakTops ⟨2, by decide⟩ > rdna4TierPeakTops ⟨3, by decide⟩ ∧

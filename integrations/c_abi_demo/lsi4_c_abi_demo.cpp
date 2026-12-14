@@ -117,7 +117,7 @@ static int verify_struct_layout() {
         offsetof(Lsi4TensorRuntimeDesc, num_experts) != 24 ||
         offsetof(Lsi4TensorRuntimeDesc, disabled_dtypes_mask) != 28 ||
         offsetof(Lsi4TensorRuntimeDesc, sign_seed_u64) != 32 ||
-        offsetof(Lsi4TensorRuntimeDesc, tensor_scale_s2) != 40 ||
+        offsetof(Lsi4TensorRuntimeDesc, tensor_scale_secondary) != 40 ||
         offsetof(Lsi4TensorRuntimeDesc, planes_byte_len) != 56 ||
         offsetof(Lsi4RuntimeTelemetry, stream_sync_calls) != 48 ||
         offsetof(Lsi4MoeProjInputC, planes_len) != 16 ||
@@ -322,7 +322,7 @@ static int run_precompiled_plan_smoke_test(Lsi4RuntimeCtx* active_ctx) {
     desc.m_rows = kRows;
     desc.k_cols = kCols;
     desc.num_experts = 1u;
-    desc.tensor_scale_s2 = 1.0f;
+    desc.tensor_scale_secondary = 1.0f;
     desc.post_scale_f32 = 1.0f;
     desc.input_scale_f32 = 1.0f;
     desc.downstream_alpha_f32 = 1.0f;
@@ -539,7 +539,7 @@ static int run_moe_c_abi_smoke_test(Lsi4RuntimeCtx* active_ctx) {
         d.m_rows = m_rows;
         d.k_cols = k_cols;
         d.num_experts = num_experts;
-        d.tensor_scale_s2 = 0.0625f;
+        d.tensor_scale_secondary = 0.0625f;
         d.post_scale_f32 = 1.0f;
         d.input_scale_f32 = 1.0f;
         d.downstream_alpha_f32 = 1.0f;

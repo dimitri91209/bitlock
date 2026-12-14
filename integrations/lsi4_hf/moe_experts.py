@@ -476,7 +476,7 @@ def build_moe_proj_input(
         host_desc.num_experts = 1
         host_desc.disabled_dtypes_mask = 0
         host_desc.sign_seed_u64 = 0
-        host_desc.tensor_scale_s2 = 1.0
+        host_desc.tensor_scale_secondary = 1.0
         host_desc.post_scale_f32 = 1.0
         host_desc.input_scale_f32 = 1.0
         host_desc.downstream_alpha_f32 = 1.0

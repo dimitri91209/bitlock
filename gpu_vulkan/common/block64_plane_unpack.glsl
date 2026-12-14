@@ -16,7 +16,7 @@
 //   2. Pure-integer `StickyAccI64` element decoders for every `block_size == 64` encoding in
 //      `cascade_selector.rs::decode_block64_values_with_native`:
 //        - `ENC_ZERO_SENTINEL` (63), `ENC_PASSTHROUGH` (23), `ENC_{BF16,F16,F32}_CAST` (27..29),
-//        - `ENC_OCTAVE_CLZ_KB1` (9) across `FP8 E4M3`/`FP8 E5M2`/`BF16`/`FP16`/`FP32`/`FP64`
+//        - `ENC_BIT_ALIGNED_OCTAVE_2OF4_CLZ` (9) across `FP8 E4M3`/`FP8 E5M2`/`BF16`/`FP16`/`FP32`/`FP64`
 //          (`DyadicOctaveBijection.lean`, `ZeroDivergenceExpDeltaAndFunnel.lean`),
 //        - Single-plane midpoint & two-plane `ENC_SPLIT3_BF16` (18) across `BF16`/`FP16`/`FP32`/`FP64`
 //          reading `Plane-B` from `READ_PLANE_B` when `PLANE_B_SPLIT` is set else `READ_PLANES`
@@ -513,8 +513,8 @@ StickyAccI64 fold_prod128_to_sticky_i64(
         } \
     } while (false)
 
-// Single canonical OCTAVE_CLZ_KB1 (`enc_9`) lane decoder (`st_out`: 0 = zero, 1 = coded, 2 = raw escape).
-#define LSI4_DECODE_OCTAVE_CLZ_KB1_ELEM( \
+// Single canonical BIT_ALIGNED_OCTAVE_2OF4_CLZ (`enc_9`) lane decoder (`st_out`: 0 = zero, 1 = coded, 2 = raw escape).
+#define LSI4_DECODE_OCTAVE_2OF4_CLZ_ELEM( \
     READ_PLANES, off_a, l64, planes_len, native_dt, st_out, raw32_out, raw64_out, esc_off_out, esc_idx_out \
 ) \
     do { \
@@ -567,7 +567,7 @@ StickyAccI64 fold_prod128_to_sticky_i64(
         } else { \
             uint _eb_k, _pb_k, _wr_k, _blb_k; \
             int _be_k; \
-            lpb7_format_params(_ndt_k, _eb_k, _pb_k, _be_k, _wr_k, _blb_k); \
+            funnel_plane_b_format_params(_ndt_k, _eb_k, _pb_k, _be_k, _wr_k, _blb_k); \
             uint _slo_k = _zlo_k | _elo_k; \
             uint _shi_k = _zhi_k | _ehi_k; \
             uint _lbits_k = 1u + _deb_k + _pb_k; \
@@ -646,7 +646,7 @@ StickyAccI64 fold_prod128_to_sticky_i64(
             } \
             uint _eb_s, _pb_s, _wr_s, _blb_s; \
             int _be_s; \
-            lpb7_format_params(_sdt_s, _eb_s, _pb_s, _be_s, _wr_s, _blb_s); \
+            funnel_plane_b_format_params(_sdt_s, _eb_s, _pb_s, _be_s, _wr_s, _blb_s); \
             uint _him_s = 7u - _deb_s; \
             uint _lom_s = _pb_s - _him_s; \
             uint _slo_s = _zlo_s | _elo_s; \
@@ -739,10 +739,10 @@ StickyAccI64 fold_prod128_to_sticky_i64(
                         : ((_enc_a == LSI4_GPU_ENC_F16_CAST) ? LSI4_GPU_DTYPE_F16 \
                         : ((_enc_a == LSI4_GPU_ENC_F32_CAST) ? LSI4_GPU_DTYPE_F32 : _ndt_b)); \
                 _do_raw = true; \
-            } else if (_enc_a == LSI4_GPU_ENC_OCTAVE_CLZ_KB1) { \
+            } else if (_enc_a == LSI4_GPU_ENC_BIT_ALIGNED_OCTAVE_2OF4_CLZ) { \
                 uint _st_o = 0u, _r32_o = 0u, _eoff_o = 0u, _eidx_o = 0u; \
                 uvec2 _r64_o = uvec2(0u, 0u); \
-                LSI4_DECODE_OCTAVE_CLZ_KB1_ELEM( \
+                LSI4_DECODE_OCTAVE_2OF4_CLZ_ELEM( \
                     READ_PLANES, _oa_b, _l64_b, _plen_b, _sdt_b, _st_o, _r32_o, _r64_o, _eoff_o, _eidx_o \
                 ); \
                 if (_st_o == 2u) { \
@@ -980,17 +980,17 @@ StickyAccI64 fold_prod128_to_sticky_i64(
 // ============================================================================
 
 #define LSI4_DECODE_SWIZZLED_ELEM_STICKY_CORE( \
-    READ_PLANES, READ_MC, READ_TILE_DIR, has_tile_dir, allow_lpb7, \
+    READ_PLANES, READ_MC, READ_TILE_DIR, has_tile_dir, allow_plane_b, \
     tile_m, id16, col_blk, j, num_b64, native_dt, \
-    acc_out, nf_out, nz_out, qa_lpb7_out, etop_lpb7_out, is_lpb7_out, is_h64_out, fell_back_blk64_out \
+    acc_out, nf_out, nz_out, qa_plane_b_out, etop_plane_b_out, is_plane_b_out, is_h64_out, fell_back_blk64_out \
 ) \
     do { \
         (acc_out) = sticky_acc_i64_zero(); \
         (nf_out) = 0u; \
         (nz_out) = 0u; \
-        (qa_lpb7_out) = 0; \
-        (etop_lpb7_out) = 0u; \
-        (is_lpb7_out) = false; \
+        (qa_plane_b_out) = 0; \
+        (etop_plane_b_out) = 0u; \
+        (is_plane_b_out) = false; \
         (is_h64_out) = false; \
         (fell_back_blk64_out) = false; \
         uint _nbkt_sw = READ_MC(LSI4_MC_WORD_BUCKET_COUNT) & 0x7FFFFFFFu; \
@@ -1005,7 +1005,7 @@ StickyAccI64 fold_prod128_to_sticky_i64(
                 _tidx_sw = READ_TILE_DIR(_tid_sw * 2u + 0u); \
                 uint _bm_sw = READ_TILE_DIR(_tid_sw * 2u + 1u); \
                 uint _dsub_sw = (_bm_sw >> 8u) & 0xFFu; \
-                if (_dsub_sw == LSI4_GPU_TILE_SUBFMT_T0_ZERO) { \
+                if (_dsub_sw == LSI4_GPU_TILE_SUBFMT_ZERO) { \
                     _skip_zero = true; \
                 } else if (_dsub_sw == LSI4_GPU_TILE_SUBFMT_FALLBACK_BLOCK64) { \
                     (fell_back_blk64_out) = true; \
@@ -1015,21 +1015,21 @@ StickyAccI64 fold_prod128_to_sticky_i64(
             } \
             if (!_skip_zero && !(fell_back_blk64_out) && _bkt_sw < _nbkt_sw) { \
                 uint _bbase_sw = LSI4_MC_HEADER_WORDS + _bkt_sw * LSI4_MC_BUCKET_WORDS; \
-                uint _poff_sw = READ_MC(_bbase_sw + LSI4_MC_BKT_PLANE_OFF); \
-                uint _cfg4_sw = READ_MC(_bbase_sw + LSI4_MC_BKT_CFG4); \
-                uint _cfg5_sw = READ_MC(_bbase_sw + LSI4_MC_BKT_CFG5); \
+                uint _poff_sw = READ_MC(_bbase_sw + LSI4_MC_BUCKET_PLANE_OFF); \
+                uint _cfg4_sw = READ_MC(_bbase_sw + LSI4_MC_BUCKET_TILE_FORMAT_CFG); \
+                uint _cfg5_sw = READ_MC(_bbase_sw + LSI4_MC_BUCKET_ELEM_BASIS_CFG); \
                 uint _sub_sw = _cfg4_sw & 0xFFu; \
                 (is_h64_out) = (((_cfg5_sw >> 8u) & 1u) != 0u); \
-                if (_sub_sw != LSI4_GPU_TILE_SUBFMT_T0_ZERO) { \
+                if (_sub_sw != LSI4_GPU_TILE_SUBFMT_ZERO) { \
                     uint _scf_sw = (_cfg4_sw >> 8u) & 0xFFu; \
                     uint _vas_sw = (_cfg4_sw >> 16u) & 0xFFu; \
                     uint _auxs_sw = ((_cfg4_sw >> 24u) & 0xFFu) * 64u; \
                     uint _edt_sw = _cfg5_sw & 0xFFu; \
                     uint _scs_sw = tile_scale_byte_stride(_scf_sw); \
-                    uint _va_rel_sw = READ_MC(_bbase_sw + LSI4_MC_BKT_VA_REL_OFF); \
-                    uint _ax_rel_sw = READ_MC(_bbase_sw + LSI4_MC_BKT_AUX_REL_OFF); \
-                    uint _va_sw = _poff_sw + _va_rel_sw + _tidx_sw * _vas_sw * 256u; \
-                    uint _sc_sw = _poff_sw + READ_MC(_bbase_sw + LSI4_MC_BKT_SCALE_REL_OFF) + _tidx_sw * _scs_sw; \
+                    uint _weight_slice_rel_sw = READ_MC(_bbase_sw + LSI4_MC_BUCKET_WEIGHT_SLICE_REL_OFF); \
+                    uint _ax_rel_sw = READ_MC(_bbase_sw + LSI4_MC_BUCKET_AUX_REL_OFF); \
+                    uint _weight_slice_sw = _poff_sw + _weight_slice_rel_sw + _tidx_sw * _vas_sw * 256u; \
+                    uint _sc_sw = _poff_sw + READ_MC(_bbase_sw + LSI4_MC_BUCKET_SCALE_REL_OFF) + _tidx_sw * _scs_sw; \
                     uint _ax_sw = _poff_sw + _ax_rel_sw + _tidx_sw * _auxs_sw; \
                     uint _r16_sw = (id16); \
                     uint _j_sw = (j); \
@@ -1045,28 +1045,28 @@ StickyAccI64 fold_prod128_to_sticky_i64(
                     uint _jb_sw = _j_sw & 7u; \
                     uint _tl8_sw = (_h_sw << 4u) | _r16_sw; \
                     uint _bo_iu8 = _g_sw * 256u + _tl8_sw * 8u + _jb_sw; \
-                    if ((allow_lpb7) \
+                    if ((allow_plane_b) \
                         && (_scf_sw == LSI4_GPU_TILE_SCALE_EXP8_16 \
-                            || (_scf_sw == LSI4_GPU_TILE_SCALE_BF16_PAIR_16 && _sub_sw == LSI4_GPU_TILE_SUBFMT_T3_SPARSE_FINE_IU4)) \
+                            || (_scf_sw == LSI4_GPU_TILE_SCALE_BF16_PAIR_16 && _sub_sw == LSI4_GPU_TILE_SUBFMT_SPARSE_FINE_INT4)) \
                         && _sub_sw >= 1u && _sub_sw <= 7u) { \
-                        if (_sub_sw == LSI4_GPU_TILE_SUBFMT_T4_WMMA_IU8_DENSE && _scf_sw == LSI4_GPU_TILE_SCALE_EXP8_16) { \
-                            uint _bo_abs = _va_sw + _bo_iu8; \
-                            (qa_lpb7_out) = sign_extend_i8((READ_PLANES(_bo_abs >> 2u) >> ((_bo_abs & 3u) << 3u)) & 0xFFu); \
-                            (etop_lpb7_out) = _et_exp8; \
+                        if (_sub_sw == LSI4_GPU_TILE_SUBFMT_DENSE_INT8 && _scf_sw == LSI4_GPU_TILE_SCALE_EXP8_16) { \
+                            uint _bo_abs = _weight_slice_sw + _bo_iu8; \
+                            (qa_plane_b_out) = sign_extend_i8((READ_PLANES(_bo_abs >> 2u) >> ((_bo_abs & 3u) << 3u)) & 0xFFu); \
+                            (etop_plane_b_out) = _et_exp8; \
                         } else { \
                             int _qav_sw = 0; \
                             uint _etv_sw = 0u; \
                             LSI4_LOAD_FUNNEL_PLANE_A_ETOP(READ_PLANES, _scf_sw, _sub_sw, _sc_sw, _r16_sw, _etv_sw); \
-                            LSI4_UNPACK_FUNNEL_PLANE_A_QA(READ_PLANES, _sub_sw, _edt_sw, _va_sw, _ax_sw, _r16_sw, _j_sw, _qav_sw); \
-                            (qa_lpb7_out) = _qav_sw; \
-                            (etop_lpb7_out) = _etv_sw; \
+                            LSI4_UNPACK_FUNNEL_PLANE_A_QA(READ_PLANES, _sub_sw, _edt_sw, _weight_slice_sw, _ax_sw, _r16_sw, _j_sw, _qav_sw); \
+                            (qa_plane_b_out) = _qav_sw; \
+                            (etop_plane_b_out) = _etv_sw; \
                         } \
-                        (is_lpb7_out) = true; \
+                        (is_plane_b_out) = true; \
                     } else if (_sub_sw >= LSI4_GPU_TILE_SUBFMT_BF16_SPLIT15_6P6 \
-                               && _sub_sw <= LSI4_GPU_TILE_SUBFMT_BF16_SH2_SPLIT) { \
+                               && _sub_sw <= LSI4_GPU_TILE_SUBFMT_BF16_SHIFTED_2BIT_OCTAVE_SPLIT) { \
                         uint _raw16_26 = 0u; \
                         LSI4_DECODE_BF16_SUB26_TO_30_ELEM_RAW16( \
-                            READ_PLANES, _sub_sw, (_poff_sw + _va_rel_sw) >> 2u, _va_sw >> 2u, \
+                            READ_PLANES, _sub_sw, (_poff_sw + _weight_slice_rel_sw) >> 2u, _weight_slice_sw >> 2u, \
                             (_poff_sw + _ax_rel_sw) >> 2u, _ax_sw >> 2u, \
                             _tidx_sw, _et_exp8, _r16_sw, _j_sw, _raw16_26 \
                         ); \
@@ -1077,7 +1077,7 @@ StickyAccI64 fold_prod128_to_sticky_i64(
                         uint _rb_o8 = 0u, _nz_o8 = 0u; \
                         bool _iz_o8 = false; \
                         LSI4_UNPACK_OCTAVE8_SWIZ_RAW_BITS( \
-                            READ_PLANES, _sub_sw, _va_sw, _ax_sw, _et_exp8, _r16_sw, _j_sw, _rb_o8, _iz_o8, _nz_o8 \
+                            READ_PLANES, _sub_sw, _weight_slice_sw, _ax_sw, _et_exp8, _r16_sw, _j_sw, _rb_o8, _iz_o8, _nz_o8 \
                         ); \
                         if (_iz_o8) { \
                             (nz_out) = _nz_o8; \
@@ -1091,7 +1091,7 @@ StickyAccI64 fold_prod128_to_sticky_i64(
                         uint _fb_ed = 0u; \
                         bool _iz_ed = false; \
                         LSI4_UNPACK_EXPDELTA_SWIZ_F32_BITS( \
-                            READ_PLANES, _sub_sw, _vas_sw, _scf_sw, _va_sw, _ax_sw, _et_exp8, _schi_sw, \
+                            READ_PLANES, _sub_sw, _vas_sw, _scf_sw, _weight_slice_sw, _ax_sw, _et_exp8, _schi_sw, \
                             _r16_sw, _j_sw, _fb_ed, _iz_ed \
                         ); \
                         if (!_iz_ed) { \
@@ -1100,7 +1100,7 @@ StickyAccI64 fold_prod128_to_sticky_i64(
                     } else { \
                         uvec2 _hi_w, _lo_w, _lo0_w, _lo00_w; \
                         LSI4_UNPACK_SWIZZLED_TILE_8COL( \
-                            READ_PLANES, _sub_sw, _edt_sw, _va_sw, _ax_sw, \
+                            READ_PLANES, _sub_sw, _edt_sw, _weight_slice_sw, _ax_sw, \
                             _g_sw, _tl8_sw, _r16_sw, _h_sw, _hi_w, _lo_w, _lo0_w, _lo00_w \
                         ); \
                         uint _lfl_sw = swizzled_subfmt_limb_flags(_sub_sw, _scf_sw); \
@@ -1185,8 +1185,8 @@ StickyAccI64 fold_prod128_to_sticky_i64(
 // Unified dispatcher over swizzled Wave32 tiles AND/OR block64 planes (including mixed `0xFF` fallback).
 #define LSI4_DECODE_V3_ANY_ELEM_STICKY( \
     READ_PLANES, READ_MC, READ_TILE_DIR, READ_PLANE_B, \
-    has_tile_dir, allow_lpb7, row, col, K_cols, native_dt, \
-    acc_out, nf_out, nz_out, qa_lpb7_out, etop_lpb7_out, is_lpb7_out, is_h64_out \
+    has_tile_dir, allow_plane_b, row, col, K_cols, native_dt, \
+    acc_out, nf_out, nz_out, qa_plane_b_out, etop_plane_b_out, is_plane_b_out, is_h64_out \
 ) \
     do { \
         uint _r_v3 = (row); \
@@ -1195,9 +1195,9 @@ StickyAccI64 fold_prod128_to_sticky_i64(
         uint _nb64_v3 = (_K_v3 + 63u) >> 6u; \
         bool _fb_b64 = false; \
         LSI4_DECODE_SWIZZLED_ELEM_STICKY_CORE( \
-            READ_PLANES, READ_MC, READ_TILE_DIR, (has_tile_dir), (allow_lpb7), \
+            READ_PLANES, READ_MC, READ_TILE_DIR, (has_tile_dir), (allow_plane_b), \
             _r_v3 >> 4u, _r_v3 & 15u, _c_v3 >> 6u, _c_v3 & 63u, _nb64_v3, (native_dt), \
-            (acc_out), (nf_out), (nz_out), (qa_lpb7_out), (etop_lpb7_out), (is_lpb7_out), (is_h64_out), _fb_b64 \
+            (acc_out), (nf_out), (nz_out), (qa_plane_b_out), (etop_plane_b_out), (is_plane_b_out), (is_h64_out), _fb_b64 \
         ); \
         if (_fb_b64) { \
             uint _nbkt_v3 = READ_MC(LSI4_MC_WORD_BUCKET_COUNT) & 0x7FFFFFFFu; \

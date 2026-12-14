@@ -7,16 +7,16 @@
 #extension GL_KHR_shader_subgroup_ballot     : require
 #extension GL_EXT_control_flow_attributes    : require
 
-// gpu_vulkan/funnel/funnel_d2p_pass2b_filter_indirect.comp — U-D2P-BF16(4) ExactFunnel
+// gpu_vulkan/funnel/funnel_bf16_two_plane_pass2b_filter_indirect.comp — BF16 two-plane (subfmt 32) ExactFunnel
 // Pass-2B Pure-Integer Row Pruning & 0-D2H Indirect Dispatch Builder (0 OpTypeFloat, 0 OpUDiv).
 //
 // What this shader computes:
-//   1. Initializes surv_indirect_buf.data[1] = (pc.group_count_y != 0u) ? pc.group_count_y : pc.n_tokens
+//   1. Initializes surv_indirect_buf.data[1] = (push_consts.group_count_y != 0u) ? push_consts.group_count_y : push_consts.n_tokens
 //      and surv_indirect_buf.data[2] = 1u on gl_GlobalInvocationID.x == 0u (data[0] and data[3]
 //      pre-zeroed before dispatch; avoids 32x-64x wasted CoopMat / GEMV Y workgroups!).
-//   2. Strides uniformly over row_base < pc.M, hoisting d2p_decode_pos_f32_to_sticky_i64(re)
-//      outside the inner token loop and evaluating across tok < pc.n_tokens whether row must
-//      survive: keep = true if row < pc.M and (rec.has_dirty, non-finite row/token error bound,
+//   2. Strides uniformly over row_base < push_consts.M, hoisting bf16_two_plane_decode_pos_f32_to_sticky_i64(re)
+//      outside the inner token loop and evaluating across tok < push_consts.n_tokens whether row must
+//      survive: keep = true if row < push_consts.M and (rec.has_dirty, non-finite row/token error bound,
 //      or max_lb_ord_buf[tok] <= ub_ord).
 //   3. Deduplicates across the token batch in uniform subgroup ballot control flow: appends
 //      surviving rows to surv_rows_buf via atomicAdd(surv_indirect_buf[3], sg_surv) and updates
@@ -24,20 +24,20 @@
 //      zero runtime OpUDiv (power-of-two rows_per_surv_wg in {1, 2, 4, 8, 16, 32, 64}).
 //
 // Why its math is exact:
-//   Certified in UniversalVulkanRuntimeComplexity.lean (d2pFunnelRowKeepDirty,
+//   Certified in UniversalVulkanRuntimeComplexity.lean (bf16TwoPlaneFunnelRowKeepDirty,
 //   execExactFunnelVulkan_eq_native, standalone_l2_cauchy_schwarz_exact_funnel_zero_false_neg_and_pruning_exact).
 //
 // Used by:
-//   - U-D2P-BF16(4) ExactFunnel Pass-2B (feeds survivor Stage 2 & Stage 3 indirectly).
+//   - BF16 two-plane (subfmt 32) ExactFunnel Pass-2B (feeds survivor Stage 2 & Stage 3 indirectly).
 //
 // Calls:
-//   - Pure-integer 32-bit / uvec2 helpers in gpu_vulkan/common/d2p_bf16_common.glsl.
+//   - Pure-integer 32-bit / uvec2 helpers in gpu_vulkan/common/bf16_two_plane_common.glsl.
 
 #undef LSI4_VK_USE_INT64
 #define LSI4_VK_USE_INT64 0
 #undef LSI4_VK_USE_INT_DOT
 #define LSI4_VK_USE_INT_DOT 0
-#include "d2p_bf16_common.glsl"
+#include "bf16_two_plane_common.glsl"
 
 LSI4_VK_DECLARE_LOCAL_SIZE_1D()
 
@@ -70,20 +70,20 @@ layout(push_constant) uniform PushConsts {
     uint n_tokens;
     uint rows_per_surv_wg;
     uint group_count_y;
-} pc;
+} push_consts;
 
 void main() {
-    if (pc.n_tokens == 0u || pc.M == 0u) {
+    if (push_consts.n_tokens == 0u || push_consts.M == 0u) {
         return;
     }
 
     if (gl_GlobalInvocationID.x == 0u) {
-        surv_indirect_buf.data[1] = (pc.group_count_y != 0u) ? pc.group_count_y : pc.n_tokens;
+        surv_indirect_buf.data[1] = (push_consts.group_count_y != 0u) ? push_consts.group_count_y : push_consts.n_tokens;
         surv_indirect_buf.data[2] = 1u;
     }
 
     // Power-of-two rows_per_surv_wg shift (0 runtime OpUDiv).
-    uint rpw = max(1u, pc.rows_per_surv_wg);
+    uint rpw = max(1u, push_consts.rows_per_surv_wg);
     uint rpw_shift = uint(findLSB(rpw));
     uint rpw_mask = (1u << rpw_shift) - 1u;
 
@@ -92,28 +92,28 @@ void main() {
     uint row = gl_GlobalInvocationID.x;
 
     [[dont_unroll]]
-    for (; wg_base < pc.M; wg_base += stride_x, row += stride_x) {
+    for (; wg_base < push_consts.M; wg_base += stride_x, row += stride_x) {
         bool keep = false;
 
-        if (row < pc.M) {
+        if (row < push_consts.M) {
             uint re = row_err_u_buf.data[row];
-            keep = d2p_pos_f32_bits_is_nonfin(re);
+            keep = bf16_two_plane_pos_f32_bits_is_nonfin(re);
             if (!keep) {
-                StickyAccI64 re_st = d2p_decode_pos_f32_to_sticky_i64(re);
+                StickyAccI64 re_st = bf16_two_plane_decode_pos_f32_to_sticky_i64(re);
                 [[dont_unroll]]
-                for (uint tok = 0u; tok < pc.n_tokens; ++tok) {
-                    uvec4 raw_rec = draft_dirty_buf.data[tok * pc.M + row];
+                for (uint tok = 0u; tok < push_consts.n_tokens; ++tok) {
+                    uvec4 raw_rec = draft_dirty_buf.data[tok * push_consts.M + row];
                     uint xn = x_norm_b_buf.data[tok];
-                    if (((raw_rec.w & 1u) != 0u) || d2p_pos_f32_bits_is_nonfin(xn)) {
+                    if (((raw_rec.w & 1u) != 0u) || bf16_two_plane_pos_f32_bits_is_nonfin(xn)) {
                         keep = true;
                         break;
                     }
-                    StickyAccI64 err_prod = d2p_mul_ceil_sticky_i64(
+                    StickyAccI64 err_prod = bf16_two_plane_mul_ceil_sticky_i64(
                         re_st,
-                        d2p_decode_pos_f32_to_sticky_i64(xn)
+                        bf16_two_plane_decode_pos_f32_to_sticky_i64(xn)
                     );
-                    StickyAccI64 ub_st = d2p_add_up_sticky_i64(d2p_unpack_dirty_record_16b(raw_rec).st, err_prod);
-                    uint ub_ord = d2p_bf16_to_ordered_u32(d2p_sticky_i64_to_bf16_rne_core13(ub_st));
+                    StickyAccI64 ub_st = bf16_two_plane_add_up_sticky_i64(bf16_two_plane_unpack_dirty_record_16b(raw_rec).st, err_prod);
+                    uint ub_ord = bf16_two_plane_bf16_to_ordered_u32(bf16_two_plane_sticky_i64_to_bf16_rne_core13(ub_st));
                     if (max_lb_ord_buf.data[tok] <= ub_ord) {
                         keep = true;
                         break;

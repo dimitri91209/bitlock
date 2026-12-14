@@ -8,13 +8,13 @@
 //! full-`BF16` Matrix-Core buffers, and native even/odd `BF16` 32-bit pairs with non-empty storage
 //! buffer guarantees for headless Vulkan (`wgpu`) binding validation.
 //!
-//! Used by: `crate::baost4`, `crate::codec`, `crate::backends::{hip, vulkan, cpu}`, `crate::runtime`,
+//! Used by: `crate::codec`, `crate::backends::{hip, vulkan, cpu}`, `crate::runtime`,
 //! `crate::verification`, and `engine/tests/`.
 //! Calls: `crate::common::{binary_io, checksum, dtypes, float_formats, gpu_abi_layout}`,
 //! `crate::codec::descriptor_types`, and `crate::codec::dyadic_bijections`.
 
 pub use crate::common::gpu_abi_layout::{
-    LSI4_EXEC_META_MC_ANY_T0_TILE, LSI4_EXEC_META_MC_ROW_ERR_NONZERO,
+    LSI4_EXEC_META_MC_ANY_ZERO_TILE, LSI4_EXEC_META_MC_ROW_ERR_NONZERO,
 };
 use crate::common::gpu_abi_layout::{
     BLK_META_DTYPE_MASK, BLK_META_DTYPE_SHIFT, BLK_META_ENC_MASK, BLK_META_H64_BIT,
@@ -28,35 +28,32 @@ use crate::codec::descriptor_types::{
     assemble_v3_payload, parse_swizzled_tile_plane_header, parse_v3_payload_directory,
     unpack_indexed_tier_plane, v3_plane_slice, Bf16WordSlice, DtypeCode,
     FloatFormat, PlaneBuild, RuntimeIntPrecisionTier, TensorRuntimeDesc, V3PlaneEntry,
-    ENC_GPU_EXEC_META, ENC_PASSTHROUGH, ENC_TCAS_V2_COMPAT, LSI4_DYADIC_OUTLIER_STRIP_BYTES,
-    LSI4_DYADIC_OUTLIER_STRIP_LANES, LSI4_EXEC_META_FLAG_HAS_BLK_DIR_A,
-    LSI4_EXEC_META_FLAG_HAS_BLK_DIR_B, LSI4_EXEC_META_FLAG_HAS_CANON_COMP,
-    LSI4_EXEC_META_FLAG_HAS_DYADIC_STRIPS,
+    ENC_GPU_EXEC_META, ENC_LEGACY_CASCADE_V2_COMPAT, ENC_PASSTHROUGH,
+    LSI4_DYADIC_OUTLIER_STRIP_BYTES, LSI4_DYADIC_OUTLIER_STRIP_LANES,
+    LSI4_EXEC_META_FLAG_HAS_BLK_DIR_A, LSI4_EXEC_META_FLAG_HAS_BLK_DIR_B,
+    LSI4_EXEC_META_FLAG_HAS_CANON_COMP, LSI4_EXEC_META_FLAG_HAS_DYADIC_STRIPS,
     LSI4_EXEC_META_FLAG_HAS_FLAT_OUTLIERS, LSI4_EXEC_META_FLAG_HAS_MC_BUCKETS,
-    LSI4_EXEC_META_FLAG_HAS_ROW_ERR_NEXTUP,
-    LSI4_EXEC_META_FLAG_HAS_SIGN_MASK, LSI4_EXEC_META_FLAG_HAS_TILE_DIR,
-    LSI4_EXEC_META_FLAG_ZERO_F64_GPU_CSR, LSI4_EXEC_META_MC_ALL_SWIZZLED,
-    LSI4_EXEC_META_MC_NEEDS_H64, LSI4_EXEC_META_MC_NEEDS_NAT, LSI4_EXEC_META_MC_NEEDS_X_H64_F32,
-    LSI4_GPU_EXEC_META_HEADER_BYTES, LSI4_GPU_EXEC_META_MAGIC, LSI4_GPU_EXEC_META_VERSION,
-    LSI4_POST_SCALE_FLAG_NEGATIVE, LSI4_POST_SCALE_FLAG_POW2, LSI4_POST_SCALE_FLAG_ZERO,
-    Lsi4DyadicOutlierStrip32, Lsi4GpuExecMeta, Lsi4IntPostScale, Lsi4OutlierTileEntry,
-    PLANE_FLAG_CSR_PATCH, PLANE_FLAG_H64, PLANE_FLAG_INDEXED_BLOCKS, PLANE_FLAG_PLANE_B,
-    PLANE_FLAG_SIDEBAND, PLANE_FLAG_SWIZZLED_EV_OD, PLANE_ID_GPU_EXEC_META,
-    PLANE_TIER_ROW_ENVELOPE, PLANE_TIER_SIGN_MASK, TILE_SCALE_BF16_16, TILE_SCALE_EXP8_16,
-    TILE_SCALE_F32_16, TILE_SCALE_NONE, TILE_SUBFMT_BF16_SPLIT15_6P6, TILE_SUBFMT_BF16_SPLIT8_6P5,
-    TILE_SUBFMT_BF16_TAPERED10, TILE_SUBFMT_BF16_TAPERED9, TILE_SUBFMT_BF16_SH2_SPLIT,
-    TILE_SUBFMT_BF16_D2P_PM4,
-    TILE_SUBFMT_PRELIM1_BF16_11B,
-    TILE_SUBFMT_PRELIM1_FP16_14B, TILE_SUBFMT_PRELIM1_FP32_27B, TILE_SUBFMT_PRELIM1_FP8_7B,
-    TILE_SUBFMT_T1_SWMMAC_IU4_2OF4,
-    TILE_SUBFMT_T2_ASYM_AFFINE_IU4, TILE_SUBFMT_T2_NVFP4_WMMA_IU8, TILE_SUBFMT_T2_SWMMAC_EVOD_DENSE,
-    TILE_SUBFMT_T2_WMMA_IU4_DENSE, TILE_SUBFMT_T3_SPARSE_FINE_IU4, TILE_SUBFMT_T4_DUAL_S4U4_SWMMAC,
-    TILE_SUBFMT_T4_SWMMAC_IU8_2OF4, TILE_SUBFMT_T4_WMMA_IU8_DENSE,
-    TILE_SUBFMT_T5_DIRECT_8OCT_IU8_IU4_SP4, TILE_SUBFMT_T5_DUAL_16B_IU8,
-    TILE_SUBFMT_T5_DYADIC_EXPDELTA_IU8, TILE_SUBFMT_T5_HYBRID_12B_IU8_DN4,
-    TILE_SUBFMT_T5_HYBRID_12B_IU8_SP4, TILE_SUBFMT_T5_HYBRID_16B_IU8_SP8,
-    TILE_SUBFMT_T5_MEMSAVER_SM8_SH4, TILE_SUBFMT_T6_SPLIT3_24B_IU8,
-    TILE_SUBFMT_T6_SPLIT4_28B_IU8_IU4, TILE_SUBFMT_T6_SPLIT4_32B_IU8,
+    LSI4_EXEC_META_FLAG_HAS_ROW_ERR_NEXTUP, LSI4_EXEC_META_FLAG_HAS_SIGN_MASK,
+    LSI4_EXEC_META_FLAG_HAS_TILE_DIR, LSI4_EXEC_META_FLAG_ZERO_F64_GPU_CSR,
+    LSI4_EXEC_META_MC_ALL_SWIZZLED, LSI4_EXEC_META_MC_NEEDS_H64, LSI4_EXEC_META_MC_NEEDS_NAT,
+    LSI4_EXEC_META_MC_NEEDS_X_H64_F32, LSI4_GPU_EXEC_META_HEADER_BYTES, LSI4_GPU_EXEC_META_MAGIC,
+    LSI4_GPU_EXEC_META_VERSION, LSI4_POST_SCALE_FLAG_NEGATIVE, LSI4_POST_SCALE_FLAG_POW2,
+    LSI4_POST_SCALE_FLAG_ZERO, Lsi4DyadicOutlierStrip32, Lsi4GpuExecMeta, Lsi4IntPostScale,
+    Lsi4OutlierTileEntry, PLANE_FLAG_CSR_PATCH, PLANE_FLAG_H64, PLANE_FLAG_INDEXED_BLOCKS,
+    PLANE_FLAG_PLANE_B, PLANE_FLAG_SIDEBAND, PLANE_FLAG_SWIZZLED_EVEN_ODD,
+    PLANE_ID_GPU_EXEC_META, PLANE_TIER_ROW_ENVELOPE, PLANE_TIER_SIGN_MASK, TILE_SCALE_BF16_16,
+    TILE_SCALE_EXP8_16, TILE_SCALE_F32_16, TILE_SCALE_NONE, TILE_SUBFMT_ASYM_AFFINE_INT4,
+    TILE_SUBFMT_BF16_8OCT_11BIT, TILE_SUBFMT_BF16_SHIFTED_2BIT_OCTAVE_SPLIT,
+    TILE_SUBFMT_BF16_SIGN_MANT8_SHIFT4, TILE_SUBFMT_BF16_SPLIT15_6P6,
+    TILE_SUBFMT_BF16_SPLIT8_6P5, TILE_SUBFMT_BF16_TAPERED10, TILE_SUBFMT_BF16_TAPERED9,
+    TILE_SUBFMT_BF16_TWO_PLANE_4BIT, TILE_SUBFMT_DENSE_INT4_WMMA, TILE_SUBFMT_DENSE_INT8,
+    TILE_SUBFMT_DIRECT_8OCT_INT8_INT4_SPARSE4, TILE_SUBFMT_DUAL_16B_INT8,
+    TILE_SUBFMT_DUAL_S4U4_INT8, TILE_SUBFMT_DYADIC_EXPDELTA_INT8, TILE_SUBFMT_FP16_8OCT_14BIT,
+    TILE_SUBFMT_FP32_8OCT_27BIT, TILE_SUBFMT_FP8_8OCT_7BIT, TILE_SUBFMT_HYBRID_12B_INT8_DENSE4,
+    TILE_SUBFMT_HYBRID_12B_INT8_SPARSE4, TILE_SUBFMT_HYBRID_16B_INT8_SPARSE8,
+    TILE_SUBFMT_NVFP4_E2M1_INT8, TILE_SUBFMT_SPARSE_FINE_INT4, TILE_SUBFMT_SPARSE_INT4_2OF4,
+    TILE_SUBFMT_SPARSE_INT8_2OF4, TILE_SUBFMT_SPLIT3_24B_INT8, TILE_SUBFMT_SPLIT4_28B_INT8_INT4,
+    TILE_SUBFMT_SPLIT4_32B_INT8, TILE_SUBFMT_SWMMAC_INT4_EVEN_ODD_DENSE,
 };
 use crate::codec::dyadic_bijections::{
     decompose_block_16, encode_quad_3mode, split_q_to_nibbles, OctavePass,
@@ -446,7 +443,7 @@ pub fn pack_activations_i8_colmajor(x_rowmajor_i8: &[i8], k: usize, n: usize) ->
     out
 }
 
-/// `32`-bit coalesced GPU buffers for direct in-register `NVFP4` (`E2M1` + `UE4M3` + `tensor_scale_s2`)
+/// `32`-bit coalesced GPU buffers for direct in-register `NVFP4` (`E2M1` + `UE4M3` + `tensor_scale_secondary`)
 /// `GEMV` and `GEMM` kernels (`lsi4_nvfp4_inreg_gemv_f32` / `lsi4_swmmac_nvfp4_inreg_gemm_f32`).
 ///
 /// Used by: `pack_direct_nvfp4_matrix`, `crate::backends::cpu`, `crate::verification`, and `engine/tests/exhaustive_parity.rs`.
@@ -461,8 +458,8 @@ pub struct DirectNvfp4Matrix {
     pub w_nvfp4_u32: Vec<u32>,
     /// Packed `UE4M3` micro-scales (`4` 16-weight block scales per `u32`).
     pub w_scale_e4m3_pk: Vec<u32>,
-    /// Global `f32` second-level tensor scale `s2`.
-    pub tensor_scale_s2: f32,
+    /// Global `f32` second-level tensor scale.
+    pub tensor_scale_secondary: f32,
 }
 
 /// Pack `packed_u8` (`M * (K / 2)` `E2M1` bytes) and `scales_e4m3` (`M * (K / 16)` `UE4M3` bytes)
@@ -473,7 +470,7 @@ pub struct DirectNvfp4Matrix {
 pub fn pack_direct_nvfp4_matrix(
     packed_u8: &[u8],
     scales_e4m3: &[u8],
-    tensor_scale_s2: f32,
+    tensor_scale_secondary: f32,
     m: usize,
     k: usize,
 ) -> DirectNvfp4Matrix {
@@ -507,23 +504,22 @@ pub fn pack_direct_nvfp4_matrix(
         k: k as u32,
         w_nvfp4_u32,
         w_scale_e4m3_pk,
-        tensor_scale_s2,
+        tensor_scale_secondary,
     }
 }
 
-/// `32`-bit aligned GPU buffers for lossless centered `q_hi8 + u_lo4` full-`BF16` Matrix-Core `GEMM`
-/// (`lsi4_swmmac_tcas_full_bf16_gemm_f32`).
+/// `32`-bit aligned GPU buffers for lossless centered `q_hi8 + u_lo4` full-`BF16` Matrix-Core `GEMM`.
 ///
 /// Mathematical exactness: Splits each 4-octave shifted normal significand `q` via
 /// `q_hi8 = (q + 7).div_euclid(16)` in `[-128, +127]` and `u_lo4 = (q - 16 * q_hi8) + 7` in `[0, 15]`
 /// (`16 * q_hi8 + (u_lo4 - 7) == q` for `q != 0`, and `(0, 0)` for `q == 0`), routing `delta > 3`
 /// normal weights to `tail_*` and non-normals (`exp == 0 | 255`) to `esc_*`.
 ///
-/// Used by: `pack_tcas_full_bf16_for_gpu_gemm`, `crate::backends::cpu`, `crate::verification`,
+/// Used by: `pack_full_bf16_for_gpu_gemm`, `crate::backends::cpu`, `crate::verification`,
 /// and `engine/tests/exhaustive_parity.rs`.
 /// Calls: None.
 #[derive(Debug, Clone)]
-pub struct TcasFullBf16GpuBuffers {
+pub struct FullBf16GpuBuffers {
     /// Matrix row count (`M`).
     pub m: u32,
     /// Matrix reduction column count (`K`, multiple of `16`).
@@ -531,11 +527,11 @@ pub struct TcasFullBf16GpuBuffers {
     /// Activation power-of-two exponent offset (`0` default).
     pub act_scale_exp: i32,
     /// Packed `q_hi8` signed bytes (`4` per `u32`, length `M * (K / 4)`).
-    pub w_qhi8_u32: Vec<u32>,
+    pub plane_a_i8_packed: Vec<u32>,
     /// Packed `u_lo4` unsigned nibbles (`8` per `u32`, length `M * (K / 8)`).
     pub w_ulo4_u32: Vec<u32>,
     /// Packed per-16-element `e_max` bytes (`4` per `u32`).
-    pub w_emax_pk: Vec<u32>,
+    pub plane_a_exp_max_packed: Vec<u32>,
     /// Per-row `delta > 3` normal tail offsets (`len == M + 1`).
     pub row_tail_offsets: Vec<u32>,
     /// Column `k` indices of `delta > 3` normal tail weights.
@@ -551,23 +547,23 @@ pub struct TcasFullBf16GpuBuffers {
 }
 
 /// Pack `[m, k]` (`k % 16 == 0`) `BF16` weights (`&[u16]` or `&[u32]` via `Bf16WordSlice`) into
-/// `TcasFullBf16GpuBuffers`.
+/// `FullBf16GpuBuffers`.
 ///
 /// Used by: `crate::verification::gpu_verify_suite` and `engine/tests/exhaustive_parity.rs`.
 /// Calls: `Bf16WordSlice::bf16_len`, `Bf16WordSlice::bf16_at`, `i32::div_euclid`, `u32::from_le_bytes`.
-pub fn pack_tcas_full_bf16_for_gpu_gemm<W: Bf16WordSlice + ?Sized>(
+pub fn pack_full_bf16_for_gpu_gemm<W: Bf16WordSlice + ?Sized>(
     raw_bf16: &W,
     m: usize,
     k: usize,
-) -> TcasFullBf16GpuBuffers {
-    assert_eq!(k % 16, 0, "TcasFullBf16GpuBuffers requires K % 16 == 0");
+) -> FullBf16GpuBuffers {
+    assert_eq!(k % 16, 0, "FullBf16GpuBuffers requires K % 16 == 0");
     assert_eq!(raw_bf16.bf16_len(), m * k, "raw_bf16 element count mismatch");
 
     let num_blks = k / 16;
     let qwords_per_row = k / 4;
     let u4words_per_row = k / 8;
 
-    let mut w_qhi8_u32 = vec![0u32; m * qwords_per_row];
+    let mut plane_a_i8_packed = vec![0u32; m * qwords_per_row];
     let mut w_ulo4_u32 = vec![0u32; m * u4words_per_row];
     let mut emax_bytes = vec![0u8; m * num_blks];
 
@@ -640,7 +636,7 @@ pub fn pack_tcas_full_bf16_for_gpu_gemm<W: Bf16WordSlice + ?Sized>(
 
             let qw_base = row * qwords_per_row + blk * 4;
             for w_idx in 0..4 {
-                w_qhi8_u32[qw_base + w_idx] = u32::from_le_bytes([
+                plane_a_i8_packed[qw_base + w_idx] = u32::from_le_bytes([
                     q_hi8[w_idx * 4] as u8,
                     q_hi8[w_idx * 4 + 1] as u8,
                     q_hi8[w_idx * 4 + 2] as u8,
@@ -662,16 +658,16 @@ pub fn pack_tcas_full_bf16_for_gpu_gemm<W: Bf16WordSlice + ?Sized>(
     row_tail_offsets.push(tail_k_indices.len() as u32);
     row_esc_offsets.push(esc_k_indices.len() as u32);
 
-    let mut w_emax_pk = Vec::with_capacity(emax_bytes.len().div_ceil(4));
+    let mut plane_a_exp_max_packed = Vec::with_capacity(emax_bytes.len().div_ceil(4));
     for ch in emax_bytes.chunks(4) {
         let mut word = 0u32;
         for (i, &b) in ch.iter().enumerate() {
             word |= (b as u32) << (8 * i);
         }
-        w_emax_pk.push(word);
+        plane_a_exp_max_packed.push(word);
     }
-    if w_emax_pk.is_empty() {
-        w_emax_pk.push(0);
+    if plane_a_exp_max_packed.is_empty() {
+        plane_a_exp_max_packed.push(0);
     }
     if tail_k_indices.is_empty() {
         tail_k_indices.push(0);
@@ -682,13 +678,13 @@ pub fn pack_tcas_full_bf16_for_gpu_gemm<W: Bf16WordSlice + ?Sized>(
         esc_raw_hi16.push(0);
     }
 
-    TcasFullBf16GpuBuffers {
+    FullBf16GpuBuffers {
         m: m as u32,
         k: k as u32,
         act_scale_exp: 0,
-        w_qhi8_u32,
+        plane_a_i8_packed,
         w_ulo4_u32,
-        w_emax_pk,
+        plane_a_exp_max_packed,
         row_tail_offsets,
         tail_k_indices,
         tail_sm8_meta,
@@ -779,18 +775,18 @@ pub fn build_v3_block64_dir_words(
     Ok(dir)
 }
 
-/// Encode `(s2, post_scale)` into a normalized 32-bit integer significand `ps_sig32` (`[2^31, 2^32)`)
+/// Encode `(scale_secondary, post_scale)` into a normalized 32-bit integer significand `ps_sig32` (`[2^31, 2^32)`)
 /// and packed `(exp2_i16, flags_u16)` word (`val = (-1)^neg * ps_sig32 * 2^(exp2_i16 - 32)`),
 /// preserving exact 24-bit single-scale bit patterns (`0` double rounding) and sticky LSB on
 /// 48-bit two-scale products, plus `+-0.0`, `+-Inf`, and `NaN` (`0 * Inf = NaN`) runtime flags.
 #[inline]
-pub fn encode_runtime_int_post_scale_sig32(s2: f32, post_scale: f32) -> (u32, u32) {
-    let neg_flag = if (((s2.to_bits() ^ post_scale.to_bits()) >> 31) & 1u32) != 0 {
+pub fn encode_runtime_int_post_scale_sig32(scale_secondary: f32, post_scale: f32) -> (u32, u32) {
+    let neg_flag = if (((scale_secondary.to_bits() ^ post_scale.to_bits()) >> 31) & 1u32) != 0 {
         u32::from(LSI4_POST_SCALE_FLAG_NEGATIVE)
     } else {
         0u32
     };
-    let prod = (s2 as f64) * (post_scale as f64);
+    let prod = (scale_secondary as f64) * (post_scale as f64);
     if prod.is_nan() {
         return (0u32, LSI4_POST_SCALE_RT_FLAG_NAN << 16);
     }
@@ -920,26 +916,26 @@ pub fn decompose_f64_to_int_post_scale(scale: f64) -> Lsi4IntPostScale {
     }
 }
 
-/// Fold `tensor_scale_s2`, `post_scale_f32`, and `1 / input_scale_f32` offline into one exact `Lsi4IntPostScale`.
+/// Fold `tensor_scale_secondary`, `post_scale_f32`, and `1 / input_scale_f32` offline into one exact `Lsi4IntPostScale`.
 ///
 /// Used by: `try_attach_gpu_exec_meta_to_payload`, `crate::backends::cpu::{avx512_kernels, swizzled_tile_cpu}`,
 /// `crate::backends::vulkan::pipelines`, and `crate::runtime::{plan_binder, moe_executor}`.
 /// Calls: `decompose_f32_to_int_post_scale`, `decompose_f64_to_int_post_scale`.
 #[inline]
 pub fn combine_scales_to_int_post_scale(
-    tensor_scale_s2: f32,
+    tensor_scale_secondary: f32,
     post_scale_f32: f32,
     input_scale_f32: f32,
 ) -> Lsi4IntPostScale {
     if post_scale_f32 == 1.0 && (input_scale_f32 == 1.0 || input_scale_f32 == 0.0) {
-        return decompose_f32_to_int_post_scale(tensor_scale_s2);
+        return decompose_f32_to_int_post_scale(tensor_scale_secondary);
     }
     let denom = if input_scale_f32 != 0.0 && input_scale_f32.is_finite() {
         input_scale_f32 as f64
     } else {
         1.0
     };
-    let prod = (tensor_scale_s2 as f64) * (post_scale_f32 as f64) / denom;
+    let prod = (tensor_scale_secondary as f64) * (post_scale_f32 as f64) / denom;
     decompose_f64_to_int_post_scale(prod)
 }
 
@@ -1303,18 +1299,18 @@ pub fn encode_dyadic_outlier_lanes_for_elem_capped(
 }
 
 /// Pre-compute scale-folded upward-rounded (`f32::next_up`) `ExactFunnel` row L2 residual bounds offline:
-/// `row_err[r] >= ||residual[r]||_2 * |tensor_scale_s2| * max_col |row_scale[r]|`, eliminating runtime `.sqrt()`
+/// `row_err[r] >= ||residual[r]||_2 * |tensor_scale_secondary| * max_col |row_scale[r]|`, eliminating runtime `.sqrt()`
 /// and companion scale downloads.
 ///
-/// Used by: `crate::codec::exact_funnel_planes::encode_v3_exact_funnel_grid` and parity tests.
+/// Used by: `crate::codec::exact_funnel_planes::encode_v3_funnel_grid` and parity tests.
 /// Calls: `f32::next_up`.
 pub fn compute_scale_folded_row_err_next_up(
     row_l2_err: &[f64],
-    tensor_scale_s2: f32,
+    tensor_scale_secondary: f32,
     row_max_scales: Option<&[f64]>,
 ) -> Vec<f32> {
-    let s2_abs = if tensor_scale_s2.is_finite() {
-        (tensor_scale_s2 as f64).abs()
+    let s2_abs = if tensor_scale_secondary.is_finite() {
+        (tensor_scale_secondary as f64).abs()
     } else {
         1.0
     };
@@ -1416,18 +1412,22 @@ pub fn unpack_int4_qzeros_with_offset(packed_qzeros: &[u8], add_plus1: bool) -> 
     out
 }
 
-/// Map persisted `SwizzledTilePlaneHeader.subfmt` + `(va_slices, elem_dtype)` to the runtime dispatch subformat code
+/// Map persisted `SwizzledTilePlaneHeader.subfmt` + `(weight_slice_count, elem_dtype)` to the runtime dispatch subformat code
 /// (`18` for `FP32` `14`-slice dyadic `subfmt 16`, `19` for `FP16` `7`-slice dyadic `subfmt 16`, verbatim otherwise).
 ///
 /// Used by: `try_attach_gpu_exec_meta_to_payload`, `crate::backends::cpu::swizzled_tile_cpu`,
 /// `crate::backends::vulkan::pipelines`, and `crate::runtime::plan_binder`.
 /// Calls: None.
 #[inline]
-pub const fn runtime_dispatch_subfmt(subfmt: u8, va_slices: u8, elem_dtype: u8) -> u8 {
-    if subfmt == TILE_SUBFMT_T5_DYADIC_EXPDELTA_IU8 {
-        if va_slices == 14 {
+pub const fn runtime_dispatch_subfmt(
+    subfmt: u8,
+    weight_slice_count: u8,
+    elem_dtype: u8,
+) -> u8 {
+    if subfmt == TILE_SUBFMT_DYADIC_EXPDELTA_INT8 {
+        if weight_slice_count == 14 {
             18
-        } else if va_slices == 7 && elem_dtype == DtypeCode::F16 as u8 {
+        } else if weight_slice_count == 7 && elem_dtype == DtypeCode::F16 as u8 {
             19
         } else {
             16
@@ -1445,37 +1445,37 @@ pub const fn runtime_dispatch_subfmt(subfmt: u8, va_slices: u8, elem_dtype: u8) 
 pub const fn is_supported_gpu_mc_subfmt(subfmt: u8) -> bool {
     matches!(
         subfmt,
-        TILE_SUBFMT_T1_SWMMAC_IU4_2OF4
-            | TILE_SUBFMT_T2_WMMA_IU4_DENSE
-            | TILE_SUBFMT_T2_SWMMAC_EVOD_DENSE
-            | TILE_SUBFMT_T3_SPARSE_FINE_IU4
-            | TILE_SUBFMT_T4_SWMMAC_IU8_2OF4
-            | TILE_SUBFMT_T4_DUAL_S4U4_SWMMAC
-            | TILE_SUBFMT_T4_WMMA_IU8_DENSE
-            | TILE_SUBFMT_T2_NVFP4_WMMA_IU8
-            | TILE_SUBFMT_T5_HYBRID_12B_IU8_SP4
-            | TILE_SUBFMT_T5_HYBRID_12B_IU8_DN4
-            | TILE_SUBFMT_T5_HYBRID_16B_IU8_SP8
-            | TILE_SUBFMT_T5_DUAL_16B_IU8
-            | TILE_SUBFMT_T6_SPLIT3_24B_IU8
-            | TILE_SUBFMT_T2_ASYM_AFFINE_IU4
-            | TILE_SUBFMT_T6_SPLIT4_28B_IU8_IU4
-            | TILE_SUBFMT_T5_DYADIC_EXPDELTA_IU8
-            | TILE_SUBFMT_T6_SPLIT4_32B_IU8
+        TILE_SUBFMT_SPARSE_INT4_2OF4
+            | TILE_SUBFMT_DENSE_INT4_WMMA
+            | TILE_SUBFMT_SWMMAC_INT4_EVEN_ODD_DENSE
+            | TILE_SUBFMT_SPARSE_FINE_INT4
+            | TILE_SUBFMT_SPARSE_INT8_2OF4
+            | TILE_SUBFMT_DUAL_S4U4_INT8
+            | TILE_SUBFMT_DENSE_INT8
+            | TILE_SUBFMT_NVFP4_E2M1_INT8
+            | TILE_SUBFMT_HYBRID_12B_INT8_SPARSE4
+            | TILE_SUBFMT_HYBRID_12B_INT8_DENSE4
+            | TILE_SUBFMT_HYBRID_16B_INT8_SPARSE8
+            | TILE_SUBFMT_DUAL_16B_INT8
+            | TILE_SUBFMT_SPLIT3_24B_INT8
+            | TILE_SUBFMT_ASYM_AFFINE_INT4
+            | TILE_SUBFMT_SPLIT4_28B_INT8_INT4
+            | TILE_SUBFMT_DYADIC_EXPDELTA_INT8
+            | TILE_SUBFMT_SPLIT4_32B_INT8
             | 18
             | 19
-            | TILE_SUBFMT_T5_DIRECT_8OCT_IU8_IU4_SP4
-            | TILE_SUBFMT_T5_MEMSAVER_SM8_SH4
-            | TILE_SUBFMT_PRELIM1_BF16_11B
+            | TILE_SUBFMT_DIRECT_8OCT_INT8_INT4_SPARSE4
+            | TILE_SUBFMT_BF16_SIGN_MANT8_SHIFT4
+            | TILE_SUBFMT_BF16_8OCT_11BIT
             | TILE_SUBFMT_BF16_SPLIT15_6P6
             | TILE_SUBFMT_BF16_SPLIT8_6P5
             | TILE_SUBFMT_BF16_TAPERED10
             | TILE_SUBFMT_BF16_TAPERED9
-            | TILE_SUBFMT_BF16_SH2_SPLIT
-            | TILE_SUBFMT_BF16_D2P_PM4
-            | TILE_SUBFMT_PRELIM1_FP16_14B
-            | TILE_SUBFMT_PRELIM1_FP32_27B
-            | TILE_SUBFMT_PRELIM1_FP8_7B
+            | TILE_SUBFMT_BF16_SHIFTED_2BIT_OCTAVE_SPLIT
+            | TILE_SUBFMT_BF16_TWO_PLANE_4BIT
+            | TILE_SUBFMT_FP16_8OCT_14BIT
+            | TILE_SUBFMT_FP32_8OCT_27BIT
+            | TILE_SUBFMT_FP8_8OCT_7BIT
     )
 }
 
@@ -1714,7 +1714,7 @@ where
 
 /// Strip `PLANE_ID_GPU_EXEC_META` from `payload` (used when legacy compatibility transcoding rewrites plane offsets).
 ///
-/// Used by: `crate::runtime::plan_binder::transcode_v3_payload_subfmt20_21_compat` and codec tests.
+/// Used by: `crate::runtime::plan_binder::transcode_v3_payload_bf16_compat` and codec tests.
 /// Calls: `parse_v3_payload_directory`, `v3_plane_slice`, `assemble_v3_payload`.
 pub fn strip_gpu_exec_meta_from_payload(payload: &[u8]) -> Result<Vec<u8>, String> {
     let (hdr, entries) = parse_v3_payload_directory(payload)?;
@@ -1777,7 +1777,7 @@ pub fn try_attach_gpu_exec_meta_to_payload(
     }
     if old_entries.len() == 1
         && (old_entries[0].encoding == ENC_PASSTHROUGH
-            || old_entries[0].encoding == ENC_TCAS_V2_COMPAT)
+            || old_entries[0].encoding == ENC_LEGACY_CASCADE_V2_COMPAT)
     {
         return Ok(None);
     }
@@ -1808,7 +1808,7 @@ pub fn try_attach_gpu_exec_meta_to_payload(
             tail_b_entries.push(*e);
             tail_b_slices.push(sl);
         } else {
-            if (e.plane_flags & PLANE_FLAG_SWIZZLED_EV_OD) != 0 {
+            if (e.plane_flags & PLANE_FLAG_SWIZZLED_EVEN_ODD) != 0 {
                 running_off += pad256(running_off);
             }
             let mut fe = *e;
@@ -1863,7 +1863,7 @@ pub fn try_attach_gpu_exec_meta_to_payload(
             if idx < 32 {
                 plane_a_mask |= 1u32 << idx;
             }
-            if (fe.plane_flags & PLANE_FLAG_SWIZZLED_EV_OD) != 0 {
+            if (fe.plane_flags & PLANE_FLAG_SWIZZLED_EVEN_ODD) != 0 {
                 swizzled_a.push((idx, fe, sl));
             } else {
                 block64_a.push((fe, sl));
@@ -1956,7 +1956,8 @@ pub fn try_attach_gpu_exec_meta_to_payload(
                 ok_mc = false;
                 break;
             };
-            let subfmt_rt = runtime_dispatch_subfmt(shdr.subfmt, shdr.va_slices, fe.elem_dtype);
+            let subfmt_rt =
+                runtime_dispatch_subfmt(shdr.subfmt, shdr.weight_slice_count, fe.elem_dtype);
             if !is_supported_gpu_mc_subfmt(subfmt_rt) {
                 ok_mc = false;
                 break;
@@ -2000,13 +2001,13 @@ pub fn try_attach_gpu_exec_meta_to_payload(
             }
 
             mc_bucket_words.push(fe.offset_u32);
-            mc_bucket_words.push(shdr.va_offset);
+            mc_bucket_words.push(shdr.weight_slice_offset);
             mc_bucket_words.push(shdr.scale_offset);
             mc_bucket_words.push(shdr.aux_offset);
             mc_bucket_words.push(
                 (shdr.subfmt as u32)
                     | ((shdr.scale_fmt as u32) << 8)
-                    | ((shdr.va_slices as u32) << 16)
+                    | ((shdr.weight_slice_count as u32) << 16)
                     | ((shdr.aux_stride_64 as u32) << 24),
             );
             mc_bucket_words.push((fe.elem_dtype as u32) | (if is_h64 { 1u32 << 8 } else { 0 }));
@@ -2026,7 +2027,7 @@ pub fn try_attach_gpu_exec_meta_to_payload(
             }
             if !first_hdr_uniform {
                 if (0..total_tiles).any(|tid| ((tdir[tid * 2 + 1] >> 8) & 0xFF) == 0) {
-                    mc_call_flags |= LSI4_EXEC_META_MC_ANY_T0_TILE;
+                    mc_call_flags |= LSI4_EXEC_META_MC_ANY_ZERO_TILE;
                 }
                 tile_dir_words = Some(tdir);
             }
@@ -2039,7 +2040,7 @@ pub fn try_attach_gpu_exec_meta_to_payload(
         && !has_nat_csr
         && !has_h64_csr
     {
-        mc_call_flags |= LSI4_EXEC_META_MC_ALL_SWIZZLED | LSI4_EXEC_META_MC_ANY_T0_TILE;
+        mc_call_flags |= LSI4_EXEC_META_MC_ALL_SWIZZLED | LSI4_EXEC_META_MC_ANY_ZERO_TILE;
     }
 
     // 3. Explicit sign-mask words if `PLANE_TIER_SIGN_MASK` carries > 8 bytes.
@@ -2071,8 +2072,8 @@ pub fn try_attach_gpu_exec_meta_to_payload(
                 if sl.len() < m * 16 {
                     return None;
                 }
-                let s2_abs = if desc.tensor_scale_s2.is_finite() {
-                    (desc.tensor_scale_s2 as f64).abs()
+                let s2_abs = if desc.tensor_scale_secondary.is_finite() {
+                    (desc.tensor_scale_secondary as f64).abs()
                 } else {
                     1.0
                 };
@@ -2135,11 +2136,11 @@ pub fn try_attach_gpu_exec_meta_to_payload(
     meta.transform_kind_u8 = desc.transform_kind;
     meta.sign_seed_u64 = eff_sign_seed;
     meta.tensor_post_scale = combine_scales_to_int_post_scale(
-        desc.tensor_scale_s2,
+        desc.tensor_scale_secondary,
         desc.post_scale_f32,
         desc.input_scale_f32,
     );
-    meta.tensor_scale_s2_f32 = desc.tensor_scale_s2;
+    meta.tensor_scale_secondary_f32 = desc.tensor_scale_secondary;
     meta.downstream_alpha_f32 = desc.downstream_alpha_f32;
     meta.mc_call_flags_u32 = mc_call_flags;
     meta.plane_a_entries_mask_u32 = plane_a_mask;
@@ -2235,7 +2236,7 @@ pub fn try_attach_gpu_exec_meta_to_payload(
 
     let mut b_running_off = meta_plane_off + meta_buf.len() + pad8(meta_buf.len());
     for (be, bsl) in tail_b_entries.iter_mut().zip(tail_b_slices.iter()) {
-        if (be.plane_flags & PLANE_FLAG_SWIZZLED_EV_OD) != 0 {
+        if (be.plane_flags & PLANE_FLAG_SWIZZLED_EVEN_ODD) != 0 {
             b_running_off += pad256(b_running_off);
         }
         be.offset_u32 = b_running_off as u32;
@@ -2500,7 +2501,7 @@ mod tests {
             m_rows: m_rows as u32,
             k_cols: k_cols as u32,
             num_experts: 1,
-            tensor_scale_s2: 1.0,
+            tensor_scale_secondary: 1.0,
             post_scale_f32: 1.0,
             input_scale_f32: 1.0,
             downstream_alpha_f32: 1.0,
