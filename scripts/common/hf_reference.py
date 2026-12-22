@@ -333,6 +333,7 @@ def export_hf_reference(
                     inp,
                     attention_mask=torch.ones_like(inp),
                     max_new_tokens=max_new_tokens,
+                    max_length=None,
                     do_sample=False,
                     repetition_penalty=1.0,
                     temperature=None,

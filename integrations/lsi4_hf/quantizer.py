@@ -108,12 +108,6 @@ if TYPE_CHECKING:
 
     from .config import Lsi4Config
 
-# Backward-compatible private aliases retained for external callers importing from `quantizer.py`.
-_accuracy_mode_code = accuracy_mode_code
-_backend_pref_code = backend_pref_code
-_is_olmoe_model = is_olmoe_model
-_is_topk_router_module = is_topk_router_module
-
 # Monotonic 28-bit counter assigning unique sibling-group tags `(group_id << 4) | slot_index`
 # so `{q_proj, k_proj, v_proj}`, `{query, key, value}`, `{gate_proj, up_proj}`, and `{w1, w3}`
 # share one online activation pack per block.
@@ -1141,11 +1135,7 @@ __all__ = [
     "Lsi4Deserialize",
     "Lsi4HfQuantizer",
     "Lsi4StackedMoeDeserialize",
-    "_accuracy_mode_code",
-    "_backend_pref_code",
     "_build_passthrough_desc_bytes",
-    "_is_olmoe_model",
-    "_is_topk_router_module",
     "_scan_safetensors_lsi4_headers",
     "_unwrap_ops_dict",
 ]

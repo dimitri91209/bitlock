@@ -80,7 +80,7 @@ layout(push_constant) uniform PushConsts {
     uint M;
     uint K;
     uint tok_offset;
-    uint _pad0;
+    uint is_f32_out;
 } push_consts;
 
 // Active subgroups covering 64 lanes (<= 8 at SG = 8, <= 2 at SG = 32, 1 at SG >= 64).
@@ -261,10 +261,12 @@ void main() {
     barrier();
 
     if (row_valid && lid == 0u) {
-        uint bf16_out = 0u;
+        uint out_word = 0u;
         if (push_consts.K > 0u) {
             if (s_nf_total != 0u) {
-                bf16_out = bf16_two_plane_sticky_i64_to_bf16_with_nonfin(sticky_acc_i64_zero(), s_nf_total);
+                out_word = (push_consts.is_f32_out != 0u)
+                    ? bf16_two_plane_sticky_i64_to_f32_with_nonfin(sticky_acc_i64_zero(), s_nf_total)
+                    : bf16_two_plane_sticky_i64_to_bf16_with_nonfin(sticky_acc_i64_zero(), s_nf_total);
             } else {
                 Bf16TwoPlaneColdSlidingState cst = bf16_two_plane_cold_sliding_state_init();
                 [[dont_unroll]]
@@ -272,10 +274,16 @@ void main() {
                     cst = bf16_two_plane_cold_sliding_step(cst, s_stripe_acc[s], s);
                 }
                 StickyAccI64 c_res = bf16_two_plane_finalize_cold_sliding(s_neg_count, cst);
-                bf16_out = bf16_two_plane_sticky_i64_to_bf16_with_nonfin(c_res, 0u);
+                out_word = (push_consts.is_f32_out != 0u)
+                    ? bf16_two_plane_sticky_i64_to_f32_with_nonfin(c_res, 0u)
+                    : bf16_two_plane_sticky_i64_to_bf16_with_nonfin(c_res, 0u);
             }
         }
-        BF16_TWO_PLANE_STORE_HALFWORD(out_bf16_buf.data, tok * push_consts.M + row, bf16_out);
+        if (push_consts.is_f32_out != 0u) {
+            out_bf16_buf.data[tok * push_consts.M + row] = out_word;
+        } else {
+            BF16_TWO_PLANE_STORE_HALFWORD(out_bf16_buf.data, tok * push_consts.M + row, out_word);
+        }
     }
 
     barrier();

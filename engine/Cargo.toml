@@ -1,6 +1,6 @@
 [package]
 name = "bitlock"
-version = "0.4.0"
+version = "0.5.0"
 edition = "2021"
 license = "Apache-2.0"
 authors = ["Dimitri Spencer"]
@@ -24,10 +24,13 @@ path = "src/bin/lsi4.rs"
 bytemuck = { version = "1.21", features = ["derive"] }
 libc = "0.2"
 libloading = "0.8"
+minijinja = { version = "3.1", features = ["json", "loop_controls", "serde", "preserve_order"] }
+minijinja-contrib = { version = "3.1", features = ["pycompat"] }
 rayon = "1.10"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 sha2 = "0.10"
+tokenizers = { version = "1.0", default-features = false, features = ["bpe", "unigram", "wordpiece", "wordlevel", "normalizers", "regex", "serialize", "unicode-scripts", "parallelism", "convert"] }
 
 [profile.release]
 opt-level = 3

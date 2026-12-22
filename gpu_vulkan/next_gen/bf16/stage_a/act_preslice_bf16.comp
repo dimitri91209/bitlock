@@ -1,0 +1,543 @@
+// SPDX-License-Identifier: Apache-2.0
+// Production-Spec Stage A `act_preslice_bf16.comp` (Layout A, 112 B PC, SpecId 0..5)
+//   - 100% Pure Integer Core Vulkan 1.3 (0 OpTypeFloat, 0 OpUDiv/OpUMod, 0 Int64)
+//   - Subgroup-agnostic (S in {8,16,32,64,128}, 0 #ifdef, VGPRs <= 48)
+//   - Mandatory k >= K zeroing contract (ZERO_TO_ONE_SPEC.md §5.1):
+//       excludes k >= K from block_max_exp and writes 0 to sliced limbs & x_raw16
+//   - Dual-mode Stage-A (`D-18`):
+//       1. Compact 8-Octave `B0 + B1` split layout (`(pc.flags & PC_FLAG_STAGE_A_KARATSUBA) == 0`, N < 178):
+//          `eff_exp = exp_sh + int(sign == 0 && mant8 == 255)` guarantees `z_x in [-32640, +32512]`,
+//          splitting losslessly into `b_hi = (z_x + 128) >> 8` and `b_lo = z_x - (b_hi << 8)` (`SINT8 x SINT8`),
+//          writing `36 u32 = 144 B` contiguous `B0` hot slab at `0`, rare `B1` (`32 u32`) at `pc.act_b1_or_rem_u32`,
+//          and `x_raw16 + col_shift` (`48 u32`) at `pc.act_xT_u32`.
+//       2. Karatsuba 3-window 6-octave `A0/A1/A2` layout (`(pc.flags & PC_FLAG_STAGE_A_KARATSUBA) != 0`, N >= 178):
+//          emits `196 u32 = 784 B` centered radix-128 (`a_hi, a_lo, a_sum`) blocks.
+//   - Single-dispatch fused `binding 3` `16`-sub-block ceiling L2 norm (`PC_FLAG_EMIT_ACT_SUBBLOCK_NORMS`):
+//       workgroup `blk == 0` computes `out_norms[tok * 5 + 0..4]` (`0` extra dispatch / barrier!).
+#version 460
+#extension GL_KHR_shader_subgroup_basic      : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_ballot     : require
+#extension GL_KHR_shader_subgroup_shuffle    : require
+#extension GL_EXT_control_flow_attributes    : require
+
+#include "common_abi.glsl"
+#include "centered_radix128.glsl"
+#include "sticky_i64_uvec2.glsl"
+#include "subtractive_radix128_common.glsl"
+
+NEXTGEN_DECLARE_LOCAL_SIZE_1D();
+
+// Layout A (ActivationPreSliceLayout, 4 SSBOs)
+layout(std430, binding = 0) readonly  buffer InputActBuf   { uint data[]; } in_act;
+layout(std430, binding = 1) readonly  buffer ColShiftBuf   { uint data[]; } col_shift_buf;
+layout(std430, binding = 2) writeonly buffer SlicedActBuf  { uint data[]; } out_sliced;
+layout(std430, binding = 3)           buffer ActNormsBuf   { uint data[]; } out_norms;
+
+// Shared staging strictly for subgroup-agnostic reductions (up to 32 subgroups = 256 / 8).
+// Reused on `group_blk_start == 0` when `PC_FLAG_EMIT_ACT_SUBBLOCK_NORMS != 0` for the 16 sub-block
+// ceiling L2 norms (`0` extra LDS; byte/raw16 packing uses barrier-free `subgroupShuffleXor`).
+shared int  smem_sg_max[32];
+shared uint smem_sg_or[96];
+
+const int NEG_INF_EXP = -1000000;
+
+// Pack four consecutive lanes' low 8 bits into one u32 word on lanes `(tid & 3u) == 0u`.
+// Valid for every Vulkan subgroup size S in {8, 16, 32, 64, 128} because 4 divides S.
+uint pack_four_lanes_u8(uint lane_byte) {
+    uint byte0 = lane_byte;
+    uint byte1 = subgroupShuffleXor(lane_byte, 1u);
+    uint byte2 = subgroupShuffleXor(lane_byte, 2u);
+    uint byte3 = subgroupShuffleXor(lane_byte, 3u);
+    return byte0 | (byte1 << 8u) | (byte2 << 16u) | (byte3 << 24u);
+}
+
+// Exact integer ceiling square root of 64-bit unsigned integer `input_u64` (uvec2) via binary restoring root.
+uint isqrt_ceil_u64(uvec2 input_u64) {
+    if ((input_u64.x | input_u64.y) == 0u) return 0u;
+    int msb_bit = u64_msb(input_u64);
+    uint trial_bit = 1u << uint(msb_bit >> 1);
+    uint root_val = 0u;
+    [[dont_unroll]] while (trial_bit != 0u) {
+        uint candidate_root = root_val | trial_bit;
+        uint sq_hi, sq_lo;
+        umulExtended(candidate_root, candidate_root, sq_hi, sq_lo);
+        if (u64_ge(input_u64, uvec2(sq_lo, sq_hi))) {
+            root_val = candidate_root;
+        }
+        trial_bit >>= 1u;
+    }
+    uint sq_hi, sq_lo;
+    umulExtended(root_val, root_val, sq_hi, sq_lo);
+    if (!u64_ge(uvec2(sq_lo, sq_hi), input_u64)) {
+        root_val += 1u;
+    }
+    return root_val;
+}
+
+void main() {
+    uint group_k_blocks  = pc_stage_a_group_k_blocks();
+    uint group_idx       = gl_WorkGroupID.x;
+    uint tok             = gl_WorkGroupID.y;
+    uint group_blk_start = group_idx * group_k_blocks;
+    if (group_blk_start >= pc.num_blk64 || tok >= pc.N) return;
+    uint group_blk_end   = min(group_blk_start + group_k_blocks, pc.num_blk64);
+
+    uint tid    = gl_LocalInvocationID.x;
+    uint sg_id  = gl_SubgroupID;
+    uint num_sg = gl_NumSubgroups;
+    bool has_col_shift               = (pc.flags & PC_FLAG_HAS_COL_SHIFT) != 0u;
+    bool is_karatsuba                = (pc.flags & PC_FLAG_STAGE_A_KARATSUBA) != 0u;
+    bool is_subtractive_seven_octave = (pc_format_id() == FMT_BF16_SUBTRACTIVE_SEVEN_OCTAVE);
+
+    uint in_tok_base                 = (pc.token_offset + tok) * pc.out_row_stride_u32;
+
+    // Step 1: Reduce shared group_max_exp across all group_k_blocks (G in {1, 4, 8, 16, 64})
+    // with mandatory k >= K zeroing (ZERO_TO_ONE_SPEC.md §5.1).
+    int  local_max_exp = NEG_INF_EXP;
+    uint local_raw16   = 0u;
+    int  local_exp_sh  = NEG_INF_EXP;
+    uint local_sign    = 0u;
+    uint local_mant    = 0u;
+    bool local_is_finite_norm = false;
+    bool local_is_cold = false;
+
+    [[dont_unroll]] for (uint scan_blk = group_blk_start; scan_blk < group_blk_end; ++scan_blk) {
+        if (tid < 64u) {
+            uint scan_raw16 = 0u;
+            int  scan_exp_sh = NEG_INF_EXP;
+            uint scan_sign = 0u;
+            uint scan_mant = 0u;
+            bool scan_is_finite_norm = false;
+            bool scan_is_cold = false;
+            uint col_idx = (scan_blk << 6u) + tid;
+            if (col_idx < pc.K) {
+                uint packed_act_word = in_act.data[in_tok_base + (col_idx >> 1u)];
+                scan_raw16           = (packed_act_word >> ((col_idx & 1u) << 4u)) & 0xFFFFu;
+                uint raw_exp_field   = (scan_raw16 >> 7u) & 0xFFu;
+                uint raw_mant_field  = scan_raw16 & 0x7Fu;
+                scan_sign            = (scan_raw16 >> 15u) & 1u;
+
+                if (raw_exp_field == 0xFFu) {
+                    scan_is_cold = true;
+                } else if (raw_exp_field == 0u && raw_mant_field == 0u) {
+                    // Exact +/-0.0
+                } else if (raw_exp_field == 0u && !is_subtractive_seven_octave) {
+                    scan_is_cold = true;
+                } else {
+                    int normalized_exp;
+                    uint normalized_mant;
+                    if (is_subtractive_seven_octave) {
+                        normalize_finite_nonzero_bf16(scan_raw16, normalized_exp, normalized_mant);
+                    } else {
+                        normalized_exp  = int(raw_exp_field);
+                        normalized_mant = 0x80u | raw_mant_field;
+                    }
+                    int col_shift_val   = has_col_shift ? unpack_i8_from_u32(col_shift_buf.data[col_idx >> 2u], col_idx & 3u) : 0;
+                    scan_exp_sh         = normalized_exp + col_shift_val;
+                    scan_mant           = normalized_mant;
+                    scan_is_finite_norm = true;
+                    int plus255_guard   = (!is_karatsuba && scan_sign == 0u && scan_mant == 0xFFu) ? 1 : 0;
+                    local_max_exp       = max(local_max_exp, scan_exp_sh + plus255_guard);
+                }
+            }
+            if (group_k_blocks == 1u) {
+                local_raw16          = scan_raw16;
+                local_exp_sh         = scan_exp_sh;
+                local_sign           = scan_sign;
+                local_mant           = scan_mant;
+                local_is_finite_norm = scan_is_finite_norm;
+                local_is_cold        = scan_is_cold;
+            }
+        }
+    }
+
+    int sg_max = subgroupMax(local_max_exp);
+    if (subgroupElect()) {
+        smem_sg_max[sg_id] = sg_max;
+    }
+    barrier();
+
+    int block_max_exp = NEG_INF_EXP;
+    [[dont_unroll]] for (uint subgroup_idx = 0u; subgroup_idx < num_sg; ++subgroup_idx) {
+        block_max_exp = max(block_max_exp, smem_sg_max[subgroup_idx]);
+    }
+
+    bool is_all_zero_norm = (block_max_exp == NEG_INF_EXP);
+    if (is_all_zero_norm) {
+        block_max_exp = 0;
+    }
+
+    // Step 2: Slice each 64-column block in [group_blk_start .. group_blk_end) against shared block_max_exp.
+    [[dont_unroll]] for (uint blk = group_blk_start; blk < group_blk_end; ++blk) {
+        if (group_k_blocks > 1u && tid < 64u) {
+            local_raw16          = 0u;
+            local_exp_sh         = NEG_INF_EXP;
+            local_sign           = 0u;
+            local_mant           = 0u;
+            local_is_finite_norm = false;
+            local_is_cold        = false;
+            uint col_idx = (blk << 6u) + tid;
+            if (col_idx < pc.K) {
+                uint packed_act_word = in_act.data[in_tok_base + (col_idx >> 1u)];
+                local_raw16          = (packed_act_word >> ((col_idx & 1u) << 4u)) & 0xFFFFu;
+                uint raw_exp_field   = (local_raw16 >> 7u) & 0xFFu;
+                uint raw_mant_field  = local_raw16 & 0x7Fu;
+                local_sign           = (local_raw16 >> 15u) & 1u;
+
+                if (raw_exp_field == 0xFFu) {
+                    local_is_cold = true;
+                } else if (raw_exp_field == 0u && raw_mant_field == 0u) {
+                    // Exact +/-0.0
+                } else if (raw_exp_field == 0u && !is_subtractive_seven_octave) {
+                    local_is_cold = true;
+                } else {
+                    int normalized_exp;
+                    uint normalized_mant;
+                    if (is_subtractive_seven_octave) {
+                        normalize_finite_nonzero_bf16(local_raw16, normalized_exp, normalized_mant);
+                    } else {
+                        normalized_exp  = int(raw_exp_field);
+                        normalized_mant = 0x80u | raw_mant_field;
+                    }
+                    int col_shift_val    = has_col_shift ? unpack_i8_from_u32(col_shift_buf.data[col_idx >> 2u], col_idx & 3u) : 0;
+                    local_exp_sh         = normalized_exp + col_shift_val;
+                    local_mant           = normalized_mant;
+                    local_is_finite_norm = true;
+                }
+            }
+        }
+        uint paired_raw16 = local_raw16 | (subgroupShuffleXor(local_raw16, 1u) << 16u);
+
+        uint win_flags = 0u;
+        uint cold_lo   = 0u;
+        uint cold_hi   = 0u;
+        int  exp_delta = 100;
+        if (tid < 64u && local_is_finite_norm) {
+            exp_delta = block_max_exp - local_exp_sh;
+            if (is_karatsuba) {
+                if (exp_delta >= 18) {
+                    local_is_cold = true;
+                } else if (exp_delta >= 12) {
+                    win_flags |= ACT_FLAG_HAS_A2;
+                } else if (exp_delta >= 6) {
+                    win_flags |= ACT_FLAG_HAS_A1;
+                }
+            } else {
+                if (exp_delta >= 16 || (exp_delta == 8 && local_sign == 0u && local_mant == 0xFFu)) {
+                    local_is_cold = true;
+                } else if (exp_delta >= 8) {
+                    win_flags |= ACT_FLAG_HAS_B1;
+                }
+            }
+        }
+        if (tid < 64u && local_is_cold) {
+            win_flags |= ACT_FLAG_HAS_COLD;
+            if (tid < 32u) {
+                cold_lo = 1u << tid;
+            } else {
+                cold_hi = 1u << (tid - 32u);
+            }
+        }
+
+        uint subgroup_win_flags = subgroupOr(win_flags);
+        uint subgroup_cold_lo   = subgroupOr(cold_lo);
+        uint subgroup_cold_hi   = subgroupOr(cold_hi);
+        if (subgroupElect()) {
+            smem_sg_or[sg_id * 3u + 0u] = subgroup_win_flags;
+            smem_sg_or[sg_id * 3u + 1u] = subgroup_cold_lo;
+            smem_sg_or[sg_id * 3u + 2u] = subgroup_cold_hi;
+        }
+        barrier();
+        uint block_win_flags = 0u;
+        uint total_cold_lo   = 0u;
+        uint total_cold_hi   = 0u;
+        [[dont_unroll]] for (uint sg_iter = 0u; sg_iter < num_sg; ++sg_iter) {
+            block_win_flags |= smem_sg_or[sg_iter * 3u + 0u];
+            total_cold_lo   |= smem_sg_or[sg_iter * 3u + 1u];
+            total_cold_hi   |= smem_sg_or[sg_iter * 3u + 2u];
+        }
+
+        if (is_all_zero_norm && (block_win_flags & ACT_FLAG_HAS_COLD) == 0u) {
+            block_win_flags |= ACT_FLAG_IS_ALL_ZERO;
+        }
+
+        uint blk_idx = tok * pc.num_blk64 + blk;
+
+        if (!is_karatsuba) {
+            // Compact 8-octave B0 + B1 split layout (36 u32 hot B0 slab + rare B1 + x_raw16/col_shift)
+            uint b0_base = blk_idx * B0_BLK_STRIDE_U32;
+            uint xt_base = pc.act_xT_u32 + blk_idx * XT_BLK_STRIDE_U32;
+
+            if (tid == 0u) {
+                out_sliced.data[b0_base + B0_OFF_HDR_U32 + 0u] = uint(block_max_exp);
+                out_sliced.data[b0_base + B0_OFF_HDR_U32 + 1u] = block_win_flags;
+                out_sliced.data[b0_base + B0_OFF_HDR_U32 + 2u] = total_cold_lo;
+                out_sliced.data[b0_base + B0_OFF_HDR_U32 + 3u] = total_cold_hi;
+            }
+            if (tid < 64u && (tid & 1u) == 0u) {
+                out_sliced.data[xt_base + XT_OFF_RAW16_U32 + (tid >> 1u)] = paired_raw16;
+            }
+            if (pc.N > 1u && tid < 64u) {
+                // Coalesced transposed x_T ([tok_tile, K_padded, tile_tok_span] u32, low 16 bits = BF16)
+                // placed right after x_raw16+col_shift (116 + 64 = 180 u32 <= 196 u32 allocated per blk64).
+                uint col_idx              = (blk << 6u) + tid;
+                uint transposed_base_word = pc.act_xT_u32 + pc.N * pc.num_blk64 * XT_BLK_STRIDE_U32;
+                uint tok_tile_base        = tok & ~15u;
+                uint tok_in_tile          = tok & 15u;
+                uint tile_tok_span        = min(16u, pc.N - tok_tile_base);
+                uint tile_base_word       = transposed_base_word + tok_tile_base * (pc.num_blk64 << 6u);
+                out_sliced.data[tile_base_word + col_idx * tile_tok_span + tok_in_tile] = local_raw16;
+            }
+            if (has_col_shift && tid < 16u) {
+                uint col_shift_word = (((blk << 6u) + (tid << 2u)) < pc.K) ? col_shift_buf.data[(blk << 4u) + tid] : 0u;
+                out_sliced.data[xt_base + XT_OFF_COL_SHIFT_U32 + tid] = col_shift_word;
+            }
+
+            uint num_b_windows = ((block_win_flags & ACT_FLAG_HAS_B1) != 0u) ? 2u : 1u;
+            [[dont_unroll]] for (uint win_idx = 0u; win_idx < num_b_windows; ++win_idx) {
+                int win_delta_lo = int(win_idx << 3u);
+                int win_delta_hi = win_delta_lo + 7;
+                int b_hi = 0, b_lo = 0;
+                if (tid < 64u && local_is_finite_norm && !local_is_cold && exp_delta >= win_delta_lo && exp_delta <= win_delta_hi) {
+                    uint upshift    = uint(win_delta_hi - exp_delta);
+                    int  mag_val    = int(local_mant << upshift);
+                    int  sign_mask  = -int(local_sign);
+                    int  signed_val = (mag_val ^ sign_mask) - sign_mask;
+                    b_hi = (signed_val + 128) >> 8;
+                    b_lo = signed_val - (b_hi << 8);
+                }
+                uint packed_high = pack_four_lanes_u8(uint(b_hi) & 0xFFu);
+                uint packed_low  = pack_four_lanes_u8(uint(b_lo) & 0xFFu);
+
+                if (tid < 64u && (tid & 3u) == 0u) {
+                    uint quad_idx = tid >> 2u;
+                    if (win_idx == 0u) {
+                        out_sliced.data[b0_base + B0_OFF_HI_U32 + quad_idx] = packed_high;
+                        out_sliced.data[b0_base + B0_OFF_LO_U32 + quad_idx] = packed_low;
+                    } else {
+                        uint b1_base = pc.act_b1_or_rem_u32 + blk_idx * B1_BLK_STRIDE_U32;
+                        out_sliced.data[b1_base + B1_OFF_HI_U32 + quad_idx] = packed_high;
+                        out_sliced.data[b1_base + B1_OFF_LO_U32 + quad_idx] = packed_low;
+                    }
+                }
+            }
+        } else {
+            // Karatsuba 3-window 6-octave A0/A1/A2 layout (196 u32 = 784 B per block for BitNest-1R & Karatsuba)
+            // plus optional Spec 04 §4.1/§5.1 pre-packed 16x16 B-tile (768 u32/blk at pc.act_b1_or_rem_u32).
+            bool is_bitnest_1r      = (pc.flags & PC_FLAG_BITNEST_1R) != 0u;
+            uint act_layout_mode    = pc_act_layout_mode();
+            bool emit_colpack_btile = is_bitnest_1r
+                                   && (act_layout_mode >= PC_ACT_LAYOUT_MODE_DUAL_COLPACK)
+                                   && (pc.act_b1_or_rem_u32 >= pc.act_xT_u32);
+            uint colpack_col_stride = (act_layout_mode == PC_ACT_LAYOUT_MODE_TRIPLE_COLPACK) ? 4u : 8u;
+            uint btile_blk_base     = pc.act_b1_or_rem_u32 + blk * ACT_COLPACK_BTILE_STRIDE_U32;
+            uint out_base           = blk_idx * ACT_BLK_STRIDE_U32;
+            if (tid == 0u) {
+                out_sliced.data[out_base + ACT_OFF_HDR_U32 + 0u] = uint(block_max_exp);
+                out_sliced.data[out_base + ACT_OFF_HDR_U32 + 1u] = block_win_flags;
+                out_sliced.data[out_base + ACT_OFF_HDR_U32 + 2u] = total_cold_lo;
+                out_sliced.data[out_base + ACT_OFF_HDR_U32 + 3u] = total_cold_hi;
+            }
+            if ((!is_bitnest_1r || pc.N == 1u || (block_win_flags & ACT_FLAG_HAS_COLD) != 0u) && tid < 64u && (tid & 1u) == 0u) {
+                out_sliced.data[out_base + ACT_OFF_RAW16_U32 + (tid >> 1u)] = paired_raw16;
+            }
+            if (is_bitnest_1r && pc.N > 1u && (tok & 1u) == 0u && tid < 64u) {
+                // Race-free packed 2xBF16/u32 transposed x_T ([tok_tile, K_padded, ceil(tile_tok_span/2)] u32)
+                // written strictly by even-token workgroups (-50% x_T gather bandwidth at N = 4/8/16!).
+                uint col_idx        = (blk << 6u) + tid;
+                uint next_raw16     = 0u;
+                if ((tok + 1u) < pc.N && col_idx < pc.K) {
+                    uint next_tok_base = (pc.token_offset + tok + 1u) * pc.out_row_stride_u32;
+                    uint next_act_word = in_act.data[next_tok_base + (col_idx >> 1u)];
+                    next_raw16         = (next_act_word >> ((col_idx & 1u) << 4u)) & 0xFFFFu;
+                }
+                uint token_tile_base = tok & ~15u;
+                uint pair_in_tile    = (tok & 15u) >> 1u;
+                uint tile_pair_span  = (min(16u, pc.N - token_tile_base) + 1u) >> 1u;
+                uint tile_base_word  = pc.act_xT_u32 + (token_tile_base >> 1u) * (pc.num_blk64 << 6u);
+                out_sliced.data[tile_base_word + col_idx * tile_pair_span + pair_in_tile] = local_raw16 | (next_raw16 << 16u);
+            }
+            if (has_col_shift && (!is_bitnest_1r || tok == 0u) && tid < 16u) {
+                uint col_shift_word = (((blk << 6u) + (tid << 2u)) < pc.K) ? col_shift_buf.data[(blk << 4u) + tid] : 0u;
+                out_sliced.data[out_base + ACT_OFF_COL_SHIFT_U32 + tid] = col_shift_word;
+            }
+
+            [[dont_unroll]] for (uint win_idx = 0u; win_idx < 3u; ++win_idx) {
+                bool active_win = (win_idx == 0u)
+                               || ((win_idx == 1u) && ((block_win_flags & ACT_FLAG_HAS_A1) != 0u))
+                               || ((win_idx == 2u) && ((block_win_flags & ACT_FLAG_HAS_A2) != 0u));
+                bool zero_fill_colpack = is_bitnest_1r && (win_idx >= 1u);
+                bool win_in_btile = emit_colpack_btile && (
+                    (act_layout_mode == PC_ACT_LAYOUT_MODE_DUAL_COLPACK && win_idx < 2u)
+                 || (act_layout_mode == PC_ACT_LAYOUT_MODE_TRIPLE_COLPACK)
+                );
+                uint btile_col = win_idx * colpack_col_stride + tok;
+                if (!active_win) {
+                    if (zero_fill_colpack && !win_in_btile && tid < 16u) {
+                        uint window_base = out_base + ACT_OFF_A0_HI_U32 + win_idx * 48u;
+                        out_sliced.data[window_base + 0u  + tid] = 0u;
+                        out_sliced.data[window_base + 16u + tid] = 0u;
+                        out_sliced.data[window_base + 32u + tid] = 0u;
+                    }
+                    if (win_in_btile && btile_col < 16u && tid < 16u) {
+                        uint col_off = (btile_col << 4u) + tid;
+                        out_sliced.data[btile_blk_base + 0u   + col_off] = 0u;
+                        out_sliced.data[btile_blk_base + 256u + col_off] = 0u;
+                        out_sliced.data[btile_blk_base + 512u + col_off] = 0u;
+                    }
+                    continue;
+                }
+
+                int win_delta_lo = int(win_idx * 6u);
+                int win_delta_hi = win_delta_lo + 5;
+                int limb_high = 0, limb_low = 0, limb_sum = 0;
+                if (tid < 64u && local_is_finite_norm && !local_is_cold && exp_delta >= win_delta_lo && exp_delta <= win_delta_hi) {
+                    uint upshift    = uint(win_delta_hi - exp_delta);
+                    int  mag_val    = int(local_mant << upshift);
+                    int  sign_mask  = -int(local_sign);
+                    int  signed_val = (mag_val ^ sign_mask) - sign_mask;
+                    centered_radix128_split(signed_val, limb_high, limb_low, limb_sum);
+                }
+                uint packed_high = pack_four_lanes_u8(uint(limb_high) & 0xFFu);
+                uint packed_low  = pack_four_lanes_u8(uint(limb_low) & 0xFFu);
+                uint packed_sum  = pack_four_lanes_u8(uint(limb_sum) & 0xFFu);
+
+                if (tid < 64u && (tid & 3u) == 0u) {
+                    uint quad_idx = tid >> 2u;
+                    if (!win_in_btile) {
+                        uint window_base = out_base + ACT_OFF_A0_HI_U32 + win_idx * 48u;
+                        out_sliced.data[window_base + 0u  + quad_idx] = packed_high;
+                        out_sliced.data[window_base + 16u + quad_idx] = packed_low;
+                        out_sliced.data[window_base + 32u + quad_idx] = packed_sum;
+                    }
+                    if (win_in_btile && btile_col < 16u) {
+                        uint col_off = (btile_col << 4u) + quad_idx;
+                        out_sliced.data[btile_blk_base + 0u   + col_off] = packed_high;
+                        out_sliced.data[btile_blk_base + 256u + col_off] = packed_low;
+                        out_sliced.data[btile_blk_base + 512u + col_off] = packed_sum;
+                    }
+                }
+            }
+
+            // Token 0 zero-pads any unused columns in the pre-packed 16x16 B-tile (0 races across tokens!).
+            if (emit_colpack_btile && tok == 0u && tid < 16u) {
+                uint num_packed_wins = (act_layout_mode == PC_ACT_LAYOUT_MODE_TRIPLE_COLPACK) ? 3u : 2u;
+                [[dont_unroll]] for (uint pad_win = 0u; pad_win < num_packed_wins; ++pad_win) {
+                    [[dont_unroll]] for (uint pad_tok = pc.N; pad_tok < colpack_col_stride; ++pad_tok) {
+                        uint pad_col_off = ((pad_win * colpack_col_stride + pad_tok) << 4u) + tid;
+                        out_sliced.data[btile_blk_base + 0u   + pad_col_off] = 0u;
+                        out_sliced.data[btile_blk_base + 256u + pad_col_off] = 0u;
+                        out_sliced.data[btile_blk_base + 512u + pad_col_off] = 0u;
+                    }
+                }
+                if (act_layout_mode == PC_ACT_LAYOUT_MODE_TRIPLE_COLPACK) {
+                    [[dont_unroll]] for (uint tail_col = 12u; tail_col < 16u; ++tail_col) {
+                        uint tail_col_off = (tail_col << 4u) + tid;
+                        out_sliced.data[btile_blk_base + 0u   + tail_col_off] = 0u;
+                        out_sliced.data[btile_blk_base + 256u + tail_col_off] = 0u;
+                        out_sliced.data[btile_blk_base + 512u + tail_col_off] = 0u;
+                    }
+                }
+            }
+        }
+        if (blk + 1u < group_blk_end) {
+            barrier();
+        }
+    }
+
+    // Optional single-dispatch fused 16-sub-block ceiling L2 norm into binding 3 (`group_blk_start == 0` only!)
+    if (((pc.flags & PC_FLAG_EMIT_ACT_SUBBLOCK_NORMS) != 0u) && (group_blk_start == 0u)) {
+        barrier();
+        if (tid < 16u) {
+            uint k_start = (tid * pc.K) >> 4u;
+            uint k_end   = ((tid + 1u) * pc.K) >> 4u;
+
+            StickyAccI64 sum_sq = sticky_i64_zero();
+            [[dont_unroll]] for (uint col_iter = k_start; col_iter < k_end; ++col_iter) {
+                uint act_pair_word = in_act.data[in_tok_base + (col_iter >> 1u)];
+                uint x_u16 = (act_pair_word >> ((col_iter & 1u) << 4u)) & 0xFFFFu;
+                sum_sq = sticky_merge_i64(sum_sq, sticky_i64_from_bf16_product(x_u16, x_u16));
+            }
+
+            if ((sum_sq.flags & (STICKY64_FLAG_NAN | STICKY64_FLAG_POS_INF | STICKY64_FLAG_NEG_INF)) != 0u) {
+                smem_sg_or[tid]       = 0u;
+                smem_sg_max[tid]      = 0;
+                smem_sg_or[16u + tid] = 1u;
+            } else if ((sum_sq.flags & STICKY64_FLAG_NONZERO) == 0u) {
+                smem_sg_or[tid]       = 0u;
+                smem_sg_max[tid]      = NEG_INF_EXP;
+                smem_sg_or[16u + tid] = 0u;
+            } else {
+                uvec2 mag = sum_sq.mag;
+                int exp2_val = sum_sq.exp2;
+                if ((exp2_val & 1) != 0) {
+                    mag = u64_shl(mag, 1u);
+                    exp2_val -= 1;
+                }
+                uvec2 mag_ceil = u64_add(mag, uvec2(1u, 0u));
+                smem_sg_or[tid]       = isqrt_ceil_u64(mag_ceil);
+                smem_sg_max[tid]      = exp2_val >> 1;
+                smem_sg_or[16u + tid] = 0u;
+            }
+        }
+        barrier();
+
+        if (tid == 0u) {
+            uint any_nonfin = 0u;
+            int max_top_bit = NEG_INF_EXP;
+            [[dont_unroll]] for (uint subblock_idx = 0u; subblock_idx < 16u; ++subblock_idx) {
+                any_nonfin |= smem_sg_or[16u + subblock_idx];
+                if (smem_sg_or[subblock_idx] != 0u) {
+                    int top_bit = smem_sg_max[subblock_idx] + findMSB(smem_sg_or[subblock_idx]);
+                    max_top_bit = max(max_top_bit, top_bit);
+                }
+            }
+
+            uint norm_base = tok * 5u;
+            if (any_nonfin != 0u) {
+                out_norms.data[norm_base + 0u] = 0xFFFFFFFFu;
+                out_norms.data[norm_base + 1u] = 0xFFFFFFFFu;
+                out_norms.data[norm_base + 2u] = 0xFFFFFFFFu;
+                out_norms.data[norm_base + 3u] = 0xFFFFFFFFu;
+                out_norms.data[norm_base + 4u] = 0x00007FFFu;
+            } else if (max_top_bit == NEG_INF_EXP) {
+                out_norms.data[norm_base + 0u] = 0u;
+                out_norms.data[norm_base + 1u] = 0u;
+                out_norms.data[norm_base + 2u] = 0u;
+                out_norms.data[norm_base + 3u] = 0u;
+                out_norms.data[norm_base + 4u] = 0u;
+            } else {
+                int shift_x = max_top_bit - 7;
+                uint packed_q8_w0 = 0u, packed_q8_w1 = 0u, packed_q8_w2 = 0u, packed_q8_w3 = 0u;
+                [[dont_unroll]] for (uint sub_idx = 0u; sub_idx < 16u; ++sub_idx) {
+                    uint sub_mag = smem_sg_or[sub_idx];
+                    uint q8_val  = 0u;
+                    if (sub_mag != 0u) {
+                        int rel_shift = shift_x - smem_sg_max[sub_idx];
+                        if (rel_shift <= 0) {
+                            q8_val = min(255u, sub_mag << uint(-rel_shift));
+                        } else if (rel_shift >= 32) {
+                            q8_val = 1u;
+                        } else {
+                            uint shift_bits = uint(rel_shift);
+                            uint lo_mask    = (1u << shift_bits) - 1u;
+                            q8_val = min(255u, (sub_mag >> shift_bits) + uint((sub_mag & lo_mask) != 0u));
+                        }
+                    }
+                    uint byte_shift = (sub_idx & 3u) << 3u;
+                    uint q_shifted  = q8_val << byte_shift;
+                    if ((sub_idx >> 2u) == 0u) packed_q8_w0 |= q_shifted;
+                    else if ((sub_idx >> 2u) == 1u) packed_q8_w1 |= q_shifted;
+                    else if ((sub_idx >> 2u) == 2u) packed_q8_w2 |= q_shifted;
+                    else packed_q8_w3 |= q_shifted;
+                }
+                out_norms.data[norm_base + 0u] = packed_q8_w0;
+                out_norms.data[norm_base + 1u] = packed_q8_w1;
+                out_norms.data[norm_base + 2u] = packed_q8_w2;
+                out_norms.data[norm_base + 3u] = packed_q8_w3;
+                out_norms.data[norm_base + 4u] = uint(shift_x) & 0xFFFFu;
+            }
+        }
+    }
+}

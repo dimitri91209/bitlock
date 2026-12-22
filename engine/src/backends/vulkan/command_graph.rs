@@ -136,20 +136,6 @@ impl VulkanTimelineSemaphore {
         self.host_waits.fetch_add(1, Ordering::Relaxed);
         self.wait_internal(target_value, timeout_ns)
     }
-
-    /// Signal the timeline semaphore directly from the host to `value`.
-    pub fn signal_host(&self, value: u64) -> Result<(), String> {
-        let sig_info = VkSemaphoreSignalInfo {
-            s_type: VK_STRUCTURE_TYPE_SEMAPHORE_SIGNAL_INFO,
-            p_next: ptr::null(),
-            semaphore: self.semaphore,
-            value,
-        };
-        vk_check(
-            unsafe { (self.device.signal_semaphore)(self.device.device, &sig_info) },
-            "vkSignalSemaphore",
-        )
-    }
 }
 
 impl Drop for VulkanTimelineSemaphore {
@@ -376,9 +362,9 @@ impl Drop for VulkanTimestampQueryPool {
 /// static-shape decode graphs execute `R >= 1` replays with zero CPU command re-recording and
 /// zero `vkCmdFillBuffer` counter clears (relying on Lean-proved self-resetting atomic counters).
 pub struct VulkanCommandGraph {
-    device: Arc<VkDeviceTable>,
+    pub(super) device: Arc<VkDeviceTable>,
     command_pool: VkCommandPool,
-    command_buffer: VkCommandBuffer,
+    pub(super) command_buffer: VkCommandBuffer,
     fallback_desc_ring: Option<VulkanDescriptorRing>,
     recorded_dispatches: u32,
     recorded_fill_buffers: u32,
@@ -689,46 +675,7 @@ impl VulkanCommandGraph {
         );
     }
 
-    /// Record a per-buffer `VkBufferMemoryBarrier2` transition.
-    #[allow(clippy::too_many_arguments)]
-    pub fn cmd_buffer_barrier2(
-        &mut self,
-        buffer: VkBuffer,
-        offset: u64,
-        size: u64,
-        src_stage: VkFlags64,
-        src_access: VkFlags64,
-        dst_stage: VkFlags64,
-        dst_access: VkFlags64,
-    ) {
-        let barrier = VkBufferMemoryBarrier2 {
-            s_type: VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2,
-            p_next: ptr::null(),
-            src_stage_mask: src_stage,
-            src_access_mask: src_access,
-            dst_stage_mask: dst_stage,
-            dst_access_mask: dst_access,
-            src_queue_family_index: VK_QUEUE_FAMILY_IGNORED,
-            dst_queue_family_index: VK_QUEUE_FAMILY_IGNORED,
-            buffer,
-            offset,
-            size,
-        };
-        let dep = VkDependencyInfo {
-            s_type: VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
-            p_next: ptr::null(),
-            dependency_flags: 0,
-            memory_barrier_count: 0,
-            p_memory_barriers: ptr::null(),
-            buffer_memory_barrier_count: 1,
-            p_buffer_memory_barriers: &barrier,
-            image_memory_barrier_count: 0,
-            p_image_memory_barriers: ptr::null(),
-        };
-        unsafe {
-            (self.device.cmd_pipeline_barrier2)(self.command_buffer, &dep);
-        }
-    }
+    // `cmd_buffer_barrier2` moved to `backends::vulkan::interop::sync2_barriers`.
 
     /// Record a `vkCmdResetQueryPool` before writing timestamps inside the command buffer.
     pub fn cmd_reset_timestamps(

@@ -413,7 +413,6 @@ pub const MC_BUCKET_WORD_AUX_OFFSET: usize = 3;
 pub const MC_BUCKET_WORD_SUBFMT_CFG: usize = 4;
 pub const MC_BUCKET_WORD_ELEM_H64_CFG: usize = 5;
 pub const MC_BUCKET_WORD_TILE_COUNT: usize = 6;
-pub const MC_BUCKET_WORD_RESERVED: usize = 7;
 
 /// Bit flags packed into `mc_words[MC_WORD_STATIC_FLAGS]`.
 pub const MC_STATIC_FLAG_HAS_COMPANION: u32 = 1 << 0;
@@ -423,7 +422,6 @@ pub const MC_STATIC_FLAG_RAW_MODE: u32 = 1 << 3;
 pub const MC_STATIC_FLAG_GPTQ_K_MAJOR: u32 = 1 << 4;
 pub const MC_STATIC_FLAG_COMP_K16: u32 = 1 << 5;
 pub const MC_STATIC_FLAG_G_IDX_PER_G16: u32 = 1 << 6;
-pub const MC_STATIC_FLAG_NONTEMPORAL_WEIGHTS: u32 = 1 << 7;
 
 /// Canonical 16-KB static Infinity-Cache -> LDS Master LUT offsets matching `include/lsi4_gpu_abi.h`.
 pub const LSI4_LUT_OFF_BF16_DELTA_EXP4_U32: usize = 0;
@@ -463,7 +461,6 @@ pub const MC_CALL_FAM_MASK: u32 = 0xFF00;
 pub const MC_CALL_SPLITK_SHIFT: u32 = 16;
 /// Read `Plane-A` only (`0` `aux_region` loads) on separated-mantissa `BF16` (`subfmt 26`/`27`) for fast self-speculative draft steps.
 pub const LSI4_MC_CALL_PLANE_A_DRAFT: u32 = 1 << 30;
-pub const MC_CALL_PLANE_A_DRAFT: u32 = LSI4_MC_CALL_PLANE_A_DRAFT;
 pub const MC_CALL_FLAG_RAW_MODE: u32 = 1 << 31;
 /// High-bit `sibling_tag` flag (`1 << 31`) opting `OlmoeForCausalLM` linear/router plans into `LSI4_MC_CALL_TORCH_STAGE_RNE`.
 pub const LSI4_SIBLING_TAG_TORCH_STAGE_RNE: u32 = 1 << 31;
@@ -674,14 +671,6 @@ impl TensorRole {
             self,
             Self::NormScaleBias1D | Self::GdnRecurrentState | Self::CompanionScaleOrZero
         )
-    }
-
-    /// Alias for `is_mandatory_exact_keep` used by cascade preconditioning selectors.
-    /// Used by: Codec cascade selectors.
-    /// Calls: `is_mandatory_exact_keep`.
-    #[inline]
-    pub const fn forces_exact_natural(self) -> bool {
-        self.is_mandatory_exact_keep()
     }
 
     /// Return `true` for 2D/3D/Conv projection roles executed on hardware 32-bit integer Matrix Cores (`LinearWeight2D`,

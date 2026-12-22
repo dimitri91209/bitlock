@@ -240,8 +240,6 @@ struct ShardIoSpec {
 struct ShardQuantOutput {
     summary: ShardSummary,
     new_weight_map_entries: Vec<(String, String)>,
-    #[allow(dead_code)]
-    converted_prefixes: Vec<String>,
     passthrough_names: Vec<String>,
     companion_bindings: BTreeMap<String, Value>,
     tensor_descs_json: Vec<Value>,
@@ -643,7 +641,6 @@ fn quantize_shard_to_safetensors(
     let mut deferred_always_native_aligned: Vec<usize> = Vec::new();
     let mut tensor_specs: BTreeMap<String, TensorSpecRecord> = BTreeMap::new();
     let orig_tensor_order: Vec<String> = tensors.iter().map(|t| t.name.clone()).collect();
-    let mut converted_prefixes = Vec::new();
     let mut passthrough_names = Vec::new();
     let mut companion_bindings = BTreeMap::new();
     let mut tensor_descs_json = Vec::new();
@@ -1201,7 +1198,6 @@ fn quantize_shard_to_safetensors(
                     tensor_descs_json.push(desc_to_json_summary(&done.prefix, &desc));
 
                     num_quantized += 1;
-                    converted_prefixes.push(done.prefix.clone());
                     tensor_specs.insert(
                         done.prefix.clone(),
                         TensorSpecRecord {
@@ -1812,7 +1808,6 @@ fn quantize_shard_to_safetensors(
             )?;
         }
         num_quantized += 1;
-        converted_prefixes.push(prefix.clone());
         tensor_specs.insert(
             prefix.clone(),
             TensorSpecRecord {
@@ -2049,7 +2044,6 @@ fn quantize_shard_to_safetensors(
             final_shard_bytes = orig_shard_bytes;
             num_quantized = 0;
             num_passthrough = tensors.len();
-            converted_prefixes.clear();
             tensor_descs_json.clear();
             companion_bindings.clear();
             quant_tiers = QuantTierStats::default();
@@ -2098,7 +2092,6 @@ fn quantize_shard_to_safetensors(
             size_le_native: final_shard_bytes <= orig_shard_bytes,
         },
         new_weight_map_entries,
-        converted_prefixes,
         passthrough_names,
         companion_bindings,
         tensor_descs_json,
@@ -2254,22 +2247,6 @@ fn discover_shards_and_sidecars(
 /// `quantize_safetensors_streaming_v3`, `disabled_dtypes_names`, `compute_dir_model_hashes`, `read_proc_self_rss_kib`.
 pub fn quantize_model_streaming(opts: &QuantizeModelOpts) -> Result<QuantizeModelSummary, String> {
     quantize_model_streaming_with_options(opts, false, None)
-}
-
-/// Out-of-core checkpoint packager with optional offline roofline `Passthrough` (`--roofline-passthrough`).
-///
-/// When `roofline_passthrough && !opts.bitwise_strict`, dense `LinearWeight2D` `FP32` tensors remain
-/// verbatim native `.weight` `Passthrough` (`0` `.lsi4_desc` metadata overhead) while
-/// `EmbedOrTiedLmHead` (`lm_head`) still encodes into 2-Plane `ExactFunnel` so the checkpoint stays
-/// strictly smaller and faster than native `FP32` across both HIP and Vulkan backends.
-///
-/// Used by: `quantize_model_streaming`, `crate::cli::commands_quantize::run_quantize_model`.
-/// Calls: `quantize_model_streaming_with_options`.
-pub fn quantize_model_streaming_with_roofline(
-    opts: &QuantizeModelOpts,
-    roofline_passthrough: bool,
-) -> Result<QuantizeModelSummary, String> {
-    quantize_model_streaming_with_options(opts, roofline_passthrough, None)
 }
 
 /// Out-of-core checkpoint packager with explicit offline roofline `Passthrough` and optional

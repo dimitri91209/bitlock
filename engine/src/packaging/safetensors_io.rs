@@ -30,7 +30,7 @@ use crate::common::binary_io::{
 };
 use crate::codec::orthogonal_transforms::derive_sibling_sign_seed_u64;
 use crate::common::disable_flags::DisabledDtypesMask;
-pub use crate::common::dtypes::{dtype_code_name, safetensors_dtype_to_code};
+pub use crate::common::dtypes::safetensors_dtype_to_code;
 pub(crate) use crate::common::dtypes::{passthrough_elem_width, safetensors_tensor_byte_len};
 use crate::common::dtypes::{
     DtypeCode, FloatFormat, CascadeInputFormat, DTYPE_CODE_BF16, DTYPE_CODE_F16, DTYPE_CODE_F32,

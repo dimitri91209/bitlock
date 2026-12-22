@@ -51,53 +51,6 @@ void unpack_u128_se(uint se, out uint sign_out, out int exp2_out) {
     exp2_out = int(raw31 ^ 0x40000000u) - 0x40000000;
 }
 
-void unpack_u128_se16_slot(uint pk, uint hi_slot, out uint sign_out, out int exp2_out) {
-    uint raw16 = (pk >> (hi_slot * 16u)) & 0xFFFFu;
-    sign_out = raw16 >> 15u;
-    uint raw15 = raw16 & 0x7FFFu;
-    exp2_out = int(raw15 ^ 0x4000u) - 0x4000;
-}
-
-uint write_u128_se16_slot(uint pk, uint hi_slot, uint sign, int exp2) {
-    uint sh = hi_slot * 16u;
-    int cl = min(max(exp2, -16384), 16383);
-    uint slot16 = ((sign & 1u) << 15u) | (uint(cl) & 0x7FFFu);
-    return (pk & ~(0xFFFFu << sh)) | (slot16 << sh);
-}
-
-StickySuperAccI128 horner_i64_rem8_to_u128_vk(
-    Lsi4I64 dot_a,
-    uint rem8,
-    bool b0_any,
-    int sx16_exp,
-    int base_shift
-) {
-    if (!b0_any) {
-        return sticky_superacc_i128_from_i64(dot_a, sx16_exp + base_shift);
-    }
-    if (lsi4_i64_is_zero(dot_a) && rem8 == 0u) {
-        return sticky_superacc_i128_zero();
-    }
-    int e_out = sx16_exp - 8 + base_shift;
-    if (!lsi4_i64_is_neg(dot_a)) {
-        Lsi4U64 m = lsi4_u64_abs_i64(dot_a);
-        return StickySuperAccI128(
-            0u,
-            0u,
-            lsi4_u64_shr(m, 56u),
-            lsi4_u64_or(lsi4_u64_shl(m, 8u), lsi4_u64_from_u32(rem8)),
-            e_out
-        );
-    }
-    Lsi4U64 m = lsi4_u64_abs_i64(dot_a);
-    Lsi4U64 hi;
-    Lsi4U64 lo;
-    lsi4_sub_u128_pair(lsi4_u64_shr(m, 56u), lsi4_u64_shl(m, 8u), lsi4_u64_zero(), lsi4_u64_from_u32(rem8), hi, lo);
-    return lsi4_u64_is_zero(lsi4_u64_or(hi, lo))
-        ? sticky_superacc_i128_zero()
-        : StickySuperAccI128(1u, 0u, hi, lo, e_out);
-}
-
 StickySuperAccI128 scale_u128_by_u32_vk(
     StickySuperAccI128 s,
     uint sig32_u,

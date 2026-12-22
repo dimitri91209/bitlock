@@ -58,7 +58,7 @@ fn parse_cli_bool(raw: &str, flag_label: &str) -> Result<bool, String> {
 /// Calls: `eprintln!`.
 pub fn print_usage() {
     eprintln!(
-        "BitLock 0.3.0 (`bitlock` / `lsi4`) — Universal Lossless & Greedy-Exact Quantizer & Runtime
+        "BitLock 0.5.0 (`bitlock` / `lsi4`) — Universal Lossless & Greedy-Exact Quantizer & Runtime
 Copyright (c) 2026 BitLock Maintainers & Contributors (Apache-2.0)
 
 USAGE:
@@ -76,8 +76,14 @@ USAGE:
   bitlock inspect        [--config bitlock.yaml] --input <in.lsi4|in.safetensors|in_dir|-> [--max-memory <SIZE|auto>] [--report-out <json>]
   bitlock emit-configs   [--config bitlock.yaml] [--model <quant_dir>] [--out-dir runtime_configs] [--model-id <name>]
                       [--host 127.0.0.1] [--port 8096] [--lemonade-port 13306] [--device auto] [--dtype auto]
-                      [--backend auto|hip|vulkan|cpu] [--max-memory <SIZE|auto>] [--vram-max <SIZE|auto>]
+                      [--backend auto|hip|vulkan|cpu] [--native-serve] [--max-memory <SIZE|auto>] [--vram-max <SIZE|auto>]
                       [DTYPE_DISABLE_FLAGS] [--report-out <json>]
+  bitlock --serve        [--model <model_dir>] [--models-dir <dir>]... [--host 127.0.0.1] [--port 8096] [--lan]
+                      [--max-seq-len <N>] [--kv-dtype auto|bf16|fp16|fp32] [--backend auto|vulkan|hip]
+                      [--ckpt-dir <dir>] [--max-slots 8] [--min-tokens 4096] [--restore-threads 5]
+                      [--verify-restore[=true|false] | --no-verify-restore] [--api-key <secret>] [--open] [--report-out <json>]
+                      (Note: --lan binds 0.0.0.0 with no API key required and prints http://<lan-ip>:<port> for phones.)
+  bitlock --update       [--check] [--yes|-y]
   bitlock slice-safetensors --input <in.safetensors> --output <out.safetensors> --max-tensors <K>
   bitlock gpu-verify     [--backend hip|vulkan|both] [--max-memory <SIZE|auto>] [--vram-max <SIZE|auto>] [DTYPE_DISABLE_FLAGS] [--report-out <json>]
   bitlock model-bench    --model <model_dir> [--backend vulkan|hip] [--graph] [--gen-tokens 32] [--iters 8] [--max-seq-len 256] [--prompt-ids 1,2,3,4] [--report-out <json>]
@@ -110,7 +116,6 @@ pub struct CommonFlags {
     explicit_bitwise_strict: bool,
     pub roofline_passthrough: bool,
     pub accuracy_mode: Option<u8>,
-    pub disable_csv: Option<String>,
     pub disable: DisableConfig,
     yaml_disable_mask: u32,
     yaml_enable_mask: u32,
@@ -348,7 +353,6 @@ impl CommonFlags {
             || self.yaml_enable_mask != 0
             || !self.cli_ops.is_empty()
             || self.disable.to_mask() != 0
-            || self.disable_csv.is_some()
     }
 
     /// Resolve the combined `u32` disabled-dtype bitmask from target architecture defaults (`DISABLE_FP4` on
@@ -371,9 +375,6 @@ impl CommonFlags {
         let env_disable = DisabledDtypesMask::from_env()?.0;
         let env_enable = DisabledDtypesMask::from_enable_env()?.0;
         let mut cli_disable = self.disable.to_mask();
-        if let Some(ref csv) = self.disable_csv {
-            cli_disable |= DisabledDtypesMask::from_csv(csv)?.0;
-        }
         let mut cli_enable = 0u32;
         for &(is_enable, bit) in &self.cli_ops {
             if is_enable {

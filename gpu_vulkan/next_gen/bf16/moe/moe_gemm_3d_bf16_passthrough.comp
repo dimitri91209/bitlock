@@ -1,0 +1,269 @@
+// SPDX-License-Identifier: Apache-2.0
+// Fast Pure-Integer Core Vulkan 1.3 Dual-BFP16 Exact 3D MoE Native Baseline `moe_gemm_3d_bf16_passthrough.comp`
+//   - Format 0 Verbatim 3D [E, M, K] BF16, Layout B, 112 B MatrixPushConstants, SpecId 0..5 (0 #ifdef)
+//   - 100% Pure Integer Core Vulkan 1.3 (0 OpTypeFloat, 0 OpUDiv, 0 Int64, 0 OpCapability DotProduct):
+//     128-elem shared-act Dual-BFP16 pure-ALU dot, dynamic WG in {64, 128, 256}
+#version 460
+#extension GL_KHR_shader_subgroup_basic      : require
+#extension GL_KHR_shader_subgroup_shuffle    : require
+#extension GL_EXT_control_flow_attributes    : require
+
+#include "common_abi.glsl"
+#include "bf16_dual_bfp16_exact.glsl"
+
+NEXTGEN_DECLARE_LOCAL_SIZE_1D();
+
+layout(std430, binding = 0) readonly  buffer WeightRawBuf { uint data[]; } w_buf;
+layout(std430, binding = 1) readonly  buffer UnusedBuf1   { uint data[]; } unused_buf1;
+layout(std430, binding = 2) readonly  buffer ActRawBuf    { uint data[]; } act_buf;
+layout(std430, binding = 3) readonly  buffer BiasScaleBuf { uint data[]; } bias_buf;
+layout(std430, binding = 4) writeonly buffer OutBuf       { uint data[]; } out_buf;
+layout(std430, binding = 5) readonly  buffer AuxIdxBuf    { uint data[]; } aux_buf;
+
+shared uvec4 smem_acc[256];
+shared uint  s_act_xh0[16];
+shared uint  s_act_xl0[16];
+shared uint  s_act_xh1[16];
+shared uint  s_act_xl1[16];
+shared uint  s_act_t01[16];
+shared uvec4 s_act_raw[16];
+shared uint  s_act_ex;
+shared uint  smem_out16[16];
+
+uint load_bf16_safe(uint is_act, uint base_u32, uint col, uint col_limit) {
+    if (col >= col_limit) return 0u;
+    uint w = (is_act == 0u) ? w_buf.data[base_u32 + (col >> 1u)] : act_buf.data[base_u32 + (col >> 1u)];
+    return (w >> ((col & 1u) << 4u)) & 0xFFFFu;
+}
+
+uvec4 load8_bf16_safe(uint is_act, uint base_u32, uint col0, uint col_limit) {
+    if (col0 + 7u < col_limit) {
+        uint idx = base_u32 + (col0 >> 1u);
+        if (is_act == 0u) {
+            return uvec4(w_buf.data[idx], w_buf.data[idx + 1u], w_buf.data[idx + 2u], w_buf.data[idx + 3u]);
+        } else {
+            return uvec4(act_buf.data[idx], act_buf.data[idx + 1u], act_buf.data[idx + 2u], act_buf.data[idx + 3u]);
+        }
+    }
+    uint p0 = load_bf16_safe(is_act, base_u32, col0 + 0u, col_limit) | (load_bf16_safe(is_act, base_u32, col0 + 1u, col_limit) << 16u);
+    uint p1 = load_bf16_safe(is_act, base_u32, col0 + 2u, col_limit) | (load_bf16_safe(is_act, base_u32, col0 + 3u, col_limit) << 16u);
+    uint p2 = load_bf16_safe(is_act, base_u32, col0 + 4u, col_limit) | (load_bf16_safe(is_act, base_u32, col0 + 5u, col_limit) << 16u);
+    uint p3 = load_bf16_safe(is_act, base_u32, col0 + 6u, col_limit) | (load_bf16_safe(is_act, base_u32, col0 + 7u, col_limit) << 16u);
+    return uvec4(p0, p1, p2, p3);
+}
+
+uint row16_max_u32(uint v) {
+    v = max(v, subgroupShuffleXor(v, 8u));
+    v = max(v, subgroupShuffleXor(v, 4u));
+    v = max(v, subgroupShuffleXor(v, 2u));
+    v = max(v, subgroupShuffleXor(v, 1u));
+    return v;
+}
+
+int row16_add_i32(int v) {
+    v += subgroupShuffleXor(v, 8u);
+    v += subgroupShuffleXor(v, 4u);
+    v += subgroupShuffleXor(v, 2u);
+    v += subgroupShuffleXor(v, 1u);
+    return v;
+}
+
+void main() {
+    uint m_tile = gl_WorkGroupID.x;
+    uint a_idx  = gl_WorkGroupID.z;
+    if (m_tile >= pc.num_m_tiles || a_idx >= pc.N) return;
+
+    uint aux_base  = pc.aux_word_offset + (a_idx << 1u);
+    uint act_tok   = aux_buf.data[aux_base + 0u];
+    uint expert_id = aux_buf.data[aux_base + 1u];
+
+    uint tid           = gl_LocalInvocationID.x;
+    uint rows_per_pass = SPEC_LOCAL_SIZE_X >> 4u; // 16 @ WG=256 (1 pass), 8 @ WG=128 (2 passes), 4 @ WG=64 (4 passes)
+    uint row_in_pass   = tid >> 4u;
+    uint lane_grp      = tid & 15u;
+
+    bool is_fp32_out = (pc_out_dtype() == DTYPE_FP32);
+
+    uint w_row_stride_u32 = (pc.K + 1u) >> 1u;
+    uint a_row_stride_u32 = (pc.act_xT_u32 != 0u) ? pc.act_xT_u32 : w_row_stride_u32;
+    uint w_expert_base    = pc.buf1_tiles_data_u32 + expert_id * pc.M * w_row_stride_u32;
+    uint a_base           = (pc.token_offset + act_tok) * a_row_stride_u32;
+
+    [[dont_unroll]] for (uint row_base = 0u; row_base < 16u; row_base += rows_per_pass) {
+        uint local_row  = row_base + row_in_pass;
+        uint global_row = (m_tile << 4u) + local_row;
+        bool row_valid  = (local_row < 16u) && (global_row < pc.M);
+        uint w_base     = w_expert_base + global_row * w_row_stride_u32;
+
+        StickyAccI64 my_acc = sticky_i64_zero();
+
+    [[dont_unroll]] for (uint k0 = 0u; k0 < pc.K; k0 += 128u) {
+        uint col0 = k0 + (lane_grp << 3u);
+
+        if (SPEC_SG_SIZE >= 16u) {
+            if (tid < 16u) {
+                uvec4 ap = load8_bf16_safe(1u, a_base, col0, pc.K);
+                uint ex_l = max(max(bf16_pair_max_exp(ap.x), bf16_pair_max_exp(ap.y)),
+                                max(bf16_pair_max_exp(ap.z), bf16_pair_max_exp(ap.w)));
+                uint ex = row16_max_u32(ex_l);
+                uint xh0, xl0, xt0, xh1, xl1, xt1;
+                bf16_slice4_signed_mag_r128(ap.x, ap.y, ex, xh0, xl0, xt0);
+                bf16_slice4_signed_mag_r128(ap.z, ap.w, ex, xh1, xl1, xt1);
+                s_act_xh0[tid] = xh0;
+                s_act_xl0[tid] = xl0;
+                s_act_xh1[tid] = xh1;
+                s_act_xl1[tid] = xl1;
+                s_act_t01[tid] = xt0 | (xt1 << 4u);
+                s_act_raw[tid] = ap;
+                if (tid == 0u) s_act_ex = ex;
+            }
+            barrier();
+        } else {
+            if (tid < 16u) {
+                uvec4 ap = load8_bf16_safe(1u, a_base, col0, pc.K);
+                uint ex_l = max(max(bf16_pair_max_exp(ap.x), bf16_pair_max_exp(ap.y)),
+                                max(bf16_pair_max_exp(ap.z), bf16_pair_max_exp(ap.w)));
+                s_act_raw[tid] = ap;
+                s_act_t01[tid] = ex_l;
+            }
+            barrier();
+            if (tid == 0u) {
+                uint ex = 0u;
+                [[dont_unroll]] for (uint i = 0u; i < 16u; ++i) ex = max(ex, s_act_t01[i]);
+                s_act_ex = ex;
+            }
+            barrier();
+            if (tid < 16u) {
+                uvec4 ap = s_act_raw[tid];
+                uint ex  = s_act_ex;
+                uint xh0, xl0, xt0, xh1, xl1, xt1;
+                bf16_slice4_signed_mag_r128(ap.x, ap.y, ex, xh0, xl0, xt0);
+                bf16_slice4_signed_mag_r128(ap.z, ap.w, ex, xh1, xl1, xt1);
+                s_act_xh0[tid] = xh0;
+                s_act_xl0[tid] = xl0;
+                s_act_xh1[tid] = xh1;
+                s_act_xl1[tid] = xl1;
+                s_act_t01[tid] = xt0 | (xt1 << 4u);
+            }
+            barrier();
+        }
+
+        uvec4 wp = row_valid ? load8_bf16_safe(0u, w_base, col0, pc.K) : uvec4(0u);
+        uint ew = max(max(bf16_pair_max_exp(wp.x), bf16_pair_max_exp(wp.y)),
+                      max(bf16_pair_max_exp(wp.z), bf16_pair_max_exp(wp.w)));
+        if (SPEC_SG_SIZE >= 16u) {
+            ew = row16_max_u32(ew);
+        } else {
+            smem_acc[tid] = uvec4(ew, 0u, 0u, 0u);
+            barrier();
+            uint rb = row_in_pass << 4u;
+            ew = 0u;
+            [[dont_unroll]] for (uint i = 0u; i < 16u; ++i) ew = max(ew, smem_acc[rb + i].x);
+            barrier();
+        }
+
+        uint wh0, wl0, wt0, wh1, wl1, wt1;
+        bf16_slice4_signed_mag_r128(wp.x, wp.y, ew, wh0, wl0, wt0);
+        bf16_slice4_signed_mag_r128(wp.z, wp.w, ew, wh1, wl1, wt1);
+
+        uint xt01 = s_act_t01[lane_grp];
+        uint m0   = wt0 | (xt01 & 0xFu);
+        uint m1   = wt1 | (xt01 >> 4u);
+        if ((m0 | m1) != 0u && row_valid) {
+            uvec4 ap = s_act_raw[lane_grp];
+            if (m0 != 0u) {
+                wh0 = mask_out_tail_bytes4(wh0, m0);
+                wl0 = mask_out_tail_bytes4(wl0, m0);
+                my_acc = merge_bf16_tail4(my_acc, wp.x, wp.y, ap.x, ap.y, m0);
+            }
+            if (m1 != 0u) {
+                wh1 = mask_out_tail_bytes4(wh1, m1);
+                wl1 = mask_out_tail_bytes4(wl1, m1);
+                my_acc = merge_bf16_tail4(my_acc, wp.z, wp.w, ap.z, ap.w, m1);
+            }
+        }
+
+        int xh0 = int(s_act_xh0[lane_grp]);
+        int xl0 = int(s_act_xl0[lane_grp]);
+        int xh1 = int(s_act_xh1[lane_grp]);
+        int xl1 = int(s_act_xl1[lane_grp]);
+        int p_hh = packed_4x8_signed_dot_alu(int(wh0), xh0) + packed_4x8_signed_dot_alu(int(wh1), xh1);
+        int p_hl = packed_4x8_signed_dot_alu(int(wh0), xl0) + packed_4x8_signed_dot_alu(int(wl0), xh0)
+                 + packed_4x8_signed_dot_alu(int(wh1), xl1) + packed_4x8_signed_dot_alu(int(wl1), xh1);
+        int p_ll = packed_4x8_signed_dot_alu(int(wl0), xl0) + packed_4x8_signed_dot_alu(int(wl1), xl1);
+
+        if (SPEC_SG_SIZE >= 16u) {
+            p_hh = row16_add_i32(p_hh);
+            p_hl = row16_add_i32(p_hl);
+            p_ll = row16_add_i32(p_ll);
+        } else {
+            smem_acc[tid] = uvec4(uint(p_hh), uint(p_hl), uint(p_ll), 0u);
+            barrier();
+            if (lane_grp == 0u) {
+                uint rb = row_in_pass << 4u;
+                p_hh = 0; p_hl = 0; p_ll = 0;
+                [[dont_unroll]] for (uint i = 0u; i < 16u; ++i) {
+                    uvec4 t = smem_acc[rb + i];
+                    p_hh += int(t.x);
+                    p_hl += int(t.y);
+                    p_ll += int(t.z);
+                }
+            }
+            barrier();
+        }
+
+        if (lane_grp == 0u && row_valid && (p_hh != 0 || p_hl != 0 || p_ll != 0)) {
+            uvec2 s64 = s64_add(
+                s64_add(s64_shl_small(s64_from_i32(p_hh), 14u), s64_shl_small(s64_from_i32(p_hl), 7u)),
+                s64_from_i32(p_ll)
+            );
+            my_acc = sticky_merge_i64(my_acc, sticky_i64_from_s64(s64, int(ew) + int(s_act_ex) - 278));
+        }
+        barrier();
+    }
+
+    smem_acc[tid] = sticky_i64_pack_uvec4(my_acc);
+    barrier();
+
+    if (row_valid && lane_grp == 0u) {
+        StickyAccI64 acc = sticky_i64_unpack_uvec4(smem_acc[tid]);
+        [[dont_unroll]] for (uint i = 1u; i < 16u; ++i) {
+            uvec4 pv = smem_acc[tid + i];
+            if (pv.w != 0u) {
+                acc = sticky_merge_i64(acc, sticky_i64_unpack_uvec4(pv));
+            }
+        }
+        if ((pc.flags & PC_FLAG_HAS_BIAS) != 0u) {
+            StickyAccI64 b_acc;
+            uint b_row = expert_id * pc.M + global_row;
+            if (is_fp32_out) {
+                b_acc = sticky_i64_from_fp32_bits(bias_buf.data[pc.bias_word_offset + b_row]);
+            } else {
+                uint bw = bias_buf.data[pc.bias_word_offset + (b_row >> 1u)];
+                b_acc = sticky_i64_from_bf16_bits((bw >> ((b_row & 1u) << 4u)) & 0xFFFFu);
+            }
+            acc = sticky_merge_i64(acc, b_acc);
+        }
+        if (is_fp32_out) {
+            out_buf.data[a_idx * pc.out_row_stride_u32 + global_row] = sticky_i64_to_fp32_rne(acc);
+        } else {
+            smem_out16[local_row] = sticky_i64_to_bf16_rne(acc);
+        }
+    }
+        if (row_base + rows_per_pass < 16u) {
+            barrier();
+        }
+    }
+
+    if (!is_fp32_out) {
+        barrier();
+        if (tid < 8u) {
+            uint r0 = (m_tile << 4u) + (tid << 1u);
+            if (r0 < pc.M) {
+                uint lo16 = smem_out16[tid << 1u];
+                uint hi16 = (r0 + 1u < pc.M) ? smem_out16[(tid << 1u) | 1u] : 0u;
+                out_buf.data[a_idx * pc.out_row_stride_u32 + (m_tile << 3u) + tid] = lo16 | (hi16 << 16u);
+            }
+        }
+    }
+}

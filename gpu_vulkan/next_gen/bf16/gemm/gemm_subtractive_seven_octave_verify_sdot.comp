@@ -1,0 +1,11 @@
+// SPDX-License-Identifier: Apache-2.0
+// Universal Vulkan 1.3+ Subgroup-Agnostic Tier B (`OpSDot`) 2D Verify GEMM (Format 10 SubtractiveSevenOctave)
+//   Used by: engine/src/next_gen_runtime/subtractive_seven_octave/verify_dispatch.rs (`!use_coop && has_int_dot`)
+//   Calls:   subtractive_seven_octave_verify_tier_bc.glsl (single-definition shared Tier B/C Verify+MoE body)
+#version 460
+#extension GL_EXT_integer_dot_product     : require
+#extension GL_EXT_control_flow_attributes : require
+
+#define SUBTRACTIVE_TIER_BC_IS_MOE_3D 0
+#define SUBTRACTIVE_DOT4_I8(packed_a, packed_b) dotPacked4x8EXT((packed_a), (packed_b))
+#include "subtractive_seven_octave_verify_tier_bc.glsl"

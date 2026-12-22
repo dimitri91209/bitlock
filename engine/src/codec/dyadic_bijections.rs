@@ -744,27 +744,6 @@ pub fn nf4_q16_to_dual_i4(code: u8) -> (i8, i8) {
 }
 
 /// Quantize `val / scale_hw` to the nearest entry index (`0..=15`) in `NF4_Q16_LEVELS`.
-///
-/// Used by: `crate::codec::cascade_selector` and `NF4` tests.
-/// Calls: None.
-#[inline]
-pub fn quantize_f64_to_nf4_q16(val: f64, scale_hw: f64) -> u8 {
-    if scale_hw <= 0.0 || !val.is_finite() {
-        return 7;
-    }
-    let norm = val / scale_hw;
-    let mut best_idx = 0u8;
-    let mut best_err = f64::INFINITY;
-    for (idx, &lvl) in NF4_Q16_LEVELS.iter().enumerate() {
-        let err = (norm - (lvl as f64)).abs();
-        if err < best_err {
-            best_err = err;
-            best_idx = idx as u8;
-        }
-    }
-    best_idx
-}
-
 /// Split signed 8-bit integer `q in [-128, +127]` into `(hi_s4 in [-8, +7], lo_u4 in [0, 15])`
 /// satisfying `16 * hi_s4 + lo_u4 == q` (`ENC_MIXED_S4_U4`).
 ///

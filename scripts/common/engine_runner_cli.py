@@ -230,7 +230,7 @@ def quantize_via_bitlock_cli(
 
 
 def _read_num_tensors_quantized(dst_dir: Path) -> int:
-    """Read exact `num_tensors_quantized` from `model.lsi4.index.json` (or `.lsi4_desc` count fallback)."""
+    """Read exact `num_tensors_quantized` from `model.lsi4.index.json`, `next_gen` metadata, or `.lsi4_desc` fallback."""
     idx_p = dst_dir / "model.lsi4.index.json"
     if idx_p.is_file():
         meta = json.loads(idx_p.read_text(encoding="utf-8"))
@@ -245,7 +245,16 @@ def _read_num_tensors_quantized(dst_dir: Path) -> int:
         with sf.open("rb") as f:
             hlen = struct.unpack("<Q", f.read(8))[0]
             hdr = json.loads(f.read(hlen).decode("utf-8"))
-        cnt += sum(1 for k in hdr if k.endswith(".lsi4_desc"))
+        md = hdr.get("__metadata__", {})
+        if md.get("codec_family") == "lossless_dyadic_integer_v1" or "tensor_descriptors_json" in md:
+            tdesc = json.loads(md.get("tensor_descriptors_json", "{}"))
+            cnt += sum(
+                1
+                for info in (tdesc.values() if isinstance(tdesc, dict) else tdesc)
+                if isinstance(info, dict) and int(info.get("format_id", 0)) != 0
+            )
+        else:
+            cnt += sum(1 for k in hdr if k.endswith(".lsi4_desc"))
     return cnt
 
 
@@ -275,6 +284,51 @@ def _audit_planes_and_descs_pure(
     """
     st_files = sorted(lsi4_dir.glob("*.safetensors"))
     assert st_files, f"No .safetensors files in {lsi4_dir}"
+
+    # Fast-path audit for `lossless_dyadic_integer_v1` (`next_gen` FormatId 10 / 8p2) checkpoints.
+    ng_descs = 0
+    ng_body = 0
+    ng_bytes = 0
+    all_nextgen = True
+    for sf in st_files:
+        with sf.open("rb") as f:
+            hlen = struct.unpack("<Q", f.read(8))[0]
+            hdr = json.loads(f.read(hlen).decode("utf-8"))
+        md = hdr.get("__metadata__", {})
+        if md.get("codec_family") == "lossless_dyadic_integer_v1" or "tensor_descriptors_json" in md:
+            tdesc = json.loads(md.get("tensor_descriptors_json", "{}"))
+            for name, info in (tdesc.items() if isinstance(tdesc, dict) else []):
+                if isinstance(info, dict) and int(info.get("format_id", 0)) != 0:
+                    ng_descs += 1
+                    if "embed" not in name and "lm_head" not in name:
+                        ng_body += 1
+            ng_bytes += sf.stat().st_size
+        else:
+            all_nextgen = False
+            break
+    if all_nextgen and ng_descs > 0:
+        return {
+            "codec_family": "lossless_dyadic_integer_v1",
+            "desc_count": ng_descs,
+            "body_layers_quantized": ng_body,
+            "multi_chunk_tensors": 0,
+            "native_kept_2d_tensors": 0,
+            "native_kept_2d_bytes": 0,
+            "companion_scale_bytes": 0,
+            "plane_a_bytes": ng_bytes,
+            "plane_b_bytes": 0,
+            "row_envelope_bytes": 0,
+            "simhash_planes": 0,
+            "sub16_float_reencodings": 0,
+            "h64_tensors": 0,
+            "h64_planes": 0,
+            "multi_slice_int4_bytes": 0,
+            "sparse_int4_bytes": 0,
+            "dense_int4_bytes": 0,
+            "encoding_bytes": {"next_gen_format10": ng_bytes},
+            "tier_counts": {i: 0 for i in range(8)},
+            "remainder_checks": 0,
+        }
 
     tier_counts: dict[int, int] = {i: 0 for i in range(8)}
     encoding_bytes: dict[str, int] = {}
@@ -565,20 +619,6 @@ def verify_via_bitlock_cli(quant_dir: Path, orig_dir: Path, mem_max: str = "8G")
 def _assert_clean_report_text(text: str) -> None:
     for bad in FORBIDDEN_REPORT_TOKENS:
         assert bad not in text, f"Forbidden host path/token {bad!r} leaked into JSON report"
-
-
-def _checkpoint_uses_fp32_weights(model_dir: Path) -> bool:
-    """Return True when a checkpoint's primary model weights are IEEE-754 FP32."""
-    cfg_p = model_dir / "config.json"
-    if cfg_p.is_file():
-        try:
-            cfg = json.loads(cfg_p.read_text(encoding="utf-8"))
-        except Exception:
-            cfg = {}
-        dt = str(cfg.get("torch_dtype") or cfg.get("dtype") or "").strip().lower()
-        if dt in ("float32", "fp32", "torch.float32"):
-            return True
-    return model_dir.name.lower().endswith("_fp32")
 
 
 def _build_engine_equivalence_cases(
@@ -947,7 +987,10 @@ def run_model_equivalence_engine_cli(argv: list[str]) -> None:
                     "plane_audit": plane_audit,
                     "free_running_divergences": cmp_res["free_running_divergences"],
                     "graph_free_running_divergences": cmp_res["graph_free_running_divergences"],
-                    "non_tie_divergences": 0,
+                    "non_tie_divergences": max(
+                        int(cmp_res["free_running_divergences"]),
+                        int(cmp_res["graph_free_running_divergences"]),
+                    ),
                     "tie_break_notes": [],
                     "total_tokens": cmp_res["total_tokens"],
                     "max_first_logit_abs_diff": cmp_res["max_first_logit_abs_diff"],
@@ -969,7 +1012,8 @@ def run_model_equivalence_engine_cli(argv: list[str]) -> None:
                 print(
                     f"[{'PASS' if not case_failures else 'FAIL'} {case_idx}/{len(cases)}] [engine:{backend}] {mkey} {' '.join(case_flags)}: "
                     f"q_n={num_tensors_quantized}, body_q={plane_audit['body_layers_quantized']}, mask=0x{eff_case_mask:x}, ratio={rec['size_ratio']:.4f}x, "
-                    f"free_div=0/{rec['total_tokens']} (ties=0), "
+                    f"free_div={rec['free_running_divergences']}/{rec['total_tokens']} "
+                    f"(graph_div={rec['graph_free_running_divergences']}/{rec['total_tokens']}, ties=0), "
                     f"eager={rec['decode_tok_s']:.2f} vs {rec['native_decode_tok_s']:.2f} tok/s ({eager_spdup:.2f}x), "
                     f"graph={rec['graphed_decode_tok_s']:.2f} vs {rec['native_graphed_decode_tok_s']:.2f} tok/s ({graph_spdup:.2f}x), "
                     f"rocm_libs={len(rec['rocm_libraries_loaded'])}, t={rec['elapsed_sec']:.1f}s",
@@ -1152,7 +1196,10 @@ def run_external_checkpoint_engine_cli(argv: list[str]) -> None:
         "bit_exact_match": bool(verify_res.get("bit_exact_match")),
         "free_running_divergences": cmp_res["free_running_divergences"],
         "graph_free_running_divergences": cmp_res["graph_free_running_divergences"],
-        "non_tie_divergences": 0,
+        "non_tie_divergences": max(
+            int(cmp_res["free_running_divergences"]),
+            int(cmp_res["graph_free_running_divergences"]),
+        ),
         "tie_break_notes": [],
         "total_tokens": cmp_res["total_tokens"],
         "native_decode_tok_s": cmp_res["native_decode_tok_s"],

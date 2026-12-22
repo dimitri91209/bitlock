@@ -21,11 +21,13 @@ bitlock.local.yaml
 
 # Internal research/session scratch files (contain local machine paths)
 /research_staging/
+/subformat-research/
 /swarm_kit/
 /TOPS_TIERED_H64_QUANTIZATION_AND_RUNTIME_PLAN.md
 /TODO.md
 /SPEC.md
 /paper/
+/docs/arxiv_papers/
 /BENCHMARK_AND_PARITY_REPORT.json
 /engine/BENCHMARK_AND_PARITY_REPORT.json
 /engine/gpu_verify_report.json

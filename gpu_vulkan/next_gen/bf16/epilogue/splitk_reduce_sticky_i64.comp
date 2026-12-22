@@ -1,0 +1,66 @@
+// SPDX-License-Identifier: Apache-2.0
+// Production-Spec `splitk_reduce_sticky_i64.comp` (Layout C, 112 B MatrixPushConstants, SpecId 0..5)
+//   Used by: engine/src/next_gen_runtime/dispatch_matrix.rs (Split-K Pass-2 reduction)
+//   Calls:   common_abi.glsl, sticky_i64_uvec2.glsl
+//   Architecture (Core Rule 2, Core Rule 4, Core Rule 14, Core Rule 16):
+//     - 100% Pure Integer Core Vulkan 1.3 (0 OpTypeFloat, 0 OpUDiv/OpUMod, 0 Int64, 0 sticky_i32).
+//     - Single call-site rolled loop over 1 (FP32) or 2 (BF16 pair) rows -> compact ISA (< 8 KB) & 24 VGPRs.
+#version 460
+#extension GL_EXT_control_flow_attributes : require
+
+#include "common_abi.glsl"
+#include "sticky_i64_uvec2.glsl"
+
+NEXTGEN_DECLARE_LOCAL_SIZE_1D();
+
+// Layout C (SplitKReduceLayout, 3 SSBOs)
+layout(std430, binding = 0) readonly  buffer SplitKPartialsBuffer { uvec4 data[]; } partials_buf;
+layout(std430, binding = 1) readonly  buffer BiasOrScaleBuffer    { uint  data[]; } bias_buf;
+layout(std430, binding = 2) writeonly buffer OutputTensorBuffer   { uint  data[]; } output_buf;
+
+void main() {
+    uint global_token_idx = gl_WorkGroupID.y;
+    if (global_token_idx >= pc.N) return;
+
+    bool is_fp32_output  = (pc_out_dtype() == DTYPE_FP32);
+    uint output_item_idx = gl_WorkGroupID.x * SPEC_LOCAL_SIZE_X + gl_LocalInvocationID.x;
+    uint base_row_idx    = is_fp32_output ? output_item_idx : (output_item_idx << 1u);
+    if (base_row_idx >= pc.M) return;
+
+    uint rows_per_item      = is_fp32_output ? 1u : 2u;
+    uint packed_output_word = 0u;
+
+    [[dont_unroll]] for (uint row_offset_idx = 0u; row_offset_idx < rows_per_item; ++row_offset_idx) {
+        uint target_row_idx = base_row_idx + row_offset_idx;
+        uint output_bits    = 0u;
+        if (target_row_idx < pc.M) {
+            uint base_partial_idx = (global_token_idx * pc.M + target_row_idx) * pc.split_k_slices;
+            StickyAccI64 row_accumulator = sticky_i64_zero();
+            [[dont_unroll]] for (uint slice_idx = 0u; slice_idx < pc.split_k_slices; ++slice_idx) {
+                StickyAccI64 partial_slice = sticky_i64_unpack_uvec4(partials_buf.data[base_partial_idx + slice_idx]);
+                row_accumulator = sticky_merge_i64(row_accumulator, partial_slice);
+            }
+            if ((pc.flags & PC_FLAG_HAS_BIAS) != 0u) {
+                StickyAccI64 bias_accumulator;
+                if (is_fp32_output) {
+                    bias_accumulator = sticky_i64_from_fp32_bits(bias_buf.data[pc.bias_word_offset + target_row_idx]);
+                } else {
+                    uint bias_pair_word = bias_buf.data[pc.bias_word_offset + (target_row_idx >> 1u)];
+                    uint bias_bf16      = (bias_pair_word >> ((target_row_idx & 1u) << 4u)) & 0xFFFFu;
+                    bias_accumulator    = sticky_i64_from_bf16_bits(bias_bf16);
+                }
+                row_accumulator = sticky_merge_i64(row_accumulator, bias_accumulator);
+            }
+            output_bits = is_fp32_output
+                ? sticky_i64_to_fp32_rne(row_accumulator)
+                : sticky_i64_to_bf16_rne(row_accumulator);
+        }
+        if (is_fp32_output) {
+            packed_output_word = output_bits;
+        } else {
+            packed_output_word |= (output_bits << (row_offset_idx << 4u));
+        }
+    }
+
+    output_buf.data[(pc.token_offset + global_token_idx) * pc.out_row_stride_u32 + output_item_idx] = packed_output_word;
+}

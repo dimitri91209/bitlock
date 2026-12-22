@@ -527,17 +527,6 @@ StickyAccI64 eval_swiz_8col_all_limbs_sticky(
 
     uvec2 w_hi = uvec2(0u, 0u);
     uvec2 w_lo = uvec2(0u, 0u);
-#if 0
-    // Disabled: NVFP4 (`<= 2` limbs) never uses 3/4-limb subfmt 13/15/17.
-    uvec2 w_lo0 = uvec2(0u, 0u);
-    uvec2 w_lo00 = uvec2(0u, 0u);
-    if (allow_lo0_limbs) {
-        LSI4_UNPACK_SWIZZLED_TILE_8COL(
-            LSI4_GEMV_PLANES_READ, eff_sub, elem_dtype, weight_slice_off, aux_off,
-            g, lane32, id16, half16, w_hi, w_lo, w_lo0, w_lo00
-        );
-    } else
-#endif
     {
         LSI4_UNPACK_SWIZZLED_TILE_LE2LIMB_8COL(
             LSI4_GEMV_PLANES_READ, eff_sub, elem_dtype, weight_slice_off, aux_off,
@@ -548,12 +537,6 @@ StickyAccI64 eval_swiz_8col_all_limbs_sticky(
     uint n_limbs = 1u;
     if (pair_sc) {
         n_limbs = 2u;
-#if 0
-    } else if (allow_lo0_limbs && (limb_flags & LSI4_W_LIMB_HAS_LO00) != 0u) {
-        n_limbs = 4u;
-    } else if (allow_lo0_limbs && (limb_flags & LSI4_W_LIMB_HAS_LO0) != 0u) {
-        n_limbs = 3u;
-#endif
     } else if ((limb_flags & LSI4_W_LIMB_HAS_LO) != 0u) {
         n_limbs = 2u;
     }
@@ -566,15 +549,9 @@ StickyAccI64 eval_swiz_8col_all_limbs_sticky(
         if (pair_sc && ((li == 0u && !hi_nz) || (li == 1u && !lo_pair_nz))) {
             continue;
         }
-#if 0
-        uvec2 cur_w = (li == 0u) ? w_hi : ((li == 1u) ? w_lo : ((li == 2u) ? w_lo0 : w_lo00));
-        bool cur_uns = (li == 0u) ? false : ((li == 1u) ? lo_uns_1 : true);
-        int cur_exp = pair_sc ? 0 : ((li == 0u) ? extra_w_exp : ((li == 1u) ? lo_exp_1 : (extra_w_exp - int(li * 8u))));
-#else
         uvec2 cur_w = (li == 0u) ? w_hi : w_lo;
         bool cur_uns = (li == 0u) ? false : lo_uns_1;
         int cur_exp = pair_sc ? 0 : ((li == 0u) ? extra_w_exp : lo_exp_1);
-#endif
         StickyAccI64 limb_acc = eval_8col_w_limb_dot_act_sticky(cur_w, cur_uns, kw_slot, g, half16, cur_exp);
         if (pair_sc && !lsi4_i64_is_zero(limb_acc.acc)) {
             uint psc = (li == 0u) ? tile_sc_b : tile_lo_sc_b;
@@ -706,14 +683,7 @@ void eval_pre_w_8col_dot_i32(
         w_hi = unpack_2of4_iu4_2quads_to_x8(sb16, vidx, q0, (elem_dtype == LSI4_GPU_DTYPE_NVFP4) ? 1u : 0u);
     } else {
         uint pwg = (g == 0u) ? pre_w0 : ((g == 1u) ? pre_w1 : ((g == 2u) ? pre_w2 : pre_w3));
-#if 0
-        // Disabled: try_tile_natural_int4 (`subfmt 2`) is never emitted for NVFP4.
-        w_hi = (eff_sub == LSI4_GPU_TILE_SUBFMT_NVFP4_E2M1_INT8)
-            ? unpack_nvfp4_pk8_to_2e2m1_i8x8(pwg)
-            : unpack_dense_s4x8_to_i8x8(pwg);
-#else
         w_hi = unpack_nvfp4_pk8_to_2e2m1_i8x8(pwg);
-#endif
     }
     int mfl = s_act_meta[kw_base][g][2];
     exp_b2 = s_act_meta[kw_base][g][0];
@@ -922,11 +892,6 @@ void main() {
                     LSI4_LOAD_TILE_SCALE_BITS(planes_buf.data, sc_off >> 2u, scf_0, id16, 0u, tile_sc_b);
                     if (scf_0 == LSI4_GPU_TILE_SCALE_BF16_PAIR_16 && eff_sub == LSI4_GPU_TILE_SUBFMT_SPARSE_FINE_INT4) {
                         LSI4_LOAD_TILE_SCALE_BITS(planes_buf.data, sc_off >> 2u, scf_0, id16, 1u, tile_lo_sc_b);
-#if 0
-                    // Disabled: NVFP4 never emits T2_ASYM_AFFINE_IU4 (`subfmt 14`).
-                    } else if (scf_0 == LSI4_GPU_TILE_SCALE_F32_AFFINE_16 && swizzled_subfmt_has_f32_affine_zp(eff_sub)) {
-                        LSI4_LOAD_TILE_SCALE_BITS(planes_buf.data, sc_off >> 2u, scf_0, id16, 2u, tile_zp_b);
-#endif
                     }
                 }
                 if (((tile_sc_b | tile_lo_sc_b | tile_zp_b) & 0x7FFFFFFFu) != 0u) {
@@ -942,15 +907,6 @@ void main() {
                         pre_w2 = planes_buf.data[(aux_off >> 2u) + id16];
                         pre_w3 = planes_buf.data[(aux_off >> 2u) + 16u + id16];
                         pre_w_ready = true;
-#if 0
-                    // Disabled: try_tile_natural_int4 (`subfmt 2`) is skipped for NVFP4.
-                    } else if (eff_sub == LSI4_GPU_TILE_SUBFMT_DENSE_INT4_WMMA) {
-                        pre_w0 = planes_buf.data[vaw + id16 * 2u + half16];
-                        pre_w1 = planes_buf.data[vaw + (16u + id16) * 2u + half16];
-                        pre_w2 = planes_buf.data[vaw + 64u + id16 * 2u + half16];
-                        pre_w3 = planes_buf.data[vaw + 64u + (16u + id16) * 2u + half16];
-                        pre_w_ready = true;
-#endif
                     } else if (eff_sub == LSI4_GPU_TILE_SUBFMT_NVFP4_E2M1_INT8) {
                         pre_w0 = planes_buf.data[vaw + 0u + lane32];
                         pre_w1 = planes_buf.data[vaw + 32u + lane32];
@@ -993,14 +949,7 @@ void main() {
                 uint tile_lfl = tile_valid ? swizzled_subfmt_limb_flags(eff_sub, scf_0) : 0u;
                 bool w_row_nz = tile_valid && (((tile_sc_b | tile_lo_sc_b | tile_zp_b) & 0x7FFFFFFFu) != 0u);
                 bool pair_sc = tile_valid && ((tile_lfl & LSI4_W_LIMB_LO_PAIR_SC) != 0u);
-#if 0
-                // Disabled: U4_PACKED `+8` zero-point shift routes exclusively to gemv_gptq_fast.comp.
-                bool u4_shift8 = tile_valid && swizzled_subfmt_needs_u4_shift8(eff_sub, scf_0, native_dt);
-                bool any_zp = u4_shift8;
-                bool need_zp = (half16 == 0u) && any_zp;
-#else
                 const bool any_zp = false;
-#endif
                 bool hoist_blk_comp = (blk64_shared_comp || gidx_blk64_uni) && (!tile_valid || scf_0 == LSI4_GPU_TILE_SCALE_NONE);
 
                 if (w_row_nz && (!any_zp || scf_0 == LSI4_GPU_TILE_SCALE_NONE) && tile_valid && pre_w_ready && (tile_lfl == 0u) && ((tile_zp_b & 0x7FFFFFFFu) == 0u)) {
@@ -1009,12 +958,6 @@ void main() {
                     bool merge_blk_i64 = fast_csc4_blk || ((((push_consts.aux_flags & 2u) == 0u) || hoist_blk_comp)
                         && (scf_0 == LSI4_GPU_TILE_SCALE_NONE || scf_0 == LSI4_GPU_TILE_SCALE_EXP8_16));
                     if (merge_blk_i64) {
-#if 0
-                        int fast_blk_izp = 0;
-                        if (any_zp && hoist_blk_comp && half16 == 0u) {
-                            fast_blk_izp = -(u4_shift8 ? 8 : 0);
-                        }
-#endif
                         Lsi4I64 blk_i64 = lsi4_i64_zero();
                         int min_eg = 0x3FFFFFFF;
                         int max_eg = -0x3FFFFFFF;
@@ -1040,32 +983,6 @@ void main() {
                                 eg += sc_exp;
                             } else {
                                 dg = lsi4_i64_from_i32(dg32);
-#if 0
-                                if (any_zp && half16 == 0u) {
-                                    int izp = hoist_blk_comp ? fast_blk_izp : -(u4_shift8 ? 8 : 0);
-                                    int sum_q = s_act_meta[kw_base][g][1];
-                                    if (izp != 0 && sum_q != 0) {
-                                        int unit_e = (!use_h64_tile && direct_i8) ? exp_b2 : (exp_b2 - 16);
-                                        Lsi4I64 zp_t = lsi4_i64_mul_i32_i32(-izp, sum_q);
-                                        if (lsi4_i64_is_zero(dg)) {
-                                            dg = zp_t;
-                                            eg = unit_e;
-                                        } else if (eg >= unit_e && (eg - unit_e) <= 16) {
-                                            dg = lsi4_i64_add(lsi4_i64_shl_safe(dg, uint(eg - unit_e)), zp_t);
-                                            eg = unit_e;
-                                        } else if (unit_e > eg && (unit_e - eg) <= 16) {
-                                            dg = lsi4_i64_add(dg, lsi4_i64_shl_safe(zp_t, uint(unit_e - eg)));
-                                        } else {
-                                            StickyAccI64 m_zp = sticky_acc_i64_merge(
-                                                sticky_acc_i64_from_i64(dg, eg),
-                                                sticky_acc_i64_from_i64(zp_t, unit_e)
-                                            );
-                                            dg = m_zp.acc;
-                                            eg = m_zp.exp2;
-                                        }
-                                    }
-                                }
-#endif
                                 if (lsi4_i64_is_zero(dg)) continue;
                             }
                             if (min_eg == 0x3FFFFFFF) {
@@ -1117,32 +1034,6 @@ void main() {
                                 g, kw_base, half16, extra_w_exp, dg32, eg, exp_b2
                             );
                             Lsi4I64 dg = lsi4_i64_from_i32(dg32);
-#if 0
-                            if (any_zp && half16 == 0u) {
-                                int izp = -(u4_shift8 ? 8 : 0);
-                                int sum_q = s_act_meta[kw_base][g][1];
-                                if (izp != 0 && sum_q != 0) {
-                                    int unit_e = (!use_h64_tile && direct_i8) ? exp_b2 : (exp_b2 - 16);
-                                    Lsi4I64 zp_t = lsi4_i64_mul_i32_i32(-izp, sum_q);
-                                    if (lsi4_i64_is_zero(dg)) {
-                                        dg = zp_t;
-                                        eg = unit_e;
-                                    } else if (eg >= unit_e && (eg - unit_e) <= 16) {
-                                        dg = lsi4_i64_add(lsi4_i64_shl_safe(dg, uint(eg - unit_e)), zp_t);
-                                        eg = unit_e;
-                                    } else if (unit_e > eg && (unit_e - eg) <= 16) {
-                                        dg = lsi4_i64_add(dg, lsi4_i64_shl_safe(zp_t, uint(unit_e - eg)));
-                                    } else {
-                                        StickyAccI64 m_zp = sticky_acc_i64_merge(
-                                            sticky_acc_i64_from_i64(dg, eg),
-                                            sticky_acc_i64_from_i64(zp_t, unit_e)
-                                        );
-                                        dg = m_zp.acc;
-                                        eg = m_zp.exp2;
-                                    }
-                                }
-                            }
-#endif
                             if (lsi4_i64_is_zero(dg)) continue;
                             StickyAccI64 sub_acc = sticky_acc_i64_from_i64(
                                 dg, eg + ((scf_0 == LSI4_GPU_TILE_SCALE_EXP8_16) ? tile_exp_adj : 0)
@@ -1162,25 +1053,12 @@ void main() {
                         }
                     }
                 } else if (w_row_nz || any_zp) {
-#if 0
-                    int blk_izp = 0;
-                    if (hoist_blk_comp && need_zp) {
-                        if (u4_shift8) blk_izp = -8;
-                    }
-#endif
                     [[dont_unroll]]
                     for (uint g = 0u; g < 4u; ++g) {
                         uint kg16 = blk64 * 64u + g * 16u;
                         if (kg16 < push_consts.K && (s_act_meta[kw_base][g][2] & 1) == 0) {
                             int unit_e = (!use_h64_tile && direct_i8) ? s_act_meta[kw_base][g][0] : (s_act_meta[kw_base][g][0] - 16);
-#if 0
-                            int izp = 0;
-                            if (need_zp) {
-                                izp = hoist_blk_comp ? blk_izp : (u4_shift8 ? -8 : 0);
-                            }
-#else
                             const int izp = 0;
-#endif
                             StickyAccI64 sub_acc = tile_valid
                                 ? eval_swiz_8col_all_limbs_sticky(
                                     eff_sub, scf_0, elem_dtype, weight_slice_off, aux_off, g, lane32, id16, half16, kw_base,

@@ -27,26 +27,6 @@
 // 1. Safe 32-Bit Multi-Slice Integer Horner Shift Combiners
 // ============================================================================
 
-int horner_step_iu4_hi_lo(int group_sum, int c_hi, int c_lo) {
-    return shl_i32_safe(group_sum, 4u) + shl_i32_safe(c_hi, 4u) + c_lo;
-}
-
-int combine_iu4_hi_lo_dot(int c_hi, int c_lo) {
-    return shl_i32_safe(c_hi, 4u) + c_lo;
-}
-
-int combine_quad_iu4_qhi8_dot(int c_hh, int c_hl, int c_lh, int c_ll) {
-    return shl_i32_safe(c_hh, 8u) + shl_i32_safe(c_hl + c_lh, 4u) + c_ll;
-}
-
-int combine_radix128_i8_dot(int vc_hi, int vc_lo) {
-    return shl_i32_safe(vc_hi, 7u) + vc_lo;
-}
-
-int combine_radix256_i8_dot(int c_hi, int c_mid) {
-    return shl_i32_safe(c_hi, 8u) + c_mid;
-}
-
 // ============================================================================
 // 2. StickyAccI32, Sticky Shifts & Canonicalization
 // ============================================================================

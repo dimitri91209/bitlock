@@ -73,6 +73,7 @@ pub fn run_emit_configs(rest: &[String]) -> Result<(), String> {
     let mut device = "auto".to_string();
     let mut dtype = "auto".to_string();
     let mut backend = "auto".to_string();
+    let mut native_serve = false;
     let mut common = CommonFlags::new();
 
     if let Some(yaml_cfg) = load_optional_config(rest)? {
@@ -158,6 +159,9 @@ pub fn run_emit_configs(rest: &[String]) -> Result<(), String> {
                 i += 1;
                 backend = rest.get(i).ok_or("missing --backend")?.clone();
             }
+            "--native-serve" => {
+                native_serve = true;
+            }
             "-h" | "--help" => {
                 print_usage();
                 return Ok(());
@@ -229,9 +233,31 @@ pub fn run_emit_configs(rest: &[String]) -> Result<(), String> {
     fs::create_dir_all(&lem_cache_dir).map_err(|e| e.to_string())?;
     fs::create_dir_all(&lem_cfg_dir).map_err(|e| e.to_string())?;
 
-    let serve_script = out_root.join("run_transformers_lsi4_serve.sh");
-    let serve_sh = format!(
-        "#!/usr/bin/env bash
+    let serve_script = out_root.join(if native_serve {
+        "run_bitlock_serve.sh"
+    } else {
+        "run_transformers_lsi4_serve.sh"
+    });
+    let serve_sh = if native_serve {
+        format!(
+            "#!/usr/bin/env bash
+set -euo pipefail
+BITLOCK_BIN=\"${{BITLOCK_BIN:-$(command -v bitlock || echo bitlock)}}\"
+exec \"$BITLOCK_BIN\" --serve \\
+  --model \"{model_path}\" \\
+  --host \"${{LSI4_HOST:-{host}}}\" \\
+  --port \"${{LSI4_PORT:-{port}}}\" \\
+  --backend \"${{LSI4_BACKEND:-{backend}}}\" \\
+  \"$@\"
+",
+            model_path = model_str,
+            host = host,
+            port = port,
+            backend = backend,
+        )
+    } else {
+        format!(
+            "#!/usr/bin/env bash
 set -euo pipefail
 export PYTHONDONTWRITEBYTECODE=1
 export PYTHONPATH=\"{autoload}${{PYTHONPATH:+:$PYTHONPATH}}\"
@@ -268,24 +294,44 @@ else
     \"$@\"
 fi
 ",
-        autoload = autoload_dir.display(),
-        out_root = out_root.display(),
-        model_id = resolved_id,
-        mem_max = common.mem_max,
-        vram_max = common.vram_max,
-        backend = backend,
-        disable_csv = disable_env_str,
-        model_path = model_str,
-        host = host,
-        port = port,
-        device = device,
-        dtype = dtype,
-    );
+            autoload = autoload_dir.display(),
+            out_root = out_root.display(),
+            model_id = resolved_id,
+            mem_max = common.mem_max,
+            vram_max = common.vram_max,
+            backend = backend,
+            disable_csv = disable_env_str,
+            model_path = model_str,
+            host = host,
+            port = port,
+            device = device,
+            dtype = dtype,
+        )
+    };
     write_executable_script(&serve_script, &serve_sh)?;
 
-    let serve_ps1_script = out_root.join("run_transformers_lsi4_serve.ps1");
-    let serve_ps1 = format!(
-        "$ErrorActionPreference = 'Stop'
+    let serve_ps1_script = out_root.join(if native_serve {
+        "run_bitlock_serve.ps1"
+    } else {
+        "run_transformers_lsi4_serve.ps1"
+    });
+    let serve_ps1 = if native_serve {
+        format!(
+            "$ErrorActionPreference = 'Stop'
+$hostArg = if ($env:LSI4_HOST) {{ $env:LSI4_HOST }} else {{ \"{host}\" }}
+$portArg = if ($env:LSI4_PORT) {{ $env:LSI4_PORT }} else {{ \"{port}\" }}
+$backendArg = if ($env:LSI4_BACKEND) {{ $env:LSI4_BACKEND }} else {{ \"{backend}\" }}
+$bin = if ($env:BITLOCK_BIN) {{ $env:BITLOCK_BIN }} else {{ 'bitlock' }}
+& $bin --serve --model \"{model_path}\" --host $hostArg --port $portArg --backend $backendArg @args
+",
+            model_path = model_str,
+            host = host,
+            port = port,
+            backend = backend,
+        )
+    } else {
+        format!(
+            "$ErrorActionPreference = 'Stop'
 $env:PYTHONDONTWRITEBYTECODE = '1'
 $env:PYTHONPATH = if ($env:PYTHONPATH) {{ \"{autoload};$($env:PYTHONPATH)\" }} else {{ \"{autoload}\" }}
 if (-not $env:HF_HOME) {{ $env:HF_HOME = \"{out_root}\\hf_cache\" }}
@@ -309,19 +355,20 @@ $dtypeArg = if ($env:LSI4_DTYPE) {{ $env:LSI4_DTYPE }} else {{ \"{dtype}\" }}
 $py = if ($env:PYTHON_BIN) {{ $env:PYTHON_BIN }} else {{ 'python' }}
 & $py -m transformers.cli.transformers serve \"{model_path}\" --host $hostArg --port $portArg --device $deviceArg --dtype $dtypeArg @args
 ",
-        autoload = autoload_dir.display(),
-        out_root = out_root.display(),
-        model_id = resolved_id,
-        mem_max = common.mem_max,
-        vram_max = common.vram_max,
-        backend = backend,
-        disable_csv = disable_env_str,
-        model_path = model_str,
-        host = host,
-        port = port,
-        device = device,
-        dtype = dtype,
-    );
+            autoload = autoload_dir.display(),
+            out_root = out_root.display(),
+            model_id = resolved_id,
+            mem_max = common.mem_max,
+            vram_max = common.vram_max,
+            backend = backend,
+            disable_csv = disable_env_str,
+            model_path = model_str,
+            host = host,
+            port = port,
+            device = device,
+            dtype = dtype,
+        )
+    };
     fs::write(&serve_ps1_script, serve_ps1)
         .map_err(|e| format!("failed writing {}: {}", serve_ps1_script.display(), e))?;
 
@@ -337,7 +384,11 @@ $py = if ($env:PYTHON_BIN) {{ $env:PYTHON_BIN }} else {{ 'python' }}
         "provider": {
             "lsi4": {
                 "npm": "@ai-sdk/openai-compatible",
-                "name": "lsi4 (local transformers serve)",
+                "name": if native_serve {
+                    "lsi4 (native bitlock --serve)"
+                } else {
+                    "lsi4 (local transformers serve)"
+                },
                 "options": {
                     "baseURL": format!("http://{}:{}/v1", host, port),
                     "apiKey": "local",
@@ -435,7 +486,9 @@ fi
         "model": model_str,
         "model_id": resolved_id,
         "out_dir": out_root.to_string_lossy(),
+        "native_serve": native_serve,
         "transformers_serve_url": format!("http://{}:{}/v1", host, port),
+        "serve_url": format!("http://{}:{}/v1", host, port),
         "lemonade_url": format!("http://{}:{}/v1", host, lemonade_port),
         "lemonade_cloud_model": format!("lsi4.{}", resolved_id),
         "disabled_dtypes": effective_disabled,

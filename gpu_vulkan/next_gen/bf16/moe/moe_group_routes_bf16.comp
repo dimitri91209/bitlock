@@ -1,0 +1,118 @@
+// SPDX-License-Identifier: Apache-2.0
+// Production-Spec `moe_group_routes_bf16.comp` (0-Host-Sync GPU Expert-Tile Grouper for Batched N > 1 3D MoE CoopMat)
+//   - Spec-faithful `NEXT_GEN_LOSSLESS_IMPLEMENTATION_PLAN.md` §4.3.1 L154 (batched 3D MoE on CoopMat matrix cores)
+//   - 100% Pure Integer Core Vulkan 1.3 (0 OpTypeFloat, 0 OpUDiv/OpUMod, 0 Int64, 6,148 B LDS, single WG=64)
+//   - Layout B (6 SSBOs), 112 B MatrixPushConstants:
+//       binding 0 (`aux_routes`):  `{act_tok, eid}` pairs (`2 * pc.N` u32) starting at `pc.aux_word_offset`
+//       binding 4 (`out_grouped`): packed expert-grouped token-tile descriptors (cap4 / cap8 / cap16 via `pc.flags`) + gather/scatter maps:
+//           [0                             .. 3*max_groups)               : `group_desc[g] = {eid, count, start_idx}` (`count == 0` => empty)
+//           [3*max_groups                  .. 3*max_groups + n_assign)    : `grouped_act_tok[pos]`
+//           [3*max_groups + n_assign       .. 3*max_groups + 2*n_assign)  : `grouped_out_assign[pos]`
+//       Push constants:
+//           pc.N                        = n_assign (`N * top_k`)
+//           pc.num_experts_or_survivors = num_experts `E` (`1 <= E <= 512`)
+//           pc.M                        = max_groups (`min(n_assign, E + (n_assign >> group_shift))` for cap4/cap8/cap16 via `pc.flags`)
+//           pc.aux_word_offset          = word offset into `aux_routes` (binding 0)
+//   - Grid: (1, 1, 1), local_size_x = SPEC_LOCAL_SIZE_X (64).
+#version 460
+#extension GL_EXT_control_flow_attributes : require
+
+#include "common_abi.glsl"
+
+NEXTGEN_DECLARE_LOCAL_SIZE_1D();
+
+layout(std430, binding = 0) readonly  buffer AuxRoutesBuf  { uint data[]; } aux_routes;
+layout(std430, binding = 1) readonly  buffer UnusedBuf1    { uint data[]; } unused_buf1;
+layout(std430, binding = 2) readonly  buffer UnusedBuf2    { uint data[]; } unused_buf2;
+layout(std430, binding = 3) readonly  buffer UnusedBuf3    { uint data[]; } unused_buf3;
+layout(std430, binding = 4) writeonly buffer OutGroupedBuf { uint data[]; } out_grouped;
+layout(std430, binding = 5) readonly  buffer UnusedBuf5    { uint data[]; } unused_buf5;
+
+const uint MAX_MOE_EXPERTS = 512u;
+
+shared uint s_cnt[MAX_MOE_EXPERTS];
+shared uint s_off[MAX_MOE_EXPERTS];
+shared uint s_grp[MAX_MOE_EXPERTS];
+shared uint s_total_groups;
+
+void main() {
+    uint tid        = gl_LocalInvocationID.x;
+    uint n_assign    = pc.N;
+    uint num_exp     = min(pc.num_experts_or_survivors, MAX_MOE_EXPERTS);
+    uint max_groups  = pc.M;
+    uint group_shift = ((pc.flags & 2u) != 0u) ? 2u : (((pc.flags & 1u) != 0u) ? 3u : 4u);
+    uint group_cap   = 1u << group_shift;
+    uint group_mask  = group_cap - 1u;
+
+    // 1. Zero per-expert histogram counts
+    [[dont_unroll]] for (uint e = tid; e < num_exp; e += SPEC_LOCAL_SIZE_X) {
+        s_cnt[e] = 0u;
+    }
+    barrier();
+
+    // 2. Count assignments per expert
+    [[dont_unroll]] for (uint a = tid; a < n_assign; a += SPEC_LOCAL_SIZE_X) {
+        uint eid = aux_routes.data[pc.aux_word_offset + (a << 1u) + 1u];
+        if (eid < num_exp) {
+            atomicAdd(s_cnt[eid], 1u);
+        }
+    }
+    barrier();
+
+    // 3. Exclusive prefix sums for assignment offsets & dynamic group-capacity (cap4/cap8/cap16 via pc.flags) offsets
+    if (tid == 0u) {
+        uint run_a = 0u;
+        uint run_g = 0u;
+        [[dont_unroll]] for (uint e = 0u; e < num_exp; ++e) {
+            uint c = s_cnt[e];
+            s_off[e] = run_a;
+            s_grp[e] = run_g;
+            run_a += c;
+            run_g += (c + group_mask) >> group_shift;
+        }
+        s_total_groups = run_g;
+    }
+    barrier();
+
+    // 4. Emit `group_desc[g] = {eid, count, start_idx}` and zero unused group slots
+    [[dont_unroll]] for (uint e = tid; e < num_exp; e += SPEC_LOCAL_SIZE_X) {
+        uint c = s_cnt[e];
+        if (c != 0u) {
+            uint ng   = (c + group_mask) >> group_shift;
+            uint g0   = s_grp[e];
+            uint off0 = s_off[e];
+            [[dont_unroll]] for (uint k = 0u; k < ng; ++k) {
+                uint g     = g0 + k;
+                uint start = off0 + (k << group_shift);
+                uint cnt   = min(group_cap, c - (k << group_shift));
+                if (g < max_groups) {
+                    uint d_base = (g << 1u) + g;
+                    out_grouped.data[d_base + 0u] = e;
+                    out_grouped.data[d_base + 1u] = cnt;
+                    out_grouped.data[d_base + 2u] = start;
+                }
+            }
+        }
+    }
+    uint tot_g = s_total_groups;
+    [[dont_unroll]] for (uint g = tot_g + tid; g < max_groups; g += SPEC_LOCAL_SIZE_X) {
+        uint d_base = (g << 1u) + g;
+        out_grouped.data[d_base + 0u] = 0u;
+        out_grouped.data[d_base + 1u] = 0u;
+        out_grouped.data[d_base + 2u] = 0u;
+    }
+    barrier();
+
+    // 5. Scatter `{act_tok, orig_assign}` into expert-contiguous buckets (each output row is independent!)
+    uint act_base = (max_groups << 1u) + max_groups;
+    uint out_base = act_base + n_assign;
+    [[dont_unroll]] for (uint a = tid; a < n_assign; a += SPEC_LOCAL_SIZE_X) {
+        uint act_tok = aux_routes.data[pc.aux_word_offset + (a << 1u) + 0u];
+        uint eid     = aux_routes.data[pc.aux_word_offset + (a << 1u) + 1u];
+        if (eid < num_exp) {
+            uint pos = atomicAdd(s_off[eid], 1u);
+            out_grouped.data[act_base + pos] = act_tok;
+            out_grouped.data[out_base + pos] = a;
+        }
+    }
+}

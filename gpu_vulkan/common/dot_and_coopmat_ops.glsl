@@ -98,34 +98,8 @@ uint vk_unpack_hi4_signed_to_i8x4(uint nibs8) {
     return hi4 | ((hi4 & 0x08080808u) * 0x1Eu);
 }
 
-int vk_dot8_iu4_ss_i32(uint a_nibs8, uint b_nibs8, int acc) {
-    int d = vk_dot4_ss_i32(vk_unpack_lo4_signed_to_i8x4(a_nibs8), vk_unpack_lo4_signed_to_i8x4(b_nibs8), acc);
-    return vk_dot4_ss_i32(vk_unpack_hi4_signed_to_i8x4(a_nibs8), vk_unpack_hi4_signed_to_i8x4(b_nibs8), d);
-}
-
-int vk_dot8_iu4_su_i32(uint a_signed_nibs8, uint b_unsigned_nibs8, int acc) {
-    int d = vk_dot4_su_i32(vk_unpack_lo4_signed_to_i8x4(a_signed_nibs8), b_unsigned_nibs8 & 0x0F0F0F0Fu, acc);
-    return vk_dot4_su_i32(vk_unpack_hi4_signed_to_i8x4(a_signed_nibs8), (b_unsigned_nibs8 >> 4u) & 0x0F0F0F0Fu, d);
-}
-
-int vk_dot8_iu4_uu_i32(uint a_unsigned_nibs8, uint b_unsigned_nibs8, int acc) {
-    int d = vk_dot4_uu_i32(a_unsigned_nibs8 & 0x0F0F0F0Fu, b_unsigned_nibs8 & 0x0F0F0F0Fu, acc);
-    return vk_dot4_uu_i32((a_unsigned_nibs8 >> 4u) & 0x0F0F0F0Fu, (b_unsigned_nibs8 >> 4u) & 0x0F0F0F0Fu, d);
-}
-
 // ============================================================================
 // 3. Dynamic Cooperative-Matrix [16 x 64] V3LT Tiling Helpers (Tier A)
 // ============================================================================
-
-uint vk_coopmat_v3lt_m_tiles(uint cm_m) {
-    return (cm_m == 8u) ? 2u : 1u;
-}
-
-uint vk_coopmat_v3lt_k_tiles(uint cm_k) {
-    if (cm_k == 64u) return 1u;
-    if (cm_k == 32u) return 2u;
-    if (cm_k == 16u) return 4u;
-    return 8u;
-}
 
 #endif // LSI4_GPU_VULKAN_DOT_AND_COOPMAT_OPS_GLSL

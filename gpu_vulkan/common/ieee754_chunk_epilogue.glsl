@@ -31,28 +31,8 @@
 // 1. Explicit Non-Contracted IEEE-754 FP32 Primitives (SPIR-V OpNoContraction)
 // ============================================================================
 
-float vk_ieee_f32_add(float a, float b) {
-    precise float r = a + b;
-    return r;
-}
-
-float vk_ieee_f32_sub(float a, float b) {
-    precise float r = a - b;
-    return r;
-}
-
-float vk_ieee_f32_mul(float a, float b) {
-    precise float r = a * b;
-    return r;
-}
-
 uint vk_ieee_f32_add_bits(uint a_bits, uint b_bits) {
     precise float r = uintBitsToFloat(a_bits) + uintBitsToFloat(b_bits);
-    return floatBitsToUint(r);
-}
-
-uint vk_ieee_f32_sub_bits(uint a_bits, uint b_bits) {
-    precise float r = uintBitsToFloat(a_bits) - uintBitsToFloat(b_bits);
     return floatBitsToUint(r);
 }
 
@@ -61,47 +41,9 @@ uint vk_ieee_f32_mul_bits(uint a_bits, uint b_bits) {
     return floatBitsToUint(r);
 }
 
-// Intra-256-col 4-block deterministic pairwise tree ((b0 + b1) + (b2 + b3)).
-uint b64_256_w8_tree_quad_f32_bits(uint b0, uint b1, uint b2, uint b3) {
-    precise float s01 = uintBitsToFloat(b0) + uintBitsToFloat(b1);
-    precise float s23 = uintBitsToFloat(b2) + uintBitsToFloat(b3);
-    precise float tot = s01 + s23;
-    return floatBitsToUint(tot);
-}
-
-int ieee_pow2_bits_to_exp2_int(uint bits, out bool is_zero) {
-    uint mag = bits & 0x7FFFFFFFu;
-    is_zero = (mag == 0u);
-    uint eraw = mag >> 23u;
-    uint safe_m = (mag != 0u) ? mag : 1u;
-    int sub_e = -118 - int(clz32_u32(safe_m));
-    return (eraw != 0u) ? (int(eraw) - 127) : sub_e;
-}
-
 // ============================================================================
 // 2. Non-FP32 StickyAccI64 Horner & Compact Scale Helpers (0 u128 Dependency)
 // ============================================================================
-
-StickyAccI64 horner_i64_rem8_to_sticky_vk(
-    Lsi4I64 dot_a,
-    uint rem8,
-    bool b0_any,
-    int sx16_exp,
-    int base_shift
-) {
-    if (!b0_any) {
-        return sticky_acc_i64_from_i64(dot_a, sx16_exp + base_shift);
-    }
-    Lsi4U64 lim53 = lsi4_u64_shl(lsi4_u64_one(), 53u);
-    if (!lsi4_u64_ge(lsi4_u64_abs_i64(dot_a), lim53)) {
-        Lsi4I64 comb = lsi4_i64_add(lsi4_i64_shl_safe(dot_a, 8u), lsi4_i64_from_i32(int(rem8)));
-        return sticky_acc_i64_from_i64(comb, sx16_exp - 8 + base_shift);
-    }
-    Lsi4I64 with_st = (rem8 != 0u)
-        ? lsi4_i64_from_uvec2(lsi4_i64_to_uvec2(dot_a) | uvec2(1u, 0u))
-        : dot_a;
-    return sticky_acc_i64_from_i64(with_st, sx16_exp + base_shift);
-}
 
 StickyAccI64 scale_i64_by_u32_vk(StickyAccI64 v, uint sig32_u, int exp_sc, uint neg_sc) {
     if (lsi4_i64_is_zero(v.acc) || sig32_u == 0u) {

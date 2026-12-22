@@ -208,10 +208,6 @@ def ensure_precomputed_companions(module: nn.Module, force: bool = False) -> Non
                 _store_nonpersistent_buffer(module, cache_attr, sc_f32)
 
 
-# Backward-compatible underscore alias preserved for callers importing `_ensure_precomputed_companions`.
-_ensure_precomputed_companions = ensure_precomputed_companions
-
-
 def clear_cached_companions(module: nn.Module) -> None:
     """
     Remove all pre-cached non-persistent scalar companion buffers from `module` prior to device
@@ -490,7 +486,6 @@ def resolve_exec_placement(
 __all__ = [
     "CACHED_COMPANION_BUFFERS",
     "COMPANION_ATTRS",
-    "_ensure_precomputed_companions",
     "build_aux_struct",
     "build_aux_struct_from_mapping",
     "clear_cached_companions",

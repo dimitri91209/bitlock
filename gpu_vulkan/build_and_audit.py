@@ -187,20 +187,18 @@ SQRT_ALLOWED_SHADERS = frozenset(
     }
 )
 
-# Universal Pure-Integer BF16 BF16 two-plane (subfmt 32) 13-Shader Blueprint (0 OpTypeFloat, 0 runtime int div,
-# <= 16,384 B shared memory across all valid Lean profiles including SG=8/16/32 & 5 HW CoopMat shapes)
+# Generic pure-integer BF16 utilities + 11 non-MoE subfmt 32 shaders retained temporarily
+# for mixed-dtype checkpoints (FP8/INT8/GPTQ/NVFP4 keep BF16 embed_tokens/lm_head on Lsi4ModelRunner).
+# The 3 MoE subfmt 32 shaders stay retired in gpu_vulkan/dead_shaders/.
 BF16_TWO_PLANE_SHADERS = frozenset(
     {
         "bf16_two_plane_act_slice.comp",
         "bf16_two_plane_act_norm_finalize.comp",
         "gemv_bf16_two_plane_sdot.comp",
         "gemv_bf16_two_plane_fused.comp",
-        "gemv_bf16_two_plane_fused_moe.comp",
         "gemm_bf16_two_plane_sint8_coop.comp",
-        "gemm_bf16_two_plane_sint8_coop_moe.comp",
         "epilogue_bf16_two_plane_csr_rne.comp",
         "bf16_two_plane_cold_uvec2.comp",
-        "bf16_two_plane_cold_moe_uvec2.comp",
         "embed_dequant_bf16_two_plane.comp",
         "funnel_bf16_two_plane_pass1_draft.comp",
         "funnel_bf16_two_plane_pass2a_max_lb.comp",
@@ -319,9 +317,6 @@ SHADER_VARIANTS: Dict[
         ("gemv_nvfp4_swiz_tier_c", ("LSI4_VK_USE_INT_DOT=0",), False, False, None),
     ),
     "gemv_prequant_vdot.comp": (
-        # Disabled: swizzled MODE == 0 moved to gemv_{fp8,int8,gptq,nvfp4}_fast.comp
-        # ("gemv_prequant_swiz_tier_b", ("LSI4_VK_GEMV_PQ_MODE=0", "LSI4_VK_USE_INT_DOT=1"), False, False, None),
-        # ("gemv_prequant_swiz_tier_c", ("LSI4_VK_GEMV_PQ_MODE=0", "LSI4_VK_USE_INT_DOT=0"), False, False, None),
         ("gemv_prequant_raw_tier_b", ("LSI4_VK_GEMV_PQ_MODE=1", "LSI4_VK_USE_INT_DOT=1"), False, False, None),
         ("gemv_prequant_raw_tier_c", ("LSI4_VK_GEMV_PQ_MODE=1", "LSI4_VK_USE_INT_DOT=0"), False, False, None),
     ),
@@ -468,7 +463,8 @@ SHADER_VARIANTS: Dict[
         ("elem_residual_and_fusion", ("LSI4_VK_ELEM_MODE=2",), False, False, None),
         ("moe_topk_router_and_argmax", ("LSI4_VK_ELEM_MODE=3",), False, False, None),
     ),
-    # Universal Pure-Integer BF16 BF16 two-plane (subfmt 32) 13-Shader Blueprint (UniversalVulkanRuntimeComplexity.lean)
+    # Non-MoE subfmt 32 shaders retained temporarily for mixed-dtype checkpoints (BF16 embed/lm_head)
+    # + generic pure-integer BF16 utilities; the 3 MoE subfmt 32 shaders stay in gpu_vulkan/dead_shaders/.
     "bf16_two_plane_act_slice.comp": (
         ("activation_bf16_two_plane_slice", (), True, False, None),
     ),
@@ -483,24 +479,14 @@ SHADER_VARIANTS: Dict[
         ("gemv_bf16_two_plane_fused_tier_b", ("LSI4_VK_USE_INT_DOT=1",), True, False, None),
         ("gemv_bf16_two_plane_fused_tier_c", ("LSI4_VK_USE_INT_DOT=0",), True, False, None),
     ),
-    "gemv_bf16_two_plane_fused_moe.comp": (
-        ("gemv_bf16_two_plane_fused_moe_tier_b", ("LSI4_VK_USE_INT_DOT=1",), True, False, None),
-        ("gemv_bf16_two_plane_fused_moe_tier_c", ("LSI4_VK_USE_INT_DOT=0",), True, False, None),
-    ),
     "gemm_bf16_two_plane_sint8_coop.comp": (
         ("gemm_bf16_two_plane_dense_coop", ("LSI4_VK_USE_INT_DOT=1",), True, False, ("desktop",)),
-    ),
-    "gemm_bf16_two_plane_sint8_coop_moe.comp": (
-        ("gemm_bf16_two_plane_dense_moe_coop", ("LSI4_VK_USE_INT_DOT=1",), True, False, ("desktop",)),
     ),
     "epilogue_bf16_two_plane_csr_rne.comp": (
         ("bf16_two_plane_epilogue_csr_rne", (), True, False, None),
     ),
     "bf16_two_plane_cold_uvec2.comp": (
         ("bf16_two_plane_cold_uvec2", (), True, False, None),
-    ),
-    "bf16_two_plane_cold_moe_uvec2.comp": (
-        ("bf16_two_plane_cold_moe_uvec2", (), True, False, None),
     ),
     "embed_dequant_bf16_two_plane.comp": (
         ("embed_gather_bf16_two_plane", ("LSI4_VK_BF16_TWO_PLANE_EMBED_MODE=0",), True, False, None),
@@ -2285,9 +2271,9 @@ layout(set = 0, binding = 1) writeonly buffer OutBuf { int y[]; } out_buf;
 void main() {
     uint lid = gl_LocalInvocationID.x;
     int h = blk64_h64_lane_i32(in_buf.x[lid], lid);
-    int s = vk_wg_reduce_sum_i32(h, lid);
+    uint s = vk_wg_reduce_max_u32(uint(h), lid);
     if (lid == 0u) {
-        out_buf.y[0] = s;
+        out_buf.y[0] = int(s);
     }
 }
 """
@@ -2325,7 +2311,7 @@ void main() {
             raise AssertionError(
                 f"[SELF-TEST FAIL] `clean_repo_spec_headers` expected PASS, got violations: {real_viols}"
             )
-        # s_wht_i32[256] (1024 B) + s_sg_red_i32[32] (128 B) -> >= 1152 B worst-case (<= 16,384 B)
+        # s_wht_i32[256] (1024 B) + s_sg_red_u32[32] (128 B) -> >= 1152 B worst-case (<= 16,384 B)
         assert int(real_rcpt["shared_memory_bytes"]) >= 1152, (
             f"Expected worst-case spec shared_memory_bytes >= 1152, got {real_rcpt['shared_memory_bytes']}"
         )

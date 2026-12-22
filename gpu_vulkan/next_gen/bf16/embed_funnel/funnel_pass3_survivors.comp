@@ -1,0 +1,392 @@
+// SPDX-License-Identifier: Apache-2.0
+// Production-Spec Stage E `funnel_pass3_survivors.comp` (Layout B, 112 B PC, SpecId 0..5)
+//   - 100% Pure Integer Core Vulkan 1.3 (0 OpTypeFloat, 0 Div, 0 Int64, 0 OpCapability DotProduct)
+//   - Subgroup-size agnostic (`S in {8, 16, 32, 64, 128}`) with `Pre-Sched VGPRs <= 24`, `LDS = 2,048 B`.
+//   - Lean 4.35.0 proved (`wave111_batched_funnel_tok_mask_preshift_and_chunked_prefix_exact`):
+//       * Subgroup-independent `blk = sg_id; blk < num_blk64; blk += num_sg` (`0` WG barriers in `blk` loop!).
+//       * Chunked `subgroupExclusiveAdd` prefix sum (`0` serial `tid == 0` 64-step prefix loop).
+//       * Pre-shifted signed weight `w_val * bitfieldExtract(act, sh8, 8)` (`|sum| <= 2,139,095,040 < 2^31`).
+//       * Per-row `tok_mask` sparse token evaluation (`surv_buf[16 + slot_stride + 16 + surv_idx]` for
+//         `N in [2..32]`), keeping VGPR `single_acc` fast-path when `popcount(tok_mask) == 1`.
+//   - Supports BOTH `PC_FLAG_PLANE_A_IS_S8` (coalesced 1-byte SINT8 Plane-A + O(1) u16 row offsets)
+//     AND bit-planar `6+4`/`8+2` (`Format 1` / `Format 2`).
+#version 460
+#extension GL_KHR_shader_subgroup_basic      : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_control_flow_attributes    : require
+
+#include "common_abi.glsl"
+#include "sticky_i64_uvec2.glsl"
+#include "chained_popcount.glsl"
+#include "centered_radix128.glsl"
+#include "row_csr_patch.glsl"
+
+NEXTGEN_DECLARE_LOCAL_SIZE_1D();
+
+// Layout B (6 SSBOs)
+layout(std430, binding = 0) readonly  buffer WeightBuf1   { uint data[]; } buf1;
+layout(std430, binding = 1) readonly  buffer WeightBuf2   { uint data[]; } buf2;
+layout(std430, binding = 2) readonly  buffer SlicedActBuf { uint data[]; } act_buf;
+layout(std430, binding = 3) readonly  buffer BiasScaleBuf { uint data[]; } bias_buf;
+layout(std430, binding = 4) writeonly buffer OutLogitsBuf { uint data[]; } out_buf;
+layout(std430, binding = 5) readonly  buffer SurvivorBuf  { uint data[]; } surv_buf;
+
+// Up to 4 subgroups per WG (`WG = clamp(S * 4, 64, 128).min(max_wg)` => `num_sg <= 4` on S=32!):
+//   smem_w_pack[4 * 64] = 1,024 B (packed weight metadata per subgroup: bit0=nz, bit1=sign, bits2..8=m7, bits9..13=dl)
+//   smem_sg_acc[4 * 16] = 1,024 B (per-subgroup StickyAccI64 for up to 16 tokens/chunk)
+// Total LDS = 2,048 B (`32` WGs/CU -> `VGPRs <= 48` at S=8,16,64 & `100%` max RDNA 4 occupancy!).
+shared uint  smem_w_pack[4u * 64u];
+shared uvec4 smem_sg_acc[4u * 16u];
+
+uint read_bits_b1(uint base_word, uint bit_off, uint nbits) {
+    if (nbits == 0u) return 0u;
+    uint w_idx = base_word + (bit_off >> 5u);
+    uint b_off = bit_off & 31u;
+    return extract_bits_pair(buf1.data[w_idx], buf1.data[w_idx + 1u], b_off, nbits);
+}
+
+uint read_bits_b2(uint base_word, uint bit_off, uint nbits) {
+    if (nbits == 0u) return 0u;
+    uint w_idx = base_word + (bit_off >> 5u);
+    uint b_off = bit_off & 31u;
+    return extract_bits_pair(buf2.data[w_idx], buf2.data[w_idx + 1u], b_off, nbits);
+}
+
+uint read_row_off10_b1(uint table_word, uint local_row) {
+    if (local_row == 0u) return 0u;
+    uint w = buf1.data[table_word + unpack_off10_word_idx(local_row)];
+    return unpack_off10_from_word(w, local_row);
+}
+
+uint read_row_off10_b2(uint table_word, uint local_row) {
+    if (local_row == 0u) return 0u;
+    uint w = buf2.data[table_word + unpack_off10_word_idx(local_row)];
+    return unpack_off10_from_word(w, local_row);
+}
+
+uint read_row_off12_b1(uint table_word, uint local_row) {
+    if (local_row == 0u) return 0u;
+    return read_bits_b1(table_word, (local_row - 1u) * 12u, 12u);
+}
+
+uint read_row_off16_b1(uint table_word, uint local_row) {
+    uint w = buf1.data[table_word + (local_row >> 1u)];
+    return (w >> ((local_row & 1u) << 4u)) & 0xFFFFu;
+}
+
+void main() {
+    uint surv_idx = gl_WorkGroupID.x;
+    uint surv_count = surv_buf.data[16u + 4u];
+    if (surv_idx >= surv_count || pc.N == 0u) return;
+
+    uint global_row = surv_buf.data[16u + 16u + surv_idx];
+    if (global_row >= pc.M) return;
+
+    uint tid        = gl_LocalInvocationID.x;
+    uint sg_id      = gl_SubgroupID;
+    uint lane       = gl_SubgroupInvocationID;
+    uint active_sgs = min(gl_NumSubgroups, 4u);
+    bool sg_active  = (sg_id < active_sgs);
+
+    uint slot_stride = pc.num_experts_or_survivors;
+    bool use_tok_mask = (pc.N >= 2u && pc.N <= 32u);
+    uint full_tok_mask = use_tok_mask
+        ? surv_buf.data[16u + slot_stride + 16u + surv_idx]
+        : ((pc.N == 1u) ? 1u : 0xFFFFFFFFu);
+
+    uint fmt             = pc_format_id();
+    bool is_mode_a       = (fmt == FMT_BF16_CHAINED_POPCOUNT_12OCT_SPLIT);
+    bool plane_a_is_8bit = (pc.flags & PC_FLAG_PLANE_A_IS_8BIT) != 0u;
+    bool plane_a_is_s8   = (pc.flags & PC_FLAG_PLANE_A_IS_S8) != 0u;
+    bool has_col_shift   = (pc.flags & PC_FLAG_HAS_COL_SHIFT) != 0u;
+
+    uint m_tile    = global_row >> 4u;
+    uint local_row = global_row & 15u;
+    uint pa_words_per_half = plane_a_is_8bit ? 8u : 6u;
+    uint pb_words_per_half = 10u - pa_words_per_half;
+    uint b1_hdr_words = is_mode_a ? 12u : 14u;
+    uint b2_hdr_words = 5u;
+
+    uint sg_w_base   = sg_id << 6u;
+    uint sg_acc_base = sg_id << 4u;
+
+    // Process tokens in chunks of up to 16 (1 chunk for all N <= 16 Verify!).
+    [[dont_unroll]] for (uint tok_lo = 0u; tok_lo < pc.N; tok_lo += 16u) {
+        uint tok_cnt = min(16u, pc.N - tok_lo);
+        uint chunk_mask = (pc.N <= 32u)
+            ? ((full_tok_mask >> tok_lo) & ((tok_cnt == 16u) ? 0xFFFFu : ((1u << tok_cnt) - 1u)))
+            : ((tok_cnt == 16u) ? 0xFFFFu : ((1u << tok_cnt) - 1u));
+        if (chunk_mask == 0u) continue;
+
+        bool single_tok = ((chunk_mask & (chunk_mask - 1u)) == 0u);
+        uint single_lt  = uint(findLSB(chunk_mask));
+
+        StickyAccI64 single_acc = sticky_i64_zero();
+        if (sg_active) {
+            if (!single_tok) {
+                [[dont_unroll]] for (uint l_init = lane; l_init < tok_cnt; l_init += SPEC_SG_SIZE) {
+                    smem_sg_acc[sg_acc_base + l_init] = sticky_i64_pack_uvec4(sticky_i64_zero());
+                }
+            }
+
+            // Subgroup-independent blk64 loop: ZERO WG barriers inside!
+            [[dont_unroll]] for (uint blk = sg_id; blk < pc.num_blk64; blk += active_sgs) {
+                uint tile_idx = m_tile * pc.num_blk64 + blk;
+                uint b1_word  = pc.buf1_tiles_data_u32 + buf1.data[pc.buf1_tile_off_u32 + tile_idx];
+                uint anchor_word    = buf1.data[b1_word + (local_row >> 2u)];
+                int  row_anchor_exp = int((anchor_word >> ((local_row & 3u) << 3u)) & 0xFFu) - 8;
+
+                // Decode this row's 64 weights ONCE for this subgroup using subgroup-local prefix sum.
+                if (plane_a_is_s8) {
+                    uint pa_row     = b1_word + 14u + (local_row << 4u);
+                    uint pb_base    = b1_word + 270u;
+                    uint row_pb_off = read_row_off16_b1(b1_word + 6u, local_row);
+                    uint running_off = 0u;
+                    [[dont_unroll]] for (uint col_base = 0u; col_base < 64u; col_base += SPEC_SG_SIZE) {
+                        uint col = col_base + lane;
+                        bool in_col = (col < 64u);
+                        int q_s8 = 0;
+                        uint rb = 0u;
+                        if (in_col) {
+                            q_s8 = unpack_i8_from_u32(buf1.data[pa_row + (col >> 2u)], col & 3u);
+                            if (q_s8 != 0) {
+                                uint q_mag = uint((q_s8 < 0) ? -q_s8 : q_s8);
+                                rb = 7u - uint(findMSB(q_mag));
+                            }
+                        }
+                        uint col_bit_off = running_off + subgroupExclusiveAdd(rb);
+                        running_off += subgroupAdd(rb);
+                        if (in_col) {
+                            uint w_pack = 0u;
+                            if (q_s8 != 0) {
+                                uint sb    = (q_s8 < 0) ? 1u : 0u;
+                                uint q_mag = uint((q_s8 < 0) ? -q_s8 : q_s8);
+                                uint msb   = uint(findMSB(q_mag));
+                                uint dl    = 6u - msb;
+                                uint rem   = read_bits_b1(pb_base, row_pb_off + col_bit_off, rb);
+                                uint m7    = ((q_mag << rb) | rem) & 0x7Fu;
+                                w_pack = 1u | (sb << 1u) | (m7 << 2u) | (dl << 9u);
+                            }
+                            smem_w_pack[sg_w_base + col] = w_pack;
+                        }
+                    }
+                } else {
+                    uint b2_word      = is_mode_a ? (pc.buf2_tiles_data_u32 + buf2.data[pc.buf2_tile_off_u32 + tile_idx]) : 0u;
+                    uint plane_a_base = b1_word + b1_hdr_words;
+                    uint submask_base = is_mode_a ? (plane_a_base + 32u * pa_words_per_half) : (plane_a_base + 320u);
+                    uint ext_base     = is_mode_a ? (b2_word + b2_hdr_words + 32u * pb_words_per_half) : submask_base;
+                    uint zero_esc_mask   = buf1.data[b1_word + 4u];
+                    uint use_delta4      = is_mode_a ? 0u : ((buf1.data[b1_word + 7u] >> local_row) & 1u);
+                    uint primary_delta   = use_delta4 << 2u;
+                    uint secondary_delta = 4u - primary_delta;
+                    uint m_lo0 = buf1.data[plane_a_base + (local_row << 1u) * pa_words_per_half + 1u]
+                               & buf1.data[plane_a_base + (local_row << 1u) * pa_words_per_half + 2u];
+                    uint esc_lo_cnt_h1 = uint(bitCount(m_lo0));
+                    uint row_sub_off, row_ext_off;
+                    if (is_mode_a) {
+                        row_sub_off = read_row_off10_b1(b1_word + 7u, local_row);
+                        row_ext_off = read_row_off10_b2(b2_word, local_row) * 3u;
+                    } else {
+                        row_sub_off = read_row_off12_b1(b1_word + 8u, local_row);
+                        uint m_hi0 = buf1.data[plane_a_base + ((local_row << 1u) | 1u) * pa_words_per_half + 1u]
+                                   & buf1.data[plane_a_base + ((local_row << 1u) | 1u) * pa_words_per_half + 2u];
+                        row_ext_off = row_sub_off + esc_lo_cnt_h1 + uint(bitCount(m_hi0));
+                    }
+                    uint row_zero_esc2 = (zero_esc_mask >> (local_row << 1u)) & 3u;
+                    uint sub_w0 = (row_zero_esc2 != 3u) ? read_bits_b1(submask_base, row_sub_off, 32u) : 0u;
+                    uint sub_w1 = (row_zero_esc2 != 3u) ? read_bits_b1(submask_base, row_sub_off + 32u, 32u) : 0u;
+                    uint sub_w0_cnt = uint(bitCount(sub_w0));
+
+                    [[dont_unroll]] for (uint col_base = 0u; col_base < 64u; col_base += SPEC_SG_SIZE) {
+                        uint col = col_base + lane;
+                        if (col < 64u) {
+                            uint half_idx = col >> 5u;
+                            uint b        = col & 31u;
+                            uint halfrow_id = (local_row << 1u) | half_idx;
+                            uint pa_half    = plane_a_base + halfrow_id * pa_words_per_half;
+                            uint pb_half    = is_mode_a ? (b2_word + b2_hdr_words + halfrow_id * pb_words_per_half)
+                                                        : (plane_a_base + 32u * pa_words_per_half + halfrow_id * pb_words_per_half);
+                            uint exp0_p = buf1.data[pa_half + 1u];
+                            uint exp1_p = buf1.data[pa_half + 2u];
+                            uint ec     = (((exp1_p >> b) & 1u) << 1u) | ((exp0_p >> b) & 1u);
+                            uint dl     = ec + 1u;
+                            bool is_z   = false;
+                            if (ec == 3u && ((zero_esc_mask >> halfrow_id) & 1u) == 0u) {
+                                uint esc_cur = exp0_p & exp1_p;
+                                uint rank    = uint(bitCount(esc_cur & ((1u << b) - 1u))) + (half_idx != 0u ? esc_lo_cnt_h1 : 0u);
+                                uint is_t2   = (((rank < 32u) ? sub_w0 : sub_w1) >> (rank & 31u)) & 1u;
+                                if (is_t2 == 0u) {
+                                    dl = primary_delta;
+                                } else {
+                                    uint t2_rank = (rank < 32u)
+                                        ? uint(bitCount(sub_w0 & ((1u << rank) - 1u)))
+                                        : (sub_w0_cnt + uint(bitCount(sub_w1 & ((1u << (rank - 32u)) - 1u))));
+                                    uint c3 = is_mode_a ? read_bits_b2(ext_base, row_ext_off + (t2_rank << 1u) + t2_rank, 3u)
+                                                        : read_bits_b1(ext_base, row_ext_off + (t2_rank << 1u) + t2_rank, 3u);
+                                    dl = decode_tier2_code3(c3, secondary_delta, is_z);
+                                }
+                            }
+                            uint w_pack = 0u;
+                            if (!is_z) {
+                                uint sb = (buf1.data[pa_half + 0u] >> b) & 1u;
+                                uint m7 = (((buf1.data[pa_half + 3u] >> b) & 1u) << 6u)
+                                        | (((buf1.data[pa_half + 4u] >> b) & 1u) << 5u)
+                                        | (((buf1.data[pa_half + 5u] >> b) & 1u) << 4u);
+                                if (plane_a_is_8bit) {
+                                    uint pb_w = is_mode_a ? buf2.data[pb_half + (b >> 4u)] : buf1.data[pb_half + (b >> 4u)];
+                                    m7 |= (((buf1.data[pa_half + 6u] >> b) & 1u) << 3u)
+                                        | (((buf1.data[pa_half + 7u] >> b) & 1u) << 2u)
+                                        | ((pb_w >> ((b & 15u) << 1u)) & 0x3u);
+                                } else {
+                                    uint pb_w = is_mode_a ? buf2.data[pb_half + (b >> 3u)] : buf1.data[pb_half + (b >> 3u)];
+                                    m7 |= (pb_w >> ((b & 7u) << 2u)) & 0xFu;
+                                }
+                                w_pack = 1u | (sb << 1u) | (m7 << 2u) | (dl << 9u);
+                            }
+                            smem_w_pack[sg_w_base + col] = w_pack;
+                        }
+                    }
+                }
+
+                // Iterate ONLY over active surviving tokens in chunk_mask!
+                uint tm = chunk_mask;
+                [[dont_unroll]] while (tm != 0u) {
+                    uint lt = uint(findLSB(tm));
+                    tm &= tm - 1u;
+                    uint tok      = tok_lo + lt;
+                    uint blk_idx  = tok * pc.num_blk64 + blk;
+                    uint act_base = blk_idx * B0_BLK_STRIDE_U32;
+                    uint act_wf   = act_buf.data[act_base + B0_OFF_HDR_U32 + 1u];
+                    if ((act_wf & ACT_FLAG_IS_ALL_ZERO) != 0u) continue;
+                    int block_max_exp = int(act_buf.data[act_base + B0_OFF_HDR_U32 + 0u]);
+                    bool has_b1 = (act_wf & ACT_FLAG_HAS_B1) != 0u;
+
+                    int p0_hi = 0, p0_lo = 0, p1_hi = 0, p1_lo = 0;
+                    uint b0_base = act_base + B0_OFF_HI_U32;
+                    uint b1_base = pc.act_b1_or_rem_u32 + blk_idx * B1_BLK_STRIDE_U32;
+                    [[dont_unroll]] for (uint col_base = 0u; col_base < 64u; col_base += SPEC_SG_SIZE) {
+                        uint col = col_base + lane;
+                        if (col < 64u) {
+                            uint wp = smem_w_pack[sg_w_base + col];
+                            if ((wp & 1u) != 0u) {
+                                uint m8   = 0x80u | ((wp >> 2u) & 0x7Fu);
+                                uint sh_t = 10u - ((wp >> 9u) & 31u);
+                                int  sm   = -int((wp >> 1u) & 1u);
+                                int w_val = ((int(m8) << sh_t) ^ sm) - sm;
+                                uint kw = col >> 2u;
+                                int sh8 = int((col & 3u) << 3u);
+                                p0_hi += w_val * bitfieldExtract(int(act_buf.data[b0_base + 0u  + kw]), sh8, 8);
+                                p0_lo += w_val * bitfieldExtract(int(act_buf.data[b0_base + 16u + kw]), sh8, 8);
+                                if (has_b1) {
+                                    p1_hi += w_val * bitfieldExtract(int(act_buf.data[b1_base + 0u  + kw]), sh8, 8);
+                                    p1_lo += w_val * bitfieldExtract(int(act_buf.data[b1_base + 16u + kw]), sh8, 8);
+                                }
+                            }
+                        }
+                    }
+                    int sum_h0 = subgroupAdd(p0_hi);
+                    int sum_l0 = subgroupAdd(p0_lo);
+                    int sum_h1 = has_b1 ? subgroupAdd(p1_hi) : 0;
+                    int sum_l1 = has_b1 ? subgroupAdd(p1_lo) : 0;
+
+                    if (lane == 0u) {
+                        StickyAccI64 total = single_tok ? single_acc : sticky_i64_unpack_uvec4(smem_sg_acc[sg_acc_base + lt]);
+                        uvec2 s64 = s64_add(s64_shl_small(s64_from_i32(sum_h0), 8u), s64_from_i32(sum_l0));
+                        int be = row_anchor_exp + block_max_exp - 285;
+                        if (has_b1) {
+                            uvec2 w1 = s64_add(s64_shl_small(s64_from_i32(sum_h1), 8u), s64_from_i32(sum_l1));
+                            s64 = s64_add(s64_shl_small(s64, 8u), w1);
+                            be -= 8;
+                        }
+                        if (s64.x != 0u || s64.y != 0u) {
+                            total = sticky_merge_i64(total, sticky_i64_from_s64(s64, be));
+                        }
+
+                        if ((act_wf & ACT_FLAG_HAS_COLD) != 0u) {
+                            uint xt_base = pc.act_xT_u32 + blk_idx * XT_BLK_STRIDE_U32;
+                            [[dont_unroll]] for (uint hi = 0u; hi < 2u; ++hi) {
+                                uint cw = act_buf.data[act_base + B0_OFF_HDR_U32 + 2u + hi];
+                                [[dont_unroll]] while (cw != 0u) {
+                                    uint cb = uint(findLSB(cw));
+                                    cw &= cw - 1u;
+                                    uint lane64 = (hi << 5u) | cb;
+                                    uint wp = smem_w_pack[sg_w_base + lane64];
+                                    if ((wp & 1u) != 0u) {
+                                        uint sb = (wp >> 1u) & 1u;
+                                        uint m7 = (wp >> 2u) & 0x7Fu;
+                                        uint dl = (wp >> 9u) & 31u;
+                                        uint xw  = act_buf.data[xt_base + XT_OFF_RAW16_U32 + (lane64 >> 1u)];
+                                        uint x16 = (xw >> ((lane64 & 1u) << 4u)) & 0xFFFFu;
+                                        StickyAccI64 xa = sticky_i64_from_bf16_bits(x16);
+                                        if ((xa.flags & STICKY64_FLAG_NONZERO) != 0u) {
+                                            int col_sh = has_col_shift
+                                                ? unpack_i8_from_u32(act_buf.data[xt_base + XT_OFF_COL_SHIFT_U32 + (lane64 >> 2u)], lane64 & 3u)
+                                                : 0;
+                                            StickyAccI64 pr;
+                                            pr.mag   = uvec2((0x80u | m7) * xa.mag.x, 0u);
+                                            pr.exp2  = (row_anchor_exp - int(dl) + col_sh - 134) + xa.exp2;
+                                            pr.flags = (sb ^ (xa.flags & STICKY64_FLAG_SIGN)) | STICKY64_FLAG_NONZERO;
+                                            total = sticky_merge_i64(total, pr);
+                                        } else if ((xa.flags & (STICKY64_FLAG_NAN | STICKY64_FLAG_POS_INF | STICKY64_FLAG_NEG_INF)) != 0u) {
+                                            if (sb != 0u && (xa.flags & STICKY64_FLAG_NAN) == 0u) {
+                                                xa.flags ^= (STICKY64_FLAG_POS_INF | STICKY64_FLAG_NEG_INF);
+                                            }
+                                            total = sticky_merge_i64(total, xa);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        if (single_tok) {
+                            single_acc = total;
+                        } else {
+                            smem_sg_acc[sg_acc_base + lt] = sticky_i64_pack_uvec4(total);
+                        }
+                    }
+                }
+            }
+
+            if (single_tok && lane == 0u) {
+                smem_sg_acc[sg_acc_base + single_lt] = sticky_i64_pack_uvec4(single_acc);
+            }
+        }
+        barrier();
+
+        // Single WG-end reduction across `active_sgs <= 16` subgroups + Row-CSR + bias + FP32 RNE!
+        if (tid < tok_cnt && (((chunk_mask >> tid) & 1u) != 0u)) {
+            uint tok = tok_lo + tid;
+            StickyAccI64 total = sticky_i64_zero();
+            [[dont_unroll]] for (uint s = 0u; s < active_sgs; ++s) {
+                StickyAccI64 part = sticky_i64_unpack_uvec4(smem_sg_acc[(s << 4u) + tid]);
+                if (part.flags != 0u) {
+                    total = sticky_merge_i64(total, part);
+                }
+            }
+            if (pc.buf1_csr_rowptr_u32 != 0xFFFFFFFFu) {
+                uint csr_chunks = csr_chunk_count_from_k(pc.K);
+                uint ptr_base   = pc.buf1_csr_rowptr_u32 + global_row * csr_chunks;
+                [[dont_unroll]] for (uint ch = 0u; ch < csr_chunks; ++ch) {
+                    uint cs = buf1.data[ptr_base + ch];
+                    uint ce = buf1.data[ptr_base + ch + 1u];
+                    uint col_base = ch << 16u;
+                    [[dont_unroll]] for (uint idx = cs; idx < ce; ++idx) {
+                        uint entry = buf1.data[pc.buf1_csr_entries_u32 + idx];
+                        uint col   = col_base + (entry & 0xFFFFu);
+                        uint blk   = col >> 6u;
+                        uint c_ln  = col & 63u;
+                        uint xt_b  = pc.act_xT_u32 + (tok * pc.num_blk64 + blk) * XT_BLK_STRIDE_U32 + XT_OFF_RAW16_U32;
+                        uint xw    = act_buf.data[xt_b + (c_ln >> 1u)];
+                        uint x16   = (xw >> ((c_ln & 1u) << 4u)) & 0xFFFFu;
+                        total = merge_bf16_csr_entry(total, entry, x16);
+                    }
+                }
+            }
+            if ((pc.flags & PC_FLAG_HAS_BIAS) != 0u) {
+                total = sticky_merge_i64(total, sticky_i64_from_fp32_bits(bias_buf.data[pc.bias_word_offset + global_row]));
+            }
+            out_buf.data[tok * pc.out_row_stride_u32 + global_row] = sticky_i64_to_fp32_rne(total);
+        }
+        barrier();
+    }
+}

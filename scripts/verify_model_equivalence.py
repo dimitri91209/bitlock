@@ -176,17 +176,6 @@ from lsi4_hf.options import (
     resolve_host_disabled_mask,
 )
 
-# Backward-compatible underscore aliases preserved for external callers importing from this script.
-_find_lsi4_bin = find_lsi4_bin
-_total_safetensors_bytes = total_safetensors_bytes
-_quantize_via_cli = quantize_checkpoint_via_cli
-_make_dst_suffix = make_quantized_dir_suffix
-_eval_prompts = eval_greedy_prompts
-_measure_decode_tok_s = measure_decode_tok_s
-_measure_graphed_decode_tok_s = measure_graphed_decode_tok_s
-_clipped_logit_gap = clipped_logit_gap
-_compare_outputs = compare_greedy_outputs
-
 ALL_FAMILIES = [
     "tinyllama_1_1b_fp32",
     "pythia_410m_fp16",

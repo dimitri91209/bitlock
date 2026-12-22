@@ -1091,9 +1091,6 @@ class _LibLsi4:
             ]
             c.lsi4_model_runner_benchmark_decode.restype = c_i32
 
-    # Backward-compatible alias preserved for internal callers referencing `_LibLsi4._bind`.
-    _bind = _setup_signatures
-
     def last_error(self) -> str:
         """
         Return the latest thread-local UTF-8 error message recorded by `liblsi4.so`.

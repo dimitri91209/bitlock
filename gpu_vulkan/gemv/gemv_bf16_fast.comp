@@ -367,50 +367,6 @@ void decode_bf16_sign_mant8_shift4_norm_prod_int(
     e_out = int((etp1 - nib) + max(x_exp, 1u)) - 268;
 }
 
-void accum_bf16_sign_mant8_shift4_norm_quad_u4_61oct_int(
-    uint et,
-    uvec2 vg,
-    uint nwg,
-    uvec4 xq,
-    inout StickyAccI64 cur,
-    inout uint sticky_dirty,
-    inout uint nf_t
-) {
-    uint nf_x = (((xq.x & 0x7F807F80u) + 0x00800080u)
-               | ((xq.y & 0x7F807F80u) + 0x00800080u)
-               | ((xq.z & 0x7F807F80u) + 0x00800080u)
-               | ((xq.w & 0x7F807F80u) + 0x00800080u)) & 0x80008000u;
-    if (nf_x != 0u) {
-        uvec4 wq = uvec4(
-            unpack_bf16_sign_mant8_shift4_swar_pair_u32(et, vg, nwg, 0u),
-            unpack_bf16_sign_mant8_shift4_swar_pair_u32(et, vg, nwg, 1u),
-            unpack_bf16_sign_mant8_shift4_swar_pair_u32(et, vg, nwg, 2u),
-            unpack_bf16_sign_mant8_shift4_swar_pair_u32(et, vg, nwg, 3u)
-        );
-        [[dont_unroll]] for (uint k2 = 0u; k2 < 8u; ++k2) {
-            uint ww = select_quad_u32_word_bf16(k2 >> 1u, wq);
-            uint xw = select_quad_u32_word_bf16(k2 >> 1u, xq);
-            uint sh16 = (k2 & 1u) << 4u;
-            accum_bf16_elem_61oct_int((ww >> sh16) & 0xFFFFu, (xw >> sh16) & 0xFFFFu, 0, cur, sticky_dirty, nf_t);
-        }
-        return;
-    }
-    if (nf_t != 0u) {
-        return;
-    }
-    uint etp1 = et + 1u;
-    int p0, e0, p1, e1, p2, e2, p3, e3, p4, e4, p5, e5, p6, e6, p7, e7;
-    decode_bf16_sign_mant8_shift4_norm_prod_int(etp1,  vg.x        & 0xFFu,  nwg         & 0xFu, xq.x & 0xFFFFu, p0, e0);
-    decode_bf16_sign_mant8_shift4_norm_prod_int(etp1, (vg.x >> 8u) & 0xFFu, (nwg >> 4u)  & 0xFu, xq.x >> 16u,    p1, e1);
-    decode_bf16_sign_mant8_shift4_norm_prod_int(etp1, (vg.x >> 16u) & 0xFFu,(nwg >> 8u)  & 0xFu, xq.y & 0xFFFFu, p2, e2);
-    decode_bf16_sign_mant8_shift4_norm_prod_int(etp1,  vg.x >> 24u,         (nwg >> 12u) & 0xFu, xq.y >> 16u,    p3, e3);
-    decode_bf16_sign_mant8_shift4_norm_prod_int(etp1,  vg.y        & 0xFFu, (nwg >> 16u) & 0xFu, xq.z & 0xFFFFu, p4, e4);
-    decode_bf16_sign_mant8_shift4_norm_prod_int(etp1, (vg.y >> 8u) & 0xFFu, (nwg >> 20u) & 0xFu, xq.z >> 16u,    p5, e5);
-    decode_bf16_sign_mant8_shift4_norm_prod_int(etp1, (vg.y >> 16u) & 0xFFu,(nwg >> 24u) & 0xFu, xq.w & 0xFFFFu, p6, e6);
-    decode_bf16_sign_mant8_shift4_norm_prod_int(etp1,  vg.y >> 24u,          nwg >> 28u,         xq.w >> 16u,    p7, e7);
-    accum_bf16_prods8_61oct_int(p0, e0, p1, e1, p2, e2, p3, e3, p4, e4, p5, e5, p6, e6, p7, e7, cur, sticky_dirty);
-}
-
 void accum_bf16_quad_u4_61oct_int(
     uvec4 wq,
     uvec4 xq,

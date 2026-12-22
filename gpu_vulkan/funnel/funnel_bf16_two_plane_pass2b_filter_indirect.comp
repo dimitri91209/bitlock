@@ -70,6 +70,7 @@ layout(push_constant) uniform PushConsts {
     uint n_tokens;
     uint rows_per_surv_wg;
     uint group_count_y;
+    uint is_f32_out;
 } push_consts;
 
 void main() {
@@ -113,7 +114,9 @@ void main() {
                         bf16_two_plane_decode_pos_f32_to_sticky_i64(xn)
                     );
                     StickyAccI64 ub_st = bf16_two_plane_add_up_sticky_i64(bf16_two_plane_unpack_dirty_record_16b(raw_rec).st, err_prod);
-                    uint ub_ord = bf16_two_plane_bf16_to_ordered_u32(bf16_two_plane_sticky_i64_to_bf16_rne_core13(ub_st));
+                    uint ub_ord = (push_consts.is_f32_out != 0u)
+                        ? bf16_two_plane_f32_to_ordered_u32(bf16_two_plane_sticky_i64_to_f32_rne_core13(ub_st))
+                        : bf16_two_plane_bf16_to_ordered_u32(bf16_two_plane_sticky_i64_to_bf16_rne_core13(ub_st));
                     if (max_lb_ord_buf.data[tok] <= ub_ord) {
                         keep = true;
                         break;

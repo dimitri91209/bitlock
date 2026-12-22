@@ -70,17 +70,86 @@ model = AutoModelForCausalLM.from_pretrained(
 
 ---
 
-## 2. Serving (`vLLM`, `Transformers Serve`, `OpenCode`, `Lemonade`)
+## 2. Serving (Native `bitlock --serve`, `vLLM`, `Transformers Serve`, `OpenCode`, `Lemonade`)
 
-Generate ready-to-run launcher scripts and JSON configs in one command:
+### Native Zero-Python Rust Server (`bitlock --serve`)
+
+Start the offline, single-binary OpenAI-compatible HTTP/1.1 + SSE server with an embedded browser chat UI (zero Python, zero npm/node build step, pre-vendored pure-Rust `tokenizers` + `minijinja`):
+
+```bash
+# Local desktop browser (opens http://127.0.0.1:8096 automatically with --open)
+LSI4_VULKAN_BIN_DIR="$PWD/gpu_vulkan/bin" \
+  ./engine/target/release/bitlock --serve \
+  --model ./models/Qwen3-8B-bitlock \
+  --models-dir ./models \
+  --max-seq-len 4096 \
+  --open
+
+# Home LAN / phone access (binds 0.0.0.0, prints http://<lan-ip>:<port>, no API key required)
+LSI4_VULKAN_BIN_DIR="$PWD/gpu_vulkan/bin" \
+  ./engine/target/release/bitlock --serve \
+  --models-dir ./models \
+  --lan --port 8096
+```
+
+**Endpoints:** `GET /` / `GET /index.html` (embedded browser UI: minimal text-only Landing page with cursor-lit hover lines & multi-dir picker, dynamic Quantize page with dtype-then-alphabetical codec list + inline warning icon, and v3 dark/OLED chat shell with `KV Cache: <used>/<cap>K`, native reasoning toggles & branching with overwrite confirmation modal), `OPTIONS *` (CORS), `GET /health`, `GET /v1/models`, `GET /v1/models/{id}`, `POST /v1/chat/completions`, `POST /v1/completions`, `GET /api/models`, `GET /api/status` (lock-free), `GET /api/ckpt-config`, `POST /api/ckpt-config` (persists server-wide disk cache defaults in OS config dir `bitlock/serve_defaults.json` for both new UI chats and OpenCode/external harnesses), `GET /api/model-dirs`, `POST /api/model-dirs`, `GET /api/quant-options` (excludes already BitLock-quantized checkpoints; individual `FormatId` overrides are currently disabled as `selectable: false` until exposed in `quantize-model`), `POST /api/quantize`, `GET /api/quantize/status`, `POST /api/quantize/cancel`, `POST /api/load`, `POST /api/unload`, `POST /api/stop` (lock-free `AtomicBool` cancel that stops the active turn in place without exiting).
+
+**`bitlock --serve` CLI Flags:**
+
+| Flag | Default | Description |
+| :--- | :--- | :--- |
+| `--serve` | — | Start the native Rust HTTP/SSE server and embedded chat UI. |
+| `--host <addr>` | `127.0.0.1` | Bind address for the HTTP server. |
+| `--port <N>` | `8096` | TCP port to listen on. |
+| `--lan` | `false` | Bind `0.0.0.0` for home LAN / phone access (open, no API key required) and print the LAN URL on startup. |
+| `--model <dir>` | *(optional)* | Pre-load a specific checkpoint directory on startup. |
+| `--models-dir <dir>` | *(repeatable)* | Scan one or more directories for `.safetensors` checkpoints shown in `/api/models` and the UI picker. |
+| `--max-seq-len <N>` | VRAM-aware auto | Static KV Cache Size in tokens (defaults to `min(model_max_position_embeddings, align_down_128(leftover_vram / kv_bytes_per_token))`; returns OpenAI `400 context_length_exceeded` if `prompt_tokens >= max_seq_len`). |
+| `--kv-dtype <dtype>` | `auto` | Native KV-cache precision (`auto`, `bf16`, `fp16`, `fp32`). Quantized options (`fp8`, `int8`, `int4`) are Roadmap `#3` and currently rejected. |
+| `--backend <name>` | `auto` | Execution backend (`auto`, `vulkan`, `hip`). |
+| `--ckpt-dir <dir>` | OS cache dir | Persistent KV disk checkpoint directory (`$XDG_CACHE_HOME/bitlock/kv_checkpoints` or `$HOME/.cache/...` on Linux/Android, `~/Library/Caches/bitlock/kv_checkpoints` on macOS, `%LOCALAPPDATA%\bitlock\kv_checkpoints` on Windows). |
+| `--max-slots <N>` | `8` | Maximum LRU conversation slots retained on disk (`0` disables KV disk caching). |
+| `--min-tokens <N>` | `4096` | Minimum conversation token count before writing a disk KV checkpoint. |
+| `--restore-threads <N>` | `5` | Parallel worker threads for chunked bulk KV checkpoint restore. |
+| `--verify-restore[=bool]` / `--no-verify-restore` | `true` | Re-gather and CRC32C-verify restored KV bytes against the committed header checksum. |
+| `--api-key <key>` | *(none)* | Optional Bearer authentication token (`Authorization: Bearer <key>`). Not required with `--lan`. |
+| `--open` | `false` | Open the served UI URL in the default browser (`xdg-open` / `open` / `cmd /C start`). |
+| `--report-out <path>` | *(none)* | Optional JSON output path for server startup/diagnostic reports. |
+
+### Updating Pre-Vendored Pure-Rust Tokenizer/Template Crates (`bitlock --update`)
+
+Normal builds stay **`100% --offline`** using `engine/vendor/` + `engine/.cargo/config.toml`. Only `bitlock --update` queries crates.io:
+
+```bash
+# Dry-run: check current vs. latest SemVer-compatible tokenizers / minijinja / minijinja-contrib
+./engine/target/release/bitlock --update --check
+
+# Update, refresh engine/vendor/, and rebuild release binaries without interactive prompt
+./engine/target/release/bitlock --update --yes
+```
+
+| Flag | Default | Description |
+| :--- | :--- | :--- |
+| `--update` | — | Check and update pre-vendored `tokenizers`, `minijinja`, and `minijinja-contrib`, refresh `engine/vendor/`, and rebuild offline. |
+| `--check` | `false` | Dry-run only: print the `package \| current \| latest` table and exit `0`. |
+| `--yes` | `false` | Skip the interactive `[y/N]` confirmation prompt. |
+
+### Generating Configs (`vLLM`, `Transformers Serve`, `OpenCode`, `Lemonade`)
+
+Generate ready-to-run launcher scripts and JSON configs in one command (pass `--native-serve` to point OpenCode at `bitlock --serve` instead of Python `transformers serve`):
 
 ```bash
 ./engine/target/release/bitlock emit-configs \
   --config bitlock.yaml \
   --model ./models/OLMoE-1B-7B-0924-Instruct-bitlock \
   --model-id olmoe-1b-7b-bitlock \
-  --backend vulkan --host 127.0.0.1 --port 8096 --out-dir runtime_configs
+  --backend vulkan --host 127.0.0.1 --port 8096 \
+  --native-serve --out-dir runtime_configs
 ```
+
+| Flag | Default | Description |
+| :--- | :--- | :--- |
+| `--native-serve` | `false` | Emit `run_bitlock_serve.{sh,ps1}` and point generated OpenCode configs at native `bitlock --serve` (`http://<host>:<port>/v1`). |
 
 - **`vLLM` (`integrations/lsi4_vllm`):** Serves `--quantization lsi4` using zero-copy Linux `DMA-BUF` PyTorch `<->` Vulkan memory sharing (`0` PCIe bounce copies):
   ```bash
@@ -89,7 +158,7 @@ Generate ready-to-run launcher scripts and JSON configs in one command:
     vllm serve ./models/OLMoE-1B-7B-0924-Instruct-bitlock \
     --quantization lsi4 --dtype bfloat16 --max-model-len 4096
   ```
-- **`Transformers Serve` / `OpenCode` / `Lemonade`:** Run `bash runtime_configs/run_transformers_lsi4_serve.sh` (or `pwsh runtime_configs/run_transformers_lsi4_serve.ps1` on Windows) and launch `OpenCode` via `bash runtime_configs/run_opencode_lsi4.sh` (`runtime_configs/xdg/opencode/opencode.json`) or `Lemonade` (`runtime_configs/register_lemonade_lsi4.sh`) against the local OpenAI-compatible endpoint. A standalone zero-Python Rust `bitlock serve` server is on the roadmap.
+- **`Transformers Serve` / `OpenCode` / `Lemonade`:** Run `bash runtime_configs/run_bitlock_serve.sh` (with `--native-serve`) or `bash runtime_configs/run_transformers_lsi4_serve.sh` (or `.ps1` on Windows), then launch `OpenCode` via `bash runtime_configs/run_opencode_lsi4.sh` (`runtime_configs/xdg/opencode/opencode.json`) or `Lemonade` (`runtime_configs/register_lemonade_lsi4.sh`).
 
 ---
 
@@ -123,7 +192,9 @@ Precedence order: `BITLOCK_*` env vars `<` `--config bitlock.yaml` `<` CLI flags
 - **`dequantize`** — Reconstruct bit-exact native `.safetensors` shards from a quantized checkpoint (`--max-memory`, `--threads`).
 - **`gpu-verify`** — Run built-in hardware dequant, `ExactFunnel`, `NVFP4`, and parity self-tests (`--backend vulkan|hip|both`).
 - **`model-bench`** — Pure-Rust `Lsi4ModelRunner` greedy generation and throughput benchmark (`--model`, `--backend vulkan`, `--graph`).
-- **`emit-configs`** — Generate `vLLM`, `Transformers Serve`, `OpenCode`, and `Lemonade` configs.
+- **`--serve`** — Start the native offline Rust OpenAI-compatible HTTP/SSE server and embedded browser chat UI (see [§2](#2-serving-native-bitlock---serve-vllm-transformers-serve-opencode-lemonade) for all serving and KV disk cache flags).
+- **`--update`** — Dry-run or update pre-vendored pure-Rust `tokenizers`, `minijinja`, and `minijinja-contrib` crates and rebuild offline (`--check`, `--yes`).
+- **`emit-configs`** — Generate `bitlock --serve` (`--native-serve`), `vLLM`, `Transformers Serve`, `OpenCode`, and `Lemonade` configs.
 - **`quantize` / `slice-safetensors` / `cpu-bench`** — Single-shard `.lsi4` stream quantizer, tensor slicing helper, and host codec microbenchmark.
 
 ### Accuracy & Output-Dtype Policies
@@ -197,10 +268,11 @@ Set relocation paths explicitly whenever moving binaries outside the repository 
 All components build completely offline:
 
 ```bash
-# 1. Compile & audit all 275 Vulkan 1.3 / SPIR-V 1.6 shaders (126 statically enforced / 153 actual 0-OpTypeFloat) + 27 self-tests
+# 1. Compile & audit all 268 legacy + 58 next_gen/bf16 Vulkan 1.3 / SPIR-V 1.6 shaders (326 active) + self-tests
 #    Requires: glslc, spirv-val, spirv-dis
 PYTHONDONTWRITEBYTECODE=1 python3 -B gpu_vulkan/build_and_audit.py --require-shaders
 PYTHONDONTWRITEBYTECODE=1 python3 -B gpu_vulkan/build_and_audit.py --self-test
+PYTHONDONTWRITEBYTECODE=1 python3 -B gpu_vulkan/next_gen/build_and_audit.py
 
 # 2. Build Rust CLI (`bitlock` / `lsi4`) & C-ABI library (`liblsi4.so`) + unit tests
 CARGO_BUILD_JOBS=8 cargo build --manifest-path engine/Cargo.toml --release --offline
@@ -210,7 +282,7 @@ LSI4_VULKAN_BIN_DIR="$PWD/gpu_vulkan/bin" CARGO_BUILD_JOBS=8 \
 # 3. (Optional — AMD RDNA 4 HIP) Audit all 119 RDNA 4 Wave32 .hsaco kernels
 PYTHONDONTWRITEBYTECODE=1 python3 -B gpu_amd/build_and_audit.py --rdna4-only
 
-# 4. (Optional — Lean 4.35.0) Cold-build & kernel-check all 633 theorems (Init-only, 0 sorryAx)
+# 4. (Optional — Lean 4.35.0) Cold-build & kernel-check all 742 theorems (Init-only, 0 sorryAx)
 (cd proofs && LEAN_NUM_THREADS=4 LAKE_JOBS=4 lake build --no-ansi && \
   LEAN_NUM_THREADS=4 lake env leanchecker --fresh LosslessSparseInt4)
 ```

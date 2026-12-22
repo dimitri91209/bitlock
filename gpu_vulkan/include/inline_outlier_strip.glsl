@@ -36,48 +36,12 @@ uint outlier_word_sign(uint lane_word) {
     return (lane_word >> LSI4_OUTLIER_WORD_SIGN_SHIFT) & 1u;
 }
 
-uint outlier_word_row(uint lane_word) {
-    return (lane_word >> LSI4_OUTLIER_WORD_ROW_SHIFT) & LSI4_OUTLIER_WORD_ROW_MASK;
-}
-
-uint outlier_word_col(uint lane_word) {
-    return (lane_word >> LSI4_OUTLIER_WORD_COL_SHIFT) & LSI4_OUTLIER_WORD_COL_MASK;
-}
-
 uint outlier_word_exp8(uint lane_word) {
     return (lane_word >> LSI4_OUTLIER_WORD_EXP8_SHIFT) & LSI4_OUTLIER_WORD_EXP8_MASK;
 }
 
 uint outlier_word_mant12(uint lane_word) {
     return lane_word & LSI4_OUTLIER_WORD_MANT12_MASK;
-}
-
-// Multiply an active dyadic outlier word against an already-unpacked ActDyadicElem in exact i64.
-StickyAccI64 eval_dyadic_outlier_word_x_act_elem_i64(
-    uint lane_word,
-    ActDyadicElem x_el,
-    inout uint any_nonfin
-) {
-    if (!outlier_word_is_active(lane_word)) {
-        return sticky_acc_i64_zero();
-    }
-    uint mant12 = outlier_word_mant12(lane_word);
-    if (mant12 == 0u) {
-        return sticky_acc_i64_zero();
-    }
-    if (x_el.nonfin != 0u) {
-        any_nonfin = 1u;
-        return sticky_acc_i64_zero();
-    }
-    if (x_el.sig24 == 0u) {
-        return sticky_acc_i64_zero();
-    }
-    uint eb = outlier_word_exp8(lane_word);
-    uint p_sign = outlier_word_sign(lane_word) ^ x_el.sign;
-    Lsi4U64 prod36 = lsi4_u64_mul_u32_u32(mant12, x_el.sig24);
-    int exp2 = (int(eb) - 138) + (x_el.exp_top - 23);
-    Lsi4I64 signed_prod = lsi4_i64_from_sign_mag(p_sign != 0u, prod36);
-    return StickyAccI64(signed_prod, exp2);
 }
 
 // Merge one pure-integer CSR outlier term (wb_f32_bits * xb_f32_bits) into StickyAccI64 + nonfin.

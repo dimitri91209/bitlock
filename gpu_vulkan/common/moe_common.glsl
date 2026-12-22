@@ -138,17 +138,6 @@ layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer Lsi
 
 #ifndef LSI4_VK_MOE_PURE_INT_ONLY
 
-float vk_moe_eval_post_scale_f32(uint ps_sig32, uint ps_exp_flags) {
-    uint flags = ps_exp_flags >> 16u;
-    if ((flags & LSI4_POST_SCALE_FLAG_ZERO) != 0u || ps_sig32 == 0u) {
-        return ((flags & LSI4_POST_SCALE_FLAG_NEGATIVE) != 0u) ? -0.0 : 0.0;
-    }
-    int exp2 = unpack_i16_from_lo16(ps_exp_flags);
-    uint sig24 = ps_sig32 >> 8u;
-    precise float mag = ldexp(float(sig24), exp2 - 24);
-    return ((flags & LSI4_POST_SCALE_FLAG_NEGATIVE) != 0u) ? -mag : mag;
-}
-
 // Hazard-free SwiGLU (silu(g) * u) rounded to inter_dtype (BF16 / FP16 / FP32):
 //   - 0 OpFDiv, 0 OpExtInst Fma, 0 Sqrt, 100% explicit `precise` (OpNoContraction).
 //   - Supports LSI4_VK_MOE_DTYPE_TORCH_STAGE_RNE matching OlmoeExperts / PyTorch per-stage rounding.

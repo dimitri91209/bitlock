@@ -1,0 +1,82 @@
+//! The `decoder` object, built straight into a `Decoder`.
+
+use super::normalizers::{read_prepend_scheme, read_replace_fields};
+use super::pre_tokenizers::read_char;
+use super::unsupported;
+use crate::json::Json;
+use tk_encode::Result;
+use tk_encode::decoders::BPEDecoder;
+use tk_encode::decoders::ByteFallback;
+use tk_encode::decoders::ByteLevelDecoder;
+use tk_encode::decoders::CTC;
+use tk_encode::decoders::Decoder;
+use tk_encode::decoders::Fuse;
+use tk_encode::decoders::MetaspaceDecoder;
+use tk_encode::decoders::ReplaceDecoder;
+use tk_encode::decoders::Strip as StripDecoder;
+use tk_encode::decoders::WordPiece as WordPieceDecoder;
+
+pub(super) fn read_replace_decoder(cfg: &Json<'_>) -> Result<ReplaceDecoder> {
+    let (pattern, content) = read_replace_fields(cfg)?;
+    ReplaceDecoder::new(pattern, content)
+}
+
+/// The decoder, as a [`Decoder`].
+pub(super) fn read_decoder(cfg: Option<&Json<'_>>) -> Result<Option<Decoder>> {
+    match cfg {
+        Some(cfg) => Ok(Some(read_one_decoder(cfg)?)),
+        None => Ok(None),
+    }
+}
+
+pub(super) fn read_one_decoder(cfg: &Json<'_>) -> Result<Decoder> {
+    let kind = cfg
+        .type_tag()
+        .ok_or_else(|| unsupported("a decoder with no `type`"))?;
+    let owner = format!("the `{kind}` decoder");
+
+    Ok(match kind {
+        "ByteLevel" => Decoder::ByteLevel(ByteLevelDecoder::new()),
+        "Replace" => Decoder::Replace(read_replace_decoder(cfg)?),
+        "ByteFallback" => Decoder::ByteFallback(ByteFallback::new()),
+        "Fuse" => Decoder::Fuse(Fuse::new()),
+        "Strip" => Decoder::Strip(StripDecoder::new(
+            read_char(cfg, "content")?,
+            cfg.need(&owner, "start", Json::as_usize)?,
+            cfg.need(&owner, "stop", Json::as_usize)?,
+        )),
+        // Spelled `BPEDecoder` in the file, unlike every other tag, which matches its type name.
+        "BPEDecoder" => Decoder::BPE(BPEDecoder::new(
+            cfg.need(&owner, "suffix", Json::as_str)?.to_string(),
+        )),
+        "WordPiece" => Decoder::WordPiece(WordPieceDecoder::new(
+            cfg.need(&owner, "prefix", Json::as_str)?.to_string(),
+            cfg.need(&owner, "cleanup", Json::as_bool)?,
+        )),
+        // `split` is ignored: it says how the *pre-tokenizer* cut the text, and decoding never
+        // looks at it.
+        "Metaspace" => Decoder::Metaspace(MetaspaceDecoder::new(
+            read_char(cfg, "replacement")?,
+            read_prepend_scheme(cfg, &owner, "prepend_scheme")?,
+        )),
+        "CTC" => Decoder::CTC(CTC::new(
+            cfg.need(&owner, "pad_token", Json::as_str)?.to_string(),
+            cfg.need(&owner, "word_delimiter_token", Json::as_str)?
+                .to_string(),
+            cfg.need(&owner, "cleanup", Json::as_bool)?,
+        )),
+        "Sequence" => {
+            let members = cfg
+                .field("decoders")
+                .and_then(Json::as_array)
+                .unwrap_or(&[]);
+            Decoder::Sequence(
+                members
+                    .iter()
+                    .map(read_one_decoder)
+                    .collect::<Result<Vec<_>>>()?,
+            )
+        }
+        other => return Err(unsupported(&format!("the `{other}` decoder"))),
+    })
+}

@@ -766,68 +766,6 @@ float eval_fp16_aligned_bkt1_blk64_cyclic(
     return (!row_active && !my_patched) ? cur_acc : acc_g;
 }
 
-uint count_inline_b1_lt(uint tile_id, uint inline_b1_cnt) {
-    uint rank_b1 = 0u;
-    if (inline_b1_cnt > 0u) {
-        rank_b1 += uint((push_consts.b1_tids01 & 0xFFFFu) < tile_id) + uint((push_consts.b1_tids01 >> 16u) < tile_id);
-        if (inline_b1_cnt > 2u) {
-            rank_b1 += uint((push_consts.b1_tids23 & 0xFFFFu) < tile_id) + uint((push_consts.b1_tids23 >> 16u) < tile_id);
-            if (inline_b1_cnt > 4u) {
-                rank_b1 += uint((push_consts.b1_tids45 & 0xFFFFu) < tile_id) + uint((push_consts.b1_tids45 >> 16u) < tile_id);
-                if (inline_b1_cnt > 6u) {
-                    rank_b1 += uint((push_consts.b1_tids67 & 0xFFFFu) < tile_id) + uint((push_consts.b1_tids67 >> 16u) < tile_id);
-                    if (inline_b1_cnt > 8u) {
-                        rank_b1 += uint((push_consts.b1_tids89 & 0xFFFFu) < tile_id) + uint((push_consts.b1_tids89 >> 16u) < tile_id);
-                        if (inline_b1_cnt > 10u) {
-                            rank_b1 += uint((push_consts.b1_tidsab & 0xFFFFu) < tile_id) + uint((push_consts.b1_tidsab >> 16u) < tile_id);
-                        }
-                    }
-                }
-            }
-        }
-    }
-    return rank_b1;
-}
-
-bool inline_tid_hits_sg(uint t16, uint base_tid0, uint num_b64, uint sg) {
-    uint rel = t16 - base_tid0;
-    return (rel < num_b64) && ((rel & 7u) == sg);
-}
-
-bool sg_hits_inline_b1(uint base_tid0, uint num_b64, uint sg, uint inline_b1_cnt) {
-    if (inline_b1_cnt == 0u) {
-        return false;
-    }
-    bool hit = inline_tid_hits_sg(push_consts.b1_tids01 & 0xFFFFu, base_tid0, num_b64, sg)
-        || inline_tid_hits_sg(push_consts.b1_tids01 >> 16u, base_tid0, num_b64, sg);
-    if (inline_b1_cnt > 2u) {
-        hit = hit
-            || inline_tid_hits_sg(push_consts.b1_tids23 & 0xFFFFu, base_tid0, num_b64, sg)
-            || inline_tid_hits_sg(push_consts.b1_tids23 >> 16u, base_tid0, num_b64, sg);
-        if (inline_b1_cnt > 4u) {
-            hit = hit
-                || inline_tid_hits_sg(push_consts.b1_tids45 & 0xFFFFu, base_tid0, num_b64, sg)
-                || inline_tid_hits_sg(push_consts.b1_tids45 >> 16u, base_tid0, num_b64, sg);
-            if (inline_b1_cnt > 6u) {
-                hit = hit
-                    || inline_tid_hits_sg(push_consts.b1_tids67 & 0xFFFFu, base_tid0, num_b64, sg)
-                    || inline_tid_hits_sg(push_consts.b1_tids67 >> 16u, base_tid0, num_b64, sg);
-                if (inline_b1_cnt > 8u) {
-                    hit = hit
-                        || inline_tid_hits_sg(push_consts.b1_tids89 & 0xFFFFu, base_tid0, num_b64, sg)
-                        || inline_tid_hits_sg(push_consts.b1_tids89 >> 16u, base_tid0, num_b64, sg);
-                    if (inline_b1_cnt > 10u) {
-                        hit = hit
-                            || inline_tid_hits_sg(push_consts.b1_tidsab & 0xFFFFu, base_tid0, num_b64, sg)
-                            || inline_tid_hits_sg(push_consts.b1_tidsab >> 16u, base_tid0, num_b64, sg);
-                    }
-                }
-            }
-        }
-    }
-    return hit;
-}
-
 void resolve_tier_a_tile_route(
     uint tile_id,
     bool use_pc_inline,

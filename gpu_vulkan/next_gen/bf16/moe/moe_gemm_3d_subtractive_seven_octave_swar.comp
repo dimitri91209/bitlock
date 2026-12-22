@@ -1,0 +1,10 @@
+// SPDX-License-Identifier: Apache-2.0
+// Universal Vulkan 1.3+ Subgroup-Agnostic Tier C (Core-1.3 SWAR) 3D MoE GEMM (Format 10 SubtractiveSevenOctave)
+//   Used by: engine/src/next_gen_runtime/subtractive_seven_octave/moe_dispatch.rs (`!use_coop && !has_int_dot`)
+//   Calls:   subtractive_seven_octave_verify_tier_bc.glsl (single-definition shared Tier B/C Verify+MoE body, 0 DotProduct ext)
+#version 460
+#extension GL_EXT_control_flow_attributes : require
+
+#define SUBTRACTIVE_TIER_BC_IS_MOE_3D 1
+#define SUBTRACTIVE_DOT4_I8(packed_a, packed_b) packed_4x8_signed_dot_alu((packed_a), (packed_b))
+#include "subtractive_seven_octave_verify_tier_bc.glsl"

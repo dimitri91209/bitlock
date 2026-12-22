@@ -121,12 +121,8 @@ from lsi4_hf.modules import Lsi4Embedding, Lsi4Linear, Lsi4MoeExperts
 from lsi4_hf.options import BACKEND_NAME_TO_CODE
 
 # Backward-compatible private aliases retained for any external caller importing from this script.
-_trim_host_heap = trim_host_heap
-_resolve_model_dtype = resolve_checkpoint_dtype
-_load_placed_model = load_placed_checkpoint
 _maybe_empty_cuda_cache = maybe_empty_cuda_cache
 _configure_backend_env = configure_runtime_backend_env
-_collect_cli_quantize_flags = collect_cli_quantize_flags
 
 
 def _audit_loaded_lsi4_model(model: torch.nn.Module) -> dict[str, Any]:

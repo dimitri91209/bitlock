@@ -549,17 +549,6 @@ StickyAccI64 eval_swiz_8col_all_limbs_sticky(
 
     uvec2 w_hi = uvec2(0u, 0u);
     uvec2 w_lo = uvec2(0u, 0u);
-#if 0
-    // Disabled: GPTQ/AWQ INT4 (`<= 2` limbs) never uses 3/4-limb subfmt 13/15/17.
-    uvec2 w_lo0 = uvec2(0u, 0u);
-    uvec2 w_lo00 = uvec2(0u, 0u);
-    if (allow_lo0_limbs) {
-        LSI4_UNPACK_SWIZZLED_TILE_8COL(
-            LSI4_GEMV_PLANES_READ, eff_sub, elem_dtype, weight_slice_off, aux_off,
-            g, lane32, id16, half16, w_hi, w_lo, w_lo0, w_lo00
-        );
-    } else
-#endif
     {
         LSI4_UNPACK_SWIZZLED_TILE_LE2LIMB_8COL(
             LSI4_GEMV_PLANES_READ, eff_sub, elem_dtype, weight_slice_off, aux_off,
@@ -570,12 +559,6 @@ StickyAccI64 eval_swiz_8col_all_limbs_sticky(
     uint n_limbs = 1u;
     if (pair_sc) {
         n_limbs = 2u;
-#if 0
-    } else if (allow_lo0_limbs && (limb_flags & LSI4_W_LIMB_HAS_LO00) != 0u) {
-        n_limbs = 4u;
-    } else if (allow_lo0_limbs && (limb_flags & LSI4_W_LIMB_HAS_LO0) != 0u) {
-        n_limbs = 3u;
-#endif
     } else if ((limb_flags & LSI4_W_LIMB_HAS_LO) != 0u) {
         n_limbs = 2u;
     }
@@ -588,15 +571,9 @@ StickyAccI64 eval_swiz_8col_all_limbs_sticky(
         if (pair_sc && ((li == 0u && !hi_nz) || (li == 1u && !lo_pair_nz))) {
             continue;
         }
-#if 0
-        uvec2 cur_w = (li == 0u) ? w_hi : ((li == 1u) ? w_lo : ((li == 2u) ? w_lo0 : w_lo00));
-        bool cur_uns = (li == 0u) ? false : ((li == 1u) ? lo_uns_1 : true);
-        int cur_exp = pair_sc ? 0 : ((li == 0u) ? extra_w_exp : ((li == 1u) ? lo_exp_1 : (extra_w_exp - int(li * 8u))));
-#else
         uvec2 cur_w = (li == 0u) ? w_hi : w_lo;
         bool cur_uns = (li == 0u) ? false : lo_uns_1;
         int cur_exp = pair_sc ? 0 : ((li == 0u) ? extra_w_exp : lo_exp_1);
-#endif
         StickyAccI64 limb_acc = eval_8col_w_limb_dot_act_sticky(cur_w, cur_uns, kw_slot, g, half16, cur_exp);
         if (pair_sc && !lsi4_i64_is_zero(limb_acc.acc)) {
             uint psc = (li == 0u) ? tile_sc_b : tile_lo_sc_b;

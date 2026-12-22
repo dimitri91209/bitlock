@@ -940,11 +940,6 @@ impl VulkanPipelineCache {
         }
         Ok(out)
     }
-
-    /// Number of compiled compute pipelines currently resident in the in-memory cache.
-    pub fn cached_pipeline_count(&self) -> usize {
-        self.pipelines.lock().unwrap().len()
-    }
 }
 
 impl Drop for VulkanPipelineCache {

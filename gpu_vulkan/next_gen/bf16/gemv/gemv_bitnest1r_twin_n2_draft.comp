@@ -1,0 +1,310 @@
+// SPDX-License-Identifier: Apache-2.0
+// Production BitNest-1R N = 2 Twin-Tree Draft GEMV (`5b + esc6` Radix-256 `draft_q6`, Wave32, 0 OpTypeFloat):
+//   - Reads `Buffer 1` (`5.355 bpw`) ONCE and evaluates `2` candidate branches (tokens `0` and `1`) simultaneously!
+//   - `0`-straddle `5`-bitplane coalesced `128 B` wave preload + `1` 32-word escape preload per tile
+//   - Branch-free 8-quad `OpSDot` base loop + shared sparse escape correction `(draft_q6 + 16) * act_byte_s8`
+//     backed by Lean 4 Theorem 8 (`draft_escape_correction_split_and_i32_partial_sum_exact`).
+//   - Spec 04 `B0_HI`-only `OpSDot` (`tile_base_exp2 = row_anchor_exp2 + act_block_exp2 - 264`)
+//
+// Used by: `engine/src/next_gen_runtime/dispatch_matrix.rs` (BitNest-1R `N = 2` Twin-Tree Draft).
+// Calls: `common_abi.glsl`, `sticky_i64_uvec2.glsl`, `centered_radix128.glsl`,
+//        `draft_bfp30_merge.glsl`, `bitnest1r_escape_code6.glsl`, `bitnest1r_draft_common.glsl`.
+#version 460
+#extension GL_KHR_shader_subgroup_basic      : require
+#extension GL_KHR_shader_subgroup_vote       : require
+#extension GL_KHR_shader_subgroup_ballot     : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle    : require
+#extension GL_EXT_integer_dot_product        : require
+#extension GL_EXT_control_flow_attributes    : require
+
+#include "common_abi.glsl"
+#include "sticky_i64_uvec2.glsl"
+#include "centered_radix128.glsl"
+#include "draft_bfp30_merge.glsl"
+#include "bitnest1r_escape_code6.glsl"
+#include "bitnest1r_draft_common.glsl"
+
+NEXTGEN_DECLARE_LOCAL_SIZE_1D();
+
+layout(std430, binding = 0) readonly  buffer WeightBuf1   { uint data[]; } buf1;
+layout(std430, binding = 1) readonly  buffer UnusedBuf2   { uint data[]; } buf2;
+layout(std430, binding = 2) readonly  buffer SlicedActBuf { uint data[]; } act_buf;
+layout(std430, binding = 3) readonly  buffer BiasScaleBuf { uint data[]; } bias_buf;
+layout(std430, binding = 4) writeonly buffer OutOrSplitK  { uint data[]; } out_buf;
+layout(std430, binding = 5) readonly  buffer AuxIdxBuf    { uint data[]; } aux_buf;
+
+shared int  smem_mantissa_tok0[8u * 16u];
+shared int  smem_exp2_tok0[8u * 16u];
+shared int  smem_mantissa_tok1[8u * 16u];
+shared int  smem_exp2_tok1[8u * 16u];
+shared uint smem_escape_preload[8u * 32u];
+shared uint smem_act_tok0_b0_hi[8u * 32u];
+shared uint smem_act_tok1_b0_hi[8u * 32u];
+shared uint smem_out_bf16[32]; // [0..15] = tok0, [16..31] = tok1
+
+void main() {
+    uint row_tile_idx = gl_WorkGroupID.x;
+    uint slice_idx    = gl_WorkGroupID.y;
+    uint token_pair   = gl_WorkGroupID.z;
+    uint tok0_idx     = token_pair << 1u;
+    if (row_tile_idx >= pc.num_m_tiles || tok0_idx >= pc.N) return;
+    bool has_tok1     = (tok0_idx + 1u < pc.N);
+    uint tok1_idx     = has_tok1 ? (tok0_idx + 1u) : tok0_idx;
+
+    uint local_thread_idx = gl_LocalInvocationID.x;
+    uint subgroup_idx     = subgroupBroadcastFirst(gl_SubgroupID);
+    uint lane_idx         = gl_SubgroupInvocationID;
+    uint num_subgroups    = subgroupBroadcastFirst(gl_NumSubgroups);
+
+    bool is_split_k     = (pc.flags & PC_FLAG_IS_SPLIT_K_PASS1) != 0u;
+    bool is_fp32_out    = (pc_out_dtype() == DTYPE_FP32);
+    uint blk_start      = is_split_k ? (slice_idx * pc.split_k_tiles_per_slice) : 0u;
+    uint blk_end        = is_split_k ? min(blk_start + pc.split_k_tiles_per_slice, pc.num_blk64) : pc.num_blk64;
+    uint group_k_blocks = max(pc.reserved_pad, 1u);
+    uint group_mask     = group_k_blocks - 1u;
+
+    uint row_limit      = min(16u, pc.M - (row_tile_idx << 4u));
+    uint tile_row_base  = row_tile_idx * pc.num_blk64;
+    uint k_half_idx     = lane_idx >> 4u;
+    uint act_quad_base  = k_half_idx << 3u;
+    uint buf1_last_word = max(buf1.data.length(), 1u) - 1u;
+    uint escape_lds_base = subgroup_idx << 5u;   // 32 words/subgroup (covers <= 992 escape bits)
+    uint act_lds_base    = subgroup_idx << 5u;   // 32 words/subgroup (0-branch write; [0..15] == [16..31])
+
+    int acc_mantissa_tok0 = 0;
+    int acc_exp2_tok0     = -1000000;
+    int acc_mantissa_tok1 = 0;
+    int acc_exp2_tok1     = -1000000;
+
+    uint first_group_hdr = blk_start & ~group_mask;
+    uint super_stride    = num_subgroups * group_k_blocks;
+    uint last_blk_idx    = (blk_end > 0u) ? (blk_end - 1u) : 0u;
+    [[dont_unroll]] for (uint group_hdr = first_group_hdr + subgroup_idx * group_k_blocks; group_hdr < blk_end; group_hdr += super_stride) {
+        uint sub_start = max(group_hdr, blk_start);
+        uint sub_end   = min(group_hdr + group_k_blocks, blk_end);
+
+        uint group_hdr_off   = subgroupBroadcastFirst(buf1.data[pc.buf1_tile_off_u32 + tile_row_base + group_hdr]);
+        uint anchor_base     = pc.buf1_tiles_data_u32 + group_hdr_off;
+        uint anchor_word     = buf1.data[anchor_base + ((lane_idx & 15u) >> 2u)];
+        int  row_anchor_exp2 = int((anchor_word >> ((lane_idx & 3u) << 3u)) & 0xFFu) - 8;
+
+        uint next_tile_off   = (sub_start == group_hdr)
+            ? group_hdr_off
+            : subgroupBroadcastFirst(buf1.data[pc.buf1_tile_off_u32 + tile_row_base + sub_start]);
+
+        [[dont_unroll]] for (uint blk = sub_start; blk < sub_end; ++blk) {
+            uint cur_tile_off = next_tile_off;
+            if (blk + 1u < sub_end) {
+                next_tile_off = subgroupBroadcastFirst(buf1.data[pc.buf1_tile_off_u32 + tile_row_base + min(blk + 1u, last_blk_idx)]);
+            }
+            uint act_tok0_base = subgroupBroadcastFirst((tok0_idx * pc.num_blk64 + blk) * B0_BLK_STRIDE_U32);
+            uint act_tok1_base = subgroupBroadcastFirst((tok1_idx * pc.num_blk64 + blk) * B0_BLK_STRIDE_U32);
+            uint act_tok0_flag = subgroupBroadcastFirst(act_buf.data[act_tok0_base + B0_OFF_HDR_U32 + 1u]);
+            uint act_tok1_flag = has_tok1 ? subgroupBroadcastFirst(act_buf.data[act_tok1_base + B0_OFF_HDR_U32 + 1u]) : ACT_FLAG_IS_ALL_ZERO;
+            if (((act_tok0_flag & ACT_FLAG_IS_ALL_ZERO) != 0u) && ((act_tok1_flag & ACT_FLAG_IS_ALL_ZERO) != 0u)) {
+                continue;
+            }
+            int  act_tok0_exp2      = int(subgroupBroadcastFirst(act_buf.data[act_tok0_base + B0_OFF_HDR_U32 + 0u]));
+            int  act_tok1_exp2      = int(subgroupBroadcastFirst(act_buf.data[act_tok1_base + B0_OFF_HDR_U32 + 0u]));
+            // Single unbroken 8-load clause: 2x B0_HI + 5x 128 B bitplanes + 1x 128 B (32-word) escape preload!
+            uint act_tok0_b0_hi_word = act_buf.data[act_tok0_base + B0_OFF_HI_U32 + (lane_idx & 15u)];
+            uint act_tok1_b0_hi_word = has_tok1 ? act_buf.data[act_tok1_base + B0_OFF_HI_U32 + (lane_idx & 15u)] : 0u;
+            uint tile_word_base      = pc.buf1_tiles_data_u32 + cur_tile_off;
+            uint body_base           = tile_word_base + ((blk == group_hdr) ? 4u : 0u);
+            uint escape_base         = body_base + 160u;
+            uint plane_bit0          = buf1.data[body_base + 0u   + lane_idx];
+            uint plane_bit1          = buf1.data[body_base + 32u  + lane_idx];
+            uint plane_bit2          = buf1.data[body_base + 64u  + lane_idx];
+            uint plane_bit3          = buf1.data[body_base + 96u  + lane_idx];
+            uint plane_bit4          = buf1.data[body_base + 128u + lane_idx];
+            uint escape_preload_word = buf1.data[min(escape_base + lane_idx, buf1_last_word)];
+            smem_act_tok0_b0_hi[act_lds_base + lane_idx]    = act_tok0_b0_hi_word;
+            smem_act_tok1_b0_hi[act_lds_base + lane_idx]    = act_tok1_b0_hi_word;
+            smem_escape_preload[escape_lds_base + lane_idx] = escape_preload_word;
+
+            uint escape_mask         = plane_bit4 & ~(plane_bit3 | plane_bit2 | plane_bit1 | plane_bit0);
+            uint lane_escape_bits    = uint(bitCount(escape_mask)) * 6u;
+            uint escape_bit_cursor   = subgroupExclusiveAdd(lane_escape_bits);
+            uint total_escape_bits   = subgroupBroadcast(escape_bit_cursor + lane_escape_bits, gl_SubgroupSize - 1u);
+            bool escape_fits_preload = (total_escape_bits <= 992u);
+
+            // Phase 1: Branch-free 8-quad OpSDot base loop shared across both candidate tokens.
+            int half_dot_tok0 = 0;
+            int half_dot_tok1 = 0;
+            [[dont_unroll]] for (uint quad_idx = 0u; quad_idx < 8u; ++quad_idx) {
+                uint packed_q6_s8x4 = bitnest1r_transpose_5bitplanes_to_sint8x4(
+                    plane_bit0, plane_bit1, plane_bit2, plane_bit3, plane_bit4
+                );
+                plane_bit0 >>= 4u;
+                plane_bit1 >>= 4u;
+                plane_bit2 >>= 4u;
+                plane_bit3 >>= 4u;
+                plane_bit4 >>= 4u;
+
+                uint act_tok0_word = subgroupShuffle(act_tok0_b0_hi_word, act_quad_base + quad_idx);
+                uint act_tok1_word = subgroupShuffle(act_tok1_b0_hi_word, act_quad_base + quad_idx);
+                half_dot_tok0 += dotPacked4x8EXT(int(packed_q6_s8x4), int(act_tok0_word));
+                half_dot_tok1 += dotPacked4x8EXT(int(packed_q6_s8x4), int(act_tok1_word));
+            }
+
+            // Phase 2: Shared sparse escape correction via sliding 2-word register bit-buffer + 1-cycle OpSDot (Lean Theorem 8).
+            if (total_escape_bits != 0u) {
+                subgroupMemoryBarrierShared();
+                if (escape_fits_preload) {
+                    if (escape_mask != 0u) {
+                        uint escape_word_idx  = escape_bit_cursor >> 5u;
+                        uint escape_bit_shift = escape_bit_cursor & 31u;
+                        uint escape_low_word  = smem_escape_preload[escape_lds_base + escape_word_idx];
+                        uint escape_high_word = smem_escape_preload[escape_lds_base + min(escape_word_idx + 1u, 31u)];
+                        [[dont_unroll]] while (escape_mask != 0u) {
+                            uint escape_col    = uint(findLSB(escape_mask));
+                            escape_mask       &= (escape_mask - 1u);
+                            uint escape_code6  = extract_escape_code6(escape_low_word, escape_high_word, escape_bit_shift);
+                            uint escape_delta  = uint(draft_q6_from_escape_code6(escape_code6) + 16) & 0xFFu;
+                            uint act_quad_slot = act_lds_base + act_quad_base + (escape_col >> 2u);
+                            uint byte_bit_off  = (escape_col & 3u) << 3u;
+                            uint act_tok0_u8   = (smem_act_tok0_b0_hi[act_quad_slot] >> byte_bit_off) & 0xFFu;
+                            uint act_tok1_u8   = (smem_act_tok1_b0_hi[act_quad_slot] >> byte_bit_off) & 0xFFu;
+                            half_dot_tok0     += dotPacked4x8EXT(int(escape_delta), int(act_tok0_u8));
+                            half_dot_tok1     += dotPacked4x8EXT(int(escape_delta), int(act_tok1_u8));
+                            escape_bit_shift  += 6u;
+                            if (escape_bit_shift >= 32u && escape_mask != 0u) {
+                                escape_bit_shift -= 32u;
+                                escape_word_idx  += 1u;
+                                escape_low_word   = escape_high_word;
+                                escape_high_word  = smem_escape_preload[escape_lds_base + min(escape_word_idx + 1u, 31u)];
+                            }
+                        }
+                    }
+                } else if (escape_mask != 0u) {
+                    uint escape_word_idx  = escape_bit_cursor >> 5u;
+                    uint escape_bit_shift = escape_bit_cursor & 31u;
+                    uint escape_low_word  = buf1.data[min(escape_base + escape_word_idx, buf1_last_word)];
+                    uint escape_high_word = buf1.data[min(escape_base + escape_word_idx + 1u, buf1_last_word)];
+                    [[dont_unroll]] while (escape_mask != 0u) {
+                        uint escape_col    = uint(findLSB(escape_mask));
+                        escape_mask       &= (escape_mask - 1u);
+                        uint escape_code6  = extract_escape_code6(escape_low_word, escape_high_word, escape_bit_shift);
+                        uint escape_delta  = uint(draft_q6_from_escape_code6(escape_code6) + 16) & 0xFFu;
+                        uint act_quad_slot = act_lds_base + act_quad_base + (escape_col >> 2u);
+                        uint byte_bit_off  = (escape_col & 3u) << 3u;
+                        uint act_tok0_u8   = (smem_act_tok0_b0_hi[act_quad_slot] >> byte_bit_off) & 0xFFu;
+                        uint act_tok1_u8   = (smem_act_tok1_b0_hi[act_quad_slot] >> byte_bit_off) & 0xFFu;
+                        half_dot_tok0     += dotPacked4x8EXT(int(escape_delta), int(act_tok0_u8));
+                        half_dot_tok1     += dotPacked4x8EXT(int(escape_delta), int(act_tok1_u8));
+                        escape_bit_shift  += 6u;
+                        if (escape_bit_shift >= 32u && escape_mask != 0u) {
+                            escape_bit_shift -= 32u;
+                            escape_word_idx  += 1u;
+                            escape_low_word   = escape_high_word;
+                            escape_high_word  = buf1.data[min(escape_base + escape_word_idx + 1u, buf1_last_word)];
+                        }
+                    }
+                }
+            }
+
+            int full_dot_tok0 = half_dot_tok0 + ((gl_SubgroupSize >= 32u) ? subgroupShuffleXor(half_dot_tok0, 16u) : 0);
+            int full_dot_tok1 = half_dot_tok1 + ((gl_SubgroupSize >= 32u) ? subgroupShuffleXor(half_dot_tok1, 16u) : 0);
+            if (lane_idx < row_limit) {
+                draft_bfp30_merge(acc_mantissa_tok0, acc_exp2_tok0, full_dot_tok0, row_anchor_exp2 + act_tok0_exp2 - 264);
+                if (has_tok1) {
+                    draft_bfp30_merge(acc_mantissa_tok1, acc_exp2_tok1, full_dot_tok1, row_anchor_exp2 + act_tok1_exp2 - 264);
+                }
+            }
+        }
+    }
+
+    if (lane_idx < 16u) {
+        uint reduce_slot = (subgroup_idx << 4u) + lane_idx;
+        smem_mantissa_tok0[reduce_slot] = (lane_idx < row_limit) ? acc_mantissa_tok0 : 0;
+        smem_exp2_tok0[reduce_slot]     = acc_exp2_tok0;
+        smem_mantissa_tok1[reduce_slot] = (lane_idx < row_limit && has_tok1) ? acc_mantissa_tok1 : 0;
+        smem_exp2_tok1[reduce_slot]     = acc_exp2_tok1;
+    }
+    barrier();
+
+    [[dont_unroll]] for (uint stride = 4u; stride >= 2u; stride >>= 1u) {
+        if (num_subgroups > stride) {
+            if (local_thread_idx < (stride << 4u)) {
+                uint row_in_tile   = local_thread_idx & 15u;
+                uint subgroup_slot = local_thread_idx >> 4u;
+                if (subgroup_slot + stride < num_subgroups) {
+                    uint dst_slot = (subgroup_slot << 4u) + row_in_tile;
+                    uint src_slot = ((subgroup_slot + stride) << 4u) + row_in_tile;
+                    int dst_mantissa_tok0 = smem_mantissa_tok0[dst_slot];
+                    int dst_exp2_tok0     = smem_exp2_tok0[dst_slot];
+                    draft_bfp30_merge(dst_mantissa_tok0, dst_exp2_tok0, smem_mantissa_tok0[src_slot], smem_exp2_tok0[src_slot]);
+                    smem_mantissa_tok0[dst_slot] = dst_mantissa_tok0;
+                    smem_exp2_tok0[dst_slot]     = dst_exp2_tok0;
+                    if (has_tok1) {
+                        int dst_mantissa_tok1 = smem_mantissa_tok1[dst_slot];
+                        int dst_exp2_tok1     = smem_exp2_tok1[dst_slot];
+                        draft_bfp30_merge(dst_mantissa_tok1, dst_exp2_tok1, smem_mantissa_tok1[src_slot], smem_exp2_tok1[src_slot]);
+                        smem_mantissa_tok1[dst_slot] = dst_mantissa_tok1;
+                        smem_exp2_tok1[dst_slot]     = dst_exp2_tok1;
+                    }
+                }
+            }
+            barrier();
+        }
+    }
+
+    if (local_thread_idx < 32u) {
+        uint tok_slot   = local_thread_idx >> 4u; // 0 or 1
+        uint row_local  = local_thread_idx & 15u;
+        uint global_row = (row_tile_idx << 4u) + row_local;
+        uint target_tok = (tok_slot == 0u) ? tok0_idx : tok1_idx;
+        if (global_row < pc.M && (tok_slot == 0u || has_tok1)) {
+            int row_mantissa = (tok_slot == 0u) ? smem_mantissa_tok0[row_local] : smem_mantissa_tok1[row_local];
+            int row_exp2     = (tok_slot == 0u) ? smem_exp2_tok0[row_local]     : smem_exp2_tok1[row_local];
+            if (num_subgroups > 1u) {
+                int add_mantissa = (tok_slot == 0u) ? smem_mantissa_tok0[16u + row_local] : smem_mantissa_tok1[16u + row_local];
+                int add_exp2     = (tok_slot == 0u) ? smem_exp2_tok0[16u + row_local]     : smem_exp2_tok1[16u + row_local];
+                draft_bfp30_merge(row_mantissa, row_exp2, add_mantissa, add_exp2);
+            }
+            StickyAccI64 row_acc = (row_mantissa != 0)
+                ? sticky_i64_from_s64(s64_from_i32(row_mantissa), row_exp2)
+                : sticky_i64_zero();
+            if (is_split_k) {
+                uint  out_idx      = ((target_tok * pc.M + global_row) * pc.split_k_slices + slice_idx) << 2u;
+                uvec4 packed_uvec4 = sticky_i64_pack_uvec4(row_acc);
+                out_buf.data[out_idx + 0u] = packed_uvec4.x;
+                out_buf.data[out_idx + 1u] = packed_uvec4.y;
+                out_buf.data[out_idx + 2u] = packed_uvec4.z;
+                out_buf.data[out_idx + 3u] = packed_uvec4.w;
+            } else {
+                if ((pc.flags & PC_FLAG_HAS_BIAS) != 0u) {
+                    StickyAccI64 bias_acc;
+                    if (is_fp32_out) {
+                        bias_acc = sticky_i64_from_fp32_bits(bias_buf.data[pc.bias_word_offset + global_row]);
+                    } else {
+                        uint bias_word = bias_buf.data[pc.bias_word_offset + (global_row >> 1u)];
+                        bias_acc = sticky_i64_from_bf16_bits((bias_word >> ((global_row & 1u) << 4u)) & 0xFFFFu);
+                    }
+                    row_acc = sticky_merge_i64(row_acc, bias_acc);
+                }
+                if (is_fp32_out) {
+                    out_buf.data[(pc.token_offset + target_tok) * pc.out_row_stride_u32 + global_row] = sticky_i64_to_fp32_rne(row_acc);
+                } else {
+                    smem_out_bf16[local_thread_idx] = sticky_i64_to_bf16_rne(row_acc);
+                }
+            }
+        }
+    }
+    if (!is_split_k && !is_fp32_out) {
+        barrier();
+        if (local_thread_idx < 16u) {
+            uint tok_slot   = local_thread_idx >> 3u;
+            uint pair_idx   = local_thread_idx & 7u;
+            uint row_even   = (row_tile_idx << 4u) + (pair_idx << 1u);
+            uint target_tok = (tok_slot == 0u) ? tok0_idx : tok1_idx;
+            if (row_even < pc.M && (tok_slot == 0u || has_tok1)) {
+                uint smem_base = (tok_slot << 4u) + (pair_idx << 1u);
+                uint low_bf16  = smem_out_bf16[smem_base];
+                uint high_bf16 = (row_even + 1u < pc.M) ? smem_out_bf16[smem_base | 1u] : 0u;
+                out_buf.data[(pc.token_offset + target_tok) * pc.out_row_stride_u32 + (row_tile_idx << 3u) + pair_idx] = low_bf16 | (high_bf16 << 16u);
+            }
+        }
+    }
+}

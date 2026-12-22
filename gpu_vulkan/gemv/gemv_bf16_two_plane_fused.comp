@@ -133,7 +133,9 @@ void main() {
     uint wg_row_stride = gl_NumWorkGroups.x * FUSED_WG_ROWS;
     uint m_pad16 = (push_consts.M + 15u) & ~15u;
     uint num_chunks_64k = (push_consts.K > 0u) ? ((push_consts.K + 65535u) >> 16u) : 0u;
-    bool can_pair_base = (push_consts.use_surv_rows == 0u) && ((push_consts.M & 1u) == 0u);
+    bool use_surv = (push_consts.use_surv_rows & 1u) != 0u;
+    bool is_f32_out = (push_consts.use_surv_rows & 2u) != 0u;
+    bool can_pair_base = (!use_surv) && (!is_f32_out) && ((push_consts.M & 1u) == 0u);
     uint k_group_stride = FUSED_K_SPLITS << 2u;
 
     if (push_consts.n_tokens == 0u || push_consts.n_rows_out == 0u) {
@@ -146,13 +148,13 @@ void main() {
 
         [[dont_unroll]]
         for (uint row_base = gl_WorkGroupID.x * FUSED_WG_ROWS; row_base < push_consts.n_rows_out; row_base += wg_row_stride) {
-            if (push_consts.use_surv_rows != 0u && surv_rows_buf.data[row_base] >= push_consts.M) {
+            if (use_surv && surv_rows_buf.data[row_base] >= push_consts.M) {
                 break;
             }
             uint row_slot = row_base + r_wg;
             uint row = 0xFFFFFFFFu;
             if (row_slot < push_consts.n_rows_out) {
-                uint r = (push_consts.use_surv_rows != 0u) ? surv_rows_buf.data[row_slot] : row_slot;
+                uint r = use_surv ? surv_rows_buf.data[row_slot] : row_slot;
                 if (r < push_consts.M) {
                     row = r;
                 }
@@ -404,7 +406,7 @@ void main() {
             uint bf16_out = 0u;
 
             if (lid < FUSED_WG_ROWS && r_out_slot < push_consts.n_rows_out) {
-                r_out = (push_consts.use_surv_rows != 0u) ? surv_rows_buf.data[r_out_slot] : r_out_slot;
+                r_out = use_surv ? surv_rows_buf.data[r_out_slot] : r_out_slot;
                 if (r_out < push_consts.M) {
                     uint wg_nf = 0u;
                     [[dont_unroll]]
@@ -424,10 +426,14 @@ void main() {
                         }
                         if (fin_rec.nonfin != 0u) {
                             emit_hot = true;
-                            bf16_out = bf16_two_plane_sticky_i64_to_bf16_with_nonfin(sticky_acc_i64_zero(), fin_rec.nonfin);
-                        } else if (bf16_two_plane_voronoi_dirty_gate_core13(fin_rec)) {
+                            bf16_out = is_f32_out
+                                ? bf16_two_plane_sticky_i64_to_f32_with_nonfin(sticky_acc_i64_zero(), fin_rec.nonfin)
+                                : bf16_two_plane_sticky_i64_to_bf16_with_nonfin(sticky_acc_i64_zero(), fin_rec.nonfin);
+                        } else if (is_f32_out ? (!fin_rec.has_dirty) : bf16_two_plane_voronoi_dirty_gate_core13(fin_rec)) {
                             emit_hot = true;
-                            bf16_out = bf16_two_plane_sticky_i64_to_bf16_rne_core13(fin_rec.st);
+                            bf16_out = is_f32_out
+                                ? bf16_two_plane_sticky_i64_to_f32_rne_core13(fin_rec.st)
+                                : bf16_two_plane_sticky_i64_to_bf16_rne_core13(fin_rec.st);
                         } else {
                             route_cold = true;
                         }
@@ -435,14 +441,20 @@ void main() {
                 }
             }
 
-            // Subgroup-uniform coalesced 32-bit paired store on even M & contiguous; atomic otherwise.
-            BF16_TWO_PLANE_STORE_OPT_PAIRED(
-                out_bf16_buf.data,
-                tok * push_consts.M + r_out,
-                bf16_out,
-                emit_hot,
-                can_pair_base
-            );
+            if (is_f32_out) {
+                if (emit_hot) {
+                    out_bf16_buf.data[tok * push_consts.M + r_out] = bf16_out;
+                }
+            } else {
+                // Subgroup-uniform coalesced 32-bit paired store on even M & contiguous; atomic otherwise.
+                BF16_TWO_PLANE_STORE_OPT_PAIRED(
+                    out_bf16_buf.data,
+                    tok * push_consts.M + r_out,
+                    bf16_out,
+                    emit_hot,
+                    can_pair_base
+                );
+            }
 
             if (route_cold) {
                 uint idx = atomicAdd(cold_indirect_buf.data[0], 1u);

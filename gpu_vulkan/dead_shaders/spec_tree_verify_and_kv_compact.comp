@@ -1,0 +1,246 @@
+// SPDX-License-Identifier: Apache-2.0
+// Dedicated Single-Purpose GPU-Driven Twin-Tree Verify & In-Place KV Compaction Shader
+//   Used by: (quarantined dead shader — callers commented out in engine/src/next_gen_runtime/speculative_burst.rs)
+//   Calls:   common_abi.glsl
+//   Proofs:  proofs/LosslessSparseInt4/IntegerMantissaReductionAndZeroTies.lean (zero-flip speculative rollout),
+//            proofs/LosslessSparseInt4/NextGenLosslessOperational.lean (Wald EMA / thresholds)
+//   Architecture (Core Rules 2, 4, 14, 16):
+//     - Layout D (5 SSBOs):
+//         binding 0: k_cache_buf (RW, used only when pc.token_offset == 1u for in-place fork KV compaction)
+//         binding 1: v_cache_buf (RW, used only when pc.token_offset == 1u for in-place fork KV compaction)
+//         binding 2: unused_buf2 (RO)
+//         binding 3: verify_argmax_buf[0..15] (RO)
+//         binding 4: spec_control_and_ring_buf (RW):
+//                    [0..23]       = 96 B base SpecControlState
+//                    [24..]        = output_token_ring[] (100% backward-compatible with legacy spec_verify_and_kv_rollback)
+//                    [tree_base..] = extended Twin-Tree state at `tree_base = pc.aux_word_offset`:
+//                      +0..15  = tree_position_id_u32[16]
+//                      +16..23 = packed tree_ancestor_mask_u16[16] (2 x u16 / u32)
+//                      +24..27 = packed tree_parent_idx_u8[16] (4 x u8 / u32)
+//                      +28     = fork_budget_rem_u32
+//                      +29..32 = packed kv_compact_src_slot_u8[16] (4 x u8 / u32, src_slot >= dst_slot always)
+//                      +33     = kv_compact_count_u32 (count of emitted slots; Mode 1 copies only src_slot != dst_slot)
+//                      +34     = compact_old_kv_len_u32 (pre-commit kv_len for Mode 1 KV compaction)
+//     - 100% pure-integer Core Vulkan 1.3 (0 OpTypeFloat, 0 OpUDiv/OpUMod, 0 OpCapability Int64), subgroup-agnostic S in {8, 16, 32, 64, 128}.
+#version 460
+#extension GL_EXT_control_flow_attributes : require
+
+#include "common_abi.glsl"
+
+NEXTGEN_DECLARE_LOCAL_SIZE_1D();
+
+layout(std430, binding = 0) buffer          KeyCacheBuffer   { uint data[]; } key_cache_buf;
+layout(std430, binding = 1) buffer          ValueCacheBuffer { uint data[]; } value_cache_buf;
+layout(std430, binding = 2) readonly buffer UnusedAuxBuffer  { uint data[]; } unused_aux_buf;
+layout(std430, binding = 3) readonly buffer VerifyArgmaxBuf  { uint data[]; } verify_argmax_buf;
+layout(std430, binding = 4) buffer          SpecControlBuf   { uint data[]; } spec_control_buf;
+
+const uint TREE_REL_POS_BASE           = 0u;
+const uint TREE_REL_ANC_MASK_BASE      = 16u;
+const uint TREE_REL_PARENT_BASE        = 24u;
+const uint TREE_REL_FORK_BUDGET_REM    = 28u;
+const uint TREE_REL_COMPACT_SRC_SLOTS  = 29u;
+const uint TREE_REL_COMPACT_KV_COUNT   = 33u;
+const uint TREE_REL_COMPACT_OLD_KV_LEN = 34u;
+const uint MAX_TREE_NODES              = 16u;
+
+uint read_packed_u8_field(uint base_word_idx, uint elem_idx) {
+    uint packed_word = spec_control_buf.data[base_word_idx + (elem_idx >> 2u)];
+    return (packed_word >> ((elem_idx & 3u) << 3u)) & 0xFFu;
+}
+
+// Push-constant contract (synced 1:1 with SpecControlBuffers `#947`):
+//   Mode 0 (`pc.token_offset == 0u`, single-thread tree verify + commit):
+//     pc.M = eos_token_id
+//     pc.N = max_new_tokens (ring capacity)
+//     pc.K = num_tree_nodes in [1..16] (node 0 = verified anchor; nodes 1..num_tree_nodes-1 = drafted tree nodes)
+//     pc.num_blk64 = optional packed u8 Wald thresholds (0 = default (196, 230, 242, 16))
+//     pc.aux_word_offset = tree_state_word_off (`tree_base` in spec_control_buf)
+//     pc.bias_word_offset = offset into verify_argmax_buf (typically 0)
+//     pc.split_k_slices = reset fork_budget_rem_u32 for next burst (0 -> default 3u)
+//     pc.out_row_stride_u32 = main_chain_draft_depth (main-chain Draft steps excluding Twin-Tree fork leaves:
+//                             k3 -> 3, k7 -> 4 + 3 forks, k15 -> 12 + 3 forks; 0 -> num_tree_nodes - 1). Caps the Wald
+//                             trial count so a fully accepted main chain counts as `depth` successes in `depth` trials.
+//   Mode 1 (`pc.token_offset == 1u`, parallel in-place fork KV compaction):
+//     gl_WorkGroupID.x = layer_idx, global_col = gl_WorkGroupID.y * SPEC_LOCAL_SIZE_X + gl_LocalInvocationID.x
+//     pc.M = kv_row_words_u32 (words per token KV row in one layer)
+//     pc.N = max_kv_seq_len (tokens per layer stride)
+//     pc.aux_word_offset = tree_state_word_off (`tree_base` in spec_control_buf)
+//     pc.out_row_stride_u32 = layer_stride_u32 (= max_kv_seq_len * kv_row_words_u32)
+void main() {
+    uint tree_base_word = pc.aux_word_offset;
+
+    if (pc.token_offset == 1u) {
+        uint layer_idx       = gl_WorkGroupID.x;
+        uint word_in_row_idx = gl_WorkGroupID.y * SPEC_LOCAL_SIZE_X + gl_LocalInvocationID.x;
+        if (word_in_row_idx >= pc.M) return;
+
+        uint compact_kv_count = spec_control_buf.data[tree_base_word + TREE_REL_COMPACT_KV_COUNT];
+        uint old_kv_len       = spec_control_buf.data[tree_base_word + TREE_REL_COMPACT_OLD_KV_LEN];
+        uint layer_base_word  = layer_idx * pc.out_row_stride_u32;
+
+        // Topological invariant: src_slot >= dst_slot for every tree node (parent < child),
+        // so ascending dst_slot copies are 100% in-place overwrite-safe with zero traffic when src_slot == dst_slot.
+        [[dont_unroll]] for (uint dst_slot = 0u; dst_slot < compact_kv_count && dst_slot < MAX_TREE_NODES; ++dst_slot) {
+            uint src_slot = read_packed_u8_field(tree_base_word + TREE_REL_COMPACT_SRC_SLOTS, dst_slot);
+            if (src_slot != dst_slot && (old_kv_len + src_slot) < pc.N && (old_kv_len + dst_slot) < pc.N) {
+                uint src_word_idx = layer_base_word + (old_kv_len + src_slot) * pc.M + word_in_row_idx;
+                uint dst_word_idx = layer_base_word + (old_kv_len + dst_slot) * pc.M + word_in_row_idx;
+                key_cache_buf.data[dst_word_idx]   = key_cache_buf.data[src_word_idx];
+                value_cache_buf.data[dst_word_idx] = value_cache_buf.data[src_word_idx];
+            }
+        }
+        return;
+    }
+
+    if (gl_WorkGroupID.x != 0u || gl_LocalInvocationID.x != 0u) return;
+
+    uint kv_len          = spec_control_buf.data[SPEC_OFF_KV_LEN];
+    uint active_draft_k  = spec_control_buf.data[SPEC_OFF_ACTIVE_DRAFT_K];
+    uint ema_q8          = spec_control_buf.data[SPEC_OFF_EMA_ACCEPT_Q8];
+    uint cooldown_steps  = spec_control_buf.data[SPEC_OFF_LOW_ACCEPT_COOLDOWN];
+    uint generated_cnt   = spec_control_buf.data[SPEC_OFF_GENERATED_COUNT];
+    uint eos_hit_flag    = spec_control_buf.data[SPEC_OFF_EOS_HIT];
+    uint eos_token_id    = pc.M;
+    uint max_gen_tokens  = pc.N;
+    uint num_tree_nodes  = min(max(pc.K, 1u), MAX_TREE_NODES);
+    uint argmax_base_off = pc.bias_word_offset;
+    uint next_fork_cap   = (pc.split_k_slices != 0u) ? pc.split_k_slices : 3u;
+
+    if (eos_hit_flag != 0u || generated_cnt >= max_gen_tokens) {
+        spec_control_buf.data[tree_base_word + TREE_REL_COMPACT_KV_COUNT] = 0u;
+        return;
+    }
+
+    uint cfg_packed       = pc.num_blk64;
+    uint threshold_k3_q8  = (cfg_packed != 0u) ? (cfg_packed & 0xFFu)          : 196u;
+    uint threshold_k7_q8  = (cfg_packed != 0u) ? ((cfg_packed >> 8u) & 0xFFu)  : 230u;
+    uint threshold_k15_q8 = (cfg_packed != 0u) ? ((cfg_packed >> 16u) & 0xFFu) : 242u;
+    uint cooldown_base    = (cfg_packed != 0u) ? (cfg_packed >> 24u)           : 16u;
+    if (cooldown_base == 0u) cooldown_base = 16u;
+
+    // Walk Twin-Tree from root node 0 along longest verified matching path (main chain OR backup fork).
+    uint compact_slot_words[4];
+    compact_slot_words[0] = 0u;
+    compact_slot_words[1] = 0u;
+    compact_slot_words[2] = 0u;
+    compact_slot_words[3] = 0u;
+
+    uint current_node     = 0u;
+    uint accepted_count   = 0u;
+    uint emitted_count    = 0u;
+    uint last_emitted_tok = 0u;
+
+    [[dont_unroll]] for (uint depth_step = 0u; depth_step < num_tree_nodes; ++depth_step) {
+        if (generated_cnt >= max_gen_tokens) break;
+        uint verified_tok = verify_argmax_buf.data[argmax_base_off + current_node];
+        spec_control_buf.data[SPEC_STATE_WORDS_U32 + generated_cnt] = verified_tok;
+        compact_slot_words[emitted_count >> 2u] |= (current_node & 0xFFu) << ((emitted_count & 3u) << 3u);
+        last_emitted_tok = verified_tok;
+        generated_cnt   += 1u;
+        emitted_count   += 1u;
+        if (verified_tok == eos_token_id) {
+            eos_hit_flag = 1u;
+            break;
+        }
+
+        // Find matching child node (parent_idx == current_node && draft_token == verified_tok).
+        uint matched_child = 0xFFFFFFFFu;
+        [[dont_unroll]] for (uint candidate_node = current_node + 1u; candidate_node < num_tree_nodes; ++candidate_node) {
+            uint parent_node = read_packed_u8_field(tree_base_word + TREE_REL_PARENT_BASE, candidate_node);
+            if (parent_node == current_node) {
+                uint drafted_tok = spec_control_buf.data[SPEC_OFF_DRAFT_TOKENS_BASE + candidate_node];
+                if (drafted_tok == verified_tok) {
+                    matched_child = candidate_node;
+                    break;
+                }
+            }
+        }
+        if (matched_child == 0xFFFFFFFFu) {
+            break;
+        }
+        current_node    = matched_child;
+        accepted_count += 1u;
+    }
+
+    spec_control_buf.data[tree_base_word + TREE_REL_COMPACT_KV_COUNT]      = emitted_count;
+    spec_control_buf.data[tree_base_word + TREE_REL_COMPACT_OLD_KV_LEN]    = kv_len;
+    spec_control_buf.data[tree_base_word + TREE_REL_COMPACT_SRC_SLOTS + 0u] = compact_slot_words[0];
+    spec_control_buf.data[tree_base_word + TREE_REL_COMPACT_SRC_SLOTS + 1u] = compact_slot_words[1];
+    spec_control_buf.data[tree_base_word + TREE_REL_COMPACT_SRC_SLOTS + 2u] = compact_slot_words[2];
+    spec_control_buf.data[tree_base_word + TREE_REL_COMPACT_SRC_SLOTS + 3u] = compact_slot_words[3];
+
+    kv_len += emitted_count;
+    spec_control_buf.data[SPEC_OFF_DRAFT_TOKENS_BASE + 0u]       = last_emitted_tok;
+    spec_control_buf.data[SPEC_OFF_LAST_ACCEPTED]                = accepted_count;
+    spec_control_buf.data[tree_base_word + TREE_REL_FORK_BUDGET_REM] = next_fork_cap;
+
+    uint effective_draft_k     = (num_tree_nodes > 1u) ? (num_tree_nodes - 1u) : 0u;
+    uint main_chain_draft_depth = (pc.out_row_stride_u32 != 0u) ? min(pc.out_row_stride_u32, effective_draft_k) : effective_draft_k;
+    if (effective_draft_k == 0u) {
+        if (cooldown_steps > 0u && cooldown_steps != 0xFFFFFFFFu) {
+            cooldown_steps -= 1u;
+            if (cooldown_steps == 0u) {
+                active_draft_k = 3u;
+                cooldown_steps = 0xFFFFFFFFu;
+            }
+        }
+    } else if (cooldown_steps == 0xFFFFFFFFu) {
+        if (accepted_count >= 3u) {
+            ema_q8         = threshold_k7_q8;
+            cooldown_steps = 0u;
+            active_draft_k = 7u;
+        } else if (accepted_count == 2u && threshold_k3_q8 <= 200u) {
+            ema_q8         = min(threshold_k3_q8 + 6u, 256u);
+            cooldown_steps = 0u;
+            active_draft_k = 3u;
+        } else {
+            ema_q8         = (threshold_k3_q8 > 16u) ? (threshold_k3_q8 - 16u) : 0u;
+            active_draft_k = 0u;
+            cooldown_steps = cooldown_base + 8u;
+        }
+    } else {
+        uint clamped_ema_q8  = min(ema_q8, 256u);
+        uint observed_trials = min((accepted_count < main_chain_draft_depth) ? (accepted_count + 1u) : main_chain_draft_depth, 15u);
+        ema_q8 = ((16u - observed_trials) * clamped_ema_q8 + (accepted_count << 8u) + 8u) >> 4u;
+
+        if (ema_q8 >= threshold_k15_q8) {
+            active_draft_k = 15u;
+        } else if (ema_q8 >= threshold_k7_q8) {
+            active_draft_k = 7u;
+        } else if (ema_q8 >= threshold_k3_q8) {
+            active_draft_k = 3u;
+        } else {
+            active_draft_k = 0u;
+            cooldown_steps = cooldown_base;
+        }
+    }
+
+    spec_control_buf.data[SPEC_OFF_KV_LEN]              = kv_len;
+    spec_control_buf.data[SPEC_OFF_ACTIVE_DRAFT_K]      = active_draft_k;
+    spec_control_buf.data[SPEC_OFF_EMA_ACCEPT_Q8]       = ema_q8;
+    spec_control_buf.data[SPEC_OFF_LOW_ACCEPT_COOLDOWN] = cooldown_steps;
+    spec_control_buf.data[SPEC_OFF_GENERATED_COUNT]     = generated_cnt;
+    spec_control_buf.data[SPEC_OFF_EOS_HIT]             = eos_hit_flag;
+
+    // Reset tree_position_id_u32[0..15] = new_kv_len + i, default linear tree_ancestor_mask_u16[0..15],
+    // default linear tree_parent_idx_u8[0..15], and invalidate draft_tokens[1..15] = 0xFFFFFFFFu
+    // so undrafted fork slots can never false-match in the next burst (0 host syncs!).
+    [[dont_unroll]] for (uint node_idx = 0u; node_idx < MAX_TREE_NODES; ++node_idx) {
+        spec_control_buf.data[tree_base_word + TREE_REL_POS_BASE + node_idx] = kv_len + node_idx;
+        if (node_idx > 0u) {
+            spec_control_buf.data[SPEC_OFF_DRAFT_TOKENS_BASE + node_idx] = 0xFFFFFFFFu;
+        }
+    }
+    [[dont_unroll]] for (uint pair_idx = 0u; pair_idx < 8u; ++pair_idx) {
+        uint even_node = pair_idx << 1u;
+        uint odd_node  = even_node | 1u;
+        uint even_mask = (2u << even_node) - 1u;
+        uint odd_mask  = (2u << odd_node) - 1u;
+        spec_control_buf.data[tree_base_word + TREE_REL_ANC_MASK_BASE + pair_idx] = even_mask | (odd_mask << 16u);
+    }
+    spec_control_buf.data[tree_base_word + TREE_REL_PARENT_BASE + 0u] = 0x02010000u; // parents of [0,1,2,3] = [0,0,1,2]
+    spec_control_buf.data[tree_base_word + TREE_REL_PARENT_BASE + 1u] = 0x06050403u; // parents of [4,5,6,7] = [3,4,5,6]
+    spec_control_buf.data[tree_base_word + TREE_REL_PARENT_BASE + 2u] = 0x0A090807u; // parents of [8,9,10,11] = [7,8,9,10]
+    spec_control_buf.data[tree_base_word + TREE_REL_PARENT_BASE + 3u] = 0x0E0D0C0Bu; // parents of [12,13,14,15] = [11,12,13,14]
+}

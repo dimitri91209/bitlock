@@ -6,12 +6,15 @@ Copyright (c) 2026 BitLock Maintainers & Contributors
   LosslessSparseInt4
   ==================
   Root module for the Lean 4.35.0 (`Init`-only, zero external dependencies)
-  formal verification suite accompanying BitLock (`633` exported theorems —
-  `137` Primary + `496` Supporting — across thirteen proof modules, including four
+  formal verification suite accompanying BitLock (`673` exported theorems —
+  `146` Primary + `527` Supporting — across eighteen proof modules, including four
   RDNA 4 runtime submodules, `VulkanPortableRuntime`,
   `IntegerMantissaReductionAndZeroTies`, `UniversalBf16DisjointTwoPlaneFormat`,
-  zero-import standalone `UniversalVulkanRuntimeComplexity`, and
-  `Bf16TwoPlanePrefillAndMoeCoopMat`, plus `AxiomAudit`).
+  zero-import standalone `UniversalVulkanRuntimeComplexity`,
+  `Bf16TwoPlanePrefillAndMoeCoopMat`, `NextGenHardWalls`,
+  `NextGenCenteredRadix128Karatsuba`, `NextGenBilinearGaugeAndModalCodecs`,
+  `NextGenChainedPopcountAndBlockCauchySchwarz`, and `NextGenLosslessOperational`,
+  plus `AxiomAudit`).
 
   Used by:
     - `lake build` default library target `LosslessSparseInt4`
@@ -31,6 +34,11 @@ Copyright (c) 2026 BitLock Maintainers & Contributors
     - `LosslessSparseInt4.UniversalBf16DisjointTwoPlaneFormat`
     - `LosslessSparseInt4.UniversalVulkanRuntimeComplexity`
     - `LosslessSparseInt4.Bf16TwoPlanePrefillAndMoeCoopMat`
+    - `LosslessSparseInt4.NextGenHardWalls`
+    - `LosslessSparseInt4.NextGenCenteredRadix128Karatsuba`
+    - `LosslessSparseInt4.NextGenBilinearGaugeAndModalCodecs`
+    - `LosslessSparseInt4.NextGenChainedPopcountAndBlockCauchySchwarz`
+    - `LosslessSparseInt4.NextGenLosslessOperational`
     - `LosslessSparseInt4.AxiomAudit`
 -/
 
@@ -47,4 +55,14 @@ import LosslessSparseInt4.IntegerMantissaReductionAndZeroTies
 import LosslessSparseInt4.UniversalBf16DisjointTwoPlaneFormat
 import LosslessSparseInt4.UniversalVulkanRuntimeComplexity
 import LosslessSparseInt4.Bf16TwoPlanePrefillAndMoeCoopMat
+import LosslessSparseInt4.NextGenHardWalls
+import LosslessSparseInt4.NextGenCenteredRadix128Karatsuba
+import LosslessSparseInt4.NextGenBilinearGaugeAndModalCodecs
+import LosslessSparseInt4.NextGenChainedPopcountAndBlockCauchySchwarz
+import LosslessSparseInt4.NextGenLosslessOperational
+import LosslessSparseInt4.NextGenBitNest1RKaratsuba
+import LosslessSparseInt4.NextGenCrossRatioObstruction
+import LosslessSparseInt4.NextGenSubtractiveRadix128
+import LosslessSparseInt4.NextGenRank3CeilingAndCrtWall
+import LosslessSparseInt4.NextGenSubtractiveSevenOctaveSpec
 import LosslessSparseInt4.AxiomAudit

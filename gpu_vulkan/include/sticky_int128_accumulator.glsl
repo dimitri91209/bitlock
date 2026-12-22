@@ -91,22 +91,6 @@ bool sticky_superacc_i128_is_zero(StickySuperAccI128 s) {
     return lsi4_u64_is_zero(lsi4_u64_or(s.hi, s.lo));
 }
 
-StickySuperAccI128 sticky_superacc_i128_from_part(StickySplitKPartU128 p) {
-    return StickySuperAccI128(
-        p.sign & 1u,
-        0u,
-        lsi4_u64_from_uvec2(uvec2(p.hi_lo, p.hi_hi)),
-        lsi4_u64_from_uvec2(uvec2(p.lo_lo, p.lo_hi)),
-        p.exp2
-    );
-}
-
-StickySplitKPartU128 sticky_part_u128_pack(StickySuperAccI128 s, uint nonfin_bits) {
-    uvec2 uh = lsi4_u64_to_uvec2(s.hi);
-    uvec2 ul = lsi4_u64_to_uvec2(s.lo);
-    return StickySplitKPartU128(uh.x, uh.y, ul.x, ul.y, s.exp2, s.sign & 1u, nonfin_bits, 0u);
-}
-
 StickySuperAccI128 sticky_superacc_i128_canonicalize(StickySuperAccI128 s) {
     bool nz = !lsi4_u64_is_zero(lsi4_u64_or(s.hi, s.lo));
     if (!nz) {

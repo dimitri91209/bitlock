@@ -1,0 +1,18 @@
+[package]
+name = "prefetch-index"
+version = "0.2.1"
+edition = "2021"
+authors = ["Ragnar Groot Koerkamp"]
+description = "Utility to prefetch a slice element"
+repository = "https://github.com/RagnarGrootKoerkamp/prefetch-index"
+readme = "README.md"
+license = "MIT"
+keywords = ["utility", "prefetch", "cache"]
+categories = ["memory-management", "hardware-support", "concurrency", "caching"]
+
+
+[features]
+# Enable prefetching on aarch64 using the nightly stdarch_aarch64_prefetch feature.
+aarch64 = []
+
+[dependencies]

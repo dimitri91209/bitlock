@@ -1,0 +1,310 @@
+// SPDX-License-Identifier: Apache-2.0
+// Production-Spec `argmax_f32_rows.comp` (Layout D, 112 B PC, SpecId 0..5)
+//   - 100% Pure Integer Core Vulkan 1.3 (0 OpTypeFloat, 0 OpUDiv/OpUMod, 0 OpCapability Int64)
+//   - Deterministic min-index argmax over [N, M] FP32 logits via bijective fp32_to_ordered_u32
+//     + subgroupMax / subgroupMin (subgroup-size agnostic S in {8,16,32,64,128}).
+//   - Supports single-WG full scan, ExactFunnel survivor-only scan (`PC_FLAG_IS_FUNNEL_PASS3`),
+//     Lean-proved 2-stage multi-WG chunked reduction (`wave112_argmax_chunked_two_stage_reduction_exact`),
+//     and Spec 04 §4.2 online `k`-uniform `MatroidProphet` Twin-Tree fork gate using the offline-calibrated
+//     `tau_table[fork_budget_remaining][remaining_steps]` stored at `tree_base + 36..53`.
+//
+// Used by: `engine/src/next_gen_runtime/embed_and_lm_head.rs`, `engine/src/next_gen_runtime/transformer_runner.rs`.
+// Calls: `gpu_vulkan/next_gen/include/common_abi.glsl` only.
+#version 460
+#extension GL_KHR_shader_subgroup_basic      : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_control_flow_attributes    : require
+
+#include "common_abi.glsl"
+
+NEXTGEN_DECLARE_LOCAL_SIZE_1D();
+
+const uint ARGMAX_FLAG_ADVANCE_DRAFT_POS = 1u << 0u;
+const uint ARGMAX_FLAG_STAGE1_PARTIAL    = 1u << 1u;
+const uint ARGMAX_FLAG_STAGE2_FINAL      = 1u << 2u;
+
+// Offline-calibrated `tau_table[3][12]` (`36 x u16` permille, `2 x u16 / u32`) inside the `256 B`
+// Twin-Tree control block (`SpecControlBuffers::initialize`, words `36..53`).
+const uint SPEC_TREE_OFF_TAU_TABLE_BASE  = 36u;
+
+// Layout D (5 SSBOs)
+layout(std430, binding = 0) readonly buffer LogitsF32Buf { uint data[]; } logits_buf;
+layout(std430, binding = 1) readonly buffer SurvivorListBuf { uint data[]; } survivor_buf;
+layout(std430, binding = 2) readonly buffer FiberPermBuf { uint data[]; } fiber_perm_buf;
+layout(std430, binding = 3) buffer          DraftPosBuf  { uint data[]; } draft_pos_buf;
+layout(std430, binding = 4) buffer          OutIdsBuf    { uint data[]; } out_ids_buf;
+
+shared uint shared_subgroup_best_key[32];
+shared uint shared_subgroup_best_idx[32];
+shared uint shared_subgroup_second_key[32];
+shared uint shared_subgroup_second_idx[32];
+
+// Bijective order-preserving map from IEEE-754 FP32 bit patterns to unsigned 32-bit integers.
+// Maps NaN to 0 so NaN never beats finite/-Inf logits, and canonicalizes -0.0 to +0.0.
+uint fp32_to_ordered_u32(uint raw_fp32_bits) {
+    if (((raw_fp32_bits >> 23u) & 0xFFu) == 0xFFu && (raw_fp32_bits & 0x7FFFFFu) != 0u) {
+        return 0u;
+    }
+    if (raw_fp32_bits == 0x80000000u) {
+        raw_fp32_bits = 0u;
+    }
+    uint sign_flip_mask = (int(raw_fp32_bits) >> 31) | 0x80000000u;
+    return raw_fp32_bits ^ sign_flip_mask;
+}
+
+// Exact inverse of `fp32_to_ordered_u32` for non-NaN ordered keys.
+uint ordered_u32_to_fp32_bits(uint ordered_key) {
+    uint invert_mask = ((ordered_key & 0x80000000u) != 0u) ? 0x80000000u : 0xFFFFFFFFu;
+    return ordered_key ^ invert_mask;
+}
+
+// Pure-integer Spec 04 §4.2 MatroidProphet margin check (`0 OpTypeFloat`, `0 OpCapability Int64`):
+// returns true iff `(logit_top1 - logit_top2) * 1000 <= tau_permille * max(|logit_top1|, 1.0)`.
+bool should_fork_matroid_prophet(uint top1_ordered_key, uint top2_ordered_key, uint tau_permille) {
+    if (tau_permille == 0u || top1_ordered_key < top2_ordered_key) {
+        return false;
+    }
+    uint top1_raw_bits = ordered_u32_to_fp32_bits(top1_ordered_key);
+    uint top2_raw_bits = ordered_u32_to_fp32_bits(top2_ordered_key);
+
+    uint top1_exponent = (top1_raw_bits >> 23u) & 0xFFu;
+    uint top2_exponent = (top2_raw_bits >> 23u) & 0xFFu;
+    // Never fork on +/-Inf or NaN logits.
+    if (top1_exponent == 255u || top2_exponent == 255u) {
+        return false;
+    }
+
+    uint top1_sign = top1_raw_bits >> 31u;
+    uint top2_sign = top2_raw_bits >> 31u;
+    uint top1_significand = (top1_exponent != 0u) ? ((top1_raw_bits & 0x7FFFFFu) | 0x800000u) : 0u;
+    uint top2_significand = (top2_exponent != 0u) ? ((top2_raw_bits & 0x7FFFFFu) | 0x800000u) : 0u;
+
+    // Align both logits and `1.0` (exponent 127, significand 2^23) to their common max exponent
+    // using 30-bit shifted significands (`(significand << 6) >> shift_delta`, strictly < 2^30).
+    uint common_exponent = max(max(top1_exponent, top2_exponent), 127u);
+    uint top1_shift = common_exponent - top1_exponent;
+    uint top2_shift = common_exponent - top2_exponent;
+    uint unit_shift = common_exponent - 127u;
+
+    uint top1_aligned_mag = (top1_shift < 31u) ? ((top1_significand << 6u) >> top1_shift) : 0u;
+    uint top2_aligned_mag = (top2_shift < 31u) ? ((top2_significand << 6u) >> top2_shift) : 0u;
+    uint unit_aligned_mag = (unit_shift < 31u) ? ((0x800000u << 6u) >> unit_shift) : 0u;
+
+    int signed_top1 = (top1_sign != 0u) ? -int(top1_aligned_mag) : int(top1_aligned_mag);
+    int signed_top2 = (top2_sign != 0u) ? -int(top2_aligned_mag) : int(top2_aligned_mag);
+    uint margin_gap_aligned = (signed_top1 >= signed_top2) ? uint(signed_top1 - signed_top2) : 0u;
+    uint reference_mag_aligned = max(top1_aligned_mag, unit_aligned_mag);
+
+    uint margin_scaled_high    = 0u;
+    uint margin_scaled_low     = 0u;
+    uint threshold_scaled_high = 0u;
+    uint threshold_scaled_low  = 0u;
+    umulExtended(margin_gap_aligned, 1000u, margin_scaled_high, margin_scaled_low);
+    umulExtended(tau_permille, reference_mag_aligned, threshold_scaled_high, threshold_scaled_low);
+    return (margin_scaled_high < threshold_scaled_high)
+        || (margin_scaled_high == threshold_scaled_high && margin_scaled_low <= threshold_scaled_low);
+}
+
+// Maintain deterministic (max ordered key, min vocab index) top-2 pair across candidates.
+void update_top2(
+    inout uint best_key,
+    inout uint best_idx,
+    inout uint second_key,
+    inout uint second_idx,
+    uint candidate_key,
+    uint candidate_idx
+) {
+    if (candidate_idx == 0xFFFFFFFFu) {
+        return;
+    }
+    if (best_idx == 0xFFFFFFFFu || candidate_key > best_key || (candidate_key == best_key && candidate_idx < best_idx)) {
+        second_key = best_key;
+        second_idx = best_idx;
+        best_key   = candidate_key;
+        best_idx   = candidate_idx;
+    } else if (
+        candidate_idx != best_idx
+        && (second_idx == 0xFFFFFFFFu || candidate_key > second_key || (candidate_key == second_key && candidate_idx < second_idx))
+    ) {
+        second_key = candidate_key;
+        second_idx = candidate_idx;
+    }
+}
+
+void main() {
+    uint token_idx = gl_WorkGroupID.x;
+    if (token_idx >= pc.N) {
+        return;
+    }
+
+    uint local_idx  = gl_LocalInvocationID.x;
+    uint row_stride = (pc.out_row_stride_u32 != 0u) ? pc.out_row_stride_u32 : pc.M;
+    uint row_base   = token_idx * row_stride;
+
+    uint best_key   = 0u;
+    uint best_idx   = 0xFFFFFFFFu;
+    uint second_key = 0u;
+    uint second_idx = 0xFFFFFFFFu;
+
+    bool is_stage1_partial = (pc.flags & ARGMAX_FLAG_STAGE1_PARTIAL) != 0u;
+    bool is_stage2_final   = (pc.flags & ARGMAX_FLAG_STAGE2_FINAL) != 0u;
+    bool has_fiber_perm    = (pc.flags & PC_FLAG_BITNEST_1R) != 0u;
+    bool do_matroid_fork   = (pc.flags & PC_FLAG_IS_MODE_A_DRAFT) != 0u && !is_stage1_partial;
+
+    if (is_stage2_final) {
+        uint num_chunks = pc.num_experts_or_survivors;
+        uint quad_row_base = token_idx * num_chunks * 4u;
+        [[dont_unroll]] for (uint chunk_idx = local_idx; chunk_idx < num_chunks; chunk_idx += SPEC_LOCAL_SIZE_X) {
+            uint chunk_base = quad_row_base + chunk_idx * 4u;
+            uint chunk_best_key   = logits_buf.data[chunk_base + 0u];
+            uint chunk_best_idx   = logits_buf.data[chunk_base + 1u];
+            uint chunk_second_key = logits_buf.data[chunk_base + 2u];
+            uint chunk_second_idx = logits_buf.data[chunk_base + 3u];
+            update_top2(best_key, best_idx, second_key, second_idx, chunk_best_key, chunk_best_idx);
+            update_top2(best_key, best_idx, second_key, second_idx, chunk_second_key, chunk_second_idx);
+        }
+    } else if (is_stage1_partial) {
+        uint chunk_idx = gl_WorkGroupID.y;
+        uint chunk_stride = pc.K;
+        uint chunk_start = chunk_idx * chunk_stride;
+        uint chunk_end = min(chunk_start + chunk_stride, pc.M);
+        [[dont_unroll]] for (uint vocab_col = chunk_start + local_idx; vocab_col < chunk_end; vocab_col += SPEC_LOCAL_SIZE_X) {
+            uint ordered_key = fp32_to_ordered_u32(logits_buf.data[row_base + vocab_col]);
+            update_top2(best_key, best_idx, second_key, second_idx, ordered_key, vocab_col);
+        }
+    } else {
+        // ExactFunnel / FlashProve survivor-only fast path (`PC_FLAG_IS_FUNNEL_PASS3`):
+        bool use_survivors = false;
+        uint survivor_count = 0u;
+        uint survivor_list_base = 0u;
+        if ((pc.flags & PC_FLAG_IS_FUNNEL_PASS3) != 0u) {
+            uint slot_stride = pc.num_experts_or_survivors;
+            uint max_capacity = (slot_stride > 16u) ? (slot_stride - 16u) : 0u;
+            uint dedup_header_base = 16u;
+            survivor_count = survivor_buf.data[dedup_header_base + 4u];
+            if (survivor_count > 0u && survivor_count < max_capacity) {
+                use_survivors = true;
+                survivor_list_base = dedup_header_base + 16u;
+            }
+        }
+
+        if (use_survivors) {
+            [[dont_unroll]] for (uint survivor_idx = local_idx; survivor_idx < survivor_count; survivor_idx += SPEC_LOCAL_SIZE_X) {
+                uint vocab_col = survivor_buf.data[survivor_list_base + survivor_idx];
+                uint ordered_key = fp32_to_ordered_u32(logits_buf.data[row_base + vocab_col]);
+                update_top2(best_key, best_idx, second_key, second_idx, ordered_key, vocab_col);
+            }
+        } else {
+            [[dont_unroll]] for (uint vocab_col = local_idx; vocab_col < pc.M; vocab_col += SPEC_LOCAL_SIZE_X) {
+                uint ordered_key = fp32_to_ordered_u32(logits_buf.data[row_base + vocab_col]);
+                update_top2(best_key, best_idx, second_key, second_idx, ordered_key, vocab_col);
+            }
+        }
+    }
+
+    uint subgroup_best_key = subgroupMax(best_key);
+    uint subgroup_best_idx = subgroupMin((best_key == subgroup_best_key) ? best_idx : 0xFFFFFFFFu);
+
+    uint runner_up_candidate_key = (best_idx == subgroup_best_idx) ? second_key : best_key;
+    uint runner_up_candidate_idx = (best_idx == subgroup_best_idx) ? second_idx : best_idx;
+    uint subgroup_second_key = subgroupMax((runner_up_candidate_idx != 0xFFFFFFFFu) ? runner_up_candidate_key : 0u);
+    uint subgroup_second_idx = subgroupMin(
+        (runner_up_candidate_idx != 0xFFFFFFFFu && runner_up_candidate_key == subgroup_second_key)
+            ? runner_up_candidate_idx
+            : 0xFFFFFFFFu
+    );
+
+    if (subgroupElect()) {
+        shared_subgroup_best_key[gl_SubgroupID]   = subgroup_best_key;
+        shared_subgroup_best_idx[gl_SubgroupID]   = subgroup_best_idx;
+        shared_subgroup_second_key[gl_SubgroupID] = subgroup_second_key;
+        shared_subgroup_second_idx[gl_SubgroupID] = subgroup_second_idx;
+    }
+    barrier();
+
+    if (local_idx == 0u) {
+        uint final_best_key   = 0u;
+        uint final_best_idx   = 0xFFFFFFFFu;
+        uint final_second_key = 0u;
+        uint final_second_idx = 0xFFFFFFFFu;
+        [[dont_unroll]] for (uint subgroup_slot = 0u; subgroup_slot < gl_NumSubgroups; ++subgroup_slot) {
+            update_top2(
+                final_best_key,
+                final_best_idx,
+                final_second_key,
+                final_second_idx,
+                shared_subgroup_best_key[subgroup_slot],
+                shared_subgroup_best_idx[subgroup_slot]
+            );
+            update_top2(
+                final_best_key,
+                final_best_idx,
+                final_second_key,
+                final_second_idx,
+                shared_subgroup_second_key[subgroup_slot],
+                shared_subgroup_second_idx[subgroup_slot]
+            );
+        }
+        if (is_stage1_partial) {
+            uint num_chunks = pc.num_experts_or_survivors;
+            uint out_quad_base = (token_idx * num_chunks + gl_WorkGroupID.y) * 4u;
+            out_ids_buf.data[out_quad_base + 0u] = final_best_key;
+            out_ids_buf.data[out_quad_base + 1u] = final_best_idx;
+            out_ids_buf.data[out_quad_base + 2u] = final_second_key;
+            out_ids_buf.data[out_quad_base + 3u] = final_second_idx;
+        } else {
+            uint mapped_top1_token = (final_best_idx == 0xFFFFFFFFu)
+                ? 0u
+                : (has_fiber_perm ? fiber_perm_buf.data[final_best_idx] : final_best_idx);
+            out_ids_buf.data[pc.aux_word_offset + token_idx] = mapped_top1_token;
+
+            // Spec 04 §4.2 Online k-uniform MatroidProphet Twin-Tree Draft fork gate (0 host syncs, 0 floats).
+            // Binding 4 (`out_ids_buf`) IS `spec_control_buf` during Draft, while binding 3 (`draft_pos_buf`)
+            // holds the separate Draft KV-position counter (`draft_pos_buf.data[0]`).
+            if (do_matroid_fork && token_idx == 0u && pc.reserved_pad != 0u && final_second_idx != 0xFFFFFFFFu) {
+                uint tree_base_word = pc.reserved_pad;
+                uint fork_budget_remaining = out_ids_buf.data[tree_base_word + SPEC_TREE_OFF_FORK_BUDGET_REM];
+                if (fork_budget_remaining > 0u && fork_budget_remaining <= 3u) {
+                    uint step_node = pc.aux_word_offset - SPEC_OFF_DRAFT_TOKENS_BASE;
+                    uint fork_base_node = pc.token_offset;
+                    uint remaining_steps = (fork_base_node > step_node) ? min(fork_base_node - step_node, 12u) : 1u;
+                    uint table_entry_idx = (fork_budget_remaining - 1u) * 12u + (remaining_steps - 1u);
+                    uint packed_tau_word = out_ids_buf.data[tree_base_word + SPEC_TREE_OFF_TAU_TABLE_BASE + (table_entry_idx >> 1u)];
+                    uint tau_permille = (packed_tau_word >> ((table_entry_idx & 1u) << 4u)) & 0xFFFFu;
+
+                    if (should_fork_matroid_prophet(final_best_key, final_second_key, tau_permille)) {
+                        uint fork_node = fork_base_node + (3u - fork_budget_remaining);
+                        if (fork_node < 16u) {
+                            uint mapped_top2_token = has_fiber_perm ? fiber_perm_buf.data[final_second_idx] : final_second_idx;
+                            uint parent_node = (step_node > 0u) ? (step_node - 1u) : 0u;
+                            uint fork_position = draft_pos_buf.data[0] + 1u;
+                            out_ids_buf.data[SPEC_OFF_DRAFT_TOKENS_BASE + fork_node] = mapped_top2_token;
+                            out_ids_buf.data[tree_base_word + SPEC_TREE_OFF_POS_BASE + fork_node] = fork_position;
+
+                            uint parent_ancestor_word = out_ids_buf.data[tree_base_word + SPEC_TREE_OFF_ANC_MASK_BASE + (parent_node >> 1u)];
+                            uint parent_ancestor_mask = (parent_ancestor_word >> ((parent_node & 1u) << 4u)) & 0xFFFFu;
+                            uint fork_ancestor_mask = parent_ancestor_mask | (1u << fork_node);
+                            uint fork_ancestor_word_idx = tree_base_word + SPEC_TREE_OFF_ANC_MASK_BASE + (fork_node >> 1u);
+                            uint fork_ancestor_shift = (fork_node & 1u) << 4u;
+                            uint prev_ancestor_word = out_ids_buf.data[fork_ancestor_word_idx];
+                            out_ids_buf.data[fork_ancestor_word_idx] =
+                                (prev_ancestor_word & ~(0xFFFFu << fork_ancestor_shift)) | (fork_ancestor_mask << fork_ancestor_shift);
+
+                            uint fork_parent_word_idx = tree_base_word + SPEC_TREE_OFF_PARENT_BASE + (fork_node >> 2u);
+                            uint fork_parent_shift = (fork_node & 3u) << 3u;
+                            uint prev_parent_word = out_ids_buf.data[fork_parent_word_idx];
+                            out_ids_buf.data[fork_parent_word_idx] =
+                                (prev_parent_word & ~(0xFFu << fork_parent_shift)) | ((parent_node & 0xFFu) << fork_parent_shift);
+
+                            out_ids_buf.data[tree_base_word + SPEC_TREE_OFF_FORK_BUDGET_REM] = fork_budget_remaining - 1u;
+                        }
+                    }
+                }
+            }
+
+            if (token_idx == 0u && (pc.flags & ARGMAX_FLAG_ADVANCE_DRAFT_POS) != 0u) {
+                draft_pos_buf.data[0] += 1u;
+            }
+        }
+    }
+}

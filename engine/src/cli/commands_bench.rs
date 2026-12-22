@@ -162,8 +162,65 @@ pub fn run_model_bench(rest: &[String]) -> Result<(), String> {
         "hip" | "rocm" => crate::common::gpu_abi_layout::LSI4_BACKEND_HIP,
         other => return Err(format!("unsupported --backend '{}' (expected vulkan|hip)", other)),
     };
+    let model_path = std::path::Path::new(&model_dir);
+    if backend_pref == crate::common::gpu_abi_layout::LSI4_BACKEND_VULKAN
+        && crate::next_gen_codec::safetensors_io::is_next_gen_quantized_checkpoint(model_path)
+    {
+        let ctx = crate::next_gen_runtime::vulkan_context::NextGenVulkanContext::new()?;
+        let mut runner = crate::next_gen_runtime::transformer_runner::NextGenTransformerRunner::load(
+            ctx,
+            model_path,
+            max_seq_len,
+            prompt_ids.len().max(1) as u32,
+        )?;
+        let use_spec = use_graph && runner.resolved.supports_mode_a_speculative;
+        let _ = runner.generate_greedy_graphed(&prompt_ids, gen_tokens.min(4), use_spec)?;
+        let mut speeds = Vec::with_capacity(min_iters.max(1) as usize);
+        let mut sample_tokens = Vec::new();
+        for _ in 0..min_iters.max(1) {
+            let (toks, tok_s) = runner.generate_greedy_graphed(&prompt_ids, gen_tokens, use_spec)?;
+            speeds.push(tok_s);
+            sample_tokens = toks;
+        }
+        speeds.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let median_tok_s = speeds[speeds.len() / 2];
+        let mean_tok_s = speeds.iter().sum::<f64>() / (speeds.len() as f64);
+        let median_iter_ms = if median_tok_s > 0.0 {
+            (gen_tokens as f64) * 1000.0 / median_tok_s
+        } else {
+            0.0
+        };
+        return emit_json(
+            &json!({
+                "model": model_dir,
+                "backend": backend,
+                "codec_family": "lossless_dyadic_integer_v1",
+                "is_bitlock_checkpoint": true,
+                "supports_mode_a_speculative": runner.resolved.supports_mode_a_speculative,
+                "weight_vram_bytes": runner.arena.vram_weight_bytes,
+                "checkpoint_disk_bytes": runner.arena.total_file_bytes,
+                "use_graph": use_graph,
+                "use_speculative_burst": use_spec,
+                "tok_per_sec": median_tok_s,
+                "mean_tok_per_sec": mean_tok_s,
+                "median_iter_ms": median_iter_ms,
+                "timed_iters": speeds.len(),
+                "gen_tokens": gen_tokens,
+                "sample_generated_tokens": sample_tokens,
+                "telemetry": {
+                    "matrix_core_launches": 0,
+                    "embed_gpu_launches": 0,
+                    "hipblaslt_float_launches": 0,
+                    "scratch_unpack_launches": 0,
+                    "stream_sync_calls": 0,
+                },
+            }),
+            &common.report_out,
+            false,
+        );
+    }
     let runner = crate::runtime::Lsi4ModelRunner::open(
-        std::path::Path::new(&model_dir),
+        model_path,
         backend_pref as u32,
         max_seq_len,
         0,

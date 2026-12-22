@@ -1,0 +1,73 @@
+[package]
+name = "tk-encode"
+version = "0.1.0"
+edition = "2024"
+authors = [
+  "Anthony MOI <m.anthony.moi@gmail.com>",
+  "Nicolas Patry <patry.nicolas@protonmail.com>",
+  "Arthur Zucker <arthur@huggingface.co>",
+  "Luc Georges <luc@huggingface.co>",
+  "Simon Brandeis <simon@huggingface.co>",
+]
+repository = "https://github.com/huggingface/tokenizers"
+documentation = "https://docs.rs/tokenizers/"
+license = "Apache-2.0"
+keywords = ["tokenizer", "NLP", "huggingface", "BPE", "WordPiece"]
+description = """
+Inference (encode/decode) half of the 🤗 Tokenizers library: model engines,
+the full pipeline components, and the `Tokenizer` orchestration — without any
+training code.
+"""
+
+[package.metadata.docs.rs]
+all-features = true
+
+[lib]
+name = "tk_encode"
+path = "src/lib.rs"
+
+[dependencies]
+############ Required dependencies ###############################
+bitcannon = { path = "../bitcannon", version = "0.1.0" }
+rand = "0.10"
+ptr_hash = { version = "2.1.5", default-features = false }
+unicode_categories = "0.1"
+log = "0.4"
+thiserror = "2"
+ahash = "0.8.12"
+memchr = "2.8.3"
+wide = "1.6.1"
+########### Optional dependencies ############################
+rayon = { version = "1.12", optional = true }
+# Only `normalizers/precompiled.rs` reaches it, which is `normalizers`-gated.
+unicode-segmentation = { version = "1.13", optional = true }
+spm_precompiled = { version = "0.1.4", optional = true }
+fancy-regex = { version = "0.19", optional = true }
+unicode-normalization = { version = "=0.1.25", optional = true }
+yada = { version = "0.7.0", optional = true }
+# The n-best heap in `models/unigram/lattice.rs`, which is `unigram`-gated.
+dary_heap = { version = "0.3.9", optional = true }
+
+[features]
+default = ["bpe"]
+bpe = []
+unigram = ["dep:dary_heap"]
+wordpiece = ["dep:yada"]
+wordlevel = []
+normalizers = [
+  "dep:unicode-normalization",
+  "dep:spm_precompiled",
+  "dep:unicode-segmentation",
+]
+unicode-scripts = []
+parallelism = ["dep:rayon"]
+
+[dev-dependencies]
+# Test-only: one `#[cfg(test)]` cross-check in `vocab/buckets.rs`.
+daachorse = "5.0.0"
+assert_approx_eq = "1.1"
+serde_json = "1.0"
+
+[target.'cfg(unix)'.dev-dependencies]
+# Test-only: `fork` in the fork tests.
+libc = "0.2"

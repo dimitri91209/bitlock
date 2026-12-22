@@ -31,47 +31,6 @@
 shared int s_sg_red_i32[LSI4_VK_SPEC_SG_RED_SLOTS];
 shared uint s_sg_red_u32[LSI4_VK_SPEC_SG_RED_SLOTS];
 
-bool vk_subgroup_any(bool cond) {
-    return any(notEqual(subgroupBallot(cond), uvec4(0u)));
-}
-
-uint vk_subgroup_ballot_count(bool cond) {
-    return subgroupBallotBitCount(subgroupBallot(cond));
-}
-
-uint vk_subgroup_ballot_exclusive_count(bool cond) {
-    return subgroupBallotExclusiveBitCount(subgroupBallot(cond));
-}
-
-// Two-level workgroup-wide exact signed i32 sum across all invocations (S in {8,16,32,64,128}).
-int vk_wg_reduce_sum_i32(int val, uint lid) {
-    int sg_sum = subgroupAdd(val);
-    uint sg_id = gl_SubgroupID;
-    uint sg_cnt = gl_NumSubgroups;
-    if (subgroupElect()) {
-        s_sg_red_i32[sg_id] = sg_sum;
-    }
-    barrier();
-    int total = 0;
-    if (lid < sg_cnt) {
-        total = s_sg_red_i32[lid];
-    }
-    if (sg_cnt <= gl_SubgroupSize) {
-        total = subgroupAdd(total);
-        if (lid == 0u) {
-            s_sg_red_i32[0] = total;
-        }
-    } else if (lid == 0u) {
-        int acc = 0;
-        for (uint i = 0u; i < sg_cnt; ++i) {
-            acc += s_sg_red_i32[i];
-        }
-        s_sg_red_i32[0] = acc;
-    }
-    barrier();
-    return s_sg_red_i32[0];
-}
-
 // Two-level workgroup-wide exact unsigned u32 max across all invocations (S in {8,16,32,64,128}).
 uint vk_wg_reduce_max_u32(uint val, uint lid) {
     uint sg_max = subgroupMax(val);
@@ -87,26 +46,6 @@ uint vk_wg_reduce_max_u32(uint val, uint lid) {
             best = max(best, s_sg_red_u32[i]);
         }
         s_sg_red_u32[0] = best;
-    }
-    barrier();
-    return s_sg_red_u32[0];
-}
-
-// Two-level workgroup-wide exact unsigned u32 bitwise-OR across all invocations.
-uint vk_wg_reduce_or_u32(uint val, uint lid) {
-    uint sg_or = subgroupOr(val);
-    uint sg_id = gl_SubgroupID;
-    uint sg_cnt = gl_NumSubgroups;
-    if (subgroupElect()) {
-        s_sg_red_u32[sg_id] = sg_or;
-    }
-    barrier();
-    if (lid == 0u) {
-        uint acc = 0u;
-        for (uint i = 0u; i < sg_cnt; ++i) {
-            acc |= s_sg_red_u32[i];
-        }
-        s_sg_red_u32[0] = acc;
     }
     barrier();
     return s_sg_red_u32[0];

@@ -589,4 +589,62 @@ theorem quant_tier_hierarchy_and_exact_peeling :
     · intro hLe
       omega
 
+/-- Exact signed total-order key on finite/`±Inf` `FP32` raw32 words (`+0.0` and `-0.0` both map to `0`). -/
+def f32SignedOrderKey (raw32 : Nat) : Int :=
+  let mag31 := raw32 % 2147483648
+  if mag31 == 0 then 0
+  else if raw32 ≥ 2147483648 then -(mag31 : Int)
+  else (mag31 : Int)
+
+/-- Total-order unsigned `u32` bijection matching `bf16_two_plane_f32_to_ordered_u32`:
+    maps `±0.0 -> 0x80000000`, `-Inf -> 0x00800000`, `+Inf -> 0xFF800000`. -/
+def f32ToOrderedU32 (raw32 : Nat) : BitVec 32 :=
+  let mag31 := raw32 % 2147483648
+  if mag31 == 0 then 2147483648#32
+  else if raw32 ≥ 2147483648 then BitVec.ofNat 32 (2147483648 - mag31)
+  else BitVec.ofNat 32 (2147483648 + mag31)
+
+theorem f32ToOrderedU32_ule_iff (a b : Nat) (ha : a < 2 ^ 32) (hb : b < 2 ^ 32) :
+    BitVec.ule (f32ToOrderedU32 a) (f32ToOrderedU32 b) = true ↔
+      f32SignedOrderKey a ≤ f32SignedOrderKey b := by
+  have hTN : ∀ u, u < 2 ^ 32 →
+      ((f32ToOrderedU32 u).toNat : Int) = 2147483648 + f32SignedOrderKey u := fun u hu => by
+    unfold f32ToOrderedU32 f32SignedOrderKey; dsimp only []
+    have hMod : u % 2147483648 < 2147483648 := Nat.mod_lt u (by decide)
+    by_cases h0 : u % 2147483648 = 0
+    · simp [h0]
+    · simp only [beq_false_of_ne h0, Bool.false_eq_true, ↓reduceIte]
+      by_cases hNeg : u ≥ 2147483648
+      · simp only [hNeg, ↓reduceIte, BitVec.toNat_ofNat]
+        have hLt : 2147483648 - u % 2147483648 < 2 ^ 32 := by omega
+        rw [Nat.mod_eq_of_lt hLt]; omega
+      · simp only [hNeg, ↓reduceIte, BitVec.toNat_ofNat]
+        have hLt : 2147483648 + u % 2147483648 < 2 ^ 32 := by omega
+        rw [Nat.mod_eq_of_lt hLt]; omega
+  simp only [BitVec.ule, decide_eq_true_eq]
+  have hA := hTN a ha; have hB := hTN b hb; omega
+
+/-- **Direct `FP32` `ExactFunnel` Zero-Divergence Theorem (`is_f32_out = 1`):**
+    Pairs `f32ToOrderedU32` with `exact_funnel_zero_greedy_divergence` (`DirectMatrixCoreAndSuperacc.lean:1443`
+    `sticky_i64_dtype_matched_rne_exact` + `VulkanPortableRuntime.lean:984` `uvec2StickyShrU64_exact`
+    already prove single-step `FP32` RNE with `38` guard bits and `0` double rounding). -/
+theorem f32_ordered_exact_funnel_zero_divergence :
+    (f32ToOrderedU32 0 = 2147483648#32 ∧ f32ToOrderedU32 0x80000000 = 2147483648#32) ∧
+    (f32ToOrderedU32 0xFF800000 = 0x00800000#32 ∧ f32ToOrderedU32 0x7F800000 = 0xFF800000#32) ∧
+    (∀ {V : Nat} (hV : 0 < V) (exactBits hatBits : Fin V → Nat) (eps : Fin V → Nat),
+      (∀ v : Fin V, exactBits v < 2 ^ 32 ∧ hatBits v < 2 ^ 32) →
+      (∀ v : Fin V, Int.natAbs (f32SignedOrderKey (exactBits v) - f32SignedOrderKey (hatBits v)) ≤ eps v) →
+      let zEx := fun v => f32SignedOrderKey (exactBits v)
+      let zHt := fun v => f32SignedOrderKey (hatBits v)
+      let vStar := argmaxCanonical hV zEx
+      funnelSurvives hV zHt eps vStar = true ∧
+      argmaxCanonical hV (funnelScore hV zEx zHt eps) = vStar) ∧
+    BitVec.ult (f32ToOrderedU32 0x41388683) (f32ToOrderedU32 0x4138F5ED) = true := by
+  refine ⟨by decide, by decide, ?_, by decide⟩
+  intro V hV exactBits hatBits eps _ hB
+  have hD := exact_funnel_zero_greedy_divergence hV
+    (fun v => f32SignedOrderKey (exactBits v))
+    (fun v => f32SignedOrderKey (hatBits v)) eps hB
+  exact ⟨hD.1, hD.2.2.1⟩
+
 end LosslessSparseInt4

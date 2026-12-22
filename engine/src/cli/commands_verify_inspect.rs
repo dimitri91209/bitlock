@@ -10,7 +10,11 @@
 //! `crate::packaging::checkpoint_packager::{inspect_auto, verify_auto}`.
 
 use crate::cli::args::{emit_json, load_optional_config, print_usage, CommonFlags};
+use crate::next_gen_codec::safetensors_io::is_next_gen_quantized_checkpoint;
+use crate::next_gen_codec::verify_lossless::{verify_quantized_dir, verify_quantized_safetensors};
 use crate::packaging::checkpoint_packager::{inspect_auto, verify_auto_with_budget};
+use serde_json::json;
+use std::path::Path;
 
 /// Execute `bitlock verify` to compare a quantized file or directory against an original `.safetensors` checkpoint.
 ///
@@ -67,6 +71,40 @@ pub fn run_verify(rest: &[String]) -> Result<(), String> {
     let orig_p = orig.ok_or("verify requires --original <orig.safetensors|orig_dir>")?;
     let mask = common.resolve_disabled_mask()?;
     common.propagate_runtime_env(mask);
+    let in_path = Path::new(&in_p);
+    let orig_path = Path::new(&orig_p);
+    if is_next_gen_quantized_checkpoint(in_path) {
+        let rep = if orig_path.is_dir() && in_path.is_dir() {
+            verify_quantized_dir(orig_path, in_path)?
+        } else {
+            verify_quantized_safetensors(orig_path, in_path)?
+        };
+        let strict_shrink_ok = rep.quantized_bytes < rep.original_bytes;
+        let payload = json!({
+            "command": "verify",
+            "codec_family": "lossless_dyadic_integer_v1",
+            "outcome_lossless_match": rep.outcome_lossless_match,
+            "bit_exact_match": rep.outcome_lossless_match,
+            "aligned_256_ok": rep.aligned_256_ok,
+            "original_bytes": rep.original_bytes,
+            "quantized_bytes": rep.quantized_bytes,
+            "strict_shrink_ok": strict_shrink_ok,
+            "total_original_tensors": rep.total_original_tensors,
+            "encoded_tensors": rep.encoded_tensors,
+            "passthrough_tensors": rep.passthrough_tensors,
+            "mismatches": rep.mismatches,
+        });
+        emit_json(&payload, &common.report_out, false)?;
+        if !rep.outcome_lossless_match || !strict_shrink_ok {
+            return Err(format!(
+                "verify (next_gen BF16) FAILED (match={}, shrink={}, mismatches={})",
+                rep.outcome_lossless_match,
+                strict_shrink_ok,
+                rep.mismatches.len()
+            ));
+        }
+        return Ok(());
+    }
     let rep = verify_auto_with_budget(&in_p, &orig_p, with_inspect, &common.mem_max, common.threads)?;
     emit_json(&rep, &common.report_out, false)
 }

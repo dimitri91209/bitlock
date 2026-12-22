@@ -41,8 +41,8 @@ use crate::codec::descriptor_types::{
     LSI4_POST_SCALE_FLAG_ZERO, Lsi4DyadicOutlierStrip32, Lsi4GpuExecMeta, Lsi4IntPostScale,
     Lsi4OutlierTileEntry, PLANE_FLAG_CSR_PATCH, PLANE_FLAG_H64, PLANE_FLAG_INDEXED_BLOCKS,
     PLANE_FLAG_PLANE_B, PLANE_FLAG_SIDEBAND, PLANE_FLAG_SWIZZLED_EVEN_ODD,
-    PLANE_ID_GPU_EXEC_META, PLANE_TIER_ROW_ENVELOPE, PLANE_TIER_SIGN_MASK, TILE_SCALE_BF16_16,
-    TILE_SCALE_EXP8_16, TILE_SCALE_F32_16, TILE_SCALE_NONE, TILE_SUBFMT_ASYM_AFFINE_INT4,
+    PLANE_ID_GPU_EXEC_META, PLANE_TIER_ROW_ENVELOPE, PLANE_TIER_SIGN_MASK,
+    TILE_SUBFMT_ASYM_AFFINE_INT4,
     TILE_SUBFMT_BF16_8OCT_11BIT, TILE_SUBFMT_BF16_SHIFTED_2BIT_OCTAVE_SPLIT,
     TILE_SUBFMT_BF16_SIGN_MANT8_SHIFT4, TILE_SUBFMT_BF16_SPLIT15_6P6,
     TILE_SUBFMT_BF16_SPLIT8_6P5, TILE_SUBFMT_BF16_TAPERED10, TILE_SUBFMT_BF16_TAPERED9,
@@ -1332,70 +1332,7 @@ pub fn compute_scale_folded_row_err_next_up(
     out
 }
 
-/// Extract `1`-byte `e_max[16]` (`u8` IEEE-754 biased exponent per row, `0` = exact zero row) from a
-/// swizzled plane's scale region whenever row scales are power-of-two or `TILE_SCALE_EXP8_16` / `TILE_SCALE_NONE`.
-///
-/// Used by: Offline scale inspection helpers and codec unit tests.
-/// Calls: `usize::checked_mul`, `u32::from_le_bytes`, `u16::from_le_bytes`.
-pub fn extract_swizzled_plane_emax_exp8(
-    scale_fmt: u8,
-    scale_region: &[u8],
-    tile_count: usize,
-) -> Option<Vec<u8>> {
-    match scale_fmt {
-        TILE_SCALE_NONE => None,
-        TILE_SCALE_EXP8_16 => {
-            let need = tile_count.checked_mul(16)?;
-            if scale_region.len() < need {
-                return None;
-            }
-            Some(scale_region[..need].to_vec())
-        }
-        TILE_SCALE_F32_16 => {
-            let need = tile_count.checked_mul(64)?;
-            if scale_region.len() < need {
-                return None;
-            }
-            let mut out = Vec::with_capacity(tile_count * 16);
-            for c in scale_region[..need].chunks_exact(4) {
-                let bits = u32::from_le_bytes([c[0], c[1], c[2], c[3]]);
-                let sign = bits >> 31;
-                let exp8 = ((bits >> 23) & 0xFF) as u8;
-                let mant = bits & 0x7F_FFFF;
-                if (bits & 0x7FFF_FFFF) == 0 {
-                    out.push(0u8);
-                } else if sign == 0 && (1..=254).contains(&exp8) && mant == 0 {
-                    out.push(exp8);
-                } else {
-                    return None;
-                }
-            }
-            Some(out)
-        }
-        TILE_SCALE_BF16_16 => {
-            let need = tile_count.checked_mul(32)?;
-            if scale_region.len() < need {
-                return None;
-            }
-            let mut out = Vec::with_capacity(tile_count * 16);
-            for c in scale_region[..need].chunks_exact(2) {
-                let bf = u16::from_le_bytes([c[0], c[1]]);
-                let sign = bf >> 15;
-                let exp8 = ((bf >> 7) & 0xFF) as u8;
-                let mant = bf & 0x7F;
-                if (bf & 0x7FFF) == 0 {
-                    out.push(0u8);
-                } else if sign == 0 && (1..=254).contains(&exp8) && mant == 0 {
-                    out.push(exp8);
-                } else {
-                    return None;
-                }
-            }
-            Some(out)
-        }
-        _ => None,
-    }
-}
+// `extract_swizzled_plane_emax_exp8` moved to `unwired/rust/codec/swizzled_scale_inspect/`.
 
 /// Unpack packed `4`-bit `GPTQ`/`AWQ` `qzeros` nibbles and fold the `AutoGPTQ` `+1` offset offline into
 /// `1`-byte `(qz_nibble + 1)` unsigned zero-points (`add_plus1 = true` for `GPTQ`, `false` for `AWQ`).
@@ -1710,32 +1647,6 @@ where
         }
     }
     Ok(())
-}
-
-/// Strip `PLANE_ID_GPU_EXEC_META` from `payload` (used when legacy compatibility transcoding rewrites plane offsets).
-///
-/// Used by: `crate::runtime::plan_binder::transcode_v3_payload_bf16_compat` and codec tests.
-/// Calls: `parse_v3_payload_directory`, `v3_plane_slice`, `assemble_v3_payload`.
-pub fn strip_gpu_exec_meta_from_payload(payload: &[u8]) -> Result<Vec<u8>, String> {
-    let (hdr, entries) = parse_v3_payload_directory(payload)?;
-    if !entries.iter().any(|e| e.tier_id == PLANE_ID_GPU_EXEC_META) {
-        return Ok(payload.to_vec());
-    }
-    let mut planes = Vec::with_capacity(entries.len().saturating_sub(1));
-    for e in &entries {
-        if e.tier_id == PLANE_ID_GPU_EXEC_META {
-            continue;
-        }
-        planes.push(PlaneBuild {
-            tier_id: e.tier_id,
-            plane_flags: e.plane_flags,
-            elem_dtype: e.elem_dtype,
-            encoding: e.encoding,
-            elem_count: e.elem_count,
-            data: v3_plane_slice(payload, e)?.to_vec(),
-        });
-    }
-    Ok(assemble_v3_payload(hdr.block_size, hdr.tag_fmt, planes))
 }
 
 /// Build and attach a `256`-byte-aligned `PLANE_ID_GPU_EXEC_META` (`0x8B`) plane to `payload` if and only if

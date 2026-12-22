@@ -39,13 +39,6 @@ int sign_extend_i8(uint byte_val) {
     return int(((byte_val & 0xFFu) ^ 0x80u) - 0x80u);
 }
 
-uint carry_ripple_coalesce_byte(inout int q_rem) {
-    uint low_byte = uint(q_rem) & 0xFFu;
-    int carry = (q_rem >> 7) & 1;
-    q_rem = (q_rem >> 8) + carry;
-    return low_byte;
-}
-
 // ============================================================================
 // 2. Count-Leading-Zeros Octave Bijections (BF16 & FP32)
 // ============================================================================
@@ -128,17 +121,6 @@ void unpack_nvfp4_u32_to_dual_i4(uint packed8, out uint qa_u32, out uint qb_u32)
     qb_u32 = qb_out;
 }
 
-// Convert 4 E2M1 nibbles placed in the low nibble of each byte of n4 into 4 packed i8 (2 * E2M1).
-int unpack_nvfp4_n4_to_2e2m1_i8x4(uint n4) {
-    uint out_w = 0u;
-    for (uint j = 0u; j < 4u; ++j) {
-        uint nib = (n4 >> (8u * j)) & 0xFu;
-        uint b = uint(decode_e2m1_twice_i32(nib)) & 0xFFu;
-        out_w |= (b << (8u * j));
-    }
-    return int(out_w);
-}
-
 // ============================================================================
 // 4. Pure-Integer IEEE-754 FP32 Arithmetic & Format Bijections (0 Float Ops)
 // ============================================================================
@@ -173,26 +155,6 @@ uint rne_i32_exp2_to_f32_bits_int(int z, int exp2) {
     uint m32 = mag << lz;
     uint m31 = (m32 >> 1u) | (m32 & 1u);
     int e_norm = exp2 + (158 - int(lz));
-    uint s = 7u + uint(min(max(1 - e_norm, 0), 24));
-    uint rne_bias = ((1u << (s - 1u)) - 1u) + ((m31 >> s) & 1u);
-    uint q = (e_norm <= -24) ? 0u : ((m31 + rne_bias) >> s);
-    uint base_exp = (e_norm >= 1) ? (uint(e_norm - 1) << 23u) : 0u;
-    uint comb = base_exp + q;
-    uint clamped = (e_norm > 254 || comb >= 0x7F800000u) ? 0x7F800000u : comb;
-    return sign | clamped;
-}
-
-uint rne_i64_exp2_to_f32_bits_int(Lsi4I64 z, int exp2) {
-    Lsi4U64 mag = lsi4_u64_abs_i64(z);
-    if (lsi4_u64_is_zero(mag)) {
-        return 0u;
-    }
-    uint sign = lsi4_i64_is_neg(z) ? 0x80000000u : 0u;
-    uint lz = lsi4_clz64(mag);
-    Lsi4U64 m64 = lsi4_u64_shl(mag, lz);
-    uint rem_nz = ((lsi4_u64_lo32(m64) != 0u) || ((lsi4_u64_hi32(m64) & 1u) != 0u)) ? 1u : 0u;
-    uint m31 = (lsi4_u64_hi32(m64) >> 1u) | rem_nz;
-    int e_norm = exp2 + (190 - int(lz));
     uint s = 7u + uint(min(max(1 - e_norm, 0), 24));
     uint rne_bias = ((1u << (s - 1u)) - 1u) + ((m31 >> s) & 1u);
     uint q = (e_norm <= -24) ? 0u : ((m31 + rne_bias) >> s);
@@ -331,31 +293,6 @@ uint round_f32_bits_to_dtype_f32_bits_int(uint u_bits, uint target_dtype) {
     return u_bits;
 }
 
-int lift_f8e4m3_to_dyadic_i32(uint bval, out uint is_nan) {
-    uint mag7 = bval & 0x7Fu;
-    is_nan = (mag7 == 0x7Fu) ? 1u : 0u;
-    if (mag7 == 0u || mag7 == 0x7Fu) {
-        return 0;
-    }
-    uint exp = mag7 >> 3u;
-    uint mant = mag7 & 7u;
-    uint nz = (exp != 0u) ? 1u : 0u;
-    int z = int((mant | (nz << 3u)) << (exp - nz));
-    return ((bval & 0x80u) != 0u) ? -z : z;
-}
-
-uint lift_ue4m3_to_dyadic_u32(uint bval, out uint is_nan) {
-    uint mag7 = bval & 0x7Fu;
-    is_nan = (mag7 == 0x7Fu) ? 1u : 0u;
-    if (mag7 == 0u || mag7 == 0x7Fu) {
-        return 0u;
-    }
-    uint exp = mag7 >> 3u;
-    uint mant = mag7 & 7u;
-    uint nz = (exp != 0u) ? 1u : 0u;
-    return (mant | (nz << 3u)) << (exp - nz);
-}
-
 uint decode_f8e4m3_to_f32_bits_int(uint bval) {
     uint b_hi = (bval & 0xFFu) << 24u;
     uint sign = b_hi & 0x80000000u;
@@ -383,10 +320,6 @@ uint decode_f8e5m2_to_f32_bits_int(uint bval) {
     uint norm_mag = ((exp + 112u) << 23u) | (mant << 21u);
     uint inf_nan_mag = 0x7F800000u | (nz_m & 0x00400000u) | (mant << 21u);
     return sign | ((exp_hi == 0u) ? sub_mag : ((exp_hi == 0x7C000000u) ? inf_nan_mag : norm_mag));
-}
-
-uint decode_ue4m3_to_f32_bits_int(uint bval) {
-    return decode_f8e4m3_to_f32_bits_int(bval & 0x7Fu);
 }
 
 uint decode_e8m0_to_f32_bits_int(uint bval) {

@@ -1,0 +1,1412 @@
+// SPDX-License-Identifier: Apache-2.0
+// Production BF16 BFP16 Cooperative-Matrix GEMM (`WG = 256`, `8` Independent Wave32s, `0` K-loop WG Barriers)
+//   - Each Wave32 owns `1` `blk64` (`blk += 8`) with `512 u32 = 2,048 B` LDS (`16,384 B` total -> `32` waves/CU).
+//   - Supports Format 1 4-lane SWAR (`PC_FLAG_USE_SWAR_4LANE`), Format 4 SWAR, and legacy bit-planar Format 1/2.
+//   - `s_clause` weight bursts, branchless `s_clause 0x1` + `ds_store_2addr` B0/B1 staging, branchless `StickyAccI64` merge.
+//   - Unified `pass = 0` (main 8-octave) + `pass = 1` (conditional `2^-8` shifted-tail CoopMat when `has_shifted_tail_mask != 0`).
+//   - Pure `StickyAccI64` (`0` cross-width `sticky_i32` include, canonical `sticky_i64_uvec2.glsl` helpers) + `S = 16 / 64` portable fallback.
+//   - Used by: engine/src/next_gen_runtime/dispatch_matrix.rs (Mode-B / Core-1.3 / portable BFP16 CoopMat GEMM)
+//   - Calls:   common_abi.glsl, sticky_i64_uvec2.glsl, chained_popcount.glsl, centered_radix128.glsl, row_csr_patch.glsl
+#version 460
+#extension GL_KHR_shader_subgroup_basic                : require
+#extension GL_KHR_shader_subgroup_vote                 : require
+#extension GL_KHR_shader_subgroup_ballot               : require
+#extension GL_KHR_shader_subgroup_arithmetic           : require
+#extension GL_KHR_shader_subgroup_shuffle              : require
+#extension GL_KHR_memory_scope_semantics               : require
+#extension GL_KHR_cooperative_matrix                   : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_integer_dot_product                  : require
+#extension GL_EXT_control_flow_attributes              : require
+
+#include "common_abi.glsl"
+#include "sticky_i64_uvec2.glsl"
+#include "chained_popcount.glsl"
+#include "centered_radix128.glsl"
+#include "row_csr_patch.glsl"
+
+NEXTGEN_DECLARE_LOCAL_SIZE_1D();
+
+layout(std430, binding = 0) readonly  buffer WeightBuf1   { uint data[]; } buf1;
+layout(std430, binding = 1) readonly  buffer WeightBuf2   { uint data[]; } buf2;
+layout(std430, binding = 2) readonly  buffer SlicedActBuf { uint data[]; } act_buf;
+layout(std430, binding = 3) readonly  buffer BiasScaleBuf { uint data[]; } bias_buf;
+layout(std430, binding = 4) writeonly buffer OutOrSplitK  { uint data[]; } out_buf;
+layout(std430, binding = 5) readonly  buffer AuxIdxBuf    { uint data[]; } aux_buf;
+
+const uint N_TILE      = 16u;
+const uint STRIDE_U32  = 20u;
+const uint W_LO_OFF    = 16u * STRIDE_U32; // 320 u32 (portable fallback)
+const uint FB_SCR_BASE = 640u;             // 1024 u32 [640..1663] (portable fallback)
+const uint FB_T2_BASE  = 1664u;            //   32 u32 [1664..1695] (portable fallback)
+const uint FB_EXT_BASE = 1696u;            //   32 u32 [1696..1727] (portable fallback)
+
+shared uint lds_pool[4096u];
+
+uint read_bits_b1(uint base_word, uint bit_off, uint nbits) {
+    if (nbits == 0u) return 0u;
+    uint w_idx = base_word + (bit_off >> 5u);
+    uint b_off = bit_off & 31u;
+    return extract_bits_pair(buf1.data[w_idx], buf1.data[w_idx + 1u], b_off, nbits);
+}
+
+uint read_bits_ext(bool is_mode_a, uint base_word, uint bit_off, uint nbits) {
+    if (nbits == 0u) return 0u;
+    uint w_idx = base_word + (bit_off >> 5u);
+    uint b_off = bit_off & 31u;
+    uint w0 = is_mode_a ? buf2.data[w_idx]      : buf1.data[w_idx];
+    uint w1 = is_mode_a ? buf2.data[w_idx + 1u] : buf1.data[w_idx + 1u];
+    return extract_bits_pair(w0, w1, b_off, nbits);
+}
+
+void read_weight_sb_m7(
+    bool is_fmt4,
+    bool is_fmt1_swar,
+    bool is_mode_a,
+    uint plane_a_base,
+    uint plane_b_base,
+    uint hr,
+    uint col32,
+    out uint sb,
+    out uint m7
+) {
+    uint g_idx  = col32 >> 2u;
+    uint j_byte = col32 & 3u;
+    if (is_fmt4) {
+        uint wb = (buf1.data[plane_a_base + (g_idx << 5u) + hr] >> (j_byte << 3u)) & 0xFFu;
+        sb = wb >> 7u;
+        m7 = wb & 0x7Fu;
+    } else if (is_fmt1_swar) {
+        uint p_idx = g_idx >> 1u;
+        uint pa_w  = buf1.data[plane_a_base + 64u + (p_idx << 5u) + hr];
+        uint pb_w  = buf2.data[plane_b_base + (p_idx << 5u) + hr];
+        uint ms_w  = ((g_idx & 1u) == 0u)
+            ? ((pa_w & 0xF0F0F0F0u) | (pb_w & 0x0F0F0F0Fu))
+            : (((pa_w << 4u) & 0xF0F0F0F0u) | ((pb_w >> 4u) & 0x0F0F0F0Fu));
+        uint wb = (ms_w >> (j_byte << 3u)) & 0xFFu;
+        sb = wb >> 7u;
+        m7 = wb & 0x7Fu;
+    } else {
+        uint pa_g   = plane_a_base + hr * 6u;
+        uint pb_idx = plane_b_base + (hr << 2u) + (col32 >> 3u);
+        uint pb_w   = is_mode_a ? buf2.data[pb_idx] : buf1.data[pb_idx];
+        sb = (buf1.data[pa_g + 0u] >> col32) & 1u;
+        m7 = (((buf1.data[pa_g + 3u] >> col32) & 1u) << 6u)
+           | (((buf1.data[pa_g + 4u] >> col32) & 1u) << 5u)
+           | (((buf1.data[pa_g + 5u] >> col32) & 1u) << 4u)
+           | ((pb_w >> ((col32 & 7u) << 2u)) & 0xFu);
+    }
+}
+
+// Uses canonical `sticky_i64_to_bf16_or_fp32_rne` from `sticky_i64_uvec2.glsl` (Core Rule 2).
+
+// 100% bit-exact branchless finite sticky_merge_i64(a, sticky_i64_from_s64_lt48(s64, b_exp2))
+// Precondition: (s64.x | s64.y) != 0u and |s64| < 2^48 (finite nonzero dot product).
+StickyAccI64 sticky_merge_i64_with_s64_lt48(StickyAccI64 a, uvec2 s64, int b_exp2) {
+    uint  b_neg   = s64.y >> 31u;
+    uvec2 b_mag   = (b_neg != 0u) ? u64_add(uvec2(~s64.x, ~s64.y), uvec2(1u, 0u)) : s64;
+    uint  b_flags = b_neg | STICKY64_FLAG_NONZERO;
+    if ((a.flags & (STICKY64_FLAG_NAN | STICKY64_FLAG_POS_INF | STICKY64_FLAG_NEG_INF)) != 0u) return a;
+    if ((a.flags & STICKY64_FLAG_NONZERO) == 0u) return StickyAccI64(b_mag, b_exp2, b_flags);
+
+    bool  a_ge = (a.exp2 >= b_exp2);
+    uvec2 hi_m = a_ge ? a.mag   : b_mag;
+    uvec2 lo_m = a_ge ? b_mag   : a.mag;
+    int   hi_e = a_ge ? a.exp2  : b_exp2;
+    int   lo_e = a_ge ? b_exp2  : a.exp2;
+    uint  hi_s = a_ge ? (a.flags & 1u) : b_neg;
+    uint  lo_s = a_ge ? b_neg          : (a.flags & 1u);
+
+    int  diff     = hi_e - lo_e;
+    int  hi_msb   = (hi_m.y != 0u) ? (32 + findMSB(hi_m.y)) : findMSB(hi_m.x);
+    int  headroom = max(0, 60 - hi_msb);
+    uint lsh      = uint(min(diff, headroom));
+    uint rsh      = uint(diff - int(lsh));
+
+    uint  ls    = lsh & 31u;
+    uint  l32   = 32u - ls;
+    uint  hl0   = hi_m.x << ls;
+    uint  hh0   = (hi_m.y << ls) | ((ls != 0u) ? (hi_m.x >> l32) : 0u);
+    uvec2 hi_sh = (lsh >= 32u) ? uvec2(0u, hl0) : uvec2(hl0, hh0);
+
+    uint  rs    = rsh & 31u;
+    uint  r32   = 32u - rs;
+    bool  rnz   = (rs != 0u);
+    uint  rl0   = (lo_m.x >> rs) | (rnz ? (lo_m.y << r32) : 0u);
+    uint  rh0   = lo_m.y >> rs;
+    uint  rd0   = rnz ? (lo_m.x << r32) : 0u;
+    uint  rl1   = lo_m.y >> rs;
+    uint  rd1   = lo_m.x | (rnz ? (lo_m.y << r32) : 0u);
+    bool  rg32  = (rsh >= 32u);
+    bool  rg64  = (rsh >= 64u);
+    uint  rlo   = rg64 ? 0u : (rg32 ? rl1 : rl0);
+    uint  rhi   = rg32 ? 0u : rh0;
+    uint  rdr   = rg64 ? (lo_m.x | lo_m.y) : (rg32 ? rd1 : rd0);
+    uvec2 lo_sh = uvec2(rlo | uint(rdr != 0u), rhi);
+
+    int   res_exp = hi_e - int(lsh);
+    bool  same_s  = (hi_s == lo_s);
+    bool  hi_big  = (hi_sh.y > lo_sh.y) || ((hi_sh.y == lo_sh.y) && (hi_sh.x >= lo_sh.x));
+    uvec2 sum_m   = u64_add(hi_sh, lo_sh);
+    uvec2 dif_m   = u64_sub(hi_big ? hi_sh : lo_sh, hi_big ? lo_sh : hi_sh);
+
+    uvec2 res_m = same_s ? sum_m : dif_m;
+    uint  res_s = same_s ? hi_s  : (hi_big ? hi_s : lo_s);
+    bool  nz    = ((res_m.x | res_m.y) != 0u);
+
+    uint  ovf  = res_m.y >> 30u; // hi_sh < 2^62 & lo_sh < 2^62 => res_m < 2^63 => ovf in {0, 1}
+    uvec2 shr1 = uvec2((res_m.x >> 1u) | (res_m.y << 31u) | (res_m.x & 1u), res_m.y >> 1u);
+    res_m      = (ovf != 0u) ? shr1 : res_m;
+    res_exp    = nz ? (res_exp + int(ovf)) : 0;
+    return StickyAccI64(res_m, res_exp, nz ? (res_s | STICKY64_FLAG_NONZERO) : 0u);
+}
+
+void main() {
+    uint m_tile  = gl_WorkGroupID.x;
+    uint slice_s = gl_WorkGroupID.y;
+    uint n_tile  = gl_WorkGroupID.z;
+    if (m_tile >= pc.num_m_tiles) return;
+
+    uint tok_base = n_tile * N_TILE;
+    if (tok_base >= pc.N) return;
+    uint valid_toks = min(N_TILE, pc.N - tok_base);
+
+    uint tid    = gl_LocalInvocationID.x;
+    uint sg_id  = gl_SubgroupID;
+    uint lane   = gl_SubgroupInvocationID;
+
+    bool is_split_k     = (pc.flags & PC_FLAG_IS_SPLIT_K_PASS1) != 0u;
+    bool has_col_shift  = (pc.flags & PC_FLAG_HAS_COL_SHIFT) != 0u;
+    bool is_fp32_out    = (pc_out_dtype() == DTYPE_FP32);
+    uint fmt            = pc_format_id();
+    bool is_mode_a      = (fmt == FMT_BF16_CHAINED_POPCOUNT_12OCT_SPLIT);
+    bool is_fmt4        = (fmt == FMT_BF16_SWAR_4LANE_12OCT_DIRECT);
+    bool is_fmt1_swar   = is_mode_a && ((pc.flags & PC_FLAG_USE_SWAR_4LANE) != 0u);
+    bool is_swar        = is_fmt4 || is_fmt1_swar;
+
+    uint blk_start = is_split_k ? (slice_s * pc.split_k_tiles_per_slice) : 0u;
+    uint blk_end   = is_split_k ? min(blk_start + pc.split_k_tiles_per_slice, pc.num_blk64) : pc.num_blk64;
+
+    uint wg_sz_x = gl_WorkGroupSize.x;
+    if (SPEC_SG_SIZE == 32u && wg_sz_x == 256u && SPEC_CM_M == 16u && SPEC_CM_N == 16u) {
+        uint wave_base = sg_id << 9u;
+        uint b0_tok_stride  = pc.num_blk64 * B0_BLK_STRIDE_U32;
+        uint b1_tok_stride  = pc.num_blk64 * B1_BLK_STRIDE_U32;
+        uint m_tile_blk_off = m_tile * pc.num_blk64;
+        uint b1_last        = max(buf1.data.length(), 1u) - 1u;
+        uint b2_last        = is_mode_a ? (max(buf2.data.length(), 1u) - 1u) : 0u;
+        uint b0_base_h      = tok_base * b0_tok_stride;
+        uint b1_base_h      = pc.act_b1_or_rem_u32 + tok_base * b1_tok_stride;
+        uint n_t4           = (valid_toks + 3u) >> 2u; // 1..4
+        uint n_slots        = (valid_toks + 1u) >> 1u; // 1..8
+
+        uvec3 acc0 = uvec3(0u), acc1 = uvec3(0u), acc2 = uvec3(0u), acc3 = uvec3(0u);
+        uvec3 acc4 = uvec3(0u), acc5 = uvec3(0u), acc6 = uvec3(0u), acc7 = uvec3(0u);
+
+        uint last_blk  = (blk_end > 0u) ? (blk_end - 1u) : 0u;
+        uint first_blk = blk_start + sg_id;
+        uint pf_b1_off = (first_blk < blk_end) ? subgroupBroadcastFirst(buf1.data[pc.buf1_tile_off_u32 + m_tile_blk_off + first_blk]) : 0u;
+        uint pf_b2_off = (first_blk < blk_end && is_mode_a) ? subgroupBroadcastFirst(buf2.data[pc.buf2_tile_off_u32 + m_tile_blk_off + first_blk]) : 0u;
+
+        // ZERO WORKGROUP BARRIERS IN THE ENTIRE K-LOOP!
+        [[dont_unroll]] for (uint blk = first_blk; blk < blk_end; blk += 8u) {
+            uint clamp_nblk  = min(blk + 8u, last_blk);
+            uint b1_word     = pc.buf1_tiles_data_u32 + pf_b1_off;
+            uint b2_word     = pc.buf2_tiles_data_u32 + pf_b2_off;
+            uint b0_blk_base = b0_base_h + blk * B0_BLK_STRIDE_U32;
+            uint hdr_o       = b0_blk_base + min(lane, valid_toks - 1u) * b0_tok_stride + B0_OFF_HDR_U32;
+            uint my_tok_wf   = act_buf.data[hdr_o + 1u];
+            bool tok_valid   = (lane < valid_toks) && ((my_tok_wf & ACT_FLAG_IS_ALL_ZERO) == 0u);
+            uint act_m0      = subgroupBallot(tok_valid).x;
+            pf_b1_off        = subgroupBroadcastFirst(buf1.data[pc.buf1_tile_off_u32 + m_tile_blk_off + clamp_nblk]);
+            pf_b2_off        = subgroupBroadcastFirst(buf2.data[is_mode_a ? (pc.buf2_tile_off_u32 + m_tile_blk_off + clamp_nblk) : 0u]);
+            if (act_m0 == 0u) continue;
+
+            uint b1_m0       = subgroupBallot(tok_valid && ((my_tok_wf & ACT_FLAG_HAS_B1) != 0u)).x;
+            uint cold_m0     = subgroupBallot(tok_valid && ((my_tok_wf & ACT_FLAG_HAS_COLD) != 0u)).x;
+            bool has_b1      = (b1_m0 != 0u);
+            uint b1_blk_base = b1_base_h + (blk << 5u);
+
+            bool has_o1        = (pc.flags & PC_FLAG_HAS_O1_ROW_OFFSETS) != 0u;
+            uint plane_a_base  = b1_word + (is_mode_a ? (has_o1 ? 12u : 7u) : (is_fmt4 ? 8u : (has_o1 ? 14u : 8u)));
+            uint plane_b_base  = is_mode_a ? (b2_word + (has_o1 ? 5u : 0u)) : (plane_a_base + 192u);
+            uint sh_base       = is_fmt4 ? (plane_a_base + 256u) : plane_a_base;
+            uint submask_base  = is_mode_a ? (plane_a_base + 192u) : (plane_a_base + 320u);
+            uint ext_base_word = is_mode_a ? (plane_b_base + 128u) : submask_base;
+
+            uint zero_esc_mask         = subgroupBroadcastFirst(buf1.data[b1_word + 4u]);
+            uint has_shifted_tail_mask = subgroupBroadcastFirst(buf1.data[b1_word + 5u]);
+            uint d4_mask16      = is_mode_a ? 0u : (subgroupBroadcastFirst(buf1.data[b1_word + 7u]) & 0xFFFFu);
+            bool u_prim4        = ((d4_mask16 >> (lane >> 1u)) & 1u) != 0u;
+            uint u_no_esc       = (zero_esc_mask >> lane) & 1u;
+
+            uint sub_w    = buf1.data[min(submask_base + lane, b1_last)];
+            uint raw_ext2 = buf2.data[is_mode_a ? min(ext_base_word + lane, b2_last) : 0u];
+            uint ext_w    = is_mode_a ? raw_ext2 : sub_w;
+
+            uint esc_pk = 0u, np0 = 0u, np1 = 0u;
+            uint w_e0 = 0u, w_e1 = 0u;
+            if (is_swar) {
+                uint ew0 = buf1.data[sh_base + lane];
+                uint ew1 = buf1.data[sh_base + 32u + lane];
+                np0    = ew_to_nibpair(ew0);
+                np1    = ew_to_nibpair(ew1);
+                esc_pk = compact_nib4(np0 & (np0 >> 4u) & 0x0F0F0F0Fu)
+                       | (compact_nib4(np1 & (np1 >> 4u) & 0x0F0F0F0Fu) << 16u);
+            } else {
+                uint pa_o = plane_a_base + ((lane << 2u) + (lane << 1u));
+                w_e0   = buf1.data[pa_o + 1u];
+                w_e1   = buf1.data[pa_o + 2u];
+                esc_pk = w_e0 & w_e1;
+            }
+
+            uint my_k1      = (u_no_esc == 0u) ? uint(bitCount(esc_pk)) : 0u;
+            uint my_inc     = subgroupInclusiveAdd(my_k1);
+            uint my_sub_off = my_inc - my_k1;
+            uint total_k1   = subgroupBroadcast(my_inc, gl_SubgroupSize - 1u);
+            uint s_wi       = my_sub_off >> 5u;
+            uint sw0        = subgroupShuffle(sub_w, min(s_wi, 31u));
+            uint sw1        = subgroupShuffle(sub_w, min(s_wi + 1u, 31u));
+            uint my_sub     = (my_k1 != 0u) ? extract_bits_pair(sw0, (s_wi < 31u) ? sw1 : 0u, my_sub_off & 31u, my_k1) : 0u;
+
+            uint t2_cnt     = uint(bitCount(my_sub));
+            uint my_t2_bits = (t2_cnt << 1u) + t2_cnt;
+            uint ext_start  = is_mode_a ? 0u : ((total_k1 + 31u) & ~31u);
+            uint my_ext_inc = subgroupInclusiveAdd(my_t2_bits);
+            uint my_ext_off = ext_start + (my_ext_inc - my_t2_bits);
+            uint ext_end_b  = ext_start + subgroupBroadcast(my_ext_inc, gl_SubgroupSize - 1u);
+
+            uint e0_wi = my_ext_off >> 5u;
+            uint xw0   = subgroupShuffle(ext_w, min(e0_wi,      31u));
+            uint xw1   = subgroupShuffle(ext_w, min(e0_wi + 1u, 31u));
+            uint xw2   = subgroupShuffle(ext_w, min(e0_wi + 2u, 31u));
+            uint xw3   = subgroupShuffle(ext_w, min(e0_wi + 3u, 31u));
+
+            bool lane_has_t2 = (u_no_esc == 0u) && (my_sub != 0u);
+            bool has_ext_w1  = subgroupAny(lane_has_t2 && (my_t2_bits > 32u));
+            bool has_ext_w2  = subgroupAny(lane_has_t2 && (my_t2_bits > 64u));
+            uint ext0 = 0u, ext1 = 0u, ext2 = 0u;
+            if (ext_end_b <= 1024u) {
+                uint eb = my_ext_off & 31u;
+                ext0 = extract_bits_pair(xw0, (e0_wi < 31u) ? xw1 : 0u, eb, min(my_t2_bits, 32u));
+                if (has_ext_w1) ext1 = (my_t2_bits > 32u) ? extract_bits_pair(xw1, (e0_wi + 1u < 31u) ? xw2 : 0u, eb, min(my_t2_bits - 32u, 32u)) : 0u;
+                if (has_ext_w2) ext2 = (my_t2_bits > 64u) ? extract_bits_pair(xw2, (e0_wi + 2u < 31u) ? xw3 : 0u, eb, my_t2_bits - 64u) : 0u;
+            } else if (lane_has_t2) {
+                ext0 = read_bits_ext(is_mode_a, ext_base_word, my_ext_off, min(my_t2_bits, 32u));
+                if (has_ext_w1) ext1 = (my_t2_bits > 32u) ? read_bits_ext(is_mode_a, ext_base_word, my_ext_off + 32u, min(my_t2_bits - 32u, 32u)) : 0u;
+                if (has_ext_w2) ext2 = (my_t2_bits > 64u) ? read_bits_ext(is_mode_a, ext_base_word, my_ext_off + 64u, my_t2_bits - 64u) : 0u;
+            }
+
+            uint t2_p = (u_no_esc != 0u) ? esc_pk : pdep32_branchless(lane_has_t2 ? my_sub : 0u, esc_pk);
+            uint e0, e1, e2;
+            pdep32_3way_branchless(ext0, ext1, ext2, lane_has_t2 ? t2_p : 0u, has_ext_w1, has_ext_w2, e0, e1, e2);
+
+            uint t2_act  = lane_has_t2 ? t2_p : 0u;
+            uint g5      = (e2 & (e1 | e0)) & t2_act;
+            uint isz     = (g5 | ((~e2) & (~e1) & (~e0))) & t2_act;
+            uint b2_flip = u_prim4 ? (((~e2) & (~e1) & e0) & t2_act) : t2_act;
+            uint cb0     = (((~e2) & e1 & (~e0)) | (e2 & ((~e1) | e0))) & t2_act;
+            uint cb1     = ((e1 & e0) | (e2 & (~e0))) & t2_act;
+            uint tail_shift_bit0 = (e2 & e1 & (~e0)) & t2_act;
+            uint tail_shift_bit1 = (e2 & (~e1) & e0) & t2_act;
+
+            uint sh_lo0, sh_lo1, kb_0, kb_1;
+            if (is_swar) {
+                uint esc_n0 = np0 & (np0 >> 4u) & 0x0F0F0F0Fu;
+                uint esc_n1 = np1 & (np1 >> 4u) & 0x0F0F0F0Fu;
+                sh_lo0 = np0 ^ pack_nib4_pair(cb0,        cb1);
+                sh_lo1 = np1 ^ pack_nib4_pair(cb0 >> 16u, cb1 >> 16u);
+                kb_0   = (((u_no_esc != 0u) ? ((~esc_n0) & 0x0F0F0F0Fu) : 0x0F0F0F0Fu)
+                       |  ((u_prim4 ? ((~esc_n0) & 0x0F0F0F0Fu) : 0x0F0F0F0Fu) << 4u))
+                       ^ pack_nib4_pair(isz, b2_flip);
+                kb_1   = (((u_no_esc != 0u) ? ((~esc_n1) & 0x0F0F0F0Fu) : 0x0F0F0F0Fu)
+                       |  ((u_prim4 ? ((~esc_n1) & 0x0F0F0F0Fu) : 0x0F0F0F0Fu) << 4u))
+                       ^ pack_nib4_pair(isz >> 16u, b2_flip >> 16u);
+            } else {
+                kb_0   = ((u_no_esc != 0u) ? (~esc_pk) : 0xFFFFFFFFu) & (~isz);
+                kb_1   = (u_prim4 ? (~esc_pk) : 0xFFFFFFFFu) ^ b2_flip;
+                sh_lo0 = w_e0 ^ cb0;
+                sh_lo1 = (~(w_e1 ^ w_e0)) ^ cb1;
+            }
+            subgroupBarrier();
+
+            // Rare cold lanes
+            if (cold_m0 != 0u) {
+                uint t2_peer  = subgroupShuffleXor(t2_p, 1u);
+                uint ext_peer = subgroupShuffleXor(my_ext_off, 1u);
+                uint my_r     = lane >> 1u;
+                uint my_h     = lane & 1u;
+                if ((m_tile << 4u) + my_r < pc.M) {
+                    int row_anc = int((buf1.data[b1_word + (my_r >> 2u)] >> ((my_r & 3u) << 3u)) & 0xFFu) - 8;
+                    uint prim_d = u_prim4 ? 4u : 0u;
+                    uint sec_d  = 4u - prim_d;
+                    uint hr0    = my_r << 1u;
+                    [[dont_unroll]] for (uint k = 0u; k < n_slots; ++k) {
+                        uint lt = (k << 1u) | my_h;
+                        if (lt >= valid_toks || ((cold_m0 >> lt) & 1u) == 0u) continue;
+                        uint blk_idx = (tok_base + lt) * pc.num_blk64 + blk;
+                        uint b0_base = blk_idx * B0_BLK_STRIDE_U32;
+                        uint xt_base = pc.act_xT_u32 + blk_idx * XT_BLK_STRIDE_U32;
+                        uvec3 ap = (k < 4u)
+                            ? ((k == 0u) ? acc0 : ((k == 1u) ? acc1 : ((k == 2u) ? acc2 : acc3)))
+                            : ((k == 4u) ? acc4 : ((k == 5u) ? acc5 : ((k == 6u) ? acc6 : acc7)));
+                        StickyAccI64 c_cur = sticky_i64_unpack_uvec3(ap);
+                        [[dont_unroll]] for (uint h_idx = 0u; h_idx < 2u; ++h_idx) {
+                            uint cw = act_buf.data[b0_base + B0_OFF_HDR_U32 + 2u + h_idx];
+                            if (cw == 0u) continue;
+                            uint hr       = hr0 + h_idx;
+                            uint packed_p = (h_idx == my_h) ? t2_p : t2_peer;
+                            uint ext_off  = (h_idx == my_h) ? my_ext_off : ext_peer;
+                            uint no_esc_u = (zero_esc_mask >> hr) & 1u;
+                            [[dont_unroll]] while (cw != 0u) {
+                                uint col32 = uint(findLSB(cw)); cw &= cw - 1u;
+                                uint dl = 0u; bool is_z = false; bool is_esc = false;
+                                if (is_swar) {
+                                    uint g_idx = col32 >> 2u;
+                                    uint bit_p = ((col32 & 3u) << 3u) | ((g_idx & 3u) << 1u);
+                                    uint ew_w  = buf1.data[sh_base + ((g_idx >= 4u) ? 32u : 0u) + hr];
+                                    uint sh_c2 = (ew_w >> bit_p) & 3u; dl = 3u - sh_c2; is_esc = (sh_c2 == 3u);
+                                } else {
+                                    uint pa_g = plane_a_base + hr * 6u;
+                                    uint ec   = (((buf1.data[pa_g + 2u] >> col32) & 1u) << 1u) | ((buf1.data[pa_g + 1u] >> col32) & 1u);
+                                    dl = ec + 1u; is_esc = (ec == 3u);
+                                }
+                                if (is_esc) {
+                                    uint p = is_swar ? ((col32 & 16u) | ((col32 & 3u) << 2u) | ((col32 >> 2u) & 3u)) : col32;
+                                    if (no_esc_u != 0u) is_z = true;
+                                    else if (((packed_p >> p) & 1u) == 0u) dl = prim_d;
+                                    else {
+                                        uint t2_rank = uint(bitCount(packed_p & ((1u << p) - 1u)));
+                                        dl = decode_tier2_code3(read_bits_ext(is_mode_a, ext_base_word, ext_off + (t2_rank << 1u) + t2_rank, 3u), sec_d, is_z);
+                                    }
+                                }
+                                if (!is_z) {
+                                    uint sb, m7;
+                                    read_weight_sb_m7(is_fmt4, is_fmt1_swar, is_mode_a, plane_a_base, plane_b_base, hr, col32, sb, m7);
+                                    uint lane64 = (h_idx << 5u) + col32;
+                                    uint xw     = act_buf.data[xt_base + XT_OFF_RAW16_U32 + (lane64 >> 1u)];
+                                    uint x16    = (xw >> ((lane64 & 1u) << 4u)) & 0xFFFFu;
+                                    int col_sh  = (has_col_shift && ((blk << 6u) + lane64) < pc.K)
+                                        ? unpack_i8_from_u32(act_buf.data[xt_base + XT_OFF_COL_SHIFT_U32 + (lane64 >> 2u)], lane64 & 3u) : 0;
+                                    c_cur = sticky_i64_merge_bf16_weight_product(c_cur, sb, row_anc - int(dl), m7, x16, col_sh);
+                                }
+                            }
+                        }
+                        uvec3 np = sticky_i64_pack_uvec3(c_cur);
+                        if      (k == 0u) acc0 = np; else if (k == 1u) acc1 = np; else if (k == 2u) acc2 = np; else if (k == 3u) acc3 = np;
+                        else if (k == 4u) acc4 = np; else if (k == 5u) acc5 = np; else if (k == 6u) acc6 = np; else              acc7 = np;
+                    }
+                }
+            }
+
+            // UNIFIED pass=0 (Main 8-octave) + pass=1 (Conditional shifted-tail CoopMat)
+            uint n_pass = (has_shifted_tail_mask != 0u) ? 2u : 1u;
+            [[dont_unroll]] for (uint pass = 0u; pass < n_pass; ++pass) {
+                uint loc_ovf32 = 0u;
+                {
+                    coopmat<int, gl_ScopeSubgroup, SPEC_CM_M, SPEC_CM_N, gl_MatrixUseAccumulator> c_top =
+                        coopmat<int, gl_ScopeSubgroup, SPEC_CM_M, SPEC_CM_N, gl_MatrixUseAccumulator>(0);
+                    coopmat<int, gl_ScopeSubgroup, SPEC_CM_M, SPEC_CM_N, gl_MatrixUseAccumulator> c_bot =
+                        coopmat<int, gl_ScopeSubgroup, SPEC_CM_M, SPEC_CM_N, gl_MatrixUseAccumulator>(0);
+                    [[dont_unroll]] for (uint g_half = 0u; g_half < 2u; ++g_half) {
+                        uint sh_gh = g_half << 4u;
+                        uint kb_h  = (g_half == 0u) ? kb_0 : kb_1;
+                        if (pass == 1u && !subgroupAny((is_swar ? kb_h : ((kb_0 >> sh_gh) & 0xFFFFu)) != 0u)) continue;
+
+                        uint sh_lo_h = (g_half == 0u) ? sh_lo0 : sh_lo1;
+                        uint wl_dst0 = lane << 2u;
+                        uint w_p0 = 0u, w_p1 = 0u, w_p2 = 0u, w_p3 = 0u;
+                        if (is_swar && pass == 0u) {
+                            if (is_fmt4) {
+                                uint gb = plane_a_base + (g_half << 7u) + lane;
+                                w_p0 = buf1.data[gb];
+                                w_p1 = buf1.data[gb + 32u];
+                                w_p2 = buf1.data[gb + 64u];
+                                w_p3 = buf1.data[gb + 96u];
+                            } else {
+                                uint pb_a = plane_a_base + 64u + (g_half << 6u) + lane;
+                                uint pb_b = plane_b_base + (g_half << 6u) + lane;
+                                w_p0 = buf1.data[pb_a];
+                                w_p1 = buf2.data[pb_b];
+                                w_p2 = buf1.data[pb_a + 32u];
+                                w_p3 = buf2.data[pb_b + 32u];
+                            }
+                        }
+                        [[dont_unroll]] for (uint p_loc = 0u; p_loc < 2u; ++p_loc) {
+                            uint p_idx = (g_half << 1u) | p_loc;
+                            uint pa_w = 0u, pb_w = 0u;
+                            if (is_fmt1_swar) {
+                                if (pass == 0u) {
+                                    pa_w = (p_loc == 0u) ? w_p0 : w_p2;
+                                    pb_w = (p_loc == 0u) ? w_p1 : w_p3;
+                                } else {
+                                    uint pair_keep = (kb_h >> (p_loc << 1u)) & 0x03030303u;
+                                    if (pair_keep != 0u) {
+                                        pa_w = buf1.data[plane_a_base + 64u + (p_idx << 5u) + lane];
+                                        pb_w = buf2.data[plane_b_base + (p_idx << 5u) + lane];
+                                    }
+                                }
+                            } else if (!is_swar) {
+                                uint pb_idx = plane_b_base + (lane << 2u) + p_idx;
+                                pb_w = is_mode_a ? buf2.data[pb_idx] : buf1.data[pb_idx];
+                            }
+                            [[dont_unroll]] for (uint s_g = 0u; s_g < 2u; ++s_g) {
+                                uint g_loc  = (p_loc << 1u) | s_g;
+                                uint keep01 = is_swar ? ((kb_h >> g_loc) & 0x01010101u)
+                                                      : spread_nibble_to_bytes01((kb_0 >> sh_gh) >> (g_loc << 2u));
+                                if (pass == 1u && !subgroupAny(keep01 != 0u)) {
+                                    lds_pool[wave_base + wl_dst0 + g_loc]        = 0u;
+                                    lds_pool[wave_base + 128u + wl_dst0 + g_loc] = 0u;
+                                    continue;
+                                }
+                                uint ms = 0u, sh4_01, sh2_01, sh1_01;
+                                if (is_swar) {
+                                    if (is_fmt4) {
+                                        if (pass == 0u) {
+                                            ms = (p_loc == 0u) ? ((s_g == 0u) ? w_p0 : w_p1) : ((s_g == 0u) ? w_p2 : w_p3);
+                                        } else if (keep01 != 0u) {
+                                            uint g_idx = (g_half << 2u) | g_loc;
+                                            ms = buf1.data[plane_a_base + (g_idx << 5u) + lane];
+                                        }
+                                    } else {
+                                        ms = (s_g == 0u)
+                                            ? ((pa_w & 0xF0F0F0F0u) | (pb_w & 0x0F0F0F0Fu))
+                                            : (((pa_w << 4u) & 0xF0F0F0F0u) | ((pb_w >> 4u) & 0x0F0F0F0Fu));
+                                    }
+                                    uint kb_s = kb_h >> g_loc;
+                                    uint ew_s = sh_lo_h >> g_loc;
+                                    sh4_01 = (kb_s >> 4u) & 0x01010101u;
+                                    sh2_01 = (ew_s >> 4u) & 0x01010101u;
+                                    sh1_01 = ew_s & 0x01010101u;
+                                } else {
+                                    uint sh4i = g_loc << 2u;
+                                    uint pa_o = plane_a_base + ((lane << 2u) + (lane << 1u));
+                                    uint p16  = (s_g == 0u) ? (pb_w & 0xFFFFu) : (pb_w >> 16u);
+                                    uint t16  = (p16 & 0x00FFu) | ((p16 & 0xFF00u) << 8u);
+                                    uint mlo  = (t16 & 0x000F000Fu) | ((t16 & 0x00F000F0u) << 4u);
+                                    uint sh_b = sh_gh + sh4i;
+                                    ms = (spread_nibble_to_bytes01(buf1.data[pa_o + 0u] >> sh_b) << 7u)
+                                       | (spread_nibble_to_bytes01(buf1.data[pa_o + 3u] >> sh_b) << 6u)
+                                       | (spread_nibble_to_bytes01(buf1.data[pa_o + 4u] >> sh_b) << 5u)
+                                       | (spread_nibble_to_bytes01(buf1.data[pa_o + 5u] >> sh_b) << 4u) | mlo;
+                                    sh4_01 = spread_nibble_to_bytes01(kb_1   >> sh_b);
+                                    sh2_01 = spread_nibble_to_bytes01(sh_lo1 >> sh_b);
+                                    sh1_01 = spread_nibble_to_bytes01(sh_lo0 >> sh_b);
+                                }
+                                uint m8 = ((ms & 0x7F7F7F7Fu) | 0x80808080u) & expand_bytes01_to_ff(keep01);
+                                int w_hi4, w_lo4; uint ovf01;
+                                unpack_4byte_8oct_swar(m8, sh4_01, sh2_01, sh1_01, (ms >> 7u) & 0x01010101u, w_hi4, w_lo4, ovf01);
+                                if (ovf01 != 0u) loc_ovf32 |= (((ovf01 * 0x01020408u) >> 24u) & 0xFu) << (sh_gh + (g_loc << 2u));
+                                lds_pool[wave_base + wl_dst0 + g_loc]        = uint(w_hi4);
+                                lds_pool[wave_base + 128u + wl_dst0 + g_loc] = uint(w_lo4);
+                            }
+                        }
+
+                        {
+                            uint a_t_idx  = lane >> 3u;
+                            uint a_w_off  = (((lane & 4u) << 1u) | (lane & 3u)) | (g_half << 2u);
+                            uint b0_safe  = b0_blk_base + B0_OFF_HI_U32 + a_w_off;
+                            uint bp0      = b0_safe + min(a_t_idx, valid_toks - 1u) * b0_tok_stride;
+                            uint b0_step4 = b0_tok_stride << 2u;
+                            [[dont_unroll]] for (uint t4 = 0u; t4 < n_t4; ++t4, bp0 += b0_step4) {
+                                uint lt_a = (t4 << 2u) | a_t_idx;
+                                bool ok_t = ((act_m0 >> lt_a) & 1u) != 0u;
+                                uint p_t  = ok_t ? bp0 : b0_safe;
+                                uint v_hi = act_buf.data[p_t];
+                                uint v_lo = act_buf.data[p_t + 16u];
+                                uint dst  = (t4 << 5u) + lane;
+                                lds_pool[wave_base + 256u + dst] = ok_t ? v_hi : 0u;
+                                lds_pool[wave_base + 384u + dst] = ok_t ? v_lo : 0u;
+                            }
+                        }
+                        controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup, gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
+
+                        {
+                            coopmat<int, gl_ScopeSubgroup, SPEC_CM_M, SPEC_CM_N, gl_MatrixUseAccumulator> t_a =
+                                coopmat<int, gl_ScopeSubgroup, SPEC_CM_M, SPEC_CM_N, gl_MatrixUseAccumulator>(0);
+                            coopmat<int8_t, gl_ScopeSubgroup, SPEC_CM_M, SPEC_CM_K, gl_MatrixUseA> mW;
+                            coopmat<int8_t, gl_ScopeSubgroup, SPEC_CM_K, SPEC_CM_N, gl_MatrixUseB> mB;
+                            [[dont_unroll]] for (uint ks = 0u; ks < 32u; ks += SPEC_CM_K) {
+                                uint ko = ks >> 2u;
+                                coopMatLoad(mB, lds_pool, wave_base + 256u + ko, 8u, gl_CooperativeMatrixLayoutColumnMajor);
+                                coopMatLoad(mW, lds_pool, wave_base + ko,        8u, gl_CooperativeMatrixLayoutRowMajor);
+                                t_a   = coopMatMulAdd(mW, mB, t_a);
+                                coopMatLoad(mW, lds_pool, wave_base + 128u + ko, 8u, gl_CooperativeMatrixLayoutRowMajor);
+                                c_top = coopMatMulAdd(mW, mB, c_top);
+                            }
+                            c_top = c_top + t_a * 256;
+                            t_a = coopmat<int, gl_ScopeSubgroup, SPEC_CM_M, SPEC_CM_N, gl_MatrixUseAccumulator>(0);
+                            [[dont_unroll]] for (uint ks = 0u; ks < 32u; ks += SPEC_CM_K) {
+                                uint ko = ks >> 2u;
+                                coopMatLoad(mB, lds_pool, wave_base + 384u + ko, 8u, gl_CooperativeMatrixLayoutColumnMajor);
+                                coopMatLoad(mW, lds_pool, wave_base + ko,        8u, gl_CooperativeMatrixLayoutRowMajor);
+                                c_top = coopMatMulAdd(mW, mB, c_top);
+                                coopMatLoad(mW, lds_pool, wave_base + 128u + ko, 8u, gl_CooperativeMatrixLayoutRowMajor);
+                                t_a   = coopMatMulAdd(mW, mB, t_a);
+                            }
+                            c_bot = has_b1 ? (c_bot + t_a * 256) : (c_bot + t_a);
+                        }
+                        if (has_b1) {
+                            controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup, gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
+                            {
+                                uint a_t_idx  = lane >> 3u;
+                                uint a_w_off  = (((lane & 4u) << 1u) | (lane & 3u)) | (g_half << 2u);
+                                uint b1_safe  = b1_blk_base + a_w_off;
+                                uint b1_ptr   = b1_safe + a_t_idx * b1_tok_stride;
+                                uint b1_step4 = b1_tok_stride << 2u;
+                                [[dont_unroll]] for (uint t4 = 0u; t4 < n_t4; ++t4, b1_ptr += b1_step4) {
+                                    uint lt  = (t4 << 2u) | a_t_idx;
+                                    bool bok = ((b1_m0 >> lt) & 1u) != 0u;
+                                    uint bp  = bok ? b1_ptr : b1_safe;
+                                    uint v_hi = act_buf.data[bp];
+                                    uint v_lo = act_buf.data[bp + 16u];
+                                    uint dst = (t4 << 5u) + lane;
+                                    lds_pool[wave_base + 256u + dst] = bok ? v_hi : 0u;
+                                    lds_pool[wave_base + 384u + dst] = bok ? v_lo : 0u;
+                                }
+                            }
+                            controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup, gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
+                            coopmat<int, gl_ScopeSubgroup, SPEC_CM_M, SPEC_CM_N, gl_MatrixUseAccumulator> t_b =
+                                coopmat<int, gl_ScopeSubgroup, SPEC_CM_M, SPEC_CM_N, gl_MatrixUseAccumulator>(0);
+                            coopmat<int8_t, gl_ScopeSubgroup, SPEC_CM_M, SPEC_CM_K, gl_MatrixUseA> mW;
+                            coopmat<int8_t, gl_ScopeSubgroup, SPEC_CM_K, SPEC_CM_N, gl_MatrixUseB> mB;
+                            [[dont_unroll]] for (uint ks = 0u; ks < 32u; ks += SPEC_CM_K) {
+                                uint ko = ks >> 2u;
+                                coopMatLoad(mB, lds_pool, wave_base + 256u + ko, 8u, gl_CooperativeMatrixLayoutColumnMajor);
+                                coopMatLoad(mW, lds_pool, wave_base + ko,        8u, gl_CooperativeMatrixLayoutRowMajor);
+                                c_top = coopMatMulAdd(mW, mB, c_top);
+                                coopMatLoad(mW, lds_pool, wave_base + 128u + ko, 8u, gl_CooperativeMatrixLayoutRowMajor);
+                                t_b   = coopMatMulAdd(mW, mB, t_b);
+                            }
+                            [[dont_unroll]] for (uint ks = 0u; ks < 32u; ks += SPEC_CM_K) {
+                                uint ko = ks >> 2u;
+                                coopMatLoad(mB, lds_pool, wave_base + 384u + ko, 8u, gl_CooperativeMatrixLayoutColumnMajor);
+                                coopMatLoad(mW, lds_pool, wave_base + ko,        8u, gl_CooperativeMatrixLayoutRowMajor);
+                                t_b   = coopMatMulAdd(mW, mB, t_b);
+                                coopMatLoad(mW, lds_pool, wave_base + 128u + ko, 8u, gl_CooperativeMatrixLayoutRowMajor);
+                                c_bot = coopMatMulAdd(mW, mB, c_bot);
+                            }
+                            c_bot = c_bot + t_b * 256;
+                        }
+                        controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup, gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
+                    }
+                    coopMatStore(c_top, lds_pool, wave_base,        16u, gl_CooperativeMatrixLayoutRowMajor);
+                    coopMatStore(c_bot, lds_pool, wave_base + 256u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+                    controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup, gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
+                }
+
+                uint my_r = lane >> 1u;
+                uint my_h = lane & 1u;
+                bool my_r_ok = ((m_tile << 4u) + my_r < pc.M);
+
+                if (subgroupAny(loc_ovf32 != 0u)) {
+                    uint om_peer = subgroupShuffleXor(loc_ovf32, 1u);
+                    if (my_r_ok && ((loc_ovf32 | om_peer) != 0u)) {
+                        [[dont_unroll]] for (uint k = 0u; k < n_slots; ++k) {
+                            uint lt = (k << 1u) | my_h;
+                            if (lt >= valid_toks || ((act_m0 >> lt) & 1u) == 0u) continue;
+                            uint b0_slot = b0_blk_base + lt * b0_tok_stride;
+                            uint b1_slot = b1_blk_base + lt * b1_tok_stride;
+                            bool b1_ok   = ((b1_m0 >> lt) & 1u) != 0u;
+                            int ob0 = 0, ob1 = 0;
+                            [[dont_unroll]] for (uint h_idx = 0u; h_idx < 2u; ++h_idx) {
+                                uint rem = (h_idx == my_h) ? loc_ovf32 : om_peer;
+                                [[dont_unroll]] while (rem != 0u) {
+                                    uint col32 = uint(findLSB(rem)); rem &= rem - 1u;
+                                    uint a_ln  = (h_idx << 3u) | (col32 >> 2u);
+                                    uint sh8   = (col32 & 3u) << 3u;
+                                    int ah = bitfieldExtract(int(act_buf.data[b0_slot + B0_OFF_HI_U32 + a_ln]), int(sh8), 8);
+                                    int al = bitfieldExtract(int(act_buf.data[b0_slot + B0_OFF_LO_U32 + a_ln]), int(sh8), 8);
+                                    ob0 += (ah << 8) + al;
+                                    if (b1_ok) {
+                                        int bh = bitfieldExtract(int(act_buf.data[b1_slot + B1_OFF_HI_U32 + a_ln]), int(sh8), 8);
+                                        int bl = bitfieldExtract(int(act_buf.data[b1_slot + B1_OFF_LO_U32 + a_ln]), int(sh8), 8);
+                                        ob1 += (bh << 8) + bl;
+                                    }
+                                }
+                            }
+                            uint c_off = (my_r << 4u) | lt;
+                            lds_pool[wave_base + c_off] = uint(int(lds_pool[wave_base + c_off]) + (ob0 << 8) + ob1);
+                        }
+                    }
+                    controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup, gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
+                }
+
+                int  my_tok_e  = int(act_buf.data[b0_blk_base + min(lane, valid_toks - 1u) * b0_tok_stride + B0_OFF_HDR_U32]);
+                int  row_anc   = int((buf1.data[b1_word + (my_r >> 2u)] >> ((my_r & 3u) << 3u)) & 0xFFu) - 8;
+                int  e_adj     = (has_b1 ? 290 : 282) + ((pass == 1u) ? 3 : 0);
+                uint sh_top    = has_b1 ? 16u : 8u;
+                [[dont_unroll]] for (uint k = 0u; k < n_slots; ++k) {
+                    uint lt    = (k << 1u) | my_h;
+                    int  blk_e = subgroupShuffle(my_tok_e, min(lt, 31u));
+                    if (my_r_ok && lt < valid_toks && (((act_m0 >> lt) & 1u) != 0u)) {
+                        uint co  = (my_r << 4u) | lt;
+                        int dt   = int(lds_pool[wave_base + co]);
+                        int db   = int(lds_pool[wave_base + 256u + co]);
+                        if ((dt | db) != 0) {
+                            uvec2 sv = s64_add(s64_shl_small(s64_from_i32(dt), sh_top), s64_from_i32(db));
+                            if ((sv.x | sv.y) != 0u) {
+                                uvec3 ap = (k < 4u)
+                                    ? ((k == 0u) ? acc0 : ((k == 1u) ? acc1 : ((k == 2u) ? acc2 : acc3)))
+                                    : ((k == 4u) ? acc4 : ((k == 5u) ? acc5 : ((k == 6u) ? acc6 : acc7)));
+                                int t_exp = row_anc + blk_e - e_adj;
+                                uvec3 np = sticky_i64_pack_uvec3(sticky_merge_i64_with_s64_lt48(sticky_i64_unpack_uvec3(ap), sv, t_exp));
+                                if      (k == 0u) acc0 = np; else if (k == 1u) acc1 = np; else if (k == 2u) acc2 = np; else if (k == 3u) acc3 = np;
+                                else if (k == 4u) acc4 = np; else if (k == 5u) acc5 = np; else if (k == 6u) acc6 = np; else              acc7 = np;
+                            }
+                        }
+                    }
+                }
+                if (pass == 0u && n_pass > 1u) {
+                    kb_0   = is_swar ? pack_nib4_pair(g5, 0u)        : g5;
+                    kb_1   = is_swar ? pack_nib4_pair(g5 >> 16u, 0u) : 0u;
+                    sh_lo0 = is_swar ? pack_nib4_pair(tail_shift_bit0,        tail_shift_bit1)        : tail_shift_bit0;
+                    sh_lo1 = is_swar ? pack_nib4_pair(tail_shift_bit0 >> 16u, tail_shift_bit1 >> 16u) : tail_shift_bit1;
+                }
+                controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup, gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
+            }
+        }
+
+        // WG-End Binary Tree Reduction across 8 waves (`1..2` half-passes of 8 toks -> 3,072 u32 <= 4,096 u32!)
+        bool do_bias  = (!is_split_k) && ((pc.flags & PC_FLAG_HAS_BIAS) != 0u);
+        bool has_csr  = (!is_split_k || slice_s == 0u) && (pc.buf1_csr_rowptr_u32 != 0xFFFFFFFFu) && (pc.buf1_csr_entries_u32 != 0xFFFFFFFFu);
+        uint csr_ch   = csr_chunk_count_from_k(pc.K);
+        uint n_halves = (valid_toks > 8u) ? 2u : 1u;
+        uint my_r     = lane >> 1u;
+        uint my_h     = lane & 1u;
+        [[dont_unroll]] for (uint nh = 0u; nh < n_halves; ++nh) {
+            uint h_base  = nh << 3u;
+            uint h_valid = min(8u, valid_toks - h_base);
+            uint h_slots = (h_valid + 1u) >> 1u;
+            barrier();
+            [[dont_unroll]] for (uint k = 0u; k < h_slots; ++k) {
+                uint lt = (k << 1u) | my_h;
+                if (lt < h_valid) {
+                    uint o = ((sg_id << 7u) + (lt << 4u) + my_r) * 3u;
+                    uvec3 ap = (nh == 0u)
+                        ? ((k == 0u) ? acc0 : ((k == 1u) ? acc1 : ((k == 2u) ? acc2 : acc3)))
+                        : ((k == 0u) ? acc4 : ((k == 1u) ? acc5 : ((k == 2u) ? acc6 : acc7)));
+                    lds_pool[o] = ap.x; lds_pool[o + 1u] = ap.y; lds_pool[o + 2u] = ap.z;
+                }
+            }
+            barrier();
+            [[dont_unroll]] for (uint stride = 4u; stride >= 1u; stride >>= 1u) {
+                uint n_cells = stride << 7u;
+                [[dont_unroll]] for (uint idx = tid; idx < n_cells; idx += SPEC_LOCAL_SIZE_X) {
+                    uint r_i = idx & 15u;
+                    uint t_i = (idx >> 4u) & 7u;
+                    uint w_i = idx >> 7u;
+                    if (t_i < h_valid) {
+                        uint o0 = ((w_i << 7u) + (t_i << 4u) + r_i) * 3u;
+                        uint o1 = (((w_i + stride) << 7u) + (t_i << 4u) + r_i) * 3u;
+                        uvec3 p1 = uvec3(lds_pool[o1], lds_pool[o1 + 1u], lds_pool[o1 + 2u]);
+                        if ((p1.z >> 16u) != 0u) {
+                            uvec3 p0 = uvec3(lds_pool[o0], lds_pool[o0 + 1u], lds_pool[o0 + 2u]);
+                            uvec3 m  = ((p0.z >> 16u) != 0u)
+                                ? sticky_i64_pack_uvec3(sticky_merge_i64(sticky_i64_unpack_uvec3(p0), sticky_i64_unpack_uvec3(p1)))
+                                : p1;
+                            lds_pool[o0] = m.x; lds_pool[o0 + 1u] = m.y; lds_pool[o0 + 2u] = m.z;
+                        }
+                    }
+                }
+                barrier();
+            }
+            uint ep_r   = tid & 15u;
+            uint ep_loc = tid >> 4u;
+            uint ep_gr  = (m_tile << 4u) + ep_r;
+            uint ep_gt  = tok_base + h_base + ep_loc;
+            uint out_b16 = 0u;
+            if (tid < 128u && ep_loc < h_valid && ep_gr < pc.M) {
+                uint c0 = ((ep_loc << 4u) + ep_r) * 3u;
+                StickyAccI64 acc = sticky_i64_unpack_uvec3(uvec3(lds_pool[c0], lds_pool[c0 + 1u], lds_pool[c0 + 2u]));
+                uint csr_ptr_base = has_csr ? (pc.buf1_csr_rowptr_u32 + ep_gr * csr_ch) : 0u;
+                uint csr_tot      = (has_csr && csr_ch > 0u) ? (buf1.data[csr_ptr_base + csr_ch] - buf1.data[csr_ptr_base]) : 0u;
+                if (do_bias || csr_tot != 0u) {
+                    uint ch = 0u;
+                    uint idx = has_csr ? buf1.data[csr_ptr_base] : 0u;
+                    uint ch_end = has_csr ? buf1.data[csr_ptr_base + 1u] : 0u;
+                    uint rem_bias = do_bias ? 1u : 0u;
+                    uint rem_csr  = csr_tot;
+                    [[dont_unroll]] while (rem_bias != 0u || rem_csr != 0u) {
+                        StickyAccI64 term;
+                        if (rem_bias != 0u) {
+                            rem_bias = 0u;
+                            if (is_fp32_out) term = sticky_i64_from_fp32_bits(bias_buf.data[pc.bias_word_offset + ep_gr]);
+                            else { uint bw = bias_buf.data[pc.bias_word_offset + (ep_gr >> 1u)]; term = sticky_i64_from_bf16_bits((bw >> ((ep_gr & 1u) << 4u)) & 0xFFFFu); }
+                        } else {
+                            while (idx >= ch_end && (ch + 1u) < csr_ch) { ch += 1u; ch_end = buf1.data[csr_ptr_base + ch + 1u]; }
+                            uint entry = buf1.data[pc.buf1_csr_entries_u32 + idx];
+                            idx += 1u; rem_csr -= 1u;
+                            uint col  = (ch << 16u) + (entry & 0xFFFFu);
+                            uint xt_b = pc.act_xT_u32 + (ep_gt * pc.num_blk64 + (col >> 6u)) * XT_BLK_STRIDE_U32 + XT_OFF_RAW16_U32;
+                            uint xw   = act_buf.data[xt_b + ((col & 63u) >> 1u)];
+                            term = sticky_i64_from_bf16_product(entry >> 16u, (xw >> ((col & 1u) << 4u)) & 0xFFFFu);
+                        }
+                        acc = sticky_merge_i64(acc, term);
+                    }
+                }
+                if (is_split_k) {
+                    uint out_idx = ((ep_gt * pc.M + ep_gr) * pc.split_k_slices + slice_s) << 2u;
+                    uvec4 pv = sticky_i64_pack_uvec4(acc);
+                    out_buf.data[out_idx] = pv.x; out_buf.data[out_idx + 1u] = pv.y; out_buf.data[out_idx + 2u] = pv.z; out_buf.data[out_idx + 3u] = pv.w;
+                } else {
+                    uint rne_val = sticky_i64_to_bf16_or_fp32_rne(acc, is_fp32_out);
+                    if (is_fp32_out) out_buf.data[(pc.token_offset + ep_gt) * pc.out_row_stride_u32 + ep_gr] = rne_val;
+                    else             out_b16 = rne_val;
+                }
+            }
+            if (!is_split_k && !is_fp32_out && tid < 128u) {
+                uint hi16 = subgroupShuffleXor(out_b16, 1u);
+                if (ep_loc < h_valid && (ep_r & 1u) == 0u && ep_gr < pc.M) {
+                    out_buf.data[(pc.token_offset + ep_gt) * pc.out_row_stride_u32 + (ep_gr >> 1u)] = out_b16 | (hi16 << 16u);
+                }
+            }
+        }
+        return;
+    }
+
+    // =========================================================================
+    // Portable Fallback Path (S = 16 / 64 or alternate SpecId CoopMat shapes)
+    // =========================================================================
+    uint my_r    = tid & 15u;
+    uint my_lt0  = tid >> 4u;
+    uint my_gr   = (m_tile << 4u) + my_r;
+    bool my_r_ok = (my_gr < pc.M);
+    uint n_cells = (SPEC_LOCAL_SIZE_X < 256u && valid_toks > 8u) ? 2u : 1u;
+
+    StickyAccI64 reg_acc0 = sticky_i64_zero();
+    StickyAccI64 reg_acc1 = sticky_i64_zero();
+    uint n_cm_tiles = N_TILE / SPEC_CM_N;
+
+    [[dont_unroll]] for (uint blk = blk_start; blk < blk_end; ++blk) {
+        uint tile_act_wf  = 0u;
+        uint all_zero_cnt = 0u;
+        [[dont_unroll]] for (uint lt = 0u; lt < valid_toks; ++lt) {
+            uint wf = act_buf.data[((tok_base + lt) * pc.num_blk64 + blk) * B0_BLK_STRIDE_U32 + B0_OFF_HDR_U32 + 1u];
+            tile_act_wf  |= wf;
+            all_zero_cnt += (wf & ACT_FLAG_IS_ALL_ZERO) >> 3u;
+        }
+        if (all_zero_cnt == valid_toks) continue;
+
+        uint tile_idx      = m_tile * pc.num_blk64 + blk;
+        uint b1_word       = pc.buf1_tiles_data_u32 + buf1.data[pc.buf1_tile_off_u32 + tile_idx];
+        uint b2_word       = is_mode_a ? (pc.buf2_tiles_data_u32 + buf2.data[pc.buf2_tile_off_u32 + tile_idx]) : 0u;
+        bool has_o1        = (pc.flags & PC_FLAG_HAS_O1_ROW_OFFSETS) != 0u;
+        uint fmt2_hdr      = has_o1 ? 14u : 8u;
+        uint plane_a_base  = b1_word + (is_mode_a ? (has_o1 ? 12u : 7u) : (is_fmt4 ? 8u : fmt2_hdr));
+        uint plane_b_base  = is_mode_a ? (b2_word + (has_o1 ? 5u : 0u)) : (plane_a_base + 192u);
+        uint sh_base       = is_fmt4 ? (plane_a_base + 256u) : plane_a_base;
+        uint submask_base  = is_mode_a ? (plane_a_base + 192u) : (plane_a_base + 320u);
+        uint zero_esc_mask = buf1.data[b1_word + 4u];
+        uint d4_mask16     = is_mode_a ? 0u : (buf1.data[b1_word + 7u] & 0xFFFFu);
+        uint ext_base_word = is_mode_a ? (plane_b_base + 128u) : submask_base;
+
+        if (!is_swar) {
+            for (uint i = tid; i < 192u; i += SPEC_LOCAL_SIZE_X) {
+                lds_pool[FB_SCR_BASE + i] = buf1.data[plane_a_base + i];
+            }
+            for (uint i = tid; i < 128u; i += SPEC_LOCAL_SIZE_X) {
+                lds_pool[FB_SCR_BASE + 192u + i] = is_mode_a ? buf2.data[plane_b_base + i] : buf1.data[plane_b_base + i];
+            }
+            barrier();
+        }
+
+        if (SPEC_SG_SIZE >= 32u) {
+            if (sg_id == 0u) {
+                uint my_esc_packed = 0u;
+                uint my_k1_val     = 0u;
+                uint my_no_esc_u   = 1u;
+                if (tid < 32u) {
+                    my_no_esc_u = (zero_esc_mask >> tid) & 1u;
+                    if (is_swar) {
+                        uint ew0  = buf1.data[sh_base + tid];
+                        uint ew1  = buf1.data[sh_base + 32u + tid];
+                        uint esc0 = (ew0 >> 1u) & ew0 & 0x55555555u;
+                        uint esc1 = (ew1 >> 1u) & ew1 & 0x55555555u;
+                        my_esc_packed = esc0 | (esc1 << 1u);
+                        my_k1_val     = (my_no_esc_u == 0u) ? uint(bitCount(my_esc_packed)) : 0u;
+                    } else {
+                        uint esc = lds_pool[FB_SCR_BASE + tid * 6u + 1u] & lds_pool[FB_SCR_BASE + tid * 6u + 2u];
+                        my_esc_packed = esc;
+                        my_k1_val     = (my_no_esc_u == 0u) ? uint(bitCount(esc)) : 0u;
+                    }
+                }
+                uint my_sub_off = subgroupExclusiveAdd(my_k1_val);
+                uint total_k1   = subgroupAdd(my_k1_val);
+                uint my_sub     = (tid < 32u && my_k1_val != 0u) ? read_bits_b1(submask_base, my_sub_off, my_k1_val) : 0u;
+                uint t2_cnt     = (tid < 32u) ? uint(bitCount(my_sub)) : 0u;
+                uint my_t2_bits = (t2_cnt << 1u) + t2_cnt;
+                uint sg_ext_off = subgroupExclusiveAdd(my_t2_bits);
+
+                if (tid < 32u) {
+                    uint ext_bit_base = is_mode_a ? 0u : ((total_k1 + 31u) & ~31u);
+                    uint t2_packed    = (my_no_esc_u != 0u) ? my_esc_packed : 0u;
+                    if (my_no_esc_u == 0u && my_sub != 0u) {
+                        if (is_swar) {
+                            uint em0 = my_esc_packed & 0x55555555u;
+                            uint em1 = (my_esc_packed >> 1u) & 0x55555555u;
+                            uint sm_b = my_sub, t0 = 0u, t1 = 0u;
+                            [[dont_unroll]] while (em0 != 0u && sm_b != 0u) {
+                                uint lsb = em0 & (~em0 + 1u);
+                                t0 |= uint(-int(sm_b & 1u)) & lsb;
+                                em0 ^= lsb; sm_b >>= 1u;
+                            }
+                            [[dont_unroll]] while (sm_b != 0u) {
+                                uint lsb = em1 & (~em1 + 1u);
+                                t1 |= uint(-int(sm_b & 1u)) & lsb;
+                                em1 ^= lsb; sm_b >>= 1u;
+                            }
+                            t2_packed = t0 | (t1 << 1u);
+                        } else {
+                            uint em = my_esc_packed, sm_b = my_sub;
+                            [[dont_unroll]] while (sm_b != 0u) {
+                                uint lsb = em & (~em + 1u);
+                                t2_packed |= uint(-int(sm_b & 1u)) & lsb;
+                                em ^= lsb; sm_b >>= 1u;
+                            }
+                        }
+                    }
+                    lds_pool[FB_T2_BASE + tid]  = t2_packed;
+                    lds_pool[FB_EXT_BASE + tid] = ext_bit_base + sg_ext_off;
+                    uint pad_idx = (tid >> 1u) * STRIDE_U32 + 16u + (tid & 1u);
+                    lds_pool[pad_idx]                 = 0u;
+                    lds_pool[W_LO_OFF + pad_idx]      = 0u;
+                    lds_pool[W_LO_OFF + pad_idx + 2u] = 0u;
+                }
+            }
+            barrier();
+        } else {
+            uint my_esc_packed = 0u;
+            uint my_k1_val     = 0u;
+            uint my_no_esc_u   = 1u;
+            if (tid < 32u) {
+                my_no_esc_u = (zero_esc_mask >> tid) & 1u;
+                if (is_swar) {
+                    uint ew0  = buf1.data[sh_base + tid];
+                    uint ew1  = buf1.data[sh_base + 32u + tid];
+                    uint esc0 = (ew0 >> 1u) & ew0 & 0x55555555u;
+                    uint esc1 = (ew1 >> 1u) & ew1 & 0x55555555u;
+                    my_esc_packed = esc0 | (esc1 << 1u);
+                    my_k1_val     = (my_no_esc_u == 0u) ? uint(bitCount(my_esc_packed)) : 0u;
+                } else {
+                    uint esc = lds_pool[FB_SCR_BASE + tid * 6u + 1u] & lds_pool[FB_SCR_BASE + tid * 6u + 2u];
+                    my_esc_packed = esc;
+                    my_k1_val     = (my_no_esc_u == 0u) ? uint(bitCount(esc)) : 0u;
+                }
+                lds_pool[FB_EXT_BASE + tid] = my_k1_val;
+            }
+            barrier();
+            uint my_sub_off = 0u, total_k1 = 0u, my_sub = 0u, my_t2_bits = 0u;
+            if (tid < 32u) {
+                [[dont_unroll]] for (uint h = 0u; h < 32u; ++h) {
+                    if (h == tid) my_sub_off = total_k1;
+                    total_k1 += lds_pool[FB_EXT_BASE + h];
+                }
+                if (my_k1_val != 0u) {
+                    my_sub = read_bits_b1(submask_base, my_sub_off, my_k1_val);
+                    uint tc = uint(bitCount(my_sub));
+                    my_t2_bits = (tc << 1u) + tc;
+                }
+                lds_pool[FB_T2_BASE + tid] = my_t2_bits;
+            }
+            barrier();
+            if (tid < 32u) {
+                uint my_ext_off = is_mode_a ? 0u : ((total_k1 + 31u) & ~31u);
+                [[dont_unroll]] for (uint h = 0u; h < tid; ++h) my_ext_off += lds_pool[FB_T2_BASE + h];
+                uint t2_packed = (my_no_esc_u != 0u) ? my_esc_packed : 0u;
+                if (my_no_esc_u == 0u && my_sub != 0u) {
+                    if (is_swar) {
+                        uint em0 = my_esc_packed & 0x55555555u;
+                        uint em1 = (my_esc_packed >> 1u) & 0x55555555u;
+                        uint sm_b = my_sub, t0 = 0u, t1 = 0u;
+                        [[dont_unroll]] while (em0 != 0u && sm_b != 0u) {
+                            uint lsb = em0 & (~em0 + 1u);
+                            t0 |= uint(-int(sm_b & 1u)) & lsb;
+                            em0 ^= lsb; sm_b >>= 1u;
+                        }
+                        [[dont_unroll]] while (sm_b != 0u) {
+                            uint lsb = em1 & (~em1 + 1u);
+                            t1 |= uint(-int(sm_b & 1u)) & lsb;
+                            em1 ^= lsb; sm_b >>= 1u;
+                        }
+                        t2_packed = t0 | (t1 << 1u);
+                    } else {
+                        uint em = my_esc_packed, sm_b = my_sub;
+                        [[dont_unroll]] while (sm_b != 0u) {
+                            uint lsb = em & (~em + 1u);
+                            t2_packed |= uint(-int(sm_b & 1u)) & lsb;
+                            em ^= lsb; sm_b >>= 1u;
+                        }
+                    }
+                }
+                lds_pool[FB_T2_BASE + tid]  = t2_packed;
+                lds_pool[FB_EXT_BASE + tid] = my_ext_off;
+                uint pad_idx = (tid >> 1u) * STRIDE_U32 + 16u + (tid & 1u);
+                lds_pool[pad_idx]                 = 0u;
+                lds_pool[W_LO_OFF + pad_idx]      = 0u;
+                lds_pool[W_LO_OFF + pad_idx + 2u] = 0u;
+            }
+            barrier();
+        }
+
+        [[dont_unroll]] for (uint idx = tid; idx < 256u; idx += SPEC_LOCAL_SIZE_X) {
+            uint g_idx  = idx >> 5u;
+            uint hr     = idx & 31u;
+            uint l_row  = hr >> 1u;
+            uint h_idx  = hr & 1u;
+            bool prim_4 = (((d4_mask16 >> l_row) & 1u) != 0u);
+            uint slowp  = lds_pool[FB_T2_BASE + hr];
+
+            uint ms, sh4_s, ew_s, zero_s;
+            if (is_swar) {
+                if (is_fmt4) {
+                    ms = buf1.data[plane_a_base + idx];
+                } else {
+                    uint p_idx = g_idx >> 1u;
+                    uint pa_w  = buf1.data[plane_a_base + 64u + (p_idx << 5u) + hr];
+                    uint pb_w  = buf2.data[plane_b_base + (p_idx << 5u) + hr];
+                    ms = ((g_idx & 1u) == 0u)
+                        ? ((pa_w & 0xF0F0F0F0u) | (pb_w & 0x0F0F0F0Fu))
+                        : (((pa_w << 4u) & 0xF0F0F0F0u) | ((pb_w >> 4u) & 0x0F0F0F0Fu));
+                }
+                uint ew    = buf1.data[sh_base + ((g_idx >= 4u) ? 32u : 0u) + hr];
+                uint esc_w = (ew >> 1u) & ew & 0x55555555u;
+                uint sh4_w = prim_4 ? (0x55555555u ^ esc_w) : 0x55555555u;
+                uint sloww = (g_idx < 4u) ? (slowp & 0x55555555u) : ((slowp >> 1u) & 0x55555555u);
+                uint sh_g  = (g_idx & 3u) << 1u;
+                sh4_s  = sh4_w >> sh_g;
+                ew_s   = ew >> sh_g;
+                zero_s = sloww >> sh_g;
+            } else {
+                uint sh_n   = g_idx << 2u;
+                uint pa_o   = FB_SCR_BASE + hr * 6u;
+                uint sp     = (lds_pool[pa_o + 0u] >> sh_n) & 0xFu;
+                uint e0     = (lds_pool[pa_o + 1u] >> sh_n) & 0xFu;
+                uint e1     = (lds_pool[pa_o + 2u] >> sh_n) & 0xFu;
+                uint m6     = (lds_pool[pa_o + 3u] >> sh_n) & 0xFu;
+                uint m5     = (lds_pool[pa_o + 4u] >> sh_n) & 0xFu;
+                uint m4     = (lds_pool[pa_o + 5u] >> sh_n) & 0xFu;
+                uint pb_w   = lds_pool[FB_SCR_BASE + 192u + (hr << 2u) + (g_idx >> 1u)];
+                uint p16    = (pb_w >> ((g_idx & 1u) << 4u)) & 0xFFFFu;
+                uint t16    = (p16 & 0x00FFu) | ((p16 & 0xFF00u) << 8u);
+                uint m_lo   = (t16 & 0x000F000Fu) | ((t16 & 0x00F000F0u) << 4u);
+                ms = (spread_nibble_to_bytes01(sp) << 7u)
+                   | (spread_nibble_to_bytes01(m6) << 6u)
+                   | (spread_nibble_to_bytes01(m5) << 5u)
+                   | (spread_nibble_to_bytes01(m4) << 4u)
+                   | m_lo;
+                uint sh4_m = prim_4 ? (~(e1 & e0)) : 0xFu;
+                sh4_s  = spread_nibble_to_bytes01(sh4_m);
+                ew_s   = (spread_nibble_to_bytes01(~(e1 ^ e0)) << 1u) | spread_nibble_to_bytes01(e0);
+                zero_s = spread_nibble_to_bytes01(slowp >> sh_n);
+            }
+
+            int  w_hi4, w_lo4;
+            uint ovf01;
+            unpack_swar_8oct_group4(ms, sh4_s, ew_s, zero_s, w_hi4, w_lo4, ovf01);
+            uint raw_hi = uint(w_hi4);
+            uint raw_lo = uint(w_lo4);
+            if (ovf01 != 0u) {
+                uint ovf_ff  = expand_bytes01_to_ff(ovf01);
+                raw_hi &= ~ovf_ff;
+                raw_lo &= ~ovf_ff;
+                uint ovf_nib = ((ovf01 * 0x01020408u) >> 24u) & 0xFu;
+                atomicOr(lds_pool[l_row * STRIDE_U32 + 16u + h_idx], ovf_nib << (g_idx << 2u));
+            }
+
+            uint dst = l_row * STRIDE_U32 + (h_idx << 3u) + g_idx;
+            lds_pool[dst]            = raw_hi;
+            lds_pool[W_LO_OFF + dst] = raw_lo;
+        }
+        barrier();
+
+        uint t2_probe = (lane < 32u) ? lds_pool[FB_T2_BASE + lane] : 0u;
+        if (SPEC_SG_SIZE < 32u && (lane + 16u) < 32u) {
+            t2_probe |= lds_pool[FB_T2_BASE + lane + 16u];
+        }
+        if (subgroupOr(t2_probe) != 0u) {
+            if (tid < 32u) {
+                uint hr       = tid;
+                uint r        = hr >> 1u;
+                uint h_idx    = hr & 1u;
+                uint packed   = lds_pool[FB_T2_BASE + hr];
+                uint no_esc_u = (zero_esc_mask >> hr) & 1u;
+                if (packed != 0u && no_esc_u == 0u) {
+                    uint pad_idx   = r * STRIDE_U32 + 16u + h_idx;
+                    uint tail_mask = lds_pool[pad_idx];
+                    uint tail_sh0  = 0u;
+                    uint tail_sh1  = 0u;
+                    uint sec_d     = (((d4_mask16 >> r) & 1u) != 0u) ? 0u : 4u;
+                    uint ext_off   = lds_pool[FB_EXT_BASE + hr];
+                    uint ext_pos   = 0u;
+                    uint n_sub     = is_swar ? 2u : 1u;
+                    [[dont_unroll]] for (uint pk = 0u; pk < n_sub; ++pk) {
+                        uint rem = is_swar
+                            ? ((pk == 0u) ? (packed & 0x55555555u) : ((packed >> 1u) & 0x55555555u))
+                            : packed;
+                        [[dont_unroll]] while (rem != 0u) {
+                            uint bit = uint(findLSB(rem));
+                            rem &= rem - 1u;
+                            uint c3 = read_bits_ext(is_mode_a, ext_base_word, ext_off + ext_pos, 3u);
+                            ext_pos += 3u;
+                            bool is_z = false;
+                            uint dl = decode_tier2_code3(c3, sec_d, is_z);
+                            if (!is_z) {
+                                uint col32 = is_swar ? ((((pk << 2u) | ((bit >> 1u) & 3u)) << 2u) + (bit >> 3u)) : bit;
+                                uint sb, m7;
+                                read_weight_sb_m7(is_fmt4, is_fmt1_swar, is_mode_a, plane_a_base, plane_b_base, hr, col32, sb, m7);
+                                if (dl <= 7u && !(dl == 0u && sb == 0u && m7 == 127u)) {
+                                    int z_w = int((0x80u | m7) << (7u - dl));
+                                    if (sb != 0u) z_w = -z_w;
+                                    uint lo8   = uint(z_w) & 0xFFu;
+                                    uint hi8   = uint((z_w + 128) >> 8) & 0xFFu;
+                                    uint w_dst = r * STRIDE_U32 + (h_idx << 3u) + (col32 >> 2u);
+                                    uint b_sh  = (col32 & 3u) << 3u;
+                                    lds_pool[w_dst]            |= (hi8 << b_sh);
+                                    lds_pool[W_LO_OFF + w_dst] |= (lo8 << b_sh);
+                                } else {
+                                    uint bit_m = 1u << col32;
+                                    tail_mask |= bit_m;
+                                    uint code2 = (dl == 0u) ? 0u : (dl - 7u);
+                                    if ((code2 & 1u) != 0u) tail_sh0 |= bit_m;
+                                    if ((code2 & 2u) != 0u) tail_sh1 |= bit_m;
+                                }
+                            }
+                        }
+                    }
+                    lds_pool[pad_idx]                 = tail_mask;
+                    lds_pool[W_LO_OFF + pad_idx]      = tail_sh0;
+                    lds_pool[W_LO_OFF + pad_idx + 2u] = tail_sh1;
+                }
+            }
+            barrier();
+        }
+
+        uint n_aw = ((tile_act_wf & ACT_FLAG_HAS_B1) != 0u) ? 2u : 1u;
+        uvec2 s64_0 = uvec2(0u);
+        uvec2 s64_1 = uvec2(0u);
+
+        [[dont_unroll]] for (uint aw = 0u; aw < n_aw; ++aw) {
+            [[dont_unroll]] for (uint idx = tid; idx < 256u; idx += SPEC_LOCAL_SIZE_X) {
+                uint lt   = idx >> 4u;
+                uint cw   = idx & 15u;
+                uint gt   = tok_base + lt;
+                uint v_hi = 0u;
+                uint v_lo = 0u;
+                if (gt < pc.N) {
+                    uint blk_idx = gt * pc.num_blk64 + blk;
+                    uint b0_base = blk_idx * B0_BLK_STRIDE_U32;
+                    uint wf      = act_buf.data[b0_base + B0_OFF_HDR_U32 + 1u];
+                    if ((wf & ACT_FLAG_IS_ALL_ZERO) == 0u && (aw == 0u || ((wf & ACT_FLAG_HAS_B1) != 0u))) {
+                        uint src_base = (aw == 0u)
+                            ? (b0_base + B0_OFF_HI_U32)
+                            : (pc.act_b1_or_rem_u32 + blk_idx * B1_BLK_STRIDE_U32);
+                        v_hi = act_buf.data[src_base + cw];
+                        v_lo = act_buf.data[src_base + 16u + cw];
+                    }
+                }
+                uint dst = FB_SCR_BASE + lt * STRIDE_U32 + cw;
+                lds_pool[dst]        = v_hi;
+                lds_pool[320u + dst] = v_lo;
+            }
+            barrier();
+
+            if (SPEC_LOCAL_SIZE_X >= (n_cm_tiles << 2u) * SPEC_SG_SIZE) {
+                coopmat<int, gl_ScopeSubgroup, SPEC_CM_M, SPEC_CM_N, gl_MatrixUseAccumulator> c_acc =
+                    coopmat<int, gl_ScopeSubgroup, SPEC_CM_M, SPEC_CM_N, gl_MatrixUseAccumulator>(0);
+                uint total_p = n_cm_tiles << 2u;
+                if (sg_id < total_p) {
+                    uint pass     = sg_id & 3u;
+                    uint my_n_sub = sg_id >> 2u;
+                    uint a_base   = FB_SCR_BASE + (((pass & 2u) != 0u) ? 320u : 0u) + (my_n_sub * SPEC_CM_N) * STRIDE_U32;
+                    uint w_base   = ((pass & 1u) != 0u) ? W_LO_OFF : 0u;
+                    coopmat<int8_t, gl_ScopeSubgroup, SPEC_CM_M, SPEC_CM_K, gl_MatrixUseA> mW;
+                    coopmat<int8_t, gl_ScopeSubgroup, SPEC_CM_K, SPEC_CM_N, gl_MatrixUseB> mB;
+                    [[unroll]] for (uint ks = 0u; ks < 64u; ks += SPEC_CM_K) {
+                        coopMatLoad(mB, lds_pool, a_base + (ks >> 2u), STRIDE_U32, gl_CooperativeMatrixLayoutColumnMajor);
+                        coopMatLoad(mW, lds_pool, w_base + (ks >> 2u), STRIDE_U32, gl_CooperativeMatrixLayoutRowMajor);
+                        c_acc = coopMatMulAdd(mW, mB, c_acc);
+                    }
+                }
+                barrier();
+                if (sg_id < total_p) {
+                    uint pass     = sg_id & 3u;
+                    uint my_n_sub = sg_id >> 2u;
+                    coopMatStore(c_acc, lds_pool, FB_SCR_BASE + (pass << 8u) + my_n_sub * SPEC_CM_N, N_TILE, gl_CooperativeMatrixLayoutRowMajor);
+                }
+                barrier();
+            } else {
+                coopmat<int, gl_ScopeSubgroup, SPEC_CM_M, SPEC_CM_N, gl_MatrixUseAccumulator> c_a =
+                    coopmat<int, gl_ScopeSubgroup, SPEC_CM_M, SPEC_CM_N, gl_MatrixUseAccumulator>(0);
+                coopmat<int, gl_ScopeSubgroup, SPEC_CM_M, SPEC_CM_N, gl_MatrixUseAccumulator> c_b =
+                    coopmat<int, gl_ScopeSubgroup, SPEC_CM_M, SPEC_CM_N, gl_MatrixUseAccumulator>(0);
+                uint w_base = ((sg_id & 1u) != 0u) ? W_LO_OFF : 0u;
+                coopmat<int8_t, gl_ScopeSubgroup, SPEC_CM_M, SPEC_CM_K, gl_MatrixUseA> mW;
+                coopmat<int8_t, gl_ScopeSubgroup, SPEC_CM_K, SPEC_CM_N, gl_MatrixUseB> mB;
+                for (uint ks = 0u; ks < 64u; ks += SPEC_CM_K) {
+                    coopMatLoad(mW, lds_pool, w_base + (ks >> 2u), STRIDE_U32, gl_CooperativeMatrixLayoutRowMajor);
+                    coopMatLoad(mB, lds_pool, FB_SCR_BASE + (ks >> 2u), STRIDE_U32, gl_CooperativeMatrixLayoutColumnMajor);
+                    c_a = coopMatMulAdd(mW, mB, c_a);
+                    coopMatLoad(mB, lds_pool, FB_SCR_BASE + 320u + (ks >> 2u), STRIDE_U32, gl_CooperativeMatrixLayoutColumnMajor);
+                    c_b = coopMatMulAdd(mW, mB, c_b);
+                }
+                barrier();
+                coopMatStore(c_a, lds_pool, FB_SCR_BASE + (sg_id << 8u), N_TILE, gl_CooperativeMatrixLayoutRowMajor);
+                coopMatStore(c_b, lds_pool, FB_SCR_BASE + ((sg_id + 2u) << 8u), N_TILE, gl_CooperativeMatrixLayoutRowMajor);
+                barrier();
+            }
+
+            if (my_r_ok) {
+                [[dont_unroll]] for (uint ci = 0u; ci < n_cells; ++ci) {
+                    uint lt = my_lt0 + (ci << 3u);
+                    if (lt < valid_toks) {
+                        uint c_idx = FB_SCR_BASE + ((my_r << 4u) | lt);
+                        int d_hi = (int(lds_pool[0u   + c_idx]) << 8) + int(lds_pool[256u + c_idx]);
+                        int d_lo = (int(lds_pool[512u + c_idx]) << 8) + int(lds_pool[768u + c_idx]);
+                        uvec2 w_cur = s64_add(s64_shl_small(s64_from_i32(d_hi), 8u), s64_from_i32(d_lo));
+                        if (ci == 0u) {
+                            s64_0 = (aw == 0u) ? w_cur : s64_add(s64_shl_small(s64_0, 8u), w_cur);
+                        } else {
+                            s64_1 = (aw == 0u) ? w_cur : s64_add(s64_shl_small(s64_1, 8u), w_cur);
+                        }
+                    }
+                }
+            }
+            if (aw + 1u < n_aw) barrier();
+        }
+
+        uint tail_probe = (lane < 32u) ? lds_pool[(lane >> 1u) * STRIDE_U32 + 16u + (lane & 1u)] : 0u;
+        if (SPEC_SG_SIZE < 32u && (lane + 16u) < 32u) {
+            uint h2 = lane + 16u;
+            tail_probe |= lds_pool[(h2 >> 1u) * STRIDE_U32 + 16u + (h2 & 1u)];
+        }
+        bool tile_has_tail = (subgroupOr(tail_probe) != 0u);
+        bool tile_has_cold = ((tile_act_wf & ACT_FLAG_HAS_COLD) != 0u);
+
+        if (my_r_ok) {
+            uint aw_r   = buf1.data[b1_word + (my_r >> 2u)];
+            int row_anc = int((aw_r >> ((my_r & 3u) << 3u)) & 0xFFu) - 8;
+            int e_adj   = (n_aw == 2u) ? 290 : 282;
+            uint tm0    = tile_has_tail ? lds_pool[my_r * STRIDE_U32 + 16u] : 0u;
+            uint tm1    = tile_has_tail ? lds_pool[my_r * STRIDE_U32 + 17u] : 0u;
+            uint hr0    = my_r << 1u;
+            uint prim_d = (((d4_mask16 >> my_r) & 1u) != 0u) ? 4u : 0u;
+            uint sec_d  = 4u - prim_d;
+
+            [[dont_unroll]] for (uint ci = 0u; ci < n_cells; ++ci) {
+                uint lt = my_lt0 + (ci << 3u);
+                if (lt >= valid_toks) continue;
+                uint gt      = tok_base + lt;
+                uint blk_idx = gt * pc.num_blk64 + blk;
+                uint b0_base = blk_idx * B0_BLK_STRIDE_U32;
+                StickyAccI64 cur = (ci == 0u) ? reg_acc0 : reg_acc1;
+
+                uvec2 s64_cur = (ci == 0u) ? s64_0 : s64_1;
+                if (s64_cur.x != 0u || s64_cur.y != 0u) {
+                    int blk_e = int(act_buf.data[b0_base + B0_OFF_HDR_U32 + 0u]);
+                    cur = sticky_merge_i64(cur, sticky_i64_from_s64(s64_cur, row_anc + blk_e - e_adj));
+                }
+
+                if (tile_has_tail || tile_has_cold) {
+                    uint wf = act_buf.data[b0_base + B0_OFF_HDR_U32 + 1u];
+                    if ((wf & ACT_FLAG_IS_ALL_ZERO) == 0u) {
+                        bool tok_has_b1   = (wf & ACT_FLAG_HAS_B1) != 0u;
+                        bool tok_has_cold = (wf & ACT_FLAG_HAS_COLD) != 0u;
+                        if (tile_has_tail && (tm0 | tm1) != 0u) {
+                            uint b1_base = pc.act_b1_or_rem_u32 + blk_idx * B1_BLK_STRIDE_U32;
+                            int t2_hi0 = 0, t2_lo0 = 0, t2_hi1 = 0, t2_lo1 = 0;
+                            [[dont_unroll]] for (uint h_idx = 0u; h_idx < 2u; ++h_idx) {
+                                uint rem = (h_idx == 0u) ? tm0 : tm1;
+                                if (rem == 0u) continue;
+                                uint pad_idx = W_LO_OFF + my_r * STRIDE_U32 + 16u + h_idx;
+                                uint t_sh0   = lds_pool[pad_idx];
+                                uint t_sh1   = lds_pool[pad_idx + 2u];
+                                uint a_h_off = h_idx << 3u;
+                                [[dont_unroll]] while (rem != 0u) {
+                                    uint col32 = uint(findLSB(rem));
+                                    rem &= rem - 1u;
+                                    uint code2 = (((t_sh1 >> col32) & 1u) << 1u) | ((t_sh0 >> col32) & 1u);
+                                    uint sh    = (code2 == 0u) ? 10u : (3u - code2);
+                                    uint sb, m7;
+                                    read_weight_sb_m7(is_fmt4, is_fmt1_swar, is_mode_a, plane_a_base, plane_b_base, hr0 + h_idx, col32, sb, m7);
+                                    uint m8 = 0x80u | m7;
+                                    int  sm = -int(sb);
+                                    uint a_ln = a_h_off + (col32 >> 2u);
+                                    uint sh8  = (col32 & 3u) << 3u;
+                                    int ph0 = dotPacked4x8EXT(m8, int((act_buf.data[b0_base + B0_OFF_HI_U32 + a_ln] >> sh8) & 0xFFu)) << sh;
+                                    int pl0 = dotPacked4x8EXT(m8, int((act_buf.data[b0_base + B0_OFF_LO_U32 + a_ln] >> sh8) & 0xFFu)) << sh;
+                                    t2_hi0 += (ph0 ^ sm) - sm;
+                                    t2_lo0 += (pl0 ^ sm) - sm;
+                                    if (tok_has_b1) {
+                                        int ph1 = dotPacked4x8EXT(m8, int((act_buf.data[b1_base + B1_OFF_HI_U32 + a_ln] >> sh8) & 0xFFu)) << sh;
+                                        int pl1 = dotPacked4x8EXT(m8, int((act_buf.data[b1_base + B1_OFF_LO_U32 + a_ln] >> sh8) & 0xFFu)) << sh;
+                                        t2_hi1 += (ph1 ^ sm) - sm;
+                                        t2_lo1 += (pl1 ^ sm) - sm;
+                                    }
+                                }
+                            }
+                            int blk_e = int(act_buf.data[b0_base + B0_OFF_HDR_U32 + 0u]);
+                            uvec2 s64 = s64_add(s64_shl_small(s64_from_i32(t2_hi0), 8u), s64_from_i32(t2_lo0));
+                            int t2_e  = row_anc + blk_e - 285;
+                            if (tok_has_b1) {
+                                uvec2 w1 = s64_add(s64_shl_small(s64_from_i32(t2_hi1), 8u), s64_from_i32(t2_lo1));
+                                s64 = s64_add(s64_shl_small(s64, 8u), w1);
+                                t2_e -= 8;
+                            }
+                            if (s64.x != 0u || s64.y != 0u) {
+                                cur = sticky_merge_i64(cur, sticky_i64_from_s64(s64, t2_e));
+                            }
+                        }
+
+                        if (tok_has_cold) {
+                            uint xt_base = pc.act_xT_u32 + blk_idx * XT_BLK_STRIDE_U32;
+                            [[dont_unroll]] for (uint h_idx = 0u; h_idx < 2u; ++h_idx) {
+                                uint cw = act_buf.data[b0_base + B0_OFF_HDR_U32 + 2u + h_idx];
+                                if (cw == 0u) continue;
+                                uint hr       = hr0 + h_idx;
+                                uint packed   = lds_pool[FB_T2_BASE + hr];
+                                uint no_esc_u = (zero_esc_mask >> hr) & 1u;
+                                uint ext_off  = lds_pool[FB_EXT_BASE + hr];
+
+                                [[dont_unroll]] while (cw != 0u) {
+                                    uint col32 = uint(findLSB(cw));
+                                    cw &= cw - 1u;
+                                    uint dl = 0u;
+                                    bool is_z = false;
+
+                                    if (is_swar) {
+                                        uint g_idx  = col32 >> 2u;
+                                        uint j_byte = col32 & 3u;
+                                        uint bit_p  = (j_byte << 3u) | ((g_idx & 3u) << 1u);
+                                        uint ew_w   = buf1.data[sh_base + ((g_idx >= 4u) ? 32u : 0u) + hr];
+                                        uint sh_c2  = (ew_w >> bit_p) & 3u;
+                                        dl = 3u - sh_c2;
+                                        if (sh_c2 == 3u) {
+                                            uint t2_e0 = packed & 0x55555555u;
+                                            uint t2_e1 = (packed >> 1u) & 0x55555555u;
+                                            uint t2_w  = (g_idx < 4u) ? t2_e0 : t2_e1;
+                                            if (no_esc_u != 0u) {
+                                                is_z = true;
+                                            } else if (((t2_w >> bit_p) & 1u) == 0u) {
+                                                dl = prim_d;
+                                            } else {
+                                                uint t2_rank = (g_idx < 4u)
+                                                    ? uint(bitCount(t2_e0 & ((1u << bit_p) - 1u)))
+                                                    : (uint(bitCount(t2_e0)) + uint(bitCount(t2_e1 & ((1u << bit_p) - 1u))));
+                                                uint c3 = read_bits_ext(is_mode_a, ext_base_word, ext_off + (t2_rank << 1u) + t2_rank, 3u);
+                                                dl = decode_tier2_code3(c3, sec_d, is_z);
+                                            }
+                                        }
+                                    } else {
+                                        uint pa_g = plane_a_base + hr * 6u;
+                                        uint ec   = (((buf1.data[pa_g + 2u] >> col32) & 1u) << 1u) | ((buf1.data[pa_g + 1u] >> col32) & 1u);
+                                        dl = ec + 1u;
+                                        if (ec == 3u) {
+                                            if (no_esc_u != 0u) {
+                                                is_z = true;
+                                            } else if (((packed >> col32) & 1u) == 0u) {
+                                                dl = prim_d;
+                                            } else {
+                                                uint t2_rank = uint(bitCount(packed & ((1u << col32) - 1u)));
+                                                uint c3 = read_bits_ext(is_mode_a, ext_base_word, ext_off + (t2_rank << 1u) + t2_rank, 3u);
+                                                dl = decode_tier2_code3(c3, sec_d, is_z);
+                                            }
+                                        }
+                                    }
+
+                                    if (!is_z) {
+                                        uint sb, m7;
+                                        read_weight_sb_m7(is_fmt4, is_fmt1_swar, is_mode_a, plane_a_base, plane_b_base, hr, col32, sb, m7);
+                                        uint lane64 = (h_idx << 5u) + col32;
+                                        uint xw     = act_buf.data[xt_base + XT_OFF_RAW16_U32 + (lane64 >> 1u)];
+                                        uint x16    = (xw >> ((lane64 & 1u) << 4u)) & 0xFFFFu;
+                                        int col_sh  = (has_col_shift && ((blk << 6u) + lane64) < pc.K)
+                                            ? unpack_i8_from_u32(act_buf.data[xt_base + XT_OFF_COL_SHIFT_U32 + (lane64 >> 2u)], lane64 & 3u)
+                                            : 0;
+                                        cur = sticky_i64_merge_bf16_weight_product(cur, sb, row_anc - int(dl), m7, x16, col_sh);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if (ci == 0u) reg_acc0 = cur;
+                else          reg_acc1 = cur;
+            }
+        }
+        barrier();
+    }
+
+    bool has_csr    = (pc.buf1_csr_rowptr_u32 != 0xFFFFFFFFu) && (pc.buf1_csr_entries_u32 != 0xFFFFFFFFu);
+    bool has_bias   = (pc.flags & PC_FLAG_HAS_BIAS) != 0u;
+    uint csr_chunks = csr_chunk_count_from_k(pc.K);
+
+    [[dont_unroll]] for (uint ci = 0u; ci < n_cells; ++ci) {
+        uint lt    = my_lt0 + (ci << 3u);
+        uint c_idx = (my_r << 4u) | lt;
+        if (!my_r_ok) {
+            if (!is_split_k && !is_fp32_out) lds_pool[FB_SCR_BASE + c_idx] = 0u;
+            continue;
+        }
+        if (lt >= valid_toks) continue;
+        uint gt = tok_base + lt;
+        StickyAccI64 acc = (ci == 0u) ? reg_acc0 : reg_acc1;
+
+        if (has_csr && (!is_split_k || slice_s == 0u)) {
+            uint ptr_base = pc.buf1_csr_rowptr_u32 + my_gr * csr_chunks;
+            [[dont_unroll]] for (uint ch = 0u; ch < csr_chunks; ++ch) {
+                uint cs = buf1.data[ptr_base + ch];
+                uint ce = buf1.data[ptr_base + ch + 1u];
+                uint col_base = ch << 16u;
+                [[dont_unroll]] for (uint idx = cs; idx < ce; ++idx) {
+                    uint entry = buf1.data[pc.buf1_csr_entries_u32 + idx];
+                    uint col   = col_base + (entry & 0xFFFFu);
+                    uint xt_b  = pc.act_xT_u32 + (gt * pc.num_blk64 + (col >> 6u)) * XT_BLK_STRIDE_U32 + XT_OFF_RAW16_U32;
+                    uint xw    = act_buf.data[xt_b + ((col & 63u) >> 1u)];
+                    uint x16   = (xw >> ((col & 1u) << 4u)) & 0xFFFFu;
+                    acc = merge_bf16_csr_entry(acc, entry, x16);
+                }
+            }
+        }
+
+        if (is_split_k) {
+            uint out_idx = ((gt * pc.M + my_gr) * pc.split_k_slices + slice_s) << 2u;
+            uvec4 pv = sticky_i64_pack_uvec4(acc);
+            out_buf.data[out_idx + 0u] = pv.x;
+            out_buf.data[out_idx + 1u] = pv.y;
+            out_buf.data[out_idx + 2u] = pv.z;
+            out_buf.data[out_idx + 3u] = pv.w;
+        } else {
+            if (has_bias) {
+                StickyAccI64 b_acc;
+                if (is_fp32_out) {
+                    b_acc = sticky_i64_from_fp32_bits(bias_buf.data[pc.bias_word_offset + my_gr]);
+                } else {
+                    uint bw  = bias_buf.data[pc.bias_word_offset + (my_gr >> 1u)];
+                    uint b16 = (bw >> ((my_gr & 1u) << 4u)) & 0xFFFFu;
+                    b_acc = sticky_i64_from_bf16_bits(b16);
+                }
+                acc = sticky_merge_i64(acc, b_acc);
+            }
+            if (is_fp32_out) {
+                out_buf.data[(pc.token_offset + gt) * pc.out_row_stride_u32 + my_gr] = sticky_i64_to_bf16_or_fp32_rne(acc, true);
+            } else {
+                lds_pool[FB_SCR_BASE + c_idx] = sticky_i64_to_bf16_or_fp32_rne(acc, false);
+            }
+        }
+    }
+
+    if (!is_split_k && !is_fp32_out) {
+        barrier();
+        uint r_pair = tid >> 4u;
+        uint lt     = tid & 15u;
+        uint gt     = tok_base + lt;
+        uint r0     = (m_tile << 4u) + (r_pair << 1u);
+        if (gt < pc.N && r0 < pc.M) {
+            uint lo16 = lds_pool[FB_SCR_BASE + (((r_pair << 1u) << 4u) | lt)];
+            uint hi16 = ((r0 + 1u) < pc.M) ? lds_pool[FB_SCR_BASE + ((((r_pair << 1u) + 1u) << 4u) | lt)] : 0u;
+            out_buf.data[(pc.token_offset + gt) * pc.out_row_stride_u32 + (r0 >> 1u)] = lo16 | (hi16 << 16u);
+        }
+    }
+}

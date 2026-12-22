@@ -1,0 +1,159 @@
+// SPDX-License-Identifier: Apache-2.0
+// Production-Spec Stage E Helper `act_norm_16subblock_bf16.comp` (Layout A, 112 B PC, SpecId 0..5)
+//   - 100% Pure Integer Core Vulkan 1.3 (0 OpTypeFloat, 0 OpUDiv/OpUMod, 0 Int64)
+//   - Computes 16-sub-block ceiling L2 norms of BF16 activation vector using 0-div partition
+//     `blk_start(g) = (g * K) >> 4` (g in 0..16), exact integer sum-of-squares in StickyAccI64,
+//     pure-integer `isqrt_ceil_u64`, and packs 16 x u8 ceiling norms + signed i16 shift_x (20 B/tok)
+//     matching offline `funnel_norms_u32` (ZERO_TO_ONE_SPEC.md §5.1, NEXT_GEN plan §4.5).
+#version 460
+#extension GL_EXT_control_flow_attributes : require
+
+#include "common_abi.glsl"
+#include "sticky_i64_uvec2.glsl"
+
+NEXTGEN_DECLARE_LOCAL_SIZE_1D();
+
+// Layout A (4 SSBOs)
+layout(std430, binding = 0) readonly  buffer InputActBuf  { uint data[]; } in_act;
+layout(std430, binding = 1) readonly  buffer UnusedBuf1   { uint data[]; } unused_buf1;
+layout(std430, binding = 2) writeonly buffer UnusedBuf2   { uint data[]; } unused_buf2;
+layout(std430, binding = 3) writeonly buffer ActNormsBuf  { uint data[]; } out_norms;
+
+// 16 sub-block ceiling L2 norms (mag <= 2^31, exp2 = floor(e_sum/2))
+shared uint smem_norm_mag[16];
+shared int  smem_norm_exp[16];
+shared uint smem_norm_nonfin[16];
+
+// Exact integer ceiling square root of 64-bit unsigned integer `n` (uvec2) via binary restoring root
+// (<= 32 iterations, 0 floats, 0 div, 100% exact: r^2 >= n > (r-1)^2)
+uint isqrt_ceil_u64(uvec2 n) {
+    if ((n.x | n.y) == 0u) return 0u;
+    uint res = 0u;
+    uint bit = 1u << 31u;
+    // Start at highest power-of-2 <= sqrt(n)
+    int msb = u64_msb(n);
+    uint start_shift = uint(msb >> 1);
+    bit = 1u << start_shift;
+
+    [[dont_unroll]] while (bit != 0u) {
+        uint cand = res | bit;
+        uint sq_hi, sq_lo;
+        umulExtended(cand, cand, sq_hi, sq_lo);
+        uvec2 sq = uvec2(sq_lo, sq_hi);
+        if (u64_ge(n, sq)) {
+            res = cand;
+        }
+        bit >>= 1u;
+    }
+    uint sq_hi, sq_lo;
+    umulExtended(res, res, sq_hi, sq_lo);
+    if (!u64_ge(uvec2(sq_lo, sq_hi), n)) {
+        res += 1u;
+    }
+    return res;
+}
+
+void main() {
+    uint tok = gl_WorkGroupID.x;
+    uint g   = gl_LocalInvocationID.x;
+    if (tok >= pc.N) return;
+
+    uint in_tok_base = (pc.token_offset + tok) * pc.out_row_stride_u32;
+
+    if (g < 16u) {
+        uint k_start = (g * pc.K) >> 4u;
+        uint k_end   = ((g + 1u) * pc.K) >> 4u;
+
+        StickyAccI64 sum_sq = sticky_i64_zero();
+        [[dont_unroll]] for (uint k = k_start; k < k_end; ++k) {
+            uint w = in_act.data[in_tok_base + (k >> 1u)];
+            uint x_u16 = (w >> ((k & 1u) << 4u)) & 0xFFFFu;
+            StickyAccI64 sq = sticky_i64_from_bf16_product(x_u16, x_u16);
+            sum_sq = sticky_merge_i64(sum_sq, sq);
+        }
+
+        if ((sum_sq.flags & (STICKY64_FLAG_NAN | STICKY64_FLAG_POS_INF | STICKY64_FLAG_NEG_INF)) != 0u) {
+            smem_norm_mag[g]    = 0u;
+            smem_norm_exp[g]    = 0;
+            smem_norm_nonfin[g] = 1u;
+        } else if ((sum_sq.flags & STICKY64_FLAG_NONZERO) == 0u) {
+            smem_norm_mag[g]    = 0u;
+            smem_norm_exp[g]    = -1000000;
+            smem_norm_nonfin[g] = 0u;
+        } else {
+            // Ensure sum_sq.exp2 is even so sqrt(mag * 2^exp2) = sqrt(mag) * 2^(exp2/2):
+            uvec2 mag = sum_sq.mag;
+            int e2 = sum_sq.exp2;
+            if ((e2 & 1) != 0) {
+                // Shift left by 1 (safe because |mag| < 2^62 -> < 2^63)
+                mag = u64_shl(mag, 1u);
+                e2 -= 1;
+            }
+            // Add +1 ceiling guard if sticky bit 0 was ever set?
+            // Note: sticky_merge_i64 sets bit 0 whenever any dropped bits were nonzero,
+            // so `mag + 1` is a strict upper bound on the exact sum-of-squares!
+            uvec2 mag_ceil = u64_add(mag, uvec2(1u, 0u));
+            uint r_ceil = isqrt_ceil_u64(mag_ceil);
+            smem_norm_mag[g]    = r_ceil;
+            smem_norm_exp[g]    = e2 >> 1;
+            smem_norm_nonfin[g] = 0u;
+        }
+    }
+    barrier();
+
+    // Thread 0 normalizes all 16 sub-block norms to a common signed i16 `shift_x` so max fits [1..255]
+    if (g == 0u) {
+        uint any_nonfin = 0u;
+        int max_top_bit = -1000000;
+        [[dont_unroll]] for (uint i = 0u; i < 16u; ++i) {
+            any_nonfin |= smem_norm_nonfin[i];
+            if (smem_norm_mag[i] != 0u) {
+                int top_bit = smem_norm_exp[i] + findMSB(smem_norm_mag[i]);
+                max_top_bit = max(max_top_bit, top_bit);
+            }
+        }
+
+        uint out_base = tok * 5u;
+        if (any_nonfin != 0u) {
+            // Non-finite activation: mark shift_x = 0x7FFF so Pass-2 keeps all rows as survivors
+            out_norms.data[out_base + 0u] = 0xFFFFFFFFu;
+            out_norms.data[out_base + 1u] = 0xFFFFFFFFu;
+            out_norms.data[out_base + 2u] = 0xFFFFFFFFu;
+            out_norms.data[out_base + 3u] = 0xFFFFFFFFu;
+            out_norms.data[out_base + 4u] = 0x00007FFFu;
+        } else if (max_top_bit == -1000000) {
+            out_norms.data[out_base + 0u] = 0u;
+            out_norms.data[out_base + 1u] = 0u;
+            out_norms.data[out_base + 2u] = 0u;
+            out_norms.data[out_base + 3u] = 0u;
+            out_norms.data[out_base + 4u] = 0u;
+        } else {
+            // Choose shift_x = max_top_bit - 7 so max norm <= 255 * 2^shift_x (u8 ceiling!)
+            int shift_x = max_top_bit - 7;
+            uint packed[4] = uint[4](0u, 0u, 0u, 0u);
+            [[dont_unroll]] for (uint i = 0u; i < 16u; ++i) {
+                uint m = smem_norm_mag[i];
+                uint q8 = 0u;
+                if (m != 0u) {
+                    int rel = shift_x - smem_norm_exp[i];
+                    if (rel <= 0) {
+                        q8 = min(255u, m << uint(-rel));
+                    } else if (rel >= 32) {
+                        q8 = 1u;
+                    } else {
+                        uint sh = uint(rel);
+                        uint lo_mask = (1u << sh) - 1u;
+                        q8 = (m >> sh) + uint((m & lo_mask) != 0u);
+                        q8 = min(255u, q8);
+                    }
+                }
+                packed[i >> 2u] |= (q8 << ((i & 3u) << 3u));
+            }
+            out_norms.data[out_base + 0u] = packed[0];
+            out_norms.data[out_base + 1u] = packed[1];
+            out_norms.data[out_base + 2u] = packed[2];
+            out_norms.data[out_base + 3u] = packed[3];
+            out_norms.data[out_base + 4u] = uint(shift_x) & 0xFFFFu;
+        }
+    }
+}

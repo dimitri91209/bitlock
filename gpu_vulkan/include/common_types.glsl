@@ -373,37 +373,8 @@ uint pack_u16_pair(uint lo16, uint hi16) {
     return (lo16 & 0xFFFFu) | ((hi16 & 0xFFFFu) << 16u);
 }
 
-uint mask64_test_bit_v3(uint m_lo, uint m_hi, uint lane64) {
-    uint sh = lane64 & 31u;
-    uint src = (lane64 < 32u) ? m_lo : m_hi;
-    return (src >> sh) & 1u;
-}
-
-uint mask64_popcnt_below_v3(uint m_lo, uint m_hi, uint lane64) {
-    uint sh = lane64 & 31u;
-    uint mask = (sh == 0u) ? 0u : ((1u << sh) - 1u);
-    uint lo_cnt = uint(bitCount(m_lo & mask));
-    uint hi_cnt = uint(bitCount(m_lo)) + uint(bitCount(m_hi & mask));
-    return (lane64 < 32u) ? lo_cnt : hi_cnt;
-}
-
-uint extract_pair_nibbles(uint w0, uint w1, uint even_nib_off) {
-    uint word = (even_nib_off < 8u) ? w0 : w1;
-    uint shift = (even_nib_off & 6u) << 2u;
-    return (word >> shift) & 0xFFu;
-}
-
 uint tile_scale_byte_stride(uint scale_fmt) {
     return (scale_fmt < 6u) ? (((0x184420u >> (scale_fmt * 4u)) & 0xFu) << 4u) : 0u;
-}
-
-void float_dtype_exp_mant_bits(uint dtype, out uint e_bits_out, out uint p_bits_out) {
-    e_bits_out = (dtype == LSI4_GPU_DTYPE_F16 || dtype == LSI4_GPU_DTYPE_F8_E5M2) ? 5u
-               : ((dtype == LSI4_GPU_DTYPE_F8_E4M3) ? 4u : 8u);
-    p_bits_out = (dtype == LSI4_GPU_DTYPE_F16) ? 10u
-               : ((dtype == LSI4_GPU_DTYPE_F32) ? 23u
-               : ((dtype == LSI4_GPU_DTYPE_F8_E5M2) ? 2u
-               : ((dtype == LSI4_GPU_DTYPE_F8_E4M3) ? 3u : 7u)));
 }
 
 // Exact Lean Theorem 5 (vulkan_umulextended_divmod_exact): branchless 1-step reciprocal divmod.

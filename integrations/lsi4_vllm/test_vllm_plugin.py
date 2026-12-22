@@ -86,9 +86,6 @@ from lsi4_vllm import (
 from lsi4_vllm.linear_method import _destroy_vllm_plan
 from lsi4_vllm.moe_method import _destroy_vllm_moe_plan
 
-# Backward-compatible private alias retained for any external caller importing `_find_lsi4_bin`.
-_find_lsi4_bin = find_lsi4_bin
-
 
 def main() -> None:
     """

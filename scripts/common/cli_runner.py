@@ -50,9 +50,6 @@ _INTEGRATIONS_DIR = str(REPO_ROOT / "integrations")
 if _INTEGRATIONS_DIR not in sys.path:
     sys.path.insert(0, _INTEGRATIONS_DIR)
 
-from lsi4_hf.checkpoint_loader import total_safetensors_bytes
-from lsi4_hf.yaml_config import collect_disabled_dtypes, collect_enabled_dtypes
-
 
 def find_lsi4_bin(repo_root: Path | None = None) -> Path:
     """
@@ -129,6 +126,8 @@ def collect_cli_quantize_flags(
         q_flags.extend(["--disable-dtypes", raw_dis])
 
     if yaml_cfg is not None:
+        from lsi4_hf.yaml_config import collect_disabled_dtypes, collect_enabled_dtypes
+
         disabled_list = collect_disabled_dtypes(yaml_cfg, cli_disable_csv=raw_dis or None)
         enabled_list = collect_enabled_dtypes(
             yaml_cfg,
@@ -217,6 +216,8 @@ def quantize_checkpoint_via_cli(
         res = subprocess.run(cmd, capture_output=True, text=True, check=False)
         if res.returncode != 0:
             raise RuntimeError(f"lsi4 quantize-model failed ({res.returncode}):\n{res.stderr}\n{res.stdout}")
+
+    from lsi4_hf.checkpoint_loader import total_safetensors_bytes
 
     orig_bytes = total_safetensors_bytes(src_dir)
     quant_bytes = total_safetensors_bytes(dst_dir)

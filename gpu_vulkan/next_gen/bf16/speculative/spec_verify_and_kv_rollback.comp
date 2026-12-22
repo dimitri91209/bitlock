@@ -1,0 +1,151 @@
+// SPDX-License-Identifier: Apache-2.0
+// Production-Spec `spec_verify_and_kv_rollback.comp` (Layout D, 112 B PC, SpecId 0..5)
+//   Used by: engine/src/next_gen_runtime/speculative_burst.rs
+//   Calls:   common_abi.glsl
+//   - 100% Pure Integer Core Vulkan 1.3 (0 OpTypeFloat, 0 OpUDiv/OpUMod, 0 Int64)
+//   - Zero-Copy GPU KV Rollback (kv_len += emitted) & Adaptive Full-Tile CoopMat K in {0, 3, 7, 15} (N in {1, 4, 8, 16})
+//   - 1-Line Order-Invariant Wald-Identity EMA (`observed_trials = min((accepted < k_draft) ? (accepted + 1) : k_draft, 15)`,
+//     `ema' = ((16 - observed_trials) * ema + (accepted << 8) + 8) >> 4`, `0` loops, `0` div, `0` tail-reject bias)
+//     + optional cost-ratio thresholds packed in `pc.num_blk64` (0 = default `(196, 230, 242, 16)`).
+//   - Backed formally by Lean 4.35.0 theorem `wave112_spec_wald_ema_exact` (`Core Rule 13`).
+#version 460
+#extension GL_EXT_control_flow_attributes : require
+
+#include "common_abi.glsl"
+
+NEXTGEN_DECLARE_LOCAL_SIZE_1D();
+
+// Layout D (FunnelFilterAndSpecControlLayout, 5 SSBOs)
+//   binding 0: unused / draft_logits_buf
+//   binding 1: unused / funnel_norms
+//   binding 2: unused / act_subblock_norms
+//   binding 3: verify_argmax_buf[0..K] (RO)
+//   binding 4: spec_control_and_ring_buf (RW):
+//              [0..23]  = 96 B SpecControlState (draft_tokens[0..16] at [7..23])
+//              [24..]   = output_token_ring[]
+layout(std430, binding = 0) readonly buffer UnusedBuf0      { uint data[]; } unused_buf0;
+layout(std430, binding = 1) readonly buffer UnusedBuf1      { uint data[]; } unused_buf1;
+layout(std430, binding = 2) readonly buffer UnusedBuf2      { uint data[]; } unused_buf2;
+layout(std430, binding = 3) readonly buffer VerifyArgmaxBuf { uint data[]; } verify_argmax;
+layout(std430, binding = 4) buffer          SpecControlBuf  { uint data[]; } spec_buf;
+
+// Push-constant convention for spec_verify_and_kv_rollback:
+//   pc.M = eos_token_id
+//   pc.N = max_new_tokens (ring capacity)
+//   pc.K = executed graph's burst_draft_k in {0, 3, 7, 15} (0xFFFFFFFFu = read from spec_buf)
+//   pc.num_blk64 = optional packed u8 thresholds
+//                  `threshold_k3_q8 | (threshold_k7_q8 << 8) | (threshold_k15_q8 << 16) | (cooldown_base << 24)`
+//                  (`0u` selects default `(196u, 230u, 242u, 16u)`)
+//   pc.aux_word_offset = offset into verify_argmax (typically 0)
+void main() {
+    if (gl_WorkGroupID.x != 0u || gl_LocalInvocationID.x != 0u) return;
+
+    uint kv_len   = spec_buf.data[SPEC_OFF_KV_LEN];
+    uint k_draft  = (pc.K != 0xFFFFFFFFu) ? pc.K : spec_buf.data[SPEC_OFF_ACTIVE_DRAFT_K];
+    uint ema_q8   = spec_buf.data[SPEC_OFF_EMA_ACCEPT_Q8];
+    uint cooldown = spec_buf.data[SPEC_OFF_LOW_ACCEPT_COOLDOWN];
+    uint gen_cnt  = spec_buf.data[SPEC_OFF_GENERATED_COUNT];
+    uint eos_hit  = spec_buf.data[SPEC_OFF_EOS_HIT];
+    uint eos_id   = pc.M;
+    uint max_gen  = pc.N;
+
+    if (eos_hit != 0u || gen_cnt >= max_gen) return;
+
+    uint cfg_packed       = pc.num_blk64;
+    uint threshold_k3_q8  = (cfg_packed != 0u) ? (cfg_packed & 0xFFu)          : 196u;
+    uint threshold_k7_q8  = (cfg_packed != 0u) ? ((cfg_packed >> 8u) & 0xFFu)  : 230u;
+    uint threshold_k15_q8 = (cfg_packed != 0u) ? ((cfg_packed >> 16u) & 0xFFu) : 242u;
+    uint cooldown_base    = (cfg_packed != 0u) ? (cfg_packed >> 24u)           : 16u;
+    if (cooldown_base == 0u) cooldown_base = 16u;
+
+    if (k_draft == 0u) {
+        // Direct N=1 bypass branch
+        uint tok0 = verify_argmax.data[pc.aux_word_offset];
+        spec_buf.data[SPEC_STATE_WORDS_U32 + gen_cnt] = tok0;
+        gen_cnt += 1u;
+        kv_len += 1u;
+        spec_buf.data[SPEC_OFF_DRAFT_TOKENS_BASE + 0u] = tok0;
+        spec_buf.data[SPEC_OFF_LAST_ACCEPTED] = 0u;
+        if (tok0 == eos_id) eos_hit = 1u;
+
+        if (cooldown > 0u && cooldown != 0xFFFFFFFFu) {
+            cooldown -= 1u;
+            if (cooldown == 0u) {
+                k_draft  = 3u;
+                cooldown = 0xFFFFFFFFu; // mark next burst as cooldown probe
+            }
+        }
+    } else {
+        // Speculative branch: K in {3, 7, 15} (Verify N = K + 1 in {4, 8, 16})
+        uint accepted = k_draft;
+        [[dont_unroll]] for (uint i = 0u; i < k_draft; ++i) {
+            uint v_tok = verify_argmax.data[pc.aux_word_offset + i];
+            uint d_tok = spec_buf.data[SPEC_OFF_DRAFT_TOKENS_BASE + 1u + i];
+            if (v_tok != d_tok) {
+                accepted = i;
+                break;
+            }
+        }
+
+        // Emit verify_argmax[0..accepted] (accepted + 1 exact tokens, stopping on EOS or max_gen)
+        uint emitted = 0u;
+        [[dont_unroll]] for (uint i = 0u; i <= accepted; ++i) {
+            if (gen_cnt >= max_gen) break;
+            uint v_tok = verify_argmax.data[pc.aux_word_offset + i];
+            spec_buf.data[SPEC_STATE_WORDS_U32 + gen_cnt] = v_tok;
+            gen_cnt += 1u;
+            emitted += 1u;
+            if (v_tok == eos_id) {
+                eos_hit = 1u;
+                break;
+            }
+        }
+
+        // Zero-copy KV rollback: 1 integer add, 0 copies/clears
+        kv_len += emitted;
+        uint next_tok = verify_argmax.data[pc.aux_word_offset + (emitted > 0u ? (emitted - 1u) : 0u)];
+        spec_buf.data[SPEC_OFF_DRAFT_TOKENS_BASE + 0u] = next_tok;
+        spec_buf.data[SPEC_OFF_LAST_ACCEPTED] = accepted;
+
+        if (cooldown == 0xFFFFFFFFu) {
+            // Cooldown probe recovery check (prevents EMA latch-back & backs off on sustained low acceptance)
+            if (accepted >= 3u) {
+                ema_q8   = threshold_k7_q8;
+                cooldown = 0u;
+                k_draft  = 7u;
+            } else if (accepted == 2u && threshold_k3_q8 <= 200u) {
+                ema_q8   = min(threshold_k3_q8 + 6u, 256u);
+                cooldown = 0u;
+                k_draft  = 3u;
+            } else {
+                ema_q8   = (threshold_k3_q8 > 16u) ? (threshold_k3_q8 - 16u) : 0u;
+                k_draft  = 0u;
+                cooldown = cooldown_base + 8u;
+            }
+        } else {
+            // 1-line order-invariant Wald-Identity EMA (`observed_trials = min(accepted + 1, k_draft) in [1..15]`):
+            // `ema' = ((16 - observed_trials) * ema + (accepted << 8) + 8) >> 4` (`0` loops, `0` div).
+            uint clamped_ema_q8  = min(ema_q8, 256u);
+            uint observed_trials = min((accepted < k_draft) ? (accepted + 1u) : k_draft, 15u);
+            ema_q8 = ((16u - observed_trials) * clamped_ema_q8 + (accepted << 8u) + 8u) >> 4u;
+
+            if (ema_q8 >= threshold_k15_q8) {
+                k_draft = 15u;
+            } else if (ema_q8 >= threshold_k7_q8) {
+                k_draft = 7u;
+            } else if (ema_q8 >= threshold_k3_q8) {
+                k_draft = 3u;
+            } else {
+                k_draft  = 0u;
+                cooldown = cooldown_base;
+            }
+        }
+    }
+
+    spec_buf.data[SPEC_OFF_KV_LEN]              = kv_len;
+    spec_buf.data[SPEC_OFF_ACTIVE_DRAFT_K]      = k_draft;
+    spec_buf.data[SPEC_OFF_EMA_ACCEPT_Q8]       = ema_q8;
+    spec_buf.data[SPEC_OFF_LOW_ACCEPT_COOLDOWN] = cooldown;
+    spec_buf.data[SPEC_OFF_GENERATED_COUNT]     = gen_cnt;
+    spec_buf.data[SPEC_OFF_EOS_HIT]             = eos_hit;
+}

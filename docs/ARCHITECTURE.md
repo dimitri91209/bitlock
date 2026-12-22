@@ -86,12 +86,12 @@ Each width lives in its own standalone header (`sticky_int32`, `sticky_int64`, `
 
 ## 4. Current `0 OpTypeFloat` Boundary
 
-- **Pure Integer Today (`275` audited SPIR-V `1.6` shaders: `126` statically enforced `0 OpTypeFloat`, `153` total `0 OpTypeFloat` via `spirv-dis`):** All `BF16 two-plane` (`subfmt 32`) weight matmuls, `BF16` `Passthrough`, `ExactFunnel`, `Conv1d`/`2d`/`3d` `im2col`, `MoE` Top-`k` combine, and residual fusions (`add2`, `add3`, `scale_add`, `mean_pool_seq`, `depthwise_conv1d`).
-- **Still `FP32` Float Today (`gpu_vulkan/backbone/`):** Non-matmul activation ops (**`RMSNorm`**, **`LayerNorm`**, **`RoPE`**, **`Softmax`** / online-softmax **Attention**, **`SiLU`/`SwiGLU`**, and **`GELU`**) still use `FP32` reductions and hardware SPIR-V transcendentals (`rsqrt`, `exp`, `sin`/`cos`, `erf`, `tanh`). Moving these to Lean-certified pure-integer math is **Roadmap Item #6**.
+- **Pure Integer Today (`326` active SPIR-V `1.6` shaders: `186` legacy `spv_PURE_INTEGER`/`spv_QUANTIZED_INT_DOT`/`spv_PASSTHROUGH` out of `268` + `58` `gpu_vulkan/next_gen/bf16/` `0 OpTypeFloat`):** All `FormatId 10` (`SubtractiveSevenOctave`) and `BF16 two-plane` (`subfmt 32`) weight matmuls, `BF16` `Passthrough`, `ExactFunnel`, `Conv1d`/`2d`/`3d` `im2col`, `MoE` Top-`k` combine, and residual fusions (`add2`, `add3`, `scale_add`, `mean_pool_seq`, `depthwise_conv1d`).
+- **Still `FP32` Float Today (`gpu_vulkan/backbone/`):** Non-matmul activation ops (**`RMSNorm`**, **`LayerNorm`**, **`RoPE`**, **`Softmax`** / online-softmax **Attention**, **`SiLU`/`SwiGLU`**, and **`GELU`**) still use `FP32` reductions and hardware SPIR-V transcendentals (`rsqrt`, `exp`, `sin`/`cos`, `erf`, `tanh`). Moving these to Lean-certified pure-integer / cross-vendor exact math is **Roadmap Item #2**.
 
 ---
 
-## 5. Lean `4.35.0` Formal Verification Suite (`633` Audited Theorems)
+## 5. Lean `4.35.0` Formal Verification Suite (`742` Audited Theorems)
 
 All proofs in [`proofs/LosslessSparseInt4/`](../proofs/README.md) compile against Lean `4.35.0` `Init` alone (`0` Mathlib, `0` `sorryAx`, strictly `{propext, Classical.choice, Quot.sound}` axioms) and pass independent `leanchecker --fresh LosslessSparseInt4` verification:
 
@@ -108,4 +108,5 @@ All proofs in [`proofs/LosslessSparseInt4/`](../proofs/README.md) compile agains
 - **`UniversalBf16DisjointTwoPlaneFormat.lean`** — Standalone `BF16 two-plane` (`subfmt 32`) format bijection and `1,424 B` tile disk-shrink proof.
 - **`UniversalVulkanRuntimeComplexity.lean`** — `13`-shader modular pure-integer `BF16` runtime blueprint, `16 KiB` LDS bounds, `64K`-chunked `Row-CSR`, indirect `uvec2` cold path, and multi-stage CoopMat prefill proofs.
 - **`Bf16TwoPlanePrefillAndMoeCoopMat.lean`** — CoopMat prefill (`flags0` packing, pre-decoded CSR), grouped-route MoE CoopMat worklist & `WG_NCOLS=16` LDS, and `32`-octave `deep_win` slow-remainder bounds.
-- **`AxiomAudit.lean`** — Exhaustive `#print axioms` audit across all `633` exported theorems (`137` Primary + `496` Supporting; [`proofs/BUILD_AND_AXIOM_LOG.txt`](../proofs/BUILD_AND_AXIOM_LOG.txt)).
+- **`NextGen*.lean` (`10` modules):** `NextGenLosslessOperational`, `NextGenSubtractiveSevenOctaveSpec`, `NextGenSubtractiveRadix128`, `NextGenCenteredRadix128Karatsuba`, `NextGenBitNest1RKaratsuba`, `NextGenChainedPopcountAndBlockCauchySchwarz`, `NextGenBilinearGaugeAndModalCodecs`, `NextGenCrossRatioObstruction`, `NextGenRank3CeilingAndCrtWall`, and `NextGenHardWalls` — operational proofs for `FormatId 10` (`SubtractiveSevenOctave`), `BitNest-1R`, `0xE994A550` SWAR deposit (Theorem 12b), and exact byte/bound ceilings.
+- **`AxiomAudit.lean`** — Exhaustive `#print axioms` audit across all `742` exported theorems (`184` Primary + `558` Supporting; `BUILD_AND_AXIOM_LOG.txt` archives the `740`-theorem cold replay [`proofs/BUILD_AND_AXIOM_LOG.txt`](../proofs/BUILD_AND_AXIOM_LOG.txt)).

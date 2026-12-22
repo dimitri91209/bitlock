@@ -40,9 +40,9 @@ use crate::common::float_formats::canonical_neg_zero_flush;
 use crate::common::gpu_abi_layout::{
     parse_v3_payload_directory_slice, v3_plane_slice, AccuracyMode, BasisFlags, ResidencyHint,
     RuntimeIntPrecisionTier, TensorRole, TensorRuntimeDesc, CODEC_BITLOCK_V3,
-    DESC_FLAG_HAS_W_SUM, DESC_FLAG_IS_PASSTHROUGH,
+    DESC_FLAG_IS_PASSTHROUGH,
     DESC_FLAG_STRICT, DESC_FLAG_TIED_EMBED_LM_HEAD, DESC_FLAG_USE_24BIT_ACT_LOW, ENC_PASSTHROUGH,
-    ENC_LEGACY_CASCADE_V2_COMPAT, LSI4_DESC_MAGIC_V3, LSI4_MULTI_CHUNK_MAGIC, PLANE_FLAG_CSR_PATCH,
+    ENC_LEGACY_CASCADE_V2_COMPAT, LSI4_MULTI_CHUNK_MAGIC, PLANE_FLAG_CSR_PATCH,
     PLANE_FLAG_INDEXED_BLOCKS, PLANE_FLAG_PLANE_B, PLANE_FLAG_SIDEBAND, PLANE_FLAG_SWIZZLED_EVEN_ODD,
 };
 use crate::common::safetensors_header::{
@@ -158,20 +158,10 @@ pub const CODEC_CASCADE_V2: u8 = 3;
 /// Calls: None (constant).
 pub const CODEC_OCTAVE_2OF4_CLZ_NVFP4: u8 = 4;
 
-/// Compatibility alias for `LSI4_DESC_MAGIC_V3` (`0x3349_534C`, `"LSI3"`).
-/// Used by: `crate::stream::TENSOR_RUNTIME_DESC_MAGIC`.
-/// Calls: None (constant).
-pub const TENSOR_RUNTIME_DESC_MAGIC: u32 = LSI4_DESC_MAGIC_V3;
-
 /// Compatibility alias for `LSI4_MULTI_CHUNK_MAGIC` (`0x434D_334C`, `"L3MC"`).
 /// Used by: `checkpoint_packager`, `crate::stream`, and `engine/tests/v03_streaming_packager.rs`.
 /// Calls: None (constant).
 pub const MULTI_CHUNK_MAGIC: u32 = LSI4_MULTI_CHUNK_MAGIC;
-
-/// Compatibility alias for `DESC_FLAG_HAS_W_SUM` (`1 << 4`).
-/// Used by: `crate::stream::DESC_FLAG_HAS_WSUM`.
-/// Calls: None (constant).
-pub const DESC_FLAG_HAS_WEIGHT_SUM: u16 = DESC_FLAG_HAS_W_SUM;
 
 /// Compatibility alias for `DESC_FLAG_HAS_POST_SCALE` (`1 << 7`).
 /// Used by: `crate::stream::DESC_FLAG_HAS_POST_SCALE_SDOWN`.
@@ -768,18 +758,6 @@ impl MmapLsi4File {
     #[inline]
     pub fn runtime_descs(&self) -> &[TensorRuntimeDesc] {
         &self.runtime_descs
-    }
-
-    /// Return `(base_chunk_header, orig_raw_byte_len, payload_slice)` for `entry` without copying bytes.
-    ///
-    /// Used by: `crate::runtime_exec`.
-    /// Calls: `MmapLsi4File::chunk_payload_slice_v3`.
-    pub fn chunk_payload_slice(
-        &self,
-        entry: &FooterChunkEntry,
-    ) -> Result<(ChunkHeader, u32, &[u8]), String> {
-        let (v3, raw_len, slice) = self.chunk_payload_slice_v3(entry)?;
-        Ok((v3.base, raw_len, slice))
     }
 
     /// Return `(v3_chunk_header, orig_raw_byte_len, payload_slice)` for `entry`, verifying 8-byte

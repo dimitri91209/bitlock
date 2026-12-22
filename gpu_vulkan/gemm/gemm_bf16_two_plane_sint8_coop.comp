@@ -274,7 +274,9 @@ void main() {
     uint c_sg_base = LDS_W_U32 + sg_id * SPEC_CM_M * SPEC_CM_N;
     uint m_pad16 = (push_consts.M + 15u) & ~15u;
     uint num_chunks_64k = (push_consts.K > 0u) ? ((push_consts.K + 65535u) >> 16u) : 0u;
-    bool can_pair_base = (push_consts.use_surv_rows == 0u) && ((push_consts.M & 1u) == 0u);
+    bool use_surv = (push_consts.use_surv_rows & 1u) != 0u;
+    bool is_f32_out = (push_consts.use_surv_rows & 2u) != 0u;
+    bool can_pair_base = (!use_surv) && (!is_f32_out) && ((push_consts.M & 1u) == 0u);
     uint f_any_b1 = (push_consts.M & 0u) + 18u;
 
     // Constant per-lane token across ALL e in 0..ELEMS_PER_LANE-1 (SG % SPEC_CM_N == 0 across all 5 HW shapes).
@@ -287,7 +289,7 @@ void main() {
 
     [[dont_unroll]]
     for (uint row_base = gl_WorkGroupID.x * WG_MROWS; row_base < push_consts.n_rows_out; row_base += gl_NumWorkGroups.x * WG_MROWS) {
-        if (push_consts.use_surv_rows != 0u && surv_rows_buf.data[row_base] >= push_consts.M) {
+        if (use_surv && surv_rows_buf.data[row_base] >= push_consts.M) {
             break;
         }
         Lsi4I64 acc0 = lsi4_i64_zero(), acc1 = lsi4_i64_zero(), acc2 = lsi4_i64_zero(), acc3 = lsi4_i64_zero();
@@ -311,7 +313,7 @@ void main() {
                 uint cw2 = idx & 7u;
                 uint row_slot = row_base + r_wg;
                 bool valid_row = (row_slot < push_consts.n_rows_out);
-                uint row = valid_row ? ((push_consts.use_surv_rows != 0u) ? surv_rows_buf.data[row_slot] : row_slot) : push_consts.M;
+                uint row = valid_row ? (use_surv ? surv_rows_buf.data[row_slot] : row_slot) : push_consts.M;
                 valid_row = valid_row && (row < push_consts.M);
 
                 uint w_hi0 = 0u, w_lo0 = 0x80808080u;
@@ -729,7 +731,7 @@ void main() {
                 if (lid < WG_MROWS) {
                     uint row_slot = row_base + lid;
                     uint row = (row_slot < push_consts.n_rows_out)
-                        ? ((push_consts.use_surv_rows != 0u) ? surv_rows_buf.data[row_slot] : row_slot)
+                        ? (use_surv ? surv_rows_buf.data[row_slot] : row_slot)
                         : push_consts.M;
                     uint cb = 0u, ce = 0u;
                     if (row < push_consts.M) {
@@ -906,7 +908,7 @@ void main() {
             uint row_slot = row_base + r_wg;
             uint out_entry = 0x10000u;
             if (row_slot < push_consts.n_rows_out && valid_tok_lane) {
-                uint row = (push_consts.use_surv_rows != 0u) ? surv_rows_buf.data[row_slot] : row_slot;
+                uint row = use_surv ? surv_rows_buf.data[row_slot] : row_slot;
                 if (row < push_consts.M) {
                     bool emit_hot = false;
                     bool route_cold = false;
@@ -920,16 +922,22 @@ void main() {
                         Bf16TwoPlaneDirtyRecord rec = bf16_two_plane_from_unpacked(acc0, mt0, fl0);
                         if (rec.nonfin != 0u) {
                             emit_hot = true;
-                            bf16_out = bf16_two_plane_sticky_i64_to_bf16_with_nonfin(sticky_acc_i64_zero(), rec.nonfin);
-                        } else if (bf16_two_plane_voronoi_dirty_gate_core13(rec)) {
+                            bf16_out = is_f32_out
+                                ? bf16_two_plane_sticky_i64_to_f32_with_nonfin(sticky_acc_i64_zero(), rec.nonfin)
+                                : bf16_two_plane_sticky_i64_to_bf16_with_nonfin(sticky_acc_i64_zero(), rec.nonfin);
+                        } else if (is_f32_out ? (!rec.has_dirty) : bf16_two_plane_voronoi_dirty_gate_core13(rec)) {
                             emit_hot = true;
-                            bf16_out = bf16_two_plane_sticky_i64_to_bf16_rne_core13(rec.st);
+                            bf16_out = is_f32_out
+                                ? bf16_two_plane_sticky_i64_to_f32_rne_core13(rec.st)
+                                : bf16_two_plane_sticky_i64_to_bf16_rne_core13(rec.st);
                         } else {
                             route_cold = true;
                         }
                     }
                     if (emit_hot) {
-                        if (can_pair_base) {
+                        if (is_f32_out) {
+                            out_bf16_buf.data[tok_lane * push_consts.M + row] = bf16_out;
+                        } else if (can_pair_base) {
                             out_entry = bf16_out & 0xFFFFu;
                         } else {
                             BF16_TWO_PLANE_STORE_HALFWORD(out_bf16_buf.data, tok_lane * push_consts.M + row, bf16_out);

@@ -291,40 +291,6 @@ impl QuantTierStats {
     }
 
     /// Compute the percentage (`0.0..=100.0`) of blocks assigned to `tier`.
-    ///
-    /// Used by: Diagnostic reports and unit tests.
-    /// Calls: None.
-    #[inline]
-    pub fn tier_block_pct(&self, tier: QuantTier) -> f64 {
-        if self.total_blocks == 0 {
-            0.0
-        } else {
-            100.0 * (self.tier_blocks[tier as usize] as f64) / (self.total_blocks as f64)
-        }
-    }
-
-    /// Compute the percentage (`0.0..=100.0`) of logical elements assigned to `tier`.
-    ///
-    /// Used by: `tier_pct` and diagnostic reports.
-    /// Calls: None.
-    #[inline]
-    pub fn tier_elem_pct(&self, tier: QuantTier) -> f64 {
-        if self.total_elements == 0 {
-            0.0
-        } else {
-            100.0 * (self.tier_elements[tier as usize] as f64) / (self.total_elements as f64)
-        }
-    }
-
-    /// Alias for `tier_elem_pct` returning element share percentage (`0.0..=100.0`).
-    ///
-    /// Used by: Integration tests and inspection reports.
-    /// Calls: `QuantTierStats::tier_elem_pct`.
-    #[inline]
-    pub fn tier_pct(&self, tier: QuantTier) -> f64 {
-        self.tier_elem_pct(tier)
-    }
-
     /// Recompute the lowest uniform tier covering every non-empty recorded block (`QuantTier::Zero` when empty).
     ///
     /// Used by: `encode_cascade_v2_chunk`, `QuantTierV3Stats::to_legacy_stats`, and `crate::packaging`.
@@ -727,18 +693,6 @@ impl QuantTierV3Stats {
         self.csr_patch_elements += other.csr_patch_elements;
         if other.max_rel_error > self.max_rel_error {
             self.max_rel_error = other.max_rel_error;
-        }
-    }
-
-    /// Return the fraction (`0.0..=1.0`) of blocks using `H_64` Walsh-Hadamard rotation.
-    ///
-    /// Used by: Diagnostics and codec tests.
-    /// Calls: None.
-    pub fn h64_trigger_ratio(&self) -> f64 {
-        if self.total_blocks == 0 {
-            0.0
-        } else {
-            (self.h64_blocks as f64) / (self.total_blocks as f64)
         }
     }
 
@@ -1186,7 +1140,6 @@ pub struct BitLockV3EncodeSpec {
     /// Optional embedded asymmetric zero-point (`qzeros`) payload bytes.
     pub optional_qzeros_bytes: Option<Vec<u8>>,
     /// Optional embedded `GPTQ` column-to-group index (`g_idx`) payload bytes.
-    pub optional_g_idx_bytes: Option<Vec<u8>>,
     /// Optional companion reduction group size (`16`, `32`, `64`, `128`) for canonical `0..K` pre-swizzling.
     pub optional_group_size: u32,
     /// Opt in (multi-tensor shard packager only) to pre-swizzle equal-tile companion-scaled `2D` projections (`subfmt 1/2/7/8`).
@@ -1224,7 +1177,6 @@ impl Default for BitLockV3EncodeSpec {
             optional_scales_bytes: None,
             optional_scales_dtype: None,
             optional_qzeros_bytes: None,
-            optional_g_idx_bytes: None,
             optional_group_size: 0,
             allow_companion_preswizzle: false,
             prefer_bf16_two_plane_funnel: false,

@@ -1,0 +1,322 @@
+// SPDX-License-Identifier: Apache-2.0
+// Dedicated Single-Purpose BitNest-1R Cold-Activation Tile Pass
+//   (Fast Zero-Cold Exit + Cooperative Subgroup Cold-Tile Decode + In-Place StickyAccI64 Merge into Slice-0 Partials)
+//   Used by: engine/src/next_gen_runtime/dispatch_matrix.rs::record_mode_a_swar_coop_epilogue
+//            (runs between Pass-1 Verify and hot epilogue_bitnest1r_cold_csr_rne.comp)
+//   Calls:   common_abi.glsl, sticky_i64_uvec2.glsl, bitnest1r_escape_code6.glsl
+//   Proof:   proofs/LosslessSparseInt4/NextGenBitNest1RKaratsuba.lean
+//   Architecture (Core Rules 2, 4, 14, 16):
+//     - Layout A (4 SSBOs, 0 unused bindings):
+//         binding 0 = primary_weight_buf (readonly),
+//         binding 1 = secondary_weight_buf (readonly),
+//         binding 2 = activation_buf (readonly),
+//         binding 3 = partials_buf (readwrite uvec4 StickyAccI64 slice-0 partials).
+//     - 100% pure-integer StickyAccI64 (0 OpTypeFloat, 0 OpUDiv, 0 OpCapability Int64),
+//       subgroup-agnostic S in {8, 16, 32, 64, 128}, dynamic SpecId=5 local_size_x.
+//     - Thread mapping: 16 lanes per output row (`rows_per_workgroup = max(SPEC_LOCAL_SIZE_X >> 4u, 1u)` = 16 at lx=256),
+//       `token_base = gl_WorkGroupID.y << 4u`.
+//     - Fast exit: scans ACT_FLAG_HAS_COLD across `(token_count, pc.num_blk64)`; when `cold_blk_count == 0u`
+//       (94-97% of tiles), exits immediately with zero weight or partial buffer traffic.
+//     - Exactness (Core Rule 14): merges cold-lane products directly into `partials_buf[slice = 0]` in exact
+//       StickyAccI64 before hot `epilogue_bitnest1r_cold_csr_rne.comp` performs the single final RNE cast.
+#version 460
+#extension GL_KHR_shader_subgroup_basic      : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle    : require
+#extension GL_KHR_shader_subgroup_ballot     : require
+#extension GL_EXT_control_flow_attributes    : require
+
+#include "common_abi.glsl"
+#include "sticky_i64_uvec2.glsl"
+#include "bitnest1r_escape_code6.glsl"
+
+NEXTGEN_DECLARE_LOCAL_SIZE_1D();
+
+layout(std430, binding = 0) readonly  buffer PrimaryWeightBuffer    { uint  data[]; } primary_weight_buf;
+layout(std430, binding = 1) readonly  buffer SecondaryWeightBuffer  { uint  data[]; } secondary_weight_buf;
+layout(std430, binding = 2) readonly  buffer SlicedActivationBuffer { uint  data[]; } activation_buf;
+layout(std430, binding = 3)           buffer SplitKPartialsBuffer   { uvec4 data[]; } partials_buf;
+
+const uint COLD_BLOCK_BITMASK_WORDS = 8u;   // 256 blocks = K <= 16,384 (blocks beyond are always treated as cold candidates)
+const uint COLD_BLOCK_LIST_CAPACITY = COLD_BLOCK_BITMASK_WORDS << 5u;
+const uint DECODE_SLOT_COUNT        = 2u;   // 2 concurrent [16 x 64] cold tiles per workgroup batch
+const uint DECODE_SLOT_WORDS        = 512u; // 16 rows x 64 cols x 16-bit radix128 weight = 2,048 B per slot
+const uint TILE_STREAM_ELEMENTS     = 1024u;
+const uint INVALID_SLOT_MARKER      = 0xFFFFFFFFu;
+const uint LANES_PER_ROW_SHIFT      = 4u;   // 16 lanes per output row -> 16 rows/WG at lx=256
+const uint LANES_PER_ROW            = 1u << LANES_PER_ROW_SHIFT;
+
+// Total static shared memory: 4,096 + 256 + 32 + 4 + 8 = 4,396 B (<= 16,384 B cap).
+shared uint shared_decoded_tile_pool[DECODE_SLOT_COUNT * DECODE_SLOT_WORDS];
+shared uint shared_cold_blk_list_u8[COLD_BLOCK_LIST_CAPACITY >> 2u];
+shared uint shared_cold_blk_bits[COLD_BLOCK_BITMASK_WORDS];
+shared uint shared_cold_blk_overflow;
+shared uint shared_slot_blk64_idx[DECODE_SLOT_COUNT];
+
+// Extract up to 32 contiguous bits starting at `bit_offset` from `secondary_weight_buf` (0 shift-UB).
+uint read_secondary_weight_bits(uint base_word_idx, uint bit_offset, uint bit_count) {
+    if (bit_count == 0u) return 0u;
+    uint word_idx    = base_word_idx + (bit_offset >> 5u);
+    uint bit_in_word = bit_offset & 31u;
+    uint low_word    = secondary_weight_buf.data[word_idx];
+    uint high_word   = secondary_weight_buf.data[word_idx + 1u];
+    uint combined    = (bit_in_word == 0u) ? low_word : ((low_word >> bit_in_word) | (high_word << (32u - bit_in_word)));
+    uint bit_mask    = (bit_count >= 32u) ? 0xFFFFFFFFu : ((1u << bit_count) - 1u);
+    return combined & bit_mask;
+}
+
+// Decode one BitNest-1R [16 x 64] weight tile (Spec 04 §3) into a 16-bit LDS slot using ONE subgroup.
+// Each step decodes `gl_SubgroupSize` consecutive bitstream elements (`stream_order = half_row_idx * 32 + lane_col`,
+// `half_row_idx = (k_half << 4) | row_local`), so ballot escape ranks and exclusive-add W0 offsets reproduce exact
+// serial cursors for every subgroup size S in {8, 16, 32, 64, 128}. Stores `weight_signed = (radix128_high << 7) +
+// radix128_low` (0 when `radix128_high == 0` so Tail-CSR / Row-CSR entries are never double-counted).
+void decode_bitnest1r_tile_into_shared_slot(uint decode_slot_idx, uint row_tile_idx, uint blk64_idx) {
+    uint tile_linear_idx        = row_tile_idx * pc.num_blk64 + blk64_idx;
+    uint group_k_blocks         = max(pc.reserved_pad, 1u);
+    bool tile_has_anchor_header = (blk64_idx & (group_k_blocks - 1u)) == 0u;
+    uint primary_tile_word      = pc.buf1_tiles_data_u32 + primary_weight_buf.data[pc.buf1_tile_off_u32 + tile_linear_idx];
+    uint secondary_tile_word    = pc.buf2_tiles_data_u32 + secondary_weight_buf.data[pc.buf2_tile_off_u32 + tile_linear_idx];
+    uint buf1_body_base         = primary_tile_word + (tile_has_anchor_header ? 4u : 0u);
+    uint escape_tail_base       = buf1_body_base + 160u;
+    uint w0_stream_base         = secondary_tile_word + 64u;
+    bool use_w0_b6_tight        = (pc.flags & PC_FLAG_W0_B6_TIGHT) != 0u;
+    uint slot_word_base         = decode_slot_idx * DECODE_SLOT_WORDS;
+
+    uint escape_rank_cursor = 0u;
+    uint w0_bit_cursor      = 0u;
+    [[dont_unroll]] for (uint stream_elem_base = 0u; stream_elem_base < TILE_STREAM_ELEMENTS; stream_elem_base += gl_SubgroupSize) {
+        uint stream_elem_idx = stream_elem_base + gl_SubgroupInvocationID;
+        uint half_row_idx    = stream_elem_idx >> 5u;
+        uint lane_col        = stream_elem_idx & 31u;
+        uint plane0_word     = primary_weight_buf.data[buf1_body_base + 0u   + half_row_idx];
+        uint plane1_word     = primary_weight_buf.data[buf1_body_base + 32u  + half_row_idx];
+        uint plane2_word     = primary_weight_buf.data[buf1_body_base + 64u  + half_row_idx];
+        uint plane3_word     = primary_weight_buf.data[buf1_body_base + 96u  + half_row_idx];
+        uint plane4_word     = primary_weight_buf.data[buf1_body_base + 128u + half_row_idx];
+        uint high_lsb_word   = secondary_weight_buf.data[secondary_tile_word + half_row_idx];
+        uint low_neg_word    = secondary_weight_buf.data[secondary_tile_word + 32u + half_row_idx];
+
+        uint code5 = ((plane0_word >> lane_col) & 1u)
+                   | (((plane1_word >> lane_col) & 1u) << 1u)
+                   | (((plane2_word >> lane_col) & 1u) << 2u)
+                   | (((plane3_word >> lane_col) & 1u) << 3u)
+                   | (((plane4_word >> lane_col) & 1u) << 4u);
+        int   draft_q6      = int(code5 << 27u) >> 27;
+        bool  is_escape     = (draft_q6 == -16);
+        uvec4 escape_ballot = subgroupBallot(is_escape);
+        if (is_escape) {
+            uint escape_bit_offset = (escape_rank_cursor + subgroupBallotExclusiveBitCount(escape_ballot)) * 6u;
+            uint escape_word_idx   = escape_tail_base + (escape_bit_offset >> 5u);
+            uint escape_code6      = extract_escape_code6(
+                primary_weight_buf.data[escape_word_idx],
+                primary_weight_buf.data[escape_word_idx + 1u],
+                escape_bit_offset & 31u
+            );
+            draft_q6 = draft_q6_from_escape_code6(escape_code6);
+        }
+        escape_rank_cursor += subgroupBallotBitCount(escape_ballot);
+
+        uint high_limb_lsb      = (high_lsb_word >> lane_col) & 1u;
+        uint low_limb_neg       = (low_neg_word  >> lane_col) & 1u;
+        int  radix128_high      = (draft_q6 << 1) + int(high_limb_lsb) * ((int(low_limb_neg) << 1) - 1);
+        int  abs_high           = abs(radix128_high);
+        uint same_sign_flag     = use_w0_b6_tight ? uint(low_limb_neg == uint(radix128_high < 0)) : 0u;
+        uint low_limb_mag_nbits = (abs_high == 0)
+            ? 0u
+            : uint(max(0, 6 - max(findMSB(uint(abs_high - 1 + int(same_sign_flag))), 0)));
+        uint w0_lane_bit_offset = w0_bit_cursor + subgroupExclusiveAdd(low_limb_mag_nbits);
+        w0_bit_cursor          += subgroupAdd(low_limb_mag_nbits);
+
+        uint low_limb_mag_raw = read_secondary_weight_bits(w0_stream_base, w0_lane_bit_offset, low_limb_mag_nbits);
+        uint low_limb_u6      = (low_limb_mag_nbits == 0u)
+            ? 0u
+            : ((low_limb_mag_raw << (6u - low_limb_mag_nbits)) & 0x3Fu);
+        int  radix128_low     = int(low_limb_u6) - int(low_limb_neg << 6u);
+        int  weight_signed    = (abs_high == 0) ? 0 : ((radix128_high << 7) + radix128_low);
+
+        uint weight_u16          = uint(weight_signed) & 0xFFFFu;
+        uint neighbor_weight_u16 = subgroupShuffleXor(weight_u16, 1u);
+        if ((lane_col & 1u) == 0u) {
+            uint row_local  = half_row_idx & 15u;
+            uint col_in_blk = ((half_row_idx >> 4u) << 5u) | lane_col;
+            shared_decoded_tile_pool[slot_word_base + (row_local << 5u) + (col_in_blk >> 1u)] =
+                weight_u16 | (neighbor_weight_u16 << 16u);
+        }
+    }
+}
+
+// Load the biased G-super-block row anchor for `(global_row_idx, blk64_idx)` and return `row_anchor_exp = biased_u8 - 8`.
+int load_row_anchor_exponent(uint global_row_idx, uint blk64_idx) {
+    uint group_k_blocks        = max(pc.reserved_pad, 1u);
+    uint group_blk_idx         = blk64_idx & ~(group_k_blocks - 1u);
+    uint local_row_in_tile     = global_row_idx & 15u;
+    uint row_anchor_byte_shift = (local_row_in_tile & 3u) << 3u;
+    uint group_tile_idx        = (global_row_idx >> 4u) * pc.num_blk64 + group_blk_idx;
+    uint group_tile_word       = pc.buf1_tiles_data_u32 + primary_weight_buf.data[pc.buf1_tile_off_u32 + group_tile_idx];
+    uint row_anchor_word       = primary_weight_buf.data[group_tile_word + (local_row_in_tile >> 2u)];
+    return int((row_anchor_word >> row_anchor_byte_shift) & 0xFFu) - 8;
+}
+
+// Merge this `(row, token)` thread's cold activation lanes of one 64-column block against the weights decoded
+// into LDS slot `decode_slot_idx` (exact BF16 clz32 reconstruction per Spec 04 §3 -> StickyAccI64 product merge).
+StickyAccI64 merge_cold_lanes_from_decoded_slot(
+    StickyAccI64 accumulator,
+    uint decode_slot_idx,
+    uint blk64_idx,
+    uint global_token_idx,
+    uint global_row_idx,
+    bool has_column_shift
+) {
+    uint main_blk_base    = (global_token_idx * pc.num_blk64 + blk64_idx) * ACT_BLK_STRIDE_U32;
+    uint activation_flags = activation_buf.data[main_blk_base + 1u];
+    if ((activation_flags & ACT_FLAG_HAS_COLD) == 0u) return accumulator;
+
+    int  row_anchor_exponent = load_row_anchor_exponent(global_row_idx, blk64_idx);
+    uint slot_row_word_base  = decode_slot_idx * DECODE_SLOT_WORDS + ((global_row_idx & 15u) << 5u);
+    uint col_shift_blk_base  = blk64_idx * ACT_BLK_STRIDE_U32 + ACT_OFF_COL_SHIFT_U32;
+    [[dont_unroll]] for (uint col_half_idx = 0u; col_half_idx < 2u; ++col_half_idx) {
+        uint remaining_cold_mask = activation_buf.data[main_blk_base + 2u + col_half_idx];
+        [[dont_unroll]] while (remaining_cold_mask != 0u) {
+            uint col_in_blk      = (col_half_idx << 5u) | uint(findLSB(remaining_cold_mask));
+            remaining_cold_mask &= remaining_cold_mask - 1u;
+            uint packed_weights  = shared_decoded_tile_pool[slot_row_word_base + (col_in_blk >> 1u)];
+            int  weight_signed   = int(packed_weights << (16u - ((col_in_blk & 1u) << 4u))) >> 16;
+            if (weight_signed == 0) continue;
+            uint weight_sign     = (weight_signed < 0) ? 1u : 0u;
+            uint weight_mag      = uint(abs(weight_signed));
+            int  weight_msb      = findMSB(weight_mag);
+            int  exponent_delta  = 12 - weight_msb;
+            uint weight_mant7    = (weight_mag >> uint(weight_msb - 7)) & 0x7Fu;
+            uint act_pair_word   = activation_buf.data[main_blk_base + ACT_OFF_RAW16_U32 + (col_in_blk >> 1u)];
+            uint activation_bf16 = (act_pair_word >> ((col_in_blk & 1u) << 4u)) & 0xFFFFu;
+            int  col_shift       = (has_column_shift && ((blk64_idx << 6u) + col_in_blk) < pc.K)
+                ? unpack_i8_from_u32(activation_buf.data[col_shift_blk_base + (col_in_blk >> 2u)], col_in_blk & 3u)
+                : 0;
+            accumulator = sticky_i64_merge_bf16_weight_product(
+                accumulator,
+                weight_sign,
+                row_anchor_exponent - exponent_delta,
+                weight_mant7,
+                activation_bf16,
+                col_shift
+            );
+        }
+    }
+    return accumulator;
+}
+
+void main() {
+    uint rows_per_workgroup = max(SPEC_LOCAL_SIZE_X >> LANES_PER_ROW_SHIFT, 1u);
+    uint token_base         = gl_WorkGroupID.y << LANES_PER_ROW_SHIFT;
+    uint workgroup_base_row = gl_WorkGroupID.x * rows_per_workgroup;
+    if (token_base >= pc.N || workgroup_base_row >= pc.M) return;
+
+    uint token_count      = min(LANES_PER_ROW, pc.N - token_base);
+    uint local_thread_idx = gl_LocalInvocationID.x;
+    if (local_thread_idx == 0u) {
+        shared_cold_blk_overflow = 0u;
+    }
+    if (local_thread_idx < COLD_BLOCK_BITMASK_WORDS) {
+        shared_cold_blk_bits[local_thread_idx] = 0u;
+    }
+    barrier();
+
+    // Parallelized 2D (blk64, token) workgroup scan of ACT_FLAG_HAS_COLD across all tokens in this tile.
+    uint total_header_slots = pc.num_blk64 << LANES_PER_ROW_SHIFT;
+    [[dont_unroll]] for (uint header_slot_idx = local_thread_idx; header_slot_idx < total_header_slots; header_slot_idx += SPEC_LOCAL_SIZE_X) {
+        uint scan_blk   = header_slot_idx >> LANES_PER_ROW_SHIFT;
+        uint scan_token = header_slot_idx & (LANES_PER_ROW - 1u);
+        if (scan_token < token_count) {
+            uint header_flags = activation_buf.data[((token_base + scan_token) * pc.num_blk64 + scan_blk) * ACT_BLK_STRIDE_U32 + 1u];
+            if ((header_flags & ACT_FLAG_HAS_COLD) != 0u) {
+                if (scan_blk < COLD_BLOCK_LIST_CAPACITY) {
+                    atomicOr(shared_cold_blk_bits[scan_blk >> 5u], 1u << (scan_blk & 31u));
+                } else {
+                    atomicOr(shared_cold_blk_overflow, 1u);
+                }
+            }
+        }
+    }
+    barrier();
+
+    uint cold_list_count = 0u;
+    [[dont_unroll]] for (uint bitmask_word_idx = 0u; bitmask_word_idx < COLD_BLOCK_BITMASK_WORDS; ++bitmask_word_idx) {
+        cold_list_count += uint(bitCount(shared_cold_blk_bits[bitmask_word_idx]));
+    }
+    uint cold_blk_count = cold_list_count + ((shared_cold_blk_overflow != 0u) ? (pc.num_blk64 - COLD_BLOCK_LIST_CAPACITY) : 0u);
+    if (cold_blk_count == 0u) {
+        return;
+    }
+
+    // Zero compacted list and compact cold-block bitmask in deterministic ascending order.
+    [[dont_unroll]] for (uint list_word_idx = local_thread_idx; list_word_idx < (COLD_BLOCK_LIST_CAPACITY >> 2u); list_word_idx += SPEC_LOCAL_SIZE_X) {
+        shared_cold_blk_list_u8[list_word_idx] = 0u;
+    }
+    barrier();
+
+    uint bitmask_blk_limit = min(pc.num_blk64, COLD_BLOCK_LIST_CAPACITY);
+    [[dont_unroll]] for (uint blk_idx = local_thread_idx; blk_idx < bitmask_blk_limit; blk_idx += SPEC_LOCAL_SIZE_X) {
+        uint bitmask_word = shared_cold_blk_bits[blk_idx >> 5u];
+        if (((bitmask_word >> (blk_idx & 31u)) & 1u) != 0u) {
+            uint cold_rank = uint(bitCount(bitmask_word & ((1u << (blk_idx & 31u)) - 1u)));
+            [[dont_unroll]] for (uint prior_word_idx = 0u; prior_word_idx < (blk_idx >> 5u); ++prior_word_idx) {
+                cold_rank += uint(bitCount(shared_cold_blk_bits[prior_word_idx]));
+            }
+            atomicOr(shared_cold_blk_list_u8[cold_rank >> 2u], blk_idx << ((cold_rank & 3u) << 3u));
+        }
+    }
+    barrier();
+
+    uint local_row_in_workgroup = local_thread_idx >> LANES_PER_ROW_SHIFT;
+    uint local_token_idx        = local_thread_idx & (LANES_PER_ROW - 1u);
+    uint global_row_idx         = workgroup_base_row + local_row_in_workgroup;
+    uint global_token_idx       = token_base + local_token_idx;
+    bool thread_is_valid        = (global_row_idx < pc.M) && (global_token_idx < pc.N);
+    bool has_column_shift       = (pc.flags & PC_FLAG_HAS_COL_SHIFT) != 0u;
+    uint workgroup_row_tile_idx = workgroup_base_row >> 4u;
+
+    StickyAccI64 cold_accumulator = sticky_i64_zero();
+    [[dont_unroll]] for (uint cold_rank_base = 0u; cold_rank_base < cold_blk_count; cold_rank_base += DECODE_SLOT_COUNT) {
+        if (local_thread_idx < DECODE_SLOT_COUNT) {
+            uint cold_rank = cold_rank_base + local_thread_idx;
+            shared_slot_blk64_idx[local_thread_idx] = (cold_rank >= cold_blk_count)
+                ? INVALID_SLOT_MARKER
+                : ((cold_rank < cold_list_count)
+                    ? ((shared_cold_blk_list_u8[cold_rank >> 2u] >> ((cold_rank & 3u) << 3u)) & 0xFFu)
+                    : (COLD_BLOCK_LIST_CAPACITY + cold_rank - cold_list_count));
+        }
+        barrier();
+
+        [[dont_unroll]] for (uint decode_slot_idx = gl_SubgroupID; decode_slot_idx < DECODE_SLOT_COUNT; decode_slot_idx += gl_NumSubgroups) {
+            uint slot_blk64_idx = shared_slot_blk64_idx[decode_slot_idx];
+            if (slot_blk64_idx != INVALID_SLOT_MARKER) {
+                decode_bitnest1r_tile_into_shared_slot(decode_slot_idx, workgroup_row_tile_idx, slot_blk64_idx);
+            }
+        }
+        barrier();
+
+        if (thread_is_valid) {
+            [[dont_unroll]] for (uint decode_slot_idx = 0u; decode_slot_idx < DECODE_SLOT_COUNT; ++decode_slot_idx) {
+                uint slot_blk64_idx = shared_slot_blk64_idx[decode_slot_idx];
+                if (slot_blk64_idx != INVALID_SLOT_MARKER) {
+                    cold_accumulator = merge_cold_lanes_from_decoded_slot(
+                        cold_accumulator,
+                        decode_slot_idx,
+                        slot_blk64_idx,
+                        global_token_idx,
+                        global_row_idx,
+                        has_column_shift
+                    );
+                }
+            }
+        }
+        barrier();
+    }
+
+    if (thread_is_valid && (cold_accumulator.flags != 0u)) {
+        uint slice0_partial_idx = global_row_idx * max(pc.split_k_slices, 1u) * pc.N + global_token_idx;
+        StickyAccI64 existing_partial = sticky_i64_unpack_uvec4(partials_buf.data[slice0_partial_idx]);
+        StickyAccI64 merged_partial   = sticky_merge_i64(existing_partial, cold_accumulator);
+        partials_buf.data[slice0_partial_idx] = sticky_i64_pack_uvec4(merged_partial);
+    }
+}

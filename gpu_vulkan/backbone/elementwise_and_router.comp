@@ -74,7 +74,7 @@ layout(push_constant) uniform ElemSwiGluPush {
     uint total_elems;   // N * D
     uint D;             // row width (for shared_gate[row] lookup)
     uint dtypes_packed; // byte0=in_dt, byte1=out_dt, byte2=shared_gate_dt
-    uint flags;         // bit0=has_shared_gate, bit1=silu_only (ignore up), bit2=mul_sigmoid_only (up * sigmoid(shared_gate[row]))
+    uint flags;         // bit0=has_shared_gate, bit1=silu_only (ignore up), bit2=mul_sigmoid_only (up * sigmoid(shared_gate[row])), bit3=packed_gate_up_rows
 } push_consts;
 
 #elif LSI4_VK_ELEM_MODE == 1
@@ -418,8 +418,16 @@ void main() {
     uint in_dt = push_consts.dtypes_packed & 0xFFu;
     uint out_dt = (push_consts.dtypes_packed >> 8u) & 0xFFu;
     uint sg_dt = (push_consts.dtypes_packed >> 16u) & 0xFFu;
-    float g = uintBitsToFloat(LSI4_LOAD_ACT_F32_BITS(gate_buf.data, gid, in_dt));
-    float u = uintBitsToFloat(LSI4_LOAD_ACT_F32_BITS(up_buf.data, gid, in_dt));
+    uint g_idx = gid;
+    uint u_idx = gid;
+    if ((push_consts.flags & 8u) != 0u && push_consts.D > 0u) {
+        uint tok_r = gid / push_consts.D;
+        uint col_c = gid - tok_r * push_consts.D;
+        g_idx = tok_r * (push_consts.D << 1u) + col_c;
+        u_idx = g_idx + push_consts.D;
+    }
+    float g = uintBitsToFloat(LSI4_LOAD_ACT_F32_BITS(gate_buf.data, g_idx, in_dt));
+    float u = uintBitsToFloat(LSI4_LOAD_ACT_F32_BITS(up_buf.data, u_idx, in_dt));
     float res;
     if ((push_consts.flags & 4u) != 0u) {
         // mul_sigmoid_only: u * sigmoid(shared_gate[row]) (used for shared_expert_gate after down_proj)

@@ -563,11 +563,6 @@ StickyAccI64 eval_swiz_8col_all_limbs_sticky(
     uint n_limbs = 1u;
     if (pair_sc) {
         n_limbs = 2u;
-#if 0
-    // Disabled: 4-limb FP32 (`subfmt 15, 17`) is handled by strict_fp32_u128, not gemv_int8_fast.
-    } else if (allow_lo0_limbs && (limb_flags & LSI4_W_LIMB_HAS_LO00) != 0u) {
-        n_limbs = 4u;
-#endif
     } else if (allow_lo0_limbs && (limb_flags & LSI4_W_LIMB_HAS_LO0) != 0u) {
         n_limbs = 3u;
     } else if ((limb_flags & LSI4_W_LIMB_HAS_LO) != 0u) {
@@ -1003,12 +998,7 @@ void main() {
                 uint tile_lfl = tile_valid ? swizzled_subfmt_limb_flags(swiz_sub, scf_0) : 0u;
                 bool w_row_nz = tile_valid && (((tile_sc_b | tile_lo_sc_b | tile_zp_b) & 0x7FFFFFFFu) != 0u);
                 bool pair_sc = tile_valid && ((tile_lfl & LSI4_W_LIMB_LO_PAIR_SC) != 0u);
-#if 0
-                // Disabled: U4_PACKED routes exclusively to gemv_gptq_fast.comp.
-                bool u4_shift8 = tile_valid && swizzled_subfmt_needs_u4_shift8(swiz_sub, scf_0, native_dt);
-#else
                 const bool u4_shift8 = false;
-#endif
                 bool any_zp = has_ext_qz || u4_shift8;
                 bool need_zp = (half16 == 0u) && any_zp;
                 bool hoist_blk_comp = (blk64_shared_comp || gidx_blk64_uni) && (!tile_valid || scf_0 == LSI4_GPU_TILE_SCALE_NONE);

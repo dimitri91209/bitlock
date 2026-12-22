@@ -216,21 +216,6 @@ pub(super) fn classify_aux_ptr_safe_with_vk(
     }
 }
 
-/// Classify a companion pointer inside `Lsi4AuxTensors` using `aux_mem_flags` and fallback `outer_mem_flags`.
-///
-/// Used by: HIP-only callers.
-/// Calls: `classify_aux_ptr_safe_with_vk`.
-#[inline]
-#[allow(dead_code)]
-pub(super) fn classify_aux_ptr_safe(
-    ptr: *const c_void,
-    aux_mem_flags: u32,
-    outer_mem_flags: u32,
-    hip: Option<&HipBackend>,
-) -> PtrLocation {
-    classify_aux_ptr_safe_with_vk(ptr, aux_mem_flags, outer_mem_flags, hip, None)
-}
-
 /// Advance both `ptr` and any inner `PtrLocation::HipDevice` address by `byte_off` bytes.
 ///
 /// Mathematical exactness: Preserves exact byte-offset alignment across both CPU host slices and
@@ -364,22 +349,6 @@ pub(super) fn write_host_to_ptr_with_vk(
     }
 }
 
-/// Copy `data` from CPU host memory into `ptr` (either directly via `copy_from_slice` or via HIP upload on `stream`).
-///
-/// Used by: HIP-only callers.
-/// Calls: `write_host_to_ptr_with_vk`.
-#[inline]
-#[allow(dead_code)]
-pub(super) fn write_host_to_ptr(
-    ptr: *mut c_void,
-    data: &[u8],
-    loc: PtrLocation,
-    hip: Option<&HipBackend>,
-    stream: *mut c_void,
-) -> Result<(), String> {
-    write_host_to_ptr_with_vk(ptr, data, loc, hip, None, stream)
-}
-
 /// Safely read a `64`-byte `TensorRuntimeDesc` from host memory or HIP device memory
 /// (`LSI4_MEM_ALL_HIP_DEVICE` / `LSI4_MEM_AUTO`) via `hip` or `vk`.
 ///
@@ -405,21 +374,6 @@ pub(super) unsafe fn read_desc_safe_with_vk(
     };
     let bytes = read_ptr_to_host_with_vk(desc as *const c_void, 64, loc, hip, vk, hip_stream)?;
     Ok(*bytemuck::from_bytes::<TensorRuntimeDesc>(&bytes))
-}
-
-/// Safely read a `64`-byte `TensorRuntimeDesc` from either host memory or HIP device memory (`LSI4_MEM_ALL_HIP_DEVICE`).
-///
-/// Used by: HIP-only callers.
-/// Calls: `read_desc_safe_with_vk`.
-#[inline]
-#[allow(dead_code)]
-pub(super) unsafe fn read_desc_safe(
-    desc: *const TensorRuntimeDesc,
-    mem_flags: u32,
-    hip: Option<&HipBackend>,
-    hip_stream: *mut c_void,
-) -> Result<TensorRuntimeDesc, String> {
-    read_desc_safe_with_vk(desc, mem_flags, hip, None, hip_stream)
 }
 
 /// Zero-copy or reference-counted host byte view returned by `Lsi4Runtime::read_planes_cached`.

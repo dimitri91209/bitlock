@@ -32,10 +32,6 @@
 // 1. Safe 64-Bit Horner Shift & Sticky-LSB Right Shifts
 // ============================================================================
 
-Lsi4I64 horner_step_i64_shl(Lsi4I64 acc, uint sh, Lsi4I64 limb) {
-    return lsi4_i64_add(lsi4_i64_shl_safe(acc, sh), limb);
-}
-
 Lsi4U64 sticky_shr_u64(Lsi4U64 val, uint shift) {
     if (shift == 0u || lsi4_u64_is_zero(val)) {
         return val;
@@ -46,14 +42,6 @@ Lsi4U64 sticky_shr_u64(Lsi4U64 val, uint shift) {
     Lsi4U64 q = lsi4_u64_shr(val, shift);
     bool dropped = (lsi4_ctz64(val) < shift);
     return dropped ? lsi4_u64_or(q, lsi4_u64_one()) : q;
-}
-
-Lsi4I64 sticky_shr_i64(Lsi4I64 val, uint shift) {
-    if (shift == 0u || lsi4_i64_is_zero(val)) {
-        return val;
-    }
-    Lsi4U64 sm = sticky_shr_u64(lsi4_u64_abs_i64(val), shift);
-    return lsi4_i64_from_sign_mag(lsi4_i64_is_neg(val), sm);
 }
 
 // ============================================================================
@@ -113,17 +101,6 @@ StickyAccI64 sticky_acc_i64_from_i64(Lsi4I64 c, int exp2) {
 
 StickyAccI64 sticky_acc_i64_from_i32(int c, int exp2) {
     return (c == 0) ? sticky_acc_i64_zero() : StickyAccI64(lsi4_i64_from_i32(c), exp2);
-}
-
-Lsi4I64 sticky_merge_subwindow_tail_i64(Lsi4I64 acc, Lsi4I64 c_small) {
-    Lsi4I64 sh = lsi4_i64_shl_safe(acc, 1u);
-    if (lsi4_i64_is_zero(c_small)) {
-        return sh;
-    }
-    if (lsi4_i64_is_pos(c_small)) {
-        return lsi4_i64_add(sh, lsi4_i64_from_i32(1));
-    }
-    return lsi4_i64_add(sh, lsi4_i64_from_i32(-1));
 }
 
 StickyAccI64 sticky_acc_i64_merge(StickyAccI64 a, StickyAccI64 b) {
@@ -292,22 +269,6 @@ uint rne_u64_exp2_to_ieee_bits(
     uint comb = (e_biased > max_norm_exp) ? inf_bits : (base_exp + q_rne);
     uint clamped = (comb >= inf_bits) ? inf_bits : comb;
     return is_zero ? sign_bit : (sign_bit | clamped);
-}
-
-uint rne_sticky_i64_to_bf16_bits(StickyAccI64 a) {
-    if (lsi4_i64_is_zero(a.acc)) {
-        return 0u;
-    }
-    uint sign16 = lsi4_i64_is_neg(a.acc) ? 0x8000u : 0u;
-    return rne_u64_exp2_to_ieee_bits(sign16, lsi4_u64_abs_i64(a.acc), a.exp2, 8u, 7u, 127, 254);
-}
-
-uint rne_sticky_i64_to_f16_bits(StickyAccI64 a) {
-    if (lsi4_i64_is_zero(a.acc)) {
-        return 0u;
-    }
-    uint sign16 = lsi4_i64_is_neg(a.acc) ? 0x8000u : 0u;
-    return rne_u64_exp2_to_ieee_bits(sign16, lsi4_u64_abs_i64(a.acc), a.exp2, 5u, 10u, 15, 30);
 }
 
 uint rne_sticky_i64_to_f32_bits(StickyAccI64 a) {

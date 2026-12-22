@@ -1,0 +1,445 @@
+// SPDX-License-Identifier: Apache-2.0
+// Dedicated Single-Purpose Hot BitNest-1R Pass 2 Epilogue
+//   (Split-K Partial Merge + 16-Row/WG 16b Tail-CSR + 32b Row-CSR + Bias + Single RNE;
+//    rare cold activation lanes are merged into partials slice 0 by `epilogue_bitnest1r_cold_only.comp` beforehand)
+//   Used by: engine/src/next_gen_runtime/dispatch_matrix.rs (Pass 2 after `epilogue_bitnest1r_cold_only.comp`)
+//   Calls:   common_abi.glsl, sticky_i64_uvec2.glsl, row_csr_patch.glsl
+//   Proof:   proofs/LosslessSparseInt4/NextGenBitNest1RKaratsuba.lean
+//   Architecture (Core Rules 2, 4, 14, 16):
+//     - Layout B (6 SSBOs): binding 0 = primary_weight_buf, 1 = secondary_weight_buf, 2 = activation_buf,
+//                           3 = bias_buf, 4 = output_buf, 5 = partials_buf.
+//     - 100% pure-integer StickyAccI64 (0 OpTypeFloat, 0 OpUDiv, 0 OpCapability Int64), subgroup-agnostic S in {8, 16, 32, 64, 128}.
+//     - 16 lanes per output row (token-fastest x K-slices -> 16 rows/WG at lx=256 = 1 full [16 x 64] weight tile/WG):
+//       4x fewer anchor preloads than 4-row/WG, half-wave uniform Tail-CSR/Row-CSR loads coalesced across all 16 tokens
+//       with lockstep 32 B x_T cache lines, and zero LDS K-slice reduction or prefix-sum overhead at N = 16.
+#version 460
+#extension GL_KHR_shader_subgroup_basic      : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_control_flow_attributes    : require
+
+#include "common_abi.glsl"
+#include "sticky_i64_uvec2.glsl"
+#include "row_csr_patch.glsl"
+
+NEXTGEN_DECLARE_LOCAL_SIZE_1D();
+
+layout(std430, binding = 0) readonly  buffer PrimaryWeightBuffer    { uint  data[]; } primary_weight_buf;
+layout(std430, binding = 1) readonly  buffer SecondaryWeightBuffer  { uint  data[]; } secondary_weight_buf;
+layout(std430, binding = 2) readonly  buffer SlicedActivationBuffer { uint  data[]; } activation_buf;
+layout(std430, binding = 3) readonly  buffer BiasScaleBuffer        { uint  data[]; } bias_buf;
+layout(std430, binding = 4) writeonly buffer OutputTensorBuffer     { uint  data[]; } output_buf;
+layout(std430, binding = 5) readonly  buffer SplitKPartialsBuffer   { uvec4 data[]; } partials_buf;
+
+const uint BUF2_HEADER_WORD_COUNT    = 6u;
+const uint SHARED_ANCHOR_CAPACITY    = 768u; // 3,072 B: 4 row-quads x 192 G-groups (covers K <= 24,576 at G = 2)
+const uint K_REDUCE_POOL_WORDS       = 1024u; // 4,096 B: <= 256 threads x 4 u32 StickyAccI64 + output transpose
+const uint INVALID_SLOT_MARKER       = 0xFFFFFFFFu;
+const uint LANES_PER_ROW_SHIFT       = 4u;   // 16 lanes/row -> 16 rows/WG at lx=256 (1 full [16 x 64] tile/WG)
+const uint LANES_PER_ROW             = 1u << LANES_PER_ROW_SHIFT;
+
+// Total static shared memory: 4,096 + 3,072 = 7,168 B (<= 16,384 B cap; <= 8 KB keeps full WGP residency).
+shared uint shared_k_reduce_and_output_pool[K_REDUCE_POOL_WORDS];
+shared uint shared_group_anchors[SHARED_ANCHOR_CAPACITY];
+
+// Load the biased G-super-block row anchor for (global_row_idx, blk64_idx) and return row_anchor_exp (= biased_u8 - 8),
+// from the workgroup LDS row-quad anchor cache when present, otherwise from the Buffer 1 group anchor header.
+int load_row_anchor_exponent(uint global_row_idx, uint blk64_idx, uint shared_anchor_row_base) {
+    uint group_k_blocks        = max(pc.reserved_pad, 1u);
+    uint group_blk_idx         = blk64_idx & ~(group_k_blocks - 1u);
+    uint local_row_in_tile     = global_row_idx & 15u;
+    uint row_anchor_byte_shift = (local_row_in_tile & 3u) << 3u;
+    uint row_anchor_word;
+    if (shared_anchor_row_base != INVALID_SLOT_MARKER) {
+        row_anchor_word = shared_group_anchors[shared_anchor_row_base + (group_blk_idx >> uint(findMSB(group_k_blocks)))];
+    } else {
+        uint group_tile_idx  = (global_row_idx >> 4u) * pc.num_blk64 + group_blk_idx;
+        uint group_tile_word = pc.buf1_tiles_data_u32 + primary_weight_buf.data[pc.buf1_tile_off_u32 + group_tile_idx];
+        row_anchor_word      = primary_weight_buf.data[group_tile_word + (local_row_in_tile >> 2u)];
+    }
+    return int((row_anchor_word >> row_anchor_byte_shift) & 0xFFu) - 8;
+}
+
+// Accumulate one BF16 CSR entry into a 32-octave fixed-anchor signed 64-bit accumulator (~10 VALU ops, 0 overflow
+// for |sum| < 2^61 and product_mag < 2^16 shifted by < 32), falling back to exact merge_bf16_csr_entry only on
+// subnormal/Inf/NaN operands or >31-octave exponent outliers.
+void accumulate_bf16_csr_entry_fast(
+    inout StickyAccI64 accumulator,
+    inout uvec2 csr_signed_sum,
+    inout int   csr_anchor_exp2,
+    inout bool  csr_anchor_initialized,
+    uint csr_entry,
+    uint activation_bf16
+) {
+    if ((activation_bf16 & 0x7FFFu) == 0u) return;
+    uint weight_bf16      = csr_entry >> 16u;
+    uint weight_exp       = (weight_bf16 >> 7u) & 0xFFu;
+    uint act_exp          = (activation_bf16 >> 7u) & 0xFFu;
+    bool needs_slow_merge = (weight_exp == 0u || weight_exp == 0xFFu || act_exp == 0u || act_exp == 0xFFu);
+    if (!needs_slow_merge) {
+        int product_exp2 = int(weight_exp) + int(act_exp) - 268;
+        if (!csr_anchor_initialized) {
+            csr_anchor_exp2        = product_exp2 - 12;
+            csr_anchor_initialized = true;
+        }
+        int shift_left_bits = product_exp2 - csr_anchor_exp2;
+        if (uint(shift_left_bits) < 32u && ((csr_signed_sum.y + 0x20000000u) < 0x40000000u)) {
+            uint product_mag  = (0x80u | (weight_bf16 & 0x7Fu)) * (0x80u | (activation_bf16 & 0x7Fu));
+            uint product_sign = ((weight_bf16 ^ activation_bf16) >> 15u) & 1u;
+            uint shifted_low  = product_mag << uint(shift_left_bits);
+            uint shifted_high = (shift_left_bits == 0) ? 0u : (product_mag >> (32u - uint(shift_left_bits)));
+            if (product_sign != 0u) {
+                uint sub_borrow;
+                csr_signed_sum.x = usubBorrow(csr_signed_sum.x, shifted_low, sub_borrow);
+                csr_signed_sum.y = csr_signed_sum.y - shifted_high - sub_borrow;
+            } else {
+                uint add_carry;
+                csr_signed_sum.x = uaddCarry(csr_signed_sum.x, shifted_low, add_carry);
+                csr_signed_sum.y = csr_signed_sum.y + shifted_high + add_carry;
+            }
+        } else {
+            needs_slow_merge = true;
+        }
+    }
+    if (needs_slow_merge) {
+        accumulator = merge_bf16_csr_entry(accumulator, csr_entry, activation_bf16);
+    }
+}
+
+// Reconstruct one 32-bit CSR-equivalent word `(weight_bf16 << 16) | col_in_blk64` from a 16-bit Tail-CSR entry.
+uint decode_tail16_to_csr_word(
+    uint tail16_entries_base,
+    uint tail_entry_idx,
+    uint blk64_idx,
+    int  row_anchor_exponent,
+    bool has_column_shift
+) {
+    uint packed_tail_word = secondary_weight_buf.data[tail16_entries_base + (tail_entry_idx >> 1u)];
+    uint tail_entry16     = (packed_tail_word >> ((tail_entry_idx & 1u) << 4u)) & 0xFFFFu;
+    uint col_in_blk64     = (tail_entry16 >> 10u) & 0x3Fu;
+    uint weight_sign      = (tail_entry16 >> 9u) & 1u;
+    int  exponent_delta   = 6 + int((tail_entry16 >> 7u) & 3u);
+    uint weight_mant7     = tail_entry16 & 0x7Fu;
+    uint col_idx          = (blk64_idx << 6u) + col_in_blk64;
+    int  col_shift        = (has_column_shift && col_idx < pc.K)
+        ? unpack_i8_from_u32(activation_buf.data[blk64_idx * ACT_BLK_STRIDE_U32 + ACT_OFF_COL_SHIFT_U32 + (col_in_blk64 >> 2u)], col_in_blk64 & 3u)
+        : 0;
+    uint weight_exp_raw   = uint(row_anchor_exponent - exponent_delta + col_shift);
+    uint weight_bf16      = (weight_sign << 15u) | ((weight_exp_raw & 0xFFu) << 7u) | weight_mant7;
+    return (weight_bf16 << 16u) | col_in_blk64;
+}
+
+// Fetch one BF16 activation for (global_token_idx, col_idx): transposed x_T tile when N > 1, raw Stage A block otherwise.
+uint load_activation_bf16(uint global_token_idx, uint col_idx, uint tile_pair_span, uint transposed_tile_base) {
+    if (pc.N > 1u) {
+        uint transposed_word = activation_buf.data[transposed_tile_base + ((global_token_idx & 15u) >> 1u) + col_idx * tile_pair_span];
+        return (transposed_word >> ((global_token_idx & 1u) << 4u)) & 0xFFFFu;
+    }
+    uint raw_block_base = (global_token_idx * pc.num_blk64 + (col_idx >> 6u)) * ACT_BLK_STRIDE_U32 + ACT_OFF_RAW16_U32;
+    return (activation_buf.data[raw_block_base + ((col_idx & 63u) >> 1u)] >> ((col_idx & 1u) << 4u)) & 0xFFFFu;
+}
+
+// Sum of the eight 4-bit Tail-CSR block counts packed in one tail16_blk_cnt_u4 word (each byte pair-sum <= 30, total <= 120).
+uint sum_packed_tail16_block_counts(uint blkcnt_word) {
+    uint byte_pair_sums = (blkcnt_word & 0x0F0F0F0Fu) + ((blkcnt_word >> 4u) & 0x0F0F0F0Fu);
+    return (byte_pair_sums * 0x01010101u) >> 24u;
+}
+
+// Merge this K-slice's 16b Tail-CSR blocks (delta in 6..9, contiguous range of tail16_blk_cnt_u4 words) and
+// strided 64K-chunked 32b Row-CSR entries (delta >= 10, Tail-CSR excess, specials) into `accumulator` through
+// a single shared fixed-anchor fast-path loop (Spec 04 §2.2.3 / §5.3; Core Rule 2 single call site).
+StickyAccI64 merge_tail16_and_row_csr_for_k_slice(
+    StickyAccI64 accumulator,
+    uint global_token_idx,
+    uint global_row_idx,
+    uint k_slice_idx,
+    uint k_split_shift,
+    uint tile_pair_span,
+    uint transposed_tile_base,
+    uint shared_anchor_row_base,
+    bool has_column_shift,
+    bool has_buf2_tail_csr,
+    bool has_row_csr,
+    uint csr_chunk_count
+) {
+    bool run_tail16           = false;
+    uint tail16_entries_base  = 0u;
+    uint row_blkcnt_base      = 0u;
+    uint blkcnt_word_idx      = 0u;
+    uint blkcnt_word_end      = 0u;
+    uint tail_entry_idx       = 0u;
+    uint remaining_blkcnt     = 0u;
+    uint group_k_blocks       = max(pc.reserved_pad, 1u);
+    uint cached_group_blk     = INVALID_SLOT_MARKER;
+    int  cached_row_anchor    = 0;
+
+    if (has_buf2_tail_csr && pc.buf2_tile_off_u32 >= BUF2_HEADER_WORD_COUNT) {
+        uint buf2_header_base     = pc.buf2_tile_off_u32 - BUF2_HEADER_WORD_COUNT;
+        uint tail_rowptr_rel_word = secondary_weight_buf.data[buf2_header_base + 4u];
+        uint tail_blkcnt_rel_word = secondary_weight_buf.data[buf2_header_base + 5u];
+        if (tail_rowptr_rel_word != INVALID_SLOT_MARKER && tail_blkcnt_rel_word != INVALID_SLOT_MARKER) {
+            uint blkcnt_words_per_row = (pc.num_blk64 + 7u) >> 3u;
+            uint blkcnt_word_begin    = (blkcnt_words_per_row * k_slice_idx) >> k_split_shift;
+            blkcnt_word_end           = (blkcnt_words_per_row * (k_slice_idx + 1u)) >> k_split_shift;
+            if (blkcnt_word_begin < blkcnt_word_end) {
+                uint total_expert_count = ((pc.flags & PC_FLAG_IS_MOE_3D) != 0u) ? max(pc.moe_expert_desc_u32 & 0xFFFFu, 1u) : 1u;
+                uint tail_rowptr_base   = buf2_header_base + tail_rowptr_rel_word;
+                uint tail16_blkcnt_base = buf2_header_base + tail_blkcnt_rel_word;
+                tail16_entries_base     = tail16_blkcnt_base + (total_expert_count * pc.M) * blkcnt_words_per_row;
+                row_blkcnt_base         = tail16_blkcnt_base + global_row_idx * blkcnt_words_per_row;
+                tail_entry_idx          = secondary_weight_buf.data[tail_rowptr_base + global_row_idx];
+                [[dont_unroll]] for (uint prior_word_idx = 0u; prior_word_idx < blkcnt_word_begin; ++prior_word_idx) {
+                    tail_entry_idx += sum_packed_tail16_block_counts(secondary_weight_buf.data[row_blkcnt_base + prior_word_idx]);
+                }
+                blkcnt_word_idx = blkcnt_word_begin;
+                run_tail16      = true;
+            }
+        }
+    }
+
+    uint  chunk_idx              = 0u;
+    bool  in_tail16_phase        = run_tail16;
+    uvec2 csr_signed_sum         = uvec2(0u);
+    int   csr_anchor_exp2        = 0;
+    bool  csr_anchor_initialized = false;
+
+    [[dont_unroll]] while (true) {
+        uint span_begin = 0u;
+        uint span_end   = 0u;
+        uint span_step  = 1u;
+        uint blk64_idx  = 0u;
+
+        if (in_tail16_phase) {
+            [[dont_unroll]] while (remaining_blkcnt == 0u && blkcnt_word_idx < blkcnt_word_end) {
+                remaining_blkcnt = secondary_weight_buf.data[row_blkcnt_base + blkcnt_word_idx];
+                if (remaining_blkcnt == 0u) {
+                    ++blkcnt_word_idx;
+                }
+            }
+            if (remaining_blkcnt == 0u) {
+                in_tail16_phase = false;
+                continue;
+            }
+            uint nibble_shift     = uint(findLSB(remaining_blkcnt)) & ~3u;
+            uint tail_entry_count = (remaining_blkcnt >> nibble_shift) & 0xFu;
+            remaining_blkcnt     &= ~(0xFu << nibble_shift);
+            blk64_idx             = (blkcnt_word_idx << 3u) | (nibble_shift >> 2u);
+            if (remaining_blkcnt == 0u) {
+                ++blkcnt_word_idx;
+            }
+            uint group_blk_idx = blk64_idx & ~(group_k_blocks - 1u);
+            if (group_blk_idx != cached_group_blk) {
+                cached_row_anchor = load_row_anchor_exponent(global_row_idx, group_blk_idx, shared_anchor_row_base);
+                cached_group_blk  = group_blk_idx;
+            }
+            span_begin     = tail_entry_idx;
+            span_end       = tail_entry_idx + tail_entry_count;
+            tail_entry_idx = span_end;
+        } else {
+            if (!has_row_csr || chunk_idx >= csr_chunk_count) {
+                break;
+            }
+            uint row_pointer_base = pc.buf1_csr_rowptr_u32 + global_row_idx * csr_chunk_count;
+            span_begin = primary_weight_buf.data[row_pointer_base + chunk_idx] + k_slice_idx;
+            span_end   = primary_weight_buf.data[row_pointer_base + chunk_idx + 1u];
+            span_step  = 1u << k_split_shift;
+            blk64_idx  = chunk_idx;
+            ++chunk_idx;
+        }
+
+        [[dont_unroll]] for (uint entry_idx = span_begin; entry_idx < span_end; entry_idx += span_step) {
+            uint csr_word;
+            uint col_idx;
+            if (in_tail16_phase) {
+                csr_word = decode_tail16_to_csr_word(tail16_entries_base, entry_idx, blk64_idx, cached_row_anchor, has_column_shift);
+                col_idx  = (blk64_idx << 6u) + (csr_word & 0x3Fu);
+            } else {
+                csr_word = primary_weight_buf.data[pc.buf1_csr_entries_u32 + entry_idx];
+                col_idx  = (blk64_idx << 16u) + (csr_word & 0xFFFFu);
+            }
+            uint activation_bf16 = load_activation_bf16(global_token_idx, col_idx, tile_pair_span, transposed_tile_base);
+            accumulate_bf16_csr_entry_fast(accumulator, csr_signed_sum, csr_anchor_exp2, csr_anchor_initialized, csr_word, activation_bf16);
+        }
+    }
+
+    if ((csr_signed_sum.x | csr_signed_sum.y) != 0u) {
+        accumulator = sticky_merge_i64(accumulator, sticky_i64_from_s64_lt48(csr_signed_sum, csr_anchor_exp2));
+    }
+    return accumulator;
+}
+
+// Exact K-slice partial of one (row, token) output: strided Split-K partial records (which already include
+// any cold activation lanes merged into slice 0 by `epilogue_bitnest1r_cold_only.comp`) + Tail-CSR + Row-CSR.
+StickyAccI64 accumulate_k_slice_partial(
+    uint global_token_idx,
+    uint global_row_idx,
+    uint k_slice_idx,
+    uint k_split_shift,
+    uint tile_pair_span,
+    uint transposed_tile_base,
+    uint shared_anchor_row_base,
+    bool has_column_shift,
+    bool has_row_csr,
+    bool has_buf2_tail_csr,
+    uint csr_chunk_count
+) {
+    uint k_split_count       = 1u << k_split_shift;
+    uint split_k_slice_count = max(pc.split_k_slices, 1u);
+    uint base_partial_idx    = global_row_idx * split_k_slice_count * pc.N + global_token_idx;
+    StickyAccI64 accumulator = sticky_i64_zero();
+    [[dont_unroll]] for (uint slice_idx = k_slice_idx; slice_idx < split_k_slice_count; slice_idx += k_split_count) {
+        accumulator = sticky_merge_i64(accumulator, sticky_i64_unpack_uvec4(partials_buf.data[base_partial_idx + slice_idx * pc.N]));
+    }
+    if (csr_chunk_count == 0u || (!has_buf2_tail_csr && !has_row_csr)) {
+        return accumulator;
+    }
+    return merge_tail16_and_row_csr_for_k_slice(
+        accumulator, global_token_idx, global_row_idx, k_slice_idx, k_split_shift,
+        tile_pair_span, transposed_tile_base, shared_anchor_row_base, has_column_shift,
+        has_buf2_tail_csr, has_row_csr, csr_chunk_count
+    );
+}
+
+void main() {
+    // Thread layout: LANES_PER_ROW = 16 lanes per output row, token-fastest (lane = k_slice_idx * token_stride + token),
+    // giving 16 rows/WG at lx=256 (1 full [16 x 64] tile/WG) and k_split_count = 1 at N = 16.
+    uint token_shift        = (pc.N <= 1u) ? 0u : ((pc.N <= 2u) ? 1u : ((pc.N <= 4u) ? 2u : ((pc.N <= 8u) ? 3u : 4u)));
+    uint token_stride       = 1u << token_shift;
+    uint k_split_shift      = LANES_PER_ROW_SHIFT - token_shift;
+    uint rows_per_workgroup = max(SPEC_LOCAL_SIZE_X >> LANES_PER_ROW_SHIFT, 1u);
+    uint token_base         = gl_WorkGroupID.y << token_shift;
+    uint workgroup_base_row = gl_WorkGroupID.x * rows_per_workgroup;
+    if (token_base >= pc.N || workgroup_base_row >= pc.M) return;
+
+    uint local_thread_idx = gl_LocalInvocationID.x;
+
+    // Cooperative preload of this workgroup's row-quad anchor words (rows 4q..4q+3 share one word per G-group)
+    // so Tail-CSR issues ZERO primary_weight_buf pointer-chases for anchors.
+    bool has_buf2_tail_csr         = (pc.flags & PC_FLAG_HAS_BUF2_TAIL_CSR) != 0u;
+    uint group_k_blocks            = max(pc.reserved_pad, 1u);
+    uint group_k_shift             = uint(findMSB(group_k_blocks));
+    uint num_group_k_slots         = (pc.num_blk64 + group_k_blocks - 1u) >> group_k_shift;
+    uint workgroup_base_row_quad   = workgroup_base_row >> 2u;
+    uint workgroup_row_quad_count  = ((min(workgroup_base_row + rows_per_workgroup, pc.M) + 3u) >> 2u) - workgroup_base_row_quad;
+    uint total_anchor_words        = workgroup_row_quad_count * num_group_k_slots;
+    bool use_shared_anchors        = has_buf2_tail_csr && (total_anchor_words <= SHARED_ANCHOR_CAPACITY);
+    if (use_shared_anchors) {
+        [[dont_unroll]] for (uint local_row_quad = 0u; local_row_quad < workgroup_row_quad_count; ++local_row_quad) {
+            uint row_quad_idx = workgroup_base_row_quad + local_row_quad;
+            [[dont_unroll]] for (uint group_slot_idx = local_thread_idx; group_slot_idx < num_group_k_slots; group_slot_idx += SPEC_LOCAL_SIZE_X) {
+                uint group_tile_idx  = (row_quad_idx >> 2u) * pc.num_blk64 + (group_slot_idx << group_k_shift);
+                uint group_tile_word = pc.buf1_tiles_data_u32 + primary_weight_buf.data[pc.buf1_tile_off_u32 + group_tile_idx];
+                shared_group_anchors[local_row_quad * num_group_k_slots + group_slot_idx] = primary_weight_buf.data[group_tile_word + (row_quad_idx & 3u)];
+            }
+        }
+        barrier();
+    }
+
+    bool is_fp32_output   = (pc_out_dtype() == DTYPE_FP32);
+    bool has_column_shift = (pc.flags & PC_FLAG_HAS_COL_SHIFT) != 0u;
+    bool has_bias         = (pc.flags & PC_FLAG_HAS_BIAS) != 0u;
+    bool has_row_csr      = (pc.buf1_csr_rowptr_u32 != INVALID_SLOT_MARKER) && (pc.buf1_csr_entries_u32 != INVALID_SLOT_MARKER);
+    uint csr_chunk_count  = csr_chunk_count_from_k(pc.K);
+
+    uint local_row_in_workgroup = local_thread_idx >> LANES_PER_ROW_SHIFT;
+    uint lane_in_row            = local_thread_idx & (LANES_PER_ROW - 1u);
+    uint local_token_idx        = lane_in_row & (token_stride - 1u);
+    uint k_slice_idx            = lane_in_row >> token_shift;
+    uint global_row_idx         = workgroup_base_row + local_row_in_workgroup;
+    uint global_token_idx       = token_base + local_token_idx;
+    bool thread_is_valid        = (global_row_idx < pc.M) && (global_token_idx < pc.N);
+
+    uint token_tile_base        = token_base & ~15u;
+    uint tile_pair_span         = (min(16u, pc.N - token_tile_base) + 1u) >> 1u;
+    uint transposed_tile_base   = pc.act_xT_u32 + (token_tile_base >> 1u) * (pc.num_blk64 << 6u);
+    uint shared_anchor_row_base = use_shared_anchors ? (((global_row_idx >> 2u) - workgroup_base_row_quad) * num_group_k_slots) : INVALID_SLOT_MARKER;
+
+    // Per-lane exact K-slice partial; skip LDS K-slice reduction completely when k_split_shift == 0 (N = 16).
+    StickyAccI64 slice_accumulator = sticky_i64_zero();
+    if (thread_is_valid) {
+        slice_accumulator = accumulate_k_slice_partial(
+            global_token_idx,
+            global_row_idx,
+            k_slice_idx,
+            k_split_shift,
+            tile_pair_span,
+            transposed_tile_base,
+            shared_anchor_row_base,
+            has_column_shift,
+            has_row_csr,
+            has_buf2_tail_csr,
+            csr_chunk_count
+        );
+    }
+    if (k_split_shift > 0u) {
+        uvec4 packed_slice_accumulator = sticky_i64_pack_uvec4(slice_accumulator);
+        shared_k_reduce_and_output_pool[(local_thread_idx << 2u) + 0u] = packed_slice_accumulator.x;
+        shared_k_reduce_and_output_pool[(local_thread_idx << 2u) + 1u] = packed_slice_accumulator.y;
+        shared_k_reduce_and_output_pool[(local_thread_idx << 2u) + 2u] = packed_slice_accumulator.z;
+        shared_k_reduce_and_output_pool[(local_thread_idx << 2u) + 3u] = packed_slice_accumulator.w;
+        barrier();
+    }
+
+    uint output_bits = 0u;
+    if (thread_is_valid && k_slice_idx == 0u) {
+        StickyAccI64 row_accumulator = slice_accumulator;
+        uint k_split_count = 1u << k_split_shift;
+        uint merge_count   = k_split_count + (has_bias ? 1u : 0u);
+        [[dont_unroll]] for (uint merge_idx = 1u; merge_idx < merge_count; ++merge_idx) {
+            StickyAccI64 next_term;
+            if (merge_idx < k_split_count) {
+                uint other_word_base = (local_thread_idx + (merge_idx << token_shift)) << 2u;
+                next_term = sticky_i64_unpack_uvec4(uvec4(
+                    shared_k_reduce_and_output_pool[other_word_base + 0u],
+                    shared_k_reduce_and_output_pool[other_word_base + 1u],
+                    shared_k_reduce_and_output_pool[other_word_base + 2u],
+                    shared_k_reduce_and_output_pool[other_word_base + 3u]
+                ));
+            } else if (is_fp32_output) {
+                next_term = sticky_i64_from_fp32_bits(bias_buf.data[pc.bias_word_offset + global_row_idx]);
+            } else {
+                uint bias_pair_word = bias_buf.data[pc.bias_word_offset + (global_row_idx >> 1u)];
+                uint bias_bf16      = (bias_pair_word >> ((global_row_idx & 1u) << 4u)) & 0xFFFFu;
+                next_term           = sticky_i64_from_bf16_bits(bias_bf16);
+            }
+            row_accumulator = sticky_merge_i64(row_accumulator, next_term);
+        }
+        output_bits = sticky_i64_to_bf16_or_fp32_rne(row_accumulator, is_fp32_output);
+    }
+    if (k_split_shift > 0u) {
+        barrier();
+    }
+
+    // Transpose via the shared pool so adjacent lanes write contiguous rows of the same token.
+    if (k_slice_idx == 0u) {
+        shared_k_reduce_and_output_pool[(local_row_in_workgroup << token_shift) | local_token_idx] = output_bits;
+    }
+    barrier();
+
+    uint row_shift = uint(findMSB(rows_per_workgroup));
+    if (is_fp32_output) {
+        uint store_row_local    = local_thread_idx & (rows_per_workgroup - 1u);
+        uint store_token_local  = local_thread_idx >> row_shift;
+        uint store_global_row   = workgroup_base_row + store_row_local;
+        uint store_global_token = token_base + store_token_local;
+        if (store_token_local < token_stride && store_global_row < pc.M && store_global_token < pc.N) {
+            uint transposed_value = shared_k_reduce_and_output_pool[(store_row_local << token_shift) | store_token_local];
+            output_buf.data[(pc.token_offset + store_global_token) * pc.out_row_stride_u32 + store_global_row] = transposed_value;
+        }
+    } else {
+        uint pair_count  = max(rows_per_workgroup >> 1u, 1u);
+        uint pair_shift  = uint(findMSB(pair_count));
+        uint total_pairs = pair_count << token_shift;
+        if (local_thread_idx < total_pairs) {
+            uint store_pair_local   = local_thread_idx & (pair_count - 1u);
+            uint store_token_local  = local_thread_idx >> pair_shift;
+            uint store_even_row     = workgroup_base_row + (store_pair_local << 1u);
+            uint store_global_token = token_base + store_token_local;
+            if (store_even_row < pc.M && store_global_token < pc.N) {
+                uint even_shared_idx    = ((store_pair_local << 1u) << token_shift) | store_token_local;
+                uint odd_shared_idx     = (((store_pair_local << 1u) + 1u) << token_shift) | store_token_local;
+                uint packed_output_word = shared_k_reduce_and_output_pool[even_shared_idx] | (shared_k_reduce_and_output_pool[odd_shared_idx] << 16u);
+                output_buf.data[(pc.token_offset + store_global_token) * pc.out_row_stride_u32 + (store_even_row >> 1u)] = packed_output_word;
+            }
+        }
+    }
+}

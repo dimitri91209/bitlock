@@ -1,0 +1,641 @@
+// SPDX-License-Identifier: Apache-2.0
+// Single-Pass 11-Octave 1-Barrier/Tile `gemv_bf16_full.comp` (Subgroup-Agnostic S in {8..128}, Formats 1, 2, 3, 4)
+//   - Layout B, 112 B MatrixPushConstants, SpecId 0..5 (0 Float, 0 Div, 0 Int64)
+//   - Single-Pass 11-Octave i32 Dot (`delta in [0..10]` in ONE pass, `|sum| <= 64*261120*128 < 2^31`)
+//   - Reads 144 B (`36 u32`) compact 8-octave `B0` Stage-A hot slab + rare `B1` (`pc.act_b1_or_rem_u32`)
+#version 460
+#extension GL_KHR_shader_subgroup_basic      : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_control_flow_attributes    : require
+
+#include "common_abi.glsl"
+#include "sticky_i64_uvec2.glsl"
+#include "chained_popcount.glsl"
+#include "centered_radix128.glsl"
+#include "row_csr_patch.glsl"
+
+NEXTGEN_DECLARE_LOCAL_SIZE_1D();
+
+layout(std430, binding = 0) readonly  buffer WeightBuf1   { uint data[]; } buf1;
+layout(std430, binding = 1) readonly  buffer WeightBuf2   { uint data[]; } buf2;
+layout(std430, binding = 2) readonly  buffer SlicedActBuf { uint data[]; } act_buf;
+layout(std430, binding = 3) readonly  buffer BiasScaleBuf { uint data[]; } bias_buf;
+layout(std430, binding = 4) writeonly buffer OutOrSplitK  { uint data[]; } out_buf;
+layout(std430, binding = 5) readonly  buffer AuxIdxBuf    { uint data[]; } aux_buf;
+
+shared uint  smem_row_sub_off[32];
+shared uint  smem_row_ext_off[32];
+shared uint  smem_b0[64]; // 256 B ping-pong (2 x 32 u32): 16 x B0_hi + 16 x B0_lo, 0 WAR race!
+shared uvec4 smem_acc[16];
+shared uint  smem_out16[16];
+
+uint read_bits_b1(uint base_word, uint bit_off, uint nbits) {
+    if (nbits == 0u) return 0u;
+    uint w_idx = base_word + (bit_off >> 5u);
+    uint b_off = bit_off & 31u;
+    return extract_bits_pair(buf1.data[w_idx], buf1.data[w_idx + 1u], b_off, nbits);
+}
+
+uint read_bits_b2(uint base_word, uint bit_off, uint nbits) {
+    if (nbits == 0u) return 0u;
+    uint w_idx = base_word + (bit_off >> 5u);
+    uint b_off = bit_off & 31u;
+    return extract_bits_pair(buf2.data[w_idx], buf2.data[w_idx + 1u], b_off, nbits);
+}
+
+uint read_row_off10_b1(uint table_word, uint local_row) {
+    if (local_row == 0u) return 0u;
+    uint w = buf1.data[table_word + unpack_off10_word_idx(local_row)];
+    return unpack_off10_from_word(w, local_row);
+}
+
+uint read_row_off10_b2(uint table_word, uint local_row) {
+    if (local_row == 0u) return 0u;
+    uint w = buf2.data[table_word + unpack_off10_word_idx(local_row)];
+    return unpack_off10_from_word(w, local_row);
+}
+
+uint read_row_off12_b1(uint table_word, uint local_row) {
+    if (local_row == 0u) return 0u;
+    return read_bits_b1(table_word, (local_row - 1u) * 12u, 12u);
+}
+
+uint read_row_off16_b1(uint table_word, uint local_row) {
+    uint w = buf1.data[table_word + (local_row >> 1u)];
+    return (w >> ((local_row & 1u) << 4u)) & 0xFFFFu;
+}
+
+uint fmt4_halfrow_esc_cnt(uint sh_base, uint zero_esc_mask, uint hr) {
+    if (((zero_esc_mask >> hr) & 1u) != 0u) return 0u;
+    uint ew0 = buf1.data[sh_base + hr];
+    uint ew1 = buf1.data[sh_base + 32u + hr];
+    uint esc0 = (ew0 >> 1u) & ew0 & 0x55555555u;
+    uint esc1 = (ew1 >> 1u) & ew1 & 0x55555555u;
+    return uint(bitCount(esc0)) + uint(bitCount(esc1));
+}
+
+void main() {
+    uint m_tile  = gl_WorkGroupID.x;
+    uint slice_s = gl_WorkGroupID.y;
+    uint tok     = gl_WorkGroupID.z;
+    if (m_tile >= pc.num_m_tiles || tok >= pc.N) return;
+
+    uint tid     = gl_LocalInvocationID.x;
+    uint sg_id   = gl_SubgroupID;
+    uint sg_lane = gl_SubgroupInvocationID;
+    uint num_sg  = gl_NumSubgroups;
+
+    uint fmt             = pc_format_id();
+    bool is_mode_a       = (fmt == FMT_BF16_CHAINED_POPCOUNT_12OCT_SPLIT);
+    bool is_20oct        = (fmt == FMT_BF16_CHAINED_POPCOUNT_20OCT_DIRECT);
+    bool is_fmt4         = (fmt == FMT_BF16_SWAR_4LANE_12OCT_DIRECT);
+    bool is_swar_layout  = is_fmt4 || (is_mode_a && ((pc.flags & PC_FLAG_USE_SWAR_4LANE) != 0u));
+    bool is_split_k      = (pc.flags & PC_FLAG_IS_SPLIT_K_PASS1) != 0u;
+    bool has_o1_offsets  = (pc.flags & PC_FLAG_HAS_O1_ROW_OFFSETS) != 0u;
+    bool plane_a_is_8bit = (pc.flags & PC_FLAG_PLANE_A_IS_8BIT) != 0u;
+
+    uint blk_start = is_split_k ? (slice_s * pc.split_k_tiles_per_slice) : 0u;
+    uint blk_end   = is_split_k ? min(blk_start + pc.split_k_tiles_per_slice, pc.num_blk64) : pc.num_blk64;
+
+    uint pa_words_per_half = plane_a_is_8bit ? 8u : 6u;
+    uint pb_words_per_half = 10u - pa_words_per_half;
+    uint b1_hdr_words = is_mode_a ? (has_o1_offsets ? 12u : 7u)
+                                  : (has_o1_offsets ? (is_20oct ? 16u : 14u) : 8u);
+    uint b2_hdr_words = has_o1_offsets ? 5u : 0u;
+    uint ext_bits     = is_20oct ? 4u : 3u;
+
+    StickyAccI64 reg_acc0 = sticky_i64_zero();
+    StickyAccI64 reg_acc1 = sticky_i64_zero();
+    bool use_reg_acc = (num_sg >= 8u);
+    if (!use_reg_acc) {
+        if (tid < 16u) smem_acc[tid] = uvec4(0u);
+        barrier();
+    }
+
+    uint pp_idx = 0u;
+    [[dont_unroll]] for (uint blk = blk_start; blk < blk_end; ++blk) {
+        bool is_moe_3d = (pc.flags & PC_FLAG_IS_MOE_3D) != 0u;
+        uint act_tok   = is_moe_3d ? aux_buf.data[pc.aux_word_offset + (tok << 1u) + 0u] : tok;
+        uint tile_off_base_idx = is_moe_3d
+            ? buf1.data[pc.moe_expert_desc_u32 + (aux_buf.data[pc.aux_word_offset + (tok << 1u) + 1u] << 1u) + 0u]
+            : 0u;
+        uint blk_idx  = act_tok * pc.num_blk64 + blk;
+        uint act_base = blk_idx * B0_BLK_STRIDE_U32;
+        uint act_wf   = act_buf.data[act_base + B0_OFF_HDR_U32 + 1u];
+        if ((act_wf & ACT_FLAG_IS_ALL_ZERO) != 0u) continue;
+        int block_max_exp = int(act_buf.data[act_base + B0_OFF_HDR_U32 + 0u]);
+
+        uint tile_idx = tile_off_base_idx + m_tile * pc.num_blk64 + blk;
+        uint b1_word  = pc.buf1_tiles_data_u32 + buf1.data[pc.buf1_tile_off_u32 + tile_idx];
+        uint b2_word  = is_mode_a ? (pc.buf2_tiles_data_u32 + buf2.data[pc.buf2_tile_off_u32 + tile_idx]) : 0u;
+
+        uint plane_a_base  = b1_word + b1_hdr_words;
+        uint fmt4_sh_base  = is_fmt4 ? (plane_a_base + 256u) : plane_a_base;
+        uint submask_base  = is_fmt4 ? (plane_a_base + 320u)
+                           : (is_mode_a ? (plane_a_base + 32u * pa_words_per_half)
+                                        : (plane_a_base + 32u * (pa_words_per_half + pb_words_per_half)));
+        uint ext_base      = is_mode_a ? (b2_word + b2_hdr_words + 32u * pb_words_per_half)
+                                       : submask_base;
+        uint zero_esc_mask = buf1.data[b1_word + 4u];
+
+        // Stage 128 B of B0_hi + B0_lo into ping-pong LDS ONCE for all 16 rows
+        uint ap = pp_idx << 5u;
+        uint pp = pp_idx << 4u;
+        pp_idx ^= 1u;
+        if (tid >= 32u && tid < 64u) {
+            uint a_idx = tid - 32u;
+            smem_b0[ap + a_idx] = act_buf.data[act_base + B0_OFF_HI_U32 + a_idx];
+        }
+        if (has_o1_offsets) {
+            barrier();
+        } else {
+            if (SPEC_SG_SIZE >= 16u) {
+                if (sg_id == 0u) {
+                    uint r_k1 = 0u;
+                    if (sg_lane < 16u) {
+                        if (is_swar_layout) {
+                            r_k1 = fmt4_halfrow_esc_cnt(fmt4_sh_base, zero_esc_mask, sg_lane << 1u)
+                                 + fmt4_halfrow_esc_cnt(fmt4_sh_base, zero_esc_mask, (sg_lane << 1u) | 1u);
+                        } else {
+                            uint m_lo = buf1.data[plane_a_base + (sg_lane << 1u) * pa_words_per_half + 1u]
+                                      & buf1.data[plane_a_base + (sg_lane << 1u) * pa_words_per_half + 2u];
+                            uint m_hi = buf1.data[plane_a_base + ((sg_lane << 1u) | 1u) * pa_words_per_half + 1u]
+                                      & buf1.data[plane_a_base + ((sg_lane << 1u) | 1u) * pa_words_per_half + 2u];
+                            r_k1 = ((((zero_esc_mask >> (sg_lane << 1u)) & 1u) == 0u) ? uint(bitCount(m_lo)) : 0u)
+                                 + ((((zero_esc_mask >> ((sg_lane << 1u) | 1u)) & 1u) == 0u) ? uint(bitCount(m_hi)) : 0u);
+                        }
+                    }
+                    uint r_sub    = subgroupExclusiveAdd(r_k1);
+                    uint total_k1 = subgroupAdd(r_k1);
+                    uint r_t2 = 0u;
+                    if (sg_lane < 16u) {
+                        smem_row_sub_off[pp + sg_lane] = r_sub;
+                        uint s_lo = read_bits_b1(submask_base, r_sub, min(r_k1, 32u));
+                        uint s_hi = (r_k1 > 32u) ? read_bits_b1(submask_base, r_sub + 32u, r_k1 - 32u) : 0u;
+                        r_t2 = (uint(bitCount(s_lo)) + uint(bitCount(s_hi))) * ext_bits;
+                    }
+                    uint ext_start = is_mode_a ? 0u : ((total_k1 + 31u) & ~31u);
+                    uint r_ext = ext_start + subgroupExclusiveAdd(r_t2);
+                    if (sg_lane < 16u) {
+                        smem_row_ext_off[pp + sg_lane] = r_ext;
+                    }
+                }
+                barrier();
+            } else {
+                if (tid < 16u) {
+                    if (is_swar_layout) {
+                        smem_row_sub_off[pp + tid] = fmt4_halfrow_esc_cnt(fmt4_sh_base, zero_esc_mask, tid << 1u)
+                                                   + fmt4_halfrow_esc_cnt(fmt4_sh_base, zero_esc_mask, (tid << 1u) | 1u);
+                    } else {
+                        uint m_lo = buf1.data[plane_a_base + (tid << 1u) * pa_words_per_half + 1u]
+                                  & buf1.data[plane_a_base + (tid << 1u) * pa_words_per_half + 2u];
+                        uint m_hi = buf1.data[plane_a_base + ((tid << 1u) | 1u) * pa_words_per_half + 1u]
+                                  & buf1.data[plane_a_base + ((tid << 1u) | 1u) * pa_words_per_half + 2u];
+                        smem_row_sub_off[pp + tid] =
+                            ((((zero_esc_mask >> (tid << 1u)) & 1u) == 0u) ? uint(bitCount(m_lo)) : 0u)
+                          + ((((zero_esc_mask >> ((tid << 1u) | 1u)) & 1u) == 0u) ? uint(bitCount(m_hi)) : 0u);
+                    }
+                }
+                barrier();
+                if (tid == 0u) {
+                    uint run = 0u;
+                    [[dont_unroll]] for (uint r = 0u; r < 16u; ++r) {
+                        uint c = smem_row_sub_off[pp + r];
+                        smem_row_sub_off[pp + r] = run;
+                        run += c;
+                    }
+                    uint run_e = is_mode_a ? 0u : ((run + 31u) & ~31u);
+                    [[dont_unroll]] for (uint r = 0u; r < 16u; ++r) {
+                        uint rs = smem_row_sub_off[pp + r];
+                        uint rk = ((r < 15u) ? smem_row_sub_off[pp + r + 1u] : run) - rs;
+                        uint s_lo = read_bits_b1(submask_base, rs, min(rk, 32u));
+                        uint s_hi = (rk > 32u) ? read_bits_b1(submask_base, rs + 32u, rk - 32u) : 0u;
+                        smem_row_ext_off[pp + r] = run_e;
+                        run_e += (uint(bitCount(s_lo)) + uint(bitCount(s_hi))) * ext_bits;
+                    }
+                }
+                barrier();
+            }
+        }
+
+        uint d4_mask16 = is_mode_a ? 0u : buf1.data[b1_word + 7u];
+        bool has_b1    = (act_wf & ACT_FLAG_HAS_B1) != 0u;
+        bool has_cold  = (act_wf & ACT_FLAG_HAS_COLD) != 0u;
+
+        uint row_iter = 0u;
+        [[dont_unroll]] for (uint local_row = sg_id; local_row < 16u; local_row += num_sg) {
+            uint global_row = (m_tile << 4u) + local_row;
+            if (global_row < pc.M) {
+                uint anchor_word     = buf1.data[b1_word + (local_row >> 2u)];
+                int  row_anchor_exp  = int((anchor_word >> ((local_row & 3u) << 3u)) & 0xFFu) - 8;
+                uint primary_delta   = ((d4_mask16 >> local_row) & 1u) << 2u;
+                uint secondary_delta = 4u - primary_delta;
+
+                uint row_sub_off = 0u;
+                uint row_ext_off = 0u;
+                uint esc_lo_cnt_h1 = 0u;
+                if (is_swar_layout) {
+                    esc_lo_cnt_h1 = fmt4_halfrow_esc_cnt(fmt4_sh_base, zero_esc_mask, local_row << 1u);
+                } else {
+                    uint m_lo0 = buf1.data[plane_a_base + (local_row << 1u) * pa_words_per_half + 1u]
+                               & buf1.data[plane_a_base + (local_row << 1u) * pa_words_per_half + 2u];
+                    esc_lo_cnt_h1 = (((zero_esc_mask >> (local_row << 1u)) & 1u) == 0u) ? uint(bitCount(m_lo0)) : 0u;
+                }
+
+                if (has_o1_offsets) {
+                    if (is_mode_a) {
+                        row_sub_off = read_row_off10_b1(b1_word + 7u, local_row);
+                        row_ext_off = read_row_off10_b2(b2_word, local_row) * 3u;
+                    } else {
+                        row_sub_off = is_20oct ? read_row_off16_b1(b1_word + 8u, local_row)
+                                               : read_row_off12_b1(b1_word + 8u, local_row);
+                        uint m_hi0 = buf1.data[plane_a_base + ((local_row << 1u) | 1u) * pa_words_per_half + 1u]
+                                   & buf1.data[plane_a_base + ((local_row << 1u) | 1u) * pa_words_per_half + 2u];
+                        uint esc_hi_cnt = (((zero_esc_mask >> ((local_row << 1u) | 1u)) & 1u) == 0u) ? uint(bitCount(m_hi0)) : 0u;
+                        row_ext_off = row_sub_off + esc_lo_cnt_h1 + esc_hi_cnt;
+                    }
+                } else {
+                    row_sub_off = smem_row_sub_off[pp + local_row];
+                    row_ext_off = smem_row_ext_off[pp + local_row];
+                }
+
+                uint row_zero_esc2 = (zero_esc_mask >> (local_row << 1u)) & 3u;
+                uint sub_w0 = (row_zero_esc2 != 3u) ? read_bits_b1(submask_base, row_sub_off, 32u) : 0u;
+                uint sub_w1 = (row_zero_esc2 != 3u) ? read_bits_b1(submask_base, row_sub_off + 32u, 32u) : 0u;
+                uint sub_w0_cnt = uint(bitCount(sub_w0));
+
+                StickyAccI64 row_acc = use_reg_acc
+                    ? ((row_iter == 0u) ? reg_acc0 : reg_acc1)
+                    : sticky_i64_unpack_uvec4(smem_acc[local_row]);
+
+                uint num_w_wins = is_20oct ? 2u : 1u;
+                [[dont_unroll]] for (uint ww = 0u; ww < num_w_wins; ++ww) {
+                    uint lo_wd = ww * 11u;
+                    uint hi_wd = lo_wd + 10u;
+
+                    int s0_hi = 0, s0_lo = 0;
+                    int s1_hi = 0, s1_lo = 0;
+
+                    [[dont_unroll]] for (uint lane64 = sg_lane; lane64 < 64u; lane64 += SPEC_SG_SIZE) {
+                        uint half_idx   = lane64 >> 5u;
+                        uint b          = lane64 & 31u;
+                        uint halfrow_id = (local_row << 1u) | half_idx;
+
+                        int z_w = 0;
+                        if (is_swar_layout) {
+                            uint g_idx  = b >> 2u;
+                            uint j_byte = b & 3u;
+                            uint ew0    = buf1.data[fmt4_sh_base + halfrow_id];
+                            uint ew1    = buf1.data[fmt4_sh_base + 32u + halfrow_id];
+                            uint ew_w   = (g_idx < 4u) ? ew0 : ew1;
+                            uint bit_p  = (j_byte << 3u) | ((g_idx & 3u) << 1u);
+                            uint sh_c2  = (ew_w >> bit_p) & 3u;
+                            uint dl     = 3u - sh_c2;
+                            bool is_z   = false;
+                            if (sh_c2 == 3u) {
+                                if (((zero_esc_mask >> halfrow_id) & 1u) != 0u) {
+                                    is_z = true;
+                                } else {
+                                    uint esc0 = (ew0 >> 1u) & ew0 & 0x55555555u;
+                                    uint esc1 = (ew1 >> 1u) & ew1 & 0x55555555u;
+                                    uint rank_hr = (g_idx < 4u)
+                                        ? uint(bitCount(esc0 & ((1u << bit_p) - 1u)))
+                                        : (uint(bitCount(esc0)) + uint(bitCount(esc1 & ((1u << bit_p) - 1u))));
+                                    uint rank  = rank_hr + (half_idx != 0u ? esc_lo_cnt_h1 : 0u);
+                                    uint is_t2 = (((rank < 32u) ? sub_w0 : sub_w1) >> (rank & 31u)) & 1u;
+                                    if (is_t2 == 0u) {
+                                        dl = primary_delta;
+                                    } else {
+                                        uint t2_rank = (rank < 32u)
+                                            ? uint(bitCount(sub_w0 & ((1u << rank) - 1u)))
+                                            : (sub_w0_cnt + uint(bitCount(sub_w1 & ((1u << (rank - 32u)) - 1u))));
+                                        uint c3 = is_mode_a
+                                            ? read_bits_b2(ext_base, row_ext_off + t2_rank * 3u, 3u)
+                                            : read_bits_b1(ext_base, row_ext_off + t2_rank * 3u, 3u);
+                                        dl = decode_tier2_code3(c3, secondary_delta, is_z);
+                                    }
+                                }
+                            }
+                            if (!is_z && dl >= lo_wd && dl <= hi_wd) {
+                                uint wb;
+                                if (is_mode_a) {
+                                    uint p_nib  = g_idx >> 1u;
+                                    uint is_odd = g_idx & 1u;
+                                    uint sh_a   = (j_byte << 3u) + ((1u - is_odd) << 2u);
+                                    uint sh_b   = (j_byte << 3u) + (is_odd << 2u);
+                                    uint pa_w   = buf1.data[plane_a_base + 64u + (p_nib << 5u) + halfrow_id];
+                                    uint pb_w   = buf2.data[b2_word + (p_nib << 5u) + halfrow_id];
+                                    wb = (((pa_w >> sh_a) & 0xFu) << 4u) | ((pb_w >> sh_b) & 0xFu);
+                                } else {
+                                    uint ms_w = buf1.data[plane_a_base + (g_idx << 5u) + halfrow_id];
+                                    wb = (ms_w >> (j_byte << 3u)) & 0xFFu;
+                                }
+                                int  sm   = -int(wb >> 7u);
+                                uint m7   = wb & 0x7Fu;
+                                int  mag  = int((0x80u | m7) << (hi_wd - dl));
+                                z_w = (mag ^ sm) - sm;
+                            }
+                        } else {
+                            uint pa_half = plane_a_base + halfrow_id * pa_words_per_half;
+                            uint pb_half = is_mode_a ? (b2_word + b2_hdr_words + halfrow_id * pb_words_per_half)
+                                                     : (plane_a_base + 32u * pa_words_per_half + halfrow_id * pb_words_per_half);
+                            uint exp0_p = buf1.data[pa_half + 1u];
+                            uint exp1_p = buf1.data[pa_half + 2u];
+                            uint ec     = (((exp1_p >> b) & 1u) << 1u) | ((exp0_p >> b) & 1u);
+                            uint dl     = ec + 1u;
+                            bool is_z   = false;
+                            if (ec == 3u) {
+                                if (((zero_esc_mask >> halfrow_id) & 1u) != 0u) {
+                                    is_z = true;
+                                } else {
+                                    uint esc_cur = exp0_p & exp1_p;
+                                    uint rank    = uint(bitCount(esc_cur & ((1u << b) - 1u))) + (half_idx != 0u ? esc_lo_cnt_h1 : 0u);
+                                    uint is_t2   = (((rank < 32u) ? sub_w0 : sub_w1) >> (rank & 31u)) & 1u;
+                                    if (is_t2 == 0u) {
+                                        dl = primary_delta;
+                                    } else {
+                                        uint t2_rank = (rank < 32u)
+                                            ? uint(bitCount(sub_w0 & ((1u << rank) - 1u)))
+                                            : (sub_w0_cnt + uint(bitCount(sub_w1 & ((1u << (rank - 32u)) - 1u))));
+                                        if (is_mode_a) {
+                                            uint c3 = read_bits_b2(ext_base, row_ext_off + t2_rank * 3u, 3u);
+                                            dl = decode_tier2_code3(c3, 4u, is_z);
+                                        } else if (is_20oct) {
+                                            uint c4 = read_bits_b1(ext_base, row_ext_off + t2_rank * 4u, 4u);
+                                            dl = decode_tier2_code4(c4, secondary_delta, is_z);
+                                        } else {
+                                            uint c3 = read_bits_b1(ext_base, row_ext_off + t2_rank * 3u, 3u);
+                                            dl = decode_tier2_code3(c3, secondary_delta, is_z);
+                                        }
+                                    }
+                                }
+                            }
+                            if (!is_z && dl >= lo_wd && dl <= hi_wd) {
+                                uint sb = (buf1.data[pa_half + 0u] >> b) & 1u;
+                                int  sm = -int(sb);
+                                uint m7 = (((buf1.data[pa_half + 3u] >> b) & 1u) << 6u)
+                                        | (((buf1.data[pa_half + 4u] >> b) & 1u) << 5u)
+                                        | (((buf1.data[pa_half + 5u] >> b) & 1u) << 4u);
+                                if (plane_a_is_8bit) {
+                                    uint pb_w = is_mode_a ? buf2.data[pb_half + (b >> 4u)] : buf1.data[pb_half + (b >> 4u)];
+                                    m7 |= (((buf1.data[pa_half + 6u] >> b) & 1u) << 3u)
+                                        | (((buf1.data[pa_half + 7u] >> b) & 1u) << 2u)
+                                        | ((pb_w >> ((b & 15u) << 1u)) & 0x3u);
+                                } else {
+                                    uint pb_w = is_mode_a ? buf2.data[pb_half + (b >> 3u)] : buf1.data[pb_half + (b >> 3u)];
+                                    m7 |= (pb_w >> ((b & 7u) << 2u)) & 0xFu;
+                                }
+                                int mag = int((0x80u | m7) << (hi_wd - dl));
+                                z_w = (mag ^ sm) - sm;
+                            }
+                        }
+
+                        uint kw = lane64 >> 2u;
+                        uint kb = lane64 & 3u;
+                        s0_hi += z_w * unpack_i8_from_u32(smem_b0[ap + kw], kb);
+                        s0_lo += z_w * unpack_i8_from_u32(smem_b0[ap + 16u + kw], kb);
+                        if (has_b1) {
+                            uint b1 = pc.act_b1_or_rem_u32 + blk_idx * B1_BLK_STRIDE_U32;
+                            s1_hi += z_w * unpack_i8_from_u32(act_buf.data[b1 + B1_OFF_HI_U32 + kw], kb);
+                            s1_lo += z_w * unpack_i8_from_u32(act_buf.data[b1 + B1_OFF_LO_U32 + kw], kb);
+                        }
+                    }
+
+                    int base_e = row_anchor_exp + block_max_exp - 285 - int(ww * 11u);
+                    uint n_aw = has_b1 ? 2u : 1u;
+                    [[dont_unroll]] for (uint aw = 0u; aw < n_aw; ++aw) {
+                        int ph = subgroupAdd((aw == 0u) ? s0_hi : s1_hi);
+                        int pl = subgroupAdd((aw == 0u) ? s0_lo : s1_lo);
+                        if (sg_lane == 0u && (ph != 0 || pl != 0)) {
+                            uvec2 s64 = s64_add(s64_shl_small(s64_from_i32(ph), 8u), s64_from_i32(pl));
+                            row_acc = sticky_merge_i64(row_acc, sticky_i64_from_s64(s64, base_e - int(aw << 3u)));
+                        }
+                    }
+                }
+
+                if (has_cold && sg_lane == 0u) {
+                    uint xt_base = pc.act_xT_u32 + blk_idx * XT_BLK_STRIDE_U32;
+                    [[dont_unroll]] for (uint half_idx = 0u; half_idx < 2u; ++half_idx) {
+                        uint cw = act_buf.data[act_base + B0_OFF_HDR_U32 + 2u + half_idx];
+                        if (cw == 0u) continue;
+                        uint halfrow_id = (local_row << 1u) | half_idx;
+                        bool no_esc     = ((zero_esc_mask >> halfrow_id) & 1u) != 0u;
+                        [[dont_unroll]] while (cw != 0u) {
+                            uint b = uint(findLSB(cw));
+                            cw &= cw - 1u;
+                            uint dl = 0u;
+                            bool is_z = false;
+                            uint sb = 0u;
+                            uint m7 = 0u;
+
+                            if (is_swar_layout) {
+                                uint g_idx  = b >> 2u;
+                                uint j_byte = b & 3u;
+                                uint ew0    = buf1.data[fmt4_sh_base + halfrow_id];
+                                uint ew1    = buf1.data[fmt4_sh_base + 32u + halfrow_id];
+                                uint ew_w   = (g_idx < 4u) ? ew0 : ew1;
+                                uint bit_p  = (j_byte << 3u) | ((g_idx & 3u) << 1u);
+                                uint sh_c2  = (ew_w >> bit_p) & 3u;
+                                dl = 3u - sh_c2;
+                                if (sh_c2 == 3u) {
+                                    if (no_esc) {
+                                        is_z = true;
+                                    } else {
+                                        uint esc0 = (ew0 >> 1u) & ew0 & 0x55555555u;
+                                        uint esc1 = (ew1 >> 1u) & ew1 & 0x55555555u;
+                                        uint rank_hr = (g_idx < 4u)
+                                            ? uint(bitCount(esc0 & ((1u << bit_p) - 1u)))
+                                            : (uint(bitCount(esc0)) + uint(bitCount(esc1 & ((1u << bit_p) - 1u))));
+                                        uint rank  = rank_hr + (half_idx != 0u ? esc_lo_cnt_h1 : 0u);
+                                        uint is_t2 = (((rank < 32u) ? sub_w0 : sub_w1) >> (rank & 31u)) & 1u;
+                                        if (is_t2 == 0u) {
+                                            dl = primary_delta;
+                                        } else {
+                                            uint t2_rank = (rank < 32u)
+                                                ? uint(bitCount(sub_w0 & ((1u << rank) - 1u)))
+                                                : (sub_w0_cnt + uint(bitCount(sub_w1 & ((1u << (rank - 32u)) - 1u))));
+                                            uint c3 = is_mode_a
+                                                ? read_bits_b2(ext_base, row_ext_off + t2_rank * 3u, 3u)
+                                                : read_bits_b1(ext_base, row_ext_off + t2_rank * 3u, 3u);
+                                            dl = decode_tier2_code3(c3, secondary_delta, is_z);
+                                        }
+                                    }
+                                }
+                                if (!is_z) {
+                                    uint wb;
+                                    if (is_mode_a) {
+                                        uint p_nib  = g_idx >> 1u;
+                                        uint is_odd = g_idx & 1u;
+                                        uint sh_a   = (j_byte << 3u) + ((1u - is_odd) << 2u);
+                                        uint sh_b   = (j_byte << 3u) + (is_odd << 2u);
+                                        uint pa_w   = buf1.data[plane_a_base + 64u + (p_nib << 5u) + halfrow_id];
+                                        uint pb_w   = buf2.data[b2_word + (p_nib << 5u) + halfrow_id];
+                                        wb = (((pa_w >> sh_a) & 0xFu) << 4u) | ((pb_w >> sh_b) & 0xFu);
+                                    } else {
+                                        uint ms_w = buf1.data[plane_a_base + (g_idx << 5u) + halfrow_id];
+                                        wb = (ms_w >> (j_byte << 3u)) & 0xFFu;
+                                    }
+                                    sb = wb >> 7u;
+                                    m7 = wb & 0x7Fu;
+                                }
+                            } else {
+                                uint pa_half = plane_a_base + halfrow_id * pa_words_per_half;
+                                uint pb_half = is_mode_a ? (b2_word + b2_hdr_words + halfrow_id * pb_words_per_half)
+                                                         : (plane_a_base + 32u * pa_words_per_half + halfrow_id * pb_words_per_half);
+                                uint exp0_p = buf1.data[pa_half + 1u];
+                                uint exp1_p = buf1.data[pa_half + 2u];
+                                uint esc_cur = exp0_p & exp1_p;
+                                uint ec = (((exp1_p >> b) & 1u) << 1u) | ((exp0_p >> b) & 1u);
+                                dl = ec + 1u;
+                                if (ec == 3u) {
+                                    if (no_esc) {
+                                        is_z = true;
+                                    } else {
+                                        uint rank  = uint(bitCount(esc_cur & ((1u << b) - 1u))) + (half_idx != 0u ? esc_lo_cnt_h1 : 0u);
+                                        uint is_t2 = (((rank < 32u) ? sub_w0 : sub_w1) >> (rank & 31u)) & 1u;
+                                        if (is_t2 == 0u) {
+                                            dl = primary_delta;
+                                        } else {
+                                            uint t2_rank = (rank < 32u)
+                                                ? uint(bitCount(sub_w0 & ((1u << rank) - 1u)))
+                                                : (sub_w0_cnt + uint(bitCount(sub_w1 & ((1u << (rank - 32u)) - 1u))));
+                                            if (is_mode_a) {
+                                                uint c3 = read_bits_b2(ext_base, row_ext_off + t2_rank * 3u, 3u);
+                                                dl = decode_tier2_code3(c3, 4u, is_z);
+                                            } else if (is_20oct) {
+                                                uint c4 = read_bits_b1(ext_base, row_ext_off + t2_rank * 4u, 4u);
+                                                dl = decode_tier2_code4(c4, secondary_delta, is_z);
+                                            } else {
+                                                uint c3 = read_bits_b1(ext_base, row_ext_off + t2_rank * 3u, 3u);
+                                                dl = decode_tier2_code3(c3, secondary_delta, is_z);
+                                            }
+                                        }
+                                    }
+                                }
+                                if (!is_z) {
+                                    sb = (buf1.data[pa_half + 0u] >> b) & 1u;
+                                    m7 = (((buf1.data[pa_half + 3u] >> b) & 1u) << 6u)
+                                       | (((buf1.data[pa_half + 4u] >> b) & 1u) << 5u)
+                                       | (((buf1.data[pa_half + 5u] >> b) & 1u) << 4u);
+                                    if (plane_a_is_8bit) {
+                                        uint pb_w = is_mode_a ? buf2.data[pb_half + (b >> 4u)] : buf1.data[pb_half + (b >> 4u)];
+                                        m7 |= (((buf1.data[pa_half + 6u] >> b) & 1u) << 3u)
+                                            | (((buf1.data[pa_half + 7u] >> b) & 1u) << 2u)
+                                            | ((pb_w >> ((b & 15u) << 1u)) & 0x3u);
+                                    } else {
+                                        uint pb_w = is_mode_a ? buf2.data[pb_half + (b >> 3u)] : buf1.data[pb_half + (b >> 3u)];
+                                        m7 |= (pb_w >> ((b & 7u) << 2u)) & 0xFu;
+                                    }
+                                }
+                            }
+
+                            if (!is_z) {
+                                uint lane64 = (half_idx << 5u) + b;
+                                uint xw  = act_buf.data[xt_base + XT_OFF_RAW16_U32 + (lane64 >> 1u)];
+                                uint x16 = (xw >> ((lane64 & 1u) << 4u)) & 0xFFFFu;
+                                StickyAccI64 xa = sticky_i64_from_bf16_bits(x16);
+                                if ((xa.flags & STICKY64_FLAG_NONZERO) != 0u) {
+                                    int col_sh = ((pc.flags & PC_FLAG_HAS_COL_SHIFT) != 0u)
+                                        ? unpack_i8_from_u32(act_buf.data[xt_base + XT_OFF_COL_SHIFT_U32 + (lane64 >> 2u)], lane64 & 3u)
+                                        : 0;
+                                    StickyAccI64 pr;
+                                    pr.mag   = uvec2((0x80u | m7) * xa.mag.x, 0u);
+                                    pr.exp2  = (row_anchor_exp - int(dl) + col_sh - 134) + xa.exp2;
+                                    pr.flags = (sb ^ (xa.flags & STICKY64_FLAG_SIGN)) | STICKY64_FLAG_NONZERO;
+                                    row_acc  = sticky_merge_i64(row_acc, pr);
+                                } else if ((xa.flags & (STICKY64_FLAG_NAN | STICKY64_FLAG_POS_INF | STICKY64_FLAG_NEG_INF)) != 0u) {
+                                    if (sb != 0u && (xa.flags & STICKY64_FLAG_NAN) == 0u) {
+                                        xa.flags ^= (STICKY64_FLAG_POS_INF | STICKY64_FLAG_NEG_INF);
+                                    }
+                                    row_acc  = sticky_merge_i64(row_acc, xa);
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if (sg_lane == 0u) {
+                    if (use_reg_acc) {
+                        if (row_iter == 0u) reg_acc0 = row_acc; else reg_acc1 = row_acc;
+                    } else {
+                        smem_acc[local_row] = sticky_i64_pack_uvec4(row_acc);
+                    }
+                }
+            }
+            row_iter += 1u;
+        }
+    }
+
+    if (use_reg_acc && sg_lane == 0u) {
+        if (sg_id < 16u) smem_acc[sg_id] = sticky_i64_pack_uvec4(reg_acc0);
+        if (sg_id + num_sg < 16u) smem_acc[sg_id + num_sg] = sticky_i64_pack_uvec4(reg_acc1);
+    }
+    barrier();
+
+    bool is_fp32_out = (pc_out_dtype() == DTYPE_FP32);
+    if (tid < 16u) {
+        uint global_row = (m_tile << 4u) + tid;
+        if (global_row < pc.M) {
+            StickyAccI64 acc = sticky_i64_unpack_uvec4(smem_acc[tid]);
+            if (slice_s == 0u && pc.buf1_csr_rowptr_u32 != 0xFFFFFFFFu) {
+                bool is_moe_3d_ep = (pc.flags & PC_FLAG_IS_MOE_3D) != 0u;
+                uint act_tok_ep   = is_moe_3d_ep ? aux_buf.data[pc.aux_word_offset + (tok << 1u) + 0u] : tok;
+                uint csr_rowptr_base_idx = is_moe_3d_ep
+                    ? buf1.data[pc.moe_expert_desc_u32 + (aux_buf.data[pc.aux_word_offset + (tok << 1u) + 1u] << 1u) + 1u]
+                    : 0u;
+                uint csr_chunks = csr_chunk_count_from_k(pc.K);
+                uint ptr_base   = pc.buf1_csr_rowptr_u32 + csr_rowptr_base_idx + global_row * csr_chunks;
+                [[dont_unroll]] for (uint ch = 0u; ch < csr_chunks; ++ch) {
+                    uint cs = buf1.data[ptr_base + ch];
+                    uint ce = buf1.data[ptr_base + ch + 1u];
+                    uint col_base = ch << 16u;
+                    [[dont_unroll]] for (uint idx = cs; idx < ce; ++idx) {
+                        uint entry = buf1.data[pc.buf1_csr_entries_u32 + idx];
+                        uint col   = col_base + (entry & 0xFFFFu);
+                        uint xt_b  = pc.act_xT_u32 + (act_tok_ep * pc.num_blk64 + (col >> 6u)) * XT_BLK_STRIDE_U32 + XT_OFF_RAW16_U32;
+                        uint xw    = act_buf.data[xt_b + ((col & 63u) >> 1u)];
+                        uint x16   = (xw >> ((col & 1u) << 4u)) & 0xFFFFu;
+                        acc = merge_bf16_csr_entry(acc, entry, x16);
+                    }
+                }
+            }
+
+            if (is_split_k) {
+                uint out_idx = ((tok * pc.M + global_row) * pc.split_k_slices + slice_s) << 2u;
+                uvec4 p = sticky_i64_pack_uvec4(acc);
+                out_buf.data[out_idx + 0u] = p.x;
+                out_buf.data[out_idx + 1u] = p.y;
+                out_buf.data[out_idx + 2u] = p.z;
+                out_buf.data[out_idx + 3u] = p.w;
+            } else {
+                if ((pc.flags & PC_FLAG_HAS_BIAS) != 0u) {
+                    StickyAccI64 b_acc;
+                    if (is_fp32_out) {
+                        b_acc = sticky_i64_from_fp32_bits(bias_buf.data[pc.bias_word_offset + global_row]);
+                    } else {
+                        uint bw = bias_buf.data[pc.bias_word_offset + (global_row >> 1u)];
+                        b_acc = sticky_i64_from_bf16_bits((bw >> ((global_row & 1u) << 4u)) & 0xFFFFu);
+                    }
+                    acc = sticky_merge_i64(acc, b_acc);
+                }
+                if (is_fp32_out) {
+                    out_buf.data[(pc.token_offset + tok) * pc.out_row_stride_u32 + global_row] = sticky_i64_to_fp32_rne(acc);
+                } else {
+                    smem_out16[tid] = sticky_i64_to_bf16_rne(acc);
+                }
+            }
+        }
+    }
+
+    if (!is_split_k && !is_fp32_out) {
+        barrier();
+        if (tid < 8u) {
+            uint r0 = (m_tile << 4u) + (tid << 1u);
+            if (r0 < pc.M) {
+                uint lo16 = smem_out16[tid << 1u];
+                uint hi16 = (r0 + 1u < pc.M) ? smem_out16[(tid << 1u) | 1u] : 0u;
+                out_buf.data[(pc.token_offset + tok) * pc.out_row_stride_u32 + (m_tile << 3u) + tid] = lo16 | (hi16 << 16u);
+            }
+        }
+    }
+}

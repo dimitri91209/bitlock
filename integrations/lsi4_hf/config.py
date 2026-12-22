@@ -43,10 +43,6 @@ from .options import (
     validate_accuracy_mode,
 )
 
-# Backward-compatible private alias retained for any caller importing `_resolve_auto_or_env` from `config.py`.
-_resolve_auto_or_env = resolve_auto_or_env
-
-
 @register_quantization_config("lsi4")
 class Lsi4Config(QuantizationConfigMixin):
     """

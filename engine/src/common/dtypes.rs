@@ -226,7 +226,6 @@ pub const DTYPE_CODE_BOOL: u8 = LSI4_DTYPE_BOOL;
 /// Compatibility constant alias for `LSI4_DTYPE_OTHER` (`20`).
 /// Used by: Container streaming headers and integration tests.
 /// Calls: None (constant).
-pub const DTYPE_CODE_OTHER: u8 = LSI4_DTYPE_OTHER;
 
 /// Supported native floating-point formats parameterized by exponent and mantissa bit widths.
 ///
@@ -685,22 +684,6 @@ impl DtypeCode {
         }
     }
 
-    /// Return the nominal bit width per logical weight element (`4.0`, `8.0`, `16.0`, `32.0`, or `64.0`).
-    ///
-    /// Used by: Compression ratio and bits-per-weight telemetry calculations.
-    /// Calls: None.
-    #[inline]
-    pub const fn bits_per_weight(self) -> f64 {
-        match self {
-            Self::I4 | Self::U4 | Self::Nvfp4 | Self::Nf4 => 4.0,
-            Self::F8E5M2 | Self::F8E4M3 | Self::I8 | Self::U8 | Self::Bool => 8.0,
-            Self::BF16 | Self::F16 | Self::I16 | Self::U16 => 16.0,
-            Self::F32 | Self::I32 | Self::U32 => 32.0,
-            Self::F64 | Self::I64 | Self::U64 => 64.0,
-            Self::Other => 8.0,
-        }
-    }
-
     /// Convert floating-point `DtypeCode` variants (`1..=6`) to `FloatFormat`, or `None` for integer/4-bit types.
     ///
     /// Used by: `to_cascade_input_format` and floating-point bit-field codecs.
@@ -758,33 +741,6 @@ impl DtypeCode {
             }
             _ => None,
         }
-    }
-}
-
-/// Return the uppercase `.safetensors` / diagnostic name for a numeric C-ABI `dtype_code` (`1..=20`).
-#[inline]
-pub const fn dtype_code_name(code: u8) -> &'static str {
-    match code {
-        DTYPE_CODE_F8_E5M2 => "F8_E5M2",
-        DTYPE_CODE_F8_E4M3 => "F8_E4M3",
-        DTYPE_CODE_BF16 => "BF16",
-        DTYPE_CODE_F16 => "F16",
-        DTYPE_CODE_F32 => "F32",
-        DTYPE_CODE_F64 => "F64",
-        DTYPE_CODE_I8 => "I8",
-        DTYPE_CODE_U8 => "U8",
-        DTYPE_CODE_I4_PACKED => "I4",
-        DTYPE_CODE_NVFP4 => "NVFP4",
-        DTYPE_CODE_U4_PACKED => "U4",
-        DTYPE_CODE_NF4 => "NF4",
-        DTYPE_CODE_I32 => "I32",
-        DTYPE_CODE_I64 => "I64",
-        DTYPE_CODE_U16 => "U16",
-        DTYPE_CODE_I16 => "I16",
-        DTYPE_CODE_U32 => "U32",
-        DTYPE_CODE_U64 => "U64",
-        DTYPE_CODE_BOOL => "BOOL",
-        _ => "OTHER",
     }
 }
 

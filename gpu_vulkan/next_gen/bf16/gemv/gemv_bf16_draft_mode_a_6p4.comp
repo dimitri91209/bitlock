@@ -1,0 +1,265 @@
+// SPDX-License-Identifier: Apache-2.0
+// Format-1 Mode-A 6.50 bpw Draft GEMV (N = 1 & Split-K, Wave32, 0 OpTypeFloat):
+//   - Scalar s_buffer_load_b128 for per-row anchor exponents (anchor_word0..3)
+//   - Contiguous BURST 2 coalesced loads (`exp_word0..1 + plane_a0..3 + submask_word`) with
+//     1-SGPR `next_tile_offset` prefetch (`PreVGPR <= 28`, max GDDR6 wave occupancy)
+//   - Exact `+0.5 ULP` midpoint Draft math (`<= 124`), single-width `sticky_i64_uvec2.glsl` epilogue
+//
+// Used by: `engine/src/next_gen_runtime/dispatch_matrix.rs` (Mode-A speculative Draft `N = 1`).
+// Calls: `common_abi.glsl`, `sticky_i64_uvec2.glsl`, `chained_popcount.glsl`,
+//        `centered_radix128.glsl`, `row_csr_patch.glsl`, `draft_bfp30_merge.glsl`.
+#version 460
+#extension GL_KHR_shader_subgroup_basic      : require
+#extension GL_KHR_shader_subgroup_ballot     : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle    : require
+#extension GL_EXT_integer_dot_product        : require
+#extension GL_EXT_control_flow_attributes    : require
+
+#include "common_abi.glsl"
+#include "sticky_i64_uvec2.glsl"
+#include "chained_popcount.glsl"
+#include "centered_radix128.glsl"
+#include "row_csr_patch.glsl"
+#include "draft_bfp30_merge.glsl"
+
+NEXTGEN_DECLARE_LOCAL_SIZE_1D();
+
+layout(std430, binding = 0) readonly  buffer WeightBuf1   { uint data[]; } buf1;
+layout(std430, binding = 1) readonly  buffer UnusedBuf2   { uint data[]; } buf2;
+layout(std430, binding = 2) readonly  buffer SlicedActBuf { uint data[]; } act_buf;
+layout(std430, binding = 3) readonly  buffer BiasScaleBuf { uint data[]; } bias_buf;
+layout(std430, binding = 4) writeonly buffer OutOrSplitK  { uint data[]; } out_buf;
+layout(std430, binding = 5) readonly  buffer AuxIdxBuf    { uint data[]; } aux_buf;
+
+shared int  smem_mantissa[8u * 16u];
+shared int  smem_exp2[8u * 16u];
+shared uint smem_out_bf16[16];
+
+void main() {
+    uint row_tile_idx = gl_WorkGroupID.x;
+    uint slice_idx    = gl_WorkGroupID.y;
+    uint token_idx    = gl_WorkGroupID.z;
+    if (row_tile_idx >= pc.num_m_tiles || token_idx >= pc.N) return;
+
+    uint local_thread_idx = gl_LocalInvocationID.x;
+    uint subgroup_idx     = gl_SubgroupID;
+    uint lane             = gl_SubgroupInvocationID;
+    uint num_subgroups    = gl_NumSubgroups;
+
+    bool is_split_k  = (pc.flags & PC_FLAG_IS_SPLIT_K_PASS1) != 0u;
+    bool is_fp32_out = (pc_out_dtype() == DTYPE_FP32);
+    uint blk_start   = is_split_k ? (slice_idx * pc.split_k_tiles_per_slice) : 0u;
+    uint blk_end     = is_split_k ? min(blk_start + pc.split_k_tiles_per_slice, pc.num_blk64) : pc.num_blk64;
+
+    uint local_row       = lane >> 1u;
+    uint half_col_idx    = lane & 1u;
+    uint act_half_offset = half_col_idx << 3u;
+    uint row_limit       = min(16u, pc.M - (row_tile_idx << 4u));
+    bool lane_valid      = (local_row < row_limit);
+    uint buf1_last_word  = buf1.data.length() - 1u;
+
+    int acc_mantissa = 0;
+    int acc_exp2     = -1000000;
+
+    uint tile_offset_row_base = row_tile_idx * pc.num_blk64;
+    uint first_blk            = blk_start + subgroup_idx;
+    uint last_blk_idx         = (blk_end > 0u) ? (blk_end - 1u) : 0u;
+    uint next_tile_offset     = (first_blk < blk_end)
+        ? subgroupBroadcastFirst(buf1.data[pc.buf1_tile_off_u32 + tile_offset_row_base + first_blk])
+        : 0u;
+
+    [[dont_unroll]] for (uint blk = first_blk; blk < blk_end; blk += num_subgroups) {
+        uint tile_base      = pc.buf1_tiles_data_u32 + next_tile_offset;
+        uint act_blk_idx    = subgroupBroadcastFirst(token_idx * pc.num_blk64 + blk);
+        uint act_b0_base    = subgroupBroadcastFirst(act_blk_idx * B0_BLK_STRIDE_U32);
+        uint act_word_flags = subgroupBroadcastFirst(act_buf.data[act_b0_base + B0_OFF_HDR_U32 + 1u]);
+        int  act_block_exp2 = int(subgroupBroadcastFirst(act_buf.data[act_b0_base + B0_OFF_HDR_U32 + 0u]));
+        uint next_blk       = blk + num_subgroups;
+        if ((act_word_flags & ACT_FLAG_IS_ALL_ZERO) != 0u) {
+            next_tile_offset = subgroupBroadcastFirst(
+                buf1.data[pc.buf1_tile_off_u32 + tile_offset_row_base + min(next_blk, last_blk_idx)]
+            );
+            continue;
+        }
+
+        uint exp_words_base   = tile_base + 7u;
+        uint plane_a_base     = tile_base + 71u;
+        uint submask_base     = tile_base + 199u;
+        uint act_b0_word      = act_buf.data[act_b0_base + B0_OFF_HI_U32 + lane];
+        uint anchor_word0     = subgroupBroadcastFirst(buf1.data[tile_base + 0u]);
+        uint anchor_word1     = subgroupBroadcastFirst(buf1.data[tile_base + 1u]);
+        uint anchor_word2     = subgroupBroadcastFirst(buf1.data[tile_base + 2u]);
+        uint anchor_word3     = subgroupBroadcastFirst(buf1.data[tile_base + 3u]);
+        uint zero_escape_mask = subgroupBroadcastFirst(buf1.data[tile_base + 4u]);
+        uint exp_word0        = buf1.data[exp_words_base + lane];
+        uint exp_word1        = buf1.data[exp_words_base + 32u + lane];
+        uint plane_a0         = buf1.data[plane_a_base + lane];
+        uint plane_a1         = buf1.data[plane_a_base + 32u + lane];
+        uint plane_a2         = buf1.data[plane_a_base + 64u + lane];
+        uint plane_a3         = buf1.data[plane_a_base + 96u + lane];
+        uint submask_word     = buf1.data[min(submask_base + lane, buf1_last_word)];
+        uint no_escape_flag   = (zero_escape_mask >> lane) & 1u;
+        uint anchor_word      = (local_row < 8u)
+            ? ((local_row < 4u) ? anchor_word0 : anchor_word1)
+            : ((local_row < 12u) ? anchor_word2 : anchor_word3);
+        int  row_anchor_exp2  = int((anchor_word >> ((local_row & 3u) << 3u)) & 0xFFu) - 8;
+        int  tile_base_exp2   = row_anchor_exp2 + act_block_exp2 - 274;
+        next_tile_offset      = subgroupBroadcastFirst(
+            buf1.data[pc.buf1_tile_off_u32 + tile_offset_row_base + min(next_blk, last_blk_idx)]
+        );
+
+        uint nibble_pair_lo    = ew_to_nibpair(exp_word0);
+        uint nibble_pair_hi    = ew_to_nibpair(exp_word1);
+        uint escape_nibbles_lo = nibble_pair_lo & (nibble_pair_lo >> 4u) & 0x0F0F0F0Fu;
+        uint escape_nibbles_hi = nibble_pair_hi & (nibble_pair_hi >> 4u) & 0x0F0F0F0Fu;
+        uint tier1_count       = (no_escape_flag == 0u) ? uint(bitCount(escape_nibbles_lo | (escape_nibbles_hi << 4u))) : 0u;
+
+        uint submask_bit_offset  = subgroupExclusiveAdd(tier1_count);
+        uint submask_word_idx    = submask_bit_offset >> 5u;
+        uint submask_word0       = subgroupShuffle(submask_word, min(submask_word_idx, 31u));
+        uint submask_word1       = subgroupShuffle(submask_word, min(submask_word_idx + 1u, 31u));
+        uint submask_bit_in_word = submask_bit_offset & 31u;
+        uint submask_hi_bits     = (submask_bit_in_word != 0u && submask_word_idx < 31u)
+            ? (submask_word1 << (32u - submask_bit_in_word))
+            : 0u;
+        uint submask_len_mask    = (tier1_count >= 32u) ? 0xFFFFFFFFu : ((1u << tier1_count) - 1u);
+        uint lane_submask        = ((submask_word0 >> submask_bit_in_word) | submask_hi_bits) & submask_len_mask;
+
+        uint escape_packed = compact_nib4(escape_nibbles_lo) | (compact_nib4(escape_nibbles_hi) << 16u);
+        uint tier2_packed  = pdep32_branchless((lane_valid && no_escape_flag == 0u) ? lane_submask : 0u, escape_packed)
+                           | ((no_escape_flag != 0u) ? escape_packed : 0u);
+        uint tier2_nibbles = pack_nib4_pair(tier2_packed & 0xFFFFu, tier2_packed >> 16u);
+
+        int dot_sum_hi = 0;
+        int dot_sum_lo = 0;
+
+        [[unroll]] for (uint half_idx = 0u; half_idx < 2u; ++half_idx) {
+            uint exp_half      = (half_idx == 0u) ? nibble_pair_lo : nibble_pair_hi;
+            uint keep_half     = (half_idx == 0u)
+                ? ((~tier2_nibbles) & 0x0F0F0F0Fu)
+                : ((~(tier2_nibbles >> 4u)) & 0x0F0F0F0Fu);
+            uint half_plane_a0 = (half_idx == 0u) ? plane_a0 : plane_a2;
+            uint half_plane_a1 = (half_idx == 0u) ? plane_a1 : plane_a3;
+            uint act_base      = act_half_offset + (half_idx << 2u);
+
+            [[unroll]] for (uint group_idx = 0u; group_idx < 4u; ++group_idx) {
+                uint plane_word    = (group_idx < 2u) ? half_plane_a0 : half_plane_a1;
+                uint nibble4       = ((group_idx & 1u) == 0u) ? ((plane_word >> 4u) & 0x0F0F0F0Fu) : (plane_word & 0x0F0F0F0Fu);
+                uint keep_bit_01   = (keep_half >> group_idx) & 0x01010101u;
+                uint keep_mask_ff  = expand_bytes01_to_ff(keep_bit_01);
+                uint exp_shifted   = exp_half >> group_idx;
+                uint shift2_bit_01 = (exp_shifted >> 4u) & keep_bit_01;
+                uint shift1_bit_01 = exp_shifted & keep_bit_01;
+                uint sign_bit_01   = (nibble4 >> 3u) & keep_bit_01;
+                uint mantissa_u4   = ((nibble4 & 0x07070707u) | 0x08080808u) & keep_mask_ff;
+                uint mask_shift2   = expand_bytes01_to_ff(shift2_bit_01);
+                uint scaled2       = (((mantissa_u4 << 2u) | (shift2_bit_01 << 1u)) & mask_shift2) | (mantissa_u4 & (~mask_shift2));
+                uint mask_shift1   = expand_bytes01_to_ff(shift1_bit_01);
+                uint scaled_mag    = (((scaled2 << 1u) | (shift1_bit_01 & (~shift2_bit_01))) & mask_shift1) | (scaled2 & (~mask_shift1));
+                uint sign_mask_ff  = expand_bytes01_to_ff(sign_bit_01);
+                int  weight_i8x4   = int((scaled_mag ^ sign_mask_ff) + sign_bit_01);
+
+                uint act_lane = act_base + group_idx;
+                dot_sum_hi += dotPacked4x8EXT(weight_i8x4, int(subgroupShuffle(act_b0_word, act_lane)));
+                dot_sum_lo += dotPacked4x8EXT(weight_i8x4, int(subgroupShuffle(act_b0_word, act_lane + 16u)));
+            }
+        }
+
+        int row_dot_hi   = dot_sum_hi + subgroupShuffleXor(dot_sum_hi, 1u);
+        int row_dot_lo   = dot_sum_lo + subgroupShuffleXor(dot_sum_lo, 1u);
+        int tile_sum_i32 = (row_dot_hi << 8) + row_dot_lo;
+        draft_bfp30_merge(acc_mantissa, acc_exp2, tile_sum_i32, tile_base_exp2);
+    }
+
+    if ((lane & 1u) == 0u) {
+        uint reduce_slot = (subgroup_idx << 4u) + local_row;
+        smem_mantissa[reduce_slot] = lane_valid ? acc_mantissa : 0;
+        smem_exp2[reduce_slot]     = acc_exp2;
+    }
+    barrier();
+    [[dont_unroll]] for (uint stride = 4u; stride >= 2u; stride >>= 1u) {
+        if (num_subgroups > stride) {
+            if (local_thread_idx < (stride << 4u)) {
+                uint row_in_tile   = local_thread_idx & 15u;
+                uint subgroup_slot = local_thread_idx >> 4u;
+                if (subgroup_slot + stride < num_subgroups) {
+                    uint dst_slot     = (subgroup_slot << 4u) + row_in_tile;
+                    uint src_slot     = ((subgroup_slot + stride) << 4u) + row_in_tile;
+                    int  dst_mantissa = smem_mantissa[dst_slot];
+                    int  dst_exp2     = smem_exp2[dst_slot];
+                    draft_bfp30_merge(dst_mantissa, dst_exp2, smem_mantissa[src_slot], smem_exp2[src_slot]);
+                    smem_mantissa[dst_slot] = dst_mantissa;
+                    smem_exp2[dst_slot]     = dst_exp2;
+                }
+            }
+            barrier();
+        }
+    }
+
+    if (local_thread_idx < 16u) {
+        uint global_row = (row_tile_idx << 4u) + local_thread_idx;
+        if (global_row < pc.M) {
+            int row_mantissa = smem_mantissa[local_thread_idx];
+            int row_exp2     = smem_exp2[local_thread_idx];
+            if (num_subgroups > 1u) {
+                draft_bfp30_merge(row_mantissa, row_exp2, smem_mantissa[16u + local_thread_idx], smem_exp2[16u + local_thread_idx]);
+            }
+            StickyAccI64 row_acc = (row_mantissa != 0)
+                ? sticky_i64_from_s64(s64_from_i32(row_mantissa), row_exp2)
+                : sticky_i64_zero();
+            if (slice_idx == 0u && pc.buf1_csr_rowptr_u32 != 0xFFFFFFFFu) {
+                uint csr_chunks = csr_chunk_count_from_k(pc.K);
+                uint ptr_base   = pc.buf1_csr_rowptr_u32 + global_row * csr_chunks;
+                [[dont_unroll]] for (uint chunk = 0u; chunk < csr_chunks; ++chunk) {
+                    uint csr_start = buf1.data[ptr_base + chunk];
+                    uint csr_end   = buf1.data[ptr_base + chunk + 1u];
+                    uint col_base  = chunk << 16u;
+                    [[dont_unroll]] for (uint idx = csr_start; idx < csr_end; ++idx) {
+                        uint entry            = buf1.data[pc.buf1_csr_entries_u32 + idx];
+                        uint col              = col_base + (entry & 0xFFFFu);
+                        uint act_raw_blk_base = pc.act_xT_u32 + (token_idx * pc.num_blk64 + (col >> 6u)) * XT_BLK_STRIDE_U32 + XT_OFF_RAW16_U32;
+                        uint act_raw_word     = act_buf.data[act_raw_blk_base + ((col & 63u) >> 1u)];
+                        uint act_raw_bf16     = (act_raw_word >> ((col & 1u) << 4u)) & 0xFFFFu;
+                        row_acc               = merge_bf16_csr_entry(row_acc, entry, act_raw_bf16);
+                    }
+                }
+            }
+            if (is_split_k) {
+                uint  out_idx      = ((token_idx * pc.M + global_row) * pc.split_k_slices + slice_idx) << 2u;
+                uvec4 packed_uvec4 = sticky_i64_pack_uvec4(row_acc);
+                out_buf.data[out_idx + 0u] = packed_uvec4.x;
+                out_buf.data[out_idx + 1u] = packed_uvec4.y;
+                out_buf.data[out_idx + 2u] = packed_uvec4.z;
+                out_buf.data[out_idx + 3u] = packed_uvec4.w;
+            } else {
+                if ((pc.flags & PC_FLAG_HAS_BIAS) != 0u) {
+                    StickyAccI64 bias_acc;
+                    if (is_fp32_out) {
+                        bias_acc = sticky_i64_from_fp32_bits(bias_buf.data[pc.bias_word_offset + global_row]);
+                    } else {
+                        uint bias_word = bias_buf.data[pc.bias_word_offset + (global_row >> 1u)];
+                        bias_acc = sticky_i64_from_bf16_bits((bias_word >> ((global_row & 1u) << 4u)) & 0xFFFFu);
+                    }
+                    row_acc = sticky_merge_i64(row_acc, bias_acc);
+                }
+                if (is_fp32_out) {
+                    out_buf.data[(pc.token_offset + token_idx) * pc.out_row_stride_u32 + global_row] = sticky_i64_to_fp32_rne(row_acc);
+                } else {
+                    smem_out_bf16[local_thread_idx] = sticky_i64_to_bf16_rne(row_acc);
+                }
+            }
+        }
+    }
+    if (!is_split_k && !is_fp32_out) {
+        barrier();
+        if (local_thread_idx < 8u) {
+            uint row_even = (row_tile_idx << 4u) + (local_thread_idx << 1u);
+            if (row_even < pc.M) {
+                uint lo_bf16 = smem_out_bf16[local_thread_idx << 1u];
+                uint hi_bf16 = (row_even + 1u < pc.M) ? smem_out_bf16[(local_thread_idx << 1u) | 1u] : 0u;
+                out_buf.data[(pc.token_offset + token_idx) * pc.out_row_stride_u32 + (row_tile_idx << 3u) + local_thread_idx] = lo_bf16 | (hi_bf16 << 16u);
+            }
+        }
+    }
+}

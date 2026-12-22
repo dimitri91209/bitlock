@@ -11,10 +11,13 @@
 
 pub mod common;
 pub mod codec;
+pub mod next_gen_codec;
 pub mod packaging;
 pub mod backends;
 pub mod runtime;
+pub mod next_gen_runtime;
 pub mod verification;
+pub mod serve;
 pub mod cli;
 
 // Backward-compatible legacy module shims (ordered chronologically matching the domain pipeline).
@@ -24,7 +27,6 @@ pub mod gpu_hip;
 pub mod gpu_vulkan;
 pub mod cpu_matmul;
 pub mod runtime_exec;
-pub mod config_yaml;
 
 pub use crate::verification::{
     run_gpu_verify_suite, BackendVerifyResult, ExactFunnelVerifyReport, GpuVerifySuiteReport,

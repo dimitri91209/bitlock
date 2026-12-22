@@ -43,13 +43,6 @@
 // 0. Unified Lsi4U64 (Native uint64_t on Profile_Full / uvec2 on Core13) & uvec2 Helpers
 // ============================================================================
 
-uint bf16_two_plane_uvec2_msb(uvec2 p) {
-    if (p.y != 0u) {
-        return 32u + uint(findMSB(p.y));
-    }
-    return (p.x != 0u) ? uint(findMSB(p.x)) : 0u;
-}
-
 uint bf16_two_plane_u64_msb(Lsi4U64 p) {
     uint hi = lsi4_u64_hi32(p);
     if (hi != 0u) {
@@ -59,21 +52,6 @@ uint bf16_two_plane_u64_msb(Lsi4U64 p) {
     return (lo != 0u) ? uint(findMSB(lo)) : 0u;
 }
 
-uvec2 bf16_two_plane_uvec2_sticky_shr(uvec2 a, uint s) {
-    if (s == 0u || uvec2_is_zero(a)) {
-        return a;
-    }
-    if (s >= 64u) {
-        return uvec2(1u, 0u);
-    }
-    uvec2 q = uvec2_shr(a, s);
-    bool has_rem = (uvec2_ctz(a) < s);
-    if (has_rem) {
-        q.x |= 1u;
-    }
-    return q;
-}
-
 StickyAccI64 bf16_two_plane_canonicalize_u64(bool neg, Lsi4U64 mag, int exp2) {
     if (lsi4_u64_is_zero(mag)) {
         return sticky_acc_i64_zero();
@@ -81,10 +59,6 @@ StickyAccI64 bf16_two_plane_canonicalize_u64(bool neg, Lsi4U64 mag, int exp2) {
     uint tz = lsi4_ctz64(mag);
     Lsi4U64 c_mag = lsi4_u64_shr(mag, tz);
     return StickyAccI64(lsi4_i64_from_sign_mag(neg, c_mag), exp2 + int(tz));
-}
-
-StickyAccI64 bf16_two_plane_canonicalize_uvec2_core13(bool neg, uvec2 mag, int exp2) {
-    return bf16_two_plane_canonicalize_u64(neg, lsi4_u64_from_uvec2(mag), exp2);
 }
 
 // ============================================================================
@@ -197,11 +171,6 @@ uint bf16_two_plane_unpack_plane_a_x4_to_sint8_draft(uint plane_a_u8x4) {
     return q0 | (q1 << 8u) | (q2 << 16u) | (q3 << 24u);
 }
 
-void bf16_two_plane_unpack_chunked_csr(uint chunk_idx, uint word32, out uint col32, out uint raw16) {
-    col32 = (chunk_idx << 16u) | (word32 >> 16u);
-    raw16 = word32 & 0xFFFFu;
-}
-
 // ============================================================================
 // 2. Pure-Integer BF16 Dyadic, Non-Finite, Activation Slicing & Ordering
 // ============================================================================
@@ -307,6 +276,17 @@ int bf16_two_plane_bf16_signed_order_key(uint raw16) {
 
 uint bf16_two_plane_bf16_to_ordered_u32(uint raw16) {
     return 0x80000000u + uint(bf16_two_plane_bf16_signed_order_key(raw16));
+}
+
+// Exact total-order bijection on finite/+-Inf FP32 bits (maps +-0.0 -> 0x80000000,
+// -Inf -> 0x00800000, +Inf -> 0xFF800000). Certified in
+// ExactFunnelAndDirectLayout.lean::f32ToOrderedU32_ule_iff.
+uint bf16_two_plane_f32_to_ordered_u32(uint raw32) {
+    uint mag31 = raw32 & 0x7FFFFFFFu;
+    if (mag31 == 0u) {
+        return 0x80000000u;
+    }
+    return ((raw32 & 0x80000000u) != 0u) ? (0x80000000u - mag31) : (0x80000000u + mag31);
 }
 
 // ============================================================================
@@ -442,32 +422,6 @@ void bf16_two_plane_norm_merge_u64(
     norm_u = sticky_shr_u64(abs_u, shr_ovf);
     e_out = (fits ? lo.exp2 : (hi.exp2 - int(head) - 1)) + int(shr_ovf);
     s_shift = (d - sh_hi) + shr_ovf;
-}
-
-void bf16_two_plane_norm_merge_core13(
-    StickyAccI64 a,
-    StickyAccI64 b,
-    out bool res_neg,
-    out uint s_shift,
-    out uvec2 norm_u,
-    out int e_out
-) {
-    Lsi4U64 nu;
-    bf16_two_plane_norm_merge_u64(a, b, res_neg, s_shift, nu, e_out);
-    norm_u = lsi4_u64_to_uvec2(nu);
-}
-
-void bf16_two_plane_step_dirty_core13(StickyAccI64 a, StickyAccI64 b, out bool step_dirty, out int e_out) {
-    if (lsi4_i64_is_zero(a.acc) || lsi4_i64_is_zero(b.acc)) {
-        step_dirty = false;
-        e_out = 0;
-        return;
-    }
-    bool res_neg;
-    uint s_shift;
-    Lsi4U64 norm_u;
-    bf16_two_plane_norm_merge_u64(a, b, res_neg, s_shift, norm_u, e_out);
-    step_dirty = (s_shift > 0u) && ((lsi4_u64_lo32(norm_u) & 1u) != 0u);
 }
 
 Bf16TwoPlaneDirtyRecord bf16_two_plane_dirty_merge(Bf16TwoPlaneDirtyRecord a, Bf16TwoPlaneDirtyRecord b) {
@@ -616,10 +570,6 @@ uint bf16_two_plane_rne_shift_u64(Lsi4U64 v, uint s) {
     return q_lo + inc;
 }
 
-uint bf16_two_plane_rne_shift_uvec2_core13(uvec2 v, uint s) {
-    return bf16_two_plane_rne_shift_u64(lsi4_u64_from_uvec2(v), s);
-}
-
 uint bf16_two_plane_sticky_i64_to_bf16_rne_core13(StickyAccI64 st) {
     if (lsi4_i64_is_zero(st.acc)) {
         return 0u;
@@ -656,6 +606,48 @@ uint bf16_two_plane_sticky_i64_to_bf16_with_nonfin(StickyAccI64 st, uint nonfin)
         return 0xFF80u;
     }
     return 0x7FC0u;
+}
+
+// Pure 32-bit/uvec2 single-step StickyAccI64 -> IEEE-754 binary32 (FP32) RNE.
+// Zero intermediate BF16/FP32 double-rounding (DirectMatrixCoreAndSuperacc.lean::
+// sticky_i64_dtype_matched_rne_exact, 38 guard bits; VulkanPortableRuntime.lean::
+// uvec2StickyShrU64_exact).
+uint bf16_two_plane_sticky_i64_to_f32_rne_core13(StickyAccI64 st) {
+    if (lsi4_i64_is_zero(st.acc)) {
+        return 0u;
+    }
+    uint sign32 = lsi4_i64_is_neg(st.acc) ? 0x80000000u : 0u;
+    Lsi4U64 mag_v = lsi4_u64_abs_i64(st.acc);
+    uint msb = bf16_two_plane_u64_msb(mag_v);
+    int e_biased = st.exp2 + int(msb) + 127;
+    if (e_biased >= 255) {
+        return sign32 | 0x7F800000u;
+    }
+    if (e_biased >= 1) {
+        uint q = (msb <= 23u)
+            ? lsi4_u64_lo32(lsi4_u64_shl(mag_v, 23u - msb))
+            : bf16_two_plane_rne_shift_u64(mag_v, msb - 23u);
+        uint comb = (uint(e_biased - 1) << 23u) + q;
+        return sign32 | ((comb >= 0x7F800000u) ? 0x7F800000u : comb);
+    }
+    int shr = -149 - st.exp2;
+    uint q = (shr <= 0)
+        ? lsi4_u64_lo32(lsi4_u64_shl(mag_v, uint(-shr)))
+        : bf16_two_plane_rne_shift_u64(mag_v, uint(shr));
+    return sign32 | q;
+}
+
+uint bf16_two_plane_sticky_i64_to_f32_with_nonfin(StickyAccI64 st, uint nonfin) {
+    if (nonfin == 0u) {
+        return bf16_two_plane_sticky_i64_to_f32_rne_core13(st);
+    }
+    if (nonfin == 1u) {
+        return 0x7F800000u;
+    }
+    if (nonfin == 2u) {
+        return 0xFF800000u;
+    }
+    return 0x7FC00000u;
 }
 
 uint bf16_two_plane_uvec2_shift_stripe32(uvec2 uv, uint sh, uint s) {
@@ -863,10 +855,6 @@ uint bf16_two_plane_ceil_compact_to_29_u64(Lsi4U64 uv, out uint sh_out) {
     return has_rem ? (q + 1u) : q;
 }
 
-uint bf16_two_plane_ceil_compact_to_29_uvec2(uvec2 uv, out uint sh_out) {
-    return bf16_two_plane_ceil_compact_to_29_u64(lsi4_u64_from_uvec2(uv), sh_out);
-}
-
 StickyAccI64 bf16_two_plane_mul_ceil_sticky_i64(StickyAccI64 a, StickyAccI64 b) {
     if (lsi4_i64_is_zero(a.acc) || lsi4_i64_is_zero(b.acc)) {
         return sticky_acc_i64_zero();
@@ -900,10 +888,6 @@ Lsi4U64 bf16_two_plane_isqrt_ceil_u64(Lsi4U64 rad) {
         bit = lsi4_u64_shr(bit, 2u);
     }
     return lsi4_u64_is_zero(rem) ? root : lsi4_u64_add(root, lsi4_u64_one());
-}
-
-uvec2 bf16_two_plane_isqrt_ceil_uvec2(uvec2 rad) {
-    return lsi4_u64_to_uvec2(bf16_two_plane_isqrt_ceil_u64(lsi4_u64_from_uvec2(rad)));
 }
 
 StickyAccI64 bf16_two_plane_isqrt_ceil_sticky_i64(StickyAccI64 st) {

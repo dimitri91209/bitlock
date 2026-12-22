@@ -31,7 +31,7 @@ use crate::backends::vulkan::command_graph::{
     enqueue_hip_captured_host_node, query_foreign_hip_device_ptr, query_hip_stream_capture_status,
     sync_foreign_hip_stream, try_enqueue_hip_eager_host_bridge, HipExtSemSubmitOutcome,
     VulkanCapturedHostNode, VulkanCommandGraph, VulkanCommandGraphRing, VulkanCommandGraphSlot,
-    VulkanExternalSemaphore, VulkanHipSemaphoreRing, VulkanTimelineSemaphore,
+    VulkanHipSemaphoreRing, VulkanTimelineSemaphore,
     VulkanTimestampQueryPool, HIP_STREAM_CAPTURE_STATUS_ACTIVE,
 };
 use crate::backends::vulkan::device_caps::{
@@ -42,12 +42,12 @@ use crate::backends::vulkan::loader::*;
 use crate::backends::vulkan::pipeline_cache::{
     VulkanComputePipeline, VulkanPipelineCache, VulkanPipelineKey, VulkanSpecConstants,
 };
+#[cfg(test)]
 use crate::codec::gpu_execution_metadata::encode_runtime_int_post_scale_sig32;
 use crate::codec::{GpuDequantBuffersBf16, GpuDequantBuffersF32, GpuGemmBuffers};
-use crate::common::dtypes::{
-    LSI4_DTYPE_BF16, LSI4_DTYPE_F16, LSI4_DTYPE_F32, LSI4_DTYPE_F64, LSI4_DTYPE_I4_PACKED,
-    LSI4_DTYPE_I8, LSI4_DTYPE_NVFP4, LSI4_DTYPE_U4_PACKED,
-};
+use crate::common::dtypes::{LSI4_DTYPE_BF16, LSI4_DTYPE_F16, LSI4_DTYPE_F32, LSI4_DTYPE_F64};
+#[cfg(test)]
+use crate::common::dtypes::{LSI4_DTYPE_I8, LSI4_DTYPE_NVFP4};
 use crate::common::gpu_abi_layout::{
     compute_recip_u32, BF16_TWO_PLANE_ACT_SLICE_BLK64_BYTES, BF16_TWO_PLANE_DIRTY_RECORD_BYTES, Lsi4Conv3dParams,
     Lsi4ConvTransposeParams,
@@ -63,62 +63,11 @@ use std::time::Instant;
 /// Canonical type alias mapping `VulkanLaunchTiming` to `GpuLaunchTiming`.
 pub type VulkanLaunchTiming = GpuLaunchTiming;
 
-/// Select Policy (A) integer activation slice tier (`0 = W8A8 1-limb INT8`, `1 = BFP16 2-limb`,
-/// `2 = BFP24 3-limb`) and accumulator width (`false = StickyAccI64`, `true = StickySuperAccI128`
-/// strictly for `FP32`).
-///
-/// Used by: Runtime tier dispatchers and re-exported by `crate::backends::vulkan`.
-/// Calls: None.
-#[inline]
-pub fn select_vulkan_policy_a_tiers(
-    native_dtype: u8,
-    act_dtype: u8,
-    out_dtype: u8,
-    strict_bitwise: bool,
-    has_nonzero_qzeros: bool,
-    is_rotated: bool,
-    input_scale_unit: bool,
-) -> (u32, bool) {
-    let use_fp32_u128 = native_dtype == LSI4_DTYPE_F32;
-    let act_prec_tier = if !is_rotated
-        && input_scale_unit
-        && matches!(
-            act_dtype,
-            LSI4_DTYPE_I8 | LSI4_DTYPE_NVFP4 | LSI4_DTYPE_I4_PACKED | LSI4_DTYPE_U4_PACKED
-        ) {
-        0
-    } else if act_dtype == LSI4_DTYPE_F16
-        || act_dtype == LSI4_DTYPE_F32
-        || native_dtype == LSI4_DTYPE_F32
-        || out_dtype == LSI4_DTYPE_F32
-        || strict_bitwise
-        || has_nonzero_qzeros
-    {
-        2
-    } else {
-        1
-    };
-    (act_prec_tier, use_fp32_u128)
-}
-
-/// Descriptor for a single pre-swizzled `[16 x 64]` tile plane inside a batched Vulkan command pass.
-#[derive(Clone, Copy, Debug)]
-pub struct VulkanSwizzledPlaneDispatch {
-    pub plane_byte_offset: u32,
-    pub plane_byte_len: u32,
-    pub elem_dtype: u8,
-    pub is_h64: bool,
-    pub outlier_dir_off: u32,
-    pub outlier_dir_count: u32,
-    pub outlier_strips_off: u32,
-}
-
 // ============================================================================
 // Canonical Vulkan Grouped MoE Descriptor Layout (matches gpu_vulkan/common/moe_common.glsl)
 // ============================================================================
 
 pub const VK_MOE_PROJ_WORDS: usize = 32;
-pub const VK_MOE_EXPERT_WORDS: usize = 96;
 
 pub const VK_MOE_W_PLANES_LO: usize = 0;
 pub const VK_MOE_W_MC_PLAN_LO: usize = 2;
@@ -155,15 +104,12 @@ pub const VK_MOE_AUX_STRICT: u32 = 1u32 << 7;
 pub const VK_MOE_PROJ_FLAG_ACTIVE: u32 = 1u32 << 0;
 pub const VK_MOE_PROJ_FLAG_HAS_UP_SWIGLU: u32 = 1u32 << 1;
 pub const VK_MOE_PROJ_FLAG_IS_PASSTHROUGH: u32 = 1u32 << 2;
-pub const VK_MOE_PROJ_FLAG_GPTQ_K_MAJOR: u32 = 1u32 << 3;
 
 pub const VK_MOE_DTYPE_TORCH_STAGE_RNE: u32 = 1u32 << 8;
 pub const VK_MOE_DTYPE_TORCH_N1: u32 = 1u32 << 10;
 
 pub const VK_MOE_DOWN_INDEX_BY_TOK: u32 = 1u32 << 0;
 pub const VK_MOE_DOWN_DIRECT_WRITE_Y: u32 = 1u32 << 1;
-pub const VK_MOE_DOWN_HAS_DOWN_SCALE: u32 = 1u32 << 2;
-pub const VK_MOE_DOWN_OUT_F32_DIRECT: u32 = 1u32 << 3;
 
 /// Compute shader family for Vulkan grouped `MoE` Launch 2 (`gate + up + SwiGLU`) and Launch 3 (`down`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -434,21 +380,21 @@ struct Bf16TwoPlaneFunnelBindings {
 pub struct VulkanBackend {
     instance: Arc<VkInstanceTable>,
     phys_device: VkPhysicalDevice,
-    device: Arc<VkDeviceTable>,
-    compute_queue: VkQueue,
-    caps: VulkanDeviceCaps,
+    pub(super) device: Arc<VkDeviceTable>,
+    pub(super) compute_queue: VkQueue,
+    pub(super) caps: VulkanDeviceCaps,
     profile: VulkanExecProfile,
     allocator: Arc<VulkanSlabAllocator>,
     pipeline_cache: Arc<VulkanPipelineCache>,
-    timeline: Arc<VulkanTimelineSemaphore>,
+    pub(super) timeline: Arc<VulkanTimelineSemaphore>,
     transfer_graph: Mutex<VulkanCommandGraph>,
     backbone_eager_graph: Mutex<Option<VulkanCommandGraph>>,
     hip_sem_ring: Mutex<VulkanHipSemaphoreRing>,
-    queue_lock: Arc<Mutex<()>>,
+    pub(super) queue_lock: Arc<Mutex<()>>,
     dummy_ro_buf: VulkanDeviceBuffer,
     bf16_two_plane_scratch: Mutex<Bf16TwoPlaneScratchPool>,
     dmabuf_cache: Arc<VulkanForeignBufferCache>,
-    queue_submits: Arc<AtomicU64>,
+    pub(super) queue_submits: Arc<AtomicU64>,
     dmabuf_d2h_bytes: Arc<AtomicU64>,
     /// Cumulative Vulkan matrix-core / linear / funnel / MoE / conv compute shader dispatches.
     pub telemetry_matrix_core_launches: AtomicU64,
@@ -572,12 +518,6 @@ impl VulkanBackend {
         self.profile.summary_string(&self.caps)
     }
 
-    /// Access the shared `VkDeviceTable`.
-    #[inline]
-    pub fn device_table(&self) -> &Arc<VkDeviceTable> {
-        &self.device
-    }
-
     /// Return the active compute `VkQueue`.
     #[inline]
     pub fn compute_queue(&self) -> VkQueue {
@@ -602,22 +542,10 @@ impl VulkanBackend {
         &self.timeline
     }
 
-    /// Borrow the cached 16-byte zeroed dummy read-only storage buffer for optional bindings.
-    #[inline]
-    pub fn dummy_ro_buffer(&self) -> &VulkanDeviceBuffer {
-        &self.dummy_ro_buf
-    }
-
     /// Return cumulative `VkBuffer` allocations made through this backend's slab allocator.
     #[inline]
     pub fn storage_buffer_alloc_count(&self) -> u64 {
         self.allocator.storage_buffer_alloc_count()
-    }
-
-    /// Return cumulative `vkQueueSubmit2` submissions issued by this backend.
-    #[inline]
-    pub fn queue_submit_count(&self) -> u64 {
-        self.queue_submits.load(Ordering::Relaxed)
     }
 
     /// Return cumulative host blocking `vkWaitSemaphores` calls issued on this backend's timeline.
@@ -938,13 +866,7 @@ impl VulkanBackend {
         )
     }
 
-    /// Allocate an exportable/importable `VK_KHR_external_semaphore_fd` binary semaphore.
-    pub fn create_external_semaphore(&self, handle_type: VkFlags) -> Result<VulkanExternalSemaphore, String> {
-        if !self.caps.external_semaphore_fd {
-            return Err("VK_KHR_external_semaphore_fd not supported on this device".to_string());
-        }
-        VulkanExternalSemaphore::new(Arc::clone(&self.device), handle_type)
-    }
+    // `create_external_semaphore` moved to `backends::vulkan::interop::external_semaphore`.
 
     /// Submit a recorded `VulkanCommandGraph` asynchronously on the compute queue using the
     /// monotonic timeline semaphore, returning the target timeline counter value.
@@ -959,27 +881,7 @@ impl VulkanBackend {
         Ok(val)
     }
 
-    /// Submit a recorded `VulkanCommandGraph` asynchronously with optional GPU-to-GPU
-    /// `VulkanExternalSemaphore` wait/signal dependencies alongside the monotonic timeline counter
-    /// (`0` host blocking syncs for foreign `PtrLocation::HipDevice` DMA-BUF interop).
-    pub fn submit_graph_timeline_with_ext(
-        &self,
-        graph: &VulkanCommandGraph,
-        wait_value: Option<u64>,
-        ext_wait: Option<&VulkanExternalSemaphore>,
-        ext_signal: Option<&VulkanExternalSemaphore>,
-    ) -> Result<u64, String> {
-        let _qguard = self.queue_lock.lock().unwrap();
-        let val = graph.submit_timeline_with_ext_semaphores(
-            self.compute_queue,
-            &self.timeline,
-            wait_value,
-            ext_wait,
-            ext_signal,
-        )?;
-        self.queue_submits.fetch_add(1, Ordering::Relaxed);
-        Ok(val)
-    }
+    // `submit_graph_timeline_with_ext` moved to `backends::vulkan::interop::external_semaphore`.
 
     /// Submit a recorded `VulkanCommandGraph` and block until its signaled timeline counter completes.
     pub fn submit_graph_and_wait(&self, graph: &VulkanCommandGraph) -> Result<u64, String> {
@@ -1057,21 +959,6 @@ impl VulkanBackend {
     ) -> Result<VulkanDeviceBuffer, String> {
         let mut staging = self.allocator.alloc_host_visible_buffer(bytes.len())?;
         staging.write_host_bytes(bytes)?;
-        if self.caps.memory_types.device_local_is_host_visible {
-            // Unified memory / full ReBAR: host-coherent buffer already resides in unified RAM.
-            let dev_buf = self.allocator.alloc_device_buffer(bytes.len())?;
-            if let Some(dst) = dev_buf.as_mapped_slice() {
-                let _ = dst;
-            }
-            self.copy_buffer_sync(
-                staging.raw_buffer(),
-                dev_buf.raw_buffer(),
-                0,
-                0,
-                staging.padded_bytes() as u64,
-            )?;
-            return Ok(dev_buf);
-        }
         let dev_buf = self.allocator.alloc_device_buffer(bytes.len())?;
         self.copy_buffer_sync(
             staging.raw_buffer(),
@@ -1590,46 +1477,6 @@ impl VulkanBackend {
         )?;
         self.record_compute_telemetry(entrypoint);
         Ok(pipe)
-    }
-
-    fn dispatch_linear_sync(
-        &self,
-        entrypoint: &str,
-        coop_shape: Option<CoopMatShape>,
-        buffers: &[(VkBuffer, u64, u64)],
-        push_bytes: &[u8],
-        group_count_x: u32,
-        group_count_y: u32,
-        group_count_z: u32,
-    ) -> Result<(), String> {
-        if group_count_x == 0 || group_count_y == 0 || group_count_z == 0 {
-            return Ok(());
-        }
-        let pipe = self.load_linear_pipeline(
-            entrypoint,
-            buffers.len() as u32,
-            push_bytes.len() as u32,
-            coop_shape,
-        )?;
-        let mut graph = self.transfer_graph.lock().unwrap();
-        graph.begin(false)?;
-        graph.cmd_dispatch_compute(
-            &pipe,
-            buffers,
-            push_bytes,
-            group_count_x,
-            group_count_y,
-            group_count_z,
-        )?;
-        graph.cmd_barrier_compute_rw();
-        graph.end()?;
-        let _qguard = self.queue_lock.lock().unwrap();
-        let val = graph.submit_timeline(self.compute_queue, &self.timeline, None)?;
-        self.queue_submits.fetch_add(1, Ordering::Relaxed);
-        drop(_qguard);
-        drop(graph);
-        self.timeline.wait(val, u64::MAX)?;
-        Ok(())
     }
 
     /// Dispatch one precompiled SPIR-V `1.6` compute entrypoint synchronously via timeline semaphore.
@@ -3335,17 +3182,19 @@ impl VulkanBackend {
         b_bias: Option<(VkBuffer, u64, u64)>,
         b_out: (VkBuffer, u64, u64),
         bias_dtype: u8,
+        out_dtype: u8,
         n_chunk: u32,
         m: u32,
         eff_stride: u32,
         dst_byte_offset: u64,
         used_contig_stage: bool,
     ) -> Result<(), String> {
+        let out_eb: u64 = if out_dtype == LSI4_DTYPE_F32 { 4 } else { 2 };
         if let Some(bb) = b_bias {
             if bias_dtype != 0 {
-                let dtypes_pk = (LSI4_DTYPE_BF16 as u32)
+                let dtypes_pk = (out_dtype as u32)
                     | ((bias_dtype as u32) << 8)
-                    | ((LSI4_DTYPE_BF16 as u32) << 24);
+                    | ((out_dtype as u32) << 24);
                 self.record_backbone_elem_residual_and_fusion(
                     graph,
                     target_out,
@@ -3371,7 +3220,7 @@ impl VulkanBackend {
         if used_contig_stage {
             graph.cmd_barrier_compute_to_transfer();
             if eff_stride == m {
-                let copy_bytes = (n_chunk as u64).saturating_mul(m as u64).saturating_mul(2);
+                let copy_bytes = (n_chunk as u64).saturating_mul(m as u64).saturating_mul(out_eb);
                 graph.cmd_copy_buffer(
                     target_out.0,
                     b_out.0,
@@ -3380,8 +3229,8 @@ impl VulkanBackend {
                     copy_bytes,
                 );
             } else {
-                let row_bytes = (m as u64).saturating_mul(2);
-                let stride_bytes = (eff_stride as u64).saturating_mul(2);
+                let row_bytes = (m as u64).saturating_mul(out_eb);
+                let stride_bytes = (eff_stride as u64).saturating_mul(out_eb);
                 let mut regions = Vec::with_capacity(n_chunk as usize);
                 for tok in 0..(n_chunk as u64) {
                     regions.push(VkBufferCopy {
@@ -3460,9 +3309,57 @@ impl VulkanBackend {
         bias_dtype: u8,
         out_row_stride: u32,
     ) -> Result<(), String> {
+        self.record_funnel_bf16_two_plane_ex(
+            graph,
+            b_tiles,
+            b_row_offs,
+            b_row_csr,
+            b_row_err_u,
+            b_x,
+            b_bias,
+            b_out,
+            m,
+            n_tokens,
+            k,
+            bias_dtype,
+            out_row_stride,
+            LSI4_DTYPE_BF16,
+        )
+    }
+
+    /// Record `0`-D2H indirect `BF16 two-plane` `ExactFunnel` with explicit output dtype
+    /// (`LSI4_DTYPE_BF16` or direct single-step `LSI4_DTYPE_F32` RNE with zero `BF16 -> F32`
+    /// double rounding, certified in `ExactFunnelAndDirectLayout.lean::f32_ordered_exact_funnel_zero_divergence`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_funnel_bf16_two_plane_ex(
+        &self,
+        graph: &mut VulkanCommandGraph,
+        b_tiles: (VkBuffer, u64, u64),
+        b_row_offs: (VkBuffer, u64, u64),
+        b_row_csr: (VkBuffer, u64, u64),
+        b_row_err_u: (VkBuffer, u64, u64),
+        b_x: (VkBuffer, u64, u64),
+        b_bias: Option<(VkBuffer, u64, u64)>,
+        b_out: (VkBuffer, u64, u64),
+        m: u32,
+        n_tokens: u32,
+        k: u32,
+        bias_dtype: u8,
+        out_row_stride: u32,
+        out_dtype: u8,
+    ) -> Result<(), String> {
         if m == 0 || n_tokens == 0 {
             return Ok(());
         }
+        let is_f32_out = out_dtype == LSI4_DTYPE_F32;
+        if !is_f32_out && out_dtype != LSI4_DTYPE_BF16 {
+            return Err(format!(
+                "record_funnel_bf16_two_plane_ex: unsupported out_dtype={out_dtype}"
+            ));
+        }
+        let out_eb: u64 = if is_f32_out { 4 } else { 2 };
+        let out_neg_inf: u32 = if is_f32_out { 0xFF80_0000 } else { 0xFF80_FF80 };
+        let out_flag: u32 = if is_f32_out { 1 } else { 0 };
 
         let align = self.caps.min_storage_buffer_offset_alignment.max(4);
         let b_x_aligned = if (b_x.1 % align) != 0 || (b_x.2 != u64::MAX && (b_x.2 % 4) != 0) {
@@ -3484,11 +3381,11 @@ impl VulkanBackend {
         let eff_stride = if out_row_stride == 0 { m } else { out_row_stride };
         let b_out_aligned = (b_out.1 % align) == 0 && (b_out.2 == u64::MAX || (b_out.2 % 4) == 0);
         let stage_out_buf = if !(eff_stride == m && b_out_aligned)
-            || ((n_cap as u64).saturating_mul(m as u64) & 1) != 0
+            || (!is_f32_out && ((n_cap as u64).saturating_mul(m as u64) & 1) != 0)
         {
             let out_cap_bytes = ((n_cap as usize)
                 .saturating_mul(m as usize)
-                .saturating_mul(2)
+                .saturating_mul(out_eb as usize)
                 + 3)
                 & !3;
             Some(self.ensure_bf16_two_plane_contig_out(out_cap_bytes.max(16))?)
@@ -3513,7 +3410,7 @@ impl VulkanBackend {
         let pipe_pass2b = self.load_linear_pipeline_no_telemetry(
             "funnel_pass3_bf16_two_plane_pass2b_filter",
             6,
-            16,
+            20,
             None,
         )?;
         let pipe_cold =
@@ -3541,9 +3438,9 @@ impl VulkanBackend {
         let mut tok_off = 0u32;
         while tok_off < n_tokens {
             let n_chunk = (n_tokens - tok_off).min(BF16_TWO_PLANE_MAX_N_CHUNK);
-            let out_chunk_bytes = (n_chunk as u64).saturating_mul(m as u64).saturating_mul(2);
+            let out_chunk_bytes = (n_chunk as u64).saturating_mul(m as u64).saturating_mul(out_eb);
             let out_fill_bytes = ((out_chunk_bytes + 3) & !3).max(4);
-            let chunk_byte_off = (tok_off as u64).saturating_mul(m as u64).saturating_mul(2);
+            let chunk_byte_off = (tok_off as u64).saturating_mul(m as u64).saturating_mul(out_eb);
             let direct_chunk_ok = eff_stride == m
                 && b_out_aligned
                 && (out_chunk_bytes % 4) == 0
@@ -3593,7 +3490,7 @@ impl VulkanBackend {
                 ((m as u64) * 4).max(4),
                 0xFFFF_FFFF,
             );
-            graph.cmd_fill_buffer_u32(target_out.0, target_out.1, out_fill_bytes, 0xFF80_FF80);
+            graph.cmd_fill_buffer_u32(target_out.0, target_out.1, out_fill_bytes, out_neg_inf);
             graph.cmd_barrier_transfer_to_compute();
 
             // Step 2 (Stage 1): Activation integer BFP16 slice + two-level L2 norm & non-finite finalizer.
@@ -3683,7 +3580,7 @@ impl VulkanBackend {
                 scratch.b_x_norm_b,
                 funnel.b_max_lb_ord,
             ];
-            let pass2a_push: [u32; 4] = [m, n_chunk, 0, 0];
+            let pass2a_push: [u32; 4] = [m, n_chunk, out_flag, 0];
             graph.cmd_dispatch_compute(
                 &pipe_pass2a,
                 &pass2a_bindings,
@@ -3711,7 +3608,7 @@ impl VulkanBackend {
                 funnel.b_surv_rows,
                 funnel.b_surv_indirect,
             ];
-            let pass2b_push: [u32; 4] = [m, n_chunk, rows_per_surv_wg, group_count_y];
+            let pass2b_push: [u32; 5] = [m, n_chunk, rows_per_surv_wg, group_count_y, out_flag];
             graph.cmd_dispatch_compute(
                 &pipe_pass2b,
                 &pass2b_bindings,
@@ -3723,7 +3620,7 @@ impl VulkanBackend {
             graph.cmd_barrier_compute_to_indirect();
 
             // Step 6 (Fused Stage-2 + Stage-3 Hot): Indirect exact survivor verification.
-            let stage2_push: [u32; 6] = [m, k, n_chunk, m, tok_off, 1];
+            let stage2_push: [u32; 6] = [m, k, n_chunk, m, tok_off, 1 | (out_flag << 1)];
             if let Some((sh, _, _, coop_lx)) = coop_active {
                 let coop_bindings = [
                     b_tiles,
@@ -3784,7 +3681,7 @@ impl VulkanBackend {
                 scratch.b_cold_indirect,
                 target_out,
             ];
-            let cold_push: [u32; 4] = [m, k, tok_off, 0];
+            let cold_push: [u32; 4] = [m, k, tok_off, out_flag];
             graph.cmd_dispatch_compute_indirect(
                 &pipe_cold,
                 &cold_bindings,
@@ -3797,7 +3694,7 @@ impl VulkanBackend {
             let dst_off = if eff_stride == m {
                 chunk_byte_off
             } else {
-                (tok_off as u64).saturating_mul((eff_stride as u64).saturating_mul(2))
+                (tok_off as u64).saturating_mul((eff_stride as u64).saturating_mul(out_eb))
             };
             self.record_bf16_two_plane_bias_and_out_copy(
                 graph,
@@ -3805,6 +3702,7 @@ impl VulkanBackend {
                 b_bias,
                 b_out,
                 bias_dtype,
+                out_dtype,
                 n_chunk,
                 m,
                 eff_stride,
@@ -3982,6 +3880,7 @@ impl VulkanBackend {
                 b_bias,
                 b_out,
                 bias_dtype,
+                LSI4_DTYPE_BF16,
                 n_chunk,
                 m,
                 eff_stride,
@@ -5480,73 +5379,6 @@ impl VulkanBackend {
         )
     }
 
-    /// Record Stage 4 associative pure-integer Split-K reduction over `16 B` `StickySplitKPartI64`
-    /// partials into `graph` (`0` host syncs).
-    #[allow(clippy::too_many_arguments)]
-    pub fn record_splitk_reduce_sticky_i64(
-        &self,
-        graph: &mut VulkanCommandGraph,
-        b_c_part: (VkBuffer, u64, u64),
-        b_row_sc: Option<(VkBuffer, u64, u64)>,
-        b_bias: Option<(VkBuffer, u64, u64)>,
-        b_out: (VkBuffer, u64, u64),
-        ps_sig32: u32,
-        ps_exp_flags: u32,
-        m: u32,
-        n: u32,
-        split_k: u32,
-        dtypes_packed: u32,
-        call_flags: u32,
-        out_row_stride: u32,
-        row_sc_dtype: u32,
-    ) -> Result<(), String> {
-        let total = m.saturating_mul(n);
-        if total == 0 {
-            return Ok(());
-        }
-        let out_dtype = (dtypes_packed >> 8) & 0xFF;
-        let clean_dtypes = (dtypes_packed & 0x00FF_FFFF)
-            & if b_bias.is_some() {
-                0xFFFF_FFFF
-            } else {
-                !(0xFFu32 << 16)
-            };
-        let work_items = if out_dtype == LSI4_DTYPE_F32 as u32 {
-            total
-        } else {
-            total.div_ceil(2)
-        };
-        let gx = work_items.div_ceil(self.compiled_local_size_x());
-        let push_words: [u32; 10] = [
-            ps_sig32,
-            ps_exp_flags,
-            m,
-            n,
-            split_k,
-            clean_dtypes,
-            call_flags,
-            out_row_stride,
-            row_sc_dtype,
-            u32::from(b_row_sc.is_some()),
-        ];
-        let dummy = Self::buf_binding(&self.dummy_ro_buf);
-        let bindings = [
-            b_c_part,
-            b_row_sc.unwrap_or(dummy),
-            b_bias.unwrap_or(dummy),
-            b_out,
-        ];
-        let pipe = self.load_linear_pipeline("splitk_reduce_sticky_i64", 4, 40, None)?;
-        graph.cmd_dispatch_compute(
-            &pipe,
-            &bindings,
-            bytemuck::cast_slice(&push_words),
-            gx,
-            1,
-            1,
-        )
-    }
-
     /// Record fast swizzled `FP16` decode `GEMV` (`N = 1..4`) into `graph` (`0` host syncs).
     #[allow(clippy::too_many_arguments)]
     pub fn record_gemv_fp16_fast(
@@ -6412,58 +6244,6 @@ impl VulkanBackend {
                 tensor_scale_secondary, m, n, k, dtypes_packed, call_flags, out_row_stride,
             ),
         }
-        /* Disabled: swizzled MODE == 0 split into gemv_{fp8,int8,gptq,nvfp4}_fast.comp
-        let entrypoint = if self.use_int_dot_decode() {
-            "gemv_prequant_swiz_tier_b"
-        } else {
-            "gemv_prequant_swiz_tier_c"
-        };
-        let has_csr = b_csr_ro.is_some() && b_csr_col.is_some() && b_csr_val.is_some();
-        let aux_flags = u32::from(b_tile_dir.is_some())
-            | (u32::from(b_scale.is_some()) << 1)
-            | (u32::from(b_qzeros.is_some()) << 2)
-            | (u32::from(b_g_idx.is_some()) << 3)
-            | (u32::from(has_csr) << 4)
-            | (u32::from(b_bias.is_some()) << 5)
-            | (u32::from(b_x_h64.is_some()) << 6);
-        let push_words: [u32; 10] = [
-            ps_sig32,
-            ps_exp_flags,
-            tensor_scale_secondary.to_bits(),
-            m,
-            n,
-            k,
-            dtypes_packed,
-            call_flags,
-            out_row_stride,
-            aux_flags,
-        ];
-        let dummy = Self::buf_binding(&self.dummy_ro_buf);
-        let bindings = [
-            b_planes,
-            b_mc_plan,
-            b_tile_dir.unwrap_or(dummy),
-            b_x,
-            b_scale.unwrap_or(dummy),
-            b_qzeros.unwrap_or(dummy),
-            b_g_idx.unwrap_or(dummy),
-            b_csr_ro.unwrap_or(dummy),
-            b_csr_col.unwrap_or(dummy),
-            b_csr_val.unwrap_or(dummy),
-            b_bias.unwrap_or(dummy),
-            b_out,
-            b_x_h64.unwrap_or(dummy),
-        ];
-        let pipe = self.load_linear_pipeline(entrypoint, 13, 40, None)?;
-        graph.cmd_dispatch_compute(
-            &pipe,
-            &bindings,
-            bytemuck::cast_slice(&push_words),
-            1,
-            m.div_ceil(16),
-            1,
-        )
-        */
     }
 
     /// Record pre-quantized raw `T7 Passthrough` `GEMV` (`NVFP4`/`GPTQ`/`W8A8`/`FP8`, Tier B/C).
@@ -8243,61 +8023,6 @@ impl VulkanBackend {
         }
     }
 
-    /// Record `ExactFunnel` `Pass-3` pure-integer `Plane-B` replay (`0` `OpTypeFloat`;
-    /// `StickyAccI64` / `0` `u128` for `BF16`/`FP16`/`FP8` vs isolated `StickySuperAccI128` strictly for `FP32`).
-    #[allow(clippy::too_many_arguments)]
-    pub fn record_funnel_pass3_exact(
-        &self,
-        graph: &mut VulkanCommandGraph,
-        use_fp32_u128: bool,
-        b_planes: (VkBuffer, u64, u64),
-        b_plane_b: (VkBuffer, u64, u64),
-        b_mc_plan: (VkBuffer, u64, u64),
-        b_x: (VkBuffer, u64, u64),
-        b_surv_idx: (VkBuffer, u64, u64),
-        b_n_surv: (VkBuffer, u64, u64),
-        b_row_scale: Option<(VkBuffer, u64, u64)>,
-        b_bias: Option<(VkBuffer, u64, u64)>,
-        b_out: (VkBuffer, u64, u64),
-        tot_sig32: u32,
-        tot_exp_flags: u32,
-        m: u32,
-        n: u32,
-        k: u32,
-        surv_cap: u32,
-        dtypes_packed: u32,
-        row_sc_dt: u32,
-        accumulate: bool,
-        out_row_stride: u32,
-        plane_b_byte_len: u32,
-    ) -> Result<(), String> {
-        self.record_funnel_pass3_exact_ex(
-            graph,
-            use_fp32_u128,
-            b_planes,
-            b_plane_b,
-            b_mc_plan,
-            b_x,
-            b_surv_idx,
-            b_n_surv,
-            b_row_scale,
-            b_bias,
-            b_out,
-            tot_sig32,
-            tot_exp_flags,
-            m,
-            n,
-            k,
-            surv_cap,
-            dtypes_packed,
-            row_sc_dt,
-            accumulate,
-            false,
-            out_row_stride,
-            plane_b_byte_len,
-        )
-    }
-
     /// Record `ExactFunnel` `Pass-3` pure-integer `Plane-B` replay in either survivor mode
     /// (`dense_all_rows = false`, `EmbedOrTiedLmHead`) or single-launch Dense `Pass-3`
     /// (`dense_all_rows = true`, `LinearWeight2D` across all `[0..M)` rows with `0` `Pass-1`/`2`).
@@ -8980,40 +8705,6 @@ impl VulkanBackend {
         graph.cmd_dispatch_compute(&pipe, &bindings, bytemuck::cast_slice(&push_words), 1, 1, 1)
     }
 
-    /// Record standalone SwiGLU intermediate slicer (`moe_swiglu_slice_i64`) over `StickySplitKPartI64`
-    /// gate/up buffers (used when external pre-computed gate/up partials are combined into `inter_buf`).
-    #[allow(clippy::too_many_arguments)]
-    pub fn record_moe_swiglu_slice_i64(
-        &self,
-        graph: &mut VulkanCommandGraph,
-        b_gate_sticky: (VkBuffer, u64, u64),
-        b_up_sticky: (VkBuffer, u64, u64),
-        b_worklist: (VkBuffer, u64, u64),
-        b_counters: (VkBuffer, u64, u64),
-        b_inter_out: (VkBuffer, u64, u64),
-        inter_dim: u32,
-        inter_dtype_flags: u32,
-        down_scale_inv_bits: u32,
-        flags: u32,
-        max_active_tiles: u32,
-    ) -> Result<(), String> {
-        if inter_dim == 0 || max_active_tiles == 0 {
-            return Ok(());
-        }
-        let wg_x: u32 = self.compiled_local_size_x();
-        let push_words: [u32; 4] = [inter_dim, inter_dtype_flags, down_scale_inv_bits, flags];
-        let bindings = [b_gate_sticky, b_up_sticky, b_worklist, b_counters, b_inter_out];
-        let pipe = self.load_linear_pipeline("moe_swiglu_slice_i64", 5, 16, None)?;
-        graph.cmd_dispatch_compute(
-            &pipe,
-            &bindings,
-            bytemuck::cast_slice(&push_words),
-            inter_dim.div_ceil(wg_x),
-            1,
-            max_active_tiles,
-        )
-    }
-
     /// Select the `(entrypoint, coop_shape)` for Launch 2 (`is_down == false`) or Launch 3
     /// (`is_down == true`) based on `VulkanMoeFamily`, `use_n1`, `uni_fast`, and the active
     /// `VulkanExecProfile`.
@@ -9122,50 +8813,6 @@ impl VulkanBackend {
         }
     }
 
-    /// Record Launch 2 (fused `gate + up + hazard-free SwiGLU -> inter_buf`) into `graph`.
-    #[allow(clippy::too_many_arguments)]
-    pub fn record_moe_gate_up_swiglu(
-        &self,
-        graph: &mut VulkanCommandGraph,
-        family: VulkanMoeFamily,
-        use_n1: bool,
-        uni_fast: bool,
-        b_exp_table: (VkBuffer, u64, u64),
-        b_worklist: (VkBuffer, u64, u64),
-        b_counters: (VkBuffer, u64, u64),
-        b_sorted_routes: (VkBuffer, u64, u64),
-        b_act: (VkBuffer, u64, u64),
-        b_inter_out: (VkBuffer, u64, u64),
-        b_slab_opt: Option<(VkBuffer, u64, u64)>,
-        inter_dim: u32,
-        hidden_dim: u32,
-        act_dtype: u32,
-        inter_dtype_flags: u32,
-        down_scale_bits: u32,
-        max_active_tiles: u32,
-    ) -> Result<(), String> {
-        self.record_moe_gate_up_swiglu_ex(
-            graph,
-            family,
-            use_n1,
-            uni_fast,
-            b_exp_table,
-            b_worklist,
-            b_counters,
-            b_sorted_routes,
-            b_act,
-            None,
-            b_inter_out,
-            b_slab_opt,
-            inter_dim,
-            hidden_dim,
-            act_dtype,
-            inter_dtype_flags,
-            down_scale_bits,
-            max_active_tiles,
-        )
-    }
-
     /// Record Launch 2 (fused `gate + up + hazard-free SwiGLU -> inter_buf`) with optional Stage-1
     /// `H_64` sliced activation tiles (`b_act_h64_opt`).
     #[allow(clippy::too_many_arguments)]
@@ -9265,51 +8912,6 @@ impl VulkanBackend {
                 graph.cmd_dispatch_compute(&pipe, &bindings, bytemuck::cast_slice(&push_words), gx, 1, gz)
             }
         }
-    }
-
-    /// Record Launch 3 (grouped `down_proj` or single-projection grouped MoE -> `route_sticky_buf` or
-    /// direct `y_out` when `VK_MOE_DOWN_DIRECT_WRITE_Y` is set) into `graph`.
-    #[allow(clippy::too_many_arguments)]
-    pub fn record_moe_down(
-        &self,
-        graph: &mut VulkanCommandGraph,
-        family: VulkanMoeFamily,
-        use_n1: bool,
-        uni_fast: bool,
-        b_exp_table: (VkBuffer, u64, u64),
-        b_worklist: (VkBuffer, u64, u64),
-        b_counters: (VkBuffer, u64, u64),
-        b_sorted_routes: (VkBuffer, u64, u64),
-        b_act: (VkBuffer, u64, u64),
-        b_out: (VkBuffer, u64, u64),
-        b_slab_opt: Option<(VkBuffer, u64, u64)>,
-        out_dim: u32,
-        k_dim: u32,
-        act_dtype: u32,
-        out_dtype_flags: u32,
-        call_flags: u32,
-        max_active_tiles: u32,
-    ) -> Result<(), String> {
-        self.record_moe_down_ex(
-            graph,
-            family,
-            use_n1,
-            uni_fast,
-            b_exp_table,
-            b_worklist,
-            b_counters,
-            b_sorted_routes,
-            b_act,
-            None,
-            b_out,
-            b_slab_opt,
-            out_dim,
-            k_dim,
-            act_dtype,
-            out_dtype_flags,
-            call_flags,
-            max_active_tiles,
-        )
     }
 
     /// Record Launch 3 (`down_proj` or single-projection grouped MoE) with optional Stage-1 `H_64`
@@ -9865,321 +9467,6 @@ impl VulkanBackend {
                 out_dtype_flags,
             )?;
         }
-        Ok(())
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn v03_any_float_gemm_f32(
-        &self,
-        b_w: &VulkanDeviceBuffer,
-        b_s: Option<&VulkanDeviceBuffer>,
-        b_bias: Option<&VulkanDeviceBuffer>,
-        b_x: &VulkanDeviceBuffer,
-        b_c: &VulkanDeviceBuffer,
-        tensor_scale_secondary: f32,
-        m: u32,
-        n: u32,
-        k: u32,
-        w_dtype: u32,
-        act_dtype: u32,
-        scale_dtype: u32,
-        scale_mode: u32,
-        group_size: u32,
-        scale_cols: u32,
-        bias_dtype: u32,
-        accumulate: u32,
-    ) -> Result<(), String> {
-        if m == 0 || n == 0 || k == 0 {
-            return Ok(());
-        }
-        let (ps_sig32, ps_ef) = encode_runtime_int_post_scale_sig32(tensor_scale_secondary, 1.0);
-        // LSI4_MC_CALL_WRITE_ROWMAJOR_TYPED = (1 << 1); LSI4_MC_CALL_ACCUMULATE = (1 << 0)
-        let call_flags = (1u32 << 1) | u32::from(accumulate != 0);
-        let dtypes_packed = (act_dtype & 0xFF)
-            | ((LSI4_DTYPE_F32 as u32) << 8)
-            | ((bias_dtype & 0xFF) << 16)
-            | ((w_dtype & 0xFF) << 24);
-        let scale_cfg = (scale_dtype & 0xFF) | ((scale_mode & 0xFF) << 16);
-        let mut graph = self.transfer_graph.lock().unwrap();
-        graph.begin(false)?;
-        if n <= 4 && b_s.is_none() && w_dtype != LSI4_DTYPE_F32 as u32 {
-            self.record_gemv_passthrough_native(
-                &mut graph,
-                Self::buf_binding(b_w),
-                None,
-                None,
-                None,
-                Self::buf_binding(b_x),
-                b_bias.map(Self::buf_binding),
-                Self::buf_binding(b_c),
-                ps_sig32,
-                ps_ef,
-                tensor_scale_secondary,
-                m,
-                n,
-                k,
-                w_dtype,
-                act_dtype,
-                LSI4_DTYPE_F32 as u32,
-                scale_cfg,
-                group_size,
-                scale_cols,
-                m,
-                bias_dtype,
-                call_flags,
-            )?;
-        } else if w_dtype == LSI4_DTYPE_BF16 as u32 && b_s.is_none() {
-            self.record_gemm_passthrough_bf16(
-                &mut graph,
-                Self::buf_binding(b_w),
-                Self::buf_binding(b_x),
-                b_bias.map(Self::buf_binding),
-                Self::buf_binding(b_c),
-                ps_sig32,
-                ps_ef,
-                m,
-                n,
-                k,
-                dtypes_packed,
-                call_flags,
-                m,
-            )?;
-        } else if w_dtype == LSI4_DTYPE_F16 as u32 && b_s.is_none() {
-            self.record_gemm_passthrough_fp16(
-                &mut graph,
-                Self::buf_binding(b_w),
-                Self::buf_binding(b_x),
-                b_bias.map(Self::buf_binding),
-                Self::buf_binding(b_c),
-                ps_sig32,
-                ps_ef,
-                m,
-                n,
-                k,
-                dtypes_packed,
-                call_flags,
-                m,
-            )?;
-        } else if w_dtype == LSI4_DTYPE_F32 as u32 && b_s.is_none() {
-            if n <= 4 {
-                self.record_gemv_strict(
-                    &mut graph,
-                    true,
-                    true,
-                    Self::buf_binding(b_w),
-                    None,
-                    None,
-                    Self::buf_binding(b_x),
-                    None,
-                    None,
-                    None,
-                    b_bias.map(Self::buf_binding),
-                    Self::buf_binding(b_c),
-                    ps_sig32,
-                    ps_ef,
-                    tensor_scale_secondary,
-                    m,
-                    n,
-                    k,
-                    dtypes_packed,
-                    call_flags,
-                    m,
-                )?;
-            } else {
-                self.record_gemm_dyadic_strict(
-                    &mut graph,
-                    true,
-                    true,
-                    Self::buf_binding(b_w),
-                    None,
-                    None,
-                    Self::buf_binding(b_x),
-                    None,
-                    None,
-                    None,
-                    b_bias.map(Self::buf_binding),
-                    Self::buf_binding(b_c),
-                    ps_sig32,
-                    ps_ef,
-                    tensor_scale_secondary,
-                    m,
-                    n,
-                    k,
-                    dtypes_packed,
-                    call_flags,
-                    m,
-                )?;
-            }
-        } else if n <= 4 {
-            self.record_gemv_passthrough_native(
-                &mut graph,
-                Self::buf_binding(b_w),
-                b_s.map(Self::buf_binding),
-                None,
-                None,
-                Self::buf_binding(b_x),
-                b_bias.map(Self::buf_binding),
-                Self::buf_binding(b_c),
-                ps_sig32,
-                ps_ef,
-                tensor_scale_secondary,
-                m,
-                n,
-                k,
-                w_dtype,
-                act_dtype,
-                LSI4_DTYPE_F32 as u32,
-                scale_cfg,
-                group_size,
-                scale_cols,
-                m,
-                bias_dtype,
-                call_flags,
-            )?;
-        } else {
-            self.record_gemm_direct_int(
-                &mut graph,
-                false,
-                true,
-                Self::buf_binding(b_w),
-                None,
-                None,
-                Self::buf_binding(b_x),
-                b_s.map(Self::buf_binding),
-                None,
-                None,
-                None,
-                None,
-                None,
-                b_bias.map(Self::buf_binding),
-                Self::buf_binding(b_c),
-                ps_sig32,
-                ps_ef,
-                tensor_scale_secondary,
-                m,
-                n,
-                k,
-                dtypes_packed,
-                call_flags,
-                m,
-                scale_cfg,
-                group_size,
-                scale_cols,
-            )?;
-        }
-        graph.cmd_barrier_compute_rw();
-        graph.end()?;
-        let _qguard = self.queue_lock.lock().unwrap();
-        let val = graph.submit_timeline(self.compute_queue, &self.timeline, None)?;
-        self.queue_submits.fetch_add(1, Ordering::Relaxed);
-        drop(_qguard);
-        drop(graph);
-        self.timeline.wait(val, u64::MAX)?;
-        Ok(())
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn v03_any_int_fp4_gemm_f32(
-        &self,
-        b_w: &VulkanDeviceBuffer,
-        b_s: Option<&VulkanDeviceBuffer>,
-        b_z: Option<&VulkanDeviceBuffer>,
-        b_g: Option<&VulkanDeviceBuffer>,
-        b_bias: Option<&VulkanDeviceBuffer>,
-        b_x: &VulkanDeviceBuffer,
-        b_c: &VulkanDeviceBuffer,
-        tensor_scale_secondary: f32,
-        m: u32,
-        n: u32,
-        k: u32,
-        w_dtype: u32,
-        act_dtype: u32,
-        scale_dtype: u32,
-        zero_dtype: u32,
-        scale_mode: u32,
-        group_size: u32,
-        scale_cols: u32,
-        bias_dtype: u32,
-        accumulate: u32,
-    ) -> Result<(), String> {
-        if m == 0 || n == 0 || k == 0 {
-            return Ok(());
-        }
-        let (ps_sig32, ps_ef) = encode_runtime_int_post_scale_sig32(tensor_scale_secondary, 1.0);
-        let call_flags = (1u32 << 1) | u32::from(accumulate != 0);
-        let dtypes_packed = (act_dtype & 0xFF)
-            | ((LSI4_DTYPE_F32 as u32) << 8)
-            | ((bias_dtype & 0xFF) << 16)
-            | ((w_dtype & 0xFF) << 24);
-        let scale_cfg =
-            (scale_dtype & 0xFF) | ((zero_dtype & 0xFF) << 8) | ((scale_mode & 0xFF) << 16);
-        let mut graph = self.transfer_graph.lock().unwrap();
-        graph.begin(false)?;
-        if n <= 4 {
-            self.record_gemv_prequant_raw(
-                &mut graph,
-                Self::buf_binding(b_w),
-                b_s.map(Self::buf_binding),
-                b_z.map(Self::buf_binding),
-                b_g.map(Self::buf_binding),
-                Self::buf_binding(b_x),
-                b_bias.map(Self::buf_binding),
-                Self::buf_binding(b_c),
-                ps_sig32,
-                ps_ef,
-                tensor_scale_secondary,
-                m,
-                n,
-                k,
-                w_dtype,
-                act_dtype,
-                LSI4_DTYPE_F32 as u32,
-                scale_cfg,
-                group_size,
-                scale_cols,
-                m,
-                bias_dtype,
-                call_flags,
-            )?;
-        } else {
-            self.record_gemm_direct_int(
-                &mut graph,
-                false,
-                true,
-                Self::buf_binding(b_w),
-                None,
-                None,
-                Self::buf_binding(b_x),
-                b_s.map(Self::buf_binding),
-                b_z.map(Self::buf_binding),
-                b_g.map(Self::buf_binding),
-                None,
-                None,
-                None,
-                b_bias.map(Self::buf_binding),
-                Self::buf_binding(b_c),
-                ps_sig32,
-                ps_ef,
-                tensor_scale_secondary,
-                m,
-                n,
-                k,
-                dtypes_packed,
-                call_flags,
-                m,
-                scale_cfg,
-                group_size,
-                scale_cols,
-            )?;
-        }
-        graph.cmd_barrier_compute_rw();
-        graph.end()?;
-        let _qguard = self.queue_lock.lock().unwrap();
-        let val = graph.submit_timeline(self.compute_queue, &self.timeline, None)?;
-        self.queue_submits.fetch_add(1, Ordering::Relaxed);
-        drop(_qguard);
-        drop(graph);
-        self.timeline.wait(val, u64::MAX)?;
         Ok(())
     }
 

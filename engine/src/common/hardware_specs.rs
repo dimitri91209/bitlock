@@ -35,20 +35,10 @@ pub const RDNA4_PEAK_TOPS_DUAL_INT4: f64 = 382.8;
 /// Calls: None (constant).
 pub const RDNA4_PEAK_TOPS_SPARSE_INT8: f64 = 765.5;
 
-/// Peak dense 8-bit integer (`v_wmma_i32_16x16x16_iu8`) throughput on AMD RDNA 4 (`382.8 TOPS`).
-/// Used by: Matrix-Core roofline estimators.
-/// Calls: None (constant).
-pub const RDNA4_PEAK_TOPS_DENSE_INT8: f64 = 382.8;
-
 /// Peak dense 16-bit brain floating-point (`BF16`) Matrix-Core throughput on AMD RDNA 4 (`191.4 TFLOPS`).
 /// Used by: `rdna4_v3_tier_peak_tops` and `rdna4_legacy_tier_peak_tops`.
 /// Calls: None (constant).
 pub const RDNA4_PEAK_TFLOPS_BF16: f64 = 191.4;
-
-/// Peak dense 16-bit IEEE-754 half-precision (`FP16`) Matrix-Core throughput on AMD RDNA 4 (`191.4 TFLOPS`).
-/// Used by: `rdna4_v3_tier_peak_tops`.
-/// Calls: None (constant).
-pub const RDNA4_PEAK_TFLOPS_FP16: f64 = 191.4;
 
 /// Peak 32-bit single-precision (`FP32`) vector arithmetic logic unit throughput on AMD RDNA 4 (`48.0 TFLOPS`).
 /// Used by: `rdna4_v3_tier_peak_tops` and `rdna4_legacy_tier_peak_tops`.
@@ -69,21 +59,6 @@ pub const RDNA4_DRAM_BW_EFF_GBPS: f64 = 540.0;
 /// Used by: Decode activation cache sizing and tile residency heuristics.
 /// Calls: None (constant).
 pub const RDNA4_INFINITY_CACHE_BYTES: usize = 64 * 1024 * 1024;
-
-/// Number of physical Workgroup Processors (`32` WGPs = `64` Compute Units) on AMD RDNA 4 `gfx1201`.
-/// Used by: Split-K and grouped Mixture-of-Experts grid occupancy schedulers.
-/// Calls: None (constant).
-pub const RDNA4_WGP_COUNT: u32 = 32;
-
-/// Hardware wavefront width in lanes on AMD RDNA 4 (`gfx1201` / `gfx1200` `wave32`).
-/// Used by: Tile swizzlers and wavefront launch dimensions.
-/// Calls: None (constant).
-pub const RDNA4_WAVEFRONT_LANES: usize = 32;
-
-/// Hardware wavefront width in lanes on AMD Instinct CDNA 3/4 (`gfx942` / `gfx950` `wave64`).
-/// Used by: CDNA Matrix-Core launch dimensions.
-/// Calls: None (constant).
-pub const CDNA_WAVEFRONT_LANES: usize = 64;
 
 /// Look up the official AMD RDNA 4 peak throughput (`TOPS` or `TFLOPS`) for a v0.3 cascade tier (`0..=7`).
 ///

@@ -28,6 +28,7 @@ pub mod allocator;
 pub mod pipeline_cache;
 pub mod command_graph;
 pub mod launchers;
+pub mod interop;
 
 pub use crate::backends::traits::{
     BackboneBufSlice, GpuBackboneBackend, GpuLaunchTiming, GpuVerifyBackend, GpuWeightHandle,
@@ -54,14 +55,14 @@ pub use loader::{
     VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT, VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT,
 };
 pub use launchers::{
-    select_vulkan_policy_a_tiers, Bf16TwoPlaneBatchLinearItem, Bf16TwoPlaneScratchPool, VulkanBackend,
+    Bf16TwoPlaneBatchLinearItem, Bf16TwoPlaneScratchPool, VulkanBackend,
     VulkanLaunchTiming, VulkanMoeExpertEntry, VulkanMoeFamily, VulkanMoeProjDesc,
-    VulkanMoeSlabBuilder, VulkanSwizzledPlaneDispatch, BF16_TWO_PLANE_FUSED_MAX_N, BF16_TWO_PLANE_MAX_N_CHUNK, VK_MOE_AUX_BIAS, VK_MOE_AUX_CSR,
+    VulkanMoeSlabBuilder, BF16_TWO_PLANE_FUSED_MAX_N, BF16_TWO_PLANE_MAX_N_CHUNK, VK_MOE_AUX_BIAS, VK_MOE_AUX_CSR,
     VK_MOE_AUX_G_IDX, VK_MOE_AUX_PASSTHROUGH, VK_MOE_AUX_QZEROS, VK_MOE_AUX_SCALE,
     VK_MOE_AUX_STRICT, VK_MOE_AUX_TILE_DIR, VK_MOE_DOWN_DIRECT_WRITE_Y,
-    VK_MOE_DOWN_HAS_DOWN_SCALE, VK_MOE_DOWN_INDEX_BY_TOK, VK_MOE_DOWN_OUT_F32_DIRECT,
-    VK_MOE_DTYPE_TORCH_N1, VK_MOE_DTYPE_TORCH_STAGE_RNE, VK_MOE_EXPERT_WORDS,
-    VK_MOE_PROJ_FLAG_ACTIVE, VK_MOE_PROJ_FLAG_GPTQ_K_MAJOR, VK_MOE_PROJ_FLAG_HAS_UP_SWIGLU,
+    VK_MOE_DOWN_INDEX_BY_TOK,
+    VK_MOE_DTYPE_TORCH_N1, VK_MOE_DTYPE_TORCH_STAGE_RNE,
+    VK_MOE_PROJ_FLAG_ACTIVE, VK_MOE_PROJ_FLAG_HAS_UP_SWIGLU,
     VK_MOE_PROJ_FLAG_IS_PASSTHROUGH, VK_MOE_PROJ_WORDS, VK_MOE_W_BIAS_LO, VK_MOE_W_CSR_COL_IDX_LO,
     VK_MOE_W_CSR_VALS_LO, VK_MOE_W_CSR_ROW_OFF_LO, VK_MOE_W_DTYPES_PK, VK_MOE_W_GROUP_SIZE_PK,
     VK_MOE_W_G_IDX_LO, VK_MOE_W_K_COLS, VK_MOE_W_MC_PLAN_LO, VK_MOE_W_M_TOTAL_ROWS,
@@ -244,7 +245,7 @@ mod tests {
             ("funnel_pass3_bf16_two_plane_draft_tier_b", 4, 16),
             ("funnel_pass3_bf16_two_plane_draft_tier_c", 4, 16),
             ("funnel_pass3_bf16_two_plane_pass2a_max_lb", 4, 16),
-            ("funnel_pass3_bf16_two_plane_pass2b_filter", 6, 16),
+            ("funnel_pass3_bf16_two_plane_pass2b_filter", 6, 20),
             ("gemv_passthrough_native_bf16_two_plane_tier_b", 3, 24),
             ("gemv_passthrough_native_bf16_two_plane_tier_c", 3, 24),
             ("conv3d_nd_im2col_gather_bf16_two_plane", 3, 32),

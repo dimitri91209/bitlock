@@ -1,0 +1,325 @@
+// SPDX-License-Identifier: Apache-2.0
+// Production-Spec Stage E `funnel_pass2_filter.comp` (Layout D, 112 B PC, SpecId 0..5)
+//   - 100% Pure Integer Core Vulkan 1.3 (0 OpTypeFloat, 0 Div, 0 Int64, 0 OpCapability DotProduct)
+//   - Subgroup-size agnostic (`S in {8, 16, 32, 64, 128}`: `smem_sg_max[32]` supports WG <= 256 at S = 8)
+//   - Exact 16-sub-block Cauchy-Schwarz (`4` pure-ALU packed 4x8 unsigned dots/row, dot16 <= 1,040,400 < 2^20)
+//     with exact directed FP32 floor (lower bound) & ceil (upper bound) + Pass-1 0.5-ULP triangle margin.
+//   - Batch-deduplicated Phase 1 with per-row `tok_mask` (`wave111_batched_funnel_tok_mask_preshift_and_chunked_prefix_exact`):
+//       * Phase 0 (`grid = (ceil(M/(4*WG)), N, 1)`): per-token `active_max_lb_key` with exact `cur_lb` early-reject.
+//       * Phase 1 (`grid = (ceil(M/(4*WG)), 1, 1)`): reads `wn0..wn4` ONCE per row across all `tok in [0..N)`,
+//         compacts unique surviving rows via `subgroupBallot` (`1` atomic/wave), stores per-row active token
+//         bitmask in idle slot-1 (`surv_buf[16 + slot_stride + 16 + idx]`) for `N in [2..32]`, and writes
+//         `VkDispatchIndirectCommand { dedup_surv_count, 1, 1 }` at `surv_buf[0..2]`.
+#version 460
+#extension GL_KHR_shader_subgroup_basic      : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_ballot     : require
+#extension GL_EXT_control_flow_attributes    : require
+
+#include "common_abi.glsl"
+#include "sticky_i64_uvec2.glsl"
+
+NEXTGEN_DECLARE_LOCAL_SIZE_1D();
+
+// Layout D (FunnelFilterAndSpecControlLayout, 5 SSBOs)
+layout(std430, binding = 0) readonly buffer DraftLogitsBuf { uint data[]; } draft_logits;
+layout(std430, binding = 1) readonly buffer WeightBuf1     { uint data[]; } buf1;
+layout(std430, binding = 2) readonly buffer ActNormsBuf    { uint data[]; } act_norms;
+layout(std430, binding = 3) coherent buffer SurvivorBuf    { uint data[]; } surv_buf;
+layout(std430, binding = 4) buffer          SpecControlBuf { uint data[]; } spec_buf;
+
+// Up to 32 subgroups (WG = 256 at S = 8)
+shared uint smem_sg_max[32];
+
+// Bijective order-preserving mapping from IEEE-754 FP32 bits -> unsigned u32 (for exact atomicMax!)
+uint fp32_to_ordered_u32(uint f) {
+    if (f == 0x80000000u) f = 0u;
+    uint mask = (int(f) >> 31) | 0x80000000u;
+    return f ^ mask;
+}
+
+// Exact directed IEEE-754 FP32 rounding of StickyAccI64 (pure integer, 0 floats, 0 FTZ):
+//   round_to_pos_inf == false -> floor (<= exact, conservative lower bound)
+//   round_to_pos_inf == true  -> ceil  (>= exact, conservative upper bound)
+uint sticky_i64_to_fp32_directed(StickyAccI64 a, bool round_to_pos_inf) {
+    if ((a.flags & STICKY64_FLAG_NAN) != 0u) return 0x7FC00000u;
+    if ((a.flags & STICKY64_FLAG_POS_INF) != 0u) return 0x7F800000u;
+    if ((a.flags & STICKY64_FLAG_NEG_INF) != 0u) return 0xFF800000u;
+    if ((a.flags & STICKY64_FLAG_NONZERO) == 0u) return 0u;
+
+    uint neg  = a.flags & STICKY64_FLAG_SIGN;
+    uint sign = neg << 31u;
+    bool round_away = (neg == 0u) ? round_to_pos_inf : !round_to_pos_inf;
+
+    int msb = u64_msb(a.mag);
+    int biased_exp = a.exp2 + msb + 127;
+    if (biased_exp >= 255) {
+        return sign | (round_away ? 0x7F800000u : 0x7F7FFFFFu);
+    }
+
+    int target_shift = msb - 23;
+    if (biased_exp <= 0) {
+        target_shift += (1 - biased_exp);
+        biased_exp = 0;
+    }
+
+    uint sig = 0u;
+    bool inexact = false;
+    if (target_shift > 0) {
+        uint sh = uint(target_shift);
+        if (sh >= 64u) {
+            sig = 0u;
+            inexact = (a.mag.x | a.mag.y) != 0u;
+        } else if (sh >= 32u) {
+            uint s = sh - 32u;
+            sig = a.mag.y >> s;
+            uint hi_drop = (s == 0u) ? 0u : (a.mag.y << (32u - s));
+            inexact = (a.mag.x | hi_drop) != 0u;
+        } else {
+            sig = (a.mag.x >> sh) | (a.mag.y << (32u - sh));
+            inexact = (a.mag.x << (32u - sh)) != 0u;
+        }
+    } else {
+        sig = a.mag.x << uint(-target_shift);
+    }
+
+    if (inexact && round_away) {
+        sig += 1u;
+    }
+    if (biased_exp == 0) {
+        if (sig >= 0x800000u) {
+            biased_exp = 1;
+            sig &= 0x7FFFFFu;
+        }
+    } else {
+        if (sig >= 0x1000000u) {
+            sig >>= 1u;
+            biased_exp += 1;
+            if (biased_exp >= 255) {
+                return sign | (round_away ? 0x7F800000u : 0x7F7FFFFFu);
+            }
+        }
+        sig &= 0x7FFFFFu;
+    }
+    return sign | (uint(biased_exp) << 23u) | sig;
+}
+
+StickyAccI64 build_err_bound(
+    uint draft_f32,
+    StickyAccI64 d_acc,
+    uint wn0, uint wn1, uint wn2, uint wn3, int shift_w,
+    uint ax0, uint ax1, uint ax2, uint ax3, int shift_x,
+    bool act_nonfin
+) {
+    StickyAccI64 err_acc = sticky_i64_zero();
+    if (act_nonfin || shift_w == 0x7FFF) {
+        err_acc.flags = STICKY64_FLAG_POS_INF;
+        return err_acc;
+    }
+    uint dot16 = packed_4x8_unsigned_dot_alu(wn0, ax0)
+               + packed_4x8_unsigned_dot_alu(wn1, ax1)
+               + packed_4x8_unsigned_dot_alu(wn2, ax2)
+               + packed_4x8_unsigned_dot_alu(wn3, ax3);
+    if (dot16 != 0u) {
+        err_acc.mag   = uvec2(dot16, 0u);
+        err_acc.exp2  = shift_w + shift_x;
+        err_acc.flags = STICKY64_FLAG_NONZERO;
+    }
+    uint d_exp_f = (draft_f32 >> 23u) & 0xFFu;
+    if (d_exp_f < 0xFFu && (d_acc.flags & STICKY64_FLAG_NONZERO) != 0u) {
+        StickyAccI64 half_ulp;
+        half_ulp.mag   = uvec2(1u, 0u);
+        half_ulp.exp2  = (d_exp_f == 0u) ? -150 : (int(d_exp_f) - 151);
+        half_ulp.flags = STICKY64_FLAG_NONZERO;
+        err_acc = sticky_merge_i64(err_acc, half_ulp);
+    }
+    return err_acc;
+}
+
+void main() {
+    uint base_row = gl_WorkGroupID.x * (SPEC_LOCAL_SIZE_X * 4u) + gl_LocalInvocationID.x;
+    bool is_filter_phase = (pc.flags & PC_FLAG_IS_FUNNEL_PASS3) != 0u;
+    uint slot_stride     = pc.num_experts_or_survivors;
+
+    if (!is_filter_phase) {
+        // Phase 0 (`grid = (ceil(M/(4*WG)), N, 1)`): compute per-token active_max_lb_key.
+        uint tok = gl_WorkGroupID.y;
+        if (tok >= pc.N) return;
+        uint tok_base     = 16u + tok * slot_stride;
+        uint act_base     = tok * 5u;
+        uint ax0          = act_norms.data[act_base + 0u];
+        uint ax1          = act_norms.data[act_base + 1u];
+        uint ax2          = act_norms.data[act_base + 2u];
+        uint ax3          = act_norms.data[act_base + 3u];
+        int  shift_x      = (int(act_norms.data[act_base + 4u]) << 16) >> 16;
+        bool act_nonfin   = (shift_x == 0x7FFF);
+        uint row_base_tok = tok * pc.out_row_stride_u32;
+        uint local_lb_key = 0u;
+
+        [[dont_unroll]]
+        for (uint r_it = 0u; r_it < 4u; ++r_it) {
+            uint row = base_row + r_it * SPEC_LOCAL_SIZE_X;
+            if (row >= pc.M) break;
+
+            uint draft_f32 = draft_logits.data[row_base_tok + row];
+            bool skip_phase0 = false;
+            if (!act_nonfin) {
+                uint cur_lb = max(subgroupBroadcastFirst(surv_buf.data[tok_base + 0u]), local_lb_key);
+                bool d_is_nan = (((draft_f32 >> 23u) & 0xFFu) == 0xFFu) && ((draft_f32 & 0x7FFFFFu) != 0u);
+                if (d_is_nan || (cur_lb != 0u && fp32_to_ordered_u32(draft_f32) <= cur_lb)) {
+                    skip_phase0 = true;
+                }
+            }
+            if (!skip_phase0) {
+                StickyAccI64 d_acc = sticky_i64_from_fp32_bits(draft_f32);
+                uint wn_base = pc.funnel_norms_word_off + row * 5u;
+                uint wn0 = buf1.data[wn_base + 0u];
+                uint wn1 = buf1.data[wn_base + 1u];
+                uint wn2 = buf1.data[wn_base + 2u];
+                uint wn3 = buf1.data[wn_base + 3u];
+                int  shift_w = (int(buf1.data[wn_base + 4u]) << 16) >> 16;
+
+                StickyAccI64 err_acc = build_err_bound(
+                    draft_f32, d_acc, wn0, wn1, wn2, wn3, shift_w, ax0, ax1, ax2, ax3, shift_x, act_nonfin
+                );
+                StickyAccI64 neg_err = err_acc;
+                if ((neg_err.flags & STICKY64_FLAG_NONZERO) != 0u) {
+                    neg_err.flags ^= STICKY64_FLAG_SIGN;
+                } else if ((neg_err.flags & STICKY64_FLAG_POS_INF) != 0u) {
+                    neg_err.flags = STICKY64_FLAG_NEG_INF;
+                }
+                StickyAccI64 lb_acc = sticky_merge_i64(d_acc, neg_err);
+                uint lb_f32 = sticky_i64_to_fp32_directed(lb_acc, false);
+                if (!(((lb_f32 >> 23u) & 0xFFu) == 0xFFu && (lb_f32 & 0x7FFFFFu) != 0u)) {
+                    local_lb_key = max(local_lb_key, fp32_to_ordered_u32(lb_f32));
+                }
+            }
+        }
+
+        uint sg_m = subgroupMax(local_lb_key);
+        if (subgroupElect()) {
+            smem_sg_max[gl_SubgroupID] = sg_m;
+        }
+        barrier();
+        if (gl_LocalInvocationID.x == 0u) {
+            uint wg_m = 0u;
+            [[dont_unroll]] for (uint s = 0u; s < gl_NumSubgroups; ++s) {
+                wg_m = max(wg_m, smem_sg_max[s]);
+            }
+            atomicMax(surv_buf.data[tok_base + 0u], wg_m);
+            memoryBarrierBuffer();
+            uint done = atomicAdd(surv_buf.data[tok_base + 2u], 1u) + 1u;
+            if (done == gl_NumWorkGroups.x) {
+                surv_buf.data[tok_base + 5u] = atomicExchange(surv_buf.data[tok_base + 0u], 0u);
+                atomicExchange(surv_buf.data[tok_base + 2u], 0u);
+                if (tok == 0u) {
+                    atomicExchange(surv_buf.data[0u], 0u);
+                    surv_buf.data[1u] = 1u;
+                    surv_buf.data[2u] = 1u;
+                }
+            }
+        }
+    } else {
+        // Phase 1 (`grid = (ceil(M/(4*WG)), 1, 1)`): batch-deduplicated survivor compaction + per-row tok_mask.
+        if (gl_WorkGroupID.y != 0u || pc.N == 0u) return;
+        uint dedup_base = 16u;
+        uint max_cap = (slot_stride > 16u) ? (slot_stride - 16u) : 0u;
+        bool use_tok_mask = (pc.N >= 2u && pc.N <= 32u);
+        uint all_toks_mask = (pc.N >= 32u) ? 0xFFFFFFFFu : ((1u << pc.N) - 1u);
+
+        [[dont_unroll]]
+        for (uint r_it = 0u; r_it < 4u; ++r_it) {
+            uint row = base_row + r_it * SPEC_LOCAL_SIZE_X;
+            bool keep = false;
+            uint tok_mask = 0u;
+            if (row < pc.M) {
+                uint wn_base = pc.funnel_norms_word_off + row * 5u;
+                uint wn0 = buf1.data[wn_base + 0u];
+                uint wn1 = buf1.data[wn_base + 1u];
+                uint wn2 = buf1.data[wn_base + 2u];
+                uint wn3 = buf1.data[wn_base + 3u];
+                int  shift_w = (int(buf1.data[wn_base + 4u]) << 16) >> 16;
+
+                if (shift_w == 0x7FFF) {
+                    keep = true;
+                    tok_mask = all_toks_mask;
+                } else {
+                    [[dont_unroll]]
+                    for (uint t = 0u; t < pc.N; ++t) {
+                        uint act_base = t * 5u;
+                        int  shift_x  = (int(act_norms.data[act_base + 4u]) << 16) >> 16;
+                        bool tok_surv = false;
+                        if (shift_x == 0x7FFF) {
+                            tok_surv = true;
+                        } else {
+                            uint draft_f32 = draft_logits.data[t * pc.out_row_stride_u32 + row];
+                            uint max_lb_key = surv_buf.data[16u + t * slot_stride + 5u];
+                            bool d_is_nan = (((draft_f32 >> 23u) & 0xFFu) == 0xFFu) && ((draft_f32 & 0x7FFFFFu) != 0u);
+                            if (d_is_nan || fp32_to_ordered_u32(draft_f32) >= max_lb_key) {
+                                tok_surv = true;
+                            } else {
+                                StickyAccI64 d_acc = sticky_i64_from_fp32_bits(draft_f32);
+                                uint ax0 = act_norms.data[act_base + 0u];
+                                uint ax1 = act_norms.data[act_base + 1u];
+                                uint ax2 = act_norms.data[act_base + 2u];
+                                uint ax3 = act_norms.data[act_base + 3u];
+                                StickyAccI64 err_acc = build_err_bound(
+                                    draft_f32, d_acc, wn0, wn1, wn2, wn3, shift_w, ax0, ax1, ax2, ax3, shift_x, false
+                                );
+                                StickyAccI64 ub_acc = sticky_merge_i64(d_acc, err_acc);
+                                uint ub_f32 = sticky_i64_to_fp32_directed(ub_acc, true);
+                                bool is_nan = (((ub_f32 >> 23u) & 0xFFu) == 0xFFu) && ((ub_f32 & 0x7FFFFFu) != 0u);
+                                if (is_nan || fp32_to_ordered_u32(ub_f32) >= max_lb_key) {
+                                    tok_surv = true;
+                                }
+                            }
+                        }
+                        if (tok_surv) {
+                            keep = true;
+                            if (use_tok_mask) {
+                                tok_mask |= (1u << t);
+                            } else {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Subgroup-ballot compaction (`1` global atomic per wave, `0` divergent threads!)
+            uvec4 kb = subgroupBallot(keep);
+            uint sg_cnt = subgroupBallotBitCount(kb);
+            if (sg_cnt > 0u) {
+                uint base_idx = 0u;
+                if (subgroupElect()) {
+                    base_idx = atomicAdd(surv_buf.data[dedup_base + 1u], sg_cnt);
+                }
+                base_idx = subgroupBroadcastFirst(base_idx);
+                if (keep) {
+                    uint idx = base_idx + subgroupBallotExclusiveBitCount(kb);
+                    if (idx < max_cap) {
+                        surv_buf.data[dedup_base + 16u + idx] = row;
+                        if (use_tok_mask) {
+                            surv_buf.data[dedup_base + slot_stride + 16u + idx] = tok_mask;
+                        }
+                    }
+                }
+            }
+        }
+
+        barrier();
+        memoryBarrierBuffer();
+        if (gl_LocalInvocationID.x == 0u) {
+            uint done = atomicAdd(surv_buf.data[dedup_base + 3u], 1u) + 1u;
+            if (done == gl_NumWorkGroups.x) {
+                uint raw_cnt = atomicExchange(surv_buf.data[dedup_base + 1u], 0u);
+                uint cnt = min(raw_cnt, max_cap);
+                surv_buf.data[dedup_base + 4u] = cnt;
+                surv_buf.data[0u] = cnt;
+                surv_buf.data[1u] = 1u;
+                surv_buf.data[2u] = 1u;
+                atomicExchange(surv_buf.data[dedup_base + 3u], 0u);
+            }
+        }
+    }
+}

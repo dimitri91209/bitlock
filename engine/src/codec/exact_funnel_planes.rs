@@ -155,35 +155,6 @@ impl ExactFunnelMatrix {
         }
     }
 
-    /// Reconstruct the quantized `VRAM` `Plane-A` weights of `row` (`q_hi8 * 2^(emax - 133)`) for diagnostics.
-    ///
-    /// Used by: `ExactFunnel` unit/integration tests.
-    /// Calls: None.
-    pub fn reconstruct_plane_a_row_f64(&self, row: usize) -> Vec<f64> {
-        assert!(row < self.m as usize);
-        let k = self.k as usize;
-        let num_blks = k / 16;
-        let qwords_per_row = k / 4;
-        let mut out = vec![0.0_f64; k];
-        for blk in 0..num_blks {
-            let e_idx = row * num_blks + blk;
-            let emax = (self.plane_a_exp_max_packed[e_idx >> 2] >> ((e_idx & 3) << 3)) & 0xFF;
-            if emax == 0 {
-                continue;
-            }
-            let scale = 2.0_f64.powi((emax as i32) - 133);
-            let qp = &self.plane_a_i8_packed[row * qwords_per_row + blk * 4..];
-            for w_idx in 0..4 {
-                let qw = qp[w_idx];
-                for b in 0..4 {
-                    let qv = (((qw >> (8 * b)) & 0xFF) as u8) as i8 as f64;
-                    out[blk * 16 + w_idx * 4 + b] = qv * scale;
-                }
-            }
-        }
-        out
-    }
-
     /// Evaluate the exact double-precision inner product `dot_f64(w_exact[row], x)` for surviving
     /// candidate row `row` directly from host `Plane-B`.
     ///

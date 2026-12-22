@@ -1,0 +1,58 @@
+// SPDX-License-Identifier: Apache-2.0
+// Production-Spec MoE `moe_combine_sticky_i32.comp` (Layout B, 112 B PC, SpecId 0..5, Core Rule 14)
+//   - 100% Pure Integer Core Vulkan 1.3 (0 OpTypeFloat, 0 OpUDiv/OpUMod, 0 Int64, 0 i64 over-promotion)
+//   - Exact StickyAccI32 single-step BF16 RNE combine for OLMoE / bounded top_k <= 8 (ACCUMULATOR_WIDTH_REFERENCE.md §3.1)
+#version 460
+#extension GL_EXT_control_flow_attributes : require
+
+#include "common_abi.glsl"
+#include "sticky_i32.glsl"
+
+NEXTGEN_DECLARE_LOCAL_SIZE_1D();
+
+// Layout B (6 SSBOs)
+layout(std430, binding = 0) readonly  buffer ExpertOutBuf  { uint data[]; } exp_out;
+layout(std430, binding = 1) readonly  buffer SharedExpBuf  { uint data[]; } shared_out;
+layout(std430, binding = 2) readonly  buffer RouterWBuf    { uint data[]; } router_w;
+layout(std430, binding = 3) readonly  buffer UnusedBuf3    { uint data[]; } unused_buf3;
+layout(std430, binding = 4) writeonly buffer OutCombined   { uint data[]; } out_buf;
+layout(std430, binding = 5) readonly  buffer UnusedBuf5    { uint data[]; } unused_buf5;
+
+void main() {
+    uint pair_idx = gl_WorkGroupID.x * SPEC_LOCAL_SIZE_X + gl_LocalInvocationID.x;
+    uint tok      = gl_WorkGroupID.y;
+    uint col0     = pair_idx << 1u;
+    if (col0 >= pc.M || tok >= pc.N) return;
+
+    uint top_k = pc.num_experts_or_survivors;
+    bool has_shared = (pc.flags & PC_FLAG_HAS_BIAS) != 0u;
+    uint packed_out = 0u;
+
+    [[dont_unroll]] for (uint h = 0u; h < 2u; ++h) {
+        uint col = col0 + h;
+        uint bf16_bits = 0u;
+        if (col < pc.M) {
+            StickyAccI32 acc = sticky_i32_zero();
+            [[dont_unroll]] for (uint k = 0u; k < top_k; ++k) {
+                uint rw_idx = tok * top_k + k;
+                uint rw_w   = router_w.data[rw_idx >> 1u];
+                uint rw16   = (rw_w >> ((rw_idx & 1u) << 4u)) & 0xFFFFu;
+
+                uint eo_base = (tok * top_k + k) * pc.out_row_stride_u32;
+                uint eo_w    = exp_out.data[eo_base + pair_idx];
+                uint eo16    = (eo_w >> (h << 4u)) & 0xFFFFu;
+
+                acc = sticky_merge_i32(acc, sticky_i32_from_bf16_product(eo16, rw16));
+            }
+            if (has_shared) {
+                uint sh_w  = shared_out.data[tok * pc.out_row_stride_u32 + pair_idx];
+                uint sh16  = (sh_w >> (h << 4u)) & 0xFFFFu;
+                acc = sticky_merge_i32(acc, sticky_i32_from_bf16_bits(sh16));
+            }
+            bf16_bits = sticky_i32_to_bf16_rne(acc);
+        }
+        packed_out |= (bf16_bits << (h << 4u));
+    }
+
+    out_buf.data[(pc.token_offset + tok) * pc.out_row_stride_u32 + pair_idx] = packed_out;
+}

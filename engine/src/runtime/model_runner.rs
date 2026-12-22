@@ -81,6 +81,7 @@ use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::ptr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -132,6 +133,64 @@ const _: () = {
     assert!(offset_of!(Lsi4ModelRunnerInfo, weight_vram_bytes) == 40);
     assert!(offset_of!(Lsi4ModelRunnerInfo, checkpoint_disk_bytes) == 48);
 };
+
+/// Reason autoregressive streaming generation stopped.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FinishReason {
+    /// Hit one of `eos_token_ids`.
+    Stop,
+    /// Reached `max_new_tokens` or `max_seq_len`.
+    Length,
+    /// Cancelled via `cancel_flag` or `on_token` returning `false`.
+    Abort,
+}
+
+impl FinishReason {
+    /// OpenAI-compatible `finish_reason` string.
+    #[inline]
+    pub fn as_openai_str(self) -> &'static str {
+        match self {
+            Self::Stop => "stop",
+            Self::Length => "length",
+            Self::Abort => "abort",
+        }
+    }
+}
+
+/// Result and telemetry returned by `Lsi4ModelRunner::generate_greedy_stream*`.
+#[derive(Clone, Debug)]
+pub struct StreamGenerateResult {
+    /// All generated token IDs (including a matching EOS token when `finish_reason == Stop`).
+    pub generated_tokens: Vec<u32>,
+    /// Total prompt token count (`prompt_ids.len()`).
+    pub prompt_tokens: u32,
+    /// Number of emitted completion tokens (`generated_tokens.len()`).
+    pub completion_tokens: u32,
+    /// Elapsed wall-clock milliseconds for prefill (`0.0` if aborted before prefill).
+    pub prefill_ms: f64,
+    /// Elapsed wall-clock milliseconds for autoregressive decode steps after prefill.
+    pub decode_ms: f64,
+    /// Decode throughput (`max(completion_tokens - 1, 0) * 1000 / decode_ms`).
+    pub decode_tok_s: f64,
+    /// Why generation terminated (`Stop`, `Length`, or `Abort`).
+    pub finish_reason: FinishReason,
+}
+
+/// Active KV-cache geometry and native dtype metadata for disk checkpointing and UI display.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct KvCacheGeometry {
+    pub num_layers: u32,
+    pub num_kv_heads: u32,
+    pub head_dim: u32,
+    /// `LSI4_DTYPE_*` (`BF16 = 1`, `F16 = 2`, `F32 = 3`).
+    pub kv_dtype: u8,
+    pub kv_dtype_bytes: u32,
+    pub max_seq_len: u32,
+    /// Canonical linear per-token record size: `2 * num_layers * num_kv_heads * head_dim * kv_dtype_bytes`.
+    pub tok_record_bytes: u64,
+    pub rope_theta_bits: u32,
+    pub rms_norm_eps_bits: u32,
+}
 
 /// Result of greedy autoregressive generation on GPU (`0` intra-layer host syncs).
 #[derive(Clone, Debug)]
@@ -5126,6 +5185,7 @@ struct ModelRunnerCore<B: BackendRunnerOps> {
     vlm_frontend: Option<VlmFrontend<B>>,
     audio_frontend: Option<AudioFrontend<B>>,
     can_bf16_self_spec: bool,
+    spec_enabled: AtomicBool,
     spec_k_draft: u32,
     ws: Mutex<ModelWorkspace<B>>,
 }
@@ -5227,14 +5287,14 @@ fn alloc_workspace<B: GpuBackboneBackend>(
         up_buf: b.alloc_zero_buf("up", (n_max * inter * eb).max(16))?,
         inter_buf: b.alloc_zero_buf("inter", (n_max * inter * eb).max(16))?,
         mlp_out_buf: b.alloc_zero_buf("mlp_out", (n_max * h * eb).max(16))?,
-        router_logits_buf: b.alloc_zero_buf("router_logits", (n_max * n_exp * eb).max(16))?,
+        router_logits_buf: b.alloc_zero_buf("router_logits", (n_max * n_exp * 4).max(16))?,
         top_ids_buf: b.alloc_zero_buf("top_ids", (n_max * top_k * 4).max(16))?,
         top_w_buf: b.alloc_zero_buf("top_w", (n_max * top_k * 4).max(16))?,
         shared_inter_buf: b.alloc_zero_buf("shared_inter", (n_max * inter * eb).max(16))?,
         shared_out_buf: b.alloc_zero_buf("shared_out", (n_max * h * eb).max(16))?,
         shared_gate_buf: b.alloc_zero_buf("shared_gate", (n_max * eb).max(16))?,
         last_hidden_buf: b.alloc_zero_buf("last_hidden", (16 * h * eb).max(16))?,
-        logits_buf: b.alloc_zero_buf("logits", (16 * cfg.vocab_size * eb).max(16))?,
+        logits_buf: b.alloc_zero_buf("logits", (16 * cfg.vocab_size * 4).max(16))?,
         decode_graph_chunks: Vec::new(),
         spec_decode_graph: None,
         spec_tail_graphs: std::array::from_fn(|_| None),
@@ -5993,6 +6053,7 @@ impl<B: BackendRunnerOps> ModelRunnerCore<B> {
             vlm_frontend,
             audio_frontend,
             can_bf16_self_spec,
+            spec_enabled: AtomicBool::new(true),
             spec_k_draft,
             ws: Mutex::new(ws),
         })
@@ -6599,7 +6660,40 @@ impl<B: BackendRunnerOps> ModelRunnerCore<B> {
                     let r_logits = backend.buf_slice(&workspace.router_logits_buf);
                     let t_ids = backend.buf_slice(&workspace.top_ids_buf);
                     let t_w = backend.buf_slice(&workspace.top_w_buf);
-                    run_lin(recorder, router_gate, mlp_norm_s, r_logits)?;
+                    if draft_plane_a {
+                        backend.record_linear_draft(
+                            &self.rt,
+                            recorder,
+                            router_gate,
+                            mlp_norm_s,
+                            r_logits,
+                            act_dtype,
+                            LSI4_DTYPE_F32,
+                            n_tokens,
+                        )?;
+                    } else if use_prefill_gemm {
+                        backend.record_linear_prefill(
+                            &self.rt,
+                            recorder,
+                            router_gate,
+                            mlp_norm_s,
+                            r_logits,
+                            act_dtype,
+                            LSI4_DTYPE_F32,
+                            n_tokens,
+                        )?;
+                    } else {
+                        backend.record_linear(
+                            &self.rt,
+                            recorder,
+                            router_gate,
+                            mlp_norm_s,
+                            r_logits,
+                            act_dtype,
+                            LSI4_DTYPE_F32,
+                            n_tokens,
+                        )?;
+                    }
                     backend.record_barrier(recorder);
                     backend.record_moe_router_or_argmax(
                         recorder,
@@ -6611,7 +6705,7 @@ impl<B: BackendRunnerOps> ModelRunnerCore<B> {
                         n_tokens,
                         self.cfg.num_local_experts as u32,
                         self.cfg.num_experts_per_tok as u32,
-                        act_dtype,
+                        LSI4_DTYPE_F32,
                         u32::from(self.cfg.norm_topk_prob),
                         0,
                         0,
@@ -7253,7 +7347,7 @@ impl<B: BackendRunnerOps> ModelRunnerCore<B> {
             b.buf_slice(&ws.last_hidden_buf),
             b.buf_slice(&ws.logits_buf),
             dt,
-            dt,
+            LSI4_DTYPE_F32,
             1,
         )?;
         b.record_barrier(rec);
@@ -7267,7 +7361,7 @@ impl<B: BackendRunnerOps> ModelRunnerCore<B> {
             1, // pos_inc = 1
             self.cfg.vocab_size as u32,
             1,
-            dt,
+            LSI4_DTYPE_F32,
             2, // bit1 = advance state_buf[0] & state_buf[1]
             0,
             max_gen_tokens,
@@ -7315,24 +7409,44 @@ impl<B: BackendRunnerOps> ModelRunnerCore<B> {
         prompt_ids: &[u32],
         max_gen_tokens: u32,
     ) -> Result<f64, String> {
+        self.run_prefill_from_pos(b, ws, prompt_ids, 0, max_gen_tokens)
+    }
+
+    fn run_prefill_from_pos(
+        &self,
+        b: &B,
+        ws: &mut ModelWorkspace<B>,
+        prompt_ids: &[u32],
+        start_kv_pos: u32,
+        max_gen_tokens: u32,
+    ) -> Result<f64, String> {
         let p_len = prompt_ids.len();
         if p_len == 0 {
             return Err("prompt_ids must be non-empty".to_string());
         }
-        if p_len > ws.max_seq_len {
+        let end_pos = (start_kv_pos as usize)
+            .checked_add(p_len)
+            .ok_or_else(|| "prompt KV position overflow".to_string())?;
+        if end_pos > ws.max_seq_len {
             return Err(format!(
-                "prompt length {} exceeds max_seq_len {}",
-                p_len, ws.max_seq_len
+                "prompt range [{}..{}) exceeds max_seq_len {}",
+                start_kv_pos, end_pos, ws.max_seq_len
             ));
         }
         if p_len > ws.max_prefill_n {
             let new_n = p_len.next_power_of_two().min(ws.max_seq_len);
+            if start_kv_pos > 0 {
+                return Err(format!(
+                    "prefill tail length {} exceeds allocated max_prefill_n {} while reusing KV prefix {}",
+                    p_len, ws.max_prefill_n, start_kv_pos
+                ));
+            }
             *ws = alloc_workspace(b, &self.cfg, ws.max_seq_len, new_n)?;
         }
 
         let t0 = Instant::now();
         b.write_buf(&ws.prompt_ids_buf, 0, bytemuck::cast_slice(prompt_ids))?;
-        let init_state: [u32; 4] = [0, 0, prompt_ids[p_len - 1], 0];
+        let init_state: [u32; 4] = [start_kv_pos, 0, prompt_ids[p_len - 1], 0];
         b.write_buf(&ws.decode_state_buf, 0, bytemuck::cast_slice(&init_state))?;
 
         let dt = self.cfg.act_dtype;
@@ -7357,7 +7471,10 @@ impl<B: BackendRunnerOps> ModelRunnerCore<B> {
         }
 
         // Step B: Optional multimodal frontend (`UniversalVlm`/`UniversalAudio`, when prompt_len > 1)
-        if p_len > 1 && (self.vlm_frontend.is_some() || self.audio_frontend.is_some()) {
+        if p_len > 1
+            && start_kv_pos == 0
+            && (self.vlm_frontend.is_some() || self.audio_frontend.is_some())
+        {
             self.run_multimodal_prefill_frontend(b, ws, prompt_ids[0], p_len as u32)?;
         }
 
@@ -7392,7 +7509,7 @@ impl<B: BackendRunnerOps> ModelRunnerCore<B> {
                     &mut rec,
                     p_len as u32,
                     false,
-                    0,
+                    start_kv_pos,
                     l_start..l_end,
                 )?;
                 b.submit_eager_and_wait(rec)?;
@@ -7406,7 +7523,7 @@ impl<B: BackendRunnerOps> ModelRunnerCore<B> {
                     &mut rec,
                     p_len as u32,
                     false,
-                    0,
+                    start_kv_pos,
                     l_start..total_layers,
                 )?;
             }
@@ -7457,7 +7574,7 @@ impl<B: BackendRunnerOps> ModelRunnerCore<B> {
                 b.buf_slice(&ws.last_hidden_buf),
                 b.buf_slice(&ws.logits_buf),
                 dt,
-                dt,
+                LSI4_DTYPE_F32,
                 1,
             )?;
             b.record_barrier(&mut rec);
@@ -7471,7 +7588,7 @@ impl<B: BackendRunnerOps> ModelRunnerCore<B> {
                 p_len as u32, // advances state[0] from 0 -> p_len, state[1] from 0 -> 1
                 self.cfg.vocab_size as u32,
                 1,
-                dt,
+                LSI4_DTYPE_F32,
                 2,
                 0,
                 max_gen_tokens,
@@ -7623,7 +7740,7 @@ impl<B: BackendRunnerOps> ModelRunnerCore<B> {
                 b.buf_slice(&ws.last_hidden_buf),
                 b.buf_slice(&ws.logits_buf),
                 dt,
-                dt,
+                LSI4_DTYPE_F32,
                 1,
             )?;
             b.record_barrier(rec);
@@ -7638,7 +7755,7 @@ impl<B: BackendRunnerOps> ModelRunnerCore<B> {
                 1,
                 self.cfg.vocab_size as u32,
                 s,
-                dt,
+                LSI4_DTYPE_F32,
                 draft_flags,
                 0,
                 max_gen_tokens,
@@ -7713,7 +7830,7 @@ impl<B: BackendRunnerOps> ModelRunnerCore<B> {
             b.buf_slice(&ws.last_hidden_buf),
             b.buf_slice(&ws.logits_buf),
             dt,
-            dt,
+            LSI4_DTYPE_F32,
             n_ver,
         )?;
         b.record_barrier(rec);
@@ -7727,7 +7844,7 @@ impl<B: BackendRunnerOps> ModelRunnerCore<B> {
             n_ver,
             self.cfg.vocab_size as u32,
             1,
-            dt,
+            LSI4_DTYPE_F32,
             0,
             0,
             max_gen_tokens,
@@ -7954,10 +8071,9 @@ impl<B: BackendRunnerOps> ModelRunnerCore<B> {
         let prefill_ms = self.run_prefill(b, &mut ws, prompt_ids, max_gen)?;
 
         let first_step_logits = if return_first_logits {
-            let dt = self.cfg.act_dtype;
-            let logits_bytes = dtype_byte_len(dt, self.cfg.vocab_size);
+            let logits_bytes = dtype_byte_len(LSI4_DTYPE_F32, self.cfg.vocab_size);
             let raw = read_buf_vec(b, &ws.logits_buf, 0, logits_bytes)?;
-            Some(decode_host_f32_vec(&raw, dt, self.cfg.vocab_size))
+            Some(decode_host_f32_vec(&raw, LSI4_DTYPE_F32, self.cfg.vocab_size))
         } else {
             None
         };
@@ -7992,6 +8108,390 @@ impl<B: BackendRunnerOps> ModelRunnerCore<B> {
             prefill_ms,
             decode_ms,
         })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn generate_greedy_stream_with_prefix<F>(
+        &self,
+        b: &B,
+        prompt_ids: &[u32],
+        kv_prefix_len: u32,
+        max_new_tokens: u32,
+        eos_token_ids: &[u32],
+        use_graph: bool,
+        cancel_flag: Option<&AtomicBool>,
+        mut on_token: F,
+    ) -> Result<StreamGenerateResult, String>
+    where
+        F: FnMut(u32) -> bool,
+    {
+        if max_new_tokens == 0 {
+            return Ok(StreamGenerateResult {
+                generated_tokens: Vec::new(),
+                prompt_tokens: prompt_ids.len() as u32,
+                completion_tokens: 0,
+                prefill_ms: 0.0,
+                decode_ms: 0.0,
+                decode_tok_s: 0.0,
+                finish_reason: FinishReason::Length,
+            });
+        }
+        if cancel_flag.is_some_and(|f| f.load(Ordering::Relaxed)) {
+            return Ok(StreamGenerateResult {
+                generated_tokens: Vec::new(),
+                prompt_tokens: prompt_ids.len() as u32,
+                completion_tokens: 0,
+                prefill_ms: 0.0,
+                decode_ms: 0.0,
+                decode_tok_s: 0.0,
+                finish_reason: FinishReason::Abort,
+            });
+        }
+        let prefix_usize = kv_prefix_len as usize;
+        if prefix_usize >= prompt_ids.len() {
+            return Err(format!(
+                "kv_prefix_len ({}) must be strictly less than prompt_ids.len() ({})",
+                kv_prefix_len,
+                prompt_ids.len()
+            ));
+        }
+        let tail_ids = &prompt_ids[prefix_usize..];
+        let mut ws = self.ws.lock().unwrap();
+        let use_spec = self.can_bf16_self_spec && self.spec_enabled.load(Ordering::Relaxed);
+        let spec_needed_seq = prompt_ids.len() + (max_new_tokens as usize) + 20;
+        if use_spec && kv_prefix_len == 0 && spec_needed_seq > ws.max_seq_len {
+            let new_max_seq = (spec_needed_seq + 8).max(ws.max_seq_len);
+            *ws = alloc_workspace(b, &self.cfg, new_max_seq, ws.max_prefill_n)?;
+        }
+        let max_gen = (ws.max_seq_len as u32).max(max_new_tokens);
+        let prefill_ms =
+            self.run_prefill_from_pos(b, &mut ws, tail_ids, kv_prefix_len, max_gen)?;
+        if cancel_flag.is_some_and(|f| f.load(Ordering::Relaxed)) {
+            return Ok(StreamGenerateResult {
+                generated_tokens: Vec::new(),
+                prompt_tokens: prompt_ids.len() as u32,
+                completion_tokens: 0,
+                prefill_ms,
+                decode_ms: 0.0,
+                decode_tok_s: 0.0,
+                finish_reason: FinishReason::Abort,
+            });
+        }
+
+        let first_raw = read_buf_vec(b, &ws.gen_tokens_buf, 0, 4)?;
+        let first_tok = read_u32_le(&first_raw, 0);
+        let mut generated = Vec::with_capacity(max_new_tokens as usize);
+        generated.push(first_tok);
+        let keep_first = on_token(first_tok);
+        if eos_token_ids.contains(&first_tok) {
+            return Ok(StreamGenerateResult {
+                completion_tokens: generated.len() as u32,
+                generated_tokens: generated,
+                prompt_tokens: prompt_ids.len() as u32,
+                prefill_ms,
+                decode_ms: 0.0,
+                decode_tok_s: 0.0,
+                finish_reason: FinishReason::Stop,
+            });
+        }
+        if !keep_first || cancel_flag.is_some_and(|f| f.load(Ordering::Relaxed)) {
+            return Ok(StreamGenerateResult {
+                completion_tokens: generated.len() as u32,
+                generated_tokens: generated,
+                prompt_tokens: prompt_ids.len() as u32,
+                prefill_ms,
+                decode_ms: 0.0,
+                decode_tok_s: 0.0,
+                finish_reason: FinishReason::Abort,
+            });
+        }
+        if max_new_tokens == 1 {
+            return Ok(StreamGenerateResult {
+                completion_tokens: generated.len() as u32,
+                generated_tokens: generated,
+                prompt_tokens: prompt_ids.len() as u32,
+                prefill_ms,
+                decode_ms: 0.0,
+                decode_tok_s: 0.0,
+                finish_reason: FinishReason::Length,
+            });
+        }
+
+        let seq_room = (ws.max_seq_len as u32).saturating_sub(prompt_ids.len() as u32);
+        let target_gen = max_new_tokens.min(seq_room.saturating_add(1));
+        let rem_steps = target_gen.saturating_sub(1);
+        let mut cur_gen = 1u32;
+        let mut finish_reason = FinishReason::Length;
+
+        let t_dec = Instant::now();
+        if rem_steps > 0 {
+            if use_spec && rem_steps >= 3 {
+                if use_graph {
+                    self.ensure_spec_decode_graphs(b, &mut ws, max_gen)?;
+                }
+                let n_ver = self.spec_k_draft + 1;
+                'spec_loop: while cur_gen < target_gen {
+                    if cancel_flag.is_some_and(|f| f.load(Ordering::Relaxed)) {
+                        finish_reason = FinishReason::Abort;
+                        break 'spec_loop;
+                    }
+                    let rem = target_gen - cur_gen;
+                    if rem >= n_ver {
+                        if use_graph {
+                            let g = ws.spec_decode_graph.as_ref().unwrap();
+                            b.replay_graph_steps(g, 1)?;
+                        } else {
+                            let mut rec = b.begin_eager()?;
+                            self.record_spec_decode_cycle(
+                                b,
+                                &ws,
+                                &mut rec,
+                                self.spec_k_draft,
+                                max_gen,
+                            )?;
+                            b.submit_eager_and_wait(rec)?;
+                        }
+                    } else if rem >= 3 {
+                        let k_tail = (rem - 1).min(self.spec_k_draft);
+                        if use_graph {
+                            let tail_idx = k_tail as usize;
+                            if ws.spec_tail_graphs[tail_idx].is_none() {
+                                let g = self.capture_spec_cycle_graph_restoring_state(
+                                    b,
+                                    &mut ws,
+                                    k_tail,
+                                    max_gen,
+                                )?;
+                                ws.spec_tail_graphs[tail_idx] = Some(g);
+                            }
+                            let g = ws.spec_tail_graphs[tail_idx].as_ref().unwrap();
+                            b.replay_graph_steps(g, 1)?;
+                        } else {
+                            let mut rec = b.begin_eager()?;
+                            self.record_spec_decode_cycle(b, &ws, &mut rec, k_tail, max_gen)?;
+                            b.submit_eager_and_wait(rec)?;
+                        }
+                    } else if use_graph {
+                        self.ensure_decode_graph(b, &mut ws, max_gen)?;
+                        b.replay_graph_chunks(&ws.decode_graph_chunks, 1)?;
+                    } else {
+                        self.run_eager_decode_step(b, &ws, max_gen)?;
+                    }
+                    let st = read_buf_vec(b, &ws.decode_state_buf, 0, 8)?;
+                    let next_gen = read_u32_le(&st, 1).min(target_gen);
+                    if next_gen <= cur_gen {
+                        return Err(format!(
+                            "self-spec stream decode made no progress (cur_gen={}, next_gen={})",
+                            cur_gen, next_gen
+                        ));
+                    }
+                    let n_new = (next_gen - cur_gen) as usize;
+                    let raw_new = read_buf_vec(b, &ws.gen_tokens_buf, (cur_gen as u64) * 4, n_new * 4)?;
+                    for i in 0..n_new {
+                        let tok = read_u32_le(&raw_new, i);
+                        generated.push(tok);
+                        let keep = on_token(tok);
+                        if eos_token_ids.contains(&tok) {
+                            finish_reason = FinishReason::Stop;
+                            break 'spec_loop;
+                        }
+                        if !keep || cancel_flag.is_some_and(|f| f.load(Ordering::Relaxed)) {
+                            finish_reason = FinishReason::Abort;
+                            break 'spec_loop;
+                        }
+                    }
+                    cur_gen = next_gen;
+                }
+            } else {
+                if use_graph {
+                    self.ensure_decode_graph(b, &mut ws, max_gen)?;
+                }
+                while cur_gen < target_gen {
+                    if cancel_flag.is_some_and(|f| f.load(Ordering::Relaxed)) {
+                        finish_reason = FinishReason::Abort;
+                        break;
+                    }
+                    if use_graph {
+                        b.replay_graph_chunks(&ws.decode_graph_chunks, 1)?;
+                    } else {
+                        self.run_eager_decode_step(b, &ws, max_gen)?;
+                    }
+                    let raw_tok = read_buf_vec(b, &ws.gen_tokens_buf, (cur_gen as u64) * 4, 4)?;
+                    let tok = read_u32_le(&raw_tok, 0);
+                    generated.push(tok);
+                    cur_gen += 1;
+                    let keep = on_token(tok);
+                    if eos_token_ids.contains(&tok) {
+                        finish_reason = FinishReason::Stop;
+                        break;
+                    }
+                    if !keep || cancel_flag.is_some_and(|f| f.load(Ordering::Relaxed)) {
+                        finish_reason = FinishReason::Abort;
+                        break;
+                    }
+                }
+            }
+        }
+        let decode_ms = t_dec.elapsed().as_secs_f64() * 1000.0;
+        let dec_steps = generated.len().saturating_sub(1);
+        let decode_tok_s = if decode_ms > 0.0 && dec_steps > 0 {
+            (dec_steps as f64) * 1000.0 / decode_ms
+        } else {
+            0.0
+        };
+        Ok(StreamGenerateResult {
+            completion_tokens: generated.len() as u32,
+            generated_tokens: generated,
+            prompt_tokens: prompt_ids.len() as u32,
+            prefill_ms,
+            decode_ms,
+            decode_tok_s,
+            finish_reason,
+        })
+    }
+
+    fn prefill_tokens_only(&self, b: &B, tokens: &[u32], start_kv_pos: u32) -> Result<u32, String> {
+        let mut ws = self.ws.lock().unwrap();
+        let max_gen = ws.max_seq_len as u32;
+        let _ = self.run_prefill_from_pos(b, &mut ws, tokens, start_kv_pos, max_gen)?;
+        let raw = read_buf_vec(b, &ws.gen_tokens_buf, 0, 4)?;
+        Ok(read_u32_le(&raw, 0))
+    }
+
+    fn kv_cache_geometry(&self) -> KvCacheGeometry {
+        let ws = self.ws.lock().unwrap();
+        let eb = dtype_byte_len(self.cfg.act_dtype, 1) as u32;
+        let num_layers = self.cfg.num_hidden_layers as u32;
+        let num_kv_heads = self.cfg.num_key_value_heads as u32;
+        let head_dim = self.cfg.head_dim as u32;
+        let tok_record_bytes = 2u64
+            * (num_layers as u64)
+            * (num_kv_heads as u64)
+            * (head_dim as u64)
+            * (eb as u64);
+        KvCacheGeometry {
+            num_layers,
+            num_kv_heads,
+            head_dim,
+            kv_dtype: self.cfg.act_dtype,
+            kv_dtype_bytes: eb,
+            max_seq_len: ws.max_seq_len as u32,
+            tok_record_bytes,
+            rope_theta_bits: self.cfg.rope_theta.to_bits(),
+            rms_norm_eps_bits: self.cfg.norm_eps.to_bits(),
+        }
+    }
+
+    fn gather_kv_range(
+        &self,
+        b: &B,
+        start_tok: u32,
+        end_tok: u32,
+        dst: &mut [u8],
+    ) -> Result<(), String> {
+        let ws = self.ws.lock().unwrap();
+        let max_seq = ws.max_seq_len;
+        if start_tok > end_tok || (end_tok as usize) > max_seq {
+            return Err(format!(
+                "invalid KV gather range [{}..{}) for max_seq_len {}",
+                start_tok, end_tok, max_seq
+            ));
+        }
+        let n_tok = (end_tok - start_tok) as usize;
+        if n_tok == 0 {
+            return Ok(());
+        }
+        let eb = dtype_byte_len(self.cfg.act_dtype, 1);
+        let num_layers = self.cfg.num_hidden_layers;
+        let n_kv = self.cfg.num_key_value_heads;
+        let head_bytes = self.cfg.head_dim * eb;
+        let tok_record_bytes = 2 * num_layers * n_kv * head_bytes;
+        let need = n_tok
+            .checked_mul(tok_record_bytes)
+            .ok_or_else(|| "KV gather byte length overflow".to_string())?;
+        if dst.len() < need {
+            return Err(format!(
+                "KV gather buffer too small: got {} bytes, need {}",
+                dst.len(),
+                need
+            ));
+        }
+        let span_bytes = n_tok * head_bytes;
+        for layer in 0..num_layers {
+            for head in 0..n_kv {
+                let src_off = ((head * max_seq + start_tok as usize) * head_bytes) as u64;
+                let k_raw = read_buf_vec(b, &ws.k_caches[layer], src_off, span_bytes)?;
+                let v_raw = read_buf_vec(b, &ws.v_caches[layer], src_off, span_bytes)?;
+                let k_in_tok = (layer * 2 * n_kv + head) * head_bytes;
+                let v_in_tok = ((layer * 2 + 1) * n_kv + head) * head_bytes;
+                for t in 0..n_tok {
+                    let s = t * head_bytes;
+                    let d_base = t * tok_record_bytes;
+                    dst[d_base + k_in_tok..d_base + k_in_tok + head_bytes]
+                        .copy_from_slice(&k_raw[s..s + head_bytes]);
+                    dst[d_base + v_in_tok..d_base + v_in_tok + head_bytes]
+                        .copy_from_slice(&v_raw[s..s + head_bytes]);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn scatter_kv_range(
+        &self,
+        b: &B,
+        start_tok: u32,
+        end_tok: u32,
+        src: &[u8],
+    ) -> Result<(), String> {
+        let ws = self.ws.lock().unwrap();
+        let max_seq = ws.max_seq_len;
+        if start_tok > end_tok || (end_tok as usize) > max_seq {
+            return Err(format!(
+                "invalid KV scatter range [{}..{}) for max_seq_len {}",
+                start_tok, end_tok, max_seq
+            ));
+        }
+        let n_tok = (end_tok - start_tok) as usize;
+        if n_tok == 0 {
+            return Ok(());
+        }
+        let eb = dtype_byte_len(self.cfg.act_dtype, 1);
+        let num_layers = self.cfg.num_hidden_layers;
+        let n_kv = self.cfg.num_key_value_heads;
+        let head_bytes = self.cfg.head_dim * eb;
+        let tok_record_bytes = 2 * num_layers * n_kv * head_bytes;
+        let need = n_tok
+            .checked_mul(tok_record_bytes)
+            .ok_or_else(|| "KV scatter byte length overflow".to_string())?;
+        if src.len() < need {
+            return Err(format!(
+                "KV scatter buffer too small: got {} bytes, need {}",
+                src.len(),
+                need
+            ));
+        }
+        let span_bytes = n_tok * head_bytes;
+        let mut k_tmp = vec![0u8; span_bytes];
+        let mut v_tmp = vec![0u8; span_bytes];
+        for layer in 0..num_layers {
+            for head in 0..n_kv {
+                let dst_off = ((head * max_seq + start_tok as usize) * head_bytes) as u64;
+                let k_in_tok = (layer * 2 * n_kv + head) * head_bytes;
+                let v_in_tok = ((layer * 2 + 1) * n_kv + head) * head_bytes;
+                for t in 0..n_tok {
+                    let s_base = t * tok_record_bytes;
+                    let d = t * head_bytes;
+                    k_tmp[d..d + head_bytes]
+                        .copy_from_slice(&src[s_base + k_in_tok..s_base + k_in_tok + head_bytes]);
+                    v_tmp[d..d + head_bytes]
+                        .copy_from_slice(&src[s_base + v_in_tok..s_base + v_in_tok + head_bytes]);
+                }
+                b.write_buf(&ws.k_caches[layer], dst_off, &k_tmp)?;
+                b.write_buf(&ws.v_caches[layer], dst_off, &v_tmp)?;
+            }
+        }
+        Ok(())
     }
 
     fn benchmark_decode(
@@ -8096,8 +8596,311 @@ impl<B: BackendRunnerOps> ModelRunnerCore<B> {
 // 7. Public Top-Level `Lsi4ModelRunner` Handle
 // ============================================================================
 
+struct NextGenRunnerAdapter {
+    runner: crate::next_gen_runtime::transformer_runner::NextGenTransformerRunner,
+    info: Lsi4ModelRunnerInfo,
+    use_self_spec: bool,
+    matrix_core_launches: u64,
+    embed_gpu_launches: u64,
+}
+
+impl NextGenRunnerAdapter {
+    fn open(model_dir: &Path, max_seq_len: u32) -> Result<Self, String> {
+        let ctx = crate::next_gen_runtime::vulkan_context::NextGenVulkanContext::new()?;
+        let eff_max_batch_n = max_seq_len.min(128).max(1);
+        let runner =
+            crate::next_gen_runtime::transformer_runner::NextGenTransformerRunner::load_with_eos_override(
+                ctx,
+                model_dir,
+                max_seq_len,
+                eff_max_batch_n,
+                Some(u32::MAX),
+            )?;
+        let mt = runner.config.model_type.to_ascii_lowercase();
+        let arch_code = if mt.contains("olmoe") {
+            2u32
+        } else if mt.contains("gpt_neox") || mt.contains("gptneox") {
+            1u32
+        } else {
+            0u32
+        };
+        let encoded_plans = runner
+            .arena
+            .weights
+            .values()
+            .filter(|w| w.format_id != crate::next_gen_runtime::abi::FormatId::Passthrough)
+            .count() as u32;
+        let native_raw = runner
+            .arena
+            .weights
+            .values()
+            .filter(|w| w.format_id == crate::next_gen_runtime::abi::FormatId::Passthrough)
+            .count() as u32;
+        let use_self_spec = runner.resolved.supports_mode_a_speculative
+            && std::env::var("LSI4_SELF_SPEC").ok().as_deref() != Some("0");
+        let info = Lsi4ModelRunnerInfo {
+            active_backend: LSI4_BACKEND_VULKAN as u32,
+            arch_code,
+            is_bitlock_checkpoint: u32::from(runner.arena.is_nextgen_quantized),
+            act_dtype: LSI4_DTYPE_BF16 as u32,
+            vocab_size: runner.config.vocab_size,
+            hidden_size: runner.config.hidden_size,
+            num_layers: runner.config.num_hidden_layers,
+            max_seq_len,
+            bitlock_plan_count: encoded_plans.max(u32::from(runner.arena.is_nextgen_quantized)),
+            native_raw_op_count: native_raw,
+            weight_vram_bytes: runner.arena.vram_weight_bytes,
+            checkpoint_disk_bytes: runner.arena.total_file_bytes,
+            reserved: 0,
+        };
+        Ok(Self {
+            runner,
+            info,
+            use_self_spec,
+            matrix_core_launches: 0,
+            embed_gpu_launches: 0,
+        })
+    }
+
+    fn reset_telemetry(&mut self) {
+        self.matrix_core_launches = 0;
+        self.embed_gpu_launches = 0;
+    }
+
+    fn get_telemetry(&self) -> Lsi4RuntimeTelemetry {
+        Lsi4RuntimeTelemetry {
+            matrix_core_launches: self.matrix_core_launches,
+            h64_act_quant_launches: 0,
+            act_cache_hits: 0,
+            embed_gpu_launches: self.embed_gpu_launches,
+            hipblaslt_float_launches: 0,
+            scratch_unpack_launches: 0,
+            stream_sync_calls: 0,
+        }
+    }
+
+    fn generate_greedy(
+        &mut self,
+        prompt_ids: &[u32],
+        max_new_tokens: u32,
+        use_graph: bool,
+        return_first_logits: bool,
+    ) -> Result<ModelGenerateResult, String> {
+        if max_new_tokens == 0 {
+            return Ok(ModelGenerateResult {
+                generated_tokens: Vec::new(),
+                first_step_logits: None,
+                prefill_ms: 0.0,
+                decode_ms: 0.0,
+            });
+        }
+        let n_layers = self.runner.config.num_hidden_layers as u64;
+        if max_new_tokens == 1 {
+            let t_pre = Instant::now();
+            let first_tok = self.runner.prefill_prompt(prompt_ids)?;
+            let prefill_ms = t_pre.elapsed().as_secs_f64() * 1000.0;
+            self.matrix_core_launches += n_layers;
+            self.embed_gpu_launches += 1;
+            let _ = return_first_logits;
+            return Ok(ModelGenerateResult {
+                generated_tokens: vec![first_tok],
+                first_step_logits: None,
+                prefill_ms,
+                decode_ms: 0.0,
+            });
+        }
+        let t_total = Instant::now();
+        let (toks, dec_tok_s) = if use_graph {
+            self.runner
+                .generate_greedy_graphed(prompt_ids, max_new_tokens, self.use_self_spec)?
+        } else {
+            self.runner
+                .generate_greedy_eager(prompt_ids, max_new_tokens)?
+        };
+        let total_ms = t_total.elapsed().as_secs_f64() * 1000.0;
+        let dec_steps = toks.len().saturating_sub(1);
+        let decode_ms = if dec_tok_s > 0.0 && dec_steps > 0 {
+            (dec_steps as f64) * 1000.0 / dec_tok_s
+        } else {
+            0.0
+        };
+        let prefill_ms = (total_ms - decode_ms).max(0.0);
+        self.matrix_core_launches += n_layers * (toks.len().max(1) as u64);
+        self.embed_gpu_launches += toks.len().max(1) as u64;
+        let _ = return_first_logits;
+        Ok(ModelGenerateResult {
+            generated_tokens: toks,
+            first_step_logits: None,
+            prefill_ms,
+            decode_ms,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn generate_greedy_stream_with_prefix<F>(
+        &mut self,
+        prompt_ids: &[u32],
+        kv_prefix_len: u32,
+        max_new_tokens: u32,
+        eos_token_ids: &[u32],
+        use_graph: bool,
+        cancel_flag: Option<&AtomicBool>,
+        on_token: F,
+    ) -> Result<StreamGenerateResult, String>
+    where
+        F: FnMut(u32) -> bool,
+    {
+        if max_new_tokens == 0 {
+            return Ok(StreamGenerateResult {
+                generated_tokens: Vec::new(),
+                prompt_tokens: prompt_ids.len() as u32,
+                completion_tokens: 0,
+                prefill_ms: 0.0,
+                decode_ms: 0.0,
+                decode_tok_s: 0.0,
+                finish_reason: FinishReason::Length,
+            });
+        }
+        let prefix_usize = kv_prefix_len as usize;
+        if prefix_usize >= prompt_ids.len() {
+            return Err(format!(
+                "kv_prefix_len ({}) must be strictly less than prompt_ids.len() ({})",
+                kv_prefix_len,
+                prompt_ids.len()
+            ));
+        }
+        let tail_ids = &prompt_ids[prefix_usize..];
+        let (toks, prefill_ms, decode_ms, finish_reason) = if use_graph {
+            self.runner.generate_greedy_graphed_stream(
+                tail_ids,
+                kv_prefix_len,
+                max_new_tokens,
+                self.use_self_spec,
+                eos_token_ids,
+                cancel_flag,
+                on_token,
+            )?
+        } else {
+            self.runner.generate_greedy_eager_stream(
+                tail_ids,
+                kv_prefix_len,
+                max_new_tokens,
+                eos_token_ids,
+                cancel_flag,
+                on_token,
+            )?
+        };
+        let n_layers = self.runner.config.num_hidden_layers as u64;
+        self.matrix_core_launches += n_layers * (toks.len().max(1) as u64);
+        self.embed_gpu_launches += toks.len().max(1) as u64;
+        let dec_steps = toks.len().saturating_sub(1);
+        let decode_tok_s = if decode_ms > 0.0 && dec_steps > 0 {
+            (dec_steps as f64) * 1000.0 / decode_ms
+        } else {
+            0.0
+        };
+        Ok(StreamGenerateResult {
+            completion_tokens: toks.len() as u32,
+            generated_tokens: toks,
+            prompt_tokens: prompt_ids.len() as u32,
+            prefill_ms,
+            decode_ms,
+            decode_tok_s,
+            finish_reason,
+        })
+    }
+
+    fn kv_cache_geometry(&self) -> KvCacheGeometry {
+        let num_layers = self.runner.config.num_hidden_layers;
+        let num_kv_heads = self.runner.config.num_key_value_heads;
+        let head_dim = self.runner.config.head_dim;
+        let kv_dtype_bytes = 2u32;
+        let tok_record_bytes = 2u64
+            * (num_layers as u64)
+            * (num_kv_heads as u64)
+            * (head_dim as u64)
+            * (kv_dtype_bytes as u64);
+        KvCacheGeometry {
+            num_layers,
+            num_kv_heads,
+            head_dim,
+            kv_dtype: LSI4_DTYPE_BF16,
+            kv_dtype_bytes,
+            max_seq_len: self.runner.max_seq_len,
+            tok_record_bytes,
+            rope_theta_bits: self.runner.config.rope_theta_bits,
+            rms_norm_eps_bits: self.runner.config.rms_norm_eps_bits,
+        }
+    }
+
+    fn benchmark_decode(
+        &mut self,
+        prompt_ids: &[u32],
+        gen_tokens: u32,
+        warmup_ms: u32,
+        min_iters: u32,
+        use_graph: bool,
+    ) -> Result<ModelBenchResult, String> {
+        let steps = gen_tokens.max(1);
+        let max_new = steps + 1;
+        let n_layers = self.runner.config.num_hidden_layers as u64;
+        let t_warm = Instant::now();
+        let warm_goal_ms = (warmup_ms.max(150)) as f64;
+        let mut warm_cnt = 0u32;
+        while warm_cnt < 2 || t_warm.elapsed().as_secs_f64() * 1000.0 < warm_goal_ms {
+            if use_graph {
+                let _ = self.runner.generate_greedy_graphed(
+                    prompt_ids,
+                    max_new,
+                    self.use_self_spec,
+                )?;
+            } else {
+                let _ = self.runner.generate_greedy_eager(prompt_ids, max_new)?;
+            }
+            warm_cnt += 1;
+            if warm_cnt >= 64 {
+                break;
+            }
+        }
+        let min_it = min_iters.max(5);
+        let mut iter_ms: Vec<f64> = Vec::with_capacity(min_it as usize);
+        let t_all = Instant::now();
+        while (iter_ms.len() as u32) < min_it
+            || (t_all.elapsed().as_secs_f64() * 1000.0 < 150.0 && iter_ms.len() < 128)
+        {
+            let (toks, tok_s) = if use_graph {
+                self.runner
+                    .generate_greedy_graphed(prompt_ids, max_new, self.use_self_spec)?
+            } else {
+                self.runner.generate_greedy_eager(prompt_ids, max_new)?
+            };
+            let dec_n = toks.len().saturating_sub(1).max(1) as f64;
+            let dt_ms = if tok_s > 0.0 {
+                (dec_n * 1000.0) / tok_s
+            } else {
+                1e-6
+            };
+            iter_ms.push(dt_ms);
+            self.matrix_core_launches += n_layers * (toks.len().max(1) as u64);
+            self.embed_gpu_launches += toks.len().max(1) as u64;
+        }
+        let mut sorted = iter_ms.clone();
+        sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let median_ms = sorted[sorted.len() / 2].max(1e-6);
+        let mean_ms = (iter_ms.iter().sum::<f64>() / (iter_ms.len() as f64)).max(1e-6);
+        Ok(ModelBenchResult {
+            tok_per_sec: (steps as f64) / (median_ms / 1000.0),
+            mean_tok_per_sec: (steps as f64) / (mean_ms / 1000.0),
+            median_iter_ms: median_ms,
+            timed_iters: iter_ms.len() as u32,
+            gen_tokens: steps,
+        })
+    }
+}
+
 enum RunnerInner {
     Vulkan(ModelRunnerCore<VulkanBackend>),
+    NextGenVulkan(std::sync::Mutex<NextGenRunnerAdapter>),
     Hip(ModelRunnerCore<HipBackend>),
 }
 
@@ -8120,6 +8923,14 @@ impl Lsi4ModelRunner {
         max_seq_len: u32,
         vram_budget_bytes: u64,
     ) -> Result<Self, String> {
+        if (backend_pref as u8 == LSI4_BACKEND_VULKAN || backend_pref == 0)
+            && crate::next_gen_codec::safetensors_io::is_next_gen_quantized_checkpoint(model_dir)
+        {
+            let adapter = NextGenRunnerAdapter::open(model_dir, max_seq_len)?;
+            return Ok(Self {
+                inner: RunnerInner::NextGenVulkan(std::sync::Mutex::new(adapter)),
+            });
+        }
         let mut opts = Lsi4RuntimeOpts::default();
         opts.backend_pref = backend_pref as u8;
         opts.vram_max_bytes = vram_budget_bytes;
@@ -8155,6 +8966,7 @@ impl Lsi4ModelRunner {
     pub fn info(&self) -> Lsi4ModelRunnerInfo {
         match &self.inner {
             RunnerInner::Vulkan(c) => c.info,
+            RunnerInner::NextGenVulkan(a) => a.lock().unwrap().info,
             RunnerInner::Hip(c) => c.info,
         }
     }
@@ -8163,6 +8975,7 @@ impl Lsi4ModelRunner {
     pub fn reset_telemetry(&self) {
         match &self.inner {
             RunnerInner::Vulkan(c) => c.rt.reset_telemetry(),
+            RunnerInner::NextGenVulkan(a) => a.lock().unwrap().reset_telemetry(),
             RunnerInner::Hip(c) => c.rt.reset_telemetry(),
         }
     }
@@ -8171,6 +8984,7 @@ impl Lsi4ModelRunner {
     pub fn get_telemetry(&self) -> Lsi4RuntimeTelemetry {
         match &self.inner {
             RunnerInner::Vulkan(c) => c.rt.get_telemetry(),
+            RunnerInner::NextGenVulkan(a) => a.lock().unwrap().get_telemetry(),
             RunnerInner::Hip(c) => c.rt.get_telemetry(),
         }
     }
@@ -8188,6 +9002,10 @@ impl Lsi4ModelRunner {
                 let vk = c.rt.vulkan.as_ref().unwrap();
                 c.generate_greedy(vk, prompt_ids, max_new_tokens, use_graph, return_first_logits)
             }
+            RunnerInner::NextGenVulkan(a) => a
+                .lock()
+                .unwrap()
+                .generate_greedy(prompt_ids, max_new_tokens, use_graph, return_first_logits),
             RunnerInner::Hip(c) => {
                 let hip = c.rt.hip.as_ref().unwrap();
                 c.generate_greedy(hip, prompt_ids, max_new_tokens, use_graph, return_first_logits)
@@ -8209,10 +9027,206 @@ impl Lsi4ModelRunner {
                 let vk = c.rt.vulkan.as_ref().unwrap();
                 c.benchmark_decode(vk, prompt_ids, gen_tokens, warmup_ms, min_iters, use_graph)
             }
+            RunnerInner::NextGenVulkan(a) => a
+                .lock()
+                .unwrap()
+                .benchmark_decode(prompt_ids, gen_tokens, warmup_ms, min_iters, use_graph),
             RunnerInner::Hip(c) => {
                 let hip = c.rt.hip.as_ref().unwrap();
                 c.benchmark_decode(hip, prompt_ids, gen_tokens, warmup_ms, min_iters, use_graph)
             }
+        }
+    }
+
+    /// Execute prompt prefill and token-by-token streaming greedy decode (`eos_token_ids` slice,
+    /// lock-free `cancel_flag`, and `on_token(tok) -> bool` callback). Calls `on_token` for every
+    /// generated token (including a matching EOS token so `streamed == generated_tokens`).
+    pub fn generate_greedy_stream<F>(
+        &self,
+        prompt_ids: &[u32],
+        max_new_tokens: u32,
+        eos_token_ids: &[u32],
+        use_graph: bool,
+        cancel_flag: Option<&AtomicBool>,
+        on_token: F,
+    ) -> Result<StreamGenerateResult, String>
+    where
+        F: FnMut(u32) -> bool,
+    {
+        self.generate_greedy_stream_with_prefix(
+            prompt_ids,
+            0,
+            max_new_tokens,
+            eos_token_ids,
+            use_graph,
+            cancel_flag,
+            on_token,
+        )
+    }
+
+    /// Streaming greedy decode reusing `kv_prefix_len` tokens already populated in the KV cache.
+    #[allow(clippy::too_many_arguments)]
+    pub fn generate_greedy_stream_with_prefix<F>(
+        &self,
+        prompt_ids: &[u32],
+        kv_prefix_len: u32,
+        max_new_tokens: u32,
+        eos_token_ids: &[u32],
+        use_graph: bool,
+        cancel_flag: Option<&AtomicBool>,
+        on_token: F,
+    ) -> Result<StreamGenerateResult, String>
+    where
+        F: FnMut(u32) -> bool,
+    {
+        match &self.inner {
+            RunnerInner::Vulkan(c) => {
+                let vk = c.rt.vulkan.as_ref().unwrap();
+                c.generate_greedy_stream_with_prefix(
+                    vk,
+                    prompt_ids,
+                    kv_prefix_len,
+                    max_new_tokens,
+                    eos_token_ids,
+                    use_graph,
+                    cancel_flag,
+                    on_token,
+                )
+            }
+            RunnerInner::NextGenVulkan(a) => a
+                .lock()
+                .unwrap()
+                .generate_greedy_stream_with_prefix(
+                    prompt_ids,
+                    kv_prefix_len,
+                    max_new_tokens,
+                    eos_token_ids,
+                    use_graph,
+                    cancel_flag,
+                    on_token,
+                ),
+            RunnerInner::Hip(c) => {
+                let hip = c.rt.hip.as_ref().unwrap();
+                c.generate_greedy_stream_with_prefix(
+                    hip,
+                    prompt_ids,
+                    kv_prefix_len,
+                    max_new_tokens,
+                    eos_token_ids,
+                    use_graph,
+                    cancel_flag,
+                    on_token,
+                )
+            }
+        }
+    }
+
+    /// Prefill `tokens` starting at `start_kv_pos` without running decode steps, returning the
+    /// greedy next token ID at the end of `tokens`.
+    pub fn prefill_tokens_only(&self, tokens: &[u32], start_kv_pos: u32) -> Result<u32, String> {
+        match &self.inner {
+            RunnerInner::Vulkan(c) => {
+                let vk = c.rt.vulkan.as_ref().unwrap();
+                c.prefill_tokens_only(vk, tokens, start_kv_pos)
+            }
+            RunnerInner::NextGenVulkan(a) => a
+                .lock()
+                .unwrap()
+                .runner
+                .prefill_prompt_from_pos(tokens, start_kv_pos),
+            RunnerInner::Hip(c) => {
+                let hip = c.rt.hip.as_ref().unwrap();
+                c.prefill_tokens_only(hip, tokens, start_kv_pos)
+            }
+        }
+    }
+
+    /// Return the active KV-cache geometry and native dtype metadata.
+    pub fn kv_cache_geometry(&self) -> KvCacheGeometry {
+        match &self.inner {
+            RunnerInner::Vulkan(c) => c.kv_cache_geometry(),
+            RunnerInner::NextGenVulkan(a) => a.lock().unwrap().kv_cache_geometry(),
+            RunnerInner::Hip(c) => c.kv_cache_geometry(),
+        }
+    }
+
+    /// Bulk-gather KV cache range `[start_tok..end_tok)` into a canonical linear per-token buffer.
+    pub fn gather_kv_range(
+        &self,
+        start_tok: u32,
+        end_tok: u32,
+        dst: &mut [u8],
+    ) -> Result<(), String> {
+        match &self.inner {
+            RunnerInner::Vulkan(c) => {
+                let vk = c.rt.vulkan.as_ref().unwrap();
+                c.gather_kv_range(vk, start_tok, end_tok, dst)
+            }
+            RunnerInner::NextGenVulkan(a) => a
+                .lock()
+                .unwrap()
+                .runner
+                .gather_kv_range(start_tok, end_tok, dst),
+            RunnerInner::Hip(c) => {
+                let hip = c.rt.hip.as_ref().unwrap();
+                c.gather_kv_range(hip, start_tok, end_tok, dst)
+            }
+        }
+    }
+
+    /// Bulk-scatter canonical linear per-token KV bytes back into `[start_tok..end_tok)`.
+    pub fn scatter_kv_range(
+        &self,
+        start_tok: u32,
+        end_tok: u32,
+        src: &[u8],
+    ) -> Result<(), String> {
+        match &self.inner {
+            RunnerInner::Vulkan(c) => {
+                let vk = c.rt.vulkan.as_ref().unwrap();
+                c.scatter_kv_range(vk, start_tok, end_tok, src)
+            }
+            RunnerInner::NextGenVulkan(a) => a
+                .lock()
+                .unwrap()
+                .runner
+                .scatter_kv_range(start_tok, end_tok, src),
+            RunnerInner::Hip(c) => {
+                let hip = c.rt.hip.as_ref().unwrap();
+                c.scatter_kv_range(hip, start_tok, end_tok, src)
+            }
+        }
+    }
+
+    /// Return whether self-speculative burst decode is currently enabled for this runner.
+    pub fn use_self_spec(&self) -> bool {
+        match &self.inner {
+            RunnerInner::Vulkan(c) => {
+                c.can_bf16_self_spec && c.spec_enabled.load(Ordering::Relaxed)
+            }
+            RunnerInner::NextGenVulkan(a) => a.lock().unwrap().use_self_spec,
+            RunnerInner::Hip(c) => c.can_bf16_self_spec && c.spec_enabled.load(Ordering::Relaxed),
+        }
+    }
+
+    /// Toggle self-speculative burst decode at runtime (only takes effect if the model supports it).
+    pub fn set_use_self_spec(&self, enabled: bool) {
+        match &self.inner {
+            RunnerInner::Vulkan(c) => c.spec_enabled.store(enabled, Ordering::Relaxed),
+            RunnerInner::NextGenVulkan(a) => {
+                let mut guard = a.lock().unwrap();
+                guard.use_self_spec = enabled && guard.runner.resolved.supports_mode_a_speculative;
+            }
+            RunnerInner::Hip(c) => c.spec_enabled.store(enabled, Ordering::Relaxed),
+        }
+    }
+
+    /// Return the active native KV-cache dtype name (`"bf16"`, `"fp16"`, or `"fp32"`).
+    pub fn active_kv_dtype_name(&self) -> &'static str {
+        match self.kv_cache_geometry().kv_dtype {
+            LSI4_DTYPE_BF16 => "bf16",
+            LSI4_DTYPE_F16 => "fp16",
+            _ => "fp32",
         }
     }
 }
@@ -8856,5 +9870,169 @@ mod tests {
                 run_backbone_10kernel_parity_on(&hip, "HipBackend(RDNA4)");
             }
         }
+    }
+
+    #[test]
+    fn p3_stream_finish_reason_openai_str() {
+        assert_eq!(FinishReason::Stop.as_openai_str(), "stop");
+        assert_eq!(FinishReason::Length.as_openai_str(), "length");
+        assert_eq!(FinishReason::Abort.as_openai_str(), "abort");
+    }
+
+    fn verify_p3_stream_parity_on_dir(model_dir: &Path, label: &str, max_new: u32, check_eager: bool) {
+        let prompt = vec![1u32, 15043, 29892, 920, 526, 366, 29973];
+        let runner = Lsi4ModelRunner::open(model_dir, LSI4_BACKEND_VULKAN as u32, 512, 0)
+            .unwrap_or_else(|e| panic!("{label} open failed: {e}"));
+        let geo = runner.kv_cache_geometry();
+        assert!(geo.tok_record_bytes > 0);
+        assert_eq!(
+            geo.tok_record_bytes,
+            2u64 * geo.num_layers as u64
+                * geo.num_kv_heads as u64
+                * geo.head_dim as u64
+                * geo.kv_dtype_bytes as u64
+        );
+
+        // 1. Exact 0/max_new flips: graphed non-streamed vs graphed streamed
+        let baseline = runner
+            .generate_greedy(&prompt, max_new, true, false)
+            .unwrap_or_else(|e| panic!("{label} baseline generate_greedy failed: {e}"));
+        let mut streamed_cb = Vec::new();
+        let streamed = runner
+            .generate_greedy_stream(&prompt, max_new, &[], true, None, |tok| {
+                streamed_cb.push(tok);
+                true
+            })
+            .unwrap_or_else(|e| panic!("{label} generate_greedy_stream failed: {e}"));
+        assert_eq!(streamed.finish_reason, FinishReason::Length);
+        let flips = baseline
+            .generated_tokens
+            .iter()
+            .zip(streamed.generated_tokens.iter())
+            .filter(|(a, b)| a != b)
+            .count();
+        assert_eq!(
+            flips, 0,
+            "{label} graphed streamed-vs-non-streamed had {flips}/{max_new} flips"
+        );
+        assert_eq!(streamed.generated_tokens, baseline.generated_tokens, "{label} graphed parity mismatch");
+        assert_eq!(streamed_cb, baseline.generated_tokens, "{label} callback mismatch");
+        assert_eq!(streamed.prompt_tokens, prompt.len() as u32);
+        assert_eq!(streamed.completion_tokens, max_new);
+        eprintln!(
+            "[P3] {label} graphed streamed-vs-non-streamed: flips={flips}/{max_new} prefill_ms={:.2} decode_ms={:.2} tok_s={:.2}",
+            streamed.prefill_ms, streamed.decode_ms, streamed.decode_tok_s
+        );
+
+        // 1b. Optional eager streamed parity
+        if check_eager {
+            let mut eager_cb = Vec::new();
+            let eager_s = runner
+                .generate_greedy_stream(&prompt, 24, &[], false, None, |tok| {
+                    eager_cb.push(tok);
+                    true
+                })
+                .unwrap_or_else(|e| panic!("{label} eager generate_greedy_stream failed: {e}"));
+            assert_eq!(eager_s.finish_reason, FinishReason::Length);
+            assert_eq!(eager_s.generated_tokens, &baseline.generated_tokens[..24]);
+            assert_eq!(eager_cb, &baseline.generated_tokens[..24]);
+            eprintln!("[P3] {label} eager streamed-vs-graphed (24 tok): flips=0/24 PASS");
+        }
+
+        // 2. Multi-EOS stop (use the 11th generated token + a sentinel ID)
+        let stop_tok = baseline.generated_tokens[10];
+        let mut eos_cb = Vec::new();
+        let eos_res = runner
+            .generate_greedy_stream(&prompt, max_new, &[u32::MAX - 7, stop_tok], true, None, |tok| {
+                eos_cb.push(tok);
+                true
+            })
+            .unwrap();
+        assert_eq!(eos_res.finish_reason, FinishReason::Stop);
+        assert_eq!(eos_res.generated_tokens.last().copied(), Some(stop_tok));
+        assert_eq!(eos_res.generated_tokens, eos_cb);
+        assert!(eos_res.completion_tokens <= 11);
+
+        // 3. Callback abort (return false after 5 tokens)
+        let mut abort_cb = Vec::new();
+        let abort_res = runner
+            .generate_greedy_stream(&prompt, max_new, &[], true, None, |tok| {
+                abort_cb.push(tok);
+                abort_cb.len() < 5
+            })
+            .unwrap();
+        assert_eq!(abort_res.finish_reason, FinishReason::Abort);
+        assert_eq!(abort_res.completion_tokens, 5);
+        assert_eq!(abort_cb, &baseline.generated_tokens[..5]);
+
+        // 4. Lock-free AtomicBool cancel flag (pre-set and mid-stream)
+        let flag = AtomicBool::new(true);
+        let pre_abort = runner
+            .generate_greedy_stream(&prompt, max_new, &[], true, Some(&flag), |_| true)
+            .unwrap();
+        assert_eq!(pre_abort.finish_reason, FinishReason::Abort);
+        assert_eq!(pre_abort.completion_tokens, 0);
+
+        let mid_flag = AtomicBool::new(false);
+        let mut mid_cb = Vec::new();
+        let mid_abort = runner
+            .generate_greedy_stream(&prompt, max_new, &[], true, Some(&mid_flag), |tok| {
+                mid_cb.push(tok);
+                if mid_cb.len() == 4 {
+                    mid_flag.store(true, Ordering::Relaxed);
+                }
+                true
+            })
+            .unwrap();
+        assert_eq!(mid_abort.finish_reason, FinishReason::Abort);
+        assert_eq!(mid_abort.completion_tokens, 4);
+
+        // 5. KV gather -> zero -> scatter -> prefix resume produces 0 flips vs fresh prefill
+        let prefix_len = 4u32;
+        let _ = runner.prefill_tokens_only(&prompt[..prefix_len as usize], 0).unwrap();
+        let mut saved_kv = vec![0u8; (prefix_len as usize) * (geo.tok_record_bytes as usize)];
+        runner.gather_kv_range(0, prefix_len, &mut saved_kv).unwrap();
+        let zeros = vec![0u8; saved_kv.len()];
+        runner.scatter_kv_range(0, prefix_len, &zeros).unwrap();
+        runner.scatter_kv_range(0, prefix_len, &saved_kv).unwrap();
+        let mut prefix_cb = Vec::new();
+        let prefix_res = runner
+            .generate_greedy_stream_with_prefix(
+                &prompt,
+                prefix_len,
+                16,
+                &[],
+                true,
+                None,
+                |tok| {
+                    prefix_cb.push(tok);
+                    true
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            prefix_res.generated_tokens,
+            &baseline.generated_tokens[..16],
+            "{label} KV gather/scatter + prefix resume parity mismatch"
+        );
+        assert_eq!(prefix_cb, &baseline.generated_tokens[..16]);
+        eprintln!("[P3] {label} multi-EOS + callback-abort + AtomicBool-cancel + KV prefix roundtrip PASS");
+    }
+
+    #[test]
+    fn p3_stream_greedy_parity_tinyllama() {
+        let tiny_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("test_models")
+            .join("tinyllama_1_1b_bf16");
+        assert!(tiny_dir.is_dir(), "missing {}", tiny_dir.display());
+        verify_p3_stream_parity_on_dir(&tiny_dir, "tinyllama_1_1b_bf16", 192, true);
+    }
+
+    #[test]
+    fn p3_stream_greedy_parity_qwen3_8b() {
+        let qwen_dir = PathBuf::from("/mnt/models/Qwen--Qwen3-8B");
+        assert!(qwen_dir.is_dir(), "missing {}", qwen_dir.display());
+        verify_p3_stream_parity_on_dir(&qwen_dir, "qwen3_8b", 192, false);
     }
 }

@@ -61,16 +61,6 @@ impl SplitMix64 {
     pub fn next_u32(&mut self) -> u32 {
         self.next_u64() as u32
     }
-
-    /// Perform an in-place deterministic Fisher-Yates shuffle of `slice`.
-    /// Used by: Exhaustive `BF16` / `F16` / `FP8` permutation tests.
-    /// Calls: `SplitMix64::next_u64`, `slice::swap`.
-    pub fn shuffle_slice<T>(&mut self, slice: &mut [T]) {
-        for i in (1..slice.len()).rev() {
-            let j = (self.next_u64() as usize) % (i + 1);
-            slice.swap(i, j);
-        }
-    }
 }
 
 /// Advance a 64-bit Knuth MMIX linear congruential generator (`state * 6364136223846793005 + 1442695040888963407`).

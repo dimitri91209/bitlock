@@ -1,0 +1,289 @@
+// SPDX-License-Identifier: Apache-2.0
+// Production-Spec 1-Limb SINT8 Coalesced ExactFunnel Pass-1 `funnel_pass1_draft_8p2_o1.comp` (Wave32, WG=128/256)
+//   - Format 2 (`lm_head` / tied `embed_tokens <-> lm_head`, `BUF1_FLAG_PLANE_A_IS_S8`), Layout B, 112 B PC
+//   - 100% Pure Integer Core Vulkan 1.3 (0 OpTypeFloat, 0 Div, 0 Int64), SpecId 0..5 (Core Rule 16, 0 #ifdef)
+//   - Lean 4.35.0 proved (`wave19_s8_plane_a_funnel_bijection_and_residual_exact`, `692/692` audited):
+//       * Reads ONLY coalesced 1-byte SINT8 `Plane-A` (`b1_word + 14`, 8 x 128 B cache-line loads/tile,
+//         `0` `submask`/`ext3`/shifted-tail/`Row-CSR` reads, `0` bit-planar transpose!).
+//       * 16 `v_dot4_i32_iu8` (`B0`) + gated `B1` + exact `cold_mask64` against `q_s8 * 2^(A - 133)`
+//         (`100%` exact `<W_draft, x>`, residual bounded offline in `funnel_norms_u32` -> `0` false negatives!).
+//       * `VGPRs <= 48` (`Pre-Sched <= 24`), `LDS = 2,048 B`, `ISA ~ 7.5 KB` (`100%` max RDNA 4 occupancy!).
+#version 460
+#extension GL_KHR_shader_subgroup_basic      : require
+#extension GL_KHR_shader_subgroup_vote       : require
+#extension GL_KHR_shader_subgroup_ballot     : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle    : require
+#extension GL_EXT_integer_dot_product        : require
+#extension GL_EXT_control_flow_attributes    : require
+
+#include "common_abi.glsl"
+#include "sticky_i64_uvec2.glsl"
+#include "centered_radix128.glsl"
+
+NEXTGEN_DECLARE_LOCAL_SIZE_1D();
+
+layout(std430, binding = 0) readonly  buffer WeightBuf1   { uint data[]; } buf1;
+layout(std430, binding = 1) readonly  buffer UnusedBuf2   { uint data[]; } buf2;
+layout(std430, binding = 2) readonly  buffer SlicedActBuf { uint data[]; } act_buf;
+layout(std430, binding = 3) readonly  buffer BiasScaleBuf { uint data[]; } bias_buf;
+layout(std430, binding = 4) writeonly buffer OutOrSplitK  { uint data[]; } out_buf;
+layout(std430, binding = 5) readonly  buffer AuxIdxBuf    { uint data[]; } aux_buf;
+
+// 2,048 B (`8` subgroups x `16` rows x `4 u32` StickyAccI64) + 64 B BF16 pack scratch
+shared uint smem_red[8u * 16u * 4u];
+shared uint smem_out16[16];
+
+int reduce16(int v) {
+    v += subgroupShuffleXor(v, 8u);
+    v += subgroupShuffleXor(v, 4u);
+    v += subgroupShuffleXor(v, 2u);
+    v += subgroupShuffleXor(v, 1u);
+    return v;
+}
+
+void main() {
+    uint m_tile  = gl_WorkGroupID.x;
+    uint slice_s = gl_WorkGroupID.y;
+    uint tok     = gl_WorkGroupID.z;
+    if (m_tile >= pc.num_m_tiles || tok >= pc.N) return;
+
+    uint tid    = gl_LocalInvocationID.x;
+    uint sg_id  = gl_SubgroupID;
+    uint lane   = gl_SubgroupInvocationID;
+    uint num_sg = gl_NumSubgroups;
+
+    bool is_split_k    = (pc.flags & PC_FLAG_IS_SPLIT_K_PASS1) != 0u;
+    bool has_col_shift = (pc.flags & PC_FLAG_HAS_COL_SHIFT) != 0u;
+    uint blk_start = is_split_k ? (slice_s * pc.split_k_tiles_per_slice) : 0u;
+    uint blk_end   = is_split_k ? min(blk_start + pc.split_k_tiles_per_slice, pc.num_blk64) : pc.num_blk64;
+
+    // 2-row x 16-word Wave32 mapping: 32 lanes read 2 full contiguous rows (128 B cache line) per load!
+    // Lanes `k4 in 0..7` (both half-waves) accumulate the 16 rows `my_row = (k4 << 1) | half_w`.
+    uint k4         = lane & 15u;
+    uint half_w     = lane >> 4u;
+    bool is_acc_ln  = (k4 < 8u);
+    uint my_row     = (k4 << 1u) | half_w;
+    uint row_limit  = min(16u, pc.M - (m_tile << 4u));
+    bool row_valid  = is_acc_ln && (my_row < row_limit);
+
+    uint act_b1_base    = pc.act_b1_or_rem_u32;
+    uint last_blk_idx   = (blk_end > 0u) ? (blk_end - 1u) : 0u;
+    uint m_tile_blk_off = pc.buf1_tile_off_u32 + m_tile * pc.num_blk64;
+    uint blk0           = blk_start + sg_id;
+    uint blk0_c         = min(blk0, last_blk_idx);
+    uint p_blk_idx      = subgroupBroadcastFirst(tok * pc.num_blk64 + blk0_c);
+    uint p_b0_base      = subgroupBroadcastFirst(p_blk_idx * B0_BLK_STRIDE_U32);
+    uint p_act_wf       = (blk0 < blk_end) ? subgroupBroadcastFirst(act_buf.data[p_b0_base + B0_OFF_HDR_U32 + 1u]) : ACT_FLAG_IS_ALL_ZERO;
+    int  p_max_exp      = (blk0 < blk_end) ? int(subgroupBroadcastFirst(act_buf.data[p_b0_base + B0_OFF_HDR_U32 + 0u])) : 0;
+    uint p_b1_off       = (blk0 < blk_end) ? subgroupBroadcastFirst(buf1.data[m_tile_blk_off + blk0_c]) : 0u;
+
+    StickyAccI64 my_acc = sticky_i64_zero();
+
+    [[dont_unroll]] for (uint blk = blk0; blk < blk_end; blk += num_sg) {
+        uint blk_idx       = p_blk_idx;
+        uint b0_base       = p_b0_base;
+        uint act_wf        = p_act_wf;
+        int  block_max_exp = p_max_exp;
+        uint b1_word       = subgroupBroadcastFirst(pc.buf1_tiles_data_u32 + p_b1_off);
+
+        uint n_blk_c = min(blk + num_sg, last_blk_idx);
+        p_blk_idx    = subgroupBroadcastFirst(tok * pc.num_blk64 + n_blk_c);
+        p_b0_base    = subgroupBroadcastFirst(p_blk_idx * B0_BLK_STRIDE_U32);
+        p_act_wf     = subgroupBroadcastFirst(act_buf.data[p_b0_base + B0_OFF_HDR_U32 + 1u]);
+        p_max_exp    = int(subgroupBroadcastFirst(act_buf.data[p_b0_base + B0_OFF_HDR_U32 + 0u]));
+        p_b1_off     = subgroupBroadcastFirst(buf1.data[m_tile_blk_off + n_blk_c]);
+
+        if ((act_wf & ACT_FLAG_IS_ALL_ZERO) != 0u) continue;
+        bool has_b1   = (act_wf & ACT_FLAG_HAS_B1) != 0u;
+        bool has_cold = (act_wf & ACT_FLAG_HAS_COLD) != 0u;
+
+        int b0_h = int(act_buf.data[b0_base + B0_OFF_HI_U32 + k4]);
+        int b0_l = int(act_buf.data[b0_base + B0_OFF_LO_U32 + k4]);
+
+        uint aw_r = buf1.data[b1_word + (my_row >> 2u)];
+        uint pa   = b1_word + 14u + lane;
+
+        // 8 coalesced 128 B loads (`s_clause 0x8` with `aw_r`, 2 rows/word, 0 bit-unpack).
+        // Hoist `if (has_b1)` outside the `rp` loop so `!has_b1` executes 0 B1 `v_dot4`/`reduce16`!
+        int w0 = int(buf1.data[pa +   0u]);
+        int w1 = int(buf1.data[pa +  32u]);
+        int w2 = int(buf1.data[pa +  64u]);
+        int w3 = int(buf1.data[pa +  96u]);
+        int w4 = int(buf1.data[pa + 128u]);
+        int w5 = int(buf1.data[pa + 160u]);
+        int w6 = int(buf1.data[pa + 192u]);
+        int w7 = int(buf1.data[pa + 224u]);
+
+        int my_b0 = 0;
+        {
+            int s0 = reduce16((dotPacked4x8EXT(w0, b0_h) << 8) + dotPacked4x8EXT(w0, b0_l));
+            if (k4 == 0u) my_b0 = s0;
+            int s1 = reduce16((dotPacked4x8EXT(w1, b0_h) << 8) + dotPacked4x8EXT(w1, b0_l));
+            if (k4 == 1u) my_b0 = s1;
+            int s2 = reduce16((dotPacked4x8EXT(w2, b0_h) << 8) + dotPacked4x8EXT(w2, b0_l));
+            if (k4 == 2u) my_b0 = s2;
+            int s3 = reduce16((dotPacked4x8EXT(w3, b0_h) << 8) + dotPacked4x8EXT(w3, b0_l));
+            if (k4 == 3u) my_b0 = s3;
+            int s4 = reduce16((dotPacked4x8EXT(w4, b0_h) << 8) + dotPacked4x8EXT(w4, b0_l));
+            if (k4 == 4u) my_b0 = s4;
+            int s5 = reduce16((dotPacked4x8EXT(w5, b0_h) << 8) + dotPacked4x8EXT(w5, b0_l));
+            if (k4 == 5u) my_b0 = s5;
+            int s6 = reduce16((dotPacked4x8EXT(w6, b0_h) << 8) + dotPacked4x8EXT(w6, b0_l));
+            if (k4 == 6u) my_b0 = s6;
+            int s7 = reduce16((dotPacked4x8EXT(w7, b0_h) << 8) + dotPacked4x8EXT(w7, b0_l));
+            if (k4 == 7u) my_b0 = s7;
+        }
+        int my_b1 = 0;
+        if (has_b1) {
+            int b1_h = int(act_buf.data[act_b1_base + blk_idx * B1_BLK_STRIDE_U32 + k4]);
+            int b1_l = int(act_buf.data[act_b1_base + blk_idx * B1_BLK_STRIDE_U32 + 16u + k4]);
+            int s0 = reduce16((dotPacked4x8EXT(w0, b1_h) << 8) + dotPacked4x8EXT(w0, b1_l));
+            if (k4 == 0u) my_b1 = s0;
+            int s1 = reduce16((dotPacked4x8EXT(w1, b1_h) << 8) + dotPacked4x8EXT(w1, b1_l));
+            if (k4 == 1u) my_b1 = s1;
+            int s2 = reduce16((dotPacked4x8EXT(w2, b1_h) << 8) + dotPacked4x8EXT(w2, b1_l));
+            if (k4 == 2u) my_b1 = s2;
+            int s3 = reduce16((dotPacked4x8EXT(w3, b1_h) << 8) + dotPacked4x8EXT(w3, b1_l));
+            if (k4 == 3u) my_b1 = s3;
+            int s4 = reduce16((dotPacked4x8EXT(w4, b1_h) << 8) + dotPacked4x8EXT(w4, b1_l));
+            if (k4 == 4u) my_b1 = s4;
+            int s5 = reduce16((dotPacked4x8EXT(w5, b1_h) << 8) + dotPacked4x8EXT(w5, b1_l));
+            if (k4 == 5u) my_b1 = s5;
+            int s6 = reduce16((dotPacked4x8EXT(w6, b1_h) << 8) + dotPacked4x8EXT(w6, b1_l));
+            if (k4 == 6u) my_b1 = s6;
+            int s7 = reduce16((dotPacked4x8EXT(w7, b1_h) << 8) + dotPacked4x8EXT(w7, b1_l));
+            if (k4 == 7u) my_b1 = s7;
+        }
+
+        int my_anchor = int((aw_r >> ((my_row & 3u) << 3u)) & 0xFFu) - 8;
+        if (row_valid) {
+            uvec2 s64 = s64_from_i32(my_b0);
+            int be = my_anchor + block_max_exp - 274;
+            if (has_b1) {
+                s64 = s64_add(s64_shl_small(s64, 8u), s64_from_i32(my_b1));
+                be -= 8;
+            }
+            if (s64.x != 0u || s64.y != 0u) {
+                my_acc = sticky_merge_i64(my_acc, sticky_i64_from_s64(s64, be));
+            }
+        }
+
+        if (has_cold) {
+            uint cold_lo = subgroupBroadcastFirst(act_buf.data[b0_base + B0_OFF_HDR_U32 + 2u]);
+            uint cold_hi = subgroupBroadcastFirst(act_buf.data[b0_base + B0_OFF_HDR_U32 + 3u]);
+            if (row_valid && ((cold_lo | cold_hi) != 0u)) {
+                uint xt_base = pc.act_xT_u32 + blk_idx * XT_BLK_STRIDE_U32;
+                uint r_pa    = b1_word + 14u + (my_row << 4u);
+                [[dont_unroll]] for (uint h = 0u; h < 2u; ++h) {
+                    uint cw = (h == 0u) ? cold_lo : cold_hi;
+                    [[dont_unroll]] while (cw != 0u) {
+                        uint b = uint(findLSB(cw));
+                        cw &= cw - 1u;
+                        uint col64 = (h << 5u) | b;
+                        int q_s8 = unpack_i8_from_u32(buf1.data[r_pa + (col64 >> 2u)], col64 & 3u);
+                        if (q_s8 != 0) {
+                            uint xw  = act_buf.data[xt_base + XT_OFF_RAW16_U32 + (col64 >> 1u)];
+                            uint x16 = (xw >> ((col64 & 1u) << 4u)) & 0xFFFFu;
+                            int csh  = has_col_shift ? unpack_i8_from_u32(act_buf.data[xt_base + XT_OFF_COL_SHIFT_U32 + (col64 >> 2u)], col64 & 3u) : 0;
+                            uint x_exp = (x16 >> 7u) & 0xFFu;
+                            uint x_man = x16 & 0x7Fu;
+                            if (!(x_exp == 0u && x_man == 0u)) {
+                                StickyAccI64 pr;
+                                uint ws = (q_s8 < 0) ? 1u : 0u;
+                                uint wm = uint((q_s8 < 0) ? -q_s8 : q_s8);
+                                if (x_exp == 0xFFu) {
+                                    pr = sticky_i64_from_bf16_bits(x16);
+                                    if (ws != 0u && ((pr.flags & (STICKY64_FLAG_POS_INF | STICKY64_FLAG_NEG_INF)) != 0u)) {
+                                        pr.flags ^= (STICKY64_FLAG_POS_INF | STICKY64_FLAG_NEG_INF);
+                                    }
+                                } else {
+                                    uint xs = (x16 >> 15u) & 1u;
+                                    uint xm = (x_exp == 0u) ? x_man : (0x80u | x_man);
+                                    int  xe = (x_exp == 0u) ? -133 : (int(x_exp) - 134);
+                                    pr.mag   = uvec2(wm * xm, 0u);
+                                    pr.exp2  = (my_anchor - 133) + xe + csh;
+                                    pr.flags = (ws ^ xs) | STICKY64_FLAG_NONZERO;
+                                }
+                                my_acc = sticky_merge_i64(my_acc, pr);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (is_acc_ln) {
+        uvec4 p = sticky_i64_pack_uvec4(my_acc);
+        uint o  = (sg_id * 16u + my_row) << 2u;
+        smem_red[o + 0u] = p.x; smem_red[o + 1u] = p.y; smem_red[o + 2u] = p.z; smem_red[o + 3u] = p.w;
+    }
+    barrier();
+    // 3-step parallel binary-tree WG-end reduction (stride 4, 2, 1 vs 7 serial merges!)
+    [[dont_unroll]] for (uint stride = 4u; stride >= 2u; stride >>= 1u) {
+        if (num_sg > stride) {
+            if (tid < (stride << 4u)) {
+                uint r = tid & 15u;
+                uint s = tid >> 4u;
+                if (s + stride < num_sg) {
+                    uint o0 = ((s << 4u) + r) << 2u;
+                    uint o1 = (((s + stride) << 4u) + r) << 2u;
+                    uvec4 m = sticky_i64_pack_uvec4(sticky_merge_i64(
+                        sticky_i64_unpack_uvec4(uvec4(smem_red[o0], smem_red[o0 + 1u], smem_red[o0 + 2u], smem_red[o0 + 3u])),
+                        sticky_i64_unpack_uvec4(uvec4(smem_red[o1], smem_red[o1 + 1u], smem_red[o1 + 2u], smem_red[o1 + 3u]))));
+                    smem_red[o0] = m.x; smem_red[o0 + 1u] = m.y; smem_red[o0 + 2u] = m.z; smem_red[o0 + 3u] = m.w;
+                }
+            }
+            barrier();
+        }
+    }
+
+    bool is_fp32_out = (pc_out_dtype() == DTYPE_FP32);
+    if (tid < 16u) {
+        uint global_row = (m_tile << 4u) + tid;
+        if (global_row < pc.M) {
+            uint o0 = tid << 2u;
+            StickyAccI64 acc = sticky_i64_unpack_uvec4(uvec4(smem_red[o0], smem_red[o0 + 1u], smem_red[o0 + 2u], smem_red[o0 + 3u]));
+            if (num_sg > 1u) {
+                uint o1 = (16u + tid) << 2u;
+                acc = sticky_merge_i64(acc, sticky_i64_unpack_uvec4(uvec4(smem_red[o1], smem_red[o1 + 1u], smem_red[o1 + 2u], smem_red[o1 + 3u])));
+            }
+            if (is_split_k) {
+                uint out_idx = ((tok * pc.M + global_row) * pc.split_k_slices + slice_s) << 2u;
+                uvec4 p = sticky_i64_pack_uvec4(acc);
+                out_buf.data[out_idx + 0u] = p.x;
+                out_buf.data[out_idx + 1u] = p.y;
+                out_buf.data[out_idx + 2u] = p.z;
+                out_buf.data[out_idx + 3u] = p.w;
+            } else {
+                if ((pc.flags & PC_FLAG_HAS_BIAS) != 0u) {
+                    StickyAccI64 b_acc;
+                    if (is_fp32_out) {
+                        b_acc = sticky_i64_from_fp32_bits(bias_buf.data[pc.bias_word_offset + global_row]);
+                    } else {
+                        uint bw = bias_buf.data[pc.bias_word_offset + (global_row >> 1u)];
+                        b_acc = sticky_i64_from_bf16_bits((bw >> ((global_row & 1u) << 4u)) & 0xFFFFu);
+                    }
+                    acc = sticky_merge_i64(acc, b_acc);
+                }
+                if (is_fp32_out) {
+                    out_buf.data[(pc.token_offset + tok) * pc.out_row_stride_u32 + global_row] = sticky_i64_to_fp32_rne(acc);
+                } else {
+                    smem_out16[tid] = sticky_i64_to_bf16_rne(acc);
+                }
+            }
+        }
+    }
+    if (!is_split_k && !is_fp32_out) {
+        barrier();
+        if (tid < 8u) {
+            uint r0 = (m_tile << 4u) + (tid << 1u);
+            if (r0 < pc.M) {
+                uint lo16 = smem_out16[tid << 1u];
+                uint hi16 = (r0 + 1u < pc.M) ? smem_out16[(tid << 1u) | 1u] : 0u;
+                out_buf.data[(pc.token_offset + tok) * pc.out_row_stride_u32 + (m_tile << 3u) + tid] = lo16 | (hi16 << 16u);
+            }
+        }
+    }
+}

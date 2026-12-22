@@ -26,7 +26,6 @@ import torch.nn as nn
 from .abi import ensure_torch_custom_ops_registered
 from .companion_tensors import (
     COMPANION_ATTRS,
-    _ensure_precomputed_companions,
     build_aux_struct,
     build_aux_struct_from_mapping,
     ensure_precomputed_companions,
@@ -116,7 +115,6 @@ __all__ = [
     "Lsi4TopKRouter",
     "_Lsi4ConvNdBase",
     "_Lsi4SingleExpertMLP",
-    "_ensure_precomputed_companions",
     "build_aux_struct",
     "build_aux_struct_from_mapping",
     "compute_lossless_topk_routing",

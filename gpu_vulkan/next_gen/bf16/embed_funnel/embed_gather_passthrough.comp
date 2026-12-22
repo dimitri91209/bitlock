@@ -1,0 +1,39 @@
+// SPDX-License-Identifier: Apache-2.0
+// Production-Spec `embed_gather_passthrough.comp` (Format 0 Verbatim BF16, Layout B, 112 B PC)
+//   - 100% Pure Integer Core Vulkan 1.3 (0 OpTypeFloat, 0 OpUDiv/OpUMod, 0 Int64)
+//   - Gathers rows `token_ids[tok_idx] = aux_tokens.data[pc.aux_word_offset + tok_idx]` from
+//     verbatim packed BF16 `embed_tokens.weight` in binding 0 into out_bf16_pairs in binding 4.
+//   - Grid: (num_blk64, N, 1), local_size_x = SPEC_LOCAL_SIZE_X (64).
+#version 460
+
+#include "common_abi.glsl"
+
+NEXTGEN_DECLARE_LOCAL_SIZE_1D();
+
+// Layout B (6 SSBOs)
+layout(std430, binding = 0) readonly  buffer EmbedRawBuf { uint data[]; } embed_raw;
+layout(std430, binding = 1) readonly  buffer UnusedBuf1  { uint data[]; } unused_buf1;
+layout(std430, binding = 2) readonly  buffer UnusedBuf2  { uint data[]; } unused_buf2;
+layout(std430, binding = 3) readonly  buffer UnusedBuf3  { uint data[]; } unused_buf3;
+layout(std430, binding = 4) writeonly buffer OutBf16Buf  { uint data[]; } out_bf16_pairs;
+layout(std430, binding = 5) readonly  buffer AuxTokenBuf { uint data[]; } aux_tokens;
+
+void main() {
+    uint k_tile  = gl_WorkGroupID.x;
+    uint tok_idx = gl_WorkGroupID.y;
+    if (k_tile >= pc.num_blk64 || tok_idx >= pc.N) return;
+
+    uint row = aux_tokens.data[pc.aux_word_offset + tok_idx];
+    if (row >= pc.M) return;
+
+    uint max_pairs  = (pc.K + 1u) >> 1u;
+    uint in_base    = pc.buf1_tiles_data_u32 + row * max_pairs + (k_tile << 5u);
+    uint out_base   = (pc.token_offset + tok_idx) * pc.out_row_stride_u32 + (k_tile << 5u);
+
+    for (uint p = gl_LocalInvocationID.x; p < 32u; p += SPEC_LOCAL_SIZE_X) {
+        uint pair_col = (k_tile << 5u) + p;
+        if (pair_col < max_pairs) {
+            out_bf16_pairs.data[out_base + p] = embed_raw.data[in_base + p];
+        }
+    }
+}

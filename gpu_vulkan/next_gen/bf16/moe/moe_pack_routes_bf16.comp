@@ -1,0 +1,49 @@
+// SPDX-License-Identifier: Apache-2.0
+// Production-Spec `moe_pack_routes_bf16.comp` (0-Host-Sync 3D MoE Route Packer, Layout B, 112 B PC)
+//   - 100% Pure Integer Core Vulkan 1.3 (0 OpTypeFloat, 0 OpUDiv/OpUMod, 0 Int64, 0 B LDS)
+//   - Inputs:
+//       binding 0: topk_ids [A] (u32 expert IDs, offset = pc.aux_word_offset)
+//       binding 1: topk_vals_f32 [A] (u32 IEEE-754 FP32 router weights, offset = pc.bias_word_offset)
+//       pc.N = batch N, pc.K = top_k, A = pc.N * pc.K
+//   - Single packed output in binding 4 (`out_packed`):
+//       [0     .. 2*A)              : aux_gate_up[a] = {tok, eid}
+//       [2*A   .. 4*A)              : aux_down[a]    = {act_tok = a, eid}
+//       [4*A   .. 4*A + ceil(A/2))  : router_weights_bf16 (packed BF16 pairs via exact StickyAccI64 RNE)
+//   - Grid: (ceil(A / local_size_x), 1, 1), local_size_x = SPEC_LOCAL_SIZE_X (64).
+#version 460
+#extension GL_EXT_control_flow_attributes : require
+
+#include "common_abi.glsl"
+#include "sticky_i64_uvec2.glsl"
+
+NEXTGEN_DECLARE_LOCAL_SIZE_1D();
+
+layout(std430, binding = 0) readonly  buffer TopkIdsBuf  { uint data[]; } topk_ids;
+layout(std430, binding = 1) readonly  buffer TopkValsBuf { uint data[]; } topk_vals;
+layout(std430, binding = 2) readonly  buffer UnusedBuf2  { uint data[]; } unused_buf2;
+layout(std430, binding = 3) readonly  buffer UnusedBuf3  { uint data[]; } unused_buf3;
+layout(std430, binding = 4) writeonly buffer OutPacked   { uint data[]; } out_packed;
+layout(std430, binding = 5) readonly  buffer UnusedBuf5  { uint data[]; } unused_buf5;
+
+void main() {
+    uint a = gl_WorkGroupID.x * SPEC_LOCAL_SIZE_X + gl_LocalInvocationID.x;
+    uint A = pc.N * pc.K;
+    if (a >= A || pc.K == 0u) return;
+
+    // O(1) branchless 0-div tok = a / top_k via precomputed umulHi reciprocal (D-24)
+    uint tok = (pc.K == 1u) ? a : umul_div(a, pc.recip_num_blk64_mul, pc.recip_num_blk64_shift);
+
+    uint eid = topk_ids.data[pc.aux_word_offset + a];
+    out_packed.data[(a << 1u) + 0u]         = tok;
+    out_packed.data[(a << 1u) + 1u]         = eid;
+    out_packed.data[((A + a) << 1u) + 0u]   = a;
+    out_packed.data[((A + a) << 1u) + 1u]   = eid;
+
+    if ((a & 1u) == 0u) {
+        uint lo16 = sticky_i64_to_bf16_rne(sticky_i64_from_fp32_bits(topk_vals.data[pc.bias_word_offset + a]));
+        uint hi16 = (a + 1u < A)
+            ? sticky_i64_to_bf16_rne(sticky_i64_from_fp32_bits(topk_vals.data[pc.bias_word_offset + a + 1u]))
+            : 0u;
+        out_packed.data[(A << 2u) + (a >> 1u)] = lo16 | (hi16 << 16u);
+    }
+}

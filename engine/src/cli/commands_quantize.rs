@@ -96,6 +96,86 @@ pub fn run_quantize_model(rest: &[String]) -> Result<(), String> {
     let out_p = output.ok_or("quantize-model requires --output <out_dir|out.lsi4>")?;
     let disabled_mask = common.resolve_disabled_mask()?;
     let acc_mode = common.effective_accuracy_mode();
+    let in_path = std::path::Path::new(&in_p);
+    let out_path = std::path::Path::new(&out_p);
+    let explicit_strict = common.bitwise_strict || common.accuracy_mode == Some(0);
+    // Note: FP4 is disabled by default (bit 0 = DISABLE_FP4), and next_gen BF16 FormatId 10
+    // never emits FP4 planes, so ignore the default FP4-disable bit during BF16 auto-routing.
+    let non_fp4_disabled_mask = disabled_mask & !crate::common::disable_flags::DISABLE_FP4;
+    if matches!(format, ModelOutputFormat::Safetensors)
+        && non_fp4_disabled_mask == 0
+        && !explicit_strict
+        && !common.roofline_passthrough
+        && max_tensors.is_none()
+        && out_p != "-"
+        && crate::next_gen_codec::safetensors_io::is_pure_bf16_checkpoint(in_path)
+    {
+        let cfg = crate::next_gen_codec::quantize_model::QuantizeConfig::default();
+        let mode_str = cfg.speculative_mode.as_str();
+        let summary = if in_path.is_dir() {
+            crate::next_gen_codec::quantize_model::quantize_bf16_checkpoint_dir(
+                in_path, out_path, cfg,
+            )?
+        } else {
+            crate::next_gen_codec::quantize_model::quantize_bf16_safetensors_file(
+                in_path, out_path, &cfg,
+            )?
+        };
+        if in_path.is_dir() {
+            let out_cfg_path = out_path.join("config.json");
+            if out_cfg_path.is_file() {
+                if let Ok(raw_txt) = std::fs::read_to_string(&out_cfg_path) {
+                    if let Ok(mut cfg_val) = serde_json::from_str::<serde_json::Value>(&raw_txt) {
+                        if let Some(m) = cfg_val.as_object_mut() {
+                            let upstream_qc = m.remove("quantization_config");
+                            let upstream_cc = m.remove("compression_config");
+                            let disabled_list =
+                                crate::common::disable_flags::disabled_dtypes_names(disabled_mask);
+                            let mut qc = serde_json::Map::new();
+                            qc.insert("quant_method".to_string(), json!("lsi4"));
+                            qc.insert("format_version".to_string(), json!("0.3"));
+                            qc.insert("codec_family".to_string(), json!("lossless_dyadic_integer_v1"));
+                            qc.insert("speculative_mode".to_string(), json!(mode_str));
+                            qc.insert("accuracy_mode".to_string(), json!("compact"));
+                            qc.insert("lossless".to_string(), json!(true));
+                            qc.insert("activation_dtype".to_string(), json!("BF16"));
+                            qc.insert("bitwise_strict".to_string(), json!(false));
+                            qc.insert("disabled_dtypes".to_string(), json!(disabled_list));
+                            qc.insert("disabled_dtypes_mask".to_string(), json!(disabled_mask));
+                            if let Some(up) = upstream_qc {
+                                qc.insert("upstream_quantization_config".to_string(), up);
+                            }
+                            if let Some(cc) = upstream_cc {
+                                qc.insert("upstream_compression_config".to_string(), cc);
+                            }
+                            m.insert(
+                                "quantization_config".to_string(),
+                                serde_json::Value::Object(qc),
+                            );
+                            let pretty = serde_json::to_string_pretty(&cfg_val)
+                                .map_err(|e| format!("failed serializing config.json: {e}"))?;
+                            std::fs::write(&out_cfg_path, pretty)
+                                .map_err(|e| format!("failed writing config.json: {e}"))?;
+                        }
+                    }
+                }
+            }
+        }
+        let payload = json!({
+            "command": "quantize-model",
+            "codec_family": "lossless_dyadic_integer_v1",
+            "speculative_mode": mode_str,
+            "disabled_dtypes_mask": disabled_mask,
+            "orig_bytes": summary.original_bytes,
+            "out_safetensors_bytes": summary.quantized_bytes,
+            "size_le_native": summary.quantized_bytes < summary.original_bytes,
+            "encoded_count": summary.encoded_count,
+            "passthrough_count": summary.passthrough_count,
+            "fused_moe_slabs": summary.fused_moe_slabs,
+            "conv_lowered_count": summary.conv_lowered_count,
+        });
+        return emit_json(&payload, &common.report_out, false);
+    }
     let opts = QuantizeModelOpts {
         input: in_p,
         output: out_p.clone(),

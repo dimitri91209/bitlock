@@ -6,8 +6,10 @@
 #extension GL_KHR_shader_subgroup_arithmetic : require
 #extension GL_KHR_shader_subgroup_shuffle : require
 #extension GL_KHR_shader_subgroup_ballot : require
+#extension GL_EXT_control_flow_attributes : require
 #if LSI4_VK_USE_INT64 == 1
 #extension GL_ARB_gpu_shader_int64 : require
+#extension GL_EXT_shader_subgroup_extended_types_int64 : require
 #endif
 
 // gpu_vulkan/backbone/rope_and_kv_cache.comp — Vendor-Neutral Vulkan 1.3 Rotary Position
@@ -17,7 +19,10 @@
 //   0: rope_split_qkv_cache              — Separate Q[N, H_q, D], K[N, H_kv, D], V[N, H_kv, D]
 //                                          half-rotation [-x2, x1] with rope_theta, reading start
 //                                          sequence position from GPU seq_pos_buf[0] and writing
-//                                          StaticCache K/V[H_kv, max_seq_len, D].
+//                                          StaticCache K/V[H_kv, max_seq_len, D]. When flags bit1=1,
+//                                          fuses per-head BF16 RMSNorm (D=128, cast_mid=true) at WG=32
+//                                          reading [q_norm_w(64 u32), k_norm_w(64 u32), rms_eps] from
+//                                          seq_pos_buf[flags >> 16] (0 barriers, 0 LDS, 7 bindings).
 //   1: rope_gptneox_interleaved_qkv_cache — Fused GPTNeoX QKV[N, H, 3*D], partial RoPE on
 //                                          [0..rotary_dim), passthrough tail [rotary_dim..D),
 //                                          writing Q[N, H, D] and StaticCache K/V[H, max_seq_len, D].
@@ -61,6 +66,12 @@ layout(set = 0, binding = 4, std430) buffer QOutBuf { uint data[]; } q_out_buf;
 layout(set = 0, binding = 5, std430) buffer KCacheBuf { uint data[]; } k_cache_buf;
 layout(set = 0, binding = 6, std430) buffer VCacheBuf { uint data[]; } v_cache_buf;
 
+// Tiny 48-byte LDS for 2-subgroup (WG=64) fused per-head qknorm+RoPE reduction (flags bit 1).
+// Separate s_qk_sl_u32 avoids a WAR data race with s_qk_red_u32 reads before barrier().
+shared uint  s_qk_red_u32[2];
+shared uint  s_qk_sl_u32[2];
+shared uvec4 s_qk_sum_uvec4[2];
+
 layout(push_constant) uniform RopeSplitQkvPush {
     uint N;             // number of tokens
     uint n_q_heads;     // query heads
@@ -69,7 +80,7 @@ layout(push_constant) uniform RopeSplitQkvPush {
     uint rotary_dim;    // rotary dimension <= head_dim (even)
     uint max_seq_len;   // StaticCache sequence capacity
     uint dtypes_packed; // byte0=in_dt, byte1=out_dt
-    uint flags;         // bit0=use_pos_override
+    uint flags;         // bit0=use_pos_override, bit1=fuse_bf16_qknorm_d128, bit2=packed_qkv, bit3=packed_qk, bit4=use_tree_pos, bits16..31=qk_w_word_off
     float rope_theta;
     float freq_scale;   // default 1.0
     uint pos_override;
@@ -160,6 +171,7 @@ void backbone_rope_pair_encode(
     enc0 = 0u;
     enc1 = 0u;
     uint neg_s_b = s_b ^ 0x80000000u;
+    [[dont_unroll]]
     for (uint half_i = 0u; half_i < 2u; ++half_i) {
         uint a_x = (half_i == 0u) ? x1_b : x2_b;
         uint b_x = (half_i == 0u) ? x2_b : x1_b;
@@ -167,6 +179,7 @@ void backbone_rope_pair_encode(
         StickyAccI64 acc = sticky_acc_i64_zero();
         uint nf = 0u;
         uint zneg = 1u;
+        [[dont_unroll]]
         for (uint ti = 0u; ti < 2u; ++ti) {
             backbone_rope_accum_f32_prod_bits(
                 (ti == 0u) ? a_x : b_x,
@@ -212,6 +225,70 @@ void backbone_rope_pair_encode(
         } \
     } while (false)
 
+#if LSI4_VK_ROPE_MODE == 0
+#include "bf16_rne_common.glsl"
+
+// Bit-for-bit identical to `norm_ops.comp` (`cast_mid=true`, `add_one=false`) for EVERY 32-bit
+// `inv_rms_bits` (positive normal, subnormal, +0.0, +Inf, NaN) using ONE `backbone_rne_u32_exp2_to_bf16`
+// call site (0 StickyAccI64 fallback bloat -> keeps `rope_split_qkv_cache` ISA < 24 KB!).
+uint backbone_rope_qknorm_apply_bf16_elem(
+    uint h16,
+    uint w16,
+    uint inv_rms_bits
+) {
+    uint hm15 = h16 & 0x7FFFu;
+    uint wm15 = w16 & 0x7FFFu;
+    uint hs = h16 & 0x8000u;
+    uint ws = w16 & 0x8000u;
+    uint inv_e_raw = (inv_rms_bits >> 23u) & 0xFFu;
+    uint inv_mag = inv_rms_bits & 0x7FFFFFFFu;
+    uint inv_s = (inv_rms_bits >> 16u) & 0x8000u;
+    if (hm15 > 0x7F80u || wm15 > 0x7F80u || (inv_e_raw == 0xFFu && (inv_rms_bits & 0x7FFFFFu) != 0u)) {
+        return 0x7FC0u;
+    }
+    uint cur16 = h16;
+    if (inv_e_raw == 0xFFu) {
+        cur16 = (hm15 == 0u) ? 0x7FC0u : ((hs ^ inv_s) | 0x7F80u);
+    } else if (inv_mag == 0u) {
+        cur16 = (hm15 == 0x7F80u) ? 0x7FC0u : (hs ^ inv_s);
+    }
+    bool skip_step0 = (inv_e_raw == 0xFFu || inv_mag == 0u);
+    uint inv_m24 = (inv_e_raw == 0u) ? (inv_rms_bits & 0x7FFFFFu) : (0x800000u | (inv_rms_bits & 0x7FFFFFu));
+    int inv_exp2 = ((inv_e_raw == 0u) ? 1 : int(inv_e_raw)) - 150;
+
+    [[dont_unroll]]
+    for (uint st = skip_step0 ? 1u : 0u; st < 2u; ++st) {
+        uint cm15 = cur16 & 0x7FFFu;
+        uint cs = cur16 & 0x8000u;
+        uint bs = (st == 0u) ? inv_s : ws;
+        if (cm15 > 0x7F80u) {
+            return 0x7FC0u;
+        }
+        if (st == 1u && wm15 == 0x7F80u) {
+            return (cm15 == 0u) ? 0x7FC0u : ((cs ^ ws) | 0x7F80u);
+        }
+        if (cm15 == 0x7F80u) {
+            cur16 = (st == 1u && wm15 == 0u) ? 0x7FC0u : ((cs ^ bs) | 0x7F80u);
+        } else if (cm15 == 0u || (st == 1u && wm15 == 0u)) {
+            cur16 = cs ^ bs;
+        } else {
+            uint ce_raw = cm15 >> 7u;
+            uint cm8 = (ce_raw == 0u) ? (cm15 & 0x7Fu) : (0x80u | (cm15 & 0x7Fu));
+            int ce_eff = (ce_raw == 0u) ? 1 : int(ce_raw);
+            uint b_mul = inv_m24;
+            int b_exp = inv_exp2;
+            if (st == 1u) {
+                uint we_raw = wm15 >> 7u;
+                b_mul = (we_raw == 0u) ? (wm15 & 0x7Fu) : (0x80u | (wm15 & 0x7Fu));
+                b_exp = ((we_raw == 0u) ? 1 : int(we_raw)) - 134;
+            }
+            cur16 = backbone_rne_u32_exp2_to_bf16(cs ^ bs, cm8 * b_mul, (ce_eff - 134) + b_exp);
+        }
+    }
+    return cur16;
+}
+#endif
+
 void main() {
     uint tok = gl_WorkGroupID.x;
     uint head_wg = gl_WorkGroupID.y;
@@ -222,8 +299,10 @@ void main() {
 
     uint in_dt = push_consts.dtypes_packed & 0xFFu;
     uint out_dt = (push_consts.dtypes_packed >> 8u) & 0xFFu;
+    bool use_tree_pos = (push_consts.flags & 16u) != 0u;
     uint base_pos = ((push_consts.flags & 1u) != 0u) ? push_consts.pos_override : seq_pos_buf.data[0];
     uint pos = base_pos + tok;
+    uint rotary_pos = use_tree_pos ? seq_pos_buf.data[push_consts.pos_override + tok] : pos;
     if (pos >= push_consts.max_seq_len) {
         return;
     }
@@ -234,44 +313,307 @@ void main() {
     float fscale = (push_consts.freq_scale > 0.0) ? push_consts.freq_scale : 1.0;
 
 #if LSI4_VK_ROPE_MODE == 0
-    if (head_wg < push_consts.n_q_heads) {
-        uint q_base = (tok * push_consts.n_q_heads + head_wg) * push_consts.head_dim;
-        for (uint i = lid; i < half_rot; i += LSI4_VK_SPEC_LOCAL_SIZE_X) {
-            float inv_freq = exp(-log_theta * (float(2u * i) / float(rot_dim)));
-            float angle = float(pos) * inv_freq * fscale;
-            uint c_b = round_f32_bits_to_dtype_f32_bits_int(floatBitsToUint(cos(angle)), in_dt);
-            uint s_b = round_f32_bits_to_dtype_f32_bits_int(floatBitsToUint(sin(angle)), in_dt);
-            uint x1_b = LSI4_LOAD_ACT_F32_BITS(q_in_buf.data, q_base + i, in_dt);
-            uint x2_b = LSI4_LOAD_ACT_F32_BITS(q_in_buf.data, q_base + i + half_rot, in_dt);
-            BACKBONE_ROPE_PAIR_STORE(q_out_buf.data, q_base + i, q_base + i + half_rot, x1_b, x2_b, c_b, s_b, out_dt);
-        }
-        for (uint d = rot_dim + lid; d < push_consts.head_dim; d += LSI4_VK_SPEC_LOCAL_SIZE_X) {
-            float xv = uintBitsToFloat(LSI4_LOAD_ACT_F32_BITS(q_in_buf.data, q_base + d, in_dt));
-            BACKBONE_STORE_TYPED(q_out_buf.data, q_base + d, xv, out_dt);
-        }
+    bool fuse_qknorm = (push_consts.flags & 2u) != 0u;
+    bool packed_qkv  = (push_consts.flags & 4u) != 0u;
+    bool packed_qk   = (push_consts.flags & 8u) != 0u;
+    bool is_q = (head_wg < push_consts.n_q_heads);
+    uint h_kv = head_wg - push_consts.n_q_heads;
+    if (!is_q && h_kv >= push_consts.n_kv_heads) {
+        return;
+    }
+    uint in_base;
+    uint v_in_base;
+    if (packed_qkv) {
+        uint qkv_heads = push_consts.n_q_heads + 2u * push_consts.n_kv_heads;
+        uint tok_head_base = tok * qkv_heads;
+        in_base = (tok_head_base + (is_q ? head_wg : (push_consts.n_q_heads + h_kv))) * push_consts.head_dim;
+        v_in_base = (tok_head_base + push_consts.n_q_heads + push_consts.n_kv_heads + h_kv) * push_consts.head_dim;
+    } else if (packed_qk) {
+        uint qk_heads = push_consts.n_q_heads + push_consts.n_kv_heads;
+        uint tok_head_base = tok * qk_heads;
+        in_base = (tok_head_base + (is_q ? head_wg : (push_consts.n_q_heads + h_kv))) * push_consts.head_dim;
+        v_in_base = (tok * push_consts.n_kv_heads + h_kv) * push_consts.head_dim;
     } else {
-        uint h_kv = head_wg - push_consts.n_q_heads;
-        if (h_kv >= push_consts.n_kv_heads) {
+        in_base = is_q
+            ? (tok * push_consts.n_q_heads + head_wg) * push_consts.head_dim
+            : (tok * push_consts.n_kv_heads + h_kv) * push_consts.head_dim;
+        v_in_base = in_base;
+    }
+    uint out_base = is_q
+        ? (tok * push_consts.n_q_heads + head_wg) * push_consts.head_dim
+        : (h_kv * push_consts.max_seq_len + pos) * push_consts.head_dim;
+
+    uint n0 = 0u, n1 = 0u;
+    if (fuse_qknorm) {
+        // 2-subgroup (WG=64, 40 B LDS, 80 waves across 64 CUs) fused per-head BF16 RMSNorm (D=128)
+        // + half-rotation RoPE + StaticCache K/V update. Each thread `lid in 0..63` owns ONE exact
+        // rotary pair `(lid, lid + 64)` -> 2 qknorm elems, 1 exp/cos/sin, 1 RoPE pair, 1 V u32 copy!
+        if (LSI4_VK_SPEC_LOCAL_SIZE_X != 64u || gl_SubgroupSize != 32u || push_consts.head_dim != 128u || rot_dim != 128u) {
             return;
         }
-        uint kv_in_base = (tok * push_consts.n_kv_heads + h_kv) * push_consts.head_dim;
-        uint cache_base = (h_kv * push_consts.max_seq_len + pos) * push_consts.head_dim;
-        for (uint i = lid; i < half_rot; i += LSI4_VK_SPEC_LOCAL_SIZE_X) {
-            float inv_freq = exp(-log_theta * (float(2u * i) / float(rot_dim)));
-            float angle = float(pos) * inv_freq * fscale;
-            uint c_b = round_f32_bits_to_dtype_f32_bits_int(floatBitsToUint(cos(angle)), in_dt);
-            uint s_b = round_f32_bits_to_dtype_f32_bits_int(floatBitsToUint(sin(angle)), in_dt);
-            uint k1_b = LSI4_LOAD_ACT_F32_BITS(k_in_buf.data, kv_in_base + i, in_dt);
-            uint k2_b = LSI4_LOAD_ACT_F32_BITS(k_in_buf.data, kv_in_base + i + half_rot, in_dt);
-            BACKBONE_ROPE_PAIR_STORE(k_cache_buf.data, cache_base + i, cache_base + i + half_rot, k1_b, k2_b, c_b, s_b, out_dt);
+        uint in_pair_base = in_base >> 1u;
+        uint out_pair_base = out_base >> 1u;
+        uint pair_off = lid >> 1u;
+        uint half_sh = (lid & 1u) << 4u;
+        uint pk_lo = is_q ? q_in_buf.data[in_pair_base + pair_off] : k_in_buf.data[in_pair_base + pair_off];
+        uint pk_hi = is_q ? q_in_buf.data[in_pair_base + 32u + pair_off] : k_in_buf.data[in_pair_base + 32u + pair_off];
+        uint h0 = (pk_lo >> half_sh) & 0xFFFFu;
+        uint h1 = (pk_hi >> half_sh) & 0xFFFFu;
+
+        uint w_off = push_consts.flags >> 16u;
+        uint w_pair_base = w_off + (is_q ? 0u : 64u);
+        uint w0 = (seq_pos_buf.data[w_pair_base + pair_off] >> half_sh) & 0xFFFFu;
+        uint w1 = (seq_pos_buf.data[w_pair_base + 32u + pair_off] >> half_sh) & 0xFFFFu;
+        float rms_eps = uintBitsToFloat(seq_pos_buf.data[w_off + 128u]);
+
+        if (!is_q) {
+            v_cache_buf.data[out_pair_base + lid] = v_in_buf.data[(v_in_base >> 1u) + lid];
         }
-        for (uint d = rot_dim + lid; d < push_consts.head_dim; d += LSI4_VK_SPEC_LOCAL_SIZE_X) {
-            float kv = uintBitsToFloat(LSI4_LOAD_ACT_F32_BITS(k_in_buf.data, kv_in_base + d, in_dt));
-            BACKBONE_STORE_TYPED(k_cache_buf.data, cache_base + d, kv, out_dt);
+
+        uint sg_id = gl_SubgroupID;
+        uint sg_lane = gl_SubgroupInvocationID;
+        StickyAccI64 sq_acc = sticky_acc_i64_zero();
+        uint sq_nf = 0u;
+        uint sq_zn = 1u;
+        bool fast_sq_ok = false;
+#if LSI4_VK_USE_INT64 == 1
+        // Lean-proved (`wave18_bf16_backbone_two_limb_sq_exact`, 689/689) 2-limb W=64 exact sum(h^2).
+        uint row_max_e = 0u;
+        uint row_any_nf = 0u;
+        uint m0 = h0 & 0x7FFFu;
+        if (m0 != 0u) {
+            uint e0 = m0 >> 7u;
+            row_max_e = max(e0, 1u);
+            if (e0 == 0xFFu) row_any_nf = 1u;
         }
-        for (uint d = lid; d < push_consts.head_dim; d += LSI4_VK_SPEC_LOCAL_SIZE_X) {
-            float vv = uintBitsToFloat(LSI4_LOAD_ACT_F32_BITS(v_in_buf.data, kv_in_base + d, in_dt));
-            BACKBONE_STORE_TYPED(v_cache_buf.data, cache_base + d, vv, out_dt);
+        uint m1 = h1 & 0x7FFFu;
+        if (m1 != 0u) {
+            uint e1 = m1 >> 7u;
+            row_max_e = max(row_max_e, max(e1, 1u));
+            if (e1 == 0xFFu) row_any_nf = 1u;
+        }
+        uint sg_me = subgroupMax(row_max_e);
+        uint sg_nf = subgroupOr(row_any_nf);
+        if (subgroupElect()) {
+            s_qk_red_u32[sg_id] = (sg_nf << 16u) | sg_me;
+        }
+        barrier();
+        uint r0 = s_qk_red_u32[0];
+        uint r1 = s_qk_red_u32[1];
+        uint wg_me = max(r0 & 0xFFFFu, r1 & 0xFFFFu);
+        uint wg_nf = (r0 | r1) >> 16u;
+        if (wg_nf == 0u) {
+            int64_t wg_hi = int64_t(0);
+            int64_t wg_lo = int64_t(0);
+            uint wg_sl = 0u;
+            if (wg_me > 0u) {
+                int e_max2 = int(wg_me) << 1;
+                int64_t sum64_hi = int64_t(0);
+                int64_t sum64_lo = int64_t(0);
+                uint any_slow = 0u;
+                if (m0 != 0u) {
+                    uint e_raw = m0 >> 7u;
+                    int e_eff = (e_raw == 0u) ? 1 : int(e_raw);
+                    uint m8 = (e_raw == 0u) ? (m0 & 0x7Fu) : (0x80u | (m0 & 0x7Fu));
+                    uint m16 = m8 * m8;
+                    int sh = e_max2 - (e_eff << 1);
+                    if (sh <= 32) sum64_hi += int64_t(m16) << uint(32 - sh);
+                    else if (sh <= 64) sum64_lo += int64_t(m16) << uint(64 - sh);
+                    else any_slow = 1u;
+                }
+                if (m1 != 0u) {
+                    uint e_raw = m1 >> 7u;
+                    int e_eff = (e_raw == 0u) ? 1 : int(e_raw);
+                    uint m8 = (e_raw == 0u) ? (m1 & 0x7Fu) : (0x80u | (m1 & 0x7Fu));
+                    uint m16 = m8 * m8;
+                    int sh = e_max2 - (e_eff << 1);
+                    if (sh <= 32) sum64_hi += int64_t(m16) << uint(32 - sh);
+                    else if (sh <= 64) sum64_lo += int64_t(m16) << uint(64 - sh);
+                    else any_slow = 1u;
+                }
+                int64_t sg_hi = subgroupAdd(sum64_hi);
+                int64_t sg_lo = (subgroupOr(uint(sum64_lo != int64_t(0))) != 0u) ? subgroupAdd(sum64_lo) : int64_t(0);
+                uint sg_sl = subgroupOr(any_slow);
+                if (subgroupElect()) {
+                    uvec2 uhi = lsi4_i64_to_uvec2(sg_hi);
+                    uvec2 ulo = lsi4_i64_to_uvec2(sg_lo);
+                    s_qk_sum_uvec4[sg_id] = uvec4(uhi.x, uhi.y, ulo.x, ulo.y);
+                    s_qk_sl_u32[sg_id] = sg_sl;
+                }
+                barrier();
+                wg_sl = s_qk_sl_u32[0] | s_qk_sl_u32[1];
+                if (wg_sl == 0u && sg_lane == 0u) {
+                    uvec4 w0v = s_qk_sum_uvec4[0];
+                    uvec4 w1v = s_qk_sum_uvec4[1];
+                    wg_hi = lsi4_i64_from_uvec2(w0v.xy) + lsi4_i64_from_uvec2(w1v.xy);
+                    wg_lo = lsi4_i64_from_uvec2(w0v.zw) + lsi4_i64_from_uvec2(w1v.zw);
+                }
+            }
+            if (wg_sl == 0u) {
+                fast_sq_ok = true;
+                if (sg_lane == 0u && wg_me > 0u) {
+                    int e_max2 = int(wg_me) << 1;
+                    if (wg_hi != int64_t(0)) {
+                        sq_acc = sticky_acc_i64_from_i64(wg_hi, e_max2 - 300);
+                    }
+                    if (wg_lo != int64_t(0)) {
+                        StickyAccI64 lo_acc = sticky_acc_i64_from_i64(wg_lo, e_max2 - 332);
+                        sq_acc = lsi4_i64_is_zero(sq_acc.acc) ? lo_acc : sticky_acc_i64_merge(sq_acc, lo_acc);
+                    }
+                    sq_zn = lsi4_i64_is_zero(sq_acc.acc) ? 1u : 0u;
+                }
+            }
+        }
+#endif
+        if (!fast_sq_ok) {
+            [[dont_unroll]]
+            for (uint ci = 0u; ci < 2u; ++ci) {
+                uint fb = bf16_to_f32_bits_int((ci == 0u) ? h0 : h1);
+                backbone_rope_accum_f32_prod_bits(fb, fb, sq_acc, sq_nf, sq_zn);
+            }
+            [[dont_unroll]]
+            for (uint st = 1u; st < 32u; st <<= 1u) {
+                uvec2 pu = lsi4_i64_to_uvec2(sq_acc.acc);
+                StickyAccI64 p_acc = StickyAccI64(
+                    lsi4_i64_from_uvec2(uvec2(subgroupShuffleXor(pu.x, st), subgroupShuffleXor(pu.y, st))),
+                    int(subgroupShuffleXor(uint(sq_acc.exp2), st))
+                );
+                uint p_nf = subgroupShuffleXor(sq_nf, st);
+                uint p_zn = subgroupShuffleXor(sq_zn, st);
+                if (sq_nf != 0u || p_nf != 0u) {
+                    uint lhs = (sq_nf != 0u) ? sq_nf : (lsi4_i64_is_zero(sq_acc.acc) ? (sq_zn << 31u) : (lsi4_i64_is_neg(sq_acc.acc) ? 0xBF800000u : 0x3F800000u));
+                    uint rhs = (p_nf != 0u) ? p_nf : (lsi4_i64_is_zero(p_acc.acc) ? (p_zn << 31u) : (lsi4_i64_is_neg(p_acc.acc) ? 0xBF800000u : 0x3F800000u));
+                    sq_nf = ieee_nonfin_add_bits_int(lhs, rhs);
+                } else if (!lsi4_i64_is_zero(p_acc.acc)) {
+                    sq_acc = lsi4_i64_is_zero(sq_acc.acc) ? p_acc : sticky_acc_i64_merge(sq_acc, p_acc);
+                    if (lsi4_i64_is_zero(sq_acc.acc)) sq_zn = 0u;
+                } else if (lsi4_i64_is_zero(sq_acc.acc)) {
+                    sq_zn &= p_zn;
+                }
+            }
+            if (subgroupElect()) {
+                uvec2 u = lsi4_i64_to_uvec2(sq_acc.acc);
+                s_qk_sum_uvec4[sg_id] = uvec4(u.x, u.y, uint(sq_acc.exp2), (sq_nf != 0u) ? sq_nf : (sq_zn & 1u));
+            }
+            barrier();
+            if (sg_lane == 0u) {
+                uvec4 w0v = s_qk_sum_uvec4[0];
+                uvec4 w1v = s_qk_sum_uvec4[1];
+                sq_acc = StickyAccI64(lsi4_i64_from_uvec2(w0v.xy), int(w0v.z));
+                sq_nf = (w0v.w > 1u) ? w0v.w : 0u;
+                sq_zn = (w0v.w <= 1u) ? (w0v.w & 1u) : 0u;
+                StickyAccI64 p_acc = StickyAccI64(lsi4_i64_from_uvec2(w1v.xy), int(w1v.z));
+                uint p_nf = (w1v.w > 1u) ? w1v.w : 0u;
+                uint p_zn = (w1v.w <= 1u) ? (w1v.w & 1u) : 0u;
+                if (sq_nf != 0u || p_nf != 0u) {
+                    uint lhs = (sq_nf != 0u) ? sq_nf : (lsi4_i64_is_zero(sq_acc.acc) ? (sq_zn << 31u) : (lsi4_i64_is_neg(sq_acc.acc) ? 0xBF800000u : 0x3F800000u));
+                    uint rhs = (p_nf != 0u) ? p_nf : (lsi4_i64_is_zero(p_acc.acc) ? (p_zn << 31u) : (lsi4_i64_is_neg(p_acc.acc) ? 0xBF800000u : 0x3F800000u));
+                    sq_nf = ieee_nonfin_add_bits_int(lhs, rhs);
+                } else if (!lsi4_i64_is_zero(p_acc.acc)) {
+                    sq_acc = lsi4_i64_is_zero(sq_acc.acc) ? p_acc : sticky_acc_i64_merge(sq_acc, p_acc);
+                    if (lsi4_i64_is_zero(sq_acc.acc)) sq_zn = 0u;
+                } else if (lsi4_i64_is_zero(sq_acc.acc)) {
+                    sq_zn &= p_zn;
+                }
+            }
+        }
+        // Single call site for `backbone_rope_encode_sticky_i64` + `1.0 / sqrt(vpe)` (lane 0 per wave -> NO Barrier #3!).
+        uint out_inv = 0u;
+        if (sg_lane == 0u) {
+            if (sq_nf == 0u && !lsi4_i64_is_zero(sq_acc.acc)) {
+                sq_acc.exp2 -= 7; // exact divide by D = 128 = 2^7
+            }
+            float mean_sq = uintBitsToFloat(backbone_rope_encode_sticky_i64(sq_acc, sq_nf, sq_zn, LSI4_GPU_DTYPE_F32));
+            precise float vpe = mean_sq + rms_eps;
+            out_inv = floatBitsToUint(1.0 / sqrt(vpe));
+        }
+        uint inv_rms_bits = subgroupBroadcastFirst(out_inv);
+
+        [[dont_unroll]]
+        for (uint ci = 0u; ci < 2u; ++ci) {
+            uint nn = backbone_rope_qknorm_apply_bf16_elem((ci == 0u) ? h0 : h1, (ci == 0u) ? w0 : w1, inv_rms_bits);
+            if (ci == 0u) n0 = nn; else n1 = nn;
+        }
+    }
+
+    // Single unified RoPE loop sharing ONE `backbone_rope_pair_encode` call site across BOTH
+    // fused qknorm+RoPE (WG=64 -> 1 iteration per thread!) and legacy split-QKV RoPE (`ISA < 28 KB`!).
+    bool even_u16_rope = (out_dt != LSI4_GPU_DTYPE_F32)
+        && ((half_rot & 1u) == 0u)
+        && ((push_consts.head_dim & 1u) == 0u)
+        && (LSI4_VK_SPEC_SUBGROUP_SIZE >= 2u);
+    [[dont_unroll]]
+    for (uint i = lid; i < half_rot; i += LSI4_VK_SPEC_LOCAL_SIZE_X) {
+        float inv_freq = exp(-log_theta * (float(2u * i) / float(rot_dim)));
+        float angle = float(rotary_pos) * inv_freq * fscale;
+        uint c_b = round_f32_bits_to_dtype_f32_bits_int(floatBitsToUint(cos(angle)), in_dt);
+        uint s_b = round_f32_bits_to_dtype_f32_bits_int(floatBitsToUint(sin(angle)), in_dt);
+        uint x1_b;
+        uint x2_b;
+        if (fuse_qknorm) {
+            x1_b = bf16_to_f32_bits_int(n0);
+            x2_b = bf16_to_f32_bits_int(n1);
+        } else {
+            x1_b = is_q
+                ? LSI4_LOAD_ACT_F32_BITS(q_in_buf.data, in_base + i, in_dt)
+                : LSI4_LOAD_ACT_F32_BITS(k_in_buf.data, in_base + i, in_dt);
+            x2_b = is_q
+                ? LSI4_LOAD_ACT_F32_BITS(q_in_buf.data, in_base + i + half_rot, in_dt)
+                : LSI4_LOAD_ACT_F32_BITS(k_in_buf.data, in_base + i + half_rot, in_dt);
+        }
+        uint e0 = 0u, e1 = 0u;
+        backbone_rope_pair_encode(x1_b, x2_b, c_b, s_b, out_dt, e0, e1);
+        if (even_u16_rope) {
+            uint p0 = subgroupShuffleXor(e0, 1u);
+            uint p1 = subgroupShuffleXor(e1, 1u);
+            if ((lid & 1u) == 0u) {
+                uint pk0 = (e0 & 0xFFFFu) | ((p0 & 0xFFFFu) << 16u);
+                uint pk1 = (e1 & 0xFFFFu) | ((p1 & 0xFFFFu) << 16u);
+                if (is_q) {
+                    q_out_buf.data[(out_base + i) >> 1u] = pk0;
+                    q_out_buf.data[(out_base + i + half_rot) >> 1u] = pk1;
+                } else {
+                    k_cache_buf.data[(out_base + i) >> 1u] = pk0;
+                    k_cache_buf.data[(out_base + i + half_rot) >> 1u] = pk1;
+                }
+            }
+        } else if (is_q) {
+            BACKBONE_STORE_RAW_BITS(q_out_buf.data, out_base + i, e0, out_dt);
+            BACKBONE_STORE_RAW_BITS(q_out_buf.data, out_base + i + half_rot, e1, out_dt);
+        } else {
+            BACKBONE_STORE_RAW_BITS(k_cache_buf.data, out_base + i, e0, out_dt);
+            BACKBONE_STORE_RAW_BITS(k_cache_buf.data, out_base + i + half_rot, e1, out_dt);
+        }
+    }
+    if (fuse_qknorm) {
+        return;
+    }
+    [[dont_unroll]]
+    for (uint d = rot_dim + lid; d < push_consts.head_dim; d += LSI4_VK_SPEC_LOCAL_SIZE_X) {
+        float xv = uintBitsToFloat(is_q
+            ? LSI4_LOAD_ACT_F32_BITS(q_in_buf.data, in_base + d, in_dt)
+            : LSI4_LOAD_ACT_F32_BITS(k_in_buf.data, in_base + d, in_dt));
+        if (is_q) {
+            BACKBONE_STORE_TYPED(q_out_buf.data, out_base + d, xv, out_dt);
+        } else {
+            BACKBONE_STORE_TYPED(k_cache_buf.data, out_base + d, xv, out_dt);
+        }
+    }
+    if (!is_q) {
+        if (in_dt == out_dt && in_dt != LSI4_GPU_DTYPE_F32 && ((push_consts.head_dim & 1u) == 0u)) {
+            uint hd_pairs = push_consts.head_dim >> 1u;
+            uint v_in_p = v_in_base >> 1u;
+            uint v_ca_p = out_base >> 1u;
+            [[dont_unroll]]
+            for (uint d2 = lid; d2 < hd_pairs; d2 += LSI4_VK_SPEC_LOCAL_SIZE_X) {
+                v_cache_buf.data[v_ca_p + d2] = v_in_buf.data[v_in_p + d2];
+            }
+        } else {
+            [[dont_unroll]]
+            for (uint d = lid; d < push_consts.head_dim; d += LSI4_VK_SPEC_LOCAL_SIZE_X) {
+                float vv = uintBitsToFloat(LSI4_LOAD_ACT_F32_BITS(v_in_buf.data, v_in_base + d, in_dt));
+                BACKBONE_STORE_TYPED(v_cache_buf.data, out_base + d, vv, out_dt);
+            }
         }
     }
 #else
@@ -288,7 +630,7 @@ void main() {
 
     for (uint i = lid; i < half_rot; i += LSI4_VK_SPEC_LOCAL_SIZE_X) {
         float inv_freq = exp(-log_theta * (float(2u * i) / float(rot_dim)));
-        float angle = float(pos) * inv_freq * fscale;
+        float angle = float(rotary_pos) * inv_freq * fscale;
         uint c_b = round_f32_bits_to_dtype_f32_bits_int(floatBitsToUint(cos(angle)), in_dt);
         uint s_b = round_f32_bits_to_dtype_f32_bits_int(floatBitsToUint(sin(angle)), in_dt);
 

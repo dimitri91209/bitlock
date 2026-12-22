@@ -57,7 +57,7 @@ layout(std430, binding = 3) coherent buffer MaxLbOrdBuf {
 layout(push_constant) uniform PushConsts {
     uint M;
     uint n_tokens;
-    uint _pad0;
+    uint is_f32_out;
     uint _pad1;
 } push_consts;
 
@@ -88,7 +88,9 @@ void main() {
                     xn_st
                 );
                 StickyAccI64 lb_st = bf16_two_plane_sub_down_sticky_i64(bf16_two_plane_unpack_dirty_record_16b(raw_rec).st, err_prod);
-                uint lb_ord = bf16_two_plane_bf16_to_ordered_u32(bf16_two_plane_sticky_i64_to_bf16_rne_core13(lb_st));
+                uint lb_ord = (push_consts.is_f32_out != 0u)
+                    ? bf16_two_plane_f32_to_ordered_u32(bf16_two_plane_sticky_i64_to_f32_rne_core13(lb_st))
+                    : bf16_two_plane_bf16_to_ordered_u32(bf16_two_plane_sticky_i64_to_bf16_rne_core13(lb_st));
                 local_max_lb = max(local_max_lb, lb_ord);
             }
         }
