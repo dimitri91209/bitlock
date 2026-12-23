@@ -6,36 +6,38 @@ All measurements below were collected fresh on **AMD Radeon AI PRO R9700 (`gfx12
 
 ## 1. Shared-Question `256`-Token Decode Benchmark (`Zero Env Vars`, Freshly Quantized)
 
-Measured fresh with **zero environment variables** — plain `bitlock quantize-model --accuracy-mode compact --max-memory 32G` (plus `--fp4=true` only on `NVFP4`) and plain `bitlock model-bench --backend vulkan --graph --gen-tokens 256 --iters 3 --max-seq-len 1024` — asking **all `9` models the exact same question**:
+Measured fresh with **zero environment variables** on BitLock — plain `bitlock quantize-model --accuracy-mode compact --max-memory 32G` (plus `--fp4=true` only on `NVFP4`) and plain `bitlock model-bench --backend vulkan --graph --gen-tokens 256 --iters 3 --max-seq-len 1024` — asking **all `9` models the exact same question**:
 
 > *"Explain step by step how a CPU executes a machine learning matrix multiplication from loading tensors into cache through writing the final output, including tiling, loop ordering, SIMD vectorization, and memory bandwidth bottlenecks."*
 
-**Why longer prompts / responses are faster:** `FormatId 10` (`SubtractiveSevenOctave`) uses Mode-A self-speculative burst with a dynamic ladder scaling up to **`N = 16` (`K = 15`)** Verify drafts on dense / `< 32`-expert models (`N = 8` on `>= 32`-expert MoE like `OLMoE-1B-7B`; `engine/src/next_gen_runtime/speculative_burst.rs:451-462`). On longer prompts and `256`-token generations, the speculative EMA ladder stays ramped at peak width (`N = 16` fastest on dense `BF16`) instead of paying short-window ramp-up overhead — lifting **`Qwen3-8B`** from `27.46 tok/s` (`13t` prompt / `32t` gen) to **`35.78 tok/s` (`1.18x` faster than `HF + PyTorch ROCm`!)**.
+`HF + PyTorch ROCm` baselines were run in clean per-model subprocesses using the proper ROCm SDK environment (`ROCM_PATH=.venv/lib/python3.12/site-packages/_rocm_sdk_devel`, `LD_LIBRARY_PATH=$ROCM_PATH/lib`, `TORCH_BLAS_PREFER_HIPBLASLT=0 ROCBLAS_USE_HIPBLASLT=0` before `import torch` on `FP32`, and `verify_model_equivalence._build_native_rocm_bench_model` for native `torch._scaled_mm` `FP8` and `torch._int_mm` `W8A8 INT8`).
 
-| Model (`Dtype`) | Disk (`Saved %`) | **BitLock `256t` Graph** | VK Native `256t` | `HF + ROCm` Eager (`256t`) | vs. `HF` / vs. `VK Nat` | Flips vs. VK Nat<sup>a</sup> |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| **`Qwen3-8B`** (`BF16`, `FormatId 10`) | `-27.1%` | **`35.78 tok/s`** (`spec`) | `12.82 tok/s` | `30.38 tok/s` | **`1.18x` / `2.79x`** | **`0 / 16`** |
-| **`OLMoE-1B-7B`** (`BF16`, `FormatId 10`) | `-28.1%` | **`115.25 tok/s`** (`spec`) | `31.09 tok/s` | `63.33 tok/s` | **`1.82x` / `3.71x`** | **`0 / 16`** |
-| **`TinyLlama-1.1B`** (`BF16`, `FormatId 10`<sup>b</sup>) | `-27.5%` | **`142.68 tok/s`** (`spec`) | `70.23 tok/s` | `122.46 tok/s` | **`1.17x` / `2.03x`** | **`0 / 16`** |
-| **`Pythia-410M`** (`FP16`) | `-7.1%` | **`134.44 tok/s`** | `84.16 tok/s` | `163.44 tok/s` | `0.82x` / **`1.60x`** | **`0 / 16`** |
-| **`TinyLlama-1.1B`** (`FP32`) | `-12.6%` | **`62.91 tok/s`** | `31.99 tok/s` | *Anomaly (`0.35`)*<sup>c</sup> | `—` / **`1.97x`** | **`0 / 16`** |
-| **`TinyLlama-1.1B`** (`FP8 E4M3`) | `-10.3%` | **`126.11 tok/s`** | `105.88 tok/s` | *Unpacked raw*<sup>d</sup> | `—` / **`1.19x`** | **`0 / 16`** |
-| **`TinyLlama-1.1B`** (`W8A8 INT8`) | `-5.9%` | **`116.49 tok/s`** | `89.94 tok/s` | *Missing dep*<sup>e</sup> | `—` / **`1.30x`** | **`0 / 16`** |
-| **`TinyLlama-1.1B`** (`GPTQ INT4`) | `-9.4%` | **`139.93 tok/s`** | `87.04 tok/s` | *Unsupported*<sup>2</sup> | `—` / **`1.61x`** | **`0 / 16`** |
-| **`TinyLlama-1.1B`** (`NVFP4`, `--fp4=true`) | `-9.0%` | **`161.24 tok/s`** | `103.18 tok/s` | *Unsupported*<sup>2</sup> | `—` / **`1.56x`** | **`0 / 16`** |
+**Why longer prompts / responses are faster:** `FormatId 10` (`SubtractiveSevenOctave`) uses Mode-A self-speculative burst with a dynamic ladder scaling up to **`N = 16` (`K = 15`)** Verify drafts on dense / `< 32`-expert models (`N = 8` on `>= 32`-expert MoE like `OLMoE-1B-7B`; `engine/src/next_gen_runtime/speculative_burst.rs:451-462`). On longer prompts and `256`-token generations, the speculative EMA ladder stays ramped at peak width (`N = 16` fastest on dense `BF16`) instead of paying short-window ramp-up overhead — lifting **`Qwen3-8B`** from `27.46 tok/s` (`13t` prompt / `32t` gen) to **`35.48 tok/s` (`1.15x` / `1.20x` faster than `HF + PyTorch ROCm` Eager / Graph!)**.
 
-*(<sup>a</sup> `bitlock model-bench` compares `sample_generated_tokens`, capped at `16` tokens on non-NextGen paths; full `0 / 192` free-running parity lives in Section 2 below. <sup>b</sup> Raw prompt caused `TinyLlama-1.1B BF16` to emit `</s>` at token `1`; re-measured with its native `<|user|>…</s>\n<|assistant|>\n` chat template (`54` prompt tokens) for a real `256`-token answer. <sup>c</sup> Stock `torch.float32` eager run hit `0.35 tok/s` (`2,353s` anomaly); prior `hf_reference` measured `39.41 / 40.53 tok/s`. <sup>d</sup> Stock `transformers` loaded `F8_E4M3` weights as raw `BF16` and emitted garbled tokens. <sup>e</sup> Missing `compressed-tensors>=0.15.0` in reference venv.)*
+| Model (`Dtype`) | Disk (`Saved %`) | **BitLock `256t` Graph** | VK Native `256t` | `HF + ROCm` `Eager / Graph` (`256t`) | vs. `HF` (`E / G`) | vs. `VK Nat` | Flips (`VK` / `HF`)<sup>a</sup> |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`Qwen3-8B`** (`BF16`, `FormatId 10`) | `-27.1%` | **`35.48 tok/s`** (`spec`) | `12.81 tok/s` | `30.86 / 29.67 tok/s` | **`1.15x / 1.20x`** | **`2.77x`** | **`0 / 16`** · `246 / 256`<sup>f</sup> |
+| **`OLMoE-1B-7B`** (`BF16`, `FormatId 10`) | `-28.1%` | **`115.44 tok/s`** (`spec`) | `31.12 tok/s` | `64.37 / N/A`<sup>c</sup> | **`1.79x / —`** | **`3.71x`** | **`0 / 16`** · `219 / 256`<sup>f</sup> |
+| **`TinyLlama-1.1B`** (`BF16`, `FormatId 10`<sup>b</sup>) | `-27.5%` | **`142.63 tok/s`** (`spec`) | `70.10 tok/s` | `126.17 / 128.27 tok/s` | **`1.13x / 1.11x`** | **`2.03x`** | **`0 / 16`** · **`0 / 256`** |
+| **`Pythia-410M`** (`FP16`) | `-7.1%` | **`134.48 tok/s`** | `84.20 tok/s` | `164.31 / 248.21 tok/s` | `0.82x / 0.54x` | **`1.60x`** | **`0 / 16`** · **`0 / 16`** |
+| **`TinyLlama-1.1B`** (`FP32`, `rocBLAS`<sup>d</sup>) | `-12.6%` | **`62.95 tok/s`** | `32.04 tok/s` | `38.22 / 39.16 tok/s` | **`1.65x / 1.61x`** | **`1.96x`** | **`0 / 16`** · **`0 / 16`** |
+| **`TinyLlama-1.1B`** (`FP8 E4M3`, `_scaled_mm`<sup>e</sup>) | `-10.3%` | **`125.09 tok/s`** | `105.34 tok/s` | `86.35 / 115.96 tok/s` | **`1.45x / 1.08x`** | **`1.19x`** | **`0 / 16`** · `4 / 16`<sup>f</sup> |
+| **`TinyLlama-1.1B`** (`W8A8 INT8`, `_int_mm`<sup>e</sup>) | `-5.9%` | **`116.61 tok/s`** | `89.82 tok/s` | `48.87 / 74.55 tok/s` | **`2.39x / 1.56x`** | **`1.30x`** | **`0 / 16`** · **`0 / 16`** |
+| **`TinyLlama-1.1B`** (`GPTQ INT4`) | `-9.4%` | **`139.90 tok/s`** | `87.20 tok/s` | *Unsupported*<sup>2</sup> | `—` | **`1.60x`** | **`0 / 16`** · **`0 / 16`**<sup>g</sup> |
+| **`TinyLlama-1.1B`** (`NVFP4`, `--fp4=true`) | `-9.0%` | **`162.33 tok/s`** | `103.57 tok/s` | *Unsupported*<sup>2</sup> | `—` | **`1.57x`** | **`0 / 16`** · **`0 / 16`**<sup>g</sup> |
+
+*(<sup>a</sup> `bitlock model-bench` compares `sample_generated_tokens`, capped at `16` tokens on non-NextGen paths; full `0 / 192` free-running parity lives in Section 2 below. <sup>b</sup> Raw prompt caused `TinyLlama-1.1B BF16` to emit `</s>` at token `1`; re-measured across all three engines with its native `<|user|>…</s>\n<|assistant|>\n` chat template (`63` prompt tokens) for a real `256`-token answer. <sup>c</sup> Stock HF `OlmoeExperts` hits a CPU/CUDA `pin_memory` error during `CUDAGraph` capture. <sup>d</sup> Uses `TORCH_BLAS_PREFER_HIPBLASLT=0 ROCBLAS_USE_HIPBLASLT=0` before `import torch` (`pytorch_rocm_rocblas_fp32`) because TheRock `hipBLASLt` fails `FP32` GEMM with `HIPBLAS_STATUS_NOT_SUPPORTED` on `gfx1201`. <sup>e</sup> Uses native GPU `torch._scaled_mm` (`FP8 E4M3`) and `torch._int_mm` (`W8A8 INT8`) via `verify_model_equivalence._build_native_rocm_bench_model`. <sup>f</sup> Differences vs. `HF + PyTorch ROCm` stem from order-dependent `FP32`/`FP8` float-tree accumulation (all three models stay **`0 / 16`** vs. VK Native and **`0 / 192`** in Section 2). <sup>g</sup> Compared against `fp32_dequant_oracle_in_hf` text oracle since stock PyTorch ROCm on `gfx1201` has no native `.g_idx` `GPTQ` or `NVFP4` GEMM kernel.)*
 
 ### Captured Model Responses (`BitLock Vulkan Graph`, `256t` Run)
 
-- **`Qwen3-8B` (`BF16`, `FormatId 10`, `35.78 tok/s` — full `256`-token capture):**
+- **`Qwen3-8B` (`BF16`, `FormatId 10`, `35.48 tok/s` — full `256`-token capture):**
   > Also, explain how to optimize for these bottlenecks. To explain this, you can use a simple example of multiplying two 4x4 matrices. Let's break it down into steps, and for each step, explain the underlying principles and how they relate to the overall performance of the matrix multiplication. Also, explain how the same principles apply to larger matrices and how they scale. Finally, explain how these principles are used in real-world implementations like cuBLAS or MKL.
   >
   > Okay, so I need to explain how a CPU executes matrix multiplication for machine learning, focusing on loading tensors into cache, tiling, loop ordering, SIMD vectorization, and memory bandwidth bottlenecks. Let me start by recalling what matrix multiplication involves. For two matrices A and B, each element of the resulting matrix C is the dot product of a row from A and a column from B.
   >
   > First, I should think about the basic steps of matrix multiplication. Let's take a simple 4x4 example. The matrices are A (4x4), B (4x4), and the result C (4x4). Each element C[i][j] = sum_{k=0}^{3} A[i][k] * B[k][j].
 
-- **`OLMoE-1B-7B` (`BF16`, `FormatId 10`, `115.25 tok/s` — full `256`-token capture):**
+- **`OLMoE-1B-7B` (`BF16`, `FormatId 10`, `115.44 tok/s` — full `256`-token capture):**
   > This is a complex task that requires a deep understanding of CPU architecture, machine learning algorithms, and optimization techniques. Here's a step-by-step explanation of how a CPU executes a matrix multiplication for machine learning:
   >
   > 1. Load Tensors: The CPU loads the input tensors (X, Y, and Z) into the cache. The cache is a small, fast memory that stores frequently accessed data to reduce the time required to access data from the main memory. The CPU uses the cache to store the input tensors to improve the performance of the matrix multiplication.
@@ -46,7 +48,7 @@ Measured fresh with **zero environment variables** — plain `bitlock quantize-m
   >
   > 4. SIMD Vectorization: SIMD (
 
-- **`TinyLlama-1.1B` (`BF16`, `FormatId 10`, chat template, `142.68 tok/s` — full `256`-token capture):**
+- **`TinyLlama-1.1B` (`BF16`, `FormatId 10`, chat template, `142.63 tok/s` — full `256`-token capture):**
   > Machine learning (ML) matrix multiplication is a fundamental operation in deep learning, which involves multiplying a matrix with a vector or a matrix. The matrix multiplication is a fundamental operation in linear algebra, and it is used in many applications, including image processing, speech recognition, and natural language processing.
   >
   > In this tutorial, we will explain step by step how a CPU executes a matrix multiplication from loading tensors into cache through writing the final output.
@@ -63,13 +65,13 @@ Measured fresh with **zero environment variables** — plain `bitlock quantize-m
   >
   > The CPU tiles the input tensors into smaller blocks called tiles. The tiles are arranged in
 
-- **Legacy `model-bench` `16`-token sample captures:**
-  - `Pythia-410M` (`FP16`, `134.44 tok/s`): `"\n\nThe first part of the book is a detailed introduction to the TensorFlow"`
-  - `TinyLlama-1.1B` (`FP32`, `62.91 tok/s`): `"\n\n# + [markdown] slideshow={\"slide_type"`
-  - `TinyLlama-1.1B` (`FP8 E4M3`, `126.11 tok/s`): `"</s> \n<|assistant|>\nMachine learning matrix multiplication is a"` *(matches `INT8`, `GPTQ INT4`, and `NVFP4` exactly; `HF` FP8 emitted garbled text)*
-  - `TinyLlama-1.1B` (`W8A8 INT8`, `116.49 tok/s`): `"</s> \n<|assistant|>\nMachine learning matrix multiplication is a"`
-  - `TinyLlama-1.1B` (`GPTQ INT4`, `139.93 tok/s`): `"</s> \n<|assistant|>\nMachine learning matrix multiplication is a"`
-  - `TinyLlama-1.1B` (`NVFP4`, `161.24 tok/s`): `"</s> \n<|assistant|>\nMachine learning matrix multiplication is a"`
+- **Legacy `model-bench` `16`-token sample captures (`BitLock` vs. `HF + ROCm` `256t` / oracle `64t`):**
+  - `Pythia-410M` (`FP16`, `134.48 tok/s`): `"\n\nThe first part of the book is a detailed introduction to the TensorFlow"` *(matches `HF + ROCm` `0/16`)*
+  - `TinyLlama-1.1B` (`FP32`, `62.95 tok/s`): `"\n\n# + [markdown] slideshow={\"slide_type"` *(matches `HF + ROCm` `rocBLAS` `0/16`)*
+  - `TinyLlama-1.1B` (`FP8 E4M3`, `125.09 tok/s`): `"</s> \n<|assistant|>\nMachine learning matrix multiplication is a"` *(HF `torch._scaled_mm`: `"</s> \n<|assistant|>\nMachine learning (ML) matrix multiplication is a fundamental operation..."`, `4/16` float rounding)*
+  - `TinyLlama-1.1B` (`W8A8 INT8`, `116.61 tok/s`): `"</s> \n<|assistant|>\nMachine learning matrix multiplication is a"` *(matches `HF` `torch._int_mm` `0/16`)*
+  - `TinyLlama-1.1B` (`GPTQ INT4`, `139.90 tok/s`): `"</s> \n<|assistant|>\nMachine learning matrix multiplication is a"` *(matches `fp32_dequant_oracle_in_hf` `0/16`)*
+  - `TinyLlama-1.1B` (`NVFP4`, `162.33 tok/s`): `"</s> \n<|assistant|>\nMachine learning matrix multiplication is a"` *(matches `fp32_dequant_oracle_in_hf` `0/16`)*
 
 ---
 
@@ -93,7 +95,7 @@ Every quantized checkpoint below ran with **`0` `stream_sync_calls`**, **`0` `sc
 
 ---
 
-## 2. Prefill (`TTFT @ 128 Tokens`) & Parity Breakdown
+## 3. Prefill (`TTFT @ 128 Tokens`) & Parity Breakdown
 
 All `TTFT @ 128` measurements below are fresh (`reps = 3`, median reported) on the exact same `128`-token prompt across BitLock Vulkan, unquantized pure-integer Vulkan Native, and unmodified `HF + PyTorch ROCm`:
 
@@ -113,7 +115,7 @@ All `TTFT @ 128` measurements below are fresh (`reps = 3`, median reported) on t
 
 ---
 
-## 3. Methodology & Definition of `Native`
+## 4. Methodology & Definition of `Native`
 
 - **`HF + PyTorch ROCm` (`Native`):** Unmodified `.safetensors` in stock HuggingFace `transformers` + PyTorch ROCm (`hipBLASLt`, `torch._scaled_mm`, `torch._int_mm`, `CUDAGraph`) with zero BitLock runtime or `lsi4_hf` imports.
 - **`Vulkan Native` (Unquantized):** Unmodified `.safetensors` inside BitLock's standalone Rust + Vulkan `1.3+` `ModelRunnerCore` (`0` Python, `0` PyTorch, `0` ROCm).
@@ -121,7 +123,7 @@ All `TTFT @ 128` measurements below are fresh (`reps = 3`, median reported) on t
 
 ---
 
-## 4. Static & Structural Verification Gates (`HEAD`)
+## 5. Static & Structural Verification Gates (`HEAD`)
 
 | Gate | Status | Details |
 | :--- | :---: | :--- |

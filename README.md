@@ -68,19 +68,19 @@ BitLock avoids blanket `"zero flips everywhere"` claims. Here is the exact arith
 
 Fresh **zero-env-var** `256`-token shared-question measurements via plain `bitlock quantize-model` + `bitlock model-bench --backend vulkan --graph --gen-tokens 256 --iters 3 --max-seq-len 1024` (same question for every model; **`FormatId 10`** scales its speculative burst dynamically up to **`N = 16`**, lifting throughput substantially on longer prompts/responses vs. short `32`-token windows). Full responses, standard `32t` suite, `TTFT @ 128`, and `0 / 192` parity breakdown live in **[`docs/BENCHMARKS.md`](docs/BENCHMARKS.md)**:
 
-| Model (`Dtype`) | Disk (`Saved`) | **BitLock `256t` Graph** | vs. `HF` / vs. `VK Nat` | Flips (`16t` / `192t`) |
-| :--- | :---: | :---: | :---: | :---: |
-| **`Qwen3-8B`** (`BF16`, `FormatId 10`) | `16.38 -> 11.94 GB` (`-27.1%`) | **`35.78 tok/s`**<sup>*</sup> | **`1.18x` / `2.79x`** | **`0 / 16`** · **`0 / 192`** |
-| **`OLMoE-1B-7B`** (`BF16`, `64` exp, `FormatId 10`) | `13.84 -> 9.95 GB` (`-28.1%`) | **`115.25 tok/s`**<sup>*</sup> | **`1.82x` / `3.71x`** | **`0 / 16`** · **`0 / 192`** |
-| **`TinyLlama-1.1B`** (`BF16`, `FormatId 10`<sup>†</sup>) | `2.20 -> 1.60 GB` (`-27.5%`) | **`142.68 tok/s`**<sup>*</sup> | **`1.17x` / `2.03x`** | **`0 / 16`** · **`0 / 192`** |
-| **`Pythia-410M`** (`FP16`) | `911 -> 846 MB` (`-7.1%`) | **`134.44 tok/s`** | `0.82x` / **`1.60x`** | **`0 / 16`** · **`0 / 192`** |
-| **`TinyLlama-1.1B`** (`FP32`) | `4.40 -> 3.85 GB` (`-12.6%`) | **`62.91 tok/s`** | `—` / **`1.97x`** | **`0 / 16`** · **`0 / 192`** |
-| **`TinyLlama-1.1B`** (`FP8 E4M3`) | `1.23 -> 1.10 GB` (`-10.3%`) | **`126.11 tok/s`** | `—` / **`1.19x`** | **`0 / 16`** · **`0 / 192`** |
-| **`TinyLlama-1.1B`** (`W8A8 INT8`) | `1.23 -> 1.16 GB` (`-5.9%`) | **`116.49 tok/s`** | `—` / **`1.30x`** | **`0 / 16`** · **`0 / 192`** |
-| **`TinyLlama-1.1B`** (`GPTQ INT4`) | `768 -> 696 MB` (`-9.4%`) | **`139.93 tok/s`** | *Unsupported* / **`1.61x`** | **`0 / 16`** · **`0 / 192`** |
-| **`TinyLlama-1.1B`** (`NVFP4`, `--fp4=true`) | `807 -> 735 MB` (`-9.0%`) | **`161.24 tok/s`** | *Unsupported* / **`1.56x`** | **`0 / 16`** · **`0 / 192`** |
+| Model (`Dtype`) | Disk (`Saved`) | **BitLock `256t` Graph** | vs. `HF` (`E / G`) | vs. `VK Nat` | Flips (`16t` / `192t`) |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| **`Qwen3-8B`** (`BF16`, `FormatId 10`) | `16.38 -> 11.94 GB` (`-27.1%`) | **`35.48 tok/s`**<sup>*</sup> | **`1.15x / 1.20x`** | **`2.77x`** | **`0 / 16`** · **`0 / 192`** |
+| **`OLMoE-1B-7B`** (`BF16`, `64` exp, `FormatId 10`) | `13.84 -> 9.95 GB` (`-28.1%`) | **`115.44 tok/s`**<sup>*</sup> | **`1.79x / —`** | **`3.71x`** | **`0 / 16`** · **`0 / 192`** |
+| **`TinyLlama-1.1B`** (`BF16`, `FormatId 10`<sup>†</sup>) | `2.20 -> 1.60 GB` (`-27.5%`) | **`142.63 tok/s`**<sup>*</sup> | **`1.13x / 1.11x`** | **`2.03x`** | **`0 / 16`** · **`0 / 192`** |
+| **`Pythia-410M`** (`FP16`) | `911 -> 846 MB` (`-7.1%`) | **`134.48 tok/s`** | `0.82x / 0.54x` | **`1.60x`** | **`0 / 16`** · **`0 / 192`** |
+| **`TinyLlama-1.1B`** (`FP32`, `rocBLAS`) | `4.40 -> 3.85 GB` (`-12.6%`) | **`62.95 tok/s`** | **`1.65x / 1.61x`** | **`1.96x`** | **`0 / 16`** · **`0 / 192`** |
+| **`TinyLlama-1.1B`** (`FP8 E4M3`, `_scaled_mm`) | `1.23 -> 1.10 GB` (`-10.3%`) | **`125.09 tok/s`** | **`1.45x / 1.08x`** | **`1.19x`** | **`0 / 16`** · **`0 / 192`** |
+| **`TinyLlama-1.1B`** (`W8A8 INT8`, `_int_mm`) | `1.23 -> 1.16 GB` (`-5.9%`) | **`116.61 tok/s`** | **`2.39x / 1.56x`** | **`1.30x`** | **`0 / 16`** · **`0 / 192`** |
+| **`TinyLlama-1.1B`** (`GPTQ INT4`) | `768 -> 696 MB` (`-9.4%`) | **`139.90 tok/s`** | *Unsupported* | **`1.60x`** | **`0 / 16`** · **`0 / 192`** |
+| **`TinyLlama-1.1B`** (`NVFP4`, `--fp4=true`) | `807 -> 735 MB` (`-9.0%`) | **`162.33 tok/s`** | *Unsupported* | **`1.57x`** | **`0 / 16`** · **`0 / 192`** |
 
-*(<sup>*</sup> Mode-A speculative burst scales dynamically up to `N = 16` (`K = 15`) on dense `BF16` models (`N = 8` on `>= 32`-expert MoE); longer prompts/responses achieve higher `tok/s` than the short `13t / 32t` suite window (`Qwen3-8B`: `27.46 -> 35.78 tok/s`). <sup>†</sup> Chat-formatted prompt so `TinyLlama-1.1B BF16` generates a full `256`-token reply instead of stopping at `</s>` on token `1`. Prior `v0.4.0` standard-suite `Graph` numbers are archived alongside the `32t` table in `docs/BENCHMARKS.md`.)*
+*(<sup>*</sup> Mode-A speculative burst scales dynamically up to `N = 16` (`K = 15`) on dense `BF16` models (`N = 8` on `>= 32`-expert MoE); longer prompts/responses achieve higher `tok/s` than the short `13t / 32t` suite window (`Qwen3-8B`: `27.46 -> 35.48 tok/s`). <sup>†</sup> Chat-formatted prompt across all three engines so `TinyLlama-1.1B BF16` generates a full `256`-token reply instead of stopping at `</s>` on token `1`. `HF + PyTorch ROCm` baselines ran with proper `ROCM_PATH` / `LD_LIBRARY_PATH`, `rocBLAS` on `FP32`, `torch._scaled_mm` on `FP8`, and `torch._int_mm` on `INT8` (`OLMoE` `CUDAGraph` blocked by stock `OlmoeExperts`; `GPTQ`/`NVFP4` have no stock PyTorch ROCm kernel on `gfx1201`).)*
 
 - **Parity:** All **`9 / 9`** checkpoints achieved **`0 / 192`** greedy flips and `0` ties vs. unquantized pure-integer Vulkan Native (`Eager` & `Graph`, direct single-step `FP32` `lm_head` + router logits).
 - **Static Gates:** **`742`** Lean `4.35.0` theorems (`184` Primary + `558` Supporting, `0` `sorryAx`, `leanchecker --fresh: 0`), **`326`** active Vulkan SPIR-V shaders (**`268`** legacy `manifest.json` 1:1 + **`58`** `gpu_vulkan/next_gen/bf16/` `0 OpTypeFloat` RADV `gfx1201` gates), `--self-test: PASS`, `0` unlocked math-hazard findings.
@@ -150,7 +150,7 @@ One quantized `.safetensors` directory runs unmodified across all targets (`0` f
 5. **AMD RDNA 4 HIP Alignment (`gpu_amd/rdna4/`):** Resolve the `4` frozen HIP rounding/CSR items in [`KNOWN_ISSUES.md`](KNOWN_ISSUES.md) to match Vulkan `1.3+`.
 6. **Prefill, `FormatId 10` & Multi-Vendor Throughput Optimization:** Close remaining `Qwen3-8B` / `FP16` / `FP8` / `INT4` prefill & decode gaps (and `TinyLlama` eager per-token command-buffer overhead), add CLI overrides for individual `FormatId`s in `quantize-model`, and expand multi-vendor GPU tuning.
 
-**Completed in `v0.5.0`:** Native zero-Python offline OpenAI-compatible server (`bitlock --serve`), pre-vendored pure-Rust `tokenizers`/`minijinja` (`engine/vendor/`), `bitlock --update`, persistent KV disk cache, minimal Landing page, dynamic Quantize page, OLED Full Black chat UI with native reasoning toggles & branching, LAN/phone access (`--lan`), and flag-free `BF16 → FormatId 10` auto-routing — see [`RELEASE_NOTES_v0.5.0.md`](RELEASE_NOTES_v0.5.0.md) and [`docs/CLI_AND_SERVING.md` §2](docs/CLI_AND_SERVING.md#2-serving-native-bitlock---serve-vllm-transformers-serve-opencode-lemonade). *(Multi-user continuous batching remains a separate future phase.)*
+**Completed in `v0.5.0`:** Native zero-Python offline OpenAI-compatible server (`bitlock --serve`), pre-vendored pure-Rust `tokenizers`/`minijinja` (`engine/vendor/`), `bitlock --update`, persistent KV disk cache, minimal Landing page, dynamic Quantize page, OLED Full Black chat UI with native reasoning toggles & branching, LAN/phone access (`--lan`), and flag-free `BF16 → FormatId 10` auto-routing — see [`docs/CLI_AND_SERVING.md` §2](docs/CLI_AND_SERVING.md#2-serving-native-bitlock---serve-vllm-transformers-serve-opencode-lemonade). *(Multi-user continuous batching remains a separate future phase.)*
 
 ### License
 Licensed under the **Apache License, Version 2.0** ([`LICENSE`](LICENSE), [`NOTICE`](NOTICE)). Copyright (c) 2026 BitLock Maintainers & Contributors.
