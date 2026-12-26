@@ -1,0 +1,142 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 BitLock Maintainers & Contributors
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#extension GL_EXT_control_flow_attributes : require
+#if BITLOCK_VK_USE_INT64 == 1
+#extension GL_ARB_gpu_shader_int64 : require
+#extension GL_EXT_shader_subgroup_extended_types_int64 : require
+#endif
+
+// gpu_vulkan/backbone/rope/rope_gptneox_interleaved_qkv_cache.comp — GPTNeoX Interleaved QKV
+// Partial-RoPE + StaticCache KV Update (0 u128, 0 double-rounding, Core Rules 2, 4, 14 & 16).
+//
+// Used by:
+//   - Compiled by gpu_vulkan/build_and_audit.py ->
+//       gpu_vulkan/bin/rope_gptneox_interleaved_qkv_cache_{full,core13}.spv
+//   - Dispatched by engine/src/next_gen_runtime/backbone_ops/rotary_and_attention.rs
+//
+// Calls:
+//   - gpu_vulkan/backbone/rope/rope_common.glsl
+
+#include "rope_common.glsl"
+
+BITLOCK_VK_DECLARE_LOCAL_SIZE_1D()
+
+layout(set = 0, binding = 0, std430) readonly buffer QkvInBuf { uint data[]; } qkv_in_buf;
+layout(set = 0, binding = 1, std430) readonly buffer SeqPosBuf { uint data[]; } seq_pos_buf;
+layout(set = 0, binding = 2, std430) buffer QOutBuf { uint data[]; } q_out_buf;
+layout(set = 0, binding = 3, std430) buffer KCacheBuf { uint data[]; } k_cache_buf;
+layout(set = 0, binding = 4, std430) buffer VCacheBuf { uint data[]; } v_cache_buf;
+
+layout(push_constant) uniform RopeGptNeoXPush {
+    uint N;
+    uint n_heads;
+    uint head_dim;
+    uint rotary_dim;
+    uint max_seq_len;
+    uint dtypes_packed;
+    uint flags;
+    float rope_theta;
+    float freq_scale;
+    uint pos_override;
+} push_consts;
+
+void main() {
+    uint tok = gl_WorkGroupID.x;
+    uint head_wg = gl_WorkGroupID.y;
+    uint lid = gl_LocalInvocationID.x;
+    if (tok >= push_consts.N || head_wg >= push_consts.n_heads || push_consts.head_dim == 0u) {
+        return;
+    }
+
+    uint in_dt = push_consts.dtypes_packed & 0xFFu;
+    uint out_dt = (push_consts.dtypes_packed >> 8u) & 0xFFu;
+    bool use_tree_pos = (push_consts.flags & 16u) != 0u;
+    uint base_pos = ((push_consts.flags & 1u) != 0u) ? push_consts.pos_override : seq_pos_buf.data[0];
+    uint pos = base_pos + tok;
+    uint rotary_pos = use_tree_pos ? seq_pos_buf.data[push_consts.pos_override + tok] : pos;
+    if (pos >= push_consts.max_seq_len) {
+        return;
+    }
+
+    uint rot_dim = min(push_consts.rotary_dim, push_consts.head_dim) & ~1u;
+    uint half_rot = rot_dim >> 1u;
+    float log_theta = log(max(push_consts.rope_theta, 1.000001));
+    float fscale = (push_consts.freq_scale > 0.0) ? push_consts.freq_scale : 1.0;
+
+    uint qkv_base = (tok * push_consts.n_heads + head_wg) * (3u * push_consts.head_dim);
+    uint q_in_off = qkv_base;
+    uint k_in_off = qkv_base + push_consts.head_dim;
+    uint v_in_off = qkv_base + 2u * push_consts.head_dim;
+    uint q_out_base = (tok * push_consts.n_heads + head_wg) * push_consts.head_dim;
+    uint cache_base = (head_wg * push_consts.max_seq_len + pos) * push_consts.head_dim;
+
+    bool even_u16_rope = (out_dt != BITLOCK_GPU_DTYPE_F32)
+        && ((half_rot & 1u) == 0u)
+        && ((push_consts.head_dim & 1u) == 0u)
+        && (BITLOCK_VK_SPEC_SUBGROUP_SIZE >= 2u);
+    [[dont_unroll]]
+    for (uint i = lid; i < half_rot; i += BITLOCK_VK_SPEC_LOCAL_SIZE_X) {
+        float inv_freq = exp(-log_theta * (float(2u * i) / float(rot_dim)));
+        float angle = float(rotary_pos) * inv_freq * fscale;
+        uint c_b = round_f32_bits_to_dtype_f32_bits_int(floatBitsToUint(cos(angle)), in_dt);
+        uint s_b = round_f32_bits_to_dtype_f32_bits_int(floatBitsToUint(sin(angle)), in_dt);
+
+        uint q1_b = BITLOCK_LOAD_ACT_F32_BITS(qkv_in_buf.data, q_in_off + i, in_dt);
+        uint q2_b = BITLOCK_LOAD_ACT_F32_BITS(qkv_in_buf.data, q_in_off + i + half_rot, in_dt);
+        uint k1_b = BITLOCK_LOAD_ACT_F32_BITS(qkv_in_buf.data, k_in_off + i, in_dt);
+        uint k2_b = BITLOCK_LOAD_ACT_F32_BITS(qkv_in_buf.data, k_in_off + i + half_rot, in_dt);
+        if (even_u16_rope) {
+            uint qe0 = 0u, qe1 = 0u, ke0 = 0u, ke1 = 0u;
+            backbone_rope_pair_encode(q1_b, q2_b, c_b, s_b, out_dt, qe0, qe1);
+            backbone_rope_pair_encode(k1_b, k2_b, c_b, s_b, out_dt, ke0, ke1);
+            uint qp0 = subgroupShuffleXor(qe0, 1u);
+            uint qp1 = subgroupShuffleXor(qe1, 1u);
+            uint kp0 = subgroupShuffleXor(ke0, 1u);
+            uint kp1 = subgroupShuffleXor(ke1, 1u);
+            if ((lid & 1u) == 0u) {
+                q_out_buf.data[(q_out_base + i) >> 1u] = (qe0 & 0xFFFFu) | ((qp0 & 0xFFFFu) << 16u);
+                q_out_buf.data[(q_out_base + i + half_rot) >> 1u] = (qe1 & 0xFFFFu) | ((qp1 & 0xFFFFu) << 16u);
+                k_cache_buf.data[(cache_base + i) >> 1u] = (ke0 & 0xFFFFu) | ((kp0 & 0xFFFFu) << 16u);
+                k_cache_buf.data[(cache_base + i + half_rot) >> 1u] = (ke1 & 0xFFFFu) | ((kp1 & 0xFFFFu) << 16u);
+            }
+        } else {
+            BACKBONE_ROPE_PAIR_STORE(q_out_buf.data, q_out_base + i, q_out_base + i + half_rot, q1_b, q2_b, c_b, s_b, out_dt);
+            BACKBONE_ROPE_PAIR_STORE(k_cache_buf.data, cache_base + i, cache_base + i + half_rot, k1_b, k2_b, c_b, s_b, out_dt);
+        }
+    }
+    if (in_dt == out_dt && in_dt != BITLOCK_GPU_DTYPE_F32 && ((rot_dim & 1u) == 0u) && ((push_consts.head_dim & 1u) == 0u)) {
+        uint hd_pairs = push_consts.head_dim >> 1u;
+        uint rot_pairs = rot_dim >> 1u;
+        uint q_in_p = q_in_off >> 1u;
+        uint k_in_p = k_in_off >> 1u;
+        uint v_in_p = v_in_off >> 1u;
+        uint q_out_p = q_out_base >> 1u;
+        uint ca_p = cache_base >> 1u;
+        [[dont_unroll]]
+        for (uint d2 = rot_pairs + lid; d2 < hd_pairs; d2 += BITLOCK_VK_SPEC_LOCAL_SIZE_X) {
+            q_out_buf.data[q_out_p + d2] = qkv_in_buf.data[q_in_p + d2];
+            k_cache_buf.data[ca_p + d2] = qkv_in_buf.data[k_in_p + d2];
+        }
+        [[dont_unroll]]
+        for (uint d2 = lid; d2 < hd_pairs; d2 += BITLOCK_VK_SPEC_LOCAL_SIZE_X) {
+            v_cache_buf.data[ca_p + d2] = qkv_in_buf.data[v_in_p + d2];
+        }
+    } else {
+        for (uint d = rot_dim + lid; d < push_consts.head_dim; d += BITLOCK_VK_SPEC_LOCAL_SIZE_X) {
+            float qv = uintBitsToFloat(BITLOCK_LOAD_ACT_F32_BITS(qkv_in_buf.data, q_in_off + d, in_dt));
+            float kv = uintBitsToFloat(BITLOCK_LOAD_ACT_F32_BITS(qkv_in_buf.data, k_in_off + d, in_dt));
+            BACKBONE_STORE_TYPED(q_out_buf.data, q_out_base + d, qv, out_dt);
+            BACKBONE_STORE_TYPED(k_cache_buf.data, cache_base + d, kv, out_dt);
+        }
+        for (uint d = lid; d < push_consts.head_dim; d += BITLOCK_VK_SPEC_LOCAL_SIZE_X) {
+            float vv = uintBitsToFloat(BITLOCK_LOAD_ACT_F32_BITS(qkv_in_buf.data, v_in_off + d, in_dt));
+            BACKBONE_STORE_TYPED(v_cache_buf.data, cache_base + d, vv, out_dt);
+        }
+    }
+}

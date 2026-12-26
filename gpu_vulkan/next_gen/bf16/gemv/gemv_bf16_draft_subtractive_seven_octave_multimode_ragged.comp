@@ -3,16 +3,15 @@
 //   Used by: engine/src/next_gen_runtime/subtractive_seven_octave/draft_dispatch.rs
 //            (Mode A N = 1 decode when non-primary superblock modes or ragged boundaries are present)
 //   Calls:   subtractive_seven_octave_abi.glsl, sticky_i64_uvec2.glsl,
-//            draft_bfp30_merge.glsl, subtractive_radix128_common.glsl
+//            draft_bfp30_merge.glsl, subtractive_seven_octave_draft_common.glsl
 //   Spec:    subformat-research/strict_3pass_6oct_research/STRICT_3PASS_6OCT_OFFLINE_SPEC.md (§3.1-3.4, §4.7)
-//   Proofs:  proofs/LosslessSparseInt4/NextGenSubtractiveRadix128.lean,
-//            proofs/LosslessSparseInt4/NextGenSubtractiveSevenOctaveSpec.lean
+//   Proofs:  proofs/BitLock/NextGenSubtractiveRadix128.lean,
+//            proofs/BitLock/NextGenSubtractiveSevenOctaveSpec.lean
 //   Architecture (Core Rules 2, 4, 14, 16):
 //     - Single-purpose Mode 0..3 & exact [row_limit x col_limit] ragged boundary N = 1 Draft shader.
-//     - Wave32 lanes (k_half = lane >> 4, row_local = lane & 15) walk ragged tile elements in exact
-//       monotonic elem_idx stream order, including empty second half-tiles (col_limit <= 32), so
-//       unaligned bit-window loads + subgroupExclusiveAdd compute exact escape offsets with zero skips.
-//     - Supports up to 8 subgroups/workgroup (lx = 128 or 256) via balanced subgroup tree reduction.
+//     - Consumes compact 64B-aligned Even/Odd `B0_HI` + packed `block_max_exp` from `act_preslice_bf16_draft`
+//       via 1x aligned `s_buffer_load_b512` and Even/Odd SWAR Phase 1 (`pack_signed_aligned_nibble_quad`).
+//     - Supports up to 8 subgroups/workgroup (lx = 64, 128, or 256) via balanced subgroup tree reduction.
 //     - 0 OpTypeFloat, 0 OpUDiv, 0 Int64, 0 spills, Pre-Sched VGPRs <= 48, Physical VGPRs <= 96.
 #version 460
 #extension GL_KHR_shader_subgroup_basic      : require
@@ -26,17 +25,17 @@
 #include "subtractive_seven_octave_abi.glsl"
 #include "sticky_i64_uvec2.glsl"
 #include "draft_bfp30_merge.glsl"
-#include "subtractive_radix128_common.glsl"
+#include "subtractive_seven_octave_draft_common.glsl"
 
 NEXTGEN_DECLARE_LOCAL_SIZE_1D();
 
 // Layout B (MatrixComputeLayout, 6 SSBOs)
-layout(std430, binding = 0) readonly  buffer PrimaryWeightBuffer    { uint data[]; } primary_weight_buf;
-layout(std430, binding = 1) readonly  buffer UnusedSecondaryBuffer  { uint data[]; } secondary_weight_buf;
-layout(std430, binding = 2) readonly  buffer SlicedActivationBuffer { uint data[]; } activation_buf;
-layout(std430, binding = 3) readonly  buffer BiasScaleBuffer        { uint data[]; } bias_buf;
-layout(std430, binding = 4) writeonly buffer OutputOrSplitKBuffer   { uint data[]; } out_buf;
-layout(std430, binding = 5) readonly  buffer AuxiliaryIndexBuffer   { uint data[]; } aux_index_buf;
+layout(std430, binding = 0) readonly  buffer PrimaryWeightBuffer  { uint data[]; } primary_weight_buf;
+layout(std430, binding = 1) readonly  buffer UnusedSecondaryBuf   { uint data[]; } unused_secondary_buf;
+layout(std430, binding = 2) readonly  buffer DraftSlicedActBuf    { uint data[]; } activation_buf;
+layout(std430, binding = 3) readonly  buffer BiasScaleBuffer      { uint data[]; } bias_buf;
+layout(std430, binding = 4) writeonly buffer OutputOrSplitKBuffer { uint data[]; } out_buf;
+layout(std430, binding = 5) readonly  buffer AuxiliaryIndexBuffer { uint data[]; } aux_index_buf;
 
 shared int  smem_mantissa[8u * 16u];
 shared int  smem_exp2[8u * 16u];
@@ -55,14 +54,6 @@ uint extract_unaligned_u32_window(uint base_word, uint start_bit, uint buf_last_
     if (bit_shift == 0u) return word_low;
     uint word_high = primary_weight_buf.data[min(base_word + word_idx + 1u, buf_last_word)];
     return (word_low >> bit_shift) | (word_high << (32u - bit_shift));
-}
-
-// Compress 16 even-positioned predicate bits (bits 0, 2, ..., 30) into dense low bits [15:0].
-uint pack_even_bits_16(uint even_bits) {
-    uint x = (even_bits | (even_bits >> 1u)) & 0x33333333u;
-    x = (x | (x >> 2u)) & 0x0F0F0F0Fu;
-    x = (x | (x >> 4u)) & 0x00FF00FFu;
-    return (x | (x >> 8u)) & 0x0000FFFFu;
 }
 
 void main() {
@@ -108,16 +99,18 @@ void main() {
     }
 
     uint tile_row_base         = expert_tile_base + row_tile_idx * pc.num_blk64;
+    uint act_token_base        = subgroupBroadcastFirst(act_token_idx * pc.num_blk64);
+    uint act_exp_token_base    = subgroupBroadcastFirst(pc.act_b1_or_rem_u32 + act_token_base);
     uint row_limit             = min(16u, pc.M - (row_tile_idx << 4u));
     uint anchor_words_per_band = (has_ragged_zero_pad && row_limit < 16u) ? ((row_limit + 3u) >> 2u) : 4u;
     uint k_half_idx            = lane_idx >> 4u;
     uint row_local             = lane_idx & 15u;
     uint act_quad_base         = k_half_idx << 3u;
     uint buf1_last_word        = max(primary_weight_buf.data.length(), 1u) - 1u;
-    uint act_lds_base          = subgroup_idx << 4u;
+    uint act_lds_base          = (subgroup_idx << 4u) + act_quad_base;
 
     int acc_mantissa = 0;
-    int acc_exp2     = -1000000;
+    int acc_exp2     = SUBTRACTIVE_DRAFT_NEG_INF_EXP;
 
     uint first_group_hdr = blk_start & ~group_mask;
     uint super_stride    = num_subgroups * group_k_blocks;
@@ -144,16 +137,39 @@ void main() {
         if (group_hdr_off + superblock_header_words > group_hdr_next) continue;
 
         [[dont_unroll]] for (uint blk_idx = sub_start; blk_idx < sub_end; ++blk_idx) {
-            uint act_blk_idx    = subgroupBroadcastFirst(act_token_idx * pc.num_blk64 + blk_idx);
-            uint act_b0_base    = subgroupBroadcastFirst(act_blk_idx * B0_BLK_STRIDE_U32);
-            uint act_word_flags = subgroupBroadcastFirst(activation_buf.data[act_b0_base + B0_OFF_HDR_U32 + 1u]);
-            if ((act_word_flags & ACT_FLAG_IS_ALL_ZERO) != 0u) continue;
-            int act_block_exp2 = int(subgroupBroadcastFirst(activation_buf.data[act_b0_base + B0_OFF_HDR_U32 + 0u]));
+            uint cur_tile_off   = subgroupBroadcastFirst(primary_weight_buf.data[pc.buf1_tile_off_u32 + tile_row_base + blk_idx]);
+            uint next_tile_off  = subgroupBroadcastFirst(primary_weight_buf.data[pc.buf1_tile_off_u32 + tile_row_base + blk_idx + 1u]);
+            int  act_block_exp2 = int(subgroupBroadcastFirst(activation_buf.data[act_exp_token_base + blk_idx]));
+            uint header_words   = (blk_idx == group_hdr) ? superblock_header_words : 0u;
+            if (cur_tile_off + header_words >= next_tile_off || act_block_exp2 == SUBTRACTIVE_DRAFT_NEG_INF_EXP) continue;
 
-            uint cur_tile_off  = subgroupBroadcastFirst(primary_weight_buf.data[pc.buf1_tile_off_u32 + tile_row_base + blk_idx]);
-            uint next_tile_off = subgroupBroadcastFirst(primary_weight_buf.data[pc.buf1_tile_off_u32 + tile_row_base + blk_idx + 1u]);
-            uint header_words  = (blk_idx == group_hdr) ? superblock_header_words : 0u;
-            if (cur_tile_off + header_words >= next_tile_off) continue;
+            uint act_b0_base = subgroupBroadcastFirst((act_token_base + blk_idx) << 4u);
+            uint act_s0  = subgroupBroadcastFirst(activation_buf.data[act_b0_base + 0u]);
+            uint act_s1  = subgroupBroadcastFirst(activation_buf.data[act_b0_base + 1u]);
+            uint act_s2  = subgroupBroadcastFirst(activation_buf.data[act_b0_base + 2u]);
+            uint act_s3  = subgroupBroadcastFirst(activation_buf.data[act_b0_base + 3u]);
+            uint act_s4  = subgroupBroadcastFirst(activation_buf.data[act_b0_base + 4u]);
+            uint act_s5  = subgroupBroadcastFirst(activation_buf.data[act_b0_base + 5u]);
+            uint act_s6  = subgroupBroadcastFirst(activation_buf.data[act_b0_base + 6u]);
+            uint act_s7  = subgroupBroadcastFirst(activation_buf.data[act_b0_base + 7u]);
+            uint act_s8  = subgroupBroadcastFirst(activation_buf.data[act_b0_base + 8u]);
+            uint act_s9  = subgroupBroadcastFirst(activation_buf.data[act_b0_base + 9u]);
+            uint act_s10 = subgroupBroadcastFirst(activation_buf.data[act_b0_base + 10u]);
+            uint act_s11 = subgroupBroadcastFirst(activation_buf.data[act_b0_base + 11u]);
+            uint act_s12 = subgroupBroadcastFirst(activation_buf.data[act_b0_base + 12u]);
+            uint act_s13 = subgroupBroadcastFirst(activation_buf.data[act_b0_base + 13u]);
+            uint act_s14 = subgroupBroadcastFirst(activation_buf.data[act_b0_base + 14u]);
+            uint act_s15 = subgroupBroadcastFirst(activation_buf.data[act_b0_base + 15u]);
+
+            bool is_hi_half = (k_half_idx != 0u);
+            uint act_quad0  = is_hi_half ? act_s8  : act_s0;
+            uint act_quad1  = is_hi_half ? act_s9  : act_s1;
+            uint act_quad2  = is_hi_half ? act_s10 : act_s2;
+            uint act_quad3  = is_hi_half ? act_s11 : act_s3;
+            uint act_quad4  = is_hi_half ? act_s12 : act_s4;
+            uint act_quad5  = is_hi_half ? act_s13 : act_s5;
+            uint act_quad6  = is_hi_half ? act_s14 : act_s6;
+            uint act_quad7  = is_hi_half ? act_s15 : act_s7;
 
             uint col_limit      = min(64u, pc.K - (blk_idx << 6u));
             bool is_ragged_tile = has_ragged_zero_pad && (row_limit < 16u || col_limit < 64u);
@@ -172,33 +188,6 @@ void main() {
             uint esc_base       = sign_base + sign_words;
             uint tile_body_end  = cur_tile_off + header_words + band_sel_words + quotient_words + sign_words;
             uint esc_words      = (next_tile_off > tile_body_end) ? (next_tile_off - tile_body_end) : 0u;
-
-            // 1x s_buffer_load_b512 (B0_HI activations -> SGPRs, 0 ds_bpermute_b32, 0 unconditional LDS write)
-            uint act_s0  = subgroupBroadcastFirst(activation_buf.data[act_b0_base + B0_OFF_HI_U32 + 0u]);
-            uint act_s1  = subgroupBroadcastFirst(activation_buf.data[act_b0_base + B0_OFF_HI_U32 + 1u]);
-            uint act_s2  = subgroupBroadcastFirst(activation_buf.data[act_b0_base + B0_OFF_HI_U32 + 2u]);
-            uint act_s3  = subgroupBroadcastFirst(activation_buf.data[act_b0_base + B0_OFF_HI_U32 + 3u]);
-            uint act_s4  = subgroupBroadcastFirst(activation_buf.data[act_b0_base + B0_OFF_HI_U32 + 4u]);
-            uint act_s5  = subgroupBroadcastFirst(activation_buf.data[act_b0_base + B0_OFF_HI_U32 + 5u]);
-            uint act_s6  = subgroupBroadcastFirst(activation_buf.data[act_b0_base + B0_OFF_HI_U32 + 6u]);
-            uint act_s7  = subgroupBroadcastFirst(activation_buf.data[act_b0_base + B0_OFF_HI_U32 + 7u]);
-            uint act_s8  = subgroupBroadcastFirst(activation_buf.data[act_b0_base + B0_OFF_HI_U32 + 8u]);
-            uint act_s9  = subgroupBroadcastFirst(activation_buf.data[act_b0_base + B0_OFF_HI_U32 + 9u]);
-            uint act_s10 = subgroupBroadcastFirst(activation_buf.data[act_b0_base + B0_OFF_HI_U32 + 10u]);
-            uint act_s11 = subgroupBroadcastFirst(activation_buf.data[act_b0_base + B0_OFF_HI_U32 + 11u]);
-            uint act_s12 = subgroupBroadcastFirst(activation_buf.data[act_b0_base + B0_OFF_HI_U32 + 12u]);
-            uint act_s13 = subgroupBroadcastFirst(activation_buf.data[act_b0_base + B0_OFF_HI_U32 + 13u]);
-            uint act_s14 = subgroupBroadcastFirst(activation_buf.data[act_b0_base + B0_OFF_HI_U32 + 14u]);
-            uint act_s15 = subgroupBroadcastFirst(activation_buf.data[act_b0_base + B0_OFF_HI_U32 + 15u]);
-            bool is_hi_half = (k_half_idx != 0u);
-            uint act_quad0  = is_hi_half ? act_s8  : act_s0;
-            uint act_quad1  = is_hi_half ? act_s9  : act_s1;
-            uint act_quad2  = is_hi_half ? act_s10 : act_s2;
-            uint act_quad3  = is_hi_half ? act_s11 : act_s3;
-            uint act_quad4  = is_hi_half ? act_s12 : act_s4;
-            uint act_quad5  = is_hi_half ? act_s13 : act_s5;
-            uint act_quad6  = is_hi_half ? act_s14 : act_s6;
-            uint act_quad7  = is_hi_half ? act_s15 : act_s7;
 
             uint col_limit_0    = min(32u, eff_cols);
             uint col_limit_1    = (eff_cols > 32u) ? (eff_cols - 32u) : 0u;
@@ -280,14 +269,14 @@ void main() {
             uint esc_cursor_0  = 0u;
             if (esc_words != 0u) {
                 if (row_local == 0u) {
-                    smem_act_b0_hi[act_lds_base + act_quad_base + 0u] = act_quad0;
-                    smem_act_b0_hi[act_lds_base + act_quad_base + 1u] = act_quad1;
-                    smem_act_b0_hi[act_lds_base + act_quad_base + 2u] = act_quad2;
-                    smem_act_b0_hi[act_lds_base + act_quad_base + 3u] = act_quad3;
-                    smem_act_b0_hi[act_lds_base + act_quad_base + 4u] = act_quad4;
-                    smem_act_b0_hi[act_lds_base + act_quad_base + 5u] = act_quad5;
-                    smem_act_b0_hi[act_lds_base + act_quad_base + 6u] = act_quad6;
-                    smem_act_b0_hi[act_lds_base + act_quad_base + 7u] = act_quad7;
+                    smem_act_b0_hi[act_lds_base + 0u] = act_quad0;
+                    smem_act_b0_hi[act_lds_base + 1u] = act_quad1;
+                    smem_act_b0_hi[act_lds_base + 2u] = act_quad2;
+                    smem_act_b0_hi[act_lds_base + 3u] = act_quad3;
+                    smem_act_b0_hi[act_lds_base + 4u] = act_quad4;
+                    smem_act_b0_hi[act_lds_base + 5u] = act_quad5;
+                    smem_act_b0_hi[act_lds_base + 6u] = act_quad6;
+                    smem_act_b0_hi[act_lds_base + 7u] = act_quad7;
                 }
                 esc_mask_init = pack_eight_nibble_escape_mask(nib_word0)
                               | (pack_eight_nibble_escape_mask(nib_word1) << 8u)
@@ -297,7 +286,10 @@ void main() {
                 subgroupMemoryBarrierShared();
             }
 
+            uint sign_even = draft_pack_even_bits_per_byte_low4(sign_word & 0x55555555u);
+            uint sign_odd  = draft_pack_even_bits_per_byte_low4((sign_word >> 1u) & 0x55555555u);
             bool is_unmasked_dense = (superblock_mode == SUPERBLOCK_MODE_PRIMARY_DENSE) && !is_ragged_tile;
+
             [[dont_unroll]] for (uint dense_band_idx = 0u; dense_band_idx < num_dense_bands; ++dense_band_idx) {
                 uint anchor_base     = pc.buf1_tiles_data_u32 + group_hdr_off + dense_band_idx * anchor_words_per_band;
                 uint anchor_w0       = subgroupBroadcastFirst(primary_weight_buf.data[min(anchor_base + 0u, buf1_last_word)]);
@@ -319,28 +311,30 @@ void main() {
                     uint diff_high    = band_selector_high ^ target_splat;
                     uint eq_low       = (~diff_low)  & (~(diff_low  >> 1u)) & 0x55555555u;
                     uint eq_high      = (~diff_high) & (~(diff_high >> 1u)) & 0x55555555u;
-                    band_keep_mask    = (pack_even_bits_16(eq_low) | (pack_even_bits_16(eq_high) << 16u)) & active_col_mask;
+                    band_keep_mask    = (draft_pack_even_bits_16(eq_low) | (draft_pack_even_bits_16(eq_high) << 16u)) & active_col_mask;
                 }
 
                 int half_dot = 0;
                 if (is_unmasked_dense) {
-                    half_dot  = dotPacked4x8EXT(int(pack_signed_quotient_nibble_quad(nib_word0,        sign_word)),        int(act_quad0));
-                    half_dot += dotPacked4x8EXT(int(pack_signed_quotient_nibble_quad(nib_word0 >> 16u, sign_word >> 4u)),  int(act_quad1));
-                    half_dot += dotPacked4x8EXT(int(pack_signed_quotient_nibble_quad(nib_word1,        sign_word >> 8u)),  int(act_quad2));
-                    half_dot += dotPacked4x8EXT(int(pack_signed_quotient_nibble_quad(nib_word1 >> 16u, sign_word >> 12u)), int(act_quad3));
-                    half_dot += dotPacked4x8EXT(int(pack_signed_quotient_nibble_quad(nib_word2,        sign_word >> 16u)), int(act_quad4));
-                    half_dot += dotPacked4x8EXT(int(pack_signed_quotient_nibble_quad(nib_word2 >> 16u, sign_word >> 20u)), int(act_quad5));
-                    half_dot += dotPacked4x8EXT(int(pack_signed_quotient_nibble_quad(nib_word3,        sign_word >> 24u)), int(act_quad6));
-                    half_dot += dotPacked4x8EXT(int(pack_signed_quotient_nibble_quad(nib_word3 >> 16u, sign_word >> 28u)), int(act_quad7));
+                    half_dot  = dotPacked4x8EXT(int(pack_signed_aligned_nibble_quad(nib_word0 & 0x0F0F0F0Fu,         sign_even)),        int(act_quad0));
+                    half_dot += dotPacked4x8EXT(int(pack_signed_aligned_nibble_quad((nib_word0 >> 4u) & 0x0F0F0F0Fu, sign_odd)),         int(act_quad1));
+                    half_dot += dotPacked4x8EXT(int(pack_signed_aligned_nibble_quad(nib_word1 & 0x0F0F0F0Fu,         sign_even >> 8u)),  int(act_quad2));
+                    half_dot += dotPacked4x8EXT(int(pack_signed_aligned_nibble_quad((nib_word1 >> 4u) & 0x0F0F0F0Fu, sign_odd  >> 8u)),  int(act_quad3));
+                    half_dot += dotPacked4x8EXT(int(pack_signed_aligned_nibble_quad(nib_word2 & 0x0F0F0F0Fu,         sign_even >> 16u)), int(act_quad4));
+                    half_dot += dotPacked4x8EXT(int(pack_signed_aligned_nibble_quad((nib_word2 >> 4u) & 0x0F0F0F0Fu, sign_odd  >> 16u)), int(act_quad5));
+                    half_dot += dotPacked4x8EXT(int(pack_signed_aligned_nibble_quad(nib_word3 & 0x0F0F0F0Fu,         sign_even >> 24u)), int(act_quad6));
+                    half_dot += dotPacked4x8EXT(int(pack_signed_aligned_nibble_quad((nib_word3 >> 4u) & 0x0F0F0F0Fu, sign_odd  >> 24u)), int(act_quad7));
                 } else {
-                    half_dot  = dotPacked4x8EXT(int(pack_signed_quotient_nibble_quad(nib_word0,        sign_word)        & expand_bytes01_to_ff(spread_nibble_to_bytes01(band_keep_mask))),        int(act_quad0));
-                    half_dot += dotPacked4x8EXT(int(pack_signed_quotient_nibble_quad(nib_word0 >> 16u, sign_word >> 4u)  & expand_bytes01_to_ff(spread_nibble_to_bytes01(band_keep_mask >> 4u))),  int(act_quad1));
-                    half_dot += dotPacked4x8EXT(int(pack_signed_quotient_nibble_quad(nib_word1,        sign_word >> 8u)  & expand_bytes01_to_ff(spread_nibble_to_bytes01(band_keep_mask >> 8u))),  int(act_quad2));
-                    half_dot += dotPacked4x8EXT(int(pack_signed_quotient_nibble_quad(nib_word1 >> 16u, sign_word >> 12u) & expand_bytes01_to_ff(spread_nibble_to_bytes01(band_keep_mask >> 12u))), int(act_quad3));
-                    half_dot += dotPacked4x8EXT(int(pack_signed_quotient_nibble_quad(nib_word2,        sign_word >> 16u) & expand_bytes01_to_ff(spread_nibble_to_bytes01(band_keep_mask >> 16u))), int(act_quad4));
-                    half_dot += dotPacked4x8EXT(int(pack_signed_quotient_nibble_quad(nib_word2 >> 16u, sign_word >> 20u) & expand_bytes01_to_ff(spread_nibble_to_bytes01(band_keep_mask >> 20u))), int(act_quad5));
-                    half_dot += dotPacked4x8EXT(int(pack_signed_quotient_nibble_quad(nib_word3,        sign_word >> 24u) & expand_bytes01_to_ff(spread_nibble_to_bytes01(band_keep_mask >> 24u))), int(act_quad6));
-                    half_dot += dotPacked4x8EXT(int(pack_signed_quotient_nibble_quad(nib_word3 >> 16u, sign_word >> 28u) & expand_bytes01_to_ff(spread_nibble_to_bytes01(band_keep_mask >> 28u))), int(act_quad7));
+                    uint keep_even = draft_pack_even_bits_per_byte_low4(band_keep_mask & 0x55555555u);
+                    uint keep_odd  = draft_pack_even_bits_per_byte_low4((band_keep_mask >> 1u) & 0x55555555u);
+                    half_dot  = dotPacked4x8EXT(int(pack_signed_aligned_nibble_quad(nib_word0 & 0x0F0F0F0Fu,         sign_even)        & expand_bytes01_to_ff(spread_nibble_to_bytes01(keep_even))),        int(act_quad0));
+                    half_dot += dotPacked4x8EXT(int(pack_signed_aligned_nibble_quad((nib_word0 >> 4u) & 0x0F0F0F0Fu, sign_odd)         & expand_bytes01_to_ff(spread_nibble_to_bytes01(keep_odd))),         int(act_quad1));
+                    half_dot += dotPacked4x8EXT(int(pack_signed_aligned_nibble_quad(nib_word1 & 0x0F0F0F0Fu,         sign_even >> 8u)  & expand_bytes01_to_ff(spread_nibble_to_bytes01(keep_even >> 8u))),  int(act_quad2));
+                    half_dot += dotPacked4x8EXT(int(pack_signed_aligned_nibble_quad((nib_word1 >> 4u) & 0x0F0F0F0Fu, sign_odd  >> 8u)  & expand_bytes01_to_ff(spread_nibble_to_bytes01(keep_odd  >> 8u))),  int(act_quad3));
+                    half_dot += dotPacked4x8EXT(int(pack_signed_aligned_nibble_quad(nib_word2 & 0x0F0F0F0Fu,         sign_even >> 16u) & expand_bytes01_to_ff(spread_nibble_to_bytes01(keep_even >> 16u))), int(act_quad4));
+                    half_dot += dotPacked4x8EXT(int(pack_signed_aligned_nibble_quad((nib_word2 >> 4u) & 0x0F0F0F0Fu, sign_odd  >> 16u) & expand_bytes01_to_ff(spread_nibble_to_bytes01(keep_odd  >> 16u))), int(act_quad5));
+                    half_dot += dotPacked4x8EXT(int(pack_signed_aligned_nibble_quad(nib_word3 & 0x0F0F0F0Fu,         sign_even >> 24u) & expand_bytes01_to_ff(spread_nibble_to_bytes01(keep_even >> 24u))), int(act_quad6));
+                    half_dot += dotPacked4x8EXT(int(pack_signed_aligned_nibble_quad((nib_word3 >> 4u) & 0x0F0F0F0Fu, sign_odd  >> 24u) & expand_bytes01_to_ff(spread_nibble_to_bytes01(keep_odd  >> 24u))), int(act_quad7));
                 }
 
                 if (esc_words != 0u) {
@@ -357,8 +351,8 @@ void main() {
                                 uint escape_delta = extract_5bit_from_word_pair(word_low, word_high, bit_shift);
                                 int  sign_mask    = -int((sign_word >> col_in_half) & 1u);
                                 int  signed_delta = (int(escape_delta) ^ sign_mask) - sign_mask;
-                                uint act_word     = smem_act_b0_hi[act_lds_base + act_quad_base + (col_in_half >> 2u)];
-                                uint act_byte     = (act_word >> ((col_in_half & 3u) << 3u)) & 0xFFu;
+                                uint act_word     = smem_act_b0_hi[act_lds_base + draft_even_odd_b0_word_offset(col_in_half)];
+                                uint act_byte     = (act_word >> draft_even_odd_b0_byte_shift(col_in_half)) & 0xFFu;
                                 half_dot         += dotPacked4x8EXT(int(uint(signed_delta) & 0xFFu), int(act_byte));
                             }
                             bit_shift += 5u;
@@ -387,7 +381,7 @@ void main() {
     }
     barrier();
 
-    // Cross-subgroup K reduction: 1 barrier total at lx = 128 (num_subgroups <= 4), 2 at lx = 256 (num_subgroups <= 8)
+    // Cross-subgroup K reduction: 1 barrier total at lx = 64/128 (num_subgroups <= 4), 2 at lx = 256 (num_subgroups <= 8)
     if (gl_WorkGroupSize.x > (gl_SubgroupSize << 2u)) {
         if (local_thread_idx < 64u) {
             uint row_in_tile   = local_thread_idx & 15u;

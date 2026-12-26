@@ -1,24 +1,21 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 BitLock Maintainers & Contributors
-//! Bounded Vulkan `VkDeviceMemory` slab/sub-allocator, persistent host-mapped `Plane-B` buffers,
-//! zero-copy DMA-BUF foreign GPU interop (`PtrLocation::HipDevice` -> `VkBuffer`), reusable stream
-//! workspaces, and persistent GPU weight handles (`engine/src/backends/vulkan/allocator.rs`).
+//! Bounded Vulkan `VkDeviceMemory` slab/sub-allocator, persistent host-mapped buffers,
+//! zero-copy DMA-BUF foreign GPU interop, and reusable stream workspaces
+//! (`engine/src/backends/vulkan/allocator.rs`).
 //!
 //! Stage 3 of the vendor-neutral Vulkan `1.3+` compute backend pipeline: eliminates steady-state
 //! `vkAllocateMemory` churn via `256`-byte-aligned `DEVICE_LOCAL` and `HOST_VISIBLE | HOST_COHERENT`
-//! memory slabs, maps physical-tail `ExactFunnel` `Plane-B` remainders in host-coherent memory with zero
-//! `VRAM` footprint and zero bulk Device-to-Host (`D2H`) downloads of `Plane-A`, imports foreign
-//! AMD HIP/ROCm `torch.cuda` device buffers zero-copy through `libhsa-runtime64` DMA-BUF export
-//! when `VK_EXT_external_memory_dma_buf` + `VK_KHR_external_memory_fd` are available, and provides
-//! reusable scratchpad workspaces mirroring `engine/src/backends/hip/{device_buffer,stream_workspace}.rs`.
+//! memory slabs, maps host-coherent staging/readback buffers with zero `VRAM` footprint, imports
+//! foreign DMA-BUF buffers when `VK_EXT_external_memory_dma_buf` + `VK_KHR_external_memory_fd`
+//! are available, and provides reusable scratchpad workspaces.
 //!
-//! Used by: `crate::backends::vulkan::{command_graph, launchers, mod}`, `crate::runtime`, and `crate::gpu_vulkan`.
-//! Calls: `crate::backends::vulkan::{loader, device_caps}`, `crate::backends::traits::GpuWeightHandle`,
-//! and lazy `libloading` resolution of `libhsa-runtime64.so.1` for DMA-BUF export.
+//! Used by: `crate::backends::vulkan::{command_graph, mod}` and `crate::next_gen_runtime`.
+//! Calls: `crate::backends::vulkan::{loader, device_caps}` and lazy `libloading` resolution of
+//! `libhsa-runtime64.so.1` for DMA-BUF export.
 
 #![allow(dead_code)]
 
-use crate::backends::traits::GpuWeightHandle;
 use crate::backends::vulkan::device_caps::VulkanDeviceCaps;
 use crate::backends::vulkan::loader::*;
 use libloading::Library;
@@ -30,7 +27,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 /// Canonical byte alignment (`256 B`) for all Vulkan storage sub-allocations, matching
-/// `LSI4_GPU_EXEC_META_ALIGN` and satisfying every Vulkan `1.3` `minStorageBufferOffsetAlignment`.
+/// `BITLOCK_GPU_EXEC_META_ALIGN` and satisfying every Vulkan `1.3` `minStorageBufferOffsetAlignment`.
 pub const VULKAN_BUFFER_ALIGN: u64 = 256;
 
 /// Default slab chunk size (`64 MiB`) for sub-allocated persistent `DEVICE_LOCAL` buffers.
@@ -170,7 +167,7 @@ struct SlabPoolCursor {
 /// `HOST_VISIBLE | HOST_COHERENT` slabs to prevent steady-state `vkAllocateMemory` overhead while
 /// cleanly bounding total allocated VRAM bytes.
 ///
-/// Used by: `VulkanBackend`, `VulkanMappedHostBuffer`, and `VulkanStreamWorkspace`.
+/// Used by: `crate::next_gen_runtime`, `VulkanMappedHostBuffer`, and `VulkanStreamWorkspace`.
 /// Calls: `vkCreateBuffer`, `vkGetBufferMemoryRequirements`, `vkAllocateMemory`, `vkBindBufferMemory`.
 pub struct VulkanSlabAllocator {
     device: Arc<VkDeviceTable>,
@@ -472,7 +469,7 @@ impl VulkanSlabAllocator {
 /// caches `device_address` when `VK_KHR_buffer_device_address` is enabled, and destroys its
 /// `VkBuffer` cleanly on `Drop` while keeping its parent slab alive via `Arc`.
 ///
-/// Used by: `VulkanBackend`, `VulkanStreamWorkspace`, `crate::runtime::plan_binder`, and `crate::gpu_vulkan`.
+/// Used by: `crate::next_gen_runtime` and `VulkanStreamWorkspace`.
 /// Calls: `vkDestroyBuffer`.
 pub struct VulkanDeviceBuffer {
     device: Arc<VkDeviceTable>,
@@ -578,7 +575,7 @@ pub type VulkanBuffer = VulkanDeviceBuffer;
 /// (`HOST_CACHED` preferred) `VkBuffer` mapped once at load time with zero per-token staging and
 /// zero bulk D2H downloads of `Plane-A`.
 ///
-/// Used by: `VulkanBackend` and Phase V.4 `ExactFunnel` `Plane-B` plan binding.
+/// Used by: `crate::next_gen_runtime` for persistent host-visible staging/readback buffers.
 /// Calls: `VulkanSlabAllocator::alloc_host_visible_buffer`, `vkCreateBuffer`, `vkAllocateMemory`.
 pub struct VulkanMappedHostBuffer {
     pub(super) backing: MappedHostBacking,
@@ -633,7 +630,7 @@ impl VulkanMappedHostBuffer {
         })
     }
 
-    // `import_host_pointer_zero_copy` moved to `backends::vulkan::interop::external_memory_host`.
+    // Host-pointer import is not wired on the live Vulkan compute path.
 
     #[inline]
     pub fn raw_buffer(&self) -> VkBuffer {
@@ -1066,7 +1063,7 @@ impl VulkanForeignBufferCache {
 // =============================================================================
 
 /// Monotonic activation-cache tag tracking sibling-projection reuse (`Q`/`K`/`V`, `gate`/`up`),
-/// mirroring `crate::backends::hip::ActCacheState`.
+/// Per-stream activation cache state tracking the last sliced input buffer.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct VulkanActCacheState {
     pub step_seq: u64,
@@ -1113,101 +1110,5 @@ impl VulkanStreamWorkspace {
             staging_down: None,
             act_cache: VulkanActCacheState::default(),
         }
-    }
-
-}
-
-/// Persistent Vulkan storage buffers for `NVFP4` (`4.50` bits/weight) `GEMM` and `GEMV`.
-pub struct VulkanNvfp4Weights {
-    pub b_w: VulkanDeviceBuffer,
-    pub b_s: VulkanDeviceBuffer,
-    pub tensor_scale_secondary: f32,
-    pub m: u32,
-    pub k: u32,
-    pub vram_bytes: usize,
-    pub h2d_ms: f64,
-}
-
-impl GpuWeightHandle for VulkanNvfp4Weights {
-    #[inline]
-    fn vram_bytes(&self) -> usize {
-        self.vram_bytes
-    }
-
-    #[inline]
-    fn h2d_ms(&self) -> f64 {
-        self.h2d_ms
-    }
-}
-
-/// Persistent Vulkan storage buffers for `ExactFunnel` Plane-A (`8.50` bits/weight) `GEMM` and `GEMV`.
-pub struct VulkanFunnelPlaneAWeights {
-    pub b_qhi8: VulkanDeviceBuffer,
-    pub b_emax: VulkanDeviceBuffer,
-    pub m: u32,
-    pub k: u32,
-    pub vram_bytes: usize,
-    pub h2d_ms: f64,
-}
-
-impl GpuWeightHandle for VulkanFunnelPlaneAWeights {
-    #[inline]
-    fn vram_bytes(&self) -> usize {
-        self.vram_bytes
-    }
-
-    #[inline]
-    fn h2d_ms(&self) -> f64 {
-        self.h2d_ms
-    }
-}
-
-/// Persistent Vulkan storage buffers for full-cascade lossless `BF16` (`q_hi8` + `u_lo4` + CSR residual).
-pub struct VulkanFullBf16Weights {
-    pub b_qhi8: VulkanDeviceBuffer,
-    pub b_ulo4: VulkanDeviceBuffer,
-    pub b_emax: VulkanDeviceBuffer,
-    pub b_sparse_meta: VulkanDeviceBuffer,
-    pub tail_k_base: u32,
-    pub tail_sm8_base: u32,
-    pub row_esc_base: u32,
-    pub esc_k_base: u32,
-    pub esc_raw_base: u32,
-    pub m: u32,
-    pub k: u32,
-    pub vram_bytes: usize,
-    pub h2d_ms: f64,
-}
-
-impl GpuWeightHandle for VulkanFullBf16Weights {
-    #[inline]
-    fn vram_bytes(&self) -> usize {
-        self.vram_bytes
-    }
-
-    #[inline]
-    fn h2d_ms(&self) -> f64 {
-        self.h2d_ms
-    }
-}
-
-/// Persistent Vulkan storage buffer for native `BF16` (`16.00` bits/weight) baseline `GEMM` and `GEMV`.
-pub struct VulkanNativeBf16Weights {
-    pub b_pairs: VulkanDeviceBuffer,
-    pub m: u32,
-    pub k: u32,
-    pub vram_bytes: usize,
-    pub h2d_ms: f64,
-}
-
-impl GpuWeightHandle for VulkanNativeBf16Weights {
-    #[inline]
-    fn vram_bytes(&self) -> usize {
-        self.vram_bytes
-    }
-
-    #[inline]
-    fn h2d_ms(&self) -> f64 {
-        self.h2d_ms
     }
 }

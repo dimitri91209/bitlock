@@ -1,0 +1,574 @@
+// SPDX-License-Identifier: Apache-2.0
+// Production High-Throughput 100% Bit-Exact Verify CoopMat INT8 GEMM for FP32 Seven-Octave Split-Draft (FormatId = 12).
+//   - Universal SpecId 0..5 across all 5 INT8_PRIORITY shapes & SG in {16, 32, 64} (Core Rule 16).
+//   - 100% Bit-Exact Architecture (0 ULP drift vs StickySuperAccI128 passthrough):
+//     1. Per-token `act_max_exp[0..7]` + 2-band activation slicing (`d in 0..6` AND `d in 7..13` -> 16,384x
+//        dynamic range!), reusing `shared_pool[0..1023]` -> eliminates ~99.9% of scalar deep_act!
+//     2. Decodes each `[16 x 32]` weight half ONCE per `(blk64, band_idx)` and folds diagonals cleanly.
+//   - 0 OpTypeFloat, 0 OpCapability Int64, 0 spills, Pre-Sched VGPRs <= 72, LDS <= 16,384 B, ISA < 24 KB.
+#version 460
+#extension GL_KHR_shader_subgroup_basic                : require
+#extension GL_KHR_shader_subgroup_vote                 : require
+#extension GL_KHR_shader_subgroup_ballot               : require
+#extension GL_KHR_shader_subgroup_arithmetic           : require
+#extension GL_KHR_shader_subgroup_shuffle              : require
+#extension GL_KHR_memory_scope_semantics               : require
+#extension GL_KHR_cooperative_matrix                   : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_control_flow_attributes              : require
+
+#include "subtractive_seven_octave_abi.glsl"
+#include "sticky_u128_uvec4.glsl"
+#include "fp32_seven_octave_common.glsl"
+
+NEXTGEN_DECLARE_LOCAL_SIZE_1D();
+
+layout(std430, binding = 0) readonly  buffer PrimaryWeightBuffer   { uint data[]; } primary_weight_buf;
+layout(std430, binding = 1) readonly  buffer SecondaryWeightBuffer { uint data[]; } secondary_weight_buf;
+layout(std430, binding = 2) readonly  buffer RawActivationBuffer   { uint data[]; } raw_act_buf;
+layout(std430, binding = 3) readonly  buffer BiasScaleBuffer       { uint data[]; } bias_buf;
+layout(std430, binding = 4) writeonly buffer OutputBuffer          { uint data[]; } out_buf;
+layout(std430, binding = 5) readonly  buffer AuxiliaryIndexBuffer  { uint data[]; } aux_index_buf;
+
+// 4,096 u32 = 16,384 B exact shared memory (<= 16,384 B):
+//   [0    .. 1023]  2 k_halves x 4 act limbs x 16 tokens x 8 u32 (reused for act_band=0 and act_band=1)
+//   [1024 .. 2047]  2 waves x 512 u32 decoded weight limbs (4 limbs x 16 rows x 8 u32 = 32 cols)
+//   [2048 .. 2559]  2 waves x 256 u32 CoopMat 16x16 i32 store staging (reused for act scan scratch)
+//   [2560 .. 4095]  2 waves x 768 u32 StickySuperAccI128 accumulators (16 rows x 8 tokens x 6 u32)
+shared uint shared_pool[4096u];
+
+const uint SHARED_ACT_HALF_STRIDE = 512u;
+const uint SHARED_ACT_LIMB_STRIDE = 128u;
+const uint SHARED_W_BASE          = 1024u;
+const uint WAVE_W_STRIDE          = 512u;
+const uint SHARED_FOLD_BASE       = 2048u;
+const uint SHARED_ACC_BASE        = 2560u;
+const uint WAVE_ACC_STRIDE        = 768u;
+
+const uint CM_M_SUBS = (SPEC_CM_M == 8u) ? 2u : 1u;
+
+StickySuperAccI128 fp32_mul_exact_u128(uint w_bits, uint a_bits) {
+    uint w_exp = (w_bits >> 23u) & 0xFFu;
+    uint w_man = w_bits & 0x7FFFFFu;
+    uint a_exp = (a_bits >> 23u) & 0xFFu;
+    uint a_man = a_bits & 0x7FFFFFu;
+    uint sgn   = ((w_bits ^ a_bits) >> 31u) & 1u;
+    bool w_nf  = (w_exp == 0xFFu);
+    bool a_nf  = (a_exp == 0xFFu);
+    bool w_z   = (w_exp == 0u && w_man == 0u);
+    bool a_z   = (a_exp == 0u && a_man == 0u);
+    if (w_nf || a_nf) {
+        StickySuperAccI128 res = sticky_u128_zero();
+        if ((w_nf && w_man != 0u) || (a_nf && a_man != 0u) || (w_nf && a_z) || (a_nf && w_z)) {
+            res.flags = STICKY128_FLAG_NAN;
+        } else {
+            res.flags = (sgn != 0u) ? STICKY128_FLAG_NEG_INF : STICKY128_FLAG_POS_INF;
+        }
+        return res;
+    }
+    if (w_z || a_z) return sticky_u128_zero();
+    uint w_sig = (w_exp != 0u) ? (0x00800000u | w_man) : w_man;
+    int  w_e2  = (w_exp != 0u) ? (int(w_exp) - 150) : -149;
+    uint a_sig = (a_exp != 0u) ? (0x00800000u | a_man) : a_man;
+    int  a_e2  = (a_exp != 0u) ? (int(a_exp) - 150) : -149;
+    uint ph, pl;
+    umulExtended(w_sig, a_sig, ph, pl);
+    StickySuperAccI128 res;
+    res.mag   = uvec4(pl, ph, 0u, 0u);
+    res.exp2  = w_e2 + a_e2;
+    res.flags = sgn | STICKY128_FLAG_NONZERO;
+    return res;
+}
+
+StickySuperAccI128 load_lds_acc(uint base_u32) {
+    StickySuperAccI128 a;
+    a.mag   = uvec4(shared_pool[base_u32 + 0u], shared_pool[base_u32 + 1u],
+                    shared_pool[base_u32 + 2u], shared_pool[base_u32 + 3u]);
+    a.exp2  = int(shared_pool[base_u32 + 4u]);
+    a.flags = shared_pool[base_u32 + 5u];
+    return a;
+}
+
+void store_lds_acc(uint base_u32, StickySuperAccI128 a) {
+    shared_pool[base_u32 + 0u] = a.mag.x;
+    shared_pool[base_u32 + 1u] = a.mag.y;
+    shared_pool[base_u32 + 2u] = a.mag.z;
+    shared_pool[base_u32 + 3u] = a.mag.w;
+    shared_pool[base_u32 + 4u] = uint(a.exp2);
+    shared_pool[base_u32 + 5u] = a.flags;
+}
+
+uint denormalize_finite_fp32_bits(uint sign_bit, int eff_exp, uint mant23) {
+    if (eff_exp >= 1) {
+        return ((sign_bit & 1u) << 31u) | (uint(eff_exp) << 23u) | (mant23 & 0x7FFFFFu);
+    }
+    uint rsh = uint(1 - eff_exp);
+    uint raw_m = (0x00800000u | (mant23 & 0x7FFFFFu)) >> rsh;
+    return ((sign_bit & 1u) << 31u) | (raw_m & 0x7FFFFFu);
+}
+
+void main() {
+    uint subgroup_idx = subgroupBroadcastFirst(gl_SubgroupID);
+    uint active_sg    = min(subgroupBroadcastFirst(gl_NumSubgroups), 2u);
+    uint row_tile_idx = gl_WorkGroupID.x * active_sg + subgroup_idx;
+    uint tok_tile_idx = gl_WorkGroupID.z;
+    if (gl_WorkGroupID.x * active_sg >= pc.num_m_tiles) return;
+
+    uint token_base = tok_tile_idx * 8u;
+    if (token_base >= pc.N) return;
+    uint valid_tokens = min(8u, pc.N - token_base);
+
+    uint lane_idx  = gl_SubgroupInvocationID;
+    uint tid       = gl_LocalInvocationID.x;
+    bool sg_active = (subgroup_idx < active_sg) && (row_tile_idx < pc.num_m_tiles);
+
+    uint wave_w_base    = SHARED_W_BASE + subgroup_idx * WAVE_W_STRIDE;
+    uint wave_fold_base = SHARED_FOLD_BASE + subgroup_idx * 256u;
+    uint wave_acc_base  = SHARED_ACC_BASE + subgroup_idx * WAVE_ACC_STRIDE;
+
+    if (subgroup_idx < active_sg) {
+        [[dont_unroll]] for (uint c = lane_idx; c < WAVE_ACC_STRIDE; c += SPEC_SG_SIZE) {
+            shared_pool[wave_acc_base + c] = 0u;
+        }
+    }
+    barrier();
+
+    uint group_k_blocks     = max(pc.group_k_blocks, 1u);
+    uint group_mask         = group_k_blocks - 1u;
+    uint group_shift        = uint(findLSB(group_k_blocks));
+    uint num_groups_per_row = (pc.num_blk64 + group_k_blocks - 1u) >> group_shift;
+    bool has_non_primary    = (pc.flags & PC_FLAG_SUBTRACTIVE_HAS_NON_PRIMARY_MODES) != 0u;
+    uint tile_off1_row      = pc.buf1_tile_off_u32 + row_tile_idx * pc.num_blk64;
+    uint tile_off2_row      = pc.buf2_tile_off_u32 + row_tile_idx * pc.num_blk64;
+    uint act_row_stride     = (pc.act_xT_u32 != 0u) ? pc.act_xT_u32 : pc.K;
+    uint k_iters_32         = (SPEC_CM_K == 32u) ? 1u : 2u;
+
+    coopmat<int, gl_ScopeSubgroup, SPEC_CM_M, SPEC_CM_N, gl_MatrixUseAccumulator> acc_pass[4u];
+
+    [[dont_unroll]] for (uint blk_idx = 0u; blk_idx < pc.num_blk64; ++blk_idx) {
+        uint col_base = blk_idx * 64u;
+
+        // 1. Workgroup-cooperative activation max_exp scan (uses SHARED_FOLD_BASE as temp scratch)
+        int local_max_exp = -1000;
+        [[dont_unroll]] for (uint idx = tid; idx < 512u; idx += SPEC_LOCAL_SIZE_X) {
+            uint t_loc = idx >> 6u;
+            uint c_loc = idx & 63u;
+            if (t_loc < valid_tokens && (col_base + c_loc) < pc.K) {
+                uint bits = raw_act_buf.data[(pc.token_offset + token_base + t_loc) * act_row_stride + col_base + c_loc];
+                uint re = (bits >> 23u) & 0xFFu;
+                uint rm = bits & 0x7FFFFFu;
+                if (re != 0u && re < 0xFFu) local_max_exp = max(local_max_exp, int(re));
+                else if (re == 0u && rm != 0u) local_max_exp = max(local_max_exp, findMSB(rm) - 22);
+            }
+        }
+        if (tid < 64u) shared_pool[SHARED_FOLD_BASE + tid] = uint(local_max_exp);
+        if (tid < 18u) shared_pool[SHARED_FOLD_BASE + 64u + tid] = 0u; // [64..79]=deep_mask, [80]=has_b1, [81]=has_deep
+        barrier();
+        if (tid == 0u) {
+            int gmax = -1000;
+            uint lim = min(SPEC_LOCAL_SIZE_X, 64u);
+            [[dont_unroll]] for (uint i = 0u; i < lim; ++i) gmax = max(gmax, int(shared_pool[SHARED_FOLD_BASE + i]));
+            shared_pool[SHARED_FOLD_BASE] = uint(gmax);
+        }
+        barrier();
+        int act_max_exp = int(shared_pool[SHARED_FOLD_BASE]);
+
+        // 2. Slice act_band = 0 (`d in 0..6`) into shared_pool[0..1023] AND build deep_act_mask (`d >= 14` or NaN/Inf!)
+        if (act_max_exp > -1000) {
+            uint local_has_b1 = 0u;
+            uint local_has_deep = 0u;
+            [[dont_unroll]] for (uint q_all = tid; q_all < 256u; q_all += SPEC_LOCAL_SIZE_X) {
+                uint k_half = q_all >> 7u;
+                uint q      = q_all & 127u;
+                uint t_loc  = q >> 3u;
+                uint q_col  = q & 7u;
+                uint p0 = 0u, p1 = 0u, p2 = 0u, p3 = 0u;
+                uint dmask4 = 0u;
+                if (t_loc < valid_tokens) {
+                    uint rbase = (pc.token_offset + token_base + t_loc) * act_row_stride;
+                    uint hcol0 = col_base + k_half * 32u + (q_col << 2u);
+                    [[unroll]] for (uint e = 0u; e < 4u; ++e) {
+                        uint col = hcol0 + e;
+                        int xs = 0;
+                        if (col < pc.K) {
+                            uint bits = raw_act_buf.data[rbase + col];
+                            uint re = (bits >> 23u) & 0xFFu;
+                            uint rm = bits & 0x7FFFFFu;
+                            if (re == 0xFFu) {
+                                dmask4 |= (1u << e);
+                            } else if (re != 0u || rm != 0u) {
+                                int ee = (re != 0u) ? int(re) : (findMSB(rm) - 22);
+                                uint s24 = (re != 0u) ? (0x00800000u | rm) : ((rm << uint(23 - findMSB(rm))) & 0x00FFFFFFu);
+                                int d = act_max_exp - ee;
+                                if (d >= 0 && d <= 6) {
+                                    uint mag = s24 << uint(6 - d);
+                                    xs = ((bits & 0x80000000u) != 0u) ? -int(mag) : int(mag);
+                                } else if (d >= 7 && d <= 13) {
+                                    local_has_b1 = 1u;
+                                } else {
+                                    dmask4 |= (1u << e);
+                                }
+                            }
+                        }
+                        int l0, l1, l2, l3;
+                        fp32_split_s30_to_4_sint8_limbs(xs, l0, l1, l2, l3);
+                        uint sh = e << 3u;
+                        p0 |= (uint(l0) & 0xFFu) << sh;
+                        p1 |= (uint(l1) & 0xFFu) << sh;
+                        p2 |= (uint(l2) & 0xFFu) << sh;
+                        p3 |= (uint(l3) & 0xFFu) << sh;
+                    }
+                    if (dmask4 != 0u) {
+                        atomicOr(shared_pool[SHARED_FOLD_BASE + 64u + t_loc * 2u + k_half], dmask4 << (q_col << 2u));
+                        local_has_deep = 1u;
+                    }
+                }
+                uint hbase = k_half * SHARED_ACT_HALF_STRIDE;
+                shared_pool[hbase + 0u   + q] = p0;
+                shared_pool[hbase + 128u + q] = p1;
+                shared_pool[hbase + 256u + q] = p2;
+                shared_pool[hbase + 384u + q] = p3;
+            }
+            if (local_has_b1 != 0u)   atomicOr(shared_pool[SHARED_FOLD_BASE + 80u], 1u);
+            if (local_has_deep != 0u) atomicOr(shared_pool[SHARED_FOLD_BASE + 81u], 1u);
+        }
+        barrier();
+
+        bool has_act_b1   = (act_max_exp > -1000) && (shared_pool[SHARED_FOLD_BASE + 80u] != 0u);
+        bool has_deep_act = (act_max_exp > -1000) && (shared_pool[SHARED_FOLD_BASE + 81u] != 0u);
+
+        uint row_limit     = min(16u, pc.M - (row_tile_idx << 4u));
+        uint col_limit     = min(64u, pc.K - col_base);
+        uint valid_cnt     = row_limit * col_limit;
+        uint anchor_w      = (row_limit + 1u) >> 1u;
+        bool is_ragged     = (row_limit < 16u) || (col_limit < 64u);
+        uint half0_cols    = min(col_limit, 32u);
+        uint half1_cols    = (col_limit > 32u) ? (col_limit - 32u) : 0u;
+        uint group_hdr_blk = blk_idx & ~group_mask;
+        uint sb_mode = FP32_SUPERBLOCK_MODE_PRIMARY_DENSE;
+        uint tile_off1_now = 0u, tile_off1_next = 0u, tile_off2_now = 0u, group_hdr_off = 0u;
+        uint band_sel_base = 0u, body1_base = 0u, body2_base = 0u;
+        bool has_dense_body = false;
+
+        if (sg_active) {
+            if (has_non_primary) {
+                uint glin = row_tile_idx * num_groups_per_row + (group_hdr_blk >> group_shift);
+                uint mw   = subgroupBroadcastFirst(primary_weight_buf.data[pc.aux_word_offset + (glin >> 4u)]);
+                sb_mode   = (mw >> ((glin & 15u) << 1u)) & 3u;
+            }
+            tile_off1_now  = subgroupBroadcastFirst(primary_weight_buf.data[tile_off1_row + blk_idx]);
+            tile_off1_next = subgroupBroadcastFirst(primary_weight_buf.data[tile_off1_row + blk_idx + 1u]);
+            tile_off2_now  = subgroupBroadcastFirst(secondary_weight_buf.data[tile_off2_row + blk_idx]);
+            group_hdr_off  = subgroupBroadcastFirst(primary_weight_buf.data[tile_off1_row + group_hdr_blk]);
+
+            uint hdr_words      = (sb_mode == FP32_SUPERBLOCK_MODE_DUAL_DENSE) ? (anchor_w * 2u) : anchor_w;
+            uint band_sel_words = (sb_mode == FP32_SUPERBLOCK_MODE_DUAL_DENSE) ? ((valid_cnt + 31u) >> 5u) : 0u;
+            uint draft_words    = (valid_cnt + 3u) >> 2u;
+            uint tile_hdr_w     = ((blk_idx & group_mask) == 0u) ? hdr_words : 0u;
+            band_sel_base  = pc.buf1_tiles_data_u32 + tile_off1_now + tile_hdr_w;
+            body1_base     = band_sel_base + band_sel_words;
+            body2_base     = pc.buf2_tiles_data_u32 + tile_off2_now;
+            has_dense_body = (sb_mode != FP32_SUPERBLOCK_MODE_SPARSE_ONLY)
+                          && (tile_off1_now + tile_hdr_w + band_sel_words + draft_words <= tile_off1_next);
+
+            // 3. Rare `d >= 14` or NaN/Inf scalar fallback (< 0.1% of elements!)
+            if (has_dense_body && has_deep_act) {
+                [[dont_unroll]] for (uint cell = lane_idx; cell < 128u; cell += SPEC_SG_SIZE) {
+                    uint r_loc = cell >> 3u;
+                    uint t_loc = cell & 7u;
+                    if (t_loc < valid_tokens && r_loc < row_limit) {
+                        uint m0 = shared_pool[SHARED_FOLD_BASE + 64u + t_loc * 2u + 0u];
+                        uint m1 = shared_pool[SHARED_FOLD_BASE + 64u + t_loc * 2u + 1u];
+                        if ((m0 | m1) != 0u) {
+                            uint rbase = (pc.token_offset + token_base + t_loc) * act_row_stride;
+                            uint acc_off = wave_acc_base + cell * 6u;
+                            StickySuperAccI128 cur_acc = load_lds_acc(acc_off);
+                            [[dont_unroll]] for (uint kh = 0u; kh < 2u; ++kh) {
+                                uint mask = (kh == 0u) ? m0 : m1;
+                                [[dont_unroll]] while (mask != 0u) {
+                                    uint ch = uint(findLSB(mask));
+                                    mask &= (mask - 1u);
+                                    uint c_tile = kh * 32u + ch;
+                                    if (c_tile >= col_limit) continue;
+                                    uint col = col_base + c_tile;
+                                    uint elem_idx = is_ragged
+                                                  ? ((c_tile < 32u) ? (r_loc * half0_cols + c_tile)
+                                                                    : (row_limit * half0_cols + r_loc * half1_cols + (c_tile - 32u)))
+                                                  : ((kh * 16u + r_loc) * 32u + ch);
+                                    uint db = (primary_weight_buf.data[body1_base + (elem_idx >> 2u)] >> ((elem_idx & 3u) << 3u)) & 0xFFu;
+                                    uint d3 = (db >> 4u) & 7u;
+                                    uint abits = raw_act_buf.data[rbase + col];
+                                    if (d3 < 7u) {
+                                        uint bp = elem_idx * 19u;
+                                        uint wi = bp >> 5u;
+                                        uint bo = bp & 31u;
+                                        uint lo_w = secondary_weight_buf.data[body2_base + wi];
+                                        uint hi_w = (bo > 13u) ? secondary_weight_buf.data[body2_base + wi + 1u] : 0u;
+                                        uint m23 = ((db & 15u) << 19u) | fp32_extract_mant_lo19(lo_w, hi_w, bo);
+                                        uint bid = (sb_mode == FP32_SUPERBLOCK_MODE_DUAL_DENSE)
+                                                 ? ((primary_weight_buf.data[band_sel_base + (elem_idx >> 5u)] >> (elem_idx & 31u)) & 1u)
+                                                 : 0u;
+                                        uint aw = primary_weight_buf.data[pc.buf1_tiles_data_u32 + group_hdr_off + bid * anchor_w + (r_loc >> 1u)];
+                                        uint au = (aw >> ((r_loc & 1u) << 4u)) & 0xFFFFu;
+                                        int we = (int(au) - FP32_ANCHOR_EXP_BIAS) - int(d3);
+                                        uint wbits = denormalize_finite_fp32_bits((db >> 7u) & 1u, we, m23);
+                                        cur_acc = sticky_u128_merge(cur_acc, fp32_mul_exact_u128(wbits, abits));
+                                    } else if ((db & 15u) == 0u && ((abits >> 23u) & 0xFFu) == 0xFFu) {
+                                        cur_acc = sticky_u128_merge(cur_acc, fp32_mul_exact_u128(0u, abits));
+                                    }
+                                }
+                            }
+                            store_lds_acc(acc_off, cur_acc);
+                        }
+                    }
+                }
+            }
+        }
+        barrier();
+
+        // 4. CoopMat INT8 across act_band = 0 (`d in 0..6`) and (if present) act_band = 1 (`d in 7..13`)
+        uint num_act_bands = has_act_b1 ? 2u : 1u;
+        [[dont_unroll]] for (uint act_band = 0u; act_band < num_act_bands; ++act_band) {
+            if (act_band == 1u) {
+                // Re-slice shared_pool[0..1023] with `d in 7..13` (0 extra LDS!)
+                [[dont_unroll]] for (uint q_all = tid; q_all < 256u; q_all += SPEC_LOCAL_SIZE_X) {
+                    uint k_half = q_all >> 7u;
+                    uint q      = q_all & 127u;
+                    uint t_loc  = q >> 3u;
+                    uint q_col  = q & 7u;
+                    uint p0 = 0u, p1 = 0u, p2 = 0u, p3 = 0u;
+                    if (t_loc < valid_tokens) {
+                        uint rbase = (pc.token_offset + token_base + t_loc) * act_row_stride;
+                        uint hcol0 = col_base + k_half * 32u + (q_col << 2u);
+                        [[unroll]] for (uint e = 0u; e < 4u; ++e) {
+                            uint col = hcol0 + e;
+                            int xs = 0;
+                            if (col < pc.K) {
+                                uint bits = raw_act_buf.data[rbase + col];
+                                uint re = (bits >> 23u) & 0xFFu;
+                                uint rm = bits & 0x7FFFFFu;
+                                if (re < 0xFFu && (re != 0u || rm != 0u)) {
+                                    int ee = (re != 0u) ? int(re) : (findMSB(rm) - 22);
+                                    int d = act_max_exp - ee;
+                                    if (d >= 7 && d <= 13) {
+                                        uint s24 = (re != 0u) ? (0x00800000u | rm) : ((rm << uint(23 - findMSB(rm))) & 0x00FFFFFFu);
+                                        uint mag = s24 << uint(13 - d);
+                                        xs = ((bits & 0x80000000u) != 0u) ? -int(mag) : int(mag);
+                                    }
+                                }
+                            }
+                            int l0, l1, l2, l3;
+                            fp32_split_s30_to_4_sint8_limbs(xs, l0, l1, l2, l3);
+                            uint sh = e << 3u;
+                            p0 |= (uint(l0) & 0xFFu) << sh;
+                            p1 |= (uint(l1) & 0xFFu) << sh;
+                            p2 |= (uint(l2) & 0xFFu) << sh;
+                            p3 |= (uint(l3) & 0xFFu) << sh;
+                        }
+                    }
+                    uint hbase = k_half * SHARED_ACT_HALF_STRIDE;
+                    shared_pool[hbase + 0u   + q] = p0;
+                    shared_pool[hbase + 128u + q] = p1;
+                    shared_pool[hbase + 256u + q] = p2;
+                    shared_pool[hbase + 384u + q] = p3;
+                }
+                barrier();
+            }
+
+            if (sg_active && has_dense_body && act_max_exp > -1000) {
+                uint num_bands = (sb_mode == FP32_SUPERBLOCK_MODE_DUAL_DENSE) ? 2u : 1u;
+                int act_band_bias = (act_band == 0u) ? 0 : -7;
+
+                [[dont_unroll]] for (uint band_idx = 0u; band_idx < num_bands; ++band_idx) {
+                    [[dont_unroll]] for (uint k_half = 0u; k_half < 2u; ++k_half) {
+                        [[dont_unroll]] for (uint quad_idx = lane_idx; quad_idx < 128u; quad_idx += SPEC_SG_SIZE) {
+                            uint r_loc = quad_idx >> 3u;
+                            uint q_col = quad_idx & 7u;
+                            uint p0 = 0u, p1 = 0u, p2 = 0u, p3 = 0u;
+                            if (!is_ragged) {
+                                uint elem_base = (k_half * 16u + r_loc) * 32u + (q_col << 2u);
+                                uint w_draft = primary_weight_buf.data[body1_base + (k_half * 16u + r_loc) * 8u + q_col];
+                                uint band_sel_bits = (sb_mode == FP32_SUPERBLOCK_MODE_DUAL_DENSE)
+                                                   ? ((primary_weight_buf.data[band_sel_base + k_half * 16u + r_loc] >> (q_col << 2u)) & 0xFu)
+                                                   : 0u;
+                                [[unroll]] for (uint e = 0u; e < 4u; ++e) {
+                                    uint db = (w_draft >> (e << 3u)) & 0xFFu;
+                                    uint el_band = (band_sel_bits >> e) & 1u;
+                                    int ws = 0;
+                                    if (el_band == band_idx) {
+                                        uint bit_pos = (elem_base + e) * 19u;
+                                        uint w_idx   = bit_pos >> 5u;
+                                        uint b_off   = bit_pos & 31u;
+                                        uint lo_w    = secondary_weight_buf.data[body2_base + w_idx];
+                                        uint hi_w    = (b_off > 13u) ? secondary_weight_buf.data[body2_base + w_idx + 1u] : 0u;
+                                        uint m19     = fp32_extract_mant_lo19(lo_w, hi_w, b_off);
+                                        ws           = fp32_reconstruct_aligned_s30(db, m19);
+                                    }
+                                    int l0, l1, l2, l3;
+                                    fp32_split_s30_to_4_sint8_limbs(ws, l0, l1, l2, l3);
+                                    uint sh = e << 3u;
+                                    p0 |= (uint(l0) & 0xFFu) << sh;
+                                    p1 |= (uint(l1) & 0xFFu) << sh;
+                                    p2 |= (uint(l2) & 0xFFu) << sh;
+                                    p3 |= (uint(l3) & 0xFFu) << sh;
+                                }
+                            } else if (r_loc < row_limit) {
+                                [[dont_unroll]] for (uint e = 0u; e < 4u; ++e) {
+                                    uint c_tile = k_half * 32u + (q_col << 2u) + e;
+                                    int ws = 0;
+                                    if (c_tile < col_limit) {
+                                        uint eidx = (c_tile < 32u) ? (r_loc * half0_cols + c_tile)
+                                                                   : (row_limit * half0_cols + r_loc * half1_cols + (c_tile - 32u));
+                                        uint el_band = (sb_mode == FP32_SUPERBLOCK_MODE_DUAL_DENSE)
+                                                     ? ((primary_weight_buf.data[band_sel_base + (eidx >> 5u)] >> (eidx & 31u)) & 1u) : 0u;
+                                        if (el_band == band_idx) {
+                                            uint db = (primary_weight_buf.data[body1_base + (eidx >> 2u)] >> ((eidx & 3u) << 3u)) & 0xFFu;
+                                            uint bit_pos = eidx * 19u;
+                                            uint w_idx   = bit_pos >> 5u;
+                                            uint b_off   = bit_pos & 31u;
+                                            uint lo_w    = secondary_weight_buf.data[body2_base + w_idx];
+                                            uint hi_w    = (b_off > 13u) ? secondary_weight_buf.data[body2_base + w_idx + 1u] : 0u;
+                                            uint m19     = fp32_extract_mant_lo19(lo_w, hi_w, b_off);
+                                            ws           = fp32_reconstruct_aligned_s30(db, m19);
+                                        }
+                                    }
+                                    int l0, l1, l2, l3;
+                                    fp32_split_s30_to_4_sint8_limbs(ws, l0, l1, l2, l3);
+                                    uint sh = e << 3u;
+                                    p0 |= (uint(l0) & 0xFFu) << sh;
+                                    p1 |= (uint(l1) & 0xFFu) << sh;
+                                    p2 |= (uint(l2) & 0xFFu) << sh;
+                                    p3 |= (uint(l3) & 0xFFu) << sh;
+                                }
+                            }
+                            shared_pool[wave_w_base + 0u   + quad_idx] = p0;
+                            shared_pool[wave_w_base + 128u + quad_idx] = p1;
+                            shared_pool[wave_w_base + 256u + quad_idx] = p2;
+                            shared_pool[wave_w_base + 384u + quad_idx] = p3;
+                        }
+                        subgroupBarrier();
+
+                        uint act_hbase = k_half * SHARED_ACT_HALF_STRIDE;
+                        [[dont_unroll]] for (uint m_sub = 0u; m_sub < CM_M_SUBS; ++m_sub) {
+                            uint m_row_off = m_sub * SPEC_CM_M;
+                            uint cells = SPEC_CM_M * 8u;
+                            [[dont_unroll]] for (uint diag_pass = 0u; diag_pass < 2u; ++diag_pass) {
+                                [[unroll]] for (uint p = 0u; p < 4u; ++p) {
+                                    acc_pass[p] = coopmat<int, gl_ScopeSubgroup, SPEC_CM_M, SPEC_CM_N, gl_MatrixUseAccumulator>(0);
+                                }
+
+                                [[dont_unroll]] for (uint ki = 0u; ki < k_iters_32; ++ki) {
+                                    uint k_u32 = ki * (SPEC_CM_K >> 2u);
+                                    [[dont_unroll]] for (uint wl = 0u; wl < 4u; ++wl) {
+                                        coopmat<int8_t, gl_ScopeSubgroup, SPEC_CM_M, SPEC_CM_K, gl_MatrixUseA> mat_a;
+                                        coopMatLoad(mat_a, shared_pool, wave_w_base + wl * 128u + m_row_off * 8u + k_u32, 8u, gl_CooperativeMatrixLayoutRowMajor);
+                                        [[dont_unroll]] for (uint al = 0u; al < 4u; ++al) {
+                                            uint diag = wl + al;
+                                            if ((diag_pass == 0u && diag < 4u) || (diag_pass == 1u && diag >= 4u)) {
+                                                uint p_idx = diag - diag_pass * 4u;
+                                                coopmat<int8_t, gl_ScopeSubgroup, SPEC_CM_K, SPEC_CM_N, gl_MatrixUseB> mat_b;
+                                                coopMatLoad(mat_b, shared_pool, act_hbase + al * SHARED_ACT_LIMB_STRIDE + k_u32, 8u, gl_CooperativeMatrixLayoutColumnMajor);
+                                                if (p_idx == 0u)      acc_pass[0u] = coopMatMulAdd(mat_a, mat_b, acc_pass[0u]);
+                                                else if (p_idx == 1u) acc_pass[1u] = coopMatMulAdd(mat_a, mat_b, acc_pass[1u]);
+                                                else if (p_idx == 2u) acc_pass[2u] = coopMatMulAdd(mat_a, mat_b, acc_pass[2u]);
+                                                else                  acc_pass[3u] = coopMatMulAdd(mat_a, mat_b, acc_pass[3u]);
+                                            }
+                                        }
+                                    }
+                                }
+
+                                uint num_d = (diag_pass == 0u) ? 4u : 3u;
+                                [[dont_unroll]] for (uint d = 0u; d < num_d; ++d) {
+                                    if (d == 0u)      coopMatStore(acc_pass[0u], shared_pool, wave_fold_base, 16u, gl_CooperativeMatrixLayoutRowMajor);
+                                    else if (d == 1u) coopMatStore(acc_pass[1u], shared_pool, wave_fold_base, 16u, gl_CooperativeMatrixLayoutRowMajor);
+                                    else if (d == 2u) coopMatStore(acc_pass[2u], shared_pool, wave_fold_base, 16u, gl_CooperativeMatrixLayoutRowMajor);
+                                    else              coopMatStore(acc_pass[3u], shared_pool, wave_fold_base, 16u, gl_CooperativeMatrixLayoutRowMajor);
+                                    subgroupBarrier();
+
+                                    uint diag_shift_bits = (diag_pass * 4u + d) * 8u;
+                                    [[dont_unroll]] for (uint cell = lane_idx; cell < cells; cell += SPEC_SG_SIZE) {
+                                        uint r_sub = cell >> 3u;
+                                        uint t_loc = cell & 7u;
+                                        uint r_loc = m_row_off + r_sub;
+                                        if (t_loc < valid_tokens && r_loc < row_limit) {
+                                            int dval = int(shared_pool[wave_fold_base + r_sub * 16u + t_loc]);
+                                            if (dval != 0) {
+                                                uint aw = primary_weight_buf.data[pc.buf1_tiles_data_u32 + group_hdr_off + band_idx * anchor_w + (r_loc >> 1u)];
+                                                uint au = (aw >> ((r_loc & 1u) << 4u)) & 0xFFFFu;
+                                                if (au != FP32_EMPTY_ROW_ANCHOR) {
+                                                    int aexp = int(au) - FP32_ANCHOR_EXP_BIAS;
+                                                    int prod_exp = (aexp - 156) + (act_max_exp - 156) + act_band_bias + int(diag_shift_bits);
+                                                    uint sgn_ext = uint(dval >> 31);
+                                                    StickySuperAccI128 term = sticky_u128_from_s128(
+                                                        uvec4(uint(dval), sgn_ext, sgn_ext, sgn_ext), prod_exp
+                                                    );
+                                                    uint acc_off = wave_acc_base + (r_loc * 8u + t_loc) * 6u;
+                                                    store_lds_acc(acc_off, sticky_u128_merge(load_lds_acc(acc_off), term));
+                                                }
+                                            }
+                                        }
+                                    }
+                                    subgroupBarrier();
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            barrier();
+        }
+
+        // 5. Exact deep_bands accumulation once per superblock (only when s_off < e_off)
+        if (sg_active && (((blk_idx + 1u) & group_mask) == 0u || (blk_idx + 1u) == pc.num_blk64)) {
+            uint deep_dir_off     = secondary_weight_buf.data[4u];
+            uint deep_entries_off = secondary_weight_buf.data[5u];
+            if (deep_dir_off != 0xFFFFFFFFu) {
+                uint sb_idx = row_tile_idx * num_groups_per_row + (group_hdr_blk >> group_shift);
+                uint s_off  = subgroupBroadcastFirst(secondary_weight_buf.data[deep_dir_off + sb_idx]);
+                uint e_off  = subgroupBroadcastFirst(secondary_weight_buf.data[deep_dir_off + sb_idx + 1u]);
+                if (s_off < e_off) {
+                    [[dont_unroll]] for (uint cell = lane_idx; cell < 128u; cell += SPEC_SG_SIZE) {
+                        uint r_loc = cell >> 3u;
+                        uint t_loc = cell & 7u;
+                        if (t_loc < valid_tokens) {
+                            uint rbase = (pc.token_offset + token_base + t_loc) * act_row_stride;
+                            uint acc_off = wave_acc_base + cell * 6u;
+                            StickySuperAccI128 cur_acc = load_lds_acc(acc_off);
+                            bool dirty = false;
+                            [[dont_unroll]] for (uint cur = s_off; cur + 1u < e_off; cur += 2u) {
+                                uint meta  = secondary_weight_buf.data[deep_entries_off + cur];
+                                uint wbits = secondary_weight_buf.data[deep_entries_off + cur + 1u];
+                                uint row   = meta & 15u;
+                                if (row == r_loc) {
+                                    uint col = group_hdr_blk * 64u + ((meta >> 4u) & 0x7FFu);
+                                    if (col < pc.K) {
+                                        cur_acc = sticky_u128_merge(cur_acc, fp32_mul_exact_u128(wbits, raw_act_buf.data[rbase + col]));
+                                        dirty = true;
+                                    }
+                                }
+                            }
+                            if (dirty) store_lds_acc(acc_off, cur_acc);
+                        }
+                    }
+                }
+            }
+        }
+        barrier();
+    }
+
+    // 6. Final bias merge + single FP32 RNE output write
+    if (sg_active) {
+        [[dont_unroll]] for (uint cell = lane_idx; cell < 128u; cell += SPEC_SG_SIZE) {
+            uint r_loc = cell >> 3u;
+            uint t_loc = cell & 7u;
+            uint global_row = row_tile_idx * 16u + r_loc;
+            if (t_loc < valid_tokens && global_row < pc.M) {
+                StickySuperAccI128 acc = load_lds_acc(wave_acc_base + cell * 6u);
+                if ((pc.flags & PC_FLAG_HAS_BIAS) != 0u) {
+                    acc = sticky_u128_merge(acc, sticky_u128_from_fp32_bits(bias_buf.data[pc.bias_word_offset + global_row]));
+                }
+                out_buf.data[(pc.token_offset + token_base + t_loc) * pc.out_row_stride_u32 + global_row] = sticky_u128_to_fp32_rne(acc);
+            }
+        }
+    }
+}

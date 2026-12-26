@@ -1,0 +1,16 @@
+// SPDX-License-Identifier: Apache-2.0
+// Universal Tier B (OpSDot) Verify GEMM for Format 7 (Int8Centered7BitSwarTile)
+//   Subgroup-agnostic across SG in {8, 16, 32, 64}, 0 OpTypeFloat, 0 Int64.
+#version 460
+#extension GL_KHR_shader_subgroup_basic      : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle    : require
+#extension GL_EXT_integer_dot_product        : require
+#extension GL_EXT_control_flow_attributes    : require
+
+#define INT8_USE_SDOT 1
+#include "int8_split_draft_abi.glsl"
+#include "sticky_i64_uvec2.glsl"
+#include "int8_split_draft_common.glsl"
+#include "int8_split_draft_tier_bc.glsl"
+#include "int8_split_draft_verify_tier_bc.glsl"

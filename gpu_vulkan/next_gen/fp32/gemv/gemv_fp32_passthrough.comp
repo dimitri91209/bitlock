@@ -1,0 +1,126 @@
+// SPDX-License-Identifier: Apache-2.0
+// Pure-Integer Exact Native FP32 Passthrough GEMV (`gemv_fp32_passthrough.comp`, Format 0).
+//   - Exact 24 x 24 -> 48-bit `umulExtended` integer products accumulated in isolated `StickySuperAccI128`
+//     (`uvec4`, 102 guard bits above FP32, 0 OpTypeFloat, 0 OpCapability Int64, 0 double-rounding).
+//   - Single final IEEE-754 FP32 RNE cast.
+//   - 100% bit-identical reference baseline for FormatId::Fp32SevenOctaveSplitDraft (0 flips, 0 ties!).
+//   - Dynamic SpecId 0..5 sizing (Core Rule 16, S in {8, 16, 32, 64}).
+#version 460
+#extension GL_KHR_shader_subgroup_basic      : require
+#extension GL_EXT_control_flow_attributes    : require
+
+#include "common_abi.glsl"
+#include "sticky_u128_uvec4.glsl"
+
+NEXTGEN_DECLARE_LOCAL_SIZE_1D();
+
+// Layout B (MatrixComputeLayout, 6 SSBOs)
+layout(std430, binding = 0) readonly  buffer WeightRawBuf  { uint data[]; } w_buf;
+layout(std430, binding = 1) readonly  buffer UnusedBuf1    { uint data[]; } unused_buf1;
+layout(std430, binding = 2) readonly  buffer ActRawBuf     { uint data[]; } act_buf;
+layout(std430, binding = 3) readonly  buffer BiasScaleBuf  { uint data[]; } bias_buf;
+layout(std430, binding = 4) writeonly buffer OutputBuf     { uint data[]; } out_buf;
+layout(std430, binding = 5) readonly  buffer AuxIdxBuf     { uint data[]; } aux_buf;
+
+// Exact FP32 x FP32 product as StickySuperAccI128 (handles normals, subnormals, ±0.0, ±Inf, NaN).
+StickySuperAccI128 fp32_mul_exact_u128(uint w_bits, uint a_bits) {
+    uint w_exp = (w_bits >> 23u) & 0xFFu;
+    uint w_man = w_bits & 0x7FFFFFu;
+    uint a_exp = (a_bits >> 23u) & 0xFFu;
+    uint a_man = a_bits & 0x7FFFFFu;
+    uint sgn   = ((w_bits ^ a_bits) >> 31u) & 1u;
+
+    bool w_nf = (w_exp == 0xFFu);
+    bool a_nf = (a_exp == 0xFFu);
+    bool w_z  = (w_exp == 0u && w_man == 0u);
+    bool a_z  = (a_exp == 0u && a_man == 0u);
+
+    if (w_nf || a_nf) {
+        StickySuperAccI128 res = sticky_u128_zero();
+        bool w_nan = w_nf && (w_man != 0u);
+        bool a_nan = a_nf && (a_man != 0u);
+        if (w_nan || a_nan || (w_nf && a_z) || (a_nf && w_z)) {
+            res.flags = STICKY128_FLAG_NAN;
+        } else {
+            res.flags = (sgn != 0u) ? STICKY128_FLAG_NEG_INF : STICKY128_FLAG_POS_INF;
+        }
+        return res;
+    }
+    if (w_z || a_z) {
+        return sticky_u128_zero();
+    }
+
+    uint w_sig = (w_exp != 0u) ? (0x00800000u | w_man) : w_man;
+    int  w_e2  = (w_exp != 0u) ? (int(w_exp) - 150) : -149;
+    uint a_sig = (a_exp != 0u) ? (0x00800000u | a_man) : a_man;
+    int  a_e2  = (a_exp != 0u) ? (int(a_exp) - 150) : -149;
+
+    uint prod_hi, prod_lo;
+    umulExtended(w_sig, a_sig, prod_hi, prod_lo);
+
+    StickySuperAccI128 res;
+    res.mag   = uvec4(prod_lo, prod_hi, 0u, 0u);
+    res.exp2  = w_e2 + a_e2;
+    res.flags = sgn | STICKY128_FLAG_NONZERO;
+    return res;
+}
+
+shared uvec4 smem_mag[256u];
+shared int   smem_exp[256u];
+shared uint  smem_flg[256u];
+
+void main() {
+    uint row_tile_idx = gl_WorkGroupID.x;
+    uint slice_idx    = gl_WorkGroupID.y;
+    uint tok_idx      = gl_WorkGroupID.z;
+    if (row_tile_idx >= pc.num_m_tiles || tok_idx >= pc.N) return;
+
+    uint tid           = gl_LocalInvocationID.x;
+    uint rows_per_pass = max(SPEC_LOCAL_SIZE_X >> 4u, 1u); // 16 threads per row
+    uint row_in_pass   = tid >> 4u;
+    uint lane_in_row   = tid & 15u;
+
+    uint a_row_stride = (pc.act_xT_u32 != 0u) ? pc.act_xT_u32 : pc.K;
+    uint a_base = (pc.token_offset + tok_idx) * a_row_stride;
+
+    [[dont_unroll]] for (uint row_base = 0u; row_base < 16u; row_base += rows_per_pass) {
+        uint local_row  = row_base + row_in_pass;
+        uint global_row = (row_tile_idx << 4u) + local_row;
+        bool row_valid  = (local_row < 16u) && (global_row < pc.M);
+
+        StickySuperAccI128 acc = sticky_u128_zero();
+        if (row_valid) {
+            uint w_base = pc.buf1_tiles_data_u32 + global_row * pc.K;
+            [[dont_unroll]] for (uint col = lane_in_row; col < pc.K; col += 16u) {
+                uint w_bits = w_buf.data[w_base + col];
+                uint a_bits = act_buf.data[a_base + col];
+                StickySuperAccI128 term = fp32_mul_exact_u128(w_bits, a_bits);
+                acc = sticky_u128_merge(acc, term);
+            }
+        }
+
+        smem_mag[tid] = acc.mag;
+        smem_exp[tid] = acc.exp2;
+        smem_flg[tid] = acc.flags;
+        barrier();
+
+        if (row_valid && lane_in_row == 0u) {
+            uint base_slot = row_in_pass * 16u;
+            StickySuperAccI128 sum = acc;
+            [[dont_unroll]] for (uint i = 1u; i < 16u; ++i) {
+                StickySuperAccI128 other;
+                other.mag   = smem_mag[base_slot + i];
+                other.exp2  = smem_exp[base_slot + i];
+                other.flags = smem_flg[base_slot + i];
+                sum = sticky_u128_merge(sum, other);
+            }
+            if ((pc.flags & PC_FLAG_HAS_BIAS) != 0u) {
+                uint bias_bits = bias_buf.data[pc.bias_word_offset + global_row];
+                sum = sticky_u128_merge(sum, sticky_u128_from_fp32_bits(bias_bits));
+            }
+            uint out_bits = sticky_u128_to_fp32_rne(sum);
+            out_buf.data[(pc.token_offset + tok_idx) * pc.out_row_stride_u32 + global_row] = out_bits;
+        }
+        barrier();
+    }
+}

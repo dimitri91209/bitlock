@@ -1,0 +1,191 @@
+// SPDX-License-Identifier: Apache-2.0
+// Standalone Zero-Cost Pure-Integer IEEE-754 Non-Finite (±Inf / NaN) Fixup Epilogue
+//   `epilogue_nvfp4_nonfinite_ieee754.comp` (Format 9 Nvfp4E2M1Delta4Scales, Layout B, 112 B PC)
+//   Used by: engine/src/next_gen_runtime/nvfp4_e2m1_delta4_scales/mod.rs (Pass 1.5 after Tier-A CoopMat)
+//   Calls:   sticky_i64_uvec2.glsl, nvfp4_e2m1_delta4_scales_abi.glsl
+//   Proofs:  proofs/BitLock/NextGenNvfp4E2M1Delta4ScalesSpec.lean,
+//            proofs/BitLock/UniversalBf16DisjointTwoPlaneFormat.lean
+//              (`audit_closures_non_tautological_2of4_and_nonfinite_or_lattice_exact`),
+//            proofs/BitLock/VulkanPortableRuntime.lean
+//              (`vulkan_reusable_cmdbuf_counter_reset_exact`)
+//   Architecture (Core Rules 1, 2, 4, 13, 14, 16):
+//     - Layout B (6 SSBOs):
+//         0 = primary_weight_buf (Buffer 1: Plane 1A/1B + Delta-4 scales + wide-scale table),
+//         1 = secondary_weight_buf (Buffer 2: Plane 2 LSBs),
+//         2 = raw_input_act_buf (`[N, ceil(K/2)]` packed raw BF16 pairs),
+//         3 = sliced_act_buf (Stage A 196-word headers with ACT_FLAG_HAS_COLD & cold_lo/cold_hi),
+//         4 = partials_buf (`uvec4` Split-K partials; patches slice 0 flags before Pass 2 global scale + bias + RNE),
+//         5 = indirect_meta (`[groupCountX, groupCountY, groupCountZ, done_wgs]` self-resetting).
+//     - 100% Pure Integer Core Vulkan 1.3 (0 OpTypeFloat, 0 OpUDiv, 0 Int64, 0 LDS, S in {8,16,32,64}).
+//     - Zero waves launched on finite activations via `vkCmdDispatchIndirect` (`groupCountX == 0`).
+#version 460
+#extension GL_EXT_control_flow_attributes : require
+
+#include "sticky_i64_uvec2.glsl"
+#define NEXTGEN_NVFP4_NEED_STICKY64
+#include "nvfp4_e2m1_delta4_scales_abi.glsl"
+
+NEXTGEN_DECLARE_LOCAL_SIZE_1D();
+
+// Layout B (MatrixComputeLayout, 6 SSBOs)
+layout(std430, binding = 0) readonly buffer PrimaryWeightBuffer      { uint  data[]; } primary_weight_buf;
+layout(std430, binding = 1) readonly buffer SecondaryWeightBuffer    { uint  data[]; } secondary_weight_buf;
+layout(std430, binding = 2) readonly buffer RawInputActBuffer        { uint  data[]; } raw_input_act_buf;
+layout(std430, binding = 3) readonly buffer SlicedActBuffer          { uint  data[]; } sliced_act_buf;
+layout(std430, binding = 4)          buffer SplitKPartialsBuffer     { uvec4 data[]; } partials_buf;
+layout(std430, binding = 5) coherent buffer NonFiniteIndirectMetaBuf { uint  data[]; } indirect_meta;
+
+const uint NVFP4_NONFINITE_INDIRECT_WGS            = 64u;
+const uint NVFP4_PC_FLAG_RESET_NONFINITE_INDIRECT  = 1u << 28u;
+const uint NVFP4_PC_FLAG_NONFINITE_CONSUMERS_SHIFT = 20u;
+
+uint load_raw_input_bf16(uint tok, uint col_idx, uint in_row_stride_u32) {
+    uint packed_word = raw_input_act_buf.data[tok * in_row_stride_u32 + (col_idx >> 1u)];
+    return (packed_word >> ((col_idx & 1u) << 4u)) & 0xFFFFu;
+}
+
+uint lookup_wide_scale_row_buf1(uint tile_idx, uint row_local) {
+    uint key = (tile_idx << 4u) | row_local;
+    uint lo  = 0u;
+    uint hi  = pc.wide_scale_exception_count;
+    [[dont_unroll]] while (lo < hi) {
+        uint mid = lo + ((hi - lo) >> 1u);
+        uint ek  = primary_weight_buf.data[pc.wide_scale_table_u32 + (mid << 1u)];
+        if (ek == key) {
+            return primary_weight_buf.data[pc.wide_scale_table_u32 + (mid << 1u) + 1u];
+        } else if (ek < key) {
+            lo = mid + 1u;
+        } else {
+            hi = mid;
+        }
+    }
+    return 0xFFFFFFFFu;
+}
+
+// Decode exact NVFP4 weight state at `(tile_idx, row_local, col64)`:
+//   0u = exact zero, 1u = strictly positive, 2u = strictly negative, 3u = NaN scale.
+uint decode_nvfp4_weight_sign_state(uint tile_idx, uint row_local, uint col64, bool has_wide) {
+    uint tile_b1     = pc.buf1_tiles_data_u32 + tile_idx * NVFP4_BUF1_TILE_STRIDE_U32;
+    uint tile_b2     = pc.buf2_tiles_data_u32 + tile_idx * NVFP4_BUF2_TILE_STRIDE_U32;
+    uint k_half      = col64 >> 5u;
+    uint grp_in_half = (col64 >> 4u) & 1u;
+    uint grp_idx     = col64 >> 4u;
+    uint elem        = col64 & 15u;
+
+    uint raw4 = 0xFFFFFFFFu;
+    if (has_wide) {
+        uint bmp_word = primary_weight_buf.data[pc.wide_scale_bitmap_u32 + (tile_idx >> 5u)];
+        if (((bmp_word >> (tile_idx & 31u)) & 1u) != 0u) {
+            raw4 = lookup_wide_scale_row_buf1(tile_idx, row_local);
+        }
+    }
+    if (raw4 == 0xFFFFFFFFu) {
+        uint quad  = row_local >> 2u;
+        uint sbase = tile_b1 + 96u + quad * 3u;
+        uint w24   = nvfp4_extract_row_scale24(
+            primary_weight_buf.data[sbase + 0u],
+            primary_weight_buf.data[sbase + 1u],
+            primary_weight_buf.data[sbase + 2u],
+            row_local & 3u
+        );
+        raw4 = nvfp4_unpack_delta4_to_raw4(w24);
+    }
+
+    uint sbyte = (raw4 >> (grp_idx << 3u)) & 0xFFu;
+    if ((sbyte & 0x7Fu) == 0x7Fu) return 3u; // F8_E4M3 NaN scale
+    if ((sbyte & 0x7Fu) == 0u)    return 0u; // Zero scale -> weight is 0
+
+    uint half_off = k_half * 16u + row_local;
+    uint p1a_w    = primary_weight_buf.data[tile_b1 + (half_off << 1u) + grp_in_half];
+    uint p1b_w    = primary_weight_buf.data[tile_b1 + 64u + half_off];
+    uint p2_w     = secondary_weight_buf.data[tile_b2 + half_off];
+    uint p1a      = (p1a_w >> (elem << 1u)) & 3u;
+    uint p1b      = (p1b_w >> ((grp_in_half << 4u) + elem)) & 1u;
+    uint p2       = (p2_w  >> ((grp_in_half << 4u) + elem)) & 1u;
+    uint nib      = (p1a << 2u) | (p1b << 1u) | p2;
+    if ((nib & 7u) == 0u) return 0u; // ±0.0 E2M1 nibble
+
+    uint w_sign = ((nib >> 3u) ^ (sbyte >> 7u)) & 1u;
+    return (w_sign != 0u) ? 2u : 1u;
+}
+
+void main() {
+    uint tid               = gl_LocalInvocationID.x;
+    uint wg_size           = gl_WorkGroupSize.x;
+    uint in_row_stride_u32 = (pc.K + 1u) >> 1u;
+    uint sk_slices         = max(pc.split_k_slices, 1u);
+    bool has_wide          = (pc.nvfp4_header_flags & NVFP4_FLAG_HAS_WIDE_SCALES) != 0u;
+
+    [[dont_unroll]] for (uint row_tile_idx = gl_WorkGroupID.x; row_tile_idx < pc.num_m_tiles; row_tile_idx += gl_NumWorkGroups.x) {
+        uint row_base  = row_tile_idx << 4u;
+        uint row_limit = min(16u, pc.M - row_base);
+
+        [[dont_unroll]] for (uint tok_base = 0u; tok_base < pc.N; tok_base += 16u) {
+            uint batch_toks = min(16u, pc.N - tok_base);
+
+            [[dont_unroll]] for (uint pair_idx = tid; pair_idx < (batch_toks << 4u); pair_idx += wg_size) {
+                uint tok_in_batch = pair_idx >> 4u;
+                uint local_row    = pair_idx & 15u;
+                if (local_row >= row_limit) continue;
+                uint tok        = tok_base + tok_in_batch;
+                uint accum_code = 0u;
+
+                [[dont_unroll]] for (uint blk = 0u; blk < pc.num_blk64; ++blk) {
+                    uint hdr_base  = (tok * pc.num_blk64 + blk) * ACT_BLK_STRIDE_U32;
+                    uint hdr_flags = sliced_act_buf.data[hdr_base + ACT_OFF_HDR_U32 + 1u];
+                    if ((hdr_flags & ACT_FLAG_HAS_COLD) == 0u) continue;
+
+                    uint tile_idx = row_tile_idx * pc.num_blk64 + blk;
+                    [[dont_unroll]] for (uint half_idx = 0u; half_idx < 2u; ++half_idx) {
+                        uint cold_mask = sliced_act_buf.data[hdr_base + ACT_OFF_HDR_U32 + 2u + half_idx];
+                        [[dont_unroll]] while (cold_mask != 0u) {
+                            uint bit_pos    = uint(findLSB(cold_mask));
+                            cold_mask      &= (cold_mask - 1u);
+                            uint col64      = (half_idx << 5u) | bit_pos;
+                            uint global_col = (blk << 6u) + col64;
+                            if (global_col >= pc.K) continue;
+
+                            uint act_bits16 = load_raw_input_bf16(tok, global_col, in_row_stride_u32);
+                            uint act_abs    = act_bits16 & 0x7FFFu;
+                            if (act_abs > 0x7F80u) {
+                                accum_code |= 3u;
+                            } else if (act_abs == 0x7F80u) {
+                                uint w_state = decode_nvfp4_weight_sign_state(tile_idx, local_row, col64, has_wide);
+                                if (w_state == 0u || w_state == 3u) {
+                                    accum_code |= 3u;
+                                } else {
+                                    uint w_sign    = (w_state == 2u) ? 1u : 0u;
+                                    uint act_sign  = (act_bits16 >> 15u) & 1u;
+                                    uint prod_sign = w_sign ^ act_sign;
+                                    accum_code    |= (prod_sign != 0u) ? 2u : 1u;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if (accum_code != 0u) {
+                    uint target_row = row_base + local_row;
+                    uint slice0_idx = target_row * sk_slices * pc.N + tok;
+                    uint nf_flags   = (accum_code == 1u) ? STICKY64_FLAG_POS_INF
+                                    : ((accum_code == 2u) ? (STICKY64_FLAG_NEG_INF | STICKY64_FLAG_SIGN)
+                                                          : STICKY64_FLAG_NAN);
+                    partials_buf.data[slice0_idx] = uvec4(0u, 0u, 0u, nf_flags);
+                }
+            }
+        }
+    }
+
+    if ((pc.flags & NVFP4_PC_FLAG_RESET_NONFINITE_INDIRECT) != 0u) {
+        barrier();
+        if (tid == 0u) {
+            memoryBarrierBuffer();
+            uint consumer_count = (pc.flags >> NVFP4_PC_FLAG_NONFINITE_CONSUMERS_SHIFT) & 0xFu;
+            uint target_wgs     = max(consumer_count, 1u) * NVFP4_NONFINITE_INDIRECT_WGS;
+            if (atomicAdd(indirect_meta.data[3], 1u) + 1u == target_wgs) {
+                indirect_meta.data[0] = 0u;
+                indirect_meta.data[3] = 0u;
+            }
+        }
+    }
+}

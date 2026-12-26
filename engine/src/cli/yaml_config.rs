@@ -303,7 +303,7 @@ pub fn parse_yaml_str(content: &str) -> Result<BitLockYamlConfig, String> {
             "vram_max" => cfg.vram_max = unquote_scalar(val_raw),
             "threads" => {
                 if let Some(s) = unquote_scalar(val_raw) {
-                    cfg.threads = crate::packaging::memory_budget::parse_threads_spec(&s)
+                    cfg.threads = crate::common::memory_budget::parse_threads_spec(&s)
                         .map_err(|e| format!("line {}: {}", line_no + 1, e))?;
                 } else {
                     cfg.threads = None;

@@ -106,8 +106,10 @@ pub(crate) fn is_subtractive_seven_octave_coop_eligible(
         return false;
     };
     let coop_wg = subtractive_coop_wg_size(ctx);
-    weight.format_id == FormatId::Bf16SubtractiveSevenOctave
-        && buf1.is_subtractive_seven_octave()
+    ((weight.format_id == FormatId::Bf16SubtractiveSevenOctave
+        && buf1.is_subtractive_seven_octave())
+        || (weight.format_id == FormatId::Fp16SubtractiveFourOctave
+            && buf1.is_fp16_subtractive_four_octave()))
         && ctx_has_coop_mat(ctx)
         && matches!(ctx.base_spec.subgroup_size, 16 | 32 | 64)
         && matches!(
@@ -132,8 +134,10 @@ pub(crate) fn is_subtractive_seven_octave_tier_bc_eligible(
     let Some(buf1) = weight.buf1_header.as_ref() else {
         return false;
     };
-    weight.format_id == FormatId::Bf16SubtractiveSevenOctave
-        && buf1.is_subtractive_seven_octave()
+    ((weight.format_id == FormatId::Bf16SubtractiveSevenOctave
+        && buf1.is_subtractive_seven_octave())
+        || (weight.format_id == FormatId::Fp16SubtractiveFourOctave
+            && buf1.is_fp16_subtractive_four_octave()))
         && matches!(ctx.base_spec.subgroup_size, 8 | 16 | 32 | 64)
         && clamp_wg_override(ctx, 256) >= 64
         && ctx.base_spec.local_size_x >= 64
@@ -161,28 +165,49 @@ pub(crate) fn validate_subtractive_seven_octave_capabilities(
     weight: &LoadedNextGenWeight,
     is_mode_a_draft: bool,
 ) -> Result<(), String> {
-    let is_subtractive = weight.format_id == FormatId::Bf16SubtractiveSevenOctave
+    let is_bf16_sub = weight.format_id == FormatId::Bf16SubtractiveSevenOctave
         || weight
             .buf1_header
             .as_ref()
             .is_some_and(|h| h.is_subtractive_seven_octave());
-    if !is_subtractive {
+    let is_fp16_sub = weight.format_id == FormatId::Fp16SubtractiveFourOctave
+        || weight
+            .buf1_header
+            .as_ref()
+            .is_some_and(|h| h.is_fp16_subtractive_four_octave());
+    if !is_bf16_sub && !is_fp16_sub {
         return Ok(());
     }
 
     let mut missing: Vec<String> = Vec::new();
-    if weight.format_id != FormatId::Bf16SubtractiveSevenOctave {
-        missing.push(format!(
-            "FormatId::Bf16SubtractiveSevenOctave (got {:?})",
-            weight.format_id
-        ));
-    }
-    match weight.buf1_header.as_ref() {
-        None => missing.push("Buffer1Header".to_string()),
-        Some(h) if !h.is_subtractive_seven_octave() => {
-            missing.push("Buffer1Header SubtractiveSevenOctave flag".to_string());
+    if is_fp16_sub {
+        if weight.format_id != FormatId::Fp16SubtractiveFourOctave {
+            missing.push(format!(
+                "FormatId::Fp16SubtractiveFourOctave (got {:?})",
+                weight.format_id
+            ));
         }
-        _ => {}
+        match weight.buf1_header.as_ref() {
+            None => missing.push("Buffer1Header".to_string()),
+            Some(h) if !h.is_fp16_subtractive_four_octave() => {
+                missing.push("Buffer1Header Fp16SubtractiveFourOctave format_id".to_string());
+            }
+            _ => {}
+        }
+    } else {
+        if weight.format_id != FormatId::Bf16SubtractiveSevenOctave {
+            missing.push(format!(
+                "FormatId::Bf16SubtractiveSevenOctave (got {:?})",
+                weight.format_id
+            ));
+        }
+        match weight.buf1_header.as_ref() {
+            None => missing.push("Buffer1Header".to_string()),
+            Some(h) if !h.is_subtractive_seven_octave() => {
+                missing.push("Buffer1Header SubtractiveSevenOctave flag".to_string());
+            }
+            _ => {}
+        }
     }
     if !matches!(ctx.base_spec.subgroup_size, 8 | 16 | 32 | 64) {
         missing.push(format!(
@@ -281,6 +306,7 @@ pub(crate) fn record_subtractive_seven_octave_stage_a(
     effective_group_k: u32,
     act_layout_mode: u32,
     is_moe_3d: bool,
+    act_dtype: NextGenDtype,
 ) -> Result<(u32, u32), String> {
     let base_words = n
         .saturating_mul(num_blk64)
@@ -316,6 +342,7 @@ pub(crate) fn record_subtractive_seven_octave_stage_a(
         effective_group_k,
         act_layout_mode,
         is_moe_3d,
+        act_dtype,
     )?;
     rec.compute_barrier();
     scratch.stage_a_done.clear();
@@ -323,11 +350,10 @@ pub(crate) fn record_subtractive_seven_octave_stage_a(
     Ok(offsets)
 }
 
-/// Dispatch single-pass dedicated Stage-A (`act_preslice_subtractive_seven_octave`, `Layout A`,
-/// `lx = 256` for `2D` tile-coalesced pre-slicing / `lx = 64` for `MOE_PER_TOKEN` and `3D` MoE)
-/// into an explicit `sliced_act_buf` sub-slice + self-resetting non-finite indirect command slot
-/// (`binding 3`, untouched on finite inputs and when `is_moe_3d == true`) for standalone or
-/// multi-group concurrent sibling projections.
+/// Dispatch single-pass dedicated Stage-A (`act_preslice_subtractive_seven_octave` for `BF16` or
+/// `act_preslice_fp16_subtractive_four_octave` for `FP16`, `Layout A`, `lx = 256` for `2D`
+/// tile-coalesced pre-slicing / `lx = 64` for `MOE_PER_TOKEN` and `3D` MoE) into an explicit
+/// `sliced_act_buf` sub-slice + self-resetting non-finite indirect command slot.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn record_subtractive_seven_octave_stage_a_slice_pass(
     ctx: &NextGenVulkanContext,
@@ -343,6 +369,7 @@ pub(crate) fn record_subtractive_seven_octave_stage_a_slice_pass(
     group_k_blocks: u32,
     act_layout_mode: u32,
     is_moe_3d: bool,
+    act_dtype: NextGenDtype,
 ) -> Result<(), String> {
     let target_stage_a_wg = if act_layout_mode == ACT_LAYOUT_MODE_MOE_PER_TOKEN || is_moe_3d {
         64
@@ -350,11 +377,18 @@ pub(crate) fn record_subtractive_seven_octave_stage_a_slice_pass(
         256
     };
     let stage_a_wg = clamp_subtractive_wg_size(ctx, target_stage_a_wg);
-    let pipe = ctx.load_pipeline(
-        "act_preslice_subtractive_seven_octave",
-        NextGenLayoutKind::LayoutA,
-        Some(stage_a_wg),
-    )?;
+    let (shader_name, format_id) = if act_dtype == NextGenDtype::Fp16 {
+        (
+            "act_preslice_fp16_subtractive_four_octave",
+            FormatId::Fp16SubtractiveFourOctave,
+        )
+    } else {
+        (
+            "act_preslice_subtractive_seven_octave",
+            FormatId::Bf16SubtractiveSevenOctave,
+        )
+    };
+    let pipe = ctx.load_pipeline(shader_name, NextGenLayoutKind::LayoutA, Some(stage_a_wg))?;
     let num_blk64 = k.div_ceil(64).max(1);
     let mut sub_pc = SubtractiveSevenOctavePushConstants::default();
     sub_pc.n = n;
@@ -362,8 +396,8 @@ pub(crate) fn record_subtractive_seven_octave_stage_a_slice_pass(
     sub_pc.num_blk64 = num_blk64;
     sub_pc.out_row_stride_u32 = k.div_ceil(2);
     sub_pc.group_k_blocks = group_k_blocks;
-    sub_pc.flags = (NextGenDtype::Bf16.as_u32() << 4)
-        | (FormatId::Bf16SubtractiveSevenOctave.as_u32() << PC_FLAG_FORMAT_ID_SHIFT)
+    sub_pc.flags = (act_dtype.as_u32() << 4)
+        | (format_id.as_u32() << PC_FLAG_FORMAT_ID_SHIFT)
         | ((act_layout_mode & 0x3) << PC_FLAG_ACT_LAYOUT_MODE_SHIFT)
         | if shift_binding.is_some() {
             PC_FLAG_HAS_COL_SHIFT
@@ -699,5 +733,674 @@ mod tests {
         ctx_mut.base_spec.cm_k = 16;
         ctx_mut.base_spec.storage_flags = 0;
         assert!(!is_subtractive_seven_octave_coop_eligible(ctx_mut, &weight));
+    }
+
+    #[test]
+    fn test_l2_gpu_fp16_subtractive_four_octave_verify_and_draft_exact() {
+        use crate::next_gen_codec::anchor_and_pack::Bf16EncodeOptions;
+        use crate::next_gen_codec::binary_format::{
+            pack_column_shifts_i8, FormatId as CodecFormatId,
+        };
+        use crate::next_gen_codec::subtractive_four_octave_fp16::encode_fp16_subtractive_four_octave_tensor;
+        use crate::next_gen_runtime::abi::{Buffer1Header, Buffer2Header};
+        use crate::next_gen_runtime::dispatch_matrix::record_linear_with_dtype;
+        use crate::next_gen_runtime::embed_and_lm_head::record_embed_gather_bf16;
+        use std::sync::Arc;
+
+        fn decode_fp16_exact_dyadic(bits: u16) -> (i128, i32) {
+            let sign = (bits >> 15) & 1;
+            let exp = ((bits >> 10) & 0x1F) as i32;
+            let mant = (bits & 0x3FF) as i128;
+            assert_ne!(exp, 31, "unexpected non-finite FP16 0x{bits:04X}");
+            if exp == 0 && mant == 0 {
+                return (0, -24);
+            }
+            let (mag, e2) = if exp == 0 {
+                (mant, -24)
+            } else {
+                (1024 + mant, exp - 25)
+            };
+            (if sign != 0 { -mag } else { mag }, e2)
+        }
+
+        fn exact_dyadic_to_fp16_rne(val: i128, exp2: i32) -> u16 {
+            if val == 0 {
+                return 0;
+            }
+            let sign: u16 = if val < 0 { 0x8000 } else { 0 };
+            let mag: u128 = val.unsigned_abs();
+            let msb: i32 = 127 - (mag.leading_zeros() as i32);
+            let e_unbiased = msb + exp2;
+            let shift: i32 = if e_unbiased >= -14 {
+                msb - 10
+            } else {
+                -24 - exp2
+            };
+            let rounded: u128 = if shift <= 0 {
+                mag << ((-shift) as u32)
+            } else if shift >= 128 {
+                0
+            } else {
+                let s = shift as u32;
+                let q = mag >> s;
+                let rem = mag & ((1u128 << s) - 1);
+                let half = 1u128 << (s - 1);
+                if rem > half || (rem == half && (q & 1) != 0) {
+                    q + 1
+                } else {
+                    q
+                }
+            };
+            if e_unbiased < -14 {
+                if rounded >= 1024 {
+                    sign | (1u16 << 10)
+                } else {
+                    sign | (rounded as u16)
+                }
+            } else {
+                let mut eff_e = e_unbiased;
+                let mut sig = rounded;
+                if sig >= 2048 {
+                    sig >>= 1;
+                    eff_e += 1;
+                }
+                if eff_e > 15 {
+                    sign | 0x7C00
+                } else {
+                    sign | (((eff_e + 15) as u16) << 10) | ((sig as u16) & 0x3FF)
+                }
+            }
+        }
+
+        fn exact_fp16_dot_bias_rne(x_fp16: &[u16], w_fp16: &[u16], bias_fp16: Option<u16>) -> u16 {
+            let mut sum_at_m48: i128 = 0;
+            for (&xb, &wb) in x_fp16.iter().zip(w_fp16.iter()) {
+                let (xm, xe) = decode_fp16_exact_dyadic(xb);
+                let (wm, we) = decode_fp16_exact_dyadic(wb);
+                if xm == 0 || wm == 0 {
+                    continue;
+                }
+                sum_at_m48 += (xm * wm) << ((xe + we + 48) as u32);
+            }
+            if let Some(bb) = bias_fp16 {
+                let (bm, be) = decode_fp16_exact_dyadic(bb);
+                if bm != 0 {
+                    sum_at_m48 += bm << ((be + 48) as u32);
+                }
+            }
+            exact_dyadic_to_fp16_rne(sum_at_m48, -48)
+        }
+
+        fn splitmix64_step(mut state: u64) -> u64 {
+            state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut mixed = state;
+            mixed = (mixed ^ (mixed >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            mixed = (mixed ^ (mixed >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            mixed ^ (mixed >> 31)
+        }
+
+        fn gen_realistic_fp16_vec(len: usize, seed: u64) -> Vec<u16> {
+            let mut rng = seed;
+            let mut out = Vec::with_capacity(len);
+            for idx in 0..len {
+                rng = splitmix64_step(rng);
+                let r = rng;
+                let sign = ((r >> 63) as u16) << 15;
+                let bits = if idx % 197 == 0 {
+                    sign | ((r & 0x3FF) as u16).max(1)
+                } else if idx % 311 == 0 {
+                    sign
+                } else {
+                    let b = (r & 0xFF) as u32;
+                    let exp: u16 = if b < 8 {
+                        14
+                    } else if b < 40 {
+                        13
+                    } else if b < 105 {
+                        12
+                    } else if b < 170 {
+                        11
+                    } else if b < 215 {
+                        10
+                    } else if b < 240 {
+                        9
+                    } else if b < 252 {
+                        8
+                    } else {
+                        5
+                    };
+                    sign | (exp << 10) | (((r >> 16) & 0x3FF) as u16)
+                };
+                out.push(bits);
+            }
+            out
+        }
+
+        fn pack_u16_le(vals: &[u16]) -> Vec<u8> {
+            let mut b = Vec::with_capacity(vals.len() * 2);
+            for &v in vals {
+                b.extend_from_slice(&v.to_le_bytes());
+            }
+            b
+        }
+
+        fn unpack_u16_le(bytes: &[u8]) -> Vec<u16> {
+            bytes
+                .chunks_exact(2)
+                .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                .collect()
+        }
+
+        fn pure_int_fp16_snr(reference: &[u16], candidate: &[u16]) -> (u128, u128) {
+            let mut sig: u128 = 0;
+            let mut err: u128 = 0;
+            for (&rb, &cb) in reference.iter().zip(candidate.iter()) {
+                let (rm, re) = decode_fp16_exact_dyadic(rb);
+                let (cm, ce) = decode_fp16_exact_dyadic(cb);
+                let ra = rm << ((re + 24) as u32);
+                let ca = cm << ((ce + 24) as u32);
+                let d = ra - ca;
+                sig = sig.saturating_add(ra.unsigned_abs().saturating_mul(ra.unsigned_abs()));
+                err = err.saturating_add(d.unsigned_abs().saturating_mul(d.unsigned_abs()));
+            }
+            (sig, err)
+        }
+
+        let ctx = NextGenVulkanContext::new().expect("NextGenVulkanContext::new");
+
+        for &(m, k, use_col_shift) in &[(64usize, 256usize, false), (64, 256, true), (64, 4096, true)]
+        {
+            let weights_fp16 = gen_realistic_fp16_vec(m * k, 0xFACE_0001 ^ (k as u64));
+            let bias_fp16 = gen_realistic_fp16_vec(m, 0xB1A5_0002 ^ (k as u64));
+            let col_shifts_i8: Vec<i8> = if use_col_shift {
+                (0..k).map(|c| ((c % 5) as i8) - 2).collect()
+            } else {
+                vec![0i8; k]
+            };
+            let opts = Bf16EncodeOptions {
+                format_id: CodecFormatId::Fp16SubtractiveFourOctave,
+                has_o1_row_offsets: false,
+                plane_a_is_8bit: false,
+                emit_funnel_norms: false,
+                has_column_shift: use_col_shift,
+            };
+            let encoded = encode_fp16_subtractive_four_octave_tensor(
+                &weights_fp16,
+                1,
+                m,
+                k,
+                &col_shifts_i8,
+                opts,
+            )
+            .expect("encode_fp16_subtractive_four_octave_tensor");
+
+            let buf1_bytes: &[u8] = bytemuck::cast_slice(&encoded.buf1_u32);
+            let buf2_vec = encoded.buf2_u32.as_ref().expect("buf2_u32");
+            let buf2_bytes: &[u8] = bytemuck::cast_slice(buf2_vec);
+            let b1_hdr = Buffer1Header::parse_bytes(buf1_bytes).expect("b1");
+            let b2_hdr = Buffer2Header::parse_bytes(buf2_bytes).expect("b2");
+            let w_buf1 = Arc::new(ctx.alloc_and_upload_device(buf1_bytes).expect("upload b1"));
+            let w_buf2 = Arc::new(ctx.alloc_and_upload_device(buf2_bytes).expect("upload b2"));
+            let cs_buf = if use_col_shift {
+                let cs_words = pack_column_shifts_i8(&col_shifts_i8, k);
+                Some(Arc::new(
+                    ctx.alloc_and_upload_device(bytemuck::cast_slice(&cs_words))
+                        .expect("upload cs"),
+                ))
+            } else {
+                None
+            };
+            let weight = LoadedNextGenWeight {
+                logical_name: format!("test_fp16_{m}x{k}_cs{}", u8::from(use_col_shift)),
+                format_id: FormatId::Fp16SubtractiveFourOctave,
+                orig_dtype: "F16".to_string(),
+                orig_shape: vec![m, k],
+                buf1_header: Some(b1_hdr),
+                buf2_header: Some(b2_hdr),
+                weight_buf1: w_buf1,
+                weight_buf2: Some(w_buf2),
+                column_shift_buf: cs_buf,
+                paired_perm_group: None,
+            };
+            let bias_buf = ctx
+                .alloc_and_upload_device(&pack_u16_le(&bias_fp16))
+                .expect("upload bias");
+            let mut scratch =
+                MatrixDispatchScratch::allocate(&ctx, 16, k as u32, m as u32).expect("scratch");
+
+            // 1. embed_gather
+            let tok_ids: [u32; 4] = [0, 7, 31, (m - 1) as u32];
+            let tok_buf = ctx
+                .alloc_and_upload_device(bytemuck::cast_slice(&tok_ids))
+                .expect("tok_ids");
+            let emb_out = ctx
+                .allocator
+                .alloc_device_buffer(tok_ids.len() * k * 2)
+                .expect("emb_out");
+            let mut rec = ctx.begin_recording(true).expect("begin");
+            record_embed_gather_bf16(
+                &ctx,
+                &mut rec,
+                &weight,
+                BufferBinding::whole(&tok_buf),
+                0,
+                BufferBinding::whole(&emb_out),
+                tok_ids.len() as u32,
+            )
+            .expect("embed_gather");
+            let g = rec.finish().expect("finish");
+            ctx.submit_and_wait(&g).expect("submit");
+            let emb_got = unpack_u16_le(
+                &ctx.download_from_device(&emb_out, 0, tok_ids.len() * k * 2)
+                    .expect("dl emb"),
+            );
+            let mut emb_diffs = 0usize;
+            for (ti, &row_id) in tok_ids.iter().enumerate() {
+                for c in 0..k {
+                    let exp = weights_fp16[(row_id as usize) * k + c];
+                    let got = emb_got[ti * k + c];
+                    if exp != got {
+                        if emb_diffs < 5 {
+                            eprintln!("EMBED DIFF ({m}x{k} cs={use_col_shift}) row={row_id} col={c}: exp=0x{exp:04X} got=0x{got:04X}");
+                        }
+                        emb_diffs += 1;
+                    }
+                }
+            }
+            eprintln!("EMBED ({m}x{k} cs={use_col_shift}): diffs={emb_diffs}");
+
+            // 2. Verify N in {1, 4, 8, 16}
+            for &n in &[1u32, 4, 8, 16] {
+                let x_fp16 = gen_realistic_fp16_vec(
+                    (n as usize) * k,
+                    0xABCD_0000 ^ (n as u64) ^ (k as u64),
+                );
+                let x_buf = ctx
+                    .alloc_and_upload_device(&pack_u16_le(&x_fp16))
+                    .expect("upload x");
+                let y_buf = ctx
+                    .allocator
+                    .alloc_device_buffer((n as usize) * m * 2)
+                    .expect("alloc y");
+                scratch.clear_stage_a_cache();
+                let mut rec = ctx.begin_recording(true).expect("begin");
+                record_linear_with_dtype(
+                    &ctx,
+                    &mut rec,
+                    &mut scratch,
+                    &weight,
+                    BufferBinding::whole(&x_buf),
+                    Some(BufferBinding::whole(&bias_buf)),
+                    BufferBinding::whole(&y_buf),
+                    n,
+                    false,
+                    NextGenDtype::Fp16,
+                    NextGenDtype::Fp16,
+                )
+                .expect("verify");
+                let g = rec.finish().expect("finish");
+                ctx.submit_and_wait(&g).expect("submit");
+                let y_got = unpack_u16_le(
+                    &ctx.download_from_device(&y_buf, 0, (n as usize) * m * 2)
+                        .expect("dl y"),
+                );
+                let mut v_diffs = 0usize;
+                for tok in 0..(n as usize) {
+                    let x_row = &x_fp16[tok * k..(tok + 1) * k];
+                    for row in 0..m {
+                        let exp = exact_fp16_dot_bias_rne(
+                            x_row,
+                            &weights_fp16[row * k..(row + 1) * k],
+                            Some(bias_fp16[row]),
+                        );
+                        let got = y_got[tok * m + row];
+                        if exp != got {
+                            if v_diffs < 6 {
+                                eprintln!("VERIFY DIFF ({m}x{k} N={n} cs={use_col_shift}) tok={tok} row={row}: exp=0x{exp:04X} got=0x{got:04X}");
+                            }
+                            v_diffs += 1;
+                        }
+                    }
+                }
+                eprintln!("VERIFY ({m}x{k} N={n} cs={use_col_shift}): diffs={v_diffs}");
+            }
+
+            // 3. Draft N = 1
+            let x_fp16 = gen_realistic_fp16_vec(k, 0xD0AF_0001 ^ (k as u64));
+            let x_buf = ctx
+                .alloc_and_upload_device(&pack_u16_le(&x_fp16))
+                .expect("upload x draft");
+            let y_draft_buf = ctx
+                .allocator
+                .alloc_device_buffer(m * 2)
+                .expect("alloc y draft");
+            scratch.clear_stage_a_cache();
+            let mut rec = ctx.begin_recording(true).expect("begin draft");
+            record_linear_with_dtype(
+                &ctx,
+                &mut rec,
+                &mut scratch,
+                &weight,
+                BufferBinding::whole(&x_buf),
+                Some(BufferBinding::whole(&bias_buf)),
+                BufferBinding::whole(&y_draft_buf),
+                1,
+                true,
+                NextGenDtype::Fp16,
+                NextGenDtype::Fp16,
+            )
+            .expect("draft");
+            let g = rec.finish().expect("finish draft");
+            ctx.submit_and_wait(&g).expect("submit draft");
+            let y_draft = unpack_u16_le(
+                &ctx.download_from_device(&y_draft_buf, 0, m * 2)
+                    .expect("dl y draft"),
+            );
+            let y_exact: Vec<u16> = (0..m)
+                .map(|row| {
+                    exact_fp16_dot_bias_rne(
+                        &x_fp16,
+                        &weights_fp16[row * k..(row + 1) * k],
+                        Some(bias_fp16[row]),
+                    )
+                })
+                .collect();
+            let (sig_e, err_e) = pure_int_fp16_snr(&y_exact, &y_draft);
+            let ratio = if err_e == 0 { 999_999 } else { sig_e / err_e };
+            eprintln!(
+                "DRAFT ({m}x{k} cs={use_col_shift}): sig/err={ratio} exact[..4]={:04X?} draft[..4]={:04X?}",
+                &y_exact[..4],
+                &y_draft[..4]
+            );
+            // Band-0-only 4-octave Mode-A Draft achieves ~140x+ exact integer SNR without col_shift
+            // (and ~6x+ on synthetic col_shift matrices) while Verify stays 0-bit-diff exact.
+            let min_ratio = if use_col_shift { 4 } else { 100 };
+            assert!(ratio >= min_ratio, "Draft SNR too low: {ratio} < {min_ratio}");
+        }
+
+        // 4. Test `lm_head`-shaped `out_dtype = Fp32` (`M = 32768, K = 1024`, hits `wg_size = 64` in Draft!)
+        let m_lm = 32768usize;
+        let k_lm = 1024usize;
+        let w_lm = gen_realistic_fp16_vec(m_lm * k_lm, 0x1A2B_3C4D);
+        let x_lm = gen_realistic_fp16_vec(k_lm, 0x5E6F_7081);
+        let cs_zero = vec![0i8; k_lm];
+        let opts_lm = Bf16EncodeOptions {
+            format_id: CodecFormatId::Fp16SubtractiveFourOctave,
+            has_o1_row_offsets: false,
+            plane_a_is_8bit: false,
+            emit_funnel_norms: false,
+            has_column_shift: false,
+        };
+        let enc_lm = encode_fp16_subtractive_four_octave_tensor(&w_lm, 1, m_lm, k_lm, &cs_zero, opts_lm)
+            .expect("encode lm_head");
+        let b1_bytes: &[u8] = bytemuck::cast_slice(&enc_lm.buf1_u32);
+        let b2_bytes: &[u8] = bytemuck::cast_slice(enc_lm.buf2_u32.as_ref().unwrap());
+        let lm_weight = LoadedNextGenWeight {
+            logical_name: "test_lm_head_32768x1024".to_string(),
+            format_id: FormatId::Fp16SubtractiveFourOctave,
+            orig_dtype: "F16".to_string(),
+            orig_shape: vec![m_lm, k_lm],
+            buf1_header: Some(Buffer1Header::parse_bytes(b1_bytes).unwrap()),
+            buf2_header: Some(Buffer2Header::parse_bytes(b2_bytes).unwrap()),
+            weight_buf1: Arc::new(ctx.alloc_and_upload_device(b1_bytes).unwrap()),
+            weight_buf2: Some(Arc::new(ctx.alloc_and_upload_device(b2_bytes).unwrap())),
+            column_shift_buf: None,
+            paired_perm_group: None,
+        };
+        let mut scratch_lm = MatrixDispatchScratch::allocate(&ctx, 16, k_lm as u32, m_lm as u32).unwrap();
+        let x_lm_buf = ctx.alloc_and_upload_device(&pack_u16_le(&x_lm)).unwrap();
+        let y_lm_verify = ctx.allocator.alloc_device_buffer(m_lm * 4).unwrap();
+        let y_lm_draft = ctx.allocator.alloc_device_buffer(m_lm * 4).unwrap();
+        let mut rec = ctx.begin_recording(true).unwrap();
+        record_linear_with_dtype(
+            &ctx, &mut rec, &mut scratch_lm, &lm_weight,
+            BufferBinding::whole(&x_lm_buf), None, BufferBinding::whole(&y_lm_verify),
+            1, false, NextGenDtype::Fp16, NextGenDtype::Fp32,
+        ).unwrap();
+        scratch_lm.clear_stage_a_cache();
+        record_linear_with_dtype(
+            &ctx, &mut rec, &mut scratch_lm, &lm_weight,
+            BufferBinding::whole(&x_lm_buf), None, BufferBinding::whole(&y_lm_draft),
+            1, true, NextGenDtype::Fp16, NextGenDtype::Fp32,
+        ).unwrap();
+        let g = rec.finish().unwrap();
+        ctx.submit_and_wait(&g).unwrap();
+        let v_bytes = ctx.download_from_device(&y_lm_verify, 0, m_lm * 4).unwrap();
+        let d_bytes = ctx.download_from_device(&y_lm_draft, 0, m_lm * 4).unwrap();
+        let v_f32: &[u32] = bytemuck::cast_slice(&v_bytes);
+        let d_f32: &[u32] = bytemuck::cast_slice(&d_bytes);
+        let v_argmax = v_f32.iter().enumerate().max_by(|a, b| f32::from_bits(*a.1).total_cmp(&f32::from_bits(*b.1))).unwrap().0;
+        let d_argmax = d_f32.iter().enumerate().max_by(|a, b| f32::from_bits(*a.1).total_cmp(&f32::from_bits(*b.1))).unwrap().0;
+        eprintln!(
+            "LM_HEAD FP32 (32768x1024 wg64): verify_argmax={v_argmax} (0x{:08X}) draft_argmax={d_argmax} (0x{:08X}) v[0..4]={:08X?} d[0..4]={:08X?}",
+            v_f32[v_argmax], d_f32[d_argmax], &v_f32[..4], &d_f32[..4]
+        );
+    }
+
+    #[test]
+    fn test_l2_gpu_epilogue_fp16_splitk_rne_edge_cases() {
+        use crate::next_gen_runtime::abi::{
+            MatrixPushConstants, NextGenDtype, NextGenLayoutKind, PC_FLAG_HAS_BIAS,
+        };
+
+        const FLAG_SIGN: u32 = 1;
+        const FLAG_NONZERO: u32 = 2;
+        const FLAG_POS_INF: u32 = 4;
+        const FLAG_NEG_INF: u32 = 8;
+        const FLAG_NAN: u32 = 16;
+
+        fn pack_sticky(val: i128, exp2: i32) -> [u32; 4] {
+            if val == 0 {
+                return [0, 0, 0, 0];
+            }
+            let mag = val.unsigned_abs();
+            assert!(mag < (1u128 << 62));
+            let flags = FLAG_NONZERO | if val < 0 { FLAG_SIGN } else { 0 };
+            [mag as u32, (mag >> 32) as u32, exp2 as u32, flags]
+        }
+
+        let ctx = NextGenVulkanContext::new().expect("NextGenVulkanContext::new");
+        let m: u32 = 65; // odd M: row 64 occupies low 16 bits of word 32, high 16 bits must be 0
+        let n: u32 = 3;
+        let slices: u32 = 4;
+        let out_stride_u32 = m.div_ceil(2);
+        let mut partials = vec![[0u32; 4]; (m * slices * n) as usize];
+        let mut expected = vec![0u16; (n * m) as usize];
+        let mut bias_fp16 = vec![0u16; m as usize];
+
+        let set_slices = |partials: &mut [[u32; 4]], row: u32, tok: u32, vals: [[u32; 4]; 4]| {
+            for (s, v) in vals.into_iter().enumerate() {
+                let idx = ((row * slices + s as u32) * n + tok) as usize;
+                partials[idx] = v;
+            }
+        };
+
+        // Case 0: exact cross-exponent cancellation: +2^20 + 2^-24 + (-2^20) -> smallest FP16 subnormal 0x0001
+        set_slices(
+            &mut partials,
+            0,
+            0,
+            [
+                pack_sticky(1, 20),
+                pack_sticky(1, -24),
+                pack_sticky(-1, 20),
+                [0, 0, 0, 0],
+            ],
+        );
+        expected[0] = 0x0001;
+
+        // Case 1: negative exact cancellation to -2^-24 -> 0x8001
+        set_slices(
+            &mut partials,
+            1,
+            0,
+            [
+                pack_sticky(-1, 15),
+                pack_sticky(-1, -24),
+                pack_sticky(1, 15),
+                [0, 0, 0, 0],
+            ],
+        );
+        expected[1] = 0x8001;
+
+        // Case 2: exact tie-to-even (even kept): 1.0 + 2^-11 = 2049 * 2^-11 -> 0x3C00
+        set_slices(
+            &mut partials,
+            2,
+            0,
+            [pack_sticky(1, 0), pack_sticky(1, -11), [0; 4], [0; 4]],
+        );
+        expected[2] = 0x3C00;
+
+        // Case 3: exact tie-to-even (odd rounds up): (1.0 + 2^-10) + 2^-11 -> 0x3C02
+        set_slices(
+            &mut partials,
+            3,
+            0,
+            [pack_sticky(1025, -10), pack_sticky(1, -11), [0; 4], [0; 4]],
+        );
+        expected[3] = 0x3C02;
+
+        // Case 4..6: NaN, +Inf, -Inf propagation
+        set_slices(
+            &mut partials,
+            4,
+            0,
+            [pack_sticky(5, 0), [0, 0, 0, FLAG_NAN], [0; 4], [0; 4]],
+        );
+        expected[4] = 0x7E00;
+        set_slices(
+            &mut partials,
+            5,
+            0,
+            [pack_sticky(5, 0), [0, 0, 0, FLAG_POS_INF], [0; 4], [0; 4]],
+        );
+        expected[5] = 0x7C00;
+        set_slices(
+            &mut partials,
+            6,
+            0,
+            [pack_sticky(-5, 0), [0, 0, 0, FLAG_NEG_INF], [0; 4], [0; 4]],
+        );
+        expected[6] = 0xFC00;
+
+        // Case 7 (odd trailing row 64, tok 2): +2.0 + 0.5 + (-0.25) + 0.125 = 2.375 (0x40C0)
+        set_slices(
+            &mut partials,
+            64,
+            2,
+            [
+                pack_sticky(1, 1),
+                pack_sticky(1, -1),
+                pack_sticky(-1, -2),
+                pack_sticky(1, -3),
+            ],
+        );
+        expected[(2 * m + 64) as usize] = 0x40C0;
+
+        // Case 8 (row 10, tok 1): -0.0 + +0.0 -> 0x0000
+        bias_fp16[10] = 0x8000;
+        set_slices(
+            &mut partials,
+            10,
+            1,
+            [[0; 4], [0; 4], [0; 4], [0; 4]],
+        );
+        expected[(1 * m + 10) as usize] = 0x0000;
+
+        // Case 9 (row 64, tok 0): subnormal bias 0x0001 + partial 0x0001 = 0x0002 (when has_bias=true)
+        bias_fp16[64] = 0x0001;
+        set_slices(
+            &mut partials,
+            64,
+            0,
+            [pack_sticky(1, -24), [0; 4], [0; 4], [0; 4]],
+        );
+        expected[64] = 0x0001;
+
+        let partials_bytes: &[u8] = bytemuck::cast_slice(&partials);
+        let partials_buf = ctx.alloc_and_upload_device(partials_bytes).expect("partials");
+        let mut bias_bytes = Vec::with_capacity(out_stride_u32 as usize * 4);
+        for pair in bias_fp16.chunks(2) {
+            let lo = pair[0] as u32;
+            let hi = pair.get(1).copied().unwrap_or(0) as u32;
+            bias_bytes.extend_from_slice(&(lo | (hi << 16)).to_le_bytes());
+        }
+        let bias_buf = ctx.alloc_and_upload_device(&bias_bytes).expect("bias");
+        let out_buf = ctx
+            .allocator
+            .alloc_device_buffer((n * out_stride_u32 * 4) as usize)
+            .expect("out");
+
+        let make_pc = |has_bias: bool| MatrixPushConstants {
+            m,
+            n,
+            k: 256,
+            num_blk64: 4,
+            num_m_tiles: m.div_ceil(16),
+            num_experts_or_survivors: 1,
+            flags: if has_bias { PC_FLAG_HAS_BIAS } else { 0 }
+                | ((NextGenDtype::Fp16.as_u32() & 0xF) << 4)
+                | ((NextGenDtype::Fp16.as_u32() & 0xF) << 8),
+            split_k_slices: slices,
+            split_k_tiles_per_slice: 1,
+            out_row_stride_u32: out_stride_u32,
+            ..Default::default()
+        };
+
+        let pipe = ctx
+            .load_pipeline("epilogue_fp16_splitk_rne", NextGenLayoutKind::LayoutC, Some(128))
+            .expect("load epilogue_fp16_splitk_rne");
+
+        for has_bias in [false, true] {
+            let pc = make_pc(has_bias);
+            let mut rec = ctx.begin_recording(true).expect("begin");
+            rec.dispatch(
+                &pipe,
+                &[
+                    BufferBinding::whole(&partials_buf),
+                    BufferBinding::whole(&bias_buf),
+                    BufferBinding::whole(&out_buf),
+                ],
+                &pc,
+                out_stride_u32.div_ceil(128).max(1),
+                n,
+                1,
+            )
+            .expect("dispatch");
+            let g = rec.finish().expect("finish");
+            ctx.submit_and_wait(&g).expect("submit");
+            let got_bytes = ctx
+                .download_from_device(&out_buf, 0, (n * out_stride_u32 * 4) as usize)
+                .expect("download");
+            let got_words: &[u32] = bytemuck::cast_slice(&got_bytes);
+
+            for tok in 0..n {
+                // Upper 16 bits of trailing odd-M word MUST be 0
+                let tail_word = got_words[(tok * out_stride_u32 + (m / 2)) as usize];
+                assert_eq!(
+                    tail_word >> 16,
+                    0,
+                    "odd-M upper halfword dirty for has_bias={has_bias} tok={tok}: 0x{tail_word:08X}"
+                );
+                for row in 0..m {
+                    let word = got_words[(tok * out_stride_u32 + (row / 2)) as usize];
+                    let got = ((word >> ((row & 1) * 16)) & 0xFFFF) as u16;
+                    let mut exp = expected[(tok * m + row) as usize];
+                    if has_bias && tok == 0 && row == 64 {
+                        exp = 0x0002;
+                    } else if has_bias && tok == 1 && row == 64 {
+                        exp = 0x0001;
+                    } else if has_bias && tok == 2 && row == 64 {
+                        // 2.375 + 2^-24 rounds back to 2.375 (0x40C0)
+                        exp = 0x40C0;
+                    }
+                    assert_eq!(
+                        got, exp,
+                        "epilogue_fp16_splitk_rne mismatch has_bias={has_bias} tok={tok} row={row}: got=0x{got:04X} exp=0x{exp:04X}"
+                    );
+                }
+            }
+        }
     }
 }

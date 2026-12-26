@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 BitLock Maintainers & Contributors
-#ifndef LSI4_GPU_VULKAN_SUBGROUP_OPS_GLSL
-#define LSI4_GPU_VULKAN_SUBGROUP_OPS_GLSL
+#ifndef BITLOCK_GPU_VULKAN_SUBGROUP_OPS_GLSL
+#define BITLOCK_GPU_VULKAN_SUBGROUP_OPS_GLSL
 
 // gpu_vulkan/common/subgroup_ops.glsl — Subgroup-Size-Agnostic (8 / 16 / 32 / 64 / 128)
 // Butterfly, Ballot, Inclusive Scan & Two-Level Workgroup Reduction Primitives.
@@ -15,7 +15,7 @@
 // What this module computes:
 //   Implements exact two-level subgroup + shared-memory reductions for every power-of-two Vulkan
 //   subgroup size S in {8, 16, 32, 64, 128} and workgroup size W in {64, 128, 256}, formally
-//   certified in proofs/LosslessSparseInt4/VulkanPortableRuntime.lean::
+//   certified in proofs/BitLock/VulkanPortableRuntime.lean::
 //   vulkan_subgroup_reduce_agnostic_exact. Never hardcodes Wave32 or Wave64 lane counts.
 //
 // Used by:
@@ -26,10 +26,10 @@
 
 #include "common_types.glsl"
 
-// Uses LSI4_VK_SPEC_SG_RED_SLOTS defined in common_types.glsl (evaluates to 32 at W = 256,
+// Uses BITLOCK_VK_SPEC_SG_RED_SLOTS defined in common_types.glsl (evaluates to 32 at W = 256,
 // 16 at W = 128, 8 at W = 64, and 4 at W = 32 across S in {8, 16, 32, 64, 128}; Core Rule 16).
-shared int s_sg_red_i32[LSI4_VK_SPEC_SG_RED_SLOTS];
-shared uint s_sg_red_u32[LSI4_VK_SPEC_SG_RED_SLOTS];
+shared int s_sg_red_i32[BITLOCK_VK_SPEC_SG_RED_SLOTS];
+shared uint s_sg_red_u32[BITLOCK_VK_SPEC_SG_RED_SLOTS];
 
 // Two-level workgroup-wide exact unsigned u32 max across all invocations (S in {8,16,32,64,128}).
 uint vk_wg_reduce_max_u32(uint val, uint lid) {
@@ -72,4 +72,4 @@ uint vk_wg_inclusive_scan_u32(uint val, uint lid) {
     return sg_inc + s_sg_red_u32[sg_id];
 }
 
-#endif // LSI4_GPU_VULKAN_SUBGROUP_OPS_GLSL
+#endif // BITLOCK_GPU_VULKAN_SUBGROUP_OPS_GLSL

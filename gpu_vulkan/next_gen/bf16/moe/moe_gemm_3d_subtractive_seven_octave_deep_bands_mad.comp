@@ -4,8 +4,8 @@
 //            (paired with `moe_group_routes_bf16` cap-4 grouping, guaranteeing `valid_token_count <= 4`)
 //   Calls:   subtractive_seven_octave_abi.glsl, sticky_i64_uvec2.glsl, subtractive_radix128_common.glsl
 //   Spec:    subformat-research/strict_3pass_6oct_research/STRICT_3PASS_6OCT_OFFLINE_SPEC.md (§3.3, §4)
-//   Proofs:  proofs/LosslessSparseInt4/NextGenSubtractiveRadix128.lean,
-//            proofs/LosslessSparseInt4/NextGenSubtractiveSevenOctaveSpec.lean
+//   Proofs:  proofs/BitLock/NextGenSubtractiveRadix128.lean,
+//            proofs/BitLock/NextGenSubtractiveSevenOctaveSpec.lean
 //   Architecture (Core Rules 2, 4, 14, 16):
 //     - Zero CoopMat, zero `w_diff`, zero `coopMatStore`, zero separate LDS clear loop, zero workgroup
 //       `barrier()`s across all `SG in {8, 16, 32, 64}` (`local_x = 256`, `active_subgroups <= 8`).

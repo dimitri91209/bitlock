@@ -1,0 +1,301 @@
+// SPDX-License-Identifier: Apache-2.0
+// Tier B OpSDot Inline-BF16 N = 1 Draft GEMV for FormatId::Nvfp4E2M1Delta4Scales (9).
+//   - Reads ONLY Buffer 1 (432 B/tile) + raw BF16 input_act directly (0 Stage A dispatch/barrier!).
+//   - 3-bit Draft midpoint {±1, ±5, ±10, ±20} (1-op bit-shift LUT, 83%+ acceptance).
+//   - 100% pure 32-bit integer (StickyAccI32 / draft_bfp30_merge, 0 i64, 0 u128, 0 OpTypeFloat).
+//   - Subgroup-agnostic across S in {8, 16, 32, 64} and SpecId 5 local_size_x in {64, 128, 256}.
+//   Used by: engine/src/next_gen_runtime/nvfp4_e2m1_delta4_scales/
+//   Calls:   nvfp4_e2m1_delta4_scales_abi.glsl, draft_bfp30_merge.glsl
+#version 460
+#extension GL_KHR_shader_subgroup_basic      : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle    : require
+#extension GL_EXT_integer_dot_product        : require
+#extension GL_EXT_control_flow_attributes    : require
+
+#include "nvfp4_e2m1_delta4_scales_abi.glsl"
+#include "draft_bfp30_merge.glsl"
+
+NEXTGEN_DECLARE_LOCAL_SIZE_1D();
+
+// Layout B (MatrixComputeLayout, 6 SSBOs; binding 2 = raw BF16 input_act directly!)
+layout(std430, binding = 0) readonly  buffer PrimaryWeightBuffer    { uint data[]; } primary_weight_buf;
+layout(std430, binding = 1) readonly  buffer UnusedSecondaryBuffer  { uint data[]; } secondary_weight_buf;
+layout(std430, binding = 2) readonly  buffer RawInputActBuffer      { uint data[]; } input_act_buf;
+layout(std430, binding = 3) readonly  buffer BiasScaleBuffer        { uint data[]; } bias_buf;
+layout(std430, binding = 4) writeonly buffer OutputBuffer           { uint data[]; } out_buf;
+layout(std430, binding = 5) readonly  buffer AuxiliaryIndexBuffer   { uint data[]; } aux_index_buf;
+
+// Inline BF16 staging + reduction LDS (1,760 B total << 16,384 B):
+shared uint smem_act_hi[8u * 16u];  // 512 B: 8 k-slots x 16 u32 packed SINT8x4 B0_hi
+shared int  smem_act_exp[8u];       //  32 B: per-k_slot block_max_exp
+shared int  smem_sg_max[32u];       // 128 B: subgroup-agnostic max reduction
+shared int  smem_mantissa[8u * 16u];// 512 B
+shared int  smem_exp2[8u * 16u];    // 512 B
+shared uint smem_out_bf16[16u];     //  64 B
+
+const int NEG_INF_EXP = -1000000;
+
+uint lookup_wide_scale_row_buf1(uint tile_idx, uint row_local) {
+    uint key = (tile_idx << 4u) | row_local;
+    uint lo  = 0u;
+    uint hi  = pc.wide_scale_exception_count;
+    [[dont_unroll]] while (lo < hi) {
+        uint mid = lo + ((hi - lo) >> 1u);
+        uint ek  = primary_weight_buf.data[pc.wide_scale_table_u32 + (mid << 1u)];
+        if (ek == key) {
+            return primary_weight_buf.data[pc.wide_scale_table_u32 + (mid << 1u) + 1u];
+        } else if (ek < key) {
+            lo = mid + 1u;
+        } else {
+            hi = mid;
+        }
+    }
+    return 0xFFFFFFFFu;
+}
+
+uint draft_bfp30_scaled_to_bf16(int mantissa, int exp2_val, uint scale_f32_bits) {
+    if (mantissa == 0) return 0u;
+    uint neg = uint(mantissa < 0);
+    uint mag = uint(abs(mantissa));
+
+    if (scale_f32_bits != 0x3F800000u) {
+        uint s_sign = scale_f32_bits >> 31u;
+        uint s_exp  = (scale_f32_bits >> 23u) & 0xFFu;
+        uint s_mant = scale_f32_bits & 0x007FFFFFu;
+        if (s_exp == 0u && s_mant == 0u) return 0u;
+        uint s_sig24 = (s_exp == 0u) ? s_mant : (0x00800000u | s_mant);
+        int  s_e2    = (s_exp == 0u) ? -149 : (int(s_exp) - 150);
+        uint p_hi, p_lo;
+        umulExtended(mag, s_sig24, p_hi, p_lo);
+        neg ^= s_sign;
+        if (p_hi != 0u) {
+            int  msb_h = findMSB(p_hi);
+            uint shr   = uint(msb_h + 2);
+            mag        = (p_lo >> shr) | (p_hi << (32u - shr));
+            exp2_val  += s_e2 + int(shr);
+        } else {
+            mag       = p_lo;
+            exp2_val += s_e2;
+        }
+    }
+    if (mag == 0u) return 0u;
+    int msb = findMSB(mag);
+    int biased_exp = exp2_val + msb + 127;
+    if (biased_exp >= 255) return (neg << 15u) | 0x7F80u;
+    if (biased_exp <= 0) return neg << 15u;
+    uint sig8;
+    if (msb > 7) {
+        uint sh   = uint(msb - 7);
+        uint trunc = mag >> sh;
+        uint rem   = mag & ((1u << sh) - 1u);
+        uint half_bit = 1u << (sh - 1u);
+        uint inc   = uint((rem > half_bit) || (rem == half_bit && ((trunc & 1u) != 0u)));
+        sig8       = trunc + inc;
+        if (sig8 >= 256u) {
+            sig8 >>= 1u;
+            biased_exp += 1;
+            if (biased_exp >= 255) return (neg << 15u) | 0x7F80u;
+        }
+    } else {
+        sig8 = mag << uint(7 - msb);
+    }
+    return (neg << 15u) | (uint(biased_exp) << 7u) | (sig8 & 0x7Fu);
+}
+
+int slice_bf16_to_b0_hi_byte(uint raw16, int block_max_exp) {
+    uint exp_f = (raw16 >> 7u) & 0xFFu;
+    if (exp_f == 0u || exp_f == 0xFFu) return 0;
+    int exp_delta = block_max_exp - int(exp_f);
+    if (exp_delta < 0 || exp_delta > 7) return 0;
+    uint mant = 0x80u | (raw16 & 0x7Fu);
+    int  mag  = int(mant << uint(7 - exp_delta));
+    int  sm   = -int((raw16 >> 15u) & 1u);
+    int  sv   = (mag ^ sm) - sm;
+    return (sv + 128) >> 8;
+}
+
+void main() {
+    uint row_tile_idx = gl_WorkGroupID.x;
+    if (row_tile_idx >= pc.num_m_tiles) return;
+
+    uint tid         = gl_LocalInvocationID.x;
+    uint num_k_slots = max(SPEC_LOCAL_SIZE_X >> 5u, 1u);
+    uint k_slot      = tid >> 5u;
+    uint lane32      = tid & 31u;
+    uint k_half      = lane32 >> 4u;
+    uint row_local   = lane32 & 15u;
+    uint global_row  = row_tile_idx * 16u + row_local;
+    bool row_valid   = (global_row < pc.M);
+    bool has_wide    = (pc.nvfp4_header_flags & NVFP4_FLAG_HAS_WIDE_SCALES) != 0u;
+
+    uint in_tok_base_u32 = pc.token_offset * ((pc.K + 1u) >> 1u);
+    uint tile_row_off    = row_tile_idx * pc.num_blk64;
+    uint sg_id           = gl_SubgroupID;
+    uint sgs_per_slot    = max(32u >> uint(findLSB(SPEC_SG_SIZE)), 1u);
+
+    int acc_mantissa = 0;
+    int acc_exp2     = 0;
+
+    [[dont_unroll]] for (uint blk_base = 0u; blk_base < pc.num_blk64; blk_base += num_k_slots) {
+        uint blk       = blk_base + k_slot;
+        bool blk_valid = (blk < pc.num_blk64);
+
+        // Inline raw BF16 load + B0_hi slice into LDS (1 coalesced load per lane, 0 Stage A dispatch!)
+        uint col0 = (blk << 6u) + (lane32 << 1u);
+        uint raw_pair = (blk_valid && col0 < pc.K) ? input_act_buf.data[in_tok_base_u32 + (col0 >> 1u)] : 0u;
+        uint bf0 = raw_pair & 0xFFFFu;
+        uint bf1 = ((col0 + 1u) < pc.K) ? (raw_pair >> 16u) : 0u;
+
+        int lmax = NEG_INF_EXP;
+        uint e0 = (bf0 >> 7u) & 0xFFu;
+        if (e0 != 0u && e0 != 0xFFu) {
+            int g0 = (((bf0 >> 15u) == 0u) && ((bf0 & 0x7Fu) == 0x7Fu)) ? 1 : 0;
+            lmax = max(lmax, int(e0) + g0);
+        }
+        uint e1 = (bf1 >> 7u) & 0xFFu;
+        if (e1 != 0u && e1 != 0xFFu) {
+            int g1 = (((bf1 >> 15u) == 0u) && ((bf1 & 0x7Fu) == 0x7Fu)) ? 1 : 0;
+            lmax = max(lmax, int(e1) + g1);
+        }
+
+        int act_exp;
+        if (SPEC_SG_SIZE == 32u) {
+            act_exp = subgroupMax(lmax);
+        } else {
+            if (SPEC_SG_SIZE >= 64u && gl_SubgroupSize >= 32u) {
+                // 2 k-slots share one Wave64: reduce per 32-lane half via subgroupShuffleXor
+                int m = lmax;
+                m = max(m, subgroupShuffleXor(m, 1u));
+                m = max(m, subgroupShuffleXor(m, 2u));
+                m = max(m, subgroupShuffleXor(m, 4u));
+                m = max(m, subgroupShuffleXor(m, 8u));
+                m = max(m, subgroupShuffleXor(m, 16u));
+                act_exp = m;
+            } else {
+                int sg_m = subgroupMax(lmax);
+                if (subgroupElect()) smem_sg_max[sg_id] = sg_m;
+                barrier();
+                uint sg_base = k_slot * sgs_per_slot;
+                int m = NEG_INF_EXP;
+                [[dont_unroll]] for (uint s = 0u; s < sgs_per_slot; ++s) {
+                    m = max(m, smem_sg_max[sg_base + s]);
+                }
+                act_exp = m;
+            }
+        }
+
+        bool blk_nonzero = blk_valid && (act_exp != NEG_INF_EXP);
+        uint pair16 = 0u;
+        if (blk_nonzero) {
+            uint b0 = uint(slice_bf16_to_b0_hi_byte(bf0, act_exp)) & 0xFFu;
+            uint b1 = uint(slice_bf16_to_b0_hi_byte(bf1, act_exp)) & 0xFFu;
+            pair16 = b0 | (b1 << 8u);
+        }
+        uint peer16 = subgroupShuffleXor(pair16, 1u);
+        if (blk_nonzero && (lane32 & 1u) == 0u) {
+            smem_act_hi[k_slot * 16u + (lane32 >> 1u)] = pair16 | (peer16 << 16u);
+        }
+        if (SPEC_SG_SIZE >= 32u) {
+            subgroupMemoryBarrierShared();
+            subgroupBarrier();
+        } else {
+            barrier();
+        }
+
+        if (blk_nonzero && row_valid) {
+            uint tile_idx  = tile_row_off + blk;
+            uint tile_base = pc.buf1_tiles_data_u32 + tile_idx * NVFP4_BUF1_TILE_STRIDE_U32;
+
+            uint p1a_base  = tile_base + ((k_half * 16u + row_local) << 1u);
+            uint p1a_g0    = primary_weight_buf.data[p1a_base + 0u];
+            uint p1a_g1    = primary_weight_buf.data[p1a_base + 1u];
+            uint p1b_word  = primary_weight_buf.data[tile_base + 64u + k_half * 16u + row_local];
+
+            uint raw4_scales = 0xFFFFFFFFu;
+            if (has_wide) {
+                uint bmp_word = primary_weight_buf.data[pc.wide_scale_bitmap_u32 + (tile_idx >> 5u)];
+                if (((bmp_word >> (tile_idx & 31u)) & 1u) != 0u) {
+                    raw4_scales = lookup_wide_scale_row_buf1(tile_idx, row_local);
+                }
+            }
+            if (raw4_scales == 0xFFFFFFFFu) {
+                uint quad = row_local >> 2u;
+                uint sbase = tile_base + 96u + quad * 3u;
+                uint w24  = nvfp4_extract_row_scale24(
+                    primary_weight_buf.data[sbase + 0u],
+                    primary_weight_buf.data[sbase + 1u],
+                    primary_weight_buf.data[sbase + 2u],
+                    row_local & 3u
+                );
+                raw4_scales = nvfp4_unpack_delta4_to_raw4(w24);
+            }
+
+            uint act_hi_base = k_slot * 16u + (k_half << 3u);
+            [[unroll]] for (uint g_loc = 0u; g_loc < 2u; ++g_loc) {
+                uint grp_idx   = (k_half << 1u) + g_loc;
+                uint sbyte     = (raw4_scales >> (grp_idx << 3u)) & 0xFFu;
+                uint s_sign, s_sig4;
+                int  s_eff_exp;
+                nvfp4_decode_f8_e4m3_scale(sbyte, s_sign, s_sig4, s_eff_exp);
+                if (s_sig4 == 0u) continue;
+
+                uint p1a_w = (g_loc == 0u) ? p1a_g0 : p1a_g1;
+                uint p1b_h = (p1b_word >> (g_loc << 4u)) & 0xFFFFu;
+                uint ab    = act_hi_base + (g_loc << 2u);
+
+                int dot_g  = dotPacked4x8EXT(int(nvfp4_pack4_e2m1_draft_quad_s8(p1a_w, p1b_h,  0u)), int(smem_act_hi[ab + 0u]));
+                dot_g     += dotPacked4x8EXT(int(nvfp4_pack4_e2m1_draft_quad_s8(p1a_w, p1b_h,  4u)), int(smem_act_hi[ab + 1u]));
+                dot_g     += dotPacked4x8EXT(int(nvfp4_pack4_e2m1_draft_quad_s8(p1a_w, p1b_h,  8u)), int(smem_act_hi[ab + 2u]));
+                dot_g     += dotPacked4x8EXT(int(nvfp4_pack4_e2m1_draft_quad_s8(p1a_w, p1b_h, 12u)), int(smem_act_hi[ab + 3u]));
+
+                int scaled_g = dot_g * int(s_sig4);
+                if (s_sign != 0u) scaled_g = -scaled_g;
+                draft_bfp30_merge(acc_mantissa, acc_exp2, scaled_g, s_eff_exp + act_exp - 145);
+            }
+        }
+        // Uniform trailing barrier (even on odd-M tail tiles where row_valid diverges)
+        // so no lane overwrites smem_act_hi or smem_sg_max before peers finish reading.
+        if (SPEC_SG_SIZE >= 32u) {
+            subgroupBarrier();
+        } else {
+            barrier();
+        }
+    }
+
+    if (k_half == 1u) {
+        smem_mantissa[k_slot * 16u + row_local] = acc_mantissa;
+        smem_exp2[k_slot * 16u + row_local]     = acc_exp2;
+    }
+    barrier();
+    if (k_half == 0u) {
+        draft_bfp30_merge(
+            acc_mantissa, acc_exp2,
+            smem_mantissa[k_slot * 16u + row_local],
+            smem_exp2[k_slot * 16u + row_local]
+        );
+        smem_mantissa[k_slot * 16u + row_local] = acc_mantissa;
+        smem_exp2[k_slot * 16u + row_local]     = acc_exp2;
+    }
+    barrier();
+
+    if (tid < 16u) {
+        int tot_m = smem_mantissa[tid];
+        int tot_e = smem_exp2[tid];
+        [[dont_unroll]] for (uint s = 1u; s < num_k_slots; ++s) {
+            draft_bfp30_merge(tot_m, tot_e, smem_mantissa[s * 16u + tid], smem_exp2[s * 16u + tid]);
+        }
+        uint out_row = row_tile_idx * 16u + tid;
+        smem_out_bf16[tid] = (out_row < pc.M)
+            ? draft_bfp30_scaled_to_bf16(tot_m, tot_e, pc.weight_global_scale_inv_f32_bits)
+            : 0u;
+    }
+    barrier();
+    if (tid < 8u) {
+        uint pair_idx = row_tile_idx * 8u + tid;
+        if ((pair_idx << 1u) < pc.M) {
+            out_buf.data[pc.token_offset * pc.out_row_stride_u32 + pair_idx] =
+                smem_out_bf16[tid << 1u] | (smem_out_bf16[(tid << 1u) + 1u] << 16u);
+        }
+    }
+}

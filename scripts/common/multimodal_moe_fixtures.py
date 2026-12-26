@@ -28,12 +28,10 @@ Chronological execution order in this module:
      zero missing or unexpected keys.
 
 Used by:
-  - `scripts/verify_multimodal_and_moe_universality.py`
+  - Synthetic multimodal and MoE fixture generators under `scripts/`
 Calls:
   - `scripts/common/cli_runner.py:REPO_ROOT`
-  - `integrations/lsi4_hf/abi.py:E2M1_LUT`
-  - `integrations/lsi4_hf/checkpoint_loader.py:resolve_config_dtype`
-  - `integrations/lsi4_hf/companion_tensors.py:_infer_group_size`
+  - `integrations/bitlock/safetensors_utils.py:resolve_config_dtype`
   - `safetensors.torch:{safe_open, save_file}`, `torch`, and `transformers`
 """
 
@@ -63,9 +61,7 @@ import sys as _sys
 if str(_INTEGRATIONS_DIR) not in _sys.path:
     _sys.path.insert(0, str(_INTEGRATIONS_DIR))
 
-from lsi4_hf.abi import E2M1_LUT
-from lsi4_hf.checkpoint_loader import resolve_config_dtype
-from lsi4_hf.companion_tensors import _infer_group_size
+from bitlock.safetensors_utils import E2M1_LUT, _infer_group_size, resolve_config_dtype
 
 
 # --- Stage 1: Canonical Fixture Constants & Offline Tokenizer Provisioning ---
@@ -795,8 +791,8 @@ class _MultiModalProjector(nn.Module):
 
 class UniversalVlmForCausalLM(PreTrainedModel, GenerationMixin):
     """
-    Vision-Language-Video causal model exercising `Lsi4Conv2d`, `Lsi4Conv3d`, `3D` `GenericNd`
-    `pos_embed`/`cls_token`, SigLIP `1152 <-> 4304` `Lsi4Linear`, `multi_modal_projector`, and
+    Vision-Language-Video causal model exercising `BitLockConv2d`, `BitLockConv3d`, `3D` `GenericNd`
+    `pos_embed`/`cls_token`, SigLIP `1152 <-> 4304` `BitLockLinear`, `multi_modal_projector`, and
     nested `language_model.lm_head` tied to `language_model.model.embed_tokens` (`ExactFunnel`).
     """
 
@@ -948,7 +944,7 @@ class _AudioEncoderDecoderContainer(nn.Module):
 
 class UniversalAudioForCausalLM(PreTrainedModel, GenerationMixin):
     """
-    Audio-Language model exercising `Lsi4Conv1d` (`conv1`, strided `conv2`, `groups=16`
+    Audio-Language model exercising `BitLockConv1d` (`conv1`, strided `conv2`, `groups=16`
     `grouped_conv`), verbatim `Passthrough` depthwise `nn.Conv1d` (`[512, 1, 4]`), `3D`
     `model.encoder.embed_positions.weight` passthrough, and `proj_out` tied to
     `model.decoder.embed_tokens` (`ExactFunnel`).
@@ -1025,7 +1021,7 @@ class UniversalAudioForCausalLM(PreTrainedModel, GenerationMixin):
 class UniversalTopKRouter(nn.Module):
     """
     HuggingFace `5.x`-style custom `*TopKRouter` owning a bare `2D` `nn.Parameter` `weight`
-    (`[num_experts, hidden_dim]`) replaced by `Lsi4TopKRouter` during BitLock loading.
+    (`[num_experts, hidden_dim]`) replaced by `BitLockTopKRouter` during BitLock loading.
     """
 
     def __init__(self, config: _UniversalDiverseMoeConfigBase) -> None:
@@ -1866,7 +1862,7 @@ def build_fixture_checkpoint(
                 1.0 + 0.125 * torch.cos(torch.arange(h_dim, dtype=torch.float32) * 0.05)
             ).to(float_dt)
 
-            # Router gate `[16, 1536]` in native float (quantized into `Lsi4TopKRouter`) + `[1, 1536]` shared gate.
+            # Router gate `[16, 1536]` in native float (quantized into `BitLockTopKRouter`) + `[1, 1536]` shared gate.
             tensors[f"{lp}.mlp.gate.weight"] = _sample_structured_router_gate(
                 num_experts=e_cnt, hidden_size=h_dim, gen=gen, out_dtype=float_dt
             )

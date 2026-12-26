@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 BitLock Maintainers & Contributors
-#ifndef LSI4_GPU_VULKAN_INTEGER_FLOAT_BIJECTIONS_GLSL
-#define LSI4_GPU_VULKAN_INTEGER_FLOAT_BIJECTIONS_GLSL
+#ifndef BITLOCK_GPU_VULKAN_INTEGER_FLOAT_BIJECTIONS_GLSL
+#define BITLOCK_GPU_VULKAN_INTEGER_FLOAT_BIJECTIONS_GLSL
 
 // gpu_vulkan/include/integer_float_bijections.glsl — Pure-Integer IEEE-754 & Micro-Format Bit
 // Bijections, NVFP4 E2M1 LUTs (0x66643210 / 0x62000000), FP8/UE4M3/E8M0/NF4 Decoders,
@@ -284,10 +284,10 @@ uint f32_bits_to_f16_rne_int(uint u) {
 }
 
 uint round_f32_bits_to_dtype_f32_bits_int(uint u_bits, uint target_dtype) {
-    if (target_dtype == LSI4_GPU_DTYPE_BF16) {
+    if (target_dtype == BITLOCK_GPU_DTYPE_BF16) {
         return bf16_to_f32_bits_int(f32_bits_to_bf16_rne_int(u_bits));
     }
-    if (target_dtype == LSI4_GPU_DTYPE_F16) {
+    if (target_dtype == BITLOCK_GPU_DTYPE_F16) {
         return f16_to_f32_bits_int(f32_bits_to_f16_rne_int(u_bits));
     }
     return u_bits;
@@ -360,10 +360,10 @@ int decode_nf4_q16_level_i32(uint idx) {
 }
 
 uint raw32_bits_to_f32_bits_by_dtype_int(uint raw, uint dt) {
-    if (dt == LSI4_GPU_DTYPE_BF16) return bf16_to_f32_bits_int(raw & 0xFFFFu);
-    if (dt == LSI4_GPU_DTYPE_F16) return f16_to_f32_bits_int(raw & 0xFFFFu);
-    if (dt == LSI4_GPU_DTYPE_F32) return raw;
-    return (dt == LSI4_GPU_DTYPE_F8_E5M2)
+    if (dt == BITLOCK_GPU_DTYPE_BF16) return bf16_to_f32_bits_int(raw & 0xFFFFu);
+    if (dt == BITLOCK_GPU_DTYPE_F16) return f16_to_f32_bits_int(raw & 0xFFFFu);
+    if (dt == BITLOCK_GPU_DTYPE_F32) return raw;
+    return (dt == BITLOCK_GPU_DTYPE_F8_E5M2)
         ? decode_f8e5m2_to_f32_bits_int(raw & 0xFFu)
         : decode_f8e4m3_to_f32_bits_int(raw & 0xFFu);
 }
@@ -398,7 +398,7 @@ ActDyadicElem unpack_f32_bits_to_dyadic_int(uint u) {
 
 ActDyadicElem unpack_word_to_dyadic_int(uint raw_word, uint sub_idx, uint act_dtype) {
     ActDyadicElem o = act_dyadic_zero();
-    if (act_dtype == LSI4_GPU_DTYPE_BF16) {
+    if (act_dtype == BITLOCK_GPU_DTYPE_BF16) {
         uint h = (raw_word >> ((sub_idx & 1u) << 4u)) & 0xFFFFu;
         uint s = (h >> 15u) & 1u;
         uint e = (h >> 7u) & 0xFFu;
@@ -417,7 +417,7 @@ ActDyadicElem unpack_word_to_dyadic_int(uint raw_word, uint sub_idx, uint act_dt
         }
         return o;
     }
-    if (act_dtype == LSI4_GPU_DTYPE_F16) {
+    if (act_dtype == BITLOCK_GPU_DTYPE_F16) {
         uint h = (raw_word >> ((sub_idx & 1u) << 4u)) & 0xFFFFu;
         uint s = (h >> 15u) & 1u;
         uint e = (h >> 10u) & 0x1Fu;
@@ -436,10 +436,10 @@ ActDyadicElem unpack_word_to_dyadic_int(uint raw_word, uint sub_idx, uint act_dt
         }
         return o;
     }
-    if (act_dtype == LSI4_GPU_DTYPE_F32) {
+    if (act_dtype == BITLOCK_GPU_DTYPE_F32) {
         return unpack_f32_bits_to_dyadic_int(raw_word);
     }
-    if (act_dtype == LSI4_GPU_DTYPE_F8_E4M3 || act_dtype == LSI4_GPU_DTYPE_UE4M3) {
+    if (act_dtype == BITLOCK_GPU_DTYPE_F8_E4M3 || act_dtype == BITLOCK_GPU_DTYPE_UE4M3) {
         uint b = (raw_word >> ((sub_idx & 3u) << 3u)) & 0xFFu;
         uint mag7 = b & 0x7Fu;
         uint e = mag7 >> 3u;
@@ -447,18 +447,18 @@ ActDyadicElem unpack_word_to_dyadic_int(uint raw_word, uint sub_idx, uint act_dt
         if (mag7 == 0x7Fu) {
             o.nonfin = 1u;
         } else if (e != 0u) {
-            o.sign = (act_dtype == LSI4_GPU_DTYPE_UE4M3) ? 0u : ((b >> 7u) & 1u);
+            o.sign = (act_dtype == BITLOCK_GPU_DTYPE_UE4M3) ? 0u : ((b >> 7u) & 1u);
             o.sig24 = (8u | m) << 20u;
             o.exp_top = int(e) - 7;
         } else if (m != 0u) {
             uint lz = clz32_u32(m) - 28u;
-            o.sign = (act_dtype == LSI4_GPU_DTYPE_UE4M3) ? 0u : ((b >> 7u) & 1u);
+            o.sign = (act_dtype == BITLOCK_GPU_DTYPE_UE4M3) ? 0u : ((b >> 7u) & 1u);
             o.sig24 = (m << lz) << 20u;
             o.exp_top = -6 - int(lz);
         }
         return o;
     }
-    if (act_dtype == LSI4_GPU_DTYPE_F8_E5M2) {
+    if (act_dtype == BITLOCK_GPU_DTYPE_F8_E5M2) {
         uint b = (raw_word >> ((sub_idx & 3u) << 3u)) & 0xFFu;
         uint s = (b >> 7u) & 1u;
         uint e = (b >> 2u) & 0x1Fu;
@@ -477,18 +477,18 @@ ActDyadicElem unpack_word_to_dyadic_int(uint raw_word, uint sub_idx, uint act_dt
         }
         return o;
     }
-    bool is8 = (act_dtype == LSI4_GPU_DTYPE_I8 || act_dtype == LSI4_GPU_DTYPE_U8);
+    bool is8 = (act_dtype == BITLOCK_GPU_DTYPE_I8 || act_dtype == BITLOCK_GPU_DTYPE_U8);
     int vi = 0;
     int e_off = 0;
     if (is8) {
         uint b = (raw_word >> ((sub_idx & 3u) << 3u)) & 0xFFu;
-        vi = (act_dtype == LSI4_GPU_DTYPE_I8) ? sign_extend_i8(b) : int(b);
+        vi = (act_dtype == BITLOCK_GPU_DTYPE_I8) ? sign_extend_i8(b) : int(b);
     } else {
         uint nib = (raw_word >> ((sub_idx & 7u) << 2u)) & 0xFu;
-        if (act_dtype == LSI4_GPU_DTYPE_NVFP4) {
+        if (act_dtype == BITLOCK_GPU_DTYPE_NVFP4) {
             vi = decode_e2m1_twice_i32(nib);
             e_off = -1;
-        } else if (act_dtype == LSI4_GPU_DTYPE_I4_PACKED) {
+        } else if (act_dtype == BITLOCK_GPU_DTYPE_I4_PACKED) {
             vi = sign_extend_i4(nib);
         } else {
             vi = int(nib);
@@ -531,15 +531,15 @@ ActDyadicElem scale_act_dyadic_elem_int(ActDyadicElem el, uint scale_bits) {
         s_sig24 = 0x00800000u | s_frac;
         s_etop = int(s_eraw) - 127;
     }
-    Lsi4U64 prod48 = lsi4_u64_mul_u32_u32(el.sig24, s_sig24);
-    uint hi_bit = lsi4_u64_lo32(lsi4_u64_shr(prod48, 47u)) & 1u;
+    BitLockU64 prod48 = bitlock_u64_mul_u32_u32(el.sig24, s_sig24);
+    uint hi_bit = bitlock_u64_lo32(bitlock_u64_shr(prod48, 47u)) & 1u;
     uint shr = 23u + hi_bit;
-    Lsi4U64 qf = lsi4_u64_shr(prod48, shr);
-    Lsi4U64 rem_mask = lsi4_u64_sub(lsi4_u64_shl(lsi4_u64_one(), shr), lsi4_u64_one());
-    Lsi4U64 rem = lsi4_u64_and(prod48, rem_mask);
-    Lsi4U64 half_v = lsi4_u64_shl(lsi4_u64_one(), shr - 1u);
-    bool qf_odd = (lsi4_u64_lo32(qf) & 1u) != 0u;
-    uint q = lsi4_u64_lo32(qf) + ((lsi4_u64_gt(rem, half_v) || (lsi4_u64_eq(rem, half_v) && qf_odd)) ? 1u : 0u);
+    BitLockU64 qf = bitlock_u64_shr(prod48, shr);
+    BitLockU64 rem_mask = bitlock_u64_sub(bitlock_u64_shl(bitlock_u64_one(), shr), bitlock_u64_one());
+    BitLockU64 rem = bitlock_u64_and(prod48, rem_mask);
+    BitLockU64 half_v = bitlock_u64_shl(bitlock_u64_one(), shr - 1u);
+    bool qf_odd = (bitlock_u64_lo32(qf) & 1u) != 0u;
+    uint q = bitlock_u64_lo32(qf) + ((bitlock_u64_gt(rem, half_v) || (bitlock_u64_eq(rem, half_v) && qf_odd)) ? 1u : 0u);
     int etop = el.exp_top + s_etop + int(hi_bit);
     if (q >= (1u << 24u)) {
         q >>= 1u;
@@ -552,13 +552,13 @@ ActDyadicElem scale_act_dyadic_elem_int(ActDyadicElem el, uint scale_bits) {
 }
 
 int min_subnormal_quantum_exp_for_dtype(uint act_dtype) {
-    if (act_dtype == LSI4_GPU_DTYPE_BF16) return -133;
-    if (act_dtype == LSI4_GPU_DTYPE_F16) return -24;
-    if (act_dtype == LSI4_GPU_DTYPE_F8_E4M3 || act_dtype == LSI4_GPU_DTYPE_UE4M3) return -9;
-    if (act_dtype == LSI4_GPU_DTYPE_F8_E5M2) return -16;
-    if (act_dtype == LSI4_GPU_DTYPE_NVFP4) return -1;
-    if (act_dtype == LSI4_GPU_DTYPE_I8 || act_dtype == LSI4_GPU_DTYPE_U8
-        || act_dtype == LSI4_GPU_DTYPE_I4_PACKED || act_dtype == LSI4_GPU_DTYPE_U4_PACKED) return 0;
+    if (act_dtype == BITLOCK_GPU_DTYPE_BF16) return -133;
+    if (act_dtype == BITLOCK_GPU_DTYPE_F16) return -24;
+    if (act_dtype == BITLOCK_GPU_DTYPE_F8_E4M3 || act_dtype == BITLOCK_GPU_DTYPE_UE4M3) return -9;
+    if (act_dtype == BITLOCK_GPU_DTYPE_F8_E5M2) return -16;
+    if (act_dtype == BITLOCK_GPU_DTYPE_NVFP4) return -1;
+    if (act_dtype == BITLOCK_GPU_DTYPE_I8 || act_dtype == BITLOCK_GPU_DTYPE_U8
+        || act_dtype == BITLOCK_GPU_DTYPE_I4_PACKED || act_dtype == BITLOCK_GPU_DTYPE_U4_PACKED) return 0;
     return -149;
 }
 
@@ -591,4 +591,4 @@ int round_ieee_f32_bits_to_i32_rne_int(uint bits) {
     return int((q ^ smask) - smask);
 }
 
-#endif // LSI4_GPU_VULKAN_INTEGER_FLOAT_BIJECTIONS_GLSL
+#endif // BITLOCK_GPU_VULKAN_INTEGER_FLOAT_BIJECTIONS_GLSL

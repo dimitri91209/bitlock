@@ -1,0 +1,9 @@
+// SPDX-License-Identifier: Apache-2.0
+// Tier C (Core-1.3 SWAR) Subgroup-Agnostic Exact Verify GEMM for Format 14 (FP8 Seven-Octave)
+#version 460
+#extension GL_KHR_shader_subgroup_basic      : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle    : require
+#extension GL_EXT_control_flow_attributes    : require
+
+#include "fp8_seven_octave_verify_tier_bc.glsl"

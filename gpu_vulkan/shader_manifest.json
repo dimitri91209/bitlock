@@ -1,0 +1,1216 @@
+{
+  "schema": "bitlock_shader_manifest_v1",
+  "shader_count": 242,
+  "shaders": {
+    "act_preslice_bf16": {
+      "path": "next_gen/bf16/bin/act_preslice_bf16.spv",
+      "family": "bf16",
+      "bytes": 37972
+    },
+    "act_preslice_bf16_draft": {
+      "path": "next_gen/bf16/bin/act_preslice_bf16_draft.spv",
+      "family": "bf16",
+      "bytes": 9560
+    },
+    "act_preslice_fp16_draft": {
+      "path": "next_gen/fp16/bin/act_preslice_fp16_draft.spv",
+      "family": "fp16",
+      "bytes": 8352
+    },
+    "act_preslice_fp16_subtractive_four_octave": {
+      "path": "next_gen/fp16/bin/act_preslice_fp16_subtractive_four_octave.spv",
+      "family": "fp16",
+      "bytes": 55176
+    },
+    "act_preslice_fp32_seven_octave": {
+      "path": "next_gen/fp32/bin/act_preslice_fp32_seven_octave.spv",
+      "family": "fp32",
+      "bytes": 13452
+    },
+    "act_preslice_fp8_bf16_verify": {
+      "path": "next_gen/fp8/bin/act_preslice_fp8_bf16_verify.spv",
+      "family": "fp8",
+      "bytes": 8568
+    },
+    "act_preslice_gptq_int4_bf16_draft": {
+      "path": "next_gen/gptq_int4/bin/act_preslice_gptq_int4_bf16_draft.spv",
+      "family": "gptq_int4",
+      "bytes": 8200
+    },
+    "act_preslice_gptq_int4_bf16_verify": {
+      "path": "next_gen/gptq_int4/bin/act_preslice_gptq_int4_bf16_verify.spv",
+      "family": "gptq_int4",
+      "bytes": 11908
+    },
+    "act_preslice_subtractive_seven_octave": {
+      "path": "next_gen/bf16/bin/act_preslice_subtractive_seven_octave.spv",
+      "family": "bf16",
+      "bytes": 79760
+    },
+    "argmax_f32_rows": {
+      "path": "next_gen/bf16/bin/argmax_f32_rows.spv",
+      "family": "bf16",
+      "bytes": 22204
+    },
+    "attn_batched_gqa_bf16_core13": {
+      "path": "bin/attn_batched_gqa_bf16_core13.spv",
+      "family": "legacy_bin",
+      "bytes": 111476
+    },
+    "attn_batched_gqa_bf16_full": {
+      "path": "bin/attn_batched_gqa_bf16_full.spv",
+      "family": "legacy_bin",
+      "bytes": 117376
+    },
+    "attn_batched_gqa_or_bi_core13": {
+      "path": "bin/attn_batched_gqa_or_bi_core13.spv",
+      "family": "legacy_bin",
+      "bytes": 116908
+    },
+    "attn_batched_gqa_or_bi_full": {
+      "path": "bin/attn_batched_gqa_or_bi_full.spv",
+      "family": "legacy_bin",
+      "bytes": 181388
+    },
+    "attn_decode_n1_gqa_bf16_core13": {
+      "path": "bin/attn_decode_n1_gqa_bf16_core13.spv",
+      "family": "legacy_bin",
+      "bytes": 110136
+    },
+    "attn_decode_n1_gqa_bf16_full": {
+      "path": "bin/attn_decode_n1_gqa_bf16_full.spv",
+      "family": "legacy_bin",
+      "bytes": 116024
+    },
+    "attn_decode_n1_gqa_core13": {
+      "path": "bin/attn_decode_n1_gqa_core13.spv",
+      "family": "legacy_bin",
+      "bytes": 115020
+    },
+    "attn_decode_n1_gqa_full": {
+      "path": "bin/attn_decode_n1_gqa_full.spv",
+      "family": "legacy_bin",
+      "bytes": 178924
+    },
+    "backbone_add2_rmsnorm_bf16_core13": {
+      "path": "bin/backbone_add2_rmsnorm_bf16_core13.spv",
+      "family": "legacy_bin",
+      "bytes": 67792
+    },
+    "backbone_add2_rmsnorm_bf16_full": {
+      "path": "bin/backbone_add2_rmsnorm_bf16_full.spv",
+      "family": "legacy_bin",
+      "bytes": 77340
+    },
+    "backbone_add2_rmsnorm_core13": {
+      "path": "bin/backbone_add2_rmsnorm_core13.spv",
+      "family": "legacy_bin",
+      "bytes": 130656
+    },
+    "backbone_add2_rmsnorm_full": {
+      "path": "bin/backbone_add2_rmsnorm_full.spv",
+      "family": "legacy_bin",
+      "bytes": 129056
+    },
+    "backbone_layernorm_core13": {
+      "path": "bin/backbone_layernorm_core13.spv",
+      "family": "legacy_bin",
+      "bytes": 102368
+    },
+    "backbone_layernorm_full": {
+      "path": "bin/backbone_layernorm_full.spv",
+      "family": "legacy_bin",
+      "bytes": 188432
+    },
+    "backbone_rmsnorm_bf16_core13": {
+      "path": "bin/backbone_rmsnorm_bf16_core13.spv",
+      "family": "legacy_bin",
+      "bytes": 59344
+    },
+    "backbone_rmsnorm_bf16_full": {
+      "path": "bin/backbone_rmsnorm_bf16_full.spv",
+      "family": "legacy_bin",
+      "bytes": 68832
+    },
+    "backbone_rmsnorm_core13": {
+      "path": "bin/backbone_rmsnorm_core13.spv",
+      "family": "legacy_bin",
+      "bytes": 83680
+    },
+    "backbone_rmsnorm_full": {
+      "path": "bin/backbone_rmsnorm_full.spv",
+      "family": "legacy_bin",
+      "bytes": 96268
+    },
+    "conv3d_im2col_b16_core13": {
+      "path": "bin/conv3d_im2col_b16_core13.spv",
+      "family": "legacy_bin",
+      "bytes": 7100
+    },
+    "conv3d_im2col_b16_full": {
+      "path": "bin/conv3d_im2col_b16_full.spv",
+      "family": "legacy_bin",
+      "bytes": 7100
+    },
+    "conv3d_im2col_b32_core13": {
+      "path": "bin/conv3d_im2col_b32_core13.spv",
+      "family": "legacy_bin",
+      "bytes": 5880
+    },
+    "conv3d_im2col_b32_full": {
+      "path": "bin/conv3d_im2col_b32_full.spv",
+      "family": "legacy_bin",
+      "bytes": 5880
+    },
+    "conv_nhwc_to_nchw_b16_core13": {
+      "path": "bin/conv_nhwc_to_nchw_b16_core13.spv",
+      "family": "legacy_bin",
+      "bytes": 5212
+    },
+    "conv_nhwc_to_nchw_b16_full": {
+      "path": "bin/conv_nhwc_to_nchw_b16_full.spv",
+      "family": "legacy_bin",
+      "bytes": 5212
+    },
+    "conv_nhwc_to_nchw_b32_core13": {
+      "path": "bin/conv_nhwc_to_nchw_b32_core13.spv",
+      "family": "legacy_bin",
+      "bytes": 3848
+    },
+    "conv_nhwc_to_nchw_b32_full": {
+      "path": "bin/conv_nhwc_to_nchw_b32_full.spv",
+      "family": "legacy_bin",
+      "bytes": 3848
+    },
+    "elem_gelu_core13": {
+      "path": "bin/elem_gelu_core13.spv",
+      "family": "legacy_bin",
+      "bytes": 15264
+    },
+    "elem_gelu_full": {
+      "path": "bin/elem_gelu_full.spv",
+      "family": "legacy_bin",
+      "bytes": 15264
+    },
+    "elem_residual_and_fusion_core13": {
+      "path": "bin/elem_residual_and_fusion_core13.spv",
+      "family": "legacy_bin",
+      "bytes": 183784
+    },
+    "elem_residual_and_fusion_full": {
+      "path": "bin/elem_residual_and_fusion_full.spv",
+      "family": "legacy_bin",
+      "bytes": 161556
+    },
+    "elem_swiglu_mul_core13": {
+      "path": "bin/elem_swiglu_mul_core13.spv",
+      "family": "legacy_bin",
+      "bytes": 50172
+    },
+    "elem_swiglu_mul_full": {
+      "path": "bin/elem_swiglu_mul_full.spv",
+      "family": "legacy_bin",
+      "bytes": 50172
+    },
+    "embed_gather": {
+      "path": "next_gen/bf16/bin/embed_gather.spv",
+      "family": "bf16",
+      "bytes": 23948
+    },
+    "embed_gather_fp16_subtractive_four_octave": {
+      "path": "next_gen/fp16/bin/embed_gather_fp16_subtractive_four_octave.spv",
+      "family": "fp16",
+      "bytes": 26148
+    },
+    "embed_gather_fp32_seven_octave": {
+      "path": "next_gen/fp32/bin/embed_gather_fp32_seven_octave.spv",
+      "family": "fp32",
+      "bytes": 8768
+    },
+    "embed_gather_passthrough": {
+      "path": "next_gen/bf16/bin/embed_gather_passthrough.spv",
+      "family": "bf16",
+      "bytes": 3152
+    },
+    "embed_gather_subtractive_seven_octave": {
+      "path": "next_gen/bf16/bin/embed_gather_subtractive_seven_octave.spv",
+      "family": "bf16",
+      "bytes": 27976
+    },
+    "embed_hc_gather": {
+      "path": "next_gen/bf16/bin/embed_hc_gather.spv",
+      "family": "bf16",
+      "bytes": 4832
+    },
+    "epilogue_bitnest1r_cold_csr_rne": {
+      "path": "next_gen/bf16/bin/epilogue_bitnest1r_cold_csr_rne.spv",
+      "family": "bf16",
+      "bytes": 52200
+    },
+    "epilogue_bitnest1r_cold_only": {
+      "path": "next_gen/bf16/bin/epilogue_bitnest1r_cold_only.spv",
+      "family": "bf16",
+      "bytes": 29972
+    },
+    "epilogue_fp16_splitk_rne": {
+      "path": "next_gen/fp16/bin/epilogue_fp16_splitk_rne.spv",
+      "family": "fp16",
+      "bytes": 20792
+    },
+    "epilogue_fp16_subtractive_nonfinite_ieee754": {
+      "path": "next_gen/fp16/bin/epilogue_fp16_subtractive_nonfinite_ieee754.spv",
+      "family": "fp16",
+      "bytes": 24940
+    },
+    "epilogue_fp32_seven_octave_nonfinite": {
+      "path": "next_gen/fp32/bin/epilogue_fp32_seven_octave_nonfinite.spv",
+      "family": "fp32",
+      "bytes": 23296
+    },
+    "epilogue_fp8_splitk_rne": {
+      "path": "next_gen/fp8/bin/epilogue_fp8_splitk_rne.spv",
+      "family": "fp8",
+      "bytes": 27884
+    },
+    "epilogue_gptq_int4_splitk_rne": {
+      "path": "next_gen/gptq_int4/bin/epilogue_gptq_int4_splitk_rne.spv",
+      "family": "gptq_int4",
+      "bytes": 29300
+    },
+    "epilogue_int8_nonfinite_ieee754": {
+      "path": "next_gen/int8/bin/epilogue_int8_nonfinite_ieee754.spv",
+      "family": "int8",
+      "bytes": 7792
+    },
+    "epilogue_int8_splitk_scale_rne": {
+      "path": "next_gen/int8/bin/epilogue_int8_splitk_scale_rne.spv",
+      "family": "int8",
+      "bytes": 30600
+    },
+    "epilogue_mode_a_swar_cold_csr_rne": {
+      "path": "next_gen/bf16/bin/epilogue_mode_a_swar_cold_csr_rne.spv",
+      "family": "bf16",
+      "bytes": 78040
+    },
+    "epilogue_nvfp4_nonfinite_ieee754": {
+      "path": "next_gen/nvfp4/bin/epilogue_nvfp4_nonfinite_ieee754.spv",
+      "family": "nvfp4",
+      "bytes": 11500
+    },
+    "epilogue_nvfp4_splitk_scale_rne": {
+      "path": "next_gen/nvfp4/bin/epilogue_nvfp4_splitk_scale_rne.spv",
+      "family": "nvfp4",
+      "bytes": 24820
+    },
+    "epilogue_subtractive_nonfinite_ieee754": {
+      "path": "next_gen/bf16/bin/epilogue_subtractive_nonfinite_ieee754.spv",
+      "family": "bf16",
+      "bytes": 25548
+    },
+    "epilogue_subtractive_splitk_rne": {
+      "path": "next_gen/bf16/bin/epilogue_subtractive_splitk_rne.spv",
+      "family": "bf16",
+      "bytes": 33244
+    },
+    "funnel_bitnest1r_pass1_draft_coop": {
+      "path": "next_gen/bf16/bin/funnel_bitnest1r_pass1_draft_coop.spv",
+      "family": "bf16",
+      "bytes": 58372
+    },
+    "funnel_bitnest1r_pass2_filter": {
+      "path": "next_gen/bf16/bin/funnel_bitnest1r_pass2_filter.spv",
+      "family": "bf16",
+      "bytes": 47320
+    },
+    "funnel_bitnest1r_pass3_survivors": {
+      "path": "next_gen/bf16/bin/funnel_bitnest1r_pass3_survivors.spv",
+      "family": "bf16",
+      "bytes": 68128
+    },
+    "funnel_pass1_draft_8p2_coop": {
+      "path": "next_gen/bf16/bin/funnel_pass1_draft_8p2_coop.spv",
+      "family": "bf16",
+      "bytes": 98484
+    },
+    "funnel_pass1_draft_8p2_o1": {
+      "path": "next_gen/bf16/bin/funnel_pass1_draft_8p2_o1.spv",
+      "family": "bf16",
+      "bytes": 62708
+    },
+    "funnel_pass2_filter": {
+      "path": "next_gen/bf16/bin/funnel_pass2_filter.spv",
+      "family": "bf16",
+      "bytes": 47056
+    },
+    "funnel_pass2_topk_lb": {
+      "path": "next_gen/bf16/bin/funnel_pass2_topk_lb.spv",
+      "family": "bf16",
+      "bytes": 21756
+    },
+    "funnel_pass3_survivors": {
+      "path": "next_gen/bf16/bin/funnel_pass3_survivors.spv",
+      "family": "bf16",
+      "bytes": 73064
+    },
+    "gemm_bf16_bfp16_coop": {
+      "path": "next_gen/bf16/bin/gemm_bf16_bfp16_coop.spv",
+      "family": "bf16",
+      "bytes": 204932
+    },
+    "gemm_bf16_karatsuba_coop": {
+      "path": "next_gen/bf16/bin/gemm_bf16_karatsuba_coop.spv",
+      "family": "bf16",
+      "bytes": 103144
+    },
+    "gemm_bf16_mode_a_swar_coop": {
+      "path": "next_gen/bf16/bin/gemm_bf16_mode_a_swar_coop.spv",
+      "family": "bf16",
+      "bytes": 59232
+    },
+    "gemm_bf16_passthrough_coop": {
+      "path": "next_gen/bf16/bin/gemm_bf16_passthrough_coop.spv",
+      "family": "bf16",
+      "bytes": 62956
+    },
+    "gemm_bitnest1r_colpacked_a0a1_verify_coop": {
+      "path": "next_gen/bf16/bin/gemm_bitnest1r_colpacked_a0a1_verify_coop.spv",
+      "family": "bf16",
+      "bytes": 40456
+    },
+    "gemm_bitnest1r_colpacked_a0a1a2_verify_coop": {
+      "path": "next_gen/bf16/bin/gemm_bitnest1r_colpacked_a0a1a2_verify_coop.spv",
+      "family": "bf16",
+      "bytes": 34632
+    },
+    "gemm_bitnest1r_n16_verify_coop": {
+      "path": "next_gen/bf16/bin/gemm_bitnest1r_n16_verify_coop.spv",
+      "family": "bf16",
+      "bytes": 42596
+    },
+    "gemm_fp16_passthrough_coop": {
+      "path": "next_gen/fp16/bin/gemm_fp16_passthrough_coop.spv",
+      "family": "fp16",
+      "bytes": 68412
+    },
+    "gemm_fp16_subtractive_four_octave_deep_bands_coop": {
+      "path": "next_gen/fp16/bin/gemm_fp16_subtractive_four_octave_deep_bands_coop.spv",
+      "family": "fp16",
+      "bytes": 89132
+    },
+    "gemm_fp16_subtractive_four_octave_dual_window_verify_coop": {
+      "path": "next_gen/fp16/bin/gemm_fp16_subtractive_four_octave_dual_window_verify_coop.spv",
+      "family": "fp16",
+      "bytes": 50692
+    },
+    "gemm_fp16_subtractive_four_octave_n16_verify_coop": {
+      "path": "next_gen/fp16/bin/gemm_fp16_subtractive_four_octave_n16_verify_coop.spv",
+      "family": "fp16",
+      "bytes": 54748
+    },
+    "gemm_fp16_subtractive_four_octave_verify_sdot": {
+      "path": "next_gen/fp16/bin/gemm_fp16_subtractive_four_octave_verify_sdot.spv",
+      "family": "fp16",
+      "bytes": 58184
+    },
+    "gemm_fp16_subtractive_four_octave_verify_swar": {
+      "path": "next_gen/fp16/bin/gemm_fp16_subtractive_four_octave_verify_swar.spv",
+      "family": "fp16",
+      "bytes": 61288
+    },
+    "gemm_fp32_seven_octave_verify_coop": {
+      "path": "next_gen/fp32/bin/gemm_fp32_seven_octave_verify_coop.spv",
+      "family": "fp32",
+      "bytes": 120028
+    },
+    "gemm_fp32_seven_octave_verify_swar": {
+      "path": "next_gen/fp32/bin/gemm_fp32_seven_octave_verify_swar.spv",
+      "family": "fp32",
+      "bytes": 92936
+    },
+    "gemm_fp8_passthrough_coop": {
+      "path": "next_gen/fp8/bin/gemm_fp8_passthrough_coop.spv",
+      "family": "fp8",
+      "bytes": 61284
+    },
+    "gemm_fp8_seven_octave_verify_coop": {
+      "path": "next_gen/fp8/bin/gemm_fp8_seven_octave_verify_coop.spv",
+      "family": "fp8",
+      "bytes": 96040
+    },
+    "gemm_fp8_seven_octave_verify_sdot": {
+      "path": "next_gen/fp8/bin/gemm_fp8_seven_octave_verify_sdot.spv",
+      "family": "fp8",
+      "bytes": 86412
+    },
+    "gemm_fp8_seven_octave_verify_swar": {
+      "path": "next_gen/fp8/bin/gemm_fp8_seven_octave_verify_swar.spv",
+      "family": "fp8",
+      "bytes": 91068
+    },
+    "gemm_gptq_int4_verify_coop": {
+      "path": "next_gen/gptq_int4/bin/gemm_gptq_int4_verify_coop.spv",
+      "family": "gptq_int4",
+      "bytes": 73656
+    },
+    "gemm_gptq_int4_verify_sdot": {
+      "path": "next_gen/gptq_int4/bin/gemm_gptq_int4_verify_sdot.spv",
+      "family": "gptq_int4",
+      "bytes": 76808
+    },
+    "gemm_gptq_int4_verify_swar": {
+      "path": "next_gen/gptq_int4/bin/gemm_gptq_int4_verify_swar.spv",
+      "family": "gptq_int4",
+      "bytes": 74712
+    },
+    "gemm_int8_passthrough_coop": {
+      "path": "next_gen/int8/bin/gemm_int8_passthrough_coop.spv",
+      "family": "int8",
+      "bytes": 57408
+    },
+    "gemm_int8_split_draft_dual_window_verify_coop": {
+      "path": "next_gen/int8/bin/gemm_int8_split_draft_dual_window_verify_coop.spv",
+      "family": "int8",
+      "bytes": 32884
+    },
+    "gemm_int8_split_draft_n16_verify_coop": {
+      "path": "next_gen/int8/bin/gemm_int8_split_draft_n16_verify_coop.spv",
+      "family": "int8",
+      "bytes": 40656
+    },
+    "gemm_int8_split_draft_verify_sdot": {
+      "path": "next_gen/int8/bin/gemm_int8_split_draft_verify_sdot.spv",
+      "family": "int8",
+      "bytes": 30324
+    },
+    "gemm_int8_split_draft_verify_swar": {
+      "path": "next_gen/int8/bin/gemm_int8_split_draft_verify_swar.spv",
+      "family": "int8",
+      "bytes": 37876
+    },
+    "gemm_nvfp4_verify_e2m1_delta4_coop": {
+      "path": "next_gen/nvfp4/bin/gemm_nvfp4_verify_e2m1_delta4_coop.spv",
+      "family": "nvfp4",
+      "bytes": 42516
+    },
+    "gemm_nvfp4_verify_e2m1_delta4_sdot": {
+      "path": "next_gen/nvfp4/bin/gemm_nvfp4_verify_e2m1_delta4_sdot.spv",
+      "family": "nvfp4",
+      "bytes": 84408
+    },
+    "gemm_nvfp4_verify_e2m1_delta4_swar": {
+      "path": "next_gen/nvfp4/bin/gemm_nvfp4_verify_e2m1_delta4_swar.spv",
+      "family": "nvfp4",
+      "bytes": 61440
+    },
+    "gemm_subtractive_seven_octave_deep_bands_coop": {
+      "path": "next_gen/bf16/bin/gemm_subtractive_seven_octave_deep_bands_coop.spv",
+      "family": "bf16",
+      "bytes": 116904
+    },
+    "gemm_subtractive_seven_octave_dual_window_verify_coop": {
+      "path": "next_gen/bf16/bin/gemm_subtractive_seven_octave_dual_window_verify_coop.spv",
+      "family": "bf16",
+      "bytes": 121236
+    },
+    "gemm_subtractive_seven_octave_multimode_ragged_dual_window_verify_coop": {
+      "path": "next_gen/bf16/bin/gemm_subtractive_seven_octave_multimode_ragged_dual_window_verify_coop.spv",
+      "family": "bf16",
+      "bytes": 77552
+    },
+    "gemm_subtractive_seven_octave_multimode_ragged_n16_verify_coop": {
+      "path": "next_gen/bf16/bin/gemm_subtractive_seven_octave_multimode_ragged_n16_verify_coop.spv",
+      "family": "bf16",
+      "bytes": 87716
+    },
+    "gemm_subtractive_seven_octave_n16_verify_coop": {
+      "path": "next_gen/bf16/bin/gemm_subtractive_seven_octave_n16_verify_coop.spv",
+      "family": "bf16",
+      "bytes": 165276
+    },
+    "gemm_subtractive_seven_octave_verify_sdot": {
+      "path": "next_gen/bf16/bin/gemm_subtractive_seven_octave_verify_sdot.spv",
+      "family": "bf16",
+      "bytes": 79324
+    },
+    "gemm_subtractive_seven_octave_verify_swar": {
+      "path": "next_gen/bf16/bin/gemm_subtractive_seven_octave_verify_swar.spv",
+      "family": "bf16",
+      "bytes": 83004
+    },
+    "gemv_bf16_draft": {
+      "path": "next_gen/bf16/bin/gemv_bf16_draft.spv",
+      "family": "bf16",
+      "bytes": 89200
+    },
+    "gemv_bf16_draft_bitnest1r": {
+      "path": "next_gen/bf16/bin/gemv_bf16_draft_bitnest1r.spv",
+      "family": "bf16",
+      "bytes": 35560
+    },
+    "gemv_bf16_draft_mode_a_6p4": {
+      "path": "next_gen/bf16/bin/gemv_bf16_draft_mode_a_6p4.spv",
+      "family": "bf16",
+      "bytes": 51164
+    },
+    "gemv_bf16_draft_subtractive_seven_octave": {
+      "path": "next_gen/bf16/bin/gemv_bf16_draft_subtractive_seven_octave.spv",
+      "family": "bf16",
+      "bytes": 63836
+    },
+    "gemv_bf16_draft_subtractive_seven_octave_multimode_ragged": {
+      "path": "next_gen/bf16/bin/gemv_bf16_draft_subtractive_seven_octave_multimode_ragged.spv",
+      "family": "bf16",
+      "bytes": 55572
+    },
+    "gemv_bf16_draft_subtractive_seven_octave_sdot": {
+      "path": "next_gen/bf16/bin/gemv_bf16_draft_subtractive_seven_octave_sdot.spv",
+      "family": "bf16",
+      "bytes": 56000
+    },
+    "gemv_bf16_draft_subtractive_seven_octave_swar": {
+      "path": "next_gen/bf16/bin/gemv_bf16_draft_subtractive_seven_octave_swar.spv",
+      "family": "bf16",
+      "bytes": 58432
+    },
+    "gemv_bf16_format4_swar": {
+      "path": "next_gen/bf16/bin/gemv_bf16_format4_swar.spv",
+      "family": "bf16",
+      "bytes": 111044
+    },
+    "gemv_bf16_full": {
+      "path": "next_gen/bf16/bin/gemv_bf16_full.spv",
+      "family": "bf16",
+      "bytes": 98636
+    },
+    "gemv_bf16_full_mode_a_6p4": {
+      "path": "next_gen/bf16/bin/gemv_bf16_full_mode_a_6p4.spv",
+      "family": "bf16",
+      "bytes": 111256
+    },
+    "gemv_bf16_passthrough": {
+      "path": "next_gen/bf16/bin/gemv_bf16_passthrough.spv",
+      "family": "bf16",
+      "bytes": 102724
+    },
+    "gemv_bitnest1r_twin_n2_draft": {
+      "path": "next_gen/bf16/bin/gemv_bitnest1r_twin_n2_draft.spv",
+      "family": "bf16",
+      "bytes": 39896
+    },
+    "gemv_fp16_draft_subtractive_four_octave": {
+      "path": "next_gen/fp16/bin/gemv_fp16_draft_subtractive_four_octave.spv",
+      "family": "fp16",
+      "bytes": 81480
+    },
+    "gemv_fp16_draft_subtractive_four_octave_sdot": {
+      "path": "next_gen/fp16/bin/gemv_fp16_draft_subtractive_four_octave_sdot.spv",
+      "family": "fp16",
+      "bytes": 53452
+    },
+    "gemv_fp16_draft_subtractive_four_octave_swar": {
+      "path": "next_gen/fp16/bin/gemv_fp16_draft_subtractive_four_octave_swar.spv",
+      "family": "fp16",
+      "bytes": 55884
+    },
+    "gemv_fp16_passthrough": {
+      "path": "next_gen/fp16/bin/gemv_fp16_passthrough.spv",
+      "family": "fp16",
+      "bytes": 111836
+    },
+    "gemv_fp32_draft_seven_octave": {
+      "path": "next_gen/fp32/bin/gemv_fp32_draft_seven_octave.spv",
+      "family": "fp32",
+      "bytes": 65024
+    },
+    "gemv_fp32_draft_seven_octave_sdot": {
+      "path": "next_gen/fp32/bin/gemv_fp32_draft_seven_octave_sdot.spv",
+      "family": "fp32",
+      "bytes": 72456
+    },
+    "gemv_fp32_draft_seven_octave_swar": {
+      "path": "next_gen/fp32/bin/gemv_fp32_draft_seven_octave_swar.spv",
+      "family": "fp32",
+      "bytes": 75196
+    },
+    "gemv_fp32_exact_n1": {
+      "path": "next_gen/fp32/bin/gemv_fp32_exact_n1.spv",
+      "family": "fp32",
+      "bytes": 134968
+    },
+    "gemv_fp32_passthrough": {
+      "path": "next_gen/fp32/bin/gemv_fp32_passthrough.spv",
+      "family": "fp32",
+      "bytes": 45892
+    },
+    "gemv_fp8_draft_seven_octave": {
+      "path": "next_gen/fp8/bin/gemv_fp8_draft_seven_octave.spv",
+      "family": "fp8",
+      "bytes": 55712
+    },
+    "gemv_fp8_draft_seven_octave_sdot": {
+      "path": "next_gen/fp8/bin/gemv_fp8_draft_seven_octave_sdot.spv",
+      "family": "fp8",
+      "bytes": 71260
+    },
+    "gemv_fp8_draft_seven_octave_swar": {
+      "path": "next_gen/fp8/bin/gemv_fp8_draft_seven_octave_swar.spv",
+      "family": "fp8",
+      "bytes": 76156
+    },
+    "gemv_fp8_e5m2_passthrough": {
+      "path": "next_gen/fp8/bin/gemv_fp8_e5m2_passthrough.spv",
+      "family": "fp8",
+      "bytes": 41940
+    },
+    "gemv_fp8_exact_n1": {
+      "path": "next_gen/fp8/bin/gemv_fp8_exact_n1.spv",
+      "family": "fp8",
+      "bytes": 96360
+    },
+    "gemv_fp8_passthrough": {
+      "path": "next_gen/fp8/bin/gemv_fp8_passthrough.spv",
+      "family": "fp8",
+      "bytes": 41768
+    },
+    "gemv_gptq_int4_draft_sdot": {
+      "path": "next_gen/gptq_int4/bin/gemv_gptq_int4_draft_sdot.spv",
+      "family": "gptq_int4",
+      "bytes": 37732
+    },
+    "gemv_gptq_int4_draft_swar": {
+      "path": "next_gen/gptq_int4/bin/gemv_gptq_int4_draft_swar.spv",
+      "family": "gptq_int4",
+      "bytes": 40180
+    },
+    "gemv_gptq_int4_exact_n1": {
+      "path": "next_gen/gptq_int4/bin/gemv_gptq_int4_exact_n1.spv",
+      "family": "gptq_int4",
+      "bytes": 68644
+    },
+    "gemv_gptq_int4_passthrough": {
+      "path": "next_gen/gptq_int4/bin/gemv_gptq_int4_passthrough.spv",
+      "family": "gptq_int4",
+      "bytes": 37536
+    },
+    "gemv_int8_passthrough": {
+      "path": "next_gen/int8/bin/gemv_int8_passthrough.spv",
+      "family": "int8",
+      "bytes": 42256
+    },
+    "gemv_int8_split_draft_n1": {
+      "path": "next_gen/int8/bin/gemv_int8_split_draft_n1.spv",
+      "family": "int8",
+      "bytes": 40696
+    },
+    "gemv_int8_split_draft_n1_sdot": {
+      "path": "next_gen/int8/bin/gemv_int8_split_draft_n1_sdot.spv",
+      "family": "int8",
+      "bytes": 43428
+    },
+    "gemv_int8_split_draft_n1_swar": {
+      "path": "next_gen/int8/bin/gemv_int8_split_draft_n1_swar.spv",
+      "family": "int8",
+      "bytes": 48340
+    },
+    "gemv_int8_split_exact_n1": {
+      "path": "next_gen/int8/bin/gemv_int8_split_exact_n1.spv",
+      "family": "int8",
+      "bytes": 80104
+    },
+    "gemv_nvfp4_direct_e2m1_delta4": {
+      "path": "next_gen/nvfp4/bin/gemv_nvfp4_direct_e2m1_delta4.spv",
+      "family": "nvfp4",
+      "bytes": 91804
+    },
+    "gemv_nvfp4_direct_e2m1_delta4_swar": {
+      "path": "next_gen/nvfp4/bin/gemv_nvfp4_direct_e2m1_delta4_swar.spv",
+      "family": "nvfp4",
+      "bytes": 69140
+    },
+    "gemv_nvfp4_draft_e2m1_delta4": {
+      "path": "next_gen/nvfp4/bin/gemv_nvfp4_draft_e2m1_delta4.spv",
+      "family": "nvfp4",
+      "bytes": 25696
+    },
+    "gemv_nvfp4_draft_e2m1_delta4_sdot": {
+      "path": "next_gen/nvfp4/bin/gemv_nvfp4_draft_e2m1_delta4_sdot.spv",
+      "family": "nvfp4",
+      "bytes": 21852
+    },
+    "gemv_nvfp4_draft_e2m1_delta4_swar": {
+      "path": "next_gen/nvfp4/bin/gemv_nvfp4_draft_e2m1_delta4_swar.spv",
+      "family": "nvfp4",
+      "bytes": 24004
+    },
+    "gemv_nvfp4_passthrough": {
+      "path": "next_gen/nvfp4/bin/gemv_nvfp4_passthrough.spv",
+      "family": "nvfp4",
+      "bytes": 58348
+    },
+    "gemv_u8_passthrough": {
+      "path": "next_gen/int8/bin/gemv_u8_passthrough.spv",
+      "family": "int8",
+      "bytes": 42160
+    },
+    "hc_residual_add": {
+      "path": "next_gen/bf16/bin/hc_residual_add.spv",
+      "family": "bf16",
+      "bytes": 28268
+    },
+    "lm_head_s8_exact_n1": {
+      "path": "next_gen/bf16/bin/lm_head_s8_exact_n1.spv",
+      "family": "bf16",
+      "bytes": 65544
+    },
+    "moe_combine_sticky_i32": {
+      "path": "next_gen/bf16/bin/moe_combine_sticky_i32.spv",
+      "family": "bf16",
+      "bytes": 14976
+    },
+    "moe_combine_sticky_i64": {
+      "path": "next_gen/bf16/bin/moe_combine_sticky_i64.spv",
+      "family": "bf16",
+      "bytes": 22536
+    },
+    "moe_combine_sticky_i64_fp16": {
+      "path": "next_gen/fp16/bin/moe_combine_sticky_i64_fp16.spv",
+      "family": "fp16",
+      "bytes": 22536
+    },
+    "moe_gemm_3d_bf16": {
+      "path": "next_gen/bf16/bin/moe_gemm_3d_bf16.spv",
+      "family": "bf16",
+      "bytes": 107448
+    },
+    "moe_gemm_3d_bf16_coop": {
+      "path": "next_gen/bf16/bin/moe_gemm_3d_bf16_coop.spv",
+      "family": "bf16",
+      "bytes": 196232
+    },
+    "moe_gemm_3d_bf16_passthrough": {
+      "path": "next_gen/bf16/bin/moe_gemm_3d_bf16_passthrough.spv",
+      "family": "bf16",
+      "bytes": 101980
+    },
+    "moe_gemm_3d_fp16_passthrough": {
+      "path": "next_gen/fp16/bin/moe_gemm_3d_fp16_passthrough.spv",
+      "family": "fp16",
+      "bytes": 37576
+    },
+    "moe_gemm_3d_fp16_subtractive_four_octave_deep_bands_mad": {
+      "path": "next_gen/fp16/bin/moe_gemm_3d_fp16_subtractive_four_octave_deep_bands_mad.spv",
+      "family": "fp16",
+      "bytes": 58412
+    },
+    "moe_gemm_3d_fp16_subtractive_four_octave_dual_window_coop": {
+      "path": "next_gen/fp16/bin/moe_gemm_3d_fp16_subtractive_four_octave_dual_window_coop.spv",
+      "family": "fp16",
+      "bytes": 53780
+    },
+    "moe_gemm_3d_fp16_subtractive_four_octave_multimode_ragged_coop": {
+      "path": "next_gen/fp16/bin/moe_gemm_3d_fp16_subtractive_four_octave_multimode_ragged_coop.spv",
+      "family": "fp16",
+      "bytes": 56968
+    },
+    "moe_gemm_3d_fp16_subtractive_four_octave_sdot": {
+      "path": "next_gen/fp16/bin/moe_gemm_3d_fp16_subtractive_four_octave_sdot.spv",
+      "family": "fp16",
+      "bytes": 58760
+    },
+    "moe_gemm_3d_fp16_subtractive_four_octave_swar": {
+      "path": "next_gen/fp16/bin/moe_gemm_3d_fp16_subtractive_four_octave_swar.spv",
+      "family": "fp16",
+      "bytes": 61864
+    },
+    "moe_gemm_3d_fp8_passthrough": {
+      "path": "next_gen/fp8/bin/moe_gemm_3d_fp8_passthrough.spv",
+      "family": "fp8",
+      "bytes": 42108
+    },
+    "moe_gemm_3d_fp8_seven_octave_coop": {
+      "path": "next_gen/fp8/bin/moe_gemm_3d_fp8_seven_octave_coop.spv",
+      "family": "fp8",
+      "bytes": 88192
+    },
+    "moe_gemm_3d_fp8_seven_octave_sdot": {
+      "path": "next_gen/fp8/bin/moe_gemm_3d_fp8_seven_octave_sdot.spv",
+      "family": "fp8",
+      "bytes": 77420
+    },
+    "moe_gemm_3d_fp8_seven_octave_swar": {
+      "path": "next_gen/fp8/bin/moe_gemm_3d_fp8_seven_octave_swar.spv",
+      "family": "fp8",
+      "bytes": 82076
+    },
+    "moe_gemm_3d_gptq_int4_coop": {
+      "path": "next_gen/gptq_int4/bin/moe_gemm_3d_gptq_int4_coop.spv",
+      "family": "gptq_int4",
+      "bytes": 65464
+    },
+    "moe_gemm_3d_gptq_int4_passthrough": {
+      "path": "next_gen/gptq_int4/bin/moe_gemm_3d_gptq_int4_passthrough.spv",
+      "family": "gptq_int4",
+      "bytes": 37916
+    },
+    "moe_gemm_3d_gptq_int4_sdot": {
+      "path": "next_gen/gptq_int4/bin/moe_gemm_3d_gptq_int4_sdot.spv",
+      "family": "gptq_int4",
+      "bytes": 62424
+    },
+    "moe_gemm_3d_gptq_int4_swar": {
+      "path": "next_gen/gptq_int4/bin/moe_gemm_3d_gptq_int4_swar.spv",
+      "family": "gptq_int4",
+      "bytes": 63336
+    },
+    "moe_gemm_3d_int8_passthrough": {
+      "path": "next_gen/int8/bin/moe_gemm_3d_int8_passthrough.spv",
+      "family": "int8",
+      "bytes": 42512
+    },
+    "moe_gemm_3d_int8_split_draft_dual_window_coop": {
+      "path": "next_gen/int8/bin/moe_gemm_3d_int8_split_draft_dual_window_coop.spv",
+      "family": "int8",
+      "bytes": 47364
+    },
+    "moe_gemm_3d_int8_split_draft_sdot": {
+      "path": "next_gen/int8/bin/moe_gemm_3d_int8_split_draft_sdot.spv",
+      "family": "int8",
+      "bytes": 42384
+    },
+    "moe_gemm_3d_int8_split_draft_swar": {
+      "path": "next_gen/int8/bin/moe_gemm_3d_int8_split_draft_swar.spv",
+      "family": "int8",
+      "bytes": 49920
+    },
+    "moe_gemm_3d_nvfp4_e2m1_delta4_coop": {
+      "path": "next_gen/nvfp4/bin/moe_gemm_3d_nvfp4_e2m1_delta4_coop.spv",
+      "family": "nvfp4",
+      "bytes": 57880
+    },
+    "moe_gemm_3d_nvfp4_e2m1_delta4_direct_sdot": {
+      "path": "next_gen/nvfp4/bin/moe_gemm_3d_nvfp4_e2m1_delta4_direct_sdot.spv",
+      "family": "nvfp4",
+      "bytes": 83248
+    },
+    "moe_gemm_3d_nvfp4_e2m1_delta4_direct_swar": {
+      "path": "next_gen/nvfp4/bin/moe_gemm_3d_nvfp4_e2m1_delta4_direct_swar.spv",
+      "family": "nvfp4",
+      "bytes": 86992
+    },
+    "moe_gemm_3d_nvfp4_passthrough": {
+      "path": "next_gen/nvfp4/bin/moe_gemm_3d_nvfp4_passthrough.spv",
+      "family": "nvfp4",
+      "bytes": 50704
+    },
+    "moe_gemm_3d_subtractive_seven_octave_deep_bands_mad": {
+      "path": "next_gen/bf16/bin/moe_gemm_3d_subtractive_seven_octave_deep_bands_mad.spv",
+      "family": "bf16",
+      "bytes": 58220
+    },
+    "moe_gemm_3d_subtractive_seven_octave_dual_window_coop": {
+      "path": "next_gen/bf16/bin/moe_gemm_3d_subtractive_seven_octave_dual_window_coop.spv",
+      "family": "bf16",
+      "bytes": 79420
+    },
+    "moe_gemm_3d_subtractive_seven_octave_multimode_ragged_coop": {
+      "path": "next_gen/bf16/bin/moe_gemm_3d_subtractive_seven_octave_multimode_ragged_coop.spv",
+      "family": "bf16",
+      "bytes": 67244
+    },
+    "moe_gemm_3d_subtractive_seven_octave_sdot": {
+      "path": "next_gen/bf16/bin/moe_gemm_3d_subtractive_seven_octave_sdot.spv",
+      "family": "bf16",
+      "bytes": 79900
+    },
+    "moe_gemm_3d_subtractive_seven_octave_swar": {
+      "path": "next_gen/bf16/bin/moe_gemm_3d_subtractive_seven_octave_swar.spv",
+      "family": "bf16",
+      "bytes": 83580
+    },
+    "moe_gemv_3d_fp8_draft_n1": {
+      "path": "next_gen/fp8/bin/moe_gemv_3d_fp8_draft_n1.spv",
+      "family": "fp8",
+      "bytes": 41740
+    },
+    "moe_gemv_3d_fp8_exact_n1": {
+      "path": "next_gen/fp8/bin/moe_gemv_3d_fp8_exact_n1.spv",
+      "family": "fp8",
+      "bytes": 90600
+    },
+    "moe_gemv_3d_gptq_int4_draft_n1": {
+      "path": "next_gen/gptq_int4/bin/moe_gemv_3d_gptq_int4_draft_n1.spv",
+      "family": "gptq_int4",
+      "bytes": 29276
+    },
+    "moe_gemv_3d_gptq_int4_exact_n1": {
+      "path": "next_gen/gptq_int4/bin/moe_gemv_3d_gptq_int4_exact_n1.spv",
+      "family": "gptq_int4",
+      "bytes": 62360
+    },
+    "moe_gemv_3d_int8_draft_n1": {
+      "path": "next_gen/int8/bin/moe_gemv_3d_int8_draft_n1.spv",
+      "family": "int8",
+      "bytes": 35640
+    },
+    "moe_gemv_3d_int8_exact_n1": {
+      "path": "next_gen/int8/bin/moe_gemv_3d_int8_exact_n1.spv",
+      "family": "int8",
+      "bytes": 72440
+    },
+    "moe_gemv_3d_nvfp4_draft_n1": {
+      "path": "next_gen/nvfp4/bin/moe_gemv_3d_nvfp4_draft_n1.spv",
+      "family": "nvfp4",
+      "bytes": 26740
+    },
+    "moe_gemv_3d_nvfp4_exact_n1": {
+      "path": "next_gen/nvfp4/bin/moe_gemv_3d_nvfp4_exact_n1.spv",
+      "family": "nvfp4",
+      "bytes": 95348
+    },
+    "moe_group_routes_bf16": {
+      "path": "next_gen/bf16/bin/moe_group_routes_bf16.spv",
+      "family": "bf16",
+      "bytes": 8048
+    },
+    "moe_pack_routes_bf16": {
+      "path": "next_gen/bf16/bin/moe_pack_routes_bf16.spv",
+      "family": "bf16",
+      "bytes": 13140
+    },
+    "moe_pack_routes_fp16": {
+      "path": "next_gen/fp16/bin/moe_pack_routes_fp16.spv",
+      "family": "fp16",
+      "bytes": 13140
+    },
+    "moe_topk_router_and_argmax_core13": {
+      "path": "bin/moe_topk_router_and_argmax_core13.spv",
+      "family": "legacy_bin",
+      "bytes": 223048
+    },
+    "moe_topk_router_and_argmax_full": {
+      "path": "bin/moe_topk_router_and_argmax_full.spv",
+      "family": "legacy_bin",
+      "bytes": 199528
+    },
+    "ple_dequant": {
+      "path": "next_gen/bf16/bin/ple_dequant.spv",
+      "family": "bf16",
+      "bytes": 8780
+    },
+    "ple_state_ring_commit": {
+      "path": "next_gen/bf16/bin/ple_state_ring_commit.spv",
+      "family": "bf16",
+      "bytes": 3148
+    },
+    "qsa_attn_g12_nvfp4_core13": {
+      "path": "bin/qsa_attn_g12_nvfp4_core13.spv",
+      "family": "legacy_bin",
+      "bytes": 119280
+    },
+    "qsa_attn_g12_nvfp4_full": {
+      "path": "bin/qsa_attn_g12_nvfp4_full.spv",
+      "family": "legacy_bin",
+      "bytes": 101036
+    },
+    "qsa_block_keys_core13": {
+      "path": "bin/qsa_block_keys_core13.spv",
+      "family": "legacy_bin",
+      "bytes": 128008
+    },
+    "qsa_block_keys_full": {
+      "path": "bin/qsa_block_keys_full.spv",
+      "family": "legacy_bin",
+      "bytes": 98156
+    },
+    "qsa_prep_and_kv_write_nvfp4_core13": {
+      "path": "bin/qsa_prep_and_kv_write_nvfp4_core13.spv",
+      "family": "legacy_bin",
+      "bytes": 141456
+    },
+    "qsa_prep_and_kv_write_nvfp4_full": {
+      "path": "bin/qsa_prep_and_kv_write_nvfp4_full.spv",
+      "family": "legacy_bin",
+      "bytes": 111076
+    },
+    "qsa_score_blocks_bf16": {
+      "path": "next_gen/bf16/bin/qsa_score_blocks_bf16.spv",
+      "family": "bf16",
+      "bytes": 20876
+    },
+    "qsa_swa_sink_decode_mtp_core13": {
+      "path": "bin/qsa_swa_sink_decode_mtp_core13.spv",
+      "family": "legacy_bin",
+      "bytes": 126408
+    },
+    "qsa_swa_sink_decode_mtp_full": {
+      "path": "bin/qsa_swa_sink_decode_mtp_full.spv",
+      "family": "legacy_bin",
+      "bytes": 104364
+    },
+    "qsa_topk_blocks_radix": {
+      "path": "next_gen/bf16/bin/qsa_topk_blocks_radix.spv",
+      "family": "bf16",
+      "bytes": 8216
+    },
+    "qwen4_gdn_fused_decode_core13": {
+      "path": "bin/qwen4_gdn_fused_decode_core13.spv",
+      "family": "legacy_bin",
+      "bytes": 106604
+    },
+    "qwen4_gdn_fused_decode_full": {
+      "path": "bin/qwen4_gdn_fused_decode_full.spv",
+      "family": "legacy_bin",
+      "bytes": 76448
+    },
+    "qwen4_gdn_gated_rmsnorm_core13": {
+      "path": "bin/qwen4_gdn_gated_rmsnorm_core13.spv",
+      "family": "legacy_bin",
+      "bytes": 5408
+    },
+    "qwen4_gdn_gated_rmsnorm_full": {
+      "path": "bin/qwen4_gdn_gated_rmsnorm_full.spv",
+      "family": "legacy_bin",
+      "bytes": 5408
+    },
+    "qwen4_gdn_scan_chunk16_core13": {
+      "path": "bin/qwen4_gdn_scan_chunk16_core13.spv",
+      "family": "legacy_bin",
+      "bytes": 3920
+    },
+    "qwen4_gdn_scan_chunk16_full": {
+      "path": "bin/qwen4_gdn_scan_chunk16_full.spv",
+      "family": "legacy_bin",
+      "bytes": 3920
+    },
+    "qwen4_gdn_wy_prep_core13": {
+      "path": "bin/qwen4_gdn_wy_prep_core13.spv",
+      "family": "legacy_bin",
+      "bytes": 31004
+    },
+    "qwen4_gdn_wy_prep_full": {
+      "path": "bin/qwen4_gdn_wy_prep_full.spv",
+      "family": "legacy_bin",
+      "bytes": 24716
+    },
+    "qwen4_hc_mix_core13": {
+      "path": "bin/qwen4_hc_mix_core13.spv",
+      "family": "legacy_bin",
+      "bytes": 40932
+    },
+    "qwen4_hc_mix_full": {
+      "path": "bin/qwen4_hc_mix_full.spv",
+      "family": "legacy_bin",
+      "bytes": 28352
+    },
+    "qwen4_hc_premix_core13": {
+      "path": "bin/qwen4_hc_premix_core13.spv",
+      "family": "legacy_bin",
+      "bytes": 55984
+    },
+    "qwen4_hc_premix_full": {
+      "path": "bin/qwen4_hc_premix_full.spv",
+      "family": "legacy_bin",
+      "bytes": 38624
+    },
+    "qwen4_ple_gate_conv_add_core13": {
+      "path": "bin/qwen4_ple_gate_conv_add_core13.spv",
+      "family": "legacy_bin",
+      "bytes": 109108
+    },
+    "qwen4_ple_gate_conv_add_full": {
+      "path": "bin/qwen4_ple_gate_conv_add_full.spv",
+      "family": "legacy_bin",
+      "bytes": 76616
+    },
+    "rope_gptneox_interleaved_qkv_cache_core13": {
+      "path": "bin/rope_gptneox_interleaved_qkv_cache_core13.spv",
+      "family": "legacy_bin",
+      "bytes": 161056
+    },
+    "rope_gptneox_interleaved_qkv_cache_full": {
+      "path": "bin/rope_gptneox_interleaved_qkv_cache_full.spv",
+      "family": "legacy_bin",
+      "bytes": 134928
+    },
+    "rope_split_qkv_bf16_core13": {
+      "path": "bin/rope_split_qkv_bf16_core13.spv",
+      "family": "legacy_bin",
+      "bytes": 29864
+    },
+    "rope_split_qkv_bf16_full": {
+      "path": "bin/rope_split_qkv_bf16_full.spv",
+      "family": "legacy_bin",
+      "bytes": 23320
+    },
+    "rope_split_qkv_cache_core13": {
+      "path": "bin/rope_split_qkv_cache_core13.spv",
+      "family": "legacy_bin",
+      "bytes": 152580
+    },
+    "rope_split_qkv_cache_full": {
+      "path": "bin/rope_split_qkv_cache_full.spv",
+      "family": "legacy_bin",
+      "bytes": 147544
+    },
+    "rope_split_qkv_qknorm_bf16_core13": {
+      "path": "bin/rope_split_qkv_qknorm_bf16_core13.spv",
+      "family": "legacy_bin",
+      "bytes": 71288
+    },
+    "rope_split_qkv_qknorm_bf16_full": {
+      "path": "bin/rope_split_qkv_qknorm_bf16_full.spv",
+      "family": "legacy_bin",
+      "bytes": 68772
+    },
+    "sample_logits_f32_core13": {
+      "path": "bin/sample_logits_f32_core13.spv",
+      "family": "legacy_bin",
+      "bytes": 18228
+    },
+    "sample_logits_f32_full": {
+      "path": "bin/sample_logits_f32_full.spv",
+      "family": "legacy_bin",
+      "bytes": 18228
+    },
+    "spec_verify_and_kv_rollback": {
+      "path": "next_gen/bf16/bin/spec_verify_and_kv_rollback.spv",
+      "family": "bf16",
+      "bytes": 7384
+    },
+    "spec_verify_reject_and_kv_rollback_core13": {
+      "path": "bin/spec_verify_reject_and_kv_rollback_core13.spv",
+      "family": "legacy_bin",
+      "bytes": 17868
+    },
+    "spec_verify_reject_and_kv_rollback_full": {
+      "path": "bin/spec_verify_reject_and_kv_rollback_full.spv",
+      "family": "legacy_bin",
+      "bytes": 17868
+    },
+    "splitk_reduce_sticky_i64": {
+      "path": "next_gen/bf16/bin/splitk_reduce_sticky_i64.spv",
+      "family": "bf16",
+      "bytes": 31044
+    },
+    "vision_pos_embed_bilinear_add": {
+      "path": "next_gen/bf16/bin/vision_pos_embed_bilinear_add.spv",
+      "family": "bf16",
+      "bytes": 17528
+    },
+    "vision_rope_2d_split_qkv_core13": {
+      "path": "bin/vision_rope_2d_split_qkv_core13.spv",
+      "family": "legacy_bin",
+      "bytes": 41088
+    },
+    "vision_rope_2d_split_qkv_full": {
+      "path": "bin/vision_rope_2d_split_qkv_full.spv",
+      "family": "legacy_bin",
+      "bytes": 34556
+    },
+    "vision_spatial_merge_2x2": {
+      "path": "next_gen/bf16/bin/vision_spatial_merge_2x2.spv",
+      "family": "bf16",
+      "bytes": 3448
+    }
+  }
+}

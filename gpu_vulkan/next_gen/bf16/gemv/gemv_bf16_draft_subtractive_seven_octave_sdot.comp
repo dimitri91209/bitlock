@@ -3,8 +3,11 @@
 //   Used by: engine/src/next_gen_runtime/subtractive_seven_octave/draft_dispatch.rs (`S in {8, 16, 64}` + `has_int_dot`)
 //   Calls:   subtractive_seven_octave_draft_tier_bc.glsl (single-definition shared Tier B/C Draft body)
 #version 460
-#extension GL_EXT_integer_dot_product     : require
-#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_shader_subgroup_basic      : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle    : require
+#extension GL_EXT_integer_dot_product        : require
+#extension GL_EXT_control_flow_attributes    : require
 
 #define SUBTRACTIVE_DOT4_I8(packed_a, packed_b) dotPacked4x8EXT((packed_a), (packed_b))
 #include "subtractive_seven_octave_draft_tier_bc.glsl"

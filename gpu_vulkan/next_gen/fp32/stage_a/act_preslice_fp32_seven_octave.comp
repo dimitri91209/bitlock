@@ -1,0 +1,153 @@
+// SPDX-License-Identifier: Apache-2.0
+// Stage A Activation Pre-Slicer for FP32 Seven-Octave Split-Draft Verify (FormatId = 12).
+//   - Slices raw FP32 activations [N, K] into 16-token tiles x 64-col blocks:
+//     * `act_limbs_buf` (binding 2): 4 signed int8 limbs (a0, a1, a2, a3) in ColumnMajor [limb][tok][col_u32]
+//       for all activations within 7 octaves (`delta_x in 0..6`) of per-block `act_max_exp`.
+//     * `act_meta_buf` (binding 3): per (tok_tile, blk64) block metadata:
+//       word 0 = `act_max_exp` (i32, 0 if all-zero block),
+//       word 1 = `has_deep_act` (1 if any token in the 16-token tile has a non-zero activation with delta_x >= 7 or non-finite).
+//   - Layout A (4 SSBOs), SpecId 0..5, 0 OpTypeFloat, 0 OpCapability Int64, 0 spills.
+#version 460
+#extension GL_KHR_shader_subgroup_basic      : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_control_flow_attributes    : require
+
+#include "subtractive_seven_octave_abi.glsl"
+#include "fp32_seven_octave_common.glsl"
+
+NEXTGEN_DECLARE_LOCAL_SIZE_1D();
+
+// Layout A (4 SSBOs)
+layout(std430, binding = 0) readonly  buffer RawActivationBuffer { uint data[]; } raw_act_buf;
+layout(std430, binding = 1) readonly  buffer UnusedColShiftBuf   { uint data[]; } col_shift_buf;
+layout(std430, binding = 2) writeonly buffer SlicedLimbsBuffer   { uint data[]; } act_limbs_buf;
+layout(std430, binding = 3) writeonly buffer ActMetaBuffer       { uint data[]; } act_meta_buf;
+
+shared int  smem_max_exp[64u];
+shared uint smem_has_deep[64u];
+
+void main() {
+    uint blk_idx      = gl_WorkGroupID.x;
+    uint tok_tile_idx = gl_WorkGroupID.y;
+    if (blk_idx >= pc.num_blk64) return;
+
+    uint tok_base = tok_tile_idx * 16u;
+    if (tok_base >= pc.N) return;
+    uint valid_tokens = min(16u, pc.N - tok_base);
+
+    uint tid = gl_LocalInvocationID.x;
+    uint act_row_stride = (pc.act_xT_u32 != 0u) ? pc.act_xT_u32 : pc.K;
+    uint col_base = blk_idx * 64u;
+
+    // Pass 1: Find per-(tok_tile, blk64) maximum finite normal/subnormal exponent across all 16 tokens x 64 cols
+    int local_max_exp = -1000;
+    uint local_has_nf = 0u;
+    [[dont_unroll]] for (uint idx = tid; idx < 1024u; idx += SPEC_LOCAL_SIZE_X) {
+        uint tok_loc = idx >> 6u;
+        uint col_loc = idx & 63u;
+        uint col     = col_base + col_loc;
+        if (tok_loc < valid_tokens && col < pc.K) {
+            uint bits = raw_act_buf.data[(pc.token_offset + tok_base + tok_loc) * act_row_stride + col];
+            uint raw_exp = (bits >> 23u) & 0xFFu;
+            uint raw_man = bits & 0x7FFFFFu;
+            if (raw_exp == 0xFFu) {
+                local_has_nf = 1u;
+            } else if (raw_exp != 0u) {
+                local_max_exp = max(local_max_exp, int(raw_exp));
+            } else if (raw_man != 0u) {
+                int eff_exp = findMSB(raw_man) - 22;
+                local_max_exp = max(local_max_exp, eff_exp);
+            }
+        }
+    }
+    if (tid < 64u) {
+        smem_max_exp[tid] = local_max_exp;
+        smem_has_deep[tid] = local_has_nf;
+    }
+    barrier();
+
+    if (tid == 0u) {
+        int gmax = -1000;
+        uint gnf = 0u;
+        uint lim = min(SPEC_LOCAL_SIZE_X, 64u);
+        [[dont_unroll]] for (uint i = 0u; i < lim; ++i) {
+            gmax = max(gmax, smem_max_exp[i]);
+            gnf |= smem_has_deep[i];
+        }
+        smem_max_exp[0] = gmax;
+        smem_has_deep[0] = gnf;
+    }
+    barrier();
+
+    int act_max_exp = smem_max_exp[0];
+    uint out_blk_base = (tok_tile_idx * pc.num_blk64 + blk_idx) * 1024u;
+    uint local_deep = 0u;
+
+    // Pass 2: Slice each 4-column quad for each of the 16 tokens -> 4 signed int8 limbs
+    // 16 tokens x 16 quads = 256 quads total
+    [[dont_unroll]] for (uint q_idx = tid; q_idx < 256u; q_idx += SPEC_LOCAL_SIZE_X) {
+        uint tok_loc = q_idx >> 4u;
+        uint q_col   = q_idx & 15u;
+        uint p0 = 0u, p1 = 0u, p2 = 0u, p3 = 0u;
+
+        if (act_max_exp > -1000 && tok_loc < valid_tokens) {
+            uint row_base = (pc.token_offset + tok_base + tok_loc) * act_row_stride;
+            [[unroll]] for (uint e = 0u; e < 4u; ++e) {
+                uint col = col_base + (q_col << 2u) + e;
+                int x_s32 = 0;
+                if (col < pc.K) {
+                    uint bits = raw_act_buf.data[row_base + col];
+                    uint raw_exp = (bits >> 23u) & 0xFFu;
+                    uint raw_man = bits & 0x7FFFFFu;
+                    if (raw_exp == 0xFFu) {
+                        local_deep = 1u;
+                    } else if (raw_exp != 0u || raw_man != 0u) {
+                        int eff_exp;
+                        uint sig24;
+                        if (raw_exp != 0u) {
+                            eff_exp = int(raw_exp);
+                            sig24 = 0x00800000u | raw_man;
+                        } else {
+                            int msb = findMSB(raw_man);
+                            eff_exp = msb - 22;
+                            sig24 = (raw_man << uint(23 - msb)) & 0x00FFFFFFu;
+                        }
+                        int delta = act_max_exp - eff_exp;
+                        if (delta >= 0 && delta <= 6) {
+                            uint mag = sig24 << uint(6 - delta);
+                            x_s32 = ((bits & 0x80000000u) != 0u) ? -int(mag) : int(mag);
+                        } else {
+                            local_deep = 1u;
+                        }
+                    }
+                }
+                int l0, l1, l2, l3;
+                fp32_split_s30_to_4_sint8_limbs(x_s32, l0, l1, l2, l3);
+                uint sh = e << 3u;
+                p0 |= (uint(l0) & 0xFFu) << sh;
+                p1 |= (uint(l1) & 0xFFu) << sh;
+                p2 |= (uint(l2) & 0xFFu) << sh;
+                p3 |= (uint(l3) & 0xFFu) << sh;
+            }
+        }
+        act_limbs_buf.data[out_blk_base + 0u   + q_idx] = p0;
+        act_limbs_buf.data[out_blk_base + 256u + q_idx] = p1;
+        act_limbs_buf.data[out_blk_base + 512u + q_idx] = p2;
+        act_limbs_buf.data[out_blk_base + 768u + q_idx] = p3;
+    }
+
+    if (tid < 64u) {
+        smem_has_deep[tid] = local_deep;
+    }
+    barrier();
+    if (tid == 0u) {
+        uint any_deep = smem_has_deep[0];
+        uint lim = min(SPEC_LOCAL_SIZE_X, 64u);
+        [[dont_unroll]] for (uint i = 1u; i < lim; ++i) {
+            any_deep |= smem_has_deep[i];
+        }
+        uint meta_off = (tok_tile_idx * pc.num_blk64 + blk_idx) * 2u;
+        act_meta_buf.data[meta_off + 0u] = uint(act_max_exp);
+        act_meta_buf.data[meta_off + 1u] = any_deep;
+    }
+}

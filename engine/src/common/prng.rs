@@ -63,6 +63,62 @@ impl SplitMix64 {
     }
 }
 
+/// Disjoint stream tags for stateless counter-based speculative-decode RNG (`§6.4`, `L6`).
+pub const SPEC_RNG_STREAM_PICK: u8 = 0;
+pub const SPEC_RNG_STREAM_DRAFT: u8 = 1;
+pub const SPEC_RNG_STREAM_ACCEPT: u8 = 2;
+pub const SPEC_RNG_STREAM_RESID: u8 = 3;
+
+/// Stateless Stafford Mix13 (`SplitMix64` finalizer) matching `spec_verify_reject_and_kv_rollback.comp`.
+///
+/// Used by: `spec_rng_uniform_q30` and pure-integer rejection-sampling parity tests.
+/// Calls: Pure wrapping 64-bit integer arithmetic.
+#[inline]
+pub const fn splitmix64_hash(mut word: u64) -> u64 {
+    word = (word ^ (word >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    word = (word ^ (word >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    word ^ (word >> 31)
+}
+
+/// Encode `(abs_pos:20, branch_idx:4, token_id:18, stream_tag:3)` into the exact disjoint 64-bit
+/// counter layout proved injective by `Qwen4SpecAndSamplingSpec.spec_rng_counter_injective`:
+/// - bits `0..19`:  `abs_pos` (`0..1_048_575`, covers `1M` context)
+/// - bits `20..23`: `branch_idx` (`0..15`, covers `M <= 8` tree siblings)
+/// - bits `24..39`: reserved `0`
+/// - bits `40..57`: `token_id` (`0..262_143`, covers `vocab = 248_320`)
+/// - bits `58..60`: reserved `0`
+/// - bits `61..63`: `stream_tag` (`0..7`)
+///
+/// Used by: `spec_rng_uniform_q30` and `spec_verify_reject_and_kv_rollback.comp` parity tests.
+#[inline]
+pub const fn encode_spec_rng_counter(
+    abs_pos: u32,
+    branch_idx: u8,
+    token_id: u32,
+    stream_tag: u8,
+) -> u64 {
+    ((abs_pos & 0x000F_FFFF) as u64)
+        | (((branch_idx & 0x0F) as u64) << 20)
+        | (((token_id & 0x0003_FFFF) as u64) << 40)
+        | (((stream_tag & 0x07) as u64) << 61)
+}
+
+/// Stateless exact uniform integer draw in `[0, 2^30)` (`z_hi >> 2`, zero float division).
+///
+/// Used by: `crate::next_gen_runtime::nvfp4_hybrid_cpu_gpu::spec_tree` and rejection-sampling tests.
+/// Calls: `encode_spec_rng_counter`, `splitmix64_hash`.
+#[inline]
+pub const fn spec_rng_uniform_q30(
+    seed: u64,
+    abs_pos: u32,
+    branch_idx: u8,
+    token_id: u32,
+    stream_tag: u8,
+) -> u32 {
+    let counter = encode_spec_rng_counter(abs_pos, branch_idx, token_id, stream_tag);
+    (splitmix64_hash(seed ^ counter) >> 34) as u32
+}
+
 /// Advance a 64-bit Knuth MMIX linear congruential generator (`state * 6364136223846793005 + 1442695040888963407`).
 ///
 /// Mathematical exactness: Multiplier `a == 1 (mod 4)` and odd increment `c` satisfy the Hull-Dobell theorem
@@ -235,5 +291,25 @@ mod tests {
         assert_eq!(mix_w1_0, mix_w3_0);
         assert_eq!(mix_w1_0, mix_w1_7);
         assert_eq!(mix_w1_0, mix_w3_7);
+    }
+
+    #[test]
+    fn test_spec_rng_counter_disjoint_and_q30_bounds() {
+        let c0 = encode_spec_rng_counter(0, 0, 0, SPEC_RNG_STREAM_PICK);
+        let c1 = encode_spec_rng_counter(1_048_575, 15, 262_143, 7);
+        let c_draft = encode_spec_rng_counter(42, 3, 248_319, SPEC_RNG_STREAM_DRAFT);
+        let c_accept = encode_spec_rng_counter(42, 3, 248_319, SPEC_RNG_STREAM_ACCEPT);
+        let c_resid = encode_spec_rng_counter(42, 3, 248_319, SPEC_RNG_STREAM_RESID);
+        assert_eq!(c0, 0);
+        assert_ne!(c0, c1);
+        assert_ne!(c_draft, c_accept);
+        assert_ne!(c_accept, c_resid);
+        assert_ne!(c_draft, c_resid);
+        let u = spec_rng_uniform_q30(0x1234_5678_9ABC_DEF0, 1_048_575, 7, 248_319, SPEC_RNG_STREAM_ACCEPT);
+        assert!(u < (1u32 << 30));
+        assert_eq!(
+            u,
+            spec_rng_uniform_q30(0x1234_5678_9ABC_DEF0, 1_048_575, 7, 248_319, SPEC_RNG_STREAM_ACCEPT)
+        );
     }
 }

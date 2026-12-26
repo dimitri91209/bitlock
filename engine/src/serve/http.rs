@@ -5,18 +5,19 @@
 //! Avoids async/HTTP crate dependencies so normal `bitlock` builds stay `100% --offline`
 //! and portable across Linux, Windows, macOS, and Android Termux. Supports bounded
 //! concurrent handler threads, `Content-Length` and chunked request bodies, CORS
-//! headers, optional constant-time Bearer API-key validation, graceful stop signaling
-//! via a shared `AtomicBool`, and streaming Server-Sent Events (`text/event-stream`).
+//! headers, optional constant-time Bearer server password validation, graceful stop signaling
+//! via a shared `AtomicBool`, live listener rebind (LAN toggle without unloading models), and
+//! streaming Server-Sent Events (`text/event-stream`).
 //!
-//! Used by: `crate::serve::openai_api`, `crate::cli::commands_serve`.
+//! Used by: `crate::serve::openai_api`, `crate::cli::serve`.
 //! Calls: `std::net`, `std::io`, `std::sync`, `std::thread`, `serde_json`.
 
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::io::{self, BufRead, BufReader, Write};
-use std::net::{TcpListener, TcpStream, UdpSocket};
+use std::net::{SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{mpsc, Arc};
 use std::thread;
 use std::time::Duration;
 
@@ -435,7 +436,7 @@ pub fn read_http_request(
     })
 }
 
-/// Constant-time equality comparison for optional Bearer API keys.
+/// Constant-time equality comparison for optional server passwords.
 pub fn constant_time_eq(a: &str, b: &str) -> bool {
     let ab = a.as_bytes();
     let bb = b.as_bytes();
@@ -449,15 +450,22 @@ pub fn constant_time_eq(a: &str, b: &str) -> bool {
     diff == 0
 }
 
-/// Check optional Bearer API-key authorization. Returns `true` if authorized.
-pub fn check_api_key(req: &HttpRequest, expected: Option<&str>) -> bool {
-    let Some(key) = expected.filter(|s| !s.is_empty()) else {
+/// Check optional Bearer server password authorization. Returns `true` if authorized.
+pub fn check_password(req: &HttpRequest, expected: Option<&str>) -> bool {
+    let Some(password) = expected.filter(|s| !s.is_empty()) else {
         return true;
     };
     match req.bearer_token() {
-        Some(tok) => constant_time_eq(tok, key),
+        Some(tok) => constant_time_eq(tok, password),
         None => false,
     }
+}
+
+/// Request sent to the HTTP accept loop to live-rebind the listening socket (e.g. `127.0.0.1` <-> `0.0.0.0`)
+/// on the same port without dropping open client streams or unloading the active model.
+pub struct ListenerRebindRequest {
+    pub host: String,
+    pub reply: mpsc::SyncSender<Result<SocketAddr, String>>,
 }
 
 /// Probe the OS routing table via an unconnected UDP socket (zero packets sent) to find the LAN IPv4 address.
@@ -485,12 +493,103 @@ pub fn serve_listener<F>(
 where
     F: Fn(HttpRequest, TcpStream) + Send + Sync + 'static,
 {
+    serve_listener_rebindable(listener, shutdown, None, max_connections, handler)
+}
+
+/// Bind `addr` with brief retries for transient `AddrInUse` right after dropping the previous socket.
+fn bind_listener_with_retry(addr: &str) -> io::Result<TcpListener> {
+    let mut last_err = None;
+    for attempt in 0..8 {
+        match TcpListener::bind(addr) {
+            Ok(l) => return Ok(l),
+            Err(e) if e.kind() == io::ErrorKind::AddrInUse && attempt < 7 => {
+                last_err = Some(e);
+                thread::sleep(Duration::from_millis(20));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| io::Error::new(io::ErrorKind::AddrInUse, "address in use")))
+}
+
+/// Run a bounded-concurrency HTTP/1.1 accept loop that also honors live [`ListenerRebindRequest`]
+/// messages so LAN binding (`127.0.0.1` <-> `0.0.0.0`) can be toggled without unloading models.
+pub fn serve_listener_rebindable<F>(
+    listener: TcpListener,
+    shutdown: Arc<AtomicBool>,
+    rebind_rx: Option<mpsc::Receiver<ListenerRebindRequest>>,
+    max_connections: usize,
+    handler: F,
+) -> io::Result<()>
+where
+    F: Fn(HttpRequest, TcpStream) + Send + Sync + 'static,
+{
     listener.set_nonblocking(true)?;
+    let mut active_listener = Some(listener);
     let handler = Arc::new(handler);
     let active = Arc::new(AtomicUsize::new(0));
     let cap = max_connections.max(1);
 
     while !shutdown.load(Ordering::Acquire) {
+        if let Some(ref rx) = rebind_rx {
+            while let Ok(req) = rx.try_recv() {
+                let current_addr = match active_listener.as_ref().and_then(|l| l.local_addr().ok())
+                {
+                    Some(addr) => addr,
+                    None => {
+                        let _ = req.reply.send(Err("listener is not active".to_string()));
+                        continue;
+                    }
+                };
+                if current_addr.ip().to_string() == req.host {
+                    let _ = req.reply.send(Ok(current_addr));
+                    continue;
+                }
+                let target_addr = format!("{}:{}", req.host, current_addr.port());
+                // Drop old socket first so OS allows binding the same port on the new interface.
+                // Already-accepted client TcpStreams stay open and finish writing their responses.
+                drop(active_listener.take());
+                match bind_listener_with_retry(&target_addr) {
+                    Ok(new_listener) => {
+                        if let Err(e) = new_listener.set_nonblocking(true) {
+                            drop(new_listener);
+                            if let Ok(old_listener) =
+                                bind_listener_with_retry(&current_addr.to_string())
+                            {
+                                let _ = old_listener.set_nonblocking(true);
+                                active_listener = Some(old_listener);
+                            }
+                            let _ = req.reply.send(Err(format!(
+                                "failed to set non-blocking on {}: {}",
+                                target_addr, e
+                            )));
+                            continue;
+                        }
+                        let bound = new_listener.local_addr().unwrap_or(current_addr);
+                        active_listener = Some(new_listener);
+                        eprintln!("[bitlock serve] Rebound listener to http://{}", bound);
+                        let _ = req.reply.send(Ok(bound));
+                    }
+                    Err(bind_err) => {
+                        let old_str = current_addr.to_string();
+                        if let Ok(old_listener) = bind_listener_with_retry(&old_str) {
+                            let _ = old_listener.set_nonblocking(true);
+                            active_listener = Some(old_listener);
+                        }
+                        let _ = req.reply.send(Err(format!(
+                            "failed to bind {}: {}",
+                            target_addr, bind_err
+                        )));
+                    }
+                }
+            }
+        }
+
+        let Some(ref listener) = active_listener else {
+            thread::sleep(Duration::from_millis(25));
+            continue;
+        };
+
         match listener.accept() {
             Ok((stream, _peer)) => {
                 if let Err(e) = stream.set_nonblocking(false) {
@@ -596,9 +695,9 @@ Content-Length: 13\r\n\
         assert_eq!(req.path, "/v1/chat/completions");
         assert_eq!(req.query.as_deref(), Some("foo=bar"));
         assert_eq!(req.bearer_token(), Some("secret-123"));
-        assert!(check_api_key(&req, Some("secret-123")));
-        assert!(!check_api_key(&req, Some("wrong")));
-        assert!(check_api_key(&req, None));
+        assert!(check_password(&req, Some("secret-123")));
+        assert!(!check_password(&req, Some("wrong")));
+        assert!(check_password(&req, None));
         assert_eq!(req.json_body().unwrap()["ok"], true);
     }
 

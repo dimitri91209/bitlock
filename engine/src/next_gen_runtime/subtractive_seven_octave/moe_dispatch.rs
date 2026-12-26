@@ -24,8 +24,9 @@ use crate::next_gen_runtime::abi::{
 };
 use crate::next_gen_runtime::buffer_arena::LoadedNextGenWeight;
 use crate::next_gen_runtime::dispatch_matrix::{
-    ctx_has_int_dot, record_moe_group_routes_bf16_cap4, resolve_effective_group_k_blocks,
-    MatrixDispatchScratch, StageACacheKey, VerifyStageFilter, STAGE_A_BLK_STRIDE_WORDS,
+    ctx_has_int_dot, max_moe_assignments_for_routes_buf, record_moe_group_routes_bf16_cap4,
+    resolve_effective_group_k_blocks, MatrixDispatchScratch, StageACacheKey, VerifyStageFilter,
+    STAGE_A_BLK_STRIDE_WORDS,
 };
 use crate::next_gen_runtime::splitk_planner::SPLITK_MAX_SLICES;
 use crate::next_gen_runtime::subtractive_seven_octave::{
@@ -38,8 +39,6 @@ use crate::next_gen_runtime::subtractive_seven_octave::{
 use crate::next_gen_runtime::vulkan_context::{
     BufferBinding, NextGenCommandRecorder, NextGenVulkanContext,
 };
-
-const MAX_MOE_GROUPED_EXPERTS: u32 = 512;
 
 /// True when a `FormatId::Bf16SubtractiveSevenOctave` `3D [E, M, K]` MoE slab qualifies for the
 /// dedicated `3D` MoE path (`Tier A` grouped-route `CoopMat` or universal `Tier B/C` direct-route
@@ -55,52 +54,8 @@ pub(crate) fn can_use_subtractive_seven_octave_moe_coop(
 ) -> bool {
     n_input_tokens >= 1
         && n_assignments >= 1
-        && (1..=MAX_MOE_GROUPED_EXPERTS).contains(&b1.num_experts)
+        && b1.num_experts >= 1
         && is_subtractive_seven_octave_verify_eligible(ctx, weight_slab)
-}
-
-#[inline]
-fn required_moe_route_words(
-    num_experts: u32,
-    chunk_assignments: u32,
-    group_cap_shift: u32,
-) -> usize {
-    let max_groups = chunk_assignments
-        .min(num_experts.saturating_add(chunk_assignments >> group_cap_shift))
-        .max(1);
-    (3usize)
-        .saturating_mul(max_groups as usize)
-        .saturating_add((2usize).saturating_mul(chunk_assignments as usize))
-}
-
-#[inline]
-fn max_moe_assignments_for_routes_buf(
-    num_experts: u32,
-    routes_buf_bytes: usize,
-    group_cap_shift: u32,
-) -> u32 {
-    let cap_words = routes_buf_bytes / 4;
-    if cap_words < 5 {
-        return 0;
-    }
-    let mut lo = 1u32;
-    let mut hi = (cap_words / 2).min(u32::MAX as usize) as u32;
-    let mut best = 0u32;
-    while lo <= hi {
-        let mid = lo + ((hi - lo) >> 1);
-        if required_moe_route_words(num_experts, mid, group_cap_shift) <= cap_words {
-            best = mid;
-            if mid == u32::MAX {
-                break;
-            }
-            lo = mid + 1;
-        } else if mid == 0 {
-            break;
-        } else {
-            hi = mid - 1;
-        }
-    }
-    best
 }
 
 #[inline]
@@ -264,6 +219,7 @@ fn ensure_subtractive_moe_stage_a(
     orig_k: u32,
     effective_group_k: u32,
     emit_trailing_barrier: bool,
+    act_dtype: NextGenDtype,
 ) -> Result<(), String> {
     let num_blk64 = orig_k.div_ceil(64).max(1);
     let req_bytes = (n_input_tokens as usize)
@@ -272,8 +228,8 @@ fn ensure_subtractive_moe_stage_a(
         .saturating_mul(4);
     if req_bytes > scratch.sliced_act_buf.byte_len {
         return Err(format!(
-            "FormatId::Bf16SubtractiveSevenOctave 3D MoE Stage A requires {} bytes for N_in={} K={}, exceeding sliced_act_buf capacity {} bytes",
-            req_bytes, n_input_tokens, orig_k, scratch.sliced_act_buf.byte_len
+            "Subtractive 3D MoE Stage A ({:?}) requires {} bytes for N_in={} K={}, exceeding sliced_act_buf capacity {} bytes",
+            act_dtype, req_bytes, n_input_tokens, orig_k, scratch.sliced_act_buf.byte_len
         ));
     }
     let shift_handle = shift_binding.map_or(ctx.dummy_ssbo.raw_buffer(), |b| b.buffer);
@@ -290,6 +246,7 @@ fn ensure_subtractive_moe_stage_a(
         act_layout_mode: ACT_LAYOUT_MODE_MOE_PER_TOKEN,
         group_k_blocks: effective_group_k,
         is_moe_3d: true,
+        act_dtype,
     };
     if scratch.stage_a_done.contains_key(&key) {
         return Ok(());
@@ -308,6 +265,7 @@ fn ensure_subtractive_moe_stage_a(
             effective_group_k,
             ACT_LAYOUT_MODE_MOE_PER_TOKEN,
             true,
+            act_dtype,
         )?;
         return Ok(());
     }
@@ -338,6 +296,7 @@ fn ensure_subtractive_moe_stage_a(
             effective_group_k,
             ACT_LAYOUT_MODE_MOE_PER_TOKEN,
             true,
+            act_dtype,
         )?;
     }
     scratch.stage_a_done.clear();
@@ -398,23 +357,31 @@ fn record_subtractive_moe_pass1_job(
         route_binding,
     ];
 
-    let mut base_pc = SubtractiveSevenOctavePushConstants::from_headers(
-        b1,
-        b2_hdr,
-        chunk_assignments,
-        NextGenDtype::Bf16,
-        out_dtype,
-    );
+        let is_fp16 = weight_slab.format_id == FormatId::Fp16SubtractiveFourOctave
+            || b1.format_id == FormatId::Fp16SubtractiveFourOctave.as_u32();
+        let act_dtype = if is_fp16 {
+            NextGenDtype::Fp16
+        } else {
+            NextGenDtype::Bf16
+        };
+        let mut base_pc = SubtractiveSevenOctavePushConstants::from_headers(
+            b1,
+            b2_hdr,
+            chunk_assignments,
+            act_dtype,
+            out_dtype,
+        );
     base_pc.num_experts_or_survivors = grid_z;
     base_pc.flags |=
         PC_FLAG_IS_MOE_3D | ((ACT_LAYOUT_MODE_MOE_PER_TOKEN & 0x3) << PC_FLAG_ACT_LAYOUT_MODE_SHIFT);
 
     if !use_coop {
         if run_primary {
-            let shader = if ctx_has_int_dot(ctx) {
-                "moe_gemm_3d_subtractive_seven_octave_sdot"
-            } else {
-                "moe_gemm_3d_subtractive_seven_octave_swar"
+            let shader = match (is_fp16, ctx_has_int_dot(ctx)) {
+                (true, true) => "moe_gemm_3d_fp16_subtractive_four_octave_sdot",
+                (true, false) => "moe_gemm_3d_fp16_subtractive_four_octave_swar",
+                (false, true) => "moe_gemm_3d_subtractive_seven_octave_sdot",
+                (false, false) => "moe_gemm_3d_subtractive_seven_octave_swar",
             };
             let pipe = ctx.load_pipeline(shader, NextGenLayoutKind::LayoutB, Some(wg_size))?;
             let mut tier_bc_pc = base_pc;
@@ -448,10 +415,11 @@ fn record_subtractive_moe_pass1_job(
                 != 0
             || (b1.orig_m % 16 != 0)
             || (b1.orig_k % 64 != 0);
-        let primary_shader = if use_multimode_ragged {
-            "moe_gemm_3d_subtractive_seven_octave_multimode_ragged_coop"
-        } else {
-            "moe_gemm_3d_subtractive_seven_octave_dual_window_coop"
+        let primary_shader = match (is_fp16, use_multimode_ragged) {
+            (true, true) => "moe_gemm_3d_fp16_subtractive_four_octave_multimode_ragged_coop",
+            (true, false) => "moe_gemm_3d_fp16_subtractive_four_octave_dual_window_coop",
+            (false, true) => "moe_gemm_3d_subtractive_seven_octave_multimode_ragged_coop",
+            (false, false) => "moe_gemm_3d_subtractive_seven_octave_dual_window_coop",
         };
         let primary_pipe =
             ctx.load_pipeline(primary_shader, NextGenLayoutKind::LayoutB, Some(wg_size))?;
@@ -477,11 +445,12 @@ fn record_subtractive_moe_pass1_job(
     }
 
     if run_deep && deep_slices > 0 {
-        let deep_pipe = ctx.load_pipeline(
-            "moe_gemm_3d_subtractive_seven_octave_deep_bands_mad",
-            NextGenLayoutKind::LayoutB,
-            Some(wg_size),
-        )?;
+        let deep_shader = if is_fp16 {
+            "moe_gemm_3d_fp16_subtractive_four_octave_deep_bands_mad"
+        } else {
+            "moe_gemm_3d_subtractive_seven_octave_deep_bands_mad"
+        };
+        let deep_pipe = ctx.load_pipeline(deep_shader, NextGenLayoutKind::LayoutB, Some(wg_size))?;
         let mut deep_pc = base_pc;
         deep_pc.aux_word_offset = route_word_offset;
         deep_pc.configure_deep_bands_pass(
@@ -515,6 +484,7 @@ fn record_subtractive_moe_pass2_epilogue(
     total_slices: u32,
     partials_binding: BufferBinding,
     out_binding: BufferBinding,
+    act_dtype: NextGenDtype,
     out_dtype: NextGenDtype,
 ) -> Result<(), String> {
     if !matches!(
@@ -523,6 +493,11 @@ fn record_subtractive_moe_pass2_epilogue(
     ) {
         return Ok(());
     }
+    let fmt_id = if act_dtype == NextGenDtype::Fp16 {
+        FormatId::Fp16SubtractiveFourOctave
+    } else {
+        FormatId::Bf16SubtractiveSevenOctave
+    };
     let mut epilogue_pc = MatrixPushConstants::default();
     epilogue_pc.m = orig_m;
     epilogue_pc.n = chunk_assignments;
@@ -534,8 +509,8 @@ fn record_subtractive_moe_pass2_epilogue(
         orig_m.div_ceil(2)
     };
     epilogue_pc.flags = out_dtype.as_u32()
-        | (NextGenDtype::Bf16.as_u32() << 4)
-        | (FormatId::Bf16SubtractiveSevenOctave.as_u32() << PC_FLAG_FORMAT_ID_SHIFT);
+        | (act_dtype.as_u32() << 4)
+        | (fmt_id.as_u32() << PC_FLAG_FORMAT_ID_SHIFT);
     record_subtractive_seven_octave_epilogue(
         ctx,
         rec,
@@ -573,10 +548,10 @@ pub(crate) fn record_subtractive_seven_octave_moe_3d(
         .buf1_header
         .as_ref()
         .ok_or_else(|| format!("missing Buffer1Header for MoE slab {}", weight_slab.logical_name))?;
-    if b1.num_experts == 0 || b1.num_experts > MAX_MOE_GROUPED_EXPERTS {
+    if b1.num_experts == 0 {
         return Err(format!(
-            "FormatId::Bf16SubtractiveSevenOctave 3D MoE slab '{}' requires 1 <= num_experts <= {}, got {}",
-            weight_slab.logical_name, MAX_MOE_GROUPED_EXPERTS, b1.num_experts
+            "FormatId::Bf16SubtractiveSevenOctave 3D MoE slab '{}' requires num_experts >= 1, got 0",
+            weight_slab.logical_name
         ));
     }
     if n_input_tokens == 0 || n_assignments == 0 {
@@ -595,7 +570,14 @@ pub(crate) fn record_subtractive_seven_octave_moe_3d(
         ));
     }
 
-    let use_coop = is_subtractive_seven_octave_coop_eligible(ctx, weight_slab);
+    let group_cap_shift = 2u32;
+    let max_routes_for_coop = max_moe_assignments_for_routes_buf(
+        b1.num_experts,
+        scratch.moe_grouped_routes_buf.byte_len,
+        group_cap_shift,
+    );
+    let use_coop =
+        is_subtractive_seven_octave_coop_eligible(ctx, weight_slab) && max_routes_for_coop > 0;
     let num_blk64 = b1.orig_k.div_ceil(64).max(1);
     let effective_group_k = resolve_effective_group_k_blocks(b1.group_k_blocks(), num_blk64);
     let has_deep_bands = use_coop
@@ -609,6 +591,13 @@ pub(crate) fn record_subtractive_seven_octave_moe_3d(
         .as_deref()
         .map(BufferBinding::whole);
 
+    let act_dtype = if weight_slab.format_id == FormatId::Fp16SubtractiveFourOctave
+        || b1.format_id == FormatId::Fp16SubtractiveFourOctave.as_u32()
+    {
+        NextGenDtype::Fp16
+    } else {
+        NextGenDtype::Bf16
+    };
     let run_group_routes =
         use_coop && !matches!(scratch.verify_stage_filter, VerifyStageFilter::Pass2EpilogueOnly);
     ensure_subtractive_moe_stage_a(
@@ -621,15 +610,11 @@ pub(crate) fn record_subtractive_seven_octave_moe_3d(
         b1.orig_k,
         effective_group_k,
         !run_group_routes,
+        act_dtype,
     )?;
 
-    let group_cap_shift = 2u32;
     let max_by_routes = if use_coop {
-        max_moe_assignments_for_routes_buf(
-            b1.num_experts,
-            scratch.moe_grouped_routes_buf.byte_len,
-            group_cap_shift,
-        )
+        max_routes_for_coop
     } else {
         n_assignments
     };
@@ -752,6 +737,7 @@ pub(crate) fn record_subtractive_seven_octave_moe_3d(
             total_slices,
             partials_binding,
             out_bf16,
+            act_dtype,
             out_dtype,
         )?;
 
@@ -812,7 +798,17 @@ pub(crate) fn record_subtractive_seven_octave_moe_3d_pair(
     let up_group_k =
         resolve_effective_group_k_blocks(up_b1.group_k_blocks(), up_b1.orig_k.div_ceil(64).max(1));
 
+    let gate_is_fp16 = gate_slab.format_id == FormatId::Fp16SubtractiveFourOctave
+        || gate_b1.format_id == FormatId::Fp16SubtractiveFourOctave.as_u32();
+    let up_is_fp16 = up_slab.format_id == FormatId::Fp16SubtractiveFourOctave
+        || up_b1.format_id == FormatId::Fp16SubtractiveFourOctave.as_u32();
+    let act_dtype = if gate_is_fp16 {
+        NextGenDtype::Fp16
+    } else {
+        NextGenDtype::Bf16
+    };
     let can_share = same_shift
+        && gate_is_fp16 == up_is_fp16
         && gate_b1.orig_k == up_b1.orig_k
         && gate_b1.num_experts == up_b1.num_experts
         && gate_group_k == up_group_k
@@ -862,8 +858,15 @@ pub(crate) fn record_subtractive_seven_octave_moe_3d_pair(
         );
     }
 
+    let group_cap_shift = 2u32;
+    let max_routes_for_coop = max_moe_assignments_for_routes_buf(
+        gate_b1.num_experts,
+        scratch.moe_grouped_routes_buf.byte_len,
+        group_cap_shift,
+    );
     let use_coop = is_subtractive_seven_octave_coop_eligible(ctx, gate_slab)
-        && is_subtractive_seven_octave_coop_eligible(ctx, up_slab);
+        && is_subtractive_seven_octave_coop_eligible(ctx, up_slab)
+        && max_routes_for_coop > 0;
     let run_group_routes =
         use_coop && !matches!(scratch.verify_stage_filter, VerifyStageFilter::Pass2EpilogueOnly);
     let shift_binding = gate_slab
@@ -880,6 +883,7 @@ pub(crate) fn record_subtractive_seven_octave_moe_3d_pair(
         gate_b1.orig_k,
         gate_group_k,
         !run_group_routes,
+        act_dtype,
     )?;
     let gate_has_deep = use_coop
         && gate_b1.has_deep_bands()
@@ -894,14 +898,9 @@ pub(crate) fn record_subtractive_seven_octave_moe_3d_pair(
             .as_ref()
             .is_some_and(|h| h.has_deep_bands());
 
-    let group_cap_shift = 2u32;
     let total_partials_cap = scratch.splitk_partials_buf.byte_len;
     let max_by_routes = if use_coop {
-        max_moe_assignments_for_routes_buf(
-            gate_b1.num_experts,
-            scratch.moe_grouped_routes_buf.byte_len,
-            group_cap_shift,
-        )
+        max_routes_for_coop
     } else {
         n_assignments
     };
@@ -1066,6 +1065,7 @@ pub(crate) fn record_subtractive_seven_octave_moe_3d_pair(
                 gate_plan.2,
                 gate_partials,
                 gate_out_bf16,
+                act_dtype,
                 out_dtype,
             )?;
             record_subtractive_moe_pass2_epilogue(
@@ -1078,6 +1078,7 @@ pub(crate) fn record_subtractive_seven_octave_moe_3d_pair(
                 up_plan.2,
                 up_partials,
                 up_out_bf16,
+                act_dtype,
                 out_dtype,
             )?;
             rec.compute_barrier();
@@ -1140,6 +1141,7 @@ pub(crate) fn record_subtractive_seven_octave_moe_3d_pair(
                     total_slices,
                     partials_binding,
                     out_binding,
+                    act_dtype,
                     out_dtype,
                 )?;
                 rec.compute_barrier();
@@ -1415,5 +1417,124 @@ mod tests {
         let fp32_u32: &[u32] = bytemuck::cast_slice(&fp32_raw);
         let ref_u32: &[u32] = bytemuck::cast_slice(&ref_raw);
         assert_eq!(fp32_u32, ref_u32, "3D MoE FP32 output drifted vs pure-integer Passthrough");
+    }
+
+    #[test]
+    fn test_subtractive_moe_3d_above_512_experts_zero_dropped_routes() {
+        let ctx = NextGenVulkanContext::new().expect("NextGenVulkanContext");
+        let mut rng = 0x9E37_79B9_7F4A_7C15u64;
+        let (num_experts, rows, cols) = (600usize, 16usize, 64usize);
+        let mut weights = vec![0u16; num_experts * rows * cols];
+        let shifts = vec![0i8; cols];
+        for e in 0..num_experts {
+            for r in 0..rows {
+                for c in 0..cols {
+                    let h = splitmix64(&mut rng);
+                    let sign = ((h >> 63) & 1) as u16;
+                    weights[(e * rows + r) * cols + c] =
+                        bf16_pack(sign, 124 + ((h & 3) as u16), ((h >> 8) & 0x7F) as u16);
+                }
+            }
+        }
+        let opts = Bf16EncodeOptions {
+            format_id: CodecFormatId::Bf16SubtractiveSevenOctave,
+            has_o1_row_offsets: false,
+            plane_a_is_8bit: false,
+            emit_funnel_norms: false,
+            has_column_shift: false,
+        };
+        let enc = encode_bf16_subtractive_seven_octave_tensor(
+            &weights,
+            num_experts,
+            rows,
+            cols,
+            &shifts,
+            opts,
+        )
+        .expect("encode 600-expert slab");
+        let b1_bytes: &[u8] = bytemuck::cast_slice(&enc.buf1_u32);
+        let b2_bytes: &[u8] = bytemuck::cast_slice(enc.buf2_u32.as_ref().unwrap());
+        let slab = LoadedNextGenWeight {
+            logical_name: "test.moe600.up".to_string(),
+            format_id: FormatId::Bf16SubtractiveSevenOctave,
+            orig_dtype: "BF16".to_string(),
+            orig_shape: vec![num_experts, rows, cols],
+            buf1_header: Some(Buffer1Header::parse_bytes(b1_bytes).unwrap()),
+            buf2_header: Some(Buffer2Header::parse_bytes(b2_bytes).unwrap()),
+            weight_buf1: Arc::new(ctx.alloc_and_upload_device(b1_bytes).unwrap()),
+            weight_buf2: Some(Arc::new(ctx.alloc_and_upload_device(b2_bytes).unwrap())),
+            column_shift_buf: None,
+            paired_perm_group: None,
+        };
+
+        // Cover experts below, at, and above 512 (incl. > 4 hits on 512 and 599 for cap4 splitting).
+        let route_eids: [u32; 16] = [
+            0, 255, 511, 512, 512, 512, 512, 512, 513, 550, 599, 599, 599, 599, 599, 599,
+        ];
+        let n_in = 8usize;
+        let routes: Vec<(u32, u32)> = route_eids
+            .iter()
+            .enumerate()
+            .map(|(i, &e)| ((i % n_in) as u32, e))
+            .collect();
+        let n_assign = routes.len();
+        let mut x_bf16 = vec![0u16; n_in * cols];
+        for v in &mut x_bf16 {
+            let h = splitmix64(&mut rng);
+            let sign = ((h >> 63) & 1) as u16;
+            *v = bf16_pack(sign, 123 + ((h & 3) as u16), ((h >> 8) & 0x7F) as u16);
+        }
+        let aux_words: Vec<u32> = routes.iter().flat_map(|&(t, e)| [t, e]).collect();
+        let x_dev = ctx
+            .alloc_and_upload_device(bytemuck::cast_slice(&x_bf16))
+            .unwrap();
+        let aux_dev = ctx
+            .alloc_and_upload_device(bytemuck::cast_slice(&aux_words))
+            .unwrap();
+        let out_bytes = n_assign * rows * 2;
+        let out_dev = ctx.allocator.alloc_device_buffer(out_bytes.max(256)).unwrap();
+
+        // Test BOTH (a) normal 256 KiB routes buf (Tier A global-memory fallback)
+        // and (b) tiny 1024 B routes buf (clean fallback to Tier B/C direct-route).
+        for force_direct_fallback in [false, true] {
+            let mut scratch =
+                MatrixDispatchScratch::allocate(&ctx, n_assign as u32, cols as u32, rows as u32)
+                    .unwrap();
+            if force_direct_fallback {
+                scratch.moe_grouped_routes_buf = ctx.allocator.alloc_device_buffer(1024).unwrap();
+            }
+            ctx.upload_into_device(&out_dev, 0, &vec![0u8; out_bytes.max(256)])
+                .unwrap();
+            let mut rec = ctx.begin_recording(true).unwrap();
+            record_moe_3d_bf16(
+                &ctx,
+                &mut rec,
+                &mut scratch,
+                &slab,
+                BufferBinding::whole(&x_dev),
+                BufferBinding::whole(&aux_dev),
+                0,
+                BufferBinding::whole(&out_dev),
+                n_in as u32,
+                n_assign as u32,
+                NextGenDtype::Bf16,
+            )
+            .expect("record_moe_3d_bf16 E=600");
+            ctx.submit_and_wait(&rec.finish().unwrap()).unwrap();
+
+            let raw = ctx.download_from_device(&out_dev, 0, out_bytes).unwrap();
+            let got: &[u16] = bytemuck::cast_slice(&raw);
+            for (a_idx, &(tok, eid)) in routes.iter().enumerate() {
+                let x_row = &x_bf16[(tok as usize) * cols..(tok as usize + 1) * cols];
+                for r in 0..rows {
+                    let w_off = ((eid as usize) * rows + r) * cols;
+                    assert_eq!(
+                        got[a_idx * rows + r],
+                        exact_bf16_dot_rne(x_row, &weights[w_off..w_off + cols], None),
+                        "E=600 direct={force_direct_fallback} assign={a_idx} eid={eid} row={r}"
+                    );
+                }
+            }
+        }
     }
 }

@@ -4,7 +4,7 @@
 //   Used by: engine/src/next_gen_runtime/dispatch_matrix.rs::record_mode_a_swar_coop_epilogue
 //            (runs between Pass-1 Verify and hot epilogue_bitnest1r_cold_csr_rne.comp)
 //   Calls:   common_abi.glsl, sticky_i64_uvec2.glsl, bitnest1r_escape_code6.glsl
-//   Proof:   proofs/LosslessSparseInt4/NextGenBitNest1RKaratsuba.lean
+//   Proof:   proofs/BitLock/NextGenBitNest1RKaratsuba.lean
 //   Architecture (Core Rules 2, 4, 14, 16):
 //     - Layout A (4 SSBOs, 0 unused bindings):
 //         binding 0 = primary_weight_buf (readonly),

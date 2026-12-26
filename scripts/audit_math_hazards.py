@@ -8,8 +8,8 @@ Unlocked Rust Runtime, and Read-Only AMD RDNA 4 Kernels.
 
 What this module computes:
   Checks compiled Vulkan SPIR-V binaries (`gpu_vulkan/bin/**/*.spv` via `spirv-dis`),
-  Vulkan GLSL compute shaders (`gpu_vulkan/**/*.{comp,glsl}`), non-CPU Rust engine code
-  (`engine/src/{runtime,backends/vulkan,backends/hip,codec,verification}/**/*.rs`), and
+  Vulkan GLSL compute shaders (`gpu_vulkan/**/*.{comp,glsl}`), active Rust engine code
+  (`engine/src/{runtime,backends/vulkan,next_gen_runtime,next_gen_codec}/**/*.rs`), and
   read-only AMD RDNA 4 headers (`gpu_amd/rdna4/**/*.hpp`) against the machine-checked
   invariants documented in `proofs/ACCUMULATOR_WIDTH_REFERENCE.md` and `proofs/README.md`:
     1. Regime-aware SPIR-V / shader accumulation audit:
@@ -54,68 +54,53 @@ REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SPIRV_DIS_BIN = "/usr/bin/spirv-dis"
 
 PURE_INTEGER_PREFIXES = (
-    "activation_",
-    "bf16_two_plane_",
     "conv3d_",
     "conv_nhwc_",
-    "csr_patch_gemm_f32",
-    "dequant_",
-    "embed_gather_",
-    "epilogue_f32_to_out",
-    "funnel_pass1_int8_funnel_batch_",
-    "funnel_pass3_",
-    "gemm_bf16_two_plane_dense_",
-    "gemm_direct_int_u128",
-    "gemm_dyadic_strict_",
-    "gemv_bf16_two_plane_",
-    "gemv_int8_dense_n1_",
-    "gemv_passthrough_native",
-    "gemv_strict_",
-    "moe_bucket_routes",
-    "moe_strict_down_",
+    "spec_verify_reject_and_kv_rollback",
     "splitk_reduce_sticky_",
-    "stage_tile_to_linear",
 )
 
-QUANTIZED_INT_PREFIXES = (
-    "funnel_pass1_",
-    "funnel_pass2_",
-    "gemm_direct_int_tier_",
-    "gemm_verify_suite_",
-    "gemv_fp8_",
-    "gemv_gptq_",
-    "gemv_int8_",
-    "gemv_nvfp4_",
-    "gemv_prequant_",
-    "moe_combine_rne",
-    "moe_fp32_dot_",
-    "moe_int_",
-    "moe_strict_gate_up_",
-    "moe_swiglu_slice_",
-)
+QUANTIZED_INT_PREFIXES: Tuple[str, ...] = ()
 
-PACKED_FLOAT_FAST_PREFIXES = (
-    "gemm_bf16_fast_",
-    "gemm_fp16_fast_",
-    "gemv_bf16_fast_",
-    "gemv_bf16_split15_",
-    "gemv_bf16_shifted_2bit_",
-    "gemv_bf16_tapered",
-    "gemv_fp16_fast_",
-    "moe_bf16_",
-    "moe_fp16_",
-)
+PACKED_FLOAT_FAST_PREFIXES: Tuple[str, ...] = ()
 
 BACKBONE_STAT_SHADERS = frozenset(
     {
+        "attn_batched_gqa_bf16",
         "attn_batched_gqa_or_bi",
         "attn_decode_n1_gqa",
+        "attn_decode_n1_gqa_bf16",
         "backbone_add2_rmsnorm",
+        "backbone_add2_rmsnorm_bf16",
         "backbone_layernorm",
         "backbone_rmsnorm",
+        "backbone_rmsnorm_bf16",
         "elem_gelu",
         "elem_swiglu_mul",
         "moe_topk_router_and_argmax",
+        "qsa_attn_g12_nvfp4",
+        "qsa_swa_sink_decode_mtp",
+        "qwen4_gdn_fused_decode",
+        "qwen4_gdn_gated_rmsnorm",
+        "qwen4_gdn_scan_chunk16",
+        "qwen4_gdn_wy_prep",
+        "qwen4_hc_mix",
+        "qwen4_hc_premix",
+        "qwen4_ple_gate_conv_add",
+        "sample_logits_f32",
+    }
+)
+
+BACKBONE_ALGEBRAIC_SHADERS = frozenset(
+    {
+        "elem_residual_and_fusion",
+        "qsa_block_keys",
+        "qsa_prep_and_kv_write_nvfp4",
+        "rope_split_qkv_bf16",
+        "rope_split_qkv_cache",
+        "rope_split_qkv_qknorm_bf16",
+        "rope_gptneox_interleaved_qkv_cache",
+        "vision_rope_2d_split_qkv",
     }
 )
 
@@ -157,7 +142,7 @@ def classify_spv(spv_basename: str) -> str:
         return "PACKED_FLOAT_FAST"
     if stem in BACKBONE_STAT_SHADERS:
         return "BACKBONE_STAT_OR_TRANSCENDENTAL"
-    if stem in ("elem_residual_and_fusion", "rope_split_qkv_cache", "rope_gptneox_interleaved_qkv_cache"):
+    if stem in BACKBONE_ALGEBRAIC_SHADERS:
         return "BACKBONE_ALGEBRAIC"
     return "OTHER"
 
@@ -300,7 +285,7 @@ def audit_vulkan_spirv(findings: List[Finding], spv_dir: str = "") -> Dict[str, 
                     backing_theorem="ACCUMULATOR_WIDTH_REFERENCE.md §1.1 / §3.2",
                 ))
             # RoPE transcendental inv_freq/angle setup uses log/exp/cos/sin; rotation itself is StickyAccI64.
-            if m["missing_nc_scalar"] and not stem.startswith("rope_"):
+            if m["missing_nc_scalar"] and not stem.startswith(("rope_", "vision_rope_")):
                 findings.append(Finding(
                     bucket="UNLOCKED_VULKAN",
                     category="1_FLOAT_ACCUM",
@@ -371,7 +356,7 @@ def audit_vulkan_glsl_sources(findings: List[Finding]) -> None:
         )
         if is_fast_packed:
             has_pre_csr = "pre_csr" in text
-            has_csr_epilogue = ("csr_acc" in text) or ("LSI4_VK_MOE_AUX_CSR" in text) or ("csr_ro_buf" in text)
+            has_csr_epilogue = ("csr_acc" in text) or ("BITLOCK_VK_MOE_AUX_CSR" in text) or ("csr_ro_buf" in text)
             if has_csr_epilogue and not has_pre_csr:
                 findings.append(Finding(
                     bucket="UNLOCKED_VULKAN",
@@ -470,10 +455,10 @@ def audit_vulkan_glsl_sources(findings: List[Finding]) -> None:
             if s.startswith("//"):
                 continue
             if re.search(r"\bsubgroup(?:ShuffleXor|ShuffleUp|ShuffleDown|Broadcast|Add|Or)\s*\(", s):
-                # Look across enclosing function (~80 lines up) AND enclosing `#if LSI4_VK_USE_COOPMAT_* == 1` Wave32 gate.
+                # Look across enclosing function (~80 lines up) AND enclosing `#if BITLOCK_VK_USE_COOPMAT_* == 1` Wave32 gate.
                 local_ctx = "\n".join(lines[max(0, idx - 80):min(len(lines), idx + 5)])
                 in_coopmat_guard = any(
-                    ("LSI4_VK_USE_COOPMAT_" in cond and "== 1" in cond and not cond.startswith("ELSE("))
+                    ("BITLOCK_VK_USE_COOPMAT_" in cond and "== 1" in cond and not cond.startswith("ELSE("))
                     for cond in pp_stack
                 )
                 has_guard = (
@@ -482,9 +467,9 @@ def audit_vulkan_glsl_sources(findings: List[Finding]) -> None:
                     or ("is_sg32" in local_ctx)
                     or ("fast_sg_sync" in local_ctx)
                     or ("vk_uniform_lane32_base" in local_ctx)
-                    or ("LSI4_VK_USE_COOPMAT_" in local_ctx)
-                    or ("LSI4_VK_SPEC_IS_SG32" in local_ctx)
-                    or ("LSI4_VK_SPEC_SUBGROUP_SIZE" in local_ctx)
+                    or ("BITLOCK_VK_USE_COOPMAT_" in local_ctx)
+                    or ("BITLOCK_VK_SPEC_IS_SG32" in local_ctx)
+                    or ("BITLOCK_VK_SPEC_SUBGROUP_SIZE" in local_ctx)
                 )
                 if not has_guard and re.search(r",\s*(?:16|31|32|64)u?\b", s):
                     findings.append(Finding(
@@ -537,7 +522,7 @@ def _rust_test_line_mask(lines: List[str]) -> List[bool]:
 
 
 def audit_rust_runtime(findings: List[Finding]) -> None:
-    rs_dirs = ("runtime", "backends/vulkan", "backends/hip", "codec", "verification")
+    rs_dirs = ("runtime", "backends/vulkan", "next_gen_runtime", "next_gen_codec")
     rs_files: List[str] = []
     for d in rs_dirs:
         rs_files.extend(glob.glob(os.path.join(REPO_ROOT, "engine", "src", d, "**", "*.rs"), recursive=True))
@@ -569,7 +554,7 @@ def audit_rust_runtime(findings: List[Finding]) -> None:
                 if cur_fn == "try_exec_hipblaslt_linear":
                     continue
                 ctx = "".join(lines[idx - 1:min(len(lines), idx + 15)])
-                is_f32_only = ("LSI4_DTYPE_F32 as u32" in ctx)
+                is_f32_only = ("BITLOCK_DTYPE_F32 as u32" in ctx)
                 is_swiglu_inter_stage = ("d_inter_typed" in ctx and "inter_d as u32" in ctx)
                 is_c_i32_sticky = re.search(r",\s*3\s*,\s*hip_stream", ctx) is not None
                 if not is_f32_only and not is_swiglu_inter_stage and not is_c_i32_sticky:
@@ -586,7 +571,7 @@ def audit_rust_runtime(findings: List[Finding]) -> None:
                     ))
 
         # Note: `swizzled_matrix_tiles.rs:4998,5279-5312` makes `ENC_BLOCK_CSR_PATCH` planes and
-        # `LSI4_EXEC_META_FLAG_HAS_{FLAT_OUTLIERS,DYADIC_STRIPS}` mutually exclusive (`eval_v3_payload_cpu_parallel_f64`
+        # `BITLOCK_EXEC_META_FLAG_HAS_{FLAT_OUTLIERS,DYADIC_STRIPS}` mutually exclusive (`eval_v3_payload_cpu_parallel_f64`
         # never receives duplicate CSR records from well-formed V3 payloads).
 
 

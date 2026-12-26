@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 BitLock Maintainers & Contributors
-#ifndef LSI4_GPU_VULKAN_MOE_COMMON_GLSL
-#define LSI4_GPU_VULKAN_MOE_COMMON_GLSL
+#ifndef BITLOCK_GPU_VULKAN_MOE_COMMON_GLSL
+#define BITLOCK_GPU_VULKAN_MOE_COMMON_GLSL
 
 // gpu_vulkan/common/moe_common.glsl — Canonical Shared Grouped 2D/3D MoE Descriptor Layout,
 // Dual BDA (Profile_Full) / Packed-Slab (Profile_Core13) Accessors, and Division-/FMA-Free
@@ -13,11 +13,11 @@
 //      gate_up_proj (0 duplicate VRAM uploads via row_offset), mixed Passthrough/compressed
 //      experts, and grouped Conv (groups > 1).
 //   2. Zero-overhead dual memory addressing:
-//        - LSI4_VK_USE_BDA == 1 (Profile_Full): VK_KHR_buffer_device_address 64-bit pointers.
-//        - LSI4_VK_USE_BDA == 0 (Profile_Core13): packed SSBO slab word offsets (0 BDA/Int64).
+//        - BITLOCK_VK_USE_BDA == 1 (Profile_Full): VK_KHR_buffer_device_address 64-bit pointers.
+//        - BITLOCK_VK_USE_BDA == 0 (Profile_Core13): packed SSBO slab word offsets (0 BDA/Int64).
 //   3. Division-free, FMA-free, OpNoContraction IEEE-754 SwiGLU (silu(g) * u) with optional
-//      LSI4_VK_MOE_DTYPE_TORCH_STAGE_RNE per-stage rounding (guarded out when
-//      LSI4_VK_MOE_PURE_INT_ONLY == 1 for pure-integer shaders).
+//      BITLOCK_VK_MOE_DTYPE_TORCH_STAGE_RNE per-stage rounding (guarded out when
+//      BITLOCK_VK_MOE_PURE_INT_ONLY == 1 for pure-integer shaders).
 //
 // Used by:
 //   - All 8 grouped MoE shaders under gpu_vulkan/moe/*.comp.
@@ -32,103 +32,103 @@
 // 1. Canonical VulkanMoE Expert & Projection Descriptor Layout (32 / 96 Words)
 // ============================================================================
 
-const uint LSI4_VK_MOE_PROJ_WORDS       = 32u;
-const uint LSI4_VK_MOE_EXPERT_WORDS     = 96u; // 3 * 32: 0=gate, 1=up, 2=down
+const uint BITLOCK_VK_MOE_PROJ_WORDS       = 32u;
+const uint BITLOCK_VK_MOE_EXPERT_WORDS     = 96u; // 3 * 32: 0=gate, 1=up, 2=down
 
-const uint LSI4_VK_MOE_W_PLANES_LO      = 0u;
-const uint LSI4_VK_MOE_W_MC_PLAN_LO     = 2u;
-const uint LSI4_VK_MOE_W_TILE_DIR_LO    = 4u;
-const uint LSI4_VK_MOE_W_SCALE_LO       = 6u;
-const uint LSI4_VK_MOE_W_QZEROS_LO      = 8u;
-const uint LSI4_VK_MOE_W_G_IDX_LO       = 10u;
-const uint LSI4_VK_MOE_W_CSR_RO_LO      = 12u;
-const uint LSI4_VK_MOE_W_CSR_CK_LO      = 14u;
-const uint LSI4_VK_MOE_W_CSR_CV_LO      = 16u;
-const uint LSI4_VK_MOE_W_BIAS_LO        = 18u;
-const uint LSI4_VK_MOE_W_ROW_OFFSET     = 20u;
-const uint LSI4_VK_MOE_W_M_TOTAL_ROWS   = 21u;
-const uint LSI4_VK_MOE_W_K_COLS         = 22u;
-const uint LSI4_VK_MOE_W_PS_SIG32       = 23u;
-const uint LSI4_VK_MOE_W_PS_EXP_FLAGS   = 24u;
-const uint LSI4_VK_MOE_W_S2_BITS        = 25u;
-const uint LSI4_VK_MOE_W_DTYPES_PK      = 26u; // [7:0]=native_dt, [15:8]=bias_dt, [23:16]=family, [31:24]=aux_flags
-const uint LSI4_VK_MOE_W_SCALE_CFG      = 27u; // [7:0]=scale_dt, [15:8]=zero_dt, [23:16]=scale_mode, [24]=gptq_p1
-const uint LSI4_VK_MOE_W_GROUP_SIZE_PK  = 28u; // [15:0]=group_size, [31:16]=block_n
-const uint LSI4_VK_MOE_W_SCALE_COLS     = 29u;
-const uint LSI4_VK_MOE_W_PLANES_BYTES   = 30u;
-const uint LSI4_VK_MOE_W_PROJ_FLAGS     = 31u; // bit0=active, bit1=has_up_swiglu, bit2=is_passthrough, bit3=gptq_k_major
+const uint BITLOCK_VK_MOE_W_PLANES_LO      = 0u;
+const uint BITLOCK_VK_MOE_W_MC_PLAN_LO     = 2u;
+const uint BITLOCK_VK_MOE_W_TILE_DIR_LO    = 4u;
+const uint BITLOCK_VK_MOE_W_SCALE_LO       = 6u;
+const uint BITLOCK_VK_MOE_W_QZEROS_LO      = 8u;
+const uint BITLOCK_VK_MOE_W_G_IDX_LO       = 10u;
+const uint BITLOCK_VK_MOE_W_CSR_RO_LO      = 12u;
+const uint BITLOCK_VK_MOE_W_CSR_CK_LO      = 14u;
+const uint BITLOCK_VK_MOE_W_CSR_CV_LO      = 16u;
+const uint BITLOCK_VK_MOE_W_BIAS_LO        = 18u;
+const uint BITLOCK_VK_MOE_W_ROW_OFFSET     = 20u;
+const uint BITLOCK_VK_MOE_W_M_TOTAL_ROWS   = 21u;
+const uint BITLOCK_VK_MOE_W_K_COLS         = 22u;
+const uint BITLOCK_VK_MOE_W_PS_SIG32       = 23u;
+const uint BITLOCK_VK_MOE_W_PS_EXP_FLAGS   = 24u;
+const uint BITLOCK_VK_MOE_W_S2_BITS        = 25u;
+const uint BITLOCK_VK_MOE_W_DTYPES_PK      = 26u; // [7:0]=native_dt, [15:8]=bias_dt, [23:16]=family, [31:24]=aux_flags
+const uint BITLOCK_VK_MOE_W_SCALE_CFG      = 27u; // [7:0]=scale_dt, [15:8]=zero_dt, [23:16]=scale_mode, [24]=gptq_p1
+const uint BITLOCK_VK_MOE_W_GROUP_SIZE_PK  = 28u; // [15:0]=group_size, [31:16]=block_n
+const uint BITLOCK_VK_MOE_W_SCALE_COLS     = 29u;
+const uint BITLOCK_VK_MOE_W_PLANES_BYTES   = 30u;
+const uint BITLOCK_VK_MOE_W_PROJ_FLAGS     = 31u; // bit0=active, bit1=has_up_swiglu, bit2=is_passthrough, bit3=gptq_k_major
 
-const uint LSI4_VK_MOE_AUX_TILE_DIR     = (1u << 0u);
-const uint LSI4_VK_MOE_AUX_SCALE        = (1u << 1u);
-const uint LSI4_VK_MOE_AUX_QZEROS       = (1u << 2u);
-const uint LSI4_VK_MOE_AUX_G_IDX        = (1u << 3u);
-const uint LSI4_VK_MOE_AUX_CSR          = (1u << 4u);
-const uint LSI4_VK_MOE_AUX_BIAS         = (1u << 5u);
-const uint LSI4_VK_MOE_AUX_PASSTHROUGH  = (1u << 6u);
-const uint LSI4_VK_MOE_AUX_STRICT       = (1u << 7u);
+const uint BITLOCK_VK_MOE_AUX_TILE_DIR     = (1u << 0u);
+const uint BITLOCK_VK_MOE_AUX_SCALE        = (1u << 1u);
+const uint BITLOCK_VK_MOE_AUX_QZEROS       = (1u << 2u);
+const uint BITLOCK_VK_MOE_AUX_G_IDX        = (1u << 3u);
+const uint BITLOCK_VK_MOE_AUX_CSR          = (1u << 4u);
+const uint BITLOCK_VK_MOE_AUX_BIAS         = (1u << 5u);
+const uint BITLOCK_VK_MOE_AUX_PASSTHROUGH  = (1u << 6u);
+const uint BITLOCK_VK_MOE_AUX_STRICT       = (1u << 7u);
 
-const uint LSI4_VK_MOE_DTYPE_TORCH_STAGE_RNE = (1u << 8u);
-const uint LSI4_VK_MOE_DTYPE_TORCH_N1        = (1u << 10u);
+const uint BITLOCK_VK_MOE_DTYPE_TORCH_STAGE_RNE = (1u << 8u);
+const uint BITLOCK_VK_MOE_DTYPE_TORCH_N1        = (1u << 10u);
 
-const uint LSI4_VK_MOE_DOWN_INDEX_BY_TOK     = (1u << 0u);
-const uint LSI4_VK_MOE_DOWN_DIRECT_WRITE_Y   = (1u << 1u);
-const uint LSI4_VK_MOE_DOWN_HAS_DOWN_SCALE   = (1u << 2u);
-const uint LSI4_VK_MOE_DOWN_OUT_F32_DIRECT   = (1u << 3u);
+const uint BITLOCK_VK_MOE_DOWN_INDEX_BY_TOK     = (1u << 0u);
+const uint BITLOCK_VK_MOE_DOWN_DIRECT_WRITE_Y   = (1u << 1u);
+const uint BITLOCK_VK_MOE_DOWN_HAS_DOWN_SCALE   = (1u << 2u);
+const uint BITLOCK_VK_MOE_DOWN_OUT_F32_DIRECT   = (1u << 3u);
 
 // ============================================================================
 // 2. Dual BDA (Profile_Full) vs Packed SSBO Slab (Profile_Core13) Accessors
 // ============================================================================
 
-#if LSI4_VK_USE_BDA == 1 && !defined(LSI4_VK_MOE_NO_BDA)
-layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer Lsi4VkU32Ref {
+#if BITLOCK_VK_USE_BDA == 1 && !defined(BITLOCK_VK_MOE_NO_BDA)
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer BitLockVkU32Ref {
     uint data[];
 };
-#define LSI4_MOE_REF_T Lsi4VkU32Ref
-#define LSI4_MOE_MAKE_REF(lo_u32, hi_u32) Lsi4VkU32Ref(packUint2x32(uvec2((lo_u32), (hi_u32))))
-#define LSI4_MOE_REF_VALID(lo_u32, hi_u32) (((lo_u32) | (hi_u32)) != 0u)
-#define LSI4_MOE_READ(ref_val, idx_u32) ((ref_val).data[(idx_u32)])
-#elif !defined(LSI4_VK_MOE_NO_BDA)
-#define LSI4_MOE_REF_T uint
-#define LSI4_MOE_MAKE_REF(lo_u32, hi_u32) (lo_u32)
-#define LSI4_MOE_REF_VALID(lo_u32, hi_u32) ((hi_u32) != 0u)
-#define LSI4_MOE_READ(ref_val, idx_u32) (slab_buf.data[(ref_val) + (idx_u32)])
+#define BITLOCK_MOE_REF_T BitLockVkU32Ref
+#define BITLOCK_MOE_MAKE_REF(lo_u32, hi_u32) BitLockVkU32Ref(packUint2x32(uvec2((lo_u32), (hi_u32))))
+#define BITLOCK_MOE_REF_VALID(lo_u32, hi_u32) (((lo_u32) | (hi_u32)) != 0u)
+#define BITLOCK_MOE_READ(ref_val, idx_u32) ((ref_val).data[(idx_u32)])
+#elif !defined(BITLOCK_VK_MOE_NO_BDA)
+#define BITLOCK_MOE_REF_T uint
+#define BITLOCK_MOE_MAKE_REF(lo_u32, hi_u32) (lo_u32)
+#define BITLOCK_MOE_REF_VALID(lo_u32, hi_u32) ((hi_u32) != 0u)
+#define BITLOCK_MOE_READ(ref_val, idx_u32) (slab_buf.data[(ref_val) + (idx_u32)])
 #endif
 
 // Safe 4-byte aligned uvec2 read (immune to V3LT PLANE_OFF == 4 mod 8; 0 bit-0 truncation).
-#ifndef LSI4_VK_MOE_NO_BDA
+#ifndef BITLOCK_VK_MOE_NO_BDA
 #define moe_read_uvec2(planes_ref, word_idx) \
-    uvec2(LSI4_MOE_READ((planes_ref), (word_idx)), LSI4_MOE_READ((planes_ref), (word_idx) + 1u))
+    uvec2(BITLOCK_MOE_READ((planes_ref), (word_idx)), BITLOCK_MOE_READ((planes_ref), (word_idx) + 1u))
 #endif
 
 // Read a typed scalar (FP32 / BF16 / FP16 / FP8 / UE4M3 / E8M0) from a BDA/slab ref as FP32 bits.
-#define LSI4_MOE_LOAD_AUX_F32_BITS(ref_val, elem_idx, aux_dt) \
-    lsi4_decode_scale_word_f32_bits(LSI4_MOE_READ((ref_val), lsi4_elem_word_idx((elem_idx), (aux_dt))), (elem_idx), (aux_dt))
+#define BITLOCK_MOE_LOAD_AUX_F32_BITS(ref_val, elem_idx, aux_dt) \
+    bitlock_decode_scale_word_f32_bits(BITLOCK_MOE_READ((ref_val), bitlock_elem_word_idx((elem_idx), (aux_dt))), (elem_idx), (aux_dt))
 
 // Read a tile scale word (BF16_16, F32_16, BF16_PAIR_16, F32_AFFINE_16) from BDA/slab ref.
-#define LSI4_MOE_LOAD_TILE_SCALE_BITS(ref_val, sc_base_word, scale_fmt, row16, slot, out_bits) \
+#define BITLOCK_MOE_LOAD_TILE_SCALE_BITS(ref_val, sc_base_word, scale_fmt, row16, slot, out_bits) \
     do { \
         uint _sf = (scale_fmt); \
         uint _r = (row16); \
         uint _sl = (slot); \
         uint _bw = (sc_base_word); \
-        if (_sf == LSI4_GPU_TILE_SCALE_BF16_16 || (_sf == LSI4_GPU_TILE_SCALE_BF16_PAIR_16 && _sl != 2u)) { \
-            if (_sf == LSI4_GPU_TILE_SCALE_BF16_16 && _sl != 0u) { \
+        if (_sf == BITLOCK_GPU_TILE_SCALE_BF16_16 || (_sf == BITLOCK_GPU_TILE_SCALE_BF16_PAIR_16 && _sl != 2u)) { \
+            if (_sf == BITLOCK_GPU_TILE_SCALE_BF16_16 && _sl != 0u) { \
                 (out_bits) = 0u; \
             } else { \
                 uint _base = (_sl == 1u) ? 8u : 0u; \
-                uint _w = LSI4_MOE_READ((ref_val), _bw + _base + (_r >> 1u)); \
+                uint _w = BITLOCK_MOE_READ((ref_val), _bw + _base + (_r >> 1u)); \
                 uint _h = (_w >> ((_r & 1u) << 4u)) & 0xFFFFu; \
                 (out_bits) = bf16_to_f32_bits_int(_h); \
             } \
-        } else if (_sf == LSI4_GPU_TILE_SCALE_F32_16 || (_sf == LSI4_GPU_TILE_SCALE_F32_AFFINE_16 && _sl != 1u)) { \
-            if (_sf == LSI4_GPU_TILE_SCALE_F32_16 && _sl != 0u) { \
+        } else if (_sf == BITLOCK_GPU_TILE_SCALE_F32_16 || (_sf == BITLOCK_GPU_TILE_SCALE_F32_AFFINE_16 && _sl != 1u)) { \
+            if (_sf == BITLOCK_GPU_TILE_SCALE_F32_16 && _sl != 0u) { \
                 (out_bits) = 0u; \
             } else { \
                 uint _base = (_sl == 2u) ? 16u : 0u; \
-                (out_bits) = LSI4_MOE_READ((ref_val), _bw + _base + _r); \
+                (out_bits) = BITLOCK_MOE_READ((ref_val), _bw + _base + _r); \
             } \
         } else { \
-            (out_bits) = (_sf == LSI4_GPU_TILE_SCALE_NONE && _sl == 0u) ? 0x3F800000u : 0u; \
+            (out_bits) = (_sf == BITLOCK_GPU_TILE_SCALE_NONE && _sl == 0u) ? 0x3F800000u : 0u; \
         } \
     } while (false)
 
@@ -136,14 +136,14 @@ layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer Lsi
 // 3. Division-Free, FMA-Free, OpNoContraction SwiGLU (silu(g) * u)
 // ============================================================================
 
-#ifndef LSI4_VK_MOE_PURE_INT_ONLY
+#ifndef BITLOCK_VK_MOE_PURE_INT_ONLY
 
 // Hazard-free SwiGLU (silu(g) * u) rounded to inter_dtype (BF16 / FP16 / FP32):
 //   - 0 OpFDiv, 0 OpExtInst Fma, 0 Sqrt, 100% explicit `precise` (OpNoContraction).
-//   - Supports LSI4_VK_MOE_DTYPE_TORCH_STAGE_RNE matching OlmoeExperts / PyTorch per-stage rounding.
+//   - Supports BITLOCK_VK_MOE_DTYPE_TORCH_STAGE_RNE matching OlmoeExperts / PyTorch per-stage rounding.
 uint eval_swiglu_rounded_f32_bits_vk(uint g_bits, uint u_bits, uint inter_dtype_in) {
     uint inter_dtype = inter_dtype_in & 0xFFu;
-    bool stage_rne = (inter_dtype_in & LSI4_VK_MOE_DTYPE_TORCH_STAGE_RNE) != 0u;
+    bool stage_rne = (inter_dtype_in & BITLOCK_VK_MOE_DTYPE_TORCH_STAGE_RNE) != 0u;
     if ((g_bits & 0x7FFFFFFFu) > 0x7F800000u || (u_bits & 0x7FFFFFFFu) > 0x7F800000u) {
         return 0x7FC00000u;
     }
@@ -240,6 +240,6 @@ uint eval_swiglu_rounded_f32_bits_vk(uint g_bits, uint u_bits, uint inter_dtype_
     return ((final_b & 0x7FFFFFFFu) == 0u) ? 0u : final_b;
 }
 
-#endif // !LSI4_VK_MOE_PURE_INT_ONLY
+#endif // !BITLOCK_VK_MOE_PURE_INT_ONLY
 
-#endif // LSI4_GPU_VULKAN_MOE_COMMON_GLSL
+#endif // BITLOCK_GPU_VULKAN_MOE_COMMON_GLSL

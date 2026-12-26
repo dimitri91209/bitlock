@@ -1,0 +1,11 @@
+// SPDX-License-Identifier: Apache-2.0
+// Tier B (OpSDot) Subgroup-Agnostic N = 1 Draft GEMV for Format 14 (FP8 Seven-Octave)
+#version 460
+#extension GL_KHR_shader_subgroup_basic      : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle    : require
+#extension GL_EXT_integer_dot_product        : require
+#extension GL_EXT_control_flow_attributes    : require
+
+#define FP8_DRAFT_USE_SDOT 1
+#include "fp8_seven_octave_draft_tier_bc.glsl"

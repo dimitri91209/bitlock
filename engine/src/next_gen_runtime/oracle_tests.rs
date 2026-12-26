@@ -3088,8 +3088,8 @@ mod tests {
             .collect();
 
         // Automatic per-G-group Mode-A anchor encoding (0 env vars; Wave 1.16 default cap -> G = 2).
-        let prev_max_group_k = std::env::var("LSI4_NEXTGEN_CODEC_MAX_GROUP_K").ok();
-        std::env::remove_var("LSI4_NEXTGEN_CODEC_MAX_GROUP_K");
+        let prev_max_group_k = std::env::var("BITLOCK_NEXTGEN_CODEC_MAX_GROUP_K").ok();
+        std::env::remove_var("BITLOCK_NEXTGEN_CODEC_MAX_GROUP_K");
         let encoded = encode_bf16_tensor(
             &weights_bf16,
             1,
@@ -3106,8 +3106,8 @@ mod tests {
         )
         .expect("encode Format 1 SWAR with automatic per-G-group anchor");
         match prev_max_group_k {
-            Some(prev_val) => std::env::set_var("LSI4_NEXTGEN_CODEC_MAX_GROUP_K", prev_val),
-            None => std::env::remove_var("LSI4_NEXTGEN_CODEC_MAX_GROUP_K"),
+            Some(prev_val) => std::env::set_var("BITLOCK_NEXTGEN_CODEC_MAX_GROUP_K", prev_val),
+            None => std::env::remove_var("BITLOCK_NEXTGEN_CODEC_MAX_GROUP_K"),
         }
         assert_ne!(encoded.header1.flags & BUF1_FLAG_USE_SWAR_4LANE, 0);
 
@@ -3145,7 +3145,7 @@ mod tests {
 
         let input_stride_u16 = (col_count + 1) & !1;
         let output_stride_u16 = (row_count + 1) & !1;
-        let prev_group_k = std::env::var("LSI4_NEXTGEN_GROUP_K_BLOCKS").ok();
+        let prev_group_k = std::env::var("BITLOCK_NEXTGEN_GROUP_K_BLOCKS").ok();
 
         for &batch_size in &[4usize, 8, 16] {
             let mut input_bf16 = vec![0u16; batch_size * input_stride_u16];
@@ -3190,9 +3190,9 @@ mod tests {
             for &group_k_override in &[None, Some(1u32), Some(4), Some(8), Some(16)] {
                 match group_k_override {
                     Some(group_k_val) => {
-                        std::env::set_var("LSI4_NEXTGEN_GROUP_K_BLOCKS", group_k_val.to_string())
+                        std::env::set_var("BITLOCK_NEXTGEN_GROUP_K_BLOCKS", group_k_val.to_string())
                     }
-                    None => std::env::remove_var("LSI4_NEXTGEN_GROUP_K_BLOCKS"),
+                    None => std::env::remove_var("BITLOCK_NEXTGEN_GROUP_K_BLOCKS"),
                 }
                 let output_dev = vulkan_ctx
                     .allocator
@@ -3240,8 +3240,8 @@ mod tests {
         }
 
         match prev_group_k {
-            Some(prev_val) => std::env::set_var("LSI4_NEXTGEN_GROUP_K_BLOCKS", prev_val),
-            None => std::env::remove_var("LSI4_NEXTGEN_GROUP_K_BLOCKS"),
+            Some(prev_val) => std::env::set_var("BITLOCK_NEXTGEN_GROUP_K_BLOCKS", prev_val),
+            None => std::env::remove_var("BITLOCK_NEXTGEN_GROUP_K_BLOCKS"),
         }
     }
 
@@ -3340,10 +3340,10 @@ mod tests {
             })
             .collect();
 
-        let prev_bitnest_env = std::env::var("LSI4_NEXT_GEN_BITNEST_1R").ok();
-        let prev_max_group_k = std::env::var("LSI4_NEXTGEN_CODEC_MAX_GROUP_K").ok();
-        std::env::set_var("LSI4_NEXT_GEN_BITNEST_1R", "1");
-        std::env::remove_var("LSI4_NEXTGEN_CODEC_MAX_GROUP_K");
+        let prev_bitnest_env = std::env::var("BITLOCK_NEXT_GEN_BITNEST_1R").ok();
+        let prev_max_group_k = std::env::var("BITLOCK_NEXTGEN_CODEC_MAX_GROUP_K").ok();
+        std::env::set_var("BITLOCK_NEXT_GEN_BITNEST_1R", "1");
+        std::env::remove_var("BITLOCK_NEXTGEN_CODEC_MAX_GROUP_K");
         let encoded = encode_bf16_tensor(
             &weights_bf16,
             1,
@@ -3360,12 +3360,12 @@ mod tests {
         )
         .expect("encode BitNest-1R noUp_G2 tensor");
         match prev_bitnest_env {
-            Some(prev_val) => std::env::set_var("LSI4_NEXT_GEN_BITNEST_1R", prev_val),
-            None => std::env::remove_var("LSI4_NEXT_GEN_BITNEST_1R"),
+            Some(prev_val) => std::env::set_var("BITLOCK_NEXT_GEN_BITNEST_1R", prev_val),
+            None => std::env::remove_var("BITLOCK_NEXT_GEN_BITNEST_1R"),
         }
         match prev_max_group_k {
-            Some(prev_val) => std::env::set_var("LSI4_NEXTGEN_CODEC_MAX_GROUP_K", prev_val),
-            None => std::env::remove_var("LSI4_NEXTGEN_CODEC_MAX_GROUP_K"),
+            Some(prev_val) => std::env::set_var("BITLOCK_NEXTGEN_CODEC_MAX_GROUP_K", prev_val),
+            None => std::env::remove_var("BITLOCK_NEXTGEN_CODEC_MAX_GROUP_K"),
         }
 
         assert_ne!(encoded.header1.flags & BUF1_FLAG_BITNEST_1R, 0);
@@ -3658,10 +3658,10 @@ mod tests {
         weights_stacked.extend_from_slice(&weights_a);
         weights_stacked.extend_from_slice(&weights_b);
 
-        let prev_bitnest = std::env::var("LSI4_NEXT_GEN_BITNEST_1R").ok();
-        let prev_max_g = std::env::var("LSI4_NEXTGEN_CODEC_MAX_GROUP_K").ok();
-        std::env::set_var("LSI4_NEXT_GEN_BITNEST_1R", "1");
-        std::env::remove_var("LSI4_NEXTGEN_CODEC_MAX_GROUP_K");
+        let prev_bitnest = std::env::var("BITLOCK_NEXT_GEN_BITNEST_1R").ok();
+        let prev_max_g = std::env::var("BITLOCK_NEXTGEN_CODEC_MAX_GROUP_K").ok();
+        std::env::set_var("BITLOCK_NEXT_GEN_BITNEST_1R", "1");
+        std::env::remove_var("BITLOCK_NEXTGEN_CODEC_MAX_GROUP_K");
         let opts = Bf16EncodeOptions {
             format_id: CodecFormatId::Bf16ChainedPopcount12OctSplitDraft,
             has_o1_row_offsets: false,
@@ -3674,12 +3674,12 @@ mod tests {
         let enc_b = encode_bf16_tensor(&weights_b, 1, single_rows, col_count, &column_shifts, opts)
             .expect("encode B");
         match prev_bitnest {
-            Some(prev_val) => std::env::set_var("LSI4_NEXT_GEN_BITNEST_1R", prev_val),
-            None => std::env::remove_var("LSI4_NEXT_GEN_BITNEST_1R"),
+            Some(prev_val) => std::env::set_var("BITLOCK_NEXT_GEN_BITNEST_1R", prev_val),
+            None => std::env::remove_var("BITLOCK_NEXT_GEN_BITNEST_1R"),
         }
         match prev_max_g {
-            Some(prev_val) => std::env::set_var("LSI4_NEXTGEN_CODEC_MAX_GROUP_K", prev_val),
-            None => std::env::remove_var("LSI4_NEXTGEN_CODEC_MAX_GROUP_K"),
+            Some(prev_val) => std::env::set_var("BITLOCK_NEXTGEN_CODEC_MAX_GROUP_K", prev_val),
+            None => std::env::remove_var("BITLOCK_NEXTGEN_CODEC_MAX_GROUP_K"),
         }
 
         let buf1_a: &[u8] = bytemuck::cast_slice(&enc_a.buf1_u32);
@@ -4031,10 +4031,10 @@ mod tests {
         )
         .expect("compute MatrixBlockFibers lm_head permutation");
 
-        let prev_bitnest = std::env::var("LSI4_NEXT_GEN_BITNEST_1R").ok();
-        let prev_max_g = std::env::var("LSI4_NEXTGEN_CODEC_MAX_GROUP_K").ok();
-        std::env::set_var("LSI4_NEXT_GEN_BITNEST_1R", "1");
-        std::env::remove_var("LSI4_NEXTGEN_CODEC_MAX_GROUP_K");
+        let prev_bitnest = std::env::var("BITLOCK_NEXT_GEN_BITNEST_1R").ok();
+        let prev_max_g = std::env::var("BITLOCK_NEXTGEN_CODEC_MAX_GROUP_K").ok();
+        std::env::set_var("BITLOCK_NEXT_GEN_BITNEST_1R", "1");
+        std::env::remove_var("BITLOCK_NEXTGEN_CODEC_MAX_GROUP_K");
         let encoded = encode_bf16_tensor(
             &sorted_weights_bf16,
             1,
@@ -4058,12 +4058,12 @@ mod tests {
         )
         .expect("compute FlashProve norms");
         match prev_bitnest {
-            Some(prev_val) => std::env::set_var("LSI4_NEXT_GEN_BITNEST_1R", prev_val),
-            None => std::env::remove_var("LSI4_NEXT_GEN_BITNEST_1R"),
+            Some(prev_val) => std::env::set_var("BITLOCK_NEXT_GEN_BITNEST_1R", prev_val),
+            None => std::env::remove_var("BITLOCK_NEXT_GEN_BITNEST_1R"),
         }
         match prev_max_g {
-            Some(prev_val) => std::env::set_var("LSI4_NEXTGEN_CODEC_MAX_GROUP_K", prev_val),
-            None => std::env::remove_var("LSI4_NEXTGEN_CODEC_MAX_GROUP_K"),
+            Some(prev_val) => std::env::set_var("BITLOCK_NEXTGEN_CODEC_MAX_GROUP_K", prev_val),
+            None => std::env::remove_var("BITLOCK_NEXTGEN_CODEC_MAX_GROUP_K"),
         }
 
         let buf1_bytes: &[u8] = bytemuck::cast_slice(&encoded.buf1_u32);
@@ -4179,12 +4179,12 @@ mod tests {
         }
     }
 
-    /// Env-gated (`LSI4_QWEN3_L0_TRIAGE=1`) real-weights `Qwen3-8B` Layer-0 + `lm_head` (`N = 13`)
+    /// Env-gated (`BITLOCK_QWEN3_L0_TRIAGE=1`) real-weights `Qwen3-8B` Layer-0 + `lm_head` (`N = 13`)
     /// GPU exactness triage comparing `BitNest-1R` (with `column_shift [-2..+8]`, `Split-K`,
     /// `MatrixBlockFibers`, and `FlashProve`) against pure-integer `VerbatimPassthrough` (`native_vk`).
     #[test]
     fn test_l2_gpu_bitnest1r_qwen3_l0_real_weights_triage() {
-        if std::env::var("LSI4_QWEN3_L0_TRIAGE").ok().as_deref() != Some("1") {
+        if std::env::var("BITLOCK_QWEN3_L0_TRIAGE").ok().as_deref() != Some("1") {
             return;
         }
         use crate::next_gen_codec::anchor_and_pack::{encode_bf16_tensor, Bf16EncodeOptions};
@@ -4216,8 +4216,8 @@ mod tests {
         ];
         let batch_size: usize = prompt_tokens.len();
 
-        let prev_bitnest = std::env::var("LSI4_NEXT_GEN_BITNEST_1R").ok();
-        std::env::set_var("LSI4_NEXT_GEN_BITNEST_1R", "1");
+        let prev_bitnest = std::env::var("BITLOCK_NEXT_GEN_BITNEST_1R").ok();
+        std::env::set_var("BITLOCK_NEXT_GEN_BITNEST_1R", "1");
 
         let read_bf16_tensor = |name: &str| -> (usize, usize, Vec<u16>, &[u8]) {
             let meta = shard1
@@ -4736,8 +4736,8 @@ mod tests {
         summarize_draft_vs_exact("gate_up_stacked", &gu_d_bytes, &gu_n_bytes[..(g_rows + u_rows) * 2], g_rows + u_rows);
 
         match prev_bitnest {
-            Some(prev_val) => std::env::set_var("LSI4_NEXT_GEN_BITNEST_1R", prev_val),
-            None => std::env::remove_var("LSI4_NEXT_GEN_BITNEST_1R"),
+            Some(prev_val) => std::env::set_var("BITLOCK_NEXT_GEN_BITNEST_1R", prev_val),
+            None => std::env::remove_var("BITLOCK_NEXT_GEN_BITNEST_1R"),
         }
         assert_eq!(gu_diffs, 0, "gate_up_stacked mismatch on real hidden_b");
     }

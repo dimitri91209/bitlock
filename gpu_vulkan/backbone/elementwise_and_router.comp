@@ -7,20 +7,24 @@
 #extension GL_KHR_shader_subgroup_shuffle : require
 #extension GL_KHR_shader_subgroup_ballot : require
 #extension GL_EXT_control_flow_attributes : require
-#if LSI4_VK_USE_INT64 == 1
+#if BITLOCK_VK_USE_INT64 == 1
 #extension GL_ARB_gpu_shader_int64 : require
 #endif
 
 // gpu_vulkan/backbone/elementwise_and_router.comp — Vendor-Neutral Vulkan 1.3 Activations,
 // Residual/Vision/Audio Fusions, Deterministic MoE Top-K Router, and Zero-CPU Decode Argmax Step.
 //
-// Modes (selected at offline compile time via -DLSI4_VK_ELEM_MODE=<0|1|2|3>):
+// Modes (selected at offline compile time via -DBITLOCK_VK_ELEM_MODE=<0|1|2|3>):
 //   0: elem_swiglu_mul            — silu(gate) * up with optional * sigmoid(shared_gate[row]).
 //   1: elem_gelu                  — Exact erf GELU (approx_mode=0) & tanh GELU (approx_mode=1).
 //   2: elem_residual_and_fusion   — op_kind 0: add2, 1: add3, 2: scale_add, 3: mean_pool_seq,
 //                                   4: cls_pos_embed, 5: depthwise_conv1d.
-//   3: moe_topk_router_and_argmax — op_kind 0: FP32 softmax + deterministic (val, min_idx) top_k
-//                                   with optional norm_topk_prob; op_kind 1: deterministic
+//   3: moe_topk_router_and_argmax — op_kind 0: universal MoE router (softmax / sigmoid /
+//                                   Llama-4 sigmoid-after-topk, optional e_score_correction_bias
+//                                   in binding 3, optional DeepSeek-V2/V3 n_group/topk_group
+//                                   greedy or sum-top2, optional norm_topk_prob, optional
+//                                   routed_scaling_factor, unbounded E via 1024-LDS + streaming
+//                                   fallback, 0 OpUDiv/OpUMod); op_kind 1: deterministic
 //                                   (val, min_idx) argmax writing next_tok_buf[0],
 //                                   gen_tokens_buf[gen_step], and incrementing GPU seq_pos_buf;
 //                                   op_kind 2: spec_draft_argmax_step writing decode_state_buf[4..19]
@@ -48,22 +52,25 @@
 //   - gpu_vulkan/common/{storage_accessors, subgroup_ops}.glsl
 //   - gpu_vulkan/include/{integer_float_bijections, sticky_int32_accumulator, splitk_epilogue_common}.glsl (0 u128 includes).
 
-#ifndef LSI4_VK_ELEM_MODE
-#define LSI4_VK_ELEM_MODE 0
+#ifndef BITLOCK_VK_ELEM_MODE
+#define BITLOCK_VK_ELEM_MODE 0
 #endif
 
 #include "storage_accessors.glsl"
 #include "subgroup_ops.glsl"
-#if LSI4_VK_ELEM_MODE == 2
+#if BITLOCK_VK_ELEM_MODE == 0
+#define BITLOCK_VK_MOE_NO_BDA 1
+#include "moe_common.glsl"
+#elif BITLOCK_VK_ELEM_MODE == 2
 #include "sticky_int32_accumulator.glsl"
 #include "splitk_epilogue_common.glsl"
-#elif LSI4_VK_ELEM_MODE == 3
+#elif BITLOCK_VK_ELEM_MODE == 3
 #include "splitk_epilogue_common.glsl"
 #endif
 
-LSI4_VK_DECLARE_LOCAL_SIZE_1D()
+BITLOCK_VK_DECLARE_LOCAL_SIZE_1D()
 
-#if LSI4_VK_ELEM_MODE == 0
+#if BITLOCK_VK_ELEM_MODE == 0
 
 layout(set = 0, binding = 0, std430) readonly buffer GateBuf { uint data[]; } gate_buf;
 layout(set = 0, binding = 1, std430) readonly buffer UpBuf { uint data[]; } up_buf;
@@ -77,7 +84,7 @@ layout(push_constant) uniform ElemSwiGluPush {
     uint flags;         // bit0=has_shared_gate, bit1=silu_only (ignore up), bit2=mul_sigmoid_only (up * sigmoid(shared_gate[row])), bit3=packed_gate_up_rows
 } push_consts;
 
-#elif LSI4_VK_ELEM_MODE == 1
+#elif BITLOCK_VK_ELEM_MODE == 1
 
 layout(set = 0, binding = 0, std430) readonly buffer XBuf { uint data[]; } x_buf;
 layout(set = 0, binding = 1, std430) buffer OutBuf { uint data[]; } out_buf;
@@ -88,7 +95,7 @@ layout(push_constant) uniform ElemGeluPush {
     uint approx_mode;   // 0=exact erf, 1=tanh approx
 } push_consts;
 
-#elif LSI4_VK_ELEM_MODE == 2
+#elif BITLOCK_VK_ELEM_MODE == 2
 
 layout(set = 0, binding = 0, std430) readonly buffer ABuf { uint data[]; } a_buf;
 layout(set = 0, binding = 1, std430) readonly buffer BBuf { uint data[]; } b_buf;
@@ -109,7 +116,7 @@ layout(push_constant) uniform ElemFusionPush {
     float beta;         // scale_add beta
 } push_consts;
 
-#else // LSI4_VK_ELEM_MODE == 3
+#else // BITLOCK_VK_ELEM_MODE == 3
 
 layout(set = 0, binding = 0, std430) readonly buffer LogitsBuf { uint data[]; } logits_buf;
 layout(set = 0, binding = 1, std430) buffer OutIdsBuf { uint data[]; } out_ids_buf;
@@ -117,33 +124,40 @@ layout(set = 0, binding = 2, std430) buffer OutValsOrGenBuf { uint data[]; } out
 layout(set = 0, binding = 3, std430) buffer StateBuf { uint data[]; } state_buf;
 
 layout(push_constant) uniform MoeRouterArgmaxPush {
-    uint op_kind;             // 0=moe_topk_router, 1=argmax_step
-    uint N;                   // tokens (router) or seq_pos_inc (argmax_step, default 1)
-    uint dim;                 // num_experts (<= 256) or vocab_size
-    uint top_k;               // top_k (router, <= 16)
-    uint dtypes_packed;       // byte0=logits_dt
-    uint flags;               // router: bit0=norm_topk_prob; argmax: bit1=advance_state
-    uint logits_offset_elems; // offset into logits_buf (e.g., (prompt_len - 1) * vocab_size)
-    uint max_gen_tokens;      // capacity of gen_tokens_buf
+    uint op_kind;               // 0=moe_topk_router, 1=argmax_step, 2=spec_draft, 3=spec_verify
+    uint N;                     // tokens (router) or seq_pos_inc (argmax_step, default 1)
+    uint dim;                   // num_experts (unbounded: <=1024 LDS fast, >1024 streaming) or vocab_size
+    uint top_k;                 // top_k (router) or draft step s (spec_draft)
+    uint dtypes_packed;         // byte0=logits_dt
+    uint flags;                 // router: bit0=norm_topk_prob, bit2=write_seq_pos_n,
+                                //         bit4=sigmoid, bit5=has_bias, bit6=group_sum_top2,
+                                //         bit7=sigmoid_after_topk; argmax: bit1=advance_state
+    uint logits_offset_elems;   // offset into logits_buf
+    uint max_gen_tokens;        // capacity of gen_tokens_buf
+    float routed_scaling_factor;// router post-norm weight scale (0.0 treated as 1.0)
+    uint group_params;          // router: n_group | (topk_group << 16) (0 = disabled)
+    uint bias_offset_elems;     // router: word offset in state_buf for FP32 e_score_correction_bias[0..dim]
+    uint experts_per_group;     // router: ceil(dim / n_group) precomputed on host (0 OpUDiv)
 } push_consts;
 
-shared float s_probs[256];
+shared float s_probs[1024];
+shared uint s_group_mask[32];
 
 #endif
 
 #define BACKBONE_ELEM_STORE(buf_arr, elem_idx, val, out_dt) \
     do { \
         uint _fb = floatBitsToUint((val)); \
-        if ((out_dt) == LSI4_GPU_DTYPE_F32) { \
+        if ((out_dt) == BITLOCK_GPU_DTYPE_F32) { \
             (buf_arr)[(elem_idx)] = _fb; \
-        } else if ((out_dt) == LSI4_GPU_DTYPE_F16) { \
-            LSI4_ATOMIC_STORE_U16_SLOT((buf_arr), (elem_idx), f32_bits_to_f16_rne_int(_fb)); \
+        } else if ((out_dt) == BITLOCK_GPU_DTYPE_F16) { \
+            BITLOCK_ATOMIC_STORE_U16_SLOT((buf_arr), (elem_idx), f32_bits_to_f16_rne_int(_fb)); \
         } else { \
-            LSI4_ATOMIC_STORE_U16_SLOT((buf_arr), (elem_idx), f32_bits_to_bf16_rne_int(_fb)); \
+            BITLOCK_ATOMIC_STORE_U16_SLOT((buf_arr), (elem_idx), f32_bits_to_bf16_rne_int(_fb)); \
         } \
     } while (false)
 
-#if LSI4_VK_ELEM_MODE == 2
+#if BITLOCK_VK_ELEM_MODE == 2
 // Exact 48-bit IEEE-754 product merged into StickyAccI64 without intermediate FP32 rounding (0 u128).
 // Handles non-finite and zero inline so sticky_acc_i64_merge is instantiated only once.
 void backbone_sticky_accum_f32_prod_bits(
@@ -161,15 +175,15 @@ void backbone_sticky_accum_f32_prod_bits(
         uint pnf = ieee_nonfin_mul_bits_int(ab, bb);
         uint lhs = (nf != 0u)
             ? nf
-            : (lsi4_i64_is_zero(acc.acc)
+            : (bitlock_i64_is_zero(acc.acc)
                 ? (zero_neg << 31u)
-                : (lsi4_i64_is_neg(acc.acc) ? 0xBF800000u : 0x3F800000u));
+                : (bitlock_i64_is_neg(acc.acc) ? 0xBF800000u : 0x3F800000u));
         nf = ieee_nonfin_add_bits_int(lhs, pnf);
         return;
     }
     if (sig_a == 0u || sig_b == 0u) {
-        if (nf == 0u && lsi4_i64_is_zero(acc.acc)) {
-            uint pneg_bit = (((fl_a ^ fl_b) & LSI4_POST_SCALE_FLAG_NEGATIVE) != 0u) ? 1u : 0u;
+        if (nf == 0u && bitlock_i64_is_zero(acc.acc)) {
+            uint pneg_bit = (((fl_a ^ fl_b) & BITLOCK_POST_SCALE_FLAG_NEGATIVE) != 0u) ? 1u : 0u;
             zero_neg &= pneg_bit;
         }
         return;
@@ -179,11 +193,11 @@ void backbone_sticky_accum_f32_prod_bits(
     }
     uint hi, lo;
     umulExtended(sig_a, sig_b, hi, lo);
-    Lsi4U64 mag48 = lsi4_u64_from_uvec2(uvec2(lo, hi));
-    bool neg = (((fl_a ^ fl_b) & LSI4_POST_SCALE_FLAG_NEGATIVE) != 0u);
-    StickyAccI64 term = StickyAccI64(lsi4_i64_from_sign_mag(neg, mag48), (exp_a + exp_b) - 48);
+    BitLockU64 mag48 = bitlock_u64_from_uvec2(uvec2(lo, hi));
+    bool neg = (((fl_a ^ fl_b) & BITLOCK_POST_SCALE_FLAG_NEGATIVE) != 0u);
+    StickyAccI64 term = StickyAccI64(bitlock_i64_from_sign_mag(neg, mag48), (exp_a + exp_b) - 48);
     acc = sticky_acc_i64_merge(acc, term);
-    if (lsi4_i64_is_zero(acc.acc)) {
+    if (bitlock_i64_is_zero(acc.acc)) {
         zero_neg = 0u;
     }
 }
@@ -191,7 +205,7 @@ void backbone_sticky_accum_f32_prod_bits(
 // Pure 32-bit StickyAccI32 exact 2-term sum for matching BF16+BF16->BF16 or FP16+FP16->FP16
 // (0 Int64, 0 float ops, matching gpu_amd/rdna4/backbone/norm_ops.hpp 1:1).
 uint backbone_add2_sticky_i32_u16(uint ha, uint hb, uint out_dt) {
-    bool is_f16 = (out_dt == LSI4_GPU_DTYPE_F16);
+    bool is_f16 = (out_dt == BITLOCK_GPU_DTYPE_F16);
     uint inf16 = is_f16 ? 0x7C00u : 0x7F80u;
     uint qnan16 = is_f16 ? 0x7E00u : 0x7FC0u;
     uint ma = ha & 0x7FFFu;
@@ -226,7 +240,7 @@ uint backbone_add2_sticky_i32_u16(uint ha, uint hb, uint out_dt) {
 }
 #endif
 
-#if LSI4_VK_ELEM_MODE == 1
+#if BITLOCK_VK_ELEM_MODE == 1
 // Abramowitz & Stegun 7.1.26 rational approximation (max error < 1.5e-7 across all FP32 inputs).
 float backbone_erf_f32(float x) {
     float ax = abs(x);
@@ -244,13 +258,56 @@ float backbone_erf_f32(float x) {
 }
 #endif
 
-#if LSI4_VK_ELEM_MODE == 3
+#if BITLOCK_VK_ELEM_MODE == 3
 const float ROUTER_NEG_INF = -3.402823466e38;
+const uint ROUTER_FLAG_NORM_TOPK = 1u;
+const uint ROUTER_FLAG_WRITE_SEQ_POS_N = 4u;
+const uint ROUTER_FLAG_SIGMOID = 16u;
+const uint ROUTER_FLAG_HAS_BIAS = 32u;
+const uint ROUTER_FLAG_GROUP_SUM_TOP2 = 64u;
+const uint ROUTER_FLAG_SIGMOID_AFTER_TOPK = 128u;
+
+float router_sigmoid_f32(float x) {
+    if (x >= 0.0) {
+        float e = exp(-x);
+        return 1.0 / (1.0 + e);
+    }
+    float e = exp(x);
+    return e / (1.0 + e);
+}
+
+float router_load_bias(uint e, bool has_bias) {
+    return has_bias ? uintBitsToFloat(state_buf.data[push_consts.bias_offset_elems + e]) : 0.0;
+}
+
+float router_score_from_logit(float lv, uint mode, float max_l, float inv_sum) {
+    if (mode == 1u) {
+        return router_sigmoid_f32(lv);
+    }
+    if (mode == 2u) {
+        return lv;
+    }
+    precise float np = exp(lv - max_l) * inv_sum;
+    return np;
+}
+
+bool router_is_group_allowed(uint g) {
+    return (s_group_mask[g >> 5u] & (1u << (g & 31u))) != 0u;
+}
+
+bool router_stream_already_picked(uint out_base, uint picked_cnt, uint e) {
+    for (uint p = 0u; p < picked_cnt; ++p) {
+        if (out_ids_buf.data[out_base + p] == e) {
+            return true;
+        }
+    }
+    return false;
+}
 
 float router_wg_max_f32(float val, uint lid) {
     float sg_m = subgroupMax(val);
     uint sg_id = gl_SubgroupID;
-    uint sg_cnt = LSI4_VK_SPEC_NUM_SUBGROUPS;
+    uint sg_cnt = BITLOCK_VK_SPEC_NUM_SUBGROUPS;
     if (subgroupElect()) {
         s_sg_red_u32[sg_id] = floatBitsToUint(sg_m);
     }
@@ -266,7 +323,7 @@ float router_wg_max_f32(float val, uint lid) {
     return uintBitsToFloat(s_sg_red_u32[0]);
 }
 
-shared uvec4 s_sg_sticky[LSI4_VK_SPEC_SG_RED_SLOTS];
+shared uvec4 s_sg_sticky[BITLOCK_VK_SPEC_SG_RED_SLOTS];
 
 void router_merge_sticky_state(
     inout StickyAccI64 a,
@@ -279,19 +336,19 @@ void router_merge_sticky_state(
     if (nf_a != 0u || nf_b != 0u) {
         uint lhs = (nf_a != 0u)
             ? nf_a
-            : (lsi4_i64_is_zero(a.acc)
+            : (bitlock_i64_is_zero(a.acc)
                 ? (zneg_a << 31u)
-                : (lsi4_i64_is_neg(a.acc) ? 0xBF800000u : 0x3F800000u));
+                : (bitlock_i64_is_neg(a.acc) ? 0xBF800000u : 0x3F800000u));
         uint rhs = (nf_b != 0u)
             ? nf_b
-            : (lsi4_i64_is_zero(b.acc)
+            : (bitlock_i64_is_zero(b.acc)
                 ? (zneg_b << 31u)
-                : (lsi4_i64_is_neg(b.acc) ? 0xBF800000u : 0x3F800000u));
+                : (bitlock_i64_is_neg(b.acc) ? 0xBF800000u : 0x3F800000u));
         nf_a = ieee_nonfin_add_bits_int(lhs, rhs);
         return;
     }
-    bool a_z = lsi4_i64_is_zero(a.acc);
-    bool b_z = lsi4_i64_is_zero(b.acc);
+    bool a_z = bitlock_i64_is_zero(a.acc);
+    bool b_z = bitlock_i64_is_zero(b.acc);
     if (b_z) {
         if (a_z) {
             zneg_a &= zneg_b;
@@ -304,26 +361,58 @@ void router_merge_sticky_state(
         return;
     }
     a = sticky_acc_i64_merge(a, b);
-    if (lsi4_i64_is_zero(a.acc)) {
+    if (bitlock_i64_is_zero(a.acc)) {
         zneg_a = 0u;
     }
 }
 
 uvec4 router_pack_sticky_uvec4(StickyAccI64 acc, uint nf, uint zero_neg) {
-    uvec2 u = lsi4_i64_to_uvec2(acc.acc);
+    uvec2 u = bitlock_i64_to_uvec2(acc.acc);
     return uvec4(u.x, u.y, uint(acc.exp2), (nf != 0u) ? nf : (zero_neg & 1u));
 }
 
 void router_unpack_sticky_uvec4(uvec4 w, out StickyAccI64 acc, out uint nf, out uint zero_neg) {
-    acc = StickyAccI64(lsi4_i64_from_uvec2(w.xy), int(w.z));
+    acc = StickyAccI64(bitlock_i64_from_uvec2(w.xy), int(w.z));
     nf = (w.w > 1u) ? w.w : 0u;
     zero_neg = (w.w <= 1u) ? (w.w & 1u) : 0u;
 }
 
 uint router_encode_sticky_f32(StickyAccI64 acc, uint nf, uint zero_neg) {
-    return (nf == 0u && lsi4_i64_is_zero(acc.acc))
+    return (nf == 0u && bitlock_i64_is_zero(acc.acc))
         ? ((zero_neg != 0u) ? 0x80000000u : 0u)
-        : encode_sticky_i64_or_nonfin_to_dtype_int(acc, nf, LSI4_GPU_DTYPE_F32);
+        : encode_sticky_i64_or_nonfin_to_dtype_int(acc, nf, BITLOCK_GPU_DTYPE_F32);
+}
+
+float router_add2_sticky_i64_f32(float a, float b) {
+    StickyAccI64 acc = sticky_acc_i64_zero();
+    uint nf = 0u;
+    uint zn = 1u;
+    merge_f32_bits_addend_into_sticky_i64(floatBitsToUint(a), acc, nf, zn);
+    merge_f32_bits_addend_into_sticky_i64(floatBitsToUint(b), acc, nf, zn);
+    return uintBitsToFloat(router_encode_sticky_f32(acc, nf, zn));
+}
+
+float router_choice_score(
+    bool use_lds,
+    uint base_off,
+    uint e,
+    uint logits_dt,
+    uint score_mode,
+    float max_l,
+    float inv_sum,
+    bool has_bias,
+    out float out_unbiased
+) {
+    float sc = use_lds
+        ? s_probs[e]
+        : router_score_from_logit(
+            uintBitsToFloat(BITLOCK_LOAD_ACT_F32_BITS(logits_buf.data, base_off + e, logits_dt)),
+            score_mode,
+            max_l,
+            inv_sum
+        );
+    out_unbiased = sc;
+    return has_bias ? router_add2_sticky_i64_f32(sc, router_load_bias(e, true)) : sc;
 }
 
 float router_wg_sum_sticky_i64_to_f32(StickyAccI64 acc, uint nf, uint zneg, uint lid) {
@@ -383,7 +472,7 @@ void router_wg_argmax_f32(float val, uint idx, uint lid, out float out_val, out 
     bool is_cand = (val == sg_max);
     uint min_idx_sg = subgroupMin(is_cand ? idx : 0xFFFFFFFFu);
     uint sg_id = gl_SubgroupID;
-    uint sg_cnt = LSI4_VK_SPEC_NUM_SUBGROUPS;
+    uint sg_cnt = BITLOCK_VK_SPEC_NUM_SUBGROUPS;
     if (subgroupElect()) {
         s_sg_red_u32[sg_id] = floatBitsToUint(sg_max);
         s_sg_red_i32[sg_id] = int(min_idx_sg);
@@ -410,7 +499,7 @@ void router_wg_argmax_f32(float val, uint idx, uint lid, out float out_val, out 
 #endif
 
 void main() {
-#if LSI4_VK_ELEM_MODE == 0
+#if BITLOCK_VK_ELEM_MODE == 0
     uint gid = gl_GlobalInvocationID.x;
     if (gid >= push_consts.total_elems) {
         return;
@@ -426,47 +515,72 @@ void main() {
         g_idx = tok_r * (push_consts.D << 1u) + col_c;
         u_idx = g_idx + push_consts.D;
     }
-    float g = uintBitsToFloat(LSI4_LOAD_ACT_F32_BITS(gate_buf.data, g_idx, in_dt));
-    float u = uintBitsToFloat(LSI4_LOAD_ACT_F32_BITS(up_buf.data, u_idx, in_dt));
+    float g = uintBitsToFloat(BITLOCK_LOAD_ACT_F32_BITS(gate_buf.data, g_idx, in_dt));
+    float u = uintBitsToFloat(BITLOCK_LOAD_ACT_F32_BITS(up_buf.data, u_idx, in_dt));
     float res;
     if ((push_consts.flags & 4u) != 0u) {
         // mul_sigmoid_only: u * sigmoid(shared_gate[row]) (used for shared_expert_gate after down_proj)
         res = u;
         if (push_consts.D > 0u) {
             uint row = gid / push_consts.D;
-            float sg = uintBitsToFloat(LSI4_LOAD_ACT_F32_BITS(shared_gate_buf.data, row, sg_dt));
+            float sg = uintBitsToFloat(BITLOCK_LOAD_ACT_F32_BITS(shared_gate_buf.data, row, sg_dt));
             res = res * (1.0 / (1.0 + exp(-sg)));
         }
         if (gid == 0xFFFFFFFFu) res += g;
+    } else if ((push_consts.flags & 7u) == 0u && out_dt == in_dt) {
+        // Core Rule 2 & 14: reuse canonical division-/FMA-free eval_swiglu_rounded_f32_bits_vk so
+        // next_gen_runtime and VK Native execute bit-identical SwiGLU rounding across all dtypes.
+        uint res_bits = eval_swiglu_rounded_f32_bits_vk(
+            floatBitsToUint(g),
+            floatBitsToUint(u),
+            in_dt | BITLOCK_VK_MOE_DTYPE_TORCH_STAGE_RNE
+        );
+        res = uintBitsToFloat(res_bits);
+        if (gid == 0xFFFFFFFFu) {
+            // Unreachable guard keeping shared_gate_buf statically referenced when flags == 0.
+            res += float(shared_gate_buf.data[0]);
+        }
     } else {
         float silu_g = g / (1.0 + exp(-g));
         if ((push_consts.flags & 2u) == 0u) {
-            if (in_dt == LSI4_GPU_DTYPE_BF16) {
+            if (in_dt == BITLOCK_GPU_DTYPE_BF16) {
                 silu_g = uintBitsToFloat(bf16_to_f32_bits_int(f32_bits_to_bf16_rne_int(floatBitsToUint(silu_g))));
-            } else if (in_dt == LSI4_GPU_DTYPE_F16) {
+            } else if (in_dt == BITLOCK_GPU_DTYPE_F16) {
                 silu_g = uintBitsToFloat(f16_to_f32_bits_int(f32_bits_to_f16_rne_int(floatBitsToUint(silu_g))));
             }
         }
         res = ((push_consts.flags & 2u) != 0u) ? silu_g : (silu_g * u);
         if ((push_consts.flags & 1u) != 0u && push_consts.D > 0u) {
             uint row = gid / push_consts.D;
-            float sg = uintBitsToFloat(LSI4_LOAD_ACT_F32_BITS(shared_gate_buf.data, row, sg_dt));
+            float sg = uintBitsToFloat(BITLOCK_LOAD_ACT_F32_BITS(shared_gate_buf.data, row, sg_dt));
             res = res * (1.0 / (1.0 + exp(-sg)));
         } else if (gid == 0xFFFFFFFFu) {
             // Unreachable guard keeping shared_gate_buf statically referenced when flags == 0.
             res += float(shared_gate_buf.data[0]);
         }
     }
-    BACKBONE_ELEM_STORE(out_buf.data, gid, res, out_dt);
+    bool even_out_u16 = (out_dt != BITLOCK_GPU_DTYPE_F32)
+        && ((push_consts.total_elems & 1u) == 0u)
+        && (BITLOCK_VK_SPEC_SUBGROUP_SIZE >= 2u);
+    if (even_out_u16) {
+        uint fb = floatBitsToUint(res);
+        uint enc = (out_dt == BITLOCK_GPU_DTYPE_F16) ? f32_bits_to_f16_rne_int(fb) : f32_bits_to_bf16_rne_int(fb);
+        uint partner = subgroupShuffleXor(enc, 1u);
+        if ((gid & 1u) == 0u) {
+            out_buf.data[gid >> 1u] = (enc & 0xFFFFu) | ((partner & 0xFFFFu) << 16u);
+        }
+    } else {
+        BACKBONE_ELEM_STORE(out_buf.data, gid, res, out_dt);
+    }
 
-#elif LSI4_VK_ELEM_MODE == 1
+#elif BITLOCK_VK_ELEM_MODE == 1
     uint gid = gl_GlobalInvocationID.x;
     if (gid >= push_consts.total_elems) {
         return;
     }
     uint in_dt = push_consts.dtypes_packed & 0xFFu;
     uint out_dt = (push_consts.dtypes_packed >> 8u) & 0xFFu;
-    float x = uintBitsToFloat(LSI4_LOAD_ACT_F32_BITS(x_buf.data, gid, in_dt));
+    float x = uintBitsToFloat(BITLOCK_LOAD_ACT_F32_BITS(x_buf.data, gid, in_dt));
     float y;
     if (push_consts.approx_mode == 0u) {
         y = 0.5 * x * (1.0 + backbone_erf_f32(x * 0.7071067811865475244));
@@ -475,9 +589,21 @@ void main() {
         float c_in = clamp(inner, -15.0, 15.0);
         y = 0.5 * x * (1.0 + tanh(c_in));
     }
-    BACKBONE_ELEM_STORE(out_buf.data, gid, y, out_dt);
+    bool even_out_u16 = (out_dt != BITLOCK_GPU_DTYPE_F32)
+        && ((push_consts.total_elems & 1u) == 0u)
+        && (BITLOCK_VK_SPEC_SUBGROUP_SIZE >= 2u);
+    if (even_out_u16) {
+        uint fb = floatBitsToUint(y);
+        uint enc = (out_dt == BITLOCK_GPU_DTYPE_F16) ? f32_bits_to_f16_rne_int(fb) : f32_bits_to_bf16_rne_int(fb);
+        uint partner = subgroupShuffleXor(enc, 1u);
+        if ((gid & 1u) == 0u) {
+            out_buf.data[gid >> 1u] = (enc & 0xFFFFu) | ((partner & 0xFFFFu) << 16u);
+        }
+    } else {
+        BACKBONE_ELEM_STORE(out_buf.data, gid, y, out_dt);
+    }
 
-#elif LSI4_VK_ELEM_MODE == 2
+#elif BITLOCK_VK_ELEM_MODE == 2
     uint gid = gl_GlobalInvocationID.x;
     if (gid >= push_consts.count) {
         return;
@@ -501,9 +627,9 @@ void main() {
         uint t2 = 0u;
         uint n_terms = 2u;
         if (push_consts.op_kind == 1u) {
-            t0 = LSI4_LOAD_ACT_F32_BITS(a_buf.data, gid, a_dt);
-            t1 = LSI4_LOAD_ACT_F32_BITS(b_buf.data, gid, b_dt);
-            t2 = LSI4_LOAD_ACT_F32_BITS(c_buf.data, gid, c_dt);
+            t0 = BITLOCK_LOAD_ACT_F32_BITS(a_buf.data, gid, a_dt);
+            t1 = BITLOCK_LOAD_ACT_F32_BITS(b_buf.data, gid, b_dt);
+            t2 = BITLOCK_LOAD_ACT_F32_BITS(c_buf.data, gid, c_dt);
             n_terms = 3u;
         } else {
             bool use_cls = false;
@@ -525,24 +651,31 @@ void main() {
                 }
             }
             if (lhs_dt == out_dt && b_dt == out_dt
-                && (out_dt == LSI4_GPU_DTYPE_BF16 || out_dt == LSI4_GPU_DTYPE_F16)) {
+                && (out_dt == BITLOCK_GPU_DTYPE_BF16 || out_dt == BITLOCK_GPU_DTYPE_F16)) {
                 uint ha = 0u;
                 if (use_cls) {
-                    ha = LSI4_LOAD_U16_ELEM(c_buf.data, lhs_idx);
+                    ha = BITLOCK_LOAD_U16_ELEM(c_buf.data, lhs_idx);
                 } else {
-                    ha = LSI4_LOAD_U16_ELEM(a_buf.data, lhs_idx);
+                    ha = BITLOCK_LOAD_U16_ELEM(a_buf.data, lhs_idx);
                 }
-                uint hb = LSI4_LOAD_U16_ELEM(b_buf.data, gid);
+                uint hb = BITLOCK_LOAD_U16_ELEM(b_buf.data, gid);
                 uint enc = backbone_add2_sticky_i32_u16(ha, hb, out_dt);
-                LSI4_ATOMIC_STORE_U16_SLOT(out_buf.data, gid, enc);
+                if (((push_consts.count & 1u) == 0u) && (BITLOCK_VK_SPEC_SUBGROUP_SIZE >= 2u)) {
+                    uint partner = subgroupShuffleXor(enc, 1u);
+                    if ((gid & 1u) == 0u) {
+                        out_buf.data[gid >> 1u] = (enc & 0xFFFFu) | ((partner & 0xFFFFu) << 16u);
+                    }
+                } else {
+                    BITLOCK_ATOMIC_STORE_U16_SLOT(out_buf.data, gid, enc);
+                }
                 return;
             }
             if (use_cls) {
-                t0 = LSI4_LOAD_ACT_F32_BITS(c_buf.data, lhs_idx, lhs_dt);
+                t0 = BITLOCK_LOAD_ACT_F32_BITS(c_buf.data, lhs_idx, lhs_dt);
             } else {
-                t0 = LSI4_LOAD_ACT_F32_BITS(a_buf.data, lhs_idx, lhs_dt);
+                t0 = BITLOCK_LOAD_ACT_F32_BITS(a_buf.data, lhs_idx, lhs_dt);
             }
-            t1 = LSI4_LOAD_ACT_F32_BITS(b_buf.data, gid, b_dt);
+            t1 = BITLOCK_LOAD_ACT_F32_BITS(b_buf.data, gid, b_dt);
         }
         for (uint ti = 0u; ti < n_terms; ++ti) {
             uint tb = (ti == 0u) ? t0 : ((ti == 1u) ? t1 : t2);
@@ -550,9 +683,9 @@ void main() {
         }
     } else if (push_consts.op_kind == 2u) {
         // scale_add: out = alpha * a + beta * b via exact 48-bit StickyAccI64 + single final RNE
-        uint ab = LSI4_LOAD_ACT_F32_BITS(a_buf.data, gid, a_dt);
+        uint ab = BITLOCK_LOAD_ACT_F32_BITS(a_buf.data, gid, a_dt);
         uint b_idx = ((push_consts.flags & 1u) != 0u && push_consts.dim1 > 0u) ? (gid % push_consts.dim1) : gid;
-        uint bb = LSI4_LOAD_ACT_F32_BITS(b_buf.data, b_idx, b_dt);
+        uint bb = BITLOCK_LOAD_ACT_F32_BITS(b_buf.data, b_idx, b_dt);
         uint alpha_b = floatBitsToUint(push_consts.alpha);
         uint beta_b = floatBitsToUint(push_consts.beta);
         for (uint ti = 0u; ti < 2u; ++ti) {
@@ -569,10 +702,10 @@ void main() {
         uint d_idx = gid - b_idx * D;
         for (uint s = 0u; s < S; ++s) {
             uint a_idx = (b_idx * S + s) * D + d_idx;
-            merge_f32_bits_addend_into_sticky_i64(LSI4_LOAD_ACT_F32_BITS(a_buf.data, a_idx, a_dt), acc, nf, zneg);
+            merge_f32_bits_addend_into_sticky_i64(BITLOCK_LOAD_ACT_F32_BITS(a_buf.data, a_idx, a_dt), acc, nf, zneg);
         }
         if ((S & (S - 1u)) == 0u) {
-            if (nf == 0u && !lsi4_i64_is_zero(acc.acc)) {
+            if (nf == 0u && !bitlock_i64_is_zero(acc.acc)) {
                 acc.exp2 -= int(ctz32_u32(S));
             }
         } else {
@@ -592,109 +725,271 @@ void main() {
         for (uint k = 0u; k < K_sz; ++k) {
             int in_pos = int(o_pos * stride + k) - int(pad);
             if (in_pos >= 0 && uint(in_pos) < L_in) {
-                uint xb = LSI4_LOAD_ACT_F32_BITS(a_buf.data, ch * L_in + uint(in_pos), a_dt);
-                uint wb = LSI4_LOAD_ACT_F32_BITS(b_buf.data, ch * K_sz + k, b_dt);
+                uint xb = BITLOCK_LOAD_ACT_F32_BITS(a_buf.data, ch * L_in + uint(in_pos), a_dt);
+                uint wb = BITLOCK_LOAD_ACT_F32_BITS(b_buf.data, ch * K_sz + k, b_dt);
                 backbone_sticky_accum_f32_prod_bits(xb, wb, acc, nf, zneg);
             }
         }
         if ((push_consts.flags & 1u) != 0u) {
-            uint cb = LSI4_LOAD_ACT_F32_BITS(c_buf.data, ch, c_dt);
+            uint cb = BITLOCK_LOAD_ACT_F32_BITS(c_buf.data, ch, c_dt);
             merge_f32_bits_addend_into_sticky_i64(cb, acc, nf, zneg);
         }
     }
 
     // Single shared StickyAccI64 RNE store tail (handles op 0..5 + non-pow2 mean_pool_seq cleanly).
-    uint store_dt = (non_pow2_div != 0u) ? LSI4_GPU_DTYPE_F32 : out_dt;
-    uint enc = (nf == 0u && lsi4_i64_is_zero(acc.acc))
-        ? ((zneg != 0u) ? ((store_dt == LSI4_GPU_DTYPE_F32) ? 0x80000000u : 0x8000u) : 0u)
+    uint store_dt = (non_pow2_div != 0u) ? BITLOCK_GPU_DTYPE_F32 : out_dt;
+    uint enc = (nf == 0u && bitlock_i64_is_zero(acc.acc))
+        ? ((zneg != 0u) ? ((store_dt == BITLOCK_GPU_DTYPE_F32) ? 0x80000000u : 0x8000u) : 0u)
         : encode_sticky_i64_or_nonfin_to_dtype_int(acc, nf, store_dt);
     if (non_pow2_div != 0u) {
         BACKBONE_ELEM_STORE(out_buf.data, gid, uintBitsToFloat(enc) / float(non_pow2_div), out_dt);
-    } else if (out_dt == LSI4_GPU_DTYPE_F32) {
+    } else if (out_dt == BITLOCK_GPU_DTYPE_F32) {
         out_buf.data[gid] = enc;
+    } else if (((push_consts.count & 1u) == 0u) && (BITLOCK_VK_SPEC_SUBGROUP_SIZE >= 2u)) {
+        uint partner = subgroupShuffleXor(enc, 1u);
+        if ((gid & 1u) == 0u) {
+            out_buf.data[gid >> 1u] = (enc & 0xFFFFu) | ((partner & 0xFFFFu) << 16u);
+        }
     } else {
-        LSI4_ATOMIC_STORE_U16_SLOT(out_buf.data, gid, enc);
+        BITLOCK_ATOMIC_STORE_U16_SLOT(out_buf.data, gid, enc);
     }
 
-#else // LSI4_VK_ELEM_MODE == 3
+#else // BITLOCK_VK_ELEM_MODE == 3
     uint lid = gl_LocalInvocationID.x;
     uint logits_dt = push_consts.dtypes_packed & 0xFFu;
 
     if (push_consts.op_kind == 0u) {
-        // moe_topk_router: 1 workgroup per token, softmax + deterministic (val, min_idx) top_k
+        // moe_topk_router: 1 workgroup per token, universal softmax/sigmoid/sigmoid-after-topk +
+        // optional e_score_correction_bias + optional n_group/topk_group (greedy or sum-top2) +
+        // deterministic (val, min_idx) top_k + optional norm_topk_prob + routed_scaling_factor.
         uint tok = gl_WorkGroupID.x;
-        if (tok >= push_consts.N || push_consts.dim == 0u || push_consts.dim > 256u || push_consts.top_k == 0u) {
+        uint dim = push_consts.dim;
+        uint top_k = push_consts.top_k;
+        if (tok >= push_consts.N || dim == 0u || top_k == 0u) {
             return;
         }
-        uint base_off = push_consts.logits_offset_elems + tok * push_consts.dim;
-        float my_max = ROUTER_NEG_INF;
-        for (uint e = lid; e < push_consts.dim; e += LSI4_VK_SPEC_LOCAL_SIZE_X) {
-            float lv = uintBitsToFloat(LSI4_LOAD_ACT_F32_BITS(logits_buf.data, base_off + e, logits_dt));
-            s_probs[e] = lv;
-            my_max = max(my_max, lv);
-        }
-        float max_l = router_wg_max_f32(my_max, lid);
+        uint base_off = push_consts.logits_offset_elems + tok * dim;
+        uint out_base = tok * top_k;
+        uint eff_k = min(top_k, dim);
+        bool use_lds = (dim <= 1024u);
+        bool use_sig_after = (push_consts.flags & ROUTER_FLAG_SIGMOID_AFTER_TOPK) != 0u;
+        bool use_sig = !use_sig_after && ((push_consts.flags & ROUTER_FLAG_SIGMOID) != 0u);
+        uint score_mode = use_sig_after ? 2u : (use_sig ? 1u : 0u);
+        bool use_softmax = (score_mode == 0u);
+        bool has_bias = (push_consts.flags & ROUTER_FLAG_HAS_BIAS) != 0u;
+        bool do_norm = (push_consts.flags & ROUTER_FLAG_NORM_TOPK) != 0u;
+        bool group_sum_top2 = (push_consts.flags & ROUTER_FLAG_GROUP_SUM_TOP2) != 0u;
+        uint n_group = push_consts.group_params & 0xFFFFu;
+        uint topk_group = (push_consts.group_params >> 16u) & 0xFFFFu;
+        uint epg = push_consts.experts_per_group;
+        bool use_groups = (n_group > 1u && n_group <= 1024u && topk_group > 0u && topk_group < n_group && epg > 0u);
+        float scale_f = (push_consts.routed_scaling_factor != 0.0) ? push_consts.routed_scaling_factor : 1.0;
 
-        uint eff_k = min(push_consts.top_k, push_consts.dim);
-        uint n_sum_phases = ((push_consts.flags & 1u) != 0u) ? 2u : 1u;
-        // Unified 2-phase StickyAccI64 sum: phase 0 normalizes full softmax, phase 1 renormalizes top-k.
-        [[dont_unroll]]
-        for (uint sphase = 0u; sphase < n_sum_phases; ++sphase) {
+        float max_l = ROUTER_NEG_INF;
+        float inv_sum = 1.0;
+        if (use_softmax) {
+            float my_max = ROUTER_NEG_INF;
+            for (uint e = lid; e < dim; e += BITLOCK_VK_SPEC_LOCAL_SIZE_X) {
+                float lv = uintBitsToFloat(BITLOCK_LOAD_ACT_F32_BITS(logits_buf.data, base_off + e, logits_dt));
+                if (use_lds) {
+                    s_probs[e] = lv;
+                }
+                my_max = max(my_max, lv);
+            }
+            max_l = router_wg_max_f32(my_max, lid);
             StickyAccI64 sum_acc = sticky_acc_i64_zero();
             uint sum_nf = 0u;
             uint sum_zn = 1u;
-            uint lim = (sphase == 0u) ? push_consts.dim : eff_k;
             [[dont_unroll]]
-            for (uint e = lid; e < lim; e += LSI4_VK_SPEC_LOCAL_SIZE_X) {
-                uint pb;
-                if (sphase == 0u) {
-                    float p = exp(s_probs[e] - max_l);
+            for (uint e = lid; e < dim; e += BITLOCK_VK_SPEC_LOCAL_SIZE_X) {
+                float lv = use_lds
+                    ? s_probs[e]
+                    : uintBitsToFloat(BITLOCK_LOAD_ACT_F32_BITS(logits_buf.data, base_off + e, logits_dt));
+                float p = exp(lv - max_l);
+                if (use_lds) {
                     s_probs[e] = p;
-                    pb = floatBitsToUint(p);
-                } else {
-                    pb = out_vals_or_gen_buf.data[tok * push_consts.top_k + e];
                 }
-                merge_f32_bits_addend_into_sticky_i64(pb, sum_acc, sum_nf, sum_zn);
+                merge_f32_bits_addend_into_sticky_i64(floatBitsToUint(p), sum_acc, sum_nf, sum_zn);
             }
             float sum_p = router_wg_sum_sticky_i64_to_f32(sum_acc, sum_nf, sum_zn, lid);
-            float inv_sum = (sum_p > 0.0) ? (1.0 / sum_p) : 0.0;
-            if (sphase == 0u) {
-                for (uint e = lid; e < push_consts.dim; e += LSI4_VK_SPEC_LOCAL_SIZE_X) {
+            inv_sum = (sum_p > 0.0) ? (1.0 / sum_p) : 0.0;
+            if (use_lds) {
+                for (uint e = lid; e < dim; e += BITLOCK_VK_SPEC_LOCAL_SIZE_X) {
                     precise float np = s_probs[e] * inv_sum;
                     s_probs[e] = np;
                 }
                 barrier();
-                for (uint k = 0u; k < eff_k; ++k) {
-                    float loc_v = ROUTER_NEG_INF;
-                    uint loc_i = 0xFFFFFFFFu;
-                    for (uint e = lid; e < push_consts.dim; e += LSI4_VK_SPEC_LOCAL_SIZE_X) {
-                        float pv = s_probs[e];
-                        if (pv > loc_v || (pv == loc_v && e < loc_i)) {
-                            loc_v = pv;
-                            loc_i = e;
+            }
+        } else if (use_lds) {
+            for (uint e = lid; e < dim; e += BITLOCK_VK_SPEC_LOCAL_SIZE_X) {
+                float lv = uintBitsToFloat(BITLOCK_LOAD_ACT_F32_BITS(logits_buf.data, base_off + e, logits_dt));
+                s_probs[e] = use_sig ? router_sigmoid_f32(lv) : lv;
+            }
+            barrier();
+        }
+
+        // Single consolidated group + top-k selection (0 duplicated router_choice_score/sticky merge bloat).
+        if (use_groups) {
+            uint mask_words = (n_group + 31u) >> 5u;
+            for (uint w = lid; w < mask_words; w += BITLOCK_VK_SPEC_LOCAL_SIZE_X) {
+                s_group_mask[w] = 0u;
+            }
+            barrier();
+            [[dont_unroll]]
+            for (uint gs = 0u; gs < topk_group; ++gs) {
+                float best_gs = ROUTER_NEG_INF;
+                uint best_g = 0xFFFFFFFFu;
+                [[dont_unroll]]
+                for (uint g = 0u; g < n_group; ++g) {
+                    if (router_is_group_allowed(g)) {
+                        continue;
+                    }
+                    uint e_start = g * epg;
+                    uint e_end = min(e_start + epg, dim);
+                    if (e_start >= e_end) {
+                        continue;
+                    }
+                    float g_max1 = ROUTER_NEG_INF;
+                    uint g_idx1 = 0xFFFFFFFFu;
+                    float g_max2 = ROUTER_NEG_INF;
+                    uint n_gpasses = (group_sum_top2 && (e_end - e_start) > 1u) ? 2u : 1u;
+                    [[dont_unroll]]
+                    for (uint gp = 0u; gp < n_gpasses; ++gp) {
+                        float loc_v = ROUTER_NEG_INF;
+                        uint loc_i = 0xFFFFFFFFu;
+                        for (uint e = e_start + lid; e < e_end; e += BITLOCK_VK_SPEC_LOCAL_SIZE_X) {
+                            if (gp == 1u && e == g_idx1) {
+                                continue;
+                            }
+                            float unb_tmp;
+                            float cv = router_choice_score(
+                                use_lds, base_off, e, logits_dt, score_mode, max_l, inv_sum, has_bias, unb_tmp
+                            );
+                            if (cv > loc_v || (cv == loc_v && e < loc_i)) {
+                                loc_v = cv;
+                                loc_i = e;
+                            }
+                        }
+                        float pv;
+                        uint pi;
+                        router_wg_argmax_f32(loc_v, loc_i, lid, pv, pi);
+                        if (gp == 0u) {
+                            g_max1 = pv;
+                            g_idx1 = pi;
+                        } else {
+                            g_max2 = pv;
                         }
                     }
-                    float best_v;
-                    uint best_i;
-                    router_wg_argmax_f32(loc_v, loc_i, lid, best_v, best_i);
-                    if (lid == 0u) {
-                        uint dst = tok * push_consts.top_k + k;
-                        out_ids_buf.data[dst] = best_i;
-                        out_vals_or_gen_buf.data[dst] = floatBitsToUint(best_v);
+                    float g_score = (n_gpasses == 2u && g_max2 > ROUTER_NEG_INF)
+                        ? router_add2_sticky_i64_f32(g_max1, g_max2)
+                        : g_max1;
+                    if (g_score > best_gs || (g_score == best_gs && g < best_g)) {
+                        best_gs = g_score;
+                        best_g = g;
+                    }
+                }
+                if (lid == 0u && best_g < n_group) {
+                    s_group_mask[best_g >> 5u] |= (1u << (best_g & 31u));
+                }
+                barrier();
+            }
+        }
+
+        uint active_groups = use_groups ? n_group : 1u;
+        uint scan_epg = use_groups ? epg : dim;
+        [[dont_unroll]]
+        for (uint k = 0u; k < eff_k; ++k) {
+            float loc_v = ROUTER_NEG_INF;
+            float loc_unbiased = 0.0;
+            uint loc_i = 0xFFFFFFFFu;
+            [[dont_unroll]]
+            for (uint g = 0u; g < active_groups; ++g) {
+                if (use_groups && !router_is_group_allowed(g)) {
+                    continue;
+                }
+                uint e_start = g * scan_epg;
+                uint e_end = min(e_start + scan_epg, dim);
+                for (uint e = e_start + lid; e < e_end; e += BITLOCK_VK_SPEC_LOCAL_SIZE_X) {
+                    if (use_lds) {
+                        if (s_probs[e] == ROUTER_NEG_INF) {
+                            continue;
+                        }
+                    } else if (router_stream_already_picked(out_base, k, e)) {
+                        continue;
+                    }
+                    float sc;
+                    float cv = router_choice_score(
+                        use_lds, base_off, e, logits_dt, score_mode, max_l, inv_sum, has_bias, sc
+                    );
+                    if (cv > loc_v || (cv == loc_v && e < loc_i)) {
+                        loc_v = cv;
+                        loc_unbiased = sc;
+                        loc_i = e;
+                    }
+                }
+            }
+            float best_v;
+            uint best_i;
+            router_wg_argmax_f32(loc_v, loc_i, lid, best_v, best_i);
+            float picked_w = loc_unbiased;
+            if (has_bias || use_sig_after) {
+                if (lid == 0u && best_i < dim) {
+                    float raw_unbiased;
+                    router_choice_score(
+                        use_lds, base_off, best_i, logits_dt, score_mode, max_l, inv_sum, false, raw_unbiased
+                    );
+                    picked_w = use_sig_after ? router_sigmoid_f32(raw_unbiased) : raw_unbiased;
+                }
+            } else {
+                picked_w = best_v;
+            }
+            if (lid == 0u) {
+                uint dst = out_base + k;
+                if (best_i < dim) {
+                    out_ids_buf.data[dst] = best_i;
+                    out_vals_or_gen_buf.data[dst] = floatBitsToUint(picked_w);
+                    if (use_lds) {
                         s_probs[best_i] = ROUTER_NEG_INF;
                     }
-                    memoryBarrierBuffer();
-                    barrier();
+                } else {
+                    out_ids_buf.data[dst] = 0u;
+                    out_vals_or_gen_buf.data[dst] = 0u;
                 }
-            } else if (sum_p > 0.0) {
-                for (uint k = lid; k < eff_k; k += LSI4_VK_SPEC_LOCAL_SIZE_X) {
-                    uint dst = tok * push_consts.top_k + k;
-                    precise float w = uintBitsToFloat(out_vals_or_gen_buf.data[dst]) * inv_sum;
+            }
+            memoryBarrierBuffer();
+            barrier();
+        }
+
+        if (do_norm) {
+            StickyAccI64 norm_acc = sticky_acc_i64_zero();
+            uint norm_nf = 0u;
+            uint norm_zn = 1u;
+            [[dont_unroll]]
+            for (uint k = lid; k < eff_k; k += BITLOCK_VK_SPEC_LOCAL_SIZE_X) {
+                merge_f32_bits_addend_into_sticky_i64(out_vals_or_gen_buf.data[out_base + k], norm_acc, norm_nf, norm_zn);
+            }
+            float sum_k = router_wg_sum_sticky_i64_to_f32(norm_acc, norm_nf, norm_zn, lid);
+            if (sum_k > 0.0) {
+                float inv_k = 1.0 / sum_k;
+                for (uint k = lid; k < eff_k; k += BITLOCK_VK_SPEC_LOCAL_SIZE_X) {
+                    uint dst = out_base + k;
+                    precise float w = uintBitsToFloat(out_vals_or_gen_buf.data[dst]) * inv_k;
                     out_vals_or_gen_buf.data[dst] = floatBitsToUint(w);
                 }
             }
+            memoryBarrierBuffer();
+            barrier();
         }
-        if (lid == 0u && (push_consts.flags & 4u) != 0u) {
+
+        if (scale_f != 1.0) {
+            for (uint k = lid; k < eff_k; k += BITLOCK_VK_SPEC_LOCAL_SIZE_X) {
+                uint dst = out_base + k;
+                precise float w = uintBitsToFloat(out_vals_or_gen_buf.data[dst]) * scale_f;
+                out_vals_or_gen_buf.data[dst] = floatBitsToUint(w);
+            }
+        }
+
+        if (lid == 0u && (push_consts.flags & ROUTER_FLAG_WRITE_SEQ_POS_N) != 0u && !has_bias) {
             state_buf.data[0] = push_consts.N;
         }
     } else if (push_consts.op_kind == 1u) {
@@ -705,9 +1000,9 @@ void main() {
         }
         float loc_v = ROUTER_NEG_INF;
         uint loc_i = 0xFFFFFFFFu;
-        for (uint i = lid; i < push_consts.dim; i += LSI4_VK_SPEC_LOCAL_SIZE_X) {
+        for (uint i = lid; i < push_consts.dim; i += BITLOCK_VK_SPEC_LOCAL_SIZE_X) {
             float lv = uintBitsToFloat(
-                LSI4_LOAD_ACT_F32_BITS(logits_buf.data, push_consts.logits_offset_elems + i, logits_dt)
+                BITLOCK_LOAD_ACT_F32_BITS(logits_buf.data, push_consts.logits_offset_elems + i, logits_dt)
             );
             if (lv > loc_v || (lv == loc_v && i < loc_i)) {
                 loc_v = lv;
@@ -739,9 +1034,9 @@ void main() {
         }
         float loc_v = ROUTER_NEG_INF;
         uint loc_i = 0xFFFFFFFFu;
-        for (uint i = lid; i < push_consts.dim; i += LSI4_VK_SPEC_LOCAL_SIZE_X) {
+        for (uint i = lid; i < push_consts.dim; i += BITLOCK_VK_SPEC_LOCAL_SIZE_X) {
             float lv = uintBitsToFloat(
-                LSI4_LOAD_ACT_F32_BITS(logits_buf.data, push_consts.logits_offset_elems + i, logits_dt)
+                BITLOCK_LOAD_ACT_F32_BITS(logits_buf.data, push_consts.logits_offset_elems + i, logits_dt)
             );
             if (lv > loc_v || (lv == loc_v && i < loc_i)) {
                 loc_v = lv;
@@ -779,9 +1074,9 @@ void main() {
             uint row_off = push_consts.logits_offset_elems + t * push_consts.dim;
             float loc_v = ROUTER_NEG_INF;
             uint loc_i = 0xFFFFFFFFu;
-            for (uint i = lid; i < push_consts.dim; i += LSI4_VK_SPEC_LOCAL_SIZE_X) {
+            for (uint i = lid; i < push_consts.dim; i += BITLOCK_VK_SPEC_LOCAL_SIZE_X) {
                 float lv = uintBitsToFloat(
-                    LSI4_LOAD_ACT_F32_BITS(logits_buf.data, row_off + i, logits_dt)
+                    BITLOCK_LOAD_ACT_F32_BITS(logits_buf.data, row_off + i, logits_dt)
                 );
                 if (lv > loc_v || (lv == loc_v && i < loc_i)) {
                     loc_v = lv;

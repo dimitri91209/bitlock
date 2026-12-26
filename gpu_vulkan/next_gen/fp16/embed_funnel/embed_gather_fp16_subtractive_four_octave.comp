@@ -1,0 +1,422 @@
+// SPDX-License-Identifier: Apache-2.0
+// Production Embed Gather for Format 11 (Fp16SubtractiveFourOctave): `embed_gather_fp16_subtractive_four_octave.comp`
+//   Used by: engine/src/next_gen_runtime/embed_and_lm_head.rs (token embedding lookup for Format 11)
+//   Calls:   subtractive_seven_octave_abi.glsl, fp16_subtractive_four_octave_common.glsl
+//   Architecture (Core Rules 2, 4, 14, 16):
+//     - Layout B (6 SSBOs): 0=primary_weight_buf, 1=secondary_weight_buf, 2=col_shift_buf,
+//                           3=unused, 4=out_fp16_pairs, 5=aux_tokens.
+//     - 100% bit-exact lossless FP16 decode across Mode 0..3, RAGGED_ZERO_PAD, normals, all 2,046 subnormals,
+//       inline -0.0, Mode 3 sparse -0.0, u32 Pass 1B deep bands, and nonfinite_exception_table.
+//     - 100% pure integer Core Vulkan 1.3 (0 OpTypeFloat, 0 OpUDiv, 0 Int64, subgroup-agnostic S in {8,16,32,64}).
+#version 460
+#extension GL_EXT_control_flow_attributes : require
+
+#include "subtractive_seven_octave_abi.glsl"
+#include "fp16_subtractive_four_octave_common.glsl"
+
+NEXTGEN_DECLARE_LOCAL_SIZE_1D();
+
+// Layout B (MatrixComputeLayout, 6 SSBOs)
+layout(std430, binding = 0) readonly  buffer PrimaryWeightBuffer   { uint data[]; } primary_weight_buf;
+layout(std430, binding = 1) readonly  buffer SecondaryWeightBuffer { uint data[]; } secondary_weight_buf;
+layout(std430, binding = 2) readonly  buffer ColShiftBuffer        { uint data[]; } col_shift_buf;
+layout(std430, binding = 3) readonly  buffer UnusedBuffer          { uint data[]; } unused_buf;
+layout(std430, binding = 4) writeonly buffer OutFp16Buffer         { uint data[]; } out_fp16_pairs;
+layout(std430, binding = 5) readonly  buffer AuxTokenBuffer        { uint data[]; } aux_tokens;
+
+shared uint shared_fp16[64];
+shared uint shared_tile_mag[64];
+shared uint shared_tile_sign[64];
+shared uint shared_tile_band[64];
+shared uint shared_word_counts[128];
+
+void main() {
+    uint k_tile  = gl_WorkGroupID.x;
+    uint tok_idx = gl_WorkGroupID.y;
+    if (k_tile >= pc.num_blk64 || tok_idx >= pc.N) return;
+
+    uint row = aux_tokens.data[pc.aux_word_offset + tok_idx];
+    if (row >= pc.M) return;
+
+    uint tid                  = gl_LocalInvocationID.x;
+    bool has_col_shift        = (pc.flags & PC_FLAG_HAS_COL_SHIFT) != 0u;
+    bool has_non_primary_mode = (pc.flags & PC_FLAG_SUBTRACTIVE_HAS_NON_PRIMARY_MODES) != 0u;
+    bool has_ragged_zero_pad  = (pc.flags & PC_FLAG_SUBTRACTIVE_RAGGED_ZERO_PAD) != 0u;
+    uint group_k_blocks       = max(pc.group_k_blocks, 1u);
+    uint group_mask           = group_k_blocks - 1u;
+    uint group_shift          = uint(findLSB(group_k_blocks));
+    uint num_groups_per_row   = (pc.num_blk64 + group_mask) >> group_shift;
+
+    uint row_tile_idx          = row >> 4u;
+    uint local_row             = row & 15u;
+    uint group_hdr_blk         = k_tile & ~group_mask;
+    uint group_idx             = group_hdr_blk >> group_shift;
+    uint tile_idx              = row_tile_idx * pc.num_blk64 + k_tile;
+    uint hdr_tile_idx          = row_tile_idx * pc.num_blk64 + group_hdr_blk;
+    uint row_limit             = min(16u, pc.M - row_tile_idx * 16u);
+    uint col_limit             = min(64u, pc.K - k_tile * 64u);
+    bool is_ragged_tile        = has_ragged_zero_pad && (row_limit < 16u || col_limit < 64u);
+    uint anchor_words_per_band = (has_ragged_zero_pad && row_limit < 16u) ? ((row_limit + 3u) >> 2u) : 4u;
+
+    uint superblock_mode = SUPERBLOCK_MODE_PRIMARY_DENSE;
+    if (has_non_primary_mode) {
+        uint mode_dir_off     = primary_weight_buf.data[SUBTRACTIVE_BUF1_WORD_SUPERBLOCK_MODE_DIR_OFF];
+        uint group_linear_idx = row_tile_idx * num_groups_per_row + group_idx;
+        uint mode_dir_word    = primary_weight_buf.data[mode_dir_off + (group_linear_idx >> 4u)];
+        superblock_mode       = (mode_dir_word >> ((group_linear_idx & 15u) << 1u)) & 3u;
+    }
+    uint num_dense_bands = (superblock_mode == SUPERBLOCK_MODE_DUAL_DENSE) ? 2u
+                         : ((superblock_mode == SUPERBLOCK_MODE_QUAD_DENSE) ? 4u : 1u);
+
+    if (tid < 64u) {
+        shared_tile_mag[tid]  = 0u;
+        shared_tile_sign[tid] = 0u;
+        shared_tile_band[tid] = 0u;
+    }
+    uint buf1_off  = primary_weight_buf.data[pc.buf1_tile_off_u32 + tile_idx];
+    uint buf1_next = primary_weight_buf.data[pc.buf1_tile_off_u32 + tile_idx + 1u];
+    bool has_dense_tile = (buf1_off != buf1_next && superblock_mode != SUPERBLOCK_MODE_SPARSE_ONLY);
+
+    if (has_dense_tile && !is_ragged_tile) {
+        // Fast parallel aligned [16 x 64] decode:
+        //   1. All threads compute (esc_cnt, bit1_cnt, bit0_cnt) for all 128 quotient words in parallel.
+        //   2. Threads 0 & 1 sum prefix counts in LDS and decode ONLY the 64 columns of `local_row` (16x fewer decodes!).
+        bool tile_has_header = (k_tile == group_hdr_blk);
+        uint header_words    = tile_has_header ? (anchor_words_per_band * num_dense_bands) : 0u;
+        uint band_sel_words  = (superblock_mode == SUPERBLOCK_MODE_DUAL_DENSE) ? 32u
+                             : ((superblock_mode == SUPERBLOCK_MODE_QUAD_DENSE) ? 64u : 0u);
+        uint band_sel_base   = pc.buf1_tiles_data_u32 + buf1_off + header_words;
+        uint buf1_body       = band_sel_base + band_sel_words;
+        uint esc_base        = buf1_body + 160u;
+
+        uint buf2_base       = pc.buf2_tiles_data_u32 + secondary_weight_buf.data[pc.buf2_tile_off_u32 + tile_idx];
+        uint micro_header    = secondary_weight_buf.data[buf2_base];
+        uint res_nib_base    = buf2_base + 1u;
+        uint pair43_base     = res_nib_base + 128u;
+        uint bit2_base       = pair43_base + 64u;
+        uint bit1_base       = bit2_base + 32u;
+        uint bit0_base       = bit1_base + (micro_header & 0xFFu);
+
+        [[dont_unroll]] for (uint w_idx = tid; w_idx < 128u; w_idx += SPEC_LOCAL_SIZE_X) {
+            uint q_w = primary_weight_buf.data[buf1_body + w_idx];
+            uint r_w = secondary_weight_buf.data[res_nib_base + w_idx];
+            uint b1_m, b0_m, esc_m;
+            build_fp16_subtractive_eight_nibble_masks_raw_esc(q_w, r_w, b1_m, b0_m, esc_m);
+            shared_word_counts[w_idx] = (uint(bitCount(esc_m)) & 0xFFu)
+                                      | ((uint(bitCount(b1_m)) & 0xFFu) << 8u)
+                                      | ((uint(bitCount(b0_m)) & 0xFFu) << 16u);
+        }
+        barrier();
+
+        if (tid < 2u) {
+            uint k_half          = tid;
+            uint start_word      = (k_half << 6u) + (local_row << 2u);
+            uint esc_prefix_cnt  = 0u;
+            uint bit1_bit_cursor = 0u;
+            uint bit0_bit_cursor = 0u;
+            [[dont_unroll]] for (uint wi = 0u; wi < start_word; ++wi) {
+                uint c = shared_word_counts[wi];
+                esc_prefix_cnt  += (c & 0xFFu);
+                bit1_bit_cursor += (c >> 8u) & 0xFFu;
+                bit0_bit_cursor += (c >> 16u) & 0xFFu;
+            }
+            uint esc_bit_cursor = esc_prefix_cnt * 5u;
+
+            uint elem_base  = start_word << 3u;
+            uint sign_word  = primary_weight_buf.data[buf1_body + 128u + (elem_base >> 5u)];
+            uint bit2_word  = secondary_weight_buf.data[bit2_base + (elem_base >> 5u)];
+            uint band_sel_w0 = (superblock_mode == SUPERBLOCK_MODE_DUAL_DENSE)
+                             ? primary_weight_buf.data[band_sel_base + (elem_base >> 5u)]
+                             : ((superblock_mode == SUPERBLOCK_MODE_QUAD_DENSE)
+                                 ? primary_weight_buf.data[band_sel_base + (elem_base >> 4u)] : 0u);
+            uint band_sel_w1 = (superblock_mode == SUPERBLOCK_MODE_QUAD_DENSE)
+                             ? primary_weight_buf.data[band_sel_base + (elem_base >> 4u) + 1u] : 0u;
+
+            [[dont_unroll]] for (uint w4 = 0u; w4 < 4u; ++w4) {
+                uint q_w  = primary_weight_buf.data[buf1_body + start_word + w4];
+                uint r_w  = secondary_weight_buf.data[res_nib_base + start_word + w4];
+                uint p43w = secondary_weight_buf.data[pair43_base + ((start_word + w4) >> 1u)];
+                uint p43s = ((start_word + w4) & 1u) << 4u;
+                [[dont_unroll]] for (uint j = 0u; j < 8u; ++j) {
+                    uint col_in_half         = (w4 << 3u) + j;
+                    uint rounded_quotient    = (q_w >> (j << 2u)) & 0xFu;
+                    uint residual_low_nibble = (r_w >> (j << 2u)) & 0xFu;
+                    uint residual_pair43     = (p43w >> (p43s + (j << 1u))) & 3u;
+                    uint residual_bit2       = (bit2_word >> col_in_half) & 1u;
+                    uint sign_bit            = (sign_word >> col_in_half) & 1u;
+                    uint lane_band_id        = 0u;
+                    if (superblock_mode == SUPERBLOCK_MODE_DUAL_DENSE) {
+                        lane_band_id = (band_sel_w0 >> col_in_half) & 1u;
+                    } else if (superblock_mode == SUPERBLOCK_MODE_QUAD_DENSE) {
+                        uint bw = (col_in_half < 16u) ? band_sel_w0 : band_sel_w1;
+                        lane_band_id = (bw >> ((col_in_half & 15u) << 1u)) & 3u;
+                    }
+                    if (rounded_quotient == 15u) {
+                        uint esc_word_idx = esc_bit_cursor >> 5u;
+                        uint esc_bit_sh   = esc_bit_cursor & 31u;
+                        rounded_quotient  = 15u + extract_5bit_from_word_pair(
+                            primary_weight_buf.data[esc_base + esc_word_idx],
+                            primary_weight_buf.data[esc_base + esc_word_idx + 1u],
+                            esc_bit_sh
+                        );
+                        esc_bit_cursor += 5u;
+                    }
+                    uint effective_quotient = (rounded_quotient << 1u) - (residual_low_nibble >> 3u);
+                    uint residual_bit1      = 0u;
+                    uint residual_bit0      = 0u;
+                    if (effective_quotient < 16u) {
+                        residual_bit1    = (secondary_weight_buf.data[bit1_base + (bit1_bit_cursor >> 5u)] >> (bit1_bit_cursor & 31u)) & 1u;
+                        bit1_bit_cursor += 1u;
+                    }
+                    if (effective_quotient < 8u) {
+                        residual_bit0    = (secondary_weight_buf.data[bit0_base + (bit0_bit_cursor >> 5u)] >> (bit0_bit_cursor & 31u)) & 1u;
+                        bit0_bit_cursor += 1u;
+                    }
+                    uint col64 = (k_half << 5u) + col_in_half;
+                    shared_tile_mag[col64] = combine_fp16_subtractive_four_octave_magnitude(
+                        rounded_quotient, residual_low_nibble,
+                        residual_pair43, residual_bit2, residual_bit1, residual_bit0
+                    );
+                    shared_tile_sign[col64] = sign_bit;
+                    shared_tile_band[col64] = lane_band_id;
+                }
+            }
+        }
+    } else if (has_dense_tile && tid == 0u) {
+        {
+            bool tile_has_header = (k_tile == group_hdr_blk);
+            uint valid_count     = is_ragged_tile ? (row_limit * col_limit) : 1024u;
+            uint header_words    = tile_has_header ? (anchor_words_per_band * num_dense_bands) : 0u;
+            uint band_sel_words  = (superblock_mode == SUPERBLOCK_MODE_DUAL_DENSE) ? ((valid_count + 31u) >> 5u)
+                                 : ((superblock_mode == SUPERBLOCK_MODE_QUAD_DENSE) ? (((valid_count << 1u) + 31u) >> 5u) : 0u);
+            uint quotient_words  = (valid_count + 7u) >> 3u;
+            uint pair43_words    = (valid_count + 15u) >> 4u;
+            uint bit2_words      = (valid_count + 31u) >> 5u;
+            uint sign_words      = bit2_words;
+
+            uint band_sel_base = pc.buf1_tiles_data_u32 + buf1_off + header_words;
+            uint buf1_body     = band_sel_base + band_sel_words;
+            uint esc_base      = buf1_body + quotient_words + sign_words;
+
+            uint buf2_off      = secondary_weight_buf.data[pc.buf2_tile_off_u32 + tile_idx];
+            uint buf2_base     = pc.buf2_tiles_data_u32 + buf2_off;
+            uint micro_header  = secondary_weight_buf.data[buf2_base];
+            uint res_nib_base  = buf2_base + 1u;
+            uint pair43_base   = res_nib_base + quotient_words;
+            uint bit2_base     = pair43_base + pair43_words;
+            uint bit1_base     = bit2_base + bit2_words;
+            uint bit0_base     = bit1_base + (micro_header & 0xFFu);
+
+            uint esc_bit_cursor  = 0u;
+            uint bit1_bit_cursor = 0u;
+            uint bit0_bit_cursor = 0u;
+
+            uint loop_rows = is_ragged_tile ? row_limit : 16u;
+            [[dont_unroll]] for (uint k_half = 0u; k_half < 2u; ++k_half) {
+                uint col_limit_half   = is_ragged_tile
+                    ? ((k_half == 0u) ? min(32u, col_limit) : ((col_limit > 32u) ? (col_limit - 32u) : 0u))
+                    : 32u;
+                uint k_half_elem_base = (k_half == 0u) ? 0u : (loop_rows * (is_ragged_tile ? min(32u, col_limit) : 32u));
+
+                [[dont_unroll]] for (uint row_iter = 0u; row_iter < loop_rows; ++row_iter) {
+                    [[dont_unroll]] for (uint col_in_half = 0u; col_in_half < col_limit_half; ++col_in_half) {
+                        uint elem_idx            = k_half_elem_base + row_iter * col_limit_half + col_in_half;
+                        uint nib_shift           = (elem_idx & 7u) << 2u;
+                        uint rounded_quotient    = (primary_weight_buf.data[buf1_body + (elem_idx >> 3u)] >> nib_shift) & 0xFu;
+                        uint residual_low_nibble = (secondary_weight_buf.data[res_nib_base + (elem_idx >> 3u)] >> nib_shift) & 0xFu;
+                        uint residual_pair43     = (secondary_weight_buf.data[pair43_base + (elem_idx >> 4u)] >> ((elem_idx & 15u) << 1u)) & 3u;
+                        uint residual_bit2       = (secondary_weight_buf.data[bit2_base + (elem_idx >> 5u)] >> (elem_idx & 31u)) & 1u;
+                        uint sign_bit            = (primary_weight_buf.data[buf1_body + quotient_words + (elem_idx >> 5u)] >> (elem_idx & 31u)) & 1u;
+                        uint lane_band_id        = 0u;
+                        if (superblock_mode == SUPERBLOCK_MODE_DUAL_DENSE) {
+                            lane_band_id = (primary_weight_buf.data[band_sel_base + (elem_idx >> 5u)] >> (elem_idx & 31u)) & 1u;
+                        } else if (superblock_mode == SUPERBLOCK_MODE_QUAD_DENSE) {
+                            lane_band_id = (primary_weight_buf.data[band_sel_base + (elem_idx >> 4u)] >> ((elem_idx & 15u) << 1u)) & 3u;
+                        }
+
+                        if (rounded_quotient == 15u) {
+                            uint esc_word_idx = esc_bit_cursor >> 5u;
+                            uint esc_bit_sh   = esc_bit_cursor & 31u;
+                            rounded_quotient  = 15u + extract_5bit_from_word_pair(
+                                primary_weight_buf.data[esc_base + esc_word_idx],
+                                primary_weight_buf.data[esc_base + esc_word_idx + 1u],
+                                esc_bit_sh
+                            );
+                            esc_bit_cursor += 5u;
+                        }
+                        uint effective_quotient = (rounded_quotient << 1u) - (residual_low_nibble >> 3u);
+                        uint residual_bit1      = 0u;
+                        uint residual_bit0      = 0u;
+                        if (effective_quotient < 16u) {
+                            residual_bit1    = (secondary_weight_buf.data[bit1_base + (bit1_bit_cursor >> 5u)] >> (bit1_bit_cursor & 31u)) & 1u;
+                            bit1_bit_cursor += 1u;
+                        }
+                        if (effective_quotient < 8u) {
+                            residual_bit0    = (secondary_weight_buf.data[bit0_base + (bit0_bit_cursor >> 5u)] >> (bit0_bit_cursor & 31u)) & 1u;
+                            bit0_bit_cursor += 1u;
+                        }
+                        if (row_iter == local_row) {
+                            uint col64 = k_half * 32u + col_in_half;
+                            shared_tile_mag[col64] = combine_fp16_subtractive_four_octave_magnitude(
+                                rounded_quotient, residual_low_nibble,
+                                residual_pair43, residual_bit2, residual_bit1, residual_bit0
+                            );
+                            shared_tile_sign[col64] = sign_bit;
+                            shared_tile_band[col64] = lane_band_id;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    barrier();
+
+    uint hdr_off  = primary_weight_buf.data[pc.buf1_tile_off_u32 + hdr_tile_idx];
+    uint hdr_next = primary_weight_buf.data[pc.buf1_tile_off_u32 + hdr_tile_idx + 1u];
+
+    if (tid < 64u) {
+        uint col_idx       = (k_tile << 6u) + tid;
+        uint fp16_out      = 0u;
+        int  col_shift_val = (has_col_shift && col_idx < pc.K)
+                           ? unpack_i8_from_u32(col_shift_buf.data[col_idx >> 2u], col_idx & 3u)
+                           : 0;
+        if (col_idx < pc.K) {
+            uint magnitude         = shared_tile_mag[tid];
+            uint sign_bit          = shared_tile_sign[tid];
+            uint lane_band_id      = shared_tile_band[tid];
+            uint row_anchor_exp_u8 = 255u;
+            if (hdr_off != hdr_next && superblock_mode != SUPERBLOCK_MODE_SPARSE_ONLY) {
+                uint anchor_idx = local_row >> 2u;
+                if (anchor_idx < anchor_words_per_band) {
+                    uint anchor_word  = primary_weight_buf.data[pc.buf1_tiles_data_u32 + hdr_off + lane_band_id * anchor_words_per_band + anchor_idx];
+                    row_anchor_exp_u8 = (anchor_word >> ((local_row & 3u) << 3u)) & 0xFFu;
+                }
+            }
+            if (magnitude != 0u && row_anchor_exp_u8 != 255u) {
+                int  msb_bit        = findMSB(magnitude);
+                int  delta          = 13 - msb_bit;
+                uint mantissa_10bit = (msb_bit >= 10) ? ((magnitude >> uint(msb_bit - 10)) & 0x3FFu)
+                                                      : ((magnitude << uint(10 - msb_bit)) & 0x3FFu);
+                int  effective_exp  = (int(row_anchor_exp_u8) - FP16_SUBTRACTIVE_ANCHOR_BIAS) - delta + col_shift_val;
+                fp16_out = encode_fp16_from_effective_exp(sign_bit, effective_exp, mantissa_10bit);
+            } else if (sign_bit != 0u) {
+                fp16_out = 0x8000u;
+            }
+        }
+        shared_fp16[tid] = fp16_out;
+    }
+    barrier();
+
+    // Overlay any Pass 1B u32 deep-band entries for this (row_tile_idx, group_idx, local_row, k_tile)
+    if (tid == 0u) {
+        uint primary_row_anchor_u8 = 255u;
+        if (hdr_off != hdr_next && superblock_mode != SUPERBLOCK_MODE_SPARSE_ONLY) {
+            uint anchor_idx = local_row >> 2u;
+            if (anchor_idx < anchor_words_per_band) {
+                uint anchor_word      = primary_weight_buf.data[pc.buf1_tiles_data_u32 + hdr_off + anchor_idx];
+                primary_row_anchor_u8 = (anchor_word >> ((local_row & 3u) << 3u)) & 0xFFu;
+            }
+        }
+        uint deep_dir_off = pc.deep_bands_dir_word_off;
+        if (deep_dir_off != 0xFFFFFFFFu) {
+            uint group_cursor  = secondary_weight_buf.data[deep_dir_off + row_tile_idx * 2u];
+            uint total_groups  = secondary_weight_buf.data[deep_dir_off + row_tile_idx * 2u + 1u];
+            uint col_lo_in_grp = (k_tile - group_hdr_blk) << 6u;
+            uint col_hi_in_grp = col_lo_in_grp + 64u;
+            [[dont_unroll]] for (uint group_iter = 0u; group_iter < total_groups; ++group_iter) {
+                uint group_header_word0 = secondary_weight_buf.data[group_cursor + 0u];
+                uint group_entry_count  = secondary_weight_buf.data[group_cursor + 1u];
+                uint entry_group_idx    = group_header_word0 & 0xFFFFu;
+                uint deep_band_index    = (group_header_word0 >> 16u) & 0x3Fu;
+                bool use_bitmap         = ((group_header_word0 >> 22u) & 1u) != 0u;
+                uint active_col_count   = ((group_header_word0 >> 23u) & 0x7Fu) + 1u;
+                uint stream_ptr         = group_cursor + 2u;
+                uint col_dir_ptr        = stream_ptr;
+                stream_ptr             += use_bitmap ? 4u : ((active_col_count + 3u) >> 2u);
+                uint modal_anchor_ptr   = stream_ptr;
+                if (deep_band_index == 0u) stream_ptr += 4u;
+                uint entries_base = stream_ptr;
+                group_cursor      = entries_base + group_entry_count; // 1 u32 per FP16 deep entry
+
+                if (entry_group_idx == group_idx) {
+                    uint group_row_anchor_u8 = primary_row_anchor_u8;
+                    if (deep_band_index == 0u) {
+                        uint modal_word     = secondary_weight_buf.data[modal_anchor_ptr + (local_row >> 2u)];
+                        group_row_anchor_u8 = (modal_word >> ((local_row & 3u) << 3u)) & 0xFFu;
+                    }
+                    uint cur_active_col = 0u;
+                    [[dont_unroll]] for (uint entry_iter = 0u; entry_iter < group_entry_count; ++entry_iter) {
+                        uint entry_u32 = secondary_weight_buf.data[entries_base + entry_iter];
+                        uint row_local = (entry_u32 >> 16u) & 0xFu;
+                        if (row_local == local_row) {
+                            uint col_in_group = 0u;
+                            if (use_bitmap) {
+                                uint seen_count = 0u;
+                                [[dont_unroll]] for (uint bitmap_idx = 0u; bitmap_idx < 4u; ++bitmap_idx) {
+                                    uint bitmap_bits = secondary_weight_buf.data[col_dir_ptr + bitmap_idx];
+                                    uint bit_cnt     = uint(bitCount(bitmap_bits));
+                                    if (cur_active_col < seen_count + bit_cnt) {
+                                        uint remaining = cur_active_col - seen_count;
+                                        [[dont_unroll]] while (remaining > 0u) {
+                                            bitmap_bits &= (bitmap_bits - 1u);
+                                            remaining -= 1u;
+                                        }
+                                        col_in_group = (bitmap_idx << 5u) | uint(findLSB(bitmap_bits));
+                                        break;
+                                    }
+                                    seen_count += bit_cnt;
+                                }
+                            } else {
+                                uint col_word = secondary_weight_buf.data[col_dir_ptr + (cur_active_col >> 2u)];
+                                col_in_group  = (col_word >> ((cur_active_col & 3u) << 3u)) & 0x7Fu;
+                            }
+                            if (col_in_group >= col_lo_in_grp && col_in_group < col_hi_in_grp) {
+                                uint col64   = col_in_group - col_lo_in_grp;
+                                uint col_idx = (k_tile << 6u) + col64;
+                                if (col_idx < pc.K) {
+                                    uint sign_bit       = (entry_u32 >> 13u) & 1u;
+                                    uint sub_delta      = (entry_u32 >> 10u) & 7u;
+                                    uint mantissa_10bit = entry_u32 & 0x3FFu;
+                                    if (sub_delta == 7u) {
+                                        shared_fp16[col64] = sign_bit << 15u;
+                                    } else {
+                                        int  delta         = int(deep_band_index << 2u) + int(sub_delta);
+                                        int  col_shift_val = has_col_shift ? unpack_i8_from_u32(col_shift_buf.data[col_idx >> 2u], col_idx & 3u) : 0;
+                                        int  effective_exp = (int(group_row_anchor_u8) - FP16_SUBTRACTIVE_ANCHOR_BIAS) - delta + col_shift_val;
+                                        shared_fp16[col64] = encode_fp16_from_effective_exp(sign_bit, effective_exp, mantissa_10bit);
+                                    }
+                                }
+                            }
+                        }
+                        if ((entry_u32 >> 31u) != 0u) cur_active_col += 1u;
+                    }
+                }
+            }
+        }
+    }
+    barrier();
+
+    // Restore optional Buffer 1 nonfinite_exception_table (±Inf / NaN) entries (`0` cost on finite weights).
+    if (pc.nonfinite_table_word_off != 0xFFFFFFFFu) {
+        uint k_col_base      = k_tile << 6u;
+        uint nonfinite_count = primary_weight_buf.data[pc.nonfinite_table_word_off];
+        [[dont_unroll]] for (uint nonfinite_idx = tid; nonfinite_idx < nonfinite_count; nonfinite_idx += gl_WorkGroupSize.x) {
+            uint entry_base    = pc.nonfinite_table_word_off + 1u + nonfinite_idx * 3u;
+            uint nonfinite_row = primary_weight_buf.data[entry_base];
+            uint nonfinite_col = primary_weight_buf.data[entry_base + 1u];
+            if (nonfinite_row == row && nonfinite_col >= k_col_base && nonfinite_col < k_col_base + col_limit) {
+                shared_fp16[nonfinite_col - k_col_base] = primary_weight_buf.data[entry_base + 2u] & 0xFFFFu;
+            }
+        }
+        barrier();
+    }
+
+    if (tid < 32u) {
+        uint col_pair_base = (k_tile << 5u) + tid;
+        if ((col_pair_base << 1u) < pc.K) {
+            uint packed_pair = (shared_fp16[tid << 1u] & 0xFFFFu)
+                             | ((shared_fp16[(tid << 1u) + 1u] & 0xFFFFu) << 16u);
+            out_fp16_pairs.data[(pc.token_offset + tok_idx) * pc.out_row_stride_u32 + col_pair_base] = packed_pair;
+        }
+    }
+}

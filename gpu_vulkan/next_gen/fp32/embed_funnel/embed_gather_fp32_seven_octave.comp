@@ -1,0 +1,141 @@
+// SPDX-License-Identifier: Apache-2.0
+// Bit-Exact FP32 Embedding Gather from FormatId::Fp32SevenOctaveSplitDraft (12).
+//   - Decodes exact IEEE-754 FP32 rows for `N` token IDs directly into output FP32 buffer.
+//   - Supports Mode 0 (PrimaryDense), Mode 1 (DualDense), Mode 3 (SparseOnly), deep_bands, and non-finite.
+//   - Dynamic SpecId 0..5 sizing (Core Rule 16), 0 OpTypeFloat, 0 OpCapability Int64, 0 spills.
+#version 460
+#extension GL_KHR_shader_subgroup_basic   : require
+#extension GL_EXT_control_flow_attributes : require
+
+#include "subtractive_seven_octave_abi.glsl"
+#include "fp32_seven_octave_common.glsl"
+
+NEXTGEN_DECLARE_LOCAL_SIZE_1D();
+
+// Layout B (6 SSBOs)
+layout(std430, binding = 0) readonly  buffer PrimaryWeightBuffer   { uint data[]; } primary_weight_buf;
+layout(std430, binding = 1) readonly  buffer SecondaryWeightBuffer { uint data[]; } secondary_weight_buf;
+layout(std430, binding = 2) readonly  buffer TokenIdBuffer         { uint data[]; } token_id_buf;
+layout(std430, binding = 3) readonly  buffer UnusedBuf3            { uint data[]; } unused_buf3;
+layout(std430, binding = 4) writeonly buffer OutputHiddenBuffer    { uint data[]; } out_buf;
+layout(std430, binding = 5) readonly  buffer AuxiliaryIndexBuffer  { uint data[]; } aux_index_buf;
+
+uint denormalize_finite_fp32_bits(uint sign_bit, int eff_exp, uint mant23) {
+    if (eff_exp >= 1) {
+        return ((sign_bit & 1u) << 31u) | (uint(eff_exp) << 23u) | (mant23 & 0x7FFFFFu);
+    }
+    uint rsh = uint(1 - eff_exp);
+    uint raw_m = (0x00800000u | (mant23 & 0x7FFFFFu)) >> rsh;
+    return ((sign_bit & 1u) << 31u) | (raw_m & 0x7FFFFFu);
+}
+
+void main() {
+    uint blk_idx = gl_WorkGroupID.x;
+    uint tok_idx = gl_WorkGroupID.y;
+    if (blk_idx >= pc.num_blk64 || tok_idx >= pc.N) return;
+
+    uint tid = gl_LocalInvocationID.x;
+    if (tid >= 64u) return;
+
+    uint col = blk_idx * 64u + tid;
+    if (col >= pc.K) return;
+
+    uint token_id = aux_index_buf.data[pc.aux_word_offset + tok_idx];
+    if (token_id >= pc.M) {
+        out_buf.data[(pc.token_offset + tok_idx) * pc.out_row_stride_u32 + col] = 0u;
+        return;
+    }
+
+    uint row_tile_idx = token_id >> 4u;
+    uint row_local    = token_id & 15u;
+    uint group_k_blocks = max(pc.group_k_blocks, 1u);
+    uint group_mask     = group_k_blocks - 1u;
+    uint group_shift    = uint(findLSB(group_k_blocks));
+    uint group_idx      = blk_idx >> group_shift;
+    uint group_hdr_blk  = blk_idx & ~group_mask;
+    uint num_groups     = (pc.num_blk64 + group_k_blocks - 1u) >> group_shift;
+    uint sb_idx         = row_tile_idx * num_groups + group_idx;
+
+    uint sb_mode = FP32_SUPERBLOCK_MODE_PRIMARY_DENSE;
+    if ((pc.flags & PC_FLAG_SUBTRACTIVE_HAS_NON_PRIMARY_MODES) != 0u) {
+        uint mode_dir_off = primary_weight_buf.data[15u];
+        uint mw = primary_weight_buf.data[mode_dir_off + (sb_idx >> 4u)];
+        sb_mode = (mw >> ((sb_idx & 15u) << 1u)) & 3u;
+    }
+
+    uint out_bits = 0u;
+    bool resolved = false;
+
+    if (sb_mode != FP32_SUPERBLOCK_MODE_SPARSE_ONLY) {
+        uint tile_off1_row = pc.buf1_tile_off_u32 + row_tile_idx * pc.num_blk64;
+        uint tile_off2_row = pc.buf2_tile_off_u32 + row_tile_idx * pc.num_blk64;
+        uint off1          = primary_weight_buf.data[tile_off1_row + blk_idx];
+        uint off2          = secondary_weight_buf.data[tile_off2_row + blk_idx];
+        uint group_hdr_off = primary_weight_buf.data[tile_off1_row + group_hdr_blk];
+
+        uint row_limit      = min(16u, pc.M - (row_tile_idx << 4u));
+        uint col_limit      = min(64u, pc.K - (blk_idx << 6u));
+        uint valid_cnt      = row_limit * col_limit;
+        uint anchor_w       = (row_limit + 1u) >> 1u;
+        uint hdr_words      = (sb_mode == FP32_SUPERBLOCK_MODE_DUAL_DENSE) ? (anchor_w * 2u) : anchor_w;
+        uint band_sel_words = (sb_mode == FP32_SUPERBLOCK_MODE_DUAL_DENSE) ? ((valid_cnt + 31u) >> 5u) : 0u;
+        uint tile_hdr_w     = ((blk_idx & group_mask) == 0u) ? hdr_words : 0u;
+        uint band_sel_base  = pc.buf1_tiles_data_u32 + off1 + tile_hdr_w;
+        uint body1_base     = band_sel_base + band_sel_words;
+        uint body2_base     = pc.buf2_tiles_data_u32 + off2;
+
+        uint half0_cols = min(col_limit, 32u);
+        uint half1_cols = (col_limit > 32u) ? (col_limit - 32u) : 0u;
+        uint elem_idx   = (tid < 32u)
+                        ? (row_local * half0_cols + tid)
+                        : (row_limit * half0_cols + row_local * half1_cols + (tid - 32u));
+
+        uint draft_word = primary_weight_buf.data[body1_base + (elem_idx >> 2u)];
+        uint draft_byte = (draft_word >> ((elem_idx & 3u) << 3u)) & 0xFFu;
+        uint delta3     = (draft_byte >> 4u) & 7u;
+        uint sign_bit   = (draft_byte >> 7u) & 1u;
+
+        if (delta3 < 7u) {
+            uint bit_pos = elem_idx * 19u;
+            uint w_idx   = bit_pos >> 5u;
+            uint b_off   = bit_pos & 31u;
+            uint lo_w    = secondary_weight_buf.data[body2_base + w_idx];
+            uint hi_w    = (b_off > 13u) ? secondary_weight_buf.data[body2_base + w_idx + 1u] : 0u;
+            uint mant_lo19 = fp32_extract_mant_lo19(lo_w, hi_w, b_off);
+            uint mant23    = ((draft_byte & 15u) << 19u) | mant_lo19;
+
+            uint band_id = 0u;
+            if (sb_mode == FP32_SUPERBLOCK_MODE_DUAL_DENSE) {
+                band_id = (primary_weight_buf.data[band_sel_base + (elem_idx >> 5u)] >> (elem_idx & 31u)) & 1u;
+            }
+            uint a_word = primary_weight_buf.data[pc.buf1_tiles_data_u32 + group_hdr_off + band_id * anchor_w + (row_local >> 1u)];
+            uint a_u16  = (a_word >> ((row_local & 1u) << 4u)) & 0xFFFFu;
+            int eff_exp = (int(a_u16) - FP32_ANCHOR_EXP_BIAS) - int(delta3);
+            out_bits = denormalize_finite_fp32_bits(sign_bit, eff_exp, mant23);
+            resolved = true;
+        } else if ((draft_byte & 15u) == 0u) {
+            out_bits = sign_bit << 31u; // exact ±0.0
+            resolved = true;
+        }
+    }
+
+    // Fallback to deep_bands if escaped
+    if (!resolved) {
+        uint deep_dir_off     = secondary_weight_buf.data[4u];
+        uint deep_entries_off = secondary_weight_buf.data[5u];
+        if (deep_dir_off != 0xFFFFFFFFu) {
+            uint s_off = secondary_weight_buf.data[deep_dir_off + sb_idx];
+            uint e_off = secondary_weight_buf.data[deep_dir_off + sb_idx + 1u];
+            uint target_col_in_grp = (blk_idx - group_hdr_blk) * 64u + tid;
+            uint target_coord = (row_local & 15u) | ((target_col_in_grp & 0x7FFu) << 4u);
+            [[dont_unroll]] for (uint cur = s_off; cur + 1u < e_off; cur += 2u) {
+                if (secondary_weight_buf.data[deep_entries_off + cur] == target_coord) {
+                    out_bits = secondary_weight_buf.data[deep_entries_off + cur + 1u];
+                    break;
+                }
+            }
+        }
+    }
+
+    out_buf.data[(pc.token_offset + tok_idx) * pc.out_row_stride_u32 + col] = out_bits;
+}

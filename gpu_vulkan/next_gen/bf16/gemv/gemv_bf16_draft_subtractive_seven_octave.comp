@@ -2,25 +2,30 @@
 // Production Mode-0 Aligned N = 1 Draft GEMV for Subtractive Seven-Octave Format 10 (NO Twin-Tree!)
 //   Used by: engine/src/next_gen_runtime/subtractive_seven_octave/draft_dispatch.rs (Mode A N = 1 aligned decode)
 //   Calls:   subtractive_seven_octave_abi.glsl, sticky_i64_uvec2.glsl,
-//            draft_bfp30_merge.glsl, subtractive_radix128_common.glsl
+//            draft_bfp30_merge.glsl, subtractive_seven_octave_draft_common.glsl
 //   Spec:    subformat-research/strict_3pass_6oct_research/STRICT_3PASS_6OCT_OFFLINE_SPEC.md (§3.1, §4.7)
-//   Proofs:  proofs/LosslessSparseInt4/NextGenSubtractiveRadix128.lean,
-//            proofs/LosslessSparseInt4/NextGenSubtractiveSevenOctaveSpec.lean
+//   Proofs:  proofs/BitLock/NextGenSubtractiveRadix128.lean,
+//            proofs/BitLock/NextGenSubtractiveSevenOctaveSpec.lean
 //   Architecture (Core Rules 2, 4, 14, 16):
-//     - Single-purpose Mode-0 aligned [16 x 64] fast path (multimode & ragged tensors dispatch to
+//     - Single-purpose Mode-0 aligned `group_k_blocks == 2` even-tile [16 x 64] fast path
+//       (multimode, ragged, non-2 superblock, or odd-tile tensors dispatch to
 //       gemv_bf16_draft_subtractive_seven_octave_multimode_ragged.comp).
+//     - Superblock-native `gk == 2` Ping-Pong: 1 batched SMEM fetch (`off0..2` + `exp0..1`, 1
+//       `s_wait_kmcnt`) per superblock, `anchor_w0..3` (`s_buffer_load_b128`) overlapped with
+//       previous tile compute, and 0 SMEM / 0 `s_wait_kmcnt` between Tile 0 and Tile 1.
+//     - Reads compact 64B-aligned Even/Odd `B0_HI` + packed `block_max_exp` emitted by
+//       `act_preslice_bf16_draft.comp` via 1x aligned `s_buffer_load_b512` (L0 K-cache hit,
+//       0 VMEM FIFO pollution!).
 //     - Canonical [k_half * 64 + row_local * 4 + quad_group] layout -> 1x buffer_load_b128 (nibbles) +
-//       1x buffer_load_b32 (signs) + 1x buffer_load_b32 (clamped escape preload) in an unbroken 3-load VMEM
-//       s_clause, overlapped via 2x Even/Odd Ping-Pong cross-tile prefetch (s_wait_loadcnt >= 3, 0 phi copies)
-//       + 1x s_buffer_load_b128 (scalar group row anchor) + 1x s_buffer_load_b512 (B0_HI activations into SGPRs).
-//     - Zero-escape tile fast bypass (`esc_words == 0u` skips escape mask extraction, DPP prefix sum,
-//       LDS store, and Phase 2 completely); escaping tiles stage the 8 half-activation words into
-//       `smem_act_b0_hi` before the existing `subgroupMemoryBarrierShared()` (0 extra barriers, 0 Phase-2 VMEM
-//       on `esc_in_lds`, 0 Phase-2 `v_cndmask` mux chains).
-//     - Dynamic SpecId 0..5 sizing (`lx = 128` -> 1 static barrier via Wave-0 balanced register fold
+//       1x buffer_load_b32 (signs) + 1x buffer_load_b32 (clamped escape preload) overlapped via
+//       2x Ping-Pong cross-tile prefetch, with Even/Odd SWAR Phase 1 (`pack_signed_aligned_nibble_quad`)
+//       and an isolated LDS-only 2x-batched Phase 2 escape loop (`esc_words <= 32`: 3-word LDS preload
+//       hoisted above `collapse_four_nibble_escape_masks` to hide `ds_load_b32` latency, 0 VMEM loads,
+//       0 `s_wait_loadcnt` stalls, 2x overlapped `ds_load_b32`, 1 packed `dotPacked4x8EXT`).
+//     - Dynamic SpecId 0..5 sizing (`lx = 64/128` -> 1 static barrier via Wave-0 balanced register fold
 //       `((slot0 + slot2) + (slot1 + slot3))`; `lx = 256` -> 2 barriers via stride-4 + Wave-0 balanced fold)
 //       and 0-LDS subgroupShuffleXor BF16x2 output store.
-//     - 0 OpTypeFloat, 0 OpUDiv, 0 Int64, 0 ds_bpermute_b32, 0 spills, Pre-Sched VGPRs <= 34, ISA <= 11 KB.
+//     - 0 OpTypeFloat, 0 OpUDiv, 0 Int64, 0 ds_bpermute_b32, 0 spills, Pre-Sched VGPRs <= 48, ISA < 24 KB.
 #version 460
 #extension GL_KHR_shader_subgroup_basic      : require
 #extension GL_KHR_shader_subgroup_vote       : require
@@ -33,114 +38,57 @@
 #include "subtractive_seven_octave_abi.glsl"
 #include "sticky_i64_uvec2.glsl"
 #include "draft_bfp30_merge.glsl"
-#include "subtractive_radix128_common.glsl"
+#include "subtractive_seven_octave_draft_common.glsl"
 
 NEXTGEN_DECLARE_LOCAL_SIZE_1D();
 
 // Layout B (MatrixComputeLayout, 6 SSBOs)
-layout(std430, binding = 0) readonly  buffer PrimaryWeightBuffer    { uint data[]; } primary_weight_buf;
-layout(std430, binding = 1) readonly  buffer UnusedSecondaryBuffer  { uint data[]; } secondary_weight_buf;
-layout(std430, binding = 2) readonly  buffer SlicedActivationBuffer { uint data[]; } activation_buf;
-layout(std430, binding = 3) readonly  buffer BiasScaleBuffer        { uint data[]; } bias_buf;
-layout(std430, binding = 4) writeonly buffer OutputOrSplitKBuffer   { uint data[]; } out_buf;
-layout(std430, binding = 5) readonly  buffer AuxiliaryIndexBuffer   { uint data[]; } aux_index_buf;
+layout(std430, binding = 0) readonly  buffer PrimaryWeightBuffer  { uint data[]; } primary_weight_buf;
+layout(std430, binding = 1) readonly  buffer UnusedSecondaryBuf   { uint data[]; } unused_secondary_buf;
+layout(std430, binding = 2) readonly  buffer DraftSlicedActBuf    { uint data[]; } activation_buf;
+layout(std430, binding = 3) readonly  buffer BiasScaleBuffer      { uint data[]; } bias_buf;
+layout(std430, binding = 4) writeonly buffer OutputOrSplitKBuffer { uint data[]; } out_buf;
+layout(std430, binding = 5) readonly  buffer AuxiliaryIndexBuffer { uint data[]; } aux_index_buf;
 
-// 2,560 B worst-case LDS at lx = 256 (1,280 B at lx = 128; 0 smem_out_bf16)
+// 2,560 B worst-case LDS at lx = 256 (1,280 B at lx = 128, 640 B at lx = 64; 0 smem_out_bf16)
 shared int  smem_mantissa[8u * 16u];
 shared int  smem_exp2[8u * 16u];
 shared uint smem_esc_preload[8u * 32u];
 shared uint smem_act_b0_hi[8u * 16u];
 
 struct DraftActiveTileMeta {
-    uint  body_base;
-    uint  esc_words;
-    uint  act_b0_base;
-    int   act_block_exp2;
-    uvec4 anchor_words;
+    uint body_base;
+    uint esc_words;
+    uint act_b0_base;
+    int  act_block_exp2;
+    uint row_anchor_u8;
 };
 
-struct DraftSubgroupTileCursor {
-    uint  group_hdr;
-    uint  blk_idx;
-    uint  sub_end;
-    uvec4 cur_anchor_words;
-};
-
-// Advance subgroup cursor to the next active (non-empty, non-all-zero) tile in exact ascending
-// (group_hdr, blk_idx) order using scalar SMEM loads only (0 VMEM loads on skipped tiles).
-bool advance_draft_tile_cursor(
-    inout DraftSubgroupTileCursor cursor,
-    uint blk_start,
-    uint blk_end,
-    uint group_k_blocks,
-    uint group_mask,
-    uint super_stride,
-    uint tile_off_row_base,
-    uint act_token_base,
-    out DraftActiveTileMeta meta
-) {
-    meta.body_base      = 0u;
-    meta.esc_words      = 0u;
-    meta.act_b0_base    = 0u;
-    meta.act_block_exp2 = 0;
-    meta.anchor_words   = uvec4(0xFFFFFFFFu);
-
-    [[dont_unroll]] while (true) {
-        if (cursor.blk_idx >= cursor.sub_end) {
-            if (cursor.group_hdr >= blk_end) {
-                return false;
-            }
-            uint cur_group_hdr = cursor.group_hdr;
-            cursor.group_hdr  += super_stride;
-            uint sub_start     = max(cur_group_hdr, blk_start);
-            uint sub_end       = min(cur_group_hdr + group_k_blocks, blk_end);
-            if (sub_start >= sub_end) continue;
-
-            uint group_hdr_off  = subgroupBroadcastFirst(primary_weight_buf.data[tile_off_row_base + cur_group_hdr]);
-            uint group_hdr_next = subgroupBroadcastFirst(primary_weight_buf.data[tile_off_row_base + cur_group_hdr + 1u]);
-            if (group_hdr_off + 4u > group_hdr_next) continue;
-
-            // 1x s_buffer_load_b128 scalar group row anchor kept in 4 SGPRs (0 VGPR pressure across ping-pong!)
-            uint anchor_base = pc.buf1_tiles_data_u32 + group_hdr_off;
-            cursor.cur_anchor_words = uvec4(
-                subgroupBroadcastFirst(primary_weight_buf.data[anchor_base + 0u]),
-                subgroupBroadcastFirst(primary_weight_buf.data[anchor_base + 1u]),
-                subgroupBroadcastFirst(primary_weight_buf.data[anchor_base + 2u]),
-                subgroupBroadcastFirst(primary_weight_buf.data[anchor_base + 3u])
-            );
-
-            cursor.blk_idx = sub_start;
-            cursor.sub_end = sub_end;
-        }
-
-        uint blk_idx       = cursor.blk_idx;
-        cursor.blk_idx     = blk_idx + 1u;
-        uint tile_off_now  = subgroupBroadcastFirst(primary_weight_buf.data[tile_off_row_base + blk_idx]);
-        uint tile_off_next = subgroupBroadcastFirst(primary_weight_buf.data[tile_off_row_base + blk_idx + 1u]);
-
-        uint tile_body_off = tile_off_now + (((blk_idx & group_mask) == 0u) ? 4u : 0u);
-        if (tile_body_off + 160u > tile_off_next) {
-            continue;
-        }
-
-        uint act_b0_base    = subgroupBroadcastFirst((act_token_base + blk_idx) * B0_BLK_STRIDE_U32);
-        uint act_word_flags = subgroupBroadcastFirst(activation_buf.data[act_b0_base + B0_OFF_HDR_U32 + 1u]);
-        if ((act_word_flags & ACT_FLAG_IS_ALL_ZERO) != 0u) {
-            continue;
-        }
-        int act_block_exp2 = int(subgroupBroadcastFirst(activation_buf.data[act_b0_base + B0_OFF_HDR_U32 + 0u]));
-
-        meta.body_base      = subgroupBroadcastFirst(pc.buf1_tiles_data_u32 + tile_body_off);
-        meta.esc_words      = subgroupBroadcastFirst((tile_off_next - tile_body_off) - 160u);
-        meta.act_b0_base    = act_b0_base;
-        meta.act_block_exp2 = act_block_exp2;
-        meta.anchor_words   = cursor.cur_anchor_words;
-        return true;
-    }
+// Collapse four 4-bit-strided 8-bit escape masks packed in `raw = e0 | (e1<<1) | (e2<<2) | (e3<<3)`
+// into one dense 32-bit `esc_mask` (`bits 0..31`) by pairing `(e0, e2)` and `(e1, e3)` in Stage 2.
+uint collapse_four_nibble_escape_masks(uint raw) {
+    uint e0 = raw & 0x11111111u;
+    uint e1 = (raw >> 1u) & 0x11111111u;
+    uint e2 = (raw >> 2u) & 0x11111111u;
+    uint e3 = (raw >> 3u) & 0x11111111u;
+    uint t0 = (e0 | (e0 >> 3u)) & 0x03030303u;
+    uint t1 = (e1 | (e1 >> 3u)) & 0x03030303u;
+    uint t2 = (e2 | (e2 >> 3u)) & 0x03030303u;
+    uint t3 = (e3 | (e3 >> 3u)) & 0x03030303u;
+    uint p02 = t0 | (t2 << 4u);
+    uint p13 = t1 | (t3 << 4u);
+    p02 = (p02 | (p02 >> 6u)) & 0x00FF00FFu;
+    p13 = (p13 | (p13 >> 6u)) & 0x00FF00FFu;
+    uint m0 = (p02 & 0xFu) | ((p02 >> 12u) & 0xF0u);
+    uint m2 = ((p02 >> 4u) & 0xFu) | ((p02 >> 16u) & 0xF0u);
+    uint m1 = (p13 & 0xFu) | ((p13 >> 12u) & 0xF0u);
+    uint m3 = ((p13 >> 4u) & 0xFu) | ((p13 >> 16u) & 0xF0u);
+    return m0 | (m1 << 8u) | (m2 << 16u) | (m3 << 24u);
 }
 
-// Consume one prefetched [16 x 64] tile (B0_HI s_buffer_load_b512 + Phase 1 OpSDot + Phase 2 LDS escape
-// + subgroupShuffleXor half-merge + draft_bfp30_merge) while next tile VMEM loads stay in flight.
+// Consume one prefetched [16 x 64] tile (64B-aligned B0_HI `s_buffer_load_b512` + Even/Odd SWAR Phase 1
+// OpSDot + isolated LDS-only 2x-batched Phase 2 escape loop with 0 `s_wait_loadcnt` + subgroupShuffleXor
+// half-merge + draft_bfp30_merge) while next tile VMEM loads stay 100% in flight.
 void accumulate_prefetched_draft_tile(
     DraftActiveTileMeta meta,
     uint nib_word0,
@@ -159,25 +107,29 @@ void accumulate_prefetched_draft_tile(
     uint k_half_idx    = lane_idx >> 4u;
     uint row_local     = lane_idx & 15u;
     uint act_quad_base = k_half_idx << 3u;
-    // 1x s_buffer_load_b512 (B0_HI activations -> SGPRs, 0 ds_bpermute_b32)
-    uint act_s0  = subgroupBroadcastFirst(activation_buf.data[meta.act_b0_base + B0_OFF_HI_U32 + 0u]);
-    uint act_s1  = subgroupBroadcastFirst(activation_buf.data[meta.act_b0_base + B0_OFF_HI_U32 + 1u]);
-    uint act_s2  = subgroupBroadcastFirst(activation_buf.data[meta.act_b0_base + B0_OFF_HI_U32 + 2u]);
-    uint act_s3  = subgroupBroadcastFirst(activation_buf.data[meta.act_b0_base + B0_OFF_HI_U32 + 3u]);
-    uint act_s4  = subgroupBroadcastFirst(activation_buf.data[meta.act_b0_base + B0_OFF_HI_U32 + 4u]);
-    uint act_s5  = subgroupBroadcastFirst(activation_buf.data[meta.act_b0_base + B0_OFF_HI_U32 + 5u]);
-    uint act_s6  = subgroupBroadcastFirst(activation_buf.data[meta.act_b0_base + B0_OFF_HI_U32 + 6u]);
-    uint act_s7  = subgroupBroadcastFirst(activation_buf.data[meta.act_b0_base + B0_OFF_HI_U32 + 7u]);
-    uint act_s8  = subgroupBroadcastFirst(activation_buf.data[meta.act_b0_base + B0_OFF_HI_U32 + 8u]);
-    uint act_s9  = subgroupBroadcastFirst(activation_buf.data[meta.act_b0_base + B0_OFF_HI_U32 + 9u]);
-    uint act_s10 = subgroupBroadcastFirst(activation_buf.data[meta.act_b0_base + B0_OFF_HI_U32 + 10u]);
-    uint act_s11 = subgroupBroadcastFirst(activation_buf.data[meta.act_b0_base + B0_OFF_HI_U32 + 11u]);
-    uint act_s12 = subgroupBroadcastFirst(activation_buf.data[meta.act_b0_base + B0_OFF_HI_U32 + 12u]);
-    uint act_s13 = subgroupBroadcastFirst(activation_buf.data[meta.act_b0_base + B0_OFF_HI_U32 + 13u]);
-    uint act_s14 = subgroupBroadcastFirst(activation_buf.data[meta.act_b0_base + B0_OFF_HI_U32 + 14u]);
-    uint act_s15 = subgroupBroadcastFirst(activation_buf.data[meta.act_b0_base + B0_OFF_HI_U32 + 15u]);
 
-    // Phase 1: Branch-free 0-ds_bpermute 4-quad canonical SWAR OpSDot base loop
+    // 1x 64B-cache-line-aligned `s_buffer_load_b512` (Even/Odd B0_HI activations -> SGPRs, 0 VMEM pollution!)
+    uint act_s0  = subgroupBroadcastFirst(activation_buf.data[meta.act_b0_base + 0u]);
+    uint act_s1  = subgroupBroadcastFirst(activation_buf.data[meta.act_b0_base + 1u]);
+    uint act_s2  = subgroupBroadcastFirst(activation_buf.data[meta.act_b0_base + 2u]);
+    uint act_s3  = subgroupBroadcastFirst(activation_buf.data[meta.act_b0_base + 3u]);
+    uint act_s4  = subgroupBroadcastFirst(activation_buf.data[meta.act_b0_base + 4u]);
+    uint act_s5  = subgroupBroadcastFirst(activation_buf.data[meta.act_b0_base + 5u]);
+    uint act_s6  = subgroupBroadcastFirst(activation_buf.data[meta.act_b0_base + 6u]);
+    uint act_s7  = subgroupBroadcastFirst(activation_buf.data[meta.act_b0_base + 7u]);
+    uint act_s8  = subgroupBroadcastFirst(activation_buf.data[meta.act_b0_base + 8u]);
+    uint act_s9  = subgroupBroadcastFirst(activation_buf.data[meta.act_b0_base + 9u]);
+    uint act_s10 = subgroupBroadcastFirst(activation_buf.data[meta.act_b0_base + 10u]);
+    uint act_s11 = subgroupBroadcastFirst(activation_buf.data[meta.act_b0_base + 11u]);
+    uint act_s12 = subgroupBroadcastFirst(activation_buf.data[meta.act_b0_base + 12u]);
+    uint act_s13 = subgroupBroadcastFirst(activation_buf.data[meta.act_b0_base + 13u]);
+    uint act_s14 = subgroupBroadcastFirst(activation_buf.data[meta.act_b0_base + 14u]);
+    uint act_s15 = subgroupBroadcastFirst(activation_buf.data[meta.act_b0_base + 15u]);
+
+    // Phase 1: Even/Odd nibble-aligned SWAR OpSDot (per-byte 2-stage sign compaction, 0 new constants!)
+    uint sign_even  = draft_pack_even_bits_per_byte_low4(sign_word & 0x55555555u);
+    uint sign_odd   = draft_pack_even_bits_per_byte_low4((sign_word >> 1u) & 0x55555555u);
+
     bool is_hi_half = (k_half_idx != 0u);
     uint act_quad0  = is_hi_half ? act_s8  : act_s0;
     uint act_quad1  = is_hi_half ? act_s9  : act_s1;
@@ -188,22 +140,18 @@ void accumulate_prefetched_draft_tile(
     uint act_quad6  = is_hi_half ? act_s14 : act_s6;
     uint act_quad7  = is_hi_half ? act_s15 : act_s7;
 
-    int  half_dot   = dotPacked4x8EXT(int(pack_signed_quotient_nibble_quad(nib_word0,        sign_word)),        int(act_quad0));
-    half_dot       += dotPacked4x8EXT(int(pack_signed_quotient_nibble_quad(nib_word0 >> 16u, sign_word >> 4u)),  int(act_quad1));
-    half_dot       += dotPacked4x8EXT(int(pack_signed_quotient_nibble_quad(nib_word1,        sign_word >> 8u)),  int(act_quad2));
-    half_dot       += dotPacked4x8EXT(int(pack_signed_quotient_nibble_quad(nib_word1 >> 16u, sign_word >> 12u)), int(act_quad3));
-    half_dot       += dotPacked4x8EXT(int(pack_signed_quotient_nibble_quad(nib_word2,        sign_word >> 16u)), int(act_quad4));
-    half_dot       += dotPacked4x8EXT(int(pack_signed_quotient_nibble_quad(nib_word2 >> 16u, sign_word >> 20u)), int(act_quad5));
-    half_dot       += dotPacked4x8EXT(int(pack_signed_quotient_nibble_quad(nib_word3,        sign_word >> 24u)), int(act_quad6));
-    half_dot       += dotPacked4x8EXT(int(pack_signed_quotient_nibble_quad(nib_word3 >> 16u, sign_word >> 28u)), int(act_quad7));
+    int  half_dot   = dotPacked4x8EXT(int(pack_signed_aligned_nibble_quad(nib_word0 & 0x0F0F0F0Fu,         sign_even)),        int(act_quad0));
+    half_dot       += dotPacked4x8EXT(int(pack_signed_aligned_nibble_quad((nib_word0 >> 4u) & 0x0F0F0F0Fu, sign_odd)),         int(act_quad1));
+    half_dot       += dotPacked4x8EXT(int(pack_signed_aligned_nibble_quad(nib_word1 & 0x0F0F0F0Fu,         sign_even >> 8u)),  int(act_quad2));
+    half_dot       += dotPacked4x8EXT(int(pack_signed_aligned_nibble_quad((nib_word1 >> 4u) & 0x0F0F0F0Fu, sign_odd  >> 8u)),  int(act_quad3));
+    half_dot       += dotPacked4x8EXT(int(pack_signed_aligned_nibble_quad(nib_word2 & 0x0F0F0F0Fu,         sign_even >> 16u)), int(act_quad4));
+    half_dot       += dotPacked4x8EXT(int(pack_signed_aligned_nibble_quad((nib_word2 >> 4u) & 0x0F0F0F0Fu, sign_odd  >> 16u)), int(act_quad5));
+    half_dot       += dotPacked4x8EXT(int(pack_signed_aligned_nibble_quad(nib_word3 & 0x0F0F0F0Fu,         sign_even >> 24u)), int(act_quad6));
+    half_dot       += dotPacked4x8EXT(int(pack_signed_aligned_nibble_quad((nib_word3 >> 4u) & 0x0F0F0F0Fu, sign_odd  >> 24u)), int(act_quad7));
 
-    // Phase 2: Zero-escape tile fast bypass + zero-mux smem_act_b0_hi LDS staging (0 Phase-2 VMEM on esc_in_lds)
+    // Phase 2: Zero-escape tile fast bypass + strictly-LDS 2x-batched escape loop (`esc_words <= 32`:
+    // 0 VMEM loads inside loop => 0 `s_wait_loadcnt` stalls, keeping next tile VMEM prefetch 100% in flight!).
     if (meta.esc_words != 0u) {
-        uint esc_base   = meta.body_base + 160u;
-        bool esc_in_lds = (meta.esc_words <= 32u);
-        if (esc_in_lds) {
-            smem_esc_preload[esc_lds_base + lane_idx] = esc_word_pref;
-        }
         uint act_lds_base = (subgroup_idx << 4u) + act_quad_base;
         if (row_local == 0u) {
             smem_act_b0_hi[act_lds_base + 0u] = act_quad0;
@@ -220,54 +168,103 @@ void accumulate_prefetched_draft_tile(
                                     | (extract_eight_nibble_escape_raw(nib_word2) << 2u)
                                     | (extract_eight_nibble_escape_raw(nib_word3) << 3u);
         uint esc_cursor = subgroupExclusiveAdd(uint(bitCount(escape_nibble_mask_raw)) * 5u);
+
+        if (meta.esc_words <= 32u) {
+            smem_esc_preload[esc_lds_base + lane_idx] = esc_word_pref;
+        }
         subgroupMemoryBarrierShared();
+
         if (escape_nibble_mask_raw != 0u) {
-            uint esc_mask = collapse_eight_nibble_escape_raw(escape_nibble_mask_raw & 0x11111111u)
-                          | (collapse_eight_nibble_escape_raw((escape_nibble_mask_raw >> 1u) & 0x11111111u) << 8u)
-                          | (collapse_eight_nibble_escape_raw((escape_nibble_mask_raw >> 2u) & 0x11111111u) << 16u)
-                          | (collapse_eight_nibble_escape_raw((escape_nibble_mask_raw >> 3u) & 0x11111111u) << 24u);
             uint word_idx  = esc_cursor >> 5u;
             uint bit_shift = esc_cursor & 31u;
-            uint word_low;
-            uint word_high;
-            if (esc_in_lds) {
-                word_low  = smem_esc_preload[esc_lds_base + word_idx];
-                word_high = smem_esc_preload[esc_lds_base + min(word_idx + 1u, 31u)];
+            if (meta.esc_words <= 32u) {
+                // Issue 3 LDS preload reads BEFORE `collapse_four_nibble_escape_masks` so all ~50 VALU
+                // cycles hide 100% of `ds_load_b32` latency (`0` `s_wait_dscnt` stall at loop entry).
+                uint word_0   = smem_esc_preload[esc_lds_base + word_idx];
+                uint word_1   = smem_esc_preload[esc_lds_base + min(word_idx + 1u, 31u)];
+                uint word_2   = smem_esc_preload[esc_lds_base + min(word_idx + 2u, 31u)];
+                uint esc_mask = collapse_four_nibble_escape_masks(escape_nibble_mask_raw);
+
+                // 2x-batched escape loop: pops 2 escapes/iter, overlaps 2 back-to-back `ds_load_b32`
+                // behind 5-bit delta/sign ALU, and accumulates both in 1 packed `dotPacked4x8EXT`.
+                // After `bit_shift >= 32`, `bit_shift in [0..9]` so `(word_0, word_1)` cover 55+ bits
+                // (all <= 4 remaining escapes never touch `word_2` -> skips LDS reload on 98%+ of waves!).
+                [[dont_unroll]] while ((esc_mask & (esc_mask - 1u)) != 0u) {
+                    uint col0 = uint(findLSB(esc_mask));
+                    esc_mask &= (esc_mask - 1u);
+                    uint col1 = uint(findLSB(esc_mask));
+                    esc_mask &= (esc_mask - 1u);
+
+                    uint act_word0 = smem_act_b0_hi[act_lds_base + draft_even_odd_b0_word_offset(col0)];
+                    uint act_word1 = smem_act_b0_hi[act_lds_base + draft_even_odd_b0_word_offset(col1)];
+
+                    uint delta0    = extract_5bit_from_word_pair(word_0, word_1, bit_shift);
+                    bool wrap1     = (bit_shift >= 27u);
+                    uint bit_sh1   = wrap1 ? (bit_shift - 27u) : (bit_shift + 5u);
+                    uint d1_low    = wrap1 ? word_1 : word_0;
+                    uint d1_high   = wrap1 ? word_2 : word_1;
+                    uint delta1    = extract_5bit_from_word_pair(d1_low, d1_high, bit_sh1);
+
+                    int  sm0       = -int((sign_word >> col0) & 1u);
+                    int  sd0       = (int(delta0) ^ sm0) - sm0;
+                    int  sm1       = -int((sign_word >> col1) & 1u);
+                    int  sd1       = (int(delta1) ^ sm1) - sm1;
+
+                    uint act_b0    = (act_word0 >> draft_even_odd_b0_byte_shift(col0)) & 0xFFu;
+                    uint act_b1    = (act_word1 >> draft_even_odd_b0_byte_shift(col1)) & 0xFFu;
+                    uint packed_sd = (uint(sd0) & 0xFFu) | ((uint(sd1) & 0xFFu) << 8u);
+                    uint packed_ax = act_b0 | (act_b1 << 8u);
+                    half_dot      += dotPacked4x8EXT(int(packed_sd), int(packed_ax));
+
+                    bit_shift += 10u;
+                    if (bit_shift >= 32u && esc_mask != 0u) {
+                        bit_shift -= 32u;
+                        word_idx  += 1u;
+                        word_0     = word_1;
+                        word_1     = word_2;
+                        if (uint(bitCount(esc_mask)) > 4u) {
+                            word_2 = smem_esc_preload[esc_lds_base + min(word_idx + 2u, 31u)];
+                        }
+                    }
+                }
+                if (esc_mask != 0u) {
+                    uint col0      = uint(findLSB(esc_mask));
+                    uint act_word0 = smem_act_b0_hi[act_lds_base + draft_even_odd_b0_word_offset(col0)];
+                    uint delta0    = extract_5bit_from_word_pair(word_0, word_1, bit_shift);
+                    int  sm0       = -int((sign_word >> col0) & 1u);
+                    int  sd0       = (int(delta0) ^ sm0) - sm0;
+                    uint act_b0    = (act_word0 >> draft_even_odd_b0_byte_shift(col0)) & 0xFFu;
+                    half_dot      += dotPacked4x8EXT(int(uint(sd0) & 0xFFu), int(act_b0));
+                }
             } else {
-                word_low  = primary_weight_buf.data[min(esc_base + word_idx, buf1_last_word)];
-                word_high = primary_weight_buf.data[min(esc_base + word_idx + 1u, buf1_last_word)];
-            }
-            [[dont_unroll]] while (esc_mask != 0u) {
-                uint col_in_half  = uint(findLSB(esc_mask));
-                esc_mask         &= (esc_mask - 1u);
-                uint escape_delta = extract_5bit_from_word_pair(word_low, word_high, bit_shift);
-                int  sign_mask    = -int((sign_word >> col_in_half) & 1u);
-                int  signed_delta = (int(escape_delta) ^ sign_mask) - sign_mask;
-                uint act_word     = smem_act_b0_hi[act_lds_base + (col_in_half >> 2u)];
-                uint act_byte     = (act_word >> ((col_in_half & 3u) << 3u)) & 0xFFu;
-                half_dot         += dotPacked4x8EXT(int(uint(signed_delta) & 0xFFu), int(act_byte));
-                bit_shift        += 5u;
-                if (bit_shift >= 32u && esc_mask != 0u) {
-                    bit_shift -= 32u;
-                    word_idx  += 1u;
-                    word_low   = word_high;
-                    word_high  = esc_in_lds
-                        ? smem_esc_preload[esc_lds_base + min(word_idx + 1u, 31u)]
-                        : primary_weight_buf.data[min(esc_base + word_idx + 1u, buf1_last_word)];
+                uint esc_base  = meta.body_base + 160u;
+                uint word_low  = primary_weight_buf.data[min(esc_base + word_idx, buf1_last_word)];
+                uint word_high = primary_weight_buf.data[min(esc_base + word_idx + 1u, buf1_last_word)];
+                uint esc_mask  = collapse_four_nibble_escape_masks(escape_nibble_mask_raw);
+                [[dont_unroll]] while (esc_mask != 0u) {
+                    uint col_in_half  = uint(findLSB(esc_mask));
+                    esc_mask         &= (esc_mask - 1u);
+                    uint escape_delta = extract_5bit_from_word_pair(word_low, word_high, bit_shift);
+                    int  sign_mask    = -int((sign_word >> col_in_half) & 1u);
+                    int  signed_delta = (int(escape_delta) ^ sign_mask) - sign_mask;
+                    uint act_word     = smem_act_b0_hi[act_lds_base + draft_even_odd_b0_word_offset(col_in_half)];
+                    uint act_byte     = (act_word >> draft_even_odd_b0_byte_shift(col_in_half)) & 0xFFu;
+                    half_dot         += dotPacked4x8EXT(int(uint(signed_delta) & 0xFFu), int(act_byte));
+                    bit_shift        += 5u;
+                    if (bit_shift >= 32u && esc_mask != 0u) {
+                        bit_shift -= 32u;
+                        word_idx  += 1u;
+                        word_low   = word_high;
+                        word_high  = primary_weight_buf.data[min(esc_base + word_idx + 1u, buf1_last_word)];
+                    }
                 }
             }
         }
     }
 
     int full_dot = half_dot + ((gl_SubgroupSize >= 32u) ? subgroupShuffleXor(half_dot, 16u) : 0);
-    if (k_half_idx == 0u && full_dot != 0) {
-        uint anchor_lo     = ((row_local & 4u) != 0u) ? meta.anchor_words.y : meta.anchor_words.x;
-        uint anchor_hi     = ((row_local & 4u) != 0u) ? meta.anchor_words.w : meta.anchor_words.z;
-        uint anchor_word   = ((row_local & 8u) != 0u) ? anchor_hi : anchor_lo;
-        uint row_anchor_u8 = (anchor_word >> ((row_local & 3u) << 3u)) & 0xFFu;
-        if (row_anchor_u8 != 255u) {
-            draft_bfp30_merge(acc_mantissa, acc_exp2, full_dot, int(row_anchor_u8) + meta.act_block_exp2 - 264);
-        }
+    if (k_half_idx == 0u && full_dot != 0 && meta.row_anchor_u8 != 255u) {
+        draft_bfp30_merge(acc_mantissa, acc_exp2, full_dot, int(meta.row_anchor_u8) + meta.act_block_exp2 - 264);
     }
 }
 
@@ -282,12 +279,10 @@ void main() {
     uint lane_idx         = gl_SubgroupInvocationID;
     uint num_subgroups    = subgroupBroadcastFirst(gl_NumSubgroups);
 
-    bool is_split_k     = (pc.flags & PC_FLAG_IS_SPLIT_K_PASS1) != 0u;
-    bool is_fp32_out    = (pc_out_dtype() == DTYPE_FP32);
-    uint blk_start      = is_split_k ? (slice_idx * pc.split_k_tiles_per_slice) : 0u;
-    uint blk_end        = is_split_k ? min(blk_start + pc.split_k_tiles_per_slice, pc.num_blk64) : pc.num_blk64;
-    uint group_k_blocks = max(pc.group_k_blocks, 1u);
-    uint group_mask     = group_k_blocks - 1u;
+    bool is_split_k = (pc.flags & PC_FLAG_IS_SPLIT_K_PASS1) != 0u;
+    bool is_fp32_out = (pc_out_dtype() == DTYPE_FP32);
+    uint blk_start  = is_split_k ? (slice_idx * pc.split_k_tiles_per_slice) : 0u;
+    uint blk_end    = is_split_k ? min(blk_start + pc.split_k_tiles_per_slice, pc.num_blk64) : pc.num_blk64;
 
     uint act_token_idx    = token_idx;
     uint expert_tile_base = 0u;
@@ -299,112 +294,170 @@ void main() {
             expert_tile_base = subgroupBroadcastFirst(primary_weight_buf.data[pc.moe_expert_desc_u32 + (expert_id << 1u) + 0u]);
         }
     }
-    uint tile_off_row_base = subgroupBroadcastFirst(pc.buf1_tile_off_u32 + expert_tile_base + row_tile_idx * pc.num_blk64);
-    uint act_token_base    = subgroupBroadcastFirst(act_token_idx * pc.num_blk64);
-    uint row_limit         = min(16u, pc.M - (row_tile_idx << 4u));
-    uint buf1_last_word    = max(primary_weight_buf.data.length(), 1u) - 1u;
-    uint esc_lds_base      = subgroup_idx << 5u;
+    uint tile_off_row_base  = subgroupBroadcastFirst(pc.buf1_tile_off_u32 + expert_tile_base + row_tile_idx * pc.num_blk64);
+    uint act_token_base     = subgroupBroadcastFirst(act_token_idx * pc.num_blk64);
+    uint act_exp_token_base = subgroupBroadcastFirst(pc.act_b1_or_rem_u32 + act_token_base);
+    uint row_limit          = min(16u, pc.M - (row_tile_idx << 4u));
+    uint buf1_last_word     = max(primary_weight_buf.data.length(), 1u) - 1u;
+    uint esc_lds_base       = subgroup_idx << 5u;
 
     int acc_mantissa = 0;
-    int acc_exp2     = -1000000;
+    int acc_exp2     = SUBTRACTIVE_DRAFT_NEG_INF_EXP;
 
-    uint first_group_hdr = blk_start & ~group_mask;
-    uint super_stride    = num_subgroups * group_k_blocks;
-
-    DraftSubgroupTileCursor cursor;
-    cursor.group_hdr        = first_group_hdr + subgroup_idx * group_k_blocks;
-    cursor.blk_idx          = 0u;
-    cursor.sub_end          = 0u;
-    cursor.cur_anchor_words = uvec4(0xFFFFFFFFu);
-
-    // 2x Even/Odd Ping-Pong cross-tile VMEM prefetch (0 prologue cursor copy, unconditional 3-load VMEM s_clause, 0 phi copies)
-    DraftActiveTileMeta even_meta;
-    even_meta.body_base      = 0u;
-    even_meta.esc_words      = 0u;
-    even_meta.act_b0_base    = 0u;
-    even_meta.act_block_exp2 = 0;
-    even_meta.anchor_words   = uvec4(0xFFFFFFFFu);
-    uint even_nib0           = 0u;
-    uint even_nib1           = 0u;
-    uint even_nib2           = 0u;
-    uint even_nib3           = 0u;
-    uint even_sign           = 0u;
-    uint even_esc_pref       = 0u;
-    bool has_even            = false;
-
-    [[dont_unroll]] while (true) {
-        DraftActiveTileMeta odd_meta;
-        bool has_odd = advance_draft_tile_cursor(
-            cursor, blk_start, blk_end, group_k_blocks, group_mask, super_stride,
-            tile_off_row_base, act_token_base, odd_meta
-        );
-        if (!has_even && !has_odd) break;
-
-        uint odd_fetch_body = has_odd ? odd_meta.body_base : even_meta.body_base;
-        uint odd_fetch_esc  = has_odd ? odd_meta.esc_words : 0u;
-        uint odd_nib_base   = odd_fetch_body + (lane_idx << 2u);
-        uint odd_esc_addr   = ((odd_fetch_esc - 1u) < 32u)
-            ? (odd_fetch_body + 160u + min(lane_idx, odd_fetch_esc - 1u))
-            : odd_fetch_body;
-        uint odd_nib0       = primary_weight_buf.data[odd_nib_base + 0u];
-        uint odd_nib1       = primary_weight_buf.data[odd_nib_base + 1u];
-        uint odd_nib2       = primary_weight_buf.data[odd_nib_base + 2u];
-        uint odd_nib3       = primary_weight_buf.data[odd_nib_base + 3u];
-        uint odd_sign       = primary_weight_buf.data[odd_fetch_body + 128u + lane_idx];
-        uint odd_esc_pref   = primary_weight_buf.data[odd_esc_addr];
-        // Never-taken scalar guard (token_idx < pc.N => pc.N != 0) pins odd VMEM loads above even Phase-1
-        // against Mesa nir_opt_sink so ACO keeps odd's 3-load VMEM s_clause in flight (s_wait_loadcnt >= 3).
-        [[dont_flatten]] if (pc.N == 0u) {
-            acc_mantissa ^= int(odd_nib0 ^ odd_sign ^ odd_esc_pref);
-        }
-
-        if (has_even) {
-            accumulate_prefetched_draft_tile(
-                even_meta, even_nib0, even_nib1, even_nib2, even_nib3, even_sign, even_esc_pref,
-                subgroup_idx, lane_idx, esc_lds_base, buf1_last_word,
-                acc_mantissa, acc_exp2
-            );
-        }
-        if (!has_odd) break;
-
-        has_even = advance_draft_tile_cursor(
-            cursor, blk_start, blk_end, group_k_blocks, group_mask, super_stride,
-            tile_off_row_base, act_token_base, even_meta
-        );
-        uint next_even_body     = has_even ? even_meta.body_base : odd_meta.body_base;
-        uint next_even_esc      = has_even ? even_meta.esc_words : 0u;
-        uint even_nib_base      = next_even_body + (lane_idx << 2u);
-        uint even_esc_addr      = ((next_even_esc - 1u) < 32u)
-            ? (next_even_body + 160u + min(lane_idx, next_even_esc - 1u))
-            : next_even_body;
-        uint next_even_nib0     = primary_weight_buf.data[even_nib_base + 0u];
-        uint next_even_nib1     = primary_weight_buf.data[even_nib_base + 1u];
-        uint next_even_nib2     = primary_weight_buf.data[even_nib_base + 2u];
-        uint next_even_nib3     = primary_weight_buf.data[even_nib_base + 3u];
-        uint next_even_sign     = primary_weight_buf.data[next_even_body + 128u + lane_idx];
-        uint next_even_esc_pref = primary_weight_buf.data[even_esc_addr];
-        [[dont_flatten]] if (pc.N == 0u) {
-            acc_mantissa ^= int(next_even_nib0 ^ next_even_sign ^ next_even_esc_pref ^ even_nib0);
-        }
-
-        accumulate_prefetched_draft_tile(
-            odd_meta, odd_nib0, odd_nib1, odd_nib2, odd_nib3, odd_sign, odd_esc_pref,
-            subgroup_idx, lane_idx, esc_lds_base, buf1_last_word,
-            acc_mantissa, acc_exp2
-        );
-        if (!has_even) break;
-        even_nib0     = next_even_nib0;
-        even_nib1     = next_even_nib1;
-        even_nib2     = next_even_nib2;
-        even_nib3     = next_even_nib3;
-        even_sign     = next_even_sign;
-        even_esc_pref = next_even_esc_pref;
-    }
+    uint super_stride = num_subgroups << 1u;
+    uint group_hdr    = blk_start + (subgroup_idx << 1u);
 
     uint k_half_idx = lane_idx >> 4u;
     uint row_local  = lane_idx & 15u;
 
-    // Cross-subgroup K reduction: 1 barrier total at lx = 128 (num_subgroups <= 4), 2 at lx = 256 (num_subgroups <= 8)
+    // Superblock-native `group_k_blocks == 2` Ping-Pong:
+    //   - `prev_*` carries the prefetched second tile of the prior active superblock across iterations.
+    //   - Each superblock issues 1 batched SMEM metadata fetch (`off0..2`, `exp0..1`), overlaps
+    //     `anchor_w0..3` + Tile 0 VMEM `s_clause 0x2` with `prev` compute, then launches Tile 1 VMEM
+    //     `s_clause 0x2` with 0 SMEM loads / 0 `s_wait_kmcnt` while consuming Tile 0.
+    DraftActiveTileMeta prev_meta;
+    prev_meta.body_base      = 0u;
+    prev_meta.esc_words      = 0u;
+    prev_meta.act_b0_base    = 0u;
+    prev_meta.act_block_exp2 = SUBTRACTIVE_DRAFT_NEG_INF_EXP;
+    prev_meta.row_anchor_u8  = 255u;
+    uint prev_nib0           = 0u;
+    uint prev_nib1           = 0u;
+    uint prev_nib2           = 0u;
+    uint prev_nib3           = 0u;
+    uint prev_sign           = 0u;
+    uint prev_esc_pref       = 0u;
+    bool has_prev            = false;
+
+    [[dont_unroll]] while (true) {
+        bool has_cur       = false;
+        bool both_val      = false;
+        uint cur0_body     = 0u;
+        uint cur0_esc      = 0u;
+        uint cur0_blk      = 0u;
+        int  cur0_exp      = SUBTRACTIVE_DRAFT_NEG_INF_EXP;
+        uint cur0_anc_base = 0u;
+        uint t1_body       = 0u;
+        uint t1_esc        = 0u;
+        uint t1_blk        = 0u;
+        int  t1_exp        = SUBTRACTIVE_DRAFT_NEG_INF_EXP;
+
+        [[dont_unroll]] while (group_hdr < blk_end) {
+            uint cur_g = group_hdr;
+            group_hdr += super_stride;
+
+            int  exp0 = int(subgroupBroadcastFirst(activation_buf.data[act_exp_token_base + cur_g + 0u]));
+            int  exp1 = int(subgroupBroadcastFirst(activation_buf.data[act_exp_token_base + cur_g + 1u]));
+            uint off0 = subgroupBroadcastFirst(primary_weight_buf.data[tile_off_row_base + cur_g + 0u]);
+            uint off1 = subgroupBroadcastFirst(primary_weight_buf.data[tile_off_row_base + cur_g + 1u]);
+            uint off2 = subgroupBroadcastFirst(primary_weight_buf.data[tile_off_row_base + cur_g + 2u]);
+
+            bool has_anchor = (off0 + 4u <= off1);
+            bool t0_valid   = has_anchor && (off0 + 164u <= off1) && (exp0 != SUBTRACTIVE_DRAFT_NEG_INF_EXP);
+            bool t1_valid   = has_anchor && (off1 + 160u <= off2) && (exp1 != SUBTRACTIVE_DRAFT_NEG_INF_EXP);
+            if (!t0_valid && !t1_valid) {
+                continue;
+            }
+
+            cur0_anc_base = subgroupBroadcastFirst(pc.buf1_tiles_data_u32 + off0);
+            uint t0_body  = subgroupBroadcastFirst(pc.buf1_tiles_data_u32 + off0 + 4u);
+            t1_body       = subgroupBroadcastFirst(pc.buf1_tiles_data_u32 + off1);
+            t1_esc        = subgroupBroadcastFirst((off2 - off1) - 160u);
+            t1_blk        = cur_g + 1u;
+            t1_exp        = exp1;
+
+            cur0_body     = t0_valid ? t0_body : t1_body;
+            cur0_esc      = t0_valid ? subgroupBroadcastFirst((off1 - (off0 + 4u)) - 160u) : t1_esc;
+            cur0_blk      = t0_valid ? cur_g : t1_blk;
+            cur0_exp      = t0_valid ? exp0 : exp1;
+            both_val      = t0_valid && t1_valid;
+            has_cur       = true;
+            break;
+        }
+
+        if (!has_prev && !has_cur) break;
+
+        uint fetch0_body   = has_cur ? cur0_body : prev_meta.body_base;
+        uint fetch0_esc    = has_cur ? cur0_esc  : 0u;
+        uint fetch0_anchor = has_cur ? (cur0_anc_base + (row_local >> 2u)) : prev_meta.body_base;
+        uint cur0_nib_base = fetch0_body + (lane_idx << 2u);
+        uint cur0_esc_addr = ((fetch0_esc - 1u) < 32u)
+            ? (fetch0_body + 160u + min(lane_idx, fetch0_esc - 1u))
+            : fetch0_body;
+        uint cur0_nib0     = primary_weight_buf.data[cur0_nib_base + 0u];
+        uint cur0_nib1     = primary_weight_buf.data[cur0_nib_base + 1u];
+        uint cur0_nib2     = primary_weight_buf.data[cur0_nib_base + 2u];
+        uint cur0_nib3     = primary_weight_buf.data[cur0_nib_base + 3u];
+        uint cur0_sign     = primary_weight_buf.data[fetch0_body + 128u + lane_idx];
+        uint cur0_esc_pref = primary_weight_buf.data[cur0_esc_addr];
+        uint cur0_anc_word = primary_weight_buf.data[fetch0_anchor];
+        // Never-taken scalar guard (token_idx < pc.N => pc.N != 0) pins cur0 VMEM loads (including
+        // per-lane anchor word, 0 SMEM kmcnt stall!) above `prev` consume against Mesa nir_opt_sink.
+        [[dont_flatten]] if (pc.N == 0u) {
+            acc_mantissa ^= int(cur0_nib0 ^ cur0_sign ^ cur0_esc_pref ^ cur0_anc_word);
+        }
+
+        if (has_prev) {
+            accumulate_prefetched_draft_tile(
+                prev_meta, prev_nib0, prev_nib1, prev_nib2, prev_nib3, prev_sign, prev_esc_pref,
+                subgroup_idx, lane_idx, esc_lds_base, buf1_last_word,
+                acc_mantissa, acc_exp2
+            );
+        }
+        if (!has_cur) break;
+
+        uint row_anchor = (cur0_anc_word >> ((row_local & 3u) << 3u)) & 0xFFu;
+
+        if (both_val) {
+            uint t1_nib_base = t1_body + (lane_idx << 2u);
+            uint t1_esc_addr = ((t1_esc - 1u) < 32u)
+                ? (t1_body + 160u + min(lane_idx, t1_esc - 1u))
+                : t1_body;
+            prev_nib0     = primary_weight_buf.data[t1_nib_base + 0u];
+            prev_nib1     = primary_weight_buf.data[t1_nib_base + 1u];
+            prev_nib2     = primary_weight_buf.data[t1_nib_base + 2u];
+            prev_nib3     = primary_weight_buf.data[t1_nib_base + 3u];
+            prev_sign     = primary_weight_buf.data[t1_body + 128u + lane_idx];
+            prev_esc_pref = primary_weight_buf.data[t1_esc_addr];
+            [[dont_flatten]] if (pc.N == 0u) {
+                acc_mantissa ^= int(prev_nib0 ^ prev_sign ^ prev_esc_pref);
+            }
+
+            DraftActiveTileMeta cur0_meta;
+            cur0_meta.body_base      = cur0_body;
+            cur0_meta.esc_words      = cur0_esc;
+            cur0_meta.act_b0_base    = subgroupBroadcastFirst((act_token_base + cur0_blk) << 4u);
+            cur0_meta.act_block_exp2 = cur0_exp;
+            cur0_meta.row_anchor_u8  = row_anchor;
+            accumulate_prefetched_draft_tile(
+                cur0_meta, cur0_nib0, cur0_nib1, cur0_nib2, cur0_nib3, cur0_sign, cur0_esc_pref,
+                subgroup_idx, lane_idx, esc_lds_base, buf1_last_word,
+                acc_mantissa, acc_exp2
+            );
+
+            prev_meta.body_base      = t1_body;
+            prev_meta.esc_words      = t1_esc;
+            prev_meta.act_b0_base    = subgroupBroadcastFirst((act_token_base + t1_blk) << 4u);
+            prev_meta.act_block_exp2 = t1_exp;
+            prev_meta.row_anchor_u8  = row_anchor;
+            has_prev                 = true;
+        } else {
+            prev_meta.body_base      = cur0_body;
+            prev_meta.esc_words      = cur0_esc;
+            prev_meta.act_b0_base    = subgroupBroadcastFirst((act_token_base + cur0_blk) << 4u);
+            prev_meta.act_block_exp2 = cur0_exp;
+            prev_meta.row_anchor_u8  = row_anchor;
+            prev_nib0                = cur0_nib0;
+            prev_nib1                = cur0_nib1;
+            prev_nib2                = cur0_nib2;
+            prev_nib3                = cur0_nib3;
+            prev_sign                = cur0_sign;
+            prev_esc_pref            = cur0_esc_pref;
+            has_prev                 = true;
+        }
+    }
+
+    // Cross-subgroup K reduction: 1 barrier total at lx = 64/128 (num_subgroups <= 4), 2 at lx = 256 (num_subgroups <= 8)
     if (k_half_idx == 0u) {
         uint reduce_slot = (subgroup_idx << 4u) + row_local;
         smem_mantissa[reduce_slot] = (row_local < row_limit) ? acc_mantissa : 0;

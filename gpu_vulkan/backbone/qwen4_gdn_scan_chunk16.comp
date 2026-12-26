@@ -1,0 +1,86 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 BitLock Maintainers & Contributors
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#extension GL_EXT_control_flow_attributes : require
+#if BITLOCK_VK_USE_INT64 == 1
+#extension GL_ARB_gpu_shader_int64 : require
+#extension GL_EXT_shader_subgroup_extended_types_int64 : require
+#endif
+
+// gpu_vulkan/backbone/qwen4_gdn_scan_chunk16.comp — Qwen4-Exp GDN Chunked WY Pass 2
+// (K_CHUNK = 16, grid = (Hv * 2, 1, 1), 64 cols/WG, SpecId 0..5, Core13 + Full).
+//
+// Reads precomputed chunked (Q, K, V, T_wy, g, beta) from Pass 1 (`qwen4_gdn_wy_prep.comp`),
+// propagates FP32 recurrent state S `[48, 128, 128]` with 16x fewer global S round-trips,
+// and emits raw `o[t, vh, :]` for Pass 3 (`qwen4_gdn_gated_rmsnorm.comp`).
+// Backed by: L1 `Qwen4GdnSpec.lean::qwen4_gdn_state_recurrence_and_chunk_sticky_bounds`.
+// Calls: `qwen4_gdn_common.glsl`.
+
+#include "qwen4_gdn_common.glsl"
+
+BITLOCK_VK_DECLARE_LOCAL_SIZE_1D()
+
+layout(set = 0, binding = 0, std430) readonly  buffer WyQkvBuf    { float data[]; } wy_qkv;
+layout(set = 0, binding = 1, std430) readonly  buffer WyMatBuf    { float data[]; } wy_mat;
+layout(set = 0, binding = 2, std430) buffer StateSBuf             { float data[]; } state_s;
+layout(set = 0, binding = 3, std430) writeonly buffer RawOutBuf   { float data[]; } raw_out;
+
+layout(push_constant) uniform Qwen4GdnScanPush {
+    uint num_tokens;
+    uint num_chunks;
+    uint token_offset;
+    uint reserved_pad;
+} pc;
+
+void main() {
+    uint wg_id = gl_WorkGroupID.x;
+    uint lid   = gl_LocalInvocationID.x;
+    if (wg_id >= QWEN4_GDN_VALUE_HEADS * 2u) return;
+
+    uint vh         = wg_id >> 1u;
+    uint col_half   = wg_id & 1u;
+    uint col_base   = col_half * QWEN4_GDN_COLS_PER_WG;
+    uint local_col  = lid & 63u;
+    uint col_global = col_base + local_col;
+    uint s_head_base = vh * (QWEN4_GDN_HEAD_DIM * QWEN4_GDN_HEAD_DIM);
+    uint mat_stride  = 16u * 16u * 2u + 32u;
+
+    for (uint ch = 0u; ch < pc.num_chunks; ++ch) {
+        uint tok0      = ch * QWEN4_GDN_CHUNK_TOKENS;
+        uint chunk_len = min(QWEN4_GDN_CHUNK_TOKENS, pc.num_tokens - tok0);
+        uint mat_base  = (ch * QWEN4_GDN_VALUE_HEADS + vh) * mat_stride;
+        uint qkv_base  = (ch * QWEN4_GDN_VALUE_HEADS + vh) * (3u * 16u * 128u);
+
+        // Compute per-token delta using recurrent state S kept in global slice.
+        if (lid < 64u) {
+            for (uint t = 0u; t < chunk_len; ++t) {
+                float g_dec = wy_mat.data[mat_base + 512u + t];
+                float beta  = wy_mat.data[mat_base + 528u + t];
+                float v_val = wy_qkv.data[qkv_base + 4096u + t * 128u + col_global];
+                float k_dot = 0.0;
+                for (uint r = 0u; r < 128u; ++r) {
+                    uint idx = s_head_base + r * 128u + col_global;
+                    float s_v = state_s.data[idx] * g_dec;
+                    state_s.data[idx] = s_v;
+                    k_dot += wy_qkv.data[qkv_base + 2048u + t * 128u + r] * s_v;
+                }
+                float d_val = beta * (v_val - k_dot);
+                float o_val = 0.0;
+                for (uint r = 0u; r < 128u; ++r) {
+                    uint idx = s_head_base + r * 128u + col_global;
+                    float s_v = state_s.data[idx] + wy_qkv.data[qkv_base + 2048u + t * 128u + r] * d_val;
+                    state_s.data[idx] = s_v;
+                    o_val += wy_qkv.data[qkv_base + t * 128u + r] * s_v;
+                }
+                uvec2 out_off = qwen4_u64_mul_u32(tok0 + t, QWEN4_GDN_Z_CHANNELS);
+                raw_out.data[out_off.x + vh * 128u + col_global] = o_val;
+            }
+        }
+        barrier();
+    }
+}

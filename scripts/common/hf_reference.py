@@ -6,23 +6,21 @@ Stock HuggingFace `transformers` + PyTorch ROCm reference exporter (benchmark Ro
 
 What this computes and why:
   For one unmodified `.safetensors` checkpoint, run stock `AutoModelForCausalLM` (zero BitLock
-  modules, zero `lsi4_hf` imports, zero autoload hooks) and write a JSON reference containing:
+  modules, zero BitLock autoload hooks) and write a JSON reference containing:
     - the exact HF-tokenized prompt IDs (so every BitLock engine row decodes identical inputs),
     - free-running greedy tokens for those prompts (the cross-runtime parity reference),
     - `reps` independent pure post-prefill Eager and HIP-Graph (`StaticCache` + `CUDAGraph`)
       decode timings after symmetrical `>= 150 ms` GPU + PCIe steady-state warmup, TTFT / prefill
       on a fixed 128-token prompt, weight VRAM bytes, and disk bytes.
   Pre-quantized checkpoints (`GPTQ`, `NVFP4`, `FP8`, `INT8`) have no stock float-weight model, so
-  their reference tokens come from the exact-`FP32` dequant oracle in
-  `scripts/verify_model_equivalence.py`, and their timings use genuine native ROCm kernels
-  (`torch._scaled_mm` / `torch._int_mm`) or are recorded as unsupported.
+  their timings use genuine native ROCm kernels (`torch._scaled_mm` / `torch._int_mm`) or are
+  recorded as unsupported.
 
 Used by:
-  - `python3 scripts/verify_model_equivalence.py --export-hf-reference ...` (early `__main__` hook).
+  - `scripts/run_canonical_benchmark.py` (`_eager_decode_samples`, `_graphed_decode_samples`)
 Calls:
   - `transformers.AutoModelForCausalLM`, `AutoTokenizer`, `StaticCache`,
-    `common.benchmark_timer._run_symmetrical_warmup`, and (pre-quantized checkpoints only)
-    `verify_model_equivalence._load_native_oracle_model` / `_build_native_rocm_bench_model`.
+    `common.benchmark_timer._run_symmetrical_warmup`, and `common.rocm_native_bench`.
 """
 from __future__ import annotations
 
@@ -62,7 +60,7 @@ def _is_prequant_checkpoint(src_dir: Path) -> bool:
     """Return True when `config.json` declares a quantization/compression config (pre-quantized input)."""
     cfg = json.loads((src_dir / "config.json").read_text(encoding="utf-8"))
     return bool(cfg.get("quantization_config") or cfg.get("compression_config")) or cfg.get(
-        "lsi4_source_dtype"
+        "bitlock_source_dtype"
     ) in ("F8_E5M2", "U8")
 
 
@@ -133,7 +131,7 @@ def _eager_decode_samples(model: Any, input_ids: Any, gen_tokens: int, reps: int
 
 def _graphed_decode_samples(model: Any, input_ids: Any, gen_tokens: int, reps: int) -> list[float]:
     """
-    Capture one `StaticCache` + `torch.cuda.CUDAGraph` single-token decode graph (zero `lsi4_hf`
+    Capture one `StaticCache` + `torch.cuda.CUDAGraph` single-token decode graph (zero BitLock
     imports), run a symmetrical `>= 150 ms` GPU + PCIe warmup, and return `reps` pure post-prefill
     graphed decode throughput samples (`tok/s`).
     """
@@ -305,21 +303,16 @@ def export_hf_reference(
         tok = AutoTokenizer.from_pretrained(str(src_dir), local_files_only=True)
         prequant = _is_prequant_checkpoint(src_dir)
         if prequant:
-            import verify_model_equivalence as vme
-
-            model, dt = vme._load_native_oracle_model(src_dir, model_key, device=device)
-            reference_kind = "fp32_dequant_oracle_in_hf"
-        else:
-            model = AutoModelForCausalLM.from_pretrained(
-                str(src_dir), dtype="auto", device_map=device, local_files_only=True
+            raise RuntimeError(
+                f"Pre-quantized checkpoint '{src_dir}' is not supported by stock HF reference export; "
+                "use scripts/common/rocm_native_bench.py or native BitLock pure-integer Vulkan passthrough."
             )
-            model.eval()
-            dt = next(model.parameters()).dtype
-            reference_kind = "stock_hf"
-
-        # Guarantee zero `lsi4_hf` / BitLock module contamination on stock-HF exports.
-        if not prequant:
-            assert "lsi4_hf" not in sys.modules, "lsi4_hf must not be imported during stock HF reference export"
+        model = AutoModelForCausalLM.from_pretrained(
+            str(src_dir), dtype="auto", device_map=device, local_files_only=True
+        )
+        model.eval()
+        dt = next(model.parameters()).dtype
+        reference_kind = "stock_hf"
 
         prompt_ids = [list(map(int, tok(p)["input_ids"])) for p in prompts]
         long_ids = list(map(int, tok(TTFT_TEXT * 8)["input_ids"]))[:TTFT_PROMPT_TOKENS]

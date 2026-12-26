@@ -2,15 +2,15 @@
 // Copyright (c) 2026 BitLock Maintainers & Contributors
 //! Canonical `.safetensors` shard builders shared across all Rust integration test suites.
 //!
-//! Uses `lsi4::common::safetensors_header::build_safetensors_header_json` to construct 8-byte
+//! Uses `bitlock::common::safetensors_header::build_safetensors_header_json` to construct 8-byte
 //! space-padded JSON headers and sequential tensor bodies without duplicating header serialization.
 //!
 //! Used by: `cli_and_abi_integration.rs`, `exhaustive_parity.rs`, `v03_streaming_packager.rs`,
 //! and `runtime_parity/*`.
-//! Calls: `lsi4::common::safetensors_header::{SafetensorsTensorMeta, build_safetensors_header_json}`
+//! Calls: `bitlock::common::safetensors_header::{SafetensorsTensorMeta, build_safetensors_header_json}`
 //! and `std::fs::File`.
 
-use lsi4::common::safetensors_header::{build_safetensors_header_json, SafetensorsTensorMeta};
+use bitlock::common::safetensors_header::{build_safetensors_header_json, SafetensorsTensorMeta};
 use serde_json::Value;
 use std::fs::File;
 use std::io::Write;

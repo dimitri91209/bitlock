@@ -187,12 +187,12 @@ pub fn detect_kfd_sysfs_gfx_arch() -> Option<String> {
 }
 
 /// Detect the target GPU/accelerator architecture, checking explicit `BITLOCK_TARGET_ARCH` and
-/// `LSI4_TARGET_ARCH` environment overrides first before scanning KFD sysfs topology nodes.
+/// `BITLOCK_TARGET_ARCH` environment overrides first before scanning KFD sysfs topology nodes.
 ///
 /// Used by: `crate::cli::args::CommonFlags::resolve_disabled_mask`.
 /// Calls: `std::env::var`, `detect_kfd_sysfs_gfx_arch`.
 pub fn detect_host_gpu_arch() -> Option<String> {
-    for key in ["BITLOCK_TARGET_ARCH", "LSI4_TARGET_ARCH"] {
+    for key in ["BITLOCK_TARGET_ARCH", "BITLOCK_TARGET_ARCH"] {
         if let Ok(val) = std::env::var(key) {
             let trimmed = val.trim();
             if !trimmed.is_empty() {

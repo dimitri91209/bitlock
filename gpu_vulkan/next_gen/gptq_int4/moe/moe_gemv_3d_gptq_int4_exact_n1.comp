@@ -1,0 +1,184 @@
+// SPDX-License-Identifier: Apache-2.0
+// Dedicated Exact N = 1 Direct-Route 3D MoE GEMV (OpSDot Tier B) for
+// `FormatId::GptqInt4SplitThreeBitCore = 13`.
+//   - Single-assignment exact path with zero `w_exact[8]` array (consumes rare `has_deep`
+//     activations immediately from live `w_quad` VGPR).
+//   - Supports BF16 (14-oct A0..A3) and FP16 (8-oct A0..A3) activations + single final RNE cast
+//     to BF16, FP16, or FP32.
+//   - Pure integer Vulkan 1.3 (0 OpTypeFloat, 0 OpUDiv, 0 Int64, SpecId 0..5, S in {8,16,32,64}).
+//
+// Used by: engine/src/next_gen_runtime/gptq_int4_split_three_bit_core/moe_dispatch.rs
+// Calls:   gptq_int4_split_core_abi.glsl, sticky_i64_uvec2.glsl, gptq_int4_tile_decode.glsl,
+//          gptq_int4_exact_n1_helper.glsl
+#version 460
+#extension GL_KHR_shader_subgroup_basic      : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle    : require
+#extension GL_EXT_integer_dot_product        : require
+#extension GL_EXT_control_flow_attributes    : require
+
+#include "gptq_int4_split_core_abi.glsl"
+#include "sticky_i64_uvec2.glsl"
+
+NEXTGEN_DECLARE_LOCAL_SIZE_1D();
+
+// Layout B (MatrixComputeLayout, 6 SSBOs)
+layout(std430, binding = 0) readonly  buffer PrimaryWeightBuffer    { uint data[]; } primary_weight_buf;
+layout(std430, binding = 1) readonly  buffer SecondaryWeightBuffer  { uint data[]; } secondary_weight_buf;
+layout(std430, binding = 2) readonly  buffer SlicedActivationBuffer { uint data[]; } activation_buf;
+layout(std430, binding = 3) readonly  buffer UnusedAuxActBuffer     { uint data[]; } unused_aux_act_buf;
+layout(std430, binding = 4) writeonly buffer OutputBuffer           { uint data[]; } out_buf;
+layout(std430, binding = 5) readonly  buffer AuxiliaryRouteBuffer   { uint data[]; } aux_index_buf;
+
+#include "gptq_int4_tile_decode.glsl"
+#include "gptq_int4_exact_n1_helper.glsl"
+
+// 2,240 B LDS exact (<= 16,384 B)
+shared uint  shared_escape_counts[32];
+shared uvec4 shared_lane_partials[128];
+shared uint  shared_output_bits16[16];
+
+void main() {
+    uint row_tile_idx = gl_WorkGroupID.x;
+    uint assign_idx   = gl_WorkGroupID.z;
+    if (row_tile_idx >= gpc.num_m_tiles || assign_idx >= gpc.num_tokens) return;
+
+    uint route_base = gpc.aux_word_offset + (assign_idx << 1u);
+    uint act_token  = aux_index_buf.data[route_base + 0u];
+    uint expert_id  = aux_index_buf.data[route_base + 1u];
+
+    uint local_tid    = gl_LocalInvocationID.x;
+    uint num_rg       = max(min(SPEC_LOCAL_SIZE_X >> 5u, 4u), 1u);
+    uint num_rg_shift = uint(findLSB(num_rg));
+    uint rg           = local_tid >> 5u;
+    uint lane32       = local_tid & 31u;
+    uint row_local    = lane32 & 15u;
+    uint half_idx     = lane32 >> 4u;
+    uint global_row   = (row_tile_idx << 4u) + row_local;
+
+    uint group_blk_shift = uint(findLSB(max(gpc.group_size >> 6u, 1u)));
+    bool uniform_qz      = (gpc.flags & GPTQ_PC_FLAG_UNIFORM_QZEROS) != 0u;
+    bool qz_plus1        = (gpc.flags & GPTQ_PC_FLAG_QZEROS_PLUS_ONE) != 0u;
+    bool is_fp16_act     = (gptq_act_dtype() == DTYPE_FP16);
+
+    uint expert_core_base  = gpc.core3_tiles_word_off  + expert_id * gpc.tiles_per_expert * GPTQ_CORE3_TILE_WORDS_U32;
+    uint expert_scale_base = gpc.scales_fp16_word_off  + expert_id * gpc.scales_per_expert_u32;
+    uint expert_qz_base    = gpc.qzeros_word_off       + expert_id * gpc.qzeros_per_expert_u32;
+    uint expert_dir_base   = gpc.tile_esc_dir_word_off + expert_id * gpc.esc_dir_per_expert_u32;
+
+    uint core_row_base  = expert_core_base  + row_tile_idx * gpc.num_blk64 * GPTQ_CORE3_TILE_WORDS_U32;
+    uint scale_row_base = expert_scale_base + row_tile_idx * gpc.num_groups * GPTQ_SCALE_GROUP_TILE_WORDS_U32;
+    uint qz_row_base    = expert_qz_base    + row_tile_idx * gpc.num_groups * GPTQ_QZERO_GROUP_TILE_WORDS_U32;
+    uint dir_row_base   = expert_dir_base   + row_tile_idx * gpc.num_blk64;
+
+    StickyAccI64 lane_acc = sticky_i64_zero();
+
+    uint num_iters = (gpc.num_blk64 + num_rg - 1u) >> num_rg_shift;
+    [[dont_unroll]] for (uint iter_idx = 0u; iter_idx < num_iters; ++iter_idx) {
+        uint blk_idx    = iter_idx * num_rg + rg;
+        bool active_blk = (blk_idx < gpc.num_blk64) && (rg < num_rg);
+        uint w0 = 0u, w1 = 0u, w2 = 0u;
+        uint lane_esc = 0u;
+
+        if (active_blk) {
+            uint tile_base = core_row_base + blk_idx * GPTQ_CORE3_TILE_WORDS_U32;
+            w0 = primary_weight_buf.data[tile_base +  0u + lane32];
+            w1 = primary_weight_buf.data[tile_base + 32u + lane32];
+            w2 = primary_weight_buf.data[tile_base + 64u + lane32];
+            lane_esc = count_lane32_escapes(w0, w1, w2);
+        }
+
+        uint esc_prefix = 0u;
+        if (SPEC_SG_SIZE == 32u) {
+            esc_prefix = subgroupExclusiveAdd(lane_esc);
+        } else if (SPEC_SG_SIZE == 64u && gl_SubgroupSize >= 64u) {
+            uint sg_excl    = subgroupExclusiveAdd(lane_esc);
+            uint lo32_total = subgroupShuffle(sg_excl + lane_esc, 31u);
+            esc_prefix      = (gl_SubgroupInvocationID >= 32u) ? (sg_excl - lo32_total) : sg_excl;
+        } else {
+            uint sg_excl = subgroupExclusiveAdd(lane_esc);
+            uint sg_tot  = subgroupAdd(lane_esc);
+            if (subgroupElect() && gl_SubgroupID < 32u) {
+                shared_escape_counts[gl_SubgroupID] = sg_tot;
+            }
+            barrier();
+            uint sg_shift   = uint(findLSB(SPEC_SG_SIZE));
+            uint sgs_per_rg = 32u >> sg_shift;
+            uint sg_in_rg   = lane32 >> sg_shift;
+            uint sg_base    = rg * sgs_per_rg;
+            uint prev_sgs   = 0u;
+            [[dont_unroll]] for (uint sg_i = 0u; sg_i < sg_in_rg; ++sg_i) {
+                prev_sgs += shared_escape_counts[sg_base + sg_i];
+            }
+            esc_prefix = prev_sgs + sg_excl;
+        }
+
+        if (active_blk && global_row < gpc.num_rows) {
+            uint act_base  = (act_token * gpc.num_blk64 + blk_idx) * GPTQ_VERIFY_ACT_BLK_STRIDE_U32;
+            uint act_flags = activation_buf.data[act_base + GPTQ_VERIFY_ACT_OFF_FLAGS];
+            if ((act_flags & GPTQ_ACT_FLAG_ALL_ZERO) == 0u) {
+                uint grp_idx    = blk_idx >> group_blk_shift;
+                uint scale_word = primary_weight_buf.data[scale_row_base + grp_idx * GPTQ_SCALE_GROUP_TILE_WORDS_U32 + (row_local >> 1u)];
+                uint scale_fp16 = (scale_word >> ((row_local & 1u) << 4u)) & 0xFFFFu;
+                int scale_m11, scale_exp2;
+                decode_fp16_exact(scale_fp16, scale_m11, scale_exp2);
+
+                if (scale_m11 != 0 || (act_flags & GPTQ_ACT_FLAG_HAS_DEEP) != 0u) {
+                    int zero_point = int(gpc.uniform_zero_point);
+                    if (!uniform_qz) {
+                        uint qz_word = primary_weight_buf.data[qz_row_base + grp_idx * GPTQ_QZERO_GROUP_TILE_WORDS_U32 + (row_local >> 3u)];
+                        zero_point = int((qz_word >> ((row_local & 7u) << 2u)) & 0xFu) + (qz_plus1 ? 1 : 0);
+                    }
+                    uint esc_base = gpc.esc_stream_word_off + secondary_weight_buf.data[dir_row_base + blk_idx];
+                    gptq_exact_n1_accumulate_half_row(
+                        w0, w1, w2, esc_base, esc_prefix * 3u, lane_esc,
+                        act_base, act_flags, half_idx, scale_m11, scale_exp2,
+                        zero_point, is_fp16_act, lane_acc
+                    );
+                }
+            }
+        }
+        if (SPEC_SG_SIZE < 32u) {
+            barrier();
+        }
+    }
+
+    if (local_tid < 128u) {
+        shared_lane_partials[local_tid] = uvec4(lane_acc.mag.x, lane_acc.mag.y, uint(lane_acc.exp2), lane_acc.flags);
+    }
+    barrier();
+
+    uint out_dt = gptq_out_dtype();
+    if (local_tid < 16u) {
+        uint out_row = (row_tile_idx << 4u) + local_tid;
+        StickyAccI64 row_acc = sticky_i64_zero();
+        if (out_row < gpc.num_rows) {
+            [[dont_unroll]] for (uint rg_idx = 0u; rg_idx < num_rg; ++rg_idx) {
+                uvec4 p0 = shared_lane_partials[(rg_idx << 5u) + local_tid];
+                uvec4 p1 = shared_lane_partials[(rg_idx << 5u) + 16u + local_tid];
+                row_acc = sticky_merge_i64(row_acc, StickyAccI64(p0.xy, int(p0.z), p0.w));
+                row_acc = sticky_merge_i64(row_acc, StickyAccI64(p1.xy, int(p1.z), p1.w));
+            }
+            if (out_dt == DTYPE_FP32) {
+                uint out_tok_base = (gpc.token_offset + assign_idx) * gpc.out_row_stride_u32;
+                out_buf.data[out_tok_base + out_row] = sticky_i64_to_fp32_rne(row_acc);
+            } else {
+                shared_output_bits16[local_tid] = (out_dt == DTYPE_FP16)
+                    ? sticky_i64_to_fp16_rne(row_acc)
+                    : sticky_i64_to_bf16_rne(row_acc);
+            }
+        } else {
+            shared_output_bits16[local_tid] = 0u;
+        }
+    }
+    barrier();
+
+    if (out_dt != DTYPE_FP32 && local_tid < 8u) {
+        uint out_row_pair = (row_tile_idx << 4u) + (local_tid << 1u);
+        if (out_row_pair < gpc.num_rows) {
+            uint out_tok_base = (gpc.token_offset + assign_idx) * gpc.out_row_stride_u32;
+            out_buf.data[out_tok_base + (out_row_pair >> 1u)] =
+                shared_output_bits16[local_tid << 1u] | (shared_output_bits16[(local_tid << 1u) + 1u] << 16u);
+        }
+    }
+}

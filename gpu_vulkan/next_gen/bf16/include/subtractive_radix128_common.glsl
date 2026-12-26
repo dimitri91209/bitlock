@@ -4,8 +4,8 @@
 //            gemv_bf16_draft_subtractive_seven_octave.comp, act_preslice_bf16.comp,
 //            embed_gather_subtractive_seven_octave.comp
 //   Calls:   GL_KHR_shader_subgroup_shuffle (when subgroup lane packing is used)
-//   Proofs:  proofs/LosslessSparseInt4/NextGenSubtractiveRadix128.lean,
-//            proofs/LosslessSparseInt4/NextGenSubtractiveSevenOctaveSpec.lean
+//   Proofs:  proofs/BitLock/NextGenSubtractiveRadix128.lean,
+//            proofs/BitLock/NextGenSubtractiveSevenOctaveSpec.lean
 //   Core Rule 2: Define once, import everywhere (zero duplicated SWAR/bitstream decode blocks).
 #ifndef NEXTGEN_SUBTRACTIVE_RADIX128_COMMON_GLSL
 #define NEXTGEN_SUBTRACTIVE_RADIX128_COMMON_GLSL

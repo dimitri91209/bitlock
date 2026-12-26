@@ -6,7 +6,7 @@
 //! bitstreams for the next-generation lossless dyadic integer codec (`lossless_dyadic_integer_v1`).
 //!
 //! All arithmetic is 100% exact integer / bit-exact (`0` hardware float math).
-//! Backed formally by `LosslessSparseInt4.NextGenLosslessOperational` (`Core Rule 13`).
+//! Backed formally by `BitLock.NextGenLosslessOperational` (`Core Rule 13`).
 //!
 //! Used by: `engine/src/next_gen_codec/*`, `engine/src/next_gen_runtime/*`, `bitlock` CLI.
 //! Calls: `serde` for `"tensor_descriptors_json"` shard metadata serialization.
@@ -14,10 +14,10 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-/// Magic word for `weight_buf1_u32`: ASCII `"LSI1"`.
-pub const BUFFER1_MAGIC_U32: u32 = 0x4C53_4931;
-/// Magic word for `weight_buf2_u32`: ASCII `"LSI2"`.
-pub const BUFFER2_MAGIC_U32: u32 = 0x4C53_4932;
+/// Magic word for `weight_buf1_u32`: ASCII `"BLK1"`.
+pub const BUFFER1_MAGIC_U32: u32 = 0x424C_4B31;
+/// Magic word for `weight_buf2_u32`: ASCII `"BLK2"`.
+pub const BUFFER2_MAGIC_U32: u32 = 0x424C_4B32;
 /// Sentinel word offset meaning "section absent".
 pub const ABSENT_WORD_OFF: u32 = 0xFFFF_FFFF;
 
@@ -72,19 +72,19 @@ pub const BUF1_FLAG_HAS_NONFINITE: u32 = 1 << 21;
 pub const BUF1_FLAG_RAGGED_ZERO_PAD: u32 = 1 << 22;
 
 /// Opt-in environment gate for `SubtractiveSevenOctave` (`FormatId = 10`) encoding
-/// (`LSI4_NEXT_GEN_SUBTRACTIVE_SEVEN_OCTAVE=1`).
+/// (`BITLOCK_NEXT_GEN_SUBTRACTIVE_SEVEN_OCTAVE=1`).
 #[inline]
 pub fn subtractive_seven_octave_env_enabled() -> bool {
-    std::env::var("LSI4_NEXT_GEN_SUBTRACTIVE_SEVEN_OCTAVE")
+    std::env::var("BITLOCK_NEXT_GEN_SUBTRACTIVE_SEVEN_OCTAVE")
         .map(|raw_value| raw_value.trim() == "1")
         .unwrap_or(false)
 }
 
-/// Opt-in environment gate for `BitNest-1R` Mode-A encoding (`LSI4_NEXT_GEN_BITNEST_1R=1`).
+/// Opt-in environment gate for `BitNest-1R` Mode-A encoding (`BITLOCK_NEXT_GEN_BITNEST_1R=1`).
 /// Preserves the verified `e84e768` default whenever unset or not equal to `"1"`.
 #[inline]
 pub fn bitnest_1r_env_enabled() -> bool {
-    std::env::var("LSI4_NEXT_GEN_BITNEST_1R")
+    std::env::var("BITLOCK_NEXT_GEN_BITNEST_1R")
         .map(|raw_value| raw_value.trim() == "1")
         .unwrap_or(false)
 }
@@ -150,14 +150,14 @@ pub const fn select_capped_group_k_blocks(num_blk64: u32, max_group_k_blocks: u3
 }
 
 /// Default Mode-A `group_k_blocks` cap (`G = 2`, `128` cols — empirically won every `N`
-/// with smallest checkpoint size while preserving `LSI4_NEXTGEN_CODEC_MAX_GROUP_K` for sweeps).
+/// with smallest checkpoint size while preserving `BITLOCK_NEXTGEN_CODEC_MAX_GROUP_K` for sweeps).
 pub const DEFAULT_CODEC_MAX_GROUP_K_BLOCKS: u32 = 2;
 
 /// Resolve the Mode-A `group_k_blocks` for `num_blk64`, honoring optional
-/// `LSI4_NEXTGEN_CODEC_MAX_GROUP_K` (`1, 2, 4, 8, 16`; defaults to `2` when unset).
+/// `BITLOCK_NEXTGEN_CODEC_MAX_GROUP_K` (`1, 2, 4, 8, 16`; defaults to `2` when unset).
 #[inline]
 pub fn resolve_codec_group_k_blocks(num_blk64: u32) -> u32 {
-    let env_max_group_k = std::env::var("LSI4_NEXTGEN_CODEC_MAX_GROUP_K")
+    let env_max_group_k = std::env::var("BITLOCK_NEXTGEN_CODEC_MAX_GROUP_K")
         .ok()
         .and_then(|raw_text| raw_text.trim().parse::<u32>().ok())
         .unwrap_or(DEFAULT_CODEC_MAX_GROUP_K_BLOCKS);
@@ -170,7 +170,7 @@ pub const TILE_COLS: usize = 64;
 pub const HALF_ROW_COLS: usize = 32;
 pub const CSR_CHUNK_COLS: usize = 65_536;
 
-/// Canonical plain-English Format IDs (`0..9`).
+/// Canonical plain-English Format IDs (`0..11`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[repr(u32)]
 pub enum FormatId {
@@ -185,6 +185,10 @@ pub enum FormatId {
     Fp8E4M3Modal2BitTile = 8,
     Nvfp4E2M1Delta4Scales = 9,
     Bf16SubtractiveSevenOctave = 10,
+    Fp16SubtractiveFourOctave = 11,
+    Fp32SevenOctaveSplitDraft = 12,
+    GptqInt4SplitThreeBitCore = 13,
+    Fp8E4M3SevenOctaveSplitDraft = 14,
 }
 
 impl FormatId {
@@ -201,6 +205,10 @@ impl FormatId {
             8 => Some(Self::Fp8E4M3Modal2BitTile),
             9 => Some(Self::Nvfp4E2M1Delta4Scales),
             10 => Some(Self::Bf16SubtractiveSevenOctave),
+            11 => Some(Self::Fp16SubtractiveFourOctave),
+            12 => Some(Self::Fp32SevenOctaveSplitDraft),
+            13 => Some(Self::GptqInt4SplitThreeBitCore),
+            14 => Some(Self::Fp8E4M3SevenOctaveSplitDraft),
             _ => None,
         }
     }
@@ -211,7 +219,8 @@ impl FormatId {
 
     /// Maximum inline exponent delta `delta = row_anchor_exp - (e - column_shift_i8[k])`.
     /// Note: `12`-state `ext3` covers `0..=10` + `+0.0`; `20`-state `ext4` covers `0..=18` + `+0.0`;
-    /// `Bf16SubtractiveSevenOctave` covers `0..=6` full octaves + `7..=13` via `2`-adic trailing zeros.
+    /// `Bf16SubtractiveSevenOctave` covers `0..=6` full octaves + `7..=13` via `2`-adic trailing zeros;
+    /// `Fp16SubtractiveFourOctave` covers `0..=3` full octaves + `4..=13` via `2`-adic trailing zeros.
     pub fn max_inline_delta(self) -> i32 {
         match self {
             Self::Bf16ChainedPopcount12OctSplitDraft
@@ -220,7 +229,8 @@ impl FormatId {
             Self::Bf16ChainedPopcount20OctDirect => 18,
             Self::Fp16ChainedPopcount10OctDirect => 9,
             Self::Fp32ChainedPopcount11OctDirect => 10,
-            Self::Bf16SubtractiveSevenOctave => 13,
+            Self::Bf16SubtractiveSevenOctave | Self::Fp16SubtractiveFourOctave => 13,
+            Self::Fp32SevenOctaveSplitDraft => 6,
             _ => 0,
         }
     }
@@ -545,6 +555,162 @@ impl SubtractiveSevenOctaveBuffer2Header {
     }
 }
 
+/// Dedicated `Buffer 1` header (`16 x u32 = 64 B`) for `FormatId::Fp16SubtractiveFourOctave = 11`.
+///
+/// Words `0..=7`, `10`, and `14` stay slot-aligned with `Buffer1Header` for shared container
+/// parsing (`LoadedNextGenWeight`), while words `8`, `9`, `12`, `13`, and `15` carry explicit
+/// FormatId 11 metadata with zero hijacked CSR or reserved slots.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(C)]
+pub struct SubtractiveFourOctaveFp16Buffer1Header {
+    pub magic_u32: u32,
+    pub format_id: u32,
+    pub flags: u32,
+    pub orig_m: u32,
+    pub orig_k: u32,
+    pub num_experts: u32,
+    pub tile_off_word_off: u32,
+    pub tiles_data_word_off: u32,
+    pub unused_slot8_word_off: u32,
+    pub nonfinite_table_word_off: u32,
+    pub expert_desc_word_off: u32,
+    pub funnel_norms_word_off: u32,
+    pub nonfinite_entry_count: u32,
+    pub zero_finite_csr_sentinel: u32,
+    pub total_tiles: u32,
+    pub superblock_mode_dir_word_off: u32,
+}
+
+impl SubtractiveFourOctaveFp16Buffer1Header {
+    pub const WORD_COUNT: usize = 16;
+
+    pub fn to_words(self) -> [u32; Self::WORD_COUNT] {
+        [
+            self.magic_u32,
+            self.format_id,
+            self.flags,
+            self.orig_m,
+            self.orig_k,
+            self.num_experts,
+            self.tile_off_word_off,
+            self.tiles_data_word_off,
+            self.unused_slot8_word_off,
+            self.nonfinite_table_word_off,
+            self.expert_desc_word_off,
+            self.funnel_norms_word_off,
+            self.nonfinite_entry_count,
+            self.zero_finite_csr_sentinel,
+            self.total_tiles,
+            self.superblock_mode_dir_word_off,
+        ]
+    }
+
+    pub fn from_words(words: &[u32]) -> Result<Self, String> {
+        if words.len() < Self::WORD_COUNT {
+            return Err(format!(
+                "SubtractiveFourOctaveFp16Buffer1Header truncated: got {} words, need {}",
+                words.len(),
+                Self::WORD_COUNT
+            ));
+        }
+        if words[0] != BUFFER1_MAGIC_U32 {
+            return Err(format!(
+                "SubtractiveFourOctaveFp16Buffer1Header invalid magic: 0x{:08X} (expected 0x{:08X})",
+                words[0], BUFFER1_MAGIC_U32
+            ));
+        }
+        let expected_fmt = FormatId::Fp16SubtractiveFourOctave.as_u32();
+        if words[1] != expected_fmt {
+            return Err(format!(
+                "SubtractiveFourOctaveFp16Buffer1Header invalid format_id: {} (expected {})",
+                words[1], expected_fmt
+            ));
+        }
+        if words[13] != 0u32 {
+            return Err(format!(
+                "SubtractiveFourOctaveFp16Buffer1Header non-zero zero_finite_csr_sentinel: {}",
+                words[13]
+            ));
+        }
+        Ok(Self {
+            magic_u32: words[0],
+            format_id: words[1],
+            flags: words[2],
+            orig_m: words[3],
+            orig_k: words[4],
+            num_experts: words[5],
+            tile_off_word_off: words[6],
+            tiles_data_word_off: words[7],
+            unused_slot8_word_off: words[8],
+            nonfinite_table_word_off: words[9],
+            expert_desc_word_off: words[10],
+            funnel_norms_word_off: words[11],
+            nonfinite_entry_count: words[12],
+            zero_finite_csr_sentinel: words[13],
+            total_tiles: words[14],
+            superblock_mode_dir_word_off: words[15],
+        })
+    }
+}
+
+/// Dedicated `Buffer 2` header (`6 x u32 = 24 B`) for `FormatId::Fp16SubtractiveFourOctave = 11`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(C)]
+pub struct SubtractiveFourOctaveFp16Buffer2Header {
+    pub magic_u32: u32,
+    pub format_id: u32,
+    pub tile_off_word_off: u32,
+    pub tiles_data_word_off: u32,
+    pub deep_bands_dir_word_off: u32,
+    pub deep_bands_groups_word_off: u32,
+}
+
+impl SubtractiveFourOctaveFp16Buffer2Header {
+    pub const WORD_COUNT: usize = 6;
+
+    pub fn to_words(self) -> [u32; Self::WORD_COUNT] {
+        [
+            self.magic_u32,
+            self.format_id,
+            self.tile_off_word_off,
+            self.tiles_data_word_off,
+            self.deep_bands_dir_word_off,
+            self.deep_bands_groups_word_off,
+        ]
+    }
+
+    pub fn from_words(words: &[u32]) -> Result<Self, String> {
+        if words.len() < Self::WORD_COUNT {
+            return Err(format!(
+                "SubtractiveFourOctaveFp16Buffer2Header truncated: got {} words, need {}",
+                words.len(),
+                Self::WORD_COUNT
+            ));
+        }
+        if words[0] != BUFFER2_MAGIC_U32 {
+            return Err(format!(
+                "SubtractiveFourOctaveFp16Buffer2Header invalid magic: 0x{:08X} (expected 0x{:08X})",
+                words[0], BUFFER2_MAGIC_U32
+            ));
+        }
+        let expected_fmt = FormatId::Fp16SubtractiveFourOctave.as_u32();
+        if words[1] != expected_fmt {
+            return Err(format!(
+                "SubtractiveFourOctaveFp16Buffer2Header invalid format_id: {} (expected {})",
+                words[1], expected_fmt
+            ));
+        }
+        Ok(Self {
+            magic_u32: words[0],
+            format_id: words[1],
+            tile_off_word_off: words[2],
+            tiles_data_word_off: words[3],
+            deep_bands_dir_word_off: words[4],
+            deep_bands_groups_word_off: words[5],
+        })
+    }
+}
+
 /// Per-expert `8 B` descriptor stored inside `weight_buf1_u32` at `expert_desc_word_off`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(C)]
@@ -708,6 +874,18 @@ pub fn bf16_unpack(raw: u16) -> (u16, u16, u16) {
 #[inline]
 pub fn bf16_pack(sign: u16, biased_exp: u16, mantissa: u16) -> u16 {
     ((sign & 1) << 15) | ((biased_exp & 0xFF) << 7) | (mantissa & 0x7F)
+}
+
+/// Split raw IEEE-754 FP16 bits into `(sign, biased_exp_5bit, mantissa_10bit)`.
+#[inline]
+pub fn fp16_unpack(raw: u16) -> (u16, u16, u16) {
+    ((raw >> 15) & 1, (raw >> 10) & 0x1F, raw & 0x3FF)
+}
+
+/// Reconstruct raw IEEE-754 FP16 bits from `(sign, biased_exp_5bit, mantissa_10bit)`.
+#[inline]
+pub fn fp16_pack(sign: u16, biased_exp: u16, mantissa10: u16) -> u16 {
+    ((sign & 1) << 15) | ((biased_exp & 0x1F) << 10) | (mantissa10 & 0x3FF)
 }
 
 #[cfg(test)]

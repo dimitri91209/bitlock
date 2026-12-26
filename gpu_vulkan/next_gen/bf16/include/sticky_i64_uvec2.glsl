@@ -149,6 +149,38 @@ StickyAccI64 sticky_i64_from_bf16_bits(uint bf16_u16) {
     return r;
 }
 
+// Decode raw FP16 bits (low 16 bits of u32) into exact StickyAccI64
+StickyAccI64 sticky_i64_from_fp16_bits(uint fp16_u16) {
+    StickyAccI64 r;
+    r.mag = uvec2(0u, 0u);
+    r.exp2 = 0;
+    uint sign = (fp16_u16 >> 15u) & 1u;
+    uint exp_f = (fp16_u16 >> 10u) & 0x1Fu;
+    uint mant = fp16_u16 & 0x3FFu;
+    if (exp_f == 31u) {
+        if (mant != 0u) {
+            r.flags = STICKY64_FLAG_NAN;
+        } else {
+            r.flags = (sign != 0u) ? STICKY64_FLAG_NEG_INF : STICKY64_FLAG_POS_INF;
+        }
+        return r;
+    }
+    if (exp_f == 0u) {
+        if (mant == 0u) {
+            r.flags = 0u;
+            return r;
+        }
+        r.mag = uvec2(mant, 0u);
+        r.exp2 = -24; // 1 - 15 - 10
+        r.flags = sign | STICKY64_FLAG_NONZERO;
+        return r;
+    }
+    r.mag = uvec2(0x400u | mant, 0u);
+    r.exp2 = int(exp_f) - 25; // exp_f - 15 - 10
+    r.flags = sign | STICKY64_FLAG_NONZERO;
+    return r;
+}
+
 // Decode raw FP32 bits (u32) into exact StickyAccI64
 StickyAccI64 sticky_i64_from_fp32_bits(uint fp32_u32) {
     StickyAccI64 r;
@@ -223,6 +255,51 @@ StickyAccI64 sticky_i64_from_bf16_product(uint w_u16, uint x_u16) {
     r.exp2 = exp_w + exp_x;
     r.flags = prod_sign | STICKY64_FLAG_NONZERO;
     return r;
+}
+
+// Exact product of two raw FP16 values (handles +/-0, subnormals, +/-Inf, NaN).
+// Maximum significand product is 2047 * 2047 = 4,190,209 (<< 2^32 and << 2^62).
+StickyAccI64 sticky_i64_from_fp16_product(uint weight_u16, uint act_u16) {
+    StickyAccI64 result;
+    result.mag = uvec2(0u, 0u);
+    result.exp2 = 0;
+    uint sign_w = (weight_u16 >> 15u) & 1u;
+    uint exp_w_field = (weight_u16 >> 10u) & 0x1Fu;
+    uint mant_w = weight_u16 & 0x3FFu;
+    uint sign_x = (act_u16 >> 15u) & 1u;
+    uint exp_x_field = (act_u16 >> 10u) & 0x1Fu;
+    uint mant_x = act_u16 & 0x3FFu;
+    uint prod_sign = sign_w ^ sign_x;
+
+    bool weight_nan  = (exp_w_field == 31u) && (mant_w != 0u);
+    bool act_nan     = (exp_x_field == 31u) && (mant_x != 0u);
+    bool weight_inf  = (exp_w_field == 31u) && (mant_w == 0u);
+    bool act_inf     = (exp_x_field == 31u) && (mant_x == 0u);
+    bool weight_zero = (exp_w_field == 0u)  && (mant_w == 0u);
+    bool act_zero    = (exp_x_field == 0u)  && (mant_x == 0u);
+
+    if (weight_nan || act_nan || (weight_inf && act_zero) || (act_inf && weight_zero)) {
+        result.flags = STICKY64_FLAG_NAN;
+        return result;
+    }
+    if (weight_inf || act_inf) {
+        result.flags = (prod_sign != 0u) ? STICKY64_FLAG_NEG_INF : STICKY64_FLAG_POS_INF;
+        return result;
+    }
+    if (weight_zero || act_zero) {
+        result.flags = 0u;
+        return result;
+    }
+
+    uint sig_w = (exp_w_field == 0u) ? mant_w : (0x400u | mant_w);
+    int  exp_w = (exp_w_field == 0u) ? -24 : (int(exp_w_field) - 25);
+    uint sig_x = (exp_x_field == 0u) ? mant_x : (0x400u | mant_x);
+    int  exp_x = (exp_x_field == 0u) ? -24 : (int(exp_x_field) - 25);
+
+    result.mag = uvec2(sig_w * sig_x, 0u);
+    result.exp2 = exp_w + exp_x;
+    result.flags = prod_sign | STICKY64_FLAG_NONZERO;
+    return result;
 }
 
 StickyAccI64 sticky_merge_i64(StickyAccI64 a, StickyAccI64 b) {
@@ -380,6 +457,74 @@ uint sticky_i64_to_bf16_rne(StickyAccI64 accumulator) {
 // Single final IEEE-754 RNE cast from StickyAccI64 to FP32 (32 bits, 0 FTZ).
 uint sticky_i64_to_fp32_rne(StickyAccI64 accumulator) {
     return sticky_i64_to_bf16_or_fp32_rne(accumulator, true);
+}
+
+// Single final IEEE-754 RNE cast from StickyAccI64 to FP16 (low 16 bits, 0 FTZ).
+uint sticky_i64_to_fp16_rne(StickyAccI64 accumulator) {
+    if ((accumulator.flags & STICKY64_FLAG_NAN) != 0u) return 0x7E00u;
+    if ((accumulator.flags & STICKY64_FLAG_POS_INF) != 0u) return 0x7C00u;
+    if ((accumulator.flags & STICKY64_FLAG_NEG_INF) != 0u) return 0xFC00u;
+    if ((accumulator.flags & STICKY64_FLAG_NONZERO) == 0u) return 0u;
+
+    uint sign_bits  = (accumulator.flags & STICKY64_FLAG_SIGN) << 15u;
+    int  top_bit    = u64_msb(accumulator.mag);
+    int  biased_exp = accumulator.exp2 + top_bit + 15;
+    if (biased_exp >= 31) return sign_bits | 0x7C00u;
+
+    int target_shift = top_bit - 10;
+    if (biased_exp <= 0) {
+        target_shift += (1 - biased_exp);
+        biased_exp = 0;
+    }
+
+    uint significand;
+    uint guard_bit  = 0u;
+    uint sticky_bit = 0u;
+    if (target_shift > 0) {
+        uint shift_count = uint(target_shift);
+        if (shift_count >= 64u) {
+            significand = 0u;
+            guard_bit   = (shift_count == 64u) ? (accumulator.mag.y >> 31u) : 0u;
+            sticky_bit  = uint((accumulator.mag.x | accumulator.mag.y) != 0u);
+        } else if (shift_count >= 32u) {
+            uint high_shift = shift_count - 32u;
+            significand     = accumulator.mag.y >> high_shift;
+            uint guard_idx  = shift_count - 1u;
+            guard_bit       = (guard_idx >= 32u)
+                ? ((accumulator.mag.y >> (guard_idx - 32u)) & 1u)
+                : ((accumulator.mag.x >> guard_idx) & 1u);
+            if (guard_idx >= 32u) {
+                uint rem_high_bits = guard_idx - 32u;
+                sticky_bit = uint((accumulator.mag.x | ((rem_high_bits == 0u) ? 0u : (accumulator.mag.y << (32u - rem_high_bits)))) != 0u);
+            } else {
+                sticky_bit = uint(((guard_idx == 0u) ? 0u : (accumulator.mag.x << (32u - guard_idx))) != 0u);
+            }
+        } else {
+            significand    = (accumulator.mag.x >> shift_count) | (accumulator.mag.y << (32u - shift_count));
+            uint guard_idx = shift_count - 1u;
+            guard_bit      = (accumulator.mag.x >> guard_idx) & 1u;
+            sticky_bit     = (guard_idx == 0u) ? 0u : uint((accumulator.mag.x << (32u - guard_idx)) != 0u);
+        }
+    } else {
+        significand = accumulator.mag.x << uint(-target_shift);
+    }
+
+    uint round_up = guard_bit & (sticky_bit | (significand & 1u));
+    significand += round_up;
+    if (biased_exp == 0) {
+        if (significand >= 0x400u) {
+            biased_exp = 1;
+            significand &= 0x3FFu;
+        }
+    } else {
+        if (significand >= 0x800u) {
+            significand >>= 1u;
+            biased_exp += 1;
+            if (biased_exp >= 31) return sign_bits | 0x7C00u;
+        }
+        significand &= 0x3FFu;
+    }
+    return sign_bits | (uint(biased_exp) << 10u) | significand;
 }
 
 // =============================================================================

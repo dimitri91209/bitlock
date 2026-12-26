@@ -1,0 +1,447 @@
+// SPDX-License-Identifier: Apache-2.0
+// Pure-Integer Hardware SINT8 CoopMat Dual-Window Exact Native F8_E4M3FN Passthrough GEMM
+// (`gemm_fp8_passthrough_coop.comp`)
+//   - Format 0 verbatim raw [M, K] F8_E4M3FN bytes (dense + lowered Conv1d/2d/3d matrices)
+//   - Layout B (6 SSBOs), 112 B MatrixPushConstants, SpecId 0..5 (Core Rule 16, 0 #ifdef wave/WG)
+//   - Dynamic multi-shape CoopMat across all 5 INT8 shapes: (16,16,32), (16,16,16), (8,16,32),
+//     (8,8,32), (8,16,16) for SG in {16, 32, 64}
+//   - Exact integer decomposition (0 OpTypeFloat, 0 OpUDiv/OpUMod, 0 OpCapability Int64, 0 u128):
+//       W = (w_hi * 2^4 + w_lo) * 2^(e_w - 17), w_hi in [-120..120] (delta 0..3),
+//                                                w_lo in [-120..120] (delta 4..7)
+//       X = (x_hi * 2^7 + x_lo) * 2^(e_x - 139), centered radix-128 BF16 (delta 0..5)
+//       W * X = (w_hi*x_hi*2^11 + w_lo*x_hi*2^7 + w_hi*x_lo*2^4 + w_lo*x_lo) * 2^(e_w + e_x - 156)
+//     Tail elements (W: NaN or delta >= 8; X: subnormal/Inf/NaN or delta >= 6) emit 0 into
+//     CoopMat limbs and are patched exactly via findLSB(maskW | maskX) into StickyAccI64.
+//   - Optional scalar BF16 weight_scale + optional bias + single final BF16/FP32 RNE cast.
+//
+// Used by: engine/src/next_gen_runtime/dispatch_matrix.rs (F8_E4M3 Passthrough N >= 4 / convs)
+// Calls:   common_abi.glsl, sticky_i64_uvec2.glsl, fp8_exact_decode.glsl, bf16_dual_bfp16_exact.glsl
+#version 460
+#extension GL_KHR_shader_subgroup_basic                : require
+#extension GL_KHR_shader_subgroup_arithmetic           : require
+#extension GL_KHR_memory_scope_semantics               : require
+#extension GL_KHR_cooperative_matrix                   : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_control_flow_attributes              : require
+
+#define NEXTGEN_CUSTOM_PUSH_CONSTANT_BLOCK
+#include "common_abi.glsl"
+#include "sticky_i64_uvec2.glsl"
+#include "fp8_exact_decode.glsl"
+#include "bf16_dual_bfp16_exact.glsl"
+
+layout(push_constant) uniform Fp8PassthroughPushConstants {
+    uint M, N, K, num_blk64;
+    uint flags, split_k_slices, split_k_tiles_per_slice, num_experts_or_survivors;
+    uint buf1_tile_off_u32, buf1_tiles_data_u32, buf1_csr_rowptr_u32, buf1_csr_entries_u32;
+    uint buf2_tile_off_u32, buf2_tiles_data_u32, act_b1_or_rem_u32, act_xT_u32;
+    uint out_row_stride_u32, bias_word_offset, row_scale_word_offset, moe_expert_desc_u32;
+    uint num_m_tiles, recip_num_blk64_mul, recip_num_blk64_shift, tensor_scale_exp_bias;
+    uint funnel_norms_word_off, aux_word_offset, token_offset, unused_zero_guard;
+} pc;
+uint pc_out_dtype() { return flags_out_dtype(pc.flags); }
+
+NEXTGEN_DECLARE_LOCAL_SIZE_1D();
+
+// Layout B (6 SSBOs, matching gemv_fp8_passthrough.comp)
+layout(std430, binding = 0) readonly  buffer WeightRawBuf { uint data[]; } w_buf;
+layout(std430, binding = 1) readonly  buffer ScaleRawBuf  { uint data[]; } scale_buf;
+layout(std430, binding = 2) readonly  buffer ActRawBuf    { uint data[]; } act_buf;
+layout(std430, binding = 3) readonly  buffer BiasScaleBuf { uint data[]; } bias_buf;
+layout(std430, binding = 4) writeonly buffer OutBuf       { uint data[]; } out_buf;
+layout(std430, binding = 5) readonly  buffer AuxIdxBuf    { uint data[]; } aux_buf;
+
+// 80 B = 20 x u32 stride (64 B payload + 16 B bank padding, VUID-08986 16 B-aligned)
+const uint STRIDE_U32 = 20u;
+const uint N_TILE     = 16u;
+
+// Static LDS: 1280 + 1280 + 1280 + 1024 + 4096 + 384 = 9,344 B <= 16,384 B
+// Separate lds_x and lds_c so multi-iteration tile_base loops (e.g. local_x=64, SG=64, 8x8 CoopMat)
+// never overwrite staged X limbs with coopMatStore output.
+shared uint  lds_w_hi[16u * STRIDE_U32];      // 1,280 B (W delta 0..3)
+shared uint  lds_w_lo[16u * STRIDE_U32];      // 1,280 B (W delta 4..7)
+shared uint  lds_x[N_TILE * STRIDE_U32];      // 1,280 B (X limb staging)
+shared uint  lds_c[16u * N_TILE];             // 1,024 B (16x16 i32 C tile or epilogue BF16 staging)
+shared uvec4 lds_acc[16u * N_TILE];           // 4,096 B
+shared uint  lds_ew[16];                      //    64 B (row-block max effective E4M3 exponent)
+shared uint  lds_ex[N_TILE];                  //    64 B (token-block max normal BF16 exponent)
+shared uint  lds_wt_lo[16];                   //    64 B (64-bit tail mask per weight row)
+shared uint  lds_wt_hi[16];                   //    64 B
+shared uint  lds_xt_lo[N_TILE];               //    64 B (64-bit tail mask per token)
+shared uint  lds_xt_hi[N_TILE];               //    64 B
+
+// Effective E4M3 exponent in [1..15] for finite non-zero bytes (subnormal = 1, normal = raw_exp),
+// or 0 for +-0.0 / NaN (0x7F, 0xFF). Value = (-1)^sign * m4 * 2^(eff_exp - 10).
+uint fp8_e4m3_eff_exp(uint raw_byte) {
+    uint raw_exp  = (raw_byte >> 3u) & 0xFu;
+    uint raw_mant = raw_byte & 7u;
+    if (raw_exp == 15u && raw_mant == 7u) return 0u;
+    if (raw_exp == 0u) return (raw_mant != 0u) ? 1u : 0u;
+    return raw_exp;
+}
+
+uint fp8_word_max_eff_exp(uint packed4) {
+    uint e0 = fp8_e4m3_eff_exp(packed4 & 0xFFu);
+    uint e1 = fp8_e4m3_eff_exp((packed4 >> 8u) & 0xFFu);
+    uint e2 = fp8_e4m3_eff_exp((packed4 >> 16u) & 0xFFu);
+    uint e3 = fp8_e4m3_eff_exp(packed4 >> 24u);
+    return max(max(e0, e1), max(e2, e3));
+}
+
+// Split 4 packed F8_E4M3FN bytes relative to row-block anchor `e_top` into exact SINT8x4 windows:
+//   delta in 0..3 -> w_hi4 = +- (m4 << (3 - delta)), w_lo4 = 0
+//   delta in 4..7 -> w_hi4 = 0, w_lo4 = +- (m4 << (7 - delta))
+//   NaN or delta >= 8 -> w_hi4 = 0, w_lo4 = 0, bit j set in tail4
+void fp8_slice4_dual_s8(uint packed4, uint e_top, out uint w_hi4, out uint w_lo4, out uint tail4) {
+    w_hi4 = 0u;
+    w_lo4 = 0u;
+    tail4 = 0u;
+    [[dont_unroll]] for (uint j = 0u; j < 4u; ++j) {
+        uint raw_byte = (packed4 >> (j << 3u)) & 0xFFu;
+        uint raw_exp  = (raw_byte >> 3u) & 0xFu;
+        uint raw_mant = raw_byte & 7u;
+        if (raw_exp == 15u && raw_mant == 7u) {
+            tail4 |= (1u << j);
+            continue;
+        }
+        if (raw_exp == 0u && raw_mant == 0u) {
+            continue;
+        }
+        uint eff_exp = (raw_exp == 0u) ? 1u : raw_exp;
+        uint delta   = e_top - eff_exp;
+        if (delta >= 8u) {
+            tail4 |= (1u << j);
+            continue;
+        }
+        uint m4 = (raw_exp == 0u) ? raw_mant : (8u | raw_mant);
+        int  sm = -int((raw_byte >> 7u) & 1u);
+        uint sh = j << 3u;
+        if (delta <= 3u) {
+            int mag_hi = int(m4 << (3u - delta));
+            int val_hi = (mag_hi ^ sm) - sm;
+            w_hi4 |= (uint(val_hi) & 0xFFu) << sh;
+        } else {
+            int mag_lo = int(m4 << (7u - delta));
+            int val_lo = (mag_lo ^ sm) - sm;
+            w_lo4 |= (uint(val_lo) & 0xFFu) << sh;
+        }
+    }
+}
+
+uint load_fp8_byte(uint row_byte_base, uint col) {
+    uint pos = row_byte_base + col;
+    return (w_buf.data[pos >> 2u] >> ((pos & 3u) << 3u)) & 0xFFu;
+}
+
+uint load_bf16_raw(uint act_base_elem, uint col) {
+    uint pos = act_base_elem + col;
+    return (act_buf.data[pos >> 1u] >> ((pos & 1u) << 4u)) & 0xFFFFu;
+}
+
+uint load_bf16_pair(uint act_base_elem, uint col0) {
+    uint pos = act_base_elem + col0;
+    uint w0  = act_buf.data[pos >> 1u];
+    if ((pos & 1u) == 0u) {
+        return w0;
+    }
+    return (w0 >> 16u) | (act_buf.data[(pos >> 1u) + 1u] << 16u);
+}
+
+void main() {
+    uint m_tile = gl_WorkGroupID.x;
+    uint n_tile = gl_WorkGroupID.y;
+    if (m_tile >= pc.num_m_tiles) return;
+    uint tok_base = n_tile * N_TILE;
+    if (tok_base >= pc.N) return;
+
+    uint tid         = gl_LocalInvocationID.x;
+    uint sg_id       = gl_SubgroupID;
+    uint num_sg      = gl_NumSubgroups;
+    bool is_fp32_out = (pc_out_dtype() == DTYPE_FP32);
+    bool has_scale   = (pc.flags & PC_FLAG_HAS_ROW_SCALE) != 0u;
+    bool has_bias    = (pc.flags & PC_FLAG_HAS_BIAS) != 0u;
+
+    uint w_byte_base_all   = pc.buf1_tiles_data_u32 << 2u;
+    uint a_row_stride_elem = (pc.act_xT_u32 != 0u) ? (pc.act_xT_u32 << 1u) : pc.K;
+    uint sc_bf16           = has_scale ? (scale_buf.data[pc.row_scale_word_offset] & 0xFFFFu) : 0x3F80u;
+
+    for (uint i = tid; i < 16u * N_TILE; i += SPEC_LOCAL_SIZE_X) {
+        lds_acc[i] = uvec4(0u);
+        lds_c[i]   = 0u;
+    }
+    barrier();
+
+    uint m_cm_tiles     = 16u >> uint(findLSB(SPEC_CM_M));
+    uint n_cm_tiles     = N_TILE >> uint(findLSB(SPEC_CM_N));
+    uint n_cm_shift     = uint(findLSB(n_cm_tiles));
+    uint n_cm_mask      = n_cm_tiles - 1u;
+    uint total_cm_tiles = m_cm_tiles * n_cm_tiles;
+
+    [[dont_unroll]] for (uint blk = 0u; blk < pc.num_blk64; ++blk) {
+        uint k_base = blk << 6u;
+        uint c_end  = min(64u, pc.K - k_base);
+
+        // Step 1: Per-row max effective E4M3 exponent and per-token max normal BF16 exponent
+        if (tid < 16u) {
+            uint gr = (m_tile << 4u) + tid;
+            uint ew = 0u;
+            if (gr < pc.M) {
+                uint w_row_byte = w_byte_base_all + gr * pc.K + k_base;
+                uint col_i = 0u;
+                if ((w_row_byte & 3u) == 0u) {
+                    uint w_end = c_end >> 2u;
+                    [[dont_unroll]] for (uint wi = 0u; wi < w_end; ++wi) {
+                        ew = max(ew, fp8_word_max_eff_exp(w_buf.data[(w_row_byte >> 2u) + wi]));
+                    }
+                    col_i = w_end << 2u;
+                }
+                [[dont_unroll]] for (; col_i < c_end; ++col_i) {
+                    ew = max(ew, fp8_e4m3_eff_exp(load_fp8_byte(w_row_byte, col_i)));
+                }
+            }
+            lds_ew[tid]    = ew;
+            lds_wt_lo[tid] = 0u;
+            lds_wt_hi[tid] = 0u;
+        } else if (tid < 32u) {
+            uint lt = tid - 16u;
+            uint gt = tok_base + lt;
+            uint ex = 0u;
+            if (gt < pc.N) {
+                uint ab    = (pc.token_offset + gt) * a_row_stride_elem;
+                uint p_end = c_end >> 1u;
+                [[dont_unroll]] for (uint p = 0u; p < p_end; ++p) {
+                    ex = max(ex, bf16_pair_max_exp(load_bf16_pair(ab, k_base + (p << 1u))));
+                }
+                if ((c_end & 1u) != 0u) {
+                    ex = max(ex, bf16_finite_normal_exp(load_bf16_raw(ab, k_base + c_end - 1u)));
+                }
+            }
+            lds_ex[lt]    = ex;
+            lds_xt_lo[lt] = 0u;
+            lds_xt_hi[lt] = 0u;
+        }
+        barrier();
+
+        // Step 2: Cooperatively slice W [16 x 64] into non-overlapping w_hi / w_lo + 64-bit tail mask
+        for (uint idx = tid; idx < 16u * 16u; idx += SPEC_LOCAL_SIZE_X) {
+            uint lr = idx >> 4u;
+            uint cw = idx & 15u;
+            uint gr = (m_tile << 4u) + lr;
+            uint wh = 0u, wl = 0u, t4 = 0u;
+            if (gr < pc.M) {
+                uint w_row_byte = w_byte_base_all + gr * pc.K;
+                uint col0       = k_base + (cw << 2u);
+                uint packed4    = 0u;
+                if (col0 + 3u < pc.K && ((w_row_byte + col0) & 3u) == 0u) {
+                    packed4 = w_buf.data[(w_row_byte + col0) >> 2u];
+                } else {
+                    [[dont_unroll]] for (uint j = 0u; j < 4u; ++j) {
+                        if (col0 + j < pc.K) {
+                            packed4 |= load_fp8_byte(w_row_byte, col0 + j) << (j << 3u);
+                        }
+                    }
+                }
+                fp8_slice4_dual_s8(packed4, lds_ew[lr], wh, wl, t4);
+                if (t4 != 0u) {
+                    if (cw < 8u) {
+                        atomicOr(lds_wt_lo[lr], t4 << (cw << 2u));
+                    } else {
+                        atomicOr(lds_wt_hi[lr], t4 << ((cw - 8u) << 2u));
+                    }
+                }
+            }
+            lds_w_hi[lr * STRIDE_U32 + cw] = wh;
+            lds_w_lo[lr * STRIDE_U32 + cw] = wl;
+        }
+        barrier();
+
+        // Step 3: 2 X-limb passes (x_hi, x_lo) x 2 W-window CoopMat multiplies (w_hi, w_lo)
+        [[dont_unroll]] for (uint x_pass = 0u; x_pass < 2u; ++x_pass) {
+            for (uint idx = tid; idx < N_TILE * 16u; idx += SPEC_LOCAL_SIZE_X) {
+                uint lt = idx >> 4u;
+                uint cw = idx & 15u;
+                uint gt = tok_base + lt;
+                uint xv = 0u;
+                if (gt < pc.N) {
+                    uint ab   = (pc.token_offset + gt) * a_row_stride_elem;
+                    uint col0 = k_base + (cw << 2u);
+                    uint p0 = 0u, p1 = 0u;
+                    if (col0 + 3u < pc.K) {
+                        uint pos = ab + col0;
+                        uint wi  = pos >> 1u;
+                        uint w0  = act_buf.data[wi];
+                        uint w1  = act_buf.data[wi + 1u];
+                        if ((pos & 1u) == 0u) {
+                            p0 = w0;
+                            p1 = w1;
+                        } else {
+                            uint w2 = act_buf.data[wi + 2u];
+                            p0 = (w0 >> 16u) | (w1 << 16u);
+                            p1 = (w1 >> 16u) | (w2 << 16u);
+                        }
+                    } else {
+                        [[dont_unroll]] for (uint j = 0u; j < 4u; ++j) {
+                            if (col0 + j < pc.K) {
+                                uint bv = load_bf16_raw(ab, col0 + j);
+                                uint sh = (j & 1u) << 4u;
+                                if (j < 2u) p0 |= bv << sh;
+                                else        p1 |= bv << sh;
+                            }
+                        }
+                    }
+                    uint xh, xl, xt4;
+                    bf16_slice4_centered_radix128(p0, p1, lds_ex[lt], xh, xl, xt4);
+                    if (x_pass == 0u && xt4 != 0u) {
+                        if (cw < 8u) {
+                            atomicOr(lds_xt_lo[lt], xt4 << (cw << 2u));
+                        } else {
+                            atomicOr(lds_xt_hi[lt], xt4 << ((cw - 8u) << 2u));
+                        }
+                    }
+                    xv = (x_pass == 0u) ? xh : xl;
+                }
+                lds_x[lt * STRIDE_U32 + cw] = xv;
+            }
+            barrier();
+
+            [[dont_unroll]] for (uint tile_base = 0u; tile_base < total_cm_tiles; tile_base += num_sg) {
+                uint my_tile   = tile_base + sg_id;
+                bool sg_active = (my_tile < total_cm_tiles);
+                uint my_m_sub  = my_tile >> n_cm_shift;
+                uint my_n_sub  = my_tile & n_cm_mask;
+
+                coopmat<int, gl_ScopeSubgroup, SPEC_CM_M, SPEC_CM_N, gl_MatrixUseAccumulator> c_wh =
+                    coopmat<int, gl_ScopeSubgroup, SPEC_CM_M, SPEC_CM_N, gl_MatrixUseAccumulator>(0);
+                coopmat<int, gl_ScopeSubgroup, SPEC_CM_M, SPEC_CM_N, gl_MatrixUseAccumulator> c_wl =
+                    coopmat<int, gl_ScopeSubgroup, SPEC_CM_M, SPEC_CM_N, gl_MatrixUseAccumulator>(0);
+
+                if (sg_active) {
+                    coopmat<int8_t, gl_ScopeSubgroup, SPEC_CM_M, SPEC_CM_K, gl_MatrixUseA> mat_w;
+                    coopmat<int8_t, gl_ScopeSubgroup, SPEC_CM_K, SPEC_CM_N, gl_MatrixUseB> mat_x;
+                    uint w_row_off = (my_m_sub * SPEC_CM_M) * STRIDE_U32;
+                    uint x_col_off = (my_n_sub * SPEC_CM_N) * STRIDE_U32;
+                    for (uint ks = 0u; ks < 64u; ks += SPEC_CM_K) {
+                        uint k_word = ks >> 2u;
+                        coopMatLoad(mat_x, lds_x,    x_col_off + k_word, STRIDE_U32, gl_CooperativeMatrixLayoutColumnMajor);
+                        coopMatLoad(mat_w, lds_w_hi, w_row_off + k_word, STRIDE_U32, gl_CooperativeMatrixLayoutRowMajor);
+                        c_wh = coopMatMulAdd(mat_w, mat_x, c_wh);
+                        coopMatLoad(mat_w, lds_w_lo, w_row_off + k_word, STRIDE_U32, gl_CooperativeMatrixLayoutRowMajor);
+                        c_wl = coopMatMulAdd(mat_w, mat_x, c_wl);
+                    }
+                }
+                barrier();
+
+                [[dont_unroll]] for (uint w_part = 0u; w_part < 2u; ++w_part) {
+                    if (sg_active) {
+                        uint c_off = (my_m_sub * SPEC_CM_M) * N_TILE + (my_n_sub * SPEC_CM_N);
+                        if (w_part == 0u) {
+                            coopMatStore(c_wh, lds_c, c_off, N_TILE, gl_CooperativeMatrixLayoutRowMajor);
+                        } else {
+                            coopMatStore(c_wl, lds_c, c_off, N_TILE, gl_CooperativeMatrixLayoutRowMajor);
+                        }
+                    }
+                    barrier();
+
+                    int sh_exp = ((x_pass == 0u) ? 7 : 0) + ((w_part == 0u) ? 4 : 0);
+                    for (uint idx = tid; idx < 16u * N_TILE; idx += SPEC_LOCAL_SIZE_X) {
+                        uint r  = idx >> 4u;
+                        uint lt = idx & 15u;
+                        uint gt = tok_base + lt;
+                        uint gr = (m_tile << 4u) + r;
+                        if (gt < pc.N && gr < pc.M) {
+                            int dot_val = int(lds_c[idx]);
+                            if (dot_val != 0) {
+                                int e2 = int(lds_ew[r]) + int(lds_ex[lt]) - 156 + sh_exp;
+                                StickyAccI64 cur = sticky_i64_unpack_uvec4(lds_acc[idx]);
+                                StickyAccI64 add = sticky_i64_from_s64(s64_from_i32(dot_val), e2);
+                                lds_acc[idx] = sticky_i64_pack_uvec4(sticky_merge_i64(cur, add));
+                            }
+                        }
+                        lds_c[idx] = 0u;
+                    }
+                    barrier();
+                }
+            }
+        }
+
+        // Step 4: Exact findLSB(maskW | maskX) tail patch (both W and X emitted 0 for flagged columns)
+        for (uint idx = tid; idx < 16u * N_TILE; idx += SPEC_LOCAL_SIZE_X) {
+            uint r  = idx >> 4u;
+            uint lt = idx & 15u;
+            uint gt = tok_base + lt;
+            uint gr = (m_tile << 4u) + r;
+            if (gt < pc.N && gr < pc.M) {
+                uint m_lo = lds_wt_lo[r] | lds_xt_lo[lt];
+                uint m_hi = lds_wt_hi[r] | lds_xt_hi[lt];
+                if ((m_lo | m_hi) != 0u) {
+                    StickyAccI64 cur = sticky_i64_unpack_uvec4(lds_acc[idx]);
+                    uint w_row_byte  = w_byte_base_all + gr * pc.K;
+                    uint ab          = (pc.token_offset + gt) * a_row_stride_elem;
+                    [[dont_unroll]] for (uint half_m = 0u; half_m < 2u; ++half_m) {
+                        uint mm = (half_m == 0u) ? m_lo : m_hi;
+                        [[dont_unroll]] while (mm != 0u) {
+                            uint b   = uint(findLSB(mm));
+                            mm      &= mm - 1u;
+                            uint col = k_base + (half_m << 5u) + b;
+                            fp8_merge_exact_e4m3_bf16_sticky_i64(
+                                cur,
+                                load_fp8_byte(w_row_byte, col),
+                                load_bf16_raw(ab, col)
+                            );
+                        }
+                    }
+                    lds_acc[idx] = sticky_i64_pack_uvec4(cur);
+                }
+            }
+        }
+        barrier();
+    }
+
+    // Unified epilogue: single call site for weight_scale, bias merge, and final RNE cast (keeps ISA < 24 KB)
+    for (uint idx = tid; idx < 16u * N_TILE; idx += SPEC_LOCAL_SIZE_X) {
+        uint r  = idx >> 4u;
+        uint lt = idx & 15u;
+        uint gt = tok_base + lt;
+        uint gr = (m_tile << 4u) + r;
+        uint out16 = 0u;
+        if (gt < pc.N && gr < pc.M) {
+            StickyAccI64 acc = sticky_i64_unpack_uvec4(lds_acc[idx]);
+            if (has_scale) {
+                acc = fp8_apply_bf16_weight_scale_sticky_i64(acc, sc_bf16);
+            }
+            if (has_bias) {
+                StickyAccI64 b_acc;
+                if (is_fp32_out) {
+                    b_acc = sticky_i64_from_fp32_bits(bias_buf.data[pc.bias_word_offset + gr]);
+                } else {
+                    uint bw = bias_buf.data[pc.bias_word_offset + (gr >> 1u)];
+                    b_acc = sticky_i64_from_bf16_bits((bw >> ((gr & 1u) << 4u)) & 0xFFFFu);
+                }
+                acc = sticky_merge_i64(acc, b_acc);
+            }
+            if (is_fp32_out) {
+                out_buf.data[(pc.token_offset + gt) * pc.out_row_stride_u32 + gr] = sticky_i64_to_fp32_rne(acc);
+            } else {
+                out16 = sticky_i64_to_bf16_rne(acc);
+            }
+        }
+        if (!is_fp32_out) {
+            lds_c[idx] = out16;
+        }
+    }
+    if (!is_fp32_out) {
+        barrier();
+        for (uint pidx = tid; pidx < 8u * N_TILE; pidx += SPEC_LOCAL_SIZE_X) {
+            uint rp  = pidx >> 4u;
+            uint lt  = pidx & 15u;
+            uint gt  = tok_base + lt;
+            uint gr0 = (m_tile << 4u) + (rp << 1u);
+            if (gt < pc.N && gr0 < pc.M) {
+                uint r0     = rp << 1u;
+                uint lo16   = lds_c[(r0 << 4u) + lt] & 0xFFFFu;
+                uint hi16   = (gr0 + 1u < pc.M) ? (lds_c[((r0 + 1u) << 4u) + lt] & 0xFFFFu) : 0u;
+                out_buf.data[(pc.token_offset + gt) * pc.out_row_stride_u32 + (m_tile << 3u) + rp] = lo16 | (hi16 << 16u);
+            }
+        }
+    }
+}

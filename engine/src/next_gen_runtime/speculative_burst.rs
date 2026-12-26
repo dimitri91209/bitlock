@@ -83,7 +83,7 @@ pub struct SpecControlBuffers {
     pub max_output_tokens: u32,
     /// `u32` word offset inside `device_buf` of the `256 B` GPU-driven Twin-Tree control block.
     pub tree_state_word_off: u32,
-    /// Diagnostic-only `HOST_VISIBLE` per-burst snapshot (`LSI4_NEXTGEN_SPEC_TRACE=2`), `None` otherwise:
+    /// Diagnostic-only `HOST_VISIBLE` per-burst snapshot (`BITLOCK_NEXTGEN_SPEC_TRACE=2`), `None` otherwise:
     /// `[0..16)` = `draft_tokens[0..16]`, `[16..32)` = Verify argmax tokens, `[32..36)` = packed
     /// `tree_parent_idx_u8[16]`, all copied on GPU just before `spec_tree_verify_and_kv_compact` clears them.
     pub burst_trace_snapshot: Option<VulkanDeviceBuffer>,
@@ -106,9 +106,9 @@ pub const fn main_chain_draft_depth(burst_draft_k: u32, has_twin_tree_trunk: boo
 /// Number of `u32` words in `SpecControlBuffers::burst_trace_snapshot`.
 pub const SPEC_BURST_TRACE_SNAPSHOT_WORDS: usize = 36;
 
-/// `true` when `LSI4_NEXTGEN_SPEC_TRACE` requests the per-burst snapshot (`=2`).
+/// `true` when `BITLOCK_NEXTGEN_SPEC_TRACE` requests the per-burst snapshot (`=2`).
 fn per_burst_trace_requested() -> bool {
-    std::env::var("LSI4_NEXTGEN_SPEC_TRACE").is_ok_and(|value| value == "2")
+    std::env::var("BITLOCK_NEXTGEN_SPEC_TRACE").is_ok_and(|value| value == "2")
 }
 
 impl SpecControlBuffers {
@@ -340,136 +340,35 @@ pub fn record_spec_verify_and_kv_rollback_with_cfg(
     Ok(())
 }
 
-// Disabled (unused Twin-Tree helpers, dead_code_audit A4-034 / A4-035):
-// Backing shader `spec_tree_verify_and_kv_compact.{comp,spv}` relocated to `gpu_vulkan/dead_shaders/`.
-/*
-/// Record `spec_tree_verify_and_kv_compact.comp` (`Layout D`) + `96 B` shadow copy at burst end
-/// (`Spec 04 §4.3`, `0` intra-burst host syncs).
-///
-/// Passes `spec_bufs.tree_state_word_off` in `push_constants.aux_word_offset` so the shader reads
-/// `tree_position_id_u32[16]` / `tree_ancestor_mask_u16[16]` / `tree_parent_idx_u8[16]` and writes
-/// `kv_compact_src_slot_u8[16]` + `kv_compact_count_u32` without clobbering `output_token_ring`.
-pub fn record_spec_tree_verify_and_kv_compact(
-    ctx: &NextGenVulkanContext,
-    recorder: &mut NextGenCommandRecorder<'_>,
-    verify_argmax_buf: BufferBinding,
-    spec_bufs: &SpecControlBuffers,
-    burst_draft_k: u32,
-    main_chain_draft_depth: u32,
-    eos_token_id: u32,
-    threshold_cfg: Option<SpecThresholdConfig>,
-) -> Result<(), String> {
-    let pipeline = ctx.load_pipeline(
-        "spec_tree_verify_and_kv_compact",
-        NextGenLayoutKind::LayoutD,
-        Some(64),
-    )?;
-    let mut push_constants = MatrixPushConstants::default();
-    push_constants.m = eos_token_id;
-    push_constants.n = spec_bufs.max_output_tokens;
-    push_constants.k = burst_draft_k.saturating_add(1).clamp(1, 16);
-    push_constants.num_blk64 = threshold_cfg.map_or(0, SpecThresholdConfig::pack_u32);
-    push_constants.aux_word_offset = spec_bufs.tree_state_word_off;
-    push_constants.out_row_stride_u32 = main_chain_draft_depth;
-
-    let bindings = [
-        ctx.dummy_binding(),
-        ctx.dummy_binding(),
-        ctx.dummy_binding(),
-        verify_argmax_buf,
-        BufferBinding::whole(&spec_bufs.device_buf),
-    ];
-    recorder.dispatch(&pipeline, &bindings, &push_constants, 1, 1, 1)?;
-    recorder.compute_to_transfer_barrier();
-    recorder.copy_buffer(
-        spec_bufs.device_buf.raw_buffer(),
-        spec_bufs.host_shadow.raw_buffer(),
-        0,
-        0,
-        core::mem::size_of::<SpecControlState>() as u64,
-    );
-    recorder.compute_barrier();
-    Ok(())
-}
-
-/// Record Mode 1 (`pc.token_offset == 1`) of `spec_tree_verify_and_kv_compact.comp` (`Layout D`):
-/// in-place topological KV-cache compaction across all `(layer, kv_head)` head-major slabs
-/// (`K/V[layer, num_kv_heads, max_seq_len, head_dim / 2 u32]`, `src_slot >= dst_slot`,
-/// `0` traffic when `src_slot == dst_slot`, `0` intra-burst host syncs).
-#[allow(clippy::too_many_arguments)]
-pub fn record_spec_tree_kv_compact(
-    ctx: &NextGenVulkanContext,
-    recorder: &mut NextGenCommandRecorder<'_>,
-    k_cache_buf: BufferBinding,
-    v_cache_buf: BufferBinding,
-    spec_bufs: &SpecControlBuffers,
-    num_layers: u32,
-    n_kv_heads: u32,
-    head_dim: u32,
-    max_seq_len: u32,
-) -> Result<(), String> {
-    let local_x = ctx.base_spec.local_size_x.max(64);
-    let pipeline = ctx.load_pipeline(
-        "spec_tree_verify_and_kv_compact",
-        NextGenLayoutKind::LayoutD,
-        Some(local_x),
-    )?;
-    let head_dim_u32 = head_dim.div_ceil(2).max(1);
-    let total_head_slabs = num_layers.saturating_mul(n_kv_heads.max(1)).max(1);
-    let mut push_constants = MatrixPushConstants::default();
-    push_constants.m = head_dim_u32;
-    push_constants.n = max_seq_len;
-    push_constants.k = total_head_slabs;
-    push_constants.out_row_stride_u32 = max_seq_len.saturating_mul(head_dim_u32);
-    push_constants.token_offset = 1;
-    push_constants.aux_word_offset = spec_bufs.tree_state_word_off;
-
-    let bindings = [
-        k_cache_buf,
-        v_cache_buf,
-        ctx.dummy_binding(),
-        ctx.dummy_binding(),
-        BufferBinding::whole(&spec_bufs.device_buf),
-    ];
-    recorder.dispatch(
-        &pipeline,
-        &bindings,
-        &push_constants,
-        total_head_slabs,
-        head_dim_u32.div_ceil(local_x).max(1),
-        1,
-    )?;
-    recorder.compute_barrier();
-    Ok(())
-}
-*/
-
 /// Static `4`-graph self-speculative burst bank (`K ∈ {0, 3, 7, 15}` -> `N ∈ {1, 4, 8, 16}` full-tile `CoopMat`).
 pub struct SpeculativeBurstBank {
     /// `true` when the trunk is `BitNest-1R` (`k7`/`k15` bursts reserve `3` Verify slots for Twin-Tree forks).
     pub has_twin_tree_trunk: bool,
     /// Dynamic ladder cap (`15` for dense / `< 32`-expert MoE; `7` for `>= 32`-expert `3D` MoE
     /// where `N = 16` activates ~1.35x more unique experts than `N = 8`). Explicit
-    /// `LSI4_NEXTGEN_PIN_VERIFY_N` still overrides this cap.
+    /// `BITLOCK_NEXTGEN_PIN_VERIFY_N` still overrides this cap.
     pub max_dynamic_draft_k: u32,
     pub cmd_direct_n1: RecordedCommandGraph,
     pub cmd_burst_k3: RecordedCommandGraph,
     pub cmd_burst_k7: RecordedCommandGraph,
     pub cmd_burst_k15: RecordedCommandGraph,
+    pub cmd_burst_k31: Option<RecordedCommandGraph>,
 }
 
 /// Default maximum dynamic speculative draft depth (`K = 15` -> `N = 16` Verify, Spec 04 §4.2 `d = 12 + 3`).
+#[cfg(test)]
 const DEFAULT_MAX_DYNAMIC_DRAFT_K: u32 = 15;
 
-/// Parse optional `LSI4_NEXTGEN_PIN_VERIFY_N` (`4 -> Some(3)`, `8 -> Some(7)`, `16 -> Some(15)`).
+/// Parse optional `BITLOCK_NEXTGEN_PIN_VERIFY_N` (`4 -> Some(3)`, `8 -> Some(7)`, `16 -> Some(15)`).
 /// Returns `None` when unset or unrecognized so the dynamic speculative state machine runs
 /// up to `DEFAULT_MAX_DYNAMIC_DRAFT_K` (`15`, `N = 16`).
 #[inline]
-fn resolve_pinned_draft_k(raw_pin_verify_n: Option<u32>) -> Option<u32> {
+pub(crate) fn resolve_pinned_draft_k(raw_pin_verify_n: Option<u32>) -> Option<u32> {
     match raw_pin_verify_n {
         Some(4) => Some(3),
         Some(8) => Some(7),
         Some(16) => Some(15),
+        Some(32) => Some(31),
         _ => None,
     }
 }
@@ -477,7 +376,7 @@ fn resolve_pinned_draft_k(raw_pin_verify_n: Option<u32>) -> Option<u32> {
 /// Resolve the effective speculative draft depth for a burst step:
 /// - Non-speculative direct `N = 1` decode (`active_draft_k == 0 && low_accept_cooldown == 0`)
 ///   always stays at `0`.
-/// - Explicit `LSI4_NEXTGEN_PIN_VERIFY_N` overrides the ladder (`4 -> 3`, `8 -> 7`, `16 -> 15`).
+/// - Explicit `BITLOCK_NEXTGEN_PIN_VERIFY_N` overrides the ladder (`4 -> 3`, `8 -> 7`, `16 -> 15`).
 /// - Default dynamic ladder reaches `DEFAULT_MAX_DYNAMIC_DRAFT_K` (`15`, `N = 16`).
 #[inline]
 fn select_effective_draft_k_with_cap(
@@ -491,7 +390,7 @@ fn select_effective_draft_k_with_cap(
     } else if let Some(pinned_k) = pinned_draft_k {
         pinned_k
     } else {
-        active_draft_k.min(max_dynamic_draft_k.min(DEFAULT_MAX_DYNAMIC_DRAFT_K))
+        active_draft_k.min(max_dynamic_draft_k)
     }
 }
 
@@ -518,6 +417,7 @@ impl SpeculativeBurstBank {
             0 => &self.cmd_direct_n1,
             3 => &self.cmd_burst_k3,
             7 => &self.cmd_burst_k7,
+            31 => self.cmd_burst_k31.as_ref().unwrap_or(&self.cmd_burst_k15),
             _ => &self.cmd_burst_k15,
         }
     }
@@ -531,14 +431,14 @@ impl SpeculativeBurstBank {
         spec_bufs: &SpecControlBuffers,
         max_new_tokens: u32,
     ) -> Result<Vec<u32>, String> {
-        let trace_spec = std::env::var("LSI4_NEXTGEN_SPEC_TRACE")
+        let trace_spec = std::env::var("BITLOCK_NEXTGEN_SPEC_TRACE")
             .is_ok_and(|value| value == "1" || value == "2");
         let pinned_draft_k = resolve_pinned_draft_k(
-            std::env::var("LSI4_NEXTGEN_PIN_VERIFY_N")
+            std::env::var("BITLOCK_NEXTGEN_PIN_VERIFY_N")
                 .ok()
                 .and_then(|raw_value| raw_value.parse::<u32>().ok()),
         );
-        let mut burst_counts_by_tier = [0u32; 4]; // [K=0, K=3, K=7, K=15]
+        let mut burst_counts_by_tier = [0u32; 5]; // [K=0, K=3, K=7, K=15, K=31]
         let mut total_accepted: u32 = 0;
         let mut total_drafted: u32 = 0;
         let mut total_observed: u32 = 0;
@@ -616,7 +516,8 @@ impl SpeculativeBurstBank {
                     0 => 0,
                     3 => 1,
                     7 => 2,
-                    _ => 3,
+                    15 => 3,
+                    _ => 4,
                 };
                 burst_counts_by_tier[burst_tier_idx] =
                     burst_counts_by_tier[burst_tier_idx].saturating_add(1);
@@ -650,13 +551,14 @@ impl SpeculativeBurstBank {
             let total_bursts: u32 = burst_counts_by_tier.iter().sum();
             let emitted_count = state.generated_count.min(max_new_tokens);
             eprintln!(
-                "[SPEC_TRACE] generated={} total_bursts={} bursts(k0={},k3={},k7={},k15={}) accepted={}/{} observed={} final_ema_q8={} final_k={}",
+                "[SPEC_TRACE] generated={} total_bursts={} bursts(k0={},k3={},k7={},k15={},k31={}) accepted={}/{} observed={} final_ema_q8={} final_k={}",
                 emitted_count,
                 total_bursts,
                 burst_counts_by_tier[0],
                 burst_counts_by_tier[1],
                 burst_counts_by_tier[2],
                 burst_counts_by_tier[3],
+                burst_counts_by_tier[4],
                 total_accepted,
                 total_drafted,
                 total_observed,
@@ -683,7 +585,8 @@ mod tests {
         assert_eq!(resolve_pinned_draft_k(Some(8)), Some(7));
         assert_eq!(resolve_pinned_draft_k(Some(16)), Some(15));
         assert_eq!(resolve_pinned_draft_k(Some(1)), None);
-        assert_eq!(resolve_pinned_draft_k(Some(32)), None);
+        assert_eq!(resolve_pinned_draft_k(Some(32)), Some(31));
+        assert_eq!(resolve_pinned_draft_k(Some(64)), None);
     }
 
     #[test]
@@ -697,7 +600,7 @@ mod tests {
         assert_eq!(select_effective_draft_k(3, 0, None), 3);
         assert_eq!(select_effective_draft_k(7, 0, None), 7);
         assert_eq!(select_effective_draft_k(15, 0, None), 15);
-        // Explicit LSI4_NEXTGEN_PIN_VERIFY_N overrides the dynamic ladder.
+        // Explicit BITLOCK_NEXTGEN_PIN_VERIFY_N overrides the dynamic ladder.
         assert_eq!(select_effective_draft_k(7, 0, Some(15)), 15);
         assert_eq!(select_effective_draft_k(15, 0, Some(7)), 7);
     }

@@ -7,11 +7,9 @@
 //! (`ULEB128`) variable-length integer codecs, lowercase hexadecimal formatting, process resident-set-size
 //! queries, file-descriptor soft-limit raising, and Linux page-cache release hints.
 //!
-//! Used by: `crate::common::{float_formats, safetensors_header}`, `crate::cli`, `engine/tests/common/`,
-//! and streaming/runtime modules.
+//! Used by: `crate::cli`, `crate::next_gen_codec::inspect_and_dequantize`, and `crate::common`.
 //! Calls: Standard library `std::fs`, `std::io`, and `libc` POSIX system calls on Unix/Linux.
 
-use crate::common::dtypes::DtypeCode;
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -21,7 +19,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 /// Mathematical exactness: `(8 - (n & 7)) & 7` evaluates to `0` when `n % 8 == 0` and `8 - (n % 8)` otherwise,
 /// without overflow for any `usize`.
 ///
-/// Used by: `.lsi4` chunk/plane serializers and `.safetensors` header builders.
+/// Used by: `.bitlock` chunk/plane serializers and `.safetensors` header builders.
 /// Calls: None (pure bitwise arithmetic).
 #[inline]
 pub const fn pad8(n: usize) -> usize {
@@ -175,7 +173,7 @@ pub fn pack_4bit_nibbles(nibs: &[u8]) -> Vec<u8> {
 /// Mathematical exactness: Each byte emits 7 payload bits with bit 7 (`0x80`) set iff higher nonzero
 /// bits remain, yielding an injective prefix-free encoding of all `u64` values in `1..=10` bytes.
 ///
-/// Used by: Compact `.lsi4` header serializers.
+/// Used by: Compact `.bitlock` header serializers.
 /// Calls: `Vec::push`.
 #[inline]
 pub fn write_uleb128(mut v: u64, out: &mut Vec<u8>) {
@@ -196,7 +194,7 @@ pub fn write_uleb128(mut v: u64, out: &mut Vec<u8>) {
 ///
 /// Returns `None` if the stream ends mid-integer or shifts past 64 bits.
 ///
-/// Used by: Compact `.lsi4` header deserializers.
+/// Used by: Compact `.bitlock` header deserializers.
 /// Calls: None.
 #[inline]
 pub fn read_uleb128(src: &[u8], pos: &mut usize) -> Option<u64> {
@@ -237,7 +235,7 @@ pub fn hex_encode(bytes: &[u8]) -> String {
 /// Queries `sysconf(_SC_PAGESIZE)` on Unix (handling `4 KiB`, `16 KiB` Apple Silicon / Android 15,
 /// and `64 KiB` ARM64 kernels) and `GetSystemInfo` on Windows, falling back to `4096`.
 ///
-/// Used by: `madvise_cold_slice` and `crate::packaging::lsi4_container::MmapLsi4File::dontneed_range`.
+/// Used by: `madvise_cold_slice` and `crate::packaging::bitlock_container::MmapBitLockFile::dontneed_range`.
 /// Calls: `libc::sysconf` (Unix) or Win32 `GetSystemInfo` (Windows).
 #[inline]
 pub fn host_page_size() -> usize {
@@ -416,7 +414,7 @@ pub fn ensure_rlimit_nofile_4096() -> u64 {
 /// Advise the kernel page cache via `POSIX_FADV_DONTNEED` that `[offset, offset + len)` in `file`
 /// is no longer needed, preventing multi-gigabyte streaming reads/writes from evicting active heap memory.
 ///
-/// Used by: Bounded-memory `.safetensors` / `.lsi4` streaming readers and runtime shard loaders.
+/// Used by: Bounded-memory `.safetensors` / `.bitlock` streaming readers and runtime shard loaders.
 /// Calls: `libc::posix_fadvise`.
 #[inline]
 pub fn fadvise_dontneed_range(file: &File, offset: u64, len: u64) {
@@ -494,55 +492,13 @@ pub fn extract_le_bits_u64(buf: &[u8], bit_pos: usize, width: usize) -> u64 {
     ((acc >> bit_off) & mask) as u64
 }
 
-/// Read scalar element `idx` of `dtype` (4-bit packed nibble or 1/2/4/8-byte little-endian word)
-/// from `raw`, zero-extended to `u64`.
-#[inline]
-pub fn read_raw_elem_u64(dtype: DtypeCode, raw: &[u8], idx: usize) -> u64 {
-    if dtype.is_packed_4bit() {
-        let b = raw[idx >> 1];
-        let nib = if (idx & 1) == 0 { b & 0xF } else { b >> 4 };
-        return nib as u64;
-    }
-    read_width_u64_le(raw, dtype.elem_byte_width(), idx)
-}
-
-/// Write scalar element `idx` of `dtype` (4-bit packed nibble or 1/2/4/8-byte little-endian word)
-/// into `out` from the low bits of `val`.
-#[inline]
-pub fn write_raw_elem_u64(dtype: DtypeCode, out: &mut [u8], idx: usize, val: u64) {
-    if dtype.is_packed_4bit() {
-        let byte_idx = idx >> 1;
-        let nib = (val as u8) & 0xF;
-        if (idx & 1) == 0 {
-            out[byte_idx] = (out[byte_idx] & 0xF0) | nib;
-        } else {
-            out[byte_idx] = (out[byte_idx] & 0x0F) | (nib << 4);
-        }
-        return;
-    }
-    write_width_u64_le(out, dtype.elem_byte_width(), idx, val);
-}
-
-/// Append the low `1`, `2`, `4`, or `8` bytes of `raw` in little-endian order onto `dst` according
-/// to `dtype.elem_byte_width()`.
-#[inline]
-pub fn push_raw_elem_le(dtype: DtypeCode, raw: u64, dst: &mut Vec<u8>) {
-    match dtype.elem_byte_width() {
-        1 => dst.push(raw as u8),
-        2 => dst.extend_from_slice(&(raw as u16).to_le_bytes()),
-        4 => dst.extend_from_slice(&(raw as u32).to_le_bytes()),
-        8 => dst.extend_from_slice(&raw.to_le_bytes()),
-        _ => unreachable!(),
-    }
-}
-
 static NEXT_EPH_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Scope-bound ephemeral directory that deletes its entire directory tree when dropped.
 ///
-/// Creates unique per-test scratch directories under `LSI4_TEST_TMPDIR` (when set), `/dev/shm`
+/// Creates unique per-test scratch directories under `BITLOCK_TEST_TMPDIR` (when set), `/dev/shm`
 /// (on Linux RAM disk), or `std::env::temp_dir()`, removing the directory tree automatically on
-/// `Drop` so zero `/dev/shm/lsi4*` leftovers remain after unit or integration test completion or panics.
+/// `Drop` so zero `/dev/shm/bitlock*` leftovers remain after unit or integration test completion or panics.
 ///
 /// Used by: `crate::runtime::model_handle::tests` and all file-backed integration tests in `engine/tests/`.
 /// Calls: `EphemeralTestDir::new`, `Drop::drop`.
@@ -554,16 +510,16 @@ pub struct EphemeralTestDir {
 impl EphemeralTestDir {
     /// Create a fresh empty temporary directory labeled with `tag`, process ID, and an atomic sequence counter.
     ///
-    /// Honors `LSI4_TEST_TMPDIR` first so resource-governed test runs keep scratch I/O strictly inside
-    /// an agent-scoped `/dev/shm/lsi4_ephemeral_<agent>/` folder, and otherwise allocates a flat
-    /// `/dev/shm/lsi4_ephemeral_test_<tag>_<pid>_<seq>` directory whose entire path is removed on drop.
+    /// Honors `BITLOCK_TEST_TMPDIR` first so resource-governed test runs keep scratch I/O strictly inside
+    /// an agent-scoped `/dev/shm/bitlock_ephemeral_<agent>/` folder, and otherwise allocates a flat
+    /// `/dev/shm/bitlock_ephemeral_test_<tag>_<pid>_<seq>` directory whose entire path is removed on drop.
     ///
     /// Used by: Unit tests in `crate::runtime::model_handle` and integration tests across `engine/tests/`.
     /// Calls: `std::env::var`, `fs::remove_dir_all`, `fs::create_dir_all`.
     pub fn new(tag: &str) -> Self {
         let pid = std::process::id();
         let seq = NEXT_EPH_SEQ.fetch_add(1, Ordering::Relaxed);
-        let base = if let Ok(custom) = std::env::var("LSI4_TEST_TMPDIR") {
+        let base = if let Ok(custom) = std::env::var("BITLOCK_TEST_TMPDIR") {
             let p = PathBuf::from(custom);
             let _ = fs::create_dir_all(&p);
             p
@@ -576,7 +532,7 @@ impl EphemeralTestDir {
             .chars()
             .map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' })
             .collect();
-        let path = base.join(format!("lsi4_ephemeral_test_{}_{}_{}", clean_tag, pid, seq));
+        let path = base.join(format!("bitlock_ephemeral_test_{}_{}_{}", clean_tag, pid, seq));
         let _ = fs::remove_dir_all(&path);
         fs::create_dir_all(&path).expect("failed creating ephemeral test directory");
         Self { path }

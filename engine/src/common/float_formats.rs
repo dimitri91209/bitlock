@@ -7,128 +7,15 @@
 //! unsigned `UE4M3`, shared-exponent `E8M0`), and 4-bit micro-scaled `E2M1` (`NVFP4`) formats,
 //! plus signed two's-complement nibble/byte sign extension and negative-zero canonicalization.
 //!
-//! Used by: `crate::verification`, `crate::cli`, `engine/tests/common/tensor_generators.rs`,
-//! and codec/runtime modules.
-//! Calls: `crate::common::dtypes::{DtypeCode, FloatFormat}`, `crate::common::binary_io::{read_width_u64_le, write_width_u64_le}`, and C math library `ldexpf`.
-
-use crate::common::binary_io::{read_width_u64_le, write_width_u64_le};
-use crate::common::dtypes::{
-    DtypeCode, FloatFormat, LSI4_DTYPE_F16, LSI4_DTYPE_F32, LSI4_DTYPE_F64, LSI4_DTYPE_F8_E4M3,
-    LSI4_DTYPE_F8_E5M2,
-};
+//! Used by: `crate::serve::openai_api`, `crate::next_gen_runtime::{multimodal_audio, multimodal_vlm}`,
+//! and `crate::common`.
+//! Calls: Standard library bit conversions and C math library `ldexpf`.
 
 extern "C" {
     /// Standard C math library `ldexpf(x, exp)` computing `x * 2^exp` with exact IEEE-754 power-of-two scaling.
     /// Used by: `ldexp_f32`.
     /// Calls: System `libm` `ldexpf`.
     fn ldexpf(x: f32, exp: libc::c_int) -> f32;
-}
-
-impl FloatFormat {
-    /// Decode raw unsigned 64-bit IEEE-754 or micro-float bit patterns into an exact `f64` value.
-    ///
-    /// Mathematical exactness: Every finite normal and subnormal value in `F8E5M2`, `F8E4M3`,
-    /// `BF16`, `F16`, `F32`, and `F64` has <= 53 significand bits and exponent span within `f64`,
-    /// so representation in `f64` incurs zero rounding error (`0` unit-in-the-last-place loss).
-    ///
-    /// Used by: Exact `f64` reference oracles and scalar companion scale readers.
-    /// Calls: `FloatFormat::raw_bits_to_f64` for `<= 32`-bit formats.
-    #[inline]
-    pub fn raw_bits_u64_to_f64(self, raw: u64) -> f64 {
-        match self {
-            FloatFormat::F64 => f64::from_bits(raw),
-            _ => self.raw_bits_to_f64(raw as u32),
-        }
-    }
-
-    /// Decode raw 32-bit-packed bit patterns (`8`, `16`, or `32` low bits; or high `32` bits for `F64`) into `f64`.
-    ///
-    /// Mathematical exactness: Subnormals, signed zeros (`+0.0` / `-0.0`), signed infinities, and
-    /// not-a-number payloads (`F8E4M3` `e == 15 && m == 7`; IEEE `e == max`) are decoded via exact
-    /// integer bit extraction and power-of-two scaling without hardware half-float library quirks.
-    ///
-    /// Used by: `FloatFormat::raw_bits_u64_to_f64`, `FloatFormat::raw_bits_to_f32`, `f16_bits_to_f32`.
-    /// Calls: Standard IEEE-754 `f32::from_bits` / `f64::from_bits` and `f64::powi`.
-    #[inline]
-    pub fn raw_bits_to_f64(self, raw: u32) -> f64 {
-        match self {
-            FloatFormat::F64 => f64::from_bits((raw as u64) << 32),
-            FloatFormat::F32 => f32::from_bits(raw) as f64,
-            FloatFormat::BF16 => f32::from_bits((raw & 0xFFFF) << 16) as f64,
-            FloatFormat::F16 => {
-                let s = ((raw >> 15) & 1) != 0;
-                let e = ((raw >> 10) & 0x1F) as i32;
-                let m = raw & 0x3FF;
-                let sign = if s { -1.0 } else { 1.0 };
-                if e == 0 {
-                    if m == 0 {
-                        if s { -0.0 } else { 0.0 }
-                    } else {
-                        sign * (m as f64) * 2.0_f64.powi(-24)
-                    }
-                } else if e == 31 {
-                    if m == 0 {
-                        sign * f64::INFINITY
-                    } else {
-                        f64::NAN
-                    }
-                } else {
-                    sign * ((1024 + m) as f64) * 2.0_f64.powi(e - 25)
-                }
-            }
-            FloatFormat::F8E5M2 => {
-                let s = ((raw >> 7) & 1) != 0;
-                let e = ((raw >> 2) & 0x1F) as i32;
-                let m = raw & 0x3;
-                let sign = if s { -1.0 } else { 1.0 };
-                if e == 0 {
-                    if m == 0 {
-                        if s { -0.0 } else { 0.0 }
-                    } else {
-                        sign * (m as f64) * 2.0_f64.powi(-16)
-                    }
-                } else if e == 31 {
-                    if m == 0 {
-                        sign * f64::INFINITY
-                    } else {
-                        f64::NAN
-                    }
-                } else {
-                    sign * ((4 + m) as f64) * 2.0_f64.powi(e - 17)
-                }
-            }
-            FloatFormat::F8E4M3 => {
-                let s = ((raw >> 7) & 1) != 0;
-                let e = ((raw >> 3) & 0xF) as i32;
-                let m = raw & 0x7;
-                let sign = if s { -1.0 } else { 1.0 };
-                if e == 15 && m == 7 {
-                    f64::NAN
-                } else if e == 0 {
-                    if m == 0 {
-                        if s { -0.0 } else { 0.0 }
-                    } else {
-                        sign * (m as f64) * 2.0_f64.powi(-9)
-                    }
-                } else {
-                    sign * ((8 + m) as f64) * 2.0_f64.powi(e - 10)
-                }
-            }
-        }
-    }
-
-    /// Decode raw 32-bit-packed bit patterns into `f32` (exact for `<= 32`-bit formats).
-    ///
-    /// Used by: CPU reference kernels and test fixture decoders.
-    /// Calls: `FloatFormat::raw_bits_to_f64`.
-    #[inline]
-    pub fn raw_bits_to_f32(self, raw: u32) -> f32 {
-        match self {
-            FloatFormat::F32 => f32::from_bits(raw),
-            FloatFormat::BF16 => f32::from_bits((raw & 0xFFFF) << 16),
-            _ => self.raw_bits_to_f64(raw) as f32,
-        }
-    }
 }
 
 /// Multiply a 32-bit floating-point number `x` by `2^exp` via the C math library `ldexpf`.
@@ -307,20 +194,39 @@ pub fn f32_to_bf16_bits_rne_nan_safe(x: f32) -> u16 {
 
 /// Decode 16-bit IEEE-754 half-precision (`F16`) raw bits into an exact `f32` value.
 ///
-/// Used by: Companion scale decoders, `F16` reference kernels, and integration tests.
-/// Calls: `FloatFormat::raw_bits_to_f64`.
+/// Used by: `crate::serve::openai_api` and `F16` scalar decoders.
+/// Calls: `f16_bits_to_f64`.
 #[inline]
 pub fn f16_bits_to_f32(raw16: u16) -> f32 {
-    FloatFormat::F16.raw_bits_to_f64(raw16 as u32) as f32
+    f16_bits_to_f64(raw16) as f32
 }
 
 /// Decode 16-bit IEEE-754 half-precision (`F16`) raw bits into an exact `f64` value.
 ///
-/// Used by: Exact `f64` oracle decoders in `engine/tests/`.
-/// Calls: `FloatFormat::raw_bits_to_f64`.
+/// Used by: `f16_bits_to_f32` and `F16` scalar decoders.
+/// Calls: `f64::powi`.
 #[inline]
 pub fn f16_bits_to_f64(raw16: u16) -> f64 {
-    FloatFormat::F16.raw_bits_to_f64(raw16 as u32)
+    let raw = raw16 as u32;
+    let is_neg = ((raw >> 15) & 1) != 0;
+    let exp_bits = ((raw >> 10) & 0x1F) as i32;
+    let mant_bits = raw & 0x3FF;
+    let sign = if is_neg { -1.0 } else { 1.0 };
+    if exp_bits == 0 {
+        if mant_bits == 0 {
+            if is_neg { -0.0 } else { 0.0 }
+        } else {
+            sign * (mant_bits as f64) * 2.0_f64.powi(-24)
+        }
+    } else if exp_bits == 31 {
+        if mant_bits == 0 {
+            sign * f64::INFINITY
+        } else {
+            f64::NAN
+        }
+    } else {
+        sign * ((1024 + mant_bits) as f64) * 2.0_f64.powi(exp_bits - 25)
+    }
 }
 
 /// Convert an `f32` scalar to 16-bit IEEE-754 half-precision (`F16`) bits using exact round-to-nearest-even.
@@ -408,15 +314,6 @@ pub fn f8e4m3_to_f32(b: u8) -> f32 {
         let v = ((8 | mant) as f32) * 2.0_f32.powi((exp as i32) - 10);
         if sign != 0 { -v } else { v }
     }
-}
-
-/// Decode an 8-bit `F8_E5M2` byte (bias 15, IEEE-like infinity/NaN) into an exact `f32` value.
-///
-/// Used by: `FP8` element lookup tables and parity checks.
-/// Calls: `FloatFormat::raw_bits_to_f32`.
-#[inline]
-pub fn f8e5m2_to_f32(b: u8) -> f32 {
-    FloatFormat::F8E5M2.raw_bits_to_f32(b as u32)
 }
 
 /// Lift a finite 8-bit `F8_E4M3` byte into an exact signed 32-bit integer scaled by `2^9` (`val_i32 * 2^-9`).
@@ -739,111 +636,6 @@ pub const fn unpack_nvfp4_u32_to_dual_i4(packed8: u32) -> (u32, u32) {
         j += 1;
     }
     (qa_out, qb_out)
-}
-
-/// Return the raw unsigned bit pattern of IEEE-754 / micro-float negative zero (`-0.0`) for `dtype`,
-/// or `None` for integer, boolean, and NormalFloat types that have no distinct `-0.0` encoding.
-///
-/// Used by: `canonical_neg_zero_flush` and codec strict `-0.0` sign-bit preservation.
-/// Calls: None.
-#[inline]
-pub const fn neg_zero_dtype_pattern(dtype: DtypeCode) -> Option<u64> {
-    match dtype {
-        DtypeCode::F8E4M3 | DtypeCode::F8E5M2 => Some(0x80),
-        DtypeCode::BF16 | DtypeCode::F16 => Some(0x8000),
-        DtypeCode::F32 => Some(0x8000_0000),
-        DtypeCode::F64 => Some(0x8000_0000_0000_0000),
-        DtypeCode::Nvfp4 => Some(0x8),
-        _ => None,
-    }
-}
-
-/// Return the raw unsigned bit pattern of negative zero (`-0.0`) for a floating-point `FloatFormat`.
-#[inline]
-pub const fn neg_zero_float_mask(fmt: FloatFormat) -> u64 {
-    match fmt {
-        FloatFormat::F8E4M3 | FloatFormat::F8E5M2 => 0x80,
-        FloatFormat::BF16 | FloatFormat::F16 => 0x8000,
-        FloatFormat::F32 => 0x8000_0000,
-        FloatFormat::F64 => 0x8000_0000_0000_0000,
-    }
-}
-
-/// Canonicalize `-0.0 -> +0.0` in-place across a raw tensor byte buffer for outcome-lossless quantization.
-///
-/// Mathematical exactness: Under IEEE-754 addition with finite round-to-nearest-even accumulation,
-/// `(-0.0) * x` and `(+0.0) * x` contribute `0` to non-zero dot products, so flushing `-0.0` to `+0.0`
-/// enables zero-skipping without altering dot-product values.
-///
-/// Used by: Outcome-lossless quantizers and codec round-trip verifiers.
-/// Calls: `neg_zero_dtype_pattern`, `DtypeCode::elem_byte_width`, `read_width_u64_le`, `write_width_u64_le`.
-pub fn canonical_neg_zero_flush(dtype: DtypeCode, raw: &mut [u8]) {
-    if dtype == DtypeCode::Nvfp4 {
-        for b in raw.iter_mut() {
-            let mut n0 = *b & 0xF;
-            let mut n1 = *b >> 4;
-            if n0 == 0x8 {
-                n0 = 0;
-            }
-            if n1 == 0x8 {
-                n1 = 0;
-            }
-            *b = n0 | (n1 << 4);
-        }
-        return;
-    }
-    let Some(nz) = neg_zero_dtype_pattern(dtype) else {
-        return;
-    };
-    let w = dtype.elem_byte_width();
-    let n = raw.len() / w;
-    for i in 0..n {
-        if read_width_u64_le(raw, w, i) == nz {
-            write_width_u64_le(raw, w, i, 0);
-        }
-    }
-}
-
-/// Convert a double-precision scalar `v` into output format `out_d` via IEEE-754 round-to-nearest-even
-/// and write its little-endian bytes at element index `idx` of `out_bytes`.
-///
-/// Mathematical exactness: Writes `FP64` and `FP32` IEEE-754 bit patterns directly and rounds `FP16`,
-/// `FP8` (`E4M3` / `E5M2`), and `BF16` via NaN-preserving round-to-nearest-even helpers (`0` behavior divergence
-/// across CPU reference epilogues, embedding gathers, and runtime host executors).
-///
-/// Used by: `crate::backends::cpu::avx512_kernels::{cpu_epilogue_apply_f64, cpu_embed_gather_exact}` and
-/// `crate::runtime::{linear_executor, embedding_executor, moe_executor}` (via `pointer_and_aux`).
-/// Calls: `f32_to_f16_bits_rne_safe`, `f32_to_e4m3fn_signed_byte_rne`, `f32_to_e5m2_signed_byte_rne`,
-/// and `f32_to_bf16_bits_rne_nan_safe`.
-#[inline]
-pub fn write_elem_from_f64(out_d: u8, out_bytes: &mut [u8], idx: usize, v: f64) {
-    match out_d {
-        LSI4_DTYPE_F64 => {
-            let o = idx * 8;
-            out_bytes[o..o + 8].copy_from_slice(&v.to_le_bytes());
-        }
-        LSI4_DTYPE_F32 => {
-            let o = idx * 4;
-            out_bytes[o..o + 4].copy_from_slice(&(v as f32).to_le_bytes());
-        }
-        LSI4_DTYPE_F16 => {
-            let o = idx * 2;
-            out_bytes[o..o + 2]
-                .copy_from_slice(&f32_to_f16_bits_rne_safe(v as f32).to_le_bytes());
-        }
-        LSI4_DTYPE_F8_E4M3 | LSI4_DTYPE_F8_E5M2 => {
-            out_bytes[idx] = if out_d == LSI4_DTYPE_F8_E4M3 {
-                f32_to_e4m3fn_signed_byte_rne(v as f32)
-            } else {
-                f32_to_e5m2_signed_byte_rne(v as f32)
-            };
-        }
-        _ => {
-            let o = idx * 2;
-            out_bytes[o..o + 2]
-                .copy_from_slice(&f32_to_bf16_bits_rne_nan_safe(v as f32).to_le_bytes());
-        }
-    }
 }
 
 #[cfg(test)]

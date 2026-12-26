@@ -1,0 +1,346 @@
+// SPDX-License-Identifier: Apache-2.0
+// Production High-Throughput 100% Bit-Exact N <= 4 GEMV for FP32 Seven-Octave Split-Draft (FormatId = 12).
+//   - 16 rows x up to 16 K-stripes (`local_x = 256`), aliased 6,400 B LDS:
+//     * Coalesced 1x-VRAM activation load per stripe into `smem_pool[0..1023]` (eliminates 32x redundant
+//       global activation reads!), only 2 barriers per 16 blocks (0.125 barriers/blk64), universal S in {8,16,32,64}.
+//     * Vectorized 4-element `body1`/`body2` decode on full tiles + exact ragged tile support (`M%16!=0 || K%64!=0`).
+//     * Branchless BFP-96 (`uvec3`, 30-octave dynamic range) -> 1 `sticky_u128_merge` per `blk64`.
+//     * Exact `deep_bands` word-offset stepping (`cur += 2u`) matching `deep_bands.rs` / `decoder.rs`.
+//   - 100% bit-identical to `gemv_fp32_passthrough.comp` (`0` ULP drift, `0 OpTypeFloat`, `0 Int64`, S in {8, 16, 32, 64}).
+#version 460
+#extension GL_KHR_shader_subgroup_basic   : require
+#extension GL_EXT_control_flow_attributes : require
+
+#include "subtractive_seven_octave_abi.glsl"
+#include "sticky_u128_uvec4.glsl"
+#include "fp32_seven_octave_common.glsl"
+
+NEXTGEN_DECLARE_LOCAL_SIZE_1D();
+
+layout(std430, binding = 0) readonly  buffer PrimaryWeightBuffer   { uint data[]; } primary_weight_buf;
+layout(std430, binding = 1) readonly  buffer SecondaryWeightBuffer { uint data[]; } secondary_weight_buf;
+layout(std430, binding = 2) readonly  buffer RawActivationBuffer   { uint data[]; } raw_act_buf;
+layout(std430, binding = 3) readonly  buffer BiasScaleBuffer       { uint data[]; } bias_buf;
+layout(std430, binding = 4) writeonly buffer OutputBuffer          { uint data[]; } out_buf;
+layout(std430, binding = 5) readonly  buffer AuxiliaryIndexBuffer  { uint data[]; } aux_index_buf;
+
+// 6,400 B LDS total (<= 16,384 B):
+//   - smem_pool[1536]: aliased as [16 stripes x 64 raw FP32 acts] during K-loop,
+//                      and [16 stripes x 16 rows x 6 u32 StickySuperAccI128] during final reduction.
+//   - smem_a_max[32] & smem_a_nf[32]: ping-pong per-stripe max exponent & non-finite flag.
+shared uint smem_pool[16u * 16u * 6u];
+shared int  smem_a_max[2u * 16u];
+shared uint smem_a_nf[2u * 16u];
+
+StickySuperAccI128 fp32_mul_exact_u128(uint w_bits, uint a_bits) {
+    uint w_exp = (w_bits >> 23u) & 0xFFu;
+    uint w_man = w_bits & 0x7FFFFFu;
+    uint a_exp = (a_bits >> 23u) & 0xFFu;
+    uint a_man = a_bits & 0x7FFFFFu;
+    uint sgn   = ((w_bits ^ a_bits) >> 31u) & 1u;
+    bool w_nf  = (w_exp == 0xFFu);
+    bool a_nf  = (a_exp == 0xFFu);
+    bool w_z   = (w_exp == 0u && w_man == 0u);
+    bool a_z   = (a_exp == 0u && a_man == 0u);
+    if (w_nf || a_nf) {
+        StickySuperAccI128 res = sticky_u128_zero();
+        if ((w_nf && w_man != 0u) || (a_nf && a_man != 0u) || (w_nf && a_z) || (a_nf && w_z)) {
+            res.flags = STICKY128_FLAG_NAN;
+        } else {
+            res.flags = (sgn != 0u) ? STICKY128_FLAG_NEG_INF : STICKY128_FLAG_POS_INF;
+        }
+        return res;
+    }
+    if (w_z || a_z) return sticky_u128_zero();
+    uint w_sig = (w_exp != 0u) ? (0x00800000u | w_man) : w_man;
+    int  w_e2  = (w_exp != 0u) ? (int(w_exp) - 150) : -149;
+    uint a_sig = (a_exp != 0u) ? (0x00800000u | a_man) : a_man;
+    int  a_e2  = (a_exp != 0u) ? (int(a_exp) - 150) : -149;
+    uint ph, pl;
+    umulExtended(w_sig, a_sig, ph, pl);
+    StickySuperAccI128 res;
+    res.mag   = uvec4(pl, ph, 0u, 0u);
+    res.exp2  = w_e2 + a_e2;
+    res.flags = sgn | STICKY128_FLAG_NONZERO;
+    return res;
+}
+
+uint denormalize_finite_fp32_bits(uint sign_bit, int eff_exp, uint mant23) {
+    if (eff_exp >= 1) {
+        return ((sign_bit & 1u) << 31u) | (uint(eff_exp) << 23u) | (mant23 & 0x7FFFFFu);
+    }
+    uint rsh = uint(1 - eff_exp);
+    uint raw_m = (0x00800000u | (mant23 & 0x7FFFFFu)) >> rsh;
+    return ((sign_bit & 1u) << 31u) | (raw_m & 0x7FFFFFu);
+}
+
+void main() {
+    uint row_tile_idx = gl_WorkGroupID.x;
+    uint tok_idx      = gl_WorkGroupID.z;
+    if (row_tile_idx >= pc.num_m_tiles || tok_idx >= pc.N) return;
+
+    uint tid         = gl_LocalInvocationID.x;
+    uint r_loc       = tid & 15u;
+    uint k_stripe    = tid >> 4u;
+    uint num_stripes = min(max(SPEC_LOCAL_SIZE_X >> 4u, 1u), 16u);
+    uint row_limit   = min(16u, pc.M - (row_tile_idx << 4u));
+    uint global_row  = (row_tile_idx << 4u) + r_loc;
+    bool lane_active = (k_stripe < num_stripes);
+    bool row_valid   = lane_active && (r_loc < row_limit);
+
+    if (tid < 32u) {
+        smem_a_max[tid] = -1000;
+        smem_a_nf[tid]  = 0u;
+    }
+    barrier();
+
+    uint group_k_blocks     = max(pc.group_k_blocks, 1u);
+    uint group_mask         = group_k_blocks - 1u;
+    uint group_shift        = uint(findLSB(group_k_blocks));
+    uint num_groups_per_row = (pc.num_blk64 + group_k_blocks - 1u) >> group_shift;
+    bool has_non_primary    = (pc.flags & PC_FLAG_SUBTRACTIVE_HAS_NON_PRIMARY_MODES) != 0u;
+    uint tile_off1_row      = pc.buf1_tile_off_u32 + row_tile_idx * pc.num_blk64;
+    uint tile_off2_row      = pc.buf2_tile_off_u32 + row_tile_idx * pc.num_blk64;
+    uint act_row_stride     = (pc.act_xT_u32 != 0u) ? pc.act_xT_u32 : pc.K;
+    uint act_token_base     = (pc.token_offset + tok_idx) * act_row_stride;
+    uint deep_dir_off       = secondary_weight_buf.data[4u];
+    uint deep_entries_off   = secondary_weight_buf.data[5u];
+    uint anchor_words_grp   = (row_limit + 1u) >> 1u;
+
+    StickySuperAccI128 acc = sticky_u128_zero();
+    uint ping = 0u;
+
+    [[dont_unroll]] for (uint blk_base = 0u; blk_base < pc.num_blk64; blk_base += num_stripes) {
+        uint blk_idx    = blk_base + k_stripe;
+        bool blk_valid  = lane_active && (blk_idx < pc.num_blk64);
+        uint ping_off   = ping * 16u;
+        uint next_off   = (1u - ping) * 16u;
+        uint stripe_act = k_stripe * 64u;
+
+        // 1. Coalesced 1x-VRAM activation load (16 threads x 4 FP32 = 64 cols per stripe) + parallel max_exp
+        if (blk_valid) {
+            uint col_base = blk_idx << 6u;
+            uint c0 = r_loc << 2u;
+            int lmax = -1000;
+            uint lnf = 0u;
+            [[unroll]] for (uint e = 0u; e < 4u; ++e) {
+                uint col = col_base + c0 + e;
+                uint ab  = (col < pc.K) ? raw_act_buf.data[act_token_base + col] : 0u;
+                smem_pool[stripe_act + c0 + e] = ab;
+                uint ae = (ab >> 23u) & 0xFFu;
+                uint am = ab & 0x7FFFFFu;
+                if (ae == 0xFFu) lnf = 1u;
+                else if (ae != 0u) lmax = max(lmax, int(ae));
+                else if (am != 0u) lmax = max(lmax, findMSB(am) - 22);
+            }
+            if (lmax > -1000) atomicMax(smem_a_max[ping_off + k_stripe], lmax);
+            if (lnf != 0u)    atomicOr(smem_a_nf[ping_off + k_stripe], 1u);
+        }
+        if (lane_active && r_loc == 0u) {
+            smem_a_max[next_off + k_stripe] = -1000;
+            smem_a_nf[next_off + k_stripe]  = 0u;
+        }
+        barrier();
+
+        if (blk_valid && row_valid) {
+            uint col_base      = blk_idx << 6u;
+            uint col_limit     = min(64u, pc.K - col_base);
+            uint valid_cnt     = row_limit * col_limit;
+            uint group_hdr_blk = blk_idx & ~group_mask;
+            uint sb_mode       = FP32_SUPERBLOCK_MODE_PRIMARY_DENSE;
+            if (has_non_primary) {
+                uint glin = row_tile_idx * num_groups_per_row + (group_hdr_blk >> group_shift);
+                uint mw   = primary_weight_buf.data[pc.aux_word_offset + (glin >> 4u)];
+                sb_mode   = (mw >> ((glin & 15u) << 1u)) & 3u;
+            }
+
+            uint off1 = primary_weight_buf.data[tile_off1_row + blk_idx];
+            uint nxt1 = primary_weight_buf.data[tile_off1_row + blk_idx + 1u];
+            uint off2 = secondary_weight_buf.data[tile_off2_row + blk_idx];
+            uint ghdr = primary_weight_buf.data[tile_off1_row + group_hdr_blk];
+
+            uint hw  = (sb_mode == FP32_SUPERBLOCK_MODE_DUAL_DENSE) ? (anchor_words_grp * 2u) : anchor_words_grp;
+            uint bw  = (sb_mode == FP32_SUPERBLOCK_MODE_DUAL_DENSE) ? ((valid_cnt + 31u) >> 5u) : 0u;
+            uint dw  = (valid_cnt + 3u) >> 2u;
+            uint thw = ((blk_idx & group_mask) == 0u) ? hw : 0u;
+            bool has_dense_body = (sb_mode != FP32_SUPERBLOCK_MODE_SPARSE_ONLY)
+                               && (off1 + thw + bw + dw <= nxt1);
+
+            if (has_dense_body) {
+                uint aw0 = primary_weight_buf.data[pc.buf1_tiles_data_u32 + ghdr + (r_loc >> 1u)];
+                uint au0 = (aw0 >> ((r_loc & 1u) << 4u)) & 0xFFFFu;
+                int e0   = (au0 != FP32_EMPTY_ROW_ANCHOR) ? (int(au0) - FP32_ANCHOR_EXP_BIAS) : -1000;
+                int e1   = -1000;
+                if (sb_mode == FP32_SUPERBLOCK_MODE_DUAL_DENSE) {
+                    uint aw1 = primary_weight_buf.data[pc.buf1_tiles_data_u32 + ghdr + anchor_words_grp + (r_loc >> 1u)];
+                    uint au1 = (aw1 >> ((r_loc & 1u) << 4u)) & 0xFFFFu;
+                    if (au1 != FP32_EMPTY_ROW_ANCHOR) e1 = int(au1) - FP32_ANCHOR_EXP_BIAS;
+                }
+                int w_max   = max(e0, e1);
+                int a_max   = smem_a_max[ping_off + k_stripe];
+                bool has_nf = (smem_a_nf[ping_off + k_stripe] != 0u);
+                if (w_max > -1000 && (a_max > -1000 || has_nf)) {
+                    int max_prod_e2 = (w_max - 150) + (a_max - 150);
+                    uvec3 sum96 = uvec3(0u);
+                    uint band_sel_base = pc.buf1_tiles_data_u32 + off1 + thw;
+                    uint body1_base    = band_sel_base + bw;
+                    uint body2_base    = pc.buf2_tiles_data_u32 + off2;
+
+                    if (row_limit == 16u && col_limit == 64u) {
+                        [[dont_unroll]] for (uint kh = 0u; kh < 2u; ++kh) {
+                            uint bmask = (sb_mode == FP32_SUPERBLOCK_MODE_DUAL_DENSE)
+                                       ? primary_weight_buf.data[band_sel_base + kh * 16u + r_loc]
+                                       : 0u;
+                            [[dont_unroll]] for (uint q_col = 0u; q_col < 8u; ++q_col) {
+                                uint cc4 = kh * 32u + (q_col << 2u);
+                                uint elem_base = (kh * 16u + r_loc) * 32u + (q_col << 2u);
+                                uint w_draft   = primary_weight_buf.data[body1_base + (kh * 16u + r_loc) * 8u + q_col];
+                                uint bsel4     = (bmask >> (q_col << 2u)) & 0xFu;
+                                uint bp0  = elem_base * 19u;
+                                uint wi0  = bp0 >> 5u;
+                                uint bo0  = bp0 & 31u;
+                                uint w2_0 = secondary_weight_buf.data[body2_base + wi0];
+                                uint w2_1 = secondary_weight_buf.data[body2_base + wi0 + 1u];
+                                uint w2_2 = secondary_weight_buf.data[body2_base + wi0 + 2u];
+                                uint w2_3 = (bo0 >= 21u) ? secondary_weight_buf.data[body2_base + wi0 + 3u] : 0u;
+
+                                [[dont_unroll]] for (uint e = 0u; e < 4u; ++e) {
+                                    uint db = (w_draft >> (e << 3u)) & 0xFFu;
+                                    uint d3 = (db >> 4u) & 7u;
+                                    uint ab = smem_pool[stripe_act + cc4 + e];
+                                    uint ae = (ab >> 23u) & 0xFFu;
+                                    if (d3 >= 7u) {
+                                        if (has_nf && ae == 0xFFu && (db & 15u) == 0u) {
+                                            acc = sticky_u128_merge(acc, fp32_mul_exact_u128(0u, ab));
+                                        }
+                                        continue;
+                                    }
+                                    uint rel   = bo0 + e * 19u;
+                                    uint w_off = rel >> 5u;
+                                    uint b_off = rel & 31u;
+                                    uint lo_w  = (w_off == 0u) ? w2_0 : ((w_off == 1u) ? w2_1 : w2_2);
+                                    uint hi_w  = (b_off > 13u) ? ((w_off == 0u) ? w2_1 : ((w_off == 1u) ? w2_2 : w2_3)) : 0u;
+                                    uint m23   = ((db & 15u) << 19u) | fp32_extract_mant_lo19(lo_w, hi_w, b_off);
+                                    int  aexp  = (((bsel4 >> e) & 1u) == 0u) ? e0 : e1;
+                                    uint wb    = denormalize_finite_fp32_bits((db >> 7u) & 1u, aexp - int(d3), m23);
+                                    if (has_nf && ae == 0xFFu) {
+                                        acc = sticky_u128_merge(acc, fp32_mul_exact_u128(wb, ab));
+                                        continue;
+                                    }
+                                    if ((ab & 0x7FFFFFFFu) == 0u) continue;
+                                    uint we = (wb >> 23u) & 0xFFu;
+                                    uint wm = wb & 0x7FFFFFu;
+                                    uint am = ab & 0x7FFFFFu;
+                                    uint ws = (we != 0u) ? (0x00800000u | wm) : wm;
+                                    uint as = (ae != 0u) ? (0x00800000u | am) : am;
+                                    int we2 = (we != 0u) ? (int(we) - 150) : -149;
+                                    int ae2 = (ae != 0u) ? (int(ae) - 150) : -149;
+                                    int d_prod = max_prod_e2 - (we2 + ae2);
+                                    if (d_prod >= 0 && d_prod <= 29) {
+                                        uint ph, pl;
+                                        umulExtended(ws, as, ph, pl);
+                                        uint sh  = uint(30 - d_prod);
+                                        uint rsh = 32u - sh;
+                                        uint neg = uint(int(wb ^ ab) >> 31);
+                                        uint t0  = (pl << sh) ^ neg;
+                                        uint t1  = ((ph << sh) | (pl >> rsh)) ^ neg;
+                                        uint t2  = (ph >> rsh) ^ neg;
+                                        uint c0 = 0u, c1 = 0u, c2 = 0u, c3 = 0u;
+                                        uint s0 = uaddCarry(t0, neg & 1u, c0);
+                                        sum96.x = uaddCarry(sum96.x, s0, c1);
+                                        uint m1 = uaddCarry(sum96.y, t1, c2);
+                                        sum96.y = uaddCarry(m1, c0 + c1, c3);
+                                        sum96.z = sum96.z + t2 + c2 + c3;
+                                    } else {
+                                        acc = sticky_u128_merge(acc, fp32_mul_exact_u128(wb, ab));
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        uint half0_cols = min(col_limit, 32u);
+                        uint half1_cols = (col_limit > 32u) ? (col_limit - 32u) : 0u;
+                        [[dont_unroll]] for (uint c = 0u; c < col_limit; ++c) {
+                            uint eidx = (c < 32u) ? (r_loc * half0_cols + c)
+                                                  : (row_limit * half0_cols + r_loc * half1_cols + (c - 32u));
+                            uint db = (primary_weight_buf.data[body1_base + (eidx >> 2u)] >> ((eidx & 3u) << 3u)) & 0xFFu;
+                            uint d3 = (db >> 4u) & 7u;
+                            uint ab = smem_pool[stripe_act + c];
+                            uint ae = (ab >> 23u) & 0xFFu;
+                            if (d3 >= 7u) {
+                                if (has_nf && ae == 0xFFu && (db & 15u) == 0u) {
+                                    acc = sticky_u128_merge(acc, fp32_mul_exact_u128(0u, ab));
+                                }
+                                continue;
+                            }
+                            uint bp   = eidx * 19u;
+                            uint wi   = bp >> 5u;
+                            uint bo   = bp & 31u;
+                            uint lo_w = secondary_weight_buf.data[body2_base + wi];
+                            uint hi_w = (bo > 13u) ? secondary_weight_buf.data[body2_base + wi + 1u] : 0u;
+                            uint m23  = ((db & 15u) << 19u) | fp32_extract_mant_lo19(lo_w, hi_w, bo);
+                            uint bid  = (sb_mode == FP32_SUPERBLOCK_MODE_DUAL_DENSE)
+                                      ? ((primary_weight_buf.data[band_sel_base + (eidx >> 5u)] >> (eidx & 31u)) & 1u) : 0u;
+                            int aexp  = (bid == 0u) ? e0 : e1;
+                            uint wb   = denormalize_finite_fp32_bits((db >> 7u) & 1u, aexp - int(d3), m23);
+                            acc = sticky_u128_merge(acc, fp32_mul_exact_u128(wb, ab));
+                        }
+                    }
+                    if ((sum96.x | sum96.y | sum96.z) != 0u) {
+                        uint sgn_ext = uint(int(sum96.z) >> 31);
+                        acc = sticky_u128_merge(acc, sticky_u128_from_s128(
+                            uvec4(sum96.x, sum96.y, sum96.z, sgn_ext), max_prod_e2 - 30
+                        ));
+                    }
+                }
+            }
+
+            // 2. Exact deep_bands accumulation once per superblock (word-offset stepping cur += 2u)
+            if (deep_dir_off != 0xFFFFFFFFu && (((blk_idx + 1u) & group_mask) == 0u || (blk_idx + 1u) == pc.num_blk64)) {
+                uint sb_idx = row_tile_idx * num_groups_per_row + (group_hdr_blk >> group_shift);
+                uint s_off  = secondary_weight_buf.data[deep_dir_off + sb_idx];
+                uint e_off  = secondary_weight_buf.data[deep_dir_off + sb_idx + 1u];
+                if (s_off < e_off) {
+                    [[dont_unroll]] for (uint cur = s_off; cur + 1u < e_off; cur += 2u) {
+                        uint meta  = secondary_weight_buf.data[deep_entries_off + cur];
+                        uint wbits = secondary_weight_buf.data[deep_entries_off + cur + 1u];
+                        if ((meta & 15u) == r_loc) {
+                            uint col = group_hdr_blk * 64u + ((meta >> 4u) & 0x7FFu);
+                            if (col < pc.K) {
+                                acc = sticky_u128_merge(acc, fp32_mul_exact_u128(wbits, raw_act_buf.data[act_token_base + col]));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        barrier();
+        ping ^= 1u;
+    }
+
+    if (lane_active) {
+        uint slot = (k_stripe * 16u + r_loc) * 6u;
+        smem_pool[slot + 0u] = acc.mag.x;
+        smem_pool[slot + 1u] = acc.mag.y;
+        smem_pool[slot + 2u] = acc.mag.z;
+        smem_pool[slot + 3u] = acc.mag.w;
+        smem_pool[slot + 4u] = uint(acc.exp2);
+        smem_pool[slot + 5u] = acc.flags;
+    }
+    barrier();
+
+    if (k_stripe == 0u && global_row < pc.M) {
+        [[dont_unroll]] for (uint s = 1u; s < num_stripes; ++s) {
+            uint slot = (s * 16u + r_loc) * 6u;
+            StickySuperAccI128 other;
+            other.mag   = uvec4(smem_pool[slot + 0u], smem_pool[slot + 1u], smem_pool[slot + 2u], smem_pool[slot + 3u]);
+            other.exp2  = int(smem_pool[slot + 4u]);
+            other.flags = smem_pool[slot + 5u];
+            acc = sticky_u128_merge(acc, other);
+        }
+        if ((pc.flags & PC_FLAG_HAS_BIAS) != 0u) {
+            acc = sticky_u128_merge(acc, sticky_u128_from_fp32_bits(bias_buf.data[pc.bias_word_offset + global_row]));
+        }
+        out_buf.data[(pc.token_offset + tok_idx) * pc.out_row_stride_u32 + global_row] = sticky_u128_to_fp32_rne(acc);
+    }
+}

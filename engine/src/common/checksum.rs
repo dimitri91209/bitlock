@@ -3,10 +3,10 @@
 //! Single canonical Castagnoli 32-bit cyclic redundancy check (`CRC32C`, polynomial `0x1EDC6F41`).
 //!
 //! Provides incremental and one-shot software `CRC32C` computation using the reflected Castagnoli
-//! polynomial `0x82F6_3B78` for `.lsi4` container integrity footers, multi-shard checkpoint index
+//! polynomial `0x82F6_3B78` for `.bitlock` container integrity footers, multi-shard checkpoint index
 //! verification, and runtime cache isolation keys.
 //!
-//! Used by: `.lsi4` container readers/writers, multi-shard packagers, codec cache keys, and tests.
+//! Used by: `.bitlock` container readers/writers, multi-shard packagers, codec cache keys, and tests.
 //! Calls: None (pure integer bitwise arithmetic over `GF(2)`).
 
 /// Reflected Castagnoli `CRC32C` generator polynomial (`0x82F6_3B78`, bit-reversal of `0x1EDC_6F41`).
@@ -21,7 +21,7 @@ pub const CRC32C_REFLECTED_POLY: u32 = 0x82F6_3B78;
 /// (`!crc`) satisfies associativity `crc32c_update(crc32c_update(0, a), b) == crc32c_update(0, [a, b])`
 /// for arbitrary chunk boundaries.
 ///
-/// Used by: `crc32c` and streaming `.lsi4` / multi-shard index checksum accumulators.
+/// Used by: `crc32c` and streaming `.bitlock` / multi-shard index checksum accumulators.
 /// Calls: None (pure bitwise arithmetic).
 #[inline]
 pub fn crc32c_update(mut crc: u32, data: &[u8]) -> u32 {

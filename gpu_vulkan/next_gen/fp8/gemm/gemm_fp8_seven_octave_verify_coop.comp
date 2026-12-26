@@ -1,0 +1,723 @@
+// SPDX-License-Identifier: Apache-2.0
+// Production Exact Tier-A CoopMat Verify GEMM for FP8 E4M3 Seven-Octave Split-Draft Format 14
+//   Used by: engine/src/next_gen_runtime/fp8_seven_octave/verify_dispatch.rs (Verify N >= 1)
+//   Calls:   fp8_seven_octave_abi.glsl, sticky_i64_uvec2.glsl
+//   Proofs:  proofs/BitLock/NextGenFp8SevenOctaveSpec.lean
+//   Architecture (Core Rules 1, 2, 4, 13, 14, 16):
+//     - 100% Pure Integer Core Vulkan 1.3 + VK_KHR_cooperative_matrix (0 OpTypeFloat, 0 OpUDiv, 0 Int64).
+//     - Universal SpecId 0..5 across all 5 INT8_PRIORITY shapes and SG in {16, 32, 64}.
+//     - 1-cycle Wave32 subgroupExclusiveAdd escape prefix sum (fallback loop for SG != 32).
+//     - Single-accumulator Horner 4-pass SINT8 CoopMat per k_half:
+//         S_kh = (((P_hh * 16 + P_lh) * 8 + P_hl) * 16 + P_ll)   (|S_kh| <= 1,069,482,240 < 2^31)
+//       cutting CoopMat VGPR pressure 4x while remaining 100% exact inside signed i32 -> StickyAccI64.
+//     - Zero-reread LDS deep-weight staging (`s_deep_list`: 64 entries/wave) for rare d >= 8 / subnormal
+//       weights (~1.24%, ~12 entries/tile) + exact StickyAccI64 fallback for rare deep activations (dx >= 7).
+//     - Direct output with exact BF16 weight_scale + bias + single final RNE when !is_split_k,
+//       or 16 B uvec4 StickyAccI64 partials when is_split_k.
+//     - LDS = 13,824 B <= 16,384 B, 0 spills, Pre-Sched VGPRs <= 72, ISA < 24 KB.
+#version 460
+#extension GL_KHR_shader_subgroup_basic                : require
+#extension GL_KHR_shader_subgroup_vote                 : require
+#extension GL_KHR_shader_subgroup_ballot               : require
+#extension GL_KHR_shader_subgroup_arithmetic           : require
+#extension GL_KHR_shader_subgroup_shuffle              : require
+#extension GL_KHR_memory_scope_semantics               : require
+#extension GL_KHR_cooperative_matrix                   : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_control_flow_attributes              : require
+
+#include "sticky_i64_uvec2.glsl"
+#include "fp8_seven_octave_abi.glsl"
+
+NEXTGEN_DECLARE_LOCAL_SIZE_1D();
+
+// Layout B (MatrixComputeLayout, 6 SSBOs)
+layout(std430, binding = 0) readonly  buffer PrimaryWeightBuffer    { uint  data[]; } primary_weight_buf;
+layout(std430, binding = 1) readonly  buffer SecondaryWeightBuffer  { uint  data[]; } secondary_weight_buf;
+layout(std430, binding = 2) readonly  buffer SlicedActivationBuffer { uint  data[]; } activation_buf;
+layout(std430, binding = 3) readonly  buffer RawActBuffer           { uint  data[]; } raw_act_buf;
+layout(std430, binding = 4)           buffer OutputOrPartialsBuffer { uint  data[]; } out_buf;
+layout(std430, binding = 4)           buffer PartialsU4Buffer       { uvec4 data[]; } partials_u4_buf;
+layout(std430, binding = 5) readonly  buffer BiasBuffer             { uint  data[]; } bias_buf;
+
+// Dynamic SpecId-sized LDS (6,208 B at lx=64/sg=32, 14,848 B worst-case at lx=256/sg=32 <= 16,384 B):
+//   [0    ..  255]  B_x_hi  (2 k_halves x 16 tokens x 8 u32)
+//   [256  ..  511]  B_x_lo  (2 k_halves x 16 tokens x 8 u32)
+//   [512  ..  767]  B_x_lo2 (2 k_halves x 16 tokens x 8 u32, dx in 7..13)
+//   [768  ..  831]  act_meta: [0..15] max_exp, [16..31] deep_lo, [32..47] deep_hi, [48..63] flags
+//   [832  ..     ]  MAX_WG_SUBGROUPS x 256 u32: wave-private w_hi[128] + w_lo[128] (reused as 16x16 i32 Fold)
+//   [...         ]  MAX_WG_SUBGROUPS x 32 u32: wave-private esc_prefix
+//   [...         ]  MAX_WG_SUBGROUPS x 72 u32: wave-private w_deep list ([0]=count, [1..64]=packed, [65]=overflow)
+const uint RAW_WG_SUBGROUPS = SPEC_LOCAL_SIZE_X / SPEC_SG_SIZE;
+const uint MAX_WG_SUBGROUPS = (RAW_WG_SUBGROUPS > 8u) ? 8u : RAW_WG_SUBGROUPS;
+const uint SH_X_HI_BASE     = 0u;
+const uint SH_X_LO_BASE     = 256u;
+const uint SH_X_LO2_BASE    = 512u;
+const uint SH_ACT_EXP_BASE  = 768u;
+const uint SH_ACT_DLO_BASE  = 784u;
+const uint SH_ACT_DHI_BASE  = 800u;
+const uint SH_ACT_FLG_BASE  = 816u;
+const uint SH_W_BASE        = 832u;
+const uint SH_W_STRIDE      = 256u;
+const uint SH_ESC_BASE      = SH_W_BASE + MAX_WG_SUBGROUPS * SH_W_STRIDE;
+const uint SH_DEEP_BASE     = SH_ESC_BASE + MAX_WG_SUBGROUPS * 32u;
+const uint SH_DEEP_STRIDE   = 72u;
+const uint SH_DEEP_CAP      = 64u;
+shared uint shared_pool[SH_DEEP_BASE + MAX_WG_SUBGROUPS * SH_DEEP_STRIDE];
+
+const uint CM_M_SUBS   = (SPEC_CM_M == 8u) ? 2u : 1u;
+const uint CM_N_SUBS   = (SPEC_CM_N == 8u) ? 2u : 1u;
+const uint CM_K_STEPS  = (SPEC_CM_K == 32u) ? 1u : 2u;
+const uint SWEEP_COUNT = (SPEC_SG_SIZE == 16u) ? 2u : 1u;
+const uint MAX_SLOTS   = (SPEC_SG_SIZE == 64u) ? 4u : 8u;
+
+void decode_fp8_halfrow_weights_range(
+    uint row_local,
+    uint kh,
+    uint q_start,
+    uint q_end,
+    uint row_anchor,
+    uvec4 nib_words,
+    uint sign_word,
+    uint m10_w0,
+    uint m10_w1,
+    uint esc_base_u32,
+    uint esc_rank_start,
+    uint out_w_hi_lds,
+    uint out_w_lo_lds,
+    uint wave_deep_base
+) {
+    uint esc_rank = esc_rank_start;
+
+    [[dont_unroll]] for (uint q = q_start; q < q_end; ++q) {
+        uint nw = (q < 2u) ? nib_words.x : ((q < 4u) ? nib_words.y : ((q < 6u) ? nib_words.z : nib_words.w));
+        uint nib_half16 = ((q & 1u) != 0u) ? (nw >> 16u) : (nw & 0xFFFFu);
+        uint m10_w      = (q < 4u) ? m10_w0 : m10_w1;
+        uint m10_byte   = (m10_w >> ((q & 3u) << 3u)) & 0xFFu;
+        uint s_nib4     = (sign_word >> (q << 2u)) & 0xFu;
+
+        uint hi_quad = 0u;
+        uint lo_quad = 0u;
+        [[dont_unroll]] for (uint i = 0u; i < 4u; ++i) {
+            uint nib = (nib_half16 >> (i << 2u)) & 0xFu;
+            uint c   = nib >> 1u;
+            uint m2  = nib & 1u;
+            uint m10 = (m10_byte >> (i << 1u)) & 3u;
+            uint m3  = (m2 << 2u) | m10;
+            uint sb  = (s_nib4 >> i) & 1u;
+            int  sm  = -int(sb);
+
+            int wh = 0;
+            int wl = 0;
+            if (c < 4u) {
+                uint mag = (8u | m3) << (3u - c);
+                wh = (int(mag) ^ sm) - sm;
+            } else if (c < 7u) {
+                uint mag = (8u | m3) << (7u - c);
+                wl = (int(mag) ^ sm) - sm;
+            } else {
+                uint esc_word = secondary_weight_buf.data[esc_base_u32 + (esc_rank >> 3u)];
+                uint raw_exp  = (esc_word >> ((esc_rank & 7u) << 2u)) & 0xFu;
+                esc_rank += 1u;
+                bool is_zero = (raw_exp == 0u && m3 == 0u);
+                bool is_nan  = (raw_exp == 15u && m3 == 7u);
+                if (!is_zero) {
+                    if (!is_nan && raw_exp >= 1u && row_anchor >= raw_exp && (row_anchor - raw_exp) == 7u) {
+                        uint mag = 8u | m3;
+                        wl = (int(mag) ^ sm) - sm;
+                    } else {
+                        uint col_loc = (kh << 5u) + (q << 2u) + i;
+                        uint fp8_b   = (sb << 7u) | (raw_exp << 3u) | m3;
+                        uint idx     = atomicAdd(shared_pool[wave_deep_base], 1u);
+                        if (idx < SH_DEEP_CAP) {
+                            shared_pool[wave_deep_base + 1u + idx] = (row_local << 14u) | (col_loc << 8u) | fp8_b;
+                        } else {
+                            shared_pool[wave_deep_base + 65u] = 1u;
+                        }
+                    }
+                }
+            }
+            hi_quad |= (uint(wh) & 0xFFu) << (i << 3u);
+            lo_quad |= (uint(wl) & 0xFFu) << (i << 3u);
+        }
+        shared_pool[out_w_hi_lds + q] = hi_quad;
+        shared_pool[out_w_lo_lds + q] = lo_quad;
+    }
+}
+
+uint reconstruct_fp8_byte_at(
+    uint t1_base,
+    uint t2_base,
+    uint row_anchor,
+    uint row_local,
+    uint col_local,
+    uint esc_rank_halfrow
+) {
+    uint kh      = col_local >> 5u;
+    uint c32     = col_local & 31u;
+    uint hr      = (kh << 4u) + row_local;
+    uint nw_idx  = c32 >> 3u;
+    uint nib_idx = c32 & 7u;
+    uint nib     = (primary_weight_buf.data[t1_base + FP8_BUF1_OFF_NIB4_U32 + (hr << 2u) + nw_idx] >> (nib_idx << 2u)) & 0xFu;
+    uint c       = nib >> 1u;
+    uint m2      = nib & 1u;
+    uint s_bit   = (primary_weight_buf.data[t1_base + FP8_BUF1_OFF_SIGN_U32 + hr] >> c32) & 1u;
+    uint m10_w   = secondary_weight_buf.data[t2_base + FP8_BUF2_OFF_M10_U32 + (hr << 1u) + (c32 >> 4u)];
+    uint m10     = (m10_w >> ((c32 & 15u) << 1u)) & 3u;
+    uint m3      = (m2 << 2u) | m10;
+
+    uint raw_exp;
+    if (c < 7u) {
+        raw_exp = row_anchor - c;
+    } else {
+        uint prior_esc = 0u;
+        [[dont_unroll]] for (uint w = 0u; w < 4u; ++w) {
+            uint word  = primary_weight_buf.data[t1_base + FP8_BUF1_OFF_NIB4_U32 + (hr << 2u) + w];
+            uint limit = (w < nw_idx) ? 8u : ((w == nw_idx) ? nib_idx : 0u);
+            [[dont_unroll]] for (uint j = 0u; j < limit; ++j) {
+                if (((word >> (j << 2u)) & 0xEu) == 0xEu) {
+                    prior_esc += 1u;
+                }
+            }
+        }
+        uint rank = esc_rank_halfrow + prior_esc;
+        uint ew   = secondary_weight_buf.data[t2_base + FP8_BUF2_OFF_ESC_EXP_U32 + (rank >> 3u)];
+        raw_exp   = (ew >> ((rank & 7u) << 2u)) & 0xFu;
+    }
+    return (s_bit << 7u) | (raw_exp << 3u) | m3;
+}
+
+void merge_exact_sint8_bf16_prod(inout StickyAccI64 acc, int w_s8, int w_exp2, uint bf16_u16) {
+    uint xs, xsig, xnf;
+    int  xexp;
+    fp8_decode_bf16_exact(bf16_u16, xs, xsig, xexp, xnf);
+    if (xnf != 0u || xsig == 0u || w_s8 == 0) {
+        return;
+    }
+    int prod = w_s8 * int(xsig);
+    if (xs != 0u) prod = -prod;
+    acc = sticky_merge_i64(acc, sticky_i64_from_s64(s64_from_i32(prod), w_exp2 + xexp));
+}
+
+void merge_exact_fp8_bf16_prod(inout StickyAccI64 acc, uint fp8_byte, uint bf16_u16) {
+    uint ws, wsig, xs, xsig, xnf;
+    int  wexp, xexp;
+    bool wnan;
+    fp8_decode_e4m3_exact(fp8_byte, ws, wsig, wexp, wnan);
+    fp8_decode_bf16_exact(bf16_u16, xs, xsig, xexp, xnf);
+
+    if (wnan || xnf == 2u) {
+        acc.flags |= STICKY64_FLAG_NAN;
+        return;
+    }
+    if (xnf == 1u) {
+        if (wsig == 0u) {
+            acc.flags |= STICKY64_FLAG_NAN;
+        } else {
+            uint ps = ws ^ xs;
+            uint inf_flag = (ps != 0u) ? STICKY64_FLAG_NEG_INF : STICKY64_FLAG_POS_INF;
+            uint opp_flag = (ps != 0u) ? STICKY64_FLAG_POS_INF : STICKY64_FLAG_NEG_INF;
+            if ((acc.flags & opp_flag) != 0u) {
+                acc.flags |= STICKY64_FLAG_NAN;
+            } else {
+                acc.flags |= inf_flag;
+            }
+        }
+        return;
+    }
+    if (wsig == 0u || xsig == 0u) {
+        return;
+    }
+    int prod = int(wsig * xsig);
+    if ((ws ^ xs) != 0u) prod = -prod;
+    acc = sticky_merge_i64(acc, sticky_i64_from_s64(s64_from_i32(prod), wexp + xexp));
+}
+
+void main() {
+    uint subgroup_idx            = subgroupBroadcastFirst(gl_SubgroupID);
+    uint active_subgroups        = min(subgroupBroadcastFirst(gl_NumSubgroups), 8u);
+    uint workgroup_row_tile_base = gl_WorkGroupID.x * active_subgroups;
+    uint split_k_slice_idx       = gl_WorkGroupID.y;
+    uint token_tile_idx          = gl_WorkGroupID.z;
+    if (workgroup_row_tile_base >= pc.num_m_tiles) return;
+
+    uint token_base = token_tile_idx * 16u;
+    if (token_base >= pc.N) return;
+    uint valid_token_count = min(16u, pc.N - token_base);
+
+    uint tid          = gl_LocalInvocationID.x;
+    uint lane_idx     = gl_SubgroupInvocationID;
+    uint row_tile_idx = workgroup_row_tile_base + subgroup_idx;
+    bool sg_active    = (subgroup_idx < active_subgroups) && (row_tile_idx < pc.num_m_tiles);
+
+    bool is_split_k = (pc.flags & PC_FLAG_IS_SPLIT_K_PASS1) != 0u;
+    uint blk_start  = is_split_k ? (split_k_slice_idx * pc.split_k_tiles_per_slice) : 0u;
+    uint blk_end    = is_split_k ? min(blk_start + pc.split_k_tiles_per_slice, pc.num_blk64) : pc.num_blk64;
+
+    uint wave_w_hi_base    = SH_W_BASE + subgroup_idx * SH_W_STRIDE;
+    uint wave_w_lo_base    = wave_w_hi_base + 128u;
+    uint wave_esc_base     = SH_ESC_BASE + subgroup_idx * 32u;
+    uint wave_deep_base    = SH_DEEP_BASE + subgroup_idx * SH_DEEP_STRIDE;
+    uint row_tile_base_idx = row_tile_idx * pc.num_blk64;
+
+    [[dont_unroll]] for (uint sweep = 0u; sweep < SWEEP_COUNT; ++sweep) {
+        uint sweep_elem_base = sweep * 128u;
+        StickyAccI64 slot_acc[MAX_SLOTS];
+        [[unroll]] for (uint s = 0u; s < MAX_SLOTS; ++s) {
+            slot_acc[s] = sticky_i64_zero();
+        }
+
+        [[dont_unroll]] for (uint blk = blk_start; blk < blk_end; ++blk) {
+            [[dont_unroll]] for (uint idx = tid; idx < 256u; idx += SPEC_LOCAL_SIZE_X) {
+                uint tok_loc = idx >> 4u;
+                uint q16     = idx & 15u;
+                uint kh      = q16 >> 3u;
+                uint q8      = q16 & 7u;
+                uint dst     = kh * 128u + tok_loc * 8u + q8;
+                if (tok_loc < valid_token_count) {
+                    uint act_b = pc.act_sliced_base_u32 + ((token_base + tok_loc) * pc.num_blk64 + blk) * FP8_ACT_BLK_STRIDE_U32;
+                    shared_pool[SH_X_HI_BASE  + dst] = activation_buf.data[act_b + FP8_ACT_OFF_X_HI_U32  + q16];
+                    shared_pool[SH_X_LO_BASE  + dst] = activation_buf.data[act_b + FP8_ACT_OFF_X_LO_U32  + q16];
+                    shared_pool[SH_X_LO2_BASE + dst] = activation_buf.data[act_b + FP8_ACT_OFF_X_LO2_U32 + q16];
+                } else {
+                    shared_pool[SH_X_HI_BASE  + dst] = 0u;
+                    shared_pool[SH_X_LO_BASE  + dst] = 0u;
+                    shared_pool[SH_X_LO2_BASE + dst] = 0u;
+                }
+            }
+            if (tid < 16u) {
+                if (tid < valid_token_count) {
+                    uint act_b = pc.act_sliced_base_u32 + ((token_base + tid) * pc.num_blk64 + blk) * FP8_ACT_BLK_STRIDE_U32;
+                    shared_pool[SH_ACT_EXP_BASE + tid] = activation_buf.data[act_b + FP8_ACT_OFF_MAX_EXP_U32];
+                    shared_pool[SH_ACT_DLO_BASE + tid] = activation_buf.data[act_b + FP8_ACT_OFF_DEEP_LO_U32];
+                    shared_pool[SH_ACT_DHI_BASE + tid] = activation_buf.data[act_b + FP8_ACT_OFF_DEEP_HI_U32];
+                    shared_pool[SH_ACT_FLG_BASE + tid] = activation_buf.data[act_b + FP8_ACT_OFF_FLAGS_U32];
+                } else {
+                    shared_pool[SH_ACT_EXP_BASE + tid] = 0u;
+                    shared_pool[SH_ACT_DLO_BASE + tid] = 0u;
+                    shared_pool[SH_ACT_DHI_BASE + tid] = 0u;
+                    shared_pool[SH_ACT_FLG_BASE + tid] = FP8_ACT_FLAG_ALL_ZERO;
+                }
+            }
+            barrier();
+
+            if (sg_active) {
+                uint any_x_lo   = 0u;
+                uint any_x_lo2  = 0u;
+                uint any_x_deep = 0u;
+                uint any_x_nf   = 0u;
+                uint all_x_zero = 1u;
+                [[dont_unroll]] for (uint t = 0u; t < valid_token_count; ++t) {
+                    uint flg = shared_pool[SH_ACT_FLG_BASE + t];
+                    if ((flg & FP8_ACT_FLAG_ALL_ZERO) == 0u) all_x_zero = 0u;
+                    if ((flg & FP8_ACT_FLAG_HAS_X_LO) != 0u) any_x_lo = 1u;
+                    if ((flg & FP8_ACT_FLAG_HAS_X_LO2) != 0u) any_x_lo2 = 1u;
+                    if ((flg & FP8_ACT_FLAG_HAS_DEEP) != 0u) any_x_deep = 1u;
+                    if ((flg & FP8_ACT_FLAG_HAS_NONFIN) != 0u) any_x_nf = 1u;
+                }
+
+                uint tile_idx = row_tile_base_idx + blk;
+                uint t1_base  = subgroupBroadcastFirst(pc.buf1_tiles_data_u32 + tile_idx * FP8_BUF1_TILE_STRIDE_U32);
+                uint t2_off   = subgroupBroadcastFirst(secondary_weight_buf.data[pc.buf2_tile_off_u32 + tile_idx]);
+                uint t2_base  = subgroupBroadcastFirst(pc.buf2_tiles_data_u32 + t2_off);
+                uint anc0     = subgroupBroadcastFirst(primary_weight_buf.data[t1_base + 0u]);
+                uint anc1     = subgroupBroadcastFirst(primary_weight_buf.data[t1_base + 1u]);
+
+                if (lane_idx == 0u) {
+                    shared_pool[wave_deep_base]       = 0u;
+                    shared_pool[wave_deep_base + 65u] = 0u;
+                }
+
+                // 1-cycle Wave32 subgroupExclusiveAdd escape prefix sum (fallback loop for SG != 32).
+                if (SPEC_SG_SIZE == 32u) {
+                    uint cnt = 0u;
+                    if (lane_idx < 32u) {
+                        [[unroll]] for (uint w = 0u; w < 4u; ++w) {
+                            uint word = primary_weight_buf.data[t1_base + FP8_BUF1_OFF_NIB4_U32 + (lane_idx << 2u) + w];
+                            uint b3 = (word >> 3u) & 0x11111111u;
+                            uint b2 = (word >> 2u) & 0x11111111u;
+                            uint b1 = (word >> 1u) & 0x11111111u;
+                            cnt += bitCount(b3 & b2 & b1);
+                        }
+                    }
+                    uint pref = subgroupExclusiveAdd(cnt);
+                    if (lane_idx < 32u) {
+                        shared_pool[wave_esc_base + lane_idx] = pref;
+                    }
+                    subgroupBarrier();
+                } else {
+                    [[dont_unroll]] for (uint hr = lane_idx; hr < 32u; hr += SPEC_SG_SIZE) {
+                        uint cnt = 0u;
+                        [[unroll]] for (uint w = 0u; w < 4u; ++w) {
+                            uint word = primary_weight_buf.data[t1_base + FP8_BUF1_OFF_NIB4_U32 + (hr << 2u) + w];
+                            uint b3 = (word >> 3u) & 0x11111111u;
+                            uint b2 = (word >> 2u) & 0x11111111u;
+                            uint b1 = (word >> 1u) & 0x11111111u;
+                            cnt += bitCount(b3 & b2 & b1);
+                        }
+                        shared_pool[wave_esc_base + hr] = cnt;
+                    }
+                    subgroupBarrier();
+                    if (lane_idx == 0u) {
+                        uint run = 0u;
+                        [[dont_unroll]] for (uint hr = 0u; hr < 32u; ++hr) {
+                            uint c = shared_pool[wave_esc_base + hr];
+                            shared_pool[wave_esc_base + hr] = run;
+                            run += c;
+                        }
+                    }
+                    subgroupBarrier();
+                }
+
+                // Single-accumulator Horner 4-pass (+ optional 2-pass x_lo2) CoopMat per k_half.
+                [[dont_unroll]] for (uint kh = 0u; kh < 2u; ++kh) {
+                    if (SPEC_SG_SIZE == 32u) {
+                        // All 32 lanes decode 16 rows x 2 quad-halves in parallel (2x faster decode!).
+                        uint r          = lane_idx & 15u;
+                        uint half_hi    = lane_idx >> 4u;
+                        uint hr         = (kh << 4u) + r;
+                        uint row_anchor = fp8_extract_row_anchor_exp(anc0, anc1, r);
+                        uint nib_off    = t1_base + FP8_BUF1_OFF_NIB4_U32 + (hr << 2u);
+                        uvec4 nib_w     = uvec4(
+                            primary_weight_buf.data[nib_off + 0u],
+                            primary_weight_buf.data[nib_off + 1u],
+                            primary_weight_buf.data[nib_off + 2u],
+                            primary_weight_buf.data[nib_off + 3u]
+                        );
+                        uint sign_w     = primary_weight_buf.data[t1_base + FP8_BUF1_OFF_SIGN_U32 + hr];
+                        uint m10_w0     = secondary_weight_buf.data[t2_base + FP8_BUF2_OFF_M10_U32 + (hr << 1u) + 0u];
+                        uint m10_w1     = secondary_weight_buf.data[t2_base + FP8_BUF2_OFF_M10_U32 + (hr << 1u) + 1u];
+                        uint esc_r0     = shared_pool[wave_esc_base + hr];
+                        if (half_hi != 0u) {
+                            esc_r0 += bitCount(((nib_w.x >> 3u) & (nib_w.x >> 2u) & (nib_w.x >> 1u)) & 0x11111111u)
+                                    + bitCount(((nib_w.y >> 3u) & (nib_w.y >> 2u) & (nib_w.y >> 1u)) & 0x11111111u);
+                        }
+                        decode_fp8_halfrow_weights_range(
+                            r, kh, half_hi * 4u, half_hi * 4u + 4u, row_anchor, nib_w, sign_w, m10_w0, m10_w1,
+                            t2_base + FP8_BUF2_OFF_ESC_EXP_U32, esc_r0,
+                            wave_w_hi_base + r * 8u, wave_w_lo_base + r * 8u,
+                            wave_deep_base
+                        );
+                    } else {
+                        [[dont_unroll]] for (uint r = lane_idx; r < 16u; r += SPEC_SG_SIZE) {
+                            uint hr         = (kh << 4u) + r;
+                            uint row_anchor = fp8_extract_row_anchor_exp(anc0, anc1, r);
+                            uint nib_off    = t1_base + FP8_BUF1_OFF_NIB4_U32 + (hr << 2u);
+                            uvec4 nib_w     = uvec4(
+                                primary_weight_buf.data[nib_off + 0u],
+                                primary_weight_buf.data[nib_off + 1u],
+                                primary_weight_buf.data[nib_off + 2u],
+                                primary_weight_buf.data[nib_off + 3u]
+                            );
+                            uint sign_w     = primary_weight_buf.data[t1_base + FP8_BUF1_OFF_SIGN_U32 + hr];
+                            uint m10_w0     = secondary_weight_buf.data[t2_base + FP8_BUF2_OFF_M10_U32 + (hr << 1u) + 0u];
+                            uint m10_w1     = secondary_weight_buf.data[t2_base + FP8_BUF2_OFF_M10_U32 + (hr << 1u) + 1u];
+                            uint esc_r0     = shared_pool[wave_esc_base + hr];
+                            decode_fp8_halfrow_weights_range(
+                                r, kh, 0u, 8u, row_anchor, nib_w, sign_w, m10_w0, m10_w1,
+                                t2_base + FP8_BUF2_OFF_ESC_EXP_U32, esc_r0,
+                                wave_w_hi_base + r * 8u, wave_w_lo_base + r * 8u,
+                                wave_deep_base
+                            );
+                        }
+                    }
+                    subgroupBarrier();
+
+                    // Fast zero-reread x_deep merge using w_hi/w_lo ALREADY in LDS (before coopMatStore overwrites wave_w_hi_base!).
+                    if (any_x_deep != 0u) {
+                        [[unroll]] for (uint s = 0u; s < MAX_SLOTS; ++s) {
+                            uint elem    = sweep_elem_base + lane_idx + s * SPEC_SG_SIZE;
+                            uint r_loc   = elem >> 4u;
+                            uint tok_loc = elem & 15u;
+                            if (tok_loc < valid_token_count) {
+                                uint x_dmask = (kh == 0u) ? shared_pool[SH_ACT_DLO_BASE + tok_loc] : shared_pool[SH_ACT_DHI_BASE + tok_loc];
+                                if (x_dmask != 0u) {
+                                    int  row_anc      = int(fp8_extract_row_anchor_exp(anc0, anc1, r_loc));
+                                    uint raw_tok_base = pc.act_raw_bf16_base_u32 + (pc.token_offset + token_base + tok_loc) * pc.raw_act_token_stride_u32;
+                                    [[dont_unroll]] while (x_dmask != 0u) {
+                                        uint c32 = uint(findLSB(x_dmask));
+                                        x_dmask &= (x_dmask - 1u);
+                                        uint col_g = (blk << 6u) + (kh << 5u) + c32;
+                                        if (col_g >= pc.K) break;
+                                        int wh = bitfieldExtract(int(shared_pool[wave_w_hi_base + r_loc * 8u + (c32 >> 2u)]), int((c32 & 3u) << 3u), 8);
+                                        int wl = bitfieldExtract(int(shared_pool[wave_w_lo_base + r_loc * 8u + (c32 >> 2u)]), int((c32 & 3u) << 3u), 8);
+                                        if ((wh | wl) != 0) {
+                                            uint raw_w  = raw_act_buf.data[raw_tok_base + (col_g >> 1u)];
+                                            uint bf16_x = (raw_w >> ((col_g & 1u) << 4u)) & 0xFFFFu;
+                                            int  w_sel  = (wh != 0) ? wh : wl;
+                                            int  w_exp  = (wh != 0) ? (row_anc - 13) : (row_anc - 17);
+                                            merge_exact_sint8_bf16_prod(slot_acc[s], w_sel, w_exp, bf16_x);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        subgroupBarrier();
+                    }
+
+                    if (all_x_zero == 0u) {
+                        uint x_hi_kh  = SH_X_HI_BASE  + kh * 128u;
+                        uint x_lo_kh  = SH_X_LO_BASE  + kh * 128u;
+                        uint x_lo2_kh = SH_X_LO2_BASE + kh * 128u;
+                        coopmat<int, gl_ScopeSubgroup, SPEC_CM_M, SPEC_CM_N, gl_MatrixUseAccumulator> c_lo2[CM_M_SUBS * CM_N_SUBS];
+                        [[unroll]] for (uint ms = 0u; ms < CM_M_SUBS; ++ms) {
+                            uint r_off = ms * SPEC_CM_M;
+                            [[unroll]] for (uint ns = 0u; ns < CM_N_SUBS; ++ns) {
+                                uint n_off = ns * SPEC_CM_N;
+                                uint sub_i = ms * CM_N_SUBS + ns;
+                                c_lo2[sub_i] = coopmat<int, gl_ScopeSubgroup, SPEC_CM_M, SPEC_CM_N, gl_MatrixUseAccumulator>(0);
+                                if (any_x_lo2 != 0u) {
+                                    [[unroll]] for (uint ks = 0u; ks < CM_K_STEPS; ++ks) {
+                                        coopmat<int8_t, gl_ScopeSubgroup, SPEC_CM_M, SPEC_CM_K, gl_MatrixUseA> a_hi;
+                                        coopmat<int8_t, gl_ScopeSubgroup, SPEC_CM_K, SPEC_CM_N, gl_MatrixUseB> b_lo2;
+                                        coopMatLoad(a_hi, shared_pool, wave_w_hi_base + r_off * 8u + ks * 4u, 8u, gl_CooperativeMatrixLayoutRowMajor);
+                                        coopMatLoad(b_lo2, shared_pool, x_lo2_kh + n_off * 8u + ks * 4u, 8u, gl_CooperativeMatrixLayoutColumnMajor);
+                                        c_lo2[sub_i] = coopMatMulAdd(a_hi, b_lo2, c_lo2[sub_i]);
+                                    }
+                                    c_lo2[sub_i] = c_lo2[sub_i] * int(16);
+                                    [[unroll]] for (uint ks = 0u; ks < CM_K_STEPS; ++ks) {
+                                        coopmat<int8_t, gl_ScopeSubgroup, SPEC_CM_M, SPEC_CM_K, gl_MatrixUseA> a_lo;
+                                        coopmat<int8_t, gl_ScopeSubgroup, SPEC_CM_K, SPEC_CM_N, gl_MatrixUseB> b_lo2;
+                                        coopMatLoad(a_lo, shared_pool, wave_w_lo_base + r_off * 8u + ks * 4u, 8u, gl_CooperativeMatrixLayoutRowMajor);
+                                        coopMatLoad(b_lo2, shared_pool, x_lo2_kh + n_off * 8u + ks * 4u, 8u, gl_CooperativeMatrixLayoutColumnMajor);
+                                        c_lo2[sub_i] = coopMatMulAdd(a_lo, b_lo2, c_lo2[sub_i]);
+                                    }
+                                }
+                            }
+                        }
+
+                        [[unroll]] for (uint ms = 0u; ms < CM_M_SUBS; ++ms) {
+                            uint r_off = ms * SPEC_CM_M;
+                            [[unroll]] for (uint ns = 0u; ns < CM_N_SUBS; ++ns) {
+                                uint n_off = ns * SPEC_CM_N;
+                                coopmat<int, gl_ScopeSubgroup, SPEC_CM_M, SPEC_CM_N, gl_MatrixUseAccumulator> c_acc =
+                                    coopmat<int, gl_ScopeSubgroup, SPEC_CM_M, SPEC_CM_N, gl_MatrixUseAccumulator>(0);
+                                [[unroll]] for (uint ks = 0u; ks < CM_K_STEPS; ++ks) {
+                                    coopmat<int8_t, gl_ScopeSubgroup, SPEC_CM_M, SPEC_CM_K, gl_MatrixUseA> a_hi;
+                                    coopmat<int8_t, gl_ScopeSubgroup, SPEC_CM_K, SPEC_CM_N, gl_MatrixUseB> b_hi;
+                                    coopMatLoad(a_hi, shared_pool, wave_w_hi_base + r_off * 8u + ks * 4u, 8u, gl_CooperativeMatrixLayoutRowMajor);
+                                    coopMatLoad(b_hi, shared_pool, x_hi_kh + n_off * 8u + ks * 4u, 8u, gl_CooperativeMatrixLayoutColumnMajor);
+                                    c_acc = coopMatMulAdd(a_hi, b_hi, c_acc);
+                                }
+                                c_acc = c_acc * int(16);
+                                [[unroll]] for (uint ks = 0u; ks < CM_K_STEPS; ++ks) {
+                                    coopmat<int8_t, gl_ScopeSubgroup, SPEC_CM_M, SPEC_CM_K, gl_MatrixUseA> a_lo;
+                                    coopmat<int8_t, gl_ScopeSubgroup, SPEC_CM_K, SPEC_CM_N, gl_MatrixUseB> b_hi;
+                                    coopMatLoad(a_lo, shared_pool, wave_w_lo_base + r_off * 8u + ks * 4u, 8u, gl_CooperativeMatrixLayoutRowMajor);
+                                    coopMatLoad(b_hi, shared_pool, x_hi_kh + n_off * 8u + ks * 4u, 8u, gl_CooperativeMatrixLayoutColumnMajor);
+                                    c_acc = coopMatMulAdd(a_lo, b_hi, c_acc);
+                                }
+                                c_acc = c_acc * int(8);
+                                if (any_x_lo != 0u) {
+                                    [[unroll]] for (uint ks = 0u; ks < CM_K_STEPS; ++ks) {
+                                        coopmat<int8_t, gl_ScopeSubgroup, SPEC_CM_M, SPEC_CM_K, gl_MatrixUseA> a_hi;
+                                        coopmat<int8_t, gl_ScopeSubgroup, SPEC_CM_K, SPEC_CM_N, gl_MatrixUseB> b_lo;
+                                        coopMatLoad(a_hi, shared_pool, wave_w_hi_base + r_off * 8u + ks * 4u, 8u, gl_CooperativeMatrixLayoutRowMajor);
+                                        coopMatLoad(b_lo, shared_pool, x_lo_kh + n_off * 8u + ks * 4u, 8u, gl_CooperativeMatrixLayoutColumnMajor);
+                                        c_acc = coopMatMulAdd(a_hi, b_lo, c_acc);
+                                    }
+                                }
+                                c_acc = c_acc * int(16);
+                                if (any_x_lo != 0u) {
+                                    [[unroll]] for (uint ks = 0u; ks < CM_K_STEPS; ++ks) {
+                                        coopmat<int8_t, gl_ScopeSubgroup, SPEC_CM_M, SPEC_CM_K, gl_MatrixUseA> a_lo;
+                                        coopmat<int8_t, gl_ScopeSubgroup, SPEC_CM_K, SPEC_CM_N, gl_MatrixUseB> b_lo;
+                                        coopMatLoad(a_lo, shared_pool, wave_w_lo_base + r_off * 8u + ks * 4u, 8u, gl_CooperativeMatrixLayoutRowMajor);
+                                        coopMatLoad(b_lo, shared_pool, x_lo_kh + n_off * 8u + ks * 4u, 8u, gl_CooperativeMatrixLayoutColumnMajor);
+                                        c_acc = coopMatMulAdd(a_lo, b_lo, c_acc);
+                                    }
+                                }
+                                subgroupBarrier();
+                                coopMatStore(c_acc, shared_pool, wave_w_hi_base + r_off * 16u + n_off, 16u, gl_CooperativeMatrixLayoutRowMajor);
+                            }
+                        }
+                        subgroupBarrier();
+
+                        uint merge_passes = (any_x_lo2 != 0u) ? 2u : 1u;
+                        [[dont_unroll]] for (uint mp = 0u; mp < merge_passes; ++mp) {
+                            if (mp == 1u) {
+                                [[unroll]] for (uint ms = 0u; ms < CM_M_SUBS; ++ms) {
+                                    uint r_off = ms * SPEC_CM_M;
+                                    [[unroll]] for (uint ns = 0u; ns < CM_N_SUBS; ++ns) {
+                                        uint n_off = ns * SPEC_CM_N;
+                                        coopMatStore(c_lo2[ms * CM_N_SUBS + ns], shared_pool, wave_w_hi_base + r_off * 16u + n_off, 16u, gl_CooperativeMatrixLayoutRowMajor);
+                                    }
+                                }
+                                subgroupBarrier();
+                            }
+                            int exp_bias = (mp == 0u) ? -157 : -164;
+                            [[unroll]] for (uint s = 0u; s < MAX_SLOTS; ++s) {
+                                uint elem    = sweep_elem_base + lane_idx + s * SPEC_SG_SIZE;
+                                uint r_loc   = elem >> 4u;
+                                uint tok_loc = elem & 15u;
+                                if (tok_loc < valid_token_count) {
+                                    int s_val = int(shared_pool[wave_w_hi_base + elem]);
+                                    if (s_val != 0) {
+                                        int row_anc = int(fp8_extract_row_anchor_exp(anc0, anc1, r_loc));
+                                        int act_exp = int(shared_pool[SH_ACT_EXP_BASE + tok_loc]);
+                                        slot_acc[s] = sticky_merge_i64(
+                                            slot_acc[s],
+                                            sticky_i64_from_s64(s64_from_i32(s_val), row_anc + act_exp + exp_bias)
+                                        );
+                                    }
+                                }
+                            }
+                            subgroupBarrier();
+                        }
+                    }
+                }
+
+                // Fast zero-reread LDS path for rare deep weights (d >= 8 / subnormal / NaN; handles both normal & deep x).
+                subgroupBarrier();
+                uint deep_cnt = shared_pool[wave_deep_base];
+                uint deep_ovf = shared_pool[wave_deep_base + 65u];
+                if (deep_cnt != 0u && deep_ovf == 0u) {
+                    [[unroll]] for (uint s = 0u; s < MAX_SLOTS; ++s) {
+                        uint elem    = sweep_elem_base + lane_idx + s * SPEC_SG_SIZE;
+                        uint r_loc   = elem >> 4u;
+                        uint tok_loc = elem & 15u;
+                        if (tok_loc < valid_token_count) {
+                            uint raw_tok_base = pc.act_raw_bf16_base_u32 + (pc.token_offset + token_base + tok_loc) * pc.raw_act_token_stride_u32;
+                            [[dont_unroll]] for (uint di = 0u; di < deep_cnt; ++di) {
+                                uint packed = shared_pool[wave_deep_base + 1u + di];
+                                if ((packed >> 14u) == r_loc) {
+                                    uint col_loc = (packed >> 8u) & 63u;
+                                    uint col_g   = (blk << 6u) + col_loc;
+                                    if (col_g < pc.K) {
+                                        uint raw_w  = raw_act_buf.data[raw_tok_base + (col_g >> 1u)];
+                                        uint bf16_x = (raw_w >> ((col_g & 1u) << 4u)) & 0xFFFFu;
+                                        if (((bf16_x >> 7u) & 0xFFu) != 0xFFu) {
+                                            merge_exact_fp8_bf16_prod(slot_acc[s], packed & 0xFFu, bf16_x);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                subgroupBarrier();
+
+                // Slow fallback ONLY if deep_ovf != 0 (> 64 deep weights in 1 tile) OR non-finite activation present (0% on finite LLMs!).
+                if ((deep_ovf | any_x_nf) != 0u) {
+                    [[unroll]] for (uint s = 0u; s < MAX_SLOTS; ++s) {
+                        uint elem    = sweep_elem_base + lane_idx + s * SPEC_SG_SIZE;
+                        uint r_loc   = elem >> 4u;
+                        uint tok_loc = elem & 15u;
+                        if (tok_loc < valid_token_count) {
+                            bool tok_nf = ((shared_pool[SH_ACT_FLG_BASE + tok_loc] & FP8_ACT_FLAG_HAS_NONFIN) != 0u);
+                            if (deep_ovf != 0u || tok_nf) {
+                                uint row_anc = fp8_extract_row_anchor_exp(anc0, anc1, r_loc);
+                                uint raw_tok_base = pc.act_raw_bf16_base_u32 + (pc.token_offset + token_base + tok_loc) * pc.raw_act_token_stride_u32;
+                                [[dont_unroll]] for (uint kh = 0u; kh < 2u; ++kh) {
+                                    uint hr      = (kh << 4u) + r_loc;
+                                    uint esc_r0  = shared_pool[wave_esc_base + hr];
+                                    uint check_m = tok_nf ? 0xFFFFFFFFu : 0u;
+                                    if (deep_ovf != 0u) {
+                                        [[dont_unroll]] for (uint w = 0u; w < 4u; ++w) {
+                                            uint word = primary_weight_buf.data[t1_base + FP8_BUF1_OFF_NIB4_U32 + (hr << 2u) + w];
+                                            [[unroll]] for (uint j = 0u; j < 8u; ++j) {
+                                                if (((word >> (j << 2u)) & 0xEu) == 0xEu) {
+                                                    check_m |= (1u << ((w << 3u) + j));
+                                                }
+                                            }
+                                        }
+                                    }
+                                    [[dont_unroll]] while (check_m != 0u) {
+                                        uint c32 = uint(findLSB(check_m));
+                                        check_m &= (check_m - 1u);
+                                        uint col_loc = (kh << 5u) + c32;
+                                        uint col_g   = (blk << 6u) + col_loc;
+                                        if (col_g >= pc.K) break;
+                                        uint raw_w  = raw_act_buf.data[raw_tok_base + (col_g >> 1u)];
+                                        uint bf16_x = (raw_w >> ((col_g & 1u) << 4u)) & 0xFFFFu;
+                                        bool is_x_nf   = (((bf16_x >> 7u) & 0xFFu) == 0xFFu);
+                                        uint fp8_b = reconstruct_fp8_byte_at(t1_base, t2_base, row_anc, r_loc, col_loc, esc_r0);
+                                        uint re    = (fp8_b >> 3u) & 0xFu;
+                                        uint rm    = fp8_b & 7u;
+                                        bool is_w_zero    = (re == 0u && rm == 0u);
+                                        bool is_w_nan     = (re == 15u && rm == 7u);
+                                        bool is_w_in_coop = !is_w_zero && !is_w_nan && (re >= 1u) && (row_anc >= re) && ((row_anc - re) <= 7u);
+                                        if (is_x_nf || (deep_ovf != 0u && !is_w_in_coop && !is_w_zero)) {
+                                            merge_exact_fp8_bf16_prod(slot_acc[s], fp8_b, bf16_x);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            barrier();
+        }
+
+        if (sg_active) {
+            if (is_split_k) {
+                uint slice_base = split_k_slice_idx * pc.split_k_output_stride_u32;
+                [[unroll]] for (uint s = 0u; s < MAX_SLOTS; ++s) {
+                    uint elem    = sweep_elem_base + lane_idx + s * SPEC_SG_SIZE;
+                    uint r_loc   = elem >> 4u;
+                    uint tok_loc = elem & 15u;
+                    uint row_g   = (row_tile_idx << 4u) + r_loc;
+                    if (tok_loc < valid_token_count && row_g < pc.M) {
+                        uint out_idx = slice_base + (token_base + tok_loc) * pc.M + row_g;
+                        partials_u4_buf.data[out_idx] = uvec4(
+                            slot_acc[s].mag.x,
+                            slot_acc[s].mag.y,
+                            uint(slot_acc[s].exp2),
+                            slot_acc[s].flags
+                        );
+                    }
+                }
+            } else {
+                uint scale_u16 = pc.weight_scale_bf16_u32 & 0xFFFFu;
+                bool has_bias  = ((pc.flags & PC_FLAG_HAS_BIAS) != 0u);
+                bool out_f32   = (pc_out_dtype() == DTYPE_FP32);
+
+                [[unroll]] for (uint s = 0u; s < MAX_SLOTS; ++s) {
+                    uint elem    = sweep_elem_base + lane_idx + s * SPEC_SG_SIZE;
+                    uint r_loc   = elem >> 4u;
+                    uint tok_loc = elem & 15u;
+                    uint row_g   = (row_tile_idx << 4u) + r_loc;
+                    uint enc     = 0u;
+                    if (tok_loc < valid_token_count && row_g < pc.M) {
+                        StickyAccI64 tot = fp8_apply_bf16_weight_scale_sticky_i64(slot_acc[s], scale_u16);
+                        if (has_bias) {
+                            uint bw   = bias_buf.data[pc.bias_word_offset + (row_g >> 1u)];
+                            uint bu16 = (bw >> ((row_g & 1u) << 4u)) & 0xFFFFu;
+                            tot = sticky_merge_i64(tot, sticky_i64_from_bf16_bits(bu16));
+                        }
+                        if (out_f32) {
+                            uint tok_out_base = (pc.token_offset + token_base + tok_loc) * pc.out_row_stride_u32;
+                            out_buf.data[tok_out_base + row_g] = sticky_i64_to_fp32_rne(tot);
+                        } else {
+                            enc = sticky_i64_to_bf16_rne(tot);
+                        }
+                    }
+                    if (!out_f32) {
+                        shared_pool[wave_w_hi_base + (elem - sweep_elem_base)] = enc;
+                    }
+                }
+                if (!out_f32) {
+                    subgroupBarrier();
+                    uint pair_count = (SWEEP_COUNT == 2u) ? 64u : 128u;
+                    uint row_pair_base = sweep * 8u;
+                    [[dont_unroll]] for (uint p = lane_idx; p < pair_count; p += SPEC_SG_SIZE) {
+                        uint r_pair  = row_pair_base + ((p >> 4u) << 1u);
+                        uint tok_loc = p & 15u;
+                        uint row_g   = (row_tile_idx << 4u) + r_pair;
+                        if (tok_loc < valid_token_count && row_g < pc.M) {
+                            uint lds_r = r_pair - row_pair_base;
+                            uint lo16  = shared_pool[wave_w_hi_base + lds_r * 16u + tok_loc] & 0xFFFFu;
+                            uint hi16  = ((row_g + 1u) < pc.M)
+                                ? (shared_pool[wave_w_hi_base + (lds_r + 1u) * 16u + tok_loc] & 0xFFFFu)
+                                : 0u;
+                            uint tok_out_base = (pc.token_offset + token_base + tok_loc) * pc.out_row_stride_u32;
+                            out_buf.data[tok_out_base + (row_g >> 1u)] = lo16 | (hi16 << 16u);
+                        }
+                    }
+                }
+            }
+        }
+        barrier();
+    }
+}

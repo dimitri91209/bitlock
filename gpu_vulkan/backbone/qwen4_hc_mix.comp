@@ -1,0 +1,87 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 BitLock Maintainers & Contributors
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#extension GL_EXT_control_flow_attributes : require
+#if BITLOCK_VK_USE_INT64 == 1
+#extension GL_ARB_gpu_shader_int64 : require
+#extension GL_EXT_shader_subgroup_extended_types_int64 : require
+#endif
+
+// gpu_vulkan/backbone/qwen4_hc_mix.comp — Qwen4-Exp Hyper-Connection Final Mix
+// `mixed[t, c] = mean_s(sigmoid(up[t, s, c]) * hn[t, s, c])` + `inj = 2 * sigmoid(inject/4)`.
+//
+// Backed by: L2 `Qwen4HcSpec.lean::hc_residual_add_sticky_i64_exact`.
+// Sums 4 stream products in exact `StickyAccI64`, divides by 4 via exact `exp2 -= 2` shift
+// (0 division!), single final RNE BF16 cast. Isolated `exp` only inside `sigmoid`.
+// Calls: `qwen4_gdn_common.glsl`.
+
+#include "qwen4_gdn_common.glsl"
+
+BITLOCK_VK_DECLARE_LOCAL_SIZE_1D()
+
+layout(set = 0, binding = 0, std430) readonly  buffer HnBuf       { uint data[]; } hn_buf;
+layout(set = 0, binding = 1, std430) readonly  buffer UpLogitBuf  { uint data[]; } up_logits;
+layout(set = 0, binding = 2, std430) readonly  buffer InjLogitBuf { uint data[]; } inj_logits;
+layout(set = 0, binding = 3, std430) writeonly buffer MixedOutBuf { uint data[]; } mixed_out;
+layout(set = 0, binding = 4, std430) writeonly buffer InjOutBuf   { uint data[]; } inj_out;
+
+layout(push_constant) uniform Qwen4HcMixPush {
+    uint num_tokens;
+    uint hidden_dim;   // D = 2560
+    uint hc_count;     // 4
+    uint token_offset;
+    uint hn_base_u32;
+    uint out_base_u32;
+    uint inj_base_u32;
+    uint reserved_pad;
+} pc;
+
+void main() {
+    uint pair_idx = gl_GlobalInvocationID.x;
+    uint tok_idx  = gl_WorkGroupID.y;
+    if (tok_idx >= pc.num_tokens) return;
+
+    uint d_pairs = (pc.hidden_dim + 1u) >> 1u;
+    uint tok_abs = pc.token_offset + tok_idx;
+
+    if (gl_WorkGroupID.x == 0u && gl_LocalInvocationID.x == 0u) {
+        uint inj_pairs = (pc.hc_count + 1u) >> 1u;
+        uint base = pc.inj_base_u32 + tok_abs * inj_pairs;
+        for (uint p = 0u; p < inj_pairs; ++p) {
+            uint raw_p = inj_logits.data[base + p];
+            float l0 = qwen4_bf16_to_f32_exact(raw_p & 0xFFFFu);
+            float l1 = qwen4_bf16_to_f32_exact(raw_p >> 16u);
+            uint g0 = f32_bits_to_bf16_rne_int(floatBitsToUint(2.0 * qwen4_sigmoid_f32(l0 * 0.25))) & 0xFFFFu;
+            uint g1 = f32_bits_to_bf16_rne_int(floatBitsToUint(2.0 * qwen4_sigmoid_f32(l1 * 0.25))) & 0xFFFFu;
+            inj_out.data[base + p] = g0 | (g1 << 16u);
+        }
+    }
+
+    if (pair_idx >= d_pairs) return;
+
+    uint total_pairs = pc.hc_count * d_pairs;
+    uvec2 tok_base_u64 = qwen4_u64_mul_u32(tok_abs, total_pairs);
+    uint tok_base = pc.hn_base_u32 + tok_base_u64.x;
+
+    StickyAccI64 acc_lo = sticky_acc_i64_zero();
+    StickyAccI64 acc_hi = sticky_acc_i64_zero();
+    for (uint s = 0u; s < pc.hc_count; ++s) {
+        uint hn_p = hn_buf.data[tok_base + s * d_pairs + pair_idx];
+        uint up_p = up_logits.data[tok_base + s * d_pairs + pair_idx];
+        uint g0 = f32_bits_to_bf16_rne_int(floatBitsToUint(qwen4_sigmoid_f32(qwen4_bf16_to_f32_exact(up_p & 0xFFFFu)))) & 0xFFFFu;
+        uint g1 = f32_bits_to_bf16_rne_int(floatBitsToUint(qwen4_sigmoid_f32(qwen4_bf16_to_f32_exact(up_p >> 16u)))) & 0xFFFFu;
+        acc_lo = sticky_acc_i64_merge(acc_lo, qwen4_sticky_bf16_prod(g0, hn_p & 0xFFFFu));
+        acc_hi = sticky_acc_i64_merge(acc_hi, qwen4_sticky_bf16_prod(g1, hn_p >> 16u));
+    }
+    // Exact power-of-two mean for hc_count == 4 (exp2 -= 2, 0 division).
+    acc_lo.exp2 -= 2;
+    acc_hi.exp2 -= 2;
+    uint out_lo = qwen4_sticky_to_bf16_bits(acc_lo);
+    uint out_hi = qwen4_sticky_to_bf16_bits(acc_hi);
+    mixed_out.data[pc.out_base_u32 + tok_abs * d_pairs + pair_idx] = out_lo | (out_hi << 16u);
+}

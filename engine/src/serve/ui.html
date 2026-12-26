@@ -88,7 +88,8 @@
     -webkit-font-smoothing: antialiased;
   }
 
-  .app { display: flex; flex-direction: column; height: 100dvh; max-height: 100dvh; overflow: hidden; }
+  .app { display: flex; flex-direction: row; height: 100dvh; max-height: 100dvh; overflow: hidden; position: relative; }
+  .app-main { flex: 1; min-width: 0; min-height: 0; display: flex; flex-direction: column; overflow: hidden; position: relative; }
   button, input, select, textarea { font-family: inherit; color: inherit; }
   button {
     border: 0; background: transparent; cursor: pointer;
@@ -169,9 +170,22 @@
   .chat-item .del-btn:hover { opacity: 1; color: var(--danger-fg); background: var(--hover); }
   .sidebar-foot {
     padding: 8px 12px; border-top: 1px solid var(--line);
-    font-size: 11px; color: var(--text-3); display: flex; align-items: center; gap: 6px;
+    font-size: 11px; color: var(--text-3); display: flex; align-items: center; justify-content: space-between; gap: 8px;
     font-family: var(--mono);
   }
+  .corner-foot {
+    position: fixed; left: 12px; bottom: 8px; z-index: 25;
+    font-size: 11px; color: var(--text-3); display: flex; align-items: center; gap: 10px;
+    font-family: var(--mono);
+  }
+  .foot-logout-btn {
+    display: inline-flex; align-items: center; gap: 4px;
+    padding: 2px 7px; border-radius: 6px;
+    font-family: var(--sans); font-size: 11px; font-weight: 500;
+    color: var(--text-3); background: transparent; border: 1px solid transparent;
+    transition: background 0.12s ease, color 0.12s ease, border-color 0.12s ease;
+  }
+  .foot-logout-btn:hover { background: var(--hover); color: var(--text); border-color: var(--line); }
 
   /* Center column */
   .chat-col {
@@ -518,15 +532,44 @@
   .d-btn.quiet:hover:not(:disabled) { background: var(--hover); color: var(--text); }
 
   .meta-note { font-size: 11.5px; color: var(--text-3); line-height: 1.45; }
-  .runtime-kv {
-    font-family: var(--mono); font-size: 11px; color: var(--text-3);
-    line-height: 1.65;
+  .save-btn-wrap { position: relative; display: inline-flex; align-items: center; }
+  .save-btn-wrap > .d-btn { position: relative; z-index: 2; }
+  .save-toast {
+    position: absolute; left: calc(100% + 8px); top: 50%; z-index: 1;
+    white-space: nowrap; font-size: 11px; color: var(--text-2);
+    background: var(--surface-2); border: 1px solid var(--border);
+    border-radius: 6px; padding: 3px 8px; pointer-events: none;
+    opacity: 0; transform: translate(-18px, -50%);
+  }
+  .save-toast.show { animation: fadeBehindBtn 2s ease-out forwards; }
+  @keyframes fadeBehindBtn {
+    0% { opacity: 0; transform: translate(-10px, -50%); }
+    10% { opacity: 1; transform: translate(0, -50%); }
+    35% { opacity: 1; transform: translate(0, -50%); }
+    100% { opacity: 0; transform: translate(-22px, -50%); }
+  }
+  .lan-url-pill {
+    font-family: var(--mono); font-size: 11px; color: var(--text-2);
+    background: var(--surface-2); border: 1px solid var(--border);
+    border-radius: 7px; padding: 5px 8px; word-break: break-all;
+  }
+  .status-grid {
+    display: grid; grid-template-columns: auto minmax(0, 1fr);
+    gap: 5px 12px; font-size: 11.5px; line-height: 1.4;
+  }
+  .status-k { color: var(--text-3); white-space: nowrap; }
+  .status-v {
+    color: var(--text-2); font-family: var(--mono); text-align: right;
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
   }
 
   /* Landing page (centered minimal menu) */
   .landing-view {
     flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center;
-    padding: 28px 20px; background: var(--bg); overflow-y: auto;
+    padding: 28px 20px; background: var(--bg); overflow-y: auto; position: relative;
+  }
+  .landing-settings-btn {
+    position: absolute; top: 9px; right: 12px; z-index: 15;
   }
   .landing-card {
     width: 100%; max-width: 440px; display: flex; flex-direction: column; align-items: stretch; gap: 22px;
@@ -713,6 +756,14 @@
   .q-rec-dt { font-family: var(--mono); font-size: 11px; font-weight: 600; color: var(--text-3); }
   .q-rec-row.active .q-rec-dt { color: var(--chip-on-fg); }
   .q-rec-desc { color: var(--text-3); font-size: 11.5px; margin-top: 1px; }
+  .q-rec-meta { color: var(--text-3); font-size: 11.5px; margin: -2px 0 8px; }
+  .q-rec-tag {
+    display: inline-block; margin-left: 6px; padding: 0 5px; border-radius: 999px;
+    font-size: 9.5px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.03em;
+    background: var(--hover); color: var(--text-3); vertical-align: middle;
+  }
+  .q-rec-tag.verified { background: var(--chip-on-bg); color: var(--chip-on-fg); }
+  .q-rec-tag.stale { background: rgba(250, 204, 21, 0.16); color: #facc15; }
   .q-log {
     margin: 0; padding: 10px 12px; border-radius: 10px;
     background: var(--code-bg); border: 1px solid var(--line);
@@ -723,6 +774,28 @@
     padding: 2px 4px; margin-left: -4px; border-radius: 6px;
   }
   .brand-btn:hover { background: var(--hover); }
+
+  /* Full-screen login page matching BitLock landing aesthetic */
+  .auth-screen {
+    position: fixed; inset: 0; z-index: 200;
+    background: var(--bg);
+    display: flex; flex-direction: column; align-items: center; justify-content: center;
+    padding: 28px 20px; overflow-y: auto;
+  }
+  .auth-card {
+    width: 100%; max-width: 360px;
+    display: flex; flex-direction: column; align-items: stretch; gap: 20px;
+  }
+  .auth-form {
+    background: var(--surface); border: 1px solid var(--line); border-radius: 14px;
+    padding: 18px; display: flex; flex-direction: column; gap: 12px;
+    box-shadow: var(--shadow);
+  }
+  body.oled-black .auth-form { background: #080808; }
+  .auth-submit-btn {
+    width: 100%; height: 38px; border-radius: 10px; font-size: 13px;
+    display: inline-flex; align-items: center; justify-content: center;
+  }
 
   /* Minimal confirmation modal */
   .modal-backdrop {
@@ -740,6 +813,53 @@
   .modal-card p { margin: 0; font-size: 12.5px; line-height: 1.5; color: var(--text-2); }
   .modal-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 4px; }
   .modal-actions button:focus-visible { outline: none; box-shadow: 0 0 0 2px var(--line-strong); }
+
+  /* Cross-OS directory picker modal */
+  .dir-input-row { display: flex; gap: 6px; align-items: center; }
+  .dir-input-row .d-input { flex: 1; min-width: 0; }
+  .dir-modal-card {
+    width: 100%; max-width: 540px; max-height: min(78vh, 620px);
+    border-radius: 14px; padding: 16px;
+    background: var(--surface); border: 1px solid var(--line-strong);
+    box-shadow: var(--shadow); display: flex; flex-direction: column; gap: 10px;
+  }
+  body.oled-black .dir-modal-card { background: #080808; }
+  .dir-modal-hdr { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+  .dir-modal-hdr h4 { margin: 0; font-size: 14px; font-weight: 600; color: var(--text); }
+  .dir-roots { display: flex; flex-wrap: wrap; gap: 6px; }
+  .dir-root-btn {
+    border: 1px solid var(--line); background: transparent; color: var(--text-2);
+    border-radius: 999px; padding: 3px 10px; font-size: 11.5px; cursor: pointer;
+    transition: background 0.12s ease, color 0.12s ease, border-color 0.12s ease;
+  }
+  .dir-root-btn:hover { background: var(--hover); color: var(--text); border-color: var(--line-strong); }
+  .dir-nav-row { display: flex; gap: 6px; align-items: center; }
+  .dir-nav-row .d-input { flex: 1; min-width: 0; font-family: var(--mono); font-size: 12px; }
+  .dir-meta-row {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    font-size: 11.5px; color: var(--text-3);
+  }
+  .dir-hidden-lbl {
+    display: inline-flex; align-items: center; gap: 5px; cursor: pointer; user-select: none;
+    color: var(--text-2); font-size: 11.5px;
+  }
+  .dir-list {
+    flex: 1; min-height: 180px; max-height: 320px; overflow-y: auto;
+    border: 1px solid var(--line); border-radius: 10px; padding: 4px;
+    background: var(--bg); display: flex; flex-direction: column; gap: 2px;
+  }
+  .dir-entry {
+    display: flex; align-items: center; gap: 8px; width: 100%; text-align: left;
+    border: 0; background: transparent; color: var(--text-2);
+    padding: 7px 9px; border-radius: 7px; font-size: 12.5px; cursor: pointer;
+  }
+  .dir-entry:hover, .dir-entry:focus-visible { background: var(--hover); color: var(--text); outline: none; }
+  .dir-entry-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .dir-entry-tag {
+    font-size: 10px; font-family: var(--mono); padding: 1px 6px; border-radius: 999px;
+    background: var(--chip-on-bg); color: var(--chip-on-fg); flex: 0 0 auto;
+  }
+  .dir-empty { padding: 18px 10px; text-align: center; font-size: 12px; color: var(--text-3); }
 
   /* Responsive mobile drawer backdrop */
   .backdrop {
@@ -764,9 +884,17 @@
 </style>
 </head>
 <body>
-<div class="app">
+<div class="app hidden" id="appRoot">
+  <div id="backdrop" class="backdrop"></div>
+  <div class="app-main">
   <!-- Minimal Centered Landing Page -->
   <section id="viewLanding" class="landing-view">
+    <button type="button" id="landingSettingsBtn" class="icon-btn landing-settings-btn" title="Settings" aria-label="Settings">
+      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+        <line x1="4" y1="6" x2="20" y2="6"/><line x1="4" y1="12" x2="20" y2="12"/><line x1="4" y1="18" x2="20" y2="18"/>
+        <circle cx="8" cy="6" r="2" fill="var(--bg)"/><circle cx="16" cy="12" r="2" fill="var(--bg)"/><circle cx="10" cy="18" r="2" fill="var(--bg)"/>
+      </svg>
+    </button>
     <div class="landing-card">
       <div class="landing-brand">
         <div class="title-row">
@@ -787,7 +915,8 @@
           </div>
         </div>
         <div id="landingAddDirBar" class="add-dir-bar hidden">
-          <input id="landingDirInput" class="d-input" type="text" placeholder="Enter directory path (e.g. /mnt/models or C:\models)">
+          <input id="landingDirInput" class="d-input" type="text" placeholder="Select or enter model directory path">
+          <button type="button" id="landingDirBrowseBtn" class="d-btn" title="Browse directories">Browse</button>
           <button type="button" id="landingDirSaveBtn" class="d-btn primary">Add</button>
         </div>
         <select id="landingModelSelect" class="d-select" title="Select model checkpoint"></select>
@@ -817,14 +946,18 @@
       <div class="quant-top-grid">
         <div class="field">
           <label for="quantSourceDir"><span>Source model directory</span><span class="hint" id="quantSourceDirShort"></span></label>
-          <div style="display:flex;gap:6px;">
+          <div class="dir-input-row">
             <input id="quantSourceDir" class="d-input" type="text" placeholder="Scan directory for unquantized checkpoints">
+            <button type="button" id="quantSourceBrowseBtn" class="d-btn" title="Browse source model directory">Browse</button>
             <button type="button" id="quantScanBtn" class="d-btn">Scan</button>
           </div>
         </div>
         <div class="field">
           <label for="quantOutputDir">Output model directory</label>
-          <input id="quantOutputDir" class="d-input" type="text" placeholder="/path/to/model-bitlock">
+          <div class="dir-input-row">
+            <input id="quantOutputDir" class="d-input" type="text" placeholder="Select or enter output directory path">
+            <button type="button" id="quantOutputBrowseBtn" class="d-btn" title="Browse output directory">Browse</button>
+          </div>
         </div>
       </div>
 
@@ -838,8 +971,6 @@
             <label for="quantFormatSelect">Container</label>
             <select id="quantFormatSelect" class="d-select">
               <option value="safetensors">safetensors</option>
-              <option value="lsi4">lsi4</option>
-              <option value="both">both</option>
             </select>
           </div>
           <div class="field">
@@ -863,15 +994,16 @@
         <div>
           <h4>How Output Data Types Affect Your Model</h4>
           <ul>
-            <li><strong>All enabled formats stay 100% lossless &amp; bit-exact</strong> — weights round-trip identically and never degrade quality.</li>
+            <li><strong>All enabled formats stay 100% lossless &amp; bit-exact:</strong> weights round-trip identically and never degrade quality.</li>
             <li><strong>Unchecking a dtype blocks emitting planes in that format.</strong> BitLock falls back to the next smallest allowed encoding, or keeps affected tensors verbatim as <code>Passthrough</code> (larger file and/or slower decode).</li>
             <li><strong>INT4</strong> toggles both <strong>SPARSE-INT4</strong> (2-of-4 structured) and <strong>DENSE-INT4</strong> together. Uncheck only the sub-tier you want to exclude.</li>
             <li><strong>FP4 / NVFP4</strong> is unchecked by default on GPUs without native FP4 tensor cores (e.g. RDNA 4 / Vulkan) to avoid slow software emulation.</li>
-            <li><strong>Codec format recommendation</strong> for the selected source model is preselected automatically with the <span class="q-rec">Rec</span> badge.</li>
+            <li><strong>Codec format recommendation</strong> (<span class="q-rec">Rec</span> badge) is loaded dynamically from verified 0-flip entries in <code>benchmarks/canonical_benchmark_results.json</code>.</li>
           </ul>
         </div>
         <div>
           <h4>Recommended Format by Input Dtype</h4>
+          <div id="quantRecMeta" class="q-rec-meta"></div>
           <div id="quantRecList" class="q-rec-list"></div>
         </div>
       </div>
@@ -880,8 +1012,6 @@
 
   <!-- Normal Chat Shell -->
   <div class="shell hidden" id="viewChat">
-    <div id="backdrop" class="backdrop"></div>
-
     <!-- Left collapsible model-grouped chat rail -->
     <aside class="sidebar" id="sidebar">
       <div class="sidebar-top">
@@ -896,7 +1026,13 @@
         </button>
       </div>
       <div class="sidebar-scroll" id="sidebarGroups"></div>
-      <div class="sidebar-foot" id="sidebarFoot">—</div>
+      <div class="sidebar-foot" id="sidebarFoot">
+        <span id="sidebarFootVer">—</span>
+        <button type="button" class="foot-logout-btn hidden" data-logout-btn title="Log out" aria-label="Log out">
+          <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/></svg>
+          <span>Log out</span>
+        </button>
+      </div>
     </aside>
 
     <!-- Main chat column -->
@@ -970,9 +1106,11 @@
         </div>
       </div>
     </main>
+  </div>
+  </div>
 
-    <!-- Right Settings drawer -->
-    <aside class="drawer hidden" id="drawer">
+  <!-- Shared Right Settings drawer (accessible from Landing & Chat) -->
+  <aside class="drawer hidden" id="drawer">
       <div class="drawer-top">
         <span>Settings</span>
         <button id="closeDrawerBtn" class="icon-btn sm" aria-label="Close settings">
@@ -1021,9 +1159,9 @@
               <option value="bf16">BF16 (native)</option>
               <option value="fp16">FP16 (native)</option>
               <option value="fp32">FP32 (native)</option>
-              <option value="fp8" disabled>FP8 (Roadmap #2)</option>
-              <option value="int8" disabled>INT8 (Roadmap #2)</option>
-              <option value="int4" disabled>INT4 (Roadmap #2)</option>
+              <option value="fp8" disabled>FP8 (Roadmap #3)</option>
+              <option value="int8" disabled>INT8 (Roadmap #3)</option>
+              <option value="int4" disabled>INT4 (Roadmap #3)</option>
             </select>
           </div>
           <div class="meta-note" id="vramBox" style="font-family:var(--mono);">Estimated KV VRAM: —</div>
@@ -1032,17 +1170,38 @@
             <input id="useGraph" type="checkbox" checked>
             <span class="switch"></span>
           </label>
+        </div>
+
+        <hr class="d-sep">
+
+        <div class="d-section">
+          <h3>Server Access</h3>
+          <label class="switch-row">
+            <span>Allow LAN access</span>
+            <input id="lanToggle" type="checkbox">
+            <span class="switch"></span>
+          </label>
+          <div id="lanUrlBox" class="lan-url-pill hidden"></div>
           <div class="field">
-            <label for="apiKey">API Key (optional)</label>
-            <input id="apiKey" class="d-input" type="password" placeholder="Leave empty on open LAN">
+            <label for="serverPassword"><span>Server Password</span><span class="hint" id="passwordStateHint">open</span></label>
+            <input id="serverPassword" class="d-input" type="password" autocomplete="new-password" placeholder="Set optional password">
           </div>
+          <div class="btn-row">
+            <div class="save-btn-wrap">
+              <button type="button" id="savePasswordBtn" class="d-btn primary">Set Password</button>
+              <span class="save-toast" id="accessToast" role="status" aria-live="polite"></span>
+            </div>
+            <button type="button" id="clearPasswordBtn" class="d-btn hidden">Clear</button>
+          </div>
+          <div class="meta-note">Applies live without unloading the loaded model or clearing chats.</div>
+          <div class="meta-note" id="accessErr" style="color:var(--err);display:none;"></div>
         </div>
 
         <hr class="d-sep">
 
         <div class="d-section">
           <div class="d-title-row">
-            <h3>Generation</h3>
+            <h3>Generation <span class="hint" id="samplingModeHint" style="text-transform:none;font-family:var(--mono);font-weight:400;margin-left:6px">greedy</span></h3>
             <button id="resetParamsBtn" class="text-link">Reset defaults</button>
           </div>
           <div class="field">
@@ -1051,21 +1210,21 @@
           </div>
           <div class="field-row">
             <div class="field">
-              <label for="temperature">temperature</label>
+              <label for="temperature">temperature <span class="hint">0=greedy</span></label>
               <input id="temperature" class="d-input" type="number" step="0.05" min="0" max="4" value="0">
             </div>
             <div class="field">
-              <label for="topP">top_p</label>
+              <label for="topP">top_p <span class="hint">0..1</span></label>
               <input id="topP" class="d-input" type="number" step="0.01" min="0" max="1" value="1">
             </div>
           </div>
           <div class="field-row">
             <div class="field">
-              <label for="topK">top_k</label>
-              <input id="topK" class="d-input" type="number" step="1" min="0" max="10000" value="0">
+              <label for="topK">top_k <span class="hint">0=off</span></label>
+              <input id="topK" class="d-input" type="number" step="1" min="0" max="248320" value="0">
             </div>
             <div class="field">
-              <label for="minP">min_p</label>
+              <label for="minP">min_p <span class="hint">0=off</span></label>
               <input id="minP" class="d-input" type="number" step="0.01" min="0" max="1" value="0">
             </div>
           </div>
@@ -1081,8 +1240,8 @@
           </div>
           <div class="field-row">
             <div class="field">
-              <label for="seed">seed</label>
-              <input id="seed" class="d-input" type="number" step="1" placeholder="auto">
+              <label for="seed">seed <button id="rollSeedBtn" type="button" class="text-link" style="padding:0 4px">Roll</button></label>
+              <input id="seed" class="d-input" type="number" step="1" min="0" max="9007199254740991" inputmode="numeric" placeholder="auto">
             </div>
             <div class="field">
               <label for="stopSeq">stop</label>
@@ -1095,25 +1254,38 @@
         <hr class="d-sep">
 
         <div class="d-section">
-          <h3>Disk Cache (Server Defaults)</h3>
+          <h3>Server Defaults</h3>
           <label class="switch-row">
-            <span>Enable by default for new chats</span>
+            <span>Enable Disk KV Cache for new chats</span>
             <input id="ckptDefaultEnabled" type="checkbox">
             <span class="switch"></span>
           </label>
           <div class="field">
-            <label for="ckptMaxSlots">Max Disk Checkpoints</label>
+            <label for="ckptMaxSlots">Max Disk KV Caches</label>
             <input id="ckptMaxSlots" class="d-input" type="number" min="0" max="1024" step="1" value="8">
           </div>
           <div class="field">
-            <label for="ckptDir">Checkpoint Directory</label>
-            <input id="ckptDir" class="d-input" type="text" placeholder="OS cache dir">
+            <label for="defaultOutputDir">Default Quantize Output Directory</label>
+            <div class="dir-input-row">
+              <input id="defaultOutputDir" class="d-input" type="text" placeholder="Same parent as source model">
+              <button type="button" id="defaultOutputDirBrowseBtn" class="d-btn" title="Browse default quantize output directory">Browse</button>
+            </div>
           </div>
-          <div class="meta-note">Recommended: store on an NVMe SSD for best performance. Saved settings also apply as the defaults when OpenCode or other harnesses drive the OpenAI server.</div>
+          <div class="field">
+            <label for="ckptDir">Disk KV Cache Directory</label>
+            <div class="dir-input-row">
+              <input id="ckptDir" class="d-input" type="text" placeholder="OS cache dir">
+              <button type="button" id="ckptDirBrowseBtn" class="d-btn" title="Browse Disk KV Cache directory">Browse</button>
+            </div>
+          </div>
+          <div class="meta-note">Recommended: store Disk KV Cache on an NVMe SSD. Saved defaults also apply when OpenCode or other tools connect to this server.</div>
           <div class="btn-row">
-            <button id="saveCkptBtn" class="d-btn primary">Save Disk Cache</button>
-            <span class="meta-note" id="ckptSaveNote"></span>
+            <div class="save-btn-wrap">
+              <button type="button" id="saveCkptBtn" class="d-btn primary">Save</button>
+              <span class="save-toast" id="ckptSaveToast" role="status" aria-live="polite">Default Settings Updated</span>
+            </div>
           </div>
+          <div class="meta-note" id="ckptSaveErr" style="color:var(--err);display:none;"></div>
         </div>
 
         <hr class="d-sep">
@@ -1121,10 +1293,37 @@
         <div class="d-section">
           <h3>Status</h3>
           <div id="capBadges" class="cap-dot-row" style="flex-wrap:wrap;"></div>
-          <div class="runtime-kv" id="runtimeKv">—</div>
+          <div class="status-grid" id="runtimeKv"></div>
         </div>
       </div>
     </aside>
+</div>
+
+<div class="corner-foot hidden" id="cornerFoot">
+  <span id="cornerFootVer">—</span>
+  <button type="button" class="foot-logout-btn hidden" data-logout-btn title="Log out" aria-label="Log out">
+    <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/></svg>
+    <span>Log out</span>
+  </button>
+</div>
+
+<div id="authModal" class="auth-screen hidden" role="dialog" aria-modal="true" aria-labelledby="authTitle">
+  <div class="auth-card">
+    <div class="landing-brand">
+      <div class="title-row">
+        <span class="status-dot live"></span>
+        <span id="authTitle">BitLock</span>
+      </div>
+      <div class="sub">Enter server password to continue</div>
+    </div>
+    <div class="auth-form">
+      <div class="field">
+        <label for="authModalInput">Password</label>
+        <input id="authModalInput" class="d-input" type="password" autocomplete="current-password" placeholder="Enter server password">
+      </div>
+      <div class="meta-note" id="authModalErr" style="color:var(--err);display:none;"></div>
+      <button type="button" id="authModalUnlockBtn" class="d-btn primary auth-submit-btn">Log In</button>
+    </div>
   </div>
 </div>
 
@@ -1139,6 +1338,34 @@
   </div>
 </div>
 
+<div id="dirPickerModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="dirPickerTitle">
+  <div class="dir-modal-card">
+    <div class="dir-modal-hdr">
+      <h4 id="dirPickerTitle">Select Directory</h4>
+      <button type="button" id="dirPickerCloseBtn" class="icon-btn sm" aria-label="Close directory browser">
+        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/>
+        </svg>
+      </button>
+    </div>
+    <div id="dirPickerRoots" class="dir-roots"></div>
+    <div class="dir-nav-row">
+      <button type="button" id="dirPickerUpBtn" class="d-btn" title="Parent directory">Up</button>
+      <input id="dirPickerPathInput" class="d-input" type="text" placeholder="Directory path">
+      <button type="button" id="dirPickerGoBtn" class="d-btn">Go</button>
+    </div>
+    <div class="dir-meta-row">
+      <span id="dirPickerMsg"></span>
+      <label class="dir-hidden-lbl"><input id="dirPickerShowHidden" type="checkbox"> Show hidden</label>
+    </div>
+    <div id="dirPickerList" class="dir-list"></div>
+    <div class="modal-actions">
+      <button type="button" id="dirPickerCancelBtn" class="d-btn">Cancel</button>
+      <button type="button" id="dirPickerSelectBtn" class="d-btn primary">Select This Folder</button>
+    </div>
+  </div>
+</div>
+
 <script>
 (function () {
   "use strict";
@@ -1147,7 +1374,8 @@
   const STORAGE_KEY_CHATS = "bitlock_ui_chats_v1";
   const STORAGE_KEY_THREADS = "bitlock_ui_threads_v2";
   const STORAGE_KEY_COLLAPSED = "bitlock_ui_collapsed_models_v1";
-  const STORAGE_KEY_APIKEY = "bitlock_ui_apikey_v1";
+  const STORAGE_KEY_PASSWORD = "bitlock_ui_password_v1";
+  const STORAGE_KEY_LEGACY_APIKEY = "bitlock_ui_apikey_v1";
   const STORAGE_KEY_LAST_MODEL = "bitlock_ui_last_model_v1";
   const STORAGE_KEY_THEME = "bitlock_ui_theme_v1";
 
@@ -1160,6 +1388,10 @@
 
   const state = {
     models: [],
+    modelDirs: [],
+    defaultOutputDir: "",
+    serverPassword: "",
+    access: { lan: false, password_set: false, lan_url: null, bind_addr: "", live_lan_supported: true },
     activeStatus: null,
     ckptConfig: { default_enabled: false, max_slots: 8, ckpt_dir: "", default_ckpt_dir: "" },
     selectedModelId: "",
@@ -1230,9 +1462,17 @@
 
   function authHeaders(extra) {
     const h = Object.assign({}, extra || {});
-    const k = $("apiKey").value.trim();
-    if (k) h["Authorization"] = "Bearer " + k;
+    const pw = (state.serverPassword || "").trim();
+    if (pw) h["Authorization"] = "Bearer " + pw;
     return h;
+  }
+
+  function triggerSaveToast(el, text) {
+    if (!el) return;
+    if (text != null) el.textContent = text;
+    el.classList.remove("show");
+    void el.offsetWidth;
+    el.classList.add("show");
   }
 
   function showErr(msg) {
@@ -1325,35 +1565,88 @@
     const d = (model && model.defaults) || {};
     const recSeq = computeAutoKvCacheSize(model);
     const nativeKv = String((model && model.native_kv_dtype) || "bf16").toLowerCase();
+    const rawTemp = d.temperature != null ? Number(d.temperature) : 0;
+    const defaultTemp = (d.do_sample === false || !Number.isFinite(rawTemp))
+      ? 0
+      : Math.min(4, Math.max(0, rawTemp));
+    const rawTopP = d.top_p != null ? Number(d.top_p) : 1;
+    const rawTopK = d.top_k != null ? Number(d.top_k) : 0;
+    const rawMinP = d.min_p != null ? Number(d.min_p) : 0;
+    const rawRep = d.repetition_penalty != null ? Number(d.repetition_penalty) : 1;
     return {
       max_seq_len: recSeq,
       kv_dtype: ["bf16", "fp16", "fp32"].includes(nativeKv) ? nativeKv : "bf16",
       use_graph: true,
       system_prompt: "",
-      temperature: d.temperature != null ? Number(d.temperature) : 0,
-      top_p: d.top_p != null ? Number(d.top_p) : 1,
-      top_k: d.top_k != null ? Number(d.top_k) : 0,
-      min_p: d.min_p != null ? Number(d.min_p) : 0,
-      repetition_penalty: d.repetition_penalty != null ? Number(d.repetition_penalty) : 1,
+      temperature: defaultTemp,
+      top_p: Number.isFinite(rawTopP) ? Math.min(1, Math.max(0, rawTopP)) : 1,
+      top_k: Number.isFinite(rawTopK) ? Math.min(248320, Math.max(0, Math.floor(rawTopK))) : 0,
+      min_p: Number.isFinite(rawMinP) ? Math.min(1, Math.max(0, rawMinP)) : 0,
+      repetition_penalty: Number.isFinite(rawRep) ? Math.min(3, Math.max(0.5, rawRep)) : 1,
       max_tokens: d.max_new_tokens != null ? Number(d.max_new_tokens) : 512,
       seed: "",
       stop: "",
+      sampling_user_override: false,
     };
   }
 
+  function mergeModelAndSavedParams(model, saved) {
+    const base = defaultParamsFor(model);
+    if (!saved) return base;
+    const merged = Object.assign({}, base, saved);
+    // Do not let stale saved settings silently override a model's non-greedy
+    // generation_config.json defaults unless the user explicitly changed a sampling control.
+    if (saved.sampling_user_override !== true && base.temperature > 0) {
+      merged.temperature = base.temperature;
+      merged.top_p = base.top_p;
+      merged.top_k = base.top_k;
+      merged.min_p = base.min_p;
+      merged.repetition_penalty = base.repetition_penalty;
+      merged.sampling_user_override = false;
+    }
+    return merged;
+  }
+
+  function parseSeedString(raw) {
+    const trimmed = String(raw == null ? "" : raw).trim();
+    if (!/^\d+$/.test(trimmed)) return "";
+    const parsed = Number(trimmed);
+    return Number.isSafeInteger(parsed) && parsed >= 0 ? String(parsed) : "";
+  }
+
+  function clampNumber(raw, minVal, maxVal, fallback) {
+    const v = parseFloat(raw);
+    if (!Number.isFinite(v)) return fallback;
+    return Math.min(maxVal, Math.max(minVal, v));
+  }
+
+  function updateSamplingModeHint() {
+    const el = $("samplingModeHint");
+    if (!el) return;
+    const temp = clampNumber($("temperature").value, 0, 4, 0);
+    const seed = parseSeedString($("seed").value);
+    if (temp > 0) {
+      el.textContent = seed !== "" ? "stochastic · seed " + seed : "stochastic · auto";
+    } else {
+      el.textContent = "greedy";
+    }
+  }
+
   function readSettingsFromForm() {
+    const topKRaw = parseInt($("topK").value, 10);
+    const topK = Number.isFinite(topKRaw) ? Math.min(248320, Math.max(0, topKRaw)) : 0;
     return {
       max_seq_len: parseInt($("maxSeqLen").value, 10) || 4096,
       kv_dtype: $("kvDtype").value || "bf16",
       use_graph: $("useGraph").checked,
       system_prompt: $("systemPrompt").value,
-      temperature: parseFloat($("temperature").value) || 0,
-      top_p: parseFloat($("topP").value),
-      top_k: parseInt($("topK").value, 10) || 0,
-      min_p: parseFloat($("minP").value) || 0,
-      repetition_penalty: parseFloat($("repPenalty").value) || 1,
+      temperature: clampNumber($("temperature").value, 0, 4, 0),
+      top_p: clampNumber($("topP").value, 0, 1, 1),
+      top_k: topK,
+      min_p: clampNumber($("minP").value, 0, 1, 0),
+      repetition_penalty: clampNumber($("repPenalty").value, 0.5, 3, 1),
       max_tokens: parseInt($("maxTokens").value, 10) || 512,
-      seed: $("seed").value.trim(),
+      seed: parseSeedString($("seed").value),
       stop: $("stopSeq").value,
     };
   }
@@ -1368,21 +1661,32 @@
     kvSel.value = ["bf16", "fp16", "fp32"].includes(targetKv) ? targetKv : "bf16";
     $("useGraph").checked = p.use_graph !== false;
     $("systemPrompt").value = p.system_prompt || "";
-    $("temperature").value = p.temperature != null ? p.temperature : 0;
-    $("topP").value = p.top_p != null && !Number.isNaN(p.top_p) ? p.top_p : 1;
-    $("topK").value = p.top_k != null ? p.top_k : 0;
-    $("minP").value = p.min_p != null ? p.min_p : 0;
-    $("repPenalty").value = p.repetition_penalty != null ? p.repetition_penalty : 1;
+    $("temperature").value = p.temperature != null && Number.isFinite(Number(p.temperature)) ? Math.min(4, Math.max(0, Number(p.temperature))) : 0;
+    $("topP").value = p.top_p != null && Number.isFinite(Number(p.top_p)) ? Math.min(1, Math.max(0, Number(p.top_p))) : 1;
+    $("topK").value = p.top_k != null && Number.isFinite(Number(p.top_k)) ? Math.min(248320, Math.max(0, Math.floor(Number(p.top_k)))) : 0;
+    $("minP").value = p.min_p != null && Number.isFinite(Number(p.min_p)) ? Math.min(1, Math.max(0, Number(p.min_p))) : 0;
+    $("repPenalty").value = p.repetition_penalty != null && Number.isFinite(Number(p.repetition_penalty)) ? Math.min(3, Math.max(0.5, Number(p.repetition_penalty))) : 1;
     $("maxTokens").value = p.max_tokens != null ? p.max_tokens : 512;
-    $("seed").value = p.seed != null ? p.seed : "";
+    $("seed").value = parseSeedString(p.seed);
     $("stopSeq").value = p.stop || "";
+    updateSamplingModeHint();
     updateVramBox();
   }
 
-  function persistCurrentSettings() {
+  function persistCurrentSettings(markSamplingOverride) {
     if (!state.selectedModelId) return;
-    state.settings[state.selectedModelId] = readSettingsFromForm();
+    const prev = state.settings[state.selectedModelId];
+    const next = readSettingsFromForm();
+    if (markSamplingOverride === true) {
+      next.sampling_user_override = true;
+    } else if (markSamplingOverride === false) {
+      next.sampling_user_override = false;
+    } else {
+      next.sampling_user_override = !!(prev && prev.sampling_user_override === true);
+    }
+    state.settings[state.selectedModelId] = next;
     saveStorage(STORAGE_KEY_SETTINGS, state.settings);
+    updateSamplingModeHint();
     updateVramBox();
   }
 
@@ -1489,6 +1793,39 @@
     else if (used * 100 >= cap * 80) el.classList.add("warn");
   }
 
+  function syncBottomLeftFoot(verText) {
+    if (verText != null) {
+      if ($("sidebarFootVer")) $("sidebarFootVer").textContent = verText;
+      if ($("cornerFootVer")) $("cornerFootVer").textContent = verText;
+    }
+    const showLogout = !!(state.access && state.access.password_set);
+    document.querySelectorAll("[data-logout-btn]").forEach((btn) => {
+      btn.classList.toggle("hidden", !showLogout);
+    });
+    const corner = $("cornerFoot");
+    if (corner) {
+      const appVisible = !$("appRoot").classList.contains("hidden");
+      const chatVisible = !$("viewChat").classList.contains("hidden");
+      const sidebarVisible = chatVisible && !$("sidebar").classList.contains("hidden");
+      const authOpen = !$("authModal").classList.contains("hidden");
+      corner.classList.toggle("hidden", !appVisible || sidebarVisible || authOpen);
+    }
+  }
+
+  function logoutServer() {
+    state.serverPassword = "";
+    try {
+      localStorage.removeItem(STORAGE_KEY_PASSWORD);
+      localStorage.removeItem(STORAGE_KEY_LEGACY_APIKEY);
+    } catch (_) {}
+    if ($("drawer")) $("drawer").classList.add("hidden");
+    if ($("messages")) $("messages").innerHTML = "";
+    if ($("sidebarGroups")) $("sidebarGroups").innerHTML = "";
+    updateBackdrop();
+    $("authModalInput").value = "";
+    showAuthModal("");
+  }
+
   function renderStatus(st) {
     state.activeStatus = st || null;
     const dot = $("statusDot");
@@ -1499,7 +1836,7 @@
       dot.classList.add("err");
       if (mdot) mdot.classList.add("err");
       $("topMeta").textContent = "offline";
-      $("sidebarFoot").textContent = "offline";
+      syncBottomLeftFoot("offline");
       $("runtimeKv").textContent = "Server unreachable.";
       syncLoadPill();
       return;
@@ -1514,24 +1851,176 @@
     }
 
     const backend = st.backend || "vulkan";
-    const maxSeq = st.max_seq_len || "—";
-    const kv = String(st.kv_dtype || "—").toUpperCase();
+    const maxSeq = st.max_seq_len || 0;
     const tel = st.telemetry || {};
     const ckpt = tel.ckpt_slots != null ? tel.ckpt_slots : 0;
     const q = st.queue_depth != null ? st.queue_depth : 0;
     const vers = st.versions || {};
 
     updateKvCacheIndicator();
-    $("sidebarFoot").textContent = vers.bitlock ? ("bitlock " + vers.bitlock) : backend;
-    $("runtimeKv").innerHTML =
-      escapeHtml(backend) + " · " + escapeHtml(st.model_id || "none") + "<br>" +
-      "ctx " + escapeHtml(maxSeq) + " · KV " + escapeHtml(kv) + " · ckpt " + ckpt + " · queue " + q + "<br>" +
-      escapeHtml([
-        vers.bitlock ? "bitlock " + vers.bitlock : "",
-        vers.tokenizers ? "tokenizers " + vers.tokenizers : "",
-        vers.minijinja ? "minijinja " + vers.minijinja : "",
-      ].filter(Boolean).join(" · "));
+    if (st.access) renderAccess(st.access);
+    syncBottomLeftFoot(vers.bitlock ? ("bitlock " + vers.bitlock) : backend);
+    const rows = [
+      ["Backend", backend],
+      ["Model", st.model_id || "None"],
+      ["Context", maxSeq > 0 ? maxSeq.toLocaleString() : "—"],
+      ["Disk KV Caches", String(ckpt)],
+      ["Queue", String(q)],
+    ];
+    if (vers.tokenizers) rows.push(["Tokenizers", vers.tokenizers]);
+    if (vers.minijinja) rows.push(["Templates", vers.minijinja]);
+    $("runtimeKv").innerHTML = rows
+      .map(([k, v]) =>
+        '<span class="status-k">' + escapeHtml(k) + '</span>' +
+        '<span class="status-v" title="' + escapeHtml(v) + '">' + escapeHtml(v) + '</span>'
+      )
+      .join("");
     syncLoadPill();
+  }
+
+  function renderAccess(acc) {
+    if (!acc || typeof acc !== "object") return;
+    state.access = Object.assign({}, state.access, acc);
+    const lanToggle = $("lanToggle");
+    if (lanToggle) {
+      lanToggle.checked = !!acc.lan;
+      lanToggle.disabled = acc.live_lan_supported === false;
+    }
+    const lanBox = $("lanUrlBox");
+    if (lanBox) {
+      if (acc.lan) {
+        const display = acc.lan_url
+          ? ("LAN URL: " + acc.lan_url)
+          : ("Listening on " + (acc.bind_addr || "0.0.0.0"));
+        lanBox.textContent = display;
+        lanBox.classList.remove("hidden");
+      } else {
+        lanBox.textContent = "";
+        lanBox.classList.add("hidden");
+      }
+    }
+    const pwSet = !!acc.password_set;
+    if ($("passwordStateHint")) $("passwordStateHint").textContent = pwSet ? "protected" : "open";
+    if ($("serverPassword")) {
+      $("serverPassword").placeholder = pwSet ? "Enter new password to change" : "Set optional password";
+    }
+    if ($("savePasswordBtn")) $("savePasswordBtn").textContent = pwSet ? "Update Password" : "Set Password";
+    if ($("clearPasswordBtn")) $("clearPasswordBtn").classList.toggle("hidden", !pwSet);
+    syncBottomLeftFoot();
+  }
+
+  async function toggleLanAccess() {
+    const lanToggle = $("lanToggle");
+    const errEl = $("accessErr");
+    if (errEl) { errEl.style.display = "none"; errEl.textContent = ""; }
+    const wantLan = !!lanToggle.checked;
+    lanToggle.disabled = true;
+    try {
+      const r = await fetch("/api/access", {
+        method: "POST",
+        headers: authHeaders({ "Content-Type": "application/json" }),
+        body: JSON.stringify({ lan: wantLan }),
+      });
+      const body = await r.json().catch(() => ({}));
+      if (r.status === 401) {
+        lanToggle.checked = !wantLan;
+        showAuthModal("Enter the server password to change network settings.");
+        return;
+      }
+      if (!r.ok) throw new Error((body.error && body.error.message) || ("HTTP " + r.status));
+      renderAccess(body);
+      triggerSaveToast($("accessToast"), wantLan ? "LAN Enabled" : "LAN Disabled");
+    } catch (e) {
+      lanToggle.checked = !wantLan;
+      if (errEl) { errEl.textContent = String(e.message || e); errEl.style.display = "block"; }
+    } finally {
+      lanToggle.disabled = state.access.live_lan_supported === false;
+    }
+  }
+
+  async function applyServerPassword(clearMode) {
+    const errEl = $("accessErr");
+    if (errEl) { errEl.style.display = "none"; errEl.textContent = ""; }
+    const raw = clearMode ? "" : $("serverPassword").value.trim();
+    if (!clearMode && !raw) {
+      if (errEl) {
+        errEl.textContent = "Type a new password first, or click Clear to remove password protection.";
+        errEl.style.display = "block";
+      }
+      return;
+    }
+    $("savePasswordBtn").disabled = true;
+    $("clearPasswordBtn").disabled = true;
+    try {
+      const r = await fetch("/api/access", {
+        method: "POST",
+        headers: authHeaders({ "Content-Type": "application/json" }),
+        body: JSON.stringify({ password: raw }),
+      });
+      const body = await r.json().catch(() => ({}));
+      if (r.status === 401) {
+        showAuthModal("Enter the current server password before changing it.");
+        return;
+      }
+      if (!r.ok) throw new Error((body.error && body.error.message) || ("HTTP " + r.status));
+      state.serverPassword = raw;
+      saveStorage(STORAGE_KEY_PASSWORD, raw);
+      $("serverPassword").value = "";
+      renderAccess(body);
+      triggerSaveToast($("accessToast"), clearMode ? "Password Cleared" : "Password Updated");
+    } catch (e) {
+      if (errEl) { errEl.textContent = String(e.message || e); errEl.style.display = "block"; }
+    } finally {
+      $("savePasswordBtn").disabled = false;
+      $("clearPasswordBtn").disabled = false;
+    }
+  }
+
+  function showAuthModal(errMsg) {
+    if ($("appRoot")) $("appRoot").classList.add("hidden");
+    if ($("drawer")) $("drawer").classList.add("hidden");
+    const errEl = $("authModalErr");
+    if (errEl) {
+      if (errMsg) { errEl.textContent = errMsg; errEl.style.display = "block"; }
+      else { errEl.textContent = ""; errEl.style.display = "none"; }
+    }
+    $("authModal").classList.remove("hidden");
+    syncBottomLeftFoot();
+    setTimeout(() => { try { $("authModalInput").focus(); } catch (_) {} }, 20);
+  }
+
+  async function submitAuthModal() {
+    const candidate = $("authModalInput").value.trim();
+    const errEl = $("authModalErr");
+    if (!candidate) {
+      errEl.textContent = "Enter the server password.";
+      errEl.style.display = "block";
+      return;
+    }
+    $("authModalUnlockBtn").disabled = true;
+    try {
+      const r = await fetch("/api/status", { headers: { "Authorization": "Bearer " + candidate } });
+      if (r.status === 401) {
+        errEl.textContent = "Incorrect server password.";
+        errEl.style.display = "block";
+        return;
+      }
+      if (!r.ok) throw new Error("HTTP " + r.status);
+      state.serverPassword = candidate;
+      saveStorage(STORAGE_KEY_PASSWORD, candidate);
+      $("authModalInput").value = "";
+      $("authModal").classList.add("hidden");
+      if ($("appRoot")) $("appRoot").classList.remove("hidden");
+      renderStatus(await r.json());
+      await fetchCkptConfig();
+      await fetchModelDirs();
+      await fetchModels();
+    } catch (e) {
+      errEl.textContent = String(e.message || e);
+      errEl.style.display = "block";
+    } finally {
+      $("authModalUnlockBtn").disabled = false;
+    }
   }
 
   function makeThreadId() {
@@ -1828,12 +2317,21 @@
       $("ckptMaxSlots").value = cfg.max_slots != null ? cfg.max_slots : 8;
       $("ckptDir").value = cfg.ckpt_dir || cfg.default_ckpt_dir || "";
       $("ckptDir").placeholder = cfg.default_ckpt_dir || "OS cache dir";
+      if ($("defaultOutputDir")) {
+        const md = await fetch("/api/model-dirs", { headers: authHeaders() }).then(x => x.ok ? x.json() : null).catch(() => null);
+        if (md && md.default_output_dir != null) {
+          state.defaultOutputDir = md.default_output_dir;
+          $("defaultOutputDir").value = md.default_output_dir;
+        }
+      }
       syncComposerToggles();
     } catch (_) {}
   }
 
   async function saveCkptConfig() {
-    $("ckptSaveNote").textContent = "Saving…";
+    const errEl = $("ckptSaveErr");
+    if (errEl) { errEl.style.display = "none"; errEl.textContent = ""; }
+    $("saveCkptBtn").disabled = true;
     try {
       const r = await fetch("/api/ckpt-config", {
         method: "POST",
@@ -1845,13 +2343,31 @@
         }),
       });
       const body = await r.json().catch(() => ({}));
+      if (r.status === 401) {
+        showAuthModal("Enter the server password to save defaults.");
+        return;
+      }
       if (!r.ok) throw new Error((body.error && body.error.message) || ("HTTP " + r.status));
+      if ($("defaultOutputDir")) {
+        const nextDefaultOut = $("defaultOutputDir").value.trim();
+        const r2 = await fetch("/api/model-dirs", {
+          method: "POST",
+          headers: authHeaders({ "Content-Type": "application/json" }),
+          body: JSON.stringify({ default_output_dir: nextDefaultOut }),
+        });
+        if (!r2.ok) {
+          const b2 = await r2.json().catch(() => ({}));
+          throw new Error((b2.error && b2.error.message) || ("HTTP " + r2.status));
+        }
+        state.defaultOutputDir = nextDefaultOut;
+      }
       state.ckptConfig = body;
-      $("ckptSaveNote").textContent = "Saved";
-      setTimeout(() => { if ($("ckptSaveNote").textContent === "Saved") $("ckptSaveNote").textContent = ""; }, 2000);
+      triggerSaveToast($("ckptSaveToast"), "Default Settings Updated");
       await fetchStatus();
     } catch (e) {
-      $("ckptSaveNote").textContent = String(e.message || e);
+      if (errEl) { errEl.textContent = String(e.message || e); errEl.style.display = "block"; }
+    } finally {
+      $("saveCkptBtn").disabled = false;
     }
   }
 
@@ -2115,6 +2631,7 @@
   async function fetchModels() {
     try {
       const r = await fetch("/api/models", { headers: authHeaders() });
+      if (r.status === 401) { showAuthModal(""); return; }
       if (!r.ok) throw new Error("GET /api/models failed: " + r.status);
       const data = await r.json();
       state.models = Array.isArray(data) ? data : (data.models || data.data || []);
@@ -2146,6 +2663,7 @@
     $("viewLanding").classList.toggle("hidden", name !== "landing");
     $("viewQuantize").classList.toggle("hidden", name !== "quantize");
     $("viewChat").classList.toggle("hidden", name !== "chat");
+    syncBottomLeftFoot();
     if (name === "quantize") {
       fetchQuantOptions($("quantModelSelect").value || "", $("quantSourceDir").value.trim());
     }
@@ -2188,6 +2706,8 @@
       const r = await fetch("/api/model-dirs", { headers: authHeaders() });
       if (!r.ok) return;
       const d = await r.json();
+      state.modelDirs = Array.isArray(d.model_dirs) ? d.model_dirs : [];
+      if (d.default_output_dir != null) state.defaultOutputDir = d.default_output_dir;
       const dirEl = $("landingLastDir");
       if (dirEl) {
         dirEl.textContent = d.last_model_dir_display || "No directory added";
@@ -2214,6 +2734,7 @@
       const body = await r.json().catch(() => ({}));
       if (!r.ok) throw new Error((body.error && body.error.message) || ("HTTP " + r.status));
       if (Array.isArray(body.models)) state.models = body.models;
+      if (Array.isArray(body.model_dirs)) state.modelDirs = body.model_dirs;
       $("landingLastDir").textContent = body.last_model_dir_display || trimmed;
       $("landingLastDir").title = body.last_model_dir || trimmed;
       $("landingDirInput").value = "";
@@ -2230,8 +2751,16 @@
 
   function suggestQuantOutputDir(srcPath) {
     if (!srcPath) return "";
-    const norm = srcPath.replace(/\\/g, "/").replace(/\/+$/, "");
-    return norm + "-bitlock";
+    const sep = srcPath.includes("\\") ? "\\" : "/";
+    const trimmed = srcPath.replace(/[\\/]+$/, "");
+    const defOut = (state.defaultOutputDir || "").trim().replace(/[\\/]+$/, "");
+    if (defOut) {
+      const outSep = defOut.includes("\\") ? "\\" : sep;
+      const parts = trimmed.split(/[\\/]/).filter(Boolean);
+      const baseName = parts.length ? parts[parts.length - 1] : "model";
+      return defOut + outSep + baseName + "-bitlock";
+    }
+    return trimmed + "-bitlock";
   }
 
   async function fetchQuantOptions(modelId, sourceDir) {
@@ -2260,7 +2789,8 @@
         srcs.forEach((m) => {
           const opt = document.createElement("option");
           opt.value = m.id;
-          opt.textContent = (m.display_location || m.display_name || m.id) + " (" + String(m.native_dtype || "").toUpperCase() + ")";
+          const dtLbl = String(m.source_dtype || m.native_dtype || "").toUpperCase();
+          opt.textContent = (m.display_location || m.display_name || m.id) + (dtLbl ? (" (" + dtLbl + ")") : "");
           opt.setAttribute("data-path", m.path || "");
           mSel.appendChild(opt);
         });
@@ -2333,6 +2863,7 @@
             const rec = document.createElement("span");
             rec.className = "q-rec";
             rec.textContent = "Rec";
+            if (opt.recommendation_reason) rec.title = opt.recommendation_reason;
             lbl.appendChild(rec);
           }
           sec.appendChild(lbl);
@@ -2340,13 +2871,20 @@
         host.appendChild(sec);
       });
 
+      const recMeta = $("quantRecMeta");
+      if (recMeta) {
+        const st = data.benchmark_status || "unbenchmarked";
+        const note = data.benchmark_note || "";
+        const ts = data.benchmark_timestamp ? (" · " + data.benchmark_timestamp) : "";
+        recMeta.textContent = note ? (st.toUpperCase() + ts + " — " + note) : st.toUpperCase();
+      }
       const recHost = $("quantRecList");
       if (recHost) {
         recHost.innerHTML = "";
-        const selDt = (data.selected_model && String(data.selected_model.native_dtype || "").toUpperCase()) || "";
+        const selDt = (data.selected_model && String(data.selected_model.source_dtype || data.selected_model.native_dtype || "").toUpperCase()) || "";
         (data.recommended_formats || []).forEach((item) => {
           const row = document.createElement("div");
-          const isMatch = selDt && item.input_dtype.toUpperCase() === selDt;
+          const isMatch = selDt && String(item.input_dtype || "").toUpperCase() === selDt;
           row.className = "q-rec-row" + (isMatch ? " active" : "");
           const dt = document.createElement("span");
           dt.className = "q-rec-dt";
@@ -2355,6 +2893,12 @@
           const name = document.createElement("div");
           name.style.fontWeight = isMatch ? "600" : "500";
           name.textContent = item.format_label;
+          if (item.status) {
+            const tag = document.createElement("span");
+            tag.className = "q-rec-tag " + String(item.status).toLowerCase();
+            tag.textContent = item.status;
+            name.appendChild(tag);
+          }
           const desc = document.createElement("div");
           desc.className = "q-rec-desc";
           desc.textContent = item.reason;
@@ -2414,7 +2958,6 @@
     const disabledDtypes = [];
     const enabledDtypes = [];
     const formatIds = [];
-    let bitwiseStrict = false;
     let rooflinePassthrough = false;
     document.querySelectorAll("#quantGroups input[type=checkbox]").forEach((cb) => {
       const id = cb.getAttribute("data-quant-id") || "";
@@ -2426,8 +2969,6 @@
         else disabledDtypes.push(flag);
       } else if (fid != null && !cb.disabled && cb.checked) {
         formatIds.push(parseInt(fid, 10));
-      } else if (id === "mode:bitwise_strict" && cb.checked) {
-        bitwiseStrict = true;
       } else if (id === "mode:roofline_passthrough" && cb.checked) {
         rooflinePassthrough = true;
       }
@@ -2441,7 +2982,6 @@
           output: outputPath,
           format: $("quantFormatSelect").value,
           max_memory: $("quantMaxMem").value.trim() || "auto",
-          bitwise_strict: bitwiseStrict,
           roofline_passthrough: rooflinePassthrough,
           disabled_dtypes: disabledDtypes,
           enabled_dtypes: enabledDtypes,
@@ -2466,9 +3006,21 @@
   async function fetchStatus() {
     try {
       const r = await fetch("/api/status", { headers: authHeaders() });
-      if (!r.ok) return;
+      if (r.status === 401) {
+        showAuthModal("");
+        return;
+      }
+      if (!r.ok) {
+        if ($("appRoot")) $("appRoot").classList.remove("hidden");
+        return;
+      }
+      $("authModal").classList.add("hidden");
+      if ($("appRoot")) $("appRoot").classList.remove("hidden");
       renderStatus(await r.json());
-    } catch (_) { renderStatus(null); }
+    } catch (_) {
+      if ($("appRoot")) $("appRoot").classList.remove("hidden");
+      renderStatus(null);
+    }
   }
 
   function applyModelSelection() {
@@ -2477,7 +3029,7 @@
     saveStorage(STORAGE_KEY_LAST_MODEL, id);
     const m = selectedModel();
     const saved = state.settings[id];
-    writeSettingsToForm(saved ? Object.assign(defaultParamsFor(m), saved) : defaultParamsFor(m));
+    writeSettingsToForm(mergeModelAndSavedParams(m, saved));
     renderBadges();
     syncLoadPill();
     syncComposerToggles();
@@ -2584,7 +3136,7 @@
       stream: true,
       stream_options: { include_usage: true },
       temperature: s.temperature,
-      top_p: Number.isNaN(s.top_p) ? 1 : s.top_p,
+      top_p: s.top_p,
       top_k: s.top_k,
       min_p: s.min_p,
       repetition_penalty: s.repetition_penalty,
@@ -2593,7 +3145,10 @@
       use_disk_cache: !!t.diskCache,
     };
     if (isEffort && t.effort) payload.reasoning_effort = t.effort;
-    if (s.seed !== "") payload.seed = parseInt(s.seed, 10);
+    if (s.seed !== "") {
+      const seedNum = Number(s.seed);
+      if (Number.isSafeInteger(seedNum) && seedNum >= 0) payload.seed = seedNum;
+    }
     if (stops.length) payload.stop = stops;
 
     const assistantMsg = { role: "assistant", content: "", reasoning_content: "", tool_calls: [], usage: null };
@@ -2705,16 +3260,19 @@
     }
     lastMobile = isMobile;
     updateBackdrop();
+    syncBottomLeftFoot();
   }
   function updateBackdrop() {
     if (window.innerWidth > 860) { $("backdrop").classList.remove("show"); return; }
-    const open = !$("sidebar").classList.contains("hidden") || !$("drawer").classList.contains("hidden");
+    const sidebarOpen = !$("viewChat").classList.contains("hidden") && !$("sidebar").classList.contains("hidden");
+    const open = sidebarOpen || !$("drawer").classList.contains("hidden");
     $("backdrop").classList.toggle("show", open);
   }
   function closeOverlays() {
     $("sidebar").classList.add("hidden");
     $("drawer").classList.add("hidden");
     updateBackdrop();
+    syncBottomLeftFoot();
   }
 
   // Hydrate persisted state
@@ -2740,7 +3298,8 @@
       }
     });
   }
-  $("apiKey").value = loadStorage(STORAGE_KEY_APIKEY, "") || "";
+  const storedPw = loadStorage(STORAGE_KEY_PASSWORD, null);
+  state.serverPassword = storedPw != null ? String(storedPw) : (loadStorage(STORAGE_KEY_LEGACY_APIKEY, "") || "");
   const savedTheme = loadStorage(STORAGE_KEY_THEME, null);
   if (savedTheme && typeof savedTheme === "object") {
     state.theme = {
@@ -2766,12 +3325,15 @@
     $("sidebar").classList.toggle("hidden");
     if (window.innerWidth <= 860) $("drawer").classList.add("hidden");
     updateBackdrop();
+    syncBottomLeftFoot();
   };
-  $("settingsBtn").onclick = () => {
+  function toggleSettingsDrawer() {
     $("drawer").classList.toggle("hidden");
     if (window.innerWidth <= 860) $("sidebar").classList.add("hidden");
     updateBackdrop();
-  };
+  }
+  $("settingsBtn").onclick = toggleSettingsDrawer;
+  $("landingSettingsBtn").onclick = toggleSettingsDrawer;
   $("closeDrawerBtn").onclick = () => { $("drawer").classList.add("hidden"); updateBackdrop(); };
   $("backdrop").onclick = closeOverlays;
   window.addEventListener("resize", handleResize);
@@ -2822,7 +3384,147 @@
     if (ev.key === "Escape" && !$("confirmModal").classList.contains("hidden")) {
       closeConfirmModal();
     }
+    if (ev.key === "Escape" && !$("dirPickerModal").classList.contains("hidden")) {
+      closeDirPicker();
+    }
   });
+
+  const ICON_FOLDER = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" style="flex:0 0 14px;opacity:0.7;"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/></svg>';
+  const dirPickerState = {
+    currentPath: "",
+    parentPath: null,
+    canSelectCurrent: false,
+    onSelect: null,
+  };
+
+  function closeDirPicker() {
+    $("dirPickerModal").classList.add("hidden");
+    dirPickerState.onSelect = null;
+  }
+
+  async function loadDirPicker(targetPath, exact) {
+    const msgEl = $("dirPickerMsg");
+    const listEl = $("dirPickerList");
+    msgEl.style.color = "var(--text-3)";
+    msgEl.textContent = "Loading…";
+    listEl.innerHTML = '<div class="dir-empty">Loading folders…</div>';
+    const qs = new URLSearchParams();
+    if (targetPath !== null && targetPath !== undefined) {
+      qs.set("path", String(targetPath));
+    }
+    if ($("dirPickerShowHidden").checked) qs.set("show_hidden", "1");
+    if (exact) qs.set("exact", "1");
+    try {
+      const r = await fetch("/api/browse-dirs" + (qs.toString() ? ("?" + qs.toString()) : ""), {
+        headers: authHeaders(),
+      });
+      const body = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error((body.error && body.error.message) || ("HTTP " + r.status));
+      dirPickerState.currentPath = body.current_path || "";
+      dirPickerState.parentPath = body.parent_path !== undefined ? body.parent_path : null;
+      dirPickerState.canSelectCurrent = !!body.can_select_current;
+
+      $("dirPickerPathInput").value = body.current_path || "";
+      $("dirPickerPathInput").placeholder = body.display_path || "Directory path";
+      $("dirPickerUpBtn").disabled = dirPickerState.parentPath === null;
+      $("dirPickerSelectBtn").disabled = !dirPickerState.canSelectCurrent;
+
+      const rootsHost = $("dirPickerRoots");
+      rootsHost.innerHTML = "";
+      const seenRoots = new Set();
+      const addRootChip = (label, pathVal) => {
+        const key = String(pathVal);
+        if (seenRoots.has(key)) return;
+        seenRoots.add(key);
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "dir-root-btn";
+        btn.textContent = label;
+        btn.title = pathVal || label;
+        btn.onclick = () => loadDirPicker(pathVal, false);
+        rootsHost.appendChild(btn);
+      };
+      (body.roots || []).forEach((rt) => addRootChip(rt.label, rt.path));
+      (state.modelDirs || []).forEach((md) => {
+        if (md && md.path) addRootChip(md.display || md.path, md.path);
+      });
+
+      listEl.innerHTML = "";
+      const entries = body.entries || [];
+      if (!entries.length) {
+        listEl.innerHTML = '<div class="dir-empty">No subfolders in this directory.</div>';
+      } else {
+        entries.forEach((ent) => {
+          const row = document.createElement("button");
+          row.type = "button";
+          row.className = "dir-entry";
+          row.title = ent.path || ent.name;
+          row.innerHTML = ICON_FOLDER;
+          const nm = document.createElement("span");
+          nm.className = "dir-entry-name";
+          nm.textContent = ent.name;
+          row.appendChild(nm);
+          if (ent.has_safetensors) {
+            const tag = document.createElement("span");
+            tag.className = "dir-entry-tag";
+            tag.textContent = "safetensors";
+            row.appendChild(tag);
+          }
+          row.onclick = () => loadDirPicker(ent.path, true);
+          listEl.appendChild(row);
+        });
+      }
+
+      if (body.notice) {
+        msgEl.textContent = body.notice;
+      } else if (body.truncated) {
+        msgEl.textContent = "Showing first " + entries.length + " folders.";
+      } else {
+        msgEl.textContent = entries.length + (entries.length === 1 ? " folder" : " folders");
+      }
+    } catch (e) {
+      msgEl.style.color = "var(--danger-fg)";
+      msgEl.textContent = String(e.message || e);
+      listEl.innerHTML = '<div class="dir-empty">Could not read directory.</div>';
+    }
+  }
+
+  function openDirPicker(title, initialPath, onSelect) {
+    $("dirPickerTitle").textContent = title || "Select Directory";
+    dirPickerState.onSelect = onSelect;
+    $("dirPickerModal").classList.remove("hidden");
+    const seed = String(initialPath || "").trim();
+    loadDirPicker(seed ? seed : null, false);
+  }
+
+  $("dirPickerCloseBtn").onclick = closeDirPicker;
+  $("dirPickerCancelBtn").onclick = closeDirPicker;
+  $("dirPickerModal").onclick = (ev) => {
+    if (ev.target === $("dirPickerModal")) closeDirPicker();
+  };
+  $("dirPickerUpBtn").onclick = () => {
+    if (dirPickerState.parentPath !== null) loadDirPicker(dirPickerState.parentPath, false);
+  };
+  $("dirPickerGoBtn").onclick = () => {
+    const raw = $("dirPickerPathInput").value.trim();
+    loadDirPicker(raw, raw.length > 0);
+  };
+  $("dirPickerPathInput").addEventListener("keydown", (ev) => {
+    if (ev.key === "Enter") {
+      ev.preventDefault();
+      $("dirPickerGoBtn").click();
+    }
+  });
+  $("dirPickerShowHidden").onchange = () => {
+    loadDirPicker(dirPickerState.currentPath || null, false);
+  };
+  $("dirPickerSelectBtn").onclick = () => {
+    if (!dirPickerState.canSelectCurrent || !dirPickerState.currentPath) return;
+    const chosen = dirPickerState.currentPath;
+    const cb = dirPickerState.onSelect;
+    closeDirPicker();
+    if (cb) cb(chosen);
+  };
 
   $("diskCacheBtn").onclick = () => {
     const t = currentThread();
@@ -2862,14 +3564,50 @@
   };
   $("resetParamsBtn").onclick = () => {
     writeSettingsToForm(defaultParamsFor(selectedModel()));
-    persistCurrentSettings();
+    persistCurrentSettings(false);
   };
-  $("apiKey").onchange = () => saveStorage(STORAGE_KEY_APIKEY, $("apiKey").value.trim());
+  $("rollSeedBtn").onclick = () => {
+    let val = 0;
+    if (window.crypto && typeof window.crypto.getRandomValues === "function") {
+      const buf = new Uint32Array(1);
+      window.crypto.getRandomValues(buf);
+      val = buf[0];
+    } else {
+      val = Math.floor(Math.random() * 2147483647);
+    }
+    $("seed").value = String(val);
+    persistCurrentSettings(true);
+  };
+  $("lanToggle").onchange = toggleLanAccess;
+  $("savePasswordBtn").onclick = () => applyServerPassword(false);
+  $("clearPasswordBtn").onclick = () => applyServerPassword(true);
+  $("serverPassword").addEventListener("keydown", (ev) => {
+    if (ev.key === "Enter") { ev.preventDefault(); applyServerPassword(false); }
+  });
+  $("authModalUnlockBtn").onclick = submitAuthModal;
+  $("authModalInput").addEventListener("keydown", (ev) => {
+    if (ev.key === "Enter") { ev.preventDefault(); submitAuthModal(); }
+  });
+  document.querySelectorAll("[data-logout-btn]").forEach((btn) => {
+    btn.onclick = logoutServer;
+  });
 
+  const SAMPLING_FIELD_IDS = new Set(["temperature", "topP", "topK", "minP", "repPenalty", "seed"]);
   [
     "maxSeqLen", "kvDtype", "useGraph", "systemPrompt", "temperature",
     "topP", "topK", "minP", "repPenalty", "maxTokens", "seed", "stopSeq",
-  ].forEach((id) => $(id).addEventListener("change", persistCurrentSettings));
+  ].forEach((id) => $(id).addEventListener("change", () => persistCurrentSettings(SAMPLING_FIELD_IDS.has(id) ? true : undefined)));
+  ["temperature", "topP", "topK", "seed"].forEach((id) =>
+    $(id).addEventListener("input", () => {
+      updateSamplingModeHint();
+      if (state.selectedModelId) {
+        const next = readSettingsFromForm();
+        next.sampling_user_override = true;
+        state.settings[state.selectedModelId] = next;
+        saveStorage(STORAGE_KEY_SETTINGS, state.settings);
+      }
+    })
+  );
   $("maxSeqLen").addEventListener("input", updateVramBox);
   $("promptInput").addEventListener("input", autoGrowTextarea);
   $("promptInput").addEventListener("keydown", (ev) => {
@@ -2883,10 +3621,37 @@
     bar.classList.toggle("hidden");
     if (!bar.classList.contains("hidden")) $("landingDirInput").focus();
   };
+  $("landingDirBrowseBtn").onclick = () => {
+    openDirPicker("Select Model Directory", $("landingDirInput").value, (chosen) => {
+      $("landingDirInput").value = chosen;
+      $("landingDirInput").focus();
+    });
+  };
   $("landingDirSaveBtn").onclick = () => addModelDir($("landingDirInput").value);
   $("landingDirInput").addEventListener("keydown", (ev) => {
     if (ev.key === "Enter") { ev.preventDefault(); addModelDir($("landingDirInput").value); }
   });
+  $("quantSourceBrowseBtn").onclick = () => {
+    openDirPicker("Select Source Model Directory", $("quantSourceDir").value, (chosen) => {
+      $("quantSourceDir").value = chosen;
+      fetchQuantOptions("", chosen);
+    });
+  };
+  $("quantOutputBrowseBtn").onclick = () => {
+    openDirPicker("Select Output Directory", $("quantOutputDir").value, (chosen) => {
+      $("quantOutputDir").value = chosen;
+    });
+  };
+  $("ckptDirBrowseBtn").onclick = () => {
+    openDirPicker("Select Disk KV Cache Directory", $("ckptDir").value, (chosen) => {
+      $("ckptDir").value = chosen;
+    });
+  };
+  $("defaultOutputDirBrowseBtn").onclick = () => {
+    openDirPicker("Select Default Quantize Output Directory", $("defaultOutputDir").value, (chosen) => {
+      $("defaultOutputDir").value = chosen;
+    });
+  };
   $("goNewChatBtn").onclick = async () => {
     const chosenId = $("landingModelSelect").value;
     if (chosenId) {
@@ -2929,7 +3694,11 @@
     await fetch("/api/quantize/cancel", { method: "POST", headers: authHeaders() }).catch(() => {});
   };
 
-  fetchCkptConfig().then(fetchModelDirs).then(fetchStatus).then(fetchModels);
+  fetchStatus().then(() => {
+    if ($("authModal").classList.contains("hidden")) {
+      return fetchCkptConfig().then(fetchModelDirs).then(fetchModels);
+    }
+  });
 })();
 </script>
 </body>

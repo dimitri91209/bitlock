@@ -6,6 +6,7 @@
 //!
 //! Used by: `crate::cli::commands_serve`, `crate::cli::commands_update`, and integration tests.
 
+pub mod fs_browser;
 pub mod http;
 pub mod kv_disk_cache;
 pub mod model_metadata;
@@ -13,8 +14,8 @@ pub mod openai_api;
 pub mod tokenizer;
 pub mod tool_parser;
 
-/// Compile-time BitLock crate version.
-pub const BITLOCK_VERSION: &str = env!("CARGO_PKG_VERSION");
+/// Compile-time BitLock version ingested from repo root `VERSION`.
+pub const BITLOCK_VERSION: &str = env!("BITLOCK_VERSION");
 
 /// Compile-time vendored `tokenizers` version extracted from `engine/Cargo.lock`.
 pub const TOKENIZERS_VERSION: &str = env!("BITLOCK_DEP_TOKENIZERS_VERSION");

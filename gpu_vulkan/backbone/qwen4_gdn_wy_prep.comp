@@ -1,0 +1,227 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 BitLock Maintainers & Contributors
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#extension GL_EXT_control_flow_attributes : require
+#if BITLOCK_VK_USE_INT64 == 1
+#extension GL_ARB_gpu_shader_int64 : require
+#extension GL_EXT_shader_subgroup_extended_types_int64 : require
+#endif
+
+// gpu_vulkan/backbone/qwen4_gdn_wy_prep.comp — Qwen4-Exp GDN Chunked WY Pass 1
+// (K_CHUNK = 16, LDS <= 14,336 B <= 16,384 B Core13 cap, SpecId 0..5, Core13 + Full).
+//
+// Backed by: L1 `Qwen4GdnSpec.lean::gdn_wy_prep_sint8_k128_i32_exact`.
+// Computes per (chunk, value_head):
+//   - Double-buffered causal depthwise conv1d + SiLU into LDS Q/K/V (`12,288 B`).
+//   - Exact l2norm on Q (with `1/sqrt(128)`) and K.
+//   - Pure-integer SINT8 `K=128` Gram dots for `G_kk = tril(K K^T)` & `G_qk = tril(Q K^T)`
+//     (`|dot| <= 2,064,512 < 2^21`, exact `i32`!), plus `T_wy = (I + diag(beta) * G_kk)^{-1}`.
+// Calls: `qwen4_gdn_common.glsl`, `subgroup_ops.glsl`.
+
+#include "subgroup_ops.glsl"
+#include "qwen4_gdn_common.glsl"
+
+BITLOCK_VK_DECLARE_LOCAL_SIZE_1D()
+
+layout(set = 0, binding = 0, std430) readonly  buffer StridedProjBuf  { uint data[]; } proj_in;
+layout(set = 0, binding = 1, std430) readonly  buffer ConvWeightBuf   { uint data[]; } conv_w;
+layout(set = 0, binding = 2, std430) readonly  buffer ConvStateInBuf  { uint data[]; } conv_in;
+layout(set = 0, binding = 3, std430) readonly  buffer DecayParamsBuf  { uint data[]; } decay_params;
+layout(set = 0, binding = 4, std430) buffer WyQkvOutBuf               { float data[]; } wy_qkv_out;
+layout(set = 0, binding = 5, std430) buffer WyMatOutBuf               { float data[]; } wy_mat_out; // T_wy[16,16] | G_qk[16,16] | g[16] | beta[16]
+
+layout(push_constant) uniform Qwen4GdnWyPrepPush {
+    uint num_tokens;
+    uint num_chunks;
+    uint token_offset;
+    uint in_base_u32;
+    float rms_eps;
+    float inv_sqrt_d;
+    uint reserved0;
+    uint reserved1;
+} pc;
+
+// Exact 14,336 B LDS budget (L1 theorem: 3*16*128*2 + 2*16*16*4 = 14,336 <= 16,384).
+shared uint s_q_bf16[16 * 64];     // 4,096 B
+shared uint s_k_bf16[16 * 64];     // 4,096 B
+shared uint s_v_bf16[16 * 64];     // 4,096 B
+shared int  s_g_kk_i32[16 * 16];   // 1,024 B
+shared float s_t_wy[16 * 16];      // 1,024 B
+
+uint load_bf16_proj(uint tok_idx, uint ch) {
+    uvec2 off = qwen4_u64_mul_u32(tok_idx, QWEN4_GDN_STRIDED_IN >> 1u);
+    return qwen4_load_bf16_u16(proj_in.data[pc.in_base_u32 + off.x + (ch >> 1u)], ch & 1u);
+}
+
+uint load_conv_w(uint ch, uint tap) {
+    uint elem = ch * QWEN4_GDN_CONV_WIDTH + tap;
+    return qwen4_load_bf16_u16(conv_w.data[elem >> 1u], elem & 1u);
+}
+
+uint load_conv_hist(uint hist_row, uint ch) {
+    uint elem = hist_row * QWEN4_GDN_QKV_CHANNELS + ch;
+    return qwen4_load_bf16_u16(conv_in.data[elem >> 1u], elem & 1u);
+}
+
+float eval_causal_conv_silu(int abs_tok, uint ch) {
+    StickyAccI64 sum = sticky_acc_i64_zero();
+    for (uint tap = 0u; tap < 4u; ++tap) {
+        int src = abs_tok - int(3u - tap);
+        uint x_b16;
+        if (src < 0) {
+            x_b16 = load_conv_hist(uint(int(QWEN4_GDN_CONV_HISTORY) + src), ch);
+        } else {
+            x_b16 = load_bf16_proj(uint(src), ch);
+        }
+        sum = sticky_acc_i64_merge(sum, qwen4_sticky_bf16_prod(x_b16, load_conv_w(ch, tap)));
+    }
+    return qwen4_silu_f32(uintBitsToFloat(qwen4_sticky_to_f32_bits(sum)));
+}
+
+void main() {
+    uint chunk_idx = gl_WorkGroupID.x;
+    uint vh        = gl_WorkGroupID.y;
+    uint lid       = gl_LocalInvocationID.x;
+    if (chunk_idx >= pc.num_chunks || vh >= QWEN4_GDN_VALUE_HEADS) return;
+
+    uint kh = vh / QWEN4_GDN_GQA_RATIO;
+    uint tok0 = chunk_idx * QWEN4_GDN_CHUNK_TOKENS;
+    uint chunk_len = min(QWEN4_GDN_CHUNK_TOKENS, pc.num_tokens - tok0);
+
+    uint q_ch_base = kh * QWEN4_GDN_HEAD_DIM;
+    uint k_ch_base = QWEN4_GDN_KEY_HEADS * QWEN4_GDN_HEAD_DIM + kh * QWEN4_GDN_HEAD_DIM;
+    uint v_ch_base = (QWEN4_GDN_KEY_HEADS * 2u) * QWEN4_GDN_HEAD_DIM + vh * QWEN4_GDN_HEAD_DIM;
+
+    float a_log   = qwen4_bf16_to_f32_exact(qwen4_load_bf16_u16(decay_params.data[vh >> 1u], vh & 1u));
+    uint dt_idx   = QWEN4_GDN_VALUE_HEADS + vh;
+    float dt_bias = qwen4_bf16_to_f32_exact(qwen4_load_bf16_u16(decay_params.data[dt_idx >> 1u], dt_idx & 1u));
+
+    // 1. Fill LDS Q/K/V packed BF16 pairs using a single call site of eval_causal_conv_silu
+    //    (prevents 6x inlined sticky_acc_i64_merge explosion / VGPR spill).
+    for (uint i = lid; i < 16u * 64u; i += BITLOCK_VK_SPEC_LOCAL_SIZE_X) {
+        uint row = i >> 6u;
+        uint p   = i & 63u;
+        uint c0  = p << 1u;
+        if (row < chunk_len) {
+            int t_abs = int(tok0 + row);
+            uint packed_q = 0u;
+            uint packed_k = 0u;
+            uint packed_v = 0u;
+            [[dont_unroll]]
+            for (uint item = 0u; item < 6u; ++item) {
+                uint kind = item >> 1u;
+                uint par  = item & 1u;
+                uint ch_base = (kind == 0u) ? q_ch_base : ((kind == 1u) ? k_ch_base : v_ch_base);
+                uint b16 = f32_bits_to_bf16_rne_int(floatBitsToUint(eval_causal_conv_silu(t_abs, ch_base + c0 + par))) & 0xFFFFu;
+                uint shifted = b16 << (par << 4u);
+                if (kind == 0u) packed_q |= shifted;
+                else if (kind == 1u) packed_k |= shifted;
+                else packed_v |= shifted;
+            }
+            s_q_bf16[i] = packed_q;
+            s_k_bf16[i] = packed_k;
+            s_v_bf16[i] = packed_v;
+        } else {
+            s_q_bf16[i] = 0u;
+            s_k_bf16[i] = 0u;
+            s_v_bf16[i] = 0u;
+        }
+    }
+    barrier();
+
+    // 2. Write normalized Q, K, V to global buffer & compute pure-integer SINT8 G_kk/G_qk.
+    uint mat_stride = 16u * 16u * 2u + 32u;
+    uint mat_base   = (chunk_idx * QWEN4_GDN_VALUE_HEADS + vh) * mat_stride;
+    uint qkv_base   = (chunk_idx * QWEN4_GDN_VALUE_HEADS + vh) * (3u * 16u * 128u);
+
+    if (lid < 16u) {
+        uint row = lid;
+        float q_sq = 0.0;
+        float k_sq = 0.0;
+        [[dont_unroll]]
+        for (uint p = 0u; p < 64u; ++p) {
+            uint qp = s_q_bf16[row * 64u + p];
+            uint kp = s_k_bf16[row * 64u + p];
+            float q0 = qwen4_bf16_to_f32_exact(qp & 0xFFFFu);
+            float q1 = qwen4_bf16_to_f32_exact(qp >> 16u);
+            float k0 = qwen4_bf16_to_f32_exact(kp & 0xFFFFu);
+            float k1 = qwen4_bf16_to_f32_exact(kp >> 16u);
+            q_sq += q0 * q0 + q1 * q1;
+            k_sq += k0 * k0 + k1 * k1;
+        }
+        float q_inv = inversesqrt(q_sq + pc.rms_eps) * pc.inv_sqrt_d;
+        float k_inv = inversesqrt(k_sq + pc.rms_eps);
+        [[dont_unroll]]
+        for (uint p = 0u; p < 64u; ++p) {
+            uint c0 = p << 1u;
+            uint qp = s_q_bf16[row * 64u + p];
+            uint kp = s_k_bf16[row * 64u + p];
+            uint vp = s_v_bf16[row * 64u + p];
+            wy_qkv_out.data[qkv_base + row * 128u + c0]       = qwen4_bf16_to_f32_exact(qp & 0xFFFFu) * q_inv;
+            wy_qkv_out.data[qkv_base + row * 128u + c0 + 1u]  = qwen4_bf16_to_f32_exact(qp >> 16u) * q_inv;
+            wy_qkv_out.data[qkv_base + 2048u + row * 128u + c0]      = qwen4_bf16_to_f32_exact(kp & 0xFFFFu) * k_inv;
+            wy_qkv_out.data[qkv_base + 2048u + row * 128u + c0 + 1u] = qwen4_bf16_to_f32_exact(kp >> 16u) * k_inv;
+            wy_qkv_out.data[qkv_base + 4096u + row * 128u + c0]      = qwen4_bf16_to_f32_exact(vp & 0xFFFFu);
+            wy_qkv_out.data[qkv_base + 4096u + row * 128u + c0 + 1u] = qwen4_bf16_to_f32_exact(vp >> 16u);
+        }
+        if (row < chunk_len) {
+            float a_val = qwen4_bf16_to_f32_exact(load_bf16_proj(tok0 + row, QWEN4_GDN_A_OFFSET + vh));
+            float b_val = qwen4_bf16_to_f32_exact(load_bf16_proj(tok0 + row, QWEN4_GDN_B_OFFSET + vh));
+            wy_mat_out.data[mat_base + 512u + row]       = exp(-exp(a_log) * qwen4_softplus_f32(a_val + dt_bias));
+            wy_mat_out.data[mat_base + 528u + row]       = qwen4_sigmoid_f32(b_val);
+        } else {
+            wy_mat_out.data[mat_base + 512u + row] = 1.0;
+            wy_mat_out.data[mat_base + 528u + row] = 0.0;
+        }
+    }
+    barrier();
+
+    // 3. Exact pure-integer SINT8 K=128 Gram matrix (G_kk) — |dot| <= 2,064,512 < 2^21 (L1).
+    if (lid < 256u) {
+        uint r = lid >> 4u;
+        uint c = lid & 15u;
+        int acc_kk = 0;
+        int acc_qk = 0;
+        if (c <= r && r < chunk_len) {
+            [[dont_unroll]]
+            for (uint d = 0u; d < 128u; ++d) {
+                float kr = wy_qkv_out.data[qkv_base + 2048u + r * 128u + d];
+                float kc = wy_qkv_out.data[qkv_base + 2048u + c * 128u + d];
+                float qr = wy_qkv_out.data[qkv_base + r * 128u + d];
+                int kr_s8 = qwen4_quant_f32_to_s8_sym(kr, 127.0);
+                int kc_s8 = qwen4_quant_f32_to_s8_sym(kc, 127.0);
+                int qr_s8 = qwen4_quant_f32_to_s8_sym(qr, 127.0);
+                acc_kk += kr_s8 * kc_s8;
+                acc_qk += qr_s8 * kc_s8;
+            }
+        }
+        s_g_kk_i32[lid] = acc_kk;
+        wy_mat_out.data[mat_base + 256u + lid] = float(acc_qk) * (1.0 / (127.0 * 127.0));
+        s_t_wy[lid] = (r == c) ? 1.0 : 0.0;
+    }
+    barrier();
+
+    // 4. Lower-triangular forward substitution T_wy = (I + diag(beta) * strict_tril(G_kk))^-1.
+    if (lid == 0u) {
+        float inv_sq = 1.0 / (127.0 * 127.0);
+        for (uint r = 0u; r < chunk_len; ++r) {
+            float beta_r = wy_mat_out.data[mat_base + 528u + r];
+            for (uint c = 0u; c < r; ++c) {
+                float acc = 0.0;
+                for (uint m = c; m < r; ++m) {
+                    acc += float(s_g_kk_i32[r * 16u + m]) * inv_sq * s_t_wy[m * 16u + c];
+                }
+                s_t_wy[r * 16u + c] = -beta_r * acc;
+            }
+        }
+    }
+    barrier();
+    if (lid < 256u) {
+        wy_mat_out.data[mat_base + lid] = s_t_wy[lid];
+    }
+}

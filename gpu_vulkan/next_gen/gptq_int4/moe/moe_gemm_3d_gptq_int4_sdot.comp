@@ -1,0 +1,14 @@
+// SPDX-License-Identifier: Apache-2.0
+// Universal Vulkan 1.3+ Subgroup-Agnostic Tier B (OpSDot) Direct-Route 3D MoE GEMM
+// for `FormatId::GptqInt4SplitThreeBitCore = 13`.
+//   Used by: engine/src/next_gen_runtime/gptq_int4_split_three_bit_core/moe_dispatch.rs
+//   Calls:   gptq_int4_moe_tier_bc.glsl (single-definition shared Tier B/C body)
+#version 460
+#extension GL_KHR_shader_subgroup_basic      : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle    : require
+#extension GL_EXT_integer_dot_product        : require
+#extension GL_EXT_control_flow_attributes    : require
+
+#define GPTQ_MOE_DOT4_I8(packed_a, packed_b) dotPacked4x8EXT(int(packed_a), int(packed_b))
+#include "gptq_int4_moe_tier_bc.glsl"

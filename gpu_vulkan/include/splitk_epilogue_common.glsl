@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 BitLock Maintainers & Contributors
-#ifndef LSI4_GPU_VULKAN_SPLITK_EPILOGUE_COMMON_GLSL
-#define LSI4_GPU_VULKAN_SPLITK_EPILOGUE_COMMON_GLSL
+#ifndef BITLOCK_GPU_VULKAN_SPLITK_EPILOGUE_COMMON_GLSL
+#define BITLOCK_GPU_VULKAN_SPLITK_EPILOGUE_COMMON_GLSL
 
 // gpu_vulkan/include/splitk_epilogue_common.glsl — Shared Pure-Integer Sticky Split-K Reduction,
 // (sig24_u32, exp2_i16) Post-Scale Decomposition, Non-Finite Arithmetic & Single-Step IEEE-754
@@ -36,12 +36,12 @@ void decompose_f32_bits_to_post_scale_int(
     out uint is_nonfin_out
 ) {
     uint mag = bits & 0x7FFFFFFFu;
-    uint neg = (((bits >> 31u) & 1u) != 0u) ? LSI4_POST_SCALE_FLAG_NEGATIVE : 0u;
+    uint neg = (((bits >> 31u) & 1u) != 0u) ? BITLOCK_POST_SCALE_FLAG_NEGATIVE : 0u;
     is_nonfin_out = (mag >= 0x7F800000u) ? 1u : 0u;
     if (mag == 0u || is_nonfin_out != 0u) {
         sig24_out = 0u;
         exp2_out = 0;
-        flags_out = LSI4_POST_SCALE_FLAG_ZERO | neg;
+        flags_out = BITLOCK_POST_SCALE_FLAG_ZERO | neg;
         return;
     }
     uint eraw = mag >> 23u;
@@ -63,26 +63,46 @@ uint encode_sticky_i64_or_nonfin_to_dtype_int(
     uint out_dtype
 ) {
     if (nonfin_f32_bits != 0u) {
-        if (out_dtype == LSI4_GPU_DTYPE_F32) {
+        if (out_dtype == BITLOCK_GPU_DTYPE_F32) {
             return nonfin_f32_bits;
         }
         bool is_nan = (nonfin_f32_bits & 0x7FFFFFFFu) > 0x7F800000u;
-        if (out_dtype == LSI4_GPU_DTYPE_F16) {
+        if (out_dtype == BITLOCK_GPU_DTYPE_F16) {
             return ((nonfin_f32_bits >> 16u) & 0x8000u) | (is_nan ? 0x7E00u : 0x7C00u);
         }
         return ((nonfin_f32_bits >> 16u) & 0xFFFFu) | (is_nan ? 0x0040u : 0u);
     }
-    if (lsi4_i64_is_zero(acc.acc)) {
+    if (bitlock_i64_is_zero(acc.acc)) {
         return 0u;
     }
-    bool is_f32 = (out_dtype == LSI4_GPU_DTYPE_F32);
-    bool is_f16 = (out_dtype == LSI4_GPU_DTYPE_F16);
+    bool is_f32 = (out_dtype == BITLOCK_GPU_DTYPE_F32);
+    bool is_f16 = (out_dtype == BITLOCK_GPU_DTYPE_F16);
     uint e_bits = is_f16 ? 5u : 8u;
     uint p_bits = is_f32 ? 23u : (is_f16 ? 10u : 7u);
     int bias = is_f16 ? 15 : 127;
     int max_ne = is_f16 ? 30 : 254;
-    uint sbit = lsi4_i64_is_neg(acc.acc) ? (is_f32 ? 0x80000000u : 0x8000u) : 0u;
-    return rne_u64_exp2_to_ieee_bits(sbit, lsi4_u64_abs_i64(acc.acc), acc.exp2, e_bits, p_bits, bias, max_ne);
+    uint sbit = bitlock_i64_is_neg(acc.acc) ? (is_f32 ? 0x80000000u : 0x8000u) : 0u;
+    return rne_u64_exp2_to_ieee_bits(sbit, bitlock_u64_abs_i64(acc.acc), acc.exp2, e_bits, p_bits, bias, max_ne);
+}
+
+// Single-step stage encoding for SwiGLU gate/up inputs (Core Rule 14): when round_to_target_dtype
+// is true and target_dtype is BF16 or FP16, rounds StickyAccI64 directly to BF16/FP16 and widens
+// losslessly to IEEE-754 F32 bits so callers never double-round exact -> FP32 -> BF16/FP16.
+uint encode_sticky_i64_for_stage_f32_bits_int(
+    StickyAccI64 acc,
+    uint nonfin_f32_bits,
+    uint target_dtype,
+    bool round_to_target_dtype
+) {
+    if (round_to_target_dtype) {
+        if (target_dtype == BITLOCK_GPU_DTYPE_BF16) {
+            return bf16_to_f32_bits_int(encode_sticky_i64_or_nonfin_to_dtype_int(acc, nonfin_f32_bits, BITLOCK_GPU_DTYPE_BF16));
+        }
+        if (target_dtype == BITLOCK_GPU_DTYPE_F16) {
+            return f16_to_f32_bits_int(encode_sticky_i64_or_nonfin_to_dtype_int(acc, nonfin_f32_bits, BITLOCK_GPU_DTYPE_F16));
+        }
+    }
+    return encode_sticky_i64_or_nonfin_to_dtype_int(acc, nonfin_f32_bits, BITLOCK_GPU_DTYPE_F32);
 }
 
 uint ieee_nonfin_add_bits_int(uint a_bits, uint b_bits) {
@@ -115,17 +135,17 @@ void merge_f32_bits_addend_into_sticky_i64(
     if (nonfin_bits != 0u || a_mag >= 0x7F800000u) {
         uint lhs = (nonfin_bits != 0u)
             ? nonfin_bits
-            : (lsi4_i64_is_zero(scaled_sum.acc)
+            : (bitlock_i64_is_zero(scaled_sum.acc)
                 ? (zero_neg << 31u)
-                : (lsi4_i64_is_neg(scaled_sum.acc) ? 0xBF800000u : 0x3F800000u));
+                : (bitlock_i64_is_neg(scaled_sum.acc) ? 0xBF800000u : 0x3F800000u));
         nonfin_bits = ieee_nonfin_add_bits_int(lhs, ab);
     } else if (a_mag == 0u) {
-        if (lsi4_i64_is_zero(scaled_sum.acc)) {
+        if (bitlock_i64_is_zero(scaled_sum.acc)) {
             zero_neg = zero_neg & (ab >> 31u);
         }
     } else {
         scaled_sum = sticky_acc_i64_merge(scaled_sum, unpack_ieee_f32_bits_to_sticky_i64(ab));
-        if (lsi4_i64_is_zero(scaled_sum.acc)) {
+        if (bitlock_i64_is_zero(scaled_sum.acc)) {
             zero_neg = 0u;
         }
     }
@@ -169,12 +189,12 @@ uint finalize_sticky_i64_with_optional_addends_int(
         merge_f32_bits_addend_into_sticky_i64(ab, scaled_sum, nonfin_bits, zero_neg);
     }
 
-    if (nonfin_bits == 0u && lsi4_i64_is_zero(scaled_sum.acc)) {
+    if (nonfin_bits == 0u && bitlock_i64_is_zero(scaled_sum.acc)) {
         return (zero_neg != 0u)
-            ? ((out_dtype == LSI4_GPU_DTYPE_F32) ? 0x80000000u : 0x8000u)
+            ? ((out_dtype == BITLOCK_GPU_DTYPE_F32) ? 0x80000000u : 0x8000u)
             : 0u;
     }
     return encode_sticky_i64_or_nonfin_to_dtype_int(scaled_sum, nonfin_bits, out_dtype);
 }
 
-#endif // LSI4_GPU_VULKAN_SPLITK_EPILOGUE_COMMON_GLSL
+#endif // BITLOCK_GPU_VULKAN_SPLITK_EPILOGUE_COMMON_GLSL

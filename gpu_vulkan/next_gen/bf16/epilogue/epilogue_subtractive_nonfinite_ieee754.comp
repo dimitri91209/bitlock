@@ -3,11 +3,11 @@
 //   `epilogue_subtractive_nonfinite_ieee754.comp` (Format 10 SubtractiveSevenOctave, Layout B, 112 B PC)
 //   Used by: engine/src/next_gen_runtime/subtractive_seven_octave/verify_dispatch.rs
 //   Calls:   subtractive_seven_octave_abi.glsl, subtractive_radix128_common.glsl
-//   Proofs:  proofs/LosslessSparseInt4/UniversalBf16DisjointTwoPlaneFormat.lean
+//   Proofs:  proofs/BitLock/UniversalBf16DisjointTwoPlaneFormat.lean
 //              (`audit_closures_non_tautological_2of4_and_nonfinite_or_lattice_exact`),
-//            proofs/LosslessSparseInt4/UniversalVulkanRuntimeComplexity.lean
+//            proofs/BitLock/UniversalVulkanRuntimeComplexity.lean
 //              (`standalone_true_64bit_rne_uvec2_core13_nonfin_and_order_independence_exact`),
-//            proofs/LosslessSparseInt4/VulkanPortableRuntime.lean
+//            proofs/BitLock/VulkanPortableRuntime.lean
 //              (`vulkan_reusable_cmdbuf_counter_reset_exact`)
 //   Architecture (Core Rules 1, 2, 4, 13, 14, 16):
 //     - Layout B (6 SSBOs):

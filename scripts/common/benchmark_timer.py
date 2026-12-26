@@ -101,18 +101,8 @@ def _run_symmetrical_warmup(
 
 
 def _import_prebuild_all_plans():
-    """Lazily import `prebuild_all_lsi4_gpu_plans` without forcing `torch` import for CLI-only callers."""
-    try:
-        from lsi4_hf import prebuild_all_lsi4_gpu_plans
-
-        return prebuild_all_lsi4_gpu_plans
-    except ImportError:
-        integ_dir = str(Path(__file__).resolve().parent.parent.parent / "integrations")
-        if integ_dir not in sys.path:
-            sys.path.insert(0, integ_dir)
-        from lsi4_hf import prebuild_all_lsi4_gpu_plans
-
-        return prebuild_all_lsi4_gpu_plans
+    """Return a no-op plan prebuilder for stock PyTorch baseline benchmarking."""
+    return lambda *_args, **_kwargs: None
 
 
 def _build_static_decode_graph(
@@ -312,7 +302,7 @@ def measure_decode_tok_s(
 ) -> float:
     """
     Measure steady-state autoregressive greedy decode throughput in tokens per second:
-      1. Tokenize `prompt` onto `device` and prebuild any `Lsi4` GPU execution plans when CUDA/HIP
+      1. Tokenize `prompt` onto `device` and prebuild any `BitLock` GPU execution plans when CUDA/HIP
          is active.
       2. Run symmetrical steady-state GPU + PCIe warmup passes of `gen_tokens` steps (`>= 150 ms`
          elapsed wall/device time on CUDA/HIP) via `_run_symmetrical_warmup` so KV caches,

@@ -1,0 +1,13 @@
+// SPDX-License-Identifier: Apache-2.0
+// Tier B (OpSDot) Subgroup-Agnostic 3D MoE GEMM for Format 14 (FP8 E4M3 Seven-Octave)
+//   Used by: engine/src/next_gen_runtime/fp8_seven_octave/moe_dispatch.rs
+//   Calls:   fp8_seven_octave_moe_tier_bc.glsl (single-definition shared Tier B/C body)
+#version 460
+#extension GL_KHR_shader_subgroup_basic      : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle    : require
+#extension GL_EXT_integer_dot_product        : require
+#extension GL_EXT_control_flow_attributes    : require
+
+#define FP8_MOE_USE_SDOT 1
+#include "fp8_seven_octave_moe_tier_bc.glsl"

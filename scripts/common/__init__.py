@@ -2,16 +2,13 @@
 # Copyright (c) 2026 BitLock Maintainers & Contributors
 """
 Shared verification, command-line execution, logit-equivalence metric, and benchmark-timing
-package (`scripts/common`) imported across `scripts/*.py`, `integrations/lsi4_vllm/test_vllm_plugin.py`,
-and `engine/run_benchmarks.py`.
+package (`scripts/common`) imported across `scripts/*.py`.
 
 Uses lazy `__getattr__` resolution for PyTorch-backed `metrics.py` symbols so pure-stdlib benchmark
 harnesses (`cli_runner.py`, `extract_timing_and_speedup_summary`) import with zero PyTorch overhead.
 
 Used by:
-  - `scripts/{verify_model_equivalence.py, verify_external_checkpoint.py, verify_multimodal_and_moe_universality.py}`
-  - `integrations/lsi4_vllm/test_vllm_plugin.py`
-  - `engine/run_benchmarks.py`
+  - `scripts/run_canonical_benchmark.py` and `scripts/common/*`
 Calls:
   - Re-exports symbols from `.cli_runner`, `.benchmark_timer`, and `.metrics`.
 """
@@ -27,7 +24,7 @@ from .benchmark_timer import (
 from .cli_runner import (
     REPO_ROOT,
     detect_systemd_cgroup_256m,
-    find_lsi4_bin,
+    find_bitlock_bin,
     make_quantized_dir_suffix,
     quantize_checkpoint_via_cli,
     run_in_memory_max_cgroup,
@@ -74,7 +71,7 @@ __all__ = [
     "detect_systemd_cgroup_256m",
     "eval_greedy_prompts",
     "extract_timing_and_speedup_summary",
-    "find_lsi4_bin",
+    "find_bitlock_bin",
     "make_quantized_dir_suffix",
     "maybe_empty_cuda_cache",
     "measure_decode_tok_s",

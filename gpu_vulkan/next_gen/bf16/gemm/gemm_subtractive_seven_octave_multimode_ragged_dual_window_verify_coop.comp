@@ -4,8 +4,8 @@
 //   Calls:   subtractive_seven_octave_abi.glsl, sticky_i64_uvec2.glsl,
 //            subtractive_radix128_common.glsl, subtractive_seven_octave_multimode_ragged_decode.glsl
 //   Spec:    subformat-research/strict_3pass_6oct_research/STRICT_3PASS_7OCT_OFFLINE_SPEC.md (§3.1-3.4, §4)
-//   Proofs:  proofs/LosslessSparseInt4/NextGenSubtractiveRadix128.lean,
-//            proofs/LosslessSparseInt4/NextGenSubtractiveSevenOctaveSpec.lean
+//   Proofs:  proofs/BitLock/NextGenSubtractiveRadix128.lean,
+//            proofs/BitLock/NextGenSubtractiveSevenOctaveSpec.lean
 //   Architecture (Core Rules 1, 2, 4, 13, 14, 16):
 //     - Single-purpose multimode (Mode 0..3) and ragged [row_limit x col_limit] Pass 1A Verify shader.
 //     - Unified single direct dispatch iterating all active `cur_pair in 0..32` (462 octaves) over
@@ -98,6 +98,7 @@ void main() {
 
     uvec2 slice_mag[MAX_SLOTS];
     uint  slice_meta_packed[MAX_META_WORDS];
+    uint  slow_written_mask = 0u; // bit `slot_idx`: partials_out_buf[out_idx] holds exact StickyAccI64 slow terms
     [[unroll]] for (uint slot_idx = 0u; slot_idx < MAX_SLOTS; ++slot_idx) {
         slice_mag[slot_idx] = uvec2(0u, 0u);
     }
@@ -391,6 +392,9 @@ void main() {
                         uint tok_local   = pair_idx & token_mask;
                         uint anchor_word = subgroupShuffle(group_anchor_word, row_local & 15u);
                         int  tok_exp     = subgroupShuffle(tok_exp_pre, tok_local);
+                        bool  term_active = false;
+                        uvec2 total_s64   = uvec2(0u, 0u);
+                        int   term_exp2   = 0;
                         if (row_local < 16u && tok_local < valid_token_count) {
                             int high_fold = saved_hh[slot_idx];
                             int low_fold  = saved_ll[slot_idx];
@@ -399,29 +403,65 @@ void main() {
                             if ((high_fold | low_fold | mid_fold) != 0) {
                                 uint row_anchor_u8 = (anchor_word >> ((row_local & 3u) << 3u)) & 0xFFu;
                                 if (row_anchor_u8 != 255u) {
-                                    uvec2 total_s64 = s64_add(
+                                    total_s64 = s64_add(
                                         s64_add(s64_shl_small(s64_from_i32(high_fold), 14u), s64_from_i32(low_fold)),
                                         s64_shl_small(s64_from_i32(mid_fold), 7u)
                                     );
                                     if ((total_s64.x | total_s64.y) != 0u) {
-                                        StickyAccI64 term_acc = sticky_i64_from_s64_lt48(
-                                            total_s64, int(row_anchor_u8) + tok_exp + fold_exp_bias
-                                        );
-                                        uint meta_word_idx = slot_idx >> 1u;
-                                        uint meta_shift    = (slot_idx & 1u) << 4u;
-                                        uint meta_word     = slice_meta_packed[meta_word_idx];
-                                        uint prev_meta16   = (meta_word >> meta_shift) & 0xFFFFu;
-                                        StickyAccI64 prev_acc;
-                                        prev_acc.mag   = slice_mag[slot_idx];
-                                        prev_acc.exp2  = unpack_finite_sticky_meta16_exp2(prev_meta16);
-                                        prev_acc.flags = unpack_finite_sticky_meta16_flags(prev_meta16);
-                                        StickyAccI64 merged = sticky_merge_i64(prev_acc, term_acc);
-                                        slice_mag[slot_idx] = merged.mag;
-                                        uint new_meta16 = pack_finite_sticky_meta16(merged.exp2, merged.flags);
-                                        slice_meta_packed[meta_word_idx] = (meta_word & ~(0xFFFFu << meta_shift)) | (new_meta16 << meta_shift);
+                                        term_exp2   = int(row_anchor_u8) + tok_exp + fold_exp_bias;
+                                        term_active = true;
                                     }
                                 }
                             }
+                        }
+                        uint meta_word_idx = slot_idx >> 1u;
+                        uint meta_shift    = (slot_idx & 1u) << 4u;
+                        uint meta_word     = slice_meta_packed[meta_word_idx];
+                        uint slot_meta16   = (meta_word >> meta_shift) & 0xFFFFu;
+                        if (SPEC_SG_SIZE == 32u) {
+                            uint  cur_tag    = slot_meta16 & 3u;
+                            int   cur_exp2   = unpack_finite_sticky_meta16_exp2(slot_meta16);
+                            uint  cur_flags  = (cur_tag == 1u) ? STICKY64_FLAG_SIGNED_EXACT : cur_tag;
+                            uvec3 cur_packed = uvec3(slice_mag[slot_idx].x, slice_mag[slot_idx].y, (uint(cur_exp2) & 0xFFFFu) | (cur_flags << 16u));
+                            uvec3 next_packed;
+                            bool  need_slow  = sticky_i64_try_merge_signed_fast(cur_packed, total_s64, term_exp2, term_active, next_packed);
+                            if (subgroupAny(need_slow)) {
+                                // Zero-poisoning cold spill: merge rare `need_slow` terms (e.g. `cur_pair >= 1`
+                                // 14-octave jumps) directly into `partials_out_buf` so `slice_mag` stays
+                                // `STICKY64_FLAG_SIGNED_EXACT` forever (0 permanent slot poisoning).
+                                if (need_slow) {
+                                    uint global_row = row_tile_idx * 16u + row_local;
+                                    if (global_row < pc.M) {
+                                        StickyAccI64 term_acc = sticky_i64_from_s64_lt48(total_s64, term_exp2);
+                                        uint out_idx          = (global_row * split_k_slice_count + split_k_slice_idx) * pc.N + (token_base + tok_local);
+                                        uint s_bit            = 1u << slot_idx;
+                                        if ((slow_written_mask & s_bit) == 0u) {
+                                            partials_out_buf.data[out_idx] = sticky_i64_pack_uvec4(term_acc);
+                                            slow_written_mask             |= s_bit;
+                                        } else {
+                                            StickyAccI64 prev_out = sticky_i64_unpack_uvec4(partials_out_buf.data[out_idx]);
+                                            partials_out_buf.data[out_idx] = sticky_i64_pack_uvec4(sticky_merge_i64(prev_out, term_acc));
+                                        }
+                                    }
+                                }
+                            }
+                            if (term_active && !need_slow) {
+                                uint next_flags = next_packed.z >> 16u;
+                                uint next_tag   = (next_flags == STICKY64_FLAG_SIGNED_EXACT) ? 1u : (next_flags & 3u);
+                                uint new_meta16 = (next_tag == 0u) ? 0u : (((next_packed.z & 0x3FFFu) << 2u) | next_tag);
+                                slice_mag[slot_idx]              = next_packed.xy;
+                                slice_meta_packed[meta_word_idx] = (meta_word & ~(0xFFFFu << meta_shift)) | (new_meta16 << meta_shift);
+                            }
+                        } else if (term_active) {
+                            StickyAccI64 term_acc = sticky_i64_from_s64_lt48(total_s64, term_exp2);
+                            StickyAccI64 prev_acc;
+                            prev_acc.mag     = slice_mag[slot_idx];
+                            prev_acc.exp2    = unpack_finite_sticky_meta16_exp2(slot_meta16);
+                            prev_acc.flags   = unpack_finite_sticky_meta16_flags(slot_meta16);
+                            StickyAccI64 merged = sticky_merge_i64(prev_acc, term_acc);
+                            slice_mag[slot_idx]              = merged.mag;
+                            uint new_meta16                  = pack_finite_sticky_meta16(merged.exp2, merged.flags);
+                            slice_meta_packed[meta_word_idx] = (meta_word & ~(0xFFFFu << meta_shift)) | (new_meta16 << meta_shift);
                         }
                     }
                     subgroupMemoryBarrierShared();
@@ -447,13 +487,32 @@ void main() {
                 if (!slice_dirty) {
                     partials_out_buf.data[out_idx] = uvec4(0u, 0u, 0u, 0u);
                 } else {
-                    uint meta_word  = slice_meta_packed[slot_idx >> 1u];
-                    uint meta16     = (meta_word >> ((slot_idx & 1u) << 4u)) & 0xFFFFu;
-                    StickyAccI64 cur_acc;
-                    cur_acc.mag   = slice_mag[slot_idx];
-                    cur_acc.exp2  = unpack_finite_sticky_meta16_exp2(meta16);
-                    cur_acc.flags = unpack_finite_sticky_meta16_flags(meta16);
-                    partials_out_buf.data[out_idx] = sticky_i64_pack_uvec4(cur_acc);
+                    uint meta_word = slice_meta_packed[slot_idx >> 1u];
+                    uint meta16    = (meta_word >> ((slot_idx & 1u) << 4u)) & 0xFFFFu;
+                    uint tag       = meta16 & 3u;
+                    bool has_slow  = (SPEC_SG_SIZE == 32u) && (((slow_written_mask >> slot_idx) & 1u) != 0u);
+                    if (tag == 0u) {
+                        if (!has_slow) {
+                            partials_out_buf.data[out_idx] = uvec4(0u, 0u, 0u, 0u);
+                        }
+                    } else {
+                        StickyAccI64 cur_acc;
+                        if (SPEC_SG_SIZE == 32u && tag == 1u) {
+                            int exp2_val = unpack_finite_sticky_meta16_exp2(meta16);
+                            cur_acc      = sticky_i64_unpack_any_uvec3(
+                                uvec3(slice_mag[slot_idx].x, slice_mag[slot_idx].y, (uint(exp2_val) & 0xFFFFu) | (STICKY64_FLAG_SIGNED_EXACT << 16u))
+                            );
+                        } else {
+                            cur_acc.mag   = slice_mag[slot_idx];
+                            cur_acc.exp2  = unpack_finite_sticky_meta16_exp2(meta16);
+                            cur_acc.flags = unpack_finite_sticky_meta16_flags(meta16);
+                        }
+                        if (has_slow) {
+                            StickyAccI64 prev_slow = sticky_i64_unpack_uvec4(partials_out_buf.data[out_idx]);
+                            cur_acc = sticky_merge_i64(prev_slow, cur_acc);
+                        }
+                        partials_out_buf.data[out_idx] = sticky_i64_pack_uvec4(cur_acc);
+                    }
                 }
             }
         }

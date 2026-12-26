@@ -1,0 +1,261 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 BitLock Maintainers & Contributors
+#version 460
+#extension GL_GOOGLE_include_directive       : require
+#extension GL_KHR_shader_subgroup_basic      : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle    : require
+#extension GL_EXT_control_flow_attributes    : require
+#if (defined(BITLOCK_VK_PROFILE_FULL) && (BITLOCK_VK_PROFILE_FULL == 1)) || (defined(BITLOCK_VK_USE_INT64) && (BITLOCK_VK_USE_INT64 == 1))
+#extension GL_ARB_gpu_shader_int64 : require
+#extension GL_EXT_shader_subgroup_extended_types_int64 : require
+#endif
+
+// `qsa_attn_g12_nvfp4.comp` — `G=12` Query-Head-Tiled NVFP4 QSA Sparse/Dense Attention + Fused Sigmoid Gate
+// (`SpecId 0..5`, `Core13` + `Full`, `uvec2` 64-bit offsets safe past `1M` tokens, `0 OpUDiv`, `0 Fma`).
+//
+// Dispatch: `grid = (splits, num_tokens, num_kv_heads)` (3D grid eliminates `bx / splits` integer division!).
+// Precision (Core Rule 14):
+//   - `Q·K^T` dot product, `s2_k` scaling, `1/sqrt(256) = exp2 -= 4`, `l_run`, and `P·V` accumulation
+//     ALL run in exact `StickyAccI64` (`0` intermediate float sums/dots, `0` double-rounding).
+//   - Hardware float used strictly for `exp2` (online softmax & sigmoid), `1.0 / L`, and `1.0 / (1 + exp2)`.
+//   - Single final RNE cast to BF16 output.
+//
+// Used by: QSA / Lightning Indexer pipeline (S4 / S8).
+
+#include "qsa_backbone_common.glsl"
+
+BITLOCK_VK_DECLARE_LOCAL_SIZE_1D();
+
+const uint QSA_HEAD_DIM    = 256u;
+const uint QSA_GQA_GROUP   = 12u;
+const uint QSA_TOPK_BLOCKS = 512u;
+const uint QSA_SEL_TOKENS  = 2048u;
+const uint QSA_ATTN_FLAG_SPARSE        = 1u << 0u;
+const uint QSA_ATTN_FLAG_HEAD_PARALLEL = 1u << 1u;
+
+layout(push_constant) uniform QsaAttnG12Push {
+    uint pos0;
+    uint num_tokens;
+    uint vram_prefix;
+    uint ring_mask;
+    uint ring_guard;
+    uint splits;
+    uint flags;
+    uint per_split_hint; // precomputed ceil(v_total / splits) on host -> 0 OpUDiv!
+} pc;
+
+layout(std430, binding = 0)  readonly  buffer QBuf         { uint data[]; } q_buf;
+layout(std430, binding = 1)  readonly  buffer QgBuf        { uint data[]; } qg_buf;
+layout(std430, binding = 2)  readonly  buffer SelBlocksBuf { uint data[]; } sel_blocks_buf;
+layout(std430, binding = 3)  readonly  buffer KCodesVram   { uint data[]; } k_codes_vram;
+layout(std430, binding = 4)  readonly  buffer KSbVram      { uint data[]; } k_sb_vram;
+layout(std430, binding = 5)  readonly  buffer KS2Vram      { uint data[]; } k_s2_vram;
+layout(std430, binding = 6)  readonly  buffer VCodesVram   { uint data[]; } v_codes_vram;
+layout(std430, binding = 7)  readonly  buffer VSbVram      { uint data[]; } v_sb_vram;
+layout(std430, binding = 8)  readonly  buffer VS2Vram      { uint data[]; } v_s2_vram;
+layout(std430, binding = 9)  readonly  buffer KCodesHost   { uint data[]; } k_codes_host;
+layout(std430, binding = 10) readonly  buffer KSbHost      { uint data[]; } k_sb_host;
+layout(std430, binding = 11) readonly  buffer KS2Host      { uint data[]; } k_s2_host;
+layout(std430, binding = 12) readonly  buffer VCodesHost   { uint data[]; } v_codes_host;
+layout(std430, binding = 13) readonly  buffer VSbHost      { uint data[]; } v_sb_host;
+layout(std430, binding = 14) readonly  buffer VS2Host      { uint data[]; } v_s2_host;
+layout(std430, binding = 15) writeonly buffer OutBuf       { uint data[]; } out_buf;
+
+// 1,024 u32 = 4,096 B LDS:
+//   [0..11]   m_max[12] (f32 bits)
+//   [16..63]  l_acc[12] (uvec4 each: mag.xy, exp2, 0)
+//   [64..191] s_sg_sticky[32] (uvec4 each)
+//   [256..511] s_bf16_out[256]
+shared uint s_scr[512];
+
+StickyAccI64 wg_sum_sticky_i64(StickyAccI64 acc, uint lid) {
+    uint sg_sz  = gl_SubgroupSize;
+    uint sg_id  = gl_SubgroupID;
+    uint sg_cnt = gl_NumSubgroups;
+    [[dont_unroll]] for (uint pass = 0u; pass < 2u; ++pass) {
+        uint step_v = (pass == 0u) ? 1u : 0u;
+        uint limit  = (pass == 0u) ? sg_sz : sg_cnt;
+        if (pass == 1u) {
+            if (subgroupElect()) {
+                uvec3 pw = qsa_pack_sticky_uvec3(acc);
+                uint b = 64u + (sg_id << 2u);
+                s_scr[b + 0u] = pw.x;
+                s_scr[b + 1u] = pw.y;
+                s_scr[b + 2u] = pw.z;
+            }
+            barrier();
+            if (lid == 0u) {
+                acc = sticky_acc_i64_zero();
+            }
+        }
+        [[dont_unroll]] while (step_v < limit && (pass == 0u || lid == 0u)) {
+            uvec3 par_w;
+            if (pass == 0u) {
+                uvec3 cur_w = qsa_pack_sticky_uvec3(acc);
+                par_w = uvec3(
+                    subgroupShuffleXor(cur_w.x, step_v),
+                    subgroupShuffleXor(cur_w.y, step_v),
+                    subgroupShuffleXor(cur_w.z, step_v)
+                );
+                step_v <<= 1u;
+            } else {
+                uint b = 64u + (step_v << 2u);
+                par_w = uvec3(s_scr[b + 0u], s_scr[b + 1u], s_scr[b + 2u]);
+                step_v += 1u;
+            }
+            acc = sticky_acc_i64_merge(acc, qsa_unpack_sticky_uvec3(par_w));
+        }
+    }
+    if (lid == 0u) {
+        uvec3 pw = qsa_pack_sticky_uvec3(acc);
+        s_scr[64u] = pw.x;
+        s_scr[65u] = pw.y;
+        s_scr[66u] = pw.z;
+    }
+    barrier();
+    return qsa_unpack_sticky_uvec3(uvec3(s_scr[64u], s_scr[65u], s_scr[66u]));
+}
+
+void main() {
+    uint sp      = gl_WorkGroupID.x;
+    uint tok_rel = gl_WorkGroupID.y;
+    uint kvh     = gl_WorkGroupID.z;
+    if (tok_rel >= pc.num_tokens) {
+        return;
+    }
+    uint lid       = gl_LocalInvocationID.x;
+    uint pos_t     = pc.pos0 + tok_rel;
+    uint pos_end   = pc.pos0 + pc.num_tokens - 1u;
+    uint seq_k     = pos_t + 1u;
+    uint head_base = kvh * QSA_GQA_GROUP;
+
+    bool use_sparse    = ((pc.flags & QSA_ATTN_FLAG_SPARSE) != 0u) && (seq_k > QSA_SEL_TOKENS);
+    bool head_parallel = (pc.flags & QSA_ATTN_FLAG_HEAD_PARALLEL) != 0u;
+    uint tail_start    = (seq_k >> 2u) << 2u;
+    uint v_total       = use_sparse ? (QSA_SEL_TOKENS + (seq_k & 3u)) : seq_k;
+    uint per_split     = (pc.per_split_hint != 0u) ? pc.per_split_hint : v_total;
+    uint v_lo          = head_parallel ? 0u : (sp * per_split);
+    uint v_hi          = head_parallel ? v_total : min(v_lo + per_split, v_total);
+    uint g_lo          = head_parallel ? sp : 0u;
+    uint g_hi          = head_parallel ? min(sp + 1u, QSA_GQA_GROUP) : QSA_GQA_GROUP;
+
+    uint sel_row_base = tok_rel * QSA_TOPK_BLOCKS;
+    uint d_slot = lid; // designed for lx=256 (1 elem/thread)
+
+    // When `head_parallel` is active (`grid = (12, num_tokens, 2)`), each WG handles 1 query head
+    // independently (12x CU parallelism, 0 partial combine, 100% bit-exact with G=12 loop).
+    [[dont_unroll]] for (uint g = g_lo; g < g_hi; ++g) {
+        uint h = head_base + g;
+        float m_old = -3.402823e38;
+        StickyAccI64 l_acc = sticky_acc_i64_zero();
+        StickyAccI64 o_acc = sticky_acc_i64_zero();
+
+        [[dont_unroll]] for (uint vi = v_lo; vi < v_hi; ++vi) {
+            uint kv_tok;
+            if (use_sparse) {
+                if (vi < QSA_SEL_TOKENS) {
+                    uint blk = sel_blocks_buf.data[sel_row_base + (vi >> 2u)];
+                    if (blk == 0xFFFFFFFFu) {
+                        continue;
+                    }
+                    kv_tok = (blk << 2u) + (vi & 3u);
+                } else {
+                    kv_tok = tail_start + (vi - QSA_SEL_TOKENS);
+                }
+            } else {
+                kv_tok = vi;
+            }
+            bool is_vram;
+            uint slot_tok;
+            kv_addr_resolve(kv_tok, pos_end, pc.vram_prefix, pc.ring_mask, pc.ring_guard, is_vram, slot_tok);
+            uvec2 c_off = kv_codes_word_off_u64(slot_tok, kvh);
+            uvec2 s_off = kv_sb_word_off_u64(slot_tok, kvh);
+            uvec2 z_off = kv_s2_word_off_u64(slot_tok, kvh);
+
+            // Exact StickyAccI64 Q*K^T dot product across D=256.
+            StickyAccI64 qk_part = sticky_acc_i64_zero();
+            if (d_slot < QSA_HEAD_DIM) {
+                uint blk16  = d_slot >> 4u;
+                uint in_blk = d_slot & 15u;
+                uint k_cw   = is_vram
+                    ? k_codes_vram.data[c_off.x + blk16 * 2u + (in_blk >> 3u)]
+                    : k_codes_host.data[c_off.x + blk16 * 2u + (in_blk >> 3u)];
+                uint k_nib  = (k_cw >> ((in_blk & 7u) << 2u)) & 0xFu;
+                uint k_sbw  = is_vram
+                    ? k_sb_vram.data[s_off.x + (blk16 >> 2u)]
+                    : k_sb_host.data[s_off.x + (blk16 >> 2u)];
+                uint k_sb   = (k_sbw >> ((blk16 & 3u) << 3u)) & 0xFFu;
+                uint k_sbm;
+                int k_sbe2;
+                kv_decode_ue4m3_dyadic(k_sb, k_sbm, k_sbe2);
+
+                uint q_word = q_buf.data[(tok_rel * 24u + h) * 128u + (d_slot >> 1u)];
+                uint q_b16  = (q_word >> ((d_slot & 1u) << 4u)) & 0xFFFFu;
+                qk_part     = qsa_nvfp4_elem_dot_sticky64(k_nib, k_sbm, k_sbe2, q_b16);
+            }
+            StickyAccI64 qk_sum = wg_sum_sticky_i64(qk_part, lid);
+            uint k_s2_bits = is_vram ? k_s2_vram.data[z_off.x] : k_s2_host.data[z_off.x];
+            // Exact `s2_k` multiply + `1 / sqrt(256) = exp2 -= 4` shift (0 float div/mul).
+            StickyAccI64 scaled_logit = kv_apply_head_s2_and_inv_sqrt256(qk_sum, k_s2_bits);
+            float logit = uintBitsToFloat(rne_sticky_i64_to_f32_bits(scaled_logit));
+
+            float m_new      = max(m_old, logit);
+            uint  alpha_bits = floatBitsToUint(exp2((m_old - m_new) * QSA_LOG2E));
+            uint  prob_bits  = floatBitsToUint(exp2((logit - m_new) * QSA_LOG2E));
+            m_old = m_new;
+
+            // Exact StickyAccI64 l_run update (`l_acc = l_acc * alpha + prob`).
+            uint l_prev_bits = rne_sticky_i64_to_f32_bits(l_acc);
+            l_acc = unpack_ieee_f32_bits_to_sticky_i64(prob_bits);
+            qsa_accum_f32_prod_sticky64(l_prev_bits, alpha_bits, l_acc);
+
+            // Exact StickyAccI64 P*V update (`o_acc = o_acc * alpha + prob * v_val`).
+            if (d_slot < QSA_HEAD_DIM) {
+                uint blk16  = d_slot >> 4u;
+                uint in_blk = d_slot & 15u;
+                uint v_cw   = is_vram
+                    ? v_codes_vram.data[c_off.x + blk16 * 2u + (in_blk >> 3u)]
+                    : v_codes_host.data[c_off.x + blk16 * 2u + (in_blk >> 3u)];
+                uint v_nib  = (v_cw >> ((in_blk & 7u) << 2u)) & 0xFu;
+                uint v_sbw  = is_vram
+                    ? v_sb_vram.data[s_off.x + (blk16 >> 2u)]
+                    : v_sb_host.data[s_off.x + (blk16 >> 2u)];
+                uint v_sb   = (v_sbw >> ((blk16 & 3u) << 3u)) & 0xFFu;
+                uint v_sbm;
+                int v_sbe2;
+                kv_decode_ue4m3_dyadic(v_sb, v_sbm, v_sbe2);
+                uint v_s2_bits = is_vram ? v_s2_vram.data[z_off.x] : v_s2_host.data[z_off.x];
+                int v_int = kv_decode_e2m1_twice(v_nib) * int(v_sbm);
+                StickyAccI64 v_acc = sticky_acc_i64_from_i32(v_int, v_sbe2 - 1);
+                StickyAccI64 v_scaled = sticky_acc_i64_zero();
+                qsa_accum_f32_prod_sticky64(rne_sticky_i64_to_f32_bits(v_acc), v_s2_bits, v_scaled);
+
+                uint o_prev_bits = rne_sticky_i64_to_f32_bits(o_acc);
+                StickyAccI64 next_o = sticky_acc_i64_zero();
+                qsa_accum_f32_prod_sticky64(o_prev_bits, alpha_bits, next_o);
+                qsa_accum_f32_prod_sticky64(rne_sticky_i64_to_f32_bits(v_scaled), prob_bits, next_o);
+                o_acc = next_o;
+            }
+        }
+
+        // Fused sigmoid gate epilogue + single final RNE BF16 cast.
+        float l_val = uintBitsToFloat(rne_sticky_i64_to_f32_bits(l_acc));
+        float inv_l = (l_val > 0.0) ? (1.0 / l_val) : 0.0;
+        if (d_slot < QSA_HEAD_DIM) {
+            uint g_word = qg_buf.data[(tok_rel * 24u + h) * 128u + (d_slot >> 1u)];
+            uint g_b16  = (g_word >> ((d_slot & 1u) << 4u)) & 0xFFFFu;
+            float g_val = uintBitsToFloat(g_b16 << 16u);
+            float sig_g = 1.0 / (1.0 + exp2(-g_val * QSA_LOG2E));
+            StickyAccI64 out_acc = sticky_acc_i64_zero();
+            qsa_accum_f32_prod_sticky64(rne_sticky_i64_to_f32_bits(o_acc), floatBitsToUint(inv_l * sig_g), out_acc);
+            s_scr[256u + d_slot] = qsa_sticky64_to_bf16_u16(out_acc);
+        }
+        barrier();
+        if (lid < 128u) {
+            out_buf.data[(tok_rel * 24u + h) * 128u + lid] =
+                (s_scr[256u + lid * 2u] & 0xFFFFu) | ((s_scr[256u + lid * 2u + 1u] & 0xFFFFu) << 16u);
+        }
+        barrier();
+    }
+}

@@ -2,8 +2,8 @@
 // Dedicated Single-Purpose GPU-Driven Twin-Tree Verify & In-Place KV Compaction Shader
 //   Used by: (quarantined dead shader — callers commented out in engine/src/next_gen_runtime/speculative_burst.rs)
 //   Calls:   common_abi.glsl
-//   Proofs:  proofs/LosslessSparseInt4/IntegerMantissaReductionAndZeroTies.lean (zero-flip speculative rollout),
-//            proofs/LosslessSparseInt4/NextGenLosslessOperational.lean (Wald EMA / thresholds)
+//   Proofs:  proofs/BitLock/IntegerMantissaReductionAndZeroTies.lean (zero-flip speculative rollout),
+//            proofs/BitLock/NextGenLosslessOperational.lean (Wald EMA / thresholds)
 //   Architecture (Core Rules 2, 4, 14, 16):
 //     - Layout D (5 SSBOs):
 //         binding 0: k_cache_buf (RW, used only when pc.token_offset == 1u for in-place fork KV compaction)

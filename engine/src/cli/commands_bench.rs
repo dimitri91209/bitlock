@@ -1,40 +1,26 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 BitLock Maintainers & Contributors
-//! CLI handlers for `gpu-verify` and `cpu-bench` subcommands.
+//! CLI handlers for `gpu-verify` and `model-bench` subcommands.
 //!
-//! Dispatches multi-backend HIP/Vulkan verification (`run_gpu_verify_suite`) and multi-threaded
-//! Rayon CPU sparse-INT4 / `BF16` / `ExactFunnel` parity and throughput benchmarks.
+//! Dispatches the pure-integer `u32` Vulkan hardware self-test (`run_next_gen_vulkan_gpu_verify`)
+//! and full-model decode benchmarks (`NextGenTransformerRunner` and `BitLockModelRunner`).
 //!
 //! Used by: `crate::cli::run_cli_from_args`.
 //! Calls: `crate::cli::args::{CommonFlags, emit_json, load_optional_config, print_usage}`,
-//! `crate::common::binary_io::read_proc_self_rss_kib`, `crate::common::disable_flags::disabled_dtypes_names`,
-//! `crate::common::prng::lcg64_next`, `crate::verification::run_gpu_verify_suite`, `crate::codec`, and `crate::backends::cpu`.
+//! `crate::common::prng::lcg64_next`, `crate::next_gen_codec`, `crate::next_gen_runtime`, and
+//! `crate::runtime::BitLockModelRunner`.
 
-use crate::backends::cpu::{
-    compare_f32_slices_ulp, cpu_octave_2of4_clz_sparse_int4_gemm,
-    cpu_octave_2of4_clz_sparse_int4_gemv_f32,
-    cpu_fp64_reference_gemm, cpu_native_bf16_gemm_f32, cpu_native_bf16_gemv_f32,
-    cpu_full_bf16_gemm_f32, cpu_funnel_gemv_f32, exact_funnel_patch_gemv,
-};
 use crate::cli::args::{emit_json, load_optional_config, print_usage, CommonFlags};
-use crate::codec::{
-    pack_activations_i8_colmajor, pack_exact_funnel_matrix_u32, pack_full_bf16_for_gpu_gemm,
-    pack_matrix_for_gpu_gemm, pack_native_bf16_pairs,
-};
-use crate::common::binary_io::read_proc_self_rss_kib;
-use crate::common::disable_flags::disabled_dtypes_names;
-use crate::common::dtypes::FloatFormat;
 use crate::common::prng::lcg64_next;
-use crate::verification::run_gpu_verify_suite;
 use serde_json::json;
 use std::time::Instant;
 
-/// Execute `bitlock gpu-verify` across `"hip"`, `"vulkan"`, or `"both"`.
+/// Execute `bitlock gpu-verify` using the pure-integer `u32` Vulkan runtime (`0 OpTypeFloat`).
 ///
 /// Used by: `crate::cli::run_cli_from_args`.
-/// Calls: `load_optional_config`, `CommonFlags`, `run_gpu_verify_suite`, `emit_json`.
+/// Calls: `load_optional_config`, `CommonFlags`, `run_next_gen_vulkan_gpu_verify`, `emit_json`.
 pub fn run_gpu_verify(rest: &[String]) -> Result<(), String> {
-    let mut backend = "both".to_string();
+    let mut backend = "vulkan".to_string();
     let mut common = CommonFlags::new();
     if let Some(yaml_cfg) = load_optional_config(rest)? {
         common.apply_yaml(&yaml_cfg)?;
@@ -61,16 +47,327 @@ pub fn run_gpu_verify(rest: &[String]) -> Result<(), String> {
     }
     let mask = common.resolve_disabled_mask()?;
     common.propagate_runtime_env(mask);
-    let rep = run_gpu_verify_suite(&backend)?;
+    if backend.eq_ignore_ascii_case("hip") {
+        return Err(
+            "HIP gpu-verify is retired in BitLock v0.6.0; run `bitlock gpu-verify --backend vulkan`"
+                .to_string(),
+        );
+    }
+    let rep = run_next_gen_vulkan_gpu_verify()?;
     emit_json(&rep, &common.report_out, false)
 }
 
+/// Standalone pure-integer `u32` Vulkan hardware self-test (`0 OpTypeFloat`, `0` legacy dependencies).
+fn run_next_gen_vulkan_gpu_verify() -> Result<serde_json::Value, String> {
+    use crate::next_gen_codec::gptq_int4_split_three_bit_core::{
+        encode_gptq_int4_split_core, GptqInt4RawInput,
+    };
+    use crate::next_gen_codec::int8_split_draft::encode_int8_split_draft_tensor;
+    use crate::next_gen_codec::nvfp4_e2m1_delta4_scales::encode_nvfp4_e2m1_delta4_tensor;
+    use crate::next_gen_runtime::abi::{Buffer1Header, Buffer2Header, FormatId, NextGenDtype};
+    use crate::next_gen_runtime::buffer_arena::LoadedNextGenWeight;
+    use crate::next_gen_runtime::dispatch_matrix::{MatrixDispatchScratch, VerifyStageFilter};
+    use crate::next_gen_runtime::gptq_int4_split_three_bit_core::{
+        record_gptq_int4_linear, record_gptq_int4_passthrough, register_gptq_headers,
+        register_gptq_passthrough, GptqPassthroughMeta,
+    };
+    use crate::next_gen_runtime::int8_split_draft::record_int8_split_draft_verify;
+    use crate::next_gen_runtime::nvfp4_e2m1_delta4_scales::{
+        record_nvfp4_passthrough, record_nvfp4_verify, register_nvfp4_passthrough,
+        Nvfp4PassthroughMeta,
+    };
+    use crate::next_gen_runtime::vulkan_context::{BufferBinding, NextGenVulkanContext};
+    use std::sync::Arc;
+
+    let t0 = Instant::now();
+    let ctx = NextGenVulkanContext::new()?;
+    let device_name = ctx.caps.device_name.clone();
+    let subgroup_size = ctx.base_spec.subgroup_size;
+    let coop_shape = ctx
+        .profile
+        .coop_int8_shape
+        .map(|s| format!("{}x{}x{}", s.m, s.n, s.k))
+        .unwrap_or_else(|| "none".to_string());
+
+    let m = 32usize;
+    let k = 128usize;
+    let mut seed: u64 = 0x517CC1B727220A95;
+    let mut next_u32 = || -> u32 { (lcg64_next(&mut seed) >> 32) as u32 };
+    let mut x_bf16 = Vec::with_capacity(k);
+    for _ in 0..k {
+        let sign = (next_u32() & 1) << 15;
+        let exp = 124u32 + (next_u32() % 6);
+        let mant = next_u32() & 0x7F;
+        x_bf16.push((sign | (exp << 7) | mant) as u16);
+    }
+    let x_gpu = ctx.alloc_and_upload_device(bytemuck::cast_slice(&x_bf16))?;
+    let mut scratch = MatrixDispatchScratch::allocate(&ctx, 4, k as u32, m as u32)?;
+
+    // 1. NVFP4 pure-integer passthrough vs quantized u32 bit-exact check
+    let mut nv_packed = vec![0u8; m * (k / 2)];
+    for b in &mut nv_packed {
+        *b = (next_u32() & 0xFF) as u8;
+    }
+    let mut nv_scales = vec![0x38u8; m * (k / 16)];
+    for s in &mut nv_scales {
+        let raw = (next_u32() & 0x7F) as u8;
+        *s = if raw == 0 || raw == 0x7F { 0x38 } else { raw };
+    }
+    let gscale_direct_bits = 0x3E80_0000u32; // 0.25 exact power-of-two
+    let gscale_inv_bits = 0x4080_0000u32; // 4.0 exact reciprocal
+    let nv_raw_w = ctx.alloc_and_upload_device(&nv_packed)?;
+    let nv_raw_sc = ctx.alloc_and_upload_device(&nv_scales)?;
+    register_nvfp4_passthrough(
+        nv_raw_w.raw_buffer(),
+        Nvfp4PassthroughMeta {
+            weight_scale: Arc::new(nv_raw_sc),
+            effective_global_scale_f32_bits: gscale_direct_bits,
+            has_global_scale: true,
+            expert_global_scales: None,
+        },
+    );
+    let nv_pass_w = LoadedNextGenWeight {
+        logical_name: "gpu_verify_nvfp4_pass".to_string(),
+        format_id: FormatId::Passthrough,
+        orig_dtype: "NVFP4".to_string(),
+        orig_shape: vec![m, k],
+        buf1_header: None,
+        buf2_header: None,
+        weight_buf1: Arc::new(nv_raw_w),
+        weight_buf2: None,
+        column_shift_buf: None,
+        paired_perm_group: None,
+    };
+    let nv_enc = encode_nvfp4_e2m1_delta4_tensor(&nv_packed, &nv_scales, m, k, Some(gscale_inv_bits))?;
+    let nv_b1 = ctx.alloc_and_upload_device(bytemuck::cast_slice(&nv_enc.weight_buf1_u32))?;
+    let nv_b2 = ctx.alloc_and_upload_device(bytemuck::cast_slice(&nv_enc.weight_buf2_u32))?;
+    let nv_h1: Buffer1Header = *bytemuck::from_bytes(bytemuck::cast_slice(&nv_enc.weight_buf1_u32[..16]));
+    let nv_h2: Buffer2Header = *bytemuck::from_bytes(bytemuck::cast_slice(&nv_enc.weight_buf2_u32[..6]));
+    let nv_quant_w = LoadedNextGenWeight {
+        logical_name: "gpu_verify_nvfp4_quant".to_string(),
+        format_id: FormatId::Nvfp4E2M1Delta4Scales,
+        orig_dtype: "NVFP4".to_string(),
+        orig_shape: vec![m, k],
+        buf1_header: Some(nv_h1),
+        buf2_header: Some(nv_h2),
+        weight_buf1: Arc::new(nv_b1),
+        weight_buf2: Some(Arc::new(nv_b2)),
+        column_shift_buf: None,
+        paired_perm_group: None,
+    };
+    let out_a = ctx.allocator.alloc_device_buffer(m * 2 + 256)?;
+    let out_b = ctx.allocator.alloc_device_buffer(m * 2 + 256)?;
+    let mut rec = ctx.begin_recording(true)?;
+    record_nvfp4_passthrough(
+        &ctx,
+        &mut rec,
+        &nv_pass_w,
+        BufferBinding::whole(&x_gpu),
+        None,
+        BufferBinding::whole(&out_a),
+        1,
+        NextGenDtype::Bf16,
+        NextGenDtype::Bf16,
+    )?;
+    record_nvfp4_verify(
+        &ctx,
+        &mut rec,
+        &mut scratch,
+        &nv_quant_w,
+        BufferBinding::whole(&x_gpu),
+        None,
+        BufferBinding::whole(&out_b),
+        1,
+        0,
+        (m as u32).div_ceil(2),
+        NextGenDtype::Bf16,
+        VerifyStageFilter::All,
+    )?;
+    ctx.submit_and_wait(&rec.finish()?)?;
+    let nv_pass_out = ctx.download_from_device(&out_a, 0, m * 2)?;
+    let nv_quant_out = ctx.download_from_device(&out_b, 0, m * 2)?;
+    let nvfp4_mismatches = nv_pass_out
+        .chunks_exact(2)
+        .zip(nv_quant_out.chunks_exact(2))
+        .filter(|(a, b)| a != b)
+        .count();
+
+    // 2. GPTQ INT4 pure-integer passthrough vs quantized u32 bit-exact check
+    let group_size = 64usize;
+    let num_groups = k / group_size;
+    let mut qweight = vec![0u32; (k / 8) * m];
+    for w in &mut qweight {
+        *w = next_u32();
+    }
+    let mut scales_fp16 = vec![0x3C00u16; num_groups * m];
+    for s in &mut scales_fp16 {
+        let exp = 12u16 + ((next_u32() % 5) as u16);
+        let mant = (next_u32() & 0x3FF) as u16;
+        *s = (exp << 10) | mant;
+    }
+    let qzeros = vec![0x7777_7777u32; num_groups * (m / 8)];
+    let g_idx: Vec<i32> = (0..k).map(|c| (c / group_size) as i32).collect();
+    let gptq_qw_gpu = ctx.alloc_and_upload_device(bytemuck::cast_slice(&qweight))?;
+    let gptq_sc_gpu = ctx.alloc_and_upload_device(bytemuck::cast_slice(&scales_fp16))?;
+    let gptq_qz_gpu = ctx.alloc_and_upload_device(bytemuck::cast_slice(&qzeros))?;
+    let gptq_gi_gpu = ctx.alloc_and_upload_device(bytemuck::cast_slice(&g_idx))?;
+    register_gptq_passthrough(
+        gptq_qw_gpu.raw_buffer(),
+        GptqPassthroughMeta {
+            scales: Arc::new(gptq_sc_gpu),
+            qzeros: Some(Arc::new(gptq_qz_gpu)),
+            g_idx: Some(Arc::new(gptq_gi_gpu)),
+            group_size: group_size as u32,
+            num_groups: num_groups as u32,
+            uniform_zero_point: 8,
+            qzeros_plus_one: true,
+            moe_gidx_word_off: u32::MAX,
+        },
+    );
+    let gptq_pass_w = LoadedNextGenWeight {
+        logical_name: "gpu_verify_gptq_pass".to_string(),
+        format_id: FormatId::Passthrough,
+        orig_dtype: "GPTQ_I4".to_string(),
+        orig_shape: vec![m, k],
+        buf1_header: None,
+        buf2_header: None,
+        weight_buf1: Arc::new(gptq_qw_gpu),
+        weight_buf2: None,
+        column_shift_buf: None,
+        paired_perm_group: None,
+    };
+    let gptq_enc = encode_gptq_int4_split_core(&GptqInt4RawInput {
+        num_rows: m,
+        num_cols: k,
+        group_size,
+        qweight_u32: &qweight,
+        scales_fp16: &scales_fp16,
+        qzeros_u32: &qzeros,
+        g_idx_i32: &g_idx,
+        bias_fp16: None,
+        qzeros_plus_one: true,
+        omit_inline_col_perm: false,
+    })?;
+    let gptq_b1 = ctx.alloc_and_upload_device(bytemuck::cast_slice(&gptq_enc.buf1_u32))?;
+    let gptq_b2 = ctx.alloc_and_upload_device(bytemuck::cast_slice(&gptq_enc.buf2_u32))?;
+    register_gptq_headers(gptq_b1.raw_buffer(), gptq_enc.buf1_header, gptq_enc.buf2_header);
+    let gptq_quant_w = LoadedNextGenWeight {
+        logical_name: "gpu_verify_gptq_quant".to_string(),
+        format_id: FormatId::GptqInt4SplitThreeBitCore,
+        orig_dtype: "GPTQ_INT4".to_string(),
+        orig_shape: vec![m, k],
+        buf1_header: None,
+        buf2_header: None,
+        weight_buf1: Arc::new(gptq_b1),
+        weight_buf2: Some(Arc::new(gptq_b2)),
+        column_shift_buf: None,
+        paired_perm_group: None,
+    };
+    let mut rec2 = ctx.begin_recording(true)?;
+    record_gptq_int4_passthrough(
+        &ctx,
+        &mut rec2,
+        &gptq_pass_w,
+        BufferBinding::whole(&x_gpu),
+        BufferBinding::whole(&out_a),
+        1,
+        NextGenDtype::Bf16,
+        NextGenDtype::Bf16,
+    )?;
+    record_gptq_int4_linear(
+        &ctx,
+        &mut rec2,
+        &gptq_quant_w,
+        BufferBinding::whole(&x_gpu),
+        BufferBinding::whole(&out_b),
+        &scratch,
+        1,
+        NextGenDtype::Bf16,
+        NextGenDtype::Bf16,
+        0,
+        false,
+    )?;
+    ctx.submit_and_wait(&rec2.finish()?)?;
+    let gptq_pass_out = ctx.download_from_device(&out_a, 0, m * 2)?;
+    let gptq_quant_out = ctx.download_from_device(&out_b, 0, m * 2)?;
+    let gptq_mismatches = gptq_pass_out
+        .chunks_exact(2)
+        .zip(gptq_quant_out.chunks_exact(2))
+        .filter(|(a, b)| a != b)
+        .count();
+
+    // 3. INT8 Split-Draft pure-integer Verify smoke check
+    let mut w_i8 = vec![0i8; m * k];
+    for v in &mut w_i8 {
+        *v = ((next_u32() & 0xFF) as i8).clamp(-127, 127);
+    }
+    let i8_enc = encode_int8_split_draft_tensor(&w_i8, m, k, 1)?;
+    let i8_b1 = ctx.alloc_and_upload_device(bytemuck::cast_slice(&i8_enc.buf1_words))?;
+    let i8_b2 = ctx.alloc_and_upload_device(bytemuck::cast_slice(&i8_enc.buf2_words))?;
+    let i8_h1: Buffer1Header = *bytemuck::from_bytes(bytemuck::cast_slice(&i8_enc.buf1_words[..16]));
+    let i8_h2: Buffer2Header = *bytemuck::from_bytes(bytemuck::cast_slice(&i8_enc.buf2_words[..6]));
+    let i8_w = LoadedNextGenWeight {
+        logical_name: "gpu_verify_int8_quant".to_string(),
+        format_id: FormatId::Int8Centered7BitSwarTile,
+        orig_dtype: "I8".to_string(),
+        orig_shape: vec![m, k],
+        buf1_header: Some(i8_h1),
+        buf2_header: Some(i8_h2),
+        weight_buf1: Arc::new(i8_b1),
+        weight_buf2: Some(Arc::new(i8_b2)),
+        column_shift_buf: None,
+        paired_perm_group: None,
+    };
+    let mut rec3 = ctx.begin_recording(true)?;
+    record_int8_split_draft_verify(
+        &ctx,
+        &mut rec3,
+        &mut scratch,
+        &i8_w,
+        BufferBinding::whole(&x_gpu),
+        None,
+        BufferBinding::whole(&out_a),
+        1,
+        0,
+        (m as u32).div_ceil(2),
+        NextGenDtype::Bf16,
+        VerifyStageFilter::All,
+    )?;
+    ctx.submit_and_wait(&rec3.finish()?)?;
+    let i8_out = ctx.download_from_device(&out_a, 0, m * 2)?;
+    let i8_nans = i8_out
+        .chunks_exact(2)
+        .filter(|b| (u16::from_le_bytes([b[0], b[1]]) & 0x7FFF) > 0x7F80)
+        .count();
+
+    let passed = nvfp4_mismatches == 0 && gptq_mismatches == 0 && i8_nans == 0;
+    if !passed {
+        return Err(format!(
+            "Vulkan u32 gpu-verify failed: nvfp4_mismatches={nvfp4_mismatches}, gptq_mismatches={gptq_mismatches}, int8_nans={i8_nans}"
+        ));
+    }
+    Ok(json!({
+        "command": "gpu-verify",
+        "backend": "vulkan",
+        "version": crate::serve::BITLOCK_VERSION,
+        "device_name": device_name,
+        "subgroup_size": subgroup_size,
+        "coop_int8_shape": coop_shape,
+        "pure_integer_u32": true,
+        "nvfp4_passthrough_vs_u32_mismatches": nvfp4_mismatches,
+        "gptq_passthrough_vs_u32_mismatches": gptq_mismatches,
+        "int8_verify_nans": i8_nans,
+        "elapsed_ms": t0.elapsed().as_millis() as u64,
+        "passed": passed,
+    }))
+}
+
 /// Execute `bitlock model-bench` running the shared backend-agnostic full-model engine runner
-/// (`Lsi4ModelRunner`) on `--backend vulkan` or `--backend hip` with single-submission Eager
+/// (`BitLockModelRunner`) on `--backend vulkan` or `--backend hip` with single-submission Eager
 /// and/or reusable Graph replay (`VkCommandBuffer` / `hipGraph_t`).
 ///
 /// Used by: `crate::cli::run_cli_from_args`.
-/// Calls: `Lsi4ModelRunner::{open, info, reset_telemetry, get_telemetry, generate_greedy, benchmark_decode}`.
+/// Calls: `BitLockModelRunner::{open, info, reset_telemetry, get_telemetry, generate_greedy, benchmark_decode}`.
 pub fn run_model_bench(rest: &[String]) -> Result<(), String> {
     let mut model_dir = String::new();
     let mut backend = "vulkan".to_string();
@@ -79,7 +376,8 @@ pub fn run_model_bench(rest: &[String]) -> Result<(), String> {
     let mut min_iters = 8u32;
     let mut warmup_ms = 150u32;
     let mut max_seq_len = 256u32;
-    let mut prompt_ids: Vec<u32> = vec![1, 15043, 29892, 920, 526, 366, 29973];
+    let mut explicit_prompt_ids: Option<Vec<u32>> = None;
+    let mut prompt_text: Option<String> = None;
     let mut common = CommonFlags::new();
     if let Some(yaml_cfg) = load_optional_config(rest)? {
         common.apply_yaml(&yaml_cfg)?;
@@ -138,11 +436,16 @@ pub fn run_model_bench(rest: &[String]) -> Result<(), String> {
             "--prompt-ids" => {
                 i += 1;
                 let csv = rest.get(i).ok_or("missing --prompt-ids value")?;
-                prompt_ids = csv
-                    .split(',')
-                    .filter(|s| !s.trim().is_empty())
-                    .map(|s| s.trim().parse::<u32>().map_err(|_| "bad --prompt-ids entry"))
-                    .collect::<Result<Vec<u32>, _>>()?;
+                explicit_prompt_ids = Some(
+                    csv.split(',')
+                        .filter(|s| !s.trim().is_empty())
+                        .map(|s| s.trim().parse::<u32>().map_err(|_| "bad --prompt-ids entry"))
+                        .collect::<Result<Vec<u32>, _>>()?,
+                );
+            }
+            "--prompt" => {
+                i += 1;
+                prompt_text = Some(rest.get(i).ok_or("missing --prompt value")?.clone());
             }
             "-h" | "--help" => {
                 print_usage();
@@ -158,12 +461,35 @@ pub fn run_model_bench(rest: &[String]) -> Result<(), String> {
     let mask = common.resolve_disabled_mask()?;
     common.propagate_runtime_env(mask);
     let backend_pref = match backend.trim().to_ascii_lowercase().as_str() {
-        "vulkan" | "vk" => crate::common::gpu_abi_layout::LSI4_BACKEND_VULKAN,
-        "hip" | "rocm" => crate::common::gpu_abi_layout::LSI4_BACKEND_HIP,
+        "vulkan" | "vk" => crate::common::gpu_abi_layout::BITLOCK_BACKEND_VULKAN,
+        "hip" | "rocm" => crate::common::gpu_abi_layout::BITLOCK_BACKEND_HIP,
         other => return Err(format!("unsupported --backend '{}' (expected vulkan|hip)", other)),
     };
     let model_path = std::path::Path::new(&model_dir);
-    if backend_pref == crate::common::gpu_abi_layout::LSI4_BACKEND_VULKAN
+    let prompt_ids: Vec<u32> = if let Some(ids) = explicit_prompt_ids {
+        if ids.is_empty() {
+            return Err("--prompt-ids cannot be empty".to_string());
+        }
+        ids
+    } else if let Some(text) = prompt_text {
+        let tok = crate::serve::tokenizer::ModelTokenizer::load(model_path, &[])?;
+        let ids = tok.encode(&text, true)?;
+        if ids.is_empty() {
+            return Err(format!("--prompt '{}' encoded to 0 tokens", text));
+        }
+        ids
+    } else if model_path.join("tokenizer.json").is_file() {
+        let default_prompt = "Hello, how are you?";
+        match crate::serve::tokenizer::ModelTokenizer::load(model_path, &[])
+            .and_then(|tok| tok.encode(default_prompt, true))
+        {
+            Ok(ids) if !ids.is_empty() => ids,
+            _ => vec![1, 15043, 29892, 920, 526, 366, 29973],
+        }
+    } else {
+        vec![1, 15043, 29892, 920, 526, 366, 29973]
+    };
+    if backend_pref == crate::common::gpu_abi_layout::BITLOCK_BACKEND_VULKAN
         && crate::next_gen_codec::safetensors_io::is_next_gen_quantized_checkpoint(model_path)
     {
         let ctx = crate::next_gen_runtime::vulkan_context::NextGenVulkanContext::new()?;
@@ -219,7 +545,7 @@ pub fn run_model_bench(rest: &[String]) -> Result<(), String> {
             false,
         );
     }
-    let runner = crate::runtime::Lsi4ModelRunner::open(
+    let runner = crate::runtime::BitLockModelRunner::open(
         model_path,
         backend_pref as u32,
         max_seq_len,
@@ -258,179 +584,6 @@ pub fn run_model_bench(rest: &[String]) -> Result<(), String> {
                 "hipblaslt_float_launches": tel.hipblaslt_float_launches,
                 "scratch_unpack_launches": tel.scratch_unpack_launches,
                 "stream_sync_calls": tel.stream_sync_calls,
-            },
-        }),
-        &common.report_out,
-        false,
-    )
-}
-
-/// Execute `bitlock cpu-bench` measuring Rayon CPU sparse-INT4, native `BF16`, full-cascade `BF16`,
-/// and `ExactFunnel` GEMM/GEMV parity and throughput against exact `f64` dot-product references.
-///
-/// Used by: `crate::cli::run_cli_from_args`.
-/// Calls: `load_optional_config`, `CommonFlags`, `lcg64_next`, `crate::codec` packers,
-/// `crate::backends::cpu` kernels, `read_proc_self_rss_kib`, `disabled_dtypes_names`, `emit_json`.
-pub fn run_cpu_bench(rest: &[String]) -> Result<(), String> {
-    let mut m = 512usize;
-    let mut n = 64usize;
-    let mut k = 2048usize;
-    let mut common = CommonFlags::new();
-    if let Some(yaml_cfg) = load_optional_config(rest)? {
-        common.apply_yaml(&yaml_cfg)?;
-    }
-    let mut i = 0;
-    while i < rest.len() {
-        let arg = rest[i].as_str();
-        if common.try_consume(arg, rest, &mut i)? {
-            i += 1;
-            continue;
-        }
-        match arg {
-            "--m" => {
-                i += 1;
-                m = rest
-                    .get(i)
-                    .ok_or("missing --m")?
-                    .parse()
-                    .map_err(|_| "bad --m")?;
-            }
-            "--n" => {
-                i += 1;
-                n = rest
-                    .get(i)
-                    .ok_or("missing --n")?
-                    .parse()
-                    .map_err(|_| "bad --n")?;
-            }
-            "--k" => {
-                i += 1;
-                k = rest
-                    .get(i)
-                    .ok_or("missing --k")?
-                    .parse()
-                    .map_err(|_| "bad --k")?;
-            }
-            "-h" | "--help" => {
-                print_usage();
-                return Ok(());
-            }
-            other => return Err(format!("unknown flag '{}' for cpu-bench", other)),
-        }
-        i += 1;
-    }
-    let mask = common.resolve_disabled_mask()?;
-    common.propagate_runtime_env(mask);
-
-    let mut rng = 0x1234_5678_9ABC_DEF0u64;
-    let w_raw: Vec<u32> = (0..(m * k))
-        .map(|_| {
-            let r = lcg64_next(&mut rng);
-            if (r & 7) == 0 {
-                0
-            } else {
-                let s = ((r >> 4) & 1) as u32;
-                let e = 123u32 + (((r >> 8) as u32) & 3);
-                let mt = ((r >> 16) as u32) & 0x7F;
-                (s << 15) | (e << 7) | mt
-            }
-        })
-        .collect();
-    let x_i8: Vec<i8> = (0..(k * n))
-        .map(|_| ((lcg64_next(&mut rng) % 255) as i32 - 127) as i8)
-        .collect();
-    let act_exp = -6;
-    let w_gemm = pack_matrix_for_gpu_gemm(FloatFormat::BF16, &w_raw, m, k, act_exp);
-    let x_col = pack_activations_i8_colmajor(&x_i8, k, n);
-
-    let t_gemm = Instant::now();
-    let c_cpu = cpu_octave_2of4_clz_sparse_int4_gemm(&w_gemm, &x_col, n, act_exp);
-    let gemm_ms = t_gemm.elapsed().as_secs_f64() * 1000.0;
-    let c_ref = cpu_fp64_reference_gemm(FloatFormat::BF16, &w_raw, &x_i8, m, n, k, act_exp);
-    let gemm_parity = compare_f32_slices_ulp(&c_cpu, &c_ref);
-
-    let x_vec: Vec<f32> = (0..k)
-        .map(|idx| ((idx as i32 % 31) - 15) as f32 * 0.125)
-        .collect();
-    let t_gemv = Instant::now();
-    let y_cpu = cpu_octave_2of4_clz_sparse_int4_gemv_f32(&w_gemm, &x_vec);
-    let gemv_ms = t_gemv.elapsed().as_secs_f64() * 1000.0;
-    let mut y_ref = vec![0.0f32; m];
-    for row in 0..m {
-        let mut s = 0.0f64;
-        for kk in 0..k {
-            let wf = f32::from_bits(w_raw[row * k + kk] << 16) as f64;
-            s += wf * (x_vec[kk] as f64);
-        }
-        y_ref[row] = s as f32;
-    }
-    let gemv_parity = compare_f32_slices_ulp(&y_cpu, &y_ref);
-
-    let w_u16: Vec<u16> = w_raw.iter().map(|&v| v as u16).collect();
-    let nat_pairs = pack_native_bf16_pairs(&w_u16);
-    let full_bf16_bufs = pack_full_bf16_for_gpu_gemm(&w_u16, m, k);
-    let exact_funnel_mat = pack_exact_funnel_matrix_u32(FloatFormat::BF16, &w_raw, m, k);
-
-    let t_nat_gemm = Instant::now();
-    let _c_nat = cpu_native_bf16_gemm_f32(&nat_pairs, &x_col, m, n, k, act_exp);
-    let native_bf16_gemm_ms = t_nat_gemm.elapsed().as_secs_f64() * 1000.0;
-
-    let t_nat_gemv = Instant::now();
-    let _y_nat = cpu_native_bf16_gemv_f32(&nat_pairs, &x_vec, m, k);
-    let native_bf16_gemv_ms = t_nat_gemv.elapsed().as_secs_f64() * 1000.0;
-
-    let t_full = Instant::now();
-    let c_full = cpu_full_bf16_gemm_f32(&full_bf16_bufs, &x_col, n, act_exp);
-    let full_bf16_gemm_ms = t_full.elapsed().as_secs_f64() * 1000.0;
-    let full_bf16_vs_fp64 = compare_f32_slices_ulp(&c_full, &c_ref);
-
-    let t_fun = Instant::now();
-    let y_fun_a = cpu_funnel_gemv_f32(&exact_funnel_mat, &x_vec);
-    let (y_fun_patched, plane_b_survivors) =
-        exact_funnel_patch_gemv(&exact_funnel_mat, &y_fun_a, &x_vec);
-    let funnel_gemv_ms = t_fun.elapsed().as_secs_f64() * 1000.0;
-
-    let argmax_exact = y_ref
-        .iter()
-        .enumerate()
-        .max_by(|a, b| a.1.total_cmp(b.1))
-        .map(|(idx, _)| idx)
-        .unwrap_or(0);
-    let argmax_funnel = y_fun_patched
-        .iter()
-        .enumerate()
-        .max_by(|a, b| a.1.total_cmp(b.1))
-        .map(|(idx, _)| idx)
-        .unwrap_or(0);
-    let greedy_div = usize::from(argmax_funnel != argmax_exact);
-    let (hwm_kib, rss_kib) = read_proc_self_rss_kib();
-
-    emit_json(
-        &json!({
-            "m": m,
-            "n": n,
-            "k": k,
-            "disabled_dtypes_mask": mask,
-            "disabled_dtypes": disabled_dtypes_names(mask),
-            "mem_max": common.mem_max,
-            "rayon_threads": rayon::current_num_threads(),
-            "peak_rss_kib": hwm_kib,
-            "rss_kib": rss_kib,
-            "gemm_ms": gemm_ms,
-            "gemm_gops_equiv": (2.0 * (m as f64) * (n as f64) * (k as f64)) / (gemm_ms * 1e6),
-            "gemm_vs_fp64": gemm_parity,
-            "gemv_ms": gemv_ms,
-            "gemv_vs_fp64": gemv_parity,
-            "native_bf16_gemm_ms": native_bf16_gemm_ms,
-            "native_bf16_gemv_ms": native_bf16_gemv_ms,
-            "full_bf16_gemm_ms": full_bf16_gemm_ms,
-            "full_bf16_vs_fp64": full_bf16_vs_fp64,
-            "funnel_gemv_ms": funnel_gemv_ms,
-            "funnel_plane_b_survivors": plane_b_survivors,
-            "greedy_token_divergence": {
-                "divergences": greedy_div,
-                "total_tokens": 1,
-                "formatted": format!("{}/1", greedy_div),
             },
         }),
         &common.report_out,

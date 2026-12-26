@@ -11,21 +11,21 @@
 //! block maximum + `2` outlier channels per `4096` columns, so `A2` / cold windows appear as in real
 //! hidden states).
 //! Prints wall-clock us per sweep, weight bytes streamed, and a `CRC32C` of all `BF16` outputs so that shader variants
-//! loaded through `LSI4_NEXTGEN_SPV_DIR` can be checked bit-identical against the committed shaders.
+//! loaded through `BITLOCK_NEXTGEN_SPV_DIR` can be checked bit-identical against the committed shaders.
 //! `0` floats in the math; writes nothing outside VRAM.
 //!
-//! Usage: `LSI4_NEXT_GEN_BITNEST_1R=1 cargo run --release --offline --example
+//! Usage: `BITLOCK_NEXT_GEN_BITNEST_1R=1 cargo run --release --offline --example
 //!         bitnest1r_linear_microbench -- <model_dir> <layer_idx,...> <draft|verify>`
 
-use lsi4::common::checksum::crc32c_update;
-use lsi4::common::prng::splitmix64_next;
-use lsi4::next_gen_codec::anchor_and_pack::{encode_bf16_tensor, Bf16EncodeOptions};
-use lsi4::next_gen_codec::binary_format::{le_bytes_to_u16_vec, FormatId as CodecFormatId};
-use lsi4::next_gen_codec::safetensors_io::LoadedSafetensors;
-use lsi4::next_gen_runtime::abi::{Buffer1Header, Buffer2Header, FormatId, NextGenDtype};
-use lsi4::next_gen_runtime::buffer_arena::LoadedNextGenWeight;
-use lsi4::next_gen_runtime::dispatch_matrix::{record_linear_bf16, MatrixDispatchScratch};
-use lsi4::next_gen_runtime::vulkan_context::{BufferBinding, NextGenVulkanContext};
+use bitlock::common::checksum::crc32c_update;
+use bitlock::common::prng::splitmix64_next;
+use bitlock::next_gen_codec::anchor_and_pack::{encode_bf16_tensor, Bf16EncodeOptions};
+use bitlock::next_gen_codec::binary_format::{le_bytes_to_u16_vec, FormatId as CodecFormatId};
+use bitlock::next_gen_codec::safetensors_io::LoadedSafetensors;
+use bitlock::next_gen_runtime::abi::{Buffer1Header, Buffer2Header, FormatId, NextGenDtype};
+use bitlock::next_gen_runtime::buffer_arena::LoadedNextGenWeight;
+use bitlock::next_gen_runtime::dispatch_matrix::{record_linear_bf16, MatrixDispatchScratch};
+use bitlock::next_gen_runtime::vulkan_context::{BufferBinding, NextGenVulkanContext};
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
@@ -101,7 +101,7 @@ fn main() {
         eprintln!("usage: bitnest1r_linear_microbench <model_dir> <layer_idx,...> <draft|verify>");
         std::process::exit(2);
     }
-    std::env::set_var("LSI4_NEXT_GEN_BITNEST_1R", "1");
+    std::env::set_var("BITLOCK_NEXT_GEN_BITNEST_1R", "1");
     let model_dir = Path::new(&cli_args[1]);
     let layer_indices: Vec<usize> = cli_args[2].split(',').map(|text| text.trim().parse().expect("layer idx")).collect();
     let is_mode_a_draft = cli_args[3] == "draft";

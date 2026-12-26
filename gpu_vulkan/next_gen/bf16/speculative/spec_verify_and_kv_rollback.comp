@@ -123,13 +123,16 @@ void main() {
                 cooldown = cooldown_base + 8u;
             }
         } else {
-            // 1-line order-invariant Wald-Identity EMA (`observed_trials = min(accepted + 1, k_draft) in [1..15]`):
-            // `ema' = ((16 - observed_trials) * ema + (accepted << 8) + 8) >> 4` (`0` loops, `0` div).
+            // 1-line order-invariant Wald-Identity EMA (`acc_eff = min(accepted, 15)`, `observed_trials in [1..15]`):
+            // `ema' = ((16 - observed_trials) * ema + (acc_eff << 8) + 8) >> 4` (`0` loops, `0` div, `0` overflow at k=31).
             uint clamped_ema_q8  = min(ema_q8, 256u);
-            uint observed_trials = min((accepted < k_draft) ? (accepted + 1u) : k_draft, 15u);
-            ema_q8 = ((16u - observed_trials) * clamped_ema_q8 + (accepted << 8u) + 8u) >> 4u;
+            uint acc_eff         = min(accepted, 15u);
+            uint observed_trials = min((accepted < k_draft) ? (acc_eff + 1u) : min(k_draft, 15u), 15u);
+            ema_q8 = ((16u - observed_trials) * clamped_ema_q8 + (acc_eff << 8u) + 8u) >> 4u;
 
-            if (ema_q8 >= threshold_k15_q8) {
+            if (ema_q8 >= 248u && k_draft >= 15u && accepted >= 15u) {
+                k_draft = 31u;
+            } else if (ema_q8 >= threshold_k15_q8) {
                 k_draft = 15u;
             } else if (ema_q8 >= threshold_k7_q8) {
                 k_draft = 7u;

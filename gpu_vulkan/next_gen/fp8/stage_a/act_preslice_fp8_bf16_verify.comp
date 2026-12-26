@@ -1,0 +1,163 @@
+// SPDX-License-Identifier: Apache-2.0
+// Dedicated Stage A `act_preslice_fp8_bf16_verify.comp` (Format 12 Fp8E4M3SevenOctaveSplitDraft)
+//   Used by: engine/src/next_gen_runtime/fp8_seven_octave/verify_dispatch.rs (Verify N >= 1)
+//   Calls:   fp8_seven_octave_abi.glsl
+//   Architecture (Core Rules 2, 4, 14, 16):
+//     - 100% Pure Integer Core Vulkan 1.3 (0 OpTypeFloat, 0 OpUDiv, 0 Int64).
+//     - Subgroup-agnostic across S in {8, 16, 32, 64} and lx in {64, 128, 256}.
+//     - Each workgroup processes 1 `(tok, blk64)` pair (grid = (num_blk64, N, 1)) with 64 active lanes:
+//       splits every finite BF16 activation into exact signed 7-octave SINT8 (x_hi, x_lo):
+//         value = (x_hi * 128 + x_lo) * 2^(act_max_exp - 140)  for dx = act_max_exp - ex in [0..6]
+//       and marks rare deep lanes (dx >= 7) in x_deep_mask_{lo,hi} and non-finite lanes in act_flags.
+#version 460
+#extension GL_KHR_shader_subgroup_basic      : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle    : require
+#extension GL_EXT_control_flow_attributes    : require
+
+#include "fp8_seven_octave_abi.glsl"
+
+NEXTGEN_DECLARE_LOCAL_SIZE_1D();
+
+// Layout A (ActivationPreSliceLayout, 4 SSBOs)
+layout(std430, binding = 0) readonly  buffer InputActBuffer     { uint data[]; } in_act;
+layout(std430, binding = 1) readonly  buffer UnusedColShiftBuf  { uint data[]; } unused_col_shift;
+layout(std430, binding = 2) writeonly buffer SlicedActBuffer    { uint data[]; } out_sliced;
+layout(std430, binding = 3) readonly  buffer UnusedMetaBuf      { uint data[]; } unused_meta;
+
+// 288 B LDS (safe for SG in {8, 16, 32, 64} and lx in {64, 128, 256})
+shared int  smem_sg_max[32];
+shared uint smem_sg_or[32];
+shared uint smem_deep_bits[2];
+
+const int FP8_ACT_NEG_INF_EXP = -1000000;
+
+uint pack_four_lanes_u8(uint lane_byte) {
+    uint b0 = lane_byte;
+    uint b1 = subgroupShuffleXor(lane_byte, 1u);
+    uint b2 = subgroupShuffleXor(lane_byte, 2u);
+    uint b3 = subgroupShuffleXor(lane_byte, 3u);
+    return b0 | (b1 << 8u) | (b2 << 16u) | (b3 << 24u);
+}
+
+void main() {
+    uint blk = gl_WorkGroupID.x;
+    uint tok = gl_WorkGroupID.y;
+    if (blk >= pc.num_blk64 || tok >= pc.N) {
+        return;
+    }
+
+    uint tid    = gl_LocalInvocationID.x;
+    uint sg_id  = gl_SubgroupID;
+    uint sg_lid = gl_SubgroupInvocationID;
+    uint n_sg   = (SPEC_LOCAL_SIZE_X + SPEC_SG_SIZE - 1u) / SPEC_SG_SIZE;
+
+    int  lane_exp  = FP8_ACT_NEG_INF_EXP;
+    uint lane_sig8 = 0u;
+    uint lane_sign = 0u;
+    bool lane_nf   = false;
+
+    if (tid < 64u) {
+        uint col = (blk << 6u) + tid;
+        if (col < pc.K) {
+            uint in_tok_base = pc.act_raw_bf16_base_u32 + (pc.token_offset + tok) * pc.raw_act_token_stride_u32;
+            uint raw_word    = in_act.data[in_tok_base + (col >> 1u)];
+            uint raw16       = (raw_word >> ((col & 1u) << 4u)) & 0xFFFFu;
+            uint raw_exp     = (raw16 >> 7u) & 0xFFu;
+            uint raw_mant    = raw16 & 0x7Fu;
+            lane_sign        = (raw16 >> 15u) & 1u;
+            if (raw_exp == 0xFFu) {
+                lane_nf = true;
+            } else if ((raw_exp | raw_mant) != 0u) {
+                if (raw_exp == 0u) {
+                    int msb   = findMSB(raw_mant); // 0..6
+                    lane_exp  = msb - 6;           // -6..0
+                    lane_sig8 = raw_mant << uint(7 - msb);
+                } else {
+                    lane_exp  = int(raw_exp);
+                    lane_sig8 = 0x80u | raw_mant;
+                }
+            }
+        }
+    }
+
+    int  sg_max_exp = subgroupMax(lane_exp);
+    uint sg_nf_any  = subgroupOr(uint(lane_nf));
+    if (sg_lid == 0u) {
+        smem_sg_max[sg_id] = sg_max_exp;
+        smem_sg_or[sg_id]  = sg_nf_any;
+    }
+    if (tid < 2u) {
+        smem_deep_bits[tid] = 0u;
+    }
+    barrier();
+
+    int  block_max_exp = FP8_ACT_NEG_INF_EXP;
+    uint has_nonfin    = 0u;
+    [[dont_unroll]] for (uint s = 0u; s < n_sg; ++s) {
+        block_max_exp = max(block_max_exp, smem_sg_max[s]);
+        has_nonfin   |= smem_sg_or[s];
+    }
+
+    uint out_base = pc.act_sliced_base_u32 + (tok * pc.num_blk64 + blk) * FP8_ACT_BLK_STRIDE_U32;
+    bool all_zero = (block_max_exp == FP8_ACT_NEG_INF_EXP);
+
+    uint x_hi_byte  = 0u;
+    uint x_lo_byte  = 0u;
+    uint x_lo2_byte = 0u;
+    if (tid < 64u && !all_zero && lane_sig8 != 0u) {
+        int dx = block_max_exp - lane_exp;
+        int sm = -int(lane_sign);
+        if (dx <= 6) {
+            uint mag14 = lane_sig8 << uint(6 - dx);
+            int  hi_s8 = (int(mag14 >> 7u) ^ sm) - sm;
+            int  lo_s8 = (int(mag14 & 0x7Fu) ^ sm) - sm;
+            x_hi_byte  = uint(hi_s8) & 0xFFu;
+            x_lo_byte  = uint(lo_s8) & 0xFFu;
+        } else if (dx <= 13) {
+            uint mag14  = lane_sig8 << uint(13 - dx);
+            int  lo_s8  = (int(mag14 >> 7u) ^ sm) - sm;
+            int  lo2_s8 = (int(mag14 & 0x7Fu) ^ sm) - sm;
+            x_lo_byte   = uint(lo_s8) & 0xFFu;
+            x_lo2_byte  = uint(lo2_s8) & 0xFFu;
+        } else {
+            atomicOr(smem_deep_bits[tid >> 5u], 1u << (tid & 31u));
+        }
+    }
+
+    uint sg_lo_flags = subgroupOr(uint(x_lo_byte != 0u) | (uint(x_lo2_byte != 0u) << 1u));
+    if (sg_lid == 0u) {
+        smem_sg_or[sg_id] = sg_lo_flags;
+    }
+
+    if (tid < 64u) {
+        uint x_hi_word  = pack_four_lanes_u8(x_hi_byte);
+        uint x_lo_word  = pack_four_lanes_u8(x_lo_byte);
+        uint x_lo2_word = pack_four_lanes_u8(x_lo2_byte);
+        if ((tid & 3u) == 0u) {
+            uint q_idx = tid >> 2u;
+            out_sliced.data[out_base + FP8_ACT_OFF_X_HI_U32  + q_idx] = x_hi_word;
+            out_sliced.data[out_base + FP8_ACT_OFF_X_LO_U32  + q_idx] = x_lo_word;
+            out_sliced.data[out_base + FP8_ACT_OFF_X_LO2_U32 + q_idx] = x_lo2_word;
+        }
+    }
+    barrier();
+
+    if (tid == 0u) {
+        uint lo_flags = 0u;
+        [[dont_unroll]] for (uint s = 0u; s < n_sg; ++s) {
+            lo_flags |= smem_sg_or[s];
+        }
+        uint deep_lo = smem_deep_bits[0];
+        uint deep_hi = smem_deep_bits[1];
+        uint a_flags = (all_zero ? FP8_ACT_FLAG_ALL_ZERO : 0u)
+                     | (((lo_flags & 1u) != 0u) ? FP8_ACT_FLAG_HAS_X_LO : 0u)
+                     | (((deep_lo | deep_hi) != 0u) ? FP8_ACT_FLAG_HAS_DEEP : 0u)
+                     | ((has_nonfin != 0u) ? FP8_ACT_FLAG_HAS_NONFIN : 0u)
+                     | (((lo_flags & 2u) != 0u) ? FP8_ACT_FLAG_HAS_X_LO2 : 0u);
+        out_sliced.data[out_base + FP8_ACT_OFF_MAX_EXP_U32] = uint(all_zero ? 0 : block_max_exp);
+        out_sliced.data[out_base + FP8_ACT_OFF_DEEP_LO_U32] = deep_lo;
+        out_sliced.data[out_base + FP8_ACT_OFF_DEEP_HI_U32] = deep_hi;
+        out_sliced.data[out_base + FP8_ACT_OFF_FLAGS_U32]   = a_flags;
+    }
+}

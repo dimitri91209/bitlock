@@ -1,0 +1,70 @@
+// SPDX-License-Identifier: Apache-2.0
+// Production Pure-FP16 Pass 2 Epilogue: `epilogue_fp16_splitk_rne.comp`
+//   (Split-K Partial Reduction + Optional FP16 Bias + Single Final IEEE-754 FP16 RNE Cast ONLY;
+//    ZERO weight, Tail16, Row-CSR, cold-lane reads, or runtime output-dtype branches!)
+//   Used by: engine/src/next_gen_runtime/subtractive_seven_octave/verify_dispatch.rs
+//            (Pass 2 for Format 11 Fp16SubtractiveFourOctave / FP16 output)
+//   Calls:   common_abi.glsl, sticky_i64_uvec2.glsl
+//   Proofs:  proofs/ACCUMULATOR_WIDTH_REFERENCE.md (§3.3, sticky_i64_dtype_matched_rne_exact,
+//            fp16_span34_sticky_i64_presum_exact)
+//   Architecture (Core Rules 2, 4, 14, 16):
+//     - Layout C (SplitKReduceLayout, 3 SSBOs): binding 0 = partials_buf, 1 = bias_buf, 2 = output_buf.
+//     - Matches Pass 1A / Pass 1B row-major partial layout:
+//         partials_buf[(target_row_idx * pc.split_k_slices + slice_idx) * pc.N + global_token_idx]
+//     - Single-purpose FP16 pair packer (2 FP16 outputs per thread/u32 word; 0 runtime dtype branch).
+//     - 100% Pure Integer Core Vulkan 1.3 (0 OpTypeFloat, 0 OpUDiv, 0 Int64, subgroup-agnostic S in {8,16,32,64}).
+#version 460
+#extension GL_EXT_control_flow_attributes : require
+
+#include "common_abi.glsl"
+#include "sticky_i64_uvec2.glsl"
+
+NEXTGEN_DECLARE_LOCAL_SIZE_1D();
+
+// Layout C (SplitKReduceLayout, 3 SSBOs)
+layout(std430, binding = 0) readonly  buffer SplitKPartialsBuffer { uvec4 data[]; } partials_buf;
+layout(std430, binding = 1) readonly  buffer Fp16BiasBuffer       { uint  data[]; } bias_buf;
+layout(std430, binding = 2) writeonly buffer OutputFp16PairBuffer { uint  data[]; } output_buf;
+
+void main() {
+    uint global_token_idx = gl_WorkGroupID.y;
+    if (global_token_idx >= pc.N) return;
+
+    uint output_item_idx = gl_WorkGroupID.x * SPEC_LOCAL_SIZE_X + gl_LocalInvocationID.x;
+    uint base_row_idx    = output_item_idx << 1u;
+    if (base_row_idx >= pc.M) return;
+
+    uint slice_count        = pc.split_k_slices;
+    uint slice_row_stride   = slice_count * pc.N;
+    bool has_bias           = (pc.flags & PC_FLAG_HAS_BIAS) != 0u;
+    uint packed_output_word = 0u;
+
+    [[dont_unroll]] for (uint row_offset_idx = 0u; row_offset_idx < 2u; ++row_offset_idx) {
+        uint target_row_idx = base_row_idx + row_offset_idx;
+        if (target_row_idx < pc.M) {
+            uint row_partial_base = target_row_idx * slice_row_stride + global_token_idx;
+            StickyAccI64 row_accumulator = sticky_i64_zero();
+            if (slice_count > 0u) {
+                row_accumulator = sticky_i64_unpack_uvec4(partials_buf.data[row_partial_base]);
+                [[dont_unroll]] for (uint slice_idx = 1u; slice_idx < slice_count; ++slice_idx) {
+                    StickyAccI64 partial_slice = sticky_i64_unpack_uvec4(
+                        partials_buf.data[row_partial_base + slice_idx * pc.N]
+                    );
+                    row_accumulator = sticky_merge_i64(row_accumulator, partial_slice);
+                }
+            }
+            if (has_bias) {
+                uint bias_pair_word = bias_buf.data[pc.bias_word_offset + (target_row_idx >> 1u)];
+                uint bias_half16    = (bias_pair_word >> ((target_row_idx & 1u) << 4u)) & 0xFFFFu;
+                row_accumulator     = sticky_merge_i64(
+                    row_accumulator,
+                    sticky_i64_from_fp16_bits(bias_half16)
+                );
+            }
+            uint fp16_bits = sticky_i64_to_fp16_rne(row_accumulator);
+            packed_output_word |= (fp16_bits << (row_offset_idx << 4u));
+        }
+    }
+
+    output_buf.data[(pc.token_offset + global_token_idx) * pc.out_row_stride_u32 + output_item_idx] = packed_output_word;
+}

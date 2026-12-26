@@ -1,0 +1,179 @@
+// SPDX-License-Identifier: Apache-2.0
+// Pure-Integer Base-Safetensors 3D MoE Passthrough GEMM for Unmodified NVFP4 Checkpoints.
+//   - Reads unmodified stacked split-2D NVFP4 MoE tensors ([E, M, K/2] U8 E2M1 nibble pairs,
+//     [E, M, K/16] U8 F8_E4M3 scales, optional [E] u32 effective direct F32 global scales)
+//     with zero repacking and zero float math.
+//   - 100% pure-integer Vulkan 1.3+ (0 OpTypeFloat, 0 OpUDiv/OpUMod, 0 Int64, 0 u128, SpecId 0..5,
+//     subgroup-agnostic across S in {8, 16, 32, 64}).
+//   - Single final IEEE-754 RNE cast to BF16, FP16, or FP32 via StickyAccI64.
+//
+// Used by: engine/src/next_gen_runtime/nvfp4_e2m1_delta4_scales/mod.rs
+// Calls:   sticky_i64_uvec2.glsl, nvfp4_e2m1_delta4_scales_abi.glsl
+#version 460
+#extension GL_KHR_shader_subgroup_basic      : require
+#extension GL_EXT_control_flow_attributes    : require
+
+#include "sticky_i64_uvec2.glsl"
+#define NEXTGEN_NVFP4_NEED_STICKY64
+#include "nvfp4_e2m1_delta4_scales_abi.glsl"
+
+NEXTGEN_DECLARE_LOCAL_SIZE_1D();
+
+// Layout B (MatrixComputeLayout, 6 SSBOs):
+//   0: weight_packed [E, M, K/2] U8
+//   1: weight_scale  [E, M, K/16] U8 F8_E4M3
+//   2: input_act     [N_in, K] BF16 or FP16 packed as u32
+//   3: expert_gscale [E] u32 effective direct F32 global scale bits (when NVFP4_FLAG_HAS_GLOBAL_SCALE)
+//   4: out_buf       [N_assign, M] BF16 / FP16 / FP32
+//   5: aux_routes_buf [assign_idx * 2 + 0 = act_tok, assign_idx * 2 + 1 = expert_id]
+layout(std430, binding = 0) readonly  buffer RawWeightPackedBuffer { uint data[]; } raw_weight_buf;
+layout(std430, binding = 1) readonly  buffer RawWeightScaleBuffer  { uint data[]; } raw_scale_buf;
+layout(std430, binding = 2) readonly  buffer RawInputBuffer        { uint data[]; } raw_input_buf;
+layout(std430, binding = 3) readonly  buffer ExpertGscaleBuffer    { uint data[]; } expert_gscale_buf;
+layout(std430, binding = 4) writeonly buffer OutputBuffer          { uint data[]; } out_buf;
+layout(std430, binding = 5) readonly  buffer AuxRoutesBuffer       { uint data[]; } aux_routes_buf;
+
+// 2,112 B LDS exact (<= 16,384 B)
+shared uvec4 shared_partials[128];
+shared uint  shared_out_bits16[16];
+
+uint read_byte_u32(uint byte_idx, uint word_val) {
+    return (word_val >> ((byte_idx & 3u) << 3u)) & 0xFFu;
+}
+
+StickyAccI64 nvfp4_term_to_sticky_i64(int w2, uint sbyte, uint act_raw16, bool is_fp16_act) {
+    uint s_raw_exp = (sbyte >> 3u) & 0xFu;
+    uint s_mant3   = sbyte & 7u;
+    bool s_nan     = (s_raw_exp == 15u) && (s_mant3 == 7u);
+    uint x_exp     = is_fp16_act ? ((act_raw16 >> 10u) & 0x1Fu) : ((act_raw16 >> 7u) & 0xFFu);
+    uint x_frc     = is_fp16_act ? (act_raw16 & 0x3FFu) : (act_raw16 & 0x7Fu);
+    bool x_nan     = is_fp16_act ? ((x_exp == 31u) && (x_frc != 0u)) : ((x_exp == 255u) && (x_frc != 0u));
+    bool x_inf     = is_fp16_act ? ((x_exp == 31u) && (x_frc == 0u)) : ((x_exp == 255u) && (x_frc == 0u));
+
+    if (s_nan || x_nan) {
+        StickyAccI64 r = sticky_i64_zero();
+        r.flags = STICKY64_FLAG_NAN;
+        return r;
+    }
+    uint s_sign, s_sig4;
+    int s_eff_exp;
+    nvfp4_decode_f8_e4m3_scale(sbyte, s_sign, s_sig4, s_eff_exp);
+    if (x_inf) {
+        StickyAccI64 r = sticky_i64_zero();
+        if (w2 == 0 || s_sig4 == 0u) {
+            r.flags = STICKY64_FLAG_NAN;
+        } else {
+            uint neg = (s_sign ^ (act_raw16 >> 15u) ^ uint(w2 < 0)) & 1u;
+            r.flags = (neg != 0u) ? (STICKY64_FLAG_NEG_INF | STICKY64_FLAG_SIGN) : STICKY64_FLAG_POS_INF;
+        }
+        return r;
+    }
+    if (w2 == 0 || s_sig4 == 0u || ((x_exp | x_frc) == 0u)) {
+        return sticky_i64_zero();
+    }
+    int x_mag, x_e2;
+    if (is_fp16_act) {
+        x_mag = (x_exp == 0u) ? int(x_frc) : int(1024u + x_frc);
+        x_e2  = (x_exp == 0u) ? -24 : (int(x_exp) - 25);
+    } else {
+        x_mag = (x_exp == 0u) ? int(x_frc) : int(128u + x_frc);
+        x_e2  = (x_exp == 0u) ? -133 : (int(x_exp) - 134);
+    }
+    int x_signed = ((act_raw16 >> 15u) != 0u) ? -x_mag : x_mag;
+    int s_signed = (s_sign != 0u) ? -int(s_sig4) : int(s_sig4);
+    int ws = w2 * s_signed;
+    int hi_s, lo_s;
+    imulExtended(ws, x_signed, hi_s, lo_s);
+    return sticky_i64_from_s64(uvec2(uint(lo_s), uint(hi_s)), (s_eff_exp - 11) + x_e2);
+}
+
+void main() {
+    uint row_tile_idx = gl_WorkGroupID.x;
+    uint assign_idx   = gl_WorkGroupID.z;
+    if (row_tile_idx >= pc.num_m_tiles || assign_idx >= pc.N) return;
+
+    uint route_base = pc.aux_word_offset + (assign_idx << 1u);
+    uint act_tok    = aux_routes_buf.data[route_base + 0u];
+    uint expert_id  = aux_routes_buf.data[route_base + 1u];
+
+    uint tid          = gl_LocalInvocationID.x;
+    uint row_local    = tid & 15u;
+    uint k_lane       = tid >> 4u;
+    uint num_k_lanes  = max(min(SPEC_LOCAL_SIZE_X >> 4u, 8u), 1u);
+    uint global_row   = (row_tile_idx << 4u) + row_local;
+
+    uint num_rows     = pc.M;
+    uint num_cols     = pc.K;
+    uint num_g16      = (num_cols + 15u) >> 4u;
+    uint row_w_bytes  = (num_cols + 1u) >> 1u;
+    uint in_stride    = (num_cols + 1u) >> 1u;
+    uint act_tok_base = act_tok * in_stride;
+    bool is_fp16_act  = (pc_act_dtype() == DTYPE_FP16);
+    bool has_gscale   = (pc.nvfp4_header_flags & NVFP4_FLAG_HAS_GLOBAL_SCALE) != 0u;
+
+    StickyAccI64 acc = sticky_i64_zero();
+    if (global_row < num_rows && k_lane < num_k_lanes) {
+        uint expert_row      = expert_id * num_rows + global_row;
+        uint row_w_byte_base = expert_row * row_w_bytes;
+        uint row_s_byte_base = expert_row * num_g16;
+        [[dont_unroll]] for (uint g16 = k_lane; g16 < num_g16; g16 += num_k_lanes) {
+            uint s_byte_idx = row_s_byte_base + g16;
+            uint sbyte      = read_byte_u32(s_byte_idx, raw_scale_buf.data[s_byte_idx >> 2u]);
+            uint col_base   = g16 << 4u;
+            [[dont_unroll]] for (uint pair = 0u; pair < 8u; ++pair) {
+                uint col0 = col_base + (pair << 1u);
+                if (col0 >= num_cols) break;
+                uint w_byte_idx = row_w_byte_base + (col0 >> 1u);
+                uint w_byte     = read_byte_u32(w_byte_idx, raw_weight_buf.data[w_byte_idx >> 2u]);
+                uint act_word   = raw_input_buf.data[act_tok_base + (col0 >> 1u)];
+
+                int w2_0 = nvfp4_decode_e2m1_twice(w_byte & 0xFu);
+                StickyAccI64 t0 = nvfp4_term_to_sticky_i64(w2_0, sbyte, act_word & 0xFFFFu, is_fp16_act);
+                acc = sticky_merge_i64(acc, t0);
+
+                if ((col0 + 1u) < num_cols) {
+                    int w2_1 = nvfp4_decode_e2m1_twice((w_byte >> 4u) & 0xFu);
+                    StickyAccI64 t1 = nvfp4_term_to_sticky_i64(w2_1, sbyte, act_word >> 16u, is_fp16_act);
+                    acc = sticky_merge_i64(acc, t1);
+                }
+            }
+        }
+    }
+
+    if (tid < 128u) {
+        shared_partials[tid] = sticky_i64_pack_uvec4(acc);
+    }
+    barrier();
+
+    uint out_dt = pc_out_dtype();
+    if (tid < 16u && global_row < num_rows) {
+        StickyAccI64 total = sticky_i64_unpack_uvec4(shared_partials[row_local]);
+        [[dont_unroll]] for (uint kl = 1u; kl < num_k_lanes; ++kl) {
+            StickyAccI64 p = sticky_i64_unpack_uvec4(shared_partials[(kl << 4u) + row_local]);
+            total = sticky_merge_i64(total, p);
+        }
+        if (has_gscale) {
+            uint gscale_bits = expert_gscale_buf.data[expert_id];
+            total = nvfp4_apply_f32_scale_sticky_i64(total, gscale_bits);
+        }
+        if (out_dt == DTYPE_FP32) {
+            out_buf.data[assign_idx * pc.out_row_stride_u32 + global_row] =
+                sticky_i64_to_fp32_rne(total);
+        } else if (out_dt == DTYPE_FP16) {
+            shared_out_bits16[row_local] = sticky_i64_to_fp16_rne(total);
+        } else {
+            shared_out_bits16[row_local] = sticky_i64_to_bf16_rne(total);
+        }
+    }
+    barrier();
+
+    if (out_dt != DTYPE_FP32 && tid < 8u) {
+        uint pair_row = (row_tile_idx << 4u) + (tid << 1u);
+        if (pair_row < num_rows) {
+            uint lo16 = shared_out_bits16[tid << 1u];
+            uint hi16 = ((pair_row + 1u) < num_rows) ? shared_out_bits16[(tid << 1u) + 1u] : 0u;
+            out_buf.data[assign_idx * pc.out_row_stride_u32 + (pair_row >> 1u)] =
+                lo16 | (hi16 << 16u);
+        }
+    }
+}

@@ -5,8 +5,8 @@
 //            moe_gemm_3d_subtractive_seven_octave_multimode_ragged_coop.comp
 //            (included after primary_weight_buf, secondary_weight_buf, and shared_pool declarations).
 //   Calls:   subtractive_seven_octave_abi.glsl, subtractive_radix128_common.glsl
-//   Proofs:  proofs/LosslessSparseInt4/NextGenSubtractiveRadix128.lean,
-//            proofs/LosslessSparseInt4/NextGenSubtractiveSevenOctaveSpec.lean
+//   Proofs:  proofs/BitLock/NextGenSubtractiveRadix128.lean,
+//            proofs/BitLock/NextGenSubtractiveSevenOctaveSpec.lean
 //   Architecture (Core Rules 1, 2, 4, 13, 14):
 //     - Single-purpose general per-row half-tile decoder supporting Mode 0 (PrimaryDense),
 //       Mode 1 (DualDense), Mode 2 (QuadDense), Mode 3 (SparseOnly), and ragged [row_limit x col_limit]

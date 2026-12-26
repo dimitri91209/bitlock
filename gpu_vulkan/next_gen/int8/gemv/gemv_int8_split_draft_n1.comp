@@ -1,0 +1,256 @@
+// SPDX-License-Identifier: Apache-2.0
+// Production N = 1 Draft GEMV for Format 7 (Int8Centered7BitSwarTile / Split-Draft INT8)
+//   (4.0 bpw Buffer 1 ONLY, Fixed-Stride [16 x 64] Tiles, 2x Ping-Pong VMEM Prefetch,
+//    Inline Raw BF16 Activation Slicing OR Pre-Sliced Stage-A B0_HI, Per-Row BF16 weight_scale)
+//   Used by: engine/src/next_gen_runtime/dispatch_matrix.rs (Mode A N = 1 Draft for W8A8 INT8)
+//   Calls:   int8_split_draft_abi.glsl, sticky_i64_uvec2.glsl, draft_bfp30_merge.glsl,
+//            int8_split_draft_common.glsl
+//   Architecture (Core Rules 2, 4, 14, 16):
+//     - Wave32 fast path (`wg = 64` or `128`, `1` barrier at `lx = 64/128`, `2` at `lx = 256`).
+//     - Reads ONLY Buffer 1 (`512 B` per [16 x 64] tile — 2.0x less bandwidth than raw INT8,
+//       zero variable-length tile offsets, zero escapes, zero Buffer 2 reads!).
+//     - 2x Even/Odd Ping-Pong cross-tile VMEM prefetch (`uvec4` 16 B coalesced load per lane)
+//       pinned above previous tile's `OpSDot` (`dotPacked4x8EXT`).
+//     - Inner dot runs in 1-cycle `i32` (`OpSDot`), cross-tile merge in `draft_bfp30_merge`
+//       (`i32` `StickyAccI32`, 2 VGPRs), followed by exact per-row BF16 `weight_scale` multiply
+//       in `StickyAccI64` + optional bias + single final RNE cast to BF16 or FP32.
+//     - 0 OpTypeFloat, 0 OpUDiv, 0 Int64, 0 spills, Pre-Sched VGPRs <= 48, ISA < 24 KB.
+#version 460
+#extension GL_KHR_shader_subgroup_basic      : require
+#extension GL_KHR_shader_subgroup_vote       : require
+#extension GL_KHR_shader_subgroup_ballot     : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle    : require
+#extension GL_EXT_integer_dot_product        : require
+#extension GL_EXT_control_flow_attributes    : require
+
+#include "int8_split_draft_abi.glsl"
+#include "sticky_i64_uvec2.glsl"
+#include "draft_bfp30_merge.glsl"
+#include "int8_split_draft_common.glsl"
+
+NEXTGEN_DECLARE_LOCAL_SIZE_1D();
+
+// Layout B (MatrixComputeLayout, 6 SSBOs)
+layout(std430, binding = 0) readonly  buffer PrimaryWeightBuffer    { uint data[]; } primary_weight_buf;
+layout(std430, binding = 1) readonly  buffer UnusedSecondaryBuffer  { uint data[]; } secondary_weight_buf;
+layout(std430, binding = 2) readonly  buffer SlicedActivationBuffer { uint data[]; } activation_buf;
+layout(std430, binding = 3) readonly  buffer BiasBuffer             { uint data[]; } bias_buf;
+layout(std430, binding = 4) writeonly buffer OutputBuffer           { uint data[]; } out_buf;
+layout(std430, binding = 5) readonly  buffer RowScaleBuffer         { uint data[]; } row_scale_buf;
+
+// 2,048 B worst-case LDS at lx = 256 (1,024 B at lx = 128, 512 B at lx = 64)
+shared int  smem_mantissa[8u * 16u];
+shared int  smem_exp2[8u * 16u];
+shared uint smem_act_b0_hi[8u * 16u];
+
+// Inline raw BF16 64-col block preslice into Wave32 smem_act_b0_hi (eliminates Stage A launch!).
+int preslice_raw_bf16_block_to_smem(
+    uint raw_tok_base,
+    uint blk_idx,
+    uint lane_idx,
+    uint smem_act_base,
+    out bool block_is_nonzero
+) {
+    uint col_pair = blk_idx * 32u + lane_idx;
+    uint col0     = col_pair * 2u;
+    uint raw_pair = (col0 < pc.K) ? activation_buf.data[raw_tok_base + col_pair] : 0u;
+    uint h0       = raw_pair & 0xFFFFu;
+    uint h1       = ((col0 + 1u) < pc.K) ? (raw_pair >> 16u) : 0u;
+
+    int e0 = -1000000;
+    int e1 = -1000000;
+    uint m0 = 0u;
+    uint m1 = 0u;
+    uint s0 = (h0 >> 15u) & 1u;
+    uint s1 = (h1 >> 15u) & 1u;
+    uint re0 = (h0 >> 7u) & 0xFFu;
+    uint rm0 = h0 & 0x7Fu;
+    if (re0 > 0u && re0 < 0xFFu) {
+        e0 = int(re0);
+        m0 = 0x80u | rm0;
+    } else if (re0 == 0u && rm0 != 0u) {
+        int msb0 = findMSB(rm0);
+        e0 = msb0 - 6;
+        m0 = 0x80u | ((rm0 << uint(7 - msb0)) & 0x7Fu);
+    }
+    uint re1 = (h1 >> 7u) & 0xFFu;
+    uint rm1 = h1 & 0x7Fu;
+    if (re1 > 0u && re1 < 0xFFu) {
+        e1 = int(re1);
+        m1 = 0x80u | rm1;
+    } else if (re1 == 0u && rm1 != 0u) {
+        int msb1 = findMSB(rm1);
+        e1 = msb1 - 6;
+        m1 = 0x80u | ((rm1 << uint(7 - msb1)) & 0x7Fu);
+    }
+
+    int block_max_exp = subgroupMax(max(e0, e1));
+    block_is_nonzero  = (block_max_exp > -999999);
+    if (!block_is_nonzero) {
+        return 0;
+    }
+
+    // Quantize to SINT8 [-127..+127] at 2^(block_max_exp - 133): mag = (m >> (1 + delta))
+    uint d0 = uint(max(block_max_exp - e0, 0));
+    uint d1 = uint(max(block_max_exp - e1, 0));
+    uint q0 = (m0 != 0u && d0 <= 6u) ? (m0 >> (1u + d0)) : 0u;
+    uint q1 = (m1 != 0u && d1 <= 6u) ? (m1 >> (1u + d1)) : 0u;
+    int  v0 = (s0 != 0u) ? -int(q0) : int(q0);
+    int  v1 = (s1 != 0u) ? -int(q1) : int(q1);
+    uint pair16 = (uint(v0) & 0xFFu) | ((uint(v1) & 0xFFu) << 8u);
+    uint peer16 = subgroupShuffleXor(pair16, 1u);
+    if ((lane_idx & 1u) == 0u) {
+        smem_act_b0_hi[smem_act_base + (lane_idx >> 1u)] = pair16 | (peer16 << 16u);
+    }
+    subgroupMemoryBarrierShared();
+    return block_max_exp;
+}
+
+void main() {
+    uint row_tile_idx = gl_WorkGroupID.x;
+    uint tok_idx      = gl_WorkGroupID.y;
+    if (row_tile_idx >= pc.num_m_tiles || tok_idx >= pc.N) return;
+
+    uint subgroup_idx     = subgroupBroadcastFirst(gl_SubgroupID);
+    uint active_subgroups = min(subgroupBroadcastFirst(gl_NumSubgroups), 8u);
+    uint lane_idx         = gl_SubgroupInvocationID;
+    uint k_half           = lane_idx >> 4u;
+    uint row_local        = lane_idx & 15u;
+    uint row_global       = row_tile_idx * 16u + row_local;
+
+    uint smem_act_base    = subgroup_idx * 16u;
+    uint num_blk64        = pc.num_blk64;
+    uint tiles_row_base   = pc.buf1_tiles_data_u32 + row_tile_idx * num_blk64 * INT8_BUF1_TILE_STRIDE_U32;
+    uint lane_tile_off    = k_half * INT8_BUF1_HALF_STRIDE_U32 + row_local * 4u;
+
+    bool is_raw_bf16_act  = (pc_act_layout_mode() == PC_ACT_LAYOUT_MODE_RAW_FP16);
+    uint raw_tok_base     = (pc.token_offset + tok_idx) * (pc.K >> 1u);
+    uint act_tok_base     = tok_idx * num_blk64;
+
+    int acc_mantissa = 0;
+    int acc_exp2     = 0;
+
+    // Ping-pong prefetch of first tile
+    uint blk_cur = subgroup_idx;
+    if (blk_cur < num_blk64 && subgroup_idx < active_subgroups) {
+        uint cur_w_base = tiles_row_base + blk_cur * INT8_BUF1_TILE_STRIDE_U32 + lane_tile_off;
+        uint w0 = primary_weight_buf.data[cur_w_base + 0u];
+        uint w1 = primary_weight_buf.data[cur_w_base + 1u];
+        uint w2 = primary_weight_buf.data[cur_w_base + 2u];
+        uint w3 = primary_weight_buf.data[cur_w_base + 3u];
+
+        [[dont_unroll]] while (blk_cur < num_blk64) {
+            uint blk_next = blk_cur + active_subgroups;
+            uint nw0 = 0u, nw1 = 0u, nw2 = 0u, nw3 = 0u;
+            if (blk_next < num_blk64) {
+                uint next_w_base = tiles_row_base + blk_next * INT8_BUF1_TILE_STRIDE_U32 + lane_tile_off;
+                nw0 = primary_weight_buf.data[next_w_base + 0u];
+                nw1 = primary_weight_buf.data[next_w_base + 1u];
+                nw2 = primary_weight_buf.data[next_w_base + 2u];
+                nw3 = primary_weight_buf.data[next_w_base + 3u];
+            }
+
+            // Pin next-tile VMEM prefetch above current-tile OpSDot (anti-nir_opt_sink)
+            [[dont_flatten]] if (pc.N == 0u) {
+                out_buf.data[lane_idx] = nw0 ^ nw1 ^ nw2 ^ nw3;
+            }
+
+            bool act_nonzero = false;
+            int  act_exp2    = 0;
+            uint act_off     = 0u;
+            if (is_raw_bf16_act) {
+                act_exp2 = preslice_raw_bf16_block_to_smem(raw_tok_base, blk_cur, lane_idx, smem_act_base, act_nonzero);
+                act_off  = smem_act_base + k_half * 8u;
+            } else {
+                uint b0_base = subgroupBroadcastFirst((act_tok_base + blk_cur) * B0_BLK_STRIDE_U32);
+                uint wf      = subgroupBroadcastFirst(activation_buf.data[b0_base + B0_OFF_HDR_U32 + 1u]);
+                act_nonzero  = ((wf & ACT_FLAG_IS_ALL_ZERO) == 0u);
+                if (act_nonzero) {
+                    act_exp2 = int(subgroupBroadcastFirst(activation_buf.data[b0_base + B0_OFF_HDR_U32 + 0u]));
+                    if (lane_idx < 16u) {
+                        smem_act_b0_hi[smem_act_base + lane_idx] = activation_buf.data[b0_base + B0_OFF_HI_U32 + lane_idx];
+                    }
+                    subgroupMemoryBarrierShared();
+                    act_off = smem_act_base + k_half * 8u;
+                }
+            }
+
+            if (act_nonzero) {
+                int dot_i32 = 0;
+                dot_i32 += dotPacked4x8EXT(int(unpack_int8_draft_quad_swar(w0 & 0xFFFFu)), int(smem_act_b0_hi[act_off + 0u]));
+                dot_i32 += dotPacked4x8EXT(int(unpack_int8_draft_quad_swar(w0 >> 16u)),    int(smem_act_b0_hi[act_off + 1u]));
+                dot_i32 += dotPacked4x8EXT(int(unpack_int8_draft_quad_swar(w1 & 0xFFFFu)), int(smem_act_b0_hi[act_off + 2u]));
+                dot_i32 += dotPacked4x8EXT(int(unpack_int8_draft_quad_swar(w1 >> 16u)),    int(smem_act_b0_hi[act_off + 3u]));
+                dot_i32 += dotPacked4x8EXT(int(unpack_int8_draft_quad_swar(w2 & 0xFFFFu)), int(smem_act_b0_hi[act_off + 4u]));
+                dot_i32 += dotPacked4x8EXT(int(unpack_int8_draft_quad_swar(w2 >> 16u)),    int(smem_act_b0_hi[act_off + 5u]));
+                dot_i32 += dotPacked4x8EXT(int(unpack_int8_draft_quad_swar(w3 & 0xFFFFu)), int(smem_act_b0_hi[act_off + 6u]));
+                dot_i32 += dotPacked4x8EXT(int(unpack_int8_draft_quad_swar(w3 >> 16u)),    int(smem_act_b0_hi[act_off + 7u]));
+
+                // Merge k_half 0 + 1 across Wave32 (XOR 16), then merge into BFP30 accumulator
+                int full_dot = dot_i32 + ((gl_SubgroupSize >= 32u) ? subgroupShuffleXor(dot_i32, 16u) : 0);
+                if (k_half == 0u) {
+                    // w_draft represents 4 * w_draft (exp +2); B0_HI represents b_hi * 2^(act_exp2 - 133) -> -131
+                    int term_exp = act_exp2 - 131;
+                    draft_bfp30_merge(acc_mantissa, acc_exp2, full_dot, term_exp);
+                }
+            }
+
+            blk_cur = blk_next;
+            w0 = nw0; w1 = nw1; w2 = nw2; w3 = nw3;
+        }
+    }
+
+    // Store per-subgroup partial sums for rows 0..15 into LDS
+    if (k_half == 0u && subgroup_idx < active_subgroups) {
+        smem_mantissa[subgroup_idx * 16u + row_local] = acc_mantissa;
+        smem_exp2[subgroup_idx * 16u + row_local]     = acc_exp2;
+    }
+    barrier();
+
+    if (gl_LocalInvocationIndex < 16u) {
+        uint target_row = row_tile_idx * 16u + gl_LocalInvocationIndex;
+        int  total_m    = smem_mantissa[gl_LocalInvocationIndex];
+        int  total_e    = smem_exp2[gl_LocalInvocationIndex];
+        [[dont_unroll]] for (uint sg = 1u; sg < active_subgroups; ++sg) {
+            draft_bfp30_merge(total_m, total_e, smem_mantissa[sg * 16u + gl_LocalInvocationIndex], smem_exp2[sg * 16u + gl_LocalInvocationIndex]);
+        }
+
+        uint out_bits = 0u;
+        if (target_row < pc.M) {
+            StickyAccI64 row_acc = sticky_i64_from_s64(s64_from_i32(total_m), total_e);
+            if ((pc.flags & PC_FLAG_HAS_ROW_SCALE) != 0u) {
+                uint scale_word = row_scale_buf.data[pc.row_scale_word_offset + (target_row >> 1u)];
+                uint scale_bf16 = (scale_word >> ((target_row & 1u) << 4u)) & 0xFFFFu;
+                row_acc = sticky_i64_mul_bf16_scale(row_acc, scale_bf16);
+            }
+            if ((pc.flags & PC_FLAG_HAS_BIAS) != 0u) {
+                uint out_dt = pc_out_dtype();
+                StickyAccI64 bias_acc;
+                if (out_dt == DTYPE_FP32) {
+                    bias_acc = sticky_i64_from_fp32_bits(bias_buf.data[pc.bias_word_offset + target_row]);
+                } else {
+                    uint bw = bias_buf.data[pc.bias_word_offset + (target_row >> 1u)];
+                    uint bh = (bw >> ((target_row & 1u) << 4u)) & 0xFFFFu;
+                    bias_acc = sticky_i64_from_bf16_bits(bh);
+                }
+                row_acc = sticky_merge_i64(row_acc, bias_acc);
+            }
+            out_bits = (pc_out_dtype() == DTYPE_FP32)
+                ? sticky_i64_to_fp32_rne(row_acc)
+                : sticky_i64_to_bf16_rne(row_acc);
+        }
+
+        uint out_base = (pc.token_offset + tok_idx) * pc.out_row_stride_u32;
+        if (pc_out_dtype() == DTYPE_FP32) {
+            if (target_row < pc.M) {
+                out_buf.data[out_base + target_row] = out_bits;
+            }
+        } else {
+            uint peer_bits = subgroupShuffleXor(out_bits, 1u);
+            if ((gl_LocalInvocationIndex & 1u) == 0u && target_row < pc.M) {
+                out_buf.data[out_base + (target_row >> 1u)] = (out_bits & 0xFFFFu) | ((peer_bits & 0xFFFFu) << 16u);
+            }
+        }
+    }
+}

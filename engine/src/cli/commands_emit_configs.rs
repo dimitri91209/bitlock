@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 BitLock Maintainers & Contributors
-//! CLI handler for `emit-configs` generating isolated local `transformers serve`, OpenCode, and Lemonade scripts.
+//! CLI handler for `emit-configs` generating isolated native `bitlock --serve`, OpenCode, and Lemonade scripts.
 //!
 //! Writes self-contained launch scripts and `opencode.json` configurations inside `--out-dir`
 //! (`runtime_configs/` by default) without mutating global user home directories (`~/.config`).
@@ -58,7 +58,7 @@ fn write_executable_script(path: &Path, content: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Execute `bitlock emit-configs` to create isolated serving scripts for a quantized model directory.
+/// Execute `bitlock emit-configs` to create isolated native serving scripts for a model directory.
 ///
 /// Used by: `crate::cli::run_cli_from_args`.
 /// Calls: `load_optional_config`, `CommonFlags`, `find_repo_root`, `disabled_dtypes_names`,
@@ -70,10 +70,7 @@ pub fn run_emit_configs(rest: &[String]) -> Result<(), String> {
     let mut host = "127.0.0.1".to_string();
     let mut port: u16 = 8096;
     let mut lemonade_port: u16 = 13306;
-    let mut device = "auto".to_string();
-    let mut dtype = "auto".to_string();
-    let mut backend = "auto".to_string();
-    let mut native_serve = false;
+    let mut backend = "vulkan".to_string();
     let mut common = CommonFlags::new();
 
     if let Some(yaml_cfg) = load_optional_config(rest)? {
@@ -98,12 +95,6 @@ pub fn run_emit_configs(rest: &[String]) -> Result<(), String> {
         }
         if let Some(lp) = yaml_cfg.serve.lemonade_port {
             lemonade_port = lp;
-        }
-        if let Some(ref d) = yaml_cfg.serve.device {
-            device = d.clone();
-        }
-        if let Some(ref dt) = yaml_cfg.serve.dtype {
-            dtype = dt.clone();
         }
     }
 
@@ -147,20 +138,17 @@ pub fn run_emit_configs(rest: &[String]) -> Result<(), String> {
                     .parse()
                     .map_err(|_| "invalid --lemonade-port")?;
             }
-            "--device" => {
+            "--device" | "--dtype" => {
+                // Retired transformers-serve flags: accepted as no-ops for script compatibility.
                 i += 1;
-                device = rest.get(i).ok_or("missing --device")?.clone();
-            }
-            "--dtype" => {
-                i += 1;
-                dtype = rest.get(i).ok_or("missing --dtype")?.clone();
+                let _ = rest.get(i);
             }
             "--backend" => {
                 i += 1;
                 backend = rest.get(i).ok_or("missing --backend")?.clone();
             }
             "--native-serve" => {
-                native_serve = true;
+                // Native `bitlock --serve` is now always the default; accepted as a no-op.
             }
             "-h" | "--help" => {
                 print_usage();
@@ -183,13 +171,12 @@ pub fn run_emit_configs(rest: &[String]) -> Result<(), String> {
     };
     let repo_root = find_repo_root();
     let repo_str = repo_root.to_string_lossy().to_string();
-    let autoload_dir = repo_root.join("integrations").join("python_autoload");
 
     let resolved_id = model_id.unwrap_or_else(|| {
         model_abs
             .file_name()
             .and_then(|s| s.to_str())
-            .unwrap_or("lsi4-model")
+            .unwrap_or("bitlock-model")
             .to_string()
     });
 
@@ -233,162 +220,71 @@ pub fn run_emit_configs(rest: &[String]) -> Result<(), String> {
     fs::create_dir_all(&lem_cache_dir).map_err(|e| e.to_string())?;
     fs::create_dir_all(&lem_cfg_dir).map_err(|e| e.to_string())?;
 
-    let serve_script = out_root.join(if native_serve {
-        "run_bitlock_serve.sh"
-    } else {
-        "run_transformers_lsi4_serve.sh"
-    });
-    let serve_sh = if native_serve {
-        format!(
-            "#!/usr/bin/env bash
+    let serve_script = out_root.join("run_bitlock_serve.sh");
+    let serve_sh = format!(
+        "#!/usr/bin/env bash
 set -euo pipefail
+export BITLOCK_MAX_MEMORY=\"${{BITLOCK_MAX_MEMORY:-{mem_max}}}\"
+export BITLOCK_MEM_MAX=\"${{BITLOCK_MEM_MAX:-$BITLOCK_MAX_MEMORY}}\"
+export BITLOCK_VRAM_MAX=\"${{BITLOCK_VRAM_MAX:-{vram_max}}}\"
+if [[ -n \"{disable_csv}\" && -z \"${{BITLOCK_DISABLE_DTYPES:-}}\" ]]; then
+  export BITLOCK_DISABLE_DTYPES=\"{disable_csv}\"
+fi
 BITLOCK_BIN=\"${{BITLOCK_BIN:-$(command -v bitlock || echo bitlock)}}\"
 exec \"$BITLOCK_BIN\" --serve \\
   --model \"{model_path}\" \\
-  --host \"${{LSI4_HOST:-{host}}}\" \\
-  --port \"${{LSI4_PORT:-{port}}}\" \\
-  --backend \"${{LSI4_BACKEND:-{backend}}}\" \\
+  --host \"${{BITLOCK_HOST:-{host}}}\" \\
+  --port \"${{BITLOCK_PORT:-{port}}}\" \\
+  --backend \"${{BITLOCK_BACKEND:-{backend}}}\" \\
   \"$@\"
 ",
-            model_path = model_str,
-            host = host,
-            port = port,
-            backend = backend,
-        )
-    } else {
-        format!(
-            "#!/usr/bin/env bash
-set -euo pipefail
-export PYTHONDONTWRITEBYTECODE=1
-export PYTHONPATH=\"{autoload}${{PYTHONPATH:+:$PYTHONPATH}}\"
-export HF_HOME=\"${{HF_HOME:-{out_root}/hf_cache}}\"
-export HF_HUB_OFFLINE=\"${{HF_HUB_OFFLINE:-1}}\"
-export TRANSFORMERS_OFFLINE=\"${{TRANSFORMERS_OFFLINE:-1}}\"
-export HF_HUB_DISABLE_TELEMETRY=1
-mkdir -p \"$HF_HOME\"
-export LSI4_SERVE_MODEL_ID=\"${{LSI4_SERVE_MODEL_ID:-{model_id}}}\"
-if [[ -n \"${{BITLOCK_MAX_MEMORY:-}}\" && -z \"${{LSI4_MAX_MEMORY:-}}\" ]]; then export LSI4_MAX_MEMORY=\"$BITLOCK_MAX_MEMORY\"; fi
-if [[ -n \"${{BITLOCK_VRAM_MAX:-}}\" && -z \"${{LSI4_VRAM_MAX:-}}\" ]]; then export LSI4_VRAM_MAX=\"$BITLOCK_VRAM_MAX\"; fi
-if [[ -n \"${{BITLOCK_BACKEND:-}}\" && -z \"${{LSI4_BACKEND:-}}\" ]]; then export LSI4_BACKEND=\"$BITLOCK_BACKEND\"; fi
-export LSI4_MAX_MEMORY=\"${{LSI4_MAX_MEMORY:-{mem_max}}}\"
-export LSI4_MEM_MAX=\"${{LSI4_MEM_MAX:-$LSI4_MAX_MEMORY}}\"
-export LSI4_VRAM_MAX=\"${{LSI4_VRAM_MAX:-{vram_max}}}\"
-export LSI4_BACKEND=\"${{LSI4_BACKEND:-{backend}}}\"
-if [[ -n \"{disable_csv}\" && -z \"${{LSI4_DISABLE_DTYPES:-}}\" ]]; then
-  export LSI4_DISABLE_DTYPES=\"{disable_csv}\"
-fi
-TRANSFORMERS_BIN=\"${{TRANSFORMERS_BIN:-$(command -v transformers || true)}}\"
-if [[ -n \"$TRANSFORMERS_BIN\" ]]; then
-  exec \"$TRANSFORMERS_BIN\" serve \"{model_path}\" \\
-    --host \"${{LSI4_HOST:-{host}}}\" \\
-    --port \"${{LSI4_PORT:-{port}}}\" \\
-    --device \"${{LSI4_DEVICE:-{device}}}\" \\
-    --dtype \"${{LSI4_DTYPE:-{dtype}}}\" \\
-    \"$@\"
-else
-  exec \"${{PYTHON_BIN:-python3}}\" -m transformers.cli.transformers serve \"{model_path}\" \\
-    --host \"${{LSI4_HOST:-{host}}}\" \\
-    --port \"${{LSI4_PORT:-{port}}}\" \\
-    --device \"${{LSI4_DEVICE:-{device}}}\" \\
-    --dtype \"${{LSI4_DTYPE:-{dtype}}}\" \\
-    \"$@\"
-fi
-",
-            autoload = autoload_dir.display(),
-            out_root = out_root.display(),
-            model_id = resolved_id,
-            mem_max = common.mem_max,
-            vram_max = common.vram_max,
-            backend = backend,
-            disable_csv = disable_env_str,
-            model_path = model_str,
-            host = host,
-            port = port,
-            device = device,
-            dtype = dtype,
-        )
-    };
+        mem_max = common.mem_max,
+        vram_max = common.vram_max,
+        disable_csv = disable_env_str,
+        model_path = model_str,
+        host = host,
+        port = port,
+        backend = backend,
+    );
     write_executable_script(&serve_script, &serve_sh)?;
 
-    let serve_ps1_script = out_root.join(if native_serve {
-        "run_bitlock_serve.ps1"
-    } else {
-        "run_transformers_lsi4_serve.ps1"
-    });
-    let serve_ps1 = if native_serve {
-        format!(
-            "$ErrorActionPreference = 'Stop'
-$hostArg = if ($env:LSI4_HOST) {{ $env:LSI4_HOST }} else {{ \"{host}\" }}
-$portArg = if ($env:LSI4_PORT) {{ $env:LSI4_PORT }} else {{ \"{port}\" }}
-$backendArg = if ($env:LSI4_BACKEND) {{ $env:LSI4_BACKEND }} else {{ \"{backend}\" }}
+    let serve_ps1_script = out_root.join("run_bitlock_serve.ps1");
+    let serve_ps1 = format!(
+        "$ErrorActionPreference = 'Stop'
+if (-not $env:BITLOCK_MAX_MEMORY) {{ $env:BITLOCK_MAX_MEMORY = \"{mem_max}\" }}
+if (-not $env:BITLOCK_MEM_MAX) {{ $env:BITLOCK_MEM_MAX = $env:BITLOCK_MAX_MEMORY }}
+if (-not $env:BITLOCK_VRAM_MAX) {{ $env:BITLOCK_VRAM_MAX = \"{vram_max}\" }}
+if (\"{disable_csv}\" -and -not $env:BITLOCK_DISABLE_DTYPES) {{ $env:BITLOCK_DISABLE_DTYPES = \"{disable_csv}\" }}
+$hostArg = if ($env:BITLOCK_HOST) {{ $env:BITLOCK_HOST }} else {{ \"{host}\" }}
+$portArg = if ($env:BITLOCK_PORT) {{ $env:BITLOCK_PORT }} else {{ \"{port}\" }}
+$backendArg = if ($env:BITLOCK_BACKEND) {{ $env:BITLOCK_BACKEND }} else {{ \"{backend}\" }}
 $bin = if ($env:BITLOCK_BIN) {{ $env:BITLOCK_BIN }} else {{ 'bitlock' }}
 & $bin --serve --model \"{model_path}\" --host $hostArg --port $portArg --backend $backendArg @args
 ",
-            model_path = model_str,
-            host = host,
-            port = port,
-            backend = backend,
-        )
-    } else {
-        format!(
-            "$ErrorActionPreference = 'Stop'
-$env:PYTHONDONTWRITEBYTECODE = '1'
-$env:PYTHONPATH = if ($env:PYTHONPATH) {{ \"{autoload};$($env:PYTHONPATH)\" }} else {{ \"{autoload}\" }}
-if (-not $env:HF_HOME) {{ $env:HF_HOME = \"{out_root}\\hf_cache\" }}
-if (-not $env:HF_HUB_OFFLINE) {{ $env:HF_HUB_OFFLINE = '1' }}
-if (-not $env:TRANSFORMERS_OFFLINE) {{ $env:TRANSFORMERS_OFFLINE = '1' }}
-$env:HF_HUB_DISABLE_TELEMETRY = '1'
-New-Item -ItemType Directory -Force -Path $env:HF_HOME | Out-Null
-if (-not $env:LSI4_SERVE_MODEL_ID) {{ $env:LSI4_SERVE_MODEL_ID = \"{model_id}\" }}
-if ($env:BITLOCK_MAX_MEMORY -and -not $env:LSI4_MAX_MEMORY) {{ $env:LSI4_MAX_MEMORY = $env:BITLOCK_MAX_MEMORY }}
-if ($env:BITLOCK_VRAM_MAX -and -not $env:LSI4_VRAM_MAX) {{ $env:LSI4_VRAM_MAX = $env:BITLOCK_VRAM_MAX }}
-if ($env:BITLOCK_BACKEND -and -not $env:LSI4_BACKEND) {{ $env:LSI4_BACKEND = $env:BITLOCK_BACKEND }}
-if (-not $env:LSI4_MAX_MEMORY) {{ $env:LSI4_MAX_MEMORY = \"{mem_max}\" }}
-if (-not $env:LSI4_MEM_MAX) {{ $env:LSI4_MEM_MAX = $env:LSI4_MAX_MEMORY }}
-if (-not $env:LSI4_VRAM_MAX) {{ $env:LSI4_VRAM_MAX = \"{vram_max}\" }}
-if (-not $env:LSI4_BACKEND) {{ $env:LSI4_BACKEND = \"{backend}\" }}
-if (\"{disable_csv}\" -and -not $env:LSI4_DISABLE_DTYPES) {{ $env:LSI4_DISABLE_DTYPES = \"{disable_csv}\" }}
-$hostArg = if ($env:LSI4_HOST) {{ $env:LSI4_HOST }} else {{ \"{host}\" }}
-$portArg = if ($env:LSI4_PORT) {{ $env:LSI4_PORT }} else {{ \"{port}\" }}
-$deviceArg = if ($env:LSI4_DEVICE) {{ $env:LSI4_DEVICE }} else {{ \"{device}\" }}
-$dtypeArg = if ($env:LSI4_DTYPE) {{ $env:LSI4_DTYPE }} else {{ \"{dtype}\" }}
-$py = if ($env:PYTHON_BIN) {{ $env:PYTHON_BIN }} else {{ 'python' }}
-& $py -m transformers.cli.transformers serve \"{model_path}\" --host $hostArg --port $portArg --device $deviceArg --dtype $dtypeArg @args
-",
-            autoload = autoload_dir.display(),
-            out_root = out_root.display(),
-            model_id = resolved_id,
-            mem_max = common.mem_max,
-            vram_max = common.vram_max,
-            backend = backend,
-            disable_csv = disable_env_str,
-            model_path = model_str,
-            host = host,
-            port = port,
-            device = device,
-            dtype = dtype,
-        )
-    };
+        mem_max = common.mem_max,
+        vram_max = common.vram_max,
+        disable_csv = disable_env_str,
+        model_path = model_str,
+        host = host,
+        port = port,
+        backend = backend,
+    );
     fs::write(&serve_ps1_script, serve_ps1)
         .map_err(|e| format!("failed writing {}: {}", serve_ps1_script.display(), e))?;
 
     let opencode_json_path = xdg_opencode_dir.join("opencode.json");
     let opencode_json = json!({
         "$schema": "https://opencode.ai/config.json",
-        "enabled_providers": ["lsi4"],
-        "model": format!("lsi4/{}", resolved_id),
-        "small_model": format!("lsi4/{}", resolved_id),
+        "enabled_providers": ["bitlock"],
+        "model": format!("bitlock/{}", resolved_id),
+        "small_model": format!("bitlock/{}", resolved_id),
         "permission": {
             "external_directory": "allow"
         },
         "provider": {
-            "lsi4": {
+            "bitlock": {
                 "npm": "@ai-sdk/openai-compatible",
-                "name": if native_serve {
-                    "lsi4 (native bitlock --serve)"
-                } else {
-                    "lsi4 (local transformers serve)"
-                },
+                "name": "bitlock (native bitlock --serve)",
                 "options": {
                     "baseURL": format!("http://{}:{}/v1", host, port),
                     "apiKey": "local",
@@ -396,7 +292,7 @@ $py = if ($env:PYTHON_BIN) {{ $env:PYTHON_BIN }} else {{ 'python' }}
                 },
                 "models": {
                     resolved_id.clone(): {
-                        "name": format!("{} (lsi4 v0.3)", resolved_id),
+                        "name": format!("{} (BitLock)", resolved_id),
                         "tool_call": true,
                         "reasoning": true,
                         "variants": {
@@ -429,27 +325,33 @@ $py = if ($env:PYTHON_BIN) {{ $env:PYTHON_BIN }} else {{ 'python' }}
     )
     .map_err(|e| format!("failed writing opencode.json: {}", e))?;
 
-    let opencode_script = out_root.join("run_opencode_lsi4.sh");
+    let opencode_script = out_root.join("run_opencode_bitlock.sh");
     let opencode_sh = format!(
         "#!/usr/bin/env bash
 set -euo pipefail
+if [[ \"$(uname -s)\" == \"Darwin\" ]]; then
+  BITLOCK_CACHE_BASE=\"${{BITLOCK_CACHE_DIR:-$HOME/Library/Caches/bitlock}}\"
+  BITLOCK_DATA_BASE=\"${{BITLOCK_DATA_DIR:-$HOME/Library/Application Support/bitlock}}\"
+else
+  BITLOCK_CACHE_BASE=\"${{BITLOCK_CACHE_DIR:-${{XDG_CACHE_HOME:-$HOME/.cache}}/bitlock}}\"
+  BITLOCK_DATA_BASE=\"${{BITLOCK_DATA_DIR:-${{XDG_DATA_HOME:-$HOME/.local/share}}/bitlock}}\"
+fi
 export XDG_CONFIG_HOME=\"{xdg_home}\"
-export XDG_DATA_HOME=\"{out_root}/xdg_data\"
-export XDG_STATE_HOME=\"{out_root}/xdg_state\"
-export XDG_CACHE_HOME=\"{out_root}/xdg_cache\"
+export XDG_DATA_HOME=\"$BITLOCK_DATA_BASE/opencode_data\"
+export XDG_STATE_HOME=\"$BITLOCK_DATA_BASE/opencode_state\"
+export XDG_CACHE_HOME=\"$BITLOCK_CACHE_BASE/opencode_cache\"
 mkdir -p \"$XDG_DATA_HOME\" \"$XDG_STATE_HOME\" \"$XDG_CACHE_HOME\"
 exec opencode \"$@\"
 ",
         xdg_home = out_root.join("xdg").display(),
-        out_root = out_root.display(),
     );
     write_executable_script(&opencode_script, &opencode_sh)?;
 
-    let lemonade_script = out_root.join("run_lemonade_lsi4.sh");
+    let lemonade_script = out_root.join("run_lemonade_bitlock.sh");
     let lemonade_sh = format!(
         "#!/usr/bin/env bash
 set -euo pipefail
-export LEMONADE_LSI4_API_KEY=\"${{LEMONADE_LSI4_API_KEY:-local}}\"
+export LEMONADE_BITLOCK_API_KEY=\"${{LEMONADE_BITLOCK_API_KEY:-local}}\"
 exec lemond --no-broadcast --host \"{host}\" --port \"${{LEMONADE_PORT:-{lport}}}\" \"{cache}\" \"{cfg}\" \"$@\"
 ",
         host = host,
@@ -459,20 +361,20 @@ exec lemond --no-broadcast --host \"{host}\" --port \"${{LEMONADE_PORT:-{lport}}
     );
     write_executable_script(&lemonade_script, &lemonade_sh)?;
 
-    let register_lem_script = out_root.join("register_lemonade_lsi4.sh");
+    let register_lem_script = out_root.join("register_lemonade_bitlock.sh");
     let register_lem_sh = format!(
         "#!/usr/bin/env bash
 set -euo pipefail
 export LEMONADE_HOST=\"{host}\"
 export LEMONADE_PORT=\"${{LEMONADE_PORT:-{lport}}}\"
-export LEMONADE_LSI4_API_KEY=\"${{LEMONADE_LSI4_API_KEY:-local}}\"
+export LEMONADE_BITLOCK_API_KEY=\"${{LEMONADE_BITLOCK_API_KEY:-local}}\"
 BASE_URL=\"http://{host}:{sport}/v1\"
 if command -v lemonade >/dev/null 2>&1; then
-  lemonade cloud install lsi4 --base-url \"$BASE_URL\" --api-key \"$LEMONADE_LSI4_API_KEY\" --allow-insecure-http
+  lemonade cloud install bitlock --base-url \"$BASE_URL\" --api-key \"$LEMONADE_BITLOCK_API_KEY\" --allow-insecure-http
 else
   curl -sS -X POST \"http://{host}:$LEMONADE_PORT/v1/install\" \\
     -H \"Content-Type: application/json\" \\
-    -d \"{{\\\"backend\\\":\\\"cloud\\\",\\\"provider\\\":\\\"lsi4\\\",\\\"base_url\\\":\\\"$BASE_URL\\\",\\\"api_key\\\":\\\"$LEMONADE_LSI4_API_KEY\\\",\\\"allow_insecure_http\\\":true}}\"
+    -d \"{{\\\"backend\\\":\\\"cloud\\\",\\\"provider\\\":\\\"bitlock\\\",\\\"base_url\\\":\\\"$BASE_URL\\\",\\\"api_key\\\":\\\"$LEMONADE_BITLOCK_API_KEY\\\",\\\"allow_insecure_http\\\":true}}\"
 fi
 ",
         host = host,
@@ -486,18 +388,17 @@ fi
         "model": model_str,
         "model_id": resolved_id,
         "out_dir": out_root.to_string_lossy(),
-        "native_serve": native_serve,
-        "transformers_serve_url": format!("http://{}:{}/v1", host, port),
+        "native_serve": true,
         "serve_url": format!("http://{}:{}/v1", host, port),
         "lemonade_url": format!("http://{}:{}/v1", host, lemonade_port),
-        "lemonade_cloud_model": format!("lsi4.{}", resolved_id),
+        "lemonade_cloud_model": format!("bitlock.{}", resolved_id),
         "disabled_dtypes": effective_disabled,
         "max_memory": common.mem_max,
         "mem_max": common.mem_max,
         "vram_max": common.vram_max,
         "files": {
-            "transformers_serve_script": serve_script.to_string_lossy(),
-            "transformers_serve_ps1_script": serve_ps1_script.to_string_lossy(),
+            "serve_script": serve_script.to_string_lossy(),
+            "serve_ps1_script": serve_ps1_script.to_string_lossy(),
             "opencode_config": opencode_json_path.to_string_lossy(),
             "opencode_script": opencode_script.to_string_lossy(),
             "lemonade_script": lemonade_script.to_string_lossy(),

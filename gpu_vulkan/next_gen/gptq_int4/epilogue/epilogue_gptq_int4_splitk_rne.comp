@@ -1,0 +1,78 @@
+// SPDX-License-Identifier: Apache-2.0
+// Dedicated Split-K StickyAccI64 Reduction + Optional FP16 Bias + Single Final RNE Epilogue
+// for `FormatId::GptqInt4SplitThreeBitCore = 13`.
+//   - Reduces 16 B `uvec4` `StickyAccI64` partial records from a dense `[split_k_slices, N, M]`
+//     partial buffer in exact deterministic order.
+//   - Adds optional exact FP16 bias (`GPTQ_PC_FLAG_HAS_NONZERO_BIAS`) and emits a single final
+//     IEEE-754 RNE cast to BF16, FP16, or FP32.
+//   - Pure integer Vulkan 1.3 (0 OpTypeFloat, 0 OpUDiv, 0 Int64, SpecId 0..5, S in {8,16,32,64}).
+//
+// Used by: engine/src/next_gen_runtime/gptq_int4_split_three_bit_core/
+// Calls:   gptq_int4_split_core_abi.glsl, sticky_i64_uvec2.glsl
+#version 460
+#extension GL_KHR_shader_subgroup_basic   : require
+#extension GL_EXT_control_flow_attributes : require
+
+#include "gptq_int4_split_core_abi.glsl"
+#include "sticky_i64_uvec2.glsl"
+
+NEXTGEN_DECLARE_LOCAL_SIZE_1D();
+
+// Layout C (3 SSBOs: binding 0 = partials uvec4, binding 1 = FP16 bias, binding 2 = output)
+layout(std430, binding = 0) readonly  buffer PartialsInBuffer { uvec4 data[]; } partials_in_buf;
+layout(std430, binding = 1) readonly  buffer BiasInBuffer     { uint  data[]; } bias_buf;
+layout(std430, binding = 2) writeonly buffer OutputBuffer     { uint  data[]; } out_buf;
+
+// 512 B LDS for packed 16-bit pair output (safe across all S in {8, 16, 32, 64} & lx <= 256)
+shared uint shared_output_bits16[256u];
+
+void main() {
+    uint local_tid = gl_LocalInvocationID.x;
+    uint row_idx   = gl_WorkGroupID.x * SPEC_LOCAL_SIZE_X + local_tid;
+    uint tok_idx   = gl_WorkGroupID.y;
+    if (tok_idx >= gpc.num_tokens) {
+        return;
+    }
+
+    uint out_dt   = gptq_out_dtype();
+    bool out_fp32 = (out_dt == DTYPE_FP32);
+    uint enc_u16  = 0u;
+
+    if (row_idx < gpc.num_rows) {
+        uint slice_count  = max(gpc.split_k_slices, 1u);
+        uint slice_stride = gpc.num_tokens * gpc.num_rows;
+        uint elem_offset  = tok_idx * gpc.num_rows + row_idx;
+
+        StickyAccI64 row_acc = sticky_i64_zero();
+        [[dont_unroll]] for (uint slice_idx = 0u; slice_idx < slice_count; ++slice_idx) {
+            uvec4 rec = partials_in_buf.data[slice_idx * slice_stride + elem_offset];
+            row_acc = sticky_merge_i64(row_acc, sticky_i64_unpack_uvec4(rec));
+        }
+
+        if ((gpc.flags & GPTQ_PC_FLAG_HAS_NONZERO_BIAS) != 0u) {
+            uint bias_word = bias_buf.data[gpc.bias_fp16_word_off + (row_idx >> 1u)];
+            uint bias_fp16 = (bias_word >> ((row_idx & 1u) << 4u)) & 0xFFFFu;
+            row_acc = sticky_merge_i64(row_acc, sticky_i64_from_fp16_bits(bias_fp16));
+        }
+
+        uint out_tok_base = (gpc.token_offset + tok_idx) * gpc.out_row_stride_u32;
+        if (out_fp32) {
+            out_buf.data[out_tok_base + row_idx] = sticky_i64_to_fp32_rne(row_acc);
+        } else {
+            enc_u16 = (out_dt == DTYPE_FP16)
+                ? sticky_i64_to_fp16_rne(row_acc)
+                : sticky_i64_to_bf16_rne(row_acc);
+        }
+    }
+
+    if (!out_fp32) {
+        shared_output_bits16[local_tid] = enc_u16;
+        barrier();
+        if ((local_tid & 1u) == 0u && row_idx < gpc.num_rows) {
+            uint lo16 = shared_output_bits16[local_tid] & 0xFFFFu;
+            uint hi16 = ((row_idx + 1u) < gpc.num_rows) ? (shared_output_bits16[local_tid + 1u] & 0xFFFFu) : 0u;
+            uint out_tok_base = (gpc.token_offset + tok_idx) * gpc.out_row_stride_u32;
+            out_buf.data[out_tok_base + (row_idx >> 1u)] = lo16 | (hi16 << 16u);
+        }
+    }
+}

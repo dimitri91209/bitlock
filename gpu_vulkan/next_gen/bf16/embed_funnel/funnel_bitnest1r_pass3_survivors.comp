@@ -2,7 +2,7 @@
 // Dedicated Single-Purpose BitNest-1R FlashProve lm_head Pass-3 Exact Survivors (Layout B, 112 B PC, SpecId 0..5)
 //   Used by: engine/src/next_gen_runtime/embed_and_lm_head.rs (Stage E BitNest-1R FlashProve Pass 3, vkCmdDispatchIndirect)
 //   Calls:   common_abi.glsl, sticky_i64_uvec2.glsl, chained_popcount.glsl, row_csr_patch.glsl
-//   Proof:   proofs/LosslessSparseInt4/NextGenBitNest1RKaratsuba.lean (`bitnest1r_5bitplane_coalesced_pack_unpack_exact`)
+//   Proof:   proofs/BitLock/NextGenBitNest1RKaratsuba.lean (`bitnest1r_5bitplane_coalesced_pack_unpack_exact`)
 //   Architecture (Core Rule 2, Core Rule 4, Core Rule 14, Core Rule 16):
 //     - 100% Pure Integer Core Vulkan 1.3 (0 OpTypeFloat, 0 OpUDiv, 0 Int64, 0 OpCapability DotProduct).
 //     - Subgroup-size agnostic (`S in {8, 16, 32, 64, 128}`), LDS = 4,096 B, 1 WG per surviving vocab row.

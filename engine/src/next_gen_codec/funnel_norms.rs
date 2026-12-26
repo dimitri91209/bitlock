@@ -4,9 +4,9 @@
 //! for `lm_head` `ExactFunnel` (`Stage E`, `Layout D`).
 //!
 //! Backed formally by:
-//! - `LosslessSparseInt4.NextGenLosslessOperational.funnel_subblock16_partition_exact`
-//! - `LosslessSparseInt4.NextGenLosslessOperational.funnel_4opudot_u8_bound_exact`
-//! - `LosslessSparseInt4.NextGenLosslessOperational.exact_funnel_i16_shift_zero_false_negatives`
+//! - `BitLock.NextGenLosslessOperational.funnel_subblock16_partition_exact`
+//! - `BitLock.NextGenLosslessOperational.funnel_4opudot_u8_bound_exact`
+//! - `BitLock.NextGenLosslessOperational.exact_funnel_i16_shift_zero_false_negatives`
 //!
 //! Zero hardware float math (`u128` / `i128` exact dyadic integer arithmetic only).
 //!

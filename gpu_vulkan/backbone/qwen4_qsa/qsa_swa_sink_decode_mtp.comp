@@ -1,0 +1,193 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 BitLock Maintainers & Contributors
+#version 460
+#extension GL_GOOGLE_include_directive       : require
+#extension GL_KHR_shader_subgroup_basic      : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle    : require
+#extension GL_EXT_control_flow_attributes    : require
+#if (defined(BITLOCK_VK_PROFILE_FULL) && (BITLOCK_VK_PROFILE_FULL == 1)) || (defined(BITLOCK_VK_USE_INT64) && (BITLOCK_VK_USE_INT64 == 1))
+#extension GL_ARB_gpu_shader_int64 : require
+#extension GL_EXT_shader_subgroup_extended_types_int64 : require
+#endif
+
+// `qsa_swa_sink_decode_mtp.comp` — Draft-Only MTP Sink (`64`) + Sliding-Window (`1024`) NVFP4
+// Attention Over Fixed `8,256`-Slot SoA Slab (`64` sink + `8,192` pow2 ring) + Fused Sigmoid Gate
+// (`SpecId 0..5`, `Core13` + `Full`, `0 OpUDiv`, `0 Fma`).
+//
+// Dispatch: `grid = (24, 1, 1)` (1 WG per query head, `kvh = head_idx >= 12 ? 1 : 0`).
+// Note: Exact dense below `pos = 1088`; draft-only approximation above (`0.0 TVD` preserved by §6 rejection).
+//
+// Used by: MTP `mtp.layers.0` fast draft decode (S4 / S6 / S8).
+
+#include "qsa_backbone_common.glsl"
+
+BITLOCK_VK_DECLARE_LOCAL_SIZE_1D();
+
+const uint QSA_HEAD_DIM  = 256u;
+const uint QSA_GQA_GROUP = 12u;
+
+layout(push_constant) uniform QsaMtpSwaPush {
+    uint pos;
+    uint sink_tokens;
+    uint window_tokens;
+    uint flags;
+} pc;
+
+layout(std430, binding = 0) readonly  buffer QBuf      { uint data[]; } q_buf;
+layout(std430, binding = 1) readonly  buffer QgBuf     { uint data[]; } qg_buf;
+layout(std430, binding = 2) readonly  buffer KCodesBuf { uint data[]; } k_codes_buf;
+layout(std430, binding = 3) readonly  buffer KSbBuf    { uint data[]; } k_sb_buf;
+layout(std430, binding = 4) readonly  buffer KS2Buf    { uint data[]; } k_s2_buf;
+layout(std430, binding = 5) readonly  buffer VCodesBuf { uint data[]; } v_codes_buf;
+layout(std430, binding = 6) readonly  buffer VSbBuf    { uint data[]; } v_sb_buf;
+layout(std430, binding = 7) readonly  buffer VS2Buf    { uint data[]; } v_s2_buf;
+layout(std430, binding = 8) writeonly buffer OutBuf    { uint data[]; } out_buf;
+
+// 256 u32 (1,024 B) + 32 uvec4 (512 B) = 1,536 B LDS <= 8,192 B.
+shared uint  s_q_or_out[256];
+shared uvec4 s_sg_sticky[32];
+
+StickyAccI64 wg_sum_sticky_i64(StickyAccI64 acc, uint lid) {
+    uint sg_sz  = gl_SubgroupSize;
+    uint sg_id  = gl_SubgroupID;
+    uint sg_cnt = gl_NumSubgroups;
+    [[dont_unroll]] for (uint pass = 0u; pass < 2u; ++pass) {
+        uint step_v = (pass == 0u) ? 1u : 0u;
+        uint limit  = (pass == 0u) ? sg_sz : sg_cnt;
+        if (pass == 1u) {
+            if (subgroupElect()) {
+                uvec3 pw = qsa_pack_sticky_uvec3(acc);
+                s_sg_sticky[sg_id] = uvec4(pw, 0u);
+            }
+            barrier();
+            if (lid == 0u) {
+                acc = sticky_acc_i64_zero();
+            }
+        }
+        [[dont_unroll]] while (step_v < limit && (pass == 0u || lid == 0u)) {
+            uvec3 par_w;
+            if (pass == 0u) {
+                uvec3 cur_w = qsa_pack_sticky_uvec3(acc);
+                par_w = uvec3(
+                    subgroupShuffleXor(cur_w.x, step_v),
+                    subgroupShuffleXor(cur_w.y, step_v),
+                    subgroupShuffleXor(cur_w.z, step_v)
+                );
+                step_v <<= 1u;
+            } else {
+                par_w = s_sg_sticky[step_v].xyz;
+                step_v += 1u;
+            }
+            acc = sticky_acc_i64_merge(acc, qsa_unpack_sticky_uvec3(par_w));
+        }
+    }
+    if (lid == 0u) {
+        uvec3 pw = qsa_pack_sticky_uvec3(acc);
+        s_sg_sticky[0] = uvec4(pw, 0u);
+    }
+    barrier();
+    return qsa_unpack_sticky_uvec3(s_sg_sticky[0].xyz);
+}
+
+void main() {
+    uint head_idx = gl_WorkGroupID.x;
+    uint kvh      = (head_idx >= QSA_GQA_GROUP) ? 1u : 0u; // exact divide by 12, 0 OpUDiv!
+    uint lid      = gl_LocalInvocationID.x;
+    uint seq_k    = pc.pos + 1u;
+
+    uint q_base_w = head_idx * 128u;
+    [[dont_unroll]] for (uint d = lid; d < QSA_HEAD_DIM; d += BITLOCK_VK_SPEC_LOCAL_SIZE_X) {
+        uint w = q_buf.data[q_base_w + (d >> 1u)];
+        s_q_or_out[d] = (w >> ((d & 1u) << 4u)) & 0xFFFFu;
+    }
+    barrier();
+
+    uint sink_cnt     = min(seq_k, pc.sink_tokens);
+    uint win_start    = max(sink_cnt, (seq_k > pc.window_tokens) ? (seq_k - pc.window_tokens) : 0u);
+    uint total_active = sink_cnt + ((seq_k > win_start) ? (seq_k - win_start) : 0u);
+
+    float m_old = -3.402823e38;
+    StickyAccI64 l_acc = sticky_acc_i64_zero();
+    StickyAccI64 o_acc0 = sticky_acc_i64_zero();
+    StickyAccI64 o_acc1 = sticky_acc_i64_zero();
+
+    [[dont_unroll]] for (uint idx = 0u; idx < total_active; ++idx) {
+        uint tok   = (idx < sink_cnt) ? idx : (win_start + (idx - sink_cnt));
+        uint slot  = kv_mtp_slot_resolve(tok);
+        uvec2 c_off = kv_codes_word_off_u64(slot, kvh);
+        uvec2 s_off = kv_sb_word_off_u64(slot, kvh);
+        uvec2 z_off = kv_s2_word_off_u64(slot, kvh);
+
+        StickyAccI64 qk_part = sticky_acc_i64_zero();
+        [[dont_unroll]] for (uint d = lid; d < QSA_HEAD_DIM; d += BITLOCK_VK_SPEC_LOCAL_SIZE_X) {
+            uint blk16  = d >> 4u;
+            uint in_blk = d & 15u;
+            uint k_cw   = k_codes_buf.data[c_off.x + blk16 * 2u + (in_blk >> 3u)];
+            uint k_nib  = (k_cw >> ((in_blk & 7u) << 2u)) & 0xFu;
+            uint k_sbw  = k_sb_buf.data[s_off.x + (blk16 >> 2u)];
+            uint k_sb   = (k_sbw >> ((blk16 & 3u) << 3u)) & 0xFFu;
+            uint k_sbm;
+            int k_sbe2;
+            kv_decode_ue4m3_dyadic(k_sb, k_sbm, k_sbe2);
+            qk_part = sticky_acc_i64_merge(qk_part, qsa_nvfp4_elem_dot_sticky64(k_nib, k_sbm, k_sbe2, s_q_or_out[d]));
+        }
+        StickyAccI64 qk_sum = wg_sum_sticky_i64(qk_part, lid);
+        StickyAccI64 scaled_logit = kv_apply_head_s2_and_inv_sqrt256(qk_sum, k_s2_buf.data[z_off.x]);
+        float logit = uintBitsToFloat(rne_sticky_i64_to_f32_bits(scaled_logit));
+
+        float m_new      = max(m_old, logit);
+        uint  alpha_bits = floatBitsToUint(exp2((m_old - m_new) * QSA_LOG2E));
+        uint  prob_bits  = floatBitsToUint(exp2((logit - m_new) * QSA_LOG2E));
+        m_old = m_new;
+
+        uint l_prev_bits = rne_sticky_i64_to_f32_bits(l_acc);
+        l_acc = unpack_ieee_f32_bits_to_sticky_i64(prob_bits);
+        qsa_accum_f32_prod_sticky64(l_prev_bits, alpha_bits, l_acc);
+
+        uint v_s2_bits = v_s2_buf.data[z_off.x];
+        [[dont_unroll]] for (uint pass = 0u; pass < 2u; ++pass) {
+            uint d = lid + pass * BITLOCK_VK_SPEC_LOCAL_SIZE_X;
+            if (d < QSA_HEAD_DIM) {
+                uint blk16  = d >> 4u;
+                uint in_blk = d & 15u;
+                uint v_cw   = v_codes_buf.data[c_off.x + blk16 * 2u + (in_blk >> 3u)];
+                uint v_nib  = (v_cw >> ((in_blk & 7u) << 2u)) & 0xFu;
+                uint v_sbw  = v_sb_buf.data[s_off.x + (blk16 >> 2u)];
+                uint v_sb   = (v_sbw >> ((blk16 & 3u) << 3u)) & 0xFFu;
+                uint v_sbm;
+                int v_sbe2;
+                kv_decode_ue4m3_dyadic(v_sb, v_sbm, v_sbe2);
+                StickyAccI64 v_acc = sticky_acc_i64_from_i32(kv_decode_e2m1_twice(v_nib) * int(v_sbm), v_sbe2 - 1);
+                StickyAccI64 v_scaled = sticky_acc_i64_zero();
+                qsa_accum_f32_prod_sticky64(rne_sticky_i64_to_f32_bits(v_acc), v_s2_bits, v_scaled);
+                StickyAccI64 prev_o = (pass == 0u) ? o_acc0 : o_acc1;
+                StickyAccI64 next_o = sticky_acc_i64_zero();
+                qsa_accum_f32_prod_sticky64(rne_sticky_i64_to_f32_bits(prev_o), alpha_bits, next_o);
+                qsa_accum_f32_prod_sticky64(rne_sticky_i64_to_f32_bits(v_scaled), prob_bits, next_o);
+                if (pass == 0u) o_acc0 = next_o;
+                else            o_acc1 = next_o;
+            }
+        }
+    }
+    barrier();
+
+    float l_val = uintBitsToFloat(rne_sticky_i64_to_f32_bits(l_acc));
+    float inv_l = (l_val > 0.0) ? (1.0 / l_val) : 0.0;
+    [[dont_unroll]] for (uint pass = 0u; pass < 2u; ++pass) {
+        uint d = lid + pass * BITLOCK_VK_SPEC_LOCAL_SIZE_X;
+        if (d < QSA_HEAD_DIM) {
+            uint g_word = qg_buf.data[q_base_w + (d >> 1u)];
+            uint g_b16  = (g_word >> ((d & 1u) << 4u)) & 0xFFFFu;
+            float sig_g = 1.0 / (1.0 + exp2(-uintBitsToFloat(g_b16 << 16u) * QSA_LOG2E));
+            StickyAccI64 out_acc = sticky_acc_i64_zero();
+            StickyAccI64 cur_o = (pass == 0u) ? o_acc0 : o_acc1;
+            qsa_accum_f32_prod_sticky64(rne_sticky_i64_to_f32_bits(cur_o), floatBitsToUint(inv_l * sig_g), out_acc);
+            s_q_or_out[d] = qsa_sticky64_to_bf16_u16(out_acc);
+        }
+    }
+    barrier();
+    [[dont_unroll]] for (uint w = lid; w < 128u; w += BITLOCK_VK_SPEC_LOCAL_SIZE_X) {
+        out_buf.data[q_base_w + w] = (s_q_or_out[w * 2u] & 0xFFFFu) | ((s_q_or_out[w * 2u + 1u] & 0xFFFFu) << 16u);
+    }
+}

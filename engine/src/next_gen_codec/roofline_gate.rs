@@ -4,8 +4,8 @@
 //! Passthrough gate (`Core Rule 1` & `Rule #1`).
 //!
 //! Backed formally by:
-//! - `LosslessSparseInt4.VulkanPortableRuntime.PosRat10fs`
-//! - `LosslessSparseInt4.NextGenLosslessOperational.posrat10fs_roofline_gate_sound`
+//! - `BitLock.VulkanPortableRuntime.PosRat10fs`
+//! - `BitLock.NextGenLosslessOperational.posrat10fs_roofline_gate_sound`
 //!
 //! Zero floats (`u128` cross-multiplication only).
 //!

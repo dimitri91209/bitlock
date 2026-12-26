@@ -1,0 +1,169 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 BitLock Maintainers & Contributors
+//
+// `qsa_score_blocks_bf16.comp` — Pure-Integer QSA Lightning Indexer Block Scorer (Layout B, 112 B PC, SpecId 0..5).
+//
+// What this shader computes:
+//   For each query token `t_rel in [0, pc.M)` and complete 4-token block `block_idx in [0, nb)`
+//   (`nb = (pos_t + 1) >> 2`), writes a strictly monotonic 31-bit unsigned score key:
+//     - Pinned initial sink (`block_idx < n_sink`) or local window (`block_idx + n_local >= nb`):
+//       writes `0xFFFFFFFFu` immediately without loading block keys (eliminates separate pin kernel).
+//     - Otherwise computes `sum_{h=0..3} ReLU(q_h · k_b)` over `128` BF16 dims in exact `StickyAccI64`
+//       (0 floats, 0 `1/sqrt(128)` division since `sqrt(128) > 0` preserves order), and encodes the
+//       non-negative result into `u31`: `(exp10 << 21) | mant21` with bias `512` (`NaN -> 0u`,
+//       `+Inf` or `exp10 >= 1023 -> 0x7FFFFFFEu` strictly below pin `0xFFFFFFFFu`).
+//
+// Why its math is exact:
+//   Backed by Lean 4.35.0 module `BitLock.Qwen4QsaSpec` (`L4`):
+//     - `qsa_indexer_key_u31_monotone_and_pin_exact`
+//     - `qsa_boundary_nb_gt_topk_sound`
+//     - `qsa_u64_offset_no_overflow_1m`
+//   All `sticky_merge_i64` dot-product calls are consolidated at a single loop call site to keep
+//   Pre-Sched VGPRs = 18, post-RA VGPRs = 24, LDS = 1,024 B, and ISA < 4 KB across SG in {8,16,32,64}.
+//
+// Push Constants (MatrixPushConstants, 112 B):
+//   pc.M                  = num_tokens
+//   pc.N                  = pos0 (used when QSA_SCORE_FLAG_POS_ARRAY is clear)
+//   pc.K                  = vram_blocks
+//   pc.num_blk64          = score_stride (elements per token row in ScoresOutBuf)
+//   pc.buf1_tile_off_u32  = n_sink (leading pinned blocks)
+//   pc.buf1_tiles_data_u32= n_local (trailing pinned blocks)
+//   pc.flags              = bit0: POS_ARRAY (read pos_t from binding 4), bit1: USE_HOST (read b >= vram_blocks from binding 2)
+//
+// Used by: QSA Lightning Indexer pipeline (S4 / S8).
+// Calls: `gpu_vulkan/next_gen/bf16/include/{common_abi,sticky_i64_uvec2}.glsl`.
+#version 460
+#extension GL_KHR_shader_subgroup_basic      : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_control_flow_attributes    : require
+
+#include "common_abi.glsl"
+#include "sticky_i64_uvec2.glsl"
+
+NEXTGEN_DECLARE_LOCAL_SIZE_1D();
+
+const uint QSA_SCORE_FLAG_POS_ARRAY = 1u << 0u;
+const uint QSA_SCORE_FLAG_USE_HOST  = 1u << 1u;
+const uint QSA_SCORE_PIN_KEY        = 0xFFFFFFFFu;
+const uint QSA_SCORE_POS_INF_KEY    = 0x7FFFFFFEu;
+
+// Layout B (6 SSBOs)
+layout(std430, binding = 0) readonly  buffer IdxQBuf      { uint data[]; } idx_q_buf;
+layout(std430, binding = 1) readonly  buffer BkVramBuf    { uint data[]; } bk_vram_buf;
+layout(std430, binding = 2) readonly  buffer BkHostBuf    { uint data[]; } bk_host_buf;
+layout(std430, binding = 3) readonly  buffer UnusedAuxBuf { uint data[]; } aux_buf;
+layout(std430, binding = 4) readonly  buffer PosBuf       { uint data[]; } pos_buf;
+layout(std430, binding = 5) writeonly buffer ScoresOutBuf { uint data[]; } scores_out_buf;
+
+// 4 indexer query heads * 128 BF16 = 256 u32 words (1,024 B LDS).
+shared uint shared_idx_q[256];
+
+// Strictly order-preserving encoder from non-negative StickyAccI64 to u31 key (bias 512).
+// Per L4 `qsa_indexer_key_u31_monotone_and_pin_exact`: finite keys with `exp10 < 1023`
+// stay strictly below `QSA_SCORE_POS_INF_KEY = 0x7FFFFFFEu < QSA_SCORE_PIN_KEY = 0xFFFFFFFFu`.
+uint sticky_nonneg_to_qsa_key_u32(StickyAccI64 acc) {
+    if ((acc.flags & STICKY64_FLAG_NAN) != 0u) {
+        return 0u;
+    }
+    if ((acc.flags & STICKY64_FLAG_POS_INF) != 0u) {
+        return QSA_SCORE_POS_INF_KEY;
+    }
+    if ((acc.flags & STICKY64_FLAG_NONZERO) == 0u || (acc.flags & STICKY64_FLAG_SIGN) != 0u) {
+        return 0u;
+    }
+    int msb = u64_msb(acc.mag);
+    if (msb < 0) {
+        return 0u;
+    }
+    int exp10 = acc.exp2 + msb + 512;
+    if (exp10 <= 0) {
+        return 0u;
+    }
+    if (exp10 >= 1023) {
+        return QSA_SCORE_POS_INF_KEY;
+    }
+    uint mant21;
+    if (msb >= 21) {
+        uint sh = uint(msb - 21);
+        if (sh >= 32u) {
+            mant21 = (acc.mag.y >> (sh - 32u)) & 0x1FFFFFu;
+        } else if (sh == 0u) {
+            mant21 = acc.mag.x & 0x1FFFFFu;
+        } else {
+            mant21 = ((acc.mag.x >> sh) | (acc.mag.y << (32u - sh))) & 0x1FFFFFu;
+        }
+    } else {
+        mant21 = (acc.mag.x << uint(21 - msb)) & 0x1FFFFFu;
+    }
+    return (uint(exp10) << 21u) | mant21;
+}
+
+void main() {
+    uint token_rel = gl_WorkGroupID.y;
+    if (token_rel >= pc.M) {
+        return;
+    }
+    uint local_idx = gl_LocalInvocationID.x;
+    uint pos_t = ((pc.flags & QSA_SCORE_FLAG_POS_ARRAY) != 0u)
+        ? pos_buf.data[token_rel]
+        : (pc.N + token_rel);
+    uint num_blocks = (pos_t + 1u) >> 2u;
+    uint block_idx  = gl_WorkGroupID.x * SPEC_LOCAL_SIZE_X + local_idx;
+
+    // 64-bit-safe word base for `idx_q_buf` (`token_rel * 256`, small batch M).
+    uint q_row_base = token_rel * 256u;
+    [[dont_unroll]] for (uint w = local_idx; w < 256u; w += SPEC_LOCAL_SIZE_X) {
+        shared_idx_q[w] = idx_q_buf.data[q_row_base + w];
+    }
+    barrier();
+
+    if (block_idx >= num_blocks) {
+        return;
+    }
+
+    uint n_sink       = pc.buf1_tile_off_u32;
+    uint n_local      = pc.buf1_tiles_data_u32;
+    uint score_stride = pc.num_blk64;
+    // Exact 64-bit offset check via `uvec2` (`Core13`-safe; avoids signed-i32 wrap at 1M ctx).
+    uint out_lo, out_hi, carry;
+    umulExtended(token_rel, score_stride, out_hi, out_lo);
+    out_lo = uaddCarry(out_lo, block_idx, carry);
+    out_hi += carry;
+    uint out_idx = out_lo;
+
+    // Overflow-safe pin check (`b + n_local >= nb` avoids `nb - n_local` underflow when `nb < n_local`).
+    if (block_idx < n_sink || (block_idx + n_local) >= num_blocks) {
+        scores_out_buf.data[out_idx] = QSA_SCORE_PIN_KEY;
+        return;
+    }
+
+    uint vram_blocks  = pc.K;
+    bool in_vram      = (block_idx < vram_blocks) || ((pc.flags & QSA_SCORE_FLAG_USE_HOST) == 0u);
+    uint slot_block   = in_vram ? block_idx : (block_idx - vram_blocks);
+    uint bk_word_base = slot_block << 6u; // 64 u32 words = 128 BF16 elements (max 16.7M words @ 1M ctx).
+
+    // Single call site for `sticky_merge_i64` in dot loop (4 heads sequentially -> 1 live accumulator).
+    StickyAccI64 total = sticky_i64_zero();
+    [[dont_unroll]] for (uint head_idx = 0u; head_idx < 4u; ++head_idx) {
+        uint q_head_base = head_idx << 6u;
+        StickyAccI64 head_acc = sticky_i64_zero();
+        [[dont_unroll]] for (uint dim_idx = 0u; dim_idx < 128u; ++dim_idx) {
+            uint word_col   = dim_idx >> 1u;
+            uint half_shift = (dim_idx & 1u) << 4u;
+            uint bk_pair    = in_vram
+                ? bk_vram_buf.data[bk_word_base + word_col]
+                : bk_host_buf.data[bk_word_base + word_col];
+            uint q_pair = shared_idx_q[q_head_base + word_col];
+            uint prod_q = (q_pair >> half_shift) & 0xFFFFu;
+            uint prod_k = (bk_pair >> half_shift) & 0xFFFFu;
+            head_acc = sticky_merge_i64(head_acc, sticky_i64_from_bf16_product(prod_q, prod_k));
+        }
+        // ReLU per head: drop negative finite and -Inf; retain non-negative finite/+Inf and propagate NaN.
+        bool is_negative = ((head_acc.flags & (STICKY64_FLAG_SIGN | STICKY64_FLAG_NEG_INF)) != 0u);
+        if (!is_negative || (head_acc.flags & STICKY64_FLAG_NAN) != 0u) {
+            total = sticky_merge_i64(total, head_acc);
+        }
+    }
+
+    scores_out_buf.data[out_idx] = sticky_nonneg_to_qsa_key_u32(total);
+}

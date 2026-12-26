@@ -1,0 +1,301 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 BitLock Maintainers & Contributors
+//
+// Pure-Integer ExactFunnel Top-K Phase-0 Threshold Kernel (`funnel_pass2_topk_lb.comp`)
+//   - 100% Pure Integer Core Vulkan 1.3 (`0 OpTypeFloat`, `0 OpUDiv/OpUMod`, `0 Int64`, `SpecId 0..5`).
+//   - Leaves greedy `funnel_pass2_filter.comp` 100% untouched.
+//   - Backed formally by Lean 4 theorems `exact_funnel_topk_zero_divergence` and
+//     `exact_funnel_topk_zero_threshold_keeps_all` (`Qwen4SpecAndSamplingSpec.lean`).
+//   - Subgroup-size agnostic (`SG in {8, 16, 32, 64}`, `WG <= 256`, `LDS <= 4,176 B <= 16,384 B`).
+//   - Push-constant slot `pc.aux_word_offset` holds `top_k` (`0`, `> 64`, or `>= pc.M` -> exact
+//     zero-threshold all-survive fast exit).
+//   - Each workgroup computes its exact local `top_k`-th largest conservative `lb_key` via an
+//     8-pass 4-bit descending radix select over its `<= 4 * SPEC_LOCAL_SIZE_X` rows; since any WG
+//     holding `>= top_k` valid rows certifies `>= top_k` global rows with `lb >= wg_kth_lb`,
+//     `atomicMax` over WGs is strictly sound with ZERO `wg_partials` VRAM bloat and ZERO spin-waits.
+//
+// Used by: stochastic ExactFunnel sampling (`§6.4`, `PLAN_STOCHASTIC_SPEC_DECODE.md`).
+// Calls:   `common_abi.glsl`, `sticky_i64_uvec2.glsl`.
+#version 460
+#extension GL_KHR_shader_subgroup_basic      : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_ballot     : require
+#extension GL_EXT_control_flow_attributes    : require
+
+#include "common_abi.glsl"
+#include "sticky_i64_uvec2.glsl"
+
+NEXTGEN_DECLARE_LOCAL_SIZE_1D();
+
+// Layout D (FunnelFilterAndSpecControlLayout, 5 SSBOs)
+layout(std430, binding = 0) readonly buffer DraftLogitsBuf { uint data[]; } draft_logits;
+layout(std430, binding = 1) readonly buffer WeightBuf1     { uint data[]; } buf1;
+layout(std430, binding = 2) readonly buffer ActNormsBuf    { uint data[]; } act_norms;
+layout(std430, binding = 3) coherent buffer SurvivorBuf    { uint data[]; } surv_buf;
+layout(std430, binding = 4) buffer          SpecControlBuf { uint data[]; } spec_buf;
+
+// Covers 1 wave-batch of <= 256 candidate lb_keys (1,024 B) + 16-bin radix histogram (64 B)
+// + 3-word radix broadcast + 1-word valid count = 1,104 B total LDS (32 subgroups/SIMD occupancy).
+shared uint s_wg_vals[256];
+shared uint s_hist[16];
+shared uint s_rad_state[3];
+shared uint s_valid_cnt;
+
+// Bijective order-preserving mapping from IEEE-754 FP32 bits -> unsigned u32 (for exact atomicMax).
+uint fp32_to_ordered_u32(uint f) {
+    if (f == 0x80000000u) f = 0u;
+    uint mask = (int(f) >> 31) | 0x80000000u;
+    return f ^ mask;
+}
+
+// Exact directed IEEE-754 FP32 rounding of StickyAccI64 (pure integer, 0 floats, 0 FTZ).
+// `round_to_pos_inf == false` yields conservative floor lower bound (`<= exact`).
+uint sticky_i64_to_fp32_floor(StickyAccI64 a) {
+    if ((a.flags & STICKY64_FLAG_NAN) != 0u) return 0x7FC00000u;
+    if ((a.flags & STICKY64_FLAG_POS_INF) != 0u) return 0x7F800000u;
+    if ((a.flags & STICKY64_FLAG_NEG_INF) != 0u) return 0xFF800000u;
+    if ((a.flags & STICKY64_FLAG_NONZERO) == 0u) return 0u;
+
+    uint neg = a.flags & STICKY64_FLAG_SIGN;
+    uint sign = neg << 31u;
+    bool round_away = (neg != 0u);
+
+    int msb = u64_msb(a.mag);
+    int biased_exp = a.exp2 + msb + 127;
+    if (biased_exp >= 255) {
+        return sign | (round_away ? 0x7F800000u : 0x7F7FFFFFu);
+    }
+
+    int target_shift = msb - 23;
+    if (biased_exp <= 0) {
+        target_shift += (1 - biased_exp);
+        biased_exp = 0;
+    }
+
+    uint sig = 0u;
+    bool inexact = false;
+    if (target_shift > 0) {
+        uint sh = uint(target_shift);
+        if (sh >= 64u) {
+            sig = 0u;
+            inexact = (a.mag.x | a.mag.y) != 0u;
+        } else if (sh >= 32u) {
+            uint s = sh - 32u;
+            sig = a.mag.y >> s;
+            uint hi_drop = (s == 0u) ? 0u : (a.mag.y << (32u - s));
+            inexact = (a.mag.x | hi_drop) != 0u;
+        } else {
+            sig = (a.mag.x >> sh) | (a.mag.y << (32u - sh));
+            inexact = (a.mag.x << (32u - sh)) != 0u;
+        }
+    } else {
+        sig = a.mag.x << uint(-target_shift);
+    }
+
+    if (inexact && round_away) {
+        sig += 1u;
+    }
+    if (biased_exp == 0) {
+        if (sig >= 0x800000u) {
+            biased_exp = 1;
+            sig &= 0x7FFFFFu;
+        }
+    } else {
+        if (sig >= 0x1000000u) {
+            sig >>= 1u;
+            biased_exp += 1;
+            if (biased_exp >= 255) {
+                return sign | (round_away ? 0x7F800000u : 0x7F7FFFFFu);
+            }
+        }
+        sig &= 0x7FFFFFu;
+    }
+    return sign | (uint(biased_exp) << 23u) | sig;
+}
+
+uint compute_row_lb_key(
+    uint row,
+    uint row_base_tok,
+    uint ax0, uint ax1, uint ax2, uint ax3, int shift_x
+) {
+    uint draft_f32 = draft_logits.data[row_base_tok + row];
+    bool d_is_nan = (((draft_f32 >> 23u) & 0xFFu) == 0xFFu) && ((draft_f32 & 0x7FFFFFu) != 0u);
+    if (d_is_nan) return 0u;
+
+    StickyAccI64 d_acc = sticky_i64_from_fp32_bits(draft_f32);
+    uint wn_base = pc.funnel_norms_word_off + row * 5u;
+    uint wn0 = buf1.data[wn_base + 0u];
+    uint wn1 = buf1.data[wn_base + 1u];
+    uint wn2 = buf1.data[wn_base + 2u];
+    uint wn3 = buf1.data[wn_base + 3u];
+    int  shift_w = (int(buf1.data[wn_base + 4u]) << 16) >> 16;
+
+    StickyAccI64 err_acc = sticky_i64_zero();
+    StickyAccI64 half_ulp = sticky_i64_zero();
+    bool has_half_ulp = false;
+    if (shift_w == 0x7FFF) {
+        err_acc.flags = STICKY64_FLAG_POS_INF;
+    } else {
+        uint dot16 = packed_4x8_unsigned_dot_alu(wn0, ax0)
+                   + packed_4x8_unsigned_dot_alu(wn1, ax1)
+                   + packed_4x8_unsigned_dot_alu(wn2, ax2)
+                   + packed_4x8_unsigned_dot_alu(wn3, ax3);
+        if (dot16 != 0u) {
+            err_acc.mag   = uvec2(dot16, 0u);
+            err_acc.exp2  = shift_w + shift_x;
+            err_acc.flags = STICKY64_FLAG_NONZERO;
+        }
+        uint d_exp_f = (draft_f32 >> 23u) & 0xFFu;
+        if (d_exp_f < 0xFFu && (d_acc.flags & STICKY64_FLAG_NONZERO) != 0u) {
+            half_ulp.mag   = uvec2(1u, 0u);
+            half_ulp.exp2  = (d_exp_f == 0u) ? -150 : (int(d_exp_f) - 151);
+            half_ulp.flags = STICKY64_FLAG_NONZERO;
+            has_half_ulp = true;
+        }
+    }
+
+    // Single call site for `sticky_merge_i64` to keep post-RA VGPRs <= 48 across all SG sizes.
+    StickyAccI64 merge_lhs = err_acc;
+    StickyAccI64 merge_rhs = half_ulp;
+    [[dont_unroll]]
+    for (uint m_step = 0u; m_step < 2u; ++m_step) {
+        if (m_step == 0u && !has_half_ulp) {
+            // Skip step 0 merge when draft logit is zero or non-finite.
+        } else {
+            merge_lhs = sticky_merge_i64(merge_lhs, merge_rhs);
+        }
+        if (m_step == 0u) {
+            StickyAccI64 neg_err = merge_lhs;
+            if ((neg_err.flags & STICKY64_FLAG_NONZERO) != 0u) {
+                neg_err.flags ^= STICKY64_FLAG_SIGN;
+            } else if ((neg_err.flags & STICKY64_FLAG_POS_INF) != 0u) {
+                neg_err.flags = STICKY64_FLAG_NEG_INF;
+            }
+            merge_lhs = d_acc;
+            merge_rhs = neg_err;
+        }
+    }
+    uint lb_f32 = sticky_i64_to_fp32_floor(merge_lhs);
+    bool lb_nan = (((lb_f32 >> 23u) & 0xFFu) == 0xFFu) && ((lb_f32 & 0x7FFFFFu) != 0u);
+    return lb_nan ? 0u : fp32_to_ordered_u32(lb_f32);
+}
+
+void main() {
+    uint tok = gl_WorkGroupID.y;
+    if (tok >= pc.N) return;
+
+    uint lid         = gl_LocalInvocationID.x;
+    uint wg_size     = SPEC_LOCAL_SIZE_X;
+    uint top_k       = pc.aux_word_offset;
+    uint slot_stride = pc.num_experts_or_survivors;
+    uint tok_base    = 16u + tok * slot_stride;
+
+    // Exact all-survive fast exit when top_k is disabled, > 64, or covers the full vocabulary.
+    if (top_k == 0u || top_k > 64u || top_k >= pc.M) {
+        if (gl_WorkGroupID.x == 0u && lid == 0u) {
+            surv_buf.data[tok_base + 5u] = 0u;
+            atomicExchange(surv_buf.data[tok_base + 0u], 0u);
+            atomicExchange(surv_buf.data[tok_base + 2u], 0u);
+            if (tok == 0u) {
+                atomicExchange(surv_buf.data[0u], 0u);
+                surv_buf.data[1u] = 1u;
+                surv_buf.data[2u] = 1u;
+            }
+        }
+        return;
+    }
+
+    uint act_base   = tok * 5u;
+    uint ax0        = act_norms.data[act_base + 0u];
+    uint ax1        = act_norms.data[act_base + 1u];
+    uint ax2        = act_norms.data[act_base + 2u];
+    uint ax3        = act_norms.data[act_base + 3u];
+    int  shift_x    = (int(act_norms.data[act_base + 4u]) << 16) >> 16;
+    bool act_nonfin = (shift_x == 0x7FFF);
+
+    uint wg_row_base  = gl_WorkGroupID.x * (wg_size * 4u);
+    uint row_base_tok = tok * pc.out_row_stride_u32;
+
+    uint wg_kth_lb = 0u;
+    [[dont_unroll]]
+    for (uint r_it = 0u; r_it < 4u; ++r_it) {
+        if (lid == 0u) {
+            s_valid_cnt = 0u;
+        }
+        barrier();
+
+        uint row = wg_row_base + r_it * wg_size + lid;
+        bool in_bounds = (!act_nonfin) && (row < pc.M);
+        uint lb_key = 0u;
+        if (in_bounds) {
+            lb_key = compute_row_lb_key(row, row_base_tok, ax0, ax1, ax2, ax3, shift_x);
+        }
+        s_wg_vals[lid] = lb_key;
+        uint sg_valid = subgroupAdd(in_bounds ? 1u : 0u);
+        if (subgroupElect()) {
+            atomicAdd(s_valid_cnt, sg_valid);
+        }
+        barrier();
+
+        if (s_valid_cnt >= top_k) {
+            if (lid == 0u) {
+                s_rad_state[0] = 0u;     // prefix
+                s_rad_state[1] = 0u;     // mask
+                s_rad_state[2] = top_k;  // k_rem
+            }
+            barrier();
+
+            uint cand = s_wg_vals[lid];
+            [[dont_unroll]]
+            for (uint pass = 0u; pass < 8u; ++pass) {
+                uint shift = 28u - (pass << 2u);
+                if (lid < 16u) {
+                    s_hist[lid] = 0u;
+                }
+                barrier();
+
+                if ((cand & s_rad_state[1]) == s_rad_state[0]) {
+                    uint nib = (cand >> shift) & 0xFu;
+                    atomicAdd(s_hist[nib], 1u);
+                }
+                barrier();
+
+                if (lid == 0u) {
+                    uint k_rem = s_rad_state[2];
+                    uint chosen = 0u;
+                    [[dont_unroll]]
+                    for (int nib = 15; nib >= 0; --nib) {
+                        uint cnt = s_hist[uint(nib)];
+                        if (cnt >= k_rem) {
+                            chosen = uint(nib);
+                            break;
+                        }
+                        k_rem -= cnt;
+                    }
+                    s_rad_state[0] = s_rad_state[0] | (chosen << shift);
+                    s_rad_state[1] = s_rad_state[1] | (0xFu << shift);
+                    s_rad_state[2] = k_rem;
+                }
+                barrier();
+            }
+            wg_kth_lb = max(wg_kth_lb, s_rad_state[0]);
+        }
+    }
+
+    if (lid == 0u) {
+        if (wg_kth_lb != 0u) {
+            atomicMax(surv_buf.data[tok_base + 0u], wg_kth_lb);
+        }
+        memoryBarrierBuffer();
+        uint done = atomicAdd(surv_buf.data[tok_base + 2u], 1u) + 1u;
+        if (done == gl_NumWorkGroups.x) {
+            surv_buf.data[tok_base + 5u] = atomicExchange(surv_buf.data[tok_base + 0u], 0u);
+            atomicExchange(surv_buf.data[tok_base + 2u], 0u);
+            if (tok == 0u) {
+                atomicExchange(surv_buf.data[0u], 0u);
+                surv_buf.data[1u] = 1u;
+                surv_buf.data[2u] = 1u;
+            }
+        }
+    }
+}

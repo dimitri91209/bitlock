@@ -9,10 +9,10 @@
 #extension GL_KHR_memory_scope_semantics               : require
 #extension GL_KHR_cooperative_matrix                   : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
-#if defined(LSI4_VK_USE_INT64) && (LSI4_VK_USE_INT64 == 1)
+#if defined(BITLOCK_VK_USE_INT64) && (BITLOCK_VK_USE_INT64 == 1)
 #extension GL_ARB_gpu_shader_int64                     : require
 #endif
-#if defined(LSI4_VK_USE_INT_DOT) && (LSI4_VK_USE_INT_DOT == 1)
+#if defined(BITLOCK_VK_USE_INT_DOT) && (BITLOCK_VK_USE_INT_DOT == 1)
 #extension GL_EXT_integer_dot_product                  : require
 #endif
 
@@ -57,7 +57,7 @@
 
 #include "bf16_two_plane_common.glsl"
 
-LSI4_VK_DECLARE_LOCAL_SIZE_1D()
+BITLOCK_VK_DECLARE_LOCAL_SIZE_1D()
 
 layout(constant_id = 0) const uint SPEC_CM_M = 16u;
 layout(constant_id = 1) const uint SPEC_CM_N = 16u;
@@ -88,7 +88,7 @@ layout(push_constant) uniform PushConsts {
 } push_consts;
 
 const uint SHM_ROW_U32     = 20u;
-const uint NSG             = LSI4_VK_SPEC_NUM_SUBGROUPS;
+const uint NSG             = BITLOCK_VK_SPEC_NUM_SUBGROUPS;
 const uint WG_NSUB         = (SPEC_CM_N == 16u) ? 1u : 2u;
 const uint WG_NSUB_SHIFT   = (WG_NSUB == 2u) ? 1u : 0u;
 const uint MAX_MSUB        = (SPEC_CM_M == 16u) ? 4u : 8u;
@@ -96,7 +96,7 @@ const uint RAW_MSUB        = NSG >> WG_NSUB_SHIFT;
 const uint WG_MSUB         = (RAW_MSUB > MAX_MSUB) ? MAX_MSUB : ((RAW_MSUB > 0u) ? RAW_MSUB : 1u);
 const uint ACTIVE_NSG      = WG_MSUB * WG_NSUB;
 const uint CM_N_SHIFT      = (SPEC_CM_N == 16u) ? 4u : 3u;
-const uint SG_SHIFT        = (LSI4_VK_SPEC_SUBGROUP_SIZE == 64u) ? 6u : ((LSI4_VK_SPEC_SUBGROUP_SIZE == 32u) ? 5u : 4u);
+const uint SG_SHIFT        = (BITLOCK_VK_SPEC_SUBGROUP_SIZE == 64u) ? 6u : ((BITLOCK_VK_SPEC_SUBGROUP_SIZE == 32u) ? 5u : 4u);
 const uint ELEMS_PER_LANE  = (SPEC_CM_M * SPEC_CM_N) >> SG_SHIFT;
 const uint K_ITERS         = (SPEC_CM_K == 32u) ? 2u : 4u;
 const uint WG_MROWS        = WG_MSUB * SPEC_CM_M;
@@ -128,7 +128,7 @@ uint bf16_two_plane_load_x_bf16(uint elem) {
     return (x_raw_buf.data[elem >> 1u] >> ((elem & 1u) << 4u)) & 0xFFFFu;
 }
 
-Bf16TwoPlaneDirtyRecord bf16_two_plane_from_unpacked(Lsi4I64 acc, int e_acc, uint flag_w) {
+Bf16TwoPlaneDirtyRecord bf16_two_plane_from_unpacked(BitLockI64 acc, int e_acc, uint flag_w) {
     return Bf16TwoPlaneDirtyRecord(
         StickyAccI64(acc, e_acc),
         (flag_w & 1u) != 0u,
@@ -138,7 +138,7 @@ Bf16TwoPlaneDirtyRecord bf16_two_plane_from_unpacked(Lsi4I64 acc, int e_acc, uin
     );
 }
 
-void bf16_two_plane_to_unpacked(Bf16TwoPlaneDirtyRecord r, out Lsi4I64 acc, out int e_acc, out uint flag_w) {
+void bf16_two_plane_to_unpacked(Bf16TwoPlaneDirtyRecord r, out BitLockI64 acc, out int e_acc, out uint flag_w) {
     acc = r.st.acc;
     e_acc = r.st.exp2;
     bool ovf_mc = (r.merge_count >= 131071u) || (r.e_dirty_max < -2048) || (r.e_dirty_max > 2047);
@@ -149,16 +149,16 @@ void bf16_two_plane_to_unpacked(Bf16TwoPlaneDirtyRecord r, out Lsi4I64 acc, out 
            | ((uint(ed_pk + 2048) & 0xFFFu) << 20u);
 }
 
-#if defined(LSI4_VK_USE_INT64) && (LSI4_VK_USE_INT64 == 1)
+#if defined(BITLOCK_VK_USE_INT64) && (BITLOCK_VK_USE_INT64 == 1)
 bool bf16_two_plane_in_signed61_hi32(uint64_t x) {
     return (uint(x >> 32u) + 0x20000000u) < 0x40000000u;
 }
 #endif
 
-// Branchless single-shift fast-add directly on unpacked (Lsi4I64 acc, int e_acc).
+// Branchless single-shift fast-add directly on unpacked (BitLockI64 acc, int e_acc).
 // Certified by Bf16TwoPlanePrefillAndMoeCoopMat.lean::bf16_two_plane_coopmat_proto_v8_branchless_fast_add_and_fl0_pack_exact.
-bool bf16_two_plane_try_fast_add_unpacked(inout Lsi4I64 acc, inout int e_acc, Lsi4I64 val, int e_item) {
-#if defined(LSI4_VK_USE_INT64) && (LSI4_VK_USE_INT64 == 1)
+bool bf16_two_plane_try_fast_add_unpacked(inout BitLockI64 acc, inout int e_acc, BitLockI64 val, int e_item) {
+#if defined(BITLOCK_VK_USE_INT64) && (BITLOCK_VK_USE_INT64 == 1)
     bool is_zero = (val == 0L);
     int ea = (acc == 0L) ? e_item : e_acc;
     int diff = e_item - ea;
@@ -183,42 +183,42 @@ bool bf16_two_plane_try_fast_add_unpacked(inout Lsi4I64 acc, inout int e_acc, Ls
 }
 
 void bf16_two_plane_rot_unpacked(
-    inout Lsi4I64 a0, inout Lsi4I64 a1, inout Lsi4I64 a2, inout Lsi4I64 a3,
-    inout Lsi4I64 a4, inout Lsi4I64 a5, inout Lsi4I64 a6, inout Lsi4I64 a7,
+    inout BitLockI64 a0, inout BitLockI64 a1, inout BitLockI64 a2, inout BitLockI64 a3,
+    inout BitLockI64 a4, inout BitLockI64 a5, inout BitLockI64 a6, inout BitLockI64 a7,
     inout int m0, inout int m1, inout int m2, inout int m3,
     inout int m4, inout int m5, inout int m6, inout int m7,
     inout uint f0, inout uint f1, inout uint f2, inout uint f3,
     inout uint f4, inout uint f5, inout uint f6, inout uint f7
 ) {
     if (ELEMS_PER_LANE == 8u) {
-        Lsi4I64 ta = a0; a0 = a1; a1 = a2; a2 = a3; a3 = a4; a4 = a5; a5 = a6; a6 = a7; a7 = ta;
+        BitLockI64 ta = a0; a0 = a1; a1 = a2; a2 = a3; a3 = a4; a4 = a5; a5 = a6; a6 = a7; a7 = ta;
         int tm = m0; m0 = m1; m1 = m2; m2 = m3; m3 = m4; m4 = m5; m5 = m6; m6 = m7; m7 = tm;
         uint tf = f0; f0 = f1; f1 = f2; f2 = f3; f3 = f4; f4 = f5; f5 = f6; f6 = f7; f7 = tf;
     } else if (ELEMS_PER_LANE == 4u) {
-        Lsi4I64 ta = a0; a0 = a1; a1 = a2; a2 = a3; a3 = ta;
+        BitLockI64 ta = a0; a0 = a1; a1 = a2; a2 = a3; a3 = ta;
         int tm = m0; m0 = m1; m1 = m2; m2 = m3; m3 = tm;
         uint tf = f0; f0 = f1; f1 = f2; f2 = f3; f3 = tf;
     } else if (ELEMS_PER_LANE == 2u) {
-        Lsi4I64 ta = a0; a0 = a1; a1 = ta;
+        BitLockI64 ta = a0; a0 = a1; a1 = ta;
         int tm = m0; m0 = m1; m1 = tm;
         uint tf = f0; f0 = f1; f1 = tf;
     }
 }
 
 void bf16_two_plane_rot_am(
-    inout Lsi4I64 a0, inout Lsi4I64 a1, inout Lsi4I64 a2, inout Lsi4I64 a3,
-    inout Lsi4I64 a4, inout Lsi4I64 a5, inout Lsi4I64 a6, inout Lsi4I64 a7,
+    inout BitLockI64 a0, inout BitLockI64 a1, inout BitLockI64 a2, inout BitLockI64 a3,
+    inout BitLockI64 a4, inout BitLockI64 a5, inout BitLockI64 a6, inout BitLockI64 a7,
     inout int m0, inout int m1, inout int m2, inout int m3,
     inout int m4, inout int m5, inout int m6, inout int m7
 ) {
     if (ELEMS_PER_LANE == 8u) {
-        Lsi4I64 ta = a0; a0 = a1; a1 = a2; a2 = a3; a3 = a4; a4 = a5; a5 = a6; a6 = a7; a7 = ta;
+        BitLockI64 ta = a0; a0 = a1; a1 = a2; a2 = a3; a3 = a4; a4 = a5; a5 = a6; a6 = a7; a7 = ta;
         int tm = m0; m0 = m1; m1 = m2; m2 = m3; m3 = m4; m4 = m5; m5 = m6; m6 = m7; m7 = tm;
     } else if (ELEMS_PER_LANE == 4u) {
-        Lsi4I64 ta = a0; a0 = a1; a1 = a2; a2 = a3; a3 = ta;
+        BitLockI64 ta = a0; a0 = a1; a1 = a2; a2 = a3; a3 = ta;
         int tm = m0; m0 = m1; m1 = m2; m2 = m3; m3 = tm;
     } else if (ELEMS_PER_LANE == 2u) {
-        Lsi4I64 ta = a0; a0 = a1; a1 = ta;
+        BitLockI64 ta = a0; a0 = a1; a1 = ta;
         int tm = m0; m0 = m1; m1 = tm;
     }
 }
@@ -314,8 +314,8 @@ void main() {
 
     [[dont_unroll]]
     for (uint row_base = gl_WorkGroupID.x * WG_MROWS; row_base < push_consts.M; row_base += gl_NumWorkGroups.x * WG_MROWS) {
-        Lsi4I64 acc0 = lsi4_i64_zero(), acc1 = lsi4_i64_zero(), acc2 = lsi4_i64_zero(), acc3 = lsi4_i64_zero();
-        Lsi4I64 acc4 = lsi4_i64_zero(), acc5 = lsi4_i64_zero(), acc6 = lsi4_i64_zero(), acc7 = lsi4_i64_zero();
+        BitLockI64 acc0 = bitlock_i64_zero(), acc1 = bitlock_i64_zero(), acc2 = bitlock_i64_zero(), acc3 = bitlock_i64_zero();
+        BitLockI64 acc4 = bitlock_i64_zero(), acc5 = bitlock_i64_zero(), acc6 = bitlock_i64_zero(), acc7 = bitlock_i64_zero();
         int mt0 = 0, mt1 = 0, mt2 = 0, mt3 = 0;
         int mt4 = 0, mt5 = 0, mt6 = 0, mt7 = 0;
         uint fl0 = 0x80000000u, fl1 = 0x80000000u, fl2 = 0x80000000u, fl3 = 0x80000000u;
@@ -330,7 +330,7 @@ void main() {
         for (uint blk64 = 0u; blk64 < num_blk64; ++blk64) {
             // Phase A: Weight unpack
             [[dont_unroll]]
-            for (uint idx = lid; idx < WG_MROWS * 8u; idx += LSI4_VK_SPEC_LOCAL_SIZE_X) {
+            for (uint idx = lid; idx < WG_MROWS * 8u; idx += BITLOCK_VK_SPEC_LOCAL_SIZE_X) {
                 uint r_wg = idx >> 3u;
                 uint cw2 = idx & 7u;
                 uint row = row_base + r_wg;
@@ -388,7 +388,7 @@ void main() {
 
             // Phase B: Stage B0 (aHi + aLoS) + B0/B1 metadata + packed rem0 from pre-sliced x_slice_buf!
             [[dont_unroll]]
-            for (uint idx = lid; idx < WG_NCOLS * 8u; idx += LSI4_VK_SPEC_LOCAL_SIZE_X) {
+            for (uint idx = lid; idx < WG_NCOLS * 8u; idx += BITLOCK_VK_SPEC_LOCAL_SIZE_X) {
                 uint t_wg = idx >> 3u;
                 uint cw8 = idx & 7u;
                 bool valid_tok = (t_wg < route_count);
@@ -463,7 +463,7 @@ void main() {
             bool has_b1 = (s_lds[f_any_b1] != 0u);
             if (has_b1) {
                 [[dont_unroll]]
-                for (uint idx = lid; idx < WG_NCOLS * 8u; idx += LSI4_VK_SPEC_LOCAL_SIZE_X) {
+                for (uint idx = lid; idx < WG_NCOLS * 8u; idx += BITLOCK_VK_SPEC_LOCAL_SIZE_X) {
                     uint t_wg = idx >> 3u;
                     uint cw8 = idx & 7u;
                     bool valid_tok = (t_wg < route_count);
@@ -516,14 +516,14 @@ void main() {
             }
             subgroupMemoryBarrierShared();
             subgroupBarrier();
-            int top0 = (active_sg && 0u < ELEMS_PER_LANE) ? int(s_lds[c_sg_base + 0u * LSI4_VK_SPEC_SUBGROUP_SIZE + sg_inv]) : 0;
-            int top1 = (active_sg && 1u < ELEMS_PER_LANE) ? int(s_lds[c_sg_base + 1u * LSI4_VK_SPEC_SUBGROUP_SIZE + sg_inv]) : 0;
-            int top2 = (active_sg && 2u < ELEMS_PER_LANE) ? int(s_lds[c_sg_base + 2u * LSI4_VK_SPEC_SUBGROUP_SIZE + sg_inv]) : 0;
-            int top3 = (active_sg && 3u < ELEMS_PER_LANE) ? int(s_lds[c_sg_base + 3u * LSI4_VK_SPEC_SUBGROUP_SIZE + sg_inv]) : 0;
-            int top4 = (active_sg && 4u < ELEMS_PER_LANE) ? int(s_lds[c_sg_base + 4u * LSI4_VK_SPEC_SUBGROUP_SIZE + sg_inv]) : 0;
-            int top5 = (active_sg && 5u < ELEMS_PER_LANE) ? int(s_lds[c_sg_base + 5u * LSI4_VK_SPEC_SUBGROUP_SIZE + sg_inv]) : 0;
-            int top6 = (active_sg && 6u < ELEMS_PER_LANE) ? int(s_lds[c_sg_base + 6u * LSI4_VK_SPEC_SUBGROUP_SIZE + sg_inv]) : 0;
-            int top7 = (active_sg && 7u < ELEMS_PER_LANE) ? int(s_lds[c_sg_base + 7u * LSI4_VK_SPEC_SUBGROUP_SIZE + sg_inv]) : 0;
+            int top0 = (active_sg && 0u < ELEMS_PER_LANE) ? int(s_lds[c_sg_base + 0u * BITLOCK_VK_SPEC_SUBGROUP_SIZE + sg_inv]) : 0;
+            int top1 = (active_sg && 1u < ELEMS_PER_LANE) ? int(s_lds[c_sg_base + 1u * BITLOCK_VK_SPEC_SUBGROUP_SIZE + sg_inv]) : 0;
+            int top2 = (active_sg && 2u < ELEMS_PER_LANE) ? int(s_lds[c_sg_base + 2u * BITLOCK_VK_SPEC_SUBGROUP_SIZE + sg_inv]) : 0;
+            int top3 = (active_sg && 3u < ELEMS_PER_LANE) ? int(s_lds[c_sg_base + 3u * BITLOCK_VK_SPEC_SUBGROUP_SIZE + sg_inv]) : 0;
+            int top4 = (active_sg && 4u < ELEMS_PER_LANE) ? int(s_lds[c_sg_base + 4u * BITLOCK_VK_SPEC_SUBGROUP_SIZE + sg_inv]) : 0;
+            int top5 = (active_sg && 5u < ELEMS_PER_LANE) ? int(s_lds[c_sg_base + 5u * BITLOCK_VK_SPEC_SUBGROUP_SIZE + sg_inv]) : 0;
+            int top6 = (active_sg && 6u < ELEMS_PER_LANE) ? int(s_lds[c_sg_base + 6u * BITLOCK_VK_SPEC_SUBGROUP_SIZE + sg_inv]) : 0;
+            int top7 = (active_sg && 7u < ELEMS_PER_LANE) ? int(s_lds[c_sg_base + 7u * BITLOCK_VK_SPEC_SUBGROUP_SIZE + sg_inv]) : 0;
 
             if (active_sg) {
                 coopMatStore(mC_ll, s_lds, c_sg_base, SPEC_CM_N, gl_CooperativeMatrixLayoutRowMajor);
@@ -572,7 +572,7 @@ void main() {
             uint slow_mask = (valid_tok_lane && has_slow_rem) ? ((1u << ELEMS_PER_LANE) - 1u) : 0u;
 
             if (valid_tok_lane && !has_slow_rem) {
-                uint r_wg_step = LSI4_VK_SPEC_SUBGROUP_SIZE >> CM_N_SHIFT;
+                uint r_wg_step = BITLOCK_VK_SPEC_SUBGROUP_SIZE >> CM_N_SHIFT;
                 uint w_ro = (m0 + (sg_inv >> CM_N_SHIFT)) * SHM_ROW_U32;
                 uint w_ro_step = r_wg_step * SHM_ROW_U32;
                 uint c_ptr = c_sg_base + sg_inv;
@@ -612,7 +612,7 @@ void main() {
                         slow_mask |= f_ok ? 0u : (1u << e);
                     }
                     w_ro += w_ro_step;
-                    c_ptr += LSI4_VK_SPEC_SUBGROUP_SIZE;
+                    c_ptr += BITLOCK_VK_SPEC_SUBGROUP_SIZE;
                     bf16_two_plane_rot_am(acc0, acc1, acc2, acc3, acc4, acc5, acc6, acc7, mt0, mt1, mt2, mt3, mt4, mt5, mt6, mt7);
                     bf16_two_plane_rot_tops(top0, top1, top2, top3, top4, top5, top6, top7);
                 }
@@ -628,7 +628,7 @@ void main() {
                 [[dont_unroll]]
                 for (uint e = 0u; e < ELEMS_PER_LANE; ++e) {
                     if (((slow_mask >> e) & 1u) != 0u) {
-                        uint cell_e = e * LSI4_VK_SPEC_SUBGROUP_SIZE + sg_inv;
+                        uint cell_e = e * BITLOCK_VK_SPEC_SUBGROUP_SIZE + sg_inv;
                         uint r_wg_e = m0 + (cell_e >> CM_N_SHIFT);
                         uint w_ro = r_wg_e * SHM_ROW_U32;
                         uint w_m0 = s_lds[w_ro + 16u];
@@ -704,7 +704,7 @@ void main() {
                             Bf16TwoPlaneDirtyRecord row_rec = bf16_two_plane_from_unpacked(acc0, mt0, fl0);
                             [[dont_unroll]]
                             while (pend_iv || pend_dw || ((deep_mask.x | deep_mask.y) != 0u)) {
-                                Lsi4I64 mv;
+                                BitLockI64 mv;
                                 int me;
                                 if (pend_iv) {
                                     mv = iv;
@@ -720,7 +720,7 @@ void main() {
                                     uint xpk = x_slice_buf.data[x_t_slow + (g_col << 4u)];
                                     int wh = bitfieldExtract(int(s_lds[w_ro + (col_l >> 2u)]), int((col_l & 3u) << 3u), 8);
                                     int wl = bitfieldExtract(int(s_lds[LDS_WHI_U32 + w_ro + (col_l >> 2u)]), int((col_l & 3u) << 3u), 8);
-                                    mv = lsi4_i64_from_i32(((wh << 8) + wl + 128) * (int(xpk) >> 16));
+                                    mv = bitlock_i64_from_i32(((wh << 8) + wl + 128) * (int(xpk) >> 16));
                                     me = int(e_top) - 397 + int(xpk & 0xFFFFu); // (e_top - 141) + (x_eb - 256)
                                 }
                                 row_rec = bf16_two_plane_fast_merge_raw(row_rec, mv, me, 0u);
@@ -743,7 +743,7 @@ void main() {
         uint x_tok_base = (push_consts.tok_offset + x_row_lane) * push_consts.K;
 
         if (push_consts.K > 0u) {
-            uint n_row_waves = max(LSI4_VK_SPEC_LOCAL_SIZE_X >> 5u, 1u);
+            uint n_row_waves = max(BITLOCK_VK_SPEC_LOCAL_SIZE_X >> 5u, 1u);
             uint r_w0 = lid >> 5u;
             uint l32 = lid & 31u;
             [[dont_unroll]]
@@ -814,7 +814,7 @@ void main() {
                     [[dont_unroll]]
                     for (uint e = 0u; e < ELEMS_PER_LANE; ++e) {
                         if (valid_tok_lane && !tok_nonfin) {
-                            uint cell = e * LSI4_VK_SPEC_SUBGROUP_SIZE + sg_inv;
+                            uint cell = e * BITLOCK_VK_SPEC_SUBGROUP_SIZE + sg_inv;
                             uint r_wg = m0 + (cell >> CM_N_SHIFT);
                             uint cb = s_lds[r_wg];
                             uint ce = s_lds[WG_MROWS + r_wg];
@@ -822,14 +822,14 @@ void main() {
                             if (rem_len > 0u) {
                                 uint nf_csr = (fl0 >> 1u) & 3u;
                                 bool win_pend = false;
-                                Lsi4I64 csr_win = lsi4_i64_zero();
+                                BitLockI64 csr_win = bitlock_i64_zero();
                                 int csr_base = 0;
                                 uvec2 csr_ovf = uvec2(0u);
                                 uint row_lds = CSR_DATA_BASE + r_wg * (2u * CSR_CHUNK);
                                 uint cold_p = 0u;
                                 uint cold_end = chunk_nf ? rem_len : 0u;
                                 if (!chunk_nf && nf_csr == 0u) {
-                                    csr_base = (!lsi4_i64_is_zero(acc0)) ? (mt0 - 4) : -32;
+                                    csr_base = (!bitlock_i64_is_zero(acc0)) ? (mt0 - 4) : -32;
                                     int csr_bias = 512 + csr_base;
                                     uint rem_pad4 = (rem_len + 3u) & ~3u;
                                     [[dont_unroll]]
@@ -867,7 +867,7 @@ void main() {
                                         uint ob = (ok0 ? 0u : 1u) | (ok1 ? 0u : 2u) | (ok2 ? 0u : 4u) | (ok3 ? 0u : 8u);
                                         if (p < 32u) { csr_ovf.x |= (ob << p); } else { csr_ovf.y |= (ob << (p - 32u)); }
                                     }
-                                    win_pend = !lsi4_i64_is_zero(csr_win);
+                                    win_pend = !bitlock_i64_is_zero(csr_win);
                                     if (win_pend && bf16_two_plane_try_fast_add_unpacked(acc0, mt0, csr_win, csr_base)) {
                                         win_pend = false;
                                     }
@@ -876,7 +876,7 @@ void main() {
                                     Bf16TwoPlaneDirtyRecord rec = bf16_two_plane_from_unpacked(acc0, mt0, fl0);
                                     [[dont_unroll]]
                                     while (win_pend || ((csr_ovf.x | csr_ovf.y) != 0u) || (cold_p < cold_end)) {
-                                        Lsi4I64 mv = lsi4_i64_zero();
+                                        BitLockI64 mv = bitlock_i64_zero();
                                         int me = 0;
                                         uint mnf = 0u;
                                         if (win_pend) {
@@ -888,7 +888,7 @@ void main() {
                                             uint cj = s_lds[row_lds + (pj << 1u)];
                                             uint wj = s_lds[row_lds + (pj << 1u) + 1u];
                                             uint xj = x_slice_buf.data[x_t_lane + (cj << 4u)];
-                                            mv = lsi4_i64_from_i32((int(wj) >> 16) * (int(xj) >> 16));
+                                            mv = bitlock_i64_from_i32((int(wj) >> 16) * (int(xj) >> 16));
                                             me = int(wj & 0xFFFFu) + int(xj & 0xFFFFu) - 512;
                                         } else {
                                             uint wraw = slab_u32_buf.data[row_csr_u32_off + cb + tile_off + cold_p];
@@ -906,7 +906,7 @@ void main() {
                                                     int ws, we, xs, xe;
                                                     bf16_two_plane_bf16_to_dyadic_pair(w16, ws, we);
                                                     bf16_two_plane_bf16_to_dyadic_pair(x16, xs, xe);
-                                                    mv = lsi4_i64_from_i32(ws * xs);
+                                                    mv = bitlock_i64_from_i32(ws * xs);
                                                     me = we + xe;
                                                 }
                                             }
@@ -931,7 +931,7 @@ void main() {
         barrier();
         [[dont_unroll]]
         for (uint e = 0u; e < ELEMS_PER_LANE; ++e) {
-            uint cell = e * LSI4_VK_SPEC_SUBGROUP_SIZE + sg_inv;
+            uint cell = e * BITLOCK_VK_SPEC_SUBGROUP_SIZE + sg_inv;
             uint r_wg = m0 + (cell >> CM_N_SHIFT);
             uint row = row_base + r_wg;
             uint out_entry = 0x10000u;
@@ -982,7 +982,7 @@ void main() {
         if (can_pair_base) {
             barrier();
             [[dont_unroll]]
-            for (uint idx = lid; idx < WG_NCOLS * HALF_M_ROWS; idx += LSI4_VK_SPEC_LOCAL_SIZE_X) {
+            for (uint idx = lid; idx < WG_NCOLS * HALF_M_ROWS; idx += BITLOCK_VK_SPEC_LOCAL_SIZE_X) {
                 uint t_wg = idx >> HALF_M_SHIFT;
                 uint r_pair = (idx & (HALF_M_ROWS - 1u)) << 1u;
                 uint row0 = row_base + r_pair;

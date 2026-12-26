@@ -633,6 +633,7 @@ fn apply_fallback_chat_template(messages: &[ChatMessage], opts: &ChatTemplateOpt
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
 
     fn msg(role: &str, content: &str) -> ChatMessage {
         ChatMessage {
@@ -642,20 +643,34 @@ mod tests {
         }
     }
 
+    fn external_model_dir(name: &str) -> Option<PathBuf> {
+        let root = std::env::var_os("BITLOCK_MODELS_DIR")?;
+        let candidate = PathBuf::from(root).join(name);
+        if candidate.is_dir() {
+            Some(candidate)
+        } else {
+            None
+        }
+    }
+
     #[test]
     fn encode_decode_and_chat_templates_on_local_checkpoints() {
-        let cases = [
-            ("../test_models/tinyllama_1_1b_bf16", true),
-            ("../test_models/pythia_410m_fp16", false),
-            ("/mnt/models/Qwen--Qwen3-8B", true),
-            ("/mnt/models/allenai--OLMoE-1B-7B-0924-Instruct", true),
+        let mut cases: Vec<(PathBuf, bool)> = vec![
+            (PathBuf::from("../test_models/tinyllama_1_1b_bf16"), true),
+            (PathBuf::from("../test_models/pythia_410m_fp16"), false),
         ];
-        for (dir, expect_tpl) in cases {
-            let p = Path::new(dir);
+        if let Some(p) = external_model_dir("Qwen--Qwen3-8B") {
+            cases.push((p, true));
+        }
+        if let Some(p) = external_model_dir("allenai--OLMoE-1B-7B-0924-Instruct") {
+            cases.push((p, true));
+        }
+        for (p, expect_tpl) in cases {
             if !p.is_dir() {
                 continue;
             }
-            let tok = ModelTokenizer::load(p, &[]).unwrap_or_else(|e| panic!("load {}: {}", dir, e));
+            let dir = p.display().to_string();
+            let tok = ModelTokenizer::load(&p, &[]).unwrap_or_else(|e| panic!("load {}: {}", dir, e));
             assert_eq!(tok.has_chat_template(), expect_tpl, "template flag for {}", dir);
             let text = "Hello, BitLock! 🌍 1+1=2.";
             let ids = tok.encode(text, false).expect("encode");
@@ -686,11 +701,10 @@ mod tests {
 
     #[test]
     fn qwen3_template_supports_tools_and_enable_thinking_false() {
-        let p = Path::new("/mnt/models/Qwen--Qwen3-8B");
-        if !p.is_dir() {
+        let Some(p) = external_model_dir("Qwen--Qwen3-8B") else {
             return;
-        }
-        let tok = ModelTokenizer::load(p, &[151645, 151643]).expect("load qwen3");
+        };
+        let tok = ModelTokenizer::load(&p, &[151645, 151643]).expect("load qwen3");
         let msgs = vec![msg("user", "Weather in Paris?")];
         let tool = serde_json::json!({
             "type": "function",
@@ -737,25 +751,29 @@ mod tests {
             "Compute 17 + 25 = ",
             "In Python, a function to compute factorial is:\ndef factorial(n):\n",
         ];
-        let cases = [
-            ("../test_models/tinyllama_1_1b_bf16", "../test_models/hf_reference/tinyllama_1_1b_bf16.json"),
-            ("../test_models/pythia_410m_fp16", "../test_models/hf_reference/pythia_410m_fp16.json"),
-            ("/mnt/models/Qwen--Qwen3-8B", "../test_models/hf_reference/qwen3_8b.json"),
-            ("/mnt/models/allenai--OLMoE-1B-7B-0924-Instruct", "../test_models/hf_reference/olmoe_1b_7b_instruct.json"),
+        let mut cases: Vec<(PathBuf, &str)> = vec![
+            (PathBuf::from("../test_models/tinyllama_1_1b_bf16"), "../test_models/hf_reference/tinyllama_1_1b_bf16.json"),
+            (PathBuf::from("../test_models/pythia_410m_fp16"), "../test_models/hf_reference/pythia_410m_fp16.json"),
         ];
-        for (model_dir, ref_path) in cases {
-            let mp = Path::new(model_dir);
+        if let Some(p) = external_model_dir("Qwen--Qwen3-8B") {
+            cases.push((p, "../test_models/hf_reference/qwen3_8b.json"));
+        }
+        if let Some(p) = external_model_dir("allenai--OLMoE-1B-7B-0924-Instruct") {
+            cases.push((p, "../test_models/hf_reference/olmoe_1b_7b_instruct.json"));
+        }
+        for (mp, ref_path) in cases {
             let rp = Path::new(ref_path);
             if !mp.is_dir() || !rp.is_file() {
                 continue;
             }
+            let model_dir = mp.display().to_string();
             let raw = fs::read_to_string(rp).expect("read hf_reference json");
             let val: Value = serde_json::from_str(&raw).expect("parse hf_reference json");
             let ref_batches = val
                 .get("prompt_ids")
                 .and_then(|v| v.as_array())
                 .expect("prompt_ids array");
-            let tok = ModelTokenizer::load(mp, &[]).unwrap_or_else(|e| panic!("load {}: {}", model_dir, e));
+            let tok = ModelTokenizer::load(&mp, &[]).unwrap_or_else(|e| panic!("load {}: {}", model_dir, e));
             for (idx, prompt) in prompts.iter().enumerate() {
                 let expected: Vec<u32> = ref_batches[idx]
                     .as_array()
@@ -775,11 +793,10 @@ mod tests {
 
     #[test]
     fn qwen3_template_tool_roundtrip_and_reasoning() {
-        let p = Path::new("/mnt/models/Qwen--Qwen3-8B");
-        if !p.is_dir() {
+        let Some(p) = external_model_dir("Qwen--Qwen3-8B") else {
             return;
-        }
-        let tok = ModelTokenizer::load(p, &[151645, 151643]).expect("load qwen3");
+        };
+        let tok = ModelTokenizer::load(&p, &[151645, 151643]).expect("load qwen3");
         let msgs = vec![
             msg("system", "Use tools when needed."),
             msg("user", "Check 2+2"),
@@ -822,9 +839,8 @@ mod tests {
                 .expect("tinyllama chat");
             assert_eq!(rendered, "<|user|>\nHi</s>\n<|assistant|>\n");
         }
-        let olmoe = Path::new("/mnt/models/allenai--OLMoE-1B-7B-0924-Instruct");
-        if olmoe.is_dir() {
-            let tok = ModelTokenizer::load(olmoe, &[50279]).expect("load olmoe");
+        if let Some(olmoe) = external_model_dir("allenai--OLMoE-1B-7B-0924-Instruct") {
+            let tok = ModelTokenizer::load(&olmoe, &[50279]).expect("load olmoe");
             let msgs = vec![msg("user", "Hi")];
             let rendered = tok
                 .apply_chat_template(&msgs, &ChatTemplateOptions::default())

@@ -3,8 +3,8 @@
 //   (Format 10 SubtractiveSevenOctave, Layout A, 112 B SubtractiveSevenOctavePushConstants, SpecId 0..5)
 //   Used by: engine/src/next_gen_runtime/subtractive_seven_octave/mod.rs (Verify N >= 1)
 //   Calls:   subtractive_seven_octave_abi.glsl, subtractive_radix128_common.glsl
-//   Proofs:  proofs/LosslessSparseInt4/NextGenSubtractiveRadix128.lean,
-//            proofs/LosslessSparseInt4/NextGenSubtractiveSevenOctaveSpec.lean
+//   Proofs:  proofs/BitLock/NextGenSubtractiveRadix128.lean,
+//            proofs/BitLock/NextGenSubtractiveSevenOctaveSpec.lean
 //   Architecture (Core Rules 1, 2, 4, 14, 16):
 //     - 100% Pure Integer Core Vulkan 1.3 (0 OpTypeFloat, 0 OpUDiv/OpUMod, 0 Int64, 0 LUTs, 0 out_norms writes).
 //     - Subgroup-agnostic across S in {8, 16, 32, 64} and local_x in {64, 128, 256} via parallel 64-lane
@@ -549,10 +549,243 @@ void main() {
 
     // -------------------------------------------------------------------------
     // Fast Path (`blk_count <= 2u`, covers 100% of 2D Format-10 G=1 and G=2 layers):
-    //   Single `in_act` + `col_shift_buf` load per (tok, blk), fused blk0/blk1
-    //   reductions, and 2 barriers per parallel token pass (`9` total barriers @ N=16, lx=256).
+    //   - On `SPEC_SG_SIZE == 32u`: 1 subgroup (32 lanes) owns 1 full token (2 cols/lane per blk64)
+    //     -> 0 barriers inside the token loop (`9 -> 1` total barriers @ N=16, `5 -> 1` @ N=8)
+    //     and 2x parallel tokens per pass (`8` tokens/pass @ lx=256: 1 pass @ N=8, 2 passes @ N=16).
+    //   - On `SPEC_SG_SIZE != 32u` (`SG in {8, 16, 64}`): parallel 64-lane token workers
+    //     (`SG == 64u` already compiles with 0 inner barriers; `SG in {8, 16}` stays 100% portable).
     // -------------------------------------------------------------------------
-    if (blk_count <= 2u) {
+    if (blk_count <= 2u && SPEC_SG_SIZE == 32u) {
+        uint lane = gl_SubgroupInvocationID;
+        int shift_b0_lo = 0, shift_b0_hi = 0;
+        int shift_b1_lo = 0, shift_b1_hi = 0;
+        if (has_col_shift) {
+            uint col0_lo = (group_blk_start << 6u) + lane;
+            uint col0_hi = col0_lo + 32u;
+            if (col0_lo < pc.K) shift_b0_lo = unpack_i8_from_u32(col_shift_buf.data[col0_lo >> 2u], col0_lo & 3u);
+            if (col0_hi < pc.K) shift_b0_hi = unpack_i8_from_u32(col_shift_buf.data[col0_hi >> 2u], col0_hi & 3u);
+            if (blk_count == 2u) {
+                uint col1_lo = ((group_blk_start + 1u) << 6u) + lane;
+                uint col1_hi = col1_lo + 32u;
+                if (col1_lo < pc.K) shift_b1_lo = unpack_i8_from_u32(col_shift_buf.data[col1_lo >> 2u], col1_lo & 3u);
+                if (col1_hi < pc.K) shift_b1_hi = unpack_i8_from_u32(col_shift_buf.data[col1_hi >> 2u], col1_hi & 3u);
+            }
+        }
+
+        uint sg_b0_deep_mask   = 0u;
+        uint sg_b0_pair0_flags = 0u;
+        uint sg_b1_deep_mask   = 0u;
+        uint sg_b1_pair0_flags = 0u;
+        uint lane_kh0_a0_mask  = 0u;
+        uint lane_kh0_a1_mask  = 0u;
+        uint lane_kh1_a0_mask  = 0u;
+        uint lane_kh1_a1_mask  = 0u;
+        uint lane_kh2_a0_mask  = 0u;
+        uint lane_kh2_a1_mask  = 0u;
+        uint lane_kh3_a0_mask  = 0u;
+        uint lane_kh3_a1_mask  = 0u;
+        uint lane_kh01_tok16   = 0u;
+        uint lane_kh23_tok16   = 0u;
+
+        [[dont_unroll]] for (uint tok_pass = 0u; tok_pass < tile_valid_toks; tok_pass += num_sg) {
+            uint tok_in_tile = tok_pass + sg_id;
+            if (tok_in_tile >= tile_valid_toks) continue;
+
+            uint in_tok_base = (pc.token_offset + tok_base + tok_in_tile) * pc.out_row_stride_u32;
+            int  exp_b0_lo, exp_b0_hi;
+            uint pk_b0_lo,  pk_b0_hi;
+            load_and_normalize_column_bf16_with_shift(group_blk_start, lane,       in_tok_base, shift_b0_lo, exp_b0_lo, pk_b0_lo);
+            load_and_normalize_column_bf16_with_shift(group_blk_start, lane + 32u, in_tok_base, shift_b0_hi, exp_b0_hi, pk_b0_hi);
+
+            int local_max_exp = NEG_INF_EXP;
+            if ((pk_b0_lo & (1u << 10u)) != 0u) local_max_exp = max(local_max_exp, exp_b0_lo);
+            if ((pk_b0_hi & (1u << 10u)) != 0u) local_max_exp = max(local_max_exp, exp_b0_hi);
+
+            int  exp_b1_lo = NEG_INF_EXP, exp_b1_hi = NEG_INF_EXP;
+            uint pk_b1_lo  = 0u,          pk_b1_hi  = 0u;
+            if (blk_count == 2u) {
+                load_and_normalize_column_bf16_with_shift(group_blk_start + 1u, lane,       in_tok_base, shift_b1_lo, exp_b1_lo, pk_b1_lo);
+                load_and_normalize_column_bf16_with_shift(group_blk_start + 1u, lane + 32u, in_tok_base, shift_b1_hi, exp_b1_hi, pk_b1_hi);
+                if ((pk_b1_lo & (1u << 10u)) != 0u) local_max_exp = max(local_max_exp, exp_b1_lo);
+                if ((pk_b1_hi & (1u << 10u)) != 0u) local_max_exp = max(local_max_exp, exp_b1_hi);
+            }
+
+            // 0-barrier exact subgroup max across all 64/128 columns of tok_in_tile!
+            int tok_max_exp = subgroupMax(local_max_exp);
+            bool is_all_zero_norm = (tok_max_exp == NEG_INF_EXP);
+            if (is_all_zero_norm) tok_max_exp = 0;
+            if (lane == 0u) {
+                smem_tok_exp[tok_in_tile] = tok_max_exp;
+            }
+
+            [[dont_unroll]] for (uint blk_local = 0u; blk_local < blk_count; ++blk_local) {
+                int  exp_lo = (blk_local == 0u) ? exp_b0_lo : exp_b1_lo;
+                uint pk_lo  = (blk_local == 0u) ? pk_b0_lo  : pk_b1_lo;
+                int  exp_hi = (blk_local == 0u) ? exp_b0_hi : exp_b1_hi;
+                uint pk_hi  = (blk_local == 0u) ? pk_b0_hi  : pk_b1_hi;
+
+                uint wf_lo, cl_lo, ch_lo, d_a0_lo, d_a1_lo;
+                uint wf_hi, cl_hi, ch_hi, d_a0_hi, d_a1_hi;
+                compute_lane_block_flags(true, lane,       tok_max_exp, exp_lo, pk_lo, wf_lo, cl_lo, ch_lo, d_a0_lo, d_a1_lo);
+                compute_lane_block_flags(true, lane + 32u, tok_max_exp, exp_hi, pk_hi, wf_hi, cl_hi, ch_hi, d_a0_hi, d_a1_hi);
+
+                uint deep_bit_lo = d_a0_lo | d_a1_lo;
+                uint deep_bit_hi = d_a0_hi | d_a1_hi;
+                if (blk_local == 0u) {
+                    lane_kh0_a0_mask |= d_a0_lo;
+                    lane_kh0_a1_mask |= d_a1_lo;
+                    lane_kh1_a0_mask |= d_a0_hi;
+                    lane_kh1_a1_mask |= d_a1_hi;
+                    if (deep_bit_lo != 0u) lane_kh01_tok16 |= (1u << tok_in_tile);
+                    if (deep_bit_hi != 0u) lane_kh01_tok16 |= (1u << (tok_in_tile + 16u));
+                } else {
+                    lane_kh2_a0_mask |= d_a0_lo;
+                    lane_kh2_a1_mask |= d_a1_lo;
+                    lane_kh3_a0_mask |= d_a0_hi;
+                    lane_kh3_a1_mask |= d_a1_hi;
+                    if (deep_bit_lo != 0u) lane_kh23_tok16 |= (1u << tok_in_tile);
+                    if (deep_bit_hi != 0u) lane_kh23_tok16 |= (1u << (tok_in_tile + 16u));
+                }
+
+                uint block_win_flags      = subgroupOr(wf_lo | wf_hi);
+                uint total_cold_lo        = subgroupOr(cl_lo);
+                uint total_cold_hi        = subgroupOr(ch_hi);
+                uint block_deep_pair_mask = subgroupOr(deep_bit_lo | deep_bit_hi);
+
+                uint p0_bits = (((block_win_flags & ACT_FLAG_HAS_A1) != 0u) ? 1u : 0u)
+                             | (((block_win_flags & INTERNAL_FLAG_PAIR0_NONZERO) != 0u) ? 2u : 0u);
+                if (blk_local == 0u) {
+                    sg_b0_deep_mask   |= block_deep_pair_mask;
+                    sg_b0_pair0_flags |= p0_bits;
+                } else {
+                    sg_b1_deep_mask   |= block_deep_pair_mask;
+                    sg_b1_pair0_flags |= p0_bits;
+                }
+
+                uint blk = group_blk_start + blk_local;
+                uint clean_win_flags = block_win_flags & ~INTERNAL_FLAG_PAIR0_NONZERO;
+                if (is_all_zero_norm && (clean_win_flags & ACT_FLAG_HAS_COLD) == 0u) {
+                    clean_win_flags |= ACT_FLAG_IS_ALL_ZERO;
+                }
+                uint tok      = tok_base + tok_in_tile;
+                uint out_base = (tok * pc.num_blk64 + blk) * ACT_BLK_STRIDE_U32;
+                if (lane == 0u) {
+                    smem_tok_deep_mask[blk_local * 16u + tok_in_tile] = block_deep_pair_mask;
+                    out_sliced.data[out_base + ACT_OFF_HDR_U32 + 1u]  = clean_win_flags;
+                    if ((clean_win_flags & ACT_FLAG_HAS_COLD) != 0u) {
+                        out_sliced.data[out_base + ACT_OFF_HDR_U32 + 2u] = total_cold_lo;
+                        out_sliced.data[out_base + ACT_OFF_HDR_U32 + 3u] = total_cold_hi;
+                        if (!is_moe_3d) {
+                            atomicExchange(nonfinite_indirect_meta.data[0], SUBTRACTIVE_NONFINITE_INDIRECT_WGS);
+                        }
+                    }
+                }
+
+                uint mant_lo = pk_lo & 0xFFu;
+                uint sign_lo = (pk_lo >> 8u) & 1u;
+                bool cold_l  = ((pk_lo >> 9u) & 1u) != 0u;
+                bool norm_l  = ((pk_lo >> 10u) & 1u) != 0u;
+                int  ed_lo   = norm_l ? (tok_max_exp - exp_lo) : 511;
+
+                uint mant_hi = pk_hi & 0xFFu;
+                uint sign_hi = (pk_hi >> 8u) & 1u;
+                bool cold_h  = ((pk_hi >> 9u) & 1u) != 0u;
+                bool norm_h  = ((pk_hi >> 10u) & 1u) != 0u;
+                int  ed_hi   = norm_h ? (tok_max_exp - exp_hi) : 511;
+
+                uint pending_deep = block_deep_pair_mask;
+                uint cur_pair     = 0u;
+                [[dont_unroll]] while (true) {
+                    emit_tok_btile_windows(
+                        cur_pair, blk, token_tile_idx, num_token_tiles, tok_in_tile, is_dual_window, lane,
+                        mant_lo, sign_lo, norm_l, cold_l, ed_lo
+                    );
+                    emit_tok_btile_windows(
+                        cur_pair, blk, token_tile_idx, num_token_tiles, tok_in_tile, is_dual_window, lane + 32u,
+                        mant_hi, sign_hi, norm_h, cold_h, ed_hi
+                    );
+                    if (pending_deep == 0u) break;
+                    cur_pair      = uint(findLSB(pending_deep)) + 1u;
+                    pending_deep &= (pending_deep - 1u);
+                }
+            }
+        }
+
+        // Single workgroup barrier to combine per-subgroup block summaries (`9 -> 1` barriers @ N=16!).
+        // Uses disjoint `smem_sg_or[256..287]` so the deep-pair path below can write `smem_sg_or[0..95]`
+        // immediately with 0 extra WAR barrier.
+        if (lane == 0u) {
+            smem_sg_or[256u + sg_id * 4u + 0u] = sg_b0_deep_mask;
+            smem_sg_or[256u + sg_id * 4u + 1u] = sg_b0_pair0_flags;
+            smem_sg_or[256u + sg_id * 4u + 2u] = sg_b1_deep_mask;
+            smem_sg_or[256u + sg_id * 4u + 3u] = sg_b1_pair0_flags;
+        }
+        barrier();
+
+        uint b0_deep_mask = 0u;
+        uint b0_p0_flags  = 0u;
+        uint b1_deep_mask = 0u;
+        uint b1_p0_flags  = 0u;
+        [[dont_unroll]] for (uint s = 0u; s < num_sg; ++s) {
+            b0_deep_mask |= smem_sg_or[256u + s * 4u + 0u];
+            b0_p0_flags  |= smem_sg_or[256u + s * 4u + 1u];
+            b1_deep_mask |= smem_sg_or[256u + s * 4u + 2u];
+            b1_p0_flags  |= smem_sg_or[256u + s * 4u + 3u];
+        }
+
+        tile_group_deep_pair_mask     = b0_deep_mask | b1_deep_mask;
+        tile_group_deep_blk_mask      = ((b0_deep_mask != 0u) ? 1u : 0u) | ((b1_deep_mask != 0u) ? 2u : 0u);
+        tile_group_pair0_a1_mask      = (b0_p0_flags & 1u) | ((b1_p0_flags & 1u) << 1u);
+        tile_group_pair0_nonzero_mask = ((b0_p0_flags >> 1u) & 1u) | (((b1_p0_flags >> 1u) & 1u) << 1u);
+
+        if (tile_group_deep_pair_mask != 0u) {
+            uint sg_kh0_a0     = subgroupOr(lane_kh0_a0_mask);
+            uint sg_kh0_a1     = subgroupOr(lane_kh0_a1_mask);
+            uint sg_kh1_a0     = subgroupOr(lane_kh1_a0_mask);
+            uint sg_kh1_a1     = subgroupOr(lane_kh1_a1_mask);
+            uint sg_kh2_a0     = subgroupOr(lane_kh2_a0_mask);
+            uint sg_kh2_a1     = subgroupOr(lane_kh2_a1_mask);
+            uint sg_kh3_a0     = subgroupOr(lane_kh3_a0_mask);
+            uint sg_kh3_a1     = subgroupOr(lane_kh3_a1_mask);
+            uint sg_kh01_tok16 = subgroupOr(lane_kh01_tok16);
+            uint sg_kh23_tok16 = subgroupOr(lane_kh23_tok16);
+            uint sg_grp_a0     = sg_kh0_a0 | sg_kh1_a0 | sg_kh2_a0 | sg_kh3_a0;
+            uint sg_grp_a1     = sg_kh0_a1 | sg_kh1_a1 | sg_kh2_a1 | sg_kh3_a1;
+            if (lane == 0u) {
+                uint sg_meta_base             = sg_id * 12u;
+                smem_sg_or[sg_meta_base + 0u] = sg_kh0_a0;
+                smem_sg_or[sg_meta_base + 1u] = sg_kh0_a1;
+                smem_sg_or[sg_meta_base + 2u] = sg_kh1_a0;
+                smem_sg_or[sg_meta_base + 3u] = sg_kh1_a1;
+                smem_sg_or[sg_meta_base + 4u] = sg_kh2_a0;
+                smem_sg_or[sg_meta_base + 5u] = sg_kh2_a1;
+                smem_sg_or[sg_meta_base + 6u] = sg_kh3_a0;
+                smem_sg_or[sg_meta_base + 7u] = sg_kh3_a1;
+                smem_sg_or[sg_meta_base + 8u] = sg_kh01_tok16;
+                smem_sg_or[sg_meta_base + 9u] = sg_kh23_tok16;
+                smem_sg_or[sg_meta_base + 10u] = sg_grp_a0;
+                smem_sg_or[sg_meta_base + 11u] = sg_grp_a1;
+            }
+            barrier();
+            if (tid < 12u) {
+                uint merged_deep_meta = 0u;
+                [[dont_unroll]] for (uint sg_iter = 0u; sg_iter < num_sg; ++sg_iter) {
+                    merged_deep_meta |= smem_sg_or[sg_iter * 12u + tid];
+                }
+                nonfinite_indirect_meta.data[meta_base + SUBTRACTIVE_ACT_META_OFF_KH_DEEP_MASK_BASE_U32 + tid] =
+                    merged_deep_meta;
+            }
+
+            [[dont_unroll]] for (uint blk_local = 0u; blk_local < blk_count; ++blk_local) {
+                uint blk           = group_blk_start + blk_local;
+                uint blk_deep_mask = (blk_local == 0u) ? b0_deep_mask : b1_deep_mask;
+                zero_missing_blk_deep_pairs(
+                    blk, blk_deep_mask, tile_group_deep_pair_mask, blk_local * 16u, tile_valid_toks,
+                    token_tile_idx, num_token_tiles, is_dual_window, num_workers, worker_id, col_lane, worker_active
+                );
+            }
+        }
+    } else if (blk_count <= 2u) {
         int shift_blk0 = 0;
         int shift_blk1 = 0;
         if (has_col_shift) {

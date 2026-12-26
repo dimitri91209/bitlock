@@ -1,0 +1,56 @@
+// SPDX-License-Identifier: Apache-2.0
+// Production-Spec `moe_pack_routes_fp16.comp` (0-Host-Sync 3D MoE Route Packer, Layout B, 112 B PC)
+//   Used by: engine/src/next_gen_runtime/dispatch_matrix.rs (shared by FP16 MoE and GPTQ INT4 OLMoE)
+//   Calls:   common_abi.glsl, sticky_i64_uvec2.glsl
+//   Architecture (Core Rules 2, 4, 14, 16):
+//     - 100% Pure Integer Core Vulkan 1.3 (0 OpTypeFloat, 0 OpUDiv/OpUMod, 0 Int64, 0 B LDS)
+//     - Inputs:
+//         binding 0: topk_ids [assign_count] (u32 expert IDs, offset = pc.aux_word_offset)
+//         binding 1: topk_vals_f32 [assign_count] (u32 IEEE-754 FP32 router weights, offset = pc.bias_word_offset)
+//         pc.N = batch N, pc.K = top_k, assign_count = pc.N * pc.K
+//     - Single packed output in binding 4 (`out_packed`):
+//         [0                .. 2*assign_count)                      : aux_gate_up[assign_idx] = {token_idx, expert_id}
+//         [2*assign_count   .. 4*assign_count)                      : aux_down[assign_idx]    = {act_token = assign_idx, expert_id}
+//         [4*assign_count   .. 4*assign_count + ceil(assign_count/2)): router_weights_fp16 (packed FP16 pairs via exact StickyAccI64 RNE)
+//     - Grid: (ceil(assign_count / local_size_x), 1, 1), local_size_x = SPEC_LOCAL_SIZE_X (64).
+#version 460
+#extension GL_EXT_control_flow_attributes : require
+
+#include "common_abi.glsl"
+#include "sticky_i64_uvec2.glsl"
+
+NEXTGEN_DECLARE_LOCAL_SIZE_1D();
+
+layout(std430, binding = 0) readonly  buffer TopkIdsBuf  { uint data[]; } topk_ids;
+layout(std430, binding = 1) readonly  buffer TopkValsBuf { uint data[]; } topk_vals;
+layout(std430, binding = 2) readonly  buffer UnusedBuf2  { uint data[]; } unused_buf2;
+layout(std430, binding = 3) readonly  buffer UnusedBuf3  { uint data[]; } unused_buf3;
+layout(std430, binding = 4) writeonly buffer OutPacked   { uint data[]; } out_packed;
+layout(std430, binding = 5) readonly  buffer UnusedBuf5  { uint data[]; } unused_buf5;
+
+void main() {
+    uint assign_idx   = gl_WorkGroupID.x * SPEC_LOCAL_SIZE_X + gl_LocalInvocationID.x;
+    uint assign_count = pc.N * pc.K;
+    if (assign_idx >= assign_count || pc.K == 0u) return;
+
+    // O(1) branchless 0-div token_idx = assign_idx / top_k via precomputed umulHi reciprocal.
+    uint token_idx = (pc.K == 1u) ? assign_idx : umul_div(assign_idx, pc.recip_num_blk64_mul, pc.recip_num_blk64_shift);
+
+    uint expert_id = topk_ids.data[pc.aux_word_offset + assign_idx];
+    out_packed.data[(assign_idx << 1u) + 0u]                 = token_idx;
+    out_packed.data[(assign_idx << 1u) + 1u]                 = expert_id;
+    out_packed.data[((assign_count + assign_idx) << 1u) + 0u] = assign_idx;
+    out_packed.data[((assign_count + assign_idx) << 1u) + 1u] = expert_id;
+
+    if ((assign_idx & 1u) == 0u) {
+        uint low_fp16 = sticky_i64_to_fp16_rne(
+            sticky_i64_from_fp32_bits(topk_vals.data[pc.bias_word_offset + assign_idx])
+        );
+        uint high_fp16 = (assign_idx + 1u < assign_count)
+            ? sticky_i64_to_fp16_rne(
+                sticky_i64_from_fp32_bits(topk_vals.data[pc.bias_word_offset + assign_idx + 1u])
+            )
+            : 0u;
+        out_packed.data[(assign_count << 2u) + (assign_idx >> 1u)] = low_fp16 | (high_fp16 << 16u);
+    }
+}

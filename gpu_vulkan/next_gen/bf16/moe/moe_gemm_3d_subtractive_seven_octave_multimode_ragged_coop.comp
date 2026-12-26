@@ -4,8 +4,8 @@
 //   Calls:   subtractive_seven_octave_abi.glsl, sticky_i64_uvec2.glsl,
 //            subtractive_radix128_common.glsl, subtractive_seven_octave_multimode_ragged_decode.glsl
 //   Spec:    subformat-research/strict_3pass_6oct_research/STRICT_3PASS_6OCT_OFFLINE_SPEC.md (§3.1-3.4, §4)
-//   Proofs:  proofs/LosslessSparseInt4/NextGenSubtractiveRadix128.lean,
-//            proofs/LosslessSparseInt4/NextGenSubtractiveSevenOctaveSpec.lean
+//   Proofs:  proofs/BitLock/NextGenSubtractiveRadix128.lean,
+//            proofs/BitLock/NextGenSubtractiveSevenOctaveSpec.lean
 //   Architecture (Core Rules 1, 2, 4, 13, 14, 16):
 //     - Single-purpose multimode (Mode 0..3) and ragged [row_limit x col_limit] Dual-Window 3D MoE Pass 1A shader
 //       (`valid_token_count <= 8` guaranteed by `moe_group_routes_bf16` cap8; 0 Quad-SWAR mixing).

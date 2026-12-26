@@ -1,0 +1,217 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 BitLock Maintainers & Contributors
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#extension GL_EXT_control_flow_attributes : require
+#if BITLOCK_VK_USE_INT64 == 1
+#extension GL_ARB_gpu_shader_int64 : require
+#extension GL_EXT_shader_subgroup_extended_types_int64 : require
+#endif
+
+// gpu_vulkan/backbone/qwen4_ple_gate_conv_add.comp — Qwen4-Exp Layer-1 PLE Gating,
+// Dilated Causal Conv1d (`W=4, dil=3`, 20-row ring buffer), SiLU & Residual Add
+// (`SpecId 0..5`, `Core13` + `Full`, 0-indexed `layer_idx == 1` ONLY!).
+//
+// ALL 3 PLE norms (`norm_key`, `norm_query`, `norm_conv`) use the `(1 + w)` convention!
+// Backed by: L3 `Qwen4PleSpec.lean::ple_conv_add_w4_sticky_i64_and_ring_rollback_exact`.
+// Calls: `qwen4_gdn_common.glsl`.
+
+#include "qwen4_gdn_common.glsl"
+
+BITLOCK_VK_DECLARE_LOCAL_SIZE_1D()
+
+layout(set = 0, binding = 0, std430) buffer HcStateInOutBuf     { uint data[]; } hc_state;
+layout(set = 0, binding = 1, std430) readonly buffer KeyProjBuf { uint data[]; } k_proj;    // [T, 10240] BF16
+layout(set = 0, binding = 2, std430) readonly buffer ValProjBuf { uint data[]; } v_proj;    // [T, 2560] BF16
+layout(set = 0, binding = 3, std430) readonly buffer NormsBuf   { uint data[]; } norms;     // norm_key[10240] | norm_query[10240] | norm_conv[10240] (BF16, 1+w)
+layout(set = 0, binding = 4, std430) readonly buffer ConvWBuf   { uint data[]; } conv_w;    // [10240, 4] BF16
+layout(set = 0, binding = 5, std430) readonly buffer RingBuf    { uint data[]; } ring_buf;  // [20, 10240] BF16
+layout(set = 0, binding = 6, std430) buffer GvnOutBuf          { uint data[]; } gvn_out;   // [T, 10240] BF16 for ring commit
+
+layout(push_constant) uniform Qwen4PlePush {
+    uint num_tokens;
+    uint hidden_dim;     // 2560
+    uint hc_count;       // 4
+    uint ring_rows;      // 20
+    uint ring_head;      // current committed write slot
+    float eps;           // 1e-6
+    float inv_hidden_dim;// 1.0 / 2560.0 (0 OpFDiv)
+    float inv_sqrt_d;    // 1.0 / sqrt(2560.0) (0 OpFDiv)
+} pc;
+
+const uint PLE_DILATION = 3u;
+const uint PLE_CONV_WIDTH = 4u;
+shared uvec4 s_sg_sticky[BITLOCK_VK_SPEC_SG_RED_SLOTS];
+shared float s_sg_f32[BITLOCK_VK_SPEC_SG_RED_SLOTS];
+
+float wg_sum_f32(float val, uint lid) {
+    float s = subgroupAdd(val);
+    if (subgroupElect()) {
+        s_sg_f32[gl_SubgroupID] = s;
+    }
+    barrier();
+    if (lid == 0u) {
+        float acc = 0.0;
+        for (uint i = 0u; i < gl_NumSubgroups; ++i) acc += s_sg_f32[i];
+        s_sg_f32[0] = acc;
+    }
+    barrier();
+    return s_sg_f32[0];
+}
+
+StickyAccI64 wg_sum_sticky(StickyAccI64 acc, uint lid) {
+    uint sg_sz = gl_SubgroupSize;
+    uint sg_cnt = gl_NumSubgroups;
+    uint sg_id = gl_SubgroupID;
+    [[dont_unroll]]
+    for (uint pass = 0u; pass < 2u; ++pass) {
+        uint step_v = (pass == 0u) ? 1u : 0u;
+        uint limit  = (pass == 0u) ? sg_sz : sg_cnt;
+        if (pass == 1u) {
+            if (subgroupElect()) s_sg_sticky[sg_id] = qwen4_pack_sticky_i64(acc);
+            barrier();
+            if (lid == 0u) acc = qwen4_unpack_sticky_i64(s_sg_sticky[0]);
+        }
+        [[dont_unroll]]
+        for (uint idx = 1u; idx < limit; idx = (pass == 0u) ? (idx << 1u) : (idx + 1u)) {
+            uvec4 ov = (pass == 0u)
+                ? subgroupShuffleXor(qwen4_pack_sticky_i64(acc), idx)
+                : s_sg_sticky[idx];
+            if (pass == 0u || lid == 0u) {
+                acc = sticky_acc_i64_merge(acc, qwen4_unpack_sticky_i64(ov));
+            }
+        }
+    }
+    if (lid == 0u) s_sg_sticky[0] = qwen4_pack_sticky_i64(acc);
+    barrier();
+    return qwen4_unpack_sticky_i64(s_sg_sticky[0]);
+}
+
+uint wrap_ring_slot(int raw_slot, uint ring_rows) {
+    int r = int(ring_rows);
+    int s = raw_slot;
+    [[dont_unroll]] while (s < 0) s += r;
+    [[dont_unroll]] while (s >= r) s -= r;
+    return uint(s);
+}
+
+uint load_conv_w(uint ch, uint tap) {
+    uint elem = ch * PLE_CONV_WIDTH + tap;
+    return qwen4_load_bf16_u16(conv_w.data[elem >> 1u], elem & 1u);
+}
+
+void main() {
+    uint stream_idx = gl_WorkGroupID.x;
+    uint lid        = gl_LocalInvocationID.x;
+    if (stream_idx >= pc.hc_count) return;
+
+    uint d_pairs     = (pc.hidden_dim + 1u) >> 1u;
+    uint total_pairs = pc.hc_count * d_pairs;
+    uint norm_k_base = stream_idx * d_pairs;
+    uint norm_q_base = total_pairs + stream_idx * d_pairs;
+    uint norm_c_base = 2u * total_pairs + stream_idx * d_pairs;
+
+    // Causal token loop inside one workgroup per stream (eliminates cross-WG gvn_out race).
+    for (uint tok_idx = 0u; tok_idx < pc.num_tokens; ++tok_idx) {
+    uint tok_hc_base = tok_idx * total_pairs + stream_idx * d_pairs;
+    uint tok_v_base  = tok_idx * d_pairs;
+
+    // Single-call-site helper loop for variance sum (prevents multi-site sticky_acc_i64_merge bloat).
+    float k_inv = 0.0;
+    float q_inv = 0.0;
+    [[dont_unroll]]
+    for (uint pass = 0u; pass < 2u; ++pass) {
+        StickyAccI64 sq = sticky_acc_i64_zero();
+        for (uint p = lid; p < d_pairs; p += BITLOCK_VK_SPEC_LOCAL_SIZE_X) {
+            uint pv = (pass == 0u) ? k_proj.data[tok_hc_base + p] : hc_state.data[tok_hc_base + p];
+            [[dont_unroll]]
+            for (uint par = 0u; par < 2u; ++par) {
+                uint h = (par == 0u) ? (pv & 0xFFFFu) : (pv >> 16u);
+                sq = sticky_acc_i64_merge(sq, qwen4_sticky_bf16_prod(h, h));
+            }
+        }
+        float inv_v = inversesqrt(uintBitsToFloat(qwen4_sticky_to_f32_bits(wg_sum_sticky(sq, lid))) * pc.inv_hidden_dim + pc.eps);
+        if (pass == 0u) k_inv = inv_v; else q_inv = inv_v;
+    }
+
+    // Pass 2: g = dot(kn, qn) / sqrt(2560), signed sqrt, sigmoid(g).
+    float g_dot = 0.0;
+    for (uint p = lid; p < d_pairs; p += BITLOCK_VK_SPEC_LOCAL_SIZE_X) {
+        uint kp = k_proj.data[tok_hc_base + p];
+        uint xp = hc_state.data[tok_hc_base + p];
+        uint nkp = norms.data[norm_k_base + p];
+        uint nqp = norms.data[norm_q_base + p];
+        float kn0 = qwen4_bf16_to_f32_exact(kp & 0xFFFFu) * k_inv * (1.0 + qwen4_bf16_to_f32_exact(nkp & 0xFFFFu));
+        float kn1 = qwen4_bf16_to_f32_exact(kp >> 16u)    * k_inv * (1.0 + qwen4_bf16_to_f32_exact(nkp >> 16u));
+        float qn0 = qwen4_bf16_to_f32_exact(xp & 0xFFFFu) * q_inv * (1.0 + qwen4_bf16_to_f32_exact(nqp & 0xFFFFu));
+        float qn1 = qwen4_bf16_to_f32_exact(xp >> 16u)    * q_inv * (1.0 + qwen4_bf16_to_f32_exact(nqp >> 16u));
+        g_dot += kn0 * qn0 + kn1 * qn1;
+    }
+    float g_raw = wg_sum_f32(g_dot, lid) * pc.inv_sqrt_d;
+    float g_bf16 = qwen4_bf16_to_f32_exact(f32_bits_to_bf16_rne_int(floatBitsToUint(g_raw)) & 0xFFFFu);
+    float g_sqrt = ((g_bf16 < 0.0) ? -1.0 : 1.0) * sqrt(max(abs(g_bf16), pc.eps));
+    float gate_s = qwen4_sigmoid_f32(g_sqrt);
+
+    // Pass 3: gv = BF16(gate_s) * v, norm_conv(gv) variance sum (1+w convention).
+    float gate_q = qwen4_bf16_to_f32_exact(f32_bits_to_bf16_rne_int(floatBitsToUint(gate_s)) & 0xFFFFu);
+    StickyAccI64 gv_sq = sticky_acc_i64_zero();
+    for (uint p = lid; p < d_pairs; p += BITLOCK_VK_SPEC_LOCAL_SIZE_X) {
+        uint vp = v_proj.data[tok_v_base + p];
+        [[dont_unroll]]
+        for (uint par = 0u; par < 2u; ++par) {
+            uint vb = (par == 0u) ? (vp & 0xFFFFu) : (vp >> 16u);
+            uint gv = f32_bits_to_bf16_rne_int(floatBitsToUint(gate_q * qwen4_bf16_to_f32_exact(vb))) & 0xFFFFu;
+            gv_sq = sticky_acc_i64_merge(gv_sq, qwen4_sticky_bf16_prod(gv, gv));
+        }
+    }
+    float gv_inv = inversesqrt(uintBitsToFloat(qwen4_sticky_to_f32_bits(wg_sum_sticky(gv_sq, lid))) * pc.inv_hidden_dim + pc.eps);
+
+    // Pass 4: Emit gvn, run W=4 dil=3 causal conv1d in exact StickyAccI64, SiLU, add gv + sl to x.
+    for (uint p = lid; p < d_pairs; p += BITLOCK_VK_SPEC_LOCAL_SIZE_X) {
+        uint c0 = stream_idx * pc.hidden_dim + (p << 1u);
+        uint vp = v_proj.data[tok_v_base + p];
+        uint ncp = norms.data[norm_c_base + p];
+        uint xp = hc_state.data[tok_hc_base + p];
+        uint packed_gvn = 0u;
+        uint packed_out = 0u;
+        [[dont_unroll]]
+        for (uint par = 0u; par < 2u; ++par) {
+            uint ch = c0 + par;
+            uint vb = (par == 0u) ? (vp & 0xFFFFu) : (vp >> 16u);
+            uint nb = (par == 0u) ? (ncp & 0xFFFFu) : (ncp >> 16u);
+            uint xb = (par == 0u) ? (xp & 0xFFFFu) : (xp >> 16u);
+            uint gv = f32_bits_to_bf16_rne_int(floatBitsToUint(gate_q * qwen4_bf16_to_f32_exact(vb))) & 0xFFFFu;
+            uint gvn = f32_bits_to_bf16_rne_int(floatBitsToUint(qwen4_bf16_to_f32_exact(gv) * gv_inv * (1.0 + qwen4_bf16_to_f32_exact(nb)))) & 0xFFFFu;
+            packed_gvn |= (gvn << (par << 4u));
+
+            StickyAccI64 cv = qwen4_sticky_bf16_prod(gvn, load_conv_w(ch, 3u));
+            [[dont_unroll]]
+            for (uint tap = 0u; tap < 3u; ++tap) {
+                int back = int((3u - tap) * PLE_DILATION);
+                int rel_t = int(tok_idx) - back;
+                uint hp;
+                if (rel_t < 0) {
+                    uint slot = wrap_ring_slot(int(pc.ring_head) + rel_t, pc.ring_rows);
+                    hp = ring_buf.data[slot * total_pairs + stream_idx * d_pairs + p];
+                } else {
+                    hp = gvn_out.data[uint(rel_t) * total_pairs + stream_idx * d_pairs + p];
+                }
+                uint hb = (par == 0u) ? (hp & 0xFFFFu) : (hp >> 16u);
+                cv = sticky_acc_i64_merge(cv, qwen4_sticky_bf16_prod(hb, load_conv_w(ch, tap)));
+            }
+            uint cq = qwen4_sticky_to_bf16_bits(cv);
+            float sl = qwen4_bf16_to_f32_exact(f32_bits_to_bf16_rne_int(floatBitsToUint(qwen4_silu_f32(qwen4_bf16_to_f32_exact(cq)))) & 0xFFFFu);
+            uint gvs = f32_bits_to_bf16_rne_int(floatBitsToUint(qwen4_bf16_to_f32_exact(gv) + sl)) & 0xFFFFu;
+            uint yb = qwen4_sticky_to_bf16_bits(sticky_acc_i64_merge(qwen4_sticky_from_bf16(xb), qwen4_sticky_from_bf16(gvs)));
+            packed_out |= (yb << (par << 4u));
+        }
+        gvn_out.data[tok_hc_base + p] = packed_gvn;
+        hc_state.data[tok_hc_base + p] = packed_out;
+    }
+    barrier();
+    } // end causal tok_idx loop
+}

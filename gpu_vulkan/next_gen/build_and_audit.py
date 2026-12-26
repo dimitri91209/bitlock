@@ -223,7 +223,7 @@ class VkComputePipelineCreateInfo(ctypes.Structure):
 def scan_banned_preprocessor_branching():
     """Static Core Rule 16 gate: reject #if/#ifdef/#ifndef/#elif branching on SPEC_LOCAL_SIZE_X / SPEC_SG_SIZE."""
     banned_re = re.compile(
-        r"^\s*#\s*(if|ifdef|ifndef|elif)\b.*\b(SPEC_LOCAL_SIZE_X|SPEC_SG_SIZE|LSI4_VK_LOCAL_SIZE_X)\b"
+        r"^\s*#\s*(if|ifdef|ifndef|elif)\b.*\b(SPEC_LOCAL_SIZE_X|SPEC_SG_SIZE|BITLOCK_VK_LOCAL_SIZE_X)\b"
     )
     violations = []
     for dirpath, _, filenames in os.walk(BF16_ROOT):

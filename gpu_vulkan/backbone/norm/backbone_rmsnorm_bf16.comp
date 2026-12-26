@@ -1,0 +1,188 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 BitLock Maintainers & Contributors
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#extension GL_EXT_control_flow_attributes : require
+#if BITLOCK_VK_USE_INT64 == 1
+#extension GL_ARB_gpu_shader_int64 : require
+#extension GL_EXT_shader_subgroup_extended_types_int64 : require
+#endif
+
+// gpu_vulkan/backbone/norm/backbone_rmsnorm_bf16.comp — Single-Purpose BF16 RMSNorm
+// (`cast_mid=true`, `add_one=false`; < 14 KB L0 I-cache, 0 FP32/FP16/add_one/atomic branches,
+// Core Rules 2, 4, 14 & 16).
+//
+// Used by:
+//   - Compiled by gpu_vulkan/build_and_audit.py ->
+//       gpu_vulkan/bin/backbone_rmsnorm_bf16_{full,core13}.spv
+//   - Dispatched by engine/src/next_gen_runtime/backbone_ops/normalization.rs
+//     (identical `BackboneRmsNormPush` 24 B & 3-binding ABI).
+//
+// Calls:
+//   - gpu_vulkan/backbone/norm/norm_common.glsl
+//   - gpu_vulkan/backbone/bf16_rne_common.glsl
+
+#include "norm_common.glsl"
+
+BITLOCK_VK_DECLARE_LOCAL_SIZE_1D()
+
+layout(set = 0, binding = 0, std430) readonly buffer InputBuf { uint data[]; } input_buf;
+layout(set = 0, binding = 1, std430) readonly buffer WeightBuf { uint data[]; } weight_buf;
+layout(set = 0, binding = 2, std430) buffer OutputBuf { uint data[]; } output_buf;
+
+layout(push_constant) uniform BackboneRmsNormPush {
+    uint N;             // number of rows
+    uint D;             // row width (even, <= 4096)
+    uint dtypes_packed; // all BF16
+    uint flags;         // bit0=0 (add_one=false), bit1=1 (cast_mid=true)
+    float eps;
+    uint row_stride;    // 0 -> D (even)
+} push_consts;
+
+void main() {
+    uint row_idx = gl_WorkGroupID.x;
+    if (row_idx >= push_consts.N || push_consts.D == 0u) {
+        return;
+    }
+    uint local_idx = gl_LocalInvocationID.x;
+    uint stride = (push_consts.row_stride != 0u) ? push_consts.row_stride : push_consts.D;
+    uint dim_pairs = push_consts.D >> 1u;
+    uint row_pair_base = (row_idx * stride) >> 1u;
+
+    bool register_cached = (dim_pairs <= (BITLOCK_VK_SPEC_LOCAL_SIZE_X << 2u));
+    uint cached_pair0 = 0u, cached_pair1 = 0u, cached_pair2 = 0u, cached_pair3 = 0u;
+    uint row_max_exp = 0u;
+    uint row_any_nonfin = 0u;
+
+    StickyAccI64 sq_acc = sticky_acc_i64_zero();
+    uint sq_nonfin = 0u;
+    uint sq_zero_neg = 1u;
+    uint pair_iter = 0u;
+
+    [[dont_unroll]]
+    for (uint pair_idx = local_idx; pair_idx < dim_pairs; pair_idx += BITLOCK_VK_SPEC_LOCAL_SIZE_X) {
+        uint input_pair = input_buf.data[row_pair_base + pair_idx];
+        if (register_cached) {
+            if (pair_iter == 0u) cached_pair0 = input_pair;
+            else if (pair_iter == 1u) cached_pair1 = input_pair;
+            else if (pair_iter == 2u) cached_pair2 = input_pair;
+            else cached_pair3 = input_pair;
+        }
+#if BITLOCK_VK_USE_INT64 == 1
+        else if (BITLOCK_VK_NORM_H_PAIRS_LEN > 1u) {
+            s_h_pairs[pair_idx] = input_pair;
+        }
+#endif
+        pair_iter += 1u;
+#if BITLOCK_VK_USE_INT64 == 1
+        uint abs0 = input_pair & 0x7FFFu;
+        if (abs0 != 0u) {
+            uint exp0 = abs0 >> 7u;
+            row_max_exp = max(row_max_exp, max(exp0, 1u));
+            if (exp0 == 0xFFu) row_any_nonfin = 1u;
+        }
+        uint abs1 = (input_pair >> 16u) & 0x7FFFu;
+        if (abs1 != 0u) {
+            uint exp1 = abs1 >> 7u;
+            row_max_exp = max(row_max_exp, max(exp1, 1u));
+            if (exp1 == 0xFFu) row_any_nonfin = 1u;
+        }
+#else
+        backbone_norm_accum_bf16_sq_exact(input_pair & 0xFFFFu, sq_acc, sq_nonfin, sq_zero_neg);
+        backbone_norm_accum_bf16_sq_exact(input_pair >> 16u, sq_acc, sq_nonfin, sq_zero_neg);
+#endif
+    }
+
+#if BITLOCK_VK_USE_INT64 == 1
+    bool fast_sq_ok = backbone_bf16_reduce_sq_fast(
+        dim_pairs, local_idx, row_max_exp, row_any_nonfin,
+        cached_pair0, cached_pair1, cached_pair2, cached_pair3, register_cached, sq_acc
+    );
+    if (fast_sq_ok) {
+        sq_zero_neg = bitlock_i64_is_zero(sq_acc.acc) ? 1u : 0u;
+    } else {
+        barrier();
+        uint fb_iter = 0u;
+        [[dont_unroll]]
+        for (uint pair_idx = local_idx; pair_idx < dim_pairs; pair_idx += BITLOCK_VK_SPEC_LOCAL_SIZE_X) {
+            uint input_pair = (BITLOCK_VK_NORM_H_PAIRS_LEN == 1u || register_cached)
+                ? ((fb_iter == 0u) ? cached_pair0
+                    : ((fb_iter == 1u) ? cached_pair1
+                        : ((fb_iter == 2u) ? cached_pair2 : cached_pair3)))
+                : s_h_pairs[pair_idx];
+            fb_iter += 1u;
+            [[dont_unroll]]
+            for (uint half_idx = 0u; half_idx < 2u; ++half_idx) {
+                backbone_norm_accum_bf16_sq_exact((input_pair >> (half_idx << 4u)) & 0xFFFFu, sq_acc, sq_nonfin, sq_zero_neg);
+            }
+        }
+        backbone_wg_sum_sticky_i64(sq_acc, sq_nonfin, sq_zero_neg, local_idx);
+    }
+#else
+    backbone_wg_sum_sticky_i64(sq_acc, sq_nonfin, sq_zero_neg, local_idx);
+#endif
+
+    uint inv_rms_lane0 = 0u;
+    if (gl_SubgroupInvocationID == 0u) {
+        inv_rms_lane0 = floatBitsToUint(
+            backbone_compute_inv_rms_from_sq(sq_acc, sq_nonfin, sq_zero_neg, push_consts.D, push_consts.eps)
+        );
+    }
+    uint inv_rms_bits = subgroupBroadcastFirst(inv_rms_lane0);
+
+#if BITLOCK_VK_USE_INT64 == 1
+    uint inv_exp_raw = (inv_rms_bits >> 23u) & 0xFFu;
+    bool inv_normal_pos = (inv_exp_raw != 0u && inv_exp_raw != 0xFFu && (inv_rms_bits >> 31u) == 0u);
+    if (inv_normal_pos) {
+        uint inv_mant24 = 0x800000u | (inv_rms_bits & 0x7FFFFFu);
+        int inv_exp2 = int(inv_exp_raw) - 150;
+        uint out_iter = 0u;
+        [[dont_unroll]]
+        for (uint pair_idx = local_idx; pair_idx < dim_pairs; pair_idx += BITLOCK_VK_SPEC_LOCAL_SIZE_X) {
+            uint hidden_pair = (BITLOCK_VK_NORM_H_PAIRS_LEN == 1u || register_cached)
+                ? ((out_iter == 0u) ? cached_pair0
+                    : ((out_iter == 1u) ? cached_pair1
+                        : ((out_iter == 2u) ? cached_pair2 : cached_pair3)))
+                : s_h_pairs[pair_idx];
+            out_iter += 1u;
+            uint weight_pair = weight_buf.data[pair_idx];
+            uint out0_bf16 = backbone_bf16_scale_elem_hoisted(hidden_pair & 0xFFFFu, weight_pair & 0xFFFFu, inv_mant24, inv_exp2);
+            uint out1_bf16 = backbone_bf16_scale_elem_hoisted(hidden_pair >> 16u, weight_pair >> 16u, inv_mant24, inv_exp2);
+            output_buf.data[row_pair_base + pair_idx] = (out0_bf16 & 0xFFFFu) | ((out1_bf16 & 0xFFFFu) << 16u);
+        }
+        return;
+    }
+#endif
+
+    uint out_iter_fb = 0u;
+    [[dont_unroll]]
+    for (uint pair_idx = local_idx; pair_idx < dim_pairs; pair_idx += BITLOCK_VK_SPEC_LOCAL_SIZE_X) {
+        uint hidden_pair = register_cached
+            ? ((out_iter_fb == 0u) ? cached_pair0
+                : ((out_iter_fb == 1u) ? cached_pair1
+                    : ((out_iter_fb == 2u) ? cached_pair2 : cached_pair3)))
+#if BITLOCK_VK_USE_INT64 == 1
+            : s_h_pairs[pair_idx];
+#else
+            : input_buf.data[row_pair_base + pair_idx];
+#endif
+        out_iter_fb += 1u;
+        uint weight_pair = weight_buf.data[pair_idx];
+        uint out_pair = 0u;
+        [[dont_unroll]]
+        for (uint half_idx = 0u; half_idx < 2u; ++half_idx) {
+            uint half_shift = half_idx << 4u;
+            uint encoded_bf16 = backbone_bf16_apply_rmsnorm_elem_exact(
+                (hidden_pair >> half_shift) & 0xFFFFu,
+                (weight_pair >> half_shift) & 0xFFFFu,
+                inv_rms_bits
+            );
+            out_pair |= (encoded_bf16 & 0xFFFFu) << half_shift;
+        }
+        output_buf.data[row_pair_base + pair_idx] = out_pair;
+    }
+}

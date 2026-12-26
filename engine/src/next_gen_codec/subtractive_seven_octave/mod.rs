@@ -26,7 +26,7 @@
 //!   `active_column_bitmap` vs `u8` column list and `is_last_in_column` `u16` entries), and
 //!   trailing `0u`.
 //!
-//! Backed formally by `LosslessSparseInt4.NextGenSubtractiveSevenOctaveSpec` (`Core Rule 13`).
+//! Backed formally by `BitLock.NextGenSubtractiveSevenOctaveSpec` (`Core Rule 13`).
 //!
 //! Used by: `anchor_and_pack.rs`, `quantize_model.rs`, `verify_lossless.rs`, `column_shift.rs`.
 //! Calls: `binary_format.rs`, `column_shift.rs`, `deep_bands.rs`, `encoder.rs`, `decoder.rs`.

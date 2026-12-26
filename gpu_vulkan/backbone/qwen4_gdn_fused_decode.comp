@@ -1,0 +1,251 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 BitLock Maintainers & Contributors
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#extension GL_EXT_control_flow_attributes : require
+#if BITLOCK_VK_USE_INT64 == 1
+#extension GL_ARB_gpu_shader_int64 : require
+#extension GL_EXT_shader_subgroup_extended_types_int64 : require
+#endif
+
+// gpu_vulkan/backbone/qwen4_gdn_fused_decode.comp — Qwen4-Exp GDN Recurrent Decode &
+// Speculative Verify (n_tok = 1..8, strided 16,480 input, tree parent_idx, grid = (Hv*2,1,1),
+// 64 cols/WG -> 32 FP32 state elements/thread at lx = 256, SpecId 0..5, Core13 + Full).
+//
+// Backed by: L1 `Qwen4GdnSpec.lean::qwen4_gdn_state_recurrence_and_chunk_sticky_bounds`.
+// Double-buffered conv_state_in/conv_state_out: caller MUST swap ping-pong strictly when
+// `n_adv > 0` (`r9700:4767` rollback safety). Output norm uses direct `norm.weight` (NOT 1+w)
+// and `output_gate_type = "sigmoid"` (`config.json`).
+// Calls: `qwen4_gdn_common.glsl`, `subgroup_ops.glsl`.
+
+#include "subgroup_ops.glsl"
+#include "qwen4_gdn_common.glsl"
+
+BITLOCK_VK_DECLARE_LOCAL_SIZE_1D()
+
+layout(set = 0, binding = 0, std430) readonly  buffer StridedQkvZABuf { uint data[]; } proj_in;
+layout(set = 0, binding = 1, std430) readonly  buffer ConvWeightBuf   { uint data[]; } conv_w;
+layout(set = 0, binding = 2, std430) readonly  buffer ConvStateInBuf  { uint data[]; } conv_in;
+layout(set = 0, binding = 3, std430) writeonly buffer ConvStateOutBuf { uint data[]; } conv_out;
+layout(set = 0, binding = 4, std430) readonly  buffer DecayParamsBuf  { uint data[]; } decay_params; // A_log[48] | dt_bias[48] | norm_w[128] (BF16)
+layout(set = 0, binding = 5, std430) buffer StateSBuf                { float data[]; } state_s;     // [48, 128, 128] FP32
+layout(set = 0, binding = 6, std430) readonly  buffer ParentIdxBuf    { int data[]; } parent_idx;
+layout(set = 0, binding = 7, std430) writeonly buffer OutBf16Buf      { uint data[]; } out_buf;
+
+layout(push_constant) uniform Qwen4GdnDecodePush {
+    uint num_tokens;      // 1..8
+    uint n_adv;           // committed tokens (0 => do NOT advance conv_out)
+    uint token_offset;    // base token index (uvec2 offset)
+    uint in_base_u32;
+    uint out_base_u32;
+    float rms_eps;        // 1e-6
+    float inv_sqrt_d;     // 1.0 / sqrt(128.0) precomputed on host
+    uint reserved_pad;
+} pc;
+
+// LDS <= 1,664 B (k[128] + q[128] + delta[64] + subgroup reduction scratch).
+shared float s_k[128];
+shared float s_q[128];
+shared float s_v[64];
+shared float s_delta[64];
+shared float s_sg_f32[BITLOCK_VK_SPEC_SG_RED_SLOTS];
+
+float wg_sum_f32(float val, uint lid) {
+    float sg_s = subgroupAdd(val);
+    if (subgroupElect()) {
+        s_sg_f32[gl_SubgroupID] = sg_s;
+    }
+    barrier();
+    if (lid == 0u) {
+        float acc = 0.0;
+        for (uint i = 0u; i < gl_NumSubgroups; ++i) {
+            acc += s_sg_f32[i];
+        }
+        s_sg_f32[0] = acc;
+    }
+    barrier();
+    return s_sg_f32[0];
+}
+
+uint load_bf16_at(uint base_u32, uint elem_idx) {
+    uint w = proj_in.data[base_u32 + (elem_idx >> 1u)];
+    return qwen4_load_bf16_u16(w, elem_idx & 1u);
+}
+
+uint load_conv_w_bf16(uint ch, uint tap) {
+    uint elem = ch * QWEN4_GDN_CONV_WIDTH + tap;
+    return qwen4_load_bf16_u16(conv_w.data[elem >> 1u], elem & 1u);
+}
+
+uint load_conv_in_bf16(uint hist_row, uint ch) {
+    uint elem = hist_row * QWEN4_GDN_QKV_CHANNELS + ch;
+    return qwen4_load_bf16_u16(conv_in.data[elem >> 1u], elem & 1u);
+}
+
+uint load_decay_bf16(uint idx) {
+    return qwen4_load_bf16_u16(decay_params.data[idx >> 1u], idx & 1u);
+}
+
+float eval_conv1d_silu(uint tok_idx, uint ch, uint cur_in_base) {
+    StickyAccI64 sum = sticky_acc_i64_zero();
+    uint cur_raw = load_bf16_at(cur_in_base, ch);
+    for (uint tap = 0u; tap < 3u; ++tap) {
+        uint src_tok = tok_idx;
+        int steps_back = int(3u - tap);
+        bool in_hist = false;
+        while (steps_back > 0) {
+            int par = parent_idx.data[src_tok];
+            if (par < 0) {
+                in_hist = true;
+                break;
+            }
+            src_tok = uint(par);
+            --steps_back;
+        }
+        uint x_b16;
+        if (in_hist) {
+            uint hist_row = uint(max(0, 3 - steps_back));
+            x_b16 = load_conv_in_bf16(hist_row, ch);
+        } else {
+            uvec2 p_off = qwen4_u64_mul_u32(src_tok, QWEN4_GDN_STRIDED_IN >> 1u);
+            x_b16 = load_bf16_at(pc.in_base_u32 + p_off.x, ch);
+        }
+        sum = sticky_acc_i64_merge(sum, qwen4_sticky_bf16_prod(x_b16, load_conv_w_bf16(ch, tap)));
+    }
+    sum = sticky_acc_i64_merge(sum, qwen4_sticky_bf16_prod(cur_raw, load_conv_w_bf16(ch, 3u)));
+    return qwen4_silu_f32(uintBitsToFloat(qwen4_sticky_to_f32_bits(sum)));
+}
+
+void main() {
+    uint wg_id   = gl_WorkGroupID.x;
+    uint lid     = gl_LocalInvocationID.x;
+    if (wg_id >= QWEN4_GDN_VALUE_HEADS * 2u) return;
+
+    uint vh       = wg_id >> 1u;
+    uint col_half = wg_id & 1u;
+    uint col_base = col_half * QWEN4_GDN_COLS_PER_WG;
+    uint kh       = vh / QWEN4_GDN_GQA_RATIO;
+
+    uint s_head_base = vh * (QWEN4_GDN_HEAD_DIM * QWEN4_GDN_HEAD_DIM);
+    uint q_ch_base   = kh * QWEN4_GDN_HEAD_DIM;
+    uint k_ch_base   = QWEN4_GDN_KEY_HEADS * QWEN4_GDN_HEAD_DIM + kh * QWEN4_GDN_HEAD_DIM;
+    uint v_ch_base   = (QWEN4_GDN_KEY_HEADS * 2u) * QWEN4_GDN_HEAD_DIM + vh * QWEN4_GDN_HEAD_DIM + col_base;
+    uint z_ch_base   = QWEN4_GDN_Z_OFFSET + vh * QWEN4_GDN_HEAD_DIM + col_base;
+
+    float a_log   = qwen4_bf16_to_f32_exact(load_decay_bf16(vh));
+    float dt_bias = qwen4_bf16_to_f32_exact(load_decay_bf16(QWEN4_GDN_VALUE_HEADS + vh));
+
+    uint n_tok = pc.num_tokens;
+    for (uint t = 0u; t < n_tok; ++t) {
+        uvec2 tok_in_off = qwen4_u64_mul_u32(t, QWEN4_GDN_STRIDED_IN >> 1u);
+        uint cur_in_base = pc.in_base_u32 + tok_in_off.x;
+
+        // 1. Causal depthwise conv1d + SiLU into LDS q/k/v.
+        if (lid < 128u) {
+            s_q[lid] = eval_conv1d_silu(t, q_ch_base + lid, cur_in_base);
+        } else {
+            s_k[lid - 128u] = eval_conv1d_silu(t, k_ch_base + (lid - 128u), cur_in_base);
+        }
+        if (lid < 64u) {
+            s_v[lid] = eval_conv1d_silu(t, v_ch_base + lid, cur_in_base);
+        }
+        barrier();
+
+        // 2. Exact l2norm on q (with 1/sqrt(128)) and k.
+        float q_sq = (lid < 128u) ? (s_q[lid] * s_q[lid]) : 0.0;
+        float k_sq = (lid >= 128u) ? (s_k[lid - 128u] * s_k[lid - 128u]) : 0.0;
+        float q_inv = inversesqrt(wg_sum_f32(q_sq, lid) + pc.rms_eps) * pc.inv_sqrt_d;
+        float k_inv = inversesqrt(wg_sum_f32(k_sq, lid) + pc.rms_eps);
+        if (lid < 128u) {
+            s_q[lid] *= q_inv;
+        } else {
+            s_k[lid - 128u] *= k_inv;
+        }
+        barrier();
+
+        // 3. Decay gate g and beta (isolated transcendentals).
+        float a_val = qwen4_bf16_to_f32_exact(load_bf16_at(cur_in_base, QWEN4_GDN_A_OFFSET + vh));
+        float b_val = qwen4_bf16_to_f32_exact(load_bf16_at(cur_in_base, QWEN4_GDN_B_OFFSET + vh));
+        float g_dec = exp(-exp(a_log) * qwen4_softplus_f32(a_val + dt_bias));
+        float beta  = qwen4_sigmoid_f32(b_val);
+
+        // 4. Recurrent state update: S = g*S; delta = beta*(v - k^T S); S += k*delta^T; o = q^T S.
+        //    64 cols/WG, 256 threads => 4 threads cooperate per col across 128 rows (32 rows/thread).
+        uint local_col = lid & 63u;
+        uint row_group = lid >> 6u; // 0..3
+        uint col_global = col_base + local_col;
+
+        float k_dot = 0.0;
+        for (uint r = row_group; r < 128u; r += 4u) {
+            uint s_idx = s_head_base + r * 128u + col_global;
+            float s_val = state_s.data[s_idx] * g_dec;
+            state_s.data[s_idx] = s_val;
+            k_dot += s_k[r] * s_val;
+        }
+        // Reduce 4 row_groups via LDS (safe across SG in {8,16,32,64}).
+        if (row_group == 0u) s_delta[local_col] = 0.0;
+        barrier();
+        for (uint grp = 0u; grp < 4u; ++grp) {
+            if (row_group == grp) {
+                s_delta[local_col] += k_dot;
+            }
+            barrier();
+        }
+        if (row_group == 0u) {
+            s_delta[local_col] = beta * (s_v[local_col] - s_delta[local_col]);
+        }
+        barrier();
+
+        float d_val = s_delta[local_col];
+        float o_val = 0.0;
+        for (uint r = row_group; r < 128u; r += 4u) {
+            uint s_idx = s_head_base + r * 128u + col_global;
+            float s_val = state_s.data[s_idx] + s_k[r] * d_val;
+            state_s.data[s_idx] = s_val;
+            o_val += s_q[r] * s_val;
+        }
+        if (row_group == 0u) s_v[local_col] = 0.0;
+        barrier();
+        for (uint grp = 0u; grp < 4u; ++grp) {
+            if (row_group == grp) {
+                s_v[local_col] += o_val;
+            }
+            barrier();
+        }
+
+        // 5. Emit raw FP32 o[t, vh, col_global] for exact full-128-dim RMSNorm+sigmoid(z) in Pass 3
+        //    (avoids inaccurate 64-col partial variance across the 2-WG head split).
+        if (lid < 64u) {
+            uvec2 out_off = qwen4_u64_mul_u32(pc.token_offset + t, QWEN4_GDN_Z_CHANNELS);
+            uint out_elem = vh * QWEN4_GDN_HEAD_DIM + col_global;
+            out_buf.data[pc.out_base_u32 + out_off.x + out_elem] = floatBitsToUint(s_v[lid]);
+        }
+        barrier();
+    }
+
+    // Double-buffered conv_state_out write ONLY when n_adv > 0 (L1 rollback invariant!).
+    if (pc.n_adv > 0u && wg_id == 0u) {
+        uint total_pairs = (QWEN4_GDN_CONV_HISTORY * QWEN4_GDN_QKV_CHANNELS) >> 1u;
+        for (uint p = lid; p < total_pairs; p += BITLOCK_VK_SPEC_LOCAL_SIZE_X) {
+            uint elem0 = p << 1u;
+            uint h_row = elem0 / QWEN4_GDN_QKV_CHANNELS;
+            uint ch0   = elem0 - h_row * QWEN4_GDN_QKV_CHANNELS;
+            int src_pos = int(pc.n_adv) - int(QWEN4_GDN_CONV_HISTORY) + int(h_row);
+            uint b0, b1;
+            if (src_pos < 0) {
+                uint hr = uint(int(QWEN4_GDN_CONV_HISTORY) + src_pos);
+                b0 = load_conv_in_bf16(hr, ch0);
+                b1 = load_conv_in_bf16(hr, ch0 + 1u);
+            } else {
+                uvec2 off = qwen4_u64_mul_u32(uint(src_pos), QWEN4_GDN_STRIDED_IN >> 1u);
+                b0 = load_bf16_at(pc.in_base_u32 + off.x, ch0);
+                b1 = load_bf16_at(pc.in_base_u32 + off.x, ch0 + 1u);
+            }
+            conv_out.data[p] = b0 | (b1 << 16u);
+        }
+    }
+}

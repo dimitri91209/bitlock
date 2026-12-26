@@ -17,18 +17,24 @@
 
 use crate::next_gen_runtime::abi::{
     MatrixPushConstants, NextGenDtype, NextGenLayoutKind, SubtractiveSevenOctavePushConstants,
-    ACT_LAYOUT_MODE_STANDARD_A0_A1, PC_FLAG_ACT_LAYOUT_MODE_SHIFT, PC_FLAG_IS_SPLIT_K_PASS1,
-    PC_FLAG_NONFINITE_RESET_CONSUMERS_MASK, PC_FLAG_NONFINITE_RESET_CONSUMERS_SHIFT,
-    PC_FLAG_RESET_NONFINITE_INDIRECT, PC_FLAG_SUBTRACTIVE_HAS_NON_PRIMARY_MODES,
-    PC_FLAG_SUBTRACTIVE_RAGGED_ZERO_PAD, SUBTRACTIVE_NONFINITE_INDIRECT_WGS,
+    ACT_LAYOUT_MODE_STANDARD_A0_A1, PC_FLAG_ACT_LAYOUT_MODE_SHIFT, PC_FLAG_HAS_BIAS,
+    PC_FLAG_IS_SPLIT_K_PASS1, PC_FLAG_NONFINITE_RESET_CONSUMERS_MASK,
+    PC_FLAG_NONFINITE_RESET_CONSUMERS_SHIFT, PC_FLAG_RESET_NONFINITE_INDIRECT,
+    PC_FLAG_SUBTRACTIVE_HAS_NON_PRIMARY_MODES, PC_FLAG_SUBTRACTIVE_RAGGED_ZERO_PAD,
+    SUBTRACTIVE_NONFINITE_INDIRECT_WGS,
 };
 use crate::next_gen_runtime::buffer_arena::LoadedNextGenWeight;
 use crate::next_gen_runtime::dispatch_matrix::{
-    ctx_has_int_dot, plan_mode_a_swar_coop_split_k, MatrixDispatchScratch, VerifyStageFilter,
+    ctx_has_int_dot, plan_mode_a_swar_coop_split_k, resolve_effective_group_k_blocks,
+    MatrixDispatchScratch, VerifyStageFilter, STAGE_A_BLK_STRIDE_BYTES, STAGE_A_BLK_STRIDE_WORDS,
+    STAGE_A_COLPACK_BTILE_STRIDE_BYTES,
 };
 use crate::next_gen_runtime::splitk_planner::SPLITK_MAX_SLICES;
 use crate::next_gen_runtime::subtractive_seven_octave::{
-    clamp_subtractive_wg_size, select_subtractive_act_layout_mode, subtractive_coop_wg_size,
+    clamp_subtractive_wg_size, is_subtractive_seven_octave_coop_eligible,
+    record_subtractive_seven_octave_stage_a_slice_pass, select_subtractive_act_layout_mode,
+    subtractive_btile_slots_for_mode, subtractive_coop_active_subgroups,
+    subtractive_coop_rows_per_wg, subtractive_coop_wg_size,
 };
 use crate::next_gen_runtime::vulkan_context::{
     BufferBinding, NextGenCommandRecorder, NextGenVulkanContext,
@@ -91,7 +97,7 @@ pub(crate) fn plan_subtractive_seven_octave_split_k(
     let aligned_cap = max_partials_bytes & !255;
     let max_primary_bytes =
         aligned_cap.saturating_sub(min_deep_slices.saturating_mul(one_slice_bytes));
-    let (primary_slices, tiles_per_slice) = if let Some((p_slices, p_tiles, _)) =
+    let (mut primary_slices, mut tiles_per_slice) = if let Some((p_slices, p_tiles, _)) =
         plan_mode_a_swar_coop_split_k(
             original_rows,
             original_cols,
@@ -108,6 +114,20 @@ pub(crate) fn plan_subtractive_seven_octave_split_k(
     } else {
         (1u32, num_groups.saturating_mul(effective_group_k))
     };
+    // Lever 1 (`lx = 256` preserved for full B-tile sharing): for short-K (`num_blk64 == 16`,
+    // `gk == 2`, `num_groups == 8`) low-WG Verify pairs (`concurrent_workgroups_x <= 64`, e.g.
+    // `o_proj`/`qkv`/`up` on `M <= 4096`), allow `primary_slices = 8` (`2` blk64 = `1` superblock
+    // per slice) when it fits in `max_primary_bytes`, doubling active WGs across all 64 CUs.
+    if token_count <= 16
+        && num_blk64 == 16
+        && effective_group_k == 2
+        && concurrent_workgroups_x <= 64
+        && primary_slices < 8
+        && (8usize).saturating_mul(one_slice_bytes) <= max_primary_bytes
+    {
+        primary_slices = 8;
+        tiles_per_slice = 2;
+    }
 
     // Size concurrent-aware power-of-two `deep_slices in {0, 1, 2, 4}` (`target_deep = 8 * CUs`)
     // within remaining `max_partials_bytes`: `Pass 1B` (`1.9%` of weights) executes concurrently
@@ -316,7 +336,15 @@ pub(crate) fn record_subtractive_seven_octave_verify_jobs(
         if !job.use_coop {
             if run_primary {
                 let tier_bc_wg = clamp_subtractive_wg_size(ctx, 256);
-                let tier_bc_shader = if ctx_has_int_dot(ctx) {
+                let is_fp16_sub = job.weight.format_id
+                    == crate::next_gen_runtime::abi::FormatId::Fp16SubtractiveFourOctave;
+                let tier_bc_shader = if is_fp16_sub {
+                    if ctx_has_int_dot(ctx) {
+                        "gemm_fp16_subtractive_four_octave_verify_sdot"
+                    } else {
+                        "gemm_fp16_subtractive_four_octave_verify_swar"
+                    }
+                } else if ctx_has_int_dot(ctx) {
                     "gemm_subtractive_seven_octave_verify_sdot"
                 } else {
                     "gemm_subtractive_seven_octave_verify_swar"
@@ -360,7 +388,7 @@ pub(crate) fn record_subtractive_seven_octave_verify_jobs(
             continue;
         }
 
-        debug_assert_eq!(active_coop_wg, subtractive_coop_wg_size(ctx));
+        debug_assert!(active_coop_wg >= 128 && active_coop_wg <= subtractive_coop_wg_size(ctx));
         let buf1_header = job
             .weight
             .buf1_header
@@ -390,13 +418,21 @@ pub(crate) fn record_subtractive_seven_octave_verify_jobs(
                     != 0
                 || (job.base_push_constants.m % 16 != 0)
                 || (job.base_push_constants.k % 64 != 0);
-            let primary_shader = match (use_multimode_ragged, is_single_window_n16) {
-                (false, false) => "gemm_subtractive_seven_octave_dual_window_verify_coop",
-                (false, true) => "gemm_subtractive_seven_octave_n16_verify_coop",
-                (true, false) => {
-                    "gemm_subtractive_seven_octave_multimode_ragged_dual_window_verify_coop"
+            let primary_shader = if buf1_header.is_fp16_subtractive_four_octave() {
+                if is_single_window_n16 {
+                    "gemm_fp16_subtractive_four_octave_n16_verify_coop"
+                } else {
+                    "gemm_fp16_subtractive_four_octave_dual_window_verify_coop"
                 }
-                (true, true) => "gemm_subtractive_seven_octave_multimode_ragged_n16_verify_coop",
+            } else {
+                match (use_multimode_ragged, is_single_window_n16) {
+                    (false, false) => "gemm_subtractive_seven_octave_dual_window_verify_coop",
+                    (false, true) => "gemm_subtractive_seven_octave_n16_verify_coop",
+                    (true, false) => {
+                        "gemm_subtractive_seven_octave_multimode_ragged_dual_window_verify_coop"
+                    }
+                    (true, true) => "gemm_subtractive_seven_octave_multimode_ragged_n16_verify_coop",
+                }
             };
             let primary_pipe = ctx.load_pipeline(
                 primary_shader,
@@ -426,10 +462,34 @@ pub(crate) fn record_subtractive_seven_octave_verify_jobs(
         }
 
         if run_deep && job.deep_slices > 0 {
+            let is_fp16_sub = buf1_header.is_fp16_subtractive_four_octave();
+            let deep_shader = if is_fp16_sub {
+                "gemm_fp16_subtractive_four_octave_deep_bands_coop"
+            } else {
+                "gemm_subtractive_seven_octave_deep_bands_coop"
+            };
+            // BF16 `deep_bands_coop` V6c uses dynamic `SpecId 3/5` LDS (`6 KB` @ lx=128) and 48 VGPRs
+            // with 0 workgroup barriers: `lx = 128` (`4` waves/WG) hits the RDNA 4 `8` WGs/CU cap at
+            // `32` waves/CU (2x the `16`-wave/CU ceiling of `lx = 64`) while still giving 2x more WGs
+            // than `lx = 256` on small-M layers (`Core Rule 16`).
+            let deep_wg = if is_fp16_sub {
+                active_coop_wg
+            } else {
+                clamp_subtractive_wg_size(ctx, 128).min(active_coop_wg)
+            };
+            let deep_active_sg = subtractive_coop_active_subgroups(ctx, deep_wg);
+            let deep_grid_x = if is_fp16_sub {
+                job.grid_x
+            } else {
+                job.base_push_constants
+                    .num_m_tiles
+                    .div_ceil(deep_active_sg)
+                    .max(1)
+            };
             let deep_pipe = ctx.load_pipeline(
-                "gemm_subtractive_seven_octave_deep_bands_coop",
+                deep_shader,
                 NextGenLayoutKind::LayoutB,
-                Some(active_coop_wg),
+                Some(deep_wg),
             )?;
             let mut deep_pc = job.base_push_constants;
             deep_pc.flags |= (job.act_layout_mode & 0x3) << PC_FLAG_ACT_LAYOUT_MODE_SHIFT;
@@ -444,7 +504,7 @@ pub(crate) fn record_subtractive_seven_octave_verify_jobs(
                 &deep_pipe,
                 &coop_bindings,
                 deep_pc.as_bytes(),
-                job.grid_x,
+                deep_grid_x,
                 job.deep_slices,
                 token_tiles,
             )?;
@@ -453,8 +513,8 @@ pub(crate) fn record_subtractive_seven_octave_verify_jobs(
     Ok(())
 }
 
-/// Dispatch pure `Pass 2` (`epilogue_subtractive_splitk_rne`, `Layout C`, `lx = 128`):
-/// `splitk_reduce + bias + RNE` ONLY (`0` weight, CSR, or cold reads).
+/// Dispatch pure `Pass 2` (`epilogue_fp16_splitk_rne` for `FP16`, `epilogue_subtractive_splitk_rne`
+/// otherwise, `Layout C`, `lx = 128`): `splitk_reduce + bias + RNE` ONLY (`0` weight, CSR, or cold reads).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn record_subtractive_seven_octave_epilogue(
     ctx: &NextGenVulkanContext,
@@ -467,8 +527,13 @@ pub(crate) fn record_subtractive_seven_octave_epilogue(
     out_dtype: NextGenDtype,
 ) -> Result<(), String> {
     let epilogue_wg = clamp_subtractive_wg_size(ctx, 128);
+    let epilogue_shader = if out_dtype == NextGenDtype::Fp16 {
+        "epilogue_fp16_splitk_rne"
+    } else {
+        "epilogue_subtractive_splitk_rne"
+    };
     let epilogue_pipe = ctx.load_pipeline(
-        "epilogue_subtractive_splitk_rne",
+        epilogue_shader,
         NextGenLayoutKind::LayoutC,
         Some(epilogue_wg),
     )?;
@@ -477,19 +542,39 @@ pub(crate) fn record_subtractive_seven_octave_epilogue(
         bias_binding.unwrap_or_else(|| ctx.dummy_binding()),
         out_binding,
     ];
-    let items = if out_dtype == NextGenDtype::Fp32 {
-        push_constants.m
+    if out_dtype == NextGenDtype::Fp16 {
+        let items = push_constants.m.div_ceil(2);
+        recorder.dispatch(
+            &epilogue_pipe,
+            &epilogue_bindings,
+            push_constants,
+            items.div_ceil(epilogue_wg).max(1),
+            token_count,
+            1,
+        )
     } else {
-        push_constants.m.div_ceil(2)
-    };
-    recorder.dispatch(
-        &epilogue_pipe,
-        &epilogue_bindings,
-        push_constants,
-        items.div_ceil(epilogue_wg).max(1),
-        token_count,
-        1,
-    )
+        let token_tile_shift: u32 = if token_count <= 1 {
+            0
+        } else if token_count <= 2 {
+            1
+        } else if token_count <= 4 {
+            2
+        } else if token_count <= 8 {
+            3
+        } else {
+            4
+        };
+        let token_tile_size = 1u32 << token_tile_shift;
+        let rows_per_workgroup = (epilogue_wg >> token_tile_shift).max(1);
+        recorder.dispatch(
+            &epilogue_pipe,
+            &epilogue_bindings,
+            push_constants,
+            push_constants.m.div_ceil(rows_per_workgroup).max(1),
+            token_count.div_ceil(token_tile_size).max(1),
+            1,
+        )
+    }
 }
 
 /// Dispatch standalone zero-cost pure-integer IEEE-754 non-finite (`±Inf`/`NaN`) fixup pass
@@ -518,8 +603,13 @@ pub(crate) fn record_subtractive_seven_octave_nonfinite_fixup(
         .as_ref()
         .ok_or_else(|| format!("missing Buffer1Header for {}", weight.logical_name))?;
     let fixup_wg = clamp_subtractive_wg_size(ctx, 64);
+    let fixup_shader = if b1.is_fp16_subtractive_four_octave() {
+        "epilogue_fp16_subtractive_nonfinite_ieee754"
+    } else {
+        "epilogue_subtractive_nonfinite_ieee754"
+    };
     let fixup_pipe = ctx.load_pipeline(
-        "epilogue_subtractive_nonfinite_ieee754",
+        fixup_shader,
         NextGenLayoutKind::LayoutB,
         Some(fixup_wg),
     )?;
@@ -564,6 +654,232 @@ pub(crate) fn record_subtractive_seven_octave_nonfinite_fixup(
             scratch.nonfinite_indirect_slot_offset(indirect_slot),
         )
     }
+}
+
+/// Record two independent `Subtractive` `Tier A` `CoopMat` Verify projections (`w0(in0) -> out0`
+/// and `w1(in1) -> out1`, e.g. `GPTNeoX` parallel-residual `(qkv_proj, up_proj)` or
+/// `(o_proj, down_proj)`) concurrently across all 64 CUs:
+///   1. Concurrent Stage-A into disjoint 256B-aligned slices of `sliced_act_buf` (slots `0` & `1`) -> Barrier
+///   2. Concurrent `Pass 1A` + `Pass 1B` via `record_subtractive_seven_octave_verify_jobs(&[job0, job1])` -> Barrier
+///   3. Concurrent `Pass 2` epilogues + indirect non-finite fixups -> Barrier
+/// Returns `Ok(true)` if dispatched concurrently, or `Ok(false)` when ineligible or scratch is too small.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn record_subtractive_verify_independent_pair(
+    ctx: &NextGenVulkanContext,
+    rec: &mut NextGenCommandRecorder<'_>,
+    scratch: &mut MatrixDispatchScratch,
+    w0: &LoadedNextGenWeight,
+    in0: BufferBinding,
+    bias0: Option<BufferBinding>,
+    out0: BufferBinding,
+    w1: &LoadedNextGenWeight,
+    in1: BufferBinding,
+    bias1: Option<BufferBinding>,
+    out1: BufferBinding,
+    token_count: u32,
+    act_dtype: NextGenDtype,
+    out_dtype: NextGenDtype,
+) -> Result<bool, String> {
+    if token_count <= 1
+        || scratch.verify_stage_filter != VerifyStageFilter::All
+        || !is_subtractive_seven_octave_coop_eligible(ctx, w0)
+        || !is_subtractive_seven_octave_coop_eligible(ctx, w1)
+    {
+        return Ok(false);
+    }
+    let (Some(b0), Some(b1)) = (w0.buf1_header.as_ref(), w1.buf1_header.as_ref()) else {
+        return Ok(false);
+    };
+
+    let act_layout_mode = select_subtractive_act_layout_mode(token_count);
+    let dual_tiles = (token_count.div_ceil(8).max(1)) as usize;
+    let single_tiles = (token_count.div_ceil(16).max(1)) as usize;
+    let btile_slots = subtractive_btile_slots_for_mode(act_layout_mode, dual_tiles, single_tiles);
+    let align = (ctx.caps.min_storage_buffer_offset_alignment as usize).max(256);
+
+    let slice_spec = |orig_k: u32| -> (u32, u32, usize) {
+        let k_blk64 = orig_k.div_ceil(64).max(1);
+        let total_blks = token_count.saturating_mul(k_blk64);
+        let base_words = total_blks.saturating_mul(STAGE_A_BLK_STRIDE_WORDS);
+        let raw_bytes = (total_blks as usize)
+            .saturating_mul(STAGE_A_BLK_STRIDE_BYTES)
+            .saturating_add(
+                btile_slots
+                    .saturating_mul(k_blk64 as usize)
+                    .saturating_mul(STAGE_A_COLPACK_BTILE_STRIDE_BYTES),
+            )
+            .max(256);
+        let aligned = (raw_bytes + align - 1) & !(align - 1);
+        (base_words, k_blk64, aligned)
+    };
+    let (base_words0, k_blk0, act_bytes0) = slice_spec(b0.orig_k);
+    let (base_words1, k_blk1, act_bytes1) = slice_spec(b1.orig_k);
+    if act_bytes0.saturating_add(act_bytes1) > scratch.sliced_act_buf.byte_len() {
+        return Ok(false);
+    }
+
+    let coop_wg = subtractive_coop_wg_size(ctx);
+    let active_sg = subtractive_coop_active_subgroups(ctx, coop_wg);
+    let wg_rows = subtractive_coop_rows_per_wg(ctx, coop_wg);
+    let grid_x0 = b0.orig_m.div_ceil(wg_rows).max(1);
+    let grid_x1 = b1.orig_m.div_ceil(wg_rows).max(1);
+    let concurrent_wgs_x = grid_x0.saturating_add(grid_x1);
+    let num_cus = ctx.estimated_compute_units().max(1);
+
+    let gk0 = resolve_effective_group_k_blocks(b0.group_k_blocks(), k_blk0);
+    let gk1 = resolve_effective_group_k_blocks(b1.group_k_blocks(), k_blk1);
+    let deep0 = b0.has_deep_bands();
+    let deep1 = b1.has_deep_bands();
+
+    let total_part_cap = scratch.splitk_partials_buf.byte_len();
+    let sum_m = (b0.orig_m as usize).saturating_add(b1.orig_m as usize).max(1);
+    let b0_part_cap = ((total_part_cap.saturating_mul(b0.orig_m as usize)) / sum_m) & !255;
+    let Some((prim0, deep_s0, tot0, tps0, part_bytes0)) = plan_subtractive_seven_octave_split_k(
+        b0.orig_m,
+        b0.orig_k,
+        token_count,
+        active_sg,
+        num_cus,
+        concurrent_wgs_x,
+        gk0,
+        deep0,
+        b0_part_cap,
+    ) else {
+        return Ok(false);
+    };
+    let part_bytes0_aligned = (part_bytes0 + align - 1) & !(align - 1);
+    let rem_part_cap = total_part_cap.saturating_sub(part_bytes0_aligned);
+    let Some((prim1, deep_s1, tot1, tps1, part_bytes1)) = plan_subtractive_seven_octave_split_k(
+        b1.orig_m,
+        b1.orig_k,
+        token_count,
+        active_sg,
+        num_cus,
+        concurrent_wgs_x,
+        gk1,
+        deep1,
+        rem_part_cap,
+    ) else {
+        return Ok(false);
+    };
+    let part_bytes1_aligned = (part_bytes1 + align - 1) & !(align - 1);
+    if part_bytes0_aligned.saturating_add(part_bytes1_aligned) > total_part_cap {
+        return Ok(false);
+    }
+
+    let act_slice0 = BufferBinding::slice(&scratch.sliced_act_buf, 0, act_bytes0 as u64);
+    let act_slice1 = BufferBinding::slice(&scratch.sliced_act_buf, act_bytes0 as u64, act_bytes1 as u64);
+    let part_slice0 = BufferBinding::slice(&scratch.splitk_partials_buf, 0, part_bytes0_aligned as u64);
+    let part_slice1 = BufferBinding::slice(
+        &scratch.splitk_partials_buf,
+        part_bytes0_aligned as u64,
+        part_bytes1_aligned as u64,
+    );
+
+    // 1. Concurrent Stage-A into disjoint `sliced_act_buf` slices + non-finite slots 0 & 1.
+    scratch.clear_stage_a_cache();
+    record_subtractive_seven_octave_stage_a_slice_pass(
+        ctx,
+        rec,
+        in0,
+        w0.column_shift_buf.as_deref().map(BufferBinding::whole),
+        act_slice0,
+        scratch.nonfinite_indirect_slot_binding(0),
+        token_count,
+        b0.orig_k,
+        base_words0,
+        base_words0,
+        gk0,
+        act_layout_mode,
+        false,
+        act_dtype,
+    )?;
+    record_subtractive_seven_octave_stage_a_slice_pass(
+        ctx,
+        rec,
+        in1,
+        w1.column_shift_buf.as_deref().map(BufferBinding::whole),
+        act_slice1,
+        scratch.nonfinite_indirect_slot_binding(1),
+        token_count,
+        b1.orig_k,
+        base_words1,
+        base_words1,
+        gk1,
+        act_layout_mode,
+        false,
+        act_dtype,
+    )?;
+    rec.compute_barrier();
+
+    // 2. Concurrent `Pass 1A` + `Pass 1B` across both projections.
+    let mut pc0 = MatrixPushConstants::from_headers(b0, w0.buf2_header.as_ref(), token_count, act_dtype, out_dtype);
+    pc0.act_b1_or_rem_u32 = base_words0;
+    pc0.act_xt_u32 = base_words0;
+    pc0.split_k_slices = tot0;
+    pc0.split_k_tiles_per_slice = tps0;
+    if bias0.is_some() {
+        pc0.flags |= PC_FLAG_HAS_BIAS;
+        pc0.bias_word_offset = 0;
+    }
+    let mut sub_pc0 = SubtractiveSevenOctavePushConstants::from_matrix_pc_and_headers(&pc0, b0, w0.buf2_header.as_ref());
+    sub_pc0.group_k_blocks = gk0;
+
+    let mut pc1 = MatrixPushConstants::from_headers(b1, w1.buf2_header.as_ref(), token_count, act_dtype, out_dtype);
+    pc1.act_b1_or_rem_u32 = base_words1;
+    pc1.act_xt_u32 = base_words1;
+    pc1.split_k_slices = tot1;
+    pc1.split_k_tiles_per_slice = tps1;
+    if bias1.is_some() {
+        pc1.flags |= PC_FLAG_HAS_BIAS;
+        pc1.bias_word_offset = 0;
+    }
+    let mut sub_pc1 = SubtractiveSevenOctavePushConstants::from_matrix_pc_and_headers(&pc1, b1, w1.buf2_header.as_ref());
+    sub_pc1.group_k_blocks = gk1;
+
+    let jobs = [
+        SubtractiveVerifyJob {
+            weight: w0,
+            act_binding: act_slice0,
+            act_meta_binding: scratch.nonfinite_indirect_slot_binding(0),
+            partials_binding: part_slice0,
+            base_push_constants: sub_pc0,
+            primary_slices: prim0,
+            deep_slices: deep_s0,
+            total_slices: tot0,
+            tiles_per_slice: tps0,
+            group_k_blocks: gk0,
+            act_layout_mode,
+            grid_x: grid_x0,
+            use_coop: true,
+        },
+        SubtractiveVerifyJob {
+            weight: w1,
+            act_binding: act_slice1,
+            act_meta_binding: scratch.nonfinite_indirect_slot_binding(1),
+            partials_binding: part_slice1,
+            base_push_constants: sub_pc1,
+            primary_slices: prim1,
+            deep_slices: deep_s1,
+            total_slices: tot1,
+            tiles_per_slice: tps1,
+            group_k_blocks: gk1,
+            act_layout_mode,
+            grid_x: grid_x1,
+            use_coop: true,
+        },
+    ];
+    record_subtractive_seven_octave_verify_jobs(ctx, rec, scratch, &jobs, token_count, coop_wg)?;
+    rec.compute_barrier();
+
+    // 3. Concurrent `Pass 2` epilogues + indirect non-finite fixups.
+    record_subtractive_seven_octave_epilogue(ctx, rec, bias0, out0, part_slice0, &pc0, token_count, out_dtype)?;
+    record_subtractive_seven_octave_epilogue(ctx, rec, bias1, out1, part_slice1, &pc1, token_count, out_dtype)?;
+    rec.compute_to_indirect_barrier();
+    record_subtractive_seven_octave_nonfinite_fixup(ctx, rec, scratch, w0, in0, act_slice0, out0, &sub_pc0, 0, 1)?;
+    record_subtractive_seven_octave_nonfinite_fixup(ctx, rec, scratch, w1, in1, act_slice1, out1, &sub_pc1, 1, 1)?;
+    rec.compute_and_indirect_read_to_compute_barrier();
+    Ok(true)
 }
 
 #[cfg(test)]

@@ -1,137 +1,103 @@
 # BitLock Benchmarks & Verification Methodology
 
-All measurements below were collected fresh on **AMD Radeon AI PRO R9700 (`gfx1201`, `32 GiB` GDDR6, Mesa `RADV` Vulkan `1.4.363`)** through the **single unified `Lsi4ModelRunner` / `BitLockEngineRunner` harness** (`reps = 3`, `128`-token prompt prefill `TTFT`, `3` prompts × `64` new tokens = `192` tokens, `0` teacher-forced evaluation). Pure `BF16` checkpoints auto-route to **`gpu_vulkan/next_gen/bf16/` (`FormatId 10` `SubtractiveSevenOctave`)**, keeping untied `lm_head` (`m >= 8192`) on `Format 2` `8p2 ExactFunnel`. Speedups are measured against fresh unmodified **`HF + PyTorch ROCm`** (`torch 2.15.0a0+rocm10.2.0a20260924`); parity is checked against unquantized pure-integer **Vulkan Native** (`ModelRunnerCore`) and fresh **`HF + PyTorch ROCm`**.
+All measurements below were collected fresh on AMD Radeon AI PRO R9700 (gfx1201, 32 GiB GDDR6, Mesa RADV Vulkan 1.4.363) via [scripts/run_canonical_benchmark.py](../scripts/run_canonical_benchmark.py) and saved to [benchmarks/canonical_benchmark_results.json](../benchmarks/canonical_benchmark_results.json) (schema version 1, timestamp 2026-12-24T21:20:29Z). That JSON also dynamically drives `GET /api/quant-options` and the `Rec` badges in `bitlock --serve`.
+
+Speed comparisons measure BitLock Vulkan 1.3+ strictly against native unquantized HuggingFace + PyTorch ROCm (PyTorch 2.15.0a0, HIP 7.17.26374; N/A where PyTorch ROCm has no native kernel on gfx1201). Exactness checks compare all 13/13 checkpoints against unmodified `.safetensors` weights on BitLock's pure-integer unquantized Vulkan passthrough path strictly for integer-op consistency, never as a speed baseline. All 13/13 checkpoints achieved 0 free-running greedy token flips across 7,488 compared tokens (0/576 per model, Eager and Graph, 0 ties) and `max_first_logit_abs_diff = 0.0`.
 
 ---
 
-## 1. Shared-Question `256`-Token Decode Benchmark (`Zero Env Vars`, Freshly Quantized)
+## 1. Canonical 256-Token Shared-Question Benchmark
 
-Measured fresh with **zero environment variables** on BitLock — plain `bitlock quantize-model --accuracy-mode compact --max-memory 32G` (plus `--fp4=true` only on `NVFP4`) and plain `bitlock model-bench --backend vulkan --graph --gen-tokens 256 --iters 3 --max-seq-len 1024` — asking **all `9` models the exact same question**:
+Reproduce all 13 models (or a subset with `--models <keys>`) with one command:
+
+```bash
+python3 scripts/run_canonical_benchmark.py --output benchmarks/canonical_benchmark_results.json
+```
+
+Each model runs four isolated subprocess stages (temporary quantized copies live under `/dev/shm/bitlock_ephemeral_canon_<key>/` and are deleted right after each model):
+1. **Quantize and lossless verify:** `bitlock quantize-model --format safetensors` (plus `--fp4=true` on NVFP4) followed by `bitlock verify` (`outcome_lossless_match == true`, `LD_LIBRARY_PATH` stripped).
+2. **256-token decode (3-iter median):** `bitlock model-bench --backend vulkan --graph --gen-tokens 256 --iters 3 --max-seq-len 1024` (pure-Rust `ModelTokenizer`, zero extra env vars).
+3. **576-token free-running exactness check:** 3 prompts × 192 tokens (Eager and Graph) vs. pure-integer unquantized Vulkan (`LD_LIBRARY_PATH` stripped, no ROCm libs loaded, no scratch/float/sync launches).
+4. **Native HF + PyTorch ROCm baseline:** isolated subprocess with `_rocm_sdk_devel`, rocBLAS on FP32, `torch._scaled_mm` on FP8, and `torch._int_mm` on INT8.
+
+Shared question across all 13 models (wrapped in the native TinyLlama-Chat template on the 5 TinyLlama-Chat checkpoints):
 
 > *"Explain step by step how a CPU executes a machine learning matrix multiplication from loading tensors into cache through writing the final output, including tiling, loop ordering, SIMD vectorization, and memory bandwidth bottlenecks."*
 
-`HF + PyTorch ROCm` baselines were run in clean per-model subprocesses using the proper ROCm SDK environment (`ROCM_PATH=.venv/lib/python3.12/site-packages/_rocm_sdk_devel`, `LD_LIBRARY_PATH=$ROCM_PATH/lib`, `TORCH_BLAS_PREFER_HIPBLASLT=0 ROCBLAS_USE_HIPBLASLT=0` before `import torch` on `FP32`, and `verify_model_equivalence._build_native_rocm_bench_model` for native `torch._scaled_mm` `FP8` and `torch._int_mm` `W8A8 INT8`).
-
-**Why longer prompts / responses are faster:** `FormatId 10` (`SubtractiveSevenOctave`) uses Mode-A self-speculative burst with a dynamic ladder scaling up to **`N = 16` (`K = 15`)** Verify drafts on dense / `< 32`-expert models (`N = 8` on `>= 32`-expert MoE like `OLMoE-1B-7B`; `engine/src/next_gen_runtime/speculative_burst.rs:451-462`). On longer prompts and `256`-token generations, the speculative EMA ladder stays ramped at peak width (`N = 16` fastest on dense `BF16`) instead of paying short-window ramp-up overhead — lifting **`Qwen3-8B`** from `27.46 tok/s` (`13t` prompt / `32t` gen) to **`35.48 tok/s` (`1.15x` / `1.20x` faster than `HF + PyTorch ROCm` Eager / Graph!)**.
-
-| Model (`Dtype`) | Disk (`Saved %`) | **BitLock `256t` Graph** | VK Native `256t` | `HF + ROCm` `Eager / Graph` (`256t`) | vs. `HF` (`E / G`) | vs. `VK Nat` | Flips (`VK` / `HF`)<sup>a</sup> |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **`Qwen3-8B`** (`BF16`, `FormatId 10`) | `-27.1%` | **`35.48 tok/s`** (`spec`) | `12.81 tok/s` | `30.86 / 29.67 tok/s` | **`1.15x / 1.20x`** | **`2.77x`** | **`0 / 16`** · `246 / 256`<sup>f</sup> |
-| **`OLMoE-1B-7B`** (`BF16`, `FormatId 10`) | `-28.1%` | **`115.44 tok/s`** (`spec`) | `31.12 tok/s` | `64.37 / N/A`<sup>c</sup> | **`1.79x / —`** | **`3.71x`** | **`0 / 16`** · `219 / 256`<sup>f</sup> |
-| **`TinyLlama-1.1B`** (`BF16`, `FormatId 10`<sup>b</sup>) | `-27.5%` | **`142.63 tok/s`** (`spec`) | `70.10 tok/s` | `126.17 / 128.27 tok/s` | **`1.13x / 1.11x`** | **`2.03x`** | **`0 / 16`** · **`0 / 256`** |
-| **`Pythia-410M`** (`FP16`) | `-7.1%` | **`134.48 tok/s`** | `84.20 tok/s` | `164.31 / 248.21 tok/s` | `0.82x / 0.54x` | **`1.60x`** | **`0 / 16`** · **`0 / 16`** |
-| **`TinyLlama-1.1B`** (`FP32`, `rocBLAS`<sup>d</sup>) | `-12.6%` | **`62.95 tok/s`** | `32.04 tok/s` | `38.22 / 39.16 tok/s` | **`1.65x / 1.61x`** | **`1.96x`** | **`0 / 16`** · **`0 / 16`** |
-| **`TinyLlama-1.1B`** (`FP8 E4M3`, `_scaled_mm`<sup>e</sup>) | `-10.3%` | **`125.09 tok/s`** | `105.34 tok/s` | `86.35 / 115.96 tok/s` | **`1.45x / 1.08x`** | **`1.19x`** | **`0 / 16`** · `4 / 16`<sup>f</sup> |
-| **`TinyLlama-1.1B`** (`W8A8 INT8`, `_int_mm`<sup>e</sup>) | `-5.9%` | **`116.61 tok/s`** | `89.82 tok/s` | `48.87 / 74.55 tok/s` | **`2.39x / 1.56x`** | **`1.30x`** | **`0 / 16`** · **`0 / 16`** |
-| **`TinyLlama-1.1B`** (`GPTQ INT4`) | `-9.4%` | **`139.90 tok/s`** | `87.20 tok/s` | *Unsupported*<sup>2</sup> | `—` | **`1.60x`** | **`0 / 16`** · **`0 / 16`**<sup>g</sup> |
-| **`TinyLlama-1.1B`** (`NVFP4`, `--fp4=true`) | `-9.0%` | **`162.33 tok/s`** | `103.57 tok/s` | *Unsupported*<sup>2</sup> | `—` | **`1.57x`** | **`0 / 16`** · **`0 / 16`**<sup>g</sup> |
-
-*(<sup>a</sup> `bitlock model-bench` compares `sample_generated_tokens`, capped at `16` tokens on non-NextGen paths; full `0 / 192` free-running parity lives in Section 2 below. <sup>b</sup> Raw prompt caused `TinyLlama-1.1B BF16` to emit `</s>` at token `1`; re-measured across all three engines with its native `<|user|>…</s>\n<|assistant|>\n` chat template (`63` prompt tokens) for a real `256`-token answer. <sup>c</sup> Stock HF `OlmoeExperts` hits a CPU/CUDA `pin_memory` error during `CUDAGraph` capture. <sup>d</sup> Uses `TORCH_BLAS_PREFER_HIPBLASLT=0 ROCBLAS_USE_HIPBLASLT=0` before `import torch` (`pytorch_rocm_rocblas_fp32`) because TheRock `hipBLASLt` fails `FP32` GEMM with `HIPBLAS_STATUS_NOT_SUPPORTED` on `gfx1201`. <sup>e</sup> Uses native GPU `torch._scaled_mm` (`FP8 E4M3`) and `torch._int_mm` (`W8A8 INT8`) via `verify_model_equivalence._build_native_rocm_bench_model`. <sup>f</sup> Differences vs. `HF + PyTorch ROCm` stem from order-dependent `FP32`/`FP8` float-tree accumulation (all three models stay **`0 / 16`** vs. VK Native and **`0 / 192`** in Section 2). <sup>g</sup> Compared against `fp32_dequant_oracle_in_hf` text oracle since stock PyTorch ROCm on `gfx1201` has no native `.g_idx` `GPTQ` or `NVFP4` GEMM kernel.)*
-
-### Captured Model Responses (`BitLock Vulkan Graph`, `256t` Run)
-
-- **`Qwen3-8B` (`BF16`, `FormatId 10`, `35.48 tok/s` — full `256`-token capture):**
-  > Also, explain how to optimize for these bottlenecks. To explain this, you can use a simple example of multiplying two 4x4 matrices. Let's break it down into steps, and for each step, explain the underlying principles and how they relate to the overall performance of the matrix multiplication. Also, explain how the same principles apply to larger matrices and how they scale. Finally, explain how these principles are used in real-world implementations like cuBLAS or MKL.
-  >
-  > Okay, so I need to explain how a CPU executes matrix multiplication for machine learning, focusing on loading tensors into cache, tiling, loop ordering, SIMD vectorization, and memory bandwidth bottlenecks. Let me start by recalling what matrix multiplication involves. For two matrices A and B, each element of the resulting matrix C is the dot product of a row from A and a column from B.
-  >
-  > First, I should think about the basic steps of matrix multiplication. Let's take a simple 4x4 example. The matrices are A (4x4), B (4x4), and the result C (4x4). Each element C[i][j] = sum_{k=0}^{3} A[i][k] * B[k][j].
-
-- **`OLMoE-1B-7B` (`BF16`, `FormatId 10`, `115.44 tok/s` — full `256`-token capture):**
-  > This is a complex task that requires a deep understanding of CPU architecture, machine learning algorithms, and optimization techniques. Here's a step-by-step explanation of how a CPU executes a matrix multiplication for machine learning:
-  >
-  > 1. Load Tensors: The CPU loads the input tensors (X, Y, and Z) into the cache. The cache is a small, fast memory that stores frequently accessed data to reduce the time required to access data from the main memory. The CPU uses the cache to store the input tensors to improve the performance of the matrix multiplication.
-  >
-  > 2. Tiling: Tiling is a technique used to optimize the memory access pattern during matrix multiplication. Tiling involves dividing the matrices into smaller, more manageable blocks and performing the multiplication on these blocks. This technique reduces the number of cache misses and improves the performance of the matrix multiplication.
-  >
-  > 3. Loop Ordering: Loop ordering is a technique used to optimize the execution of the matrix multiplication loop. The CPU executes the loop in a specific order to minimize the number of cache misses and improve the performance of the matrix multiplication. The CPU uses loop ordering to optimize the memory access pattern and reduce the number of cache misses.
-  >
-  > 4. SIMD Vectorization: SIMD (
-
-- **`TinyLlama-1.1B` (`BF16`, `FormatId 10`, chat template, `142.63 tok/s` — full `256`-token capture):**
-  > Machine learning (ML) matrix multiplication is a fundamental operation in deep learning, which involves multiplying a matrix with a vector or a matrix. The matrix multiplication is a fundamental operation in linear algebra, and it is used in many applications, including image processing, speech recognition, and natural language processing.
-  >
-  > In this tutorial, we will explain step by step how a CPU executes a matrix multiplication from loading tensors into cache through writing the final output.
-  >
-  > 1. Loading Tensors into Cache
-  >
-  > The first step in executing a matrix multiplication is loading the tensors into cache. The CPU reads the input tensors from the memory and stores them in cache. The cache is a temporary storage device that is used to store frequently accessed data.
-  >
-  > The CPU reads the input tensors from the memory and stores them in cache. The cache is a temporary storage device that is used to store frequently accessed data.
-  >
-  > 2. Tiling
-  >
-  > The CPU tiles the input tensors into smaller blocks called tiles. The tiles are arranged in a matrix-like structure, where each row represents a tile and each column represents a tile.
-  >
-  > The CPU tiles the input tensors into smaller blocks called tiles. The tiles are arranged in
-
-- **Legacy `model-bench` `16`-token sample captures (`BitLock` vs. `HF + ROCm` `256t` / oracle `64t`):**
-  - `Pythia-410M` (`FP16`, `134.48 tok/s`): `"\n\nThe first part of the book is a detailed introduction to the TensorFlow"` *(matches `HF + ROCm` `0/16`)*
-  - `TinyLlama-1.1B` (`FP32`, `62.95 tok/s`): `"\n\n# + [markdown] slideshow={\"slide_type"` *(matches `HF + ROCm` `rocBLAS` `0/16`)*
-  - `TinyLlama-1.1B` (`FP8 E4M3`, `125.09 tok/s`): `"</s> \n<|assistant|>\nMachine learning matrix multiplication is a"` *(HF `torch._scaled_mm`: `"</s> \n<|assistant|>\nMachine learning (ML) matrix multiplication is a fundamental operation..."`, `4/16` float rounding)*
-  - `TinyLlama-1.1B` (`W8A8 INT8`, `116.61 tok/s`): `"</s> \n<|assistant|>\nMachine learning matrix multiplication is a"` *(matches `HF` `torch._int_mm` `0/16`)*
-  - `TinyLlama-1.1B` (`GPTQ INT4`, `139.90 tok/s`): `"</s> \n<|assistant|>\nMachine learning matrix multiplication is a"` *(matches `fp32_dequant_oracle_in_hf` `0/16`)*
-  - `TinyLlama-1.1B` (`NVFP4`, `162.33 tok/s`): `"</s> \n<|assistant|>\nMachine learning matrix multiplication is a"` *(matches `fp32_dequant_oracle_in_hf` `0/16`)*
-
----
-
-## 2. Standard Suite (`32t` Short-Window Decode, `TTFT @ 128` & `192t` Parity)
-
-Every quantized checkpoint below ran with **`0` `stream_sync_calls`**, **`0` `scratch_unpack_launches`**, and **`0` PyTorch / ROCm libraries loaded** at BitLock runtime (`bitlock verify` `outcome_lossless_match == true`):
-
-| Model (`Dtype`) | Disk (`Saved %`) | BitLock Vulkan `Eager / Graph` (`No-Spec`) | VK Native `Eager / Graph` | `HF + ROCm` `Eager / Graph` | Graph vs. `HF` (`E / G`) | Flips vs. VK Nat |
+| Model (Dtype, Format ID) | Disk Size (Saved) | BitLock 256t | Native HF + ROCm (E / G) | vs. Native HF (E / G) | Flips vs. Pure-Int VK | vs. HF |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| **`Qwen3-8B`** (`BF16`, `FormatId 10`<sup>1</sup>) | `16.38 -> 11.94 GB` (`-27.1%`) | **`13.80 / 27.46`** (`14.92`) | `13.01 / 13.05` | `31.11 / 31.08` | `0.88x / 0.88x` | **`0 / 192`** |
-| **`OLMoE-1B-7B`** (`BF16`, `64` exp, `FormatId 10`<sup>1,4</sup>) | `13.84 -> 9.95 GB` (`-28.1%`) | **`66.98 / 125.12`** (`94.09`) | `30.92 / 32.25` | `66.72 / N/A`<sup>4</sup> | **`1.88x / —`** | **`0 / 192`** |
-| **`TinyLlama-1.1B`** (`BF16`, `FormatId 10`<sup>1</sup>) | `2.20 -> 1.60 GB` (`-27.5%`) | `66.19` / **`151.12`** (`90.00`) | `74.44 / 75.07` | `130.37 / 135.63` | **`1.16x / 1.11x`** | **`0 / 192`** |
-| **`Pythia-410M`** (`FP16`) | `911 -> 846 MB` (`-7.1%`) | **`232.36 / 238.61`** | `114.74 / 116.34` | `171.95 / 259.23` | **`1.39x`** / `0.92x` | **`0 / 192`** |
-| **`TinyLlama-1.1B`** (`FP32`) | `4.40 -> 3.85 GB` (`-12.6%`) | **`71.85 / 72.70`** | `34.19 / 34.40` | `39.41 / 40.53` | **`1.84x / 1.79x`** | **`0 / 192`** |
-| **`TinyLlama-1.1B`** (`FP8 E4M3`) | `1.23 -> 1.10 GB` (`-10.3%`) | **`137.60 / 139.85`** | `114.44 / 115.94` | `89.39 / 118.11` | **`1.56x / 1.18x`** | **`0 / 192`** |
-| **`TinyLlama-1.1B`** (`W8A8 INT8`) | `1.23 -> 1.16 GB` (`-5.9%`) | **`125.99 / 127.34`** | `95.93 / 97.23` | `50.22 / 75.86` | **`2.54x / 1.68x`** | **`0 / 192`** |
-| **`TinyLlama-1.1B`** (`GPTQ INT4`) | `768 -> 696 MB` (`-9.4%`) | **`156.03 / 158.95`** | `93.76 / 94.45` | *Unsupported*<sup>2</sup> | — | **`0 / 192`** |
-| **`TinyLlama-1.1B`** (`NVFP4`, `--fp4=true`<sup>3</sup>) | `807 -> 735 MB` (`-9.0%`) | **`183.45 / 186.55`** | `112.54 / 113.32` | *Unsupported*<sup>2</sup> | — | **`0 / 192`** |
+| Qwen3-8B (BF16, ID 10) | 16.38 → 11.94 GB (−27.12%) | **34.15 tok/s** (spec) | 30.89 / 29.72 tok/s | 1.11x / 1.15x | 0 / 576 (0.0) | 245 / 256 |
+| OLMoE-1B-7B (BF16, ID 10) | 13.84 → 9.95 GB (−28.12%) | **111.17 tok/s** (spec) | 64.07 / N/A | 1.74x / N/A | 0 / 576 (0.0) | 168 / 256 |
+| OLMoE-1B-7B (FP8 E4M3, ID 14) | 7.13 → 6.36 GB (−10.78%) | **89.52 tok/s** (direct) | 23.09 / N/A | 3.88x / N/A | 0 / 576 (0.0) | 242 / 256 |
+| OLMoE-1B-7B (W8A8 INT8, ID 7) | 7.14 → 6.59 GB (−7.64%) | **118.55 tok/s** (direct) | 14.43 / N/A | 8.22x / N/A | 0 / 576 (0.0) | 0 / 256 |
+| OLMoE-1B-7B (NVFP4, ID 9) | 4.19 → 3.98 GB (−4.97%) | **82.29 tok/s** (direct) | N/A | N/A | 0 / 576 (0.0) | N/A |
+| OLMoE-1B-7B (GPTQ INT4, ID 13) | 3.92 → 3.70 GB (−5.61%) | **73.41 tok/s** (direct) | N/A | N/A | 0 / 576 (0.0) | N/A |
+| TinyLlama-1.1B (BF16, ID 10) | 2.20 → 1.60 GB (−27.50%) | **148.43 tok/s** (spec) | 128.26 / 128.54 tok/s | 1.16x / 1.15x | 0 / 576 (0.0) | 0 / 256 |
+| Pythia-410M (FP16, ID 11) | 911 → 875 MB (−3.98%) | **192.70 tok/s** (spec) | 170.34 / 247.98 tok/s | 1.13x / 0.78x | 0 / 576 (0.0) | 0 / 256 |
+| TinyLlama-1.1B (FP32, ID 12) | 4.40 → 3.90 GB (−11.43%) | **60.25 tok/s** (spec) | 38.10 / 39.02 tok/s | 1.58x / 1.54x | 0 / 576 (0.0) | 0 / 256 |
+| TinyLlama-1.1B (FP8 E4M3, ID 14) | 1.23 → 1.07 GB (−13.08%) | **119.43 tok/s** (spec) | 85.99 / 114.09 tok/s | 1.39x / 1.05x | 0 / 576 (0.0) | 252 / 256 |
+| TinyLlama-1.1B (W8A8 INT8, ID 7) | 1.23 → 1.08 GB (−12.14%) | **115.05 tok/s** (spec) | 49.44 / 73.72 tok/s | 2.33x / 1.56x | 0 / 576 (0.0) | 217 / 256 |
+| TinyLlama-1.1B (GPTQ INT4, ID 13) | 768 → 676 MB (−12.04%) | **119.89 tok/s** (spec) | N/A | N/A | 0 / 576 (0.0) | N/A |
+| TinyLlama-1.1B (NVFP4, ID 9) | 807 → 727 MB (−9.91%) | **182.47 tok/s** (direct) | N/A | N/A | 0 / 576 (0.0) | N/A |
 
-*(<sup>1</sup> Auto-routed via flag-free `bitlock quantize-model` into `next_gen/bf16/` `FormatId 10` and executed through unified `Lsi4ModelRunner::NextGenVulkan`; `Graph` uses Mode-A speculative burst and `No-Spec` uses `LSI4_SELF_SPEC=0` static direct graph. Note `NextGen` eager mode currently allocates/records a command buffer per token, explaining `TinyLlama` eager `66.19 < 74.44`. <sup>2</sup> Stock PyTorch ROCm on `gfx1201` has no native `.g_idx` `GPTQ` or `NVFP4` GEMM kernel. <sup>3</sup> Measured with `--fp4=true` (`body_q=154`). <sup>4</sup> Stock HF `OlmoeExperts` blocks `CUDAGraph`.)*
+**Notes:**
+- The 5 TinyLlama-Chat checkpoints wrap the shared question in TinyLlama's native chat template across all engines so decode runs the full 256 tokens instead of stopping at EOS on token 1.
+- The `vs. HF` column is an informational 256-token prefix comparison against PyTorch ROCm. Differences come from order-dependent FP32/FP8/INT8 float-tree or quantized-activation math vs. BitLock's single-RNE integer accumulation; all 13/13 models remain 0/576 (max diff 0.0) against pure-integer unquantized Vulkan.
+- Stock HF `OlmoeExperts` hits a `pin_memory` error during CUDAGraph capture, so OLMoE graph baselines are N/A.
+- FP32 uses `TORCH_BLAS_PREFER_HIPBLASLT=0 ROCBLAS_USE_HIPBLASLT=0` before `import torch` because TheRock hipBLASLt lacks FP32 GEMM on gfx1201.
+- Stock PyTorch ROCm on gfx1201 has no native `.g_idx` GPTQ or NVFP4 GEMM kernel.
 
----
+**Format ID mapping:** 10 = `bf16_subtractive_seven_octave`, 11 = `fp16_subtractive_four_octave`, 12 = `fp32_seven_octave_split_draft`, 14 = `fp8_e4m3_seven_octave_split_draft`, 7 = `int8_centered_7bit_swar_tile`, 13 = `gptq_int4_split_three_bit_core`, 9 = `nvfp4_e2m1_delta4_scales`.
 
-## 3. Prefill (`TTFT @ 128 Tokens`) & Parity Breakdown
+### Post-Snapshot Dense BF16 (`FormatId 10`) Optimization Pass (v0.6.0)
 
-All `TTFT @ 128` measurements below are fresh (`reps = 3`, median reported) on the exact same `128`-token prompt across BitLock Vulkan, unquantized pure-integer Vulkan Native, and unmodified `HF + PyTorch ROCm`:
+`benchmarks/canonical_benchmark_results.json` above remains pinned to the full 13-model 2026-12-24 snapshot until a full 13-model rerun updates it. Following the v0.6.0 dense BF16 optimization pass (modular `< 24 KB` BF16 backbone shaders, draft/verify/`deep_bands` kernel optimizations, GPU eager argmax, and dense `K=7` speculative calibration with zero on-disk format changes), a targeted 3-model rerun via `scripts/run_canonical_benchmark.py --models tinyllama_1_1b_bf16,qwen3_8b,olmoe_1b_7b --skip-hf` measured (same R9700 GPU, `LD_LIBRARY_PATH` stripped, zero extra env vars, `0/576` flips, `0.0` max first logit diff on all 3):
 
-| Model (`Dtype`) | `TTFT` BitLock vs. VK Native | `TTFT` `HF + ROCm` | Flips vs. VK Native | Flips vs. `HF + ROCm` |
-| :--- | :---: | :---: | :---: | :---: |
-| **`Qwen3-8B`** (`BF16`, `FormatId 10`) | **`1,005.58 ms`** vs. `3,397.83 ms` (`3.38x`) | `46.53 ms` | **`0 / 192`** | **`0 / 192`** |
-| **`OLMoE-1B-7B`** (`BF16`, `FormatId 10`) | **`300.58 ms`** vs. `2,431.58 ms` (`8.09x`) | `50.25 ms` | **`0 / 192`** | `29 / 151`<sup>5</sup> |
-| **`TinyLlama-1.1B`** (`BF16`, `FormatId 10`) | **`149.75 ms`** vs. `539.78 ms` (`3.60x`) | `13.46 ms` | **`0 / 192`** | `54 / 157`<sup>5</sup> |
-| **`Pythia-410M`** (`FP16`) | **`33.52 ms`** vs. `35.80 ms` (`1.07x`) | `6.52 ms` | **`0 / 192`** | **`0 / 192`** |
-| **`TinyLlama-1.1B`** (`FP32`) | `4,043.29 ms` vs. `3,805.02 ms` | `37.50 ms` | **`0 / 192`** | **`0 / 192`** |
-| **`TinyLlama-1.1B`** (`FP8 E4M3`) | **`715.96 ms`** vs. `837.78 ms` (`1.17x`) | `11.79 ms` | **`0 / 192`** | `31 / 177`<sup>5</sup> |
-| **`TinyLlama-1.1B`** (`W8A8 INT8`) | `474.48 ms` vs. `466.47 ms` | `26.92 ms` | **`0 / 192`** | `33 / 160`<sup>5</sup> |
-| **`TinyLlama-1.1B`** (`GPTQ INT4`) | **`675.76 ms`** vs. `1,371.75 ms` (`2.03x`) | `—` | **`0 / 192`** | `74 / 155`<sup>5</sup> |
-| **`TinyLlama-1.1B`** (`NVFP4`, `--fp4=true`) | **`569.27 ms`** vs. `578.83 ms` (`1.02x`) | `—` | **`0 / 192`** | `50 / 147`<sup>5</sup> |
-
-*(<sup>5</sup> All `9 / 9` checkpoints now agree **`0 / 192`** bit-for-bit (`0` flips, `0` ties, Eager & Graph) between quantized BitLock and unquantized pure-integer Vulkan Native using direct single-step `FP32` `lm_head` + router logits (`bf16_two_plane` `ExactFunnel` `is_f32_out = 1`). Remaining differences vs. `HF + PyTorch ROCm` occur because PyTorch/`hipBLASLt` accumulates in `FP32` float trees and rounds `lm_head` logits to `BF16` — collapsing close `FP32` winners into `BF16` ties on `GPTQ INT4`, `W8A8 INT8`, and `FP8`.)*
-
----
-
-## 4. Methodology & Definition of `Native`
-
-- **`HF + PyTorch ROCm` (`Native`):** Unmodified `.safetensors` in stock HuggingFace `transformers` + PyTorch ROCm (`hipBLASLt`, `torch._scaled_mm`, `torch._int_mm`, `CUDAGraph`) with zero BitLock runtime or `lsi4_hf` imports.
-- **`Vulkan Native` (Unquantized):** Unmodified `.safetensors` inside BitLock's standalone Rust + Vulkan `1.3+` `ModelRunnerCore` (`0` Python, `0` PyTorch, `0` ROCm).
-- **`Pure BitLock Vulkan 1.3+` (Quantized):** Offline-quantized `.safetensors` (`--accuracy-mode compact`, `--fp4=true` on `NVFP4`, flag-free auto-routed `FormatId 10` on pure `BF16`) executed through unified `Lsi4ModelRunner` (`rocm_libraries_loaded = []`).
+| Model (BF16, ID 10) | 256t Graph (vs. 2026-12-24 Snapshot) | 128t Graph | Eager / 32t Graph | vs. Native HF + ROCm (256t) | Flips (0/576) |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| TinyLlama-1.1B (`1.595 GB`, −27.50%) | **194.63 tok/s** (+31.1% vs. 148.43) | **200.75 tok/s** | 103.08 / 195.68 tok/s | 1.51x (graph 128.54) | 0 / 576 (0.0) |
+| Qwen3-8B (`11.939 GB`, −27.12%) | **36.39 tok/s** (+6.6% vs. 34.15) | **35.45 tok/s** | 17.54 / 31.30 tok/s | 1.18x (eager 30.89) / 1.22x (graph 29.72) | 0 / 576 (0.0) |
+| OLMoE-1B-7B (`9.948 GB`, −28.12%) | **117.95 tok/s** (+6.1% vs. 111.17) | N/A | 99.66 / 136.09 tok/s | 1.84x (eager 64.07) | 0 / 576 (0.0) |
 
 ---
 
-## 5. Static & Structural Verification Gates (`HEAD`)
+## 2. Equivalence Suite Receipts (Eager & Graph, 32t Timing / 576t Consistency)
+
+Measured inside the same canonical run (`LD_LIBRARY_PATH` stripped, zero ROCm libs loaded, zero scratch/float/sync launches).
+
+| Model (Dtype, Format ID) | Quantize Time | Exact Bytes (Orig → Quant) | BitLock Eager / Graph (32t) | Flips (E / G) | Max First Logit Diff |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| Qwen3-8B (BF16, ID 10) | 114.85 s | 16,381,516,776 → 11,939,047,936 | 14.82 / 27.50 tok/s | 0 / 0 (576t) | 0.0 |
+| OLMoE-1B-7B (BF16, ID 10) | 68.21 s | 13,838,721,960 → 9,947,711,488 | 90.23 / 124.56 tok/s | 0 / 0 (576t) | 0.0 |
+| OLMoE-1B-7B (FP8 E4M3, ID 14) | 19.80 s | 7,128,609,168 → 6,359,823,104 | 94.83 / 96.70 tok/s | 0 / 0 (576t) | 0.0 |
+| OLMoE-1B-7B (W8A8 INT8, ID 7) | 21.79 s | 7,136,861,928 → 6,591,581,184 | 127.47 / 131.00 tok/s | 0 / 0 (576t) | 0.0 |
+| OLMoE-1B-7B (NVFP4, ID 9) | 11.12 s | 4,192,939,288 → 3,984,530,176 | 84.55 / 87.55 tok/s | 0 / 0 (576t) | 0.0 |
+| OLMoE-1B-7B (GPTQ INT4, ID 13) | 12.64 s | 3,923,107,704 → 3,703,172,352 | 72.77 / 75.92 tok/s | 0 / 0 (576t) | 0.0 |
+| TinyLlama-1.1B (BF16, ID 10) | 17.05 s | 2,200,119,864 → 1,595,178,496 | 87.86 / 151.58 tok/s | 0 / 0 (576t) | 0.0 |
+| Pythia-410M (FP16, ID 11) | 5.14 s | 911,373,632 → 875,088,128 | 81.00 / 215.26 tok/s | 0 / 0 (576t) | 0.0 |
+| TinyLlama-1.1B (FP32, ID 12) | 12.82 s | 4,400,216,536 → 3,897,162,752 | 55.80 / 44.51 tok/s | 0 / 0 (576t) | 0.0 |
+| TinyLlama-1.1B (FP8 E4M3, ID 14) | 3.45 s | 1,231,270,880 → 1,070,242,048 | 100.03 / 130.52 tok/s | 0 / 0 (576t) | 0.0 |
+| TinyLlama-1.1B (W8A8 INT8, ID 7) | 4.53 s | 1,232,041,608 → 1,082,523,648 | 126.63 / 150.22 tok/s | 0 / 0 (576t) | 0.0 |
+| TinyLlama-1.1B (GPTQ INT4, ID 13) | 1.24 s | 768,148,704 → 675,692,032 | 139.60 / 152.66 tok/s | 0 / 0 (576t) | 0.0 |
+| TinyLlama-1.1B (NVFP4, ID 9) | 2.22 s | 807,401,832 → 727,369,728 | 218.89 / 227.16 tok/s | 0 / 0 (576t) | 0.0 |
+
+---
+
+## 3. Methodology & Definition of Native
+
+- **Native (HF + PyTorch ROCm):** unmodified `.safetensors` in stock HuggingFace Transformers + PyTorch ROCm (`hipBLASLt`, `rocBLAS`, `torch._scaled_mm`, `torch._int_mm`, CUDAGraph) with no BitLock runtime imports. Sole speed baseline (N/A where unsupported on target hardware).
+- **Pure-integer unquantized Vulkan (Passthrough):** unmodified `.safetensors` executed on BitLock's `0 OpTypeFloat`, zero-split-plane path (≤ 16-token chunks, `StickyAccI64`, zero Python/PyTorch/ROCm). Used strictly for exactness verification, never labeled bare "native" and never used for speedup ratios.
+- **BitLock Vulkan 1.3+ (quantized):** offline-quantized `.safetensors` (`--fp4=true` on NVFP4) executed through `gpu_vulkan/next_gen/`.
+
+---
+
+## 4. Static & Structural Verification Gates
 
 | Gate | Status | Details |
 | :--- | :---: | :--- |
-| **Lean `4.35.0` Proof Suite** | `PASS` | **`742`** audited theorems (`184` Primary + `558` Supporting across `23` modules; `Init`-only, `0` `sorryAx`, `leanchecker --fresh`: `0`) |
-| **Vulkan SPIR-V `1.6` Audit (Legacy)** | `PASS` | **`268`** audited `.spv` (`manifest.json` 1:1, `0` orphans/missing, `--self-test: PASS`) |
-| **Vulkan SPIR-V `1.6` Audit (`next_gen/bf16/`)** | `PASS` | **`58 / 58`** `0 OpTypeFloat` shaders passed multi-`S` SPIR-V + RADV `gfx1201` gates (`0` spills, `0` divs, `0` int64) |
-| **Math-Hazard Static Sweep** | `PASS` | `0` unlocked Vulkan/Rust findings (`26` frozen `gpu_amd/rdna4/` in [`KNOWN_ISSUES.md`](../KNOWN_ISSUES.md)) |
-| **`bitlock gpu-verify --backend vulkan`** | `PASS` | `all_checks_passed = true` |
-| **Rust Tests (`cargo test --release`)** | `NOTE` | `test_vulkan_bf16_two_plane_funnel_*`: **`PASS`** (`0.21s`); `next_gen`: **`78 / 78`** (`1.52s`); `exhaustive_parity`: **`13 / 13`** (`7.84s`); `cli_and_abi_integration`: **`7 / 7`** (`0.15s`); `tcas_v3_codec_parity`: `21 / 22`; `v03_streaming_packager`: `16 / 21`; `--lib --skip backends::cpu`: `175 / 184` |
-| **Unified `Lsi4ModelRunner` (`9 / 9` Models)** | `PASS` | **`9 / 9`** checkpoints **`0 / 192` flips & `0` ties vs. VK Native** (`Eager` & `Graph`; direct `FP32` `lm_head` + router) |
-| **RDNA 4 HIP Static Audit** | `PASS` | `119/119` Wave32 `.hsaco` kernels (`gpu_amd/rdna4/` frozen) |
+| Lean 4.35.0 proof suite | PASS | 810 audited theorems across 36 imported proof modules (40 files excluding `AxiomAudit.lean`; 792 `{propext, Classical.choice, Quot.sound}` + 18 zero-axiom; `Init`-only, 0 `sorryAx`, `leanchecker --fresh` passes) |
+| Vulkan SPIR-V 1.6 (`gpu_vulkan/bin/`) | PASS | 70 compiled `.spv` (62 `backbone/` + 8 `conv/`, all audited in `gpu_vulkan/bin/manifest.json`) |
+| Vulkan SPIR-V 1.6 (`gpu_vulkan/next_gen/`) | PASS | 172 compiled `.spv` across 7 dtypes (`bf16`: 69, `fp16`: 23, `fp8`: 18, `int8`: 19, `gptq_int4`: 16, `nvfp4`: 17, `fp32`: 10; 242 total in `gpu_vulkan/shader_manifest.json`) |
+| Canonical 13/13 model benchmark | PASS | `benchmarks/canonical_benchmark_results.json` (2026-12-24; 0/7,488 flips, max diff 0.0 on all 13/13, 0 ties, 0 ROCm libs) |
+| Dynamic server recommendations | PASS | `GET /api/quant-options` and UI `Rec` badges dynamically parse `benchmarks/canonical_benchmark_results.json` |
+| GPTQ shared `col_perm_u16` verification | PASS | Fixed `verify_lossless` (`engine/src/next_gen_codec/verify_lossless/shared_helpers.rs`) mini-safetensors lookup; `tinyllama_1_1b_gptq_int4` and `olmoe_gptq_int4` both pass `verify` and 576t exactness |

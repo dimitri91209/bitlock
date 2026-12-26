@@ -1,0 +1,79 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 BitLock Maintainers & Contributors
+//
+// gpu_vulkan/next_gen/bf16/qwen4/hc_residual_add.comp
+// Pure-integer (0 OpTypeFloat, 0 Int64, SpecId 0..5, SG in {8,16,32,64}) Qwen4-Exp
+// Hyper-Connection residual update: `x_out[t, s, c] = BF16_RNE(x[t, s, c] + out[t, c] * inj[t, s])`.
+//
+// Why this math is exact (backed by L2 `Qwen4HcSpec.lean::hc_residual_add_sticky_i64_exact`):
+//   BF16 + BF16 * BF16 can span arbitrary exponents; StickyAccI32 fails on cancellation.
+//   This shader multiplies `(out * inj)` and merges with `x` inside 62-bit `StickyAccI64`
+//   (`uvec2`, 0 intermediate float rounding, 0 double-rounding), followed by a single final
+//   IEEE-754 RNE cast to BF16. Token indexing uses 64-bit `uvec2` arithmetic (`T > 209,715`).
+//
+// Used by: Qwen4-Exp `l == 1` pre-PLE residual commit and final layer materialization.
+// Calls: `common_abi.glsl`, `sticky_i64_uvec2.glsl` (Layout A: 4 SSBOs, 112 B PC).
+#version 460
+#extension GL_EXT_control_flow_attributes : require
+
+#include "common_abi.glsl"
+#include "sticky_i64_uvec2.glsl"
+
+NEXTGEN_DECLARE_LOCAL_SIZE_1D();
+
+// Layout A (4 SSBOs)
+layout(std430, binding = 0) readonly  buffer HcStateInBuf  { uint data[]; } hc_state_in;
+layout(std430, binding = 1) readonly  buffer PrevOutBuf    { uint data[]; } prev_out;
+layout(std430, binding = 2) readonly  buffer PrevInjBuf    { uint data[]; } prev_inj;
+layout(std430, binding = 3) writeonly buffer HcStateOutBuf { uint data[]; } hc_state_out;
+
+const uint DEFAULT_HC_STREAM_COUNT = 4u;
+
+uint load_bf16_elem(uint word_val, uint elem_parity) {
+    return (elem_parity == 0u) ? (word_val & 0xFFFFu) : (word_val >> 16u);
+}
+
+uint compute_hc_residual_bf16(uint x_bf16, uint out_bf16, uint inj_bf16) {
+    StickyAccI64 x_term = sticky_i64_from_bf16_bits(x_bf16);
+    StickyAccI64 prod_term = sticky_i64_from_bf16_product(out_bf16, inj_bf16);
+    StickyAccI64 merged = sticky_merge_i64(x_term, prod_term);
+    return sticky_i64_to_bf16_or_fp32_rne(merged, false) & 0xFFFFu;
+}
+
+void main() {
+    uint pair_idx = gl_GlobalInvocationID.x;
+    uint tok_idx  = gl_WorkGroupID.y;
+    uint hc_count = (pc.num_experts_or_survivors != 0u) ? pc.num_experts_or_survivors : DEFAULT_HC_STREAM_COUNT;
+    uint pairs_per_stream = (pc.K + 1u) >> 1u;
+    uint total_pairs_per_tok = hc_count * pairs_per_stream;
+    if (tok_idx >= pc.N || pair_idx >= total_pairs_per_tok) return;
+
+    // Derive (stream_idx, pair_col) with zero runtime integer division (hc_count <= 4).
+    uint stream_idx = 0u;
+    uint pair_col   = pair_idx;
+    [[dont_unroll]]
+    while (pair_col >= pairs_per_stream) {
+        pair_col -= pairs_per_stream;
+        ++stream_idx;
+    }
+    uint tok_abs    = pc.token_offset + tok_idx;
+
+    // 64-bit word base via umulExtended (overflow-safe past T = 209,715).
+    uint mul_hi, mul_lo;
+    umulExtended(tok_abs, total_pairs_per_tok, mul_hi, mul_lo);
+    uint hc_word_idx = pc.buf1_tiles_data_u32 + mul_lo + pair_idx;
+
+    uint out_word_idx = pc.buf2_tiles_data_u32 + tok_abs * pairs_per_stream + pair_col;
+    uint inj_elem_idx = tok_abs * hc_count + stream_idx;
+    uint inj_word_val = prev_inj.data[pc.aux_word_offset + (inj_elem_idx >> 1u)];
+    uint inj_bf16     = load_bf16_elem(inj_word_val, inj_elem_idx & 1u);
+
+    uint x_pair   = hc_state_in.data[hc_word_idx];
+    uint out_pair = prev_out.data[out_word_idx];
+
+    uint y_lo = compute_hc_residual_bf16(x_pair & 0xFFFFu, out_pair & 0xFFFFu, inj_bf16);
+    uint y_hi = compute_hc_residual_bf16(x_pair >> 16u,    out_pair >> 16u,    inj_bf16);
+
+    uint out_hc_idx = pc.out_row_stride_u32 + mul_lo + pair_idx;
+    hc_state_out.data[out_hc_idx] = y_lo | (y_hi << 16u);
+}

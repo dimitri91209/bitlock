@@ -1,0 +1,524 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 BitLock Maintainers & Contributors
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#extension GL_EXT_control_flow_attributes : require
+#if BITLOCK_VK_USE_INT64 == 1
+#extension GL_ARB_gpu_shader_int64 : require
+#extension GL_EXT_shader_subgroup_extended_types_int64 : require
+#endif
+
+// gpu_vulkan/backbone/gqa/attn_batched_gqa_bf16.comp — Single-Purpose BF16 Batched Causal
+// Grouped-Query Attention (GQA) over StaticCache K/V[n_kv_heads, max_seq_len, head_dim]
+// (< 24 KB L0 I-cache, 0 FP16/FP32/interleaved branches, Core Rules 2, 4, 14 & 16).
+//
+// What this module computes:
+//   Batched (N >= 1) causal prefill / speculative-verify GQA for BF16 Q, StaticCache BF16 K/V,
+//   and BF16 Out with even head_dim <= 256 (`AttnBatchedPush` ABI verbatim, optional tree mask).
+//   Streams arbitrary-length KV sequences in 128-key tiles using Lean-proved 2-limb E_max-aligned
+//   int64 Q@K^T (`W=32+32=64`), l_tile (`W=29+29=58`), and P@V (`W=21+22=43`) with exact
+//   StickyAccI64 fallback on non-finite or ultra-wide spreads (0-ULP identical to generic GQA).
+//
+// Used by:
+//   - Compiled by gpu_vulkan/build_and_audit.py ->
+//       gpu_vulkan/bin/attn_batched_gqa_bf16_{full,core13}.spv
+//   - Dispatched by engine/src/next_gen_runtime/backbone_ops/rotary_and_attention.rs
+//
+// Calls:
+//   - gpu_vulkan/backbone/gqa/gqa_attention_common.glsl
+
+#include "gqa_attention_common.glsl"
+
+BITLOCK_VK_DECLARE_LOCAL_SIZE_1D()
+
+layout(set = 0, binding = 0, std430) readonly buffer QueryBuf { uint data[]; } query_buf;
+layout(set = 0, binding = 1, std430) readonly buffer KeyCacheBuf { uint data[]; } key_cache_buf;
+layout(set = 0, binding = 2, std430) readonly buffer ValueCacheBuf { uint data[]; } value_cache_buf;
+layout(set = 0, binding = 3, std430) readonly buffer SeqPosBuf { uint data[]; } seq_pos_buf;
+layout(set = 0, binding = 4, std430) buffer OutputBuf { uint data[]; } output_buf;
+
+layout(push_constant) uniform AttnBatchedPush {
+    uint N_q;
+    uint N_kv;
+    uint n_q_heads;
+    uint n_kv_heads;
+    uint head_dim;        // even, <= 256
+    uint max_seq_len;
+    uint dtypes_packed;   // byte0=q_dt, byte1=kv_dt, byte2=out_dt (all BF16)
+    uint flags;           // bit0=is_causal(1), bit1=kv_layout_interleaved(0), bit2=use_pos_override, bit3=use_tree_mask
+    float scale;          // 1 / sqrt(head_dim)
+    uint pos_override;
+} push_consts;
+
+// Fixed 128-key tile keeps online-softmax tile boundaries identical across SpecId=5 workgroup sizes.
+shared uint s_query_pairs[128];
+shared uvec4 s_out_sticky[256];
+#if BITLOCK_VK_USE_INT64 == 1
+shared uvec4 s_score_acc[128];
+#endif
+const uint ATTN_PV_QUAD_SLOTS = (BITLOCK_VK_SPEC_LOCAL_SIZE_X >= 512u) ? 256u : 1u;
+shared uvec4 s_pv_quad[ATTN_PV_QUAD_SLOTS];
+
+void main() {
+    uint local_idx = gl_LocalInvocationID.x;
+    uint query_tok = gl_WorkGroupID.x;
+    uint query_head = gl_WorkGroupID.y;
+    uint head_dim = push_consts.head_dim;
+    if (query_tok >= push_consts.N_q || query_head >= push_consts.n_q_heads || head_dim == 0u || head_dim > 256u || push_consts.n_kv_heads == 0u) {
+        return;
+    }
+
+    bool use_tree_mask = (push_consts.flags & 8u) != 0u;
+    uint base_pos = ((push_consts.flags & 4u) != 0u) ? push_consts.pos_override : seq_pos_buf.data[0];
+    uint tree_ancestor_mask = 0xFFFFu;
+    if (use_tree_mask) {
+        uint mask_word = seq_pos_buf.data[push_consts.pos_override + 16u + (query_tok >> 1u)];
+        tree_ancestor_mask = (mask_word >> ((query_tok & 1u) * 16u)) & 0xFFFFu;
+    }
+    uint kv_len = use_tree_mask
+        ? min(base_pos + push_consts.N_q, push_consts.max_seq_len)
+        : min(base_pos + query_tok + 1u, push_consts.max_seq_len);
+
+    uint kv_group = max(push_consts.n_q_heads / push_consts.n_kv_heads, 1u);
+    uint kv_head = query_head / kv_group;
+    uint head_dim_pairs = head_dim >> 1u;
+    uint query_pair_base = (query_tok * push_consts.n_q_heads + query_head) * head_dim_pairs;
+    uint kv_head_pair_base = kv_head * push_consts.max_seq_len * head_dim_pairs;
+
+    if (kv_len == 0u) {
+        [[dont_unroll]]
+        for (uint pair_idx = local_idx; pair_idx < head_dim_pairs; pair_idx += BITLOCK_VK_SPEC_LOCAL_SIZE_X) {
+            output_buf.data[query_pair_base + pair_idx] = 0u;
+        }
+        return;
+    }
+
+    [[dont_unroll]]
+    for (uint pair_idx = local_idx; pair_idx < head_dim_pairs; pair_idx += BITLOCK_VK_SPEC_LOCAL_SIZE_X) {
+        s_query_pairs[pair_idx] = query_buf.data[query_pair_base + pair_idx];
+    }
+    barrier();
+
+    float max_run = ATTN_NEG_INF_F32;
+    float norm_run = 0.0;
+    uint scale_bits = floatBitsToUint(push_consts.scale);
+    bool scale_is_pow2 = ((scale_bits & 0x807FFFFFu) == 0u && scale_bits != 0u && scale_bits < 0x7F800000u);
+    int scale_exp_delta = int(scale_bits >> 23u) - 127;
+    uint tile_size = min(128u, BITLOCK_VK_SPEC_LOCAL_SIZE_X);
+
+    [[dont_unroll]]
+    for (uint key_tile_start = 0u; key_tile_start < kv_len; key_tile_start += tile_size) {
+        uint tile_cnt = min(tile_size, kv_len - key_tile_start);
+        bool is_last_tile = (key_tile_start + tile_size >= kv_len);
+        float my_score = ATTN_NEG_INF_F32;
+
+#if BITLOCK_VK_USE_INT64 == 1
+        {
+            uint sg_lane = gl_SubgroupInvocationID;
+            uint sg_size = gl_SubgroupSize;
+            uint sg_id = gl_SubgroupID;
+            uint sg_cnt = gl_NumSubgroups;
+            bool fits_two_pair_cache = (head_dim_pairs <= (sg_size << 1u));
+
+            [[dont_unroll]]
+            for (uint tile_pos = sg_id; tile_pos < tile_cnt; tile_pos += sg_cnt) {
+                uint key_pair_base = kv_head_pair_base + (key_tile_start + tile_pos) * head_dim_pairs;
+                uint max_prod_exp = 0u;
+                uint any_nonfin = 0u;
+                uint cached_q_pair0 = 0u, cached_k_pair0 = 0u;
+                uint cached_q_pair1 = 0u, cached_k_pair1 = 0u;
+                uint iter_idx = 0u;
+                [[dont_unroll]]
+                for (uint pair_idx = sg_lane; pair_idx < head_dim_pairs; pair_idx += sg_size) {
+                    uint q_pair = s_query_pairs[pair_idx];
+                    uint k_pair = key_cache_buf.data[key_pair_base + pair_idx];
+                    if (iter_idx == 0u) {
+                        cached_q_pair0 = q_pair;
+                        cached_k_pair0 = k_pair;
+                    } else if (iter_idx == 1u) {
+                        cached_q_pair1 = q_pair;
+                        cached_k_pair1 = k_pair;
+                    }
+                    iter_idx += 1u;
+                    uint q_mag0 = q_pair & 0x7FFFu;
+                    uint k_mag0 = k_pair & 0x7FFFu;
+                    if (q_mag0 >= 0x7F80u || k_mag0 >= 0x7F80u) {
+                        any_nonfin = 1u;
+                    } else if (q_mag0 != 0u && k_mag0 != 0u) {
+                        max_prod_exp = max(max_prod_exp, max(q_mag0 >> 7u, 1u) + max(k_mag0 >> 7u, 1u));
+                    }
+                    uint q_mag1 = (q_pair >> 16u) & 0x7FFFu;
+                    uint k_mag1 = (k_pair >> 16u) & 0x7FFFu;
+                    if (q_mag1 >= 0x7F80u || k_mag1 >= 0x7F80u) {
+                        any_nonfin = 1u;
+                    } else if (q_mag1 != 0u && k_mag1 != 0u) {
+                        max_prod_exp = max(max_prod_exp, max(q_mag1 >> 7u, 1u) + max(k_mag1 >> 7u, 1u));
+                    }
+                }
+                uint sg_max_exp = subgroupMax(max_prod_exp);
+                uint sg_nonfin = subgroupOr(any_nonfin);
+
+                StickyAccI64 dot_acc = sticky_acc_i64_zero();
+                if (sg_nonfin == 0u && sg_max_exp > 0u) {
+                    int max_exp_i = int(sg_max_exp);
+                    int64_t sum64_hi = int64_t(0);
+                    int64_t sum64_lo = int64_t(0);
+                    StickyAccI64 slow_acc = sticky_acc_i64_zero();
+                    uint any_slow = 0u;
+                    uint iter2 = 0u;
+                    [[dont_unroll]]
+                    for (uint pair_idx = sg_lane; pair_idx < head_dim_pairs; pair_idx += sg_size) {
+                        uint q_pair = fits_two_pair_cache
+                            ? ((iter2 == 0u) ? cached_q_pair0 : cached_q_pair1)
+                            : s_query_pairs[pair_idx];
+                        uint k_pair = fits_two_pair_cache
+                            ? ((iter2 == 0u) ? cached_k_pair0 : cached_k_pair1)
+                            : key_cache_buf.data[key_pair_base + pair_idx];
+                        iter2 += 1u;
+                        [[dont_unroll]]
+                        for (uint half_idx = 0u; half_idx < 2u; ++half_idx) {
+                            uint q16 = (half_idx == 0u) ? (q_pair & 0xFFFFu) : (q_pair >> 16u);
+                            uint k16 = (half_idx == 0u) ? (k_pair & 0xFFFFu) : (k_pair >> 16u);
+                            uint q_mag = q16 & 0x7FFFu;
+                            uint k_mag = k16 & 0x7FFFu;
+                            if (q_mag != 0u && k_mag != 0u) {
+                                uint q_exp_raw = q_mag >> 7u;
+                                uint k_exp_raw = k_mag >> 7u;
+                                int prod_exp = int(max(q_exp_raw, 1u)) + int(max(k_exp_raw, 1u));
+                                uint q_sig = (q_exp_raw == 0u) ? (q_mag & 0x7Fu) : (0x80u | (q_mag & 0x7Fu));
+                                uint k_sig = (k_exp_raw == 0u) ? (k_mag & 0x7Fu) : (0x80u | (k_mag & 0x7Fu));
+                                int signed_prod = (((q16 ^ k16) & 0x8000u) != 0u)
+                                    ? -int(q_sig * k_sig)
+                                    : int(q_sig * k_sig);
+                                int exp_shift = max_exp_i - prod_exp;
+                                if (exp_shift <= 32) {
+                                    sum64_hi += int64_t(signed_prod) << uint(32 - exp_shift);
+                                } else if (exp_shift <= 64) {
+                                    sum64_lo += int64_t(signed_prod) << uint(64 - exp_shift);
+                                } else {
+                                    any_slow = 1u;
+                                    StickyAccI64 tail_term = StickyAccI64(int64_t(signed_prod), prod_exp - 268);
+                                    slow_acc = (slow_acc.acc == int64_t(0)) ? tail_term : sticky_acc_i64_merge(slow_acc, tail_term);
+                                }
+                            }
+                        }
+                    }
+                    int64_t sg_hi = subgroupAdd(sum64_hi);
+                    int64_t sg_lo = (subgroupOr(uint(sum64_lo != int64_t(0))) != 0u) ? subgroupAdd(sum64_lo) : int64_t(0);
+                    uint sg_sl = subgroupOr(any_slow);
+                    // Unified single-site sticky_acc_i64_merge: lockstep subgroup shuffle for slow_acc (when sg_sl != 0),
+                    // then lane-0 merge of sg_hi & sg_lo (sg_sl & shuf_st are subgroup-uniform).
+                    uint shuf_st = (sg_sl != 0u) ? 1u : sg_size;
+                    uint limb_idx = 0u;
+                    [[dont_unroll]]
+                    while (shuf_st < sg_size || (subgroupElect() && limb_idx < 2u)) {
+                        StickyAccI64 add_acc;
+                        if (shuf_st < sg_size) {
+                            uvec2 pu = bitlock_i64_to_uvec2(slow_acc.acc);
+                            add_acc = StickyAccI64(
+                                bitlock_i64_from_uvec2(uvec2(subgroupShuffleXor(pu.x, shuf_st), subgroupShuffleXor(pu.y, shuf_st))),
+                                int(subgroupShuffleXor(uint(slow_acc.exp2), shuf_st))
+                            );
+                            shuf_st <<= 1u;
+                        } else {
+                            int64_t limb_val = (limb_idx == 0u) ? sg_hi : sg_lo;
+                            int limb_exp = (limb_idx == 0u) ? (max_exp_i - 300) : (max_exp_i - 332);
+                            add_acc = sticky_acc_i64_from_i64(limb_val, limb_exp);
+                            limb_idx += 1u;
+                        }
+                        if (add_acc.acc != int64_t(0)) {
+                            slow_acc = (slow_acc.acc == int64_t(0)) ? add_acc : sticky_acc_i64_merge(slow_acc, add_acc);
+                        }
+                    }
+                    dot_acc = slow_acc;
+                }
+                if (subgroupElect()) {
+                    s_score_acc[tile_pos] = attn_pack_sticky_uvec4(dot_acc, (sg_nonfin != 0u) ? 0x7FC12345u : 0u, 0u);
+                }
+            }
+            barrier();
+        }
+        if (local_idx < tile_cnt) {
+            StickyAccI64 dot_acc;
+            uint dot_nonfin, dot_zero_neg;
+            attn_unpack_sticky_uvec4(s_score_acc[local_idx], dot_acc, dot_nonfin, dot_zero_neg);
+            if (dot_nonfin != 0u) {
+                // Non-finite Q or K: exact IEEE-754 fold over non-finite Q*K terms (finite terms cannot alter Inf/NaN).
+                uint key_pair_base = kv_head_pair_base + (key_tile_start + local_idx) * head_dim_pairs;
+                dot_nonfin = 0u;
+                [[dont_unroll]]
+                for (uint dim_idx = 0u; dim_idx < head_dim; ++dim_idx) {
+                    uint hsh = (dim_idx & 1u) << 4u;
+                    uint q16 = (s_query_pairs[dim_idx >> 1u] >> hsh) & 0xFFFFu;
+                    uint k16 = (key_cache_buf.data[key_pair_base + (dim_idx >> 1u)] >> hsh) & 0xFFFFu;
+                    if ((q16 & 0x7FFFu) >= 0x7F80u || (k16 & 0x7FFFu) >= 0x7F80u) {
+                        uint prod_nonfin = ieee_nonfin_mul_bits_int(bf16_to_f32_bits_int(q16), bf16_to_f32_bits_int(k16));
+                        dot_nonfin = ieee_nonfin_add_bits_int(dot_nonfin, prod_nonfin);
+                    }
+                }
+                float dot_val = uintBitsToFloat(dot_nonfin);
+                my_score = scale_is_pow2 ? dot_val : attn_mul_f32_precise(dot_val, push_consts.scale);
+            } else {
+                if (scale_is_pow2 && dot_acc.acc != int64_t(0)) {
+                    dot_acc.exp2 += scale_exp_delta;
+                }
+                float dot_val = uintBitsToFloat(attn_encode_sticky_i64_f32(dot_acc, 0u, 0u));
+                my_score = scale_is_pow2 ? dot_val : attn_mul_f32_precise(dot_val, push_consts.scale);
+            }
+        }
+#else
+        if (local_idx < tile_cnt) {
+            StickyAccI64 dot_acc = sticky_acc_i64_zero();
+            uint dot_nonfin = 0u;
+            uint dot_zero_neg = 0u;
+            uint key_pair_base = kv_head_pair_base + (key_tile_start + local_idx) * head_dim_pairs;
+            [[dont_unroll]]
+            for (uint dim_idx = 0u; dim_idx < head_dim; ++dim_idx) {
+                uint hsh = (dim_idx & 1u) << 4u;
+                uint q16 = (s_query_pairs[dim_idx >> 1u] >> hsh) & 0xFFFFu;
+                uint k16 = (key_cache_buf.data[key_pair_base + (dim_idx >> 1u)] >> hsh) & 0xFFFFu;
+                attn_accum_bf16_prod_bits(q16, k16, dot_acc, dot_nonfin, dot_zero_neg);
+            }
+            if (scale_is_pow2 && dot_nonfin == 0u && !bitlock_i64_is_zero(dot_acc.acc)) {
+                dot_acc.exp2 += scale_exp_delta;
+            }
+            float dot_val = uintBitsToFloat(attn_encode_sticky_i64_f32(dot_acc, dot_nonfin, dot_zero_neg));
+            if (scale_is_pow2) {
+                my_score = dot_val;
+            } else {
+                precise float scaled_score = dot_val * push_consts.scale;
+                my_score = scaled_score;
+            }
+        }
+#endif
+
+        bool tree_key_masked = false;
+        if (use_tree_mask && local_idx < tile_cnt) {
+            uint key_pos = key_tile_start + local_idx;
+            if (key_pos >= base_pos && (((tree_ancestor_mask >> (key_pos - base_pos)) & 1u) == 0u)) {
+                my_score = ATTN_NEG_INF_F32;
+                tree_key_masked = true;
+            }
+        }
+
+        float tile_max = attn_wg_max_f32(my_score, local_idx);
+        float max_new = max(max_run, tile_max);
+        float alpha = (key_tile_start > 0u) ? exp(max_run - max_new) : 0.0;
+        uint alpha_bits = floatBitsToUint(alpha);
+        float my_prob = (local_idx < tile_cnt && !tree_key_masked) ? exp(my_score - max_new) : 0.0;
+        uint my_prob_bits = floatBitsToUint(my_prob);
+        if (local_idx < tile_cnt) {
+            s_scores_bits[local_idx] = my_prob_bits;
+        }
+
+        float norm_tile = attn_compute_softmax_tile_sum_f32(my_prob_bits, local_idx, tile_cnt);
+        precise float norm_scaled = norm_run * alpha;
+        precise float norm_next = norm_scaled + norm_tile;
+        norm_run = (key_tile_start == 0u) ? norm_tile : norm_next;
+        max_run = max_new;
+
+        uint inv_norm_bits = 0u;
+        if (is_last_tile) {
+            float inv_norm = (norm_run > 0.0) ? (1.0 / norm_run) : 0.0;
+            inv_norm_bits = floatBitsToUint(inv_norm);
+        }
+
+        bool pv_hd64 = (head_dim <= 64u);
+        uint pv_stride = pv_hd64 ? 64u : 128u;
+        uint pv_shift = pv_hd64 ? 6u : 7u;
+        uint pv_mask = pv_stride - 1u;
+        bool pv_split4 = (head_dim <= 128u) && (BITLOCK_VK_SPEC_LOCAL_SIZE_X >= (pv_stride << 2u));
+        bool pv_split2 = (head_dim <= 128u) && (BITLOCK_VK_SPEC_LOCAL_SIZE_X >= (pv_stride << 1u)) && !pv_split4;
+        bool pv_split = pv_split4 || pv_split2;
+        uint pv_t_start = pv_split ? (local_idx >> pv_shift) : 0u;
+        uint pv_t_step = pv_split4 ? 4u : (pv_split2 ? 2u : 1u);
+        uint pv_limit = pv_split4 ? (pv_stride << 2u) : (pv_stride << 1u);
+        uint pv_d_start = pv_split ? ((local_idx < pv_limit) ? (local_idx & pv_mask) : head_dim) : local_idx;
+        uint pv_d_step = pv_split ? pv_stride : BITLOCK_VK_SPEC_LOCAL_SIZE_X;
+
+        StickyAccI64 head0_acc = sticky_acc_i64_zero();
+        uint head0_nonfin = 0u;
+        uint head0_zero_neg = 0u;
+
+        [[dont_unroll]]
+        for (uint dim_idx = pv_d_start; dim_idx < head_dim; dim_idx += pv_d_step) {
+            StickyAccI64 pv_acc = sticky_acc_i64_zero();
+            uint pv_nonfin = 0u;
+            uint pv_zero_neg = 0u;
+            if (key_tile_start > 0u && pv_t_start == 0u) {
+                attn_unpack_sticky_uvec4(s_out_sticky[dim_idx], pv_acc, pv_nonfin, pv_zero_neg);
+                attn_scale_sticky_i64(pv_acc, pv_nonfin, pv_zero_neg, alpha_bits);
+            }
+            uint dim_half_shift = (dim_idx & 1u) << 4u;
+            uint val_word_step = head_dim_pairs * pv_t_step;
+            uint val_word_base = kv_head_pair_base + (key_tile_start + pv_t_start) * head_dim_pairs + (dim_idx >> 1u);
+#if BITLOCK_VK_USE_INT64 == 1
+            uint value_any_slow = 0u;
+            uint max_pv_exp = 0u;
+            uint val_word_idx = val_word_base;
+            [[dont_unroll]]
+            for (uint tile_pos = pv_t_start; tile_pos < tile_cnt; tile_pos += pv_t_step) {
+                uint prob_bits = s_scores_bits[tile_pos];
+                uint val16 = (value_cache_buf.data[val_word_idx] >> dim_half_shift) & 0xFFFFu;
+                val_word_idx += val_word_step;
+                uint prob_mag = prob_bits & 0x7FFFFFFFu;
+                uint val_mag = val16 & 0x7FFFu;
+                if (prob_mag >= 0x7F800000u || val_mag >= 0x7F80u) {
+                    value_any_slow = 1u;
+                } else if (prob_mag != 0u && val_mag != 0u) {
+                    max_pv_exp = max(max_pv_exp, max(prob_mag >> 23u, 1u) + max(val_mag >> 7u, 1u));
+                }
+            }
+            if (value_any_slow == 0u && max_pv_exp > 0u) {
+                int max_pv_exp_i = int(max_pv_exp);
+                int64_t sum64_hi = int64_t(0);
+                int64_t sum64_lo = int64_t(0);
+                uint val_word_idx2 = val_word_base;
+                [[dont_unroll]]
+                for (uint tile_pos = pv_t_start; tile_pos < tile_cnt; tile_pos += pv_t_step) {
+                    uint prob_bits = s_scores_bits[tile_pos];
+                    uint val16 = (value_cache_buf.data[val_word_idx2] >> dim_half_shift) & 0xFFFFu;
+                    val_word_idx2 += val_word_step;
+                    uint prob_mag = prob_bits & 0x7FFFFFFFu;
+                    uint val_mag = val16 & 0x7FFFu;
+                    if (prob_mag != 0u && val_mag != 0u) {
+                        uint prob_exp_raw = prob_mag >> 23u;
+                        uint val_exp_raw = val_mag >> 7u;
+                        int prod_exp = int(max(prob_exp_raw, 1u)) + int(max(val_exp_raw, 1u));
+                        int exp_shift = max_pv_exp_i - prod_exp;
+                        uint prob_mant24 = (prob_exp_raw == 0u) ? (prob_mag & 0x7FFFFFu) : (0x800000u | (prob_mag & 0x7FFFFFu));
+                        uint val_mant8 = (val_exp_raw == 0u) ? (val_mag & 0x7Fu) : (0x80u | (val_mag & 0x7Fu));
+                        int64_t prod64 = int64_t(uint64_t(prob_mant24 * val_mant8));
+                        bool is_neg = (((prob_bits >> 16u) ^ val16) & 0x8000u) != 0u;
+                        int64_t signed_prod = is_neg ? -prod64 : prod64;
+                        if (exp_shift <= 21) {
+                            sum64_hi += signed_prod << uint(21 - exp_shift);
+                        } else if (exp_shift <= 43) {
+                            sum64_lo += signed_prod << uint(43 - exp_shift);
+                        } else if (pv_nonfin == 0u) {
+                            // |signed_prod| = prob_mant24 * val_mant8 < 2^32 < 2^61, non-zero.
+                            StickyAccI64 tail_term = StickyAccI64(signed_prod, prod_exp - 284);
+                            pv_acc = (pv_acc.acc == int64_t(0)) ? tail_term : sticky_acc_i64_merge(pv_acc, tail_term);
+                            pv_zero_neg = 0u;
+                        }
+                    }
+                }
+                if (pv_nonfin == 0u) {
+                    [[dont_unroll]]
+                    for (uint limb_idx = 0u; limb_idx < 2u; ++limb_idx) {
+                        int64_t limb_sum = (limb_idx == 0u) ? sum64_hi : sum64_lo;
+                        int limb_exp2 = (limb_idx == 0u) ? (max_pv_exp_i - 305) : (max_pv_exp_i - 327);
+                        if (limb_sum != int64_t(0)) {
+                            StickyAccI64 limb_acc = sticky_acc_i64_from_i64(limb_sum, limb_exp2);
+                            pv_acc = (pv_acc.acc == int64_t(0)) ? limb_acc : sticky_acc_i64_merge(pv_acc, limb_acc);
+                            pv_zero_neg = 0u;
+                        }
+                    }
+                }
+            }
+            if (value_any_slow != 0u) {
+                // Non-finite tile: exact IEEE-754 fold over non-finite P*V terms (finite terms cannot alter Inf/NaN).
+                uint val_word_idx_fb = val_word_base;
+                [[dont_unroll]]
+                for (uint tile_pos = pv_t_start; tile_pos < tile_cnt; tile_pos += pv_t_step) {
+                    uint prob_bits = s_scores_bits[tile_pos];
+                    uint val16 = (value_cache_buf.data[val_word_idx_fb] >> dim_half_shift) & 0xFFFFu;
+                    val_word_idx_fb += val_word_step;
+                    if ((prob_bits & 0x7FFFFFFFu) >= 0x7F800000u || (val16 & 0x7FFFu) >= 0x7F80u) {
+                        uint prod_nonfin = ieee_nonfin_mul_bits_int(prob_bits, bf16_to_f32_bits_int(val16));
+                        pv_nonfin = ieee_nonfin_add_bits_int(pv_nonfin, prod_nonfin);
+                    }
+                }
+                pv_acc = sticky_acc_i64_zero();
+                pv_zero_neg = 0u;
+            }
+#else
+            {
+                uint val_word_idx_fb = val_word_base;
+                [[dont_unroll]]
+                for (uint tile_pos = pv_t_start; tile_pos < tile_cnt; tile_pos += pv_t_step) {
+                    uint val16 = (value_cache_buf.data[val_word_idx_fb] >> dim_half_shift) & 0xFFFFu;
+                    val_word_idx_fb += val_word_step;
+                    attn_accum_f32_bf16_prod_bits(s_scores_bits[tile_pos], val16, pv_acc, pv_nonfin, pv_zero_neg);
+                }
+            }
+#endif
+            if (pv_split) {
+                if (pv_t_start == 1u) {
+                    s_out_sticky[pv_stride + dim_idx] = attn_pack_sticky_uvec4(pv_acc, pv_nonfin, pv_zero_neg);
+                } else if (pv_t_start == 2u) {
+                    if (pv_hd64) {
+                        s_out_sticky[128u + dim_idx] = attn_pack_sticky_uvec4(pv_acc, pv_nonfin, pv_zero_neg);
+                    } else if (ATTN_PV_QUAD_SLOTS > 1u) {
+                        s_pv_quad[dim_idx] = attn_pack_sticky_uvec4(pv_acc, pv_nonfin, pv_zero_neg);
+                    }
+                } else if (pv_t_start == 3u) {
+                    if (pv_hd64) {
+                        s_out_sticky[192u + dim_idx] = attn_pack_sticky_uvec4(pv_acc, pv_nonfin, pv_zero_neg);
+                    } else if (ATTN_PV_QUAD_SLOTS > 1u) {
+                        s_pv_quad[128u + dim_idx] = attn_pack_sticky_uvec4(pv_acc, pv_nonfin, pv_zero_neg);
+                    }
+                } else {
+                    head0_acc = pv_acc;
+                    head0_nonfin = pv_nonfin;
+                    head0_zero_neg = pv_zero_neg;
+                }
+            } else {
+                s_out_sticky[dim_idx] = attn_pack_sticky_uvec4(pv_acc, pv_nonfin, pv_zero_neg);
+            }
+        }
+        if (pv_split) {
+            barrier();
+            if (pv_t_start == 0u && pv_d_start < head_dim) {
+                uint dim_idx = pv_d_start;
+                uint num_parts = pv_split4 ? 3u : 1u;
+                [[dont_unroll]]
+                for (uint part_idx = 0u; part_idx < num_parts; ++part_idx) {
+                    uvec4 part_word;
+                    if (part_idx == 0u) {
+                        part_word = s_out_sticky[pv_stride + dim_idx];
+                    } else if (part_idx == 1u) {
+                        part_word = pv_hd64 ? s_out_sticky[128u + dim_idx] : ((ATTN_PV_QUAD_SLOTS > 1u) ? s_pv_quad[dim_idx] : uvec4(0u));
+                    } else {
+                        part_word = pv_hd64 ? s_out_sticky[192u + dim_idx] : ((ATTN_PV_QUAD_SLOTS > 1u) ? s_pv_quad[128u + dim_idx] : uvec4(0u));
+                    }
+                    StickyAccI64 part_acc;
+                    uint part_nonfin, part_zero_neg;
+                    attn_unpack_sticky_uvec4(part_word, part_acc, part_nonfin, part_zero_neg);
+                    attn_merge_sticky_state(head0_acc, head0_nonfin, head0_zero_neg, part_acc, part_nonfin, part_zero_neg);
+                }
+                if (!is_last_tile) {
+                    s_out_sticky[dim_idx] = attn_pack_sticky_uvec4(head0_acc, head0_nonfin, head0_zero_neg);
+                }
+            }
+        }
+        if (is_last_tile) {
+            [[dont_unroll]]
+            for (uint dim_idx = local_idx; dim_idx < head_dim; dim_idx += BITLOCK_VK_SPEC_LOCAL_SIZE_X) {
+                StickyAccI64 final_acc;
+                uint final_nonfin, final_zero_neg;
+                if (pv_split) {
+                    final_acc = head0_acc;
+                    final_nonfin = head0_nonfin;
+                    final_zero_neg = head0_zero_neg;
+                } else {
+                    attn_unpack_sticky_uvec4(s_out_sticky[dim_idx], final_acc, final_nonfin, final_zero_neg);
+                }
+                attn_scale_sticky_i64(final_acc, final_nonfin, final_zero_neg, inv_norm_bits);
+                uint encoded_bf16 = attn_encode_sticky_i64_bf16(final_acc, final_nonfin, final_zero_neg);
+                uint partner_bf16 = subgroupShuffleXor(encoded_bf16, 1u);
+                if ((local_idx & 1u) == 0u) {
+                    output_buf.data[query_pair_base + (dim_idx >> 1u)] =
+                        (encoded_bf16 & 0xFFFFu) | ((partner_bf16 & 0xFFFFu) << 16u);
+                }
+            }
+        }
+        if (!is_last_tile) {
+            barrier();
+        }
+    }
+}

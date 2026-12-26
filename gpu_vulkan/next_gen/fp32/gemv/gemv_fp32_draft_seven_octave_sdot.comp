@@ -1,0 +1,224 @@
+// SPDX-License-Identifier: Apache-2.0
+// Tier B Subgroup-Agnostic Tier-1 OpSDot Draft GEMV for FP32 Seven-Octave Split-Draft (FormatId = 12).
+//   - Works across ALL subgroup sizes S in {8, 16, 32, 64} (Core Rule 16).
+//   - Parallel K-striped workgroup (`num_stripes = SPEC_LOCAL_SIZE_X / 16` x 16 rows: 100% threads active!),
+//     coalesced 1x activation load + ping-pong `smem_act_max`, 1-cycle OpSDot (`dotPacked4x8EXT`),
+//     and 2-VGPR `draft_bfp30_merge` inside the K-loop (matching Wave32 Tier-1 Draft).
+//   - 0 OpTypeFloat, 0 OpCapability Int64, 0 spills, Pre-Sched VGPRs <= 48, ISA < 24 KB.
+#version 460
+#extension GL_KHR_shader_subgroup_basic      : require
+#extension GL_EXT_integer_dot_product        : require
+#extension GL_EXT_control_flow_attributes    : require
+
+#include "subtractive_seven_octave_abi.glsl"
+#include "draft_bfp30_merge.glsl"
+#include "sticky_u128_uvec4.glsl"
+#include "fp32_seven_octave_common.glsl"
+
+NEXTGEN_DECLARE_LOCAL_SIZE_1D();
+
+layout(std430, binding = 0) readonly  buffer PrimaryWeightBuffer   { uint data[]; } primary_weight_buf;
+layout(std430, binding = 1) readonly  buffer UnusedSecondaryBuffer { uint data[]; } secondary_weight_buf;
+layout(std430, binding = 2) readonly  buffer RawActivationBuffer   { uint data[]; } activation_buf;
+layout(std430, binding = 3) readonly  buffer BiasScaleBuffer       { uint data[]; } bias_buf;
+layout(std430, binding = 4) writeonly buffer OutputBuffer          { uint data[]; } out_buf;
+layout(std430, binding = 5) readonly  buffer AuxiliaryIndexBuffer  { uint data[]; } aux_index_buf;
+
+// 2,176 B LDS total:
+//   - smem_act_s8[16 * 16]: per-stripe sliced activation words (1,024 B)
+//   - smem_act_max[2 * 16]: ping-pong per-stripe max exponent (128 B)
+//   - smem_mant[16 * 16], smem_exp[16 * 16]: final K-stripe reduction (2,048 B -> 3,200 B total <= 16,384 B)
+shared uint smem_act_s8[16u * 16u];
+shared int  smem_act_max[2u * 16u];
+shared int  smem_mant[16u * 16u];
+shared int  smem_exp[16u * 16u];
+
+uint slice_4_fp32_to_packed_s8(uvec4 raw_a, int act_max_exp) {
+    uint packed = 0u;
+    [[unroll]] for (uint i = 0u; i < 4u; ++i) {
+        uint bits = (i == 0u) ? raw_a.x : ((i == 1u) ? raw_a.y : ((i == 2u) ? raw_a.z : raw_a.w));
+        uint raw_exp = (bits >> 23u) & 0xFFu;
+        int q = 0;
+        if (raw_exp != 0u && raw_exp < 255u) {
+            int delta = act_max_exp - int(raw_exp);
+            if (delta >= 0 && delta <= 6) {
+                uint sig7 = (0x80u | ((bits >> 16u) & 0x7Fu)) >> uint(delta + 1);
+                q = ((bits & 0x80000000u) != 0u) ? -int(sig7) : int(sig7);
+            }
+        }
+        packed |= (uint(q) & 0xFFu) << (i << 3u);
+    }
+    return packed;
+}
+
+void main() {
+    uint row_tile_idx = gl_WorkGroupID.x;
+    uint tok_idx      = gl_WorkGroupID.z;
+    if (row_tile_idx >= pc.num_m_tiles || tok_idx >= pc.N) return;
+
+    uint tid         = gl_LocalInvocationID.x;
+    uint r_loc       = tid & 15u;
+    uint k_stripe    = tid >> 4u;
+    uint num_stripes = min(max(SPEC_LOCAL_SIZE_X >> 4u, 1u), 16u);
+    uint global_row  = (row_tile_idx << 4u) + r_loc;
+    uint row_limit   = min(16u, pc.M - (row_tile_idx << 4u));
+    bool lane_active = (k_stripe < num_stripes);
+    bool row_valid   = lane_active && (r_loc < row_limit);
+
+    if (tid < 32u) smem_act_max[tid] = 0;
+    barrier();
+
+    uint group_k_blocks     = max(pc.group_k_blocks, 1u);
+    uint group_mask         = group_k_blocks - 1u;
+    uint group_shift        = uint(findLSB(group_k_blocks));
+    uint num_groups_per_row = (pc.num_blk64 + group_k_blocks - 1u) >> group_shift;
+    bool has_non_primary    = (pc.flags & PC_FLAG_SUBTRACTIVE_HAS_NON_PRIMARY_MODES) != 0u;
+    uint tile_off_row_base  = pc.buf1_tile_off_u32 + row_tile_idx * pc.num_blk64;
+    uint act_row_stride     = (pc.act_xT_u32 != 0u) ? pc.act_xT_u32 : pc.K;
+    uint act_token_base     = (pc.token_offset + tok_idx) * act_row_stride;
+    uint anchor_words_grp   = (row_limit + 1u) >> 1u;
+
+    int acc_mant = 0;
+    int acc_exp  = 0;
+    uint ping = 0u;
+
+    [[dont_unroll]] for (uint blk_base = 0u; blk_base < pc.num_blk64; blk_base += num_stripes) {
+        uint blk_idx = blk_base + k_stripe;
+        bool blk_valid = lane_active && (blk_idx < pc.num_blk64);
+        uint ping_off = ping * 16u;
+        uint next_ping_off = (1u - ping) * 16u;
+
+        // 1. Coalesced 1x activation load (16 threads x 4 FP32 = 64 cols per stripe) + parallel max_exp
+        uvec4 my_act_raw = uvec4(0u);
+        if (blk_valid) {
+            uint col0  = (blk_idx << 6u) + (r_loc << 2u);
+            uint a_idx = act_token_base + col0;
+            my_act_raw = uvec4(
+                (col0 + 0u < pc.K) ? activation_buf.data[a_idx + 0u] : 0u,
+                (col0 + 1u < pc.K) ? activation_buf.data[a_idx + 1u] : 0u,
+                (col0 + 2u < pc.K) ? activation_buf.data[a_idx + 2u] : 0u,
+                (col0 + 3u < pc.K) ? activation_buf.data[a_idx + 3u] : 0u
+            );
+            int lmax = 0;
+            [[unroll]] for (uint i = 0u; i < 4u; ++i) {
+                uint b = (i == 0u) ? my_act_raw.x : ((i == 1u) ? my_act_raw.y : ((i == 2u) ? my_act_raw.z : my_act_raw.w));
+                uint ex = (b >> 23u) & 0xFFu;
+                if (ex != 0u && ex < 255u) lmax = max(lmax, int(ex));
+            }
+            if (lmax > 0) atomicMax(smem_act_max[ping_off + k_stripe], lmax);
+        }
+        if (lane_active && r_loc == 0u) {
+            smem_act_max[next_ping_off + k_stripe] = 0;
+        }
+        barrier();
+
+        int act_max_exp = lane_active ? smem_act_max[ping_off + k_stripe] : 0;
+        if (blk_valid && act_max_exp > 0) {
+            smem_act_s8[k_stripe * 16u + r_loc] = slice_4_fp32_to_packed_s8(my_act_raw, act_max_exp);
+        }
+        barrier();
+
+        // 2. Parallel 16-row OpSDot over 64 columns with 2-VGPR draft_bfp30_merge
+        if (blk_valid && row_valid && act_max_exp > 0) {
+            uint group_hdr_blk = blk_idx & ~group_mask;
+            uint sb_mode = FP32_SUPERBLOCK_MODE_PRIMARY_DENSE;
+            if (has_non_primary) {
+                uint glin = row_tile_idx * num_groups_per_row + (group_hdr_blk >> group_shift);
+                uint mw   = primary_weight_buf.data[pc.aux_word_offset + (glin >> 4u)];
+                sb_mode   = (mw >> ((glin & 15u) << 1u)) & 3u;
+            }
+            if (sb_mode != FP32_SUPERBLOCK_MODE_SPARSE_ONLY) {
+                uint col_limit = min(64u, pc.K - (blk_idx << 6u));
+                uint valid_cnt = row_limit * col_limit;
+                uint off1 = primary_weight_buf.data[tile_off_row_base + blk_idx];
+                uint nxt1 = primary_weight_buf.data[tile_off_row_base + blk_idx + 1u];
+                uint ghdr = primary_weight_buf.data[tile_off_row_base + group_hdr_blk];
+                uint hw   = (sb_mode == FP32_SUPERBLOCK_MODE_DUAL_DENSE) ? (anchor_words_grp * 2u) : anchor_words_grp;
+                uint bw   = (sb_mode == FP32_SUPERBLOCK_MODE_DUAL_DENSE) ? ((valid_cnt + 31u) >> 5u) : 0u;
+                uint dw   = (valid_cnt + 3u) >> 2u;
+                uint thw  = ((blk_idx & group_mask) == 0u) ? hw : 0u;
+                if (off1 + thw + bw + dw <= nxt1) {
+                    uint aw = primary_weight_buf.data[pc.buf1_tiles_data_u32 + ghdr + (r_loc >> 1u)];
+                    uint au = (aw >> ((r_loc & 1u) << 4u)) & 0xFFFFu;
+                    if (au != FP32_EMPTY_ROW_ANCHOR) {
+                        uint band_sel_base = pc.buf1_tiles_data_u32 + off1 + thw;
+                        uint body_base     = band_sel_base + bw;
+                        uint act_s8_base   = k_stripe * 16u;
+                        int dot_acc = 0;
+                        if (row_limit == 16u && col_limit == 64u) {
+                            [[dont_unroll]] for (uint kh = 0u; kh < 2u; ++kh) {
+                                uint bmask = (sb_mode == FP32_SUPERBLOCK_MODE_DUAL_DENSE)
+                                           ? primary_weight_buf.data[band_sel_base + kh * 16u + r_loc] : 0u;
+                                uint rbase = body_base + (kh * 16u + r_loc) * 8u;
+                                [[unroll]] for (uint q = 0u; q < 8u; ++q) {
+                                    uint w_s8 = fp32_draft_word_to_packed_4x8(primary_weight_buf.data[rbase + q]);
+                                    if (sb_mode == FP32_SUPERBLOCK_MODE_DUAL_DENSE) {
+                                        uint sel4 = (bmask >> (q << 2u)) & 0xFu;
+                                        uint km = ((sel4 & 1u) == 0u ? 0x000000FFu : 0u)
+                                                | ((sel4 & 2u) == 0u ? 0x0000FF00u : 0u)
+                                                | ((sel4 & 4u) == 0u ? 0x00FF0000u : 0u)
+                                                | ((sel4 & 8u) == 0u ? 0xFF000000u : 0u);
+                                        w_s8 &= km;
+                                    }
+                                    dot_acc += dotPacked4x8EXT(int(w_s8), int(smem_act_s8[act_s8_base + kh * 8u + q]));
+                                }
+                            }
+                        } else {
+                            uint half0_cols = min(col_limit, 32u);
+                            uint half1_cols = (col_limit > 32u) ? (col_limit - 32u) : 0u;
+                            [[dont_unroll]] for (uint q = 0u; q < 16u; ++q) {
+                                uint c0 = q << 2u;
+                                if (c0 >= col_limit) break;
+                                uint w_s8 = 0u;
+                                [[unroll]] for (uint e = 0u; e < 4u; ++e) {
+                                    uint c = c0 + e;
+                                    if (c < col_limit) {
+                                        uint eidx = (c < 32u) ? (r_loc * half0_cols + c)
+                                                              : (row_limit * half0_cols + r_loc * half1_cols + (c - 32u));
+                                        uint bid = (sb_mode == FP32_SUPERBLOCK_MODE_DUAL_DENSE)
+                                                 ? ((primary_weight_buf.data[band_sel_base + (eidx >> 5u)] >> (eidx & 31u)) & 1u) : 0u;
+                                        if (bid == 0u) {
+                                            uint db = (primary_weight_buf.data[body_base + (eidx >> 2u)] >> ((eidx & 3u) << 3u)) & 0xFFu;
+                                            int qv = fp32_draft_byte_to_sint8(db);
+                                            w_s8 |= (uint(qv) & 0xFFu) << (e << 3u);
+                                        }
+                                    }
+                                }
+                                dot_acc += dotPacked4x8EXT(int(w_s8), int(smem_act_s8[act_s8_base + q]));
+                            }
+                        }
+                        if (dot_acc != 0) {
+                            int pexp = (int(au) - FP32_ANCHOR_EXP_BIAS - 133) + (act_max_exp - 133);
+                            draft_bfp30_merge(acc_mant, acc_exp, dot_acc, pexp);
+                        }
+                    }
+                }
+            }
+        }
+        ping ^= 1u;
+    }
+
+    if (lane_active) {
+        uint slot = k_stripe * 16u + r_loc;
+        smem_mant[slot] = acc_mant;
+        smem_exp[slot]  = acc_exp;
+    }
+    barrier();
+
+    if (k_stripe == 0u && global_row < pc.M) {
+        int final_m = acc_mant;
+        int final_e = acc_exp;
+        [[dont_unroll]] for (uint s = 1u; s < num_stripes; ++s) {
+            uint slot = s * 16u + r_loc;
+            draft_bfp30_merge(final_m, final_e, smem_mant[slot], smem_exp[slot]);
+        }
+        uint sgn_ext = uint(final_m >> 31);
+        StickySuperAccI128 final_acc = sticky_u128_from_s128(
+            uvec4(uint(final_m), sgn_ext, sgn_ext, sgn_ext), final_e
+        );
+        if ((pc.flags & PC_FLAG_HAS_BIAS) != 0u) {
+            final_acc = sticky_u128_merge(final_acc, sticky_u128_from_fp32_bits(bias_buf.data[pc.bias_word_offset + global_row]));
+        }
+        out_buf.data[(pc.token_offset + tok_idx) * pc.out_row_stride_u32 + global_row] = sticky_u128_to_fp32_rne(final_acc);
+    }
+}

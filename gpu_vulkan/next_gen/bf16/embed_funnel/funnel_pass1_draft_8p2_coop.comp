@@ -2,7 +2,7 @@
 // Production-Spec 1-Limb SINT8 2-Pass CoopMat ExactFunnel Pass-1 (`funnel_pass1_draft_8p2_coop.comp`)
 //   Used by: engine/src/next_gen_runtime/embed_and_lm_head.rs (`record_lm_head_exact_funnel_bf16`, N >= 2)
 //   Calls:   common_abi.glsl, sticky_i64_uvec2.glsl, centered_radix128.glsl
-//   Proof:   proofs/LosslessSparseInt4/NextGenLosslessOperational.lean
+//   Proof:   proofs/BitLock/NextGenLosslessOperational.lean
 //            (`wave19_s8_plane_a_funnel_bijection_and_residual_exact`,
 //             `wave110_shifted_tail_fused_signed_exact_i64_and_staging_exact`)
 //   Architecture (Core Rule 2, Core Rule 4, Core Rule 14, Core Rule 16):

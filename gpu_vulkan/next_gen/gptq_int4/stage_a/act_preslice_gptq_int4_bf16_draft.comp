@@ -1,0 +1,134 @@
+// SPDX-License-Identifier: Apache-2.0
+// Dedicated Draft Stage A for FormatId::GptqInt4SplitThreeBitCore
+//   - Gathers BF16 activations through offline g_idx col_perm_u16 (when GPTQ_PC_FLAG_HAS_COL_PERM)
+//   - Slices each 64-col block into 1 int8 vector x_s8[64] in [-127..+127] + exact act_sum_i32
+//   - Pure integer Vulkan 1.3 (0 OpTypeFloat, 0 OpUDiv, 0 Int64, SpecId 0..5, S in {8,16,32,64})
+//
+// Used by: engine/src/next_gen_runtime/gptq_int4_split_three_bit_core/draft_dispatch.rs
+// Calls:   gptq_int4_split_core_abi.glsl
+#version 460
+#extension GL_KHR_shader_subgroup_basic      : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle    : require
+#extension GL_EXT_control_flow_attributes    : require
+
+#include "gptq_int4_split_core_abi.glsl"
+
+NEXTGEN_DECLARE_LOCAL_SIZE_1D();
+
+// Layout A (ActivationPreSliceLayout, 4 SSBOs)
+layout(std430, binding = 0) readonly  buffer InputActBuf  { uint data[]; } in_act;
+layout(std430, binding = 1) readonly  buffer ColPermBuf   { uint data[]; } col_perm_buf;
+layout(std430, binding = 2) writeonly buffer SlicedActBuf { uint data[]; } out_sliced;
+layout(std430, binding = 3)           buffer UnusedAuxBuf { uint data[]; } unused_aux;
+
+shared int smem_sg_max[32];
+shared int smem_sg_sum[32];
+
+const int NEG_INF_EXP = -1000000;
+
+uint pack_four_lanes_u8(uint lane_byte) {
+    uint b0 = lane_byte;
+    uint b1 = subgroupShuffleXor(lane_byte, 1u);
+    uint b2 = subgroupShuffleXor(lane_byte, 2u);
+    uint b3 = subgroupShuffleXor(lane_byte, 3u);
+    return b0 | (b1 << 8u) | (b2 << 16u) | (b3 << 24u);
+}
+
+void main() {
+    uint blk = gl_WorkGroupID.x;
+    uint tok = gl_WorkGroupID.y;
+    if (blk >= gpc.num_blk64 || tok >= gpc.num_tokens) return;
+
+    uint tid    = gl_LocalInvocationID.x;
+    uint sg_id  = gl_SubgroupID;
+    uint num_sg = gl_NumSubgroups;
+    bool has_perm    = (gpc.flags & GPTQ_PC_FLAG_HAS_COL_PERM) != 0u;
+    bool is_fp16_act = (gptq_act_dtype() == DTYPE_FP16);
+    uint in_tok_base = (gpc.token_offset + tok) * gpc.in_row_stride_u32;
+
+    uint lane_sign = 0u;
+    int  lane_exp  = NEG_INF_EXP;
+    uint lane_m    = 0u;
+
+    if (tid < 64u) {
+        uint perm_col = (blk << 6u) + tid;
+        if (perm_col < gpc.num_cols) {
+            uint src_col = perm_col;
+            if (has_perm) {
+                uint pw = col_perm_buf.data[gpc.col_perm_word_off + (perm_col >> 1u)];
+                src_col = (pw >> ((perm_col & 1u) << 4u)) & 0xFFFFu;
+            }
+            uint aw = in_act.data[in_tok_base + (src_col >> 1u)];
+            uint raw16 = (aw >> ((src_col & 1u) << 4u)) & 0xFFFFu;
+            if (is_fp16_act) {
+                if (((raw16 >> 10u) & 0x1Fu) != 31u) {
+                    decode_fp16_virtual_normal(raw16, lane_sign, lane_exp, lane_m);
+                }
+            } else if (((raw16 >> 7u) & 0xFFu) != 255u) {
+                decode_bf16_virtual_normal(raw16, lane_sign, lane_exp, lane_m);
+            }
+        }
+    }
+
+    int sg_max = subgroupMax(lane_exp);
+    int block_max_exp = sg_max;
+    if (SPEC_SG_SIZE < 64u) {
+        if (subgroupElect()) {
+            smem_sg_max[sg_id] = sg_max;
+        }
+        barrier();
+        block_max_exp = NEG_INF_EXP;
+        [[dont_unroll]] for (uint s = 0u; s < num_sg; ++s) {
+            block_max_exp = max(block_max_exp, smem_sg_max[s]);
+        }
+    }
+
+    bool all_zero = (block_max_exp <= NEG_INF_EXP);
+    int lane_x_s8 = 0;
+    if (!all_zero && tid < 64u && lane_m != 0u) {
+        int delta = block_max_exp - lane_exp;
+        if (delta <= 6) {
+            // BF16: m8 in [128..255] >> (delta + 1) -> mag7 in [0..127] at 2^(block_max_exp - 133)
+            // FP16: m11 in [1024..2047] >> (delta + 4) -> mag7 in [0..127] at 2^(block_max_exp - 21)
+            uint base_shift = is_fp16_act ? 4u : 1u;
+            uint mag7 = lane_m >> (uint(delta) + base_shift);
+            lane_x_s8 = (lane_sign != 0u) ? -int(mag7) : int(mag7);
+        }
+    }
+
+    int lane_x_lo = (tid < 32u) ? lane_x_s8 : 0;
+    int lane_x_hi = (tid >= 32u && tid < 64u) ? lane_x_s8 : 0;
+    int sg_sum_lo = subgroupAdd(lane_x_lo);
+    int sg_sum_hi = subgroupAdd(lane_x_hi);
+    int block_sum_lo = sg_sum_lo;
+    int block_sum_hi = sg_sum_hi;
+    if (SPEC_SG_SIZE < 64u) {
+        if (subgroupElect()) {
+            smem_sg_sum[sg_id]       = sg_sum_lo;
+            smem_sg_sum[sg_id + 16u] = sg_sum_hi;
+        }
+        barrier();
+        block_sum_lo = 0;
+        block_sum_hi = 0;
+        [[dont_unroll]] for (uint s = 0u; s < num_sg; ++s) {
+            block_sum_lo += smem_sg_sum[s];
+            block_sum_hi += smem_sg_sum[s + 16u];
+        }
+    }
+
+    uint out_base = (tok * gpc.num_blk64 + blk) * GPTQ_DRAFT_ACT_BLK_STRIDE_U32;
+    if (tid == 0u) {
+        out_sliced.data[out_base + GPTQ_DRAFT_ACT_OFF_EXP]   = uint(block_max_exp);
+        out_sliced.data[out_base + GPTQ_DRAFT_ACT_OFF_SUM]   = uint(block_sum_lo);
+        out_sliced.data[out_base + GPTQ_DRAFT_ACT_OFF_FLAGS] = all_zero ? GPTQ_ACT_FLAG_ALL_ZERO : 0u;
+        out_sliced.data[out_base + 3u]                       = uint(block_sum_hi);
+    }
+
+    if (tid < 64u) {
+        uint packed_quad = pack_four_lanes_u8(uint(lane_x_s8) & 0xFFu);
+        if ((tid & 3u) == 0u) {
+            out_sliced.data[out_base + GPTQ_DRAFT_ACT_OFF_X_S8 + (tid >> 2u)] = packed_quad;
+        }
+    }
+}

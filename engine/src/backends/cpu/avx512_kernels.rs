@@ -26,8 +26,8 @@
 
 use crate::backends::cpu::cpuid_caps::CpuCaps;
 use crate::codec::descriptor_types::{
-    Lsi4IntPostScale, LSI4_POST_SCALE_FLAG_NEGATIVE, LSI4_POST_SCALE_FLAG_POW2,
-    LSI4_POST_SCALE_FLAG_ZERO,
+    BitLockIntPostScale, BITLOCK_POST_SCALE_FLAG_NEGATIVE, BITLOCK_POST_SCALE_FLAG_POW2,
+    BITLOCK_POST_SCALE_FLAG_ZERO,
 };
 use crate::codec::gpu_execution_metadata::{
     combine_scales_to_int_post_scale, decompose_f32_to_int_post_scale,
@@ -38,10 +38,10 @@ use crate::codec::orthogonal_transforms::{
 };
 use crate::common::binary_io::{read_f32_le, read_f64_le, read_i32_le, read_u16_le, read_u32_le};
 use crate::common::dtypes::{
-    LSI4_DTYPE_AUTO, LSI4_DTYPE_BF16, LSI4_DTYPE_E8M0, LSI4_DTYPE_F16, LSI4_DTYPE_F32,
-    LSI4_DTYPE_F64, LSI4_DTYPE_F8_E4M3, LSI4_DTYPE_F8_E5M2, LSI4_DTYPE_I32, LSI4_DTYPE_I4_PACKED,
-    LSI4_DTYPE_I64, LSI4_DTYPE_I8, LSI4_DTYPE_NF4, LSI4_DTYPE_NVFP4, LSI4_DTYPE_U32,
-    LSI4_DTYPE_U4_PACKED, LSI4_DTYPE_U64, LSI4_DTYPE_U8, LSI4_DTYPE_UE4M3,
+    BITLOCK_DTYPE_AUTO, BITLOCK_DTYPE_BF16, BITLOCK_DTYPE_E8M0, BITLOCK_DTYPE_F16, BITLOCK_DTYPE_F32,
+    BITLOCK_DTYPE_F64, BITLOCK_DTYPE_F8_E4M3, BITLOCK_DTYPE_F8_E5M2, BITLOCK_DTYPE_I32, BITLOCK_DTYPE_I4_PACKED,
+    BITLOCK_DTYPE_I64, BITLOCK_DTYPE_I8, BITLOCK_DTYPE_NF4, BITLOCK_DTYPE_NVFP4, BITLOCK_DTYPE_U32,
+    BITLOCK_DTYPE_U4_PACKED, BITLOCK_DTYPE_U64, BITLOCK_DTYPE_U8, BITLOCK_DTYPE_UE4M3,
 };
 use crate::common::float_formats::{
     bf16_to_f32, f16_bits_to_f32, f32_to_bf16_bits_rne_nan_safe, f32_to_e4m3fn_signed_byte_rne,
@@ -754,18 +754,18 @@ impl StickyAccI64 {
         (Self { acc: c, exp2 }).canonicalize()
     }
 
-    /// Construct a `StickyAccI64` from `c * 2^exp2` multiplied by an `Lsi4IntPostScale` (`sig24 * 2^(exp2_sc - 24)`).
+    /// Construct a `StickyAccI64` from `c * 2^exp2` multiplied by an `BitLockIntPostScale` (`sig24 * 2^(exp2_sc - 24)`).
     ///
     /// Used by: `crate::backends::cpu::swizzled_tile_cpu`, `cpu_any_int_fp4_gemm_f32`, and
     /// `cpu_vnni_i8_i4_e2m1_gemm_f32`.
     /// Calls: `StickyAccI64::zero`, `StickyAccI64::from_i64`, and `StickyAccI64::apply_post_scale`.
     #[inline]
-    pub const fn from_i64_scaled_post(c: i64, exp2: i32, sc: Lsi4IntPostScale) -> Self {
-        if c == 0 || (sc.flags_u16 & LSI4_POST_SCALE_FLAG_ZERO) != 0 || sc.sig24_u32 == 0 {
+    pub const fn from_i64_scaled_post(c: i64, exp2: i32, sc: BitLockIntPostScale) -> Self {
+        if c == 0 || (sc.flags_u16 & BITLOCK_POST_SCALE_FLAG_ZERO) != 0 || sc.sig24_u32 == 0 {
             return Self::zero();
         }
-        let neg = (c < 0) ^ ((sc.flags_u16 & LSI4_POST_SCALE_FLAG_NEGATIVE) != 0);
-        if (sc.flags_u16 & LSI4_POST_SCALE_FLAG_POW2) != 0 {
+        let neg = (c < 0) ^ ((sc.flags_u16 & BITLOCK_POST_SCALE_FLAG_NEGATIVE) != 0);
+        if (sc.flags_u16 & BITLOCK_POST_SCALE_FLAG_POW2) != 0 {
             let signed_c = if neg {
                 0u64.wrapping_sub(c.unsigned_abs()) as i64
             } else {
@@ -852,19 +852,19 @@ impl StickyAccI64 {
         .canonicalize()
     }
 
-    /// Apply an `Lsi4IntPostScale` (`sig24 * 2^(exp2 - 24)`) using pure `64`-bit limb multiplication (`0` `128`-bit types).
+    /// Apply an `BitLockIntPostScale` (`sig24 * 2^(exp2 - 24)`) using pure `64`-bit limb multiplication (`0` `128`-bit types).
     ///
     /// Used by: `StickyAccI64::from_i64_scaled_post`, `crate::backends::cpu::swizzled_tile_cpu`,
     /// `crate::runtime::moe_executor`, and CPU GEMM/gather kernels.
     /// Calls: `StickyAccI64::zero`, `sticky_shr_u64`, `mul_u64_u32_to_u128_pair`,
     /// `u128_sticky_shr_pair`, and `StickyAccI64::canonicalize`.
     #[inline]
-    pub const fn apply_post_scale(self, post: Lsi4IntPostScale) -> Self {
-        if self.acc == 0 || (post.flags_u16 & LSI4_POST_SCALE_FLAG_ZERO) != 0 || post.sig24_u32 == 0
+    pub const fn apply_post_scale(self, post: BitLockIntPostScale) -> Self {
+        if self.acc == 0 || (post.flags_u16 & BITLOCK_POST_SCALE_FLAG_ZERO) != 0 || post.sig24_u32 == 0
         {
             return Self::zero();
         }
-        let sign_neg = (self.acc < 0) ^ ((post.flags_u16 & LSI4_POST_SCALE_FLAG_NEGATIVE) != 0);
+        let sign_neg = (self.acc < 0) ^ ((post.flags_u16 & BITLOCK_POST_SCALE_FLAG_NEGATIVE) != 0);
         let mut mag = self.acc.unsigned_abs();
         let msb = 63 - mag.leading_zeros();
         let mut norm_exp = self.exp2;
@@ -954,23 +954,23 @@ impl StickyAccI64 {
     #[inline]
     pub fn write_to_dtype_bytes(self, out_dtype: u8, out_bytes: &mut [u8], dst_idx: usize) {
         match out_dtype {
-            LSI4_DTYPE_F8_E4M3 => {
+            BITLOCK_DTYPE_F8_E4M3 => {
                 out_bytes[dst_idx] =
                     f32_to_e4m3fn_signed_byte_rne(f32::from_bits(self.to_f32_bits()));
             }
-            LSI4_DTYPE_F8_E5M2 => {
+            BITLOCK_DTYPE_F8_E5M2 => {
                 out_bytes[dst_idx] =
                     f32_to_e5m2_signed_byte_rne(f32::from_bits(self.to_f32_bits()));
             }
-            LSI4_DTYPE_F32 => {
+            BITLOCK_DTYPE_F32 => {
                 let o = dst_idx * 4;
                 out_bytes[o..o + 4].copy_from_slice(&self.to_f32_bits().to_le_bytes());
             }
-            LSI4_DTYPE_F64 => {
+            BITLOCK_DTYPE_F64 => {
                 let o = dst_idx * 8;
                 out_bytes[o..o + 8].copy_from_slice(&self.to_f64_bits().to_le_bytes());
             }
-            LSI4_DTYPE_F16 => {
+            BITLOCK_DTYPE_F16 => {
                 let o = dst_idx * 2;
                 out_bytes[o..o + 2].copy_from_slice(&self.to_f16_bits().to_le_bytes());
             }
@@ -1072,16 +1072,16 @@ impl StickySuperAccU128 {
     /// Calls: `StickySuperAccU128::zero`, `mul_u64_u32_to_u128_pair`, `u128_sticky_shr_pair`, and
     /// `StickySuperAccU128::canonicalize`.
     #[inline]
-    pub const fn from_i64_scaled_post(c: i64, exp2: i32, sc: Lsi4IntPostScale) -> Self {
-        if c == 0 || (sc.flags_u16 & LSI4_POST_SCALE_FLAG_ZERO) != 0 || sc.sig24_u32 == 0 {
+    pub const fn from_i64_scaled_post(c: i64, exp2: i32, sc: BitLockIntPostScale) -> Self {
+        if c == 0 || (sc.flags_u16 & BITLOCK_POST_SCALE_FLAG_ZERO) != 0 || sc.sig24_u32 == 0 {
             return Self::zero();
         }
-        let sign = if (c < 0) ^ ((sc.flags_u16 & LSI4_POST_SCALE_FLAG_NEGATIVE) != 0) {
+        let sign = if (c < 0) ^ ((sc.flags_u16 & BITLOCK_POST_SCALE_FLAG_NEGATIVE) != 0) {
             1
         } else {
             0
         };
-        if (sc.flags_u16 & LSI4_POST_SCALE_FLAG_POW2) != 0 {
+        if (sc.flags_u16 & BITLOCK_POST_SCALE_FLAG_POW2) != 0 {
             return (Self {
                 sign,
                 hi: 0,
@@ -1221,27 +1221,27 @@ impl StickySuperAccU128 {
         }
     }
 
-    /// Apply `Lsi4IntPostScale` (`sig24 * 2^(exp2 - 24)`) in `2 x u64` (`0` `256`-bit math).
+    /// Apply `BitLockIntPostScale` (`sig24 * 2^(exp2 - 24)`) in `2 x u64` (`0` `256`-bit math).
     ///
     /// Used by: `crate::backends::cpu::swizzled_tile_cpu`, `crate::runtime::moe_executor`, and CPU
     /// `FP32` GEMM/gather kernels.
     /// Calls: `StickySuperAccU128::zero`, `u128_sticky_shr_pair`, `mul_u64_u32_to_u128_pair`, and
     /// `StickySuperAccU128::canonicalize`.
     #[inline]
-    pub const fn apply_post_scale_u128(self, post: Lsi4IntPostScale) -> Self {
+    pub const fn apply_post_scale_u128(self, post: BitLockIntPostScale) -> Self {
         if (self.hi | self.lo) == 0
-            || (post.flags_u16 & LSI4_POST_SCALE_FLAG_ZERO) != 0
+            || (post.flags_u16 & BITLOCK_POST_SCALE_FLAG_ZERO) != 0
             || post.sig24_u32 == 0
         {
             return Self::zero();
         }
         let out_sign = self.sign
-            ^ if (post.flags_u16 & LSI4_POST_SCALE_FLAG_NEGATIVE) != 0 {
+            ^ if (post.flags_u16 & BITLOCK_POST_SCALE_FLAG_NEGATIVE) != 0 {
                 1
             } else {
                 0
             };
-        if (post.flags_u16 & LSI4_POST_SCALE_FLAG_POW2) != 0 {
+        if (post.flags_u16 & BITLOCK_POST_SCALE_FLAG_POW2) != 0 {
             return Self {
                 sign: out_sign,
                 hi: self.hi,
@@ -1321,7 +1321,7 @@ pub struct UnpackedIntElem {
     pub nonfin: u8,
 }
 
-/// Unpack element `idx` from little-endian `bytes` according to `LSI4_DTYPE_*` `dtype` into exact integer
+/// Unpack element `idx` from little-endian `bytes` according to `BITLOCK_DTYPE_*` `dtype` into exact integer
 /// `(sign, sig, exp2, nonfin)` fields (`0` floating-point instructions, canonicalizing `-0.0 -> +0.0` on `sig == 0`).
 ///
 /// Used by: `decode_float_elem_f32`, `crate::backends::cpu::swizzled_tile_cpu`, and CPU GEMM/transform/gather kernels.
@@ -1329,7 +1329,7 @@ pub struct UnpackedIntElem {
 #[inline]
 pub(crate) fn unpack_elem_to_int(bytes: &[u8], idx: usize, dtype: u8) -> UnpackedIntElem {
     match dtype {
-        LSI4_DTYPE_I8 => {
+        BITLOCK_DTYPE_I8 => {
             let v = bytes.get(idx).copied().unwrap_or(0) as i8 as i32;
             UnpackedIntElem {
                 sign: u32::from(v < 0),
@@ -1338,7 +1338,7 @@ pub(crate) fn unpack_elem_to_int(bytes: &[u8], idx: usize, dtype: u8) -> Unpacke
                 nonfin: 0,
             }
         }
-        LSI4_DTYPE_U8 => {
+        BITLOCK_DTYPE_U8 => {
             let v = bytes.get(idx).copied().unwrap_or(0) as u64;
             UnpackedIntElem {
                 sign: 0,
@@ -1347,7 +1347,7 @@ pub(crate) fn unpack_elem_to_int(bytes: &[u8], idx: usize, dtype: u8) -> Unpacke
                 nonfin: 0,
             }
         }
-        LSI4_DTYPE_I32 => {
+        BITLOCK_DTYPE_I32 => {
             let v = read_i32_le(bytes, idx);
             UnpackedIntElem {
                 sign: u32::from(v < 0),
@@ -1356,7 +1356,7 @@ pub(crate) fn unpack_elem_to_int(bytes: &[u8], idx: usize, dtype: u8) -> Unpacke
                 nonfin: 0,
             }
         }
-        LSI4_DTYPE_U32 => {
+        BITLOCK_DTYPE_U32 => {
             let v = read_u32_le(bytes, idx);
             UnpackedIntElem {
                 sign: 0,
@@ -1365,7 +1365,7 @@ pub(crate) fn unpack_elem_to_int(bytes: &[u8], idx: usize, dtype: u8) -> Unpacke
                 nonfin: 0,
             }
         }
-        LSI4_DTYPE_NF4 => {
+        BITLOCK_DTYPE_NF4 => {
             let b = bytes.get(idx >> 1).copied().unwrap_or(0);
             let nib = (b >> ((idx & 1) * 4)) & 0xF;
             let bits = LUT_NF4_QLORA_F32[nib as usize].to_bits();
@@ -1383,7 +1383,7 @@ pub(crate) fn unpack_elem_to_int(bytes: &[u8], idx: usize, dtype: u8) -> Unpacke
                 }
             }
         }
-        LSI4_DTYPE_I4_PACKED => {
+        BITLOCK_DTYPE_I4_PACKED => {
             let b = bytes.get(idx >> 1).copied().unwrap_or(0);
             let nib = (b >> ((idx & 1) * 4)) & 0xF;
             let v = sign_extend_i4(nib);
@@ -1394,7 +1394,7 @@ pub(crate) fn unpack_elem_to_int(bytes: &[u8], idx: usize, dtype: u8) -> Unpacke
                 nonfin: 0,
             }
         }
-        LSI4_DTYPE_U4_PACKED => {
+        BITLOCK_DTYPE_U4_PACKED => {
             let b = bytes.get(idx >> 1).copied().unwrap_or(0);
             let nib = (b >> ((idx & 1) * 4)) & 0xF;
             UnpackedIntElem {
@@ -1404,7 +1404,7 @@ pub(crate) fn unpack_elem_to_int(bytes: &[u8], idx: usize, dtype: u8) -> Unpacke
                 nonfin: 0,
             }
         }
-        LSI4_DTYPE_NVFP4 => {
+        BITLOCK_DTYPE_NVFP4 => {
             let b = bytes.get(idx >> 1).copied().unwrap_or(0);
             let nib = (b >> ((idx & 1) * 4)) & 0xF;
             let v2 = LUT_E2M1_2X_I8[nib as usize] as i32;
@@ -1415,7 +1415,7 @@ pub(crate) fn unpack_elem_to_int(bytes: &[u8], idx: usize, dtype: u8) -> Unpacke
                 nonfin: 0,
             }
         }
-        LSI4_DTYPE_F8_E4M3 | LSI4_DTYPE_AUTO => {
+        BITLOCK_DTYPE_F8_E4M3 | BITLOCK_DTYPE_AUTO => {
             let b = bytes.get(idx).copied().unwrap_or(0);
             let sign = ((b >> 7) & 1) as u32;
             let u = b & 0x7F;
@@ -1448,7 +1448,7 @@ pub(crate) fn unpack_elem_to_int(bytes: &[u8], idx: usize, dtype: u8) -> Unpacke
                 }
             }
         }
-        LSI4_DTYPE_UE4M3 => {
+        BITLOCK_DTYPE_UE4M3 => {
             let b = bytes.get(idx).copied().unwrap_or(0);
             if b == 0x7F {
                 return UnpackedIntElem {
@@ -1479,7 +1479,7 @@ pub(crate) fn unpack_elem_to_int(bytes: &[u8], idx: usize, dtype: u8) -> Unpacke
                 }
             }
         }
-        LSI4_DTYPE_E8M0 => {
+        BITLOCK_DTYPE_E8M0 => {
             let b = bytes.get(idx).copied().unwrap_or(0);
             if b == 0xFF {
                 return UnpackedIntElem {
@@ -1496,7 +1496,7 @@ pub(crate) fn unpack_elem_to_int(bytes: &[u8], idx: usize, dtype: u8) -> Unpacke
                 nonfin: 0,
             }
         }
-        LSI4_DTYPE_F8_E5M2 => {
+        BITLOCK_DTYPE_F8_E5M2 => {
             let b = bytes.get(idx).copied().unwrap_or(0);
             let sign = ((b >> 7) & 1) as u32;
             let e = ((b >> 2) & 0x1F) as i32;
@@ -1528,7 +1528,7 @@ pub(crate) fn unpack_elem_to_int(bytes: &[u8], idx: usize, dtype: u8) -> Unpacke
                 }
             }
         }
-        LSI4_DTYPE_BF16 => {
+        BITLOCK_DTYPE_BF16 => {
             let raw = read_u16_le(bytes, idx) as u32;
             let sign = (raw >> 15) & 1;
             let e = ((raw >> 7) & 0xFF) as i32;
@@ -1560,7 +1560,7 @@ pub(crate) fn unpack_elem_to_int(bytes: &[u8], idx: usize, dtype: u8) -> Unpacke
                 }
             }
         }
-        LSI4_DTYPE_F16 => {
+        BITLOCK_DTYPE_F16 => {
             let raw = read_u16_le(bytes, idx) as u32;
             let sign = (raw >> 15) & 1;
             let e = ((raw >> 10) & 0x1F) as i32;
@@ -1592,7 +1592,7 @@ pub(crate) fn unpack_elem_to_int(bytes: &[u8], idx: usize, dtype: u8) -> Unpacke
                 }
             }
         }
-        LSI4_DTYPE_F64 => {
+        BITLOCK_DTYPE_F64 => {
             let o = idx * 8;
             let bits = if o + 8 <= bytes.len() {
                 u64::from_le_bytes(bytes[o..o + 8].try_into().unwrap())
@@ -1705,12 +1705,12 @@ impl CpuPolicyAPrecision {
         is_rotated: bool,
         unit_scale: bool,
     ) -> Self {
-        let any_fp32 = w_dtype == LSI4_DTYPE_F32
-            || act_dtype == LSI4_DTYPE_F32
-            || out_dtype == LSI4_DTYPE_F32
-            || w_dtype == LSI4_DTYPE_F64
-            || act_dtype == LSI4_DTYPE_F64
-            || out_dtype == LSI4_DTYPE_F64;
+        let any_fp32 = w_dtype == BITLOCK_DTYPE_F32
+            || act_dtype == BITLOCK_DTYPE_F32
+            || out_dtype == BITLOCK_DTYPE_F32
+            || w_dtype == BITLOCK_DTYPE_F64
+            || act_dtype == BITLOCK_DTYPE_F64
+            || out_dtype == BITLOCK_DTYPE_F64;
         if any_fp32 {
             return Self::Bfp24StickyU128;
         }
@@ -1719,13 +1719,13 @@ impl CpuPolicyAPrecision {
             && !has_asym_qz
             && matches!(
                 act_dtype,
-                LSI4_DTYPE_I8 | LSI4_DTYPE_I4_PACKED | LSI4_DTYPE_U4_PACKED | LSI4_DTYPE_NVFP4
+                BITLOCK_DTYPE_I8 | BITLOCK_DTYPE_I4_PACKED | BITLOCK_DTYPE_U4_PACKED | BITLOCK_DTYPE_NVFP4
             );
         if discrete_w8a8 {
             return Self::W8A8I8StickyI64;
         }
-        if act_dtype == LSI4_DTYPE_F16
-            || out_dtype == LSI4_DTYPE_F16
+        if act_dtype == BITLOCK_DTYPE_F16
+            || out_dtype == BITLOCK_DTYPE_F16
             || strict_or_xlo
             || has_asym_qz
         {
@@ -2078,7 +2078,7 @@ pub fn cpu_slice_act_elems_block64(
     }
 }
 
-/// Decode floating-point element `idx` from packed little-endian `bytes` according to `LSI4_DTYPE_*` into `FP32`.
+/// Decode floating-point element `idx` from packed little-endian `bytes` according to `BITLOCK_DTYPE_*` into `FP32`.
 ///
 /// Used by: `decode_float_elem_f64`, `decode_scale_f32`, `cpu_h64_act_transform_f32`,
 /// `cpu_any_float_gemm_f32`, `cpu_any_int_fp4_gemm_f32`, `cpu_csr_patch_gemm_f32`,
@@ -2088,15 +2088,15 @@ pub fn cpu_slice_act_elems_block64(
 #[inline]
 pub fn decode_float_elem_f32(bytes: &[u8], idx: usize, dtype: u8) -> f32 {
     match dtype {
-        LSI4_DTYPE_AUTO | LSI4_DTYPE_F8_E4M3 => {
+        BITLOCK_DTYPE_AUTO | BITLOCK_DTYPE_F8_E4M3 => {
             LUT_F8E4M3_F32[bytes.get(idx).copied().unwrap_or(0) as usize]
         }
-        LSI4_DTYPE_F8_E5M2 => LUT_F8E5M2_F32[bytes.get(idx).copied().unwrap_or(0) as usize],
-        LSI4_DTYPE_BF16 => bf16_to_f32(read_u16_le(bytes, idx)),
-        LSI4_DTYPE_F16 => f16_bits_to_f32(read_u16_le(bytes, idx)),
-        LSI4_DTYPE_F32 => read_f32_le(bytes, idx),
-        LSI4_DTYPE_F64 => {
-            let u = unpack_elem_to_int(bytes, idx, LSI4_DTYPE_F64);
+        BITLOCK_DTYPE_F8_E5M2 => LUT_F8E5M2_F32[bytes.get(idx).copied().unwrap_or(0) as usize],
+        BITLOCK_DTYPE_BF16 => bf16_to_f32(read_u16_le(bytes, idx)),
+        BITLOCK_DTYPE_F16 => f16_bits_to_f32(read_u16_le(bytes, idx)),
+        BITLOCK_DTYPE_F32 => read_f32_le(bytes, idx),
+        BITLOCK_DTYPE_F64 => {
+            let u = unpack_elem_to_int(bytes, idx, BITLOCK_DTYPE_F64);
             if u.nonfin == 2 {
                 f32::from_bits(0x7FC0_0000)
             } else if u.nonfin == 1 {
@@ -2113,8 +2113,8 @@ pub fn decode_float_elem_f32(bytes: &[u8], idx: usize, dtype: u8) -> f32 {
                 ))
             }
         }
-        LSI4_DTYPE_UE4M3 => LUT_UE4M3_F32[bytes.get(idx).copied().unwrap_or(0) as usize],
-        LSI4_DTYPE_E8M0 => LUT_E8M0_F32[bytes.get(idx).copied().unwrap_or(0) as usize],
+        BITLOCK_DTYPE_UE4M3 => LUT_UE4M3_F32[bytes.get(idx).copied().unwrap_or(0) as usize],
+        BITLOCK_DTYPE_E8M0 => LUT_E8M0_F32[bytes.get(idx).copied().unwrap_or(0) as usize],
         _ => read_f32_le(bytes, idx),
     }
 }
@@ -2128,7 +2128,7 @@ pub fn decode_float_elem_f32(bytes: &[u8], idx: usize, dtype: u8) -> f32 {
 #[inline]
 pub fn decode_float_elem_f64(bytes: &[u8], idx: usize, dtype: u8) -> f64 {
     match dtype {
-        LSI4_DTYPE_F64 => read_f64_le(bytes, idx),
+        BITLOCK_DTYPE_F64 => read_f64_le(bytes, idx),
         _ => decode_float_elem_f32(bytes, idx, dtype) as f64,
     }
 }
@@ -2141,35 +2141,35 @@ pub fn decode_float_elem_f64(bytes: &[u8], idx: usize, dtype: u8) -> f64 {
 #[inline]
 pub fn decode_int_fp4_elem_f32(bytes: &[u8], idx: usize, dtype: u8) -> f32 {
     match dtype {
-        LSI4_DTYPE_I8 => {
+        BITLOCK_DTYPE_I8 => {
             let v = bytes.get(idx).copied().unwrap_or(0) as i8 as i64;
             f32::from_bits(rne_i64_exp2_to_f32_bits_int(v, 0))
         }
-        LSI4_DTYPE_U8 => {
+        BITLOCK_DTYPE_U8 => {
             let v = bytes.get(idx).copied().unwrap_or(0) as i64;
             f32::from_bits(rne_i64_exp2_to_f32_bits_int(v, 0))
         }
-        LSI4_DTYPE_I4_PACKED => {
+        BITLOCK_DTYPE_I4_PACKED => {
             let b = bytes.get(idx >> 1).copied().unwrap_or(0);
             let nib = (b >> ((idx & 1) * 4)) & 0xF;
             f32::from_bits(rne_i64_exp2_to_f32_bits_int(sign_extend_i4(nib) as i64, 0))
         }
-        LSI4_DTYPE_NVFP4 => {
+        BITLOCK_DTYPE_NVFP4 => {
             let b = bytes.get(idx >> 1).copied().unwrap_or(0);
             let nib = ((b >> ((idx & 1) * 4)) & 0xF) as usize;
             LUT_E2M1_F32[nib]
         }
-        LSI4_DTYPE_U4_PACKED => {
+        BITLOCK_DTYPE_U4_PACKED => {
             let b = bytes.get(idx >> 1).copied().unwrap_or(0);
             let nib = (b >> ((idx & 1) * 4)) & 0xF;
             f32::from_bits(rne_i64_exp2_to_f32_bits_int(nib as i64, 0))
         }
-        LSI4_DTYPE_NF4 => {
+        BITLOCK_DTYPE_NF4 => {
             let b = bytes.get(idx >> 1).copied().unwrap_or(0);
             let nib = ((b >> ((idx & 1) * 4)) & 0xF) as usize;
             LUT_NF4_QLORA_F32[nib]
         }
-        LSI4_DTYPE_I32 => {
+        BITLOCK_DTYPE_I32 => {
             let v = (read_u32_le(bytes, idx) as i32) as i64;
             f32::from_bits(rne_i64_exp2_to_f32_bits_int(v, 0))
         }
@@ -2185,16 +2185,16 @@ pub fn decode_int_fp4_elem_f32(bytes: &[u8], idx: usize, dtype: u8) -> f32 {
 #[inline]
 pub fn decode_scale_f32(bytes: &[u8], idx: usize, sdtype: u8) -> f32 {
     match sdtype {
-        LSI4_DTYPE_F32 => read_f32_le(bytes, idx),
-        LSI4_DTYPE_BF16 => bf16_to_f32(read_u16_le(bytes, idx)),
-        LSI4_DTYPE_F16 => f16_bits_to_f32(read_u16_le(bytes, idx)),
-        LSI4_DTYPE_UE4M3 => LUT_UE4M3_F32[bytes.get(idx).copied().unwrap_or(0) as usize],
-        LSI4_DTYPE_E8M0 => LUT_E8M0_F32[bytes.get(idx).copied().unwrap_or(0) as usize],
-        LSI4_DTYPE_F8_E5M2 => LUT_F8E5M2_F32[bytes.get(idx).copied().unwrap_or(0) as usize],
-        LSI4_DTYPE_AUTO | LSI4_DTYPE_F8_E4M3 => {
+        BITLOCK_DTYPE_F32 => read_f32_le(bytes, idx),
+        BITLOCK_DTYPE_BF16 => bf16_to_f32(read_u16_le(bytes, idx)),
+        BITLOCK_DTYPE_F16 => f16_bits_to_f32(read_u16_le(bytes, idx)),
+        BITLOCK_DTYPE_UE4M3 => LUT_UE4M3_F32[bytes.get(idx).copied().unwrap_or(0) as usize],
+        BITLOCK_DTYPE_E8M0 => LUT_E8M0_F32[bytes.get(idx).copied().unwrap_or(0) as usize],
+        BITLOCK_DTYPE_F8_E5M2 => LUT_F8E5M2_F32[bytes.get(idx).copied().unwrap_or(0) as usize],
+        BITLOCK_DTYPE_AUTO | BITLOCK_DTYPE_F8_E4M3 => {
             LUT_F8E4M3_F32[bytes.get(idx).copied().unwrap_or(0) as usize]
         }
-        LSI4_DTYPE_F64 => decode_float_elem_f32(bytes, idx, LSI4_DTYPE_F64),
+        BITLOCK_DTYPE_F64 => decode_float_elem_f32(bytes, idx, BITLOCK_DTYPE_F64),
         _ => read_f32_le(bytes, idx),
     }
 }
@@ -2205,7 +2205,7 @@ pub fn decode_scale_f32(bytes: &[u8], idx: usize, sdtype: u8) -> f32 {
 /// Calls: `read_f64_le` and `decode_scale_f32`.
 #[inline]
 pub fn decode_scale_f64(bytes: &[u8], idx: usize, sdtype: u8) -> f64 {
-    if sdtype == LSI4_DTYPE_F64 {
+    if sdtype == BITLOCK_DTYPE_F64 {
         read_f64_le(bytes, idx)
     } else {
         decode_scale_f32(bytes, idx, sdtype) as f64
@@ -2962,13 +2962,13 @@ unsafe fn avx512_vnni_bias_hoist_row_dot_i64(
     w_dtype: u8,
 ) -> i64 {
     use std::arch::x86_64::*;
-    if w_dtype == LSI4_DTYPE_I8 || w_dtype == LSI4_DTYPE_U8 {
-        let xor_mask = if w_dtype == LSI4_DTYPE_I8 {
+    if w_dtype == BITLOCK_DTYPE_I8 || w_dtype == BITLOCK_DTYPE_U8 {
+        let xor_mask = if w_dtype == BITLOCK_DTYPE_I8 {
             _mm512_set1_epi8(-128i8)
         } else {
             _mm512_setzero_si512()
         };
-        let bias: i64 = if w_dtype == LSI4_DTYPE_I8 { 128 } else { 0 };
+        let bias: i64 = if w_dtype == BITLOCK_DTYPE_I8 { 128 } else { 0 };
         // Accumulate up to 8192 blocks (`K = 524,288`) per i32 ZMM flush (`8192 * 4 * 255 * 128 < 2^31`).
         let mut total_raw: i64 = 0;
         let mut b = 0usize;
@@ -2992,8 +2992,8 @@ unsafe fn avx512_vnni_bias_hoist_row_dot_i64(
     let lut_e2m1 = _mm512_broadcast_i32x4(_mm_setr_epi8(
         12, 13, 14, 15, 16, 18, 20, 24, 12, 11, 10, 9, 8, 6, 4, 0,
     ));
-    let is_e2m1 = w_dtype == LSI4_DTYPE_NVFP4;
-    let is_u4 = w_dtype == LSI4_DTYPE_U4_PACKED;
+    let is_e2m1 = w_dtype == BITLOCK_DTYPE_NVFP4;
+    let is_u4 = w_dtype == BITLOCK_DTYPE_U4_PACKED;
     let bias: i64 = if is_e2m1 {
         12
     } else if is_u4 {
@@ -3063,7 +3063,7 @@ unsafe fn avx512_vnni_bias_hoist_row_dot_i64(
 /// Pure-integer Zen 4 `AVX-512 VNNI`/`VBMI` matrix multiplication with unsigned weight bias hoisting
 /// (`+12` `NVFP4`, `+8` `INT4`, `+128` `INT8`, `0` `U4`/`U8`), `eo128` `128`-bit `[even, odd]` lane
 /// packing, and hoisted `x_sum` subtraction, returning exact `[N, M]` column-major `i64` dot products
-/// (`2 * E2M1` integer units when `w_dtype == LSI4_DTYPE_NVFP4`).
+/// (`2 * E2M1` integer units when `w_dtype == BITLOCK_DTYPE_NVFP4`).
 ///
 /// Used by: `cpu_vnni_bias_hoist_gemm_i64` and `engine/tests/runtime_parity/abi_and_cpu_vnni.rs`.
 /// Calls: `cpu_pack_act_eo128_i8_block64`, `CpuCaps::detect`, `avx512_vnni_bias_hoist_row_dot_i64`,
@@ -3081,7 +3081,7 @@ pub fn cpu_vnni_bias_hoist_gemm_i64_with_isa(
     assert_eq!(k % 64, 0, "cpu_vnni_bias_hoist_gemm_i64 requires K % 64 == 0");
     assert!(x_i8_colmajor.len() >= n * k);
     let num_b64 = k / 64;
-    let is_byte_w = matches!(w_dtype, LSI4_DTYPE_I8 | LSI4_DTYPE_U8);
+    let is_byte_w = matches!(w_dtype, BITLOCK_DTYPE_I8 | BITLOCK_DTYPE_U8);
     let row_stride = if is_byte_w { k } else { k / 2 };
     assert!(w_bytes.len() >= m * row_stride);
 
@@ -3145,13 +3145,13 @@ pub fn cpu_vnni_bias_hoist_gemm_i64_with_isa(
                 let mut dot = 0i64;
                 for kk in 0..k {
                     let wq: i64 = match w_dtype {
-                        LSI4_DTYPE_I8 => (w_row[kk] as i8) as i64,
-                        LSI4_DTYPE_U8 => w_row[kk] as i64,
-                        LSI4_DTYPE_NVFP4 => {
+                        BITLOCK_DTYPE_I8 => (w_row[kk] as i8) as i64,
+                        BITLOCK_DTYPE_U8 => w_row[kk] as i64,
+                        BITLOCK_DTYPE_NVFP4 => {
                             let nib = (w_row[kk >> 1] >> ((kk & 1) * 4)) & 0xF;
                             LUT_E2M1_2X_I8[nib as usize] as i64
                         }
-                        LSI4_DTYPE_U4_PACKED => ((w_row[kk >> 1] >> ((kk & 1) * 4)) & 0xF) as i64,
+                        BITLOCK_DTYPE_U4_PACKED => ((w_row[kk >> 1] >> ((kk & 1) * 4)) & 0xF) as i64,
                         _ => {
                             let nib = (w_row[kk >> 1] >> ((kk & 1) * 4)) & 0xF;
                             sign_extend_i4(nib) as i64
@@ -3839,7 +3839,7 @@ pub fn cpu_any_float_gemm_f32(
     let prec = CpuPolicyAPrecision::select(
         w_dtype,
         x_dtype,
-        LSI4_DTYPE_F32,
+        BITLOCK_DTYPE_F32,
         true,
         false,
         false,
@@ -3881,7 +3881,7 @@ pub fn cpu_any_float_gemm_f32(
             let mut row_nonfin = s2_nonfin;
 
             // Fast `VPERMT2B` + `0xF8` bulk decode when `w_dtype == F8_E4M3` and unscaled!
-            if w_dtype == LSI4_DTYPE_F8_E4M3 && scale_mode == 0 && block_tiers.is_none() {
+            if w_dtype == BITLOCK_DTYPE_F8_E4M3 && scale_mode == 0 && block_tiers.is_none() {
                 let mut bf16_row = vec![0u16; k];
                 cpu_vpermt2b_0xf8_e4m3_to_bf16(
                     &w_bytes[rg * k..(rg + 1) * k],
@@ -3889,7 +3889,7 @@ pub fn cpu_any_float_gemm_f32(
                 );
                 let bf_bytes: &[u8] = bytemuck::cast_slice(&bf16_row);
                 for kg in 0..k {
-                    let u = unpack_elem_to_int(bf_bytes, kg, LSI4_DTYPE_BF16);
+                    let u = unpack_elem_to_int(bf_bytes, kg, BITLOCK_DTYPE_BF16);
                     if u.nonfin != 0 {
                         row_nonfin = true;
                     }
@@ -4301,15 +4301,15 @@ pub fn cpu_any_int_fp4_gemm_f32(
     let s2_ps = decompose_f32_to_int_post_scale(tensor_scale_s2);
     let s2_nonfin = !tensor_scale_s2.is_finite();
 
-    let keep_i8_act_prec = matches!(w_dtype, LSI4_DTYPE_I8 | LSI4_DTYPE_U8)
-        && !matches!(x_dtype, LSI4_DTYPE_F32 | LSI4_DTYPE_F64);
+    let keep_i8_act_prec = matches!(w_dtype, BITLOCK_DTYPE_I8 | BITLOCK_DTYPE_U8)
+        && !matches!(x_dtype, BITLOCK_DTYPE_F32 | BITLOCK_DTYPE_F64);
     let prec = CpuPolicyAPrecision::select(
         w_dtype,
         x_dtype,
         if keep_i8_act_prec {
             x_dtype
         } else {
-            LSI4_DTYPE_F32
+            BITLOCK_DTYPE_F32
         },
         if keep_i8_act_prec {
             qzeros_bytes.is_some()
@@ -4321,7 +4321,7 @@ pub fn cpu_any_int_fp4_gemm_f32(
         scale_mode == 0 && tensor_scale_s2 == 1.0,
     );
     let slice_strict_multi = !(keep_i8_act_prec
-        && matches!(x_dtype, LSI4_DTYPE_BF16 | LSI4_DTYPE_F16)
+        && matches!(x_dtype, BITLOCK_DTYPE_BF16 | BITLOCK_DTYPE_F16)
         && qzeros_bytes.is_none());
     let mut x_col_nonfin = vec![false; n];
     let mut x_sliced: Vec<Vec<Vec<CpuSlicedActBlock64>>> = Vec::with_capacity(n);
@@ -4356,11 +4356,11 @@ pub fn cpu_any_int_fp4_gemm_f32(
         && block_tiers.is_none()
         && matches!(
             w_dtype,
-            LSI4_DTYPE_I8
-                | LSI4_DTYPE_U8
-                | LSI4_DTYPE_I4_PACKED
-                | LSI4_DTYPE_U4_PACKED
-                | LSI4_DTYPE_NVFP4
+            BITLOCK_DTYPE_I8
+                | BITLOCK_DTYPE_U8
+                | BITLOCK_DTYPE_I4_PACKED
+                | BITLOCK_DTYPE_U4_PACKED
+                | BITLOCK_DTYPE_NVFP4
         )
         && matches!(scale_mode, 0 | 2 | 3 | 4 | 5);
 
@@ -4373,10 +4373,10 @@ pub fn cpu_any_int_fp4_gemm_f32(
             if can_direct_vnni_4b_or_8b && !s2_nonfin {
                 let mut scale_nonfin = false;
                 let mut blk16_ps = vec![
-                    Lsi4IntPostScale {
+                    BitLockIntPostScale {
                         sig24_u32: 1 << 23,
                         exp2_i16: 1,
-                        flags_u16: LSI4_POST_SCALE_FLAG_POW2,
+                        flags_u16: BITLOCK_POST_SCALE_FLAG_POW2,
                     };
                     num_blks16
                 ];
@@ -4399,7 +4399,7 @@ pub fn cpu_any_int_fp4_gemm_f32(
                 }
 
                 if !scale_nonfin {
-                    let e2m1_exp_adj = if w_dtype == LSI4_DTYPE_NVFP4 { -1 } else { 0 };
+                    let e2m1_exp_adj = if w_dtype == BITLOCK_DTYPE_NVFP4 { -1 } else { 0 };
                     for col_n in 0..n {
                         if x_col_nonfin[col_n] {
                             break;
@@ -4414,7 +4414,7 @@ pub fn cpu_any_int_fp4_gemm_f32(
                                 let row_ps = blk16_ps[0];
                                 let mut w_byte_64 = [0u8; 64];
                                 let w_signed = match w_dtype {
-                                    LSI4_DTYPE_I8 => {
+                                    BITLOCK_DTYPE_I8 => {
                                         for j in 0..64 {
                                             if b64 * 64 + j < k {
                                                 w_byte_64[j] = w_bytes[rg * k + b64 * 64 + j];
@@ -4422,7 +4422,7 @@ pub fn cpu_any_int_fp4_gemm_f32(
                                         }
                                         true
                                     }
-                                    LSI4_DTYPE_U8 => {
+                                    BITLOCK_DTYPE_U8 => {
                                         for j in 0..64 {
                                             if b64 * 64 + j < k {
                                                 w_byte_64[j] = w_bytes[rg * k + b64 * 64 + j];
@@ -4430,7 +4430,7 @@ pub fn cpu_any_int_fp4_gemm_f32(
                                         }
                                         false
                                     }
-                                    LSI4_DTYPE_NVFP4 => {
+                                    BITLOCK_DTYPE_NVFP4 => {
                                         for j in 0..64 {
                                             let kg = b64 * 64 + j;
                                             if kg < k {
@@ -4442,7 +4442,7 @@ pub fn cpu_any_int_fp4_gemm_f32(
                                         }
                                         true
                                     }
-                                    LSI4_DTYPE_U4_PACKED => {
+                                    BITLOCK_DTYPE_U4_PACKED => {
                                         for j in 0..64 {
                                             let kg = b64 * 64 + j;
                                             if kg < k {
@@ -4485,7 +4485,7 @@ pub fn cpu_any_int_fp4_gemm_f32(
                                 // evaluate all 4 subblocks per `VPDPBUSD` via 4x128 lane reduction!
                                 let mut w_u8_64 = [0u8; 64];
                                 let bias: i64 = match w_dtype {
-                                    LSI4_DTYPE_I8 => {
+                                    BITLOCK_DTYPE_I8 => {
                                         for j in 0..64 {
                                             if b64 * 64 + j < k {
                                                 w_u8_64[j] = w_bytes[rg * k + b64 * 64 + j] ^ 0x80;
@@ -4495,7 +4495,7 @@ pub fn cpu_any_int_fp4_gemm_f32(
                                         }
                                         128
                                     }
-                                    LSI4_DTYPE_U8 => {
+                                    BITLOCK_DTYPE_U8 => {
                                         for j in 0..64 {
                                             if b64 * 64 + j < k {
                                                 w_u8_64[j] = w_bytes[rg * k + b64 * 64 + j];
@@ -4503,7 +4503,7 @@ pub fn cpu_any_int_fp4_gemm_f32(
                                         }
                                         0
                                     }
-                                    LSI4_DTYPE_NVFP4 => {
+                                    BITLOCK_DTYPE_NVFP4 => {
                                         for j in 0..64 {
                                             let kg = b64 * 64 + j;
                                             if kg < k {
@@ -4517,7 +4517,7 @@ pub fn cpu_any_int_fp4_gemm_f32(
                                         }
                                         12
                                     }
-                                    LSI4_DTYPE_U4_PACKED => {
+                                    BITLOCK_DTYPE_U4_PACKED => {
                                         for j in 0..64 {
                                             let kg = b64 * 64 + j;
                                             if kg < k {
@@ -4586,7 +4586,7 @@ pub fn cpu_any_int_fp4_gemm_f32(
                 };
                 let mut zp_i = 0i32;
                 if let Some(zb) = qzeros_bytes {
-                    if zero_dtype != LSI4_DTYPE_AUTO {
+                    if zero_dtype != BITLOCK_DTYPE_AUTO {
                         zp_i = if scale_mode == 10 || gptq_v1_plus_one {
                             let m8 = m.div_ceil(8);
                             let word = read_u32_le(zb, g_col * m8 + (rg >> 3));
@@ -4608,7 +4608,7 @@ pub fn cpu_any_int_fp4_gemm_f32(
                 let mut u = if qweight_k_major_gptq {
                     let w = read_u32_le(w_bytes, (kg >> 3) * m + rg);
                     let nib = ((w >> ((kg & 7) * 4)) & 0xF) as u8;
-                    let q_raw = if w_dtype == LSI4_DTYPE_I4_PACKED {
+                    let q_raw = if w_dtype == BITLOCK_DTYPE_I4_PACKED {
                         sign_extend_i4(nib)
                     } else {
                         nib as i32
@@ -4620,12 +4620,12 @@ pub fn cpu_any_int_fp4_gemm_f32(
                         exp2: 0,
                         nonfin: 0,
                     }
-                } else if w_dtype == LSI4_DTYPE_NF4 {
+                } else if w_dtype == BITLOCK_DTYPE_NF4 {
                     let b = w_bytes.get((rg * k + kg) >> 1).copied().unwrap_or(0);
                     let nib = ((b >> (((rg * k + kg) & 1) * 4)) & 0xF) as usize;
                     let vf = LUT_NF4_QLORA_F32[nib] - (zp_i as f32);
-                    unpack_elem_to_int(&vf.to_le_bytes(), 0, LSI4_DTYPE_F32)
-                } else if w_dtype == LSI4_DTYPE_NVFP4 {
+                    unpack_elem_to_int(&vf.to_le_bytes(), 0, BITLOCK_DTYPE_F32)
+                } else if w_dtype == BITLOCK_DTYPE_NVFP4 {
                     let elem = rg * k + kg;
                     let nib = (w_bytes.get(elem >> 1).copied().unwrap_or(0) >> ((elem & 1) * 4)) & 0xF;
                     let v2 = (LUT_E2M1_2X_I8[nib as usize] as i32) - 2 * zp_i;
@@ -4637,17 +4637,17 @@ pub fn cpu_any_int_fp4_gemm_f32(
                     }
                 } else {
                     let q_raw = match w_dtype {
-                        LSI4_DTYPE_I8 => (w_bytes[rg * k + kg] as i8) as i32,
-                        LSI4_DTYPE_U8 => w_bytes[rg * k + kg] as i32,
-                        LSI4_DTYPE_I4_PACKED => {
+                        BITLOCK_DTYPE_I8 => (w_bytes[rg * k + kg] as i8) as i32,
+                        BITLOCK_DTYPE_U8 => w_bytes[rg * k + kg] as i32,
+                        BITLOCK_DTYPE_I4_PACKED => {
                             let elem = rg * k + kg;
                             sign_extend_i4((w_bytes[elem >> 1] >> ((elem & 1) * 4)) & 0xF)
                         }
-                        LSI4_DTYPE_U4_PACKED => {
+                        BITLOCK_DTYPE_U4_PACKED => {
                             let elem = rg * k + kg;
                             ((w_bytes[elem >> 1] >> ((elem & 1) * 4)) & 0xF) as i32
                         }
-                        LSI4_DTYPE_I32 => read_u32_le(w_bytes, rg * k + kg) as i32,
+                        BITLOCK_DTYPE_I32 => read_u32_le(w_bytes, rg * k + kg) as i32,
                         _ => 0,
                     };
                     let q = q_raw - zp_i;
@@ -4974,9 +4974,9 @@ pub fn cpu_vnni_i8_i4_e2m1_gemm_f32(
                                             x_sum64[col_n * num_b64 + b64] as i64,
                                             1,
                                             if is_e2m1 {
-                                                LSI4_DTYPE_NVFP4
+                                                BITLOCK_DTYPE_NVFP4
                                             } else {
-                                                LSI4_DTYPE_I4_PACKED
+                                                BITLOCK_DTYPE_I4_PACKED
                                             },
                                         )
                                     }
@@ -5354,10 +5354,10 @@ pub fn cpu_any_t1_sparse_int4_gemm_f32(
                                 scale_dtype,
                             ))
                         })
-                        .unwrap_or(Lsi4IntPostScale {
+                        .unwrap_or(BitLockIntPostScale {
                             sig24_u32: 1 << 23,
                             exp2_i16: 1,
-                            flags_u16: LSI4_POST_SCALE_FLAG_POW2,
+                            flags_u16: BITLOCK_POST_SCALE_FLAG_POW2,
                         });
                     super_acc = super_acc.merge(blk_acc.apply_post_scale_u128(sc_ps));
                 }
@@ -5423,7 +5423,7 @@ pub fn cpu_csr_patch_gemm_f32(
                         let wu = unpack_elem_to_int(
                             &vals_f32[idx].to_le_bytes(),
                             0,
-                            LSI4_DTYPE_F32,
+                            BITLOCK_DTYPE_F32,
                         );
                         let xu = xr[kk];
                         if wu.nonfin != 0 || xu.nonfin != 0 {
@@ -5512,22 +5512,22 @@ pub fn cpu_epilogue_apply_f32(
             let v = f32::from_bits(vb);
             let dst_idx = col_n * m + row_m;
             match out_dtype {
-                LSI4_DTYPE_F8_E5M2 | LSI4_DTYPE_F8_E4M3 => {
-                    out_bytes[dst_idx] = if out_dtype == LSI4_DTYPE_F8_E4M3 {
+                BITLOCK_DTYPE_F8_E5M2 | BITLOCK_DTYPE_F8_E4M3 => {
+                    out_bytes[dst_idx] = if out_dtype == BITLOCK_DTYPE_F8_E4M3 {
                         f32_to_e4m3fn_signed_byte_rne(v)
                     } else {
                         f32_to_e5m2_signed_byte_rne(v)
                     };
                 }
-                LSI4_DTYPE_F32 => {
+                BITLOCK_DTYPE_F32 => {
                     let o = dst_idx * 4;
                     out_bytes[o..o + 4].copy_from_slice(&vb.to_le_bytes());
                 }
-                LSI4_DTYPE_F64 => {
+                BITLOCK_DTYPE_F64 => {
                     let o = dst_idx * 8;
                     out_bytes[o..o + 8].copy_from_slice(&(v as f64).to_le_bytes());
                 }
-                LSI4_DTYPE_F16 => {
+                BITLOCK_DTYPE_F16 => {
                     let o = dst_idx * 2;
                     let h = f32_to_f16_bits_rne_safe(v);
                     out_bytes[o..o + 2].copy_from_slice(&h.to_le_bytes());
@@ -5543,7 +5543,7 @@ pub fn cpu_epilogue_apply_f32(
 }
 
 /// Apply the IEEE-754 `FP64` post-dot-product output epilogue (`c_acc * post_scale_f64 + bias[row_m]`)
-/// preserving full 64-bit precision when `out_dtype == LSI4_DTYPE_F64`.
+/// preserving full 64-bit precision when `out_dtype == BITLOCK_DTYPE_F64`.
 ///
 /// Used by: `crate::runtime::funnel_executor` and `crate::runtime::linear_executor`.
 /// Calls: `decode_float_elem_f64` and `write_elem_from_f64`.
@@ -5611,13 +5611,13 @@ pub fn cpu_embed_gather_exact(
 
     for tok in 0..n_tokens {
         let row_id_i64: i64 = match id_dtype {
-            LSI4_DTYPE_I32 => read_i32_le(token_ids_bytes, tok) as i64,
-            LSI4_DTYPE_I64 => {
+            BITLOCK_DTYPE_I32 => read_i32_le(token_ids_bytes, tok) as i64,
+            BITLOCK_DTYPE_I64 => {
                 let o = tok * 8;
                 i64::from_le_bytes(token_ids_bytes[o..o + 8].try_into().unwrap())
             }
-            LSI4_DTYPE_U32 => read_u32_le(token_ids_bytes, tok) as i64,
-            LSI4_DTYPE_U64 => {
+            BITLOCK_DTYPE_U32 => read_u32_le(token_ids_bytes, tok) as i64,
+            BITLOCK_DTYPE_U64 => {
                 let o = tok * 8;
                 u64::from_le_bytes(token_ids_bytes[o..o + 8].try_into().unwrap()) as i64
             }
@@ -5625,19 +5625,19 @@ pub fn cpu_embed_gather_exact(
         };
         if row_id_i64 < 0 || (row_id_i64 as usize) >= v_rows {
             return Err(format!(
-                "lsi4_embed_gather token_id {} out of range [0, {})",
+                "bitlock_embed_gather token_id {} out of range [0, {})",
                 row_id_i64, v_rows
             ));
         }
         let row_id = row_id_i64 as usize;
 
         // Fast bit-exact integer path whenever `w_dtype != NF4` and `out_dtype != F64` (or `ps_unit`):
-        let use_pure_int = w_dtype != LSI4_DTYPE_NF4 && post_scale_f64.is_finite();
+        let use_pure_int = w_dtype != BITLOCK_DTYPE_NF4 && post_scale_f64.is_finite();
         if use_pure_int {
             let mut row_elems = vec![UnpackedIntElem::default(); k];
             let mut any_nf = false;
             for kk in 0..k {
-                let mut u = if w_dtype == LSI4_DTYPE_I32 {
+                let mut u = if w_dtype == BITLOCK_DTYPE_I32 {
                     let v = read_u32_le(w_bytes, row_id * k + kk) as i32;
                     UnpackedIntElem {
                         sign: u32::from(v < 0),
@@ -5749,7 +5749,7 @@ pub fn cpu_embed_gather_exact(
 
                 for kk in 0..k {
                     let dst_idx = tok * k + kk;
-                    if out_dtype == LSI4_DTYPE_F64 && !ps_unit {
+                    if out_dtype == BITLOCK_DTYPE_F64 && !ps_unit {
                         let v = f64::from_bits(row_accs[kk].to_f64_bits()) * post_scale_f64;
                         let o = dst_idx * 8;
                         out_bytes[o..o + 8].copy_from_slice(&v.to_le_bytes());
@@ -5770,13 +5770,13 @@ pub fn cpu_embed_gather_exact(
         for kk in 0..k {
             let v = if matches!(
                 w_dtype,
-                LSI4_DTYPE_AUTO
-                    | LSI4_DTYPE_F8_E5M2
-                    | LSI4_DTYPE_F8_E4M3
-                    | LSI4_DTYPE_BF16
-                    | LSI4_DTYPE_F16
-                    | LSI4_DTYPE_F32
-                    | LSI4_DTYPE_F64
+                BITLOCK_DTYPE_AUTO
+                    | BITLOCK_DTYPE_F8_E5M2
+                    | BITLOCK_DTYPE_F8_E4M3
+                    | BITLOCK_DTYPE_BF16
+                    | BITLOCK_DTYPE_F16
+                    | BITLOCK_DTYPE_F32
+                    | BITLOCK_DTYPE_F64
             ) {
                 decode_float_elem_f64(w_bytes, row_id * k + kk, w_dtype)
             } else {

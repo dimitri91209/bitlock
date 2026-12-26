@@ -1,0 +1,275 @@
+// SPDX-License-Identifier: Apache-2.0
+// Production Universal Tier-B Exact Verify GEMM (OpSDot, N_TILE = 4) for FormatId::GptqInt4SplitThreeBitCore
+//   - Decodes each [16 x 64] weight tile ONCE into registers and dots against up to 4 tokens per workgroup!
+//   - Zero inner-loop barrier() on Wave32 (subgroupExclusiveAdd), preloaded uvec4 escape words (0 inner VMEM loads)
+//   - 100% BIT-EXACT across all 254 finite BF16 octaves (14-octave A0..A3 single-i32 + exact deep_bf16 + StickyAccI64 + single RNE)
+//   - 0 OpTypeFloat, 0 OpUDiv, 0 Int64, 0 u128, LDS = 3,072 B <= 16,384 B, 0 spills, ISA < 24 KB
+//
+// Used by: engine/src/next_gen_runtime/gptq_int4_split_three_bit_core/mod.rs
+// Calls:   gptq_int4_split_core_abi.glsl, sticky_i64_uvec2.glsl, gptq_int4_tile_decode.glsl
+#version 460
+#extension GL_KHR_shader_subgroup_basic                : require
+#extension GL_KHR_shader_subgroup_arithmetic           : require
+#extension GL_KHR_shader_subgroup_shuffle              : require
+#extension GL_EXT_integer_dot_product                  : require
+#extension GL_EXT_control_flow_attributes              : require
+
+#include "gptq_int4_split_core_abi.glsl"
+#include "sticky_i64_uvec2.glsl"
+
+NEXTGEN_DECLARE_LOCAL_SIZE_1D();
+
+// Layout B (MatrixComputeLayout, 6 SSBOs)
+layout(std430, binding = 0) readonly  buffer PrimaryWeightBuffer    { uint data[]; } primary_weight_buf;
+layout(std430, binding = 1) readonly  buffer SecondaryWeightBuffer  { uint data[]; } secondary_weight_buf;
+layout(std430, binding = 2) readonly  buffer SlicedActivationBuffer { uint data[]; } activation_buf;
+layout(std430, binding = 3) readonly  buffer UnusedAuxActBuffer     { uint data[]; } unused_aux_act_buf;
+layout(std430, binding = 4) writeonly buffer OutputBuffer           { uint data[]; } out_buf;
+layout(std430, binding = 5) readonly  buffer AuxiliaryIndexBuffer   { uint data[]; } aux_index_buf;
+
+#include "gptq_int4_tile_decode.glsl"
+
+// 2,240 B LDS exact (<= 16,384 B)
+shared uint  smem_esc_cnt[32];
+shared uvec4 smem_acc_part[128];
+shared uint  smem_out_b16[16];
+
+void main() {
+    uint row_tile_idx = gl_WorkGroupID.x;
+    uint tok_base     = gl_WorkGroupID.z * 4u;
+    if (row_tile_idx >= gpc.num_m_tiles || tok_base >= gpc.num_tokens) return;
+    uint n_valid = min(4u, gpc.num_tokens - tok_base);
+
+    uint tid         = gl_LocalInvocationID.x;
+    uint num_rg      = min(SPEC_LOCAL_SIZE_X >> 5u, 4u);
+    uint num_rg_shift = uint(findLSB(max(num_rg, 1u)));
+    uint rg          = tid >> 5u;
+    uint lane32      = tid & 31u;
+    uint row_local   = lane32 & 15u;
+    uint half_idx    = lane32 >> 4u;
+    uint global_row  = (row_tile_idx << 4u) + row_local;
+
+    uint group_blk_shift = uint(findLSB(max(gpc.group_size >> 6u, 1u)));
+    bool uniform_qz      = (gpc.flags & GPTQ_PC_FLAG_UNIFORM_QZEROS) != 0u;
+    bool qz_plus1        = (gpc.flags & GPTQ_PC_FLAG_QZEROS_PLUS_ONE) != 0u;
+
+    uint core_row_base  = gpc.core3_tiles_word_off + row_tile_idx * gpc.num_blk64 * GPTQ_CORE3_TILE_WORDS_U32;
+    uint scale_row_base = gpc.scales_fp16_word_off + row_tile_idx * gpc.num_groups * GPTQ_SCALE_GROUP_TILE_WORDS_U32;
+    uint qz_row_base    = gpc.qzeros_word_off + row_tile_idx * gpc.num_groups * GPTQ_QZERO_GROUP_TILE_WORDS_U32;
+    uint dir_row_base   = gpc.tile_esc_dir_word_off + row_tile_idx * gpc.num_blk64;
+
+    uvec2 acc_mag[4];
+    uint  acc_meta[4];
+    [[unroll]] for (uint lt = 0u; lt < 4u; ++lt) {
+        acc_mag[lt]  = uvec2(0u, 0u);
+        acc_meta[lt] = 32768u;
+    }
+
+    uint num_iters = (gpc.num_blk64 + num_rg - 1u) >> num_rg_shift;
+    [[dont_unroll]] for (uint it = 0u; it < num_iters; ++it) {
+        uint blk = it * num_rg + rg;
+        bool active_blk = (blk < gpc.num_blk64) && (rg < num_rg);
+        uint w0 = 0u, w1 = 0u, w2 = 0u;
+        uint lane_esc = 0u;
+
+        if (active_blk) {
+            uint tile_base = core_row_base + blk * GPTQ_CORE3_TILE_WORDS_U32;
+            w0 = primary_weight_buf.data[tile_base + 0u  + lane32];
+            w1 = primary_weight_buf.data[tile_base + 32u + lane32];
+            w2 = primary_weight_buf.data[tile_base + 64u + lane32];
+            lane_esc = count_lane32_escapes(w0, w1, w2);
+        }
+
+        uint esc_prefix = 0u;
+        if (SPEC_SG_SIZE == 32u) {
+            esc_prefix = subgroupExclusiveAdd(lane_esc);
+        } else if (SPEC_SG_SIZE == 64u && gl_SubgroupSize >= 64u) {
+            uint sg_excl    = subgroupExclusiveAdd(lane_esc);
+            uint lo32_total = subgroupShuffle(sg_excl + lane_esc, 31u);
+            esc_prefix      = (gl_SubgroupInvocationID >= 32u) ? (sg_excl - lo32_total) : sg_excl;
+        } else {
+            uint sg_excl = subgroupExclusiveAdd(lane_esc);
+            uint sg_tot  = subgroupAdd(lane_esc);
+            if (subgroupElect() && gl_SubgroupID < 32u) {
+                smem_esc_cnt[gl_SubgroupID] = sg_tot;
+            }
+            barrier();
+            uint sg_shift   = uint(findLSB(SPEC_SG_SIZE));
+            uint sgs_per_rg = 32u >> sg_shift;
+            uint sg_in_rg   = lane32 >> sg_shift;
+            uint sg_base    = rg * sgs_per_rg;
+            uint prev_sgs   = 0u;
+            [[dont_unroll]] for (uint s = 0u; s < sg_in_rg; ++s) {
+                prev_sgs += smem_esc_cnt[sg_base + s];
+            }
+            esc_prefix = prev_sgs + sg_excl;
+        }
+
+        if (active_blk && global_row < gpc.num_rows) {
+            uint grp = blk >> group_blk_shift;
+            uint sc_word = primary_weight_buf.data[scale_row_base + grp * GPTQ_SCALE_GROUP_TILE_WORDS_U32 + (row_local >> 1u)];
+            uint sc_fp16 = (sc_word >> ((row_local & 1u) << 4u)) & 0xFFFFu;
+            int sc_m11, sc_exp2;
+            decode_fp16_exact(sc_fp16, sc_m11, sc_exp2);
+
+            if (sc_m11 != 0) {
+                int zp = int(gpc.uniform_zero_point);
+                if (!uniform_qz) {
+                    uint qzw = primary_weight_buf.data[qz_row_base + grp * GPTQ_QZERO_GROUP_TILE_WORDS_U32 + (row_local >> 3u)];
+                    zp = int((qzw >> ((row_local & 7u) << 2u)) & 0xFu) + (qz_plus1 ? 1 : 0);
+                }
+                uint bit_cursor = esc_prefix * 3u;
+                uint esc_base = gpc.esc_stream_word_off + secondary_weight_buf.data[dir_row_base + blk];
+                uvec4 esc_ew = preload_lane_esc_words(esc_base, bit_cursor, lane_esc);
+                uint rel_bit = bit_cursor & 31u;
+                uint zp_packed = uint(zp) * 0x01010101u;
+
+                // Decode all 8 exact int8 quads ONCE per block -> reused across all n_valid <= 4 tokens!
+                uint w_exact[8];
+                [[dont_unroll]] for (uint q = 0u; q < 8u; ++q) {
+                    uint src_w = (q < 4u) ? w0 : w1;
+                    uint s = q & 3u;
+                    uint q3_quad = ((src_w >> (s << 1u)) & 0x03030303u) | (((w2 >> q) & 0x01010101u) << 2u);
+                    w_exact[q] = decode_quad_exact_s8_preloaded(q3_quad, zp_packed, zp, esc_ew, rel_bit);
+                }
+
+                [[dont_unroll]] for (uint lt = 0u; lt < n_valid; ++lt) {
+                    uint act_base = ((tok_base + lt) * gpc.num_blk64 + blk) * GPTQ_VERIFY_ACT_BLK_STRIDE_U32;
+                    uint act_flags = activation_buf.data[act_base + GPTQ_VERIFY_ACT_OFF_FLAGS];
+                    if ((act_flags & GPTQ_ACT_FLAG_ALL_ZERO) != 0u) continue;
+
+                    uint a0_base = act_base + GPTQ_VERIFY_ACT_OFF_A0_S8 + (half_idx << 3u);
+                    uint a1_base = act_base + GPTQ_VERIFY_ACT_OFF_A1_S8 + (half_idx << 3u);
+                    uint a2_base = act_base + GPTQ_VERIFY_ACT_OFF_A2_S8 + (half_idx << 3u);
+                    uint a3_base = act_base + GPTQ_VERIFY_ACT_OFF_A3_S8 + (half_idx << 3u);
+                    bool has_a23  = (act_flags & GPTQ_ACT_FLAG_HAS_A23) != 0u;
+                    bool has_deep = (act_flags & GPTQ_ACT_FLAG_HAS_DEEP) != 0u;
+
+                    int dot_a0 = 0;
+                    int dot_a1 = 0;
+                    int dot_a2 = 0;
+                    int dot_a3 = 0;
+                    [[unroll]] for (uint q = 0u; q < 8u; ++q) {
+                        int wq = int(w_exact[q]);
+                        dot_a0 += dotPacked4x8EXT(wq, int(activation_buf.data[a0_base + q]));
+                        dot_a1 += dotPacked4x8EXT(wq, int(activation_buf.data[a1_base + q]));
+                    }
+                    if (has_a23) {
+                        [[unroll]] for (uint q = 0u; q < 8u; ++q) {
+                            int wq = int(w_exact[q]);
+                            dot_a2 += dotPacked4x8EXT(wq, int(activation_buf.data[a2_base + q]));
+                            dot_a3 += dotPacked4x8EXT(wq, int(activation_buf.data[a3_base + q]));
+                        }
+                    }
+
+                    StickyAccI64 cur;
+                    cur.mag = acc_mag[lt];
+                    cur.exp2 = int(acc_meta[lt] & 0xFFFFu) - 32768;
+                    cur.flags = acc_meta[lt] >> 16u;
+                    int act_exp = int(activation_buf.data[act_base + GPTQ_VERIFY_ACT_OFF_EXP]);
+                    bool is_fp16_act = (gptq_act_dtype() == DTYPE_FP16);
+                    int dot_01 = (dot_a0 << 7) + dot_a1;
+                    int dot_all = has_a23 ? ((dot_01 << (is_fp16_act ? 4u : 7u)) + (dot_a2 << 7) + dot_a3) : dot_01;
+                    int exp_bias = is_fp16_act ? (has_a23 ? -32 : -28) : (has_a23 ? -147 : -140);
+                    if (dot_all != 0) {
+                        uvec2 prod64 = s64_mul_i32_i32(dot_all, sc_m11);
+                        cur = sticky_merge_i64(cur, sticky_i64_from_s64(prod64, (act_exp + exp_bias) + sc_exp2));
+                    }
+
+                    if (has_deep) {
+                        uint deep_mask = activation_buf.data[act_base + ((half_idx == 0u) ? GPTQ_VERIFY_ACT_OFF_DEEP_LO : GPTQ_VERIFY_ACT_OFF_DEEP_HI)];
+                        [[dont_unroll]] while (deep_mask != 0u) {
+                            uint local_c = uint(findLSB(deep_mask));
+                            deep_mask &= (deep_mask - 1u);
+                            uint c = (half_idx << 5u) + local_c;
+                            int w_s8 = bitfieldExtract(int(w_exact[local_c >> 2u]), int((local_c & 3u) << 3u), 8);
+                            uint dw = activation_buf.data[act_base + GPTQ_VERIFY_ACT_OFF_DEEP_BF16 + (c >> 1u)];
+                            uint b16 = (dw >> ((c & 1u) << 4u)) & 0xFFFFu;
+                            gptq_merge_deep_or_nonfinite_i64(w_s8, sc_m11, sc_exp2, b16, is_fp16_act, cur);
+                        }
+                    }
+                    acc_mag[lt]  = cur.mag;
+                    acc_meta[lt] = (uint(cur.exp2 + 32768) & 0xFFFFu) | (cur.flags << 16u);
+                }
+            } else {
+                bool is_fp16_act = (gptq_act_dtype() == DTYPE_FP16);
+                [[dont_unroll]] for (uint lt = 0u; lt < n_valid; ++lt) {
+                    uint act_base = ((tok_base + lt) * gpc.num_blk64 + blk) * GPTQ_VERIFY_ACT_BLK_STRIDE_U32;
+                    uint act_flags = activation_buf.data[act_base + GPTQ_VERIFY_ACT_OFF_FLAGS];
+                    if ((act_flags & GPTQ_ACT_FLAG_HAS_DEEP) == 0u) continue;
+                    uint deep_mask = activation_buf.data[act_base + ((half_idx == 0u) ? GPTQ_VERIFY_ACT_OFF_DEEP_LO : GPTQ_VERIFY_ACT_OFF_DEEP_HI)];
+                    [[dont_unroll]] while (deep_mask != 0u) {
+                        uint local_c = uint(findLSB(deep_mask));
+                        deep_mask &= (deep_mask - 1u);
+                        uint c = (half_idx << 5u) + local_c;
+                        uint dw = activation_buf.data[act_base + GPTQ_VERIFY_ACT_OFF_DEEP_BF16 + (c >> 1u)];
+                        uint b16 = (dw >> ((c & 1u) << 4u)) & 0xFFFFu;
+                        bool is_nf = is_fp16_act ? (((b16 >> 10u) & 0x1Fu) == 31u) : (((b16 >> 7u) & 0xFFu) == 255u);
+                        if (is_nf) {
+                            acc_meta[lt] |= (STICKY64_FLAG_NAN << 16u);
+                        }
+                    }
+                }
+            }
+        }
+        if (SPEC_SG_SIZE < 32u) {
+            barrier();
+        }
+    }
+
+    uint out_dt = gptq_out_dtype();
+    bool has_bias = (gpc.flags & GPTQ_PC_FLAG_HAS_NONZERO_BIAS) != 0u;
+    [[dont_unroll]] for (uint lt = 0u; lt < n_valid; ++lt) {
+        if (tid < 128u) {
+            smem_acc_part[tid] = uvec4(acc_mag[lt].x, acc_mag[lt].y, uint(int(acc_meta[lt] & 0xFFFFu) - 32768), acc_meta[lt] >> 16u);
+        }
+        barrier();
+
+        if (tid < 16u) {
+            uint r = tid;
+            uint gr = (row_tile_idx << 4u) + r;
+            StickyAccI64 row_acc = sticky_i64_zero();
+            if (gr < gpc.num_rows) {
+                [[dont_unroll]] for (uint g = 0u; g < num_rg; ++g) {
+                    uvec4 p0 = smem_acc_part[(g << 5u) + r];
+                    uvec4 p1 = smem_acc_part[(g << 5u) + 16u + r];
+                    StickyAccI64 a0; a0.mag = p0.xy; a0.exp2 = int(p0.z); a0.flags = p0.w;
+                    StickyAccI64 a1; a1.mag = p1.xy; a1.exp2 = int(p1.z); a1.flags = p1.w;
+                    row_acc = sticky_merge_i64(row_acc, a0);
+                    row_acc = sticky_merge_i64(row_acc, a1);
+                }
+                if (has_bias) {
+                    uint bw = primary_weight_buf.data[gpc.bias_fp16_word_off + (gr >> 1u)];
+                    uint b16 = (bw >> ((gr & 1u) << 4u)) & 0xFFFFu;
+                    int bm, be;
+                    decode_fp16_exact(b16, bm, be);
+                    if (bm != 0) {
+                        row_acc = sticky_merge_i64(row_acc, sticky_i64_from_s64(s64_from_i32(bm), be));
+                    }
+                }
+                if (out_dt == DTYPE_FP32) {
+                    uint out_tok_base = (gpc.token_offset + tok_base + lt) * gpc.out_row_stride_u32;
+                    out_buf.data[out_tok_base + gr] = sticky_i64_to_fp32_rne(row_acc);
+                } else {
+                    smem_out_b16[r] = (out_dt == DTYPE_FP16)
+                        ? sticky_i64_to_fp16_rne(row_acc)
+                        : sticky_i64_to_bf16_rne(row_acc);
+                }
+            } else {
+                smem_out_b16[r] = 0u;
+            }
+        }
+        barrier();
+
+        if (out_dt != DTYPE_FP32 && tid < 8u) {
+            uint r_pair = (row_tile_idx << 4u) + (tid << 1u);
+            if (r_pair < gpc.num_rows) {
+                uint out_tok_base = (gpc.token_offset + tok_base + lt) * gpc.out_row_stride_u32;
+                out_buf.data[out_tok_base + (r_pair >> 1u)] = smem_out_b16[tid << 1u] | (smem_out_b16[(tid << 1u) + 1u] << 16u);
+            }
+        }
+        if (lt + 1u < n_valid) {
+            barrier();
+        }
+    }
+}

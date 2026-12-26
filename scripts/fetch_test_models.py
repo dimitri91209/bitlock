@@ -23,7 +23,7 @@ Chronological execution order in this script:
 
 Used by:
   - One-time local test-model setup (`python3 scripts/fetch_test_models.py`) prior to running
-    `scripts/verify_model_equivalence.py`.
+    `scripts/run_canonical_benchmark.py`.
 Calls:
   - `huggingface_hub.snapshot_download`
   - `safetensors.torch.{load_file, save_file}`
@@ -194,7 +194,7 @@ def build_derived_variant(base_dir: Path, variant: str, force: bool = False) -> 
             out_tensors[k] = t.to(dtype=target_dtype).contiguous() if t.is_floating_point() else t.contiguous()
         cfg["dtype"] = dtype_str
         cfg["torch_dtype"] = dtype_str
-        cfg["lsi4_source_dtype"] = dtype_str
+        cfg["bitlock_source_dtype"] = dtype_str
 
     elif variant == "qwen3_0_6b_f8_e5m2":
         for k, t in tensors.items():
@@ -209,7 +209,7 @@ def build_derived_variant(base_dir: Path, variant: str, force: bool = False) -> 
                 out_tensors[f"{prefix}.weight_scale"] = scale.to(torch.float32).contiguous()
             else:
                 out_tensors[k] = t.contiguous()
-        cfg["lsi4_source_dtype"] = "F8_E5M2"
+        cfg["bitlock_source_dtype"] = "F8_E5M2"
 
     elif variant == "qwen3_0_6b_u8":
         for k, t in tensors.items():
@@ -226,7 +226,7 @@ def build_derived_variant(base_dir: Path, variant: str, force: bool = False) -> 
                 out_tensors[f"{prefix}.qzeros"] = zp.contiguous()
             else:
                 out_tensors[k] = t.contiguous()
-        cfg["lsi4_source_dtype"] = "U8"
+        cfg["bitlock_source_dtype"] = "U8"
 
     else:
         raise ValueError(f"Unknown derived variant: {variant}")
@@ -236,7 +236,7 @@ def build_derived_variant(base_dir: Path, variant: str, force: bool = False) -> 
         f.write("\n")
 
     print(f"[derive] Writing {st_out} ({len(out_tensors)} tensors)...")
-    save_file(out_tensors, str(st_out), metadata={"format": "pt", "lsi4_variant": variant})
+    save_file(out_tensors, str(st_out), metadata={"format": "pt", "bitlock_variant": variant})
     size_mb = st_out.stat().st_size / (1024 * 1024)
     print(f"[derive] Built {variant}: {size_mb:.1f} MiB")
     return out_dir

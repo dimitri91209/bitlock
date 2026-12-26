@@ -2,7 +2,7 @@
 // Dedicated Single-Purpose BitNest-1R FlashProve lm_head Pass-2 Filter (Layout D, 112 B PC, SpecId 0..5)
 //   Used by: engine/src/next_gen_runtime/embed_and_lm_head.rs (Stage E BitNest-1R FlashProve Pass 2)
 //   Calls:   common_abi.glsl, sticky_i64_uvec2.glsl
-//   Proof:   proofs/LosslessSparseInt4/NextGenBitNest1RKaratsuba.lean (`flashprove_ball_box_common_exp_zero_flip_exact`)
+//   Proof:   proofs/BitLock/NextGenBitNest1RKaratsuba.lean (`flashprove_ball_box_common_exp_zero_flip_exact`)
 //   Architecture (Core Rule 2, Core Rule 4, Core Rule 14, Core Rule 16):
 //     - 100% Pure Integer Core Vulkan 1.3 (0 OpTypeFloat, 0 OpUDiv, 0 Int64, 0 OpCapability DotProduct).
 //     - Subgroup-size agnostic (`S in {8, 16, 32, 64, 128}`).

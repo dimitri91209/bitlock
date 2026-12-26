@@ -86,6 +86,7 @@ const uint PC_FLAG_ACT_LAYOUT_MODE_SHIFT            = 30u;
 const uint PC_ACT_LAYOUT_MODE_STANDARD       = 0u;
 const uint PC_ACT_LAYOUT_MODE_DUAL_COLPACK   = 1u;
 const uint PC_ACT_LAYOUT_MODE_TRIPLE_COLPACK = 2u;
+const uint PC_ACT_LAYOUT_MODE_RAW_FP16       = 3u;
 
 uint flags_out_dtype(uint flags)       { return flags & 0xFu; }
 uint flags_act_dtype(uint flags)       { return (flags >> 4u) & 0xFu; }
@@ -116,6 +117,7 @@ const uint FMT_BF16_CHAINED_POPCOUNT_12OCT_DIRECT = 2u;
 const uint FMT_BF16_CHAINED_POPCOUNT_20OCT_DIRECT = 3u;
 const uint FMT_BF16_SWAR_4LANE_12OCT_DIRECT       = 4u;
 const uint FMT_BF16_SUBTRACTIVE_SEVEN_OCTAVE      = 10u;
+const uint FMT_FP16_SUBTRACTIVE_FOUR_OCTAVE       = 11u;
 
 // Super-block encoding modes for FMT_BF16_SUBTRACTIVE_SEVEN_OCTAVE
 const uint SUPERBLOCK_MODE_PRIMARY_DENSE = 0u;
@@ -302,7 +304,7 @@ void unpack_swar_8oct_group4(
     );
 }
 
-// 96 B SpecControlState word offsets (NEXT_GEN_LOSSLESS_IMPLEMENTATION_PLAN.md §3.3 L113, K <= 15 / N <= 16)
+// 160 B SpecControlState word offsets (K <= 31 / N <= 32)
 const uint SPEC_OFF_KV_LEN              = 0u;
 const uint SPEC_OFF_ACTIVE_DRAFT_K      = 1u;
 const uint SPEC_OFF_LAST_ACCEPTED       = 2u;
@@ -310,8 +312,8 @@ const uint SPEC_OFF_EMA_ACCEPT_Q8       = 3u;
 const uint SPEC_OFF_LOW_ACCEPT_COOLDOWN = 4u;
 const uint SPEC_OFF_GENERATED_COUNT     = 5u;
 const uint SPEC_OFF_EOS_HIT             = 6u;
-const uint SPEC_OFF_DRAFT_TOKENS_BASE   = 7u; // [7..23] = draft_tokens[0..16] ([0] anchor + [1..15] drafted + [16] bonus)
-const uint SPEC_STATE_WORDS_U32         = 24u;
+const uint SPEC_OFF_DRAFT_TOKENS_BASE   = 7u; // [7..39] = draft_tokens[0..32] ([0] anchor + [1..31] drafted + [32] bonus)
+const uint SPEC_STATE_WORDS_U32         = 40u;
 
 // Spec 04 §4.3 Relocatable GPU-Driven Twin-Tree block offsets (relative to tree_base = pc.aux_word_offset,
 // placed after output_token_ring in SpecControlBuffers.device_buf so words 24.. remain 100% e84e768-compatible)
@@ -341,7 +343,10 @@ uint csr_chunk_count_from_k(uint k) {
     return (k + 65535u) >> 16u;
 }
 
-// SpecId 4 (`SPEC_STORAGE_FLAGS`) bit definitions (`NEXT_GEN_LOSSLESS_IMPLEMENTATION_PLAN.md` §3.1)
+// SpecId 4 (`SPEC_STORAGE_FLAGS`) bit definitions for `next_gen_runtime`.
+// Matches `NEXTGEN_STORAGE_FLAG_*` in `engine/src/next_gen_runtime/abi.rs:994-1024`
+// (`nextgen_spec_constants_from_profile`). Do NOT confuse with `BITLOCK_VK_STORAGE_FLAG_*`
+// in `gpu_vulkan/include/common_types.glsl:81-86` / `backends/vulkan/device_caps.rs:65-70`!
 const uint STORAGE_FLAG_COOP_MAT       = 1u << 0u;
 const uint STORAGE_FLAG_INT_DOT        = 1u << 1u;
 const uint STORAGE_FLAG_SHADER_INT64   = 1u << 2u;

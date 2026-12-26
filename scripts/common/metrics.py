@@ -201,18 +201,17 @@ def configure_runtime_backend_env(
     disabled_dtypes: list[str] | None = None,
 ) -> tuple[bool, str, str]:
     """
-    Synchronize `BITLOCK_*` and `LSI4_*` process environment variables for `backend` (`"cpu"` vs
-    GPU `"gpu"`/`"hip"`/`"vulkan"`/`"auto"`), clear cached `liblsi4.so` runtime contexts, and return
-    `(is_cpu, torch_device, lsi4_config_backend)`.
+    Synchronize `BITLOCK_*` and `BITLOCK_*` process environment variables for `backend` (`"cpu"` vs
+    GPU `"gpu"`/`"hip"`/`"vulkan"`/`"auto"`), clear cached `libbitlock.so` runtime contexts, and return
+    `(is_cpu, torch_device, bitlock_config_backend)`.
 
     Used by:
       - `scripts/verify_model_equivalence.py`
       - `scripts/verify_external_checkpoint.py`
     Calls:
-      - `lsi4_hf.options.apply_runtime_env_defaults`, `lsi4_hf.abi._cleanup_contexts`
+      - `bitlock.options.apply_runtime_env_defaults`
     """
-    from lsi4_hf.abi import _cleanup_contexts
-    from lsi4_hf.options import apply_runtime_env_defaults
+    from bitlock.options import apply_runtime_env_defaults
 
     norm = str(backend or "auto").strip().lower()
     if norm == "cpu":
@@ -224,15 +223,12 @@ def configure_runtime_backend_env(
             enabled_dtypes=enabled_dtypes,
             target_arch="cpu",
         )
-        os.environ["LSI4_BACKEND"] = "cpu"
-        _cleanup_contexts()
+        os.environ["BITLOCK_BACKEND"] = "cpu"
         return True, "cpu", "cpu"
 
     cfg_backend = norm if norm in ("hip", "vulkan", "auto") else "auto"
     if os.environ.get("BITLOCK_TARGET_ARCH") == "cpu":
         os.environ.pop("BITLOCK_TARGET_ARCH", None)
-    if os.environ.get("LSI4_TARGET_ARCH") == "cpu":
-        os.environ.pop("LSI4_TARGET_ARCH", None)
     os.environ.pop("BITLOCK_VRAM_MAX", None)
     apply_runtime_env_defaults(
         max_memory=mem_max,
@@ -243,10 +239,8 @@ def configure_runtime_backend_env(
     )
     if cfg_backend == "auto":
         os.environ.pop("BITLOCK_BACKEND", None)
-        os.environ.pop("LSI4_BACKEND", None)
     else:
-        os.environ["LSI4_BACKEND"] = cfg_backend
-    _cleanup_contexts()
+        os.environ["BITLOCK_BACKEND"] = cfg_backend
     return False, "cuda", cfg_backend
 
 

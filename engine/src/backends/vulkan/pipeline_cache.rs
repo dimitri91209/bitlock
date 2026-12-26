@@ -463,12 +463,12 @@ impl VulkanPipelineCache {
 
     /// Resolve the `gpu_vulkan/bin/` directory containing precompiled SPIR-V `1.6` binaries.
     ///
-    /// Checks `LSI4_VULKAN_BIN_DIR`, then executable-relative paths (`<exe_dir>/gpu_vulkan/bin`,
+    /// Checks `BITLOCK_VULKAN_BIN_DIR`, then executable-relative paths (`<exe_dir>/gpu_vulkan/bin`,
     /// `<exe_dir>/../gpu_vulkan/bin`, `<exe_dir>/../share/bitlock/gpu_vulkan/bin`,
     /// `<exe_dir>/../../gpu_vulkan/bin`), then `<repo_root>/gpu_vulkan/bin` relative to
     /// `CARGO_MANIFEST_DIR`, then `./gpu_vulkan/bin` relative to the current working directory.
     pub fn resolve_vulkan_bin_dir() -> Result<PathBuf, String> {
-        if let Ok(env_dir) = std::env::var("LSI4_VULKAN_BIN_DIR") {
+        if let Ok(env_dir) = std::env::var("BITLOCK_VULKAN_BIN_DIR") {
             let p = PathBuf::from(env_dir.trim());
             if p.is_dir() {
                 return Ok(p);
@@ -508,7 +508,47 @@ impl VulkanPipelineCache {
         if cwd_p.is_dir() {
             return Ok(cwd_p);
         }
-        Err("could not locate gpu_vulkan/bin directory (set LSI4_VULKAN_BIN_DIR or run gpu_vulkan/build_and_audit.py)".to_string())
+        Err("could not locate gpu_vulkan/bin directory (set BITLOCK_VULKAN_BIN_DIR or run gpu_vulkan/build_and_audit.py)".to_string())
+    }
+
+    /// Resolve `<entrypoint>_<suffix>.spv` via `BITLOCK_VULKAN_BIN_DIR` override first, then
+    /// the unified `gpu_vulkan/shader_manifest.json`, then legacy `gpu_vulkan/bin/` fallback.
+    pub fn resolve_entrypoint_spv_path(entrypoint: &str, suffix: &str) -> Result<PathBuf, String> {
+        let stem = format!("{entrypoint}_{suffix}");
+        if let Ok(env_dir) = std::env::var("BITLOCK_VULKAN_BIN_DIR") {
+            let p = PathBuf::from(env_dir.trim()).join(format!("{stem}.spv"));
+            if p.is_file() {
+                return Ok(p);
+            }
+        }
+        if let Ok(manifest) = crate::backends::vulkan::shader_manifest::ShaderManifest::global() {
+            if let Some(path) = manifest.resolve_shader_path(&stem) {
+                if path.is_file() {
+                    return Ok(path.to_path_buf());
+                }
+            }
+        }
+        let bin_dir = Self::resolve_vulkan_bin_dir()?;
+        Ok(bin_dir.join(format!("{stem}.spv")))
+    }
+
+    /// Return `true` when the compiled SPIR-V binary for `<entrypoint>_<active_suffix>` exists
+    /// in the unified shader manifest (or `BITLOCK_VULKAN_BIN_DIR` override).
+    pub fn has_entrypoint(&self, entrypoint: &str) -> bool {
+        let suffix = self.storage_profile_suffix();
+        let stem = format!("{entrypoint}_{suffix}");
+        if let Ok(env_dir) = std::env::var("BITLOCK_VULKAN_BIN_DIR") {
+            let p = PathBuf::from(env_dir.trim()).join(format!("{stem}.spv"));
+            if p.is_file() {
+                return true;
+            }
+        }
+        if let Ok(manifest) = crate::backends::vulkan::shader_manifest::ShaderManifest::global() {
+            return manifest.has_shader(&stem);
+        }
+        Self::resolve_vulkan_bin_dir()
+            .map(|dir| dir.join(format!("{stem}.spv")).is_file())
+            .unwrap_or(false)
     }
 
     /// Return the active storage-profile suffix (`"full"` or `"core13"`) matching `manifest.json`.
@@ -624,8 +664,7 @@ impl VulkanPipelineCache {
                 return Ok(Arc::clone(hit));
             }
         }
-        let bin_dir = Self::resolve_vulkan_bin_dir()?;
-        let spv_path = bin_dir.join(format!("{}.spv", shader_id));
+        let spv_path = Self::resolve_entrypoint_spv_path(entrypoint, suffix)?;
         let spv_words = Self::load_spv_file(&spv_path)?;
         let pipe = self.get_or_create_pipeline_words(key, &spv_words)?;
         if let Some(fk) = fkey {

@@ -18,8 +18,8 @@ use crate::backends::cpu::avx512_kernels::{
 use crate::codec::FloatFormat;
 use crate::common::binary_io::read_u32_le;
 use crate::common::dtypes::{
-    LSI4_DTYPE_AUTO, LSI4_DTYPE_BF16, LSI4_DTYPE_F16, LSI4_DTYPE_F32, LSI4_DTYPE_F64,
-    LSI4_DTYPE_F8_E4M3, LSI4_DTYPE_F8_E5M2, LSI4_DTYPE_I4_PACKED,
+    BITLOCK_DTYPE_AUTO, BITLOCK_DTYPE_BF16, BITLOCK_DTYPE_F16, BITLOCK_DTYPE_F32, BITLOCK_DTYPE_F64,
+    BITLOCK_DTYPE_F8_E4M3, BITLOCK_DTYPE_F8_E5M2, BITLOCK_DTYPE_I4_PACKED,
 };
 use crate::common::float_formats::sign_extend_i4;
 use rayon::prelude::*;
@@ -105,19 +105,19 @@ pub fn cpu_fp64_reference_any_dtype_gemm(
                 let x_val = decode_float_elem_f64(x_bytes, col_n * k + kg, x_dtype);
                 let mut w_val = if matches!(
                     w_dtype,
-                    LSI4_DTYPE_AUTO
-                        | LSI4_DTYPE_F8_E5M2
-                        | LSI4_DTYPE_F8_E4M3
-                        | LSI4_DTYPE_BF16
-                        | LSI4_DTYPE_F16
-                        | LSI4_DTYPE_F32
-                        | LSI4_DTYPE_F64
+                    BITLOCK_DTYPE_AUTO
+                        | BITLOCK_DTYPE_F8_E5M2
+                        | BITLOCK_DTYPE_F8_E4M3
+                        | BITLOCK_DTYPE_BF16
+                        | BITLOCK_DTYPE_F16
+                        | BITLOCK_DTYPE_F32
+                        | BITLOCK_DTYPE_F64
                 ) {
                     decode_float_elem_f64(w_bytes, rg * k + kg, w_dtype)
                 } else if qweight_k_major_gptq {
                     let w = read_u32_le(w_bytes, (kg >> 3) * m + rg);
                     let nib = ((w >> ((kg & 7) * 4)) & 0xF) as u8;
-                    if w_dtype == LSI4_DTYPE_I4_PACKED {
+                    if w_dtype == BITLOCK_DTYPE_I4_PACKED {
                         sign_extend_i4(nib) as f64
                     } else {
                         nib as f64
@@ -130,7 +130,7 @@ pub fn cpu_fp64_reference_any_dtype_gemm(
                     None => kg / gs,
                 };
                 if let Some(zb) = qzeros_bytes {
-                    if zero_dtype != LSI4_DTYPE_AUTO {
+                    if zero_dtype != BITLOCK_DTYPE_AUTO {
                         let mut zp = if scale_mode == 10 || gptq_v1_plus_one {
                             let m8 = m.div_ceil(8);
                             let word = read_u32_le(zb, g_col * m8 + (rg >> 3));
@@ -364,8 +364,8 @@ pub fn cpu_dyadic_rational_rne_gemm(
     out_dtype: u8,
 ) -> Vec<u32> {
     let (e_bits, m_bits) = match out_dtype {
-        LSI4_DTYPE_BF16 => (8u32, 7u32),
-        LSI4_DTYPE_F16 => (5u32, 10u32),
+        BITLOCK_DTYPE_BF16 => (8u32, 7u32),
+        BITLOCK_DTYPE_F16 => (5u32, 10u32),
         _ => (8u32, 23u32),
     };
     let mut out = vec![0u32; m * n];
@@ -375,13 +375,13 @@ pub fn cpu_dyadic_rational_rne_gemm(
             for kg in 0..k {
                 let w_val = if matches!(
                     w_dtype,
-                    LSI4_DTYPE_AUTO
-                        | LSI4_DTYPE_F8_E5M2
-                        | LSI4_DTYPE_F8_E4M3
-                        | LSI4_DTYPE_BF16
-                        | LSI4_DTYPE_F16
-                        | LSI4_DTYPE_F32
-                        | LSI4_DTYPE_F64
+                    BITLOCK_DTYPE_AUTO
+                        | BITLOCK_DTYPE_F8_E5M2
+                        | BITLOCK_DTYPE_F8_E4M3
+                        | BITLOCK_DTYPE_BF16
+                        | BITLOCK_DTYPE_F16
+                        | BITLOCK_DTYPE_F32
+                        | BITLOCK_DTYPE_F64
                 ) {
                     decode_float_elem_f64(w_bytes, rg * k + kg, w_dtype)
                 } else {
@@ -432,11 +432,11 @@ mod tests {
             2,
             1,
             2,
-            LSI4_DTYPE_BF16,
-            LSI4_DTYPE_F32,
-            LSI4_DTYPE_F32,
-            LSI4_DTYPE_AUTO,
-            LSI4_DTYPE_F32,
+            BITLOCK_DTYPE_BF16,
+            BITLOCK_DTYPE_F32,
+            BITLOCK_DTYPE_F32,
+            BITLOCK_DTYPE_AUTO,
+            BITLOCK_DTYPE_F32,
             0,
             1,
             0,
@@ -459,10 +459,10 @@ mod tests {
             1,
             1,
             3,
-            LSI4_DTYPE_F32,
-            LSI4_DTYPE_F32,
-            LSI4_DTYPE_AUTO,
-            LSI4_DTYPE_F32,
+            BITLOCK_DTYPE_F32,
+            BITLOCK_DTYPE_F32,
+            BITLOCK_DTYPE_AUTO,
+            BITLOCK_DTYPE_F32,
         );
         assert_eq!(rne_f32[0], (2.0f32.powi(-30)).to_bits());
     }

@@ -1,0 +1,71 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 BitLock Maintainers & Contributors
+//
+// `gpu_vulkan/next_gen/bf16/vision_spatial_merge_2x2.comp`
+// Pure-integer (`0 OpTypeFloat`, `0 OpUDiv`, `SpecId 0..5`, Layout C) row-major `2x2` spatial
+// patch merger for `qwen4_exp_vision` (`27L` ViT, pre-shuffle `merger.norm`).
+//
+// What this shader computes:
+//   Exact bijection copying `[t_g, h_g, w_g, D]` (`BF16` pairs, `D/2` u32 words per patch)
+//   into `[t_g * (h_g/2) * (w_g/2), 4 * D]`:
+//     src_patch  = ((t * h_g + (hm * 2 + dh)) * w_g) + (wm * 2 + dw)
+//     dst_merged = (t * h_m + hm) * w_m + wm
+//     dst_slot   = dh * 2 + dw
+//   Backed by `Qwen4VisionPosEmbedQ30.lean::vision_spatial_merge_2x2_bijection`.
+//
+// Push constant mapping (`MatrixPushConstants`, 112 B):
+//   - `pc.M`: `h_merge` (`h_grid / 2`)
+//   - `pc.N`: `w_merge` (`w_grid / 2`)
+//   - `pc.K`: `t_grid` (temporal frames)
+//   - `pc.out_row_stride_u32`: `hidden_dim >> 1` (e.g. 576 u32 BF16 pairs per unmerged patch)
+//   - `pc.buf1_tiles_data_u32`: base u32 word offset in `src_buf`
+//   - `pc.token_offset`: base u32 word offset in `dst_buf`
+//
+// Grid: `(ceil((hidden_dim / 2) / SPEC_LOCAL_SIZE_X), h_merge, w_merge)`.
+// Used by: `engine/src/next_gen_runtime/qwen4_vision.rs`.
+// Calls: `common_abi.glsl`.
+#version 460
+#extension GL_EXT_control_flow_attributes : require
+
+#include "common_abi.glsl"
+
+NEXTGEN_DECLARE_LOCAL_SIZE_1D();
+
+// Layout C (3 SSBOs; binding 1 matches `splitk_reduce_sticky_i64.comp` convention)
+layout(std430, binding = 0) readonly buffer SrcPatchesBuf { uint data[]; } src_buf;
+layout(std430, binding = 1) readonly buffer UnusedAuxBuf { uint data[]; } unused_aux_buf;
+layout(std430, binding = 2) writeonly buffer DstMergedBuf { uint data[]; } dst_buf;
+
+void main() {
+    uint pair_idx = gl_WorkGroupID.x * SPEC_LOCAL_SIZE_X + gl_LocalInvocationID.x;
+    uint hm = gl_WorkGroupID.y;
+    uint wm = gl_WorkGroupID.z;
+    uint row_pairs = pc.out_row_stride_u32;
+    uint h_merge = pc.M;
+    uint w_merge = pc.N;
+    uint t_grid = pc.K;
+    if (pair_idx >= row_pairs || hm >= h_merge || wm >= w_merge) {
+        return;
+    }
+
+    uint h_grid = h_merge << 1u;
+    uint w_grid = w_merge << 1u;
+    uint merged_pairs = row_pairs << 2u;
+
+    [[dont_unroll]]
+    for (uint t = 0u; t < t_grid; ++t) {
+        uint dst_merged = (t * h_merge + hm) * w_merge + wm;
+        uint dst_base = pc.token_offset + dst_merged * merged_pairs + pair_idx;
+        [[unroll]]
+        for (uint dh = 0u; dh < 2u; ++dh) {
+            uint src_row = t * h_grid + (hm << 1u) + dh;
+            [[unroll]]
+            for (uint dw = 0u; dw < 2u; ++dw) {
+                uint src_patch = src_row * w_grid + (wm << 1u) + dw;
+                uint dst_slot = (dh << 1u) | dw;
+                uint val = src_buf.data[pc.buf1_tiles_data_u32 + src_patch * row_pairs + pair_idx];
+                dst_buf.data[dst_base + dst_slot * row_pairs] = val;
+            }
+        }
+    }
+}

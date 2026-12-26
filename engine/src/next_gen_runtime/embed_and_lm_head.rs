@@ -93,9 +93,24 @@ pub fn record_embed_gather_bf16(
     out_embeddings: BufferBinding,
     n: u32,
 ) -> Result<(), String> {
+    if crate::next_gen_runtime::seven_octave_split_draft_fp32::is_fp32_seven_octave_weight(
+        embed_weight,
+    ) {
+        return crate::next_gen_runtime::seven_octave_split_draft_fp32::record_fp32_seven_octave_embed_gather(
+            ctx,
+            rec,
+            embed_weight,
+            token_ids_buf,
+            aux_word_offset,
+            out_embeddings,
+            n,
+        );
+    }
     if embed_weight.format_id == FormatId::Passthrough {
         let m = embed_weight.orig_shape.first().copied().unwrap_or(0) as u32;
-        let k = embed_weight.orig_shape.get(1).copied().unwrap_or(0) as u32;
+        let orig_k = embed_weight.orig_shape.get(1).copied().unwrap_or(0) as u32;
+        let is_fp32 = embed_weight.orig_dtype == "F32";
+        let k = if is_fp32 { orig_k * 2 } else { orig_k };
         let num_blk64 = k.div_ceil(64);
         let embed_wg = 64u32.min(ctx.caps.max_compute_work_group_invocations.max(64));
         let pipe = ctx.load_pipeline("embed_gather_passthrough", NextGenLayoutKind::LayoutB, Some(embed_wg))?;
@@ -140,19 +155,29 @@ pub fn record_embed_gather_bf16(
         out_embeddings,
         token_ids_buf,
     ];
-    if b1.is_subtractive_seven_octave() {
+    if b1.is_subtractive_seven_octave() || b1.is_fp16_subtractive_four_octave() {
+        let dtype = if b1.is_fp16_subtractive_four_octave() {
+            NextGenDtype::Fp16
+        } else {
+            NextGenDtype::Bf16
+        };
+        let shader_name = if b1.is_fp16_subtractive_four_octave() {
+            "embed_gather_fp16_subtractive_four_octave"
+        } else {
+            "embed_gather_subtractive_seven_octave"
+        };
         let mut sub_pc = SubtractiveSevenOctavePushConstants::from_headers(
             b1,
             embed_weight.buf2_header.as_ref(),
             n,
-            NextGenDtype::Bf16,
-            NextGenDtype::Bf16,
+            dtype,
+            dtype,
         );
-        // embed_gather writes [n, ceil(K/2)] packed BF16 u32 pairs per token!
+        // embed_gather writes [n, ceil(K/2)] packed 16-bit u32 pairs per token!
         sub_pc.out_row_stride_u32 = b1.orig_k.div_ceil(2);
         sub_pc.aux_word_offset = aux_word_offset;
         let pipe = ctx.load_pipeline(
-            "embed_gather_subtractive_seven_octave",
+            shader_name,
             NextGenLayoutKind::LayoutB,
             Some(embed_wg),
         )?;

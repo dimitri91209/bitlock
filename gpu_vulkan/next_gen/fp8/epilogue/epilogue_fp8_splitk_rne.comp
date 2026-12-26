@@ -1,0 +1,72 @@
+// SPDX-License-Identifier: Apache-2.0
+// Dedicated Split-K Reduction & BF16 Weight-Scale RNE Epilogue for Format 14 (FP8 Seven-Octave)
+//   Used by: engine/src/next_gen_runtime/fp8_seven_octave/verify_dispatch.rs (when split_k_slices > 1)
+//   Calls:   sticky_i64_uvec2.glsl, fp8_seven_octave_abi.glsl
+//   Architecture (Core Rules 2, 4, 14, 16):
+//     - Reduces 16 B uvec4 StickyAccI64 partial records across `split_k_slices` in exact order,
+//       applies exact BF16 scalar weight_scale via umulExtended + sticky right-shift by 8,
+//       adds optional BF16 bias, and performs one single final RNE cast to BF16 or FP32.
+//     - 0 OpTypeFloat, 0 OpUDiv, 0 Int64, subgroup-agnostic across S in {8, 16, 32, 64}.
+#version 460
+#extension GL_KHR_shader_subgroup_basic   : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_EXT_control_flow_attributes : require
+
+#include "sticky_i64_uvec2.glsl"
+#include "fp8_seven_octave_abi.glsl"
+
+NEXTGEN_DECLARE_LOCAL_SIZE_1D();
+
+// Layout C / B compatible bindings (binding 0 = partials uvec4, binding 1 = bias, binding 2 = output)
+layout(std430, binding = 0) readonly  buffer PartialsInBuffer { uvec4 data[]; } partials_in_buf;
+layout(std430, binding = 1) readonly  buffer BiasInBuffer     { uint  data[]; } bias_buf;
+layout(std430, binding = 2) writeonly buffer OutputBuffer     { uint  data[]; } out_buf;
+
+// 512 B LDS for packed BF16 pair output (safe across all S in {8, 16, 32, 64})
+shared uint smem_out_bf16[256u];
+
+void main() {
+    uint row_g = gl_WorkGroupID.x * SPEC_LOCAL_SIZE_X + gl_LocalInvocationID.x;
+    uint tok   = gl_WorkGroupID.y;
+    uint tid   = gl_LocalInvocationID.x;
+    if (tok >= pc.N) {
+        return;
+    }
+
+    bool out_f32  = (pc_out_dtype() == DTYPE_FP32);
+    uint enc_u16  = 0u;
+    if (row_g < pc.M) {
+        StickyAccI64 total = sticky_i64_zero();
+        uint base_elem = tok * pc.M + row_g;
+        [[dont_unroll]] for (uint s = 0u; s < pc.split_k_slices; ++s) {
+            uvec4 rec = partials_in_buf.data[s * pc.split_k_output_stride_u32 + base_elem];
+            total = sticky_merge_i64(total, sticky_i64_unpack_uvec4(rec));
+        }
+
+        total = fp8_apply_bf16_weight_scale_sticky_i64(total, pc.weight_scale_bf16_u32 & 0xFFFFu);
+
+        if ((pc.flags & PC_FLAG_HAS_BIAS) != 0u) {
+            uint bw   = bias_buf.data[pc.bias_word_offset + (row_g >> 1u)];
+            uint bu16 = (bw >> ((row_g & 1u) << 4u)) & 0xFFFFu;
+            total = sticky_merge_i64(total, sticky_i64_from_bf16_bits(bu16));
+        }
+
+        uint tok_out_base = (pc.token_offset + tok) * pc.out_row_stride_u32;
+        if (out_f32) {
+            out_buf.data[tok_out_base + row_g] = sticky_i64_to_fp32_rne(total);
+        } else {
+            enc_u16 = sticky_i64_to_bf16_rne(total);
+        }
+    }
+
+    if (!out_f32) {
+        smem_out_bf16[tid] = enc_u16;
+        barrier();
+        if ((tid & 1u) == 0u && row_g < pc.M) {
+            uint lo16 = smem_out_bf16[tid] & 0xFFFFu;
+            uint hi16 = ((row_g + 1u) < pc.M) ? (smem_out_bf16[tid + 1u] & 0xFFFFu) : 0u;
+            uint tok_out_base = (pc.token_offset + tok) * pc.out_row_stride_u32;
+            out_buf.data[tok_out_base + (row_g >> 1u)] = lo16 | (hi16 << 16u);
+        }
+    }
+}

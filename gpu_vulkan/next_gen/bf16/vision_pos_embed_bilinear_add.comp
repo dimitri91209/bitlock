@@ -1,0 +1,111 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 BitLock Maintainers & Contributors
+//
+// `gpu_vulkan/next_gen/bf16/vision_pos_embed_bilinear_add.comp`
+// Pure-integer (`0 OpTypeFloat`, Core Vulkan 1.3 `uvec2`, `SpecId 0..5`, Layout C) Q30 dyadic
+// bilinear position-embedding interpolation + residual add for `qwen4_exp_vision` (`27L` ViT).
+//
+// What this shader computes:
+//   For every frame `t in [0, pc.N)` and spatial patch `sp in [0, pc.M)` and BF16 pair column
+//   `pair_idx in [0, pc.K / 2)`:
+//     hidden[t, sp, c] <- RNE_BF16(hidden[t, sp, c]
+//         + (q00 * pos[i00, c] + q01 * pos[i01, c] + q10 * pos[i10, c] + q11 * pos[i11, c]) / 2^30)
+//   where `interp_table[sp]` holds 8 u32 words `{i00, i01, i10, i11, q00, q01, q10, q11}` with
+//   `q00 + q01 + q10 + q11 == 2^30` (precomputed once per `(h_grid, w_grid)` on CPU).
+//
+// Why the math is exact:
+//   Backed by `Qwen4VisionPosEmbedQ30.lean::vision_pos_embed_bilinear_q30_exact` (`Core Rule 13`):
+//   each weighted corner `sig_bf16 * q_ij <= 255 * 2^30 < 2^38`, total sum `<= 1275 * 2^30 < 2^41`,
+//   accumulated in 62-bit `StickyAccI64` with a single final IEEE-754 BF16 RNE cast (`0` double-
+//   rounding, `0` intermediate float ops).
+//
+// Push constant mapping (`MatrixPushConstants`, 112 B):
+//   - `pc.M`: `h_grid * w_grid` (spatial patches per frame)
+//   - `pc.N`: `t_grid` (temporal frames)
+//   - `pc.K`: `hidden_dim` (even, e.g. 1152)
+//   - `pc.out_row_stride_u32`: `hidden_dim >> 1` (e.g. 576 u32 BF16 pairs)
+//   - `pc.buf1_tiles_data_u32`: base u32 offset in `pos_embed_buf`
+//   - `pc.aux_word_offset`: base u32 offset in `interp_table_buf`
+//   - `pc.token_offset`: base patch row offset in `hidden_inout_buf`
+//
+// Grid: `(ceil((pc.K / 2) / SPEC_LOCAL_SIZE_X), pc.M, pc.N)`.
+// Used by: `engine/src/next_gen_runtime/qwen4_vision.rs`.
+// Calls: `common_abi.glsl`, `sticky_i64_uvec2.glsl`.
+#version 460
+#extension GL_EXT_control_flow_attributes : require
+
+#include "common_abi.glsl"
+#include "sticky_i64_uvec2.glsl"
+
+NEXTGEN_DECLARE_LOCAL_SIZE_1D();
+
+// Layout C (3 SSBOs)
+layout(std430, binding = 0) buffer HiddenInOutBuf { uint data[]; } hidden_inout_buf;
+layout(std430, binding = 1) readonly buffer PosEmbedBuf { uint data[]; } pos_embed_buf;
+layout(std430, binding = 2) readonly buffer InterpTableBuf { uint data[]; } interp_table_buf;
+
+// Scale a raw BF16 value by an exact unsigned Q30 integer weight `q30 in [0, 2^30]`.
+// Value equals `bf16_val * q30 * 2^-30` with zero rounding (`<= 255 * 2^30 < 2^38`).
+StickyAccI64 sticky_i64_from_bf16_mul_q30(uint bf16_u16, uint q30) {
+    if (q30 == 0u) {
+        return sticky_i64_zero();
+    }
+    StickyAccI64 base = sticky_i64_from_bf16_bits(bf16_u16);
+    if ((base.flags & STICKY64_FLAG_NONZERO) == 0u) {
+        return base;
+    }
+    uint hi, lo;
+    umulExtended(base.mag.x, q30, hi, lo);
+    base.mag = uvec2(lo, hi);
+    base.exp2 -= 30;
+    return base;
+}
+
+void main() {
+    uint pair_idx = gl_WorkGroupID.x * SPEC_LOCAL_SIZE_X + gl_LocalInvocationID.x;
+    uint spatial_idx = gl_WorkGroupID.y;
+    uint frame_idx = gl_WorkGroupID.z;
+    uint row_pairs = pc.K >> 1u;
+    if (pair_idx >= row_pairs || spatial_idx >= pc.M || frame_idx >= pc.N) {
+        return;
+    }
+
+    uint tbl_base = pc.aux_word_offset + (spatial_idx << 3u);
+    uint idx00 = interp_table_buf.data[tbl_base + 0u];
+    uint idx01 = interp_table_buf.data[tbl_base + 1u];
+    uint idx10 = interp_table_buf.data[tbl_base + 2u];
+    uint idx11 = interp_table_buf.data[tbl_base + 3u];
+    uint q00 = interp_table_buf.data[tbl_base + 4u];
+    uint q01 = interp_table_buf.data[tbl_base + 5u];
+    uint q10 = interp_table_buf.data[tbl_base + 6u];
+    uint q11 = interp_table_buf.data[tbl_base + 7u];
+
+    uint pos_base = pc.buf1_tiles_data_u32;
+    uint p00_pair = (q00 != 0u) ? pos_embed_buf.data[pos_base + idx00 * row_pairs + pair_idx] : 0u;
+    uint p01_pair = (q01 != 0u) ? pos_embed_buf.data[pos_base + idx01 * row_pairs + pair_idx] : 0u;
+    uint p10_pair = (q10 != 0u) ? pos_embed_buf.data[pos_base + idx10 * row_pairs + pair_idx] : 0u;
+    uint p11_pair = (q11 != 0u) ? pos_embed_buf.data[pos_base + idx11 * row_pairs + pair_idx] : 0u;
+
+    uint hid_word_idx = (pc.token_offset + frame_idx * pc.M + spatial_idx) * pc.out_row_stride_u32 + pair_idx;
+    uint hid_pair = hidden_inout_buf.data[hid_word_idx];
+    uint out_pair = 0u;
+
+    [[dont_unroll]]
+    for (uint lane = 0u; lane < 2u; ++lane) {
+        uint sh = lane << 4u;
+        uint h_u16 = (hid_pair >> sh) & 0xFFFFu;
+        StickyAccI64 acc = sticky_i64_from_bf16_bits(h_u16);
+        [[dont_unroll]]
+        for (uint corner = 0u; corner < 4u; ++corner) {
+            uint p_pair = (corner == 0u) ? p00_pair
+                : ((corner == 1u) ? p01_pair : ((corner == 2u) ? p10_pair : p11_pair));
+            uint q_weight = (corner == 0u) ? q00
+                : ((corner == 1u) ? q01 : ((corner == 2u) ? q10 : q11));
+            acc = sticky_merge_i64(acc, sticky_i64_from_bf16_mul_q30((p_pair >> sh) & 0xFFFFu, q_weight));
+        }
+        uint r_u16 = sticky_i64_to_bf16_rne(acc);
+        out_pair |= (r_u16 << sh);
+    }
+
+    hidden_inout_buf.data[hid_word_idx] = out_pair;
+}

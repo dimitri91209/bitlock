@@ -22,7 +22,9 @@ void main() {
     uint global_token_idx = gl_WorkGroupID.y;
     if (global_token_idx >= pc.N) return;
 
-    bool is_fp32_output  = (pc_out_dtype() == DTYPE_FP32);
+    uint out_dtype       = pc_out_dtype();
+    bool is_fp32_output  = (out_dtype == DTYPE_FP32);
+    bool is_fp16_output  = (out_dtype == DTYPE_FP16);
     uint output_item_idx = gl_WorkGroupID.x * SPEC_LOCAL_SIZE_X + gl_LocalInvocationID.x;
     uint base_row_idx    = is_fp32_output ? output_item_idx : (output_item_idx << 1u);
     if (base_row_idx >= pc.M) return;
@@ -46,14 +48,17 @@ void main() {
                     bias_accumulator = sticky_i64_from_fp32_bits(bias_buf.data[pc.bias_word_offset + target_row_idx]);
                 } else {
                     uint bias_pair_word = bias_buf.data[pc.bias_word_offset + (target_row_idx >> 1u)];
-                    uint bias_bf16      = (bias_pair_word >> ((target_row_idx & 1u) << 4u)) & 0xFFFFu;
-                    bias_accumulator    = sticky_i64_from_bf16_bits(bias_bf16);
+                    uint bias_half16    = (bias_pair_word >> ((target_row_idx & 1u) << 4u)) & 0xFFFFu;
+                    bias_accumulator    = is_fp16_output
+                        ? sticky_i64_from_fp16_bits(bias_half16)
+                        : sticky_i64_from_bf16_bits(bias_half16);
                 }
                 row_accumulator = sticky_merge_i64(row_accumulator, bias_accumulator);
             }
             output_bits = is_fp32_output
                 ? sticky_i64_to_fp32_rne(row_accumulator)
-                : sticky_i64_to_bf16_rne(row_accumulator);
+                : (is_fp16_output ? sticky_i64_to_fp16_rne(row_accumulator)
+                                  : sticky_i64_to_bf16_rne(row_accumulator));
         }
         if (is_fp32_output) {
             packed_output_word = output_bits;

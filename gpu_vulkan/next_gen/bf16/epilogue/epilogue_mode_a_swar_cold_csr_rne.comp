@@ -2,7 +2,7 @@
 // Dedicated Single-Purpose Mode-A Format-1 SWAR Epilogue (Split-K Partial Merge + Cold Lanes + Row-CSR + Bias + Single RNE)
 //   Used by: engine/src/next_gen_runtime/dispatch_matrix.rs (Pass 2 after gemm_bf16_mode_a_swar_coop.comp)
 //   Calls:   common_abi.glsl, sticky_i64_uvec2.glsl, chained_popcount.glsl, row_csr_patch.glsl
-//   Proof:   proofs/LosslessSparseInt4/NextGenLosslessOperational.lean (`wave112_slice1_verify_coop_staging_batch_tail_and_epilogue_exact`)
+//   Proof:   proofs/BitLock/NextGenLosslessOperational.lean (`wave112_slice1_verify_coop_staging_batch_tail_and_epilogue_exact`)
 //   Architecture (Core Rule 2, Core Rule 14, Core Rule 16):
 //     - Layout B (6 SSBOs): binding 0 = primary_weight_buf, 1 = secondary_weight_buf, 2 = activation_buf,
 //                           3 = bias_buf, 4 = output_buf, 5 = partials_buf.

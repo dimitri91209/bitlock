@@ -2,7 +2,7 @@
 // Copyright (c) 2026 BitLock Maintainers & Contributors
 #version 460
 #extension GL_GOOGLE_include_directive : require
-#if LSI4_VK_USE_INT64 == 1
+#if BITLOCK_VK_USE_INT64 == 1
 #extension GL_ARB_gpu_shader_int64 : require
 #endif
 
@@ -27,7 +27,7 @@
 
 #include "common_types.glsl"
 
-LSI4_VK_DECLARE_LOCAL_SIZE_1D()
+BITLOCK_VK_DECLARE_LOCAL_SIZE_1D()
 
 layout(set = 0, binding = 0, std430) readonly buffer SrcBuf { uint data[]; } src_buf;
 layout(set = 0, binding = 1, std430) writeonly buffer DstBuf { uint data[]; } dst_buf;
@@ -65,7 +65,7 @@ void main() {
     uint lid = gl_LocalInvocationID.x;
     uint tx = lid & 31u;
     uint ty = lid >> 5u;
-    const uint rows_step = LSI4_VK_SPEC_K_SPLITS; // 8 at W=256, 4 at W=128, 2 at W=64
+    const uint rows_step = BITLOCK_VK_SPEC_K_SPLITS; // 8 at W=256, 4 at W=128, 2 at W=64
 
     uint mg_base = gl_WorkGroupID.x * 32u;
     uint s_base = gl_WorkGroupID.y * 32u;

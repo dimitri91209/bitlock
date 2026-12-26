@@ -1,0 +1,199 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 BitLock Maintainers & Contributors
+//
+// `qsa_topk_blocks_radix.comp` — Pure-Integer 4-Pass 256-Bin Descending Radix Top-K Block Selector
+// (Layout C, 112 B PC, SpecId 0..5, 0 OpTypeFloat, 0 OpCapability Int64, 0 OpUDiv/OpUMod).
+//
+// What this shader computes:
+//   Selects the top `pc.K` (default 512) block indices from monotonic `u32` score keys produced by
+//   `qsa_score_blocks_bf16.comp`, writing `pc.K` block IDs (padded with `0xFFFFFFFFu` when `nb < pc.K`).
+//     - Fast path (`nb <= pc.K`, i.e., `pos < 2051` for `K=512`): identity `[0..nb-1]` with 0 score reads.
+//     - General path (`nb > pc.K`): 4-pass MSB-to-LSB 256-bin descending suffix-count radix select
+//       isolating exact threshold `theta` (`countGreater < K <= countGE`), followed by exact 2-pass emit
+//       (strictly greater keys first, then exact ties up to `K`, zero cross-WG atomics).
+//
+// Why its math is exact:
+//   Backed by Lean 4.35.0 module `BitLock.Qwen4QsaSpec` (`L4`):
+//     - `qsa_boundary_nb_gt_topk_sound`
+//     - `qsa_radix_4pass_u32_exact`
+//   LDS budget: `shared_hist[1024]` (4,096 B) + `shared_sg[32]` (128 B) + `shared_radix[2]` (8 B) = 4,232 B <= 4,352 B.
+//
+// Push Constants (MatrixPushConstants, 112 B):
+//   pc.M         = num_tokens
+//   pc.N         = pos0 (used when QSA_TOPK_FLAG_POS_ARRAY is clear)
+//   pc.K         = topk (512 default)
+//   pc.num_blk64 = score_stride
+//   pc.flags     = bit0: POS_ARRAY (read pos_t from binding 1)
+//
+// Used by: QSA Lightning Indexer pipeline (S4 / S8).
+// Calls: `gpu_vulkan/next_gen/bf16/include/common_abi.glsl` only.
+#version 460
+#extension GL_KHR_shader_subgroup_basic      : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_control_flow_attributes    : require
+
+#include "common_abi.glsl"
+
+NEXTGEN_DECLARE_LOCAL_SIZE_1D();
+
+const uint QSA_TOPK_FLAG_POS_ARRAY = 1u << 0u;
+const uint QSA_SENTINEL_INVALID    = 0xFFFFFFFFu;
+
+// Layout C (3 SSBOs)
+layout(std430, binding = 0) readonly  buffer ScoresBuf   { uint data[]; } scores_buf;
+layout(std430, binding = 1) readonly  buffer PosBuf      { uint data[]; } pos_buf;
+layout(std430, binding = 2) writeonly buffer SelectedBuf { uint data[]; } selected_buf;
+
+// 4,232 B LDS <= 4,352 B target (4 sub-histograms cut atomic contention 4x, covers SG=8..64 @ lx<=256).
+shared uint shared_hist[1024];
+shared uint shared_sg[32];
+shared uint shared_radix[2]; // [prefix, k_rem]
+
+void main() {
+    uint token_rel = gl_WorkGroupID.x;
+    if (token_rel >= pc.M) {
+        return;
+    }
+    uint local_idx = gl_LocalInvocationID.x;
+    uint sg_id     = gl_SubgroupID;
+    uint sg_size   = gl_SubgroupSize;
+    uint num_sg    = gl_NumSubgroups;
+    uint pos_t = ((pc.flags & QSA_TOPK_FLAG_POS_ARRAY) != 0u)
+        ? pos_buf.data[token_rel]
+        : (pc.N + token_rel);
+    uint num_blocks   = (pos_t + 1u) >> 2u;
+    uint topk         = pc.K;
+    uint score_stride = pc.num_blk64;
+    uint scores_base  = token_rel * score_stride;
+    uint sel_base     = token_rel * topk;
+
+    // Fast path: nb <= topk -> identity [0..nb-1] + sentinel padding, 0 score reads, 0 barriers.
+    if (num_blocks <= topk) {
+        [[dont_unroll]] for (uint idx = local_idx; idx < topk; idx += SPEC_LOCAL_SIZE_X) {
+            selected_buf.data[sel_base + idx] = (idx < num_blocks) ? idx : QSA_SENTINEL_INVALID;
+        }
+        return;
+    }
+
+    uint sub_hist_base = (sg_id & 3u) << 8u;
+    uint prefix    = 0u;
+    uint k_rem     = topk;
+    uint mask_done = 0u;
+
+    // 4-pass MSB-to-LSB 256-bin descending suffix-count radix select over monotonic u32 keys.
+    [[dont_unroll]] for (uint pass = 0u; pass < 4u; ++pass) {
+        uint shift_bits = (3u - pass) << 3u;
+        [[dont_unroll]] for (uint h = local_idx; h < 1024u; h += SPEC_LOCAL_SIZE_X) {
+            shared_hist[h] = 0u;
+        }
+        barrier();
+
+        [[dont_unroll]] for (uint b = local_idx; b < num_blocks; b += SPEC_LOCAL_SIZE_X) {
+            uint key = scores_buf.data[scores_base + b];
+            if ((key & mask_done) == prefix) {
+                uint bin = (key >> shift_bits) & 0xFFu;
+                atomicAdd(shared_hist[sub_hist_base + bin], 1u);
+            }
+        }
+        barrier();
+
+        // Merge 4 sub-histograms in descending bin order [255..0].
+        uint bin_count = 0u;
+        if (local_idx < 256u) {
+            uint rev_bin = 255u - local_idx;
+            bin_count = shared_hist[rev_bin]
+                      + shared_hist[rev_bin + 256u]
+                      + shared_hist[rev_bin + 512u]
+                      + shared_hist[rev_bin + 768u];
+        }
+        uint sg_incl = subgroupInclusiveAdd(bin_count);
+        if (gl_SubgroupInvocationID == sg_size - 1u) {
+            shared_sg[sg_id] = sg_incl;
+        }
+        barrier();
+
+        uint before_sg = 0u;
+        [[dont_unroll]] for (uint s = 0u; s < num_sg; ++s) {
+            if (s < sg_id) {
+                before_sg += shared_sg[s];
+            }
+        }
+        uint suffix_incl    = before_sg + sg_incl;
+        uint strictly_above = suffix_incl - bin_count;
+
+        if (local_idx < 256u && strictly_above < k_rem && suffix_incl >= k_rem) {
+            uint chosen_bin = 255u - local_idx;
+            shared_radix[0] = prefix | (chosen_bin << shift_bits);
+            shared_radix[1] = k_rem - strictly_above;
+        }
+        barrier();
+
+        prefix    = shared_radix[0];
+        k_rem     = shared_radix[1];
+        mask_done |= (0xFFu << shift_bits);
+    }
+
+    // Pass 1: emit strictly greater keys (`countGreater(scores, prefix) < topk` by L4).
+    uint total_g_emitted = 0u;
+    [[dont_unroll]] for (uint base = 0u; base < num_blocks; base += SPEC_LOCAL_SIZE_X) {
+        uint b     = base + local_idx;
+        bool valid = (b < num_blocks);
+        uint is_g  = (valid && scores_buf.data[scores_base + b] > prefix) ? 1u : 0u;
+
+        uint sg_inc_g = subgroupInclusiveAdd(is_g);
+        if (gl_SubgroupInvocationID == sg_size - 1u) {
+            shared_sg[sg_id] = sg_inc_g;
+        }
+        barrier();
+
+        uint bef_g = 0u;
+        uint tot_g = 0u;
+        [[dont_unroll]] for (uint s = 0u; s < num_sg; ++s) {
+            uint cg = shared_sg[s];
+            if (s < sg_id) {
+                bef_g += cg;
+            }
+            tot_g += cg;
+        }
+        if (is_g != 0u) {
+            uint out_slot = total_g_emitted + bef_g + sg_inc_g - 1u;
+            if (out_slot < topk) {
+                selected_buf.data[sel_base + out_slot] = b;
+            }
+        }
+        total_g_emitted += tot_g;
+        barrier();
+    }
+
+    // Pass 2: emit exact ties (`key == prefix`) starting at `total_g_emitted` until `topk` filled.
+    uint eq_written = total_g_emitted;
+    [[dont_unroll]] for (uint base = 0u; base < num_blocks && eq_written < topk; base += SPEC_LOCAL_SIZE_X) {
+        uint b     = base + local_idx;
+        bool valid = (b < num_blocks);
+        uint is_e  = (valid && scores_buf.data[scores_base + b] == prefix) ? 1u : 0u;
+
+        uint sg_inc_e = subgroupInclusiveAdd(is_e);
+        if (gl_SubgroupInvocationID == sg_size - 1u) {
+            shared_sg[sg_id] = sg_inc_e;
+        }
+        barrier();
+
+        uint bef_e = 0u;
+        uint tot_e = 0u;
+        [[dont_unroll]] for (uint s = 0u; s < num_sg; ++s) {
+            uint ce = shared_sg[s];
+            if (s < sg_id) {
+                bef_e += ce;
+            }
+            tot_e += ce;
+        }
+        if (is_e != 0u) {
+            uint out_slot = eq_written + bef_e + sg_inc_e - 1u;
+            if (out_slot < topk) {
+                selected_buf.data[sel_base + out_slot] = b;
+            }
+        }
+        eq_written += tot_e;
+        barrier();
+    }
+}

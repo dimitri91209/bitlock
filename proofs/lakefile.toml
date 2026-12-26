@@ -1,6 +1,6 @@
-name = "LosslessSparseInt4"
+name = "BitLock"
 version = "0.1.0"
-defaultTargets = ["LosslessSparseInt4"]
+defaultTargets = ["BitLock"]
 
 [[lean_lib]]
-name = "LosslessSparseInt4"
+name = "BitLock"

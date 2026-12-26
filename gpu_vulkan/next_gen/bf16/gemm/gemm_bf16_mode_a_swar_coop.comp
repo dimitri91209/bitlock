@@ -2,7 +2,7 @@
 // Spec-Aligned Mode-A Format-1 SWAR Super-Block Cooperative-Matrix Verify GEMM (`G in {1, 4, 8, 16, 64}`)
 //   Used by: engine/src/next_gen_runtime/dispatch_matrix.rs (Verify N <= 16, Wave32 16x16x16)
 //   Calls:   common_abi.glsl, sticky_i64_uvec2.glsl, chained_popcount.glsl, centered_radix128.glsl
-//   Proof:   proofs/LosslessSparseInt4/NextGenLosslessOperational.lean
+//   Proof:   proofs/BitLock/NextGenLosslessOperational.lean
 //              (`wave113_superblock_gtile_coopmat_i32_bounds_and_sum_exact`,
 //               `wave113c_path_b_buf2_tail_csr_three_way_partition_and_flag12_exact`)
 //   Architecture (Core Rule 2, Core Rule 4, Core Rule 14, Core Rule 16):

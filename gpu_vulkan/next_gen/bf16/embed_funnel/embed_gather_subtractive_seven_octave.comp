@@ -79,7 +79,150 @@ void main() {
     uint num_dense_bands = (superblock_mode == SUPERBLOCK_MODE_DUAL_DENSE) ? 2u
                          : ((superblock_mode == SUPERBLOCK_MODE_QUAD_DENSE) ? 4u : 1u);
 
-    if (tid == 0u) {
+    // Parallel 64-thread Mode-0 aligned fast path (100% of dense Format 10 embed_tokens tiles):
+    //   All 64 threads load 1 quotient word + 1 residual word per k_half in lockstep, compute exact
+    //   8-nibble SWAR bit-stream counts into packed 10-bit counters, and only the 4 threads owning
+    //   `local_row` decode their 8 columns (16 steps vs 1,024 single-threaded serial steps!).
+    //   100% subgroup-agnostic across S in {8, 16, 32, 64} and 0 extra LDS.
+    if (!is_ragged_tile && superblock_mode == SUPERBLOCK_MODE_PRIMARY_DENSE && SPEC_LOCAL_SIZE_X >= 64u) {
+        uint buf1_off  = primary_weight_buf.data[pc.buf1_tile_off_u32 + tile_idx];
+        uint buf1_next = primary_weight_buf.data[pc.buf1_tile_off_u32 + tile_idx + 1u];
+        if (buf1_off == buf1_next) {
+            if (tid < 64u) {
+                shared_tile_mag[tid]  = 0u;
+                shared_tile_sign[tid] = 0u;
+                shared_tile_band[tid] = 0u;
+            }
+        } else {
+            uint header_words  = (k_tile == group_hdr_blk) ? 4u : 0u;
+            uint buf1_body     = pc.buf1_tiles_data_u32 + buf1_off + header_words;
+            uint esc_base      = buf1_body + 160u;
+            uint buf2_off      = secondary_weight_buf.data[pc.buf2_tile_off_u32 + tile_idx];
+            uint buf2_base     = pc.buf2_tiles_data_u32 + buf2_off;
+            uint micro_header  = secondary_weight_buf.data[buf2_base];
+            uint bit4_base     = buf2_base + 129u;
+            uint bit3_base     = bit4_base + (micro_header & 0xFFu);
+            uint bit2_base     = bit3_base + ((micro_header >> 8u) & 0xFFu);
+            uint low_pair_base = bit2_base + ((micro_header >> 16u) & 0xFFu);
+
+            uint row_t       = tid >> 2u;
+            uint word_in_row = tid & 3u;
+            bool is_my_row   = (tid < 64u) && (row_t == local_row);
+            uint kh0_tot_a   = 0u;
+            uint kh0_tot_b   = 0u;
+
+            [[dont_unroll]] for (uint k_half = 0u; k_half < 2u; ++k_half) {
+                uint nib_word = 0u;
+                uint res_word = 0u;
+                if (tid < 64u) {
+                    uint word_idx = (k_half << 6u) + tid;
+                    nib_word = primary_weight_buf.data[buf1_body + word_idx];
+                    res_word = secondary_weight_buf.data[buf2_base + 1u + word_idx];
+
+                    uint s_bit        = (res_word >> 3u) & 0x11111111u;
+                    uint q_b3         = (nib_word >> 3u) & 0x11111111u;
+                    uint q_b2         = (nib_word >> 2u) & 0x11111111u;
+                    uint q_b1         = (nib_word >> 1u) & 0x11111111u;
+                    uint q_b0         = nib_word & 0x11111111u;
+                    uint invalid_q0s1 = (~q_b3) & (~q_b2) & (~q_b1) & (~q_b0) & s_bit;
+                    uint valid_mask   = 0x11111111u & ~invalid_q0s1;
+
+                    uint m_esc = extract_eight_nibble_escape_raw(nib_word);
+                    uint m_b4  = ((~q_b3) | (q_b3 & (~q_b2) & (~q_b1) & (~q_b0) & s_bit)) & valid_mask;
+                    uint m_b3  = ((~q_b3) & ((~q_b2) | (q_b2 & (~q_b1) & (~q_b0) & s_bit))) & valid_mask;
+                    uint m_b2  = ((~q_b3) & (~q_b2) & ((~q_b1) | (q_b1 & (~q_b0) & s_bit))) & valid_mask;
+                    uint m_lp  = ((~q_b3) & (~q_b2) & (~q_b1) & ((~q_b0) | (q_b0 & s_bit))) & valid_mask;
+
+                    uint c_esc = uint(bitCount(m_esc));
+                    uint c_b4  = uint(bitCount(m_b4));
+                    uint c_b3  = uint(bitCount(m_b3));
+                    uint c_b2  = uint(bitCount(m_b2));
+                    uint c_lp  = uint(bitCount(m_lp));
+
+                    shared_tile_mag[tid]  = c_esc | (c_b4 << 10u) | (c_b3 << 20u);
+                    shared_tile_sign[tid] = c_b2  | (c_lp << 10u);
+                }
+                barrier();
+
+                if (is_my_row) {
+                    uint pre_a = kh0_tot_a;
+                    uint pre_b = kh0_tot_b;
+                    [[dont_unroll]] for (uint prev_w = 0u; prev_w < tid; ++prev_w) {
+                        pre_a += shared_tile_mag[prev_w];
+                        pre_b += shared_tile_sign[prev_w];
+                    }
+                    uint esc_bit_cursor      = (pre_a & 0x3FFu) * 5u;
+                    uint bit4_bit_cursor     = (pre_a >> 10u) & 0x3FFu;
+                    uint bit3_bit_cursor     = (pre_a >> 20u) & 0x3FFu;
+                    uint bit2_bit_cursor     = pre_b & 0x3FFu;
+                    uint low_pair_bit_cursor = ((pre_b >> 10u) & 0x3FFu) * 2u;
+
+                    uint sign_word = primary_weight_buf.data[buf1_body + 128u + (k_half << 4u) + local_row];
+                    uint col_base  = (k_half << 5u) + (word_in_row << 3u);
+                    [[dont_unroll]] for (uint nib_i = 0u; nib_i < 8u; ++nib_i) {
+                        uint nib_shift           = nib_i << 2u;
+                        uint rounded_quotient    = (nib_word >> nib_shift) & 0xFu;
+                        uint residual_low_nibble = (res_word >> nib_shift) & 0xFu;
+                        uint sign_bit            = (sign_word >> ((word_in_row << 3u) + nib_i)) & 1u;
+                        if (rounded_quotient == 15u) {
+                            uint esc_word_idx = esc_bit_cursor >> 5u;
+                            uint esc_bit_sh   = esc_bit_cursor & 31u;
+                            rounded_quotient  = 15u + extract_5bit_from_word_pair(
+                                primary_weight_buf.data[esc_base + esc_word_idx],
+                                primary_weight_buf.data[esc_base + esc_word_idx + 1u],
+                                esc_bit_sh
+                            );
+                            esc_bit_cursor += 5u;
+                        }
+                        uint effective_quotient = (rounded_quotient << 1u) - (residual_low_nibble >> 3u);
+                        uint residual_bit4      = 0u;
+                        uint residual_bit3      = 0u;
+                        uint residual_bit2      = 0u;
+                        uint residual_low_pair  = 0u;
+                        if (effective_quotient < 16u) {
+                            residual_bit4    = (secondary_weight_buf.data[bit4_base + (bit4_bit_cursor >> 5u)] >> (bit4_bit_cursor & 31u)) & 1u;
+                            bit4_bit_cursor += 1u;
+                        }
+                        if (effective_quotient < 8u) {
+                            residual_bit3    = (secondary_weight_buf.data[bit3_base + (bit3_bit_cursor >> 5u)] >> (bit3_bit_cursor & 31u)) & 1u;
+                            bit3_bit_cursor += 1u;
+                        }
+                        if (effective_quotient < 4u) {
+                            residual_bit2    = (secondary_weight_buf.data[bit2_base + (bit2_bit_cursor >> 5u)] >> (bit2_bit_cursor & 31u)) & 1u;
+                            bit2_bit_cursor += 1u;
+                        }
+                        if (effective_quotient < 2u) {
+                            residual_low_pair    = (secondary_weight_buf.data[low_pair_base + (low_pair_bit_cursor >> 5u)] >> (low_pair_bit_cursor & 31u)) & 3u;
+                            low_pair_bit_cursor += 2u;
+                        }
+                        uint mag14 = combine_subtractive_seven_octave_magnitude(
+                            rounded_quotient, residual_low_nibble,
+                            residual_bit4, residual_bit3, residual_bit2, residual_low_pair
+                        );
+                        shared_bf16[col_base + nib_i] = mag14 | (sign_bit << 15u);
+                    }
+                    if (k_half == 0u) {
+                        uint tot_a = pre_a;
+                        uint tot_b = pre_b;
+                        [[dont_unroll]] for (uint rem_w = tid; rem_w < 64u; ++rem_w) {
+                            tot_a += shared_tile_mag[rem_w];
+                            tot_b += shared_tile_sign[rem_w];
+                        }
+                        kh0_tot_a = tot_a;
+                        kh0_tot_b = tot_b;
+                    }
+                }
+                barrier();
+            }
+
+            if (tid < 64u) {
+                uint packed_ms       = shared_bf16[tid];
+                shared_tile_mag[tid] = packed_ms & 0x7FFFu;
+                shared_tile_sign[tid] = packed_ms >> 15u;
+                shared_tile_band[tid] = 0u;
+            }
+        }
+    } else if (tid == 0u) {
         for (uint col_iter = 0u; col_iter < 64u; ++col_iter) {
             shared_tile_mag[col_iter]  = 0u;
             shared_tile_sign[col_iter] = 0u;

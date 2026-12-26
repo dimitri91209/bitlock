@@ -4,7 +4,7 @@
 //! round-trip verifier (`Format IDs 0..9`, `BF16` Mode A & Mode B 100% end-to-end).
 //!
 //! 100% exact integer / bit-exact arithmetic (`0` hardware float math).
-//! Backed formally by `LosslessSparseInt4.NextGenLosslessOperational` (`Core Rule 13`).
+//! Backed formally by `BitLock.NextGenLosslessOperational` (`Core Rule 13`).
 //!
 //! Used by: `bitlock` CLI (`quantize`, `verify`), `next_gen_runtime`, L1/L3 tests.
 
@@ -14,19 +14,30 @@ pub mod bitnest_1r;
 pub mod channel_copermute;
 pub mod column_shift;
 pub mod conv_lowering;
+pub mod fp8_seven_octave;
 pub mod funnel_norms;
+pub mod gptq_int4_split_three_bit_core;
+pub mod inspect_and_dequantize;
+pub mod int8_split_draft;
+pub mod nvfp4_e2m1_delta4_scales;
 pub mod quantize_model;
 pub mod roofline_gate;
 pub mod safetensors_io;
+pub mod seven_octave_split_draft_fp32;
+pub mod subtractive_four_octave_fp16;
 pub mod subtractive_seven_octave;
 pub mod verify_lossless;
 
 pub use binary_format::{
     Buffer1Header, Buffer2Header, FormatId, SourceLayout, TensorDescriptor, TensorDescriptorMap,
 };
+pub use inspect_and_dequantize::{
+    dequantize_safetensors_path, inspect_safetensors_path, slice_safetensors_file,
+};
 pub use quantize_model::{
-    quantize_bf16_checkpoint_dir, quantize_bf16_safetensors_file, quantize_loaded_safetensors,
-    ModelArchHints, QuantizeConfig, QuantizeSummary, SpeculativeMode,
+    quantize_bf16_checkpoint_dir, quantize_bf16_safetensors_file, quantize_fp16_checkpoint_dir,
+    quantize_fp16_safetensors_file, quantize_fp32_checkpoint_dir, quantize_fp32_safetensors_file,
+    quantize_loaded_safetensors, ModelArchHints, QuantizeConfig, QuantizeSummary, SpeculativeMode,
 };
 pub use verify_lossless::{
     verify_loaded_pair, verify_quantized_dir, verify_quantized_safetensors, LosslessVerifyReport,
@@ -731,7 +742,7 @@ mod tests {
 
     #[test]
     fn l1_d08_multi_shard_cross_shard_tied_and_moe_mlp_roundtrip() {
-        let base_dir = std::path::PathBuf::from("/dev/shm/lsi4_ephemeral_infra2_d08_test");
+        let base_dir = std::path::PathBuf::from("/dev/shm/bitlock_ephemeral_infra2_d08_test");
         let orig_dir = base_dir.join("orig");
         let quant_dir = base_dir.join("quant");
         let _ = std::fs::remove_dir_all(&base_dir);
@@ -1200,7 +1211,7 @@ mod tests {
 
             // D-14: Write to /dev/shm and round-trip through zero-copy mmap LoadedSafetensors::open
             // and streaming write_aligned_safetensors.
-            let dir = PathBuf::from("/dev/shm/lsi4_ephemeral_l1_wave16_test");
+            let dir = PathBuf::from("/dev/shm/bitlock_ephemeral_l1_wave16_test");
             let _ = std::fs::remove_dir_all(&dir);
             std::fs::create_dir_all(&dir).unwrap();
             let orig_path = dir.join("orig.safetensors");

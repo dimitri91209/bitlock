@@ -51,7 +51,7 @@ use std::sync::{Arc, Mutex};
 /// Process-wide lock serializing tests that inspect or toggle environment variables.
 static ENV_VAR_TEST_MUTEX: Mutex<()> = Mutex::new(());
 
-/// RAII guard that unconditionally removes an ephemeral `/dev/shm/lsi4_ephemeral_*` directory
+/// RAII guard that unconditionally removes an ephemeral `/dev/shm/bitlock_ephemeral_*` directory
 /// on scope exit (including when a test fails via `panic!`).
 struct EphemeralShmDirGuard {
     dir_path: PathBuf,
@@ -60,8 +60,8 @@ struct EphemeralShmDirGuard {
 impl EphemeralShmDirGuard {
     fn create_fresh(dir_name: &str) -> Self {
         assert!(
-            dir_name.starts_with("lsi4_ephemeral_"),
-            "ephemeral scratch directory must start with lsi4_ephemeral_"
+            dir_name.starts_with("bitlock_ephemeral_"),
+            "ephemeral scratch directory must start with bitlock_ephemeral_"
         );
         let dir_path = PathBuf::from("/dev/shm").join(dir_name);
         let _ = std::fs::remove_dir_all(&dir_path);
@@ -679,7 +679,7 @@ fn run_gpu_linear_fp32_out(
 // ============================================================================
 #[test]
 fn test_adv_slice1a_conv1d_3d_not_hijacked_as_moe() {
-    let shm_guard = EphemeralShmDirGuard::create_fresh("lsi4_ephemeral_adv_conv1d");
+    let shm_guard = EphemeralShmDirGuard::create_fresh("bitlock_ephemeral_adv_conv1d");
     let orig_path = shm_guard.path().join("orig_conv1d.safetensors");
     let quant_path = shm_guard.path().join("quant_conv1d.safetensors");
 
@@ -774,9 +774,9 @@ fn test_adv_slice1a_programmatic_copermute_matches_env_and_corrupt_offsets_rejec
     let _env_lock = ENV_VAR_TEST_MUTEX
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let _unset_sub = EnvVarRestoreGuard::unset("LSI4_NEXT_GEN_SUBTRACTIVE_SEVEN_OCTAVE");
-    let _unset_bn = EnvVarRestoreGuard::unset("LSI4_NEXT_GEN_BITNEST_1R");
-    let shm_guard = EphemeralShmDirGuard::create_fresh("lsi4_ephemeral_adv_coperm");
+    let _unset_sub = EnvVarRestoreGuard::unset("BITLOCK_NEXT_GEN_SUBTRACTIVE_SEVEN_OCTAVE");
+    let _unset_bn = EnvVarRestoreGuard::unset("BITLOCK_NEXT_GEN_BITNEST_1R");
+    let shm_guard = EphemeralShmDirGuard::create_fresh("bitlock_ephemeral_adv_coperm");
 
     // Part 1: Build MLP + GQA fixture where columns have provably opposite rankings under
     // `(p95, p50)` (default Format 1/2) vs `(p50, p92)` (`SubtractiveSevenOctave`):
@@ -898,15 +898,15 @@ fn test_adv_slice1a_programmatic_copermute_matches_env_and_corrupt_offsets_rejec
     };
 
     // Run A: programmatic `SpeculativeMode::SubtractiveSevenOctave` with env var UNSET.
-    assert!(std::env::var("LSI4_NEXT_GEN_SUBTRACTIVE_SEVEN_OCTAVE").is_err());
+    assert!(std::env::var("BITLOCK_NEXT_GEN_SUBTRACTIVE_SEVEN_OCTAVE").is_err());
     quantize_bf16_safetensors_file(&orig_coperm_path, &quant_no_env_path, &cfg)
         .expect("quantize programmatic without env");
 
-    // Run B: with `LSI4_NEXT_GEN_SUBTRACTIVE_SEVEN_OCTAVE=1` set in std::env.
-    std::env::set_var("LSI4_NEXT_GEN_SUBTRACTIVE_SEVEN_OCTAVE", "1");
+    // Run B: with `BITLOCK_NEXT_GEN_SUBTRACTIVE_SEVEN_OCTAVE=1` set in std::env.
+    std::env::set_var("BITLOCK_NEXT_GEN_SUBTRACTIVE_SEVEN_OCTAVE", "1");
     quantize_bf16_safetensors_file(&orig_coperm_path, &quant_with_env_path, &cfg)
         .expect("quantize with env=1");
-    std::env::remove_var("LSI4_NEXT_GEN_SUBTRACTIVE_SEVEN_OCTAVE");
+    std::env::remove_var("BITLOCK_NEXT_GEN_SUBTRACTIVE_SEVEN_OCTAVE");
 
     let q_no_env = LoadedSafetensors::open(&quant_no_env_path).expect("open quant_no_env");
     let q_with_env = LoadedSafetensors::open(&quant_with_env_path).expect("open quant_with_env");
@@ -926,14 +926,14 @@ fn test_adv_slice1a_programmatic_copermute_matches_env_and_corrupt_offsets_rejec
                 .expect("u16 inv_perm with_env");
         assert_eq!(
             perm_no_env, perm_with_env,
-            "Programmatic SpeculativeMode::SubtractiveSevenOctave `{inv_key}` differed from LSI4_NEXT_GEN_SUBTRACTIVE_SEVEN_OCTAVE=1!"
+            "Programmatic SpeculativeMode::SubtractiveSevenOctave `{inv_key}` differed from BITLOCK_NEXT_GEN_SUBTRACTIVE_SEVEN_OCTAVE=1!"
         );
     }
     let bytes_no_env = std::fs::read(&quant_no_env_path).expect("read quant_no_env");
     let bytes_with_env = std::fs::read(&quant_with_env_path).expect("read quant_with_env");
     assert_eq!(
         bytes_no_env, bytes_with_env,
-        "Programmatic SpeculativeMode::SubtractiveSevenOctave output differed from LSI4_NEXT_GEN_SUBTRACTIVE_SEVEN_OCTAVE=1 output!"
+        "Programmatic SpeculativeMode::SubtractiveSevenOctave output differed from BITLOCK_NEXT_GEN_SUBTRACTIVE_SEVEN_OCTAVE=1 output!"
     );
 
     // Part 2: Mutate quantized Buffer1 offsets (`superblock_mode_dir_word_off` and

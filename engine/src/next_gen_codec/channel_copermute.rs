@@ -5,8 +5,8 @@
 //!
 //! 100% pure integer (`0` hardware float math).
 //! Backed formally by:
-//! - `LosslessSparseInt4.NextGenLosslessOperational.bilinear_copermutation_and_dyadic_shift_exact`
-//! - `LosslessSparseInt4.NextGenLosslessOperational.gqa_head_copermutation_dot_exact`
+//! - `BitLock.NextGenLosslessOperational.bilinear_copermutation_and_dyadic_shift_exact`
+//! - `BitLock.NextGenLosslessOperational.gqa_head_copermutation_dot_exact`
 //!
 //! Used by: `quantize_model.rs`, `verify_lossless.rs`.
 //! Calls: `binary_format::bf16_unpack`.
@@ -80,8 +80,8 @@ pub fn compute_column_exponent_permutation_bf16_with_mode(
 }
 
 /// Environment-delegating wrapper for `compute_column_exponent_permutation_bf16_with_mode`
-/// preserving compatibility with external callers that rely on `LSI4_NEXT_GEN_BITNEST_1R` or
-/// `LSI4_NEXT_GEN_SUBTRACTIVE_SEVEN_OCTAVE`.
+/// preserving compatibility with external callers that rely on `BITLOCK_NEXT_GEN_BITNEST_1R` or
+/// `BITLOCK_NEXT_GEN_SUBTRACTIVE_SEVEN_OCTAVE`.
 pub fn compute_column_exponent_permutation_bf16(weights_bf16: &[u16], m: usize, k: usize) -> Vec<u16> {
     let use_p50_p92_key = crate::next_gen_codec::binary_format::bitnest_1r_env_enabled()
         || crate::next_gen_codec::binary_format::subtractive_seven_octave_env_enabled();

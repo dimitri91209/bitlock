@@ -12,7 +12,7 @@
 //!    epilogues, and embedding gathers.
 //! 3. `swizzled_tile_cpu`: Register-resident pure-integer `AVX-512 VNNI`/`VBMI` Wave32 swizzled-tile
 //!    evaluators across `subfmt 1..21`, two-plane Cauchy-Schwarz `ExactFunnel` Plane-A / Plane-B
-//!    evaluators, grouped `Lsi4MoeExperts` routed Mixture-of-Experts evaluators, and GPU-verification
+//!    evaluators, grouped `BitLockMoeExperts` routed Mixture-of-Experts evaluators, and GPU-verification
 //!    tile-matching reference kernels.
 //! 4. `rational_oracle`: Independent pure-scalar `f64` and `896`-bit `Kulisch896` rational reference oracles.
 //! 5. `parity_metrics`: Unit-in-the-last-place (`ULP`), half-ULP native-precision, and `ClippedLogitGap`

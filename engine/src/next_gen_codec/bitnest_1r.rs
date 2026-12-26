@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 BitLock Maintainers & Contributors
 //! `BitNest-1R` zero-shift direct-to-3-pass-Karatsuba `BF16` encoder and bit-exact decoder
-//! (`proofs/LosslessSparseInt4/NextGenBitNest1RKaratsuba.lean`).
+//! (`proofs/BitLock/NextGenBitNest1RKaratsuba.lean`).
 //!
 //! Layout contract (all `u32` words, `0` floats, `0` runtime octave shifts):
 //! - `Buffer 1` (`weight_buf1_u32`): `Buffer1Header` (`64 B`), `tile_off_u32[total_tiles + 1]`,

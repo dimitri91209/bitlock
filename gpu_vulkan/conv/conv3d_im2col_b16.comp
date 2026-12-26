@@ -2,7 +2,7 @@
 // Copyright (c) 2026 BitLock Maintainers & Contributors
 #version 460
 #extension GL_GOOGLE_include_directive : require
-#if LSI4_VK_USE_INT64 == 1
+#if BITLOCK_VK_USE_INT64 == 1
 #extension GL_ARB_gpu_shader_int64 : require
 #endif
 
@@ -29,11 +29,11 @@
 //
 // Calls:
 //   - gpu_vulkan/include/common_types.glsl (divmod_u32_mul_hi_one_step)
-//   - gpu_vulkan/common/storage_accessors.glsl (LSI4_LOAD_U16_ELEM, LSI4_ATOMIC_STORE_U16_SLOT).
+//   - gpu_vulkan/common/storage_accessors.glsl (BITLOCK_LOAD_U16_ELEM, BITLOCK_ATOMIC_STORE_U16_SLOT).
 
 #include "storage_accessors.glsl"
 
-LSI4_VK_DECLARE_LOCAL_SIZE_1D()
+BITLOCK_VK_DECLARE_LOCAL_SIZE_1D()
 
 layout(set = 0, binding = 0, std430) readonly buffer XBuf { uint data[]; } x_buf;
 layout(set = 0, binding = 1, std430) buffer ColBuf { uint data[]; } col_buf;
@@ -73,13 +73,13 @@ layout(push_constant) uniform Conv3dIm2colPush {
 } push_consts;
 
 // Tiny <= 1,024 B staging buffer to pair adjacent 16-bit elements into coalesced u32 writes when K_patch is even.
-shared uint s_pair[LSI4_VK_SPEC_LOCAL_SIZE_X];
+shared uint s_pair[BITLOCK_VK_SPEC_LOCAL_SIZE_X];
 
 void main() {
     uint lid = gl_LocalInvocationID.x;
     uint lane = lid & 31u;
     uint row_sub = lid >> 5u;
-    uint rows_per_wg = LSI4_VK_SPEC_K_SPLITS;
+    uint rows_per_wg = BITLOCK_VK_SPEC_K_SPLITS;
 
     uint k = gl_WorkGroupID.x * 32u + lane;
     uint bs = gl_WorkGroupID.y * rows_per_wg + row_sub;
@@ -112,7 +112,7 @@ void main() {
             uint c_in_total = push_consts.g * push_consts.c_in_g;
             uint x_spatial = id * push_consts.in_hw + ih * push_consts.w_in + iw;
             uint x_idx = (b_idx * c_in_total + c_in_idx) * push_consts.in_dhw + x_spatial;
-            val16 = LSI4_LOAD_U16_ELEM(x_buf.data, x_idx);
+            val16 = BITLOCK_LOAD_U16_ELEM(x_buf.data, x_idx);
         }
     }
 
@@ -126,6 +126,6 @@ void main() {
         }
     } else if (active_lane) {
         uint col_idx = (g_idx * bs_total + bs) * push_consts.k_patch + k;
-        LSI4_ATOMIC_STORE_U16_SLOT(col_buf.data, col_idx, val16);
+        BITLOCK_ATOMIC_STORE_U16_SLOT(col_buf.data, col_idx, val16);
     }
 }

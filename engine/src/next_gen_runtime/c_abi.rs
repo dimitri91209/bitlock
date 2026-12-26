@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 BitLock Maintainers & Contributors
-//! Clean C-ABI exports for the next-generation Vulkan `1.3+` lossless runtime (`liblsi4.so`).
+//! Clean C-ABI exports for the next-generation Vulkan `1.3+` lossless runtime (`libbitlock.so`).
 //!
-//! Declared in `include/lsi4_nextgen_runtime.h` and consumed by Python (`integrations/lsi4_hf/`,
-//! `integrations/bitlock/`) and C/C++ callers.
+//! Declared in `include/bitlock_nextgen_runtime.h` and consumed by Python (`integrations/bitlock/`)
+//! and C/C++ callers.
 //!
-//! Used by: `liblsi4.so` external callers.
+//! Used by: `libbitlock.so` external callers.
 //! Calls: `crate::next_gen_runtime::{vulkan_context, transformer_runner}`.
 
 use crate::next_gen_runtime::transformer_runner::NextGenTransformerRunner;
@@ -15,14 +15,14 @@ use std::path::Path;
 use std::ptr;
 
 /// Opaque C-ABI handle owning a `NextGenTransformerRunner`.
-pub struct Lsi4NextGenModelHandle {
+pub struct BitLockNextGenModelHandle {
     pub runner: NextGenTransformerRunner,
 }
 
-/// Summary telemetry returned by `lsi4_nextgen_model_info`.
+/// Summary telemetry returned by `bitlock_nextgen_model_info`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
-pub struct Lsi4NextGenModelInfo {
+pub struct BitLockNextGenModelInfo {
     pub total_file_bytes: u64,
     pub vram_weight_bytes: u64,
     pub vocab_size: u32,
@@ -36,11 +36,11 @@ pub struct Lsi4NextGenModelInfo {
 /// Load a next-generation (or native baseline) `.safetensors` checkpoint directory into Vulkan VRAM.
 /// Returns `null` on failure.
 #[no_mangle]
-pub unsafe extern "C" fn lsi4_nextgen_load_model(
+pub unsafe extern "C" fn bitlock_nextgen_load_model(
     model_dir_utf8: *const c_char,
     max_seq_len: u32,
     max_batch_n: u32,
-) -> *mut Lsi4NextGenModelHandle {
+) -> *mut BitLockNextGenModelHandle {
     if model_dir_utf8.is_null() {
         return ptr::null_mut();
     }
@@ -51,9 +51,9 @@ pub unsafe extern "C" fn lsi4_nextgen_load_model(
         return ptr::null_mut();
     };
     match NextGenTransformerRunner::load(ctx, Path::new(dir_str), max_seq_len, max_batch_n) {
-        Ok(runner) => Box::into_raw(Box::new(Lsi4NextGenModelHandle { runner })),
+        Ok(runner) => Box::into_raw(Box::new(BitLockNextGenModelHandle { runner })),
         Err(e) => {
-            eprintln!("lsi4_nextgen_load_model error: {e}");
+            eprintln!("bitlock_nextgen_load_model error: {e}");
             ptr::null_mut()
         }
     }
@@ -62,15 +62,15 @@ pub unsafe extern "C" fn lsi4_nextgen_load_model(
 /// Query file size, VRAM weight footprint, and model dimensions for a loaded handle.
 /// Returns `0` on success, `-1` on invalid pointer.
 #[no_mangle]
-pub unsafe extern "C" fn lsi4_nextgen_model_info(
-    handle: *const Lsi4NextGenModelHandle,
-    out_info: *mut Lsi4NextGenModelInfo,
+pub unsafe extern "C" fn bitlock_nextgen_model_info(
+    handle: *const BitLockNextGenModelHandle,
+    out_info: *mut BitLockNextGenModelInfo,
 ) -> i32 {
     if handle.is_null() || out_info.is_null() {
         return -1;
     }
     let h = &*handle;
-    *out_info = Lsi4NextGenModelInfo {
+    *out_info = BitLockNextGenModelInfo {
         total_file_bytes: h.runner.arena.total_file_bytes,
         vram_weight_bytes: h.runner.arena.vram_weight_bytes,
         vocab_size: h.runner.config.vocab_size,
@@ -83,9 +83,9 @@ pub unsafe extern "C" fn lsi4_nextgen_model_info(
     0
 }
 
-/// Destroy a loaded `Lsi4NextGenModelHandle` and release all Vulkan VRAM allocations.
+/// Destroy a loaded `BitLockNextGenModelHandle` and release all Vulkan VRAM allocations.
 #[no_mangle]
-pub unsafe extern "C" fn lsi4_nextgen_free_model(handle: *mut Lsi4NextGenModelHandle) {
+pub unsafe extern "C" fn bitlock_nextgen_free_model(handle: *mut BitLockNextGenModelHandle) {
     if !handle.is_null() {
         drop(Box::from_raw(handle));
     }
@@ -95,8 +95,8 @@ pub unsafe extern "C" fn lsi4_nextgen_free_model(handle: *mut Lsi4NextGenModelHa
 /// Writes up to `max_new_tokens` generated token IDs into `out_tokens`, sets `*out_count`,
 /// sets `*out_decode_tok_s` (if non-null), and returns `0` on success or `-1` on error.
 #[no_mangle]
-pub unsafe extern "C" fn lsi4_nextgen_generate_greedy(
-    handle: *mut Lsi4NextGenModelHandle,
+pub unsafe extern "C" fn bitlock_nextgen_generate_greedy(
+    handle: *mut BitLockNextGenModelHandle,
     prompt_ids: *const u32,
     prompt_len: u32,
     max_new_tokens: u32,
@@ -120,7 +120,7 @@ pub unsafe extern "C" fn lsi4_nextgen_generate_greedy(
             0
         }
         Err(e) => {
-            eprintln!("lsi4_nextgen_generate_greedy error: {e}");
+            eprintln!("bitlock_nextgen_generate_greedy error: {e}");
             -1
         }
     }
@@ -129,8 +129,8 @@ pub unsafe extern "C" fn lsi4_nextgen_generate_greedy(
 /// Run pre-recorded `4`-graph self-speculative burst decoding (`enable_speculative != 0`) or
 /// pre-recorded static `cmd_direct_n1` decoding (`enable_speculative == 0`).
 #[no_mangle]
-pub unsafe extern "C" fn lsi4_nextgen_generate_graphed(
-    handle: *mut Lsi4NextGenModelHandle,
+pub unsafe extern "C" fn bitlock_nextgen_generate_graphed(
+    handle: *mut BitLockNextGenModelHandle,
     prompt_ids: *const u32,
     prompt_len: u32,
     max_new_tokens: u32,
@@ -158,7 +158,7 @@ pub unsafe extern "C" fn lsi4_nextgen_generate_graphed(
             0
         }
         Err(e) => {
-            eprintln!("lsi4_nextgen_generate_graphed error: {e}");
+            eprintln!("bitlock_nextgen_generate_graphed error: {e}");
             -1
         }
     }
@@ -167,8 +167,8 @@ pub unsafe extern "C" fn lsi4_nextgen_generate_graphed(
 /// Execute all multimodal `Conv1d`/`Conv2d`/`Conv3d` weights on GPU and return count,
 /// FNV-1a 64-bit hash of exact BF16 outputs, and total output element count (`D-04`).
 #[no_mangle]
-pub unsafe extern "C" fn lsi4_nextgen_run_multimodal_convs(
-    handle: *mut Lsi4NextGenModelHandle,
+pub unsafe extern "C" fn bitlock_nextgen_run_multimodal_convs(
+    handle: *mut BitLockNextGenModelHandle,
     out_num_convs: *mut u32,
     out_hash_u64: *mut u64,
     out_total_elems: *mut u64,
@@ -189,7 +189,7 @@ pub unsafe extern "C" fn lsi4_nextgen_run_multimodal_convs(
             0
         }
         Err(e) => {
-            eprintln!("lsi4_nextgen_run_multimodal_convs error: {e}");
+            eprintln!("bitlock_nextgen_run_multimodal_convs error: {e}");
             -1
         }
     }

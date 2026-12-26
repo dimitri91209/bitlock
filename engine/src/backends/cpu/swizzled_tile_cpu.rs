@@ -2,7 +2,7 @@
 // Copyright (c) 2026 BitLock Maintainers & Contributors
 //! Register-resident pure-integer Zen 4 `AVX-512 VNNI`/`VBMI` Wave32 swizzled-tile evaluators across
 //! `subfmt 1..21`, two-plane Cauchy-Schwarz `ExactFunnel` Plane-A / Plane-B evaluators, grouped
-//! `Lsi4MoeExperts` routed Mixture-of-Experts evaluators, and GPU-verification tile-matching kernels.
+//! `BitLockMoeExperts` routed Mixture-of-Experts evaluators, and GPU-verification tile-matching kernels.
 //!
 //! Ordered top-to-bottom in chronological execution sequence:
 //! 1. Pure-integer 32-lane wavefront butterfly reduction helper (`butterfly_reduce_32_bits`).
@@ -14,7 +14,7 @@
 //!    `+0.0`/`-0.0`, and `BF16` subnormals, `subfmt 20` fine-zero skip, inline `32`-lane `4`-byte dyadic
 //!    outliers, and pure-integer `fwht64_i32_unscaled` `H_64` rotation).
 //! 5. Pure-integer Zen 4 `AVX-512 VNNI` `ExactFunnel` (`Plane-A` + Cauchy-Schwarz survivor filter +
-//!    `Plane-B`) and grouped `Lsi4MoeExperts` (`BTreeMap` deterministic expert bucketing + shared integer
+//!    `Plane-B`) and grouped `BitLockMoeExperts` (`BTreeMap` deterministic expert bucketing + shared integer
 //!    activation slicing + `SwiGLU`) executors matching the `Kulisch896` rational `Q -> RNE` oracle.
 //!
 //! Used by: `crate::backends::cpu`, `crate::verification::gpu_verify_suite`,
@@ -50,15 +50,15 @@ use crate::codec::cascade_selector::{decode_cascade_chunk, decode_bitlock_v3};
 use crate::codec::descriptor_types::{
     csr_patch_record_count, decode_csr_patch_record_f64, parse_swizzled_tile_plane_header,
     parse_v3_payload_directory, tile_scale_stride_bytes, unpack_indexed_tier_plane, v3_plane_slice,
-    DtypeCode, Lsi4IntPostScale, SwizzledTilePlaneHeader, TensorRuntimeDesc, V3PlaneEntry,
+    DtypeCode, BitLockIntPostScale, SwizzledTilePlaneHeader, TensorRuntimeDesc, V3PlaneEntry,
     DESC_FLAG_HAS_SIMHASH_FUNNEL, DESC_FLAG_IS_MULTI_CHUNK_PLANES, DESC_FLAG_IS_PASSTHROUGH,
     DESC_FLAG_STRICT, DESC_FLAG_USE_24BIT_ACT_LOW, ENC_ASYM_AFFINE_INT4, ENC_BALANCED_DUAL_S4,
     ENC_BIT_ALIGNED_OCTAVE_2OF4_CLZ,
     ENC_BF16_CAST, ENC_BLOCK_CSR_PATCH, ENC_COMPACT_DELTA_INT8, ENC_E2M1_PAIR_SPLIT, ENC_F16_CAST,
     ENC_F32_CAST, ENC_FINE_SLICE_2OF4, ENC_FP8_CAST, ENC_H64_SLICE1_INT4, ENC_INT8_SCALED,
     ENC_MIXED_S4_U4, ENC_NF4_LUT_Q16, ENC_PASSTHROUGH, ENC_SPARSE_2OF4, ENC_SPLIT3_BF16,
-    ENC_LEGACY_CASCADE_V2_COMPAT, ENC_UNSIGNED_MID_RISER, LSI4_POST_SCALE_FLAG_NEGATIVE,
-    LSI4_POST_SCALE_FLAG_POW2, LSI4_POST_SCALE_FLAG_ZERO, PLANE_FLAG_CSR_PATCH, PLANE_FLAG_H64,
+    ENC_LEGACY_CASCADE_V2_COMPAT, ENC_UNSIGNED_MID_RISER, BITLOCK_POST_SCALE_FLAG_NEGATIVE,
+    BITLOCK_POST_SCALE_FLAG_POW2, BITLOCK_POST_SCALE_FLAG_ZERO, PLANE_FLAG_CSR_PATCH, PLANE_FLAG_H64,
     PLANE_FLAG_INDEXED_BLOCKS, PLANE_FLAG_PLANE_B, PLANE_FLAG_SIDEBAND, PLANE_FLAG_SWIZZLED_EVEN_ODD,
     PLANE_TIER_BIAS, PLANE_TIER_ROW_ENVELOPE, PLANE_TIER_SCALE, PLANE_TIER_SIGN_MASK,
     TILE_SCALE_BF16_16, TILE_SCALE_BF16_PAIR_16, TILE_SCALE_EXP8_16, TILE_SCALE_F32_16,
@@ -88,9 +88,9 @@ use crate::codec::octave8_delta_exp3_decode_dyadic_int;
 use crate::common::binary_io::{read_f32_le, read_u32_le};
 use crate::runtime::pointer_and_aux::madvise_dontneed_slice;
 use crate::common::dtypes::{
-    dtype_byte_len, LSI4_DTYPE_BF16, LSI4_DTYPE_F16, LSI4_DTYPE_F32, LSI4_DTYPE_F64,
-    LSI4_DTYPE_F8_E4M3, LSI4_DTYPE_F8_E5M2, LSI4_DTYPE_I4_PACKED, LSI4_DTYPE_I8, LSI4_DTYPE_NF4,
-    LSI4_DTYPE_NVFP4, LSI4_DTYPE_U4_PACKED, LSI4_DTYPE_U8, LSI4_DTYPE_UE4M3,
+    dtype_byte_len, BITLOCK_DTYPE_BF16, BITLOCK_DTYPE_F16, BITLOCK_DTYPE_F32, BITLOCK_DTYPE_F64,
+    BITLOCK_DTYPE_F8_E4M3, BITLOCK_DTYPE_F8_E5M2, BITLOCK_DTYPE_I4_PACKED, BITLOCK_DTYPE_I8, BITLOCK_DTYPE_NF4,
+    BITLOCK_DTYPE_NVFP4, BITLOCK_DTYPE_U4_PACKED, BITLOCK_DTYPE_U8, BITLOCK_DTYPE_UE4M3,
 };
 use crate::common::float_formats::{
     f8e4m3_to_f32, next_up_f32_pos, sign_extend_i4, sign_extend_i8_from_u32,
@@ -306,7 +306,7 @@ pub fn cpu_octave_2of4_clz_sparse_int4_gemv_f32(w_gemm: &GpuGemmBuffers, x_f32: 
     let num_k_blocks = k / 16;
     let x_bytes: &[u8] = bytemuck::cast_slice(x_f32);
     let x_unpacked: Vec<UnpackedIntElem> = (0..k)
-        .map(|i| unpack_elem_to_int(x_bytes, i, LSI4_DTYPE_F32))
+        .map(|i| unpack_elem_to_int(x_bytes, i, BITLOCK_DTYPE_F32))
         .collect();
 
     let mut y_out = vec![0.0f32; m];
@@ -404,7 +404,7 @@ pub fn cpu_octave_2of4_clz_sparse_int4_gemv_f32(w_gemm: &GpuGemmBuffers, x_f32: 
                     let wu = unpack_elem_to_int(
                         &w_gemm.esc_w_f32[e].to_le_bytes(),
                         0,
-                        LSI4_DTYPE_F32,
+                        BITLOCK_DTYPE_F32,
                     );
                     let xe = x_unpacked[k_idx];
                     if wu.sig != 0 && xe.sig != 0 {
@@ -428,7 +428,7 @@ pub fn cpu_octave_2of4_clz_sparse_int4_gemv_f32(w_gemm: &GpuGemmBuffers, x_f32: 
 }
 
 /// Execute CPU reference general matrix-vector multiplication matching GPU Kernel 5
-/// (`lsi4_nvfp4_inreg_gemv_f32`) bit-for-bit via pure-integer IEEE-754 bit operations (`0` float inner loops).
+/// (`bitlock_nvfp4_inreg_gemv_f32`) bit-for-bit via pure-integer IEEE-754 bit operations (`0` float inner loops).
 ///
 /// Used by: `crate::verification::gpu_verify_suite` and `engine/tests/exhaustive_parity.rs`.
 /// Calls: `unpack_nvfp4_u32_to_dual_i4`, `f8e4m3_to_f32`, `sign_extend_i4`,
@@ -487,7 +487,7 @@ pub fn cpu_nvfp4_inreg_gemv_f32(mat: &DirectNvfp4Matrix, x_f32: &[f32]) -> Vec<f
 }
 
 /// Execute CPU reference general matrix multiplication matching GPU Kernel 4
-/// (`lsi4_swmmac_nvfp4_inreg_gemm_f32`) bit-for-bit over `NVFP4` blocks and column-major packed `i8`
+/// (`bitlock_swmmac_nvfp4_inreg_gemm_f32`) bit-for-bit over `NVFP4` blocks and column-major packed `i8`
 /// activations (`0` `ldexp_f32`, pure-integer dot products and IEEE-754 bit assembly).
 ///
 /// Used by: `crate::verification::gpu_verify_suite` and `engine/tests/exhaustive_parity.rs`.
@@ -553,7 +553,7 @@ pub fn cpu_nvfp4_inreg_gemm_f32(
 }
 
 /// Execute CPU reference lossless split-limb `BF16` general matrix multiplication matching GPU Kernel 7
-/// (`lsi4_swmmac_tcas_full_bf16_gemm_f32`) bit-for-bit (`0` `ldexp_f32`, pure-integer math).
+/// (`bitlock_swmmac_tcas_full_bf16_gemm_f32`) bit-for-bit (`0` `ldexp_f32`, pure-integer math).
 ///
 /// Used by: `crate::cli::commands_bench`, `crate::verification::gpu_verify_suite`, and
 /// `engine/tests/exhaustive_parity.rs`.
@@ -650,7 +650,7 @@ pub fn cpu_full_bf16_gemm_f32(
 }
 
 /// Execute CPU reference paired-`BF16` general matrix-vector multiplication matching GPU Kernel 9
-/// (`lsi4_native_bf16_gemv_f32`) bit-for-bit via pure-integer IEEE-754 bit operations (`0` float inner loops).
+/// (`bitlock_native_bf16_gemv_f32`) bit-for-bit via pure-integer IEEE-754 bit operations (`0` float inner loops).
 ///
 /// Used by: `crate::cli::commands_bench` and `crate::verification::gpu_verify_suite`.
 /// Calls: `ieee_f32_mul_bits_int`, `ieee_f32_add_bits_int`, and `butterfly_reduce_32_bits`.
@@ -692,7 +692,7 @@ pub fn cpu_native_bf16_gemv_f32(
 }
 
 /// Execute CPU reference paired-`BF16` general matrix multiplication matching GPU Kernel 10
-/// (`lsi4_native_bf16_gemm_f32`) bit-for-bit (`0` `ldexp_f32`, pure-integer IEEE-754 bit operations).
+/// (`bitlock_native_bf16_gemm_f32`) bit-for-bit (`0` `ldexp_f32`, pure-integer IEEE-754 bit operations).
 ///
 /// Used by: `crate::cli::commands_bench`, `crate::verification::gpu_verify_suite`, and
 /// `engine/tests/exhaustive_parity.rs`.
@@ -744,7 +744,7 @@ pub fn cpu_native_bf16_gemm_f32(
 }
 
 /// Execute CPU reference `ExactFunnel` Plane-A general matrix-vector multiplication matching GPU
-/// Kernel 8 (`lsi4_tcas_funnel_gemv_f32`) bit-for-bit (`0` `ldexp_f32`, pure-integer bit operations).
+/// Kernel 8 (`bitlock_tcas_funnel_gemv_f32`) bit-for-bit (`0` `ldexp_f32`, pure-integer bit operations).
 ///
 /// Used by: `crate::cli::commands_bench`, `crate::verification::gpu_verify_suite`, and
 /// `engine/tests/exhaustive_parity.rs`.
@@ -802,10 +802,10 @@ pub fn cpu_funnel_gemv_f32(mat: &ExactFunnelMatrix, x_f32: &[f32]) -> Vec<f32> {
                         blk_sum_b = ieee_f32_add_bits_int(blk_sum_b, s0123);
                     }
                     let scaled_b = StickyAccI64::from_f32_bits(blk_sum_b)
-                        .apply_post_scale(Lsi4IntPostScale {
+                        .apply_post_scale(BitLockIntPostScale {
                             sig24_u32: 1 << 23,
                             exp2_i16: (emax - 133 + 1) as i16,
-                            flags_u16: LSI4_POST_SCALE_FLAG_POW2,
+                            flags_u16: BITLOCK_POST_SCALE_FLAG_POW2,
                         })
                         .to_f32_bits();
                     // Preserve signed zero if `blk_sum_b` was `-0.0` (`0x8000_0000`).
@@ -826,7 +826,7 @@ pub fn cpu_funnel_gemv_f32(mat: &ExactFunnelMatrix, x_f32: &[f32]) -> Vec<f32> {
 }
 
 /// Execute CPU reference `ExactFunnel` Plane-A general matrix multiplication matching GPU Kernel 6
-/// (`lsi4_swmmac_tcas_plane_a_gemm_f32`) bit-for-bit (`0` `ldexp_f32`, pure-integer dot products).
+/// (`bitlock_swmmac_tcas_plane_a_gemm_f32`) bit-for-bit (`0` `ldexp_f32`, pure-integer dot products).
 ///
 /// Used by: Public CPU reference API (`crate::backends::cpu`).
 /// Calls: `sign_extend_i8_from_u32`, `rne_i64_exp2_to_f32_bits_int`, and `ieee_f32_add_bits_int`.
@@ -1104,9 +1104,9 @@ pub fn exact_funnel_patch_gemm(
 
 #[derive(Clone, Copy)]
 struct DecodedTileRowScales {
-    sc_hi: [Lsi4IntPostScale; 16],
-    sc_lo: [Lsi4IntPostScale; 16],
-    zp_eff: [Lsi4IntPostScale; 16],
+    sc_hi: [BitLockIntPostScale; 16],
+    sc_lo: [BitLockIntPostScale; 16],
+    zp_eff: [BitLockIntPostScale; 16],
     has_zp: bool,
     raw_e_top: [u8; 16],
     raw_sc_bits: [u32; 16],
@@ -1116,17 +1116,17 @@ impl Default for DecodedTileRowScales {
     /// Construct unit `DecodedTileRowScales` (`1.0` high scale, zero low scale and zero-point) for `16` tile rows.
     ///
     /// Used by: `decode_tile_scales_int`.
-    /// Calls: `Lsi4IntPostScale::default`.
+    /// Calls: `BitLockIntPostScale::default`.
     fn default() -> Self {
-        let unit = Lsi4IntPostScale {
+        let unit = BitLockIntPostScale {
             sig24_u32: 1 << 23,
             exp2_i16: 1,
-            flags_u16: LSI4_POST_SCALE_FLAG_POW2,
+            flags_u16: BITLOCK_POST_SCALE_FLAG_POW2,
         };
         Self {
             sc_hi: [unit; 16],
-            sc_lo: [Lsi4IntPostScale::default(); 16],
-            zp_eff: [Lsi4IntPostScale::default(); 16],
+            sc_lo: [BitLockIntPostScale::default(); 16],
+            zp_eff: [BitLockIntPostScale::default(); 16],
             has_zp: false,
             raw_e_top: [0; 16],
             raw_sc_bits: [0x3F80_0000; 16],
@@ -1135,7 +1135,7 @@ impl Default for DecodedTileRowScales {
 }
 
 /// Decode the per-tile `16`-row scale/zero-point header (`TILE_SCALE_*`) into pure-integer
-/// `Lsi4IntPostScale` descriptors (`0` floating-point arithmetic).
+/// `BitLockIntPostScale` descriptors (`0` floating-point arithmetic).
 ///
 /// Used by: `eval_v3_single_chunk_vnni_into_accs`.
 /// Calls: `DecodedTileRowScales::default` and `decompose_f32_to_int_post_scale`.
@@ -1188,7 +1188,7 @@ fn decode_tile_scales_int(
         TILE_SCALE_EXP8_16 => {
             let exp_bias: i32 = match hdr.subfmt {
                 TILE_SUBFMT_DIRECT_8OCT_INT8_INT4_SPARSE4 => {
-                    if native_dtype == LSI4_DTYPE_F16 {
+                    if native_dtype == BITLOCK_DTYPE_F16 {
                         29
                     } else {
                         141
@@ -1205,16 +1205,16 @@ fn decode_tile_scales_int(
                 let e_top = sc_raw[r];
                 out.raw_e_top[r] = e_top;
                 out.sc_hi[r] = if e_top == 0 {
-                    Lsi4IntPostScale {
+                    BitLockIntPostScale {
                         sig24_u32: 0,
                         exp2_i16: 0,
-                        flags_u16: crate::codec::descriptor_types::LSI4_POST_SCALE_FLAG_ZERO,
+                        flags_u16: crate::codec::descriptor_types::BITLOCK_POST_SCALE_FLAG_ZERO,
                     }
                 } else {
-                    Lsi4IntPostScale {
+                    BitLockIntPostScale {
                         sig24_u32: 1 << 23,
                         exp2_i16: ((e_top as i32) - exp_bias + 1) as i16,
-                        flags_u16: LSI4_POST_SCALE_FLAG_POW2,
+                        flags_u16: BITLOCK_POST_SCALE_FLAG_POW2,
                     }
                 };
             }
@@ -1253,7 +1253,7 @@ impl DualStickyAcc {
     /// Calls: `StickyAccI64::from_i64_scaled_post`, `StickyAccI64::merge`,
     /// `StickySuperAccU128::from_i64_scaled_post`, and `StickySuperAccU128::merge`.
     #[inline]
-    fn add_i64_scaled(&mut self, c: i64, exp2: i32, sc: Lsi4IntPostScale) {
+    fn add_i64_scaled(&mut self, c: i64, exp2: i32, sc: BitLockIntPostScale) {
         if c == 0 {
             return;
         }
@@ -1317,7 +1317,7 @@ impl DualStickyAcc {
     #[inline]
     fn apply_post_scale_and_write(
         self,
-        post: Lsi4IntPostScale,
+        post: BitLockIntPostScale,
         bias_elem: Option<UnpackedIntElem>,
         out_dtype: u8,
         out_bytes: &mut [u8],
@@ -1364,7 +1364,7 @@ impl DualStickyAcc {
     /// Calls: `StickyAccI64::apply_post_scale`, `StickyAccI64::to_f32_bits`,
     /// `StickySuperAccU128::apply_post_scale_u128`, and `StickySuperAccU128::to_f32_bits`.
     #[inline]
-    fn to_f32_after_post_scale(self, post: Lsi4IntPostScale) -> f32 {
+    fn to_f32_after_post_scale(self, post: BitLockIntPostScale) -> f32 {
         match self {
             Self::I64(a) => f32::from_bits(a.apply_post_scale(post).to_f32_bits()),
             Self::U128(a) => f32::from_bits(a.apply_post_scale_u128(post).to_f32_bits()),
@@ -1747,27 +1747,27 @@ fn eval_swizzled_subfmt21_row_i64(
     dot
 }
 
-/// Convert an unpacked integer scalar `(-1)^sign * sig * 2^exp2` directly into an `Lsi4IntPostScale`
+/// Convert an unpacked integer scalar `(-1)^sign * sig * 2^exp2` directly into an `BitLockIntPostScale`
 /// (`sig24 * 2^(exp2_i16 - 24)`) using pure `64`-bit integer round-to-nearest-even (`0` float ops).
 ///
 /// Used by: `eval_swizzled_tile_row_all_subfmts` and `CpuV3CompanionSpec::tile_uniform_scale`.
 /// Calls: None (pure `64`-bit integer RNE normalization).
 #[inline]
-fn elem_to_int_post_scale(u: UnpackedIntElem) -> Lsi4IntPostScale {
+fn elem_to_int_post_scale(u: UnpackedIntElem) -> BitLockIntPostScale {
     if u.sig == 0 || u.nonfin != 0 {
-        return Lsi4IntPostScale {
+        return BitLockIntPostScale {
             sig24_u32: 0,
             exp2_i16: 0,
-            flags_u16: LSI4_POST_SCALE_FLAG_ZERO
+            flags_u16: BITLOCK_POST_SCALE_FLAG_ZERO
                 | if u.sign != 0 {
-                    LSI4_POST_SCALE_FLAG_NEGATIVE
+                    BITLOCK_POST_SCALE_FLAG_NEGATIVE
                 } else {
                     0
                 },
         };
     }
     let neg_flag = if u.sign != 0 {
-        LSI4_POST_SCALE_FLAG_NEGATIVE
+        BITLOCK_POST_SCALE_FLAG_NEGATIVE
     } else {
         0
     };
@@ -1788,50 +1788,50 @@ fn elem_to_int_post_scale(u: UnpackedIntElem) -> Lsi4IntPostScale {
         exp2 += 1;
     }
     let pow2_flag = if sig24 == (1u64 << 23) {
-        LSI4_POST_SCALE_FLAG_POW2
+        BITLOCK_POST_SCALE_FLAG_POW2
     } else {
         0
     };
-    Lsi4IntPostScale {
+    BitLockIntPostScale {
         sig24_u32: sig24 as u32,
         exp2_i16: exp2.clamp(i16::MIN as i32, i16::MAX as i32) as i16,
         flags_u16: neg_flag | pow2_flag,
     }
 }
 
-/// Multiply two `Lsi4IntPostScale` descriptors (`24`-bit significand + base-2 exponent) using pure
+/// Multiply two `BitLockIntPostScale` descriptors (`24`-bit significand + base-2 exponent) using pure
 /// `64`-bit integer round-to-nearest-even (`0` floating-point instructions).
 ///
 /// Used by: `eval_swizzled_tile_row_all_subfmts`.
 /// Calls: None (pure `64`-bit integer RNE multiplication).
 #[inline]
-fn mul_int_post_scales(a: Lsi4IntPostScale, b: Lsi4IntPostScale) -> Lsi4IntPostScale {
-    let neg_flag = (a.flags_u16 ^ b.flags_u16) & LSI4_POST_SCALE_FLAG_NEGATIVE;
-    if (a.flags_u16 & LSI4_POST_SCALE_FLAG_ZERO) != 0
-        || (b.flags_u16 & LSI4_POST_SCALE_FLAG_ZERO) != 0
+fn mul_int_post_scales(a: BitLockIntPostScale, b: BitLockIntPostScale) -> BitLockIntPostScale {
+    let neg_flag = (a.flags_u16 ^ b.flags_u16) & BITLOCK_POST_SCALE_FLAG_NEGATIVE;
+    if (a.flags_u16 & BITLOCK_POST_SCALE_FLAG_ZERO) != 0
+        || (b.flags_u16 & BITLOCK_POST_SCALE_FLAG_ZERO) != 0
         || a.sig24_u32 == 0
         || b.sig24_u32 == 0
     {
-        return Lsi4IntPostScale {
+        return BitLockIntPostScale {
             sig24_u32: 0,
             exp2_i16: 0,
-            flags_u16: LSI4_POST_SCALE_FLAG_ZERO | neg_flag,
+            flags_u16: BITLOCK_POST_SCALE_FLAG_ZERO | neg_flag,
         };
     }
-    if (a.flags_u16 & LSI4_POST_SCALE_FLAG_POW2) != 0 {
+    if (a.flags_u16 & BITLOCK_POST_SCALE_FLAG_POW2) != 0 {
         let exp2 = (b.exp2_i16 as i32) + (a.exp2_i16 as i32) - 1;
-        return Lsi4IntPostScale {
+        return BitLockIntPostScale {
             sig24_u32: b.sig24_u32,
             exp2_i16: exp2.clamp(i16::MIN as i32, i16::MAX as i32) as i16,
-            flags_u16: neg_flag | (b.flags_u16 & LSI4_POST_SCALE_FLAG_POW2),
+            flags_u16: neg_flag | (b.flags_u16 & BITLOCK_POST_SCALE_FLAG_POW2),
         };
     }
-    if (b.flags_u16 & LSI4_POST_SCALE_FLAG_POW2) != 0 {
+    if (b.flags_u16 & BITLOCK_POST_SCALE_FLAG_POW2) != 0 {
         let exp2 = (a.exp2_i16 as i32) + (b.exp2_i16 as i32) - 1;
-        return Lsi4IntPostScale {
+        return BitLockIntPostScale {
             sig24_u32: a.sig24_u32,
             exp2_i16: exp2.clamp(i16::MIN as i32, i16::MAX as i32) as i16,
-            flags_u16: neg_flag | (a.flags_u16 & LSI4_POST_SCALE_FLAG_POW2),
+            flags_u16: neg_flag | (a.flags_u16 & BITLOCK_POST_SCALE_FLAG_POW2),
         };
     }
     let prod48 = (a.sig24_u32 as u64) * (b.sig24_u32 as u64);
@@ -1847,11 +1847,11 @@ fn mul_int_post_scales(a: Lsi4IntPostScale, b: Lsi4IntPostScale) -> Lsi4IntPostS
         exp2 += 1;
     }
     let pow2_flag = if sig24 == (1u64 << 23) {
-        LSI4_POST_SCALE_FLAG_POW2
+        BITLOCK_POST_SCALE_FLAG_POW2
     } else {
         0
     };
-    Lsi4IntPostScale {
+    BitLockIntPostScale {
         sig24_u32: sig24 as u32,
         exp2_i16: exp2.clamp(i16::MIN as i32, i16::MAX as i32) as i16,
         flags_u16: neg_flag | pow2_flag,
@@ -1883,7 +1883,7 @@ fn eval_swizzled_tile_row_all_subfmts(
     col_blk: usize,
     k_cols: usize,
     companion_scale: Option<(&[u8], u8, usize)>,
-    uniform_ext_scale: Option<Lsi4IntPostScale>,
+    uniform_ext_scale: Option<BitLockIntPostScale>,
     act_slices: &[CpuSlicedActBlock64],
     use_avx512: bool,
     row_acc: &mut DualStickyAcc,
@@ -1894,7 +1894,7 @@ fn eval_swizzled_tile_row_all_subfmts(
 
     // Companion scale support (`PLANE_TIER_SCALE`, e.g., 16-element `UE4M3` micro-scales on `NVFP4`
     // `subfmt 8` / `subfmt 1`, or per-row `FP32` companion scales on `INT8` `subfmt 7`).
-    let inline_row_sc: Option<Lsi4IntPostScale> =
+    let inline_row_sc: Option<BitLockIntPostScale> =
         if let Some((sbytes, sdtype, group_sz)) = companion_scale {
             if group_sz == 0 {
                 Some(elem_to_int_post_scale(unpack_elem_to_int(
@@ -1907,14 +1907,14 @@ fn eval_swizzled_tile_row_all_subfmts(
             None
         };
 
-    let row_comp_scale: Option<Lsi4IntPostScale> = match (inline_row_sc, uniform_ext_scale) {
+    let row_comp_scale: Option<BitLockIntPostScale> = match (inline_row_sc, uniform_ext_scale) {
         (Some(a), Some(b)) => Some(mul_int_post_scales(a, b)),
         (Some(a), None) => Some(a),
         (None, Some(b)) => Some(b),
         (None, None) => None,
     };
 
-    let fold_row_sc = |sc: Lsi4IntPostScale| -> Lsi4IntPostScale {
+    let fold_row_sc = |sc: BitLockIntPostScale| -> BitLockIntPostScale {
         if let Some(rcs) = row_comp_scale {
             mul_int_post_scales(sc, rcs)
         } else {
@@ -1926,7 +1926,7 @@ fn eval_swizzled_tile_row_all_subfmts(
 
     match rt_subfmt {
         TILE_SUBFMT_SPARSE_INT4_2OF4 => {
-            let is_nvfp4 = elem_dtype == LSI4_DTYPE_NVFP4;
+            let is_nvfp4 = elem_dtype == BITLOCK_DTYPE_NVFP4;
             let kind = if is_nvfp4 { 2 } else { 0 };
             let exp_adj = if is_nvfp4 { -1 } else { 0 };
             let num_g16 = k_cols.div_ceil(16);
@@ -1962,7 +1962,7 @@ fn eval_swizzled_tile_row_all_subfmts(
         }
         TILE_SUBFMT_DENSE_INT4_WMMA | TILE_SUBFMT_ASYM_AFFINE_INT4 => {
             let is_u4_unit =
-                native_dtype == LSI4_DTYPE_U4_PACKED && hdr.scale_fmt == TILE_SCALE_NONE;
+                native_dtype == BITLOCK_DTYPE_U4_PACKED && hdr.scale_fmt == TILE_SCALE_NONE;
             let zp_r = if scales.has_zp {
                 fold_row_sc(scales.zp_eff[row_r])
             } else {
@@ -2036,7 +2036,7 @@ fn eval_swizzled_tile_row_all_subfmts(
                         for g in 0..4 {
                             let b16 = col_blk * 4 + g;
                             if b16 < num_g16 && sub_dots[g] != 0 {
-                                if (sdtype == LSI4_DTYPE_UE4M3 || sdtype == LSI4_DTYPE_F8_E4M3)
+                                if (sdtype == BITLOCK_DTYPE_UE4M3 || sdtype == BITLOCK_DTYPE_F8_E4M3)
                                     && row_comp_scale.is_none()
                                 {
                                     let u = unpack_elem_to_int(
@@ -2546,7 +2546,7 @@ fn eval_swizzled_tile_row_all_subfmts(
 /// specification for pure-integer CPU `V3` linear and `ExactFunnel` execution (`0` float inner loops).
 #[derive(Clone, Copy, Default)]
 pub struct CpuV3CompanionSpec<'a> {
-    /// Optional external scale buffer (`LSI4_DTYPE_*` encoded according to `scale_dtype`).
+    /// Optional external scale buffer (`BITLOCK_DTYPE_*` encoded according to `scale_dtype`).
     pub scale_bytes: Option<&'a [u8]>,
     /// Data-type code of `scale_bytes`.
     pub scale_dtype: u8,
@@ -2571,9 +2571,9 @@ pub struct CpuV3CompanionSpec<'a> {
     pub g_idx: Option<&'a [u32]>,
     /// Optional explicit diagonal sign-flip bitmask overriding `sign_seed_u64`.
     pub sign_mask: Option<&'a [u8]>,
-    /// Optional override for `desc.tensor_scale_secondary` from `Lsi4AuxTensors`.
+    /// Optional override for `desc.tensor_scale_secondary` from `BitLockAuxTensors`.
     pub tensor_scale_secondary_override: Option<f32>,
-    /// Optional override for `desc.post_scale_f32` from `Lsi4AuxTensors`.
+    /// Optional override for `desc.post_scale_f32` from `BitLockAuxTensors`.
     pub post_scale_f32_override: Option<f32>,
     /// Optional logical output data-type override passed to `CpuPolicyAPrecision::select` when writing
     /// intermediate `FP32` accumulation buffers (`tmp_f32`) for a narrower logical activation/output dtype.
@@ -2675,7 +2675,7 @@ impl<'a> CpuV3CompanionSpec<'a> {
         unpack_elem_to_int(sb, s_idx, self.scale_dtype)
     }
 
-    /// Return `Some(Lsi4IntPostScale)` when all columns in `64`-column block `col_blk` of row `rg`
+    /// Return `Some(BitLockIntPostScale)` when all columns in `64`-column block `col_blk` of row `rg`
     /// share a uniform external companion scale so it can be hoisted out of the tile dot product.
     ///
     /// Used by: `eval_v3_single_chunk_vnni_into_accs` and `eval_raw_passthrough_vnni_into_accs`.
@@ -2688,7 +2688,7 @@ impl<'a> CpuV3CompanionSpec<'a> {
         col_blk: usize,
         m_global: usize,
         k_cols: usize,
-    ) -> Option<Lsi4IntPostScale> {
+    ) -> Option<BitLockIntPostScale> {
         if !self.has_external_scale() {
             return None;
         }
@@ -2762,7 +2762,7 @@ impl<'a> CpuV3CompanionSpec<'a> {
                 .saturating_add(g_col)
         };
         let in_bounds = match self.zero_dtype {
-            LSI4_DTYPE_I4_PACKED | LSI4_DTYPE_NVFP4 | LSI4_DTYPE_U4_PACKED | LSI4_DTYPE_NF4 => {
+            BITLOCK_DTYPE_I4_PACKED | BITLOCK_DTYPE_NVFP4 | BITLOCK_DTYPE_U4_PACKED | BITLOCK_DTYPE_NF4 => {
                 (z_idx >> 1) < zb.len()
             }
             _ => {
@@ -3089,7 +3089,7 @@ fn unpack_v3_non_swizzled_block64_int(
         let signed_i8 = has_shift
             || native_dtype == DtypeCode::I8
             || edtype == DtypeCode::I8
-            || (native_dtype as u8) != LSI4_DTYPE_U8;
+            || (native_dtype as u8) != BITLOCK_DTYPE_U8;
         let signed_mode = has_shift || native_dtype == DtypeCode::I8 || edtype == DtypeCode::I8;
         let _ = signed_i8;
         let base_v = if signed_mode {
@@ -3144,7 +3144,7 @@ fn unpack_v3_non_swizzled_block64_int(
             if body.len() != 28 {
                 return Err(format!("invalid T1 block64 length {}", body.len()));
             }
-            let sc_u = unpack_elem_to_int(&body[0..4], 0, LSI4_DTYPE_F32);
+            let sc_u = unpack_elem_to_int(&body[0..4], 0, BITLOCK_DTYPE_F32);
             let sels = &body[4..12];
             let vals = &body[12..28];
             let is_nvfp4 = edtype == DtypeCode::Nvfp4;
@@ -3190,7 +3190,7 @@ fn unpack_v3_non_swizzled_block64_int(
             if body.len() != 36 {
                 return Err(format!("invalid T2 block64 length {}", body.len()));
             }
-            let sc_u = unpack_elem_to_int(&body[0..4], 0, LSI4_DTYPE_F32);
+            let sc_u = unpack_elem_to_int(&body[0..4], 0, BITLOCK_DTYPE_F32);
             let is_nvfp4 = edtype == DtypeCode::Nvfp4;
             for j in 0..64 {
                 let b = body[4 + (j >> 1)];
@@ -3219,8 +3219,8 @@ fn unpack_v3_non_swizzled_block64_int(
             if body.len() != 40 {
                 return Err("invalid T2 AsymAffineInt4 block64 len".to_string());
             }
-            let sc_u = unpack_elem_to_int(&body[0..4], 0, LSI4_DTYPE_F32);
-            let zp_u = unpack_elem_to_int(&body[4..8], 0, LSI4_DTYPE_F32);
+            let sc_u = unpack_elem_to_int(&body[0..4], 0, BITLOCK_DTYPE_F32);
+            let zp_u = unpack_elem_to_int(&body[4..8], 0, BITLOCK_DTYPE_F32);
             for j in 0..64 {
                 let b = body[8 + (j >> 1)];
                 let nib = if (j & 1) == 0 { b & 0xF } else { b >> 4 };
@@ -3237,8 +3237,8 @@ fn unpack_v3_non_swizzled_block64_int(
             if body.len() != 60 {
                 return Err(format!("invalid T3 FineSlice block64 length {}", body.len()));
             }
-            let s_hi = unpack_elem_to_int(&body[0..2], 0, LSI4_DTYPE_BF16);
-            let s_lo = unpack_elem_to_int(&body[2..4], 0, LSI4_DTYPE_BF16);
+            let s_hi = unpack_elem_to_int(&body[0..2], 0, BITLOCK_DTYPE_BF16);
+            let s_lo = unpack_elem_to_int(&body[2..4], 0, BITLOCK_DTYPE_BF16);
             let hi4_bytes = &body[4..36];
             let sels = &body[36..44];
             let lo24_bytes = &body[44..60];
@@ -3290,7 +3290,7 @@ fn unpack_v3_non_swizzled_block64_int(
             if body.len() != 68 {
                 return Err(format!("invalid T4 Dual-INT4 block64 length {}", body.len()));
             }
-            let sc_u = unpack_elem_to_int(&body[0..4], 0, LSI4_DTYPE_F32);
+            let sc_u = unpack_elem_to_int(&body[0..4], 0, BITLOCK_DTYPE_F32);
             let hi_bytes = &body[4..36];
             let lo_bytes = &body[36..68];
             for j in 0..64 {
@@ -3324,7 +3324,7 @@ fn unpack_v3_non_swizzled_block64_int(
             if body.len() != 36 {
                 return Err(format!("invalid T4 NF4 block64 len {}", body.len()));
             }
-            let sc_u = unpack_elem_to_int(&body[0..4], 0, LSI4_DTYPE_F32);
+            let sc_u = unpack_elem_to_int(&body[0..4], 0, BITLOCK_DTYPE_F32);
             for j in 0..64 {
                 let b = body[4 + (j >> 1)];
                 let c = if (j & 1) == 0 { b & 0xF } else { b >> 4 };
@@ -3342,7 +3342,7 @@ fn unpack_v3_non_swizzled_block64_int(
             if body.len() != 68 {
                 return Err(format!("invalid T4 INT8 block64 len {}", body.len()));
             }
-            let sc_u = unpack_elem_to_int(&body[0..4], 0, LSI4_DTYPE_F32);
+            let sc_u = unpack_elem_to_int(&body[0..4], 0, BITLOCK_DTYPE_F32);
             for j in 0..64 {
                 let q = (body[4 + j] as i8) as i32;
                 let qu = UnpackedIntElem {
@@ -3358,11 +3358,11 @@ fn unpack_v3_non_swizzled_block64_int(
             if body.len() != 68 {
                 return Err(format!("invalid T4 FP8 block64 len {}", body.len()));
             }
-            let sc_u = unpack_elem_to_int(&body[0..4], 0, LSI4_DTYPE_F32);
-            let src_dt = if (edtype as u8) == LSI4_DTYPE_F8_E5M2 {
-                LSI4_DTYPE_F8_E5M2
+            let sc_u = unpack_elem_to_int(&body[0..4], 0, BITLOCK_DTYPE_F32);
+            let src_dt = if (edtype as u8) == BITLOCK_DTYPE_F8_E5M2 {
+                BITLOCK_DTYPE_F8_E5M2
             } else {
-                LSI4_DTYPE_F8_E4M3
+                BITLOCK_DTYPE_F8_E4M3
             };
             for j in 0..64 {
                 let u = unpack_elem_to_int(&body[4..68], j, src_dt);
@@ -3374,7 +3374,7 @@ fn unpack_v3_non_swizzled_block64_int(
                 return Err("invalid T5 FP16 block64 len".to_string());
             }
             for j in 0..64 {
-                out[j] = unpack_elem_to_int(body, j, LSI4_DTYPE_F16);
+                out[j] = unpack_elem_to_int(body, j, BITLOCK_DTYPE_F16);
             }
         }
         (5, ENC_BF16_CAST) => {
@@ -3382,7 +3382,7 @@ fn unpack_v3_non_swizzled_block64_int(
                 return Err("invalid T5 BF16 block64 len".to_string());
             }
             for j in 0..64 {
-                out[j] = unpack_elem_to_int(body, j, LSI4_DTYPE_BF16);
+                out[j] = unpack_elem_to_int(body, j, BITLOCK_DTYPE_BF16);
             }
         }
         (6, ENC_F32_CAST) => {
@@ -3390,7 +3390,7 @@ fn unpack_v3_non_swizzled_block64_int(
                 return Err("invalid T6 FP32 block64 len".to_string());
             }
             for j in 0..64 {
-                out[j] = unpack_elem_to_int(body, j, LSI4_DTYPE_F32);
+                out[j] = unpack_elem_to_int(body, j, BITLOCK_DTYPE_F32);
             }
         }
         _ => {
@@ -3404,7 +3404,7 @@ fn unpack_v3_non_swizzled_block64_int(
 }
 
 /// Prepared per-token natural and/or `H_64`-rotated integer activation slices shared across single-tensor
-/// linear, `ExactFunnel`, and grouped `Lsi4MoeExperts` executions (`O(N * K)` once per forward step).
+/// linear, `ExactFunnel`, and grouped `BitLockMoeExperts` executions (`O(N * K)` once per forward step).
 struct PreparedCpuActSlices {
     n_tokens: usize,
     k_cols: usize,
@@ -3698,7 +3698,7 @@ fn eval_v3_single_chunk_vnni_into_accs(
     for e in &entries {
         if e.tier_id == PLANE_TIER_SCALE {
             let sl = v3_plane_slice(chunk_payload, e)?;
-            let gs = if sl.len() == m_chunk * k_cols.div_ceil(16) && e.elem_dtype != LSI4_DTYPE_F32
+            let gs = if sl.len() == m_chunk * k_cols.div_ceil(16) && e.elem_dtype != BITLOCK_DTYPE_F32
             {
                 16usize
             } else if sl.len() == m_chunk * dtype_byte_len(e.elem_dtype, 1) {
@@ -3909,8 +3909,8 @@ fn eval_v3_single_chunk_vnni_into_accs(
         if (e.plane_flags & PLANE_FLAG_CSR_PATCH) != 0 && e.encoding == ENC_BLOCK_CSR_PATCH {
             let has_dyadic_meta = meta_opt.as_ref().is_some_and(|(_, mh, _)| {
                 (mh.meta_flags_u32
-                    & (crate::codec::descriptor_types::LSI4_EXEC_META_FLAG_HAS_DYADIC_STRIPS
-                        | crate::codec::descriptor_types::LSI4_EXEC_META_FLAG_HAS_FLAT_OUTLIERS))
+                    & (crate::codec::descriptor_types::BITLOCK_EXEC_META_FLAG_HAS_DYADIC_STRIPS
+                        | crate::codec::descriptor_types::BITLOCK_EXEC_META_FLAG_HAS_FLAT_OUTLIERS))
                     != 0
                     && (e.plane_flags & PLANE_FLAG_H64) == 0
             });
@@ -3931,7 +3931,7 @@ fn eval_v3_single_chunk_vnni_into_accs(
                     {
                         continue;
                     }
-                    let mut wu = unpack_elem_to_int(&raw_val.to_le_bytes(), 0, LSI4_DTYPE_F64);
+                    let mut wu = unpack_elem_to_int(&raw_val.to_le_bytes(), 0, BITLOCK_DTYPE_F64);
                     if !is_h64_csr && comp.has_external_scale() {
                         wu = mul_unpacked_int(wu, comp.scale_elem_int(gr, kg, m_global, k_cols));
                     }
@@ -4209,7 +4209,7 @@ fn eval_v3_single_chunk_vnni_into_accs(
                 if gr >= m_global || row_filter.map(|f| !f[gr]).unwrap_or(false) {
                     return;
                 }
-                let mut wu = unpack_elem_to_int(&vf.to_le_bytes(), 0, LSI4_DTYPE_F64);
+                let mut wu = unpack_elem_to_int(&vf.to_le_bytes(), 0, BITLOCK_DTYPE_F64);
                 if comp.has_external_scale() {
                     wu = mul_unpacked_int(wu, comp.scale_elem_int(gr, kg, m_global, k_cols));
                 }
@@ -4463,8 +4463,8 @@ fn inspect_payload_requirements(
                 *ss = mh.sign_seed_u64;
             }
             if (mh.meta_flags_u32
-                & (crate::codec::descriptor_types::LSI4_EXEC_META_FLAG_HAS_DYADIC_STRIPS
-                    | crate::codec::descriptor_types::LSI4_EXEC_META_FLAG_HAS_FLAT_OUTLIERS))
+                & (crate::codec::descriptor_types::BITLOCK_EXEC_META_FLAG_HAS_DYADIC_STRIPS
+                    | crate::codec::descriptor_types::BITLOCK_EXEC_META_FLAG_HAS_FLAT_OUTLIERS))
                 != 0
             {
                 *nn = true;
@@ -4632,10 +4632,10 @@ fn write_accs_with_epilogue(
         .is_some_and(|v| v.iter().any(|u| u.nonfin != 0));
 
     if special_scale || bias_has_nonfin {
-        let unit_ps = Lsi4IntPostScale {
+        let unit_ps = BitLockIntPostScale {
             sig24_u32: 1 << 23,
             exp2_i16: 1,
-            flags_u16: LSI4_POST_SCALE_FLAG_POW2,
+            flags_u16: BITLOCK_POST_SCALE_FLAG_POW2,
         };
         let s2_bits = eff_s2.to_bits();
         let mut c_scaled = vec![0.0f32; n_tokens * m];
@@ -4700,7 +4700,7 @@ fn write_accs_with_epilogue(
 }
 
 /// Decide whether CPU Policy (A) input activation slicing must promote to `3`-limb `24`-bit `BFP24`
-/// (`strict_or_xlo`) for `desc`, mirroring `Lsi4Runtime::should_promote_bfp24` on GPU.
+/// (`strict_or_xlo`) for `desc`, mirroring `BitLockRuntime::should_promote_bfp24` on GPU.
 ///
 /// Mathematical exactness:
 /// - `DESC_FLAG_STRICT` or `DESC_FLAG_USE_24BIT_ACT_LOW` always promotes to `BFP24`.
@@ -4708,7 +4708,7 @@ fn write_accs_with_epilogue(
 ///   `DESC_FLAG_STRICT`) keeps `2`-limb `16`-bit `BFP16` screening (even when `Plane-B` carries
 ///   `ENC_SPLIT3_BF16`), while asymmetric `qzeros` is still promoted via `has_asym_zp` in
 ///   `CpuPolicyAPrecision::select`.
-/// - `W8A8` `INT8`/`UINT8` (`LSI4_DTYPE_I8`, `LSI4_DTYPE_U8`) is never auto-promoted unless
+/// - `W8A8` `INT8`/`UINT8` (`BITLOCK_DTYPE_I8`, `BITLOCK_DTYPE_U8`) is never auto-promoted unless
 ///   `DESC_FLAG_STRICT` or `DESC_FLAG_USE_24BIT_ACT_LOW` is set, preserving exact `BFP16` parity.
 /// - All other exact-float planes (`has_exact_float_plane`), compressed `BF16`/`FP16`/`FP32`
 ///   projections (`DESC_FLAG_IS_PASSTHROUGH == 0`), and quantized floating-point / `4`-bit families
@@ -4725,23 +4725,23 @@ fn cpu_should_promote_bfp24(desc: &TensorRuntimeDesc, has_exact_float_plane: boo
     if (desc.flags & DESC_FLAG_HAS_SIMHASH_FUNNEL) != 0 {
         return false;
     }
-    if matches!(desc.native_dtype, LSI4_DTYPE_I8 | LSI4_DTYPE_U8) {
+    if matches!(desc.native_dtype, BITLOCK_DTYPE_I8 | BITLOCK_DTYPE_U8) {
         return false;
     }
     has_exact_float_plane
         || ((desc.flags & DESC_FLAG_IS_PASSTHROUGH) == 0
             && matches!(
                 desc.native_dtype,
-                LSI4_DTYPE_BF16 | LSI4_DTYPE_F16 | LSI4_DTYPE_F32
+                BITLOCK_DTYPE_BF16 | BITLOCK_DTYPE_F16 | BITLOCK_DTYPE_F32
             ))
         || matches!(
             desc.native_dtype,
-            LSI4_DTYPE_F8_E4M3
-                | LSI4_DTYPE_F8_E5M2
-                | LSI4_DTYPE_NVFP4
-                | LSI4_DTYPE_NF4
-                | LSI4_DTYPE_I4_PACKED
-                | LSI4_DTYPE_U4_PACKED
+            BITLOCK_DTYPE_F8_E4M3
+                | BITLOCK_DTYPE_F8_E5M2
+                | BITLOCK_DTYPE_NVFP4
+                | BITLOCK_DTYPE_NF4
+                | BITLOCK_DTYPE_I4_PACKED
+                | BITLOCK_DTYPE_U4_PACKED
         )
 }
 
@@ -4999,7 +4999,7 @@ pub fn cpu_vnni_swizzled_v3_linear_exec(
 }
 
 // ============================================================================
-// Stage 5: Pure-Integer Zen 4 AVX-512 VNNI ExactFunnel & Grouped Lsi4MoeExperts
+// Stage 5: Pure-Integer Zen 4 AVX-512 VNNI ExactFunnel & Grouped BitLockMoeExperts
 // ============================================================================
 
 /// Extract conservative upward-rounded per-row `ExactFunnel` residual `L2` error bounds (`row_err`)
@@ -5019,7 +5019,7 @@ fn extract_v3_funnel_row_err_next_up(
         |chunk: &[u8], crows: usize, out: &mut Vec<f32>| -> Result<bool, String> {
             if let Some((_, mh, mslice)) = parse_gpu_exec_meta_from_payload(chunk)? {
                 if (mh.meta_flags_u32
-                    & crate::codec::descriptor_types::LSI4_EXEC_META_FLAG_HAS_ROW_ERR_NEXTUP)
+                    & crate::codec::descriptor_types::BITLOCK_EXEC_META_FLAG_HAS_ROW_ERR_NEXTUP)
                     != 0
                     && (mh.row_err_count_u32 as usize) >= crows
                 {
@@ -5523,7 +5523,7 @@ pub fn cpu_vnni_exact_funnel_exec(
     )
 }
 
-/// Execute a grouped `Lsi4MoeExperts` routed projection (`Y[tok] = sum_{slot=0..top_k-1} ew[tok, slot] * W_{eid}[X[tok]]`)
+/// Execute a grouped `BitLockMoeExperts` routed projection (`Y[tok] = sum_{slot=0..top_k-1} ew[tok, slot] * W_{eid}[X[tok]]`)
 /// using `1` shared pure-integer Policy (A) activation slice across all routed experts, deterministic
 /// ascending `expert_id` bucketing (`BTreeMap`), register-resident Zen 4 `AVX-512 VNNI`/`VBMI` `subfmt 1..21`
 /// evaluation strictly over active expert slices `[eid * m_rows .. (eid + 1) * m_rows)`, integer `(sig24, exp2)`
@@ -5791,10 +5791,10 @@ pub fn cpu_vnni_moe_grouped_linear_exec_with_isa(
         }
     }
 
-    let unit_ps = Lsi4IntPostScale {
+    let unit_ps = BitLockIntPostScale {
         sig24_u32: 1 << 23,
         exp2_i16: 1,
-        flags_u16: LSI4_POST_SCALE_FLAG_POW2,
+        flags_u16: BITLOCK_POST_SCALE_FLAG_POW2,
     };
     for idx in 0..(n_tokens * m) {
         token_accs[idx].apply_post_scale_and_write(unit_ps, None, out_d, out_bytes, idx);
@@ -5835,7 +5835,7 @@ pub fn cpu_vnni_moe_grouped_linear_exec(
     )
 }
 
-/// Execute a full `Lsi4MoeExperts` routed `SwiGLU` feed-forward block (`gate + up -> silu(gate) * up -> down -> weighted combine`)
+/// Execute a full `BitLockMoeExperts` routed `SwiGLU` feed-forward block (`gate + up -> silu(gate) * up -> down -> weighted combine`)
 /// across `n_tokens` tokens and `top_k` routed experts per token using pure-integer Zen 4 `AVX-512 VNNI`/`VBMI`
 /// swizzled-tile (`subfmt 1..21`) execution, shared integer activation slicing across `gate` and `up`,
 /// deterministic ascending `expert_id` bucketing, and single-step RNE output combine.
@@ -5913,9 +5913,9 @@ pub fn cpu_vnni_moe_experts_swiglu_exec_with_isa(
     let mut single_down_desc = *down_desc;
     single_down_desc.num_experts = 1;
 
-    let use_u128 = out_d == LSI4_DTYPE_F32
-        || act_d == LSI4_DTYPE_F32
-        || down_desc.native_dtype == LSI4_DTYPE_F32;
+    let use_u128 = out_d == BITLOCK_DTYPE_F32
+        || act_d == BITLOCK_DTYPE_F32
+        || down_desc.native_dtype == BITLOCK_DTYPE_F32;
     let mut combine_accs = vec![DualStickyAcc::zero(use_u128); n_tokens * hidden_dim];
 
     // Evaluate each active expert in ascending `expert_id` order (`gate + up` sharing `x_e`, fused `SwiGLU`, `down`):
@@ -5938,7 +5938,7 @@ pub fn cpu_vnni_moe_experts_swiglu_exec_with_isa(
             None,
             &mut gate_inter,
             act_d,
-            LSI4_DTYPE_F32,
+            BITLOCK_DTYPE_F32,
             n_e,
             1,
             force_scalar,
@@ -5951,7 +5951,7 @@ pub fn cpu_vnni_moe_experts_swiglu_exec_with_isa(
             None,
             &mut up_inter,
             act_d,
-            LSI4_DTYPE_F32,
+            BITLOCK_DTYPE_F32,
             n_e,
             1,
             force_scalar,
@@ -5978,7 +5978,7 @@ pub fn cpu_vnni_moe_experts_swiglu_exec_with_isa(
             None,
             &mut down_f32_bytes,
             act_d,
-            LSI4_DTYPE_F32,
+            BITLOCK_DTYPE_F32,
             n_e,
             1,
             force_scalar,
@@ -6005,10 +6005,10 @@ pub fn cpu_vnni_moe_experts_swiglu_exec_with_isa(
         }
     }
 
-    let unit_ps = Lsi4IntPostScale {
+    let unit_ps = BitLockIntPostScale {
         sig24_u32: 1 << 23,
         exp2_i16: 1,
-        flags_u16: LSI4_POST_SCALE_FLAG_POW2,
+        flags_u16: BITLOCK_POST_SCALE_FLAG_POW2,
     };
     for idx in 0..(n_tokens * hidden_dim) {
         combine_accs[idx].apply_post_scale_and_write(unit_ps, None, out_d, out_bytes, idx);

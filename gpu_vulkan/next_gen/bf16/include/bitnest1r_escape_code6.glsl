@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // BitNest-1R `6`-Bit Draft Escape Code Read & Decode (Spec 04 §2.1 Escape Tail, §3 Buffer 1 Decode)
 // Backed by Lean 4 theorem `bitnest_1r_q6_rounded_exact_recovery` and the `esc6` bijection in
-// `proofs/LosslessSparseInt4/NextGenBitNest1RKaratsuba.lean` (Theorem 1):
+// `proofs/BitLock/NextGenBitNest1RKaratsuba.lean` (Theorem 1):
 //   escape_code6 = (sign_bit << 5) | (|draft_q6| - 16),   |draft_q6| in [16, 32]  (q6 = +-32 inline)
 // Single definition shared by every BitNest-1R shader that walks the escape tail
 // (Draft GEMV N = 1 / N = 2, Verify Pass 1, Pass 2 epilogue, ExactFunnel lm_head).

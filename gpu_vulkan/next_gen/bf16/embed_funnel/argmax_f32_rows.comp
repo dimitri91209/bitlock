@@ -22,6 +22,7 @@ NEXTGEN_DECLARE_LOCAL_SIZE_1D();
 const uint ARGMAX_FLAG_ADVANCE_DRAFT_POS = 1u << 0u;
 const uint ARGMAX_FLAG_STAGE1_PARTIAL    = 1u << 1u;
 const uint ARGMAX_FLAG_STAGE2_FINAL      = 1u << 2u;
+const uint ARGMAX_FLAG_BF16_INPUT        = 1u << 3u;
 
 // Offline-calibrated `tau_table[3][12]` (`36 x u16` permille, `2 x u16 / u32`) inside the `256 B`
 // Twin-Tree control block (`SpecControlBuffers::initialize`, words `36..53`).
@@ -131,6 +132,16 @@ void update_top2(
     }
 }
 
+// Load one logit element as IEEE-754 FP32 bits from either FP32 words or packed BF16 pairs.
+uint load_logit_as_fp32_bits(uint row_base, uint vocab_col, bool is_bf16_input) {
+    if (!is_bf16_input) {
+        return logits_buf.data[row_base + vocab_col];
+    }
+    uint packed_pair = logits_buf.data[row_base + (vocab_col >> 1u)];
+    uint bf16_bits = (packed_pair >> ((vocab_col & 1u) << 4u)) & 0xFFFFu;
+    return bf16_bits << 16u;
+}
+
 void main() {
     uint token_idx = gl_WorkGroupID.x;
     if (token_idx >= pc.N) {
@@ -148,6 +159,7 @@ void main() {
 
     bool is_stage1_partial = (pc.flags & ARGMAX_FLAG_STAGE1_PARTIAL) != 0u;
     bool is_stage2_final   = (pc.flags & ARGMAX_FLAG_STAGE2_FINAL) != 0u;
+    bool is_bf16_input     = (pc.flags & ARGMAX_FLAG_BF16_INPUT) != 0u;
     bool has_fiber_perm    = (pc.flags & PC_FLAG_BITNEST_1R) != 0u;
     bool do_matroid_fork   = (pc.flags & PC_FLAG_IS_MODE_A_DRAFT) != 0u && !is_stage1_partial;
 
@@ -169,7 +181,7 @@ void main() {
         uint chunk_start = chunk_idx * chunk_stride;
         uint chunk_end = min(chunk_start + chunk_stride, pc.M);
         [[dont_unroll]] for (uint vocab_col = chunk_start + local_idx; vocab_col < chunk_end; vocab_col += SPEC_LOCAL_SIZE_X) {
-            uint ordered_key = fp32_to_ordered_u32(logits_buf.data[row_base + vocab_col]);
+            uint ordered_key = fp32_to_ordered_u32(load_logit_as_fp32_bits(row_base, vocab_col, is_bf16_input));
             update_top2(best_key, best_idx, second_key, second_idx, ordered_key, vocab_col);
         }
     } else {
@@ -191,12 +203,12 @@ void main() {
         if (use_survivors) {
             [[dont_unroll]] for (uint survivor_idx = local_idx; survivor_idx < survivor_count; survivor_idx += SPEC_LOCAL_SIZE_X) {
                 uint vocab_col = survivor_buf.data[survivor_list_base + survivor_idx];
-                uint ordered_key = fp32_to_ordered_u32(logits_buf.data[row_base + vocab_col]);
+                uint ordered_key = fp32_to_ordered_u32(load_logit_as_fp32_bits(row_base, vocab_col, is_bf16_input));
                 update_top2(best_key, best_idx, second_key, second_idx, ordered_key, vocab_col);
             }
         } else {
             [[dont_unroll]] for (uint vocab_col = local_idx; vocab_col < pc.M; vocab_col += SPEC_LOCAL_SIZE_X) {
-                uint ordered_key = fp32_to_ordered_u32(logits_buf.data[row_base + vocab_col]);
+                uint ordered_key = fp32_to_ordered_u32(load_logit_as_fp32_bits(row_base, vocab_col, is_bf16_input));
                 update_top2(best_key, best_idx, second_key, second_idx, ordered_key, vocab_col);
             }
         }

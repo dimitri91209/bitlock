@@ -29,8 +29,8 @@ use std::cmp::Ordering;
 /// tightening to `2` regressed `Qwen3-8B` `P1` `59/59 -> 43/46` (`-8.32 tok/s`) and grew file size).
 ///
 /// Backed formally by:
-/// - `LosslessSparseInt4.NextGenLosslessOperational.wave111_mode_a_column_shift_gate_and_b0_headroom_exact`
-/// - `LosslessSparseInt4.NextGenLosslessOperational.wave111_mode_a_b1_calibration_headroom_and_posrat_monotonicity_exact`
+/// - `BitLock.NextGenLosslessOperational.wave111_mode_a_column_shift_gate_and_b0_headroom_exact`
+/// - `BitLock.NextGenLosslessOperational.wave111_mode_a_b1_calibration_headroom_and_posrat_monotonicity_exact`
 const MODE_A_MAX_BLK64_SHIFT_SPAN: i32 = 4;
 
 /// Pure-integer calibration activation exponents (`num_samples * k` biased `BF16` exponents:
@@ -85,7 +85,7 @@ pub fn count_b1_firing_blocks(calib: &CalibrationActExponents<'_>, shifts: &[i8]
 /// scales base byte-transfer latency by `(total_blocks + extra_b1_blocks) / total_blocks`
 /// (`0` floats; identical to `bytes_to_latency_10fs` when `extra_b1_blocks == 0`).
 ///
-/// Backed formally by `LosslessSparseInt4.NextGenLosslessOperational.wave111_mode_a_b1_calibration_headroom_and_posrat_monotonicity_exact`.
+/// Backed formally by `BitLock.NextGenLosslessOperational.wave111_mode_a_b1_calibration_headroom_and_posrat_monotonicity_exact`.
 pub fn calib_b1_adjusted_latency_10fs(
     profile: &RooflineProfile,
     bytes: usize,
@@ -138,7 +138,7 @@ pub fn shift_respects_blk64_b0_headroom(shifts: &[i8], max_span: i32) -> bool {
 /// Exact base-4 carry-propagated comparison of `mul_lhs * sum_e(buckets_lhs[e] * 4^e) <=
 /// mul_rhs * sum_e(buckets_rhs[e] * 4^e)` (`0` floats, `0` approximation, `0` overflow).
 ///
-/// Backed formally by `LosslessSparseInt4.NextGenLosslessOperational.wave111_mode_a_column_shift_gate_and_b0_headroom_exact`.
+/// Backed formally by `BitLock.NextGenLosslessOperational.wave111_mode_a_column_shift_gate_and_b0_headroom_exact`.
 pub fn exact_base4_weighted_sum_le(
     mul_lhs: u128,
     buckets_lhs: &[u128; 256],

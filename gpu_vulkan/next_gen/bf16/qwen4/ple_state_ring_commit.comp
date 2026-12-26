@@ -1,0 +1,55 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 BitLock Maintainers & Contributors
+//
+// gpu_vulkan/next_gen/bf16/qwen4/ple_state_ring_commit.comp
+// Pure-integer (0 OpTypeFloat, 0 Int64, SpecId 0..5, SG in {8,16,32,64}) Qwen4-Exp
+// 20-row dilated PLE conv ring-buffer commit (`O(1)` rollback when `n_adv == 0`).
+//
+// Backed by: L3 `Qwen4PleSpec.lean::ple_conv_add_w4_sticky_i64_and_ring_rollback_exact`.
+// Uses `pc.aux_word_offset` = `ring_head`, `pc.N` = `n_adv` (returns immediately if `0`),
+// `pc.K` = row width (`10240` BF16 elems = `5120` u32 pairs), `pc.M` = `ring_rows` (`20`).
+// Calls: `common_abi.glsl` (Layout C: 3 SSBOs, 112 B PC).
+#version 460
+#extension GL_EXT_control_flow_attributes : require
+
+#include "common_abi.glsl"
+
+NEXTGEN_DECLARE_LOCAL_SIZE_1D();
+
+// Layout C (3 SSBOs)
+layout(std430, binding = 0) readonly  buffer GvnNewRowsBuf { uint data[]; } gvn_new;
+layout(std430, binding = 1) buffer RingStateBuf            { uint data[]; } ring_state;
+layout(std430, binding = 2) buffer RingMetaBuf             { uint data[]; } ring_meta; // [0] = current ring head
+
+const uint DEFAULT_RING_ROWS = 20u;
+
+void main() {
+    uint n_adv = pc.N;
+    if (n_adv == 0u) return;
+
+    uint ring_rows = (pc.M != 0u) ? pc.M : DEFAULT_RING_ROWS;
+    uint row_pairs = (pc.K + 1u) >> 1u;
+    uint pair_idx  = gl_GlobalInvocationID.x;
+    uint row_idx   = gl_WorkGroupID.y;
+    if (row_idx >= n_adv || pair_idx >= row_pairs) return;
+
+    uint head = pc.aux_word_offset;
+    uint slot = head + row_idx;
+    [[dont_unroll]]
+    while (slot >= ring_rows) {
+        slot -= ring_rows;
+    }
+
+    uint src_idx = pc.buf1_tiles_data_u32 + row_idx * row_pairs + pair_idx;
+    uint dst_idx = pc.out_row_stride_u32 + slot * row_pairs + pair_idx;
+    ring_state.data[dst_idx] = gvn_new.data[src_idx];
+
+    if (row_idx == 0u && pair_idx == 0u && (pc.flags & 1u) != 0u) {
+        uint next_head = head + n_adv;
+        [[dont_unroll]]
+        while (next_head >= ring_rows) {
+            next_head -= ring_rows;
+        }
+        ring_meta.data[0] = next_head;
+    }
+}

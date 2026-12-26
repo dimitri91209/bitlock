@@ -3,42 +3,16 @@
 //! Canonical disabled output data-type bitmask, CLI/YAML boolean flags, and environment parsers.
 //!
 //! Defines the 9-bit `DisabledDtypesMask` shared bit-for-bit across the Rust quantizer, runtime
-//! execution engine, C application binary interface (`include/lsi4_runtime.h::Lsi4DisabledDtypeBits`),
+//! execution engine, C application binary interface (`include/bitlock_runtime.h::BitLockDisabledDtypeBits`),
 //! YAML configuration files (`bitlock.yaml`), and Python integrations, honoring all 10 CLI `--disable-*`
 //! flags (`--disable-fp4`, `--disable-int4`, `--disable-sparse-int4`, `--disable-dense-int4`,
 //! `--disable-fp8`, `--disable-int8`, `--disable-bf16`, `--disable-fp16`, `--disable-fp32`, `--disable-f64`).
 //!
-//! Used by: `crate::cli::{yaml_config, args}`, `crate::config_yaml`, and integration tests in `engine/tests/`.
-//! Calls: `crate::common::dtypes::DtypeCode`, `crate::common::hardware_specs::arch_has_native_fp4_tensor_cores`,
-//! and standard library string/environment utilities.
+//! Used by: `crate::cli::{yaml_config, args, commands_quantize, commands_serve, commands_bench,
+//! commands_emit_configs}` and `crate::common`.
+//! Calls: `crate::common::hardware_specs::arch_has_native_fp4_tensor_cores` and standard library
+//! string/environment utilities.
 
-use crate::common::dtypes::{
-    DtypeCode, LSI4_DTYPE_BF16, LSI4_DTYPE_F16, LSI4_DTYPE_F32, LSI4_DTYPE_F64,
-    LSI4_DTYPE_F8_E4M3, LSI4_DTYPE_F8_E5M2, LSI4_DTYPE_I4_PACKED, LSI4_DTYPE_I8, LSI4_DTYPE_NF4,
-    LSI4_DTYPE_NVFP4, LSI4_DTYPE_U4_PACKED, LSI4_DTYPE_U8,
-};
-use crate::common::gpu_abi_layout::{
-    parse_swizzled_tile_plane_header, parse_v3_payload_directory_slice, v3_plane_slice,
-    V3PlaneEntry, ENC_BALANCED_DUAL_S4, ENC_BF16_CAST, ENC_BIT_ALIGNED_OCTAVE_2OF4_CLZ,
-    ENC_COMPACT_DELTA_INT8, ENC_DIRECT_NVFP4, ENC_E2M1_PAIR_SPLIT, ENC_F16_CAST, ENC_F32_CAST,
-    ENC_FINE_SLICE_2OF4, ENC_FP8_CAST, ENC_FP8_POS_COMPACT_5B, ENC_FP8_POS_COMPACT_6B,
-    ENC_H64_SLICE1_INT4, ENC_INT8_SCALED, ENC_LEGACY_CASCADE_V2_COMPAT, ENC_MIXED_S4_U4,
-    ENC_MULTI_SLICE_INT4, ENC_NF4_LUT_Q16, ENC_PASSTHROUGH, ENC_SPARSE_2OF4, ENC_SPLIT3_BF16,
-    ENC_SWIZZLED_INT8, ENC_UNSIGNED_MID_RISER, PLANE_FLAG_CSR_PATCH,
-    PLANE_FLAG_NATIVE_REMAINDER, PLANE_FLAG_SIDEBAND, PLANE_FLAG_SWIZZLED_EVEN_ODD,
-    TILE_SUBFMT_ASYM_AFFINE_INT4, TILE_SUBFMT_BF16_8OCT_11BIT,
-    TILE_SUBFMT_BF16_SHIFTED_2BIT_OCTAVE_SPLIT, TILE_SUBFMT_BF16_SIGN_MANT8_SHIFT4,
-    TILE_SUBFMT_BF16_SPLIT15_6P6, TILE_SUBFMT_BF16_SPLIT8_6P5, TILE_SUBFMT_BF16_TAPERED10,
-    TILE_SUBFMT_BF16_TAPERED9, TILE_SUBFMT_BF16_TWO_PLANE_4BIT, TILE_SUBFMT_DENSE_INT4_WMMA,
-    TILE_SUBFMT_DENSE_INT8, TILE_SUBFMT_DIRECT_8OCT_INT8_INT4_SPARSE4, TILE_SUBFMT_DUAL_16B_INT8,
-    TILE_SUBFMT_DUAL_S4U4_INT8, TILE_SUBFMT_DYADIC_EXPDELTA_INT8, TILE_SUBFMT_FP16_8OCT_14BIT,
-    TILE_SUBFMT_FP32_8OCT_27BIT, TILE_SUBFMT_FP8_8OCT_7BIT, TILE_SUBFMT_HYBRID_12B_INT8_DENSE4,
-    TILE_SUBFMT_HYBRID_12B_INT8_SPARSE4, TILE_SUBFMT_HYBRID_16B_INT8_SPARSE8,
-    TILE_SUBFMT_NVFP4_E2M1_INT8, TILE_SUBFMT_SPARSE_FINE_INT4, TILE_SUBFMT_SPARSE_INT4_2OF4,
-    TILE_SUBFMT_SPARSE_INT8_2OF4, TILE_SUBFMT_SPLIT3_24B_INT8,
-    TILE_SUBFMT_SPLIT4_28B_INT8_INT4, TILE_SUBFMT_SPLIT4_32B_INT8,
-    TILE_SUBFMT_SWMMAC_INT4_EVEN_ODD_DENSE,
-};
 use crate::common::hardware_specs::arch_has_native_fp4_tensor_cores;
 use bytemuck::{Pod, Zeroable};
 use serde::{Deserialize, Serialize};
@@ -95,7 +69,7 @@ pub const DISABLE_F64: u32 = 1 << 8;
 
 /// Transparent `u32` bitmask controlling individual disabled output data types.
 ///
-/// Matches `Lsi4DisabledDtypeBits` in `include/lsi4_runtime.h` and `TensorRuntimeDesc.disabled_dtypes_mask`
+/// Matches `BitLockDisabledDtypeBits` in `include/bitlock_runtime.h` and `TensorRuntimeDesc.disabled_dtypes_mask`
 /// at byte offset `+28`. Notice `SPARSE_INT4` (`1 << 1`) and `DENSE_INT4` (`1 << 2`) are independent
 /// bits so users can disable 2-of-4 sparse INT4 while keeping dense INT4 enabled (or vice versa), while
 /// `INT4` sets both bits simultaneously.
@@ -230,249 +204,11 @@ impl DisabledDtypesMask {
     }
 
     /// Return `true` when 64-bit double-precision floating-point (`FP64`) output is allowed.
-    /// Used by: `allows_dtype_code` and `to_disabled_names`.
+    /// Used by: `to_disabled_names`.
     /// Calls: None.
     #[inline]
     pub const fn allows_f64(self) -> bool {
         (self.0 & Self::F64) == 0
-    }
-
-    /// Check whether emitting an encoded plane of element type `code` is permitted by this mask.
-    ///
-    /// Used by: Quantization cascade and runtime fallback plane selectors.
-    /// Calls: `allows_fp4`, `allows_dense_int4`, `allows_fp8`, `allows_int8`, `allows_bf16`, `allows_fp16`, `allows_fp32`, `allows_f64`.
-    #[inline]
-    pub const fn allows_dtype_code(self, code: DtypeCode) -> bool {
-        match code {
-            DtypeCode::Nvfp4 | DtypeCode::Nf4 => self.allows_fp4(),
-            DtypeCode::I4 | DtypeCode::U4 => self.allows_dense_int4(),
-            DtypeCode::F8E4M3 | DtypeCode::F8E5M2 => self.allows_fp8(),
-            DtypeCode::I8 | DtypeCode::U8 => self.allows_int8(),
-            DtypeCode::BF16 => self.allows_bf16(),
-            DtypeCode::F16 => self.allows_fp16(),
-            DtypeCode::F32 => self.allows_fp32(),
-            DtypeCode::F64 => self.allows_f64(),
-            _ => true,
-        }
-    }
-
-    /// Check whether raw C-ABI element dtype code `d` (`1..=20`) is permitted by this mask.
-    #[inline]
-    pub const fn allows_raw_dtype_code(self, d: u8) -> bool {
-        match d {
-            LSI4_DTYPE_NVFP4 | LSI4_DTYPE_NF4 => self.allows_fp4(),
-            LSI4_DTYPE_I4_PACKED | LSI4_DTYPE_U4_PACKED => self.allows_dense_int4(),
-            LSI4_DTYPE_F8_E4M3 | LSI4_DTYPE_F8_E5M2 => self.allows_fp8(),
-            LSI4_DTYPE_I8 | LSI4_DTYPE_U8 => self.allows_int8(),
-            LSI4_DTYPE_BF16 => self.allows_bf16(),
-            LSI4_DTYPE_F16 => self.allows_fp16(),
-            LSI4_DTYPE_F32 => self.allows_fp32(),
-            LSI4_DTYPE_F64 => self.allows_f64(),
-            _ => true,
-        }
-    }
-
-    /// Check whether a pre-swizzled `[16 x 64]` Matrix-Core tile `subfmt` (`1..=25`) is permitted under `self`.
-    #[inline]
-    pub const fn allows_swizzled_subfmt(self, subfmt: u8, elem_dtype: u8) -> bool {
-        match subfmt {
-            TILE_SUBFMT_SPARSE_INT4_2OF4 => {
-                if elem_dtype == LSI4_DTYPE_NVFP4 {
-                    self.allows_fp4() && self.allows_sparse_int4()
-                } else {
-                    self.allows_sparse_int4()
-                }
-            }
-            TILE_SUBFMT_DENSE_INT4_WMMA
-            | TILE_SUBFMT_SWMMAC_INT4_EVEN_ODD_DENSE
-            | TILE_SUBFMT_DUAL_S4U4_INT8
-            | TILE_SUBFMT_ASYM_AFFINE_INT4 => self.allows_dense_int4(),
-            TILE_SUBFMT_SPARSE_FINE_INT4 => self.allows_dense_int4() && self.allows_sparse_int4(),
-            TILE_SUBFMT_SPARSE_INT8_2OF4
-            | TILE_SUBFMT_DENSE_INT8
-            | TILE_SUBFMT_HYBRID_16B_INT8_SPARSE8
-            | TILE_SUBFMT_DUAL_16B_INT8
-            | TILE_SUBFMT_SPLIT3_24B_INT8
-            | TILE_SUBFMT_DYADIC_EXPDELTA_INT8
-            | TILE_SUBFMT_SPLIT4_32B_INT8
-            | TILE_SUBFMT_BF16_SIGN_MANT8_SHIFT4
-            | TILE_SUBFMT_BF16_8OCT_11BIT
-            | TILE_SUBFMT_BF16_SPLIT15_6P6
-            | TILE_SUBFMT_BF16_SPLIT8_6P5
-            | TILE_SUBFMT_BF16_TAPERED10
-            | TILE_SUBFMT_BF16_TAPERED9
-            | TILE_SUBFMT_BF16_SHIFTED_2BIT_OCTAVE_SPLIT
-            | TILE_SUBFMT_BF16_TWO_PLANE_4BIT
-            | TILE_SUBFMT_FP32_8OCT_27BIT => self.allows_int8(),
-            TILE_SUBFMT_NVFP4_E2M1_INT8 => self.allows_fp4(),
-            TILE_SUBFMT_HYBRID_12B_INT8_SPARSE4 => self.allows_int8() && self.allows_sparse_int4(),
-            TILE_SUBFMT_HYBRID_12B_INT8_DENSE4
-            | TILE_SUBFMT_SPLIT4_28B_INT8_INT4
-            | TILE_SUBFMT_FP16_8OCT_14BIT
-            | TILE_SUBFMT_FP8_8OCT_7BIT => self.allows_int8() && self.allows_dense_int4(),
-            TILE_SUBFMT_DIRECT_8OCT_INT8_INT4_SPARSE4 => {
-                self.allows_int8() && self.allows_dense_int4() && self.allows_sparse_int4()
-            }
-            _ => true,
-        }
-    }
-
-    /// Check whether a runtime `V3PlaneEntry` tier encoding is permitted under `self` for `native_dtype`.
-    #[inline]
-    pub const fn allows_v3_plane_entry(self, entry: &V3PlaneEntry, native_dtype: u8) -> bool {
-        if (entry.plane_flags & PLANE_FLAG_SIDEBAND) != 0 {
-            return true;
-        }
-        if entry.tier_id == 0
-            || entry.encoding == ENC_PASSTHROUGH
-            || (entry.plane_flags & PLANE_FLAG_CSR_PATCH) != 0
-        {
-            return true;
-        }
-        if matches!(
-            entry.encoding,
-            ENC_COMPACT_DELTA_INT8 | ENC_INT8_SCALED | ENC_SWIZZLED_INT8
-        ) {
-            return self.allows_int8();
-        }
-        if entry.encoding == ENC_DIRECT_NVFP4 {
-            return self.allows_fp4();
-        }
-        if entry.encoding == ENC_MULTI_SLICE_INT4 {
-            return match entry.tier_id {
-                5 | 6 => self.allows_int8() && (self.allows_dense_int4() || self.allows_sparse_int4()),
-                _ => self.allows_dense_int4(),
-            };
-        }
-        if (entry.plane_flags & PLANE_FLAG_NATIVE_REMAINDER) != 0 {
-            return entry.elem_dtype == native_dtype;
-        }
-        if matches!(entry.encoding, ENC_BIT_ALIGNED_OCTAVE_2OF4_CLZ | ENC_SPLIT3_BF16) {
-            return self.allows_raw_dtype_code(native_dtype);
-        }
-        if (entry.plane_flags & PLANE_FLAG_SWIZZLED_EVEN_ODD) != 0
-            && matches!(entry.elem_dtype, LSI4_DTYPE_I8 | LSI4_DTYPE_U8)
-        {
-            return self.allows_int8();
-        }
-        match (entry.tier_id, entry.encoding) {
-            (1, ENC_SPARSE_2OF4) => {
-                if entry.elem_dtype == LSI4_DTYPE_NVFP4 {
-                    self.allows_fp4()
-                } else {
-                    self.allows_sparse_int4()
-                }
-            }
-            (2, ENC_H64_SLICE1_INT4) | (2, ENC_E2M1_PAIR_SPLIT) | (2, _) => {
-                if entry.elem_dtype == LSI4_DTYPE_NVFP4 {
-                    self.allows_fp4()
-                } else {
-                    self.allows_dense_int4()
-                }
-            }
-            (3, ENC_FINE_SLICE_2OF4) => self.allows_dense_int4() && self.allows_sparse_int4(),
-            (4, ENC_MIXED_S4_U4) | (4, ENC_BALANCED_DUAL_S4) | (4, ENC_UNSIGNED_MID_RISER) => {
-                self.allows_dense_int4()
-            }
-            (4, ENC_NF4_LUT_Q16) => self.allows_fp4(),
-            (_, ENC_FP8_POS_COMPACT_5B | ENC_FP8_POS_COMPACT_6B) => self.allows_fp8(),
-            (4, ENC_FP8_CAST) | (4, _) => self.allows_fp8(),
-            (5, ENC_BF16_CAST) => self.allows_bf16() || native_dtype == LSI4_DTYPE_BF16,
-            (5, ENC_F16_CAST) => self.allows_fp16() || native_dtype == LSI4_DTYPE_F16,
-            (6, ENC_F32_CAST) => self.allows_fp32() || native_dtype == LSI4_DTYPE_F32,
-            _ => true,
-        }
-    }
-
-    /// Validate that every serialized `V3PlaneEntry` inside `payload` honors `self` and matches
-    /// `native_dtype` on `PLANE_FLAG_NATIVE_REMAINDER` planes.
-    pub fn validate_v3_payload(self, payload: &[u8], native_dtype: u8) -> Result<(), String> {
-        let disabled_mask = self.0;
-        let (_hdr, entries) = parse_v3_payload_directory_slice(payload)?;
-        for e in entries.iter() {
-            if e.tier_id >= 0x80 || (e.plane_flags & PLANE_FLAG_SIDEBAND) != 0 {
-                continue;
-            }
-            if (e.plane_flags & PLANE_FLAG_NATIVE_REMAINDER) != 0 {
-                if e.elem_dtype != native_dtype {
-                    return Err(format!(
-                        "native remainder dtype mismatch: plane elem_dtype={} != native_dtype={}",
-                        e.elem_dtype, native_dtype
-                    ));
-                }
-                continue;
-            }
-            if e.encoding == ENC_PASSTHROUGH || disabled_mask == 0 {
-                continue;
-            }
-            if e.encoding == ENC_LEGACY_CASCADE_V2_COMPAT {
-                return Err(format!(
-                    "disabled dtype violation: ENC_LEGACY_CASCADE_V2_COMPAT emitted under mask 0x{:x}",
-                    disabled_mask
-                ));
-            }
-            if (e.plane_flags & PLANE_FLAG_CSR_PATCH) != 0 {
-                if e.elem_dtype == native_dtype {
-                    continue;
-                }
-            } else if (e.plane_flags & PLANE_FLAG_SWIZZLED_EVEN_ODD) != 0 {
-                let plane_slice = v3_plane_slice(payload, e)?;
-                let shdr = parse_swizzled_tile_plane_header(plane_slice)?;
-                if !self.allows_swizzled_subfmt(shdr.subfmt, e.elem_dtype) {
-                    return Err(format!(
-                        "disabled dtype violation: swizzled tile subfmt={} elem_dtype={} emitted under mask 0x{:x}",
-                        shdr.subfmt, e.elem_dtype, disabled_mask
-                    ));
-                }
-                continue;
-            }
-            if (e.tier_id == 1 || e.encoding == ENC_SPARSE_2OF4) && !self.allows_sparse_int4() {
-                return Err(format!(
-                    "disabled dtype violation: SparseInt4 plane (tier={}, enc={}) emitted under mask 0x{:x}",
-                    e.tier_id, e.encoding, disabled_mask
-                ));
-            }
-            if (e.tier_id == 3
-                || matches!(e.encoding, 1 | 2 | 3 | 4 | 20 | 22 | 24 | ENC_MULTI_SLICE_INT4))
-                && !self.allows_dense_int4()
-            {
-                return Err(format!(
-                    "disabled dtype violation: DenseInt4 plane (tier={}, enc={}) emitted under mask 0x{:x}",
-                    e.tier_id, e.encoding, disabled_mask
-                ));
-            }
-            if matches!(e.encoding, 5 | 6 | 21) && !self.allows_fp4() {
-                return Err(format!(
-                    "disabled dtype violation: FP4 plane (tier={}, enc={}) emitted under mask 0x{:x}",
-                    e.tier_id, e.encoding, disabled_mask
-                ));
-            }
-            if matches!(e.encoding, 7 | 8) && !self.allows_fp8() {
-                return Err(format!(
-                    "disabled dtype violation: FP8 plane (tier={}, enc={}) emitted under mask 0x{:x}",
-                    e.tier_id, e.encoding, disabled_mask
-                ));
-            }
-            if matches!(e.encoding, 19 | 25 | ENC_SWIZZLED_INT8) && !self.allows_int8() {
-                return Err(format!(
-                    "disabled dtype violation: INT8 plane (tier={}, enc={}) emitted under mask 0x{:x}",
-                    e.tier_id, e.encoding, disabled_mask
-                ));
-            }
-            if let Some(dt) = DtypeCode::from_u8(e.elem_dtype) {
-                let allowed = match dt {
-                    DtypeCode::I4 | DtypeCode::U4 if e.tier_id == 1 => self.allows_sparse_int4(),
-                    _ => self.allows_dtype_code(dt),
-                };
-                if !allowed {
-                    return Err(format!(
-                        "disabled dtype violation: quantized plane {:?} (tier={}, enc={}) emitted under mask 0x{:x}",
-                        dt, e.tier_id, e.encoding, disabled_mask
-                    ));
-                }
-            }
-        }
-        Ok(())
     }
 
     /// Parse a comma-, semicolon-, or whitespace-delimited list of disabled data-type names into a `DisabledDtypesMask`.
@@ -511,35 +247,27 @@ impl DisabledDtypesMask {
         Ok(mask)
     }
 
-    /// Read and parse `LSI4_DISABLE_DTYPES` (falling back to `BITLOCK_DISABLE_DTYPES` when unset) from the process environment.
+    /// Read and parse `BITLOCK_DISABLE_DTYPES` from the process environment.
     ///
     /// Used by: `parse_disabled_dtypes_flags` and `crate::cli::args::CommonFlags::resolve_disabled_mask`.
     /// Calls: `std::env::var`, `DisabledDtypesMask::from_csv`.
     pub fn from_env() -> Result<Self, String> {
-        match std::env::var("LSI4_DISABLE_DTYPES") {
+        match std::env::var("BITLOCK_DISABLE_DTYPES") {
             Ok(v) if !v.trim().is_empty() => Self::from_csv(&v),
-            Ok(_) | Err(std::env::VarError::NotPresent) => match std::env::var("BITLOCK_DISABLE_DTYPES") {
-                Ok(b) if !b.trim().is_empty() => Self::from_csv(&b),
-                Ok(_) | Err(std::env::VarError::NotPresent) => Ok(Self::NONE),
-                Err(e) => Err(format!("failed reading BITLOCK_DISABLE_DTYPES: {}", e)),
-            },
-            Err(e) => Err(format!("failed reading LSI4_DISABLE_DTYPES: {}", e)),
+            Ok(_) | Err(std::env::VarError::NotPresent) => Ok(Self::NONE),
+            Err(e) => Err(format!("failed reading BITLOCK_DISABLE_DTYPES: {}", e)),
         }
     }
 
-    /// Read and parse `LSI4_ENABLE_DTYPES` (falling back to `BITLOCK_ENABLE_DTYPES` when unset) from the process environment.
+    /// Read and parse `BITLOCK_ENABLE_DTYPES` from the process environment.
     ///
     /// Used by: `crate::cli::args::CommonFlags::resolve_disabled_mask` to clear architecture-default `DISABLE_FP4` bits.
     /// Calls: `std::env::var`, `DisabledDtypesMask::from_csv`.
     pub fn from_enable_env() -> Result<Self, String> {
-        match std::env::var("LSI4_ENABLE_DTYPES") {
+        match std::env::var("BITLOCK_ENABLE_DTYPES") {
             Ok(v) if !v.trim().is_empty() => Self::from_csv(&v),
-            Ok(_) | Err(std::env::VarError::NotPresent) => match std::env::var("BITLOCK_ENABLE_DTYPES") {
-                Ok(b) if !b.trim().is_empty() => Self::from_csv(&b),
-                Ok(_) | Err(std::env::VarError::NotPresent) => Ok(Self::NONE),
-                Err(e) => Err(format!("failed reading BITLOCK_ENABLE_DTYPES: {}", e)),
-            },
-            Err(e) => Err(format!("failed reading LSI4_ENABLE_DTYPES: {}", e)),
+            Ok(_) | Err(std::env::VarError::NotPresent) => Ok(Self::NONE),
+            Err(e) => Err(format!("failed reading BITLOCK_ENABLE_DTYPES: {}", e)),
         }
     }
 
@@ -728,8 +456,8 @@ pub fn default_disabled_mask_for_arch(target_arch: Option<&str>) -> u32 {
     }
 }
 
-/// Resolve the effective disabled-dtype bitmask for `target_arch`, applying environment (`LSI4_ENABLE_DTYPES` /
-/// `LSI4_DISABLE_DTYPES`), YAML (`enable:` / `disable:`), and command-line (`--fp4=true` / `--enable-*` /
+/// Resolve the effective disabled-dtype bitmask for `target_arch`, applying environment (`BITLOCK_ENABLE_DTYPES` /
+/// `BITLOCK_DISABLE_DTYPES`), YAML (`enable:` / `disable:`), and command-line (`--fp4=true` / `--enable-*` /
 /// `--disable-*`) overrides in increasing precedence order.
 ///
 /// Exactness: Starts from `default_disabled_mask_for_arch(target_arch)`, then applies `&= !enable` followed by
@@ -769,14 +497,14 @@ pub fn parse_disabled_dtypes_csv(csv: &str) -> Result<u32, String> {
 
 /// Parse a CSV string of disabled data-type labels into a raw `u32` bitmask, returning `0` on parse error (C-ABI semantics).
 ///
-/// Used by: `effective_disabled_dtypes_mask` and C-ABI `lsi4_parse_disabled_dtypes`.
+/// Used by: `effective_disabled_dtypes_mask` and C-ABI `bitlock_parse_disabled_dtypes`.
 /// Calls: `DisabledDtypesMask::from_csv`.
 #[inline]
 pub fn parse_disabled_dtypes_csv_lossy(csv: &str) -> u32 {
     DisabledDtypesMask::from_csv(csv).map(|m| m.0).unwrap_or(0)
 }
 
-/// Combine process environment variables (`LSI4_DISABLE_DTYPES` / `BITLOCK_DISABLE_DTYPES`), optional
+/// Combine process environment variables (`BITLOCK_DISABLE_DTYPES` / `BITLOCK_DISABLE_DTYPES`), optional
 /// `--disable-dtypes <csv>`, and individual `--disable-*` booleans into a validated `u32` bitmask.
 ///
 /// Used by: `crate::cli::args::CommonFlags::resolve_disabled_mask` and `cli_and_abi_integration.rs`.
@@ -797,14 +525,14 @@ pub fn parse_disabled_dtypes_flags(
     Ok(mask)
 }
 
-/// Compute the effective runtime `u32` disable bitmask by optionally ORing `LSI4_DISABLE_DTYPES` into `explicit_mask`.
+/// Compute the effective runtime `u32` disable bitmask by optionally ORing `BITLOCK_DISABLE_DTYPES` into `explicit_mask`.
 ///
-/// Used by: Runtime context initialization and C-ABI `lsi4_effective_disabled_dtypes`.
+/// Used by: Runtime context initialization and C-ABI `bitlock_effective_disabled_dtypes`.
 /// Calls: `parse_disabled_dtypes_csv_lossy`.
 pub fn effective_disabled_dtypes_mask(explicit_mask: u32, honor_env: bool) -> u32 {
     let mut mask = explicit_mask;
     if honor_env {
-        if let Ok(env_val) = std::env::var("LSI4_DISABLE_DTYPES") {
+        if let Ok(env_val) = std::env::var("BITLOCK_DISABLE_DTYPES") {
             mask |= parse_disabled_dtypes_csv_lossy(&env_val);
         }
     }

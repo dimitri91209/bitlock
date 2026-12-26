@@ -1,0 +1,81 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 BitLock Maintainers & Contributors
+//
+// gpu_vulkan/next_gen/bf16/embed_funnel/embed_hc_gather.comp
+// Pure-integer (0 OpTypeFloat, 0 Int64, SpecId 0..5, SG in {8,16,32,64}) Qwen4-Exp
+// embedding gather with fused multimodal scatter-replace replicated across all 4
+// Hyper-Connection (HC) streams (`[T, 4, D]`, backed by L2 `Qwen4HcSpec.lean`).
+//
+// What this shader computes:
+//   For each token `tok_idx` in `[0, pc.N)` and packed BF16 pair `p` in `[0, D/2)`:
+//     - If `(pc.flags & 1u) != 0u` and `scatter_map[tok_idx] != 0xFFFFFFFFu`:
+//       reads `visual_embeds[scatter_map[tok_idx], p]`
+//     - Else:
+//       reads `embed_tokens[aux_tokens[tok_idx], p]`
+//     - Replicates the exact BF16 pair identically across all `hc_count` streams
+//       (default `4`), using `uvec2` 64-bit destination offsets so `T > 209,715`
+//       never overflows signed `i32`.
+//
+// Used by: Qwen4-Exp prefill & decode frontend (shared with S7 `qwen4_vision.rs`).
+// Calls: `gpu_vulkan/next_gen/bf16/include/common_abi.glsl` (Layout B, 112 B PC).
+#version 460
+
+#include "common_abi.glsl"
+
+NEXTGEN_DECLARE_LOCAL_SIZE_1D();
+
+// Layout B (6 SSBOs)
+layout(std430, binding = 0) readonly  buffer EmbedRawBuf    { uint data[]; } embed_raw;
+layout(std430, binding = 1) readonly  buffer VisualEmbedBuf { uint data[]; } visual_embeds;
+layout(std430, binding = 2) readonly  buffer ScatterMapBuf  { uint data[]; } scatter_map;
+layout(std430, binding = 3) readonly  buffer UnusedBuf3     { uint data[]; } unused_buf3;
+layout(std430, binding = 4) writeonly buffer OutHcBf16Buf   { uint data[]; } out_hc_pairs;
+layout(std430, binding = 5) readonly  buffer AuxTokenBuf    { uint data[]; } aux_tokens;
+
+const uint NO_MM_SCATTER_SENTINEL = 0xFFFFFFFFu;
+const uint DEFAULT_HC_STREAM_COUNT = 4u;
+
+uvec2 u64_mul_u32_hc(uint lhs, uint rhs) {
+    uint lo;
+    uint hi;
+    umulExtended(lhs, rhs, hi, lo);
+    return uvec2(lo, hi);
+}
+
+void main() {
+    uint k_tile  = gl_WorkGroupID.x;
+    uint tok_idx = gl_WorkGroupID.y;
+    if (k_tile >= pc.num_blk64 || tok_idx >= pc.N) return;
+
+    uint max_pairs   = (pc.K + 1u) >> 1u;
+    uint row_stride  = (pc.out_row_stride_u32 != 0u) ? pc.out_row_stride_u32 : max_pairs;
+    uint hc_count    = (pc.num_experts_or_survivors != 0u) ? pc.num_experts_or_survivors : DEFAULT_HC_STREAM_COUNT;
+    bool has_mm      = ((pc.flags & 1u) != 0u);
+    uint scatter_idx = has_mm ? scatter_map.data[pc.buf2_tile_off_u32 + tok_idx] : NO_MM_SCATTER_SENTINEL;
+    bool use_visual  = has_mm && (scatter_idx != NO_MM_SCATTER_SENTINEL);
+
+    uint src_row = use_visual ? scatter_idx : aux_tokens.data[pc.aux_word_offset + tok_idx];
+    if (!use_visual && src_row >= pc.M) return;
+
+    uint src_base = use_visual
+        ? (pc.buf2_tiles_data_u32 + src_row * max_pairs + (k_tile << 5u))
+        : (pc.buf1_tiles_data_u32 + src_row * max_pairs + (k_tile << 5u));
+
+    // Exact 64-bit destination base word = (token_offset + tok_idx) * hc_count * row_stride.
+    // Split as uint pairs; low 32 bits suffices for <= 16 GiB BF16 buffer while checking no wrap.
+    uint tok_abs     = pc.token_offset + tok_idx;
+    uvec2 stream_row = u64_mul_u32_hc(tok_abs, hc_count);
+    uint base_pair   = stream_row.x * row_stride + (k_tile << 5u);
+
+    for (uint pair_lane = gl_LocalInvocationID.x; pair_lane < 32u; pair_lane += SPEC_LOCAL_SIZE_X) {
+        uint pair_col = (k_tile << 5u) + pair_lane;
+        if (pair_col < max_pairs) {
+            uint packed_pair = use_visual
+                ? visual_embeds.data[src_base + pair_lane]
+                : embed_raw.data[src_base + pair_lane];
+            for (uint stream_idx = 0u; stream_idx < hc_count; ++stream_idx) {
+                out_hc_pairs.data[base_pair + stream_idx * row_stride + pair_lane] = packed_pair;
+            }
+        }
+    }
+}

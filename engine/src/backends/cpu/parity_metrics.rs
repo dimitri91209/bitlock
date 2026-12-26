@@ -13,8 +13,8 @@
 //! Calls: `crate::common::dtypes` constants, standard IEEE-754 bit inspections, and `serde`.
 
 use crate::common::dtypes::{
-    LSI4_DTYPE_AUTO, LSI4_DTYPE_BF16, LSI4_DTYPE_F16, LSI4_DTYPE_F32, LSI4_DTYPE_F64,
-    LSI4_DTYPE_F8_E4M3, LSI4_DTYPE_F8_E5M2, LSI4_DTYPE_UE4M3,
+    BITLOCK_DTYPE_AUTO, BITLOCK_DTYPE_BF16, BITLOCK_DTYPE_F16, BITLOCK_DTYPE_F32, BITLOCK_DTYPE_F64,
+    BITLOCK_DTYPE_F8_E4M3, BITLOCK_DTYPE_F8_E5M2, BITLOCK_DTYPE_UE4M3,
 };
 use serde::{Deserialize, Serialize};
 
@@ -143,12 +143,12 @@ pub fn check_bh_new_7(
     let mut max_ratio = 0.0f64;
     let mut violations = 0usize;
     let native_mant_bits: i32 = match native_dtype {
-        LSI4_DTYPE_AUTO | LSI4_DTYPE_F8_E4M3 | LSI4_DTYPE_UE4M3 => 3,
-        LSI4_DTYPE_F8_E5M2 => 2,
-        LSI4_DTYPE_BF16 => 7,
-        LSI4_DTYPE_F16 => 10,
-        LSI4_DTYPE_F32 => 23,
-        LSI4_DTYPE_F64 => 52,
+        BITLOCK_DTYPE_AUTO | BITLOCK_DTYPE_F8_E4M3 | BITLOCK_DTYPE_UE4M3 => 3,
+        BITLOCK_DTYPE_F8_E5M2 => 2,
+        BITLOCK_DTYPE_BF16 => 7,
+        BITLOCK_DTYPE_F16 => 10,
+        BITLOCK_DTYPE_F32 => 23,
+        BITLOCK_DTYPE_F64 => 52,
         _ => 7,
     };
     for i in 0..n {
@@ -166,9 +166,9 @@ pub fn check_bh_new_7(
         }
         let ulp = if r == 0.0 {
             match native_dtype {
-                LSI4_DTYPE_F16 => 2.0f64.powi(-24),
-                LSI4_DTYPE_F32 => f32::MIN_POSITIVE as f64,
-                LSI4_DTYPE_F64 => f64::MIN_POSITIVE,
+                BITLOCK_DTYPE_F16 => 2.0f64.powi(-24),
+                BITLOCK_DTYPE_F32 => f32::MIN_POSITIVE as f64,
+                BITLOCK_DTYPE_F64 => f64::MIN_POSITIVE,
                 _ => 2.0f64.powi(-133),
             }
         } else {
@@ -300,9 +300,9 @@ mod tests {
         assert_eq!(pm.max_ulp, 1);
 
         // At `ref = 1.0` in `BF16` (`7` mantissa bits), `1 ULP = 2^-7 = 0.0078125`, so `0.5 ULP = 0.00390625`.
-        let bh_pass = check_bh_new_7(&[1.0 + 0.00390625], &[1.0], LSI4_DTYPE_BF16, 0.5);
+        let bh_pass = check_bh_new_7(&[1.0 + 0.00390625], &[1.0], BITLOCK_DTYPE_BF16, 0.5);
         assert!(bh_pass.passed);
-        let bh_fail = check_bh_new_7(&[1.0 + 0.004], &[1.0], LSI4_DTYPE_BF16, 0.5);
+        let bh_fail = check_bh_new_7(&[1.0 + 0.004], &[1.0], BITLOCK_DTYPE_BF16, 0.5);
         assert!(!bh_fail.passed);
 
         // Shift invariance of `ClippedLogitGap`: adding a constant `+10.0` to all logits yields `0.0` gap.

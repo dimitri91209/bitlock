@@ -4,8 +4,6 @@
 /gpu_amd/bin/*.o
 !gpu_amd/bin/*.hsaco
 /proofs/.lake/
-/integrations/c_abi_demo/c_abi_demo
-/integrations/c_abi_demo/lsi4_c_abi_demo
 __pycache__/
 *.py[cod]
 *.so
@@ -16,29 +14,5 @@ __pycache__/
 /test_models/
 /runtime_configs/
 *.safetensors
-*.lsi4
+*.bitlock
 bitlock.local.yaml
-
-# Internal research/session scratch files (contain local machine paths)
-/research_staging/
-/subformat-research/
-/swarm_kit/
-/TOPS_TIERED_H64_QUANTIZATION_AND_RUNTIME_PLAN.md
-/TODO.md
-/SPEC.md
-/paper/
-/docs/arxiv_papers/
-/BENCHMARK_AND_PARITY_REPORT.json
-/engine/BENCHMARK_AND_PARITY_REPORT.json
-/engine/gpu_verify_report.json
-/gpu_amd/GFX1201_LIVE_SILICON_REPORT.json
-/gpu_amd/MULTI_ARCH_ISA_AUDIT.json
-
-# Local Antigravity PreToolUse hooks & internal agent config
-/.agents/
-
-# Internal implementation plans, session state logs & model reviews
-*_IMPLEMENTATION_PLAN.md
-*_STATE.md
-*_Adversarial_Review.md
-*_REVIEW.md

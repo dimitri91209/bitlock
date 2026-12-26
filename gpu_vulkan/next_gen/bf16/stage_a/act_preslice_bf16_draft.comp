@@ -1,0 +1,138 @@
+// SPDX-License-Identifier: Apache-2.0
+// Dedicated Single-Purpose BF16 Draft Stage A `act_preslice_bf16_draft.comp`
+//   (Format 10 `Bf16SubtractiveSevenOctave`, Layout A, 112 B PC, SpecId 0..5)
+//   Used by: engine/src/next_gen_runtime/subtractive_seven_octave/draft_dispatch.rs,
+//            engine/src/next_gen_runtime/dispatch_matrix/{linear_single,linear_siblings,stage_a}.rs
+//   Calls:   common_abi.glsl, subtractive_seven_octave_draft_common.glsl
+//   Proofs:  proofs/BitLock/NextGenSubtractiveSevenOctaveSpec.lean
+//   Architecture (Core Rules 1, 2, 4, 14, 16):
+//     - 100% Pure Integer Core Vulkan 1.3 (`0 OpTypeFloat`, `0 OpUDiv`, `0 Int64`, `0` LUTs).
+//     - Subgroup-agnostic across `S in {8, 16, 32, 64}`, `local_x in {64, 128, 256}`:
+//         * Each 32-lane virtual group processes 1 `blk64` (2 BF16 columns/lane).
+//         * `SPEC_SG_SIZE >= 32`: ZERO workgroup barriers and ZERO LDS!
+//         * `SPEC_SG_SIZE < 32` (`S in {8, 16}`): 1 workgroup-uniform `barrier()` via `smem_sg_max[32]`.
+//     - Emits 64B-cache-line-aligned Even/Odd nibble-ordered `B0_HI` (`16 u32` per `(tok, blk64)`)
+//       at word `0` plus packed `block_max_exp` (`1 u32` per `(tok, blk64)`) at `pc.act_b1_or_rem_u32`:
+//         * 6.8x less write traffic than `act_preslice_bf16.comp` (68 B vs 464 B per `blk64`),
+//           100% L0 K-cache line aligned for single `s_buffer_load_b512` in Draft GEMV.
+#version 460
+#extension GL_KHR_shader_subgroup_basic      : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_ballot     : require
+#extension GL_KHR_shader_subgroup_shuffle    : require
+#extension GL_EXT_control_flow_attributes    : require
+
+#include "common_abi.glsl"
+#include "subtractive_seven_octave_draft_common.glsl"
+
+NEXTGEN_DECLARE_LOCAL_SIZE_1D();
+
+// Layout A (ActivationPreSliceLayout, 4 SSBOs)
+layout(std430, binding = 0) readonly  buffer InputActBuf  { uint data[]; } in_act;
+layout(std430, binding = 1) readonly  buffer ColShiftBuf  { uint data[]; } col_shift_buf;
+layout(std430, binding = 2) writeonly buffer SlicedActBuf { uint data[]; } out_sliced;
+layout(std430, binding = 3)           buffer UnusedAuxBuf { uint data[]; } unused_aux;
+
+// Used strictly when `SPEC_SG_SIZE < 32` (dead-code-eliminated by driver on Wave32/Wave64).
+shared int smem_sg_max[32];
+
+// Pack four consecutive lanes' low 8 bits into one u32 word on lanes `(lane32 & 3u) == 0u`.
+// Valid for every Vulkan subgroup size S in {8, 16, 32, 64} because 4 divides S.
+uint draft_pack_four_lanes_u8(uint lane_byte) {
+    uint byte0 = lane_byte;
+    uint byte1 = subgroupShuffleXor(lane_byte, 1u);
+    uint byte2 = subgroupShuffleXor(lane_byte, 2u);
+    uint byte3 = subgroupShuffleXor(lane_byte, 3u);
+    return byte0 | (byte1 << 8u) | (byte2 << 16u) | (byte3 << 24u);
+}
+
+void main() {
+    uint num_vgroups = gl_WorkGroupSize.x >> 5u;
+    uint wg_blk_base = gl_WorkGroupID.x * num_vgroups;
+    uint tok         = gl_WorkGroupID.y;
+    if (wg_blk_base >= pc.num_blk64 || tok >= pc.N) return;
+
+    uint local_tid   = gl_LocalInvocationID.x;
+    uint vgroup_id   = local_tid >> 5u;
+    uint lane32      = local_tid & 31u;
+    uint blk         = wg_blk_base + vgroup_id;
+    bool blk_valid   = (blk < pc.num_blk64);
+
+    bool has_col_shift = (pc.flags & PC_FLAG_HAS_COL_SHIFT) != 0u;
+    uint in_tok_base   = (pc.token_offset + tok) * pc.out_row_stride_u32;
+
+    bool fin0 = false;
+    bool fin1 = false;
+    int  exp0 = SUBTRACTIVE_DRAFT_NEG_INF_EXP;
+    int  exp1 = SUBTRACTIVE_DRAFT_NEG_INF_EXP;
+    uint mant0 = 0u;
+    uint mant1 = 0u;
+    uint sign0 = 0u;
+    uint sign1 = 0u;
+    int  lane_max_e = SUBTRACTIVE_DRAFT_NEG_INF_EXP;
+
+    if (blk_valid) {
+        uint col0 = (blk << 6u) + (lane32 << 1u);
+        if (col0 < pc.K) {
+            uint raw_pair = in_act.data[in_tok_base + (blk << 5u) + lane32];
+            uint raw0     = raw_pair & 0xFFFFu;
+            uint raw1     = ((col0 + 1u) < pc.K) ? (raw_pair >> 16u) : 0u;
+            int  shift_even = 0;
+            int  shift_odd  = 0;
+            if (has_col_shift) {
+                uint shift_word = col_shift_buf.data[(blk << 4u) + (lane32 >> 1u)];
+                unpack_col_shift_pair_for_lane32(shift_word, lane32, shift_even, shift_odd);
+            }
+            int max_e0, max_e1;
+            decode_raw_bf16_for_draft_b0(raw0, shift_even, fin0, exp0, mant0, sign0, max_e0);
+            decode_raw_bf16_for_draft_b0(raw1, shift_odd,  fin1, exp1, mant1, sign1, max_e1);
+            lane_max_e = max(max_e0, max_e1);
+        }
+    }
+
+    int block_max_exp;
+    if (SPEC_SG_SIZE == 32u) {
+        block_max_exp = subgroupMax(lane_max_e);
+    } else if (SPEC_SG_SIZE == 64u && gl_SubgroupSize >= 64u) {
+        int v_max = lane_max_e;
+        v_max = max(v_max, subgroupShuffleXor(v_max, 16u));
+        v_max = max(v_max, subgroupShuffleXor(v_max, 8u));
+        v_max = max(v_max, subgroupShuffleXor(v_max, 4u));
+        v_max = max(v_max, subgroupShuffleXor(v_max, 2u));
+        v_max = max(v_max, subgroupShuffleXor(v_max, 1u));
+        block_max_exp = v_max;
+    } else {
+        int sg_max_e = subgroupMax(lane_max_e);
+        if (subgroupElect() && gl_SubgroupID < 32u) {
+            smem_sg_max[gl_SubgroupID] = sg_max_e;
+        }
+        barrier();
+        uint sg_shift   = uint(findLSB(SPEC_SG_SIZE));
+        uint sgs_per_vg = 32u >> sg_shift;
+        uint sg_base    = vgroup_id * sgs_per_vg;
+        int  vg_max     = SUBTRACTIVE_DRAFT_NEG_INF_EXP;
+        [[dont_unroll]] for (uint sg_iter = 0u; sg_iter < sgs_per_vg; ++sg_iter) {
+            vg_max = max(vg_max, smem_sg_max[sg_base + sg_iter]);
+        }
+        block_max_exp = vg_max;
+    }
+
+    bool has_finite = blk_valid && (block_max_exp != SUBTRACTIVE_DRAFT_NEG_INF_EXP);
+    uint b0_even = has_finite ? quantize_draft_b0_hi_byte(fin0, block_max_exp, exp0, mant0, sign0) : 0u;
+    uint b0_odd  = has_finite ? quantize_draft_b0_hi_byte(fin1, block_max_exp, exp1, mant1, sign1) : 0u;
+
+    uint packed_even_quad = draft_pack_four_lanes_u8(b0_even);
+    uint packed_odd_quad  = draft_pack_four_lanes_u8(b0_odd);
+
+    if (blk_valid) {
+        uint blk_linear = tok * pc.num_blk64 + blk;
+        if (lane32 == 0u) {
+            out_sliced.data[pc.act_b1_or_rem_u32 + blk_linear] = uint(block_max_exp);
+        }
+        if ((lane32 & 3u) == 0u) {
+            uint b0_base = (blk_linear << 4u) + (lane32 >> 1u);
+            out_sliced.data[b0_base + 0u] = packed_even_quad;
+            out_sliced.data[b0_base + 1u] = packed_odd_quad;
+        }
+    }
+}

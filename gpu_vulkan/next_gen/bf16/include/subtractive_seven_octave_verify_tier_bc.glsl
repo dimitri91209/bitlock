@@ -4,9 +4,9 @@
 //   Used by: gpu_vulkan/next_gen/gemm/gemm_subtractive_seven_octave_verify_{sdot,swar}.comp (`IS_MOE_3D == 0`)
 //            gpu_vulkan/next_gen/moe/moe_gemm_3d_subtractive_seven_octave_{sdot,swar}.comp  (`IS_MOE_3D == 1`)
 //   Calls:   subtractive_seven_octave_abi.glsl, sticky_i64_uvec2.glsl, subtractive_radix128_common.glsl
-//   Proofs:  proofs/LosslessSparseInt4/NextGenSubtractiveRadix128.lean,
-//            proofs/LosslessSparseInt4/NextGenSubtractiveSevenOctaveSpec.lean,
-//            proofs/LosslessSparseInt4/VulkanPortableRuntime.lean
+//   Proofs:  proofs/BitLock/NextGenSubtractiveRadix128.lean,
+//            proofs/BitLock/NextGenSubtractiveSevenOctaveSpec.lean,
+//            proofs/BitLock/VulkanPortableRuntime.lean
 //   Architecture (Core Rules 1, 2, 4, 14, 16):
 //     - Single canonical pure-integer body parameterized by `SUBTRACTIVE_DOT4_I8(packed_a, packed_b)`
 //       (`dotPacked4x8EXT` on Tier B, `packed_4x8_signed_dot_alu` on Tier C with 0 `DotProduct` cap)
@@ -54,6 +54,23 @@ shared uint  shared_anchors[16];
 shared uint  shared_deep_cols[130];
 shared int   shared_red[768];
 
+// Pure-integer O(1) 5-step binary-popcount select: returns bit position (0..31) of the
+// `rank`-th set bit (0-indexed) in `word` (`0` loops, `0` LUTs).
+uint tier_bc_nth_set_bit_u32(uint word, uint rank) {
+    uint base = 0u;
+    uint c16 = uint(bitCount(word & 0xFFFFu));
+    if (rank >= c16) { word >>= 16u; rank -= c16; base += 16u; }
+    uint c8 = uint(bitCount(word & 0xFFu));
+    if (rank >= c8) { word >>= 8u; rank -= c8; base += 8u; }
+    uint c4 = uint(bitCount(word & 0xFu));
+    if (rank >= c4) { word >>= 4u; rank -= c4; base += 4u; }
+    uint c2 = uint(bitCount(word & 0x3u));
+    if (rank >= c2) { word >>= 2u; rank -= c2; base += 2u; }
+    uint c1 = word & 1u;
+    if (rank >= c1) { base += 1u; }
+    return base;
+}
+
 // Compute 3-pass Subtractive Karatsuba dot product of the decoded [16 x 64] weight tile in
 // `shared_w_hi`/`shared_w_lo` against all active tokens `[0 .. valid_toks - 1]` and all active
 // activation pairs `pair in 0..=32` at block `blk_cur`, merging exact `StickyAccI64` terms into
@@ -71,8 +88,9 @@ void run_tile_dot_and_merge_tier_bc(
     uint tid,
     uint threads_per_row
 ) {
-    uint row_local  = tid & 15u;
-    uint col_worker = tid >> 4u;
+    uint col_shift  = uint(findLSB(threads_per_row));
+    uint row_local  = tid >> col_shift;
+    uint col_worker = tid & (threads_per_row - 1u);
 
     [[dont_unroll]] for (uint tok_local = 0u; tok_local < valid_toks; ++tok_local) {
         uint act_tok      = (SUBTRACTIVE_TIER_BC_IS_MOE_3D != 0) ? moe_act_tok : (token_base + tok_local);
@@ -87,8 +105,10 @@ void run_tile_dot_and_merge_tier_bc(
         uint cur_pair_idx      = 0u;
         uint pending_pair_mask = deep_pair_mask;
         [[dont_unroll]] while (true) {
+            bool has_a1 = (!is_pair0) || ((act_flags & ACT_FLAG_HAS_A1) != 0u);
             if (is_pair0) {
-                if (tid < 64u) {
+                uint load_words = has_a1 ? 64u : 32u;
+                if (tid < load_words) {
                     shared_act[tid] = activation_buf.data[tok_blk_base + SUBTRACTIVE_ACT_OFF_MOE_A0_HIGH_U32 + tid];
                 }
             } else if (tid < 32u) {
@@ -138,42 +158,41 @@ void run_tile_dot_and_merge_tier_bc(
                     if ((w_hi | w_lo) != 0u) {
                         uint w_diff = swar_sub_sint8x4_carry_free(w_hi, w_lo);
 
-                        uint a0_hi   = shared_act[quad_idx];
-                        uint a0_lo   = shared_act[16u + quad_idx];
-                        uint a0_diff = swar_sub_sint8x4_carry_free(a0_hi, a0_lo);
-                        hh0 += SUBTRACTIVE_DOT4_I8(int(w_hi),   int(a0_hi));
-                        ll0 += SUBTRACTIVE_DOT4_I8(int(w_lo),   int(a0_lo));
-                        dd0 += SUBTRACTIVE_DOT4_I8(int(w_diff), int(a0_diff));
+                        uint a0_hi = shared_act[quad_idx];
+                        uint a0_lo = shared_act[16u + quad_idx];
+                        if ((a0_hi | a0_lo) != 0u) {
+                            uint a0_diff = swar_sub_sint8x4_carry_free(a0_hi, a0_lo);
+                            hh0 += SUBTRACTIVE_DOT4_I8(int(w_hi),   int(a0_hi));
+                            ll0 += SUBTRACTIVE_DOT4_I8(int(w_lo),   int(a0_lo));
+                            dd0 += SUBTRACTIVE_DOT4_I8(int(w_diff), int(a0_diff));
+                        }
 
-                        uint a1_hi   = shared_act[32u + quad_idx];
-                        uint a1_lo   = shared_act[48u + quad_idx];
-                        uint a1_diff = swar_sub_sint8x4_carry_free(a1_hi, a1_lo);
-                        hh1 += SUBTRACTIVE_DOT4_I8(int(w_hi),   int(a1_hi));
-                        ll1 += SUBTRACTIVE_DOT4_I8(int(w_lo),   int(a1_lo));
-                        dd1 += SUBTRACTIVE_DOT4_I8(int(w_diff), int(a1_diff));
+                        if (has_a1) {
+                            uint a1_hi = shared_act[32u + quad_idx];
+                            uint a1_lo = shared_act[48u + quad_idx];
+                            if ((a1_hi | a1_lo) != 0u) {
+                                uint a1_diff = swar_sub_sint8x4_carry_free(a1_hi, a1_lo);
+                                hh1 += SUBTRACTIVE_DOT4_I8(int(w_hi),   int(a1_hi));
+                                ll1 += SUBTRACTIVE_DOT4_I8(int(w_lo),   int(a1_lo));
+                                dd1 += SUBTRACTIVE_DOT4_I8(int(w_diff), int(a1_diff));
+                            }
+                        }
                     }
                 }
             }
 
-            uint red_slot = (row_local << 4u) + col_worker;
-            shared_red[red_slot]        = (hh0 << 7) + hh1;
-            shared_red[256u + red_slot] = (ll0 << 7) + ll1;
-            shared_red[512u + red_slot] = ((hh0 + ll0 - dd0) << 7) + (hh1 + ll1 - dd1);
-            barrier();
+            int sum_hh = (hh0 << 7) + hh1;
+            int sum_ll = (ll0 << 7) + ll1;
+            int sum_hl = ((hh0 + ll0 - dd0) << 7) + (hh1 + ll1 - dd1);
 
-            if (tid < 16u && tid < row_limit) {
-                uint row_anchor_u8 = shared_anchors[tid];
-                if (row_anchor_u8 != 255u) {
-                    int  sum_hh   = 0;
-                    int  sum_ll   = 0;
-                    int  sum_hl   = 0;
-                    uint row_base = tid << 4u;
-                    [[dont_unroll]] for (uint c_idx = 0u; c_idx < threads_per_row; ++c_idx) {
-                        sum_hh += shared_red[row_base + c_idx];
-                        sum_ll += shared_red[256u + row_base + c_idx];
-                        sum_hl += shared_red[512u + row_base + c_idx];
-                    }
-                    if ((sum_hh | sum_ll | sum_hl) != 0) {
+            if (threads_per_row == SPEC_SG_SIZE) {
+                // Exact 1-subgroup-per-row reduction (0 shared_red LDS, 0 reduction barrier, 0 shuffle cap).
+                sum_hh = subgroupAdd(sum_hh);
+                sum_ll = subgroupAdd(sum_ll);
+                sum_hl = subgroupAdd(sum_hl);
+                if (col_worker == 0u && row_local < row_limit) {
+                    uint row_anchor_u8 = shared_anchors[row_local];
+                    if (row_anchor_u8 != 255u && ((sum_hh | sum_ll | sum_hl) != 0)) {
                         uvec2 total_s64 = s64_add(
                             s64_add(s64_shl_small(s64_from_i32(sum_hh), 14u), s64_from_i32(sum_ll)),
                             s64_shl_small(s64_from_i32(sum_hl), 7u)
@@ -182,9 +201,44 @@ void run_tile_dot_and_merge_tier_bc(
                             int term_exp2 = int(row_anchor_u8) + act_block_exp2 + base_exp_shift
                                           - (is_pair0 ? 0 : int(cur_pair_idx * 14u));
                             StickyAccI64 term_acc = sticky_i64_from_s64_lt48(total_s64, term_exp2);
-                            uint acc_slot         = (tok_local << 4u) + tid;
+                            uint acc_slot         = (tok_local << 4u) + row_local;
                             StickyAccI64 prev_acc = sticky_i64_unpack_uvec4(shared_acc[acc_slot]);
                             shared_acc[acc_slot]  = sticky_i64_pack_uvec4(sticky_merge_i64(prev_acc, term_acc));
+                        }
+                    }
+                }
+            } else {
+                uint red_slot = (row_local << 4u) + col_worker;
+                shared_red[red_slot]        = sum_hh;
+                shared_red[256u + red_slot] = sum_ll;
+                shared_red[512u + red_slot] = sum_hl;
+                barrier();
+
+                if (tid < 16u && tid < row_limit) {
+                    uint row_anchor_u8 = shared_anchors[tid];
+                    if (row_anchor_u8 != 255u) {
+                        int  acc_hh_r = 0;
+                        int  acc_ll_r = 0;
+                        int  acc_hl_r = 0;
+                        uint row_base = tid << 4u;
+                        [[dont_unroll]] for (uint c_idx = 0u; c_idx < threads_per_row; ++c_idx) {
+                            acc_hh_r += shared_red[row_base + c_idx];
+                            acc_ll_r += shared_red[256u + row_base + c_idx];
+                            acc_hl_r += shared_red[512u + row_base + c_idx];
+                        }
+                        if ((acc_hh_r | acc_ll_r | acc_hl_r) != 0) {
+                            uvec2 total_s64 = s64_add(
+                                s64_add(s64_shl_small(s64_from_i32(acc_hh_r), 14u), s64_from_i32(acc_ll_r)),
+                                s64_shl_small(s64_from_i32(acc_hl_r), 7u)
+                            );
+                            if ((total_s64.x | total_s64.y) != 0u) {
+                                int term_exp2 = int(row_anchor_u8) + act_block_exp2 + base_exp_shift
+                                              - (is_pair0 ? 0 : int(cur_pair_idx * 14u));
+                                StickyAccI64 term_acc = sticky_i64_from_s64_lt48(total_s64, term_exp2);
+                                uint acc_slot         = (tok_local << 4u) + tid;
+                                StickyAccI64 prev_acc = sticky_i64_unpack_uvec4(shared_acc[acc_slot]);
+                                shared_acc[acc_slot]  = sticky_i64_pack_uvec4(sticky_merge_i64(prev_acc, term_acc));
+                            }
                         }
                     }
                 }
@@ -303,30 +357,52 @@ void main() {
 
                 uint band_sel_base  = pc.buf1_tiles_data_u32 + buf1_tile_off + header_words;
                 uint buf1_body      = band_sel_base + band_sel_words;
-                uint sign_base      = buf1_body + quotient_words;
-                uint esc_base       = sign_base + sign_words;
-
                 uint buf2_base      = pc.buf2_tiles_data_u32 + secondary_weight_buf.data[pc.buf2_tile_off_u32 + tile_idx];
-                uint micro_hdr      = secondary_weight_buf.data[buf2_base];
-                uint bit4_base      = buf2_base + 1u + quotient_words;
-                uint bit3_base      = bit4_base + (micro_hdr & 0xFFu);
-                uint bit2_base      = bit3_base + ((micro_hdr >> 8u) & 0xFFu);
-                uint low_pair_base  = bit2_base + ((micro_hdr >> 16u) & 0xFFu);
 
                 uint col_limit_0    = min(32u, eff_cols);
                 uint col_limit_1    = (eff_cols > 32u) ? (eff_cols - 32u) : 0u;
 
-                // Phase A: 32 threads count sparse stream bits per half-row in monotonic elem_idx order.
+                // Phase A: 32 threads load aligned words ONCE into registers (17x fewer VMEM reads) & count sparse stream bits.
+                uvec4 b1_w = uvec4(0u);
+                uvec4 b2_w = uvec4(0u);
+                uint count_esc      = 0u;
+                uint count_bit4     = 0u;
+                uint count_bit3     = 0u;
+                uint count_bit2     = 0u;
+                uint count_low_pair = 0u;
                 if (tid < 32u) {
-                    uint k_half          = tid >> 4u;
-                    uint row_iter        = tid & 15u;
-                    uint col_limit_half  = (k_half == 0u) ? col_limit_0 : col_limit_1;
-                    uint count_esc       = 0u;
-                    uint count_bit4      = 0u;
-                    uint count_bit3      = 0u;
-                    uint count_bit2      = 0u;
-                    uint count_low_pair  = 0u;
-                    if (row_iter < eff_rows && col_limit_half > 0u) {
+                    uint k_half         = tid >> 4u;
+                    uint row_iter       = tid & 15u;
+                    uint col_limit_half = (k_half == 0u) ? col_limit_0 : col_limit_1;
+                    if (!is_ragged_tile) {
+                        uint w_base = tid << 2u;
+                        b1_w  = uvec4(
+                            primary_weight_buf.data[buf1_body + w_base + 0u],
+                            primary_weight_buf.data[buf1_body + w_base + 1u],
+                            primary_weight_buf.data[buf1_body + w_base + 2u],
+                            primary_weight_buf.data[buf1_body + w_base + 3u]
+                        );
+                        b2_w  = uvec4(
+                            secondary_weight_buf.data[buf2_base + 1u + w_base + 0u],
+                            secondary_weight_buf.data[buf2_base + 1u + w_base + 1u],
+                            secondary_weight_buf.data[buf2_base + 1u + w_base + 2u],
+                            secondary_weight_buf.data[buf2_base + 1u + w_base + 3u]
+                        );
+                        [[dont_unroll]] for (uint wi = 0u; wi < 4u; ++wi) {
+                            uint q_w = (wi == 0u) ? b1_w.x : ((wi == 1u) ? b1_w.y : ((wi == 2u) ? b1_w.z : b1_w.w));
+                            uint r_w = (wi == 0u) ? b2_w.x : ((wi == 1u) ? b2_w.y : ((wi == 2u) ? b2_w.z : b2_w.w));
+                            [[unroll]] for (uint ni = 0u; ni < 8u; ++ni) {
+                                uint rounded_q  = (q_w >> (ni << 2u)) & 0xFu;
+                                uint res_nib    = (r_w >> (ni << 2u)) & 0xFu;
+                                uint eff_q      = (rounded_q << 1u) - (res_nib >> 3u);
+                                count_esc      += (rounded_q == 15u) ? 5u : 0u;
+                                count_bit4     += uint(eff_q < 16u);
+                                count_bit3     += uint(eff_q < 8u);
+                                count_bit2     += uint(eff_q < 4u);
+                                count_low_pair += (eff_q < 2u) ? 2u : 0u;
+                            }
+                        }
+                    } else if (row_iter < eff_rows && col_limit_half > 0u) {
                         uint elem_base = ((k_half == 0u) ? 0u : (eff_rows * col_limit_0)) + row_iter * col_limit_half;
                         [[dont_unroll]] for (uint col_in_half = 0u; col_in_half < col_limit_half; ++col_in_half) {
                             uint elem_idx   = elem_base + col_in_half;
@@ -341,38 +417,63 @@ void main() {
                             count_low_pair += (eff_q < 2u) ? 2u : 0u;
                         }
                     }
-                    shared_red[0u   + tid] = int(count_esc);
-                    shared_red[32u  + tid] = int(count_bit4);
-                    shared_red[64u  + tid] = int(count_bit3);
-                    shared_red[96u  + tid] = int(count_bit2);
-                    shared_red[128u + tid] = int(count_low_pair);
                 }
-                barrier();
 
-                // Phase B: 5 parallel threads compute exact 32-entry exclusive prefix sums in LDS.
-                if (tid < 5u) {
-                    uint stream_base = tid << 5u;
-                    uint running     = 0u;
-                    [[dont_unroll]] for (uint half_idx = 0u; half_idx < 32u; ++half_idx) {
-                        uint lane_count                  = uint(shared_red[stream_base + half_idx]);
-                        shared_red[stream_base + half_idx] = int(running);
-                        running                         += lane_count;
+                // Phase B: 32-entry exclusive prefix sums (0 barriers via subgroupExclusiveAdd at SG >= 32; 0 SGPR spills at SG < 32).
+                uint esc_cursor      = 0u;
+                uint bit4_cursor     = 0u;
+                uint bit3_cursor     = 0u;
+                uint bit2_cursor     = 0u;
+                uint low_pair_cursor = 0u;
+                if (SPEC_SG_SIZE >= 32u) {
+                    esc_cursor      = subgroupExclusiveAdd(count_esc);
+                    bit4_cursor     = subgroupExclusiveAdd(count_bit4);
+                    bit3_cursor     = subgroupExclusiveAdd(count_bit3);
+                    bit2_cursor     = subgroupExclusiveAdd(count_bit2);
+                    low_pair_cursor = subgroupExclusiveAdd(count_low_pair);
+                } else {
+                    if (tid < 32u) {
+                        shared_red[0u   + tid] = int(count_esc);
+                        shared_red[32u  + tid] = int(count_bit4);
+                        shared_red[64u  + tid] = int(count_bit3);
+                        shared_red[96u  + tid] = int(count_bit2);
+                        shared_red[128u + tid] = int(count_low_pair);
+                    }
+                    barrier();
+                    if (tid < 5u) {
+                        uint stream_base = tid << 5u;
+                        uint running     = 0u;
+                        [[dont_unroll]] for (uint half_idx = 0u; half_idx < 32u; ++half_idx) {
+                            uint lane_count                    = uint(shared_red[stream_base + half_idx]);
+                            shared_red[stream_base + half_idx] = int(running);
+                            running                           += lane_count;
+                        }
+                    }
+                    barrier();
+                    if (tid < 32u) {
+                        esc_cursor      = uint(shared_red[0u   + tid]);
+                        bit4_cursor     = uint(shared_red[32u  + tid]);
+                        bit3_cursor     = uint(shared_red[64u  + tid]);
+                        bit2_cursor     = uint(shared_red[96u  + tid]);
+                        low_pair_cursor = uint(shared_red[128u + tid]);
                     }
                 }
-                barrier();
 
-                // Phase C: 32 threads decode all [16 x 64] weight limbs + optional band selectors to LDS ONCE.
+                // Phase C: 32 threads decode all [16 x 64] weight limbs + optional band selectors to LDS ONCE (0 redundant VMEM reads).
                 if (tid < 32u) {
+                    uint sign_base      = buf1_body + quotient_words;
+                    uint esc_base       = sign_base + sign_words;
+                    uint micro_hdr      = secondary_weight_buf.data[buf2_base];
+                    uint bit4_base      = buf2_base + 1u + quotient_words;
+                    uint bit3_base      = bit4_base + (micro_hdr & 0xFFu);
+                    uint bit2_base      = bit3_base + ((micro_hdr >> 8u) & 0xFFu);
+                    uint low_pair_base  = bit2_base + ((micro_hdr >> 16u) & 0xFFu);
                     uint k_half          = tid >> 4u;
                     uint row_iter        = tid & 15u;
                     uint col_limit_half  = (k_half == 0u) ? col_limit_0 : col_limit_1;
-                    uint esc_cursor      = uint(shared_red[0u   + tid]);
-                    uint bit4_cursor     = uint(shared_red[32u  + tid]);
-                    uint bit3_cursor     = uint(shared_red[64u  + tid]);
-                    uint bit2_cursor     = uint(shared_red[96u  + tid]);
-                    uint low_pair_cursor = uint(shared_red[128u + tid]);
                     uint elem_base       = ((k_half == 0u) ? 0u : (eff_rows * col_limit_0)) + row_iter * col_limit_half;
                     uint w_half_base     = (row_iter << 4u) + (k_half << 3u);
+                    uint sgn_w           = !is_ragged_tile ? primary_weight_buf.data[sign_base + tid] : 0u;
                     uint band_sel_word0  = 0u;
                     uint band_sel_word1  = 0u;
 
@@ -380,15 +481,23 @@ void main() {
                         uint packed_hi        = 0u;
                         uint packed_lo        = 0u;
                         uint quad_band_sel_u8 = 0u;
+                        uint wi_cur = quad_in_half >> 1u;
+                        uint q_word_cur = (wi_cur == 0u) ? b1_w.x : ((wi_cur == 1u) ? b1_w.y : ((wi_cur == 2u) ? b1_w.z : b1_w.w));
+                        uint r_word_cur = (wi_cur == 0u) ? b2_w.x : ((wi_cur == 1u) ? b2_w.y : ((wi_cur == 2u) ? b2_w.z : b2_w.w));
+                        uint q_shift_base = (quad_in_half & 1u) << 4u;
                         if (row_iter < eff_rows) {
                             [[dont_unroll]] for (uint lane4 = 0u; lane4 < 4u; ++lane4) {
                                 uint col_in_half = (quad_in_half << 2u) | lane4;
                                 if (col_in_half < col_limit_half) {
-                                    uint elem_idx   = elem_base + col_in_half;
-                                    uint nib_shift  = (elem_idx & 7u) << 2u;
-                                    uint rounded_q  = (primary_weight_buf.data[buf1_body + (elem_idx >> 3u)] >> nib_shift) & 0xFu;
-                                    uint res_nib    = (secondary_weight_buf.data[buf2_base + 1u + (elem_idx >> 3u)] >> nib_shift) & 0xFu;
-                                    uint sign_bit   = (primary_weight_buf.data[sign_base + (elem_idx >> 5u)] >> (elem_idx & 31u)) & 1u;
+                                    uint elem_idx  = elem_base + col_in_half;
+                                    uint sh4       = !is_ragged_tile ? (q_shift_base + (lane4 << 2u)) : ((elem_idx & 7u) << 2u);
+                                    uint q_src     = !is_ragged_tile ? q_word_cur : primary_weight_buf.data[buf1_body + (elem_idx >> 3u)];
+                                    uint r_src     = !is_ragged_tile ? r_word_cur : secondary_weight_buf.data[buf2_base + 1u + (elem_idx >> 3u)];
+                                    uint rounded_q = (q_src >> sh4) & 0xFu;
+                                    uint res_nib   = (r_src >> sh4) & 0xFu;
+                                    uint sign_bit  = !is_ragged_tile
+                                        ? ((sgn_w >> col_in_half) & 1u)
+                                        : ((primary_weight_buf.data[sign_base + (elem_idx >> 5u)] >> (elem_idx & 31u)) & 1u);
 
                                     if (rounded_q == 15u) {
                                         uint esc_word = esc_cursor >> 5u;
@@ -432,12 +541,9 @@ void main() {
                                     packed_lo      |= (uint(weight_lo) & 0xFFu) << byte_shift;
 
                                     if (superblock_mode != SUPERBLOCK_MODE_PRIMARY_DENSE) {
-                                        uint lane_band_id = 0u;
-                                        if (superblock_mode == SUPERBLOCK_MODE_DUAL_DENSE) {
-                                            lane_band_id = (primary_weight_buf.data[band_sel_base + (elem_idx >> 5u)] >> (elem_idx & 31u)) & 1u;
-                                        } else {
-                                            lane_band_id = (primary_weight_buf.data[band_sel_base + (elem_idx >> 4u)] >> ((elem_idx & 15u) << 1u)) & 3u;
-                                        }
+                                        uint lane_band_id = (superblock_mode == SUPERBLOCK_MODE_DUAL_DENSE)
+                                            ? ((primary_weight_buf.data[band_sel_base + (elem_idx >> 5u)] >> (elem_idx & 31u)) & 1u)
+                                            : ((primary_weight_buf.data[band_sel_base + (elem_idx >> 4u)] >> ((elem_idx & 15u) << 1u)) & 3u);
                                         quad_band_sel_u8 |= (lane_band_id << (lane4 << 1u));
                                     }
                                 }
@@ -510,33 +616,57 @@ void main() {
             uint group_hdr_blk = group_idx << group_shift;
             if (entry_count == 0u || group_hdr_blk < blk_start || group_hdr_blk >= blk_end) continue;
 
-            // Unpack active_col_count <= 128 column indices into shared_deep_cols[0..127] + blk0/blk1 flags in [128..129].
+            // Parallel workgroup column unpack into shared_deep_cols[0..127] + blk0/blk1 flags in [128..129]
+            // (eliminates serial tid == 0u 128-iteration loop across all SG in {8, 16, 32, 64}).
+            uint dir_word0 = secondary_weight_buf.data[col_dir_ptr + 0u];
+            uint dir_word1 = (use_bitmap || col_u32_count > 1u) ? secondary_weight_buf.data[col_dir_ptr + 1u] : 0u;
+            uint dir_word2 = (use_bitmap || col_u32_count > 2u) ? secondary_weight_buf.data[col_dir_ptr + 2u] : 0u;
+            uint dir_word3 = (use_bitmap || col_u32_count > 3u) ? secondary_weight_buf.data[col_dir_ptr + 3u] : 0u;
             if (tid == 0u) {
-                uint has_blk0 = 0u;
-                uint has_blk1 = 0u;
-                if (use_bitmap) {
-                    uint out_count = 0u;
-                    [[dont_unroll]] for (uint bitmap_word_idx = 0u; bitmap_word_idx < 4u; ++bitmap_word_idx) {
-                        uint bits = secondary_weight_buf.data[col_dir_ptr + bitmap_word_idx];
-                        [[dont_unroll]] while (bits != 0u) {
-                            uint bit_pos      = uint(findLSB(bits));
-                            bits             &= (bits - 1u);
-                            uint col_in_group = (bitmap_word_idx << 5u) | bit_pos;
-                            shared_deep_cols[out_count] = col_in_group;
-                            out_count        += 1u;
-                            if (col_in_group < 64u) has_blk0 = 1u; else has_blk1 = 1u;
-                        }
-                    }
-                } else {
-                    [[dont_unroll]] for (uint col_idx = 0u; col_idx < active_col_count; ++col_idx) {
-                        uint col_word     = secondary_weight_buf.data[col_dir_ptr + (col_idx >> 2u)];
-                        uint col_in_group = (col_word >> ((col_idx & 3u) << 3u)) & 0x7Fu;
-                        shared_deep_cols[col_idx] = col_in_group;
-                        if (col_in_group < 64u) has_blk0 = 1u; else has_blk1 = 1u;
-                    }
-                }
+                uint has_blk0 = use_bitmap
+                    ? uint((dir_word0 | dir_word1) != 0u)
+                    : uint((dir_word0 & 0x7Fu) < 64u);
+                uint has_blk1 = use_bitmap
+                    ? uint((dir_word2 | dir_word3) != 0u)
+                    : uint(((dir_word0 | dir_word1 | dir_word2 | dir_word3) & 0x40404040u) != 0u);
                 shared_deep_cols[128] = has_blk0;
                 shared_deep_cols[129] = has_blk1;
+            }
+            if (use_bitmap) {
+                uint cnt0  = uint(bitCount(dir_word0));
+                uint cnt01 = cnt0  + uint(bitCount(dir_word1));
+                uint cnt02 = cnt01 + uint(bitCount(dir_word2));
+                [[dont_unroll]] for (uint col_rank = tid; col_rank < active_col_count; col_rank += wg_size) {
+                    uint word_idx;
+                    uint sel_word;
+                    uint local_rank;
+                    if (col_rank < cnt0) {
+                        word_idx   = 0u;
+                        sel_word   = dir_word0;
+                        local_rank = col_rank;
+                    } else if (col_rank < cnt01) {
+                        word_idx   = 1u;
+                        sel_word   = dir_word1;
+                        local_rank = col_rank - cnt0;
+                    } else if (col_rank < cnt02) {
+                        word_idx   = 2u;
+                        sel_word   = dir_word2;
+                        local_rank = col_rank - cnt01;
+                    } else {
+                        word_idx   = 3u;
+                        sel_word   = dir_word3;
+                        local_rank = col_rank - cnt02;
+                    }
+                    shared_deep_cols[col_rank] = (word_idx << 5u) | tier_bc_nth_set_bit_u32(sel_word, local_rank);
+                }
+            } else {
+                [[dont_unroll]] for (uint col_idx = tid; col_idx < active_col_count; col_idx += wg_size) {
+                    uint quad_idx = col_idx >> 2u;
+                    uint col_word = (quad_idx == 0u) ? dir_word0
+                                  : ((quad_idx == 1u) ? dir_word1
+                                  : ((quad_idx == 2u) ? dir_word2 : dir_word3));
+                    shared_deep_cols[col_idx] = (col_word >> ((col_idx & 3u) << 3u)) & 0x7Fu;
+                }
             }
             if (tid < 16u) {
                 uint anchor_word_idx = tid >> 2u;
@@ -568,33 +698,43 @@ void main() {
                 }
                 barrier();
 
-                if (tid == 0u) {
-                    uint cur_active_col = 0u;
-                    [[dont_unroll]] for (uint entry_iter = 0u; entry_iter < entry_count; ++entry_iter) {
-                        uint packed_pair = secondary_weight_buf.data[entries_base + (entry_iter >> 1u)];
-                        uint entry_u16   = (packed_pair >> ((entry_iter & 1u) << 4u)) & 0xFFFFu;
-                        uint col_in_grp  = shared_deep_cols[cur_active_col];
-                        if ((col_in_grp >> 6u) == blk_sub) {
-                            uint row_local = (entry_u16 >> 11u) & 0xFu;
-                            if (row_local < row_limit) {
-                                uint col64        = col_in_grp & 63u;
-                                uint sign_bit     = (entry_u16 >> 10u) & 1u;
-                                uint sub_delta    = (entry_u16 >> 7u) & 7u;
-                                uint mantissa_7   = entry_u16 & 0x7Fu;
-                                uint shift_amount = (6u - sub_delta) & 7u;
-                                // Note: sub_delta == 7 && mantissa_7 == 0 (-0.0 sentinel) gives magnitude == 0 -> (0, 0).
-                                uint magnitude    = (sub_delta == 7u) ? mantissa_7 : ((128u + mantissa_7) << shift_amount);
-                                int weight_hi;
-                                int weight_lo;
-                                reconstruct_subtractive_radix128_from_mag_sign(magnitude, sign_bit, weight_hi, weight_lo);
-                                uint weight_lds_off = (row_local << 4u) + (col64 >> 2u);
-                                uint byte_shift     = (col64 & 3u) << 3u;
-                                shared_w_hi[weight_lds_off] |= (uint(weight_hi) & 0xFFu) << byte_shift;
-                                shared_w_lo[weight_lds_off] |= (uint(weight_lo) & 0xFFu) << byte_shift;
-                            }
+                // Subgroup-parallel Pass 1B deep_bands scatter (8x-64x faster than tid==0 across SG in {8,16,32,64})
+                if (gl_SubgroupID == 0u) {
+                    uint sg_lane      = gl_SubgroupInvocationID;
+                    uint cur_col_base = 0u;
+                    [[dont_unroll]] for (uint chunk_base = 0u; chunk_base < entry_count; chunk_base += SPEC_SG_SIZE) {
+                        uint entry_iter = chunk_base + sg_lane;
+                        bool valid_ent  = (entry_iter < entry_count);
+                        uint entry_u16  = 0u;
+                        uint is_last    = 0u;
+                        if (valid_ent) {
+                            uint packed_pair = secondary_weight_buf.data[entries_base + (entry_iter >> 1u)];
+                            entry_u16        = (packed_pair >> ((entry_iter & 1u) << 4u)) & 0xFFFFu;
+                            is_last          = entry_u16 >> 15u;
                         }
-                        if ((entry_u16 >> 15u) != 0u) {
-                            cur_active_col += 1u;
+                        uint cur_active_col = cur_col_base + subgroupExclusiveAdd(is_last);
+                        cur_col_base       += subgroupAdd(is_last);
+                        if (valid_ent) {
+                            uint col_in_grp = shared_deep_cols[cur_active_col];
+                            if ((col_in_grp >> 6u) == blk_sub) {
+                                uint row_local = (entry_u16 >> 11u) & 0xFu;
+                                if (row_local < row_limit) {
+                                    uint col64        = col_in_grp & 63u;
+                                    uint sign_bit     = (entry_u16 >> 10u) & 1u;
+                                    uint sub_delta    = (entry_u16 >> 7u) & 7u;
+                                    uint mantissa_7   = entry_u16 & 0x7Fu;
+                                    uint shift_amount = (6u - sub_delta) & 7u;
+                                    // Note: sub_delta == 7 && mantissa_7 == 0 (-0.0 sentinel) gives magnitude == 0 -> (0, 0).
+                                    uint magnitude    = (sub_delta == 7u) ? mantissa_7 : ((128u + mantissa_7) << shift_amount);
+                                    int weight_hi;
+                                    int weight_lo;
+                                    reconstruct_subtractive_radix128_from_mag_sign(magnitude, sign_bit, weight_hi, weight_lo);
+                                    uint weight_lds_off = (row_local << 4u) + (col64 >> 2u);
+                                    uint byte_shift     = (col64 & 3u) << 3u;
+                                    atomicOr(shared_w_hi[weight_lds_off], (uint(weight_hi) & 0xFFu) << byte_shift);
+                                    atomicOr(shared_w_lo[weight_lds_off], (uint(weight_lo) & 0xFFu) << byte_shift);
+                                }
+                            }
                         }
                     }
                 }

@@ -1,0 +1,221 @@
+// SPDX-License-Identifier: Apache-2.0
+// Single-purpose zero-barrier N=1 Exact `lm_head` GEMV for `FormatId 2` (`PC_FLAG_PLANE_A_IS_S8`).
+//   - 1 subgroup = 1 output row (`global_row = wg_id * num_sg + sg_id`), so consecutive subgroups
+//     inside a WG share the exact same `[16 x 64]` tile header & activation cache lines.
+//   - Zero workgroup barriers, zero `plane_a_is_8bit`/multi-token dead branches, fused register
+//     SINT8+PB decode -> exact `StickyAccI64` -> `Row-CSR` -> bias -> single final `FP32` RNE.
+//   - 100% pure integer Core Vulkan 1.3 (`0 OpTypeFloat`, `0 Int64`, `0 Div`, `S in {8, 16, 32, 64}`).
+//
+// Used by: engine/src/next_gen_runtime/qwen4_layer_dispatch.rs (`n_tok == 1` `lm_head`)
+// Calls:   common_abi.glsl, sticky_i64_uvec2.glsl, chained_popcount.glsl,
+//          centered_radix128.glsl, row_csr_patch.glsl
+#version 460
+#extension GL_KHR_shader_subgroup_basic      : require
+#extension GL_KHR_shader_subgroup_ballot     : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle    : require
+#extension GL_EXT_control_flow_attributes    : require
+
+#include "common_abi.glsl"
+#include "sticky_i64_uvec2.glsl"
+#include "chained_popcount.glsl"
+#include "centered_radix128.glsl"
+#include "row_csr_patch.glsl"
+
+NEXTGEN_DECLARE_LOCAL_SIZE_1D();
+
+// Layout B (6 SSBOs; buf2 unused for `plane_a_is_s8`, surv_buf unused at N=1).
+layout(std430, binding = 0) readonly  buffer WeightBuf1   { uint data[]; } buf1;
+layout(std430, binding = 1) readonly  buffer UnusedBuf2   { uint data[]; } buf2;
+layout(std430, binding = 2) readonly  buffer SlicedActBuf { uint data[]; } act_buf;
+layout(std430, binding = 3) readonly  buffer BiasScaleBuf { uint data[]; } bias_buf;
+layout(std430, binding = 4) writeonly buffer OutLogitsBuf { uint data[]; } out_buf;
+layout(std430, binding = 5) readonly  buffer UnusedSurv   { uint data[]; } surv_buf;
+
+// 4,096 B max LDS across up to 16 subgroups at SG=8, lx=128 (cold residuals only; 0 WG barriers).
+shared uint smem_cold_w_pack[16u * 64u];
+
+uint read_bits_b1(uint base_word, uint bit_off, uint nbits) {
+    if (nbits == 0u) return 0u;
+    uint w_idx = base_word + (bit_off >> 5u);
+    uint b_off = bit_off & 31u;
+    return extract_bits_pair(buf1.data[w_idx], buf1.data[w_idx + 1u], b_off, nbits);
+}
+
+uint read_row_off16_b1(uint table_word, uint local_row) {
+    uint w = buf1.data[table_word + (local_row >> 1u)];
+    return (w >> ((local_row & 1u) << 4u)) & 0xFFFFu;
+}
+
+void main() {
+    uint sg_id      = gl_SubgroupID;
+    uint num_sg     = gl_NumSubgroups;
+    uint global_row = gl_WorkGroupID.x * num_sg + sg_id;
+    uint tok_idx    = gl_WorkGroupID.z;
+    if (global_row >= pc.M || tok_idx >= pc.N || sg_id >= 16u) return;
+
+    uint lane          = gl_SubgroupInvocationID;
+    bool has_col_shift = (pc.flags & PC_FLAG_HAS_COL_SHIFT) != 0u;
+    uint m_tile        = global_row >> 4u;
+    uint local_row     = global_row & 15u;
+    uint sg_w_base     = sg_id << 6u;
+    uint row_tile_base = pc.buf1_tile_off_u32 + m_tile * pc.num_blk64;
+    uint tok_blk_base  = tok_idx * pc.num_blk64;
+
+    StickyAccI64 row_acc = sticky_i64_zero();
+
+    [[dont_unroll]] for (uint blk = 0u; blk < pc.num_blk64; ++blk) {
+        uint blk_idx  = subgroupBroadcastFirst(tok_blk_base + blk);
+        uint act_base = subgroupBroadcastFirst(blk_idx * B0_BLK_STRIDE_U32);
+        uint act_wf   = subgroupBroadcastFirst(act_buf.data[act_base + B0_OFF_HDR_U32 + 1u]);
+        if ((act_wf & ACT_FLAG_IS_ALL_ZERO) != 0u) continue;
+
+        uint b1_word        = subgroupBroadcastFirst(pc.buf1_tiles_data_u32 + buf1.data[row_tile_base + blk]);
+        uint anchor_word    = subgroupBroadcastFirst(buf1.data[b1_word + (local_row >> 2u)]);
+        int  row_anchor_exp = int((anchor_word >> ((local_row & 3u) << 3u)) & 0xFFu) - 8;
+        int  block_max_exp  = int(subgroupBroadcastFirst(act_buf.data[act_base + B0_OFF_HDR_U32 + 0u]));
+        bool has_b1         = (act_wf & ACT_FLAG_HAS_B1) != 0u;
+        bool has_cold       = (act_wf & ACT_FLAG_HAS_COLD) != 0u;
+        uint b0_base        = subgroupBroadcastFirst(act_base + B0_OFF_HI_U32);
+        uint b1_base        = subgroupBroadcastFirst(pc.act_b1_or_rem_u32 + blk_idx * B1_BLK_STRIDE_U32);
+        uint pa_row         = subgroupBroadcastFirst(b1_word + 14u + (local_row << 4u));
+        uint pb_base        = subgroupBroadcastFirst(b1_word + 270u);
+        uint row_pb_off     = subgroupBroadcastFirst(read_row_off16_b1(b1_word + 6u, local_row));
+
+        uint running_off = 0u;
+        int p0_hi = 0, p0_lo = 0, p1_hi = 0, p1_lo = 0;
+
+        [[dont_unroll]] for (uint col_base = 0u; col_base < 64u; col_base += SPEC_SG_SIZE) {
+            uint col = col_base + lane;
+            int  q_s8 = 0;
+            uint rb   = 0u;
+            uint q_mag = 0u;
+            if (col < 64u) {
+                q_s8 = unpack_i8_from_u32(buf1.data[pa_row + (col >> 2u)], col & 3u);
+                if (q_s8 != 0) {
+                    q_mag = uint((q_s8 < 0) ? -q_s8 : q_s8);
+                    rb    = 7u - uint(findMSB(q_mag));
+                }
+            }
+            uint col_bit_off = running_off + subgroupExclusiveAdd(rb);
+            running_off += subgroupAdd(rb);
+            if (col < 64u && q_s8 != 0) {
+                uint sb  = (q_s8 < 0) ? 1u : 0u;
+                uint dl  = rb - 1u;
+                uint rem = read_bits_b1(pb_base, row_pb_off + col_bit_off, rb);
+                uint m7  = ((q_mag << rb) | rem) & 0x7Fu;
+                if (has_cold) {
+                    smem_cold_w_pack[sg_w_base + col] = 1u | (sb << 1u) | (m7 << 2u) | (dl << 9u);
+                }
+                int  sm    = -int(sb);
+                int  w_val = ((int(0x80u | m7) << (10u - dl)) ^ sm) - sm;
+                uint kw    = col >> 2u;
+                int  sh8   = int((col & 3u) << 3u);
+                p0_hi += w_val * bitfieldExtract(int(act_buf.data[b0_base + 0u  + kw]), sh8, 8);
+                p0_lo += w_val * bitfieldExtract(int(act_buf.data[b0_base + 16u + kw]), sh8, 8);
+                if (has_b1) {
+                    p1_hi += w_val * bitfieldExtract(int(act_buf.data[b1_base + 0u  + kw]), sh8, 8);
+                    p1_lo += w_val * bitfieldExtract(int(act_buf.data[b1_base + 16u + kw]), sh8, 8);
+                }
+            } else if (col < 64u && has_cold) {
+                smem_cold_w_pack[sg_w_base + col] = 0u;
+            }
+        }
+
+        int sum_h0 = subgroupAdd(p0_hi);
+        int sum_l0 = subgroupAdd(p0_lo);
+        int sum_h1 = has_b1 ? subgroupAdd(p1_hi) : 0;
+        int sum_l1 = has_b1 ? subgroupAdd(p1_lo) : 0;
+        if (has_cold) {
+            subgroupMemoryBarrierShared();
+        }
+        if (lane == 0u) {
+            uvec2 s64 = s64_add(s64_shl_small(s64_from_i32(sum_h0), 8u), s64_from_i32(sum_l0));
+            int   be  = row_anchor_exp + block_max_exp - 285;
+            if (has_b1) {
+                uvec2 w1 = s64_add(s64_shl_small(s64_from_i32(sum_h1), 8u), s64_from_i32(sum_l1));
+                s64 = s64_add(s64_shl_small(s64, 8u), w1);
+                be -= 8;
+            }
+            if ((s64.x | s64.y) != 0u) {
+                row_acc = sticky_merge_i64(row_acc, sticky_i64_from_s64(s64, be));
+            }
+            if (has_cold) {
+                uint xt_base = pc.act_xT_u32 + blk_idx * XT_BLK_STRIDE_U32;
+                [[dont_unroll]] for (uint hi = 0u; hi < 2u; ++hi) {
+                    uint cw = act_buf.data[act_base + B0_OFF_HDR_U32 + 2u + hi];
+                    [[dont_unroll]] while (cw != 0u) {
+                        uint cb = uint(findLSB(cw));
+                        cw &= cw - 1u;
+                        uint lane64 = (hi << 5u) | cb;
+                        uint wp = smem_cold_w_pack[sg_w_base + lane64];
+                        if ((wp & 1u) != 0u) {
+                            uint sb = (wp >> 1u) & 1u;
+                            uint m7 = (wp >> 2u) & 0x7Fu;
+                            uint dl = (wp >> 9u) & 31u;
+                            uint xw  = act_buf.data[xt_base + XT_OFF_RAW16_U32 + (lane64 >> 1u)];
+                            uint x16 = (xw >> ((lane64 & 1u) << 4u)) & 0xFFFFu;
+                            StickyAccI64 xa = sticky_i64_from_bf16_bits(x16);
+                            if ((xa.flags & STICKY64_FLAG_NONZERO) != 0u) {
+                                int col_sh = has_col_shift
+                                    ? unpack_i8_from_u32(act_buf.data[xt_base + XT_OFF_COL_SHIFT_U32 + (lane64 >> 2u)], lane64 & 3u)
+                                    : 0;
+                                StickyAccI64 pr;
+                                pr.mag   = uvec2((0x80u | m7) * xa.mag.x, 0u);
+                                pr.exp2  = (row_anchor_exp - int(dl) + col_sh - 134) + xa.exp2;
+                                pr.flags = (sb ^ (xa.flags & STICKY64_FLAG_SIGN)) | STICKY64_FLAG_NONZERO;
+                                row_acc = sticky_merge_i64(row_acc, pr);
+                            } else if ((xa.flags & (STICKY64_FLAG_NAN | STICKY64_FLAG_POS_INF | STICKY64_FLAG_NEG_INF)) != 0u) {
+                                if (sb != 0u && (xa.flags & STICKY64_FLAG_NAN) == 0u) {
+                                    xa.flags ^= (STICKY64_FLAG_POS_INF | STICKY64_FLAG_NEG_INF);
+                                }
+                                row_acc = sticky_merge_i64(row_acc, xa);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Subgroup-parallel Row-CSR tail (~66 entries/row on dealignai lm_head -> 32x fewer serial merges!).
+    if (pc.buf1_csr_rowptr_u32 != 0xFFFFFFFFu) {
+        StickyAccI64 csr_acc = sticky_i64_zero();
+        uint csr_chunks = csr_chunk_count_from_k(pc.K);
+        uint ptr_base   = pc.buf1_csr_rowptr_u32 + global_row * csr_chunks;
+        [[dont_unroll]] for (uint ch = 0u; ch < csr_chunks; ++ch) {
+            uint cs = buf1.data[ptr_base + ch];
+            uint ce = buf1.data[ptr_base + ch + 1u];
+            uint col_base = ch << 16u;
+            [[dont_unroll]] for (uint idx = cs + lane; idx < ce; idx += SPEC_SG_SIZE) {
+                uint entry = buf1.data[pc.buf1_csr_entries_u32 + idx];
+                uint col   = col_base + (entry & 0xFFFFu);
+                uint blk   = col >> 6u;
+                uint c_ln  = col & 63u;
+                uint xt_b  = pc.act_xT_u32 + (tok_blk_base + blk) * XT_BLK_STRIDE_U32 + XT_OFF_RAW16_U32;
+                uint xw    = act_buf.data[xt_b + (c_ln >> 1u)];
+                uint x16   = (xw >> ((c_ln & 1u) << 4u)) & 0xFFFFu;
+                csr_acc = merge_bf16_csr_entry(csr_acc, entry, x16);
+            }
+        }
+        [[dont_unroll]] for (uint xor_off = SPEC_SG_SIZE >> 1u; xor_off > 0u; xor_off >>= 1u) {
+            uint ox = subgroupShuffleXor(csr_acc.mag.x, xor_off);
+            uint oy = subgroupShuffleXor(csr_acc.mag.y, xor_off);
+            int  oe = subgroupShuffleXor(csr_acc.exp2,  xor_off);
+            uint of = subgroupShuffleXor(csr_acc.flags, xor_off);
+            if (of != 0u) {
+                csr_acc = sticky_merge_i64(csr_acc, StickyAccI64(uvec2(ox, oy), oe, of));
+            }
+        }
+        if (lane == 0u && csr_acc.flags != 0u) {
+            row_acc = sticky_merge_i64(row_acc, csr_acc);
+        }
+    }
+
+    if (lane == 0u) {
+        if ((pc.flags & PC_FLAG_HAS_BIAS) != 0u) {
+            row_acc = sticky_merge_i64(row_acc, sticky_i64_from_fp32_bits(bias_buf.data[pc.bias_word_offset + global_row]));
+        }
+        out_buf.data[tok_idx * pc.out_row_stride_u32 + global_row] = sticky_i64_to_fp32_rne(row_acc);
+    }
+}

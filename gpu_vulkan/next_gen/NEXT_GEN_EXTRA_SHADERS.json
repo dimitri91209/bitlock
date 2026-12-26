@@ -40,6 +40,16 @@
     "max_isa_bytes": 24576
   },
   {
+    "rel": "stage_a/act_preslice_bf16_draft.comp",
+    "layout_key": "A",
+    "local_x": 64,
+    "audit_sg_sizes": [8, 16, 32, 64],
+    "use_coop": false,
+    "use_bf16": false,
+    "max_vgprs": 48,
+    "max_isa_bytes": 24576
+  },
+  {
     "rel": "moe/moe_gemm_3d_subtractive_seven_octave_dual_window_coop.comp",
     "layout_key": "B",
     "local_x": 256,
@@ -133,6 +143,106 @@
     "rel": "moe/moe_gemm_3d_subtractive_seven_octave_swar.comp",
     "layout_key": "B",
     "local_x": 256,
+    "audit_sg_sizes": [8, 16, 32, 64],
+    "use_coop": false,
+    "use_bf16": false,
+    "max_vgprs": 48,
+    "max_isa_bytes": 24576
+  },
+  {
+    "rel": "vision_pos_embed_bilinear_add.comp",
+    "layout_key": "C",
+    "local_x": 128,
+    "audit_sg_sizes": [8, 16, 32, 64],
+    "use_coop": false,
+    "use_bf16": false,
+    "max_vgprs": 48,
+    "max_isa_bytes": 24576
+  },
+  {
+    "rel": "vision_spatial_merge_2x2.comp",
+    "layout_key": "C",
+    "local_x": 128,
+    "audit_sg_sizes": [8, 16, 32, 64],
+    "use_coop": false,
+    "use_bf16": false,
+    "max_vgprs": 48,
+    "max_isa_bytes": 24576
+  },
+  {
+    "rel": "embed_funnel/funnel_pass2_topk_lb.comp",
+    "layout_key": "D",
+    "local_x": 128,
+    "audit_sg_sizes": [8, 16, 32, 64],
+    "use_coop": false,
+    "use_bf16": false,
+    "max_vgprs": 48,
+    "max_isa_bytes": 24576
+  },
+  {
+    "rel": "embed_funnel/embed_hc_gather.comp",
+    "layout_key": "B",
+    "local_x": 128,
+    "audit_sg_sizes": [8, 16, 32, 64],
+    "use_coop": false,
+    "use_bf16": false,
+    "max_vgprs": 48,
+    "max_isa_bytes": 24576
+  },
+  {
+    "rel": "qwen4/hc_residual_add.comp",
+    "layout_key": "A",
+    "local_x": 128,
+    "audit_sg_sizes": [8, 16, 32, 64],
+    "use_coop": false,
+    "use_bf16": false,
+    "max_vgprs": 48,
+    "max_isa_bytes": 24576
+  },
+  {
+    "rel": "qwen4/ple_dequant.comp",
+    "layout_key": "C",
+    "local_x": 128,
+    "audit_sg_sizes": [8, 16, 32, 64],
+    "use_coop": false,
+    "use_bf16": false,
+    "max_vgprs": 48,
+    "max_isa_bytes": 24576
+  },
+  {
+    "rel": "qwen4/ple_state_ring_commit.comp",
+    "layout_key": "C",
+    "local_x": 128,
+    "audit_sg_sizes": [8, 16, 32, 64],
+    "use_coop": false,
+    "use_bf16": false,
+    "max_vgprs": 48,
+    "max_isa_bytes": 24576
+  },
+  {
+    "rel": "qwen4_qsa/qsa_score_blocks_bf16.comp",
+    "layout_key": "B",
+    "local_x": 128,
+    "audit_sg_sizes": [8, 16, 32, 64],
+    "use_coop": false,
+    "use_bf16": false,
+    "max_vgprs": 48,
+    "max_isa_bytes": 24576
+  },
+  {
+    "rel": "qwen4_qsa/qsa_topk_blocks_radix.comp",
+    "layout_key": "C",
+    "local_x": 256,
+    "audit_sg_sizes": [8, 16, 32, 64],
+    "use_coop": false,
+    "use_bf16": false,
+    "max_vgprs": 48,
+    "max_isa_bytes": 24576
+  },
+  {
+    "rel": "embed_funnel/lm_head_s8_exact_n1.comp",
+    "layout_key": "B",
+    "local_x": 128,
     "audit_sg_sizes": [8, 16, 32, 64],
     "use_coop": false,
     "use_bf16": false,

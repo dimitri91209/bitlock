@@ -1,0 +1,178 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 BitLock Maintainers & Contributors
+#version 460
+#extension GL_GOOGLE_include_directive       : require
+#extension GL_KHR_shader_subgroup_basic      : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle    : require
+#extension GL_EXT_control_flow_attributes    : require
+#if (defined(BITLOCK_VK_PROFILE_FULL) && (BITLOCK_VK_PROFILE_FULL == 1)) || (defined(BITLOCK_VK_USE_INT64) && (BITLOCK_VK_USE_INT64 == 1))
+#extension GL_ARB_gpu_shader_int64 : require
+#extension GL_EXT_shader_subgroup_extended_types_int64 : require
+#endif
+
+// `qsa_block_keys.comp` — QSA Lightning Indexer 4-Token Block-Key Pooler + `(1+w)` RMSNorm + Partial RoPE
+// (`SpecId 0..5`, `Core13` + `Full`, `LDS = 1,024 B`, `0 OpUDiv`, `0` float dot/sum).
+//
+// Reads `tok < pos0` from tiny `RAW_K_CACHE` and `tok >= pos0` directly from `IDX_K_BATCH`
+// (eliminating the 1024-token ring-wrap bug at `M > 1024`), pools 4 tokens in exact `StickyAccI64`
+// with exact power-of-two `exp2 -= 2` (`0` div, single RNE BF16 cast), applies `(1+w)` RMSNorm
+// (exact `StickyAccI64` variance, `exp2 -= 7`, transcendental `inversesqrt` only), and applies
+// partial RoPE (`rotary_dim = 64`, `half = 32`) in exact `StickyAccI64` -> BF16.
+//
+// Used by: QSA / Lightning Indexer pipeline (S4 / S8).
+
+#include "qsa_backbone_common.glsl"
+
+BITLOCK_VK_DECLARE_LOCAL_SIZE_1D();
+
+const uint IDX_DIM      = 128u;
+const uint IDX_HALF_ROT = 32u;
+
+layout(push_constant) uniform QsaBlockKeysPush {
+    uint pos0;
+    uint num_tokens;
+    uint block_start;
+    uint block_count;
+    uint vram_blocks;
+    uint raw_k_mask;
+    uint eps_bits;
+    uint use_host_bk;
+} pc;
+
+layout(std430, binding = 0) readonly  buffer RawKCacheBuf { uint data[]; } raw_k_buf;
+layout(std430, binding = 1) readonly  buffer IdxKBatchBuf { uint data[]; } idx_k_buf;
+layout(std430, binding = 2) readonly  buffer KNormWBuf    { uint data[]; } k_norm_w_buf;
+layout(std430, binding = 3) readonly  buffer CosSinBuf    { uint data[]; } cos_sin_buf; // [pos, 32, 2] f32 bits
+layout(std430, binding = 4) writeonly buffer BkVramBuf    { uint data[]; } bk_vram_buf;
+layout(std430, binding = 5) writeonly buffer BkHostBuf    { uint data[]; } bk_host_buf;
+
+// 128 u32 (512 B) + 32 uvec4 (512 B) = 1,024 B LDS.
+shared uint  s_vals[128];
+shared uvec4 s_sg_sticky[32];
+
+uint load_bf16_u16(bool from_raw, uint base_elem, uint col) {
+    uint elem = base_elem + col;
+    uint word = from_raw ? raw_k_buf.data[elem >> 1u] : idx_k_buf.data[elem >> 1u];
+    return (word >> ((elem & 1u) << 4u)) & 0xFFFFu;
+}
+
+StickyAccI64 wg_sum_sticky_i64(StickyAccI64 acc, uint lid) {
+    uint sg_sz  = gl_SubgroupSize;
+    uint sg_id  = gl_SubgroupID;
+    uint sg_cnt = gl_NumSubgroups;
+    [[dont_unroll]] for (uint pass = 0u; pass < 2u; ++pass) {
+        uint step_v = (pass == 0u) ? 1u : 0u;
+        uint limit  = (pass == 0u) ? sg_sz : sg_cnt;
+        if (pass == 1u) {
+            if (subgroupElect()) {
+                uvec3 pw = qsa_pack_sticky_uvec3(acc);
+                s_sg_sticky[sg_id] = uvec4(pw, 0u);
+            }
+            barrier();
+            if (lid == 0u) {
+                acc = sticky_acc_i64_zero();
+            }
+        }
+        [[dont_unroll]] while (step_v < limit && (pass == 0u || lid == 0u)) {
+            uvec3 par_w;
+            if (pass == 0u) {
+                uvec3 cur_w = qsa_pack_sticky_uvec3(acc);
+                par_w = uvec3(
+                    subgroupShuffleXor(cur_w.x, step_v),
+                    subgroupShuffleXor(cur_w.y, step_v),
+                    subgroupShuffleXor(cur_w.z, step_v)
+                );
+                step_v <<= 1u;
+            } else {
+                par_w = s_sg_sticky[step_v].xyz;
+                step_v += 1u;
+            }
+            acc = sticky_acc_i64_merge(acc, qsa_unpack_sticky_uvec3(par_w));
+        }
+    }
+    if (lid == 0u) {
+        uvec3 pw = qsa_pack_sticky_uvec3(acc);
+        s_sg_sticky[0] = uvec4(pw, 0u);
+    }
+    barrier();
+    return qsa_unpack_sticky_uvec3(s_sg_sticky[0].xyz);
+}
+
+void main() {
+    uint rel_blk = gl_WorkGroupID.x;
+    if (rel_blk >= pc.block_count) {
+        return;
+    }
+    uint lid     = gl_LocalInvocationID.x;
+    uint blk_idx = pc.block_start + rel_blk;
+    uint pos_b   = blk_idx << 2u;
+
+    // 1. Exact 4-token pool in StickyAccI64 with `exp2 -= 2` (0 div, single RNE BF16 cast).
+    StickyAccI64 sq_acc = sticky_acc_i64_zero();
+    if (lid < IDX_DIM) {
+        StickyAccI64 pool_acc = sticky_acc_i64_zero();
+        [[dont_unroll]] for (uint r = 0u; r < 4u; ++r) {
+            uint tok = pos_b + r;
+            bool from_raw = (tok < pc.pos0);
+            uint base_elem = from_raw ? ((tok & pc.raw_k_mask) * IDX_DIM) : ((tok - pc.pos0) * IDX_DIM);
+            pool_acc = sticky_acc_i64_merge(pool_acc, qsa_bf16_to_sticky64(load_bf16_u16(from_raw, base_elem, lid)));
+        }
+        if (!bitlock_i64_is_zero(pool_acc.acc)) {
+            pool_acc.exp2 -= 2;
+        }
+        uint pooled_b16 = qsa_sticky64_to_bf16_u16(pool_acc);
+        s_vals[lid] = pooled_b16;
+        int sm;
+        int e2;
+        if (qsa_decode_bf16_signed_mant(pooled_b16, sm, e2)) {
+            sq_acc = sticky_acc_i64_from_i32(sm * sm, e2 + e2);
+        }
+    }
+
+    // 2. Exact `(1+w)` RMSNorm (`exp2 -= 7` for D=128, transcendental `inversesqrt` only).
+    sq_acc = wg_sum_sticky_i64(sq_acc, lid);
+    if (!bitlock_i64_is_zero(sq_acc.acc)) {
+        sq_acc.exp2 -= 7;
+    }
+    sq_acc = sticky_acc_i64_merge(sq_acc, unpack_ieee_f32_bits_to_sticky_i64(pc.eps_bits));
+    uint rstd_bits = floatBitsToUint(inversesqrt(uintBitsToFloat(rne_sticky_i64_to_f32_bits(sq_acc))));
+
+    if (lid < IDX_DIM) {
+        uint w_word = k_norm_w_buf.data[lid >> 1u];
+        uint w_b16  = (w_word >> ((lid & 1u) << 4u)) & 0xFFFFu;
+        StickyAccI64 one_plus_w = sticky_acc_i64_merge(
+            sticky_acc_i64_from_i32(1, 0),
+            qsa_bf16_to_sticky64(w_b16)
+        );
+        uint scale_bits = rne_sticky_i64_to_f32_bits(one_plus_w);
+        StickyAccI64 xr = sticky_acc_i64_zero();
+        qsa_accum_f32_prod_sticky64(s_vals[lid] << 16u, rstd_bits, xr);
+        StickyAccI64 n_acc = sticky_acc_i64_zero();
+        qsa_accum_f32_prod_sticky64(rne_sticky_i64_to_f32_bits(xr), scale_bits, n_acc);
+        s_vals[lid] = qsa_sticky64_to_bf16_u16(n_acc);
+    }
+    barrier();
+
+    // 3. Partial RoPE (`half = 32` pairs) in exact StickyAccI64 -> BF16.
+    if (lid < IDX_HALF_ROT) {
+        uint cs_idx = (pos_b * IDX_HALF_ROT + lid) * 2u;
+        uint cb = cos_sin_buf.data[cs_idx];
+        uint sb = cos_sin_buf.data[cs_idx + 1u];
+        uint x0 = s_vals[lid];
+        uint x1 = s_vals[lid + IDX_HALF_ROT];
+        s_vals[lid]                = qsa_rope_rotate_bf16(x0, x1, cb, sb, true);
+        s_vals[lid + IDX_HALF_ROT] = qsa_rope_rotate_bf16(x1, x0, cb, sb, false);
+    }
+    barrier();
+
+    // 4. Write packed BF16x2 block key to VRAM or host overflow.
+    if (lid < 64u) {
+        uint packed = (s_vals[lid * 2u] & 0xFFFFu) | ((s_vals[lid * 2u + 1u] & 0xFFFFu) << 16u);
+        bool in_vram = (blk_idx < pc.vram_blocks) || (pc.use_host_bk == 0u);
+        uint slot = in_vram ? blk_idx : (blk_idx - pc.vram_blocks);
+        uint out_off = (slot << 6u) + lid;
+        if (in_vram) bk_vram_buf.data[out_off] = packed;
+        else         bk_host_buf.data[out_off] = packed;
+    }
+}

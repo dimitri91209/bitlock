@@ -14,18 +14,29 @@ use crate::next_gen_codec::binary_format::SourceLayout;
 /// or `Conv3d` (`[C_out, C_in, K_t, K_h, K_w]`) weight tensor.
 ///
 /// Note: 3D tensors belonging to MoE experts (`experts` in name) are handled by the
-/// 3D MoE slab path, NOT `Conv1d` lowering!
+/// 3D MoE slab path, and depthwise 1D convolutions (`depthwise` in name, consumed
+/// directly by `elem_residual_and_fusion` `op_kind = 5`) remain verbatim `Passthrough`.
 pub fn classify_conv_lowering(name: &str, shape: &[usize]) -> Option<(usize, usize, SourceLayout)> {
     let lower = name.to_ascii_lowercase();
+    if lower.contains("experts") || lower.contains("depthwise") {
+        return None;
+    }
     let is_conv_name = lower.contains("conv")
         || lower.contains("patch_embed")
         || lower.contains("patch_embedding")
+        || lower.contains("patch_proj")
+        || lower.contains("conv_proj")
         || lower.contains("proj_conv");
     if !is_conv_name {
         return None;
     }
     match shape.len() {
         3 => {
+            // Depthwise Conv1d (`[C_out, 1, K_t]`, e.g., GDN/PLE `conv1d.weight [10240, 1, 4]`)
+            // is consumed verbatim by `causal_conv1d`, not lowered into 2D GEMM tiles.
+            if shape[1] == 1 {
+                return None;
+            }
             let m = shape[0];
             let k = shape[1].checked_mul(shape[2])?;
             if m > 0 && k > 0 {

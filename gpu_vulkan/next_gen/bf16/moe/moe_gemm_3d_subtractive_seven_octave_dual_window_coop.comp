@@ -4,8 +4,8 @@
 //   Calls:   subtractive_seven_octave_abi.glsl, sticky_i64_uvec2.glsl,
 //            subtractive_radix128_common.glsl, subtractive_seven_octave_tile_decode.glsl
 //   Spec:    subformat-research/strict_3pass_6oct_research/STRICT_3PASS_6OCT_OFFLINE_SPEC.md (§3.1-3.4, §4)
-//   Proofs:  proofs/LosslessSparseInt4/NextGenSubtractiveRadix128.lean,
-//            proofs/LosslessSparseInt4/NextGenSubtractiveSevenOctaveSpec.lean (Theorems 1-12)
+//   Proofs:  proofs/BitLock/NextGenSubtractiveRadix128.lean,
+//            proofs/BitLock/NextGenSubtractiveSevenOctaveSpec.lean (Theorems 1-12)
 //   Architecture (Core Rules 1, 2, 4, 13, 14, 16):
 //     - Single-purpose Mode-0 aligned Dual-Window (`valid_token_count <= 4` guaranteed by `moe_group_routes_bf16` cap4):
 //       `SLOT_CAP = 2` on Wave32 (`1` on Wave64, `4` on Wave16), single `slice_meta_packed[1]` (0 meta muxing),

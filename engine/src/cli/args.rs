@@ -4,7 +4,7 @@
 //!
 //! Centralizes parsing of `--max-memory` / `--mem-max`, `--vram-max`, `--bitwise-strict`,
 //! `--accuracy-mode`, `--disable-*` / `--disable-dtypes`, `--config`, and `--report-out` so every
-//! `bitlock` / `lsi4` subcommand applies identical YAML -> CLI precedence and environment propagation.
+//! `bitlock` / `bitlock` subcommand applies identical YAML -> CLI precedence and environment propagation.
 //!
 //! Used by: `crate::cli::{mod, commands_quantize, commands_verify_inspect, commands_emit_configs, commands_bench}`.
 //! Calls: `crate::common::disable_flags::{CANONICAL_DTYPE_FLAG_BITS, DisableConfig, DisabledDtypesMask,
@@ -19,7 +19,7 @@ use crate::common::disable_flags::{
 };
 use crate::common::gpu_abi_layout::AccuracyMode;
 use crate::common::hardware_specs::detect_host_gpu_arch;
-use crate::packaging::memory_budget::parse_threads_spec;
+use crate::common::memory_budget::parse_threads_spec;
 use std::env;
 use std::fs;
 
@@ -52,28 +52,29 @@ fn parse_cli_bool(raw: &str, flag_label: &str) -> Result<bool, String> {
     }
 }
 
-/// Print the full command-line usage banner for `bitlock` / `lsi4` to standard error (`stderr`).
+/// Print the full command-line usage banner for `bitlock` / `bitlock` to standard error (`stderr`).
 ///
 /// Used by: `crate::cli::run_cli_from_args` and `--help` branches in all CLI subcommands.
 /// Calls: `eprintln!`.
 pub fn print_usage() {
     eprintln!(
-        "BitLock 0.5.0 (`bitlock` / `lsi4`) — Universal Lossless & Greedy-Exact Quantizer & Runtime
-Copyright (c) 2026 BitLock Maintainers & Contributors (Apache-2.0)
+        "BitLock {} - Universal Lossless & Greedy-Exact Quantizer & Runtime",
+        crate::serve::BITLOCK_VERSION
+    );
+    eprintln!(
+        "Copyright (c) 2026 BitLock Maintainers & Contributors (Apache-2.0)
 
 USAGE:
   bitlock --config bitlock.yaml
-  bitlock quantize-model [--config bitlock.yaml] --input <model_dir|in.safetensors> --output <out_dir|out.lsi4>
-                      [--format safetensors|lsi4|both] [--max-memory <SIZE|auto>] [--vram-max <SIZE|auto>]
-                      [--threads <N|auto>] [--bitwise-strict] [--accuracy-mode strict|compact]
-                      [--roofline-passthrough] [--max-tensors K] [DTYPE_DISABLE_FLAGS] [--report-out <json>]
-  bitlock quantize       [--config bitlock.yaml] --input <in.safetensors> --output <out.lsi4|-> [--format v3|v2]
-                      [--max-memory <SIZE|auto>] [--vram-max <SIZE|auto>] [--threads <N|auto>] [--bitwise-strict]
-                      [--accuracy-mode strict|compact|output_referred] [--chunk-elems N] [--max-tensors K]
-                      [DTYPE_DISABLE_FLAGS] [--report-out <json>]
-  bitlock dequantize     [--config bitlock.yaml] --input <in.lsi4|in.safetensors|in_dir|-> --output <out.safetensors|out_dir|-> [--max-memory <SIZE|auto>] [--threads <N|auto>] [--report-out <json>]
-  bitlock verify         [--config bitlock.yaml] --input <in.lsi4|in.safetensors|in_dir|-> --original <orig.safetensors|orig_dir> [--with-inspect] [--max-memory <SIZE|auto>] [--threads <N|auto>] [--report-out <json>]
-  bitlock inspect        [--config bitlock.yaml] --input <in.lsi4|in.safetensors|in_dir|-> [--max-memory <SIZE|auto>] [--report-out <json>]
+  bitlock quantize-model [--config bitlock.yaml] --input <model_dir|in.safetensors> --output <out_dir|out.safetensors>
+                      [--max-memory <SIZE|auto>] [--vram-max <SIZE|auto>] [--threads <N|auto>]
+                      [--roofline-passthrough] [--report-out <json>]
+  bitlock quantize       [--config bitlock.yaml] --input <in.safetensors> --output <out.safetensors>
+                      [--max-memory <SIZE|auto>] [--vram-max <SIZE|auto>] [--threads <N|auto>]
+                      [--report-out <json>]
+  bitlock dequantize     [--config bitlock.yaml] --input <in.bitlock|in.safetensors|in_dir|-> --output <out.safetensors|out_dir|-> [--max-memory <SIZE|auto>] [--threads <N|auto>] [--report-out <json>]
+  bitlock verify         [--config bitlock.yaml] --input <in.bitlock|in.safetensors|in_dir|-> --original <orig.safetensors|orig_dir> [--with-inspect] [--max-memory <SIZE|auto>] [--threads <N|auto>] [--report-out <json>]
+  bitlock inspect        [--config bitlock.yaml] --input <in.bitlock|in.safetensors|in_dir|-> [--max-memory <SIZE|auto>] [--report-out <json>]
   bitlock emit-configs   [--config bitlock.yaml] [--model <quant_dir>] [--out-dir runtime_configs] [--model-id <name>]
                       [--host 127.0.0.1] [--port 8096] [--lemonade-port 13306] [--device auto] [--dtype auto]
                       [--backend auto|hip|vulkan|cpu] [--native-serve] [--max-memory <SIZE|auto>] [--vram-max <SIZE|auto>]
@@ -81,16 +82,15 @@ USAGE:
   bitlock --serve        [--model <model_dir>] [--models-dir <dir>]... [--host 127.0.0.1] [--port 8096] [--lan]
                       [--max-seq-len <N>] [--kv-dtype auto|bf16|fp16|fp32] [--backend auto|vulkan|hip]
                       [--ckpt-dir <dir>] [--max-slots 8] [--min-tokens 4096] [--restore-threads 5]
-                      [--verify-restore[=true|false] | --no-verify-restore] [--api-key <secret>] [--open] [--report-out <json>]
-                      (Note: --lan binds 0.0.0.0 with no API key required and prints http://<lan-ip>:<port> for phones.)
+                      [--verify-restore[=true|false] | --no-verify-restore] [--password <secret>] [--open] [--report-out <json>]
+                      (Note: --lan binds 0.0.0.0 with no password required and prints http://<lan-ip>:<port> for phones; both can also be toggled live in the Web UI.)
   bitlock --update       [--check] [--yes|-y]
   bitlock slice-safetensors --input <in.safetensors> --output <out.safetensors> --max-tensors <K>
   bitlock gpu-verify     [--backend hip|vulkan|both] [--max-memory <SIZE|auto>] [--vram-max <SIZE|auto>] [DTYPE_DISABLE_FLAGS] [--report-out <json>]
   bitlock model-bench    --model <model_dir> [--backend vulkan|hip] [--graph] [--gen-tokens 32] [--iters 8] [--max-seq-len 256] [--prompt-ids 1,2,3,4] [--report-out <json>]
-  bitlock cpu-bench      [--m 1024] [--n 64] [--k 4096] [--max-memory <SIZE|auto>] [DTYPE_DISABLE_FLAGS] [--report-out <json>]
-  (Note: --mem-max is an alias for --max-memory; --threads auto uses <=80% CPU threads capped by RAM budget; BITLOCK_* / LSI4_* env vars also honored.)
+  (Note: --mem-max is an alias for --max-memory; --threads auto uses <=80% CPU threads capped by RAM budget; BITLOCK_* env vars also honored.)
 
-DTYPE_DISABLE_FLAGS (also honors env BITLOCK_DISABLE_DTYPES / LSI4_DISABLE_DTYPES and BITLOCK_ENABLE_DTYPES / LSI4_ENABLE_DTYPES):
+DTYPE_DISABLE_FLAGS (also honors env BITLOCK_DISABLE_DTYPES and BITLOCK_ENABLE_DTYPES):
   --disable-fp4  --disable-int4  --disable-sparse-int4  --disable-dense-int4
   --disable-fp8  --disable-int8  --disable-bf16  --disable-fp16  --disable-fp32  --disable-f64
   --disable-dtypes <csv>  --enable-dtypes <csv>  --enable-fp4  --fp4=true|false  --target-arch <arch>
@@ -101,7 +101,7 @@ DTYPE_DISABLE_FLAGS (also honors env BITLOCK_DISABLE_DTYPES / LSI4_DISABLE_DTYPE
 
 /// Shared memory, accuracy-mode, data-type disable, and report-path flags accepted across CLI subcommands.
 ///
-/// Initialized from `BITLOCK_*` / `LSI4_*` environment variables, optionally overlaid by `bitlock.yaml`,
+/// Initialized from `BITLOCK_*` environment variables, optionally overlaid by `bitlock.yaml`,
 /// and finally overridden by explicit command-line flags.
 ///
 /// Used by: All handlers in `commands_quantize`, `commands_verify_inspect`, `commands_emit_configs`, and `commands_bench`.
@@ -124,24 +124,20 @@ pub struct CommonFlags {
 }
 
 impl CommonFlags {
-    /// Initialize `CommonFlags` honoring `BITLOCK_MAX_MEMORY`/`BITLOCK_MEM_MAX`/`LSI4_MAX_MEMORY`/`LSI4_MEM_MAX`
-    /// and `BITLOCK_VRAM_MAX`/`LSI4_VRAM_MAX` (defaulting to `"auto"`).
+    /// Initialize `CommonFlags` honoring `BITLOCK_MAX_MEMORY`/`BITLOCK_MEM_MAX`
+    /// and `BITLOCK_VRAM_MAX` (defaulting to `"auto"`).
     ///
     /// Used by: Every CLI subcommand handler.
     /// Calls: `env::var`.
     pub fn new() -> Self {
         let env_threads = env::var("BITLOCK_THREADS")
-            .or_else(|_| env::var("LSI4_THREADS"))
             .ok()
             .and_then(|v| parse_threads_spec(&v).ok().flatten());
         Self {
             mem_max: env::var("BITLOCK_MAX_MEMORY")
                 .or_else(|_| env::var("BITLOCK_MEM_MAX"))
-                .or_else(|_| env::var("LSI4_MAX_MEMORY"))
-                .or_else(|_| env::var("LSI4_MEM_MAX"))
                 .unwrap_or_else(|_| "auto".to_string()),
             vram_max: env::var("BITLOCK_VRAM_MAX")
-                .or_else(|_| env::var("LSI4_VRAM_MAX"))
                 .unwrap_or_else(|_| "auto".to_string()),
             threads: env_threads,
             ..Default::default()
@@ -365,11 +361,11 @@ impl CommonFlags {
     pub fn resolve_disabled_mask(&self) -> Result<u32, String> {
         if let Ok(b_env) = env::var("BITLOCK_DISABLE_DTYPES") {
             if !b_env.trim().is_empty()
-                && env::var("LSI4_DISABLE_DTYPES")
+                && env::var("BITLOCK_DISABLE_DTYPES")
                     .map(|s| s.trim().is_empty())
                     .unwrap_or(true)
             {
-                env::set_var("LSI4_DISABLE_DTYPES", b_env);
+                env::set_var("BITLOCK_DISABLE_DTYPES", b_env);
             }
         }
         let env_disable = DisabledDtypesMask::from_env()?.0;
@@ -413,7 +409,7 @@ impl CommonFlags {
         }
     }
 
-    /// Export resolved disable flags and memory budgets into `LSI4_*` and `BITLOCK_*` environment variables
+    /// Export resolved disable flags and memory budgets into `BITLOCK_*` environment variables
     /// for downstream auto-dispatch helpers (`dequantize_auto`, `verify_auto`, `inspect_auto`, `gpu-verify`).
     ///
     /// Used by: `commands_quantize::run_dequantize`, `commands_verify_inspect`, and `commands_bench`.
@@ -422,22 +418,18 @@ impl CommonFlags {
         let names = disabled_dtypes_names(mask);
         if !names.is_empty() {
             let csv = names.join(",");
-            env::set_var("LSI4_DISABLE_DTYPES", &csv);
             env::set_var("BITLOCK_DISABLE_DTYPES", &csv);
         }
         if self.mem_max != "auto" {
-            env::set_var("LSI4_MAX_MEMORY", &self.mem_max);
-            env::set_var("LSI4_MEM_MAX", &self.mem_max);
             env::set_var("BITLOCK_MAX_MEMORY", &self.mem_max);
+            env::set_var("BITLOCK_MEM_MAX", &self.mem_max);
         }
         if self.vram_max != "auto" {
-            env::set_var("LSI4_VRAM_MAX", &self.vram_max);
             env::set_var("BITLOCK_VRAM_MAX", &self.vram_max);
         }
         if let Some(t) = self.threads {
             let s = t.to_string();
             env::set_var("BITLOCK_THREADS", &s);
-            env::set_var("LSI4_THREADS", &s);
         }
     }
 }

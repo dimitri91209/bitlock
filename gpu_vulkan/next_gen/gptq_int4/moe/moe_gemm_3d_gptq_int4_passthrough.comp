@@ -1,0 +1,174 @@
+// SPDX-License-Identifier: Apache-2.0
+// Pure-Integer Base-Safetensors 3D MoE Passthrough GEMM for Unmodified GPTQ INT4 Checkpoints.
+//   - Reads unmodified stacked split-2D GPTQ MoE tensors ([E, K/8, M] qweight, [E, G, M] FP16 scales,
+//     [E, G, M/8] qzeros + optional appended [E, K] g_idx) with zero repacking and zero float math.
+//   - 100% pure-integer Vulkan 1.3+ (0 OpTypeFloat, 0 OpUDiv/OpUMod, 0 Int64, 0 u128, SpecId 0..5,
+//     subgroup-agnostic across S in {8, 16, 32, 64}).
+//   - Single final IEEE-754 RNE cast to BF16, FP16, or FP32 via StickyAccI64.
+//
+// Used by: engine/src/next_gen_runtime/gptq_int4_split_three_bit_core/mod.rs
+// Calls:   gptq_int4_split_core_abi.glsl, sticky_i64_uvec2.glsl
+#version 460
+#extension GL_KHR_shader_subgroup_basic      : require
+#extension GL_EXT_control_flow_attributes    : require
+
+#include "gptq_int4_split_core_abi.glsl"
+#include "sticky_i64_uvec2.glsl"
+
+NEXTGEN_DECLARE_LOCAL_SIZE_1D();
+
+// Layout B (MatrixComputeLayout, 6 SSBOs):
+//   0: qweight [E, K/8, M] u32
+//   1: scales  [E, num_groups, M] FP16 packed as u32
+//   2: input_act [N_in, K] BF16 or FP16 packed as u32
+//   3: qzeros  [E, num_groups, M/8] u32 (+ optional [E, K] g_idx starting at gpc.col_perm_word_off)
+//   4: out_buf [N_assign, M] BF16 / FP16 / FP32
+//   5: aux_routes_buf [assign_idx * 2 + 0 = act_tok, assign_idx * 2 + 1 = expert_id]
+layout(std430, binding = 0) readonly  buffer RawQweightBuffer { uint data[]; } raw_qweight_buf;
+layout(std430, binding = 1) readonly  buffer RawScalesBuffer  { uint data[]; } raw_scales_buf;
+layout(std430, binding = 2) readonly  buffer RawInputBuffer   { uint data[]; } raw_input_buf;
+layout(std430, binding = 3) readonly  buffer RawQzerosBuffer  { uint data[]; } raw_qzeros_buf;
+layout(std430, binding = 4) writeonly buffer OutputBuffer     { uint data[]; } out_buf;
+layout(std430, binding = 5) readonly  buffer AuxRoutesBuffer  { uint data[]; } aux_routes_buf;
+
+// 2,112 B LDS exact (<= 16,384 B)
+shared uvec4 shared_partials[128];
+shared uint  shared_out_bits16[16];
+
+uint read_u16_from_u32_buf(uint word_val, uint half_sel) {
+    return (word_val >> (half_sel << 4u)) & 0xFFFFu;
+}
+
+StickyAccI64 gptq_term_to_sticky_i64(int q_signed, uint scale_fp16, uint act_raw16, bool is_fp16_act) {
+    uint s_exp = (scale_fp16 >> 10u) & 0x1Fu;
+    uint s_frc = scale_fp16 & 0x3FFu;
+    uint x_exp = is_fp16_act ? ((act_raw16 >> 10u) & 0x1Fu) : ((act_raw16 >> 7u) & 0xFFu);
+    uint x_frc = is_fp16_act ? (act_raw16 & 0x3FFu) : (act_raw16 & 0x7Fu);
+    bool s_nan = (s_exp == 31u) && (s_frc != 0u);
+    bool s_inf = (s_exp == 31u) && (s_frc == 0u);
+    bool x_nan = is_fp16_act ? ((x_exp == 31u) && (x_frc != 0u)) : ((x_exp == 255u) && (x_frc != 0u));
+    bool x_inf = is_fp16_act ? ((x_exp == 31u) && (x_frc == 0u)) : ((x_exp == 255u) && (x_frc == 0u));
+
+    if (s_nan || x_nan) {
+        StickyAccI64 r = sticky_i64_zero();
+        r.flags = STICKY64_FLAG_NAN;
+        return r;
+    }
+    if (s_inf || x_inf) {
+        bool x_zero = (x_exp == 0u) && (x_frc == 0u);
+        bool s_zero = (s_exp == 0u) && (s_frc == 0u);
+        StickyAccI64 r = sticky_i64_zero();
+        if (q_signed == 0 || x_zero || s_zero) {
+            r.flags = STICKY64_FLAG_NAN;
+        } else {
+            uint neg = ((scale_fp16 >> 15u) ^ (act_raw16 >> 15u) ^ uint(q_signed < 0)) & 1u;
+            r.flags = (neg != 0u) ? (STICKY64_FLAG_NEG_INF | STICKY64_FLAG_SIGN) : STICKY64_FLAG_POS_INF;
+        }
+        return r;
+    }
+    if (q_signed == 0) {
+        return sticky_i64_zero();
+    }
+    int s_m11, s_e2;
+    decode_fp16_exact(scale_fp16, s_m11, s_e2);
+    int x_m, x_e2;
+    decode_act16_signed_exact(act_raw16, is_fp16_act, x_m, x_e2);
+    if (s_m11 == 0 || x_m == 0) {
+        return sticky_i64_zero();
+    }
+    int qs = q_signed * s_m11;
+    uvec2 prod64 = s64_mul_i32_i32(qs, x_m);
+    return sticky_i64_from_s64(prod64, s_e2 + x_e2);
+}
+
+void main() {
+    uint row_tile_idx = gl_WorkGroupID.x;
+    uint assign_idx   = gl_WorkGroupID.z;
+    if (row_tile_idx >= gpc.num_m_tiles || assign_idx >= gpc.num_tokens) return;
+
+    uint route_base = gpc.aux_word_offset + (assign_idx << 1u);
+    uint act_tok    = aux_routes_buf.data[route_base + 0u];
+    uint expert_id  = aux_routes_buf.data[route_base + 1u];
+
+    uint tid         = gl_LocalInvocationID.x;
+    uint row_local   = tid & 15u;
+    uint k_lane      = tid >> 4u;
+    uint num_k_lanes = max(min(SPEC_LOCAL_SIZE_X >> 4u, 8u), 1u);
+    uint global_row  = (row_tile_idx << 4u) + row_local;
+
+    uint num_rows       = gpc.num_rows;
+    uint num_cols       = gpc.num_cols;
+    uint num_k8         = (num_cols + 7u) >> 3u;
+    uint group_shift    = uint(findLSB(max(gpc.group_size, 1u)));
+    bool uniform_qz     = (gpc.flags & GPTQ_PC_FLAG_UNIFORM_QZEROS) != 0u;
+    bool qz_plus1       = (gpc.flags & GPTQ_PC_FLAG_QZEROS_PLUS_ONE) != 0u;
+    bool has_gidx       = (gpc.flags & GPTQ_PC_FLAG_HAS_COL_PERM) != 0u;
+    bool is_fp16_act    = (gptq_act_dtype() == DTYPE_FP16);
+    uint qz_row_stride  = (num_rows + 7u) >> 3u;
+    uint act_tok_base   = act_tok * gpc.in_row_stride_u32;
+
+    uint qw_expert_base   = expert_id * num_k8 * num_rows;
+    uint sc_expert_elem   = expert_id * gpc.num_groups * num_rows;
+    uint qz_expert_base   = expert_id * gpc.num_groups * qz_row_stride;
+    uint gidx_expert_base = gpc.col_perm_word_off + expert_id * num_cols;
+
+    StickyAccI64 acc = sticky_i64_zero();
+    if (global_row < num_rows && k_lane < num_k_lanes) {
+        [[dont_unroll]] for (uint k8 = k_lane; k8 < num_k8; k8 += num_k_lanes) {
+            uint qw_word  = raw_qweight_buf.data[qw_expert_base + k8 * num_rows + global_row];
+            uint col_base = k8 << 3u;
+            [[dont_unroll]] for (uint sub = 0u; sub < 8u; ++sub) {
+                uint col = col_base + sub;
+                if (col >= num_cols) break;
+                uint act_word  = raw_input_buf.data[act_tok_base + (col >> 1u)];
+                uint act_raw16 = read_u16_from_u32_buf(act_word, col & 1u);
+                uint grp       = has_gidx ? raw_qzeros_buf.data[gidx_expert_base + col] : (col >> group_shift);
+                uint sc_elem   = sc_expert_elem + grp * num_rows + global_row;
+                uint sc_word   = raw_scales_buf.data[sc_elem >> 1u];
+                uint sc_fp16   = read_u16_from_u32_buf(sc_word, sc_elem & 1u);
+
+                int zp = int(gpc.uniform_zero_point);
+                if (!uniform_qz) {
+                    uint qz_word = raw_qzeros_buf.data[qz_expert_base + grp * qz_row_stride + (global_row >> 3u)];
+                    zp = int((qz_word >> ((global_row & 7u) << 2u)) & 0xFu) + (qz_plus1 ? 1 : 0);
+                }
+                int q_signed = int((qw_word >> (sub << 2u)) & 0xFu) - zp;
+                StickyAccI64 term = gptq_term_to_sticky_i64(q_signed, sc_fp16, act_raw16, is_fp16_act);
+                acc = sticky_merge_i64(acc, term);
+            }
+        }
+    }
+
+    if (tid < 128u) {
+        shared_partials[tid] = sticky_i64_pack_uvec4(acc);
+    }
+    barrier();
+
+    uint out_dt = gptq_out_dtype();
+    if (tid < 16u && global_row < num_rows) {
+        StickyAccI64 total = sticky_i64_unpack_uvec4(shared_partials[row_local]);
+        [[dont_unroll]] for (uint kl = 1u; kl < num_k_lanes; ++kl) {
+            StickyAccI64 p = sticky_i64_unpack_uvec4(shared_partials[(kl << 4u) + row_local]);
+            total = sticky_merge_i64(total, p);
+        }
+        if (out_dt == DTYPE_FP32) {
+            out_buf.data[assign_idx * gpc.out_row_stride_u32 + global_row] =
+                sticky_i64_to_fp32_rne(total);
+        } else if (out_dt == DTYPE_FP16) {
+            shared_out_bits16[row_local] = sticky_i64_to_fp16_rne(total);
+        } else {
+            shared_out_bits16[row_local] = sticky_i64_to_bf16_rne(total);
+        }
+    }
+    barrier();
+
+    if (out_dt != DTYPE_FP32 && tid < 8u) {
+        uint pair_row = (row_tile_idx << 4u) + (tid << 1u);
+        if (pair_row < num_rows) {
+            uint lo16 = shared_out_bits16[tid << 1u];
+            uint hi16 = ((pair_row + 1u) < num_rows) ? shared_out_bits16[(tid << 1u) + 1u] : 0u;
+            out_buf.data[assign_idx * gpc.out_row_stride_u32 + (pair_row >> 1u)] =
+                lo16 | (hi16 << 16u);
+        }
+    }
+}

@@ -4,7 +4,7 @@
 //! recorder, and timeline-semaphore submission engine (`engine/src/next_gen_runtime/vulkan_context.rs`).
 //!
 //! Built directly on `crate::backends::vulkan::{loader, device_caps, allocator, pipeline_cache,
-//! command_graph}` with `0` legacy `v0.4.0` launcher dependencies. Enforces `Core Rule 16`
+//! command_graph}` with `0` legacy launcher dependencies. Enforces `Core Rule 16`
 //! (`SpecId 0..5` + `require_subgroup_size_control`) and `ZERO_TO_ONE_SPEC.md` §6.2–§6.3
 //! (`Layouts A–D`, `112 B` `MatrixPushConstants`).
 //!
@@ -26,6 +26,7 @@ use crate::next_gen_runtime::abi::{
     nextgen_spec_constants_from_profile, MatrixPushConstants, NextGenLayoutKind,
     NEXTGEN_TENSOR_ALIGN_BYTES,
 };
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::ptr;
 use std::sync::{Arc, Mutex};
@@ -117,6 +118,7 @@ pub struct NextGenVulkanContext {
     pub base_spec: VulkanSpecConstants,
     pub allocator: Arc<VulkanSlabAllocator>,
     pub pipeline_cache: Arc<VulkanPipelineCache>,
+    fast_pipeline_cache: Mutex<HashMap<VulkanPipelineKey, Arc<VulkanComputePipeline>>>,
     pub descriptor_ring: Arc<VulkanDescriptorRing>,
     pub timeline: Arc<VulkanTimelineSemaphore>,
     pub command_pool: Arc<OwnedCommandPool>,
@@ -137,7 +139,7 @@ impl Drop for NextGenVulkanContext {
 
 impl NextGenVulkanContext {
     /// Initialize a clean Vulkan `1.3+` compute context and resolve the `gpu_vulkan/next_gen/bf16/bin`
-    /// `.spv` directory (`LSI4_NEXTGEN_SPV_DIR` override supported).
+    /// `.spv` directory (`BITLOCK_NEXTGEN_SPV_DIR` override supported).
     pub fn new() -> Result<Arc<Self>, String> {
         let instance = VkInstanceTable::create()?;
         let (physical_device, device, queue, caps, profile) = select_and_create_device(&instance)?;
@@ -155,7 +157,7 @@ impl NextGenVulkanContext {
             profile.clone(),
             None,
         )?;
-        let descriptor_ring = Arc::new(VulkanDescriptorRing::new(Arc::clone(&device), 32768, 6)?);
+        let descriptor_ring = Arc::new(VulkanDescriptorRing::new(Arc::clone(&device), 32768, 18)?);
         let timeline = VulkanTimelineSemaphore::new(Arc::clone(&device), 0)?;
 
         let pool_info = VkCommandPoolCreateInfo {
@@ -191,6 +193,7 @@ impl NextGenVulkanContext {
             base_spec,
             allocator,
             pipeline_cache,
+            fast_pipeline_cache: Mutex::new(HashMap::new()),
             descriptor_ring,
             timeline,
             command_pool,
@@ -206,7 +209,7 @@ impl NextGenVulkanContext {
 
     /// Resolve the compiled next-gen SPIR-V directory (`gpu_vulkan/next_gen/bf16/bin`).
     pub fn resolve_nextgen_spv_dir() -> PathBuf {
-        if let Ok(env_dir) = std::env::var("LSI4_NEXTGEN_SPV_DIR") {
+        if let Ok(env_dir) = std::env::var("BITLOCK_NEXTGEN_SPV_DIR") {
             let p = PathBuf::from(env_dir);
             if p.is_dir() {
                 return p;
@@ -234,8 +237,8 @@ impl NextGenVulkanContext {
     /// Estimated number of GPU compute units for `Split-K` planning (`64` on RDNA 4 `gfx1201`).
     #[inline]
     pub fn estimated_compute_units(&self) -> u32 {
-        // Fallback 64 CUs on discrete AMD RDNA 4; overridable via LSI4_VULKAN_CU_COUNT.
-        if let Ok(v) = std::env::var("LSI4_VULKAN_CU_COUNT") {
+        // Fallback 64 CUs on discrete AMD RDNA 4; overridable via BITLOCK_VULKAN_CU_COUNT.
+        if let Ok(v) = std::env::var("BITLOCK_VULKAN_CU_COUNT") {
             if let Ok(parsed) = v.parse::<u32>() {
                 if parsed >= 1 {
                     return parsed;
@@ -245,27 +248,12 @@ impl NextGenVulkanContext {
         64
     }
 
-    /// Load (or fetch from cache) a next-generation compute pipeline from `<spv_dir>/<shader_name>.spv`.
-    pub fn load_pipeline(
-        &self,
-        shader_name: &str,
-        layout_kind: NextGenLayoutKind,
-        local_size_x_override: Option<u32>,
-    ) -> Result<Arc<VulkanComputePipeline>, String> {
-        let spv_path = self.spv_dir.join(format!("{shader_name}.spv"));
-        self.load_pipeline_from_path(shader_name, &spv_path, layout_kind, local_size_x_override)
-    }
-
-    /// Load (or fetch from cache) a compute pipeline from an explicit `.spv` file path.
-    pub fn load_pipeline_from_path(
+    fn build_nextgen_pipeline_key(
         &self,
         shader_id: &str,
-        spv_path: &Path,
         layout_kind: NextGenLayoutKind,
         local_size_x_override: Option<u32>,
-    ) -> Result<Arc<VulkanComputePipeline>, String> {
-        let spv_bytes = std::fs::read(spv_path)
-            .map_err(|e| format!("failed to read SPIR-V {}: {e}", spv_path.display()))?;
+    ) -> VulkanPipelineKey {
         let max_inv = self.caps.max_compute_work_group_invocations.max(64);
         let spec = match local_size_x_override {
             Some(lx) => self.base_spec.with_local_size_x(lx.min(max_inv)),
@@ -278,7 +266,7 @@ impl NextGenVulkanContext {
         } else {
             None
         };
-        let key = VulkanPipelineKey {
+        VulkanPipelineKey {
             shader_id: shader_id.to_string(),
             entry_point: "main".to_string(),
             spec,
@@ -286,8 +274,71 @@ impl NextGenVulkanContext {
             push_constant_bytes: core::mem::size_of::<MatrixPushConstants>() as u32,
             bind_spec_constants: true,
             pin_subgroup_size: pin_sg,
-        };
-        self.pipeline_cache.get_or_create_pipeline_bytes(key, &spv_bytes)
+        }
+    }
+
+    /// Load (or fetch from cache) a next-generation compute pipeline by stem via `BITLOCK_NEXTGEN_SPV_DIR`
+    /// override first, then the unified `gpu_vulkan/shader_manifest.json`, then `<spv_dir>/<shader_name>.spv`.
+    pub fn load_pipeline(
+        &self,
+        shader_name: &str,
+        layout_kind: NextGenLayoutKind,
+        local_size_x_override: Option<u32>,
+    ) -> Result<Arc<VulkanComputePipeline>, String> {
+        let key = self.build_nextgen_pipeline_key(shader_name, layout_kind, local_size_x_override);
+        if let Some(cached) = self.fast_pipeline_cache.lock().unwrap().get(&key).cloned() {
+            return Ok(cached);
+        }
+        let filename = format!("{shader_name}.spv");
+        if let Ok(env_dir) = std::env::var("BITLOCK_NEXTGEN_SPV_DIR") {
+            let env_path = PathBuf::from(env_dir.trim()).join(&filename);
+            if env_path.is_file() {
+                return self.load_pipeline_from_path(
+                    shader_name,
+                    &env_path,
+                    layout_kind,
+                    local_size_x_override,
+                );
+            }
+        }
+        if let Ok(manifest) = crate::backends::vulkan::shader_manifest::ShaderManifest::global() {
+            if let Some(manifest_path) = manifest.resolve_shader_path(shader_name) {
+                if manifest_path.is_file() {
+                    return self.load_pipeline_from_path(
+                        shader_name,
+                        manifest_path,
+                        layout_kind,
+                        local_size_x_override,
+                    );
+                }
+            }
+        }
+        let primary_path = self.spv_dir.join(&filename);
+        self.load_pipeline_from_path(shader_name, &primary_path, layout_kind, local_size_x_override)
+    }
+
+    /// Load (or fetch from cache) a compute pipeline from an explicit `.spv` file path.
+    pub fn load_pipeline_from_path(
+        &self,
+        shader_id: &str,
+        spv_path: &Path,
+        layout_kind: NextGenLayoutKind,
+        local_size_x_override: Option<u32>,
+    ) -> Result<Arc<VulkanComputePipeline>, String> {
+        let key = self.build_nextgen_pipeline_key(shader_id, layout_kind, local_size_x_override);
+        if let Some(cached) = self.fast_pipeline_cache.lock().unwrap().get(&key).cloned() {
+            return Ok(cached);
+        }
+        let spv_bytes = std::fs::read(spv_path)
+            .map_err(|e| format!("failed to read SPIR-V {}: {e}", spv_path.display()))?;
+        let pipeline = self
+            .pipeline_cache
+            .get_or_create_pipeline_bytes(key.clone(), &spv_bytes)?;
+        self.fast_pipeline_cache
+            .lock()
+            .unwrap()
+            .insert(key, Arc::clone(&pipeline));
+        Ok(pipeline)
     }
 
     /// Load a RADV-verified `StickyAccI64` backbone/conv shader from `gpu_vulkan/bin/<name>_{full,core13}.spv`
@@ -308,11 +359,7 @@ impl NextGenVulkanContext {
         push_constant_bytes: u32,
         local_size_x_override: Option<u32>,
     ) -> Result<Arc<VulkanComputePipeline>, String> {
-        let bin_dir = VulkanPipelineCache::resolve_vulkan_bin_dir()?;
         let suffix = self.pipeline_cache.storage_profile_suffix();
-        let spv_path = bin_dir.join(format!("{shader_name}_{suffix}.spv"));
-        let spv_bytes = std::fs::read(&spv_path)
-            .map_err(|e| format!("failed to read backbone SPIR-V {}: {e}", spv_path.display()))?;
         let mut spec = VulkanSpecConstants::from_profile(&self.profile);
         let max_inv = self.caps.max_compute_work_group_invocations.max(64);
         if let Some(lx) = local_size_x_override {
@@ -334,7 +381,20 @@ impl NextGenVulkanContext {
             bind_spec_constants: true,
             pin_subgroup_size: pin_sg,
         };
-        self.pipeline_cache.get_or_create_pipeline_bytes(key, &spv_bytes)
+        if let Some(cached) = self.fast_pipeline_cache.lock().unwrap().get(&key).cloned() {
+            return Ok(cached);
+        }
+        let spv_path = VulkanPipelineCache::resolve_entrypoint_spv_path(shader_name, suffix)?;
+        let spv_bytes = std::fs::read(&spv_path)
+            .map_err(|e| format!("failed to read backbone SPIR-V {}: {e}", spv_path.display()))?;
+        let pipeline = self
+            .pipeline_cache
+            .get_or_create_pipeline_bytes(key.clone(), &spv_bytes)?;
+        self.fast_pipeline_cache
+            .lock()
+            .unwrap()
+            .insert(key, Arc::clone(&pipeline));
+        Ok(pipeline)
     }
 
     /// Allocate a dedicated descriptor ring (e.g. for static startup-cached burst command graphs
@@ -343,7 +403,7 @@ impl NextGenVulkanContext {
         Ok(Arc::new(VulkanDescriptorRing::new(
             Arc::clone(&self.device),
             max_sets.max(256),
-            6,
+            18,
         )?))
     }
 
@@ -816,8 +876,8 @@ impl<'a> NextGenCommandRecorder<'a> {
         )
     }
 
-    /// Bind a pipeline, up to `8` SSBO bindings, arbitrary push-constant bytes (`<= 128 B`),
-    /// and record `vkCmdDispatchIndirect`.
+    /// Bind a pipeline, up to `32` push-descriptor SSBO bindings (or descriptor-ring fallback),
+    /// arbitrary push-constant bytes (`<= 128 B`), and record `vkCmdDispatchIndirect`.
     pub fn dispatch_indirect_raw_pc(
         &mut self,
         pipeline: &VulkanComputePipeline,
@@ -855,8 +915,8 @@ impl<'a> NextGenCommandRecorder<'a> {
         )
     }
 
-    /// Bind a pipeline, up to `8` SSBO bindings, arbitrary push-constant bytes (`<= 128 B`),
-    /// and record `vkCmdDispatch(group_x, group_y, group_z)`.
+    /// Bind a pipeline, up to `32` push-descriptor SSBO bindings (or descriptor-ring fallback),
+    /// arbitrary push-constant bytes (`<= 128 B`), and record `vkCmdDispatch(group_x, group_y, group_z)`.
     pub fn dispatch_raw_pc(
         &mut self,
         pipeline: &VulkanComputePipeline,
@@ -893,7 +953,8 @@ impl<'a> NextGenCommandRecorder<'a> {
                 VK_PIPELINE_BIND_POINT_COMPUTE,
                 pipeline.pipeline,
             );
-            if pipeline.uses_push_descriptors && bindings.len() <= 8 {
+            const MAX_STACK_PUSH_BINDINGS: usize = 32;
+            if pipeline.uses_push_descriptors && bindings.len() <= MAX_STACK_PUSH_BINDINGS {
                 let push_fn = self.ctx.device.cmd_push_descriptor_set_khr.ok_or_else(|| {
                     "pipeline uses push descriptors but vkCmdPushDescriptorSetKHR is null"
                         .to_string()
@@ -902,7 +963,7 @@ impl<'a> NextGenCommandRecorder<'a> {
                     buffer: VK_NULL_HANDLE,
                     offset: 0,
                     range: 0,
-                }; 8];
+                }; MAX_STACK_PUSH_BINDINGS];
                 let mut writes = [VkWriteDescriptorSet {
                     s_type: VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
                     p_next: ptr::null(),
@@ -914,7 +975,7 @@ impl<'a> NextGenCommandRecorder<'a> {
                     p_image_info: ptr::null(),
                     p_buffer_info: ptr::null(),
                     p_texel_buffer_view: ptr::null(),
-                }; 8];
+                }; MAX_STACK_PUSH_BINDINGS];
                 for (i, b) in bindings.iter().enumerate() {
                     buf_infos[i] = VkDescriptorBufferInfo {
                         buffer: b.buffer,
@@ -932,6 +993,12 @@ impl<'a> NextGenCommandRecorder<'a> {
                     bindings.len() as u32,
                     writes.as_ptr(),
                 );
+            } else if pipeline.uses_push_descriptors {
+                return Err(format!(
+                    "push-descriptor binding count {} exceeds stack limit {}",
+                    bindings.len(),
+                    MAX_STACK_PUSH_BINDINGS
+                ));
             } else {
                 let raw_tuples: Vec<(VkBuffer, u64, u64)> = bindings
                     .iter()

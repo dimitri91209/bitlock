@@ -1,0 +1,281 @@
+// SPDX-License-Identifier: Apache-2.0
+// Tier B OpSDot Fused 1-Pass 8x-K-Parallel Multi-Token Verify GEMM (N = 2..16)
+// for FormatId::Nvfp4E2M1Delta4Scales (9).
+//   - Unpacks each 560 B NVFP4 tile ONCE per (k_slot, k_half, row_local) and dots against
+//     up to 4 tokens simultaneously (gl_WorkGroupID.z = 4-token tile), writing BF16 directly
+//     to out_buf in 1 single dispatch (0 Split-K partials, 0 epilogue pass, 2,048 B LDS).
+//   - 100% bit-exact StickyAccI64 (`0` OpTypeFloat, `0` Int64, `0` u128), subgroup-agnostic
+//     across S in {8, 16, 32, 64} and SpecId 5 local_size_x in {64, 128, 256}.
+//   Used by: engine/src/next_gen_runtime/nvfp4_e2m1_delta4_scales/
+//   Calls:   sticky_i64_uvec2.glsl, nvfp4_e2m1_delta4_scales_abi.glsl
+#version 460
+#extension GL_KHR_shader_subgroup_basic      : require
+#extension GL_KHR_shader_subgroup_shuffle    : require
+#extension GL_EXT_integer_dot_product        : require
+#extension GL_EXT_control_flow_attributes    : require
+
+#include "sticky_i64_uvec2.glsl"
+#define NEXTGEN_NVFP4_NEED_STICKY64
+#include "nvfp4_e2m1_delta4_scales_abi.glsl"
+
+NEXTGEN_DECLARE_LOCAL_SIZE_1D();
+
+layout(std430, binding = 0) readonly  buffer PrimaryWeightBuffer    { uint data[]; } primary_weight_buf;
+layout(std430, binding = 1) readonly  buffer SecondaryWeightBuffer  { uint data[]; } secondary_weight_buf;
+layout(std430, binding = 2) readonly  buffer SlicedActivationBuffer { uint data[]; } activation_buf;
+layout(std430, binding = 3) readonly  buffer BiasScaleBuffer        { uint data[]; } bias_buf;
+layout(std430, binding = 4) writeonly buffer OutputBuffer           { uint data[]; } out_buf;
+layout(std430, binding = 5) readonly  buffer AuxiliaryIndexBuffer   { uint data[]; } aux_index_buf;
+
+// Reused across the <= 4 tokens in this 4-token tile (2,048 B LDS).
+shared uvec4 smem_acc[8u * 16u];
+
+uint lookup_wide_scale_row_buf1(uint tile_idx, uint row_local) {
+    uint key = (tile_idx << 4u) | row_local;
+    uint lo  = 0u;
+    uint hi  = pc.wide_scale_exception_count;
+    [[dont_unroll]] while (lo < hi) {
+        uint mid = lo + ((hi - lo) >> 1u);
+        uint ek  = primary_weight_buf.data[pc.wide_scale_table_u32 + (mid << 1u)];
+        if (ek == key) return primary_weight_buf.data[pc.wide_scale_table_u32 + (mid << 1u) + 1u];
+        if (ek < key) lo = mid + 1u; else hi = mid;
+    }
+    return 0xFFFFFFFFu;
+}
+
+void main() {
+    uint row_tile_idx  = gl_WorkGroupID.x;
+    uint tok4_tile_idx = gl_WorkGroupID.z;
+    if (row_tile_idx >= pc.num_m_tiles) return;
+
+    uint tok_base = tok4_tile_idx << 2u;
+    if (tok_base >= pc.N) return;
+    uint valid_toks = min(4u, pc.N - tok_base);
+
+    uint tid         = gl_LocalInvocationID.x;
+    uint num_k_slots = max(SPEC_LOCAL_SIZE_X >> 5u, 1u);
+    uint k_slot      = tid >> 5u;
+    uint lane32      = tid & 31u;
+    uint k_half      = lane32 >> 4u;
+    uint row_local   = lane32 & 15u;
+    uint global_row  = row_tile_idx * 16u + row_local;
+    bool row_valid   = (global_row < pc.M);
+    bool has_wide    = (pc.nvfp4_header_flags & NVFP4_FLAG_HAS_WIDE_SCALES) != 0u;
+    bool has_bias    = (pc.flags & PC_FLAG_HAS_BIAS) != 0u;
+
+    uint tile_row_off = row_tile_idx * pc.num_blk64;
+
+    uvec3 acc0 = uvec3(0u, 0u, 0u);
+    uvec3 acc1 = uvec3(0u, 0u, 0u);
+    uvec3 acc2 = uvec3(0u, 0u, 0u);
+    uvec3 acc3 = uvec3(0u, 0u, 0u);
+
+    [[dont_unroll]] for (uint blk = k_slot; blk < pc.num_blk64; blk += num_k_slots) {
+        if (!row_valid) continue;
+
+        uint tile_idx   = tile_row_off + blk;
+        uint tile_b1    = pc.buf1_tiles_data_u32 + tile_idx * NVFP4_BUF1_TILE_STRIDE_U32;
+        uint tile_b2    = pc.buf2_tiles_data_u32 + tile_idx * NVFP4_BUF2_TILE_STRIDE_U32;
+
+        uint half_off   = k_half * 16u + row_local;
+        uint p1a_base   = tile_b1 + (half_off << 1u);
+        uint p1a_g0     = primary_weight_buf.data[p1a_base + 0u];
+        uint p1a_g1     = primary_weight_buf.data[p1a_base + 1u];
+        uint p1b_word   = primary_weight_buf.data[tile_b1 + 64u + half_off];
+        uint p2_word    = secondary_weight_buf.data[tile_b2 + half_off];
+
+        uint raw4_scales = 0xFFFFFFFFu;
+        if (has_wide) {
+            uint bmp_word = primary_weight_buf.data[pc.wide_scale_bitmap_u32 + (tile_idx >> 5u)];
+            if (((bmp_word >> (tile_idx & 31u)) & 1u) != 0u) {
+                raw4_scales = lookup_wide_scale_row_buf1(tile_idx, row_local);
+            }
+        }
+        if (raw4_scales == 0xFFFFFFFFu) {
+            uint quad  = row_local >> 2u;
+            uint sbase = tile_b1 + 96u + quad * 3u;
+            uint w24   = nvfp4_extract_row_scale24(
+                primary_weight_buf.data[sbase + 0u],
+                primary_weight_buf.data[sbase + 1u],
+                primary_weight_buf.data[sbase + 2u],
+                row_local & 3u
+            );
+            raw4_scales = nvfp4_unpack_delta4_to_raw4(w24);
+        }
+
+        [[dont_unroll]] for (uint g_loc = 0u; g_loc < 2u; ++g_loc) {
+            uint grp_idx = (k_half << 1u) + g_loc;
+            uint sbyte   = (raw4_scales >> (grp_idx << 3u)) & 0xFFu;
+            uint s_sign, s_sig4;
+            int  s_eff_exp;
+            nvfp4_decode_f8_e4m3_scale(sbyte, s_sign, s_sig4, s_eff_exp);
+            if (s_sig4 == 0u) continue;
+
+            // Unpack the 16 E2M1 weights ONCE and reuse across all <= 4 tokens!
+            uint p1a_w = (g_loc == 0u) ? p1a_g0 : p1a_g1;
+            uint p1b_h = (p1b_word >> (g_loc << 4u)) & 0xFFFFu;
+            uint p2_h  = (p2_word  >> (g_loc << 4u)) & 0xFFFFu;
+
+            uint wq0 = nvfp4_pack4_e2m1_twice_s8(p1a_w, p1b_h, p2_h,  0u);
+            uint wq1 = nvfp4_pack4_e2m1_twice_s8(p1a_w, p1b_h, p2_h,  4u);
+            uint wq2 = nvfp4_pack4_e2m1_twice_s8(p1a_w, p1b_h, p2_h,  8u);
+            uint wq3 = nvfp4_pack4_e2m1_twice_s8(p1a_w, p1b_h, p2_h, 12u);
+
+            uint goff = (k_half << 3u) + (g_loc << 2u);
+
+            [[dont_unroll]] for (uint lt = 0u; lt < valid_toks; ++lt) {
+                uint blk_idx     = (pc.token_offset + tok_base + lt) * pc.num_blk64 + blk;
+                uint act_b0_base = blk_idx * B0_BLK_STRIDE_U32;
+                uint act_flags   = activation_buf.data[act_b0_base + B0_OFF_HDR_U32 + 1u];
+                if ((act_flags & ACT_FLAG_IS_ALL_ZERO) != 0u) continue;
+
+                int  act_exp  = int(activation_buf.data[act_b0_base + B0_OFF_HDR_U32 + 0u]);
+                bool has_b1   = (act_flags & ACT_FLAG_HAS_B1) != 0u;
+                bool has_cold = (act_flags & ACT_FLAG_HAS_COLD) != 0u;
+
+                uvec3 cur_pk = (lt == 0u) ? acc0 : ((lt == 1u) ? acc1 : ((lt == 2u) ? acc2 : acc3));
+
+                int d_hi = dotPacked4x8EXT(int(wq0), int(activation_buf.data[act_b0_base + B0_OFF_HI_U32 + goff + 0u]))
+                         + dotPacked4x8EXT(int(wq1), int(activation_buf.data[act_b0_base + B0_OFF_HI_U32 + goff + 1u]))
+                         + dotPacked4x8EXT(int(wq2), int(activation_buf.data[act_b0_base + B0_OFF_HI_U32 + goff + 2u]))
+                         + dotPacked4x8EXT(int(wq3), int(activation_buf.data[act_b0_base + B0_OFF_HI_U32 + goff + 3u]));
+                int d_lo = dotPacked4x8EXT(int(wq0), int(activation_buf.data[act_b0_base + B0_OFF_LO_U32 + goff + 0u]))
+                         + dotPacked4x8EXT(int(wq1), int(activation_buf.data[act_b0_base + B0_OFF_LO_U32 + goff + 1u]))
+                         + dotPacked4x8EXT(int(wq2), int(activation_buf.data[act_b0_base + B0_OFF_LO_U32 + goff + 2u]))
+                         + dotPacked4x8EXT(int(wq3), int(activation_buf.data[act_b0_base + B0_OFF_LO_U32 + goff + 3u]));
+                int scaled16 = ((d_hi << 8) + d_lo) * int(s_sig4);
+                if (s_sign != 0u) scaled16 = -scaled16;
+                if (scaled16 != 0) {
+                    uvec2 s64 = s64_from_i32(scaled16);
+                    int t_exp = s_eff_exp + act_exp - 152;
+                    uvec3 nxt_pk;
+                    if (sticky_i64_try_merge_signed_fast(cur_pk, s64, t_exp, true, nxt_pk)) {
+                        cur_pk = sticky_i64_pack_uvec3(sticky_merge_i64(sticky_i64_unpack_any_uvec3(cur_pk), sticky_i64_from_s64_lt48(s64, t_exp)));
+                    } else {
+                        cur_pk = nxt_pk;
+                    }
+                }
+
+                if (has_b1) {
+                    uint b1_base = pc.act_b1_or_rem_u32 + blk_idx * B1_BLK_STRIDE_U32;
+                    int b1_hi = dotPacked4x8EXT(int(wq0), int(activation_buf.data[b1_base + B1_OFF_HI_U32 + goff + 0u]))
+                              + dotPacked4x8EXT(int(wq1), int(activation_buf.data[b1_base + B1_OFF_HI_U32 + goff + 1u]))
+                              + dotPacked4x8EXT(int(wq2), int(activation_buf.data[b1_base + B1_OFF_HI_U32 + goff + 2u]))
+                              + dotPacked4x8EXT(int(wq3), int(activation_buf.data[b1_base + B1_OFF_HI_U32 + goff + 3u]));
+                    int b1_lo = dotPacked4x8EXT(int(wq0), int(activation_buf.data[b1_base + B1_OFF_LO_U32 + goff + 0u]))
+                              + dotPacked4x8EXT(int(wq1), int(activation_buf.data[b1_base + B1_OFF_LO_U32 + goff + 1u]))
+                              + dotPacked4x8EXT(int(wq2), int(activation_buf.data[b1_base + B1_OFF_LO_U32 + goff + 2u]))
+                              + dotPacked4x8EXT(int(wq3), int(activation_buf.data[b1_base + B1_OFF_LO_U32 + goff + 3u]));
+                    int s16_b1 = ((b1_hi << 8) + b1_lo) * int(s_sig4);
+                    if (s_sign != 0u) s16_b1 = -s16_b1;
+                    if (s16_b1 != 0) {
+                        uvec2 s64 = s64_from_i32(s16_b1);
+                        int t_exp = s_eff_exp + act_exp - 160;
+                        uvec3 nxt_pk;
+                        if (sticky_i64_try_merge_signed_fast(cur_pk, s64, t_exp, true, nxt_pk)) {
+                            cur_pk = sticky_i64_pack_uvec3(sticky_merge_i64(sticky_i64_unpack_any_uvec3(cur_pk), sticky_i64_from_s64_lt48(s64, t_exp)));
+                        } else {
+                            cur_pk = nxt_pk;
+                        }
+                    }
+                }
+
+                if (has_cold) {
+                    uint cold_m32 = activation_buf.data[act_b0_base + B0_OFF_HDR_U32 + 2u + k_half];
+                    uint cold_g   = (cold_m32 >> (g_loc << 4u)) & 0xFFFFu;
+                    uint xt_base  = pc.act_xT_u32 + blk_idx * XT_BLK_STRIDE_U32 + XT_OFF_RAW16_U32;
+                    [[dont_unroll]] while (cold_g != 0u) {
+                        uint elem = uint(findLSB(cold_g));
+                        cold_g &= (cold_g - 1u);
+                        int qw = nvfp4_decode_e2m1_twice(
+                            (((p1a_w >> (elem << 1u)) & 3u) << 2u) | (((p1b_h >> elem) & 1u) << 1u) | ((p2_h >> elem) & 1u)
+                        );
+                        uint col_in_blk = (grp_idx << 4u) + elem;
+                        uint raw_pair   = activation_buf.data[xt_base + (col_in_blk >> 1u)];
+                        uint x_bf16     = (raw_pair >> ((col_in_blk & 1u) << 4u)) & 0xFFFFu;
+                        uint x_exp      = (x_bf16 >> 7u) & 0xFFu;
+                        uint x_mant     = x_bf16 & 0x7Fu;
+                        if (qw == 0) {
+                            if (x_exp == 0xFFu) {
+                                StickyAccI64 cur = sticky_i64_unpack_any_uvec3(cur_pk);
+                                cur.flags |= STICKY64_FLAG_NAN;
+                                cur_pk = sticky_i64_pack_uvec3(cur);
+                            }
+                            continue;
+                        }
+                        if (x_exp == 0u && x_mant == 0u) continue;
+                        int w_int  = qw * int(s_sig4);
+                        if (s_sign != 0u) w_int = -w_int;
+                        uint w_neg = uint(w_int < 0);
+                        uint w_mag = uint(abs(w_int));
+                        StickyAccI64 cur = sticky_i64_unpack_any_uvec3(cur_pk);
+                        if (x_exp == 0xFFu) {
+                            StickyAccI64 nf = sticky_i64_from_bf16_bits(x_bf16);
+                            if (w_neg != 0u && ((nf.flags & (STICKY64_FLAG_POS_INF | STICKY64_FLAG_NEG_INF)) != 0u)) {
+                                nf.flags ^= (STICKY64_FLAG_POS_INF | STICKY64_FLAG_NEG_INF);
+                            }
+                            cur = sticky_merge_i64(cur, nf);
+                        } else {
+                            uint x_sig = (x_exp == 0u) ? x_mant : (0x80u | x_mant);
+                            int  x_e2  = (x_exp == 0u) ? -133 : (int(x_exp) - 134);
+                            StickyAccI64 ct;
+                            ct.mag   = uvec2(w_mag * x_sig, 0u);
+                            ct.exp2  = (s_eff_exp - 11) + x_e2;
+                            ct.flags = (w_neg ^ ((x_bf16 >> 15u) & 1u)) | STICKY64_FLAG_NONZERO;
+                            cur = sticky_merge_i64(cur, ct);
+                        }
+                        cur_pk = sticky_i64_pack_uvec3(cur);
+                    }
+                }
+
+                if (lt == 0u) acc0 = cur_pk;
+                else if (lt == 1u) acc1 = cur_pk;
+                else if (lt == 2u) acc2 = cur_pk;
+                else acc3 = cur_pk;
+            }
+        }
+    }
+
+    // Reduce each token in [0 .. valid_toks) across k_half & k_slot via LDS and write BF16 directly!
+    [[dont_unroll]] for (uint lt = 0u; lt < valid_toks; ++lt) {
+        StickyAccI64 acc = sticky_i64_unpack_any_uvec3(
+            (lt == 0u) ? acc0 : ((lt == 1u) ? acc1 : ((lt == 2u) ? acc2 : acc3))
+        );
+        if (k_half == 1u) {
+            smem_acc[k_slot * 16u + row_local] = uvec4(acc.mag.x, acc.mag.y, uint(acc.exp2), acc.flags);
+        }
+        barrier();
+        if (k_half == 0u) {
+            uvec4 p = smem_acc[k_slot * 16u + row_local];
+            acc = sticky_merge_i64(acc, StickyAccI64(p.xy, int(p.z), p.w));
+            smem_acc[k_slot * 16u + row_local] = uvec4(acc.mag.x, acc.mag.y, uint(acc.exp2), acc.flags);
+        }
+        barrier();
+
+        if (tid < 16u) {
+            uvec4 p0 = smem_acc[tid];
+            StickyAccI64 tot = StickyAccI64(p0.xy, int(p0.z), p0.w);
+            [[dont_unroll]] for (uint s = 1u; s < num_k_slots; ++s) {
+                uvec4 ps = smem_acc[s * 16u + tid];
+                tot = sticky_merge_i64(tot, StickyAccI64(ps.xy, int(ps.z), ps.w));
+            }
+            uint out_row = row_tile_idx * 16u + tid;
+            uint out_u16 = 0u;
+            if (out_row < pc.M) {
+                tot = nvfp4_apply_f32_scale_sticky_i64(tot, pc.weight_global_scale_inv_f32_bits);
+                if (has_bias) {
+                    uint bw  = bias_buf.data[pc.bias_word_offset + (out_row >> 1u)];
+                    uint b16 = (bw >> ((out_row & 1u) << 4u)) & 0xFFFFu;
+                    tot = sticky_merge_i64(tot, sticky_i64_from_bf16_bits(b16));
+                }
+                out_u16 = nvfp4_sticky_i64_to_bf16_rne(tot);
+            }
+            uint peer_u16 = subgroupShuffleXor(out_u16, 1u);
+            if ((tid & 1u) == 0u && out_row < pc.M) {
+                out_buf.data[(pc.token_offset + tok_base + lt) * pc.out_row_stride_u32 + row_tile_idx * 8u + (tid >> 1u)] =
+                    (out_u16 & 0xFFFFu) | ((peer_u16 & 0xFFFFu) << 16u);
+            }
+        }
+        barrier();
+    }
+}

@@ -1,0 +1,59 @@
+// SPDX-License-Identifier: Apache-2.0
+// IEEE-754 Non-Finite (±Inf / NaN) Epilogue Patcher for FormatId::Fp32SevenOctaveSplitDraft (12).
+//   - Dispatched ONLY when `BUF1_FLAG_HAS_NONFINITE` is set (0 overhead on all finite checkpoints).
+//   - Dynamic SpecId 0..5 sizing (Core Rule 16), 0 OpTypeFloat, 0 OpCapability Int64, 0 spills.
+#version 460
+#extension GL_KHR_shader_subgroup_basic   : require
+#extension GL_EXT_control_flow_attributes : require
+
+#include "subtractive_seven_octave_abi.glsl"
+#include "sticky_u128_uvec4.glsl"
+
+NEXTGEN_DECLARE_LOCAL_SIZE_1D();
+
+// Layout B (6 SSBOs)
+layout(std430, binding = 0) readonly  buffer PrimaryWeightBuffer  { uint data[]; } primary_weight_buf;
+layout(std430, binding = 1) readonly  buffer UnusedBuf1           { uint data[]; } unused_buf1;
+layout(std430, binding = 2) readonly  buffer RawActivationBuffer  { uint data[]; } act_buf;
+layout(std430, binding = 3) readonly  buffer UnusedBuf3           { uint data[]; } unused_buf3;
+layout(std430, binding = 4) buffer           OutputBuffer         { uint data[]; } out_buf;
+layout(std430, binding = 5) readonly  buffer AuxiliaryIndexBuffer { uint data[]; } aux_buf;
+
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    uint tok = gl_WorkGroupID.y;
+    if (tok >= pc.N) return;
+
+    uint nf_off = pc.nonfinite_table_word_off;
+    if (nf_off == 0xFFFFFFFFu) return;
+    uint count = primary_weight_buf.data[nf_off];
+    if (idx >= count) return;
+
+    uint base   = nf_off + 1u + idx * 3u;
+    uint row    = primary_weight_buf.data[base + 0u];
+    uint col    = primary_weight_buf.data[base + 1u];
+    uint w_bits = primary_weight_buf.data[base + 2u];
+    if (row >= pc.M || col >= pc.K) return;
+
+    uint a_stride = (pc.act_xT_u32 != 0u) ? pc.act_xT_u32 : pc.K;
+    uint a_bits   = act_buf.data[(pc.token_offset + tok) * a_stride + col];
+
+    uint w_man = w_bits & 0x7FFFFFu;
+    uint a_exp = (a_bits >> 23u) & 0xFFu;
+    uint a_man = a_bits & 0x7FFFFFu;
+    bool a_z   = (a_exp == 0u && a_man == 0u);
+    bool a_nan = (a_exp == 0xFFu && a_man != 0u);
+    uint sgn   = ((w_bits ^ a_bits) >> 31u) & 1u;
+
+    uint nf_out;
+    if (w_man != 0u || a_nan || a_z) {
+        nf_out = 0x7FC00000u; // qNaN
+    } else {
+        nf_out = (sgn != 0u) ? 0xFF800000u : 0x7F800000u;
+    }
+
+    uint out_idx = (pc.token_offset + tok) * pc.out_row_stride_u32 + row;
+    StickySuperAccI128 cur = sticky_u128_from_fp32_bits(out_buf.data[out_idx]);
+    StickySuperAccI128 nf_term = sticky_u128_from_fp32_bits(nf_out);
+    out_buf.data[out_idx] = sticky_u128_to_fp32_rne(sticky_u128_merge(cur, nf_term));
+}

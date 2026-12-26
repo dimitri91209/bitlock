@@ -1,0 +1,158 @@
+// SPDX-License-Identifier: Apache-2.0
+// Dedicated Single-Purpose Draft Stage A `act_preslice_fp16_draft.comp`
+//   (Format 11 Fp16SubtractiveFourOctave, Layout A, 112 B PC, SpecId 0..5)
+//   Used by: engine/src/next_gen_runtime/subtractive_seven_octave/draft_dispatch.rs (FP16 N=1 Draft)
+//   Calls:   common_abi.glsl, fp16_subtractive_four_octave_common.glsl
+//   Architecture (Core Rules 1, 2, 4, 14, 16):
+//     - 100% Pure Integer Core Vulkan 1.3 (0 OpTypeFloat, 0 OpUDiv, 0 Int64, 0 LUTs).
+//     - Subgroup-agnostic across S in {8, 16, 32, 64}, local_x in {64, 128, 256}, LDS <= 256 B, VGPRs <= 32.
+//     - Emits compact B0_BLK_STRIDE_U32 = 36u per (tok, blk64):
+//         [0]      block_max_exp (normalized FP16 effective_exp in [-9..30] + col_shift)
+//         [1]      window_flags (ACT_FLAG_IS_ALL_ZERO when all finite lanes in block are zero)
+//         [2..3]   cold_mask_lo / cold_mask_hi (non-finite exp == 31 lanes)
+//         [4..19]  B0_HI (16 u32 = 64 x SINT8 in [-127..+127], 7-octave top quantization:
+//                  mag_hi = mant11 >> (exp_delta + 4), representing b_hi * 2^(block_max_exp - 21))
+#version 460
+#extension GL_KHR_shader_subgroup_basic      : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_ballot     : require
+#extension GL_KHR_shader_subgroup_shuffle    : require
+#extension GL_EXT_control_flow_attributes    : require
+
+#include "common_abi.glsl"
+#include "fp16_subtractive_four_octave_common.glsl"
+
+NEXTGEN_DECLARE_LOCAL_SIZE_1D();
+
+// Layout A (ActivationPreSliceLayout, 4 SSBOs)
+layout(std430, binding = 0) readonly  buffer InputActBuf  { uint data[]; } in_act;
+layout(std430, binding = 1) readonly  buffer ColShiftBuf  { uint data[]; } col_shift_buf;
+layout(std430, binding = 2) writeonly buffer SlicedActBuf { uint data[]; } out_sliced;
+layout(std430, binding = 3)           buffer UnusedAuxBuf { uint data[]; } unused_aux;
+
+shared int  smem_sg_max[32];
+shared uint smem_sg_or[64];
+
+const int NEG_INF_EXP = -1000000;
+
+uint pack_four_lanes_u8(uint lane_byte) {
+    uint byte0 = lane_byte;
+    uint byte1 = subgroupShuffleXor(lane_byte, 1u);
+    uint byte2 = subgroupShuffleXor(lane_byte, 2u);
+    uint byte3 = subgroupShuffleXor(lane_byte, 3u);
+    return byte0 | (byte1 << 8u) | (byte2 << 16u) | (byte3 << 24u);
+}
+
+void main() {
+    uint group_k_blocks  = pc_stage_a_group_k_blocks();
+    uint group_idx       = gl_WorkGroupID.x;
+    uint tok             = gl_WorkGroupID.y;
+    uint group_blk_start = group_idx * group_k_blocks;
+    if (group_blk_start >= pc.num_blk64 || tok >= pc.N) return;
+    uint group_blk_end   = min(group_blk_start + group_k_blocks, pc.num_blk64);
+
+    uint tid           = gl_LocalInvocationID.x;
+    uint sg_id         = gl_SubgroupID;
+    uint num_sg        = gl_NumSubgroups;
+    bool has_col_shift = (pc.flags & PC_FLAG_HAS_COL_SHIFT) != 0u;
+    uint in_tok_base   = (pc.token_offset + tok) * pc.out_row_stride_u32;
+
+    [[dont_unroll]] for (uint blk = group_blk_start; blk < group_blk_end; ++blk) {
+        int  lane_exp_sh          = NEG_INF_EXP;
+        uint lane_mant11          = 0u;
+        uint lane_sign            = 0u;
+        bool lane_is_finite_norm  = false;
+        bool lane_is_cold         = false;
+
+        if (tid < 64u) {
+            uint col_idx = (blk << 6u) + tid;
+            if (col_idx < pc.K) {
+                uint packed_word = in_act.data[in_tok_base + (col_idx >> 1u)];
+                uint raw16       = (packed_word >> ((col_idx & 1u) << 4u)) & 0xFFFFu;
+                uint raw_exp     = (raw16 >> 10u) & 0x1Fu;
+                uint raw_mant    = raw16 & 0x3FFu;
+                lane_sign        = (raw16 >> 15u) & 1u;
+                if (raw_exp == 31u) {
+                    lane_is_cold = true;
+                } else if ((raw_exp | raw_mant) != 0u) {
+                    int norm_exp;
+                    uint norm_mant;
+                    normalize_finite_nonzero_fp16(raw16, norm_exp, norm_mant);
+                    int col_shift_val = has_col_shift
+                        ? unpack_i8_from_u32(col_shift_buf.data[col_idx >> 2u], col_idx & 3u)
+                        : 0;
+                    lane_exp_sh         = norm_exp + col_shift_val;
+                    lane_mant11         = norm_mant;
+                    lane_is_finite_norm = true;
+                }
+            }
+        }
+
+        int sg_max = subgroupMax(lane_exp_sh);
+        int block_max_exp = sg_max;
+        if (SPEC_SG_SIZE < 64u) {
+            if (subgroupElect()) {
+                smem_sg_max[sg_id] = sg_max;
+            }
+            barrier();
+            block_max_exp = NEG_INF_EXP;
+            [[dont_unroll]] for (uint s = 0u; s < num_sg; ++s) {
+                block_max_exp = max(block_max_exp, smem_sg_max[s]);
+            }
+        }
+
+        uint cold_lo = (tid < 32u && lane_is_cold) ? (1u << tid) : 0u;
+        uint cold_hi = (tid >= 32u && tid < 64u && lane_is_cold) ? (1u << (tid - 32u)) : 0u;
+        uint sg_cold_lo = subgroupOr(cold_lo);
+        uint sg_cold_hi = subgroupOr(cold_hi);
+        uint total_cold_lo = sg_cold_lo;
+        uint total_cold_hi = sg_cold_hi;
+        if (SPEC_SG_SIZE < 64u) {
+            if (subgroupElect()) {
+                smem_sg_or[sg_id * 2u + 0u] = sg_cold_lo;
+                smem_sg_or[sg_id * 2u + 1u] = sg_cold_hi;
+            }
+            barrier();
+            total_cold_lo = 0u;
+            total_cold_hi = 0u;
+            [[dont_unroll]] for (uint s = 0u; s < num_sg; ++s) {
+                total_cold_lo |= smem_sg_or[s * 2u + 0u];
+                total_cold_hi |= smem_sg_or[s * 2u + 1u];
+            }
+        }
+
+        bool is_all_zero = (block_max_exp == NEG_INF_EXP);
+        if (is_all_zero) {
+            block_max_exp = 0;
+        }
+        uint out_base = (tok * pc.num_blk64 + blk) * B0_BLK_STRIDE_U32;
+        if (tid == 0u) {
+            uint win_flags = (is_all_zero && (total_cold_lo | total_cold_hi) == 0u)
+                           ? ACT_FLAG_IS_ALL_ZERO
+                           : (((total_cold_lo | total_cold_hi) != 0u) ? ACT_FLAG_HAS_COLD : 0u);
+            out_sliced.data[out_base + B0_OFF_HDR_U32 + 0u] = uint(block_max_exp);
+            out_sliced.data[out_base + B0_OFF_HDR_U32 + 1u] = win_flags;
+            out_sliced.data[out_base + B0_OFF_HDR_U32 + 2u] = total_cold_lo;
+            out_sliced.data[out_base + B0_OFF_HDR_U32 + 3u] = total_cold_hi;
+        }
+
+        if (tid < 64u) {
+            int b_hi = 0;
+            if (lane_is_finite_norm) {
+                int exp_delta = block_max_exp - lane_exp_sh;
+                if (exp_delta >= 0 && exp_delta <= 6) {
+                    uint mag_hi = lane_mant11 >> uint(exp_delta + 4);
+                    int  sm     = -int(lane_sign);
+                    b_hi        = (int(mag_hi) ^ sm) - sm;
+                }
+            }
+            uint packed_b_hi = pack_four_lanes_u8(uint(b_hi) & 0xFFu);
+            if ((tid & 3u) == 0u) {
+                out_sliced.data[out_base + B0_OFF_HI_U32 + (tid >> 2u)] = packed_b_hi;
+            }
+        }
+        if (SPEC_SG_SIZE < 64u && (blk + 1u) < group_blk_end) {
+            barrier();
+        }
+    }
+}

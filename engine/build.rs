@@ -35,6 +35,15 @@ fn extract_lock_version(lock_text: &str, crate_name: &str) -> Option<String> {
 
 fn main() {
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap_or_default());
+    let version_path = manifest_dir.join("..").join("VERSION");
+    println!("cargo:rerun-if-changed={}", version_path.display());
+    let bitlock_version = fs::read_to_string(&version_path)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.0.0".to_string()));
+    println!("cargo:rustc-env=BITLOCK_VERSION={}", bitlock_version);
+
     let lock_path = manifest_dir.join("Cargo.lock");
     println!("cargo:rerun-if-changed={}", lock_path.display());
 

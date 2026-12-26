@@ -1,0 +1,92 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 BitLock Maintainers & Contributors
+//
+// gpu_vulkan/next_gen/bf16/qwen4/ple_dequant.comp
+// Pure-integer (0 OpTypeFloat, 0 Int64, SpecId 0..5, SG in {8,16,32,64}) Qwen4-Exp
+// PLE `F8_E4M3 * BF16(weight_scale) -> BF16` dequantizer (`l == 1`, `16 * 160 = 2,560`).
+//
+// Why this math is exact (backed by L3 `Qwen4PleSpec.lean::ple_dequant_f8e4m3_i32_bound`):
+//   Across all 256 `F8_E4M3` byte patterns: 2 zeros, 2 quiet NaNs (`0x7F`, `0xFF`),
+//   14 subnormals, 238 normals, 0 Infs. Product significand `<= 15 * 255 = 3,825 < 2^12`
+//   fits strictly inside `i32` (`u32`) with a single final IEEE-754 RNE cast to BF16.
+//
+// Calls: `common_abi.glsl` (Layout C: 3 SSBOs, 112 B PC).
+#version 460
+
+#include "common_abi.glsl"
+
+NEXTGEN_DECLARE_LOCAL_SIZE_1D();
+
+// Layout C (3 SSBOs)
+layout(std430, binding = 0) readonly  buffer PleRawF8Buf   { uint data[]; } ple_raw_f8;    // packed 4 x F8_E4M3 per u32
+layout(std430, binding = 1) readonly  buffer PleScaleBuf   { uint data[]; } ple_scale_buf; // scalar BF16 weight_scale in low 16 bits
+layout(std430, binding = 2) writeonly buffer PleOutBf16Buf { uint data[]; } ple_out_bf16;  // packed 2 x BF16 per u32
+
+uint rne_u32_exp2_to_bf16_pure(uint sign16, uint mag, int exp2) {
+    if (mag == 0u) return sign16;
+    uint msb = uint(findMSB(mag));
+    int biased_exp = exp2 + int(msb) + 127;
+    if (biased_exp >= 255) return sign16 | 0x7F80u;
+    int rshift = (biased_exp >= 1) ? (int(msb) - 7) : ((1 - 127 - 7) - exp2);
+    uint q;
+    if (rshift <= 0) {
+        q = (rshift <= -32) ? 0u : (mag << uint(-rshift));
+    } else if (rshift >= 32) {
+        q = (rshift == 32 && mag > 0x80000000u) ? 1u : 0u;
+    } else {
+        uint sh = uint(rshift);
+        uint base_q = mag >> sh;
+        uint rem = mag & ((1u << sh) - 1u);
+        uint half_v = 1u << (sh - 1u);
+        uint inc = (rem > half_v || (rem == half_v && ((base_q & 1u) != 0u))) ? 1u : 0u;
+        q = base_q + inc;
+    }
+    uint exp_bits = (biased_exp >= 1) ? (uint(biased_exp - 1) << 7u) : 0u;
+    uint comb = exp_bits + q;
+    return sign16 | ((comb >= 0x7F80u) ? 0x7F80u : comb);
+}
+
+uint dequant_f8e4m3_x_bf16_to_bf16(uint f8_byte, uint sc_bf16) {
+    uint f8 = f8_byte & 0xFFu;
+    uint f8_sign = (f8 >> 7u) & 1u;
+    uint f8_exp  = (f8 >> 3u) & 0xFu;
+    uint f8_mant = f8 & 7u;
+
+    uint sc_sign = (sc_bf16 >> 15u) & 1u;
+    uint sc_exp  = (sc_bf16 >> 7u) & 0xFFu;
+    uint sc_mant = sc_bf16 & 0x7Fu;
+    uint out_sign16 = (f8_sign ^ sc_sign) << 15u;
+
+    // Quiet NaN propagation: F8_E4M3 NaN (0x7F / 0xFF) or BF16 NaN/Inf*0.
+    bool f8_nan  = (f8_exp == 15u) && (f8_mant == 7u);
+    bool sc_nan  = (sc_exp == 0xFFu) && (sc_mant != 0u);
+    bool f8_zero = (f8_exp == 0u) && (f8_mant == 0u);
+    bool sc_zero = (sc_exp == 0u) && (sc_mant == 0u);
+    bool sc_inf  = (sc_exp == 0xFFu) && (sc_mant == 0u);
+    if (f8_nan || sc_nan || (sc_inf && f8_zero)) return 0x7FC0u;
+    if (sc_inf) return out_sign16 | 0x7F80u;
+    if (f8_zero || sc_zero) return out_sign16;
+
+    // Exact significand product <= 15 * 255 = 3,825 < 2^12 (L3 proved).
+    uint f8_sig = (f8_exp == 0u) ? f8_mant : (8u | f8_mant);
+    int  f8_e2  = (f8_exp == 0u) ? -9 : (int(f8_exp) - 10);
+    uint sc_sig = (sc_exp == 0u) ? sc_mant : (0x80u | sc_mant);
+    int  sc_e2  = (sc_exp == 0u) ? -133 : (int(sc_exp) - 134);
+    return rne_u32_exp2_to_bf16_pure(out_sign16, f8_sig * sc_sig, f8_e2 + sc_e2);
+}
+
+void main() {
+    uint pair_idx = gl_GlobalInvocationID.x;
+    uint total_pairs = (pc.N * pc.K + 1u) >> 1u;
+    if (pair_idx >= total_pairs) return;
+
+    uint sc_bf16 = ple_scale_buf.data[pc.scale_word_offset] & 0xFFFFu;
+    uint word_val = ple_raw_f8.data[pc.buf1_tiles_data_u32 + (pair_idx >> 1u)];
+    uint shift_b  = (pair_idx & 1u) << 4u;
+    uint b0 = (word_val >> shift_b) & 0xFFu;
+    uint b1 = (word_val >> (shift_b + 8u)) & 0xFFu;
+
+    uint y0 = dequant_f8e4m3_x_bf16_to_bf16(b0, sc_bf16);
+    uint y1 = dequant_f8e4m3_x_bf16_to_bf16(b1, sc_bf16);
+    ple_out_bf16.data[pc.out_row_stride_u32 + pair_idx] = y0 | (y1 << 16u);
+}

@@ -1,0 +1,148 @@
+// SPDX-License-Identifier: Apache-2.0
+// Standalone Zero-Cost Pure-Integer IEEE-754 Non-Finite (±Inf / NaN) Fixup Epilogue
+//   `epilogue_int8_nonfinite_ieee754.comp` (Format 7 Int8Centered7BitSwarTile, Layout B, 112 B PC)
+//   Used by: engine/src/next_gen_runtime/int8_split_draft/mod.rs (Pass 1.5 before Pass 2)
+//   Calls:   int8_split_draft_abi.glsl, sticky_i64_uvec2.glsl
+//   Proofs:  proofs/BitLock/NextGenInt8SplitDraftSpec.lean (`int8_split_draft_bijection_exact`),
+//            proofs/BitLock/UniversalBf16DisjointTwoPlaneFormat.lean
+//              (`audit_closures_non_tautological_2of4_and_nonfinite_or_lattice_exact`),
+//            proofs/BitLock/VulkanPortableRuntime.lean
+//              (`vulkan_reusable_cmdbuf_counter_reset_exact`)
+//   Architecture (Core Rules 1, 2, 4, 13, 14, 16):
+//     - Layout B (6 SSBOs):
+//         0 = primary_weight_buf (Buffer 1: 4-bit Draft codes),
+//         1 = secondary_weight_buf (Buffer 2: 3-bit low planes for code4 == 8 zero check),
+//         2 = raw_input_act_buf (`[N, ceil(K/2)]` packed raw BF16 pairs),
+//         3 = sliced_act_buf (Stage A 196-word headers with ACT_FLAG_HAS_COLD & cold_lo/cold_hi),
+//         4 = partials_buf (`uvec4` Split-K partials; patches slice 0 flags before Pass 2 scale+bias+RNE),
+//         5 = indirect_meta (`[groupCountX, groupCountY, groupCountZ, done_wgs]` self-resetting).
+//     - 100% Pure Integer Core Vulkan 1.3 (0 OpTypeFloat, 0 OpUDiv, 0 Int64, 0 LDS, S in {8,16,32,64}).
+//     - Zero waves launched on finite activations via `vkCmdDispatchIndirect` (`groupCountX == 0`).
+//     - O(1) exact weight sign/zero test: `code4 < 8` -> negative, `code4 > 8` -> positive,
+//       `code4 == 8` -> `0` iff all 3 low bits in Buffer 2 are `0`, else positive (0 escape scan!).
+#version 460
+#extension GL_EXT_control_flow_attributes : require
+
+#include "int8_split_draft_abi.glsl"
+#include "sticky_i64_uvec2.glsl"
+
+NEXTGEN_DECLARE_LOCAL_SIZE_1D();
+
+// Layout B (MatrixComputeLayout, 6 SSBOs)
+layout(std430, binding = 0) readonly buffer PrimaryWeightBuffer      { uint  data[]; } primary_weight_buf;
+layout(std430, binding = 1) readonly buffer SecondaryWeightBuffer    { uint  data[]; } secondary_weight_buf;
+layout(std430, binding = 2) readonly buffer RawInputActBuffer        { uint  data[]; } raw_input_act_buf;
+layout(std430, binding = 3) readonly buffer SlicedActBuffer          { uint  data[]; } sliced_act_buf;
+layout(std430, binding = 4)          buffer SplitKPartialsBuffer     { uvec4 data[]; } partials_buf;
+layout(std430, binding = 5) coherent buffer NonFiniteIndirectMetaBuf { uint  data[]; } indirect_meta;
+
+const uint INT8_NONFINITE_INDIRECT_WGS            = 64u;
+const uint INT8_PC_FLAG_RESET_NONFINITE_INDIRECT  = 1u << 28u;
+const uint INT8_PC_FLAG_NONFINITE_CONSUMERS_SHIFT = 20u;
+
+uint load_raw_input_bf16(uint tok, uint col_idx, uint in_row_stride_u32) {
+    uint packed_word = raw_input_act_buf.data[tok * in_row_stride_u32 + (col_idx >> 1u)];
+    return (packed_word >> ((col_idx & 1u) << 4u)) & 0xFFFFu;
+}
+
+// Exact O(1) INT8 weight state via `int8_split_draft_bijection_exact`:
+//   0u = exact zero, 1u = strictly positive, 2u = strictly negative.
+uint decode_int8_weight_sign_state(uint tile_idx, uint row_local, uint col64) {
+    uint k_half      = col64 >> 5u;
+    uint col32       = col64 & 31u;
+    uint b1_base     = pc.buf1_tiles_data_u32
+                     + tile_idx * INT8_BUF1_TILE_STRIDE_U32
+                     + k_half * INT8_BUF1_HALF_STRIDE_U32;
+    uint nib_word    = primary_weight_buf.data[b1_base + (row_local << 2u) + (col32 >> 3u)];
+    uint code4       = (nib_word >> ((col32 & 7u) << 2u)) & 0xFu;
+    if (code4 < 8u) return 2u;
+    if (code4 > 8u) return 1u;
+    uint l3_base = pc.buf2_low3_data_u32
+                 + tile_idx * INT8_BUF2_LOW3_STRIDE_U32
+                 + k_half * INT8_BUF2_LOW3_HALF_U32
+                 + row_local * 3u;
+    uint b0 = (secondary_weight_buf.data[l3_base + 0u] >> col32) & 1u;
+    uint b1 = (secondary_weight_buf.data[l3_base + 1u] >> col32) & 1u;
+    uint b2 = (secondary_weight_buf.data[l3_base + 2u] >> col32) & 1u;
+    return ((b0 | b1 | b2) != 0u) ? 1u : 0u;
+}
+
+void main() {
+    uint tid               = gl_LocalInvocationID.x;
+    uint wg_size           = gl_WorkGroupSize.x;
+    uint in_row_stride_u32 = (pc.K + 1u) >> 1u;
+    uint sk_slices         = max(pc.split_k_slices, 1u);
+
+    [[dont_unroll]] for (uint row_tile_idx = gl_WorkGroupID.x; row_tile_idx < pc.num_m_tiles; row_tile_idx += gl_NumWorkGroups.x) {
+        uint row_base  = row_tile_idx << 4u;
+        uint row_limit = min(16u, pc.M - row_base);
+
+        [[dont_unroll]] for (uint tok_base = 0u; tok_base < pc.N; tok_base += 16u) {
+            uint batch_toks = min(16u, pc.N - tok_base);
+
+            [[dont_unroll]] for (uint pair_idx = tid; pair_idx < (batch_toks << 4u); pair_idx += wg_size) {
+                uint tok_in_batch = pair_idx >> 4u;
+                uint local_row    = pair_idx & 15u;
+                if (local_row >= row_limit) continue;
+                uint tok        = tok_base + tok_in_batch;
+                uint accum_code = 0u;
+
+                [[dont_unroll]] for (uint blk = 0u; blk < pc.num_blk64; ++blk) {
+                    uint hdr_base  = (tok * pc.num_blk64 + blk) * ACT_BLK_STRIDE_U32;
+                    uint hdr_flags = sliced_act_buf.data[hdr_base + ACT_OFF_HDR_U32 + 1u];
+                    if ((hdr_flags & ACT_FLAG_HAS_COLD) == 0u) continue;
+
+                    uint tile_idx = row_tile_idx * pc.num_blk64 + blk;
+                    [[dont_unroll]] for (uint half_idx = 0u; half_idx < 2u; ++half_idx) {
+                        uint cold_mask = sliced_act_buf.data[hdr_base + ACT_OFF_HDR_U32 + 2u + half_idx];
+                        [[dont_unroll]] while (cold_mask != 0u) {
+                            uint bit_pos    = uint(findLSB(cold_mask));
+                            cold_mask      &= (cold_mask - 1u);
+                            uint col64      = (half_idx << 5u) | bit_pos;
+                            uint global_col = (blk << 6u) + col64;
+                            if (global_col >= pc.K) continue;
+
+                            uint act_bits16 = load_raw_input_bf16(tok, global_col, in_row_stride_u32);
+                            uint act_abs    = act_bits16 & 0x7FFFu;
+                            if (act_abs > 0x7F80u) {
+                                accum_code |= 3u;
+                            } else if (act_abs == 0x7F80u) {
+                                uint w_state = decode_int8_weight_sign_state(tile_idx, local_row, col64);
+                                if (w_state == 0u) {
+                                    accum_code |= 3u;
+                                } else {
+                                    uint w_sign    = (w_state == 2u) ? 1u : 0u;
+                                    uint act_sign  = (act_bits16 >> 15u) & 1u;
+                                    uint prod_sign = w_sign ^ act_sign;
+                                    accum_code    |= (prod_sign != 0u) ? 2u : 1u;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if (accum_code != 0u) {
+                    uint target_row = row_base + local_row;
+                    uint slice0_idx = target_row * sk_slices * pc.N + tok;
+                    uint nf_flags   = (accum_code == 1u) ? STICKY64_FLAG_POS_INF
+                                    : ((accum_code == 2u) ? (STICKY64_FLAG_NEG_INF | STICKY64_FLAG_SIGN)
+                                                          : STICKY64_FLAG_NAN);
+                    partials_buf.data[slice0_idx] = uvec4(0u, 0u, 0u, nf_flags);
+                }
+            }
+        }
+    }
+
+    if ((pc.flags & INT8_PC_FLAG_RESET_NONFINITE_INDIRECT) != 0u) {
+        barrier();
+        if (tid == 0u) {
+            memoryBarrierBuffer();
+            uint consumer_count = (pc.flags >> INT8_PC_FLAG_NONFINITE_CONSUMERS_SHIFT) & 0xFu;
+            uint target_wgs     = max(consumer_count, 1u) * INT8_NONFINITE_INDIRECT_WGS;
+            if (atomicAdd(indirect_meta.data[3], 1u) + 1u == target_wgs) {
+                indirect_meta.data[0] = 0u;
+                indirect_meta.data[3] = 0u;
+            }
+        }
+    }
+}

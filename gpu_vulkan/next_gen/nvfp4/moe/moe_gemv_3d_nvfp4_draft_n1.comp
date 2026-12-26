@@ -1,0 +1,213 @@
+// SPDX-License-Identifier: Apache-2.0
+// Tier B OpSDot 1-Dispatch Inline-BF16 Draft N = 1 3D MoE GEMV
+// for `FormatId::Nvfp4E2M1Delta4Scales = 9`.
+//   - Reads ONLY Buffer 1 (432 B/tile) + raw BF16 input_act directly (0 Buffer 2 reads,
+//     0 Stage-A launch, 0 epilogue launch).
+//   - Matches `moe_gemm_3d_nvfp4_e2m1_delta4_direct_sdot.comp` dispatch grid
+//     `(num_m_tiles, 1, n_assignments)` and output layout
+//     `out_buf[(token_offset + assign_idx) * out_row_stride_u32 + pair_idx]`.
+//   - 3-bit Draft midpoint {±1, ±5, ±10, ±20}, pure 32-bit integer (`draft_bfp30_merge`,
+//     0 i64, 0 u128, 0 OpTypeFloat, 0 Div/Mod), per-expert direct F32 global scale table.
+//   - Subgroup-agnostic across SG in {8, 16, 32, 64} and SpecId 5 local_size_x in {64, 128, 256}.
+//   Used by: engine/src/next_gen_runtime/nvfp4_e2m1_delta4_scales/moe_dispatch.rs
+//   Calls:   nvfp4_e2m1_delta4_scales_abi.glsl, draft_bfp30_merge.glsl,
+//            nvfp4_inline_and_draft_helpers.glsl, nvfp4_wide_scale_lookup.glsl
+#version 460
+#extension GL_KHR_shader_subgroup_basic      : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle    : require
+#extension GL_EXT_integer_dot_product        : require
+#extension GL_EXT_control_flow_attributes    : require
+
+#include "nvfp4_e2m1_delta4_scales_abi.glsl"
+#include "draft_bfp30_merge.glsl"
+#include "nvfp4_inline_and_draft_helpers.glsl"
+
+NEXTGEN_DECLARE_LOCAL_SIZE_1D();
+
+// Layout B (6 SSBOs; binding 2 = raw BF16 input_act directly)
+layout(std430, binding = 0) readonly  buffer PrimaryWeightBuffer  { uint data[]; } primary_weight_buf;
+layout(std430, binding = 1) readonly  buffer UnusedSecondaryBuf   { uint data[]; } secondary_weight_buf;
+layout(std430, binding = 2) readonly  buffer RawInputActBuffer    { uint data[]; } input_act_buf;
+layout(std430, binding = 3) readonly  buffer BiasScaleBuffer      { uint data[]; } bias_buf;
+layout(std430, binding = 4) writeonly buffer OutputBuffer         { uint data[]; } out_buf;
+layout(std430, binding = 5) readonly  buffer AuxiliaryRouteBuffer { uint data[]; } aux_index_buf;
+
+#include "nvfp4_wide_scale_lookup.glsl"
+
+// 1,728 B total LDS (<< 16,384 B).
+shared uint shared_act_hi[8u * 16u];
+shared int  shared_sg_max[32u];
+shared int  shared_mantissa[8u * 16u];
+shared int  shared_exp2[8u * 16u];
+shared uint shared_output_bf16[16u];
+
+void main() {
+    uint row_tile_idx = gl_WorkGroupID.x;
+    uint assign_idx   = gl_WorkGroupID.z;
+    if (row_tile_idx >= pc.num_m_tiles || assign_idx >= pc.N) return;
+
+    uint route_base = pc.aux_word_offset + (assign_idx << 1u);
+    uint act_token  = aux_index_buf.data[route_base + 0u];
+    uint expert_id  = aux_index_buf.data[route_base + 1u];
+    if (expert_id >= pc.num_experts_or_survivors) return;
+
+    uint local_tid    = gl_LocalInvocationID.x;
+    uint num_k_slots  = max(SPEC_LOCAL_SIZE_X >> 5u, 1u);
+    uint k_slot       = local_tid >> 5u;
+    uint lane32       = local_tid & 31u;
+    uint k_half       = lane32 >> 4u;
+    uint row_local    = lane32 & 15u;
+    uint global_row   = row_tile_idx * 16u + row_local;
+    bool row_valid    = (global_row < pc.M);
+    bool has_wide     = (pc.nvfp4_header_flags & NVFP4_FLAG_HAS_WIDE_SCALES) != 0u;
+
+    uint in_tok_base_u32  = act_token * ((pc.K + 1u) >> 1u);
+    uint tiles_per_expert = pc.num_m_tiles * pc.num_blk64;
+    uint row_tile_base    = expert_id * tiles_per_expert + row_tile_idx * pc.num_blk64;
+    uint sg_id            = gl_SubgroupID;
+    uint sgs_per_slot     = max(32u >> uint(findLSB(SPEC_SG_SIZE)), 1u);
+
+    int acc_mantissa = 0;
+    int acc_exp2     = 0;
+
+    [[dont_unroll]] for (uint blk_base = 0u; blk_base < pc.num_blk64; blk_base += num_k_slots) {
+        uint blk_idx   = blk_base + k_slot;
+        bool blk_valid = (blk_idx < pc.num_blk64);
+
+        uint col0     = (blk_idx << 6u) + (lane32 << 1u);
+        uint raw_pair = (blk_valid && col0 < pc.K) ? input_act_buf.data[in_tok_base_u32 + (col0 >> 1u)] : 0u;
+        uint bf0      = raw_pair & 0xFFFFu;
+        uint bf1      = ((col0 + 1u) < pc.K) ? (raw_pair >> 16u) : 0u;
+
+        int local_max_exp = max(nvfp4_bf16_slice_exp(bf0), nvfp4_bf16_slice_exp(bf1));
+        int act_exp;
+        if (SPEC_SG_SIZE == 32u) {
+            act_exp = subgroupMax(local_max_exp);
+        } else if (SPEC_SG_SIZE >= 64u && gl_SubgroupSize >= 32u) {
+            int max_exp = local_max_exp;
+            [[unroll]] for (uint xor_off = 1u; xor_off <= 16u; xor_off <<= 1u) {
+                max_exp = max(max_exp, subgroupShuffleXor(max_exp, xor_off));
+            }
+            act_exp = max_exp;
+        } else {
+            int sg_max_exp = subgroupMax(local_max_exp);
+            if (subgroupElect()) shared_sg_max[sg_id] = sg_max_exp;
+            barrier();
+            uint sg_base = k_slot * sgs_per_slot;
+            int max_exp  = NVFP4_NEG_INF_EXP;
+            [[dont_unroll]] for (uint s = 0u; s < sgs_per_slot; ++s) {
+                max_exp = max(max_exp, shared_sg_max[sg_base + s]);
+            }
+            act_exp = max_exp;
+        }
+
+        bool blk_nonzero = blk_valid && (act_exp != NVFP4_NEG_INF_EXP);
+        if (blk_nonzero) {
+            uint b0 = uint(nvfp4_slice_bf16_to_b0_hi_byte(bf0, act_exp)) & 0xFFu;
+            uint b1 = uint(nvfp4_slice_bf16_to_b0_hi_byte(bf1, act_exp)) & 0xFFu;
+            uint pair16 = b0 | (b1 << 8u);
+            uint peer16 = subgroupShuffleXor(pair16, 1u);
+            if ((lane32 & 1u) == 0u) {
+                shared_act_hi[k_slot * 16u + (lane32 >> 1u)] = pair16 | (peer16 << 16u);
+            }
+        }
+        if (SPEC_SG_SIZE == 32u) {
+            subgroupMemoryBarrierShared();
+            subgroupBarrier();
+        } else {
+            barrier();
+        }
+
+        if (blk_nonzero && row_valid) {
+            uint global_tile_idx = row_tile_base + blk_idx;
+            uint tile_buf1_base  = pc.buf1_tiles_data_u32 + global_tile_idx * NVFP4_BUF1_TILE_STRIDE_U32;
+            uint half_row_off    = k_half * 16u + row_local;
+            uint plane1a_base    = tile_buf1_base + (half_row_off << 1u);
+            uint plane1a_g0      = primary_weight_buf.data[plane1a_base + 0u];
+            uint plane1a_g1      = primary_weight_buf.data[plane1a_base + 1u];
+            uint plane1b_word    = primary_weight_buf.data[tile_buf1_base + 64u + half_row_off];
+
+            uint raw_four_scales = nvfp4_load_row_four_scales_buf1(
+                global_tile_idx, tile_buf1_base, row_local, has_wide
+            );
+
+            uint act_lds_base = k_slot * 16u + (k_half << 3u);
+            [[unroll]] for (uint grp_in_half = 0u; grp_in_half < 2u; ++grp_in_half) {
+                uint grp_idx    = (k_half << 1u) + grp_in_half;
+                uint scale_byte = (raw_four_scales >> (grp_idx << 3u)) & 0xFFu;
+                uint scale_sign, scale_sig4;
+                int  scale_eff_exp;
+                nvfp4_decode_f8_e4m3_scale(scale_byte, scale_sign, scale_sig4, scale_eff_exp);
+                if (scale_sig4 == 0u) continue;
+
+                uint plane1a_word = (grp_in_half == 0u) ? plane1a_g0 : plane1a_g1;
+                uint plane1b_half = (plane1b_word >> (grp_in_half << 4u)) & 0xFFFFu;
+                uint ab           = act_lds_base + (grp_in_half << 2u);
+
+                int dot_grp  = dotPacked4x8EXT(int(nvfp4_pack4_e2m1_draft_quad_s8(plane1a_word, plane1b_half,  0u)), int(shared_act_hi[ab + 0u]));
+                dot_grp     += dotPacked4x8EXT(int(nvfp4_pack4_e2m1_draft_quad_s8(plane1a_word, plane1b_half,  4u)), int(shared_act_hi[ab + 1u]));
+                dot_grp     += dotPacked4x8EXT(int(nvfp4_pack4_e2m1_draft_quad_s8(plane1a_word, plane1b_half,  8u)), int(shared_act_hi[ab + 2u]));
+                dot_grp     += dotPacked4x8EXT(int(nvfp4_pack4_e2m1_draft_quad_s8(plane1a_word, plane1b_half, 12u)), int(shared_act_hi[ab + 3u]));
+
+                int scaled_grp = dot_grp * int(scale_sig4);
+                if (scale_sign != 0u) scaled_grp = -scaled_grp;
+                draft_bfp30_merge(acc_mantissa, acc_exp2, scaled_grp, scale_eff_exp + act_exp - 145);
+            }
+        }
+
+        // Uniform loop-tail barrier across all lanes (no divergent subgroupBarrier/barrier).
+        if (SPEC_SG_SIZE == 32u) {
+            subgroupBarrier();
+        } else {
+            barrier();
+        }
+    }
+
+    if (k_half == 1u) {
+        shared_mantissa[k_slot * 16u + row_local] = acc_mantissa;
+        shared_exp2[k_slot * 16u + row_local]     = acc_exp2;
+    }
+    barrier();
+    if (k_half == 0u) {
+        draft_bfp30_merge(
+            acc_mantissa, acc_exp2,
+            shared_mantissa[k_slot * 16u + row_local],
+            shared_exp2[k_slot * 16u + row_local]
+        );
+        shared_mantissa[k_slot * 16u + row_local] = acc_mantissa;
+        shared_exp2[k_slot * 16u + row_local]     = acc_exp2;
+    }
+    barrier();
+
+    if (local_tid < 16u) {
+        int tot_mant = shared_mantissa[local_tid];
+        int tot_exp  = shared_exp2[local_tid];
+        [[dont_unroll]] for (uint slot_idx = 1u; slot_idx < num_k_slots; ++slot_idx) {
+            draft_bfp30_merge(
+                tot_mant, tot_exp,
+                shared_mantissa[slot_idx * 16u + local_tid],
+                shared_exp2[slot_idx * 16u + local_tid]
+            );
+        }
+        uint out_row = row_tile_idx * 16u + local_tid;
+        uint out_u16 = 0u;
+        if (out_row < pc.M) {
+            uint expert_scale_bits = ((pc.nvfp4_header_flags & NVFP4_FLAG_IS_MOE_3D) != 0u)
+                ? primary_weight_buf.data[pc.moe_expert_desc_u32 + expert_id]
+                : pc.weight_global_scale_inv_f32_bits;
+            out_u16 = nvfp4_draft_bfp30_scaled_to_bf16(tot_mant, tot_exp, expert_scale_bits);
+        }
+        shared_output_bf16[local_tid] = out_u16;
+    }
+    barrier();
+
+    if (local_tid < 8u) {
+        uint pair_idx = row_tile_idx * 8u + local_tid;
+        if ((pair_idx << 1u) < pc.M) {
+            out_buf.data[(pc.token_offset + assign_idx) * pc.out_row_stride_u32 + pair_idx] =
+                (shared_output_bf16[local_tid << 1u] & 0xFFFFu)
+                | ((shared_output_bf16[(local_tid << 1u) + 1u] & 0xFFFFu) << 16u);
+        }
+    }
+}

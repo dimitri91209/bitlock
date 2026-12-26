@@ -1,15 +1,18 @@
 // SPDX-License-Identifier: Apache-2.0
 // Production Pure Pass 2 Epilogue: `epilogue_subtractive_splitk_rne.comp`
-//   (Split-K Partial Reduction + Optional Bias + Single Final IEEE-754 RNE Cast ONLY;
+//   (2D Coalesced Split-K Partial Reduction + Optional Bias + Single Final IEEE-754 RNE Cast ONLY;
 //    ZERO weight, Tail16, Row-CSR, or cold-lane reads!)
-//   Used by: engine/src/next_gen_runtime/dispatch_matrix.rs (Pass 2 for Format 10 SubtractiveSevenOctave)
+//   Used by: engine/src/next_gen_runtime/subtractive_seven_octave/verify_dispatch.rs (Pass 2)
 //   Calls:   common_abi.glsl, sticky_i64_uvec2.glsl
 //   Spec:    subformat-research/strict_3pass_6oct_research/STRICT_3PASS_6OCT_OFFLINE_SPEC.md (§4.6)
 //   Architecture (Core Rules 2, 4, 14, 16):
 //     - Layout C (SplitKReduceLayout, 3 SSBOs): binding 0 = partials_buf, 1 = bias_buf, 2 = output_buf.
-//     - Matches Pass 1A / Pass 1B row-major partial layout:
+//     - Matches Pass 1A / Pass 1B row-major partial layout without changing partials ABI:
 //         partials_buf[(target_row_idx * pc.split_k_slices + slice_idx) * pc.N + global_token_idx]
-//     - 100% Pure Integer Core Vulkan 1.3 (0 OpTypeFloat, 0 OpUDiv, 0 Int64, subgroup-agnostic S in {8,16,32,64}).
+//     - Maps adjacent lanes to consecutive tokens (`token_tile_size in {1, 2, 4, 8, 16}`) for 100%
+//       coalesced `partials_buf` loads, skips zero partial slices (`raw.w == 0u`), and transposes
+//       through `1,024 B` shared memory for 100% coalesced `output_buf` stores across `SG in {8,16,32,64}`.
+//     - 100% Pure Integer Core Vulkan 1.3 (0 OpTypeFloat, 0 OpUDiv, 0 Int64, subgroup-agnostic).
 #version 460
 #extension GL_EXT_control_flow_attributes : require
 
@@ -23,56 +26,97 @@ layout(std430, binding = 0) readonly  buffer SplitKPartialsBuffer { uvec4 data[]
 layout(std430, binding = 1) readonly  buffer BiasOrScaleBuffer    { uint  data[]; } bias_buf;
 layout(std430, binding = 2) writeonly buffer OutputTensorBuffer   { uint  data[]; } output_buf;
 
+// 1,024 B workgroup transpose scratch (safe for SPEC_LOCAL_SIZE_X in {64, 128, 256} and SG in {8, 16, 32, 64}).
+shared uint shared_output_bits[256u];
+
 void main() {
-    uint global_token_idx = gl_WorkGroupID.y;
-    if (global_token_idx >= pc.N) return;
+    uint token_tile_shift = (pc.N <= 1u) ? 0u
+                          : ((pc.N <= 2u) ? 1u
+                          : ((pc.N <= 4u) ? 2u
+                          : ((pc.N <= 8u) ? 3u : 4u)));
+    uint token_tile_size    = 1u << token_tile_shift;
+    uint rows_per_workgroup = max(SPEC_LOCAL_SIZE_X >> token_tile_shift, 1u);
 
-    bool is_fp32_output  = (pc_out_dtype() == DTYPE_FP32);
-    uint output_item_idx = gl_WorkGroupID.x * SPEC_LOCAL_SIZE_X + gl_LocalInvocationID.x;
-    uint base_row_idx    = is_fp32_output ? output_item_idx : (output_item_idx << 1u);
-    if (base_row_idx >= pc.M) return;
+    uint local_tid        = gl_LocalInvocationID.x;
+    uint local_row_idx    = local_tid >> token_tile_shift;
+    uint local_token_idx  = local_tid & (token_tile_size - 1u);
+    uint base_row_idx     = gl_WorkGroupID.x * rows_per_workgroup;
+    uint base_token_idx   = gl_WorkGroupID.y * token_tile_size;
+    uint target_row_idx   = base_row_idx + local_row_idx;
+    uint global_token_idx = base_token_idx + local_token_idx;
 
-    uint rows_per_item      = is_fp32_output ? 1u : 2u;
-    uint slice_count        = pc.split_k_slices;
-    uint slice_row_stride   = slice_count * pc.N;
-    uint packed_output_word = 0u;
+    uint out_dtype      = pc_out_dtype();
+    bool is_fp32_output = (out_dtype == DTYPE_FP32);
+    bool is_fp16_output = (out_dtype == DTYPE_FP16);
 
-    [[dont_unroll]] for (uint row_offset_idx = 0u; row_offset_idx < rows_per_item; ++row_offset_idx) {
-        uint target_row_idx = base_row_idx + row_offset_idx;
-        uint output_bits    = 0u;
-        if (target_row_idx < pc.M) {
-            uint row_partial_base = target_row_idx * slice_row_stride + global_token_idx;
-            StickyAccI64 row_accumulator = sticky_i64_zero();
-            if (slice_count > 0u) {
-                row_accumulator = sticky_i64_unpack_uvec4(partials_buf.data[row_partial_base]);
-                [[dont_unroll]] for (uint slice_idx = 1u; slice_idx < slice_count; ++slice_idx) {
-                    StickyAccI64 partial_slice = sticky_i64_unpack_uvec4(
-                        partials_buf.data[row_partial_base + slice_idx * pc.N]
-                    );
-                    row_accumulator = sticky_merge_i64(row_accumulator, partial_slice);
+    uint output_bits = 0u;
+    if (target_row_idx < pc.M && global_token_idx < pc.N) {
+        uint slice_count      = pc.split_k_slices;
+        uint row_partial_base = (target_row_idx * slice_count) * pc.N + global_token_idx;
+        StickyAccI64 row_accumulator = sticky_i64_zero();
+        if (slice_count > 0u) {
+            uvec4 first_raw = partials_buf.data[row_partial_base];
+            if (first_raw.w != 0u) {
+                row_accumulator = sticky_i64_unpack_uvec4(first_raw);
+            }
+            [[dont_unroll]] for (uint slice_idx = 1u; slice_idx < slice_count; ++slice_idx) {
+                uvec4 slice_raw = partials_buf.data[row_partial_base + slice_idx * pc.N];
+                if (slice_raw.w != 0u) {
+                    StickyAccI64 partial_slice = sticky_i64_unpack_uvec4(slice_raw);
+                    row_accumulator = (row_accumulator.flags == 0u)
+                        ? partial_slice
+                        : sticky_merge_i64(row_accumulator, partial_slice);
                 }
             }
-            if ((pc.flags & PC_FLAG_HAS_BIAS) != 0u) {
-                StickyAccI64 bias_accumulator;
-                if (is_fp32_output) {
-                    bias_accumulator = sticky_i64_from_fp32_bits(bias_buf.data[pc.bias_word_offset + target_row_idx]);
-                } else {
-                    uint bias_pair_word = bias_buf.data[pc.bias_word_offset + (target_row_idx >> 1u)];
-                    uint bias_bf16      = (bias_pair_word >> ((target_row_idx & 1u) << 4u)) & 0xFFFFu;
-                    bias_accumulator    = sticky_i64_from_bf16_bits(bias_bf16);
-                }
-                row_accumulator = sticky_merge_i64(row_accumulator, bias_accumulator);
+        }
+        if ((pc.flags & PC_FLAG_HAS_BIAS) != 0u) {
+            StickyAccI64 bias_accumulator;
+            if (is_fp32_output) {
+                bias_accumulator = sticky_i64_from_fp32_bits(bias_buf.data[pc.bias_word_offset + target_row_idx]);
+            } else {
+                uint bias_pair_word = bias_buf.data[pc.bias_word_offset + (target_row_idx >> 1u)];
+                uint bias_half16    = (bias_pair_word >> ((target_row_idx & 1u) << 4u)) & 0xFFFFu;
+                bias_accumulator    = is_fp16_output
+                    ? sticky_i64_from_fp16_bits(bias_half16)
+                    : sticky_i64_from_bf16_bits(bias_half16);
             }
-            output_bits = is_fp32_output
-                ? sticky_i64_to_fp32_rne(row_accumulator)
-                : sticky_i64_to_bf16_rne(row_accumulator);
+            row_accumulator = sticky_merge_i64(row_accumulator, bias_accumulator);
         }
-        if (is_fp32_output) {
-            packed_output_word = output_bits;
-        } else {
-            packed_output_word |= (output_bits << (row_offset_idx << 4u));
-        }
+        output_bits = is_fp32_output
+            ? sticky_i64_to_fp32_rne(row_accumulator)
+            : (is_fp16_output ? sticky_i64_to_fp16_rne(row_accumulator)
+                              : sticky_i64_to_bf16_rne(row_accumulator));
     }
 
-    output_buf.data[(pc.token_offset + global_token_idx) * pc.out_row_stride_u32 + output_item_idx] = packed_output_word;
+    shared_output_bits[local_token_idx * rows_per_workgroup + local_row_idx] = output_bits;
+    barrier();
+
+    uint rows_shift = uint(findLSB(rows_per_workgroup));
+    if (is_fp32_output) {
+        uint out_tok = local_tid >> rows_shift;
+        uint out_row = local_tid & (rows_per_workgroup - 1u);
+        uint write_tok = base_token_idx + out_tok;
+        uint write_row = base_row_idx + out_row;
+        if (write_tok < pc.N && write_row < pc.M) {
+            output_buf.data[(pc.token_offset + write_tok) * pc.out_row_stride_u32 + write_row] =
+                shared_output_bits[out_tok * rows_per_workgroup + out_row];
+        }
+    } else {
+        uint half_threads = SPEC_LOCAL_SIZE_X >> 1u;
+        if (local_tid < half_threads) {
+            uint pairs_per_tok = rows_per_workgroup >> 1u;
+            uint pair_shift    = rows_shift - 1u;
+            uint out_tok       = local_tid >> pair_shift;
+            uint out_pair      = local_tid & (pairs_per_tok - 1u);
+            uint write_tok     = base_token_idx + out_tok;
+            uint pair_row_base = base_row_idx + (out_pair << 1u);
+            if (write_tok < pc.N && pair_row_base < pc.M) {
+                uint lds_pair_base = out_tok * rows_per_workgroup + (out_pair << 1u);
+                uint lo16 = shared_output_bits[lds_pair_base];
+                uint hi16 = shared_output_bits[lds_pair_base + 1u];
+                output_buf.data[(pc.token_offset + write_tok) * pc.out_row_stride_u32 + ((base_row_idx >> 1u) + out_pair)] =
+                    lo16 | (hi16 << 16u);
+            }
+        }
+    }
 }

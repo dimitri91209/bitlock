@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 BitLock Maintainers & Contributors
-#ifndef LSI4_GPU_VULKAN_STICKY_INT32_ACCUMULATOR_GLSL
-#define LSI4_GPU_VULKAN_STICKY_INT32_ACCUMULATOR_GLSL
+#ifndef BITLOCK_GPU_VULKAN_STICKY_INT32_ACCUMULATOR_GLSL
+#define BITLOCK_GPU_VULKAN_STICKY_INT32_ACCUMULATOR_GLSL
 
 // gpu_vulkan/include/sticky_int32_accumulator.glsl — Standalone Pure-Integer 32-Bit Dynamic
 // Signed Sticky-LSB Accumulator (StickyAccI32), 32-Bit Horner Slice Combiners, BF16/FP16
@@ -71,24 +71,24 @@ StickyAccI32 sticky_acc_i32_canonicalize(StickyAccI32 v) {
     return StickyAccI32(c_out, v.exp2 + int(tz));
 }
 
-StickyAccI32 sticky_acc_i32_from_i64_compact(Lsi4I64 raw_acc, int raw_exp2) {
-    if (lsi4_i64_is_zero(raw_acc)) {
+StickyAccI32 sticky_acc_i32_from_i64_compact(BitLockI64 raw_acc, int raw_exp2) {
+    if (bitlock_i64_is_zero(raw_acc)) {
         return sticky_acc_i32_zero();
     }
-    Lsi4U64 mag = lsi4_u64_abs_i64(raw_acc);
-    uint msb = 63u - lsi4_clz64(mag);
+    BitLockU64 mag = bitlock_u64_abs_i64(raw_acc);
+    uint msb = 63u - bitlock_clz64(mag);
     uint shr = (msb >= 29u) ? (msb - 28u) : 0u;
     uint c_mag = 0u;
     if (shr == 0u) {
-        c_mag = lsi4_u64_lo32(mag);
+        c_mag = bitlock_u64_lo32(mag);
     } else if (shr >= 64u) {
         c_mag = 1u;
     } else {
-        Lsi4U64 q = lsi4_u64_shr(mag, shr);
-        uint rem_nz = (lsi4_ctz64(mag) < shr) ? 1u : 0u;
-        c_mag = lsi4_u64_lo32(q) | rem_nz;
+        BitLockU64 q = bitlock_u64_shr(mag, shr);
+        uint rem_nz = (bitlock_ctz64(mag) < shr) ? 1u : 0u;
+        c_mag = bitlock_u64_lo32(q) | rem_nz;
     }
-    int comp = lsi4_i64_is_neg(raw_acc) ? -int(c_mag) : int(c_mag);
+    int comp = bitlock_i64_is_neg(raw_acc) ? -int(c_mag) : int(c_mag);
     return sticky_acc_i32_canonicalize(StickyAccI32(comp, raw_exp2 + int(shr)));
 }
 
@@ -206,4 +206,4 @@ uint rne_sticky_i32_to_f16_bits(StickyAccI32 a) {
     return rne_u32_exp2_to_ieee_bits(sign16, u32_abs_i32(a.acc), a.exp2, 5u, 10u, 15, 30);
 }
 
-#endif // LSI4_GPU_VULKAN_STICKY_INT32_ACCUMULATOR_GLSL
+#endif // BITLOCK_GPU_VULKAN_STICKY_INT32_ACCUMULATOR_GLSL

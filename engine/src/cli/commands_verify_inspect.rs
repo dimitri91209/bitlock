@@ -2,24 +2,24 @@
 // Copyright (c) 2026 BitLock Maintainers & Contributors
 //! CLI handlers for `verify` and `inspect` subcommands.
 //!
-//! Validates quantized `.lsi4` or BitLock `.safetensors` checkpoints against original `.safetensors`
-//! references and emits detailed per-tensor/tier inspection reports.
+//! Validates quantized BitLock `.safetensors` checkpoints against original `.safetensors`
+//! references and emits detailed per-tensor inspection reports.
 //!
 //! Used by: `crate::cli::run_cli_from_args`.
 //! Calls: `crate::cli::args::{CommonFlags, emit_json, load_optional_config, print_usage}` and
-//! `crate::packaging::checkpoint_packager::{inspect_auto, verify_auto}`.
+//! `crate::next_gen_codec::{inspect_and_dequantize, safetensors_io, verify_lossless}`.
 
 use crate::cli::args::{emit_json, load_optional_config, print_usage, CommonFlags};
+use crate::next_gen_codec::inspect_and_dequantize::inspect_safetensors_path;
 use crate::next_gen_codec::safetensors_io::is_next_gen_quantized_checkpoint;
 use crate::next_gen_codec::verify_lossless::{verify_quantized_dir, verify_quantized_safetensors};
-use crate::packaging::checkpoint_packager::{inspect_auto, verify_auto_with_budget};
 use serde_json::json;
 use std::path::Path;
 
 /// Execute `bitlock verify` to compare a quantized file or directory against an original `.safetensors` checkpoint.
 ///
 /// Used by: `crate::cli::run_cli_from_args`.
-/// Calls: `load_optional_config`, `CommonFlags`, `verify_auto`, `emit_json`.
+/// Calls: `load_optional_config`, `CommonFlags`, `verify_quantized_dir`, `verify_quantized_safetensors`, `emit_json`.
 pub fn run_verify(rest: &[String]) -> Result<(), String> {
     let mut input: Option<String> = None;
     let mut orig: Option<String> = None;
@@ -43,7 +43,7 @@ pub fn run_verify(rest: &[String]) -> Result<(), String> {
             continue;
         }
         match arg {
-            "-i" | "--input" | "--lsi4" => {
+            "-i" | "--input" | "--bitlock" => {
                 i += 1;
                 input = rest.get(i).cloned();
             }
@@ -67,12 +67,13 @@ pub fn run_verify(rest: &[String]) -> Result<(), String> {
     if orig.is_none() && !pos.is_empty() {
         orig = Some(pos.remove(0));
     }
-    let in_p = input.ok_or("verify requires --input <in.lsi4|in.safetensors|in_dir|->")?;
+    let in_p = input.ok_or("verify requires --input <in.bitlock|in.safetensors|in_dir|->")?;
     let orig_p = orig.ok_or("verify requires --original <orig.safetensors|orig_dir>")?;
     let mask = common.resolve_disabled_mask()?;
     common.propagate_runtime_env(mask);
     let in_path = Path::new(&in_p);
     let orig_path = Path::new(&orig_p);
+    let _ = with_inspect;
     if is_next_gen_quantized_checkpoint(in_path) {
         let rep = if orig_path.is_dir() && in_path.is_dir() {
             verify_quantized_dir(orig_path, in_path)?
@@ -97,7 +98,7 @@ pub fn run_verify(rest: &[String]) -> Result<(), String> {
         emit_json(&payload, &common.report_out, false)?;
         if !rep.outcome_lossless_match || !strict_shrink_ok {
             return Err(format!(
-                "verify (next_gen BF16) FAILED (match={}, shrink={}, mismatches={})",
+                "verify FAILED (match={}, shrink={}, mismatches={})",
                 rep.outcome_lossless_match,
                 strict_shrink_ok,
                 rep.mismatches.len()
@@ -105,14 +106,16 @@ pub fn run_verify(rest: &[String]) -> Result<(), String> {
         }
         return Ok(());
     }
-    let rep = verify_auto_with_budget(&in_p, &orig_p, with_inspect, &common.mem_max, common.threads)?;
-    emit_json(&rep, &common.report_out, false)
+    Err(format!(
+        "unsupported input '{}' for verify: legacy pre-v0.6.0 .bitlock containers are retired; expected a BitLock v0.6.0 quantized .safetensors file or checkpoint directory",
+        in_p
+    ))
 }
 
-/// Execute `bitlock inspect` to emit JSON metadata, compression ratios, and tier histograms for a quantized checkpoint.
+/// Execute `bitlock inspect` to emit JSON metadata, compression ratios, and format summaries for a checkpoint.
 ///
 /// Used by: `crate::cli::run_cli_from_args`.
-/// Calls: `load_optional_config`, `CommonFlags`, `inspect_auto`, `emit_json`.
+/// Calls: `load_optional_config`, `CommonFlags`, `inspect_safetensors_path`, `emit_json`.
 pub fn run_inspect(rest: &[String]) -> Result<(), String> {
     let mut input: Option<String> = None;
     let mut common = CommonFlags::new();
@@ -147,9 +150,20 @@ pub fn run_inspect(rest: &[String]) -> Result<(), String> {
     if input.is_none() && !pos.is_empty() {
         input = Some(pos.remove(0));
     }
-    let in_p = input.ok_or("inspect requires --input <in.lsi4|in.safetensors|in_dir|->")?;
+    let in_p = input.ok_or("inspect requires --input <in.safetensors|in_dir>")?;
     let mask = common.resolve_disabled_mask()?;
     common.propagate_runtime_env(mask);
-    let rep = inspect_auto(&in_p)?;
+    let in_path = Path::new(&in_p);
+    let is_safetensors_target = is_next_gen_quantized_checkpoint(in_path)
+        || in_path.extension().and_then(|e| e.to_str()) == Some("safetensors")
+        || in_path.is_dir();
+    let rep = if is_safetensors_target {
+        inspect_safetensors_path(in_path)?
+    } else {
+        return Err(format!(
+            "unsupported input '{}' for inspect: legacy pre-v0.6.0 .bitlock containers are retired; expected a .safetensors file or checkpoint directory",
+            in_p
+        ));
+    };
     emit_json(&rep, &common.report_out, false)
 }

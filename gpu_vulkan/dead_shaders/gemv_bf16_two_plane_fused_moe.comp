@@ -6,10 +6,10 @@
 #extension GL_KHR_shader_subgroup_shuffle    : require
 #extension GL_KHR_shader_subgroup_ballot     : require
 #extension GL_EXT_control_flow_attributes    : require
-#if defined(LSI4_VK_USE_INT64) && (LSI4_VK_USE_INT64 == 1)
+#if defined(BITLOCK_VK_USE_INT64) && (BITLOCK_VK_USE_INT64 == 1)
 #extension GL_ARB_gpu_shader_int64           : require
 #endif
-#if defined(LSI4_VK_USE_INT_DOT) && (LSI4_VK_USE_INT_DOT == 1)
+#if defined(BITLOCK_VK_USE_INT_DOT) && (BITLOCK_VK_USE_INT_DOT == 1)
 #extension GL_EXT_integer_dot_product        : require
 #endif
 
@@ -46,11 +46,11 @@
 //   - `VulkanBf16TwoPlaneMoeExpertsPlan` single-launch slab-batched decode (`N <= 8`).
 //
 // Calls:
-//   - Pure-integer 32-bit / Lsi4U64 helpers in `gpu_vulkan/common/bf16_two_plane_common.glsl`.
+//   - Pure-integer 32-bit / BitLockU64 helpers in `gpu_vulkan/common/bf16_two_plane_common.glsl`.
 
 #include "bf16_two_plane_common.glsl"
 
-LSI4_VK_DECLARE_LOCAL_SIZE_1D()
+BITLOCK_VK_DECLARE_LOCAL_SIZE_1D()
 
 layout(std430, binding = 0) readonly buffer SlabU4Buf {
     uvec4 data[];
@@ -99,7 +99,7 @@ layout(push_constant) uniform PushConsts {
     uint _pad0;
 } push_consts;
 
-const uint MOE_WG_ROWS = (LSI4_VK_SPEC_LOCAL_SIZE_X >= 4u) ? (LSI4_VK_SPEC_LOCAL_SIZE_X >> 2u) : 1u;
+const uint MOE_WG_ROWS = (BITLOCK_VK_SPEC_LOCAL_SIZE_X >= 4u) ? (BITLOCK_VK_SPEC_LOCAL_SIZE_X >> 2u) : 1u;
 
 uint bf16_two_plane_load_bf16_halfword(uint elem) {
     return (x_raw_buf.data[elem >> 1u] >> ((elem & 1u) << 4u)) & 0xFFFFu;
@@ -114,9 +114,9 @@ uvec4 bf16_two_plane_shuffle_uvec4(uvec4 v, uint mask) {
     );
 }
 
-Lsi4I64 bf16_two_plane_shuffle_i64(Lsi4I64 v, uint mask) {
-    uvec2 uv = lsi4_i64_to_uvec2(v);
-    return lsi4_i64_from_uvec2(uvec2(subgroupShuffleXor(uv.x, mask), subgroupShuffleXor(uv.y, mask)));
+BitLockI64 bf16_two_plane_shuffle_i64(BitLockI64 v, uint mask) {
+    uvec2 uv = bitlock_i64_to_uvec2(v);
+    return bitlock_i64_from_uvec2(uvec2(subgroupShuffleXor(uv.x, mask), subgroupShuffleXor(uv.y, mask)));
 }
 
 void main() {
@@ -170,7 +170,7 @@ void main() {
 
             [[dont_unroll]]
             for (uint blk_base = 0u; blk_base < num_blk64; blk_base += 4u) {
-                Lsi4I64 my_acc64 = lsi4_i64_zero();
+                BitLockI64 my_acc64 = bitlock_i64_zero();
                 int my_exp2 = 0;
                 bool my_has_dense = false;
 
@@ -236,7 +236,7 @@ void main() {
                     sum_wlos += subgroupShuffleXor(sum_wlos, 1u); sum_wlos += subgroupShuffleXor(sum_wlos, 2u);
 
                     bool has_tail = ((x_meta.x | x_meta.y) != 0u);
-                    Lsi4I64 tail_win = lsi4_i64_zero();
+                    BitLockI64 tail_win = bitlock_i64_zero();
                     uint deep_mask16 = 0u;
                     if (has_tail && row_ok) {
                         uint m32 = ((q & 2u) == 0u) ? x_meta.x : x_meta.y;
@@ -263,9 +263,9 @@ void main() {
                                         int xsgn = bitfieldExtract(int(x16), 15, 1);
                                         x_s = (x_s ^ xsgn) - xsgn;
                                         uint sh = x_exp8 - e_win_lo;
-                                        tail_win = lsi4_i64_add(
+                                        tail_win = bitlock_i64_add(
                                             tail_win,
-                                            lsi4_i64_shl_safe(lsi4_i64_from_i32(z_w * x_s), sh)
+                                            bitlock_i64_shl_safe(bitlock_i64_from_i32(z_w * x_s), sh)
                                         );
                                     } else {
                                         deep_mask16 |= (1u << l16);
@@ -275,8 +275,8 @@ void main() {
                         }
                     }
                     if (has_tail) {
-                        tail_win = lsi4_i64_add(tail_win, bf16_two_plane_shuffle_i64(tail_win, 1u));
-                        tail_win = lsi4_i64_add(tail_win, bf16_two_plane_shuffle_i64(tail_win, 2u));
+                        tail_win = bitlock_i64_add(tail_win, bf16_two_plane_shuffle_i64(tail_win, 1u));
+                        tail_win = bitlock_i64_add(tail_win, bf16_two_plane_shuffle_i64(tail_win, 2u));
                     }
 
                     if (q == b_idx && row_ok) {
@@ -284,13 +284,13 @@ void main() {
                         int sum_alos = bitfieldExtract(int(x_meta.w), 16, 16);
                         int top32 = (c_hh << 8) + c_mid + ((sum_whi + sum_ahi) << 7);
                         int ll32  = c_ll + ((sum_wlos + sum_alos) << 7) + 1048576;
-                        Lsi4I64 dense64 = lsi4_i64_add(
-                            lsi4_i64_shl_safe(lsi4_i64_from_i32(top32), 8u),
-                            lsi4_i64_from_i32(ll32)
+                        BitLockI64 dense64 = bitlock_i64_add(
+                            bitlock_i64_shl_safe(bitlock_i64_from_i32(top32), 8u),
+                            bitlock_i64_from_i32(ll32)
                         );
                         int exp_base = int(e_top + e_act_top) - 282;
-                        if (has_tail && !lsi4_i64_is_zero(tail_win)) {
-                            my_acc64 = lsi4_i64_add(lsi4_i64_shl_safe(dense64, 16u), tail_win);
+                        if (has_tail && !bitlock_i64_is_zero(tail_win)) {
+                            my_acc64 = bitlock_i64_add(bitlock_i64_shl_safe(dense64, 16u), tail_win);
                             my_exp2 = exp_base - 16;
                         } else {
                             my_acc64 = dense64;
@@ -323,7 +323,7 @@ void main() {
                                     int z_w = bf16_two_plane_decode_plane_a_mant_lo3_zero_dense(plane_a_u8, mant_lo3);
                                     int x_sig, x_exp2;
                                     bf16_two_plane_bf16_to_dyadic_pair(x16, x_sig, x_exp2);
-                                    item_st = StickyAccI64(lsi4_i64_from_i32(z_w * x_sig), int(e_top) - 141 + x_exp2);
+                                    item_st = StickyAccI64(bitlock_i64_from_i32(z_w * x_sig), int(e_top) - 141 + x_exp2);
                                     do_merge = true;
                                 }
                             }
@@ -356,7 +356,7 @@ void main() {
                                 bf16_two_plane_bf16_prod_leaf(w16, x16, ps, pe);
                                 rec = bf16_two_plane_dirty_merge(
                                     rec,
-                                    bf16_two_plane_dirty_record_from_leaf(StickyAccI64(lsi4_i64_from_i32(ps), pe), 0u)
+                                    bf16_two_plane_dirty_record_from_leaf(StickyAccI64(bitlock_i64_from_i32(ps), pe), 0u)
                                 );
                                 nf_csr = bf16_two_plane_nonfin_add_code2(nf_csr, rec.nonfin);
                             }

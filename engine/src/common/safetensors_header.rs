@@ -6,10 +6,9 @@
 //! mapping tensor names to `{"dtype", "shape", "data_offsets"}` plus optional `"__metadata__"`) so all
 //! checkpoint packagers, streaming slicers, runtime shard loaders, and test suites share one verified parser.
 //!
-//! Used by: Streaming `.safetensors` readers/writers, model packagers, runtime checkpoint loaders, and tests.
-//! Calls: `crate::common::dtypes::{DtypeCode, safetensors_dtype_to_code}`, `serde_json`, and `std::fs::File`.
+//! Used by: `crate::serve::model_metadata`, `crate::common::prng`, and header inspection tools.
+//! Calls: `serde_json` and `std::fs::File`.
 
-use crate::common::dtypes::{safetensors_dtype_to_code, DtypeCode};
 use serde_json::Value;
 use std::fs::File;
 use std::io::Read;
@@ -64,24 +63,6 @@ impl SafetensorsTensorMeta {
             return 0;
         }
         self.shape.iter().fold(1u64, |acc, &d| acc.saturating_mul(d as u64))
-    }
-
-    /// Return the typed `DtypeCode` corresponding to `self.dtype`.
-    ///
-    /// Used by: Codec and runtime tensor dispatchers.
-    /// Calls: `DtypeCode::from_safetensors_dtype`.
-    #[inline]
-    pub fn dtype_code(&self) -> DtypeCode {
-        DtypeCode::from_safetensors_dtype(&self.dtype)
-    }
-
-    /// Return the raw C-ABI numeric data-type code (`1..=20`) corresponding to `self.dtype`.
-    ///
-    /// Used by: Runtime `TensorSource::Safetensors` builders and `.lsi4` chunk headers.
-    /// Calls: `safetensors_dtype_to_code`.
-    #[inline]
-    pub fn raw_dtype_code(&self) -> u8 {
-        safetensors_dtype_to_code(&self.dtype)
     }
 }
 

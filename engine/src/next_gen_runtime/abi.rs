@@ -19,11 +19,11 @@ use bytemuck::{Pod, Zeroable};
 /// `minStorageBufferOffsetAlignment <= 256` for zero-copy `mmap -> VkBuffer` binding).
 pub const NEXTGEN_TENSOR_ALIGN_BYTES: usize = 256;
 
-/// Magic word for `Buffer1Header`: ASCII `"LSI1"` (`0x4C534931`).
-pub const BUFFER1_MAGIC_U32: u32 = 0x4C53_4931;
+/// Magic word for `Buffer1Header`: ASCII `"BLK1"` (`0x424C4B31`).
+pub const BUFFER1_MAGIC_U32: u32 = 0x424C_4B31;
 
-/// Magic word for `Buffer2Header`: ASCII `"LSI2"` (`0x4C534932`).
-pub const BUFFER2_MAGIC_U32: u32 = 0x4C53_4932;
+/// Magic word for `Buffer2Header`: ASCII `"BLK2"` (`0x424C4B32`).
+pub const BUFFER2_MAGIC_U32: u32 = 0x424C_4B32;
 
 /// Sentinel word offset indicating an optional sub-buffer section is absent.
 pub const WORD_OFFSET_ABSENT: u32 = 0xFFFF_FFFF;
@@ -44,6 +44,10 @@ pub enum FormatId {
     Fp8E4M3Modal2BitTile = 8,
     Nvfp4E2M1Delta4Scales = 9,
     Bf16SubtractiveSevenOctave = 10,
+    Fp16SubtractiveFourOctave = 11,
+    Fp32SevenOctaveSplitDraft = 12,
+    GptqInt4SplitThreeBitCore = 13,
+    Fp8E4M3SevenOctaveSplitDraft = 14,
 }
 
 impl FormatId {
@@ -61,6 +65,10 @@ impl FormatId {
             8 => Some(Self::Fp8E4M3Modal2BitTile),
             9 => Some(Self::Nvfp4E2M1Delta4Scales),
             10 => Some(Self::Bf16SubtractiveSevenOctave),
+            11 => Some(Self::Fp16SubtractiveFourOctave),
+            12 => Some(Self::Fp32SevenOctaveSplitDraft),
+            13 => Some(Self::GptqInt4SplitThreeBitCore),
+            14 => Some(Self::Fp8E4M3SevenOctaveSplitDraft),
             _ => None,
         }
     }
@@ -76,8 +84,13 @@ impl FormatId {
         matches!(
             self,
             Self::Bf16ChainedPopcount12OctSplitDraft
+                | Self::Int8Centered7BitSwarTile
                 | Self::Nvfp4E2M1Delta4Scales
                 | Self::Bf16SubtractiveSevenOctave
+                | Self::Fp16SubtractiveFourOctave
+                | Self::Fp32SevenOctaveSplitDraft
+                | Self::GptqInt4SplitThreeBitCore
+                | Self::Fp8E4M3SevenOctaveSplitDraft
         )
     }
 
@@ -91,6 +104,24 @@ impl FormatId {
                 | Self::Bf16ChainedPopcount20OctDirect
                 | Self::Bf16Swar4Lane12OctDirect
                 | Self::Bf16SubtractiveSevenOctave
+        )
+    }
+
+    /// True if this format represents lossless `FP16` weights.
+    #[inline]
+    pub const fn is_fp16(self) -> bool {
+        matches!(
+            self,
+            Self::Fp16ChainedPopcount10OctDirect | Self::Fp16SubtractiveFourOctave
+        )
+    }
+
+    /// True if this format represents lossless `FP32` weights.
+    #[inline]
+    pub const fn is_fp32(self) -> bool {
+        matches!(
+            self,
+            Self::Fp32ChainedPopcount11OctDirect | Self::Fp32SevenOctaveSplitDraft
         )
     }
 }
@@ -208,10 +239,10 @@ pub struct SubtractiveSevenOctaveBuffer1Header {
 
 impl Buffer1Header {
     /// View this `64 B` header as a dedicated `SubtractiveSevenOctaveBuffer1Header` when
-    /// `format_id == 10` (`FormatId::Bf16SubtractiveSevenOctave`).
+    /// `format_id` is `10` (`Bf16SubtractiveSevenOctave`) or `11` (`Fp16SubtractiveFourOctave`).
     #[inline]
     pub fn as_subtractive_seven_octave_header(&self) -> Option<SubtractiveSevenOctaveBuffer1Header> {
-        if self.is_subtractive_seven_octave() {
+        if self.is_subtractive_seven_octave() || self.is_fp16_subtractive_four_octave() {
             Some(bytemuck::cast(*self))
         } else {
             None
@@ -237,11 +268,18 @@ impl Buffer1Header {
         (self.flags & BUF1_FLAG_W0_B6_TIGHT) != 0
     }
 
-    /// Return `true` when this tensor uses the strict `3`-pass `SubtractiveSevenOctave` layout.
+    /// Return `true` when this tensor uses the strict `3`-pass `SubtractiveSevenOctave` (`BF16`) layout.
     #[inline]
     pub const fn is_subtractive_seven_octave(&self) -> bool {
         self.format_id == FormatId::Bf16SubtractiveSevenOctave.as_u32()
-            || (self.flags & BUF1_FLAG_SUBTRACTIVE_SEVEN_OCTAVE) != 0
+            || ((self.flags & BUF1_FLAG_SUBTRACTIVE_SEVEN_OCTAVE) != 0
+                && self.format_id != FormatId::Fp16SubtractiveFourOctave.as_u32())
+    }
+
+    /// Return `true` when this tensor uses the strict `3`-pass `Fp16SubtractiveFourOctave` (`FP16`) layout.
+    #[inline]
+    pub const fn is_fp16_subtractive_four_octave(&self) -> bool {
+        self.format_id == FormatId::Fp16SubtractiveFourOctave.as_u32()
     }
 
     /// Return `true` when `superblock_mode` directory (`Mode 1..3`) is present in `weight_buf1_u32`.
@@ -318,6 +356,16 @@ impl Buffer1Header {
         if fmt == FormatId::Passthrough {
             return Err("Buffer1Header cannot carry format_id=0 (Passthrough)".to_string());
         }
+        if fmt == FormatId::Nvfp4E2M1Delta4Scales {
+            let words: [u32; 16] = bytemuck::cast(*self);
+            if words[2] == 0 || words[3] == 0 || words[12] != 108 || (words[6] as usize) >= total_words {
+                return Err(format!(
+                    "Nvfp4Delta4Buffer1Header invalid: M={}, K={}, stride={}, tiles_off={}, total_words={}",
+                    words[2], words[3], words[12], words[6], total_words
+                ));
+            }
+            return Ok(());
+        }
         if self.orig_m == 0 || self.orig_k == 0 || self.num_experts == 0 {
             return Err(format!(
                 "Buffer1Header zero dimension: M={}, K={}, E={}",
@@ -338,7 +386,9 @@ impl Buffer1Header {
             ));
         }
         let tw = total_words as u64;
-        if (self.tile_off_word_off as u64) + (self.total_tiles as u64) + 1 > tw {
+        if self.tile_off_word_off != WORD_OFFSET_ABSENT
+            && (self.tile_off_word_off as u64) + (self.total_tiles as u64) + 1 > tw
+        {
             return Err("Buffer1Header tile_off_u32 table exceeds buffer bounds".to_string());
         }
         if (self.tiles_data_word_off as u64) >= tw {
@@ -477,6 +527,27 @@ impl Buffer2Header {
         }
         let header_words = (header_bytes / 4) as u32;
         let total_words = (bytes.len() / 4) as u32;
+        if header.format_id == FormatId::Nvfp4E2M1Delta4Scales.as_u32() {
+            let w2: [u32; 6] = bytemuck::cast(header);
+            if w2[4] < header_words || w2[4] >= total_words || w2[5] != 32 {
+                return Err("Nvfp4Delta4Buffer2Header invalid offsets or stride".to_string());
+            }
+            return Ok(header);
+        }
+        if header.format_id == FormatId::Int8Centered7BitSwarTile.as_u32() {
+            // Format 7 layout: [magic, fmt=7, esc_tile_off, low3_data_off, esc_data_off, total_escape_nibbles].
+            let w2: [u32; 6] = bytemuck::cast(header);
+            if w2[2] < header_words
+                || w2[2] >= total_words
+                || w2[3] < w2[2]
+                || w2[3] >= total_words
+                || w2[4] < w2[3]
+                || w2[4] > total_words
+            {
+                return Err("Int8SplitDraftBuffer2Header invalid offsets".to_string());
+            }
+            return Ok(header);
+        }
         if header.tile_off_word_off < header_words
             || header.tile_off_word_off >= total_words
             || header.tiles_data_word_off >= total_words
@@ -560,6 +631,8 @@ pub const ACT_LAYOUT_MODE_TRIPLE_COLPACKED_A0_A1_A2: u32 = 2;
 /// (`0` cross-token exponent coupling; writes pair-0 `A0/A1` into words `[72..135]` of each
 /// `196`-word `(tok, blk64)` record with `0` extra VRAM).
 pub const ACT_LAYOUT_MODE_MOE_PER_TOKEN: u32 = 2;
+/// Inline raw packed `FP16` activations (`2` FP16s/u32 directly in `binding = 2`, zero Stage-A dispatch).
+pub const ACT_LAYOUT_MODE_RAW_FP16_DRAFT: u32 = 3;
 
 /// Universal `112 B` (`28 x u32`, `<= 128 B`) Vulkan push-constant block shared across all
 /// next-generation compute pipelines (`ZERO_TO_ONE_SPEC.md` §6.3).
@@ -640,7 +713,7 @@ impl MatrixPushConstants {
         if (b1.flags & BUF1_FLAG_PLANE_A_IS_S8) != 0 {
             flags |= PC_FLAG_PLANE_A_IS_S8;
         }
-        if b1.is_subtractive_seven_octave() {
+        if b1.is_subtractive_seven_octave() || b1.is_fp16_subtractive_four_octave() {
             if b1.has_non_primary_modes() {
                 flags |= PC_FLAG_SUBTRACTIVE_HAS_NON_PRIMARY_MODES;
             }
@@ -696,6 +769,11 @@ impl MatrixPushConstants {
                 0
             },
         }
+    }
+
+    #[inline]
+    pub fn set_group_k_blocks(&mut self, group_k_blocks: u32) {
+        self.reserved_pad = group_k_blocks;
     }
 
     #[inline]
@@ -970,7 +1048,7 @@ pub const SPEC_DEFAULT_COOLDOWN_STEPS: u32 = 16;
 /// Cost-ratio-derived speculative burst controller thresholds packed into
 /// `MatrixPushConstants.num_blk64` for `spec_verify_and_kv_rollback.comp` (`0` = `DEFAULT`).
 ///
-/// Backed formally by `LosslessSparseInt4.NextGenLosslessOperational.wave112_spec_wald_ema_exact`.
+/// Backed formally by `BitLock.NextGenLosslessOperational.wave112_spec_wald_ema_exact`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SpecThresholdConfig {
     /// Minimum Q8 Wald-Identity EMA to remain in / enter `K = 3` (`N = 4` Verify).
@@ -1113,7 +1191,7 @@ pub const fn wald_ema_burst_q8(ema_q8: u32, draft_k: u32, accepted: u32) -> u32 
 /// Exact cost-optimal tail clamp preserving `launched_k in {0, 3, 7, 15}` and `launched_k <= active_draft_k`.
 #[inline]
 pub const fn clamp_burst_draft_k_for_remaining(active_draft_k: u32, remaining_tokens: u32) -> u32 {
-    if remaining_tokens <= 3 {
+    if remaining_tokens <= 1 {
         0
     } else if remaining_tokens <= 6 {
         if active_draft_k < 3 {
@@ -1127,13 +1205,19 @@ pub const fn clamp_burst_draft_k_for_remaining(active_draft_k: u32, remaining_to
         } else {
             7
         }
+    } else if remaining_tokens <= 24 {
+        if active_draft_k < 15 {
+            active_draft_k
+        } else {
+            15
+        }
     } else {
         active_draft_k
     }
 }
 
-/// `96 B` (`24 x u32`) GPU-resident control block for self-speculative burst decoding
-/// (`NEXT_GEN_LOSSLESS_IMPLEMENTATION_PLAN.md` §3.3 L113, `K ∈ {0, 3, 7, 15}` -> `N ∈ {1, 4, 8, 16}`).
+/// `160 B` (`40 x u32`) GPU-resident control block for self-speculative burst decoding
+/// (`K ∈ {0, 3, 7, 15, 31}` -> `N ∈ {1, 4, 8, 16, 32}`).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Pod, Zeroable)]
 pub struct SpecControlState {
@@ -1144,7 +1228,8 @@ pub struct SpecControlState {
     pub low_accept_cooldown: u32,
     pub generated_count: u32,
     pub eos_hit: u32,
-    pub draft_tokens: [u32; 17],
+    pub draft_tokens: [u32; 32],
+    pub bonus_draft_token: u32,
 }
 
 impl SpecControlState {
@@ -1155,7 +1240,7 @@ impl SpecControlState {
         first_committed_token: u32,
         initial_draft_k: u32,
     ) -> Self {
-        let mut draft_tokens = [0u32; 17];
+        let mut draft_tokens = [0u32; 32];
         draft_tokens[0] = first_committed_token;
         Self {
             kv_len: initial_kv_len,
@@ -1166,6 +1251,7 @@ impl SpecControlState {
             generated_count: 0,
             eos_hit: 0,
             draft_tokens,
+            bonus_draft_token: 0,
         }
     }
 
@@ -1333,7 +1419,7 @@ mod tests {
         assert_eq!(core::mem::size_of::<Buffer1Header>(), 64);
         assert_eq!(core::mem::size_of::<Buffer2Header>(), 24);
         assert_eq!(core::mem::size_of::<MatrixPushConstants>(), 112);
-        assert_eq!(core::mem::size_of::<SpecControlState>(), 96);
+        assert_eq!(core::mem::size_of::<SpecControlState>(), 160);
 
         // Verify critical byte offsets in MatrixPushConstants (`ZERO_TO_ONE_SPEC.md` §6.3).
         let pc = MatrixPushConstants::default();

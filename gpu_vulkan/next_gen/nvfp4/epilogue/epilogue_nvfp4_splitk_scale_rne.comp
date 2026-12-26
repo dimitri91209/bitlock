@@ -1,0 +1,63 @@
+// SPDX-License-Identifier: Apache-2.0
+// Split-K StickyAccI64 Reduce + `weight_global_scale_inv` Post-Scale + Optional Bias + Single Final RNE
+// Epilogue for FormatId::Nvfp4E2M1Delta4Scales (9).
+//   - 100% pure integer Core Vulkan 1.3 (0 OpTypeFloat, 0 Int64, 0 u128, subgroup-agnostic S in {8,16,32,64}).
+//   - Layout B (6 SSBOs): binding 0 = partials_in (uvec4), binding 3 = bias_buf, binding 4 = out_buf.
+//   Used by: engine/src/next_gen_runtime/nvfp4_e2m1_delta4_scales/
+//   Calls:   sticky_i64_uvec2.glsl, nvfp4_e2m1_delta4_scales_abi.glsl
+#version 460
+#extension GL_KHR_shader_subgroup_basic   : require
+#extension GL_EXT_control_flow_attributes : require
+
+#include "sticky_i64_uvec2.glsl"
+#define NEXTGEN_NVFP4_NEED_STICKY64
+#include "nvfp4_e2m1_delta4_scales_abi.glsl"
+
+NEXTGEN_DECLARE_LOCAL_SIZE_1D();
+
+layout(std430, binding = 0) readonly  buffer PartialsInputBuffer { uvec4 data[]; } partials_in;
+layout(std430, binding = 1) readonly  buffer PrimaryWeightBuffer { uint  data[]; } primary_weight_buf;
+layout(std430, binding = 2) readonly  buffer UnusedBuffer2       { uint  data[]; } unused_b2;
+layout(std430, binding = 3) readonly  buffer BiasBuffer          { uint  data[]; } bias_buf;
+layout(std430, binding = 4) writeonly buffer OutputBuffer        { uint  data[]; } out_buf;
+layout(std430, binding = 5) readonly  buffer AuxiliaryRouteBuffer{ uint  data[]; } aux_route_buf;
+
+void main() {
+    // Each thread processes one packed BF16 pair (2 adjacent rows: row0 = 2*pair, row1 = 2*pair + 1)
+    // for token (or MoE assignment index) `tok = gl_WorkGroupID.y`.
+    uint pair_idx = gl_WorkGroupID.x * SPEC_LOCAL_SIZE_X + gl_LocalInvocationID.x;
+    uint tok      = gl_WorkGroupID.y;
+    uint row0     = pair_idx << 1u;
+    if (row0 >= pc.M || tok >= pc.N) return;
+
+    uint sk_slices = max(pc.split_k_slices, 1u);
+    bool has_bias  = (pc.flags & PC_FLAG_HAS_BIAS) != 0u;
+    uint global_scale_bits = pc.weight_global_scale_inv_f32_bits;
+    if ((pc.nvfp4_header_flags & NVFP4_FLAG_IS_MOE_3D) != 0u) {
+        uint expert_id = aux_route_buf.data[pc.aux_word_offset + (tok << 1u) + 1u];
+        global_scale_bits = primary_weight_buf.data[pc.moe_expert_desc_u32 + expert_id];
+    }
+
+    uint out_pair = 0u;
+    [[unroll]] for (uint sub = 0u; sub < 2u; ++sub) {
+        uint row = row0 + sub;
+        if (row >= pc.M) continue;
+        uint base_idx = row * sk_slices * pc.N + tok;
+        uvec4 p0 = partials_in.data[base_idx];
+        StickyAccI64 acc = StickyAccI64(p0.xy, int(p0.z), p0.w);
+        [[dont_unroll]] for (uint s = 1u; s < sk_slices; ++s) {
+            uvec4 ps = partials_in.data[base_idx + s * pc.N];
+            acc = sticky_merge_i64(acc, StickyAccI64(ps.xy, int(ps.z), ps.w));
+        }
+        acc = nvfp4_apply_f32_scale_sticky_i64(acc, global_scale_bits);
+        if (has_bias) {
+            uint bw  = bias_buf.data[pc.bias_word_offset + (row >> 1u)];
+            uint b16 = (bw >> ((row & 1u) << 4u)) & 0xFFFFu;
+            acc = sticky_merge_i64(acc, sticky_i64_from_bf16_bits(b16));
+        }
+        uint bf16_u16 = nvfp4_sticky_i64_to_bf16_rne(acc);
+        out_pair |= (bf16_u16 << (sub << 4u));
+    }
+
+    out_buf.data[(pc.token_offset + tok) * pc.out_row_stride_u32 + pair_idx] = out_pair;
+}

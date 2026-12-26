@@ -1,0 +1,72 @@
+// SPDX-License-Identifier: Apache-2.0
+// Production-Spec MoE `moe_combine_sticky_i64_fp16.comp` (Layout B, 112 B PC, SpecId 0..5)
+//   Used by: engine/src/next_gen_runtime/dispatch_matrix.rs (shared by FP16 MoE and GPTQ INT4 OLMoE)
+//   Calls:   common_abi.glsl, sticky_i64_uvec2.glsl
+//   Architecture (Core Rules 2, 4, 14, 16):
+//     - 100% Pure Integer Core Vulkan 1.3 (0 OpTypeFloat, 0 OpUDiv/OpUMod, 0 Int64)
+//     - Exact StickyAccI64 single-step FP16 RNE combine across top_k >= 1 experts & arbitrary
+//       FP16 router weights (plus optional shared-expert addition when PC_FLAG_HAS_BIAS != 0).
+//       Uses StickyAccI64 (62-bit window, 51 guard bits above FP16) because two FP16 products
+//       (22 bits each) separated by >= 8 octaves would exceed StickyAccI32's 29-bit window.
+#version 460
+#extension GL_EXT_control_flow_attributes : require
+
+#include "common_abi.glsl"
+#include "sticky_i64_uvec2.glsl"
+
+NEXTGEN_DECLARE_LOCAL_SIZE_1D();
+
+// Layout B (6 SSBOs)
+//   binding 0: expert_outputs_fp16 ([N * top_k, hidden_size] packed u32 FP16 pairs)
+//   binding 1: shared_expert_fp16  (optional [N, hidden_size] packed u32 FP16 pairs when PC_FLAG_HAS_BIAS != 0)
+//   binding 2: router_weights_fp16 ([N, top_k] packed u32 FP16 pairs)
+//   binding 3: unused
+//   binding 4: out_fp16            ([N, hidden_size] packed u32 FP16 pairs)
+//   binding 5: unused
+layout(std430, binding = 0) readonly  buffer ExpertOutBuf  { uint data[]; } expert_out_buf;
+layout(std430, binding = 1) readonly  buffer SharedExpBuf  { uint data[]; } shared_out_buf;
+layout(std430, binding = 2) readonly  buffer RouterWBuf    { uint data[]; } router_weight_buf;
+layout(std430, binding = 3) readonly  buffer UnusedBuf3    { uint data[]; } unused_buf3;
+layout(std430, binding = 4) writeonly buffer OutCombined   { uint data[]; } out_buf;
+layout(std430, binding = 5) readonly  buffer UnusedBuf5    { uint data[]; } unused_buf5;
+
+// pc.M = hidden_size, pc.N = num_tokens, pc.num_experts_or_survivors = top_k
+// pc.out_row_stride_u32 = (hidden_size + 1) >> 1
+void main() {
+    uint pair_idx  = gl_WorkGroupID.x * SPEC_LOCAL_SIZE_X + gl_LocalInvocationID.x;
+    uint token_idx = gl_WorkGroupID.y;
+    uint col0      = pair_idx << 1u;
+    if (col0 >= pc.M || token_idx >= pc.N) return;
+
+    uint top_k      = pc.num_experts_or_survivors;
+    bool has_shared = (pc.flags & PC_FLAG_HAS_BIAS) != 0u;
+    uint packed_out = 0u;
+
+    [[dont_unroll]] for (uint half_idx = 0u; half_idx < 2u; ++half_idx) {
+        uint col_idx   = col0 + half_idx;
+        uint fp16_bits = 0u;
+        if (col_idx < pc.M) {
+            StickyAccI64 acc = sticky_i64_zero();
+            [[dont_unroll]] for (uint expert_slot = 0u; expert_slot < top_k; ++expert_slot) {
+                uint weight_idx   = token_idx * top_k + expert_slot;
+                uint weight_word  = router_weight_buf.data[weight_idx >> 1u];
+                uint weight_fp16  = (weight_word >> ((weight_idx & 1u) << 4u)) & 0xFFFFu;
+
+                uint expert_base  = (token_idx * top_k + expert_slot) * pc.out_row_stride_u32;
+                uint expert_word  = expert_out_buf.data[expert_base + pair_idx];
+                uint expert_fp16  = (expert_word >> (half_idx << 4u)) & 0xFFFFu;
+
+                acc = sticky_merge_i64(acc, sticky_i64_from_fp16_product(expert_fp16, weight_fp16));
+            }
+            if (has_shared) {
+                uint shared_word = shared_out_buf.data[token_idx * pc.out_row_stride_u32 + pair_idx];
+                uint shared_fp16 = (shared_word >> (half_idx << 4u)) & 0xFFFFu;
+                acc = sticky_merge_i64(acc, sticky_i64_from_fp16_bits(shared_fp16));
+            }
+            fp16_bits = sticky_i64_to_fp16_rne(acc);
+        }
+        packed_out |= (fp16_bits << (half_idx << 4u));
+    }
+
+    out_buf.data[(pc.token_offset + token_idx) * pc.out_row_stride_u32 + pair_idx] = packed_out;
+}

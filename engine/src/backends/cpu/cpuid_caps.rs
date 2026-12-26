@@ -6,7 +6,7 @@
 //! Operating System Extended Control Register `0` (`XCR0` via `_xgetbv(0)`) so 256-bit and 512-bit
 //! vector instructions execute strictly when both silicon feature bits and operating-system
 //! context-save state (`YMM` bits `1..=2` and `Opmask`/`ZMM` bits `5..=7`, mask `0xE6`) are enabled.
-//! Also honors the `LSI4_FORCE_ISA` environment variable (`"scalar"` or `"avx2"`) for deterministic
+//! Also honors the `BITLOCK_FORCE_ISA` environment variable (`"scalar"` or `"avx2"`) for deterministic
 //! fallback parity verification on 512-bit-capable hosts.
 //!
 //! Used by: `crate::backends::cpu::avx512_kernels`, `crate::runtime`, and CPU instruction-set parity
@@ -52,7 +52,7 @@ pub struct CpuCaps {
 
 impl CpuCaps {
     /// Probe the active processor and operating system for vector instruction-set support, then apply
-    /// any explicit `LSI4_FORCE_ISA` downgrade (`"scalar"` or `"avx2"`).
+    /// any explicit `BITLOCK_FORCE_ISA` downgrade (`"scalar"` or `"avx2"`).
     ///
     /// Mathematical and architectural exactness:
     /// 1. Reads `CPUID.(EAX=1, ECX=0):ECX.OSXSAVE[bit 27]` before invoking `_xgetbv(0)`, preventing
@@ -60,7 +60,7 @@ impl CpuCaps {
     /// 2. Requires `(XCR0 & 0x06) == 0x06` (`XMM` bit 1 + `YMM` bit 2) before enabling `FMA` or `AVX2`,
     ///    and `(XCR0 & 0xE6) == 0xE6` (adding opmask bit 5, upper-256 `ZMM0..15` bit 6, and `ZMM16..31`
     ///    bit 7) before enabling any `AVX-512` sub-feature.
-    /// 3. Masks capability booleans cleanly when `LSI4_FORCE_ISA=scalar` or `LSI4_FORCE_ISA=avx2` is set
+    /// 3. Masks capability booleans cleanly when `BITLOCK_FORCE_ISA=scalar` or `BITLOCK_FORCE_ISA=avx2` is set
     ///    so reference scalar and 256-bit code paths can be audited on the same host machine.
     ///
     /// Used by: `cpu_any_float_gemm_f32`, `cpu_any_int_fp4_gemm_f32`, `cpu_vnni_i8_i4_e2m1_gemm_f32`,
@@ -121,7 +121,7 @@ impl CpuCaps {
             }
         }
 
-        if let Ok(mode) = std::env::var("LSI4_FORCE_ISA") {
+        if let Ok(mode) = std::env::var("BITLOCK_FORCE_ISA") {
             let m = mode.trim().to_ascii_lowercase();
             if m == "scalar" {
                 caps.avx2 = false;

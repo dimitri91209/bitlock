@@ -6,7 +6,7 @@ shared by `verify_model_equivalence.py`, `verify_external_checkpoint.py`, and
 `verify_multimodal_and_moe_universality.py` when executing through the shared backend-agnostic
 `BitLockEngineRunner` (`--backend vulkan` or `--backend hip --engine-runner`).
 
-Strictly imports only Python standard library modules and `integrations/lsi4_hf/engine_runner.py`
+Strictly imports only Python standard library modules and `integrations/bitlock/engine_runner.py`
 (`0` `import torch`, `0` `libamdhip64.so` on `--backend vulkan`).
 
 Used by:
@@ -14,7 +14,7 @@ Used by:
   - `scripts/verify_external_checkpoint.py`
   - `scripts/verify_multimodal_and_moe_universality.py`
 Calls:
-  - `integrations/lsi4_hf/engine_runner.py` (`assert_zero_rocm_loaded`,
+  - `integrations/bitlock/engine_runner.py` (`assert_zero_rocm_loaded`,
     `compare_native_vs_bitlock_engine`, `scan_loaded_rocm_libraries`)
   - `engine/target/release/bitlock` (`quantize-model`, `verify`).
 """
@@ -36,9 +36,9 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 TEST_MODELS_DIR = REPO_ROOT / "test_models"
 
 # Pure-Python C-ABI descriptor, dtype, plane, and disable-mask constants matching
-# `include/lsi4_runtime.h` and `engine/src/common/gpu_abi_layout.rs` bit-for-bit (`0` PyTorch imports).
-LSI4_DESC_MAGIC_V3 = 0x3349534C
-LSI4_MC_PLANES_MAGIC_V3 = 0x434D334C
+# `include/bitlock_runtime.h` and `engine/src/common/gpu_abi_layout.rs` bit-for-bit (`0` PyTorch imports).
+BITLOCK_DESC_MAGIC_V3 = 0x334B4C42
+BITLOCK_MC_PLANES_MAGIC_V3 = 0x434D4B42
 DESC_FLAG_IS_PASSTHROUGH = 1 << 12
 
 DTYPE_F8_E5M2 = 1
@@ -177,7 +177,7 @@ def argv_wants_engine_runner(argv: list[str]) -> bool:
 def find_bitlock_bin() -> Path:
     for cand in (
         REPO_ROOT / "engine" / "target" / "release" / "bitlock",
-        REPO_ROOT / "engine" / "target" / "release" / "lsi4",
+        REPO_ROOT / "engine" / "target" / "release" / "bitlock",
         REPO_ROOT / "engine" / "target" / "debug" / "bitlock",
     ):
         if cand.is_file():
@@ -230,8 +230,8 @@ def quantize_via_bitlock_cli(
 
 
 def _read_num_tensors_quantized(dst_dir: Path) -> int:
-    """Read exact `num_tensors_quantized` from `model.lsi4.index.json`, `next_gen` metadata, or `.lsi4_desc` fallback."""
-    idx_p = dst_dir / "model.lsi4.index.json"
+    """Read exact `num_tensors_quantized` from `model.bitlock.index.json`, `next_gen` metadata, or `.bitlock_desc` fallback."""
+    idx_p = dst_dir / "model.bitlock.index.json"
     if idx_p.is_file():
         meta = json.loads(idx_p.read_text(encoding="utf-8"))
         return int(
@@ -254,24 +254,24 @@ def _read_num_tensors_quantized(dst_dir: Path) -> int:
                 if isinstance(info, dict) and int(info.get("format_id", 0)) != 0
             )
         else:
-            cnt += sum(1 for k in hdr if k.endswith(".lsi4_desc"))
+            cnt += sum(1 for k in hdr if k.endswith(".bitlock_desc"))
     return cnt
 
 
 def _make_case_dir_suffix(extra_flags: list[str]) -> str:
     """Derive a collision-free directory suffix from `quantize-model` flags so caches never alias."""
     if not extra_flags:
-        return "lsi4"
+        return "bitlock"
     parts: list[str] = []
     for tok in extra_flags:
         clean = tok.strip("-").replace("-", "_").replace(",", "_").replace("=", "_")
         if clean:
             parts.append(clean)
-    return "lsi4_" + "_".join(parts)
+    return "bitlock_" + "_".join(parts)
 
 
 def _audit_planes_and_descs_pure(
-    lsi4_dir: Path,
+    bitlock_dir: Path,
     expected_disable_mask: int,
     *,
     require_quantized: bool = False,
@@ -282,8 +282,8 @@ def _audit_planes_and_descs_pure(
     `< 1 MiB` streaming header reads) enforcing identical disable-mask, remainder-dtype, and
     zero-sub16-float-reencoding invariants as `verify_model_equivalence.py::_audit_planes_and_descs`.
     """
-    st_files = sorted(lsi4_dir.glob("*.safetensors"))
-    assert st_files, f"No .safetensors files in {lsi4_dir}"
+    st_files = sorted(bitlock_dir.glob("*.safetensors"))
+    assert st_files, f"No .safetensors files in {bitlock_dir}"
 
     # Fast-path audit for `lossless_dyadic_integer_v1` (`next_gen` FormatId 10 / 8p2) checkpoints.
     ng_descs = 0
@@ -372,7 +372,7 @@ def _audit_planes_and_descs_pure(
         f.seek(abs_start)
         hdr8 = f.read(8)
         magic_mc = struct.unpack_from("<I", hdr8, 0)[0]
-        if magic_mc == LSI4_MC_PLANES_MAGIC_V3:
+        if magic_mc == BITLOCK_MC_PLANES_MAGIC_V3:
             multi_chunk_tensors += 1
             num_chunks = struct.unpack_from("<I", hdr8, 4)[0]
             mc_table = f.read(num_chunks * 16)
@@ -523,15 +523,15 @@ def _audit_planes_and_descs_pure(
                     companion_scale_bytes += blen
 
             for k, meta in st_hdr.items():
-                if k == "__metadata__" or not isinstance(meta, dict) or not k.endswith(".lsi4_desc"):
+                if k == "__metadata__" or not isinstance(meta, dict) or not k.endswith(".bitlock_desc"):
                     continue
-                prefix = k[: -len(".lsi4_desc")]
+                prefix = k[: -len(".bitlock_desc")]
                 offs = meta["data_offsets"]
                 f.seek(data_base + int(offs[0]))
                 desc_bytes = f.read(int(offs[1]) - int(offs[0]))
                 assert len(desc_bytes) == 64, f"{k}: expected 64-byte TensorRuntimeDesc, got {len(desc_bytes)}"
                 magic_ver = struct.unpack_from("<I", desc_bytes, 0)[0]
-                assert magic_ver == LSI4_DESC_MAGIC_V3, f"{k}: invalid magic 0x{magic_ver:x}"
+                assert magic_ver == BITLOCK_DESC_MAGIC_V3, f"{k}: invalid magic 0x{magic_ver:x}"
                 native_dtype = desc_bytes[5]
                 transform_kind = desc_bytes[6]
                 desc_flags = struct.unpack_from("<H", desc_bytes, 10)[0]
@@ -551,7 +551,7 @@ def _audit_planes_and_descs_pure(
                     body_layers_quantized += 1
                 if transform_kind != 0 or basis_flags != 0:
                     h64_tensors += 1
-                planes_key = f"{prefix}.lsi4_planes"
+                planes_key = f"{prefix}.bitlock_planes"
                 assert planes_key in st_hdr, f"Missing {planes_key}"
                 p_offs = st_hdr[planes_key]["data_offsets"]
                 _audit_plane_stream(
@@ -564,11 +564,11 @@ def _audit_planes_and_descs_pure(
                 )
 
     if require_quantized:
-        assert desc_count > 0, f"No .lsi4_desc tensors found in {lsi4_dir}"
+        assert desc_count > 0, f"No .bitlock_desc tensors found in {bitlock_dir}"
     else:
-        assert desc_count == 0, f"Expected 0 .lsi4_desc tensors in full-passthrough {lsi4_dir}, got {desc_count}"
+        assert desc_count == 0, f"Expected 0 .bitlock_desc tensors in full-passthrough {bitlock_dir}, got {desc_count}"
     if expect_multi_chunk:
-        assert multi_chunk_tensors > 0, f"Expected multi-chunk LM3C planes in {lsi4_dir}, got 0"
+        assert multi_chunk_tensors > 0, f"Expected multi-chunk LM3C planes in {bitlock_dir}, got 0"
 
     return {
         "desc_count": desc_count,
@@ -739,11 +739,11 @@ def load_hf_reference(ref_dir: str, model_key: str) -> dict[str, Any] | None:
 
 def run_model_equivalence_engine_cli(argv: list[str]) -> None:
     """Zero-PyTorch `verify_model_equivalence.py` entrypoint for `--backend vulkan` & `--engine-runner`."""
-    from lsi4_hf.engine_runner import (
+    from bitlock.engine_runner import (
         assert_zero_rocm_loaded,
         compare_native_vs_bitlock_engine,
     )
-    from lsi4_hf.options import resolve_host_disabled_mask
+    from bitlock.options import resolve_host_disabled_mask
 
     p = argparse.ArgumentParser(description="BitLock Engine Runner model equivalence verifier")
     p.add_argument("--backend", default="vulkan")
@@ -766,7 +766,7 @@ def run_model_equivalence_engine_cli(argv: list[str]) -> None:
     p.add_argument("--work-dir", default="")
     p.add_argument("--reps", type=int, default=1, help="Independent timing repetitions per row (median/min/max reported).")
     p.add_argument("--hf-reference-dir", default="", help="Directory of stock-HF reference JSONs (<model_key>.json).")
-    p.add_argument("--measure-no-spec", action="store_true", help="Add a BitLock row with LSI4_SELF_SPEC=0.")
+    p.add_argument("--measure-no-spec", action="store_true", help="Add a BitLock row with BITLOCK_SELF_SPEC=0.")
     p.add_argument("--record-only", action="store_true", help="Record failed checks instead of aborting.")
     p.add_argument("--max-seq-len", type=int, default=512)
     args, _unknown = p.parse_known_args(argv)
@@ -784,7 +784,7 @@ def run_model_equivalence_engine_cli(argv: list[str]) -> None:
     ephemeral_base = (
         Path(args.work_dir)
         if args.work_dir
-        else (Path("/dev/shm") / "lsi4_ephemeral_engine_equiv")
+        else (Path("/dev/shm") / "bitlock_ephemeral_engine_equiv")
     )
 
     results: list[dict[str, Any]] = []
@@ -812,13 +812,13 @@ def run_model_equivalence_engine_cli(argv: list[str]) -> None:
 
             existing_named: Path | None = None
             if reuse_q and allow_primary_cache:
-                existing_compact = TEST_MODELS_DIR / f"{mkey}__lsi4_compact"
+                existing_compact = TEST_MODELS_DIR / f"{mkey}__bitlock_compact"
                 if existing_compact.is_dir():
                     existing_named = existing_compact
                 else:
                     matches = [
                         cand
-                        for cand in sorted(TEST_MODELS_DIR.glob(f"{mkey}__lsi4_accuracy_mode_*"))
+                        for cand in sorted(TEST_MODELS_DIR.glob(f"{mkey}__bitlock_accuracy_mode_*"))
                         if cand.is_dir() and "strict" not in cand.name.lower()
                     ]
                     if matches:
@@ -1037,7 +1037,7 @@ def run_model_equivalence_engine_cli(argv: list[str]) -> None:
                 if created_tmp and dst_dir.exists():
                     shutil.rmtree(dst_dir, ignore_errors=True)
     finally:
-        if not args.keep_quantized and ephemeral_base.exists() and str(ephemeral_base).startswith("/dev/shm/lsi4_ephemeral"):
+        if not args.keep_quantized and ephemeral_base.exists() and str(ephemeral_base).startswith("/dev/shm/bitlock_ephemeral"):
             shutil.rmtree(ephemeral_base, ignore_errors=True)
 
     payload = {
@@ -1061,11 +1061,11 @@ def run_model_equivalence_engine_cli(argv: list[str]) -> None:
 
 def run_external_checkpoint_engine_cli(argv: list[str]) -> None:
     """Zero-PyTorch `verify_external_checkpoint.py` entrypoint for `--backend vulkan` & `--engine-runner`."""
-    from lsi4_hf.engine_runner import (
+    from bitlock.engine_runner import (
         assert_zero_rocm_loaded,
         compare_native_vs_bitlock_engine,
     )
-    from lsi4_hf.options import resolve_host_disabled_mask
+    from bitlock.options import resolve_host_disabled_mask
 
     p = argparse.ArgumentParser(description="BitLock Engine Runner external checkpoint verifier")
     p.add_argument("--input", required=True)
@@ -1244,7 +1244,7 @@ def run_multimodal_moe_engine_eval_worker(
     result_json: Path,
 ) -> None:
     """Zero-PyTorch child worker evaluating a pre-generated multimodal/MoE fixture via `BitLockEngineRunner`."""
-    from lsi4_hf.engine_runner import (
+    from bitlock.engine_runner import (
         assert_zero_rocm_loaded,
         compare_native_vs_bitlock_engine,
     )

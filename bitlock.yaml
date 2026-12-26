@@ -6,7 +6,7 @@
 # Used by:
 #   - Rust command-line binary (`./engine/target/release/bitlock --config bitlock.yaml` and
 #     `./engine/target/release/bitlock emit-configs --config bitlock.yaml`).
-#   - Python shared YAML parser (`integrations/lsi4_hf/yaml_config.py:load_bitlock_yaml`), invoked
+#   - Python shared YAML parser (`integrations/bitlock/yaml_config.py:load_bitlock_yaml`), invoked
 #     by `python3 scripts/run_checkpoint.py --config bitlock.yaml`.
 #
 # Quick usage:
@@ -31,30 +31,16 @@ vram_max: "auto"
 # (`"auto"` uses <= 80% of logical CPUs capped strictly within the RAM budget, or set an integer).
 threads: "auto"
 
-# Lossless quantization mode (`0.0`-ULP exactness across `BF16`, `FP16`, `FP32`, `FP8`, `NVFP4`,
-# `INT8`, `INT4`, `GPTQ`, and `AWQ` checkpoints):
-#   compact : Recommended lossless mode (command-line `--accuracy-mode compact`, alias `bh7`;
-#             raw CLI without `--config` or `--accuracy-mode` defaults to `strict`). Uses lossless
-#             multi-slice `32`-bit integer Matrix-Core tiles on speed-winning `2D`/`3D` projections
-#             (`BF16 two-plane` `subfmt 32` for `BF16`), Two-Plane Exact-Funnel (`Plane-A` +
-#             `RowEnvelope` + `Plane-B`) on language-model vocabulary output heads, negative-zero
-#             `-0.0 -> +0.0` canonicalization, and canonical `NaN` payloads, leaving any
-#             speed-losing or disabled tensors in their native dtype.
-#   strict  : Bitwise-identical lossless round-trip across every tensor (`--accuracy-mode strict`),
-#             preserving verbatim `-0.0` and distinct `NaN` bit payloads without Two-Plane
-#             Exact-Funnel splitting.
-mode: "compact"
+# BitLock uses one canonical bit-exact lossless `u32` quantization mode with native IEEE-754
+# NaN/Inf handling across BF16, FP16, FP32, FP8, INT8, GPTQ INT4, and NVFP4 checkpoints.
+# Any tensor that cannot both shrink bytes and beat native latency stays verbatim as Passthrough.
 
-# Output checkpoint container format: `"safetensors"` (drop-in for HuggingFace Transformers and vLLM),
-# `"lsi4"` (standalone streaming binary container), or `"both"`.
+# Output checkpoint container format: `"safetensors"` (BitLock v0.6.0 lossless `.safetensors`
+# checkpoint directory).
 format: "safetensors"
 
-# Runtime execution backend: `"auto"` (prefers Vulkan GPU when available, then AMD HIP, then host CPU),
-# `"vulkan"`, `"hip"`, or `"cpu"`.
+# Runtime execution backend: `"auto"` or `"vulkan"` (universal Vulkan 1.3+ GPU compute).
 backend: "auto"
-
-# Optional filesystem path to the AMD ROCm / HIP runtime directory (leave empty for automatic discovery).
-rocm_path: ""
 
 # Architecture-aware default `fp4` (`NVFP4` / `E2M1` / `NF4`) output policy:
 #   - By default, `fp4` output planes are DISABLED (`DISABLE_FP4 = 1`) on AMD RDNA 4 `gfx120x`

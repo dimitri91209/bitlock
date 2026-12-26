@@ -5,7 +5,7 @@ Shared command-line binary discovery, `bitlock quantize-model` / `bitlock verify
 bounded-memory Linux `systemd-run` control-group (`cgroup` version 2) execution utilities.
 
 Chronological execution order in this module:
-  1. `find_lsi4_bin`: locates the newest compiled `bitlock` / `lsi4` Rust binary.
+  1. `find_bitlock_bin`: locates the newest compiled `bitlock` / `bitlock` Rust binary.
   2. `collect_cli_quantize_flags`, `make_quantized_dir_suffix`, and `quantize_checkpoint_via_cli`:
      normalize command-line / `bitlock.yaml` data-type enable/disable flags, derive deterministic
      output directory suffixes, invoke `quantize-model`, and audit compressed shard size invariants
@@ -15,19 +15,10 @@ Chronological execution order in this module:
      resident-memory ceilings and verify lossless checkpoint round-trips (`outcome_lossless_match`).
 
 Used by:
-  - `integrations/lsi4_vllm/test_vllm_plugin.py` (`find_lsi4_bin`)
-  - `scripts/run_checkpoint.py` (`collect_cli_quantize_flags`)
-  - `scripts/verify_model_equivalence.py` (`find_lsi4_bin`, `make_quantized_dir_suffix`,
-    `quantize_checkpoint_via_cli`)
-  - `scripts/verify_external_checkpoint.py` (`collect_cli_quantize_flags`, `find_lsi4_bin`,
-    `quantize_checkpoint_via_cli`)
-  - `scripts/verify_multimodal_and_moe_universality.py` (`find_lsi4_bin`,
-    `quantize_checkpoint_via_cli`, `verify_checkpoint_via_cli`)
-  - `engine/run_benchmarks.py` (`find_lsi4_bin`, `detect_systemd_cgroup_256m`,
-    `run_in_memory_max_cgroup`)
+  - Benchmark and verification scripts under `scripts/`
 Calls:
-  - `integrations/lsi4_hf/checkpoint_loader.py:total_safetensors_bytes`
-  - `integrations/lsi4_hf/yaml_config.py` (`collect_disabled_dtypes`, `collect_enabled_dtypes`)
+  - `integrations/bitlock/safetensors_utils.py:total_safetensors_bytes`
+  - `integrations/bitlock/yaml_config.py` (`collect_disabled_dtypes`, `collect_enabled_dtypes`)
   - Standard library `subprocess.run`, `resource.getrusage`, `shutil`, `json`, `pathlib.Path`
 """
 
@@ -51,26 +42,23 @@ if _INTEGRATIONS_DIR not in sys.path:
     sys.path.insert(0, _INTEGRATIONS_DIR)
 
 
-def find_lsi4_bin(repo_root: Path | None = None) -> Path:
+def find_bitlock_bin(repo_root: Path | None = None) -> Path:
     """
-    Locate the compiled `bitlock` or `lsi4` command-line executable from explicit environment
-    overrides (`BITLOCK_BIN_PATH`, `LSI4_BIN_PATH`) or the newest binary under
+    Locate the compiled `bitlock` command-line executable from explicit environment
+    overrides (`BITLOCK_BIN_PATH`) or the newest binary under
     `engine/{target/release, bin, target/debug}/`.
 
     Used by:
-      - `integrations/lsi4_vllm/test_vllm_plugin.py:main`
-      - `scripts/verify_model_equivalence.py:main`
-      - `scripts/verify_external_checkpoint.py:run_verification`
-      - `engine/run_benchmarks.py`
+      - Benchmark and verification scripts under `scripts/`
     Calls:
       - `os.environ.get`, `Path.is_file`, `Path.stat`
     """
-    env_bin = os.environ.get("BITLOCK_BIN_PATH") or os.environ.get("LSI4_BIN_PATH")
+    env_bin = os.environ.get("BITLOCK_BIN_PATH")
     if env_bin and Path(env_bin).is_file():
         return Path(env_bin)
 
     root = Path(repo_root) if repo_root is not None else REPO_ROOT
-    exe_names = ("bitlock.exe", "lsi4.exe") if sys.platform == "win32" else ("bitlock", "lsi4")
+    exe_names = ("bitlock.exe",) if sys.platform == "win32" else ("bitlock",)
     search_dirs = (
         root / "engine" / "target" / "release",
         root / "engine" / "bin",
@@ -99,10 +87,9 @@ def collect_cli_quantize_flags(
     optional `bitlock.yaml` configuration dictionary (`yaml_cfg`).
 
     Used by:
-      - `scripts/run_checkpoint.py:main`
-      - `scripts/verify_external_checkpoint.py:run_verification`
+      - CLI wrapper scripts under `scripts/`
     Calls:
-      - `collect_disabled_dtypes`, `collect_enabled_dtypes` (`lsi4_hf.yaml_config`, when `yaml_cfg` is given).
+      - `collect_disabled_dtypes`, `collect_enabled_dtypes` (`bitlock.yaml_config`, when `yaml_cfg` is given).
     """
     q_flags: list[str] = []
     acc_mode = getattr(args, "accuracy_mode", None)
@@ -126,7 +113,7 @@ def collect_cli_quantize_flags(
         q_flags.extend(["--disable-dtypes", raw_dis])
 
     if yaml_cfg is not None:
-        from lsi4_hf.yaml_config import collect_disabled_dtypes, collect_enabled_dtypes
+        from bitlock.yaml_config import collect_disabled_dtypes, collect_enabled_dtypes
 
         disabled_list = collect_disabled_dtypes(yaml_cfg, cli_disable_csv=raw_dis or None)
         enabled_list = collect_enabled_dtypes(
@@ -155,26 +142,26 @@ def collect_cli_quantize_flags(
 
 def make_quantized_dir_suffix(extra_flags: list[str]) -> str:
     """
-    Build a filesystem-safe directory suffix (`"lsi4"` or `"lsi4_<flags>"`) from `quantize-model`
+    Build a filesystem-safe directory suffix (`"bitlock"` or `"bitlock_<flags>"`) from `quantize-model`
     command-line flags so distinct quantization configurations do not overwrite one another.
 
     Used by:
-      - `scripts/verify_model_equivalence.py:verify_one_case`
+      - CLI quantization helpers under `scripts/`
     Calls:
       - Pure Python string sanitization.
     """
     if not extra_flags:
-        return "lsi4"
+        return "bitlock"
     parts: list[str] = []
     for tok in extra_flags:
         clean = tok.strip("-").replace("-", "_").replace(",", "_")
         if clean:
             parts.append(clean)
-    return "lsi4_" + "_".join(parts)
+    return "bitlock_" + "_".join(parts)
 
 
 def quantize_checkpoint_via_cli(
-    lsi4_bin: Path,
+    bitlock_bin: Path,
     src_dir: Path,
     dst_dir: Path,
     extra_flags: list[str],
@@ -182,26 +169,25 @@ def quantize_checkpoint_via_cli(
     force: bool = False,
 ) -> dict[str, Any]:
     """
-    Quantize HuggingFace checkpoint `src_dir` into `dst_dir` using `<lsi4_bin> quantize-model`
-    (reusing `dst_dir` when `model.lsi4.index.json` exists and `force=False`), verify that
+    Quantize HuggingFace checkpoint `src_dir` into `dst_dir` using `<bitlock_bin> quantize-model`
+    (reusing `dst_dir` when `model.bitlock.index.json` exists and `force=False`), verify that
     compressed `.safetensors` bytes never exceed source `.safetensors` bytes, verify strict size
     reduction whenever at least one tensor was quantized, and return byte-size and Plane-A/Plane-B
     compression statistics.
 
     Used by:
-      - `scripts/verify_model_equivalence.py:verify_one_case`
-      - `scripts/verify_external_checkpoint.py:run_verification`
+      - CLI quantization helpers under `scripts/`
     Calls:
       - `subprocess.run` (`quantize-model`)
-      - `integrations/lsi4_hf/checkpoint_loader.py:total_safetensors_bytes`
+      - `integrations/bitlock/safetensors_utils.py:total_safetensors_bytes`
     """
-    if dst_dir.exists() and (dst_dir / "model.lsi4.index.json").is_file() and not force:
+    if dst_dir.exists() and (dst_dir / "model.bitlock.index.json").is_file() and not force:
         pass
     else:
         if dst_dir.exists():
             shutil.rmtree(dst_dir)
         cmd = [
-            str(lsi4_bin),
+            str(bitlock_bin),
             "quantize-model",
             "--input",
             str(src_dir),
@@ -215,15 +201,15 @@ def quantize_checkpoint_via_cli(
         ]
         res = subprocess.run(cmd, capture_output=True, text=True, check=False)
         if res.returncode != 0:
-            raise RuntimeError(f"lsi4 quantize-model failed ({res.returncode}):\n{res.stderr}\n{res.stdout}")
+            raise RuntimeError(f"bitlock quantize-model failed ({res.returncode}):\n{res.stderr}\n{res.stdout}")
 
-    from lsi4_hf.checkpoint_loader import total_safetensors_bytes
+    from bitlock.safetensors_utils import total_safetensors_bytes
 
     orig_bytes = total_safetensors_bytes(src_dir)
     quant_bytes = total_safetensors_bytes(dst_dir)
     assert quant_bytes <= orig_bytes, f"Size invariant violated for {dst_dir.name}: {quant_bytes} > {orig_bytes}"
 
-    idx_path = dst_dir / "model.lsi4.index.json"
+    idx_path = dst_dir / "model.bitlock.index.json"
     idx_meta = json.loads(idx_path.read_text(encoding="utf-8")) if idx_path.is_file() else {}
     num_quantized = int(
         idx_meta.get(
@@ -240,7 +226,7 @@ def quantize_checkpoint_via_cli(
 
     cfg = json.loads((dst_dir / "config.json").read_text(encoding="utf-8"))
     qcfg = cfg.get("quantization_config", {})
-    assert qcfg.get("quant_method") == "lsi4", f"Bad quant_method in {dst_dir}: {qcfg}"
+    assert qcfg.get("quant_method") == "bitlock", f"Bad quant_method in {dst_dir}: {qcfg}"
 
     return {
         "orig_safetensors_bytes": orig_bytes,
@@ -263,7 +249,6 @@ def detect_systemd_cgroup_256m() -> bool:
 
     Used by:
       - `verify_checkpoint_via_cli` in this module
-      - `engine/run_benchmarks.py:main`
     Calls:
       - `shutil.which`, `subprocess.run`
     """
@@ -303,8 +288,6 @@ def run_in_memory_max_cgroup(
 
     Used by:
       - `verify_checkpoint_via_cli` in this module
-      - `engine/run_benchmarks.py` (`run_pipe_stream_benchmark`, `run_disk_lsi4_benchmark`,
-        `run_sliced_roundtrip_benchmark`, `run_cpu_benchmark`)
     Calls:
       - `subprocess.run`, `resource.getrusage`
     """
@@ -337,7 +320,7 @@ def run_in_memory_max_cgroup(
 
 
 def verify_checkpoint_via_cli(
-    lsi4_bin: Path,
+    bitlock_bin: Path,
     quantized_path: Path,
     original_path: Path,
     mem_max: str = "auto",
@@ -345,19 +328,19 @@ def verify_checkpoint_via_cli(
     report_out: Path | None = None,
 ) -> dict[str, Any]:
     """
-    Verify that `quantized_path` (`.safetensors` directory/shard or `.lsi4` container) round-trips
-    losslessly against `original_path` by invoking `<lsi4_bin> verify --input ... --original ...
+    Verify that `quantized_path` (`.safetensors` directory/shard or `.bitlock` container) round-trips
+    losslessly against `original_path` by invoking `<bitlock_bin> verify --input ... --original ...
     --max-memory ...` inside a bounded `systemd-run --user --scope` control group, parsing the JSON
     verdict, and asserting `returncode == 0` and `outcome_lossless_match is True`.
 
     Used by:
-      - `scripts/verify_multimodal_and_moe_universality.py`
+      - CLI verification helpers under `scripts/`
     Calls:
       - `detect_systemd_cgroup_256m`, `run_in_memory_max_cgroup`, `json.loads`
     """
     eff_mem = str(mem_max or "auto").strip() or "auto"
     cmd_args: list[str] = [
-        str(lsi4_bin),
+        str(bitlock_bin),
         "verify",
         "--input",
         str(quantized_path),
@@ -396,7 +379,7 @@ __all__ = [
     "REPO_ROOT",
     "collect_cli_quantize_flags",
     "detect_systemd_cgroup_256m",
-    "find_lsi4_bin",
+    "find_bitlock_bin",
     "make_quantized_dir_suffix",
     "quantize_checkpoint_via_cli",
     "run_in_memory_max_cgroup",

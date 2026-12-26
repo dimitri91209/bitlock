@@ -1,0 +1,18 @@
+// SPDX-License-Identifier: Apache-2.0
+// Universal Tier B (OpSDot) N = 1 Draft GEMV for Format 7 (Int8Centered7BitSwarTile)
+//   Subgroup-agnostic across SG in {8, 16, 32, 64}, local_x in {64, 128, 256}.
+//   0 OpTypeFloat, 0 OpUDiv, 0 Int64, 0 spills, Pre-Sched VGPRs <= 48, ISA < 24 KB.
+#version 460
+#extension GL_KHR_shader_subgroup_basic      : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle    : require
+#extension GL_EXT_integer_dot_product        : require
+#extension GL_EXT_control_flow_attributes    : require
+
+#define INT8_USE_SDOT 1
+#include "int8_split_draft_abi.glsl"
+#include "sticky_i64_uvec2.glsl"
+#include "draft_bfp30_merge.glsl"
+#include "int8_split_draft_common.glsl"
+#include "int8_split_draft_tier_bc.glsl"
+#include "int8_split_draft_draft_tier_bc.glsl"

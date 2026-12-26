@@ -10,13 +10,13 @@ Canonical 4 ordered rows per model (separating Python/framework overhead from qu
      (`scripts/common/hf_reference.py`).
   2. `BitLock Engine + ROCm (Unquantized, 0 Python)` — unmodified `.safetensors` on
      `BitLockEngineRunner --backend hip` (`--hip-engine-reports`).
-  3. `BitLock + PyTorch ROCm (Quantized, PyTorch)` — quantized `.safetensors` via
-     `integrations/lsi4_hf` inside `transformers` + PyTorch ROCm (`--pytorch-bitlock-reports`).
+  3. `BitLock + PyTorch ROCm (Quantized, PyTorch)` — quantized `.safetensors` inside `transformers`
+     + PyTorch ROCm (`--pytorch-bitlock-reports`).
   4. `Pure BitLock Engine (Quantized, Vulkan 1.3+)` — quantized `.safetensors` on
      `BitLockEngineRunner --backend vulkan` (`--reports`, zero PyTorch / zero ROCm libs).
 
 When `--include-vulkan-ablations` is passed, optional Vulkan ablation rows (`Vulkan Unquantized`
-and `Vulkan Quantized, LSI4_SELF_SPEC=0`) are appended beneath Row 4 without replacing the
+and `Vulkan Quantized, BITLOCK_SELF_SPEC=0`) are appended beneath Row 4 without replacing the
 canonical 4-row cross-runtime progression.
 
 Used by:
@@ -302,7 +302,7 @@ def render(
                     "no_spec_divergence_vs_engine_native"
                 )
                 out.append(
-                    f"| *(Ablation)* Vulkan Engine (Quantized, LSI4_SELF_SPEC=0) | `{label}` | {_fmt_bytes(quantized_bytes)} | "
+                    f"| *(Ablation)* Vulkan Engine (Quantized, BITLOCK_SELF_SPEC=0) | `{label}` | {_fmt_bytes(quantized_bytes)} | "
                     f"{_fmt_bytes((r_ns.get('info') or {}).get('weight_vram_bytes'))} | "
                     f"{_fmt_size_ratio_and_saved(orig_bytes, quantized_bytes)} | {_fmt_stat(tns.get('ttft_ms'))} | "
                     f"{_fmt_scalar(tns.get('prefill_tok_s_median'), digits=2)} | "

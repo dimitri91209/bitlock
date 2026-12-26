@@ -1,14 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 BitLock Maintainers & Contributors
-#ifndef LSI4_GPU_VULKAN_COMMON_TYPES_GLSL
-#define LSI4_GPU_VULKAN_COMMON_TYPES_GLSL
+#ifndef BITLOCK_GPU_VULKAN_COMMON_TYPES_GLSL
+#define BITLOCK_GPU_VULKAN_COMMON_TYPES_GLSL
 
 // gpu_vulkan/include/common_types.glsl — Shared Cross-Vendor Vulkan 1.3+ / SPIR-V 1.6
 // Binary ABI Constants, Specialization Constant IDs, Pure-Integer Bit/DivMod Helpers,
 // Emulated uvec2 64-Bit Arithmetic (Profile_Core13), and Native int64_t Abstraction (Profile_Full).
 //
 // What this module defines:
-//   Single canonical GLSL mirror of include/lsi4_gpu_abi.h (subformats 0..25, scale formats 0..5,
+//   Single canonical GLSL mirror of include/bitlock_gpu_abi.h (subformats 0..25, scale formats 0..5,
 //   dtype codes 0..22, transform flags, 112-word activation tile record layout, MC plan words,
 //   V3 plan descriptor words, outlier strip bitfields, MoE & Conv constants), specialization
 //   constant IDs matching engine/src/backends/vulkan/{pipeline_cache, device_caps}.rs, exact
@@ -23,31 +23,31 @@
 //
 // Calls: None (root GLSL header).
 
-#ifndef LSI4_VK_PROFILE_FULL
-#define LSI4_VK_PROFILE_FULL 0
+#ifndef BITLOCK_VK_PROFILE_FULL
+#define BITLOCK_VK_PROFILE_FULL 0
 #endif
 
-#ifndef LSI4_VK_USE_INT64
-#define LSI4_VK_USE_INT64 LSI4_VK_PROFILE_FULL
+#ifndef BITLOCK_VK_USE_INT64
+#define BITLOCK_VK_USE_INT64 BITLOCK_VK_PROFILE_FULL
 #endif
 
-#ifndef LSI4_VK_USE_8BIT_STORAGE
-#define LSI4_VK_USE_8BIT_STORAGE LSI4_VK_PROFILE_FULL
+#ifndef BITLOCK_VK_USE_8BIT_STORAGE
+#define BITLOCK_VK_USE_8BIT_STORAGE BITLOCK_VK_PROFILE_FULL
 #endif
 
-#ifndef LSI4_VK_USE_16BIT_STORAGE
-#define LSI4_VK_USE_16BIT_STORAGE LSI4_VK_PROFILE_FULL
+#ifndef BITLOCK_VK_USE_16BIT_STORAGE
+#define BITLOCK_VK_USE_16BIT_STORAGE BITLOCK_VK_PROFILE_FULL
 #endif
 
-#ifndef LSI4_VK_USE_BDA
-#define LSI4_VK_USE_BDA 0
+#ifndef BITLOCK_VK_USE_BDA
+#define BITLOCK_VK_USE_BDA 0
 #endif
 
-#ifndef LSI4_VK_DEFAULT_LOCAL_SIZE_X
-#if (LSI4_VK_PROFILE_FULL == 1) || (LSI4_VK_USE_INT64 == 1)
-#define LSI4_VK_DEFAULT_LOCAL_SIZE_X 256
+#ifndef BITLOCK_VK_DEFAULT_LOCAL_SIZE_X
+#if (BITLOCK_VK_PROFILE_FULL == 1) || (BITLOCK_VK_USE_INT64 == 1)
+#define BITLOCK_VK_DEFAULT_LOCAL_SIZE_X 256
 #else
-#define LSI4_VK_DEFAULT_LOCAL_SIZE_X 128
+#define BITLOCK_VK_DEFAULT_LOCAL_SIZE_X 128
 #endif
 #endif
 
@@ -56,286 +56,286 @@
 //    Matches engine/src/backends/vulkan/{pipeline_cache, device_caps}.rs bit-for-bit.
 // ============================================================================
 
-const uint LSI4_VK_SPEC_ID_CM_M          = 0u;
-const uint LSI4_VK_SPEC_ID_CM_N          = 1u;
-const uint LSI4_VK_SPEC_ID_CM_K          = 2u;
-const uint LSI4_VK_SPEC_ID_SUBGROUP_SIZE = 3u;
-const uint LSI4_VK_SPEC_ID_STORAGE_FLAGS = 4u;
-const uint LSI4_VK_SPEC_ID_LOCAL_SIZE_X  = 5u;
+const uint BITLOCK_VK_SPEC_ID_CM_M          = 0u;
+const uint BITLOCK_VK_SPEC_ID_CM_N          = 1u;
+const uint BITLOCK_VK_SPEC_ID_CM_K          = 2u;
+const uint BITLOCK_VK_SPEC_ID_SUBGROUP_SIZE = 3u;
+const uint BITLOCK_VK_SPEC_ID_STORAGE_FLAGS = 4u;
+const uint BITLOCK_VK_SPEC_ID_LOCAL_SIZE_X  = 5u;
 
-layout(constant_id = 3) const uint LSI4_VK_SPEC_SUBGROUP_SIZE = 32u;
-layout(constant_id = 4) const uint LSI4_VK_SPEC_STORAGE_FLAGS = 0u;
-layout(constant_id = 5) const uint LSI4_VK_SPEC_LOCAL_SIZE_X  = uint(LSI4_VK_DEFAULT_LOCAL_SIZE_X);
+layout(constant_id = 3) const uint BITLOCK_VK_SPEC_SUBGROUP_SIZE = 32u;
+layout(constant_id = 4) const uint BITLOCK_VK_SPEC_STORAGE_FLAGS = 0u;
+layout(constant_id = 5) const uint BITLOCK_VK_SPEC_LOCAL_SIZE_X  = uint(BITLOCK_VK_DEFAULT_LOCAL_SIZE_X);
 
-const bool LSI4_VK_SPEC_IS_SG32       = (LSI4_VK_SPEC_SUBGROUP_SIZE == 32u);
-const uint LSI4_VK_SPEC_NUM_SUBGROUPS = LSI4_VK_SPEC_LOCAL_SIZE_X / LSI4_VK_SPEC_SUBGROUP_SIZE;
-const uint LSI4_VK_SPEC_K_SPLITS      = LSI4_VK_SPEC_LOCAL_SIZE_X >> 5u;
-const uint LSI4_VK_SPEC_SG_RED_SLOTS  =
-    (LSI4_VK_SPEC_SUBGROUP_SIZE < 8u)
-        ? LSI4_VK_SPEC_NUM_SUBGROUPS
-        : (LSI4_VK_SPEC_LOCAL_SIZE_X >> 3u);
+const bool BITLOCK_VK_SPEC_IS_SG32       = (BITLOCK_VK_SPEC_SUBGROUP_SIZE == 32u);
+const uint BITLOCK_VK_SPEC_NUM_SUBGROUPS = BITLOCK_VK_SPEC_LOCAL_SIZE_X / BITLOCK_VK_SPEC_SUBGROUP_SIZE;
+const uint BITLOCK_VK_SPEC_K_SPLITS      = BITLOCK_VK_SPEC_LOCAL_SIZE_X >> 5u;
+const uint BITLOCK_VK_SPEC_SG_RED_SLOTS  =
+    (BITLOCK_VK_SPEC_SUBGROUP_SIZE < 8u)
+        ? BITLOCK_VK_SPEC_NUM_SUBGROUPS
+        : (BITLOCK_VK_SPEC_LOCAL_SIZE_X >> 3u);
 
-#define LSI4_VK_DECLARE_LOCAL_SIZE_1D() layout(local_size_x = LSI4_VK_DEFAULT_LOCAL_SIZE_X, local_size_x_id = 5, local_size_y = 1, local_size_z = 1) in;
-#define LSI4_VK_DECLARE_FIXED_LOCAL_SIZE_1D(FIXED_X) layout(local_size_x = FIXED_X, local_size_x_id = 5, local_size_y = 1, local_size_z = 1) in;
+#define BITLOCK_VK_DECLARE_LOCAL_SIZE_1D() layout(local_size_x = BITLOCK_VK_DEFAULT_LOCAL_SIZE_X, local_size_x_id = 5, local_size_y = 1, local_size_z = 1) in;
+#define BITLOCK_VK_DECLARE_FIXED_LOCAL_SIZE_1D(FIXED_X) layout(local_size_x = FIXED_X, local_size_x_id = 5, local_size_y = 1, local_size_z = 1) in;
 
-const uint LSI4_VK_STORAGE_FLAG_8BIT     = (1u << 0u);
-const uint LSI4_VK_STORAGE_FLAG_16BIT    = (1u << 1u);
-const uint LSI4_VK_STORAGE_FLAG_INT64    = (1u << 2u);
-const uint LSI4_VK_STORAGE_FLAG_BDA      = (1u << 3u);
-const uint LSI4_VK_STORAGE_FLAG_FLOAT16  = (1u << 4u);
-const uint LSI4_VK_STORAGE_FLAG_BFLOAT16 = (1u << 5u);
+const uint BITLOCK_VK_STORAGE_FLAG_8BIT     = (1u << 0u);
+const uint BITLOCK_VK_STORAGE_FLAG_16BIT    = (1u << 1u);
+const uint BITLOCK_VK_STORAGE_FLAG_INT64    = (1u << 2u);
+const uint BITLOCK_VK_STORAGE_FLAG_BDA      = (1u << 3u);
+const uint BITLOCK_VK_STORAGE_FLAG_FLOAT16  = (1u << 4u);
+const uint BITLOCK_VK_STORAGE_FLAG_BFLOAT16 = (1u << 5u);
 
 // ============================================================================
 // 2. Container Magic Words, Tile Dimensions & Alignment Strides
-//    Matches include/lsi4_gpu_abi.h bit-for-bit.
+//    Matches include/bitlock_gpu_abi.h bit-for-bit.
 // ============================================================================
 
-const uint LSI4_GPU_DESC_MAGIC_V3          = 0x3349534Cu;
-const uint LSI4_GPU_MC_PLANES_MAGIC_V3     = 0x434D334Cu;
-const uint LSI4_GPU_V3_TILE_PLANE_MAGIC    = 0x544C3356u;
-const uint LSI4_GPU_EXEC_META_MAGIC        = 0x4D47344Cu;
-const uint LSI4_GPU_CANONICAL_2OF4_LUT     = 0x00ED9C84u;
-const uint LSI4_GPU_TILE_M_ROWS            = 16u;
-const uint LSI4_GPU_TILE_K_COLS            = 64u;
-const uint LSI4_GPU_SUBBLOCK_K16           = 16u;
-const uint LSI4_GPU_SUBBLOCK_K32           = 32u;
-const uint LSI4_GPU_WEIGHT_SLICE_BYTES         = 256u;
-const uint LSI4_GPU_AUX_UNIT_BYTES         = 64u;
-const uint LSI4_GPU_ACT_TILE_U32_STRIDE    = 112u;
+const uint BITLOCK_GPU_DESC_MAGIC_V3          = 0x334B4C42u;
+const uint BITLOCK_GPU_MC_PLANES_MAGIC_V3     = 0x434D4B42u;
+const uint BITLOCK_GPU_V3_TILE_PLANE_MAGIC    = 0x544C3356u;
+const uint BITLOCK_GPU_EXEC_META_MAGIC        = 0x4D474B42u;
+const uint BITLOCK_GPU_CANONICAL_2OF4_LUT     = 0x00ED9C84u;
+const uint BITLOCK_GPU_TILE_M_ROWS            = 16u;
+const uint BITLOCK_GPU_TILE_K_COLS            = 64u;
+const uint BITLOCK_GPU_SUBBLOCK_K16           = 16u;
+const uint BITLOCK_GPU_SUBBLOCK_K32           = 32u;
+const uint BITLOCK_GPU_WEIGHT_SLICE_BYTES         = 256u;
+const uint BITLOCK_GPU_AUX_UNIT_BYTES         = 64u;
+const uint BITLOCK_GPU_ACT_TILE_U32_STRIDE    = 112u;
 
 // ============================================================================
-// 3. Canonical Data-Type Codes (Lsi4GpuDtypeCode 0..22)
+// 3. Canonical Data-Type Codes (BitLockGpuDtypeCode 0..22)
 // ============================================================================
 
-const uint LSI4_GPU_DTYPE_AUTO      = 0u;
-const uint LSI4_GPU_DTYPE_F8_E5M2   = 1u;
-const uint LSI4_GPU_DTYPE_F8_E4M3   = 2u;
-const uint LSI4_GPU_DTYPE_BF16      = 3u;
-const uint LSI4_GPU_DTYPE_F16       = 4u;
-const uint LSI4_GPU_DTYPE_F32       = 5u;
-const uint LSI4_GPU_DTYPE_F64       = 6u;
-const uint LSI4_GPU_DTYPE_I8        = 7u;
-const uint LSI4_GPU_DTYPE_U8        = 8u;
-const uint LSI4_GPU_DTYPE_I4_PACKED = 9u;
-const uint LSI4_GPU_DTYPE_NVFP4     = 10u;
-const uint LSI4_GPU_DTYPE_U4_PACKED = 11u;
-const uint LSI4_GPU_DTYPE_NF4       = 12u;
-const uint LSI4_GPU_DTYPE_I32       = 13u;
-const uint LSI4_GPU_DTYPE_I64       = 14u;
-const uint LSI4_GPU_DTYPE_U16       = 15u;
-const uint LSI4_GPU_DTYPE_I16       = 16u;
-const uint LSI4_GPU_DTYPE_U32       = 17u;
-const uint LSI4_GPU_DTYPE_U64       = 18u;
-const uint LSI4_GPU_DTYPE_BOOL      = 19u;
-const uint LSI4_GPU_DTYPE_OTHER     = 20u;
-const uint LSI4_GPU_DTYPE_UE4M3     = 21u;
-const uint LSI4_GPU_DTYPE_E8M0      = 22u;
+const uint BITLOCK_GPU_DTYPE_AUTO      = 0u;
+const uint BITLOCK_GPU_DTYPE_F8_E5M2   = 1u;
+const uint BITLOCK_GPU_DTYPE_F8_E4M3   = 2u;
+const uint BITLOCK_GPU_DTYPE_BF16      = 3u;
+const uint BITLOCK_GPU_DTYPE_F16       = 4u;
+const uint BITLOCK_GPU_DTYPE_F32       = 5u;
+const uint BITLOCK_GPU_DTYPE_F64       = 6u;
+const uint BITLOCK_GPU_DTYPE_I8        = 7u;
+const uint BITLOCK_GPU_DTYPE_U8        = 8u;
+const uint BITLOCK_GPU_DTYPE_I4_PACKED = 9u;
+const uint BITLOCK_GPU_DTYPE_NVFP4     = 10u;
+const uint BITLOCK_GPU_DTYPE_U4_PACKED = 11u;
+const uint BITLOCK_GPU_DTYPE_NF4       = 12u;
+const uint BITLOCK_GPU_DTYPE_I32       = 13u;
+const uint BITLOCK_GPU_DTYPE_I64       = 14u;
+const uint BITLOCK_GPU_DTYPE_U16       = 15u;
+const uint BITLOCK_GPU_DTYPE_I16       = 16u;
+const uint BITLOCK_GPU_DTYPE_U32       = 17u;
+const uint BITLOCK_GPU_DTYPE_U64       = 18u;
+const uint BITLOCK_GPU_DTYPE_BOOL      = 19u;
+const uint BITLOCK_GPU_DTYPE_OTHER     = 20u;
+const uint BITLOCK_GPU_DTYPE_UE4M3     = 21u;
+const uint BITLOCK_GPU_DTYPE_E8M0      = 22u;
 
 // ============================================================================
 // 4. Orthogonal Transform Codes & Activation View Bitfields
 // ============================================================================
 
-const uint LSI4_GPU_TRANSFORM_NONE             = 0u;
-const uint LSI4_GPU_TRANSFORM_WHT64_DYADIC     = 1u;
-const uint LSI4_GPU_TRANSFORM_KRONECKER16_C4X4 = 2u;
-const uint LSI4_GPU_TRANSFORM_LITTLEWOOD_WHT64 = 3u;
-const uint LSI4_GPU_TRANSFORM_KIND_MASK        = 0xFFu;
-const uint LSI4_GPU_ACT_VIEW_IU8               = 1u;
-const uint LSI4_GPU_ACT_VIEW_IU4               = 2u;
-const uint LSI4_GPU_ACT_VIEW_BOTH              = 3u;
+const uint BITLOCK_GPU_TRANSFORM_NONE             = 0u;
+const uint BITLOCK_GPU_TRANSFORM_WHT64_DYADIC     = 1u;
+const uint BITLOCK_GPU_TRANSFORM_KRONECKER16_C4X4 = 2u;
+const uint BITLOCK_GPU_TRANSFORM_LITTLEWOOD_WHT64 = 3u;
+const uint BITLOCK_GPU_TRANSFORM_KIND_MASK        = 0xFFu;
+const uint BITLOCK_GPU_ACT_VIEW_IU8               = 1u;
+const uint BITLOCK_GPU_ACT_VIEW_IU4               = 2u;
+const uint BITLOCK_GPU_ACT_VIEW_BOTH              = 3u;
 
 // ============================================================================
 // 5. Block-64 Encoding Identifiers & Swizzled Tile Subformats / Scale Formats
 // ============================================================================
 
-const uint LSI4_GPU_ENC_RAW_LINEAR         = 0u;
-const uint LSI4_GPU_ENC_MIXED_S4_U4        = 1u;
-const uint LSI4_GPU_ENC_BALANCED_DUAL_S4   = 2u;
-const uint LSI4_GPU_ENC_UNSIGNED_MID_RISER = 3u;
-const uint LSI4_GPU_ENC_ASYM_AFFINE_INT4   = 4u;
-const uint LSI4_GPU_ENC_E2M1_PAIR_SPLIT    = 5u;
-const uint LSI4_GPU_ENC_NF4_LUT_Q16        = 6u;
-const uint LSI4_GPU_ENC_FP8_POS_COMPACT_5B = 7u;
-const uint LSI4_GPU_ENC_FP8_POS_COMPACT_6B = 8u;
-const uint LSI4_GPU_ENC_BIT_ALIGNED_OCTAVE_2OF4_CLZ     = 9u;
-const uint LSI4_GPU_ENC_SPARSE_2OF4        = 10u;
-const uint LSI4_GPU_ENC_BLOCK_CSR_PATCH    = 11u;
-const uint LSI4_GPU_ENC_BLOCK_TAGS         = 12u;
-const uint LSI4_GPU_ENC_BLOCK_SCALES       = 13u;
-const uint LSI4_GPU_ENC_STATIC_W_SUM       = 14u;
-const uint LSI4_GPU_ENC_SIGN_MASK          = 15u;
-const uint LSI4_GPU_ENC_SIMHASH_20B        = 16u;
-const uint LSI4_GPU_ENC_ROW_ENVELOPE       = 17u;
-const uint LSI4_GPU_ENC_SPLIT3_BF16        = 18u;
-const uint LSI4_GPU_ENC_COMPACT_DELTA_INT8 = 19u;
-const uint LSI4_GPU_ENC_FINE_SLICE_2OF4    = 20u;
-const uint LSI4_GPU_ENC_DIRECT_NVFP4       = 21u;
-const uint LSI4_GPU_ENC_PACKED_INT4        = 22u;
-const uint LSI4_GPU_ENC_PASSTHROUGH        = 23u;
-const uint LSI4_GPU_ENC_H64_SLICE1_INT4    = 24u;
-const uint LSI4_GPU_ENC_INT8_SCALED        = 25u;
-const uint LSI4_GPU_ENC_FP8_CAST           = 26u;
-const uint LSI4_GPU_ENC_BF16_CAST          = 27u;
-const uint LSI4_GPU_ENC_F16_CAST           = 28u;
-const uint LSI4_GPU_ENC_F32_CAST           = 29u;
-const uint LSI4_GPU_ENC_LEGACY_V2_COMPAT   = 30u;
-const uint LSI4_GPU_ENC_MULTI_SLICE_INT4   = 31u;
-const uint LSI4_GPU_ENC_SWIZZLED_INT8      = 32u;
-const uint LSI4_GPU_ENC_GPU_EXEC_META      = 36u;
-const uint LSI4_GPU_ENC_ZERO_SENTINEL      = 63u;
+const uint BITLOCK_GPU_ENC_RAW_LINEAR         = 0u;
+const uint BITLOCK_GPU_ENC_MIXED_S4_U4        = 1u;
+const uint BITLOCK_GPU_ENC_BALANCED_DUAL_S4   = 2u;
+const uint BITLOCK_GPU_ENC_UNSIGNED_MID_RISER = 3u;
+const uint BITLOCK_GPU_ENC_ASYM_AFFINE_INT4   = 4u;
+const uint BITLOCK_GPU_ENC_E2M1_PAIR_SPLIT    = 5u;
+const uint BITLOCK_GPU_ENC_NF4_LUT_Q16        = 6u;
+const uint BITLOCK_GPU_ENC_FP8_POS_COMPACT_5B = 7u;
+const uint BITLOCK_GPU_ENC_FP8_POS_COMPACT_6B = 8u;
+const uint BITLOCK_GPU_ENC_BIT_ALIGNED_OCTAVE_2OF4_CLZ     = 9u;
+const uint BITLOCK_GPU_ENC_SPARSE_2OF4        = 10u;
+const uint BITLOCK_GPU_ENC_BLOCK_CSR_PATCH    = 11u;
+const uint BITLOCK_GPU_ENC_BLOCK_TAGS         = 12u;
+const uint BITLOCK_GPU_ENC_BLOCK_SCALES       = 13u;
+const uint BITLOCK_GPU_ENC_STATIC_W_SUM       = 14u;
+const uint BITLOCK_GPU_ENC_SIGN_MASK          = 15u;
+const uint BITLOCK_GPU_ENC_SIMHASH_20B        = 16u;
+const uint BITLOCK_GPU_ENC_ROW_ENVELOPE       = 17u;
+const uint BITLOCK_GPU_ENC_SPLIT3_BF16        = 18u;
+const uint BITLOCK_GPU_ENC_COMPACT_DELTA_INT8 = 19u;
+const uint BITLOCK_GPU_ENC_FINE_SLICE_2OF4    = 20u;
+const uint BITLOCK_GPU_ENC_DIRECT_NVFP4       = 21u;
+const uint BITLOCK_GPU_ENC_PACKED_INT4        = 22u;
+const uint BITLOCK_GPU_ENC_PASSTHROUGH        = 23u;
+const uint BITLOCK_GPU_ENC_H64_SLICE1_INT4    = 24u;
+const uint BITLOCK_GPU_ENC_INT8_SCALED        = 25u;
+const uint BITLOCK_GPU_ENC_FP8_CAST           = 26u;
+const uint BITLOCK_GPU_ENC_BF16_CAST          = 27u;
+const uint BITLOCK_GPU_ENC_F16_CAST           = 28u;
+const uint BITLOCK_GPU_ENC_F32_CAST           = 29u;
+const uint BITLOCK_GPU_ENC_LEGACY_V2_COMPAT   = 30u;
+const uint BITLOCK_GPU_ENC_MULTI_SLICE_INT4   = 31u;
+const uint BITLOCK_GPU_ENC_SWIZZLED_INT8      = 32u;
+const uint BITLOCK_GPU_ENC_GPU_EXEC_META      = 36u;
+const uint BITLOCK_GPU_ENC_ZERO_SENTINEL      = 63u;
 
-const uint LSI4_GPU_BLK_META_ENC_MASK      = 0x3Fu;
-const uint LSI4_GPU_BLK_META_DTYPE_SHIFT   = 6u;
-const uint LSI4_GPU_BLK_META_DTYPE_MASK    = 0x1Fu;
-const uint LSI4_GPU_BLK_META_H64_BIT       = (1u << 11u);
+const uint BITLOCK_GPU_BLK_META_ENC_MASK      = 0x3Fu;
+const uint BITLOCK_GPU_BLK_META_DTYPE_SHIFT   = 6u;
+const uint BITLOCK_GPU_BLK_META_DTYPE_MASK    = 0x1Fu;
+const uint BITLOCK_GPU_BLK_META_H64_BIT       = (1u << 11u);
 
-const uint LSI4_GPU_TILE_SUBFMT_ZERO                 = 0u;
-const uint LSI4_GPU_TILE_SUBFMT_SPARSE_INT4_2OF4      = 1u;
-const uint LSI4_GPU_TILE_SUBFMT_DENSE_INT4_WMMA       = 2u;
-const uint LSI4_GPU_TILE_SUBFMT_SWMMAC_INT4_EVEN_ODD_DENSE    = 3u;
-const uint LSI4_GPU_TILE_SUBFMT_SPARSE_FINE_INT4      = 4u;
-const uint LSI4_GPU_TILE_SUBFMT_SPARSE_INT8_2OF4      = 5u;
-const uint LSI4_GPU_TILE_SUBFMT_DUAL_S4U4_INT8     = 6u;
-const uint LSI4_GPU_TILE_SUBFMT_DENSE_INT8       = 7u;
-const uint LSI4_GPU_TILE_SUBFMT_NVFP4_E2M1_INT8       = 8u;
-const uint LSI4_GPU_TILE_SUBFMT_HYBRID_12B_INT8_SPARSE4   = 9u;
-const uint LSI4_GPU_TILE_SUBFMT_HYBRID_12B_INT8_DENSE4   = 10u;
-const uint LSI4_GPU_TILE_SUBFMT_HYBRID_16B_INT8_SPARSE8   = 11u;
-const uint LSI4_GPU_TILE_SUBFMT_DUAL_16B_INT8         = 12u;
-const uint LSI4_GPU_TILE_SUBFMT_SPLIT3_24B_INT8       = 13u;
-const uint LSI4_GPU_TILE_SUBFMT_ASYM_AFFINE_INT4      = 14u;
-const uint LSI4_GPU_TILE_SUBFMT_SPLIT4_28B_INT8_INT4   = 15u;
-const uint LSI4_GPU_TILE_SUBFMT_DYADIC_EXPDELTA_INT8  = 16u;
-const uint LSI4_GPU_TILE_SUBFMT_SPLIT4_32B_INT8       = 17u;
-const uint LSI4_GPU_TILE_SUBFMT_RUNTIME_DYADIC_F32_14   = 18u;
-const uint LSI4_GPU_TILE_SUBFMT_RUNTIME_DYADIC_F16_7    = 19u;
-const uint LSI4_GPU_TILE_SUBFMT_DIRECT_8OCT_INT8_INT4_SPARSE4 = 20u;
-const uint LSI4_GPU_TILE_SUBFMT_BF16_SIGN_MANT8_SHIFT4     = 21u;
-const uint LSI4_GPU_TILE_SUBFMT_OCTAVE8_BF16_11B        = 22u;
-const uint LSI4_GPU_TILE_SUBFMT_OCTAVE8_FP16_14B        = 23u;
-const uint LSI4_GPU_TILE_SUBFMT_OCTAVE8_FP32_27B        = 24u;
-const uint LSI4_GPU_TILE_SUBFMT_OCTAVE8_FP8_7B          = 25u;
-const uint LSI4_GPU_TILE_SUBFMT_BF16_SPLIT15_6P6        = 26u;
-const uint LSI4_GPU_TILE_SUBFMT_BF16_SPLIT8_6P5         = 27u;
-const uint LSI4_GPU_TILE_SUBFMT_BF16_TAPERED10          = 28u;
-const uint LSI4_GPU_TILE_SUBFMT_BF16_TAPERED9           = 29u;
-const uint LSI4_GPU_TILE_SUBFMT_BF16_SHIFTED_2BIT_OCTAVE_SPLIT          = 30u;
+const uint BITLOCK_GPU_TILE_SUBFMT_ZERO                 = 0u;
+const uint BITLOCK_GPU_TILE_SUBFMT_SPARSE_INT4_2OF4      = 1u;
+const uint BITLOCK_GPU_TILE_SUBFMT_DENSE_INT4_WMMA       = 2u;
+const uint BITLOCK_GPU_TILE_SUBFMT_SWMMAC_INT4_EVEN_ODD_DENSE    = 3u;
+const uint BITLOCK_GPU_TILE_SUBFMT_SPARSE_FINE_INT4      = 4u;
+const uint BITLOCK_GPU_TILE_SUBFMT_SPARSE_INT8_2OF4      = 5u;
+const uint BITLOCK_GPU_TILE_SUBFMT_DUAL_S4U4_INT8     = 6u;
+const uint BITLOCK_GPU_TILE_SUBFMT_DENSE_INT8       = 7u;
+const uint BITLOCK_GPU_TILE_SUBFMT_NVFP4_E2M1_INT8       = 8u;
+const uint BITLOCK_GPU_TILE_SUBFMT_HYBRID_12B_INT8_SPARSE4   = 9u;
+const uint BITLOCK_GPU_TILE_SUBFMT_HYBRID_12B_INT8_DENSE4   = 10u;
+const uint BITLOCK_GPU_TILE_SUBFMT_HYBRID_16B_INT8_SPARSE8   = 11u;
+const uint BITLOCK_GPU_TILE_SUBFMT_DUAL_16B_INT8         = 12u;
+const uint BITLOCK_GPU_TILE_SUBFMT_SPLIT3_24B_INT8       = 13u;
+const uint BITLOCK_GPU_TILE_SUBFMT_ASYM_AFFINE_INT4      = 14u;
+const uint BITLOCK_GPU_TILE_SUBFMT_SPLIT4_28B_INT8_INT4   = 15u;
+const uint BITLOCK_GPU_TILE_SUBFMT_DYADIC_EXPDELTA_INT8  = 16u;
+const uint BITLOCK_GPU_TILE_SUBFMT_SPLIT4_32B_INT8       = 17u;
+const uint BITLOCK_GPU_TILE_SUBFMT_RUNTIME_DYADIC_F32_14   = 18u;
+const uint BITLOCK_GPU_TILE_SUBFMT_RUNTIME_DYADIC_F16_7    = 19u;
+const uint BITLOCK_GPU_TILE_SUBFMT_DIRECT_8OCT_INT8_INT4_SPARSE4 = 20u;
+const uint BITLOCK_GPU_TILE_SUBFMT_BF16_SIGN_MANT8_SHIFT4     = 21u;
+const uint BITLOCK_GPU_TILE_SUBFMT_OCTAVE8_BF16_11B        = 22u;
+const uint BITLOCK_GPU_TILE_SUBFMT_OCTAVE8_FP16_14B        = 23u;
+const uint BITLOCK_GPU_TILE_SUBFMT_OCTAVE8_FP32_27B        = 24u;
+const uint BITLOCK_GPU_TILE_SUBFMT_OCTAVE8_FP8_7B          = 25u;
+const uint BITLOCK_GPU_TILE_SUBFMT_BF16_SPLIT15_6P6        = 26u;
+const uint BITLOCK_GPU_TILE_SUBFMT_BF16_SPLIT8_6P5         = 27u;
+const uint BITLOCK_GPU_TILE_SUBFMT_BF16_TAPERED10          = 28u;
+const uint BITLOCK_GPU_TILE_SUBFMT_BF16_TAPERED9           = 29u;
+const uint BITLOCK_GPU_TILE_SUBFMT_BF16_SHIFTED_2BIT_OCTAVE_SPLIT          = 30u;
 // 31u retired (legacy subfmt 31 removed; superseded by BF16 two-plane (subfmt 32) = 32u)
-const uint LSI4_GPU_TILE_SUBFMT_FALLBACK_BLOCK64        = 0xFFu;
+const uint BITLOCK_GPU_TILE_SUBFMT_FALLBACK_BLOCK64        = 0xFFu;
 
-const uint LSI4_GPU_TILE_SCALE_NONE          = 0u;
-const uint LSI4_GPU_TILE_SCALE_BF16_16       = 1u;
-const uint LSI4_GPU_TILE_SCALE_F32_16        = 2u;
-const uint LSI4_GPU_TILE_SCALE_BF16_PAIR_16  = 3u;
-const uint LSI4_GPU_TILE_SCALE_F32_AFFINE_16 = 4u;
-const uint LSI4_GPU_TILE_SCALE_EXP8_16       = 5u;
+const uint BITLOCK_GPU_TILE_SCALE_NONE          = 0u;
+const uint BITLOCK_GPU_TILE_SCALE_BF16_16       = 1u;
+const uint BITLOCK_GPU_TILE_SCALE_F32_16        = 2u;
+const uint BITLOCK_GPU_TILE_SCALE_BF16_PAIR_16  = 3u;
+const uint BITLOCK_GPU_TILE_SCALE_F32_AFFINE_16 = 4u;
+const uint BITLOCK_GPU_TILE_SCALE_EXP8_16       = 5u;
 
-const uint LSI4_GPU_PREC_W8A8_I32_I64      = 0u;
-const uint LSI4_GPU_PREC_BFP16_STICKY_I64  = 1u;
-const uint LSI4_GPU_PREC_BFP24_STICKY_I128 = 2u;
+const uint BITLOCK_GPU_PREC_W8A8_I32_I64      = 0u;
+const uint BITLOCK_GPU_PREC_BFP16_STICKY_I64  = 1u;
+const uint BITLOCK_GPU_PREC_BFP24_STICKY_I128 = 2u;
 
-const uint LSI4_GPU_COMP_SCALE_NONE           = 0u;
-const uint LSI4_GPU_COMP_SCALE_PER_ROW        = 2u;
-const uint LSI4_GPU_COMP_SCALE_PER_BLK16      = 3u;
-const uint LSI4_GPU_COMP_SCALE_PER_BLK16_ALT4 = 4u;
-const uint LSI4_GPU_COMP_SCALE_PER_BLK16_ALT5 = 5u;
-const uint LSI4_GPU_COMP_SCALE_BLOCK2D_INV    = 8u;
-const uint LSI4_GPU_COMP_SCALE_GROUP_ROWMAJ   = 9u;
-const uint LSI4_GPU_COMP_SCALE_GROUP_KMAJ     = 10u;
+const uint BITLOCK_GPU_COMP_SCALE_NONE           = 0u;
+const uint BITLOCK_GPU_COMP_SCALE_PER_ROW        = 2u;
+const uint BITLOCK_GPU_COMP_SCALE_PER_BLK16      = 3u;
+const uint BITLOCK_GPU_COMP_SCALE_PER_BLK16_ALT4 = 4u;
+const uint BITLOCK_GPU_COMP_SCALE_PER_BLK16_ALT5 = 5u;
+const uint BITLOCK_GPU_COMP_SCALE_BLOCK2D_INV    = 8u;
+const uint BITLOCK_GPU_COMP_SCALE_GROUP_ROWMAJ   = 9u;
+const uint BITLOCK_GPU_COMP_SCALE_GROUP_KMAJ     = 10u;
 
 // ============================================================================
 // 6. Plan Words, Activation Tile Offsets, Call Flags, Funnel & Outlier Bitfields
 // ============================================================================
 
-const uint LSI4_MC_WORD_TILE_DIR_PTR_LO        = 0u;
-const uint LSI4_MC_WORD_SCALE_PTR_LO           = 2u;
-const uint LSI4_MC_WORD_QZEROS_PTR_LO          = 4u;
-const uint LSI4_MC_WORD_G_IDX_PTR_LO           = 6u;
-const uint LSI4_MC_WORD_NAT_CSR_ROW_OFF_PTR_LO = 8u;
-const uint LSI4_MC_WORD_NAT_CSR_COL_IDX_PTR_LO = 10u;
-const uint LSI4_MC_WORD_NAT_CSR_VALS_PTR_LO    = 12u;
-const uint LSI4_MC_WORD_H64_CSR_ROW_OFF_PTR_LO = 14u;
-const uint LSI4_MC_WORD_H64_CSR_COL_IDX_PTR_LO = 16u;
-const uint LSI4_MC_WORD_H64_CSR_VALS_PTR_LO    = 18u;
-const uint LSI4_MC_WORD_MASTER_LUT_PTR_LO      = 20u;
-const uint LSI4_MC_WORD_PLANES_BYTE_LEN        = 22u;
-const uint LSI4_MC_WORD_COMPANION_DTYPE_CFG              = 23u;
-const uint LSI4_MC_WORD_GROUP_SIZE_PACKED      = 24u;
-const uint LSI4_MC_WORD_SCALE_COLS             = 25u;
-const uint LSI4_MC_WORD_STATIC_FLAGS           = 26u;
-const uint LSI4_MC_WORD_BUCKET_COUNT           = 27u;
-const uint LSI4_MC_WORD_NATIVE_DTYPE           = 28u;
-const uint LSI4_MC_WORD_ACT_PRECISION_CFG      = 29u;
-const uint LSI4_MC_HEADER_WORDS                = 32u;
-const uint LSI4_MC_BUCKET_WORDS                = 8u;
+const uint BITLOCK_MC_WORD_TILE_DIR_PTR_LO        = 0u;
+const uint BITLOCK_MC_WORD_SCALE_PTR_LO           = 2u;
+const uint BITLOCK_MC_WORD_QZEROS_PTR_LO          = 4u;
+const uint BITLOCK_MC_WORD_G_IDX_PTR_LO           = 6u;
+const uint BITLOCK_MC_WORD_NAT_CSR_ROW_OFF_PTR_LO = 8u;
+const uint BITLOCK_MC_WORD_NAT_CSR_COL_IDX_PTR_LO = 10u;
+const uint BITLOCK_MC_WORD_NAT_CSR_VALS_PTR_LO    = 12u;
+const uint BITLOCK_MC_WORD_H64_CSR_ROW_OFF_PTR_LO = 14u;
+const uint BITLOCK_MC_WORD_H64_CSR_COL_IDX_PTR_LO = 16u;
+const uint BITLOCK_MC_WORD_H64_CSR_VALS_PTR_LO    = 18u;
+const uint BITLOCK_MC_WORD_MASTER_LUT_PTR_LO      = 20u;
+const uint BITLOCK_MC_WORD_PLANES_BYTE_LEN        = 22u;
+const uint BITLOCK_MC_WORD_COMPANION_DTYPE_CFG              = 23u;
+const uint BITLOCK_MC_WORD_GROUP_SIZE_PACKED      = 24u;
+const uint BITLOCK_MC_WORD_SCALE_COLS             = 25u;
+const uint BITLOCK_MC_WORD_STATIC_FLAGS           = 26u;
+const uint BITLOCK_MC_WORD_BUCKET_COUNT           = 27u;
+const uint BITLOCK_MC_WORD_NATIVE_DTYPE           = 28u;
+const uint BITLOCK_MC_WORD_ACT_PRECISION_CFG      = 29u;
+const uint BITLOCK_MC_HEADER_WORDS                = 32u;
+const uint BITLOCK_MC_BUCKET_WORDS                = 8u;
 
-const uint LSI4_MC_BUCKET_PLANE_OFF               = 0u;
-const uint LSI4_MC_BUCKET_WEIGHT_SLICE_REL_OFF              = 1u;
-const uint LSI4_MC_BUCKET_SCALE_REL_OFF           = 2u;
-const uint LSI4_MC_BUCKET_AUX_REL_OFF             = 3u;
-const uint LSI4_MC_BUCKET_TILE_FORMAT_CFG                    = 4u;
-const uint LSI4_MC_BUCKET_SUBFMT_CFG              = 4u;
-const uint LSI4_MC_BUCKET_ELEM_BASIS_CFG                    = 5u;
-const uint LSI4_MC_BUCKET_TILE_COUNT              = 6u;
-const uint LSI4_MC_BUCKET_RESERVED                = 7u;
+const uint BITLOCK_MC_BUCKET_PLANE_OFF               = 0u;
+const uint BITLOCK_MC_BUCKET_WEIGHT_SLICE_REL_OFF              = 1u;
+const uint BITLOCK_MC_BUCKET_SCALE_REL_OFF           = 2u;
+const uint BITLOCK_MC_BUCKET_AUX_REL_OFF             = 3u;
+const uint BITLOCK_MC_BUCKET_TILE_FORMAT_CFG                    = 4u;
+const uint BITLOCK_MC_BUCKET_SUBFMT_CFG              = 4u;
+const uint BITLOCK_MC_BUCKET_ELEM_BASIS_CFG                    = 5u;
+const uint BITLOCK_MC_BUCKET_TILE_COUNT              = 6u;
+const uint BITLOCK_MC_BUCKET_RESERVED                = 7u;
 
-const uint LSI4_MC_STATIC_HAS_COMPANION        = (1u << 0u);
-const uint LSI4_MC_STATIC_HAS_NAT_CSR          = (1u << 1u);
-const uint LSI4_MC_STATIC_HAS_H64_CSR          = (1u << 2u);
-const uint LSI4_MC_STATIC_RAW_MODE             = (1u << 3u);
-const uint LSI4_MC_STATIC_GPTQ_K_MAJOR         = (1u << 4u);
-const uint LSI4_MC_STATIC_COMP_K16             = (1u << 5u);
-const uint LSI4_MC_STATIC_GIDX_PER_G16         = (1u << 6u);
-const uint LSI4_MC_STATIC_NONTEMPORAL_WEIGHTS  = (1u << 7u);
+const uint BITLOCK_MC_STATIC_HAS_COMPANION        = (1u << 0u);
+const uint BITLOCK_MC_STATIC_HAS_NAT_CSR          = (1u << 1u);
+const uint BITLOCK_MC_STATIC_HAS_H64_CSR          = (1u << 2u);
+const uint BITLOCK_MC_STATIC_RAW_MODE             = (1u << 3u);
+const uint BITLOCK_MC_STATIC_GPTQ_K_MAJOR         = (1u << 4u);
+const uint BITLOCK_MC_STATIC_COMP_K16             = (1u << 5u);
+const uint BITLOCK_MC_STATIC_GIDX_PER_G16         = (1u << 6u);
+const uint BITLOCK_MC_STATIC_NONTEMPORAL_WEIGHTS  = (1u << 7u);
 
-const uint LSI4_ACT_IU8_B2_OFF   = 0u;
-const uint LSI4_ACT_IU8_B1_OFF   = 16u;
-const uint LSI4_ACT_IU8_B0_OFF   = 32u;
-const uint LSI4_ACT_IU4_N5_OFF   = 48u;
-const uint LSI4_ACT_IU4_N4_OFF   = 56u;
-const uint LSI4_ACT_IU4_N3_OFF   = 64u;
-const uint LSI4_ACT_IU4_N2_OFF   = 72u;
-const uint LSI4_ACT_IU4_N1_OFF   = 80u;
-const uint LSI4_ACT_IU4_N0_OFF   = 88u;
-const uint LSI4_ACT_SCALE_X24_WORD    = 96u;
-const uint LSI4_ACT_SCALE_X16_WORD    = 97u;
-const uint LSI4_ACT_MAX_ABS_BITS_WORD = 98u;
-const uint LSI4_ACT_FLAGS_WORD   = 99u;
-const uint LSI4_ACT_SUM16_OFF    = 100u;
-const uint LSI4_ACT_GROUP_SCALE_X24_OFF   = 104u;
-const uint LSI4_ACT_GROUP_SCALE_X16_OFF   = 108u;
+const uint BITLOCK_ACT_IU8_B2_OFF   = 0u;
+const uint BITLOCK_ACT_IU8_B1_OFF   = 16u;
+const uint BITLOCK_ACT_IU8_B0_OFF   = 32u;
+const uint BITLOCK_ACT_IU4_N5_OFF   = 48u;
+const uint BITLOCK_ACT_IU4_N4_OFF   = 56u;
+const uint BITLOCK_ACT_IU4_N3_OFF   = 64u;
+const uint BITLOCK_ACT_IU4_N2_OFF   = 72u;
+const uint BITLOCK_ACT_IU4_N1_OFF   = 80u;
+const uint BITLOCK_ACT_IU4_N0_OFF   = 88u;
+const uint BITLOCK_ACT_SCALE_X24_WORD    = 96u;
+const uint BITLOCK_ACT_SCALE_X16_WORD    = 97u;
+const uint BITLOCK_ACT_MAX_ABS_BITS_WORD = 98u;
+const uint BITLOCK_ACT_FLAGS_WORD   = 99u;
+const uint BITLOCK_ACT_SUM16_OFF    = 100u;
+const uint BITLOCK_ACT_GROUP_SCALE_X24_OFF   = 104u;
+const uint BITLOCK_ACT_GROUP_SCALE_X16_OFF   = 108u;
 
-const uint LSI4_MC_CALL_ACCUMULATE           = (1u << 0u);
-const uint LSI4_MC_CALL_WRITE_ROWMAJOR_TYPED = (1u << 1u);
-const uint LSI4_MC_CALL_INLINE_CSR           = (1u << 2u);
-const uint LSI4_MC_CALL_FAST_F32_ACCUM       = (1u << 3u);
-const uint LSI4_MC_CALL_WRITE_SPLITK_PART    = (1u << 4u);
-const uint LSI4_MC_CALL_SPLITK_U128          = (1u << 5u);
-const uint LSI4_MC_CALL_NONTEMPORAL_WEIGHTS  = (1u << 6u);
-const uint LSI4_MC_CALL_TORCH_STAGE_RNE      = (1u << 7u);
-const uint LSI4_MC_CALL_PLANE_A_DRAFT        = (1u << 30u);
+const uint BITLOCK_MC_CALL_ACCUMULATE           = (1u << 0u);
+const uint BITLOCK_MC_CALL_WRITE_ROWMAJOR_TYPED = (1u << 1u);
+const uint BITLOCK_MC_CALL_INLINE_CSR           = (1u << 2u);
+const uint BITLOCK_MC_CALL_FAST_F32_ACCUM       = (1u << 3u);
+const uint BITLOCK_MC_CALL_WRITE_SPLITK_PART    = (1u << 4u);
+const uint BITLOCK_MC_CALL_SPLITK_U128          = (1u << 5u);
+const uint BITLOCK_MC_CALL_NONTEMPORAL_WEIGHTS  = (1u << 6u);
+const uint BITLOCK_MC_CALL_TORCH_STAGE_RNE      = (1u << 7u);
+const uint BITLOCK_MC_CALL_PLANE_A_DRAFT        = (1u << 30u);
 
-const uint LSI4_POST_SCALE_FLAG_ZERO     = (1u << 0u);
-const uint LSI4_POST_SCALE_FLAG_NEGATIVE = (1u << 1u);
-const uint LSI4_POST_SCALE_FLAG_POW2     = (1u << 2u);
-const uint LSI4_POST_SCALE_RT_FLAG_INF   = (1u << 8u);
-const uint LSI4_POST_SCALE_RT_FLAG_NAN   = (1u << 9u);
+const uint BITLOCK_POST_SCALE_FLAG_ZERO     = (1u << 0u);
+const uint BITLOCK_POST_SCALE_FLAG_NEGATIVE = (1u << 1u);
+const uint BITLOCK_POST_SCALE_FLAG_POW2     = (1u << 2u);
+const uint BITLOCK_POST_SCALE_RT_FLAG_INF   = (1u << 8u);
+const uint BITLOCK_POST_SCALE_RT_FLAG_NAN   = (1u << 9u);
 
-const uint LSI4_OUTLIER_WORD_ACTIVE_BIT  = 0x80000000u;
-const uint LSI4_OUTLIER_WORD_SIGN_SHIFT  = 30u;
-const uint LSI4_OUTLIER_WORD_ROW_SHIFT   = 26u;
-const uint LSI4_OUTLIER_WORD_ROW_MASK    = 0xFu;
-const uint LSI4_OUTLIER_WORD_COL_SHIFT   = 20u;
-const uint LSI4_OUTLIER_WORD_COL_MASK    = 0x3Fu;
-const uint LSI4_OUTLIER_WORD_EXP8_SHIFT  = 12u;
-const uint LSI4_OUTLIER_WORD_EXP8_MASK   = 0xFFu;
-const uint LSI4_OUTLIER_WORD_MANT12_MASK = 0xFFFu;
+const uint BITLOCK_OUTLIER_WORD_ACTIVE_BIT  = 0x80000000u;
+const uint BITLOCK_OUTLIER_WORD_SIGN_SHIFT  = 30u;
+const uint BITLOCK_OUTLIER_WORD_ROW_SHIFT   = 26u;
+const uint BITLOCK_OUTLIER_WORD_ROW_MASK    = 0xFu;
+const uint BITLOCK_OUTLIER_WORD_COL_SHIFT   = 20u;
+const uint BITLOCK_OUTLIER_WORD_COL_MASK    = 0x3Fu;
+const uint BITLOCK_OUTLIER_WORD_EXP8_SHIFT  = 12u;
+const uint BITLOCK_OUTLIER_WORD_EXP8_MASK   = 0xFFu;
+const uint BITLOCK_OUTLIER_WORD_MANT12_MASK = 0xFFFu;
 
-const uint LSI4_FUNNEL_PLANE_B_RESIDUAL_MAGIC     = 0x3742504Cu;
-const uint LSI4_FUNNEL_PLANE_B_HEADER_BYTES    = 16u;
-const uint LSI4_FUNNEL_PASS2_N1_ROWS_PER_WG = 1024u;
-const uint LSI4_FUNNEL_PASS2_N1_MAX_WGS     = 64u;
-const uint LSI4_FUNNEL_PASS3_N1_MAX_GRID_Y  = 512u;
+const uint BITLOCK_FUNNEL_PLANE_B_RESIDUAL_MAGIC     = 0x3742504Cu;
+const uint BITLOCK_FUNNEL_PLANE_B_HEADER_BYTES    = 16u;
+const uint BITLOCK_FUNNEL_PASS2_N1_ROWS_PER_WG = 1024u;
+const uint BITLOCK_FUNNEL_PASS2_N1_MAX_WGS     = 64u;
+const uint BITLOCK_FUNNEL_PASS3_N1_MAX_GRID_Y  = 512u;
 
 // ============================================================================
 // 7. Pure-Integer 32-Bit Bit, Packing & Division Primitives (0 Float Ops)
@@ -622,64 +622,64 @@ void uvec2_sub_u128(
 }
 
 // ============================================================================
-// 9. Unified Lsi4U64 / Lsi4I64 Layer (Native int64_t on Profile_Full vs uvec2 on Core13)
+// 9. Unified BitLockU64 / BitLockI64 Layer (Native int64_t on Profile_Full vs uvec2 on Core13)
 // ============================================================================
 
-#if LSI4_VK_USE_INT64 == 1
-#define Lsi4U64 uint64_t
-#define Lsi4I64 int64_t
+#if BITLOCK_VK_USE_INT64 == 1
+#define BitLockU64 uint64_t
+#define BitLockI64 int64_t
 
-Lsi4U64 lsi4_u64_from_uvec2(uvec2 v) { return packUint2x32(v); }
-uvec2 lsi4_u64_to_uvec2(Lsi4U64 v) { return unpackUint2x32(v); }
-Lsi4I64 lsi4_i64_from_uvec2(uvec2 v) { return int64_t(packUint2x32(v)); }
-uvec2 lsi4_i64_to_uvec2(Lsi4I64 v) { return unpackUint2x32(uint64_t(v)); }
-Lsi4U64 lsi4_u64_from_u32(uint v) { return uint64_t(v); }
-Lsi4I64 lsi4_i64_from_i32(int v) { return int64_t(v); }
-Lsi4I64 lsi4_i64_zero() { return int64_t(0); }
-Lsi4U64 lsi4_u64_zero() { return uint64_t(0); }
-Lsi4U64 lsi4_u64_one() { return uint64_t(1); }
-uint lsi4_u64_lo32(Lsi4U64 v) { return uint(v); }
-uint lsi4_u64_hi32(Lsi4U64 v) { return uint(v >> 32u); }
-bool lsi4_u64_is_zero(Lsi4U64 v) { return v == uint64_t(0); }
-bool lsi4_i64_is_zero(Lsi4I64 v) { return v == int64_t(0); }
-bool lsi4_i64_is_neg(Lsi4I64 v) { return v < int64_t(0); }
-bool lsi4_i64_is_pos(Lsi4I64 v) { return v > int64_t(0); }
-Lsi4U64 lsi4_u64_abs_i64(Lsi4I64 v) {
+BitLockU64 bitlock_u64_from_uvec2(uvec2 v) { return packUint2x32(v); }
+uvec2 bitlock_u64_to_uvec2(BitLockU64 v) { return unpackUint2x32(v); }
+BitLockI64 bitlock_i64_from_uvec2(uvec2 v) { return int64_t(packUint2x32(v)); }
+uvec2 bitlock_i64_to_uvec2(BitLockI64 v) { return unpackUint2x32(uint64_t(v)); }
+BitLockU64 bitlock_u64_from_u32(uint v) { return uint64_t(v); }
+BitLockI64 bitlock_i64_from_i32(int v) { return int64_t(v); }
+BitLockI64 bitlock_i64_zero() { return int64_t(0); }
+BitLockU64 bitlock_u64_zero() { return uint64_t(0); }
+BitLockU64 bitlock_u64_one() { return uint64_t(1); }
+uint bitlock_u64_lo32(BitLockU64 v) { return uint(v); }
+uint bitlock_u64_hi32(BitLockU64 v) { return uint(v >> 32u); }
+bool bitlock_u64_is_zero(BitLockU64 v) { return v == uint64_t(0); }
+bool bitlock_i64_is_zero(BitLockI64 v) { return v == int64_t(0); }
+bool bitlock_i64_is_neg(BitLockI64 v) { return v < int64_t(0); }
+bool bitlock_i64_is_pos(BitLockI64 v) { return v > int64_t(0); }
+BitLockU64 bitlock_u64_abs_i64(BitLockI64 v) {
     uint64_t uv = uint64_t(v);
     return (v < int64_t(0)) ? (uint64_t(0) - uv) : uv;
 }
-Lsi4I64 lsi4_i64_from_sign_mag(bool neg, Lsi4U64 mag) {
+BitLockI64 bitlock_i64_from_sign_mag(bool neg, BitLockU64 mag) {
     return neg ? int64_t(uint64_t(0) - mag) : int64_t(mag);
 }
-Lsi4I64 lsi4_i64_neg(Lsi4I64 v) { return int64_t(uint64_t(0) - uint64_t(v)); }
-Lsi4I64 lsi4_i64_add(Lsi4I64 a, Lsi4I64 b) { return a + b; }
-Lsi4U64 lsi4_u64_add(Lsi4U64 a, Lsi4U64 b) { return a + b; }
-Lsi4U64 lsi4_u64_sub(Lsi4U64 a, Lsi4U64 b) { return a - b; }
-Lsi4U64 lsi4_u64_or(Lsi4U64 a, Lsi4U64 b) { return a | b; }
-Lsi4U64 lsi4_u64_and(Lsi4U64 a, Lsi4U64 b) { return a & b; }
-Lsi4U64 lsi4_u64_shl(Lsi4U64 a, uint s) { return (s >= 64u) ? uint64_t(0) : (a << s); }
-Lsi4U64 lsi4_u64_shr(Lsi4U64 a, uint s) { return (s >= 64u) ? uint64_t(0) : (a >> s); }
-Lsi4I64 lsi4_i64_shl_safe(Lsi4I64 a, uint s) { return int64_t((s >= 64u) ? uint64_t(0) : (uint64_t(a) << s)); }
-Lsi4I64 lsi4_i64_asr(Lsi4I64 a, uint s) { return (s >= 64u) ? ((a < int64_t(0)) ? int64_t(-1) : int64_t(0)) : (a >> s); }
-bool lsi4_u64_ge(Lsi4U64 a, Lsi4U64 b) { return a >= b; }
-bool lsi4_u64_gt(Lsi4U64 a, Lsi4U64 b) { return a > b; }
-bool lsi4_u64_eq(Lsi4U64 a, Lsi4U64 b) { return a == b; }
-uint lsi4_clz64(Lsi4U64 x) {
+BitLockI64 bitlock_i64_neg(BitLockI64 v) { return int64_t(uint64_t(0) - uint64_t(v)); }
+BitLockI64 bitlock_i64_add(BitLockI64 a, BitLockI64 b) { return a + b; }
+BitLockU64 bitlock_u64_add(BitLockU64 a, BitLockU64 b) { return a + b; }
+BitLockU64 bitlock_u64_sub(BitLockU64 a, BitLockU64 b) { return a - b; }
+BitLockU64 bitlock_u64_or(BitLockU64 a, BitLockU64 b) { return a | b; }
+BitLockU64 bitlock_u64_and(BitLockU64 a, BitLockU64 b) { return a & b; }
+BitLockU64 bitlock_u64_shl(BitLockU64 a, uint s) { return (s >= 64u) ? uint64_t(0) : (a << s); }
+BitLockU64 bitlock_u64_shr(BitLockU64 a, uint s) { return (s >= 64u) ? uint64_t(0) : (a >> s); }
+BitLockI64 bitlock_i64_shl_safe(BitLockI64 a, uint s) { return int64_t((s >= 64u) ? uint64_t(0) : (uint64_t(a) << s)); }
+BitLockI64 bitlock_i64_asr(BitLockI64 a, uint s) { return (s >= 64u) ? ((a < int64_t(0)) ? int64_t(-1) : int64_t(0)) : (a >> s); }
+bool bitlock_u64_ge(BitLockU64 a, BitLockU64 b) { return a >= b; }
+bool bitlock_u64_gt(BitLockU64 a, BitLockU64 b) { return a > b; }
+bool bitlock_u64_eq(BitLockU64 a, BitLockU64 b) { return a == b; }
+uint bitlock_clz64(BitLockU64 x) {
     if (x == uint64_t(0)) return 64u;
     uint hi = uint(x >> 32u);
     uint lo = uint(x);
     return (hi != 0u) ? clz32_u32(hi) : (32u + clz32_u32(lo));
 }
-uint lsi4_ctz64(Lsi4U64 x) {
+uint bitlock_ctz64(BitLockU64 x) {
     if (x == uint64_t(0)) return 64u;
     uint lo = uint(x);
     uint hi = uint(x >> 32u);
     return (lo != 0u) ? ctz32_u32(lo) : (32u + ctz32_u32(hi));
 }
-Lsi4U64 lsi4_u64_mul_u32_u32(uint a, uint b) { return uint64_t(a) * uint64_t(b); }
-Lsi4I64 lsi4_i64_mul_i32_i32(int a, int b) { return int64_t(a) * int64_t(b); }
-Lsi4U64 lsi4_u64_mul_lo(Lsi4U64 a, Lsi4U64 b) { return a * b; }
-void lsi4_mul_u64_u32_to_u128(Lsi4U64 a, uint b, out Lsi4U64 hi64, out Lsi4U64 lo64) {
+BitLockU64 bitlock_u64_mul_u32_u32(uint a, uint b) { return uint64_t(a) * uint64_t(b); }
+BitLockI64 bitlock_i64_mul_i32_i32(int a, int b) { return int64_t(a) * int64_t(b); }
+BitLockU64 bitlock_u64_mul_lo(BitLockU64 a, BitLockU64 b) { return a * b; }
+void bitlock_mul_u64_u32_to_u128(BitLockU64 a, uint b, out BitLockU64 hi64, out BitLockU64 lo64) {
     uint64_t a_lo = a & uint64_t(0xFFFFFFFFu);
     uint64_t a_hi = a >> 32u;
     uint64_t p0 = a_lo * uint64_t(b);
@@ -688,7 +688,7 @@ void lsi4_mul_u64_u32_to_u128(Lsi4U64 a, uint b, out Lsi4U64 hi64, out Lsi4U64 l
     lo64 = (p0 & uint64_t(0xFFFFFFFFu)) | (mid << 32u);
     hi64 = (p1 >> 32u) + (mid >> 32u);
 }
-void lsi4_mul_u64_u64_to_u128(Lsi4U64 a, Lsi4U64 b, out Lsi4U64 hi64, out Lsi4U64 lo64) {
+void bitlock_mul_u64_u64_to_u128(BitLockU64 a, BitLockU64 b, out BitLockU64 hi64, out BitLockU64 lo64) {
     uint64_t a0 = a & uint64_t(0xFFFFFFFFu);
     uint64_t a1 = a >> 32u;
     uint64_t b0 = b & uint64_t(0xFFFFFFFFu);
@@ -701,85 +701,85 @@ void lsi4_mul_u64_u64_to_u128(Lsi4U64 a, Lsi4U64 b, out Lsi4U64 hi64, out Lsi4U6
     lo64 = (p00 & uint64_t(0xFFFFFFFFu)) | (mid_lo << 32u);
     hi64 = p11 + (p01 >> 32u) + (p10 >> 32u) + (mid_lo >> 32u);
 }
-void lsi4_add_u128_pair(
-    Lsi4U64 a_hi, Lsi4U64 a_lo,
-    Lsi4U64 b_hi, Lsi4U64 b_lo,
-    out Lsi4U64 out_hi, out Lsi4U64 out_lo
+void bitlock_add_u128_pair(
+    BitLockU64 a_hi, BitLockU64 a_lo,
+    BitLockU64 b_hi, BitLockU64 b_lo,
+    out BitLockU64 out_hi, out BitLockU64 out_lo
 ) {
     uint64_t s_lo = a_lo + b_lo;
     uint64_t carry = (s_lo < a_lo) ? uint64_t(1) : uint64_t(0);
     out_lo = s_lo;
     out_hi = a_hi + b_hi + carry;
 }
-void lsi4_sub_u128_pair(
-    Lsi4U64 a_hi, Lsi4U64 a_lo,
-    Lsi4U64 b_hi, Lsi4U64 b_lo,
-    out Lsi4U64 out_hi, out Lsi4U64 out_lo
+void bitlock_sub_u128_pair(
+    BitLockU64 a_hi, BitLockU64 a_lo,
+    BitLockU64 b_hi, BitLockU64 b_lo,
+    out BitLockU64 out_hi, out BitLockU64 out_lo
 ) {
     uint64_t borrow = (a_lo < b_lo) ? uint64_t(1) : uint64_t(0);
     out_lo = a_lo - b_lo;
     out_hi = a_hi - b_hi - borrow;
 }
 #else
-#define Lsi4U64 uvec2
-#define Lsi4I64 uvec2
+#define BitLockU64 uvec2
+#define BitLockI64 uvec2
 
-Lsi4U64 lsi4_u64_from_uvec2(uvec2 v) { return v; }
-uvec2 lsi4_u64_to_uvec2(Lsi4U64 v) { return v; }
-Lsi4I64 lsi4_i64_from_uvec2(uvec2 v) { return v; }
-uvec2 lsi4_i64_to_uvec2(Lsi4I64 v) { return v; }
-Lsi4U64 lsi4_u64_from_u32(uint v) { return uvec2(v, 0u); }
-Lsi4I64 lsi4_i64_from_i32(int v) { return uvec2_from_i32(v); }
-Lsi4I64 lsi4_i64_zero() { return uvec2(0u, 0u); }
-Lsi4U64 lsi4_u64_zero() { return uvec2(0u, 0u); }
-Lsi4U64 lsi4_u64_one() { return uvec2(1u, 0u); }
-uint lsi4_u64_lo32(Lsi4U64 v) { return v.x; }
-uint lsi4_u64_hi32(Lsi4U64 v) { return v.y; }
-bool lsi4_u64_is_zero(Lsi4U64 v) { return uvec2_is_zero(v); }
-bool lsi4_i64_is_zero(Lsi4I64 v) { return uvec2_is_zero(v); }
-bool lsi4_i64_is_neg(Lsi4I64 v) { return uvec2_is_neg(v); }
-bool lsi4_i64_is_pos(Lsi4I64 v) { return !uvec2_is_zero(v) && !uvec2_is_neg(v); }
-Lsi4U64 lsi4_u64_abs_i64(Lsi4I64 v) { return uvec2_abs_i64(v); }
-Lsi4I64 lsi4_i64_from_sign_mag(bool neg, Lsi4U64 mag) { return neg ? uvec2_neg(mag) : mag; }
-Lsi4I64 lsi4_i64_neg(Lsi4I64 v) { return uvec2_neg(v); }
-Lsi4I64 lsi4_i64_add(Lsi4I64 a, Lsi4I64 b) { return uvec2_add(a, b); }
-Lsi4U64 lsi4_u64_add(Lsi4U64 a, Lsi4U64 b) { return uvec2_add(a, b); }
-Lsi4U64 lsi4_u64_sub(Lsi4U64 a, Lsi4U64 b) { return uvec2_sub(a, b); }
-Lsi4U64 lsi4_u64_or(Lsi4U64 a, Lsi4U64 b) { return uvec2(a.x | b.x, a.y | b.y); }
-Lsi4U64 lsi4_u64_and(Lsi4U64 a, Lsi4U64 b) { return uvec2(a.x & b.x, a.y & b.y); }
-Lsi4U64 lsi4_u64_shl(Lsi4U64 a, uint s) { return uvec2_shl(a, s); }
-Lsi4U64 lsi4_u64_shr(Lsi4U64 a, uint s) { return uvec2_shr(a, s); }
-Lsi4I64 lsi4_i64_shl_safe(Lsi4I64 a, uint s) { return uvec2_shl(a, s); }
-Lsi4I64 lsi4_i64_asr(Lsi4I64 a, uint s) { return uvec2_asr(a, s); }
-bool lsi4_u64_ge(Lsi4U64 a, Lsi4U64 b) { return uvec2_ge_u(a, b); }
-bool lsi4_u64_gt(Lsi4U64 a, Lsi4U64 b) { return uvec2_gt_u(a, b); }
-bool lsi4_u64_eq(Lsi4U64 a, Lsi4U64 b) { return (a.x == b.x) && (a.y == b.y); }
-uint lsi4_clz64(Lsi4U64 x) { return uvec2_clz(x); }
-uint lsi4_ctz64(Lsi4U64 x) { return uvec2_ctz(x); }
-Lsi4U64 lsi4_u64_mul_u32_u32(uint a, uint b) { return uvec2_mul_u32_u32(a, b); }
-Lsi4I64 lsi4_i64_mul_i32_i32(int a, int b) { return uvec2_mul_i32_i32(a, b); }
-Lsi4U64 lsi4_u64_mul_lo(Lsi4U64 a, Lsi4U64 b) {
+BitLockU64 bitlock_u64_from_uvec2(uvec2 v) { return v; }
+uvec2 bitlock_u64_to_uvec2(BitLockU64 v) { return v; }
+BitLockI64 bitlock_i64_from_uvec2(uvec2 v) { return v; }
+uvec2 bitlock_i64_to_uvec2(BitLockI64 v) { return v; }
+BitLockU64 bitlock_u64_from_u32(uint v) { return uvec2(v, 0u); }
+BitLockI64 bitlock_i64_from_i32(int v) { return uvec2_from_i32(v); }
+BitLockI64 bitlock_i64_zero() { return uvec2(0u, 0u); }
+BitLockU64 bitlock_u64_zero() { return uvec2(0u, 0u); }
+BitLockU64 bitlock_u64_one() { return uvec2(1u, 0u); }
+uint bitlock_u64_lo32(BitLockU64 v) { return v.x; }
+uint bitlock_u64_hi32(BitLockU64 v) { return v.y; }
+bool bitlock_u64_is_zero(BitLockU64 v) { return uvec2_is_zero(v); }
+bool bitlock_i64_is_zero(BitLockI64 v) { return uvec2_is_zero(v); }
+bool bitlock_i64_is_neg(BitLockI64 v) { return uvec2_is_neg(v); }
+bool bitlock_i64_is_pos(BitLockI64 v) { return !uvec2_is_zero(v) && !uvec2_is_neg(v); }
+BitLockU64 bitlock_u64_abs_i64(BitLockI64 v) { return uvec2_abs_i64(v); }
+BitLockI64 bitlock_i64_from_sign_mag(bool neg, BitLockU64 mag) { return neg ? uvec2_neg(mag) : mag; }
+BitLockI64 bitlock_i64_neg(BitLockI64 v) { return uvec2_neg(v); }
+BitLockI64 bitlock_i64_add(BitLockI64 a, BitLockI64 b) { return uvec2_add(a, b); }
+BitLockU64 bitlock_u64_add(BitLockU64 a, BitLockU64 b) { return uvec2_add(a, b); }
+BitLockU64 bitlock_u64_sub(BitLockU64 a, BitLockU64 b) { return uvec2_sub(a, b); }
+BitLockU64 bitlock_u64_or(BitLockU64 a, BitLockU64 b) { return uvec2(a.x | b.x, a.y | b.y); }
+BitLockU64 bitlock_u64_and(BitLockU64 a, BitLockU64 b) { return uvec2(a.x & b.x, a.y & b.y); }
+BitLockU64 bitlock_u64_shl(BitLockU64 a, uint s) { return uvec2_shl(a, s); }
+BitLockU64 bitlock_u64_shr(BitLockU64 a, uint s) { return uvec2_shr(a, s); }
+BitLockI64 bitlock_i64_shl_safe(BitLockI64 a, uint s) { return uvec2_shl(a, s); }
+BitLockI64 bitlock_i64_asr(BitLockI64 a, uint s) { return uvec2_asr(a, s); }
+bool bitlock_u64_ge(BitLockU64 a, BitLockU64 b) { return uvec2_ge_u(a, b); }
+bool bitlock_u64_gt(BitLockU64 a, BitLockU64 b) { return uvec2_gt_u(a, b); }
+bool bitlock_u64_eq(BitLockU64 a, BitLockU64 b) { return (a.x == b.x) && (a.y == b.y); }
+uint bitlock_clz64(BitLockU64 x) { return uvec2_clz(x); }
+uint bitlock_ctz64(BitLockU64 x) { return uvec2_ctz(x); }
+BitLockU64 bitlock_u64_mul_u32_u32(uint a, uint b) { return uvec2_mul_u32_u32(a, b); }
+BitLockI64 bitlock_i64_mul_i32_i32(int a, int b) { return uvec2_mul_i32_i32(a, b); }
+BitLockU64 bitlock_u64_mul_lo(BitLockU64 a, BitLockU64 b) {
     uvec2 hi, lo;
     uvec2_mul_u64_u64_to_u128(a, b, hi, lo);
     return lo;
 }
-void lsi4_mul_u64_u32_to_u128(Lsi4U64 a, uint b, out Lsi4U64 hi64, out Lsi4U64 lo64) {
+void bitlock_mul_u64_u32_to_u128(BitLockU64 a, uint b, out BitLockU64 hi64, out BitLockU64 lo64) {
     uvec2_mul_u64_u32_to_u128(a, b, hi64, lo64);
 }
-void lsi4_mul_u64_u64_to_u128(Lsi4U64 a, Lsi4U64 b, out Lsi4U64 hi64, out Lsi4U64 lo64) {
+void bitlock_mul_u64_u64_to_u128(BitLockU64 a, BitLockU64 b, out BitLockU64 hi64, out BitLockU64 lo64) {
     uvec2_mul_u64_u64_to_u128(a, b, hi64, lo64);
 }
-void lsi4_add_u128_pair(
-    Lsi4U64 a_hi, Lsi4U64 a_lo,
-    Lsi4U64 b_hi, Lsi4U64 b_lo,
-    out Lsi4U64 out_hi, out Lsi4U64 out_lo
+void bitlock_add_u128_pair(
+    BitLockU64 a_hi, BitLockU64 a_lo,
+    BitLockU64 b_hi, BitLockU64 b_lo,
+    out BitLockU64 out_hi, out BitLockU64 out_lo
 ) {
     uvec2_add_u128(a_hi, a_lo, b_hi, b_lo, out_hi, out_lo);
 }
-void lsi4_sub_u128_pair(
-    Lsi4U64 a_hi, Lsi4U64 a_lo,
-    Lsi4U64 b_hi, Lsi4U64 b_lo,
-    out Lsi4U64 out_hi, out Lsi4U64 out_lo
+void bitlock_sub_u128_pair(
+    BitLockU64 a_hi, BitLockU64 a_lo,
+    BitLockU64 b_hi, BitLockU64 b_lo,
+    out BitLockU64 out_hi, out BitLockU64 out_lo
 ) {
     uvec2_sub_u128(a_hi, a_lo, b_hi, b_lo, out_hi, out_lo);
 }
@@ -794,7 +794,7 @@ void combine_post_sig32_and_row_sc_int(
     uint ps_exp_flags,
     bool has_row_sc,
     uint row_sc_f32_bits,
-    out Lsi4U64 comb_sig56_out,
+    out BitLockU64 comb_sig56_out,
     out int comb_exp_out,
     out uint neg_scale_out,
     out uint is_zero_scale_out,
@@ -802,10 +802,10 @@ void combine_post_sig32_and_row_sc_int(
 ) {
     uint ps_flags = ps_exp_flags >> 16u;
     int ps_exp2 = unpack_i16_from_lo16(ps_exp_flags);
-    uint ps_neg = ((ps_flags & LSI4_POST_SCALE_FLAG_NEGATIVE) != 0u) ? 1u : 0u;
-    bool ps_nan = (ps_flags & LSI4_POST_SCALE_RT_FLAG_NAN) != 0u;
-    bool ps_inf = (ps_flags & LSI4_POST_SCALE_RT_FLAG_INF) != 0u;
-    bool ps_zero = ((ps_flags & LSI4_POST_SCALE_FLAG_ZERO) != 0u)
+    uint ps_neg = ((ps_flags & BITLOCK_POST_SCALE_FLAG_NEGATIVE) != 0u) ? 1u : 0u;
+    bool ps_nan = (ps_flags & BITLOCK_POST_SCALE_RT_FLAG_NAN) != 0u;
+    bool ps_inf = (ps_flags & BITLOCK_POST_SCALE_RT_FLAG_INF) != 0u;
+    bool ps_zero = ((ps_flags & BITLOCK_POST_SCALE_FLAG_ZERO) != 0u)
                 || (!ps_nan && !ps_inf && ps_sig32 == 0u);
 
     uint eff_rb = has_row_sc ? row_sc_f32_bits : 0x3F800000u;
@@ -825,15 +825,15 @@ void combine_post_sig32_and_row_sc_int(
     uint lz = (eraw == 0u) ? (clz32_u32(frac | 1u) - 8u) : 0u;
     uint r_sig24 = (eraw == 0u) ? (frac << lz) : (0x00800000u | frac);
     int r_exp2 = (eraw == 0u) ? (-125 - int(lz)) : (int(eraw) - 126);
-    Lsi4U64 prod56 = out_fin ? lsi4_u64_mul_u32_u32(ps_sig32, r_sig24) : lsi4_u64_zero();
-    Lsi4U64 bit55 = lsi4_u64_shl(lsi4_u64_one(), 55u);
-    bool sh1 = out_fin && !lsi4_u64_ge(prod56, bit55);
+    BitLockU64 prod56 = out_fin ? bitlock_u64_mul_u32_u32(ps_sig32, r_sig24) : bitlock_u64_zero();
+    BitLockU64 bit55 = bitlock_u64_shl(bitlock_u64_one(), 55u);
+    bool sh1 = out_fin && !bitlock_u64_ge(prod56, bit55);
 
-    comb_sig56_out = sh1 ? lsi4_u64_shl(prod56, 1u) : prod56;
+    comb_sig56_out = sh1 ? bitlock_u64_shl(prod56, 1u) : prod56;
     comb_exp_out = out_fin ? (ps_exp2 + r_exp2 - (sh1 ? 1 : 0)) : 0;
     neg_scale_out = neg;
     is_zero_scale_out = out_zero ? 1u : 0u;
     nonfin_scale_bits_out = out_nan ? 0x7FC00000u : (out_inf ? ((neg << 31u) | 0x7F800000u) : 0u);
 }
 
-#endif // LSI4_GPU_VULKAN_COMMON_TYPES_GLSL
+#endif // BITLOCK_GPU_VULKAN_COMMON_TYPES_GLSL

@@ -4,51 +4,49 @@ SPDX-License-Identifier: Apache-2.0
 Copyright (c) 2026 BitLock Maintainers & Contributors
 
 gpu_vulkan/build_and_audit.py — Cross-Vendor Vulkan 1.3+ / SPIR-V 1.6 Offline Shader
-Builder and Static Audit Gate.
+Builder and Static Audit Gate for Live `conv/` and `backbone/` Compute Shaders.
 
 What this module computes and enforces:
-  Compiles modular Vulkan compute shaders under `gpu_vulkan/{epilogue,gemv,gemm,moe,funnel,conv}/`
-  into validated SPIR-V 1.6 binaries (`gpu_vulkan/bin/*.spv`) via `glslc`
-  (`-O --target-env=vulkan1.3 --target-spv=spv1.6`), validates every binary with
-  `spirv-val --target-env vulkan1.3`, disassembles with `spirv-dis`, and enforces every
-  §5.1 static audit gate before writing deterministic `gpu_vulkan/bin/manifest.json` and
-  `gpu_vulkan/VULKAN_SPIRV_AUDIT.json`:
-    1. Non-contracted IEEE-754 verification (`OpNoContraction`): every `OpFAdd`, `OpFSub`,
-       and `OpFMul` in non-contracted chunk/epilogue callers carries `OpDecorate %id NoContraction`
-       and `0` `OpExtInst ... Fma` instructions appear in forbidden integer/chunk shaders.
-    2. Zero division / transcendental hazards: `0` `OpFDiv`, `0` `OpFMod`, `0` `OpFRem`,
-       `0` `OpExtInst ... InverseSqrt`, and `0` `OpExtInst ... Sqrt` across fast integer,
-       decode `GEMV`, `ExactFunnel` `Pass-1`/`Pass-3`, `MoE` inner loops, and `Conv` shaders
-       (sole permitted `Sqrt`: upward-certified `||x||_2` bound in `funnel_pass2_norm_mark.comp`).
-    3. Zero-float pure-integer enforcement: all `conv/*.comp` shaders and
-       `funnel_pass3_exact.comp` emit `0` `OpTypeFloat` and `0` floating-point instructions.
+  Compiles all live non-`next_gen` Vulkan compute shaders under `gpu_vulkan/{conv,backbone}/`
+  (recursively, including `gpu_vulkan/backbone/qwen4_qsa/`) into validated SPIR-V 1.6 binaries
+  (`gpu_vulkan/bin/*.spv`) via `glslc` (`-O --target-env=vulkan1.3 --target-spv=spv1.6`),
+  validates every binary with `spirv-val --target-env vulkan1.3`, disassembles with `spirv-dis`,
+  and enforces every static audit gate before writing deterministic `gpu_vulkan/bin/manifest.json`
+  and `gpu_vulkan/VULKAN_SPIRV_AUDIT.json`:
+    1. Non-contracted IEEE-754 & zero-FMA verification: `0` `OpExtInst ... Fma` instructions,
+       and `OpDecorate %id NoContraction` whenever `require_no_contraction` is enabled.
+    2. Zero division / transcendental hazards: `0` `OpFMod` and `0` `OpFRem` everywhere;
+       `0` `OpFDiv`, `0` `InverseSqrt`, and `0` `Sqrt` outside `backbone/` transcendental shaders.
+    3. Zero-float pure-integer enforcement: all `conv/*.comp` shaders and pure-integer backbone
+       shaders (`spec_verify_reject_and_kv_rollback.comp`) emit `0` `OpTypeFloat`, `0` float ops,
+       and `0` runtime integer division/modulo ops (`OpUDiv`/`OpUMod`/`OpSDiv`/`OpSRem`).
     4. Strict per-width accumulator isolation (`Core Rule 2` & `Core Rule 14`):
-       `sticky_int{32,64,128}_accumulator.glsl` each `#include` only `common_types.glsl`,
-       and fast / non-`FP32` shaders contain `0` direct or transitive includes of
-       `sticky_int128_accumulator.glsl` / `fp32_u128_epilogue.glsl` and `0` `u128` helper symbols.
+       `sticky_int{32,64}_accumulator.glsl` each `#include` only `common_types.glsl`, and
+       non-`FP32` shaders contain `0` direct or transitive `u128`/`int128` header or symbol leaks.
     5. Cross-vendor hardware limits, dynamic spec sizing (`Core Rule 16`), and hygiene:
        `OpExecutionModeId ... LocalSizeId` (`SpecId = 5`, `<= 256` desktop / `<= 128` Core-1.3),
        push constants `<= 128 B`, worst-case `OpSpecConstant` / `OpSpecConstantOp`-evaluated
-       workgroup shared memory `<= 16,384 B` default at `(SpecId 5 = 256, SpecId 3 = 32,
-       SpecId 0..2 = 16)` (`<= 32,768 B` strictly on gated Tier A specializations), `0`
-       `#if/#elif LSI4_VK_LOCAL_SIZE_X` preprocessor branches, `0` unused storage/uniform
-       bindings, and `0` local filesystem paths in `OpString`/`OpSource` or emitted `.spv` bytes.
+       workgroup shared memory `<= 16,384 B` default across `(SG=32, SG=16, SG=8)` profiles,
+       `0` `#if/#elif BITLOCK_VK_LOCAL_SIZE_X` preprocessor branches, `0` unused storage/uniform
+       bindings, `0` forbidden Core-1.3 capabilities on `_core13.spv`, and `0` local filesystem
+       paths in `OpString`/`OpSource` or emitted `.spv` bytes.
 
 Why its audit is exact:
   Parses SPIR-V disassembly SSA definitions (`OpType*`, `OpConstant*`, `OpSpecConstant*`,
   `OpSpecConstantOp`, `OpDecorate`, `OpMemberDecorate`, `OpExecutionMode`, `OpExecutionModeId`,
   `OpVariable`, `OpString`, `OpSource`, and executable function bodies) directly from
-  `spirv-val`-certified `.spv` outputs alongside transitive GLSL `#include` graphs.
+  `spirv-val`-certified `.spv` outputs alongside active preprocessed GLSL `#include` closures.
 
 Used by:
-  - Phase V.0–V.6 Vulkan verification gates (`python3 -B gpu_vulkan/build_and_audit.py` and
-    `python3 -B gpu_vulkan/build_and_audit.py --self-test`)
-  - Produces `gpu_vulkan/bin/manifest.json`, `gpu_vulkan/bin/*.spv`, and
-    `gpu_vulkan/VULKAN_SPIRV_AUDIT.json` consumed by `engine/src/backends/vulkan/pipeline_cache.rs`.
+  - Vulkan `conv/` + `backbone/` shader build & audit gate (`python3 -B gpu_vulkan/build_and_audit.py`
+    and `python3 -B gpu_vulkan/build_and_audit.py --self-test`).
+  - Produces `gpu_vulkan/bin/*.spv`, `gpu_vulkan/bin/manifest.json`, and
+    `gpu_vulkan/VULKAN_SPIRV_AUDIT.json` indexed by `scripts/generate_shader_manifest.py` and
+    consumed by `engine/src/backends/vulkan/{shader_manifest,pipeline_cache}.rs`.
 
 Calls:
   - External read-only toolchain binaries: `glslc`, `spirv-val`, `spirv-dis`
-  - Internal helpers: `audit_sticky_header_isolation` -> `collect_transitive_includes` ->
+  - Internal helpers: `audit_sticky_header_isolation` -> `preprocess_shader_active_closure` ->
     `compile_and_disassemble_shader` -> `audit_spirv_disassembly` -> `run_self_test` -> `main`
 """
 
@@ -75,7 +73,7 @@ BIN_DIR = os.path.join(ROOT_DIR, "bin")
 MANIFEST_PATH = os.path.join(BIN_DIR, "manifest.json")
 AUDIT_PATH = os.path.join(ROOT_DIR, "VULKAN_SPIRV_AUDIT.json")
 
-SHADER_SUBDIRS = ("epilogue", "gemv", "gemm", "moe", "funnel", "conv", "backbone")
+SHADER_SUBDIRS = ("conv", "backbone")
 
 MAX_PUSH_CONSTANT_BYTES = 128
 MAX_DEFAULT_SHARED_BYTES = 16384
@@ -86,8 +84,8 @@ MAX_CORE13_LOCAL_SIZE = 128
 # Worst-case specialization constant overrides evaluated across OpSpecConstant / OpSpecConstantOp
 # DAGs so dynamic shared-memory arrays report their exact upper-bound byte footprint (Core Rule 16):
 #   SpecId 0..2 -> (CM_M, CM_N, CM_K)
-#   SpecId 3    -> LSI4_VK_SPEC_SUBGROUP_SIZE
-#   SpecId 5    -> LSI4_VK_SPEC_LOCAL_SIZE_X
+#   SpecId 3    -> BITLOCK_VK_SPEC_SUBGROUP_SIZE
+#   SpecId 5    -> BITLOCK_VK_SPEC_LOCAL_SIZE_X
 WORST_CASE_SPEC_CONSTANTS: Dict[int, int] = {
     0: 16,
     1: 16,
@@ -96,14 +94,14 @@ WORST_CASE_SPEC_CONSTANTS: Dict[int, int] = {
     5: 256,
 }
 
-# Multi-profile worst-case matrices (eliminating S10-F1 SG=8/SG=16 blind spots):
+# Multi-profile worst-case matrices (eliminating SG=8/SG=16 shared-memory blind spots):
 WORST_CASE_NONCOOP_SPEC_PROFILES: Tuple[Dict[int, int], ...] = (
     {0: 16, 1: 16, 2: 16, 3: 32, 5: 256},
     {0: 8, 1: 16, 2: 16, 3: 16, 5: 256},
     {0: 16, 1: 16, 2: 16, 3: 8, 5: 256},
 )
 
-WORST_CASE_BF16_TWO_PLANE_COOP_SPEC_PROFILES: Tuple[Dict[int, int], ...] = (
+WORST_CASE_COOP_SPEC_PROFILES: Tuple[Dict[int, int], ...] = (
     {0: 16, 1: 16, 2: 16, 3: 32, 5: 256},
     {0: 16, 1: 16, 2: 32, 3: 32, 5: 256},
     {0: 8, 1: 16, 2: 32, 3: 16, 5: 256},
@@ -111,114 +109,28 @@ WORST_CASE_BF16_TWO_PLANE_COOP_SPEC_PROFILES: Tuple[Dict[int, int], ...] = (
     {0: 8, 1: 8, 2: 32, 3: 16, 5: 256},
 )
 
-WORST_CASE_LEGACY_COOP_SPEC_PROFILES: Tuple[Dict[int, int], ...] = (
-    {0: 16, 1: 16, 2: 16, 3: 32, 5: 256},
-    {0: 16, 1: 16, 2: 32, 3: 32, 5: 256},
-)
-
 PP_LOCAL_SIZE_BRANCH_RE = re.compile(
-    r"^\s*#\s*(?:if|ifdef|ifndef|elif)[^\n]*LSI4_VK_LOCAL_SIZE_X",
+    r"^\s*#\s*(?:if|ifdef|ifndef|elif)[^\n]*BITLOCK_VK_LOCAL_SIZE_X",
     re.MULTILINE,
 )
 
 STICKY_ISOLATED_HEADERS = (
     "sticky_int32_accumulator.glsl",
     "sticky_int64_accumulator.glsl",
-    "sticky_int128_accumulator.glsl",
-)
-
-U128_ONLY_HEADERS = frozenset(
-    {
-        "sticky_int128_accumulator.glsl",
-        "fp32_u128_epilogue.glsl",
-    }
 )
 
 U128_SYMBOL_RE = re.compile(
     r"\b(?:StickySuperAccI128|StickySplitKPartU128|u128_sticky|sticky_u128|fp32_u128_)\w*\b"
 )
 
-# Shaders explicitly permitted to include `sticky_int128_accumulator.glsl` / `fp32_u128_epilogue.glsl`
-U128_ALLOWED_SHADERS = frozenset(
-    {
-        "splitk_integer_epilogue.comp",
-        "gemv_float_strict_fallback.comp",
-        "gemm_direct_int_coop.comp",
-        "gemm_dyadic_strict_fallback.comp",
-        "moe_dyadic_strict_fallback.comp",
-        "moe_fp32_dot.comp",
-        "funnel_pass3_exact.comp",
-    }
-)
-
-# Shaders whose non-CoopMat scalar/vector float ops MUST carry `OpDecorate %id NoContraction`
-NO_CONTRACTION_SHADERS = frozenset(
-    {
-        "gemv_fp8_fast.comp",
-        "gemv_gptq_fast.comp",
-        "gemv_int8_fast.comp",
-        "gemv_nvfp4_fast.comp",
-        "gemv_prequant_vdot.comp",
-        "funnel_pass2_norm_mark.comp",
-        "moe_combine_rne.comp",
-        "gemm_direct_int_coop.comp",
-        "moe_bf16_fast_coop.comp",
-        "moe_fp16_fast_coop.comp",
-    }
-)
-
-# Fast compressed packed-float entrypoints requiring both scalar `OpNoContraction` and inline `pre_csr`
-PACKED_FLOAT_FAST_ENTRY_PREFIXES = (
-    "gemv_bf16_fast_",
-    "gemv_bf16_split15_",
-    "gemv_bf16_shifted_2bit_",
-    "gemv_bf16_tapered",
-    "gemv_fp16_fast_",
-    "gemm_bf16_fast_",
-    "gemm_fp16_fast_",
-    "moe_bf16_",
-    "moe_fp16_",
-)
-
-# Shaders allowed to emit `OpExtInst ... Sqrt` (sole upward-certified ||x||_2 scalar bound)
-SQRT_ALLOWED_SHADERS = frozenset(
-    {
-        "funnel_pass2_norm_mark.comp",
-    }
-)
-
-# Generic pure-integer BF16 utilities + 11 non-MoE subfmt 32 shaders retained temporarily
-# for mixed-dtype checkpoints (FP8/INT8/GPTQ/NVFP4 keep BF16 embed_tokens/lm_head on Lsi4ModelRunner).
-# The 3 MoE subfmt 32 shaders stay retired in gpu_vulkan/dead_shaders/.
-BF16_TWO_PLANE_SHADERS = frozenset(
-    {
-        "bf16_two_plane_act_slice.comp",
-        "bf16_two_plane_act_norm_finalize.comp",
-        "gemv_bf16_two_plane_sdot.comp",
-        "gemv_bf16_two_plane_fused.comp",
-        "gemm_bf16_two_plane_sint8_coop.comp",
-        "epilogue_bf16_two_plane_csr_rne.comp",
-        "bf16_two_plane_cold_uvec2.comp",
-        "embed_dequant_bf16_two_plane.comp",
-        "funnel_bf16_two_plane_pass1_draft.comp",
-        "funnel_bf16_two_plane_pass2a_max_lb.comp",
-        "funnel_bf16_two_plane_pass2b_filter_indirect.comp",
-        "gemv_gemm_bf16_passthrough_int.comp",
-        "conv_nd_im2col_gather.comp",
-        "moe_topk_route_combine.comp",
-    }
-)
-
-# Pure-integer shaders required to emit 0 OpTypeFloat and 0 float ops
+# Pure-integer live shaders required to emit 0 OpTypeFloat, 0 float ops, and 0 runtime int div/mod
 ZERO_FLOAT_SHADERS = frozenset(
     {
-        "funnel_pass3_exact.comp",
-        "gemv_passthrough_int.comp",
         "conv3d_im2col_b16.comp",
         "conv3d_im2col_b32.comp",
         "conv_nhwc_to_nchw_b16.comp",
         "conv_nhwc_to_nchw_b32.comp",
-        *BF16_TWO_PLANE_SHADERS,
+        "spec_verify_reject_and_kv_rollback.comp",
     }
 )
 
@@ -252,185 +164,14 @@ CORE13_FORBIDDEN_CAPABILITIES_RE = re.compile(
     re.MULTILINE,
 )
 
-# Multi-entrypoint shader variant registry:
+# Shader variant registry for all 22 live `conv/` and `backbone/` `.comp` shaders (58 `.spv` binaries):
 #   basename -> tuple of (entrypoint_name, extra_defines, forbid_all_floats_override, allow_u128_override, profiles_override)
-#   `profiles_override` = None builds all requested profiles (`desktop` + `core13`);
-#   `("desktop",)` restricts Tier A cooperative-matrix shaders (which require int8/f16/bf16 extensions) to desktop.
+#   `profiles_override` = None builds all requested profiles (`desktop` + `core13`).
 SHADER_VARIANTS: Dict[
     str,
     Tuple[Tuple[str, Tuple[str, ...], Optional[bool], Optional[bool], Optional[Tuple[str, ...]]], ...],
 ] = {
-    "activation_integer_slicer.comp": (
-        ("activation_integer_slicer", ("LSI4_VK_SLICER_MODE=0",), True, False, None),
-        ("activation_transform_f32", ("LSI4_VK_SLICER_MODE=1",), True, False, None),
-    ),
-    "splitk_integer_epilogue.comp": (
-        ("splitk_reduce_sticky_i64", ("LSI4_VK_SPLITK_MODE=0",), True, False, None),
-        ("splitk_reduce_sticky_u128", ("LSI4_VK_SPLITK_MODE=1",), True, True, None),
-        ("epilogue_f32_to_out", ("LSI4_VK_SPLITK_MODE=2",), True, False, None),
-    ),
-    "dequant_and_csr_patch.comp": (
-        ("dequant_clz_bf16", ("LSI4_VK_DEQUANT_MODE=0",), True, False, None),
-        ("dequant_clz_f32", ("LSI4_VK_DEQUANT_MODE=1",), True, False, None),
-        ("dequant_raw_to_f32", ("LSI4_VK_DEQUANT_MODE=2",), True, False, None),
-        ("csr_patch_gemm_f32", ("LSI4_VK_DEQUANT_MODE=3",), True, False, None),
-        ("dequant_swizzled_tile_to_f32", ("LSI4_VK_DEQUANT_MODE=4",), True, False, None),
-    ),
-    # Phase V.3 GEMV shaders (N <= 4 decode + native T7 Passthrough)
-    "gemv_bf16_fast.comp": (
-        ("gemv_bf16_fast_n1", ("LSI4_VK_GEMV_BF16_MODE=0",), False, False, None),
-        ("gemv_bf16_fast_n4", ("LSI4_VK_GEMV_BF16_MODE=1",), False, False, None),
-        ("gemv_bf16_fast_n8", ("LSI4_VK_GEMV_BF16_MODE=3",), False, False, None),
-        ("gemv_bf16_split15_draft_n1", ("LSI4_VK_GEMV_BF16_MODE=4",), False, False, None),
-        ("gemv_bf16_split15_exact_n1", ("LSI4_VK_GEMV_BF16_MODE=5",), False, False, None),
-        ("gemv_bf16_split15_exact_n5", ("LSI4_VK_GEMV_BF16_MODE=6",), False, False, None),
-        ("gemv_bf16_tapered9_n1", ("LSI4_VK_GEMV_BF16_MODE=7",), False, False, None),
-        ("gemv_bf16_tapered10_n1", ("LSI4_VK_GEMV_BF16_MODE=8",), False, False, None),
-        ("gemv_bf16_shifted_2bit_exact_n1", ("LSI4_VK_GEMV_BF16_MODE=9",), False, False, None),
-        ("gemv_bf16_shifted_2bit_exact_n5", ("LSI4_VK_GEMV_BF16_MODE=10",), False, False, None),
-    ),
-    "gemv_passthrough_int.comp": (
-        ("gemv_passthrough_native", (), True, False, None),
-    ),
-    "gemv_fp16_fast.comp": (
-        ("gemv_fp16_fast_octave8_14bit_n1_tier_a", ("LSI4_VK_GEMV_FP16_MODE=2", "LSI4_VK_USE_COOPMAT_FP16=1"), False, False, ("desktop",)),
-        ("gemv_fp16_fast_n1_tier_a", ("LSI4_VK_GEMV_FP16_MODE=0", "LSI4_VK_USE_COOPMAT_FP16=1"), False, False, ("desktop",)),
-        ("gemv_fp16_fast_n1", ("LSI4_VK_GEMV_FP16_MODE=0", "LSI4_VK_USE_COOPMAT_FP16=0"), False, False, None),
-        ("gemv_fp16_fast_n4", ("LSI4_VK_GEMV_FP16_MODE=1", "LSI4_VK_USE_COOPMAT_FP16=0"), False, False, None),
-    ),
-    "gemv_fp8_fast.comp": (
-        ("gemv_fp8_swiz_tier_b", ("LSI4_VK_USE_INT_DOT=1",), False, False, None),
-        ("gemv_fp8_swiz_tier_c", ("LSI4_VK_USE_INT_DOT=0",), False, False, None),
-    ),
-    "gemv_int8_fast.comp": (
-        ("gemv_int8_swiz_tier_b", ("LSI4_VK_GEMV_INT8_MODE=0", "LSI4_VK_USE_INT_DOT=1"), False, False, None),
-        ("gemv_int8_swiz_tier_c", ("LSI4_VK_GEMV_INT8_MODE=0", "LSI4_VK_USE_INT_DOT=0"), False, False, None),
-        ("gemv_int8_dense_n1_tier_b", ("LSI4_VK_GEMV_INT8_MODE=1", "LSI4_VK_USE_INT_DOT=1"), True, False, None),
-        ("gemv_int8_dense_n1_tier_c", ("LSI4_VK_GEMV_INT8_MODE=1", "LSI4_VK_USE_INT_DOT=0"), True, False, None),
-    ),
-    "gemv_gptq_fast.comp": (
-        ("gemv_gptq_swiz_tier_b", ("LSI4_VK_USE_INT_DOT=1",), False, False, None),
-        ("gemv_gptq_swiz_tier_c", ("LSI4_VK_USE_INT_DOT=0",), False, False, None),
-    ),
-    "gemv_nvfp4_fast.comp": (
-        ("gemv_nvfp4_swiz_tier_b", ("LSI4_VK_USE_INT_DOT=1",), False, False, None),
-        ("gemv_nvfp4_swiz_tier_c", ("LSI4_VK_USE_INT_DOT=0",), False, False, None),
-    ),
-    "gemv_prequant_vdot.comp": (
-        ("gemv_prequant_raw_tier_b", ("LSI4_VK_GEMV_PQ_MODE=1", "LSI4_VK_USE_INT_DOT=1"), False, False, None),
-        ("gemv_prequant_raw_tier_c", ("LSI4_VK_GEMV_PQ_MODE=1", "LSI4_VK_USE_INT_DOT=0"), False, False, None),
-    ),
-    "gemv_float_strict_fallback.comp": (
-        ("gemv_strict_bf16_fp16", ("LSI4_VK_GEMV_STRICT_MODE=0",), True, False, None),
-        ("gemv_strict_fp32_u128", ("LSI4_VK_GEMV_STRICT_MODE=1",), True, True, None),
-    ),
-    # Phase V.3 GEMM shaders (N >= 4 prefill across Tier A CoopMat, Tier B IntDot, Tier C Core13)
-    "gemm_bf16_fast_coop.comp": (
-        ("gemm_bf16_fast_tier_a", ("LSI4_VK_GEMM_BF16_MODE=0", "LSI4_VK_USE_COOPMAT_BF16=1"), False, False, ("desktop",)),
-        ("gemm_bf16_fast_portable", ("LSI4_VK_GEMM_BF16_MODE=0", "LSI4_VK_USE_COOPMAT_BF16=0"), False, False, None),
-        ("gemm_passthrough_bf16_tier_a", ("LSI4_VK_GEMM_BF16_MODE=1", "LSI4_VK_USE_COOPMAT_BF16=1"), False, False, ("desktop",)),
-        ("gemm_passthrough_bf16_portable", ("LSI4_VK_GEMM_BF16_MODE=1", "LSI4_VK_USE_COOPMAT_BF16=0"), False, False, None),
-    ),
-    "gemm_fp16_fast_coop.comp": (
-        ("gemm_fp16_fast_tier_a", ("LSI4_VK_GEMM_FP16_MODE=0", "LSI4_VK_USE_COOPMAT_FP16=1"), False, False, ("desktop",)),
-        ("gemm_fp16_fast_portable", ("LSI4_VK_GEMM_FP16_MODE=0", "LSI4_VK_USE_COOPMAT_FP16=0"), False, False, None),
-        ("gemm_passthrough_fp16_tier_a", ("LSI4_VK_GEMM_FP16_MODE=1", "LSI4_VK_USE_COOPMAT_FP16=1"), False, False, ("desktop",)),
-        ("gemm_passthrough_fp16_portable", ("LSI4_VK_GEMM_FP16_MODE=1", "LSI4_VK_USE_COOPMAT_FP16=0"), False, False, None),
-    ),
-    "gemm_direct_int_coop.comp": (
-        ("gemm_direct_int_tier_a", ("LSI4_VK_GEMM_INT_MODE=0", "LSI4_VK_USE_COOPMAT_INT8=1", "LSI4_VK_USE_INT_DOT=1"), False, False, ("desktop",)),
-        ("gemm_direct_int_tier_b", ("LSI4_VK_GEMM_INT_MODE=0", "LSI4_VK_USE_COOPMAT_INT8=0", "LSI4_VK_USE_INT_DOT=1"), False, False, None),
-        ("gemm_direct_int_tier_c", ("LSI4_VK_GEMM_INT_MODE=0", "LSI4_VK_USE_COOPMAT_INT8=0", "LSI4_VK_USE_INT_DOT=0"), False, False, None),
-        ("gemm_direct_int_u128", ("LSI4_VK_GEMM_INT_MODE=1", "LSI4_VK_USE_COOPMAT_INT8=0", "LSI4_VK_USE_INT_DOT=0"), True, True, None),
-        ("gemm_verify_suite_tier_b", ("LSI4_VK_GEMM_INT_MODE=2", "LSI4_VK_USE_COOPMAT_INT8=0", "LSI4_VK_USE_INT_DOT=1"), False, False, None),
-        ("gemm_verify_suite_tier_c", ("LSI4_VK_GEMM_INT_MODE=2", "LSI4_VK_USE_COOPMAT_INT8=0", "LSI4_VK_USE_INT_DOT=0"), False, False, None),
-    ),
-    "gemm_dyadic_strict_fallback.comp": (
-        ("gemm_dyadic_strict_bf16_fp16", ("LSI4_VK_GEMM_STRICT_MODE=0",), True, False, None),
-        ("gemm_dyadic_strict_fp32_u128", ("LSI4_VK_GEMM_STRICT_MODE=1",), True, True, None),
-    ),
-    "stage_tile_to_linear.comp": (
-        ("stage_tile_to_linear", (), True, False, None),
-    ),
-    # Phase V.4 ExactFunnel & O(1) Embed Gather shaders (100% pure integer, strict u128 isolation)
-    "embed_gather.comp": (
-        ("embed_gather_raw", ("LSI4_VK_EMBED_MODE=0",), True, False, None),
-        ("embed_gather_v3", ("LSI4_VK_EMBED_MODE=1",), True, False, None),
-        ("embed_gather_block64_fast", ("LSI4_VK_EMBED_MODE=2",), True, False, None),
-    ),
-    "funnel_pass1_dot_coop.comp": (
-        ("funnel_pass1_n1_tier_b", ("LSI4_VK_FUNNEL_P1_MODE=0", "LSI4_VK_USE_INT_DOT=1"), True, False, None),
-        ("funnel_pass1_n1_tier_c", ("LSI4_VK_FUNNEL_P1_MODE=0", "LSI4_VK_USE_INT_DOT=0"), True, False, None),
-        ("funnel_pass1_int8_funnel_n1_tier_b", ("LSI4_VK_FUNNEL_P1_MODE=2", "LSI4_VK_USE_INT_DOT=1"), True, False, ("desktop",)),
-        ("funnel_pass1_int8_funnel_batch_tier_a", ("LSI4_VK_FUNNEL_P1_MODE=3", "LSI4_VK_USE_COOPMAT_INT8=1", "LSI4_VK_USE_INT_DOT=1"), True, False, ("desktop",)),
-        ("funnel_pass1_int8_funnel_batch_tier_b", ("LSI4_VK_FUNNEL_P1_MODE=3", "LSI4_VK_USE_COOPMAT_INT8=0", "LSI4_VK_USE_INT_DOT=1"), True, False, None),
-        ("funnel_pass1_int8_funnel_batch_tier_c", ("LSI4_VK_FUNNEL_P1_MODE=3", "LSI4_VK_USE_COOPMAT_INT8=0", "LSI4_VK_USE_INT_DOT=0"), True, False, None),
-        ("funnel_pass1_batched_tier_a", ("LSI4_VK_FUNNEL_P1_MODE=1", "LSI4_VK_USE_COOPMAT_INT8=1", "LSI4_VK_USE_INT_DOT=1"), True, False, ("desktop",)),
-        ("funnel_pass1_batched_tier_b", ("LSI4_VK_FUNNEL_P1_MODE=1", "LSI4_VK_USE_COOPMAT_INT8=0", "LSI4_VK_USE_INT_DOT=1"), True, False, None),
-        ("funnel_pass1_batched_tier_c", ("LSI4_VK_FUNNEL_P1_MODE=1", "LSI4_VK_USE_COOPMAT_INT8=0", "LSI4_VK_USE_INT_DOT=0"), True, False, None),
-    ),
-    "funnel_pass2_norm_mark.comp": (
-        ("funnel_pass2_norm_max", ("LSI4_VK_FUNNEL_P2_MODE=0",), True, False, None),
-        ("funnel_pass2_mark_surv", ("LSI4_VK_FUNNEL_P2_MODE=1",), True, False, None),
-    ),
-    "funnel_pass3_exact.comp": (
-        ("funnel_pass3_i64", ("LSI4_VK_FUNNEL_P3_FP32=0",), True, False, None),
-        ("funnel_pass3_fp32_u128", ("LSI4_VK_FUNNEL_P3_FP32=1",), True, True, None),
-        ("funnel_pass3_int8_funnel_w16_i64", ("LSI4_VK_FUNNEL_P3_FP32=2",), True, False, ("desktop",)),
-    ),
-    # Phase V.5 Grouped 2D/3D MoE shaders (8 files: dual BDA Full / Slab Core13, strict u128 isolation)
-    "moe_bucket_and_swiglu_slice.comp": (
-        ("moe_bucket_routes", ("LSI4_VK_MOE_BUCKET_MODE=0",), True, False, None),
-        ("moe_swiglu_slice_i64", ("LSI4_VK_MOE_BUCKET_MODE=1",), False, False, None),
-    ),
-    "moe_int_coop.comp": (
-        ("moe_int_gate_up_tier_a", ("LSI4_VK_MOE_INT_MODE=0", "LSI4_VK_USE_COOPMAT_INT8=1", "LSI4_VK_USE_INT_DOT=1"), False, False, ("desktop",)),
-        ("moe_int_gate_up_tier_b", ("LSI4_VK_MOE_INT_MODE=0", "LSI4_VK_USE_COOPMAT_INT8=0", "LSI4_VK_USE_INT_DOT=1"), False, False, None),
-        ("moe_int_gate_up_tier_c", ("LSI4_VK_MOE_INT_MODE=0", "LSI4_VK_USE_COOPMAT_INT8=0", "LSI4_VK_USE_INT_DOT=0"), False, False, None),
-        ("moe_int_down_tier_a", ("LSI4_VK_MOE_INT_MODE=1", "LSI4_VK_USE_COOPMAT_INT8=1", "LSI4_VK_USE_INT_DOT=1"), False, False, ("desktop",)),
-        ("moe_int_down_tier_b", ("LSI4_VK_MOE_INT_MODE=1", "LSI4_VK_USE_COOPMAT_INT8=0", "LSI4_VK_USE_INT_DOT=1"), False, False, None),
-        ("moe_int_down_tier_c", ("LSI4_VK_MOE_INT_MODE=1", "LSI4_VK_USE_COOPMAT_INT8=0", "LSI4_VK_USE_INT_DOT=0"), False, False, None),
-    ),
-    "moe_bf16_fast_coop.comp": (
-        ("moe_bf16_gate_up_tier_a", ("LSI4_VK_MOE_BF16_MODE=0", "LSI4_VK_USE_COOPMAT_BF16=1"), False, False, ("desktop",)),
-        ("moe_bf16_gate_up_portable", ("LSI4_VK_MOE_BF16_MODE=0", "LSI4_VK_USE_COOPMAT_BF16=0"), False, False, None),
-        ("moe_bf16_down_tier_a", ("LSI4_VK_MOE_BF16_MODE=1", "LSI4_VK_USE_COOPMAT_BF16=1"), False, False, ("desktop",)),
-        ("moe_bf16_down_portable", ("LSI4_VK_MOE_BF16_MODE=1", "LSI4_VK_USE_COOPMAT_BF16=0"), False, False, None),
-        ("moe_bf16_gate_up_n1", ("LSI4_VK_MOE_BF16_MODE=2", "LSI4_VK_USE_COOPMAT_BF16=0"), False, False, None),
-        ("moe_bf16_down_n1", ("LSI4_VK_MOE_BF16_MODE=3", "LSI4_VK_USE_COOPMAT_BF16=0"), False, False, None),
-        ("moe_bf16_gate_up_n1_generic", ("LSI4_VK_MOE_BF16_MODE=4", "LSI4_VK_USE_COOPMAT_BF16=0"), False, False, None),
-        ("moe_bf16_down_n1_generic", ("LSI4_VK_MOE_BF16_MODE=5", "LSI4_VK_USE_COOPMAT_BF16=0"), False, False, None),
-    ),
-    "moe_fp16_fast_coop.comp": (
-        ("moe_fp16_gate_up_tier_a", ("LSI4_VK_MOE_FP16_MODE=0", "LSI4_VK_USE_COOPMAT_FP16=1"), False, False, ("desktop",)),
-        ("moe_fp16_gate_up_portable", ("LSI4_VK_MOE_FP16_MODE=0", "LSI4_VK_USE_COOPMAT_FP16=0"), False, False, None),
-        ("moe_fp16_down_tier_a", ("LSI4_VK_MOE_FP16_MODE=1", "LSI4_VK_USE_COOPMAT_FP16=1"), False, False, ("desktop",)),
-        ("moe_fp16_down_portable", ("LSI4_VK_MOE_FP16_MODE=1", "LSI4_VK_USE_COOPMAT_FP16=0"), False, False, None),
-        ("moe_fp16_gate_up_n1", ("LSI4_VK_MOE_FP16_MODE=2", "LSI4_VK_USE_COOPMAT_FP16=0"), False, False, None),
-        ("moe_fp16_down_n1", ("LSI4_VK_MOE_FP16_MODE=3", "LSI4_VK_USE_COOPMAT_FP16=0"), False, False, None),
-        ("moe_fp16_gate_up_n1_generic", ("LSI4_VK_MOE_FP16_MODE=4", "LSI4_VK_USE_COOPMAT_FP16=0"), False, False, None),
-        ("moe_fp16_down_n1_generic", ("LSI4_VK_MOE_FP16_MODE=5", "LSI4_VK_USE_COOPMAT_FP16=0"), False, False, None),
-    ),
-    "moe_dyadic_strict_fallback.comp": (
-        ("moe_strict_gate_up_i64", ("LSI4_VK_MOE_STRICT_MODE=0",), False, False, None),
-        ("moe_strict_down_i64", ("LSI4_VK_MOE_STRICT_MODE=1",), False, False, None),
-        ("moe_strict_gate_up_u128", ("LSI4_VK_MOE_STRICT_MODE=2",), False, True, None),
-        ("moe_strict_down_u128", ("LSI4_VK_MOE_STRICT_MODE=3",), False, True, None),
-    ),
-    "moe_fp32_dot.comp": (
-        ("moe_fp32_dot_gate_up", ("LSI4_VK_MOE_FP32_DOT_MODE=0",), False, True, None),
-        ("moe_fp32_dot_down", ("LSI4_VK_MOE_FP32_DOT_MODE=1",), False, True, None),
-    ),
-    "moe_int_dot.comp": (
-        ("moe_int_dot_gate_up_tier_b", ("LSI4_VK_MOE_INT_DOT_MODE=0", "LSI4_VK_USE_INT_DOT=1"), False, False, None),
-        ("moe_int_dot_gate_up_tier_c", ("LSI4_VK_MOE_INT_DOT_MODE=0", "LSI4_VK_USE_INT_DOT=0"), False, False, None),
-        ("moe_int_dot_down_tier_b", ("LSI4_VK_MOE_INT_DOT_MODE=1", "LSI4_VK_USE_INT_DOT=1"), False, False, None),
-        ("moe_int_dot_down_tier_c", ("LSI4_VK_MOE_INT_DOT_MODE=1", "LSI4_VK_USE_INT_DOT=0"), False, False, None),
-    ),
-    "moe_combine_rne.comp": (
-        ("moe_combine_rne", (), True, False, None),
-    ),
-    # Phase V.5 Zero-Unpack Pure-Integer Conv1d/2d/3d shaders (4 files: 0 OpTypeFloat, 0 u128)
+    # Live pure-integer Conv1d/2d/3d shaders (4 files -> 8 `.spv`: 0 OpTypeFloat, 0 u128)
     "conv3d_im2col_b16.comp": (
         ("conv3d_im2col_b16", (), True, False, None),
     ),
@@ -443,82 +184,105 @@ SHADER_VARIANTS: Dict[
     "conv_nhwc_to_nchw_b32.comp": (
         ("conv_nhwc_to_nchw_b32", (), True, False, None),
     ),
-    # Phase V.55A Vendor-Neutral Vulkan 1.3 Backbone Shaders (4 files, 11 entrypoints x 2 profiles)
+    # Core vendor-neutral Vulkan 1.3 Backbone shaders (split into per-family folders under `backbone/`):
+    # - `backbone/norm/` + `backbone/norm_ops.comp` (5 files -> 10 `.spv`)
+    "backbone_rmsnorm.comp": (
+        ("backbone_rmsnorm", (), False, False, None),
+    ),
+    "backbone_rmsnorm_bf16.comp": (
+        ("backbone_rmsnorm_bf16", (), False, False, None),
+    ),
+    "backbone_layernorm.comp": (
+        ("backbone_layernorm", (), False, False, None),
+    ),
+    "backbone_add2_rmsnorm_bf16.comp": (
+        ("backbone_add2_rmsnorm_bf16", (), False, False, None),
+    ),
     "norm_ops.comp": (
-        ("backbone_rmsnorm", ("LSI4_VK_NORM_MODE=0",), False, False, None),
-        ("backbone_layernorm", ("LSI4_VK_NORM_MODE=1",), False, False, None),
-        ("backbone_add2_rmsnorm", ("LSI4_VK_NORM_MODE=2",), False, False, None),
+        ("backbone_add2_rmsnorm", (), False, False, None),
     ),
-    "rope_and_kv_cache.comp": (
-        ("rope_split_qkv_cache", ("LSI4_VK_ROPE_MODE=0",), False, False, None),
-        ("rope_gptneox_interleaved_qkv_cache", ("LSI4_VK_ROPE_MODE=1",), False, False, None),
+    # - `backbone/rope/` (4 files -> 8 `.spv`)
+    "rope_split_qkv_cache.comp": (
+        ("rope_split_qkv_cache", (), False, False, None),
     ),
-    "attention_ops.comp": (
-        ("attn_decode_n1_gqa", ("LSI4_VK_ATTN_MODE=0",), False, False, None),
-        ("attn_batched_gqa_or_bi", ("LSI4_VK_ATTN_MODE=1",), False, False, None),
+    "rope_split_qkv_bf16.comp": (
+        ("rope_split_qkv_bf16", (), False, False, None),
     ),
+    "rope_split_qkv_qknorm_bf16.comp": (
+        ("rope_split_qkv_qknorm_bf16", (), False, False, None),
+    ),
+    "rope_gptneox_interleaved_qkv_cache.comp": (
+        ("rope_gptneox_interleaved_qkv_cache", (), False, False, None),
+    ),
+    # - `backbone/gqa/` + `backbone/bidirectional_attn/` (4 files -> 8 `.spv`)
+    "attn_decode_n1_gqa.comp": (
+        ("attn_decode_n1_gqa", (), False, False, None),
+    ),
+    "attn_decode_n1_gqa_bf16.comp": (
+        ("attn_decode_n1_gqa_bf16", (), False, False, None),
+    ),
+    "attn_batched_gqa_bf16.comp": (
+        ("attn_batched_gqa_bf16", (), False, False, None),
+    ),
+    "attn_batched_gqa_or_bi.comp": (
+        ("attn_batched_gqa_or_bi", (), False, False, None),
+    ),
+    # - `backbone/elementwise_and_router.comp` (1 file -> 8 `.spv`)
     "elementwise_and_router.comp": (
-        ("elem_swiglu_mul", ("LSI4_VK_ELEM_MODE=0",), False, False, None),
-        ("elem_gelu", ("LSI4_VK_ELEM_MODE=1",), False, False, None),
-        ("elem_residual_and_fusion", ("LSI4_VK_ELEM_MODE=2",), False, False, None),
-        ("moe_topk_router_and_argmax", ("LSI4_VK_ELEM_MODE=3",), False, False, None),
+        ("elem_swiglu_mul", ("BITLOCK_VK_ELEM_MODE=0",), False, False, None),
+        ("elem_gelu", ("BITLOCK_VK_ELEM_MODE=1",), False, False, None),
+        ("elem_residual_and_fusion", ("BITLOCK_VK_ELEM_MODE=2",), False, False, None),
+        ("moe_topk_router_and_argmax", ("BITLOCK_VK_ELEM_MODE=3",), False, False, None),
     ),
-    # Non-MoE subfmt 32 shaders retained temporarily for mixed-dtype checkpoints (BF16 embed/lm_head)
-    # + generic pure-integer BF16 utilities; the 3 MoE subfmt 32 shaders stay in gpu_vulkan/dead_shaders/.
-    "bf16_two_plane_act_slice.comp": (
-        ("activation_bf16_two_plane_slice", (), True, False, None),
+    # Qwen4 GDN / HC / PLE / sampling / speculative verify / 2D vision RoPE shaders (10 files -> 20 `.spv`)
+    "qwen4_gdn_fused_decode.comp": (
+        ("qwen4_gdn_fused_decode", (), False, False, None),
     ),
-    "bf16_two_plane_act_norm_finalize.comp": (
-        ("activation_bf16_two_plane_norm_finalize", (), True, False, None),
+    "qwen4_gdn_gated_rmsnorm.comp": (
+        ("qwen4_gdn_gated_rmsnorm", (), False, False, None),
     ),
-    "gemv_bf16_two_plane_sdot.comp": (
-        ("gemv_bf16_two_plane_sdot_tier_b", ("LSI4_VK_USE_INT_DOT=1",), True, False, None),
-        ("gemv_bf16_two_plane_sdot_tier_c", ("LSI4_VK_USE_INT_DOT=0",), True, False, None),
+    "qwen4_gdn_scan_chunk16.comp": (
+        ("qwen4_gdn_scan_chunk16", (), False, False, None),
     ),
-    "gemv_bf16_two_plane_fused.comp": (
-        ("gemv_bf16_two_plane_fused_tier_b", ("LSI4_VK_USE_INT_DOT=1",), True, False, None),
-        ("gemv_bf16_two_plane_fused_tier_c", ("LSI4_VK_USE_INT_DOT=0",), True, False, None),
+    "qwen4_gdn_wy_prep.comp": (
+        ("qwen4_gdn_wy_prep", (), False, False, None),
     ),
-    "gemm_bf16_two_plane_sint8_coop.comp": (
-        ("gemm_bf16_two_plane_dense_coop", ("LSI4_VK_USE_INT_DOT=1",), True, False, ("desktop",)),
+    "qwen4_hc_mix.comp": (
+        ("qwen4_hc_mix", (), False, False, None),
     ),
-    "epilogue_bf16_two_plane_csr_rne.comp": (
-        ("bf16_two_plane_epilogue_csr_rne", (), True, False, None),
+    "qwen4_hc_premix.comp": (
+        ("qwen4_hc_premix", (), False, False, None),
     ),
-    "bf16_two_plane_cold_uvec2.comp": (
-        ("bf16_two_plane_cold_uvec2", (), True, False, None),
+    "qwen4_ple_gate_conv_add.comp": (
+        ("qwen4_ple_gate_conv_add", (), False, False, None),
     ),
-    "embed_dequant_bf16_two_plane.comp": (
-        ("embed_gather_bf16_two_plane", ("LSI4_VK_BF16_TWO_PLANE_EMBED_MODE=0",), True, False, None),
-        ("dequant_bf16_two_plane_verify", ("LSI4_VK_BF16_TWO_PLANE_EMBED_MODE=1",), True, False, None),
+    "sample_logits_f32.comp": (
+        ("sample_logits_f32", ("BITLOCK_VK_USE_INT64=0",), False, False, None),
     ),
-    "funnel_bf16_two_plane_pass1_draft.comp": (
-        ("funnel_pass3_bf16_two_plane_draft_tier_b", ("LSI4_VK_BF16_TWO_PLANE_DRAFT_COOP=0", "LSI4_VK_USE_INT_DOT=1"), True, False, None),
-        ("funnel_pass3_bf16_two_plane_draft_tier_c", ("LSI4_VK_BF16_TWO_PLANE_DRAFT_COOP=0", "LSI4_VK_USE_INT_DOT=0"), True, False, None),
-        ("funnel_pass3_bf16_two_plane_draft_coop", ("LSI4_VK_BF16_TWO_PLANE_DRAFT_COOP=1", "LSI4_VK_USE_INT_DOT=1"), True, False, ("desktop",)),
+    "spec_verify_reject_and_kv_rollback.comp": (
+        ("spec_verify_reject_and_kv_rollback", ("BITLOCK_VK_USE_INT64=0",), True, False, None),
     ),
-    "funnel_bf16_two_plane_pass2a_max_lb.comp": (
-        ("funnel_pass3_bf16_two_plane_pass2a_max_lb", (), True, False, None),
+    "vision_rope_2d_split_qkv.comp": (
+        ("vision_rope_2d_split_qkv", (), False, False, None),
     ),
-    "funnel_bf16_two_plane_pass2b_filter_indirect.comp": (
-        ("funnel_pass3_bf16_two_plane_pass2b_filter", (), True, False, None),
+    # Qwen4 QSA / Lightning Indexer NVFP4 KV shaders under `backbone/qwen4_qsa/` (4 files -> 8 `.spv`)
+    "qsa_attn_g12_nvfp4.comp": (
+        ("qsa_attn_g12_nvfp4", (), False, False, None),
     ),
-    "gemv_gemm_bf16_passthrough_int.comp": (
-        ("gemv_passthrough_native_bf16_two_plane_tier_b", ("LSI4_VK_BF16_TWO_PLANE_PT_COOP=0", "LSI4_VK_USE_INT_DOT=1"), True, False, None),
-        ("gemv_passthrough_native_bf16_two_plane_tier_c", ("LSI4_VK_BF16_TWO_PLANE_PT_COOP=0", "LSI4_VK_USE_INT_DOT=0"), True, False, None),
-        ("gemv_passthrough_native_bf16_two_plane_coop", ("LSI4_VK_BF16_TWO_PLANE_PT_COOP=1", "LSI4_VK_USE_INT_DOT=1"), True, False, ("desktop",)),
+    "qsa_block_keys.comp": (
+        ("qsa_block_keys", (), False, False, None),
     ),
-    "conv_nd_im2col_gather.comp": (
-        ("conv3d_nd_im2col_gather_bf16_two_plane", (), True, False, None),
+    "qsa_prep_and_kv_write_nvfp4.comp": (
+        ("qsa_prep_and_kv_write_nvfp4", (), False, False, None),
     ),
-    "moe_topk_route_combine.comp": (
-        ("moe_strict_down_bf16_two_plane_topk_combine", (), True, False, None),
+    "qsa_swa_sink_decode_mtp.comp": (
+        ("qsa_swa_sink_decode_mtp", (), False, False, None),
     ),
 }
 
 PROFILE_COMPILE_DEFINES: Dict[str, Tuple[str, ...]] = {
-    "desktop": ("LSI4_VK_PROFILE_FULL=1", "LSI4_VK_USE_INT64=1", "LSI4_VK_USE_BDA=1"),
-    "core13": ("LSI4_VK_PROFILE_FULL=0", "LSI4_VK_USE_INT64=0", "LSI4_VK_USE_BDA=0"),
+    "desktop": ("BITLOCK_VK_PROFILE_FULL=1", "BITLOCK_VK_USE_INT64=1", "BITLOCK_VK_USE_BDA=1"),
+    "core13": ("BITLOCK_VK_PROFILE_FULL=0", "BITLOCK_VK_USE_INT64=0", "BITLOCK_VK_USE_BDA=0"),
 }
 
 PROFILE_SUFFIX: Dict[str, str] = {
@@ -569,7 +333,6 @@ class ShaderAuditPolicy:
     allow_backbone_transcendentals: bool = False
     enforce_spec_local_size: bool = True
     forbid_runtime_int_div: bool = False
-    is_bf16_two_plane_shader: bool = False
 
 
 def _find_tool(env_key: str, default_name: str) -> str:
@@ -602,7 +365,7 @@ def find_preprocessor_local_size_branches(
     search_dirs: Sequence[str],
 ) -> List[str]:
     """Scan `src_path` and all transitively included headers (pre-`glslc -E`)
-    for forbidden `#if`/`#ifdef`/`#ifndef`/`#elif` branches on `LSI4_VK_LOCAL_SIZE_X` (`Core Rule 16`).
+    for forbidden `#if`/`#ifdef`/`#ifndef`/`#elif` branches on `BITLOCK_VK_LOCAL_SIZE_X` (`Core Rule 16`).
     """
     visited: Set[str] = set()
     hits: List[str] = []
@@ -632,7 +395,7 @@ def find_preprocessor_local_size_branches(
 
 
 def audit_sticky_header_isolation(include_dir: str) -> List[str]:
-    """Verify each `sticky_int{32,64,128}_accumulator.glsl` header includes ONLY `common_types.glsl`."""
+    """Verify each `sticky_int{32,64}_accumulator.glsl` header includes ONLY `common_types.glsl`."""
     violations: List[str] = []
     if not os.path.isdir(include_dir):
         return violations
@@ -687,32 +450,26 @@ def collect_transitive_includes(
 
 
 def infer_shader_policy(rel_path: str, included_headers: Set[str], profile: str = "desktop") -> ShaderAuditPolicy:
-    """Derive the §5.1 static audit policy for a shader from its repository-relative path and includes."""
+    """Derive the static audit policy for a live `conv/` or `backbone/` shader from its path."""
+    _ = included_headers
     norm_rel = rel_path.replace("\\", "/")
     base = os.path.basename(norm_rel)
     is_conv = norm_rel.startswith("conv/") or "/conv/" in norm_rel
     is_backbone = norm_rel.startswith("backbone/") or "/backbone/" in norm_rel
-    is_bf16_two_plane = base in BF16_TWO_PLANE_SHADERS
     forbid_all_floats = is_conv or (base in ZERO_FLOAT_SHADERS)
-    forbid_runtime_int_div = is_conv or is_bf16_two_plane
-    require_no_contraction = (base in NO_CONTRACTION_SHADERS) or (
-        "ieee754_chunk_epilogue.glsl" in included_headers
-    )
-    allow_sqrt = base in SQRT_ALLOWED_SHADERS
-    allow_u128 = base in U128_ALLOWED_SHADERS
+    forbid_runtime_int_div = is_conv or (base in ZERO_FLOAT_SHADERS)
     return ShaderAuditPolicy(
         shader_name=base,
         rel_path=norm_rel,
         profile=profile,
-        require_no_contraction=require_no_contraction,
-        allow_sqrt=allow_sqrt,
+        require_no_contraction=False,
+        allow_sqrt=False,
         forbid_all_floats=forbid_all_floats,
-        allow_u128=allow_u128,
+        allow_u128=False,
         allow_tier_a_32k_shared=False,
         forbid_fma=True,
         allow_backbone_transcendentals=is_backbone,
         forbid_runtime_int_div=forbid_runtime_int_div,
-        is_bf16_two_plane_shader=is_bf16_two_plane,
     )
 
 
@@ -1217,7 +974,7 @@ class SpirvDisasmAnalyzer:
             spec_profiles
             if spec_profiles is not None
             else (
-                WORST_CASE_LEGACY_COOP_SPEC_PROFILES
+                WORST_CASE_COOP_SPEC_PROFILES
                 if self.has_coopmat_cap
                 else WORST_CASE_NONCOOP_SPEC_PROFILES
             )
@@ -1301,13 +1058,13 @@ def audit_spirv_disassembly(
         if eff_pp_branches:
             violations.append(
                 "Core Rule 16 violation: forbidden `#if`/`#ifdef`/`#elif` preprocessor branch on "
-                f"`LSI4_VK_LOCAL_SIZE_X` ({'; '.join(eff_pp_branches[:4])})."
+                f"`BITLOCK_VK_LOCAL_SIZE_X` ({'; '.join(eff_pp_branches[:4])})."
             )
         if not analyzer.has_local_size_id or analyzer.local_size_x_spec_id != 5:
             violations.append(
                 "Core Rule 16 violation: missing `OpExecutionModeId ... LocalSizeId` bound to "
                 f"`SpecId = 5` (got local_size_x_spec_id={analyzer.local_size_x_spec_id!r}); "
-                "use `LSI4_VK_DECLARE_LOCAL_SIZE_1D()` or `local_size_x_id = 5`."
+                "use `BITLOCK_VK_DECLARE_LOCAL_SIZE_1D()` or `local_size_x_id = 5`."
             )
 
     # 2. Push-constant size limit (<= 128 B)
@@ -1316,14 +1073,11 @@ def audit_spirv_disassembly(
         violations.append(f"PushConstant size exceeded: {pc_bytes} B > {MAX_PUSH_CONSTANT_BYTES} B.")
 
     # 3. Shared-memory limit (<= 16,384 B default, <= 32,768 B gated Tier A, multi-profile SpecConst evaluated)
-    if analyzer.has_coopmat_cap:
-        eff_spec_profiles = (
-            WORST_CASE_BF16_TWO_PLANE_COOP_SPEC_PROFILES
-            if policy.is_bf16_two_plane_shader
-            else WORST_CASE_LEGACY_COOP_SPEC_PROFILES
-        )
-    else:
-        eff_spec_profiles = WORST_CASE_NONCOOP_SPEC_PROFILES
+    eff_spec_profiles = (
+        WORST_CASE_COOP_SPEC_PROFILES
+        if analyzer.has_coopmat_cap
+        else WORST_CASE_NONCOOP_SPEC_PROFILES
+    )
     shared_bytes = analyzer.shared_memory_bytes(eff_spec_profiles)
     if analyzer.unresolved_workgroup_array_ids:
         violations.append(
@@ -1341,24 +1095,13 @@ def audit_spirv_disassembly(
     if all_unused:
         violations.append(f"Unused descriptor bindings detected: {', '.join(all_unused)}.")
 
-    # 5. OpNoContraction enforcement + Fma ban + fast packed-float inline pre_csr gate
-    is_packed_fast_entry = any(policy.shader_name.startswith(p) for p in PACKED_FLOAT_FAST_ENTRY_PREFIXES)
+    # 5. OpNoContraction enforcement + Fma ban
     missing_nc: List[str] = []
-    if policy.require_no_contraction or is_packed_fast_entry:
+    if policy.require_no_contraction:
         missing_nc = analyzer.float_contractable_ops_missing_no_contraction()
         if missing_nc:
             violations.append(
                 f"Missing OpNoContraction decoration on non-contracted float ops: {', '.join(missing_nc[:8])}."
-            )
-    if is_packed_fast_entry:
-        has_csr_epilogue = (
-            ("csr_acc" in cleaned_source)
-            or ("LSI4_VK_MOE_AUX_CSR" in cleaned_source)
-            or ("csr_ro_buf" in cleaned_source)
-        )
-        if has_csr_epilogue and ("pre_csr" not in cleaned_source):
-            violations.append(
-                f"Fast packed BF16/FP16 shader `{policy.shader_name}` references CSR without inline `pre_csr` patching."
             )
 
     fma_hits = len(re.findall(r"\bOpExtInst\b[^\n]*\bFma\b", disasm))
@@ -1382,10 +1125,10 @@ def audit_spirv_disassembly(
         violations.append(f"Forbidden `OpExtInst ... InverseSqrt` hazard detected ({inv_sqrt_hits} hits).")
     if sqrt_hits > 0 and not (policy.allow_sqrt or policy.allow_backbone_transcendentals):
         violations.append(
-            f"Forbidden `OpExtInst ... Sqrt` detected ({sqrt_hits} hits; permitted ONLY in funnel_pass2_norm_mark.comp or backbone/*.comp)."
+            f"Forbidden `OpExtInst ... Sqrt` detected ({sqrt_hits} hits; permitted ONLY in backbone/*.comp)."
         )
 
-    # 7. Zero-float pure-integer enforcement & static runtime integer-division ban (S10-F2)
+    # 7. Zero-float pure-integer enforcement & static runtime integer-division ban
     float_type_or_op_hits = len(FORBIDDEN_FLOAT_OPS_ZERO_FLOAT_RE.findall(disasm))
     if policy.forbid_all_floats and float_type_or_op_hits > 0:
         violations.append(
@@ -1401,9 +1144,11 @@ def audit_spirv_disassembly(
             f"detected inside function body ({runtime_int_div_hits} hits)."
         )
 
-    # 8. Strict u128 isolation in fast / non-FP32 shaders
+    # 8. Strict u128 isolation in non-FP32 shaders
     if not policy.allow_u128:
-        leaked_hdrs = sorted(included_headers.intersection(U128_ONLY_HEADERS))
+        leaked_hdrs = sorted(
+            h for h in included_headers if ("u128" in h.lower() or "int128" in h.lower())
+        )
         if leaked_hdrs:
             violations.append(
                 f"Forbidden u128 header leak in non-FP32 shader: {', '.join(leaked_hdrs)}."
@@ -1488,11 +1233,13 @@ def build_and_audit_tree(
         sub_dir = os.path.join(root_dir, sub)
         if not os.path.isdir(sub_dir):
             continue
-        for fname in sorted(os.listdir(sub_dir)):
-            if fname.endswith(".comp"):
-                abs_p = os.path.join(sub_dir, fname)
-                rel_p = os.path.join(sub, fname).replace("\\", "/")
-                shader_files.append((rel_p, abs_p))
+        for dirpath, dirnames, filenames in os.walk(sub_dir):
+            dirnames.sort()
+            for fname in sorted(filenames):
+                if fname.endswith(".comp"):
+                    abs_p = os.path.join(dirpath, fname)
+                    rel_p = os.path.relpath(abs_p, root_dir).replace("\\", "/")
+                    shader_files.append((rel_p, abs_p))
 
     if not shader_files and require_shaders:
         raise RuntimeError(f"No `.comp` shaders found under `{root_dir}`.")
@@ -1667,25 +1414,25 @@ def run_self_test(tmp_root: str) -> Dict[str, object]:
         # Synthetic clean headers testing per-width accumulator isolation & Core Rule 16 spec constants
         with open(os.path.join(inc_dir, "common_types.glsl"), "w", encoding="utf-8") as fh:
             fh.write(
-                "#define LSI4_TEST_OK 1\n"
-                "#ifndef LSI4_VK_USE_INT64\n"
-                "#define LSI4_VK_USE_INT64 0\n"
+                "#define BITLOCK_TEST_OK 1\n"
+                "#ifndef BITLOCK_VK_USE_INT64\n"
+                "#define BITLOCK_VK_USE_INT64 0\n"
                 "#endif\n"
-                "#ifndef LSI4_VK_DEFAULT_LOCAL_SIZE_X\n"
-                "#if LSI4_VK_USE_INT64 == 1\n"
-                "#define LSI4_VK_DEFAULT_LOCAL_SIZE_X 256\n"
+                "#ifndef BITLOCK_VK_DEFAULT_LOCAL_SIZE_X\n"
+                "#if BITLOCK_VK_USE_INT64 == 1\n"
+                "#define BITLOCK_VK_DEFAULT_LOCAL_SIZE_X 256\n"
                 "#else\n"
-                "#define LSI4_VK_DEFAULT_LOCAL_SIZE_X 128\n"
+                "#define BITLOCK_VK_DEFAULT_LOCAL_SIZE_X 128\n"
                 "#endif\n"
                 "#endif\n"
-                "layout(constant_id = 3) const uint LSI4_VK_SPEC_SUBGROUP_SIZE = 32u;\n"
-                "layout(constant_id = 4) const uint LSI4_VK_SPEC_STORAGE_FLAGS = 0u;\n"
-                "layout(constant_id = 5) const uint LSI4_VK_SPEC_LOCAL_SIZE_X = uint(LSI4_VK_DEFAULT_LOCAL_SIZE_X);\n"
-                "const bool LSI4_VK_SPEC_IS_SG32 = (LSI4_VK_SPEC_SUBGROUP_SIZE == 32u);\n"
-                "const uint LSI4_VK_SPEC_NUM_SUBGROUPS = LSI4_VK_SPEC_LOCAL_SIZE_X / LSI4_VK_SPEC_SUBGROUP_SIZE;\n"
-                "const uint LSI4_VK_SPEC_K_SPLITS = LSI4_VK_SPEC_LOCAL_SIZE_X >> 5u;\n"
-                "#define LSI4_VK_DECLARE_LOCAL_SIZE_1D() layout(local_size_x = LSI4_VK_DEFAULT_LOCAL_SIZE_X, local_size_x_id = 5, local_size_y = 1, local_size_z = 1) in;\n"
-                "#define LSI4_VK_DECLARE_FIXED_LOCAL_SIZE_1D(FIXED_X) layout(local_size_x = FIXED_X, local_size_x_id = 5, local_size_y = 1, local_size_z = 1) in;\n"
+                "layout(constant_id = 3) const uint BITLOCK_VK_SPEC_SUBGROUP_SIZE = 32u;\n"
+                "layout(constant_id = 4) const uint BITLOCK_VK_SPEC_STORAGE_FLAGS = 0u;\n"
+                "layout(constant_id = 5) const uint BITLOCK_VK_SPEC_LOCAL_SIZE_X = uint(BITLOCK_VK_DEFAULT_LOCAL_SIZE_X);\n"
+                "const bool BITLOCK_VK_SPEC_IS_SG32 = (BITLOCK_VK_SPEC_SUBGROUP_SIZE == 32u);\n"
+                "const uint BITLOCK_VK_SPEC_NUM_SUBGROUPS = BITLOCK_VK_SPEC_LOCAL_SIZE_X / BITLOCK_VK_SPEC_SUBGROUP_SIZE;\n"
+                "const uint BITLOCK_VK_SPEC_K_SPLITS = BITLOCK_VK_SPEC_LOCAL_SIZE_X >> 5u;\n"
+                "#define BITLOCK_VK_DECLARE_LOCAL_SIZE_1D() layout(local_size_x = BITLOCK_VK_DEFAULT_LOCAL_SIZE_X, local_size_x_id = 5, local_size_y = 1, local_size_z = 1) in;\n"
+                "#define BITLOCK_VK_DECLARE_FIXED_LOCAL_SIZE_1D(FIXED_X) layout(local_size_x = FIXED_X, local_size_x_id = 5, local_size_y = 1, local_size_z = 1) in;\n"
             )
         with open(os.path.join(inc_dir, "sticky_int32_accumulator.glsl"), "w", encoding="utf-8") as fh:
             fh.write('#include "common_types.glsl"\nstruct StickyAccI32 { int acc; int exp2; };\n')
@@ -1717,11 +1464,11 @@ def run_self_test(tmp_root: str) -> Dict[str, object]:
                 """#version 460
 #include "sticky_int32_accumulator.glsl"
 #include "ieee754_chunk_epilogue.glsl"
-LSI4_VK_DECLARE_FIXED_LOCAL_SIZE_1D(256)
+BITLOCK_VK_DECLARE_FIXED_LOCAL_SIZE_1D(256)
 layout(push_constant) uniform PushArgs { uint n; float scale; } push_consts;
 layout(set = 0, binding = 0) readonly buffer InBuf { float x[]; } in_buf;
 layout(set = 0, binding = 1) writeonly buffer OutBuf { float y[]; } out_buf;
-shared float s_buf[LSI4_VK_SPEC_LOCAL_SIZE_X];
+shared float s_buf[BITLOCK_VK_SPEC_LOCAL_SIZE_X];
 void main() {
     uint gid = gl_GlobalInvocationID.x;
     uint lid = gl_LocalInvocationID.x;
@@ -1734,7 +1481,7 @@ void main() {
     }
 }
 """,
-                ShaderAuditPolicy("gemv_prequant_vdot.comp", "gemv/gemv_prequant_vdot.comp", "desktop",
+                ShaderAuditPolicy("synthetic_precise.comp", "backbone/synthetic_precise.comp", "desktop",
                                   require_no_contraction=True, allow_sqrt=False, forbid_all_floats=False,
                                   allow_u128=False, enforce_spec_local_size=True),
                 (),
@@ -1744,7 +1491,7 @@ void main() {
                 "clean_conv_pure_int",
                 """#version 460
 #include "common_types.glsl"
-LSI4_VK_DECLARE_LOCAL_SIZE_1D();
+BITLOCK_VK_DECLARE_LOCAL_SIZE_1D();
 layout(push_constant) uniform ConvPush { uint n; uint d; uint recip_m; } push_consts;
 layout(set = 0, binding = 0) readonly buffer InBuf { uint x[]; } in_buf;
 layout(set = 0, binding = 1) writeonly buffer OutBuf { uint y[]; } out_buf;
@@ -1767,7 +1514,7 @@ void main() {
                 None,
             ),
             (
-                "clean_funnel_pass2_sqrt",
+                "clean_explicit_sqrt_allowed",
                 """#version 460
 layout(local_size_x = 128, local_size_x_id = 5, local_size_y = 1, local_size_z = 1) in;
 layout(set = 0, binding = 0) readonly buffer InBuf { float x[]; } in_buf;
@@ -1778,7 +1525,7 @@ void main() {
     out_buf.y[gid] = sqrt(s);
 }
 """,
-                ShaderAuditPolicy("funnel_pass2_norm_mark.comp", "funnel/funnel_pass2_norm_mark.comp", "core13",
+                ShaderAuditPolicy("synthetic_sqrt_allowed.comp", "backbone/synthetic_sqrt_allowed.comp", "core13",
                                   require_no_contraction=True, allow_sqrt=True, forbid_all_floats=False,
                                   allow_u128=False, enforce_spec_local_size=True),
                 (),
@@ -1788,7 +1535,7 @@ void main() {
                 "clean_u128_fp32_allowed",
                 """#version 460
 #include "sticky_int128_accumulator.glsl"
-LSI4_VK_DECLARE_LOCAL_SIZE_1D()
+BITLOCK_VK_DECLARE_LOCAL_SIZE_1D()
 layout(set = 0, binding = 0) readonly buffer InBuf { uint x[]; } in_buf;
 layout(set = 0, binding = 1) writeonly buffer OutBuf { uint y[]; } out_buf;
 void main() {
@@ -1799,7 +1546,7 @@ void main() {
     out_buf.y[gid] = s.acc.x;
 }
 """,
-                ShaderAuditPolicy("gemv_float_strict_fallback.comp", "gemv/gemv_float_strict_fallback.comp", "desktop",
+                ShaderAuditPolicy("synthetic_fp32_u128.comp", "backbone/synthetic_fp32_u128.comp", "desktop",
                                   require_no_contraction=False, allow_sqrt=False, forbid_all_floats=False,
                                   allow_u128=True, enforce_spec_local_size=True),
                 (),
@@ -1809,7 +1556,7 @@ void main() {
                 "clean_backbone_transcendentals",
                 """#version 460
 #include "common_types.glsl"
-LSI4_VK_DECLARE_LOCAL_SIZE_1D()
+BITLOCK_VK_DECLARE_LOCAL_SIZE_1D()
 layout(push_constant) uniform BbPush { uint n; float eps; } push_consts;
 layout(set = 0, binding = 0) readonly buffer InBuf { float x[]; } in_buf;
 layout(set = 0, binding = 1) writeonly buffer OutBuf { float y[]; } out_buf;
@@ -1834,15 +1581,15 @@ void main() {
 #include "common_types.glsl"
 layout(constant_id = 0) const uint SPEC_CM_M = 8u;
 layout(constant_id = 6) const bool SPEC_FLAG_TRUE = true;
-LSI4_VK_DECLARE_LOCAL_SIZE_1D()
+BITLOCK_VK_DECLARE_LOCAL_SIZE_1D()
 layout(set = 0, binding = 0) readonly buffer InBuf { uint x[]; } in_buf;
 layout(set = 0, binding = 1) writeonly buffer OutBuf { uint y[]; } out_buf;
-const uint DYN_LEN = SPEC_FLAG_TRUE ? (LSI4_VK_SPEC_K_SPLITS * (SPEC_CM_M * 2u)) : 16u;
+const uint DYN_LEN = SPEC_FLAG_TRUE ? (BITLOCK_VK_SPEC_K_SPLITS * (SPEC_CM_M * 2u)) : 16u;
 shared uint s_dyn[DYN_LEN];
 void main() {
     uint lid = gl_LocalInvocationID.x;
     if (lid < DYN_LEN) {
-        s_dyn[lid] = in_buf.x[lid] + (LSI4_VK_SPEC_IS_SG32 ? LSI4_VK_SPEC_NUM_SUBGROUPS : 0u);
+        s_dyn[lid] = in_buf.x[lid] + (BITLOCK_VK_SPEC_IS_SG32 ? BITLOCK_VK_SPEC_NUM_SUBGROUPS : 0u);
     }
     barrier();
     if (lid == 0u) {
@@ -1850,7 +1597,7 @@ void main() {
     }
 }
 """,
-                ShaderAuditPolicy("activation_integer_slicer.comp", "epilogue/activation_integer_slicer.comp", "core13",
+                ShaderAuditPolicy("synthetic_spec_shared.comp", "conv/synthetic_spec_shared.comp", "core13",
                                   forbid_all_floats=True, allow_u128=False, enforce_spec_local_size=True),
                 (),
                 None,
@@ -1859,7 +1606,7 @@ void main() {
                 "fail_backbone_u128_leak",
                 """#version 460
 #include "sticky_int128_accumulator.glsl"
-LSI4_VK_DECLARE_LOCAL_SIZE_1D()
+BITLOCK_VK_DECLARE_LOCAL_SIZE_1D()
 layout(set = 0, binding = 0) readonly buffer InBuf { uint x[]; } in_buf;
 layout(set = 0, binding = 1) writeonly buffer OutBuf { uint y[]; } out_buf;
 void main() {
@@ -1885,7 +1632,7 @@ void main() {
     out_buf.y[gid] = in_buf.x[gid] / in_buf.x[gid + 1u];
 }
 """,
-                ShaderAuditPolicy("gemv_bf16_fast.comp", "gemv/gemv_bf16_fast.comp", "desktop",
+                ShaderAuditPolicy("synthetic_non_backbone.comp", "conv/synthetic_non_backbone.comp", "desktop",
                                   enforce_spec_local_size=True),
                 (),
                 "OpFDiv",
@@ -1901,7 +1648,7 @@ void main() {
     out_buf.y[gid] = sqrt(in_buf.x[gid]);
 }
 """,
-                ShaderAuditPolicy("gemv_bf16_fast.comp", "gemv/gemv_bf16_fast.comp", "desktop",
+                ShaderAuditPolicy("synthetic_non_backbone.comp", "conv/synthetic_non_backbone.comp", "desktop",
                                   allow_sqrt=False, enforce_spec_local_size=True),
                 (),
                 "Sqrt",
@@ -1917,7 +1664,7 @@ void main() {
     out_buf.y[gid] = fma(in_buf.x[gid], in_buf.x[gid + 1u], in_buf.x[gid + 2u]);
 }
 """,
-                ShaderAuditPolicy("gemv_prequant_vdot.comp", "gemv/gemv_prequant_vdot.comp", "desktop",
+                ShaderAuditPolicy("synthetic_no_fma.comp", "backbone/synthetic_no_fma.comp", "desktop",
                                   forbid_fma=True, enforce_spec_local_size=True),
                 (),
                 "Fma",
@@ -1933,27 +1680,10 @@ void main() {
     out_buf.y[gid] = in_buf.x[gid] + in_buf.x[gid + 1u];
 }
 """,
-                ShaderAuditPolicy("gemv_prequant_vdot.comp", "gemv/gemv_prequant_vdot.comp", "desktop",
+                ShaderAuditPolicy("norm_ops.comp", "backbone/norm_ops.comp", "desktop",
                                   require_no_contraction=True, enforce_spec_local_size=True),
                 (),
                 "NoContraction",
-            ),
-            (
-                "fail_packed_fast_missing_pre_csr",
-                """#version 460
-layout(local_size_x = 64, local_size_x_id = 5, local_size_y = 1, local_size_z = 1) in;
-layout(set = 0, binding = 0) readonly buffer CsrRo { uint data[]; } csr_ro_buf;
-layout(set = 0, binding = 1) writeonly buffer OutBuf { float y[]; } out_buf;
-void main() {
-    uint gid = gl_GlobalInvocationID.x;
-    precise float v = float(csr_ro_buf.data[gid]) + 1.0;
-    out_buf.y[gid] = v;
-}
-""",
-                ShaderAuditPolicy("gemv_fp16_fast_n1", "gemv/gemv_fp16_fast.comp", "desktop",
-                                  enforce_spec_local_size=True),
-                (),
-                "pre_csr",
             ),
             (
                 "fail_conv_op_type_float",
@@ -1983,7 +1713,7 @@ void main() {
     out_buf.y[gid] = in_buf.x[gid];
 }
 """,
-                ShaderAuditPolicy("gemv_bf16_fast.comp", "gemv/gemv_bf16_fast.comp", "desktop",
+                ShaderAuditPolicy("synthetic_non_fp32.comp", "conv/synthetic_non_fp32.comp", "desktop",
                                   allow_u128=False, enforce_spec_local_size=True),
                 (),
                 "u128 header leak",
@@ -1999,7 +1729,7 @@ void main() {
     out_buf.y[gid] = push_consts.data[8].w;
 }
 """,
-                ShaderAuditPolicy("gemv_bf16_fast.comp", "gemv/gemv_bf16_fast.comp", "desktop",
+                ShaderAuditPolicy("synthetic_non_backbone.comp", "conv/synthetic_non_backbone.comp", "desktop",
                                   enforce_spec_local_size=True),
                 (),
                 "PushConstant size exceeded",
@@ -2019,7 +1749,7 @@ void main() {
     out_buf.y[gid] = s_big[lid ^ 1u];
 }
 """,
-                ShaderAuditPolicy("gemv_bf16_fast.comp", "gemv/gemv_bf16_fast.comp", "desktop",
+                ShaderAuditPolicy("synthetic_shared_limit.comp", "conv/synthetic_shared_limit.comp", "desktop",
                                   allow_tier_a_32k_shared=False, enforce_spec_local_size=True),
                 (),
                 "Workgroup shared memory exceeded",
@@ -2035,7 +1765,7 @@ void main() {
     out_buf.y[gid] = in_buf.x[gid];
 }
 """,
-                ShaderAuditPolicy("gemv_bf16_fast.comp", "gemv/gemv_bf16_fast.comp", "core13",
+                ShaderAuditPolicy("synthetic_core13_limit.comp", "conv/synthetic_core13_limit.comp", "core13",
                                   enforce_spec_local_size=True),
                 (),
                 "LocalSize limit exceeded",
@@ -2052,7 +1782,7 @@ void main() {
     out_buf.y[gid] = in_buf.x[gid];
 }
 """,
-                ShaderAuditPolicy("gemv_bf16_fast.comp", "gemv/gemv_bf16_fast.comp", "desktop",
+                ShaderAuditPolicy("synthetic_non_backbone.comp", "conv/synthetic_non_backbone.comp", "desktop",
                                   enforce_spec_local_size=True),
                 (),
                 "Unused descriptor bindings",
@@ -2069,7 +1799,7 @@ void main() {{
     out_buf.y[gid] = in_buf.x[gid];
 }}
 """,
-                ShaderAuditPolicy("gemv_bf16_fast.comp", "gemv/gemv_bf16_fast.comp", "desktop",
+                ShaderAuditPolicy("synthetic_non_backbone.comp", "conv/synthetic_non_backbone.comp", "desktop",
                                   enforce_spec_local_size=True),
                 ("-g",),
                 "path leak",
@@ -2078,21 +1808,21 @@ void main() {{
                 "fail_pp_local_size_x_branch",
                 """#version 460
 #include "common_types.glsl"
-LSI4_VK_DECLARE_LOCAL_SIZE_1D()
+BITLOCK_VK_DECLARE_LOCAL_SIZE_1D()
 layout(set = 0, binding = 0) readonly buffer InBuf { uint x[]; } in_buf;
 layout(set = 0, binding = 1) writeonly buffer OutBuf { uint y[]; } out_buf;
 void main() {
     uint gid = gl_GlobalInvocationID.x;
-#if LSI4_VK_LOCAL_SIZE_X == 256
+#if BITLOCK_VK_LOCAL_SIZE_X == 256
     out_buf.y[gid] = in_buf.x[gid] + 1u;
 #else
     out_buf.y[gid] = in_buf.x[gid];
 #endif
 }
 """,
-                ShaderAuditPolicy("gemv_bf16_fast.comp", "gemv/gemv_bf16_fast.comp", "desktop",
+                ShaderAuditPolicy("synthetic_non_backbone.comp", "conv/synthetic_non_backbone.comp", "desktop",
                                   enforce_spec_local_size=True),
-                ("-DLSI4_VK_LOCAL_SIZE_X=256",),
+                ("-DBITLOCK_VK_LOCAL_SIZE_X=256",),
                 "Core Rule 16 violation: forbidden `#if`",
             ),
             (
@@ -2106,7 +1836,7 @@ void main() {
     out_buf.y[gid] = in_buf.x[gid];
 }
 """,
-                ShaderAuditPolicy("gemv_bf16_fast.comp", "gemv/gemv_bf16_fast.comp", "desktop",
+                ShaderAuditPolicy("synthetic_non_backbone.comp", "conv/synthetic_non_backbone.comp", "desktop",
                                   enforce_spec_local_size=True),
                 (),
                 "missing `OpExecutionModeId ... LocalSizeId`",
@@ -2115,12 +1845,12 @@ void main() {
                 "fail_spec_const_op_shared_mem_gt_16k",
                 """#version 460
 #include "common_types.glsl"
-LSI4_VK_DECLARE_LOCAL_SIZE_1D()
+BITLOCK_VK_DECLARE_LOCAL_SIZE_1D()
 layout(set = 0, binding = 0) readonly buffer InBuf { uint x[]; } in_buf;
 layout(set = 0, binding = 1) writeonly buffer OutBuf { uint y[]; } out_buf;
 // Default WG=128 -> (128 >> 5) * 640 * 4 = 10,240 B <= 16,384 B,
 // Worst-case SpecId 5 -> 256 -> (256 >> 5) * 640 * 4 = 20,480 B > 16,384 B!
-const uint BIG_SLOTS = LSI4_VK_SPEC_K_SPLITS * 640u;
+const uint BIG_SLOTS = BITLOCK_VK_SPEC_K_SPLITS * 640u;
 shared uint s_spec_big[BIG_SLOTS];
 void main() {
     uint lid = gl_LocalInvocationID.x;
@@ -2129,14 +1859,14 @@ void main() {
     out_buf.y[lid] = s_spec_big[lid ^ 1u];
 }
 """,
-                ShaderAuditPolicy("gemv_bf16_fast.comp", "gemv/gemv_bf16_fast.comp", "core13",
+                ShaderAuditPolicy("synthetic_spec_shared_limit.comp", "conv/synthetic_spec_shared_limit.comp", "core13",
                                   allow_tier_a_32k_shared=False, enforce_spec_local_size=True),
                 (),
                 "Workgroup shared memory exceeded",
             ),
-            # 18. FAIL: runtime OpUDiv inside pure-integer BF16 two-plane/Conv shader (S10-F2)
+            # 18. FAIL: runtime OpUDiv inside pure-integer Conv shader
             (
-                "fail_runtime_int_div_bf16_two_plane",
+                "fail_runtime_int_div_pure_int",
                 """#version 460
 layout(constant_id = 5) const uint SPEC_LX = 128u;
 layout(local_size_x = 128, local_size_x_id = 5, local_size_y = 1, local_size_z = 1) in;
@@ -2149,8 +1879,8 @@ void main() {
 }
 """,
                 ShaderAuditPolicy(
-                    "fail_runtime_int_div_bf16_two_plane.comp",
-                    "conv/fail_runtime_int_div_bf16_two_plane.comp",
+                    "fail_runtime_int_div_pure_int.comp",
+                    "conv/fail_runtime_int_div_pure_int.comp",
                     "core13",
                     forbid_all_floats=True,
                     forbid_runtime_int_div=True,
@@ -2159,7 +1889,7 @@ void main() {
                 (),
                 "Forbidden runtime integer division",
             ),
-            # 19. FAIL: SG=8 shared memory overflow hidden at SG=32 (S10-F1)
+            # 19. FAIL: SG=8 shared memory overflow hidden at SG=32
             (
                 "fail_sg8_shared_mem_overflow",
                 """#version 460
@@ -2178,7 +1908,7 @@ void main() {
 """,
                 ShaderAuditPolicy(
                     "fail_sg8_shared_mem_overflow.comp",
-                    "epilogue/fail_sg8_shared_mem_overflow.comp",
+                    "conv/fail_sg8_shared_mem_overflow.comp",
                     "desktop",
                     forbid_all_floats=True,
                     enforce_spec_local_size=True,
@@ -2252,7 +1982,7 @@ void main() {
                     }
                 )
 
-        # Also verify live repository common_types.glsl + walsh_hadamard_integer.glsl + subgroup_ops.glsl
+        # Also verify live repository common_types.glsl + sticky_int64_accumulator.glsl + subgroup_ops.glsl
         real_hdr_src = os.path.join(src_dir, "clean_repo_spec_headers.comp")
         real_hdr_spv = os.path.join(spv_dir, "clean_repo_spec_headers.spv")
         with open(real_hdr_src, "w", encoding="utf-8") as fh:
@@ -2263,15 +1993,16 @@ void main() {
 #extension GL_KHR_shader_subgroup_arithmetic : require
 #extension GL_KHR_shader_subgroup_shuffle : require
 #extension GL_KHR_shader_subgroup_ballot : require
-#include "walsh_hadamard_integer.glsl"
+#include "sticky_int64_accumulator.glsl"
 #include "subgroup_ops.glsl"
-LSI4_VK_DECLARE_LOCAL_SIZE_1D()
+BITLOCK_VK_DECLARE_LOCAL_SIZE_1D()
 layout(set = 0, binding = 0) readonly buffer InBuf { int x[]; } in_buf;
 layout(set = 0, binding = 1) writeonly buffer OutBuf { int y[]; } out_buf;
 void main() {
     uint lid = gl_LocalInvocationID.x;
-    int h = blk64_h64_lane_i32(in_buf.x[lid], lid);
-    uint s = vk_wg_reduce_max_u32(uint(h), lid);
+    StickyAccI64 acc = sticky_acc_i64_from_i32(in_buf.x[lid], 0);
+    uvec2 packed = bitlock_i64_to_uvec2(acc.acc);
+    uint s = vk_wg_reduce_max_u32(packed.x, lid);
     if (lid == 0u) {
         out_buf.y[0] = int(s);
     }
@@ -2281,7 +2012,7 @@ void main() {
         real_inc_hdrs, real_cleaned = preprocess_shader_active_closure(
             real_hdr_src,
             (INCLUDE_DIR, COMMON_DIR),
-            defines=("LSI4_VK_USE_INT64=0",),
+            defines=("BITLOCK_VK_USE_INT64=0",),
             cwd=work_dir,
         )
         real_pp_hits = find_preprocessor_local_size_branches(real_hdr_src, (INCLUDE_DIR, COMMON_DIR))
@@ -2289,7 +2020,7 @@ void main() {
             src_path=real_hdr_src,
             spv_out_path=real_hdr_spv,
             include_dirs=(INCLUDE_DIR, COMMON_DIR),
-            defines=("LSI4_VK_USE_INT64=0",),
+            defines=("BITLOCK_VK_USE_INT64=0",),
             cwd=work_dir,
         )
         real_rcpt, real_viols = audit_spirv_disassembly(
@@ -2297,7 +2028,7 @@ void main() {
             disasm=real_dis,
             policy=ShaderAuditPolicy(
                 "clean_repo_spec_headers.comp",
-                "epilogue/clean_repo_spec_headers.comp",
+                "conv/clean_repo_spec_headers.comp",
                 "core13",
                 forbid_all_floats=True,
                 allow_u128=False,
@@ -2311,9 +2042,9 @@ void main() {
             raise AssertionError(
                 f"[SELF-TEST FAIL] `clean_repo_spec_headers` expected PASS, got violations: {real_viols}"
             )
-        # s_wht_i32[256] (1024 B) + s_sg_red_u32[32] (128 B) -> >= 1152 B worst-case (<= 16,384 B)
-        assert int(real_rcpt["shared_memory_bytes"]) >= 1152, (
-            f"Expected worst-case spec shared_memory_bytes >= 1152, got {real_rcpt['shared_memory_bytes']}"
+        # s_sg_red_u32[32] (128 B) worst-case at SG=8, WG=256 (<= 16,384 B)
+        assert int(real_rcpt["shared_memory_bytes"]) >= 128, (
+            f"Expected worst-case spec shared_memory_bytes >= 128, got {real_rcpt['shared_memory_bytes']}"
         )
         results.append(
             {
@@ -2348,9 +2079,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         help="Run synthetic passing and injected-failure SPIR-V audit fixtures in an ephemeral RAM directory.",
     )
     default_tmp = (
-        "/dev/shm/lsi4_ephemeral_spirv_selftest"
+        "/dev/shm/bitlock_ephemeral_spirv_selftest"
         if os.path.isdir("/dev/shm")
-        else os.path.join(tempfile.gettempdir(), "lsi4_ephemeral_spirv_selftest")
+        else os.path.join(tempfile.gettempdir(), "bitlock_ephemeral_spirv_selftest")
     )
     parser.add_argument(
         "--tmp-dir",
@@ -2377,7 +2108,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "--enforce-spec-local-size",
         action="store_true",
         default=True,
-        help="Enforce Core Rule 16 (`LocalSizeId` SpecId=5 and `0` `#if/#elif LSI4_VK_LOCAL_SIZE_X`) across all `.comp` shaders (enabled by default).",
+        help="Enforce Core Rule 16 (`LocalSizeId` SpecId=5 and `0` `#if/#elif BITLOCK_VK_LOCAL_SIZE_X`) across all `.comp` shaders (enabled by default).",
     )
     args = parser.parse_args(argv)
 

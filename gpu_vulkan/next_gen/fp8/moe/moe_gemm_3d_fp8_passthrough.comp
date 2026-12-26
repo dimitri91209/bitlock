@@ -1,0 +1,129 @@
+// SPDX-License-Identifier: Apache-2.0
+// Pure-Integer Core Vulkan 1.3 Verbatim 3D MoE F8_E4M3FN Passthrough (`moe_gemm_3d_fp8_passthrough.comp`)
+//   - Format 0 verbatim raw [E, M, K] F8_E4M3FN bytes + optional BF16[E] weight_scale
+//   - Layout B, 112 B MatrixPushConstants, SpecId 0..5 (0 #ifdef wave/WG variants)
+//   - 0 OpTypeFloat, 0 OpUDiv/OpUMod, 0 OpCapability Int64, 0 OpCapability DotProduct
+//   - Exact StickyAccI64 dot + optional per-expert BF16 weight_scale + optional bias + single final RNE
+#version 460
+#extension GL_KHR_shader_subgroup_basic   : require
+#extension GL_EXT_control_flow_attributes : require
+
+#define NEXTGEN_CUSTOM_PUSH_CONSTANT_BLOCK
+#include "common_abi.glsl"
+#include "sticky_i64_uvec2.glsl"
+#include "fp8_exact_decode.glsl"
+
+layout(push_constant) uniform Fp8PassthroughPushConstants {
+    uint M, N, K, num_blk64;
+    uint flags, split_k_slices, split_k_tiles_per_slice, num_experts_or_survivors;
+    uint buf1_tile_off_u32, buf1_tiles_data_u32, buf1_csr_rowptr_u32, buf1_csr_entries_u32;
+    uint buf2_tile_off_u32, buf2_tiles_data_u32, act_b1_or_rem_u32, act_xT_u32;
+    uint out_row_stride_u32, bias_word_offset, row_scale_word_offset, moe_expert_desc_u32;
+    uint num_m_tiles, recip_num_blk64_mul, recip_num_blk64_shift, tensor_scale_exp_bias;
+    uint funnel_norms_word_off, aux_word_offset, token_offset, unused_zero_guard;
+} pc;
+uint pc_out_dtype() { return flags_out_dtype(pc.flags); }
+
+NEXTGEN_DECLARE_LOCAL_SIZE_1D();
+
+layout(std430, binding = 0) readonly  buffer WeightRawBuf { uint data[]; } w_buf;
+layout(std430, binding = 1) readonly  buffer ScaleRawBuf  { uint data[]; } scale_buf;
+layout(std430, binding = 2) readonly  buffer ActRawBuf    { uint data[]; } act_buf;
+layout(std430, binding = 3) readonly  buffer BiasScaleBuf { uint data[]; } bias_buf;
+layout(std430, binding = 4) writeonly buffer OutBuf       { uint data[]; } out_buf;
+layout(std430, binding = 5) readonly  buffer AuxIdxBuf    { uint data[]; } aux_buf;
+
+shared uvec4 smem_acc[256];
+shared uint  smem_out16[16];
+
+void main() {
+    uint m_tile = gl_WorkGroupID.x;
+    uint a_idx  = gl_WorkGroupID.z;
+    if (m_tile >= pc.num_m_tiles || a_idx >= pc.N) return;
+
+    uint aux_base  = pc.aux_word_offset + (a_idx << 1u);
+    uint act_tok   = aux_buf.data[aux_base + 0u];
+    uint expert_id = aux_buf.data[aux_base + 1u];
+
+    uint tid           = gl_LocalInvocationID.x;
+    uint rows_per_pass = SPEC_LOCAL_SIZE_X >> 4u;
+    uint row_in_pass   = tid >> 4u;
+    uint lane_grp      = tid & 15u;
+
+    bool is_fp32_out = (pc_out_dtype() == DTYPE_FP32);
+    bool has_scale   = (pc.flags & PC_FLAG_HAS_ROW_SCALE) != 0u;
+    bool has_bias    = (pc.flags & PC_FLAG_HAS_BIAS) != 0u;
+
+    uint w_expert_byte    = (pc.buf1_tiles_data_u32 << 2u) + expert_id * pc.M * pc.K;
+    uint a_elem_base      = (pc.act_xT_u32 != 0u) ? ((pc.token_offset + act_tok) * (pc.act_xT_u32 << 1u)) : ((pc.token_offset + act_tok) * pc.K);
+    uint sc_bf16          = 0x3F80u;
+    if (has_scale) {
+        uint sw = scale_buf.data[pc.row_scale_word_offset + (expert_id >> 1u)];
+        sc_bf16 = (sw >> ((expert_id & 1u) << 4u)) & 0xFFFFu;
+    }
+
+    [[dont_unroll]] for (uint row_base = 0u; row_base < 16u; row_base += rows_per_pass) {
+        uint local_row  = row_base + row_in_pass;
+        uint global_row = (m_tile << 4u) + local_row;
+        bool row_valid  = (local_row < 16u) && (global_row < pc.M);
+
+        StickyAccI64 my_acc = sticky_i64_zero();
+        if (row_valid) {
+            uint w_row_byte = w_expert_byte + global_row * pc.K;
+            [[dont_unroll]] for (uint col = lane_grp; col < pc.K; col += 16u) {
+                uint wb_pos = w_row_byte + col;
+                uint w_byte = (w_buf.data[wb_pos >> 2u] >> ((wb_pos & 3u) << 3u)) & 0xFFu;
+                uint ae_pos = a_elem_base + col;
+                uint a_bf16 = (act_buf.data[ae_pos >> 1u] >> ((ae_pos & 1u) << 4u)) & 0xFFFFu;
+                fp8_merge_exact_e4m3_bf16_sticky_i64(my_acc, w_byte, a_bf16);
+            }
+        }
+
+        smem_acc[tid] = sticky_i64_pack_uvec4(my_acc);
+        barrier();
+
+        if (row_valid && lane_grp == 0u) {
+            StickyAccI64 acc = sticky_i64_unpack_uvec4(smem_acc[tid]);
+            [[dont_unroll]] for (uint i = 1u; i < 16u; ++i) {
+                uvec4 pv = smem_acc[tid + i];
+                if (pv.w != 0u) {
+                    acc = sticky_merge_i64(acc, sticky_i64_unpack_uvec4(pv));
+                }
+            }
+            if (has_scale) {
+                acc = fp8_apply_bf16_weight_scale_sticky_i64(acc, sc_bf16);
+            }
+            if (has_bias) {
+                StickyAccI64 b_acc;
+                uint b_row = expert_id * pc.M + global_row;
+                if (is_fp32_out) {
+                    b_acc = sticky_i64_from_fp32_bits(bias_buf.data[pc.bias_word_offset + b_row]);
+                } else {
+                    uint bw = bias_buf.data[pc.bias_word_offset + (b_row >> 1u)];
+                    b_acc = sticky_i64_from_bf16_bits((bw >> ((b_row & 1u) << 4u)) & 0xFFFFu);
+                }
+                acc = sticky_merge_i64(acc, b_acc);
+            }
+            if (is_fp32_out) {
+                out_buf.data[a_idx * pc.out_row_stride_u32 + global_row] = sticky_i64_to_fp32_rne(acc);
+            } else {
+                smem_out16[local_row] = sticky_i64_to_bf16_rne(acc);
+            }
+        }
+        if (row_base + rows_per_pass < 16u) {
+            barrier();
+        }
+    }
+
+    if (!is_fp32_out) {
+        barrier();
+        if (tid < 8u) {
+            uint r0 = (m_tile << 4u) + (tid << 1u);
+            if (r0 < pc.M) {
+                uint lo16 = smem_out16[tid << 1u] & 0xFFFFu;
+                uint hi16 = (r0 + 1u < pc.M) ? (smem_out16[(tid << 1u) | 1u] & 0xFFFFu) : 0u;
+                out_buf.data[a_idx * pc.out_row_stride_u32 + (m_tile << 3u) + tid] = lo16 | (hi16 << 16u);
+            }
+        }
+    }
+}

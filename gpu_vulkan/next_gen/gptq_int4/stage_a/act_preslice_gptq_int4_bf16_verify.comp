@@ -1,0 +1,195 @@
+// SPDX-License-Identifier: Apache-2.0
+// Dedicated Exact Verify Stage A for FormatId::GptqInt4SplitThreeBitCore
+//   - Gathers BF16 activations through offline g_idx col_perm_u16 (when GPTQ_PC_FLAG_HAS_COL_PERM)
+//   - 100% BIT-EXACT across all 254 finite BF16 octaves (including subnormals):
+//       * delta = block_max_exp - eff_exp in [0..6]: exact 14-bit split into (A0, A1) int8
+//         where ((a0 << 7) + a1) * 2^(block_max_exp - 140) == exact BF16 value
+//       * delta >= 7 (rare deep elements): stored verbatim in deep_bf16[64] with deep_mask bits set
+//   - Pure integer Vulkan 1.3 (0 OpTypeFloat, 0 OpUDiv, 0 Int64, SpecId 0..5, S in {8,16,32,64})
+//
+// Used by: engine/src/next_gen_runtime/gptq_int4_split_three_bit_core/verify_dispatch.rs
+// Calls:   gptq_int4_split_core_abi.glsl
+#version 460
+#extension GL_KHR_shader_subgroup_basic      : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle    : require
+#extension GL_EXT_control_flow_attributes    : require
+
+#include "gptq_int4_split_core_abi.glsl"
+
+NEXTGEN_DECLARE_LOCAL_SIZE_1D();
+
+// Layout A (ActivationPreSliceLayout, 4 SSBOs)
+layout(std430, binding = 0) readonly  buffer InputActBuf  { uint data[]; } in_act;
+layout(std430, binding = 1) readonly  buffer ColPermBuf   { uint data[]; } col_perm_buf;
+layout(std430, binding = 2) writeonly buffer SlicedActBuf { uint data[]; } out_sliced;
+layout(std430, binding = 3)           buffer UnusedAuxBuf { uint data[]; } unused_aux;
+
+shared int  smem_sg_max[32];
+shared uint smem_sg_deep_lo[32];
+shared uint smem_sg_deep_hi[32];
+shared uint smem_sg_has_a23[32];
+
+const int NEG_INF_EXP = -1000000;
+
+uint pack_four_lanes_u8(uint lane_byte) {
+    uint b0 = lane_byte;
+    uint b1 = subgroupShuffleXor(lane_byte, 1u);
+    uint b2 = subgroupShuffleXor(lane_byte, 2u);
+    uint b3 = subgroupShuffleXor(lane_byte, 3u);
+    return b0 | (b1 << 8u) | (b2 << 16u) | (b3 << 24u);
+}
+
+void main() {
+    uint blk = gl_WorkGroupID.x;
+    uint tok = gl_WorkGroupID.y;
+    if (blk >= gpc.num_blk64 || tok >= gpc.num_tokens) return;
+
+    uint tid    = gl_LocalInvocationID.x;
+    uint sg_id  = gl_SubgroupID;
+    uint num_sg = gl_NumSubgroups;
+    bool has_perm    = (gpc.flags & GPTQ_PC_FLAG_HAS_COL_PERM) != 0u;
+    bool is_fp16_act = (gptq_act_dtype() == DTYPE_FP16);
+    uint in_tok_base = (gpc.token_offset + tok) * gpc.in_row_stride_u32;
+
+    uint lane_raw16 = 0u;
+    uint lane_sign  = 0u;
+    int  lane_exp   = NEG_INF_EXP;
+    uint lane_m     = 0u;
+    bool lane_is_nf = false;
+
+    if (tid < 64u) {
+        uint perm_col = (blk << 6u) + tid;
+        if (perm_col < gpc.num_cols) {
+            uint src_col = perm_col;
+            if (has_perm) {
+                uint pw = col_perm_buf.data[gpc.col_perm_word_off + (perm_col >> 1u)];
+                src_col = (pw >> ((perm_col & 1u) << 4u)) & 0xFFFFu;
+            }
+            uint aw = in_act.data[in_tok_base + (src_col >> 1u)];
+            lane_raw16 = (aw >> ((src_col & 1u) << 4u)) & 0xFFFFu;
+            if (is_fp16_act) {
+                if (((lane_raw16 >> 10u) & 0x1Fu) == 31u) {
+                    lane_is_nf = true;
+                } else {
+                    decode_fp16_virtual_normal(lane_raw16, lane_sign, lane_exp, lane_m);
+                }
+            } else if (((lane_raw16 >> 7u) & 0xFFu) == 255u) {
+                lane_is_nf = true;
+            } else {
+                decode_bf16_virtual_normal(lane_raw16, lane_sign, lane_exp, lane_m);
+            }
+        }
+    }
+
+    int sg_max = subgroupMax(lane_exp);
+    int block_max_exp = sg_max;
+    if (SPEC_SG_SIZE < 64u) {
+        if (subgroupElect()) {
+            smem_sg_max[sg_id] = sg_max;
+        }
+        barrier();
+        block_max_exp = NEG_INF_EXP;
+        [[dont_unroll]] for (uint s = 0u; s < num_sg; ++s) {
+            block_max_exp = max(block_max_exp, smem_sg_max[s]);
+        }
+    }
+
+    bool all_zero = (block_max_exp <= NEG_INF_EXP);
+    int  lane_a0   = 0;
+    int  lane_a1   = 0;
+    int  lane_a2   = 0;
+    int  lane_a3   = 0;
+    uint lane_deep = 0u;
+    uint my_deep_lo = 0u;
+    uint my_deep_hi = 0u;
+    uint my_has_a23 = 0u;
+
+    if (lane_is_nf && tid < 64u) {
+        lane_deep = lane_raw16;
+        if (tid < 32u) {
+            my_deep_lo = 1u << tid;
+        } else {
+            my_deep_hi = 1u << (tid - 32u);
+        }
+    } else if (!all_zero && tid < 64u && lane_m != 0u) {
+        int delta = block_max_exp - lane_exp;
+        // Lean-proved exact windows:
+        //   BF16 (14 oct): A0|A1 = [0..6] at -140, A2|A3 = [7..13] at -147
+        //   FP16 ( 8 oct): A0|A1 = [0..3] at  -28, A2|A3 = [4.. 7] at  -32
+        int w0_hi = is_fp16_act ? 3 : 6;
+        int w1_hi = is_fp16_act ? 7 : 13;
+        if (delta <= w0_hi) {
+            uint val14 = lane_m << uint(w0_hi - delta);
+            int hi7 = int(val14 >> 7u);
+            int lo7 = int(val14 & 127u);
+            lane_a0 = (lane_sign != 0u) ? -hi7 : hi7;
+            lane_a1 = (lane_sign != 0u) ? -lo7 : lo7;
+        } else if (delta <= w1_hi) {
+            uint val14 = lane_m << uint(w1_hi - delta);
+            int hi7 = int(val14 >> 7u);
+            int lo7 = int(val14 & 127u);
+            lane_a2 = (lane_sign != 0u) ? -hi7 : hi7;
+            lane_a3 = (lane_sign != 0u) ? -lo7 : lo7;
+            my_has_a23 = 1u;
+        } else {
+            lane_deep = lane_raw16;
+            if (tid < 32u) {
+                my_deep_lo = 1u << tid;
+            } else {
+                my_deep_hi = 1u << (tid - 32u);
+            }
+        }
+    }
+
+    uint sg_deep_lo = subgroupOr(my_deep_lo);
+    uint sg_deep_hi = subgroupOr(my_deep_hi);
+    uint sg_has_a23 = subgroupOr(my_has_a23);
+    uint deep_lo = sg_deep_lo;
+    uint deep_hi = sg_deep_hi;
+    uint has_a23 = sg_has_a23;
+    if (SPEC_SG_SIZE < 64u) {
+        if (subgroupElect()) {
+            smem_sg_deep_lo[sg_id] = sg_deep_lo;
+            smem_sg_deep_hi[sg_id] = sg_deep_hi;
+            smem_sg_has_a23[sg_id] = sg_has_a23;
+        }
+        barrier();
+        deep_lo = 0u;
+        deep_hi = 0u;
+        has_a23 = 0u;
+        [[dont_unroll]] for (uint s = 0u; s < num_sg; ++s) {
+            deep_lo |= smem_sg_deep_lo[s];
+            deep_hi |= smem_sg_deep_hi[s];
+            has_a23 |= smem_sg_has_a23[s];
+        }
+    }
+
+    uint out_base = (tok * gpc.num_blk64 + blk) * GPTQ_VERIFY_ACT_BLK_STRIDE_U32;
+    if (tid == 0u) {
+        uint bflags = ((all_zero && (deep_lo | deep_hi) == 0u) ? GPTQ_ACT_FLAG_ALL_ZERO : 0u)
+                    | (((deep_lo | deep_hi) != 0u) ? GPTQ_ACT_FLAG_HAS_DEEP : 0u)
+                    | ((has_a23 != 0u) ? GPTQ_ACT_FLAG_HAS_A23 : 0u);
+        out_sliced.data[out_base + GPTQ_VERIFY_ACT_OFF_EXP]     = uint(block_max_exp);
+        out_sliced.data[out_base + GPTQ_VERIFY_ACT_OFF_FLAGS]   = bflags;
+        out_sliced.data[out_base + GPTQ_VERIFY_ACT_OFF_DEEP_LO] = deep_lo;
+        out_sliced.data[out_base + GPTQ_VERIFY_ACT_OFF_DEEP_HI] = deep_hi;
+    }
+
+    if (tid < 64u) {
+        uint packed_a0 = pack_four_lanes_u8(uint(lane_a0) & 0xFFu);
+        uint packed_a1 = pack_four_lanes_u8(uint(lane_a1) & 0xFFu);
+        uint packed_a2 = pack_four_lanes_u8(uint(lane_a2) & 0xFFu);
+        uint packed_a3 = pack_four_lanes_u8(uint(lane_a3) & 0xFFu);
+        if ((tid & 3u) == 0u) {
+            out_sliced.data[out_base + GPTQ_VERIFY_ACT_OFF_A0_S8 + (tid >> 2u)] = packed_a0;
+            out_sliced.data[out_base + GPTQ_VERIFY_ACT_OFF_A1_S8 + (tid >> 2u)] = packed_a1;
+            out_sliced.data[out_base + GPTQ_VERIFY_ACT_OFF_A2_S8 + (tid >> 2u)] = packed_a2;
+            out_sliced.data[out_base + GPTQ_VERIFY_ACT_OFF_A3_S8 + (tid >> 2u)] = packed_a3;
+        }
+        uint deep_pair = lane_deep | (subgroupShuffleXor(lane_deep, 1u) << 16u);
+        if ((tid & 1u) == 0u) {
+            out_sliced.data[out_base + GPTQ_VERIFY_ACT_OFF_DEEP_BF16 + (tid >> 1u)] = deep_pair;
+        }
+    }
+}

@@ -1,0 +1,409 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 BitLock Maintainers & Contributors
+//
+// Isolated Transcendental-Only Stochastic Sampler (`gpu_vulkan/backbone/sample_logits_f32.comp`)
+//   - Single `.comp` source compiled to `_full.spv` and `_core13.spv` (`SpecId 0..5`, `SG in {8,16,32,64}`).
+//   - Zero `OpCapability Int64`, zero `u128`, zero `OpFDiv`, zero `496 KB` D2H fallback.
+//   - Only true transcendental `exp` is used in float; all ordering, Q30 mass sums, `top_p`
+//     8-pass 4-bit Radix-Sum (`128 B` LDS), normalization, and argmax-remainder absorption run
+//     in pure integer `uvec2` (`L6`: `q30_argmax_remainder_exact`, `Σ p_q30 == 2^30` identically).
+//   - Canonical chain order (`§6.4`, fixes `r9700:3915` `logit_bias` ordering bug):
+//       1. Sanitize non-finite (`-Inf`/`NaN` -> `-Inf`, bitwise).
+//       2. Add `logit_bias[v]` (when `flags & 1 != 0`).
+//       3. Apply penalties (`repeat`, `frequency`, `presence`) via read-only `seen_token_bitmap_buf`.
+//       4. Max logit via bijective `fp32_to_ordered_u32` (order-invariant across SG sizes).
+//       5. Temperature scale (`inv_temp` host-precomputed, FTZ-safe clamp `>= -22.0`), `exp` -> `w_q30`.
+//       6. Exact `top_p` 8-pass 4-bit Radix-Sum cutoff (`128 B` LDS) when `top_p_q30 < 2^30`.
+//       7. Exact pure-integer `uvec2` normalization to `p_q30` with remainder absorbed into argmax.
+//
+// Used by: stochastic decode & MTP draft probability quantization (`§6.4`, `S6`).
+// Calls:   `common_types.glsl`.
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#extension GL_EXT_control_flow_attributes : require
+
+#include "common_types.glsl"
+
+BITLOCK_VK_DECLARE_LOCAL_SIZE_1D();
+
+const uint SAMPLE_FLAG_HAS_LOGIT_BIAS = 1u << 0u;
+const uint SAMPLE_FLAG_HAS_PENALTIES  = 1u << 1u;
+const uint SAMPLE_FLAG_IS_BF16_INPUT  = 1u << 2u;
+const uint SAMPLE_Q30_ONE             = 1u << 30u;
+
+layout(push_constant) uniform SampleLogitsPush {
+    uint vocab_size;
+    uint row_stride_u32;
+    uint inv_temp_bits;
+    uint repeat_penalty_bits;
+    uint inv_repeat_penalty_bits;
+    uint freq_penalty_bits;
+    uint pres_penalty_bits;
+    uint top_p_q30;
+    uint min_p_q30;
+    uint flags;
+    uint out_argmax_off_u32;
+    uint pad0;
+} pc;
+
+layout(std430, binding = 0) readonly buffer RawLogitsBuf    { uint data[]; } raw_logits;
+layout(std430, binding = 1) readonly buffer LogitBiasBuf    { uint data[]; } logit_bias;
+layout(std430, binding = 2) readonly buffer SeenBitmapBuf   { uint data[]; } seen_bitmap;
+layout(std430, binding = 3) readonly buffer RecentCountsBuf { uint data[]; } recent_counts;
+layout(std430, binding = 4) buffer          WorkQ30Buf      { uint data[]; } out_q30;
+layout(std430, binding = 5) buffer          SummaryBuf      { uint data[]; } summary;
+
+// Up to 32 subgroups (WG = 256 at SG = 8) + 128 B Radix-Sum histogram.
+shared uint s_sg_ord[32];
+shared uint s_sg_idx[32];
+shared uint s_sg_lo[32];
+shared uint s_sg_hi[32];
+shared uint s_hist_sum_lo[16];
+shared uint s_hist_sum_hi[16];
+shared uint s_rad_prefix;
+shared uint s_rad_mask;
+shared uint s_rad_rem_lo;
+shared uint s_rad_rem_hi;
+shared uint s_max_bits;
+shared uint s_argmax_idx;
+shared uint s_total_lo;
+shared uint s_total_hi;
+
+uint fp32_to_ordered_u32(uint f) {
+    if (f == 0x80000000u) f = 0u;
+    uint mask = (int(f) >> 31) | 0x80000000u;
+    return f ^ mask;
+}
+
+uint uvec2_add_carry(uint a_lo, uint a_hi, uint b_lo, uint b_hi, out uint out_hi) {
+    uint c;
+    uint lo = uaddCarry(a_lo, b_lo, c);
+    out_hi = a_hi + b_hi + c;
+    return lo;
+}
+
+bool uvec2_ge(uint a_lo, uint a_hi, uint b_lo, uint b_hi) {
+    return (a_hi > b_hi) || ((a_hi == b_hi) && (a_lo >= b_lo));
+}
+
+void uvec2_sub(uint a_lo, uint a_hi, uint b_lo, uint b_hi, out uint out_lo, out uint out_hi) {
+    uint br;
+    out_lo = usubBorrow(a_lo, b_lo, br);
+    out_hi = a_hi - b_hi - br;
+}
+
+// Pure-integer exact floor((w_q30 << 30) / total_u64) with zero float division and zero Int64.
+// Domain: w_q30 <= 2^30, total >= 2^30, so quotient strictly fits in [0, 2^30].
+uint div_w_shl30_by_total_u64(uint w_q30, uint total_lo, uint total_hi) {
+    if (w_q30 == 0u) return 0u;
+    uint num_lo = w_q30 << 30u;
+    uint num_hi = w_q30 >> 2u;
+    uint rem_lo = 0u;
+    uint rem_hi = 0u;
+    uint quot = 0u;
+    [[dont_unroll]]
+    for (int bit = 61; bit >= 0; --bit) {
+        uint src_word = (bit >= 32) ? num_hi : num_lo;
+        uint src_bit = (src_word >> uint(bit & 31)) & 1u;
+        rem_hi = (rem_hi << 1u) | (rem_lo >> 31u);
+        rem_lo = (rem_lo << 1u) | src_bit;
+        if (uvec2_ge(rem_lo, rem_hi, total_lo, total_hi)) {
+            uint n_lo, n_hi;
+            uvec2_sub(rem_lo, rem_hi, total_lo, total_hi, n_lo, n_hi);
+            rem_lo = n_lo;
+            rem_hi = n_hi;
+            if (bit < 32) {
+                quot |= (1u << uint(bit));
+            }
+        }
+    }
+    return quot;
+}
+
+uint load_sanitized_adjusted_logit_bits(uint tok_row_off, uint v) {
+    uint raw_bits = raw_logits.data[tok_row_off + v];
+    if ((pc.flags & SAMPLE_FLAG_IS_BF16_INPUT) != 0u) {
+        raw_bits = raw_bits << 16u;
+    }
+    uint exp_f = (raw_bits >> 23u) & 0xFFu;
+    uint mant = raw_bits & 0x7FFFFFu;
+    // Sanitize NaN and -Inf to canonical -Inf.
+    if (exp_f == 0xFFu && (mant != 0u || (raw_bits >> 31u) != 0u)) {
+        return 0xFF800000u;
+    }
+    float val = uintBitsToFloat(raw_bits);
+    // Canonical step 2: logit_bias BEFORE penalties (fixes r9700:3915).
+    if ((pc.flags & SAMPLE_FLAG_HAS_LOGIT_BIAS) != 0u) {
+        val += uintBitsToFloat(logit_bias.data[v]);
+    }
+    // Canonical step 3: penalties via read-only seen bitmap.
+    if ((pc.flags & SAMPLE_FLAG_HAS_PENALTIES) != 0u) {
+        uint word = seen_bitmap.data[v >> 5u];
+        if (((word >> (v & 31u)) & 1u) != 0u) {
+            float rep_scale = (val <= 0.0)
+                ? uintBitsToFloat(pc.repeat_penalty_bits)
+                : uintBitsToFloat(pc.inv_repeat_penalty_bits);
+            val *= rep_scale;
+        }
+        uint cnt = recent_counts.data[v];
+        if (cnt > 0u) {
+            val -= uintBitsToFloat(pc.freq_penalty_bits) * float(cnt)
+                 + uintBitsToFloat(pc.pres_penalty_bits);
+        }
+    }
+    uint out_bits = floatBitsToUint(val);
+    uint oexp = (out_bits >> 23u) & 0xFFu;
+    uint omant = out_bits & 0x7FFFFFu;
+    if (oexp == 0xFFu && omant != 0u) return 0xFF800000u;
+    return out_bits;
+}
+
+void main() {
+    uint tok = gl_WorkGroupID.x;
+    uint lid = gl_LocalInvocationID.x;
+    uint wg_size = BITLOCK_VK_SPEC_LOCAL_SIZE_X;
+    uint tok_row_off = tok * pc.row_stride_u32;
+    uint V = pc.vocab_size;
+    if (V == 0u) return;
+
+    // Pass 1: find global max logit and deterministic min-index argmax.
+    uint best_ord = 0u;
+    uint best_idx = 0xFFFFFFFFu;
+    for (uint v = lid; v < V; v += wg_size) {
+        uint bits = load_sanitized_adjusted_logit_bits(tok_row_off, v);
+        uint ord = fp32_to_ordered_u32(bits);
+        if (best_idx == 0xFFFFFFFFu || ord > best_ord || (ord == best_ord && v < best_idx)) {
+            best_ord = ord;
+            best_idx = v;
+        }
+    }
+    uint sg_ord = subgroupMax(best_ord);
+    uint sg_cand_idx = (best_ord == sg_ord) ? best_idx : 0xFFFFFFFFu;
+    uint sg_min_idx = subgroupMin(sg_cand_idx);
+    if (subgroupElect()) {
+        s_sg_ord[gl_SubgroupID] = sg_ord;
+        s_sg_idx[gl_SubgroupID] = sg_min_idx;
+    }
+    barrier();
+    if (lid == 0u) {
+        uint g_ord = 0u;
+        uint g_idx = 0xFFFFFFFFu;
+        [[dont_unroll]]
+        for (uint s = 0u; s < gl_NumSubgroups; ++s) {
+            uint so = s_sg_ord[s];
+            uint si = s_sg_idx[s];
+            if (si != 0xFFFFFFFFu && (g_idx == 0xFFFFFFFFu || so > g_ord || (so == g_ord && si < g_idx))) {
+                g_ord = so;
+                g_idx = si;
+            }
+        }
+        if (g_idx == 0xFFFFFFFFu) g_idx = 0u;
+        uint max_f = g_ord ^ ((int(g_ord) < 0) ? 0x80000000u : 0xFFFFFFFFu);
+        s_max_bits = max_f;
+        s_argmax_idx = g_idx;
+    }
+    barrier();
+
+    float max_logit = uintBitsToFloat(s_max_bits);
+    float inv_t = uintBitsToFloat(pc.inv_temp_bits);
+    uint argmax_idx = s_argmax_idx;
+
+    // Pass 2: FTZ-safe exp((logit - max_logit) * inv_T) -> integer w_q30 in [0, 2^30], exact uvec2 sum.
+    uint sum_lo = 0u;
+    uint sum_hi = 0u;
+    for (uint v = lid; v < V; v += wg_size) {
+        uint w_q30 = 0u;
+        if (v == argmax_idx) {
+            w_q30 = SAMPLE_Q30_ONE;
+        } else {
+            uint bits = load_sanitized_adjusted_logit_bits(tok_row_off, v);
+            if (bits != 0xFF800000u) {
+                float shifted = (uintBitsToFloat(bits) - max_logit) * inv_t;
+                if (shifted >= -22.0) {
+                    float prob = exp(min(shifted, 0.0));
+                    uint q = uint(prob * 1073741824.0 + 0.5);
+                    if (q > SAMPLE_Q30_ONE) q = SAMPLE_Q30_ONE;
+                    w_q30 = q;
+                }
+            }
+        }
+        // min_p filter relative to argmax weight (2^30).
+        if (pc.min_p_q30 > 0u && v != argmax_idx && w_q30 < pc.min_p_q30) {
+            w_q30 = 0u;
+        }
+        out_q30.data[tok_row_off + v] = w_q30;
+        sum_lo = uvec2_add_carry(sum_lo, sum_hi, w_q30, 0u, sum_hi);
+    }
+
+    // Reduce sum across WG in exact uvec2.
+    if (subgroupElect()) {
+        s_sg_lo[gl_SubgroupID] = 0u;
+        s_sg_hi[gl_SubgroupID] = 0u;
+    }
+    barrier();
+    for (uint lane = 0u; lane < gl_SubgroupSize; ++lane) {
+        // Subgroup-uniform serial sum via subgroupShuffle avoids Int64 requirement.
+        uint v_lo = subgroupShuffle(sum_lo, lane);
+        uint v_hi = subgroupShuffle(sum_hi, lane);
+        if (gl_SubgroupInvocationID == 0u) {
+            uint n_hi;
+            uint n_lo = uvec2_add_carry(s_sg_lo[gl_SubgroupID], s_sg_hi[gl_SubgroupID], v_lo, v_hi, n_hi);
+            s_sg_lo[gl_SubgroupID] = n_lo;
+            s_sg_hi[gl_SubgroupID] = n_hi;
+        }
+    }
+    barrier();
+    if (lid == 0u) {
+        uint t_lo = 0u;
+        uint t_hi = 0u;
+        [[dont_unroll]]
+        for (uint s = 0u; s < gl_NumSubgroups; ++s) {
+            t_lo = uvec2_add_carry(t_lo, t_hi, s_sg_lo[s], s_sg_hi[s], t_hi);
+        }
+        s_total_lo = t_lo;
+        s_total_hi = t_hi;
+    }
+    barrier();
+
+    uint total_lo = s_total_lo;
+    uint total_hi = s_total_hi;
+
+    // Optional full-vocab top_p 8-pass 4-bit descending Radix-Sum (128 B LDS, 0 extra VRAM).
+    if (pc.top_p_q30 > 0u && pc.top_p_q30 < SAMPLE_Q30_ONE) {
+        if (lid == 0u) {
+            // Compute ceil(total * top_p_q30 / 2^30) using exact uvec2 splits.
+            uint p_lo0, p_hi0, p_lo1, p_hi1;
+            umulExtended(total_lo, pc.top_p_q30, p_hi0, p_lo0);
+            umulExtended(total_hi, pc.top_p_q30, p_hi1, p_lo1);
+            uint mid_hi;
+            uint mid_lo = uvec2_add_carry(p_hi0, p_hi1, p_lo1, 0u, mid_hi);
+            uint target_lo = (p_lo0 >> 30u) | (mid_lo << 2u);
+            uint target_hi = (mid_lo >> 30u) | (mid_hi << 2u);
+            if ((p_lo0 & 0x3FFFFFFFu) != 0u) {
+                target_lo = uvec2_add_carry(target_lo, target_hi, 1u, 0u, target_hi);
+            }
+            s_rad_prefix = 0u;
+            s_rad_mask = 0u;
+            s_rad_rem_lo = target_lo;
+            s_rad_rem_hi = target_hi;
+        }
+        barrier();
+
+        [[dont_unroll]]
+        for (uint pass = 0u; pass < 8u; ++pass) {
+            uint shift = 28u - (pass << 2u);
+            if (lid < 16u) {
+                s_hist_sum_lo[lid] = 0u;
+                s_hist_sum_hi[lid] = 0u;
+            }
+            barrier();
+
+            uint prefix = s_rad_prefix;
+            uint mask = s_rad_mask;
+            for (uint v = lid; v < V; v += wg_size) {
+                uint w = out_q30.data[tok_row_off + v];
+                if (w > 0u && (w & mask) == prefix) {
+                    uint nib = (w >> shift) & 0xFu;
+                    uint old_lo = atomicAdd(s_hist_sum_lo[nib], w);
+                    if (old_lo + w < old_lo) {
+                        atomicAdd(s_hist_sum_hi[nib], 1u);
+                    }
+                }
+            }
+            barrier();
+
+            if (lid == 0u) {
+                uint rem_lo = s_rad_rem_lo;
+                uint rem_hi = s_rad_rem_hi;
+                uint chosen = 0u;
+                [[dont_unroll]]
+                for (int nib = 15; nib >= 0; --nib) {
+                    uint h_lo = s_hist_sum_lo[uint(nib)];
+                    uint h_hi = s_hist_sum_hi[uint(nib)];
+                    if (uvec2_ge(h_lo, h_hi, rem_lo, rem_hi)) {
+                        chosen = uint(nib);
+                        break;
+                    }
+                    uint n_lo, n_hi;
+                    uvec2_sub(rem_lo, rem_hi, h_lo, h_hi, n_lo, n_hi);
+                    rem_lo = n_lo;
+                    rem_hi = n_hi;
+                }
+                s_rad_prefix = prefix | (chosen << shift);
+                s_rad_mask = mask | (0xFu << shift);
+                s_rad_rem_lo = rem_lo;
+                s_rad_rem_hi = rem_hi;
+            }
+            barrier();
+        }
+
+        uint cutoff = s_rad_prefix;
+        uint keep_lo = 0u;
+        uint keep_hi = 0u;
+        for (uint v = lid; v < V; v += wg_size) {
+            uint w = out_q30.data[tok_row_off + v];
+            if (w < cutoff && v != argmax_idx) {
+                w = 0u;
+                out_q30.data[tok_row_off + v] = 0u;
+            }
+            keep_lo = uvec2_add_carry(keep_lo, keep_hi, w, 0u, keep_hi);
+        }
+        if (subgroupElect()) {
+            s_sg_lo[gl_SubgroupID] = 0u;
+            s_sg_hi[gl_SubgroupID] = 0u;
+        }
+        barrier();
+        for (uint lane = 0u; lane < gl_SubgroupSize; ++lane) {
+            uint v_lo = subgroupShuffle(keep_lo, lane);
+            uint v_hi = subgroupShuffle(keep_hi, lane);
+            if (gl_SubgroupInvocationID == 0u) {
+                uint n_hi;
+                uint n_lo = uvec2_add_carry(s_sg_lo[gl_SubgroupID], s_sg_hi[gl_SubgroupID], v_lo, v_hi, n_hi);
+                s_sg_lo[gl_SubgroupID] = n_lo;
+                s_sg_hi[gl_SubgroupID] = n_hi;
+            }
+        }
+        barrier();
+        if (lid == 0u) {
+            uint kt_lo = 0u;
+            uint kt_hi = 0u;
+            [[dont_unroll]]
+            for (uint s = 0u; s < gl_NumSubgroups; ++s) {
+                kt_lo = uvec2_add_carry(kt_lo, kt_hi, s_sg_lo[s], s_sg_hi[s], kt_hi);
+            }
+            s_total_lo = kt_lo;
+            s_total_hi = kt_hi;
+        }
+        barrier();
+        total_lo = s_total_lo;
+        total_hi = s_total_hi;
+    }
+
+    // Pass 3: exact floor-scale normalization to Q30, absorbing remainder into argmax so sum == 2^30.
+    uint floor_sum = 0u;
+    for (uint v = lid; v < V; v += wg_size) {
+        uint w = out_q30.data[tok_row_off + v];
+        uint p_q30 = div_w_shl30_by_total_u64(w, total_lo, total_hi);
+        out_q30.data[tok_row_off + v] = p_q30;
+        floor_sum += p_q30;
+    }
+    uint sg_floor = subgroupAdd(floor_sum);
+    if (subgroupElect()) {
+        s_sg_lo[gl_SubgroupID] = sg_floor;
+    }
+    barrier();
+    if (lid == 0u) {
+        uint total_floor = 0u;
+        [[dont_unroll]]
+        for (uint s = 0u; s < gl_NumSubgroups; ++s) {
+            total_floor += s_sg_lo[s];
+        }
+        uint rem = (SAMPLE_Q30_ONE > total_floor) ? (SAMPLE_Q30_ONE - total_floor) : 0u;
+        out_q30.data[tok_row_off + argmax_idx] += rem;
+        summary.data[pc.out_argmax_off_u32 + tok] = argmax_idx;
+    }
+}
