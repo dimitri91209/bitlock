@@ -20,7 +20,9 @@
 //!   `rms_norm_eps`, `rope_theta`, and `partial_rotary_factor` are preserved as exact IEEE-754
 //!   `f32` bit patterns for `backbone/` transcendental shaders (`Core Rule 14`).
 
+use crate::common::sampling_config::{CheckpointSamplingDefaults, SamplingDecimal};
 use serde_json::Value;
+use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::path::Path;
 
@@ -75,7 +77,7 @@ pub struct Qwen4VisionConfig {
 }
 
 /// Complete parsed configuration for a `qwen4_exp` checkpoint (`nvidia--` or `dealignai--`).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Qwen4ExpConfig {
     pub model_type: String,
     pub quant_algo: String,
@@ -136,6 +138,7 @@ pub struct Qwen4ExpConfig {
 
     pub special_tokens: Qwen4SpecialTokens,
     pub vision: Option<Qwen4VisionConfig>,
+    pub sampling_defaults: CheckpointSamplingDefaults,
 }
 
 /// One PLE n-gram embedding shard entry (supports both 1-file `nvidia--` and 10-file `dealignai--`).
@@ -180,7 +183,12 @@ impl Qwen4ExpConfig {
         } else {
             None
         };
-        Self::from_json_str(&text, index_json.as_ref())
+        let mut config = Self::from_json_str(&text, index_json.as_ref())?;
+        config.sampling_defaults = CheckpointSamplingDefaults::resolve_from_dir(model_dir)?;
+        if let Some(first_eos) = config.sampling_defaults.eos_token_ids.first().copied() {
+            config.special_tokens.eos_token_id = first_eos;
+        }
+        Ok(config)
     }
 
     /// Parse from raw `config.json` text and optional parsed `model.safetensors.index.json`.
@@ -262,15 +270,9 @@ impl Qwen4ExpConfig {
         let partial_rotary_factor = text_cfg
             .get("partial_rotary_factor")
             .or_else(|| rope_params.and_then(|rp| rp.get("partial_rotary_factor")))
-            .and_then(|value| value.as_f64())
-            .unwrap_or(0.25);
-        // Exact integer computation for `partial_rotary_factor = 0.25` (or general exact quartering)
-        // while still honoring arbitrary config values cleanly.
-        let rotary_dim = if partial_rotary_factor == 0.25 && head_dim % 4 == 0 {
-            head_dim / 4
-        } else {
-            (((head_dim as f64) * partial_rotary_factor).round() as u32).min(head_dim) & !1u32
-        };
+            .and_then(SamplingDecimal::from_json_value)
+            .unwrap_or_else(|| SamplingDecimal::new(25, 2));
+        let rotary_dim = compute_rotary_dim_exact(head_dim, partial_rotary_factor);
         let mrope_interleaved = rope_params
             .and_then(|rp| rp.get("mrope_interleaved"))
             .and_then(|value| value.as_bool())
@@ -374,6 +376,15 @@ impl Qwen4ExpConfig {
             })
         });
 
+        let max_position_embeddings = required_u32(text_cfg, "max_position_embeddings")?;
+        let sampling_defaults = CheckpointSamplingDefaults::resolve_from_sources(
+            None,
+            &[],
+            Some(&root),
+            None,
+            max_position_embeddings as u64,
+        );
+
         Ok(Self {
             model_type,
             quant_algo,
@@ -395,7 +406,7 @@ impl Qwen4ExpConfig {
             rope_theta_f32_bits: rope_theta_f32.to_bits(),
             mrope_interleaved,
             mrope_section,
-            max_position_embeddings: required_u32(text_cfg, "max_position_embeddings")?,
+            max_position_embeddings,
             indexer_budget: optional_u32(text_cfg, "indexer_budget", 2048),
             indexer_compress_ratio: optional_u32(text_cfg, "indexer_compress_ratio", 4),
             indexer_head_dim: optional_u32(text_cfg, "indexer_head_dim", 128),
@@ -439,6 +450,7 @@ impl Qwen4ExpConfig {
 
             special_tokens,
             vision,
+            sampling_defaults,
         })
     }
 
@@ -462,6 +474,35 @@ impl Qwen4ExpConfig {
     pub fn layer_has_ple(&self, layer_idx: usize) -> bool {
         self.ple_layer_indices_zero_based.contains(&layer_idx)
     }
+}
+
+/// Compute an even partial-RoPE dimension strictly in pure integer arithmetic (`Core Rule 14`):
+/// rounds `head_dim * partial_rotary_factor` to nearest-even in `u128`, clamps to `head_dim`,
+/// and clears bit 0 so rotary pairs remain even (`0` floating-point math).
+pub fn compute_rotary_dim_exact(head_dim: u32, partial_rotary_factor: SamplingDecimal) -> u32 {
+    let canonical = SamplingDecimal::new(
+        partial_rotary_factor.mantissa,
+        partial_rotary_factor.scale.min(SamplingDecimal::MAX_SCALE),
+    );
+    if head_dim == 0 || canonical.mantissa <= 0 {
+        return 0;
+    }
+    // `head_dim <= u32::MAX < 4.3e9` and `mantissa <= 10^18`, so `head_dim * mantissa < 4.3e27`.
+    // For `scale >= 29`, `head_dim * mantissa / 10^scale < 0.05 < 0.5`, which rounds strictly to 0.
+    if canonical.scale >= 29 {
+        return 0;
+    }
+    let denom = 10u128.pow(canonical.scale);
+    let num = (head_dim as u128) * (canonical.mantissa as u128);
+    let quot = num / denom;
+    let rem = num % denom;
+    let rounded = match rem.saturating_mul(2).cmp(&denom) {
+        Ordering::Greater => quot.saturating_add(1),
+        Ordering::Equal => quot.saturating_add(quot & 1),
+        Ordering::Less => quot,
+    };
+    let clamped = rounded.min(head_dim as u128) as u32;
+    clamped & !1u32
 }
 
 /// Detect whether `mtp.layers.0.mlp.experts` uses fused `BF16` (`dealignai--`) or
@@ -611,6 +652,31 @@ mod tests {
             assert_eq!(vis.depth, 27);
             assert_eq!(vis.head_dim, 72);
         }
+    }
+
+    #[test]
+    fn compute_rotary_dim_exact_pure_integer_cases() {
+        assert_eq!(compute_rotary_dim_exact(256, SamplingDecimal::new(25, 2)), 64);
+        assert_eq!(compute_rotary_dim_exact(128, SamplingDecimal::new(5, 1)), 64);
+        assert_eq!(compute_rotary_dim_exact(128, SamplingDecimal::ONE), 128);
+        assert_eq!(compute_rotary_dim_exact(128, SamplingDecimal::new(15, 1)), 128);
+        assert_eq!(
+            compute_rotary_dim_exact(128, SamplingDecimal::parse_str("0.3333333333333333").unwrap()),
+            42
+        );
+        // Exact tie `256 * 0.009765625 = 2.5` -> RNE rounds to even `2`, `& !1 = 2`.
+        assert_eq!(
+            compute_rotary_dim_exact(256, SamplingDecimal::parse_str("0.009765625").unwrap()),
+            2
+        );
+        // Tiny subnormal-scale factor (`scale >= 29`) never overflows `u128`.
+        assert_eq!(
+            compute_rotary_dim_exact(256, SamplingDecimal::parse_str("1e-35").unwrap()),
+            0
+        );
+        // Negative or zero factor clamps to 0.
+        assert_eq!(compute_rotary_dim_exact(256, SamplingDecimal::new(-25, 2)), 0);
+        assert_eq!(compute_rotary_dim_exact(256, SamplingDecimal::ZERO), 0);
     }
 
     #[test]

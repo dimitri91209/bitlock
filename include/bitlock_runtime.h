@@ -13,11 +13,13 @@
  *   execution engine exported by `engine/src/runtime/c_abi_exports.rs` (`libbitlock.so`):
  *     1. Backend preference enumeration (`BitLockBackendPref`).
  *     2. Fixed-size binary records and compile-time size/offset assertions
- *        (56-byte `BitLockRuntimeTelemetry` and 64-byte `BitLockModelRunnerInfo`).
+ *        (56-byte `BitLockRuntimeTelemetry`, 64-byte `BitLockModelRunnerInfo`, plus the shared
+ *        sampling ABI records in `include/bitlock_sampling_abi.h`: 16-byte `BitLockDecimal`,
+ *        120-byte `BitLockSamplingOptions`, and 168-byte `BitLockSamplingDefaults`).
  *     3. Opaque `BitLockModelRunner` handle.
  *     4. Thread-local error reporting (`bitlock_last_error`).
- *     5. Full-model runner lifecycle, metadata, telemetry, greedy generation, and decode
- *        benchmarking entrypoints (`bitlock_model_runner_*`).
+ *     5. Full-model runner lifecycle, metadata, sampling defaults, telemetry, greedy/stochastic
+ *        generation, and decode benchmarking entrypoints (`bitlock_model_runner_*`).
  *
  *   For the lower-level next-gen Vulkan C-ABI (`bitlock_nextgen_*`), see
  *   `include/bitlock_nextgen_runtime.h`.
@@ -39,6 +41,7 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include "bitlock_sampling_abi.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -52,7 +55,7 @@ extern "C" {
  * BitLockBackendPref — Hardware execution backend preference passed to
  * `bitlock_model_runner_create` and reported in `BitLockModelRunnerInfo.active_backend`.
  *
- * BitLock v0.6.0 executes on Vulkan 1.3+ (`BITLOCK_BACKEND_AUTO` resolves to
+ * BitLock executes on Vulkan 1.3+ (`BITLOCK_BACKEND_AUTO` resolves to
  * `BITLOCK_BACKEND_VULKAN`). Legacy CPU and HIP numeric codes are retained solely for
  * C-ABI enum value stability.
  *
@@ -244,6 +247,40 @@ int32_t bitlock_model_runner_generate_greedy(
     uint32_t use_graph,
     uint32_t* out_tokens,
     float* out_first_logits_f32_opt,
+    double* out_prefill_ms_opt,
+    double* out_decode_ms_opt
+);
+
+/*
+ * Copy the 168-byte resolved `BitLockSamplingDefaults` snapshot from `runner` into `*out_defaults`.
+ * Returns 0 on success or a negative error code on failure.
+ *
+ * Used by: `integrations/bitlock/engine_runner.py` and C/C++ callers.
+ * Calls: `engine/src/runtime/c_abi_exports.rs::bitlock_model_runner_sampling_defaults`.
+ */
+int32_t bitlock_model_runner_sampling_defaults(
+    const BitLockModelRunner* runner,
+    BitLockSamplingDefaults* out_defaults
+);
+
+/*
+ * Execute prompt prefill and GPU-resident greedy or stochastic autoregressive decoding using
+ * resolved checkpoint defaults merged with optional `options_opt` overrides.
+ * Writes `*out_token_count` generated token IDs (`<= max_new_tokens`) into `out_tokens`.
+ * Returns 0 on success or a negative error code on failure (inspect `bitlock_last_error()`).
+ *
+ * Used by: `integrations/bitlock/engine_runner.py` and C/C++ callers.
+ * Calls: `engine/src/runtime/c_abi_exports.rs::bitlock_model_runner_generate`.
+ */
+int32_t bitlock_model_runner_generate(
+    const BitLockModelRunner* runner,
+    const uint32_t* prompt_ids,
+    uint32_t prompt_len,
+    uint32_t max_new_tokens,
+    const BitLockSamplingOptions* options_opt,
+    uint32_t* out_tokens,
+    uint32_t* out_token_count,
+    uint32_t* out_finish_reason_opt,
     double* out_prefill_ms_opt,
     double* out_decode_ms_opt
 );

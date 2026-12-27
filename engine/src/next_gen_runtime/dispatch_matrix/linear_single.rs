@@ -110,7 +110,11 @@ pub fn record_linear_with_dtype(
                 act_dtype
             ));
         }
-        let out_stride_u32 = weight.orig_shape[0].div_ceil(2) as u32;
+        let out_stride_u32 = if out_dtype == NextGenDtype::Fp32 {
+            weight.orig_shape[0] as u32
+        } else {
+            weight.orig_shape[0].div_ceil(2) as u32
+        };
         let bias_arg = bias.map(|b| (b, 0u32));
         return if is_mode_a_draft {
             crate::next_gen_runtime::nvfp4_e2m1_delta4_scales::record_nvfp4_draft_n1(

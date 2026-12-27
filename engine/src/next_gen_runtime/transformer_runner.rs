@@ -13,6 +13,7 @@
 //!        speculative_burst, vulkan_context}`.
 
 use crate::backends::vulkan::allocator::VulkanDeviceBuffer;
+use crate::common::sampling_config::{CheckpointSamplingDefaults, SamplingParams};
 use crate::next_gen_runtime::abi::{
     clamp_burst_draft_k_for_remaining, FormatId, NextGenDtype, SpecControlState,
     NEXTGEN_STORAGE_FLAG_COOP_MAT, SPEC_COOLDOWN_PROBE_ACTIVE,
@@ -21,8 +22,9 @@ use crate::next_gen_runtime::backbone_ops::MoeRouterScoringMode;
 use crate::next_gen_runtime::buffer_arena::{LoadedNextGenWeight, NextGenModelArena};
 use crate::next_gen_runtime::dispatch_matrix::{record_linear_with_dtype, MatrixDispatchScratch};
 use crate::next_gen_runtime::embed_and_lm_head::{
-    record_embed_gather_bf16, record_lm_head_bitnest1r_flashprove_with_perm_bf16,
-    record_lm_head_exact_funnel_bf16, ExactFunnelScratch,
+    record_embed_gather_bf16, record_lm_head_bitnest1r_flashprove_topk_bf16,
+    record_lm_head_bitnest1r_flashprove_with_perm_bf16, record_lm_head_exact_funnel_bf16,
+    record_lm_head_exact_funnel_topk_bf16, ExactFunnelScratch,
 };
 use crate::next_gen_runtime::kv_cache::{gather_dense_kv_range, scatter_dense_kv_range};
 pub use crate::next_gen_runtime::model_families::config_and_weights::{
@@ -39,7 +41,15 @@ use crate::next_gen_runtime::multimodal_vlm::{VlmFrontend, VlmMediaInput};
 use crate::next_gen_runtime::nvfp4_hybrid_cpu_gpu::runner_integration::Nvfp4HybridRunnerState;
 use crate::next_gen_runtime::qwen4_config::Qwen4ExpConfig;
 use crate::next_gen_runtime::qwen4_layer_dispatch::Qwen4RuntimeState;
-use crate::next_gen_runtime::speculative_burst::SpecControlBuffers;
+use crate::next_gen_runtime::speculative_burst::{
+    run_direct_n1_async_ring, select_effective_draft_k_with_cap, SpecControlBuffers,
+};
+use crate::next_gen_runtime::stochastic_sampling::{
+    initialize_stochastic_request_on_gpu, patch_request_max_new_tokens_on_gpu,
+    record_sample_logits, record_spec_verify_reject_and_kv_rollback, CachedStochasticDecodeGraphs,
+    SampleLogitsPushConstants, SamplerEmitMode, SamplerInputDtype, StochasticSamplingScratch,
+    StochasticVerifyPushConstants,
+};
 use crate::next_gen_runtime::vulkan_context::{
     BufferBinding, NextGenCommandRecorder, NextGenVulkanContext,
 };
@@ -93,6 +103,10 @@ pub struct NextGenTransformerRunner {
     /// Optional autoloaded `qwen4_exp` (`Qwen3.8-Flash-Next-NVFP4`) runtime state (single entrypoint, `#1680`).
     pub qwen4_state: Option<Box<Qwen4RuntimeState>>,
     pub cached_graphs: Option<CachedDecodeGraphs>,
+    /// Lazily-allocated GPU stochastic sampling scratch (`None` on pure-greedy runs -> `0` overhead).
+    pub stochastic_scratch: Option<StochasticSamplingScratch>,
+    /// Lazily-recorded GPU stochastic decode graphs (`None` on pure-greedy runs -> `0` overhead).
+    pub cached_stochastic_graphs: Option<CachedStochasticDecodeGraphs>,
     pub max_seq_len: u32,
     pub max_batch_n: u32,
 }
@@ -258,8 +272,13 @@ impl NextGenTransformerRunner {
         } else {
             0
         };
-        let (spec_bufs, tail_word_off) =
-            SpecControlBuffers::allocate_with_tail_bytes(&ctx, max_seq_len, qk_tail_bytes)?;
+        let (spec_bufs, tail_word_off) = SpecControlBuffers::allocate_with_sampling_tail(
+            &ctx,
+            max_seq_len,
+            qk_tail_bytes,
+            config.vocab_size,
+            arena.lm_head_fiber_perm_buf.is_some(),
+        )?;
         let qk_norm_tail_word_off = if can_fuse_qknorm
             && (tail_word_off as usize)
                 .saturating_add(resolved.layers.len().saturating_mul(132))
@@ -427,6 +446,8 @@ impl NextGenTransformerRunner {
             nvfp4_hybrid,
             qwen4_state: None,
             cached_graphs: None,
+            stochastic_scratch: None,
+            cached_stochastic_graphs: None,
             max_seq_len,
             max_batch_n: effective_max_batch_n,
         };
@@ -479,6 +500,7 @@ impl NextGenTransformerRunner {
             is_universal_audio: false,
             vision_config: None,
             audio_config: None,
+            sampling_defaults: q4_cfg.sampling_defaults.clone(),
         };
         let arena_meta = NextGenModelArena {
             is_nextgen_quantized: qwen4.arena.is_nextgen_quantized,
@@ -488,6 +510,7 @@ impl NextGenTransformerRunner {
             weights: std::collections::HashMap::new(),
             shared_column_shifts: std::collections::HashMap::new(),
             lm_head_fiber_perm_buf: None,
+            lm_head_fiber_perm_host: None,
             lm_head_residual_norm_ceil_buf: None,
             lm_head_max_anchor_exp_buf: None,
         };
@@ -553,9 +576,40 @@ impl NextGenTransformerRunner {
             nvfp4_hybrid: None,
             qwen4_state: Some(Box::new(qwen4)),
             cached_graphs: None,
+            stochastic_scratch: None,
+            cached_stochastic_graphs: None,
             max_seq_len: eff_seq,
             max_batch_n: eff_batch,
         })
+    }
+
+    /// Return the checkpoint's resolved 4-tier [`CheckpointSamplingDefaults`].
+    #[inline]
+    pub fn sampling_defaults(&self) -> &CheckpointSamplingDefaults {
+        &self.config.sampling_defaults
+    }
+
+    /// Lazily allocate GPU stochastic sampling scratch buffers on the first non-greedy request
+    /// (`0` VRAM and `0` pipeline compilations on pure-greedy runs).
+    pub fn ensure_stochastic_sampling_scratch(&mut self) -> Result<(), String> {
+        if self.stochastic_scratch.is_some() {
+            return Ok(());
+        }
+        let vocab = self.config.vocab_size;
+        let perm_host = self.arena.lm_head_fiber_perm_host.as_deref();
+        let max_draft_k = if self.resolved.supports_mode_a_speculative {
+            self.max_batch_n.saturating_sub(1)
+        } else {
+            0
+        };
+        let scratch = StochasticSamplingScratch::allocate(
+            &self.ctx,
+            vocab,
+            max_draft_k,
+            perm_host,
+        )?;
+        self.stochastic_scratch = Some(scratch);
+        Ok(())
     }
 
     /// Record a complete, exact `BF16` forward pass for `n` tokens (`is_mode_a_draft` = Draft-only
@@ -573,6 +627,30 @@ impl NextGenTransformerRunner {
         is_mode_a_draft: bool,
         pos_override: Option<u32>,
     ) -> Result<(), String> {
+        self.record_forward_pass_for_mode(
+            rec,
+            token_ids_buf,
+            aux_word_offset,
+            n,
+            is_mode_a_draft,
+            false,
+            pos_override,
+        )
+    }
+
+    /// Same as [`Self::record_forward_pass`], selecting stochastic unseen-witness `ExactFunnel` /
+    /// `FlashProve` top-`K` lower-bound pruning when `is_stochastic == true`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn record_forward_pass_for_mode(
+        &mut self,
+        rec: &mut NextGenCommandRecorder<'_>,
+        token_ids_buf: BufferBinding,
+        aux_word_offset: u32,
+        n: u32,
+        is_mode_a_draft: bool,
+        is_stochastic: bool,
+        pos_override: Option<u32>,
+    ) -> Result<(), String> {
         self.mat_scratch.clear_stage_a_cache();
 
         // 1. Token embedding gather (`embed_gather.comp`, always exact Buffer 1 + Buffer 2) -> hidden_a_buf.
@@ -585,7 +663,7 @@ impl NextGenTransformerRunner {
             BufferBinding::whole(&self.hidden_a_buf),
             n,
         )?;
-        self.record_decoder_and_head(rec, n, is_mode_a_draft, pos_override)
+        self.record_decoder_and_head_for_mode(rec, n, is_mode_a_draft, is_stochastic, pos_override)
     }
 
     /// Execute the decoder stack + final norm starting from `self.hidden_a_buf` into
@@ -612,24 +690,28 @@ impl NextGenTransformerRunner {
     }
 
     /// Execute final `lm_head` on the first `n` rows of `self.hidden_b_buf` into
-    /// `self.funnel_scratch.draft_logits_buf` (and `argmax_tokens_buf` under ExactFunnel).
-    fn record_lm_head(
+    /// `self.funnel_scratch.draft_logits_buf` (and `argmax_tokens_buf` under greedy ExactFunnel).
+    fn record_lm_head_for_mode(
         &mut self,
         rec: &mut NextGenCommandRecorder<'_>,
         n: u32,
         is_mode_a_draft: bool,
+        is_stochastic: bool,
         seq_pos_binding: BufferBinding,
     ) -> Result<(), String> {
         let act_dtype = self.config.act_dtype;
         // 4. Final `lm_head`:
         //    - Mode-A Draft: Pass-1 Buffer-1-only draft logits into `funnel_scratch.draft_logits_buf`.
-        //    - Quantized with `BUF1_FLAG_HAS_FUNNEL_NORMS`: 4-step `ExactFunnel` (Pass-1/2/3).
+        //    - Quantized with `BUF1_FLAG_HAS_FUNNEL_NORMS` / `BITNEST_1R`: greedy top-1 or
+        //      stochastic unseen-witness top-`K` `ExactFunnel` / `FlashProve` (Pass-1/2/3).
         //    - Otherwise (Passthrough / no funnel norms): full linear `lm_head` -> `FP32` logits.
         self.mat_scratch.clear_stage_a_cache();
         let has_funnel = self.use_exact_funnel();
         if is_mode_a_draft {
             let draft_out_dtype = if self.use_bf16_draft_lm_head() {
                 NextGenDtype::Bf16
+            } else if is_stochastic && self.use_fp16_stochastic_draft_lm_head() {
+                NextGenDtype::Fp16
             } else {
                 NextGenDtype::Fp32
             };
@@ -647,34 +729,64 @@ impl NextGenTransformerRunner {
                 draft_out_dtype,
             )?;
         } else if self.use_bitnest1r_flashprove_lm_head() {
-            record_lm_head_bitnest1r_flashprove_with_perm_bf16(
-                &self.ctx,
-                rec,
-                &mut self.mat_scratch,
-                &self.funnel_scratch,
-                &self.resolved.lm_head,
-                BufferBinding::whole(self.arena.lm_head_residual_norm_ceil_buf.as_ref().unwrap()),
-                BufferBinding::whole(self.arena.lm_head_max_anchor_exp_buf.as_ref().unwrap()),
-                self.arena
-                    .lm_head_fiber_perm_buf
-                    .as_deref()
-                    .map(BufferBinding::whole),
-                BufferBinding::whole(&self.hidden_b_buf),
-                n,
-            )?;
+            if is_stochastic {
+                record_lm_head_bitnest1r_flashprove_topk_bf16(
+                    &self.ctx,
+                    rec,
+                    &mut self.mat_scratch,
+                    &self.funnel_scratch,
+                    &self.resolved.lm_head,
+                    BufferBinding::whole(self.arena.lm_head_residual_norm_ceil_buf.as_ref().unwrap()),
+                    BufferBinding::whole(self.arena.lm_head_max_anchor_exp_buf.as_ref().unwrap()),
+                    BufferBinding::whole(&self.spec_bufs.device_buf),
+                    self.spec_bufs.sampling_ctrl_word_off,
+                    BufferBinding::whole(&self.hidden_b_buf),
+                    n,
+                )?;
+            } else {
+                record_lm_head_bitnest1r_flashprove_with_perm_bf16(
+                    &self.ctx,
+                    rec,
+                    &mut self.mat_scratch,
+                    &self.funnel_scratch,
+                    &self.resolved.lm_head,
+                    BufferBinding::whole(self.arena.lm_head_residual_norm_ceil_buf.as_ref().unwrap()),
+                    BufferBinding::whole(self.arena.lm_head_max_anchor_exp_buf.as_ref().unwrap()),
+                    self.arena
+                        .lm_head_fiber_perm_buf
+                        .as_deref()
+                        .map(BufferBinding::whole),
+                    BufferBinding::whole(&self.hidden_b_buf),
+                    n,
+                )?;
+            }
         } else if has_funnel {
-            // Self-resetting ExactFunnel (`D-03`): handles all N >= 1 (Direct + batched Verify),
-            // 0 copy_buffer counter clears, vkCmdDispatchIndirect for Pass-3.
-            record_lm_head_exact_funnel_bf16(
-                &self.ctx,
-                rec,
-                &mut self.mat_scratch,
-                &self.funnel_scratch,
-                &self.resolved.lm_head,
-                BufferBinding::whole(&self.hidden_b_buf),
-                seq_pos_binding,
-                n,
-            )?;
+            if is_stochastic {
+                record_lm_head_exact_funnel_topk_bf16(
+                    &self.ctx,
+                    rec,
+                    &mut self.mat_scratch,
+                    &self.funnel_scratch,
+                    &self.resolved.lm_head,
+                    BufferBinding::whole(&self.hidden_b_buf),
+                    BufferBinding::whole(&self.spec_bufs.device_buf),
+                    self.spec_bufs.sampling_ctrl_word_off,
+                    n,
+                )?;
+            } else {
+                // Self-resetting ExactFunnel (`D-03`): handles all N >= 1 (Direct + batched Verify),
+                // 0 copy_buffer counter clears, vkCmdDispatchIndirect for Pass-3.
+                record_lm_head_exact_funnel_bf16(
+                    &self.ctx,
+                    rec,
+                    &mut self.mat_scratch,
+                    &self.funnel_scratch,
+                    &self.resolved.lm_head,
+                    BufferBinding::whole(&self.hidden_b_buf),
+                    seq_pos_binding,
+                    n,
+                )?;
+            }
         } else {
             record_linear_with_dtype(
                 &self.ctx,
@@ -695,11 +807,12 @@ impl NextGenTransformerRunner {
 
     /// Execute the decoder stack + final norm + `lm_head` starting from `self.hidden_a_buf`,
     /// routing cleanly to the active drop-in model-family decoder stack.
-    fn record_decoder_and_head(
+    fn record_decoder_and_head_for_mode(
         &mut self,
         rec: &mut NextGenCommandRecorder<'_>,
         n: u32,
         is_mode_a_draft: bool,
+        is_stochastic: bool,
         pos_override: Option<u32>,
     ) -> Result<(), String> {
         // Draft steps read/advance `draft_pos_buf` (`kv_len + d`); Verify/Direct read `SpecControlState.kv_len`.
@@ -709,7 +822,7 @@ impl NextGenTransformerRunner {
             BufferBinding::whole(&self.spec_bufs.device_buf)
         };
         self.record_decoder_stack(rec, n, is_mode_a_draft, pos_override, seq_pos_binding)?;
-        self.record_lm_head(rec, n, is_mode_a_draft, seq_pos_binding)
+        self.record_lm_head_for_mode(rec, n, is_mode_a_draft, is_stochastic, seq_pos_binding)
     }
 
     /// Deterministic `(val, min_idx)` greedy argmax over a single `FP32` logit row (`u32` bits).
@@ -770,6 +883,28 @@ impl NextGenTransformerRunner {
         prompt_ids: &[u32],
         start_kv_pos: u32,
         return_first_logits: bool,
+        vlm_media: Option<&VlmMediaInput>,
+        audio_mel: Option<&AudioMelInput>,
+        mrope_positions: Option<&[[u32; 3]]>,
+    ) -> Result<(u32, Option<Vec<f32>>), String> {
+        self.prefill_prompt_from_pos_with_media_impl(
+            prompt_ids,
+            start_kv_pos,
+            return_first_logits,
+            false,
+            vlm_media,
+            audio_mel,
+            mrope_positions,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn prefill_prompt_from_pos_with_media_impl(
+        &mut self,
+        prompt_ids: &[u32],
+        start_kv_pos: u32,
+        return_first_logits: bool,
+        gpu_stochastic: bool,
         vlm_media: Option<&VlmMediaInput>,
         audio_mel: Option<&AudioMelInput>,
         mrope_positions: Option<&[[u32; 3]]>,
@@ -909,7 +1044,9 @@ impl NextGenTransformerRunner {
                     2
                 };
                 let row_bytes = (self.config.hidden_size as u64) * elem_bytes;
-                let can_compact_last_row = n > 1 && (self.config.hidden_size & 1) == 0;
+                let can_compact_last_row = n > 1
+                    && (self.config.act_dtype == NextGenDtype::Fp32
+                        || (self.config.hidden_size & 1) == 0);
                 if can_compact_last_row {
                     rec.compute_to_transfer_barrier();
                     rec.copy_buffer(
@@ -928,9 +1065,64 @@ impl NextGenTransformerRunner {
                 0u32
             };
             if is_last_chunk {
-                self.record_lm_head(&mut rec, head_n, false, seq_pos_binding)?;
+                self.record_lm_head_for_mode(&mut rec, head_n, false, gpu_stochastic, seq_pos_binding)?;
             }
-            if is_last_chunk && use_gpu_argmax && !self.use_exact_funnel() {
+            if is_last_chunk && gpu_stochastic {
+                let vocab = self.config.vocab_size;
+                let last_row_idx = head_n.saturating_sub(1);
+                let scratch = self.stochastic_scratch.as_ref().ok_or_else(|| {
+                    "stochastic_scratch must be allocated before stochastic prefill".to_string()
+                })?;
+                let sample_pc = SampleLogitsPushConstants {
+                    vocab_size: vocab,
+                    raw_row_stride_u32: vocab,
+                    raw_base_word_off: last_row_idx.saturating_mul(vocab),
+                    q30_row_stride_u32: vocab,
+                    q30_base_word_off: 0,
+                    sampling_ctrl_word_off: self.spec_bufs.sampling_ctrl_word_off,
+                    out_token_word_off: 0,
+                    draft_step: 0,
+                    target_seq_pos_plus_one: 0,
+                };
+                record_sample_logits(
+                    &self.ctx,
+                    &mut rec,
+                    SamplerInputDtype::Fp32,
+                    self.arena
+                        .lm_head_fiber_perm_buf
+                        .as_deref()
+                        .map(BufferBinding::whole),
+                    SamplerEmitMode::VerifyQ30,
+                    BufferBinding::whole(&self.funnel_scratch.draft_logits_buf),
+                    scratch.logit_bias_binding(),
+                    scratch.recent_counts_binding(),
+                    BufferBinding::whole(&scratch.target_probs_q30_buf),
+                    seq_pos_binding,
+                    None,
+                    &sample_pc,
+                    1,
+                )?;
+                let verify_pc = StochasticVerifyPushConstants {
+                    vocab_size: vocab,
+                    row_stride_u32: vocab,
+                    burst_draft_k: 0,
+                    max_ring_tokens: self.spec_bufs.max_output_tokens,
+                    sampling_ctrl_word_off: self.spec_bufs.sampling_ctrl_word_off,
+                    threshold_cfg_packed: 0,
+                    gdn_conv_parity_word_off: 0,
+                    reserved_zero: 0,
+                };
+                record_spec_verify_reject_and_kv_rollback(
+                    &self.ctx,
+                    &mut rec,
+                    BufferBinding::whole(&scratch.target_probs_q30_buf),
+                    None,
+                    scratch.recent_counts_binding(),
+                    scratch.inv_fiber_perm_binding(),
+                    &self.spec_bufs,
+                    &verify_pc,
+                )?;
+            } else if is_last_chunk && use_gpu_argmax && !self.use_exact_funnel() {
                 self.record_argmax_f32_rows(
                     &mut rec,
                     BufferBinding::whole(&self.funnel_scratch.argmax_tokens_buf),
@@ -1059,6 +1251,10 @@ impl NextGenTransformerRunner {
             self.ctx.submit_and_wait(&graph)?;
 
             if is_last_chunk {
+                if gpu_stochastic {
+                    let shadow = self.spec_bufs.read_shadow()?;
+                    return Ok((shadow.draft_tokens[0], None));
+                }
                 let vocab = self.config.vocab_size as usize;
                 let last_row_off = ((head_n as usize) - 1) * vocab * 4;
                 if use_gpu_argmax {
@@ -1075,10 +1271,7 @@ impl NextGenTransformerRunner {
                             vocab * 4,
                         )?;
                         let bits: &[u32] = bytemuck::cast_slice(&raw);
-                        if let Some(perm_buf) = self.arena.lm_head_fiber_perm_buf.as_ref() {
-                            let perm_raw =
-                                self.ctx.download_from_device(perm_buf, 0, vocab * 4)?;
-                            let perm: &[u32] = bytemuck::cast_slice(&perm_raw);
+                        if let Some(perm) = self.arena.lm_head_fiber_perm_host.as_deref() {
                             let mut unpermuted = vec![0.0f32; vocab];
                             for (row_idx, &bit_val) in bits.iter().enumerate() {
                                 let orig_tok = perm.get(row_idx).copied().unwrap_or(row_idx as u32) as usize;
@@ -1180,7 +1373,7 @@ impl NextGenTransformerRunner {
         let (first_tok, first_logits) =
             self.prefill_prompt_from_pos_with_logits(prompt_ids, 0, return_first_logits)?;
         generated.push(first_tok);
-        if first_tok == self.config.eos_token_id || max_new_tokens == 1 {
+        if max_new_tokens == 1 {
             return Ok((generated, 0.0, first_logits));
         }
 
@@ -1193,13 +1386,7 @@ impl NextGenTransformerRunner {
         let mut decode_steps: u32 = 0;
 
         while (generated.len() as u32) < max_new_tokens {
-            if let Some(mp_buf) = &self.mrope_pos_buf {
-                let rope_pos =
-                    crate::next_gen_runtime::qwen4_vision::apply_rope_delta(kv_pos, self.rope_delta);
-                let mrope_words = [rope_pos, rope_pos, rope_pos, rope_pos];
-                self.ctx
-                    .upload_into_device(mp_buf, 0, bytemuck::cast_slice(&mrope_words))?;
-            }
+            self.upload_eager_decode_mrope_pos(kv_pos)?;
             io_host.write_host_bytes(bytemuck::bytes_of(&cur_tok))?;
             let ctx = Arc::clone(&self.ctx);
             let mut rec = ctx.begin_recording(true)?;
@@ -1242,9 +1429,6 @@ impl NextGenTransformerRunner {
             decode_steps += 1;
             kv_pos += 1;
             cur_tok = next_tok;
-            if next_tok == self.config.eos_token_id {
-                break;
-            }
         }
         let elapsed_s = t0.elapsed().as_secs_f64();
         let tok_s = if elapsed_s > 0.0 {
@@ -1253,6 +1437,19 @@ impl NextGenTransformerRunner {
             0.0
         };
         Ok((generated, tok_s, first_logits))
+    }
+
+    /// Upload `[kv_pos, rope_pos, rope_pos, rope_pos]` to `self.mrope_pos_buf` for a single eager
+    /// decode step (`Core Rule 2`): word `0` MUST be physical KV-cache slot `kv_pos`, while words
+    /// `1..4` carry the `rope_delta`-shifted uniform 3D M-RoPE position.
+    #[inline]
+    fn upload_eager_decode_mrope_pos(&self, kv_pos: u32) -> Result<(), String> {
+        if let Some(mp_buf) = &self.mrope_pos_buf {
+            let mrope_words = build_eager_decode_mrope_words(kv_pos, self.rope_delta);
+            self.ctx
+                .upload_into_device(mp_buf, 0, bytemuck::cast_slice(&mrope_words))?;
+        }
+        Ok(())
     }
 
     /// Whether this runner loaded a vision frontend (`VlmFrontend`).
@@ -1323,21 +1520,13 @@ impl NextGenTransformerRunner {
             if start_kv_pos != 0 || vlm_media.is_some() || audio_mel.is_some() || mrope_positions.is_some() {
                 return Err("qwen4_exp streaming currently supports text-only start_kv_pos=0".to_string());
             }
-            let (toks, tok_s) = q4.prefill_and_generate_greedy(prompt_ids, max_new_tokens)?;
-            let mut finish = FinishReason::Length;
-            let mut emitted = Vec::with_capacity(toks.len());
-            for tok in toks {
-                if eos_token_ids.contains(&tok) || tok == self.config.eos_token_id {
-                    finish = FinishReason::Stop;
-                    break;
-                }
-                emitted.push(tok);
-                if !on_token(tok) {
-                    finish = FinishReason::Abort;
-                    break;
-                }
-            }
-            return Ok((emitted, 0.0, tok_s, finish));
+            return q4.prefill_and_generate_greedy_stream(
+                prompt_ids,
+                max_new_tokens,
+                eos_token_ids,
+                cancel_flag,
+                on_token,
+            );
         }
         let t_pre = std::time::Instant::now();
         let (first_tok, _) = self.prefill_prompt_from_pos_with_media(
@@ -1382,13 +1571,7 @@ impl NextGenTransformerRunner {
                 finish_reason = FinishReason::Length;
                 break;
             }
-            if let Some(mp_buf) = &self.mrope_pos_buf {
-                let rope_pos =
-                    crate::next_gen_runtime::qwen4_vision::apply_rope_delta(kv_pos, self.rope_delta);
-                let mrope_words = [rope_pos, rope_pos, rope_pos, rope_pos];
-                self.ctx
-                    .upload_into_device(mp_buf, 0, bytemuck::cast_slice(&mrope_words))?;
-            }
+            self.upload_eager_decode_mrope_pos(kv_pos)?;
             io_host.write_host_bytes(bytemuck::bytes_of(&cur_tok))?;
             let ctx = Arc::clone(&self.ctx);
             let mut rec = ctx.begin_recording(true)?;
@@ -1444,19 +1627,27 @@ impl NextGenTransformerRunner {
         Ok((generated, prefill_ms, decode_ms, finish_reason))
     }
 
-    /// Streaming stochastic decode (`temperature`, `top_p`, `top_k`, `min_p`, `repetition_penalty`,
-    /// deterministic `SplitMix64` `seed`) backed by `qwen4_sampling_ops` (`L6`, `§6.4`).
-    /// Delegates untouched to the exact greedy fast path whenever `sampling.is_pure_greedy()`.
+    /// Unified GPU-resident streaming generation (`greedy` and `stochastic`, `eager`, `use_graph`
+    /// `2`-deep async timeline ring, and `use_self_spec` coupled self-speculative burst).
+    ///
+    /// - When `sampling.is_pure_greedy_with_bias(has_logit_bias)` holds, routes straight to the
+    ///   unmodified pure-greedy fast path with `0` extra `VkBuffer`s, `0` extra dispatches, and
+    ///   `0.0%` overhead.
+    /// - Otherwise, seeds GPU `seen_token_bitmap`, optional `seen_row_bitmap`, optional
+    ///   `recent_counts_buf`, and sparse `logit_bias_buf` from `full_prompt_ids[0..prompt_len]`
+    ///   (preserving Turn `2+` KV disk-cache history!), prefilling only `&full_prompt_ids[kv_prefix_len..]`,
+    ///   and samples `100%` in VRAM (`0` per-token full-vocab D2H downloads).
     #[allow(clippy::too_many_arguments)]
-    pub fn generate_sampled_stream_with_media<F>(
+    pub fn generate_with_sampling_stream<F>(
         &mut self,
-        prompt_ids: &[u32],
-        start_kv_pos: u32,
+        full_prompt_ids: &[u32],
+        kv_prefix_len: u32,
         max_new_tokens: u32,
         eos_token_ids: &[u32],
         use_graph: bool,
         use_self_spec: bool,
-        sampling: &crate::next_gen_runtime::qwen4_sampling_ops::StochasticSamplingParams,
+        sampling: &SamplingParams,
+        logit_bias: Option<&[(u32, f32)]>,
         vlm_media: Option<&VlmMediaInput>,
         audio_mel: Option<&AudioMelInput>,
         mrope_positions: Option<&[[u32; 3]]>,
@@ -1467,11 +1658,29 @@ impl NextGenTransformerRunner {
         F: FnMut(u32) -> bool,
     {
         sampling.validate()?;
-        if sampling.is_pure_greedy() {
-            return if use_graph {
+        if full_prompt_ids.is_empty() {
+            return Err("full_prompt_ids cannot be empty".to_string());
+        }
+        let prefix_usize = kv_prefix_len as usize;
+        if prefix_usize >= full_prompt_ids.len() {
+            return Err(format!(
+                "kv_prefix_len {} must be strictly less than full_prompt_ids.len() {}",
+                kv_prefix_len,
+                full_prompt_ids.len()
+            ));
+        }
+        let tail_ids = &full_prompt_ids[prefix_usize..];
+        let has_logit_bias = logit_bias.is_some_and(|entries| !entries.is_empty());
+
+        if sampling.is_pure_greedy_with_bias(has_logit_bias) {
+            let greedy_graph = use_graph
+                && mrope_positions.is_none()
+                && vlm_media.is_none()
+                && (kv_prefix_len == 0 || self.rope_delta == 0);
+            return if greedy_graph {
                 self.generate_greedy_graphed_stream_with_media(
-                    prompt_ids,
-                    start_kv_pos,
+                    tail_ids,
+                    kv_prefix_len,
                     max_new_tokens,
                     use_self_spec,
                     eos_token_ids,
@@ -1483,8 +1692,8 @@ impl NextGenTransformerRunner {
                 )
             } else {
                 self.generate_greedy_eager_stream_with_media(
-                    prompt_ids,
-                    start_kv_pos,
+                    tail_ids,
+                    kv_prefix_len,
                     max_new_tokens,
                     eos_token_ids,
                     vlm_media,
@@ -1502,81 +1711,66 @@ impl NextGenTransformerRunner {
             return Ok((Vec::new(), 0.0, 0.0, FinishReason::Abort));
         }
         if let Some(ref mut q4) = self.qwen4_state {
-            if start_kv_pos != 0 || vlm_media.is_some() || audio_mel.is_some() || mrope_positions.is_some() {
-                return Err("qwen4_exp stochastic streaming currently supports text-only start_kv_pos=0".to_string());
+            if kv_prefix_len != 0
+                || vlm_media.is_some()
+                || audio_mel.is_some()
+                || mrope_positions.is_some()
+            {
+                return Err(
+                    "qwen4_exp stochastic streaming currently supports text-only kv_prefix_len=0"
+                        .to_string(),
+                );
             }
-            if prompt_ids.is_empty() {
-                return Err("prompt_ids cannot be empty".to_string());
-            }
-            q4.reset_state()?;
-            let mut seen_tokens: Vec<u32> = prompt_ids.to_vec();
-            let mut prev = [-1i64, -1i64];
-            let t_pre = std::time::Instant::now();
-            let mut last_logits = Vec::new();
-            for (idx, &tok) in prompt_ids.iter().enumerate() {
-                if idx + 1 == prompt_ids.len() {
-                    let (_g, lg) = q4.decode_next_token_logits(tok, prev, idx as u32)?;
-                    last_logits = lg;
-                } else {
-                    let _ = q4.decode_next_token_greedy(tok, prev, idx as u32)?;
-                }
-                prev = [prev[1], tok as i64];
-            }
-            let prefill_ms = t_pre.elapsed().as_secs_f64() * 1000.0;
-            let mut pos = prompt_ids.len() as u32;
-            let mut generated = Vec::with_capacity(max_new_tokens as usize);
-            let t_dec = std::time::Instant::now();
-            let mut finish = FinishReason::Length;
-            for step in 0..max_new_tokens {
-                if cancel_flag.is_some_and(|f| f.load(Ordering::Relaxed)) {
-                    finish = FinishReason::Abort;
-                    break;
-                }
-                let next_tok = sampling.sample_from_f32_logits_cpu(&last_logits, pos, &seen_tokens);
-                generated.push(next_tok);
-                seen_tokens.push(next_tok);
-                let keep = on_token(next_tok);
-                if eos_token_ids.contains(&next_tok) || next_tok == self.config.eos_token_id {
-                    finish = FinishReason::Stop;
-                    break;
-                }
-                if !keep {
-                    finish = FinishReason::Abort;
-                    break;
-                }
-                if step + 1 < max_new_tokens {
-                    let (_g, lg) = q4.decode_next_token_logits(next_tok, prev, pos)?;
-                    last_logits = lg;
-                    prev = [prev[1], next_tok as i64];
-                    pos += 1;
-                }
-            }
-            let dec_ms = t_dec.elapsed().as_secs_f64() * 1000.0;
-            return Ok((generated, prefill_ms, dec_ms, finish));
+            return q4.prefill_and_generate_with_sampling(
+                full_prompt_ids,
+                max_new_tokens,
+                eos_token_ids,
+                sampling,
+                logit_bias,
+                cancel_flag,
+                on_token,
+            );
         }
 
-        let mut seen_tokens: Vec<u32> = prompt_ids.to_vec();
+        let end_prompt_pos = full_prompt_ids.len() as u32;
+        self.ensure_stochastic_sampling_scratch()?;
+        initialize_stochastic_request_on_gpu(
+            &self.ctx,
+            self.stochastic_scratch.as_mut().unwrap(),
+            &self.spec_bufs,
+            full_prompt_ids,
+            sampling,
+            logit_bias,
+            self.config.vocab_size,
+            max_new_tokens.max(1),
+            eos_token_ids,
+            eos_token_ids.is_empty(),
+        )?;
+        // Pre-set `kv_len = end_prompt_pos - 1` so `spec_verify_reject_and_kv_rollback(k = 0)`
+        // samples `first_tok` at exact `abs_pos = kv_len + 1 == full_prompt_ids.len()`, commits
+        // `first_tok` into `seen_token_bitmap` / `seen_row_bitmap` / `recent_counts_buf`, and
+        // advances `kv_len` to `end_prompt_pos` in one GPU submission (`0` full-vocab D2H).
+        let prefill_spec_state =
+            SpecControlState::new_after_prefill(end_prompt_pos.saturating_sub(1), 0, 0);
+        self.spec_bufs.initialize(&self.ctx, &prefill_spec_state)?;
+
         let t_pre = std::time::Instant::now();
-        let (_greedy_first, first_logits_opt) = self.prefill_prompt_from_pos_with_media(
-            prompt_ids,
-            start_kv_pos,
+        let (first_tok, _) = self.prefill_prompt_from_pos_with_media_impl(
+            tail_ids,
+            kv_prefix_len,
+            false,
             true,
             vlm_media,
             audio_mel,
             mrope_positions,
         )?;
         let prefill_ms = t_pre.elapsed().as_secs_f64() * 1000.0;
-        let first_logits = first_logits_opt
-            .ok_or_else(|| "stochastic prefill did not return full-vocab logits".to_string())?;
         if cancel_flag.is_some_and(|f| f.load(Ordering::Relaxed)) {
             return Ok((Vec::new(), prefill_ms, 0.0, FinishReason::Abort));
         }
 
-        let mut kv_pos = start_kv_pos.saturating_add(prompt_ids.len() as u32);
-        let first_tok = sampling.sample_from_f32_logits_cpu(&first_logits, kv_pos, &seen_tokens);
         let mut generated = Vec::with_capacity(max_new_tokens as usize);
         generated.push(first_tok);
-        seen_tokens.push(first_tok);
         let keep = on_token(first_tok);
         if eos_token_ids.contains(&first_tok) {
             return Ok((generated, prefill_ms, 0.0, FinishReason::Stop));
@@ -1588,42 +1782,87 @@ impl NextGenTransformerRunner {
             return Ok((generated, prefill_ms, 0.0, FinishReason::Length));
         }
 
-        let mut cur_tok = first_tok;
-        let tok_dev = self.ctx.allocator.alloc_device_buffer(256)?;
-        let vocab = self.config.vocab_size as usize;
-        let perm_opt = if let Some(perm_buf) = self.arena.lm_head_fiber_perm_buf.as_ref() {
-            let perm_raw = self.ctx.download_from_device(perm_buf, 0, vocab * 4)?;
-            Some(bytemuck::cast_slice::<u8, u32>(&perm_raw).to_vec())
-        } else {
-            None
+        let seq_room = self.max_seq_len.saturating_sub(end_prompt_pos);
+        let target = (max_new_tokens - 1)
+            .min(seq_room)
+            .min(self.spec_bufs.max_output_tokens);
+        if target == 0 {
+            return Ok((generated, prefill_ms, 0.0, FinishReason::Length));
+        }
+
+        let effective_use_graph = use_graph && self.rope_delta == 0;
+        let effective_use_self_spec =
+            effective_use_graph && use_self_spec && self.resolved.supports_mode_a_speculative;
+        let decode_spec_state = self.initial_spec_control_state(
+            end_prompt_pos,
+            first_tok,
+            effective_use_self_spec,
+        );
+        self.spec_bufs.initialize(&self.ctx, &decode_spec_state)?;
+        patch_request_max_new_tokens_on_gpu(&self.ctx, &self.spec_bufs, target)?;
+
+        if effective_use_graph {
+            self.ensure_cached_stochastic_decode_graphs()?;
+            let t0 = std::time::Instant::now();
+            let finish_reason = self.run_cached_graph_stream_loop(
+                true,
+                target,
+                eos_token_ids,
+                cancel_flag,
+                &mut generated,
+                &mut on_token,
+            )?;
+            let decode_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            return Ok((generated, prefill_ms, decode_ms, finish_reason));
+        }
+
+        // GPU-resident eager `N = 1` stochastic loop (`--no-graph` or multimodal `rope_delta != 0`;
+        // `0` full-vocab logit D2H downloads, reads `4 B` token from `160 B` coherent `host_shadow`).
+        let vocab = self.config.vocab_size;
+        let sampling_ctrl_word_off = self.spec_bufs.sampling_ctrl_word_off;
+        let (target_probs_binding, recent_counts_binding, logit_bias_binding, inv_fiber_perm_binding) =
+        {
+            let scratch = self.stochastic_scratch.as_ref().unwrap();
+            (
+                BufferBinding::whole(&scratch.target_probs_q30_buf),
+                scratch.recent_counts_binding(),
+                scratch.logit_bias_binding(),
+                scratch.inv_fiber_perm_binding(),
+            )
         };
-        let need_full_override =
-            self.use_exact_funnel() || self.use_bitnest1r_flashprove_lm_head();
-        let s8_lm_head_b1 = self.resolved.lm_head.buf1_header.filter(|h| {
-            h.format_id == FormatId::Bf16ChainedPopcount12OctDirect.as_u32()
-                && (h.flags & crate::next_gen_runtime::abi::BUF1_FLAG_PLANE_A_IS_S8) != 0
-        });
-        let full_surv_buf_opt = if need_full_override && s8_lm_head_b1.is_some() {
-            let mut surv_words = vec![0u32; 16 + 16 + vocab];
-            surv_words[16 + 4] = vocab as u32;
-            for row_idx in 0..vocab {
-                surv_words[16 + 16 + row_idx] = row_idx as u32;
-            }
-            let buf = self
-                .ctx
-                .allocator
-                .alloc_device_buffer(((16 + 16 + vocab) * 4).max(256))?;
-            self.ctx
-                .upload_into_device(&buf, 0, bytemuck::cast_slice(&surv_words))?;
-            Some(buf)
-        } else {
-            None
+        let fiber_perm_binding = self
+            .arena
+            .lm_head_fiber_perm_buf
+            .as_deref()
+            .map(BufferBinding::whole);
+        let spec_binding = BufferBinding::whole(&self.spec_bufs.device_buf);
+        let raw_logits_binding = BufferBinding::whole(&self.funnel_scratch.draft_logits_buf);
+        let sample_pc = SampleLogitsPushConstants {
+            vocab_size: vocab,
+            raw_row_stride_u32: vocab,
+            raw_base_word_off: 0,
+            q30_row_stride_u32: vocab,
+            q30_base_word_off: 0,
+            sampling_ctrl_word_off,
+            out_token_word_off: 0,
+            draft_step: 0,
+            target_seq_pos_plus_one: 0,
+        };
+        let verify_pc = StochasticVerifyPushConstants {
+            vocab_size: vocab,
+            row_stride_u32: vocab,
+            burst_draft_k: 0,
+            max_ring_tokens: self.spec_bufs.max_output_tokens,
+            sampling_ctrl_word_off,
+            threshold_cfg_packed: 0,
+            gdn_conv_parity_word_off: 0,
+            reserved_zero: 0,
         };
 
-        let mut logits_f32 = vec![0.0f32; vocab];
+        let mut kv_pos = end_prompt_pos;
         let t0 = std::time::Instant::now();
         let mut finish_reason = FinishReason::Length;
-        while (generated.len() as u32) < max_new_tokens {
+        for _ in 0..target {
             if cancel_flag.is_some_and(|f| f.load(Ordering::Relaxed)) {
                 finish_reason = FinishReason::Abort;
                 break;
@@ -1632,132 +1871,52 @@ impl NextGenTransformerRunner {
                 finish_reason = FinishReason::Length;
                 break;
             }
-            self.ctx
-                .upload_into_device(&tok_dev, 0, bytemuck::bytes_of(&cur_tok))?;
-            if let Some(mp_buf) = &self.mrope_pos_buf {
-                let rope_pos =
-                    crate::next_gen_runtime::qwen4_vision::apply_rope_delta(kv_pos, self.rope_delta);
-                let mrope_words = [rope_pos, rope_pos, rope_pos, rope_pos];
-                self.ctx
-                    .upload_into_device(mp_buf, 0, bytemuck::cast_slice(&mrope_words))?;
-            }
+            self.upload_eager_decode_mrope_pos(kv_pos)?;
             let ctx = Arc::clone(&self.ctx);
             let mut rec = ctx.begin_recording(true)?;
-            self.record_forward_pass(
+            self.record_forward_pass_for_mode(
                 &mut rec,
-                BufferBinding::whole(&tok_dev),
-                0,
+                spec_binding,
+                7,
                 1,
                 false,
+                true,
                 Some(kv_pos),
             )?;
-            if need_full_override {
-                rec.compute_barrier();
-                self.mat_scratch.clear_stage_a_cache();
-                if let (Some(b1), Some(surv_buf)) = (s8_lm_head_b1, full_surv_buf_opt.as_ref()) {
-                    let shift_binding = self
-                        .resolved
-                        .lm_head
-                        .column_shift_buf
-                        .as_deref()
-                        .map(BufferBinding::whole);
-                    let (act_b1_off, act_xt_off) =
-                        crate::next_gen_runtime::dispatch_matrix::record_stage_a_bf16(
-                            &self.ctx,
-                            &mut rec,
-                            &mut self.mat_scratch,
-                            BufferBinding::whole(&self.hidden_b_buf),
-                            shift_binding,
-                            1,
-                            b1.orig_k,
-                            false,
-                            false,
-                        )?;
-                    let mut pc_p3 = crate::next_gen_runtime::abi::MatrixPushConstants::from_headers(
-                        &b1,
-                        self.resolved.lm_head.buf2_header.as_ref(),
-                        1,
-                        self.config.act_dtype,
-                        NextGenDtype::Fp32,
-                    );
-                    pc_p3.act_b1_or_rem_u32 = act_b1_off;
-                    pc_p3.act_xt_u32 = act_xt_off;
-                    pc_p3.num_experts_or_survivors = (vocab as u32).saturating_add(16);
-                    pc_p3.flags |= crate::next_gen_runtime::abi::PC_FLAG_IS_FUNNEL_PASS3;
-                    let p3_wg = self
-                        .ctx
-                        .base_spec
-                        .subgroup_size
-                        .saturating_mul(4)
-                        .clamp(64, 128)
-                        .min(self.ctx.caps.max_compute_work_group_invocations.max(64));
-                    let p3_pipe = self.ctx.load_pipeline(
-                        "funnel_pass3_survivors",
-                        crate::next_gen_runtime::abi::NextGenLayoutKind::LayoutB,
-                        Some(p3_wg),
-                    )?;
-                    let p3_bindings = [
-                        BufferBinding::whole(&self.resolved.lm_head.weight_buf1),
-                        self.resolved
-                            .lm_head
-                            .weight_buf2
-                            .as_deref()
-                            .map(BufferBinding::whole)
-                            .unwrap_or_else(|| self.ctx.dummy_binding()),
-                        BufferBinding::whole(&self.mat_scratch.sliced_act_buf),
-                        self.ctx.dummy_binding(),
-                        BufferBinding::whole(&self.funnel_scratch.draft_logits_buf),
-                        BufferBinding::whole(surv_buf),
-                    ];
-                    rec.compute_barrier();
-                    rec.dispatch(&p3_pipe, &p3_bindings, &pc_p3, vocab as u32, 1, 1)?;
-                } else {
-                    record_linear_with_dtype(
-                        &self.ctx,
-                        &mut rec,
-                        &mut self.mat_scratch,
-                        &self.resolved.lm_head,
-                        BufferBinding::whole(&self.hidden_b_buf),
-                        None,
-                        BufferBinding::whole(&self.funnel_scratch.draft_logits_buf),
-                        1,
-                        false,
-                        self.config.act_dtype,
-                        NextGenDtype::Fp32,
-                    )?;
-                }
-            }
+            record_sample_logits(
+                &self.ctx,
+                &mut rec,
+                SamplerInputDtype::Fp32,
+                fiber_perm_binding,
+                SamplerEmitMode::VerifyQ30,
+                raw_logits_binding,
+                logit_bias_binding,
+                recent_counts_binding,
+                target_probs_binding,
+                spec_binding,
+                None,
+                &sample_pc,
+                1,
+            )?;
+            record_spec_verify_reject_and_kv_rollback(
+                &self.ctx,
+                &mut rec,
+                target_probs_binding,
+                None,
+                recent_counts_binding,
+                inv_fiber_perm_binding,
+                &self.spec_bufs,
+                &verify_pc,
+            )?;
             let graph = rec.finish()?;
             self.ctx.submit_and_wait(&graph)?;
 
-            let raw = self.ctx.download_from_device(
-                &self.funnel_scratch.draft_logits_buf,
-                0,
-                vocab * 4,
-            )?;
-            let bits: &[u32] = bytemuck::cast_slice(&raw);
-            if let Some(ref perm) = perm_opt {
-                logits_f32.fill(f32::NEG_INFINITY);
-                for (row_idx, &bit_val) in bits.iter().enumerate() {
-                    let orig_tok = perm.get(row_idx).copied().unwrap_or(row_idx as u32) as usize;
-                    if orig_tok < vocab {
-                        logits_f32[orig_tok] = f32::from_bits(bit_val);
-                    }
-                }
-            } else {
-                for (dst, &b) in logits_f32.iter_mut().zip(bits.iter()) {
-                    *dst = f32::from_bits(b);
-                }
-            }
-
-            let next_tok =
-                sampling.sample_from_f32_logits_cpu(&logits_f32, kv_pos + 1, &seen_tokens);
+            let shadow = self.spec_bufs.read_shadow()?;
+            let next_tok = shadow.draft_tokens[0];
             generated.push(next_tok);
-            seen_tokens.push(next_tok);
             kv_pos += 1;
-            cur_tok = next_tok;
             let keep_going = on_token(next_tok);
-            if eos_token_ids.contains(&next_tok) {
+            if eos_token_ids.contains(&next_tok) || shadow.eos_hit != 0 {
                 finish_reason = FinishReason::Stop;
                 break;
             }
@@ -1811,7 +1970,7 @@ impl NextGenTransformerRunner {
         self.ensure_cached_decode_graphs()?;
         let (first_tok, first_logits) =
             self.prefill_prompt_from_pos_with_logits(prompt_ids, 0, return_first_logits)?;
-        if first_tok == self.config.eos_token_id || max_new_tokens == 1 {
+        if max_new_tokens == 1 {
             return Ok((vec![first_tok], 0.0, first_logits));
         }
         let state =
@@ -1827,29 +1986,15 @@ impl NextGenTransformerRunner {
                 let mut st = self.spec_bufs.read_shadow()?;
                 let target = max_new_tokens - 1;
                 if st.eos_hit == 0 && st.generated_count < target {
-                    // 2-deep async timeline ring: hides per-token host-GPU sync bubbles on Mode-B decode.
-                    // `spec_verify_and_kv_rollback.comp` exits immediately when `eos_hit != 0 || gen_cnt >= max_gen`,
-                    // and `submitted <= target` guarantees `kv_len` never exceeds `prompt_len + max_new_tokens`.
-                    let mut submitted = 0u32;
-                    let mut prev_tl: Option<u64> = None;
-                    while submitted < target {
-                        let tl = self.ctx.submit_async_after(cmd_direct_n1, prev_tl)?;
-                        submitted += 1;
-                        if let Some(p) = prev_tl {
-                            self.ctx.wait_timeline(p)?;
-                            st = self.spec_bufs.read_shadow()?;
-                            if st.eos_hit != 0 || st.generated_count >= target {
-                                self.ctx.wait_timeline(tl)?;
-                                prev_tl = None;
-                                break;
-                            }
-                        }
-                        prev_tl = Some(tl);
-                    }
-                    if let Some(last_tl) = prev_tl {
-                        self.ctx.wait_timeline(last_tl)?;
-                    }
-                    st = self.spec_bufs.read_shadow()?;
+                    let outcome = run_direct_n1_async_ring(
+                        &self.ctx,
+                        cmd_direct_n1,
+                        &self.spec_bufs,
+                        target,
+                        st,
+                        |completed| Ok(completed.eos_hit != 0 || completed.generated_count >= target),
+                    )?;
+                    st = outcome.final_state;
                 }
                 let emit_len = st.generated_count.min(target);
                 self.spec_bufs.download_output_tokens(&self.ctx, emit_len)?
@@ -1977,200 +2122,245 @@ impl NextGenTransformerRunner {
             self.initial_spec_control_state(end_prompt_pos, first_tok, enable_speculative);
         self.spec_bufs.initialize(&self.ctx, &state_init)?;
 
+        let t0 = std::time::Instant::now();
+        let finish_reason = self.run_cached_graph_stream_loop(
+            false,
+            target,
+            eos_token_ids,
+            cancel_flag,
+            &mut generated,
+            &mut on_token,
+        )?;
+        let decode_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        Ok((generated, prefill_ms, decode_ms, finish_reason))
+    }
+
+    /// Shared `2`-deep async timeline ring + adaptive self-speculative burst drain loop (`Core Rule 2`),
+    /// driving either `self.cached_graphs` (`use_stochastic_graphs == false`) or
+    /// `self.cached_stochastic_graphs` (`use_stochastic_graphs == true`).
+    fn run_cached_graph_stream_loop<F>(
+        &self,
+        use_stochastic_graphs: bool,
+        target: u32,
+        eos_token_ids: &[u32],
+        cancel_flag: Option<&AtomicBool>,
+        generated: &mut Vec<u32>,
+        on_token: &mut F,
+    ) -> Result<FinishReason, String>
+    where
+        F: FnMut(u32) -> bool,
+    {
+        let cached = if use_stochastic_graphs {
+            &self
+                .cached_stochastic_graphs
+                .as_ref()
+                .ok_or_else(|| "cached_stochastic_graphs not initialized".to_string())?
+                .graphs
+        } else {
+            self.cached_graphs
+                .as_ref()
+                .ok_or_else(|| "cached_graphs not initialized".to_string())?
+        };
         let pinned_draft_k = crate::next_gen_runtime::speculative_burst::resolve_pinned_draft_k(
             std::env::var("BITLOCK_NEXTGEN_PIN_VERIFY_N")
                 .ok()
                 .and_then(|v| v.parse::<u32>().ok()),
         );
+        let has_twin_tree_trunk = match cached {
+            CachedDecodeGraphs::FullBank { bank, .. } => bank.has_twin_tree_trunk,
+            CachedDecodeGraphs::DirectOnly { .. } => false,
+        };
         let mut emitted_so_far = 0u32;
         let mut finish_reason = FinishReason::Length;
-        let state_hdr_bytes = core::mem::size_of::<SpecControlState>() as u64;
 
-        let mut drain_new = |ctx: &NextGenVulkanContext,
-                             spec_bufs: &SpecControlBuffers,
-                             avail_raw: u32,
-                             emitted: &mut u32,
-                             out: &mut Vec<u32>,
-                             fr: &mut FinishReason|
-         -> Result<bool, String> {
-            let avail = avail_raw.min(target);
+        fn drain_shadow_tokens<F: FnMut(u32) -> bool>(
+            ctx: &NextGenVulkanContext,
+            spec_bufs: &SpecControlBuffers,
+            shadow_state: SpecControlState,
+            target: u32,
+            has_twin_tree_trunk: bool,
+            eos_token_ids: &[u32],
+            cancel_flag: Option<&AtomicBool>,
+            emitted: &mut u32,
+            out: &mut Vec<u32>,
+            fr: &mut FinishReason,
+            on_token: &mut F,
+        ) -> Result<bool, String> {
+            let avail = shadow_state.generated_count.min(target);
             if avail <= *emitted {
                 return Ok(false);
             }
             let cnt = (avail - *emitted) as usize;
-            let byte_off = state_hdr_bytes + (*emitted as u64) * 4;
-            let raw = ctx.download_from_device(&spec_bufs.device_buf, byte_off, cnt * 4)?;
-            let slice: &[u32] = bytemuck::cast_slice(&raw);
-            for &tok in slice {
+            let ring_byte_off =
+                (core::mem::size_of::<SpecControlState>() as u64) + (*emitted as u64) * 4;
+            let state_unclamped = shadow_state.generated_count == avail;
+            let mut emit_one = |tok: u32, is_last: bool| -> bool {
                 out.push(tok);
                 *emitted += 1;
                 let keep_going = on_token(tok);
-                if eos_token_ids.contains(&tok) {
+                if eos_token_ids.contains(&tok)
+                    || (is_last && state_unclamped && shadow_state.eos_hit != 0)
+                {
                     *fr = FinishReason::Stop;
-                    return Ok(true);
+                    return true;
                 }
                 if !keep_going || cancel_flag.is_some_and(|f| f.load(Ordering::Relaxed)) {
                     *fr = FinishReason::Abort;
+                    return true;
+                }
+                false
+            };
+            // Race-free `host_shadow` fast path (`Core Rule 1`):
+            // - For `cnt == 1` (`2`-slot ping-pong `N = 1` ring or 1-token burst), `shadow_state`
+            //   comes strictly from the completed slot after `wait_timeline` (immutable while the
+            //   next step writes the other slot), so `draft_tokens[0]` is guaranteed exact.
+            // - For synchronous linear bursts (`2 <= cnt <= 32`, `!has_twin_tree_trunk`), both
+            //   verify shaders preserve the accepted prefix in `draft_tokens[1..cnt]` and write
+            //   the final emitted token into `draft_tokens[0]`.
+            if state_unclamped && (cnt == 1 || (cnt <= 32 && !has_twin_tree_trunk)) {
+                for step_idx in 0..cnt {
+                    let tok = if step_idx + 1 < cnt {
+                        shadow_state.draft_tokens[1 + step_idx]
+                    } else {
+                        shadow_state.draft_tokens[0]
+                    };
+                    if emit_one(tok, step_idx + 1 == cnt) {
+                        return Ok(true);
+                    }
+                }
+                return Ok(false);
+            }
+            let raw = ctx.download_from_device(&spec_bufs.device_buf, ring_byte_off, cnt * 4)?;
+            let slice: &[u32] = bytemuck::cast_slice(&raw);
+            for (step_idx, &tok) in slice.iter().enumerate() {
+                if emit_one(tok, step_idx + 1 == slice.len()) {
                     return Ok(true);
                 }
             }
             Ok(false)
-        };
+        }
 
-        let t0 = std::time::Instant::now();
-        let cached = self.cached_graphs.as_ref().unwrap();
+        let run_async_n1_batch =
+            |cmd_direct_n1: &[crate::next_gen_runtime::vulkan_context::RecordedCommandGraph; 2],
+             batch_steps: u32,
+             cur_state: &mut SpecControlState,
+             emitted: &mut u32,
+             out: &mut Vec<u32>,
+             fr: &mut FinishReason,
+             cb: &mut F|
+             -> Result<bool, String> {
+                let outcome = run_direct_n1_async_ring(
+                    &self.ctx,
+                    cmd_direct_n1,
+                    &self.spec_bufs,
+                    batch_steps,
+                    *cur_state,
+                    |completed| {
+                        if drain_shadow_tokens(
+                            &self.ctx,
+                            &self.spec_bufs,
+                            completed,
+                            target,
+                            has_twin_tree_trunk,
+                            eos_token_ids,
+                            cancel_flag,
+                            emitted,
+                            out,
+                            fr,
+                            cb,
+                        )? {
+                            return Ok(true);
+                        }
+                        if cancel_flag.is_some_and(|f| f.load(Ordering::Relaxed)) {
+                            *fr = FinishReason::Abort;
+                            return Ok(true);
+                        }
+                        Ok(completed.eos_hit != 0 || completed.generated_count >= target)
+                    },
+                )?;
+                *cur_state = outcome.final_state;
+                Ok(outcome.stopped_early)
+            };
+
         let mut state = self.spec_bufs.read_shadow()?;
         'decode: {
             match cached {
-            CachedDecodeGraphs::FullBank { bank, .. } => {
-                while state.eos_hit == 0 && state.generated_count < target && emitted_so_far < target
-                {
-                    if cancel_flag.is_some_and(|f| f.load(Ordering::Relaxed)) {
-                        finish_reason = FinishReason::Abort;
-                        break 'decode;
-                    }
-                    let remaining = target.saturating_sub(state.generated_count);
-                    let eff_k = if state.active_draft_k == 0 && state.low_accept_cooldown == 0 {
-                        0
-                    } else if let Some(pk) = pinned_draft_k {
-                        pk
-                    } else {
-                        state.active_draft_k.min(bank.max_dynamic_draft_k)
-                    };
-                    let launched_k = clamp_burst_draft_k_for_remaining(eff_k, remaining);
-                    if launched_k == 0
-                        && (state.low_accept_cooldown == 0
-                            || (state.low_accept_cooldown > 1
-                                && state.low_accept_cooldown != SPEC_COOLDOWN_PROBE_ACTIVE))
+                CachedDecodeGraphs::FullBank { bank, .. } => {
+                    while state.eos_hit == 0
+                        && state.generated_count < target
+                        && emitted_so_far < target
                     {
-                        let batch_steps = if state.low_accept_cooldown == 0 {
-                            remaining
-                        } else {
-                            state.low_accept_cooldown.min(remaining)
-                        };
-                        let mut submitted = 0u32;
-                        let mut prev_tl: Option<u64> = None;
-                        while submitted < batch_steps {
-                            let tl = self
-                                .ctx
-                                .submit_async_after(&bank.cmd_direct_n1, prev_tl)?;
-                            submitted += 1;
-                            if let Some(p) = prev_tl {
-                                self.ctx.wait_timeline(p)?;
-                                state = self.spec_bufs.read_shadow()?;
-                                let stopped = drain_new(
-                                    &self.ctx,
-                                    &self.spec_bufs,
-                                    state.generated_count,
-                                    &mut emitted_so_far,
-                                    &mut generated,
-                                    &mut finish_reason,
-                                )?;
-                                if stopped
-                                    || cancel_flag.is_some_and(|f| f.load(Ordering::Relaxed))
-                                    || state.eos_hit != 0
-                                    || state.generated_count >= target
-                                {
-                                    self.ctx.wait_timeline(tl)?;
-                                    if stopped {
-                                        break 'decode;
-                                    }
-                                    if cancel_flag.is_some_and(|f| f.load(Ordering::Relaxed)) {
-                                        finish_reason = FinishReason::Abort;
-                                        break 'decode;
-                                    }
-                                    prev_tl = None;
-                                    break;
-                                }
+                        if cancel_flag.is_some_and(|f| f.load(Ordering::Relaxed)) {
+                            finish_reason = FinishReason::Abort;
+                            break 'decode;
+                        }
+                        let remaining = target.saturating_sub(state.generated_count);
+                        let eff_k = select_effective_draft_k_with_cap(
+                            state.active_draft_k,
+                            state.low_accept_cooldown,
+                            pinned_draft_k,
+                            bank.max_dynamic_draft_k,
+                        );
+                        let launched_k = clamp_burst_draft_k_for_remaining(eff_k, remaining);
+                        if launched_k == 0
+                            && (state.low_accept_cooldown == 0
+                                || (state.low_accept_cooldown > 1
+                                    && state.low_accept_cooldown != SPEC_COOLDOWN_PROBE_ACTIVE))
+                        {
+                            let batch_steps = if state.low_accept_cooldown == 0 {
+                                remaining
+                            } else {
+                                state.low_accept_cooldown.min(remaining)
+                            };
+                            if run_async_n1_batch(
+                                &bank.cmd_direct_n1,
+                                batch_steps,
+                                &mut state,
+                                &mut emitted_so_far,
+                                generated,
+                                &mut finish_reason,
+                                on_token,
+                            )? {
+                                break 'decode;
                             }
-                            prev_tl = Some(tl);
-                        }
-                        if let Some(last_tl) = prev_tl {
-                            self.ctx.wait_timeline(last_tl)?;
-                        }
-                        state = self.spec_bufs.read_shadow()?;
-                        if drain_new(
-                            &self.ctx,
-                            &self.spec_bufs,
-                            state.generated_count,
-                            &mut emitted_so_far,
-                            &mut generated,
-                            &mut finish_reason,
-                        )? {
-                            break 'decode;
-                        }
-                    } else {
-                        let graph = bank.graph_for_k(launched_k);
-                        self.ctx.submit_and_wait(graph)?;
-                        state = self.spec_bufs.read_shadow()?;
-                        if drain_new(
-                            &self.ctx,
-                            &self.spec_bufs,
-                            state.generated_count,
-                            &mut emitted_so_far,
-                            &mut generated,
-                            &mut finish_reason,
-                        )? {
-                            break 'decode;
-                        }
-                    }
-                }
-            }
-            CachedDecodeGraphs::DirectOnly { cmd_direct_n1, .. } => {
-                if state.eos_hit == 0 && state.generated_count < target {
-                    let mut submitted = 0u32;
-                    let mut prev_tl: Option<u64> = None;
-                    while submitted < target {
-                        let tl = self.ctx.submit_async_after(cmd_direct_n1, prev_tl)?;
-                        submitted += 1;
-                        if let Some(p) = prev_tl {
-                            self.ctx.wait_timeline(p)?;
-                            state = self.spec_bufs.read_shadow()?;
-                            let stopped = drain_new(
+                        } else {
+                            let graph = bank.graph_for_k(launched_k);
+                            self.ctx.submit_and_wait(graph)?;
+                            state = self.spec_bufs.read_shadow_slot(0)?;
+                            if drain_shadow_tokens(
                                 &self.ctx,
                                 &self.spec_bufs,
-                                state.generated_count,
+                                state,
+                                target,
+                                has_twin_tree_trunk,
+                                eos_token_ids,
+                                cancel_flag,
                                 &mut emitted_so_far,
-                                &mut generated,
+                                generated,
                                 &mut finish_reason,
-                            )?;
-                            if stopped
-                                || cancel_flag.is_some_and(|f| f.load(Ordering::Relaxed))
-                                || state.eos_hit != 0
-                                || state.generated_count >= target
-                            {
-                                self.ctx.wait_timeline(tl)?;
-                                if stopped {
-                                    break 'decode;
-                                }
-                                if cancel_flag.is_some_and(|f| f.load(Ordering::Relaxed)) {
-                                    finish_reason = FinishReason::Abort;
-                                    break 'decode;
-                                }
-                                prev_tl = None;
-                                break;
+                                on_token,
+                            )? {
+                                break 'decode;
                             }
                         }
-                        prev_tl = Some(tl);
                     }
-                    if let Some(last_tl) = prev_tl {
-                        self.ctx.wait_timeline(last_tl)?;
+                }
+                CachedDecodeGraphs::DirectOnly { cmd_direct_n1, .. } => {
+                    if state.eos_hit == 0 && state.generated_count < target {
+                        let _ = run_async_n1_batch(
+                            cmd_direct_n1,
+                            target,
+                            &mut state,
+                            &mut emitted_so_far,
+                            generated,
+                            &mut finish_reason,
+                            on_token,
+                        )?;
                     }
-                    state = self.spec_bufs.read_shadow()?;
-                    let _ = drain_new(
-                        &self.ctx,
-                        &self.spec_bufs,
-                        state.generated_count,
-                        &mut emitted_so_far,
-                        &mut generated,
-                        &mut finish_reason,
-                    )?;
                 }
             }
         }
-        }
-        let decode_ms = t0.elapsed().as_secs_f64() * 1000.0;
-        Ok((generated, prefill_ms, decode_ms, finish_reason))
+        Ok(finish_reason)
     }
 
 
@@ -2234,11 +2424,21 @@ impl NextGenTransformerRunner {
 
 }
 
+/// Build the 4-word `mrope_pos_buf` payload `[kv_pos, rope_pos, rope_pos, rope_pos]` for a single
+/// eager decode token (word `0` MUST be physical KV-cache slot `kv_pos`, while words `1..4` carry
+/// the `rope_delta`-shifted uniform 3D M-RoPE coordinate; `Core Rule 2`).
+#[inline]
+pub(crate) fn build_eager_decode_mrope_words(kv_pos: u32, rope_delta: i64) -> [u32; 4] {
+    let rope_pos = crate::next_gen_runtime::qwen4_vision::apply_rope_delta(kv_pos, rope_delta);
+    [kv_pos, rope_pos, rope_pos, rope_pos]
+}
+
 #[cfg(test)]
 mod tests {
+    use super::build_eager_decode_mrope_words;
     use crate::next_gen_runtime::model_families::config_and_weights::{
-        bf16_bits_to_f32_bits, build_mrope_chunk_words, f16_bits_to_f32_bits,
-        widen_router_bias_bytes_to_f32_le,
+        bf16_bits_to_f32_bits, build_mrope_chunk_words, build_mrope_chunk_words_with_delta,
+        f16_bits_to_f32_bits, widen_router_bias_bytes_to_f32_le,
     };
 
     #[test]
@@ -2310,5 +2510,18 @@ mod tests {
             build_mrope_chunk_words(4, 2, 0, None),
             vec![4, 4, 4, 4, 5, 5, 5]
         );
+    }
+
+    #[test]
+    fn test_build_eager_decode_mrope_words_preserves_kv_pos() {
+        // Negative multimodal rope_delta shifts RoPE positions (18) while keeping KV write slot (74) intact.
+        let words = build_eager_decode_mrope_words(74, -56);
+        assert_eq!(words, [74, 18, 18, 18]);
+        assert_eq!(
+            words.as_slice(),
+            build_mrope_chunk_words_with_delta(74, 1, 0, None, -56).as_slice()
+        );
+        // Zero rope_delta preserves identity across all 4 words.
+        assert_eq!(build_eager_decode_mrope_words(9, 0), [9, 9, 9, 9]);
     }
 }

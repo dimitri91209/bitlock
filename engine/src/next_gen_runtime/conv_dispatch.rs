@@ -1026,7 +1026,7 @@ mod tests {
                     BufferBinding::whole(&mbuf), BufferBinding::whole(&q_out), BufferBinding::whole(&k_ca), BufferBinding::whole(&v_ca),
                     n, n_q, n_kv, head_dim, rotary_dim, max_seq, theta, 1, mrope_section, interleaved, 0, bb_dt,
                 ).unwrap();
-                if check_1d_eq && rotary_dim == head_dim {
+                if check_1d_eq {
                     let q_ref = ctx.allocator.alloc_device_buffer((n_q * head_dim * 2) as usize).unwrap();
                     let k_ref = ctx.allocator.alloc_device_buffer((n_kv * max_seq * head_dim * 2) as usize).unwrap();
                     let v_ref = ctx.allocator.alloc_device_buffer((n_kv * max_seq * head_dim * 2) as usize).unwrap();
@@ -1034,7 +1034,7 @@ mod tests {
                     record_rope_split_qkv_cache_typed_with_layout(
                         &ctx, &mut rec, BufferBinding::whole(&q_in), BufferBinding::whole(&k_in), BufferBinding::whole(&v_in),
                         BufferBinding::whole(&pbuf), BufferBinding::whole(&q_ref), BufferBinding::whole(&k_ref), BufferBinding::whole(&v_ref),
-                        n, n_q, n_kv, head_dim, max_seq, theta, Some(p3[0]), 0, bb_dt,
+                        n, n_q, n_kv, head_dim, rotary_dim, max_seq, theta, Some(p3[0]), 0, bb_dt,
                     ).unwrap();
                     let g = rec.finish().unwrap();
                     ctx.submit_and_wait(&g).unwrap();

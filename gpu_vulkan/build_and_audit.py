@@ -131,6 +131,7 @@ ZERO_FLOAT_SHADERS = frozenset(
         "conv_nhwc_to_nchw_b16.comp",
         "conv_nhwc_to_nchw_b32.comp",
         "spec_verify_reject_and_kv_rollback.comp",
+        "spec_verify_reject_and_kv_rollback_tree.comp",
     }
 )
 
@@ -259,8 +260,50 @@ SHADER_VARIANTS: Dict[
     "sample_logits_f32.comp": (
         ("sample_logits_f32", ("BITLOCK_VK_USE_INT64=0",), False, False, None),
     ),
+    "sample_logits_f32_permuted.comp": (
+        ("sample_logits_f32_permuted", ("BITLOCK_VK_USE_INT64=0",), False, False, None),
+    ),
+    "sample_logits_f32_draft.comp": (
+        ("sample_logits_f32_draft", ("BITLOCK_VK_USE_INT64=0",), False, False, None),
+    ),
+    "sample_logits_f32_permuted_draft.comp": (
+        ("sample_logits_f32_permuted_draft", ("BITLOCK_VK_USE_INT64=0",), False, False, None),
+    ),
+    "sample_logits_f32_verify_q30.comp": (
+        ("sample_logits_f32_verify_q30", ("BITLOCK_VK_USE_INT64=0",), False, False, None),
+    ),
+    "sample_logits_f32_permuted_verify_q30.comp": (
+        ("sample_logits_f32_permuted_verify_q30", ("BITLOCK_VK_USE_INT64=0",), False, False, None),
+    ),
+    "sample_logits_bf16.comp": (
+        ("sample_logits_bf16", ("BITLOCK_VK_USE_INT64=0",), False, False, None),
+    ),
+    "sample_logits_bf16_permuted.comp": (
+        ("sample_logits_bf16_permuted", ("BITLOCK_VK_USE_INT64=0",), False, False, None),
+    ),
+    "sample_logits_bf16_draft.comp": (
+        ("sample_logits_bf16_draft", ("BITLOCK_VK_USE_INT64=0",), False, False, None),
+    ),
+    "sample_logits_bf16_permuted_draft.comp": (
+        ("sample_logits_bf16_permuted_draft", ("BITLOCK_VK_USE_INT64=0",), False, False, None),
+    ),
+    "sample_logits_fp16.comp": (
+        ("sample_logits_fp16", ("BITLOCK_VK_USE_INT64=0",), False, False, None),
+    ),
+    "sample_logits_fp16_permuted.comp": (
+        ("sample_logits_fp16_permuted", ("BITLOCK_VK_USE_INT64=0",), False, False, None),
+    ),
+    "sample_logits_fp16_draft.comp": (
+        ("sample_logits_fp16_draft", ("BITLOCK_VK_USE_INT64=0",), False, False, None),
+    ),
+    "sample_logits_fp16_permuted_draft.comp": (
+        ("sample_logits_fp16_permuted_draft", ("BITLOCK_VK_USE_INT64=0",), False, False, None),
+    ),
     "spec_verify_reject_and_kv_rollback.comp": (
         ("spec_verify_reject_and_kv_rollback", ("BITLOCK_VK_USE_INT64=0",), True, False, None),
+    ),
+    "spec_verify_reject_and_kv_rollback_tree.comp": (
+        ("spec_verify_reject_and_kv_rollback_tree", ("BITLOCK_VK_USE_INT64=0",), True, False, None),
     ),
     "vision_rope_2d_split_qkv.comp": (
         ("vision_rope_2d_split_qkv", (), False, False, None),

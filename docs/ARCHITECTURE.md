@@ -39,7 +39,7 @@ Weights rotate offline with zero float ops and zero rounding drift, suppressing 
 
 ### 1.3 Deterministic RAM-Bounded Offline Multithreading
 
-Offline `quantize-model`, `quantize`, `verify`, and `dequantize` query live host memory natively on Linux/Android (`/proc/meminfo` + cgroup v2), macOS (Mach `host_statistics64` / `sysctlbyname`), and Windows (`GlobalMemoryStatusEx`) in `engine/src/common/host_resources.rs` and `engine/src/common/memory_budget.rs`. Using exact integer math in `engine/src/common/memory_budget.rs`, the worker count is capped at both <= 80% of logical CPUs and `floor(min(live_avail_ram, max_memory) / 256 MiB)`. Work runs in a scoped `rayon::ThreadPool` (no global pool mutation, no fork) and commits in strict original tensor/tile order so N-thread output matches 1-thread output bit-for-bit.
+Offline `quantize-model`, `quantize`, `verify`, and `dequantize` query live host memory natively on Linux/Android (`/proc/meminfo` + cgroup v2), macOS (Mach `host_statistics64` / `sysctlbyname`), and Windows (`GlobalMemoryStatusEx`) in `engine/src/common/host_resources.rs` and `engine/src/common/memory_budget.rs`. Using exact integer math in `engine/src/common/memory_budget.rs`, the auto-cap defaults to `min(12 GiB, 45% live_avail_ram, 75% cgroup_memory_max)` (with explicit `--max-memory` also clamped to `75%` of any cgroup v2 limit), and the worker count is capped at both <= 80% of logical CPUs and `floor(min(live_avail_ram, max_memory) / 256 MiB)`. Work runs in a scoped `rayon::ThreadPool` (no global pool mutation, no fork) and commits in strict original tensor/tile order so N-thread output matches 1-thread output bit-for-bit.
 
 ---
 
@@ -54,7 +54,7 @@ Every tensor passes a strict roofline gate during offline quantization: if no co
 ### BF16: Subtractive Seven-Octave Split-Draft (`Format ID 10`, `gpu_vulkan/next_gen/bf16/`)
 - **Layout:** Fixed 256-byte-aligned 16x64 tiles (-27.1% to -28.1% across canonical BF16 checkpoints: TinyLlama-1.1B -27.50%, Qwen3-8B -27.12%, OLMoE-1B-7B -28.12%), splitting finite weights into a compact top mantissa draft plane (`buf1`), exact bit-packed residual bands plus sparse `deep_bands` (`buf2`), and native IEEE-754 NaN/Inf handling in one canonical lossless `u32` format.
 - **Execution (0 `OpTypeFloat`):**
-  - Draft & Stage-A (`stage_a/`, `gemv/`): dedicated 0-barrier `act_preslice_bf16_draft.comp` feeds superblock-native ping-pong `gemv_bf16_draft_subtractive_seven_octave.comp` (plus `_multimode_ragged`, `_sdot`, and `_swar` tiers) directly on integer limbs, with `wg=128` CU-occupancy sizing.
+  - Draft & Stage-A (`stage_a/`, `gemv/`): dedicated 0-barrier `act_preslice_bf16_draft.comp` feeds superblock-native ping-pong `gemv_bf16_draft_subtractive_seven_octave.comp` (plus `_multimode_ragged`, `_sdot`, and `_swar` tiers) directly on integer limbs, with dynamic `SpecId 0..5` workgroup sizing (`64/128` threads/WG via `NEXTGEN_DECLARE_LOCAL_SIZE_1D()`).
   - Verify & Batched GEMM (`stage_a/`, `gemm/`): 1-subgroup-per-token `act_preslice_subtractive_seven_octave.comp` feeds SINT8 Cooperative Matrix Pass-1A shaders (`gemm_subtractive_seven_octave_dual_window_verify_coop.comp`, `gemm_subtractive_seven_octave_n16_verify_coop.comp`, plus ragged/sdot/swar tiers) with zero-poisoning `SignedExactI64` cold-spill flags, LDS <= 16 KiB, and 32-entry-parallel sparse-MAD Pass-1B (`gemm_subtractive_seven_octave_deep_bands_coop.comp`).
   - MoE, Funnel & Epilogue (`moe/`, `embed_funnel/`, `epilogue/`): native 2D/3D grouped MoE shaders, ExactFunnel `lm_head` pruning, 64-thread SWAR embedding gather (`embed_gather_subtractive_seven_octave.comp`), 2D coalesced Split-K epilogue (`epilogue_subtractive_splitk_rne.comp`), non-finite fixup (`epilogue_subtractive_nonfinite_ieee754.comp`), and `StickyAccI64` reduction (`splitk_reduce_sticky_i64.comp`).
 
@@ -90,18 +90,18 @@ Each width lives in its own standalone header (`gpu_vulkan/include/sticky_int32_
 
 ## 4. Current Zero-Float Boundary & Modular Backbone Layout
 
-All 242 active compiled SPIR-V 1.6 shaders are tracked in [gpu_vulkan/shader_manifest.json](../gpu_vulkan/shader_manifest.json) (plus 10 unused `.spv` binaries in `gpu_vulkan/dead_shaders/` excluded from the manifest):
+All 271 active compiled SPIR-V 1.6 shaders are tracked in [gpu_vulkan/shader_manifest.json](../gpu_vulkan/shader_manifest.json) (plus 9 unused `.spv` binaries in `gpu_vulkan/dead_shaders/` excluded from the manifest):
 
-- **Pure integer today (182 of 242 active `.spv` binaries):**
-  - All **172** `gpu_vulkan/next_gen/` shaders across all 7 dtypes (`bf16`: 69, `fp16`: 23, `fp32`: 10, `fp8`: 18, `gptq_int4`: 16, `int8`: 19, `nvfp4`: 17) have `0 OpTypeFloat`.
-  - All **8** `gpu_vulkan/conv/` shaders (`conv3d_im2col_*`, `conv_nhwc_to_nchw_*`, Full + Core13) and **2** `gpu_vulkan/backbone/` rollback shaders (`spec_verify_reject_and_kv_rollback_{core13,full}.spv`) have `0 OpTypeFloat`.
-- **Still FP32 float today (60 of 62 `backbone/` `.spv` binaries in `gpu_vulkan/bin/`):** Non-matmul activation ops (RMSNorm, LayerNorm, RoPE, softmax / online-softmax attention, SiLU/SwiGLU, GELU, and sampling) still use FP32 reductions and hardware SPIR-V transcendentals (`rsqrt`, `exp`, `sin`/`cos`, `erf`, `tanh`). Moving these to Lean-certified pure-integer math is Roadmap Item 2 in [README.md](../README.md).
+- **Pure integer today (185 of 271 active `.spv` binaries):**
+  - All **173** `gpu_vulkan/next_gen/` shaders across all 7 dtypes (`bf16`: 70, `fp16`: 23, `fp32`: 10, `fp8`: 18, `gptq_int4`: 16, `int8`: 19, `nvfp4`: 17) have `0 OpTypeFloat`.
+  - All **8** `gpu_vulkan/conv/` shaders (`conv3d_im2col_*`, `conv_nhwc_to_nchw_*`, Full + Core13) and **4** `gpu_vulkan/backbone/` rollback shaders (`spec_verify_reject_and_kv_rollback{,_tree}_{core13,full}.spv`) have `0 OpTypeFloat`.
+- **Still FP32 float today (86 of 90 `backbone/` `.spv` binaries in `gpu_vulkan/bin/`):** Non-matmul activation ops (RMSNorm, LayerNorm, RoPE, softmax / online-softmax attention, SiLU/SwiGLU, GELU, and sampling) still use FP32 reductions and hardware SPIR-V transcendentals (`rsqrt`, `exp`, `sin`/`cos`, `erf`, `tanh`). Moving these to Lean-certified pure-integer math is Roadmap Item 1 in [README.md](../README.md).
 - **Modular `< 24 KB` BF16 backbone split (`gpu_vulkan/backbone/`):** Attention, normalization, and RoPE shaders are split into focused folders (`gqa/`, `bidirectional_attn/`, `norm/`, `rope/`, `qwen4_qsa/`) with shared `.glsl` helpers (`gqa_attention_common.glsl`, `norm_common.glsl`, `rope_common.glsl`, `bf16_rne_common.glsl`, `qsa_backbone_common.glsl`). The 6 BF16 fast-path shaders (`attn_decode_n1_gqa_bf16`, `attn_batched_gqa_bf16`, `backbone_add2_rmsnorm_bf16`, `backbone_rmsnorm_bf16`, `rope_split_qkv_qknorm_bf16`, `rope_split_qkv_bf16`) stay under 24 KB ISA to fit inside RDNA 4's 32 KB L0 instruction cache.
 - **Portable Vulkan 1.3+ specialization:** Startup probing feeds `(cm_m, cm_n, cm_k, subgroup_size, storage_flags, local_size_x)` via `VkSpecializationInfo` (`constant_id = 0..5`) into pipelines across `SG in {8, 16, 32, 64}` and `Full` / `Core13` storage profiles.
 
 ---
 
-## 5. Lean 4.35.0 Formal Verification Suite (810 Audited Theorems, 36 Imported Modules / 41 Files)
+## 5. Lean 4.35.0 Formal Verification Suite (825 Audited Theorems, 36 Imported Modules / 41 Files)
 
 All proofs in [proofs/BitLock/](../proofs/README.md) compile against Lean 4.35.0 `Init` alone (zero Mathlib, zero `sorryAx`, strictly `{propext, Classical.choice, Quot.sound}` axioms) and pass `leanchecker --fresh BitLock`. `proofs/BitLock.lean` imports 36 proof modules directly plus `AxiomAudit.lean`; `Rdna4RuntimeAndSubformats.lean` transitively imports the 4 `Rdna4*` submodules, totaling 41 `.lean` files in `proofs/BitLock/`:
 
@@ -119,5 +119,6 @@ All proofs in [proofs/BitLock/](../proofs/README.md) compile against Lean 4.35.0
 - `UniversalVulkanRuntimeComplexity.lean`: 13-shader modular pure-integer BF16 runtime blueprint, 16 KiB LDS bounds, 64K-chunked Row-CSR, indirect `uvec2` cold path, and multi-stage CoopMat prefill proofs.
 - `Bf16TwoPlanePrefillAndMoeCoopMat.lean`: CoopMat prefill, grouped-route MoE worklist and LDS bounds, and 32-octave slow-remainder bounds.
 - `NextGen*.lean` (16 modules): `NextGenLosslessOperational`, `NextGenSubtractiveSevenOctaveSpec`, `NextGenSubtractiveRadix128`, `NextGenCenteredRadix128Karatsuba`, `NextGenBitNest1RKaratsuba`, `NextGenChainedPopcountAndBlockCauchySchwarz`, `NextGenBilinearGaugeAndModalCodecs`, `NextGenCrossRatioObstruction`, `NextGenRank3CeilingAndCrtWall`, `NextGenHardWalls`, plus the 6 per-dtype next-gen modules (`NextGenFp16SubtractiveFourOctaveSpec`, `NextGenFp32SevenOctaveSplitDraftSpec`, `NextGenFp8SevenOctaveSpec`, `NextGenGptqInt4SplitThreeBitCore`, `NextGenInt8SplitDraftSpec`, `NextGenNvfp4E2M1Delta4ScalesSpec`).
-- `Qwen4*.lean` (7 modules, L1-L7, 35 theorems): `Qwen4GdnSpec`, `Qwen4HcSpec`, `Qwen4PleSpec`, `Qwen4QsaSpec`, `Qwen4Nvfp4KvAndYarnSpec`, `Qwen4SpecAndSamplingSpec`, and `Qwen4VisionPosEmbedQ30`.
-- `AxiomAudit.lean`: exhaustive `#print axioms` audit across all 810 unique exported theorems (792 strictly subset of `{propext, Classical.choice, Quot.sound}` + 18 zero-axiom; see [proofs/BUILD_AND_AXIOM_LOG.txt](../proofs/BUILD_AND_AXIOM_LOG.txt)).
+- `UniversalStochasticSamplingSpec.lean` (25 audited theorems): ExactFunnel/FlashProve unseen-witness & mixed-buffer top-`K` pruning, pure-integer `FP32 -> Q30` RNE, tie-safe `top_k`/`top_p`, `16`-bit limb-split `subgroupAdd` (`SG <= 128`), `R60` 1-step normalization, WG-parallel tiled CDF, Leviathan/Chen rejection sampling, tree point-mass cascade (`0.0 TVD`), and full `64`-bit zero-cross-shift `SplitMix64` RNG counter injectivity.
+- `Qwen4*.lean` (6 modules, L1-L5 & L7, 25 audited theorems): `Qwen4GdnSpec`, `Qwen4HcSpec`, `Qwen4PleSpec`, `Qwen4QsaSpec`, `Qwen4Nvfp4KvAndYarnSpec`, and `Qwen4VisionPosEmbedQ30`.
+- `AxiomAudit.lean`: exhaustive `#print axioms` audit across all 825 unique exported theorems (806 strictly subset of `{propext, Classical.choice, Quot.sound}` + 19 zero-axiom; see [proofs/BUILD_AND_AXIOM_LOG.txt](../proofs/BUILD_AND_AXIOM_LOG.txt)).

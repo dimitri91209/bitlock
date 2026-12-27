@@ -2,7 +2,7 @@
 // Universal Vulkan 1.3+ / SPIR-V 1.6 ABI Header (Next-Gen Lossless BF16 Foundation)
 //   - SpecId 0..5 dynamic hardware specialization (Core Rule 16, 0 #ifdef wave/WG variants)
 //   - Universal 112 B (28 x u32 <= 128 B) MatrixPushConstants
-//   - 96 B SpecControlState (+ Spec 04 §4.3 Twin-Tree extension offsets)
+//   - 160 B SpecControlState (+ Spec 04 §4.3 Twin-Tree extension offsets)
 //   - Stage A sliced_activations (binding 2) canonical word layout
 //   - Branchless 0-div umulExtended divmod & shift-UB-safe bitfield helpers
 #ifndef NEXTGEN_COMMON_ABI_GLSL

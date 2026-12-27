@@ -40,6 +40,45 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 
+/// Build `[t, h, w]` M-RoPE position words and GDN causal parent indices for one `qwen4_exp`
+/// batch. Uses `SpecTree` node `depths` and `parents` when verifying a tree batch, or linear
+/// `kv_pos + t` / `t - 1` positions for sequential prefill/decode batches.
+pub(super) fn build_qwen4_batch_mrope_and_parents(
+    kv_pos: u32,
+    rope_delta: i64,
+    num_tokens: usize,
+    tree_topology: Option<(&[i32], &[i32])>,
+) -> Result<(Vec<u32>, Vec<i32>), String> {
+    let mut mrope_words = Vec::with_capacity(num_tokens * 3);
+    let mut parent_words = Vec::with_capacity(num_tokens);
+    if let Some((depths, parents)) = tree_topology {
+        if depths.len() < num_tokens || parents.len() < num_tokens {
+            return Err(format!(
+                "qwen4_exp SpecTree topology mismatch: num_tokens={num_tokens}, depths={}, parents={}",
+                depths.len(),
+                parents.len()
+            ));
+        }
+        for t in 0..num_tokens {
+            let depth = depths[t].max(0) as u32;
+            let rope_pos = ((kv_pos.saturating_add(depth)) as i64 + rope_delta).max(0) as u32;
+            mrope_words.push(rope_pos);
+            mrope_words.push(rope_pos);
+            mrope_words.push(rope_pos);
+            parent_words.push(parents[t]);
+        }
+    } else {
+        for t in 0..num_tokens {
+            let rope_pos = ((kv_pos.saturating_add(t as u32)) as i64 + rope_delta).max(0) as u32;
+            mrope_words.push(rope_pos);
+            mrope_words.push(rope_pos);
+            mrope_words.push(rope_pos);
+            parent_words.push(if t == 0 { -1i32 } else { (t - 1) as i32 });
+        }
+    }
+    Ok((mrope_words, parent_words))
+}
+
 impl Qwen4RuntimeState {
     /// When `spec_verify == true`, snapshots GDN `state_s` upfront and runs with `n_adv = 0`
     /// so caller commits strictly the accepted prefix (`decode_verify_and_commit_greedy`).
@@ -65,6 +104,91 @@ impl Qwen4RuntimeState {
         spec_verify: bool,
         is_mode_a_draft: bool,
     ) -> Result<Vec<u32>, String> {
+        self.decode_batch_forward_mode_with_argmax(
+            tokens,
+            prev_tokens_per_tok,
+            kv_pos,
+            spec_verify,
+            is_mode_a_draft,
+            true,
+            None,
+        )
+    }
+
+    /// Tree-topology speculative verify forward pass preserving `SpecTree` node `depths` and `parents`.
+    pub(super) fn decode_batch_forward_tree(
+        &mut self,
+        tokens: &[u32],
+        prev_tokens_per_tok: &[[i64; 2]],
+        kv_pos: u32,
+        depths: &[i32],
+        parents: &[i32],
+    ) -> Result<Vec<u32>, String> {
+        self.decode_batch_forward_mode_with_argmax(
+            tokens,
+            prev_tokens_per_tok,
+            kv_pos,
+            true,
+            false,
+            true,
+            Some((depths, parents)),
+        )
+    }
+
+    /// Execute the full batched forward pass leaving exact `FP32` logits in `self.logits_buf`
+    /// without launching `argmax_f32_rows` (`0` redundant vocab scan when GPU stochastic sampling follows).
+    pub(super) fn decode_batch_logits_only_mode(
+        &mut self,
+        tokens: &[u32],
+        prev_tokens_per_tok: &[[i64; 2]],
+        kv_pos: u32,
+        spec_verify: bool,
+        is_mode_a_draft: bool,
+    ) -> Result<(), String> {
+        let _ = self.decode_batch_forward_mode_with_argmax(
+            tokens,
+            prev_tokens_per_tok,
+            kv_pos,
+            spec_verify,
+            is_mode_a_draft,
+            false,
+            None,
+        )?;
+        Ok(())
+    }
+
+    /// Tree-topology logits-only speculative verify forward pass preserving `SpecTree` node `depths` and `parents`.
+    pub(super) fn decode_batch_logits_only_tree(
+        &mut self,
+        tokens: &[u32],
+        prev_tokens_per_tok: &[[i64; 2]],
+        kv_pos: u32,
+        depths: &[i32],
+        parents: &[i32],
+    ) -> Result<(), String> {
+        let _ = self.decode_batch_forward_mode_with_argmax(
+            tokens,
+            prev_tokens_per_tok,
+            kv_pos,
+            true,
+            false,
+            false,
+            Some((depths, parents)),
+        )?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn decode_batch_forward_mode_with_argmax(
+        &mut self,
+        tokens: &[u32],
+        prev_tokens_per_tok: &[[i64; 2]],
+        kv_pos: u32,
+        spec_verify: bool,
+        is_mode_a_draft: bool,
+        run_argmax: bool,
+        tree_topology: Option<(&[i32], &[i32])>,
+    ) -> Result<Vec<u32>, String> {
         let n_tok = tokens.len() as u32;
         let n_tok_us = tokens.len();
         let d = self.config.hidden_size;
@@ -80,15 +204,12 @@ impl Qwen4RuntimeState {
             None
         };
 
-        let mut mrope_words = Vec::with_capacity(n_tok_us * 3);
-        let mut parent_words = Vec::with_capacity(n_tok_us);
-        for t in 0..n_tok_us {
-            let rope_pos = ((kv_pos + t as u32) as i64 + self.rope_delta).max(0) as u32;
-            mrope_words.push(rope_pos);
-            mrope_words.push(rope_pos);
-            mrope_words.push(rope_pos);
-            parent_words.push(if t == 0 { -1i32 } else { (t - 1) as i32 });
-        }
+        let (mrope_words, parent_words) = build_qwen4_batch_mrope_and_parents(
+            kv_pos,
+            self.rope_delta,
+            n_tok_us,
+            tree_topology,
+        )?;
         // Write tiny per-step inputs directly into persistent HOST_VISIBLE staging buffers
         // (`0` staging allocs, `0` hidden `submit_and_wait` syncs).
         self.token_id_stage.write_host_bytes(cast_slice(tokens))?;
@@ -1000,39 +1121,41 @@ impl Qwen4RuntimeState {
             )?;
         }
         rec.compute_barrier();
-        let argmax_pipe = self.ctx.load_pipeline(
-            "argmax_f32_rows",
-            NextGenLayoutKind::LayoutD,
-            Some(256),
-        )?;
-        let mut arg_pc = crate::next_gen_runtime::abi::MatrixPushConstants::default();
-        arg_pc.m = self.config.vocab_size;
-        arg_pc.n = n_tok;
-        arg_pc.out_row_stride_u32 = self.config.vocab_size;
-        arg_pc.flags = argmax_flags_with_bf16_input(0, false);
-        // `argmax_f32_rows.comp`: `token_idx = gl_WorkGroupID.x` (`chunk_idx = .y` is stage1-only).
-        rec.dispatch_raw_pc(
-            &argmax_pipe,
-            &[
-                BufferBinding::whole(&self.logits_buf),
-                self.ctx.dummy_binding(),
-                self.ctx.dummy_binding(),
-                self.ctx.dummy_binding(),
-                BufferBinding::whole(&self.argmax_out_buf),
-            ],
-            bytemuck::bytes_of(&arg_pc),
-            n_tok,
-            1,
-            1,
-        )?;
-        rec.compute_to_transfer_barrier();
-        rec.copy_buffer(
-            self.argmax_out_buf.raw_buffer(),
-            self.argmax_out_stage.raw_buffer(),
-            0,
-            0,
-            (n_tok_us * 4) as u64,
-        );
+        if run_argmax {
+            let argmax_pipe = self.ctx.load_pipeline(
+                "argmax_f32_rows",
+                NextGenLayoutKind::LayoutD,
+                Some(256),
+            )?;
+            let mut arg_pc = crate::next_gen_runtime::abi::MatrixPushConstants::default();
+            arg_pc.m = self.config.vocab_size;
+            arg_pc.n = n_tok;
+            arg_pc.out_row_stride_u32 = self.config.vocab_size;
+            arg_pc.flags = argmax_flags_with_bf16_input(0, false);
+            // `argmax_f32_rows.comp`: `token_idx = gl_WorkGroupID.x` (`chunk_idx = .y` is stage1-only).
+            rec.dispatch_raw_pc(
+                &argmax_pipe,
+                &[
+                    BufferBinding::whole(&self.logits_buf),
+                    self.ctx.dummy_binding(),
+                    self.ctx.dummy_binding(),
+                    self.ctx.dummy_binding(),
+                    BufferBinding::whole(&self.argmax_out_buf),
+                ],
+                bytemuck::bytes_of(&arg_pc),
+                n_tok,
+                1,
+                1,
+            )?;
+            rec.compute_to_transfer_barrier();
+            rec.copy_buffer(
+                self.argmax_out_buf.raw_buffer(),
+                self.argmax_out_stage.raw_buffer(),
+                0,
+                0,
+                (n_tok_us * 4) as u64,
+            );
+        }
         let head_t0 = Instant::now();
         let head_g = rec.finish()?;
         self.ctx.submit_and_wait(&head_g)?;
@@ -1052,6 +1175,13 @@ impl Qwen4RuntimeState {
             &self.logits_buf,
             self.config.vocab_size as usize * 4,
         )?;
+
+        if !run_argmax {
+            if !spec_verify {
+                self.kv_len = kv_pos + n_tok;
+            }
+            return Ok(Vec::new());
+        }
 
         let out_bytes = &self
             .argmax_out_stage
@@ -1115,5 +1245,32 @@ impl Qwen4RuntimeState {
             self.kv_len = kv_pos + n_tok;
         }
         Ok(preds)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::build_qwen4_batch_mrope_and_parents;
+
+    #[test]
+    fn batch_mrope_and_parents_linear_and_branched_tree() {
+        let (mrope_lin, parents_lin) =
+            build_qwen4_batch_mrope_and_parents(10, 0, 3, None).expect("linear");
+        assert_eq!(mrope_lin, vec![10, 10, 10, 11, 11, 11, 12, 12, 12]);
+        assert_eq!(parents_lin, vec![-1, 0, 1]);
+
+        // Branched tree: root 0 -> child 1 (depth 1) -> child 2 (depth 2), and sibling 3 under root 0 (depth 1).
+        let depths = [0i32, 1, 2, 1];
+        let parents = [-1i32, 0, 1, 0];
+        let (mrope_tree, parents_tree) =
+            build_qwen4_batch_mrope_and_parents(10, 2, 4, Some((&depths, &parents))).expect("tree");
+        assert_eq!(
+            mrope_tree,
+            vec![12, 12, 12, 13, 13, 13, 14, 14, 14, 13, 13, 13]
+        );
+        assert_eq!(parents_tree, vec![-1, 0, 1, 0]);
+
+        // Short topology slice returns Err instead of panicking.
+        assert!(build_qwen4_batch_mrope_and_parents(0, 0, 4, Some((&depths[..2], &parents))).is_err());
     }
 }

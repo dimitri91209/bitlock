@@ -21,8 +21,8 @@ NEXTGEN_DECLARE_LOCAL_SIZE_1D();
 //   binding 2: unused / act_subblock_norms
 //   binding 3: verify_argmax_buf[0..K] (RO)
 //   binding 4: spec_control_and_ring_buf (RW):
-//              [0..23]  = 96 B SpecControlState (draft_tokens[0..16] at [7..23])
-//              [24..]   = output_token_ring[]
+//              [0..39]  = 160 B SpecControlState (draft_tokens[0..32] at [7..39])
+//              [40..]   = output_token_ring[]
 layout(std430, binding = 0) readonly buffer UnusedBuf0      { uint data[]; } unused_buf0;
 layout(std430, binding = 1) readonly buffer UnusedBuf1      { uint data[]; } unused_buf1;
 layout(std430, binding = 2) readonly buffer UnusedBuf2      { uint data[]; } unused_buf2;

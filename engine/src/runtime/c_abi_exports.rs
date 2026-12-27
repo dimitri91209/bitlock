@@ -6,15 +6,22 @@
 //! Ordered chronologically in call lifecycle order:
 //! 1. Thread-local error reporting (`bitlock_last_error` plus internal `set_last_error` / `clear_last_error`).
 //! 2. Full-model runner lifecycle (`bitlock_model_runner_create`, `bitlock_model_runner_destroy`).
-//! 3. Runner metadata and telemetry inspection (`bitlock_model_runner_info`,
-//!    `bitlock_model_runner_reset_telemetry`, `bitlock_model_runner_get_telemetry`).
-//! 4. Greedy generation and decode throughput benchmarking (`bitlock_model_runner_generate_greedy`,
-//!    `bitlock_model_runner_benchmark_decode`).
+//! 3. Runner metadata, sampling defaults, and telemetry inspection (`bitlock_model_runner_info`,
+//!    `bitlock_model_runner_sampling_defaults`, `bitlock_model_runner_reset_telemetry`,
+//!    `bitlock_model_runner_get_telemetry`).
+//! 4. Greedy/stochastic generation and decode throughput benchmarking (`bitlock_model_runner_generate`,
+//!    `bitlock_model_runner_generate_greedy`, `bitlock_model_runner_benchmark_decode`).
 //!
 //! Used by: External C/C++ callers (`include/bitlock_runtime.h`) and Python `ctypes` bindings
 //! (`integrations/bitlock/engine_runner.py`).
-//! Calls: `crate::runtime::model_runner::{BitLockModelRunner, BitLockModelRunnerInfo, BitLockRuntimeTelemetry}`.
+//! Calls: `crate::common::{prng, sampling_config}` and
+//! `crate::runtime::model_runner::{BitLockModelRunner, BitLockModelRunnerInfo, BitLockRuntimeTelemetry}`.
 
+use crate::common::prng::next_fallback_sampling_seed;
+use crate::common::sampling_config::{
+    BitLockSamplingDefaults, BitLockSamplingOptions, SamplingParamOverrides,
+    BITLOCK_FINISH_REASON_LENGTH, BITLOCK_SAMPLING_OVERRIDE_USE_SELF_SPEC,
+};
 use crate::runtime::model_runner::{
     BitLockModelRunner, BitLockModelRunnerInfo, BitLockRuntimeTelemetry,
 };
@@ -143,6 +150,25 @@ pub unsafe extern "C" fn bitlock_model_runner_info(
     0
 }
 
+/// Copy the `168`-byte resolved `BitLockSamplingDefaults` snapshot from `runner` into `*out_defaults`.
+///
+/// Used by: `integrations/bitlock/engine_runner.py` and C/C++ callers.
+/// Calls: `BitLockModelRunner::sampling_defaults` and `CheckpointSamplingDefaults::to_c_abi`.
+#[no_mangle]
+pub unsafe extern "C" fn bitlock_model_runner_sampling_defaults(
+    runner: *const BitLockModelRunner,
+    out_defaults: *mut BitLockSamplingDefaults,
+) -> i32 {
+    clear_last_error();
+    if runner.is_null() || out_defaults.is_null() {
+        return set_last_error(
+            "bitlock_model_runner_sampling_defaults: null runner or out_defaults",
+        );
+    }
+    *out_defaults = (*runner).sampling_defaults().to_c_abi();
+    0
+}
+
 /// Reset runtime telemetry counters owned by `runner` to zero.
 ///
 /// Used by: `integrations/bitlock/engine_runner.py` and C/C++ callers.
@@ -177,8 +203,102 @@ pub unsafe extern "C" fn bitlock_model_runner_get_telemetry(
 }
 
 // ============================================================================
-// 4. Greedy Generation & Decode Benchmarking
+// 4. Greedy / Stochastic Generation & Decode Benchmarking
 // ============================================================================
+
+/// Execute prompt prefill and GPU-resident greedy or stochastic autoregressive decoding using
+/// resolved checkpoint defaults merged with optional `options_opt` overrides.
+///
+/// Used by: `integrations/bitlock/engine_runner.py` and C/C++ callers.
+/// Calls: `CheckpointSamplingDefaults::resolve_sampling_params` and
+/// `BitLockModelRunner::generate_with_sampling`.
+#[no_mangle]
+pub unsafe extern "C" fn bitlock_model_runner_generate(
+    runner: *const BitLockModelRunner,
+    prompt_ids: *const u32,
+    prompt_len: u32,
+    max_new_tokens: u32,
+    options_opt: *const BitLockSamplingOptions,
+    out_tokens: *mut u32,
+    out_token_count: *mut u32,
+    out_finish_reason_opt: *mut u32,
+    out_prefill_ms_opt: *mut f64,
+    out_decode_ms_opt: *mut f64,
+) -> i32 {
+    clear_last_error();
+    if runner.is_null()
+        || prompt_ids.is_null()
+        || out_token_count.is_null()
+        || (max_new_tokens > 0 && out_tokens.is_null())
+    {
+        return set_last_error("bitlock_model_runner_generate: null pointer argument");
+    }
+    if prompt_len == 0 {
+        return set_last_error("bitlock_model_runner_generate: prompt_len must be > 0");
+    }
+    if max_new_tokens == 0 {
+        *out_token_count = 0;
+        if !out_finish_reason_opt.is_null() {
+            *out_finish_reason_opt = BITLOCK_FINISH_REASON_LENGTH;
+        }
+        if !out_prefill_ms_opt.is_null() {
+            *out_prefill_ms_opt = 0.0;
+        }
+        if !out_decode_ms_opt.is_null() {
+            *out_decode_ms_opt = 0.0;
+        }
+        return 0;
+    }
+    let defaults = (*runner).sampling_defaults();
+    let (overrides, use_graph, use_self_spec_opt, ignore_eos) = if options_opt.is_null() {
+        (SamplingParamOverrides::default(), true, None, false)
+    } else {
+        let opts = *options_opt;
+        let (ovr, ug, uss, ie) = opts.to_overrides();
+        let uss_opt =
+            ((opts.override_flags & BITLOCK_SAMPLING_OVERRIDE_USE_SELF_SPEC) != 0).then_some(uss);
+        (ovr, ug, uss_opt, ie)
+    };
+    let sampling = match defaults.resolve_sampling_params(&overrides, next_fallback_sampling_seed()) {
+        Ok(params) => params,
+        Err(err) => return set_last_error(format!("bitlock_model_runner_generate: {err}")),
+    };
+    let eos_ids: &[u32] = if ignore_eos {
+        &[]
+    } else {
+        &defaults.eos_token_ids
+    };
+    let prompt_slice = std::slice::from_raw_parts(prompt_ids, prompt_len as usize);
+    match (*runner).generate_with_sampling(
+        prompt_slice,
+        max_new_tokens,
+        eos_ids,
+        use_graph,
+        use_self_spec_opt,
+        &sampling,
+        None,
+    ) {
+        Ok(result) => {
+            let n = result.generated_tokens.len().min(max_new_tokens as usize);
+            if n > 0 {
+                let dst = std::slice::from_raw_parts_mut(out_tokens, n);
+                dst.copy_from_slice(&result.generated_tokens[..n]);
+            }
+            *out_token_count = n as u32;
+            if !out_finish_reason_opt.is_null() {
+                *out_finish_reason_opt = result.finish_reason.as_c_abi_u32();
+            }
+            if !out_prefill_ms_opt.is_null() {
+                *out_prefill_ms_opt = result.prefill_ms;
+            }
+            if !out_decode_ms_opt.is_null() {
+                *out_decode_ms_opt = result.decode_ms;
+            }
+            0
+        }
+        Err(err) => set_last_error(err),
+    }
+}
 
 /// Execute prompt prefill and greedy autoregressive decoding on GPU (`0` intra-layer host syncs).
 ///
@@ -282,6 +402,27 @@ mod tests {
         assert_eq!(offset_of!(BitLockRuntimeTelemetry, matrix_core_launches), 0);
         assert_eq!(offset_of!(BitLockRuntimeTelemetry, stream_sync_calls), 48);
 
+        assert_eq!(size_of::<crate::common::sampling_config::SamplingDecimal>(), 16);
+        assert_eq!(align_of::<crate::common::sampling_config::SamplingDecimal>(), 8);
+
+        assert_eq!(size_of::<BitLockSamplingOptions>(), 120);
+        assert_eq!(align_of::<BitLockSamplingOptions>(), 8);
+        assert_eq!(offset_of!(BitLockSamplingOptions, override_flags), 0);
+        assert_eq!(offset_of!(BitLockSamplingOptions, top_k), 4);
+        assert_eq!(offset_of!(BitLockSamplingOptions, temperature), 8);
+        assert_eq!(offset_of!(BitLockSamplingOptions, seed), 104);
+        assert_eq!(offset_of!(BitLockSamplingOptions, use_graph), 112);
+        assert_eq!(offset_of!(BitLockSamplingOptions, use_self_spec), 116);
+
+        assert_eq!(size_of::<BitLockSamplingDefaults>(), 168);
+        assert_eq!(align_of::<BitLockSamplingDefaults>(), 8);
+        assert_eq!(offset_of!(BitLockSamplingDefaults, temperature), 0);
+        assert_eq!(offset_of!(BitLockSamplingDefaults, top_k), 96);
+        assert_eq!(offset_of!(BitLockSamplingDefaults, do_sample), 100);
+        assert_eq!(offset_of!(BitLockSamplingDefaults, eos_token_count), 124);
+        assert_eq!(offset_of!(BitLockSamplingDefaults, eos_token_ids), 128);
+        assert_eq!(offset_of!(BitLockSamplingDefaults, source_tier_mask), 160);
+
         unsafe {
             assert!(bitlock_model_runner_create(std::ptr::null(), 3, 128, 0).is_null());
             let err_msg = CStr::from_ptr(bitlock_last_error()).to_string_lossy();
@@ -292,9 +433,28 @@ mod tests {
                 bitlock_model_runner_info(std::ptr::null(), std::ptr::null_mut()),
                 -1
             );
+            assert_eq!(
+                bitlock_model_runner_sampling_defaults(std::ptr::null(), std::ptr::null_mut()),
+                -1
+            );
             assert_eq!(bitlock_model_runner_reset_telemetry(std::ptr::null()), -1);
             assert_eq!(
                 bitlock_model_runner_get_telemetry(std::ptr::null(), std::ptr::null_mut()),
+                -1
+            );
+            assert_eq!(
+                bitlock_model_runner_generate(
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    0,
+                    0,
+                    std::ptr::null(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                ),
                 -1
             );
             assert_eq!(

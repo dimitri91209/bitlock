@@ -133,8 +133,11 @@ bool advance_fp16_draft_tile_cursor(
             uint aw_idx                = row_local >> 2u;
             uint aw_sh                 = (row_local & 3u) << 3u;
             uint a0_u8                 = (primary_weight_buf.data[anchor_base + aw_idx] >> aw_sh) & 0xFFu;
+            uint a1_u8                 = (num_bands >= 2u)
+                                       ? ((primary_weight_buf.data[anchor_base + 4u + aw_idx] >> aw_sh) & 0xFFu)
+                                       : 255u;
             cursor.cur_superblock_mode = superblock_mode;
-            cursor.cur_a01_packed      = a0_u8;
+            cursor.cur_a01_packed      = a0_u8 | (a1_u8 << 8u);
             cursor.blk_idx             = sub_start;
             cursor.sub_end             = sub_end;
         }
@@ -208,13 +211,17 @@ void accumulate_prefetched_fp16_draft_tile(
     bool has_two_bands   = is_dual || is_quad;
 
     uint b0_mask32 = 0xFFFFFFFFu;
+    uint b1_mask32 = 0u;
     if (is_dual) {
         b0_mask32 = ~band_sel_pref;
+        b1_mask32 = band_sel_pref;
     } else if (is_quad) {
         uint q0   = primary_weight_buf.data[meta.band_sel_base + (lane_idx << 1u) + 0u];
         uint q1   = primary_weight_buf.data[meta.band_sel_base + (lane_idx << 1u) + 1u];
         b0_mask32 = pack_even_bits_16((~q0) & (~(q0 >> 1u)) & 0x55555555u)
                   | (pack_even_bits_16((~q1) & (~(q1 >> 1u)) & 0x55555555u) << 16u);
+        b1_mask32 = pack_even_bits_16(q0 & (~(q0 >> 1u)) & 0x55555555u)
+                  | (pack_even_bits_16(q1 & (~(q1 >> 1u)) & 0x55555555u) << 16u);
     }
 
     int  act_block_exp2 = meta.act_block_exp2;
@@ -292,6 +299,7 @@ void accumulate_prefetched_fp16_draft_tile(
     }
 
     int half_dot_b0 = 0;
+    int half_dot_b1 = 0;
 
     if (!has_two_bands) {
         half_dot_b0  = dotPacked4x8EXT(int(pack_signed_quotient_nibble_quad(nib_word0,        sign_word)),        int(act_quad0));
@@ -303,15 +311,47 @@ void accumulate_prefetched_fp16_draft_tile(
         half_dot_b0 += dotPacked4x8EXT(int(pack_signed_quotient_nibble_quad(nib_word3,        sign_word >> 24u)), int(act_quad6));
         half_dot_b0 += dotPacked4x8EXT(int(pack_signed_quotient_nibble_quad(nib_word3 >> 16u, sign_word >> 28u)), int(act_quad7));
     } else {
-        // Band-0-only fast Draft (8 OpSDot instead of 16, 1 merge instead of 2) on top of RAW_FP16_ACT + hoisted anchors.
-        half_dot_b0  = dotPacked4x8EXT(int(pack_signed_quotient_nibble_quad(nib_word0,        sign_word)        & expand_bytes01_to_ff(spread_nibble_to_bytes01(b0_mask32))),        int(act_quad0));
-        half_dot_b0 += dotPacked4x8EXT(int(pack_signed_quotient_nibble_quad(nib_word0 >> 16u, sign_word >> 4u)  & expand_bytes01_to_ff(spread_nibble_to_bytes01(b0_mask32 >> 4u))),  int(act_quad1));
-        half_dot_b0 += dotPacked4x8EXT(int(pack_signed_quotient_nibble_quad(nib_word1,        sign_word >> 8u)  & expand_bytes01_to_ff(spread_nibble_to_bytes01(b0_mask32 >> 8u))),  int(act_quad2));
-        half_dot_b0 += dotPacked4x8EXT(int(pack_signed_quotient_nibble_quad(nib_word1 >> 16u, sign_word >> 12u) & expand_bytes01_to_ff(spread_nibble_to_bytes01(b0_mask32 >> 12u))), int(act_quad3));
-        half_dot_b0 += dotPacked4x8EXT(int(pack_signed_quotient_nibble_quad(nib_word2,        sign_word >> 16u) & expand_bytes01_to_ff(spread_nibble_to_bytes01(b0_mask32 >> 16u))), int(act_quad4));
-        half_dot_b0 += dotPacked4x8EXT(int(pack_signed_quotient_nibble_quad(nib_word2 >> 16u, sign_word >> 20u) & expand_bytes01_to_ff(spread_nibble_to_bytes01(b0_mask32 >> 20u))), int(act_quad5));
-        half_dot_b0 += dotPacked4x8EXT(int(pack_signed_quotient_nibble_quad(nib_word3,        sign_word >> 24u) & expand_bytes01_to_ff(spread_nibble_to_bytes01(b0_mask32 >> 24u))), int(act_quad6));
-        half_dot_b0 += dotPacked4x8EXT(int(pack_signed_quotient_nibble_quad(nib_word3 >> 16u, sign_word >> 28u) & expand_bytes01_to_ff(spread_nibble_to_bytes01(b0_mask32 >> 28u))), int(act_quad7));
+        // Accumulate both Band 0 and Band 1 (`8` full octaves across `Mode 1 DualDense`, `0` extra tile VRAM loads).
+        {
+            uint q_quad = pack_signed_quotient_nibble_quad(nib_word0, sign_word);
+            half_dot_b0  = dotPacked4x8EXT(int(q_quad & expand_bytes01_to_ff(spread_nibble_to_bytes01(b0_mask32))), int(act_quad0));
+            half_dot_b1  = dotPacked4x8EXT(int(q_quad & expand_bytes01_to_ff(spread_nibble_to_bytes01(b1_mask32))), int(act_quad0));
+        }
+        {
+            uint q_quad = pack_signed_quotient_nibble_quad(nib_word0 >> 16u, sign_word >> 4u);
+            half_dot_b0 += dotPacked4x8EXT(int(q_quad & expand_bytes01_to_ff(spread_nibble_to_bytes01(b0_mask32 >> 4u))), int(act_quad1));
+            half_dot_b1 += dotPacked4x8EXT(int(q_quad & expand_bytes01_to_ff(spread_nibble_to_bytes01(b1_mask32 >> 4u))), int(act_quad1));
+        }
+        {
+            uint q_quad = pack_signed_quotient_nibble_quad(nib_word1, sign_word >> 8u);
+            half_dot_b0 += dotPacked4x8EXT(int(q_quad & expand_bytes01_to_ff(spread_nibble_to_bytes01(b0_mask32 >> 8u))), int(act_quad2));
+            half_dot_b1 += dotPacked4x8EXT(int(q_quad & expand_bytes01_to_ff(spread_nibble_to_bytes01(b1_mask32 >> 8u))), int(act_quad2));
+        }
+        {
+            uint q_quad = pack_signed_quotient_nibble_quad(nib_word1 >> 16u, sign_word >> 12u);
+            half_dot_b0 += dotPacked4x8EXT(int(q_quad & expand_bytes01_to_ff(spread_nibble_to_bytes01(b0_mask32 >> 12u))), int(act_quad3));
+            half_dot_b1 += dotPacked4x8EXT(int(q_quad & expand_bytes01_to_ff(spread_nibble_to_bytes01(b1_mask32 >> 12u))), int(act_quad3));
+        }
+        {
+            uint q_quad = pack_signed_quotient_nibble_quad(nib_word2, sign_word >> 16u);
+            half_dot_b0 += dotPacked4x8EXT(int(q_quad & expand_bytes01_to_ff(spread_nibble_to_bytes01(b0_mask32 >> 16u))), int(act_quad4));
+            half_dot_b1 += dotPacked4x8EXT(int(q_quad & expand_bytes01_to_ff(spread_nibble_to_bytes01(b1_mask32 >> 16u))), int(act_quad4));
+        }
+        {
+            uint q_quad = pack_signed_quotient_nibble_quad(nib_word2 >> 16u, sign_word >> 20u);
+            half_dot_b0 += dotPacked4x8EXT(int(q_quad & expand_bytes01_to_ff(spread_nibble_to_bytes01(b0_mask32 >> 20u))), int(act_quad5));
+            half_dot_b1 += dotPacked4x8EXT(int(q_quad & expand_bytes01_to_ff(spread_nibble_to_bytes01(b1_mask32 >> 20u))), int(act_quad5));
+        }
+        {
+            uint q_quad = pack_signed_quotient_nibble_quad(nib_word3, sign_word >> 24u);
+            half_dot_b0 += dotPacked4x8EXT(int(q_quad & expand_bytes01_to_ff(spread_nibble_to_bytes01(b0_mask32 >> 24u))), int(act_quad6));
+            half_dot_b1 += dotPacked4x8EXT(int(q_quad & expand_bytes01_to_ff(spread_nibble_to_bytes01(b1_mask32 >> 24u))), int(act_quad6));
+        }
+        {
+            uint q_quad = pack_signed_quotient_nibble_quad(nib_word3 >> 16u, sign_word >> 28u);
+            half_dot_b0 += dotPacked4x8EXT(int(q_quad & expand_bytes01_to_ff(spread_nibble_to_bytes01(b0_mask32 >> 28u))), int(act_quad7));
+            half_dot_b1 += dotPacked4x8EXT(int(q_quad & expand_bytes01_to_ff(spread_nibble_to_bytes01(b1_mask32 >> 28u))), int(act_quad7));
+        }
     }
 
     if (esc_words != 0u) {
@@ -361,8 +401,11 @@ void accumulate_prefetched_fp16_draft_tile(
                 int  signed_delta = (int(escape_delta) ^ sign_mask) - sign_mask;
                 uint act_word     = smem_act_b0_hi[act_lds_base + (col_in_half >> 2u)];
                 uint act_byte     = (act_word >> ((col_in_half & 3u) << 3u)) & 0xFFu;
+                int esc_prod = dotPacked4x8EXT(int(uint(signed_delta) & 0xFFu), int(act_byte));
                 if (((b0_mask32 >> col_in_half) & 1u) != 0u) {
-                    half_dot_b0 += dotPacked4x8EXT(int(uint(signed_delta) & 0xFFu), int(act_byte));
+                    half_dot_b0 += esc_prod;
+                } else if (has_two_bands && ((b1_mask32 >> col_in_half) & 1u) != 0u) {
+                    half_dot_b1 += esc_prod;
                 }
                 bit_shift += 5u;
                 if (bit_shift >= 32u && esc_mask != 0u) {
@@ -382,6 +425,15 @@ void accumulate_prefetched_fp16_draft_tile(
         uint a0_u8 = meta.a01_packed & 0xFFu;
         if (a0_u8 != 255u) {
             draft_bfp30_merge(acc_mantissa, acc_exp2, full_dot_b0, int(a0_u8) + act_block_exp2 - 104);
+        }
+    }
+    if (has_two_bands) {
+        int full_dot_b1 = half_dot_b1 + ((gl_SubgroupSize >= 32u) ? subgroupShuffleXor(half_dot_b1, 16u) : 0);
+        if (k_half_idx == 0u && full_dot_b1 != 0) {
+            uint a1_u8 = (meta.a01_packed >> 8u) & 0xFFu;
+            if (a1_u8 != 255u) {
+                draft_bfp30_merge(acc_mantissa, acc_exp2, full_dot_b1, int(a1_u8) + act_block_exp2 - 104);
+            }
         }
     }
 }

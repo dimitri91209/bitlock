@@ -13,6 +13,7 @@
 //! `crate::next_gen_codec::binary_format::FormatId`, and `serde_json`.
 
 use crate::common::safetensors_header::read_safetensors_header_from_file;
+use crate::common::sampling_config::{read_optional_json_file, CheckpointSamplingDefaults};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -36,15 +37,14 @@ pub use capabilities::format_id_label;
 
 use capabilities::{
     detect_multimodal_capabilities, detect_quant_format, detect_template_capabilities,
-    resolve_generation_defaults, sanitize_model_id,
+    sanitize_model_id,
 };
 
-/// Default fallback `max_new_tokens` when neither checkpoint metadata nor caller specifies one.
-pub const DEFAULT_MAX_NEW_TOKENS: usize = 2048;
+pub use crate::common::sampling_config::DEFAULT_MAX_NEW_TOKENS;
 
 /// Active native (unquantized) KV-cache element dtype supported by the runtime.
 ///
-/// Quantized KV dtypes (`FP8`/`INT8`/`INT4`) remain out of scope until Roadmap #3 lands.
+/// Quantized KV dtypes (`FP8`/`INT8`/`INT4`) remain out of scope until Roadmap #2 lands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum NativeKvDtype {
@@ -93,24 +93,6 @@ impl NativeKvDtype {
             _ => None,
         }
     }
-}
-
-/// Auto-filled sampling and token-ID defaults resolved in precedence order:
-/// `generation_config.json` -> `.safetensors` `__metadata__` -> `config.json` -> safe defaults.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct GenerationDefaults {
-    pub temperature: f64,
-    pub top_p: f64,
-    pub top_k: u32,
-    pub min_p: f64,
-    pub repetition_penalty: f64,
-    pub max_new_tokens: usize,
-    pub bos_token_id: Option<u32>,
-    pub eos_token_ids: Vec<u32>,
-    pub pad_token_id: Option<u32>,
-    pub do_sample: bool,
-    /// Provenance map recording which file supplied each resolved field.
-    pub sources: BTreeMap<String, String>,
 }
 
 /// Display-only multimodal capability flags detected from `config.json` architecture markers.
@@ -178,7 +160,7 @@ pub struct ModelMetadata {
     pub disk_bytes: u64,
     pub shard_count: usize,
     pub quant: QuantFormatInfo,
-    pub defaults: GenerationDefaults,
+    pub defaults: CheckpointSamplingDefaults,
     pub multimodal: MultimodalCapabilities,
     pub template: TemplateCapabilities,
     pub has_tokenizer_json: bool,
@@ -230,9 +212,9 @@ impl ModelMetadata {
             return Err(format!("no .safetensors shards found in '{}'", dir.display()));
         }
 
-        let config_val = read_json_optional(&abs_dir.join("config.json"));
-        let gen_config_val = read_json_optional(&abs_dir.join("generation_config.json"));
-        let tok_config_val = read_json_optional(&abs_dir.join("tokenizer_config.json"));
+        let config_val = read_optional_json_file(&abs_dir.join("config.json"));
+        let gen_config_val = read_optional_json_file(&abs_dir.join("generation_config.json"));
+        let tok_config_val = read_optional_json_file(&abs_dir.join("tokenizer_config.json"));
         let has_tokenizer_json = abs_dir.join("tokenizer.json").is_file();
         let has_chat_template_file = abs_dir.join("chat_template.jinja").is_file();
 
@@ -243,7 +225,7 @@ impl ModelMetadata {
         let mut first_weight_dtype_raw: Option<String> = None;
         let mut has_bitlock_tensors = false;
 
-        for (idx, shard) in shard_paths.iter().enumerate() {
+        for shard in &shard_paths {
             if let Ok(meta) = fs::metadata(shard) {
                 disk_bytes = disk_bytes.saturating_add(meta.len());
             }
@@ -265,14 +247,10 @@ impl ModelMetadata {
                         first_weight_dtype = NativeKvDtype::from_str_lossy(&t.dtype);
                     }
                 }
+                // Retain `__metadata__` across all sorted shards `0..N` so multi-shard sampling/EOS
+                // metadata on shard `>= 1` is preserved (`§1.1` #2).
                 if let Some(Value::Object(map)) = meta_opt {
-                    // Always keep shard 0 metadata; on later shards keep only if it carries quant descriptors.
-                    if idx == 0
-                        || map.contains_key("tensor_descriptors_json")
-                        || map.contains_key("bitlock_tensor_specs")
-                    {
-                        header_meta_list.push(map);
-                    }
+                    header_meta_list.push(map);
                 }
             }
         }
@@ -359,10 +337,11 @@ impl ModelMetadata {
             config_val.as_ref(),
             &model_type,
         );
-        let defaults = resolve_generation_defaults(
+        let defaults = CheckpointSamplingDefaults::resolve_from_sources(
             gen_config_val.as_ref(),
             &header_meta_list,
             config_val.as_ref(),
+            tok_config_val.as_ref(),
             max_position_embeddings,
         );
 
@@ -479,11 +458,6 @@ fn collect_safetensors_shards(dir: &Path) -> Result<Vec<PathBuf>, String> {
     }
     shards.sort();
     Ok(shards)
-}
-
-fn read_json_optional(path: &Path) -> Option<Value> {
-    let data = fs::read_to_string(path).ok()?;
-    serde_json::from_str(&data).ok()
 }
 
 fn get_str_cfg(

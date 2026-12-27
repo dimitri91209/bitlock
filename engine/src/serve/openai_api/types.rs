@@ -9,6 +9,7 @@
 //! Calls: `crate::serve::openai_api::media::{MediaPayload, NormalizedMessage}`, `serde_json`.
 
 use super::media::{MediaPayload, NormalizedMessage};
+use crate::common::sampling_config::{SamplingDecimal, SamplingParamOverrides};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::sync::atomic::AtomicBool;
@@ -17,13 +18,18 @@ use std::sync::atomic::AtomicBool;
 #[derive(Debug, Clone)]
 pub struct GenerationParams {
     pub max_new_tokens: u32,
-    pub temperature: Option<f32>,
-    pub top_p: Option<f32>,
+    pub temperature: Option<SamplingDecimal>,
+    pub top_p: Option<SamplingDecimal>,
     pub top_k: Option<u32>,
-    pub min_p: Option<f32>,
-    pub repetition_penalty: Option<f32>,
+    pub min_p: Option<SamplingDecimal>,
+    pub repetition_penalty: Option<SamplingDecimal>,
+    pub frequency_penalty: Option<SamplingDecimal>,
+    pub presence_penalty: Option<SamplingDecimal>,
+    pub logit_bias: Option<Vec<(u32, f32)>>,
+    pub stop_token_ids: Vec<u32>,
     pub seed: Option<u64>,
     pub use_graph: Option<bool>,
+    pub use_self_spec: Option<bool>,
     pub enable_thinking: bool,
     pub reasoning_effort: Option<String>,
     /// Per-request override for persistent KV disk cache (`None` = inherit server saved default).
@@ -33,27 +39,34 @@ pub struct GenerationParams {
 }
 
 impl GenerationParams {
-    /// Validate optional sampling fields (`temperature`, `top_p`, `min_p`, `repetition_penalty`)
-    /// so out-of-range or non-finite values fail fast with HTTP `400`.
+    /// Convert HTTP request overrides into canonical `SamplingParamOverrides` (`Core Rule 2`).
+    #[inline]
+    pub fn to_sampling_overrides(&self) -> SamplingParamOverrides {
+        SamplingParamOverrides {
+            temperature: self.temperature,
+            top_p: self.top_p,
+            top_k: self.top_k,
+            min_p: self.min_p,
+            repetition_penalty: self.repetition_penalty,
+            frequency_penalty: self.frequency_penalty,
+            presence_penalty: self.presence_penalty,
+            seed: self.seed,
+        }
+    }
+
+    /// Validate optional sampling fields (`temperature`, `top_p`, `min_p`, `repetition_penalty`,
+    /// `frequency_penalty`, `presence_penalty`, `logit_bias`) so out-of-range or non-finite values
+    /// fail fast with HTTP `400 invalid_sampling`.
     pub fn validate_sampling(&self) -> Result<(), String> {
-        if let Some(t) = self.temperature {
-            if !t.is_finite() || t < 0.0 {
-                return Err("temperature must be a finite number >= 0.0".to_string());
-            }
-        }
-        if let Some(p) = self.top_p {
-            if !p.is_finite() || p <= 0.0 || p > 1.0 {
-                return Err("top_p must be a finite number in (0.0, 1.0]".to_string());
-            }
-        }
-        if let Some(mp) = self.min_p {
-            if !mp.is_finite() || mp < 0.0 || mp > 1.0 {
-                return Err("min_p must be a finite number in [0.0, 1.0]".to_string());
-            }
-        }
-        if let Some(rp) = self.repetition_penalty {
-            if !rp.is_finite() || rp <= 0.0 {
-                return Err("repetition_penalty must be a finite number > 0.0".to_string());
+        self.to_sampling_overrides().validate()?;
+        if let Some(ref biases) = self.logit_bias {
+            for &(token_id, bias) in biases {
+                if !bias.is_finite() || !(-100.0..=100.0).contains(&bias) {
+                    return Err(format!(
+                        "logit_bias for token_id {} must be a finite number in [-100.0, 100.0]",
+                        token_id
+                    ));
+                }
             }
         }
         Ok(())
@@ -236,6 +249,13 @@ pub trait ServeEngine: Send {
     /// starting generation or emitting SSE headers (returns HTTP `400 invalid_media` on error).
     fn validate_media_payload(&self, _media: &MediaPayload) -> Result<(), String> {
         Ok(())
+    }
+
+    /// Validate sampling parameters (including `logit_bias` `token_id < vocab_size` and
+    /// checkpoint-default resolution) before starting generation or emitting SSE headers
+    /// (returns HTTP `400 invalid_sampling` on error).
+    fn validate_sampling_params(&self, params: &GenerationParams) -> Result<(), String> {
+        params.validate_sampling()
     }
 
     /// Generate tokens autoregressively, invoking `on_text` with each incrementally decoded UTF-8 delta.

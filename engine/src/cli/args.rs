@@ -4,7 +4,7 @@
 //!
 //! Centralizes parsing of `--max-memory` / `--mem-max`, `--vram-max`, `--bitwise-strict`,
 //! `--accuracy-mode`, `--disable-*` / `--disable-dtypes`, `--config`, and `--report-out` so every
-//! `bitlock` / `bitlock` subcommand applies identical YAML -> CLI precedence and environment propagation.
+//! `bitlock` subcommand applies identical YAML -> CLI precedence and environment propagation.
 //!
 //! Used by: `crate::cli::{mod, commands_quantize, commands_verify_inspect, commands_emit_configs, commands_bench}`.
 //! Calls: `crate::common::disable_flags::{CANONICAL_DTYPE_FLAG_BITS, DisableConfig, DisabledDtypesMask,
@@ -52,13 +52,13 @@ fn parse_cli_bool(raw: &str, flag_label: &str) -> Result<bool, String> {
     }
 }
 
-/// Print the full command-line usage banner for `bitlock` / `bitlock` to standard error (`stderr`).
+/// Print the full command-line usage banner for `bitlock` to standard error (`stderr`).
 ///
 /// Used by: `crate::cli::run_cli_from_args` and `--help` branches in all CLI subcommands.
 /// Calls: `eprintln!`.
 pub fn print_usage() {
     eprintln!(
-        "BitLock {} - Universal Lossless & Greedy-Exact Quantizer & Runtime",
+        "BitLock {} - Universal Lossless Safetensors Compressor & Vulkan 1.3+ Runtime (Greedy & Stochastic)",
         crate::serve::BITLOCK_VERSION
     );
     eprintln!(
@@ -68,26 +68,35 @@ USAGE:
   bitlock --config bitlock.yaml
   bitlock quantize-model [--config bitlock.yaml] --input <model_dir|in.safetensors> --output <out_dir|out.safetensors>
                       [--max-memory <SIZE|auto>] [--vram-max <SIZE|auto>] [--threads <N|auto>]
-                      [--roofline-passthrough] [--report-out <json>]
+                      [--roofline-passthrough] [DTYPE_DISABLE_FLAGS] [--report-out <json>]
   bitlock quantize       [--config bitlock.yaml] --input <in.safetensors> --output <out.safetensors>
                       [--max-memory <SIZE|auto>] [--vram-max <SIZE|auto>] [--threads <N|auto>]
-                      [--report-out <json>]
-  bitlock dequantize     [--config bitlock.yaml] --input <in.bitlock|in.safetensors|in_dir|-> --output <out.safetensors|out_dir|-> [--max-memory <SIZE|auto>] [--threads <N|auto>] [--report-out <json>]
-  bitlock verify         [--config bitlock.yaml] --input <in.bitlock|in.safetensors|in_dir|-> --original <orig.safetensors|orig_dir> [--with-inspect] [--max-memory <SIZE|auto>] [--threads <N|auto>] [--report-out <json>]
-  bitlock inspect        [--config bitlock.yaml] --input <in.bitlock|in.safetensors|in_dir|-> [--max-memory <SIZE|auto>] [--report-out <json>]
+                      [DTYPE_DISABLE_FLAGS] [--report-out <json>]
+  bitlock dequantize     [--config bitlock.yaml] --input <in.safetensors|in_dir|-> --output <out.safetensors|out_dir|-> [--max-memory <SIZE|auto>] [--threads <N|auto>] [--report-out <json>]
+  bitlock verify         [--config bitlock.yaml] --input <in.safetensors|in_dir|-> --original <orig.safetensors|orig_dir> [--with-inspect] [--max-memory <SIZE|auto>] [--threads <N|auto>] [--report-out <json>]
+  bitlock inspect        [--config bitlock.yaml] --input <in.safetensors|in_dir|-> [--max-memory <SIZE|auto>] [--report-out <json>]
+  bitlock roundtrip      --input <model_dir|in.safetensors> [--mode format10|mode-a|mode-b]
+  bitlock generate       --model <model_dir> [--prompt <text> | --prompt-ids 1,2,3] [--tokens 64]
+                      [--temperature <dec>] [--top-p <dec>] [--top-k <u32>] [--min-p <dec>]
+                      [--repetition-penalty <dec>] [--frequency-penalty <dec>] [--presence-penalty <dec>]
+                      [--seed <u64>] [--greedy] [--ignore-eos] [--max-seq-len 512] [--max-batch-n 64]
+                      [--mode auto|eager|direct|spec] [--compare-native <orig_dir>] [--report-out <json>]
+  bitlock bench          --model <model_dir> [--native <orig_dir>] [--prompt-ids 1,2,3] [--tokens 64]
+                      [--warmup 4] [--iters 3] [--max-seq-len 512] [--max-batch-n 64] [--report-out <json>]
+  bitlock model-bench    --model <model_dir> [--backend vulkan] [--graph] [--prompt <text> | --prompt-ids 1,2,3,4]
+                      [--gen-tokens 32] [--iters 8] [--warmup-ms 250] [--max-seq-len 256] [--report-out <json>]
+  bitlock gpu-verify     [--backend vulkan] [--max-memory <SIZE|auto>] [--vram-max <SIZE|auto>] [DTYPE_DISABLE_FLAGS] [--report-out <json>]
   bitlock emit-configs   [--config bitlock.yaml] [--model <quant_dir>] [--out-dir runtime_configs] [--model-id <name>]
                       [--host 127.0.0.1] [--port 8096] [--lemonade-port 13306] [--device auto] [--dtype auto]
-                      [--backend auto|hip|vulkan|cpu] [--native-serve] [--max-memory <SIZE|auto>] [--vram-max <SIZE|auto>]
+                      [--backend auto|vulkan] [--native-serve] [--max-memory <SIZE|auto>] [--vram-max <SIZE|auto>]
                       [DTYPE_DISABLE_FLAGS] [--report-out <json>]
   bitlock --serve        [--model <model_dir>] [--models-dir <dir>]... [--host 127.0.0.1] [--port 8096] [--lan]
-                      [--max-seq-len <N>] [--kv-dtype auto|bf16|fp16|fp32] [--backend auto|vulkan|hip]
+                      [--max-seq-len <N>] [--kv-dtype auto|bf16|fp16|fp32] [--backend auto|vulkan]
                       [--ckpt-dir <dir>] [--max-slots 8] [--min-tokens 4096] [--restore-threads 5]
                       [--verify-restore[=true|false] | --no-verify-restore] [--password <secret>] [--open] [--report-out <json>]
                       (Note: --lan binds 0.0.0.0 with no password required and prints http://<lan-ip>:<port> for phones; both can also be toggled live in the Web UI.)
   bitlock --update       [--check] [--yes|-y]
   bitlock slice-safetensors --input <in.safetensors> --output <out.safetensors> --max-tensors <K>
-  bitlock gpu-verify     [--backend hip|vulkan|both] [--max-memory <SIZE|auto>] [--vram-max <SIZE|auto>] [DTYPE_DISABLE_FLAGS] [--report-out <json>]
-  bitlock model-bench    --model <model_dir> [--backend vulkan|hip] [--graph] [--gen-tokens 32] [--iters 8] [--max-seq-len 256] [--prompt-ids 1,2,3,4] [--report-out <json>]
   (Note: --mem-max is an alias for --max-memory; --threads auto uses <=80% CPU threads capped by RAM budget; BITLOCK_* env vars also honored.)
 
 DTYPE_DISABLE_FLAGS (also honors env BITLOCK_DISABLE_DTYPES and BITLOCK_ENABLE_DTYPES):

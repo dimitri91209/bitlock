@@ -303,7 +303,11 @@ pub fn record_nvfp4_siblings(
 ) -> Result<(), String> {
     let can_fuse = is_mode_a_draft || n_tokens == 1 || (n_tokens <= 16 && ctx_has_int_dot(ctx));
     for &(w, bias, out) in siblings {
-        let out_stride_u32 = w.orig_shape[0].div_ceil(2) as u32;
+        let out_stride_u32 = if out_dtype == NextGenDtype::Fp32 {
+            w.orig_shape[0] as u32
+        } else {
+            w.orig_shape[0].div_ceil(2) as u32
+        };
         let bias_arg = bias.map(|b| (b, 0u32));
         if is_mode_a_draft {
             record_nvfp4_draft_n1_ex(

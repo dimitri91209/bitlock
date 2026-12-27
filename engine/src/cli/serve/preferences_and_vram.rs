@@ -250,18 +250,9 @@ mod tests {
             disk_bytes: 12 * 1024 * 1024 * 1024,
             shard_count: 1,
             quant: Default::default(),
-            defaults: crate::serve::model_metadata::GenerationDefaults {
-                temperature: 0.0,
-                top_p: 1.0,
-                top_k: 0,
-                min_p: 0.0,
-                repetition_penalty: 1.0,
+            defaults: crate::common::sampling_config::CheckpointSamplingDefaults {
                 max_new_tokens: 512,
-                bos_token_id: None,
-                eos_token_ids: vec![],
-                pad_token_id: None,
-                do_sample: false,
-                sources: Default::default(),
+                ..Default::default()
             },
             multimodal: Default::default(),
             template: Default::default(),

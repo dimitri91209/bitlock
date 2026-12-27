@@ -6,9 +6,13 @@
 //! Fisher-Yates shuffles, Gaussian test-vector synthesis, and deterministic `H_64` Rademacher
 //! sign-seed derivation across sibling Transformer projections (`{q,k,v}_proj`, `{gate,up}_proj`).
 //!
-//! Used by: `crate::verification::gpu_verify_suite`, `crate::cli::commands_bench`, `engine/tests/common/`,
-//! and quantization sign-seed builders.
+//! Used by: `crate::verification::gpu_verify_suite`, `crate::cli::commands_bench`,
+//! `crate::cli::commands_nextgen`, `crate::cli::serve::engine`, `crate::runtime::c_abi_exports`,
+//! `crate::next_gen_runtime::c_abi`, `engine/tests/common/`, and quantization sign-seed builders.
 //! Calls: Pure wrapping 64-bit integer arithmetic and standard IEEE-754 `f64` scaling.
+
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Advance a 64-bit `SplitMix64` state by one step and return the bijectively mixed 64-bit output word.
 ///
@@ -63,15 +67,16 @@ impl SplitMix64 {
     }
 }
 
-/// Disjoint stream tags for stateless counter-based speculative-decode RNG (`§6.4`, `L6`).
-pub const SPEC_RNG_STREAM_PICK: u8 = 0;
-pub const SPEC_RNG_STREAM_DRAFT: u8 = 1;
-pub const SPEC_RNG_STREAM_ACCEPT: u8 = 2;
-pub const SPEC_RNG_STREAM_RESID: u8 = 3;
+/// Disjoint stream tags for stateless counter-based universal stochastic sampling RNG (`§4.3.1`).
+pub const SAMPLING_RNG_STREAM_TOKEN_PICK: u8 = 0;
+pub const SAMPLING_RNG_STREAM_DRAFT_PICK: u8 = 1;
+pub const SAMPLING_RNG_STREAM_VERIFY_ACCEPT: u8 = 2;
+pub const SAMPLING_RNG_STREAM_RESIDUAL_PICK: u8 = 3;
 
-/// Stateless Stafford Mix13 (`SplitMix64` finalizer) matching `spec_verify_reject_and_kv_rollback.comp`.
+/// Stateless Stafford Mix13 (`SplitMix64` finalizer) matching `stochastic_verify_common.glsl`.
 ///
-/// Used by: `spec_rng_uniform_q30` and pure-integer rejection-sampling parity tests.
+/// Used by: `universal_rng_uniform_q30`, `next_fallback_sampling_seed`, and pure-integer
+/// rejection-sampling parity tests.
 /// Calls: Pure wrapping 64-bit integer arithmetic.
 #[inline]
 pub const fn splitmix64_hash(mut word: u64) -> u64 {
@@ -80,42 +85,68 @@ pub const fn splitmix64_hash(mut word: u64) -> u64 {
     word ^ (word >> 31)
 }
 
-/// Encode `(abs_pos:20, branch_idx:4, token_id:18, stream_tag:3)` into the exact disjoint 64-bit
-/// counter layout proved injective by `Qwen4SpecAndSamplingSpec.spec_rng_counter_injective`:
-/// - bits `0..19`:  `abs_pos` (`0..1_048_575`, covers `1M` context)
-/// - bits `20..23`: `branch_idx` (`0..15`, covers `M <= 8` tree siblings)
-/// - bits `24..39`: reserved `0`
-/// - bits `40..57`: `token_id` (`0..262_143`, covers `vocab = 248_320`)
-/// - bits `58..60`: reserved `0`
-/// - bits `61..63`: `stream_tag` (`0..7`)
+/// Monotonic counter mixed with host wall-clock nanoseconds to derive non-repeating fallback
+/// sampling seeds whenever a caller omits `seed`.
+static FALLBACK_SAMPLING_SEED_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Generate a non-zero, non-repeating 64-bit fallback sampling seed for unseeded stochastic calls.
 ///
-/// Used by: `spec_rng_uniform_q30` and `spec_verify_reject_and_kv_rollback.comp` parity tests.
+/// Mixes wall-clock nanoseconds with a monotonic `AtomicU64` sequence counter via
+/// `splitmix64_hash` and maps `0 -> 0x9E37_79B9_7F4A_7C15` so the returned seed is never zero.
+///
+/// Used by: `crate::runtime::c_abi_exports`, `crate::next_gen_runtime::c_abi`,
+/// `crate::cli::serve::engine`, and `crate::cli::commands_nextgen`.
+/// Calls: `splitmix64_hash`.
+pub fn next_fallback_sampling_seed() -> u64 {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    let seq = FALLBACK_SAMPLING_SEED_SEQ.fetch_add(1, Ordering::Relaxed);
+    let mixed = splitmix64_hash(nanos ^ seq.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+    if mixed == 0 {
+        0x9E37_79B9_7F4A_7C15
+    } else {
+        mixed
+    }
+}
+
+/// Encode `(orig_token_id:32, abs_pos:24, branch_idx:5, stream_tag:3)` into the zero-cross-shift
+/// 64-bit counter layout proved injective by `UniversalStochasticSamplingSpec.universal_rng_counter_injective`:
+/// - `c_lo` (bits `0..31`):  `orig_token_id` (`0..4_294_967_295`, covers `4.29B` vocab including `Gemma-3` `262K+`)
+/// - `c_hi` (bits `32..55`): `abs_pos` (`0..16_777_215`, covers `16.7M` context)
+/// - `c_hi` (bits `56..60`): `branch_idx` (`0..31`, covers `<= 32` tree/burst slots)
+/// - `c_hi` (bits `61..63`): `stream_tag` (`0..7`)
+///
+/// Used by: `universal_rng_uniform_q30` and GPU shader parity tests.
 #[inline]
-pub const fn encode_spec_rng_counter(
+pub const fn encode_universal_rng_counter(
+    orig_token_id: u32,
     abs_pos: u32,
     branch_idx: u8,
-    token_id: u32,
     stream_tag: u8,
 ) -> u64 {
-    ((abs_pos & 0x000F_FFFF) as u64)
-        | (((branch_idx & 0x0F) as u64) << 20)
-        | (((token_id & 0x0003_FFFF) as u64) << 40)
-        | (((stream_tag & 0x07) as u64) << 61)
+    let c_lo = orig_token_id as u64;
+    let c_hi = ((abs_pos & 0x00FF_FFFF) as u64)
+        | (((branch_idx & 0x1F) as u64) << 24)
+        | (((stream_tag & 0x07) as u64) << 29);
+    c_lo | (c_hi << 32)
 }
 
 /// Stateless exact uniform integer draw in `[0, 2^30)` (`z_hi >> 2`, zero float division).
 ///
-/// Used by: `crate::next_gen_runtime::nvfp4_hybrid_cpu_gpu::spec_tree` and rejection-sampling tests.
-/// Calls: `encode_spec_rng_counter`, `splitmix64_hash`.
+/// Used by: `crate::common::sampling_config`, `crate::next_gen_runtime::nvfp4_hybrid_cpu_gpu::spec_tree`,
+/// and rejection-sampling parity tests.
+/// Calls: `encode_universal_rng_counter`, `splitmix64_hash`.
 #[inline]
-pub const fn spec_rng_uniform_q30(
+pub const fn universal_rng_uniform_q30(
     seed: u64,
     abs_pos: u32,
     branch_idx: u8,
-    token_id: u32,
+    orig_token_id: u32,
     stream_tag: u8,
 ) -> u32 {
-    let counter = encode_spec_rng_counter(abs_pos, branch_idx, token_id, stream_tag);
+    let counter = encode_universal_rng_counter(orig_token_id, abs_pos, branch_idx, stream_tag);
     (splitmix64_hash(seed ^ counter) >> 34) as u32
 }
 
@@ -294,22 +325,51 @@ mod tests {
     }
 
     #[test]
-    fn test_spec_rng_counter_disjoint_and_q30_bounds() {
-        let c0 = encode_spec_rng_counter(0, 0, 0, SPEC_RNG_STREAM_PICK);
-        let c1 = encode_spec_rng_counter(1_048_575, 15, 262_143, 7);
-        let c_draft = encode_spec_rng_counter(42, 3, 248_319, SPEC_RNG_STREAM_DRAFT);
-        let c_accept = encode_spec_rng_counter(42, 3, 248_319, SPEC_RNG_STREAM_ACCEPT);
-        let c_resid = encode_spec_rng_counter(42, 3, 248_319, SPEC_RNG_STREAM_RESID);
+    fn test_universal_rng_counter_disjoint_and_q30_bounds() {
+        let c0 = encode_universal_rng_counter(0, 0, 0, SAMPLING_RNG_STREAM_TOKEN_PICK);
+        let c1 = encode_universal_rng_counter(262_207, 16_777_215, 31, 7);
+        let c_gemma_a = encode_universal_rng_counter(262_143, 42, 3, SAMPLING_RNG_STREAM_VERIFY_ACCEPT);
+        let c_gemma_b = encode_universal_rng_counter(262_144, 42, 3, SAMPLING_RNG_STREAM_VERIFY_ACCEPT);
+        let c_gemma_c = encode_universal_rng_counter(1_000_000, 42, 3, SAMPLING_RNG_STREAM_VERIFY_ACCEPT);
+        let c_draft = encode_universal_rng_counter(248_319, 42, 3, SAMPLING_RNG_STREAM_DRAFT_PICK);
+        let c_accept = encode_universal_rng_counter(248_319, 42, 3, SAMPLING_RNG_STREAM_VERIFY_ACCEPT);
+        let c_resid = encode_universal_rng_counter(248_319, 42, 3, SAMPLING_RNG_STREAM_RESIDUAL_PICK);
         assert_eq!(c0, 0);
         assert_ne!(c0, c1);
+        assert_ne!(c_gemma_a, c_gemma_b);
+        assert_ne!(c_gemma_b, c_gemma_c);
         assert_ne!(c_draft, c_accept);
         assert_ne!(c_accept, c_resid);
         assert_ne!(c_draft, c_resid);
-        let u = spec_rng_uniform_q30(0x1234_5678_9ABC_DEF0, 1_048_575, 7, 248_319, SPEC_RNG_STREAM_ACCEPT);
+        let u = universal_rng_uniform_q30(
+            0x1234_5678_9ABC_DEF0,
+            1_048_575,
+            7,
+            262_207,
+            SAMPLING_RNG_STREAM_VERIFY_ACCEPT,
+        );
         assert!(u < (1u32 << 30));
         assert_eq!(
             u,
-            spec_rng_uniform_q30(0x1234_5678_9ABC_DEF0, 1_048_575, 7, 248_319, SPEC_RNG_STREAM_ACCEPT)
+            universal_rng_uniform_q30(
+                0x1234_5678_9ABC_DEF0,
+                1_048_575,
+                7,
+                262_207,
+                SAMPLING_RNG_STREAM_VERIFY_ACCEPT,
+            )
         );
+    }
+
+    #[test]
+    fn test_next_fallback_sampling_seed_nonzero_and_distinct() {
+        let s0 = next_fallback_sampling_seed();
+        let s1 = next_fallback_sampling_seed();
+        let s2 = next_fallback_sampling_seed();
+        assert_ne!(s0, 0);
+        assert_ne!(s1, 0);
+        assert_ne!(s2, 0);
+        assert_ne!(s0, s1);
+        assert_ne!(s1, s2);
     }
 }

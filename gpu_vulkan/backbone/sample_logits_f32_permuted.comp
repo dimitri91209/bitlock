@@ -1,0 +1,11 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 BitLock Maintainers & Contributors
+// Single-purpose Vulkan 1.3+ stochastic sampler: FP32 logits, permuted (`fiber_perm`), DirectDraw (`7` SSBOs).
+// Used by: `engine/src/next_gen_runtime/stochastic_sampling.rs`.
+// Calls:   `sample_logits_common.glsl`.
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#define SAMPLE_INPUT_DTYPE    0
+#define SAMPLE_HAS_FIBER_PERM 1
+#define SAMPLE_EMIT_MODE      0
+#include "sample_logits_common.glsl"

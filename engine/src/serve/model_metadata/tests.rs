@@ -6,8 +6,9 @@
 //! Calls: `crate::serve::model_metadata::*`.
 
 use super::benchmark_catalog::parse_iso8601_utc_to_unix_secs;
-use super::capabilities::{extract_native_effort_levels, resolve_generation_defaults};
+use super::capabilities::extract_native_effort_levels;
 use super::*;
+use crate::common::sampling_config::{CheckpointSamplingDefaults, SamplingDecimal};
 
 #[test]
 fn kv_vram_integer_calculator_exact() {
@@ -40,12 +41,18 @@ fn defaults_precedence_and_eos_array() {
         "bos_token_id": 151643,
         "repetition_penalty": 1.1
     });
-    let defs = resolve_generation_defaults(Some(&gen), &[meta], Some(&cfg), 40960);
-    assert_eq!(defs.temperature, 0.6);
+    let defs = CheckpointSamplingDefaults::resolve_from_sources(
+        Some(&gen),
+        &[meta],
+        Some(&cfg),
+        None,
+        40960,
+    );
+    assert_eq!(defs.temperature, SamplingDecimal::new(6, 1));
     assert_eq!(defs.sources.get("temperature").map(String::as_str), Some("generation_config.json"));
-    assert_eq!(defs.min_p, 0.05);
+    assert_eq!(defs.min_p, SamplingDecimal::new(5, 2));
     assert_eq!(defs.sources.get("min_p").map(String::as_str), Some("safetensors.__metadata__"));
-    assert_eq!(defs.repetition_penalty, 1.1);
+    assert_eq!(defs.repetition_penalty, SamplingDecimal::new(11, 1));
     assert_eq!(defs.sources.get("repetition_penalty").map(String::as_str), Some("config.json"));
     assert_eq!(defs.eos_token_ids, vec![151645, 151643]);
     assert_eq!(defs.bos_token_id, Some(151643));
@@ -78,9 +85,9 @@ fn inspect_approved_local_checkpoints() {
         assert_eq!(m.model_type, "qwen3");
         assert_eq!(m.kv_bytes_per_token, 147_456);
         assert_eq!(m.defaults.eos_token_ids, vec![151645, 151643]);
-        assert_eq!(m.defaults.temperature, 0.6);
+        assert_eq!(m.defaults.temperature, SamplingDecimal::new(6, 1));
         assert_eq!(m.defaults.top_k, 20);
-        assert_eq!(m.defaults.top_p, 0.95);
+        assert_eq!(m.defaults.top_p, SamplingDecimal::new(95, 2));
         // Qwen3-8B has reserved <|image_pad|> tokens but NO vision encoder!
         assert!(!m.multimodal.vision && !m.multimodal.audio);
         assert!(m.template.supports_thinking);

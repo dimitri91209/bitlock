@@ -20,12 +20,13 @@ use super::preferences_and_vram::{
 };
 use super::quantize_jobs::{build_quant_options_snapshot, QuantizeJobManager};
 use crate::common::gpu_abi_layout::{BITLOCK_BACKEND_HIP, BITLOCK_BACKEND_VULKAN};
+use crate::common::prng::next_fallback_sampling_seed;
 use crate::runtime::model_runner::{BitLockModelRunner, FinishReason};
 use crate::serve::kv_disk_cache::{
     default_ckpt_dir, is_completed_assistant_turn, DiskCkptConfig, DiskCkptManager, KvCacheDtype,
     KvGeometry, NoExtraState, RopeFingerprintInput, TurnMarkers, DEFAULT_MAX_SLOTS,
 };
-use crate::serve::model_metadata::{GenerationDefaults, ModelMetadata, NativeKvDtype};
+use crate::serve::model_metadata::{ModelMetadata, NativeKvDtype};
 use crate::serve::openai_api::{
     CkptConfigSnapshot, EngineStatusSnapshot, GenerationParams, GenerationStats, LoadModelRequest,
     MediaPayload, NormalizedMessage, ServeEngine, UpdateCkptConfigRequest,
@@ -39,54 +40,42 @@ struct ActiveLoadedModel {
     meta: ModelMetadata,
     tokenizer: ModelTokenizer,
     runner: BitLockModelRunner,
-    ckpt: DiskCkptManager,
+    ckpt: Option<DiskCkptManager>,
     ckpt_slot: Option<u64>,
     turn_markers: TurnMarkers,
     max_seq_len: u32,
     use_graph: bool,
-    kv_geometry: KvGeometry,
+    kv_geometry: Option<KvGeometry>,
 }
 
-/// Resolve per-request sampling parameters against the loaded model's `GenerationDefaults`.
-///
-/// When a request omits `temperature`, `top_p`, `top_k`, `min_p`, or `repetition_penalty`,
-/// the model's `generation_config.json` defaults apply (defaulting to non-greedy whenever
-/// `defaults.do_sample && defaults.temperature > 0.0`). An explicit `temperature: 0.0`
-/// request stays strictly deterministic greedy even when the model specifies a non-unit
-/// default `repetition_penalty`.
-///
-/// Used by: `BitLockServeEngine::generate_stream` and unit tests.
-/// Calls: `std::time::SystemTime::now`.
-fn resolve_sampling_params_with_defaults(
-    params: &GenerationParams,
-    defaults: &GenerationDefaults,
-) -> crate::next_gen_runtime::qwen4_sampling_ops::StochasticSamplingParams {
-    let default_temperature = if defaults.do_sample && defaults.temperature > 0.0 {
-        defaults.temperature as f32
-    } else {
-        0.0
-    };
-    let explicit_greedy = params.temperature == Some(0.0);
-    let repetition_penalty = if explicit_greedy && params.repetition_penalty.is_none() {
-        1.0
-    } else {
-        params
-            .repetition_penalty
-            .unwrap_or(defaults.repetition_penalty as f32)
-    };
-    crate::next_gen_runtime::qwen4_sampling_ops::StochasticSamplingParams {
-        temperature: params.temperature.unwrap_or(default_temperature),
-        top_p: params.top_p.unwrap_or(defaults.top_p as f32),
-        top_k: params.top_k.unwrap_or(defaults.top_k),
-        min_p: params.min_p.unwrap_or(defaults.min_p as f32),
-        repetition_penalty,
-        seed: params.seed.unwrap_or_else(|| {
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos() as u64)
-                .unwrap_or(0x9E37_79B9_7F4A_7C15)
-        }),
+impl ActiveLoadedModel {
+    fn flush_and_stop_ckpt(&self) {
+        if let Some(ref ckpt) = self.ckpt {
+            ckpt.flush();
+            ckpt.stop_worker();
+        }
     }
+}
+
+/// Validate `logit_bias` token IDs against `vocab_size` and test full checkpoint-default resolution.
+fn validate_runner_sampling_params(
+    active: &ActiveLoadedModel,
+    params: &GenerationParams,
+) -> Result<(), String> {
+    params.validate_sampling()?;
+    if let Some(ref biases) = params.logit_bias {
+        for &(token_id, _) in biases {
+            if u64::from(token_id) >= active.meta.vocab_size {
+                return Err(format!(
+                    "logit_bias token_id {} out of range (vocab_size = {})",
+                    token_id, active.meta.vocab_size
+                ));
+            }
+        }
+    }
+    let overrides = params.to_sampling_overrides();
+    let _ = active.meta.defaults.resolve_sampling_params(&overrides, 0)?;
+    Ok(())
 }
 
 /// Validate numeric multimodal tensors against the loaded runner backend and frontends.
@@ -236,8 +225,7 @@ impl BitLockServeEngine {
         let meta = ModelMetadata::inspect_checkpoint(model_dir)?;
         // Drop previous runner and flush its disk checkpoint worker BEFORE querying free VRAM & allocating new VRAM.
         if let Some(prev) = self.active.take() {
-            prev.ckpt.flush();
-            prev.ckpt.stop_worker();
+            prev.flush_and_stop_ckpt();
             drop(prev);
         }
 
@@ -254,28 +242,32 @@ impl BitLockServeEngine {
 
         let tokenizer = ModelTokenizer::load(model_dir, &meta.defaults.eos_token_ids)?;
         let runner = BitLockModelRunner::open(model_dir, self.backend_code, max_seq_len, 0)?;
-        let geom = runner.kv_cache_geometry();
         let ckpt_dtype = KvCacheDtype::from_str_name(runner.active_kv_dtype_name())
             .unwrap_or_else(|| match meta.native_kv_dtype {
                 NativeKvDtype::Bf16 => KvCacheDtype::Bf16,
                 NativeKvDtype::Fp16 => KvCacheDtype::Fp16,
                 NativeKvDtype::Fp32 => KvCacheDtype::Fp32,
             });
-        let kv_geometry =
-            KvGeometry::native(geom.num_layers, geom.num_kv_heads, geom.head_dim, ckpt_dtype);
         let turn_markers = build_turn_markers(&tokenizer);
-        let ckpt_cfg = DiskCkptConfig {
-            dir: self.cli.ckpt_dir.clone(),
-            max_slots: self.cli.max_slots,
-            min_tokens: self.cli.min_tokens,
-            restore_threads: self.cli.restore_threads,
-            verify_restore: self.cli.verify_restore,
-            allow_sibling_models: crate::serve::kv_disk_cache::allow_sibling_models_from_env(),
+        let (kv_geometry, ckpt) = if let Some(geom) = runner.kv_cache_geometry() {
+            let kv_geom =
+                KvGeometry::native(geom.num_layers, geom.num_kv_heads, geom.head_dim, ckpt_dtype);
+            let ckpt_cfg = DiskCkptConfig {
+                dir: self.cli.ckpt_dir.clone(),
+                max_slots: self.cli.max_slots,
+                min_tokens: self.cli.min_tokens,
+                restore_threads: self.cli.restore_threads,
+                verify_restore: self.cli.verify_restore,
+                allow_sibling_models: crate::serve::kv_disk_cache::allow_sibling_models_from_env(),
+            };
+            let rope = RopeFingerprintInput::from_theta_f32_bits(geom.rope_theta_bits);
+            let mgr = DiskCkptManager::new(ckpt_cfg, model_dir, kv_geom, rope, turn_markers.clone());
+            mgr.scan();
+            mgr.start_worker();
+            (Some(kv_geom), Some(mgr))
+        } else {
+            (None, None)
         };
-        let rope = RopeFingerprintInput::from_theta_f32_bits(geom.rope_theta_bits);
-        let ckpt = DiskCkptManager::new(ckpt_cfg, model_dir, kv_geometry, rope, turn_markers.clone());
-        ckpt.scan();
-        ckpt.start_worker();
 
         let use_graph = use_graph_override.unwrap_or(true);
         if !self.catalog.iter().any(|m| m.path == meta.path) {
@@ -302,8 +294,7 @@ impl BitLockServeEngine {
     /// Calls: `DiskCkptManager::{flush, stop_worker}`.
     pub fn flush_and_stop_ckpt(&mut self) {
         if let Some(ref active) = self.active {
-            active.ckpt.flush();
-            active.ckpt.stop_worker();
+            active.flush_and_stop_ckpt();
         }
     }
 }
@@ -349,6 +340,8 @@ impl ServeEngine for BitLockServeEngine {
                         "top_k": m.defaults.top_k,
                         "min_p": m.defaults.min_p,
                         "repetition_penalty": m.defaults.repetition_penalty,
+                        "frequency_penalty": m.defaults.frequency_penalty,
+                        "presence_penalty": m.defaults.presence_penalty,
                         "max_new_tokens": m.defaults.max_new_tokens,
                         "bos_token_id": m.defaults.bos_token_id,
                         "eos_token_ids": m.defaults.eos_token_ids,
@@ -410,7 +403,11 @@ impl ServeEngine for BitLockServeEngine {
             BITLOCK_BACKEND_HIP => "hip",
             _ => "unknown",
         };
-        let kv_bytes_per_tok = active.kv_geometry.tok_record_bytes().unwrap_or(0) as u64;
+        let kv_bytes_per_tok = active
+            .kv_geometry
+            .and_then(|g| g.tok_record_bytes())
+            .map(|b| b as u64)
+            .unwrap_or(active.meta.kv_bytes_per_token);
         let est_kv = kv_bytes_per_tok.saturating_mul(active.max_seq_len as u64);
         let telem = active.runner.get_telemetry();
         EngineStatusSnapshot {
@@ -433,7 +430,7 @@ impl ServeEngine for BitLockServeEngine {
             telemetry: json!({
                 "stream_sync_calls": telem.stream_sync_calls,
                 "scratch_unpack_launches": telem.scratch_unpack_launches,
-                "ckpt_slots": active.ckpt.slot_count(),
+                "ckpt_slots": active.ckpt.as_ref().map(|c| c.slot_count()).unwrap_or(0),
                 "self_spec": active.runner.use_self_spec(),
             }),
         }
@@ -485,7 +482,12 @@ impl ServeEngine for BitLockServeEngine {
             min_tokens: self.cli.min_tokens,
             restore_threads: self.cli.restore_threads,
             verify_restore: self.cli.verify_restore,
-            active_slots: self.active.as_ref().map(|a| a.ckpt.slot_count()).unwrap_or(0),
+            active_slots: self
+                .active
+                .as_ref()
+                .and_then(|a| a.ckpt.as_ref())
+                .map(|c| c.slot_count())
+                .unwrap_or(0),
             prefs_path: self.prefs_path.to_string_lossy().into_owned(),
         }
     }
@@ -522,29 +524,33 @@ impl ServeEngine for BitLockServeEngine {
 
         if dir_or_slots_changed {
             if let Some(ref mut active) = self.active {
-                active.ckpt.flush();
-                active.ckpt.stop_worker();
-                let ckpt_cfg = DiskCkptConfig {
-                    dir: self.cli.ckpt_dir.clone(),
-                    max_slots: self.cli.max_slots,
-                    min_tokens: self.cli.min_tokens,
-                    restore_threads: self.cli.restore_threads,
-                    verify_restore: self.cli.verify_restore,
-                    allow_sibling_models:
-                        crate::serve::kv_disk_cache::allow_sibling_models_from_env(),
-                };
-                let geom = active.runner.kv_cache_geometry();
-                let rope = RopeFingerprintInput::from_theta_f32_bits(geom.rope_theta_bits);
-                let new_ckpt = DiskCkptManager::new(
-                    ckpt_cfg,
-                    &active.meta.path,
-                    active.kv_geometry,
-                    rope,
-                    active.turn_markers.clone(),
-                );
-                new_ckpt.scan();
-                new_ckpt.start_worker();
-                active.ckpt = new_ckpt;
+                active.flush_and_stop_ckpt();
+                if let (Some(geom), Some(kv_geom)) =
+                    (active.runner.kv_cache_geometry(), active.kv_geometry)
+                {
+                    let ckpt_cfg = DiskCkptConfig {
+                        dir: self.cli.ckpt_dir.clone(),
+                        max_slots: self.cli.max_slots,
+                        min_tokens: self.cli.min_tokens,
+                        restore_threads: self.cli.restore_threads,
+                        verify_restore: self.cli.verify_restore,
+                        allow_sibling_models:
+                            crate::serve::kv_disk_cache::allow_sibling_models_from_env(),
+                    };
+                    let rope = RopeFingerprintInput::from_theta_f32_bits(geom.rope_theta_bits);
+                    let new_ckpt = DiskCkptManager::new(
+                        ckpt_cfg,
+                        &active.meta.path,
+                        kv_geom,
+                        rope,
+                        active.turn_markers.clone(),
+                    );
+                    new_ckpt.scan();
+                    new_ckpt.start_worker();
+                    active.ckpt = Some(new_ckpt);
+                } else {
+                    active.ckpt = None;
+                }
                 active.ckpt_slot = None;
             }
         }
@@ -665,6 +671,13 @@ impl ServeEngine for BitLockServeEngine {
         validate_runner_media_payload(active, media)
     }
 
+    fn validate_sampling_params(&self, params: &GenerationParams) -> Result<(), String> {
+        let Some(active) = self.active.as_ref() else {
+            return params.validate_sampling();
+        };
+        validate_runner_sampling_params(active, params)
+    }
+
     fn generate_stream(
         &mut self,
         prompt_ids: &[u32],
@@ -683,9 +696,12 @@ impl ServeEngine for BitLockServeEngine {
             (None, None)
         };
         let has_media = vlm_media.is_some() || audio_mel.is_some();
-        params.validate_sampling()?;
-        let sampling = resolve_sampling_params_with_defaults(params, &active.meta.defaults);
-        sampling.validate()?;
+        validate_runner_sampling_params(active, params)?;
+        let overrides = params.to_sampling_overrides();
+        let sampling = active
+            .meta
+            .defaults
+            .resolve_sampling_params(&overrides, next_fallback_sampling_seed())?;
 
         let use_disk_cache = !has_media
             && params
@@ -695,86 +711,67 @@ impl ServeEngine for BitLockServeEngine {
         // Check persistent KV disk cache for an exact committed prefix (never double-step token M-1
         // and never reuse a diverged slot suffix on edited turns).
         let mut kv_prefix_len = 0u32;
-        if use_disk_cache
-            && active.ckpt.enabled()
-            && prompt_ids.len() > active.ckpt.config().min_tokens
-        {
-            if let Some((slot, matched_len)) = active.ckpt.find_best_prefix(prompt_ids, &[]) {
-                let exact_committed = active
-                    .ckpt
-                    .committed_ids_of(slot)
-                    .map(|ids| ids.len() == matched_len)
-                    .unwrap_or(false);
-                if exact_committed && matched_len > 0 && matched_len < prompt_ids.len() {
-                    let kv_access = RunnerKvAccess::new(&active.runner, &active.kv_geometry);
-                    let mut no_state = NoExtraState;
-                    if let Ok(outcome) = active.ckpt.restore(slot, &kv_access, &mut no_state) {
-                        if outcome.reused_tokens == matched_len
-                            && outcome.reused_tokens < prompt_ids.len()
-                        {
-                            kv_prefix_len = outcome.reused_tokens as u32;
-                            active.ckpt_slot = Some(slot);
+        if use_disk_cache {
+            if let (Some(ckpt), Some(kv_geom)) = (active.ckpt.as_ref(), active.kv_geometry) {
+                if ckpt.enabled() && prompt_ids.len() > ckpt.config().min_tokens {
+                    if let Some((slot, matched_len)) = ckpt.find_best_prefix(prompt_ids, &[]) {
+                        let exact_committed = ckpt
+                            .committed_ids_of(slot)
+                            .map(|ids| ids.len() == matched_len)
+                            .unwrap_or(false);
+                        if exact_committed && matched_len > 0 && matched_len < prompt_ids.len() {
+                            let kv_access = RunnerKvAccess::new(&active.runner, &kv_geom);
+                            let mut no_state = NoExtraState;
+                            if let Ok(outcome) = ckpt.restore(slot, &kv_access, &mut no_state) {
+                                if outcome.reused_tokens == matched_len
+                                    && outcome.reused_tokens < prompt_ids.len()
+                                {
+                                    kv_prefix_len = outcome.reused_tokens as u32;
+                                    active.ckpt_slot = Some(slot);
+                                }
+                            }
                         }
                     }
                 }
             }
         }
 
-        let eos_ids = active.tokenizer.eos_token_ids();
+        let mut eos_ids: Vec<u32> = active.tokenizer.eos_token_ids().to_vec();
+        for &stop_id in &params.stop_token_ids {
+            if !eos_ids.contains(&stop_id) {
+                eos_ids.push(stop_id);
+            }
+        }
         let use_graph = params.use_graph.unwrap_or(active.use_graph);
         let mut stream_dec = active.tokenizer.new_streaming_decoder(true);
         let mut callback_aborted = false;
 
-        let res = if sampling.is_pure_greedy() {
-            active.runner.generate_greedy_stream_with_prefix_and_media(
-                prompt_ids,
-                kv_prefix_len,
-                params.max_new_tokens,
-                eos_ids,
-                use_graph,
-                vlm_media.as_ref(),
-                audio_mel.as_ref(),
-                None,
-                Some(cancel),
-                |tok| {
-                    if eos_ids.contains(&tok) {
-                        return true;
+        let res = active.runner.generate_with_sampling_stream(
+            prompt_ids,
+            kv_prefix_len,
+            params.max_new_tokens,
+            &eos_ids,
+            use_graph,
+            params.use_self_spec,
+            &sampling,
+            params.logit_bias.as_deref(),
+            vlm_media.as_ref(),
+            audio_mel.as_ref(),
+            None,
+            Some(cancel),
+            |tok| {
+                if eos_ids.contains(&tok) {
+                    return true;
+                }
+                if let Ok(piece) = stream_dec.push(tok, &active.tokenizer) {
+                    if !piece.is_empty() && !on_text(&piece) {
+                        callback_aborted = true;
+                        return false;
                     }
-                    if let Ok(piece) = stream_dec.push(tok, &active.tokenizer) {
-                        if !piece.is_empty() && !on_text(&piece) {
-                            callback_aborted = true;
-                            return false;
-                        }
-                    }
-                    true
-                },
-            )?
-        } else {
-            active.runner.generate_sampled_stream_with_prefix_and_media(
-                prompt_ids,
-                kv_prefix_len,
-                params.max_new_tokens,
-                eos_ids,
-                use_graph,
-                &sampling,
-                vlm_media.as_ref(),
-                audio_mel.as_ref(),
-                None,
-                Some(cancel),
-                |tok| {
-                    if eos_ids.contains(&tok) {
-                        return true;
-                    }
-                    if let Ok(piece) = stream_dec.push(tok, &active.tokenizer) {
-                        if !piece.is_empty() && !on_text(&piece) {
-                            callback_aborted = true;
-                            return false;
-                        }
-                    }
-                    true
-                },
-            )?
-        };
+                }
+                true
+            },
+        )?;
 
         if !callback_aborted && !cancel.load(Ordering::Acquire) {
             if let Ok(tail) = stream_dec.flush(&active.tokenizer) {
@@ -798,26 +795,35 @@ impl ServeEngine for BitLockServeEngine {
             && !callback_aborted
             && !cancel.load(Ordering::Acquire)
             && !res.generated_tokens.is_empty()
-            && active.ckpt.enabled()
         {
-            let mut history = Vec::with_capacity(prompt_ids.len() + res.generated_tokens.len());
-            history.extend_from_slice(prompt_ids);
-            history.extend_from_slice(&res.generated_tokens);
-            let kv_populated_len = history.len().saturating_sub(1);
-            let next_tok = res.generated_tokens.last().copied();
-            if kv_populated_len >= active.ckpt.config().min_tokens
-                && is_completed_assistant_turn(&history, prompt_ids.len(), true, &active.turn_markers)
-            {
-                let kv_access = RunnerKvAccess::new(&active.runner, &active.kv_geometry);
-                let no_state = NoExtraState;
-                active.ckpt_slot = active.ckpt.schedule_persist(
-                    active.ckpt_slot,
-                    &kv_access,
-                    &no_state,
-                    &history[..kv_populated_len],
-                    next_tok,
-                    &[],
-                );
+            if let (Some(ckpt), Some(kv_geom)) = (active.ckpt.as_ref(), active.kv_geometry) {
+                if ckpt.enabled() {
+                    let mut history =
+                        Vec::with_capacity(prompt_ids.len() + res.generated_tokens.len());
+                    history.extend_from_slice(prompt_ids);
+                    history.extend_from_slice(&res.generated_tokens);
+                    let kv_populated_len = history.len().saturating_sub(1);
+                    let next_tok = res.generated_tokens.last().copied();
+                    if kv_populated_len >= ckpt.config().min_tokens
+                        && is_completed_assistant_turn(
+                            &history,
+                            prompt_ids.len(),
+                            true,
+                            &active.turn_markers,
+                        )
+                    {
+                        let kv_access = RunnerKvAccess::new(&active.runner, &kv_geom);
+                        let no_state = NoExtraState;
+                        active.ckpt_slot = ckpt.schedule_persist(
+                            active.ckpt_slot,
+                            &kv_access,
+                            &no_state,
+                            &history[..kv_populated_len],
+                            next_tok,
+                            &[],
+                        );
+                    }
+                }
             }
         }
 
@@ -843,8 +849,7 @@ impl ServeEngine for BitLockServeEngine {
 
     fn unload_model(&mut self) -> EngineStatusSnapshot {
         if let Some(prev) = self.active.take() {
-            prev.ckpt.flush();
-            prev.ckpt.stop_worker();
+            prev.flush_and_stop_ckpt();
             drop(prev);
         }
         self.status_snapshot()
@@ -854,21 +859,25 @@ impl ServeEngine for BitLockServeEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::common::sampling_config::{CheckpointSamplingDefaults, SamplingDecimal};
 
     #[test]
     fn resolve_sampling_params_autoloads_model_defaults_and_honors_explicit_greedy() {
-        let qwen_defaults = GenerationDefaults {
-            temperature: 1.0,
-            top_p: 0.95,
+        let qwen_defaults = CheckpointSamplingDefaults {
+            temperature: SamplingDecimal::ONE,
+            top_p: SamplingDecimal::new(95, 2),
             top_k: 20,
-            min_p: 0.0,
-            repetition_penalty: 1.05,
+            min_p: SamplingDecimal::ZERO,
+            repetition_penalty: SamplingDecimal::new(105, 2),
+            frequency_penalty: SamplingDecimal::ZERO,
+            presence_penalty: SamplingDecimal::new(15, 1),
             max_new_tokens: 512,
             bos_token_id: Some(248044),
             eos_token_ids: vec![248046, 248044],
             pad_token_id: Some(248044),
             do_sample: true,
             sources: Default::default(),
+            source_tier_mask: 0,
         };
         let empty_params = GenerationParams {
             max_new_tokens: 64,
@@ -877,51 +886,68 @@ mod tests {
             top_k: None,
             min_p: None,
             repetition_penalty: None,
+            frequency_penalty: None,
+            presence_penalty: None,
+            logit_bias: None,
+            stop_token_ids: Vec::new(),
             seed: None,
             use_graph: None,
+            use_self_spec: None,
             enable_thinking: false,
             reasoning_effort: None,
             use_disk_cache: None,
             media: None,
         };
 
-        // Omitted fields inherit the loaded model's non-greedy defaults (1.0 / 0.95 / 20).
-        let inherited = resolve_sampling_params_with_defaults(&empty_params, &qwen_defaults);
+        // Omitted fields inherit the loaded model's non-greedy defaults (1.0 / 0.95 / 20 / pres=1.5).
+        let inherited = qwen_defaults
+            .resolve_sampling_params(&empty_params.to_sampling_overrides(), 99)
+            .unwrap();
         assert!(!inherited.is_pure_greedy());
-        assert_eq!(inherited.temperature, 1.0);
-        assert_eq!(inherited.top_p, 0.95);
+        assert_eq!(inherited.temperature, SamplingDecimal::ONE);
+        assert_eq!(inherited.top_p, SamplingDecimal::new(95, 2));
         assert_eq!(inherited.top_k, 20);
-        assert_eq!(inherited.repetition_penalty, 1.05);
-        assert!(inherited.validate().is_ok());
+        assert_eq!(inherited.repetition_penalty, SamplingDecimal::new(105, 2));
+        assert_eq!(inherited.presence_penalty, SamplingDecimal::new(15, 1));
+        assert_eq!(inherited.seed, 99);
 
-        // Explicit temperature=0.0 forces strictly deterministic pure greedy,
-        // even when the model's defaults set repetition_penalty != 1.0.
+        // Explicit temperature=0.0 forces strictly deterministic pure greedy, neutralizing
+        // omitted checkpoint penalties (repetition_penalty=1.0, presence_penalty=0.0).
         let mut greedy_params = empty_params.clone();
-        greedy_params.temperature = Some(0.0);
-        let greedy = resolve_sampling_params_with_defaults(&greedy_params, &qwen_defaults);
+        greedy_params.temperature = Some(SamplingDecimal::ZERO);
+        let greedy = qwen_defaults
+            .resolve_sampling_params(&greedy_params.to_sampling_overrides(), 99)
+            .unwrap();
         assert!(greedy.is_pure_greedy());
-        assert_eq!(greedy.temperature, 0.0);
-        assert_eq!(greedy.repetition_penalty, 1.0);
+        assert_eq!(greedy.temperature, SamplingDecimal::ZERO);
+        assert_eq!(greedy.repetition_penalty, SamplingDecimal::ONE);
+        assert_eq!(greedy.presence_penalty, SamplingDecimal::ZERO);
 
         // Model with do_sample=false keeps omitted requests greedy even if temperature > 0.
         let mut non_sample_defaults = qwen_defaults.clone();
         non_sample_defaults.do_sample = false;
-        let mut non_sample_rep = non_sample_defaults;
-        non_sample_rep.repetition_penalty = 1.0;
-        let stays_greedy = resolve_sampling_params_with_defaults(&empty_params, &non_sample_rep);
+        non_sample_defaults.repetition_penalty = SamplingDecimal::ONE;
+        non_sample_defaults.presence_penalty = SamplingDecimal::ZERO;
+        let stays_greedy = non_sample_defaults
+            .resolve_sampling_params(&empty_params.to_sampling_overrides(), 99)
+            .unwrap();
         assert!(stays_greedy.is_pure_greedy());
-        assert_eq!(stays_greedy.temperature, 0.0);
+        assert_eq!(stays_greedy.temperature, SamplingDecimal::ZERO);
 
         // Explicit request overrides take precedence over model defaults.
         let mut override_params = empty_params;
-        override_params.temperature = Some(0.7);
+        override_params.temperature = Some(SamplingDecimal::new(7, 1));
         override_params.top_k = Some(40);
+        override_params.frequency_penalty = Some(SamplingDecimal::new(25, 2));
         override_params.seed = Some(42);
-        let overridden = resolve_sampling_params_with_defaults(&override_params, &qwen_defaults);
+        let overridden = qwen_defaults
+            .resolve_sampling_params(&override_params.to_sampling_overrides(), 99)
+            .unwrap();
         assert!(!overridden.is_pure_greedy());
-        assert_eq!(overridden.temperature, 0.7);
-        assert_eq!(overridden.top_p, 0.95);
+        assert_eq!(overridden.temperature, SamplingDecimal::new(7, 1));
+        assert_eq!(overridden.top_p, SamplingDecimal::new(95, 2));
         assert_eq!(overridden.top_k, 40);
+        assert_eq!(overridden.frequency_penalty, SamplingDecimal::new(25, 2));
         assert_eq!(overridden.seed, 42);
     }
 }

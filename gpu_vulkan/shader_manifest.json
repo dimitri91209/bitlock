@@ -1,6 +1,6 @@
 {
   "schema": "bitlock_shader_manifest_v1",
-  "shader_count": 242,
+  "shader_count": 271,
   "shaders": {
     "act_preslice_bf16": {
       "path": "next_gen/bf16/bin/act_preslice_bf16.spv",
@@ -322,6 +322,11 @@
       "family": "bf16",
       "bytes": 47320
     },
+    "funnel_bitnest1r_pass2_topk_lb": {
+      "path": "next_gen/bf16/bin/funnel_bitnest1r_pass2_topk_lb.spv",
+      "family": "bf16",
+      "bytes": 22460
+    },
     "funnel_bitnest1r_pass3_survivors": {
       "path": "next_gen/bf16/bin/funnel_bitnest1r_pass3_survivors.spv",
       "family": "bf16",
@@ -345,7 +350,7 @@
     "funnel_pass2_topk_lb": {
       "path": "next_gen/bf16/bin/funnel_pass2_topk_lb.spv",
       "family": "bf16",
-      "bytes": 21756
+      "bytes": 23520
     },
     "funnel_pass3_survivors": {
       "path": "next_gen/bf16/bin/funnel_pass3_survivors.spv",
@@ -600,7 +605,7 @@
     "gemv_fp16_draft_subtractive_four_octave": {
       "path": "next_gen/fp16/bin/gemv_fp16_draft_subtractive_four_octave.spv",
       "family": "fp16",
-      "bytes": 81480
+      "bytes": 89584
     },
     "gemv_fp16_draft_subtractive_four_octave_sdot": {
       "path": "next_gen/fp16/bin/gemv_fp16_draft_subtractive_four_octave_sdot.spv",
@@ -1162,15 +1167,145 @@
       "family": "legacy_bin",
       "bytes": 68772
     },
+    "sample_logits_bf16_core13": {
+      "path": "bin/sample_logits_bf16_core13.spv",
+      "family": "legacy_bin",
+      "bytes": 32140
+    },
+    "sample_logits_bf16_draft_core13": {
+      "path": "bin/sample_logits_bf16_draft_core13.spv",
+      "family": "legacy_bin",
+      "bytes": 34048
+    },
+    "sample_logits_bf16_draft_full": {
+      "path": "bin/sample_logits_bf16_draft_full.spv",
+      "family": "legacy_bin",
+      "bytes": 34048
+    },
+    "sample_logits_bf16_full": {
+      "path": "bin/sample_logits_bf16_full.spv",
+      "family": "legacy_bin",
+      "bytes": 32140
+    },
+    "sample_logits_bf16_permuted_core13": {
+      "path": "bin/sample_logits_bf16_permuted_core13.spv",
+      "family": "legacy_bin",
+      "bytes": 32360
+    },
+    "sample_logits_bf16_permuted_draft_core13": {
+      "path": "bin/sample_logits_bf16_permuted_draft_core13.spv",
+      "family": "legacy_bin",
+      "bytes": 34268
+    },
+    "sample_logits_bf16_permuted_draft_full": {
+      "path": "bin/sample_logits_bf16_permuted_draft_full.spv",
+      "family": "legacy_bin",
+      "bytes": 34268
+    },
+    "sample_logits_bf16_permuted_full": {
+      "path": "bin/sample_logits_bf16_permuted_full.spv",
+      "family": "legacy_bin",
+      "bytes": 32360
+    },
     "sample_logits_f32_core13": {
       "path": "bin/sample_logits_f32_core13.spv",
       "family": "legacy_bin",
-      "bytes": 18228
+      "bytes": 32020
+    },
+    "sample_logits_f32_draft_core13": {
+      "path": "bin/sample_logits_f32_draft_core13.spv",
+      "family": "legacy_bin",
+      "bytes": 33928
+    },
+    "sample_logits_f32_draft_full": {
+      "path": "bin/sample_logits_f32_draft_full.spv",
+      "family": "legacy_bin",
+      "bytes": 33928
     },
     "sample_logits_f32_full": {
       "path": "bin/sample_logits_f32_full.spv",
       "family": "legacy_bin",
-      "bytes": 18228
+      "bytes": 32020
+    },
+    "sample_logits_f32_permuted_core13": {
+      "path": "bin/sample_logits_f32_permuted_core13.spv",
+      "family": "legacy_bin",
+      "bytes": 32240
+    },
+    "sample_logits_f32_permuted_draft_core13": {
+      "path": "bin/sample_logits_f32_permuted_draft_core13.spv",
+      "family": "legacy_bin",
+      "bytes": 34148
+    },
+    "sample_logits_f32_permuted_draft_full": {
+      "path": "bin/sample_logits_f32_permuted_draft_full.spv",
+      "family": "legacy_bin",
+      "bytes": 34148
+    },
+    "sample_logits_f32_permuted_full": {
+      "path": "bin/sample_logits_f32_permuted_full.spv",
+      "family": "legacy_bin",
+      "bytes": 32240
+    },
+    "sample_logits_f32_permuted_verify_q30_core13": {
+      "path": "bin/sample_logits_f32_permuted_verify_q30_core13.spv",
+      "family": "legacy_bin",
+      "bytes": 30388
+    },
+    "sample_logits_f32_permuted_verify_q30_full": {
+      "path": "bin/sample_logits_f32_permuted_verify_q30_full.spv",
+      "family": "legacy_bin",
+      "bytes": 30388
+    },
+    "sample_logits_f32_verify_q30_core13": {
+      "path": "bin/sample_logits_f32_verify_q30_core13.spv",
+      "family": "legacy_bin",
+      "bytes": 30168
+    },
+    "sample_logits_f32_verify_q30_full": {
+      "path": "bin/sample_logits_f32_verify_q30_full.spv",
+      "family": "legacy_bin",
+      "bytes": 30168
+    },
+    "sample_logits_fp16_core13": {
+      "path": "bin/sample_logits_fp16_core13.spv",
+      "family": "legacy_bin",
+      "bytes": 32984
+    },
+    "sample_logits_fp16_draft_core13": {
+      "path": "bin/sample_logits_fp16_draft_core13.spv",
+      "family": "legacy_bin",
+      "bytes": 34892
+    },
+    "sample_logits_fp16_draft_full": {
+      "path": "bin/sample_logits_fp16_draft_full.spv",
+      "family": "legacy_bin",
+      "bytes": 34892
+    },
+    "sample_logits_fp16_full": {
+      "path": "bin/sample_logits_fp16_full.spv",
+      "family": "legacy_bin",
+      "bytes": 32984
+    },
+    "sample_logits_fp16_permuted_core13": {
+      "path": "bin/sample_logits_fp16_permuted_core13.spv",
+      "family": "legacy_bin",
+      "bytes": 33204
+    },
+    "sample_logits_fp16_permuted_draft_core13": {
+      "path": "bin/sample_logits_fp16_permuted_draft_core13.spv",
+      "family": "legacy_bin",
+      "bytes": 35112
+    },
+    "sample_logits_fp16_permuted_draft_full": {
+      "path": "bin/sample_logits_fp16_permuted_draft_full.spv",
+      "family": "legacy_bin",
+      "bytes": 35112
+    },
+    "sample_logits_fp16_permuted_full": {
+      "path": "bin/sample_logits_fp16_permuted_full.spv",
+      "family": "legacy_bin",
+      "bytes": 33204
     },
     "spec_verify_and_kv_rollback": {
       "path": "next_gen/bf16/bin/spec_verify_and_kv_rollback.spv",
@@ -1180,12 +1315,22 @@
     "spec_verify_reject_and_kv_rollback_core13": {
       "path": "bin/spec_verify_reject_and_kv_rollback_core13.spv",
       "family": "legacy_bin",
-      "bytes": 17868
+      "bytes": 23836
     },
     "spec_verify_reject_and_kv_rollback_full": {
       "path": "bin/spec_verify_reject_and_kv_rollback_full.spv",
       "family": "legacy_bin",
-      "bytes": 17868
+      "bytes": 23836
+    },
+    "spec_verify_reject_and_kv_rollback_tree_core13": {
+      "path": "bin/spec_verify_reject_and_kv_rollback_tree_core13.spv",
+      "family": "legacy_bin",
+      "bytes": 11992
+    },
+    "spec_verify_reject_and_kv_rollback_tree_full": {
+      "path": "bin/spec_verify_reject_and_kv_rollback_tree_full.spv",
+      "family": "legacy_bin",
+      "bytes": 11992
     },
     "splitk_reduce_sticky_i64": {
       "path": "next_gen/bf16/bin/splitk_reduce_sticky_i64.spv",

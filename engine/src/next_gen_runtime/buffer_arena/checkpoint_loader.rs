@@ -639,7 +639,7 @@ impl NextGenModelArena {
 
         // 5. Upload optional `lm_head` `MatrixBlockFibers` / `FlashProve` sidecar tables once at load time (`0` D2H).
         let mut upload_optional_lm_head_sidecar =
-            |suffix: &str| -> Result<Option<Arc<VulkanDeviceBuffer>>, String> {
+            |suffix: &str| -> Result<Option<(Arc<VulkanDeviceBuffer>, Vec<u8>)>, String> {
                 let candidate_key = parsed
                     .raw_entries
                     .keys()
@@ -651,13 +651,32 @@ impl NextGenModelArena {
                 let bytes = parsed.read_raw_bytes(&key)?;
                 vram_weight_bytes += bytes.len() as u64;
                 let device_buf = ctx.alloc_and_upload_device(&bytes)?;
-                Ok(Some(Arc::new(device_buf)))
+                Ok(Some((Arc::new(device_buf), bytes)))
             };
-        let lm_head_fiber_perm_buf = upload_optional_lm_head_sidecar(".lm_head_fiber_perm_u32")?;
+        let (lm_head_fiber_perm_buf, lm_head_fiber_perm_host) =
+            match upload_optional_lm_head_sidecar(".lm_head_fiber_perm_u32")? {
+                Some((device_buf, bytes)) => {
+                    if bytes.len() % 4 != 0 {
+                        return Err(format!(
+                            "lm_head_fiber_perm_u32 byte length {} is not a multiple of 4",
+                            bytes.len()
+                        ));
+                    }
+                    let host_perm: Arc<[u32]> = bytes
+                        .chunks_exact(4)
+                        .map(|chunk| u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
+                        .collect::<Vec<u32>>()
+                        .into();
+                    (Some(device_buf), Some(host_perm))
+                }
+                None => (None, None),
+            };
         let lm_head_residual_norm_ceil_buf =
-            upload_optional_lm_head_sidecar(".row_residual_norm_ceil_u16")?;
+            upload_optional_lm_head_sidecar(".row_residual_norm_ceil_u16")?
+                .map(|(device_buf, _)| device_buf);
         let lm_head_max_anchor_exp_buf =
-            upload_optional_lm_head_sidecar(".row_max_anchor_exp_u8")?;
+            upload_optional_lm_head_sidecar(".row_max_anchor_exp_u8")?
+                .map(|(device_buf, _)| device_buf);
 
         Ok(Self {
             is_nextgen_quantized: parsed.is_nextgen_quantized,
@@ -667,6 +686,7 @@ impl NextGenModelArena {
             weights,
             shared_column_shifts,
             lm_head_fiber_perm_buf,
+            lm_head_fiber_perm_host,
             lm_head_residual_norm_ceil_buf,
             lm_head_max_anchor_exp_buf,
         })

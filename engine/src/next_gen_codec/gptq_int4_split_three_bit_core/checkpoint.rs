@@ -21,7 +21,9 @@ use crate::next_gen_codec::gptq_int4_split_three_bit_core::{
 };
 use crate::next_gen_codec::quantize_model::QuantizeSummary;
 use crate::next_gen_codec::safetensors_io::{
-    write_aligned_safetensors, LoadedSafetensors, OutputTensor, SafetensorsHeaderIndex,
+    copy_checkpoint_sidecar_files, maybe_stamp_sampling_defaults_for_output, parent_dir_or_dot,
+    shard_order_zero_last, write_aligned_safetensors, write_checkpoint_index_json_if_needed,
+    LoadedSafetensors, OutputTensor, SafetensorsHeaderIndex,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -202,19 +204,23 @@ pub fn quantize_gptq_int4_safetensors_file(
     input_path: &Path,
     output_path: &Path,
 ) -> Result<QuantizeSummary, String> {
+    quantize_gptq_int4_safetensors_file_with_stamp(
+        input_path,
+        output_path,
+        Some(parent_dir_or_dot(input_path)),
+        None,
+    )
+}
+
+fn quantize_gptq_int4_safetensors_file_with_stamp(
+    input_path: &Path,
+    output_path: &Path,
+    stamp_from_dir: Option<&Path>,
+    stamp_byte_budget: Option<usize>,
+) -> Result<QuantizeSummary, String> {
     let loaded = LoadedSafetensors::open(input_path)?;
     let original_bytes = loaded.file_len();
-    let qzeros_plus_one = input_path
-        .parent()
-        .map(|p| {
-            if p.as_os_str().is_empty() {
-                Path::new(".")
-            } else {
-                p
-            }
-        })
-        .map(detect_qzeros_plus_one_from_dir)
-        .unwrap_or(true);
+    let qzeros_plus_one = detect_qzeros_plus_one_from_dir(parent_dir_or_dot(input_path));
 
     // Discover all GPTQ linear prefixes (`<prefix>.qweight` with companion scales/qzeros/g_idx)
     let mut gptq_prefixes: Vec<String> = Vec::new();
@@ -815,6 +821,14 @@ pub fn quantize_gptq_int4_safetensors_file(
     let desc_json = serde_json::to_string(&descriptors)
         .map_err(|e| format!("Failed to serialize tensor_descriptors_json: {e}"))?;
     metadata.insert("tensor_descriptors_json".to_string(), desc_json);
+    if let Some(src_dir) = stamp_from_dir {
+        maybe_stamp_sampling_defaults_for_output(
+            src_dir,
+            &mut metadata,
+            &output_tensors,
+            stamp_byte_budget.unwrap_or(original_bytes),
+        )?;
+    }
 
     let quantized_bytes = write_aligned_safetensors(output_path, &metadata, &output_tensors)?;
     Ok(QuantizeSummary {
@@ -832,8 +846,6 @@ pub fn quantize_gptq_int4_checkpoint_dir(
     input_dir: &Path,
     output_dir: &Path,
 ) -> Result<QuantizeSummary, String> {
-    std::fs::create_dir_all(output_dir)
-        .map_err(|e| format!("Failed creating {}: {e}", output_dir.display()))?;
     let mut total = QuantizeSummary {
         original_bytes: 0,
         quantized_bytes: 0,
@@ -842,29 +854,47 @@ pub fn quantize_gptq_int4_checkpoint_dir(
         fused_moe_slabs: 0,
         conv_lowered_count: 0,
     };
-    for entry in std::fs::read_dir(input_dir)
-        .map_err(|e| format!("Failed reading {}: {e}", input_dir.display()))?
-    {
-        let entry = entry.map_err(|e| format!("Dir entry error: {e}"))?;
-        let src = entry.path();
-        let fname = entry.file_name();
-        let dst = output_dir.join(&fname);
-        if src.is_dir() {
-            continue;
-        }
-        if src.extension().and_then(|e| e.to_str()) == Some("safetensors") {
-            let s = quantize_gptq_int4_safetensors_file(&src, &dst)?;
-            total.original_bytes += s.original_bytes;
-            total.quantized_bytes += s.quantized_bytes;
-            total.encoded_count += s.encoded_count;
-            total.passthrough_count += s.passthrough_count;
-            total.fused_moe_slabs += s.fused_moe_slabs;
-            total.conv_lowered_count += s.conv_lowered_count;
-        } else {
-            std::fs::copy(&src, &dst)
-                .map_err(|e| format!("Failed copying {} -> {}: {e}", src.display(), dst.display()))?;
-        }
+    let shard_names = copy_checkpoint_sidecar_files(input_dir, output_dir)?;
+    let mut total_orig_file_bytes = 0usize;
+    for fname in &shard_names {
+        let src = input_dir.join(fname);
+        total_orig_file_bytes += std::fs::metadata(&src)
+            .map_err(|e| format!("Failed to stat {}: {e}", src.display()))?
+            .len() as usize;
     }
+    let mut new_weight_map: BTreeMap<String, String> = BTreeMap::new();
+    for s_idx in shard_order_zero_last(shard_names.len()) {
+        let fname = &shard_names[s_idx];
+        let src = input_dir.join(fname);
+        let dst = output_dir.join(fname);
+        let stamp_budget =
+            (s_idx == 0).then(|| total_orig_file_bytes.saturating_sub(total.quantized_bytes));
+        let s = quantize_gptq_int4_safetensors_file_with_stamp(
+            &src,
+            &dst,
+            (s_idx == 0).then_some(input_dir),
+            stamp_budget,
+        )?;
+        if shard_names.len() > 1 || input_dir.join("model.safetensors.index.json").exists() {
+            let out_idx = SafetensorsHeaderIndex::open_header_only(&dst)?;
+            for tname in out_idx.tensors.keys() {
+                new_weight_map.insert(tname.clone(), fname.clone());
+            }
+        }
+        total.original_bytes += s.original_bytes;
+        total.quantized_bytes += s.quantized_bytes;
+        total.encoded_count += s.encoded_count;
+        total.passthrough_count += s.passthrough_count;
+        total.fused_moe_slabs += s.fused_moe_slabs;
+        total.conv_lowered_count += s.conv_lowered_count;
+    }
+    write_checkpoint_index_json_if_needed(
+        input_dir,
+        output_dir,
+        shard_names.len(),
+        total.quantized_bytes,
+        &new_weight_map,
+    )?;
     Ok(total)
 }
 

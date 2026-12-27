@@ -1,20 +1,17 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 BitLock Maintainers & Contributors
 //! Unified pure-integer speculative decoding backbone for `qwen4_exp` (`M <= 8` tree verify,
-//! `K <= 3` `mtp.layers.0` drafting, confidence-calibrated n-gram/suffix drafting, adaptive
-//! cost policy, and `§6.4` stochastic rejection-sampling launchers).
+//! `K <= 3` `mtp.layers.0` drafting, confidence-calibrated n-gram/suffix drafting, and adaptive
+//! cost policy).
 //!
 //! Wires all Strata speculative modules into one cohesive [`Qwen4SpecBackbone`]:
 //! - [`crate::next_gen_runtime::nvfp4_hybrid_cpu_gpu::ngram_drafter`] (`SuffixDrafter`,
 //!   `Nvfp4NgramDrafter`, `NgramDrafterConfig`, `ControlTokenConfig`, `DrafterSnapshot`)
 //! - [`crate::next_gen_runtime::nvfp4_hybrid_cpu_gpu::spec_tree`] (`SpecTree`,
-//!   `verify_coupled_q30`, `SpecTree::verify_sampled_cascade`, `clamp_accepted_prefix_at_eos`,
-//!   `normalize_weights_q30`, `pack_embed_slots`)
+//!   `clamp_accepted_prefix_at_eos`, `pack_embed_slots`)
 //! - [`crate::next_gen_runtime::nvfp4_hybrid_cpu_gpu::draft_policy`] (`DraftPolicy`,
 //!   `SpecController`, `should_stop_linear_and_fork_top2_q30`)
-//! - [`crate::next_gen_runtime::qwen4_sampling_ops`] (`record_funnel_pass2_topk_lb`,
-//!   `record_sample_logits_f32`, `record_spec_verify_reject_and_kv_rollback`,
-//!   `StochasticSamplingParams`)
+//! - [`crate::common::sampling_config`] (`SamplingParams`, `SAMPLING_Q30_ONE`)
 //! - [`crate::next_gen_runtime::qwen4_qsa_ops`] (`record_qsa_swa_sink_decode_mtp` on the fixed
 //!   `8,256`-slot SoA slab) with typed [`MtpExpertBackend`] dispatch for `dealignai--` `BF16`
 //!   vs `nvidia--` `FP8` `FormatId 14` (`mtp.layers.0`).
@@ -23,9 +20,10 @@
 //! and zero dead stubs.
 //!
 //! Used by: `crate::next_gen_runtime::qwen4_layer_dispatch`.
-//! Calls: `nvfp4_hybrid_cpu_gpu::{draft_policy, ngram_drafter, spec_tree}`,
-//!        `qwen4_config`, `qwen4_qsa_ops`, `qwen4_sampling_ops`, `vulkan_context`.
+//! Calls: `common::sampling_config`, `nvfp4_hybrid_cpu_gpu::{draft_policy, ngram_drafter, spec_tree}`,
+//!        `qwen4_config`, `qwen4_qsa_ops`, `vulkan_context`.
 
+use crate::common::sampling_config::{SamplingParams, SAMPLING_Q30_ONE};
 use crate::next_gen_runtime::nvfp4_hybrid_cpu_gpu::draft_policy::{
     should_stop_linear_and_fork_top2_q30, DraftPick, DraftPolicy, PROB_SCALE_PPM,
 };
@@ -34,18 +32,12 @@ use crate::next_gen_runtime::nvfp4_hybrid_cpu_gpu::ngram_drafter::{
     Nvfp4NgramDrafter, SuffixDrafter, TokenTextProvider, DEFAULT_LONG_NGRAM_SETS,
 };
 use crate::next_gen_runtime::nvfp4_hybrid_cpu_gpu::spec_tree::{
-    clamp_accepted_prefix_at_eos, normalize_weights_q30, pack_embed_slots, verify_coupled_q30,
-    SpecTree, SpecTreeNodeKind, TreeStopTokens, TreeVerifyResult, MAX_SPEC_TREE_NODES,
-    SPEC_Q30_ONE, SPEC_TOKEN_NULL,
+    clamp_accepted_prefix_at_eos, pack_embed_slots, SpecTree, SpecTreeNodeKind, TreeStopTokens,
+    TreeVerifyResult, MAX_SPEC_TREE_NODES, SPEC_TOKEN_NULL,
 };
 use crate::next_gen_runtime::qwen4_config::Qwen4MtpExpertLayout;
 use crate::next_gen_runtime::qwen4_qsa_ops::{
     record_qsa_swa_sink_decode_mtp, QsaMtpSwaPush, QSA_PREP_FLAG_MTP_SLAB,
-};
-use crate::next_gen_runtime::qwen4_sampling_ops::{
-    funnel_topk_grid_x, record_funnel_pass2_topk_lb, record_sample_logits_f32,
-    record_spec_verify_reject_and_kv_rollback, SampleLogitsPush, SpecVerifyRejectPush,
-    StochasticSamplingParams, QWEN4_SAMPLING_LOCAL_X, VERIFY_MODE_COUPLED, VERIFY_MODE_TREE_POINT,
 };
 use crate::next_gen_runtime::vulkan_context::{
     BufferBinding, NextGenCommandRecorder, NextGenVulkanContext,
@@ -282,6 +274,36 @@ impl Qwen4SpecConfig {
             policy_margin_ppm: DEFAULT_POLICY_MARGIN_PPM,
         }
     }
+
+    /// Construct a speculative config directly from the caller's `eos_token_ids` slice.
+    /// An empty slice disables EOS clamping (`--ignore-eos`); a 2+ slice populates both
+    /// `eos_id` and `chat_end_id` (callers also check the full slice on emission).
+    pub fn from_eos_list(
+        vocab_size: u32,
+        eos_token_ids: &[u32],
+        mtp_layout: Qwen4MtpExpertLayout,
+    ) -> Self {
+        let mut control = ControlTokenConfig::generic(vocab_size as i32);
+        let eos_id = eos_token_ids.first().map(|&id| id as i32).unwrap_or(-1);
+        let chat_end_id = eos_token_ids.get(1).map(|&id| id as i32);
+        control.eos_token = eos_token_ids.first().map(|&id| id as i32);
+        control.im_end_token = chat_end_id;
+        Self {
+            max_verify_window: MAX_SPEC_TREE_NODES,
+            stop_tokens: TreeStopTokens {
+                eos_id,
+                chat_end_id,
+            },
+            control_tokens: control,
+            mtp: MtpDraftConfig::from_layout(mtp_layout),
+            suffix_min_match: DEFAULT_SUFFIX_MIN_MATCH,
+            suffix_max_match: DEFAULT_SUFFIX_MAX_MATCH,
+            suffix_capacity_tokens: DEFAULT_SUFFIX_CAPACITY_TOKENS,
+            long_ngram_sets: DEFAULT_LONG_NGRAM_SETS,
+            greedy_think_clamp: true,
+            policy_margin_ppm: DEFAULT_POLICY_MARGIN_PPM,
+        }
+    }
 }
 
 /// Outcome of planning one speculative verification round (`M <= 8`).
@@ -311,39 +333,21 @@ pub struct Qwen4VerifyCommit {
     pub rejected_primary_was_top1: bool,
 }
 
-/// Bindings for the `S6` GPU stochastic sampling & rollback pipeline.
-#[derive(Clone, Copy, Debug)]
-pub struct Qwen4SamplingGpuBindings {
-    pub draft_logits: BufferBinding,
-    pub weight_buf1: BufferBinding,
-    pub act_norms: BufferBinding,
-    pub survivor_buf: BufferBinding,
-    pub raw_logits: BufferBinding,
-    pub logit_bias: BufferBinding,
-    pub seen_bitmap: BufferBinding,
-    pub recent_counts: BufferBinding,
-    pub target_probs_q30: BufferBinding,
-    pub draft_probs_q30: BufferBinding,
-    pub tree_children: BufferBinding,
-    pub summary: BufferBinding,
-    pub spec_control_buf: BufferBinding,
-}
-
 /// Cohesive coordinator wiring all Strata speculative decoding modules (`ngram_drafter`,
-/// `spec_tree`, `draft_policy`, `qwen4_sampling_ops`, and `mtp.layers.0` SWA+sink hooks).
+/// `spec_tree`, `draft_policy`, `common::sampling_config`, and `mtp.layers.0` SWA+sink hooks).
 pub struct Qwen4SpecBackbone {
     config: Qwen4SpecConfig,
     suffix_drafter: SuffixDrafter,
     ngram_drafter: Nvfp4NgramDrafter,
     policy: DraftPolicy,
-    sampling: StochasticSamplingParams,
+    sampling: SamplingParams,
     history_i32: Vec<i32>,
     prompt_len: usize,
 }
 
 impl Qwen4SpecBackbone {
     /// Construct a new speculative decoding backbone ready for `reset()` + prompt ingestion.
-    pub fn new(config: Qwen4SpecConfig, sampling: StochasticSamplingParams) -> Result<Self, String> {
+    pub fn new(config: Qwen4SpecConfig, sampling: SamplingParams) -> Result<Self, String> {
         config.mtp.validate()?;
         sampling.validate()?;
         let max_win = config.max_verify_window.clamp(1, MAX_SPEC_TREE_NODES);
@@ -384,12 +388,12 @@ impl Qwen4SpecBackbone {
     }
 
     #[inline]
-    pub fn sampling_params(&self) -> &StochasticSamplingParams {
+    pub fn sampling_params(&self) -> &SamplingParams {
         &self.sampling
     }
 
     #[inline]
-    pub fn set_sampling_params(&mut self, sampling: StochasticSamplingParams) -> Result<(), String> {
+    pub fn set_sampling_params(&mut self, sampling: SamplingParams) -> Result<(), String> {
         sampling.validate()?;
         self.sampling = sampling;
         Ok(())
@@ -554,7 +558,7 @@ impl Qwen4SpecBackbone {
                 let max_total = cap_drafts;
                 let p_mtp_ppm = ((mtp_candidates[0].primary_prob_q30 as u64)
                     .saturating_mul(PROB_SCALE_PPM))
-                    / (SPEC_Q30_ONE as u64);
+                    / (SAMPLING_Q30_ONE as u64);
                 let chain_budget = self.policy.chain(
                     mtp_win,
                     p_mtp_ppm,
@@ -771,108 +775,10 @@ impl Qwen4SpecBackbone {
         }
     }
 
-    /// Verify one coupled linear draft token using exact `u64` Q30 Leviathan/Chen rejection (`L6`).
-    #[inline]
-    pub fn verify_coupled_step_q30(
-        &self,
-        draft_tok: usize,
-        target_p_q30: &[u32],
-        draft_q_q30: &[u32],
-        u_accept_q30: u32,
-        u_resid_q30: u32,
-    ) -> (bool, usize) {
-        verify_coupled_q30(draft_tok, target_p_q30, draft_q_q30, u_accept_q30, u_resid_q30)
-    }
-
-    /// Verify children of `cur_node` using exact without-replacement Q30 point-mass cascade (`L6`).
-    #[inline]
-    pub fn verify_tree_cascade_step_q30(
-        &self,
-        tree: &SpecTree,
-        cur_node: usize,
-        target_p_q30: &[u32],
-        u_accepts_q30: &[u32],
-        u_bonus_q30: u32,
-    ) -> (Option<usize>, usize) {
-        tree.verify_sampled_cascade(cur_node, target_p_q30, u_accepts_q30, u_bonus_q30)
-    }
-
-    /// Normalize non-negative Q30 weights to sum identically to `2^30` (`L6`).
-    #[inline]
-    pub fn normalize_q30(&self, weights_q30: &[u32], argmax_idx: usize) -> Vec<u32> {
-        normalize_weights_q30(weights_q30, argmax_idx)
-    }
-
     /// Pack up to `8` `u16` embedding-cache slots into `(slots_lo, slots_hi)` `i64` words.
     #[inline]
     pub fn pack_tree_embed_slots(&self, slots: &[u16]) -> (i64, i64) {
         pack_embed_slots(slots)
-    }
-
-    /// Record the `S6` GPU stochastic verify + rollback pipeline (`funnel_pass2_topk_lb`,
-    /// `sample_logits_f32`, `spec_verify_reject_and_kv_rollback`).
-    #[allow(clippy::too_many_arguments)]
-    pub fn record_gpu_sampling_and_verify(
-        &self,
-        ctx: &NextGenVulkanContext,
-        recorder: &mut NextGenCommandRecorder<'_>,
-        bindings: &Qwen4SamplingGpuBindings,
-        vocab_size: u32,
-        n_tokens: u32,
-        out_row_stride_u32: u32,
-        slot_stride_u32: u32,
-        funnel_norms_word_off: u32,
-        sample_push: &SampleLogitsPush,
-        verify_push: &SpecVerifyRejectPush,
-    ) -> Result<u32, String> {
-        record_funnel_pass2_topk_lb(
-            ctx,
-            recorder,
-            bindings.draft_logits,
-            bindings.weight_buf1,
-            bindings.act_norms,
-            bindings.survivor_buf,
-            bindings.spec_control_buf,
-            vocab_size,
-            n_tokens,
-            out_row_stride_u32,
-            slot_stride_u32,
-            funnel_norms_word_off,
-            self.sampling.top_k,
-        )?;
-        record_sample_logits_f32(
-            ctx,
-            recorder,
-            bindings.raw_logits,
-            bindings.logit_bias,
-            bindings.seen_bitmap,
-            bindings.recent_counts,
-            bindings.target_probs_q30,
-            bindings.summary,
-            sample_push,
-            n_tokens,
-        )?;
-        record_spec_verify_reject_and_kv_rollback(
-            ctx,
-            recorder,
-            bindings.target_probs_q30,
-            bindings.draft_probs_q30,
-            bindings.tree_children,
-            bindings.seen_bitmap,
-            bindings.spec_control_buf,
-            verify_push,
-        )?;
-        Ok(funnel_topk_grid_x(vocab_size, QWEN4_SAMPLING_LOCAL_X))
-    }
-
-    /// Select the GPU verification mode constant (`VERIFY_MODE_COUPLED` vs `VERIFY_MODE_TREE_POINT`).
-    #[inline]
-    pub fn gpu_verify_mode(tree: &SpecTree) -> u32 {
-        if tree.is_linear_chain() {
-            VERIFY_MODE_COUPLED
-        } else {
-            VERIFY_MODE_TREE_POINT
-        }
     }
 }
 
@@ -885,7 +791,7 @@ mod tests {
 
     fn make_backbone(layout: Qwen4MtpExpertLayout) -> Qwen4SpecBackbone {
         let cfg = Qwen4SpecConfig::new(TEST_VOCAB, TEST_EOS, Some(998), layout);
-        Qwen4SpecBackbone::new(cfg, StochasticSamplingParams::default()).unwrap()
+        Qwen4SpecBackbone::new(cfg, SamplingParams::greedy()).unwrap()
     }
 
     #[test]
@@ -929,10 +835,7 @@ mod tests {
         assert!(plan.tree.node_count >= 2 && plan.tree.node_count <= MAX_SPEC_TREE_NODES);
         assert_eq!(plan.batch_tokens_u32[0], 12);
         assert_eq!(plan.batch_tokens_u32[1], 20);
-        assert_eq!(
-            Qwen4SpecBackbone::gpu_verify_mode(&plan.tree),
-            VERIFY_MODE_COUPLED
-        );
+        assert!(plan.tree.is_linear_chain());
 
         // Target agrees on 20, then predicts EOS (999) instead of 21.
         let mut preds = vec![999u32; plan.tree.node_count];
@@ -953,13 +856,13 @@ mod tests {
         let mtp = [
             MtpCandidate {
                 primary_token: 42,
-                primary_prob_q30: SPEC_Q30_ONE / 2,
+                primary_prob_q30: SAMPLING_Q30_ONE / 2,
                 runner_up_token: Some(77),
-                runner_up_prob_q30: (SPEC_Q30_ONE / 10) * 3,
+                runner_up_prob_q30: (SAMPLING_Q30_ONE / 10) * 3,
             },
             MtpCandidate {
                 primary_token: 55,
-                primary_prob_q30: SPEC_Q30_ONE,
+                primary_prob_q30: SAMPLING_Q30_ONE,
                 runner_up_token: None,
                 runner_up_prob_q30: 0,
             },
@@ -968,32 +871,13 @@ mod tests {
         assert!(plan.used_top2_fork);
         assert_eq!(plan.used_mtp_count, 1);
         assert_eq!(plan.tree.node_count, 3);
-        assert_eq!(
-            Qwen4SpecBackbone::gpu_verify_mode(&plan.tree),
-            VERIFY_MODE_TREE_POINT
-        );
+        assert!(!plan.tree.is_linear_chain());
 
         // Greedy verify accepts the top-2 sibling 77 and emits bonus 88.
         let commit = backbone.verify_and_observe_greedy(&plan, &[77, 0, 88], 4_000);
         assert_eq!(commit.n_accepted_drafts, 1);
         assert_eq!(commit.emitted_tokens, vec![77, 88]);
         assert!(!commit.hit_stop_token);
-
-        // Coupled Q30 self-check: p == q always accepts.
-        let p = backbone.normalize_q30(&[50, 30, 20], 0);
-        let (acc, tok) = backbone.verify_coupled_step_q30(1, &p, &p, SPEC_Q30_ONE - 1, 0);
-        assert!(acc);
-        assert_eq!(tok, 1);
-
-        // Tree cascade Q30 exact check on root's forked children {42, 77}.
-        let mut weights = vec![1u32; 80];
-        weights[42] = 40;
-        weights[77] = 35;
-        let tp = backbone.normalize_q30(&weights, 42);
-        let (hit, chosen) =
-            backbone.verify_tree_cascade_step_q30(&plan.tree, 0, &tp, &[0, 0], 0);
-        assert!(hit.is_some());
-        assert_eq!(chosen, 42);
     }
 
     #[test]
@@ -1009,9 +893,9 @@ mod tests {
 
         let mtp = [MtpCandidate {
             primary_token: 12,
-            primary_prob_q30: (SPEC_Q30_ONE / 10) * 9,
+            primary_prob_q30: (SAMPLING_Q30_ONE / 10) * 9,
             runner_up_token: None,
-            runner_up_prob_q30: SPEC_Q30_ONE / 20,
+            runner_up_prob_q30: SAMPLING_Q30_ONE / 20,
         }];
         let plan = backbone.build_verify_tree_no_text(11, [9, 10], &mtp, 5);
         assert_eq!(plan.used_mtp_count, 1);
@@ -1024,5 +908,23 @@ mod tests {
         // Drafter snapshot/restore round-trip works cleanly.
         let snap = backbone.snapshot_drafter();
         backbone.restore_drafter(&snap);
+    }
+
+    #[test]
+    fn from_eos_list_handles_empty_and_multi_eos() {
+        let ignore_eos = Qwen4SpecConfig::from_eos_list(TEST_VOCAB, &[], Qwen4MtpExpertLayout::Unknown);
+        assert_eq!(ignore_eos.stop_tokens.eos_id, -1);
+        assert_eq!(ignore_eos.stop_tokens.chat_end_id, None);
+        assert!(!ignore_eos.stop_tokens.is_stop(TEST_EOS as i32));
+        assert!(!ignore_eos.stop_tokens.is_stop(0));
+
+        let multi = Qwen4SpecConfig::from_eos_list(
+            TEST_VOCAB,
+            &[TEST_EOS, 998, 997],
+            Qwen4MtpExpertLayout::Unknown,
+        );
+        assert!(multi.stop_tokens.is_stop(TEST_EOS as i32));
+        assert!(multi.stop_tokens.is_stop(998));
+        assert!(!multi.stop_tokens.is_stop(42));
     }
 }

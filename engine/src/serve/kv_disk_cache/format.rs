@@ -203,11 +203,11 @@ pub enum KvCacheDtype {
     Bf16 = 0,
     Fp16 = 1,
     Fp32 = 2,
-    /// Reserved (Roadmap #3).
+    /// Reserved (Roadmap #2).
     Fp8E4m3 = 3,
-    /// Reserved (Roadmap #3).
+    /// Reserved (Roadmap #2).
     Int8 = 4,
-    /// Reserved (Roadmap #3).
+    /// Reserved (Roadmap #2).
     Int4 = 5,
 }
 

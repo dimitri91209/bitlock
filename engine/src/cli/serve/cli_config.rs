@@ -237,7 +237,7 @@ pub(super) fn validate_kv_dtype_flag(raw: &str) -> Result<(), String> {
     match raw {
         "auto" | "bf16" | "fp16" | "fp32" => Ok(()),
         "fp8" | "int8" | "int4" => Err(format!(
-            "KV cache dtype '{}' is not yet enabled (Roadmap #3); use auto, bf16, fp16, or fp32",
+            "KV cache dtype '{}' is not yet enabled (Roadmap #2); use auto, bf16, fp16, or fp32",
             raw
         )),
         other => Err(format!(
@@ -330,6 +330,6 @@ mod tests {
     fn rejects_phase_g_quantized_kv_dtypes() {
         let args = vec!["--kv-dtype".to_string(), "fp8".to_string()];
         let err = parse_serve_args(&args).unwrap_err();
-        assert!(err.contains("Roadmap #3"));
+        assert!(err.contains("Roadmap #2"));
     }
 }

@@ -1,17 +1,18 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 BitLock Maintainers & Contributors
-//! `4`-graph self-speculative burst state machine, `96 B` `SpecControlState`, and `2`-deep async
+//! `4`-graph self-speculative burst state machine, `160 B` `SpecControlState`, and `2`-deep async
 //! cooldown submission ring (`engine/src/next_gen_runtime/speculative_burst.rs`).
 //!
 //! Implements `NEXT_GEN_LOSSLESS_IMPLEMENTATION_PLAN.md` §3.3 and `ZERO_TO_ONE_SPEC.md` Piece #4:
 //! - Pre-records `4` static command graphs (`cmd_direct_n1`, `cmd_burst_k3`, `cmd_burst_k7`,
 //!   `cmd_burst_k15` -> Verify `N in {1, 4, 8, 16}` full-tile `CoopMat`) once at startup (`0`
 //!   empty-indirect-dispatch CP/ME overhead).
-//! - Maintains `96 B` `SpecControlState` in `DEVICE_LOCAL` VRAM + a `96 B`
-//!   `HOST_VISIBLE | HOST_COHERENT` shadow copy updated at burst end by
-//!   `spec_verify_and_kv_rollback.comp` + `vkCmdCopyBuffer`.
-//! - Pipelines `cmd_direct_n1` via a `2`-deep timeline ring during `low_accept_cooldown`
-//!   so sustained low-acceptance workloads stay `< 1.5%` overhead vs native `N = 1`.
+//! - Maintains `160 B` `SpecControlState` in `DEVICE_LOCAL` VRAM + a 2-slot (`320 B` = `2 * 160 B`)
+//!   `HOST_VISIBLE | HOST_COHERENT` ping-pong shadow copy updated at burst end by
+//!   `spec_verify_and_kv_rollback.comp` / `spec_verify_reject_and_kv_rollback*.comp` + `vkCmdCopyBuffer`.
+//! - Pipelines `cmd_direct_n1: [RecordedCommandGraph; 2]` via a race-free `2`-deep timeline ring
+//!   (`run_direct_n1_async_ring`) where step `i` writes `host_shadow[i & 1]` while CPU reads
+//!   completed step `i - 1` from `host_shadow[(i - 1) & 1]` (`0` DMA races, `0` torn reads).
 //!
 //! Used by: `crate::next_gen_runtime::transformer_runner`.
 //! Calls: `crate::next_gen_runtime::{abi, vulkan_context}`.
@@ -26,7 +27,10 @@ use crate::next_gen_runtime::vulkan_context::{
 };
 use std::sync::Arc;
 
-/// GPU-resident `SpecControlState` (`96 B`) + `output_token_ring[]` + coherent host shadow.
+/// Number of ping-pong `160 B` `SpecControlState` slots in `SpecControlBuffers::host_shadow`
+/// (`320 B` total) for race-free 2-deep async `N = 1` timeline pipelining.
+pub const SPEC_HOST_SHADOW_SLOTS: usize = 2;
+
 /// Size in bytes of the `256 B`-aligned Twin-Tree GPU control block (`Spec 04 §4.3`):
 /// - `tree_base + 0..15`: `tree_position_id_u32[16]`
 /// - `tree_base + 16..23`: `tree_ancestor_mask_u16[16]` (`2 x u16 / u32`)
@@ -75,17 +79,27 @@ pub fn pack_matroid_prophet_tau_table_words(table_permille: &[[u16; 12]; 3]) -> 
 }
 
 pub struct SpecControlBuffers {
-    /// `DEVICE_LOCAL`: `[0..96)` = `SpecControlState`, `[96..)` = `output_token_ring[max_tokens]`,
-    /// followed by `256 B`-aligned `tree_state_word_off` (`256 B` Twin-Tree block) + optional tail.
+    /// `DEVICE_LOCAL`: `[0..160)` = `SpecControlState` (`[0..39]` `u32`), `[160..)` (`[40..]`) =
+    /// `output_token_ring[max_tokens]`, followed by `256 B`-aligned `tree_state_word_off` (`256 B`
+    /// Twin-Tree block), optional `qk_norm_tail`, `128 B` `SamplingControlBlock`, `seen_token_bitmap`,
+    /// and optional `seen_row_bitmap` (for permuted `lm_head`).
     pub device_buf: VulkanDeviceBuffer,
-    /// `HOST_VISIBLE | HOST_COHERENT` `96 B` shadow for zero-allocation burst-end state read.
+    /// `HOST_VISIBLE | HOST_COHERENT` `320 B` (`2 x 160 B`) ping-pong shadow for race-free
+    /// zero-allocation burst-end & 2-deep async `N = 1` ring state reads.
     pub host_shadow: VulkanDeviceBuffer,
     pub max_output_tokens: u32,
     /// `u32` word offset inside `device_buf` of the `256 B` GPU-driven Twin-Tree control block.
     pub tree_state_word_off: u32,
+    /// `u32` word offset inside `device_buf` of the `256 B`-aligned `128 B` `SamplingControlBlock`.
+    pub sampling_ctrl_word_off: u32,
+    /// `u32` word offset inside `device_buf` of the `256 B`-aligned `seen_token_bitmap` (`orig_token_id >> 5`).
+    pub seen_token_bitmap_word_off: u32,
+    /// `u32` word offset inside `device_buf` of the `256 B`-aligned `seen_row_bitmap` (`row_idx >> 5`;
+    /// aliases `seen_token_bitmap_word_off` when `lm_head` is unpermuted).
+    pub seen_row_bitmap_word_off: u32,
     /// Diagnostic-only `HOST_VISIBLE` per-burst snapshot (`BITLOCK_NEXTGEN_SPEC_TRACE=2`), `None` otherwise:
     /// `[0..16)` = `draft_tokens[0..16]`, `[16..32)` = Verify argmax tokens, `[32..36)` = packed
-    /// `tree_parent_idx_u8[16]`, all copied on GPU just before `spec_tree_verify_and_kv_compact` clears them.
+    /// `tree_parent_idx_u8[16]`, all copied on GPU just before verify overwrites them.
     pub burst_trace_snapshot: Option<VulkanDeviceBuffer>,
 }
 
@@ -125,17 +139,46 @@ impl SpecControlBuffers {
         max_output_tokens: u32,
         tail_bytes: usize,
     ) -> Result<(Self, u32), String> {
+        Self::allocate_with_sampling_tail(ctx, max_output_tokens, tail_bytes, 0, false)
+    }
+
+    /// Allocate `SpecControlBuffers` with optional `qk_norm_tail` followed by the `256 B`-aligned
+    /// `128 B` `SamplingControlBlock`, `seen_token_bitmap`, and optional `seen_row_bitmap` (only
+    /// when `has_fiber_perm == true`; otherwise aliases `seen_token_bitmap` for `0 B` extra VRAM).
+    /// Keeping `qk_norm_tail` before the sampling tail preserves `qk_norm_tail_word_off <= 0xFFFF`
+    /// and leaves `[0..160 B)` `SpecControlState` untouched (`0` extra `VkBuffer` objects).
+    pub fn allocate_with_sampling_tail(
+        ctx: &NextGenVulkanContext,
+        max_output_tokens: u32,
+        qk_tail_bytes: usize,
+        vocab_size: u32,
+        has_fiber_perm: bool,
+    ) -> Result<(Self, u32), String> {
         let state_bytes = core::mem::size_of::<SpecControlState>();
         let base_bytes = state_bytes + (max_output_tokens as usize).saturating_mul(4).max(256);
         let tree_state_byte_offset = (base_bytes + 255) & !255;
-        let tail_byte_offset = tree_state_byte_offset + SPEC_TREE_STATE_BYTES;
-        let device_bytes = if tail_bytes > 0 {
-            tail_byte_offset + tail_bytes
+        let qk_tail_byte_offset = tree_state_byte_offset + SPEC_TREE_STATE_BYTES;
+        let after_qk_bytes = qk_tail_byte_offset + qk_tail_bytes;
+        let sampling_ctrl_byte_offset = (after_qk_bytes + 255) & !255;
+        // 128 B SamplingControlBlock padded to 256 B alignment for the seen bitmap.
+        let seen_token_bitmap_byte_offset = sampling_ctrl_byte_offset + 256;
+        let bitmap_words = (vocab_size as usize).div_ceil(32).max(1);
+        let bitmap_bytes_aligned = (bitmap_words * 4 + 255) & !255;
+        let (seen_row_bitmap_byte_offset, device_bytes) = if vocab_size == 0 {
+            (seen_token_bitmap_byte_offset, seen_token_bitmap_byte_offset + 256)
+        } else if has_fiber_perm {
+            let row_off = seen_token_bitmap_byte_offset + bitmap_bytes_aligned;
+            (row_off, row_off + bitmap_bytes_aligned)
         } else {
-            tail_byte_offset
+            (
+                seen_token_bitmap_byte_offset,
+                seen_token_bitmap_byte_offset + bitmap_bytes_aligned,
+            )
         };
         let device_buf = ctx.allocator.alloc_device_buffer(device_bytes)?;
-        let host_shadow = ctx.allocator.alloc_host_visible_buffer(state_bytes)?;
+        let host_shadow = ctx
+            .allocator
+            .alloc_host_visible_buffer(state_bytes * SPEC_HOST_SHADOW_SLOTS)?;
         let burst_trace_snapshot = if per_burst_trace_requested() {
             Some(
                 ctx.allocator
@@ -150,13 +193,23 @@ impl SpecControlBuffers {
                 host_shadow,
                 max_output_tokens,
                 tree_state_word_off: (tree_state_byte_offset / 4) as u32,
+                sampling_ctrl_word_off: (sampling_ctrl_byte_offset / 4) as u32,
+                seen_token_bitmap_word_off: (seen_token_bitmap_byte_offset / 4) as u32,
+                seen_row_bitmap_word_off: (seen_row_bitmap_byte_offset / 4) as u32,
                 burst_trace_snapshot,
             },
-            (tail_byte_offset / 4) as u32,
+            (qk_tail_byte_offset / 4) as u32,
         ))
     }
 
-    /// Initialize `SpecControlState` (and default linear Twin-Tree metadata) on both GPU and host shadow after prefill finishes.
+    /// Byte offset inside `host_shadow` for ping-pong slot `slot & 1` (`0` or `160`).
+    #[inline]
+    pub const fn shadow_slot_byte_offset(slot: usize) -> u64 {
+        ((slot & 1) * core::mem::size_of::<SpecControlState>()) as u64
+    }
+
+    /// Initialize `SpecControlState` (and default linear Twin-Tree metadata) on both GPU and
+    /// both `host_shadow` ping-pong slots after prefill finishes.
     pub fn initialize(
         &mut self,
         ctx: &NextGenVulkanContext,
@@ -164,7 +217,11 @@ impl SpecControlBuffers {
     ) -> Result<(), String> {
         let bytes = bytemuck::bytes_of(state);
         ctx.upload_into_device(&self.device_buf, 0, bytes)?;
-        self.host_shadow.write_host_bytes(bytes)?;
+        const STATE_BYTES: usize = core::mem::size_of::<SpecControlState>();
+        let mut init_shadow = [0u8; STATE_BYTES * SPEC_HOST_SHADOW_SLOTS];
+        init_shadow[..STATE_BYTES].copy_from_slice(bytes);
+        init_shadow[STATE_BYTES..].copy_from_slice(bytes);
+        self.host_shadow.write_host_bytes(&init_shadow)?;
         let mut tree_words = [0u32; SPEC_TREE_STATE_BYTES / 4];
         for node_idx in 0u32..16u32 {
             tree_words[node_idx as usize] = state.kv_len.saturating_add(node_idx);
@@ -188,18 +245,55 @@ impl SpecControlBuffers {
         Ok(())
     }
 
-    /// Read the latest `96 B` `SpecControlState` from the coherent host shadow (`0` allocs).
-    pub fn read_shadow(&self) -> Result<SpecControlState, String> {
+    /// Read the `160 B` `SpecControlState` from coherent `host_shadow` ping-pong slot `slot & 1`
+    /// (`0` allocs). Call strictly after waiting on the submission that targeted `slot & 1`.
+    pub fn read_shadow_slot(&self, slot: usize) -> Result<SpecControlState, String> {
+        let state_bytes = core::mem::size_of::<SpecControlState>();
+        let byte_off = Self::shadow_slot_byte_offset(slot) as usize;
         let slice = self
             .host_shadow
             .as_mapped_slice()
             .ok_or_else(|| "SpecControlBuffers host_shadow is not host-mapped".to_string())?;
-        Ok(*bytemuck::from_bytes(&slice[..core::mem::size_of::<SpecControlState>()]))
+        if byte_off + state_bytes > slice.len() {
+            return Err(format!(
+                "SpecControlBuffers host_shadow too small ({} B) for slot {} (need {} B)",
+                slice.len(),
+                slot & 1,
+                byte_off + state_bytes
+            ));
+        }
+        Ok(*bytemuck::from_bytes(&slice[byte_off..byte_off + state_bytes]))
+    }
+
+    /// Read the latest `160 B` `SpecControlState` from coherent `host_shadow` slot `0` (`0` allocs;
+    /// used by synchronous single-shot bursts and prefill).
+    #[inline]
+    pub fn read_shadow(&self) -> Result<SpecControlState, String> {
+        self.read_shadow_slot(0)
+    }
+
+    /// Record the canonical `SpecControlState` (`160 B`) compute->transfer copy into coherent
+    /// `host_shadow` ping-pong slot `shadow_slot & 1`, followed by a compute barrier ensuring
+    /// `device_buf` writes (`kv_len`, `draft_tokens[0]`) are visible to the next async submission.
+    pub fn record_copy_state_to_host_shadow_slot(
+        &self,
+        recorder: &mut NextGenCommandRecorder<'_>,
+        shadow_slot: usize,
+    ) {
+        recorder.compute_to_transfer_barrier();
+        recorder.copy_buffer(
+            self.device_buf.raw_buffer(),
+            self.host_shadow.raw_buffer(),
+            0,
+            Self::shadow_slot_byte_offset(shadow_slot),
+            core::mem::size_of::<SpecControlState>() as u64,
+        );
+        recorder.compute_barrier();
     }
 
     /// Record GPU copies of `draft_tokens[0..16]`, Verify argmax tokens, and packed tree parents into
     /// `burst_trace_snapshot` (no-op when per-burst tracing is off). Must be recorded BEFORE
-    /// `spec_tree_verify_and_kv_compact` Mode `0` clears the fork-slot draft tokens.
+    /// verify overwrites `draft_tokens`.
     pub fn record_burst_trace_snapshot(
         &self,
         recorder: &mut NextGenCommandRecorder<'_>,
@@ -269,12 +363,12 @@ impl SpecControlBuffers {
     }
 }
 
-/// Record `spec_verify_and_kv_rollback.comp` (`Layout D`) + `96 B` shadow copy at burst end
+/// Record `spec_verify_and_kv_rollback.comp` (`Layout D`) + `160 B` shadow copy at burst end
 /// using default thresholds (`pc.num_blk64 = 0`).
 ///
 /// Synced with `gpu_vulkan/next_gen/bf16/speculative/spec_verify_and_kv_rollback.comp`:
 /// - `binding 3`: `verify_argmax_buf` (RO)
-/// - `binding 4`: `spec_control_and_ring_buf` (RW: `[0..23]` = `SpecControlState`, `[24..]` = ring)
+/// - `binding 4`: `spec_control_and_ring_buf` (RW: `[0..39]` = `160 B` `SpecControlState`, `[40..]` = ring)
 /// - `pc.m = eos_token_id`, `pc.n = max_output_tokens`, `pc.k = burst_draft_k`, `pc.aux_word_offset = 0`.
 pub fn record_spec_verify_and_kv_rollback(
     ctx: &NextGenVulkanContext,
@@ -296,7 +390,8 @@ pub fn record_spec_verify_and_kv_rollback(
 }
 
 /// Record `spec_verify_and_kv_rollback.comp` (`Layout D`) with optional packed cost-ratio
-/// thresholds in `push_constants.num_blk64` (`None` -> `0u` default `(196, 230, 242, 16)`).
+/// thresholds in `push_constants.num_blk64` (`None` -> `0u` default `(196, 230, 242, 16)`),
+/// copying `SpecControlState` into `host_shadow` slot `0`.
 pub fn record_spec_verify_and_kv_rollback_with_cfg(
     ctx: &NextGenVulkanContext,
     recorder: &mut NextGenCommandRecorder<'_>,
@@ -305,6 +400,31 @@ pub fn record_spec_verify_and_kv_rollback_with_cfg(
     burst_draft_k: u32,
     eos_token_id: u32,
     threshold_cfg: Option<SpecThresholdConfig>,
+) -> Result<(), String> {
+    record_spec_verify_and_kv_rollback_with_cfg_slot(
+        ctx,
+        recorder,
+        verify_argmax_buf,
+        spec_bufs,
+        burst_draft_k,
+        eos_token_id,
+        threshold_cfg,
+        0,
+    )
+}
+
+/// Same as [`record_spec_verify_and_kv_rollback_with_cfg`], copying `SpecControlState` into
+/// ping-pong `host_shadow` slot `shadow_slot & 1` for race-free 2-deep async `N = 1` pipelining.
+#[allow(clippy::too_many_arguments)]
+pub fn record_spec_verify_and_kv_rollback_with_cfg_slot(
+    ctx: &NextGenVulkanContext,
+    recorder: &mut NextGenCommandRecorder<'_>,
+    verify_argmax_buf: BufferBinding,
+    spec_bufs: &SpecControlBuffers,
+    burst_draft_k: u32,
+    eos_token_id: u32,
+    threshold_cfg: Option<SpecThresholdConfig>,
+    shadow_slot: usize,
 ) -> Result<(), String> {
     let pipeline = ctx.load_pipeline(
         "spec_verify_and_kv_rollback",
@@ -326,18 +446,82 @@ pub fn record_spec_verify_and_kv_rollback_with_cfg(
         BufferBinding::whole(&spec_bufs.device_buf),
     ];
     recorder.dispatch(&pipeline, &bindings, &push_constants, 1, 1, 1)?;
-    recorder.compute_to_transfer_barrier();
-    recorder.copy_buffer(
-        spec_bufs.device_buf.raw_buffer(),
-        spec_bufs.host_shadow.raw_buffer(),
-        0,
-        0,
-        core::mem::size_of::<SpecControlState>() as u64,
-    );
-    // Ensure `spec_bufs.device_buf` writes (`kv_len`, `draft_tokens[0]`) are visible to the next
-    // back-to-back async `cmd_direct_n1` submission on the compute queue (`0` cross-token hazard!).
-    recorder.compute_barrier();
+    spec_bufs.record_copy_state_to_host_shadow_slot(recorder, shadow_slot);
     Ok(())
+}
+
+/// Outcome of executing up to `max_steps` direct `N = 1` steps on the race-free 2-slot async ring.
+#[derive(Clone, Copy, Debug)]
+pub struct DirectN1RingOutcome {
+    pub submitted_steps: u32,
+    pub final_state: SpecControlState,
+    /// `true` iff `on_step_complete` returned `Ok(true)` to stop early (EOS, cancel, or target hit).
+    pub stopped_early: bool,
+}
+
+/// Execute up to `max_steps` direct `N = 1` decode steps via a race-free 2-deep async timeline
+/// ring with alternating `host_shadow` ping-pong slots (`cmd_direct_n1[0]` -> slot `0`,
+/// `cmd_direct_n1[1]` -> slot `1`).
+///
+/// While GPU executes step `i` writing `host_shadow[i & 1]`, the host waits on step `i - 1` and
+/// reads only `host_shadow[(i - 1) & 1]` (`0` DMA races, `0` torn reads, `0` extra GPU stalls).
+/// Every submitted command buffer is waited to completion before returning.
+pub fn run_direct_n1_async_ring<F>(
+    ctx: &NextGenVulkanContext,
+    cmd_direct_n1: &[RecordedCommandGraph; SPEC_HOST_SHADOW_SLOTS],
+    spec_bufs: &SpecControlBuffers,
+    max_steps: u32,
+    initial_state: SpecControlState,
+    mut on_step_complete: F,
+) -> Result<DirectN1RingOutcome, String>
+where
+    F: FnMut(SpecControlState) -> Result<bool, String>,
+{
+    if max_steps == 0 {
+        return Ok(DirectN1RingOutcome {
+            submitted_steps: 0,
+            final_state: initial_state,
+            stopped_early: false,
+        });
+    }
+    let mut submitted_steps = 0u32;
+    let mut in_flight_prev: Option<(u64, usize)> = None;
+    while submitted_steps < max_steps {
+        let cur_slot = (submitted_steps as usize) & 1;
+        let prev_tl = in_flight_prev.map(|(tl, _)| tl);
+        let cur_tl = ctx.submit_async_after(&cmd_direct_n1[cur_slot], prev_tl)?;
+        submitted_steps += 1;
+        if let Some((wait_tl, prev_slot)) = in_flight_prev {
+            ctx.wait_timeline(wait_tl)?;
+            let completed_state = spec_bufs.read_shadow_slot(prev_slot)?;
+            if on_step_complete(completed_state)? {
+                // Drain the already-submitted next step on GPU before returning so no buffer
+                // stays in use by an unfinished command buffer.
+                ctx.wait_timeline(cur_tl)?;
+                return Ok(DirectN1RingOutcome {
+                    submitted_steps,
+                    final_state: completed_state,
+                    stopped_early: true,
+                });
+            }
+        }
+        in_flight_prev = Some((cur_tl, cur_slot));
+    }
+    let Some((last_tl, last_slot)) = in_flight_prev else {
+        return Ok(DirectN1RingOutcome {
+            submitted_steps,
+            final_state: initial_state,
+            stopped_early: false,
+        });
+    };
+    ctx.wait_timeline(last_tl)?;
+    let completed_state = spec_bufs.read_shadow_slot(last_slot)?;
+    let stopped_early = on_step_complete(completed_state)?;
+    Ok(DirectN1RingOutcome {
+        submitted_steps,
+        final_state: completed_state,
+        stopped_early,
+    })
 }
 
 /// Static `4`-graph self-speculative burst bank (`K ∈ {0, 3, 7, 15}` -> `N ∈ {1, 4, 8, 16}` full-tile `CoopMat`).
@@ -348,7 +532,9 @@ pub struct SpeculativeBurstBank {
     /// where `N = 16` activates ~1.35x more unique experts than `N = 8`). Explicit
     /// `BITLOCK_NEXTGEN_PIN_VERIFY_N` still overrides this cap.
     pub max_dynamic_draft_k: u32,
-    pub cmd_direct_n1: RecordedCommandGraph,
+    /// Ping-pong `N = 1` graphs: `[0]` copies `SpecControlState` to `host_shadow` slot `0`,
+    /// `[1]` copies to slot `1` for race-free 2-deep async pipelining.
+    pub cmd_direct_n1: [RecordedCommandGraph; SPEC_HOST_SHADOW_SLOTS],
     pub cmd_burst_k3: RecordedCommandGraph,
     pub cmd_burst_k7: RecordedCommandGraph,
     pub cmd_burst_k15: RecordedCommandGraph,
@@ -379,7 +565,7 @@ pub(crate) fn resolve_pinned_draft_k(raw_pin_verify_n: Option<u32>) -> Option<u3
 /// - Explicit `BITLOCK_NEXTGEN_PIN_VERIFY_N` overrides the ladder (`4 -> 3`, `8 -> 7`, `16 -> 15`).
 /// - Default dynamic ladder reaches `DEFAULT_MAX_DYNAMIC_DRAFT_K` (`15`, `N = 16`).
 #[inline]
-fn select_effective_draft_k_with_cap(
+pub(crate) fn select_effective_draft_k_with_cap(
     active_draft_k: u32,
     low_accept_cooldown: u32,
     pinned_draft_k: Option<u32>,
@@ -410,11 +596,12 @@ fn select_effective_draft_k(
 }
 
 impl SpeculativeBurstBank {
-    /// Select the pre-recorded command graph matching `active_draft_k ∈ {0, 3, 7, 15}`.
+    /// Select the pre-recorded synchronous command graph matching `active_draft_k ∈ {0, 3, 7, 15}`
+    /// (every synchronous graph copies `SpecControlState` into `host_shadow` slot `0`).
     #[inline]
     pub fn graph_for_k(&self, active_draft_k: u32) -> &RecordedCommandGraph {
         match active_draft_k {
-            0 => &self.cmd_direct_n1,
+            0 => &self.cmd_direct_n1[0],
             3 => &self.cmd_burst_k3,
             7 => &self.cmd_burst_k7,
             31 => self.cmd_burst_k31.as_ref().unwrap_or(&self.cmd_burst_k15),
@@ -455,89 +642,59 @@ impl SpeculativeBurstBank {
             );
             let launched_draft_k =
                 clamp_burst_draft_k_for_remaining(effective_draft_k, remaining_tokens);
-            if launched_draft_k == 0 && state.low_accept_cooldown == 0 {
-                // `enable_speculative=false` direct N=1 decode stays at K=0 for the full sequence:
-                // keep 2 steps in flight via the async timeline ring to eliminate host-GPU sync bubbles.
-                let mut submitted_steps = 0u32;
-                let mut previous_timeline_value: Option<u64> = None;
-                while submitted_steps < remaining_tokens {
-                    let submitted_timeline_value =
-                        ctx.submit_async_after(&self.cmd_direct_n1, previous_timeline_value)?;
-                    submitted_steps += 1;
-                    if let Some(waited_timeline_value) = previous_timeline_value {
-                        ctx.wait_timeline(waited_timeline_value)?;
-                        state = spec_bufs.read_shadow()?;
-                        if state.eos_hit != 0 || state.generated_count >= max_new_tokens {
-                            ctx.wait_timeline(submitted_timeline_value)?;
-                            previous_timeline_value = None;
-                            break;
-                        }
-                    }
-                    previous_timeline_value = Some(submitted_timeline_value);
-                }
-                if let Some(final_timeline_value) = previous_timeline_value {
-                    ctx.wait_timeline(final_timeline_value)?;
-                }
-                burst_counts_by_tier[0] = burst_counts_by_tier[0].saturating_add(submitted_steps);
-                state = spec_bufs.read_shadow()?;
-                continue;
-            } else if launched_draft_k == 0
-                && state.low_accept_cooldown > 1
-                && state.low_accept_cooldown != SPEC_COOLDOWN_PROBE_ACTIVE
+            if launched_draft_k == 0
+                && (state.low_accept_cooldown == 0
+                    || (state.low_accept_cooldown > 1
+                        && state.low_accept_cooldown != SPEC_COOLDOWN_PROBE_ACTIVE))
             {
-                // Continuously pipeline ALL remaining cooldown direct N=1 steps via the 2-deep
-                // async timeline ring (0 mid-cooldown GPU pipeline drains, stopping immediately on EOS).
-                let cooldown_batch_steps = state.low_accept_cooldown.min(remaining_tokens);
-                let mut submitted_steps = 0u32;
-                let mut previous_timeline_value: Option<u64> = None;
-                while submitted_steps < cooldown_batch_steps {
-                    let submitted_timeline_value =
-                        ctx.submit_async_after(&self.cmd_direct_n1, previous_timeline_value)?;
-                    submitted_steps += 1;
-                    if let Some(waited_timeline_value) = previous_timeline_value {
-                        ctx.wait_timeline(waited_timeline_value)?;
-                        state = spec_bufs.read_shadow()?;
-                        if state.eos_hit != 0 || state.generated_count >= max_new_tokens {
-                            ctx.wait_timeline(submitted_timeline_value)?;
-                            previous_timeline_value = None;
-                            break;
-                        }
-                    }
-                    previous_timeline_value = Some(submitted_timeline_value);
-                }
-                if let Some(final_timeline_value) = previous_timeline_value {
-                    ctx.wait_timeline(final_timeline_value)?;
-                }
-                burst_counts_by_tier[0] = burst_counts_by_tier[0].saturating_add(submitted_steps);
-            } else {
-                let graph = self.graph_for_k(launched_draft_k);
-                ctx.submit_and_wait(graph)?;
-                let burst_tier_idx = match launched_draft_k {
-                    0 => 0,
-                    3 => 1,
-                    7 => 2,
-                    15 => 3,
-                    _ => 4,
+                // Pipeline direct N=1 steps (either full non-speculative decode or sustained
+                // low-accept cooldown) via the race-free 2-slot ping-pong async timeline ring.
+                let batch_steps = if state.low_accept_cooldown == 0 {
+                    remaining_tokens
+                } else {
+                    state.low_accept_cooldown.min(remaining_tokens)
                 };
-                burst_counts_by_tier[burst_tier_idx] =
-                    burst_counts_by_tier[burst_tier_idx].saturating_add(1);
-                total_drafted = total_drafted.saturating_add(main_chain_draft_depth(
-                    launched_draft_k,
-                    self.has_twin_tree_trunk,
-                ));
-                if let Some(snapshot) = spec_bufs.read_burst_trace_snapshot() {
-                    let burst_state = spec_bufs.read_shadow()?;
-                    eprintln!(
-                        "[SPEC_BURST] k={} accepted={} draft={:?} verify={:?} parents={:08x?}",
-                        launched_draft_k,
-                        burst_state.last_accepted,
-                        &snapshot[0..16],
-                        &snapshot[16..32],
-                        &snapshot[32..36]
-                    );
-                }
+                let outcome = run_direct_n1_async_ring(
+                    ctx,
+                    &self.cmd_direct_n1,
+                    spec_bufs,
+                    batch_steps,
+                    state,
+                    |completed| {
+                        Ok(completed.eos_hit != 0 || completed.generated_count >= max_new_tokens)
+                    },
+                )?;
+                burst_counts_by_tier[0] =
+                    burst_counts_by_tier[0].saturating_add(outcome.submitted_steps);
+                state = outcome.final_state;
+                continue;
             }
-            state = spec_bufs.read_shadow()?;
+            let graph = self.graph_for_k(launched_draft_k);
+            ctx.submit_and_wait(graph)?;
+            let burst_tier_idx = match launched_draft_k {
+                0 => 0,
+                3 => 1,
+                7 => 2,
+                15 => 3,
+                _ => 4,
+            };
+            burst_counts_by_tier[burst_tier_idx] =
+                burst_counts_by_tier[burst_tier_idx].saturating_add(1);
+            total_drafted = total_drafted.saturating_add(main_chain_draft_depth(
+                launched_draft_k,
+                self.has_twin_tree_trunk,
+            ));
+            state = spec_bufs.read_shadow_slot(0)?;
+            if let Some(snapshot) = spec_bufs.read_burst_trace_snapshot() {
+                eprintln!(
+                    "[SPEC_BURST] k={} accepted={} draft={:?} verify={:?} parents={:08x?}",
+                    launched_draft_k,
+                    state.last_accepted,
+                    &snapshot[0..16],
+                    &snapshot[16..32],
+                    &snapshot[32..36]
+                );
+            }
             if launched_draft_k > 0 {
                 total_accepted = total_accepted.saturating_add(state.last_accepted);
                 let observed_trials = (state.last_accepted + 1).min(main_chain_draft_depth(
@@ -575,8 +732,21 @@ impl SpeculativeBurstBank {
 mod tests {
     use super::{
         main_chain_draft_depth, pack_matroid_prophet_tau_table_words, resolve_pinned_draft_k,
-        select_effective_draft_k, MATROID_PROPHET_TAU_TABLE_PERMILLE,
+        select_effective_draft_k, SpecControlBuffers, MATROID_PROPHET_TAU_TABLE_PERMILLE,
+        SPEC_HOST_SHADOW_SLOTS,
     };
+    use crate::next_gen_runtime::abi::SpecControlState;
+
+    #[test]
+    fn test_host_shadow_ping_pong_slot_offsets() {
+        let state_bytes = core::mem::size_of::<SpecControlState>() as u64;
+        assert_eq!(state_bytes, 160);
+        assert_eq!(SPEC_HOST_SHADOW_SLOTS, 2);
+        assert_eq!(SpecControlBuffers::shadow_slot_byte_offset(0), 0);
+        assert_eq!(SpecControlBuffers::shadow_slot_byte_offset(1), 160);
+        assert_eq!(SpecControlBuffers::shadow_slot_byte_offset(2), 0);
+        assert_eq!(SpecControlBuffers::shadow_slot_byte_offset(3), 160);
+    }
 
     #[test]
     fn test_resolve_pinned_draft_k() {

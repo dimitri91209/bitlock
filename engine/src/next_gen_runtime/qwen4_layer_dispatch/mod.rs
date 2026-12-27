@@ -14,7 +14,8 @@
 //! Used by: `crate::next_gen_runtime::{transformer_runner, qwen4_hybrid_moe, model_families}`.
 //! Calls: `crate::next_gen_runtime::{attention, kv_cache, model_families, buffer_arena,
 //!        dispatch_matrix, embed_and_lm_head, ple_reader, qwen4_config, qwen4_gdn_hc_ple_ops,
-//!        qwen4_hybrid_moe, qwen4_qsa_ops, qwen4_sampling_ops, qwen4_spec_decode, vulkan_context}`.
+//!        qwen4_hybrid_moe, qwen4_qsa_ops, qwen4_spec_decode, speculative_burst,
+//!        stochastic_sampling, vulkan_context}`.
 
 mod forward_pass;
 mod generation_loop;
@@ -39,6 +40,8 @@ use crate::next_gen_runtime::nvfp4_hybrid_cpu_gpu::nvfp4_kv_cache::{
 use crate::next_gen_runtime::ple_reader::PleDiskReader;
 use crate::next_gen_runtime::qwen4_config::{Qwen4ExpConfig, Qwen4MtpExpertLayout};
 use crate::next_gen_runtime::qwen4_hybrid_moe::{Qwen4HybridMoeState, Qwen4MoeStepStats};
+use crate::next_gen_runtime::speculative_burst::SpecControlBuffers;
+use crate::next_gen_runtime::stochastic_sampling::StochasticSamplingScratch;
 use crate::next_gen_runtime::vulkan_context::NextGenVulkanContext;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -154,4 +157,12 @@ pub struct Qwen4RuntimeState {
     pub full_lm_head_surv_buf: Option<VulkanDeviceBuffer>,
     pub max_blocks: u32,
     pub mtp_state: Option<Qwen4MtpState>,
+    /// Lazily-allocated GPU control/bitmap buffers for stochastic `qwen4_exp` decode (`0` greedy VRAM).
+    pub stochastic_spec_bufs: Option<SpecControlBuffers>,
+    /// Lazily-allocated GPU Q30/penalty/bias scratch for stochastic `qwen4_exp` decode (`0` greedy VRAM).
+    pub stochastic_scratch: Option<StochasticSamplingScratch>,
+    /// Lazily-allocated `256 B` tree-children buffer for `spec_verify_reject_and_kv_rollback_tree.comp`.
+    pub stochastic_tree_children_buf: Option<VulkanDeviceBuffer>,
+    /// Lazily-allocated `256 B` draft-position buffer for Format-10 stochastic bursts (`0` per-burst allocs).
+    pub stochastic_draft_pos_buf: Option<VulkanDeviceBuffer>,
 }

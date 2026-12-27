@@ -329,77 +329,6 @@ pub fn pack_embed_slots(slots: &[u16]) -> (i64, i64) {
     (lo as i64, hi as i64)
 }
 
-/// Exact Q30 denominator (`2^30`, matching `Qwen4SpecAndSamplingSpec.Q30_ONE`).
-pub const SPEC_Q30_ONE: u32 = 1u32 << 30;
-
-/// Normalize unnormalized non-negative Q30 weights so the returned vector sums to `2^30`
-/// identically by absorbing the floor-scaling remainder into `argmax_idx`
-/// (`Qwen4SpecAndSamplingSpec.q30_argmax_remainder_exact`).
-pub fn normalize_weights_q30(weights_q30: &[u32], argmax_idx: usize) -> Vec<u32> {
-    let total: u64 = weights_q30.iter().map(|&w| w as u64).sum();
-    if weights_q30.is_empty() || total == 0 {
-        return Vec::new();
-    }
-    let mut out = Vec::with_capacity(weights_q30.len());
-    let mut sum_floor: u64 = 0;
-    for &w in weights_q30 {
-        let q = (((w as u64) << 30) / total) as u32;
-        sum_floor += q as u64;
-        out.push(q);
-    }
-    let rem = (SPEC_Q30_ONE as u64).saturating_sub(sum_floor) as u32;
-    let target_idx = argmax_idx.min(out.len() - 1);
-    out[target_idx] = out[target_idx].saturating_add(rem);
-    out
-}
-
-/// Exact coupled Leviathan/Chen rejection step in pure `u64` Q30 arithmetic (`L6`):
-/// accepts `draft_idx` iff `u_accept_q30 * q_q30[draft_idx] < (p_q30[draft_idx] << 30)`
-/// (both sides `<= 2^60`). On reject, resamples from `max(0, p_q30 - q_q30)` using exact
-/// cross-multiplication (accepting `draft_idx` when `Z_res == 0`).
-///
-/// Returns `(accepted, emitted_vocab_idx)`.
-pub fn verify_coupled_q30(
-    draft_idx: usize,
-    target_p_q30: &[u32],
-    draft_q_q30: &[u32],
-    u_accept_q30: u32,
-    u_resid_q30: u32,
-) -> (bool, usize) {
-    debug_assert_eq!(target_p_q30.len(), draft_q_q30.len());
-    if target_p_q30.is_empty() || draft_idx >= target_p_q30.len() {
-        return (false, 0);
-    }
-    let p_d = target_p_q30[draft_idx] as u64;
-    let q_d = draft_q_q30[draft_idx] as u64;
-    if (u_accept_q30 as u64) * q_d < (p_d << 30) {
-        return (true, draft_idx);
-    }
-    let z_res: u64 = target_p_q30
-        .iter()
-        .zip(draft_q_q30.iter())
-        .map(|(&p, &q)| p.saturating_sub(q) as u64)
-        .sum();
-    if z_res == 0 {
-        return (true, draft_idx);
-    }
-    let rhs = (u_resid_q30 as u64) * z_res;
-    let mut cum: u64 = 0;
-    let mut last_pos = draft_idx;
-    for (idx, (&p, &q)) in target_p_q30.iter().zip(draft_q_q30.iter()).enumerate() {
-        let r = p.saturating_sub(q) as u64;
-        if r == 0 {
-            continue;
-        }
-        last_pos = idx;
-        cum += r;
-        if (cum << 30) > rhs {
-            return (false, idx);
-        }
-    }
-    (false, last_pos)
-}
-
 /// Truncate an accepted draft prefix length immediately after the first EOS/stop token
 /// (`CONSOLIDATED_AUDIT_REPORT.md:162-163`), returning the count of tokens to emit (`<= accepted.len()`).
 #[inline]
@@ -414,7 +343,7 @@ pub fn clamp_accepted_prefix_at_eos(accepted_tokens: &[i32], stop_tokens: TreeSt
 
 impl SpecTree {
     /// Exact multi-branch without-replacement point-mass rejection cascade over the direct
-    /// children of `cur_node` (`Qwen4SpecAndSamplingSpec.spec_tree_point_mass_cascade_exact`,
+    /// children of `cur_node` (`UniversalStochasticSamplingSpec.spec_tree_point_mass_cascade_exact`,
     /// `0.0 TVD` regardless of child order). Duplicate sibling tokens are skipped.
     ///
     /// Returns `(Some(child_node), child_token)` on accept, or `(None, bonus_vocab_idx)` when
@@ -577,13 +506,16 @@ mod tests {
 
     #[test]
     fn test_q30_normalize_coupled_rejection_and_eos_clamp() {
+        use crate::common::sampling_config::{
+            normalize_weights_q30, verify_coupled_q30, SAMPLING_Q30_ONE,
+        };
         let p = normalize_weights_q30(&[45, 30, 15, 7, 3], 0);
         let q = normalize_weights_q30(&[20, 50, 10, 15, 5], 1);
-        assert_eq!(p.iter().map(|&x| x as u64).sum::<u64>(), SPEC_Q30_ONE as u64);
-        assert_eq!(q.iter().map(|&x| x as u64).sum::<u64>(), SPEC_Q30_ONE as u64);
+        assert_eq!(p.iter().map(|&x| x as u64).sum::<u64>(), SAMPLING_Q30_ONE as u64);
+        assert_eq!(q.iter().map(|&x| x as u64).sum::<u64>(), SAMPLING_Q30_ONE as u64);
 
         // When p == q, rejection mass Z_res == 0 -> always accept!
-        let (acc_eq, tok_eq) = verify_coupled_q30(2, &p, &p, SPEC_Q30_ONE - 1, 0);
+        let (acc_eq, tok_eq) = verify_coupled_q30(2, &p, &p, SAMPLING_Q30_ONE - 1, 0);
         assert!(acc_eq);
         assert_eq!(tok_eq, 2);
 
@@ -591,7 +523,7 @@ mod tests {
         let (acc_lo, tok_lo) = verify_coupled_q30(1, &p, &q, 0, 0);
         assert!(acc_lo);
         assert_eq!(tok_lo, 1);
-        let (acc_hi, _tok_hi) = verify_coupled_q30(1, &p, &q, SPEC_Q30_ONE - 1, 0);
+        let (acc_hi, _tok_hi) = verify_coupled_q30(1, &p, &q, SAMPLING_Q30_ONE - 1, 0);
         assert!(!acc_hi);
 
         // Exact EOS truncation on speculative prefix.
@@ -601,6 +533,7 @@ mod tests {
 
     #[test]
     fn test_tree_cascade_exact_order_independence() {
+        use crate::common::sampling_config::{normalize_weights_q30, SAMPLING_Q30_ONE};
         // Exact rational distribution check on unsorted distinct children [1, 3, 0] with
         // p = [45, 30, 15, 7, 3] / 100 (`0.0 TVD`, matching L6 `spec_tree_point_mass_cascade_exact`).
         let p_norm = normalize_weights_q30(&[45, 30, 15, 7, 3], 0);
@@ -618,7 +551,7 @@ mod tests {
         let (hit_none, tok_bonus) = tree.verify_sampled_cascade(
             0,
             &p_norm,
-            &[SPEC_Q30_ONE - 1, SPEC_Q30_ONE - 1, SPEC_Q30_ONE - 1],
+            &[SAMPLING_Q30_ONE - 1, SAMPLING_Q30_ONE - 1, SAMPLING_Q30_ONE - 1],
             0,
         );
         assert!(hit_none.is_none());
@@ -627,8 +560,8 @@ mod tests {
         let (hit_none_hi, tok_bonus_hi) = tree.verify_sampled_cascade(
             0,
             &p_norm,
-            &[SPEC_Q30_ONE - 1, SPEC_Q30_ONE - 1, SPEC_Q30_ONE - 1],
-            SPEC_Q30_ONE - 1,
+            &[SAMPLING_Q30_ONE - 1, SAMPLING_Q30_ONE - 1, SAMPLING_Q30_ONE - 1],
+            SAMPLING_Q30_ONE - 1,
         );
         assert!(hit_none_hi.is_none());
         assert_eq!(tok_bonus_hi, 4);

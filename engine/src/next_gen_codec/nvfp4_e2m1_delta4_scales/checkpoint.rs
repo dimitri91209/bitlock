@@ -22,7 +22,8 @@ use crate::next_gen_codec::nvfp4_e2m1_delta4_scales::{
 };
 use crate::next_gen_codec::quantize_model::QuantizeSummary;
 use crate::next_gen_codec::safetensors_io::{
-    write_aligned_safetensors, LoadedSafetensors, OutputTensor, SafetensorsHeaderIndex,
+    maybe_stamp_sampling_defaults_for_output, parent_dir_or_dot, write_aligned_safetensors,
+    LoadedSafetensors, OutputTensor, SafetensorsHeaderIndex,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -582,6 +583,12 @@ pub fn quantize_nvfp4_safetensors_file(
     let desc_json = serde_json::to_string(&descriptors)
         .map_err(|e| format!("Failed to serialize tensor_descriptors_json: {e}"))?;
     out_meta.insert("tensor_descriptors_json".to_string(), desc_json);
+    maybe_stamp_sampling_defaults_for_output(
+        parent_dir_or_dot(in_path),
+        &mut out_meta,
+        &out_tensors,
+        original_bytes,
+    )?;
 
     write_aligned_safetensors(out_path, &out_meta, &out_tensors)?;
     let quantized_bytes = std::fs::metadata(out_path)

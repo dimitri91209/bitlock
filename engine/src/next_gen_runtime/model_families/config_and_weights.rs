@@ -8,6 +8,7 @@
 //! Calls: `crate::next_gen_runtime::{backbone_ops, buffer_arena, dispatch_matrix, vulkan_context}`.
 
 use crate::backends::vulkan::allocator::VulkanDeviceBuffer;
+use crate::common::sampling_config::CheckpointSamplingDefaults;
 use crate::next_gen_codec::conv_lowering::classify_conv_lowering;
 use crate::next_gen_runtime::abi::{FormatId, NextGenDtype};
 use crate::next_gen_runtime::backbone_ops::{
@@ -64,6 +65,7 @@ pub struct NextGenModelConfig {
     pub is_universal_audio: bool,
     pub vision_config: Option<VlmFrontendConfig>,
     pub audio_config: Option<AudioFrontendConfig>,
+    pub sampling_defaults: CheckpointSamplingDefaults,
 }
 
 impl NextGenModelConfig {
@@ -177,14 +179,21 @@ impl NextGenModelConfig {
             .and_then(|v| v.as_bool())
             .unwrap_or(is_universal_vlm || is_universal_audio);
 
-        let eos_token_id = lm_cfg
-            .get("eos_token_id")
-            .or_else(|| root.get("eos_token_id"))
-            .and_then(|v| {
-                v.as_u64()
-                    .or_else(|| v.as_array().and_then(|a| a.first()).and_then(|x| x.as_u64()))
+        let sampling_defaults = CheckpointSamplingDefaults::resolve_from_dir(model_dir)?;
+        let eos_token_id = sampling_defaults
+            .eos_token_ids
+            .first()
+            .copied()
+            .or_else(|| {
+                lm_cfg
+                    .get("eos_token_id")
+                    .or_else(|| root.get("eos_token_id"))
+                    .and_then(|v| {
+                        v.as_u64()
+                            .or_else(|| v.as_array().and_then(|a| a.first()).and_then(|x| x.as_u64()))
+                    })
+                    .map(|v| v as u32)
             })
-            .map(|v| v as u32)
             .unwrap_or(2);
 
         let rms_norm_eps = lm_cfg
@@ -295,6 +304,7 @@ impl NextGenModelConfig {
                 is_universal_audio,
                 vision_config,
                 audio_config,
+                sampling_defaults,
             },
             root,
         ))

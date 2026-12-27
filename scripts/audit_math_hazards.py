@@ -87,7 +87,20 @@ BACKBONE_STAT_SHADERS = frozenset(
         "qwen4_hc_mix",
         "qwen4_hc_premix",
         "qwen4_ple_gate_conv_add",
+        "sample_logits_bf16",
+        "sample_logits_bf16_draft",
+        "sample_logits_bf16_permuted",
+        "sample_logits_bf16_permuted_draft",
         "sample_logits_f32",
+        "sample_logits_f32_draft",
+        "sample_logits_f32_permuted",
+        "sample_logits_f32_permuted_draft",
+        "sample_logits_f32_permuted_verify_q30",
+        "sample_logits_f32_verify_q30",
+        "sample_logits_fp16",
+        "sample_logits_fp16_draft",
+        "sample_logits_fp16_permuted",
+        "sample_logits_fp16_permuted_draft",
     }
 )
 

@@ -16,7 +16,9 @@ use super::{
     SpeculativeMode,
 };
 use crate::next_gen_codec::safetensors_io::{
-    write_aligned_safetensors, LoadedSafetensors, SafetensorsHeaderIndex,
+    copy_checkpoint_sidecar_files, maybe_stamp_sampling_defaults_for_output, parent_dir_or_dot,
+    shard_order_zero_last, write_aligned_safetensors, write_checkpoint_index_json_if_needed,
+    LoadedSafetensors, SafetensorsHeaderIndex,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -29,7 +31,14 @@ pub fn quantize_bf16_safetensors_file(
     cfg: &QuantizeConfig,
 ) -> Result<QuantizeSummary, String> {
     let loaded = LoadedSafetensors::open(input_path)?;
-    let (out_meta, output_tensors, mut summary) = quantize_loaded_safetensors_to_parts(&loaded, cfg)?;
+    let (mut out_meta, output_tensors, mut summary) =
+        quantize_loaded_safetensors_to_parts(&loaded, cfg)?;
+    maybe_stamp_sampling_defaults_for_output(
+        parent_dir_or_dot(input_path),
+        &mut out_meta,
+        &output_tensors,
+        summary.original_bytes,
+    )?;
     let written = write_aligned_safetensors(output_path, &out_meta, &output_tensors)?;
     summary.quantized_bytes = written;
     Ok(summary)
@@ -95,24 +104,8 @@ pub fn quantize_bf16_checkpoint_dir(
         cfg.arch_hints = ModelArchHints::from_config_json(&config_json);
     }
 
-    // Copy small metadata/config/tokenizer files verbatim.
-    let entries = std::fs::read_dir(input_dir)
-        .map_err(|e| format!("Failed to read dir {}: {}", input_dir.display(), e))?;
-    let mut shard_files = Vec::new();
-    for entry in entries {
-        let entry = entry.map_err(|e| format!("Dir entry error: {}", e))?;
-        let path = entry.path();
-        if !path.is_file() {
-            continue;
-        }
-        let fname = entry.file_name().to_string_lossy().to_string();
-        if fname.ends_with(".safetensors") {
-            shard_files.push(fname);
-        } else if fname != "model.safetensors.index.json" {
-            let _ = std::fs::copy(&path, output_dir.join(&fname));
-        }
-    }
-    shard_files.sort();
+    // Copy small metadata/config/tokenizer sidecar files verbatim (propagating I/O errors).
+    let shard_files = copy_checkpoint_sidecar_files(input_dir, output_dir)?;
     if shard_files.is_empty() {
         return Err(format!("No .safetensors files found in {}", input_dir.display()));
     }
@@ -247,8 +240,10 @@ pub fn quantize_bf16_checkpoint_dir(
         conv_lowered_count: 0,
     };
 
+    let total_orig_file_bytes: usize = indices.iter().map(|idx| idx.file_len).sum();
     let mut new_weight_map: BTreeMap<String, String> = BTreeMap::new();
-    for (s_idx, shard) in shard_files.iter().enumerate() {
+    for s_idx in shard_order_zero_last(shard_files.len()) {
+        let shard = &shard_files[s_idx];
         let in_p = input_dir.join(shard);
         let out_p = output_dir.join(shard);
         let mut loaded = LoadedSafetensors::open(&in_p)?;
@@ -277,8 +272,17 @@ pub fn quantize_bf16_checkpoint_dir(
             }
         }
 
-        let (out_meta, output_tensors, mut summary) =
+        let (mut out_meta, output_tensors, mut summary) =
             quantize_loaded_safetensors_to_parts(&loaded, &shard_cfg)?;
+        if s_idx == 0 {
+            let shard0_budget = total_orig_file_bytes.saturating_sub(total_summary.quantized_bytes);
+            maybe_stamp_sampling_defaults_for_output(
+                input_dir,
+                &mut out_meta,
+                &output_tensors,
+                shard0_budget,
+            )?;
+        }
         let written = write_aligned_safetensors(&out_p, &out_meta, &output_tensors)?;
         summary.quantized_bytes = written;
 
@@ -293,19 +297,13 @@ pub fn quantize_bf16_checkpoint_dir(
         total_summary.conv_lowered_count += summary.conv_lowered_count;
     }
 
-    if shard_files.len() > 1 || input_dir.join("model.safetensors.index.json").exists() {
-        let index_obj = serde_json::json!({
-            "metadata": {
-                "total_size": total_summary.quantized_bytes,
-                "codec_family": "lossless_dyadic_integer_v1"
-            },
-            "weight_map": new_weight_map
-        });
-        let index_bytes = serde_json::to_vec_pretty(&index_obj)
-            .map_err(|e| format!("Failed to serialize index.json: {}", e))?;
-        std::fs::write(output_dir.join("model.safetensors.index.json"), index_bytes)
-            .map_err(|e| format!("Failed to write index.json: {}", e))?;
-    }
+    write_checkpoint_index_json_if_needed(
+        input_dir,
+        output_dir,
+        shard_files.len(),
+        total_summary.quantized_bytes,
+        &new_weight_map,
+    )?;
 
     Ok(total_summary)
 }

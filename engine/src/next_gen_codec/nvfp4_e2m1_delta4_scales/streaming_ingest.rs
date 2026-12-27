@@ -29,7 +29,8 @@ use crate::next_gen_codec::nvfp4_e2m1_delta4_scales::encoder::{
 };
 use crate::next_gen_codec::quantize_model::{is_native_3d_moe_tensor, QuantizeSummary};
 use crate::next_gen_codec::safetensors_io::{
-    SafetensorMeta, SafetensorsHeaderIndex, StreamingSafetensorsWriter,
+    copy_checkpoint_sidecar_files, maybe_stamp_sampling_defaults_for_streaming, SafetensorMeta,
+    SafetensorsHeaderIndex, StreamingSafetensorsWriter,
 };
 use rayon::prelude::*;
 use serde_json::{json, Value};
@@ -154,8 +155,11 @@ fn open_cached_file<'a>(
     }
 }
 
-fn make_shard_metadata(descriptors: &TensorDescriptorMap) -> Result<BTreeMap<String, String>, String> {
-    let mut meta = BTreeMap::new();
+fn make_shard_metadata(
+    orig_meta: &BTreeMap<String, String>,
+    descriptors: &TensorDescriptorMap,
+) -> Result<BTreeMap<String, String>, String> {
+    let mut meta = orig_meta.clone();
     meta.insert("codec_schema_version".to_string(), CODEC_SCHEMA_VERSION.to_string());
     meta.insert("codec_family".to_string(), CODEC_FAMILY.to_string());
     meta.insert("speculative_mode".to_string(), SPEC_MODE_NVFP4.to_string());
@@ -197,26 +201,8 @@ pub fn quantize_nvfp4_checkpoint_streaming(
     in_dir: &Path,
     out_dir: &Path,
 ) -> Result<QuantizeSummary, String> {
-    std::fs::create_dir_all(out_dir)
-        .map_err(|e| format!("Failed to create {}: {e}", out_dir.display()))?;
-
     // Collect shard list & copy non-safetensors config/tokenizer sidecars.
-    let mut shard_names = Vec::new();
-    for entry in std::fs::read_dir(in_dir)
-        .map_err(|e| format!("Failed to read {}: {e}", in_dir.display()))?
-    {
-        let entry = entry.map_err(|e| format!("Dir entry error: {e}"))?;
-        let fname = entry.file_name().to_string_lossy().to_string();
-        let src = entry.path();
-        if fname.ends_with(".safetensors") {
-            shard_names.push(fname);
-        } else if src.is_file() && fname != "model.safetensors.index.json" {
-            let dst = out_dir.join(&fname);
-            std::fs::copy(&src, &dst)
-                .map_err(|e| format!("Failed to copy {} -> {}: {e}", src.display(), dst.display()))?;
-        }
-    }
-    shard_names.sort();
+    let shard_names = copy_checkpoint_sidecar_files(in_dir, out_dir)?;
     if shard_names.is_empty() {
         return Err(format!("No .safetensors shards in {}", in_dir.display()));
     }
@@ -226,10 +212,23 @@ pub fn quantize_nvfp4_checkpoint_streaming(
         .par_iter()
         .map(|fname| SafetensorsHeaderIndex::open_header_only(&in_dir.join(fname)))
         .collect::<Result<Vec<_>, String>>()?;
+    let mut orig_shared_meta: BTreeMap<String, String> = BTreeMap::new();
     let mut orig_owner: BTreeMap<String, usize> = BTreeMap::new();
     let mut original_bytes = 0usize;
+    let mut stamped_first_shard = false;
     for (idx, hi) in shards.iter().enumerate() {
         original_bytes += hi.file_len;
+        for (mk, mv) in &hi.metadata {
+            if !matches!(
+                mk.as_str(),
+                "codec_schema_version"
+                    | "codec_family"
+                    | "speculative_mode"
+                    | "tensor_descriptors_json"
+            ) {
+                orig_shared_meta.entry(mk.clone()).or_insert_with(|| mv.clone());
+            }
+        }
         for name in hi.tensors.keys() {
             orig_owner.insert(name.clone(), idx);
         }
@@ -523,7 +522,11 @@ pub fn quantize_nvfp4_checkpoint_streaming(
         for name in writer.recorded_names() {
             out_weight_map.insert(name, out_shard_name.clone());
         }
-        let meta = make_shard_metadata(&descriptors)?;
+        let mut meta = make_shard_metadata(&orig_shared_meta, &descriptors)?;
+        if !stamped_first_shard {
+            maybe_stamp_sampling_defaults_for_streaming(in_dir, &mut meta, &writer, original_bytes)?;
+            stamped_first_shard = true;
+        }
         let (written, _) = writer.finish(&meta)?;
         quantized_bytes += written;
         // Bound open file handles per layer (OS-agnostic: avoids macOS/Windows fd limits).
@@ -766,7 +769,16 @@ pub fn quantize_nvfp4_checkpoint_streaming(
             for name in writer.recorded_names() {
                 out_weight_map.insert(name, out_shard_name.clone());
             }
-            let meta = make_shard_metadata(&descriptors)?;
+            let mut meta = make_shard_metadata(&orig_shared_meta, &descriptors)?;
+            if !stamped_first_shard {
+                maybe_stamp_sampling_defaults_for_streaming(
+                    in_dir,
+                    &mut meta,
+                    &writer,
+                    original_bytes,
+                )?;
+                stamped_first_shard = true;
+            }
             let (written, _) = writer.finish(&meta)?;
             quantized_bytes += written;
         }
@@ -1074,7 +1086,15 @@ pub fn quantize_nvfp4_checkpoint_streaming(
             for name in writer.recorded_names() {
                 out_weight_map.insert(name, out_shard_name.clone());
             }
-            let meta = make_shard_metadata(&descriptors)?;
+            let mut meta = make_shard_metadata(&orig_shared_meta, &descriptors)?;
+            if !stamped_first_shard {
+                maybe_stamp_sampling_defaults_for_streaming(
+                    in_dir,
+                    &mut meta,
+                    &writer,
+                    original_bytes,
+                )?;
+            }
             let (written, _) = writer.finish(&meta)?;
             quantized_bytes += written;
         }
@@ -1159,7 +1179,8 @@ pub fn quantize_nvfp4_checkpoint_streaming(
                 }
 
                 let names = writer.recorded_names();
-                let meta = make_shard_metadata(&descriptors)?;
+                let empty_meta = BTreeMap::new();
+                let meta = make_shard_metadata(&empty_meta, &descriptors)?;
                 let (written, _) = writer.finish(&meta)?;
                 let finalized = SafetensorsHeaderIndex::open_header_only(&shard_path)?;
                 let mut grp_manifest_parts = Vec::with_capacity(part_records.len());

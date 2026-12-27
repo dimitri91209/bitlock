@@ -16,18 +16,21 @@
 //!
 //! Used by: `crate::runtime::c_abi_exports`, `crate::cli::{mod, commands_serve, commands_bench}`,
 //! `crate::next_gen_runtime::{transformer_runner, multimodal_tests}`, and `crate::runtime`.
-//! Calls: `crate::common::{binary_io, BITLOCK_BACKEND_VULKAN, BITLOCK_DTYPE_*}` and
-//! `crate::next_gen_runtime::{abi, multimodal_audio, multimodal_vlm, qwen4_sampling_ops,
-//! transformer_runner, vulkan_context}`.
+//! Calls: `crate::common::{binary_io, sampling_config, BITLOCK_BACKEND_VULKAN, BITLOCK_DTYPE_*}`
+//! and `crate::next_gen_runtime::{abi, multimodal_audio, multimodal_vlm, transformer_runner,
+//! vulkan_context}`.
 
 use crate::common::binary_io::ensure_rlimit_nofile_4096;
+use crate::common::sampling_config::{
+    CheckpointSamplingDefaults, SamplingParams, BITLOCK_FINISH_REASON_ABORT,
+    BITLOCK_FINISH_REASON_LENGTH, BITLOCK_FINISH_REASON_STOP,
+};
 use crate::common::{
     BITLOCK_BACKEND_VULKAN, BITLOCK_DTYPE_BF16, BITLOCK_DTYPE_F16, BITLOCK_DTYPE_F32,
 };
 use crate::next_gen_runtime::abi::{FormatId, NextGenDtype};
 use crate::next_gen_runtime::multimodal_audio::AudioMelInput;
 use crate::next_gen_runtime::multimodal_vlm::VlmMediaInput;
-use crate::next_gen_runtime::qwen4_sampling_ops::StochasticSamplingParams;
 use crate::next_gen_runtime::transformer_runner::NextGenTransformerRunner;
 use crate::next_gen_runtime::vulkan_context::NextGenVulkanContext;
 use std::mem::{align_of, offset_of, size_of};
@@ -166,6 +169,16 @@ impl FinishReason {
             Self::Abort => "abort",
         }
     }
+
+    /// C-ABI `BITLOCK_FINISH_REASON_*` numeric code (`Length = 0`, `Stop = 1`, `Abort = 2`).
+    #[inline]
+    pub const fn as_c_abi_u32(self) -> u32 {
+        match self {
+            Self::Length => BITLOCK_FINISH_REASON_LENGTH,
+            Self::Stop => BITLOCK_FINISH_REASON_STOP,
+            Self::Abort => BITLOCK_FINISH_REASON_ABORT,
+        }
+    }
 }
 
 /// Result and telemetry returned by `BitLockModelRunner::generate_*_stream*`.
@@ -235,6 +248,33 @@ pub struct ModelBenchResult {
 // 4. Internal `NextGenRunnerAdapter`
 // ============================================================================
 
+/// Classify C-ABI `BitLockModelRunnerInfo::arch_code` (`0=Llama, 1=GPTNeoX, 2=Olmoe,
+/// 3=UniversalVlm, 4=UniversalAudio, 5=UniversalDiverseMoe`) from runner architecture flags.
+pub(crate) fn classify_runner_arch_code(
+    model_type: &str,
+    is_qwen4_exp: bool,
+    is_universal_vlm: bool,
+    is_universal_audio: bool,
+    num_experts: u32,
+) -> u32 {
+    let model_type_lower = model_type.to_ascii_lowercase();
+    if is_qwen4_exp {
+        5u32
+    } else if is_universal_vlm {
+        3u32
+    } else if is_universal_audio {
+        4u32
+    } else if model_type_lower.contains("olmoe") {
+        2u32
+    } else if num_experts > 0 {
+        5u32
+    } else if model_type_lower.contains("gpt_neox") || model_type_lower.contains("gptneox") {
+        1u32
+    } else {
+        0u32
+    }
+}
+
 /// Adapter translating `BitLockModelRunner` operations onto the pure-integer Vulkan
 /// `NextGenTransformerRunner` backend.
 struct NextGenRunnerAdapter {
@@ -250,25 +290,19 @@ impl NextGenRunnerAdapter {
     fn open(model_dir: &Path, max_seq_len: u32) -> Result<Self, String> {
         let vk_ctx = NextGenVulkanContext::new()?;
         let eff_max_batch_n = max_seq_len.clamp(1, 128);
-        let runner = NextGenTransformerRunner::load_with_eos_override(
+        let runner = NextGenTransformerRunner::load(
             vk_ctx,
             model_dir,
             max_seq_len,
             eff_max_batch_n,
-            Some(u32::MAX),
         )?;
-        let model_type_lower = runner.config.model_type.to_ascii_lowercase();
-        let arch_code = if runner.config.is_universal_vlm {
-            3u32
-        } else if runner.config.is_universal_audio {
-            4u32
-        } else if model_type_lower.contains("olmoe") {
-            2u32
-        } else if model_type_lower.contains("gpt_neox") || model_type_lower.contains("gptneox") {
-            1u32
-        } else {
-            0u32
-        };
+        let arch_code = classify_runner_arch_code(
+            &runner.config.model_type,
+            runner.qwen4_state.is_some(),
+            runner.config.is_universal_vlm,
+            runner.config.is_universal_audio,
+            runner.config.num_experts,
+        );
         let encoded_plans = runner
             .arena
             .weights
@@ -342,8 +376,9 @@ impl NextGenRunnerAdapter {
         }
     }
 
-    /// Validate `kv_prefix_len < prompt_ids.len()` and return the uncached prompt suffix slice.
-    fn slice_prompt_tail<'a>(prompt_ids: &'a [u32], kv_prefix_len: u32) -> Result<&'a [u32], String> {
+    /// Validate `kv_prefix_len < prompt_ids.len()` without slicing away cached prefix tokens
+    /// (preserving `prompt_ids[0..kv_prefix_len]` for GPU penalty history seeding).
+    fn validate_prompt_prefix(prompt_ids: &[u32], kv_prefix_len: u32) -> Result<(), String> {
         let prefix_usize = kv_prefix_len as usize;
         if prefix_usize >= prompt_ids.len() {
             return Err(format!(
@@ -352,7 +387,7 @@ impl NextGenRunnerAdapter {
                 prompt_ids.len()
             ));
         }
-        Ok(&prompt_ids[prefix_usize..])
+        Ok(())
     }
 
     /// Update launch telemetry counters and compute streaming decode throughput from raw timings.
@@ -452,14 +487,20 @@ impl NextGenRunnerAdapter {
         })
     }
 
+    /// Unified streaming generation entrypoint forwarding the full `prompt_ids` + `kv_prefix_len`
+    /// to `NextGenTransformerRunner::generate_with_sampling_stream` (`0`-overhead pure-greedy fast
+    /// path when `sampling.is_pure_greedy_with_bias(has_logit_bias)`).
     #[allow(clippy::too_many_arguments)]
-    fn generate_greedy_stream_with_prefix_and_media<F>(
+    fn generate_with_sampling_stream<F>(
         &mut self,
         prompt_ids: &[u32],
         kv_prefix_len: u32,
         max_new_tokens: u32,
         eos_token_ids: &[u32],
         use_graph: bool,
+        use_self_spec: Option<bool>,
+        sampling: &SamplingParams,
+        logit_bias: Option<&[(u32, f32)]>,
         vlm_media: Option<&VlmMediaInput>,
         audio_mel: Option<&AudioMelInput>,
         mrope_positions: Option<&[[u32; 3]]>,
@@ -472,67 +513,20 @@ impl NextGenRunnerAdapter {
         if max_new_tokens == 0 {
             return Ok(Self::empty_stream_result(prompt_ids.len()));
         }
-        let tail_ids = Self::slice_prompt_tail(prompt_ids, kv_prefix_len)?;
-        let (tokens, prefill_ms, decode_ms, finish_reason) = if use_graph {
-            self.runner.generate_greedy_graphed_stream_with_media(
-                tail_ids,
-                kv_prefix_len,
-                max_new_tokens,
-                self.use_self_spec,
-                eos_token_ids,
-                vlm_media,
-                audio_mel,
-                mrope_positions,
-                cancel_flag,
-                on_token,
-            )?
-        } else {
-            self.runner.generate_greedy_eager_stream_with_media(
-                tail_ids,
-                kv_prefix_len,
-                max_new_tokens,
-                eos_token_ids,
-                vlm_media,
-                audio_mel,
-                mrope_positions,
-                cancel_flag,
-                on_token,
-            )?
-        };
-        Ok(self.finalize_stream_result(tokens, prompt_ids.len(), prefill_ms, decode_ms, finish_reason))
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn generate_sampled_stream_with_prefix_and_media<F>(
-        &mut self,
-        prompt_ids: &[u32],
-        kv_prefix_len: u32,
-        max_new_tokens: u32,
-        eos_token_ids: &[u32],
-        use_graph: bool,
-        sampling: &StochasticSamplingParams,
-        vlm_media: Option<&VlmMediaInput>,
-        audio_mel: Option<&AudioMelInput>,
-        mrope_positions: Option<&[[u32; 3]]>,
-        cancel_flag: Option<&AtomicBool>,
-        on_token: F,
-    ) -> Result<StreamGenerateResult, String>
-    where
-        F: FnMut(u32) -> bool,
-    {
-        if max_new_tokens == 0 {
-            return Ok(Self::empty_stream_result(prompt_ids.len()));
-        }
-        let tail_ids = Self::slice_prompt_tail(prompt_ids, kv_prefix_len)?;
+        Self::validate_prompt_prefix(prompt_ids, kv_prefix_len)?;
+        // `self.use_self_spec` acts as the hard ceiling (honoring `BITLOCK_SELF_SPEC=0` and
+        // `supports_mode_a_speculative`), while `Some(false)` forces N=1 per request.
+        let eff_use_self_spec = use_self_spec.unwrap_or(true) && self.use_self_spec;
         let (tokens, prefill_ms, decode_ms, finish_reason) =
-            self.runner.generate_sampled_stream_with_media(
-                tail_ids,
+            self.runner.generate_with_sampling_stream(
+                prompt_ids,
                 kv_prefix_len,
                 max_new_tokens,
                 eos_token_ids,
                 use_graph,
-                self.use_self_spec,
+                eff_use_self_spec,
                 sampling,
+                logit_bias,
                 vlm_media,
                 audio_mel,
                 mrope_positions,
@@ -542,7 +536,10 @@ impl NextGenRunnerAdapter {
         Ok(self.finalize_stream_result(tokens, prompt_ids.len(), prefill_ms, decode_ms, finish_reason))
     }
 
-    fn kv_cache_geometry(&self) -> KvCacheGeometry {
+    fn kv_cache_geometry(&self) -> Option<KvCacheGeometry> {
+        if self.runner.qwen4_state.is_some() {
+            return None;
+        }
         let num_layers = self.runner.config.num_hidden_layers;
         let num_kv_heads = self.runner.config.num_key_value_heads;
         let head_dim = self.runner.config.head_dim;
@@ -552,7 +549,7 @@ impl NextGenRunnerAdapter {
             * (num_kv_heads as u64)
             * (head_dim as u64)
             * (kv_dtype_bytes as u64);
-        KvCacheGeometry {
+        Some(KvCacheGeometry {
             num_layers,
             num_kv_heads,
             head_dim,
@@ -566,7 +563,7 @@ impl NextGenRunnerAdapter {
             tok_record_bytes,
             rope_theta_bits: self.runner.config.rope_theta_bits,
             rms_norm_eps_bits: self.runner.config.rms_norm_eps_bits,
-        }
+        })
     }
 
     fn benchmark_decode(
@@ -673,6 +670,17 @@ impl BitLockModelRunner {
     /// Return the fixed `64`-byte runner metadata record.
     pub fn info(&self) -> BitLockModelRunnerInfo {
         self.adapter.lock().unwrap().info
+    }
+
+    /// Return the resolved 4-tier checkpoint sampling and special-token defaults.
+    pub fn sampling_defaults(&self) -> CheckpointSamplingDefaults {
+        self.adapter
+            .lock()
+            .unwrap()
+            .runner
+            .config
+            .sampling_defaults
+            .clone()
     }
 
     /// Reset all underlying runtime telemetry counters to zero.
@@ -784,17 +792,49 @@ impl BitLockModelRunner {
         )
     }
 
-    /// Streaming stochastic decode reusing `kv_prefix_len` tokens with optional multimodal payloads.
-    /// Delegates untouched to greedy when `sampling.is_pure_greedy()`.
+    /// Non-streaming universal generation entrypoint (pure-greedy or GPU-resident stochastic).
     #[allow(clippy::too_many_arguments)]
-    pub fn generate_sampled_stream_with_prefix_and_media<F>(
+    pub fn generate_with_sampling(
+        &self,
+        prompt_ids: &[u32],
+        max_new_tokens: u32,
+        eos_token_ids: &[u32],
+        use_graph: bool,
+        use_self_spec: Option<bool>,
+        sampling: &SamplingParams,
+        logit_bias: Option<&[(u32, f32)]>,
+    ) -> Result<StreamGenerateResult, String> {
+        self.generate_with_sampling_stream(
+            prompt_ids,
+            0,
+            max_new_tokens,
+            eos_token_ids,
+            use_graph,
+            use_self_spec,
+            sampling,
+            logit_bias,
+            None,
+            None,
+            None,
+            None,
+            |_| true,
+        )
+    }
+
+    /// Unified streaming generation entrypoint reusing `kv_prefix_len` cached KV tokens while
+    /// seeding penalty history from `100%` of `prompt_ids`. Takes the unmodified `0`-overhead
+    /// pure-greedy fast path whenever `sampling.is_pure_greedy_with_bias(has_logit_bias)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn generate_with_sampling_stream<F>(
         &self,
         prompt_ids: &[u32],
         kv_prefix_len: u32,
         max_new_tokens: u32,
         eos_token_ids: &[u32],
         use_graph: bool,
-        sampling: &StochasticSamplingParams,
+        use_self_spec: Option<bool>,
+        sampling: &SamplingParams,
+        logit_bias: Option<&[(u32, f32)]>,
         vlm_media: Option<&VlmMediaInput>,
         audio_mel: Option<&AudioMelInput>,
         mrope_positions: Option<&[[u32; 3]]>,
@@ -804,36 +844,21 @@ impl BitLockModelRunner {
     where
         F: FnMut(u32) -> bool,
     {
-        if sampling.is_pure_greedy() {
-            return self.generate_greedy_stream_with_prefix_and_media(
-                prompt_ids,
-                kv_prefix_len,
-                max_new_tokens,
-                eos_token_ids,
-                use_graph,
-                vlm_media,
-                audio_mel,
-                mrope_positions,
-                cancel_flag,
-                on_token,
-            );
-        }
-        self.adapter
-            .lock()
-            .unwrap()
-            .generate_sampled_stream_with_prefix_and_media(
-                prompt_ids,
-                kv_prefix_len,
-                max_new_tokens,
-                eos_token_ids,
-                use_graph,
-                sampling,
-                vlm_media,
-                audio_mel,
-                mrope_positions,
-                cancel_flag,
-                on_token,
-            )
+        self.adapter.lock().unwrap().generate_with_sampling_stream(
+            prompt_ids,
+            kv_prefix_len,
+            max_new_tokens,
+            eos_token_ids,
+            use_graph,
+            use_self_spec,
+            sampling,
+            logit_bias,
+            vlm_media,
+            audio_mel,
+            mrope_positions,
+            cancel_flag,
+            on_token,
+        )
     }
 
     /// Streaming greedy decode reusing `kv_prefix_len` tokens with optional multimodal payloads
@@ -855,21 +880,21 @@ impl BitLockModelRunner {
     where
         F: FnMut(u32) -> bool,
     {
-        self.adapter
-            .lock()
-            .unwrap()
-            .generate_greedy_stream_with_prefix_and_media(
-                prompt_ids,
-                kv_prefix_len,
-                max_new_tokens,
-                eos_token_ids,
-                use_graph,
-                vlm_media,
-                audio_mel,
-                mrope_positions,
-                cancel_flag,
-                on_token,
-            )
+        self.generate_with_sampling_stream(
+            prompt_ids,
+            kv_prefix_len,
+            max_new_tokens,
+            eos_token_ids,
+            use_graph,
+            None,
+            &SamplingParams::greedy(),
+            None,
+            vlm_media,
+            audio_mel,
+            mrope_positions,
+            cancel_flag,
+            on_token,
+        )
     }
 
     /// Prefill `tokens` starting at `start_kv_pos` without running decode steps, returning the
@@ -882,8 +907,9 @@ impl BitLockModelRunner {
             .prefill_prompt_from_pos(tokens, start_kv_pos)
     }
 
-    /// Return the active KV-cache geometry and native dtype metadata.
-    pub fn kv_cache_geometry(&self) -> KvCacheGeometry {
+    /// Return the active dense static KV-cache geometry, or `None` for hybrid `qwen4_exp`
+    /// checkpoints whose GDN/QSA state has no flat static KV cache.
+    pub fn kv_cache_geometry(&self) -> Option<KvCacheGeometry> {
         self.adapter.lock().unwrap().kv_cache_geometry()
     }
 
@@ -894,11 +920,14 @@ impl BitLockModelRunner {
         end_tok: u32,
         dst: &mut [u8],
     ) -> Result<(), String> {
-        self.adapter
-            .lock()
-            .unwrap()
-            .runner
-            .gather_kv_range(start_tok, end_tok, dst)
+        let guard = self.adapter.lock().unwrap();
+        if guard.runner.qwen4_state.is_some() {
+            return Err(
+                "gather_kv_range is unsupported for qwen4_exp hybrid GDN/QSA checkpoints (no dense static KV cache)"
+                    .to_string(),
+            );
+        }
+        guard.runner.gather_kv_range(start_tok, end_tok, dst)
     }
 
     /// Bulk-scatter canonical linear per-token KV bytes back into `[start_tok..end_tok)`.
@@ -908,11 +937,14 @@ impl BitLockModelRunner {
         end_tok: u32,
         src: &[u8],
     ) -> Result<(), String> {
-        self.adapter
-            .lock()
-            .unwrap()
-            .runner
-            .scatter_kv_range(start_tok, end_tok, src)
+        let guard = self.adapter.lock().unwrap();
+        if guard.runner.qwen4_state.is_some() {
+            return Err(
+                "scatter_kv_range is unsupported for qwen4_exp hybrid GDN/QSA checkpoints (no dense static KV cache)"
+                    .to_string(),
+            );
+        }
+        guard.runner.scatter_kv_range(start_tok, end_tok, src)
     }
 
     /// Return whether self-speculative burst decode is currently enabled for this runner.
@@ -928,10 +960,31 @@ impl BitLockModelRunner {
 
     /// Return the active native KV-cache dtype name (`"bf16"`, `"fp16"`, or `"fp32"`).
     pub fn active_kv_dtype_name(&self) -> &'static str {
-        match self.kv_cache_geometry().kv_dtype {
-            BITLOCK_DTYPE_BF16 => "bf16",
-            BITLOCK_DTYPE_F16 => "fp16",
+        let dtype_code = self
+            .kv_cache_geometry()
+            .map(|geom| u32::from(geom.kv_dtype))
+            .unwrap_or_else(|| self.info().act_dtype);
+        match dtype_code {
+            code if code == u32::from(BITLOCK_DTYPE_BF16) => "bf16",
+            code if code == u32::from(BITLOCK_DTYPE_F16) => "fp16",
             _ => "fp32",
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::classify_runner_arch_code;
+
+    #[test]
+    fn classify_runner_arch_code_covers_all_families() {
+        assert_eq!(classify_runner_arch_code("llama", false, false, false, 0), 0);
+        assert_eq!(classify_runner_arch_code("gpt_neox", false, false, false, 0), 1);
+        assert_eq!(classify_runner_arch_code("olmoe", false, false, false, 64), 2);
+        assert_eq!(classify_runner_arch_code("qwen2_vl", false, true, false, 0), 3);
+        assert_eq!(classify_runner_arch_code("qwen2_audio", false, false, true, 0), 4);
+        assert_eq!(classify_runner_arch_code("qwen4_exp", true, false, false, 512), 5);
+        assert_eq!(classify_runner_arch_code("deepseek_v3", false, false, false, 256), 5);
+        assert_eq!(classify_runner_arch_code("qwen3_moe", false, false, false, 128), 5);
     }
 }

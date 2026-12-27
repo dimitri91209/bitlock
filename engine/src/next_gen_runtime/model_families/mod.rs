@@ -10,11 +10,12 @@
 //! `qwen4_layer_dispatch.rs`.
 //!
 //! Used by: `crate::next_gen_runtime::{transformer_runner, qwen4_layer_dispatch, attention}`.
-//! Calls: Re-exports `config_and_weights`, `decode_graphs`, `gpt_neox`, `qwen4_loader`,
-//!        `qwen4_mtp`, and `standard_decoder`.
+//! Calls: Re-exports `config_and_weights`, `decode_graphs`, `decode_profiler`, `gpt_neox`,
+//!        `qwen4_loader`, `qwen4_mtp`, and `standard_decoder`.
 
 pub mod config_and_weights;
 pub mod decode_graphs;
+pub mod decode_profiler;
 pub mod gpt_neox;
 pub mod qwen4_loader;
 pub mod qwen4_mtp;

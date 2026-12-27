@@ -1,15 +1,15 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 BitLock Maintainers & Contributors
 """
-Public `bitlock` Python helper package for the native Rust BitLock `v0.6.0` engine.
+Public `bitlock` Python helper package for the native Rust BitLock engine.
 
 Provides pure-Python wrappers for `libbitlock` (`engine_runner`), `bitlock.yaml` loading
 (`yaml_config`), architecture-aware `FP4` / dtype disable flags (`options`), and `.safetensors`
 header/dtype inspection (`safetensors_utils`).
 
 Used by:
-  - `scripts/run_canonical_benchmark.py` and `scripts/common/*`
-  - External Python scripts calling `BitLockModelRunner` via `ctypes`
+  - `scripts/run_canonical_benchmark.py`, `scripts/run_canonical_stochastic_benchmark.py`, and `scripts/common/*`
+  - External Python scripts calling `BitLockEngineRunner` via `ctypes`
 Calls:
   - `.engine_runner`, `.options`, `.safetensors_utils`, `.yaml_config`
 """
@@ -20,6 +20,7 @@ from pathlib import Path
 
 __version__ = (Path(__file__).resolve().parents[2] / "VERSION").read_text().strip()
 
+from .engine_runner import BitLockEngineRunner
 from .options import (
     arch_has_native_fp4_tensor_cores,
     default_disabled_mask_for_arch,
@@ -41,6 +42,7 @@ from .yaml_config import (
 
 __all__ = [
     "__version__",
+    "BitLockEngineRunner",
     "E2M1_LUT",
     "arch_has_native_fp4_tensor_cores",
     "collect_disabled_dtypes",

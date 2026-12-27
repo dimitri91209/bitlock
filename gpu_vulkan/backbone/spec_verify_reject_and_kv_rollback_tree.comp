@@ -1,0 +1,215 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 BitLock Maintainers & Contributors
+//
+// Dedicated Single-Purpose Pure-Integer Multi-Branch SpecTree Stochastic Verify & Rollback
+// (`gpu_vulkan/backbone/spec_verify_reject_and_kv_rollback_tree.comp`)
+//
+// What this shader computes:
+//   - Single-step multi-branch without-replacement point-mass cascade over up to `16` distinct
+//     SpecTree / SuffixDrafter / Nvfp4NgramDrafter sibling candidates (`q = 1` point-mass branches),
+//     followed on rejection by a coalesced uint32 tile-walk workgroup-parallel residual CDF draw
+//     over all non-child vocabulary tokens (`0 subgroupShuffle`, `0 subgroupInclusiveAdd`).
+//   - Commits the single emitted token to `output_token_ring`, `seen_token_bitmap`, `seen_row_bitmap`
+//     (when permuted), and `recent_counts` (strictly when `SCTRL_FLAG_HAS_FREQ_PENALTY` is set),
+//     checks multi-EOS (`eos_token_ids[0..eos_count]`), swaps GDN conv parity on commit, and
+//     updates `SpecControlState`.
+//
+// Why its math is exact:
+//   - 100% pure integer (`0 OpTypeFloat`, `0 OpCapability Int64`, `0 OpUDiv/OpUMod`, `0 u128`).
+//   - Formally backed in `proofs/BitLock/UniversalStochasticSamplingSpec.lean` by:
+//       * `spec_tree_point_mass_cascade_exact`
+//       * `spec_tree_cascade_step_cancellation`
+//       * `cdf_shl30_gt_iff_u32_gt_shr30_exact`
+//       * `parallel_tiled_cdf_draw_exact`
+//       * `universal_rng_counter_injective`
+//
+// Used by: `engine/src/next_gen_runtime/stochastic_sampling.rs::record_spec_verify_reject_and_kv_rollback_tree`.
+// Calls:   `gpu_vulkan/common/stochastic_verify_common.glsl`,
+//          `gpu_vulkan/common/stochastic_verify_buffers_common.glsl`.
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_control_flow_attributes : require
+
+#include "stochastic_verify_common.glsl"
+
+BITLOCK_VK_DECLARE_LOCAL_SIZE_1D();
+
+const uint TREE_VERIFY_MAX_CHILDREN = 16u;
+
+// Static 32 B push-constant block (100% request-invariant).
+layout(push_constant) uniform StochasticTreeVerifyPushConstants {
+    uint vocab_size;
+    uint child_count;              // active sibling candidates in [0..=16]
+    uint max_ring_tokens;          // spec_bufs.max_output_tokens
+    uint sampling_ctrl_word_off;   // static offset of 128 B SamplingControlBlock in spec_buf
+    uint gdn_conv_parity_word_off; // 0u on standard decoders; non-zero on qwen4_exp
+    uint target_row_word_off;      // row offset in target_probs_q30
+    uint tree_children_word_off;   // starting offset in tree_children
+    uint reserved_zero;
+} pc;
+
+// 5 active SSBOs (`0` unused bindings; inactive slots safely bind 256 B `dummy_binding()`).
+layout(std430, binding = 0) readonly buffer TargetProbsQ30Buf { uint data[]; } target_probs_q30;
+layout(std430, binding = 1) readonly buffer TreeChildrenBuf   { uint data[]; } tree_children;
+layout(std430, binding = 2) buffer          RecentCountsBuf   { uint data[]; } recent_counts;
+layout(std430, binding = 3) readonly buffer InvFiberPermBuf   { uint data[]; } inv_fiber_perm;
+layout(std430, binding = 4) buffer          SpecControlBuf    { uint data[]; } spec_buf;
+
+// Shared LDS (`shared_subgroup_sum`, `shared_winning_tile_weights[SpecId 5]`, `shared_tile_sum_or_winner`)
+// + single-definition `is_eos_token`, `commit_token_history`, and `verify_cdf_reduce_and_pick_tile`.
+// Total LDS <= 1,244 B (<= 16,384 B cap across SG in {8, 16, 32, 64, 128}, WG <= 256).
+#include "stochastic_verify_buffers_common.glsl"
+
+shared uint shared_tree_children[TREE_VERIFY_MAX_CHILDREN];
+shared uint shared_tree_decision[5]; // [0]=matched, [1]=accepted_tok, [2]=remaining_mass_q30, [3]=uniform_res_q30, [4]=unique_child_count
+
+void main() {
+    if (gl_WorkGroupID.x != 0u) return;
+
+    uint lid = gl_LocalInvocationID.x;
+    uint wg_size = BITLOCK_VK_SPEC_LOCAL_SIZE_X;
+    uint vocab_size = pc.vocab_size;
+    uint ctrl_base = pc.sampling_ctrl_word_off;
+
+    // Workgroup-uniform guard against post-EOS / post-limit calls.
+    uint gen_cnt = spec_buf.data[SPEC_OFF_GENERATED_COUNT];
+    uint eos_hit = spec_buf.data[SPEC_OFF_EOS_HIT];
+    uint req_max = spec_buf.data[ctrl_base + SCTRL_OFF_REQUEST_MAX_TOKENS];
+    uint max_gen = min(req_max, pc.max_ring_tokens);
+    if (eos_hit != 0u || gen_cnt >= max_gen || vocab_size == 0u) return;
+
+    uint kv_len = spec_buf.data[SPEC_OFF_KV_LEN];
+    uint abs_pos = kv_len + 1u;
+
+    // Phase 1 (lane 0): sequential without-replacement point-mass cascade over unique siblings.
+    if (lid == 0u) {
+        uint seed_lo = spec_buf.data[ctrl_base + SCTRL_OFF_RNG_SEED_LO];
+        uint seed_hi = spec_buf.data[ctrl_base + SCTRL_OFF_RNG_SEED_HI];
+        uint raw_child_count = min(pc.child_count, TREE_VERIFY_MAX_CHILDREN);
+
+        uint unique_child_count = 0u;
+        uint remaining_mass_q30 = SAMPLING_Q30_ONE;
+        uint matched = 0u;
+        uint accepted_token = 0u;
+
+        [[dont_unroll]]
+        for (uint branch_idx = 0u; branch_idx < raw_child_count; ++branch_idx) {
+            uint child_token_id = tree_children.data[pc.tree_children_word_off + branch_idx];
+            bool duplicate_child = false;
+            [[dont_unroll]]
+            for (uint prev_idx = 0u; prev_idx < unique_child_count; ++prev_idx) {
+                if (shared_tree_children[prev_idx] == child_token_id) {
+                    duplicate_child = true;
+                    break;
+                }
+            }
+            if (duplicate_child) continue;
+
+            shared_tree_children[unique_child_count] = child_token_id;
+            unique_child_count += 1u;
+
+            uint target_prob_q30 = (child_token_id < vocab_size)
+                                 ? target_probs_q30.data[pc.target_row_word_off + child_token_id]
+                                 : 0u;
+            uint uniform_accept_q30 = universal_rng_uniform_q30(
+                seed_lo, seed_hi, abs_pos, branch_idx, child_token_id, SAMPLING_RNG_STREAM_VERIFY_ACCEPT
+            );
+            uvec2 lhs = uvec2_mul_u32_u32(remaining_mass_q30, uniform_accept_q30);
+            uvec2 rhs = verify_u64_shl30(target_prob_q30);
+            if (uvec2_gt_u(rhs, lhs)) {
+                matched = 1u;
+                accepted_token = child_token_id;
+                break;
+            }
+            remaining_mass_q30 = (target_prob_q30 < remaining_mass_q30)
+                               ? (remaining_mass_q30 - target_prob_q30)
+                               : 0u;
+            if (remaining_mass_q30 == 0u) {
+                matched = 1u;
+                accepted_token = child_token_id;
+                break;
+            }
+        }
+
+        uint uniform_residual_q30 = 0u;
+        if (matched == 0u) {
+            uniform_residual_q30 = universal_rng_uniform_q30(
+                seed_lo, seed_hi, abs_pos, 0u, 0u, SAMPLING_RNG_STREAM_RESIDUAL_PICK
+            );
+        }
+
+        shared_tree_decision[0] = matched;
+        shared_tree_decision[1] = accepted_token;
+        shared_tree_decision[2] = remaining_mass_q30;
+        shared_tree_decision[3] = uniform_residual_q30;
+        shared_tree_decision[4] = unique_child_count;
+    }
+    barrier();
+
+    // Phase 2 (all lanes): coalesced uint32 tile-walk residual CDF over non-child tokens.
+    uint emitted_token = shared_tree_decision[1];
+    if (shared_tree_decision[0] == 0u) {
+        uint remaining_mass_q30 = shared_tree_decision[2];
+        uint uniform_residual_q30 = shared_tree_decision[3];
+        uint unique_child_count = shared_tree_decision[4];
+        uint threshold_u32 = compute_cdf_threshold_u32(remaining_mass_q30, uniform_residual_q30);
+        uint running_cum = 0u;
+        uint row_off = pc.target_row_word_off;
+
+        [[dont_unroll]]
+        for (uint tile_base = 0u; tile_base < vocab_size; tile_base += wg_size) {
+            uint token_idx = tile_base + lid;
+            uint weight_q30 = 0u;
+            if (token_idx < vocab_size) {
+                bool is_excluded_child = false;
+                [[dont_unroll]]
+                for (uint child_idx = 0u; child_idx < unique_child_count; ++child_idx) {
+                    if (shared_tree_children[child_idx] == token_idx) {
+                        is_excluded_child = true;
+                        break;
+                    }
+                }
+                if (!is_excluded_child) {
+                    weight_q30 = target_probs_q30.data[row_off + token_idx];
+                }
+            }
+
+            uint tile_winner = 0u;
+            if (verify_cdf_reduce_and_pick_tile(
+                weight_q30, tile_base, vocab_size, wg_size, lid,
+                threshold_u32, 0u, running_cum, tile_winner
+            )) {
+                emitted_token = tile_winner;
+                break;
+            }
+        }
+    }
+
+    // Phase 3 (lane 0): commit token, update history, GDN parity & SpecControlState.
+    if (lid != 0u) return;
+
+    uint ctrl_flags = spec_buf.data[ctrl_base + SCTRL_OFF_CONTROL_FLAGS];
+    uint eos_count = spec_buf.data[ctrl_base + SCTRL_OFF_EOS_COUNT];
+    uint seen_tok_bitmap_off = spec_buf.data[ctrl_base + SCTRL_OFF_SEEN_TOK_BITMAP_OFF];
+    uint seen_row_bitmap_off = spec_buf.data[ctrl_base + SCTRL_OFF_SEEN_ROW_BITMAP_OFF];
+
+    spec_buf.data[SPEC_STATE_WORDS_U32 + gen_cnt] = emitted_token;
+    commit_token_history(emitted_token, vocab_size, ctrl_flags, seen_tok_bitmap_off, seen_row_bitmap_off);
+    gen_cnt += 1u;
+    kv_len += 1u;
+    if (is_eos_token(emitted_token, ctrl_base, eos_count)) {
+        eos_hit = 1u;
+    }
+
+    if (pc.gdn_conv_parity_word_off != 0u) {
+        spec_buf.data[pc.gdn_conv_parity_word_off] ^= 1u;
+    }
+
+    spec_buf.data[SPEC_OFF_DRAFT_TOKENS_BASE + 0u] = emitted_token;
+    spec_buf.data[SPEC_OFF_LAST_ACCEPTED]          = shared_tree_decision[0];
+    spec_buf.data[SPEC_OFF_KV_LEN]                 = kv_len;
+    spec_buf.data[SPEC_OFF_GENERATED_COUNT]        = gen_cnt;
+    spec_buf.data[SPEC_OFF_EOS_HIT]                = eos_hit;
+}

@@ -12,11 +12,13 @@
 use super::media::{extract_media_payload, normalize_messages, parse_stop_sequences};
 use super::router::ServeState;
 use super::types::GenerationParams;
+use crate::common::sampling_config::SamplingDecimal;
 use crate::serve::http::{HttpRequest, HttpResponse, SseWriter};
 use crate::serve::tool_parser::{
     parse_tool_calls, StopSequenceBuffer, ThinkSplitter, ToolCallFamily,
 };
 use serde_json::{json, Value};
+use std::collections::BTreeMap;
 use std::net::TcpStream;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -33,6 +35,140 @@ fn unix_timestamp_secs() -> u64 {
 fn next_completion_id(prefix: &str) -> String {
     let seq = NEXT_REQ_ID.fetch_add(1, Ordering::Relaxed);
     format!("{}-{}-{}", prefix, unix_timestamp_secs(), seq)
+}
+
+/// Look up an optional JSON field at the request top level first, then under `"bitlock_options"`.
+fn body_field_or_bitlock_option<'a>(body: &'a Value, key: &str) -> Option<&'a Value> {
+    body.get(key)
+        .filter(|v| !v.is_null())
+        .or_else(|| body.get("bitlock_options").and_then(|o| o.get(key)).filter(|v| !v.is_null()))
+}
+
+fn parse_optional_decimal_field(body: &Value, key: &str) -> Result<Option<SamplingDecimal>, String> {
+    match body_field_or_bitlock_option(body, key) {
+        None => Ok(None),
+        Some(v) => SamplingDecimal::from_json_value(v)
+            .map(Some)
+            .ok_or_else(|| format!("'{}' must be a finite number", key)),
+    }
+}
+
+fn parse_optional_u32_field(body: &Value, key: &str) -> Result<Option<u32>, String> {
+    match body_field_or_bitlock_option(body, key) {
+        None => Ok(None),
+        Some(v) => {
+            let n = v
+                .as_u64()
+                .ok_or_else(|| format!("'{}' must be a non-negative integer", key))?;
+            u32::try_from(n)
+                .map(Some)
+                .map_err(|_| format!("'{}' exceeds u32::MAX", key))
+        }
+    }
+}
+
+fn parse_optional_u64_field(body: &Value, key: &str) -> Result<Option<u64>, String> {
+    match body_field_or_bitlock_option(body, key) {
+        None => Ok(None),
+        Some(v) => v
+            .as_u64()
+            .map(Some)
+            .ok_or_else(|| format!("'{}' must be a non-negative integer", key)),
+    }
+}
+
+fn parse_optional_bool_field(body: &Value, key: &str) -> Result<Option<bool>, String> {
+    match body_field_or_bitlock_option(body, key) {
+        None => Ok(None),
+        Some(v) => v
+            .as_bool()
+            .map(Some)
+            .ok_or_else(|| format!("'{}' must be a boolean", key)),
+    }
+}
+
+/// Parse OpenAI `"logit_bias": { "<token_id>": <bias_f32>, ... }` into sorted `(token_id, bias)` pairs.
+fn parse_optional_logit_bias(body: &Value) -> Result<Option<Vec<(u32, f32)>>, String> {
+    let Some(raw) = body_field_or_bitlock_option(body, "logit_bias") else {
+        return Ok(None);
+    };
+    let map = raw
+        .as_object()
+        .ok_or_else(|| "'logit_bias' must be a JSON object mapping token_id strings to numbers".to_string())?;
+    if map.is_empty() {
+        return Ok(None);
+    }
+    let mut parsed: BTreeMap<u32, f32> = BTreeMap::new();
+    for (k, v) in map {
+        let token_id = k
+            .trim()
+            .parse::<u32>()
+            .map_err(|_| format!("'logit_bias' key {:?} is not a valid u32 token_id", k))?;
+        let bias_dec = SamplingDecimal::from_json_value(v)
+            .ok_or_else(|| format!("'logit_bias' value for token_id {} must be a number", token_id))?;
+        if !(SamplingDecimal::NEG_HUNDRED..=SamplingDecimal::HUNDRED).contains(&bias_dec) {
+            return Err(format!(
+                "logit_bias for token_id {} must be a finite number in [-100.0, 100.0]",
+                token_id
+            ));
+        }
+        parsed.insert(token_id, bias_dec.to_gpu_f32());
+    }
+    Ok(Some(parsed.into_iter().collect()))
+}
+
+/// Parse optional `"stop_token_ids": [u32, ...]` (deduplicated in order).
+fn parse_stop_token_ids(body: &Value) -> Result<Vec<u32>, String> {
+    let Some(raw) = body_field_or_bitlock_option(body, "stop_token_ids") else {
+        return Ok(Vec::new());
+    };
+    let arr = raw
+        .as_array()
+        .ok_or_else(|| "'stop_token_ids' must be an array of non-negative integers".to_string())?;
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        let n = item
+            .as_u64()
+            .ok_or_else(|| "'stop_token_ids' entries must be non-negative integers".to_string())?;
+        let tok_id = u32::try_from(n)
+            .map_err(|_| "'stop_token_ids' entry exceeds u32::MAX".to_string())?;
+        if !out.contains(&tok_id) {
+            out.push(tok_id);
+        }
+    }
+    Ok(out)
+}
+
+/// Extract all OpenAI / BitLock sampling overrides from a request body once (`Core Rule 2`),
+/// shared by both `/v1/chat/completions` and `/v1/completions`.
+fn extract_generation_params(
+    body: &Value,
+    max_new_tokens: u32,
+    enable_thinking: bool,
+    reasoning_effort: Option<String>,
+    media: Option<super::media::MediaPayload>,
+) -> Result<GenerationParams, String> {
+    let params = GenerationParams {
+        max_new_tokens,
+        temperature: parse_optional_decimal_field(body, "temperature")?,
+        top_p: parse_optional_decimal_field(body, "top_p")?,
+        top_k: parse_optional_u32_field(body, "top_k")?,
+        min_p: parse_optional_decimal_field(body, "min_p")?,
+        repetition_penalty: parse_optional_decimal_field(body, "repetition_penalty")?,
+        frequency_penalty: parse_optional_decimal_field(body, "frequency_penalty")?,
+        presence_penalty: parse_optional_decimal_field(body, "presence_penalty")?,
+        logit_bias: parse_optional_logit_bias(body)?,
+        stop_token_ids: parse_stop_token_ids(body)?,
+        seed: parse_optional_u64_field(body, "seed")?,
+        use_graph: parse_optional_bool_field(body, "use_graph")?,
+        use_self_spec: parse_optional_bool_field(body, "use_self_spec")?,
+        enable_thinking,
+        reasoning_effort,
+        use_disk_cache: parse_optional_bool_field(body, "use_disk_cache")?,
+        media,
+    };
+    params.validate_sampling()?;
+    Ok(params)
 }
 
 impl ServeState {
@@ -137,29 +273,11 @@ impl ServeState {
             })
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
-        let use_disk_cache = body
-            .get("use_disk_cache")
-            .and_then(Value::as_bool)
-            .or_else(|| {
-                body.get("bitlock_options")
-                    .and_then(|o| o.get("use_disk_cache"))
-                    .and_then(Value::as_bool)
-            });
         let requested_max_tokens = body
             .get("max_tokens")
             .or_else(|| body.get("max_completion_tokens"))
             .and_then(Value::as_u64)
             .map(|n| n.min(u32::MAX as u64) as u32);
-        let temperature = body.get("temperature").and_then(Value::as_f64).map(|v| v as f32);
-        let top_p = body.get("top_p").and_then(Value::as_f64).map(|v| v as f32);
-        let top_k = body.get("top_k").and_then(Value::as_u64).map(|n| n as u32);
-        let min_p = body.get("min_p").and_then(Value::as_f64).map(|v| v as f32);
-        let repetition_penalty = body
-            .get("repetition_penalty")
-            .and_then(Value::as_f64)
-            .map(|v| v as f32);
-        let seed = body.get("seed").and_then(Value::as_u64);
-        let use_graph = body.get("use_graph").and_then(Value::as_bool);
 
         // Queue cleanly behind the single runner lock.
         self.queue_depth.fetch_add(1, Ordering::AcqRel);
@@ -265,21 +383,26 @@ impl ServeState {
             }
         }
 
-        let params = GenerationParams {
+        let params = match extract_generation_params(
+            &body,
             max_new_tokens,
-            temperature,
-            top_p,
-            top_k,
-            min_p,
-            repetition_penalty,
-            seed,
-            use_graph,
             enable_thinking,
             reasoning_effort,
-            use_disk_cache,
-            media: media_payload,
+            media_payload,
+        ) {
+            Ok(p) => p,
+            Err(msg) => {
+                let _ = HttpResponse::openai_error(
+                    400,
+                    &msg,
+                    "invalid_request_error",
+                    Some("invalid_sampling"),
+                )
+                .write_to(&mut stream);
+                return;
+            }
         };
-        if let Err(msg) = params.validate_sampling() {
+        if let Err(msg) = engine.validate_sampling_params(&params) {
             let _ = HttpResponse::openai_error(400, &msg, "invalid_request_error", Some("invalid_sampling"))
                 .write_to(&mut stream);
             return;
@@ -654,16 +777,6 @@ impl ServeState {
             .get("max_tokens")
             .and_then(Value::as_u64)
             .map(|n| n.min(u32::MAX as u64) as u32);
-        let temperature = body.get("temperature").and_then(Value::as_f64).map(|v| v as f32);
-        let top_p = body.get("top_p").and_then(Value::as_f64).map(|v| v as f32);
-        let top_k = body.get("top_k").and_then(Value::as_u64).map(|n| n as u32);
-        let min_p = body.get("min_p").and_then(Value::as_f64).map(|v| v as f32);
-        let repetition_penalty = body
-            .get("repetition_penalty")
-            .and_then(Value::as_f64)
-            .map(|v| v as f32);
-        let seed = body.get("seed").and_then(Value::as_u64);
-        let use_graph = body.get("use_graph").and_then(Value::as_bool);
 
         self.queue_depth.fetch_add(1, Ordering::AcqRel);
         let mut engine = match self.runner.lock() {
@@ -728,29 +841,20 @@ impl ServeState {
             Some(n) => n.min(remaining_ctx).max(1),
             None => remaining_ctx.min(snap.default_max_new_tokens.max(1)).max(1),
         };
-        let use_disk_cache = body
-            .get("use_disk_cache")
-            .and_then(Value::as_bool)
-            .or_else(|| {
-                body.get("bitlock_options")
-                    .and_then(|o| o.get("use_disk_cache"))
-                    .and_then(Value::as_bool)
-            });
-        let params = GenerationParams {
-            max_new_tokens,
-            temperature,
-            top_p,
-            top_k,
-            min_p,
-            repetition_penalty,
-            seed,
-            use_graph,
-            enable_thinking: false,
-            reasoning_effort: None,
-            use_disk_cache,
-            media: None,
+        let params = match extract_generation_params(&body, max_new_tokens, false, None, None) {
+            Ok(p) => p,
+            Err(msg) => {
+                let _ = HttpResponse::openai_error(
+                    400,
+                    &msg,
+                    "invalid_request_error",
+                    Some("invalid_sampling"),
+                )
+                .write_to(&mut stream);
+                return;
+            }
         };
-        if let Err(msg) = params.validate_sampling() {
+        if let Err(msg) = engine.validate_sampling_params(&params) {
             let _ = HttpResponse::openai_error(400, &msg, "invalid_request_error", Some("invalid_sampling"))
                 .write_to(&mut stream);
             return;

@@ -649,15 +649,22 @@ fn integration_endpoints_sse_think_tools_overflow_and_stop() {
 
 #[test]
 fn test_generation_params_validate_sampling() {
+    use crate::common::sampling_config::SamplingDecimal;
+
     let base = GenerationParams {
         max_new_tokens: 16,
-        temperature: Some(0.0),
-        top_p: Some(1.0),
+        temperature: Some(SamplingDecimal::ZERO),
+        top_p: Some(SamplingDecimal::ONE),
         top_k: Some(0),
-        min_p: Some(0.0),
-        repetition_penalty: Some(1.0),
+        min_p: Some(SamplingDecimal::ZERO),
+        repetition_penalty: Some(SamplingDecimal::ONE),
+        frequency_penalty: Some(SamplingDecimal::ZERO),
+        presence_penalty: Some(SamplingDecimal::ZERO),
+        logit_bias: Some(vec![(42, 1.5), (100, -100.0)]),
+        stop_token_ids: vec![2, 151645],
         seed: Some(42),
         use_graph: None,
+        use_self_spec: Some(true),
         enable_thinking: false,
         reasoning_effort: None,
         use_disk_cache: None,
@@ -666,18 +673,40 @@ fn test_generation_params_validate_sampling() {
     assert!(base.validate_sampling().is_ok());
 
     let mut bad_temp = base.clone();
-    bad_temp.temperature = Some(-0.5);
+    bad_temp.temperature = Some(SamplingDecimal::new(-5, 1));
     assert!(bad_temp.validate_sampling().is_err());
 
     let mut bad_top_p = base.clone();
-    bad_top_p.top_p = Some(0.0);
+    bad_top_p.top_p = Some(SamplingDecimal::ZERO);
     assert!(bad_top_p.validate_sampling().is_err());
-    bad_top_p.top_p = Some(1.1);
+    bad_top_p.top_p = Some(SamplingDecimal::new(11, 1));
     assert!(bad_top_p.validate_sampling().is_err());
 
     let mut bad_rep = base.clone();
-    bad_rep.repetition_penalty = Some(0.0);
+    bad_rep.repetition_penalty = Some(SamplingDecimal::ZERO);
     assert!(bad_rep.validate_sampling().is_err());
+
+    let mut bad_freq = base.clone();
+    bad_freq.frequency_penalty = Some(SamplingDecimal::new(25, 1));
+    assert!(bad_freq.validate_sampling().is_err());
+    bad_freq.frequency_penalty = Some(SamplingDecimal::new(-21, 1));
+    assert!(bad_freq.validate_sampling().is_err());
+
+    let mut bad_pres = base.clone();
+    bad_pres.presence_penalty = Some(SamplingDecimal::new(21, 1));
+    assert!(bad_pres.validate_sampling().is_err());
+    bad_pres.presence_penalty = Some(SamplingDecimal {
+        mantissa: 1,
+        scale: 99,
+        reserved_zero: 0,
+    });
+    assert!(bad_pres.validate_sampling().is_err());
+
+    let mut bad_bias = base.clone();
+    bad_bias.logit_bias = Some(vec![(7, 100.5)]);
+    assert!(bad_bias.validate_sampling().is_err());
+    bad_bias.logit_bias = Some(vec![(7, -100.5)]);
+    assert!(bad_bias.validate_sampling().is_err());
 }
 
 #[test]
@@ -791,6 +820,157 @@ fn live_password_update_and_lan_rebind_preserve_loaded_model() {
     let st_open = send_raw(addr, "GET /api/status HTTP/1.1\r\nHost: x\r\n\r\n");
     assert!(st_open.starts_with("HTTP/1.1 200 OK"), "st_open={}", st_open);
     assert!(st_open.contains("\"loaded\":true"), "st_open={}", st_open);
+
+    shutdown.store(true, Ordering::Release);
+    handle.join().unwrap();
+}
+
+#[test]
+fn chat_and_completions_extract_and_validate_extended_sampling_fields() {
+    struct CaptureParamsEngine {
+        captured: Arc<Mutex<Option<GenerationParams>>>,
+        vocab_size: u32,
+    }
+    impl ServeEngine for CaptureParamsEngine {
+        fn list_models_rich(&self) -> Vec<Value> { vec![] }
+        fn list_models_openai(&self) -> Vec<Value> { vec![] }
+        fn status_snapshot(&self) -> EngineStatusSnapshot {
+            EngineStatusSnapshot {
+                loaded: true,
+                model_id: Some("cap-model".to_string()),
+                max_seq_len: 256,
+                default_max_new_tokens: 32,
+                ..Default::default()
+            }
+        }
+        fn render_chat_prompt(
+            &self,
+            messages: &[NormalizedMessage],
+            _tools: Option<&Value>,
+            _enable_thinking: bool,
+            _reasoning_effort: Option<&str>,
+        ) -> Result<String, String> {
+            Ok(messages.iter().map(|m| m.content.as_str()).collect::<Vec<_>>().join(" "))
+        }
+        fn encode(&self, _text: &str) -> Result<Vec<u32>, String> { Ok(vec![1, 2, 3]) }
+        fn validate_sampling_params(&self, params: &GenerationParams) -> Result<(), String> {
+            params.validate_sampling()?;
+            if let Some(ref biases) = params.logit_bias {
+                for &(tok_id, _) in biases {
+                    if tok_id >= self.vocab_size {
+                        return Err(format!(
+                            "logit_bias token_id {} >= vocab_size {}",
+                            tok_id, self.vocab_size
+                        ));
+                    }
+                }
+            }
+            Ok(())
+        }
+        fn generate_stream(
+            &mut self,
+            prompt_ids: &[u32],
+            params: &GenerationParams,
+            _cancel: &AtomicBool,
+            on_text: &mut dyn FnMut(&str) -> bool,
+        ) -> Result<GenerationStats, String> {
+            *self.captured.lock().unwrap() = Some(params.clone());
+            on_text("ok");
+            Ok(GenerationStats {
+                prompt_tokens: prompt_ids.len() as u32,
+                completion_tokens: 1,
+                finish_reason: "stop".to_string(),
+                ..Default::default()
+            })
+        }
+        fn load_model(&mut self, _req: &LoadModelRequest) -> Result<EngineStatusSnapshot, String> {
+            Ok(self.status_snapshot())
+        }
+        fn unload_model(&mut self) -> EngineStatusSnapshot { self.status_snapshot() }
+    }
+
+    let captured = Arc::new(Mutex::new(None));
+    let engine = CaptureParamsEngine {
+        captured: Arc::clone(&captured),
+        vocab_size: 1000,
+    };
+    let state = ServeState::new(Box::new(engine), None, ServerVersions::default(), "<html></html>");
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let sd_cl = Arc::clone(&shutdown);
+    let st_cl = Arc::clone(&state);
+    let handle = thread::spawn(move || run_http_server(listener, st_cl, sd_cl, 4).unwrap());
+
+    // 1. Valid extended sampling fields (mix of top-level and bitlock_options).
+    let ok_body = json!({
+        "messages": [{"role": "user", "content": "hi"}],
+        "temperature": 0.7,
+        "frequency_penalty": 0.5,
+        "presence_penalty": -0.25,
+        "logit_bias": {"42": 1.5, "7": -10.0},
+        "bitlock_options": {
+            "stop_token_ids": [151645, 151643, 151645],
+            "use_self_spec": false
+        }
+    })
+    .to_string();
+    let resp = send_raw(
+        addr,
+        &format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            ok_body.len(),
+            ok_body
+        ),
+    );
+    assert!(resp.starts_with("HTTP/1.1 200 OK"), "resp={}", resp);
+    let got = captured.lock().unwrap().clone().expect("captured params");
+    assert_eq!(
+        got.frequency_penalty,
+        Some(crate::common::sampling_config::SamplingDecimal::new(5, 1))
+    );
+    assert_eq!(
+        got.presence_penalty,
+        Some(crate::common::sampling_config::SamplingDecimal::new(-25, 2))
+    );
+    assert_eq!(got.logit_bias, Some(vec![(7, -10.0), (42, 1.5)]));
+    assert_eq!(got.stop_token_ids, vec![151645, 151643]);
+    assert_eq!(got.use_self_spec, Some(false));
+
+    // 2. Out-of-range logit_bias token_id >= vocab_size rejected with HTTP 400 invalid_sampling even when stream=true.
+    let bad_vocab_body = json!({
+        "prompt": "hello",
+        "stream": true,
+        "logit_bias": {"1000": 1.0}
+    })
+    .to_string();
+    let bad_resp = send_raw(
+        addr,
+        &format!(
+            "POST /v1/completions HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            bad_vocab_body.len(),
+            bad_vocab_body
+        ),
+    );
+    assert!(bad_resp.starts_with("HTTP/1.1 400"), "bad_resp={}", bad_resp);
+    assert!(bad_resp.contains("invalid_sampling"), "bad_resp={}", bad_resp);
+
+    // 3. Out-of-range frequency_penalty rejected with HTTP 400 invalid_sampling.
+    let bad_freq_body = json!({
+        "messages": [{"role": "user", "content": "hi"}],
+        "frequency_penalty": 2.5
+    })
+    .to_string();
+    let bad_freq_resp = send_raw(
+        addr,
+        &format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            bad_freq_body.len(),
+            bad_freq_body
+        ),
+    );
+    assert!(bad_freq_resp.starts_with("HTTP/1.1 400"), "bad_freq_resp={}", bad_freq_resp);
+    assert!(bad_freq_resp.contains("invalid_sampling"), "bad_freq_resp={}", bad_freq_resp);
 
     shutdown.store(true, Ordering::Release);
     handle.join().unwrap();

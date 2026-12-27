@@ -9,9 +9,9 @@
 use crate::backends::vulkan::allocator::VulkanDeviceBuffer;
 use crate::next_gen_runtime::attention::{AttentionDescriptor, AttentionKind};
 use crate::next_gen_runtime::backbone_ops::{
-    backbone_dtype_code, record_gqa_causal_attention, record_rmsnorm_pair_strided_typed,
-    record_rmsnorm_pair_typed, record_rmsnorm_typed, record_rope_mrope_split_qkv_cache_typed,
-    record_rope_split_qkv_cache_typed_with_layout,
+    backbone_dtype_code, effective_rotary_dim, record_gqa_causal_attention,
+    record_rmsnorm_pair_strided_typed, record_rmsnorm_pair_typed, record_rmsnorm_typed,
+    record_rope_mrope_split_qkv_cache_typed, record_rope_split_qkv_cache_typed_with_layout,
     record_rope_split_qkv_qknorm_cache_bf16_with_layout, ROPE_FLAG_PACKED_QK, ROPE_FLAG_PACKED_QKV,
 };
 use crate::next_gen_runtime::dispatch_matrix::{
@@ -157,9 +157,14 @@ pub fn record_standard_gqa_attention(
         }
     };
 
-    if let (Some(tail_off), 2, 128, [0, 0, 0]) =
-        (qk_norm_tail_word_off, rms_flags, hd, config.mrope_section)
-    {
+    let eff_rotary_dim = effective_rotary_dim(hd, config.rotary_dim);
+    if let (Some(tail_off), 2, 128, 128, [0, 0, 0]) = (
+        qk_norm_tail_word_off,
+        rms_flags,
+        hd,
+        eff_rotary_dim,
+        config.mrope_section,
+    ) {
         let base_tail = if is_mode_a_draft { 64u32 } else { tail_off };
         let qk_w_word_off = base_tail + (layer_idx as u32) * 132;
         record_rope_split_qkv_qknorm_cache_bf16_with_layout(
@@ -310,6 +315,7 @@ pub fn record_standard_gqa_attention(
                 n_q,
                 n_kv,
                 hd,
+                config.rotary_dim,
                 max_seq,
                 theta,
                 pos_override,

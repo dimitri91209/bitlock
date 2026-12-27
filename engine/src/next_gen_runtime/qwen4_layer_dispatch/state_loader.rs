@@ -488,6 +488,10 @@ impl Qwen4RuntimeState {
             full_lm_head_surv_buf,
             max_blocks,
             mtp_state,
+            stochastic_spec_bufs: None,
+            stochastic_scratch: None,
+            stochastic_tree_children_buf: None,
+            stochastic_draft_pos_buf: None,
         };
         state.reset_state()?;
         Ok(state)

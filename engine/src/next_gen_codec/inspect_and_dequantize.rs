@@ -209,7 +209,8 @@ fn dequantize_single_shard(
                 | "codec_family"
                 | "speculative_mode"
                 | "tensor_descriptors_json"
-        ) {
+        ) || k.starts_with("bitlock.sampling.")
+        {
             continue;
         }
         clean_meta.insert(k.clone(), v.clone());

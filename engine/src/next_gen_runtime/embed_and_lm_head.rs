@@ -18,6 +18,9 @@ use crate::next_gen_runtime::abi::{
 };
 use crate::next_gen_runtime::buffer_arena::LoadedNextGenWeight;
 use crate::next_gen_runtime::dispatch_matrix::{record_stage_a_bf16, MatrixDispatchScratch};
+use crate::next_gen_runtime::stochastic_sampling::{
+    record_funnel_bitnest1r_pass2_topk_lb, record_funnel_pass2_topk_lb, FunnelTopkPushConstants,
+};
 use crate::next_gen_runtime::vulkan_context::{
     BufferBinding, NextGenCommandRecorder, NextGenVulkanContext,
 };
@@ -267,6 +270,60 @@ pub fn record_lm_head_exact_funnel_bf16(
     spec_control_buf: BufferBinding,
     n: u32,
 ) -> Result<(), String> {
+    record_lm_head_exact_funnel_bf16_impl(
+        ctx,
+        rec,
+        mat_scratch,
+        funnel_scratch,
+        lm_head_weight,
+        hidden_bf16,
+        spec_control_buf,
+        n,
+        None,
+    )
+}
+
+/// Record stochastic `ExactFunnel` `lm_head` (`§3.5`): shares Stage A, Pass-1 Draft, Phase-1
+/// filter, and Pass-3 exact survivor evaluation with [`record_lm_head_exact_funnel_bf16`],
+/// replacing only Phase 0 with unseen-witness `funnel_pass2_topk_lb.comp` and skipping
+/// `argmax_f32_rows` (`sample_logits_f32` scans `draft_logits_buf` directly).
+#[allow(clippy::too_many_arguments)]
+pub fn record_lm_head_exact_funnel_topk_bf16(
+    ctx: &NextGenVulkanContext,
+    rec: &mut NextGenCommandRecorder<'_>,
+    mat_scratch: &mut MatrixDispatchScratch,
+    funnel_scratch: &ExactFunnelScratch,
+    lm_head_weight: &LoadedNextGenWeight,
+    hidden_bf16: BufferBinding,
+    spec_control_buf: BufferBinding,
+    sampling_ctrl_word_off: u32,
+    n: u32,
+) -> Result<(), String> {
+    record_lm_head_exact_funnel_bf16_impl(
+        ctx,
+        rec,
+        mat_scratch,
+        funnel_scratch,
+        lm_head_weight,
+        hidden_bf16,
+        spec_control_buf,
+        n,
+        Some(sampling_ctrl_word_off),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_lm_head_exact_funnel_bf16_impl(
+    ctx: &NextGenVulkanContext,
+    rec: &mut NextGenCommandRecorder<'_>,
+    mat_scratch: &mut MatrixDispatchScratch,
+    funnel_scratch: &ExactFunnelScratch,
+    lm_head_weight: &LoadedNextGenWeight,
+    hidden_bf16: BufferBinding,
+    spec_control_buf: BufferBinding,
+    n: u32,
+    topk_sampling_ctrl_word_off: Option<u32>,
+) -> Result<(), String> {
     if n == 0 {
         return Ok(());
     }
@@ -341,8 +398,9 @@ pub fn record_lm_head_exact_funnel_bf16(
     rec.compute_barrier();
 
     // Step 3: Pass-2 16-sub-block Cauchy-Schwarz filter (Layout D, 4 OpUDots, 2 phases):
-    //   Phase 0 (bit 19 == 0): global max_lower_bound via order-preserving FP32 atomicMax.
-    //   Phase 1 (bit 19 != 0): compact survivor_rows[] where draft + err >= max_lower_bound.
+    //   Phase 0: greedy top-1 `funnel_pass2_filter` (`bit 19 == 0`) or unseen-witness stochastic
+    //            top-`K` lower bound `funnel_pass2_topk_lb.comp` (`Some(sampling_ctrl_word_off)`).
+    //   Phase 1 (`bit 19 != 0`): compact survivor_rows[] where draft + err >= threshold.
     let p2_pipe = ctx.load_pipeline("funnel_pass2_filter", NextGenLayoutKind::LayoutD, None)?;
     let p2_bindings = [
         BufferBinding::whole(&funnel_scratch.draft_logits_buf),
@@ -353,17 +411,40 @@ pub fn record_lm_head_exact_funnel_bf16(
     ];
     let lx = ctx.base_spec.local_size_x.max(64);
     let rows_per_wg = lx.saturating_mul(4);
-    let mut pc_p2_phase0 = pc;
-    pc_p2_phase0.flags &= !PC_FLAG_IS_FUNNEL_PASS3;
-    rec.dispatch(
-        &p2_pipe,
-        &p2_bindings,
-        &pc_p2_phase0,
-        b1.orig_m.div_ceil(rows_per_wg),
-        n,
-        1,
-    )?;
-    rec.compute_barrier();
+    if let Some(sampling_ctrl_word_off) = topk_sampling_ctrl_word_off {
+        let topk_pc = FunnelTopkPushConstants {
+            vocab_rows: b1.orig_m,
+            num_tokens: n,
+            out_row_stride_u32: b1.orig_m,
+            survivor_slot_stride_u32: funnel_scratch.max_survivors_per_token,
+            funnel_norms_word_off: b1.funnel_norms_word_off,
+            sampling_ctrl_word_off,
+            reserved_pad0: 0,
+            reserved_pad1: 0,
+        };
+        record_funnel_pass2_topk_lb(
+            ctx,
+            rec,
+            BufferBinding::whole(&funnel_scratch.draft_logits_buf),
+            BufferBinding::whole(&lm_head_weight.weight_buf1),
+            BufferBinding::whole(&mat_scratch.act_subblock_norms_buf),
+            BufferBinding::whole(&funnel_scratch.survivors_and_counters_buf),
+            spec_control_buf,
+            &topk_pc,
+        )?;
+    } else {
+        let mut pc_p2_phase0 = pc;
+        pc_p2_phase0.flags &= !PC_FLAG_IS_FUNNEL_PASS3;
+        rec.dispatch(
+            &p2_pipe,
+            &p2_bindings,
+            &pc_p2_phase0,
+            b1.orig_m.div_ceil(rows_per_wg),
+            n,
+            1,
+        )?;
+        rec.compute_barrier();
+    }
 
     let mut pc_p2_phase1 = pc;
     pc_p2_phase1.flags |= PC_FLAG_IS_FUNNEL_PASS3;
@@ -410,6 +491,10 @@ pub fn record_lm_head_exact_funnel_bf16(
         0,
     )?;
     rec.compute_barrier();
+
+    if topk_sampling_ctrl_word_off.is_some() {
+        return Ok(());
+    }
 
     // Step 5: Canonical min-index greedy argmax over exact survivor-updated logits -> argmax_tokens_buf.
     // Scans strictly `survivor_rows[0..cnt]` (`PC_FLAG_IS_FUNNEL_PASS3`) when `0 < cnt < max_cap`,
@@ -496,6 +581,68 @@ pub fn record_lm_head_bitnest1r_flashprove_with_perm_bf16(
     hidden_bf16: BufferBinding,
     n: u32,
 ) -> Result<(), String> {
+    record_lm_head_bitnest1r_flashprove_impl(
+        ctx,
+        rec,
+        mat_scratch,
+        funnel_scratch,
+        lm_head_weight,
+        residual_norm_ceil_buf,
+        max_anchor_exp_buf,
+        lm_head_fiber_perm_buf,
+        hidden_bf16,
+        n,
+        None,
+    )
+}
+
+/// Record stochastic `BitNest-1R` `FlashProve` `lm_head` (`§3.5`): shares Stage A, Pass-1 Draft,
+/// Phase-1 filter, and Pass-3 exact survivor evaluation with [`record_lm_head_bitnest1r_flashprove_with_perm_bf16`],
+/// replacing Phase 0 with unseen-witness `funnel_bitnest1r_pass2_topk_lb.comp` (`Layout B`, `6` SSBOs)
+/// and skipping `argmax_f32_rows` (`sample_logits_f32` scans `draft_logits_buf` directly).
+#[allow(clippy::too_many_arguments)]
+pub fn record_lm_head_bitnest1r_flashprove_topk_bf16(
+    ctx: &NextGenVulkanContext,
+    rec: &mut NextGenCommandRecorder<'_>,
+    mat_scratch: &mut MatrixDispatchScratch,
+    funnel_scratch: &ExactFunnelScratch,
+    lm_head_weight: &LoadedNextGenWeight,
+    residual_norm_ceil_buf: BufferBinding,
+    max_anchor_exp_buf: BufferBinding,
+    spec_control_buf: BufferBinding,
+    sampling_ctrl_word_off: u32,
+    hidden_bf16: BufferBinding,
+    n: u32,
+) -> Result<(), String> {
+    record_lm_head_bitnest1r_flashprove_impl(
+        ctx,
+        rec,
+        mat_scratch,
+        funnel_scratch,
+        lm_head_weight,
+        residual_norm_ceil_buf,
+        max_anchor_exp_buf,
+        None,
+        hidden_bf16,
+        n,
+        Some((spec_control_buf, sampling_ctrl_word_off)),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_lm_head_bitnest1r_flashprove_impl(
+    ctx: &NextGenVulkanContext,
+    rec: &mut NextGenCommandRecorder<'_>,
+    mat_scratch: &mut MatrixDispatchScratch,
+    funnel_scratch: &ExactFunnelScratch,
+    lm_head_weight: &LoadedNextGenWeight,
+    residual_norm_ceil_buf: BufferBinding,
+    max_anchor_exp_buf: BufferBinding,
+    lm_head_fiber_perm_buf: Option<BufferBinding>,
+    hidden_bf16: BufferBinding,
+    n: u32,
+    topk_spec_ctrl: Option<(BufferBinding, u32)>,
+) -> Result<(), String> {
     if n == 0 {
         return Ok(());
     }
@@ -571,7 +718,8 @@ pub fn record_lm_head_bitnest1r_flashprove_with_perm_bf16(
     )?;
     rec.compute_barrier();
 
-    // Step 3: Pass-2 `funnel_bitnest1r_pass2_filter` (`Layout D`, 2 phases).
+    // Step 3: Pass-2 `funnel_bitnest1r_pass2_filter` (`Layout D`) or stochastic unseen-witness
+    // Phase 0 `funnel_bitnest1r_pass2_topk_lb` (`Layout B`, `6` SSBOs) followed by unchanged Phase 1.
     let p2_pipe = ctx.load_pipeline(
         "funnel_bitnest1r_pass2_filter",
         NextGenLayoutKind::LayoutD,
@@ -586,17 +734,41 @@ pub fn record_lm_head_bitnest1r_flashprove_with_perm_bf16(
     ];
     let local_x = ctx.base_spec.local_size_x.max(64);
     let rows_per_wg = local_x.saturating_mul(4);
-    let mut pc_p2_phase0 = pc;
-    pc_p2_phase0.flags &= !PC_FLAG_IS_FUNNEL_PASS3;
-    rec.dispatch(
-        &p2_pipe,
-        &p2_bindings,
-        &pc_p2_phase0,
-        b1.orig_m.div_ceil(rows_per_wg),
-        n,
-        1,
-    )?;
-    rec.compute_barrier();
+    if let Some((spec_control_buf, sampling_ctrl_word_off)) = topk_spec_ctrl {
+        let topk_pc = FunnelTopkPushConstants {
+            vocab_rows: b1.orig_m,
+            num_tokens: n,
+            out_row_stride_u32: b1.orig_m,
+            survivor_slot_stride_u32: funnel_scratch.max_survivors_per_token,
+            funnel_norms_word_off: 0,
+            sampling_ctrl_word_off,
+            reserved_pad0: 0,
+            reserved_pad1: 0,
+        };
+        record_funnel_bitnest1r_pass2_topk_lb(
+            ctx,
+            rec,
+            BufferBinding::whole(&funnel_scratch.draft_logits_buf),
+            residual_norm_ceil_buf,
+            BufferBinding::whole(&mat_scratch.act_subblock_norms_buf),
+            BufferBinding::whole(&funnel_scratch.survivors_and_counters_buf),
+            max_anchor_exp_buf,
+            spec_control_buf,
+            &topk_pc,
+        )?;
+    } else {
+        let mut pc_p2_phase0 = pc;
+        pc_p2_phase0.flags &= !PC_FLAG_IS_FUNNEL_PASS3;
+        rec.dispatch(
+            &p2_pipe,
+            &p2_bindings,
+            &pc_p2_phase0,
+            b1.orig_m.div_ceil(rows_per_wg),
+            n,
+            1,
+        )?;
+        rec.compute_barrier();
+    }
 
     let mut pc_p2_phase1 = pc;
     pc_p2_phase1.flags |= PC_FLAG_IS_FUNNEL_PASS3;
@@ -644,6 +816,10 @@ pub fn record_lm_head_bitnest1r_flashprove_with_perm_bf16(
         0,
     )?;
     rec.compute_barrier();
+
+    if topk_spec_ctrl.is_some() {
+        return Ok(());
+    }
 
     // Step 5: Canonical min-index greedy argmax over exact survivor-updated logits -> argmax_tokens_buf.
     let argmax_workgroup_size = ctx

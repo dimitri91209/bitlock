@@ -14,15 +14,17 @@ Used by:
   - `integrations/bitlock/__init__.py`
   - `scripts/run_canonical_benchmark.py`
 Calls:
-  - `libbitlock.so:bitlock_model_runner_{create,destroy,info,reset_telemetry,get_telemetry,generate_greedy,benchmark_decode}`.
+  - `libbitlock.so:bitlock_model_runner_{create,destroy,info,sampling_defaults,reset_telemetry,get_telemetry,generate,generate_greedy,benchmark_decode}`.
 """
 
 from __future__ import annotations
 
 import ctypes
 import json
+import math
 import os
 import sys
+from decimal import Decimal
 from pathlib import Path
 from typing import Any, Sequence
 
@@ -50,6 +52,47 @@ ROCM_MAP_TOKENS: tuple[str, ...] = (
     "librocblas",
     "librocm",
     "libhsa-runtime",
+)
+
+BITLOCK_SAMPLING_OVERRIDE_TEMPERATURE = 1 << 0
+BITLOCK_SAMPLING_OVERRIDE_TOP_P = 1 << 1
+BITLOCK_SAMPLING_OVERRIDE_TOP_K = 1 << 2
+BITLOCK_SAMPLING_OVERRIDE_MIN_P = 1 << 3
+BITLOCK_SAMPLING_OVERRIDE_REPETITION_PENALTY = 1 << 4
+BITLOCK_SAMPLING_OVERRIDE_FREQUENCY_PENALTY = 1 << 5
+BITLOCK_SAMPLING_OVERRIDE_PRESENCE_PENALTY = 1 << 6
+BITLOCK_SAMPLING_OVERRIDE_SEED = 1 << 7
+BITLOCK_SAMPLING_OVERRIDE_USE_GRAPH = 1 << 8
+BITLOCK_SAMPLING_OVERRIDE_USE_SELF_SPEC = 1 << 9
+BITLOCK_SAMPLING_FLAG_IGNORE_EOS = 1 << 16
+
+FINISH_REASON_CODE_TO_NAME: dict[int, str] = {
+    0: "length",
+    1: "stop",
+    2: "abort",
+}
+
+SAMPLING_SOURCE_CODE_TO_NAME: dict[int, str] = {
+    0: "default",
+    1: "generation_config.json",
+    2: "safetensors.__metadata__",
+    3: "config.json",
+    4: "tokenizer_config.json",
+}
+
+_SAMPLING_SOURCE_FIELDS: tuple[str, ...] = (
+    "temperature",
+    "top_p",
+    "top_k",
+    "min_p",
+    "repetition_penalty",
+    "frequency_penalty",
+    "presence_penalty",
+    "do_sample",
+    "max_new_tokens",
+    "bos_token_id",
+    "pad_token_id",
+    "eos_token_ids",
 )
 
 
@@ -87,8 +130,156 @@ class BitLockRuntimeTelemetryC(ctypes.Structure):
     ]
 
 
+class BitLockDecimalC(ctypes.Structure):
+    """Exact 16-byte signed base-10 rational decimal matching `include/bitlock_sampling_abi.h::BitLockDecimal`."""
+
+    _fields_ = [
+        ("mantissa", ctypes.c_int64),
+        ("scale", ctypes.c_uint32),
+        ("reserved_zero", ctypes.c_uint32),
+    ]
+
+    def to_decimal(self) -> Decimal:
+        mantissa = int(self.mantissa)
+        scale = int(self.scale)
+        if mantissa == 0:
+            return Decimal(0)
+        sign = 1 if mantissa < 0 else 0
+        abs_m = abs(mantissa)
+        while scale > 0 and (abs_m % 10) == 0:
+            abs_m //= 10
+            scale -= 1
+        digits = tuple(int(ch) for ch in str(abs_m))
+        return Decimal((sign, digits, -scale))
+
+    @classmethod
+    def from_value(cls, value: Decimal | str | int | float) -> BitLockDecimalC:
+        if isinstance(value, bool):
+            raise TypeError("sampling decimal cannot be a bool")
+        if isinstance(value, Decimal):
+            dec = value
+        elif isinstance(value, (int, str)):
+            dec = Decimal(value)
+        elif isinstance(value, float):
+            if not math.isfinite(value):
+                raise ValueError(f"non-finite sampling decimal: {value!r}")
+            dec = Decimal(str(value))
+        else:
+            raise TypeError(f"unsupported sampling decimal type: {type(value).__name__}")
+        if not dec.is_finite():
+            raise ValueError(f"non-finite sampling decimal: {value!r}")
+        sign, digits, exp = dec.as_tuple()
+        assert isinstance(exp, int)
+        first_nz = next((i for i, d in enumerate(digits) if d != 0), None)
+        if first_nz is None:
+            return cls(0, 0, 0)
+        end = len(digits)
+        eff_scale = -exp
+        while end > first_nz + 1 and digits[end - 1] == 0:
+            end -= 1
+            eff_scale -= 1
+        sig = digits[first_nz:end]
+        max_mantissa = 1_000_000_000_000_000_000
+        if eff_scale < 0:
+            zeros_to_append = -eff_scale
+            if len(sig) + zeros_to_append > 19:
+                raise ValueError(f"sampling decimal magnitude out of range: {value!r}")
+            acc = 0
+            for d in sig:
+                acc = acc * 10 + d
+            acc *= 10 ** zeros_to_append
+            if acc > max_mantissa:
+                raise ValueError(f"sampling decimal magnitude out of range: {value!r}")
+            return cls(-acc if sign else acc, 0, 0)
+
+        # Single-step base-10 RNE matching Rust `SamplingDecimal::parse_str` bit-for-bit.
+        drop_cnt = max(len(sig) - 18, eff_scale - 45, 0)
+        if drop_cnt > len(sig):
+            return cls(0, 0, 0)
+        keep_len = len(sig) - drop_cnt
+        final_scale = eff_scale - drop_cnt
+        if final_scale < 0:
+            raise ValueError(f"sampling decimal magnitude out of range: {value!r}")
+        acc = 0
+        for d in sig[:keep_len]:
+            acc = acc * 10 + d
+        if keep_len < len(sig):
+            next_d = sig[keep_len]
+            tail_nz = any(d != 0 for d in sig[keep_len + 1 :])
+            if next_d > 5 or (next_d == 5 and (tail_nz or (acc & 1) == 1)):
+                acc += 1
+        if acc == 0:
+            return cls(0, 0, 0)
+        if acc > max_mantissa:
+            acc //= 10
+            final_scale = max(0, final_scale - 1)
+        while final_scale > 0 and (acc % 10) == 0:
+            acc //= 10
+            final_scale -= 1
+        return cls(-acc if sign else acc, final_scale, 0)
+
+
+class BitLockSamplingOptionsC(ctypes.Structure):
+    """Exact 120-byte C-ABI structure matching `include/bitlock_sampling_abi.h::BitLockSamplingOptions`."""
+
+    _fields_ = [
+        ("override_flags", ctypes.c_uint32),
+        ("top_k", ctypes.c_uint32),
+        ("temperature", BitLockDecimalC),
+        ("top_p", BitLockDecimalC),
+        ("min_p", BitLockDecimalC),
+        ("repetition_penalty", BitLockDecimalC),
+        ("frequency_penalty", BitLockDecimalC),
+        ("presence_penalty", BitLockDecimalC),
+        ("seed", ctypes.c_uint64),
+        ("use_graph", ctypes.c_uint32),
+        ("use_self_spec", ctypes.c_uint32),
+    ]
+
+
+class BitLockSamplingDefaultsC(ctypes.Structure):
+    """Exact 168-byte C-ABI structure matching `include/bitlock_sampling_abi.h::BitLockSamplingDefaults`."""
+
+    _fields_ = [
+        ("temperature", BitLockDecimalC),
+        ("top_p", BitLockDecimalC),
+        ("min_p", BitLockDecimalC),
+        ("repetition_penalty", BitLockDecimalC),
+        ("frequency_penalty", BitLockDecimalC),
+        ("presence_penalty", BitLockDecimalC),
+        ("top_k", ctypes.c_uint32),
+        ("do_sample", ctypes.c_uint32),
+        ("max_new_tokens", ctypes.c_uint32),
+        ("has_bos_token_id", ctypes.c_uint32),
+        ("bos_token_id", ctypes.c_uint32),
+        ("has_pad_token_id", ctypes.c_uint32),
+        ("pad_token_id", ctypes.c_uint32),
+        ("eos_token_count", ctypes.c_uint32),
+        ("eos_token_ids", ctypes.c_uint32 * 8),
+        ("source_tier_mask", ctypes.c_uint64),
+    ]
+
+
 assert ctypes.sizeof(BitLockModelRunnerInfoC) == 64
 assert ctypes.sizeof(BitLockRuntimeTelemetryC) == 56
+assert ctypes.sizeof(BitLockDecimalC) == 16
+assert BitLockDecimalC.mantissa.offset == 0
+assert BitLockDecimalC.scale.offset == 8
+assert BitLockDecimalC.reserved_zero.offset == 12
+assert ctypes.sizeof(BitLockSamplingOptionsC) == 120
+assert BitLockSamplingOptionsC.override_flags.offset == 0
+assert BitLockSamplingOptionsC.top_k.offset == 4
+assert BitLockSamplingOptionsC.temperature.offset == 8
+assert BitLockSamplingOptionsC.seed.offset == 104
+assert BitLockSamplingOptionsC.use_graph.offset == 112
+assert BitLockSamplingOptionsC.use_self_spec.offset == 116
+assert ctypes.sizeof(BitLockSamplingDefaultsC) == 168
+assert BitLockSamplingDefaultsC.temperature.offset == 0
+assert BitLockSamplingDefaultsC.top_k.offset == 96
+assert BitLockSamplingDefaultsC.do_sample.offset == 100
+assert BitLockSamplingDefaultsC.eos_token_count.offset == 124
+assert BitLockSamplingDefaultsC.eos_token_ids.offset == 128
+assert BitLockSamplingDefaultsC.source_tier_mask.offset == 160
 
 _RUNNER_LIB_CACHE: ctypes.CDLL | None = None
 
@@ -154,6 +345,12 @@ def _get_runner_lib() -> ctypes.CDLL:
     c.bitlock_model_runner_info.argtypes = [c_void_p, ctypes.POINTER(BitLockModelRunnerInfoC)]
     c.bitlock_model_runner_info.restype = c_i32
 
+    c.bitlock_model_runner_sampling_defaults.argtypes = [
+        c_void_p,
+        ctypes.POINTER(BitLockSamplingDefaultsC),
+    ]
+    c.bitlock_model_runner_sampling_defaults.restype = c_i32
+
     c.bitlock_model_runner_reset_telemetry.argtypes = [c_void_p]
     c.bitlock_model_runner_reset_telemetry.restype = c_i32
 
@@ -162,6 +359,20 @@ def _get_runner_lib() -> ctypes.CDLL:
         ctypes.POINTER(BitLockRuntimeTelemetryC),
     ]
     c.bitlock_model_runner_get_telemetry.restype = c_i32
+
+    c.bitlock_model_runner_generate.argtypes = [
+        c_void_p,
+        ctypes.POINTER(c_u32),
+        c_u32,
+        c_u32,
+        ctypes.POINTER(BitLockSamplingOptionsC),
+        ctypes.POINTER(c_u32),
+        ctypes.POINTER(c_u32),
+        ctypes.POINTER(c_u32),
+        ctypes.POINTER(c_f64),
+        ctypes.POINTER(c_f64),
+    ]
+    c.bitlock_model_runner_generate.restype = c_i32
 
     c.bitlock_model_runner_generate_greedy.argtypes = [
         c_void_p,
@@ -282,7 +493,8 @@ def encode_prompt_ids(model_dir: str | Path, prompt: str) -> list[int]:
 class BitLockEngineRunner:
     """
     Zero-PyTorch full-model GPU execution handle backed directly by `libbitlock.so::BitLockModelRunner`
-    on either `--backend vulkan` (zero ROCm/HIP) or `--backend hip` (AMD RDNA 4).
+    on the Vulkan 1.3+ backend (`backend="vulkan"`, zero ROCm/HIP; `"hip"` is retained only as a
+    retired legacy ABI code for explicit error reporting).
     """
 
     def __init__(
@@ -334,6 +546,152 @@ class BitLockEngineRunner:
 
     def info(self) -> dict[str, Any]:
         return dict(self._info)
+
+    def sampling_defaults(self) -> dict[str, Any]:
+        """Query the checkpoint's resolved 4-tier sampling defaults directly from `libbitlock`."""
+        c_defaults = BitLockSamplingDefaultsC()
+        rc = self._lib.bitlock_model_runner_sampling_defaults(
+            self._handle, ctypes.byref(c_defaults)
+        )
+        if rc != 0:
+            raise RuntimeError(
+                f"bitlock_model_runner_sampling_defaults failed: {_last_error(self._lib)}"
+            )
+        eos_count = min(int(c_defaults.eos_token_count), 8)
+        mask = int(c_defaults.source_tier_mask)
+        sources = {
+            field: SAMPLING_SOURCE_CODE_TO_NAME.get((mask >> (4 * idx)) & 0xF, "default")
+            for idx, field in enumerate(_SAMPLING_SOURCE_FIELDS)
+        }
+        return {
+            "temperature": c_defaults.temperature.to_decimal(),
+            "top_p": c_defaults.top_p.to_decimal(),
+            "top_k": int(c_defaults.top_k),
+            "min_p": c_defaults.min_p.to_decimal(),
+            "repetition_penalty": c_defaults.repetition_penalty.to_decimal(),
+            "frequency_penalty": c_defaults.frequency_penalty.to_decimal(),
+            "presence_penalty": c_defaults.presence_penalty.to_decimal(),
+            "do_sample": bool(c_defaults.do_sample),
+            "max_new_tokens": int(c_defaults.max_new_tokens),
+            "bos_token_id": int(c_defaults.bos_token_id) if c_defaults.has_bos_token_id else None,
+            "pad_token_id": int(c_defaults.pad_token_id) if c_defaults.has_pad_token_id else None,
+            "eos_token_ids": [int(c_defaults.eos_token_ids[i]) for i in range(eos_count)],
+            "source_tier_mask": mask,
+            "sources": sources,
+        }
+
+    def generate(
+        self,
+        prompt: str | Sequence[int],
+        *,
+        max_new_tokens: int | None = None,
+        temperature: Decimal | str | int | float | None = None,
+        top_p: Decimal | str | int | float | None = None,
+        top_k: int | None = None,
+        min_p: Decimal | str | int | float | None = None,
+        repetition_penalty: Decimal | str | int | float | None = None,
+        frequency_penalty: Decimal | str | int | float | None = None,
+        presence_penalty: Decimal | str | int | float | None = None,
+        seed: int | None = None,
+        use_graph: bool | None = None,
+        use_self_spec: bool | None = None,
+        ignore_eos: bool = False,
+    ) -> dict[str, Any]:
+        """
+        Execute GPU-resident greedy or stochastic generation merging non-`None` overrides over
+        the checkpoint's resolved `sampling_defaults()`.
+
+        Leaving `use_graph` or `use_self_spec` as `None` omits the corresponding override flag so
+        runtime defaults and environment controls (such as `BITLOCK_SELF_SPEC=0`) are respected.
+        """
+        pids = (
+            encode_prompt_ids(self.model_dir, prompt)
+            if isinstance(prompt, str)
+            else [int(x) for x in prompt]
+        )
+        if not pids:
+            raise ValueError("prompt must contain at least one token")
+        if max_new_tokens is None:
+            eff_max_new = max(1, int(self.sampling_defaults()["max_new_tokens"]))
+        else:
+            eff_max_new = int(max_new_tokens)
+            if eff_max_new < 0 or eff_max_new > 0xFFFF_FFFF:
+                raise ValueError(f"max_new_tokens out of u32 range: {eff_max_new}")
+        if top_k is not None and (int(top_k) < 0 or int(top_k) > 0xFFFF_FFFF):
+            raise ValueError(f"top_k out of u32 range: {top_k}")
+        if seed is not None and (int(seed) < 0 or int(seed) > 0xFFFF_FFFF_FFFF_FFFF):
+            raise ValueError(f"seed out of u64 range: {seed}")
+
+        opts = BitLockSamplingOptionsC()
+        flags = 0
+        if use_graph is not None:
+            flags |= BITLOCK_SAMPLING_OVERRIDE_USE_GRAPH
+            opts.use_graph = 1 if use_graph else 0
+        if use_self_spec is not None:
+            flags |= BITLOCK_SAMPLING_OVERRIDE_USE_SELF_SPEC
+            opts.use_self_spec = 1 if use_self_spec else 0
+        if ignore_eos:
+            flags |= BITLOCK_SAMPLING_FLAG_IGNORE_EOS
+        if temperature is not None:
+            flags |= BITLOCK_SAMPLING_OVERRIDE_TEMPERATURE
+            opts.temperature = BitLockDecimalC.from_value(temperature)
+        if top_p is not None:
+            flags |= BITLOCK_SAMPLING_OVERRIDE_TOP_P
+            opts.top_p = BitLockDecimalC.from_value(top_p)
+        if top_k is not None:
+            flags |= BITLOCK_SAMPLING_OVERRIDE_TOP_K
+            opts.top_k = int(top_k)
+        if min_p is not None:
+            flags |= BITLOCK_SAMPLING_OVERRIDE_MIN_P
+            opts.min_p = BitLockDecimalC.from_value(min_p)
+        if repetition_penalty is not None:
+            flags |= BITLOCK_SAMPLING_OVERRIDE_REPETITION_PENALTY
+            opts.repetition_penalty = BitLockDecimalC.from_value(repetition_penalty)
+        if frequency_penalty is not None:
+            flags |= BITLOCK_SAMPLING_OVERRIDE_FREQUENCY_PENALTY
+            opts.frequency_penalty = BitLockDecimalC.from_value(frequency_penalty)
+        if presence_penalty is not None:
+            flags |= BITLOCK_SAMPLING_OVERRIDE_PRESENCE_PENALTY
+            opts.presence_penalty = BitLockDecimalC.from_value(presence_penalty)
+        if seed is not None:
+            flags |= BITLOCK_SAMPLING_OVERRIDE_SEED
+            opts.seed = int(seed)
+        opts.override_flags = flags
+
+        p_arr = (ctypes.c_uint32 * len(pids))(*pids)
+        out_toks = (ctypes.c_uint32 * max(1, eff_max_new))()
+        out_count = ctypes.c_uint32(0)
+        finish_reason_code = ctypes.c_uint32(0)
+        prefill_ms = ctypes.c_double(0.0)
+        decode_ms = ctypes.c_double(0.0)
+
+        rc = self._lib.bitlock_model_runner_generate(
+            self._handle,
+            p_arr,
+            ctypes.c_uint32(len(pids)),
+            ctypes.c_uint32(eff_max_new),
+            ctypes.byref(opts),
+            out_toks,
+            ctypes.byref(out_count),
+            ctypes.byref(finish_reason_code),
+            ctypes.byref(prefill_ms),
+            ctypes.byref(decode_ms),
+        )
+        if rc != 0:
+            raise RuntimeError(
+                f"bitlock_model_runner_generate failed: {_last_error(self._lib)}"
+            )
+        count = min(int(out_count.value), eff_max_new)
+        dec_ms = float(decode_ms.value)
+        decode_steps = max(0, count - 1)
+        decode_tok_s = (float(decode_steps) * 1000.0 / dec_ms) if (dec_ms > 0.0 and decode_steps > 0) else 0.0
+        return {
+            "generated_tokens": [int(out_toks[i]) for i in range(count)],
+            "finish_reason": FINISH_REASON_CODE_TO_NAME.get(int(finish_reason_code.value), "length"),
+            "prefill_ms": float(prefill_ms.value),
+            "decode_ms": dec_ms,
+            "decode_tok_s": decode_tok_s,
+        }
 
     def reset_telemetry(self) -> None:
         rc = self._lib.bitlock_model_runner_reset_telemetry(self._handle)
@@ -757,10 +1115,10 @@ def compare_native_vs_bitlock_engine(
                     prompt_id_lists[0], max_new_tokens=1, use_graph=False, return_first_logits=True
                 )
                 _assert_first_step_logits_exact(
-                    p0_nat.get("first_logits") or [],
-                    p0_bl.get("first_logits") or [],
-                    int((p0_nat.get("tokens") or [-1])[0]),
-                    int((p0_bl.get("tokens") or [-1])[0]),
+                    p0_nat.get("first_step_logits") or [],
+                    p0_bl.get("first_step_logits") or [],
+                    int((p0_nat.get("generated_tokens") or [-1])[0]),
+                    int((p0_bl.get("generated_tokens") or [-1])[0]),
                     0,
                 )
             nat_r.reset_telemetry()
@@ -854,8 +1212,8 @@ def compare_native_vs_bitlock_engine(
                     p0_nat = nat_probe.generate_greedy(
                         prompt_id_lists[0], max_new_tokens=1, use_graph=False, return_first_logits=True
                     )
-                    p0_nat_logits = p0_nat.get("first_logits") or []
-                    p0_nat_tok = int((p0_nat.get("tokens") or [-1])[0])
+                    p0_nat_logits = p0_nat.get("first_step_logits") or []
+                    p0_nat_tok = int((p0_nat.get("generated_tokens") or [-1])[0])
             with BitLockEngineRunner(quant_dir, backend=backend, max_seq_len=max_seq_len) as bl_r:
                 bl_info = bl_r.info()
                 assert bl_info["is_bitlock_checkpoint"], (
@@ -866,9 +1224,9 @@ def compare_native_vs_bitlock_engine(
                 )
                 _assert_first_step_logits_exact(
                     p0_nat_logits,
-                    p0_bl.get("first_logits") or [],
+                    p0_bl.get("first_step_logits") or [],
                     p0_nat_tok,
-                    int((p0_bl.get("tokens") or [-1])[0]),
+                    int((p0_bl.get("generated_tokens") or [-1])[0]),
                     0,
                 )
                 # First-step logits match: reuse the already-loaded quantized runner immediately.
@@ -969,9 +1327,25 @@ def compare_native_vs_bitlock_engine(
 __all__ = [
     "ARCH_CODE_TO_NAME",
     "BACKEND_NAME_TO_CODE",
+    "BITLOCK_SAMPLING_FLAG_IGNORE_EOS",
+    "BITLOCK_SAMPLING_OVERRIDE_FREQUENCY_PENALTY",
+    "BITLOCK_SAMPLING_OVERRIDE_MIN_P",
+    "BITLOCK_SAMPLING_OVERRIDE_PRESENCE_PENALTY",
+    "BITLOCK_SAMPLING_OVERRIDE_REPETITION_PENALTY",
+    "BITLOCK_SAMPLING_OVERRIDE_SEED",
+    "BITLOCK_SAMPLING_OVERRIDE_TEMPERATURE",
+    "BITLOCK_SAMPLING_OVERRIDE_TOP_K",
+    "BITLOCK_SAMPLING_OVERRIDE_TOP_P",
+    "BITLOCK_SAMPLING_OVERRIDE_USE_GRAPH",
+    "BITLOCK_SAMPLING_OVERRIDE_USE_SELF_SPEC",
+    "BitLockDecimalC",
     "BitLockEngineRunner",
     "BitLockModelRunnerInfoC",
     "BitLockRuntimeTelemetryC",
+    "BitLockSamplingDefaultsC",
+    "BitLockSamplingOptionsC",
+    "FINISH_REASON_CODE_TO_NAME",
+    "SAMPLING_SOURCE_CODE_TO_NAME",
     "assert_zero_rocm_loaded",
     "compare_native_vs_bitlock_engine",
     "count_token_divergences",

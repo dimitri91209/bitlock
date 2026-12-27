@@ -1,11 +1,11 @@
 [package]
 name = "bitlock"
-version = "0.6.0"
+version = "0.6.5"
 edition = "2021"
 license = "Apache-2.0"
 authors = ["Dimitri Spencer"]
 repository = "https://github.com/dimitri91209/bitlock"
-description = "BitLock: Universal lossless & greedy-exact safetensors quantizer and GPU/CPU runtime"
+description = "BitLock: Universal lossless safetensors compressor and Vulkan 1.3+ GPU runtime (greedy & stochastic)"
 
 [lib]
 name = "bitlock"

@@ -530,18 +530,10 @@ impl StreamingSafetensorsWriter {
         self.entries.iter().map(|(k, _)| k.clone()).collect()
     }
 
-    /// Finalize the `256 B`-aligned `.safetensors` output file and delete `.body.tmp`.
-    /// Returns `(total_file_bytes, payload_offset)`.
-    pub fn finish(mut self, metadata: &BTreeMap<String, String>) -> Result<(usize, usize), String> {
-        let total_payload = align_up_256(self.cursor);
-        if total_payload > self.cursor {
-            self.write_zeros(total_payload - self.cursor)?;
-        }
-        self.body_writer
-            .flush()
-            .map_err(|e| format!("Failed to flush {}: {}", self.body_tmp_path.display(), e))?;
-        drop(self.body_writer);
-
+    fn build_header_json_bytes(
+        &self,
+        metadata: &BTreeMap<String, String>,
+    ) -> Result<Vec<u8>, String> {
         let mut header_map = Map::new();
         if !metadata.is_empty() {
             let mut meta_val = Map::new();
@@ -552,8 +544,10 @@ impl StreamingSafetensorsWriter {
         }
         for (name, meta) in &self.entries {
             if header_map.contains_key(name) {
-                let _ = std::fs::remove_file(&self.body_tmp_path);
-                return Err(format!("Duplicate output tensor key '{}' in streaming writer", name));
+                return Err(format!(
+                    "Duplicate output tensor key '{}' in streaming writer",
+                    name
+                ));
             }
             let mut entry = Map::new();
             entry.insert("dtype".to_string(), Value::String(meta.dtype.clone()));
@@ -570,8 +564,33 @@ impl StreamingSafetensorsWriter {
             );
             header_map.insert(name.clone(), Value::Object(entry));
         }
-        let mut header_bytes = serde_json::to_vec(&Value::Object(header_map))
-            .map_err(|e| format!("Failed to serialize streaming JSON header: {}", e))?;
+        serde_json::to_vec(&Value::Object(header_map))
+            .map_err(|e| format!("Failed to serialize streaming JSON header: {}", e))
+    }
+
+    /// Compute the exact `256 B`-aligned output byte length that `finish(metadata)` would produce.
+    pub fn aligned_total_bytes(&self, metadata: &BTreeMap<String, String>) -> Result<usize, String> {
+        let header_bytes = self.build_header_json_bytes(metadata)?;
+        let payload_offset = align_up_256(8 + header_bytes.len());
+        let total_payload = align_up_256(self.cursor);
+        Ok(payload_offset + total_payload)
+    }
+
+    /// Finalize the `256 B`-aligned `.safetensors` output file and delete `.body.tmp`.
+    /// Returns `(total_file_bytes, payload_offset)`.
+    pub fn finish(mut self, metadata: &BTreeMap<String, String>) -> Result<(usize, usize), String> {
+        let mut header_bytes = self.build_header_json_bytes(metadata).inspect_err(|_| {
+            let _ = std::fs::remove_file(&self.body_tmp_path);
+        })?;
+        let total_payload = align_up_256(self.cursor);
+        if total_payload > self.cursor {
+            self.write_zeros(total_payload - self.cursor)?;
+        }
+        self.body_writer
+            .flush()
+            .map_err(|e| format!("Failed to flush {}: {}", self.body_tmp_path.display(), e))?;
+        drop(self.body_writer);
+
         let payload_offset = align_up_256(8 + header_bytes.len());
         header_bytes.resize(payload_offset - 8, b' ');
         debug_assert_eq!((8 + header_bytes.len()) % SAFETENSORS_ALIGN_BYTES, 0);
@@ -759,6 +778,182 @@ pub fn encode_aligned_safetensors_bytes(
         out.resize(out.len() + (total_payload - written_payload), 0u8);
     }
     Ok(out)
+}
+
+/// Compute the exact `256 B`-aligned `.safetensors` file size (header + payload) for `metadata` and `tensors`.
+pub fn aligned_safetensors_total_bytes(
+    metadata: &BTreeMap<String, String>,
+    tensors: &[OutputTensor],
+) -> Result<usize, String> {
+    let (header_bytes, _offsets, total_payload) = build_aligned_header(metadata, tensors)?;
+    Ok(8 + header_bytes.len() + total_payload)
+}
+
+/// Normalize an empty directory path (`""`) to `"."`.
+#[inline]
+fn normalize_dir_or_dot(dir: &Path) -> &Path {
+    if dir.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        dir
+    }
+}
+
+/// Return the parent directory of `path`, normalizing `None` or an empty parent
+/// (`Path::new("")` for bare relative filenames like `"model.safetensors"`) to `"."`.
+#[inline]
+pub fn parent_dir_or_dot(path: &Path) -> &Path {
+    path.parent().map_or_else(|| Path::new("."), normalize_dir_or_dot)
+}
+
+/// Return shard indices `[1, 2, ..., shard_count - 1, 0]` so multi-shard quantizers
+/// write shards `1..N` first and stamp shard `0` last with the exact remaining
+/// checkpoint-wide `Rule #1` byte budget (`total_original_bytes - other_shards_quantized_bytes`).
+#[inline]
+pub(crate) fn shard_order_zero_last(shard_count: usize) -> Vec<usize> {
+    if shard_count == 0 {
+        Vec::new()
+    } else {
+        (1..shard_count).chain(std::iter::once(0)).collect()
+    }
+}
+
+/// Emit `model.safetensors.index.json` when a checkpoint directory has multiple shards
+/// or an existing `model.safetensors.index.json` in `input_dir`.
+pub(crate) fn write_checkpoint_index_json_if_needed(
+    input_dir: &Path,
+    output_dir: &Path,
+    shard_count: usize,
+    total_quantized_bytes: usize,
+    weight_map: &BTreeMap<String, String>,
+) -> Result<(), String> {
+    if shard_count <= 1 && !input_dir.join("model.safetensors.index.json").exists() {
+        return Ok(());
+    }
+    let index_obj = serde_json::json!({
+        "metadata": {
+            "total_size": total_quantized_bytes,
+            "codec_family": "lossless_dyadic_integer_v1"
+        },
+        "weight_map": weight_map
+    });
+    let index_bytes = serde_json::to_vec_pretty(&index_obj)
+        .map_err(|e| format!("Failed to serialize model.safetensors.index.json: {e}"))?;
+    std::fs::write(output_dir.join("model.safetensors.index.json"), index_bytes)
+        .map_err(|e| format!("Failed to write model.safetensors.index.json: {e}"))
+}
+
+fn maybe_stamp_sampling_defaults_with_sizer<F>(
+    source_dir: &Path,
+    out_meta: &mut BTreeMap<String, String>,
+    original_bytes: usize,
+    measure_total_bytes: F,
+) -> Result<(), String>
+where
+    F: Fn(&BTreeMap<String, String>) -> Result<usize, String>,
+{
+    let source_dir = normalize_dir_or_dot(source_dir);
+    let gen_cfg = crate::common::sampling_config::read_optional_json_file(
+        &source_dir.join("generation_config.json"),
+    );
+    let model_cfg = crate::common::sampling_config::read_optional_json_file(
+        &source_dir.join("config.json"),
+    );
+    let tok_cfg = crate::common::sampling_config::read_optional_json_file(
+        &source_dir.join("tokenizer_config.json"),
+    );
+    if gen_cfg.is_none() && model_cfg.is_none() && tok_cfg.is_none() {
+        return Ok(());
+    }
+    // Resolve strictly from `source_dir` JSON sidecars + THIS shard's bare upstream metadata
+    // (`0` scans of unrelated/previously-quantized sibling `.safetensors` files in `source_dir`,
+    // whose `bitlock.sampling.*` keys would otherwise shadow `config.json` at Tier 2b).
+    let mut upstream_meta = Map::new();
+    for (k, v) in out_meta.iter() {
+        if !k.starts_with("bitlock.sampling.") {
+            upstream_meta.insert(k.clone(), Value::String(v.clone()));
+        }
+    }
+    let defaults = crate::common::sampling_config::CheckpointSamplingDefaults::resolve_from_sources(
+        gen_cfg.as_ref(),
+        std::slice::from_ref(&upstream_meta),
+        model_cfg.as_ref(),
+        tok_cfg.as_ref(),
+        u64::from(u32::MAX),
+    );
+    let mut candidate = out_meta.clone();
+    defaults.stamp_into_metadata(&mut candidate);
+    if candidate == *out_meta {
+        return Ok(());
+    }
+    let base_total = measure_total_bytes(out_meta)?;
+    let stamped_total = measure_total_bytes(&candidate)?;
+    if stamped_total <= base_total || stamped_total < original_bytes {
+        *out_meta = candidate;
+    }
+    Ok(())
+}
+
+/// Mirror non-default resolved sampling/EOS defaults from `source_dir` (`generation_config.json` /
+/// `config.json` / `tokenizer_config.json`) into shard-`0` `out_meta` under `"bitlock.sampling.*"`,
+/// strictly when adding those keys either fits inside the existing `256 B` `.safetensors` header
+/// padding OR keeps `quantized_bytes < original_bytes` (`§1.3` #3).
+pub fn maybe_stamp_sampling_defaults_for_output(
+    source_dir: &Path,
+    out_meta: &mut BTreeMap<String, String>,
+    tensors: &[OutputTensor],
+    original_bytes: usize,
+) -> Result<(), String> {
+    maybe_stamp_sampling_defaults_with_sizer(source_dir, out_meta, original_bytes, |meta| {
+        aligned_safetensors_total_bytes(meta, tensors)
+    })
+}
+
+/// Streaming variant of `maybe_stamp_sampling_defaults_for_output` for `StreamingSafetensorsWriter`.
+pub fn maybe_stamp_sampling_defaults_for_streaming(
+    source_dir: &Path,
+    out_meta: &mut BTreeMap<String, String>,
+    writer: &StreamingSafetensorsWriter,
+    original_bytes: usize,
+) -> Result<(), String> {
+    maybe_stamp_sampling_defaults_with_sizer(source_dir, out_meta, original_bytes, |meta| {
+        writer.aligned_total_bytes(meta)
+    })
+}
+
+/// Copy every non-weight checkpoint sidecar file from `input_dir` into `output_dir`
+/// (`generation_config.json`, `config.json`, `tokenizer*.json`, `chat_template.jinja`, etc.),
+/// skipping `*.safetensors` shards and stale `model.safetensors.index.json`, and returning the
+/// sorted list of `.safetensors` shard filenames in `input_dir`.
+///
+/// Propagates any directory read or file copy error immediately (`0` silent `let _ = fs::copy`).
+pub fn copy_checkpoint_sidecar_files(
+    input_dir: &Path,
+    output_dir: &Path,
+) -> Result<Vec<String>, String> {
+    std::fs::create_dir_all(output_dir)
+        .map_err(|e| format!("Failed to create {}: {}", output_dir.display(), e))?;
+    let mut shard_names: Vec<String> = Vec::new();
+    let entries = std::fs::read_dir(input_dir)
+        .map_err(|e| format!("Failed to read dir {}: {}", input_dir.display(), e))?;
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("Dir entry error in {}: {}", input_dir.display(), e))?;
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let fname = entry.file_name().to_string_lossy().to_string();
+        if fname.ends_with(".safetensors") {
+            shard_names.push(fname);
+        } else if fname != "model.safetensors.index.json" {
+            let dst = output_dir.join(&fname);
+            std::fs::copy(&path, &dst).map_err(|e| {
+                format!("Failed to copy {} -> {}: {}", path.display(), dst.display(), e)
+            })?;
+        }
+    }
+    shard_names.sort();
+    Ok(shard_names)
 }
 
 pub(crate) fn collect_safetensors_paths(path: &Path) -> Vec<PathBuf> {
@@ -977,4 +1172,785 @@ pub fn is_pure_fp32_checkpoint(path: &Path) -> bool {
         }
     }
     saw_matrix
+}
+
+#[cfg(test)]
+mod g41_sampling_metadata_tests {
+    use super::*;
+    use crate::common::sampling_config::{CheckpointSamplingDefaults, SamplingDecimal};
+    use crate::next_gen_codec::fp8_seven_octave::quantize_fp8_checkpoint_dir;
+    use crate::next_gen_codec::gptq_int4_split_three_bit_core::quantize_gptq_int4_checkpoint_dir;
+    use crate::next_gen_codec::inspect_and_dequantize::dequantize_safetensors_path;
+    use crate::next_gen_codec::nvfp4_e2m1_delta4_scales::quantize_nvfp4_checkpoint_dir;
+    use crate::next_gen_codec::quantize_model::{
+        quantize_bf16_checkpoint_dir, quantize_fp16_checkpoint_dir, quantize_fp32_checkpoint_dir,
+        QuantizeConfig,
+    };
+
+    struct EphemeralDirGuard(PathBuf);
+    impl Drop for EphemeralDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn ephemeral_test_dir(tag: &str) -> (PathBuf, EphemeralDirGuard) {
+        let base_root = if Path::new("/dev/shm").is_dir() {
+            PathBuf::from("/dev/shm")
+        } else {
+            std::env::temp_dir()
+        };
+        let root = base_root.join(format!("bitlock_ephemeral_{tag}_{}", std::process::id()));
+        let guard = EphemeralDirGuard(root.clone());
+        (root, guard)
+    }
+
+    fn synthetic_bf16_matrix_bytes(m: usize, k: usize) -> Vec<u8> {
+        (0..m * k)
+            .flat_map(|i| (0x3F80u16 | ((i & 0x07) as u16)).to_le_bytes())
+            .collect()
+    }
+
+    fn synthetic_q_proj_bf16(m: usize, k: usize) -> Vec<OutputTensor> {
+        vec![OutputTensor {
+            name: "model.layers.0.self_attn.q_proj.weight".to_string(),
+            dtype: "BF16".to_string(),
+            shape: vec![m, k],
+            data: synthetic_bf16_matrix_bytes(m, k),
+        }]
+    }
+
+    fn synthetic_q_proj_fp8(m: usize, k: usize) -> Vec<OutputTensor> {
+        vec![
+            OutputTensor {
+                name: "model.layers.0.self_attn.q_proj.weight".to_string(),
+                dtype: "F8_E4M3".to_string(),
+                shape: vec![m, k],
+                data: (0..m * k).map(|i| 0x38u8 | ((i & 0x03) as u8)).collect(),
+            },
+            OutputTensor {
+                name: "model.layers.0.self_attn.q_proj.weight_scale".to_string(),
+                dtype: "BF16".to_string(),
+                shape: vec![1],
+                data: 0x3F80u16.to_le_bytes().to_vec(),
+            },
+        ]
+    }
+
+    fn synthetic_q_proj_gptq(m: usize, k: usize) -> Vec<OutputTensor> {
+        vec![
+            OutputTensor {
+                name: "model.layers.0.self_attn.q_proj.qweight".to_string(),
+                dtype: "I32".to_string(),
+                shape: vec![k / 8, m],
+                data: (0..(k / 8) * m)
+                    .flat_map(|_| 0x7777_7777u32.to_le_bytes())
+                    .collect(),
+            },
+            OutputTensor {
+                name: "model.layers.0.self_attn.q_proj.scales".to_string(),
+                dtype: "F16".to_string(),
+                shape: vec![2, m],
+                data: (0..2 * m).flat_map(|_| 0x3C00u16.to_le_bytes()).collect(),
+            },
+            OutputTensor {
+                name: "model.layers.0.self_attn.q_proj.qzeros".to_string(),
+                dtype: "I32".to_string(),
+                shape: vec![2, m / 8],
+                data: (0..2 * (m / 8))
+                    .flat_map(|_| 0x7777_7777u32.to_le_bytes())
+                    .collect(),
+            },
+            OutputTensor {
+                name: "model.layers.0.self_attn.q_proj.g_idx".to_string(),
+                dtype: "I32".to_string(),
+                shape: vec![k],
+                data: (0..k).flat_map(|c| ((c / 128) as i32).to_le_bytes()).collect(),
+            },
+        ]
+    }
+
+    fn synthetic_q_proj_nvfp4(m: usize, nvfp4_k: usize) -> Vec<OutputTensor> {
+        vec![
+            OutputTensor {
+                name: "model.layers.0.self_attn.q_proj.weight_packed".to_string(),
+                dtype: "U8".to_string(),
+                shape: vec![m, nvfp4_k / 2],
+                data: vec![0x11u8; m * (nvfp4_k / 2)],
+            },
+            OutputTensor {
+                name: "model.layers.0.self_attn.q_proj.weight_scale".to_string(),
+                dtype: "F8_E4M3".to_string(),
+                shape: vec![m, nvfp4_k / 16],
+                data: vec![0x38u8; m * (nvfp4_k / 16)],
+            },
+            OutputTensor {
+                name: "model.layers.0.self_attn.q_proj.weight_global_scale".to_string(),
+                dtype: "F32".to_string(),
+                shape: vec![1],
+                data: 0x3F80_0000u32.to_le_bytes().to_vec(),
+            },
+        ]
+    }
+
+    #[test]
+    fn gate_g41_seven_dtype_quantize_and_dequantize_sampling_metadata_roundtrip() {
+        let (root, _guard) = ephemeral_test_dir("g41");
+
+        let gen_json = r#"{"do_sample": true, "top_k": 20, "top_p": 0.95}"#;
+        let cfg_json = r#"{"model_type": "llama", "text_config": {"eos_token_id": [151645, 151643], "repetition_penalty": 1.1}}"#;
+        let mut upstream_meta = BTreeMap::new();
+        upstream_meta.insert("upstream_marker".to_string(), "keep_me".to_string());
+        upstream_meta.insert("min_p".to_string(), "0.05".to_string());
+
+        let m = 256usize;
+        let k = 256usize;
+
+        let fp16_bytes: Vec<u8> = (0..m * k)
+            .flat_map(|i| (0x3C00u16 | ((i & 0x07) as u16)).to_le_bytes())
+            .collect();
+        let fp32_bytes: Vec<u8> = (0..m * k)
+            .flat_map(|i| (0x3F80_0000u32 | (((i & 0x07) as u32) << 16)).to_le_bytes())
+            .collect();
+        let i8_bytes: Vec<u8> = (0..m * k).map(|i| (((i % 7) as i8) - 3) as u8).collect();
+        let i8_scale_bytes: Vec<u8> = (0..m).flat_map(|_| 0x3C00u16.to_le_bytes()).collect();
+
+        let cases: Vec<(&str, Vec<OutputTensor>)> = vec![
+            ("bf16", synthetic_q_proj_bf16(m, k)),
+            (
+                "fp16",
+                vec![OutputTensor {
+                    name: "model.layers.0.self_attn.q_proj.weight".to_string(),
+                    dtype: "F16".to_string(),
+                    shape: vec![m, k],
+                    data: fp16_bytes,
+                }],
+            ),
+            (
+                "fp32",
+                vec![OutputTensor {
+                    name: "model.layers.0.self_attn.q_proj.weight".to_string(),
+                    dtype: "F32".to_string(),
+                    shape: vec![m, k],
+                    data: fp32_bytes,
+                }],
+            ),
+            (
+                "int8",
+                vec![
+                    OutputTensor {
+                        name: "model.layers.0.self_attn.q_proj.weight".to_string(),
+                        dtype: "I8".to_string(),
+                        shape: vec![m, k],
+                        data: i8_bytes,
+                    },
+                    OutputTensor {
+                        name: "model.layers.0.self_attn.q_proj.weight_scale".to_string(),
+                        dtype: "BF16".to_string(),
+                        shape: vec![m],
+                        data: i8_scale_bytes,
+                    },
+                ],
+            ),
+            ("fp8", synthetic_q_proj_fp8(m, k)),
+            ("gptq_int4", synthetic_q_proj_gptq(m, k)),
+            ("nvfp4", synthetic_q_proj_nvfp4(m, 512)),
+        ];
+
+        for (label, tensors) in cases {
+            let in_dir = root.join(label).join("in");
+            let out_dir = root.join(label).join("out");
+            let deq_dir = root.join(label).join("deq");
+            std::fs::create_dir_all(&in_dir).expect("mkdir in");
+            std::fs::write(in_dir.join("generation_config.json"), gen_json).expect("write gen");
+            std::fs::write(in_dir.join("config.json"), cfg_json).expect("write cfg");
+            write_aligned_safetensors(
+                &in_dir.join("model.safetensors"),
+                &upstream_meta,
+                &tensors,
+            )
+            .expect("write input shard");
+
+            let orig_defs =
+                CheckpointSamplingDefaults::resolve_from_dir(&in_dir).expect("resolve orig");
+            assert!(orig_defs.do_sample, "{label}: do_sample");
+            assert_eq!(orig_defs.temperature, SamplingDecimal::ONE, "{label}: HF omitted temp -> 1.0");
+            assert_eq!(orig_defs.top_k, 20, "{label}: top_k");
+            assert_eq!(orig_defs.top_p, SamplingDecimal::new(95, 2), "{label}: top_p");
+            assert_eq!(orig_defs.min_p, SamplingDecimal::new(5, 2), "{label}: min_p");
+            assert_eq!(orig_defs.repetition_penalty, SamplingDecimal::new(11, 1), "{label}: text_config rep");
+            assert_eq!(orig_defs.eos_token_ids, vec![151645, 151643], "{label}: text_config eos");
+
+            match label {
+                "bf16" | "int8" => {
+                    quantize_bf16_checkpoint_dir(&in_dir, &out_dir, QuantizeConfig::default())
+                }
+                "fp16" => {
+                    quantize_fp16_checkpoint_dir(&in_dir, &out_dir, QuantizeConfig::default())
+                }
+                "fp32" => {
+                    quantize_fp32_checkpoint_dir(&in_dir, &out_dir, QuantizeConfig::default())
+                }
+                "fp8" => {
+                    quantize_fp8_checkpoint_dir(&in_dir, &out_dir, &QuantizeConfig::default())
+                }
+                "gptq_int4" => quantize_gptq_int4_checkpoint_dir(&in_dir, &out_dir),
+                "nvfp4" => quantize_nvfp4_checkpoint_dir(&in_dir, &out_dir),
+                _ => unreachable!(),
+            }
+            .unwrap_or_else(|e| panic!("{label}: quantize failed: {e}"));
+
+            // Sidecars copied cleanly.
+            assert!(out_dir.join("generation_config.json").is_file(), "{label}: gen copied");
+            assert!(out_dir.join("config.json").is_file(), "{label}: cfg copied");
+
+            // Delete sidecars and verify Tier 2a + Tier 2b (`bitlock.sampling.*`) recover 100%!
+            std::fs::remove_file(out_dir.join("generation_config.json")).expect("rm gen");
+            std::fs::remove_file(out_dir.join("config.json")).expect("rm cfg");
+            let recovered =
+                CheckpointSamplingDefaults::resolve_from_dir(&out_dir).expect("resolve meta-only");
+            assert!(recovered.do_sample, "{label}: recovered do_sample");
+            assert_eq!(recovered.temperature, SamplingDecimal::ONE, "{label}: recovered temp");
+            assert_eq!(recovered.top_k, 20, "{label}: recovered top_k");
+            assert_eq!(recovered.top_p, SamplingDecimal::new(95, 2), "{label}: recovered top_p");
+            assert_eq!(recovered.min_p, SamplingDecimal::new(5, 2), "{label}: recovered min_p");
+            assert_eq!(recovered.repetition_penalty, SamplingDecimal::new(11, 1), "{label}: recovered rep");
+            assert_eq!(
+                recovered.eos_token_ids,
+                vec![151645, 151643],
+                "{label}: recovered eos"
+            );
+
+            // Verify upstream `__metadata__` preserved on quantized shard.
+            let q_shards = collect_safetensors_paths(&out_dir);
+            assert!(!q_shards.is_empty(), "{label}: quantized shard missing");
+            let q_hdr = SafetensorsHeaderIndex::open_header_only(&q_shards[0]).expect("q hdr");
+            assert_eq!(
+                q_hdr.metadata.get("upstream_marker").map(String::as_str),
+                Some("keep_me"),
+                "{label}: upstream_marker lost on quantize"
+            );
+
+            // Dequantize and verify original `__metadata__` restored with 0 `bitlock.sampling.*` keys.
+            dequantize_safetensors_path(&out_dir, &deq_dir)
+                .unwrap_or_else(|e| panic!("{label}: dequantize failed: {e}"));
+            let deq_shards = collect_safetensors_paths(&deq_dir);
+            let deq_hdr = SafetensorsHeaderIndex::open_header_only(&deq_shards[0]).expect("deq hdr");
+            assert_eq!(
+                deq_hdr.metadata.get("upstream_marker").map(String::as_str),
+                Some("keep_me"),
+                "{label}: upstream_marker lost on dequantize"
+            );
+            assert_eq!(
+                deq_hdr.metadata.get("min_p").map(String::as_str),
+                Some("0.05"),
+                "{label}: min_p lost on dequantize"
+            );
+            assert!(
+                deq_hdr
+                    .metadata
+                    .keys()
+                    .all(|k| !k.starts_with("bitlock.sampling.")),
+                "{label}: bitlock.sampling.* leaked after dequantize: {:?}",
+                deq_hdr.metadata
+            );
+        }
+    }
+
+    #[test]
+    fn parent_dir_or_dot_normalizes_bare_and_empty_paths() {
+        assert_eq!(parent_dir_or_dot(Path::new("model.safetensors")), Path::new("."));
+        assert_eq!(parent_dir_or_dot(Path::new("")), Path::new("."));
+        assert_eq!(parent_dir_or_dot(Path::new("./model.safetensors")), Path::new("."));
+        assert_eq!(parent_dir_or_dot(Path::new("/")), Path::new("."));
+        assert_eq!(
+            parent_dir_or_dot(Path::new("sub/dir/model.safetensors")),
+            Path::new("sub/dir")
+        );
+        assert_eq!(
+            parent_dir_or_dot(Path::new("/tmp/dir/model.safetensors")),
+            Path::new("/tmp/dir")
+        );
+        assert_eq!(shard_order_zero_last(0), Vec::<usize>::new());
+        assert_eq!(shard_order_zero_last(1), vec![0]);
+        assert_eq!(shard_order_zero_last(4), vec![1, 2, 3, 0]);
+    }
+
+    #[test]
+    fn bare_relative_filename_stamps_sampling_defaults_all_single_file_codecs() {
+        use crate::next_gen_codec::fp8_seven_octave::quantize_fp8_safetensors_file;
+        use crate::next_gen_codec::gptq_int4_split_three_bit_core::quantize_gptq_int4_safetensors_file;
+        use crate::next_gen_codec::nvfp4_e2m1_delta4_scales::quantize_nvfp4_safetensors_file;
+        use crate::next_gen_codec::quantize_model::quantize_bf16_safetensors_file;
+
+        const CHILD_ENV: &str = "BITLOCK_TEST_BARE_REL_CWD_CHILD";
+        if std::env::var_os(CHILD_ENV).is_none() {
+            let (work_dir, _guard) = ephemeral_test_dir("bare_rel");
+            std::fs::create_dir_all(&work_dir).expect("mkdir bare_rel work_dir");
+
+            // Spawn an isolated child test binary with `.current_dir(&work_dir)` so
+            // process-global CWD is never mutated during parallel `cargo test --lib`.
+            let output = std::process::Command::new(
+                std::env::current_exe().expect("current_exe"),
+            )
+            .current_dir(&work_dir)
+            .env(CHILD_ENV, "1")
+            .args([
+                "--exact",
+                "next_gen_codec::safetensors_io::g41_sampling_metadata_tests::bare_relative_filename_stamps_sampling_defaults_all_single_file_codecs",
+                "--nocapture",
+            ])
+            .output()
+            .expect("spawn bare relative-path child test");
+            assert!(
+                output.status.success(),
+                "bare relative-path child test failed:\nstdout:\n{}\nstderr:\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
+        // Running inside isolated child process whose CWD is the ephemeral work_dir.
+        let gen_json = r#"{"do_sample": true, "temperature": 0.7, "top_k": 20, "top_p": 0.95}"#;
+        let cfg_json =
+            r#"{"model_type": "llama", "eos_token_id": [151645, 151643], "repetition_penalty": 1.1}"#;
+        std::fs::write("generation_config.json", gen_json).expect("write gen");
+        std::fs::write("config.json", cfg_json).expect("write cfg");
+
+        let (m, k) = (256usize, 256usize);
+        let empty_meta = BTreeMap::new();
+        write_aligned_safetensors(
+            Path::new("in_bf16.safetensors"),
+            &empty_meta,
+            &synthetic_q_proj_bf16(m, k),
+        )
+        .expect("write bf16");
+        write_aligned_safetensors(
+            Path::new("in_fp8.safetensors"),
+            &empty_meta,
+            &synthetic_q_proj_fp8(m, k),
+        )
+        .expect("write fp8");
+        write_aligned_safetensors(
+            Path::new("in_gptq.safetensors"),
+            &empty_meta,
+            &synthetic_q_proj_gptq(m, k),
+        )
+        .expect("write gptq");
+        write_aligned_safetensors(
+            Path::new("in_nvfp4.safetensors"),
+            &empty_meta,
+            &synthetic_q_proj_nvfp4(m, 512),
+        )
+        .expect("write nvfp4");
+
+        // All four single-file entrypoints invoked with bare relative filenames (`parent() == Some("")`).
+        quantize_bf16_safetensors_file(
+            Path::new("in_bf16.safetensors"),
+            Path::new("out_bf16.safetensors"),
+            &QuantizeConfig::default(),
+        )
+        .expect("quantize bare bf16");
+        quantize_fp8_safetensors_file(
+            Path::new("in_fp8.safetensors"),
+            Path::new("out_fp8.safetensors"),
+            &QuantizeConfig::default(),
+        )
+        .expect("quantize bare fp8");
+        quantize_gptq_int4_safetensors_file(
+            Path::new("in_gptq.safetensors"),
+            Path::new("out_gptq.safetensors"),
+        )
+        .expect("quantize bare gptq");
+        quantize_nvfp4_safetensors_file(
+            Path::new("in_nvfp4.safetensors"),
+            Path::new("out_nvfp4.safetensors"),
+        )
+        .expect("quantize bare nvfp4");
+
+        for out_name in [
+            "out_bf16.safetensors",
+            "out_fp8.safetensors",
+            "out_gptq.safetensors",
+            "out_nvfp4.safetensors",
+        ] {
+            let hdr = SafetensorsHeaderIndex::open_header_only(Path::new(out_name))
+                .expect("open bare output");
+            assert_eq!(
+                hdr.metadata.get("bitlock.sampling.top_k").map(String::as_str),
+                Some("20"),
+                "{out_name}: missing bitlock.sampling.top_k on bare relative filename"
+            );
+            assert_eq!(
+                hdr.metadata
+                    .get("bitlock.sampling.temperature")
+                    .map(String::as_str),
+                Some("0.7"),
+                "{out_name}: missing bitlock.sampling.temperature on bare relative filename"
+            );
+            assert_eq!(
+                hdr.metadata
+                    .get("bitlock.sampling.eos_token_ids")
+                    .map(String::as_str),
+                Some("[151645,151643]"),
+                "{out_name}: missing bitlock.sampling.eos_token_ids on bare relative filename"
+            );
+        }
+
+        // Direct call with `Path::new("")` must also normalize to `"."` and stamp cleanly.
+        let mut direct_meta = BTreeMap::new();
+        let dummy = vec![OutputTensor {
+            name: "w".to_string(),
+            dtype: "U8".to_string(),
+            shape: vec![256],
+            data: vec![0u8; 256],
+        }];
+        maybe_stamp_sampling_defaults_for_output(
+            Path::new(""),
+            &mut direct_meta,
+            &dummy,
+            4096,
+        )
+        .expect("direct empty source_dir");
+        assert_eq!(
+            direct_meta
+                .get("bitlock.sampling.top_k")
+                .map(String::as_str),
+            Some("20")
+        );
+    }
+
+    #[test]
+    fn relocated_and_passthrough_shard0_stamps_sampling_defaults_within_checkpoint_budget() {
+        let (root, _guard) = ephemeral_test_dir("multishard_stamp");
+
+        // > 256 B of `"bitlock.sampling.*"` metadata so stamping ALWAYS crosses a 256 B header boundary.
+        let gen_json = r#"{
+            "do_sample": true,
+            "temperature": 0.7,
+            "top_k": 20,
+            "top_p": 0.95,
+            "min_p": 0.05,
+            "repetition_penalty": 1.1,
+            "frequency_penalty": 0.2,
+            "presence_penalty": 0.3,
+            "max_new_tokens": 512,
+            "bos_token_id": 1,
+            "pad_token_id": 0
+        }"#;
+        let cfg_json = r#"{"model_type": "llama", "eos_token_id": [151645, 151643]}"#;
+        let empty_meta = BTreeMap::new();
+
+        // Case 1: BF16 multi-shard where shard 0 imports cross-shard GQA weights (`k_proj`, `v_proj`, `o_proj`)
+        // from shard 1, making quantized shard 0 strictly larger than shard 0's pre-import `file_len`
+        // while the total multi-shard checkpoint strictly shrinks (`Rule #1`).
+        {
+            let in_dir = root.join("bf16_reloc/in");
+            let out_dir = root.join("bf16_reloc/out");
+            std::fs::create_dir_all(&in_dir).expect("mkdir bf16_reloc");
+            std::fs::write(in_dir.join("generation_config.json"), gen_json).expect("write gen");
+            std::fs::write(in_dir.join("config.json"), cfg_json).expect("write cfg");
+
+            let q_small = synthetic_bf16_matrix_bytes(64, 64);
+            let big_mat = synthetic_bf16_matrix_bytes(256, 256);
+
+            let orig_s0_len = write_aligned_safetensors(
+                &in_dir.join("model-00001-of-00002.safetensors"),
+                &empty_meta,
+                &[OutputTensor {
+                    name: "model.layers.0.self_attn.q_proj.weight".to_string(),
+                    dtype: "BF16".to_string(),
+                    shape: vec![64, 64],
+                    data: q_small,
+                }],
+            )
+            .expect("write bf16 s0");
+            write_aligned_safetensors(
+                &in_dir.join("model-00002-of-00002.safetensors"),
+                &empty_meta,
+                &[
+                    OutputTensor {
+                        name: "model.layers.0.self_attn.k_proj.weight".to_string(),
+                        dtype: "BF16".to_string(),
+                        shape: vec![256, 256],
+                        data: big_mat.clone(),
+                    },
+                    OutputTensor {
+                        name: "model.layers.0.self_attn.v_proj.weight".to_string(),
+                        dtype: "BF16".to_string(),
+                        shape: vec![256, 256],
+                        data: big_mat.clone(),
+                    },
+                    OutputTensor {
+                        name: "model.layers.0.self_attn.o_proj.weight".to_string(),
+                        dtype: "BF16".to_string(),
+                        shape: vec![256, 256],
+                        data: big_mat.clone(),
+                    },
+                    OutputTensor {
+                        name: "model.layers.1.mlp.gate_proj.weight".to_string(),
+                        dtype: "BF16".to_string(),
+                        shape: vec![256, 256],
+                        data: big_mat,
+                    },
+                ],
+            )
+            .expect("write bf16 s1");
+
+            let summary =
+                quantize_bf16_checkpoint_dir(&in_dir, &out_dir, QuantizeConfig::default())
+                    .expect("quantize bf16_reloc");
+            assert!(
+                summary.quantized_bytes < summary.original_bytes,
+                "bf16_reloc must strictly shrink overall"
+            );
+            let q0_hdr = SafetensorsHeaderIndex::open_header_only(
+                &out_dir.join("model-00001-of-00002.safetensors"),
+            )
+            .expect("open q0");
+            assert!(
+                q0_hdr.file_len > orig_s0_len,
+                "test setup: relocated shard 0 ({}) should exceed pre-import shard 0 ({})",
+                q0_hdr.file_len,
+                orig_s0_len
+            );
+            assert_eq!(
+                q0_hdr
+                    .metadata
+                    .get("bitlock.sampling.top_k")
+                    .map(String::as_str),
+                Some("20"),
+                "bf16_reloc: shard 0 must stamp bitlock.sampling.* despite cross-shard imports"
+            );
+            std::fs::remove_file(out_dir.join("generation_config.json")).expect("rm gen");
+            std::fs::remove_file(out_dir.join("config.json")).expect("rm cfg");
+            let recovered =
+                CheckpointSamplingDefaults::resolve_from_dir(&out_dir).expect("recover");
+            assert_eq!(recovered.top_k, 20);
+            assert_eq!(recovered.eos_token_ids, vec![151645, 151643]);
+        }
+
+        // Case 2: BF16 multi-shard where shard 0 holds ONLY 1D Passthrough tensors while shard 1 shrinks.
+        {
+            let in_dir = root.join("bf16_pass_s0/in");
+            let out_dir = root.join("bf16_pass_s0/out");
+            std::fs::create_dir_all(&in_dir).expect("mkdir bf16_pass_s0");
+            std::fs::write(in_dir.join("generation_config.json"), gen_json).expect("write gen");
+            std::fs::write(in_dir.join("config.json"), cfg_json).expect("write cfg");
+
+            let norm_1d: Vec<u8> = (0..256).flat_map(|_| 0x3F80u16.to_le_bytes()).collect();
+            let big_mat = synthetic_bf16_matrix_bytes(256, 256);
+
+            let orig_s0_len = write_aligned_safetensors(
+                &in_dir.join("model-00001-of-00002.safetensors"),
+                &empty_meta,
+                &[OutputTensor {
+                    name: "model.norm.weight".to_string(),
+                    dtype: "BF16".to_string(),
+                    shape: vec![256],
+                    data: norm_1d,
+                }],
+            )
+            .expect("write pass s0");
+            write_aligned_safetensors(
+                &in_dir.join("model-00002-of-00002.safetensors"),
+                &empty_meta,
+                &[OutputTensor {
+                    name: "model.layers.0.self_attn.q_proj.weight".to_string(),
+                    dtype: "BF16".to_string(),
+                    shape: vec![256, 256],
+                    data: big_mat,
+                }],
+            )
+            .expect("write pass s1");
+
+            let summary =
+                quantize_bf16_checkpoint_dir(&in_dir, &out_dir, QuantizeConfig::default())
+                    .expect("quantize bf16_pass_s0");
+            assert!(summary.quantized_bytes < summary.original_bytes);
+            let q0_hdr = SafetensorsHeaderIndex::open_header_only(
+                &out_dir.join("model-00001-of-00002.safetensors"),
+            )
+            .expect("open pass q0");
+            assert!(
+                q0_hdr.file_len > orig_s0_len,
+                "test setup: stamped Passthrough shard 0 ({}) should exceed original ({})",
+                q0_hdr.file_len,
+                orig_s0_len
+            );
+            assert_eq!(
+                q0_hdr
+                    .metadata
+                    .get("bitlock.sampling.top_k")
+                    .map(String::as_str),
+                Some("20"),
+                "bf16_pass_s0: Passthrough shard 0 must stamp when total checkpoint shrinks"
+            );
+            std::fs::remove_file(out_dir.join("generation_config.json")).expect("rm gen");
+            std::fs::remove_file(out_dir.join("config.json")).expect("rm cfg");
+            let recovered =
+                CheckpointSamplingDefaults::resolve_from_dir(&out_dir).expect("recover pass");
+            assert_eq!(recovered.top_k, 20);
+            assert_eq!(recovered.eos_token_ids, vec![151645, 151643]);
+        }
+
+        // Case 3: FP8 multi-shard where shard 0 imports cross-shard split-2D MoE experts from shard 1.
+        {
+            let in_dir = root.join("fp8_reloc/in");
+            let out_dir = root.join("fp8_reloc/out");
+            std::fs::create_dir_all(&in_dir).expect("mkdir fp8_reloc");
+            std::fs::write(in_dir.join("generation_config.json"), gen_json).expect("write gen");
+            std::fs::write(in_dir.join("config.json"), cfg_json).expect("write cfg");
+
+            let (m, k) = (128usize, 256usize);
+            let mk_fp8 = |seed: usize| -> Vec<u8> {
+                (0..m * k)
+                    .map(|i| 0x38u8 | (((i + seed) & 0x03) as u8))
+                    .collect()
+            };
+            let sc_bf16 = 0x3F80u16.to_le_bytes().to_vec();
+
+            let orig_s0_len = write_aligned_safetensors(
+                &in_dir.join("model-00001-of-00002.safetensors"),
+                &empty_meta,
+                &[
+                    OutputTensor {
+                        name: "model.layers.0.mlp.experts.0.gate_proj.weight".to_string(),
+                        dtype: "F8_E4M3".to_string(),
+                        shape: vec![m, k],
+                        data: mk_fp8(0),
+                    },
+                    OutputTensor {
+                        name: "model.layers.0.mlp.experts.0.gate_proj.weight_scale".to_string(),
+                        dtype: "BF16".to_string(),
+                        shape: vec![1],
+                        data: sc_bf16.clone(),
+                    },
+                ],
+            )
+            .expect("write fp8 s0");
+            let orig_s1_len = write_aligned_safetensors(
+                &in_dir.join("model-00002-of-00002.safetensors"),
+                &empty_meta,
+                &[
+                    OutputTensor {
+                        name: "model.layers.0.mlp.experts.1.gate_proj.weight".to_string(),
+                        dtype: "F8_E4M3".to_string(),
+                        shape: vec![m, k],
+                        data: mk_fp8(1),
+                    },
+                    OutputTensor {
+                        name: "model.layers.0.mlp.experts.1.gate_proj.weight_scale".to_string(),
+                        dtype: "BF16".to_string(),
+                        shape: vec![1],
+                        data: sc_bf16.clone(),
+                    },
+                    OutputTensor {
+                        name: "model.layers.0.mlp.experts.2.gate_proj.weight".to_string(),
+                        dtype: "F8_E4M3".to_string(),
+                        shape: vec![m, k],
+                        data: mk_fp8(2),
+                    },
+                    OutputTensor {
+                        name: "model.layers.0.mlp.experts.2.gate_proj.weight_scale".to_string(),
+                        dtype: "BF16".to_string(),
+                        shape: vec![1],
+                        data: sc_bf16.clone(),
+                    },
+                    OutputTensor {
+                        name: "model.layers.0.mlp.experts.3.gate_proj.weight".to_string(),
+                        dtype: "F8_E4M3".to_string(),
+                        shape: vec![m, k],
+                        data: mk_fp8(3),
+                    },
+                    OutputTensor {
+                        name: "model.layers.0.mlp.experts.3.gate_proj.weight_scale".to_string(),
+                        dtype: "BF16".to_string(),
+                        shape: vec![1],
+                        data: sc_bf16,
+                    },
+                ],
+            )
+            .expect("write fp8 s1");
+
+            let summary =
+                quantize_fp8_checkpoint_dir(&in_dir, &out_dir, &QuantizeConfig::default())
+                    .expect("quantize fp8_reloc");
+            assert_eq!(summary.fused_moe_slabs, 1);
+            let q0_hdr = SafetensorsHeaderIndex::open_header_only(
+                &out_dir.join("model-00001-of-00002.safetensors"),
+            )
+            .expect("open fp8 q0");
+            assert!(
+                q0_hdr.file_len > orig_s0_len,
+                "test setup: relocated FP8 shard 0 ({}) should exceed pre-import shard 0 ({})",
+                q0_hdr.file_len,
+                orig_s0_len
+            );
+            assert!(
+                summary.quantized_bytes < orig_s0_len + orig_s1_len,
+                "fp8_reloc must strictly shrink total checkpoint bytes"
+            );
+            assert_eq!(
+                q0_hdr
+                    .metadata
+                    .get("bitlock.sampling.top_k")
+                    .map(String::as_str),
+                Some("20"),
+                "fp8_reloc: shard 0 must stamp bitlock.sampling.* despite cross-shard MoE imports"
+            );
+        }
+
+        // Case 4: Non-shrinking pure-Passthrough multi-shard checkpoint must NOT bloat (`Rule #1`).
+        {
+            let in_dir = root.join("bf16_nobloat/in");
+            let out_dir = root.join("bf16_nobloat/out");
+            std::fs::create_dir_all(&in_dir).expect("mkdir bf16_nobloat");
+            std::fs::write(in_dir.join("generation_config.json"), gen_json).expect("write gen");
+            std::fs::write(in_dir.join("config.json"), cfg_json).expect("write cfg");
+
+            let norm_1d: Vec<u8> = (0..128).flat_map(|_| 0x3F80u16.to_le_bytes()).collect();
+            let orig_s0 = write_aligned_safetensors(
+                &in_dir.join("model-00001-of-00002.safetensors"),
+                &empty_meta,
+                &[OutputTensor {
+                    name: "model.norm0.weight".to_string(),
+                    dtype: "BF16".to_string(),
+                    shape: vec![128],
+                    data: norm_1d.clone(),
+                }],
+            )
+            .expect("write nobloat s0");
+            let orig_s1 = write_aligned_safetensors(
+                &in_dir.join("model-00002-of-00002.safetensors"),
+                &empty_meta,
+                &[OutputTensor {
+                    name: "model.norm1.weight".to_string(),
+                    dtype: "BF16".to_string(),
+                    shape: vec![128],
+                    data: norm_1d,
+                }],
+            )
+            .expect("write nobloat s1");
+
+            let _summary =
+                quantize_bf16_checkpoint_dir(&in_dir, &out_dir, QuantizeConfig::default())
+                    .expect("quantize nobloat");
+            let q0_hdr = SafetensorsHeaderIndex::open_header_only(
+                &out_dir.join("model-00001-of-00002.safetensors"),
+            )
+            .expect("open nobloat q0");
+            // Adding > 256 B of metadata cannot fit in free padding and total checkpoint did not shrink.
+            assert!(
+                q0_hdr
+                    .metadata
+                    .keys()
+                    .all(|k| !k.starts_with("bitlock.sampling.")),
+                "non-shrinking checkpoint must skip >256B sampling metadata stamp to avoid bloat (orig={}, q0={})",
+                orig_s0 + orig_s1,
+                q0_hdr.file_len
+            );
+        }
+    }
 }

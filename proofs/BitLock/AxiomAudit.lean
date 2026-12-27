@@ -5,8 +5,8 @@ Copyright (c) 2026 BitLock Maintainers & Contributors
 /-
   BitLock.AxiomAudit
   =============================
-  Comprehensive `#print axioms` audit over all `810` unique audited theorems
-  (`792` strictly subset of `{propext, Classical.choice, Quot.sound}` + `18` zero-axiom)
+  Comprehensive `#print axioms` audit over all `825` unique audited theorems
+  (`806` strictly subset of `{propext, Classical.choice, Quot.sound}` + `19` zero-axiom)
   across all `36` directly imported `BitLock` proof modules (plus `4` `Rdna4*` submodules
   imported transitively by `Rdna4RuntimeAndSubformats`, totaling `41` `.lean` files in
   `proofs/BitLock/` including `AxiomAudit`), certifying `0` `sorryAx`, `0` custom `axiom`
@@ -67,7 +67,7 @@ import BitLock.Qwen4HcSpec
 import BitLock.Qwen4PleSpec
 import BitLock.Qwen4QsaSpec
 import BitLock.Qwen4Nvfp4KvAndYarnSpec
-import BitLock.Qwen4SpecAndSamplingSpec
+import BitLock.UniversalStochasticSamplingSpec
 import BitLock.Qwen4VisionPosEmbedQ30
 
 /-! ## 1. Primary Deliverable Theorems (`SPEC.md` & BitLock Contracts) -/
@@ -926,16 +926,31 @@ import BitLock.Qwen4VisionPosEmbedQ30
 #print axioms BitLock.Qwen4Nvfp4KvAndYarnSpec.nvfp4_kv_quant_zero_div_midpoint_tie_even_and_ue4m3_no_nan_exact
 #print axioms BitLock.Qwen4Nvfp4KvAndYarnSpec.nvfp4_kv_qk_dot_i32_block_and_sticky_i64_merge_no_overflow
 #print axioms BitLock.Qwen4Nvfp4KvAndYarnSpec.nvfp4_kv_soa_148_mtp_ring_and_1m_u64_offsets_exact
-#print axioms BitLock.Qwen4SpecAndSamplingSpec.exact_funnel_topk_zero_divergence
-#print axioms BitLock.Qwen4SpecAndSamplingSpec.exact_funnel_topk_zero_threshold_keeps_all
-#print axioms BitLock.Qwen4SpecAndSamplingSpec.exact_funnel_topk_rep_penalty_preservation
-#print axioms BitLock.Qwen4SpecAndSamplingSpec.speculative_rejection_sampling_distribution_exact
-#print axioms BitLock.Qwen4SpecAndSamplingSpec.q30_argmax_remainder_exact
-#print axioms BitLock.Qwen4SpecAndSamplingSpec.q30_accept_cross_mul_fits_u64
-#print axioms BitLock.Qwen4SpecAndSamplingSpec.spec_tree_point_mass_cascade_exact
-#print axioms BitLock.Qwen4SpecAndSamplingSpec.spec_tree_cascade_step_cancellation
-#print axioms BitLock.Qwen4SpecAndSamplingSpec.spec_rng_counter_injective
-#print axioms BitLock.Qwen4SpecAndSamplingSpec.spec_rng_counter_fits_u64
+#print axioms BitLock.UniversalStochasticSamplingSpec.exact_funnel_topk_zero_divergence
+#print axioms BitLock.UniversalStochasticSamplingSpec.exact_funnel_topk_zero_threshold_keeps_all
+#print axioms BitLock.UniversalStochasticSamplingSpec.exact_funnel_topk_rep_penalty_preservation
+#print axioms BitLock.UniversalStochasticSamplingSpec.exact_funnel_mixed_buffer_topk_exact
+#print axioms BitLock.UniversalStochasticSamplingSpec.unseen_witness_downward_penalty_mixed_topk_exact
+#print axioms BitLock.UniversalStochasticSamplingSpec.monotone_penalty_interval_topk_zero_divergence
+#print axioms BitLock.UniversalStochasticSamplingSpec.fiber_perm_bijection_topk_invariance
+#print axioms BitLock.UniversalStochasticSamplingSpec.fp32_mul_add_half_odd_int_corruption_counterexample
+#print axioms BitLock.UniversalStochasticSamplingSpec.fp32ProbToQ30Rne_exp96_boundary_exact
+#print axioms BitLock.UniversalStochasticSamplingSpec.rneShiftRight_nearest_even_spec
+#print axioms BitLock.UniversalStochasticSamplingSpec.fp32ProbToQ30Rne_subnormal_cutoff_zero
+#print axioms BitLock.UniversalStochasticSamplingSpec.fp32ProbToQ30Rne_bounds
+#print axioms BitLock.UniversalStochasticSamplingSpec.post_exp_q30_topk_breaks_exact_funnel_counterexample
+#print axioms BitLock.UniversalStochasticSamplingSpec.tie_safe_topk_topp_tie_count_exact
+#print axioms BitLock.UniversalStochasticSamplingSpec.uvec2_16bit_limb_subgroup_sum_no_overflow_and_exact
+#print axioms BitLock.UniversalStochasticSamplingSpec.cdf_shl30_gt_iff_u32_gt_shr30_exact
+#print axioms BitLock.UniversalStochasticSamplingSpec.parallel_tiled_cdf_draw_exact
+#print axioms BitLock.UniversalStochasticSamplingSpec.speculative_rejection_sampling_distribution_exact
+#print axioms BitLock.UniversalStochasticSamplingSpec.q30_argmax_remainder_exact
+#print axioms BitLock.UniversalStochasticSamplingSpec.q30_recip_q60_one_step_exact
+#print axioms BitLock.UniversalStochasticSamplingSpec.q30_accept_cross_mul_fits_u64
+#print axioms BitLock.UniversalStochasticSamplingSpec.spec_tree_point_mass_cascade_exact
+#print axioms BitLock.UniversalStochasticSamplingSpec.spec_tree_cascade_step_cancellation
+#print axioms BitLock.UniversalStochasticSamplingSpec.universal_rng_counter_words_fit_u32_and_u64
+#print axioms BitLock.UniversalStochasticSamplingSpec.universal_rng_counter_injective
 #print axioms BitLock.Qwen4VisionPosEmbedQ30.interpAxisQ30_frac_le
 #print axioms BitLock.Qwen4VisionPosEmbedQ30.interpAxisQ30_identity
 #print axioms BitLock.Qwen4VisionPosEmbedQ30.bilinearWeightsQ30_sum_eq_q30

@@ -1,309 +1,392 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 BitLock Maintainers & Contributors
 //
-// Exact Stochastic Speculative Verify, Rejection Sampling, EOS Truncation & KV Rollback
+// Universal Pure-Integer Workgroup-Parallel Stochastic Speculative Verify, Rejection Sampling,
+// Multi-EOS Truncation, Commit-Only History Update & Zero-Copy KV Rollback
 // (`gpu_vulkan/backbone/spec_verify_reject_and_kv_rollback.comp`)
-//   - Single `.comp` source compiled to `_full.spv` and `_core13.spv` (`SpecId 0..5`).
-//   - Pure integer `uvec2` arithmetic (`0 OpTypeFloat`, `0 OpCapability Int64`, `0 u128`, `0 OpUDiv/OpUMod`).
-//   - Exact stateless `SplitMix64` RNG with disjoint 64-bit counter layout matching
-//     `engine/src/common/prng.rs` bit-for-bit (`spec_rng_counter_injective`).
-//   - Backed formally by Lean 4 theorems (`Qwen4SpecAndSamplingSpec.lean`):
-//       * `speculative_rejection_sampling_distribution_exact` (mode 0: linear Leviathan/Chen)
-//       * `spec_tree_point_mass_cascade_exact` (mode 1: multi-branch without-replacement cascade)
-//       * `q30_accept_cross_mul_fits_u64` (both sides strictly `<= 2^60 < 2^64`)
-//   - Guards `if (n_adv > 0u)` before swapping GDN conv ping-pong parity (`L1` / `r9700:4767`).
-//   - Enforces EOS stop-token truncation and commit-only `atomicOr` on `seen_token_bitmap_buf`.
 //
-// Used by: stochastic MTP / tree / n-gram speculative decode (`§6.4`, `S6`).
-// Calls:   `common_types.glsl`.
+// What this shader computes:
+//   - Handles both direct N = 1 sampling commits (`burst_draft_k == 0`, including Prefill `first_tok`,
+//     Eager `N = 1`, and 2-deep graphed `N = 1` ring) and coupled self-speculative bursts
+//     (`burst_draft_k in {3, 7, 15, 31}` -> Verify `N = K + 1`) from one static 32 B push-constant
+//     ABI reading all per-request parameters from the 128 B GPU-resident `SamplingControlBlock`.
+//   - Executes Leviathan/Chen acceptance trials `u_accept * q_draft < p_target * 2^30` on
+//     `SAMPLING_RNG_STREAM_VERIFY_ACCEPT` at canonical `abs_pos = kv_len + 1 + step`, followed by
+//     a coalesced uint32 tile-walk workgroup-parallel residual/bonus CDF draw (`<= 256` lanes,
+//     `0 subgroupShuffle`, `0 subgroupInclusiveAdd`, 100% invariant across `SG in {8..128}`).
+//   - Commits accepted + bonus tokens strictly up to multi-EOS (`eos_token_ids[0..eos_count]`) or
+//     `request_max_new_tokens`, updates `seen_token_bitmap`, `seen_row_bitmap` (when permuted), and
+//     `recent_counts` (strictly when `SCTRL_FLAG_HAS_FREQ_PENALTY` is set), swaps GDN conv parity
+//     strictly when `emitted > 0`, and updates Wald-Identity EMA + `low_accept_cooldown` probe state.
+//
+// Why its math is exact:
+//   - 100% pure integer (`0 OpTypeFloat`, `0 OpCapability Int64`, `0 OpUDiv/OpUMod`, `0 u128`).
+//   - Formally backed in `proofs/BitLock/UniversalStochasticSamplingSpec.lean` by:
+//       * `speculative_rejection_sampling_distribution_exact`
+//       * `q30_accept_cross_mul_fits_u64`
+//       * `cdf_shl30_gt_iff_u32_gt_shr30_exact`
+//       * `parallel_tiled_cdf_draw_exact`
+//       * `universal_rng_counter_injective`
+//
+// Used by: `engine/src/next_gen_runtime/stochastic_sampling.rs::record_spec_verify_reject_and_kv_rollback`.
+// Calls:   `gpu_vulkan/common/stochastic_verify_common.glsl`,
+//          `gpu_vulkan/common/stochastic_verify_buffers_common.glsl`.
 #version 460
 #extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
 #extension GL_EXT_control_flow_attributes : require
 
-#include "common_types.glsl"
+#include "stochastic_verify_common.glsl"
 
 BITLOCK_VK_DECLARE_LOCAL_SIZE_1D();
 
-const uint VERIFY_Q30_ONE          = 1u << 30u;
-const uint VERIFY_MODE_COUPLED     = 0u;
-const uint VERIFY_MODE_TREE_POINT  = 1u;
-const uint VERIFY_STREAM_DRAFT     = 1u;
-const uint VERIFY_STREAM_ACCEPT    = 2u;
-const uint VERIFY_STREAM_RESID     = 3u;
-
-const uint SPEC_OFF_KV_LEN              = 0u;
-const uint SPEC_OFF_LAST_ACCEPTED       = 2u;
-const uint SPEC_OFF_EMA_ACCEPT_Q8       = 3u;
-const uint SPEC_OFF_GENERATED_COUNT     = 5u;
-const uint SPEC_OFF_EOS_HIT             = 6u;
-const uint SPEC_OFF_DRAFT_TOKENS_BASE   = 7u;
-const uint SPEC_STATE_WORDS_U32         = 40u;
-
-layout(push_constant) uniform SpecVerifyRejectPush {
+// Static 32 B push-constant block (100% request- and burst-invariant for pre-recorded graphs).
+layout(push_constant) uniform StochasticVerifyPushConstants {
     uint vocab_size;
     uint row_stride_u32;
-    uint draft_k;
-    uint mode;
-    uint eos_token_id;
-    uint max_new_tokens;
-    uint rng_seed_lo;
-    uint rng_seed_hi;
-    uint abs_pos;
-    uint gdn_conv_parity_word_off;
-    uint ema_cfg_packed;
-    uint n_children_cur;
+    uint burst_draft_k;            // 0, 3, 7, 15, 31 (or 0xFFFFFFFFu -> spec_buf.active_draft_k)
+    uint max_ring_tokens;          // spec_bufs.max_output_tokens
+    uint sampling_ctrl_word_off;   // static offset of 128 B SamplingControlBlock in spec_buf
+    uint threshold_cfg_packed;     // SpecThresholdConfig::pack_u32
+    uint gdn_conv_parity_word_off; // 0u on standard/MoE decoders; non-zero on qwen4_exp
+    uint reserved_zero;
 } pc;
 
-layout(std430, binding = 0) readonly buffer TargetProbsQ30Buf { uint data[]; } target_p;
-layout(std430, binding = 1) readonly buffer DraftProbsQ30Buf  { uint data[]; } draft_q;
-layout(std430, binding = 2) readonly buffer TreeChildrenBuf   { uint data[]; } tree_children;
-layout(std430, binding = 3) buffer          SeenBitmapBuf     { uint data[]; } seen_bitmap;
+// 5 active SSBOs (`0` unused bindings; inactive slots safely bind 256 B `dummy_binding()`).
+layout(std430, binding = 0) readonly buffer TargetProbsQ30Buf { uint data[]; } target_probs_q30;
+layout(std430, binding = 1) readonly buffer DraftProbsQ30Buf  { uint data[]; } draft_probs_q30;
+layout(std430, binding = 2) buffer          RecentCountsBuf   { uint data[]; } recent_counts;
+layout(std430, binding = 3) readonly buffer InvFiberPermBuf   { uint data[]; } inv_fiber_perm;
 layout(std430, binding = 4) buffer          SpecControlBuf    { uint data[]; } spec_buf;
 
-// Pure 32-bit emulated 64x64->low64 unsigned multiply (0 Int64, Core13-safe).
-uvec2 u64_mul_lo(uvec2 a, uvec2 b) {
-    uint hi0, lo0;
-    umulExtended(a.x, b.x, hi0, lo0);
-    uint hi_cross = a.x * b.y + a.y * b.x;
-    return uvec2(lo0, hi0 + hi_cross);
-}
+// Shared LDS (`shared_subgroup_sum`, `shared_winning_tile_weights[SpecId 5]`, `shared_tile_sum_or_winner`)
+// + single-definition `is_eos_token`, `commit_token_history`, and `verify_cdf_reduce_and_pick_tile`.
+// Total LDS <= 1,316 B (<= 16,384 B cap across SG in {8, 16, 32, 64, 128}, WG <= 256).
+#include "stochastic_verify_buffers_common.glsl"
 
-// Pure 32-bit emulated 64x32->64 unsigned multiply (`a * b < 2^64` guaranteed in Q30 domain).
-uvec2 u64_mul_u32_lo(uvec2 a, uint b) {
-    uint hi0, lo0;
-    umulExtended(a.x, b, hi0, lo0);
-    return uvec2(lo0, hi0 + a.y * b);
-}
+shared uint shared_subgroup_last_tok[BITLOCK_VK_SPEC_SG_RED_SLOTS];
+shared uint shared_decision[6];   // [0]=accepted, [1]=need_draw, [2]=is_residual, [3]=row_off, [4]=uniform_q30, [5]=hit_eos
+shared uint shared_draw_state[2]; // [0]=total_mass_q30, [1]=fallback_last_tok
 
-uvec2 u64_shl30(uint v) {
-    return uvec2(v << 30u, v >> 2u);
-}
+uint parallel_cdf_draw_q30(
+    uint vocab_size,
+    uint row_off,
+    bool use_residual_init,
+    uint uniform_q30,
+    uint lid,
+    uint wg_size
+) {
+    bool use_residual = use_residual_init;
+    uint total_mass_q30 = SAMPLING_Q30_ONE;
+    uint fallback_last_tok = 0u;
 
-bool u64_lt(uvec2 a, uvec2 b) {
-    return (a.y < b.y) || ((a.y == b.y) && (a.x < b.x));
-}
-
-bool u64_gt(uvec2 a, uvec2 b) {
-    return (a.y > b.y) || ((a.y == b.y) && (a.x > b.x));
-}
-
-uvec2 u64_add(uvec2 a, uvec2 b) {
-    uint c;
-    uint lo = uaddCarry(a.x, b.x, c);
-    return uvec2(lo, a.y + b.y + c);
-}
-
-uvec2 u64_sub(uvec2 a, uvec2 b) {
-    uint br;
-    uint lo = usubBorrow(a.x, b.x, br);
-    return uvec2(lo, a.y - b.y - br);
-}
-
-uvec2 u64_shr(uvec2 a, uint sh) {
-    return uvec2((a.x >> sh) | (a.y << (32u - sh)), a.y >> sh);
-}
-
-// Exact Stafford Mix13 finalizer matching `engine/src/common/prng.rs::splitmix64_hash`.
-uvec2 splitmix64_hash_uvec2(uvec2 word) {
-    uvec2 z = word ^ u64_shr(word, 30u);
-    z = u64_mul_lo(z, uvec2(0x1CE4E5B9u, 0xBF58476Du));
-    z = z ^ u64_shr(z, 27u);
-    z = u64_mul_lo(z, uvec2(0x133111EBu, 0x94D049BBu));
-    return z ^ u64_shr(z, 31u);
-}
-
-// Disjoint 64-bit counter matching `encode_spec_rng_counter` (`spec_rng_counter_injective`).
-uint spec_rng_uniform_q30(uint abs_pos, uint branch_idx, uint token_id, uint stream_tag) {
-    uint c_lo = (abs_pos & 0x000FFFFFu) | ((branch_idx & 0x0Fu) << 20u);
-    uint c_hi = ((token_id & 0x0003FFFFu) << 8u) | ((stream_tag & 0x07u) << 29u);
-    uvec2 h = splitmix64_hash_uvec2(uvec2(pc.rng_seed_lo ^ c_lo, pc.rng_seed_hi ^ c_hi));
-    return h.y >> 2u;
-}
-
-void mark_seen_token(uint tok) {
-    if (tok < pc.vocab_size) {
-        atomicOr(seen_bitmap.data[tok >> 5u], 1u << (tok & 31u));
-    }
-}
-
-uint sample_residual_coupled(uint row_off, uint u_resid_q30, uint fallback_tok) {
-    uint V = pc.vocab_size;
-    uvec2 z_res = uvec2(0u, 0u);
-    for (uint v = 0u; v < V; ++v) {
-        uint pv = target_p.data[row_off + v];
-        uint qv = draft_q.data[row_off + v];
-        if (pv > qv) {
-            z_res = u64_add(z_res, uvec2(pv - qv, 0u));
-        }
-    }
-    if ((z_res.x | z_res.y) == 0u) {
-        return fallback_tok;
-    }
-    uvec2 rhs = u64_mul_u32_lo(z_res, u_resid_q30);
-    uvec2 cum = uvec2(0u, 0u);
-    uint last_v = fallback_tok;
-    for (uint v = 0u; v < V; ++v) {
-        uint pv = target_p.data[row_off + v];
-        uint qv = draft_q.data[row_off + v];
-        if (pv > qv) {
-            uint rv = pv - qv;
-            last_v = v;
-            cum = u64_add(cum, uvec2(rv, 0u));
-            uvec2 lhs = uvec2((cum.x << 30u), (cum.x >> 2u) | (cum.y << 30u));
-            if (u64_gt(lhs, rhs)) {
-                return v;
-            }
-        }
-    }
-    return last_v;
-}
-
-void main() {
-    if (gl_WorkGroupID.x != 0u || gl_LocalInvocationID.x != 0u) return;
-
-    uint kv_len   = spec_buf.data[SPEC_OFF_KV_LEN];
-    uint ema_q8   = spec_buf.data[SPEC_OFF_EMA_ACCEPT_Q8];
-    uint gen_cnt  = spec_buf.data[SPEC_OFF_GENERATED_COUNT];
-    uint eos_hit  = spec_buf.data[SPEC_OFF_EOS_HIT];
-    if (eos_hit != 0u || gen_cnt >= pc.max_new_tokens) return;
-
-    uint k_draft = pc.draft_k;
-    uint accepted = 0u;
-    uint emitted_bonus = 0u;
-    bool hit_eos = false;
-
-    if (pc.mode == VERIFY_MODE_COUPLED) {
-        // Mode 0: Linear coupled Leviathan/Chen rejection sampling (`L6`).
-        accepted = k_draft;
+    if (use_residual) {
+        uint local_sum = 0u;
+        uint local_last_plus1 = 0u;
         [[dont_unroll]]
-        for (uint step = 0u; step < k_draft; ++step) {
-            uint row_off = step * pc.row_stride_u32;
-            uint d_tok = spec_buf.data[SPEC_OFF_DRAFT_TOKENS_BASE + 1u + step];
-            uint p_d = (d_tok < pc.vocab_size) ? target_p.data[row_off + d_tok] : 0u;
-            uint q_d = (d_tok < pc.vocab_size) ? draft_q.data[row_off + d_tok] : 0u;
-            uint u_acc = spec_rng_uniform_q30(pc.abs_pos + step, 0u, d_tok, VERIFY_STREAM_ACCEPT);
-            uvec2 lhs = u64_mul_u32_lo(uvec2(q_d, 0u), u_acc);
-            uvec2 rhs = u64_shl30(p_d);
-            if (!u64_lt(lhs, rhs)) {
-                accepted = step;
-                uint u_res = spec_rng_uniform_q30(pc.abs_pos + step, 0u, d_tok, VERIFY_STREAM_RESID);
-                emitted_bonus = sample_residual_coupled(row_off, u_res, d_tok);
-                break;
-            }
-            if (d_tok == pc.eos_token_id) {
-                accepted = step + 1u;
-                hit_eos = true;
-                break;
+        for (uint token_idx = lid; token_idx < vocab_size; token_idx += wg_size) {
+            uint target_prob = target_probs_q30.data[row_off + token_idx];
+            uint draft_prob = draft_probs_q30.data[row_off + token_idx];
+            if (target_prob > draft_prob) {
+                local_sum += (target_prob - draft_prob);
+                local_last_plus1 = token_idx + 1u;
             }
         }
-        if (!hit_eos && accepted == k_draft) {
-            uint bonus_off = k_draft * pc.row_stride_u32;
-            uint u_pick = spec_rng_uniform_q30(pc.abs_pos + k_draft, 0u, 0u, 0u);
-            uvec2 cum = uvec2(0u, 0u);
-            uint picked = 0u;
-            for (uint v = 0u; v < pc.vocab_size; ++v) {
-                uint pv = target_p.data[bonus_off + v];
-                if (pv == 0u) continue;
-                picked = v;
-                cum = u64_add(cum, uvec2(pv, 0u));
-                if (cum.x > u_pick) break;
-            }
-            emitted_bonus = picked;
+        uint sg_sum = subgroupAdd(local_sum);
+        uint sg_last_plus1 = subgroupMax(local_last_plus1);
+        if (subgroupElect()) {
+            shared_subgroup_sum[gl_SubgroupID] = sg_sum;
+            shared_subgroup_last_tok[gl_SubgroupID] = sg_last_plus1;
         }
-    } else {
-        // Mode 1: Single-step multi-branch without-replacement point-mass cascade (`L6`).
-        uint n_ch = min(pc.n_children_cur, 8u);
-        uvec2 r_mass = uvec2(VERIFY_Q30_ONE, 0u);
-        bool matched = false;
-        [[dont_unroll]]
-        for (uint b = 0u; b < n_ch; ++b) {
-            uint c_tok = tree_children.data[b];
-            uint p_c = (c_tok < pc.vocab_size) ? target_p.data[c_tok] : 0u;
-            uint u_b = spec_rng_uniform_q30(pc.abs_pos, b, c_tok, VERIFY_STREAM_ACCEPT);
-            uvec2 lhs = u64_mul_u32_lo(r_mass, u_b);
-            uvec2 rhs = u64_shl30(p_c);
-            if (u64_lt(lhs, rhs)) {
-                accepted = 1u;
-                spec_buf.data[SPEC_OFF_DRAFT_TOKENS_BASE + 1u] = c_tok;
-                matched = true;
-                if (c_tok == pc.eos_token_id) hit_eos = true;
-                break;
+        barrier();
+        if (lid == 0u) {
+            uint residual_mass_q30 = 0u;
+            uint max_last_plus1 = 0u;
+            [[dont_unroll]]
+            for (uint sg_idx = 0u; sg_idx < gl_NumSubgroups; ++sg_idx) {
+                residual_mass_q30 += shared_subgroup_sum[sg_idx];
+                max_last_plus1 = max(max_last_plus1, shared_subgroup_last_tok[sg_idx]);
             }
-            r_mass = u64_sub(r_mass, uvec2(p_c, 0u));
-            if ((r_mass.x | r_mass.y) == 0u) {
-                accepted = 1u;
-                spec_buf.data[SPEC_OFF_DRAFT_TOKENS_BASE + 1u] = c_tok;
-                matched = true;
-                break;
-            }
+            shared_draw_state[0] = residual_mass_q30;
+            shared_draw_state[1] = (max_last_plus1 > 0u) ? (max_last_plus1 - 1u) : 0u;
         }
-        if (!matched) {
-            uint u_res = spec_rng_uniform_q30(pc.abs_pos, 0u, 0u, VERIFY_STREAM_RESID);
-            uvec2 rhs = u64_mul_u32_lo(r_mass, u_res);
-            uvec2 cum = uvec2(0u, 0u);
-            uint picked = 0u;
-            for (uint v = 0u; v < pc.vocab_size; ++v) {
-                bool excluded = false;
-                for (uint b = 0u; b < n_ch; ++b) {
-                    if (tree_children.data[b] == v) { excluded = true; break; }
-                }
-                if (excluded) continue;
-                uint pv = target_p.data[v];
-                if (pv == 0u) continue;
-                picked = v;
-                cum = u64_add(cum, uvec2(pv, 0u));
-                uvec2 lhs = uvec2((cum.x << 30u), (cum.x >> 2u) | (cum.y << 30u));
-                if (u64_gt(lhs, rhs)) break;
-            }
-            emitted_bonus = picked;
+        barrier();
+
+        uint residual_mass_q30 = shared_draw_state[0];
+        if (residual_mass_q30 > 0u) {
+            total_mass_q30 = residual_mass_q30;
+            fallback_last_tok = shared_draw_state[1];
+        } else {
+            // Degenerate zero-residual fallback: sample directly from normalized target_probs_q30.
+            use_residual = false;
+            total_mass_q30 = SAMPLING_Q30_ONE;
         }
     }
 
-    // Commit accepted tokens + bonus strictly up to EOS / max_new_tokens, updating seen bitmap.
-    uint emitted = 0u;
+    uint threshold_u32 = compute_cdf_threshold_u32(total_mass_q30, uniform_q30);
+    uint running_cum = 0u;
+    uint picked_token = fallback_last_tok;
+
     [[dont_unroll]]
-    for (uint i = 0u; i < accepted; ++i) {
-        if (gen_cnt >= pc.max_new_tokens) break;
-        uint tok = spec_buf.data[SPEC_OFF_DRAFT_TOKENS_BASE + 1u + i];
-        spec_buf.data[SPEC_STATE_WORDS_U32 + gen_cnt] = tok;
-        mark_seen_token(tok);
-        gen_cnt += 1u;
-        emitted += 1u;
-        if (tok == pc.eos_token_id) {
-            eos_hit = 1u;
+    for (uint tile_base = 0u; tile_base < vocab_size; tile_base += wg_size) {
+        uint token_idx = tile_base + lid;
+        uint weight_q30 = 0u;
+        if (token_idx < vocab_size) {
+            uint target_prob = target_probs_q30.data[row_off + token_idx];
+            if (use_residual) {
+                uint draft_prob = draft_probs_q30.data[row_off + token_idx];
+                weight_q30 = (target_prob > draft_prob) ? (target_prob - draft_prob) : 0u;
+            } else {
+                weight_q30 = target_prob;
+            }
+        }
+
+        uint tile_winner = fallback_last_tok;
+        if (verify_cdf_reduce_and_pick_tile(
+            weight_q30, tile_base, vocab_size, wg_size, lid,
+            threshold_u32, fallback_last_tok, running_cum, tile_winner
+        )) {
+            picked_token = tile_winner;
             break;
         }
     }
-    if (eos_hit == 0u && !hit_eos && gen_cnt < pc.max_new_tokens) {
-        spec_buf.data[SPEC_STATE_WORDS_U32 + gen_cnt] = emitted_bonus;
-        mark_seen_token(emitted_bonus);
-        gen_cnt += 1u;
-        emitted += 1u;
-        if (emitted_bonus == pc.eos_token_id) eos_hit = 1u;
+
+    return picked_token;
+}
+
+void main() {
+    if (gl_WorkGroupID.x != 0u) return;
+
+    uint lid = gl_LocalInvocationID.x;
+    uint wg_size = BITLOCK_VK_SPEC_LOCAL_SIZE_X;
+    uint vocab_size = pc.vocab_size;
+    uint ctrl_base = pc.sampling_ctrl_word_off;
+
+    // Workgroup-uniform guard against post-EOS / post-limit queued submissions in 2-deep ring.
+    uint gen_cnt = spec_buf.data[SPEC_OFF_GENERATED_COUNT];
+    uint eos_hit = spec_buf.data[SPEC_OFF_EOS_HIT];
+    uint req_max = spec_buf.data[ctrl_base + SCTRL_OFF_REQUEST_MAX_TOKENS];
+    uint max_gen = min(req_max, pc.max_ring_tokens);
+    if (eos_hit != 0u || gen_cnt >= max_gen || vocab_size == 0u) return;
+
+    uint kv_len = spec_buf.data[SPEC_OFF_KV_LEN];
+    uint k_draft = (pc.burst_draft_k != 0xFFFFFFFFu)
+                 ? pc.burst_draft_k
+                 : spec_buf.data[SPEC_OFF_ACTIVE_DRAFT_K];
+
+    // Phase 1 (lane 0): run prefix coupled Leviathan/Chen acceptance trials and decide CDF draw.
+    if (lid == 0u) {
+        uint seed_lo = spec_buf.data[ctrl_base + SCTRL_OFF_RNG_SEED_LO];
+        uint seed_hi = spec_buf.data[ctrl_base + SCTRL_OFF_RNG_SEED_HI];
+        uint eos_count = spec_buf.data[ctrl_base + SCTRL_OFF_EOS_COUNT];
+
+        uint accepted = k_draft;
+        uint need_draw = 0u;
+        uint is_residual = 0u;
+        uint draw_row_off = 0u;
+        uint draw_uniform_q30 = 0u;
+        uint hit_eos = 0u;
+
+        if (k_draft == 0u) {
+            accepted = 0u;
+            need_draw = 1u;
+            is_residual = 0u;
+            draw_row_off = 0u;
+            draw_uniform_q30 = universal_rng_uniform_q30(
+                seed_lo, seed_hi, kv_len + 1u, 0u, 0u, SAMPLING_RNG_STREAM_TOKEN_PICK
+            );
+        } else {
+            bool rejected = false;
+            [[dont_unroll]]
+            for (uint step = 0u; step < k_draft; ++step) {
+                uint row_off = step * pc.row_stride_u32;
+                uint draft_token_id = spec_buf.data[SPEC_OFF_DRAFT_TOKENS_BASE + 1u + step];
+                uint target_prob_q30 = (draft_token_id < vocab_size)
+                                     ? target_probs_q30.data[row_off + draft_token_id]
+                                     : 0u;
+                uint draft_prob_q30 = (draft_token_id < vocab_size)
+                                    ? draft_probs_q30.data[row_off + draft_token_id]
+                                    : 0u;
+                uint abs_pos = kv_len + 1u + step;
+                uint uniform_accept_q30 = universal_rng_uniform_q30(
+                    seed_lo, seed_hi, abs_pos, 0u, draft_token_id, SAMPLING_RNG_STREAM_VERIFY_ACCEPT
+                );
+                uvec2 lhs = uvec2_mul_u32_u32(draft_prob_q30, uniform_accept_q30);
+                uvec2 rhs = verify_u64_shl30(target_prob_q30);
+                if (!uvec2_gt_u(rhs, lhs)) {
+                    accepted = step;
+                    rejected = true;
+                    if (gen_cnt + accepted < max_gen) {
+                        need_draw = 1u;
+                        is_residual = 1u;
+                        draw_row_off = row_off;
+                        draw_uniform_q30 = universal_rng_uniform_q30(
+                            seed_lo, seed_hi, abs_pos, 0u, draft_token_id, SAMPLING_RNG_STREAM_RESIDUAL_PICK
+                        );
+                    }
+                    break;
+                }
+                if (is_eos_token(draft_token_id, ctrl_base, eos_count)) {
+                    accepted = step + 1u;
+                    hit_eos = 1u;
+                    break;
+                }
+            }
+            if (!rejected && hit_eos == 0u && (gen_cnt + accepted < max_gen)) {
+                need_draw = 1u;
+                is_residual = 0u;
+                draw_row_off = k_draft * pc.row_stride_u32;
+                draw_uniform_q30 = universal_rng_uniform_q30(
+                    seed_lo, seed_hi, kv_len + 1u + k_draft, 0u, 0u, SAMPLING_RNG_STREAM_TOKEN_PICK
+                );
+            }
+        }
+
+        shared_decision[0] = accepted;
+        shared_decision[1] = need_draw;
+        shared_decision[2] = is_residual;
+        shared_decision[3] = draw_row_off;
+        shared_decision[4] = draw_uniform_q30;
+        shared_decision[5] = hit_eos;
+    }
+    barrier();
+
+    // Phase 2 (all lanes): workgroup-parallel coalesced uint32 tile-walk CDF draw if needed.
+    uint emitted_bonus = 0u;
+    if (shared_decision[1] != 0u) {
+        emitted_bonus = parallel_cdf_draw_q30(
+            vocab_size,
+            shared_decision[3],
+            shared_decision[2] != 0u,
+            shared_decision[4],
+            lid,
+            wg_size
+        );
     }
 
-    // Guard GDN conv ping-pong parity swap strictly on `n_adv > 0` (`L1` / `r9700:4767`).
-    uint n_adv = emitted;
-    if (n_adv > 0u && pc.gdn_conv_parity_word_off != 0u) {
+    // Phase 3 (lane 0): commit tokens up to EOS/limit, update history, KV rollback & Wald-EMA.
+    if (lid != 0u) return;
+
+    uint accepted = shared_decision[0];
+    bool hit_eos = (shared_decision[5] != 0u);
+    uint ctrl_flags = spec_buf.data[ctrl_base + SCTRL_OFF_CONTROL_FLAGS];
+    uint eos_count = spec_buf.data[ctrl_base + SCTRL_OFF_EOS_COUNT];
+    uint seen_tok_bitmap_off = spec_buf.data[ctrl_base + SCTRL_OFF_SEEN_TOK_BITMAP_OFF];
+    uint seen_row_bitmap_off = spec_buf.data[ctrl_base + SCTRL_OFF_SEEN_ROW_BITMAP_OFF];
+
+    uint ema_q8 = spec_buf.data[SPEC_OFF_EMA_ACCEPT_Q8];
+    uint cooldown = spec_buf.data[SPEC_OFF_LOW_ACCEPT_COOLDOWN];
+    uint next_draft_k = (k_draft == 0u) ? spec_buf.data[SPEC_OFF_ACTIVE_DRAFT_K] : k_draft;
+
+    uint cfg_packed = pc.threshold_cfg_packed;
+    uint threshold_k3_q8  = (cfg_packed != 0u) ? (cfg_packed & 0xFFu)          : 196u;
+    uint threshold_k7_q8  = (cfg_packed != 0u) ? ((cfg_packed >> 8u) & 0xFFu)  : 230u;
+    uint threshold_k15_q8 = (cfg_packed != 0u) ? ((cfg_packed >> 16u) & 0xFFu) : 242u;
+    uint cooldown_base    = (cfg_packed != 0u) ? (cfg_packed >> 24u)           : 16u;
+    if (cooldown_base == 0u) cooldown_base = 16u;
+
+    uint emitted = 0u;
+    if (k_draft == 0u) {
+        // Direct N = 1 commit (always writes draft_tokens[0] = emitted_bonus, even on EOS).
+        spec_buf.data[SPEC_STATE_WORDS_U32 + gen_cnt] = emitted_bonus;
+        commit_token_history(emitted_bonus, vocab_size, ctrl_flags, seen_tok_bitmap_off, seen_row_bitmap_off);
+        gen_cnt += 1u;
+        emitted = 1u;
+        if (is_eos_token(emitted_bonus, ctrl_base, eos_count)) {
+            eos_hit = 1u;
+        }
+        kv_len += 1u;
+        spec_buf.data[SPEC_OFF_DRAFT_TOKENS_BASE + 0u] = emitted_bonus;
+        spec_buf.data[SPEC_OFF_LAST_ACCEPTED] = 0u;
+
+        if (cooldown > 0u && cooldown != SPEC_COOLDOWN_PROBE_ACTIVE) {
+            cooldown -= 1u;
+            if (cooldown == 0u) {
+                next_draft_k = 3u;
+                cooldown = SPEC_COOLDOWN_PROBE_ACTIVE;
+            }
+        }
+    } else {
+        [[dont_unroll]]
+        for (uint step_idx = 0u; step_idx < accepted; ++step_idx) {
+            if (gen_cnt >= max_gen) break;
+            uint accepted_tok = spec_buf.data[SPEC_OFF_DRAFT_TOKENS_BASE + 1u + step_idx];
+            spec_buf.data[SPEC_STATE_WORDS_U32 + gen_cnt] = accepted_tok;
+            commit_token_history(accepted_tok, vocab_size, ctrl_flags, seen_tok_bitmap_off, seen_row_bitmap_off);
+            gen_cnt += 1u;
+            emitted += 1u;
+            if (is_eos_token(accepted_tok, ctrl_base, eos_count)) {
+                eos_hit = 1u;
+                break;
+            }
+        }
+        if (eos_hit == 0u && !hit_eos && gen_cnt < max_gen) {
+            spec_buf.data[SPEC_STATE_WORDS_U32 + gen_cnt] = emitted_bonus;
+            commit_token_history(emitted_bonus, vocab_size, ctrl_flags, seen_tok_bitmap_off, seen_row_bitmap_off);
+            gen_cnt += 1u;
+            emitted += 1u;
+            if (is_eos_token(emitted_bonus, ctrl_base, eos_count)) {
+                eos_hit = 1u;
+            }
+        }
+
+        kv_len += emitted;
+        uint last_tok = (emitted > 0u)
+                      ? spec_buf.data[SPEC_STATE_WORDS_U32 + gen_cnt - 1u]
+                      : emitted_bonus;
+        spec_buf.data[SPEC_OFF_DRAFT_TOKENS_BASE + 0u] = last_tok;
+        spec_buf.data[SPEC_OFF_LAST_ACCEPTED] = accepted;
+
+        if (cooldown == SPEC_COOLDOWN_PROBE_ACTIVE) {
+            if (accepted >= 3u) {
+                ema_q8 = threshold_k7_q8;
+                cooldown = 0u;
+                next_draft_k = 7u;
+            } else if (accepted == 2u && threshold_k3_q8 <= 200u) {
+                ema_q8 = min(threshold_k3_q8 + 6u, 256u);
+                cooldown = 0u;
+                next_draft_k = 3u;
+            } else {
+                ema_q8 = (threshold_k3_q8 > 16u) ? (threshold_k3_q8 - 16u) : 0u;
+                next_draft_k = 0u;
+                cooldown = cooldown_base + 8u;
+            }
+        } else {
+            uint clamped_ema_q8 = min(ema_q8, 256u);
+            uint acc_eff = min(accepted, 15u);
+            uint observed_trials = min(
+                hit_eos ? acc_eff : ((accepted < k_draft) ? (acc_eff + 1u) : min(k_draft, 15u)),
+                15u
+            );
+            if (observed_trials > 0u) {
+                ema_q8 = ((16u - observed_trials) * clamped_ema_q8 + (acc_eff << 8u) + 8u) >> 4u;
+            }
+
+            if (ema_q8 >= 248u && k_draft >= 15u && accepted >= 15u) {
+                next_draft_k = 31u;
+            } else if (ema_q8 >= threshold_k15_q8) {
+                next_draft_k = 15u;
+            } else if (ema_q8 >= threshold_k7_q8) {
+                next_draft_k = 7u;
+            } else if (ema_q8 >= threshold_k3_q8) {
+                next_draft_k = 3u;
+            } else {
+                next_draft_k = 0u;
+                cooldown = cooldown_base;
+            }
+        }
+    }
+
+    // Guard GDN conv ping-pong parity swap strictly on `emitted > 0u`.
+    if (emitted > 0u && pc.gdn_conv_parity_word_off != 0u) {
         spec_buf.data[pc.gdn_conv_parity_word_off] ^= 1u;
     }
 
-    // Zero-copy KV rollback & anchor update.
-    kv_len += emitted;
-    uint last_tok = (emitted > 0u) ? spec_buf.data[SPEC_STATE_WORDS_U32 + gen_cnt - 1u] : emitted_bonus;
-    spec_buf.data[SPEC_OFF_DRAFT_TOKENS_BASE + 0u] = last_tok;
-    spec_buf.data[SPEC_OFF_LAST_ACCEPTED] = accepted;
-
-    // Order-invariant Wald-Identity EMA update (`wave112_spec_wald_ema_exact`).
-    uint clamped_ema = min(ema_q8, 256u);
-    uint acc_eff = min(accepted, 15u);
-    uint obs = min((accepted < k_draft) ? (acc_eff + 1u) : min(k_draft, 15u), 15u);
-    if (obs > 0u) {
-        ema_q8 = ((16u - obs) * clamped_ema + (acc_eff << 8u) + 8u) >> 4u;
-    }
-
-    spec_buf.data[SPEC_OFF_KV_LEN]          = kv_len;
-    spec_buf.data[SPEC_OFF_EMA_ACCEPT_Q8]   = ema_q8;
-    spec_buf.data[SPEC_OFF_GENERATED_COUNT] = gen_cnt;
-    spec_buf.data[SPEC_OFF_EOS_HIT]         = eos_hit;
+    spec_buf.data[SPEC_OFF_KV_LEN]              = kv_len;
+    spec_buf.data[SPEC_OFF_ACTIVE_DRAFT_K]      = next_draft_k;
+    spec_buf.data[SPEC_OFF_EMA_ACCEPT_Q8]       = ema_q8;
+    spec_buf.data[SPEC_OFF_LOW_ACCEPT_COOLDOWN] = cooldown;
+    spec_buf.data[SPEC_OFF_GENERATED_COUNT]     = gen_cnt;
+    spec_buf.data[SPEC_OFF_EOS_HIT]             = eos_hit;
 }

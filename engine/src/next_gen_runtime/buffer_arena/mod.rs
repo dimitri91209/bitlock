@@ -102,6 +102,9 @@ pub struct NextGenModelArena {
     pub shared_column_shifts: HashMap<String, Arc<VulkanDeviceBuffer>>,
     /// Optional load-time `MatrixBlockFibers` `lm_head` vocab-row permutation (`lm_head_fiber_perm_u32[V]`).
     pub lm_head_fiber_perm_buf: Option<Arc<VulkanDeviceBuffer>>,
+    /// Host copy of `lm_head_fiber_perm_u32[V]` retained at load time so stochastic scratch and
+    /// diagnostic logit unpermutation require `0` runtime D2H downloads (`Core Rule 1`).
+    pub lm_head_fiber_perm_host: Option<Arc<[u32]>>,
     /// Optional load-time `FlashProve` Ball-and-Box `lm_head` ceiling residual norms (`row_residual_norm_ceil_u16[V]`).
     pub lm_head_residual_norm_ceil_buf: Option<Arc<VulkanDeviceBuffer>>,
     /// Optional load-time `FlashProve` `lm_head` per-row common anchor exponents (`row_max_anchor_exp_u8[V]`).

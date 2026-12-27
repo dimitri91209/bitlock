@@ -83,7 +83,32 @@ Measured inside the same canonical run (`LD_LIBRARY_PATH` stripped, zero ROCm li
 
 ---
 
-## 3. Methodology & Definition of Native
+## 3. Canonical 128-Token Non-Greedy (Stochastic) Benchmark
+
+Reproduce all 9 models across all 7 source dtypes plus `Qwen3-8B` and `OLMoE-1B-7B` via [scripts/run_canonical_stochastic_benchmark.py](../scripts/run_canonical_stochastic_benchmark.py) ([benchmarks/canonical_stochastic_benchmark_results.json](../benchmarks/canonical_stochastic_benchmark_results.json), timestamp `2026-12-27T01:59:04Z`, `128` decode tokens, `64` `N=1` parity tokens, `seed = 42`):
+
+```bash
+env -u LD_LIBRARY_PATH PYTHONDONTWRITEBYTECODE=1 \
+  python3 scripts/run_canonical_stochastic_benchmark.py --output benchmarks/canonical_stochastic_benchmark_results.json
+```
+
+Checkpoints whose upstream `generation_config.json` enables non-greedy sampling (`Qwen3-8B`: `temperature = 0.6, top_p = 0.95, top_k = 20, repetition_penalty = 1`) run at their unmodified checkpoint defaults; checkpoints whose upstream configs default to greedy run at the shared non-greedy fallback (`temperature = 0.7, top_p = 0.95, top_k = 40, repetition_penalty = 1.05`). Native HF + PyTorch ROCm executes the exact same GPU-resident penalty, `top_k`, `min_p`, and `top_p` pipeline with zero intra-loop host syncs.
+
+| Model (Dtype, Format ID) | Effective Sampling | BitLock Spec (`128t`) | BitLock `N=1` | Native HF + ROCm (E / G) | Seeded `N=1` Flips (E/G, vs. Pure-Int VK) | Self-Spec Penalty Flips |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| Qwen3-8B (BF16, ID 10) | `T=0.6, p=0.95, k=20, rep=1` *(ckpt)* | **35.35 tok/s** | 16.69 tok/s | 30.79 / 30.32 tok/s | 0/64, 0/64 | 0/32 |
+| OLMoE-1B-7B (BF16, ID 10) | `T=0.7, p=0.95, k=40, rep=1.05` | **112.92 tok/s** | 86.67 tok/s | 64.22 / N/A tok/s | 0/64, 0/64 | 0/32 |
+| TinyLlama-1.1B (BF16, ID 10) | `T=0.7, p=0.95, k=40, rep=1.05` | **194.38 tok/s** | 96.37 tok/s | 124.63 / 127.89 tok/s | 0/64, 0/64 | 0/32 |
+| Pythia-410M (FP16, ID 11) | `T=0.7, p=0.95, k=40, rep=1.05` | **170.66 tok/s** | 78.70 tok/s | 139.87 / 240.49 tok/s | 0/64, 0/64 | 0/32 |
+| TinyLlama-1.1B (FP32, ID 12) | `T=0.7, p=0.95, k=40, rep=1.05` | **56.82 tok/s** | 53.54 tok/s | 38.42 / 39.65 tok/s | 0/64, 0/64 | 0/32 |
+| TinyLlama-1.1B (FP8 E4M3, ID 14) | `T=0.7, p=0.95, k=40, rep=1.05` | **110.73 tok/s** | 92.87 tok/s | 83.53 / 113.78 tok/s | 0/64, 0/64 | 0/32 |
+| TinyLlama-1.1B (W8A8 INT8, ID 7) | `T=0.7, p=0.95, k=40, rep=1.05` | **115.76 tok/s** *(direct)* | 116.72 tok/s | 46.22 / 73.89 tok/s | 0/64, 0/64 | N/A *(direct)* |
+| TinyLlama-1.1B (GPTQ INT4, ID 13) | `T=0.7, p=0.95, k=40, rep=1.05` | **135.93 tok/s** | 125.75 tok/s | N/A | 0/64, 0/64 | 0/32 |
+| TinyLlama-1.1B (NVFP4, ID 9) | `T=0.7, p=0.95, k=40, rep=1.05` | **186.59 tok/s** *(direct)* | 186.19 tok/s | N/A | 0/64, 0/64 | N/A *(direct)* |
+
+---
+
+## 4. Methodology & Definition of Native
 
 - **Native (HF + PyTorch ROCm):** unmodified `.safetensors` in stock HuggingFace Transformers + PyTorch ROCm (`hipBLASLt`, `rocBLAS`, `torch._scaled_mm`, `torch._int_mm`, CUDAGraph) with no BitLock runtime imports. Sole speed baseline (N/A where unsupported on target hardware).
 - **Pure-integer unquantized Vulkan (Passthrough):** unmodified `.safetensors` executed on BitLock's `0 OpTypeFloat`, zero-split-plane path (≤ 16-token chunks, `StickyAccI64`, zero Python/PyTorch/ROCm). Used strictly for exactness verification, never labeled bare "native" and never used for speedup ratios.
@@ -91,13 +116,14 @@ Measured inside the same canonical run (`LD_LIBRARY_PATH` stripped, zero ROCm li
 
 ---
 
-## 4. Static & Structural Verification Gates
+## 5. Static & Structural Verification Gates
 
 | Gate | Status | Details |
 | :--- | :---: | :--- |
-| Lean 4.35.0 proof suite | PASS | 810 audited theorems across 36 imported proof modules (40 files excluding `AxiomAudit.lean`; 792 `{propext, Classical.choice, Quot.sound}` + 18 zero-axiom; `Init`-only, 0 `sorryAx`, `leanchecker --fresh` passes) |
-| Vulkan SPIR-V 1.6 (`gpu_vulkan/bin/`) | PASS | 70 compiled `.spv` (62 `backbone/` + 8 `conv/`, all audited in `gpu_vulkan/bin/manifest.json`) |
-| Vulkan SPIR-V 1.6 (`gpu_vulkan/next_gen/`) | PASS | 172 compiled `.spv` across 7 dtypes (`bf16`: 69, `fp16`: 23, `fp8`: 18, `int8`: 19, `gptq_int4`: 16, `nvfp4`: 17, `fp32`: 10; 242 total in `gpu_vulkan/shader_manifest.json`) |
-| Canonical 13/13 model benchmark | PASS | `benchmarks/canonical_benchmark_results.json` (2026-12-24; 0/7,488 flips, max diff 0.0 on all 13/13, 0 ties, 0 ROCm libs) |
+| Lean 4.35.0 proof suite | PASS | 825 audited theorems across 36 imported proof modules (41 files including `AxiomAudit.lean`; 806 `{propext, Classical.choice, Quot.sound}` + 19 zero-axiom; `Init`-only, 0 `sorryAx`, `leanchecker --fresh` passes) |
+| Vulkan SPIR-V 1.6 (`gpu_vulkan/bin/`) | PASS | 98 compiled `.spv` (90 `backbone/` + 8 `conv/`, including 28 `sample_logits_*` and 4 pure-integer `spec_verify_reject_*`, audited in `gpu_vulkan/bin/manifest.json`) |
+| Vulkan SPIR-V 1.6 (`gpu_vulkan/next_gen/`) | PASS | 173 compiled `.spv` across 7 dtypes (`bf16`: 70, `fp16`: 23, `fp8`: 18, `int8`: 19, `gptq_int4`: 16, `nvfp4`: 17, `fp32`: 10; 271 total in `gpu_vulkan/shader_manifest.json`) |
+| Canonical 13/13 greedy benchmark | PASS | `benchmarks/canonical_benchmark_results.json` (2026-12-24; 0/7,488 flips, max diff 0.0 on all 13/13, 0 ties, 0 ROCm libs) |
+| Canonical 9/9 stochastic benchmark | PASS | `benchmarks/canonical_stochastic_benchmark_results.json` (2026-12-27; 9/9 `verified: true`, 0/64 `N=1` flips, 0/32 Mode-A self-spec penalty flips, coherent decoded UTF-8 prose, 0 ROCm libs) |
 | Dynamic server recommendations | PASS | `GET /api/quant-options` and UI `Rec` badges dynamically parse `benchmarks/canonical_benchmark_results.json` |
 | GPTQ shared `col_perm_u16` verification | PASS | Fixed `verify_lossless` (`engine/src/next_gen_codec/verify_lossless/shared_helpers.rs`) mini-safetensors lookup; `tinyllama_1_1b_gptq_int4` and `olmoe_gptq_int4` both pass `verify` and 576t exactness |

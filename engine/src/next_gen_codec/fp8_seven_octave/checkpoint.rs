@@ -14,7 +14,9 @@ use crate::next_gen_codec::binary_format::{
 };
 use crate::next_gen_codec::quantize_model::{QuantizeConfig, QuantizeSummary};
 use crate::next_gen_codec::safetensors_io::{
-    write_aligned_safetensors, LoadedSafetensors, OutputTensor, SafetensorsHeaderIndex,
+    copy_checkpoint_sidecar_files, maybe_stamp_sampling_defaults_for_output, parent_dir_or_dot,
+    shard_order_zero_last, write_aligned_safetensors, write_checkpoint_index_json_if_needed,
+    LoadedSafetensors, OutputTensor, SafetensorsHeaderIndex,
 };
 use crate::next_gen_codec::subtractive_seven_octave::encode_bf16_subtractive_seven_octave_tensor;
 use std::collections::BTreeMap;
@@ -264,13 +266,16 @@ pub fn quantize_fp8_safetensors_file(
     output_path: &Path,
     cfg: &QuantizeConfig,
 ) -> Result<QuantizeSummary, String> {
-    quantize_fp8_safetensors_with_colocation(
+    let (summary, _names) = quantize_fp8_safetensors_with_colocation(
         input_path,
         output_path,
         cfg,
         &BTreeMap::new(),
         &std::collections::BTreeSet::new(),
-    )
+        Some(parent_dir_or_dot(input_path)),
+        None,
+    )?;
+    Ok(summary)
 }
 
 /// Quantize one `F8_E4M3` shard with optional cross-shard relocated split-2D MoE expert tensors.
@@ -280,7 +285,9 @@ fn quantize_fp8_safetensors_with_colocation(
     _cfg: &QuantizeConfig,
     imported_tensors: &BTreeMap<String, (String, Vec<usize>, Vec<u8>)>,
     exported_names: &std::collections::BTreeSet<String>,
-) -> Result<QuantizeSummary, String> {
+    stamp_from_dir: Option<&Path>,
+    stamp_byte_budget: Option<usize>,
+) -> Result<(QuantizeSummary, Vec<String>), String> {
     let loaded = LoadedSafetensors::open(input_path)?;
     let mut output_tensors: Vec<OutputTensor> = Vec::new();
     let mut descriptors: TensorDescriptorMap = BTreeMap::new();
@@ -662,23 +669,39 @@ fn quantize_fp8_safetensors_with_colocation(
         passthrough_count += 1;
     }
 
-    let mut out_meta = BTreeMap::new();
-    out_meta.insert("format".to_string(), "pt".to_string());
+    let mut out_meta = loaded.metadata.clone();
+    out_meta
+        .entry("format".to_string())
+        .or_insert_with(|| "pt".to_string());
+    out_meta.insert("codec_schema_version".to_string(), "1.0.0".to_string());
     out_meta.insert("codec_family".to_string(), "lossless_dyadic_integer_v1".to_string());
     out_meta.insert("speculative_mode".to_string(), "fp8_seven_octave".to_string());
     let desc_json = serde_json::to_string(&descriptors)
         .map_err(|e| format!("failed to serialize tensor_descriptors_json: {e}"))?;
     out_meta.insert("tensor_descriptors_json".to_string(), desc_json);
+    if let Some(src_dir) = stamp_from_dir {
+        let byte_budget = stamp_byte_budget.unwrap_or_else(|| loaded.file_len());
+        maybe_stamp_sampling_defaults_for_output(
+            src_dir,
+            &mut out_meta,
+            &output_tensors,
+            byte_budget,
+        )?;
+    }
 
+    let out_names: Vec<String> = output_tensors.iter().map(|t| t.name.clone()).collect();
     let written = write_aligned_safetensors(output_path, &out_meta, &output_tensors)?;
-    Ok(QuantizeSummary {
-        original_bytes: orig_total_bytes,
-        quantized_bytes: written,
-        encoded_count,
-        passthrough_count,
-        fused_moe_slabs,
-        conv_lowered_count,
-    })
+    Ok((
+        QuantizeSummary {
+            original_bytes: orig_total_bytes,
+            quantized_bytes: written,
+            encoded_count,
+            passthrough_count,
+            fused_moe_slabs,
+            conv_lowered_count,
+        },
+        out_names,
+    ))
 }
 
 /// Quantize a full `F8_E4M3` checkpoint directory with cross-shard split-2D MoE colocation
@@ -688,8 +711,6 @@ pub fn quantize_fp8_checkpoint_dir(
     output_dir: &Path,
     cfg: &QuantizeConfig,
 ) -> Result<QuantizeSummary, String> {
-    std::fs::create_dir_all(output_dir)
-        .map_err(|e| format!("create_dir_all {}: {e}", output_dir.display()))?;
     let mut total = QuantizeSummary {
         original_bytes: 0,
         quantized_bytes: 0,
@@ -698,25 +719,9 @@ pub fn quantize_fp8_checkpoint_dir(
         fused_moe_slabs: 0,
         conv_lowered_count: 0,
     };
-    let mut entries: Vec<std::path::PathBuf> = std::fs::read_dir(input_dir)
-        .map_err(|e| format!("read_dir {}: {e}", input_dir.display()))?
-        .flatten()
-        .map(|e| e.path())
-        .collect();
-    entries.sort();
-
-    let mut shard_paths: Vec<std::path::PathBuf> = Vec::new();
-    for path in &entries {
-        if path.is_file() && path.extension().and_then(|s| s.to_str()) == Some("safetensors") {
-            shard_paths.push(path.clone());
-        } else if path.is_file() {
-            if let Some(fname) = path.file_name() {
-                let dst = output_dir.join(fname);
-                std::fs::copy(path, &dst)
-                    .map_err(|e| format!("copy {} -> {}: {e}", path.display(), dst.display()))?;
-            }
-        }
-    }
+    let shard_names = copy_checkpoint_sidecar_files(input_dir, output_dir)?;
+    let shard_paths: Vec<std::path::PathBuf> =
+        shard_names.iter().map(|fname| input_dir.join(fname)).collect();
 
     // Build lightweight header-only cross-shard index to colocate split MoE expert layers.
     let mut indices: Vec<SafetensorsHeaderIndex> = Vec::with_capacity(shard_paths.len());
@@ -811,8 +816,12 @@ pub fn quantize_fp8_checkpoint_dir(
         }
     }
 
-    for (s_idx, sp) in shard_paths.iter().enumerate() {
+    let total_orig_file_bytes: usize = indices.iter().map(|idx| idx.file_len).sum();
+    let mut new_weight_map: BTreeMap<String, String> = BTreeMap::new();
+    for s_idx in shard_order_zero_last(shard_paths.len()) {
+        let sp = &shard_paths[s_idx];
         let fname = sp.file_name().ok_or_else(|| "invalid shard filename".to_string())?;
+        let fname_str = fname.to_string_lossy().to_string();
         let dst = output_dir.join(fname);
         let mut imported_tensors: BTreeMap<String, (String, Vec<usize>, Vec<u8>)> =
             BTreeMap::new();
@@ -821,13 +830,20 @@ pub fn quantize_fp8_checkpoint_dir(
             let bytes = indices[*src].read_tensor_bytes(k)?;
             imported_tensors.insert(k.clone(), (meta.dtype.clone(), meta.shape.clone(), bytes));
         }
-        let s = quantize_fp8_safetensors_with_colocation(
+        let stamp_budget =
+            (s_idx == 0).then(|| total_orig_file_bytes.saturating_sub(total.quantized_bytes));
+        let (s, out_names) = quantize_fp8_safetensors_with_colocation(
             sp,
             &dst,
             cfg,
             &imported_tensors,
             &shard_exports[s_idx],
+            (s_idx == 0).then_some(input_dir),
+            stamp_budget,
         )?;
+        for name in out_names {
+            new_weight_map.insert(name, fname_str.clone());
+        }
         total.original_bytes += s.original_bytes;
         total.quantized_bytes += s.quantized_bytes;
         total.encoded_count += s.encoded_count;
@@ -835,5 +851,12 @@ pub fn quantize_fp8_checkpoint_dir(
         total.fused_moe_slabs += s.fused_moe_slabs;
         total.conv_lowered_count += s.conv_lowered_count;
     }
+    write_checkpoint_index_json_if_needed(
+        input_dir,
+        output_dir,
+        shard_paths.len(),
+        total.quantized_bytes,
+        &new_weight_map,
+    )?;
     Ok(total)
 }

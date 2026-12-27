@@ -106,6 +106,40 @@ impl Drop for RecordedCommandGraph {
     }
 }
 
+/// Align a requested compute workgroup width `local_size_x` to an exact non-zero multiple of
+/// `subgroup_size` within `[max(64, sg), min(256, max_inv, max_size_x)]` (`§5.1.1` Adreno `Wave128`
+/// `VUID-02756` and `<= 32` subgroups/WG LDS guard).
+#[inline]
+pub const fn align_workgroup_local_size_x(
+    requested_local_size_x: u32,
+    subgroup_size: u32,
+    max_compute_work_group_invocations: u32,
+    max_compute_work_group_size_x: u32,
+) -> u32 {
+    let sg = if subgroup_size < 8 { 8 } else { subgroup_size };
+    let hw_min = if max_compute_work_group_invocations < max_compute_work_group_size_x {
+        max_compute_work_group_invocations
+    } else {
+        max_compute_work_group_size_x
+    };
+    let hw_capped = if hw_min > 256 { 256 } else { hw_min };
+    let hw_cap = if hw_capped < sg { sg } else { hw_capped };
+    let min_floor = if sg > 64 { sg } else { 64 };
+    let clamped_lo = if requested_local_size_x < min_floor {
+        min_floor
+    } else {
+        requested_local_size_x
+    };
+    let raw_lx = if clamped_lo > hw_cap {
+        hw_cap
+    } else {
+        clamped_lo
+    };
+    let groups = raw_lx / sg;
+    let non_zero_groups = if groups == 0 { 1 } else { groups };
+    non_zero_groups * sg
+}
+
 /// Core Vulkan `1.3+` compute runtime context for next-generation lossless execution.
 pub struct NextGenVulkanContext {
     _instance: Arc<VkInstanceTable>,
@@ -254,13 +288,13 @@ impl NextGenVulkanContext {
         layout_kind: NextGenLayoutKind,
         local_size_x_override: Option<u32>,
     ) -> VulkanPipelineKey {
-        let max_inv = self.caps.max_compute_work_group_invocations.max(64);
-        let spec = match local_size_x_override {
-            Some(lx) => self.base_spec.with_local_size_x(lx.min(max_inv)),
-            None => self
-                .base_spec
-                .with_local_size_x(self.base_spec.local_size_x.min(max_inv)),
-        };
+        let aligned_lx = align_workgroup_local_size_x(
+            local_size_x_override.unwrap_or(self.base_spec.local_size_x),
+            self.base_spec.subgroup_size,
+            self.caps.max_compute_work_group_invocations,
+            self.caps.max_compute_work_group_size[0],
+        );
+        let spec = self.base_spec.with_local_size_x(aligned_lx);
         let pin_sg = if self.profile.require_subgroup_size_control {
             Some(spec.subgroup_size)
         } else {
@@ -361,12 +395,12 @@ impl NextGenVulkanContext {
     ) -> Result<Arc<VulkanComputePipeline>, String> {
         let suffix = self.pipeline_cache.storage_profile_suffix();
         let mut spec = VulkanSpecConstants::from_profile(&self.profile);
-        let max_inv = self.caps.max_compute_work_group_invocations.max(64);
-        if let Some(lx) = local_size_x_override {
-            spec.local_size_x = lx.min(max_inv).max(spec.subgroup_size);
-        } else {
-            spec.local_size_x = spec.local_size_x.min(max_inv).max(spec.subgroup_size);
-        }
+        spec.local_size_x = align_workgroup_local_size_x(
+            local_size_x_override.unwrap_or(spec.local_size_x),
+            spec.subgroup_size,
+            self.caps.max_compute_work_group_invocations,
+            self.caps.max_compute_work_group_size[0],
+        );
         let pin_sg = if self.profile.require_subgroup_size_control {
             Some(spec.subgroup_size)
         } else {
@@ -658,6 +692,38 @@ impl<'a> NextGenCommandRecorder<'a> {
             src_access_mask: VK_ACCESS_2_SHADER_WRITE_BIT,
             dst_stage_mask: VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
             dst_access_mask: VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT,
+        };
+        let dep_info = VkDependencyInfo {
+            s_type: VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+            p_next: ptr::null(),
+            dependency_flags: 0,
+            memory_barrier_count: 1,
+            p_memory_barriers: &mem_barrier,
+            buffer_memory_barrier_count: 0,
+            p_buffer_memory_barriers: ptr::null(),
+            image_memory_barrier_count: 0,
+            p_image_memory_barriers: ptr::null(),
+        };
+        unsafe {
+            (self.ctx.device.cmd_pipeline_barrier2)(self.cmd_buf, &dep_info);
+        }
+    }
+
+    /// Record a transfer-to-transfer+compute memory barrier (`vkCmdPipelineBarrier2`) so a full-buffer
+    /// `vkCmdFillBuffer` zero-clear completes before subsequent sparse `vkCmdFillBuffer` / `vkCmdCopyBuffer`
+    /// writes or compute shader reads on the same buffer (`0` WAW hazards).
+    pub fn transfer_barrier(&mut self) {
+        let mem_barrier = VkMemoryBarrier2 {
+            s_type: VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+            p_next: ptr::null(),
+            src_stage_mask: VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+            src_access_mask: VK_ACCESS_2_TRANSFER_WRITE_BIT,
+            dst_stage_mask: VK_PIPELINE_STAGE_2_TRANSFER_BIT
+                | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+            dst_access_mask: VK_ACCESS_2_TRANSFER_READ_BIT
+                | VK_ACCESS_2_TRANSFER_WRITE_BIT
+                | VK_ACCESS_2_SHADER_READ_BIT
+                | VK_ACCESS_2_SHADER_WRITE_BIT,
         };
         let dep_info = VkDependencyInfo {
             s_type: VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
@@ -1050,5 +1116,30 @@ impl<'a> NextGenCommandRecorder<'a> {
             cmd_buf: self.cmd_buf,
             dispatch_count: self.dispatch_count,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::align_workgroup_local_size_x;
+
+    #[test]
+    fn test_align_workgroup_local_size_x_adreno_wave128_and_all_sg_widths() {
+        // Adreno Wave128: `Some(64)` promotes to `128`, `Some(256)` stays `256`, `max_inv = 128` -> `128`.
+        assert_eq!(align_workgroup_local_size_x(64, 128, 1024, 1024), 128);
+        assert_eq!(align_workgroup_local_size_x(192, 128, 1024, 1024), 128);
+        assert_eq!(align_workgroup_local_size_x(256, 128, 1024, 1024), 256);
+        assert_eq!(align_workgroup_local_size_x(256, 128, 128, 128), 128);
+        // All standard subgroup widths {8, 16, 32, 64, 128} stay non-zero exact multiples <= 256 and <= 32 subgroups.
+        for sg in [8u32, 16, 32, 64, 128] {
+            for req in [32u32, 64, 96, 128, 192, 256, 512] {
+                for hw_cap in [128u32, 256, 1024] {
+                    let aligned = align_workgroup_local_size_x(req, sg, hw_cap, hw_cap);
+                    assert_eq!(aligned % sg, 0, "sg={sg} req={req} hw={hw_cap}");
+                    assert!(aligned >= sg && aligned <= 256, "sg={sg} req={req} hw={hw_cap} got={aligned}");
+                    assert!(aligned / sg <= 32, "subgroups exceeded 32: sg={sg} aligned={aligned}");
+                }
+            }
+        }
     }
 }

@@ -497,7 +497,7 @@ pub fn parse_disabled_dtypes_csv(csv: &str) -> Result<u32, String> {
 
 /// Parse a CSV string of disabled data-type labels into a raw `u32` bitmask, returning `0` on parse error (C-ABI semantics).
 ///
-/// Used by: `effective_disabled_dtypes_mask` and C-ABI `bitlock_parse_disabled_dtypes`.
+/// Used by: `effective_disabled_dtypes_mask` and lossy CSV parsing callers.
 /// Calls: `DisabledDtypesMask::from_csv`.
 #[inline]
 pub fn parse_disabled_dtypes_csv_lossy(csv: &str) -> u32 {

@@ -78,114 +78,76 @@ struct RopeGptNeoXPush {
 pub const ROPE_FLAG_PACKED_QKV: u32 = 4;
 pub const ROPE_FLAG_PACKED_QK: u32 = 8;
 
-/// Record `rope_split_qkv_cache` (`StickyAccI64` exact RoPE + StaticCache KV update).
-#[allow(clippy::too_many_arguments)]
-pub fn record_rope_split_qkv_cache_bf16(
-    ctx: &NextGenVulkanContext,
-    rec: &mut NextGenCommandRecorder<'_>,
-    q_in: BufferBinding,
-    k_in: BufferBinding,
-    v_in: BufferBinding,
-    seq_pos_buf: BufferBinding,
-    q_out: BufferBinding,
-    kv_k_layer: BufferBinding,
-    kv_v_layer: BufferBinding,
-    n: u32,
-    n_q_heads: u32,
-    n_kv_heads: u32,
-    head_dim: u32,
-    max_seq_len: u32,
-    rope_theta_bits: u32,
-    pos_override: Option<u32>,
-) -> Result<(), String> {
-    record_rope_split_qkv_cache_bf16_with_layout(
-        ctx,
-        rec,
-        q_in,
-        k_in,
-        v_in,
-        seq_pos_buf,
-        q_out,
-        kv_k_layer,
-        kv_v_layer,
-        n,
-        n_q_heads,
-        n_kv_heads,
-        head_dim,
-        max_seq_len,
-        rope_theta_bits,
-        pos_override,
-        0,
-    )
+/// Clamp `rotary_dim` to an even value in `[0, head_dim]`.
+#[inline]
+pub const fn effective_rotary_dim(head_dim: u32, rotary_dim: u32) -> u32 {
+    let clamped = if rotary_dim < head_dim {
+        rotary_dim
+    } else {
+        head_dim
+    };
+    clamped & !1u32
 }
 
-/// Record `rope_split_qkv_cache` with optional `ROPE_FLAG_PACKED_QKV` / `ROPE_FLAG_PACKED_QK`.
-#[allow(clippy::too_many_arguments)]
-pub fn record_rope_split_qkv_cache_bf16_with_layout(
-    ctx: &NextGenVulkanContext,
-    rec: &mut NextGenCommandRecorder<'_>,
-    q_in: BufferBinding,
-    k_in: BufferBinding,
-    v_in: BufferBinding,
-    seq_pos_buf: BufferBinding,
-    q_out: BufferBinding,
-    kv_k_layer: BufferBinding,
-    kv_v_layer: BufferBinding,
-    n: u32,
-    n_q_heads: u32,
-    n_kv_heads: u32,
-    head_dim: u32,
-    max_seq_len: u32,
-    rope_theta_bits: u32,
-    pos_override: Option<u32>,
-    packed_layout_flag: u32,
-) -> Result<(), String> {
-    let wg_ov = if head_dim <= 64 {
+/// Choose a compact workgroup width for per-head RoPE kernels while respecting subgroup size.
+#[inline]
+fn rope_workgroup_override(ctx: &NextGenVulkanContext, head_dim: u32) -> Option<u32> {
+    if head_dim <= 64 {
         Some(ctx.base_spec.subgroup_size)
     } else if head_dim <= 128 {
         Some(64.max(ctx.base_spec.subgroup_size))
     } else {
         None
-    };
-    let shader_name = if head_dim > 0 && (head_dim & 3) == 0 {
+    }
+}
+
+/// Select the 1D Split-QKV RoPE shader and construct its `RopeSplitQkvPush` payload.
+///
+/// Full-RoPE `BF16` (`eff_rotary_dim == head_dim`, `head_dim > 0`, `(head_dim & 3) == 0`) uses
+/// the single-purpose `"rope_split_qkv_bf16"` fast path; partial-RoPE (`eff_rotary_dim < head_dim`)
+/// and non-`BF16` / non-multiple-of-4 shapes route to `"rope_split_qkv_cache"` so unrotated tail
+/// dimensions `d >= eff_rotary_dim` pass through verbatim.
+fn select_rope_split_qkv_dispatch(
+    n: u32,
+    n_q_heads: u32,
+    n_kv_heads: u32,
+    head_dim: u32,
+    rotary_dim: u32,
+    max_seq_len: u32,
+    rope_theta_bits: u32,
+    pos_override: Option<u32>,
+    packed_layout_flag: u32,
+    bb_dtype: u32,
+) -> (&'static str, RopeSplitQkvPush) {
+    let eff_rotary_dim = effective_rotary_dim(head_dim, rotary_dim);
+    let shader_name = if bb_dtype == BACKBONE_DTYPE_BF16
+        && head_dim > 0
+        && (head_dim & 3) == 0
+        && eff_rotary_dim == head_dim
+    {
         "rope_split_qkv_bf16"
     } else {
         "rope_split_qkv_cache"
     };
-    let pipe = ctx.load_backbone_pipeline_wg(
-        shader_name,
-        7,
-        core::mem::size_of::<RopeSplitQkvPush>() as u32,
-        wg_ov,
-    )?;
     let pc = RopeSplitQkvPush {
         n,
         n_q_heads,
         n_kv_heads,
         head_dim,
-        rotary_dim: head_dim,
+        rotary_dim: eff_rotary_dim,
         max_seq_len,
-        dtypes_packed: BACKBONE_DTYPE_BF16 | (BACKBONE_DTYPE_BF16 << 8),
+        dtypes_packed: bb_dtype | (bb_dtype << 8),
         flags: (if pos_override.is_some() { 1 } else { 0 }) | packed_layout_flag,
         rope_theta_bits,
         freq_scale_bits: 1.0f32.to_bits(),
         pos_override: pos_override.unwrap_or(0),
         mrope_sections_packed: 0,
     };
-    // rope_split_qkv_cache indexes tok = gl_WorkGroupID.x, head_wg = gl_WorkGroupID.y in [0..n_q_heads + n_kv_heads).
-    rec.dispatch_raw_pc(
-        &pipe,
-        &[q_in, k_in, v_in, seq_pos_buf, q_out, kv_k_layer, kv_v_layer],
-        bytemuck::bytes_of(&pc),
-        n,
-        n_q_heads + n_kv_heads,
-        1,
-    )?;
-    rec.compute_barrier();
-    Ok(())
+    (shader_name, pc)
 }
 
-/// Record `rope_split_qkv_cache` with explicit `bb_dtype` (`BACKBONE_DTYPE_{BF16,F16,F32}`).
+/// Record `rope_split_qkv_cache` with explicit `rotary_dim` and `bb_dtype`
+/// (`BACKBONE_DTYPE_{BF16,F16,F32}`).
 #[allow(clippy::too_many_arguments)]
 pub fn record_rope_split_qkv_cache_typed_with_layout(
     ctx: &NextGenVulkanContext,
@@ -201,44 +163,33 @@ pub fn record_rope_split_qkv_cache_typed_with_layout(
     n_q_heads: u32,
     n_kv_heads: u32,
     head_dim: u32,
+    rotary_dim: u32,
     max_seq_len: u32,
     rope_theta_bits: u32,
     pos_override: Option<u32>,
     packed_layout_flag: u32,
     bb_dtype: u32,
 ) -> Result<(), String> {
-    let wg_ov = if head_dim <= 64 {
-        Some(ctx.base_spec.subgroup_size)
-    } else if head_dim <= 128 {
-        Some(64.max(ctx.base_spec.subgroup_size))
-    } else {
-        None
-    };
-    let shader_name = if bb_dtype == BACKBONE_DTYPE_BF16 && head_dim > 0 && (head_dim & 3) == 0 {
-        "rope_split_qkv_bf16"
-    } else {
-        "rope_split_qkv_cache"
-    };
+    let wg_ov = rope_workgroup_override(ctx, head_dim);
+    let (shader_name, pc) = select_rope_split_qkv_dispatch(
+        n,
+        n_q_heads,
+        n_kv_heads,
+        head_dim,
+        rotary_dim,
+        max_seq_len,
+        rope_theta_bits,
+        pos_override,
+        packed_layout_flag,
+        bb_dtype,
+    );
     let pipe = ctx.load_backbone_pipeline_wg(
         shader_name,
         7,
         core::mem::size_of::<RopeSplitQkvPush>() as u32,
         wg_ov,
     )?;
-    let pc = RopeSplitQkvPush {
-        n,
-        n_q_heads,
-        n_kv_heads,
-        head_dim,
-        rotary_dim: head_dim,
-        max_seq_len,
-        dtypes_packed: bb_dtype | (bb_dtype << 8),
-        flags: (if pos_override.is_some() { 1 } else { 0 }) | packed_layout_flag,
-        rope_theta_bits,
-        freq_scale_bits: 1.0f32.to_bits(),
-        pos_override: pos_override.unwrap_or(0),
-        mrope_sections_packed: 0,
-    };
+    // rope_split_qkv_cache indexes tok = gl_WorkGroupID.x, head_wg = gl_WorkGroupID.y in [0..n_q_heads + n_kv_heads).
     rec.dispatch_raw_pc(
         &pipe,
         &[q_in, k_in, v_in, seq_pos_buf, q_out, kv_k_layer, kv_v_layer],
@@ -294,13 +245,7 @@ pub fn record_rope_mrope_split_qkv_cache_typed(
     packed_layout_flag: u32,
     bb_dtype: u32,
 ) -> Result<(), String> {
-    let wg_ov = if head_dim <= 64 {
-        Some(ctx.base_spec.subgroup_size)
-    } else if head_dim <= 128 {
-        Some(64.max(ctx.base_spec.subgroup_size))
-    } else {
-        None
-    };
+    let wg_ov = rope_workgroup_override(ctx, head_dim);
     let pipe = ctx.load_backbone_pipeline_wg(
         "rope_split_qkv_cache",
         7,
@@ -312,7 +257,7 @@ pub fn record_rope_mrope_split_qkv_cache_typed(
         n_q_heads,
         n_kv_heads,
         head_dim,
-        rotary_dim: rotary_dim.min(head_dim) & !1u32,
+        rotary_dim: effective_rotary_dim(head_dim, rotary_dim),
         max_seq_len,
         dtypes_packed: bb_dtype | (bb_dtype << 8),
         flags: ROPE_FLAG_MROPE | packed_layout_flag,
@@ -340,14 +285,6 @@ pub fn record_rope_mrope_split_qkv_cache_typed(
     rec.compute_barrier();
     Ok(())
 }
-
-/// `RopeSplitQkvPush.flags` bit `4`: read per-node `tree_position_id_u32[tok]` from
-/// `seq_pos_buf[pos_override + tok]` (`Spec 04 §4.3`, `bit 0 = 0`).
-pub const ROPE_FLAG_TREE_POS: u32 = 16;
-
-/// `AttnBatchedPush.flags` bit `3`: mask burst keys `[base_pos..base_pos+N_q-1]` using packed
-/// `tree_ancestor_mask_u16[q_tok]` at `seq_pos_buf[pos_override + 16 + (q_tok >> 1)]` (`Spec 04 §4.3`, `bit 2 = 0`).
-pub const ATTN_FLAG_TREE_MASK: u32 = 8;
 
 /// Record fused per-head `BF16` `q_norm`/`k_norm` (`D = 128`, `cast_mid=true`) + `RoPE` +
 /// StaticCache `K`/`V` update (`rope_split_qkv_cache` with `flags bit1=1`, `WG = 64`, `0` LDS).
@@ -463,78 +400,6 @@ pub fn record_rope_split_qkv_qknorm_cache_bf16_with_layout(
     Ok(())
 }
 
-// Disabled (unused Twin-Tree helper, dead_code_audit A4-031):
-// Companion tree verify/compact shader `spec_tree_verify_and_kv_compact.{comp,spv}` was relocated to
-// `gpu_vulkan/dead_shaders/`; the underlying `rope_split_qkv_cache` backbone shader remains live.
-/*
-/// Record Twin-Tree `RoPE` + StaticCache `K`/`V` update (with optional fused `q_norm`/`k_norm`),
-/// reading per-node `tree_position_id_u32[tok]` from `seq_pos_buf[tree_state_word_off + tok]`
-/// (`ROPE_FLAG_TREE_POS = 16`, `bit 0 = 0`, `Spec 04 §4.3`, `0` intra-burst host syncs).
-#[allow(clippy::too_many_arguments)]
-pub fn record_rope_split_qkv_tree_cache_bf16(
-    ctx: &NextGenVulkanContext,
-    rec: &mut NextGenCommandRecorder<'_>,
-    q_in: BufferBinding,
-    k_in: BufferBinding,
-    v_in: BufferBinding,
-    seq_pos_with_tree_buf: BufferBinding,
-    q_out: BufferBinding,
-    kv_k_layer: BufferBinding,
-    kv_v_layer: BufferBinding,
-    qk_norm_word_off: Option<u32>,
-    tree_state_word_off: u32,
-    n: u32,
-    n_q_heads: u32,
-    n_kv_heads: u32,
-    head_dim: u32,
-    max_seq_len: u32,
-    rope_theta_bits: u32,
-    packed_layout_flag: u32,
-) -> Result<(), String> {
-    let pipe = ctx.load_backbone_pipeline_wg(
-        "rope_split_qkv_cache",
-        7,
-        core::mem::size_of::<RopeSplitQkvPush>() as u32,
-        Some(64),
-    )?;
-    let qk_norm_flags = match qk_norm_word_off {
-        Some(word_off) => 2 | (word_off << 16),
-        None => 0,
-    };
-    let pc = RopeSplitQkvPush {
-        n,
-        n_q_heads,
-        n_kv_heads,
-        head_dim,
-        rotary_dim: head_dim,
-        max_seq_len,
-        dtypes_packed: BACKBONE_DTYPE_BF16 | (BACKBONE_DTYPE_BF16 << 8),
-        flags: ROPE_FLAG_TREE_POS | qk_norm_flags | packed_layout_flag,
-        rope_theta_bits,
-        freq_scale_bits: 1.0f32.to_bits(),
-        pos_override: tree_state_word_off,
-    };
-    rec.dispatch_raw_pc(
-        &pipe,
-        &[
-            q_in,
-            k_in,
-            v_in,
-            seq_pos_with_tree_buf,
-            q_out,
-            kv_k_layer,
-            kv_v_layer,
-        ],
-        bytemuck::bytes_of(&pc),
-        n,
-        n_q_heads + n_kv_heads,
-        1,
-    )?;
-    rec.compute_barrier();
-    Ok(())
-}
-*/
-
 /// Record exact `StickyAccI64` bidirectional flat `[N, H, D]` self-attention via
 /// `attn_batched_gqa_or_bi` (`flags = 2`: `is_causal = 0`, `kv_layout_interleaved = 1`).
 ///
@@ -614,25 +479,15 @@ pub fn record_gqa_causal_attention_no_barrier(
         && head_dim <= 256
         && (head_dim & 1) == 0;
     if n == 1 {
-        let max_wg = ctx
-            .caps
-            .max_compute_work_group_invocations
-            .min(ctx.caps.max_compute_work_group_size[0]);
-        let wg_ov = if head_dim == 128 && max_wg >= 512 && ctx.base_spec.subgroup_size >= 32 {
-            Some(512)
-        } else {
-            None
-        };
         let shader_name = if use_bf16_gqa {
             "attn_decode_n1_gqa_bf16"
         } else {
             "attn_decode_n1_gqa"
         };
-        let pipe = ctx.load_backbone_pipeline_wg(
+        let pipe = ctx.load_backbone_pipeline(
             shader_name,
             5,
             core::mem::size_of::<AttnDecodeN1Push>() as u32,
-            wg_ov,
         )?;
         let pc = AttnDecodeN1Push {
             n_q_heads,
@@ -727,98 +582,6 @@ pub fn record_gqa_causal_attention(
     Ok(())
 }
 
-/// Record exact `StickyAccI64` `BF16` GQA causal attention (`N == 1` decode or `N > 1` batched prefill/verify).
-#[allow(clippy::too_many_arguments)]
-pub fn record_gqa_causal_attention_bf16(
-    ctx: &NextGenVulkanContext,
-    rec: &mut NextGenCommandRecorder<'_>,
-    q_buf: BufferBinding,
-    kv_k_layer: BufferBinding,
-    kv_v_layer: BufferBinding,
-    seq_pos_buf: BufferBinding,
-    out_buf: BufferBinding,
-    n: u32,
-    n_q_heads: u32,
-    n_kv_heads: u32,
-    head_dim: u32,
-    max_seq_len: u32,
-    pos_override: Option<u32>,
-) -> Result<(), String> {
-    record_gqa_causal_attention(
-        ctx,
-        rec,
-        q_buf,
-        kv_k_layer,
-        kv_v_layer,
-        seq_pos_buf,
-        out_buf,
-        n,
-        n_q_heads,
-        n_kv_heads,
-        head_dim,
-        max_seq_len,
-        pos_override,
-        BACKBONE_DTYPE_BF16,
-    )
-}
-
-// Disabled (unused Twin-Tree helper, dead_code_audit A4-032):
-// Companion tree verify/compact shader `spec_tree_verify_and_kv_compact.{comp,spv}` was relocated to
-// `gpu_vulkan/dead_shaders/`; the underlying `attn_batched_gqa_or_bi` backbone shader remains live.
-/*
-/// Record exact `StickyAccI64` GQA Twin-Tree Verify attention (`N <= 16`) reading packed
-/// `tree_ancestor_mask_u16[q_tok]` from `seq_pos_buf[tree_state_word_off + 16 + (q_tok >> 1)]`
-/// (`ATTN_FLAG_TREE_MASK = 8`, `bit 2 = 0`, `Spec 04 §4.3`, `0` intra-burst host syncs).
-#[allow(clippy::too_many_arguments)]
-pub fn record_gqa_tree_attention_bf16(
-    ctx: &NextGenVulkanContext,
-    rec: &mut NextGenCommandRecorder<'_>,
-    q_buf: BufferBinding,
-    kv_k_layer: BufferBinding,
-    kv_v_layer: BufferBinding,
-    seq_pos_with_tree_buf: BufferBinding,
-    out_buf: BufferBinding,
-    tree_state_word_off: u32,
-    n: u32,
-    n_q_heads: u32,
-    n_kv_heads: u32,
-    head_dim: u32,
-    max_seq_len: u32,
-) -> Result<(), String> {
-    let scale_bits = (1.0f32 / (head_dim as f32).sqrt()).to_bits();
-    let dtypes_packed =
-        BACKBONE_DTYPE_BF16 | (BACKBONE_DTYPE_BF16 << 8) | (BACKBONE_DTYPE_BF16 << 16);
-    let pipe = ctx.load_backbone_pipeline(
-        "attn_batched_gqa_or_bi",
-        5,
-        core::mem::size_of::<AttnBatchedPush>() as u32,
-    )?;
-    let pc = AttnBatchedPush {
-        n_q: n,
-        n_kv: 0,
-        n_q_heads,
-        n_kv_heads,
-        head_dim,
-        max_seq_len,
-        dtypes_packed,
-        flags: 1 | ATTN_FLAG_TREE_MASK,
-        scale_bits,
-        pos_override: tree_state_word_off,
-    };
-    rec.dispatch_raw_pc(
-        &pipe,
-        &[q_buf, kv_k_layer, kv_v_layer, seq_pos_with_tree_buf, out_buf],
-        bytemuck::bytes_of(&pc),
-        n,
-        n_q_heads,
-        1,
-    )?;
-    rec.compute_barrier();
-    Ok(())
-}
-*/
-
-
 /// Record exact `StickyAccI64` `GPTNeoX` interleaved QKV partial-RoPE + `StaticCache` write
 /// without a trailing barrier so callers can overlap independent ops (e.g. `elem_gelu`).
 #[allow(clippy::too_many_arguments)]
@@ -839,13 +602,7 @@ pub fn record_rope_gptneox_qkv_cache_no_barrier(
     pos_override: Option<u32>,
     backbone_dtype: u32,
 ) -> Result<(), String> {
-    let wg_ov = if head_dim <= 64 {
-        Some(ctx.base_spec.subgroup_size)
-    } else if head_dim <= 128 {
-        Some(64.max(ctx.base_spec.subgroup_size))
-    } else {
-        None
-    };
+    let wg_ov = rope_workgroup_override(ctx, head_dim);
     let pipe = ctx.load_backbone_pipeline_wg(
         "rope_gptneox_interleaved_qkv_cache",
         5,
@@ -913,5 +670,144 @@ pub fn record_rope_gptneox_qkv_cache(
     )?;
     rec.compute_barrier();
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::next_gen_runtime::backbone_ops::{BACKBONE_DTYPE_F16, BACKBONE_DTYPE_F32};
+
+    #[test]
+    fn test_effective_rotary_dim_clamps_and_aligns_even() {
+        assert_eq!(effective_rotary_dim(128, 128), 128);
+        assert_eq!(effective_rotary_dim(128, 64), 64);
+        assert_eq!(effective_rotary_dim(128, 67), 66);
+        assert_eq!(effective_rotary_dim(64, 128), 64);
+        assert_eq!(effective_rotary_dim(66, 99), 66);
+        assert_eq!(effective_rotary_dim(128, 0), 0);
+        assert_eq!(effective_rotary_dim(128, 1), 0);
+    }
+
+    #[test]
+    fn test_select_rope_split_qkv_dispatch_partial_vs_full_rope() {
+        let theta = 1_000_000.0f32.to_bits();
+
+        // Full-RoPE BF16 with head_dim % 4 == 0 uses the BF16 fast path.
+        let (shader_full, pc_full) = select_rope_split_qkv_dispatch(
+            1,
+            16,
+            4,
+            128,
+            128,
+            4096,
+            theta,
+            Some(17),
+            ROPE_FLAG_PACKED_QKV,
+            BACKBONE_DTYPE_BF16,
+        );
+        assert_eq!(shader_full, "rope_split_qkv_bf16");
+        assert_eq!(pc_full.head_dim, 128);
+        assert_eq!(pc_full.rotary_dim, 128);
+        assert_eq!(pc_full.flags, 1 | ROPE_FLAG_PACKED_QKV);
+        assert_eq!(pc_full.pos_override, 17);
+
+        // Partial-RoPE BF16 (eff_rotary_dim < head_dim) MUST route to rope_split_qkv_cache
+        // with pc.rotary_dim == eff_rotary_dim so tail dimensions pass through verbatim.
+        let (shader_partial, pc_partial) = select_rope_split_qkv_dispatch(
+            1,
+            16,
+            4,
+            128,
+            64,
+            4096,
+            theta,
+            None,
+            ROPE_FLAG_PACKED_QK,
+            BACKBONE_DTYPE_BF16,
+        );
+        assert_eq!(shader_partial, "rope_split_qkv_cache");
+        assert_eq!(pc_partial.head_dim, 128);
+        assert_eq!(pc_partial.rotary_dim, 64);
+        assert_eq!(pc_partial.flags, ROPE_FLAG_PACKED_QK);
+        assert_eq!(pc_partial.pos_override, 0);
+
+        // Odd partial rotary_dim clamps down to even and routes to rope_split_qkv_cache.
+        let (shader_odd, pc_odd) = select_rope_split_qkv_dispatch(
+            4,
+            8,
+            2,
+            128,
+            67,
+            2048,
+            theta,
+            Some(5),
+            0,
+            BACKBONE_DTYPE_BF16,
+        );
+        assert_eq!(shader_odd, "rope_split_qkv_cache");
+        assert_eq!(pc_odd.rotary_dim, 66);
+
+        // rotary_dim > head_dim clamps to head_dim (full RoPE).
+        let (shader_clamped, pc_clamped) = select_rope_split_qkv_dispatch(
+            1,
+            8,
+            2,
+            64,
+            128,
+            2048,
+            theta,
+            None,
+            0,
+            BACKBONE_DTYPE_BF16,
+        );
+        assert_eq!(shader_clamped, "rope_split_qkv_bf16");
+        assert_eq!(pc_clamped.rotary_dim, 64);
+
+        // Non-BF16 (FP16/FP32) and non-mult-4 head_dim route to rope_split_qkv_cache.
+        let (shader_fp16, pc_fp16) = select_rope_split_qkv_dispatch(
+            1,
+            8,
+            2,
+            128,
+            128,
+            2048,
+            theta,
+            None,
+            0,
+            BACKBONE_DTYPE_F16,
+        );
+        assert_eq!(shader_fp16, "rope_split_qkv_cache");
+        assert_eq!(pc_fp16.rotary_dim, 128);
+
+        let (shader_f32, pc_f32) = select_rope_split_qkv_dispatch(
+            1,
+            8,
+            2,
+            128,
+            96,
+            2048,
+            theta,
+            None,
+            0,
+            BACKBONE_DTYPE_F32,
+        );
+        assert_eq!(shader_f32, "rope_split_qkv_cache");
+        assert_eq!(pc_f32.rotary_dim, 96);
+
+        let (shader_hd66, pc_hd66) = select_rope_split_qkv_dispatch(
+            1,
+            8,
+            2,
+            66,
+            66,
+            2048,
+            theta,
+            None,
+            0,
+            BACKBONE_DTYPE_BF16,
+        );
+        assert_eq!(shader_hd66, "rope_split_qkv_cache");
+        assert_eq!(pc_hd66.rotary_dim, 66);
+    }
 }
 

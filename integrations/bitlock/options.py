@@ -412,7 +412,7 @@ def parse_dtypes_csv_mask(
     """
     Convert an integer bitmask, comma/semicolon/whitespace-delimited string, or sequence of data-type
     names into a `9`-bit `DisabledDtypesMask` integer matching Rust `DisabledDtypesMask::from_csv`
-    (`strict=True`, raising `ValueError` on unknown tokens) and C-ABI `bitlock_parse_disabled_dtypes`
+    (`strict=True`, raising `ValueError` on unknown tokens) and `parse_disabled_dtypes_csv_lossy`
     (`strict=False`, returning `0` on parse error) bit-for-bit without loading `libbitlock.so`.
 
     Used by:
@@ -445,8 +445,8 @@ def resolve_disabled_dtypes_mask(
 ) -> int:
     """
     Combine an explicit integer `disabled_dtypes_mask` bitmask with optional named disabled data-type
-    tokens via `parse_dtypes_csv_mask(..., strict=False)` (preserving exact C-ABI parity with
-    `bitlock_parse_disabled_dtypes` without loading `libbitlock.so`).
+    tokens via `parse_dtypes_csv_mask(..., strict=False)` (preserving exact lossy-CSV parity with
+    Rust `parse_disabled_dtypes_csv_lossy` without loading `libbitlock.so`).
 
     Used by:
       - External Python callers via `bitlock.resolve_disabled_dtypes_mask`
@@ -559,7 +559,7 @@ def validate_accuracy_mode(mode_str: str) -> None:
 
 def accuracy_mode_code(mode_str: str) -> int:
     """
-    Map a lossless `accuracy_mode` string to its `BitLockRuntimeOpts.accuracy_mode` integer code:
+    Map a legacy lossless `accuracy_mode` string to its compatibility integer code (`AccuracyMode`):
     `0` for bitwise-strict modes (`"strict"`, `"strict_bitwise"`, `"lossless"`) and `1` for compact
     `0.0`-ULP output-referred dyadic-integer modes (`"compact"` and backward-compatible compact aliases).
 

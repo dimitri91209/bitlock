@@ -1,0 +1,240 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 BitLock Maintainers & Contributors
+//
+// Pure-Integer Unseen-Witness BitNest-1R FlashProve Top-K Phase-0 Threshold Kernel
+// (`funnel_bitnest1r_pass2_topk_lb.comp`)
+//   - 100% Pure Integer Core Vulkan 1.3 (`0 OpTypeFloat`, `0 OpUDiv/OpUMod`, `0 Int64`, `SpecId 0..5`).
+//   - Layout B (`6` SSBOs) + dedicated `32 B` `FunnelTopkPushConstants` (`0` hijacked fields).
+//   - Evaluates exact Cauchy-Schwarz Ball-and-Box lower bounds using `(row_residual_norm_ceil_u16,
+//     row_max_anchor_exp_u8)` in dyadic frame `2^(row_max_anchor_exp - 139)` and Stage A `act_norms`.
+//   - Excludes `seen_row_bitmap` rows from Phase-0 witnesses (`tok_idx == 0`), taking the exact
+//     `threshold = 0` all-survive fast exit when `has_penalties && tok_idx > 0u` (permuted rows).
+//   - Backed formally by Lean 4.35.0 theorems `flashprove_ball_box_common_exp_zero_flip_exact`
+//     (`NextGenBitNest1RKaratsuba.lean`) and `unseen_witness_downward_penalty_mixed_topk_exact`
+//     (`UniversalStochasticSamplingSpec.lean`).
+//
+// Used by: `engine/src/next_gen_runtime/stochastic_sampling.rs`, `embed_and_lm_head.rs`.
+// Calls:   `funnel_topk_common.glsl`, `common_abi.glsl`, `sticky_i64_uvec2.glsl`.
+#version 460
+#extension GL_KHR_shader_subgroup_basic      : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_ballot     : require
+#extension GL_EXT_control_flow_attributes    : require
+
+#include "funnel_topk_common.glsl"
+
+// Layout B (6 SSBOs: matches funnel_bitnest1r_pass2_filter bindings 0..4 + spec_buf at binding 5)
+layout(std430, binding = 0) readonly buffer DraftLogitsBuf          { uint data[]; } draft_logits_buf;
+layout(std430, binding = 1) readonly buffer RowResidualNormCeilBuf  { uint data[]; } row_residual_norm_buf;
+layout(std430, binding = 2) readonly buffer ActNormsBuf             { uint data[]; } act_norms_buf;
+layout(std430, binding = 3) coherent buffer SurvivorBuf             { uint data[]; } surv_buf;
+layout(std430, binding = 4) readonly buffer RowMaxAnchorExpBuf      { uint data[]; } row_max_anchor_exp_buf;
+layout(std430, binding = 5) buffer          SpecControlBuf          { uint data[]; } spec_buf;
+
+// Compact LDS: 16-bin radix histogram (64 B) + 3-word radix state (12 B) + valid count (4 B) = 80 B.
+shared uint shared_radix_count_hist[16];
+shared uint shared_radix_select_state[3];
+shared uint shared_valid_count;
+
+// Exact integer ceiling square root for sum_sq <= 1,040,400 (< 2^20 -> root <= 1,020, 0 floats, 0 div).
+uint isqrt_ceil_u32_20bit(uint sum_sq) {
+    if (sum_sq == 0u) return 0u;
+    uint root      = 0u;
+    uint bit_probe = 1u << 10u;
+    [[dont_unroll]]
+    while (bit_probe != 0u) {
+        uint candidate = root | bit_probe;
+        if (candidate * candidate <= sum_sq) {
+            root = candidate;
+        }
+        bit_probe >>= 1u;
+    }
+    if (root * root < sum_sq) {
+        root += 1u;
+    }
+    return root;
+}
+
+uint compute_act_norm_ceil_u16(uint act_base_word) {
+    uint act_norm_pack0 = act_norms_buf.data[act_base_word + 0u];
+    uint act_norm_pack1 = act_norms_buf.data[act_base_word + 1u];
+    uint act_norm_pack2 = act_norms_buf.data[act_base_word + 2u];
+    uint act_norm_pack3 = act_norms_buf.data[act_base_word + 3u];
+    uint act_sum_sq = packed_4x8_unsigned_dot_alu(act_norm_pack0, act_norm_pack0)
+                    + packed_4x8_unsigned_dot_alu(act_norm_pack1, act_norm_pack1)
+                    + packed_4x8_unsigned_dot_alu(act_norm_pack2, act_norm_pack2)
+                    + packed_4x8_unsigned_dot_alu(act_norm_pack3, act_norm_pack3);
+    return isqrt_ceil_u32_20bit(act_sum_sq);
+}
+
+uint compute_flashprove_row_lb_key(
+    uint row_idx,
+    uint row_base_tok,
+    uint act_norm_ceil_u16,
+    int act_shift_exp2
+) {
+    uint draft_fp32_bits = draft_logits_buf.data[row_base_tok + row_idx];
+    bool draft_is_nan = (((draft_fp32_bits >> 23u) & 0xFFu) == 0xFFu) && ((draft_fp32_bits & 0x7FFFFFu) != 0u);
+    if (draft_is_nan) return 0u;
+
+    StickyAccI64 draft_acc = sticky_i64_from_fp32_bits(draft_fp32_bits);
+    uint row_norm_word = row_residual_norm_buf.data[row_idx >> 1u];
+    uint row_norm_u16 = (row_norm_word >> ((row_idx & 1u) << 4u)) & 0xFFFFu;
+    uint row_exp_word = row_max_anchor_exp_buf.data[row_idx >> 2u];
+    int row_max_exp = int((row_exp_word >> ((row_idx & 3u) << 3u)) & 0xFFu) - 8;
+
+    StickyAccI64 err_acc = sticky_i64_zero();
+    StickyAccI64 half_ulp = sticky_i64_zero();
+    bool has_half_ulp = false;
+    if (row_norm_u16 == 0xFFFFu) {
+        err_acc.flags = STICKY64_FLAG_POS_INF;
+    } else {
+        uint prod_mag = row_norm_u16 * act_norm_ceil_u16; // <= 65,534 * 1,020 < 2^27 (0 overflow)
+        if (prod_mag != 0u) {
+            err_acc.mag   = uvec2(prod_mag, 0u);
+            err_acc.exp2  = (row_max_exp - 139) + act_shift_exp2;
+            err_acc.flags = STICKY64_FLAG_NONZERO;
+        }
+        uint draft_exp_field = (draft_fp32_bits >> 23u) & 0xFFu;
+        if (draft_exp_field < 0xFFu && (draft_acc.flags & STICKY64_FLAG_NONZERO) != 0u) {
+            half_ulp.mag   = uvec2(1u, 0u);
+            half_ulp.exp2  = (draft_exp_field == 0u) ? -150 : (int(draft_exp_field) - 151);
+            half_ulp.flags = STICKY64_FLAG_NONZERO;
+            has_half_ulp = true;
+        }
+    }
+
+    return merge_draft_minus_error_to_ordered_lb(draft_acc, err_acc, half_ulp, has_half_ulp);
+}
+
+void main() {
+    uint tok_idx = gl_WorkGroupID.y;
+    if (tok_idx >= pc.num_tokens) return;
+
+    uint lid = gl_LocalInvocationID.x;
+    uint wg_size = SPEC_LOCAL_SIZE_X;
+    uint ctrl_base = pc.sampling_ctrl_word_off;
+    uint top_k = spec_buf.data[ctrl_base + SCTRL_OFF_FUNNEL_EFFECTIVE_TOP_K];
+    uint ctrl_flags = spec_buf.data[ctrl_base + SCTRL_OFF_CONTROL_FLAGS];
+    bool has_penalties = (ctrl_flags & SCTRL_FLAG_HAS_PENALTIES) != 0u;
+    uint slot_stride = pc.survivor_slot_stride_u32;
+    uint tok_base = 16u + tok_idx * slot_stride;
+
+    // Exact all-survive fast exit when funnel top_k is disabled, > 64, covers full vocabulary,
+    // or on permuted BitNest-1R burst rows `tok_idx > 0` with active penalties.
+    if (top_k == 0u || top_k > 64u || top_k >= pc.vocab_rows || (has_penalties && tok_idx > 0u)) {
+        if (gl_WorkGroupID.x == 0u && lid == 0u) {
+            surv_buf.data[tok_base + 5u] = 0u;
+            atomicExchange(surv_buf.data[tok_base + 0u], 0u);
+            atomicExchange(surv_buf.data[tok_base + 2u], 0u);
+            if (tok_idx == 0u) {
+                atomicExchange(surv_buf.data[0u], 0u);
+                surv_buf.data[1u] = 1u;
+                surv_buf.data[2u] = 1u;
+            }
+        }
+        return;
+    }
+
+    uint seen_row_bitmap_off = spec_buf.data[ctrl_base + SCTRL_OFF_SEEN_ROW_BITMAP_OFF];
+
+    uint act_base = tok_idx * 5u;
+    int act_shift_exp2 = (int(act_norms_buf.data[act_base + 4u]) << 16) >> 16;
+    bool act_is_nonfin = (act_shift_exp2 == 0x7FFF);
+    uint act_norm_ceil_u16 = act_is_nonfin ? 0u : compute_act_norm_ceil_u16(act_base);
+
+    uint wg_row_base = gl_WorkGroupID.x * (wg_size * 4u);
+    uint row_base_tok = tok_idx * pc.out_row_stride_u32;
+
+    uint wg_kth_lb = 0u;
+    [[dont_unroll]]
+    for (uint row_step = 0u; row_step < 4u; ++row_step) {
+        if (lid == 0u) {
+            shared_valid_count = 0u;
+        }
+        barrier();
+
+        uint row_idx = wg_row_base + row_step * wg_size + lid;
+        bool is_seen_row = false;
+        if (has_penalties && row_idx < pc.vocab_rows) {
+            uint bmp_word = spec_buf.data[seen_row_bitmap_off + (row_idx >> 5u)];
+            is_seen_row = (((bmp_word >> (row_idx & 31u)) & 1u) != 0u);
+        }
+
+        bool is_unseen_valid = (!act_is_nonfin) && (row_idx < pc.vocab_rows) && (!is_seen_row);
+        uint cand = 0u;
+        if (is_unseen_valid) {
+            cand = compute_flashprove_row_lb_key(row_idx, row_base_tok, act_norm_ceil_u16, act_shift_exp2);
+        }
+
+        uint sg_valid = subgroupAdd(is_unseen_valid ? 1u : 0u);
+        if (subgroupElect()) {
+            atomicAdd(shared_valid_count, sg_valid);
+        }
+        barrier();
+
+        uint batch_valid_count = shared_valid_count;
+        if (batch_valid_count >= top_k) {
+            if (lid == 0u) {
+                shared_radix_select_state[0] = 0u;    // prefix
+                shared_radix_select_state[1] = 0u;    // mask
+                shared_radix_select_state[2] = top_k; // remaining_k
+            }
+            barrier();
+
+            [[dont_unroll]]
+            for (uint pass = 0u; pass < 8u; ++pass) {
+                uint shift = 28u - (pass << 2u);
+                if (lid < 16u) {
+                    shared_radix_count_hist[lid] = 0u;
+                }
+                barrier();
+
+                uint prefix = shared_radix_select_state[0];
+                uint mask = shared_radix_select_state[1];
+                if (is_unseen_valid && ((cand & mask) == prefix)) {
+                    uint nib = (cand >> shift) & 0xFu;
+                    atomicAdd(shared_radix_count_hist[nib], 1u);
+                }
+                barrier();
+
+                if (lid == 0u) {
+                    uint remaining_k = shared_radix_select_state[2];
+                    uint chosen = 0u;
+                    [[dont_unroll]]
+                    for (int nib = 15; nib >= 0; --nib) {
+                        uint cnt = shared_radix_count_hist[uint(nib)];
+                        if (cnt >= remaining_k) {
+                            chosen = uint(nib);
+                            break;
+                        }
+                        remaining_k -= cnt;
+                    }
+                    shared_radix_select_state[0] = prefix | (chosen << shift);
+                    shared_radix_select_state[1] = mask | (0xFu << shift);
+                    shared_radix_select_state[2] = remaining_k;
+                }
+                barrier();
+            }
+            wg_kth_lb = max(wg_kth_lb, shared_radix_select_state[0]);
+        }
+        barrier();
+    }
+
+    if (lid == 0u) {
+        if (wg_kth_lb != 0u) {
+            atomicMax(surv_buf.data[tok_base + 0u], wg_kth_lb);
+        }
+        memoryBarrierBuffer();
+        uint completed_wgs = atomicAdd(surv_buf.data[tok_base + 2u], 1u) + 1u;
+        if (completed_wgs == gl_NumWorkGroups.x) {
+            surv_buf.data[tok_base + 5u] = atomicExchange(surv_buf.data[tok_base + 0u], 0u);
+            atomicExchange(surv_buf.data[tok_base + 2u], 0u);
+            if (tok_idx == 0u) {
+                atomicExchange(surv_buf.data[0u], 0u);
+                surv_buf.data[1u] = 1u;
+                surv_buf.data[2u] = 1u;
+            }
+        }
+    }
+}
